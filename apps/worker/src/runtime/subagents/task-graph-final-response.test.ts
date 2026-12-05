@@ -4,6 +4,7 @@ import { ROLE_RESULT_SCHEMA, type ArtifactVersionReference } from "./role-result
 import { reduceTaskGraphFinalSummary, type TaskGraphFinalSummary, type TaskGraphFinalSummaryNode } from "./task-graph-final-summary.js"
 import type { TaskGraphFinalSummaryBinding } from "./task-graph-final-summary-binding.js"
 import type { SelectedJobBatchFinalOutcome } from "./selected-job-batch-final-outcome.js"
+import { withFinalSponsorshipStatuses } from "./task-graph-final-sponsorship-verification.js"
 
 const digest = (value: string) => `sha256:${value.repeat(64)}`
 const artifactRef: ArtifactVersionReference = { artifactId: "private-cover-letter-1", version: 2, contentHash: digest("a"), sourceDigest: digest("b") }
@@ -102,6 +103,36 @@ describe("grounded TaskGraph final response", () => {
       expect(response).not.toContain(privateValue)
     }
     expect(new TextEncoder().encode(response).byteLength).toBeLessThanOrEqual(4_096)
+  })
+
+  it("renders only bounded sponsorship status counts in the grounded final output", () => {
+    const summary = reduceTaskGraphFinalSummary({ graphRevision: 9, nodes: [
+      { ...node("private-scout-task", "scout", "completed", {
+        schemaVersion: ROLE_RESULT_SCHEMA, role: "scout", status: "completed",
+        candidates: [{ jobId: "private-job-1", source: "private-source", url: null, evidenceIds: ["private-evidence-1"] }],
+        evidence: [{ id: "private-evidence-1", kind: "job", ref: "private-job-1", source: "private-source" }], summary: "private",
+      }), sponsorshipObservations: [
+        { jobId: "private-job-1", sourceRef: "saved_job_listing", observation: { schemaVersion: "agent-harness.v2.job-sponsorship-observation-public.v1", status: "inconclusive", reason: "interpretation_unverified" } },
+      ] },
+    ] })
+    const response = buildGroundedTaskGraphFinalResponse(binding(summary))
+    expect(response).toContain("Sponsorship status observations: explicit 0, inconclusive 1, unavailable 0, not checked 0.")
+    expect(response).toContain("Source status only; not employer policy or eligibility.")
+    expect(response).not.toContain("private-job-1")
+  })
+
+  it("renders private final support labels without exposing proof material", () => {
+    const response = buildGroundedTaskGraphFinalResponse(binding(withFinalSponsorshipStatuses(structuredSummary(), {
+      statuses: ["supported", "not_supported", "unavailable"],
+      labels: ["Job 1 — Acme — Senior Engineer", "Job 2 — Beta — Staff Developer", "Job 3 — job identity unavailable"],
+      proofDigests: [`sha256:${"a".repeat(64)}`, `sha256:${"b".repeat(64)}`, `sha256:${"c".repeat(64)}`],
+    })))
+    expect(response).toContain("Sponsorship review status: supported 1, not supported 1, inconclusive 0, not checked 0, unavailable 1. Listing text only; not employer policy or eligibility.")
+    expect(response).toContain("Job 1 — Acme — Senior Engineer: supported")
+    expect(response).toContain("Job 2 — Beta — Staff Developer: not supported")
+    expect(response).toContain("Job 3 — job identity unavailable: unavailable")
+    expect(response).not.toContain("sha256:")
+    expect(response).not.toContain("private-")
   })
 
   it("renders only exact private batch proof as bounded per-Job review outcomes", () => {

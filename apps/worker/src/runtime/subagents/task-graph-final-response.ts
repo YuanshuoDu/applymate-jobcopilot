@@ -5,6 +5,8 @@ import { readFinalExecutionFailureOutcomes } from "./task-graph-final-failure-ou
 import { reduceTaskGraphFollowUpSuggestions, type TaskGraphFollowUpSuggestion } from "./task-graph-follow-up-suggestions.js"
 import { renderSelectedJobBatchFinalOutcome } from "./selected-job-batch-final-outcome.js"
 import { renderTaskGraphFinalOutcomeLines } from "./task-graph-final-response-outcomes.js"
+import { formatFinalSponsorshipRows, formatFinalSponsorshipStatuses, readFinalSponsorshipRows,
+  readFinalSponsorshipStatuses } from "./task-graph-final-sponsorship-verification.js"
 
 const MAX_RESPONSE_BYTES = 4_096
 const MAX_ARTIFACT_ROWS = TASK_GRAPH_LIMITS.maxPersistedNodes * 102
@@ -27,6 +29,13 @@ export function buildGroundedTaskGraphFinalResponse(binding: TaskGraphFinalSumma
   const reviews = reviewRows(summary.reviewOutcomes)
   const lines = ["Task-reported results:"]
   lines.push(...renderSelectedJobBatchFinalOutcome(binding))
+  const sponsorship = sponsorshipStatusLine(summary.sponsorshipObservations)
+  if (sponsorship) lines.push(sponsorship)
+  const finalSponsorship = formatFinalSponsorshipStatuses(readFinalSponsorshipStatuses(summary))
+  if (finalSponsorship) {
+    lines.push(finalSponsorship)
+    lines.push(...formatFinalSponsorshipRows(readFinalSponsorshipRows(summary)))
+  }
   lines.push(countLine("Search results", summary.counts?.discoveredJobs, discovered, ["unique job", "unique jobs"]))
   lines.push(countLine("Analysis results", summary.counts?.analyzedJobs, analyzed, ["unique job with findings", "unique jobs with findings"]))
   lines.push(countLine("Preparation outcomes", summary.counts?.prepareJobs, prepare?.total ?? null, ["job outcome record", "job outcome records"]))
@@ -126,6 +135,21 @@ function reviewRows(value: unknown): number | null {
   const rows = dense(value, MAX_ARTIFACT_ROWS)
   return rows && rows.every(row => isRecord(row) && artifactReference(row.artifactRef) && safeIds(row.taskIds)
     && isOneOf(row.reviewStatus, REVIEW_STATUSES)) ? rows.length : null
+}
+
+function sponsorshipStatusLine(value: unknown): string | null {
+  if (value === undefined) return null
+  const rows = dense(value, TASK_GRAPH_LIMITS.maxPersistedNodes)
+  if (!rows || rows.length === 0) return "Sponsorship status observations unavailable (summary details are inconsistent)."
+  const counts = { explicit: 0, inconclusive: 0, unavailable: 0, not_checked: 0 }
+  for (const row of rows) {
+    if (!isRecord(row) || typeof row.jobId !== "string" || !SAFE_IDENTIFIER.test(row.jobId)
+      || !isRecord(row.observation) || !isOneOf(row.observation.status, ["explicit", "inconclusive", "unavailable", "not_checked"] as const)) {
+      return "Sponsorship status observations unavailable (summary details are inconsistent)."
+    }
+    counts[row.observation.status] += 1
+  }
+  return `Sponsorship status observations: explicit ${counts.explicit}, inconclusive ${counts.inconclusive}, unavailable ${counts.unavailable}, not checked ${counts.not_checked}. Source status only; not employer policy or eligibility.`
 }
 
 function artifactReference(value: unknown): boolean {

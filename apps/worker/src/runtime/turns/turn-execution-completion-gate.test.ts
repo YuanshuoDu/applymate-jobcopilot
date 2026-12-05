@@ -604,6 +604,8 @@ function graphClient(nodes: unknown[], tasks: Array<Record<string, unknown>>, re
   const content = { schemaVersion: TASK_GRAPH_SNAPSHOT_VERSION, nodes }
   return { query: vi.fn(async (sql: string, params?: unknown[]) => {
     onQuery?.(sql, params)
+    if (sql.includes('task."parentTaskId" IS NULL') && sql.includes('FOR UPDATE OF task')) return { rows: [{ attemptCount: 1 }], rowCount: 1 }
+    if (sql.includes('expectedOutputSchema') && sql.includes("sponsorship_source")) return { rows: [], rowCount: 0 }
     if (sql.includes('FROM "agent_items" AS item')) return { rows: [{ id: "graph-item", revision, content,
       ...(turnInput === undefined ? {} : { turnSource: "user", turnExecutionMode: "canonical_task_graph" }) }], rowCount: 1 }
     if (sql.includes('FROM "sub_agent_tasks" AS task')) return { rows: tasks.map(task => ({ taskType: "scout", ...task })), rowCount: tasks.length }
@@ -701,6 +703,34 @@ describe("TaskGraph terminal verification gate", () => {
     await expect(checkTaskGraphTerminalVerification(graphClient([scout], [{
       id: scout.taskId, status: "completed", role: "scout", failureReason: null, result: storedResult("passed"),
     }]), graphLease, "root-1", false, true)).resolves.toMatchObject({ ok: true })
+  })
+
+  it("fails closed when a sponsorship target has an unknown schema without an operation ID", async () => {
+    graphLoadHarness.enabled = true
+    graphLoadHarness.value = {
+      rootTaskId: "root-1", item: { id: "graph-item", revision: 1, content: {}, createdAt: nowValue },
+      snapshot: { nodes: [] }, state: { revision: 1 }, tasks: new Map(),
+      sourceInputCheckpointByNodeKey: new Map(), sourceInputRelationByNodeKey: new Map(),
+      discoveryTurnEligibility: "ordinary",
+    }
+    const unknownMarker = { schemaVersion: "agent-harness.v2.future-sponsorship-control.v99",
+      target: { kind: "sponsorship_source" } }
+    const client = { query: vi.fn(async (sql: string) => {
+      if (sql.includes("qualityGateResult")) return { rows: [{
+        id: "control-1", userId: "user-1", sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1",
+        parentTaskId: "root-1", role: "auditor", taskType: "native_verification", status: "completed", attemptCount: 1,
+        failureReason: null, expectedOutputSchema: unknownMarker, context: {}, result: null, resultOversize: false,
+        interruptRequestedAt: null, qualityGateResult: null, qualityGateResultOversize: false,
+      }], rowCount: 1 }
+      if (sql.includes('expectedOutputSchema') && sql.includes("sponsorship_source")) return { rows: [{ id: "control-1" }], rowCount: 1 }
+      if (sql.includes('SELECT task."attemptCount"')) return { rows: [{ attemptCount: 1 }], rowCount: 1 }
+      return { rows: [], rowCount: 0 }
+    }) }
+
+    await expect(checkTaskGraphTerminalVerification(client as never, graphLease, "root-1"))
+      .resolves.toMatchObject({ ok: false, blocker: TASK_GRAPH_VERIFICATION_BLOCKER })
+    expect(client.query).toHaveBeenCalledWith(expect.stringContaining("sponsorship_source"), expect.any(Array))
+    expect(client.query).toHaveBeenCalledWith(expect.stringContaining("qualityGateResult"), expect.any(Array))
   })
 
   it("uses an owner-scoped reconciliation hint and loads source checkpoints only for a validated revise", async () => {
@@ -1004,6 +1034,7 @@ describe("TaskGraph terminal verification gate", () => {
       const content = { schemaVersion: TASK_GRAPH_SNAPSHOT_VERSION, nodes }
       return { query: vi.fn(async (sql: string, params?: unknown[]) => {
         if (sql.includes('FROM "agent_items" AS item')) return { rows: [{ id: "graph-item", revision, content }], rowCount: 1 }
+        if (sql.includes('expectedOutputSchema') && sql.includes("sponsorship_source")) return { rows: [], rowCount: 0 }
         if (sql.includes('FROM "sub_agent_tasks" AS task')) {
           const requestedIds = params?.[0] as string[]
           taskReads.push([...requestedIds])
