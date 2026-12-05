@@ -16,18 +16,14 @@ import { parseDurableDiscoveryReference } from "./child-durable-discovery.js"
 import { projectChildDiscoveryHistory, verifiedChildDiscoveryReadPositions } from "./child-discovery-history.js"
 import { ROLE_RESULT_SCHEMA } from "./role-results.js"
 type Row = Record<string, unknown>
-const MAX_TOOL_OUTPUT_BYTES = 6 * 1024
-const MAX_TOOL_INPUT_BYTES = 1024
-const MAX_RESTORED_OBSERVATIONS = 256
-const MAX_RESTORED_OBSERVATION_BYTES = 256 * 1024
+const MAX_TOOL_OUTPUT_BYTES = 6 * 1024, MAX_TOOL_INPUT_BYTES = 1024
+const MAX_RESTORED_OBSERVATIONS = 256, MAX_RESTORED_OBSERVATION_BYTES = 256 * 1024
 const TERMINAL_WAIT_TASK_STATUSES = new Set(["completed", "failed", "interrupted", "cancelled", "closed", "passed", "skipped"])
 const VALID_WAIT_TASK_STATUSES = new Set(["queued", "running", "retrying", "waiting", "waiting_for_user", ...TERMINAL_WAIT_TASK_STATUSES])
-export type DurableWaitResume = Readonly<{
-  waitId: string; stepId: string; attempt: number; ordinal: number; toolCallId: string; sourceItemId: string; input: unknown; output: unknown; continuationStepId?: string; continuationOrdinal?: number
-}>
-export type ChildResumeObservationSet = Readonly<{
-  observations: readonly ContextSeedBlock[]; childToolReplayReceipts: readonly ChildToolReplayReceipt[]; childWaitReplayReceipts: readonly ChildWaitReplayReceipt[]
-}>
+export type DurableWaitResume = Readonly<{ waitId: string; stepId: string; attempt: number; ordinal: number;
+  toolCallId: string; sourceItemId: string; input: unknown; output: unknown; continuationStepId?: string; continuationOrdinal?: number }>
+export type ChildResumeObservationSet = Readonly<{ observations: readonly ContextSeedBlock[];
+  childToolReplayReceipts: readonly ChildToolReplayReceipt[]; childWaitReplayReceipts: readonly ChildWaitReplayReceipt[] }>
 function text(row: Row, key: string): string { const value = row[key]; if (typeof value !== "string" || value.trim().length === 0) throw new Error(`child_resume_invalid_${key}`); return value }
 export function integer(row: Row, key: string, minimum = 0): number { const value = typeof row[key] === "number" ? row[key] : Number(row[key]); if (!Number.isSafeInteger(value) || value < minimum) throw new Error(`child_resume_invalid_${key}`); return value }
 function object(value: unknown): Record<string, unknown> | null { return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null }
@@ -228,12 +224,8 @@ export function sameIds(left: readonly string[], right: readonly string[]): bool
 function strictIds(value: unknown): string[] | undefined {
   const parsed = typeof value === "string" ? (() => { try { return JSON.parse(value) as unknown } catch { return null } })() : value
   if (!Array.isArray(parsed)) return undefined
-  const ids: string[] = []
-  for (const id of parsed) {
-    if (typeof id !== "string" || !id.trim() || id !== id.trim() || id.length > 256) return undefined
-    ids.push(id)
-  }
-  return new Set(ids).size === ids.length ? ids : undefined
+  const ids = parsed.filter((id: unknown): id is string => typeof id === "string" && !!id.trim() && id === id.trim() && id.length <= 256)
+  return ids.length === parsed.length && new Set(ids).size === ids.length ? ids : undefined
 }
 export function resolveDurableWaitOutcome(wait: Row, ids: readonly string[], currentMatched: readonly string[], now: Date,
   eligibleSponsorshipTaskIds: readonly string[] = []): DurableSubagentWaitResult {
