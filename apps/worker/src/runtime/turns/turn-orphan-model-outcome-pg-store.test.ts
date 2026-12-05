@@ -12,6 +12,7 @@ const sealed = sealOrphanModelOutcome({ identity, key, outcome: {
   schemaVersion: "applymate.orphan-model-outcome.v1", kind: "failed", failureCode: "provider_error",
   usage: { kind: "unknown", reason: "provider_error" },
 } })
+const sealedJsonStringFields = ["schemaVersion", "algorithm", "keyId", "nonce", "tag", "ciphertext", "plaintextSha256"] as const
 const store = createPgOrphanModelOutcomePrivateStore()
 
 type Call = { sql: string; values?: unknown[] }
@@ -136,6 +137,70 @@ describe("private orphan model outcome PostgreSQL adapter", () => {
     const oversized = { ...sealed, ciphertext: "A".repeat(1_398_103) }
     expect(await safeError(() => store.persistInEffectCloseTransaction({ transaction: fake.client, identity, sealed: oversized as SealedOrphanModelOutcome })))
       .toEqual({ code: "orphan_model_outcome_store_invalid", message: "orphan_model_outcome_store_invalid" })
+    expect(fake.calls).toHaveLength(0)
+  })
+
+  it("closes JSONB CHECK nullability and rejects non-string envelope members", async () => {
+    const migration = await readFile(new URL("../../../../web/prisma/migrations/20261205142000_add_agent_orphan_model_outcomes/migration.sql", import.meta.url), "utf8")
+    const constraintMatch = migration.match(/CONSTRAINT "agent_orphan_model_outcomes_sealed_envelope_check" CHECK \(\(([\s\S]*?)\) IS TRUE\),/)
+    if (!constraintMatch?.[1]) throw new Error("sealed outcome migration constraint is missing")
+    const constraint = constraintMatch[1]
+    expect(constraint).toContain("?& ARRAY[")
+    expect(constraintMatch[0]).toContain(") IS TRUE")
+    for (const field of sealedJsonStringFields) {
+      expect(constraint).toContain(`jsonb_typeof("sealedOutcome"->'${field}') = 'string'`)
+    }
+    const nonEmptyValidators = [
+      "'schemaVersion' = 'applymate.orphan-model-outcome.sealed.v1'",
+      "'algorithm' = 'aes-256-gcm'",
+      "octet_length(\"sealedOutcome\"->>'keyId') BETWEEN 1 AND 256",
+      "->>'nonce' ~ '^[A-Za-z0-9_-]{16}$'",
+      "->>'tag' ~ '^[A-Za-z0-9_-]{22}$'",
+      "octet_length(\"sealedOutcome\"->>'ciphertext') BETWEEN 1 AND 1398102",
+      "->>'plaintextSha256' ~ '^[0-9a-f]{64}$'",
+      "btrim(\"sealedOutcome\"->>'keyId'",
+      "translate(\"sealedOutcome\"->>'keyId'",
+      "chr(12288) || chr(65279)",
+      "right(\"sealedOutcome\"->>'tag', 1) ~ '^[AQgw]$'",
+      "right(\"sealedOutcome\"->>'ciphertext', 1) ~ '^[AQgw]$'",
+      "right(\"sealedOutcome\"->>'ciphertext', 1) ~ '^[AEIMQUYcgkosw048]$'",
+    ]
+    expect(nonEmptyValidators.every(validator => constraint.includes(validator))).toBe(true)
+
+    const validEnvelope = JSON.parse(JSON.stringify(sealed)) as Record<string, unknown>
+    const hasOnlyStringMembers = (candidate: Record<string, unknown>) =>
+      sealedJsonStringFields.every(field => typeof candidate[field] === "string")
+    expect(hasOnlyStringMembers(validEnvelope)).toBe(true)
+    for (const field of ["nonce", "tag", "ciphertext"] as const) {
+      const encoded = String(validEnvelope[field])
+      expect(Buffer.from(encoded, "base64url").toString("base64url")).toBe(encoded)
+    }
+    expect(Buffer.from("AB", "base64url").toString("base64url")).not.toBe("AB")
+    expect(Buffer.from("AAB", "base64url").toString("base64url")).not.toBe("AAB")
+    const invalidJsonValues: readonly unknown[] = [null, 17, true, [], {}]
+    for (const field of sealedJsonStringFields) {
+      for (const invalidValue of invalidJsonValues) {
+        const malformed = { ...validEnvelope, [field]: invalidValue }
+        expect(hasOnlyStringMembers(malformed)).toBe(false)
+      }
+    }
+
+    const fake = clientWith(() => ({ rows: [] }))
+    const invalidKeyIds = [" key", "key ", "\tkey", "key\nid", "\u00a0key", "key\u2003"]
+    for (const keyId of invalidKeyIds) {
+      expect(await safeError(() => store.persistInEffectCloseTransaction({
+        transaction: fake.client, identity, sealed: { ...sealed, keyId } as SealedOrphanModelOutcome,
+      }))).toEqual({ code: "orphan_model_outcome_store_invalid", message: "orphan_model_outcome_store_invalid" })
+    }
+    for (const invalidBase64 of [
+      { ...sealed, tag: `${sealed.tag.slice(0, -1)}B` },
+      { ...sealed, ciphertext: "AB" },
+      { ...sealed, ciphertext: "AAB" },
+    ]) {
+      expect(await safeError(() => store.persistInEffectCloseTransaction({
+        transaction: fake.client, identity, sealed: invalidBase64 as SealedOrphanModelOutcome,
+      }))).toEqual({ code: "orphan_model_outcome_store_invalid", message: "orphan_model_outcome_store_invalid" })
+    }
     expect(fake.calls).toHaveLength(0)
   })
 

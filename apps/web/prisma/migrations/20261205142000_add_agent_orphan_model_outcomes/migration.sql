@@ -32,7 +32,7 @@ CREATE TABLE "agent_orphan_model_outcomes" (
   CONSTRAINT "agent_orphan_model_outcomes_attempt_check" CHECK (
     "attempt" >= 1 AND "leaseVersion" >= 0
   ),
-  CONSTRAINT "agent_orphan_model_outcomes_sealed_envelope_check" CHECK (
+  CONSTRAINT "agent_orphan_model_outcomes_sealed_envelope_check" CHECK ((
     jsonb_typeof("sealedOutcome") = 'object'
     AND "sealedOutcome" ?& ARRAY[
       'schemaVersion', 'algorithm', 'keyId', 'nonce', 'tag', 'ciphertext', 'plaintextSha256'
@@ -40,17 +40,37 @@ CREATE TABLE "agent_orphan_model_outcomes" (
     AND ("sealedOutcome" - ARRAY[
       'schemaVersion', 'algorithm', 'keyId', 'nonce', 'tag', 'ciphertext', 'plaintextSha256'
     ]::TEXT[]) = '{}'::JSONB
+    AND jsonb_typeof("sealedOutcome"->'schemaVersion') = 'string'
+    AND jsonb_typeof("sealedOutcome"->'algorithm') = 'string'
+    AND jsonb_typeof("sealedOutcome"->'keyId') = 'string'
+    AND jsonb_typeof("sealedOutcome"->'nonce') = 'string'
+    AND jsonb_typeof("sealedOutcome"->'tag') = 'string'
+    AND jsonb_typeof("sealedOutcome"->'ciphertext') = 'string'
+    AND jsonb_typeof("sealedOutcome"->'plaintextSha256') = 'string'
     AND "sealedOutcome"->>'schemaVersion' = 'applymate.orphan-model-outcome.sealed.v1'
     AND "sealedOutcome"->>'algorithm' = 'aes-256-gcm'
     AND octet_length("sealedOutcome"->>'keyId') BETWEEN 1 AND 256
+    AND "sealedOutcome"->>'keyId' = btrim("sealedOutcome"->>'keyId',
+      E'\011\012\013\014\015\040' || chr(160) || chr(5760) || chr(8192) || chr(8193) || chr(8194)
+      || chr(8195) || chr(8196) || chr(8197) || chr(8198) || chr(8199) || chr(8200) || chr(8201)
+      || chr(8202) || chr(8232) || chr(8233) || chr(8239) || chr(8287) || chr(12288) || chr(65279))
+    AND translate("sealedOutcome"->>'keyId',
+      E'\001\002\003\004\005\006\007\010\011\012\013\014\015\016\017\020\021\022\023\024\025\026\027\030\031\032\033\034\035\036\037',
+      '') = "sealedOutcome"->>'keyId'
     AND "sealedOutcome"->>'nonce' ~ '^[A-Za-z0-9_-]{16}$'
     AND "sealedOutcome"->>'tag' ~ '^[A-Za-z0-9_-]{22}$'
+    AND right("sealedOutcome"->>'tag', 1) ~ '^[AQgw]$'
     AND octet_length("sealedOutcome"->>'ciphertext') BETWEEN 1 AND 1398102
     AND "sealedOutcome"->>'ciphertext' ~ '^[A-Za-z0-9_-]+$'
     AND octet_length("sealedOutcome"->>'ciphertext') % 4 <> 1
+    AND (
+      octet_length("sealedOutcome"->>'ciphertext') % 4 = 0
+      OR (octet_length("sealedOutcome"->>'ciphertext') % 4 = 2 AND right("sealedOutcome"->>'ciphertext', 1) ~ '^[AQgw]$')
+      OR (octet_length("sealedOutcome"->>'ciphertext') % 4 = 3 AND right("sealedOutcome"->>'ciphertext', 1) ~ '^[AEIMQUYcgkosw048]$')
+    )
     AND "sealedOutcome"->>'plaintextSha256' ~ '^[0-9a-f]{64}$'
     AND octet_length("sealedOutcome"::TEXT) <= 1400000
-  ),
+  ) IS TRUE),
   CONSTRAINT "agent_orphan_model_outcomes_user_fkey"
     FOREIGN KEY ("userId") REFERENCES "User"("id") ON DELETE CASCADE ON UPDATE NO ACTION,
   CONSTRAINT "agent_orphan_model_outcomes_session_user_fkey"

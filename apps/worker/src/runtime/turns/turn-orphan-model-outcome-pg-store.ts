@@ -115,8 +115,12 @@ function copySealed(value: unknown): SealedOrphanModelOutcome {
     || typeof raw.ciphertext !== "string" || raw.ciphertext.length < 1 || raw.ciphertext.length > MAX_CIPHERTEXT_BASE64URL_CHARS
     || !/^[A-Za-z0-9_-]+$/.test(raw.ciphertext) || raw.ciphertext.length % 4 === 1
     || typeof raw.plaintextSha256 !== "string" || !/^[0-9a-f]{64}$/.test(raw.plaintextSha256)) throw invalid()
+  const nonce = Buffer.from(raw.nonce, "base64url")
+  const tag = Buffer.from(raw.tag, "base64url")
   const ciphertext = Buffer.from(raw.ciphertext, "base64url")
-  if (ciphertext.byteLength === 0 || ciphertext.byteLength > MAX_ORPHAN_MODEL_OUTCOME_BYTES
+  if (nonce.byteLength !== 12 || nonce.toString("base64url") !== raw.nonce
+    || tag.byteLength !== 16 || tag.toString("base64url") !== raw.tag
+    || ciphertext.byteLength === 0 || ciphertext.byteLength > MAX_ORPHAN_MODEL_OUTCOME_BYTES
     || ciphertext.toString("base64url") !== raw.ciphertext) throw invalid()
   return Object.freeze({ ...raw }) as unknown as SealedOrphanModelOutcome
 }
