@@ -117,12 +117,21 @@ async function waitForLine(child: Child, prefix: string, timeoutMs: number): Pro
   throw new Error(`Timed out waiting for ${prefix}; observed phases: ${phases.join(",") || "none"}`)
 }
 
-async function waitForExit(child: Child, timeoutMs: number): Promise<void> {
+type ExitPhase = "initial-worker-kill" | "recovery-worker-after-ack-loss" | "stop-worker-kill" | "test-cleanup"
+
+function safeExitStatus(child: Child): string {
+  const exitCode = child.exitCode === null ? "null" : child.exitCode === 0 ? "0" : "nonzero"
+  const signalCode = child.signalCode === null ? "null" : child.signalCode === "SIGKILL" ? "SIGKILL" : "other"
+  return `exitCode=${exitCode};signalCode=${signalCode}`
+}
+
+async function waitForExit(child: Child, timeoutMs: number, phase: ExitPhase): Promise<void> {
   if (child.exitCode !== null || child.signalCode !== null) return
   let timer: ReturnType<typeof setTimeout> | undefined
   try {
     await Promise.race([new Promise<void>(resolve => child.once("exit", () => resolve())),
-      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("Worker exit timed out")), timeoutMs) })])
+      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(
+        `Worker exit timed out: ${phase}; ${safeExitStatus(child)}`)), timeoutMs) })])
   } finally { if (timer) clearTimeout(timer) }
 }
 
@@ -191,7 +200,7 @@ describeWithPostgres("provider-unknown recovery before Root rebind on disposable
         FROM "agent_turns" AS turn WHERE turn."sessionId"=$1 AND turn."id"=$2`, [sessionId, started.turnId])
       expect(afterStaleAttempt.rows).toEqual([{ status: "in_progress", receipts: "0" }])
       first.kill("SIGKILL")
-      await waitForExit(first, 10_000)
+      await waitForExit(first, 10_000, "initial-worker-kill")
       await waitForExpiry(pool, started.turnId)
 
       const recovery = await recoverTurnQueue(pool, queue, `unknown-provider-worker-b-${suffix}`)
@@ -220,7 +229,7 @@ describeWithPostgres("provider-unknown recovery before Root rebind on disposable
       })
       expect(observedAckPhases(second)).toContain("ACK_PHASE_RECOVERY_TRANSACTION_BOUND")
       expect(observedAckPhases(second)).toContain("ACK_PHASE_RECOVERY_COMMIT_ACK_DROPPED")
-      await waitForExit(second, 10_000)
+      await waitForExit(second, 10_000, "recovery-worker-after-ack-loss")
       expect(second.exitCode).toBe(0)
       const terminal = await pool.query<{ turnStatus: string; turnError: string; rootStatus: string; rootError: string;
         stepStatus: string; stepError: string; starts: string; usages: string; receipts: string; receiptUsage: string | null }>(`SELECT
@@ -267,7 +276,7 @@ describeWithPostgres("provider-unknown recovery before Root rebind on disposable
         source: "user", expectedTurnId: stoppedStart.turnId, expectedRevision: stopLeaseRow.revision })
       expect(stop.disposition).toBe("interrupted")
       second.kill("SIGKILL")
-      await waitForExit(second, 10_000)
+      await waitForExit(second, 10_000, "stop-worker-kill")
       await expect(recoverProviderResultUnknown(pool, stopLease, new Date())).resolves.toBeNull()
       const stopped = await pool.query<{ turnStatus: string; rootStop: boolean; starts: string; usages: string; receipts: string }>(`SELECT
         turn."status" AS "turnStatus", root."interruptRequestedAt" IS NOT NULL AS "rootStop",
@@ -282,7 +291,7 @@ describeWithPostgres("provider-unknown recovery before Root rebind on disposable
       first?.kill("SIGKILL")
       second?.kill("SIGKILL")
       const childrenStopped = await Promise.all([first, second].filter((child): child is Child => !!child)
-        .map(child => waitForExit(child, 5_000).then(() => true, () => false)))
+        .map(child => waitForExit(child, 5_000, "test-cleanup").then(() => true, () => false)))
       await commands.prisma.$disconnect()
       if (fixtureCreated && childrenStopped.every(Boolean)) {
         await pool.query(`DELETE FROM "agent_outbox" WHERE "aggregateId"=$1`, [sessionId])
