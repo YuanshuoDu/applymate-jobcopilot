@@ -142,11 +142,11 @@ function unavailable(scope: TaskGraphVerificationScope, candidate: Candidate, re
   digest: string | null = null): SponsorshipObservation | null {
   return makeObservation(scope, candidate.jobId, "", "unavailable", reason, undefined, digest)
 }
-function observeCandidate(scope: TaskGraphVerificationScope, candidate: Candidate, calls: readonly Receipt[], anyJobsGet: boolean,
+function observeCandidate(scope: TaskGraphVerificationScope, candidate: Candidate, calls: readonly Receipt[],
   invalidJobsGet: boolean, currentJob: Row | null | undefined, readFailed: boolean): SponsorshipObservation | null {
   if (calls.length > 1) return unavailable(scope, candidate, "duplicate_receipt", receiptDigest(calls))
   if (calls.length === 0) return invalidJobsGet ? unavailable(scope, candidate, "invalid_receipt")
-    : anyJobsGet ? unavailable(scope, candidate, "wrong_job") : makeObservation(scope, candidate.jobId, "", "not_checked")
+    : makeObservation(scope, candidate.jobId, "", "not_checked")
   const proofDigest = receiptDigest(calls), receipt = calls[0]!, callInput = record(receipt.callContent.input)
   if (!exactRecord(receipt.callContent, ["toolCallId", "toolName", "toolVersion", "status", "errorCode", "input"])
     || !exactRecord(receipt.resultContent, ["toolCallId", "output", "errorCode"])
@@ -211,7 +211,7 @@ export async function readSponsorshipTaskObservationsWithClient(
       try { currentJob = await dataSource.getJob(task.userId, candidate.jobId) as Row | null }
       catch { readFailed = true }
     }
-    const observation = observeCandidate(scope, candidate, calls, allCalls.length > 0, invalidJobsGet, currentJob, readFailed)
+    const observation = observeCandidate(scope, candidate, calls, invalidJobsGet, currentJob, readFailed)
       ?? unavailable(scope, candidate, "invalid_receipt")
     if (observation) observations.push({ jobId: candidate.jobId, observation })
   }
