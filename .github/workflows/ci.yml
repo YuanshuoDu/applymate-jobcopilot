@@ -701,7 +701,7 @@ jobs:
           const report = JSON.parse(readFileSync(process.argv[2], "utf8"))
           const suite = report?.testResults?.[0]
           const tests = Array.isArray(suite?.assertionResults) ? suite.assertionResults : []
-          const expected = "reclaims the exact Objective without overriding a stale owner or user Stop"
+          const expected = "recovers an unknown result after Worker exit and lost COMMIT ACK without overriding a stale owner or user Stop"
           if (report?.success !== true || report.testResults?.length !== 1 || suite?.status !== "passed"
             || basename(suite.name ?? "") !== "turn-provider-result-unknown.pg.integration.test.ts"
             || report.numPassedTests !== 1 || report.numFailedTests !== 0 || report.numPendingTests !== 0

@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url"
 import { Pool } from "pg"
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
 import { recoverTurnQueue } from "./recovery-scanner.js"
+import { claimTurnLease } from "./lease.js"
 import { recoverProviderResultUnknown } from "./turn-provider-result-unknown-recovery.js"
 import type { TurnJobPayload, TurnLease } from "./lease.js"
 
@@ -116,7 +117,7 @@ describeWithPostgres("provider-unknown recovery before Root rebind on disposable
   beforeAll(() => { pool = new Pool({ connectionString: databaseUrl!, max: 8 }) })
   afterAll(async () => { if (pool) await pool.end() })
 
-  it("reclaims the exact Objective without overriding a stale owner or user Stop", async () => {
+  it("recovers an unknown result after Worker exit and lost COMMIT ACK without overriding a stale owner or user Stop", async () => {
     const suffix = randomUUID(), userId = `unknown-provider-owner-${suffix}`, sessionId = `unknown-provider-session-${suffix}`
     const objective = "Verify recovery of an unresolved model result"
     const commands = await createStartCommand()
@@ -180,13 +181,20 @@ describeWithPostgres("provider-unknown recovery before Root rebind on disposable
         FROM "sub_agent_tasks" AS root WHERE root."id"=(SELECT "rootTaskId" FROM "agent_turns" WHERE "id"=$2)
           AND root."sessionId"=$1 AND root."turnId"=$2 AND root."attemptCount"=1`, [sessionId, started.turnId, originalJob.ownerId])
       expect(oldRoot.rows[0]).toEqual({ expired: true, stillOwnedByOldWorker: true })
+      await expect(recoverProviderResultUnknown(pool, activeLease, new Date())).resolves.toBeNull()
+      const afterReclaimStaleAttempt = await pool.query<{ ownerId: string; turnStatus: string; receipts: string }>(`SELECT turn."leaseOwnerId" AS "ownerId",turn."status" AS "turnStatus",
+        (SELECT COUNT(*)::text FROM "agent_events" AS event WHERE event."sessionId"=$1 AND event."turnId"=$2
+          AND event."type"='agent.plan.provider_result_unknown_receipt') AS "receipts"
+        FROM "agent_turns" AS turn WHERE turn."sessionId"=$1 AND turn."id"=$2`, [sessionId, started.turnId])
+      expect(afterReclaimStaleAttempt.rows).toEqual([{ ownerId: recoveryJob.ownerId, turnStatus: "in_progress", receipts: "0" }])
 
-      second = startProcess("recover-unknown", { payload: recoveryJob, leaseMs, heartbeatMs })
-      const resultLine = await waitForLine(second, "RECOVERY_RESULT ", 30_000)
-      expect(JSON.parse(resultLine.slice("RECOVERY_RESULT ".length))).toEqual({
-        status: "failed", summary: "provider_result_unknown", modelFactoryCalls: 0,
+      second = startProcess("recover-unknown-ack-lost", { payload: recoveryJob, leaseMs, heartbeatMs, loseTerminalCommitAck: true })
+      const resultLine = await waitForLine(second, "ACK_LOST_RESULT ", 30_000)
+      expect(JSON.parse(resultLine.slice("ACK_LOST_RESULT ".length))).toEqual({
+        errorCode: "provider_result_unknown_recovery_commit_unconfirmed", modelFactoryCalls: 0,
       })
       await waitForExit(second, 10_000)
+      expect(second.exitCode).toBe(0)
       const terminal = await pool.query<{ turnStatus: string; turnError: string; rootStatus: string; rootError: string;
         stepStatus: string; stepError: string; starts: string; usages: string; receipts: string; receiptUsage: string | null }>(`SELECT
         turn."status" AS "turnStatus", turn."error" AS "turnError", root."status" AS "rootStatus", root."failureReason" AS "rootError",
@@ -201,6 +209,11 @@ describeWithPostgres("provider-unknown recovery before Root rebind on disposable
         WHERE turn."sessionId"=$1 AND turn."id"=$2 AND step."ordinal"=0`, [sessionId, started.turnId])
       expect(terminal.rows).toEqual([{ turnStatus: "failed", turnError: "provider_result_unknown", rootStatus: "failed", rootError: "provider_result_unknown",
         stepStatus: "failed", stepError: "provider_result_unknown", starts: "1", usages: "0", receipts: "1", receiptUsage: "unknown" }])
+      await expect(claimTurnLease(pool, recoveryJob, new Date(), leaseMs)).rejects.toMatchObject({ code: "lease_not_available" })
+      const afterAckLoss = await recoverTurnQueue(pool, queue, `unknown-provider-worker-c-${suffix}`)
+      expect(afterAckLoss.dispatched).toBe(0)
+      expect(afterAckLoss.reclaimed).toBe(0)
+      expect(queued).toHaveLength(0)
 
       const stoppedObjective = "Verify Stop remains authoritative over unresolved provider results"
       const stoppedStart = await commands.start.start({ sessionId, userId, clientMessageId: `unknown-provider-stop-${suffix}`,
