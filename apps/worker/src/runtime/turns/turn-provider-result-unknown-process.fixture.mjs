@@ -6,11 +6,36 @@ const [, , mode, raw] = process.argv
 const input = JSON.parse(raw)
 const pool = new Pool({ connectionString: process.env.AGENT_RUNTIME_PG_TEST_URL, max: 3 })
 const ackPhases = new Set()
+let lastQueryPhase = "none"
 function ackPhase(name) {
   if (mode === "recover-unknown-ack-lost" && !ackPhases.has(name)) {
     ackPhases.add(name)
     process.stdout.write(`${name}\n`)
   }
+}
+function queryPhase(sql) {
+  if (sql === "BEGIN") return "begin"
+  if (sql === "COMMIT") return "commit"
+  if (sql === "ROLLBACK") return "rollback"
+  if (typeof sql !== "string") return "other"
+  const statement = sql.trim()
+  if (statement.startsWith("SELECT pg_advisory_xact_lock")) return "chronology"
+  if (statement.includes('FROM "agent_sessions"') && statement.includes("FOR UPDATE")) return "session_lock"
+  if (statement.includes('FROM "agent_turns"') && statement.includes("FOR UPDATE")) return "turn_lock"
+  if (statement.includes('FROM "sub_agent_tasks"') && statement.includes("FOR UPDATE")) return "root_lock"
+  if (statement.includes('FROM "agent_steps"')) return "step_read"
+  if (statement.includes("cognitive.agenda")) return "agenda_read"
+  if (statement.includes("model.started")) return "model_evidence"
+  if (statement.startsWith('INSERT INTO "agent_events"')) return "event_write"
+  if (statement.startsWith('UPDATE "agent_steps"')) return "step_write"
+  if (statement.startsWith('UPDATE "agent_turns"')) return "turn_write"
+  if (statement.startsWith('UPDATE "sub_agent_tasks"')) return "root_write"
+  if (statement.startsWith('UPDATE "agent_inputs"')) return "input_write"
+  if (statement.includes('FROM "agent_outbox"')) return "outbox_read"
+  if (statement.includes('FROM "agent_items"')) return "item_read"
+  if (statement.includes('FROM "agent_wait_conditions"')) return "wait_read"
+  if (statement.includes('FROM "agent_events"')) return "event_read"
+  return "other"
 }
 function safeFailurePhase(error) {
   if (error && typeof error === "object" && error.name === "ProviderResultUnknownTerminalError") {
@@ -33,7 +58,11 @@ function safeFailurePhase(error) {
   const message = error && typeof error === "object" && typeof error.message === "string" ? error.message : ""
   const code = error && typeof error === "object" && typeof error.code === "string" ? error.code : ""
   if (/^[0-9A-Z]{5}$/.test(code)) return "ACK_PHASE_FAILURE_DATABASE"
-  return known.get(code) ?? known.get(message) ?? "ACK_PHASE_FAILURE_OTHER"
+  if (code === "persistence_conflict") return "ACK_PHASE_FAILURE_PERSISTENCE_CONFLICT"
+  if (error && typeof error === "object" && error.name === "SessionPauseRequestedError") return "ACK_PHASE_FAILURE_SESSION_PAUSED"
+  if (error && typeof error === "object" && error.name === "TurnEnginePersistenceConflict") return "ACK_PHASE_FAILURE_OWNER_CONFLICT"
+  if (error && typeof error === "object" && error.name === "TurnEngineError") return "ACK_PHASE_FAILURE_ENGINE_CONFLICT"
+  return known.get(code) ?? known.get(message) ?? `ACK_PHASE_FAILURE_AFTER_${lastQueryPhase.toUpperCase()}`
 }
 if (input.loseTerminalCommitAck === true) {
   const connect = pool.connect.bind(pool)
@@ -42,7 +71,10 @@ if (input.loseTerminalCommitAck === true) {
     const query = client.query.bind(client)
     let terminalWrite = false
     client.query = async (sql, ...args) => {
-      const result = await query(sql, ...args)
+      const phase = queryPhase(sql)
+      let result
+      try { result = await query(sql, ...args) } catch (error) { lastQueryPhase = phase; throw error }
+      lastQueryPhase = phase
       const statement = typeof sql === "string" ? sql.trim() : ""
       if (statement === "BEGIN") ackPhase("ACK_PHASE_BEGIN")
       if (statement.startsWith("SELECT pg_advisory_xact_lock")) ackPhase("ACK_PHASE_CHRONOLOGY_LOCK")
