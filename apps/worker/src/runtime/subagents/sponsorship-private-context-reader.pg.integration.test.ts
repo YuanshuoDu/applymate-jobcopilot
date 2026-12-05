@@ -947,10 +947,14 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
       expect(guardTransactions.some(txid => candidateTransactions.includes(txid))).toBe(false)
       expect(guardTransactions.length).toBeGreaterThanOrEqual(5)
       const saved = await db.query<{ status: string; finalResponse: string; rootStatus: string; terminalEvents: number; finalItems: number }>(`SELECT turn."status", turn."finalResponse",
-        root."status" AS "rootStatus", (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."turnId" = turn."id" AND event."type" = 'turn.completed') AS "terminalEvents",
-        (SELECT COUNT(*)::int FROM "agent_items" AS item WHERE item."turnId" = turn."id" AND item."phase" = 'final_answer') AS "finalItems"
+        root."status" AS "rootStatus", (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId" = turn."sessionId"
+          AND event."turnId" = turn."id" AND event."taskId" = root."id" AND event."type" = 'turn.completed') AS "terminalEvents",
+        (SELECT COUNT(*)::int FROM "agent_items" AS item WHERE item."sessionId" = turn."sessionId" AND item."turnId" = turn."id"
+          AND item."taskId" = root."id" AND item."type" = 'agent_message' AND item."phase" = 'final_answer') AS "finalItems"
         FROM "agent_turns" AS turn JOIN "sub_agent_tasks" AS root ON root."id" = turn."rootTaskId"
-        WHERE turn."id" = $1 AND turn."userId" = $2`, [value.turnId, value.userId])
+          AND root."sessionId" = turn."sessionId" AND root."turnId" = turn."id" AND root."rootTaskId" = root."id"
+        WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3 AND root."id" = $4`,
+      [value.turnId, value.sessionId, value.userId, root.id])
       expect(saved.rows).toHaveLength(1)
       expect(saved.rows[0]).toMatchObject({ status: "completed", rootStatus: "completed", terminalEvents: 1, finalItems: 1 })
       expect(saved.rows[0]?.finalResponse).toBe(terminalInput(terminalBinding).response)
