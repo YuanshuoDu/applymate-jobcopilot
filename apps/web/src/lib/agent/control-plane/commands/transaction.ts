@@ -7,6 +7,7 @@ import type { ObjectiveSponsorshipTargetCountry } from "@jobcopilot/shared"
 import { appendAgentEventWithOutboxInTransaction } from "../../session/fact-store"
 import { readRootOutputTokenBudgetSnapshot } from "../root-output-token-budget"
 import { activeTurnChanged, sessionNotFound } from "./errors"
+import { persistedRetryHasExactSponsorshipCountry } from "./retry-input"
 import type { CommandDisposition, CommandIdentity, InterruptDisposition, ObjectiveVerificationRequirements, SelectedJobPreparationScope, ServerAgentTurnIntent } from "./types"
 
 export { fallbackDisposition, findExistingCommand } from "./existing-command"
@@ -92,7 +93,7 @@ function actorFor(source: TurnSource): "user" | "system" { return source === "us
 
 export async function createRootTurn(
   tx: CommandTransaction,
-  command: CommandIdentity,
+  command: CommandIdentity & { targetTurnId?: string },
   content: InputContentPart[],
   explicitGoal?: string,
   selectedJobPreparation?: SelectedJobPreparationScope,
@@ -104,7 +105,18 @@ export async function createRootTurn(
   const goal = explicitGoal ?? (content.filter((part) => part.type === "text").map((part) => part.text).join("\n").trim() || "Process the provided content")
   const selectedJobBatch = command.source === "user" && intent?.kind === SELECTED_JOB_BATCH_PREPARATION_INTENT.kind && intent.version === SELECTED_JOB_BATCH_PREPARATION_INTENT.version && verifiedShortlistSelection !== undefined && selectedJobPreparation === undefined && verificationRequirements === undefined && sponsorshipTargetCountry === undefined
   if ((intent?.kind === SELECTED_JOB_BATCH_PREPARATION_INTENT.kind || verifiedShortlistSelection !== undefined) && !selectedJobBatch) throw new Error("selected_job_batch_turn_binding_invalid")
-  if (sponsorshipTargetCountry !== undefined && (command.source !== "user" || intent?.kind !== OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.kind || intent.version !== OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.version)) throw new Error("objective_sponsorship_target_country_turn_binding_invalid")
+  const retryTargetTurnId = command.targetTurnId
+  const retryCountryMatches = sponsorshipTargetCountry !== undefined && retryTargetTurnId !== undefined
+    ? await tx.agentTurn.findFirst({
+      where: { id: retryTargetTurnId, sessionId: command.sessionId, userId: command.userId },
+      select: { input: true },
+    }).then((predecessor) => predecessor !== null && persistedRetryHasExactSponsorshipCountry(
+      retryTargetTurnId, predecessor.input, sponsorshipTargetCountry,
+    ))
+    : false
+  const objectiveIntent = intent?.kind === OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.kind && intent.version === OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.version
+  const retryCountryRequired = command.source !== "user" || retryTargetTurnId !== undefined
+  if (sponsorshipTargetCountry !== undefined && (!objectiveIntent || (retryCountryRequired && !retryCountryMatches))) throw new Error("objective_sponsorship_target_country_turn_binding_invalid")
   const turn = await tx.agentTurn.create({
     data: {
       id: randomUUID(),

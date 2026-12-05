@@ -82,6 +82,17 @@ export function parsePersistedRetryContent(turnId: string, value: unknown): {
   }
 }
 
+export function persistedRetryHasExactSponsorshipCountry(turnId: string, value: unknown, country: unknown): boolean {
+  const requested = parseObjectiveSponsorshipTargetCountry(country)
+  if (!requested) return false
+  try {
+    const persisted = parsePersistedRetryContent(turnId, value).sponsorshipTargetCountry
+    return persisted?.schemaVersion === requested.schemaVersion && persisted.countryCode === requested.countryCode
+  } catch {
+    return false
+  }
+}
+
 function parseSelectedJobPreparation(value: unknown): { jobId: string } | null {
   if (!isRecord(value) || !exactKeys(value, ['jobId']) || !boundedString(value.jobId, 256)) return null
   return { jobId: value.jobId }

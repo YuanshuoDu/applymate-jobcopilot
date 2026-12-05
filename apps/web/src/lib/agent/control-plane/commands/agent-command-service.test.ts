@@ -1249,7 +1249,7 @@ describe("AgentCommandService", () => {
     expect(fake.state.active?.input).toMatchObject({ goal: "Retry discovery", content, intent })
   })
 
-  it("preserves the selected sponsorship country and exact budget snapshot on an Objective retry", async () => {
+  it.each(["user", "automation"] as const)("preserves the selected sponsorship country and exact budget snapshot for a %s retry", async (source) => {
     const sponsorshipTargetCountry = {
       schemaVersion: "agent-harness.v2.objective-sponsorship-target-country.v1",
       countryCode: "IE",
@@ -1262,10 +1262,10 @@ describe("AgentCommandService", () => {
     }
     const predecessorBudget = { limits: { maxOutputTokens: 32, maxSteps: 7 }, executionPolicy: { source: "server" } }
     const fake = makeDb({ retryTarget: {
-      ...retryTarget("failed", input, "user", "canonical_task_graph"), budgetSnapshot: predecessorBudget,
+      ...retryTarget("failed", input, source, "canonical_task_graph"), budgetSnapshot: predecessorBudget,
     } })
 
-    await new AgentCommandService(fake.db).retry(retryCommand("retry_objective_country"))
+    await new AgentCommandService(fake.db).retry(retryCommand("retry_objective_country", 4, source))
 
     expect(fake.state.active).toMatchObject({
       input: {
@@ -1275,6 +1275,34 @@ describe("AgentCommandService", () => {
       },
       budgetSnapshot: predecessorBudget,
     })
+    expect(fake.tx.agentTurn.findFirst).toHaveBeenCalledWith({
+      where: { id: "turn_failed", sessionId: "session_1", userId: "user_1" },
+      select: { input: true },
+    })
+  })
+
+  it("ignores a country injected outside an automation retry predecessor", async () => {
+    const persistedCountry = {
+      schemaVersion: "agent-harness.v2.objective-sponsorship-target-country.v1",
+      countryCode: "IE",
+    } as const
+    const injectedCountry = { ...persistedCountry, countryCode: "US" } as const
+    const input = {
+      goal: "Find eligible roles",
+      content: [...content],
+      intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT,
+      sponsorshipTargetCountry: persistedCountry,
+    }
+    const fake = makeDb({ retryTarget: retryTarget("failed", input, "automation", "canonical_task_graph") })
+    const injectedCommand = {
+      ...retryCommand("retry_automation_injected_country", 4, "automation"),
+      sponsorshipTargetCountry: injectedCountry,
+    }
+
+    await new AgentCommandService(fake.db).retry(injectedCommand)
+
+    expect(fake.state.active?.input).toMatchObject({ sponsorshipTargetCountry: persistedCountry })
+    expect(fake.state.active?.input).not.toMatchObject({ sponsorshipTargetCountry: injectedCountry })
   })
   it("preserves objective intent and verification requirements on the retry successor", async () => {
     vi.stubEnv("AGENT_OBJECTIVE_LOCATION_VERIFICATION_ENABLED", "0")
