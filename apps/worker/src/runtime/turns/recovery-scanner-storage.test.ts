@@ -90,7 +90,9 @@ function gatePool(rows: Record<string, unknown>[], checkpoint = "gate", nextStag
 
 describe("recovery scanner persistence helpers", () => {
   it("locks an open session and verifies Turn lineage before persisting a reset dispatch", async () => {
-    const fake = fakePool(sql => sql.startsWith('SELECT "id","topic"') && sql.includes('"idempotencyKey"=$1')
+    const fake = fakePool(sql => sql.includes('active_app."fillTurnId"=turn."id"')
+      ? { rows: [], rowCount: 0 }
+      : sql.startsWith('SELECT "id","topic"') && sql.includes('"idempotencyKey"=$1')
       ? { rows: [] } : { rows: [{ id: "turn-1" }], rowCount: 1 })
     await persistTurnDispatch(fake.pool, payload, true)
 
@@ -102,6 +104,7 @@ describe("recovery scanner persistence helpers", () => {
     expect(sessionLock).toBeGreaterThan(0)
     expect(turnLineage).toBeGreaterThan(sessionLock)
     expect(dispatchWrite).toBeGreaterThan(turnLineage)
+    expect(sql.some(text => text.includes('active_app."fillTurnId"=turn."id"'))).toBe(true)
     expect(fake.calls[dispatchWrite]?.[1]).toEqual(expect.arrayContaining(["session-1", "turn-dispatch:turn-1"]))
     expect(sql.at(-1)).toBe("COMMIT")
   })

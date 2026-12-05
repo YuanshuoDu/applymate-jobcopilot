@@ -273,6 +273,7 @@ function fakePool(options: FakeOptions = {}) {
         const row = dispatchRows.find(candidate => candidate.idempotencyKey === String(params?.[0]))
         return row ? { rows: [{ aggregateId: row.aggregateId, topic: row.topic ?? "agent.turn.dispatch" }], rowCount: 1 } : { rows: [], rowCount: 0 }
       }
+      if (sql.includes('active_app."fillTurnId"=turn."id"')) return { rows: [], rowCount: 0 }
       if (sql.includes('SELECT turn."id"') && sql.includes('FROM "agent_turns"')) return { rows: turn ? [{ id: currentWakeup.turnId }] : [], rowCount: turn ? 1 : 0 }
       if (sql.includes('SELECT turn."userId"')) {
         const selected = params?.[0] === options.queuedTurnId

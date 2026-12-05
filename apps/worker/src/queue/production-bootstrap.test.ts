@@ -454,13 +454,20 @@ function durableCompositionPool(input: {
         return response<T>([], 1)
       }
 
-      if (sql.includes('SELECT TRUE AS "privateCompletion" FROM "agent_outbox" WHERE "idempotencyKey" IN ($1, $2) LIMIT 1')) {
+      if (sql.includes('AS "privateCompletion"') && sql.includes('AS "activeReviewedFillReclaim"')
+        && sql.includes('AS "capturedReviewedFillGeneration"')) {
         const turnId = state.turn.id
         if (params[0] !== `reviewed-fill-terminal-only:${turnId}`
-          || params[1] !== `reviewed-fill-terminal-only-recovery:${turnId}`) {
+          || params[1] !== `reviewed-fill-terminal-only-recovery:${turnId}`
+          || params[2] !== `active-reviewed-fill-reclaim:v1:${turnId}:`
+          || params[3] !== turnId || params[4] !== state.turn.sessionId || params[5] !== state.turn.userId) {
           throw new Error("Unexpected private completion scope in durable composition fixture")
         }
-        return response<T>([])
+        return response<T>([{
+          privateCompletion: state.outbox.some(item => [params[0], params[1]].includes(item.idempotencyKey)),
+          activeReviewedFillReclaim: state.outbox.some(item => String(item.idempotencyKey).startsWith(String(params[2]))),
+          capturedReviewedFillGeneration: false,
+        }])
       }
       if (sql.includes('SELECT "id", "topic", "aggregateId", "idempotencyKey", "payload" FROM "agent_outbox"')) {
         return response<T>(state.outbox.filter(item => String(item.idempotencyKey) === String(params[0])))

@@ -180,10 +180,18 @@ class IntegrationPg {
     this.calls.push(sql)
     const trimmed = sql.trim()
     if (/^(BEGIN|COMMIT|ROLLBACK)$/.test(trimmed) || sql.includes("set_config")) return { rows: [], rowCount: 0 }
-    if (trimmed === 'SELECT TRUE AS "privateCompletion" FROM "agent_outbox" WHERE "idempotencyKey" IN ($1, $2) LIMIT 1') {
-      const found = this.hasReservedOutboxKey(values)
+    if (trimmed.startsWith('SELECT EXISTS (SELECT 1 FROM "agent_outbox" WHERE "idempotencyKey" IN ($1, $2)) AS "privateCompletion",')) {
+      const [receiptKey, recoveryKey, activePrefix, turnId, sessionId, userId] = values
+      if (values.length !== 6 || turnId !== this.state.turn.id || sessionId !== this.state.turn.sessionId
+        || userId !== this.state.turn.userId || receiptKey !== applicationFillTerminalOnlyReceiptKey(this.state.turn.id)
+        || recoveryKey !== applicationFillTerminalOnlyRecoveryKey(this.state.turn.id)
+        || activePrefix !== `active-reviewed-fill-reclaim:v1:${this.state.turn.id}:`) {
+        throw new Error("Unexpected private completion scope in coordination fixture")
+      }
+      const found = this.hasReservedOutboxKey([receiptKey, recoveryKey])
+      const activeReviewedFillReclaim = this.outbox.some(row => row.idempotencyKey.startsWith(String(activePrefix)))
       this.afterPrivateCompletionRead?.()
-      return found ? { rows: [{ privateCompletion: true }], rowCount: 1 } : { rows: [], rowCount: 0 }
+      return { rows: [{ privateCompletion: found, activeReviewedFillReclaim, capturedReviewedFillGeneration: false }], rowCount: 1 }
     }
     if (sql.includes('SELECT clock_timestamp() AS "checkedAt"')) return { rows: [{ checkedAt: NOW }], rowCount: 1 }
     if (sql.includes('MIN(COALESCE(wait."nextReconcileAt", wait."suspendedAt"))')) {

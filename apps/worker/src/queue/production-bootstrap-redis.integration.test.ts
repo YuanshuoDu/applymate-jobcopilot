@@ -120,13 +120,18 @@ function createSqlFixture(ids: { turnId: string; sessionId: string; userId: stri
         }
         return none
       }
-      if (normalizedSql === 'SELECT TRUE AS "privateCompletion" FROM "agent_outbox" WHERE "idempotencyKey" IN ($1, $2) LIMIT 1') {
-        if (values.length !== 2 || !values.every(value => typeof value === "string")) {
-          throw new Error("Turn claim fixture expected two private completion keys")
+      if (normalizedSql.startsWith('SELECT EXISTS (SELECT 1 FROM "agent_outbox" WHERE "idempotencyKey" IN ($1, $2)) AS "privateCompletion",')) {
+        const [receiptKey, recoveryKey, activePrefix, turnId, sessionId, userId] = values
+        if (values.length !== 6 || turnId !== state.turn.id || sessionId !== state.turn.sessionId || userId !== state.turn.userId
+          || receiptKey !== `reviewed-fill-terminal-only:${turnId}`
+          || recoveryKey !== `reviewed-fill-terminal-only-recovery:${turnId}`
+          || activePrefix !== `active-reviewed-fill-reclaim:v1:${turnId}:`) {
+          throw new Error("Turn claim fixture expected the exact bounded private marker scope")
         }
-        const found = state.outbox && values.includes(state.outbox.idempotencyKey)
+        const found = state.outbox && [receiptKey, recoveryKey].includes(state.outbox.idempotencyKey)
+        const activeReviewedFillReclaim = state.outbox?.idempotencyKey.startsWith(String(activePrefix)) === true
         state.afterPrivateCompletionRead?.()
-        return found ? { rows: [{ privateCompletion: true }], rowCount: 1 } : none
+        return { rows: [{ privateCompletion: found === true, activeReviewedFillReclaim, capturedReviewedFillGeneration: false }], rowCount: 1 }
       }
       const modeLookupShape = normalizedSql.startsWith('SELECT turn."id", turn."source", turn."executionMode" FROM "agent_turns" AS turn')
         ? "id-source-mode"
