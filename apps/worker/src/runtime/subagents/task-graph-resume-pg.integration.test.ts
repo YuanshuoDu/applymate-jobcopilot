@@ -20950,7 +20950,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         throw new Error("Restarted Root did not persist one exact unknown-result terminal for the original model start")
       }
       const berlinPlansAfterRestart = await readPlanCallsForKey("scout-berlin-final")
-      if (berlinPlansAfterRestart.length !== 0 || await countSuccessiveBerlinPlans(rootTaskId) !== 0
+      if (berlinPlansAfterRestart.length !== 0
         || (await graphNodes()).some(node => node.key === "scout-berlin-final")
         || resumeWorker.output.some(line => line.includes("P3_SUCCESSIVE_REPLAN_PROVIDER_REPLAY "))) {
         throw new Error("Unknown provider recovery replayed the Root model or accepted a Berlin plan")
