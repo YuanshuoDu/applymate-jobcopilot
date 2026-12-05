@@ -13,62 +13,83 @@ export type ActiveReviewedFillDispatchCandidate = Readonly<{
   id: string; aggregateId: string; topic: string; idempotencyKey: string; payload: unknown
   attemptCount: number; publishedAt: null; lastError: string | null
 }>
+export type ActiveReviewedFillDispatchNomination = Readonly<{ userId: string; sessionId: string; turnId: string; dispatchId: string }>
+type DeliveryInput = Readonly<{
+  pool: LeasePool; queue: TurnDispatchQueue
+  candidate: ActiveReviewedFillDispatchCandidate | ActiveReviewedFillDispatchNomination
+  payload?: TurnJobPayload; reserved: boolean; markGenericAddFailure: () => Promise<void>
+}>
 export type ActiveReviewedFillDispatchResult = "skipped" | "published" | "poisoned" | "use-generic"
 
 /** Publishes under the opt-in source→Session→Turn→outbox fence; the job payload still grants no authority. */
-export async function dispatchWithActiveReviewedFillFence(input: Readonly<{
-  pool: LeasePool; queue: TurnDispatchQueue; candidate: ActiveReviewedFillDispatchCandidate
-  payload: TurnJobPayload; reserved: boolean; markGenericAddFailure: () => Promise<void>
-}>): Promise<ActiveReviewedFillDispatchResult> {
-  if (hasReservedTurnDispatchOwner(input.candidate.payload) !== input.reserved) return "skipped"
-  const payload = parseTurnJobPayload(input.payload)
-  if (!payload || !isDeepStrictEqual(payload, input.payload) || !isDeepStrictEqual(input.candidate.payload, payload)) {
+export async function dispatchWithActiveReviewedFillFence(input: DeliveryInput): Promise<ActiveReviewedFillDispatchResult> {
+  const nomination = isNomination(input.candidate) ? input.candidate : null
+  const ordinary = nomination ? null : input.candidate as ActiveReviewedFillDispatchCandidate
+  if (nomination ? !input.reserved : hasReservedTurnDispatchOwner(ordinary!.payload) !== input.reserved) return "skipped"
+  let payload = nomination ? null : parseTurnJobPayload(input.payload)
+  let candidate = ordinary
+  if (!nomination && (!payload || !isDeepStrictEqual(payload, input.payload)
+    || !isDeepStrictEqual(candidate!.payload, payload))) {
     return input.reserved ? "skipped" : "use-generic"
   }
   let queueAddStarted = false, queueAddFailed = false, queueAddFailure: unknown
   try {
     return await withTransaction(input.pool, async client => {
-      const owner = await readOwnerHint(client, payload)
+      const owner = nomination ? { userId: nomination.userId } : await readOwnerHint(client, payload!)
       if (!owner) return input.reserved ? "skipped" : "use-generic"
       await acquireSourceMaterialFence(client, [owner.userId])
       await client.query("SELECT set_config('app.user_id',$1,true)", [owner.userId])
       const session = await client.query<Row>(`SELECT session."id",session."userId" FROM "agent_sessions" AS session
-        WHERE session."id"=$1 AND session."userId"=$2 AND ${RUNNABLE_SESSION} FOR UPDATE`, [payload.sessionId, owner.userId])
-      if (session.rows.length !== 1 || session.rows[0]?.id !== payload.sessionId || session.rows[0]?.userId !== owner.userId) return "skipped"
+        WHERE session."id"=$1 AND session."userId"=$2 AND ${RUNNABLE_SESSION} FOR UPDATE`,
+      [nomination?.sessionId ?? payload!.sessionId, owner.userId])
+      if (session.rows.length !== 1 || session.rows[0]?.id !== (nomination?.sessionId ?? payload!.sessionId)
+        || session.rows[0]?.userId !== owner.userId) return "skipped"
+      const sessionId = nomination?.sessionId ?? payload!.sessionId
+      const turnId = nomination?.turnId ?? payload!.turnId
       const turns = await client.query<Row>(`SELECT "id","sessionId","userId","rootTaskId","source","executionMode","status",
         "leaseOwnerId","leaseStartedAt","leaseExpiresAt","leaseVersion","revision","completedAt"
-        FROM "agent_turns" WHERE "id"=$1 AND "sessionId"=$2 AND "userId"=$3 FOR UPDATE`,
-      [payload.turnId, payload.sessionId, owner.userId])
+        FROM "agent_turns" WHERE "id"=$1 AND "sessionId"=$2 AND "userId"=$3 FOR UPDATE`, [turnId, sessionId, owner.userId])
       const turn = turns.rows[0]
       const dispatches = await client.query<Row>(`SELECT "id","topic","aggregateId","idempotencyKey","payload","attemptCount","publishedAt","lastError"
-        FROM "agent_outbox" WHERE "id"=$1 FOR UPDATE`, [input.candidate.id])
+        FROM "agent_outbox" WHERE "id"=$1${nomination ? ' AND "aggregateId"=$2 AND "topic"=$3 AND "publishedAt" IS NULL LIMIT 2' : ""} FOR UPDATE`,
+      nomination ? [nomination.dispatchId, sessionId, TURN_DISPATCH_TOPIC] : [candidate!.id])
       const dispatch = dispatches.rows[0]
-      if (!storedRowMatches(dispatches.rows, dispatch, input.candidate, payload)) return "skipped"
-      if (turns.rows.length !== 1 || !turn || turn.id !== payload.turnId
-        || turn.sessionId !== payload.sessionId || turn.userId !== owner.userId) {
+      if (nomination) {
+        payload = parseTurnJobPayload(dispatch?.payload)
+        if (dispatches.rows.length !== 1 || !dispatch || dispatch.id !== nomination.dispatchId
+          || !payload || payload.turnId !== nomination.turnId || payload.sessionId !== nomination.sessionId
+          || !hasReservedTurnDispatchOwner(payload)) return "skipped"
+        candidate = {
+          id: dispatch.id as string, aggregateId: dispatch.aggregateId as string, topic: dispatch.topic as string,
+          idempotencyKey: dispatch.idempotencyKey as string, payload: dispatch.payload, attemptCount: dispatch.attemptCount as number,
+          publishedAt: null, lastError: dispatch.lastError as string | null,
+        }
+      } else if (!storedRowMatches(dispatches.rows, dispatch, candidate!, payload!)) return "skipped"
+      if (turns.rows.length !== 1 || !turn || turn.id !== turnId
+        || turn.sessionId !== sessionId || turn.userId !== owner.userId) {
         if (input.reserved) return "skipped"
-        await quarantine(client, input.candidate.id)
+        await quarantine(client, candidate!.id)
         return "poisoned"
       }
 
       if (input.reserved) {
         const reclaim = await readActiveReviewedFillReclaimReceipt(client, {
-          userId: owner.userId, sessionId: payload.sessionId, turnId: payload.turnId,
+          userId: owner.userId, sessionId, turnId,
         })
-        if (!reclaim || payload.ownerId !== activeReviewedFillRecoveryOwner(reclaim.outboxId)) return "skipped"
+        if (!reclaim || payload!.ownerId !== activeReviewedFillRecoveryOwner(reclaim.outboxId)) return "skipped"
         const link = await readActiveReviewedFillDispatchLinkForClaim(client, reclaim)
-        if (!link || !matchesPrivateDispatch(dispatch!, input.candidate, payload, link)
+        if (!link || !matchesPrivateDispatch(dispatch!, candidate!, payload!, link)
           || !matchesQueuedTurn(turn, link)) return "skipped"
       } else {
         if (await hasActiveReviewedFillSubmitGenerationCapture(client, {
-          userId: owner.userId, sessionId: payload.sessionId, turnId: payload.turnId,
+          userId: owner.userId, sessionId, turnId,
         })) return "skipped"
         if (turn.source === "automation" && turn.executionMode !== "canonical_task_graph") return "skipped"
       }
 
       queueAddStarted = true
       try {
-        await input.queue.add("turn", payload, { jobId: turnJobId(payload.turnId, input.candidate.attemptCount), attempts: 5 })
+        await input.queue.add("turn", payload!, { jobId: turnJobId(payload!.turnId, candidate!.attemptCount), attempts: 5 })
       } catch (error: unknown) {
         queueAddFailed = true
         queueAddFailure = error
@@ -80,10 +101,10 @@ export async function dispatchWithActiveReviewedFillFence(input: Readonly<{
           AND "payload"=$5::jsonb AND "attemptCount"=$6 AND "publishedAt" IS NULL
           AND "lastError" IS NOT DISTINCT FROM $7
         RETURNING "id","attemptCount","publishedAt"`,
-      [input.candidate.id, TURN_DISPATCH_TOPIC, payload.sessionId, turnDispatchKey(payload.turnId),
-        JSON.stringify(payload), input.candidate.attemptCount, input.reserved ? null : input.candidate.lastError])
-      if (ack.rowCount !== 1 || ack.rows.length !== 1 || ack.rows[0]?.id !== input.candidate.id
-        || ack.rows[0]?.attemptCount !== input.candidate.attemptCount + 1 || ack.rows[0]?.publishedAt == null) {
+      [candidate!.id, TURN_DISPATCH_TOPIC, payload!.sessionId, turnDispatchKey(payload!.turnId),
+        JSON.stringify(payload), candidate!.attemptCount, input.reserved ? null : candidate!.lastError])
+      if (ack.rowCount !== 1 || ack.rows.length !== 1 || ack.rows[0]?.id !== candidate!.id
+        || ack.rows[0]?.attemptCount !== candidate!.attemptCount + 1 || ack.rows[0]?.publishedAt == null) {
         throw new Error("turn_dispatch_ack_unconfirmed")
       }
       return "published"
@@ -99,6 +120,10 @@ export async function dispatchWithActiveReviewedFillFence(input: Readonly<{
       : new Error("turn_dispatch_delivery_uncertain", { cause: error })
     throw error
   }
+}
+
+function isNomination(value: ActiveReviewedFillDispatchCandidate | ActiveReviewedFillDispatchNomination): value is ActiveReviewedFillDispatchNomination {
+  return "dispatchId" in value
 }
 
 async function readOwnerHint(client: Pick<PoolClient, "query">, payload: TurnJobPayload): Promise<{ userId: string } | null> {

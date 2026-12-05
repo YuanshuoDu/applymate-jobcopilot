@@ -40,18 +40,21 @@ const link = {
 function makeDb(ack = true, dispatchRow: Record<string, unknown> = candidate) {
   const events = state.events
   const client = {
-    query: vi.fn(async (sql: string) => {
+    query: vi.fn(async (sql: string, values?: unknown[]) => {
       if (sql === "BEGIN" || sql === "COMMIT" || sql === "ROLLBACK") { events.push(sql); return { rows: [], rowCount: 1 } }
       if (sql.includes("SELECT turn.\"userId\"")) { events.push("owner"); return { rows: [{ userId: "user-1" }], rowCount: 1 } }
       if (sql.includes("set_config")) { events.push("guc"); return { rows: [], rowCount: 1 } }
-      if (sql.includes("FROM \"agent_sessions\"")) { events.push("session"); return { rows: [{ id: "session-1", userId: "user-1" }], rowCount: 1 } }
+      if (sql.includes("FROM \"agent_sessions\"")) {
+        events.push("session")
+        return values?.[1] === "user-1" ? { rows: [{ id: "session-1", userId: "user-1" }], rowCount: 1 } : { rows: [], rowCount: 0 }
+      }
       if (sql.includes("FROM \"agent_turns\"")) {
         events.push("turn")
         return { rows: [{ id: "turn-1", sessionId: "session-1", userId: "user-1", rootTaskId: "root-1",
           source: "user", executionMode: "canonical_task_graph", status: "queued", leaseOwnerId: null,
           leaseStartedAt: null, leaseExpiresAt: null, leaseVersion: 9, revision: 7, completedAt: null }], rowCount: 1 }
       }
-      if (sql.includes("FROM \"agent_outbox\" WHERE \"id\"=$1 FOR UPDATE")) { events.push("outbox"); return { rows: [dispatchRow], rowCount: 1 } }
+      if (sql.includes("FROM \"agent_outbox\" WHERE \"id\"=$1")) { events.push("outbox"); return { rows: [dispatchRow], rowCount: 1 } }
       if (sql.startsWith("UPDATE \"agent_outbox\"")) { events.push("ack"); return { rows: ack ? [{ id: candidate.id, attemptCount: 5, publishedAt: new Date() }] : [], rowCount: ack ? 1 : 0 } }
       if (sql.startsWith("UPDATE \"agent_outbox\" SET")) { events.push("quarantine"); return { rows: [], rowCount: 1 } }
       return { rows: [], rowCount: 1 }
@@ -79,6 +82,33 @@ describe("active reviewed Fill linked dispatch delivery", () => {
     expect(state.events).not.toContain("quarantine")
     expect(readActiveReviewedFillReclaimReceipt).toHaveBeenCalledWith(fake.client, { userId: "user-1", sessionId: "session-1", turnId: "turn-1" })
     expect(readActiveReviewedFillDispatchLinkForClaim).toHaveBeenCalledWith(fake.client, reclaim)
+  })
+
+  it("uses a bounded identity hint only to enter the tenant fence before rereading the reserved row", async () => {
+    const fake = makeDb(), queue = { add: vi.fn().mockResolvedValue(undefined) }
+    const nominated = { userId: "user-1", sessionId: "session-1", turnId: "turn-1", dispatchId: candidate.id }
+    await expect(dispatchWithActiveReviewedFillFence({ ...input(fake, queue), candidate: nominated, payload: undefined }))
+      .resolves.toBe("published")
+
+    expect(queue.add).toHaveBeenCalledWith("turn", payload, { jobId: turnJobId("turn-1", 4), attempts: 5 })
+    expect(state.events).not.toContain("owner")
+    expect(state.events.indexOf("source:user-1")).toBeLessThan(state.events.indexOf("guc"))
+    expect(state.events.indexOf("guc")).toBeLessThan(state.events.indexOf("session"))
+    expect(state.events.indexOf("session")).toBeLessThan(state.events.indexOf("turn"))
+    expect(state.events.indexOf("turn")).toBeLessThan(state.events.indexOf("outbox"))
+  })
+
+  it("does not queue a nominated row when the owner or dispatch identity fails locked reread", async () => {
+    const queue = { add: vi.fn() }
+    const foreign = makeDb()
+    await expect(dispatchWithActiveReviewedFillFence({ ...input(foreign, queue),
+      candidate: { userId: "user-2", sessionId: "session-1", turnId: "turn-1", dispatchId: candidate.id }, payload: undefined }))
+      .resolves.toBe("skipped")
+    const mismatch = makeDb()
+    await expect(dispatchWithActiveReviewedFillFence({ ...input(mismatch, queue),
+      candidate: { userId: "user-1", sessionId: "session-1", turnId: "turn-1", dispatchId: "dispatch-other" }, payload: undefined }))
+      .resolves.toBe("skipped")
+    expect(queue.add).not.toHaveBeenCalled()
   })
 
   it("leaves missing or generation-mismatched links pending", async () => {

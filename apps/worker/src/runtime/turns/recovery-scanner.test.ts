@@ -45,6 +45,10 @@ function pool(
       calls.push([sql, params])
       if (sql.includes("current_setting")) return { rows: [{ value: "" }], rowCount: 1 }
       if (sql.includes("set_config")) return { rows: [], rowCount: 1 }
+      if (sql.includes("nominate_active_reviewed_fill_expired_turn_candidates")) return {
+        rows: [{ userId: "user_1", sessionId: "session_1", turnId: "turn_1" }], rowCount: 1,
+      }
+      if (sql.includes("nominate_active_reviewed_fill_pending_dispatch_candidates")) return { rows: [], rowCount: 0 }
       if (sql.startsWith('SELECT turn."id",turn."sessionId",turn."userId"')) return open
         ? { rows: [{ id: "turn_1", sessionId: "session_1", userId: "user_1" }], rowCount: 1 }
         : { rows: [], rowCount: 0 }
@@ -160,8 +164,9 @@ describe("Turn recovery scanner", () => {
     })
     const delivery = fake.calls.find(([sql]) => sql.includes('FROM "agent_outbox" AS dispatch')
       && sql.includes('SELECT dispatch."id"'))?.[0] ?? ""
-    expect(delivery).toContain("active-reviewed-fill-recovery:%")
-    expect(delivery).toContain("OR COALESCE(dispatch.\"payload\"->>'ownerId'")
+    expect(delivery).toContain("NOT LIKE 'active-reviewed-fill-recovery:%'")
+    expect(delivery).not.toContain("OR COALESCE(dispatch.\"payload\"->>'ownerId'")
+    expect(fake.calls.some(([sql]) => sql.includes("nominate_active_reviewed_fill_pending_dispatch_candidates"))).toBe(true)
   })
 
   it("keeps periodic recovery default-off", async () => {
@@ -171,6 +176,7 @@ describe("Turn recovery scanner", () => {
 
     expect(activeReviewedFillRecovery.reclaim).not.toHaveBeenCalled()
     expect(activeReviewedFillRedrive.run).not.toHaveBeenCalled()
+    expect(fake.calls.some(([query]) => query.includes("nominate_active_reviewed_fill_"))).toBe(false)
     expect(fake.calls.some(([query]) => query.includes('"application_task_events"'))).toBe(false)
   })
 

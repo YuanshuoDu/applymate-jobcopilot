@@ -8,6 +8,11 @@ const REDRIVE_FUNCTION_OWNER = "applymate_active_fill_redrive_function_owner"
 const REDRIVE_CALLER_ROLE = "applymate_active_fill_redrive_caller"
 const REDRIVE_ROUTINE = "public.nominate_active_reviewed_fill_redrive_candidates(text,integer)"
 const REDRIVE_NOMINATION_SQL = `SELECT user_id,session_id,turn_id,dispatch_id FROM ${REDRIVE_ROUTINE}($1::text,$2::integer)`
+const EXPIRED_ROUTINE = "public.nominate_active_reviewed_fill_expired_turn_candidates(text,timestamptz,integer)"
+const EXPIRED_NOMINATION_SQL = `SELECT user_id,session_id,turn_id FROM ${EXPIRED_ROUTINE}($1::text,$2::timestamptz,$3::integer)`
+const PENDING_ROUTINE = "public.nominate_active_reviewed_fill_pending_dispatch_candidates(text,integer)"
+const PENDING_NOMINATION_SQL = `SELECT user_id,session_id,turn_id,dispatch_id FROM ${PENDING_ROUTINE}($1::text,$2::integer)`
+const NOMINATION_ROUTINES = [REDRIVE_ROUTINE, EXPIRED_ROUTINE, PENDING_ROUTINE] as const
 const redriveNominationInstaller = readFileSync(new URL(
   "../../../../web/prisma/rls/active-reviewed-fill-redrive-nomination.sql", import.meta.url,
 ), "utf8")
@@ -57,6 +62,7 @@ type ProjectionRow = Readonly<{
 }>
 type HintRow = Readonly<{ sessionId: string; turnId: string; userId: string; rootTaskId: string }>
 type NominationRow = Readonly<{ user_id: string; session_id: string; turn_id: string; dispatch_id: string }>
+type ExpiredNominationRow = Readonly<{ user_id: string; session_id: string; turn_id: string }>
 type EventRow = Readonly<{ taskId: string; type: string }>
 
 let admin: Pool | undefined
@@ -65,6 +71,9 @@ let missingGrant: Pool | undefined
 const createdRoles = new Set<string>()
 let redriveCandidates: NominationRow[] = []
 let rejectedCrossAggregateDispatchId = ""
+let expiredCandidates: ExpiredNominationRow[] = []
+let pendingCandidates: NominationRow[] = []
+let rejectedPendingDispatchIds: string[] = []
 let redriveInstallerApplied = false
 
 const OWNER_HINT_SQL = `SELECT session."id" AS "sessionId", turn."id" AS "turnId", session."userId", turn."rootTaskId"
@@ -161,6 +170,87 @@ async function seedRedriveCandidates(): Promise<NominationRow[]> {
   return rows
 }
 
+async function seedRecoveryStageCandidates(): Promise<{ expired: ExpiredNominationRow[]; pending: NominationRow[] }> {
+  const expired: ExpiredNominationRow[] = [], pending: NominationRow[] = []
+  rejectedPendingDispatchIds = []
+  for (const owner of owners) {
+    const expiredTurnId = `lease-review-expired-${owner.sessionId}`
+    await admin!.query(`INSERT INTO "agent_turns" ("id","sessionId","userId","rootTaskId","status","source","executionMode","input",
+        "modelProfileSnapshot","toolPolicySnapshot","budgetSnapshot","leaseOwnerId","leaseStartedAt","leaseExpiresAt","updatedAt")
+      VALUES ($1,$2,$3,NULL,'in_progress','user','canonical_task_graph','{}'::jsonb,'{}'::jsonb,'{}'::jsonb,'{}'::jsonb,
+        'expired-owner',CURRENT_TIMESTAMP-INTERVAL '2 minutes',CURRENT_TIMESTAMP-INTERVAL '1 minute',CURRENT_TIMESTAMP-INTERVAL '2 minutes')`,
+    [expiredTurnId, owner.sessionId, owner.userId])
+    expired.push({ user_id: owner.userId, session_id: owner.sessionId, turn_id: expiredTurnId })
+
+    const wrongModeTurnId = `lease-review-expired-wrong-mode-${owner.sessionId}`
+    await admin!.query(`INSERT INTO "agent_turns" ("id","sessionId","userId","status","source","executionMode","input",
+        "modelProfileSnapshot","toolPolicySnapshot","budgetSnapshot","leaseOwnerId","leaseStartedAt","leaseExpiresAt","updatedAt")
+      VALUES ($1,$2,$3,'in_progress','automation','legacy_pipeline_adapter','{}'::jsonb,'{}'::jsonb,'{}'::jsonb,'{}'::jsonb,
+        'expired-owner',CURRENT_TIMESTAMP-INTERVAL '2 minutes',CURRENT_TIMESTAMP-INTERVAL '1 minute',CURRENT_TIMESTAMP-INTERVAL '2 minutes')`,
+    [wrongModeTurnId, owner.sessionId, owner.userId])
+    const reservedTurnId = `lease-review-expired-reserved-${owner.sessionId}`
+    await admin!.query(`INSERT INTO "agent_turns" ("id","sessionId","userId","status","source","executionMode","input",
+        "modelProfileSnapshot","toolPolicySnapshot","budgetSnapshot","leaseOwnerId","leaseStartedAt","leaseExpiresAt","updatedAt")
+      VALUES ($1,$2,$3,'in_progress','user','canonical_task_graph','{}'::jsonb,'{}'::jsonb,'{}'::jsonb,'{}'::jsonb,
+        'expired-owner',CURRENT_TIMESTAMP-INTERVAL '2 minutes',CURRENT_TIMESTAMP-INTERVAL '1 minute',CURRENT_TIMESTAMP-INTERVAL '2 minutes')`,
+    [reservedTurnId, owner.sessionId, owner.userId])
+    await admin!.query(`INSERT INTO "agent_outbox" ("id","topic","aggregateId","idempotencyKey","payload")
+      VALUES ($1,'unrelated-topic','unrelated-aggregate',$2,$3::jsonb)`,
+    [`lease-review-expired-reserved-${owner.sessionId}`, `turn-dispatch:${reservedTurnId}`,
+      JSON.stringify({ ownerId: `active-reviewed-fill-recovery:reserved-${owner.sessionId}` })])
+
+    const pendingTurnId = `lease-review-pending-turn-${owner.sessionId}`
+    const dispatchId = `lease-review-pending-dispatch-${owner.sessionId}`
+    const dispatchKey = `turn-dispatch:${pendingTurnId}`
+    const dispatchOwnerId = `active-reviewed-fill-recovery:pending-${owner.sessionId}`
+    await admin!.query(`INSERT INTO "agent_turns" ("id","sessionId","userId","status","source","executionMode","input",
+        "modelProfileSnapshot","toolPolicySnapshot","budgetSnapshot","updatedAt")
+      VALUES ($1,$2,$3,'queued','user','canonical_task_graph','{}'::jsonb,'{}'::jsonb,'{}'::jsonb,'{}'::jsonb,CURRENT_TIMESTAMP)`,
+    [pendingTurnId, owner.sessionId, owner.userId])
+    await admin!.query(`INSERT INTO "agent_outbox" ("id","topic","aggregateId","idempotencyKey","payload","attemptCount")
+      VALUES ($1,'agent.turn.dispatch',$2,$3,$4::jsonb,0)`,
+    [dispatchId, owner.sessionId, dispatchKey, JSON.stringify({ turnId: pendingTurnId, sessionId: owner.sessionId, ownerId: dispatchOwnerId })])
+    await admin!.query(`INSERT INTO "agent_outbox" ("id","topic","aggregateId","idempotencyKey","payload")
+      VALUES ($1,'agent.reviewed-fill.active-dispatch-link.v1',$2,$3,$4::jsonb)`,
+    [`lease-review-pending-link-${owner.sessionId}`, owner.sessionId, `active-reviewed-fill-dispatch-link:${dispatchId}`,
+      JSON.stringify({ dispatchId, dispatchKey, dispatchOwnerId })])
+    pending.push({ user_id: owner.userId, session_id: owner.sessionId, turn_id: pendingTurnId, dispatch_id: dispatchId })
+
+    const wrongLinkTurnId = `lease-review-pending-no-link-turn-${owner.sessionId}`
+    const wrongLinkId = `lease-review-pending-no-link-${owner.sessionId}`
+    await admin!.query(`INSERT INTO "agent_turns" ("id","sessionId","userId","status","source","executionMode","input",
+        "modelProfileSnapshot","toolPolicySnapshot","budgetSnapshot","updatedAt")
+      VALUES ($1,$2,$3,'queued','user','canonical_task_graph','{}'::jsonb,'{}'::jsonb,'{}'::jsonb,'{}'::jsonb,CURRENT_TIMESTAMP)`,
+    [wrongLinkTurnId, owner.sessionId, owner.userId])
+    await admin!.query(`INSERT INTO "agent_outbox" ("id","topic","aggregateId","idempotencyKey","payload","attemptCount")
+      VALUES ($1,'agent.turn.dispatch',$2,$3,$4::jsonb,0)`,
+    [wrongLinkId, owner.sessionId, `turn-dispatch:${wrongLinkTurnId}`,
+      JSON.stringify({ turnId: wrongLinkTurnId, sessionId: owner.sessionId, ownerId: `active-reviewed-fill-recovery:no-link-${owner.sessionId}` })])
+    rejectedPendingDispatchIds.push(wrongLinkId)
+    if (owner === owners[0]) {
+      const crossTurnId = `lease-review-pending-cross-turn-${owner.sessionId}`
+      const crossDispatchId = `lease-review-pending-cross-${owner.sessionId}`
+      const otherSessionId = owners[1]!.sessionId
+      const crossDispatchKey = `turn-dispatch:${crossTurnId}`
+      const crossOwnerId = `active-reviewed-fill-recovery:cross-${owner.sessionId}`
+      await admin!.query(`INSERT INTO "agent_turns" ("id","sessionId","userId","status","source","executionMode","input",
+          "modelProfileSnapshot","toolPolicySnapshot","budgetSnapshot","updatedAt")
+        VALUES ($1,$2,$3,'queued','user','canonical_task_graph','{}'::jsonb,'{}'::jsonb,'{}'::jsonb,'{}'::jsonb,CURRENT_TIMESTAMP)`,
+      [crossTurnId, owner.sessionId, owner.userId])
+      await admin!.query(`INSERT INTO "agent_outbox" ("id","topic","aggregateId","idempotencyKey","payload","attemptCount")
+        VALUES ($1,'agent.turn.dispatch',$2,$3,$4::jsonb,0)`,
+      [crossDispatchId, otherSessionId, crossDispatchKey,
+        JSON.stringify({ turnId: crossTurnId, sessionId: owner.sessionId, ownerId: crossOwnerId })])
+      await admin!.query(`INSERT INTO "agent_outbox" ("id","topic","aggregateId","idempotencyKey","payload")
+        VALUES ($1,'agent.reviewed-fill.active-dispatch-link.v1',$2,$3,$4::jsonb)`,
+      [`lease-review-pending-cross-link-${owner.sessionId}`, otherSessionId, `active-reviewed-fill-dispatch-link:${crossDispatchId}`,
+        JSON.stringify({ dispatchId: crossDispatchId, dispatchKey: crossDispatchKey, dispatchOwnerId: crossOwnerId })])
+      rejectedPendingDispatchIds.push(crossDispatchId)
+    }
+  }
+  return { expired, pending }
+}
+
 async function createLoginRole(roleName: string, password: string, omitFillTurnUserGrant: boolean, inherit = false): Promise<void> {
   await admin!.query(`CREATE ROLE "${roleName}" LOGIN ${inherit ? "INHERIT" : "NOINHERIT"} NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS
     CONNECTION LIMIT 2 PASSWORD '${password}'`)
@@ -235,6 +325,9 @@ describeWithPostgres("reviewed Fill private read projection on a restricted disp
     })))
     await Promise.all(owners.map(seedOwnerRows))
     redriveCandidates = await seedRedriveCandidates()
+    const recoveryCandidates = await seedRecoveryStageCandidates()
+    expiredCandidates = recoveryCandidates.expired
+    pendingCandidates = recoveryCandidates.pending
 
     const workerPassword = randomBytes(32).toString("hex")
     const missingPassword = randomBytes(32).toString("hex")
@@ -279,6 +372,8 @@ describeWithPostgres("reviewed Fill private read projection on a restricted disp
     catch { cleanupFailed = true }
     if (redriveInstallerApplied) {
       try { await admin.query(`DROP FUNCTION IF EXISTS ${REDRIVE_ROUTINE}`) } catch { cleanupFailed = true }
+      try { await admin.query(`DROP FUNCTION IF EXISTS ${EXPIRED_ROUTINE}`) } catch { cleanupFailed = true }
+      try { await admin.query(`DROP FUNCTION IF EXISTS ${PENDING_ROUTINE}`) } catch { cleanupFailed = true }
       for (const roleName of [REDRIVE_CALLER_ROLE, REDRIVE_FUNCTION_OWNER]) {
         try { await admin.query(`DROP OWNED BY "${roleName}"`) } catch { cleanupFailed = true }
         try { await admin.query(`DROP ROLE IF EXISTS "${roleName}"`) } catch { cleanupFailed = true }
@@ -439,5 +534,87 @@ describeWithPostgres("reviewed Fill private read projection on a restricted disp
     expect(acl.rows.every(row => [REDRIVE_CALLER_ROLE, REDRIVE_FUNCTION_OWNER].includes(row.grantee ?? "")
       && row.privilege === "EXECUTE")).toBe(true)
     expect(acl.rows.some(row => row.grantee === REDRIVE_CALLER_ROLE)).toBe(true)
+  }, 15_000)
+
+  it("paginates expired and pending identity nominations across owners without exposing row content", async () => {
+    const posture = await withClient(worker!, client => client.query<{ userId: string | null; rlsActive: boolean }>(`SELECT
+      current_setting('app.user_id',true) AS "userId", row_security_active('public.agent_turns'::regclass) AS "rlsActive"`))
+    expect(posture.rows).toEqual([{ userId: null, rlsActive: true }])
+
+    const expiredOrder = [...expiredCandidates].sort((a, b) => a.turn_id < b.turn_id ? -1 : a.turn_id > b.turn_id ? 1 : 0)
+    const cutoff = new Date()
+    const expiredFirst = await withClient(worker!, client => client.query<ExpiredNominationRow>(EXPIRED_NOMINATION_SQL, [null, cutoff, 1]))
+    expect(expiredFirst.rows).toEqual([expiredOrder[0]])
+    expect(Object.keys(expiredFirst.rows[0]!).sort()).toEqual(["session_id", "turn_id", "user_id"])
+    const expiredSecond = await withClient(worker!, client => client.query<ExpiredNominationRow>(EXPIRED_NOMINATION_SQL,
+      [expiredFirst.rows[0]!.turn_id, cutoff, 1]))
+    expect(expiredSecond.rows).toEqual([expiredOrder[1]])
+    await expect(withClient(worker!, client => client.query(EXPIRED_NOMINATION_SQL, [expiredSecond.rows[0]!.turn_id, cutoff, 1])))
+      .resolves.toMatchObject({ rows: [] })
+
+    const pendingOrder = [...pendingCandidates].sort((a, b) => a.dispatch_id < b.dispatch_id ? -1 : a.dispatch_id > b.dispatch_id ? 1 : 0)
+    const pendingFirst = await withClient(worker!, client => client.query<NominationRow>(PENDING_NOMINATION_SQL, [null, 1]))
+    expect(pendingFirst.rows).toEqual([pendingOrder[0]])
+    expect(Object.keys(pendingFirst.rows[0]!).sort()).toEqual(["dispatch_id", "session_id", "turn_id", "user_id"])
+    const pendingSecond = await withClient(worker!, client => client.query<NominationRow>(PENDING_NOMINATION_SQL,
+      [pendingFirst.rows[0]!.dispatch_id, 1]))
+    expect(pendingSecond.rows).toEqual([pendingOrder[1]])
+    await expect(withClient(worker!, client => client.query(PENDING_NOMINATION_SQL, [pendingSecond.rows[0]!.dispatch_id, 1])))
+      .resolves.toMatchObject({ rows: [] })
+    const nominatedExpiredIds = [...expiredFirst.rows, ...expiredSecond.rows].map(row => row.turn_id)
+    const excludedExpiredIds = owners.flatMap(owner => [
+      `lease-review-expired-wrong-mode-${owner.sessionId}`, `lease-review-expired-reserved-${owner.sessionId}`,
+    ])
+    expect(nominatedExpiredIds).not.toEqual(expect.arrayContaining(excludedExpiredIds))
+    const nominatedPendingIds = [...pendingFirst.rows, ...pendingSecond.rows].map(row => row.dispatch_id)
+    expect(nominatedPendingIds).not.toEqual(expect.arrayContaining(rejectedPendingDispatchIds))
+
+    for (const [sql, args] of [
+      [EXPIRED_NOMINATION_SQL, [null, cutoff, 0]], [EXPIRED_NOMINATION_SQL, [null, cutoff, 51]],
+      [EXPIRED_NOMINATION_SQL, [" ", cutoff, 1]], [EXPIRED_NOMINATION_SQL, ["x".repeat(513), cutoff, 1]],
+      [PENDING_NOMINATION_SQL, [null, 0]], [PENDING_NOMINATION_SQL, [null, 51]],
+      [PENDING_NOMINATION_SQL, [" ", 1]], [PENDING_NOMINATION_SQL, ["x".repeat(513), 1]],
+    ] as const) {
+      await expect(withClient(worker!, client => client.query(sql, [...args]))).rejects.toMatchObject({ code: "22023" })
+    }
+    await expect(withClient(worker!, client => client.query(EXPIRED_NOMINATION_SQL, [null, cutoff, 1])))
+      .resolves.toMatchObject({ rows: expect.arrayContaining([expiredOrder[0]]) })
+
+    await expect(withClient(missingGrant!, client => client.query(EXPIRED_NOMINATION_SQL, [null, cutoff, 1])))
+      .rejects.toMatchObject({ code: "42501" })
+    await expect(withClient(missingGrant!, client => client.query(PENDING_NOMINATION_SQL, [null, 1])))
+      .rejects.toMatchObject({ code: "42501" })
+    await expect(withClient(worker!, client => client.query(`SELECT "payload" FROM "agent_outbox" LIMIT 1`)))
+      .rejects.toMatchObject({ code: "42501" })
+
+    const definitions = await admin!.query<{ name: string; owner: string; securityDefiner: boolean; config: string[] }>(`SELECT
+      procedure.proname AS name, pg_catalog.pg_get_userbyid(procedure.proowner) AS owner,
+      procedure.prosecdef AS "securityDefiner", procedure.proconfig AS config
+      FROM pg_catalog.pg_proc AS procedure WHERE procedure.oid IN (
+        pg_catalog.to_regprocedure($1),pg_catalog.to_regprocedure($2),pg_catalog.to_regprocedure($3)) ORDER BY name`,
+    [REDRIVE_ROUTINE, EXPIRED_ROUTINE, PENDING_ROUTINE])
+    expect(definitions.rows).toHaveLength(3)
+    for (const definition of definitions.rows) {
+      expect(definition.owner).toBe(REDRIVE_FUNCTION_OWNER)
+      expect(definition.securityDefiner).toBe(true)
+      expect(definition.config).toEqual(expect.arrayContaining(["search_path=pg_catalog, pg_temp", "row_security=off"]))
+    }
+    const acl = await admin!.query<{ name: string; grantee: string | null; privilege: string }>(`SELECT
+      procedure.proname AS name, role.rolname AS grantee, privilege.privilege_type AS privilege
+      FROM pg_catalog.pg_proc AS procedure
+      CROSS JOIN LATERAL pg_catalog.aclexplode(COALESCE(procedure.proacl,pg_catalog.acldefault('f',procedure.proowner))) AS privilege
+      LEFT JOIN pg_catalog.pg_roles AS role ON role.oid=privilege.grantee
+      WHERE procedure.oid IN (pg_catalog.to_regprocedure($1),pg_catalog.to_regprocedure($2),pg_catalog.to_regprocedure($3))
+      ORDER BY name,grantee NULLS FIRST,privilege`, [REDRIVE_ROUTINE, EXPIRED_ROUTINE, PENDING_ROUTINE])
+    expect(acl.rows).toHaveLength(6)
+    expect(acl.rows.every(row => [REDRIVE_CALLER_ROLE, REDRIVE_FUNCTION_OWNER].includes(row.grantee ?? "")
+      && row.privilege === "EXECUTE")).toBe(true)
+    expect(acl.rows.some(row => row.grantee === null)).toBe(false)
+    expect(acl.rows.filter(row => row.grantee === REDRIVE_CALLER_ROLE).map(row => row.name).sort()).toEqual([
+      "nominate_active_reviewed_fill_expired_turn_candidates",
+      "nominate_active_reviewed_fill_pending_dispatch_candidates",
+      "nominate_active_reviewed_fill_redrive_candidates",
+    ])
+    expect(NOMINATION_ROUTINES).toHaveLength(3)
   }, 15_000)
 })

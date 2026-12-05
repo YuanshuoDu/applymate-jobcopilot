@@ -167,7 +167,9 @@ describe("recovery scanner persistence helpers", () => {
       turnId: "turn-1", sessionId: "session-1", previousLeaseVersion: 7, activeReviewedFillCaptured: true,
     })
     const fake = fakePool(sql => {
-      if (sql.startsWith('SELECT turn."id"')) return { rows: [{ id: "turn-1", sessionId: "session-1", userId: "user-1" }] }
+      if (sql.includes("nominate_active_reviewed_fill_expired_turn_candidates")) {
+        return { rows: [{ userId: "user-1", sessionId: "session-1", turnId: "turn-1" }] }
+      }
       return {}
     })
 
@@ -175,9 +177,11 @@ describe("recovery scanner persistence helpers", () => {
       { turnId: "turn-1", sessionId: "session-1", previousLeaseVersion: 7, activeReviewedFillCaptured: true },
     ])
     expect(activeRecoveryMocks.reclaim).toHaveBeenCalledWith(fake.pool, { userId: "user-1", sessionId: "session-1", turnId: "turn-1" }, recoveryNow)
-    const nomination = fake.calls.find(([sql]) => sql.startsWith('SELECT turn."id"'))?.[0] ?? ""
+    const nomination = fake.calls.find(([sql]) => sql.includes("nominate_active_reviewed_fill_expired_turn_candidates"))?.[0] ?? ""
     expect(nomination).not.toContain("FOR UPDATE")
     expect(nomination).not.toContain('"application_task_events"')
+    expect(nomination).toContain("turn_id AS \"turnId\"")
+    expect(fake.calls.some(([sql]) => sql.includes('FROM "agent_turns" AS turn') && sql.includes('WHERE turn."status"=\'in_progress\''))).toBe(false)
     expect(fake.calls.some(([sql]) => sql.startsWith('UPDATE "agent_turns"'))).toBe(false)
   })
 

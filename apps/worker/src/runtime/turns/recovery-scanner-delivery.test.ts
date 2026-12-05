@@ -1,9 +1,14 @@
-import { describe, expect, it, vi } from "vitest"
+import { beforeEach, describe, expect, it, vi } from "vitest"
 
 const activeDelivery = vi.hoisted(() => ({ send: vi.fn() }))
+const activeNomination = vi.hoisted(() => ({ pending: vi.fn() }))
 vi.mock("./active-reviewed-fill-dispatch-delivery.js", async importOriginal => ({
   ...await importOriginal<typeof import("./active-reviewed-fill-dispatch-delivery.js")>(),
   dispatchWithActiveReviewedFillFence: activeDelivery.send,
+}))
+vi.mock("./active-reviewed-fill-recovery-nomination.js", async importOriginal => ({
+  ...await importOriginal<typeof import("./active-reviewed-fill-recovery-nomination.js")>(),
+  nominatePendingActiveReviewedFillDispatches: activeNomination.pending,
 }))
 
 import type { LeasePool } from "./lease.js"
@@ -11,6 +16,7 @@ import { dispatchPendingTurnOutbox } from "./recovery-scanner-delivery.js"
 import { TURN_DISPATCH_LINEAGE_ERROR, turnJobId } from "./recovery-scanner-common.js"
 
 describe("recovery scanner queue delivery", () => {
+  beforeEach(() => activeNomination.pending.mockReset().mockResolvedValue({ rows: [], nextCursor: null }))
   it("enqueues a validated row under its generation ID before marking it published", async () => {
     const calls: Array<[string, unknown[]?]> = []
     const payload = { turnId: "turn-1", sessionId: "session-1", ownerId: "owner-1" }
@@ -64,14 +70,12 @@ describe("recovery scanner queue delivery", () => {
   })
 
   it("routes a reserved row only through the opt-in linked sender", async () => {
-    const payload = { turnId: "turn-1", sessionId: "session-1", ownerId: "active-reviewed-fill-recovery:reclaim-1" }
-    const row = { id: "private-1", aggregateId: "session-1", topic: "agent.turn.dispatch", idempotencyKey: "turn-dispatch:turn-1",
-      payload, attemptCount: 4, publishedAt: null, lastError: null }
+    const nomination = { userId: "user-1", sessionId: "session-1", turnId: "turn-1", dispatchId: "private-1" }
     const calls: string[] = []
     const client = {
       query: vi.fn(async (sql: string) => {
         calls.push(sql)
-        if (sql.includes('SELECT dispatch."id", dispatch."aggregateId"')) return { rows: [row], rowCount: 1 }
+        if (sql.includes('SELECT dispatch."id", dispatch."aggregateId"')) return { rows: [], rowCount: 0 }
         return { rows: [], rowCount: 1 }
       }),
       release: vi.fn(),
@@ -79,13 +83,15 @@ describe("recovery scanner queue delivery", () => {
     const pool = { connect: vi.fn().mockResolvedValue(client) } as unknown as LeasePool
     const queue = { add: vi.fn() }
     activeDelivery.send.mockReset().mockResolvedValue("published")
+    activeNomination.pending.mockResolvedValue({ rows: [nomination], nextCursor: "private-1" })
 
     await expect(dispatchPendingTurnOutbox(pool, queue, 1, true)).resolves.toBe(1)
 
-    expect(calls[1]).toContain("OR COALESCE(dispatch.\"payload\"->>'ownerId'")
+    expect(calls[1]).toContain('COALESCE(dispatch."payload"->>\'ownerId\', \'\') NOT LIKE \'active-reviewed-fill-recovery:%\'')
     expect(activeDelivery.send).toHaveBeenCalledWith(expect.objectContaining({
-      candidate: expect.objectContaining({ id: "private-1", attemptCount: 4 }), payload, reserved: true,
+      candidate: nomination, reserved: true,
     }))
+    expect(activeNomination.pending).toHaveBeenCalledWith(pool, 1, null)
     expect(queue.add).not.toHaveBeenCalled()
   })
 

@@ -6,6 +6,7 @@ import { hashApprovalNonce, hashApprovalScope } from "@jobcopilot/agent-protocol
 import type { LeasePool, TurnJobPayload } from "./lease.js"
 import { OPEN_SESSION, RUNNABLE_SESSION } from "../session-gate.js"
 import { reclaimExpiredActiveReviewedFillTurn } from "./active-reviewed-fill-dispatch-recovery.js"
+import { nominateExpiredActiveReviewedFillTurns } from "./active-reviewed-fill-recovery-nomination.js"
 import {
   payloadJson,
   TURN_DISPATCH_LINEAGE_ERROR,
@@ -17,25 +18,17 @@ import {
   withTransaction,
   type ReclaimedTurn,
 } from "./recovery-scanner-common.js"
+let activeExpiredTurnCursor: string | null = null
 /** Reclaims stale in-progress rows and exact scheduled Gate waits. */
 export async function reclaimExpiredTurns(pool: LeasePool, now: Date, limit: number, activeReviewedFillDispatchRecovery = false): Promise<ReclaimedTurn[]> {
   if (!Number.isInteger(limit) || limit < 1) throw new RangeError("Recovery limit must be positive")
   if (activeReviewedFillDispatchRecovery) {
-    const candidates = await withTransaction(pool, async client => {
-      const result = await client.query<{ id: string; sessionId: string; userId: string }>(
-        `SELECT turn."id",turn."sessionId",turn."userId"
-         FROM "agent_turns" AS turn
-         JOIN "agent_sessions" AS session ON session."id"=turn."sessionId" AND ${RUNNABLE_SESSION}
-         WHERE turn."status"='in_progress' AND (turn."leaseExpiresAt" IS NULL OR turn."leaseExpiresAt"<=$1)
-           AND (turn."source"<>'automation' OR turn."executionMode"='canonical_task_graph')
-           AND ${GENERIC_TURN_DISPATCH_ALLOWED}
-         ORDER BY turn."updatedAt" ASC,turn."id" ASC LIMIT $2`, [now, limit])
-      return result.rows
-    })
+    const page = await nominateExpiredActiveReviewedFillTurns(pool, now, limit, activeExpiredTurnCursor)
+    activeExpiredTurnCursor = page.nextCursor
     const reclaimed: ReclaimedTurn[] = []
-    for (const candidate of candidates) {
+    for (const candidate of page.rows) {
       const row = await reclaimExpiredActiveReviewedFillTurn(pool, {
-        userId: candidate.userId, sessionId: candidate.sessionId, turnId: candidate.id,
+        userId: candidate.userId, sessionId: candidate.sessionId, turnId: candidate.turnId,
       }, now)
       if (row) reclaimed.push(row)
     }

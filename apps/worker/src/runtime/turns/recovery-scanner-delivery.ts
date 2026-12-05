@@ -4,8 +4,8 @@ import { parseTurnJobPayload, type LeasePool, type TurnJobPayload } from "./leas
 import { recordTurnDlq } from "./dlq.js"
 import { RUNNABLE_SESSION } from "../session-gate.js"
 import { dispatchWithActiveReviewedFillFence, type ActiveReviewedFillDispatchCandidate } from "./active-reviewed-fill-dispatch-delivery.js"
+import { nominatePendingActiveReviewedFillDispatches } from "./active-reviewed-fill-recovery-nomination.js"
 import {
-  ACTIVE_REVIEWED_FILL_RECOVERY_OWNER_PREFIX,
   TURN_DISPATCH_LINEAGE_ERROR,
   TURN_DISPATCH_MAX_BATCH,
   TURN_DISPATCH_TOPIC,
@@ -18,6 +18,7 @@ import {
 
 type OutboxRow = { id: string; aggregateId?: string; topic?: string; idempotencyKey?: string; payload: unknown; attemptCount?: number; publishedAt?: null; lastError?: string | null }
 type DispatchOutcome = "skipped" | "published" | "poisoned"
+let activePendingDispatchCursor: string | null = null
 
 export async function dispatchPendingTurnOutbox(
   pool: LeasePool,
@@ -26,6 +27,7 @@ export async function dispatchPendingTurnOutbox(
   activeReviewedFillDispatchRecovery = false,
 ): Promise<number> {
   if (!Number.isInteger(limit) || limit < 1) throw new RangeError("Turn dispatch limit must be positive")
+  if (activeReviewedFillDispatchRecovery && limit > TURN_DISPATCH_MAX_BATCH) throw new RangeError("Active Fill dispatch page must be bounded")
   const rows = await withTransaction(pool, async (client) => {
     const result = await client.query<OutboxRow>(
       `SELECT dispatch."id", dispatch."aggregateId", dispatch."topic", dispatch."idempotencyKey",
@@ -35,9 +37,7 @@ export async function dispatchPendingTurnOutbox(
          ON session."id" = dispatch."aggregateId"
         AND ${RUNNABLE_SESSION}
        WHERE dispatch."topic" = $1 AND dispatch."publishedAt" IS NULL
-         AND ${activeReviewedFillDispatchRecovery
-           ? `(${GENERIC_TURN_DISPATCH_OUTBOX_ALLOWED} OR COALESCE(dispatch."payload"->>'ownerId', '') LIKE '${ACTIVE_REVIEWED_FILL_RECOVERY_OWNER_PREFIX}%')`
-           : GENERIC_TURN_DISPATCH_OUTBOX_ALLOWED}
+         AND ${GENERIC_TURN_DISPATCH_OUTBOX_ALLOWED}
          AND NOT EXISTS (
            SELECT 1
            FROM "agent_turns" AS heldTurn
@@ -163,6 +163,15 @@ export async function dispatchPendingTurnOutbox(
       throw error
     }
     dispatched += 1
+  }
+  if (activeReviewedFillDispatchRecovery) {
+    const page = await nominatePendingActiveReviewedFillDispatches(pool, limit, activePendingDispatchCursor)
+    activePendingDispatchCursor = page.nextCursor
+    for (const candidate of page.rows) {
+      const outcome = await dispatchWithActiveReviewedFillFence({ pool, queue, candidate, reserved: true,
+        markGenericAddFailure: async () => undefined })
+      if (outcome === "published") dispatched += 1
+    }
   }
   return dispatched
 }
