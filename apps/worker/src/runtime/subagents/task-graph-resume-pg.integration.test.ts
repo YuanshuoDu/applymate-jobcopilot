@@ -110,6 +110,12 @@ const OBJECTIVE_TAILOR_DIAGNOSTIC_CALL_PREFIX = "p3-1327-objective-tailor:"
 const DISCOVERY_RESTART_DIAGNOSTIC_CALL_IDS = new Set([
   DISCOVERY_RESTART_WAIT_CALL_ID, DISCOVERY_RESTART_ANALYST_PLAN_CALL_ID, DISCOVERY_RESTART_ANALYST_WAIT_CALL_ID,
 ])
+// 565s to the latest failing phase: 45s parent suspend + 20s dispatch poll + 10s Worker 1 join,
+// 45s Worker 2 readiness + 120s first history + 10s Worker 2 join, 45s Worker 3 readiness,
+// 180s resumed history, and 90s Root completion. Cleanup can add 210s: 45s recovery Worker
+// readiness + 150s owner-scoped drain + 15s Worker 3 graceful/forced shutdown. Reserve 125s for
+// setup, classified failure readback, and the post-completion dispatch/final-proof reads.
+const SCOUT_HISTORY_RESTART_TEST_TIMEOUT_MS = 565_000 + 210_000 + 125_000
 const FOLLOW_UP_PLAN_CALL_ID = "p3-resume-follow-up-plan"
 const FOLLOW_UP_WAIT_CALL_ID = "p3-resume-follow-up-wait"
 const RESTART_FOLLOW_UP_GOAL = "Verify the restored TaskGraph summary after restart"
@@ -1417,9 +1423,11 @@ function instrumentPrivateWaitReader(pool: Pool, currentExecution: () => number)
   }
 }
 
-function processFixtureFailureCategory(output: readonly string[], prefix: string): string {
+function processFixtureFailureCategory(
+  output: readonly string[], prefix: string, allowed: ReadonlySet<string> = PROCESS_FIXTURE_FAILURE_CATEGORIES,
+): string {
   const marker = output.find(line => line.startsWith(prefix))
-  return diagnosticEnum(marker?.slice(prefix.length), PROCESS_FIXTURE_FAILURE_CATEGORIES) ?? "none"
+  return diagnosticEnum(marker?.slice(prefix.length), allowed) ?? "none"
 }
 
 function latestProcessFixtureStage(
@@ -2598,6 +2606,12 @@ function compactTurnProgressDiagnostics(progress: string, maxCharacters = 1_600)
 const SCOUT_HISTORY_ROOT_FAILURE_STAGES = new Set([
   "not_started", "second_worker_ready", "history_resumed", "parent_model_failed", "restored_final_graph",
 ])
+const SCOUT_HISTORY_ROOT_MODEL_FAILURE_CATEGORIES = new Set([
+  ...PROCESS_FIXTURE_FAILURE_CATEGORIES,
+  "restored_scout_incomplete", "archived_scout_wait_missing", "analyst_plan_tool_missing", "analyst_plan_receipt_invalid",
+  "analyst_wait_tool_missing", "analyst_wait_receipt_invalid", "archived_analyst_wait_missing",
+  "analyst_verification_invalid", "final_graph_incomplete",
+])
 
 function compactScoutHistoryRootFailureDiagnostics(
   progress: string,
@@ -2629,7 +2643,9 @@ function compactScoutHistoryRootFailureDiagnostics(
   }
   return boundedDiagnostic(JSON.stringify({
     workerStage,
-    parentModelFailure: processFixtureFailureCategory(workerOutput, "P3_DISCOVERY_PARENT_MODEL_FAILURE "),
+    parentModelFailure: processFixtureFailureCategory(
+      workerOutput, "P3_DISCOVERY_PARENT_MODEL_FAILURE ", SCOUT_HISTORY_ROOT_MODEL_FAILURE_CATEGORIES,
+    ),
     parentModelGuard: processRestartGuardMarker(workerOutput),
     rootStepFailure: failedStep ? {
       ordinal: diagnosticBoundedCount(failedStep.ordinal),
@@ -6358,10 +6374,21 @@ function scoutHistoryResumeFailureDiagnostics(output: readonly string[]): Record
   }
 }
 
-async function waitForScoutHistoryResumeLine(child: ProcessFixtureChild, timeoutMs: number): Promise<string> {
+async function waitForScoutHistoryResumeLine(
+  child: ProcessFixtureChild,
+  timeoutMs: number,
+  scoutTaskId: string,
+  onScoutAttemptStarted: () => void,
+): Promise<string> {
   const resumedPrefix = "P3_DISCOVERY_SCOUT_HISTORY_RESUMED "
+  const scoutStartedLine = `P3_DISCOVERY_CHILD_STARTED ${scoutTaskId} scout`
   const deadline = Date.now() + timeoutMs
+  let scoutAttemptStartObserved = false
   while (Date.now() < deadline) {
+    if (!scoutAttemptStartObserved && child.output.includes(scoutStartedLine)) {
+      scoutAttemptStartObserved = true
+      onScoutAttemptStarted()
+    }
     const resumed = child.output.find(line => line.startsWith(resumedPrefix))
     if (resumed) return resumed
     if (child.output.some(line => line.startsWith(SCOUT_HISTORY_RESUME_FAILURE_PREFIX))) {
@@ -8408,6 +8435,22 @@ describe("compact TaskGraph wait failure diagnostics", () => {
     ])) as RecordValue
     expect(unknownGuard.parentModelGuard).toBe("none")
     expect(JSON.stringify(unknownGuard)).not.toContain("private-unrecognized-detail")
+  })
+
+  it("keeps resumed Scout model guard categories scoped and rejects extended markers", () => {
+    const prefix = "P3_DISCOVERY_PARENT_MODEL_FAILURE "
+    for (const category of ["restored_scout_incomplete", "archived_scout_wait_missing", "analyst_plan_tool_missing",
+      "analyst_plan_receipt_invalid", "analyst_wait_tool_missing", "analyst_wait_receipt_invalid",
+      "archived_analyst_wait_missing", "analyst_verification_invalid", "final_graph_incomplete"]) {
+      const marker = [`${prefix}${category}`]
+      expect(JSON.parse(compactScoutHistoryRootFailureDiagnostics("{}", marker))).toMatchObject({
+        workerStage: "parent_model_failed", parentModelFailure: category,
+      })
+      expect(processFixtureFailureCategory(marker, prefix)).toBe("none")
+    }
+    const witness = compactScoutHistoryRootFailureDiagnostics("{}", [`${prefix}archived_scout_wait_missing:private-detail`])
+    expect(JSON.parse(witness)).toMatchObject({ parentModelFailure: "none" })
+    expect(witness).not.toContain("private-detail")
   })
 
   it("retains allowlisted counts from preprojected root tool diagnostics", () => {
@@ -15955,6 +15998,27 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     const jobId = fixtureJobId(value.suffix)
     const paddingJobId = fixtureJobId(value.suffix, 1)
     const restartWorkerEnv = { BULLMQ_STALLED_INTERVAL_MS: "30000" }
+    type ScoutHistoryCheckpoint =
+      | "waiting_for_parent_suspend"
+      | "parent_worker_exited"
+      | "waiting_for_scout_history"
+      | "first_scout_history_committed"
+      | "first_attempt_worker_exited"
+      | "waiting_for_recovery_worker"
+      | "recovery_worker_ready"
+      | "waiting_for_scout_retry"
+      | "scout_retry_started"
+      | "recovery_load_committed"
+      | "model_context_resume_verified"
+      | "waiting_for_root_completion"
+      | "root_turn_completed"
+      | "final_verification"
+    const reportedCheckpoints = new Set<ScoutHistoryCheckpoint>()
+    const checkpoint = (stage: ScoutHistoryCheckpoint) => {
+      if (reportedCheckpoints.has(stage)) return
+      reportedCheckpoints.add(stage)
+      console.info(`Scout restart checkpoint ${stage}`)
+    }
     let workerOne: ProcessFixtureChild | undefined
     let workerTwo: ProcessFixtureChild | undefined
     let workerThree: ProcessFixtureChild | undefined
@@ -16479,6 +16543,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         jobId, value.userId,
       ])
       workerOne = startTaskGraphRestartWorker("park-discovery", { ...value, jobId }, restartWorkerEnv)
+      checkpoint("waiting_for_parent_suspend")
       await waitForProcessLine(workerOne, "P3_DISCOVERY_PARENT_SUSPENDED ", 45_000)
       const turn = await pool!.query<{ status: string; rootTaskId: string | null }>(
         `SELECT "status", "rootTaskId" FROM "agent_turns" WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3`,
@@ -16502,11 +16567,13 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       await firstExit
       expect(workerOne.signalCode).toBe("SIGKILL")
       expect(dispatch.attemptCount).toBeGreaterThan(0)
+      checkpoint("parent_worker_exited")
 
       workerTwo = startTaskGraphRestartWorker("resume-discovery", {
         ...value, jobId, paddingJobId, scoutHistoryWitness: true, pauseScoutHistoryBeforeNextStep: true,
       }, restartWorkerEnv)
       await waitForProcessLine(workerTwo, "P3_DISCOVERY_SECOND_WORKER_READY ", 45_000)
+      checkpoint("waiting_for_scout_history")
       let committedLine: string
       try {
         committedLine = await waitForProcessLine(workerTwo, "P3_DISCOVERY_SCOUT_HISTORY_COMMITTED ", 120_000)
@@ -16533,10 +16600,12 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       expect(activeScout.rows).toHaveLength(1)
       expect(activeScout.rows[0]).toMatchObject({ status: "running", attemptCount: 1, leaseExpiresAt: expect.any(Date) })
       expect(activeScout.rows[0]!.leaseExpiresAt!.getTime()).toBeGreaterThan(Date.now())
+      checkpoint("first_scout_history_committed")
 
       await noteExactScoutAtCrash(workerTwo, rootTaskId!)
       await killProcessFixture(workerTwo)
       expect(workerTwo.signalCode).toBe("SIGKILL")
+      checkpoint("first_attempt_worker_exited")
       for (const event of processDiscoveryTurnWorkerDiagnostics(workerTwo, undefined)) {
         if (event.event === "active" && typeof event.generation === "number") {
           noteFixtureSigkillTurnJob(workerTwo, turnQueueName!, turnDispatch.turnJobId(value.turnId, event.generation))
@@ -16545,21 +16614,34 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       workerThree = startTaskGraphRestartWorker("resume-discovery", {
         ...value, jobId, paddingJobId, scoutHistoryWitness: true, historyReference: before.reference,
       }, restartWorkerEnv)
+      checkpoint("waiting_for_recovery_worker")
       await waitForProcessLine(workerThree, "P3_DISCOVERY_SECOND_WORKER_READY ", 45_000)
+      checkpoint("recovery_worker_ready")
+      checkpoint("waiting_for_scout_retry")
       let resumedLine: string
       try {
-        resumedLine = await waitForScoutHistoryResumeLine(workerThree, 180_000)
+        resumedLine = await waitForScoutHistoryResumeLine(
+          workerThree, 180_000, scoutTaskIdForCleanup!, () => checkpoint("scout_retry_started"),
+        )
       } catch (error) {
-        const checkpoint = await scoutHistoryResumeFailureCheckpoint(
+        const resumeFailureSnapshot = await scoutHistoryResumeFailureCheckpoint(
           scoutTaskIdForCleanup!, rootTaskId!, before.reference, workerThree,
         )
+        const resumeFailureRecord = record(resumeFailureSnapshot)
+        if (typeof resumeFailureRecord?.attemptTwoModelStartedCount === "number"
+          && resumeFailureRecord.attemptTwoModelStartedCount > 0) {
+          checkpoint("recovery_load_committed")
+        }
         const failureKind = workerThree.output.some(line => line.startsWith(SCOUT_HISTORY_RESUME_FAILURE_PREFIX))
           ? "resume_loader_rejected" : processLineWaitFailureKind(error, "P3_DISCOVERY_SCOUT_HISTORY_RESUMED ")
-        throw new Error(`Resumed Scout history wait failed (${failureKind}); safe checkpoint=${JSON.stringify(checkpoint)}`)
+        throw new Error(`Resumed Scout history wait failed (${failureKind}); safe checkpoint=${JSON.stringify(resumeFailureSnapshot)}`)
       }
       const resumed = record(JSON.parse(resumedLine.slice("P3_DISCOVERY_SCOUT_HISTORY_RESUMED ".length)))
+      checkpoint("recovery_load_committed")
       expect(resumed).toMatchObject({ attempt: 2, compactContext: true, rawHistoryAbsent: true })
       expect(typeof resumed?.modelMessageBytes === "number" && resumed.modelMessageBytes < 64 * 1024).toBe(true)
+      checkpoint("model_context_resume_verified")
+      checkpoint("waiting_for_root_completion")
       try {
         await waitForTurnStatus(pool!, value.turnId, "completed", 90_000,
           DISCOVERY_RESTART_WAIT_CALL_ID, [DISCOVERY_RESTART_ANALYST_PLAN_CALL_ID, DISCOVERY_RESTART_ANALYST_WAIT_CALL_ID])
@@ -16578,6 +16660,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         } catch { /* Keep the original bounded turn status failure if readback is unavailable. */ }
         throw new Error(`Scout history root completion failed; status=${JSON.stringify(failure)}; safe checkpoint=${JSON.stringify(checkpoint)}; rootFailureWitness=${rootFailureWitness}; progress=${progress}`)
       }
+      checkpoint("root_turn_completed")
 
       const recoveredDispatch = await waitForRecoveredScoutDispatchCompletion(
         scoutTaskIdForCleanup!, rootTaskId!, dispatch.attemptCount,
@@ -16646,6 +16729,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       expect(turnResult.rows[0]?.status).toBe("completed")
       if (!finalResponse || !rootTaskId) throw new Error("Scout history restart final proof was missing")
       await expectGroundedTaskGraphFinalCopies(pool!, value, rootTaskId, finalResponse, "p3-process-restart-discovery-shortlist-ready")
+      checkpoint("final_verification")
     } finally {
       const cleanupProblems: string[] = []
       try {
@@ -16691,7 +16775,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       cleanupFailure = cleanupProblems.length ? cleanupProblems.join("; ") : undefined
     }
     if (cleanupFailure) throw new Error("Scout discovery history fixture cleanup failed: " + cleanupFailure)
-  }, 300_000)
+  }, SCOUT_HISTORY_RESTART_TEST_TIMEOUT_MS)
 
   it("keeps pre-steer Scout evidence out of the current final summary after a real replan", async () => {
     const value = replanApplicabilityOwner
