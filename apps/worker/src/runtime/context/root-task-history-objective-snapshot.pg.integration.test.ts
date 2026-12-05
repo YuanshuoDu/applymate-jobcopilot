@@ -2006,6 +2006,29 @@ async function readOwnerBuildPlannerSnapshot(observer: Pool, anchor: BuildWitnes
   return { snapshot, counts }
 }
 
+async function readNativeProbeStreamingStepId(observer: Pool, anchor: BuildWitnessAnchor, rootTaskId: string): Promise<string> {
+  return buildWitnessTransaction(observer, anchor.userId, async client => {
+    const rows = await client.query<{ stepId: string; modelStarted: boolean }>('SELECT step."id" AS "stepId",'
+      + ' EXISTS (SELECT 1 FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"'
+      + ' AND event."turnId"=turn."id" AND event."taskId"=root."id" AND event."type"=\'model.started\''
+      + ' AND event."correlationId"=step."id") AS "modelStarted" FROM "agent_turns" AS turn'
+      + ' JOIN "agent_sessions" AS session ON session."id"=turn."sessionId" AND session."userId"=turn."userId"'
+      + ' JOIN "sub_agent_tasks" AS root ON root."id"=turn."rootTaskId" AND root."sessionId"=turn."sessionId"'
+      + ' AND root."turnId"=turn."id" AND root."rootTaskId"=root."id" AND root."parentTaskId" IS NULL'
+      + ' AND root."role"=\'orchestrator\' AND root."status"=\'running\' AND root."interruptRequestedAt" IS NULL'
+      + ' JOIN "agent_steps" AS step ON step."sessionId"=turn."sessionId" AND step."turnId"=turn."id"'
+      + ' AND (step."taskId"=root."id" OR step."taskId" IS NULL) AND step."status"=\'streaming\' AND step."attempt"=1'
+      + ' WHERE turn."id"=$1 AND turn."sessionId"=$2 AND turn."userId"=$3 AND turn."rootTaskId"=$4'
+      + ' AND turn."status"=\'in_progress\' AND turn."leaseOwnerId" IS NOT NULL AND turn."leaseVersion">0'
+      + ' AND turn."leaseExpiresAt">clock_timestamp() AND root."leaseOwner"=turn."leaseOwnerId"'
+      + ' AND root."leaseExpiresAt">clock_timestamp() ORDER BY step."ordinal" DESC,step."id" DESC LIMIT 2',
+    [anchor.turnId, anchor.sessionId, anchor.userId, rootTaskId])
+    ownerBuildCheck(rows.rows.length === 1 && typeof rows.rows[0]?.stepId === "string"
+      && rows.rows[0].stepId.length > 0 && rows.rows[0].modelStarted === true, "probe_active_streaming_step_unproved")
+    return rows.rows[0]!.stepId
+  })
+}
+
 async function revalidateNativeOwnerBuildReplay(observer: Pool, anchor: BuildWitnessAnchor & { rootTaskId: string }, stepId: string,
   original: Awaited<ReturnType<typeof readOwnerBuildPlannerSnapshot>>, sources: readonly BuildWitnessCountedSource[],
   phase: (name: string) => void = () => undefined) {
@@ -2713,25 +2736,16 @@ async function runOwnerBuildRestartWitness(): Promise<void> {
     await waitForNativeProbeCapture(observer, probe, workerB)
     const original = await readOwnerBuildPlannerSnapshot(observer, probe, [source, retained])
 
-    stage = "park_for_snapshot_restart"
-    buildWitnessCommand(workerB, "resume-probe")
-    await ownerBuildMarker(workerB, "OWNER_BUILD_PLAN_ACCEPTED")
-    const sourceAnalyst = sourceChildren.dispatches[0]
-    ownerBuildCheck(sourceAnalyst, "source_analyst_identity_missing")
-    const plan = await readOwnerBuildPlannerPlan(observer, probe, sourceAnalyst.taskId)
-    probeChildren.dispatches = await readOwnerBuildChildDispatches(observer, ownerId, probeSessionId)
-    const admittedDispatch = probeChildren.dispatches[0]
-    ownerBuildCheck(probeChildren.dispatches.length === 1 && admittedDispatch?.taskId === plan.taskId
-      && admittedDispatch.rootTaskId === plan.rootTaskId && await childQueue.isPaused(), "probe_child_dispatch_unproved")
     const setReplayStage = (phase: string) => { stage = "replay_lock_contention:" + phase }
-    const replayAnchor = { ...probe, rootTaskId: plan.rootTaskId }
+    const replayAnchor = { ...probe, rootTaskId: original.snapshot.taskId }
+    const replayStepId = await readNativeProbeStreamingStepId(observer, probe, replayAnchor.rootTaskId)
     const blockedReplay = await withBusyOwnerBuildGraph(observer, [source.rootTaskId, retained.rootTaskId], () =>
-      revalidateNativeOwnerBuildReplay(observer, replayAnchor, plan.stepId, original, [source, retained],
+      revalidateNativeOwnerBuildReplay(observer, replayAnchor, replayStepId, original, [source, retained],
         phase => setReplayStage("blocked_" + phase)), phase => setReplayStage("blocked_" + phase))
     setReplayStage("blocked_result")
     ownerBuildCheck(blockedReplay.length === 0, "replay_lock_timeout_exposed_history")
     const partiallyBlockedReplay = await withBusyOwnerBuildGraph(observer, [source.rootTaskId], () =>
-      revalidateNativeOwnerBuildReplay(observer, replayAnchor, plan.stepId, original, [source, retained],
+      revalidateNativeOwnerBuildReplay(observer, replayAnchor, replayStepId, original, [source, retained],
         phase => setReplayStage("partial_" + phase)), phase => setReplayStage("partial_" + phase))
     setReplayStage("partial_result")
     ownerBuildCheck(partiallyBlockedReplay.length === 1 && partiallyBlockedReplay[0]?.sourceSessionDiffers === true
@@ -2740,11 +2754,23 @@ async function runOwnerBuildRestartWitness(): Promise<void> {
       && partiallyBlockedReplay[0].terminalXid8 === retained.xid8
       && partiallyBlockedReplay[0].terminalWitnessEventId === retained.witnessId,
     "replay_lock_partial_recovery_unproved")
-    const unlockedReplay = await revalidateNativeOwnerBuildReplay(observer, replayAnchor, plan.stepId, original, [source, retained],
+    const unlockedReplay = await revalidateNativeOwnerBuildReplay(observer, replayAnchor, replayStepId, original, [source, retained],
       phase => setReplayStage("unlocked_" + phase))
     setReplayStage("unlocked_result")
     ownerBuildCheck(unlockedReplay.length === original.snapshot.payload.outcomes.length
       && unlockedReplay.every(value => value.sourceSessionDiffers === true), "replay_after_unlock_unproved")
+    stage = "park_for_snapshot_restart"
+    buildWitnessCommand(workerB, "resume-probe")
+    await ownerBuildMarker(workerB, "OWNER_BUILD_PLAN_ACCEPTED")
+    const sourceAnalyst = sourceChildren.dispatches[0]
+    ownerBuildCheck(sourceAnalyst, "source_analyst_identity_missing")
+    const plan = await readOwnerBuildPlannerPlan(observer, probe, sourceAnalyst.taskId)
+    ownerBuildCheck(plan.rootTaskId === replayAnchor.rootTaskId && plan.stepId === replayStepId,
+      "probe_plan_streaming_step_identity_changed")
+    probeChildren.dispatches = await readOwnerBuildChildDispatches(observer, ownerId, probeSessionId)
+    const admittedDispatch = probeChildren.dispatches[0]
+    ownerBuildCheck(probeChildren.dispatches.length === 1 && admittedDispatch?.taskId === plan.taskId
+      && admittedDispatch.rootTaskId === plan.rootTaskId && await childQueue.isPaused(), "probe_child_dispatch_unproved")
     const unchanged = await readOwnerBuildPlannerSnapshot(observer, probe, [source, retained])
     ownerBuildCheck(unchanged.snapshot.id === original.snapshot.id && unchanged.counts.id === original.counts.id
       && unchanged.snapshot.sequence === original.snapshot.sequence && unchanged.counts.sequence === original.counts.sequence
