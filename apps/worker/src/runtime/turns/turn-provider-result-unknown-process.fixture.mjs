@@ -60,7 +60,9 @@ function safeFailurePhase(error) {
   if (/^[0-9A-Z]{5}$/.test(code)) return "ACK_PHASE_FAILURE_DATABASE"
   if (code === "persistence_conflict") return "ACK_PHASE_FAILURE_PERSISTENCE_CONFLICT"
   if (error && typeof error === "object" && error.name === "SessionPauseRequestedError") return "ACK_PHASE_FAILURE_SESSION_PAUSED"
-  if (error && typeof error === "object" && error.name === "TurnEnginePersistenceConflict") return "ACK_PHASE_FAILURE_OWNER_CONFLICT"
+  if (error && typeof error === "object" && error.name === "TurnEnginePersistenceConflict") {
+    return `ACK_PHASE_FAILURE_OWNER_CONFLICT_AFTER_${lastQueryPhase.toUpperCase()}`
+  }
   if (error && typeof error === "object" && error.name === "TurnEngineError") return "ACK_PHASE_FAILURE_ENGINE_CONFLICT"
   return known.get(code) ?? known.get(message) ?? `ACK_PHASE_FAILURE_AFTER_${lastQueryPhase.toUpperCase()}`
 }
