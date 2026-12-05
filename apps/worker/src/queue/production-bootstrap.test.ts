@@ -228,8 +228,12 @@ function durableCompositionPool(input: {
     userId: string
     sessionId: string
     source: string
+    executionMode: string
+    input: unknown
     rootTaskId: string | null
     status: string
+    completedAt: Date | null
+    finalResponse: unknown
     leaseOwnerId: string | null
     leaseVersion: number
     leaseExpiresAt: Date | null
@@ -237,8 +241,9 @@ function durableCompositionPool(input: {
     createdAt: Date
   }
   const turn: DurableCompositionTurn = {
-    id: String(input.root.turnId), userId: input.root.userId, sessionId: input.root.sessionId, source: "user", rootTaskId: input.root.rootTaskId,
-    status: "in_progress", leaseOwnerId: "worker_root", leaseVersion: 1,
+    id: String(input.root.turnId), userId: input.root.userId, sessionId: input.root.sessionId, source: "user", executionMode: "canonical_task_graph",
+    input: { goal: "Read fixture state" }, rootTaskId: input.root.rootTaskId, status: "in_progress", completedAt: null, finalResponse: null,
+    leaseOwnerId: "worker_root", leaseVersion: 1,
     leaseExpiresAt: new Date(input.now.getTime() + 60_000), leaseStartedAt: input.now, createdAt: input.now,
   }
   const state = {
@@ -249,6 +254,7 @@ function durableCompositionPool(input: {
     events: [] as DurableCompositionRow[],
     outbox: [] as DurableCompositionRow[],
     calls: [] as string[],
+    recoveryTurnLockMatches: 0,
     chronologyTransaction: null as { xid8: string; userId: string | null } | null,
     nextXid8: 41,
   }
@@ -316,6 +322,23 @@ function durableCompositionPool(input: {
         const owned = String(params[0]) === state.session.id && String(params[1]) === state.session.userId
           && (!sessionLockHasStatusFence || !["aborted", "archived"].includes(state.session.status))
         return response<T>(owned ? [{ id: state.session.id }] : [], owned ? 1 : 0)
+      }
+      const normalizedUnknownResultTurnLock = statement.replace(/\s+/g, " ").replace(/\s*=\s*/g, "=")
+      const expectedUnknownResultTurnLock = `SELECT "rootTaskId","source","executionMode","input"
+        FROM "agent_turns" WHERE "id"=$1 AND "sessionId"=$2 AND "userId"=$3 AND "leaseOwnerId"=$4
+          AND "leaseVersion"=$5 AND "leaseExpiresAt">$6 AND "status"='in_progress'
+          AND "completedAt" IS NULL AND "finalResponse" IS NULL FOR UPDATE`.replace(/\s+/g, " ").replace(/\s*=\s*/g, "=")
+      if (normalizedUnknownResultTurnLock === expectedUnknownResultTurnLock) {
+        const checkedAt = params[5] instanceof Date ? params[5] : new Date(String(params[5]))
+        const owned = String(params[0]) === state.turn.id && String(params[1]) === state.turn.sessionId
+          && String(params[2]) === state.turn.userId && String(params[3]) === state.turn.leaseOwnerId
+          && Number(params[4]) === state.turn.leaseVersion && state.turn.sessionId === state.session.id
+          && state.turn.userId === state.session.userId && !["aborted", "archived"].includes(state.session.status)
+          && state.turn.status === "in_progress" && state.turn.leaseExpiresAt !== null
+          && state.turn.leaseExpiresAt.getTime() > checkedAt.getTime() && state.turn.completedAt === null && state.turn.finalResponse === null
+        if (owned) state.recoveryTurnLockMatches += 1
+        return response<T>(owned ? [{ rootTaskId: state.turn.rootTaskId, source: state.turn.source,
+          executionMode: state.turn.executionMode, input: state.turn.input }] : [], owned ? 1 : 0)
       }
       if (sql.includes('SELECT "id" FROM "agent_sessions"') && sql.includes("FOR SHARE")) {
         const owned = String(params[0]) === state.session.id && String(params[1]) === state.session.userId
@@ -1256,6 +1279,7 @@ describe("production Worker bootstrap", () => {
         const resumed = await runTurnJob({ data: recovered.data, attemptsMade: 0 }, { pool: durableFixture.pool as never, execute: resumedExecute!, now: () => recoveryNow, heartbeatMs: 60_000 })
         expect(resumed).toMatchObject({ status: "completed" })
         expect(durableFixture.state.wait?.consumedAt).toEqual(recoveryNow)
+        expect(durableFixture.state.recoveryTurnLockMatches).toBe(1)
         expect(durableFixture.state.calls.filter(sql => sql.includes('SET "result" = jsonb_set'))).toHaveLength(1)
         expect(durableFixture.state.calls.some(sql => sql.includes('FROM "agent_turns" WHERE "id" = $1') && sql.includes("FOR UPDATE"))).toBe(true)
         expect(durableFixture.state.calls.some(sql => sql.includes('FROM "agent_wait_conditions"') && sql.includes('"parentTaskId" = $4') && sql.includes('"status" IN (\'ready\', \'timed_out\', \'interrupted\')'))).toBe(true)
