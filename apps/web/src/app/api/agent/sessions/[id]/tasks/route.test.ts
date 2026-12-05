@@ -1,5 +1,6 @@
 import { Buffer } from "node:buffer"
 import { createHash } from "node:crypto"
+import { readFileSync } from "node:fs"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { AGENT_STREAM_SCHEMA_VERSION, OBJECTIVE_VERIFIED_SHORTLIST_SCHEMA, parseTaskGraphSnapshot } from "@jobcopilot/agent-protocol"
 import { hashContent } from "@jobcopilot/shared"
@@ -63,7 +64,6 @@ const receiptCodecs = {
 const locationPlanAt = "2026-08-31T00:00:00Z"
 const locationPlanScope = { id: "graph_1", sessionId: "session_1", turnId: "turn_1", taskId: "root-turn_1" }
 const locationPlanRootGoal = "Review verified candidates"
-const privateAdditionalRootCriterion = "Private Root criterion"
 const scoutLocationCheck = { kind: "candidate_location_in", locations: ["cork", "dublin"] }
 
 type LocationPlanRole = "scout" | "analyst"
@@ -113,21 +113,13 @@ function locationPlanItem(verificationVersion: 1 | 2, revision: number) {
 }
 
 function pinnedLocationReplan() {
-  const prior = locationPlanItem(1, 5)
   const current = locationPlanItem(2, 6)
-  // Worker snapshot order after appending the confirmed-location Scout and its Analyst.
-  const nodes = [...prior.content.nodes, ...current.content.nodes.map(node => ({
-    ...node, key: "confirmed-" + node.key, dependsOn: node.dependsOn.map(key => "confirmed-" + key),
-  }))]
-  const criteria = [locationPlanRootGoal, privateAdditionalRootCriterion] as const
-  const workerGraph: LocationPlanContent = {
-    schemaVersion: "agent-harness.v2.task-graph",
-    nodes,
-    rootSuccessCriteria: [...criteria],
-  }
+  // Frozen Worker output is data only: this Web test does not import Worker implementation.
+  const workerGraph = JSON.parse(readFileSync(new URL(
+    "../../../../../../../../worker/src/runtime/subagents/fixtures/workbench-root-plan-v2.json", import.meta.url), "utf8")) as unknown
   if (!readWorkbenchTaskGraphSnapshot(workerGraph)) throw new Error("fixture_task_graph_invalid")
   return { ...current, id: taskGraphItemId(current.taskId, receiptCodecs),
-    content: workerGraph }
+    content: workerGraph as LocationPlanContent }
 }
 
 type LocationPlanReadItem = Omit<ReturnType<typeof locationPlanItem>, "content"> & {
