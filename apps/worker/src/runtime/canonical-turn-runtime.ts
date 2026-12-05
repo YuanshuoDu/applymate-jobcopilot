@@ -228,6 +228,7 @@ export async function createCanonicalTurnRuntime(pool: pg.Pool, options: Canonic
       store: turnStore, model, tools: rootTools, ...rootToolGuards,
       rootInputId: state.rootInputId, rootTaskId: root.id, taskId: root.id,
       actorRole, capabilities: toolCapabilities, signal, ...(state.ordinaryObjectiveContextBinding ? { ordinaryObjectiveContextBinding: true as const } : {}),
+      ...(state.providerResultUnknownContextBinding ? { providerResultUnknownContextBinding: true as const } : {}),
       nativeSemanticProgressMode,
       budget: limits(state.budgetSnapshot), resume: state.resume, now, publishReasoningSummary: false,
       steeringMarkerState: { active: state.steeringMarkers?.active ?? [] }, ...(taskGraphPlanningEnabled ? { refreshTaskGraphBeforeStep: turnCoordination.refresh, refreshTaskGraphAfterReadyWait: turnCoordination.refresh, refreshTaskGraphAfterPlan: turnCoordination.refresh } : {}),
@@ -239,7 +240,7 @@ export async function createCanonicalTurnRuntime(pool: pg.Pool, options: Canonic
     await executionProjection.start({ userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId })
     await sessionProjection.start({ userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId })
     const result = await engine.run(); const discoveryShortlist = interactiveDiscoveryMode ? terminalInteractiveDiscoveryShortlist(result.status, acceptedDiscoveryShortlist, discoveryFailureCode) : undefined
-    if (!atomicNoProgressCommitted && !(state.ordinaryObjectiveContextBinding && result.errorCode === "provider_result_unknown")) await rootTasks.finish({ lease, rootTaskId: root.id, result, ...(discoveryShortlist ? { metadata: { interactiveDiscoveryShortlist: discoveryShortlist } } : {}), now: now() }) // Root finalizes before projections so retry can reconcile projection failures.
+    if (!atomicNoProgressCommitted && !(state.providerResultUnknownContextBinding && result.errorCode === "provider_result_unknown")) await rootTasks.finish({ lease, rootTaskId: root.id, result, ...(discoveryShortlist ? { metadata: { interactiveDiscoveryShortlist: discoveryShortlist } } : {}), now: now() }) // Root finalizes before projections so retry can reconcile projection failures.
     if (!webOwnsExecution) await executionProjection.finish({ userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, result }); await sessionProjection.finish({ userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, result })
     return { status: result.status, summary: result.errorCode, ...(result.waitId ? { waitId: result.waitId } : {}) }
   }

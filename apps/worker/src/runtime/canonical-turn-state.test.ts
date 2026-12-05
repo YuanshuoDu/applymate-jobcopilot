@@ -504,6 +504,22 @@ describe("loadCanonicalTurnState", () => {
     }
   })
 
+  it("enables private result binding only for the closed eligible user Turn envelopes", async () => {
+    const discoveryInput = { goal: "Find roles", content: [{ type: "text", text: "Find roles" }], clientMessageId: "discovery-1",
+      intent: { kind: "interactive_discovery_shortlist", version: 1 } }
+    const load = (input: unknown) => loadCanonicalTurnState(pool({ turn: { input, source: "user", executionMode: "canonical_task_graph",
+      rootTaskId: "root-1", contextSnapshotId: null, modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: {} } }), lease)
+    await expect(load(discoveryInput)).resolves.toMatchObject({
+      providerResultUnknownContextBinding: true,
+    })
+    await expect(load({ ...discoveryInput, selectedJobPreparation: { jobId: "job-1" } })).resolves.not.toHaveProperty("providerResultUnknownContextBinding")
+    const ordinary = { goal: "Find roles", content: [{ type: "text", text: "Find roles" }], clientMessageId: "objective-1",
+      intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT }
+    await expect(load(ordinary)).resolves.toMatchObject({
+      ordinaryObjectiveContextBinding: true, providerResultUnknownContextBinding: true,
+    })
+  })
+
   it("projects a fenced answered question once into recovered steer history", async () => {
     const question = { id: "question-item", type: "question", userId: "user-1", turnUserId: "user-1", sessionId: "session-1", turnId: "turn-1", taskId: null,
       stepId: null, status: "completed", content: { waitKind: "question", questionId: "question-1", toolCallId: "question-call-1", question: "Continue?", options: [{ label: "Yes", value: "yes" }], answer: "yes", answerAvailable: true } }

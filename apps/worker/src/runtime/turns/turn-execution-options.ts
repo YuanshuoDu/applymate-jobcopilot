@@ -45,6 +45,8 @@ export type PrepareFinalDependencyWait = (input: PrepareFinalDependencyWaitInput
 export type TurnExecutionOptions = {
   /** Server-derived persistence requirement, not an execution authorization. */
   readonly ordinaryObjectiveContextBinding?: true
+  /** Exact persisted user Turn envelope eligible for provider-result-unknown containment. */
+  readonly providerResultUnknownContextBinding?: true
   /** Private recovery marker for a Root batch rejected before any tool dispatch. */
   readonly dependencyWaitBatchRejected?: true
   readonly identity: TurnExecutionIdentity

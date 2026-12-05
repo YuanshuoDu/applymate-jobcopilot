@@ -50,6 +50,8 @@ type Prisma = { $disconnect(): Promise<void> }
 type Start = { start(input: { sessionId: string; userId: string; clientMessageId: string; source: "user"; objective: string;
   content: readonly { type: "text"; text: string }[]; verificationRequirements: { schemaVersion: "agent-harness.v2.objective-requirements.v1";
     requirements: readonly { id: string; check: { kind: "candidate_count_gte"; minimum: number } }[] } }): Promise<{ turnId: string; inputId: string; disposition: string }> }
+type DiscoveryStart = { start(input: { sessionId: string; userId: string; clientMessageId: string; source: "user";
+  content: readonly { type: "text"; text: string }[]; intent: { kind: "interactive_discovery_shortlist"; version: 1 } }): Promise<{ turnId: string; disposition: string }> }
 type Interrupt = { interrupt(input: { sessionId: string; userId: string; clientMessageId: string; source: "user";
   expectedTurnId: string; expectedRevision: number }): Promise<{ disposition: string }> }
 
@@ -65,8 +67,9 @@ async function createStartCommand() {
     const service = (loadedModule as { ObjectiveStartCommandService?: unknown }).ObjectiveStartCommandService
     const interruptService = (interruptModule as { AgentCommandService?: unknown }).AgentCommandService
     if (typeof service !== "function" || typeof interruptService !== "function") throw new Error("Disposable Objective commands are unavailable")
+    const agentCommands = new (interruptService as new (db: unknown) => DiscoveryStart & Interrupt)(prisma)
     return { prisma, start: new (service as new (db: unknown) => Start)(prisma),
-      interrupt: new (interruptService as new (db: unknown) => Interrupt)(prisma) }
+      discoveryStart: agentCommands, interrupt: agentCommands }
   } catch (error) { await prisma.$disconnect(); throw error }
 }
 
@@ -117,7 +120,7 @@ async function waitForLine(child: Child, prefix: string, timeoutMs: number): Pro
   throw new Error(`Timed out waiting for ${prefix}; observed phases: ${phases.join(",") || "none"}`)
 }
 
-type ExitPhase = "initial-worker-kill" | "recovery-worker-after-ack-loss" | "stop-worker-kill" | "test-cleanup"
+type ExitPhase = "initial-worker-kill" | "recovery-worker-after-ack-loss" | "recovery-worker-terminalized" | "stop-worker-kill" | "test-cleanup"
 
 function safeExitStatus(child: Child): string {
   const exitCode = child.exitCode === null ? "null" : child.exitCode === 0 ? "0" : "nonzero"
@@ -288,6 +291,101 @@ describeWithPostgres("provider-unknown recovery before Root rebind on disposable
         FROM "agent_turns" AS turn JOIN "sub_agent_tasks" AS root ON root."id"=turn."rootTaskId" AND root."turnId"=turn."id"
         WHERE turn."sessionId"=$1 AND turn."id"=$2`, [sessionId, stoppedStart.turnId])
       expect(stopped.rows).toEqual([{ turnStatus: "interrupted", rootStop: true, starts: "1", usages: "0", receipts: "0" }])
+    } finally {
+      first?.kill("SIGKILL")
+      second?.kill("SIGKILL")
+      const childrenStopped = await Promise.all([first, second].filter((child): child is Child => !!child)
+        .map(child => waitForExit(child, 5_000, "test-cleanup").then(() => true, () => false)))
+      await commands.prisma.$disconnect()
+      if (fixtureCreated && childrenStopped.every(Boolean)) {
+        await pool.query(`DELETE FROM "agent_outbox" WHERE "aggregateId"=$1`, [sessionId])
+        await pool.query(`DELETE FROM "User" WHERE "id"=$1`, [userId])
+      }
+    }
+  }, 120_000)
+
+  it("terminalizes an interactive-discovery result after SIGKILL following the durable model start", async () => {
+    const suffix = randomUUID(), userId = `unknown-discovery-owner-${suffix}`, sessionId = `unknown-discovery-session-${suffix}`
+    const objective = "Discover and shortlist relevant jobs from my saved job inventory, using target roles and locations when configured."
+    const commands = await createStartCommand()
+    const queued: TurnJobPayload[] = []
+    const queue = { add: async (_name: string, payload: TurnJobPayload) => { queued.push(payload) }, getJobState: async () => "unknown" as const }
+    let first: Child | undefined, second: Child | undefined, fixtureCreated = false
+    try {
+      await pool.query(`INSERT INTO "User" ("id", "email", "updatedAt") VALUES ($1, $2, CURRENT_TIMESTAMP)`,
+        [userId, `${userId}@example.invalid`])
+      fixtureCreated = true
+      await pool.query(`INSERT INTO "agent_sessions" ("id", "userId", "goal", "status", "source", "updatedAt")
+        VALUES ($1, $2, $3, 'running', 'test', CURRENT_TIMESTAMP)`, [sessionId, userId, objective])
+      const started = await commands.discoveryStart.start({ sessionId, userId, clientMessageId: `unknown-discovery-${suffix}`,
+        source: "user", content: [{ type: "text", text: objective }],
+        intent: { kind: "interactive_discovery_shortlist", version: 1 } })
+      if (started.disposition !== "started") throw new Error("Interactive discovery fixture was not started")
+
+      const leaseMs = 15_000, heartbeatMs = 30_000
+      const initial = await recoverTurnQueue(pool, queue, `unknown-discovery-worker-a-${suffix}`)
+      expect(initial.dispatched).toBe(1)
+      const originalJob = queued.shift()
+      if (!originalJob || originalJob.turnId !== started.turnId || originalJob.sessionId !== sessionId) {
+        throw new Error("Initial discovery Turn dispatch is unavailable")
+      }
+      first = startProcess("start-unknown", { payload: originalJob, leaseMs, heartbeatMs })
+      await waitForLine(first, "PROVIDER_STREAM_ENTERED", 30_000)
+      const startedState = await pool.query<{ turnMode: string | null; starts: string; stepId: string | null; stepStatus: string | null }>(`SELECT
+        turn."executionMode" AS "turnMode",
+        (SELECT COUNT(*)::text FROM "agent_events" AS event WHERE event."sessionId"=$1 AND event."turnId"=$2 AND event."type"='model.started') AS "starts",
+        step."id" AS "stepId", step."status" AS "stepStatus"
+        FROM "agent_turns" AS turn LEFT JOIN "agent_steps" AS step
+          ON step."sessionId"=turn."sessionId" AND step."turnId"=turn."id" AND step."taskId"=turn."rootTaskId"
+        WHERE turn."sessionId"=$1 AND turn."id"=$2 AND turn."userId"=$3`, [sessionId, started.turnId, userId])
+      expect(startedState.rows).toHaveLength(1)
+      const persisted = startedState.rows[0]!
+      expect(persisted).toMatchObject({ turnMode: "canonical_task_graph", starts: "1", stepStatus: "streaming" })
+      if (!persisted.stepId) throw new Error("Streaming discovery Step is unavailable")
+      const binding = await pool.query<{ count: string }>(`SELECT COUNT(*)::text AS "count" FROM "agent_outbox"
+        WHERE "aggregateId"=$1 AND "topic"='agent.private.step-context-binding.v1'
+          AND "payload"->>'userId'=$2 AND "payload"->>'turnId'=$3 AND "payload"->>'rootTaskId'=(SELECT "rootTaskId" FROM "agent_turns" WHERE "id"=$3)
+          AND "payload"->>'stepId'=$4`, [sessionId, userId, started.turnId, persisted.stepId])
+      expect(binding.rows).toEqual([{ count: "1" }])
+
+      first.kill("SIGKILL")
+      await waitForExit(first, 10_000, "initial-worker-kill")
+      await waitForExpiry(pool, started.turnId)
+      const recovered = await recoverTurnQueue(pool, queue, `unknown-discovery-worker-b-${suffix}`)
+      expect(recovered).toMatchObject({ reclaimed: 1, dispatched: 1 })
+      const recoveryJob = queued.shift()
+      if (!recoveryJob || recoveryJob.turnId !== started.turnId || recoveryJob.sessionId !== sessionId) {
+        throw new Error("Reclaimed discovery Turn dispatch is unavailable")
+      }
+      second = startProcess("recover-unknown", { payload: recoveryJob, leaseMs, heartbeatMs })
+      const resultLine = await waitForLine(second, "RECOVERY_RESULT ", 30_000)
+      expect(JSON.parse(resultLine.slice("RECOVERY_RESULT ".length))).toEqual({
+        status: "failed", summary: "provider_result_unknown", modelFactoryCalls: 0,
+      })
+      expect(observedAckPhases(second)).toContain("ACK_PHASE_RECOVERY_MODEL_EVIDENCE_ROWS_1")
+      expect(observedAckPhases(second)).toContain("ACK_PHASE_RECOVERY_CONTEXT_BINDING_ROWS_1")
+      expect(observedAckPhases(second)).toContain("ACK_PHASE_RECOVERY_TERMINAL_ROOT_WRITTEN")
+      await waitForExit(second, 10_000, "recovery-worker-terminalized")
+      expect(second.exitCode).toBe(0)
+      const terminal = await pool.query<{ turnStatus: string; turnError: string; rootStatus: string; rootError: string;
+        stepCount: string; stepId: string; stepStatus: string; stepError: string; starts: string; completes: string;
+        usages: string; receipts: string; receiptUsage: string | null }>(`SELECT
+        turn."status" AS "turnStatus", turn."error" AS "turnError", root."status" AS "rootStatus", root."failureReason" AS "rootError",
+        COUNT(step."id")::text AS "stepCount", MAX(step."id") AS "stepId", MAX(step."status") AS "stepStatus", MAX(step."errorCode") AS "stepError",
+        (SELECT COUNT(*)::text FROM "agent_events" WHERE "sessionId"=$1 AND "turnId"=$2 AND "type"='model.started') AS "starts",
+        (SELECT COUNT(*)::text FROM "agent_events" WHERE "sessionId"=$1 AND "turnId"=$2 AND "type"='model.completed') AS "completes",
+        (SELECT COUNT(*)::text FROM "agent_events" WHERE "sessionId"=$1 AND "turnId"=$2 AND "type"='model.usage') AS "usages",
+        (SELECT COUNT(*)::text FROM "agent_events" WHERE "sessionId"=$1 AND "turnId"=$2 AND "type"='agent.plan.provider_result_unknown_receipt') AS "receipts",
+        (SELECT event."payload"->>'usage' FROM "agent_events" AS event WHERE event."sessionId"=$1 AND event."turnId"=$2
+          AND event."type"='agent.plan.provider_result_unknown_receipt' LIMIT 1) AS "receiptUsage"
+        FROM "agent_turns" AS turn JOIN "sub_agent_tasks" AS root ON root."id"=turn."rootTaskId" AND root."turnId"=turn."id"
+        LEFT JOIN "agent_steps" AS step ON step."sessionId"=turn."sessionId" AND step."turnId"=turn."id" AND step."taskId"=root."id"
+        WHERE turn."sessionId"=$1 AND turn."id"=$2 GROUP BY turn."status",turn."error",root."status",root."failureReason"`,
+      [sessionId, started.turnId])
+      expect(terminal.rows).toEqual([{ turnStatus: "failed", turnError: "provider_result_unknown", rootStatus: "failed", rootError: "provider_result_unknown",
+        stepCount: "1", stepId: persisted.stepId, stepStatus: "failed", stepError: "provider_result_unknown",
+        starts: "1", completes: "0", usages: "0", receipts: "1", receiptUsage: "unknown" }])
+      expect(queued).toHaveLength(0)
     } finally {
       first?.kill("SIGKILL")
       second?.kill("SIGKILL")

@@ -134,13 +134,13 @@ export async function lockCandidateAgendaSession(client: QueryClient, lease: Res
   consumeWaitOutcomes: boolean): Promise<boolean> {
   const result = await client.query<Row>(`SELECT turn."id" FROM "agent_turns" AS turn
     WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3 AND turn."source" = 'user'
-      AND turn."executionMode" = 'canonical_task_graph' AND turn."input"->'intent'->>'kind' = $4
+      AND turn."executionMode" = 'canonical_task_graph' AND turn."input"->'intent'->>'kind' = ANY($4::text[])
       AND EXISTS (SELECT 1 FROM "agent_steps" AS step WHERE step."sessionId" = turn."sessionId"
         AND step."turnId" = turn."id" AND step."taskId" = turn."rootTaskId" AND (step."status" = 'streaming'
           OR (step."status" = 'interrupted' AND step."errorCode" = 'agenda_superseded_by_steer')))
       AND EXISTS (SELECT 1 FROM "agent_events" AS event WHERE event."sessionId" = turn."sessionId"
         AND event."turnId" = turn."id" AND event."type" = 'cognitive.agenda') LIMIT 1`,
-  [lease.turnId, lease.sessionId, lease.userId, OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.kind])
+  [lease.turnId, lease.sessionId, lease.userId, [OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.kind, "interactive_discovery_shortlist"]])
   const hinted = result.rows.length === 1
   if (hinted || consumeWaitOutcomes) await client.query(`SELECT "id" FROM "agent_sessions"
     WHERE "id" = $1 AND "userId" = $2 FOR ${hinted ? "UPDATE" : "SHARE"}`, [lease.sessionId, lease.userId])

@@ -10,7 +10,7 @@ const ackPhases = new Set()
 let recoveryClient = null
 let runtime
 function ackPhase(name) {
-  if (mode === "recover-unknown-ack-lost" && !ackPhases.has(name)) {
+  if ((mode === "recover-unknown" || mode === "recover-unknown-ack-lost") && !ackPhases.has(name)) {
     ackPhases.add(name)
     process.stdout.write(`${name}\n`)
   }
@@ -199,7 +199,8 @@ try {
 } catch (error) {
   const code = error && typeof error === "object" && "code" in error && typeof error.code === "string" ? error.code : "fixture_failed"
   ackPhase("ACK_PHASE_FIXTURE_CAUGHT")
-  if (mode === "recover-unknown-ack-lost" && code !== "provider_result_unknown_recovery_commit_unconfirmed") ackPhase(safeFailurePhase(error))
+  if ((mode === "recover-unknown" || mode === "recover-unknown-ack-lost")
+    && code !== "provider_result_unknown_recovery_commit_unconfirmed") ackPhase(safeFailurePhase(error))
   if (mode === "recover-unknown-ack-lost" && code === "provider_result_unknown_recovery_commit_unconfirmed") {
     process.stdout.write(`ACK_LOST_RESULT ${JSON.stringify({ errorCode: code, modelFactoryCalls })}\n`)
   } else {

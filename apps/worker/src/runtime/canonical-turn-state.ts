@@ -12,6 +12,7 @@ import { recoverCanonicalArchivedWaitControlForRoot } from "./canonical-turn-dur
 import { restoreCanonicalSteeringMarkers, priorConversation, type SteeringMarkerState } from "./canonical-steering-markers.js"
 import { STEERING_MARKER_EVENT_TYPE } from "./context/steering-marker.js"
 import { COGNITIVE_AGENDA_EVENT_TYPE, type CognitiveAgendaReceipt } from "./turns/cognitive-agenda-receipt.js"
+import { providerResultUnknownTurnInputKind } from "./turns/provider-result-unknown-turn-input.js"
 import { prepareRetiredStartedSuccessorCandidate, readCanonicalAgendaReceipt, validateCanonicalAgendaResumeFence } from "./canonical-turn-agenda-resume.js"
 import { lockCandidateAgendaSession, prepareCommittedAgendaStep } from "./turns/turn-committed-agenda-resume.js"
 import { hasRetiredAgendaNomination, prepareRetiredAgendaResume } from "./turns/turn-retired-agenda-resume.js"
@@ -22,7 +23,7 @@ import { applyCompletionRecovery, FINAL_EVIDENCE_RECOVERY_FEEDBACK } from "./tur
 import { restoreTaskGraphDenialProgress, TASK_GRAPH_DENIAL_CHECKPOINT_EVENT_TYPE } from "./turns/task-graph-denial-resume.js"
 export type CanonicalTurnState = {
   readonly scope: TenantScope
-  readonly source?: TurnSource; readonly ordinaryObjectiveContextBinding?: true
+  readonly source?: TurnSource; readonly ordinaryObjectiveContextBinding?: true; readonly providerResultUnknownContextBinding?: true
   readonly automationRunMode?: "scheduled" | "manual"
   readonly goal: string
   /** Original persisted Turn payload for canonical objective resolution only; never model context. */
@@ -51,7 +52,6 @@ export type CanonicalTurnIntent = TurnIntent
 export const INTERACTIVE_DISCOVERY_INTENT: Extract<TurnIntent, { kind: "interactive_discovery_shortlist" }> = Object.freeze({ kind: "interactive_discovery_shortlist", version: 1 })
 type Row = Record<string, unknown>
 // The flat server-owned ObjectiveStart envelope does not carry a preparation or automation binding.
-const ORDINARY_OBJECTIVE_INPUT_KEYS = new Set(["goal", "content", "clientMessageId", "intent", "verificationRequirements"])
 function turnSource(value: unknown): TurnSource | undefined { return value === "user" || value === "automation" || value === "system" ? value : undefined }
 function automationRunMode(value: unknown): "scheduled" | "manual" | undefined { return value === "scheduled" || value === "manual" ? value : undefined }
 function object(value: unknown): Row { return value && typeof value === "object" && !Array.isArray(value) ? value as Row : {} }
@@ -199,14 +199,11 @@ export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lea
       persistedToolCallCount: itemsResult.rows.filter(item => item.type === "tool_call").length, items: itemsResult.rows, events: eventsResult.rows,
       scope: { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId: rootTaskId ?? "" }, recoveredWaitControl,
       taskGraphDenialProgress })
-    const persistedIntent = object(persistedInput.intent)
-    const ordinaryEnvelope = source === "user" && turn.executionMode === "canonical_task_graph"
-      && typeof persistedInput.goal === "string" && persistedInput.goal.trim()
-      && typeof persistedInput.clientMessageId === "string" && persistedInput.clientMessageId.trim()
-      && Array.isArray(persistedInput.content) && persistedInput.content.length > 0
-      && Object.keys(persistedInput).every(key => ORDINARY_OBJECTIVE_INPUT_KEYS.has(key))
-      && persistedIntent.kind === OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.kind && validate(TurnIntentSchema, persistedIntent)
-    const ordinaryObjective = ordinaryEnvelope && rootTaskId ? { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId } : undefined
+    const persistedIntent = object(persistedInput.intent), resultInputKind = providerResultUnknownTurnInputKind(turn.input, source, turn.executionMode, rootTaskId)
+    const ordinaryEnvelope = resultInputKind === "ordinary_objective"
+    const objectiveScope = rootTaskId ? { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId } : undefined
+    const ordinaryObjective = ordinaryEnvelope ? objectiveScope : undefined
+    const committedAgendaResumeScope = resultInputKind ? objectiveScope : undefined
     const retiredSuccessor = ordinaryObjective ? await prepareRetiredStartedSuccessorCandidate({ client,
       owner: executionOwnerFence({ kind: "turn", taskId: ordinaryObjective.rootTaskId, lease }), ordinaryObjective, proofHint,
       steps: stepsResult.rows, events: eventsResult.rows, receipt: restoredAgenda, nextOrdinal: baseResume?.nextOrdinal }) : null
@@ -215,9 +212,9 @@ export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lea
     if (source === "user" && turn.executionMode === "canonical_task_graph" && last?.status === "streaming" && agendaScope === "current"
       && persistedIntent.kind === OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.kind && validate(TurnIntentSchema, persistedIntent) && !ordinaryObjective)
       throw new Error("committed_agenda_resume_fence_invalid")
-    const needsProof = !!(!retiredSuccessor && ordinaryObjective && last?.status === "streaming" && agendaScope === "current")
+    const needsProof = !!(!retiredSuccessor && committedAgendaResumeScope && last?.status === "streaming" && agendaScope === "current")
     const staged = needsProof && restoredAgenda?.resumeFence && last?.id === restoredAgenda.stepId && proofHint && baseResume ? await prepareCommittedAgendaStep(client,
-      { ...ordinaryObjective!, ownerId: lease.ownerId, leaseVersion: lease.leaseVersion, clientMessageId: persistedInput.clientMessageId as string }, stepsResult.rows, restoredAgenda!) : null
+      { ...committedAgendaResumeScope!, ownerId: lease.ownerId, leaseVersion: lease.leaseVersion, clientMessageId: persistedInput.clientMessageId as string }, stepsResult.rows, restoredAgenda!) : null
     if (needsProof && !staged) throw new Error("committed_agenda_resume_fence_invalid")
     const retirementNomination = last?.errorCode === "agenda_superseded_by_steer" || !!(ordinaryObjective && typeof last?.id === "string"
       && await hasRetiredAgendaNomination(client, ordinaryObjective, last.id))
@@ -227,7 +224,9 @@ export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lea
     const resume = baseResume && restoredAgenda ? { ...baseResume, cognitiveAgendaReceipt: restoredAgenda, ...(staged ? { preAgendaStep: staged.proof } : {}), ...(retired ? { retiredAgendaStep: retired.proof } : {}), ...(retiredSuccessor ? { retiredAgendaStep: retiredSuccessor.proof } : {}) } : baseResume
     if (resume?.finalEvidenceRecoveryUsed) snapshot = applyCompletionRecovery(snapshot, "resume", FINAL_EVIDENCE_RECOVERY_FEEDBACK)
     const intent = turnIntent(turn.input), result = {
-      scope, goal, turnInput: turn.input, ...(source ? { source } : {}), ...(ordinaryEnvelope ? { ordinaryObjectiveContextBinding: true as const } : {}), ...(runMode ? { automationRunMode: runMode } : {}), modelProfileSnapshot: json(turn.modelProfileSnapshot), toolPolicySnapshot: turn.toolPolicySnapshot ?? {}, budgetSnapshot: turn.budgetSnapshot ?? {},
+      scope, goal, turnInput: turn.input, ...(source ? { source } : {}), ...(ordinaryEnvelope ? { ordinaryObjectiveContextBinding: true as const } : {}),
+      ...(resultInputKind ? { providerResultUnknownContextBinding: true as const } : {}), ...(runMode ? { automationRunMode: runMode } : {}),
+      modelProfileSnapshot: json(turn.modelProfileSnapshot), toolPolicySnapshot: turn.toolPolicySnapshot ?? {}, budgetSnapshot: turn.budgetSnapshot ?? {},
       ...(intent ? { intent } : {}),
       contextSnapshotPinned: turn.contextSnapshotId !== null && turn.contextSnapshotId !== undefined,
       steeringMarkers, ...(restoredAgenda && agendaScope === "current" ? { cognitiveAgendaReceipt: restoredAgenda } : {}), ...(restored.pending.length ? { pendingToolCalls: restored.pending } : {}), ...(rootTaskId ? { rootTaskId } : {}),
