@@ -2,11 +2,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type pg from "pg"
 import type { RepositoryJsonValue } from "@jobcopilot/agent-protocol"
 
-import { ROOT_TASK_HISTORY_CHRONOLOGY_WITNESS_EVENT_TYPE } from "../context/root-task-history-chronology-witness.js"
+import { acquireRootTaskHistoryChronologyLock, ROOT_TASK_HISTORY_CHRONOLOGY_WITNESS_EVENT_TYPE } from "../context/root-task-history-chronology-witness.js"
 
-import { commitTurnTerminal, type TurnEngineTerminalGuard } from "./turn-engine-terminal-commit.js"
+import { commitSettledApprovedFillTerminalInTransaction, commitTurnTerminal, type TurnEngineTerminalGuard } from "./turn-engine-terminal-commit.js"
 import { createCanonicalTurnTerminalGuard } from "../canonical-turn-native-verification-runtime.js"
-import { SessionPauseRequestedError, sessionTerminalAdmissionKindFor } from "../session-gate.js"
+import { assertSessionTerminalAdmission, SessionPauseRequestedError, sessionTerminalAdmissionKindFor } from "../session-gate.js"
 import { applyCompletionRecovery, tagTaskGraphRepairRecovery, TASK_GRAPH_RECOVERY_REVISION } from "./completion-recovery-context.js"
 import { completeTurnCandidate } from "./turn-execution-final-candidate.js"
 import type { TurnExecutionEventWriter } from "./turn-execution-events.js"
@@ -17,11 +17,14 @@ import { reduceTaskGraphFinalSummary } from "../subagents/task-graph-final-summa
 import { formatTaskGraphFinalSummary } from "../subagents/task-graph-final-summary-format.js"
 import { taskGraphItemId, taskGraphState, TASK_GRAPH_SNAPSHOT_VERSION, type TaskGraphSnapshot } from "../subagents/task-graph-snapshot.js"
 import type { GraphTaskRow, LoadedGraph } from "../subagents/task-graph-pg-state.js"
+import type { SettledApprovedFillTerminalAdmission } from "./settled-approved-fill-terminal-admission.js"
 
 const { buildObjectiveShortlistMock } = vi.hoisted(() => ({ buildObjectiveShortlistMock: vi.fn() }))
 vi.mock("../subagents/objective-verified-shortlist-proof.js", () => ({ buildCompletedObjectiveShortlist: buildObjectiveShortlistMock }))
 const { terminalSteeringReadMock } = vi.hoisted(() => ({ terminalSteeringReadMock: vi.fn() }))
-const { updateRootObjectiveHistoryProjectionMock } = vi.hoisted(() => ({ updateRootObjectiveHistoryProjectionMock: vi.fn(async () => true) }))
+const { updateRootObjectiveHistoryProjectionMock, validTerminalReceiptMock } = vi.hoisted(() => ({
+  updateRootObjectiveHistoryProjectionMock: vi.fn(async () => true), validTerminalReceiptMock: vi.fn(async () => true),
+}))
 const { eligibleCandidateWriteMock } = vi.hoisted(() => ({ eligibleCandidateWriteMock: vi.fn() }))
 const { terminalMaintenancePrepareMock, terminalMaintenanceRunMock } = vi.hoisted(() => ({
   terminalMaintenancePrepareMock: vi.fn(), terminalMaintenanceRunMock: vi.fn(),
@@ -29,6 +32,24 @@ const { terminalMaintenancePrepareMock, terminalMaintenanceRunMock } = vi.hoiste
 const { terminalHistoryPrepareCallMock, terminalBuildRefreshPrepareMock, terminalBuildRefreshStageMock } = vi.hoisted(() => ({
   terminalHistoryPrepareCallMock: vi.fn(), terminalBuildRefreshPrepareMock: vi.fn(), terminalBuildRefreshStageMock: vi.fn(),
 }))
+const { settledAdmissionRebindMock, settledReplayAdmissionMock, settledStepWriteMock, settledInputMatchMock } = vi.hoisted(() => ({
+  settledAdmissionRebindMock: vi.fn(), settledReplayAdmissionMock: vi.fn(), settledStepWriteMock: vi.fn(), settledInputMatchMock: vi.fn(),
+}))
+vi.mock("../session-gate.js", async importOriginal => {
+  const actual = await importOriginal<typeof import("../session-gate.js")>()
+  return { ...actual, rebindSettledApprovedFillRootForTerminalAdmission: (...args: Parameters<typeof actual.rebindSettledApprovedFillRootForTerminalAdmission>) => settledAdmissionRebindMock(...args) }
+})
+vi.mock("./settled-approved-fill-terminal-admission.js", async importOriginal => {
+  const actual = await importOriginal<typeof import("./settled-approved-fill-terminal-admission.js")>()
+  return { ...actual,
+    settledApprovedFillTerminalInputMatches: (...args: Parameters<typeof actual.settledApprovedFillTerminalInputMatches>) => settledInputMatchMock(...args),
+    writeSettledApprovedFillTerminalStep: (...args: Parameters<typeof actual.writeSettledApprovedFillTerminalStep>) => settledStepWriteMock(...args),
+  }
+})
+vi.mock("./active-reviewed-fill-terminal-admission.js", async importOriginal => {
+  const actual = await importOriginal<typeof import("./active-reviewed-fill-terminal-admission.js")>()
+  return { ...actual, assertActiveReviewedFillTerminalReplayAdmission: (...args: Parameters<typeof actual.assertActiveReviewedFillTerminalReplayAdmission>) => settledReplayAdmissionMock(...args) }
+})
 vi.mock("./turn-engine-terminal-history.js", async importOriginal => {
   const actual = await importOriginal<typeof import("./turn-engine-terminal-history.js")>()
   return { ...actual, prepareSuccessfulRootTerminalMaintenance: (...args: Parameters<typeof actual.prepareSuccessfulRootTerminalMaintenance>) => {
@@ -44,7 +65,11 @@ vi.mock("../subagents/steering-reconciliation-read.js", async importOriginal => 
   ...await importOriginal<typeof import("../subagents/steering-reconciliation-read.js")>(),
   readSteeringReconciliationStateForTerminal: (...args: unknown[]) => terminalSteeringReadMock(...args),
 }))
-vi.mock("../context/objective-history-projection.js", () => ({ updateRootObjectiveHistoryProjection: updateRootObjectiveHistoryProjectionMock }))
+vi.mock("../context/objective-history-projection.js", async importOriginal => ({
+  ...await importOriginal<typeof import("../context/objective-history-projection.js")>(),
+  updateRootObjectiveHistoryProjection: updateRootObjectiveHistoryProjectionMock,
+  isValidRootObjectiveHistoryTerminalReceipt: (...args: Parameters<typeof import("../context/objective-history-projection.js").isValidRootObjectiveHistoryTerminalReceipt>) => validTerminalReceiptMock(...args),
+}))
 vi.mock("../context/root-task-history-eligible-window-insert.js", () => ({
   insertRootTaskHistoryEligibleCandidate: (...args: unknown[]) => eligibleCandidateWriteMock(...args),
 }))
@@ -56,11 +81,16 @@ beforeEach(() => {
   terminalBuildRefreshPrepareMock.mockReset().mockResolvedValue({})
   terminalBuildRefreshStageMock.mockReset().mockResolvedValue(true)
   updateRootObjectiveHistoryProjectionMock.mockReset().mockResolvedValue(true)
+  validTerminalReceiptMock.mockReset().mockResolvedValue(true)
   eligibleCandidateWriteMock.mockReset().mockResolvedValue({ status: "inserted" })
   terminalMaintenanceRunMock.mockReset().mockResolvedValue({ status: "invalidated", reason: "source_incompatible", generation: "2" })
   terminalMaintenancePrepareMock.mockReset().mockResolvedValue({ status: "prepared", maintain: () => terminalMaintenanceRunMock() })
   buildObjectiveShortlistMock.mockReset().mockResolvedValue(null)
   terminalSteeringReadMock.mockReset().mockResolvedValue({ unresolvedInputs: [] })
+  settledInputMatchMock.mockReset()
+  settledReplayAdmissionMock.mockReset().mockResolvedValue(undefined)
+  settledStepWriteMock.mockReset().mockResolvedValue("settled-step-event")
+  settledAdmissionRebindMock.mockReset().mockImplementation((client, owner) => assertSessionTerminalAdmission(client, owner))
 })
 afterEach(() => vi.unstubAllEnvs())
 
@@ -136,6 +166,18 @@ function makePool(pending: readonly Row[] = [], currentTurnInput?: unknown, opti
         const unavailable = ["aborted", "archived"].includes(options.sessionStatus ?? "running")
         const rows = values?.[0] === owner.sessionId && values?.[1] === owner.userId && !unavailable ? [{ id: owner.sessionId }] : []
         return { rows, rowCount: rows.length }
+      }
+      if (sql.includes('turn."terminalEventSequence" = event."sequence"')) {
+        const [turnId, sessionId, userId, rootTaskId, eventId] = values ?? []
+        const event = [...events.values()].find(row => row.id === eventId && row.sessionId === sessionId
+          && row.turnId === turnId && row.taskId === rootTaskId && row.type === "turn.completed" && row.actor === "orchestrator")
+        if (!event || turnId !== owner.turnId || sessionId !== owner.sessionId || userId !== owner.userId || rootTaskId !== owner.rootTaskId) {
+          return { rows: [], rowCount: 0 }
+        }
+        const matches = turn.status === "completed" && turn.terminalEventSequence === String(event.sequence)
+          && turn.terminalEventAt instanceof Date && event.createdAt instanceof Date
+          && turn.terminalEventAt.getTime() === event.createdAt.getTime()
+        return { rows: [{ matches }], rowCount: 1 }
       }
       if (sql.includes('FROM "agent_turns" AS turn')) {
         if (values?.[0] !== owner.turnId || values[1] !== owner.sessionId || values[2] !== owner.userId || values[5] !== owner.taskId) return { rows: [], rowCount: 0 }
@@ -227,7 +269,7 @@ function makePool(pending: readonly Row[] = [], currentTurnInput?: unknown, opti
           return { rows: [], rowCount: 1 }
         }
         const [id, sessionId, turnId, itemId, taskId, seq, type, correlationId, causationId, key, payload] = values ?? []
-        const row = { id, sessionId, turnId, itemId, taskId, sequence: seq, type, actor: "orchestrator", correlationId, causationId, idempotencyKey: key, payload: JSON.parse(String(payload)) }
+        const row = { id, sessionId, turnId, itemId, taskId, sequence: seq, type, actor: "orchestrator", correlationId, causationId, idempotencyKey: key, payload: JSON.parse(String(payload)), createdAt: now }
         events.set(String(key), row)
         return { rows: [], rowCount: 1 }
       }
@@ -268,6 +310,12 @@ function makePool(pending: readonly Row[] = [], currentTurnInput?: unknown, opti
   return {
     pool: { connect: vi.fn(async () => client) } as unknown as Pick<pg.Pool, "connect">,
     calls, events, outboxes, items, successors, followUps, client,
+    projectTerminalEvent(eventId: string) {
+      const event = [...events.values()].find(row => row.id === eventId && row.type === "turn.completed")
+      if (!event) return false
+      turn = { ...turn, terminalEventSequence: String(event.sequence), terminalEventAt: event.createdAt }
+      return true
+    },
     get state() { return { turn: { ...turn }, root: { ...root } } },
   }
 }
@@ -1084,5 +1132,90 @@ describe("atomic Turn terminal commit", () => {
       .rejects.toMatchObject({ name: "TurnEnginePersistenceConflict" })
     expect(wrongOwner.calls.some(touchesTerminalLocator)).toBe(false)
     expect(wrongOwner.calls.some(({ sql }) => /INSERT INTO "agent_(items|events|outbox)"|UPDATE "(sub_agent_tasks|agent_turns)"/.test(sql))).toBe(false)
+  })
+
+  it("writes and exactly replays a settled reviewed Fill on the original client", async () => {
+    const fake = makePool()
+    const terminalEventId = `turn:${owner.turnId}:event:turn-completed`
+    const descriptor = Object.freeze({}) as unknown as SettledApprovedFillTerminalAdmission
+    const chronologyLock = await acquireRootTaskHistoryChronologyLock(fake.client, owner.userId)
+    settledInputMatchMock.mockReturnValue(true)
+    updateRootObjectiveHistoryProjectionMock.mockImplementationOnce(async () => fake.projectTerminalEvent(terminalEventId))
+    settledAdmissionRebindMock.mockImplementationOnce((client, currentOwner, currentDescriptor, currentLock) => {
+      expect(client).toBe(fake.client)
+      expect(currentOwner).toBe(owner)
+      expect(currentDescriptor).toBe(descriptor)
+      expect(currentLock).toBe(chronologyLock)
+      return assertSessionTerminalAdmission(client, currentOwner)
+    })
+
+    await expect(commitSettledApprovedFillTerminalInTransaction({ client: fake.client, chronologyLock }, input, descriptor))
+      .resolves.toMatchObject({ status: "completed", finalItemId: input.finalItemId })
+
+    expect(fake.pool.connect).not.toHaveBeenCalled()
+    expect(fake.calls.some(({ sql }) => ["BEGIN", "BEGIN ISOLATION LEVEL READ COMMITTED", "COMMIT", "ROLLBACK"].includes(sql))).toBe(false)
+    expect(settledStepWriteMock).toHaveBeenCalledWith(expect.objectContaining({
+      client: fake.client, owner, chronologyLock, descriptor, alreadyCommitted: false, appendEvent: expect.any(Function),
+    }))
+    expect(updateRootObjectiveHistoryProjectionMock).toHaveBeenCalledWith(fake.client, {
+      userId: owner.userId, sessionId: owner.sessionId, turnId: owner.turnId, rootTaskId: owner.rootTaskId,
+    }, { terminalEventId: `turn:${owner.turnId}:event:turn-completed` })
+    expect([...fake.events.values()].some(event => event.type === ROOT_TASK_HISTORY_CHRONOLOGY_WITNESS_EVENT_TYPE)).toBe(true)
+    expect(buildObjectiveShortlistMock).not.toHaveBeenCalled()
+
+    const callsBeforeReplay = fake.calls.length
+    const eventCount = fake.events.size
+    const outboxCount = fake.outboxes.size
+    expect(fake.state.turn.terminalEventSequence).toBeDefined()
+    await expect(commitSettledApprovedFillTerminalInTransaction({ client: fake.client, chronologyLock }, input, descriptor))
+      .resolves.toMatchObject({ status: "completed", finalItemId: input.finalItemId })
+    expect(settledStepWriteMock).toHaveBeenLastCalledWith(expect.objectContaining({ alreadyCommitted: true }))
+    expect(settledReplayAdmissionMock).toHaveBeenCalledWith(fake.client, owner, descriptor, chronologyLock)
+    expect(validTerminalReceiptMock).toHaveBeenCalledWith(fake.client, owner, terminalEventId)
+    expect(fake.calls.filter(({ sql }) => sql.includes('turn."terminalEventSequence" = event."sequence"')).at(-1)?.values)
+      .toEqual([owner.turnId, owner.sessionId, owner.userId, owner.rootTaskId, terminalEventId])
+    expect(fake.calls.slice(callsBeforeReplay).some(({ sql }) => sql.startsWith('INSERT INTO "agent_items"')
+      || sql.startsWith('INSERT INTO "agent_outbox"'))).toBe(false)
+    expect(fake.events.size).toBe(eventCount)
+    expect(fake.outboxes.size).toBe(outboxCount)
+  })
+
+  it.each(["content", "identity"] as const)("rejects a committed settled Fill replay with changed item %s", async mutation => {
+    const fake = makePool()
+    const descriptor = Object.freeze({}) as unknown as SettledApprovedFillTerminalAdmission
+    const chronologyLock = await acquireRootTaskHistoryChronologyLock(fake.client, owner.userId)
+    settledInputMatchMock.mockReturnValue(true)
+    settledAdmissionRebindMock.mockImplementationOnce((client, currentOwner) => assertSessionTerminalAdmission(client, currentOwner))
+    await commitSettledApprovedFillTerminalInTransaction({ client: fake.client, chronologyLock }, input, descriptor)
+
+    const item = fake.items.get(input.finalItemId)!
+    fake.items.set(input.finalItemId, mutation === "content"
+      ? { ...item, content: { changed: true } }
+      : { ...item, sessionId: "foreign-session" })
+    const callsBeforeReplay = fake.calls.length
+    const eventCount = fake.events.size
+    const outboxCount = fake.outboxes.size
+
+    await expect(commitSettledApprovedFillTerminalInTransaction({ client: fake.client, chronologyLock }, input, descriptor))
+      .rejects.toMatchObject({ name: "TurnEnginePersistenceConflict" })
+    expect(fake.calls.slice(callsBeforeReplay).some(({ sql }) => sql.startsWith('INSERT INTO "agent_items"')
+      || sql.startsWith('INSERT INTO "agent_outbox"'))).toBe(false)
+    expect(fake.events.size).toBe(eventCount)
+    expect(fake.outboxes.size).toBe(outboxCount)
+  })
+
+  it("rejects a mismatched private Fill descriptor before writing on the supplied client", async () => {
+    const fake = makePool()
+    const descriptor = Object.freeze({}) as unknown as SettledApprovedFillTerminalAdmission
+    const chronologyLock = await acquireRootTaskHistoryChronologyLock(fake.client, owner.userId)
+    const callsBefore = fake.calls.length
+    settledInputMatchMock.mockReturnValueOnce(false)
+
+    await expect(commitSettledApprovedFillTerminalInTransaction({ client: fake.client, chronologyLock }, input, descriptor))
+      .rejects.toThrow("settled Fill terminal descriptor")
+
+    expect(fake.calls).toHaveLength(callsBefore)
+    expect(settledAdmissionRebindMock).not.toHaveBeenCalled()
+    expect(fake.pool.connect).not.toHaveBeenCalled()
   })
 })

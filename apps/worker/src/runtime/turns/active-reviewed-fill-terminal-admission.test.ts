@@ -3,7 +3,7 @@ import type { PoolClient } from "pg"
 import type { RootTaskHistoryChronologyLock } from "../context/root-task-history-chronology-witness.js"
 import { executionOwnerFence, type TurnExecutionOwnerFence } from "../execution-owner.js"
 import { createSettledApprovedFillTerminalAdmission } from "./settled-approved-fill-terminal-admission.js"
-import { assertActiveReviewedFillTerminalAdmission, bindActiveReviewedFillTerminalAdmission,
+import { assertActiveReviewedFillTerminalAdmission, assertActiveReviewedFillTerminalReplayAdmission, bindActiveReviewedFillTerminalAdmission,
   hasActiveReviewedFillTerminalAdmission } from "./active-reviewed-fill-terminal-admission.js"
 
 const mocks = vi.hoisted(() => ({ inspect: vi.fn(), read: vi.fn() }))
@@ -43,8 +43,10 @@ function descriptor(ordinal = 1, stepCount = 1) {
 }
 function fixture() {
   const state = { allowed: true, deadlineExpired: false, pendingInput: false, pendingChild: false, pendingOtherWait: false, originalWaitOpen: false, unconsumedWait: false,
+    xid8: "123", tenant: lease.userId,
     steps: [step], items: [] as object[], events: [] as object[], maxOrdinal: 0 }
   const query = vi.fn(async (sql: string, _values?: readonly unknown[]) => {
+    if (sql.startsWith("SELECT pg_current_xact_id_if_assigned()")) return { rows: [{ xid8: state.xid8, userId: state.tenant }] }
     if (sql.includes('SELECT root."id" FROM "agent_sessions"')) return { rows: state.allowed && !state.deadlineExpired && !state.pendingInput
       && !state.pendingChild && !state.pendingOtherWait && !state.originalWaitOpen && !state.unconsumedWait ? [{ id: "root-1" }] : [] }
     if (sql.includes('SELECT "id","taskId","ordinal"')) return { rows: state.steps }
@@ -67,6 +69,27 @@ function assertAdmission(client: PoolClient, currentOwner: typeof owner, value: 
 
 describe("active reviewed Fill terminal admission", () => {
   beforeEach(() => { vi.clearAllMocks() })
+  it("permits only a live, same-client and same-transaction replay capability", async () => {
+    const f = fixture(), value = descriptor()
+    await expect(assertActiveReviewedFillTerminalReplayAdmission(f.client, owner, value, lock)).rejects.toThrow()
+    await bindActiveReviewedFillTerminalAdmission(value, capability, f.client, lock)
+    await expect(assertActiveReviewedFillTerminalReplayAdmission(f.client, owner, value, lock)).resolves.toBeUndefined()
+    expect(f.query.mock.calls.every(([sql]) => !String(sql).match(/^\s*(INSERT|UPDATE|DELETE)/i))).toBe(true)
+    await expect(assertActiveReviewedFillTerminalReplayAdmission({ query: f.query } as unknown as PoolClient, owner, value, lock)).rejects.toThrow()
+    await expect(assertActiveReviewedFillTerminalReplayAdmission(f.client, { ...owner, ownerId: "foreign" }, value, lock)).rejects.toThrow()
+    f.state.xid8 = "124"
+    await expect(assertActiveReviewedFillTerminalReplayAdmission(f.client, owner, value, lock)).rejects.toThrow()
+    f.state.xid8 = "123"; f.state.tenant = "foreign"
+    await expect(assertActiveReviewedFillTerminalReplayAdmission(f.client, owner, value, lock)).rejects.toThrow()
+    f.state.tenant = lease.userId; f.revoke()
+    await expect(assertActiveReviewedFillTerminalReplayAdmission(f.client, owner, value, lock)).rejects.toThrow()
+  })
+  it("rejects revocation while the replay transaction is being checked", async () => {
+    const f = fixture(), value = descriptor()
+    await bindActiveReviewedFillTerminalAdmission(value, capability, f.client, lock)
+    f.query.mockImplementationOnce(async () => { f.revoke(); return { rows: [{ xid8: "123", userId: lease.userId }] } })
+    await expect(assertActiveReviewedFillTerminalReplayAdmission(f.client, owner, value, lock)).rejects.toThrow()
+  })
   it("revalidates the live same-transaction proof and full nonzero durable accounting", async () => {
     const f = fixture(), value = descriptor()
     expect(hasActiveReviewedFillTerminalAdmission(value)).toBe(false)

@@ -59,6 +59,32 @@ describe("Turn queue worker polling", () => {
       bullMqMocks.workerConstructor.mockReset()
     }
   })
+
+  it.each([
+    { turnId: "turn_1", sessionId: "session_1", ownerId: "active-reviewed-fill-recovery:bad:suffix" },
+    { turnId: "turn_1", sessionId: "session_1", ownerId: "active-reviewed-fill-recovery:", extra: true },
+  ])("routes reserved Bull payloads away from the generic processor when private recovery is disabled", async data => {
+    let processor: typeof bullMqMocks.processor
+    const execute = vi.fn()
+    const connect = vi.fn()
+    bullMqMocks.queueConstructor.mockImplementation(() => ({ add: vi.fn(), getJob: vi.fn().mockResolvedValue(undefined), close: vi.fn() }))
+    bullMqMocks.workerConstructor.mockImplementation((_name, handler) => {
+      processor = handler
+      return { close: vi.fn().mockResolvedValue(undefined) }
+    })
+    try {
+      const queue = createTurnQueue({ pool: { connect } as never, execute })
+      await expect(processor?.({ data, attemptsMade: 0 })).rejects.toMatchObject({
+        name: "ActiveReviewedFillQueueUnavailableError", message: "active_reviewed_fill_unavailable",
+      })
+      expect(connect).not.toHaveBeenCalled()
+      expect(execute).not.toHaveBeenCalled()
+      await queue.close()
+    } finally {
+      bullMqMocks.queueConstructor.mockReset()
+      bullMqMocks.workerConstructor.mockReset()
+    }
+  })
 })
 
 function pool(mode: { source?: string; executionMode?: string | null } = {}) {

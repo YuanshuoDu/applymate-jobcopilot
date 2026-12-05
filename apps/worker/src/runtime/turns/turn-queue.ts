@@ -34,6 +34,8 @@ import { interruptPollInterval, safePersistedInterrupt, startInterruptProbe, TUR
 import { attachTurnDispatchStateProbe } from "./recovery-scanner-common.js"
 import { assertCanonicalAutomationMode, releaseCommittedQuestionSteeringRefresh } from "./turn-queue-state-refresh.js"
 import type { TerminalLocatorOptIn } from "./turn-engine-terminal-history.js"
+import { processTurnQueueJob } from "./active-reviewed-fill-terminal-queue-job.js"
+import type { ActiveReviewedFillAccountingSigner } from "./active-reviewed-fill-accounting-signature.js"
 
 export { TURN_INTERRUPT_POLL_INTERVAL_MS } from "./turn-interrupt-probe.js"
 
@@ -219,27 +221,25 @@ export async function enqueueTurn(
   await queue.add("turn", payload, { jobId: turnJobId(payload.turnId), attempts: TURN_MAX_ATTEMPTS })
 }
 
-type TurnQueueOptions = Omit<RunTurnJobOptions, "active" | "now" | "requireCanonicalAutomationMode"> & {
-  queue?: TurnQueueLike
-}
+type TurnQueueOptions = Omit<RunTurnJobOptions, "active" | "now" | "requireCanonicalAutomationMode"> & { queue?: TurnQueueLike;
+  /** Process-local opt-in; never derived from Turn queue data or environment defaults. */
+  activeReviewedFillRecovery?: Readonly<{ accountingSigner: ActiveReviewedFillAccountingSigner }> }
 
 export function createTurnQueue(options: TurnQueueOptions): { queue: TurnQueueLike; worker: Worker<TurnJobPayload>; active: TurnExecutionRegistry; close: () => Promise<void> } {
   const queue = attachTurnDispatchStateProbe(options.queue ?? new Queue<TurnJobPayload>(TURN_QUEUE_NAME, { connection: redisConnection, skipVersionCheck: true }))
   const active = new TurnExecutionRegistry()
   const worker = new Worker<TurnJobPayload>(
     TURN_QUEUE_NAME,
-    (job) => runTurnJob(job, {
-      pool: options.pool,
-      execute: options.execute,
-      requireCanonicalAutomationMode: true,
-      waitHandoff: options.waitHandoff,
-      active,
-      interrupts: options.interrupts,
+    (job) => processTurnQueueJob({ pool: options.pool, terminalPool: options.pool, payload: job.data,
+      jobId: job.id, now: () => new Date(), leaseMs: options.leaseMs ?? TURN_LEASE_WINDOW_MS,
+      accountingSigner: options.activeReviewedFillRecovery?.accountingSigner }, () => runTurnJob(job, {
+      pool: options.pool, execute: options.execute, requireCanonicalAutomationMode: true,
+      waitHandoff: options.waitHandoff, active, interrupts: options.interrupts,
       leaseMs: options.leaseMs,
       heartbeatMs: options.heartbeatMs,
       interruptPollMs: options.interruptPollMs,
       isInterrupted: options.isInterrupted ?? (lease => safePersistedInterrupt(options.pool, lease)),
-    }),
+    })),
     // Queue-wide stalled recovery needs two passes; the Turn fallback targets about 60 seconds.
     { connection: redisConnection, concurrency: 1, skipVersionCheck: true, ...workerPollingOptions(process.env, 30_000) },
   )

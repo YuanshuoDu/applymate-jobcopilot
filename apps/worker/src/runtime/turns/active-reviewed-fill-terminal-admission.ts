@@ -60,6 +60,27 @@ export async function bindActiveReviewedFillTerminalAdmission(
     || !matchesSettledApprovedFillTerminalNomination(data.nomination, active.proof, data.lease, data.rootTaskId)) throw denied()
 }
 
+/** A committed replay must still hold the live active claim in this exact tenant transaction. */
+export async function assertActiveReviewedFillTerminalReplayAdmission(
+  client: PoolClient, owner: TurnExecutionOwnerFence, descriptor: SettledApprovedFillTerminalAdmission, lock: RootTaskHistoryChronologyLock,
+): Promise<void> {
+  const data = settledApprovedFillTerminalAdmissionData(descriptor)
+  if (!data || !bindings.has(descriptor) || owner.kind !== "turn" || owner.taskId !== owner.rootTaskId
+    || owner.rootTaskId !== data.rootTaskId || owner.userId !== data.lease.userId || owner.sessionId !== data.lease.sessionId
+    || owner.turnId !== data.lease.turnId || owner.ownerId !== data.lease.ownerId || owner.leaseVersion !== data.lease.leaseVersion
+    || !(owner.leaseExpiresAt instanceof Date) || owner.leaseExpiresAt.getTime() !== data.lease.leaseExpiresAt.getTime()
+    || lock?.userId !== owner.userId) throw denied()
+  const inspector = await loadInspector()
+  const active = inspect(inspector, bindings.get(descriptor), client, lock)
+  if (!sameLease(active.lease, data.lease)
+    || !matchesSettledApprovedFillTerminalNomination(data.nomination, active.proof, data.lease, data.rootTaskId)) throw denied()
+  const transaction = await client.query<{ xid8: string | null; userId: string | null }>(
+    `SELECT pg_current_xact_id_if_assigned()::text AS "xid8", current_setting('app.user_id', true) AS "userId"`)
+  if (transaction.rows.length !== 1 || transaction.rows[0]?.xid8 !== lock.xid8 || transaction.rows[0]?.userId !== owner.userId) throw denied()
+  const final = inspect(inspector, bindings.get(descriptor), client, lock)
+  if (!sameLease(final.lease, active.lease) || final.approvals !== active.approvals || !isDeepStrictEqual(final.proof, active.proof)) throw denied()
+}
+
 /** Verify the exact active transaction again under the writer's existing owner locks. */
 export async function assertActiveReviewedFillTerminalAdmission<T>(
   client: PoolClient, owner: TurnExecutionOwnerFence, descriptor: SettledApprovedFillTerminalAdmission, lock: RootTaskHistoryChronologyLock,
