@@ -197,7 +197,7 @@ function assessTaskGraphTerminalState(loaded: LoadedGraph, rootTaskId: string): 
         registeredScoutEnvelope: node.registeredScoutEnvelope ?? null,
         repairOf: node.repairOf ? { graphRootTaskId: node.repairOf.graphRootTaskId, nodeKey: node.repairOf.nodeKey,
           taskId: node.repairOf.taskId, criterionIds: [...node.repairOf.criterionIds] } : null,
-        task: { status: task.status, failureClass },
+        task: { status: task.status, failureClass, ...(budgetAttempt !== null ? { attemptCount: budgetAttempt } : {}) },
         report: { status: report.status, reasonCode: report.reasonCode,
           criteria: report.criteria.map(item => ({ criterionId: item.criterionId, status: item.status, reasonCode: item.reasonCode })),
           evidenceDigest: report.digest, resultDigest: report.resultDigest },
