@@ -7,6 +7,7 @@ import { executionOwnerFence, type ExecutionOwnerFence } from "../execution-owne
 import { PolicyEngine } from "../policy/engine.js"
 import { createWorkerToolRuntime } from "../tools/index.js"
 import { InMemoryToolLifecycleSink } from "../tools/lifecycle.js"
+import { SCOUT_JOB_SOURCE_PROOF_SCHEMA } from "../tools/job-source-proof.js"
 import { createPgTurnEngineStore } from "../turns/turn-engine-store.js"
 import { TurnExecutionEventWriter, executeToolWithItems } from "../turns/turn-execution-events.js"
 import type { TurnExecutionOptions, TurnExecutionStore } from "../turns/turn-execution-types.js"
@@ -225,7 +226,7 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
       childLeases.push(childLease)
     }
 
-    const engine = createPgTurnEngineStore(db)
+    const engine = createPgTurnEngineStore(db, undefined, { enableJobSourceProofWrites: true })
     const lifecycleSink = new InMemoryToolLifecycleSink()
     let currentRootLease: TurnLease = turnLease
     const childLeaseById = new Map(childLeases.map(lease => [lease.id, lease]))
@@ -251,6 +252,21 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
         call: { id: `p3-sponsorship-private-jobs-get-${value.suffix}-${index}`, name: "jobs.get", arguments: { jobId: value.jobIds[index] } } }) as { job?: { id?: string; description?: string | null } | null }
       expect(receipt.job?.id).toBe(value.jobIds[index])
       expect(receipt.job?.description).toContain(SOURCE_CANARY)
+      const sourceProof = await db.query<{ userId: string; sessionId: string; turnId: string; rootTaskId: string; taskId: string;
+        attemptCount: number; stepId: string; toolCallId: string; resultItemId: string; resultItemRevision: number;
+        jobId: string; proofSchemaVersion: string; materialDigest: string }>(`SELECT "userId", "sessionId", "turnId", "rootTaskId", "taskId", "attemptCount",
+          "stepId", "toolCallId", "resultItemId", "resultItemRevision", "jobId", "proofSchemaVersion", "materialDigest"
+        FROM "agent_tool_source_proofs" WHERE "userId" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "rootTaskId" = $4
+          AND "taskId" = $5 AND "attemptCount" = $6 AND "stepId" = $7 AND "toolCallId" = $8`,
+      [value.userId, value.sessionId, value.turnId, child.rootTaskId, child.id, child.attemptCount, step.id,
+        `p3-sponsorship-private-jobs-get-${value.suffix}-${index}`])
+      expect(sourceProof.rows).toHaveLength(1)
+      expect(sourceProof.rows[0]).toMatchObject({ userId: value.userId, sessionId: value.sessionId, turnId: value.turnId,
+        rootTaskId: child.rootTaskId, taskId: child.id, attemptCount: child.attemptCount, stepId: step.id,
+        toolCallId: `p3-sponsorship-private-jobs-get-${value.suffix}-${index}`, jobId: value.jobIds[index],
+        proofSchemaVersion: SCOUT_JOB_SOURCE_PROOF_SCHEMA })
+      expect(sourceProof.rows[0]?.materialDigest).toMatch(/^[a-f0-9]{64}$/)
+      expect(JSON.stringify(sourceProof.rows[0])).not.toContain(SOURCE_CANARY)
       await engine.updateStep({ owner: identity, stepId: step.id, status: "completed", finishReason: "stop", errorCode: null,
         inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0, now: new Date() })
     }
