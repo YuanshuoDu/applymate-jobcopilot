@@ -55,6 +55,33 @@ const SCOUT_VERIFICATION: TaskGraphVerificationContract = {
 const databaseUrl = dedicatedDisposableUrl()
 const redisUrl = dedicatedDisposableRedisUrl()
 const describeWithServices = databaseUrl && redisUrl ? describe : describe.skip
+type ScheduledPrepareDiagnosticMode = "success" | "zero-eligible" | "cancel"
+type ScheduledPrepareDiagnosticStage =
+  | "case_started" | "graph_seed.before" | "graph_seed.after" | "analysis_proof.before" | "analysis_proof.after"
+  | "continuation_queue_ready.before" | "continuation_queue_ready.after"
+  | "continuation_first_worker_ready.before" | "continuation_first_worker_ready.after"
+  | "continuation_first_failure.before" | "continuation_first_failure.after"
+  | "continuation_restart_worker_ready.before" | "continuation_restart_worker_ready.after"
+  | "continuation_restart.before" | "continuation_restart.after"
+  | "prepare_initial_continuation.before" | "prepare_initial_continuation.after"
+  | "prepare_choice_wait.before" | "prepare_choice_wait.after"
+  | "prepare_choice_answer.before" | "prepare_choice_answer.after"
+  | "prepare_turn_resume.before" | "prepare_turn_resume.after"
+  | "prepare_bridge_rebind.before" | "prepare_bridge_rebind.after"
+  | "prepare_route_handoff.before" | "prepare_route_handoff.after"
+  | "prepare_graph_resume.before" | "prepare_graph_resume.after"
+  | "prepare_graph_append.before" | "prepare_graph_append.after"
+  | "prepare_queue_ready.before" | "prepare_queue_ready.after"
+  | "prepare_outbox_dispatch.before" | "prepare_outbox_dispatch.after"
+  | "prepare_worker_ready.before" | "prepare_worker_ready.after"
+  | "prepare_material_start.before" | "prepare_material_start.after"
+  | "prepare_worker_completion.before" | "prepare_worker_completion.after"
+  | "case_cleanup.started" | "case_cleanup.finished"
+
+function markScheduledPrepareDiagnostic(mode: ScheduledPrepareDiagnosticMode, stage: ScheduledPrepareDiagnosticStage): void {
+  const scenario = mode === "success" ? "eligible_job" : mode === "zero-eligible" ? "zero_eligible_jobs" : "prepare_cancellation"
+  console.info(`[scheduled-prepare-diagnostic] ${scenario}:${stage}`)
+}
 
 type Fixture = Readonly<{
   userId: string
@@ -808,12 +835,15 @@ describeWithServices("scheduled automation TaskGraph continuation on disposable 
     { name: "Prepare cancellation", mode: "cancel" as const, minScore: 70 },
   ])("preserves Prepare invariants in the real PostgreSQL/Redis worker path ($name)", async scenario => {
     const value = fixture()
+    markScheduledPrepareDiagnostic(scenario.mode, "case_started")
     fixtureUserIds.push(value.userId)
     const scheduleSnapshot = scheduledAutomationSnapshot(scenario.minScore)
     const snapshot = parseTaskGraphSnapshot({ ...graphSnapshot(value), rootSuccessCriteria: [
       "Scheduled automation pipeline integration", "Keep Prepare bound to verified Analyze evidence",
     ] })
+    markScheduledPrepareDiagnostic(scenario.mode, "graph_seed.before")
     await seedGraph(pool!, value, snapshot, false, scheduleSnapshot)
+    markScheduledPrepareDiagnostic(scenario.mode, "graph_seed.after")
     const scheduledRootActions = [...new Set([
       ...TASK_GRAPH_TEMPLATES.scout.allowedActions,
       ...TASK_GRAPH_TEMPLATES.analyst.allowedActions,
@@ -872,6 +902,7 @@ describeWithServices("scheduled automation TaskGraph continuation on disposable 
     const scoutNode = snapshot.nodes[0]!
     const analystNode = snapshot.nodes[1]!
     const scoutResult = roleResult("scout", value.jobId)
+    markScheduledPrepareDiagnostic(scenario.mode, "analysis_proof.before")
     const scoutProof = await verifyCompletedTaskGraphNodeEvidence(pool!, {
       scope: { ...scope, taskId: value.scoutTaskId, attemptCount: 1 }, snapshot, node: scoutNode, structuredResult: scoutResult,
     })
@@ -893,6 +924,7 @@ describeWithServices("scheduled automation TaskGraph continuation on disposable 
     await persistVerification(pool!, value.analystTaskId, analystProof, {
       dependencyBindings: dependencyProof!.bindings, toolCallCount: 1,
     })
+    markScheduledPrepareDiagnostic(scenario.mode, "analysis_proof.after")
 
     await pool!.query(`UPDATE "agent_items" SET "revision" = 2 WHERE "id" = $1`, [taskGraphItemId(value.rootTaskId)])
     let graphScope = { ...scope, turnLeaseOwner: value.leaseOwnerId, turnLeaseVersion: 4, parentLeaseOwner: value.leaseOwnerId, parentAttemptCount: 1 }
@@ -954,7 +986,9 @@ describeWithServices("scheduled automation TaskGraph continuation on disposable 
     const jobId = `scheduled-pipeline-${value.turnId}`
     try {
       await redis.ping()
+      markScheduledPrepareDiagnostic(scenario.mode, "continuation_queue_ready.before")
       await queue.waitUntilReady()
+      markScheduledPrepareDiagnostic(scenario.mode, "continuation_queue_ready.after")
       const payload = { owner }
       const firstJob = await queue.add("continue-scheduled-taskgraph", payload, {
         jobId, attempts: 2, backoff: { type: "fixed", delay: 250 }, removeOnComplete: false,
@@ -972,8 +1006,12 @@ describeWithServices("scheduled automation TaskGraph continuation on disposable 
         return result
       }, { connection: redis.duplicate(), concurrency: 1 })
       const firstFailure = waitForWorkerJobEvent(firstWorker, "failed", jobId)
+      markScheduledPrepareDiagnostic(scenario.mode, "continuation_first_worker_ready.before")
       await firstWorker.waitUntilReady()
+      markScheduledPrepareDiagnostic(scenario.mode, "continuation_first_worker_ready.after")
+      markScheduledPrepareDiagnostic(scenario.mode, "continuation_first_failure.before")
       await firstFailure
+      markScheduledPrepareDiagnostic(scenario.mode, "continuation_first_failure.after")
       await firstWorker.close()
       firstWorker = undefined
 
@@ -983,8 +1021,12 @@ describeWithServices("scheduled automation TaskGraph continuation on disposable 
         return result
       }, { connection: redis.duplicate(), concurrency: 1 })
       const completed = waitForWorkerJobEvent(restartedWorker, "completed", jobId)
+      markScheduledPrepareDiagnostic(scenario.mode, "continuation_restart_worker_ready.before")
       await restartedWorker.waitUntilReady()
+      markScheduledPrepareDiagnostic(scenario.mode, "continuation_restart_worker_ready.after")
+      markScheduledPrepareDiagnostic(scenario.mode, "continuation_restart.before")
       const result = await completed
+      markScheduledPrepareDiagnostic(scenario.mode, "continuation_restart.after")
       expect(result.status).toBe("ready")
       expect(deliveries).toHaveLength(2)
       expect(deliveries[0]).toEqual(deliveries[1])
@@ -1080,9 +1122,11 @@ describeWithServices("scheduled automation TaskGraph continuation on disposable 
         proof: prepareInput.handoff, candidateText, finalStepId: stepId, finalStepOrdinal: 8, recoveryStepId: stepId,
         signal: new AbortController().signal,
       }
+      markScheduledPrepareDiagnostic(scenario.mode, "prepare_initial_continuation.before")
       await expect(initialContinuation(initialContinuationInput)).resolves.toEqual({
         status: "waiting_for_choice", waitId: expectedChoiceWaitId,
       })
+      markScheduledPrepareDiagnostic(scenario.mode, "prepare_initial_continuation.after")
 
       const analyzeOnlyGraph = await loadTaskGraph(pool!, graphScope, false)
       expect(analyzeOnlyGraph.item?.revision).toBe(2)
@@ -1109,8 +1153,10 @@ describeWithServices("scheduled automation TaskGraph continuation on disposable 
       expect(prematureDispatch.rows).toHaveLength(0)
 
       const questionStore = createPgTurnQuestionStore(pool!)
+      markScheduledPrepareDiagnostic(scenario.mode, "prepare_choice_wait.before")
       const choiceWait = await questionStore.waitForQuestion({ owner: turnExecutionOwner, stepId, toolCallId: null,
         expectedWaitId: expectedChoiceWaitId, finishReason: "stop", usage: candidateUsage, now: new Date() })
+      markScheduledPrepareDiagnostic(scenario.mode, "prepare_choice_wait.after")
       expect(choiceWait).toMatchObject({ status: "waiting_for_user", disposition: "created", waitId: expectedChoiceWaitId, toolCallId: null })
       const webDbPath = "@/lib/db"
       const webDatabase = await import(webDbPath) as unknown as {
@@ -1124,11 +1170,13 @@ describeWithServices("scheduled automation TaskGraph continuation on disposable 
             disposition: string; status: string; waitId: string; turnId: string; nextTurnRevision: number
           }>
       }
+      markScheduledPrepareDiagnostic(scenario.mode, "prepare_choice_answer.before")
       const answerResult = await questionBroker.answerQuestion(webDatabase.db, {
         sessionId: value.sessionId, userId: value.userId, waitId: expectedChoiceWaitId,
         clientMessageId: `scheduled-prepare-answer-${value.turnId}`, expectedTurnId: value.turnId,
         expectedRevision: choiceWait.nextTurnRevision, answer: "keep_resume", now: new Date(),
       })
+      markScheduledPrepareDiagnostic(scenario.mode, "prepare_choice_answer.after")
       expect(answerResult).toMatchObject({ disposition: "resolved", status: "answered", waitId: expectedChoiceWaitId,
         turnId: value.turnId, nextTurnRevision: choiceWait.nextTurnRevision + 1 })
 
@@ -1156,6 +1204,7 @@ describeWithServices("scheduled automation TaskGraph continuation on disposable 
         `SELECT "status", "leaseVersion", "leaseOwnerId" FROM "agent_turns" WHERE "id" = $1`, [value.turnId])
       expect(queuedTurn.rows[0]).toMatchObject({ status: "queued", leaseVersion: turnLease.leaseVersion, leaseOwnerId: null })
 
+      markScheduledPrepareDiagnostic(scenario.mode, "prepare_turn_resume.before")
       const resumedLease = await claimTurnLease(pool!, { turnId: value.turnId, sessionId: value.sessionId,
         ownerId: `${value.leaseOwnerId}-resumed` })
       expect(resumedLease.leaseVersion).toBe(turnLease.leaseVersion + 1)
@@ -1163,6 +1212,7 @@ describeWithServices("scheduled automation TaskGraph continuation on disposable 
         allowedActions: scheduledRootActions })
       expect(resumedRoot).toMatchObject({ id: value.rootTaskId, status: "running", leaseOwner: resumedLease.ownerId })
       await createCanonicalExecutionProjection(pool!).start({ userId: value.userId, sessionId: value.sessionId, turnId: value.turnId })
+      markScheduledPrepareDiagnostic(scenario.mode, "prepare_turn_resume.after")
       const resumedOwner = { ...owner, turnLeaseOwnerId: resumedLease.ownerId, turnLeaseVersion: resumedLease.leaseVersion }
       const resumedTurnExecutionOwner = {
         kind: "turn" as const, userId: value.userId, sessionId: value.sessionId, turnId: value.turnId,
@@ -1171,7 +1221,9 @@ describeWithServices("scheduled automation TaskGraph continuation on disposable 
       }
       graphScope = { ...graphScope, turnLeaseOwner: resumedLease.ownerId, turnLeaseVersion: resumedLease.leaseVersion,
         parentLeaseOwner: resumedLease.ownerId, parentAttemptCount: 1 }
+      markScheduledPrepareDiagnostic(scenario.mode, "prepare_bridge_rebind.before")
       const resumedBridge = await bridge(resumedOwner)
+      markScheduledPrepareDiagnostic(scenario.mode, "prepare_bridge_rebind.after")
       expect(resumedBridge.status).toBe("ready")
       if (resumedBridge.status !== "ready") throw new Error("Resumed scheduled pipeline did not rebind Analyze evidence")
       expect(resumedBridge.attestation.owner).toEqual(resumedOwner)
@@ -1205,8 +1257,10 @@ describeWithServices("scheduled automation TaskGraph continuation on disposable 
           hasEffectiveEntitlement: vi.fn(async () => true), resolveAiAccess: vi.fn(async () => "available") }))
         const scheduledPipelineRoute = await vi.importActual<{ POST(request: Request): Promise<Response> }>(scheduledPipelineRoutePath)
         const routeFetcher: typeof fetch = async (input, init) => scheduledPipelineRoute.POST(new Request(input, init))
+        markScheduledPrepareDiagnostic(scenario.mode, "prepare_route_handoff.before")
         reboundHandoff = await postScheduledPipelineContinuation({ owner: resumedOwner, attestation: resumedBridge.attestation },
           new AbortController().signal, routeFetcher)
+        markScheduledPrepareDiagnostic(scenario.mode, "prepare_route_handoff.after")
       } finally {
         if (priorAgentWebUrl === undefined) delete process.env.AGENT_WEB_URL
         else process.env.AGENT_WEB_URL = priorAgentWebUrl
@@ -1254,9 +1308,13 @@ describeWithServices("scheduled automation TaskGraph continuation on disposable 
         proof: reboundHandoff.proof,
         candidateText, finalStepId: stepId, finalStepOrdinal: 8, recoveryStepId: stepId, signal: new AbortController().signal,
       }
+      markScheduledPrepareDiagnostic(scenario.mode, "prepare_graph_resume.before")
       const resumedPrepare = await restartedContinuation(continuationInput)
+      markScheduledPrepareDiagnostic(scenario.mode, "prepare_graph_resume.after")
       expect(resumedPrepare).toMatchObject({ status: "waiting_for_dependency" })
+      markScheduledPrepareDiagnostic(scenario.mode, "prepare_graph_append.before")
       const scheduledReceipt = await appendRestartedPrepare(reboundPrepareInput)
+      markScheduledPrepareDiagnostic(scenario.mode, "prepare_graph_append.after")
       expect(scheduledReceipt).toMatchObject({ status: "duplicate", revision: 3,
         nodes: [{ key: "prepare", status: "queued" }], readyTaskIds: [expect.any(String)],
         choice: { required: true, status: "answered", waitId: expectedChoiceWaitId } })
@@ -1370,8 +1428,12 @@ describeWithServices("scheduled automation TaskGraph continuation on disposable 
       const executor = childRuntime.createProductionChildExecutor({ pool: pool!, authorizeUsage, modelRuntimeFactory })
       const manager = new childManager.AgentTreeManager(new childStore.PgSubagentTaskStore(pool!))
       prepareManager = manager
+      markScheduledPrepareDiagnostic(scenario.mode, "prepare_queue_ready.before")
       await prepareQueue.waitUntilReady()
+      markScheduledPrepareDiagnostic(scenario.mode, "prepare_queue_ready.after")
+      markScheduledPrepareDiagnostic(scenario.mode, "prepare_outbox_dispatch.before")
       await childQueue.dispatchPendingSubagentOutbox(pool as never, prepareQueue, 10)
+      markScheduledPrepareDiagnostic(scenario.mode, "prepare_outbox_dispatch.after")
       const prepareQueueJobId = childQueue.subagentJobId(prepareTaskId)
       const queuedPrepare = await prepareQueue.getJob(prepareQueueJobId)
       expect(queuedPrepare?.data).toEqual({ taskId: prepareTaskId, sessionId: value.sessionId, rootTaskId: value.rootTaskId, ownerId: expect.any(String) })
@@ -1381,12 +1443,16 @@ describeWithServices("scheduled automation TaskGraph continuation on disposable 
         return childRunner.runSubagentQueueJob(pool as never, manager, executor, job.data, identity)
       }, { connection: redis.duplicate(), skipVersionCheck: true, concurrency: 1 })
       const prepareCompleted = waitForSubagentWorkerCompletion(prepareWorker, prepareQueueJobId)
+      markScheduledPrepareDiagnostic(scenario.mode, "prepare_worker_ready.before")
       await prepareWorker.waitUntilReady()
+      markScheduledPrepareDiagnostic(scenario.mode, "prepare_worker_ready.after")
       let acceptedInterrupt: { intentId: string; taskId: string; turnId: string; disposition: string; sequence: string } | undefined
       if (scenario.mode === "cancel") {
+        markScheduledPrepareDiagnostic(scenario.mode, "prepare_material_start.before")
         await Promise.race([materialCallStarted, prepareCompleted.then(() => {
           throw new Error("Scheduled Prepare completed before its material model call could be interrupted")
         })])
+        markScheduledPrepareDiagnostic(scenario.mode, "prepare_material_start.after")
         const interruptPath = "@/lib/agent/control-plane/commands/task-interrupt-service"
         const interruptModule = await import(interruptPath) as unknown as {
           TaskInterruptService: new (db: unknown) => { interrupt(input: { sessionId: string; taskId: string; userId: string;
@@ -1403,7 +1469,9 @@ describeWithServices("scheduled automation TaskGraph continuation on disposable 
           [TASK_INTERRUPT_OUTBOX_TOPIC, value.sessionId, acceptedInterrupt.intentId, prepareTaskId])
         expect(publishedIntentOutbox.rows).toHaveLength(1)
       }
+      markScheduledPrepareDiagnostic(scenario.mode, "prepare_worker_completion.before")
       const prepareOutcome = await prepareCompleted
+      markScheduledPrepareDiagnostic(scenario.mode, "prepare_worker_completion.after")
       const readCompletedPrepare = () => pool!.query<{ status: string; attemptCount: number; failureReason: string | null;
         result: Record<string, unknown>; interruptRequestedAt: Date | null }>(
         `SELECT "status", "attemptCount", "failureReason", "result", "interruptRequestedAt" FROM "sub_agent_tasks" WHERE "id" = $1`, [prepareTaskId])
@@ -1661,6 +1729,7 @@ describeWithServices("scheduled automation TaskGraph continuation on disposable 
       expect(await redelivery.getState()).toBe("completed")
       expect(deliveries).toHaveLength(2)
     } finally {
+      markScheduledPrepareDiagnostic(scenario.mode, "case_cleanup.started")
       if (scenario.mode === "cancel" && prepareWorker && prepareTaskIdForCleanup) {
         prepareManager?.signalTaskSubtree(value.sessionId, value.rootTaskId, [prepareTaskIdForCleanup])
       }
@@ -1677,6 +1746,7 @@ describeWithServices("scheduled automation TaskGraph continuation on disposable 
       await Promise.all([queueRedis.quit().catch(() => queueRedis.disconnect()), prepareQueueRedis.quit().catch(() => prepareQueueRedis.disconnect()), redis.quit().catch(() => redis.disconnect())])
       await disconnectWebDatabase?.()
       disconnectWebDatabase = undefined
+      markScheduledPrepareDiagnostic(scenario.mode, "case_cleanup.finished")
     }
   })
 
