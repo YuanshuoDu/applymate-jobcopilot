@@ -295,7 +295,12 @@ let priorWorkerSecret: string | undefined
 let reviewedBridge: Server | undefined
 let reviewedRouteDb: PrismaClient | undefined
 const reviewedScopes: Array<{ userId: string; sessionId: string; jobId: string }> = []
-const reviewedBridgeAttempts: Array<{ outboxId: string; status: string | null; lost: boolean }> = []
+const reviewedBridgeAttempts: Array<{ outboxId: string; status: string | null; lost: boolean; unavailable?: boolean }> = []
+let reviewedBridgeUnavailable = false
+let reviewedTargetOutboxId: string | null = null
+let reviewedTargetScope: { userId: string; sessionId: string; predecessorTurnId: string; applicationTaskId: string; approvalId: string } | null = null
+let reviewedQueuePaused = false
+let holdReviewedRetry = false
 
 function checkTlsAndIsolation(): void {
   if (!enabled) return
@@ -1240,7 +1245,7 @@ async function startReviewedBridge(): Promise<void> {
   reviewedRouteDb = db
   const { POST } = await import("@/app/api/internal/agent-runtime/reviewed-fill/route")
   const route = "/api/internal/agent-runtime/reviewed-fill"
-  let dropped = false
+  const droppedOutboxes = new Set<string>()
   const server = createServer((incoming, outgoing) => {
     void (async () => {
       if (incoming.method !== "POST" || incoming.url !== route) { outgoing.writeHead(404).end(); return }
@@ -1254,17 +1259,41 @@ async function startReviewedBridge(): Promise<void> {
       }
       const rawBody = Buffer.concat(chunks).toString("utf8")
       const outboxId = jsonString(JSON.parse(rawBody), "outboxId")
+      const target = outboxId && outboxId === reviewedTargetOutboxId ? reviewedTargetScope : null
+      const targetOutbox = target && outboxId ? await testDb.agentOutbox.findUnique({ where: { id: outboxId }, select: { aggregateId: true, payload: true } }) : null
+      const targetPayload = jsonRecord(targetOutbox?.payload)
+      const exactTarget = Boolean(target && targetOutbox?.aggregateId === target.sessionId && targetPayload
+        && targetPayload.schemaVersion === "agent-harness.v2.reviewed-fill-handoff.v1" && targetPayload.userId === target.userId
+        && targetPayload.sessionId === target.sessionId && targetPayload.predecessorTurnId === target.predecessorTurnId
+        && targetPayload.applicationTaskId === target.applicationTaskId && typeof targetPayload.approvalId === "string"
+        && targetPayload.approvalId === target.approvalId)
+      if (exactTarget && outboxId && (reviewedBridgeUnavailable || (holdReviewedRetry && droppedOutboxes.has(outboxId)))) {
+        if (reviewedBridgeAttempts.length < 256) reviewedBridgeAttempts.push({ outboxId, status: null, lost: false, unavailable: true })
+        outgoing.writeHead(503).end()
+        return
+      }
+      if (exactTarget && target && turnQueue && !(await turnQueue.isPaused())) {
+        const predecessor = await testDb.agentTurn.findFirst({ where: { id: target.predecessorTurnId, userId: target.userId,
+          sessionId: target.sessionId }, select: { status: true } })
+        if (predecessor?.status === "completed") {
+          await turnQueue.pause()
+          reviewedQueuePaused = true
+        }
+      }
       const secret = incoming.headers["x-agent-worker-secret"]
       const response = await POST(new NextRequest(`http://localhost${route}`, {
         method: "POST", body: rawBody, headers: { "content-type": "application/json", "x-agent-worker-secret": typeof secret === "string" ? secret : "" },
       }))
       const body = await response.text()
       const status = response.status === 200 ? jsonString(JSON.parse(body), "status") ?? null : null
-      const owner = status === "queued" && !dropped && outboxId
+      const owner = status === "queued" && outboxId
         ? await testDb.agentOutbox.findUnique({ where: { id: outboxId }, select: { aggregateId: true } }) : null
-      const lost = owner?.aggregateId === `full-loop-reviewed-session-${runId}-positive`
+      const dropAcknowledgement = Boolean(status === "queued" && outboxId && !droppedOutboxes.has(outboxId)
+        && (exactTarget || owner?.aggregateId === `full-loop-reviewed-session-${runId}-positive`))
+      if (dropAcknowledgement && outboxId) droppedOutboxes.add(outboxId)
+      const lost = dropAcknowledgement
       if (outboxId && reviewedBridgeAttempts.length < 256) reviewedBridgeAttempts.push({ outboxId, status, lost })
-      if (lost) { dropped = true; outgoing.destroy(); return }
+      if (lost) { outgoing.destroy(); return }
       outgoing.writeHead(response.status, { "content-type": "application/json" }).end(body)
     })().catch(() => { if (!outgoing.destroyed) outgoing.writeHead(500).end() })
   })
@@ -6500,7 +6529,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       expect(outboxes).toHaveLength(1)
       const handoff = outboxes[0]!
       reviewedTargetOutboxId = handoff.id
-      reviewedTargetScope = { userId, sessionId, predecessorTurnId: reviewTurnId }
+      reviewedTargetScope = { userId, sessionId, predecessorTurnId: reviewTurnId, applicationTaskId, approvalId }
       expect(handoff).toMatchObject({ idempotencyKey: `agent-reviewed-fill:${approvalId}`, publishedAt: null, attemptCount: 0 })
       expect(handoff.payload).toEqual({ schemaVersion: "agent-harness.v2.reviewed-fill-handoff.v1", approvalId, userId,
         sessionId, applicationTaskId, predecessorTurnId: reviewTurnId })
@@ -6529,6 +6558,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       expect((await requestFixtureStats()).reviewedGetCount).toBe(before.reviewedGetCount)
       await turnQueue.resume()
 
+      holdReviewedRetry = true
       await pollReviewed("reviewed_fill_lost_ack_missing", async () => reviewedBridgeAttempts.some(
         attempt => attempt.outboxId === handoff.id && attempt.status === "queued" && attempt.lost) ? true : null, 60_000)
       expect(reviewedQueuePaused).toBe(true)
@@ -6619,7 +6649,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       expect(parkedFillTurn).toMatchObject({ status: "waiting_for_approval", leaseOwnerId: null, leaseStartedAt: null, leaseExpiresAt: null })
       const parkedFillRootId = parkedFillTurn.rootTaskId
       if (!parkedFillRootId) throw new Error("reviewed_fill_root_missing_at_native_approval_wait")
-      const parkedFillRoot = await testDb.subAgentTask.findFirstOrThrow({ where: { id: parkedFillRootId, userId, sessionId, turnId: fillTurnId } })
+      const parkedFillRoot = await testDb.subAgentTask.findFirstOrThrow({ where: { id: parkedFillRootId, rootTaskId: parkedFillRootId,
+        sessionId, turnId: fillTurnId, parentTaskId: null, role: "orchestrator", taskType: "root", session: { userId } } })
       expect(parkedFillRoot).toMatchObject({ status: "waiting_for_approval", leaseOwner: null, leaseExpiresAt: null })
       const after = await pollReviewed("reviewed_letter_exact_browser_readback_missing", async () => {
         const stats = await requestFixtureStats()
@@ -6689,7 +6720,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       expect(rootTaskId).toBe(parkedFillRootId)
       expect(liveTurn.status).toBe("in_progress")
       expect(liveTurn.leaseOwnerId).toBeTruthy()
-      const liveRoot = await testDb.subAgentTask.findFirstOrThrow({ where: { id: rootTaskId, userId, sessionId, turnId: fillTurnId } })
+      const liveRoot = await testDb.subAgentTask.findFirstOrThrow({ where: { id: rootTaskId, rootTaskId, sessionId, turnId: fillTurnId,
+        parentTaskId: null, role: "orchestrator", taskType: "root", session: { userId } } })
       expect(liveRoot).toMatchObject({ status: "running", role: "orchestrator", taskType: "root" })
       expect(liveRoot.leaseOwner).toBeTruthy()
       const liveSteps = await testDb.agentStep.findMany({ where: { sessionId, turnId: fillTurnId, taskId: rootTaskId },
@@ -6717,7 +6749,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         return turn?.status === "interrupted" ? turn : null
       }, 90_000)
       expect(recovered).toMatchObject({ rootTaskId, status: "interrupted", leaseOwnerId: null, leaseStartedAt: null, leaseExpiresAt: null })
-      const recoveredRoot = await testDb.subAgentTask.findFirstOrThrow({ where: { id: rootTaskId, userId, sessionId, turnId: fillTurnId } })
+      const recoveredRoot = await testDb.subAgentTask.findFirstOrThrow({ where: { id: rootTaskId, rootTaskId, sessionId, turnId: fillTurnId,
+        parentTaskId: null, role: "orchestrator", taskType: "root", session: { userId } } })
       expect(recoveredRoot).toMatchObject({ status: "interrupted", leaseOwner: null, result: { status: "interrupted", accountingStatus: "pending" } })
       const retainedSubmitWait = await testDb.agentItem.findFirstOrThrow({ where: { id: submitWaitItemId, sessionId, turnId: fillTurnId,
         type: "approval_request", status: "completed", revision: 1 } })
@@ -6795,14 +6828,18 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         const ownedSession = await getSession(apiRequest(`/api/agent/sessions/${sessionId}`, scenario.token, "GET"), sessionContext)
         expect(ownedSession.status).toBe(200)
         const ownedBody = await jsonResponse(ownedSession)
-        expect(ownedBody.session.applicationTasks).toHaveLength(1)
-        expect(ownedBody.session.applicationTasks[0]).toMatchObject({ id: applicationTaskId, status: "submitted",
+        const ownedSessionData = jsonRecord(ownedBody.session), ownedTasks = ownedSessionData?.applicationTasks
+        const ownedTask = Array.isArray(ownedTasks) && ownedTasks.length === 1 ? jsonRecord(ownedTasks[0]) : null
+        expect(ownedTask).toMatchObject({ id: applicationTaskId, status: "submitted",
           checkpoint: "submission_verified", accountingStatus: "pending",
           submissionEvidence: { availability: "available", workerReport: "submitted", localRecord: "recorded", employerReceipt: "unverified" } })
         process.env.REVIEWED_FILL_ACCOUNTING_PUBLIC_KEY_ID = `${publicKeyId}-wrong`
         const wrongKey = await getSession(apiRequest(`/api/agent/sessions/${sessionId}`, scenario.token, "GET"), sessionContext)
         expect(wrongKey.status).toBe(200)
-        expect(jsonRecord((await jsonResponse(wrongKey)).session.applicationTasks[0])).not.toHaveProperty("accountingStatus")
+        const wrongBody = await jsonResponse(wrongKey)
+        const wrongSessionData = jsonRecord(wrongBody.session), wrongTasks = wrongSessionData?.applicationTasks
+        const wrongTask = Array.isArray(wrongTasks) && wrongTasks.length === 1 ? jsonRecord(wrongTasks[0]) : null
+        expect(wrongTask).not.toHaveProperty("accountingStatus")
         const foreignToken = await signedBearer(ids.foreignUser)
         const foreign = await getSession(apiRequest(`/api/agent/sessions/${sessionId}`, foreignToken, "GET"), sessionContext)
         expect(foreign.status).toBe(404)
