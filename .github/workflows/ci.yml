@@ -674,6 +674,43 @@ jobs:
           }
           console.log("Verified all three committed Objective agenda recovery cases passed.")
           NODE
+      - name: Verify unknown provider result terminalization after a real Worker restart
+        env:
+          CI: "true"
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          AGENT_RUNTIME_PG_TEST_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          AGENT_RUNTIME_PG_TEST_DISPOSABLE: "true"
+          AGENT_RUNTIME_PG_TEST_REQUIRED: "true"
+          RESULT_PATH: ${{ runner.temp }}/provider-result-unknown-vitest.json
+        shell: bash
+        run: |
+          set -euo pipefail
+          readonly EXPECTED_PG_URL=postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          test "$CI" = "true"
+          test "$DATABASE_URL" = "$EXPECTED_PG_URL"
+          test "$AGENT_RUNTIME_PG_TEST_URL" = "$EXPECTED_PG_URL"
+          test "$AGENT_RUNTIME_PG_TEST_DISPOSABLE" = "true"
+          test "$AGENT_RUNTIME_PG_TEST_REQUIRED" = "true"
+          test ! -e "$RESULT_PATH"
+          pnpm --filter @jobcopilot/worker exec vitest run --no-file-parallelism \
+            src/runtime/turns/turn-provider-result-unknown.pg.integration.test.ts \
+            --reporter=default --reporter=json --outputFile.json="$RESULT_PATH"
+          node - "$RESULT_PATH" <<'NODE'
+          const { readFileSync } = require("node:fs")
+          const { basename } = require("node:path")
+          const report = JSON.parse(readFileSync(process.argv[2], "utf8"))
+          const suite = report?.testResults?.[0]
+          const tests = Array.isArray(suite?.assertionResults) ? suite.assertionResults : []
+          const expected = "reclaims the exact Objective without overriding a stale owner or user Stop"
+          if (report?.success !== true || report.testResults?.length !== 1 || suite?.status !== "passed"
+            || basename(suite.name ?? "") !== "turn-provider-result-unknown.pg.integration.test.ts"
+            || report.numPassedTests !== 1 || report.numFailedTests !== 0 || report.numPendingTests !== 0
+            || tests.length !== 1 || tests.filter(test => test?.title === expected && test?.status === "passed").length !== 1) {
+            console.error("Provider-result unknown restart acceptance did not execute and pass exactly the named case.")
+            process.exit(1)
+          }
+          console.log("Verified the exact provider-result unknown restart case passed.")
+          NODE
       - name: Verify digest-verified Scout history after a real child Worker restart
         env:
           CI: "true"

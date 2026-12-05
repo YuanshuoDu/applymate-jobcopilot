@@ -14,19 +14,47 @@ const sequence = (value: unknown): bigint | null => {
 
 export type PreAgendaModelFailureEvidence = Readonly<{ kind: "failed" | "started_unresolved"; startEventId: string; failureEventId: string | null }>
 
+async function lockProviderUnknownScope(client: Client, owner: Extract<ExecutionOwnerFence, { kind: "turn" }>): Promise<boolean> {
+  const session = await client.query(`SELECT "id" FROM "agent_sessions"
+    WHERE "id"=$1 AND "userId"=$2 AND "status" NOT IN ('aborted','archived') FOR UPDATE`, [owner.sessionId, owner.userId])
+  if (session.rows.length !== 1) return false
+  const turn = await client.query(`SELECT "id" FROM "agent_turns" WHERE "id"=$1 AND "sessionId"=$2 AND "userId"=$3
+    AND "rootTaskId"=$4 AND "leaseOwnerId"=$5 AND "leaseVersion"=$6 AND "status"='in_progress' FOR UPDATE`,
+  [owner.turnId, owner.sessionId, owner.userId, owner.rootTaskId, owner.ownerId, owner.leaseVersion])
+  if (turn.rows.length !== 1) return false
+  const root = await client.query(`SELECT task."id" FROM "sub_agent_tasks" AS task JOIN "agent_sessions" AS session
+    ON session."id"=task."sessionId" WHERE task."id"=$1 AND task."sessionId"=$2 AND task."turnId"=$3
+      AND task."rootTaskId"=$1 AND task."parentTaskId" IS NULL AND session."userId"=$4
+      AND task."role"='orchestrator' AND task."taskType"='root' AND task."attemptCount"=1
+      AND task."status"='running' AND task."interruptRequestedAt" IS NULL FOR UPDATE OF task`,
+  [owner.rootTaskId, owner.sessionId, owner.turnId, owner.userId])
+  return root.rows.length === 1
+}
+
+async function exactTurnAndRecoverableRootLease(client: Client, owner: Extract<ExecutionOwnerFence, { kind: "turn" }>): Promise<boolean> {
+  const result = await client.query<Record<string, unknown>>(`WITH wall_clock AS MATERIALIZED (SELECT clock_timestamp() AS "at")
+    SELECT turn."leaseExpiresAt" > wall_clock."at" AS "turnLeaseValid",
+      ((root."leaseOwner"=$4 AND root."leaseExpiresAt" > wall_clock."at")
+        OR (root."leaseOwner" IS NOT NULL AND root."leaseExpiresAt" <= wall_clock."at")) AS "rootLeaseRecoverable"
+    FROM wall_clock JOIN "agent_turns" AS turn ON turn."id"=$1 AND turn."sessionId"=$2 AND turn."userId"=$3
+      AND turn."rootTaskId"=$5 AND turn."leaseOwnerId"=$4 AND turn."leaseVersion"=$6 AND turn."status"='in_progress'
+    JOIN "sub_agent_tasks" AS root ON root."id"=$5 AND root."sessionId"=$2 AND root."turnId"=$1
+      AND root."rootTaskId"=$5 AND root."parentTaskId" IS NULL AND root."role"='orchestrator'
+      AND root."taskType"='root' AND root."attemptCount"=1 AND root."status"='running' AND root."interruptRequestedAt" IS NULL`,
+  [owner.turnId, owner.sessionId, owner.userId, owner.ownerId, owner.rootTaskId, owner.leaseVersion])
+  return result.rows[0]?.turnLeaseValid === true && result.rows[0]?.rootLeaseRecoverable === true
+}
+
 /** Read only inside the caller's owner-fenced transaction; a start alone does not prove a provider failure. */
 export async function readPreAgendaModelFailureEvidence(client: Client, owner: ExecutionOwnerFence, stepId: string, agendaEventId: string): Promise<PreAgendaModelFailureEvidence | null> {
   if (owner.kind !== "turn" || owner.taskId !== owner.rootTaskId || !stepId || !agendaEventId) return null
-  const { lockTaskGraphScope } = await import("../subagents/task-graph-pg-state.js")
-  await lockTaskGraphScope(client, { userId: owner.userId, sessionId: owner.sessionId, turnId: owner.turnId,
-    rootTaskId: owner.rootTaskId, parentTaskId: owner.rootTaskId, stepId, parentAttemptCount: 1,
-    turnLeaseOwner: owner.ownerId, turnLeaseVersion: owner.leaseVersion, parentLeaseOwner: owner.ownerId }, true)
+  if (!await lockProviderUnknownScope(client, owner)) return null
   const result = await client.query<Row>(`SELECT "id", "taskId", "ordinal", "attempt", "inputThroughSequence", "consumedInputIds", "modelProfileSnapshot"
     FROM "agent_steps" WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "taskId" = $4 AND "status" = 'streaming'
       AND "finishReason" IS NULL AND "completedAt" IS NULL AND "providerResponseId" IS NULL AND "providerConversationId" IS NULL FOR UPDATE`,
   [stepId, owner.sessionId, owner.turnId, owner.rootTaskId])
   const step = result.rows.length === 1 ? parsePreAgendaStep(result.rows[0]!, owner.rootTaskId) : null
-  if (!step) return null
+  if (!step || !await exactTurnAndRecoverableRootLease(client, owner)) return null
   const scope = { userId: owner.userId, sessionId: owner.sessionId, turnId: owner.turnId, rootTaskId: owner.rootTaskId }
   const agenda = await readStoredInputBoundStepAgenda(client, scope, step)
   if (!agenda || agenda.eventId !== agendaEventId) return null

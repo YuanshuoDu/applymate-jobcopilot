@@ -76,6 +76,9 @@ describe("provider result unknown terminal writer", () => {
     expect(stepUpdate).toContain('"providerConversationId" IS NULL')
     expect(stepUpdate).not.toMatch(/"(?:inputTokens|outputTokens|estimatedCostUsd)"\s*=/)
     expect(fake.order.indexOf("append")).toBeLessThan(fake.order.indexOf(stepUpdate!))
+    const rootUpdate = fake.order.find(value => value.startsWith('UPDATE "sub_agent_tasks"'))
+    expect(rootUpdate).toContain('("leaseOwner"=$4 AND "leaseExpiresAt">clock_timestamp())')
+    expect(rootUpdate).toContain('"leaseOwner" IS NOT NULL AND "leaseExpiresAt"<=clock_timestamp()')
     expect(fake.order.some(value => ["BEGIN", "COMMIT", "ROLLBACK"].includes(value))).toBe(false)
     expect(mocks.chronology).toHaveBeenCalledWith(fake.client, owner.userId, chronologyLock)
     expect(mocks.cleanup).toHaveBeenCalledWith(fake.client, expect.objectContaining({ id: owner.rootTaskId }),

@@ -140,8 +140,10 @@ export async function commitProviderResultUnknownWithClient(client: TurnEngineQu
   const root = await client.query(`UPDATE "sub_agent_tasks" SET "status"='failed',"result"=$6::jsonb,"failureReason"=$7,
     "leaseOwner"=NULL,"leaseExpiresAt"=NULL,"completedAt"=$8,"updatedAt"=$8
     WHERE "id"=$1 AND "sessionId"=$2 AND "turnId"=$3 AND "rootTaskId"=$1 AND "parentTaskId" IS NULL
-      AND "role"='orchestrator' AND "taskType"='root' AND "leaseOwner"=$4 AND "attemptCount"=1
-      AND "status"='running' AND "interruptRequestedAt" IS NULL AND "leaseExpiresAt">clock_timestamp()
+      AND "role"='orchestrator' AND "taskType"='root' AND "attemptCount"=1
+      AND "status"='running' AND "interruptRequestedAt" IS NULL
+      AND (("leaseOwner"=$4 AND "leaseExpiresAt">clock_timestamp())
+        OR ("leaseOwner" IS NOT NULL AND "leaseExpiresAt"<=clock_timestamp()))
       AND EXISTS (SELECT 1 FROM "agent_sessions" WHERE "id"=$2 AND "userId"=$5)`,
   [owner.rootTaskId, owner.sessionId, owner.turnId, owner.ownerId, owner.userId, JSON.stringify(result), ERROR_CODE, now])
   if (root.rowCount !== 1) throw new Error("provider_result_unknown_terminal_root_conflict")
