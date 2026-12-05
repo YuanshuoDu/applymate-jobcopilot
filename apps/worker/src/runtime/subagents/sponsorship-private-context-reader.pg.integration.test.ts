@@ -834,10 +834,11 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
         goal: "Read one additional saved Job", constraints: ["Use only the requested owner-scoped saved Job."],
         successCriteria: ["Return the exact saved Job as a completed Scout candidate."], allowedActions: ["jobs.get"], context: {} },
         outputSchemaMarker: { schemaVersion: ROLE_RESULT_SCHEMA, role: "scout" } })
-      const newGraphRevision = await db.query<{ revision: number }>(`SELECT "revision" FROM "agent_items"
+      const spawnedGraphRevision = await db.query<{ revision: number }>(`SELECT "revision" FROM "agent_items"
         WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "taskId" = $4 AND "type" = 'task_graph'`,
       [graphItemId, value.sessionId, value.turnId, root.id])
-      expect(Number(newGraphRevision.rows[0]?.revision)).toBeGreaterThan(Number(oldGraphRevision.rows[0]?.revision))
+      expect(spawnedGraphRevision.rows).toHaveLength(1)
+      expect(Number(spawnedGraphRevision.rows[0]?.revision)).toBeGreaterThan(Number(oldGraphRevision.rows[0]?.revision))
       await engine.updateStep({ owner: rootIdentity(), stepId: graphStep.id, status: "completed", finishReason: "stop", errorCode: null,
         inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0, now: new Date() })
       const driftOwnerId = `p3-sponsorship-final-drift-scout-owner-${value.suffix}`
@@ -861,6 +862,10 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
         inputTokens: 1, outputTokens: 1, estimatedCostUsd: 0, now: new Date() })
       await finishScout({ pool: db, tasks, store: engine, router: runtimeForScout().router, child: driftChild, jobId: value.unlistedJobId, candidateIndex: 2,
         url: "https://jobs.example.test/unlisted" })
+      const currentGraphRevision = await db.query<{ revision: number }>(`SELECT "revision" FROM "agent_items"
+        WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "taskId" = $4 AND "type" = 'task_graph'`,
+      [graphItemId, value.sessionId, value.turnId, root.id])
+      expect(currentGraphRevision.rows).toHaveLength(1)
       const terminalBinding = await captureCandidate({
         statusSet: ["supported", "not_supported", "not_checked"],
         rows: [
@@ -868,7 +873,7 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
           { jobLabel: "Unlisted Employer — Backend Engineer — Ireland", status: "not_checked" },
         ],
       })
-      expect(terminalBinding.graphRevision).toBe(Number(newGraphRevision.rows[0]?.revision))
+      expect(terminalBinding.graphRevision).toBe(Number(currentGraphRevision.rows[0]?.revision))
       const finalStatuses = readFinalSponsorshipStatuses(terminalBinding.summary)
       expect(finalStatuses && new Set(finalStatuses)).toEqual(new Set(["supported", "not_supported", "not_checked"]))
       const unlistedRow = readFinalSponsorshipRows(terminalBinding.summary)?.find(row => row.label.includes("Unlisted Employer"))
