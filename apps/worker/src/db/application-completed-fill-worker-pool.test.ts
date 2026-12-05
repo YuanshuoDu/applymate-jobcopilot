@@ -25,6 +25,8 @@ interface FakeClientState {
   txOpen: boolean
   held: Set<string>
   fail?: (sql: string) => boolean
+  capability?: Record<string, unknown>
+  queries?: string[]
   releaseErrorOnce?: boolean
   releaseCalls: Array<unknown>
 }
@@ -33,6 +35,7 @@ function client(state: FakeClientState, locks: Map<string, FakeClientState>): Po
   const value = {
     processID: state.identity.backend_pid,
     async query(sql: string, values?: unknown[]) {
+      state.queries?.push(sql)
       if (state.fail?.(sql)) throw new Error("synthetic query failure")
       if (sql === "BEGIN READ ONLY") { state.txOpen = true; return { command: "BEGIN", rows: [], rowCount: null } }
       if (sql === "COMMIT" || sql === "ROLLBACK") {
@@ -41,6 +44,13 @@ function client(state: FakeClientState, locks: Map<string, FakeClientState>): Po
         return { command: sql, rows: [], rowCount: null }
       }
       if (sql.includes("current_database()")) return { command: "SELECT", rows: [state.identity], rowCount: 1 }
+      if (sql.includes("applymate_completed_fill_capability")) {
+        const worker = state.identity.login_name === "worker_login"
+        return { command: "SELECT", rows: [{
+          capability_member: worker, capability_usage: worker, direct_table_privilege: false,
+          direct_column_privilege: false, private_functions_available: worker, ...state.capability,
+        }], rowCount: 1 }
+      }
       if (sql.includes("pg_has_role(")) return { command: "SELECT", rows: [{
         left_member: false, left_inherits: false, right_member: false, right_inherits: false, ...state.roleRelations,
       }], rowCount: 1 }
@@ -72,7 +82,7 @@ function identity(login: string, pid: number): Identity {
 }
 
 function state(databaseId: string, login: string, pid: number, extra: Partial<FakeClientState> = {}): FakeClientState {
-  return { databaseId, identity: identity(login, pid), txOpen: false, held: new Set(), releaseCalls: [], ...extra }
+  return { databaseId, identity: identity(login, pid), txOpen: false, held: new Set(), releaseCalls: [], queries: [], ...extra }
 }
 
 function setup(reference: FakeClientState, worker: FakeClientState, locks = new Map<string, FakeClientState>()) {
@@ -120,9 +130,40 @@ describe("completed Fill Worker pool isolation preflight", () => {
     expect(fakePg.connectWorker).toHaveBeenCalledOnce()
     expect(fixture.reference.releaseCalls).toEqual([undefined])
     expect(fixture.worker.releaseCalls).toEqual([undefined])
+    expect(fixture.reference.queries?.some(sql => sql.includes("completed_fill_execution_publish_v2"))).toBe(true)
+    expect(fixture.worker.queries?.some(sql => sql.includes("completed_fill_execution_private_source_lock_v1"))).toBe(true)
     expect(fixture.locks.size).toBe(0)
     expect(fakePg.endWorker).toHaveBeenCalledOnce()
     expect(fixture.referenceOwner.end).not.toHaveBeenCalled()
+  })
+
+  it("rejects a Worker login missing any private capability function", async () => {
+    const worker = state("db-one", "worker_login", 202, { capability: { private_functions_available: false } })
+    const fixture = setup(state("db-one", "web_login", 101), worker)
+    await expect(preflightCompletedFillWorkerPoolIsolation({ enabled: true, referencePool: fixture.referencePool,
+      workerURL: "postgresql://worker.invalid/appmate" })).resolves.toEqual({
+      status: "unavailable", reason: "isolation_not_proven",
+    })
+    expect(fixture.reference.releaseCalls).toEqual([true])
+    expect(worker.releaseCalls).toEqual([true])
+    expect(fakePg.endWorker).toHaveBeenCalledOnce()
+  })
+
+  it("rejects direct ledger table grants and capability access on the reference login", async () => {
+    for (const [reference, worker] of [
+      [state("db-one", "web_login", 101, { capability: { capability_member: true } }), state("db-one", "worker_login", 202)],
+      [state("db-one", "web_login", 101, { capability: { private_functions_available: true } }), state("db-one", "worker_login", 202)],
+      [state("db-one", "web_login", 101), state("db-one", "worker_login", 202, { capability: { direct_table_privilege: true } })],
+      [state("db-one", "web_login", 101), state("db-one", "worker_login", 202, { capability: { direct_column_privilege: true } })],
+    ] as const) {
+      const fixture = setup(reference, worker)
+      await expect(preflightCompletedFillWorkerPoolIsolation({ enabled: true, referencePool: fixture.referencePool,
+        workerURL: "postgresql://worker.invalid/appmate" })).resolves.toEqual({
+        status: "unavailable", reason: "isolation_not_proven",
+      })
+      expect(reference.releaseCalls).toEqual([true])
+      expect(worker.releaseCalls).toEqual([true])
+    }
   })
 
   it("does not treat equal database names as proof when the cross-connection locks are separate", async () => {

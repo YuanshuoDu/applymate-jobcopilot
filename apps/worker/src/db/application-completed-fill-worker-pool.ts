@@ -29,6 +29,14 @@ interface RoleRelationRow {
   right_inherits: unknown
 }
 
+interface CapabilityRow {
+  capability_member: unknown
+  capability_usage: unknown
+  direct_table_privilege: unknown
+  direct_column_privilege: unknown
+  private_functions_available: unknown
+}
+
 interface Identity {
   database: string
   login: string
@@ -72,6 +80,36 @@ async function assertNoCrossRoleInheritance(client: PoolClient, reference: Ident
   if (result.rowCount !== 1 || result.rows.length !== 1
     || row.left_member !== false || row.left_inherits !== false
     || row.right_member !== false || row.right_inherits !== false) throw new Error("pool_roles_not_isolated")
+}
+
+async function assertCapabilityBoundary(state: CheckedClient, worker: boolean): Promise<void> {
+  const result = await state.client.query<CapabilityRow>(`WITH required(signature) AS (VALUES
+      ('public.completed_fill_execution_claim_v1(text,integer,text,text,text,text,text,text,text,text,text,text,text,text,text)'),
+      ('public.completed_fill_execution_unknown_v1(text,integer,text,text,text,text,text,text,text,text,text,text,text,text,text)'),
+      ('public.completed_fill_execution_stop_v1(text,integer,text,text,text,text,text,text,text,text,text,text,text,text,text,text,boolean)'),
+      ('public.completed_fill_execution_transition_v1(text,integer,text,text,text,text,text,text,text,text,text,text,text,text,text,text,text)'),
+      ('public.completed_fill_execution_recovery_v1(text,integer,text,text,text,text,text,text,text,text,text,text,text)'),
+      ('public.completed_fill_execution_granted_v1(text,integer,text,text,text,text,text,text,text,text,text,text,text,text,text,text)'),
+      ('public.completed_fill_execution_stage_v1(text,integer,text,text,text,text,text,text,text,text,text,text,text,text)'),
+      ('public.completed_fill_execution_publish_v1(text,integer,text,text,text,text,text,text,text,text,text,text,text,text)'),
+      ('public.completed_fill_execution_dispatch_state_v1(text,integer,text,text,text,text,text,text,text,text,text,text,text,text,text,text)'),
+      ('public.completed_fill_execution_private_source_page_v1(text,integer)'),
+      ('public.completed_fill_execution_private_source_lock_v1(text,text)'),
+      ('public.completed_fill_execution_publish_v2(text,integer,text,text,text,text,text,text,text,text,text,text,text,text,text,text)')
+    ), resolved AS (SELECT pg_catalog.to_regprocedure(signature) AS fn FROM required)
+    SELECT pg_catalog.pg_has_role(session_user, 'applymate_completed_fill_capability', 'MEMBER') AS capability_member,
+      pg_catalog.pg_has_role(session_user, 'applymate_completed_fill_capability', 'USAGE') AS capability_usage,
+      pg_catalog.has_table_privilege(session_user, 'public.submission_execution', 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+        OR pg_catalog.has_table_privilege(session_user, 'public.submission_execution_outbox', 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER') AS direct_table_privilege,
+      pg_catalog.has_any_column_privilege(session_user, 'public.submission_execution', 'SELECT,INSERT,UPDATE,REFERENCES')
+        OR pg_catalog.has_any_column_privilege(session_user, 'public.submission_execution_outbox', 'SELECT,INSERT,UPDATE,REFERENCES') AS direct_column_privilege,
+      (SELECT count(*) = 12 AND pg_catalog.bool_and(fn IS NOT NULL AND pg_catalog.has_function_privilege(session_user, fn, 'EXECUTE'))
+        FROM resolved) AS private_functions_available`)
+  const row = result.rows[0]
+  if (result.rowCount !== 1 || result.rows.length !== 1
+    || row.capability_member !== worker || row.capability_usage !== worker
+    || row.direct_table_privilege !== false || row.direct_column_privilege !== false
+    || row.private_functions_available !== worker) throw new Error("pool_capability_not_isolated")
 }
 
 function randomLockKey(except?: string): string {
@@ -146,6 +184,8 @@ export async function preflightCompletedFillWorkerPoolIsolation(options: Complet
     const firstWorker = await identityQuery(worker.client)
     if (!isolated(firstReference, firstWorker)) return { status: "unavailable", reason: "isolation_not_proven" }
     await assertNoCrossRoleInheritance(reference.client, firstReference, firstWorker)
+    await assertCapabilityBoundary(reference, false)
+    await assertCapabilityBoundary(worker, true)
     const keyOne = randomLockKey()
     if (!(await proveCrossConnectionLock(reference, worker, keyOne))) return { status: "unavailable", reason: "isolation_not_proven" }
 
