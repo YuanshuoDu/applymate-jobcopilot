@@ -87,7 +87,7 @@ function fixture(options: { events?: Record<string, unknown>[]; approval?: Retur
     nextAttemptAt: null, failureReason: null, ...options.root }
   const turn = { id: lease.turnId, source: "user", executionMode: "canonical_task_graph", status: "in_progress",
     rootTaskId: ids.rootTaskId, leaseOwnerId: lease.ownerId, leaseVersion: lease.leaseVersion,
-    leaseStartedAt: lease.leaseStartedAt, leaseExpiresAt: lease.leaseExpiresAt, sessionStatus: "running",
+    leaseStartedAt: lease.leaseStartedAt, leaseExpiresAt: lease.leaseExpiresAt, revision: 12, sessionStatus: "running",
     checkedAt, notStopped: true, notPaused: true, ...options.turn }
   const values = vi.fn(async (sql: string, params?: unknown[]) => {
     calls.push(sql)
@@ -144,7 +144,9 @@ function fixture(options: { events?: Record<string, unknown>[]; approval?: Retur
     read: (parked?: typeof parkedSettledFillProof, onTerminalObservation?: (event: Readonly<Record<string, unknown>>) => void) =>
       readWithLease(lease, parked, onTerminalObservation),
     readWithLease,
-    readExpired: (expiredLease: typeof lease) => readExpiredActiveReviewedFillSubmittedProof(client, { lease: expiredLease, ...ids, approvals }) }
+    readExpired: (expiredLease: typeof lease) => readExpiredActiveReviewedFillSubmittedProof(client, {
+      lease: expiredLease, ...ids, approvals, expectedTurnRevision: 12,
+    }) }
 }
 
 beforeEach(() => { vi.clearAllMocks() })
@@ -172,6 +174,7 @@ describe("approved Fill settled terminal proof", () => {
     const options = { turn: { leaseExpiresAt: expiredAt }, root: { leaseExpiresAt: expiredAt } }
     for (const mismatch of [{ userId: "user-b" }, { sessionId: "session-b" }, { turnId: "turn-b" }, { ownerId: "owner-b" }])
       await expect(fixture(options).readExpired({ ...expiredLease, ...mismatch })).resolves.toBeNull()
+    await expect(fixture({ ...options, turn: { revision: 13 } }).readExpired(expiredLease)).resolves.toBeNull()
     await expect(fixture({ ...options, task: { status: "filling", checkpoint: "submission_request_started" } }).readExpired(expiredLease)).resolves.toBeNull()
     await expect(fixture({ ...options, task: { error: "submission_failed" } }).readExpired(expiredLease)).resolves.toBeNull()
     await expect(fixture({ ...options, turn: { leaseExpiresAt: expiredAt, notStopped: false } }).readExpired(expiredLease)).resolves.toBeNull()

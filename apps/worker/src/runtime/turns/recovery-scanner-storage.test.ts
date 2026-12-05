@@ -5,6 +5,8 @@ import { hashAgentReceiptValue } from "@jobcopilot/shared"
 import { hashApprovalNonce, hashApprovalScope } from "@jobcopilot/agent-protocol"
 
 import type { LeasePool, TurnJobPayload } from "./lease.js"
+const activeRecoveryMocks = vi.hoisted(() => ({ reclaim: vi.fn() }))
+vi.mock("./active-reviewed-fill-dispatch-recovery.js", () => ({ reclaimExpiredActiveReviewedFillTurn: activeRecoveryMocks.reclaim }))
 import { persistTurnDispatch, persistTurnDispatchInTransaction, reclaimExpiredTurns } from "./recovery-scanner-storage.js"
 
 function fakePool(handler: (sql: string, params?: unknown[]) => { rows?: unknown[]; rowCount?: number }) {
@@ -160,23 +162,23 @@ describe("recovery scanner persistence helpers", () => {
     expect(stale).not.toContain('reservedDispatch."aggregateId"')
   })
 
-  it("marks an exact captured origin from the same opt-in reclaim transaction", async () => {
+  it("nominates opt-in expired Turns without mutating before their proof transaction", async () => {
+    activeRecoveryMocks.reclaim.mockReset().mockResolvedValue({
+      turnId: "turn-1", sessionId: "session-1", previousLeaseVersion: 7, activeReviewedFillCaptured: true,
+    })
     const fake = fakePool(sql => {
-      if (sql.includes("WITH stale")) return { rows: [{ id: "turn-1", sessionId: "session-1", userId: "user-1", leaseVersion: 8 }], rowCount: 1 }
-      if (sql.includes("current_setting")) return { rows: [{ value: "" }] }
-      if (sql.includes('"application_task_events"')) return { rows: [{ found: true }], rowCount: 1 }
+      if (sql.startsWith('SELECT turn."id"')) return { rows: [{ id: "turn-1", sessionId: "session-1", userId: "user-1" }] }
       return {}
     })
 
     await expect(reclaimExpiredTurns(fake.pool, recoveryNow, 10, true)).resolves.toEqual([
       { turnId: "turn-1", sessionId: "session-1", previousLeaseVersion: 7, activeReviewedFillCaptured: true },
     ])
-
-    const reclaim = fake.calls.findIndex(([sql]) => sql.includes("WITH stale"))
-    const scopedRead = fake.calls.findIndex(([sql]) => sql.includes('"application_task_events"'))
-    expect(reclaim).toBeGreaterThan(-1)
-    expect(scopedRead).toBeGreaterThan(reclaim)
-    expect(fake.calls[scopedRead]?.[1]).toEqual(["turn-1", "session-1", "user-1", "reviewed_fill_submit_generation_captured"])
+    expect(activeRecoveryMocks.reclaim).toHaveBeenCalledWith(fake.pool, { userId: "user-1", sessionId: "session-1", turnId: "turn-1" }, recoveryNow)
+    const nomination = fake.calls.find(([sql]) => sql.startsWith('SELECT turn."id"'))?.[0] ?? ""
+    expect(nomination).not.toContain("FOR UPDATE")
+    expect(nomination).not.toContain('"application_task_events"')
+    expect(fake.calls.some(([sql]) => sql.startsWith('UPDATE "agent_turns"'))).toBe(false)
   })
 
   it("leaves unresolved and legacy automation Turns to their AgentRun retry", async () => {

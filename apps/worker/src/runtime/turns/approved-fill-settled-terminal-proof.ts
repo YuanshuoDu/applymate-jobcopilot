@@ -22,7 +22,7 @@ export type ApprovedFillSettledTerminalProof = Readonly<{
   executionId: string; startedEventId: string; settledEventId: string; terminalEventId: string
   terminalState: "completed"; attemptsMade: number; attempts: number; submittedResponsePresent: true
 }>
-type Input = Readonly<{ lease: TurnLease; rootTaskId: string; applicationTaskId: string; approvalId: string; approvals: ApprovalInspector; onTerminalObservation?: (event: Readonly<Row>) => void }>
+type Input = Readonly<{ lease: TurnLease; rootTaskId: string; applicationTaskId: string; approvalId: string; approvals: ApprovalInspector; onTerminalObservation?: (event: Readonly<Row>) => void; expectedTurnRevision?: number }>
 const HEX = /^[a-f0-9]{64}$/; const EVENT_TYPES = ["submission_queued", "submission_execution_started", "submission_execution_settled", "submission_terminal_observed", "reviewed_application_fill_browser_started"]
 export const parkedSettledFillProof = Symbol("parkedSettledFillProof")
 /** The private parked read only nominates. Terminal admission must reread the running Root. */
@@ -30,7 +30,7 @@ export function readApprovedFillSettledTerminalProof(client: PoolClient, input: 
   return readProof(client, input, parked === parkedSettledFillProof ? "parked" : "active")
 }
 /** Expired recovery may stage only after this same canonical reader proves durable submission. */
-export function readExpiredActiveReviewedFillSubmittedProof(client: PoolClient, input: Input): Promise<ApprovedFillSettledTerminalProof | null> { return readProof(client, input, "expired") }
+export function readExpiredActiveReviewedFillSubmittedProof(client: PoolClient, input: Input & { expectedTurnRevision: number }): Promise<ApprovedFillSettledTerminalProof | null> { return Number.isSafeInteger(input.expectedTurnRevision) && input.expectedTurnRevision >= 0 ? readProof(client, input, "expired") : Promise.resolve(null) }
 type ProofMode = "active" | "parked" | "expired"; async function readProof(client: PoolClient, input: Input, mode: ProofMode): Promise<ApprovedFillSettledTerminalProof | null> {
   const { lease, rootTaskId, applicationTaskId, approvalId } = input
   if (![lease.userId, lease.sessionId, lease.turnId, lease.ownerId, rootTaskId, applicationTaskId, approvalId].every(validId)
@@ -107,11 +107,10 @@ type ProofMode = "active" | "parked" | "expired"; async function readProof(clien
     terminalState: "completed", attemptsMade: Number(terminal.attemptsMade), attempts: Number(terminal.attempts), submittedResponsePresent: true,
   })
 }
-type Scope = Readonly<{ checkedAt: Date; rootAttemptCount: number; fillerTaskId: string; fillerAttemptCount: number; task: Row; job: Row }>
-async function readLockedScope(client: PoolClient, input: Input, identity: ApplicationSubmitIdentity, mode: ProofMode): Promise<Scope | null> {
+type Scope = Readonly<{ checkedAt: Date; rootAttemptCount: number; fillerTaskId: string; fillerAttemptCount: number; task: Row; job: Row }>; async function readLockedScope(client: PoolClient, input: Input, identity: ApplicationSubmitIdentity, mode: ProofMode): Promise<Scope | null> {
   const { lease, rootTaskId } = input
   const turns = await client.query<Row>(`WITH wall_clock AS MATERIALIZED (SELECT clock_timestamp() AS "at")
-    SELECT turn."id", turn."source", turn."executionMode", turn."status", turn."rootTaskId", turn."leaseOwnerId", turn."leaseVersion",
+    SELECT turn."id", turn."source", turn."executionMode", turn."status", turn."rootTaskId", turn."leaseOwnerId", turn."leaseVersion", turn."revision",
       turn."leaseStartedAt", turn."leaseExpiresAt", session."status" AS "sessionStatus", wall_clock."at" AS "checkedAt",
       NOT EXISTS (SELECT 1 FROM "agent_events" AS stopped WHERE stopped."sessionId"=turn."sessionId" AND stopped."turnId"=turn."id" AND stopped."type"='turn.interrupted') AS "notStopped",
       NOT EXISTS (SELECT 1 FROM "agent_events" AS pause WHERE pause."sessionId"=turn."sessionId" AND pause."turnId"=turn."id" AND pause."type"='session.pause_requested'
@@ -127,6 +126,7 @@ async function readLockedScope(client: PoolClient, input: Input, identity: Appli
     || turn.status !== "in_progress" || !["running", "waiting_for_user", "completed"].includes(String(turn.sessionStatus))
     || expired && turn.sessionStatus !== "running"
     || turn.leaseOwnerId !== lease.ownerId || Number(turn.leaseVersion) !== lease.leaseVersion || turn.notStopped !== true || turn.notPaused !== true
+    || expired && Number(turn.revision) !== input.expectedTurnRevision
     || !sameDate(turn.leaseStartedAt, lease.leaseStartedAt) || !sameDate(turn.leaseExpiresAt, lease.leaseExpiresAt)
     || (expired ? !expiry || expiry > checkedAt : !future(turn.leaseExpiresAt, checkedAt))) return null
   const roots = await client.query<Row>(`SELECT root."id", root."status", root."leaseOwner", root."attemptCount", root."leaseExpiresAt", root."result",
@@ -240,11 +240,7 @@ function matchesSubmitPayloadKeys(value: Row): boolean {
   return Object.keys(value).sort().join(",") === keys.sort().join(",")
 }
 function sameIdentity(value: Row, expected: Row): boolean { return Object.entries(expected).every(([key, item]) => value[key] === item) } function exact(value: unknown, keys: string): Row | null { const row = object(value); return row && Object.keys(row).sort().join(",") === keys ? row : null }
-function object(value: unknown): Row | null {
-  const parsed = typeof value === "string" ? (() => { try { return JSON.parse(value) as unknown } catch { return null } })() : value
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null
-  try { return Object.getPrototypeOf(parsed) === Object.prototype ? parsed as Row : null } catch { return null }
-}
+function object(value: unknown): Row | null { const parsed = typeof value === "string" ? (() => { try { return JSON.parse(value) as unknown } catch { return null } })() : value; if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null; try { return Object.getPrototypeOf(parsed) === Object.prototype ? parsed as Row : null } catch { return null } }
 function validId(value: unknown): value is string { return typeof value === "string" && value.trim() === value && value.length > 0 && value.length <= 256 && !/[\u0000-\u001f\u007f]/.test(value) }
 function validDate(value: unknown): value is Date { return value instanceof Date && Number.isFinite(value.getTime()) } function date(value: unknown): Date | null { const parsed = value instanceof Date ? value : typeof value === "string" ? new Date(value) : null; return parsed && validDate(parsed) ? parsed : null }
 function sameDate(value: unknown, expected: Date): boolean { const parsed = date(value); return !!parsed && parsed.getTime() === expected.getTime() } function future(value: unknown, now: Date): boolean { const parsed = date(value); return !!parsed && parsed > now }

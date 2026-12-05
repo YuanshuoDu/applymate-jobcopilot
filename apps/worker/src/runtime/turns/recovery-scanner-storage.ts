@@ -5,7 +5,7 @@ import { hashAgentReceiptValue } from "@jobcopilot/shared"
 import { hashApprovalNonce, hashApprovalScope } from "@jobcopilot/agent-protocol"
 import type { LeasePool, TurnJobPayload } from "./lease.js"
 import { OPEN_SESSION, RUNNABLE_SESSION } from "../session-gate.js"
-import { hasActiveReviewedFillSubmitGenerationCapture } from "./active-reviewed-fill-dispatch-recovery.js"
+import { reclaimExpiredActiveReviewedFillTurn } from "./active-reviewed-fill-dispatch-recovery.js"
 import {
   payloadJson,
   TURN_DISPATCH_LINEAGE_ERROR,
@@ -20,6 +20,28 @@ import {
 /** Reclaims stale in-progress rows and exact scheduled Gate waits. */
 export async function reclaimExpiredTurns(pool: LeasePool, now: Date, limit: number, activeReviewedFillDispatchRecovery = false): Promise<ReclaimedTurn[]> {
   if (!Number.isInteger(limit) || limit < 1) throw new RangeError("Recovery limit must be positive")
+  if (activeReviewedFillDispatchRecovery) {
+    const candidates = await withTransaction(pool, async client => {
+      const result = await client.query<{ id: string; sessionId: string; userId: string }>(
+        `SELECT turn."id",turn."sessionId",turn."userId"
+         FROM "agent_turns" AS turn
+         JOIN "agent_sessions" AS session ON session."id"=turn."sessionId" AND ${RUNNABLE_SESSION}
+         WHERE turn."status"='in_progress' AND (turn."leaseExpiresAt" IS NULL OR turn."leaseExpiresAt"<=$1)
+           AND (turn."source"<>'automation' OR turn."executionMode"='canonical_task_graph')
+           AND ${GENERIC_TURN_DISPATCH_ALLOWED}
+         ORDER BY turn."updatedAt" ASC,turn."id" ASC LIMIT $2`, [now, limit])
+      return result.rows
+    })
+    const reclaimed: ReclaimedTurn[] = []
+    for (const candidate of candidates) {
+      const row = await reclaimExpiredActiveReviewedFillTurn(pool, {
+        userId: candidate.userId, sessionId: candidate.sessionId, turnId: candidate.id,
+      }, now)
+      if (row) reclaimed.push(row)
+    }
+    const scheduled = await withTransaction(pool, client => reclaimExpiredScheduledGateTurns(client, now, limit - reclaimed.length))
+    return [...reclaimed, ...scheduled]
+  }
   return withTransaction(pool, async (client) => {
     const result = await client.query<{ id: string; sessionId: string; userId: string; leaseVersion: number }>(
       `WITH stale AS (
@@ -53,11 +75,7 @@ export async function reclaimExpiredTurns(pool: LeasePool, now: Date, limit: num
     )
     const reclaimed: ReclaimedTurn[] = []
     for (const row of result.rows) {
-      const captured = activeReviewedFillDispatchRecovery && await hasActiveReviewedFillSubmitGenerationCapture(client, {
-        userId: row.userId, sessionId: row.sessionId, turnId: row.id,
-      })
-      reclaimed.push({ turnId: row.id, sessionId: row.sessionId, previousLeaseVersion: row.leaseVersion - 1,
-        ...(captured ? { activeReviewedFillCaptured: true } : {}) })
+      reclaimed.push({ turnId: row.id, sessionId: row.sessionId, previousLeaseVersion: row.leaseVersion - 1 })
     }
     return [...reclaimed, ...await reclaimExpiredScheduledGateTurns(client, now, limit - reclaimed.length)]
   })

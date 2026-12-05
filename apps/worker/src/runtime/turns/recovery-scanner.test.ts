@@ -1,9 +1,14 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 const sessionControlRecovery = vi.hoisted(() => ({ run: vi.fn() }))
+const activeReviewedFillRecovery = vi.hoisted(() => ({ reclaim: vi.fn() }))
 
 vi.mock("ioredis", () => ({ Redis: vi.fn().mockImplementation(() => ({ disconnect: vi.fn() })) }))
 vi.mock("../session-control/pause-recovery.js", () => ({ reconcilePendingSessionControls: sessionControlRecovery.run }))
+vi.mock("./active-reviewed-fill-dispatch-recovery.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("./active-reviewed-fill-dispatch-recovery.js")>(),
+  reclaimExpiredActiveReviewedFillTurn: activeReviewedFillRecovery.reclaim,
+}))
 
 import { dispatchPendingTurnOutbox, persistTurnDispatch, reclaimExpiredTurns, repairLegacyTurnDispatchAggregates, recoverTurnQueue, turnJobId } from "./recovery-scanner.js"
 import { markTurnDispatchClaimed } from "./turn-queue.js"
@@ -29,7 +34,7 @@ function matchingLegacyRows(rows: unknown[]): unknown[] {
 
 function pool(
   rows: unknown[] = [], sessionStatus: string | null = "running", queuedRows: unknown[] = [], legacyRows: unknown[] = [],
-  lineageRows: readonly unknown[] = [{ id: "turn_1" }], captured = false, captureReadError?: Error,
+  lineageRows: readonly unknown[] = [{ id: "turn_1" }],
 ) {
   const calls: Array<[string, unknown[]?]> = []
   const open = sessionStatus !== null && !["aborted", "archived"].includes(sessionStatus)
@@ -38,10 +43,9 @@ function pool(
       calls.push([sql, params])
       if (sql.includes("current_setting")) return { rows: [{ value: "" }], rowCount: 1 }
       if (sql.includes("set_config")) return { rows: [], rowCount: 1 }
-      if (sql.includes('"application_task_events"')) {
-        if (captureReadError) throw captureReadError
-        return { rows: [{ found: captured }], rowCount: 1 }
-      }
+      if (sql.startsWith('SELECT turn."id",turn."sessionId",turn."userId"')) return open
+        ? { rows: [{ id: "turn_1", sessionId: "session_1", userId: "user_1" }], rowCount: 1 }
+        : { rows: [], rowCount: 0 }
       if (sql.includes("WITH stale")) return open ? { rows: [{ id: "turn_1", sessionId: "session_1", userId: "user_1", leaseVersion: 9 }], rowCount: 1 } : { rows: [], rowCount: 0 }
       if (sql.includes("WITH candidates AS")) {
         const candidates = matchingLegacyRows(legacyRows)
@@ -63,6 +67,7 @@ function pool(
 describe("Turn recovery scanner", () => {
   beforeEach(() => {
     sessionControlRecovery.run.mockReset().mockResolvedValue({ scanned: 0, reconciled: 0, failed: 0 })
+    activeReviewedFillRecovery.reclaim.mockReset().mockResolvedValue(null)
   })
 
   it("includes pause and resume reconciliation in each root recovery pass", async () => {
@@ -104,8 +109,11 @@ describe("Turn recovery scanner", () => {
     expect(fake.calls.some(([query]) => query.includes('"application_task_events"'))).toBe(false)
   })
 
-  it("keeps an opt-in captured reclaim out of the generic dispatch writer", async () => {
-    const fake = pool([], "running", [], [], [{ id: "turn_1" }], true)
+  it("hands opt-in captured reclaim to its proof transaction and skips generic dispatch", async () => {
+    activeReviewedFillRecovery.reclaim.mockResolvedValueOnce({
+      turnId: "turn_1", sessionId: "session_1", previousLeaseVersion: 8, activeReviewedFillCaptured: true,
+    })
+    const fake = pool([], "running", [], [], [{ id: "turn_1" }])
 
     const report = await recoverTurnQueue(
       fake.pool,
@@ -116,14 +124,18 @@ describe("Turn recovery scanner", () => {
     )
 
     expect(report.reclaimed).toBe(1)
+    expect(activeReviewedFillRecovery.reclaim).toHaveBeenCalledWith(fake.pool, {
+      userId: "user_1", sessionId: "session_1", turnId: "turn_1",
+    }, new Date("2026-09-01T00:00:00.000Z"))
     expect(fake.calls.some(([query]) => query.startsWith('INSERT INTO "agent_outbox"'))).toBe(false)
-    expect(fake.calls.some(([query]) => query.includes('"application_task_events"'))).toBe(true)
+    expect(fake.calls.some(([query]) => query.includes('"application_task_events"'))).toBe(false)
     expect(fake.calls.some(([query]) => query.includes('UPDATE "agent_outbox" AS "agent_outbox"'))).toBe(false)
   })
 
-  it("rolls back opt-in reclaim when scoped capture evidence is unavailable", async () => {
+  it("surfaces opt-in proof transaction failure before generic dispatch", async () => {
     const error = new Error("capture read unavailable")
-    const fake = pool([], "running", [], [], [{ id: "turn_1" }], false, error)
+    activeReviewedFillRecovery.reclaim.mockRejectedValueOnce(error)
+    const fake = pool([], "running", [], [], [{ id: "turn_1" }])
 
     await expect(recoverTurnQueue(
       fake.pool,
@@ -133,8 +145,9 @@ describe("Turn recovery scanner", () => {
       { activeReviewedFillDispatchRecovery: true },
     )).rejects.toBe(error)
 
-    expect(fake.calls.some(([query]) => query === "ROLLBACK")).toBe(true)
+    expect(activeReviewedFillRecovery.reclaim).toHaveBeenCalledOnce()
     expect(fake.calls.some(([query]) => query.startsWith('INSERT INTO "agent_outbox"'))).toBe(false)
+    expect(fake.calls.some(([query]) => query.startsWith('UPDATE "agent_turns"'))).toBe(false)
   })
 
   it("persists a deduplicated dispatch intent before queueing", async () => {
