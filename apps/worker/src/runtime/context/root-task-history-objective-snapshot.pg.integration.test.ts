@@ -1239,8 +1239,8 @@ function ownerBuildErrorDiagnostic(error: unknown): Readonly<{ errorName: string
     const row = error && typeof error === "object" ? error as { name?: unknown; code?: unknown } : undefined
     const name = typeof row?.name === "string" && OWNER_BUILD_DIAGNOSTIC_NAMES.has(row.name) ? row.name : "other"
     const rawCode = row?.code
-    const code = typeof rawCode === "string" && (/^[0-9A-Z]{5}$/.test(rawCode)
-      || OWNER_BUILD_DIAGNOSTIC_CODES.has(rawCode) || OWNER_BUILD_DIAGNOSTIC_SYSTEM_CODES.has(rawCode)) ? rawCode : "other"
+    const code = typeof rawCode === "string" && (OWNER_BUILD_DIAGNOSTIC_CODES.has(rawCode)
+      || OWNER_BUILD_DIAGNOSTIC_SYSTEM_CODES.has(rawCode)) ? rawCode : "other"
     return { errorName: name, errorCode: code }
   } catch { return { errorName: "other", errorCode: "other" } }
 }
@@ -1416,6 +1416,19 @@ describe("native v3 probe failure checkpoint", () => {
   const anchor = { userId: "probe-owner", sessionId: "probe-session", turnId: "probe-turn", inputId: "probe-input" }
   const worker = (markers: string[] = [], failed = false): BuildWitnessWorker => ({
     process: { exitCode: null, signalCode: null } as ChildProcess, markers: new Set(markers), failed, joined: false,
+  })
+
+  it("exposes only explicitly allowlisted error names and codes", () => {
+    expect(ownerBuildErrorDiagnostic({ name: "DatabaseError", code: "55P03" }))
+      .toEqual({ errorName: "DatabaseError", errorCode: "55P03" })
+    expect(ownerBuildErrorDiagnostic({ name: "Error", code: "persistence_conflict" }))
+      .toEqual({ errorName: "Error", errorCode: "persistence_conflict" })
+    expect(ownerBuildErrorDiagnostic({ name: "Error", code: "ECONNRESET" }))
+      .toEqual({ errorName: "Error", errorCode: "ECONNRESET" })
+    expect(ownerBuildErrorDiagnostic({ name: "Error", code: "22001" }))
+      .toEqual({ errorName: "Error", errorCode: "other" })
+    expect(ownerBuildErrorDiagnostic({ name: "PrivateErrorName", code: "ZZ999" }))
+      .toEqual({ errorName: "other", errorCode: "other" })
   })
 
   it("reports the exact accepted-input scope and distinguishes model selection from a failed watcher", async () => {
