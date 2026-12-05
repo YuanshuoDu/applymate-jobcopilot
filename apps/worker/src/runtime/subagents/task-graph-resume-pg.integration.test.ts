@@ -15326,7 +15326,9 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       )
       expect(resetDispatch.rowCount).toBe(1)
 
-      workerTwo = startTaskGraphRestartWorker("resume-discovery", { ...value, jobId, checkpointAfterWaitConsume: true }, restartWorkerEnv)
+      workerTwo = startTaskGraphRestartWorker("resume-discovery", {
+        ...value, jobId, checkpointAfterWaitConsume: true, holdRootBeforeModelStart: true,
+      }, restartWorkerEnv)
       await waitForProcessLine(workerTwo, "P3_DISCOVERY_SECOND_WORKER_READY ", 45_000)
       await waitForProcessLine(workerTwo, "P3_DISCOVERY_WAIT_OUTCOME_COMMITTED", 90_000)
       const checkpointOwnerId = `p3-process-restart-discovery-wait-resolver-${workerTwo.pid}`
@@ -15366,13 +15368,13 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       expect(checkpointOutcomeTasks).toHaveLength(1)
       expect(checkpointOutcomeTasks[0]).toMatchObject({ taskId: source.rows[0]!.id, role: "scout", status: "completed" })
       expectPassedVerificationReport(checkpointOutcomeTasks[0]?.verificationReport, "candidate-count")
-      const checkpointStep = await pool!.query<{ id: string; taskId: string; attempt: number; status: string }>(
-        `SELECT "id", "taskId", "attempt", "status" FROM "agent_steps"
+      const checkpointStep = await pool!.query<{ id: string; taskId: string; ordinal: number; attempt: number; status: string }>(
+        `SELECT "id", "taskId", "ordinal", "attempt", "status" FROM "agent_steps"
          WHERE "id" = $1 AND "turnId" = $2 AND "sessionId" = $3 AND "taskId" = $4`,
         [checkpointWait.stepId, value.turnId, value.sessionId, rootTaskId],
       )
       expect(checkpointStep.rows).toEqual([{
-        id: checkpointWait.stepId, taskId: rootTaskId, attempt: 1, status: "waiting_for_tool",
+        id: checkpointWait.stepId, taskId: rootTaskId, ordinal: expect.any(Number), attempt: 1, status: "waiting_for_tool",
       }])
       const checkpointChildren = await pool!.query<{ id: string; role: string; status: string }>(
         `SELECT "id", "role", "status" FROM "sub_agent_tasks"
@@ -15415,6 +15417,61 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       expect(record(checkpointWaitReceipt?.output)).toMatchObject({
         status: "waiting", waitId: checkpointWait.id, taskIds: [source.rows[0]!.id], matchedTaskIds: [],
       })
+
+      workerTwo.stdin?.write("continue-after-wait-outcome-commit\n")
+      const preModelGateLine = await waitForProcessLine(workerTwo, "P3_DISCOVERY_ROOT_BEFORE_MODEL_START ", 90_000)
+      expect(record(JSON.parse(preModelGateLine.slice("P3_DISCOVERY_ROOT_BEFORE_MODEL_START ".length)))).toEqual({
+        modelStartedPersisted: false,
+      })
+      const preModelStep = await pool!.query<{
+        turnStatus: string; turnOwnerId: string | null; turnLeaseVersion: number; stepId: string; ordinal: number
+        attempt: number; stepStatus: string; stepStartedCount: number; agendaCount: number; agendaEventId: string | null
+        modelStartedCount: number; modelCompletedCount: number; modelUsageCount: number; modelFailedCount: number
+      }>(`SELECT turn."status" AS "turnStatus", turn."leaseOwnerId" AS "turnOwnerId",
+          turn."leaseVersion" AS "turnLeaseVersion", step."id" AS "stepId", step."ordinal", step."attempt", step."status" AS "stepStatus",
+          (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+            AND event."turnId"=turn."id" AND event."taskId"=turn."rootTaskId" AND event."type"='step.started'
+            AND event."correlationId"=step."id") AS "stepStartedCount",
+          (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+            AND event."turnId"=turn."id" AND event."taskId"=turn."rootTaskId" AND event."type"='cognitive.agenda'
+            AND event."correlationId"=step."id") AS "agendaCount",
+          (SELECT event."id" FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+            AND event."turnId"=turn."id" AND event."taskId"=turn."rootTaskId" AND event."type"='cognitive.agenda'
+            AND event."correlationId"=step."id" ORDER BY event."sequence" LIMIT 1) AS "agendaEventId",
+          (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+            AND event."turnId"=turn."id" AND event."taskId"=turn."rootTaskId" AND event."type"='model.started'
+            AND event."correlationId"=step."id") AS "modelStartedCount",
+          (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+            AND event."turnId"=turn."id" AND event."taskId"=turn."rootTaskId" AND event."type"='model.completed'
+            AND event."correlationId"=step."id") AS "modelCompletedCount",
+          (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+            AND event."turnId"=turn."id" AND event."taskId"=turn."rootTaskId" AND event."type"='model.usage'
+            AND event."correlationId"=step."id") AS "modelUsageCount",
+          (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+            AND event."turnId"=turn."id" AND event."taskId"=turn."rootTaskId" AND event."type"='model.failed'
+            AND event."correlationId"=step."id") AS "modelFailedCount"
+        FROM "agent_turns" AS turn
+        JOIN "agent_sessions" AS session ON session."id"=turn."sessionId" AND session."userId"=$2
+        JOIN LATERAL (SELECT "id", "ordinal", "attempt", "status" FROM "agent_steps"
+          WHERE "sessionId"=turn."sessionId" AND "turnId"=turn."id" AND "taskId"=turn."rootTaskId"
+          ORDER BY "ordinal" DESC, "attempt" DESC LIMIT 1) AS step ON true
+        WHERE turn."id"=$1 AND turn."sessionId"=$3 AND turn."userId"=$2 AND turn."rootTaskId"=$4
+          AND turn."status"='in_progress' AND turn."leaseOwnerId"=$5 AND turn."leaseVersion"=$6
+        LIMIT 2`, [value.turnId, value.userId, value.sessionId, rootTaskId, checkpointTurn.rows[0]!.leaseOwnerId,
+        checkpointTurn.rows[0]!.leaseVersion])
+      expect(preModelStep.rows).toHaveLength(1)
+      const heldStep = preModelStep.rows[0]!
+      expect(heldStep).toMatchObject({ turnStatus: "in_progress", turnOwnerId: checkpointTurn.rows[0]!.leaseOwnerId,
+        turnLeaseVersion: checkpointTurn.rows[0]!.leaseVersion, ordinal: expect.any(Number), attempt: 1,
+        stepStatus: "streaming", stepStartedCount: 1, agendaCount: 1, modelStartedCount: 0,
+        modelCompletedCount: 0, modelUsageCount: 0, modelFailedCount: 0 })
+      expect(heldStep.stepId).not.toBe(checkpointStep.rows[0]!.id)
+      expect(heldStep.ordinal).toBeGreaterThan(checkpointStep.rows[0]!.ordinal)
+      expect(heldStep.agendaEventId).toEqual(expect.any(String))
+      const agendaOutbox = await pool!.query<{ count: number }>(
+        `SELECT COUNT(*)::int AS "count" FROM "agent_outbox" WHERE "aggregateId"=$1 AND "topic"='agent.events'
+          AND "idempotencyKey"=$2`, [value.sessionId, `agent-event:${heldStep.agendaEventId}`])
+      expect(agendaOutbox.rows).toEqual([{ count: 1 }])
 
       const secondExit = waitForProcessExit(workerTwo)
       workerTwo.terminationSignal = "SIGKILL"
@@ -15643,6 +15700,34 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         [value.turnId, value.sessionId, value.userId],
       )
       expect(turn.rows[0]?.leaseVersion).toBeGreaterThan(checkpointTurn.rows[0]!.leaseVersion)
+      const resumedPreModelStep = await pool!.query<{
+        status: string; stepStartedCount: number; agendaCount: number; agendaEventId: string | null
+        modelStartedCount: number; modelCompletedCount: number
+      }>(`SELECT step."status",
+          (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=step."sessionId"
+            AND event."turnId"=step."turnId" AND event."taskId"=step."taskId" AND event."type"='step.started'
+            AND event."correlationId"=step."id") AS "stepStartedCount",
+          (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=step."sessionId"
+            AND event."turnId"=step."turnId" AND event."taskId"=step."taskId" AND event."type"='cognitive.agenda'
+            AND event."correlationId"=step."id") AS "agendaCount",
+          (SELECT event."id" FROM "agent_events" AS event WHERE event."sessionId"=step."sessionId"
+            AND event."turnId"=step."turnId" AND event."taskId"=step."taskId" AND event."type"='cognitive.agenda'
+            AND event."correlationId"=step."id" ORDER BY event."sequence" LIMIT 1) AS "agendaEventId",
+          (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=step."sessionId"
+            AND event."turnId"=step."turnId" AND event."taskId"=step."taskId" AND event."type"='model.started'
+            AND event."correlationId"=step."id") AS "modelStartedCount",
+          (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=step."sessionId"
+            AND event."turnId"=step."turnId" AND event."taskId"=step."taskId" AND event."type"='model.completed'
+            AND event."correlationId"=step."id") AS "modelCompletedCount"
+        FROM "agent_steps" AS step
+        JOIN "agent_turns" AS turn ON turn."id"=step."turnId" AND turn."sessionId"=step."sessionId"
+        JOIN "agent_sessions" AS session ON session."id"=step."sessionId"
+        WHERE step."id"=$1 AND step."sessionId"=$2 AND step."turnId"=$3 AND step."taskId"=$4
+          AND turn."rootTaskId"=$4 AND turn."userId"=$5 AND session."userId"=$5 LIMIT 2`,
+      [heldStep.stepId, value.sessionId, value.turnId, rootTaskId, value.userId])
+      expect(resumedPreModelStep.rows).toHaveLength(1)
+      expect(resumedPreModelStep.rows[0]).toMatchObject({ status: "completed", stepStartedCount: 1,
+        agendaCount: 1, agendaEventId: heldStep.agendaEventId, modelStartedCount: 1, modelCompletedCount: 1 })
       expect(persistedShortlist).toEqual({
         schemaVersion: 1, status: "completed", items: [{ jobId, score: 8.5, evidenceIds: [`read:job:${jobId}`] }], failures: [],
       })
@@ -20809,7 +20894,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         JOIN "agent_sessions" AS session ON session."id"=turn."sessionId" AND session."userId"=$3
         JOIN "sub_agent_tasks" AS root ON root."id"=turn."rootTaskId" AND root."sessionId"=turn."sessionId"
           AND root."turnId"=turn."id" AND root."rootTaskId"=root."id" AND root."parentTaskId" IS NULL
-        JOIN LATERAL (SELECT "id", "status", "errorCode" FROM "agent_steps" WHERE "sessionId"=turn."sessionId"
+        JOIN LATERAL (SELECT "id", "attempt", "status", "errorCode" FROM "agent_steps" WHERE "sessionId"=turn."sessionId"
           AND "turnId"=turn."id" AND "taskId"=root."id" ORDER BY "ordinal" DESC, "attempt" DESC LIMIT 1) AS step ON true
         WHERE turn."id"=$1 AND turn."sessionId"=$2 AND turn."userId"=$3 AND turn."rootTaskId"=root."id"
           AND turn."status"='in_progress' AND turn."leaseOwnerId"=$4 AND turn."leaseVersion"=$5
@@ -27487,6 +27572,13 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         if (!denial) await new Promise(resolve => setTimeout(resolve, 50))
       }
       expect(denial).toEqual({ blocker: null, errorCode: "provider_result_unknown", jobsSearchCallCount: "0" })
+      const startDispatch = await pool!.query<{ ownerId: string | null }>(
+        `SELECT "payload"->>'ownerId' AS "ownerId" FROM "agent_outbox"
+         WHERE "aggregateId"=$1 AND "topic"='agent.turn.dispatch' AND "idempotencyKey"=$2 LIMIT 2`,
+        [value.sessionId, `turn-dispatch:${value.turnId}`],
+      )
+      expect(startDispatch.rows).toHaveLength(1)
+      expect(startDispatch.rows[0]?.ownerId).toBe(`web:${value.turnId}`)
       const unknownResult = await pool!.query<{
         rootTaskId: string; turnStatus: string; turnError: string | null; turnLeaseVersion: number
         stepId: string; stepAttempt: number; stepStatus: string; stepError: string | null
@@ -27544,7 +27636,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       expect(proof.agendaEventId).toBeTruthy()
       expect(unknownReceipt).toMatchObject({ schemaVersion: "agent-harness.v2.provider-result-unknown.v1",
         userId: value.userId, sessionId: value.sessionId, turnId: value.turnId, rootTaskId: proof.rootTaskId,
-        stepId: proof.stepId, terminalOwnerId: value.ownerId, terminalLeaseVersion: proof.turnLeaseVersion,
+        stepId: proof.stepId, terminalOwnerId: startDispatch.rows[0]!.ownerId, terminalLeaseVersion: proof.turnLeaseVersion,
         agendaEventId: proof.agendaEventId,
         modelStartedEventId: proof.modelStartedEventId, usage: "unknown" })
       expect(unknownReceipt?.modelFailedEventId).toBe(proof.modelFailures === 0 ? null : proof.modelFailedEventId)

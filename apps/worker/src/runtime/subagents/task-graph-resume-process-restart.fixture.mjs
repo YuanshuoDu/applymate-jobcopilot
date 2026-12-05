@@ -1627,6 +1627,7 @@ async function startRuntime(workerOwnerId, resume, manager) {
 }
 async function startDiscoveryRuntime(workerOwnerId, resume) {
   let waitOutcomeCheckpointUsed = false
+  let modelStartBarrierUsed = false
   const stateLoader = resume && mode === "resume-discovery" && ids.checkpointAfterWaitConsume === true
     ? async (statePool, lease, now, loaderOptions) => {
       const state = await loadCanonicalTurnState(statePool, lease, now, loaderOptions)
@@ -1638,6 +1639,23 @@ async function startDiscoveryRuntime(workerOwnerId, resume) {
       return state
     }
     : undefined
+  const turnEngineStoreFactory = resume && mode === "resume-discovery" && ids.holdRootBeforeModelStart === true
+    ? (storePool, terminalGuard) => {
+      const store = createPgTurnEngineStore(storePool, terminalGuard)
+      return {
+        ...store,
+        async appendEvent(input, proof) {
+          if (!modelStartBarrierUsed && input?.type === "model.started" && input.owner?.kind === "turn"
+            && input.owner.turnId === ids.turnId) {
+            modelStartBarrierUsed = true
+            say("P3_DISCOVERY_ROOT_BEFORE_MODEL_START " + JSON.stringify({ modelStartedPersisted: false }))
+            await waitForCommand("continue-before-model-start")
+          }
+          return store.appendEvent(input, proof)
+        },
+      }
+    }
+    : undefined
   const historyManager = ids.scoutHistoryWitness === true
     ? new (await import("./manager.ts")).AgentTreeManager(new PgSubagentTaskStore(pool, 12_000), { heartbeatMs: 2_000 })
     : undefined
@@ -1646,6 +1664,7 @@ async function startDiscoveryRuntime(workerOwnerId, resume) {
     taskGraphTemplates: TASK_GRAPH_TEMPLATES, authorizeUsage: async () => noReservationUsageAuthorization(),
     ...(historyManager ? { manager: historyManager } : {}),
     ...(stateLoader ? { stateLoader } : {}),
+    ...(turnEngineStoreFactory ? { turnEngineStoreFactory } : {}),
     modelRuntimeFactory() {
       let modelRounds = 0
       let checkingArchivedScoutWait = false
