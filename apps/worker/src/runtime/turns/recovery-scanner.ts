@@ -51,7 +51,7 @@ export async function recoverTurnQueue(
     await persistTurnDispatch(pool, { turnId: turn.turnId, sessionId: turn.sessionId, ownerId }, true)
   }
   const repaired = legacyRepaired + await ensureQueuedTurnDispatches(pool, queue, ownerId, TURN_DISPATCH_MAX_BATCH, activeRecovery)
-  const dispatched = await dispatchPendingTurnOutbox(pool, queue)
+  const dispatched = await dispatchPendingTurnOutbox(pool, queue, TURN_DISPATCH_MAX_BATCH, activeRecovery)
   return { reclaimed: reclaimed.length, repaired, dispatched }
 }
 

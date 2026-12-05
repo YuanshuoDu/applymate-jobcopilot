@@ -1,5 +1,11 @@
 import { describe, expect, it, vi } from "vitest"
 
+const activeDelivery = vi.hoisted(() => ({ send: vi.fn() }))
+vi.mock("./active-reviewed-fill-dispatch-delivery.js", async importOriginal => ({
+  ...await importOriginal<typeof import("./active-reviewed-fill-dispatch-delivery.js")>(),
+  dispatchWithActiveReviewedFillFence: activeDelivery.send,
+}))
+
 import type { LeasePool } from "./lease.js"
 import { dispatchPendingTurnOutbox } from "./recovery-scanner-delivery.js"
 import { TURN_DISPATCH_LINEAGE_ERROR, turnJobId } from "./recovery-scanner-common.js"
@@ -55,6 +61,56 @@ describe("recovery scanner queue delivery", () => {
     expect(queue.add).not.toHaveBeenCalled()
     expect(calls.some(sql => sql.includes('SET "attemptCount" = "attemptCount" + 1'))).toBe(false)
     expect(calls.some(sql => sql.includes('INSERT INTO "agent_dead_letters"'))).toBe(false)
+  })
+
+  it("routes a reserved row only through the opt-in linked sender", async () => {
+    const payload = { turnId: "turn-1", sessionId: "session-1", ownerId: "active-reviewed-fill-recovery:reclaim-1" }
+    const row = { id: "private-1", aggregateId: "session-1", topic: "agent.turn.dispatch", idempotencyKey: "turn-dispatch:turn-1",
+      payload, attemptCount: 4, publishedAt: null, lastError: null }
+    const calls: string[] = []
+    const client = {
+      query: vi.fn(async (sql: string) => {
+        calls.push(sql)
+        if (sql.includes('SELECT dispatch."id", dispatch."aggregateId"')) return { rows: [row], rowCount: 1 }
+        return { rows: [], rowCount: 1 }
+      }),
+      release: vi.fn(),
+    }
+    const pool = { connect: vi.fn().mockResolvedValue(client) } as unknown as LeasePool
+    const queue = { add: vi.fn() }
+    activeDelivery.send.mockReset().mockResolvedValue("published")
+
+    await expect(dispatchPendingTurnOutbox(pool, queue, 1, true)).resolves.toBe(1)
+
+    expect(calls[1]).toContain("OR COALESCE(dispatch.\"payload\"->>'ownerId'")
+    expect(activeDelivery.send).toHaveBeenCalledWith(expect.objectContaining({
+      candidate: expect.objectContaining({ id: "private-1", attemptCount: 4 }), payload, reserved: true,
+    }))
+    expect(queue.add).not.toHaveBeenCalled()
+  })
+
+  it("leaves malformed reserved rows unavailable without DLQ or generic fallback", async () => {
+    const payload = { turnId: "turn-1", sessionId: "session-1", ownerId: "active-reviewed-fill-recovery:reclaim-1", extra: true }
+    const row = { id: "private-bad", aggregateId: "session-1", topic: "agent.turn.dispatch", idempotencyKey: "turn-dispatch:turn-1",
+      payload, attemptCount: 4, publishedAt: null, lastError: null }
+    const calls: string[] = []
+    const client = {
+      query: vi.fn(async (sql: string) => {
+        calls.push(sql)
+        if (sql.includes('SELECT dispatch."id", dispatch."aggregateId"')) return { rows: [row], rowCount: 1 }
+        return { rows: [], rowCount: 1 }
+      }),
+      release: vi.fn(),
+    }
+    const pool = { connect: vi.fn().mockResolvedValue(client) } as unknown as LeasePool
+    const queue = { add: vi.fn() }
+    activeDelivery.send.mockReset()
+
+    await expect(dispatchPendingTurnOutbox(pool, queue, 1, true)).resolves.toBe(0)
+
+    expect(activeDelivery.send).not.toHaveBeenCalled()
+    expect(queue.add).not.toHaveBeenCalled()
+    expect(calls.some(sql => sql.includes('INSERT INTO "agent_dead_letters"') || sql.includes('SET "attemptCount"'))).toBe(false)
   })
 
   it("does not let older safely held automation rows starve a later canonical dispatch", async () => {

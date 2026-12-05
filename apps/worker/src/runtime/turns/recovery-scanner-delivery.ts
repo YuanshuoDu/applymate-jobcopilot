@@ -3,7 +3,9 @@ import type pg from "pg"
 import { parseTurnJobPayload, type LeasePool, type TurnJobPayload } from "./lease.js"
 import { recordTurnDlq } from "./dlq.js"
 import { RUNNABLE_SESSION } from "../session-gate.js"
+import { dispatchWithActiveReviewedFillFence, type ActiveReviewedFillDispatchCandidate } from "./active-reviewed-fill-dispatch-delivery.js"
 import {
+  ACTIVE_REVIEWED_FILL_RECOVERY_OWNER_PREFIX,
   TURN_DISPATCH_LINEAGE_ERROR,
   TURN_DISPATCH_MAX_BATCH,
   TURN_DISPATCH_TOPIC,
@@ -14,24 +16,28 @@ import {
   type TurnDispatchQueue,
 } from "./recovery-scanner-common.js"
 
-type OutboxRow = { id: string; aggregateId?: string; payload: unknown; attemptCount?: number }
+type OutboxRow = { id: string; aggregateId?: string; topic?: string; idempotencyKey?: string; payload: unknown; attemptCount?: number; publishedAt?: null; lastError?: string | null }
 type DispatchOutcome = "skipped" | "published" | "poisoned"
 
 export async function dispatchPendingTurnOutbox(
   pool: LeasePool,
   queue: TurnDispatchQueue,
   limit = TURN_DISPATCH_MAX_BATCH,
+  activeReviewedFillDispatchRecovery = false,
 ): Promise<number> {
   if (!Number.isInteger(limit) || limit < 1) throw new RangeError("Turn dispatch limit must be positive")
   const rows = await withTransaction(pool, async (client) => {
     const result = await client.query<OutboxRow>(
-      `SELECT dispatch."id", dispatch."aggregateId", dispatch."payload", dispatch."attemptCount"
+      `SELECT dispatch."id", dispatch."aggregateId", dispatch."topic", dispatch."idempotencyKey",
+              dispatch."payload", dispatch."attemptCount", dispatch."publishedAt", dispatch."lastError"
        FROM "agent_outbox" AS dispatch
        JOIN "agent_sessions" AS session
          ON session."id" = dispatch."aggregateId"
         AND ${RUNNABLE_SESSION}
        WHERE dispatch."topic" = $1 AND dispatch."publishedAt" IS NULL
-         AND ${GENERIC_TURN_DISPATCH_OUTBOX_ALLOWED}
+         AND ${activeReviewedFillDispatchRecovery
+           ? `(${GENERIC_TURN_DISPATCH_OUTBOX_ALLOWED} OR COALESCE(dispatch."payload"->>'ownerId', '') LIKE '${ACTIVE_REVIEWED_FILL_RECOVERY_OWNER_PREFIX}%')`
+           : GENERIC_TURN_DISPATCH_OUTBOX_ALLOWED}
          AND NOT EXISTS (
            SELECT 1
            FROM "agent_turns" AS heldTurn
@@ -53,13 +59,31 @@ export async function dispatchPendingTurnOutbox(
   })
   let dispatched = 0
   for (const row of rows) {
-    if (hasReservedTurnDispatchOwner(row.payload)) continue
+    const reserved = hasReservedTurnDispatchOwner(row.payload)
+    if (reserved && !activeReviewedFillDispatchRecovery) continue
     const payload = parseTurnJobPayload(row.payload)
     if (!payload) {
+      if (reserved) continue
       await recordTurnDlq(pool, row.payload, 1, "schema_invalid_payload", new Error("Turn dispatch outbox payload is invalid"))
       await markDispatchError(pool, row.id, "schema_invalid_payload", true)
       continue
     }
+    const activeCandidateReady = typeof row.aggregateId === "string" && typeof row.topic === "string"
+      && typeof row.idempotencyKey === "string" && Number.isSafeInteger(row.attemptCount)
+      && row.publishedAt === null && (row.lastError === null || typeof row.lastError === "string")
+    if (activeReviewedFillDispatchRecovery && activeCandidateReady) {
+      const candidate: ActiveReviewedFillDispatchCandidate = {
+        id: row.id, aggregateId: row.aggregateId!, topic: row.topic!, idempotencyKey: row.idempotencyKey!,
+        payload: row.payload, attemptCount: row.attemptCount!, publishedAt: null, lastError: row.lastError!,
+      }
+      const outcome = await dispatchWithActiveReviewedFillFence({ pool, queue, candidate, payload, reserved,
+        markGenericAddFailure: () => markDispatchError(pool, row.id, "queue_add_failed") })
+      if (outcome !== "use-generic") {
+        if (outcome === "poisoned") console.error("[turn-dispatch] quarantined outbox row with invalid session/Turn lineage:", row.id)
+        if (outcome === "published") dispatched += 1
+        continue
+      }
+    } else if (reserved) continue
     const sessionId = row.aggregateId ?? payload.sessionId
     let queueAddStarted = false
     let queueAddFailed = false

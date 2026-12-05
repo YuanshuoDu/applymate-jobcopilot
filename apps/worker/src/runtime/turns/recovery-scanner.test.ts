@@ -150,6 +150,17 @@ describe("Turn recovery scanner", () => {
     expect(fake.calls.some(([query]) => query.startsWith('UPDATE "agent_turns"'))).toBe(false)
   })
 
+  it("passes the explicit active-recovery option to private outbox delivery only", async () => {
+    const fake = pool()
+    await recoverTurnQueue(fake.pool, { add: vi.fn() }, "owner_1", new Date("2026-09-01T00:00:00.000Z"), {
+      activeReviewedFillDispatchRecovery: true,
+    })
+    const delivery = fake.calls.find(([sql]) => sql.includes('FROM "agent_outbox" AS dispatch')
+      && sql.includes('SELECT dispatch."id"'))?.[0] ?? ""
+    expect(delivery).toContain("active-reviewed-fill-recovery:%")
+    expect(delivery).toContain("OR COALESCE(dispatch.\"payload\"->>'ownerId'")
+  })
+
   it("persists a deduplicated dispatch intent before queueing", async () => {
     const fake = pool()
     await persistTurnDispatch(fake.pool, { turnId: "turn_1", sessionId: "session_1", ownerId: "owner_1" })
