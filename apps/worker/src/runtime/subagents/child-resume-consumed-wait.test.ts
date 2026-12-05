@@ -29,7 +29,7 @@ function fixture(options: { ids?: string[]; targetIds?: unknown; inputIds?: unkn
   matchedIds?: unknown; outcomeMatchedIds?: unknown; taskStatuses?: unknown[]; targetRole?: string; targetTaskType?: string;
   targetStatus?: string; includeSponsorshipFrame?: boolean; waitId?: string; inputTimeoutMs?: unknown; requestTimeoutMs?: unknown;
   deadlineAt?: string | Date; receiptDeadlineAt?: string; missingReceipt?: boolean; sourceLifecycleMarker?: boolean; note?: string;
-  sourceStepStatus?: string; sourceTaskAttempt?: number; sourceOwnerId?: string; duplicateSourceWait?: boolean } = {}) {
+  sourceStepStatus?: string; sourceTaskAttempt?: number; sourceOwnerId?: string; duplicateSourceWait?: boolean; missingContinuation?: boolean; continuationOrdinal?: number } = {}) {
   const ids = options.ids ?? [phoneId], targetIds = options.targetIds ?? ids
   const deadlineAt = options.deadlineAt ?? "2026-10-22T10:05:00.000Z"
   const deadlineIso = deadlineAt instanceof Date ? deadlineAt.toISOString() : deadlineAt
@@ -48,7 +48,8 @@ function fixture(options: { ids?: string[]; targetIds?: unknown; inputIds?: unkn
     waitId, stepId: "step-1", targetTaskIds: targetIds, idempotencyKey: "wait-key", mode, status, deadlineAt, resolvedAt: now,
     matchedTaskIds: matchedIds, waitResult: { request: { targetTaskIds: options.requestIds ?? ids, mode: options.requestMode ?? mode,
       timeoutMs: options.requestTimeoutMs ?? 5_000 }, outcome, ...(options.sourceLifecycleMarker ? { sourceLifecycleRecovery: { ownerId: "private-marker" } } : {}) },
-    attempt: options.sourceAttempt ?? 1, ordinal: 0, continuationStepId: "step-2", continuationOrdinal: 1, continuationLatestOrdinal: 1,
+    attempt: options.sourceAttempt ?? 1, ordinal: 0,
+    ...(options.missingContinuation ? {} : { continuationStepId: "step-2", continuationOrdinal: options.continuationOrdinal ?? 1, continuationLatestOrdinal: 1 }),
     callContent: { toolCallId: "call-1", toolName: "wait_subagents", input }, callStatus: options.missingReceipt ? "started" : "completed",
     sourceItemId: options.missingReceipt ? null : "item-result-1", resultContent: options.missingReceipt ? null : {
       toolCallId: "call-1", output: { waitId: options.receiptWaitId ?? waitId, status: "waiting", taskIds: options.receiptIds ?? ids,
@@ -201,6 +202,18 @@ describe("consumed child wait resume", () => {
       .resolves.toMatchObject({ waitId: "wait-1", stepId: "step-1", attempt: child.attemptCount,
         outcomeStatus: "timed_out", continuationStepId: "step-2" })
     expect(sourceLifecycle.inspect).toHaveBeenCalledWith(fake.client, child, expect.objectContaining({ status: "timed_out" }), "step-1", expect.anything())
+  })
+
+  it("rejects a consumed wait without a persisted continuation", async () => {
+    const fake = fixture({ missingContinuation: true })
+    await expect(proveNormallyConsumedWaitStep(fake.client as never, child, "step-1"))
+      .rejects.toThrow("child_resume_wait_lineage")
+  })
+
+  it("rejects a consumed wait with an unsafe continuation ordinal", async () => {
+    const fake = fixture({ continuationOrdinal: Number.MAX_SAFE_INTEGER + 1 })
+    await expect(proveNormallyConsumedWaitStep(fake.client as never, child, "step-1"))
+      .rejects.toThrow("child_resume_wait_lineage")
   })
 
   it.each([

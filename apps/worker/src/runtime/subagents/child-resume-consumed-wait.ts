@@ -229,7 +229,10 @@ export async function proveNormallyConsumedWaitStep(client: QueryClient, lease: 
   }
   const resume = await loadChildConsumedWaitResume(client, lease, waitId)
   if (!resume || resume.waitId !== waitId || resume.stepId !== stepId || resume.attempt !== lease.attemptCount
-    || !resume.toolCallId.trim() || !resume.sourceItemId.trim() || resume.sourceItemId.startsWith("recovered-wait-result:")) {
+    || !resume.toolCallId.trim() || !resume.sourceItemId.trim() || resume.sourceItemId.startsWith("recovered-wait-result:")
+    || typeof resume.continuationStepId !== "string" || !resume.continuationStepId.trim()
+    || typeof resume.continuationOrdinal !== "number" || !Number.isSafeInteger(resume.continuationOrdinal)
+    || resume.continuationOrdinal <= resume.ordinal) {
     throw new Error("child_resume_wait_tool_call_conflict")
   }
   const outcomeStatus = waitObject(resume.output).status
