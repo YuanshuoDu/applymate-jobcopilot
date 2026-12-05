@@ -7,7 +7,7 @@ const CONTEXT_TOPIC = "agent.private.step-context-binding.v1"
 
 type Scope = Readonly<{ userId: string; sessionId: string; turnId: string; rootTaskId: string; stepId: string }>
 type Target = Readonly<{ turnId: string; rootTaskId: string; leaseVersion: number }>
-type Receipt = Scope & Readonly<{ agendaEventId: string; contextDigest: string; terminalLeaseVersion: number }>
+type Receipt = Scope & Readonly<{ agendaEventId: string; contextDigest: string; terminalOwnerId: string; terminalLeaseVersion: number }>
 type EventRow = Readonly<{ id: string; sessionId: string; turnId: string; taskId: string | null; itemId: string | null;
   type: string; actor: string; correlationId: string; causationId: string | null; idempotencyKey: string | null; payload: unknown }>
 type ContextRow = Readonly<{ id: string; topic: string; aggregateId: string; idempotencyKey: string; payload: unknown;
@@ -40,11 +40,13 @@ function parseReceipt(event: EventRow, scope: Scope, leaseVersion: number): Rece
     || event.correlationId !== scope.stepId || event.causationId !== `${prefix}turn-failed:${ERROR_CODE}`
     || event.idempotencyKey !== `${prefix}provider-result-unknown:${scope.stepId}`) return null
   return { ...scope, agendaEventId: payload.agendaEventId, contextDigest: payload.contextDigest,
+    terminalOwnerId: payload.terminalOwnerId,
     terminalLeaseVersion: payload.terminalLeaseVersion as number }
 }
 
 function matchesContext(row: ContextRow, receipt: Receipt): boolean {
   const payload = record(row.payload)
+  const contextLeaseVersion = Number(payload?.leaseVersion)
   // Recovery may terminalize an agenda created under an earlier Worker lease.
   return !!payload && exact(payload, ["schemaVersion", "userId", "sessionId", "turnId", "rootTaskId", "stepId", "agendaEventId", "digest", "ownerId", "leaseVersion"])
     && row.id === `agent-outbox-step-context:${receipt.agendaEventId}` && row.topic === CONTEXT_TOPIC
@@ -53,8 +55,9 @@ function matchesContext(row: ContextRow, receipt: Receipt): boolean {
     && payload.schemaVersion === "agent-harness.step-context-binding.v1" && payload.userId === receipt.userId
     && payload.sessionId === receipt.sessionId && payload.turnId === receipt.turnId && payload.rootTaskId === receipt.rootTaskId
     && payload.stepId === receipt.stepId && payload.agendaEventId === receipt.agendaEventId && payload.digest === receipt.contextDigest
-    && text(payload.ownerId) && Number.isSafeInteger(payload.leaseVersion) && Number(payload.leaseVersion) >= 1
-    && Number(payload.leaseVersion) <= receipt.terminalLeaseVersion
+    && text(payload.ownerId) && Number.isSafeInteger(payload.leaseVersion) && contextLeaseVersion >= 1
+    && contextLeaseVersion <= receipt.terminalLeaseVersion
+    && (contextLeaseVersion < receipt.terminalLeaseVersion || payload.ownerId === receipt.terminalOwnerId)
 }
 
 /** Projects only a unique terminal receipt with its original private context binding. */

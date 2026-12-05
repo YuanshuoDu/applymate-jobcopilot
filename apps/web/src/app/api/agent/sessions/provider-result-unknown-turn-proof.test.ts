@@ -68,6 +68,21 @@ describe("unknown provider result Session projection proof", () => {
       targets: [{ turnId: scope.turnId, rootTaskId: scope.rootTaskId, leaseVersion: 7 }] })).resolves.toEqual(new Set([scope.turnId]))
   })
 
+  it("requires matching owners when context and terminal share one lease", async () => {
+    const differentOwner = fixture({
+      events: [receiptEvent({ payload: { terminalOwnerId: "recovery-worker", terminalLeaseVersion: 7 } })],
+      contexts: [contextRow({ payload: { ownerId: "agenda-worker", leaseVersion: 7 } })],
+    })
+    const sameOwner = fixture({
+      events: [receiptEvent({ payload: { terminalOwnerId: "recovery-worker", terminalLeaseVersion: 7 } })],
+      contexts: [contextRow({ payload: { ownerId: "recovery-worker", leaseVersion: 7 } })],
+    })
+    const args = { userId: scope.userId, sessionId: scope.sessionId,
+      targets: [{ turnId: scope.turnId, rootTaskId: scope.rootTaskId, leaseVersion: 7 }] }
+    await expect(readProviderResultUnknownTurnIds(differentOwner.tx, args)).resolves.toEqual(new Set())
+    await expect(readProviderResultUnknownTurnIds(sameOwner.tx, args)).resolves.toEqual(new Set([scope.turnId]))
+  })
+
   it.each([
     ["duplicate Step", { steps: [step, { ...step, id: "duplicate-step" }] }],
     ["incomplete Step", { steps: [{ ...step, completedAt: null }] }],
