@@ -53,7 +53,7 @@ function exactInput(value) {
     const fields = Object.fromEntries(keys.map(key => [key, read(key)]))
     if (Object.values(fields).some(field => !field || !field.enumerable || !("value" in field))) return null
     const input = Object.fromEntries(keys.map(key => [key, fields[key].value]))
-    if (!ORDERS[input.order] || !input.identity || typeof input.identity !== "object"
+    if (!Object.hasOwn(ORDERS, input.order) || !input.identity || typeof input.identity !== "object"
       || !input.pool || typeof input.pool.connect !== "function" || !input.queue
       || !input.ordinaryWorker || typeof input.prepareInertTransport !== "function") return null
     return input

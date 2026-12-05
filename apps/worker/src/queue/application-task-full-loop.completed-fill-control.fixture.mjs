@@ -26,7 +26,7 @@ function parseArm(line, userId) {
   try {
     const command = exactRecord(JSON.parse(line.slice(CONTROL_PREFIX.length)), ["identity", "order"])
     const identity = exactRecord(command?.identity, IDENTITY_KEYS.split(","))
-    if (!identity || !PHASES[command?.order] || identity.userId !== userId
+    if (!identity || !Object.hasOwn(PHASES, command?.order) || identity.userId !== userId
       || !userId?.startsWith("full-loop-user-") || !/^[a-f0-9]{64}$/.test(identity.constraintHash)) return null
     if (Object.values(identity).some(value => typeof value !== "string" || !value || value.length > 256
       || value !== value.trim() || /[\u0000-\u001f\u007f]/.test(value))) return null
@@ -147,7 +147,7 @@ export async function createCompletedFillControl(input) {
   }
   let closed = false, poisoned = false, published = false, busy = false, controller
   let expectedPhase, armed = false, released = false, armPromise, settlementPromise
-  let currentPoll = Promise.resolve(), commandTail = Promise.resolve(), unavailableReported = false
+  let currentPoll = Promise.resolve(), commandTail = Promise.resolve(), unavailableReported = false, closePromise
   const report = value => { try { args.say(value) } catch { /* fixed diagnostics only */ } }
   const fail = () => {
     if (poisoned || closed) return false
@@ -212,6 +212,7 @@ export async function createCompletedFillControl(input) {
   }
 
   function accept(line) {
+    if (closed) return Promise.resolve(false)
     commandTail = commandTail.then(async () => {
       if (closed || poisoned || typeof line !== "string" || line.length > 4_096) return fail()
       if (line.trim() === "") return true
@@ -222,16 +223,20 @@ export async function createCompletedFillControl(input) {
     return commandTail
   }
 
-  async function close() {
-    if (closed) return
+  function close() {
+    if (closePromise) return closePromise
     closed = true
     clearInterval(timer)
-    await currentPoll.catch(() => undefined)
-    const result = controller ? await controller.shutdown().catch(() => "unavailable") : "closed"
-    await Promise.allSettled([commandTail, armPromise, settlementPromise].filter(Boolean))
-    let queueClosed = false
-    try { await queue.close(); queueClosed = true } catch { /* keep shutdown unavailable */ }
-    if (result !== "closed" || !queueClosed) throw new Error("completed_fill_control_shutdown_unavailable")
+    closePromise = (async () => {
+      await currentPoll.catch(() => undefined)
+      await commandTail.catch(() => undefined)
+      const result = controller ? await controller.shutdown().catch(() => "unavailable") : "closed"
+      await Promise.allSettled([armPromise, settlementPromise].filter(Boolean))
+      let queueClosed = false
+      try { await queue.close(); queueClosed = true } catch { /* keep shutdown unavailable */ }
+      if (result !== "closed" || !queueClosed) throw new Error("completed_fill_control_shutdown_unavailable")
+    })()
+    return closePromise
   }
 
   return Object.freeze({ accept, close })

@@ -190,6 +190,13 @@ describe("completed Fill isolated controller", () => {
     expect(mocks.bind).not.toHaveBeenCalled()
     expect(mocks.createWorker).not.toHaveBeenCalled()
   })
+
+  it.each(["constructor", "toString"])("rejects inherited controller order %s", async order => {
+    const f = setup("stop-first")
+    await expect(createCompletedFillController({ ...f.input, order })).rejects.toThrow("completed_fill_controller_unavailable")
+    expect(mocks.bind).not.toHaveBeenCalled()
+    expect(mocks.createWorker).not.toHaveBeenCalled()
+  })
 })
 
 describe("completed Fill guarded component composition", () => {

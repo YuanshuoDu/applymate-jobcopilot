@@ -91,6 +91,32 @@ describe("completed Fill isolated process control", () => {
     await control.close()
   })
 
+  it.each(["constructor", "toString"])("rejects inherited phase name %s", async order => {
+    const f = setup(), control = await createCompletedFillControl({ pool: { connect: vi.fn() }, ordinaryWorker: f.ordinaryWorker, say: f.say })
+    await control.accept(`arm-completed-fill-stop ${JSON.stringify({ identity: identity(), order })}`)
+    expect(f.output).toContain("COMPLETED_FILL_CONTROL_UNAVAILABLE")
+    expect(mocks.createController).not.toHaveBeenCalled()
+    await control.close()
+  })
+
+  it("joins arm construction before closing a controller created after shutdown starts", async () => {
+    const f = setup()
+    let finishCreate!: (value: typeof f.controller) => void
+    mocks.createController.mockReturnValue(new Promise(resolve => { finishCreate = resolve }))
+    const control = await createCompletedFillControl({ pool: { connect: vi.fn() }, ordinaryWorker: f.ordinaryWorker, say: f.say })
+    const arm = control.accept(`arm-completed-fill-stop ${JSON.stringify({ identity: identity(), order: "stop-first" })}`)
+    await vi.waitFor(() => expect(mocks.createController).toHaveBeenCalledOnce())
+    let closeFinished = false
+    const closing = control.close().then(() => { closeFinished = true })
+    await Promise.resolve()
+    expect(closeFinished).toBe(false)
+    finishCreate(f.controller)
+    await expect(arm).resolves.toBe(false)
+    await expect(closing).resolves.toBeUndefined()
+    expect(f.controller.shutdown).toHaveBeenCalledOnce()
+    expect(f.queue.close).toHaveBeenCalledOnce()
+  })
+
   it("rejects release before the phase and a duplicate arm", async () => {
     const early = setup(), earlyControl = await createCompletedFillControl({ pool: { connect: vi.fn() }, ordinaryWorker: early.ordinaryWorker, say: early.say })
     await earlyControl.accept("release-completed-fill-stop armed_before_grant")

@@ -19,7 +19,7 @@ function exactAck(value, token) {
 /** Test-only one-shot barrier for a real held request; it never creates an ACK or request. */
 export function createCompletedFillStopBarriers(order) {
   const phase = PHASES[order]
-  if (!phase) throw new Error("completed_fill_barrier_order_invalid")
+  if (!Object.hasOwn(PHASES, order) || !phase) throw new Error("completed_fill_barrier_order_invalid")
   const observed = deferred(), released = deferred(), closed = deferred()
   let seen = false, releasedOnce = false, closedOnce = false, continueOnce = false, decoratedOnce = false
   let activeClose

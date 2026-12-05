@@ -102,6 +102,8 @@ describe("completed Fill guarded Stop order barriers", () => {
 
   it("rejects malformed, duplicate and wrong-order controls", async () => {
     expect(() => createCompletedFillStopBarriers("other")).toThrow("completed_fill_barrier_order_invalid")
+    expect(() => createCompletedFillStopBarriers("constructor")).toThrow("completed_fill_barrier_order_invalid")
+    expect(() => createCompletedFillStopBarriers("toString")).toThrow("completed_fill_barrier_order_invalid")
     const barrier = createCompletedFillStopBarriers("grant-first")
     expect(() => barrier.decorateTransport({ ...transport().handle, extra: true })).toThrow("completed_fill_barrier_transport_invalid")
     expect(barrier.release("ack_before_release")).toBe(false)
