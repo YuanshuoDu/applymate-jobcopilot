@@ -1,9 +1,11 @@
 import { createHash } from "node:crypto"
+import { TASK_GRAPH_LIMITS } from "../planning/task-graph.js"
 import type { TaskGraphVerificationReasonCode } from "../planning/task-graph-verification.js"
 import { TASK_GRAPH_VERIFIER_VERSION, taskGraphResultDigest } from "../subagents/task-graph-pg-verification.js"
 import type { GraphTaskRow, LoadedGraph } from "../subagents/task-graph-pg-state.js"
 import { parseTaskGraphRepairReceipt, parseTaskGraphVerificationReport } from "../subagents/task-graph-command-port.js"
 import type { StoredTaskGraphNode } from "../subagents/task-graph-snapshot.js"
+import { isOrdinaryBudgetScoutNode, isSharedOutputBudgetDeniedScoutResult, SCOUT_SHARED_OUTPUT_BUDGET_DENIAL } from "../subagents/scout-shared-output-budget-denial.js"
 import { validateRoleResult } from "../subagents/role-results.js"
 import { TASK_GRAPH_DENIAL_CHECKPOINT } from "./turn-execution-types.js"
 
@@ -56,6 +58,24 @@ export type TaskGraphDenialCheckpoint = Readonly<{
   verificationDigest: string
 }>
 
+export type TaskGraphScoutPartialProgress = Readonly<{
+  verifiedScoutCount: number
+  budgetStoppedScoutCount: number
+}>
+
+// Only server-owned checkpoint objects carry progress across readers.
+const scoutProgressByCheckpoint = new WeakMap<object, TaskGraphScoutPartialProgress>()
+
+export function taskGraphScoutPartialProgress(checkpoint: TaskGraphDenialCheckpoint | null): TaskGraphScoutPartialProgress | undefined {
+  return checkpoint ? scoutProgressByCheckpoint.get(checkpoint) : undefined
+}
+
+function bindScoutProgress(checkpoint: TaskGraphDenialCheckpoint, progress?: TaskGraphScoutPartialProgress): TaskGraphDenialCheckpoint {
+  if (!progress) return checkpoint
+  scoutProgressByCheckpoint.set(checkpoint, Object.freeze(progress))
+  return Object.freeze(checkpoint)
+}
+
 type Row = Record<string, unknown>
 function row(value: unknown): Row {
   let parsed = value
@@ -75,8 +95,8 @@ export function parseTaskGraphDenialCheckpoint(value: unknown, expectedTaskId?: 
     || expectedTaskId !== undefined && checkpoint.taskId !== expectedTaskId
     || !Number.isSafeInteger(checkpoint.graphRevision) || Number(checkpoint.graphRevision) < 1
     || typeof checkpoint.verificationDigest !== "string" || !/^[a-f0-9]{64}$/.test(checkpoint.verificationDigest)) return null
-  return { schemaVersion: TASK_GRAPH_DENIAL_CHECKPOINT_SCHEMA, taskId: checkpoint.taskId,
-    graphRevision: Number(checkpoint.graphRevision), verificationDigest: checkpoint.verificationDigest }
+  return bindScoutProgress({ schemaVersion: TASK_GRAPH_DENIAL_CHECKPOINT_SCHEMA, taskId: checkpoint.taskId,
+    graphRevision: Number(checkpoint.graphRevision), verificationDigest: checkpoint.verificationDigest }, scoutProgressByCheckpoint.get(checkpoint))
 }
 
 export function taskGraphDenialCheckpointFromDecision(value: unknown, expectedTaskId: string): TaskGraphDenialCheckpoint | null {
@@ -119,17 +139,39 @@ function gateTaskStateMatches(task: GraphTaskRow, report: GateReport): boolean {
   return task.status === "failed" && task.failureReason === failureReason
 }
 
-/** Hashes only the current parsed graph/check/report/repair state; goal and candidate prose never enter the digest. */
-export function taskGraphTerminalVerificationDigest(loaded: LoadedGraph, rootTaskId: string): string | null {
+function isOrdinaryScoutTask(node: StoredTaskGraphNode, task: GraphTaskRow): boolean {
+  return task.role === "scout" && task.taskType === "job_discovery" && isOrdinaryBudgetScoutNode(node)
+    && !task.contextIsCanonicalNestedScoutProfile && !task.hasPrivateSelectionContext
+}
+
+function budgetDeniedScoutAttempt(node: StoredTaskGraphNode, task: GraphTaskRow, report: GateReport): number | null {
+  const attempt = task.attemptCount
+  if (task.failureReason !== SCOUT_SHARED_OUTPUT_BUDGET_DENIAL || task.status !== "failed" || !isOrdinaryScoutTask(node, task)
+    || typeof attempt !== "number" || !Number.isSafeInteger(attempt) || attempt < 1
+    || report.status !== "unverified" || report.reasonCode !== "result_invalid"
+    || report.digest !== null || report.resultDigest !== null) return null
+  return isSharedOutputBudgetDeniedScoutResult(task.result, attempt, true) ? attempt : null
+}
+
+type TerminalAssessment = Readonly<{
+  verificationDigest: string
+  partialProgress?: TaskGraphScoutPartialProgress
+}>
+
+function assessTaskGraphTerminalState(loaded: LoadedGraph, rootTaskId: string): TerminalAssessment | null {
   try {
     const revision = loaded.item?.revision
     if (loaded.rootTaskId !== rootTaskId || !loaded.snapshot || !Number.isSafeInteger(revision) || Number(revision) < 1
       || loaded.snapshot.nodes.length === 0 || loaded.snapshot.nodes.some(node => node.verificationDisposition !== "typed" || !node.verification)) return null
+    let verifiedScoutCount = 0
+    let budgetStoppedScoutCount = 0
     const normalized = loaded.snapshot.nodes.map(node => {
       const task = loaded.tasks.get(node.taskId), role = node.verification!.role
       if (!task || task.id !== node.taskId || task.role !== role || !safeText(task.status, 32) || !(task.failureReason === null || safeText(task.failureReason, 256))) throw new Error("task_graph_denial_state_invalid")
       const report = gateReport(node, task.result, task.role)
-      if (!report || !gateTaskStateMatches(task, report)) throw new Error("task_graph_denial_report_invalid")
+      if (!report) throw new Error("task_graph_denial_report_invalid")
+      const budgetAttempt = budgetDeniedScoutAttempt(node, task, report)
+      if (budgetAttempt === null && !gateTaskStateMatches(task, report)) throw new Error("task_graph_denial_report_invalid")
       const result = row(task.result), hasReceipt = Object.hasOwn(result, "taskGraphRepairReceipt")
       let receipt: Readonly<{ present: false } | { present: true; criterionIds: readonly string[]; evidenceDigest: string }> = { present: false }
       if (node.repairOf) {
@@ -142,7 +184,11 @@ export function taskGraphTerminalVerificationDigest(loaded: LoadedGraph, rootTas
           receipt = { present: true, criterionIds: criteria, evidenceDigest: report.digest }
         } else if (hasReceipt) throw new Error("task_graph_denial_receipt_invalid")
       } else if (hasReceipt) throw new Error("task_graph_denial_receipt_invalid")
-      const failureClass = task.failureReason === null ? "none"
+      if (budgetAttempt !== null) budgetStoppedScoutCount += 1
+      else if (report.status === "passed" && isOrdinaryScoutTask(node, task)) verifiedScoutCount += 1
+
+      const failureClass = budgetAttempt !== null ? SCOUT_SHARED_OUTPUT_BUDGET_DENIAL
+        : task.failureReason === null ? "none"
         : task.failureReason === `task_graph_verification_${report.status}` ? "verification_status"
           : task.failureReason === "task_graph_repair_target_unresolved" ? "repair_target_unresolved" : "other"
       return {
@@ -158,14 +204,25 @@ export function taskGraphTerminalVerificationDigest(loaded: LoadedGraph, rootTas
         receipt,
       }
     })
-    return createHash("sha256").update(JSON.stringify({ graphRevision: revision, nodes: normalized }), "utf8").digest("hex")
+    const verificationDigest = createHash("sha256").update(JSON.stringify({ graphRevision: revision, nodes: normalized }), "utf8").digest("hex")
+
+    // A reconciled goal or location loads source provenance. Early denial cannot establish result applicability there.
+    if (loaded.sourceInputCheckpointByNodeKey !== undefined || normalized.length > TASK_GRAPH_LIMITS.maxPersistedNodes
+      || verifiedScoutCount === 0 || budgetStoppedScoutCount === 0) return { verificationDigest }
+
+    return { verificationDigest, partialProgress: { verifiedScoutCount, budgetStoppedScoutCount } }
   } catch { return null }
 }
 
+/** Hashes only the current parsed graph/check/report/repair state; goal and candidate prose never enter the digest. */
+export function taskGraphTerminalVerificationDigest(loaded: LoadedGraph, rootTaskId: string): string | null {
+  return assessTaskGraphTerminalState(loaded, rootTaskId)?.verificationDigest ?? null
+}
+
 export function buildTaskGraphDenialCheckpoint(loaded: LoadedGraph, rootTaskId: string): TaskGraphDenialCheckpoint | null {
-  const verificationDigest = taskGraphTerminalVerificationDigest(loaded, rootTaskId)
+  const assessment = assessTaskGraphTerminalState(loaded, rootTaskId)
   const graphRevision = loaded.item?.revision
-  return verificationDigest && Number.isSafeInteger(graphRevision) && Number(graphRevision) >= 1
-    ? { schemaVersion: TASK_GRAPH_DENIAL_CHECKPOINT_SCHEMA, taskId: rootTaskId, graphRevision: Number(graphRevision), verificationDigest }
-    : null
+  if (!assessment || !Number.isSafeInteger(graphRevision) || Number(graphRevision) < 1) return null
+  return bindScoutProgress({ schemaVersion: TASK_GRAPH_DENIAL_CHECKPOINT_SCHEMA, taskId: rootTaskId,
+    graphRevision: Number(graphRevision), verificationDigest: assessment.verificationDigest }, assessment.partialProgress)
 }
