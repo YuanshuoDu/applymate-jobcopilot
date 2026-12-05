@@ -2612,6 +2612,44 @@ const SCOUT_HISTORY_ROOT_MODEL_FAILURE_CATEGORIES = new Set([
   "analyst_wait_tool_missing", "analyst_wait_receipt_invalid", "archived_analyst_wait_missing",
   "analyst_verification_invalid", "final_graph_incomplete",
 ])
+const SCOUT_RESTORED_GRAPH_NODE_STATUSES = new Set([
+  "queued", "running", "retrying", "waiting", "waiting_for_user", "completed", "failed", "interrupted", "cancelled", "closed",
+])
+const SCOUT_RESTORED_WAIT_SOURCES = new Set(["durable_wait_outcome", "original_wait_receipt"])
+const SCOUT_RESTORED_WAIT_STATUSES = new Set(["waiting", "ready", "timed_out", "failed", "missing", "other"])
+
+function restoredScoutGraphShapeDiagnostics(workerOutput: readonly string[]): RecordValue | null {
+  const prefix = "P3_DISCOVERY_RESTORED_GRAPH_SHAPE "
+  const matches = workerOutput.filter(line => line.startsWith(prefix))
+  if (matches.length !== 1) return null
+  try {
+    const raw = record(JSON.parse(matches[0]!.slice(prefix.length)) as unknown)
+    if (!raw) return null
+    const boundedCount = (value: unknown) => Number.isSafeInteger(value) && Number(value) >= 0 ? Math.min(Number(value), 16) : null
+    if (!Array.isArray(raw.waitEvidence) || raw.waitEvidence.length > 4) return null
+    const waitEvidence = raw.waitEvidence.map(value => {
+      const wait = record(value)
+      const source = diagnosticEnum(wait?.source, SCOUT_RESTORED_WAIT_SOURCES)
+      const status = diagnosticEnum(wait?.status, SCOUT_RESTORED_WAIT_STATUSES)
+      if (!wait || !source || !status) return null
+      return {
+        source, status, targetCount: boundedCount(wait.targetCount), matchedCount: boundedCount(wait.matchedCount),
+        taskCount: boundedCount(wait.taskCount), completedTaskCount: boundedCount(wait.completedTaskCount),
+      }
+    })
+    if (waitEvidence.some(value => value === null)) return null
+    return {
+      graphPresent: typeof raw.graphPresent === "boolean" ? raw.graphPresent : null,
+      graphKindMatches: typeof raw.graphKindMatches === "boolean" ? raw.graphKindMatches : null,
+      graphRevision: boundedCount(raw.graphRevision),
+      nodeCount: boundedCount(raw.nodeCount),
+      scoutNodeCount: boundedCount(raw.scoutNodeCount),
+      scoutStatus: diagnosticEnum(raw.scoutStatus, SCOUT_RESTORED_GRAPH_NODE_STATUSES),
+      scoutTaskIdPresent: typeof raw.scoutTaskIdPresent === "boolean" ? raw.scoutTaskIdPresent : null,
+      waitEvidence,
+    }
+  } catch { return null }
+}
 
 function compactScoutHistoryRootFailureDiagnostics(
   progress: string,
@@ -2647,6 +2685,7 @@ function compactScoutHistoryRootFailureDiagnostics(
       workerOutput, "P3_DISCOVERY_PARENT_MODEL_FAILURE ", SCOUT_HISTORY_ROOT_MODEL_FAILURE_CATEGORIES,
     ),
     parentModelGuard: processRestartGuardMarker(workerOutput),
+    restoredScoutGraph: restoredScoutGraphShapeDiagnostics(workerOutput),
     rootStepFailure: failedStep ? {
       ordinal: diagnosticBoundedCount(failedStep.ordinal),
       status: diagnosticEnum(failedStep.status, STEP_DIAGNOSTIC_STATUSES),
@@ -8414,12 +8453,21 @@ describe("compact TaskGraph wait failure diagnostics", () => {
       "P3_DISCOVERY_SCOUT_HISTORY_RESUMED " + privateText,
       "P3_DISCOVERY_PARENT_MODEL_FAILURE task_graph_failure",
       "P3_PARENT_MODEL_FAILURE_GUARD scout_not_completed",
+      "P3_DISCOVERY_RESTORED_GRAPH_SHAPE {\"graphPresent\":true,\"graphKindMatches\":true,\"graphRevision\":3,\"nodeCount\":1,\"scoutNodeCount\":1,\"scoutStatus\":\"running\",\"scoutTaskIdPresent\":true,\"waitEvidence\":[{\"source\":\"original_wait_receipt\",\"status\":\"waiting\",\"targetCount\":1,\"matchedCount\":0,\"taskCount\":0,\"completedTaskCount\":0},{\"source\":\"durable_wait_outcome\",\"status\":\"ready\",\"targetCount\":1,\"matchedCount\":1,\"taskCount\":1,\"completedTaskCount\":1}]}",
     ])) as RecordValue
 
     expect(witness).toMatchObject({
       workerStage: "parent_model_failed",
       parentModelFailure: "task_graph_failure",
       parentModelGuard: "scout_not_completed",
+      restoredScoutGraph: {
+        graphPresent: true, graphKindMatches: true, graphRevision: 3, nodeCount: 1,
+        scoutNodeCount: 1, scoutStatus: "running", scoutTaskIdPresent: true,
+        waitEvidence: [
+          { source: "original_wait_receipt", status: "waiting", targetCount: 1, matchedCount: 0, taskCount: 0, completedTaskCount: 0 },
+          { source: "durable_wait_outcome", status: "ready", targetCount: 1, matchedCount: 1, taskCount: 1, completedTaskCount: 1 },
+        ],
+      },
       rootStepFailure: { ordinal: 14, status: "failed", errorCode: "turn_execution_failed" },
       rootToolFailureOrPhase: {
         kind: "failed_tool", callId: DISCOVERY_RESTART_ANALYST_PLAN_CALL_ID,
@@ -8429,6 +8477,16 @@ describe("compact TaskGraph wait failure diagnostics", () => {
     expect(JSON.stringify(witness)).not.toContain(privateText)
     expect(JSON.stringify(witness)).not.toContain("P3_DISCOVERY")
     expect(JSON.stringify(witness).length).toBeLessThanOrEqual(900)
+
+    const invalidShape = restoredScoutGraphShapeDiagnostics([
+      "P3_DISCOVERY_RESTORED_GRAPH_SHAPE {\"graphPresent\":true,\"graphKindMatches\":true,\"graphRevision\":3,\"nodeCount\":999,\"scoutNodeCount\":1,\"scoutStatus\":\"private-status\",\"scoutTaskIdPresent\":true}",
+      "P3_DISCOVERY_RESTORED_GRAPH_SHAPE duplicate",
+    ])
+    expect(invalidShape).toBeNull()
+    const invalidWaitEvidence = restoredScoutGraphShapeDiagnostics([
+      "P3_DISCOVERY_RESTORED_GRAPH_SHAPE {\"graphPresent\":true,\"graphKindMatches\":true,\"graphRevision\":3,\"nodeCount\":1,\"scoutNodeCount\":1,\"scoutStatus\":\"running\",\"scoutTaskIdPresent\":true,\"waitEvidence\":[{\"source\":\"private-source\",\"status\":\"ready\",\"targetCount\":1,\"matchedCount\":1,\"taskCount\":1,\"completedTaskCount\":1}]} ",
+    ])
+    expect(invalidWaitEvidence).toBeNull()
 
     const unknownGuard = JSON.parse(compactScoutHistoryRootFailureDiagnostics("{}", [
       "P3_PARENT_MODEL_FAILURE_GUARD private-unrecognized-detail",

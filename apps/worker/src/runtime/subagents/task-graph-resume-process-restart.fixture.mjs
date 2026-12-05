@@ -54,6 +54,7 @@ const TURN_WORKER_ERROR_DIAGNOSTIC_CODES = new Set(["ECONNRESET", "ECONNREFUSED"
 const TURN_STATUS_ALLOWLIST = new Set(["queued", "in_progress", "waiting_for_dependency", "waiting_for_approval", "waiting_for_user", "completed", "interrupted", "failed", "cancelled"])
 const STEP_STATUS_ALLOWLIST = new Set(["completed", "failed", "interrupted", "waiting_for_tool", "waiting_for_approval", "waiting_for_user"])
 const ROOT_TASK_STATUS_ALLOWLIST = new Set(["queued", "running", "retrying", "waiting", "waiting_for_user", "completed", "failed", "interrupted", "cancelled", "closed"])
+const TASK_GRAPH_NODE_STATUS_ALLOWLIST = new Set(["queued", "running", "retrying", "waiting", "waiting_for_user", "completed", "failed", "interrupted", "cancelled", "closed"])
 const ITEM_LIFECYCLE_STATUS_ALLOWLIST = new Set(["started", "completed", "failed", "cancelled"])
 const TOOL_CALL_STATUS_ALLOWLIST = new Set(["started", "completed", "failed", "interrupted"])
 const WAIT_OUTPUT_STATUS_ALLOWLIST = new Set(["waiting", "ready", "timed_out"])
@@ -1002,6 +1003,26 @@ function waitOutcomeFromRequest(request, predicate) {
   const outcome = waitOutcomesFromRequest(request).find(predicate ?? (() => true))
   if (!outcome) throw new Error("p3_durable_wait_result_missing"); return outcome
 }
+function restoredWaitEvidenceFromRequest(request) {
+  return request.messages.flatMap(message => message.content).flatMap(part => {
+    if (part.type !== "tool_result" || typeof part.content !== "string") return []
+    let value
+    try { value = record(JSON.parse(part.content)) } catch { return [] }
+    const output = record(value?.output) ?? value
+    if (!output || typeof output.waitId !== "string") return []
+    const durable = typeof part.toolUseId === "string" && part.toolUseId.startsWith("wait:")
+    const targets = Array.isArray(output.targetTaskIds) ? output.targetTaskIds : output.taskIds
+    const tasks = Array.isArray(output.tasks) ? output.tasks.map(record).filter(Boolean) : []
+    return [{
+      source: durable ? "durable_wait_outcome" : "original_wait_receipt",
+      status: diagnosticEnum(output.status, WAIT_OUTPUT_STATUS_ALLOWLIST),
+      targetCount: Array.isArray(targets) ? Math.min(targets.length, 16) : null,
+      matchedCount: Array.isArray(output.matchedTaskIds) ? Math.min(output.matchedTaskIds.length, 16) : null,
+      taskCount: Array.isArray(output.tasks) ? Math.min(output.tasks.length, 16) : null,
+      completedTaskCount: tasks.filter(task => task?.status === "completed").length,
+    }]
+  }).slice(0, 4)
+}
 function assertPassedVerificationReport(value, criterionId) {
   const report = record(value), criteria = Array.isArray(report?.criteria) ? report.criteria.map(record) : []
   const criterion = criteria.find(item => item?.criterionId === criterionId)
@@ -1691,6 +1712,14 @@ async function startDiscoveryRuntime(workerOwnerId, resume) {
           const scout = nodes.find(item => item?.key === "scout")
           const analyst = nodes.find(item => item?.key === "analyst")
           if (!scout || scout.status !== "completed" || typeof scout.taskId !== "string") {
+            say("P3_DISCOVERY_RESTORED_GRAPH_SHAPE " + JSON.stringify({
+              graphPresent: Boolean(graph), graphKindMatches: graph?.kind === "task_graph_current",
+              graphRevision: Number.isSafeInteger(graph?.revision) && graph.revision >= 0 ? graph.revision : null,
+              nodeCount: Math.min(nodes.length, 16), scoutNodeCount: nodes.filter(item => item?.key === "scout").length,
+              scoutStatus: diagnosticEnum(scout?.status, TASK_GRAPH_NODE_STATUS_ALLOWLIST),
+              scoutTaskIdPresent: typeof scout?.taskId === "string",
+              waitEvidence: restoredWaitEvidenceFromRequest(request),
+            }))
             throw new Error("p3_discovery_restored_scout_not_completed")
           }
           if (!analyst) {
