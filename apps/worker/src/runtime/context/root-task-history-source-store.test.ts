@@ -1,6 +1,6 @@
 import type pg from "pg"
 import { describe, expect, it, vi } from "vitest"
-import { readExactRootTaskHistorySource, readRootTaskHistoryCandidates, readRootTaskHistoryFootprintCandidates } from "./root-task-history-source-store.js"
+import { readExactRootTaskHistorySource, readExactRootTaskHistorySourceWithInput, readRootTaskHistoryCandidates, readRootTaskHistoryFootprintCandidates } from "./root-task-history-source-store.js"
 import { rootTaskHistoryIndexKeys, rootTaskHistoryObjectiveDigest, type RootTaskHistoryFence, type RootTaskHistoryFenceInput } from "./root-task-history-fence.js"
 import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION } from "./objective-history-projection.js"
 
@@ -620,6 +620,19 @@ describe("private exact eligible source hydration", () => {
     expect(sql).toContain('COUNT(*) OVER () AS "startEventCount"')
     expect(sql).toContain('COUNT(*) OVER () AS "stepCompletedEventCount"')
     expect(sql.indexOf('COUNT(*) OVER () AS "terminalEventCount"')).toBeLessThan(sql.indexOf('terminal."id" = roots."windowTerminalEventId"'))
+  })
+  it("keeps exact Turn input with its validated row only for the private verifier", async () => {
+    const sourceInput = { goal: "Find roles", successCriteria: ["Use saved filters"], privateMarker: "fixture-only" }
+    const db = exactClient([row({ input: sourceInput })])
+    const exact = await readExactRootTaskHistorySourceWithInput(db.client, input, fence, tuple)
+    expect(exact?.sourceInput).toBe(sourceInput)
+    expect(exact?.candidate).toMatchObject({ turnId: tuple.turnId, rootTaskId: tuple.rootTaskId })
+    expect(exact?.candidate).not.toHaveProperty("input")
+    expect(exact?.candidate).not.toHaveProperty("sourceInput")
+    expect(db.query).toHaveBeenCalledTimes(1)
+    expect((db.query.mock.calls[0] as unknown as [string])[0]).toContain('turn."input"')
+    const mismatch = exactClient([row({ input: sourceInput, terminalWitnessEventId: "foreign" })])
+    await expect(readExactRootTaskHistorySourceWithInput(mismatch.client, input, fence, tuple)).resolves.toBeUndefined()
   })
   it.each([
     ["foreign owner", { ...tuple, userId: "foreign" }, row()],

@@ -105,13 +105,19 @@ async function readCandidateWindowPage(client: Client, input: RootTaskHistoryFen
 /** Private hydration only after the wrapper proves this tuple on the same chronology transaction. */
 export async function readExactRootTaskHistorySource(client: Client, input: RootTaskHistoryFenceInput, fence: RootTaskHistoryFence,
   tuple: RootTaskHistoryEligibleCandidate): Promise<RootTaskHistoryCandidate | undefined> {
+  return (await readExactRootTaskHistorySourceWithInput(client, input, fence, tuple))?.candidate
+}
+/** Input is stage-local evidence from the same exact, verified source row; never add it to the candidate. */
+export async function readExactRootTaskHistorySourceWithInput(client: Client, input: RootTaskHistoryFenceInput, fence: RootTaskHistoryFence,
+  tuple: RootTaskHistoryEligibleCandidate): Promise<{ candidate: RootTaskHistoryCandidate; sourceInput: unknown } | undefined> {
   if (input.crossSessionRootTaskHistoryEnabled !== true || tuple.userId !== input.lease.userId || tuple.sessionId === input.lease.sessionId || !fence.currentStartWitness || !fence.currentOrigin) return undefined
   const page = await readCandidateWindowPage(client, input, fence, false, undefined, 1, false, tuple)
   if (page.rawRowCount !== 1 || page.rows.length !== 1) return undefined
   const value = validateRootTaskHistoryCandidate(page.rows[0]!, input, fence, false)
   if (!value || value.sessionId !== tuple.sessionId || value.turnId !== tuple.turnId || value.rootTaskId !== tuple.rootTaskId || value.terminalEventId !== tuple.terminalEventId || value.terminalWitnessEventId !== tuple.witnessEventId || value.terminalXid8 !== tuple.xid8) return undefined
   const witness = await readRootTaskHistoryChronologyWitness(client, { boundaryEventId: tuple.terminalEventId, boundary: "root_terminal", userId: tuple.userId, sessionId: tuple.sessionId, turnId: tuple.turnId, rootTaskId: tuple.rootTaskId })
-  return witness?.eventId === tuple.witnessEventId && witness.xid8 === tuple.xid8 ? value : undefined
+  return witness?.eventId === tuple.witnessEventId && witness.xid8 === tuple.xid8
+    ? { candidate: value, sourceInput: page.rows[0]!.input } : undefined
 }
 async function readCandidateWindow(client: Client, input: RootTaskHistoryFenceInput,
   fence: RootTaskHistoryFence, footprint = false): Promise<RootTaskHistoryCandidate[]> {

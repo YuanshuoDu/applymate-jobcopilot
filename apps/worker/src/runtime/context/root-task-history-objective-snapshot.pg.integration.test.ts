@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import { readFileSync } from "node:fs"
 import { createRequire } from "node:module"
 import { spawn, type ChildProcess } from "node:child_process"
@@ -23,8 +23,10 @@ import {
 } from "./root-task-history-chronology-witness.js"
 import { createPgDirectRootTaskHistoryStore, type DirectRootTaskHistoryLoadInput } from "./root-task-history-direct-store.js"
 import { readRootTaskHistoryFence } from "./root-task-history-fence.js"
+import { revalidateRootTaskHistoryCertifiedReplay } from "./root-task-history-certified-replay.js"
 import { withRootTaskHistoryObjectiveSnapshot, ROOT_TASK_HISTORY_OBJECTIVE_SNAPSHOT_EVENT_TYPE,
   ROOT_TASK_HISTORY_SEARCH_FOOTPRINT_SNAPSHOT_EVENT_TYPE } from "./root-task-history-objective-snapshot.js"
+import { rootTaskHistoryObjectiveCountsKey } from "./root-task-history-objective-snapshot-counts.js"
 import { readRootTaskHistorySteerEvidence } from "./root-task-history-steer-evidence.js"
 import { withRootTaskHistorySessionAuthorization } from "./root-task-history-session-memory.js"
 import { createPgInputClaimStore } from "./input-claim-store.js"
@@ -39,7 +41,9 @@ import { matchesAgentOutboxIdentity } from "../outbox-identity.js"
 import { toRepositoryJson } from "../turns/turn-engine-output.js"
 import { readRootTaskHistoryEligibleCoverageCertificateStrict } from "./root-task-history-eligible-coverage-certificate.js"
 import { readRootTaskHistoryExplicitConsentGeneration } from "./root-task-history-explicit-consent-generation.js"
-import { EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION, type RootTaskHistoryCoverageSemanticsVersion } from "./root-task-history-origin.js"
+import { EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION, EXPLICIT_OBJECTIVE_HISTORY_ORIGIN,
+  type RootTaskHistoryCoverageSemanticsVersion } from "./root-task-history-origin.js"
+import type { ValidatedRootTaskHistoryOutcome } from "./root-task-history.js"
 import {
   ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_INTENT_TOPIC,
   readRootTaskHistoryEligibleOwnerBuildIntent,
@@ -58,6 +62,7 @@ import { parseTaskGraphResultPage, parseTaskGraphResultPageRequest } from "../su
 import { buildGroundedTaskGraphFinalResponse } from "../subagents/task-graph-final-response.js"
 import { buildTaskGraphFinalSummaryBinding } from "../subagents/task-graph-final-summary-binding.js"
 import { buildTaskGraphFinalSourceManifest } from "../subagents/task-graph-final-source-manifest.js"
+import { validateRoleResult } from "../subagents/role-results.js"
 
 const DATABASE_NAME = "applymate_agent_brain_ci"
 const REDIS_PATH = "/15"
@@ -512,7 +517,8 @@ async function readSnapshotEnvelope(pool: Pool, sessionId: string) {
   const result = await pool.query(`SELECT event."id",event."sequence",event."idempotencyKey",event."payload",
       outbox."id" AS "outboxId",outbox."topic",outbox."aggregateId",outbox."idempotencyKey" AS "outboxKey",outbox."payload" AS "outboxPayload"
     FROM "agent_events" event JOIN "agent_outbox" outbox ON outbox."id"='agent-outbox-'||event."id"
-    WHERE event."sessionId"=$1 AND event."type"=$2 ORDER BY event."sequence"`,
+    WHERE event."sessionId"=$1 AND event."type"=$2
+      AND substring(event."idempotencyKey" from '^root-task-history-objective-snapshot:(.*):[0-9a-f]{64}:v2$')=$1 ORDER BY event."sequence"`,
   [sessionId, ROOT_TASK_HISTORY_OBJECTIVE_SNAPSHOT_EVENT_TYPE])
   return result.rows
 }
@@ -1201,9 +1207,14 @@ type BuildWitnessQueue = Queue<RootTaskHistoryEligibleOwnerBuildJobData>
 type BuildWitnessAnchor = { userId: string; sessionId: string; turnId: string; inputId: string }
 type BuildWitnessStarted = BuildWitnessAnchor & { rootTaskId: string; startEventId: string }
 type BuildWitnessTerminal = BuildWitnessAnchor & { rootTaskId: string; witnessId: string; xid8: string }
+type BuildWitnessHistoryLocator = Pick<BuildWitnessTerminal, "sessionId" | "turnId" | "rootTaskId">
+type BuildWitnessHistoryScope = { removed: BuildWitnessHistoryLocator; retained: BuildWitnessHistoryLocator }
+type BuildWitnessResultCount = { nodeOrdinal: number; role: "scout" | "analyst"; count: number }
+type BuildWitnessCountedSource = BuildWitnessTerminal & { counts: readonly BuildWitnessResultCount[] }
 type BuildWitnessRead = Extract<Awaited<ReturnType<typeof readRootTaskHistoryEligibleOwnerBuildIntent>>, { status: "exact" }>
-type BuildWitnessProcessMode = "a" | "b" | "dispatch" | { mode: "native-v3-a"; historyJobId: string }
-  | { mode: "native-v3-b"; probeSessionId: string; probeJobId: string; coldSessionId: string }
+type BuildWitnessProbeMode = { probeSessionId: string; probeJobId: string; coldSessionId: string; historyScope: BuildWitnessHistoryScope }
+type BuildWitnessProcessMode = "a" | "b" | "dispatch" | { mode: "native-v3-a"; historyJobId: string; retainedSessionId: string }
+  | (BuildWitnessProbeMode & ({ mode: "native-v3-b" } | { mode: "native-v3-c"; probeTurnId: string; probeRootTaskId: string; probeTaskId: string; probeWaitId: string }))
 type ExitFence = { status: string; source: string }
 type ExitTx = {
   $queryRaw<T>(strings: TemplateStringsArray, ...values: unknown[]): Promise<T>
@@ -1215,6 +1226,31 @@ type WitnessPrisma = {
 }
 
 class OwnerBuildWitnessError extends Error {}
+
+const OWNER_BUILD_DIAGNOSTIC_NAMES = new Set(["AbortError", "DatabaseError", "Error", "PostgresError", "RangeError", "TurnEngineError", "TypeError", "error"])
+const OWNER_BUILD_DIAGNOSTIC_CODES = new Set([
+  "08001", "08003", "08006", "22023", "23503", "23505", "25P02", "40001", "40P01", "42501", "42601", "42703", "42P01",
+  "55P03", "57000", "57014", "57P01", "checkpoint_conflict", "invalid_output", "lease_conflict", "persistence_conflict",
+])
+const OWNER_BUILD_DIAGNOSTIC_SYSTEM_CODES = new Set(["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "EPIPE"])
+const OWNER_BUILD_DIAGNOSTIC_FENCE_MESSAGES = new Set([
+  "task_graph_scope_invalid", "task_graph_session_fenced", "task_graph_turn_fenced",
+  "task_graph_parent_fenced", "task_graph_step_fenced", "root_task_history_current_root_fenced",
+  "root_task_history_current_step_fenced", "root_task_history_current_turn_fenced",
+])
+
+function ownerBuildErrorDiagnostic(error: unknown): Readonly<{ errorName: string; errorCode: string }> {
+  try {
+    const row = error && typeof error === "object" ? error as { name?: unknown; code?: unknown; message?: unknown } : undefined
+    const name = typeof row?.name === "string" && OWNER_BUILD_DIAGNOSTIC_NAMES.has(row.name) ? row.name : "other"
+    const rawCode = row?.code
+    const code = rawCode === undefined && typeof row?.message === "string" && OWNER_BUILD_DIAGNOSTIC_FENCE_MESSAGES.has(row.message)
+      ? row.message
+      : typeof rawCode === "string" && (OWNER_BUILD_DIAGNOSTIC_CODES.has(rawCode)
+        || OWNER_BUILD_DIAGNOSTIC_SYSTEM_CODES.has(rawCode)) ? rawCode : "other"
+    return { errorName: name, errorCode: code }
+  } catch { return { errorName: "other", errorCode: "other" } }
+}
 function ownerBuildCheck(condition: unknown, predicate: string): asserts condition {
   if (!condition) throw new OwnerBuildWitnessError(predicate)
 }
@@ -1389,6 +1425,29 @@ describe("native v3 probe failure checkpoint", () => {
     process: { exitCode: null, signalCode: null } as ChildProcess, markers: new Set(markers), failed, joined: false,
   })
 
+  it("exposes only explicitly allowlisted error names, codes, and exact fence messages", () => {
+    expect(ownerBuildErrorDiagnostic({ name: "DatabaseError", code: "55P03" }))
+      .toEqual({ errorName: "DatabaseError", errorCode: "55P03" })
+    expect(ownerBuildErrorDiagnostic({ name: "Error", code: "persistence_conflict" }))
+      .toEqual({ errorName: "Error", errorCode: "persistence_conflict" })
+    expect(ownerBuildErrorDiagnostic({ name: "Error", code: "ECONNRESET" }))
+      .toEqual({ errorName: "Error", errorCode: "ECONNRESET" })
+    expect(ownerBuildErrorDiagnostic({ name: "Error", code: "22001" }))
+      .toEqual({ errorName: "Error", errorCode: "other" })
+    expect(ownerBuildErrorDiagnostic({ name: "PrivateErrorName", code: "ZZ999" }))
+      .toEqual({ errorName: "other", errorCode: "other" })
+
+    for (const message of OWNER_BUILD_DIAGNOSTIC_FENCE_MESSAGES) {
+      expect(ownerBuildErrorDiagnostic(new Error(message))).toEqual({ errorName: "Error", errorCode: message })
+    }
+    expect(ownerBuildErrorDiagnostic(new Error("task_graph_step_fenced:private-root-id")))
+      .toEqual({ errorName: "Error", errorCode: "other" })
+    expect(ownerBuildErrorDiagnostic({ name: "Error", code: "ZZ999", message: "task_graph_step_fenced" }))
+      .toEqual({ errorName: "Error", errorCode: "other" })
+    expect(ownerBuildErrorDiagnostic(new Error("private-root-id")))
+      .toEqual({ errorName: "Error", errorCode: "other" })
+  })
+
   it("reports the exact accepted-input scope and distinguishes model selection from a failed watcher", async () => {
     const query = vi.fn(async () => ({ rows: [{
       turnStatus: "in_progress", turnLease: true, turnError: false, rootStatus: "running",
@@ -1475,14 +1534,21 @@ async function waitForBuildLock(observer: Pool, worker: BuildWitnessWorker, bloc
   }, worker, 10_000)
 }
 
-async function buildWitnessTransaction<T>(observer: Pool, userId: string, work: (client: PoolClient) => Promise<T>): Promise<T> {
+async function buildWitnessTransaction<T>(observer: Pool, userId: string, work: (client: PoolClient) => Promise<T>,
+  phase?: (name: string) => void): Promise<T> {
+  phase?.("transaction_connect")
   const client = await observer.connect()
   let committed = false
   try {
+    phase?.("transaction_begin")
     await client.query("BEGIN ISOLATION LEVEL READ COMMITTED")
+    phase?.("transaction_statement_timeout")
     await client.query("SET LOCAL statement_timeout = '15s'")
+    phase?.("transaction_owner_scope")
     await client.query("SELECT set_config($1, $2, true)", ["app.user_id", userId])
+    phase?.("transaction_work")
     const result = await work(client)
+    phase?.("transaction_commit")
     ownerBuildCheck((await client.query("COMMIT")).command === "COMMIT", "observer_commit_unconfirmed")
     committed = true
     return result
@@ -1813,7 +1879,8 @@ async function commitOwnerBuildHistoricalRoot(observer: Pool, source: BuildWitne
   return { ...source, rootTaskId: root.id, witnessId: saved.witness, xid8: saved.xid8 }
 }
 
-async function readNativeOwnerBuildHistoricalRoot(observer: Pool, source: BuildWitnessStarted, historyJobId: string): Promise<BuildWitnessTerminal> {
+async function readNativeOwnerBuildHistoricalRoot(observer: Pool, source: BuildWitnessStarted,
+  historyJobs: string | readonly string[]): Promise<BuildWitnessCountedSource> {
   return buildWitnessTransaction(observer, source.userId, async client => {
     await acquireRootTaskHistoryChronologyLock(client, source.userId)
     const terminal = await client.query<{ eventId: string; witnessId: string; xid8: string }>(
@@ -1831,7 +1898,30 @@ async function readNativeOwnerBuildHistoricalRoot(observer: Pool, source: BuildW
 
     const loaded = await loadTaskGraph(client, { ...source, parentTaskId: source.rootTaskId }, false)
     ownerBuildCheck(loaded.item && loaded.state && loaded.snapshot, "native_source_graph_missing")
-    const nodes = currentTaskGraph(loaded).nodes, analyst = nodes[0]
+    const nodes = currentTaskGraph(loaded).nodes
+    if (typeof historyJobs !== "string") {
+      const expected = new Map<string, readonly string[]>([
+        ["candidate-scout", historyJobs.slice(0, 5)], ["analyst", historyJobs], ["empty-scout", []],
+      ])
+      ownerBuildCheck(nodes.length === expected.size && new Set(nodes.map(node => node.key)).size === expected.size,
+        "native_count_source_graph_unproved")
+      const sourceOrdinals = new Map(loaded.snapshot.nodes.map((node, index) => [node.taskId, index + 1]))
+      const counts = nodes.map<BuildWitnessResultCount>(node => {
+        const role = node.key === "analyst" ? "analyst" : "scout", jobIds = expected.get(node.key)
+        const task = loaded.tasks.get(node.taskId), nodeOrdinal = sourceOrdinals.get(node.taskId)
+        ownerBuildCheck(jobIds && nodeOrdinal && node.templateId === role && node.status === "completed" && node.verificationReport?.status === "passed"
+          && task?.role === role && task.status === "completed", "native_count_source_verifier_unproved")
+        const structured = validateRoleResult(ownerBuildRecord(task.result)?.structuredResult, role)
+        const items = structured.role === "scout" ? structured.candidates : structured.findings
+        const evidenceIds = structured.evidence.filter(item => item.kind === "job" && item.source === "greenhouse").map(item => item.ref)
+        ownerBuildCheck(structured.status === "completed" && canonicalJson(items.map(item => item.jobId).sort()) === canonicalJson([...jobIds].sort())
+          && structured.evidence.length === historyJobs.length && canonicalJson(evidenceIds.sort()) === canonicalJson([...historyJobs].sort()),
+        "native_count_source_jobs_unproved")
+        return { nodeOrdinal, role, count: items.length }
+      })
+      return { ...source, witnessId: row.witnessId, xid8: row.xid8, counts }
+    }
+    const historyJobId = historyJobs, analyst = nodes[0]
     const result = (analyst && loaded.tasks.get(analyst.taskId)?.result) as { structuredResult?: unknown } | undefined
     ownerBuildCheck(nodes.length === 1 && analyst?.key === "analyst" && analyst.status === "completed" && analyst.verificationReport?.status === "passed"
       && result?.structuredResult && canonicalJson(result.structuredResult) === canonicalJson({
@@ -1839,7 +1929,7 @@ async function readNativeOwnerBuildHistoricalRoot(observer: Pool, source: BuildW
         findings: [{ jobId: historyJobId, score: 8, evidenceIds: ["read:job:" + historyJobId] }],
         evidence: [{ id: "read:job:" + historyJobId, kind: "job", ref: historyJobId, source: "greenhouse" }],
       }), "native_source_analysis_unproved")
-    return { ...source, witnessId: row.witnessId, xid8: row.xid8 }
+    return { ...source, witnessId: row.witnessId, xid8: row.xid8, counts: [{ nodeOrdinal: 1, role: "analyst", count: 1 }] }
   })
 }
 
@@ -1853,38 +1943,160 @@ async function assertNoOwnedPlannerSnapshot(observer: Pool, anchor: BuildWitness
   ownerBuildCheck(checked.rows.length === 1 && checked.rows[0]?.absent, "unexpected_objective_snapshot")
 }
 
-async function readOwnerBuildPlannerSnapshot(observer: Pool, anchor: BuildWitnessAnchor,
-  source: BuildWitnessTerminal) {
+async function readOwnerBuildPlannerEvent<Payload>(observer: Pool, anchor: BuildWitnessAnchor,
+  key?: { id: string; idempotencyKey: string }) {
   const result = await observer.query<{
     id: string; turnId: string; sessionId: string; taskId: string; itemId: null; sequence: string; type: string
     actor: string; correlationId: string; causationId: string | null; idempotencyKey: string
-    payload: { schemaVersion: string; acceptedInputRevision: string; canonicalOrigin: string; startWitnessXid8: string
-      outcomes: { sourceTurnId: string; sourceRootTaskId: string; terminalXid8: string;
-        terminalWitnessEventId: string; sourceSessionDiffers: boolean }[] }
+    payload: Payload
     outbox: unknown; outboxCount: number; rootTaskId: string
   }>('SELECT event.*, event."sequence"::text AS "sequence", turn."rootTaskId", to_jsonb(lookup) AS outbox'
     + ', (SELECT count(*)::int FROM "agent_outbox" WHERE "topic"=$5 AND "aggregateId"=$1'
-    + ' AND "payload"->>\'turnId\'=$2 AND "payload"->>\'type\'=$4) AS "outboxCount"'
+    + ' AND "payload"->>\'turnId\'=$2 AND "payload"->>\'type\'=$4'
+    + ' AND "payload"->>\'idempotencyKey\'=event."idempotencyKey") AS "outboxCount"'
     + ' FROM "agent_events" AS event JOIN "agent_turns" AS turn ON turn."id"=event."turnId" AND turn."sessionId"=event."sessionId"'
     + ' LEFT JOIN "agent_outbox" AS lookup ON lookup."id"=\'agent-outbox-\' || event."id"'
-    + ' WHERE event."sessionId"=$1 AND event."turnId"=$2 AND turn."userId"=$3 AND event."type"=$4',
-  [anchor.sessionId, anchor.turnId, anchor.userId, ROOT_TASK_HISTORY_OBJECTIVE_SNAPSHOT_EVENT_TYPE, "agent.events"])
-  const event = result.rows[0], outcome = event?.payload?.outcomes?.[0]
-  const { kind, version } = OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT
+    + ' WHERE event."sessionId"=$1 AND event."turnId"=$2 AND turn."userId"=$3 AND event."type"=$4'
+    + (key ? ' AND (event."idempotencyKey"=$6 OR event."id"=$7)'
+      : ' AND substring(event."idempotencyKey" from \'^root-task-history-objective-snapshot:(.*):[0-9a-f]{64}:v2$\')=$1')
+    + ' LIMIT 3',
+  [anchor.sessionId, anchor.turnId, anchor.userId, ROOT_TASK_HISTORY_OBJECTIVE_SNAPSHOT_EVENT_TYPE, "agent.events",
+    ...(key ? [key.idempotencyKey, key.id] : [])])
+  const event = result.rows[0]
   ownerBuildCheck(result.rows.length === 1 && event && event.taskId === event.rootTaskId && event.actor === "orchestrator"
-    && event.payload?.schemaVersion === "agent-harness.v2.root-task-history-objective-snapshot.v2"
-    && event.payload.canonicalOrigin === JSON.stringify(["user", kind, version])
-    && /^[1-9][0-9]*$/.test(event.payload.startWitnessXid8) && BigInt(event.payload.startWitnessXid8) > BigInt(source.xid8)
-    && event.payload.outcomes.length === 1 && outcome?.sourceTurnId === source.turnId && outcome.sourceRootTaskId === source.rootTaskId
-    && outcome.sourceSessionDiffers === true && outcome.terminalXid8 === source.xid8
-    && outcome.terminalWitnessEventId === source.witnessId, "native_v2_source_unproved")
+    && event.itemId === null && event.causationId === null && event.correlationId === event.taskId,
+  key ? "native_counts_event_unproved" : "native_v2_event_unproved")
   ownerBuildCheck(event.outboxCount === 1 && matchesAgentOutboxIdentity(event.outbox, {
     id: "agent-outbox-" + event.id, topic: "agent.events", aggregateId: event.sessionId, idempotencyKey: "agent-event:" + event.id,
     payload: { eventId: event.id, sessionId: event.sessionId, turnId: event.turnId, taskId: event.taskId, itemId: event.itemId,
       sequence: event.sequence, type: event.type, actor: event.actor, correlationId: event.correlationId,
       causationId: event.causationId, idempotencyKey: event.idempotencyKey, payload: toRepositoryJson(event.payload) },
-  }), "native_v2_outbox_unproved")
+  }), key ? "native_counts_outbox_unproved" : "native_v2_outbox_unproved")
   return event
+}
+
+async function readOwnerBuildPlannerSnapshot(observer: Pool, anchor: BuildWitnessAnchor, sources: readonly BuildWitnessCountedSource[]) {
+  const snapshot = await readOwnerBuildPlannerEvent<{
+    schemaVersion: string; acceptedInputRevision: string; canonicalOrigin: string; startWitnessXid8: string
+    outcomes: { sourceTurnId: string; sourceRootTaskId: string; terminalXid8: string; terminalWitnessEventId: string
+      sourceSessionDiffers: boolean; sourceNodeOrdinals: number[] }[]
+  }>(observer, anchor)
+  const { kind, version } = OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT
+  const { payload } = snapshot
+  ownerBuildCheck(payload?.schemaVersion === "agent-harness.v2.root-task-history-objective-snapshot.v2"
+    && payload.canonicalOrigin === JSON.stringify(["user", kind, version]) && /^[1-9][0-9]*$/.test(payload.startWitnessXid8)
+    && payload.outcomes.length === sources.length && new Set(payload.outcomes.map(outcome => outcome.sourceTurnId)).size === sources.length,
+  "native_v2_source_unproved")
+  const entries = payload.outcomes.flatMap((outcome, index) => {
+    const source = sources.find(item => item.turnId === outcome.sourceTurnId)
+    ownerBuildCheck(source && outcome.sourceRootTaskId === source.rootTaskId && BigInt(payload.startWitnessXid8) > BigInt(source.xid8)
+      && outcome.sourceSessionDiffers === true && outcome.terminalXid8 === source.xid8 && outcome.terminalWitnessEventId === source.witnessId
+      && canonicalJson(outcome.sourceNodeOrdinals) === canonicalJson(source.counts.map(count => count.nodeOrdinal)), "native_v2_source_unproved")
+    return source.counts.map(count => ({ ...count, outcomePosition: index + 1, resultStatus: "completed" }))
+  })
+  const sha256 = (value: string) => createHash("sha256").update(value, "utf8").digest("hex")
+  const idempotencyKey = rootTaskHistoryObjectiveCountsKey(snapshot.id)
+  const id = "agent-root-task-history-" + sha256(idempotencyKey)
+  const counts = await readOwnerBuildPlannerEvent<unknown>(observer, anchor, { id, idempotencyKey })
+  ownerBuildCheck(counts.id === id && counts.idempotencyKey === idempotencyKey && counts.taskId === snapshot.taskId
+    && BigInt(counts.sequence) === BigInt(snapshot.sequence) + 1n && canonicalJson(counts.payload) === canonicalJson({
+      schemaVersion: "agent-harness.v2.root-task-history-objective-reported-counts.v1", snapshotEventId: snapshot.id,
+      snapshotDigest: sha256(JSON.stringify(toRepositoryJson(payload))), entries,
+    }), "native_counts_binding_unproved")
+  return { snapshot, counts }
+}
+
+async function readNativeProbeStreamingStepId(observer: Pool, anchor: BuildWitnessAnchor, rootTaskId: string): Promise<string> {
+  return buildWitnessTransaction(observer, anchor.userId, async client => {
+    const rows = await client.query<{ stepId: string; modelStarted: boolean }>('SELECT step."id" AS "stepId",'
+      + ' EXISTS (SELECT 1 FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"'
+      + ' AND event."turnId"=turn."id" AND event."taskId"=root."id" AND event."type"=\'model.started\''
+      + ' AND event."correlationId"=step."id") AS "modelStarted" FROM "agent_turns" AS turn'
+      + ' JOIN "agent_sessions" AS session ON session."id"=turn."sessionId" AND session."userId"=turn."userId"'
+      + ' JOIN "sub_agent_tasks" AS root ON root."id"=turn."rootTaskId" AND root."sessionId"=turn."sessionId"'
+      + ' AND root."turnId"=turn."id" AND root."rootTaskId"=root."id" AND root."parentTaskId" IS NULL'
+      + ' AND root."role"=\'orchestrator\' AND root."status"=\'running\' AND root."interruptRequestedAt" IS NULL'
+      + ' JOIN "agent_steps" AS step ON step."sessionId"=turn."sessionId" AND step."turnId"=turn."id"'
+      + ' AND (step."taskId"=root."id" OR step."taskId" IS NULL) AND step."status"=\'streaming\' AND step."attempt"=1'
+      + ' WHERE turn."id"=$1 AND turn."sessionId"=$2 AND turn."userId"=$3 AND turn."rootTaskId"=$4'
+      + ' AND turn."status"=\'in_progress\' AND turn."leaseOwnerId" IS NOT NULL AND turn."leaseVersion">0'
+      + ' AND turn."leaseExpiresAt">clock_timestamp() AND root."leaseOwner"=turn."leaseOwnerId"'
+      + ' AND root."leaseExpiresAt">clock_timestamp() ORDER BY step."ordinal" DESC,step."id" DESC LIMIT 2',
+    [anchor.turnId, anchor.sessionId, anchor.userId, rootTaskId])
+    ownerBuildCheck(rows.rows.length === 1 && typeof rows.rows[0]?.stepId === "string"
+      && rows.rows[0].stepId.length > 0 && rows.rows[0].modelStarted === true, "probe_active_streaming_step_unproved")
+    return rows.rows[0]!.stepId
+  })
+}
+
+async function revalidateNativeOwnerBuildReplay(observer: Pool, anchor: BuildWitnessAnchor & { rootTaskId: string }, stepId: string,
+  original: Awaited<ReturnType<typeof readOwnerBuildPlannerSnapshot>>, sources: readonly BuildWitnessCountedSource[],
+  phase: (name: string) => void = () => undefined) {
+  return buildWitnessTransaction(observer, anchor.userId, async client => {
+    phase("read_current_lease")
+    const current = await client.query<{ leaseOwnerId: string; leaseVersion: number; leaseStartedAt: Date | string; leaseExpiresAt: Date | string;
+      rootAttemptCount: number }>('SELECT turn."leaseOwnerId",turn."leaseVersion",turn."leaseStartedAt",turn."leaseExpiresAt",root."attemptCount" AS "rootAttemptCount"'
+      + ' FROM "agent_turns" AS turn JOIN "sub_agent_tasks" AS root ON root."id"=turn."rootTaskId" AND root."sessionId"=turn."sessionId"'
+      + ' WHERE turn."id"=$1 AND turn."sessionId"=$2 AND turn."userId"=$3 AND root."id"=$4 AND root."parentTaskId" IS NULL',
+    [anchor.turnId, anchor.sessionId, anchor.userId, anchor.rootTaskId])
+    const row = current.rows[0]
+    ownerBuildCheck(current.rows.length === 1 && row?.leaseOwnerId && Number.isSafeInteger(Number(row.leaseVersion))
+      && Number(row.rootAttemptCount) >= 1, "replay_current_lease_unproved")
+    const lease = { userId: anchor.userId, sessionId: anchor.sessionId, turnId: anchor.turnId, ownerId: row.leaseOwnerId,
+      leaseVersion: Number(row.leaseVersion), leaseStartedAt: new Date(row.leaseStartedAt), leaseExpiresAt: new Date(row.leaseExpiresAt) }
+    const input = { lease, rootTaskId: anchor.rootTaskId, rootAttemptCount: Number(row.rootAttemptCount), stepId, now: new Date(),
+      crossSessionRootTaskHistoryEnabled: true as const, explicitObjectiveHistoryEnabled: true as const }
+    phase("acquire_chronology_lock")
+    const chronology = await acquireRootTaskHistoryChronologyLock(client, anchor.userId)
+    phase("read_current_fence")
+    const fence = await readRootTaskHistoryFence(client, input)
+    ownerBuildCheck(fence, "replay_current_fence_missing")
+    ownerBuildCheck(fence.currentOrigin === EXPLICIT_OBJECTIVE_HISTORY_ORIGIN, "replay_current_fence_unproved")
+    phase("read_source_terminal_sequences")
+    const ids = sources.map(source => source.turnId)
+    const terminals = await client.query<{ turnId: string; sequence: string }>(
+      'SELECT turn."id" AS "turnId",event."sequence"::text AS "sequence" FROM "agent_turns" AS turn'
+      + ' JOIN "agent_events" AS event ON event."id"=turn."terminalEventId" AND event."sessionId"=turn."sessionId"'
+      + ' WHERE turn."id"=ANY($1::text[]) AND turn."userId"=$2 AND turn."status" IN (\'completed\',\'failed\',\'interrupted\')',
+    [ids, anchor.userId])
+    const terminalByTurn = new Map(terminals.rows.map(value => [value.turnId, value.sequence]))
+    ownerBuildCheck(terminals.rows.length === sources.length && sources.every(source => terminalByTurn.has(source.turnId)),
+      "replay_terminal_sequence_unproved")
+    phase("bind_snapshot_sources")
+    const outcomes: ValidatedRootTaskHistoryOutcome[] = original.snapshot.payload.outcomes.map(value => {
+      const source = sources.find(candidate => candidate.turnId === value.sourceTurnId && candidate.rootTaskId === value.sourceRootTaskId)
+      const terminalSequence = source && terminalByTurn.get(source.turnId)
+      ownerBuildCheck(Boolean(source && terminalSequence && value.sourceSessionDiffers === true
+        && value.terminalXid8 === source.xid8 && value.terminalWitnessEventId === source.witnessId), "replay_snapshot_binding_unproved")
+      return { sourceTurnId: value.sourceTurnId, sourceRootTaskId: value.sourceRootTaskId, terminalSequence: BigInt(terminalSequence!),
+        terminalXid8: value.terminalXid8, terminalWitnessEventId: value.terminalWitnessEventId, sourceSessionDiffers: true,
+        taskGraph: { revision: 1, nodes: [] }, sourceNodeOrdinals: value.sourceNodeOrdinals }
+    })
+    phase("revalidate_certified_sources")
+    const result = await revalidateRootTaskHistoryCertifiedReplay(client, input, fence, chronology, outcomes)
+    phase("verify_outcome_identity")
+    ownerBuildCheck(result.every(value => outcomes.includes(value)), "replay_outcome_identity_changed")
+    return result
+  }, phase)
+}
+
+async function withBusyOwnerBuildGraph<T>(observer: Pool, rootTaskIds: readonly string[], operation: () => Promise<T>,
+  phase: (name: string) => void = () => undefined): Promise<T> {
+  phase("busy_blocker_connect")
+  const blocker = await observer.connect()
+  try {
+    phase("busy_blocker_begin")
+    ownerBuildCheck((await blocker.query("BEGIN")).command === "BEGIN", "replay_blocker_begin_unconfirmed")
+    phase("busy_lock_source_roots")
+    const locked = await blocker.query<{ id: string }>('SELECT "id" FROM "sub_agent_tasks" WHERE "id"=ANY($1::text[]) FOR UPDATE', [rootTaskIds])
+    ownerBuildCheck(locked.rows.length === rootTaskIds.length && rootTaskIds.every(id => locked.rows.some(row => row.id === id)),
+      "replay_blocker_lock_unconfirmed")
+    phase("busy_run_replay")
+    return await operation()
+  } finally {
+    await blocker.query("ROLLBACK").catch(() => undefined)
+    blocker.release()
+  }
 }
 
 function ownerBuildRecord(value: unknown): Record<string, unknown> | undefined {
@@ -2270,6 +2482,7 @@ async function collectExplicitOwnerBuildCleanup(observer: Pool, queue: BuildWitn
 
 type OwnerBuildChildDispatch = { outboxId: string; taskId: string; rootTaskId: string; role: string; status: string;
   attemptCount: number; publishedAt: Date | null; lastError: string | null }
+type OwnerBuildChildScope = { userId: string; dispatches?: OwnerBuildChildDispatch[] }
 async function readOwnerBuildChildDispatches(observer: Pool, userId: string, sessionId: string) {
   const dispatches = await observer.query<OwnerBuildChildDispatch>(
     'SELECT dispatch."id" AS "outboxId",task."id" AS "taskId",task."rootTaskId",task."role",task."status",'
@@ -2340,9 +2553,7 @@ async function runOwnerBuildRestartWitness(): Promise<void> {
   let web: Awaited<ReturnType<typeof createOwnerBuildWeb>> | undefined
   let wasPaused: boolean | undefined, childQueueWasPaused: boolean | undefined, failure: string | undefined, stage = "setup"
   let eventLoop: Promise<void> | undefined, nominationInstalled = false
-  let ownedSource: { userId: string; sessionId: string } | undefined
-  let ownedProbeSessionId: string | undefined, probeDispatches: OwnerBuildChildDispatch[] | undefined
-  let sourceDispatches: OwnerBuildChildDispatch[] | undefined
+  const childScopes = new Map<string, OwnerBuildChildScope>()
   const cleanupFailures: string[] = []
   const cleanupStep = async (label: string, operation: () => Promise<unknown>) => {
     try { await operation() } catch { cleanupFailures.push(label) }
@@ -2376,8 +2587,12 @@ async function runOwnerBuildRestartWitness(): Promise<void> {
     web = await createOwnerBuildWeb(databaseUrl!)
     const ownerId = await addUser(), foreignId = await addUser()
     const scope = { userId: ownerId }, otherScope = { userId: foreignId }
-    const sourceSessionId = await addSession(ownerId), historyJobId = randomUUID(), probeJobId = randomUUID()
-    ownedSource = { userId: ownerId, sessionId: sourceSessionId }
+    const sourceSessionId = await addSession(ownerId), retainedSessionId = await addSession(ownerId)
+    const historyJobId = randomUUID(), probeJobId = randomUUID(), historyJobs = Array.from({ length: 6 }, () => randomUUID())
+    const sourceChildren: OwnerBuildChildScope = { userId: ownerId }
+    const retainedChildren: OwnerBuildChildScope = { userId: ownerId }
+    childScopes.set(sourceSessionId, sourceChildren)
+    childScopes.set(retainedSessionId, retainedChildren)
     await observer.query('INSERT INTO "Job" ("id","userId","company","role","location","status","url","description","source","updatedAt")'
       + " VALUES ($1,$2,'Synthetic employer','Backend Engineer','Dublin','saved',$3,'Synthetic owned role','greenhouse',CURRENT_TIMESTAMP)",
     [historyJobId, ownerId, "https://example.invalid/owner-build-history"],
@@ -2386,10 +2601,14 @@ async function runOwnerBuildRestartWitness(): Promise<void> {
       + " VALUES ($1,$2,'Synthetic current probe','Platform Engineer','Dublin','saved',$3,'Synthetic current owner probe','greenhouse',CURRENT_TIMESTAMP)",
     [probeJobId, ownerId, "https://example.invalid/owner-build-current-probe"],
     )
+    await observer.query('INSERT INTO "Job" ("id","userId","company","role","location","status","url","description","source","updatedAt")'
+      + ` SELECT fixture.id,$2,'Synthetic retained history',CASE WHEN fixture.ordinal <= 5 THEN 'Backend Engineer' ELSE 'Platform Engineer' END,
+          'Dublin','saved','https://example.invalid/retained-history/' || fixture.id,'Synthetic retained role','greenhouse',CURRENT_TIMESTAMP
+          FROM unnest($1::text[]) WITH ORDINALITY AS fixture(id,ordinal)`, [historyJobs, ownerId])
     await installOwnerBuildNominationSelector(observer, () => { nominationInstalled = true }, explicitNomination)
 
     stage = "native_source"
-    const workerA = startOwnerBuildWitnessWorker({ mode: "native-v3-a", historyJobId }, ownerId, sourceSessionId)
+    const workerA = startOwnerBuildWitnessWorker({ mode: "native-v3-a", historyJobId, retainedSessionId }, ownerId, sourceSessionId)
     workers.push(workerA)
     await ownerBuildMarker(workerA, "OWNER_BUILD_NOMINATOR_ATTESTED")
     await ownerBuildMarker(workerA, "OWNER_BUILD_READY")
@@ -2397,11 +2616,17 @@ async function runOwnerBuildRestartWitness(): Promise<void> {
     const historical = await web.start(ownerId, sourceSessionId, OBJECTIVE)
     const historicalStart = await waitBuildTurnParked(observer, historical, workerA, "completed")
     const source = await readNativeOwnerBuildHistoricalRoot(observer, historicalStart, historyJobId)
-    sourceDispatches = await readOwnerBuildChildDispatches(observer, source.userId, source.sessionId)
-    ownerBuildCheck(sourceDispatches.length === 1 && sourceDispatches[0]?.rootTaskId === source.rootTaskId, "source_child_dispatch_unproved")
+    sourceChildren.dispatches = await readOwnerBuildChildDispatches(observer, source.userId, source.sessionId)
+    ownerBuildCheck(sourceChildren.dispatches.length === 1 && sourceChildren.dispatches[0]?.rootTaskId === source.rootTaskId, "source_child_dispatch_unproved")
+    stage = "native_counted_source"
+    const counted = await web.start(ownerId, retainedSessionId, OBJECTIVE)
+    const retained = await readNativeOwnerBuildHistoricalRoot(observer, await waitBuildTurnParked(observer, counted, workerA, "completed"), historyJobs)
+    retainedChildren.dispatches = await readOwnerBuildChildDispatches(observer, retained.userId, retained.sessionId)
+    ownerBuildCheck(retainedChildren.dispatches.length === 3 && retainedChildren.dispatches.every(row => row.rootTaskId === retained.rootTaskId
+      && row.status === "completed" && row.publishedAt !== null && row.lastError === null), "retained_source_child_dispatch_unproved")
     const initial = await ownerBuildCheckpoint(observer, ownerId, explicitBuildSemantics)
-    const sourceIntents = await observer.query('SELECT 1 FROM "agent_outbox" WHERE "aggregateId"=$1 AND "topic"=$2',
-      [source.sessionId, ownerBuildTopic])
+    const sourceIntents = await observer.query('SELECT 1 FROM "agent_outbox" WHERE "aggregateId"=ANY($1::text[]) AND "topic"=$2',
+      [[source.sessionId, retained.sessionId], ownerBuildTopic])
     ownerBuildCheck(initial.generation === null && initial.consentVersion === null && initial.producerRevision === null
       && initial.verifierRevision === null && !initial.issued && sourceIntents.rows.length === 0, "unconsented_source_built_history")
 
@@ -2454,9 +2679,12 @@ async function runOwnerBuildRestartWitness(): Promise<void> {
 
     stage = "resume_advance"
     const probeSessionId = await addSession(ownerId), coldSessionId = await addSession(ownerId)
-    ownedProbeSessionId = probeSessionId
-    const normalB = { mode: "native-v3-b" as const, probeSessionId, probeJobId, coldSessionId }
-    const workerB = startOwnerBuildWitnessWorker(normalB, ownerId, source.sessionId)
+    const probeChildren: OwnerBuildChildScope = { userId: ownerId }
+    childScopes.set(probeSessionId, probeChildren)
+    const locate = ({ sessionId, turnId, rootTaskId }: BuildWitnessTerminal) => ({ sessionId, turnId, rootTaskId })
+    const historyScope = { removed: locate(source), retained: locate(retained) }
+    const probeMode = { probeSessionId, probeJobId, coldSessionId, historyScope }
+    const workerB = startOwnerBuildWitnessWorker({ mode: "native-v3-b", ...probeMode }, ownerId, source.sessionId)
     workers.push(workerB)
     await ownerBuildMarker(workerB, "OWNER_BUILD_NOMINATOR_ATTESTED")
     await ownerBuildMarker(workerB, "OWNER_BUILD_READY")
@@ -2506,7 +2734,66 @@ async function runOwnerBuildRestartWitness(): Promise<void> {
     await ownerBuildMarker(workerB, "OWNER_BUILD_PROBE_ARMED")
     const probe = await web.start(ownerId, probeSessionId, OBJECTIVE)
     await waitForNativeProbeCapture(observer, probe, workerB)
-    const original = await readOwnerBuildPlannerSnapshot(observer, probe, source)
+    const original = await readOwnerBuildPlannerSnapshot(observer, probe, [source, retained])
+
+    const setReplayStage = (phase: string) => { stage = "replay_lock_contention:" + phase }
+    const replayAnchor = { ...probe, rootTaskId: original.snapshot.taskId }
+    const replayStepId = await readNativeProbeStreamingStepId(observer, probe, replayAnchor.rootTaskId)
+    const blockedReplay = await withBusyOwnerBuildGraph(observer, [source.rootTaskId, retained.rootTaskId], () =>
+      revalidateNativeOwnerBuildReplay(observer, replayAnchor, replayStepId, original, [source, retained],
+        phase => setReplayStage("blocked_" + phase)), phase => setReplayStage("blocked_" + phase))
+    setReplayStage("blocked_result")
+    ownerBuildCheck(blockedReplay.length === 0, "replay_lock_timeout_exposed_history")
+    const partiallyBlockedReplay = await withBusyOwnerBuildGraph(observer, [source.rootTaskId], () =>
+      revalidateNativeOwnerBuildReplay(observer, replayAnchor, replayStepId, original, [source, retained],
+        phase => setReplayStage("partial_" + phase)), phase => setReplayStage("partial_" + phase))
+    setReplayStage("partial_result")
+    ownerBuildCheck(partiallyBlockedReplay.length === 1 && partiallyBlockedReplay[0]?.sourceSessionDiffers === true
+      && partiallyBlockedReplay[0].sourceTurnId === retained.turnId
+      && partiallyBlockedReplay[0].sourceRootTaskId === retained.rootTaskId
+      && partiallyBlockedReplay[0].terminalXid8 === retained.xid8
+      && partiallyBlockedReplay[0].terminalWitnessEventId === retained.witnessId,
+    "replay_lock_partial_recovery_unproved")
+    const unlockedReplay = await revalidateNativeOwnerBuildReplay(observer, replayAnchor, replayStepId, original, [source, retained],
+      phase => setReplayStage("unlocked_" + phase))
+    setReplayStage("unlocked_result")
+    ownerBuildCheck(unlockedReplay.length === original.snapshot.payload.outcomes.length
+      && unlockedReplay.every(value => value.sourceSessionDiffers === true), "replay_after_unlock_unproved")
+    stage = "park_for_snapshot_restart"
+    buildWitnessCommand(workerB, "resume-probe")
+    await ownerBuildMarker(workerB, "OWNER_BUILD_PLAN_ACCEPTED")
+    const sourceAnalyst = sourceChildren.dispatches[0]
+    ownerBuildCheck(sourceAnalyst, "source_analyst_identity_missing")
+    const plan = await readOwnerBuildPlannerPlan(observer, probe, sourceAnalyst.taskId)
+    ownerBuildCheck(plan.rootTaskId === replayAnchor.rootTaskId && plan.stepId === replayStepId,
+      "probe_plan_streaming_step_identity_changed")
+    probeChildren.dispatches = await readOwnerBuildChildDispatches(observer, ownerId, probeSessionId)
+    const admittedDispatch = probeChildren.dispatches[0]
+    ownerBuildCheck(probeChildren.dispatches.length === 1 && admittedDispatch?.taskId === plan.taskId
+      && admittedDispatch.rootTaskId === plan.rootTaskId && await childQueue.isPaused(), "probe_child_dispatch_unproved")
+    const unchanged = await readOwnerBuildPlannerSnapshot(observer, probe, [source, retained])
+    ownerBuildCheck(unchanged.snapshot.id === original.snapshot.id && unchanged.counts.id === original.counts.id
+      && unchanged.snapshot.sequence === original.snapshot.sequence && unchanged.counts.sequence === original.counts.sequence
+      && canonicalJson(unchanged.snapshot.payload) === canonicalJson(original.snapshot.payload)
+      && canonicalJson(unchanged.counts.payload) === canonicalJson(original.counts.payload), "replay_lock_mutated_snapshot")
+    buildWitnessCommand(workerB, "resume-plan-replay")
+    await ownerBuildMarker(workerB, "OWNER_BUILD_REPLAYED")
+    const parkedProbe = await waitBuildTurnParked(observer, probe, workerB, "waiting_for_dependency")
+    const probeWait = await waitOwnerBuildFreshChildWait(observer, probe, plan.rootTaskId, plan.taskId, workerB)
+    const publishedDispatch = await waitOwnerBuildChildDispatchPublished(observer, ownerId, probeSessionId, admittedDispatch, workerB)
+    const childJobGeneration = publishedDispatch.attemptCount - 1
+    ownerBuildCheck(childJobGeneration === 0, "probe_child_dispatch_generation_unproved")
+    const childJobId = subagentDispatchJobId(plan.taskId, childJobGeneration)
+    const heldChild = await waitForOwnerBuild("probe_child_delivery_held", async () => {
+      const childJob = await childQueue.getJob(childJobId)
+      if (!childJob) return undefined
+      ownerBuildCheck(childJob.id === childJobId && childJob.data.taskId === plan.taskId
+        && childJob.data.sessionId === probe.sessionId && childJob.data.rootTaskId === plan.rootTaskId
+        && ["paused", "waiting"].includes(await childJob.getState()) && childJob.attemptsStarted === 0,
+      "probe_child_delivery_not_held")
+      return childJob
+    }, workerB)
+    await joinOwnerBuildWorker(workerB, true)
 
     stage = "native_source_exit"
     await web.exit(source)
@@ -2521,39 +2808,28 @@ async function runOwnerBuildRestartWitness(): Promise<void> {
       ownerBuildCheck(current.status === "exact" && current.sourceGeneration === invalidatedGeneration
         && obsolete.status === "unavailable" && await queue.isPaused(), "exited_source_certificate_still_readable")
     })
-    stage = "immutable_snapshot_replay"
-    buildWitnessCommand(workerB, "resume-probe")
-    await ownerBuildMarker(workerB, "OWNER_BUILD_PLAN_ACCEPTED")
-    ownerBuildCheck(Boolean(sourceDispatches?.[0]) && Boolean(ownedProbeSessionId), "source_analyst_identity_missing")
-    const plan = await readOwnerBuildPlannerPlan(observer, probe, sourceDispatches![0]!.taskId)
-    probeDispatches = await readOwnerBuildChildDispatches(observer, ownerId, ownedProbeSessionId!)
-    ownerBuildCheck(probeDispatches.length === 1 && probeDispatches[0]?.taskId === plan.taskId
-      && probeDispatches[0]?.rootTaskId === plan.rootTaskId && await childQueue.isPaused(), "probe_child_dispatch_unproved")
-    const admittedDispatch = probeDispatches[0]!
-    buildWitnessCommand(workerB, "resume-plan-replay")
-    await ownerBuildMarker(workerB, "OWNER_BUILD_REPLAYED")
-    const parkedProbe = await waitBuildTurnParked(observer, probe, workerB, "waiting_for_dependency")
-    const replay = await readOwnerBuildPlannerSnapshot(observer, probe, source)
-    ownerBuildCheck(replay.id === original.id && replay.idempotencyKey === original.idempotencyKey
-      && replay.taskId === parkedProbe.rootTaskId && replay.payload.acceptedInputRevision === original.payload.acceptedInputRevision
-      && canonicalJson(replay.payload) === canonicalJson(original.payload), "native_snapshot_replaced")
-    await waitOwnerBuildFreshChildWait(observer, probe, plan.rootTaskId, plan.taskId, workerB)
-    const publishedDispatch = await waitOwnerBuildChildDispatchPublished(observer, ownerId, probeSessionId, admittedDispatch, workerB)
-    const childJobGeneration = publishedDispatch.attemptCount - 1
-    ownerBuildCheck(childJobGeneration === 0, "probe_child_dispatch_generation_unproved")
-    const childJobId = subagentDispatchJobId(plan.taskId, childJobGeneration)
-    await waitForOwnerBuild("probe_child_delivery_held", async () => {
-      const childJob = await childQueue.getJob(childJobId)
-      if (!childJob) return undefined
-      ownerBuildCheck(childJob.id === childJobId && childJob.data.taskId === plan.taskId
-        && childJob.data.sessionId === probe.sessionId && childJob.data.rootTaskId === plan.rootTaskId
-        && ["paused", "waiting"].includes(await childJob.getState()) && childJob.attemptsStarted === 0,
-      "probe_child_delivery_not_held")
-      return childJob
-    }, workerB)
+
+    stage = "immutable_snapshot_restart_replay"
+    const workerC = startOwnerBuildWitnessWorker({ mode: "native-v3-c", ...probeMode, probeTurnId: probe.turnId,
+      probeRootTaskId: plan.rootTaskId, probeTaskId: plan.taskId, probeWaitId: probeWait.id }, ownerId, source.sessionId)
+    workers.push(workerC)
+    await ownerBuildMarker(workerC, "OWNER_BUILD_NOMINATOR_ATTESTED")
+    await ownerBuildMarker(workerC, "OWNER_BUILD_READY")
+    ownerBuildCheck(workerC.process.pid && ![workerA.process.pid, workerB.process.pid].includes(workerC.process.pid)
+      && await queue.isPaused() && await childQueue.isPaused(), "distinct_snapshot_worker_unproved")
+    buildWitnessCommand(workerC, "arm-probe")
+    await ownerBuildMarker(workerC, "OWNER_BUILD_PROBE_ARMED")
     await childQueue.resume()
-    await ownerBuildMarker(workerB, "OWNER_BUILD_CHILD_RESULT_VERIFIED")
-    await waitBuildTurnParked(observer, probe, workerB, "completed")
+    await ownerBuildMarker(workerC, "OWNER_BUILD_REPLAYED")
+    await ownerBuildMarker(workerC, "OWNER_BUILD_CHILD_RESULT_VERIFIED")
+    await waitBuildTurnParked(observer, probe, workerC, "completed")
+    const replay = await readOwnerBuildPlannerSnapshot(observer, probe, [source, retained])
+    ownerBuildCheck(replay.snapshot.taskId === parkedProbe.rootTaskId
+      && (["snapshot", "counts"] as const).every(key => {
+        const before = original[key], after = replay[key]
+        return before.id === after.id && before.idempotencyKey === after.idempotencyKey && before.sequence === after.sequence
+          && canonicalJson(before.payload) === canonicalJson(after.payload)
+      }), "native_snapshot_or_counts_replaced")
     const completedChild = await readOwnerBuildFreshChildCompletion(observer, probe, plan.taskId, probeJobId)
     const completedDispatches = await readOwnerBuildChildDispatches(observer, ownerId, probeSessionId)
     const completedJob = await childQueue.getJob(childJobId)
@@ -2562,7 +2838,8 @@ async function runOwnerBuildRestartWitness(): Promise<void> {
       && completedDispatches.length === 1 && completedDispatches[0]?.outboxId === publishedDispatch.outboxId
       && completedDispatches[0]?.taskId === plan.taskId && completedDispatches[0]?.attemptCount === 1
       && completedDispatches[0]?.publishedAt !== null && completedDispatches[0]?.lastError === null
-      && completedJob?.id === childJobId && completedJob.attemptsStarted === 1 && await completedJob.getState() === "completed",
+      && completedJob?.id === childJobId && completedJob.timestamp === heldChild.timestamp
+      && completedJob.attemptsStarted === 1 && await completedJob.getState() === "completed",
     "probe_child_final_delivery_unproved")
 
     const warmedGeneration = String(BigInt(invalidatedGeneration) + 1n)
@@ -2579,11 +2856,11 @@ async function runOwnerBuildRestartWitness(): Promise<void> {
     })
 
     stage = "cold_after_source_exit"
-    buildWitnessCommand(workerB, "arm-cold")
-    await ownerBuildMarker(workerB, "OWNER_BUILD_COLD_ARMED")
+    buildWitnessCommand(workerC, "arm-cold")
+    await ownerBuildMarker(workerC, "OWNER_BUILD_COLD_ARMED")
     const cold = await web.start(ownerId, coldSessionId, OBJECTIVE)
-    await ownerBuildMarker(workerB, "OWNER_BUILD_COLD_HISTORY_UNAVAILABLE")
-    const coldAnchor = await waitBuildTurnParked(observer, cold, workerB)
+    await ownerBuildMarker(workerC, "OWNER_BUILD_COLD_HISTORY_UNAVAILABLE")
+    const coldAnchor = await waitBuildTurnParked(observer, cold, workerC)
     const coldAdvance = await explicitOwnerBuildIntent(observer, coldAnchor, "advance", consent)
     jobIds.add(coldAdvance.binding.id)
     const coldData = coldAdvance.binding.data
@@ -2614,8 +2891,12 @@ async function runOwnerBuildRestartWitness(): Promise<void> {
       && coldAfterData.semanticsVersion === explicitBuildSemantics && coldAfterData.kind === "advance"
       && coldAfterData.expectedConsentVersion === consent && coldAfterData.expectedSourceGeneration === warmedGeneration
       && await explicitOwnerBuildIntentHeld(queue, coldAfter), "cold_request_published_or_replaced")
-    await joinOwnerBuildWorker(workerB, true)
+    await joinOwnerBuildWorker(workerC, true)
   } catch (error: unknown) {
+    if (stage.startsWith("replay_lock_contention:") && !(error instanceof OwnerBuildWitnessError)) {
+      console.error(JSON.stringify({ diagnostic: "owner_build_v3_replay_operation_failed",
+        phase: stage.slice("replay_lock_contention:".length), ...ownerBuildErrorDiagnostic(error) }))
+    }
     failure ??= stage + ":" + (error instanceof OwnerBuildWitnessError ? error.message : "operation_failed")
   } finally {
     if (wasPaused !== undefined) await cleanupStep("pause", () => queue.pause())
@@ -2626,13 +2907,8 @@ async function runOwnerBuildRestartWitness(): Promise<void> {
     if (wasPaused !== undefined && cleanupFailures.length === 0) {
       await cleanupStep("owned_work", async () => {
         await collectExplicitOwnerBuildCleanup(observer, queue, legacyQueue, redis, jobIds, userIds, sessionIds)
-        if (ownedSource) {
-          const dispatches = sourceDispatches ?? await readOwnerBuildChildDispatches(observer, ownedSource.userId, ownedSource.sessionId)
-          await cleanOwnerBuildChildJobs(childQueue, redis, ownedSource.sessionId, dispatches)
-        }
-        if (ownedProbeSessionId && ownedSource) {
-          const dispatches = probeDispatches ?? await readOwnerBuildChildDispatches(observer, ownedSource.userId, ownedProbeSessionId)
-          await cleanOwnerBuildChildJobs(childQueue, redis, ownedProbeSessionId, dispatches)
+        for (const [sessionId, { userId, dispatches }] of childScopes) {
+          await cleanOwnerBuildChildJobs(childQueue, redis, sessionId, dispatches ?? await readOwnerBuildChildDispatches(observer, userId, sessionId))
         }
         await cleanOwnerBuildWitnessWork(observer, queue, redis, jobIds, userIds, sessionIds)
       })

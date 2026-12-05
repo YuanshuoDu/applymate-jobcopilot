@@ -642,7 +642,7 @@ async function startRuntime(firstWorker) {
             COALESCE(SUM(CASE WHEN jsonb_typeof(event."payload"->'outcomes')='array'
               THEN jsonb_array_length(event."payload"->'outcomes') ELSE 0 END),0)::int AS "snapshotOutcomes"
             FROM "agent_turns" turn LEFT JOIN "agent_events" event ON event."sessionId"=turn."sessionId"
-              AND event."turnId"=turn."id" AND event."type"='agent.plan.root_task_history_memory_snapshot'
+              AND event."turnId"=turn."id" AND event."type"='agent.plan.root_task_history_memory_snapshot' AND substring(event."idempotencyKey" from '^root-task-history-objective-snapshot:(.*):[0-9a-f]{64}:v2$')=turn."sessionId"
             WHERE turn."id"=$1`, [input.turnId])
           let contextFailure
           let contextProjectionValid = false
