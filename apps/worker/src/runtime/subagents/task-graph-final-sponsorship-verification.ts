@@ -4,6 +4,7 @@ import { readNativeVerificationControlTasks, type NativeVerificationControlTask 
 import { readCurrentSponsorshipReviewWithClient } from "./sponsorship-review-current-reader.js"
 import { resolveRootTaskSponsorshipTargetCountry } from "../context/root-task-objective.js"
 import { validateRoleResult } from "./role-results.js"
+import { isSafeSponsorshipJobLabel, numberedSponsorshipJobLabel, readOwnedSponsorshipJobLabelWithClient } from "./task-graph-final-sponsorship-label.js"
 import type { TaskGraphReadScope } from "./task-graph-command-port.js"
 import type { LoadedGraph } from "./task-graph-pg-state.js"
 import type { TaskGraphFinalSummary } from "./task-graph-final-summary.js"
@@ -11,11 +12,13 @@ import type { TaskGraphFinalSummary } from "./task-graph-final-summary.js"
 export type FinalSponsorshipStatus = "supported" | "not_supported" | "unavailable"
 export type FinalSponsorshipVerification = Readonly<{
   statuses: readonly FinalSponsorshipStatus[]
+  labels: readonly string[]
   proofDigests: readonly string[]
 }>
 
-const FINAL_SPONSORSHIP_STATUSES = Symbol("task_graph_final_sponsorship_statuses")
-type SummaryWithFinalSponsorship = TaskGraphFinalSummary & Readonly<{ [FINAL_SPONSORSHIP_STATUSES]?: readonly FinalSponsorshipStatus[] }>
+export type FinalSponsorshipDisplayRow = Readonly<{ label: string; status: FinalSponsorshipStatus }>
+const FINAL_SPONSORSHIP_ROWS = Symbol("task_graph_final_sponsorship_rows")
+type SummaryWithFinalSponsorship = TaskGraphFinalSummary & Readonly<{ [FINAL_SPONSORSHIP_ROWS]?: readonly FinalSponsorshipDisplayRow[] }>
 type Queryable = Pick<pg.PoolClient, "query">
 type Row = Record<string, unknown>
 type CurrentScout = Readonly<{ taskId: string; attempt: number; jobs: ReadonlySet<string> }>
@@ -49,8 +52,9 @@ export async function readFinalSponsorshipVerification(input: FinalSponsorshipVe
     const list = byJob.get(target.jobId) ?? []
     list.push(item); byJob.set(target.jobId, list)
   }
-  const statuses: FinalSponsorshipStatus[] = [], proofDigests: string[] = []
-  for (const [jobId, items] of [...byJob].sort(([left], [right]) => left.localeCompare(right))) {
+  const statuses: FinalSponsorshipStatus[] = [], labels: string[] = [], proofDigests: string[] = []
+  const orderedJobs = [...byJob].sort(([left], [right]) => left.localeCompare(right))
+  for (const [index, [jobId, items]] of orderedJobs.entries()) {
     const item = items.length === 1 ? items[0] : undefined
     const target = item?.control.target
     let status: FinalSponsorshipStatus = "unavailable"
@@ -73,10 +77,20 @@ export async function readFinalSponsorshipVerification(input: FinalSponsorshipVe
         } catch { status = "unavailable" }
       }
     }
+    const rawLabel = await readOwnedSponsorshipJobLabelWithClient(input.client, {
+      userId: input.scope.userId, jobId,
+      protectedIds: [input.scope.userId, input.scope.sessionId, input.scope.turnId, input.scope.rootTaskId,
+        jobId,
+        ...(item ? [item.taskId, item.control.target.kind === "sponsorship_source" ? item.control.target.scoutTaskId : ""] : [])],
+    })
+    const label = numberedSponsorshipJobLabel(index + 1, rawLabel)
+    if (!label || !isSafeSponsorshipJobLabel(label)) throw new Error("task_graph_final_sponsorship_label_invalid")
+    if (!rawLabel) { status = "unavailable"; reviewDigest = null }
     statuses.push(status)
-    proofDigests.push(privateProofDigest(input, jobId, item, country.status === "valid" ? country.sponsorshipTargetCountry.countryCode : null, status, reviewDigest))
+    labels.push(label)
+    proofDigests.push(privateProofDigest(input, jobId, item, country.status === "valid" ? country.sponsorshipTargetCountry.countryCode : null, status, reviewDigest, label))
   }
-  return { statuses, proofDigests }
+  return { statuses: Object.freeze(statuses), labels: Object.freeze(labels), proofDigests: Object.freeze(proofDigests) }
 }
 
 export async function hasFinalSponsorshipControls(client: Queryable, scope: TaskGraphReadScope): Promise<boolean> {
@@ -92,18 +106,39 @@ export async function hasFinalSponsorshipControls(client: Queryable, scope: Task
   return result.rows.length === 1
 }
 
-/** Carries only fixed labels on a non-JSON symbol so private proof never enters final text or persisted JSON. */
+/** Carries bounded owner-scoped labels and fixed statuses on a non-JSON symbol. */
 export function withFinalSponsorshipStatuses(summary: TaskGraphFinalSummary, verification?: FinalSponsorshipVerification): TaskGraphFinalSummary {
   if (!verification) return summary
+  if (!dense(verification.statuses) || !dense(verification.labels) || !dense(verification.proofDigests)
+    || verification.statuses.length === 0 || verification.statuses.length > 8
+    || verification.labels.length !== verification.statuses.length || verification.proofDigests.length !== verification.statuses.length
+    || verification.statuses.some(status => !isFinalSponsorshipStatus(status))
+    || verification.labels.some(label => !isSafeSponsorshipJobLabel(label))
+    || verification.proofDigests.some(digest => typeof digest !== "string" || !/^sha256:[a-f0-9]{64}$/.test(digest))) {
+    throw new Error("task_graph_final_sponsorship_projection_invalid")
+  }
   const next = { ...summary } as SummaryWithFinalSponsorship
-  Object.defineProperty(next, FINAL_SPONSORSHIP_STATUSES, { value: Object.freeze([...verification.statuses]), enumerable: false })
+  const rows = verification.statuses.map((status, index) => Object.freeze({ label: verification.labels[index] ?? "", status }))
+  Object.defineProperty(next, FINAL_SPONSORSHIP_ROWS, { value: Object.freeze(rows), enumerable: false })
   return next
 }
 
 export function readFinalSponsorshipStatuses(summary: TaskGraphFinalSummary): readonly FinalSponsorshipStatus[] | null | undefined {
-  const value = (summary as SummaryWithFinalSponsorship)?.[FINAL_SPONSORSHIP_STATUSES]
+  const rows = readFinalSponsorshipRows(summary)
+  return rows === undefined ? undefined : rows === null ? null : rows.map(row => row.status)
+}
+
+export function readFinalSponsorshipRows(summary: TaskGraphFinalSummary): readonly FinalSponsorshipDisplayRow[] | null | undefined {
+  const value = (summary as SummaryWithFinalSponsorship)?.[FINAL_SPONSORSHIP_ROWS]
   if (value === undefined) return undefined
-  return dense(value) && value.every(isFinalSponsorshipStatus) ? value : null
+  if (!dense(value)) return null
+  const rows: FinalSponsorshipDisplayRow[] = []
+  for (const item of value) {
+    if (!item || typeof item !== "object" || Object.keys(item).sort().join(",") !== "label,status"
+      || !isSafeSponsorshipJobLabel(item.label) || !isFinalSponsorshipStatus(item.status)) return null
+    rows.push(item)
+  }
+  return Object.freeze(rows)
 }
 
 export function formatFinalSponsorshipStatuses(value: readonly FinalSponsorshipStatus[] | null | undefined): string | null {
@@ -112,6 +147,18 @@ export function formatFinalSponsorshipStatuses(value: readonly FinalSponsorshipS
   const counts = { supported: 0, not_supported: 0, unavailable: 0 }
   for (const status of value) counts[status] += 1
   return `Sponsorship review status: supported ${counts.supported}, not supported ${counts.not_supported}, unavailable ${counts.unavailable}. Listing text only; not employer policy or eligibility.`
+}
+
+export function formatFinalSponsorshipRows(value: readonly FinalSponsorshipDisplayRow[] | null | undefined): readonly string[] {
+  if (value === undefined) return []
+  if (!value) return ["Per-job sponsorship review status unavailable (summary details are inconsistent)."]
+  if (value.length === 0) return []
+  if (value.length > 8 || !dense(value) || value.some(item => !item || typeof item !== "object"
+    || Object.keys(item).sort().join(",") !== "label,status"
+    || !isSafeSponsorshipJobLabel(item.label) || !isFinalSponsorshipStatus(item.status))) {
+    return ["Per-job sponsorship review status unavailable (summary details are inconsistent)."]
+  }
+  return value.map(({ label, status }) => `${label}: ${status === "not_supported" ? "not supported" : status}`)
 }
 
 function currentScouts(loaded: LoadedGraph): Map<string, CurrentScout> {
@@ -135,11 +182,11 @@ async function readSponsorshipControls(client: Queryable, scope: TaskGraphReadSc
 }
 
 function privateProofDigest(input: FinalSponsorshipVerificationInput, jobId: string, item: SponsorshipControl | undefined,
-  countryCode: string | null, status: FinalSponsorshipStatus, reviewDigest: string | null): string {
+  countryCode: string | null, status: FinalSponsorshipStatus, reviewDigest: string | null, label: string): string {
   const target = item?.control.target
-  return `sha256:${digestNativeVerificationValue({ schemaVersion: "agent-harness.v2.final-sponsorship-verification.v1",
+  return `sha256:${digestNativeVerificationValue({ schemaVersion: "agent-harness.v2.final-sponsorship-verification.v2",
     graphRevision: input.graphRevision, owner: input.scope, rootAttemptCount: input.rootAttemptCount, jobId, countryCode,
-    status, reviewDigest, reviewerTaskId: item?.taskId ?? null, reviewerAttempt: item?.attemptCount ?? null,
+    status, reviewDigest, label, reviewerTaskId: item?.taskId ?? null, reviewerAttempt: item?.attemptCount ?? null,
     target: target?.kind === "sponsorship_source" ? target : null })}`
 }
 

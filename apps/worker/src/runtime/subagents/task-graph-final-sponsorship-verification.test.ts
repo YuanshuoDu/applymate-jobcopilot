@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest"
-import { withFinalSponsorshipStatuses, readFinalSponsorshipStatuses, formatFinalSponsorshipStatuses,
+import { withFinalSponsorshipStatuses, readFinalSponsorshipRows, readFinalSponsorshipStatuses, formatFinalSponsorshipRows, formatFinalSponsorshipStatuses,
   readFinalSponsorshipVerification } from "./task-graph-final-sponsorship-verification.js"
 import type { LoadedGraph } from "./task-graph-pg-state.js"
 import type { TaskGraphFinalSummary } from "./task-graph-final-summary.js"
@@ -16,9 +16,24 @@ const scope = { userId: "user-1", sessionId: "session-1", turnId: "turn-1", root
 
 describe("final sponsorship verification projection", () => {
   it("keeps private proof digests out of JSON while rendering only fixed labels", () => {
-    const binding = withFinalSponsorshipStatuses(summary, { statuses: ["supported", "not_supported", "unavailable"], proofDigests: ["sha256:proof"] })
+    const binding = withFinalSponsorshipStatuses(summary, {
+      statuses: ["supported", "not_supported", "unavailable"],
+      labels: ["Job 1 — Acme — Engineer", "Job 2 — Acme — Engineer", "Job 3 — listing details unavailable"],
+      proofDigests: [`sha256:${"a".repeat(64)}`, `sha256:${"b".repeat(64)}`, `sha256:${"c".repeat(64)}`],
+    })
     expect(readFinalSponsorshipStatuses(binding)).toEqual(["supported", "not_supported", "unavailable"])
-    expect(JSON.stringify(binding)).not.toContain("proof")
+    expect(readFinalSponsorshipRows(binding)).toEqual([
+      { label: "Job 1 — Acme — Engineer", status: "supported" },
+      { label: "Job 2 — Acme — Engineer", status: "not_supported" },
+      { label: "Job 3 — listing details unavailable", status: "unavailable" },
+    ])
+    expect(formatFinalSponsorshipRows(readFinalSponsorshipRows(binding))).toEqual([
+      "Job 1 — Acme — Engineer: supported",
+      "Job 2 — Acme — Engineer: not supported",
+      "Job 3 — listing details unavailable: unavailable",
+    ])
+    expect(JSON.stringify(binding)).not.toContain("a".repeat(64))
+    expect(JSON.stringify(binding)).not.toContain("Job 1")
     expect(formatFinalSponsorshipStatuses(readFinalSponsorshipStatuses(binding))).toBe(
       "Sponsorship review status: supported 1, not supported 1, unavailable 1. Listing text only; not employer policy or eligibility.")
   })
@@ -33,7 +48,19 @@ describe("final sponsorship verification projection", () => {
   it("leaves a summary without a private verification projection unchanged", () => {
     expect(readFinalSponsorshipStatuses(summary)).toBeUndefined()
     expect(formatFinalSponsorshipStatuses(undefined)).toBeNull()
+    expect(formatFinalSponsorshipRows(undefined)).toEqual([])
     expect(withFinalSponsorshipStatuses(summary)).toBe(summary)
+  })
+
+  it("rejects labels or proof rows that are not in one-to-one fixed projection", () => {
+    expect(() => withFinalSponsorshipStatuses(summary, {
+      statuses: ["supported"], labels: ["Job 1 — Acme — Engineer"], proofDigests: [],
+    })).toThrow("task_graph_final_sponsorship_projection_invalid")
+    expect(() => withFinalSponsorshipStatuses(summary, {
+      statuses: ["supported"], labels: ["Job 1 — bad.example"], proofDigests: [`sha256:${"a".repeat(64)}`],
+    })).toThrow("task_graph_final_sponsorship_projection_invalid")
+    expect(formatFinalSponsorshipRows([{ label: "Job 1 — bad.example", status: "supported" }]))
+      .toEqual(["Per-job sponsorship review status unavailable (summary details are inconsistent)."])
   })
 
   it("rejects a malformed sponsorship marker instead of bypassing final verification", async () => {

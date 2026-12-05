@@ -11,7 +11,8 @@ import type { SelectedJobBatchFinalOutcome } from "./selected-job-batch-final-ou
 import { buildFinalExecutionFailureOutcomes, readFinalExecutionFailureOutcomes } from "./task-graph-final-failure-outcomes.js"
 import type { TaskGraphExecutionFailureCategory } from "./task-graph-failure-category.js"
 import { persistedSponsorshipWaitObservations } from "./sponsorship-durable-wait.js"
-import { readFinalSponsorshipStatuses, withFinalSponsorshipStatuses, type FinalSponsorshipVerification } from "./task-graph-final-sponsorship-verification.js"
+import { readFinalSponsorshipRows, readFinalSponsorshipStatuses, withFinalSponsorshipStatuses,
+  type FinalSponsorshipVerification } from "./task-graph-final-sponsorship-verification.js"
 
 export const TASK_GRAPH_FINAL_SUMMARY_BINDING: unique symbol = Symbol("task_graph_final_summary_binding")
 
@@ -160,6 +161,7 @@ export function sameTaskGraphFinalSummaryBinding(
       || JSON.stringify(left.resolvedRepairTaskIds) !== JSON.stringify(right.resolvedRepairTaskIds)
       || JSON.stringify(leftBatch) !== JSON.stringify(rightBatch) || JSON.stringify(left.sponsorshipFinalProofDigests) !== JSON.stringify(right.sponsorshipFinalProofDigests)
       || JSON.stringify(readFinalSponsorshipStatuses(left.summary)) !== JSON.stringify(readFinalSponsorshipStatuses(right.summary))
+      || JSON.stringify(readFinalSponsorshipRows(left.summary)) !== JSON.stringify(readFinalSponsorshipRows(right.summary))
       || left.summary.graphRevision !== left.graphRevision || right.summary.graphRevision !== right.graphRevision) return false
     return JSON.stringify(left.summary) === JSON.stringify(right.summary)
   }
