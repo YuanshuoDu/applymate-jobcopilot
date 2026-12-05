@@ -1,6 +1,6 @@
 'use client'
 
-import React, { useMemo } from 'react'
+import React from 'react'
 
 import { useI18n } from '@/lib/i18n'
 
@@ -9,7 +9,7 @@ import { ChildWorkerAttachView, type ChildWorkerTask } from './ChildWorkerAttach
 import { AgentTaskWaitDetailsCard } from './AgentTaskWaitDetailsCard'
 import { SelectedWorkerDraftArtifact, selectedWorkerDraftDisclosureKey, selectedWorkerDraftForSelection } from './SelectedWorkerDraftArtifact'
 import { EvidenceSummary, statusLabel } from './agent-supervisor-evidence'
-import { taskInterruptEventVersion, TaskInterruptControl, flattenTaskTree } from './TaskTreePanel'
+import { taskInterruptEventVersion, TaskInterruptControl } from './TaskTreePanel'
 import { projectSelectedTaskInterrupt, type SupervisorTurnSummary } from './task-tree-projection'
 import type { TimelineItem } from './timeline-reducer'
 import type { TaskTreeNode } from './types'
@@ -23,9 +23,10 @@ export interface SelectedTaskDetailsPanelProps {
   readonly tasks: readonly ChildWorkerTask[]
   readonly turns: readonly SupervisorTurnSummary[]
   readonly items: readonly TimelineItem[]
-  readonly treeNodes: readonly TaskTreeNode[]
   readonly lifecycleRevision: number
   readonly onSelectNode: (id: string) => void
+  readonly onOpenWaitTarget: (parent: ChildWorkerTask, taskId: string, targetIds: readonly string[]) => Promise<'selected' | 'unavailable' | 'stale'>
+  readonly onWaitScopeChange: (parent: ChildWorkerTask, targetIds: readonly string[], stateKey: string) => void
   readonly onReturnToCurrent: () => void
   readonly onAccepted: () => void
   readonly onConflict: () => void | Promise<void>
@@ -34,15 +35,11 @@ export interface SelectedTaskDetailsPanelProps {
 export function SelectedTaskDetailsPanel(props: SelectedTaskDetailsPanelProps) {
   const { t } = useI18n()
   const { selectedNode, selectedWorker } = props
-  const taskNodeIds = useMemo(() => new Set(flattenTaskTree(props.treeNodes)
-    .filter(node => node.kind === 'task').map(node => node.id.slice('task:'.length))), [props.treeNodes])
   if (!selectedNode) return null
   const interrupt = projectSelectedTaskInterrupt(props.tasks, props.turns, selectedNode, props.items)
   const interruptVersion = interrupt ? taskInterruptEventVersion(props.items, interrupt.task.id) : null
   const selectedTaskId = selectedNode.kind === 'task' ? selectedNode.id.slice('task:'.length) : undefined
   const writerDraft = selectedWorkerDraftForSelection(props.sessionId, selectedNode, selectedWorker, props.tasks)
-  const selectTarget = (taskId: string) => selectAuthorizedWaitTarget(taskId, taskNodeIds, props.onSelectNode)
-
   return (
     <section className="agent-supervisor-selection" aria-label={selectedNode.label} data-agent-supervisor-selection="true">
       <div style={{ display: 'grid', gap: 4 }}>
@@ -53,8 +50,8 @@ export function SelectedTaskDetailsPanel(props: SelectedTaskDetailsPanelProps) {
       </div>
       {selectedWorker && <AgentTaskWaitDetailsCard
         key={`${props.sessionId}:${selectedWorker.id}`} sessionId={props.sessionId} parent={selectedWorker}
-        lifecycleRevision={props.lifecycleRevision} selectedTaskId={selectedTaskId} taskNodeIds={taskNodeIds}
-        onSelectTarget={selectTarget}
+        lifecycleRevision={props.lifecycleRevision} selectedTaskId={selectedTaskId}
+        onSelectTarget={props.onOpenWaitTarget} onWaitScopeChange={props.onWaitScopeChange}
       />}
       {writerDraft && <SelectedWorkerDraftArtifact
         key={selectedWorkerDraftDisclosureKey(props.sessionId, writerDraft)}
@@ -70,8 +67,4 @@ export function SelectedTaskDetailsPanel(props: SelectedTaskDetailsPanelProps) {
       />}
     </section>
   )
-}
-
-export function selectAuthorizedWaitTarget(taskId: string, taskNodeIds: ReadonlySet<string>, onSelectNode: (id: string) => void): void {
-  if (taskNodeIds.has(taskId)) onSelectNode(`task:${taskId}`)
 }

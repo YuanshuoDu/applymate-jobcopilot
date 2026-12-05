@@ -10,10 +10,14 @@ import type { GraphIdentityScope, LoadedGraph } from "./task-graph-pg-state.js"
 import { emptyAnalystCoverageDigest, hasNoCurrentAttemptTaskGraphToolReceipts } from "./task-graph-empty-analyst-proof.js"
 import { parseStoredTaskGraphVerificationReport, TASK_GRAPH_EMPTY_ANALYST_VERIFIER_VERSION } from "./task-graph-verification-report.js"
 import { canonicalTaskGraphJson } from "./task-graph-snapshot.js"
-import { verifyCompletedScoutDependencies } from "./task-graph-pg-completed-dependency-verification.js"
+import { readTaskGraphAnalystLocationAuthority, verifyCompletedTaskGraphAnalystLocation,
+  verifyTaskGraphAnalystLocationDependencies } from "./task-graph-pg-analyst-location-verification.js"
+import { loadTaskGraphVerificationReceipts } from "./task-graph-pg-verification-receipts.js"
 import { loadTaskGraphDependencyResults } from "./task-graph-pg-dependency-context-loader.js"
 import { validateRoleResult } from "./role-results.js"
 import { taskGraphResultDigest, type TaskGraphVerificationScope } from "./task-graph-pg-verification.js"
+import { taskGraphHasScoutJobDescriptionWitness, taskGraphJobDescriptionConflict, taskGraphJobDescriptionDependencyNodeKeys,
+  taskGraphJobDescriptionWitnesses, type TaskGraphJobDescriptionWitnesses } from "./task-graph-job-description-proof.js"
 
 type Queryable = Pick<pg.PoolClient, "query">
 type Row = Record<string, unknown>
@@ -28,15 +32,30 @@ export async function revalidateTaskGraphDependencyBindings(client: Queryable, s
     const task = loaded.tasks.get(node.taskId), result = parseObject(task?.result)
     const storedValue = parseObject(result?.taskGraphVerificationReport)
     const keys = taskGraphVerificationDependencyNodeKeys(node.verification!)
+    const authority = node.templateId === "analyst" && task?.status === "completed"
+      ? await readTaskGraphAnalystLocationAuthority(client, scope, loaded, node) : { status: "not_required" as const }
+    if (authority.status === "invalid_required" || authority.status === "bound" && (!keys.length || !storedValue)) {
+      throw new Error("task_graph_verification_report_invalid")
+    }
     if (!keys.length && !storedValue?.dependencyBindings) continue
     if (!result || !Object.hasOwn(result, "taskGraphVerificationReport")) continue
     const report = parseStoredTaskGraphVerificationReport(result.taskGraphVerificationReport, node.verification!.criteria.map(item => item.id), keys)
     if (!report) throw new Error("task_graph_verification_report_invalid")
+    if (authority.status === "bound" && report.status !== "passed") throw new Error("task_graph_verification_report_invalid")
     if (report.status !== "passed" && !report.dependencyBindings) continue
-    const proof = await verifyCompletedScoutDependencies(client, scope, snapshot, node)
+    const proof = await verifyTaskGraphAnalystLocationDependencies(client, scope, snapshot, node, authority)
     if (!proof || !report.dependencyBindings
       || canonicalTaskGraphJson(report.dependencyBindings) !== canonicalTaskGraphJson(proof.bindings)) {
       throw new Error("task_graph_verification_report_invalid")
+    }
+    if (authority.status === "bound") {
+      const attemptCount = Number(task?.attemptCount)
+      if (!task || task.role !== "analyst" || task.failureReason !== null || !Number.isSafeInteger(attemptCount) || attemptCount < 1
+        || !await verifyCompletedTaskGraphAnalystLocation(client, { scope: { ...scope, taskId: node.taskId, attemptCount }, snapshot,
+          node, authority, dependencies: proof, structuredResult: result.structuredResult, report })) {
+        throw new Error("task_graph_verification_report_invalid")
+      }
+      continue
     }
     if (report.verifierVersion === TASK_GRAPH_EMPTY_ANALYST_VERIFIER_VERSION) {
       if (!task) throw new Error("task_graph_verification_report_invalid")
@@ -45,6 +64,16 @@ export async function revalidateTaskGraphDependencyBindings(client: Queryable, s
     }
     if (report.status === "passed") {
       if (!task) throw new Error("task_graph_verification_report_invalid")
+      if (node.templateId === "analyst" && task.role === "analyst") {
+        let conflict: boolean
+        try {
+          conflict = await hasPersistedAnalystDescriptionConflict(client, scope, task.id, Number(task.attemptCount),
+            result.structuredResult, node, proof.projections, proof.jobDescriptionWitnesses)
+        } catch { throw new Error("task_graph_verification_report_invalid") }
+        if (conflict) {
+          throw new Error("task_graph_verification_report_invalid")
+        }
+      }
       validateCurrentAnalyst(task, result, node, report, proof.projections)
     }
   }
@@ -55,6 +84,26 @@ export async function revalidateTaskGraphDependencyBindings(client: Queryable, s
     if (!composite?.repairComposite) throw new Error("task_graph_verification_report_invalid")
   }
   return loaded
+}
+
+async function hasPersistedAnalystDescriptionConflict(
+  client: Queryable,
+  scope: GraphIdentityScope,
+  taskId: string,
+  attemptCount: number,
+  structuredResult: unknown,
+  node: NonNullable<LoadedGraph["snapshot"]>["nodes"][number],
+  dependencies: ReadonlyMap<string, TaskGraphVerificationEvidenceProjection>,
+  scoutWitnesses: ReadonlyMap<string, TaskGraphJobDescriptionWitnesses>,
+): Promise<boolean> {
+  if (!node.verification || !Number.isSafeInteger(attemptCount) || attemptCount < 1) return false
+  const analyst = validateRoleResult(structuredResult, "analyst")
+  if (analyst.role !== "analyst") return false
+  const requiredScoutNodeKeys = taskGraphJobDescriptionDependencyNodeKeys(node.verification)
+  if (!taskGraphHasScoutJobDescriptionWitness({ analyst, dependencies, requiredScoutNodeKeys, scoutWitnesses })) return false
+  const receipts = await loadTaskGraphVerificationReceipts(client, { ...scope, taskId, attemptCount })
+  const analystWitnesses = taskGraphJobDescriptionWitnesses(receipts, analyst.findings.map(finding => finding.jobId), "analyst")
+  return taskGraphJobDescriptionConflict({ analyst, dependencies, requiredScoutNodeKeys, scoutWitnesses, analystWitnesses })
 }
 
 async function validateFailedEmptyAnalyst(

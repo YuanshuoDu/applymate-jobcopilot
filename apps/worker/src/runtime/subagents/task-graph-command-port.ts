@@ -1,40 +1,22 @@
-import type { PoolClient } from "pg"
 import type { TaskGraphProposal, TaskGraphReadiness, TaskGraphRepairOf } from "../planning/task-graph.js"
-import type { TaskGraphExecutionScope, TaskGraphScheduleInput, TaskGraphScheduleNode, TaskGraphScheduleReceipt, TaskGraphScheduledPrepareReceipt } from "./task-graph-schedule-input.js"
 import type { SubagentTaskStatus } from "./types.js"
+import type { TaskGraphExecutionScope } from "./task-graph-schedule-input.js"
 import {
   TASK_GRAPH_VERIFIER_VERSION,
   parseStoredTaskGraphVerificationReport,
   publicTaskGraphVerificationReport,
   type TaskGraphVerificationReport,
 } from "./task-graph-verification-report.js"
-import type { TaskGraphNativeCommandReceipt, TaskGraphNativeNodeView, TaskGraphNativeResultReceipt } from "./task-graph-native-command.js"
-import type { TaskGraphNativeCommandInput } from "./task-graph-native-request.js"
+import type { TaskGraphNativeNodeView, TaskGraphNativeResultReceipt } from "./task-graph-native-command.js"
 import type { TaskGraphResultProjection } from "./task-graph-result-projection-contract.js"
-import type { TaskGraphResultPage, TaskGraphResultPageRequest } from "./task-graph-result-page-contract.js"
-import type { TaskGraphDiscoveryRecoveryPage, TaskGraphDiscoveryRecoveryPageRequest } from "./task-graph-discovery-recovery-page-contract.js"
 import { ROLE_RESULT_SCHEMA } from "./role-results.js"
 import type { TaskGraphVerificationContract } from "../planning/task-graph-verification.js"
 import type { TaskGraphExecutionFailureCategory } from "./task-graph-failure-category.js"
 import type { TaskGraphStructuredOutputFailureCategory } from "./task-graph-structured-failure-category.js"
 import type { DiscoveryAttemptHealth } from "./child-discovery-attempt.js"
 import type { DiscoveryQueryFootprint } from "./child-discovery-query-footprint.js"
-import type { TaskGraphHistoricalDiscoveryPage, TaskGraphHistoricalDiscoveryPageRequest } from "./task-graph-historical-discovery-page-contract.js"
 import type { TaskGraphSourceCheckpoint, TaskGraphSourceIntentNode } from "./task-graph-pg-source-provenance.js"
-import type { TaskGraphScheduledAuditInput, TaskGraphScheduledAuditCompletionInput, TaskGraphScheduledAuditInvocationInput, TaskGraphScheduledAuditResumeInput, ScheduledAuditAppendReceipt, ScheduledAuditCompletionProof, ScheduledAuditInvocationProof, ScheduledAuditResumeContext } from "./scheduled-audit-contract.js"
-import type { ScheduledPostGatePlanningContext, TaskGraphScheduledPostGatePlanInput, TaskGraphScheduledPostGatePlanReadInput, ScheduledPostGateCompletionProof, ScheduledPostGateScheduleReceipt } from "./scheduled-post-gate-contract.js"
-import type { TaskGraphScoutRetirementInput, TaskGraphScoutRetirementResult } from "./task-graph-scout-retirement-contract.js"
 export type { TaskGraphExecutionScope, TaskGraphScheduleInput, TaskGraphScheduleNode, TaskGraphScheduleReceipt, TaskGraphScheduledPrepareReceipt, TaskGraphTaskTemplate } from "./task-graph-schedule-input.js"
-import type {
-  ScheduledAnalyzeCheckpointHandoff,
-  ScheduledGateCompletionProof,
-  ScheduledTaskGraphExecutionOwner,
-  TaskGraphScheduledGateCompletionInput,
-  TaskGraphScheduledGateInput,
-  TaskGraphScheduledGateResumeInput,
-  TaskGraphScheduledGateResumeReceipt,
-  TaskGraphScheduledPrepareInput,
-} from "./scheduled-gate-contract.js"
 export type {
   ScheduledAnalyzeCheckpointHandoff, ScheduledTaskGraphExecutionOwner, TaskGraphScheduledGateCompletionInput,
   TaskGraphScheduledGateInput, TaskGraphScheduledGateResumeInput, TaskGraphScheduledGateResumeReceipt, TaskGraphScheduledPrepareInput,
@@ -50,6 +32,7 @@ export type {
   TaskGraphNativeSpawnRequest,
 } from "./task-graph-native-command.js"
 export type { TaskGraphNativeCommandInput, TaskGraphNativeFollowupRequest, TaskGraphNativeRequest, TaskGraphNativeReplacementRequest } from "./task-graph-native-request.js"
+export type { TaskGraphCommandPort, TaskGraphKeepReconciliationReceipt } from "./task-graph-command-port-contract.js"
 export { TASK_GRAPH_VERIFIER_VERSION, parseStoredTaskGraphVerificationReport, publicTaskGraphVerificationReport } from "./task-graph-verification-report.js"
 export type { TaskGraphVerificationReport } from "./task-graph-verification-report.js"
 export { TASK_GRAPH_RESULT_PROJECTION_SCHEMA } from "./task-graph-result-projection-contract.js"
@@ -210,43 +193,3 @@ export class TaskGraphCommandError extends Error {
     this.name = "TaskGraphCommandError"
   }
 }
-export type TaskGraphKeepReconciliationReceipt = Readonly<{ decision: "keep"; revision: number; reconciledInputCount: number }>
-export type TaskGraphCommandPort = Readonly<{
-  appendAndSchedule(input: TaskGraphScheduleInput): Promise<TaskGraphScheduleReceipt>
-  /** Scheduled-only same-root append; production callers must fail closed if absent. */
-  appendScheduledPrepare?(input: TaskGraphScheduledPrepareInput): Promise<TaskGraphScheduledPrepareReceipt>
-  /** Server-only fixed Gate registration; never exposed to model planning. */
-  appendScheduledGate?(input: TaskGraphScheduledGateInput): Promise<TaskGraphScheduleReceipt>
-  /** Atomic private-answer acknowledgement, Gate requeue, lifecycle, and outbox write. */
-  resumeScheduledGateChoice?(input: TaskGraphScheduledGateResumeInput): Promise<TaskGraphScheduledGateResumeReceipt>
-  /** Re-loads strict Gate result/history and returns proof only after canonical completion validation. */
-  verifyScheduledGateCompletion?(input: TaskGraphScheduledGateCompletionInput): Promise<ScheduledGateCompletionProof | null>
-  /** Server-only fixed Audit registration and owner-fenced completion proof. */
-  appendScheduledAudit?(input: TaskGraphScheduledAuditInput): Promise<ScheduledAuditAppendReceipt>
-  verifyScheduledAuditCompletion?(input: TaskGraphScheduledAuditCompletionInput): Promise<ScheduledAuditCompletionProof | null>
-  readScheduledAuditInvocationProof?(input: TaskGraphScheduledAuditInvocationInput): Promise<ScheduledAuditInvocationProof | null>
-  readScheduledAuditResumeContext?(input: TaskGraphScheduledAuditResumeInput): Promise<ScheduledAuditResumeContext>
-  /** Root-only proof-gated post-Gate plan admission and restart rehydration. */
-  appendScheduledPostGatePlan?(input: TaskGraphScheduledPostGatePlanInput): Promise<ScheduledPostGateScheduleReceipt>
-  readScheduledPostGatePlanningContext?(input: TaskGraphScheduledPostGatePlanReadInput): Promise<ScheduledPostGatePlanningContext>
-  verifyScheduledPostGateCompletion?(input: TaskGraphScheduledPostGatePlanReadInput): Promise<ScheduledPostGateCompletionProof | null>
-  appendAndScheduleWithReconciliation?(input: TaskGraphScheduleInput, operation: import("./steering-reconciliation-contract.js").SteeringReconciliationOperation): Promise<TaskGraphScheduleReceipt>
-  reconcileSteering?(operation: import("./steering-reconciliation-contract.js").SteeringReconciliationOperation): Promise<TaskGraphKeepReconciliationReceipt>
-  /** Native root coordination is optional for legacy ports; production callers must fail closed if absent. */
-  appendNativeCoordination?(input: TaskGraphNativeCommandInput): Promise<TaskGraphNativeCommandReceipt>
-  readCurrent(scope: TaskGraphReadScope): Promise<TaskGraphCurrentState>
-  /** Reads current graph state using a caller-owned transaction and client. */
-  readCurrentWithClient?(client: PoolClient, scope: TaskGraphReadScope): Promise<TaskGraphCurrentState>
-  /** Root-only planning read with receipt-derived source intent and a private checkpoint for dependency promotion. */
-  readCurrentForPlanning?(scope: TaskGraphReadScope): Promise<TaskGraphPlanningCurrentState>
-  /** Reads planning provenance using a caller-owned transaction; checkpoint remains private to the context builder. */
-  readCurrentForPlanningWithClient?(client: PoolClient, scope: TaskGraphReadScope): Promise<TaskGraphPlanningCurrentState>
-  /** Reads one bounded advisory page from the current owner-fenced graph. */
-  readCurrentResultPage?(scope: TaskGraphReadScope, request: TaskGraphResultPageRequest): Promise<TaskGraphResultPage>
-  /** Reads unverified Scout IDs only from a reselected same-session prior Root. */
-  readHistoricalDiscoveryPage?(scope: TaskGraphExecutionScope, request: TaskGraphHistoricalDiscoveryPageRequest): Promise<TaskGraphHistoricalDiscoveryPage>
-  /** Reads bounded unverified canonical IDs from a failed ordinary Scout under the same owner fence. */
-  readCurrentDiscoveryRecoveryPage?(scope: TaskGraphReadScope, request: TaskGraphDiscoveryRecoveryPageRequest): Promise<TaskGraphDiscoveryRecoveryPage>
-  /** Private exact-leaf request only; model registration waits for terminal proof integration. */
-  requestSupersededScoutRetirement?(input: TaskGraphScoutRetirementInput): Promise<TaskGraphScoutRetirementResult>
-}>
