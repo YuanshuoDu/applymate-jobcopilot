@@ -11,7 +11,7 @@ import { PolicyEngine } from "../policy/engine.js"
 import { createWorkerToolRuntime } from "../tools/index.js"
 import { InMemoryToolLifecycleSink } from "../tools/lifecycle.js"
 import { createPgTurnEngineStore } from "../turns/turn-engine-store.js"
-import { TurnExecutionEventWriter, executeToolWithItems, type PersistedToolExecutionReceipt } from "../turns/turn-execution-events.js"
+import { TurnExecutionEventWriter, executeToolWithItems, publishFinalResponse, type PersistedToolExecutionReceipt } from "../turns/turn-execution-events.js"
 import type { TurnExecutionOptions, TurnExecutionStore } from "../turns/turn-execution-types.js"
 import { checkTaskGraphTerminalVerification } from "../turns/turn-execution-completion-gate.js"
 import { buildCognitiveActionAgenda } from "../turns/cognitive-action-agenda.js"
@@ -292,25 +292,63 @@ async function assertPersistedJobSourceProof(input: {
 }
 
 async function finishScout(input: {
+  pool: Pool
   tasks: PgSubagentTaskStore
+  store: ReturnType<typeof createPgTurnEngineStore>
+  router: ReturnType<typeof createWorkerToolRuntime>["router"]
   child: SubagentLease
   jobId: string
   candidateIndex: number
   url?: string
 }): Promise<void> {
   const evidenceId = `fixture-job-evidence-${input.candidateIndex}`
-  const result = {
-    status: "completed", stepCount: 1, toolCallCount: 1,
-    structuredResult: {
-      schemaVersion: ROLE_RESULT_SCHEMA, role: "scout", status: "completed",
-      candidates: [{ jobId: input.jobId, source: "greenhouse", url: input.url ?? `https://jobs.example.test/role-${input.candidateIndex + 1}`, evidenceIds: [evidenceId] }],
-      evidence: [{ id: evidenceId, kind: "job", ref: input.jobId, source: "greenhouse" }],
-      summary: "A saved job listing was read for this fixture.",
-    },
+  const structuredResult = {
+    schemaVersion: ROLE_RESULT_SCHEMA, role: "scout", status: "completed",
+    candidates: [{ jobId: input.jobId, source: "greenhouse", url: input.url ?? `https://jobs.example.test/role-${input.candidateIndex + 1}`, evidenceIds: [evidenceId] }],
+    evidence: [{ id: evidenceId, kind: "job", ref: input.jobId, source: "greenhouse" }],
+    summary: "A saved job listing was read for this fixture.",
   }
+  const finalText = JSON.stringify(structuredResult)
+  const identity = executionOwnerFence({ kind: "task", lease: input.child })
+  const stepRows = await input.pool.query<{ id: string; ordinal: number }>(`SELECT "id", "ordinal" FROM "agent_steps"
+    WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" = $3 AND "attempt" = $4 AND "status" = 'completed'
+    ORDER BY "ordinal" DESC LIMIT 1`, [input.child.sessionId, input.child.turnId, input.child.id, input.child.attemptCount])
+  const stepRow = stepRows.rows[0]
+  if (!stepRow) throw new Error(`Fixture Scout ${input.candidateIndex + 1} has no completed source step`)
+  const counts = await input.pool.query<{ stepCount: number; toolCallCount: number }>(`SELECT
+    (SELECT COUNT(*)::int FROM "agent_steps" WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" = $3
+      AND "attempt" = $4 AND "status" = 'completed') AS "stepCount",
+    (SELECT COUNT(*)::int FROM "agent_items" WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" = $3
+      AND "type" = 'tool_call' AND "status" = 'completed') AS "toolCallCount"`,
+  [input.child.sessionId, input.child.turnId, input.child.id, input.child.attemptCount])
+  const stepCount = Number(counts.rows[0]?.stepCount)
+  const toolCallCount = Number(counts.rows[0]?.toolCallCount)
+  if (!Number.isSafeInteger(stepCount) || stepCount < 1 || !Number.isSafeInteger(toolCallCount) || toolCallCount < 1) {
+    throw new Error(`Fixture Scout ${input.candidateIndex + 1} has incomplete durable execution counts`)
+  }
+  const now = new Date()
+  const options = toolOptions({ identity, store: input.store, router: input.router, actorRole: "subagent", capabilities: [] })
+  const finalResponse = finalizeTurn({ goal: input.child.goal, verification: { ok: true, evidenceRefs: [], businessChecks: [] },
+    terminalReason: "goal_satisfied", usage: { inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 }, stepCount, toolCallCount, response: finalText })
+  const finalItem = await publishFinalResponse(new TurnExecutionEventWriter(options), options, { id: stepRow.id, ordinal: stepRow.ordinal }, finalResponse, () => now)
+  const persistedFinal = await input.pool.query<{ stepId: string; type: string; status: string; phase: string | null; content: unknown }>(
+    `SELECT "stepId", "type", "status", "phase", "content" FROM "agent_items"
+      WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "taskId" = $4`,
+    [finalItem.id, input.child.sessionId, input.child.turnId, input.child.id])
+  expect(persistedFinal.rows).toHaveLength(1)
+  expect(persistedFinal.rows[0]).toMatchObject({ stepId: stepRow.id, type: "agent_message", status: "completed", phase: "final_answer" })
+  expect((persistedFinal.rows[0]?.content as { text?: unknown } | undefined)?.text).toBe(finalResponse.response)
+  const result = { status: "completed", stepCount, toolCallCount, finalItemId: finalItem.id,
+    finalText: finalResponse.response, structuredResult }
   const finished = await input.tasks.finish({ taskId: input.child.id, sessionId: input.child.sessionId,
     ownerId: input.child.ownerId, attemptCount: input.child.attemptCount, status: "completed", result, now: new Date() })
   if (finished !== "completed") throw new Error(`Fixture Scout ${input.candidateIndex + 1} did not finish`)
+  const saved = await input.pool.query<{ result: unknown }>(`SELECT "result" FROM "sub_agent_tasks"
+    WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "rootTaskId" = $4
+      AND "status" = 'completed' AND "attemptCount" = $5`,
+  [input.child.id, input.child.sessionId, input.child.turnId, input.child.rootTaskId, input.child.attemptCount])
+  expect(saved.rows).toHaveLength(1)
+  expect(saved.rows[0]?.result).toMatchObject({ finalItemId: finalItem.id, finalText: finalResponse.response })
 }
 
 async function executeSponsorshipAuditor(pool: Pool, input: Readonly<{ taskId: string; sessionId: string; rootTaskId: string; polarity?: "available" | "unavailable" }>): Promise<{
@@ -486,9 +524,12 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
         lease: currentRootLease, rootTaskId: root.id, rootAttemptCount: root.attemptCount, rootInputId: state.rootInputId,
         turnInput: state.turnInput, rootTaskObjective: { goal: root.goal, successCriteria: root.successCriteria },
         planningEnabled: true, selectedJobMode: false })
-      const context = await contextBuilder.build({ scope: state.scope, sessionId: value.sessionId, turnId: value.turnId,
+      const request = { scope: state.scope, sessionId: value.sessionId, turnId: value.turnId,
         stepId: step.id, snapshot, ...(step.ordinal === 0 && state.rootInputId ? { rootInputId: state.rootInputId } : {}),
-        now, taskId: root.id, steeringMarkerState: { active: state.steeringMarkers?.active ?? [] } })
+        rootContextInputId: state.rootInputId,
+        lease: { ownerId: currentRootLease.ownerId, leaseVersion: currentRootLease.leaseVersion, now },
+        now, taskId: root.id, steeringMarkerState: { active: state.steeringMarkers?.active ?? [] } }
+      const context = await contextBuilder.build(request)
       const receipt = buildCognitiveAgendaStepReceipt({ scope: { sessionId: value.sessionId, turnId: value.turnId, taskId: root.id, stepId: step.id },
         rootTaskId: root.id, agenda: buildCognitiveActionAgenda(context), context, previousReceipt: state.cognitiveAgendaReceipt,
         objectiveProgressGoalRevision: contextBuilder.objectiveProgressGoalRevision,
@@ -626,7 +667,7 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
         const child = childLeases[index]!
         const waitKey = `source-${index}`
         await suspendOnTask(child.id, waitKey)
-        await finishScout({ tasks, child, jobId: value.jobIds[index]!, candidateIndex: index })
+        await finishScout({ pool: db, tasks, store: engine, router: runtimeForScout().router, child, jobId: value.jobIds[index]!, candidateIndex: index })
         const restored = await resumeAfterWait(waitKey)
         const reviewTaskId = await requestReview(index, index === 0, restored.snapshot.toolObservations)
         await runAuditor(reviewTaskId, index === 0 ? "available" : "unavailable", String(index))
@@ -772,7 +813,7 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
         jobId: value.unlistedJobId, receipt: driftSourceReceipt })
       await engine.updateStep({ owner: driftIdentity, stepId: driftSourceStep.id, status: "completed", finishReason: "stop", errorCode: null,
         inputTokens: 1, outputTokens: 1, estimatedCostUsd: 0, now: new Date() })
-      await finishScout({ tasks, child: driftChild, jobId: value.unlistedJobId, candidateIndex: 2,
+      await finishScout({ pool: db, tasks, store: engine, router: runtimeForScout().router, child: driftChild, jobId: value.unlistedJobId, candidateIndex: 2,
         url: "https://jobs.example.test/unlisted" })
       await rejectStaleCandidateCommit(graphCandidate)
 
@@ -933,7 +974,7 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
         // matched set while its persisted original tool snapshot still lags.
         if (mode === "all" && !allPartialRaceApplied) {
           allPartialRaceApplied = true
-          await finishScout({ tasks, child: childLeases[0]!, jobId: value.jobIds[0], candidateIndex: 0 })
+          await finishScout({ pool: db, tasks, store: engine, router: runtime.router, child: childLeases[0]!, jobId: value.jobIds[0], candidateIndex: 0 })
         }
         return durable.wait(invocation)
       },
@@ -978,12 +1019,12 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
     expect(interleavedChildStep.ordinal).toBe(rootWaitStep.ordinal + 1)
     await engine.updateStep({ owner: completingChildIdentity, stepId: interleavedChildStep.id, status: "completed",
       finishReason: "stop", errorCode: null, inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0, now: new Date() })
-    await finishScout({ tasks, child: completingChild, jobId: value.jobIds[completingChildIndex]!, candidateIndex: completingChildIndex })
+    await finishScout({ pool: db, tasks, store: engine, router: runtime.router, child: completingChild, jobId: value.jobIds[completingChildIndex]!, candidateIndex: completingChildIndex })
     const resolver = await reconcileDurableWaits(db, { ownerId: `p3-sponsorship-private-resolver-${value.suffix}`, now: new Date() })
     expect(resolver.resolved).toBe(1)
     expect(resolver.woken).toBe(1)
     // any resolves on A; B can complete afterward without joining the matched set.
-    if (mode === "any") await finishScout({ tasks, child: childLeases[1]!, jobId: value.jobIds[1], candidateIndex: 1 })
+    if (mode === "any") await finishScout({ pool: db, tasks, store: engine, router: runtime.router, child: childLeases[1]!, jobId: value.jobIds[1], candidateIndex: 1 })
 
     currentRootLease = await claimTurnLease(db, { turnId: value.turnId, sessionId: value.sessionId,
       ownerId: `p3-sponsorship-private-resume-${value.suffix}` }, new Date(), 300_000)
