@@ -9,28 +9,29 @@ import { ApplicationSubmitFenceError, lockApplicationSubmitFence,
 import { readCompletedReviewedFillFiller, readSettledApprovedFillDependencyPark } from "../../queue/settled-approved-fill-dependency-park.js"
 import { ApprovalStoreError } from "../approval/types.js"
 import type { TurnLease } from "./lease.js"
-type Row = Record<string, unknown>
-type ApprovalInspector = Readonly<{ inspectSubmissionInTransaction(client: PoolClient, id: string, expected: ApplicationSubmitIdentity, now?: Date): Promise<AgentApproval | null> }>
+type Row = Record<string, unknown>; type ApprovalInspector = Readonly<{ inspectSubmissionInTransaction(client: PoolClient, id: string, expected: ApplicationSubmitIdentity, now?: Date): Promise<AgentApproval | null> }>
 export type ApprovedFillSettledTerminalProof = Readonly<{
   schemaVersion: "agent-harness.v2.approved-fill-settled-terminal-proof.v1"
   userId: string; sessionId: string; fillTurnId: string; rootTaskId: string; applicationTaskId: string; jobId: string
   turnOwnerId: string; turnLeaseVersion: number; turnLeaseStartedAt: string; turnLeaseExpiresAt: string; rootAttemptCount: number
   fillerTaskId: string; fillerAttemptCount: number; sourceTurnId: string; sourceGraphRevision: number; sourceRootTaskId: string
-  writerTaskId: string; reviewerTaskId: string; reviewerToolCallId: string; reviewHash: string
-  reviewedArtifactId: string; reviewedArtifactVersion: number; reviewedContentHash: string; sourceDigest: string; artifactHash: string
-  approvalId: string; approvalRevision: number; approvalScopeHash: string; approvalConsumedAt: string; materialHash: string; answersHash: string
-  workerTaskId: string; outboxId: string; submissionAttemptId: string; outboxPublishedAt: string
-  queuedEventId: string; executionId: string; startedEventId: string; settledEventId: string; terminalEventId: string
+  writerTaskId: string; reviewerTaskId: string; reviewerToolCallId: string; reviewHash: string; reviewedArtifactId: string
+  reviewedArtifactVersion: number; reviewedContentHash: string; sourceDigest: string; artifactHash: string; approvalId: string
+  approvalRevision: number; approvalScopeHash: string; approvalConsumedAt: string; materialHash: string; answersHash: string
+  workerTaskId: string; outboxId: string; submissionAttemptId: string; outboxPublishedAt: string; queuedEventId: string
+  executionId: string; startedEventId: string; settledEventId: string; terminalEventId: string
   terminalState: "completed"; attemptsMade: number; attempts: number; submittedResponsePresent: true
 }>
 type Input = Readonly<{ lease: TurnLease; rootTaskId: string; applicationTaskId: string; approvalId: string; approvals: ApprovalInspector; onTerminalObservation?: (event: Readonly<Row>) => void }>
-const HEX = /^[a-f0-9]{64}$/
-const EVENT_TYPES = ["submission_queued", "submission_execution_started", "submission_execution_settled", "submission_terminal_observed", "reviewed_application_fill_browser_started"]
+const HEX = /^[a-f0-9]{64}$/; const EVENT_TYPES = ["submission_queued", "submission_execution_started", "submission_execution_settled", "submission_terminal_observed", "reviewed_application_fill_browser_started"]
 export const parkedSettledFillProof = Symbol("parkedSettledFillProof")
 /** The private parked read only nominates. Terminal admission must reread the running Root. */
-export async function readApprovedFillSettledTerminalProof(
-  client: PoolClient, input: Input, parked?: typeof parkedSettledFillProof,
-): Promise<ApprovedFillSettledTerminalProof | null> {
+export function readApprovedFillSettledTerminalProof(client: PoolClient, input: Input, parked?: typeof parkedSettledFillProof): Promise<ApprovedFillSettledTerminalProof | null> {
+  return readProof(client, input, parked === parkedSettledFillProof ? "parked" : "active")
+}
+/** Expired recovery may stage only after this same canonical reader proves durable submission. */
+export function readExpiredActiveReviewedFillSubmittedProof(client: PoolClient, input: Input): Promise<ApprovedFillSettledTerminalProof | null> { return readProof(client, input, "expired") }
+type ProofMode = "active" | "parked" | "expired"; async function readProof(client: PoolClient, input: Input, mode: ProofMode): Promise<ApprovedFillSettledTerminalProof | null> {
   const { lease, rootTaskId, applicationTaskId, approvalId } = input
   if (![lease.userId, lease.sessionId, lease.turnId, lease.ownerId, rootTaskId, applicationTaskId, approvalId].every(validId)
     || !Number.isSafeInteger(lease.leaseVersion) || lease.leaseVersion < 1 || !validDate(lease.leaseStartedAt) || !validDate(lease.leaseExpiresAt)) return null
@@ -51,7 +52,7 @@ export async function readApprovedFillSettledTerminalProof(
   const identity: ApplicationSubmitIdentity = { ...identityBase, constraintHash }
   try { if (await lockApplicationSubmitFence(client, identity) !== "current") return null }
   catch (error: unknown) { if (error instanceof ApplicationSubmitFenceError) return null; throw error }
-  const scope = await readLockedScope(client, input, identity, parked === parkedSettledFillProof)
+  const scope = await readLockedScope(client, input, identity, mode)
   if (!scope) return null
   const selection = await readReviewedApplicationSubmitSelection(client, identity)
   if (selection.kind !== "selected") return null
@@ -91,15 +92,15 @@ export async function readApprovedFillSettledTerminalProof(
   input.onTerminalObservation?.({ id: events.terminal.id, taskId: applicationTaskId, type: "submission_terminal_observed",
     actor: events.terminal.actor, body: events.terminal.body, data: { ...terminal }, createdAt: new Date(events.terminal.createdAt.getTime()) })
   return Object.freeze({
-    schemaVersion: "agent-harness.v2.approved-fill-settled-terminal-proof.v1",
-    userId: lease.userId, sessionId: lease.sessionId, fillTurnId: lease.turnId, rootTaskId, applicationTaskId, jobId: identity.jobId,
-    turnOwnerId: lease.ownerId, turnLeaseVersion: lease.leaseVersion, turnLeaseStartedAt: lease.leaseStartedAt.toISOString(), turnLeaseExpiresAt: lease.leaseExpiresAt.toISOString(), rootAttemptCount: scope.rootAttemptCount,
-    fillerTaskId: events.fillerTaskId, fillerAttemptCount: events.fillerAttemptCount, sourceTurnId: selection.sourceTurnId,
-    sourceGraphRevision: sourceProof.graphRevision, sourceRootTaskId: sourceProof.rootTaskId, writerTaskId: sourceProof.writerTaskId,
-    reviewerTaskId: sourceProof.reviewerTaskId, reviewerToolCallId: sourceProof.reviewerToolCallId, reviewHash: sourceProof.reviewHash,
-    reviewedArtifactId: sourceProof.artifactId, reviewedArtifactVersion: sourceProof.version, reviewedContentHash: sourceProof.contentHash,
-    sourceDigest: sourceProof.sourceDigest, artifactHash: material.artifactHash, approvalId, approvalRevision: approval.scope.revision,
-    approvalScopeHash: approval.scopeHash, approvalConsumedAt: approvalConsumedAt.toISOString(), materialHash: approval.scope.materialHash,
+    schemaVersion: "agent-harness.v2.approved-fill-settled-terminal-proof.v1", userId: lease.userId, sessionId: lease.sessionId,
+    fillTurnId: lease.turnId, rootTaskId, applicationTaskId, jobId: identity.jobId, turnOwnerId: lease.ownerId, turnLeaseVersion: lease.leaseVersion,
+    turnLeaseStartedAt: lease.leaseStartedAt.toISOString(), turnLeaseExpiresAt: lease.leaseExpiresAt.toISOString(), rootAttemptCount: scope.rootAttemptCount,
+    fillerTaskId: events.fillerTaskId, fillerAttemptCount: events.fillerAttemptCount, sourceTurnId: selection.sourceTurnId, sourceGraphRevision: sourceProof.graphRevision,
+    sourceRootTaskId: sourceProof.rootTaskId, writerTaskId: sourceProof.writerTaskId, reviewerTaskId: sourceProof.reviewerTaskId,
+    reviewerToolCallId: sourceProof.reviewerToolCallId, reviewHash: sourceProof.reviewHash, reviewedArtifactId: sourceProof.artifactId,
+    reviewedArtifactVersion: sourceProof.version, reviewedContentHash: sourceProof.contentHash, sourceDigest: sourceProof.sourceDigest,
+    artifactHash: material.artifactHash, approvalId, approvalRevision: approval.scope.revision, approvalScopeHash: approval.scopeHash,
+    approvalConsumedAt: approvalConsumedAt.toISOString(), materialHash: approval.scope.materialHash,
     answersHash: approval.scope.answersHash, workerTaskId: outbox.workerTaskId, outboxId: outbox.id, submissionAttemptId: attempt.id,
     outboxPublishedAt: outbox.publishedAt.toISOString(), queuedEventId: events.queued.id, executionId: String(start.executionId),
     startedEventId: events.started.id, settledEventId: events.settled.id, terminalEventId: events.terminal.id,
@@ -107,7 +108,7 @@ export async function readApprovedFillSettledTerminalProof(
   })
 }
 type Scope = Readonly<{ checkedAt: Date; rootAttemptCount: number; fillerTaskId: string; fillerAttemptCount: number; task: Row; job: Row }>
-async function readLockedScope(client: PoolClient, input: Input, identity: ApplicationSubmitIdentity, parked: boolean): Promise<Scope | null> {
+async function readLockedScope(client: PoolClient, input: Input, identity: ApplicationSubmitIdentity, mode: ProofMode): Promise<Scope | null> {
   const { lease, rootTaskId } = input
   const turns = await client.query<Row>(`WITH wall_clock AS MATERIALIZED (SELECT clock_timestamp() AS "at")
     SELECT turn."id", turn."source", turn."executionMode", turn."status", turn."rootTaskId", turn."leaseOwnerId", turn."leaseVersion",
@@ -120,12 +121,14 @@ async function readLockedScope(client: PoolClient, input: Input, identity: Appli
     JOIN "agent_sessions" AS session ON session."id"=turn."sessionId" AND session."userId"=turn."userId"`,
   [lease.turnId, lease.sessionId, lease.userId])
   const turn = turns.rows[0], checkedAt = date(turn?.checkedAt)
+  const expiry = date(turn?.leaseExpiresAt), expired = mode === "expired", parked = mode === "parked"
   if (turns.rows.length !== 1 || !turn || !checkedAt || turn.id !== lease.turnId || turn.rootTaskId !== rootTaskId
     || turn.source !== "user" || (turn.executionMode !== "canonical_task_graph" && turn.executionMode !== null)
     || turn.status !== "in_progress" || !["running", "waiting_for_user", "completed"].includes(String(turn.sessionStatus))
+    || expired && turn.sessionStatus !== "running"
     || turn.leaseOwnerId !== lease.ownerId || Number(turn.leaseVersion) !== lease.leaseVersion || turn.notStopped !== true || turn.notPaused !== true
     || !sameDate(turn.leaseStartedAt, lease.leaseStartedAt) || !sameDate(turn.leaseExpiresAt, lease.leaseExpiresAt)
-    || !future(turn.leaseExpiresAt, checkedAt)) return null
+    || (expired ? !expiry || expiry > checkedAt : !future(turn.leaseExpiresAt, checkedAt))) return null
   const roots = await client.query<Row>(`SELECT root."id", root."status", root."leaseOwner", root."attemptCount", root."leaseExpiresAt", root."result",
       root."interruptRequestedAt", root."completedAt", root."closedAt", root."nextAttemptAt", root."failureReason"
     FROM "sub_agent_tasks" AS root JOIN "agent_turns" AS turn ON turn."id"=root."turnId" AND turn."sessionId"=root."sessionId"
@@ -236,15 +239,12 @@ function matchesSubmitPayloadKeys(value: Row): boolean {
   if (Object.hasOwn(value, "dryRun")) keys.push("dryRun")
   return Object.keys(value).sort().join(",") === keys.sort().join(",")
 }
-function sameIdentity(value: Row, expected: Row): boolean { return Object.entries(expected).every(([key, item]) => value[key] === item) }
-function exact(value: unknown, keys: string): Row | null { const row = object(value); return row && Object.keys(row).sort().join(",") === keys ? row : null }
+function sameIdentity(value: Row, expected: Row): boolean { return Object.entries(expected).every(([key, item]) => value[key] === item) } function exact(value: unknown, keys: string): Row | null { const row = object(value); return row && Object.keys(row).sort().join(",") === keys ? row : null }
 function object(value: unknown): Row | null {
   const parsed = typeof value === "string" ? (() => { try { return JSON.parse(value) as unknown } catch { return null } })() : value
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null
   try { return Object.getPrototypeOf(parsed) === Object.prototype ? parsed as Row : null } catch { return null }
 }
 function validId(value: unknown): value is string { return typeof value === "string" && value.trim() === value && value.length > 0 && value.length <= 256 && !/[\u0000-\u001f\u007f]/.test(value) }
-function validDate(value: unknown): value is Date { return value instanceof Date && Number.isFinite(value.getTime()) }
-function date(value: unknown): Date | null { const parsed = value instanceof Date ? value : typeof value === "string" ? new Date(value) : null; return parsed && validDate(parsed) ? parsed : null }
-function sameDate(value: unknown, expected: Date): boolean { const parsed = date(value); return !!parsed && parsed.getTime() === expected.getTime() }
-function future(value: unknown, now: Date): boolean { const parsed = date(value); return !!parsed && parsed > now }
+function validDate(value: unknown): value is Date { return value instanceof Date && Number.isFinite(value.getTime()) } function date(value: unknown): Date | null { const parsed = value instanceof Date ? value : typeof value === "string" ? new Date(value) : null; return parsed && validDate(parsed) ? parsed : null }
+function sameDate(value: unknown, expected: Date): boolean { const parsed = date(value); return !!parsed && parsed.getTime() === expected.getTime() } function future(value: unknown, now: Date): boolean { const parsed = date(value); return !!parsed && parsed > now }

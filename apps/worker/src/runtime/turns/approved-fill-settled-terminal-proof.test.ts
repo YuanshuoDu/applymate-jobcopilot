@@ -14,7 +14,7 @@ vi.mock("../../db/reviewed-application-submit-material.js", () => ({
 
 import { ApprovalStoreError } from "../approval/types.js"
 import { reviewedFillDependencyWaitReceipt } from "../../queue/settled-approved-fill-dependency-park.js"
-import { parkedSettledFillProof, readApprovedFillSettledTerminalProof } from "./approved-fill-settled-terminal-proof.js"
+import { parkedSettledFillProof, readApprovedFillSettledTerminalProof, readExpiredActiveReviewedFillSubmittedProof } from "./approved-fill-settled-terminal-proof.js"
 
 const checkedAt = new Date("2026-12-01T12:00:00.000Z")
 const lease = { userId: "user-a", sessionId: "session-a", turnId: "turn-a", ownerId: "owner-a", leaseVersion: 4,
@@ -137,14 +137,54 @@ function fixture(options: { events?: Record<string, unknown>[]; approval?: Retur
   mocks.sourceFence.mockImplementation(async () => { order.push("source") })
   mocks.selection.mockResolvedValue({ kind: "selected", sourceTurnId: "source-turn" })
   mocks.material.mockImplementation(async () => { order.push("historical-material"); return { artifactHash: hashes.resource } })
+  const readWithLease = (currentLease: typeof lease, parked?: typeof parkedSettledFillProof,
+    onTerminalObservation?: (event: Readonly<Record<string, unknown>>) => void) =>
+    readApprovedFillSettledTerminalProof(client, { lease: currentLease, ...ids, approvals, onTerminalObservation }, parked)
   return { client, calls, order, eventQueries, approvals,
     read: (parked?: typeof parkedSettledFillProof, onTerminalObservation?: (event: Readonly<Record<string, unknown>>) => void) =>
-      readApprovedFillSettledTerminalProof(client, { lease, ...ids, approvals, onTerminalObservation }, parked) }
+      readWithLease(lease, parked, onTerminalObservation),
+    readWithLease,
+    readExpired: (expiredLease: typeof lease) => readExpiredActiveReviewedFillSubmittedProof(client, { lease: expiredLease, ...ids, approvals }) }
 }
 
 beforeEach(() => { vi.clearAllMocks() })
 
 describe("approved Fill settled terminal proof", () => {
+  it("proves a submitted expired Turn only through its dedicated recovery reader", async () => {
+    const expiredAt = new Date("2026-12-01T11:59:59.999Z")
+    const expiredLease = { ...lease, leaseExpiresAt: expiredAt }
+    await expect(fixture().readExpired(lease)).resolves.toBeNull()
+    const test = fixture({ turn: { leaseExpiresAt: expiredAt }, root: { leaseExpiresAt: expiredAt } })
+    await expect(test.readWithLease(expiredLease)).resolves.toBeNull()
+    await expect(test.readExpired(expiredLease)).resolves.toMatchObject({
+      userId: lease.userId, sessionId: lease.sessionId, fillTurnId: lease.turnId, rootTaskId,
+      applicationTaskId, jobId, executionId: "execution-a", sourceTurnId: "source-turn",
+      terminalState: "completed", submittedResponsePresent: true,
+    })
+    expect(test.order).toContain("source")
+    expect(test.order).toContain("approval")
+    expect(test.order).toContain("historical-material")
+  })
+
+  it("rejects expired recovery without the same owner and durable submitted state", async () => {
+    const expiredAt = new Date("2026-12-01T11:59:59.999Z")
+    const expiredLease = { ...lease, leaseExpiresAt: expiredAt }
+    const options = { turn: { leaseExpiresAt: expiredAt }, root: { leaseExpiresAt: expiredAt } }
+    for (const mismatch of [{ userId: "user-b" }, { sessionId: "session-b" }, { turnId: "turn-b" }, { ownerId: "owner-b" }])
+      await expect(fixture(options).readExpired({ ...expiredLease, ...mismatch })).resolves.toBeNull()
+    await expect(fixture({ ...options, task: { status: "filling", checkpoint: "submission_request_started" } }).readExpired(expiredLease)).resolves.toBeNull()
+    await expect(fixture({ ...options, task: { error: "submission_failed" } }).readExpired(expiredLease)).resolves.toBeNull()
+    await expect(fixture({ ...options, turn: { leaseExpiresAt: expiredAt, notStopped: false } }).readExpired(expiredLease)).resolves.toBeNull()
+    await expect(fixture({ ...options, turn: { leaseExpiresAt: expiredAt, notPaused: false } }).readExpired(expiredLease)).resolves.toBeNull()
+
+    const changedExecution = events().map(row => row.type === "submission_execution_settled"
+      ? { ...row, data: { ...(row.data as Record<string, unknown>), executionId: "foreign-execution" } } : row)
+    await expect(fixture({ ...options, events: changedExecution }).readExpired(expiredLease)).resolves.toBeNull()
+    const wrongSource = fixture(options)
+    mocks.selection.mockResolvedValueOnce({ kind: "selected", sourceTurnId: "foreign-source" })
+    await expect(wrongSource.readExpired(expiredLease)).resolves.toBeNull()
+  })
+
   it("reports only the validated first terminal observation without altering the proof", async () => {
     const observed = vi.fn((_event: Readonly<Record<string, unknown>>) => {}), test = fixture(), before = await test.read(), proof = await test.read(undefined, observed)
     const terminal = events().find(row => row.type === "submission_terminal_observed")!
