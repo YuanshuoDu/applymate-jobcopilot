@@ -2,7 +2,7 @@ import { createHash } from "node:crypto"
 import { COMPLETED_FILL_DISPATCH_TOPIC, lockCompletedFillPrivateSource, matchesCompletedFillPrivateOutbox } from "../db/completed-fill-dispatch-intent.js"
 import { inspectQueuedReviewedSubmissionReadiness } from "../db/reviewed-application-submit-pre-arm.js"
 
-const SYNTHETIC_URL = "https://boards.greenhouse.io/example/jobs/1"
+const SYNTHETIC_URL = "https://boards.greenhouse.io/example-reviewed-submit/jobs/1"
 const IDENTITY_KEYS = "applicationTaskId,constraintHash,fillTurnId,jobId,receiptId,sessionId,userId,workerTaskId"
 const OUTBOX_ROW_KEYS = "aggregateId,attemptCount,id,idempotencyKey,payload,publishedAt,topic"
 

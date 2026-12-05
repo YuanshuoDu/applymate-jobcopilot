@@ -30,7 +30,7 @@ function fixture(overrides: Readonly<{ readiness?: unknown; lock?: boolean; publ
   const payload = { applicationTaskId: scope.applicationTaskId, userId: scope.userId, jobId: scope.jobId,
     sessionId: scope.sessionId, fillTurnId: scope.fillTurnId, receiptId: scope.receiptId,
     constraintHash: scope.constraintHash, workerTaskId: scope.workerTaskId,
-    submitPayload: { applicationTaskId: scope.applicationTaskId, applyUrl: "https://boards.greenhouse.io/example/jobs/1",
+    submitPayload: { applicationTaskId: scope.applicationTaskId, applyUrl: "https://boards.greenhouse.io/example-reviewed-submit/jobs/1",
       constraintHash: scope.constraintHash, fillTurnId: scope.fillTurnId, jobId: scope.jobId,
       operation: "submit", personaId: "server-side", receiptId: scope.receiptId,
       resumePath: "", sessionId: scope.sessionId, userId: scope.userId } }
@@ -43,7 +43,7 @@ function fixture(overrides: Readonly<{ readiness?: unknown; lock?: boolean; publ
     if (sql === "BEGIN") return { command: "BEGIN", rows: [], rowCount: 0 }
     if (sql.startsWith("SELECT set_config")) return { command: "SELECT", rows: [{ set_config: scope.userId }], rowCount: 1 }
     if (sql.includes('FROM "agent_outbox"')) return { command: "SELECT", rows: Array.from({ length: overrides.outboxCount ?? 1 }, () => row), rowCount: overrides.outboxCount ?? 1 }
-    if (sql.includes('FROM "Job"')) return { command: "SELECT", rows: [{ url: overrides.url ?? "https://boards.greenhouse.io/example/jobs/1" }], rowCount: 1 }
+    if (sql.includes('FROM "Job"')) return { command: "SELECT", rows: [{ url: overrides.url ?? "https://boards.greenhouse.io/example-reviewed-submit/jobs/1" }], rowCount: 1 }
     if (sql === "COMMIT") return { command: overrides.commit ?? "COMMIT", rows: [], rowCount: 0 }
     if (sql === "ROLLBACK") return { command: "ROLLBACK", rows: [], rowCount: 0 }
     throw new Error("target_fixture_query_unexpected")
@@ -112,7 +112,7 @@ describe("guarded completed Fill target selection", () => {
     await expect(bindGuardedCompletedFillTarget(lockFailure.pool, lockFailure.scope)).resolves.toBeNull()
     expect(lockFailure.calls.includes("COMMIT")).toBe(false)
 
-    const urlDrift = fixture({ url: "https://example.invalid/apply" })
+    const urlDrift = fixture({ url: "https://boards.greenhouse.io/example/jobs/1" })
     await expect(bindGuardedCompletedFillTarget(urlDrift.pool, urlDrift.scope)).resolves.toBeNull()
     expect(urlDrift.calls.at(-1)).toBe("ROLLBACK")
   })

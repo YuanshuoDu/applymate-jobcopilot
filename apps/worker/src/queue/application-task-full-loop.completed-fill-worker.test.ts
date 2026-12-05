@@ -24,7 +24,7 @@ vi.mock("./application-completed-fill-admission.js", () => ({ createCompletedFil
 
 import { createGuardedCompletedFillWorker } from "./application-task-full-loop.completed-fill-worker.fixture.mjs"
 
-const SYNTHETIC_URL = "https://boards.greenhouse.io/example/jobs/1"
+const SYNTHETIC_URL = "https://boards.greenhouse.io/example-reviewed-submit/jobs/1"
 const identity = Object.freeze({
   applicationTaskId: "full-loop-task-1", constraintHash: "a".repeat(64), fillTurnId: "full-loop-fill-1",
   jobId: "full-loop-job-1", receiptId: "full-loop-approval-1", sessionId: "full-loop-session-1", userId: "full-loop-user-1",
@@ -109,6 +109,7 @@ describe("guarded completed Fill fixture Worker", () => {
     ["active private job", { active: true }],
     ["payload mismatch", { payload: true }],
     ["malformed private target", { malformed: true }],
+    ["legacy destination", { legacyDestination: true }],
   ])("fails closed for %s before constructing a consumer", async (_label, change) => {
     const fixture = setup()
     if (change.env) vi.stubEnv("DATABASE_URL", "postgresql://other.invalid/app")
@@ -120,6 +121,9 @@ describe("guarded completed Fill fixture Worker", () => {
     if (change.active) fixture.queue.getJobCounts.mockResolvedValue({ waiting: 0, active: 1, delayed: 0, paused: 0, "waiting-children": 0, prioritized: 0 })
     if (change.payload) fixture.job.data = { ...fixture.job.data, extra: true }
     if (change.malformed) fixture.input.target = target({ dispatchTopic: "application.submit.dispatch" })
+    if (change.legacyDestination) fixture.input.target = target({
+      submitPayload: Object.freeze({ ...fixture.persistedTarget.submitPayload, applyUrl: "https://boards.greenhouse.io/example/jobs/1" }),
+    })
 
     await expect(createGuardedCompletedFillWorker(fixture.input as never)).rejects.toThrow("application_task_full_loop_private_worker_guard_failed")
     expect(mocks.workerCalls).toHaveLength(0)

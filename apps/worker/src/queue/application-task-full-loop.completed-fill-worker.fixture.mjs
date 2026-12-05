@@ -10,7 +10,7 @@ import { workerPollingOptions } from "./worker-polling-options.js"
 
 const STATES = ["waiting", "active", "delayed", "paused", "waiting-children", "prioritized"]
 const PRIVATE_TARGET_KEYS = "applicationTaskId,constraintHash,dispatchTopic,fillTurnId,jobId,receiptId,sessionId,submitPayload,userId,workerTaskId"
-const SYNTHETIC_URL = "https://boards.greenhouse.io/example/jobs/1"
+const SYNTHETIC_URL = "https://boards.greenhouse.io/example-reviewed-submit/jobs/1"
 
 function guardEnvironment(target) {
   const userId = process.env.APPLICATION_TASK_FULL_LOOP_USER_ID
