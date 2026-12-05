@@ -621,6 +621,8 @@ describe("V2 agent event stream", () => {
         ]]])
         .mockResolvedValueOnce([["agent:session:session_1:deltas", [
           entry("10-0", privateUnknownResultReceiptEnvelope),
+        ]]])
+        .mockResolvedValueOnce([["agent:session:session_1:deltas", [
           entry("11-0", visibleEnvelope),
           entry("12-0", similarPublicEnvelope),
         ]]])
@@ -685,9 +687,12 @@ describe("V2 agent event stream", () => {
       expect(connection.xread).toHaveBeenNthCalledWith(
         2, "COUNT", "64", "BLOCK", "1", "STREAMS", "agent:session:session_1:deltas", "9-0",
       )
-      await waitFor(() => vi.mocked(connection.xread).mock.calls.length >= 3)
       expect(connection.xread).toHaveBeenNthCalledWith(
-        3, "COUNT", "64", "BLOCK", "1", "STREAMS", "agent:session:session_1:deltas", "12-0",
+        3, "COUNT", "64", "BLOCK", "1", "STREAMS", "agent:session:session_1:deltas", "10-0",
+      )
+      await waitFor(() => vi.mocked(connection.xread).mock.calls.length >= 4)
+      expect(connection.xread).toHaveBeenNthCalledWith(
+        4, "COUNT", "64", "BLOCK", "1", "STREAMS", "agent:session:session_1:deltas", "12-0",
       )
     } finally {
       controller.abort()

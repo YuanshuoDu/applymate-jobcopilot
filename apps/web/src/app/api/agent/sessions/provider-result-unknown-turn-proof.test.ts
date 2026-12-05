@@ -28,13 +28,15 @@ function receiptEvent(overrides: { event?: Record<string, unknown>; payload?: Re
 }
 
 function contextRow(overrides: { row?: Record<string, unknown>; payload?: Record<string, unknown> } = {}) {
+  const payload = {
+    schemaVersion: "agent-harness.step-context-binding.v1", ...scope, agendaEventId, digest,
+    ownerId: "agenda-owner", leaseVersion: 2,
+  }
   return {
     id: `agent-outbox-step-context:${agendaEventId}`, topic: "agent.private.step-context-binding.v1", aggregateId: scope.sessionId,
     idempotencyKey: `agent-step-context-binding:v1:${agendaEventId}`, publishedAt: null, attemptCount: 0, lastError: null,
-    payload: { schemaVersion: "agent-harness.step-context-binding.v1", ...scope, agendaEventId, digest,
-      ownerId: "agenda-owner", leaseVersion: 2 },
+    payload: { ...payload, ...overrides.payload },
     ...overrides.row,
-    ...(overrides.payload ? { payload: { ...overrides.payload } } : {}),
   }
 }
 
