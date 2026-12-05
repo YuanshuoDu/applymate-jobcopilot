@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { SPONSORSHIP_OBSERVATION_SCHEMA, sponsorshipRoleDigest, type SponsorshipObservation } from "./sponsorship-observation-contract.js"
+import { ROLE_RESULT_SCHEMA } from "./role-results.js"
 import { readPrivateSponsorshipContext, type SponsorshipPrivateContextFence } from "./sponsorship-private-context-reader.js"
 import { projectDurableWaitOutcome } from "./durable-wait-dependency-revalidation.js"
 import { toRepositoryJson } from "../turns/turn-engine-types.js"
@@ -333,4 +334,23 @@ describe("private sponsorship context reader", () => {
     expect(await readPrivateSponsorshipContext(f.pool as never, { ...fence, taskId: "child-task" })).toBeUndefined()
     expect(f.pool.connect).not.toHaveBeenCalled()
   })
+
+  it.each(["selectedJobPreparation", "coverLetterBase", "writerReviewFeedback"] as const)(
+    "rejects a caller task whose durable Scout context contains %s",
+    async key => {
+      const { readSponsorshipTaskObservationsWithClient } = await vi.importActual<typeof import("./sponsorship-observation-binder-core.js")>("./sponsorship-observation-binder-core.js")
+      const scoutResult = { status: "completed", structuredResult: {
+        schemaVersion: ROLE_RESULT_SCHEMA, role: "scout", status: "completed",
+        candidates: [{ jobId, source: "greenhouse", url: "https://jobs.example/role", evidenceIds: ["source-evidence"] }],
+        evidence: [{ id: "source-evidence", kind: "job", ref: jobId, source: "greenhouse" }], summary: "One saved listing.",
+      } }
+      const scoutTask = { id: childId, userId, sessionId, turnId, rootTaskId, parentTaskId: rootTaskId,
+        role: "scout", taskType: "job_discovery", status: "completed", attemptCount: 1, context: {}, result: scoutResult }
+      const client = { query: vi.fn(async () => ({ rows: [{ context: { [key]: {} }, result: scoutResult }] })) }
+
+      await expect(readSponsorshipTaskObservationsWithClient(client as never, scoutTask as never))
+        .rejects.toThrow("sponsorship_task_scope_invalid")
+      expect(client.query).toHaveBeenCalledOnce()
+    },
+  )
 })

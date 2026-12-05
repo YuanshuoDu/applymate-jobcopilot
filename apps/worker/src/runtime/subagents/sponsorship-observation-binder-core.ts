@@ -171,8 +171,11 @@ export async function readSponsorshipTaskObservationsWithClient(
       AND session."userId" = $6 AND turn."userId" = $6 AND turn."rootTaskId" = $4
       AND task."role" = 'scout' AND task."taskType" = 'job_discovery' AND task."status" = 'completed' AND task."attemptCount" = $7`,
   [task.id, task.sessionId, task.turnId, task.rootTaskId, task.parentTaskId, task.userId, task.attemptCount])
-  const row = record(result.rows[0]), durableCandidates = row && candidatesFrom({ structuredResult: record(row.result)?.structuredResult })
-  if (!row || result.rows.length !== 1 || !durableCandidates || stableJson(durableCandidates) !== stableJson(candidates)) throw new Error("sponsorship_task_scope_invalid")
+  const row = record(result.rows[0]), durableContext = record(row?.context)
+  const durableCandidates = row && candidatesFrom({ structuredResult: record(row.result)?.structuredResult })
+  if (!row || result.rows.length !== 1 || !durableContext
+    || ["selectedJobPreparation", "coverLetterBase", "writerReviewFeedback"].some(key => Object.hasOwn(durableContext, key))
+    || !durableCandidates || stableJson(durableCandidates) !== stableJson(candidates)) throw new Error("sponsorship_task_scope_invalid")
   const count = await client.query(`SELECT COUNT(*) FILTER (WHERE item."type" = 'tool_call') AS "callCount", COUNT(*) FILTER (WHERE item."type" = 'tool_result') AS "resultCount"
     FROM "agent_items" AS item JOIN "agent_steps" AS step ON step."id" = item."stepId" AND step."sessionId" = item."sessionId" AND step."turnId" = item."turnId" AND step."taskId" = item."taskId"
     JOIN "sub_agent_tasks" AS task ON task."id" = item."taskId" AND task."sessionId" = item."sessionId" AND task."turnId" = item."turnId"
