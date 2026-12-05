@@ -27,6 +27,9 @@ function record(value: unknown): Row | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined
   try { const prototype = Object.getPrototypeOf(value); return prototype === Object.prototype || prototype === null ? value as Row : undefined } catch { return undefined }
 }
+function ownValue(value: unknown, key: string): unknown {
+  try { const row = record(value), descriptor = row && Object.getOwnPropertyDescriptor(row, key); return descriptor && "value" in descriptor ? descriptor.value : undefined } catch { return undefined }
+}
 function text(value: unknown): value is string { return typeof value === "string" && value.trim().length > 0 }
 function sha(value: unknown): string { return `sha256:${createHash("sha256").update(stableJson(value), "utf8").digest("hex")}` }
 function stableJson(value: unknown): string {
@@ -111,10 +114,10 @@ function unavailable(scope: TaskGraphVerificationScope, candidate: SponsorshipCa
   return makeObservation(scope, candidate.jobId, "", "unavailable", reason, undefined, digest)
 }
 async function observeCandidate(client: Pick<pg.PoolClient, "query">, scope: TaskGraphVerificationScope,
-  candidate: SponsorshipCandidate, calls: readonly SponsorshipReceipt[], invalidJobsGet: boolean, archiveBudget: { used: number }): Promise<SponsorshipObservation | null> {
+  candidate: SponsorshipCandidate, calls: readonly SponsorshipReceipt[], candidateMalformed: boolean, ambiguousMalformed: boolean, archiveBudget: { used: number }): Promise<SponsorshipObservation | null> {
+  if (candidateMalformed || ambiguousMalformed) return unavailable(scope, candidate, "invalid_receipt")
   if (calls.length > 1) return unavailable(scope, candidate, "duplicate_receipt", receiptDigest(calls))
-  if (calls.length === 0) return invalidJobsGet ? unavailable(scope, candidate, "invalid_receipt")
-    : makeObservation(scope, candidate.jobId, "", "not_checked")
+  if (calls.length === 0) return makeObservation(scope, candidate.jobId, "", "not_checked")
   const proofDigest = receiptDigest(calls), receipt = calls[0]!, callInput = record(receipt.callContent.input)
   if (!exactSponsorshipRecord(receipt.callContent, ["toolCallId", "toolName", "toolVersion", "status", "errorCode", "input"])
     || !exactSponsorshipRecord(receipt.resultContent, ["toolCallId", "output", "errorCode"])
@@ -195,16 +198,20 @@ async function readInTransaction(client: Pick<pg.PoolClient, "query">, task: Spo
   const counts = record(count.rows[0]), callCount = Number(counts?.callCount ?? 0), resultCount = Number(counts?.resultCount ?? 0)
   let receipts: TaskGraphVerificationReceipts | undefined
   if (callCount > 0 || resultCount > 0) receipts = await loadTaskGraphSponsorshipReceipts(client, scope)
-  const allCalls = receipts?.items.filter(item => item.type === "tool_call" && record(item.content)?.toolName === "jobs.get") ?? []
-  const invalidJobsGet = allCalls.some(item => {
-    const call = record(item.content)
-    return !call || !exactSponsorshipRecord(call, ["toolCallId", "toolName", "toolVersion", "status", "errorCode", "input"])
-      || !exactSponsorshipRecord(call.input, ["jobId"]) || !isCanonicalJobId(record(call.input)?.jobId)
-  })
+  const allCalls = receipts?.items.filter(item => item.type === "tool_call" && ownValue(item.content, "toolName") === "jobs.get") ?? []
+  const candidateIds = new Set(candidates.map(candidate => candidate.jobId)), malformedCandidateIds = new Set<string>()
+  let ambiguousMalformed = false
+  for (const item of allCalls) {
+    const call = record(item.content), input = ownValue(call, "input"), jobId = ownValue(input, "jobId")
+    if (call && exactSponsorshipRecord(call, ["toolCallId", "toolName", "toolVersion", "status", "errorCode", "input"])
+      && exactSponsorshipRecord(input, ["jobId"]) && isCanonicalJobId(jobId)) continue
+    if (!isCanonicalJobId(jobId)) ambiguousMalformed = true
+    else if (candidateIds.has(jobId)) malformedCandidateIds.add(jobId)
+  }
   const pairs = receipts ? sponsorshipReceiptPairs(receipts, candidates) : new Map<string, SponsorshipReceipt[]>()
   const observations: SponsorshipWaitObservation[] = [], archiveBudget = { used: 0 }
   for (const candidate of candidates) {
-    const observation = await observeCandidate(client, scope, candidate, pairs.get(candidate.jobId) ?? [], invalidJobsGet, archiveBudget)
+    const observation = await observeCandidate(client, scope, candidate, pairs.get(candidate.jobId) ?? [], malformedCandidateIds.has(candidate.jobId), ambiguousMalformed, archiveBudget)
       ?? unavailable(scope, candidate, "invalid_receipt")
     if (observation) observations.push({ jobId: candidate.jobId, sourceRef: "saved_job_listing",
       observation: toSponsorshipObservationPublicFrame(observation), guidance: GUIDANCE })

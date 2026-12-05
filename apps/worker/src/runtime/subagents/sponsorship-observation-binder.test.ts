@@ -82,6 +82,15 @@ function runtime(input: { items?: readonly unknown[]; current?: unknown; callCou
   return { pool, client }
 }
 
+function twoCandidateResult() {
+  const secondCandidate = { jobId: secondJobId, source, url: secondUrl, evidenceIds: ["second-source-evidence"] }
+  return { ...durableTaskResult, structuredResult: {
+    ...structuredResult, candidates: [...structuredResult.candidates, secondCandidate],
+    evidence: [...structuredResult.evidence, { id: "second-source-evidence", kind: "job", ref: secondJobId, source }],
+    summary: "Two saved listings.",
+  } }
+}
+
 describe("same-Job sponsorship observation receipt binder", () => {
   beforeEach(() => { mocks.load.mockReset(); mocks.getJob.mockReset(); mocks.readSource.mockReset() })
 
@@ -147,6 +156,61 @@ describe("same-Job sponsorship observation receipt binder", () => {
     mocks.load.mockResolvedValueOnce({ items, outcomes: new Map([["call-1", "completed"]]), replayReceipts: [], evidenceObservations: [] })
     const [value] = await readSponsorshipWaitObservations(f.pool as never, task) ?? []
     expect(value?.observation).toMatchObject({ status: "not_checked", reason: "not_performed" })
+    expect(mocks.getJob).not.toHaveBeenCalled()
+  })
+
+  it("attributes a malformed jobs.get input only to its safely identified candidate", async () => {
+    const result = twoCandidateResult(), [call, receiptResult] = receipt()
+    const items = [{ ...call, content: { ...call.content, input: { jobId, unexpected: true } } }, receiptResult]
+    const f = runtime({ taskResult: result, items })
+    const observations = await readSponsorshipWaitObservations(f.pool as never, { ...task, result }) ?? []
+
+    expect(observations).toMatchObject([
+      { jobId, observation: { status: "unavailable", reason: "invalid_receipt" } },
+      { jobId: secondJobId, observation: { status: "not_checked", reason: "not_performed" } },
+    ])
+    expect(mocks.readSource).not.toHaveBeenCalled()
+    expect(mocks.getJob).not.toHaveBeenCalled()
+  })
+
+  it("fails closed for every candidate when a malformed jobs.get target cannot be attributed", async () => {
+    const result = twoCandidateResult(), [call, receiptResult] = receipt()
+    const items = [{ ...call, content: { ...call.content, input: { unexpected: true } } }, receiptResult]
+    const f = runtime({ taskResult: result, items })
+    const observations = await readSponsorshipWaitObservations(f.pool as never, { ...task, result }) ?? []
+
+    expect(observations).toMatchObject([
+      { jobId, observation: { status: "unavailable", reason: "invalid_receipt" } },
+      { jobId: secondJobId, observation: { status: "unavailable", reason: "invalid_receipt" } },
+    ])
+    expect(mocks.readSource).not.toHaveBeenCalled()
+    expect(mocks.getJob).not.toHaveBeenCalled()
+  })
+
+  it("does not execute an accessor while classifying an unsafe jobs.get target", async () => {
+    const result = twoCandidateResult(), [call, receiptResult] = receipt()
+    let getterReads = 0
+    const unsafeInput = Object.defineProperty({}, "jobId", { enumerable: true, get: () => { getterReads++; throw new Error("must not execute") } })
+    const items = [{ ...call, content: { ...call.content, input: unsafeInput } }, receiptResult]
+    const f = runtime({ taskResult: result, items })
+    const observations = await readSponsorshipWaitObservations(f.pool as never, { ...task, result }) ?? []
+
+    expect(observations.map(value => value.observation.status)).toEqual(["unavailable", "unavailable"])
+    expect(getterReads).toBe(0)
+    expect(mocks.readSource).not.toHaveBeenCalled()
+  })
+
+  it("does not assign a malformed foreign jobs.get input to either candidate", async () => {
+    const result = twoCandidateResult(), [call, receiptResult] = receipt(null, "c999999999999999999999999")
+    const items = [{ ...call, content: { ...call.content, input: { jobId: "c999999999999999999999999", unexpected: true } } }, receiptResult]
+    const f = runtime({ taskResult: result, items })
+    const observations = await readSponsorshipWaitObservations(f.pool as never, { ...task, result }) ?? []
+
+    expect(observations).toMatchObject([
+      { jobId, observation: { status: "not_checked", reason: "not_performed" } },
+      { jobId: secondJobId, observation: { status: "not_checked", reason: "not_performed" } },
+    ])
+    expect(mocks.readSource).not.toHaveBeenCalled()
     expect(mocks.getJob).not.toHaveBeenCalled()
   })
 
