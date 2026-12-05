@@ -1,4 +1,5 @@
 import type { PoolClient } from "pg"
+import { readFileSync } from "node:fs"
 import { describe, expect, it, vi } from "vitest"
 import { claimCompletedFillExecutionWithClient, isCompletedFillExecutionGrantedWithClient, markCompletedFillExecutionStoppedWithClient, markCompletedFillExecutionUnknownWithClient,
   readCompletedFillExecutionForRecoveryWithClient,
@@ -27,6 +28,30 @@ function client(result: { rowCount: number; rows: unknown[] } = { rowCount: 1, r
 }
 
 describe("completed Fill execution ledger transaction primitives", () => {
+  it("keeps private source discovery bounded, closed, and capability-only", () => {
+    const dispatch = readFileSync(new URL("../../../web/prisma/rls/completed-fill-execution-dispatch.sql", import.meta.url), "utf8")
+    const verification = readFileSync(new URL("../../../web/prisma/rls/completed-fill-execution-verification.sql", import.meta.url), "utf8")
+    const page = dispatch.split("CREATE OR REPLACE FUNCTION public.completed_fill_execution_private_source_page_v1")[1]?.split("$$;")[0]
+    const lock = dispatch.split("CREATE OR REPLACE FUNCTION public.completed_fill_execution_private_source_lock_v1")[1]?.split("END; $$;")[0]
+    expect(dispatch).toContain("completed_fill_execution_private_source_page_v1")
+    expect(dispatch).toContain("SECURITY DEFINER SET search_path = pg_catalog")
+    expect(page).toContain('RETURNS TABLE("id" text, "userId" text)')
+    expect(page).toContain("WHERE p_limit BETWEEN 1 AND 25")
+    expect(page).toContain("source.\"topic\" = 'application.completed-fill.dispatch.v1'")
+    expect(page).toContain("source.\"payload\" - 'submitPayload' = jsonb_build_object")
+    expect(page).not.toContain('RETURNS TABLE("payload" jsonb')
+    expect(lock).toContain("current_setting('app.user_id', true) IS DISTINCT FROM p_user")
+    expect(lock).toContain("FOR UPDATE OF source")
+    expect(lock).toContain('RETURNS TABLE("id" text, "topic" text, "aggregateId" text, "idempotencyKey" text, "userId" text')
+    expect(lock).not.toContain('RETURNS TABLE("payload" jsonb')
+    expect(dispatch).toContain("REVOKE ALL ON FUNCTION public.completed_fill_execution_private_source_page_v1(text, integer) FROM PUBLIC")
+    expect(dispatch).toContain("REVOKE ALL ON FUNCTION public.completed_fill_execution_private_source_lock_v1(text, text) FROM PUBLIC")
+    expect(dispatch).toContain("GRANT EXECUTE ON FUNCTION public.completed_fill_execution_private_source_page_v1(text, integer) TO applymate_completed_fill_capability")
+    expect(dispatch).toContain("GRANT EXECUTE ON FUNCTION public.completed_fill_execution_private_source_lock_v1(text, text) TO applymate_completed_fill_capability")
+    expect(verification).toContain("'public.completed_fill_execution_private_source_page_v1(text,integer)'::regprocedure::oid")
+    expect(verification).toContain("'public.completed_fill_execution_private_source_lock_v1(text,text)'::regprocedure::oid")
+  })
+
   it("claims only the exact queued execution and published original queue delivery on the caller's client", async () => {
     const f = client()
     expect(await claimCompletedFillExecutionWithClient(f.client, identity)).toBe(true)

@@ -14,9 +14,12 @@ import { matchesSubmitJobPayload } from "./application-submit-outbox-terminal-re
 const BATCH_LIMIT = 25
 const HOLD_DELAY_MS = 2_147_000_000
 const RUNNABLE_STATES = new Set(["waiting", "wait", "active", "prioritized"])
-const OUTER_KEYS = "applicationTaskId,constraintHash,fillTurnId,jobId,receiptId,sessionId,submitPayload,userId,workerTaskId"
-const SUBMIT_KEYS = "applicationTaskId,applyUrl,constraintHash,fillTurnId,jobId,operation,personaId,receiptId,resumePath,sessionId,userId"
-type SourceRow = Readonly<{ id: string; topic: string; aggregateId: string; idempotencyKey: string; payload: unknown; publishedAt: Date | string | null; attemptCount: number; lastError: string | null }>
+type SourceCandidate = Readonly<{ id: string; userId: string }>
+type SourceRow = Readonly<{ id: string; topic: string; aggregateId: string; idempotencyKey: string; userId: string;
+  sessionId: string; fillTurnId: string; applicationTaskId: string; jobId: string; receiptId: string;
+  constraintHash: string; workerTaskId: string; publishedAt: Date | string | null; attemptCount: number }>
+type SourceIdentity = Pick<SourceRow, "applicationTaskId" | "userId" | "jobId" | "sessionId" | "fillTurnId"
+  | "receiptId" | "constraintHash" | "workerTaskId">
 type PublisherQueue = Pick<Queue<ApplyTaskPayload>, "add" | "getJob" | "isPaused" | "name">
 const cursors = new WeakMap<Pool, string>()
 
@@ -28,7 +31,7 @@ export async function publishCompletedFillDispatchBatch(input: Readonly<{
   if (input.queue.name !== COMPLETED_FILL_DISPATCH_QUEUE_NAME) throw unavailable()
   const limit = input.limit ?? BATCH_LIMIT
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > BATCH_LIMIT) throw unavailable()
-  let paused: boolean, rows: SourceRow[]
+  let paused: boolean, rows: SourceCandidate[]
   try { paused = await input.queue.isPaused(); if (paused) return 0; rows = await selectPage(input.pool, limit) }
   catch { throw unavailable() }
   let published = 0, firstError = false
@@ -40,49 +43,52 @@ export async function publishCompletedFillDispatchBatch(input: Readonly<{
   return published
 }
 
-async function selectPage(pool: Pool, limit: number): Promise<SourceRow[]> {
-  const page = async (after?: string) => (await pool.query<SourceRow>(`SELECT "id", "topic", "aggregateId", "idempotencyKey", "payload",
-      "publishedAt", "attemptCount", "lastError" FROM "agent_outbox" WHERE "topic" = $1
-      AND ($2::text IS NULL OR "id" > $2::text) ORDER BY "id" ASC LIMIT $3`,
-  [COMPLETED_FILL_DISPATCH_TOPIC, after ?? null, limit])).rows
+async function selectPage(pool: Pool, limit: number): Promise<SourceCandidate[]> {
+  const page = async (after?: string) => (await pool.query<SourceCandidate>(`SELECT "id", "userId"
+    FROM public.completed_fill_execution_private_source_page_v1($1::text, $2::integer)`,
+  [after ?? null, limit])).rows
   let cursor = cursors.get(pool), rows = await page(cursor)
   if (!rows.length && cursor !== undefined) { cursor = undefined; rows = await page() }
   if (rows.length) cursors.set(pool, rows[rows.length - 1]!.id)
   return rows
 }
 
-async function publishOne(pool: Pool, queue: PublisherQueue, scanned: SourceRow): Promise<boolean> {
-  if (!validSource(scanned)) return false
-  const target = parseTarget(scanned)
-  if (!target) return false
-  const scope: Readonly<ApplicationSubmissionStartScope> = Object.freeze({
-    userId: target.userId, sessionId: target.sessionId, turnId: target.fillTurnId, fillTurnId: target.fillTurnId,
-    applicationTaskId: target.applicationTaskId, jobId: target.jobId, approvalId: target.receiptId,
-    constraintHash: target.constraintHash, workerTaskId: target.workerTaskId, executionId: randomUUID(),
-  })
+async function publishOne(pool: Pool, queue: PublisherQueue, scanned: SourceCandidate): Promise<boolean> {
+  if (!validCandidate(scanned)) return false
   const client = await pool.connect()
   let open = false, commitSent = false, discard = false, shouldPromote = false
+  let promoteTarget: CompletedFillDispatchTarget | null = null
   try {
     if ((await client.query("BEGIN")).command !== "BEGIN") { discard = true; throw unavailable() }
     open = true
-    await client.query("SELECT set_config($1, $2, true)", ["app.user_id", scope.userId])
+    await client.query("SELECT set_config($1, $2, true)", ["app.user_id", scanned.userId])
+    const source = await lockSource(client, scanned.id, scanned.userId)
+    if (!source || !validSource(source) || source.id !== scanned.id || source.userId !== scanned.userId) return false
+    const sourceIdentity = parseIdentity(source)
+    if (!sourceIdentity) return false
+    const scope: Readonly<ApplicationSubmissionStartScope> = Object.freeze({
+      userId: sourceIdentity.userId, sessionId: sourceIdentity.sessionId, turnId: sourceIdentity.fillTurnId,
+      fillTurnId: sourceIdentity.fillTurnId, applicationTaskId: sourceIdentity.applicationTaskId,
+      jobId: sourceIdentity.jobId, approvalId: sourceIdentity.receiptId, constraintHash: sourceIdentity.constraintHash,
+      workerTaskId: sourceIdentity.workerTaskId, executionId: randomUUID(),
+    })
     if ((await inspectQueuedReviewedSubmissionReadiness(pool, client, scope)).kind !== "ready") return false
-    const source = await lockSource(client, scanned.id)
-    if (!source || !sameSource(source, scanned)) return false
     const selection = await readReviewedApplicationSubmitSelection(client, scope)
     if (selection.kind !== "selected") return false
     const [job, approval] = await Promise.all([
-      client.query<{ url: unknown }>('SELECT "url" FROM "Job" WHERE "id" = $1 AND "userId" = $2', [scope.jobId, scope.userId]),
+      client.query<{ url: unknown }>('SELECT "url" FROM "Job" WHERE "id" = $1 AND "userId" = $2 FOR SHARE', [scope.jobId, scope.userId]),
       client.query<{ resourceHash: unknown }>(`SELECT "resourceHash" FROM "agent_approvals" WHERE "id" = $1 AND "userId" = $2
         AND "sessionId" = $3 AND "turnId" = $4 AND "taskId" = $5 AND "jobId" = $6 AND "type" = 'submit_application'
         AND "status" = 'approved' AND "scopeHash" = $7 FOR UPDATE`,
       [scope.approvalId, scope.userId, scope.sessionId, scope.fillTurnId, scope.applicationTaskId, scope.jobId, scope.constraintHash]),
     ])
     const artifactHash = approval.rows[0]?.resourceHash
+    const target = parseTarget(sourceIdentity, job.rows[0]?.url)
     if (job.rows.length !== 1 || approval.rows.length !== 1 || !validHash(artifactHash)
-      || !matchesCompletedFillPrivateOutbox(sourceProjection(source), target, job.rows[0]?.url)) return false
-    if (source.publishedAt === null && (source.attemptCount !== 0 || source.lastError !== null)) return false
-    if (source.publishedAt !== null && (source.attemptCount !== 1 || source.lastError !== null)) return false
+      || !target || !matchesCompletedFillPrivateOutbox(sourceProjection(source, target), target, job.rows[0]?.url)) return false
+    promoteTarget = target
+    if (source.publishedAt === null && source.attemptCount !== 0) return false
+    if (source.publishedAt !== null && source.attemptCount !== 1) return false
     const dispatchScope = { ...target, approvalId: target.receiptId, sourceTurnId: selection.sourceTurnId, artifactHash }
     const keys = completedFillDispatchKeys(dispatchScope, 1)
     if (!keys) return false
@@ -126,7 +132,8 @@ async function publishOne(pool: Pool, queue: PublisherQueue, scanned: SourceRow)
     if (rollbackUnconfirmed) throw unavailable()
   }
   if (!shouldPromote) return false
-  const job = await exactJob(queue, target)
+  if (!promoteTarget) throw unavailable()
+  const job = await exactJob(queue, promoteTarget)
   if (!job || !await promoteHeldJob(queue, job)) throw unavailable()
   return true
 }
@@ -164,9 +171,8 @@ async function promoteHeldJob(queue: PublisherQueue, job: Job<ApplyTaskPayload>)
   }
 }
 
-async function lockSource(client: PoolClient, id: string): Promise<SourceRow | null> {
-  const result = await client.query<SourceRow>(`SELECT "id", "topic", "aggregateId", "idempotencyKey", "payload", "publishedAt", "attemptCount", "lastError"
-    FROM "agent_outbox" WHERE "id" = $1 AND "topic" = $2 FOR UPDATE`, [id, COMPLETED_FILL_DISPATCH_TOPIC])
+async function lockSource(client: PoolClient, id: string, userId: string): Promise<SourceRow | null> {
+  const result = await client.query<SourceRow>(`SELECT * FROM public.completed_fill_execution_private_source_lock_v1($1::text, $2::text)`, [id, userId])
   return result.rows.length === 1 ? result.rows[0]! : null
 }
 function dispatchIdentity(scope: Readonly<ApplicationSubmissionStartScope>, sourceTurnId: string, artifactHash: string,
@@ -178,34 +184,33 @@ function dispatchIdentity(scope: Readonly<ApplicationSubmissionStartScope>, sour
   dispatchKey: keys.dispatchKey, queueJobId: keys.queueJobId, sourceOutboxId: keys.sourceOutboxId,
   sourceIdempotencyKey: keys.sourceIdempotencyKey }
 }
-function parseTarget(row: SourceRow): CompletedFillDispatchTarget | null {
-  const outer = record(row.payload), submit = record(outer?.submitPayload)
-  if (!outer || !submit || Object.keys(outer).sort().join(",") !== OUTER_KEYS || Object.keys(submit).sort().join(",") !== SUBMIT_KEYS) return null
-  const { applicationTaskId, userId, jobId, sessionId, fillTurnId, receiptId, constraintHash, workerTaskId } = outer
-  if (!validId(applicationTaskId) || !validId(userId) || !validId(jobId) || !validId(sessionId)
-    || !validId(fillTurnId) || !validId(receiptId) || !validId(workerTaskId) || !validHash(constraintHash)) return null
-  const identity = { applicationTaskId, userId, jobId, sessionId, fillTurnId, receiptId, constraintHash }
+function parseIdentity(row: SourceRow): SourceIdentity | null {
+  const identity = { applicationTaskId: row.applicationTaskId, userId: row.userId, jobId: row.jobId,
+    sessionId: row.sessionId, fillTurnId: row.fillTurnId, receiptId: row.receiptId, constraintHash: row.constraintHash,
+    workerTaskId: row.workerTaskId }
+  return Object.values(identity).every(validId) && validHash(identity.constraintHash) ? identity : null
+}
+function parseTarget(identity: SourceIdentity, applyUrl: unknown): CompletedFillDispatchTarget | null {
+  const submit: ApplyTaskSubmitPayload = { applicationTaskId: identity.applicationTaskId, userId: identity.userId,
+    jobId: identity.jobId, sessionId: identity.sessionId, fillTurnId: identity.fillTurnId, receiptId: identity.receiptId,
+    constraintHash: identity.constraintHash, operation: "submit", applyUrl: typeof applyUrl === "string" ? applyUrl : "",
+    personaId: "server-side", resumePath: "" }
   if (!matchesApplyTaskSubmitPayload(submit, identity)) return null
-  return Object.freeze({ ...identity, workerTaskId, submitPayload: submit as unknown as ApplyTaskSubmitPayload,
-    dispatchTopic: COMPLETED_FILL_DISPATCH_TOPIC })
+  return Object.freeze({ ...identity, submitPayload: submit, dispatchTopic: COMPLETED_FILL_DISPATCH_TOPIC })
 }
-function sourceProjection(row: SourceRow) {
-  return { id: row.id, topic: row.topic, aggregateId: row.aggregateId, idempotencyKey: row.idempotencyKey, payload: row.payload }
+function sourceProjection(row: SourceRow, target: CompletedFillDispatchTarget) {
+  const { applicationTaskId, userId, jobId, sessionId, fillTurnId, receiptId, constraintHash, workerTaskId } = target
+  return { id: row.id, topic: row.topic, aggregateId: row.aggregateId, idempotencyKey: row.idempotencyKey,
+    payload: { applicationTaskId, userId, jobId, sessionId, fillTurnId, receiptId, constraintHash, workerTaskId,
+      submitPayload: target.submitPayload } }
 }
-function sameSource(current: SourceRow, scanned: SourceRow): boolean {
-  return current.id === scanned.id && current.topic === scanned.topic && current.aggregateId === scanned.aggregateId
-    && current.idempotencyKey === scanned.idempotencyKey
-}
+function validCandidate(row: SourceCandidate): boolean { return validId(row.id) && validId(row.userId) }
 function validSource(row: SourceRow): boolean {
   return row.topic === COMPLETED_FILL_DISPATCH_TOPIC && validId(row.id) && validId(row.aggregateId)
-    && validId(row.idempotencyKey) && Number.isSafeInteger(row.attemptCount) && row.attemptCount >= 0
+    && validId(row.idempotencyKey) && row.aggregateId === row.sessionId && row.idempotencyKey === row.workerTaskId.replace("apply-submit-", "application-submit:")
+    && row.id === row.workerTaskId.replace("apply-submit-", "application-submit-outbox-")
+    && Number.isSafeInteger(row.attemptCount) && row.attemptCount >= 0
     && (row.publishedAt === null || row.publishedAt instanceof Date || typeof row.publishedAt === "string")
-    && (row.lastError === null || typeof row.lastError === "string")
-}
-function record(value: unknown): Record<string, unknown> | null {
-  const parsed = typeof value === "string" ? (() => { try { return JSON.parse(value) as unknown } catch { return null } })() : value
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null
-  try { return Object.getPrototypeOf(parsed) === Object.prototype || Object.getPrototypeOf(parsed) === null ? parsed as Record<string, unknown> : null } catch { return null }
 }
 function validId(value: unknown): value is string { return typeof value === "string" && value.length > 0 && value.length <= 256 && value === value.trim() && !/[\u0000-\u001f\u007f]/.test(value) }
 function validHash(value: unknown): value is string { return typeof value === "string" && /^[a-f0-9]{64}$/.test(value) }

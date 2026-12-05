@@ -46,8 +46,17 @@ function sourceRow(published = false) {
     attemptCount: published ? 1 : 0, lastError: null,
   }
 }
+function lockedSource(published = false, userId = identity.userId) {
+  const row = sourceRow(published)
+  return { id: row.id, topic: row.topic, aggregateId: row.aggregateId, idempotencyKey: row.idempotencyKey,
+    userId, sessionId: identity.sessionId, fillTurnId: identity.fillTurnId,
+    applicationTaskId: identity.applicationTaskId, jobId: identity.jobId, receiptId: identity.receiptId,
+    constraintHash: identity.constraintHash, workerTaskId: identity.workerTaskId,
+    publishedAt: row.publishedAt, attemptCount: row.attemptCount }
+}
 function fixture(options: Readonly<{
-  published?: boolean; jobState?: string; addFails?: boolean; commitFails?: boolean; rollbackFails?: boolean; promoteLeavesDelayed?: boolean
+  published?: boolean; jobState?: string; addFails?: boolean; commitFails?: boolean; rollbackFails?: boolean;
+  promoteLeavesDelayed?: boolean; lockedUserId?: string
 }> = {}) {
   const row = sourceRow(options.published)
   const events: string[] = []
@@ -80,7 +89,7 @@ function fixture(options: Readonly<{
         return { command: "COMMIT", rowCount: null, rows: [] }
       }
       if (sql === "ROLLBACK") { events.push("rollback"); return { command: options.rollbackFails ? "COMMIT" : "ROLLBACK", rowCount: null, rows: [] } }
-      if (sql.includes("FROM \"agent_outbox\"")) return { command: "SELECT", rowCount: 1, rows: [row] }
+      if (sql.includes("completed_fill_execution_private_source_lock_v1")) return { command: "SELECT", rowCount: 1, rows: [lockedSource(options.published, options.lockedUserId)] }
       if (sql.includes("FROM \"Job\"")) return { command: "SELECT", rowCount: 1, rows: [{ url: submitPayload.applyUrl }] }
       if (sql.includes("FROM \"agent_approvals\"")) return { command: "SELECT", rowCount: 1, rows: [{ resourceHash: "b".repeat(64) }] }
       if (sql.includes("completed_fill_execution_stage_v1")) return { command: "SELECT", rowCount: 1, rows: [{ applied: true }] }
@@ -89,7 +98,9 @@ function fixture(options: Readonly<{
     release: vi.fn(),
   }
   const pool = {
-    query: vi.fn(async () => ({ rowCount: 1, rows: [row] })),
+    query: vi.fn(async () => ({ rowCount: 1, rows: matchesCompletedFillPrivateOutbox({ id: row.id, topic: row.topic,
+      aggregateId: row.aggregateId, idempotencyKey: row.idempotencyKey, payload: row.payload }, identity, submitPayload.applyUrl)
+      ? [{ id: row.id, userId: identity.userId }] : [] })),
     connect: vi.fn(async () => client),
   } as unknown as Pool
   mocks.readiness.mockResolvedValue({ kind: "ready" })
@@ -139,6 +150,14 @@ describe("private completed Fill outbox publisher", () => {
     expect(f.queue.add).not.toHaveBeenCalled()
   })
 
+  it("rechecks the candidate owner while locking the exact private source", async () => {
+    const f = fixture({ lockedUserId: "another-user" })
+    await expect(publishCompletedFillDispatchBatch({ enabled: true, pool: f.pool, queue: f.queue })).resolves.toBe(0)
+    expect(f.client.query).toHaveBeenCalledWith(expect.stringContaining("private_source_lock_v1"), [f.row.id, identity.userId])
+    expect(mocks.readiness).not.toHaveBeenCalled()
+    expect(f.queueAdd).not.toHaveBeenCalled()
+  })
+
   it("holds the exact original stable job, atomically acknowledges both outboxes, then promotes", async () => {
     const f = fixture()
     const result = await publishCompletedFillDispatchBatch({ enabled: true, pool: f.pool, queue: f.queue })
@@ -154,6 +173,10 @@ describe("private completed Fill outbox publisher", () => {
     expect(f.events.indexOf("commit")).toBeLessThan(f.events.indexOf("promote"))
     expect(f.events.indexOf("add")).toBeLessThan(f.events.indexOf("acknowledge"))
     expect(f.client.release).toHaveBeenCalledOnce()
+    expect(f.pool.query).toHaveBeenCalledWith(expect.stringContaining("completed_fill_execution_private_source_page_v1"), [null, 25])
+    expect(f.pool.query.mock.calls[0]?.[0]).not.toContain('FROM "agent_outbox"')
+    expect(f.client.query).toHaveBeenCalledWith(expect.stringContaining("completed_fill_execution_private_source_lock_v1"), [f.row.id, identity.userId])
+    expect(f.client.query.mock.calls.find(([sql]) => sql.includes("private_source_lock_v1"))?.[0]).not.toContain('FROM "agent_outbox"')
   })
 
   it("reconciles an already-published generation by promoting only its exact existing delayed job", async () => {

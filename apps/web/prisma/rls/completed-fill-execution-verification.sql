@@ -143,6 +143,8 @@ DECLARE
     'public.completed_fill_execution_stage_v1(text,integer,text,text,text,text,text,text,text,text,text,text,text,text)'::regprocedure::oid,
     'public.completed_fill_execution_publish_v1(text,integer,text,text,text,text,text,text,text,text,text,text,text,text)'::regprocedure::oid,
     'public.completed_fill_execution_dispatch_state_v1(text,integer,text,text,text,text,text,text,text,text,text,text,text,text,text,text)'::regprocedure::oid,
+    'public.completed_fill_execution_private_source_page_v1(text,integer)'::regprocedure::oid,
+    'public.completed_fill_execution_private_source_lock_v1(text,text)'::regprocedure::oid,
     'public.completed_fill_execution_publish_v2(text,integer,text,text,text,text,text,text,text,text,text,text,text,text,text,text)'::regprocedure::oid
   ];
 BEGIN
@@ -155,7 +157,9 @@ BEGIN
     WHERE ns.nspname = 'public' AND fn.proname IN ('completed_fill_execution_claim_v1', 'completed_fill_execution_unknown_v1',
       'completed_fill_execution_stop_v1', 'completed_fill_execution_transition_v1', 'completed_fill_execution_recovery_v1',
       'completed_fill_execution_granted_v1', 'completed_fill_execution_stage_v1', 'completed_fill_execution_publish_v1',
-      'completed_fill_execution_dispatch_state_v1', 'completed_fill_execution_publish_v2')
+      'completed_fill_execution_dispatch_state_v1', 'completed_fill_execution_private_source_page_v1',
+      'completed_fill_execution_private_source_lock_v1',
+      'completed_fill_execution_publish_v2')
       AND NOT (fn.oid = ANY(functions))) THEN RAISE EXCEPTION 'completed_fill_unexpected_function_version'; END IF;
   -- The role may have acquired unrelated privileges after the first installer committed.
   IF EXISTS (SELECT 1 FROM pg_catalog.pg_shdepend AS dep
