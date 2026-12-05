@@ -35,7 +35,7 @@ import { commitTurnTerminal } from "../turns/turn-engine-terminal-commit.js"
 import type { JobDiscoveryClient } from "../tools/job-discovery-client.js"
 import { ROLE_RESULT_SCHEMA } from "./role-results.js"
 import { readPrivateSponsorshipContext, type SponsorshipPrivateContextReadDiagnosticStage } from "./sponsorship-private-context-reader.js"
-import { NATIVE_VERIFICATION_MODEL_REPORT_SCHEMA, parseNativeVerificationControl } from "./native-verification-contract.js"
+import { NATIVE_VERIFICATION_MODEL_REPORT_SCHEMA, digestNativeVerificationValue, parseNativeVerificationControl } from "./native-verification-contract.js"
 import { parseNativeVerificationPacket } from "./native-verification-packet.js"
 import { templatesForInteractiveScoutDelegation } from "./nested-scout-profile.js"
 import { defaultSubagentPolicy, type PgSubagentPool, type SubagentLease, type SubagentTaskRecord } from "./types.js"
@@ -592,8 +592,10 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
     if (!db || !productionChildRuntime) throw new Error("Disposable PostgreSQL fixture was not initialized")
     const value = fixture(), jobId = value.jobIds[0]
     await seed(db, value)
-    await db.query('UPDATE "Job" SET "description" = $3 WHERE "id" = $1 AND "userId" = $2', [jobId, value.userId, PRIVATE_REVIEW_DESCRIPTION])
-    const { engine, graph, root } = await startFixtureScoutGraph(db, value, 1, { nestedScout: true })
+    await db.query('UPDATE "Job" SET "description" = $3, "url" = $4 WHERE "id" = $1 AND "userId" = $2',
+      [jobId, value.userId, PRIVATE_REVIEW_DESCRIPTION, "https://jobs.example.test/role-1"])
+    const { turnLease, rootStore, engine, rootIdentity, rootWaitStep, graph, root } =
+      await startFixtureScoutGraph(db, value, 1, { nestedScout: true })
     const parentTaskId = graph.nodes[0]?.taskId
     if (!parentTaskId) throw new Error("Fixture TaskGraph Scout was not scheduled")
 
@@ -800,6 +802,207 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
       await assertPersistedJobSourceProof({ pool: db, value, rootTaskId: root.id,
         task: { id: parentTaskId, attemptCount: completedParent!.attemptCount },
         stepId: jobGetStepId, jobId, toolCallId: jobGetCallId })
+
+      const durable = createPgDurableWaitPort(db)
+      const lifecycleSink = new InMemoryToolLifecycleSink()
+      let currentRootLease = turnLease
+      const runtime = createWorkerToolRuntime(db, {
+        sink: lifecycleSink,
+        resolveOwner: context => {
+          if (context.taskId === root.id) return { kind: "turn", taskId: root.id, lease: currentRootLease }
+          throw new Error("Fixture lifecycle owner was not found")
+        },
+      }, makePolicy(), { manager, wait: durable, sponsorshipReviewEnabled: true,
+        nativeCoordination: { enabled: true, turnLeaseOwner: turnLease.ownerId,
+          turnLeaseVersion: turnLease.leaseVersion, parentLeaseOwner: turnLease.ownerId,
+          parentAttemptCount: () => root.attemptCount } })
+
+      const scoutWait = await invokeTool({ identity: rootIdentity, store: engine, router: runtime.router,
+        actorRole: "orchestrator", capabilities: ["canManageChildren"], stepId: rootWaitStep.id,
+        call: { id: `p3-sponsorship-scout-root-wait:${value.suffix}`, name: "agent.wait", arguments: {
+          idempotencyKey: `p3-sponsorship-scout-root-wait-key:${value.suffix}`,
+          taskIds: [parentTaskId], mode: "all", timeoutMs: 30_000,
+        } } }) as { status: string; matchedTaskIds: string[]; tasks: Array<{ taskId: string; status: string; role: string }> }
+      expect(scoutWait).toMatchObject({ status: "ready", matchedTaskIds: [parentTaskId],
+        tasks: [{ taskId: parentTaskId, status: "completed", role: "scout" }] })
+      expect(JSON.stringify(scoutWait)).not.toContain("PRIVATE-SPONSORSHIP-REVIEW-CANARY")
+      await engine.updateStep({ owner: rootIdentity, stepId: rootWaitStep.id, status: "completed", finishReason: "tool_calls",
+        errorCode: null, inputTokens: 1, outputTokens: 1, estimatedCostUsd: 0, now: new Date() })
+
+      const reviewStep = await engine.startStep({ owner: rootIdentity, stepId: `p3-sponsorship-nested-review:${value.suffix}`,
+        ordinal: 1, attempt: 1, inputThroughSequence: 0n, consumedInputIds: [], modelProfileSnapshot: MODEL, now: new Date() })
+      const review = await invokeTool({ identity: rootIdentity, store: engine, router: runtime.router,
+        actorRole: "orchestrator", capabilities: ["canManageChildren"], stepId: reviewStep.id, ordinal: reviewStep.ordinal,
+        call: { id: `p3-sponsorship-nested-review-call:${value.suffix}`, name: "agent.review_sponsorship", arguments: { jobId } } }) as {
+          taskId: string; status: string }
+      expect(review.status).toBe("queued")
+      await engine.updateStep({ owner: rootIdentity, stepId: reviewStep.id, status: "completed", finishReason: "tool_calls",
+        errorCode: null, inputTokens: 1, outputTokens: 1, estimatedCostUsd: 0, now: new Date() })
+
+      const auditorWaitStep = await engine.startStep({ owner: rootIdentity, stepId: `p3-sponsorship-nested-review-wait:${value.suffix}`,
+        ordinal: reviewStep.ordinal + 1, attempt: 1, inputThroughSequence: 0n, consumedInputIds: [], modelProfileSnapshot: MODEL, now: new Date() })
+      const auditorWait = await invokeTool({ identity: rootIdentity, store: engine, router: runtime.router,
+        actorRole: "orchestrator", capabilities: ["canManageChildren"], stepId: auditorWaitStep.id, ordinal: auditorWaitStep.ordinal,
+        call: { id: `p3-sponsorship-nested-review-wait-call:${value.suffix}`, name: "agent.wait", arguments: {
+          idempotencyKey: `p3-sponsorship-nested-review-wait-key:${value.suffix}`,
+          taskIds: [review.taskId], mode: "all", timeoutMs: 30_000,
+        } } }) as { waitId: string; status: string }
+      expect(auditorWait.status).toBe("waiting")
+      await engine.updateStep({ owner: rootIdentity, stepId: auditorWaitStep.id, status: "waiting_for_tool", finishReason: "tool_calls",
+        errorCode: null, inputTokens: 1, outputTokens: 1, estimatedCostUsd: 0, now: new Date() })
+      const auditorHandoff = await durable.suspendAndRelease({ lease: currentRootLease, waitId: auditorWait.waitId, now: new Date() })
+      expect(auditorHandoff).toMatchObject({ handoff: "suspended", waitStatus: "waiting" })
+
+      const executed = await executeSponsorshipAuditor(db, { taskId: review.taskId, sessionId: value.sessionId, rootTaskId: root.id })
+      expect(executed.outcome.status).toBe("completed")
+      expect(executed.requests).toHaveLength(1)
+      expect(executed.requests[0]?.tools).toEqual([])
+      expect(JSON.stringify(executed.requests[0]?.messages)).toContain("PRIVATE-SPONSORSHIP-REVIEW-CANARY")
+      const reviewerRows = await db.query<{ status: string; failureReason: string | null; result: unknown;
+        qualityGateResult: unknown; context: unknown; expectedOutputSchema: unknown }>(
+        `SELECT "status", "failureReason", "result", "qualityGateResult", "context", "expectedOutputSchema"
+         FROM "sub_agent_tasks" WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "rootTaskId" = $4
+           AND "parentTaskId" = $4 AND "role" = 'auditor' AND "taskType" = 'native_verification'`,
+        [review.taskId, value.sessionId, value.turnId, root.id])
+      expect(reviewerRows.rows).toHaveLength(1)
+      const reviewerRow = reviewerRows.rows[0]!
+      expect(reviewerRow).toMatchObject({ status: "completed", failureReason: null, result: { status: "completed", toolCallCount: 0 } })
+      expect(reviewerRow.qualityGateResult).toMatchObject({ disposition: "failed" })
+      const reviewerControl = parseNativeVerificationControl(reviewerRow.expectedOutputSchema)
+      expect(reviewerControl?.target).toMatchObject({ kind: "sponsorship_source", jobId,
+        scoutTaskId: parentTaskId, scoutAttempt: completedParent!.attemptCount })
+      if (reviewerControl?.target.kind !== "sponsorship_source" || completedParent?.result == null) {
+        throw new Error("Fixture reviewer was not bound to the completed nested Scout result")
+      }
+      expect(reviewerControl.target.scoutResultDigest).toBe(`sha256:${digestNativeVerificationValue(completedParent.result)}`)
+      const reviewerPacket = reviewerControl ? parseNativeVerificationPacket(reviewerRow.context, reviewerControl) : null
+      expect(reviewerPacket?.target.kind).toBe("sponsorship_source")
+      expect(reviewerPacket?.evidence.some(item => item.kind === "saved_job_listing_description_segment")).toBe(true)
+      expect(JSON.stringify({ result: reviewerRow.result, quality: reviewerRow.qualityGateResult })).not.toContain("PRIVATE-SPONSORSHIP-REVIEW-CANARY")
+      const publicReviewRows = await db.query<{ type: string; payload: unknown }>(`SELECT "type", "payload" FROM "agent_events"
+        WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" IN ($3, $4)`, [value.sessionId, value.turnId, root.id, review.taskId])
+      const publicReviewOutbox = await db.query<{ payload: unknown }>(`SELECT outbox."payload" FROM "agent_outbox" AS outbox
+        JOIN "agent_events" AS event ON event."id" = outbox."payload"->>'eventId'
+        WHERE outbox."aggregateId" = $1 AND event."turnId" = $2 AND event."taskId" IN ($3, $4)` ,
+        [value.sessionId, value.turnId, root.id, review.taskId])
+      expect(JSON.stringify({ events: publicReviewRows.rows, outbox: publicReviewOutbox.rows }))
+        .not.toContain("PRIVATE-SPONSORSHIP-REVIEW-CANARY")
+
+      const auditorResolver = await reconcileDurableWaits(db, { ownerId: `p3-sponsorship-nested-review-resolver:${value.suffix}`, now: new Date() })
+      expect(auditorResolver).toMatchObject({ resolved: 1, woken: 1 })
+      currentRootLease = await claimTurnLease(db, { turnId: value.turnId, sessionId: value.sessionId,
+        ownerId: `p3-sponsorship-nested-review-resume:${value.suffix}` }, new Date(), 300_000)
+      const resumedRoot = await rootStore.ensure({ lease: currentRootLease, goal: "Check saved job sponsorship evidence",
+        allowedActions: ["agent.wait", "jobs.get", "agent.review_sponsorship"], modelProfileSnapshot: MODEL,
+        toolPolicySnapshot: { version: "policy.v1", rules: [] }, budgetSnapshot: { limits: { maxSteps: 12, maxToolCalls: 24 } } })
+      expect(resumedRoot.id).toBe(root.id)
+      const resumedIdentity = executionOwnerFence({ kind: "turn", taskId: root.id, lease: currentRootLease })
+      const restored = await loadCanonicalTurnState(db, currentRootLease, new Date(), { consumeWaitOutcomes: true })
+      expect(restored.snapshot.toolObservations.filter(item => item.id === `wait-result:${auditorWait.waitId}`)).toHaveLength(1)
+      const currentRootRows = await db.query<{ parentTaskId: string | null; attemptCount: number }>(
+        `SELECT "parentTaskId", "attemptCount" FROM "sub_agent_tasks"
+         WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "rootTaskId" = $1`,
+        [root.id, value.sessionId, value.turnId])
+      expect(currentRootRows.rows).toHaveLength(1)
+      const currentRootAttempt = Number(currentRootRows.rows[0]?.attemptCount)
+      expect(currentRootRows.rows[0]?.parentTaskId).toBeNull()
+      const privateReviewStep = await engine.startStep({ owner: resumedIdentity, stepId: `p3-sponsorship-nested-private-review:${value.suffix}`,
+        ordinal: auditorWaitStep.ordinal + 1, attempt: 1, inputThroughSequence: 0n, consumedInputIds: [], modelProfileSnapshot: MODEL, now: new Date() })
+      const privateContext = await readPrivateSponsorshipContext(db, { userId: value.userId, sessionId: value.sessionId,
+        turnId: value.turnId, taskId: root.id, rootTaskId: root.id, rootAttemptCount: currentRootAttempt,
+        turnLeaseOwner: currentRootLease.ownerId, turnLeaseVersion: currentRootLease.leaseVersion, stepId: privateReviewStep.id },
+      restored.snapshot.toolObservations)
+      expect(privateContext).toHaveLength(1)
+      expect(privateContext?.[0]).toMatchObject({ jobId, observation: {
+        status: "explicit", claim: { kind: "work_visa_sponsorship", polarity: "available", countryCode: "IE" },
+        citation: { sourceRef: "saved_job_listing.description", quote: expect.stringContaining("Backend Engineer") },
+        sourceContext: { sourceUrl: "https://jobs.example.test/role-1", trustBoundary: "untrusted_saved_job_listing",
+          descriptionExcerpt: expect.stringContaining("PRIVATE-SPONSORSHIP-REVIEW-CANARY") },
+      } })
+      const finalScope = { userId: value.userId, sessionId: value.sessionId, turnId: value.turnId, rootTaskId: root.id,
+        parentTaskId: root.id, stepId: privateReviewStep.id, turnLeaseOwner: currentRootLease.ownerId,
+        turnLeaseVersion: currentRootLease.leaseVersion, parentLeaseOwner: currentRootLease.ownerId,
+        parentAttemptCount: currentRootAttempt }
+      const finalClient = await db.connect()
+      const tracedSql: string[] = []
+      let graphBinding: TaskGraphFinalSummaryBinding | undefined
+      let candidateBinding: Awaited<ReturnType<typeof readSponsorshipFinalAnswerWithClient>> | undefined
+      try {
+        await finalClient.query("BEGIN")
+        await finalClient.query("SELECT set_config('app.user_id', $1, true)", [value.userId])
+        const graphGate = await checkTaskGraphTerminalVerification(finalClient, currentRootLease, root.id, true, true)
+        if (!graphGate.ok) throw new Error("Fixture final answer TaskGraph verification failed")
+        graphBinding = graphGate[TASK_GRAPH_FINAL_SUMMARY_BINDING]
+        if (!graphBinding) throw new Error("Fixture final answer requires the production TaskGraph completion binding")
+        const traced = { query: (sql: string, values?: readonly unknown[]) => {
+          tracedSql.push(sql)
+          return finalClient.query(sql, values as never)
+        } }
+        candidateBinding = await readSponsorshipFinalAnswerWithClient(traced as never, { scope: finalScope,
+          rootAttemptCount: currentRootAttempt, targetCountryCode: "IE", graphBinding, expectedStepStatus: "streaming" })
+        expect(candidateBinding?.outcomes).toHaveLength(1)
+        expect(candidateBinding?.outcomes[0]).toMatchObject({ jobId, status: "explicit", polarity: "available",
+          reviewerTaskId: review.taskId })
+        const rootLockIndex = tracedSql.findIndex(sql => sql.includes('task."leaseOwner" = $6') && sql.includes("FOR UPDATE OF task"))
+        const reviewerLockIndex = tracedSql.findIndex(sql => sql.includes('task."role" = \'auditor\'') && sql.includes("FOR UPDATE OF task"))
+        const sourceTaskLockIndex = tracedSql.findIndex(sql => sql.includes('task."role" = \'scout\'') && sql.includes("FOR SHARE OF task"))
+        const jobLockIndex = tracedSql.findIndex(sql => sql.includes('FROM "Job"') && sql.includes("FOR SHARE"))
+        expect(rootLockIndex).toBeGreaterThanOrEqual(0)
+        expect(reviewerLockIndex).toBeGreaterThan(rootLockIndex)
+        expect(sourceTaskLockIndex).toBeGreaterThan(reviewerLockIndex)
+        expect(jobLockIndex).toBeGreaterThan(sourceTaskLockIndex)
+
+        const competing = await db.connect()
+        let lockError: unknown
+        try {
+          await competing.query("BEGIN")
+          await competing.query("SET LOCAL lock_timeout = '150ms'")
+          await competing.query(`UPDATE "Job" SET "description" = "description" WHERE "id" = $1 AND "userId" = $2`, [jobId, value.userId])
+        } catch (error) { lockError = error }
+        finally {
+          await competing.query("ROLLBACK").catch(() => undefined)
+          competing.release()
+        }
+        expect((lockError as { code?: unknown } | undefined)?.code).toBe("55P03")
+        await finalClient.query("COMMIT")
+      } catch (error) {
+        await finalClient.query("ROLLBACK").catch(() => undefined)
+        throw error
+      } finally { finalClient.release() }
+      if (!graphBinding) throw new Error("Fixture final answer TaskGraph binding was not retained")
+      const reviewedFinalBinding = bindSponsorshipFinalAnswer(graphBinding, candidateBinding)
+      expect(reviewedFinalBinding).not.toBeNull()
+      if (!reviewedFinalBinding) throw new Error("Fixture could not bind the same Scout review to its current graph")
+
+      await db.query(`UPDATE "Job" SET "description" = 'Listing changed after the nested Scout review completed.', "updatedAt" = CURRENT_TIMESTAMP
+        WHERE "id" = $1 AND "userId" = $2`, [jobId, value.userId])
+      const afterDrift = await readPrivateSponsorshipContext(db, { userId: value.userId, sessionId: value.sessionId,
+        turnId: value.turnId, taskId: root.id, rootTaskId: root.id, rootAttemptCount: currentRootAttempt,
+        turnLeaseOwner: currentRootLease.ownerId, turnLeaseVersion: currentRootLease.leaseVersion, stepId: privateReviewStep.id },
+      restored.snapshot.toolObservations)
+      expect(afterDrift).toBeUndefined()
+      expect(JSON.stringify(afterDrift ?? [])).not.toContain("PRIVATE-SPONSORSHIP-REVIEW-CANARY")
+      const rootCounts = await db.query<{ stepCount: number; toolCallCount: number }>(`SELECT
+        (SELECT COUNT(*)::int FROM "agent_steps" WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" = $3) AS "stepCount",
+        (SELECT COUNT(*)::int FROM "agent_items" WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" = $3 AND "type" = 'tool_call') AS "toolCallCount"`,
+        [value.sessionId, value.turnId, root.id])
+      expect(rootCounts.rows).toEqual([{ stepCount: 4, toolCallCount: 3 }])
+      const staleTerminal = await commitGroundedFinalAnswer({ pool: db, engine, identity: resumedIdentity,
+        lease: currentRootLease, scope: finalScope, rootAttemptCount: currentRootAttempt,
+        stepId: privateReviewStep.id, stepCount: rootCounts.rows[0]!.stepCount, toolCallCount: rootCounts.rows[0]!.toolCallCount,
+        binding: reviewedFinalBinding, nativeVerificationPassed: true, expectSourceDriftBlocked: true })
+      expect(staleTerminal.committed).toBe(false)
+      expect(staleTerminal.terminalAnswerRead).toBe(true)
+      expect(staleTerminal.terminalAnswerAvailable).toBe(false)
+      expect(staleTerminal.response).toContain("listing explicitly states that work visa sponsorship is available")
+      expect(staleTerminal.response).not.toContain("PRIVATE-SPONSORSHIP-REVIEW-CANARY")
+      const afterRejectedCommit = await db.query<{ status: string; finalResponse: string | null }>(
+        `SELECT "status", "finalResponse" FROM "agent_turns" WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3`,
+        [value.turnId, value.sessionId, value.userId])
+      expect(afterRejectedCommit.rows).toEqual([{ status: "in_progress", finalResponse: null }])
+      const rejectedFinalItem = await db.query(`SELECT 1 FROM "agent_items" WHERE "id" = $1 AND "sessionId" = $2`,
+        [staleTerminal.finalItemId, value.sessionId])
+      expect(rejectedFinalItem.rows).toHaveLength(0)
     } finally {
       await manager.shutdown()
     }
