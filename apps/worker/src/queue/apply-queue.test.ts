@@ -418,13 +418,19 @@ describe("apply-queue (unit — mocked)", () => {
   });
 
   it("creates a worker on the apply-tasks queue", async () => {
-    const { Worker } = await import("bullmq");
+    const { Queue, Worker } = await import("bullmq");
     const mod = await import("./apply-queue.js");
     expect(mod.QUEUE_NAME).toBe("apply-tasks");
     expect(mod.applyWorker).toBeDefined();
+    expect(Queue).toHaveBeenCalledTimes(1);
     expect(vi.mocked(Worker)).toHaveBeenCalledWith(
       "apply-tasks", expect.any(Function), expect.objectContaining({ autorun: false }),
     );
+    mod.createCompletedFillDispatchQueue();
+    expect(Queue).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(Queue).mock.calls[1]?.[0]).toBe(mod.COMPLETED_FILL_DISPATCH_QUEUE_NAME);
+    expect(vi.mocked(Queue).mock.calls[1]?.[1]).toMatchObject({ connection: expect.anything(), skipVersionCheck: true });
+    expect(Worker).toHaveBeenCalledTimes(1);
   }, 30_000);
 
   it("reconciles only the current completed exact submit delivery after its Redis lock is absent", async () => {

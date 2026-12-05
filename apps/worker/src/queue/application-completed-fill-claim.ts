@@ -56,6 +56,9 @@ export async function claimCompletedFillSubmission(
 ): Promise<CompletedFillSubmitReservationBinding> {
   scope = Object.freeze({ ...scope })
   target = Object.freeze({ ...target, submitPayload: Object.freeze({ ...target.submitPayload }) })
+  if (completedFillDispatchTopic(target) === COMPLETED_FILL_DISPATCH_TOPIC && !ledger) {
+    throw new Error("completed_fill_claim_unavailable")
+  }
   if (ledger) {
     try {
       const keys: readonly (keyof ApplicationSubmissionStartScope)[] = ["userId", "sessionId", "turnId", "fillTurnId", "applicationTaskId",

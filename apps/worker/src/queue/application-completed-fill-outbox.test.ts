@@ -14,6 +14,8 @@ describe("completed Fill typed dispatch identity", () => {
     expect(result?.ledgerId).toMatch(/^completed-fill-execution-[a-f0-9]{64}$/)
     expect(result?.outboxId).toMatch(/^completed-fill-outbox-[a-f0-9]{64}$/)
     expect(result?.dispatchKey).toMatch(/^completed-fill:v1:[a-f0-9]{64}$/)
+    expect(result?.sourceOutboxId).toBe(`application-submit-outbox-${workerTaskId.slice("apply-submit-".length)}`)
+    expect(result?.sourceIdempotencyKey).toBe(`application-submit:${workerTaskId.slice("apply-submit-".length)}`)
     expect(Object.isFrozen(result)).toBe(true)
   })
 

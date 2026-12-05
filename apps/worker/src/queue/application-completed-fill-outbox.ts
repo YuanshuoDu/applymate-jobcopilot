@@ -3,8 +3,10 @@ import type { PoolClient } from "pg"
 import type { ApplicationSubmitIdentity } from "./application-submit-fence.js"
 
 const VERSION = "agent-harness.completed-fill-dispatch.v1"
+export const COMPLETED_FILL_DISPATCH_QUEUE_NAME = "apply-completed-fill-v1"
 type DispatchScope = ApplicationSubmitIdentity & Readonly<{ workerTaskId: string; sourceTurnId: string; artifactHash: string }>
-export type CompletedFillDispatchKeys = Readonly<{ ledgerId: string; outboxId: string; dispatchKey: string; queueJobId: string }>
+export type CompletedFillDispatchKeys = Readonly<{ ledgerId: string; outboxId: string; dispatchKey: string; queueJobId: string;
+  sourceOutboxId: string; sourceIdempotencyKey: string }>
 
 function validId(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && value.length <= 256 && value === value.trim()
@@ -22,10 +24,12 @@ export function completedFillDispatchKeys(scope: DispatchScope, generation: numb
       || !Number.isSafeInteger(generation) || generation < 1 || generation > 2_147_483_647) return null
     const originalJobId = `apply-submit-${digest([applicationTaskId, fillTurnId, approvalId])}`
     if (workerTaskId !== originalJobId) return null
+    const sourceDigest = originalJobId.slice("apply-submit-".length)
     const key = digest([VERSION, userId, sessionId, fillTurnId, sourceTurnId, applicationTaskId, jobId, approvalId,
       constraintHash, artifactHash, workerTaskId, generation])
     return Object.freeze({ ledgerId: `completed-fill-execution-${key}`, outboxId: `completed-fill-outbox-${key}`,
-      dispatchKey: `completed-fill:v1:${key}`, queueJobId: originalJobId })
+      dispatchKey: `completed-fill:v1:${key}`, queueJobId: originalJobId,
+      sourceOutboxId: `application-submit-outbox-${sourceDigest}`, sourceIdempotencyKey: `application-submit:${sourceDigest}` })
   } catch { return null }
 }
 

@@ -113,15 +113,29 @@ describe("completed Fill atomic claim", () => {
   })
   it("locks only the closed private topic and omits the process marker from persisted JSON comparison", async () => {
     const f = fixture()
+    const original = f.query.getMockImplementation()!
+    f.query.mockImplementation(async sql => sql.includes('"resourceHash"')
+      ? { command: "SELECT", rows: [{ resourceHash: ledger.artifactHash }] } : original(sql))
     const privateTarget: CompletedFillDispatchTarget = {
       ...target, dispatchTopic: COMPLETED_FILL_DISPATCH_TOPIC,
       submitPayload: { ...target.submitPayload, personaId: "server-side" },
     }
-    await expect(claimCompletedFillSubmission(f.pool, scope, privateTarget, () => true)).resolves.toBe(binding)
+    await expect(claimCompletedFillSubmission(f.pool, scope, privateTarget, () => true, ledger)).resolves.toBe(binding)
     const delivery = f.query.mock.calls.find(([sql]) => sql.includes('outbox."payload"'))
     expect(delivery?.[0]).toContain('outbox."topic" = $9')
     expect(delivery?.[1]?.[8]).toBe(COMPLETED_FILL_DISPATCH_TOPIC)
     expect(JSON.parse(String(delivery?.[1]?.[5]))).not.toHaveProperty("dispatchTopic")
+    expect(mocks.ledger).toHaveBeenCalledOnce()
+  })
+  it("rejects private work without its published ledger identity before connecting", async () => {
+    const f = fixture()
+    const privateTarget: CompletedFillDispatchTarget = { ...target, dispatchTopic: COMPLETED_FILL_DISPATCH_TOPIC,
+      submitPayload: { ...target.submitPayload, personaId: "server-side" } }
+    await expect(claimCompletedFillSubmission(f.pool, scope, privateTarget, () => true))
+      .rejects.toThrow("completed_fill_claim_unavailable")
+    expect(f.pool.connect).not.toHaveBeenCalled()
+    expect(f.query).not.toHaveBeenCalled()
+    expect(mocks.ledger).not.toHaveBeenCalled()
   })
   it("rejects an unknown dispatch marker before any claim or delivery read", async () => {
     const f = fixture()
