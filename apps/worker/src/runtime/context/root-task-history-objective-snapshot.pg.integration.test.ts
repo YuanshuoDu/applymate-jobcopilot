@@ -1226,6 +1226,24 @@ type WitnessPrisma = {
 }
 
 class OwnerBuildWitnessError extends Error {}
+
+const OWNER_BUILD_DIAGNOSTIC_NAMES = new Set(["AbortError", "DatabaseError", "Error", "PostgresError", "RangeError", "TurnEngineError", "TypeError", "error"])
+const OWNER_BUILD_DIAGNOSTIC_CODES = new Set([
+  "08001", "08003", "08006", "22023", "23503", "23505", "25P02", "40001", "40P01", "42501", "42601", "42703", "42P01",
+  "55P03", "57000", "57014", "57P01", "checkpoint_conflict", "invalid_output", "lease_conflict", "persistence_conflict",
+])
+const OWNER_BUILD_DIAGNOSTIC_SYSTEM_CODES = new Set(["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "EPIPE"])
+
+function ownerBuildErrorDiagnostic(error: unknown): Readonly<{ errorName: string; errorCode: string }> {
+  try {
+    const row = error && typeof error === "object" ? error as { name?: unknown; code?: unknown } : undefined
+    const name = typeof row?.name === "string" && OWNER_BUILD_DIAGNOSTIC_NAMES.has(row.name) ? row.name : "other"
+    const rawCode = row?.code
+    const code = typeof rawCode === "string" && (/^[0-9A-Z]{5}$/.test(rawCode)
+      || OWNER_BUILD_DIAGNOSTIC_CODES.has(rawCode) || OWNER_BUILD_DIAGNOSTIC_SYSTEM_CODES.has(rawCode)) ? rawCode : "other"
+    return { errorName: name, errorCode: code }
+  } catch { return { errorName: "other", errorCode: "other" } }
+}
 function ownerBuildCheck(condition: unknown, predicate: string): asserts condition {
   if (!condition) throw new OwnerBuildWitnessError(predicate)
 }
@@ -1486,14 +1504,21 @@ async function waitForBuildLock(observer: Pool, worker: BuildWitnessWorker, bloc
   }, worker, 10_000)
 }
 
-async function buildWitnessTransaction<T>(observer: Pool, userId: string, work: (client: PoolClient) => Promise<T>): Promise<T> {
+async function buildWitnessTransaction<T>(observer: Pool, userId: string, work: (client: PoolClient) => Promise<T>,
+  phase?: (name: string) => void): Promise<T> {
+  phase?.("transaction_connect")
   const client = await observer.connect()
   let committed = false
   try {
+    phase?.("transaction_begin")
     await client.query("BEGIN ISOLATION LEVEL READ COMMITTED")
+    phase?.("transaction_statement_timeout")
     await client.query("SET LOCAL statement_timeout = '15s'")
+    phase?.("transaction_owner_scope")
     await client.query("SELECT set_config($1, $2, true)", ["app.user_id", userId])
+    phase?.("transaction_work")
     const result = await work(client)
+    phase?.("transaction_commit")
     ownerBuildCheck((await client.query("COMMIT")).command === "COMMIT", "observer_commit_unconfirmed")
     committed = true
     return result
@@ -1952,8 +1977,10 @@ async function readOwnerBuildPlannerSnapshot(observer: Pool, anchor: BuildWitnes
 }
 
 async function revalidateNativeOwnerBuildReplay(observer: Pool, anchor: BuildWitnessAnchor & { rootTaskId: string }, stepId: string,
-  original: Awaited<ReturnType<typeof readOwnerBuildPlannerSnapshot>>, sources: readonly BuildWitnessCountedSource[]) {
+  original: Awaited<ReturnType<typeof readOwnerBuildPlannerSnapshot>>, sources: readonly BuildWitnessCountedSource[],
+  phase: (name: string) => void = () => undefined) {
   return buildWitnessTransaction(observer, anchor.userId, async client => {
+    phase("read_current_lease")
     const current = await client.query<{ leaseOwnerId: string; leaseVersion: number; leaseStartedAt: Date | string; leaseExpiresAt: Date | string;
       rootAttemptCount: number }>('SELECT turn."leaseOwnerId",turn."leaseVersion",turn."leaseStartedAt",turn."leaseExpiresAt",root."attemptCount" AS "rootAttemptCount"'
       + ' FROM "agent_turns" AS turn JOIN "sub_agent_tasks" AS root ON root."id"=turn."rootTaskId" AND root."sessionId"=turn."sessionId"'
@@ -1966,10 +1993,13 @@ async function revalidateNativeOwnerBuildReplay(observer: Pool, anchor: BuildWit
       leaseVersion: Number(row.leaseVersion), leaseStartedAt: new Date(row.leaseStartedAt), leaseExpiresAt: new Date(row.leaseExpiresAt) }
     const input = { lease, rootTaskId: anchor.rootTaskId, rootAttemptCount: Number(row.rootAttemptCount), stepId, now: new Date(),
       crossSessionRootTaskHistoryEnabled: true as const, explicitObjectiveHistoryEnabled: true as const }
+    phase("acquire_chronology_lock")
     const chronology = await acquireRootTaskHistoryChronologyLock(client, anchor.userId)
+    phase("read_current_fence")
     const fence = await readRootTaskHistoryFence(client, input)
     ownerBuildCheck(fence, "replay_current_fence_missing")
     ownerBuildCheck(fence.currentOrigin === EXPLICIT_OBJECTIVE_HISTORY_ORIGIN, "replay_current_fence_unproved")
+    phase("read_source_terminal_sequences")
     const ids = sources.map(source => source.turnId)
     const terminals = await client.query<{ turnId: string; sequence: string }>(
       'SELECT turn."id" AS "turnId",event."sequence"::text AS "sequence" FROM "agent_turns" AS turn'
@@ -1979,6 +2009,7 @@ async function revalidateNativeOwnerBuildReplay(observer: Pool, anchor: BuildWit
     const terminalByTurn = new Map(terminals.rows.map(value => [value.turnId, value.sequence]))
     ownerBuildCheck(terminals.rows.length === sources.length && sources.every(source => terminalByTurn.has(source.turnId)),
       "replay_terminal_sequence_unproved")
+    phase("bind_snapshot_sources")
     const outcomes: ValidatedRootTaskHistoryOutcome[] = original.snapshot.payload.outcomes.map(value => {
       const source = sources.find(candidate => candidate.turnId === value.sourceTurnId && candidate.rootTaskId === value.sourceRootTaskId)
       const terminalSequence = source && terminalByTurn.get(source.turnId)
@@ -1988,19 +2019,26 @@ async function revalidateNativeOwnerBuildReplay(observer: Pool, anchor: BuildWit
         terminalXid8: value.terminalXid8, terminalWitnessEventId: value.terminalWitnessEventId, sourceSessionDiffers: true,
         taskGraph: { revision: 1, nodes: [] }, sourceNodeOrdinals: value.sourceNodeOrdinals }
     })
+    phase("revalidate_certified_sources")
     const result = await revalidateRootTaskHistoryCertifiedReplay(client, input, fence, chronology, outcomes)
+    phase("verify_outcome_identity")
     ownerBuildCheck(result.every(value => outcomes.includes(value)), "replay_outcome_identity_changed")
     return result
-  })
+  }, phase)
 }
 
-async function withBusyOwnerBuildGraph<T>(observer: Pool, rootTaskIds: readonly string[], operation: () => Promise<T>): Promise<T> {
+async function withBusyOwnerBuildGraph<T>(observer: Pool, rootTaskIds: readonly string[], operation: () => Promise<T>,
+  phase: (name: string) => void = () => undefined): Promise<T> {
+  phase("busy_blocker_connect")
   const blocker = await observer.connect()
   try {
+    phase("busy_blocker_begin")
     ownerBuildCheck((await blocker.query("BEGIN")).command === "BEGIN", "replay_blocker_begin_unconfirmed")
+    phase("busy_lock_source_roots")
     const locked = await blocker.query<{ id: string }>('SELECT "id" FROM "sub_agent_tasks" WHERE "id"=ANY($1::text[]) FOR UPDATE', [rootTaskIds])
     ownerBuildCheck(locked.rows.length === rootTaskIds.length && rootTaskIds.every(id => locked.rows.some(row => row.id === id)),
       "replay_blocker_lock_unconfirmed")
+    phase("busy_run_replay")
     return await operation()
   } finally {
     await blocker.query("ROLLBACK").catch(() => undefined)
@@ -2655,20 +2693,26 @@ async function runOwnerBuildRestartWitness(): Promise<void> {
     const admittedDispatch = probeChildren.dispatches[0]
     ownerBuildCheck(probeChildren.dispatches.length === 1 && admittedDispatch?.taskId === plan.taskId
       && admittedDispatch.rootTaskId === plan.rootTaskId && await childQueue.isPaused(), "probe_child_dispatch_unproved")
-    stage = "replay_lock_contention"
+    const setReplayStage = (phase: string) => { stage = "replay_lock_contention:" + phase }
     const replayAnchor = { ...probe, rootTaskId: plan.rootTaskId }
     const blockedReplay = await withBusyOwnerBuildGraph(observer, [source.rootTaskId, retained.rootTaskId], () =>
-      revalidateNativeOwnerBuildReplay(observer, replayAnchor, plan.stepId, original, [source, retained]))
+      revalidateNativeOwnerBuildReplay(observer, replayAnchor, plan.stepId, original, [source, retained],
+        phase => setReplayStage("blocked_" + phase)), phase => setReplayStage("blocked_" + phase))
+    setReplayStage("blocked_result")
     ownerBuildCheck(blockedReplay.length === 0, "replay_lock_timeout_exposed_history")
     const partiallyBlockedReplay = await withBusyOwnerBuildGraph(observer, [source.rootTaskId], () =>
-      revalidateNativeOwnerBuildReplay(observer, replayAnchor, plan.stepId, original, [source, retained]))
+      revalidateNativeOwnerBuildReplay(observer, replayAnchor, plan.stepId, original, [source, retained],
+        phase => setReplayStage("partial_" + phase)), phase => setReplayStage("partial_" + phase))
+    setReplayStage("partial_result")
     ownerBuildCheck(partiallyBlockedReplay.length === 1 && partiallyBlockedReplay[0]?.sourceSessionDiffers === true
       && partiallyBlockedReplay[0].sourceTurnId === retained.turnId
       && partiallyBlockedReplay[0].sourceRootTaskId === retained.rootTaskId
       && partiallyBlockedReplay[0].terminalXid8 === retained.xid8
       && partiallyBlockedReplay[0].terminalWitnessEventId === retained.witnessId,
     "replay_lock_partial_recovery_unproved")
-    const unlockedReplay = await revalidateNativeOwnerBuildReplay(observer, replayAnchor, plan.stepId, original, [source, retained])
+    const unlockedReplay = await revalidateNativeOwnerBuildReplay(observer, replayAnchor, plan.stepId, original, [source, retained],
+      phase => setReplayStage("unlocked_" + phase))
+    setReplayStage("unlocked_result")
     ownerBuildCheck(unlockedReplay.length === original.snapshot.payload.outcomes.length
       && unlockedReplay.every(value => value.sourceSessionDiffers === true), "replay_after_unlock_unproved")
     const unchanged = await readOwnerBuildPlannerSnapshot(observer, probe, [source, retained])
@@ -2793,6 +2837,10 @@ async function runOwnerBuildRestartWitness(): Promise<void> {
       && await explicitOwnerBuildIntentHeld(queue, coldAfter), "cold_request_published_or_replaced")
     await joinOwnerBuildWorker(workerC, true)
   } catch (error: unknown) {
+    if (stage.startsWith("replay_lock_contention:") && !(error instanceof OwnerBuildWitnessError)) {
+      console.error(JSON.stringify({ diagnostic: "owner_build_v3_replay_operation_failed",
+        phase: stage.slice("replay_lock_contention:".length), ...ownerBuildErrorDiagnostic(error) }))
+    }
     failure ??= stage + ":" + (error instanceof OwnerBuildWitnessError ? error.message : "operation_failed")
   } finally {
     if (wasPaused !== undefined) await cleanupStep("pause", () => queue.pause())
