@@ -124,6 +124,39 @@ describe("private orphan model outcome codec", () => {
     expect(codecError(() => sealOrphanModelOutcome({ identity, outcome: large, key }))).toBe("orphan_model_outcome_too_large")
   })
 
+  it("round-trips a canonical payload at exactly the 1 MiB limit", () => {
+    const base = outcome()
+    if (base.kind !== "completed") throw new Error("fixture outcome mismatch")
+    const empty = { ...base, result: { ...base.result, text: "" } }
+    const text = "x".repeat(MAX_ORPHAN_MODEL_OUTCOME_BYTES - Buffer.byteLength(canonical(empty), "utf8"))
+    const exact = { ...empty, result: { ...empty.result, text } }
+    expect(Buffer.byteLength(canonical(exact), "utf8")).toBe(MAX_ORPHAN_MODEL_OUTCOME_BYTES)
+    const restored = openOrphanModelOutcome({ identity, sealed: sealOrphanModelOutcome({ identity, outcome: exact, key }), key })
+    expect(restored.kind).toBe("completed")
+    if (restored.kind === "completed") {
+      expect(restored.result.text.length).toBe(text.length)
+      expect(restored.result.text === text).toBe(true)
+    }
+  })
+
+  it("rejects a payload that crosses 1 MiB only after canonical JSON escaping", () => {
+    const base = outcome()
+    if (base.kind !== "completed") throw new Error("fixture outcome mismatch")
+    const empty = { ...base, result: { ...base.result, text: "" } }
+    const baseBytes = Buffer.byteLength(canonical(empty), "utf8")
+    const length = Math.floor((MAX_ORPHAN_MODEL_OUTCOME_BYTES - baseBytes) / 2) + 1
+    const plainText = "x".repeat(length), escapedText = '"'.repeat(length)
+    const plain = { ...empty, result: { ...empty.result, text: plainText } }
+    const escaped = { ...empty, result: { ...empty.result, text: escapedText } }
+    const plainBytes = Buffer.byteLength(canonical(plain), "utf8")
+    const escapedBytes = Buffer.byteLength(canonical(escaped), "utf8")
+    expect(Buffer.byteLength(plainText, "utf8")).toBe(Buffer.byteLength(escapedText, "utf8"))
+    expect(plainBytes).toBeLessThanOrEqual(MAX_ORPHAN_MODEL_OUTCOME_BYTES)
+    expect(escapedBytes).toBeGreaterThan(MAX_ORPHAN_MODEL_OUTCOME_BYTES)
+    expect(codecError(() => sealOrphanModelOutcome({ identity, outcome: escaped, key })))
+      .toBe("orphan_model_outcome_too_large")
+  })
+
   it("rejects accessors without invoking them and rejects non-JSON object forms", () => {
     const accessor = outcome() as { schemaVersion: string; kind: string; usage: unknown; result: Record<string, unknown> }
     let reads = 0
