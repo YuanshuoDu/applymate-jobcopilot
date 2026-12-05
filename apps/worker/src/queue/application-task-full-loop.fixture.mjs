@@ -6,6 +6,8 @@ import { Pool } from "pg"
 import { HOST, fixtureModel, required, safeBlockedTarget } from "./application-task-full-loop.fixture-support.mjs"
 import { REVIEWED_SOURCE_GOAL, reviewedChildModel, reviewedPlanModel } from "./application-task-full-loop.reviewed-source.fixture.mjs"
 import { REVIEWED_FILL_BRIDGE_PATH, createReviewedSiteState, forwardReviewedFillBridge, listen } from "./application-task-full-loop.reviewed-handoff.fixture.mjs"
+import { createHeldWorkerBootstrapOptions, createRecoveryBootstrapOptions, holdFinalFillResponse, rejectModelExecution,
+  reviewedFixtureBootstrapOptions } from "./application-task-full-loop.active-reviewed-fill-recovery.fixture-support.mjs"
 import { applicationFillStageTrace, traceApplicationFillExecutor } from "./application-task-full-loop.trace-support.mjs"
 import { createApplicationTaskFullLoopApplyWorkerControl } from "./application-task-full-loop.apply-worker-fixture.mjs"
 
@@ -143,7 +145,7 @@ async function startSite() {
   })
 }
 
-async function startWorker({ reviewedSource = false } = {}) {
+async function startWorker({ reviewedSource = false, holdFinalResponse = false, activeRecovery = false } = {}) {
   const userId = required("APPLICATION_TASK_FULL_LOOP_USER_ID")
   if (!userId.startsWith("full-loop-user-")) throw new Error("application_task_full_loop_synthetic_user_required")
   const databaseUrl = required("AGENT_RUNTIME_PG_TEST_URL"), redisUrl = required("AGENT_TURN_REDIS_TEST_URL")
@@ -172,6 +174,8 @@ async function startWorker({ reviewedSource = false } = {}) {
     outputReservationRequired: false, maxOutputTokens: null,
     settle: async () => undefined, settleUnknown: async () => undefined,
   })
+  const recoveryOptions = activeRecovery ? await createRecoveryBootstrapOptions({ pool, say })
+    : holdFinalResponse ? await createHeldWorkerBootstrapOptions() : undefined
   let bootstrap
   await withCloakContext(userId, async page => {
     const response = await page.goto("https://boards.greenhouse.io/example/jobs/1")
@@ -185,7 +189,9 @@ async function startWorker({ reviewedSource = false } = {}) {
         ...(reviewedSource ? { modelRuntimeFactory: ({ task }) => reviewedChildModel(task, pool, userId) } : {}), ...(stageObserver ? { applicationFillStageObserver: stageObserver } : {}) }) : undefined),
     createCanonicalTurnRuntime: (runtimePool, productionOptions) => createCanonicalTurnRuntime(runtimePool, {
       ...productionOptions, ...taskGraphTemplatesModule.taskGraphRuntimeOptions(taskGraphCommandPort),
-      modelRuntimeFactory: ({ state }) => reviewedSource && state.goal === REVIEWED_SOURCE_GOAL ? reviewedPlanModel() : fixtureModel(), authorizeUsage,
+      modelRuntimeFactory: ({ state }) => activeRecovery ? rejectModelExecution(fixtureModel(), say)
+        : reviewedSource && state.goal === REVIEWED_SOURCE_GOAL ? reviewedPlanModel()
+          : holdFinalResponse ? holdFinalFillResponse(fixtureModel(), say) : fixtureModel(), authorizeUsage,
     }),
     createWorkerUsageAuthorizer: () => authorizeUsage,
     createCanonicalExecutionProjection: () => noOpProjection,
@@ -195,17 +201,7 @@ async function startWorker({ reviewedSource = false } = {}) {
     }) } : {}),
     startProductionAgentRuntime: options => startProductionAgentRuntime({
       ...options,
-      bootstrapOptions: runtime => {
-        const bootstrapOptions = (typeof options.bootstrapOptions === "function"
-          ? options.bootstrapOptions(runtime)
-          : options.bootstrapOptions) ?? {}
-        const subagents = bootstrapOptions.subagents
-        return {
-          ...bootstrapOptions,
-          ...(reviewedSource ? { turnRecoveryIntervalMs: 250 } : {}),
-          ...(subagents ? { subagents: { ...subagents, intervalMs: 250 } } : {}),
-        }
-      },
+      bootstrapOptions: runtime => reviewedFixtureBootstrapOptions(options, runtime, { reviewedSource, recoveryOptions }),
     }),
   })
   const reviewedWakeups = reviewedSource ? (await import("../runtime/wakeup/consumer.ts")).startAgentWakeupConsumer(pool) : undefined
@@ -236,4 +232,6 @@ async function startWorker({ reviewedSource = false } = {}) {
 if (mode === "site") await startSite()
 else if (mode === "worker") await startWorker()
 else if (mode === "reviewed-worker") await startWorker({ reviewedSource: true })
+else if (mode === "reviewed-held-worker") await startWorker({ reviewedSource: true, holdFinalResponse: true })
+else if (mode === "reviewed-recovery-worker") await startWorker({ reviewedSource: true, activeRecovery: true })
 else throw new Error("fixture_mode_must_be_site_or_worker")
