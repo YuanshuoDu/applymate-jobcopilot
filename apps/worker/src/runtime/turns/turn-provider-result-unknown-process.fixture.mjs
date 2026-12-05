@@ -12,6 +12,29 @@ function ackPhase(name) {
     process.stdout.write(`${name}\n`)
   }
 }
+function safeFailurePhase(error) {
+  if (error && typeof error === "object" && error.name === "ProviderResultUnknownTerminalError") {
+    return error.commit?.status === "provider_result_unknown" ? "ACK_PHASE_FAILURE_TERMINAL_COMMITTED" : "ACK_PHASE_FAILURE_TERMINAL_UNCERTAIN"
+  }
+  const known = new Map([
+    ["provider_result_unknown_terminal_identity_invalid", "ACK_PHASE_FAILURE_IDENTITY"],
+    ["provider_result_unknown_terminal_context_unavailable", "ACK_PHASE_FAILURE_CONTEXT"],
+    ["provider_result_unknown_terminal_evidence_unavailable", "ACK_PHASE_FAILURE_EVIDENCE"],
+    ["provider_result_unknown_terminal_duplicate", "ACK_PHASE_FAILURE_DUPLICATE"],
+    ["provider_result_unknown_terminal_event_conflict", "ACK_PHASE_FAILURE_EVENT_CONFLICT"],
+    ["provider_result_unknown_terminal_step_conflict", "ACK_PHASE_FAILURE_STEP_CONFLICT"],
+    ["provider_result_unknown_terminal_turn_conflict", "ACK_PHASE_FAILURE_TURN_CONFLICT"],
+    ["provider_result_unknown_terminal_root_conflict", "ACK_PHASE_FAILURE_ROOT_CONFLICT"],
+    ["provider_result_unknown_terminal_commit_rolled_back", "ACK_PHASE_FAILURE_COMMIT_ROLLED_BACK"],
+    ["provider_result_unknown_terminal_commit_unconfirmed", "ACK_PHASE_FAILURE_COMMIT_UNCONFIRMED"],
+    ["provider_result_unknown_recovery_commit_unconfirmed", "ACK_PHASE_FAILURE_COMMIT_UNCONFIRMED"],
+    ["provider_result_unknown_recovery_rollback_unconfirmed", "ACK_PHASE_FAILURE_ROLLBACK_UNCONFIRMED"],
+  ])
+  const message = error && typeof error === "object" && typeof error.message === "string" ? error.message : ""
+  const code = error && typeof error === "object" && typeof error.code === "string" ? error.code : ""
+  if (/^[0-9A-Z]{5}$/.test(code)) return "ACK_PHASE_FAILURE_DATABASE"
+  return known.get(code) ?? known.get(message) ?? "ACK_PHASE_FAILURE_OTHER"
+}
 if (input.loseTerminalCommitAck === true) {
   const connect = pool.connect.bind(pool)
   pool.connect = async () => {
@@ -105,6 +128,7 @@ try {
 } catch (error) {
   const code = error && typeof error === "object" && "code" in error && typeof error.code === "string" ? error.code : "fixture_failed"
   ackPhase("ACK_PHASE_FIXTURE_CAUGHT")
+  if (mode === "recover-unknown-ack-lost" && code !== "provider_result_unknown_recovery_commit_unconfirmed") ackPhase(safeFailurePhase(error))
   if (mode === "recover-unknown-ack-lost" && code === "provider_result_unknown_recovery_commit_unconfirmed") {
     process.stdout.write(`ACK_LOST_RESULT ${JSON.stringify({ errorCode: code, modelFactoryCalls })}\n`)
   } else {

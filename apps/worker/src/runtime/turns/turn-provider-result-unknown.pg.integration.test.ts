@@ -32,6 +32,12 @@ const safeAckPhases = new Set(["ACK_PHASE_BEGIN", "ACK_PHASE_CHRONOLOGY_LOCK", "
   "ACK_PHASE_STEP_READ", "ACK_PHASE_AGENDA_READ", "ACK_PHASE_MODEL_START_READ", "ACK_PHASE_TERMINAL_ROOT_WRITTEN",
   "ACK_PHASE_COMMIT_ACK_DROPPED", "ACK_PHASE_ROLLBACK_RETURNED", "ACK_PHASE_RUNTIME_READY", "ACK_PHASE_EXECUTE_ENTERED",
   "ACK_PHASE_EXECUTE_RETURNED", "ACK_PHASE_JOB_RETURNED", "ACK_PHASE_FIXTURE_CAUGHT", "ACK_PHASE_POOL_END", "ACK_PHASE_POOL_ENDED"])
+const safeAckFailures = new Set(["ACK_PHASE_FAILURE_TERMINAL_COMMITTED", "ACK_PHASE_FAILURE_TERMINAL_UNCERTAIN", "ACK_PHASE_FAILURE_IDENTITY",
+  "ACK_PHASE_FAILURE_CONTEXT", "ACK_PHASE_FAILURE_EVIDENCE", "ACK_PHASE_FAILURE_DUPLICATE", "ACK_PHASE_FAILURE_EVENT_CONFLICT",
+  "ACK_PHASE_FAILURE_STEP_CONFLICT", "ACK_PHASE_FAILURE_TURN_CONFLICT", "ACK_PHASE_FAILURE_ROOT_CONFLICT",
+  "ACK_PHASE_FAILURE_COMMIT_ROLLED_BACK", "ACK_PHASE_FAILURE_COMMIT_UNCONFIRMED", "ACK_PHASE_FAILURE_ROLLBACK_UNCONFIRMED",
+  "ACK_PHASE_FAILURE_DATABASE",
+  "ACK_PHASE_FAILURE_OTHER"])
 type Prisma = { $disconnect(): Promise<void> }
 type Start = { start(input: { sessionId: string; userId: string; clientMessageId: string; source: "user"; objective: string;
   content: readonly { type: "text"; text: string }[]; verificationRequirements: { schemaVersion: "agent-harness.v2.objective-requirements.v1";
@@ -90,6 +96,8 @@ async function waitForLine(child: Child, prefix: string, timeoutMs: number): Pro
   while (Date.now() < deadline) {
     const line = child.lines.find(value => value.startsWith(prefix))
     if (line) return line
+    const failure = child.lines.find(value => safeAckFailures.has(value))
+    if (failure) throw new Error(`Worker reached ${failure} before ${prefix}`)
     if (child.exitCode !== null || child.signalCode !== null) throw new Error(`Worker exited before ${prefix}`)
     await new Promise(resolve => setTimeout(resolve, 25))
   }
