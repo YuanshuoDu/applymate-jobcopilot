@@ -8,6 +8,56 @@ export function parkedSettledApplyPhaseMarker(value) {
   return `PARKED_SETTLED_APPLY_PHASE ${phase}`
 }
 
+/** Fixed, saturated counts; malformed snapshots cannot be mistaken for an idle process. */
+export function projectParkedSettledResources(resources, stdin) {
+  try {
+    if (!Array.isArray(resources) || resources.length > 1024 || Reflect.ownKeys(resources).length !== resources.length + 1) return null
+    const result = { pipe: 0, tcp: 0, timer: 0, immediate: 0, process: 0, other: 0, stdin: "unavailable" }
+    for (let index = 0; index < resources.length; index++) {
+      const property = Object.getOwnPropertyDescriptor(resources, String(index))
+      if (!property?.enumerable || !("value" in property) || typeof property.value !== "string") return null
+      const name = property.value
+      const key = name === "PipeWrap" || name === "TTYWrap" ? "pipe"
+        : name === "TCPWrap" || name === "TCPSocketWrap" || name === "TCPServerWrap" ? "tcp"
+          : name === "Timeout" ? "timer" : name === "Immediate" ? "immediate" : name === "ProcessWrap" ? "process" : "other"
+      result[key] = Math.min(2, result[key] + 1)
+    }
+    try {
+      if (stdin && typeof stdin === "object" && !Array.isArray(stdin)
+        && (Object.getPrototypeOf(stdin) === Object.prototype || Object.getPrototypeOf(stdin) === null)
+        && Reflect.ownKeys(stdin).length === 2) {
+        const ended = Object.getOwnPropertyDescriptor(stdin, "readableEnded"), destroyed = Object.getOwnPropertyDescriptor(stdin, "destroyed")
+        if (ended?.enumerable && destroyed?.enumerable && "value" in ended && "value" in destroyed
+          && typeof ended.value === "boolean" && typeof destroyed.value === "boolean") {
+          result.stdin = ended.value ? "ended" : destroyed.value ? "destroyed" : "open"
+        }
+      }
+    } catch { /* An unreadable stdin snapshot remains unavailable. */ }
+    return result
+  } catch { return null }
+}
+
+export function observeParkedSettledResources(report, input, getResources = () => process.getActiveResourcesInfo()) {
+  let value = null
+  try { value = projectParkedSettledResources(getResources(), { readableEnded: input.readableEnded, destroyed: input.destroyed }) } catch {}
+  try { report(`PARKED_SETTLED_RESOURCES ${value ? JSON.stringify(value) : "unavailable"}`) } catch {}
+}
+
+/** These optional observations never keep an otherwise idle fixture alive. */
+export function scheduleParkedSettledResourceSamples(report, input, getResources = () => process.getActiveResourcesInfo()) {
+  for (const [stage, delay] of [["early", 250], ["near_deadline", 8_000]]) {
+    let timer
+    try {
+      timer = setTimeout(() => {
+        let value = null
+        try { value = projectParkedSettledResources(getResources(), { readableEnded: input.readableEnded, destroyed: input.destroyed }) } catch {}
+        try { report(`PARKED_SETTLED_RESOURCE_SAMPLE ${stage} ${value ? JSON.stringify(value) : "unavailable"}`) } catch {}
+      }, delay)
+      timer.unref()
+    } catch { if (timer) clearTimeout(timer) }
+  }
+}
+
 export async function assertParkedSettledRole(pool, expected, nomination, database) {
   const { rows } = await pool.query(`SELECT current_user AS "login", session_user AS "sessionLogin", current_database() AS "database",
     role.rolsuper AS "superuser", role.rolbypassrls AS "bypassRls", role.rolcanlogin AS "canLogin",

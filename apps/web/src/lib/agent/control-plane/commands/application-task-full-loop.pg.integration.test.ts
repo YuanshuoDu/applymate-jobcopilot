@@ -43,6 +43,7 @@ const reviewedGoal = "FULL_LOOP_REVIEWED_SOURCE: produce and review a selected-j
 const reviewedLetter = "SYNTHETIC REVIEWED COVER LETTER — isolated fill only."
 const reviewedDestination = "https://boards.greenhouse.io/example-reviewed/jobs/1"
 const reviewedMultipartDestination = "https://boards.greenhouse.io/example-reviewed-native/jobs/1"
+const reviewedSuccessDestination = "https://boards.greenhouse.io/example-reviewed-success/jobs/1"
 const reviewedBridgeSecret = `full-loop-reviewed-bridge-${runId}`
 const reviewedBridgeSocket = join(tmpdir(), `am-${runId.slice(0, 16)}-rf.sock`)
 const workbenchRecoverySocket = join(tmpdir(), `am-${runId.slice(0, 16)}-sr.sock`)
@@ -70,6 +71,7 @@ function reviewedRestartCandidate(witness: string) {
 const postIntentCandidate = { userId: `${ids.user}-post-intent`, resumeId: `${ids.resume}-post-intent`, email: `q${candidateEmail}` }
 const submitRecoveryCandidate = { userId: `${ids.user}-submit-recovery`, resumeId: `${ids.resume}-submit-recovery`, email: `w${candidateEmail}` }
 const parkedSettledCandidate = { userId: `${ids.user}-parked-settled`, resumeId: `${ids.resume}-parked-settled`, email: `s${candidateEmail}` }
+const activeRecoveryCandidate = { userId: `${ids.user}-active-recovery`, resumeId: `${ids.resume}-active-recovery`, email: `r${candidateEmail}` }
 const SAFE_DIAGNOSTIC_ERROR_CODES = new Set([
   "turn_execution_failed",
   "no_progress",
@@ -230,6 +232,8 @@ type FixtureStats = {
   reviewedGetCount: number
   reviewedMaterialExactCount: number
   reviewedSubmitCount: number
+  reviewedSuccessGetCount: number
+  reviewedSuccessSubmitCount: number
   reviewedBrowserWritesSealed: boolean
   deniedBrowserWriteCount: number
   reviewedReceiverRequestCount: number
@@ -291,7 +295,12 @@ let priorWorkerSecret: string | undefined
 let reviewedBridge: Server | undefined
 let reviewedRouteDb: PrismaClient | undefined
 const reviewedScopes: Array<{ userId: string; sessionId: string; jobId: string }> = []
-const reviewedBridgeAttempts: Array<{ outboxId: string; status: string | null; lost: boolean }> = []
+const reviewedBridgeAttempts: Array<{ outboxId: string; status: string | null; lost: boolean; unavailable?: boolean }> = []
+let reviewedBridgeUnavailable = false
+let reviewedTargetOutboxId: string | null = null
+let reviewedTargetScope: { userId: string; sessionId: string; predecessorTurnId: string; applicationTaskId: string; approvalId: string } | null = null
+let reviewedQueuePaused = false
+let holdReviewedRetry = false
 
 function checkTlsAndIsolation(): void {
   if (!enabled) return
@@ -365,6 +374,52 @@ const PARKED_SETTLED_SHUTDOWN_STAGES = new Set(["shutdown_command", "apply_worke
 const PARKED_SETTLED_SHUTDOWN_DISPOSITIONS = new Set(["started", "completed", "failed"])
 const PARKED_SETTLED_SHUTDOWN_STAGE_INVALID = `${PARKED_SETTLED_SHUTDOWN_STAGE_PREFIX}invalid`
 const PARKED_SETTLED_SHUTDOWN_STAGE_LIMIT = PARKED_SETTLED_SHUTDOWN_STAGES.size * PARKED_SETTLED_SHUTDOWN_DISPOSITIONS.size
+const PARKED_SETTLED_RESOURCES_PREFIX = "PARKED_SETTLED_RESOURCES "
+const PARKED_SETTLED_RESOURCES_INVALID = `${PARKED_SETTLED_RESOURCES_PREFIX}invalid`
+type ParkedSettledResources = Readonly<{ pipe: number; tcp: number; timer: number; immediate: number; process: number; other: number;
+  stdin: "ended" | "destroyed" | "open" | "unavailable" }>
+function parseParkedSettledResources(line: unknown): ParkedSettledResources | null {
+  if (typeof line !== "string" || !line.startsWith(PARKED_SETTLED_RESOURCES_PREFIX) || line.length > 256) return null
+  const raw = line.slice(PARKED_SETTLED_RESOURCES_PREFIX.length)
+  let value: unknown
+  try { value = JSON.parse(raw) } catch { return null }
+  const row = jsonRecord(value), keys = ["pipe", "tcp", "timer", "immediate", "process", "other", "stdin"]
+  const named = [...raw.matchAll(/"([^"\\]*)"\s*:/g)].map(match => match[1])
+  if (!row || Object.keys(row).sort().join(",") !== [...keys].sort().join(",") || named.length !== keys.length
+    || new Set(named).size !== keys.length || named.some(name => !keys.includes(name!))
+    || !keys.slice(0, -1).every(key => row[key] === 0 || row[key] === 1 || row[key] === 2)
+    || typeof row.stdin !== "string" || !["ended", "destroyed", "open", "unavailable"].includes(row.stdin)) return null
+  return { pipe: row.pipe as number, tcp: row.tcp as number, timer: row.timer as number, immediate: row.immediate as number,
+    process: row.process as number, other: row.other as number, stdin: row.stdin as ParkedSettledResources["stdin"] }
+}
+function projectParkedSettledResources(lines: readonly string[] | undefined): { state: "absent" | "invalid" | "ambiguous" | "exact"; resources?: ParkedSettledResources } {
+  const markers = (lines ?? []).filter(line => line.startsWith(PARKED_SETTLED_RESOURCES_PREFIX))
+  if (!markers.length) return { state: "absent" }
+  if (markers.length !== 1) return { state: "ambiguous" }
+  const resources = parseParkedSettledResources(markers[0])
+  return resources ? { state: "exact", resources } : { state: "invalid" }
+}
+const PARKED_SETTLED_SAMPLE_PREFIX = "PARKED_SETTLED_RESOURCE_SAMPLE "
+const PARKED_SETTLED_SAMPLE_INVALID = `${PARKED_SETTLED_SAMPLE_PREFIX}invalid`
+type ParkedSettledSample = Readonly<{ stage: "early" | "near_deadline"; resources: ParkedSettledResources }>
+function parseParkedSettledSample(line: unknown): ParkedSettledSample | null {
+  if (typeof line !== "string" || !line.startsWith(PARKED_SETTLED_SAMPLE_PREFIX) || line.length > 300) return null
+  const raw = line.slice(PARKED_SETTLED_SAMPLE_PREFIX.length), split = raw.indexOf(" ")
+  const stage = raw.slice(0, split)
+  if (stage !== "early" && stage !== "near_deadline") return null
+  const resources = parseParkedSettledResources(PARKED_SETTLED_RESOURCES_PREFIX + raw.slice(split + 1))
+  return resources ? { stage, resources } : null
+}
+function projectParkedSettledSamples(lines: readonly string[] | undefined): { state: "absent" | "invalid" | "ambiguous" | "exact"; samples?: ParkedSettledSample[] } {
+  const markers = (lines ?? []).filter(line => line.startsWith(PARKED_SETTLED_SAMPLE_PREFIX))
+  if (!markers.length) return { state: "absent" }
+  if (markers.length > 2) return { state: "ambiguous" }
+  const parsed = markers.map(parseParkedSettledSample)
+  if (parsed.some(sample => sample === null)) return { state: "invalid" }
+  const samples = parsed as ParkedSettledSample[]
+  return new Set(samples.map(sample => sample.stage)).size === samples.length
+    ? { state: "exact", samples } : { state: "ambiguous" }
+}
 type ParkedSettledShutdownStage = Readonly<{ stage: string; disposition: string }>
 type ParkedSettledShutdownProjection = Readonly<{
   state: "not_observed" | "exact" | "invalid" | "ambiguous"
@@ -393,6 +448,14 @@ function parseParkedSettledApplyWorkerPhase(line: unknown): string | null {
   return PARKED_SETTLED_APPLY_WORKER_PHASES.has(phase) ? phase : null
 }
 function sanitizeParkedSettledApplyWorkerLine(line: string): string {
+  if (line.startsWith(PARKED_SETTLED_SAMPLE_PREFIX)) {
+    const sample = parseParkedSettledSample(line)
+    return sample ? `${PARKED_SETTLED_SAMPLE_PREFIX}${sample.stage} ${JSON.stringify(sample.resources)}` : PARKED_SETTLED_SAMPLE_INVALID
+  }
+  if (line.startsWith(PARKED_SETTLED_RESOURCES_PREFIX)) {
+    const resources = parseParkedSettledResources(line)
+    return resources ? PARKED_SETTLED_RESOURCES_PREFIX + JSON.stringify(resources) : PARKED_SETTLED_RESOURCES_INVALID
+  }
   if (line.startsWith(PARKED_SETTLED_RESUME_STAGE_PREFIX) && !parseParkedSettledResumeStage(line)) {
     return `${PARKED_SETTLED_RESUME_STAGE_PREFIX}invalid`
   }
@@ -427,6 +490,8 @@ function isParkedSettledWorkerMarker(line: string): boolean {
   return PARKED_SETTLED_WORKER_MARKERS.has(line)
     || parseParkedSettledResumeStage(line) !== null || line === `${PARKED_SETTLED_RESUME_STAGE_PREFIX}invalid`
     || parseParkedSettledShutdownStage(line) !== null || line === PARKED_SETTLED_SHUTDOWN_STAGE_INVALID
+    || parseParkedSettledResources(line) !== null || line === PARKED_SETTLED_RESOURCES_INVALID
+    || parseParkedSettledSample(line) !== null || line === PARKED_SETTLED_SAMPLE_INVALID
     || line.startsWith(PARKED_SETTLED_TRANSPORT_SELECTION_PREFIX)
       && (PARKED_SETTLED_TRANSPORT_SELECTIONS.has(line.slice(PARKED_SETTLED_TRANSPORT_SELECTION_PREFIX.length))
         || line === `${PARKED_SETTLED_TRANSPORT_SELECTION_PREFIX}invalid`)
@@ -546,13 +611,14 @@ async function fixtureAccountingPublicKey(child: Child): Promise<FixtureAccounti
   throw new Error("reviewed_accounting_public_key_timeout")
 }
 
-function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "reviewed-submit-worker" | "reviewed-submit-step-origin-worker" | "reviewed-pre-intent-worker"
+function spawnFixture(mode: "site" | "worker" | "reviewed-held-worker" | "reviewed-browser-probe" | "reviewed-submit-worker" | "reviewed-submit-step-origin-worker" | "reviewed-pre-intent-worker"
   | "workbench-submit-recovery-publisher" | "parked-settled-fill-worker" | "reviewed-multipart-original-worker"
   | "reviewed-active-recovery-worker"
   | "reviewed-terminal-only-pre-intent-worker" | "reviewed-terminal-only-claim-worker" | "reviewed-terminal-only-claim-crash-worker",
   reviewedWitness: "pre-intent" | PreIntentRestartWitness | "post-intent" | "submit-recovery" | "parked-settled" = "pre-intent",
   recoveryPublisher?: { ownerId: string; pgUrl: string },
   parkedRoles?: { workerPgUrl: string; nominationPgUrl: string },
+  workerUserId?: string,
 ): Child {
   if ((mode === "workbench-submit-recovery-publisher") !== Boolean(recoveryPublisher)) {
     throw new Error("workbench_submit_recovery_publisher_scope_missing")
@@ -590,12 +656,12 @@ function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "revi
       APPLICATION_TASK_FULL_LOOP_STAGE_OBSERVER_TEST: mode === "worker" ? "true" : "false",
       BULLMQ_STALLED_INTERVAL_MS: "30000",
       ...(mode !== "site" ? {
-        APPLICATION_TASK_FULL_LOOP_USER_ID: reviewedWitness === "parked-settled" || mode === "parked-settled-fill-worker" ? parkedSettledCandidate.userId
+        APPLICATION_TASK_FULL_LOOP_USER_ID: workerUserId ?? (reviewedWitness === "parked-settled" || mode === "parked-settled-fill-worker" ? parkedSettledCandidate.userId
           : reviewedWitness === "submit-recovery" ? submitRecoveryCandidate.userId
           : mode === "reviewed-submit-worker" || mode === "reviewed-submit-step-origin-worker" || mode === "reviewed-multipart-original-worker" || mode === "reviewed-active-recovery-worker" ? multipartCandidate.userId
           : terminalOnlyWorker ? (restartCandidate ?? preIntentCandidate).userId
           : mode === "reviewed-pre-intent-worker"
-            ? (reviewedWitness === "post-intent" ? postIntentCandidate : restartCandidate ?? preIntentCandidate).userId : ids.user,
+            ? (reviewedWitness === "post-intent" ? postIntentCandidate : restartCandidate ?? preIntentCandidate).userId : ids.user),
       } : {}),
     },
     stdio: mode === "reviewed-active-recovery-worker" ? ["pipe", "pipe", "pipe", "ipc"] : ["pipe", "pipe", "pipe"],
@@ -621,6 +687,8 @@ function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "revi
           || line.startsWith(PARKED_SETTLED_APPLY_PHASE_PREFIX)
           || parseParkedSettledWakeDiagnostic(line) !== null : Boolean(line))
       for (const line of lines) {
+        if (mode === "parked-settled-fill-worker" && line.startsWith(PARKED_SETTLED_SAMPLE_PREFIX)
+          && target.filter(item => item.startsWith(PARKED_SETTLED_SAMPLE_PREFIX)).length >= 3) continue
         if (mode === "parked-settled-fill-worker" && line.startsWith(PARKED_SETTLED_RESUME_STAGE_PREFIX)
           && target.filter(item => item.startsWith(PARKED_SETTLED_RESUME_STAGE_PREFIX)).length > PARKED_SETTLED_RESUME_STAGE_LIMIT) continue
         target.push(line)
@@ -834,6 +902,53 @@ describe("ApplicationTask full-loop stage trace parser", () => {
 })
 
 describe("Parked settled shutdown stage projection", () => {
+  it("retains only two distinct fixed delayed samples", () => {
+    const resources = { pipe: 2, tcp: 1, timer: 0, immediate: 0, process: 0, other: 2, stdin: "ended" }
+    const early = `${PARKED_SETTLED_SAMPLE_PREFIX}early ${JSON.stringify(resources)}`
+    const late = `${PARKED_SETTLED_SAMPLE_PREFIX}near_deadline ${JSON.stringify(resources)}`
+    expect(isParkedSettledWorkerMarker(sanitizeParkedSettledApplyWorkerLine(early))).toBe(true)
+    expect(projectParkedSettledSamples([early, late])).toEqual({ state: "exact", samples: [
+      { stage: "early", resources }, { stage: "near_deadline", resources },
+    ] })
+    expect(projectParkedSettledSamples([])).toEqual({ state: "absent" })
+    expect(projectParkedSettledSamples([early, early])).toEqual({ state: "ambiguous" })
+    expect(projectParkedSettledSamples([early, late, early])).toEqual({ state: "ambiguous" })
+    for (const line of [`${PARKED_SETTLED_SAMPLE_PREFIX}private ${JSON.stringify(resources)}`,
+      `${PARKED_SETTLED_SAMPLE_PREFIX}early ${JSON.stringify({ ...resources, private: "secret" })}`,
+      `${PARKED_SETTLED_SAMPLE_PREFIX}early unavailable`]) {
+      const sanitized = sanitizeParkedSettledApplyWorkerLine(line)
+      expect(sanitized).toBe(PARKED_SETTLED_SAMPLE_INVALID)
+      expect(isParkedSettledWorkerMarker(sanitized)).toBe(true)
+      expect(projectParkedSettledSamples([sanitized])).toEqual({ state: "invalid" })
+    }
+  })
+  it("retains one closed resource marker and projects absent or ambiguous observations", () => {
+    const resources = { pipe: 2, tcp: 1, timer: 0, immediate: 0, process: 0, other: 2, stdin: "ended" }
+    const line = PARKED_SETTLED_RESOURCES_PREFIX + JSON.stringify(resources)
+    const sanitized = sanitizeParkedSettledApplyWorkerLine(line)
+    expect(isParkedSettledWorkerMarker(sanitized)).toBe(true)
+    expect(projectParkedSettledResources([sanitized])).toEqual({ state: "exact", resources })
+    for (const stdin of ["ended", "destroyed", "open", "unavailable"]) {
+      expect(projectParkedSettledResources([PARKED_SETTLED_RESOURCES_PREFIX + JSON.stringify({ ...resources, stdin })]).state).toBe("exact")
+    }
+    expect(projectParkedSettledResources([])).toEqual({ state: "absent" })
+    expect(projectParkedSettledResources([line, line])).toEqual({ state: "ambiguous" })
+  })
+
+  it("replaces malformed resource markers with a fixed invalid category", () => {
+    const valid = { pipe: 0, tcp: 0, timer: 0, immediate: 0, process: 0, other: 0, stdin: "open" }
+    const malformed = ["unavailable", "private detail", JSON.stringify({ ...valid, pipe: 3 }),
+      JSON.stringify({ ...valid, stdin: { toString: "private detail" } }), JSON.stringify({ ...valid, secret: "private detail" }),
+      JSON.stringify(valid).replace('"pipe":0', '"pipe":0,"pipe":1'), "x".repeat(300)]
+    for (const payload of malformed) {
+      const sanitized = sanitizeParkedSettledApplyWorkerLine(PARKED_SETTLED_RESOURCES_PREFIX + payload)
+      expect(sanitized).toBe(PARKED_SETTLED_RESOURCES_INVALID)
+      expect(isParkedSettledWorkerMarker(sanitized)).toBe(true)
+      expect(projectParkedSettledResources([sanitized])).toEqual({ state: "invalid" })
+      expect(sanitized).not.toContain("private detail")
+    }
+  })
+
   it("projects the final fixed stage and disposition", () => {
     expect(projectParkedSettledShutdownStage([
       "PARKED_SETTLED_SHUTDOWN_STAGE shutdown_command started",
@@ -1130,7 +1245,7 @@ async function startReviewedBridge(): Promise<void> {
   reviewedRouteDb = db
   const { POST } = await import("@/app/api/internal/agent-runtime/reviewed-fill/route")
   const route = "/api/internal/agent-runtime/reviewed-fill"
-  let dropped = false
+  const droppedOutboxes = new Set<string>()
   const server = createServer((incoming, outgoing) => {
     void (async () => {
       if (incoming.method !== "POST" || incoming.url !== route) { outgoing.writeHead(404).end(); return }
@@ -1144,17 +1259,41 @@ async function startReviewedBridge(): Promise<void> {
       }
       const rawBody = Buffer.concat(chunks).toString("utf8")
       const outboxId = jsonString(JSON.parse(rawBody), "outboxId")
+      const target = outboxId && outboxId === reviewedTargetOutboxId ? reviewedTargetScope : null
+      const targetOutbox = target && outboxId ? await testDb.agentOutbox.findUnique({ where: { id: outboxId }, select: { aggregateId: true, payload: true } }) : null
+      const targetPayload = jsonRecord(targetOutbox?.payload)
+      const exactTarget = Boolean(target && targetOutbox?.aggregateId === target.sessionId && targetPayload
+        && targetPayload.schemaVersion === "agent-harness.v2.reviewed-fill-handoff.v1" && targetPayload.userId === target.userId
+        && targetPayload.sessionId === target.sessionId && targetPayload.predecessorTurnId === target.predecessorTurnId
+        && targetPayload.applicationTaskId === target.applicationTaskId && typeof targetPayload.approvalId === "string"
+        && targetPayload.approvalId === target.approvalId)
+      if (exactTarget && outboxId && (reviewedBridgeUnavailable || (holdReviewedRetry && droppedOutboxes.has(outboxId)))) {
+        if (reviewedBridgeAttempts.length < 256) reviewedBridgeAttempts.push({ outboxId, status: null, lost: false, unavailable: true })
+        outgoing.writeHead(503).end()
+        return
+      }
+      if (exactTarget && target && turnQueue && !(await turnQueue.isPaused())) {
+        const predecessor = await testDb.agentTurn.findFirst({ where: { id: target.predecessorTurnId, userId: target.userId,
+          sessionId: target.sessionId }, select: { status: true } })
+        if (predecessor?.status === "completed") {
+          await turnQueue.pause()
+          reviewedQueuePaused = true
+        }
+      }
       const secret = incoming.headers["x-agent-worker-secret"]
       const response = await POST(new NextRequest(`http://localhost${route}`, {
         method: "POST", body: rawBody, headers: { "content-type": "application/json", "x-agent-worker-secret": typeof secret === "string" ? secret : "" },
       }))
       const body = await response.text()
       const status = response.status === 200 ? jsonString(JSON.parse(body), "status") ?? null : null
-      const owner = status === "queued" && !dropped && outboxId
+      const owner = status === "queued" && outboxId
         ? await testDb.agentOutbox.findUnique({ where: { id: outboxId }, select: { aggregateId: true } }) : null
-      const lost = owner?.aggregateId === `full-loop-reviewed-session-${runId}-positive`
+      const dropAcknowledgement = Boolean(status === "queued" && outboxId && !droppedOutboxes.has(outboxId)
+        && (exactTarget || owner?.aggregateId === `full-loop-reviewed-session-${runId}-positive`))
+      if (dropAcknowledgement && outboxId) droppedOutboxes.add(outboxId)
+      const lost = dropAcknowledgement
       if (outboxId && reviewedBridgeAttempts.length < 256) reviewedBridgeAttempts.push({ outboxId, status, lost })
-      if (lost) { dropped = true; outgoing.destroy(); return }
+      if (lost) { outgoing.destroy(); return }
       outgoing.writeHead(response.status, { "content-type": "application/json" }).end(body)
     })().catch(() => { if (!outgoing.destroyed) outgoing.writeHead(500).end() })
   })
@@ -3543,7 +3682,7 @@ const MULTIPART_DLQ_REASONS = ["schema_invalid_payload", "max_retries_exhausted"
 const MULTIPART_DLQ_ERRORS = ["invalid_payload", "turn_execution_error", "cognitive_agenda_resume_fence_invalid", "lease_not_available", "lease_lost"]
 const MULTIPART_LEASE_RESULTS = ["queued", "waiting_for_dependency", "waiting_for_approval", "waiting_for_user", "interrupted", "failed", "completed"]
 const MULTIPART_QUEUE_RESULT_REASONS = {
-  skipped: ["lease_not_available", "lease_lost"],
+  skipped: ["lease_not_available", "lease_lost", "active_reviewed_fill_unavailable"],
   requeued: ["session_pause_requested", "lease_lost", "question_steering_refresh_committed"],
   dead_lettered: MULTIPART_DLQ_REASONS,
 } as const
@@ -3556,14 +3695,13 @@ function multipartAttemptCount(value: unknown): number | null {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= 100_000 ? value : null
 }
 
-function multipartTurnDlqProjection(rows: readonly { aggregateId: string; topic: string; idempotencyKey: string; payload: unknown }[],
-  attempt: MultipartWakeAttempt) {
+function multipartTurnDlqProjection(rows: readonly unknown[], attempt: MultipartWakeAttempt) {
   if (rows.length === 0) return { state: "missing" as const }
   if (rows.length > 1) return { state: "ambiguous" as const }
-  const row = rows[0], payload = jsonRecord(row?.payload)
+  const row = jsonRecord(rows[0]), payload = jsonRecord(row?.payload)
   if (!row || row.topic !== "agent.turn.dlq" || row.aggregateId !== attempt.turnId || !payload
     || Object.keys(payload).sort().join(",") !== "attemptsMade,error_code,ownerId,reason_code,sessionId,turnId"
-    || !multipartAttemptMatches(payload, attempt)) return { state: "invalid" as const }
+    || !multipartAttemptMatches(payload, attempt) || typeof row.idempotencyKey !== "string") return { state: "invalid" as const }
   const { reason_code: reasonCode, error_code: errorCode } = payload
   const attemptsMade = multipartAttemptCount(payload.attemptsMade)
   if (!attemptsMade || typeof reasonCode !== "string" || !MULTIPART_DLQ_REASONS.includes(reasonCode)
@@ -3596,6 +3734,271 @@ function multipartTurnJobProjection(value: unknown, expectedJobId: string | null
   return { state: "exact" as const, attemptsMade: multipartAttemptCount(job.attemptsMade),
     attemptsStarted: multipartAttemptCount(job.attemptsStarted), attemptLimit: multipartAttemptCount(jsonRecord(job.opts)?.attempts),
     result: multipartTurnReturnvalueProjection(job.returnvalue) }
+}
+
+const ACTIVE_RECOVERY_STATUSES = ["queued", "in_progress", "waiting_for_dependency", "waiting_for_approval", "waiting_for_user",
+  "completed", "failed", "interrupted", "cancelled"] as const
+
+function activeRecoveryRowsState(rows: readonly unknown[], exact: boolean): "missing" | "ambiguous" | "invalid" | "exact" {
+  return rows.length === 0 ? "missing" : rows.length > 1 ? "ambiguous" : exact ? "exact" : "invalid"
+}
+
+function activeRecoveryMarkerCount(lines: readonly string[], marker: string): "zero" | "one" | "multiple" {
+  const count = lines.filter(line => line === marker).length
+  return count === 0 ? "zero" : count === 1 ? "one" : "multiple"
+}
+
+function projectActiveRecoveryTimeout(input: {
+  scope: Readonly<{ userId: string; sessionId: string; turnId: string; rootTaskId: string; stepId: string; priorLeaseVersion: number
+    applicationTaskId: string; jobId: string; workerTaskId: string; approvalId: string; executionId: string }>
+  expectedReclaimKey: string
+  turnRows: readonly unknown[]; rootRows: readonly unknown[]; reclaimRows: readonly unknown[]; linkRows: readonly unknown[]
+  dispatchRows: readonly unknown[]; pendingRows: readonly unknown[]; signatureRows: readonly unknown[]
+  stepRows: readonly unknown[]; terminalRows: readonly unknown[]; dlqRows: readonly unknown[]
+  queueJob: unknown; queueJobState: unknown; queuePaused: unknown
+  recoveryWorkerLines: readonly string[]; recoveryWorkerExited: boolean
+}) {
+  const { scope } = input
+  const turn = input.turnRows.length === 1 ? jsonRecord(input.turnRows[0]) : null
+  const exactTurn = turn?.id === scope.turnId && turn.userId === scope.userId && turn.sessionId === scope.sessionId
+    && turn.executionMode === "canonical_task_graph" && turn.rootTaskId === scope.rootTaskId
+  const root = input.rootRows.length === 1 ? jsonRecord(input.rootRows[0]) : null
+  const exactRoot = root?.id === scope.rootTaskId && root.rootTaskId === scope.rootTaskId && root.parentTaskId === null
+    && root.sessionId === scope.sessionId && root.turnId === scope.turnId && root.role === "orchestrator" && root.taskType === "root"
+  const reclaimRow = input.reclaimRows.length === 1 ? jsonRecord(input.reclaimRows[0]) : null
+  const reclaim = jsonRecord(reclaimRow?.payload)
+  const exactReclaim = reclaimRow?.idempotencyKey === input.expectedReclaimKey
+    && reclaimRow.id === `agent-active-reviewed-fill-reclaim-${createHash("sha256").update(input.expectedReclaimKey).digest("hex")}`
+    && reclaimRow.topic === "agent.reviewed-fill.active-reclaim.v1" && reclaimRow.aggregateId === scope.sessionId
+    && reclaimRow.publishedAt === null && reclaimRow.attemptCount === 0 && reclaimRow.lastError === null
+    && reclaim?.schemaVersion === "agent-harness.v2.active-reviewed-fill-reclaim.v1"
+    && reclaim.userId === scope.userId && reclaim.sessionId === scope.sessionId && reclaim.turnId === scope.turnId
+    && reclaim.fillTurnId === scope.turnId && reclaim.rootTaskId === scope.rootTaskId
+    && reclaim.applicationTaskId === scope.applicationTaskId && reclaim.jobId === scope.jobId
+    && reclaim.workerTaskId === scope.workerTaskId && reclaim.approvalId === scope.approvalId
+    && reclaim.executionId === scope.executionId
+  const reclaimState = activeRecoveryRowsState(input.reclaimRows, Boolean(exactReclaim))
+  const recoveryOwner = exactReclaim && reclaimRow ? `active-reviewed-fill-recovery:${reclaimRow.id}` : null
+  const linkRow = input.linkRows.length === 1 ? jsonRecord(input.linkRows[0]) : null
+  const link = jsonRecord(linkRow?.payload)
+  const linkKey = reclaimRow ? `active-reviewed-fill-dispatch-link:v1:${reclaimRow.id}` : null
+  const generation = link?.dispatchGeneration
+  const exactLink = Boolean(exactReclaim && recoveryOwner && linkKey && linkRow && link
+    && linkRow.id === `agent-${linkKey}` && linkRow.idempotencyKey === linkKey
+    && linkRow.topic === "agent.reviewed-fill.active-dispatch-link.v1" && linkRow.aggregateId === scope.sessionId
+    && linkRow.publishedAt === null && linkRow.attemptCount === 0 && linkRow.lastError === null
+    && link.schemaVersion === "agent-harness.v2.active-reviewed-fill-dispatch-link.v1" && link.state === "armed"
+    && link.reclaimOutboxId === reclaimRow?.id && link.reclaimIdempotencyKey === input.expectedReclaimKey
+    && link.userId === scope.userId && link.sessionId === scope.sessionId && link.turnId === scope.turnId
+    && link.rootTaskId === scope.rootTaskId && link.dispatchId === reclaim?.priorDispatchId
+    && link.dispatchKey === `turn-dispatch:${scope.turnId}` && link.dispatchOwnerId === recoveryOwner
+    && Number.isSafeInteger(generation) && Number(generation) > 0)
+  const linkState = activeRecoveryRowsState(input.linkRows, exactLink)
+  const dispatchRow = input.dispatchRows.length === 1 ? jsonRecord(input.dispatchRows[0]) : null
+  const dispatch = jsonRecord(dispatchRow?.payload)
+  const exactDispatch = Boolean(exactLink && recoveryOwner && link && dispatchRow && dispatch
+    && dispatchRow.topic === "agent.turn.dispatch" && dispatchRow.aggregateId === scope.sessionId
+    && dispatchRow.id === link.dispatchId && dispatchRow.idempotencyKey === link.dispatchKey
+    && isDeepStrictEqual(dispatch, { turnId: scope.turnId, sessionId: scope.sessionId, ownerId: recoveryOwner })
+    && ((dispatchRow.attemptCount === generation && dispatchRow.publishedAt === null)
+      || (dispatchRow.attemptCount === Number(generation) + 1 && dispatchRow.publishedAt instanceof Date))
+    && dispatchRow.lastError === null)
+  const dispatchState = activeRecoveryRowsState(input.dispatchRows, exactDispatch)
+  const dispatchPublished = exactDispatch && dispatchRow?.publishedAt instanceof Date
+  const expectedJobId = exactLink && exactDispatch
+    ? `agent-turn-${Buffer.from(scope.turnId, "utf8").toString("base64url")}-${String(generation)}` : null
+  const attempt = recoveryOwner ? { turnId: scope.turnId, sessionId: scope.sessionId, ownerId: recoveryOwner } : null
+  const job = attempt ? multipartTurnJobProjection(input.queueJob, expectedJobId, attempt) : { state: "not_armed" as const }
+  const jobResult = "result" in job ? job.result : { state: job.state }
+  const dlq = attempt ? multipartTurnDlqProjection(input.dlqRows, attempt)
+    : { state: "not_armed" as const }
+  const step = input.stepRows.length === 1 ? jsonRecord(input.stepRows[0]) : null
+  const exactStep = step?.id === scope.stepId && step.turnId === scope.turnId
+    && step.sessionId === scope.sessionId && step.taskId === scope.rootTaskId
+  const terminal = (type: string) => input.terminalRows.filter(value => jsonRecord(value)?.type === type).length
+  const terminalCount = (value: number): "zero" | "one" | "multiple" => value === 0 ? "zero" : value === 1 ? "one" : "multiple"
+  return {
+    snapshotAvailable: true,
+    turn: { state: activeRecoveryRowsState(input.turnRows, Boolean(exactTurn)),
+      status: exactTurn ? multipartDiagnosticState(turn?.status, ACTIVE_RECOVERY_STATUSES) : "missing",
+      errorCode: exactTurn ? diagnosticMachineErrorCode(turn?.error) ?? "none" : "none",
+      leaseOwnerPresent: exactTurn && typeof turn?.leaseOwnerId === "string" && turn.leaseOwnerId.length > 0,
+      leaseLive: exactTurn && typeof turn?.leaseOwnerId === "string" && turn.leaseOwnerId.length > 0
+        && turn.leaseExpiresAt instanceof Date && turn.leaseExpiresAt > new Date(),
+      leaseAdvanced: exactTurn && Number.isSafeInteger(turn?.leaseVersion) && Number(turn?.leaseVersion) > scope.priorLeaseVersion },
+    root: { state: activeRecoveryRowsState(input.rootRows, Boolean(exactRoot)),
+      status: exactRoot ? multipartDiagnosticState(root?.status, ["queued", "running", "retrying", "waiting", "completed", "failed", "interrupted", "cancelled"]) : "missing",
+      failureReason: exactRoot ? diagnosticMachineErrorCode(root?.failureReason) ?? "none" : "none",
+      leaseOwnerPresent: exactRoot && typeof root?.leaseOwner === "string" && root.leaseOwner.length > 0,
+      leaseLive: exactRoot && root?.leaseExpiresAt instanceof Date && root.leaseExpiresAt > new Date() },
+    receipts: { reclaim: reclaimState, link: linkState, dispatch: dispatchState, dispatchPublished: Boolean(dispatchPublished),
+      pendingAccounting: input.pendingRows.length === 0 ? "missing" : input.pendingRows.length === 1 ? "one" : "ambiguous",
+      signature: input.signatureRows.length === 0 ? "missing" : input.signatureRows.length === 1 ? "one" : "ambiguous" },
+    queue: { paused: typeof input.queuePaused === "boolean" ? input.queuePaused : "unavailable",
+      state: input.queueJob == null
+        ? input.queueJobState === "missing" || input.queueJobState === "not_linked" ? input.queueJobState : "unavailable"
+        : job.state === "exact" ? multipartDiagnosticState(input.queueJobState, ALL_QUEUE_STATES) : "identity_mismatch",
+      attemptsMade: job.state === "exact" ? job.attemptsMade : null,
+      attemptsStarted: job.state === "exact" ? job.attemptsStarted : null,
+      result: jobResult, dlq },
+    terminal: { originalStep: activeRecoveryRowsState(input.stepRows, Boolean(exactStep)),
+      stepStatus: exactStep ? multipartDiagnosticState(step?.status, ["streaming", "interrupted", "completed", "failed", "cancelled"]) : "missing",
+      stepError: exactStep ? diagnosticMachineErrorCode(step?.errorCode) ?? "none" : "none",
+      interrupted: terminalCount(terminal("turn.interrupted")), failed: terminalCount(terminal("turn.failed")),
+      completed: terminalCount(terminal("turn.completed")) },
+    worker: { exited: input.recoveryWorkerExited,
+      ready: activeRecoveryMarkerCount(input.recoveryWorkerLines, "REVIEWED_ACTIVE_RECOVERY_READY"),
+      error: activeRecoveryMarkerCount(input.recoveryWorkerLines, "REVIEWED_ACTIVE_RECOVERY_WORKER_ERROR"),
+      modelCalled: activeRecoveryMarkerCount(input.recoveryWorkerLines, "ACTIVE_REVIEWED_FILL_RECOVERY_MODEL_CALLED") },
+  }
+}
+
+describe("active reviewed Fill recovery timeout diagnostic", () => {
+  const scope = { userId: "private-user", sessionId: "private-session", turnId: "private-turn", rootTaskId: "private-root",
+    stepId: "private-step", priorLeaseVersion: 4, applicationTaskId: "private-application", jobId: "private-job",
+    workerTaskId: "private-worker-task", approvalId: "private-approval", executionId: "private-execution" }
+  const expectedReclaimKey = `active-reviewed-fill-reclaim:v1:${scope.turnId}:4:private-execution`
+  const reclaimId = `agent-active-reviewed-fill-reclaim-${createHash("sha256").update(expectedReclaimKey).digest("hex")}`
+  const recoveryOwner = `active-reviewed-fill-recovery:${reclaimId}`
+  const dispatchId = "private-dispatch"
+  const dispatchKey = `turn-dispatch:${scope.turnId}`
+  const generation = 7
+  const reclaimRows = [{ id: reclaimId, topic: "agent.reviewed-fill.active-reclaim.v1", aggregateId: scope.sessionId,
+    idempotencyKey: expectedReclaimKey, publishedAt: null, attemptCount: 0, lastError: null,
+    payload: { schemaVersion: "agent-harness.v2.active-reviewed-fill-reclaim.v1", userId: scope.userId,
+      sessionId: scope.sessionId, turnId: scope.turnId, fillTurnId: scope.turnId, rootTaskId: scope.rootTaskId,
+      applicationTaskId: scope.applicationTaskId, jobId: scope.jobId, workerTaskId: scope.workerTaskId,
+      approvalId: scope.approvalId, executionId: scope.executionId, priorDispatchId: "private-dispatch" } }]
+  const linkKey = `active-reviewed-fill-dispatch-link:v1:${reclaimId}`
+  const linkRows = [{ id: `agent-${linkKey}`, topic: "agent.reviewed-fill.active-dispatch-link.v1", aggregateId: scope.sessionId,
+    idempotencyKey: linkKey, publishedAt: null, attemptCount: 0, lastError: null,
+    payload: { schemaVersion: "agent-harness.v2.active-reviewed-fill-dispatch-link.v1", state: "armed",
+      reclaimOutboxId: reclaimId, reclaimIdempotencyKey: expectedReclaimKey, userId: scope.userId, sessionId: scope.sessionId,
+      turnId: scope.turnId, rootTaskId: scope.rootTaskId, dispatchId, dispatchKey, dispatchOwnerId: recoveryOwner, dispatchGeneration: generation } }]
+  const dispatchRows = [{ id: dispatchId, topic: "agent.turn.dispatch", aggregateId: scope.sessionId, idempotencyKey: dispatchKey,
+    payload: { turnId: scope.turnId, sessionId: scope.sessionId, ownerId: recoveryOwner }, attemptCount: generation + 1,
+    publishedAt: new Date(), lastError: null }]
+  const jobId = `agent-turn-${Buffer.from(scope.turnId, "utf8").toString("base64url")}-${generation}`
+  const queueJob = { id: jobId, name: "turn", data: { turnId: scope.turnId, sessionId: scope.sessionId, ownerId: recoveryOwner },
+    attemptsMade: 2, attemptsStarted: 2, opts: { attempts: 5 },
+    returnvalue: { status: "skipped", reasonCode: "active_reviewed_fill_unavailable", summary: "private backend prose" } }
+  const base = { scope, expectedReclaimKey,
+    turnRows: [{ id: scope.turnId, userId: scope.userId, sessionId: scope.sessionId, executionMode: "canonical_task_graph",
+      rootTaskId: scope.rootTaskId, status: "queued", error: "private backend prose", leaseOwnerId: null, leaseExpiresAt: null, leaseVersion: 6 }],
+    rootRows: [{ id: scope.rootTaskId, rootTaskId: scope.rootTaskId, parentTaskId: null, sessionId: scope.sessionId, turnId: scope.turnId,
+      role: "orchestrator", taskType: "root", status: "running", failureReason: "private backend prose", leaseOwner: "private-owner" }],
+    reclaimRows, linkRows, dispatchRows, pendingRows: [], signatureRows: [],
+    stepRows: [{ id: scope.stepId, sessionId: scope.sessionId, turnId: scope.turnId, taskId: scope.rootTaskId,
+      status: "streaming", errorCode: null }], terminalRows: [], dlqRows: [], queueJob, queueJobState: "completed", queuePaused: false,
+    recoveryWorkerLines: ["REVIEWED_ACTIVE_RECOVERY_READY", "REVIEWED_ACTIVE_RECOVERY_WORKER_ERROR"], recoveryWorkerExited: false }
+
+  it("reports a closed active-consumer outcome without identifiers or error prose", () => {
+    const projection = projectActiveRecoveryTimeout(base)
+    expect(projection).toMatchObject({
+      turn: { state: "exact", status: "queued", leaseAdvanced: true },
+      root: { state: "exact", status: "running", leaseOwnerPresent: true, leaseLive: false },
+      receipts: { reclaim: "exact", link: "exact", dispatch: "exact", dispatchPublished: true,
+        pendingAccounting: "missing", signature: "missing" },
+      queue: { state: "completed", attemptsMade: 2, attemptsStarted: 2,
+        result: { state: "exact", status: "skipped", reasonCode: "active_reviewed_fill_unavailable" },
+        dlq: { state: "missing" } },
+      terminal: { originalStep: "exact", stepStatus: "streaming", interrupted: "zero", failed: "zero", completed: "zero" },
+      worker: { exited: false, ready: "one", error: "one", modelCalled: "zero" },
+    })
+    const serialized = JSON.stringify(projection)
+    for (const privateValue of ["private-user", "private-session", "private-turn", "private-root", "private-step",
+      "private-application", "private-job", "private-worker-task", "private-approval", "private-owner", "private-execution",
+      "private backend prose"]) expect(serialized).not.toContain(privateValue)
+  })
+
+  it("rejects foreign linked rows and keeps the queue lookup unarmed", () => {
+    const foreignLink = { ...linkRows[0]!, payload: { ...linkRows[0]!.payload, userId: "private-foreign-owner" } }
+    const projection = projectActiveRecoveryTimeout({ ...base, linkRows: [foreignLink], queueJob: undefined, queueJobState: "not_linked" })
+    expect(projection).toMatchObject({ receipts: { link: "invalid", dispatch: "invalid" }, queue: { state: "not_linked" } })
+    expect(JSON.stringify(projection)).not.toContain("private-foreign-owner")
+  })
+})
+
+async function captureActiveRecoveryTimeout(input: {
+  scope: Readonly<{ userId: string; sessionId: string; turnId: string; rootTaskId: string; stepId: string; priorLeaseVersion: number
+    applicationTaskId: string; jobId: string; workerTaskId: string; approvalId: string; executionId: string }>
+  expectedReclaimKey: string; worker: Child
+}) {
+  try {
+    return await beforeDeadline(async () => {
+      const { userId, sessionId, turnId, rootTaskId, stepId, priorLeaseVersion } = input.scope
+      const outboxSelect = { id: true, topic: true, aggregateId: true, idempotencyKey: true, payload: true,
+        publishedAt: true, attemptCount: true, lastError: true } as const
+      const [turnRows, rootRows, reclaimRows, linkRows, dispatchRows, pendingRows, signatureRows, stepRows, terminalRows, dlqRows, queuePaused] =
+        await Promise.all([
+          testDb.agentTurn.findMany({ where: { id: turnId, userId, sessionId, executionMode: "canonical_task_graph" }, take: 2,
+            select: { id: true, userId: true, sessionId: true, executionMode: true, rootTaskId: true, status: true, error: true,
+              leaseOwnerId: true, leaseExpiresAt: true, leaseVersion: true } }),
+          testDb.subAgentTask.findMany({ where: { id: rootTaskId, rootTaskId, parentTaskId: null, sessionId, turnId,
+            role: "orchestrator", taskType: "root", turn: { is: { id: turnId, userId, sessionId } } }, take: 2,
+            select: { id: true, rootTaskId: true, parentTaskId: true, sessionId: true, turnId: true, role: true, taskType: true,
+              status: true, failureReason: true, leaseOwner: true, leaseExpiresAt: true } }),
+          testDb.agentOutbox.findMany({ where: { aggregateId: sessionId, topic: "agent.reviewed-fill.active-reclaim.v1" }, take: 2, select: outboxSelect }),
+          testDb.agentOutbox.findMany({ where: { aggregateId: sessionId, topic: "agent.reviewed-fill.active-dispatch-link.v1" }, take: 2,
+            select: outboxSelect }),
+          testDb.agentOutbox.findMany({ where: { aggregateId: sessionId, topic: "agent.turn.dispatch",
+            idempotencyKey: `turn-dispatch:${turnId}` }, take: 2, select: outboxSelect }),
+          testDb.agentOutbox.findMany({ where: { aggregateId: sessionId, topic: ACTIVE_PENDING_ACCOUNTING_TOPIC }, take: 2, select: outboxSelect }),
+          testDb.agentOutbox.findMany({ where: { aggregateId: sessionId, topic: REVIEWED_FILL_ACCOUNTING_SIGNATURE_TOPIC }, take: 2,
+            select: outboxSelect }),
+          testDb.agentStep.findMany({ where: { id: stepId, sessionId, turnId, taskId: rootTaskId }, take: 2,
+            select: { id: true, sessionId: true, turnId: true, taskId: true, status: true, errorCode: true } }),
+          testDb.agentEvent.findMany({ where: { sessionId, turnId, type: { in: ["turn.interrupted", "turn.failed", "turn.completed"] } }, take: 4,
+            select: { type: true } }),
+          testDb.agentOutbox.findMany({ where: { aggregateId: turnId, topic: "agent.turn.dlq" }, take: 2,
+            select: { topic: true, aggregateId: true, idempotencyKey: true, payload: true } }),
+          turnQueue?.isPaused().catch(() => undefined),
+        ])
+      const reclaimRow = reclaimRows.length === 1 ? jsonRecord(reclaimRows[0]) : null
+      const reclaim = jsonRecord(reclaimRow?.payload)
+      const reclaimExact = reclaimRows.length === 1 && reclaimRow?.idempotencyKey === input.expectedReclaimKey
+        && reclaimRow.id === `agent-active-reviewed-fill-reclaim-${createHash("sha256").update(input.expectedReclaimKey).digest("hex")}`
+        && reclaimRow.topic === "agent.reviewed-fill.active-reclaim.v1" && reclaimRow.aggregateId === sessionId
+        && reclaimRow.publishedAt === null && reclaimRow.attemptCount === 0 && reclaimRow.lastError === null
+        && reclaim?.schemaVersion === "agent-harness.v2.active-reviewed-fill-reclaim.v1"
+        && reclaim.userId === userId && reclaim.sessionId === sessionId && reclaim.turnId === turnId && reclaim.rootTaskId === rootTaskId
+        && reclaim.applicationTaskId === input.scope.applicationTaskId && reclaim.jobId === input.scope.jobId
+        && reclaim.workerTaskId === input.scope.workerTaskId && reclaim.approvalId === input.scope.approvalId
+        && reclaim.executionId === input.scope.executionId
+      const recoveryOwner = reclaimExact && reclaimRow ? `active-reviewed-fill-recovery:${reclaimRow.id}` : null
+      const linkRow = linkRows.length === 1 ? jsonRecord(linkRows[0]) : null
+      const link = jsonRecord(linkRow?.payload)
+      const linkKey = reclaimRow ? `active-reviewed-fill-dispatch-link:v1:${reclaimRow.id}` : null
+      const generation = link?.dispatchGeneration
+      const linkExact = Boolean(reclaimExact && recoveryOwner && linkKey && linkRow && link
+        && linkRow.id === `agent-${linkKey}` && linkRow.idempotencyKey === linkKey
+        && linkRow.topic === "agent.reviewed-fill.active-dispatch-link.v1" && linkRow.aggregateId === sessionId
+        && linkRow.publishedAt === null && linkRow.attemptCount === 0 && linkRow.lastError === null
+        && link.schemaVersion === "agent-harness.v2.active-reviewed-fill-dispatch-link.v1" && link.state === "armed"
+        && link.reclaimOutboxId === reclaimRow?.id && link.reclaimIdempotencyKey === input.expectedReclaimKey
+        && link.userId === userId && link.sessionId === sessionId && link.turnId === turnId && link.rootTaskId === rootTaskId
+        && link.dispatchId === reclaim?.priorDispatchId && link.dispatchKey === `turn-dispatch:${turnId}`
+        && link.dispatchOwnerId === recoveryOwner && Number.isSafeInteger(generation) && Number(generation) > 0)
+      const dispatchRow = dispatchRows.length === 1 ? jsonRecord(dispatchRows[0]) : null
+      const dispatchPayload = jsonRecord(dispatchRow?.payload)
+      const dispatchExact = Boolean(linkExact && recoveryOwner && link && dispatchRow && dispatchPayload
+        && dispatchRow.topic === "agent.turn.dispatch" && dispatchRow.aggregateId === sessionId
+        && dispatchRow.id === link.dispatchId && dispatchRow.idempotencyKey === link.dispatchKey
+        && isDeepStrictEqual(dispatchPayload, { turnId, sessionId, ownerId: recoveryOwner })
+        && ((dispatchRow.attemptCount === generation && dispatchRow.publishedAt === null)
+          || (dispatchRow.attemptCount === Number(generation) + 1 && dispatchRow.publishedAt instanceof Date))
+        && dispatchRow.lastError === null)
+      const jobId = dispatchExact ? `agent-turn-${Buffer.from(turnId, "utf8").toString("base64url")}-${String(generation)}` : null
+      const queueJob = jobId === null ? undefined : await turnQueue?.getJob(jobId)
+      const queueJobState = jobId === null ? "not_linked" : !turnQueue ? "unavailable"
+        : !queueJob ? "missing" : await queueJob.getState().catch(() => "unavailable")
+      return projectActiveRecoveryTimeout({ scope: input.scope, expectedReclaimKey: input.expectedReclaimKey,
+        turnRows, rootRows, reclaimRows, linkRows, dispatchRows, pendingRows, signatureRows, stepRows, terminalRows, dlqRows,
+        queueJob, queueJobState, queuePaused, recoveryWorkerLines: input.worker.lines, recoveryWorkerExited: exited(input.worker) })
+    }, Date.now() + MULTIPART_WAKE_DIAGNOSTIC_MS)
+  } catch {
+    return { snapshotAvailable: false }
+  }
 }
 
 describe("multipart resumed Turn queue diagnostic", () => {
@@ -4178,13 +4581,14 @@ async function captureActiveMultipartApplyDiagnostic(input: {
   }
 }
 
-type ReviewedFillLabel = "positive" | "multipart" | "pre-intent" | PreIntentRestartWitness | "post-intent" | "submit-recovery" | "parked-settled"
+type ReviewedFillLabel = "positive" | "multipart" | "pre-intent" | PreIntentRestartWitness | "post-intent" | "submit-recovery" | "parked-settled" | "active-recovery"
 
 async function startReviewedSource(label: ReviewedFillLabel | "denied"): Promise<ReviewedScenario> {
   const restartCandidate = reviewedRestartCandidate(label)
   const candidate = restartCandidate ?? (label === "multipart" ? multipartCandidate
     : label === "pre-intent" ? preIntentCandidate : label === "post-intent" ? postIntentCandidate
-      : label === "submit-recovery" ? submitRecoveryCandidate : label === "parked-settled" ? parkedSettledCandidate : undefined)
+      : label === "submit-recovery" ? submitRecoveryCandidate : label === "parked-settled" ? parkedSettledCandidate
+        : label === "active-recovery" ? activeRecoveryCandidate : undefined)
   const { userId, id: resumeId } = await seedCandidate(candidate)
   if (!worker || exited(worker)) {
     if (label === "multipart") throw new Error("reviewed_multipart_original_worker_missing")
@@ -4193,6 +4597,7 @@ async function startReviewedSource(label: ReviewedFillLabel | "denied"): Promise
     if (label === "post-intent") throw new Error("reviewed_post_intent_worker_inactive")
     if (label === "submit-recovery") throw new Error("workbench_submit_recovery_fill_worker_missing")
     if (label === "parked-settled") throw new Error("parked_settled_original_worker_missing")
+    if (label === "active-recovery") throw new Error("active_reviewed_fill_worker_missing")
     worker = spawnFixture("worker")
     await waitLine(worker, "WORKER_READY", 90_000)
   }
@@ -4200,7 +4605,8 @@ async function startReviewedSource(label: ReviewedFillLabel | "denied"): Promise
   reviewedScopes.push(scope)
   await testDb.job.create({ data: {
     id: scope.jobId, userId, company: "ApplyMate Synthetic Fixture Employer", role: "Software Engineer", location: "Dublin",
-    url: label === "multipart" || label === "parked-settled" ? reviewedMultipartDestination : reviewedDestination,
+    url: label === "multipart" || label === "parked-settled" ? reviewedMultipartDestination
+      : label === "active-recovery" ? reviewedSuccessDestination : reviewedDestination,
     description: "Synthetic selected-job description for isolated reviewed form-fill testing.",
     keywords: "TypeScript", score: 92, workflowState: "ready_to_apply", status: "saved",
   } })
@@ -4295,6 +4701,7 @@ async function assertNoReviewedSubmit(sessionId: string, applicationTaskId: stri
   expect((await submitQueueJobs()).filter(job => jsonString(job.data, "applicationTaskId") === applicationTaskId)).toHaveLength(0)
   const siteState = await requestFixtureStats()
   expect(siteState.reviewedSubmitCount).toBe(0)
+  expect(siteState.reviewedSuccessSubmitCount).toBe(0)
   expect(siteState.blocked).toEqual([])
 }
 
@@ -6346,6 +6753,385 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     } finally { await stopFixture(probe) }
   }
 
+  it("recovers a signed terminal for the same submitted Fill after a held active Step", async () => {
+    if (worker) {
+      const previousWorker = worker
+      await stopFixture(previousWorker)
+      expect(previousWorker.exitCode).toBe(0)
+    }
+    worker = spawnFixture("worker", "pre-intent", undefined, undefined, activeRecoveryCandidate.userId)
+    await waitLine(worker, "WORKER_READY", 90_000)
+    worker.stdin?.write("start-reviewed-wakeups\n")
+    await waitLine(worker, "REVIEWED_WAKEUP_CONSUMER_READY")
+    const bridgeOffset = reviewedBridgeAttempts.length
+    const scenario = await startReviewedSource("active-recovery"), proof = await readReviewedSourceProof(scenario)
+    const { userId, sessionId, jobId, sourceTurnId, resumeId } = scenario
+    const { approvalId, waitItemId, reviewTurnId, applicationTaskId, approve } = await issueReviewedWait(scenario, "active-recovery")
+    const { GET: getApplicationTasks } = await import("@/app/api/agent/application-tasks/route")
+    const assertDeliveryProjection = async (pending: boolean) => {
+      const path = `/api/agent/application-tasks?projection=reviewed-fill-delivery&sessionId=${encodeURIComponent(sessionId)}`
+      const response = await getApplicationTasks(apiRequest(path, scenario.token, "GET"))
+      expect(response.status).toBe(200)
+      expect(response.headers.get("cache-control")).toBe("no-store, private")
+      const body = await jsonResponse(response)
+      const tasks = body.tasks
+      const entry = Array.isArray(tasks) && tasks.length === 1 ? jsonRecord(tasks[0]) : null
+      expect(Object.keys(body).length === 1 && Array.isArray(tasks) && (pending
+        ? Boolean(entry && Object.keys(entry).length === 2 && entry.id === applicationTaskId && entry.reviewedFillDelivery === "pending")
+        : tasks.length === 0)).toBe(true)
+    }
+    const before = await requestFixtureStats()
+    if (!turnQueue || !worker) throw new Error("reviewed_worker_or_turn_queue_unavailable")
+    const original = worker
+    await turnQueue.pause()
+    try {
+      reviewedBridgeUnavailable = true
+      const decision = await approve("recovery")
+      expect(decision.status).toBe(202)
+      expect(await jsonResponse(decision)).toMatchObject({ waitId: approvalId, turnId: reviewTurnId, status: "approved", disposition: "resolved" })
+      const outboxes = await testDb.agentOutbox.findMany({ where: { topic: "agent.reviewed-fill.dispatch", aggregateId: sessionId } })
+      expect(outboxes).toHaveLength(1)
+      const handoff = outboxes[0]!
+      reviewedTargetOutboxId = handoff.id
+      reviewedTargetScope = { userId, sessionId, predecessorTurnId: reviewTurnId, applicationTaskId, approvalId }
+      expect(handoff).toMatchObject({ idempotencyKey: `agent-reviewed-fill:${approvalId}`, publishedAt: null, attemptCount: 0 })
+      expect(handoff.payload).toEqual({ schemaVersion: "agent-harness.v2.reviewed-fill-handoff.v1", approvalId, userId,
+        sessionId, applicationTaskId, predecessorTurnId: reviewTurnId })
+      await pollReviewed("reviewed_fill_unavailable_bridge_attempt_missing", async () => reviewedBridgeAttempts.some(
+        attempt => attempt.outboxId === handoff.id && attempt.unavailable && attempt.status === null && !attempt.lost) ? true : null, 5_000)
+      expect(await testDb.agentOutbox.findUniqueOrThrow({ where: { id: handoff.id }, select: { publishedAt: true, attemptCount: true } }))
+        .toEqual({ publishedAt: null, attemptCount: 0 })
+      expect(await testDb.applicationTask.findUniqueOrThrow({ where: { id: applicationTaskId }, select: { fillTurnId: true } }))
+        .toEqual({ fillTurnId: null })
+      await assertDeliveryProjection(true)
+      expect(await testDb.agentInput.count({ where: { userId, sessionId, clientMessageId: handoff.idempotencyKey } })).toBe(0)
+      expect(await testDb.agentApproval.findUniqueOrThrow({ where: { id: approvalId }, select: { status: true, consumedAt: true } }))
+        .toEqual({ status: "approved", consumedAt: null })
+      expect((await requestFixtureStats()).reviewedGetCount).toBe(before.reviewedGetCount)
+      expect(await testDb.applicationTaskEvent.count({ where: { taskId: applicationTaskId,
+        type: { in: ["reviewed_application_fill_browser_started", "form_filled"] } } })).toBe(0)
+      await assertNoReviewedSubmit(sessionId, applicationTaskId)
+
+      reviewedBridgeUnavailable = false
+      await pollReviewed("reviewed_fill_deferred_delivery_missing", async () => reviewedBridgeAttempts.some(
+        attempt => attempt.outboxId === handoff.id && attempt.status === "deferred" && !attempt.lost) ? true : null, 30_000)
+      expect(await testDb.agentOutbox.findUniqueOrThrow({ where: { id: handoff.id }, select: { publishedAt: true, attemptCount: true } }))
+        .toEqual({ publishedAt: null, attemptCount: 0 })
+      expect(await testDb.applicationTask.findUniqueOrThrow({ where: { id: applicationTaskId }, select: { fillTurnId: true } }))
+        .toEqual({ fillTurnId: null })
+      expect((await requestFixtureStats()).reviewedGetCount).toBe(before.reviewedGetCount)
+      await turnQueue.resume()
+
+      holdReviewedRetry = true
+      await pollReviewed("reviewed_fill_lost_ack_missing", async () => reviewedBridgeAttempts.some(
+        attempt => attempt.outboxId === handoff.id && attempt.status === "queued" && attempt.lost) ? true : null, 60_000)
+      expect(reviewedQueuePaused).toBe(true)
+      const review = await reviewedTurnTerminal(userId, sessionId, reviewTurnId)
+      expect(review).toMatchObject({ status: "completed", executionMode: "canonical_task_graph", leaseOwnerId: null, leaseExpiresAt: null })
+      const root = await testDb.subAgentTask.findFirstOrThrow({ where: { id: review.rootTaskId ?? "", rootTaskId: review.rootTaskId ?? "",
+        sessionId, turnId: reviewTurnId, parentTaskId: null, role: "orchestrator", taskType: "root" } })
+      expect(root).toMatchObject({ status: "completed", attemptCount: 1, failureReason: null, leaseOwner: null,
+        result: { status: "completed", stepCount: 1, toolCallCount: 0, waitId: null,
+          finalItemId: `turn:${reviewTurnId}:item:final:reviewed-application-review:terminal:${reviewTurnId}` } })
+      expect(await testDb.agentApproval.findUniqueOrThrow({ where: { id: approvalId } })).toMatchObject({ status: "approved", consumedAt: null })
+      expect(await testDb.agentItem.findUniqueOrThrow({ where: { id: waitItemId } })).toMatchObject({ status: "completed", revision: 1,
+        content: { decision: "approved", responseAvailable: true } })
+      expect(await testDb.applicationTaskEvent.findMany({ where: { taskId: applicationTaskId, type: "reviewed_material_source_bound" },
+        select: { actor: true, data: true } })).toEqual([{ actor: "user", data: {
+        schemaVersion: "agent-harness.v2.reviewed-material-source-binding.v1", approvalId, reviewTurnId, userId,
+        sessionId, applicationTaskId, jobId, sourceTurnId } }])
+      expect(await testDb.agentOutbox.findUniqueOrThrow({ where: { id: handoff.id }, select: { publishedAt: true, attemptCount: true } }))
+        .toEqual({ publishedAt: null, attemptCount: 0 })
+      const queuedTask = await testDb.applicationTask.findUniqueOrThrow({ where: { id: applicationTaskId } })
+      const fillTurnId = queuedTask.fillTurnId
+      if (!fillTurnId) throw new Error("reviewed_fill_turn_missing")
+      expect(queuedTask.userId === userId && queuedTask.sessionId === sessionId && queuedTask.jobId === jobId
+        && queuedTask.fillTurnUserId === userId && queuedTask.fillTurnSessionId === sessionId).toBe(true)
+      expect(await testDb.agentTurn.count({ where: { id: fillTurnId, userId, sessionId } })).toBe(1)
+      await assertDeliveryProjection(false)
+      expect((await requestFixtureStats()).reviewedGetCount).toBe(before.reviewedGetCount)
+      expect(await testDb.applicationTaskEvent.count({ where: { taskId: applicationTaskId, type: "reviewed_application_fill_browser_started" } })).toBe(0)
+      await assertNoReviewedSubmit(sessionId, applicationTaskId)
+
+      await stopFixture(original)
+      expect(original.exitCode).toBe(0)
+      worker = spawnFixture("reviewed-held-worker", "pre-intent", undefined, undefined, userId)
+      await waitLine(worker, "WORKER_READY", 90_000)
+      worker.stdin?.write("start-reviewed-wakeups\n")
+      await waitLine(worker, "REVIEWED_WAKEUP_CONSUMER_READY")
+      holdReviewedRetry = false
+      const published = await pollReviewed("reviewed_fill_lost_ack_recovery_timeout", async () => {
+        const current = await testDb.agentOutbox.findUniqueOrThrow({ where: { id: handoff.id }, select: { publishedAt: true, attemptCount: true } })
+        return current.publishedAt ? current : null
+      }, 30_000)
+      expect(published.attemptCount).toBe(1)
+      const attempts = reviewedBridgeAttempts.slice(bridgeOffset).filter(attempt => attempt.outboxId === handoff.id
+        && !attempt.unavailable && attempt.status !== "deferred")
+      expect(attempts.map(({ status, lost }) => ({ status, lost }))).toEqual([{ status: "queued", lost: true }, { status: "duplicate", lost: false }])
+      expect(await turnQueue.isPaused()).toBe(true)
+      await turnQueue.resume(); reviewedQueuePaused = false
+      const fill = await pollReviewed("reviewed_fill_form_filled_timeout", async () => {
+        const task = await testDb.applicationTask.findUniqueOrThrow({ where: { id: applicationTaskId } })
+        if (task.status === "failed") throw new Error(`reviewed_fill_failed: ${diagnosticMachineErrorCode(task.error) ?? "unknown"}`)
+        return task.status === "waiting_for_authorization" && task.checkpoint === "form_filled" ? task : null
+      }, 150_000)
+      expect(fill).toMatchObject({ userId, resumeId, fillTurnId, fillTurnUserId: userId, sessionId, fillTurnSessionId: sessionId, jobId })
+      const turns = await testDb.agentTurn.findMany({ where: { userId, sessionId }, select: { id: true, input: true, executionMode: true } })
+      expect(turns.map(turn => turn.id).sort()).toEqual([fillTurnId, reviewTurnId, sourceTurnId].sort())
+      expect(turns.find(turn => turn.id === fillTurnId)).toMatchObject({ executionMode: "canonical_task_graph", input: {
+        clientMessageId: handoff.idempotencyKey, reviewedApplicationMaterialSource: { schemaVersion: REVIEWED_APPLICATION_FILL_SOURCE_SCHEMA, sourceTurnId } } })
+      expect(await testDb.agentOutbox.count({ where: { aggregateId: sessionId, topic: "agent.turn.dispatch", idempotencyKey: `turn-dispatch:${fillTurnId}` } })).toBe(1)
+      expect(await testDb.agentInput.count({ where: { userId, sessionId, clientMessageId: handoff.idempotencyKey, targetTurnId: fillTurnId } })).toBe(1)
+      const browserProofs = await testDb.applicationTaskEvent.findMany({ where: { taskId: applicationTaskId,
+        type: "reviewed_application_fill_browser_started", actor: "worker" }, select: { data: true } })
+      expect(browserProofs).toHaveLength(1)
+      const browserBinding = parseReviewedApplicationFillBrowserStartEvent(browserProofs[0]?.data)
+      if (!browserBinding) throw new Error("reviewed_fill_browser_binding_invalid")
+      expect(browserBinding).toMatchObject({ jobId, applicationTaskId, fillTurnId, userId, sessionId, proof })
+      expect(await testDb.applicationTaskEvent.findMany({ where: { taskId: applicationTaskId, type: "form_filled", actor: "worker" },
+        select: { data: true } })).toEqual([{ data: { turnId: fillTurnId } }])
+      const reviewedCoverLetterHash = await hashReviewedApplicationMaterialProof(proof)
+      if (!reviewedCoverLetterHash) throw new Error("reviewed_source_proof_hash_invalid")
+      const manifest = await testDb.agentArtifact.findUniqueOrThrow({ where: { id: `application:${applicationTaskId}` } })
+      expect(manifest).toMatchObject({ userId, jobId, artifactType: "application", lifecycle: "base" })
+      expect(isApplicationSubmissionManifest(manifest.content)).toBe(true)
+      const approvals = await testDb.agentApproval.findMany({ where: { userId, sessionId, type: "submit_application" } })
+      expect(approvals).toHaveLength(1)
+      const submit = approvals[0]!
+      const receiptPayload = { applicationTaskId, jobId, resumeId: fill.resumeId, coverLetterId: fill.coverLetterId }
+      expect(submit).toMatchObject({ status: "pending", consumedAt: null, decidedAt: null, jobId, taskId: applicationTaskId, turnId: fillTurnId })
+      expect(canonicalJson(submit.payload) === canonicalJson(receiptPayload)).toBe(true)
+      const approvedMaterial = await bindReviewedApplicationSubmissionMaterial(submit.payload, browserBinding.proof)
+      if (!approvedMaterial) throw new Error("reviewed_submit_material_binding_invalid")
+      expect(approvedMaterial.reviewedCoverLetterHash === reviewedCoverLetterHash).toBe(true)
+      expect(submit.materialHash === await hashApplicationSubmissionMaterial(approvedMaterial)).toBe(true)
+      expect(canonicalJson(manifest.content) === canonicalJson({ schemaVersion: "agent-harness.application-submission.v2", ...approvedMaterial, answersHash: submit.answersHash })).toBe(true)
+      expect(manifest.hash === `sha256:${submit.resourceHash}`).toBe(true)
+      expect(await testDb.agentItem.findUniqueOrThrow({ where: { id: `agent-wait:approval:${submit.id}` } })).toMatchObject({
+        sessionId, turnId: fillTurnId, type: "approval_request", status: "started", content: { approvalId: submit.id, action: "submit_application" } })
+      const parkedFillTurn = await testDb.agentTurn.findFirstOrThrow({ where: { id: fillTurnId, userId, sessionId } })
+      expect(parkedFillTurn).toMatchObject({ status: "waiting_for_approval", leaseOwnerId: null, leaseStartedAt: null, leaseExpiresAt: null })
+      const parkedFillRootId = parkedFillTurn.rootTaskId
+      if (!parkedFillRootId) throw new Error("reviewed_fill_root_missing_at_native_approval_wait")
+      const parkedFillRoot = await testDb.subAgentTask.findFirstOrThrow({ where: { id: parkedFillRootId, rootTaskId: parkedFillRootId,
+        sessionId, turnId: fillTurnId, parentTaskId: null, role: "orchestrator", taskType: "root", session: { userId } } })
+      expect(parkedFillRoot).toMatchObject({ status: "waiting_for_approval", leaseOwner: null, leaseExpiresAt: null })
+      const after = await pollReviewed("reviewed_letter_exact_browser_readback_missing", async () => {
+        const stats = await requestFixtureStats()
+        return stats.reviewedMaterialExactCount > before.reviewedMaterialExactCount ? stats : null
+      }, 20_000)
+      expect(after.submitCount).toBe(before.submitCount)
+      expect(after.reviewedSuccessGetCount).toBeGreaterThan(before.reviewedSuccessGetCount)
+      await assertNoReviewedSubmit(sessionId, applicationTaskId)
+
+      const { GET: getApproval } = await import("@/app/api/agent/sessions/[id]/approvals/[approvalId]/route")
+      const nonceResponse = await getApproval(apiRequest(`/api/agent/sessions/${sessionId}/approvals/${submit.id}`, scenario.token, "GET"), {
+        params: Promise.resolve({ id: sessionId, approvalId: submit.id }),
+      })
+      expect(nonceResponse.status).toBe(200)
+      const receiptNonce = jsonString(await jsonResponse(nonceResponse), "receiptNonce")
+      if (!receiptNonce) throw new Error("reviewed_submit_receipt_nonce_missing")
+      expect(receiptNonce.length).toBeGreaterThan(20)
+      const { POST: approvalAction } = await import("@/app/api/agent/sessions/[id]/actions/route")
+      const submitDecision = await approvalAction(apiRequest(`/api/agent/sessions/${sessionId}/actions`, scenario.token, "POST", {
+        type: "approval_response", approvalId: submit.id, decision: "approved", receiptNonce,
+      }), { params: Promise.resolve({ id: sessionId }) })
+      expect(submitDecision.status).toBe(200)
+      const submitOutbox = await pollReviewed("reviewed_submit_outbox_missing", async () => {
+        const row = await testDb.agentOutbox.findFirst({ where: { aggregateId: sessionId, topic: "application.submit.dispatch" },
+          orderBy: { createdAt: "desc" } })
+        return row && jsonString(row.payload, "applicationTaskId") === applicationTaskId ? row : null
+      }, 30_000)
+      const workerTaskId = jsonString(submitOutbox.payload, "workerTaskId")
+      if (!workerTaskId) throw new Error("reviewed_submit_worker_task_missing")
+      const constraintHash = jsonString(submitOutbox.payload, "constraintHash")
+      if (!constraintHash) throw new Error("reviewed_submit_constraint_hash_missing")
+      const terminalProofs = await waitForSubmissionTerminalProof({ taskId: applicationTaskId, userId, jobId, sessionId,
+        fillTurnId, workerTaskId, approvalId: submit.id, constraintHash }, 120_000)
+      const terminalData = jsonRecord(terminalProofs[0]?.data)
+      expect(terminalData?.terminalState).toBe("completed")
+      const submittedTask = await pollReviewed("reviewed_submit_task_not_verified", async () => {
+        const task = await testDb.applicationTask.findFirst({ where: { id: applicationTaskId, userId, sessionId, jobId } })
+        return task?.status === "submitted" && task.checkpoint === "submission_verified" ? task : null
+      }, 30_000)
+      expect(submittedTask.workerTaskId).toBe(workerTaskId)
+      const decidedSubmit = await testDb.agentApproval.findFirstOrThrow({ where: { id: submit.id, userId, sessionId, turnId: fillTurnId,
+        taskId: applicationTaskId, jobId, type: "submit_application" } })
+      expect(decidedSubmit).toMatchObject({ status: "consumed" })
+      expect(decidedSubmit.decidedAt).toBeInstanceOf(Date)
+      expect(decidedSubmit.consumedAt).toBeInstanceOf(Date)
+      const submitWaitItemId = `agent-wait:approval:${submit.id}`
+      const resolvedSubmitWait = await testDb.agentItem.findFirstOrThrow({ where: { id: submitWaitItemId, sessionId, turnId: fillTurnId,
+        type: "approval_request", status: "completed", revision: 1 } })
+      expect(resolvedSubmitWait.content).toMatchObject({ waitKind: "approval", approvalId: submit.id, action: "submit_application",
+        decision: "approved", responseAvailable: true })
+      const submitResolutionEvents = await testDb.agentEvent.findMany({ where: { sessionId, turnId: fillTurnId,
+        itemId: submitWaitItemId, taskId: applicationTaskId, type: "approval.resolved", actor: "user",
+        correlationId: submit.id, causationId: submitWaitItemId, idempotencyKey: `agent-wait-command:legacy-approval:${submit.id}:approved` },
+        select: { payload: true } })
+      expect(submitResolutionEvents).toHaveLength(1)
+      expect(submitResolutionEvents[0]?.payload).toMatchObject({ waitKind: "approval", waitId: submit.id, itemId: submitWaitItemId,
+        turnId: fillTurnId, toolCallId: submit.toolCallId, status: "approved" })
+      const submittedStats = await requestFixtureStats()
+      expect(submittedStats.reviewedSuccessSubmitCount).toBe(1)
+      expect(submittedStats.reviewedSubmitCount).toBe(0)
+      expect(submittedStats.blocked).toEqual([])
+
+      await waitLine(worker!, "ACTIVE_REVIEWED_FILL_FINAL_HELD", 120_000)
+      const liveTurn = await testDb.agentTurn.findFirstOrThrow({ where: { id: fillTurnId, userId, sessionId } })
+      const rootTaskId = liveTurn.rootTaskId
+      if (!rootTaskId) throw new Error("reviewed_fill_root_missing_before_recovery")
+      expect(rootTaskId).toBe(parkedFillRootId)
+      expect(liveTurn.status).toBe("in_progress")
+      expect(liveTurn.leaseOwnerId).toBeTruthy()
+      const liveRoot = await testDb.subAgentTask.findFirstOrThrow({ where: { id: rootTaskId, rootTaskId, sessionId, turnId: fillTurnId,
+        parentTaskId: null, role: "orchestrator", taskType: "root", session: { userId } } })
+      expect(liveRoot).toMatchObject({ status: "running", role: "orchestrator", taskType: "root" })
+      expect(liveRoot.leaseOwner).toBeTruthy()
+      const liveSteps = await testDb.agentStep.findMany({ where: { sessionId, turnId: fillTurnId, taskId: rootTaskId },
+        orderBy: { createdAt: "desc" }, take: 2 })
+      const heldStep = liveSteps[0]
+      if (!heldStep) throw new Error("reviewed_fill_held_step_missing")
+      expect(heldStep.status).toBe("streaming")
+      const waitRows = await testDb.agentWaitCondition.findMany({ where: { userId, sessionId, turnId: fillTurnId, parentTaskId: rootTaskId },
+        select: { consumedAt: true, result: true } })
+      expect(waitRows.some(row => row.consumedAt instanceof Date && row.result !== null)).toBe(true)
+      const heldStepEvents = await testDb.agentEvent.findMany({ where: { sessionId, turnId: fillTurnId, taskId: rootTaskId,
+        correlationId: heldStep.id, type: { in: ["step.started", "model.started", "step.completed"] } }, select: { type: true } })
+      expect(heldStepEvents.map(event => event.type).sort()).toEqual(["model.started", "step.started"])
+      expect(liveTurn.finalResponse).toBeNull()
+      expect(await testDb.agentEvent.count({ where: { sessionId, turnId: fillTurnId, type: "turn.completed" } })).toBe(0)
+
+      worker!.kill("SIGKILL")
+      expect(await waitExit(worker!, 5_000)).toBe(true)
+      worker = spawnFixture("reviewed-active-recovery-worker", "pre-intent", undefined, undefined, userId)
+      await waitLine(worker, "WORKER_READY", 90_000)
+      const fixturePublicKey = await fixtureAccountingPublicKey(worker)
+      const publicKeyId = fixturePublicKey.keyId, publicKeyPem = fixturePublicKey.publicKey
+      const recovered = await pollReviewed("reviewed_fill_signed_terminal_recovery_timeout", async () => {
+        const turn = await testDb.agentTurn.findFirst({ where: { id: fillTurnId, userId, sessionId } })
+        return turn?.status === "interrupted" ? turn : null
+      }, 90_000)
+      expect(recovered).toMatchObject({ rootTaskId, status: "interrupted", leaseOwnerId: null, leaseStartedAt: null, leaseExpiresAt: null })
+      const recoveredRoot = await testDb.subAgentTask.findFirstOrThrow({ where: { id: rootTaskId, rootTaskId, sessionId, turnId: fillTurnId,
+        parentTaskId: null, role: "orchestrator", taskType: "root", session: { userId } } })
+      expect(recoveredRoot).toMatchObject({ status: "interrupted", leaseOwner: null, result: { status: "interrupted", accountingStatus: "pending" } })
+      const retainedSubmitWait = await testDb.agentItem.findFirstOrThrow({ where: { id: submitWaitItemId, sessionId, turnId: fillTurnId,
+        type: "approval_request", status: "completed", revision: 1 } })
+      expect(retainedSubmitWait.content).toMatchObject({ waitKind: "approval", approvalId: submit.id, action: "submit_application",
+        decision: "approved", responseAvailable: true })
+      expect(await testDb.agentEvent.count({ where: { sessionId, turnId: fillTurnId, itemId: submitWaitItemId,
+        taskId: applicationTaskId, type: "approval.resolved", actor: "user", correlationId: submit.id,
+        causationId: submitWaitItemId, idempotencyKey: `agent-wait-command:legacy-approval:${submit.id}:approved` } })).toBe(1)
+      const closedStep = await testDb.agentStep.findFirstOrThrow({ where: { id: heldStep.id, sessionId, turnId: fillTurnId, taskId: rootTaskId } })
+      expect(closedStep).toMatchObject({ status: "interrupted", errorCode: "active_reviewed_fill_accounting_pending" })
+      expect(await testDb.agentEvent.count({ where: { sessionId, turnId: fillTurnId, correlationId: heldStep.id, type: "step.completed" } })).toBe(1)
+      expect(await testDb.agentEvent.count({ where: { sessionId, turnId: fillTurnId, type: "turn.interrupted", correlationId: fillTurnId } })).toBe(1)
+      expect(await testDb.agentEvent.count({ where: { sessionId, turnId: fillTurnId, type: "turn.completed" } })).toBe(0)
+      const pendingReceipts = await testDb.agentOutbox.findMany({ where: { aggregateId: sessionId,
+        topic: "agent.reviewed-fill.interrupted-accounting-pending.v1" } })
+      expect(pendingReceipts).toHaveLength(1)
+      expect(pendingReceipts[0]).toMatchObject({ publishedAt: null, attemptCount: 0, lastError: null,
+        payload: { schemaVersion: "agent-harness.v2.active-reviewed-fill-interrupted-accounting-pending.v1", userId, sessionId,
+          turnId: fillTurnId, rootTaskId, applicationTaskId, jobId, workerTaskId, approvalId: submit.id,
+          accountingStatus: "pending", errorCode: "active_reviewed_fill_accounting_pending" } })
+      const reclaimReceipts = await testDb.agentOutbox.findMany({ where: { aggregateId: sessionId, topic: "agent.reviewed-fill.active-reclaim.v1" } })
+      expect(reclaimReceipts).toHaveLength(1)
+      const reclaimReceipt = reclaimReceipts[0]!
+      expect(reclaimReceipt).toMatchObject({ publishedAt: null, attemptCount: 0, lastError: null,
+        payload: { schemaVersion: "agent-harness.v2.active-reviewed-fill-reclaim.v1", userId, sessionId,
+          turnId: fillTurnId, rootTaskId, applicationTaskId, jobId, workerTaskId, approvalId: submit.id } })
+      const dispatchLinks = await testDb.agentOutbox.findMany({ where: { aggregateId: sessionId,
+        topic: "agent.reviewed-fill.active-dispatch-link.v1" } })
+      expect(dispatchLinks).toHaveLength(1)
+      const dispatchLink = dispatchLinks[0]!, reclaimPayload = jsonRecord(reclaimReceipt.payload), linkPayload = jsonRecord(dispatchLink.payload)
+      if (!reclaimPayload || !linkPayload) throw new Error("reviewed_fill_recovery_link_payload_missing")
+      expect(dispatchLink).toMatchObject({ publishedAt: null, attemptCount: 0, lastError: null,
+        payload: { schemaVersion: "agent-harness.v2.active-reviewed-fill-dispatch-link.v1", state: "armed",
+          userId, sessionId, turnId: fillTurnId, rootTaskId, reclaimOutboxId: reclaimReceipt.id,
+          reclaimIdempotencyKey: reclaimReceipt.idempotencyKey } })
+      const pendingPayload = jsonRecord(pendingReceipts[0]!.payload)
+      if (!pendingPayload || typeof linkPayload.dispatchGeneration !== "number" || !Number.isSafeInteger(linkPayload.dispatchGeneration)) {
+        throw new Error("reviewed_fill_recovery_accounting_payload_invalid")
+      }
+      expect(pendingPayload).toMatchObject({ reclaimOutboxId: reclaimReceipt.id, reclaimIdempotencyKey: reclaimReceipt.idempotencyKey,
+        dispatchId: linkPayload.dispatchId, dispatchKey: linkPayload.dispatchKey, dispatchGeneration: linkPayload.dispatchGeneration,
+        claimOwnerId: linkPayload.dispatchOwnerId, sourceTurnId: reclaimPayload.sourceTurnId,
+        reservationId: reclaimPayload.reservationId, artifactHash: reclaimPayload.artifactHash, executionId: reclaimPayload.executionId })
+      const signatures = await testDb.agentOutbox.findMany({ where: { aggregateId: sessionId,
+        topic: "agent.reviewed-fill.interrupted-accounting-signature.v1" } })
+      expect(signatures).toHaveLength(1)
+      expect(signatures[0]).toMatchObject({ publishedAt: null, attemptCount: 0, lastError: null,
+        payload: { schemaVersion: "agent-harness.v2.active-reviewed-fill-interrupted-accounting-signature.v1", keyId: publicKeyId,
+          algorithm: "Ed25519" } })
+      const privateDispatches = await testDb.agentOutbox.findMany({ where: { aggregateId: sessionId, topic: "agent.turn.dispatch" } })
+      const matchingPrivateDispatches = privateDispatches.filter(row => jsonString(row.payload, "ownerId")?.startsWith("active-reviewed-fill-recovery:")
+        && row.publishedAt !== null && row.lastError === null)
+      expect(matchingPrivateDispatches).toHaveLength(1)
+      expect(matchingPrivateDispatches[0]).toMatchObject({ id: linkPayload.dispatchId, idempotencyKey: linkPayload.dispatchKey,
+        attemptCount: expect.any(Number), payload: { ownerId: linkPayload.dispatchOwnerId, turnId: fillTurnId, sessionId } })
+      expect(matchingPrivateDispatches[0]!.attemptCount).toBe(linkPayload.dispatchGeneration + 1)
+      const queueJobs = await turnQueue!.getJobs(ALL_QUEUE_STATES, 0, -1)
+      const reservedJobs = queueJobs.filter(job => jsonString(job.data, "turnId") === fillTurnId
+        && jsonString(job.data, "ownerId")?.startsWith("active-reviewed-fill-recovery:"))
+      expect(reservedJobs).toHaveLength(1)
+      expect(await reservedJobs[0]!.getState()).toBe("completed")
+      expect(worker!.lines).not.toContain("ACTIVE_REVIEWED_FILL_RECOVERY_MODEL_CALLED")
+      expect(await testDb.agentApproval.count({ where: { userId, sessionId, type: "submit_application" } })).toBe(1)
+      expect(await testDb.applicationTaskEvent.count({ where: { taskId: applicationTaskId, type: "submission_terminal_observed", actor: "worker" } })).toBe(1)
+      expect(await testDb.submissionAttempt.count({ where: { userId, jobId } })).toBe(1)
+      expect((await requestFixtureStats()).reviewedSuccessSubmitCount).toBe(1)
+
+      const previousKeyId = process.env.REVIEWED_FILL_ACCOUNTING_PUBLIC_KEY_ID
+      const previousPublicKey = process.env.REVIEWED_FILL_ACCOUNTING_PUBLIC_KEY
+      try {
+        process.env.REVIEWED_FILL_ACCOUNTING_PUBLIC_KEY_ID = publicKeyId
+        process.env.REVIEWED_FILL_ACCOUNTING_PUBLIC_KEY = publicKeyPem
+        const { GET: getSession } = await import("@/app/api/agent/sessions/[id]/route")
+        const sessionContext = { params: Promise.resolve({ id: sessionId }) }
+        const ownedSession = await getSession(apiRequest(`/api/agent/sessions/${sessionId}`, scenario.token, "GET"), sessionContext)
+        expect(ownedSession.status).toBe(200)
+        const ownedBody = await jsonResponse(ownedSession)
+        const ownedSessionData = jsonRecord(ownedBody.session), ownedTasks = ownedSessionData?.applicationTasks
+        const ownedTask = Array.isArray(ownedTasks) && ownedTasks.length === 1 ? jsonRecord(ownedTasks[0]) : null
+        expect(ownedTask).toMatchObject({ id: applicationTaskId, status: "submitted",
+          checkpoint: "submission_verified", accountingStatus: "pending",
+          submissionEvidence: { availability: "available", workerReport: "submitted", localRecord: "recorded", employerReceipt: "unverified" } })
+        process.env.REVIEWED_FILL_ACCOUNTING_PUBLIC_KEY_ID = `${publicKeyId}-wrong`
+        const wrongKey = await getSession(apiRequest(`/api/agent/sessions/${sessionId}`, scenario.token, "GET"), sessionContext)
+        expect(wrongKey.status).toBe(200)
+        const wrongBody = await jsonResponse(wrongKey)
+        const wrongSessionData = jsonRecord(wrongBody.session), wrongTasks = wrongSessionData?.applicationTasks
+        const wrongTask = Array.isArray(wrongTasks) && wrongTasks.length === 1 ? jsonRecord(wrongTasks[0]) : null
+        expect(wrongTask).not.toHaveProperty("accountingStatus")
+        const foreignToken = await signedBearer(ids.foreignUser)
+        const foreign = await getSession(apiRequest(`/api/agent/sessions/${sessionId}`, foreignToken, "GET"), sessionContext)
+        expect(foreign.status).toBe(404)
+      } finally {
+        if (previousKeyId === undefined) delete process.env.REVIEWED_FILL_ACCOUNTING_PUBLIC_KEY_ID
+        else process.env.REVIEWED_FILL_ACCOUNTING_PUBLIC_KEY_ID = previousKeyId
+        if (previousPublicKey === undefined) delete process.env.REVIEWED_FILL_ACCOUNTING_PUBLIC_KEY
+        else process.env.REVIEWED_FILL_ACCOUNTING_PUBLIC_KEY = previousPublicKey
+      }
+
+      const replayedReviewDecision = await approve("recovery")
+      expect(replayedReviewDecision.status).toBe(202)
+      expect(await jsonResponse(replayedReviewDecision)).toMatchObject({ waitId: approvalId, turnId: reviewTurnId,
+        status: "approved", disposition: "resolved" })
+      expect(await testDb.agentOutbox.count({ where: { aggregateId: sessionId,
+        topic: "agent.reviewed-fill.interrupted-accounting-pending.v1" } })).toBe(1)
+      expect(await testDb.agentOutbox.count({ where: { aggregateId: sessionId,
+        topic: "agent.reviewed-fill.interrupted-accounting-signature.v1" } })).toBe(1)
+    } finally {
+      reviewedBridgeUnavailable = false
+      holdReviewedRetry = false
+      reviewedTargetOutboxId = null
+      reviewedTargetScope = null
+      if (await turnQueue.isPaused()) await turnQueue.resume()
+      reviewedQueuePaused = false
+    }
+  }, 300_000)
+
   it("denies an unrouted native reviewed POST at the browser front door", witnessBrowserContainment, 90_000)
 
   type OriginalFillDependency = Readonly<{ waitId: string; stepCount: number; toolCallCount: number }>
@@ -7194,6 +7980,10 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       await cleanup("worker_join", async () => {
         const reportJoinOutcome = (outcome: FixtureJoinOutcome) => {
           console.error(`PARKED_SETTLED_WORKER_JOIN ${outcome}`)
+          if (outcome === "nonzero" || outcome === "signaled" || outcome === "forced_timeout" || outcome === "forced_timeout_unconfirmed") {
+            console.error("PARKED_SETTLED_WORKER_RESOURCES " + JSON.stringify(projectParkedSettledResources(previousWorker?.lines)))
+            console.error("PARKED_SETTLED_WORKER_RESOURCE_SAMPLES " + JSON.stringify(projectParkedSettledSamples(previousWorker?.lines)))
+          }
           if (outcome === "forced_timeout" || outcome === "forced_timeout_unconfirmed") {
             const projection = projectParkedSettledShutdownStage(previousWorker?.lines)
             console.error(`PARKED_SETTLED_WORKER_JOIN_LAST_STAGE ${projection.state} ${projection.stage} ${projection.disposition}`)
@@ -7595,10 +8385,22 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         // The Worker observed a pool connection; it is not the later transaction client.
         console.info("REVIEWED_ACTIVE_ACCOUNTING_FIXTURE_ROLE " + JSON.stringify(fixtureKey.role))
         // The real lease may have nearly a full 60 seconds remaining at the cut.
-        const recoveredTurn = await pollReviewed("reviewed_multipart_active_recovery_timeout", async () => {
-          const turn = await testDb.agentTurn.findFirst({ where: fillScope })
-          return turn && ["completed", "failed", "interrupted", "cancelled"].includes(turn.status) ? turn : null
-        }, 90_000)
+        let recoveredTurn
+        try {
+          recoveredTurn = await pollReviewed("reviewed_multipart_active_recovery_timeout", async () => {
+            const turn = await testDb.agentTurn.findFirst({ where: fillScope })
+            return turn && ["completed", "failed", "interrupted", "cancelled"].includes(turn.status) ? turn : null
+          }, 90_000)
+        } catch (error) {
+          const diagnostic = await captureActiveRecoveryTimeout({
+            scope: { userId, sessionId, turnId: fillTurnId, rootTaskId, stepId: streamingStep.id, priorLeaseVersion: cutTurn.leaseVersion,
+              applicationTaskId, jobId, workerTaskId, approvalId, executionId: String(generation?.executionId) },
+            expectedReclaimKey: `active-reviewed-fill-reclaim:v1:${fillTurnId}:${cutTurn.leaseVersion}:${String(generation?.executionId)}`,
+            worker: recoveryWorker,
+          })
+          try { console.error("reviewed_multipart_active_recovery_diagnostic " + JSON.stringify(diagnostic)) } catch {}
+          throw error
+        }
         if (recoveredTurn.status !== "interrupted" || recoveredTurn.rootTaskId !== rootTaskId
           || recoveredTurn.leaseOwnerId !== null || recoveredTurn.leaseStartedAt !== null || recoveredTurn.leaseExpiresAt !== null
           || recoveredTurn.error !== ACTIVE_REVIEWED_FILL_ACCOUNTING_PENDING || recoveredTurn.finalResponse !== null
