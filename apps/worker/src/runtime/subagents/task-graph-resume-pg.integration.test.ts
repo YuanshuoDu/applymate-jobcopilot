@@ -15290,7 +15290,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         modelStartedPersisted: false,
       })
       expect(workerTwo.output.filter(line => line.startsWith("P3_OBJECTIVE_ROOT_MODEL_STREAM "))).toHaveLength(0)
-      const checkpointOwnerId = `p3-process-restart-discovery-wait-resolver-${workerTwo.pid}`
+      const checkpointOwnerId = `p3-process-restart-discovery-worker-${workerTwo.pid}`
       const checkpoint = await pool!.query<{
         rootTaskId: string | null; leaseOwnerId: string | null; leaseVersion: number; leaseExpiresAt: Date | null
       }>(`SELECT "rootTaskId", "leaseOwnerId", "leaseVersion", "leaseExpiresAt" FROM "agent_turns"
@@ -16610,6 +16610,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
 
         const markerPrefix = `P3_DISCOVERY_CHILD_STARTED ${taskId} scout`
         const settledPrefix = `P3_DISCOVERY_CHILD_SETTLED ${taskId} scout `
+        const queueEventPrefix = "P3_DISCOVERY_SCOUT_QUEUE_EVENT "
+        const queueEventKinds = ["observer_bound", "active", "stalled", "completed", "failed", "worker_error"]
         return {
           snapshotAvailable: true,
           taskStatus: diagnosticEnum(current.taskStatus, new Set(["queued", "running", "completed", "failed", "interrupted", "cancelled", "closed"])) ?? "other",
@@ -16635,6 +16637,9 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
           worker: {
             scoutStartedMarkerCount: Math.min(worker.output.filter(line => line.startsWith(markerPrefix)).length, 100),
             scoutSettledMarkerCount: Math.min(worker.output.filter(line => line.startsWith(settledPrefix)).length, 100),
+            exactScoutQueueEvents: Object.fromEntries(queueEventKinds.map(kind => [kind,
+              Math.min(worker.output.filter(line => line === queueEventPrefix + kind).length, 1)])),
+            scoutQueueBindingUnavailable: worker.output.includes("P3_DISCOVERY_SCOUT_QUEUE_BINDING_UNAVAILABLE"),
             stderrLineCount: Math.min(worker.errors.length, 100),
           },
           resumeLoaderFailure: scoutHistoryResumeFailureDiagnostics(worker.output),
@@ -16927,6 +16932,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       }
       workerThree = startTaskGraphRestartWorker("resume-discovery", {
         ...value, jobId, paddingJobId, scoutHistoryWitness: true, historyReference: before.reference,
+        observeScoutQueue: true, scoutTaskId: scoutTaskIdForCleanup, scoutRootTaskId: rootTaskIdForCleanup,
       }, restartWorkerEnv)
       checkpoint("waiting_for_recovery_worker")
       await waitForProcessLine(workerThree, "P3_DISCOVERY_SECOND_WORKER_READY ", 45_000)

@@ -3028,6 +3028,35 @@ async function runDiscoverySecondWorker() {
       say("P3_DISCOVERY_CHILD_SETTLED " + lease.id + " " + lease.role + " " + outcome.status)
       return outcome
     } } })
+  if (ids.observeScoutQueue === true) {
+    const taskId = ids.scoutTaskId, rootTaskId = ids.scoutRootTaskId
+    const childWorker = bootstrap.subagents?.queue?.worker
+    if (typeof taskId !== "string" || typeof rootTaskId !== "string" || typeof childWorker?.on !== "function") {
+      say("P3_DISCOVERY_SCOUT_QUEUE_BINDING_UNAVAILABLE")
+    } else {
+      const observed = new Set()
+      const mark = event => {
+        if (["observer_bound", "active", "stalled", "completed", "failed", "worker_error"].includes(event)
+          && !observed.has(event)) {
+          observed.add(event)
+          say("P3_DISCOVERY_SCOUT_QUEUE_EVENT " + event)
+        }
+      }
+      const exactJob = job => {
+        const row = record(job), payload = parseSubagentJobPayload(row?.data)
+        return typeof row?.id === "string" && parseSubagentDispatchJobId(row.id, taskId)?.generation === 0
+          && payload?.taskId === taskId && payload.sessionId === ids.sessionId && payload.rootTaskId === rootTaskId
+      }
+      childWorker.on("active", job => { if (exactJob(job)) mark("active") })
+      childWorker.on("completed", job => { if (exactJob(job)) mark("completed") })
+      childWorker.on("failed", job => { if (exactJob(job)) mark("failed") })
+      childWorker.on("stalled", jobId => {
+        if (typeof jobId === "string" && parseSubagentDispatchJobId(jobId, taskId)?.generation === 0) mark("stalled")
+      })
+      childWorker.on(errorMonitor, () => mark("worker_error"))
+      mark("observer_bound")
+    }
+  }
   const turnWorker = bootstrap.turns?.worker
   const workerLabel = ids.checkpointAfterWaitConsume === true ? "worker2" : "worker3"
   let turnWorkerDiagnosticCount = 0
