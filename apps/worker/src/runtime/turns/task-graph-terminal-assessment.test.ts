@@ -8,6 +8,7 @@ import type { GraphTaskRow, LoadedGraph } from "../subagents/task-graph-pg-state
 import { SCOUT_SHARED_OUTPUT_BUDGET_DENIAL } from "../subagents/scout-shared-output-budget-denial.js"
 import { TASK_GRAPH_DENIAL_CHECKPOINT } from "./turn-execution-types.js"
 import {
+  TASK_GRAPH_DENIAL_CHECKPOINT_SCHEMA,
   buildTaskGraphDenialCheckpoint,
   gateReport,
   parseTaskGraphDenialCheckpoint,
