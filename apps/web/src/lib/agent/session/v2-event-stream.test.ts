@@ -439,8 +439,9 @@ describe("V2 agent event stream", () => {
               privateEvent(BigInt(9), "agent.plan.root_task_history_memory_snapshot", "history-snapshot"),
               privateEvent(BigInt(10), "agent.plan.root_task_history_chronology_witness", "history-chronology"),
               privateEvent(BigInt(11), "agent.plan.root_task_history_search_footprint_snapshot", "history-search-footprint"),
+              privateEvent(BigInt(12), "agent.plan.provider_result_unknown_receipt", "unknown-provider-result"),
               {
-                ...privateEvent(BigInt(12), "agent.plan.denial_checkpoint", "denial-checkpoint"),
+                ...privateEvent(BigInt(13), "agent.plan.denial_checkpoint", "denial-checkpoint"),
                 itemId: null,
                 payload: {
                   schemaVersion: "agent-harness.v2.task-graph-denial-checkpoint.v1",
@@ -450,8 +451,8 @@ describe("V2 agent event stream", () => {
                   verificationDigest: marker,
                 },
               },
-              { ...rejection, sequence: BigInt(13) },
-              { ...visible, sequence: BigInt(14) },
+              { ...rejection, sequence: BigInt(14) },
+              { ...visible, sequence: BigInt(15) },
             ]
     })
     const pubsub = eventRedis()
@@ -485,6 +486,8 @@ describe("V2 agent event stream", () => {
       expect(text).not.toContain("agent.plan.root_task_history_memory_snapshot")
       expect(text).not.toContain("agent.plan.root_task_history_chronology_witness")
       expect(text).not.toContain("agent.plan.root_task_history_search_footprint_snapshot")
+      expect(text).not.toContain("agent.plan.provider_result_unknown_receipt")
+      expect(text).not.toContain("PRIVATE_START_EVENT")
       expect(text).not.toContain('"verificationDigest"')
       expect(text).not.toContain('"graphRevision"')
       expect(text).not.toContain("task-graph-denial-checkpoint.v1")
