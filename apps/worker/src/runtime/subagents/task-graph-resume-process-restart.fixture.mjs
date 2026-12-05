@@ -3030,8 +3030,12 @@ async function runDiscoverySecondWorker() {
     } } })
   if (ids.observeScoutQueue === true) {
     const taskId = ids.scoutTaskId, rootTaskId = ids.scoutRootTaskId
+    const originalGeneration = ids.scoutOriginalDispatchGeneration, retryGeneration = ids.scoutRetryDispatchGeneration
     const childWorker = bootstrap.subagents?.queue?.worker
-    if (typeof taskId !== "string" || typeof rootTaskId !== "string" || typeof childWorker?.on !== "function") {
+    if (typeof taskId !== "string" || typeof rootTaskId !== "string"
+      || !Number.isSafeInteger(originalGeneration) || originalGeneration < 0
+      || !Number.isSafeInteger(retryGeneration) || retryGeneration !== originalGeneration + 1
+      || typeof childWorker?.on !== "function") {
       say("P3_DISCOVERY_SCOUT_QUEUE_BINDING_UNAVAILABLE")
     } else {
       const observed = new Set()
@@ -3042,16 +3046,22 @@ async function runDiscoverySecondWorker() {
           say("P3_DISCOVERY_SCOUT_QUEUE_EVENT " + event)
         }
       }
-      const exactJob = job => {
+      const exactJobGeneration = job => {
         const row = record(job), payload = parseSubagentJobPayload(row?.data)
-        return typeof row?.id === "string" && parseSubagentDispatchJobId(row.id, taskId)?.generation === 0
-          && payload?.taskId === taskId && payload.sessionId === ids.sessionId && payload.rootTaskId === rootTaskId
+        const generation = typeof row?.id === "string" ? parseSubagentDispatchJobId(row.id, taskId)?.generation : undefined
+        if (payload?.taskId !== taskId || payload.sessionId !== ids.sessionId || payload.rootTaskId !== rootTaskId) return null
+        if (generation === originalGeneration) return "original"
+        if (generation === retryGeneration) return "retry"
+        return null
       }
-      childWorker.on("active", job => { if (exactJob(job)) mark("active") })
-      childWorker.on("completed", job => { if (exactJob(job)) mark("completed") })
-      childWorker.on("failed", job => { if (exactJob(job)) mark("failed") })
+      childWorker.on("active", job => { const generation = exactJobGeneration(job); if (generation) mark(generation + "_active") })
+      childWorker.on("completed", job => { const generation = exactJobGeneration(job); if (generation) mark(generation + "_completed") })
+      childWorker.on("failed", job => { const generation = exactJobGeneration(job); if (generation) mark(generation + "_failed") })
       childWorker.on("stalled", jobId => {
-        if (typeof jobId === "string" && parseSubagentDispatchJobId(jobId, taskId)?.generation === 0) mark("stalled")
+        if (typeof jobId !== "string") return
+        const generation = parseSubagentDispatchJobId(jobId, taskId)?.generation
+        if (generation === originalGeneration) mark("original_stalled")
+        if (generation === retryGeneration) mark("retry_stalled")
       })
       childWorker.on(errorMonitor, () => mark("worker_error"))
       mark("observer_bound")

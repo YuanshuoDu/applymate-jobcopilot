@@ -16611,7 +16611,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         const markerPrefix = `P3_DISCOVERY_CHILD_STARTED ${taskId} scout`
         const settledPrefix = `P3_DISCOVERY_CHILD_SETTLED ${taskId} scout `
         const queueEventPrefix = "P3_DISCOVERY_SCOUT_QUEUE_EVENT "
-        const queueEventKinds = ["observer_bound", "active", "stalled", "completed", "failed", "worker_error"]
+        const queueEventKinds = ["observer_bound", "original_active", "original_stalled", "original_completed",
+          "original_failed", "retry_active", "retry_stalled", "retry_completed", "retry_failed", "worker_error"]
         return {
           snapshotAvailable: true,
           taskStatus: diagnosticEnum(current.taskStatus, new Set(["queued", "running", "completed", "failed", "interrupted", "cancelled", "closed"])) ?? "other",
@@ -16879,6 +16880,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       expect(scout.rows[0]?.status).toBe("queued")
       scoutTaskIdForCleanup = scout.rows[0]!.id
       const dispatch = await waitForOwnedScoutDispatch(scoutTaskIdForCleanup, rootTaskId!)
+      expect(dispatch.attemptCount).toBe(1)
       const firstExit = waitForProcessExit(workerOne)
       await noteExactBaseOwnerTurnAtCrash(workerOne)
       noteFixtureSigkillTurnJob(workerOne, turnQueueName!, turnDispatch.turnJobId(value.turnId, 0))
@@ -16911,6 +16913,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       expect(before.noUnmatchedModelStarted).toBe(true)
       expect(before.byteCount).toBe(committed?.referenceBytes)
       expect(before.readCallCount).toBe(committed?.readCalls)
+      const originalDispatchGeneration = dispatch.attemptCount - 1
+      const retryDispatchGeneration = dispatch.attemptCount
       const activeScout = await pool!.query<{ status: string; attemptCount: number; leaseExpiresAt: Date | null }>(
         `SELECT "status", "attemptCount", "leaseExpiresAt" FROM "sub_agent_tasks"
          WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "rootTaskId" = $4`,
@@ -16933,6 +16937,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       workerThree = startTaskGraphRestartWorker("resume-discovery", {
         ...value, jobId, paddingJobId, scoutHistoryWitness: true, historyReference: before.reference,
         observeScoutQueue: true, scoutTaskId: scoutTaskIdForCleanup, scoutRootTaskId: rootTaskIdForCleanup,
+        scoutOriginalDispatchGeneration: originalDispatchGeneration, scoutRetryDispatchGeneration: retryDispatchGeneration,
       }, restartWorkerEnv)
       checkpoint("waiting_for_recovery_worker")
       await waitForProcessLine(workerThree, "P3_DISCOVERY_SECOND_WORKER_READY ", 45_000)
