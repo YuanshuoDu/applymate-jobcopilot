@@ -61,6 +61,17 @@ function seal(identity: OrphanModelOutcomeIdentity): SealedOrphanModelOutcome {
   } })
 }
 
+function sameSealedEnvelope(left: SealedOrphanModelOutcome | null, right: SealedOrphanModelOutcome): boolean {
+  return left !== null
+    && left.schemaVersion === right.schemaVersion
+    && left.algorithm === right.algorithm
+    && left.keyId === right.keyId
+    && left.nonce === right.nonce
+    && left.tag === right.tag
+    && left.ciphertext === right.ciphertext
+    && left.plaintextSha256 === right.plaintextSha256
+}
+
 function identityValues(identity: OrphanModelOutcomeIdentity): unknown[] {
   return [identity.userId, identity.sessionId, identity.turnId, identity.rootTaskId, identity.stepId,
     identity.attempt, identity.modelStartedEventId, identity.leaseOwnerId, identity.leaseVersion, identity.leaseStartedAt]
@@ -238,6 +249,8 @@ describePg("private orphan model outcome storage on disposable PostgreSQL", () =
 
     const first = await candidate!.connect()
     const second = await candidate!.connect()
+    const competingA = seal(identityA)
+    expect(competingA.nonce !== sealedA.nonce).toBe(true)
     let firstTransactionOpen = false
     let secondTransactionOpen = false
     let pendingSecond: Promise<"inserted" | "same" | "conflict"> | undefined
@@ -250,7 +263,7 @@ describePg("private orphan model outcome storage on disposable PostgreSQL", () =
       const secondPid = (await second.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0]?.pid
       if (firstPid === undefined || secondPid === undefined) throw new Error("Disposable PostgreSQL did not return backend IDs")
       expect(await store.persistInEffectCloseTransaction({ transaction: first, identity: identityA, sealed: sealedA })).toBe("inserted")
-      pendingSecond = store.persistInEffectCloseTransaction({ transaction: second, identity: identityA, sealed: sealedB })
+      pendingSecond = store.persistInEffectCloseTransaction({ transaction: second, identity: identityA, sealed: competingA })
       await waitForBlocker(secondPid, firstPid)
       await first.query("COMMIT")
       firstTransactionOpen = false
@@ -266,7 +279,7 @@ describePg("private orphan model outcome storage on disposable PostgreSQL", () =
     }
     const storedA = await withCandidate(identityA.userId, client =>
       store.readInRecoveryTransaction({ transaction: client, identity: identityA }))
-    expect(storedA).toEqual(sealedA)
+    expect(sameSealedEnvelope(storedA, sealedA)).toBe(true)
     expect(await withCandidate(identityA.userId, client =>
       store.persistInEffectCloseTransaction({ transaction: client, identity: identityA, sealed: sealedA }))).toBe("same")
 
@@ -276,7 +289,8 @@ describePg("private orphan model outcome storage on disposable PostgreSQL", () =
     }))).toBe("conflict")
 
     await withCandidate(identityA.userId, async client => {
-      expect(await store.readInRecoveryTransaction({ transaction: client, identity: identityA })).toEqual(sealedA)
+      const readA = await store.readInRecoveryTransaction({ transaction: client, identity: identityA })
+      expect(sameSealedEnvelope(readA, sealedA)).toBe(true)
       expect(await store.readInRecoveryTransaction({ transaction: client, identity: identityB })).toBeNull()
     })
     await expectCandidateMutationDenied(identityA.userId,
