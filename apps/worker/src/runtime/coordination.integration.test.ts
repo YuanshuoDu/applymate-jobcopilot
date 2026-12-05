@@ -145,7 +145,7 @@ class HarnessStore implements SubagentStore, CoordinationStore {
 type TurnState = { id: string; sessionId: string; userId: string; rootTaskId: string; status: string; leaseOwnerId: string | null; leaseVersion: number; leaseStartedAt: Date | null; leaseExpiresAt: Date | null; revision: number }
 type WaitState = { id: string; userId: string; sessionId: string; turnId: string; parentTaskId: string; stepId: string; targetTaskIds: string[]; mode: "any" | "all"; status: "waiting" | "ready" | "timed_out"; matchedTaskIds: string[]; suspendedAt: Date | null; consumedAt: Date | null; result: Record<string, unknown> }
 type EventState = { id: string; sessionId: string; turnId: string; sequence: string; type: string; actor: string; correlationId: string; causationId: string | null; idempotencyKey: string; payload: Record<string, unknown> }
-type QueryResponse = { rows: Array<Record<string, unknown>>; rowCount: number }
+type QueryResponse = { rows: Array<Record<string, unknown>>; rowCount: number; command?: string }
 
 class IntegrationPg {
   readonly calls: string[] = []
@@ -179,7 +179,8 @@ class IntegrationPg {
   private async query(sql: string, values: readonly unknown[] = []): Promise<QueryResponse> {
     this.calls.push(sql)
     const trimmed = sql.trim()
-    if (/^(BEGIN|COMMIT|ROLLBACK)$/.test(trimmed) || sql.includes("set_config")) return { rows: [], rowCount: 0 }
+    if (/^(BEGIN|COMMIT|ROLLBACK)$/.test(trimmed)) return { rows: [], rowCount: 0, command: trimmed }
+    if (sql.includes("set_config")) return { rows: [], rowCount: 0 }
     if (trimmed.startsWith('SELECT EXISTS (SELECT 1 FROM "agent_outbox" WHERE "idempotencyKey" IN ($1, $2)) AS "privateCompletion",')) {
       const [receiptKey, recoveryKey, activePrefix, turnId, sessionId, userId] = values
       if (values.length !== 6 || turnId !== this.state.turn.id || sessionId !== this.state.turn.sessionId
