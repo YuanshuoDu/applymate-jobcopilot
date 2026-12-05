@@ -76,7 +76,7 @@ describe("TaskGraph final-summary formatter", () => {
       labels: ["Job 1 — Acme — Engineer", "Job 2 — Beta — Engineer", "Job 3 — job identity unavailable"],
       proofDigests: [`sha256:${"a".repeat(64)}`, `sha256:${"b".repeat(64)}`, `sha256:${"f".repeat(64)}`],
     }))
-    expect(formatted).toContain("Sponsorship review status: supported 1, not supported 1, unavailable 1.")
+    expect(formatted).toContain("Sponsorship review status: supported 1, not supported 1, inconclusive 0, not checked 0, unavailable 1. Listing text only; not employer policy or eligibility.")
     expect(formatted).not.toContain("sha256:")
     expect(formatted).not.toContain("PRIVATE")
   })
