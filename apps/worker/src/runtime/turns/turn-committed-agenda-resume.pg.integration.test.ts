@@ -70,6 +70,15 @@ async function bounded<T>(promise: Promise<T>, label: string): Promise<T> {
 async function rejected(operation: Promise<unknown>): Promise<boolean> {
   try { await operation; return false } catch { return true }
 }
+function resumedFailureCategory(error: unknown): string {
+  if (!error || typeof error !== "object") return "non_error"
+  const value = error as { code?: unknown; message?: unknown }
+  if (value.code === "persistence_conflict") return "engine_persistence_conflict"
+  if (value.message === "pre_agenda_commit_unconfirmed") return "step_commit_unconfirmed"
+  if (value.message === "committed_agenda_model_start_invalid") return "model_start_rejected"
+  if (typeof value.code === "string") return "coded_error"
+  return "other"
+}
 
 /** Execute the real COMMIT, then simulate losing only its acknowledgement. */
 function loseCommitAcknowledgement(pool: Pool): { pool: Pick<Pool, "connect">; discarded: () => boolean } {
@@ -208,7 +217,10 @@ describeWithPostgres("committed Objective Step on disposable PostgreSQL", () => 
         resumedRun = new TurnEngine({ ...options, store: realStore, contextBuilder: builder(), snapshot: restartState.snapshot,
           rootInputId: restartState.rootInputId, resume: restartState.resume, signal: resumedAbort.signal, model: { id: "fixture-resumed", profile, stream } }).run()
         void resumedRun.catch(() => undefined)
-        await bounded(Promise.race([modelEntered.promise, resumedRun.then(() => { throw new Error("fixture_resumed_finished_early") }, () => { throw new Error("fixture_resumed_failed_early") })]), "fixture_model_timeout")
+        const resumedFailure = resumedRun.then(() => { throw new Error("fixture_resumed_finished_early") }, error => {
+          throw new Error(`fixture_resumed_failed_early_${resumedFailureCategory(error)}`)
+        })
+        await bounded(Promise.race([modelEntered.promise, resumedFailure]), "fixture_model_timeout")
         expect(stream).toHaveBeenCalledTimes(1)
         expect(await rejected(loadCanonicalTurnState(pool, lease))).toBe(true)
       }
