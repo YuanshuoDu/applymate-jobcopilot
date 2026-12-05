@@ -1693,6 +1693,7 @@ async function startDiscoveryRuntime(workerOwnerId, resume) {
         id: resume ? "p3-process-restart-discovery-resume-model" : "p3-process-restart-discovery-plan-model", profile: modelProfile(),
         async *stream(request) {
           modelRounds++
+          if (ids.objectiveStart === true) say("P3_OBJECTIVE_ROOT_MODEL_STREAM " + JSON.stringify({ round: modelRounds }))
           checkingArchivedScoutWait = false
           const graph = graphFromRequest(request), nodes = Array.isArray(graph?.nodes) ? graph.nodes.map(record) : []
           if (!resume && modelRounds === 1) {
@@ -2830,12 +2831,21 @@ async function runDiscoveryFirstWorker() {
   const subagentWorker = bootstrap.subagents?.queue?.worker
   if (typeof subagentWorker?.pause !== "function") throw new Error("p3_discovery_first_worker_subagent_pause_unavailable")
   await subagentWorker.pause()
-  const activated = await pool.query(`UPDATE "agent_turns" SET "status" = 'queued', "completedAt" = NULL,
-      "leaseOwnerId" = NULL, "leaseExpiresAt" = NULL, "leaseStartedAt" = NULL, "updatedAt" = CURRENT_TIMESTAMP
-    WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3 AND "status" = 'waiting_for_user'`, [ids.turnId, ids.sessionId, ids.userId])
-  if (activated.rowCount !== 1) throw new Error("p3_discovery_first_worker_fixture_turn_not_parked")
-  const { enqueueTurn } = await import("../turns/turn-queue.ts")
-  await enqueueTurn(pool, bootstrap.turns.queue, { turnId: ids.turnId, sessionId: ids.sessionId, ownerId })
+  if (ids.objectiveStart === true) {
+    const processOwners = [ownerId, "p3-process-restart-discovery-wait-resolver-" + process.pid]
+    const admitted = await pool.query(`SELECT "id" FROM "agent_turns" WHERE "id"=$1 AND "sessionId"=$2 AND "userId"=$3
+      AND "source"='user' AND "executionMode"='canonical_task_graph'
+      AND (("status"='queued' AND "leaseOwnerId" IS NULL) OR ("status"='in_progress' AND "leaseOwnerId"=ANY($4::text[])))`,
+    [ids.turnId, ids.sessionId, ids.userId, processOwners])
+    if (admitted.rows.length !== 1) throw new Error("p3_discovery_objective_start_turn_not_admitted")
+  } else {
+    const activated = await pool.query(`UPDATE "agent_turns" SET "status" = 'queued', "completedAt" = NULL,
+        "leaseOwnerId" = NULL, "leaseExpiresAt" = NULL, "leaseStartedAt" = NULL, "updatedAt" = CURRENT_TIMESTAMP
+      WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3 AND "status" = 'waiting_for_user'`, [ids.turnId, ids.sessionId, ids.userId])
+    if (activated.rowCount !== 1) throw new Error("p3_discovery_first_worker_fixture_turn_not_parked")
+    const { enqueueTurn } = await import("../turns/turn-queue.ts")
+    await enqueueTurn(pool, bootstrap.turns.queue, { turnId: ids.turnId, sessionId: ids.sessionId, ownerId })
+  }
   await waitForDiscoveryParentSuspended(ownerId)
   await waitForStop()
 }
