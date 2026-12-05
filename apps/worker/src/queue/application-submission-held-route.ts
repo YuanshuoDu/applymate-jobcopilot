@@ -2,6 +2,7 @@ import type { Request, Route } from "playwright-core"
 import { matchesApplyTaskSubmitPayload } from "@jobcopilot/shared"
 import { getPool } from "../db/apply-results.js"
 import type { ApplicationSubmissionStartScope } from "../db/application-task-state.js"
+import type { CompletedFillLedgerIdentity } from "../db/application-completed-fill-execution-ledger.js"
 import {
   acknowledgeHeldApplicationSubmission,
   type CooperativeHeldSubmissionTransport,
@@ -22,6 +23,7 @@ type HeldRouteOutcome = "dispatch_acknowledged" | "stopped" | "unavailable" | "u
 type HeldRouteOptions = Readonly<{
   scope: Readonly<ApplicationSubmissionStartScope>
   attemptToken: string
+  ledger?: CompletedFillLedgerIdentity
   formIntent: ReviewedGreenhouseSubmitFormIntent | null
   approvedLetter: string | null
   prepareHeld(request: Request, attemptToken: string, route?: Route): BoundHeldTransport | null | Promise<BoundHeldTransport | null>
@@ -34,7 +36,9 @@ const bindings = new WeakMap<HeldSubmissionRouteProtection, Binding>()
 export function createHeldSubmissionRouteProtection(options: HeldRouteOptions): HeldSubmissionRouteProtection {
   const protection = Object.freeze({ kind: "reviewed-held", [heldProtectionBrand]: true } as const)
   bindings.set(protection, {
-    options: Object.freeze({ ...options, scope: Object.freeze({ ...options.scope }), formIntent: snapshotFormIntent(options.formIntent) }),
+    options: Object.freeze({ ...options, scope: Object.freeze({ ...options.scope }),
+      ...(options.ledger ? { ledger: Object.freeze({ ...options.ledger, scope: Object.freeze({ ...options.ledger.scope }) }) } : {}),
+      formIntent: snapshotFormIntent(options.formIntent) }),
     claimed: false,
     outcome: null,
   })
@@ -98,7 +102,7 @@ export async function runHeldSubmissionRoute(
       && !state.submissionFenceUnavailable && matchesCurrentScope(context, scope)
   }
 
-  async function dispatch({ scope, attemptToken, formIntent, approvedLetter, prepareHeld, afterArmed }: HeldRouteOptions): Promise<HeldRouteOutcome> {
+  async function dispatch({ scope, attemptToken, ledger, formIntent, approvedLetter, prepareHeld, afterArmed }: HeldRouteOptions): Promise<HeldRouteOutcome> {
     if (!isCurrent(scope) || typeof attemptToken !== "string" || !attemptToken.length || attemptToken.length > 64
       || typeof prepareHeld !== "function" || request.redirectedFrom() !== null) return "unavailable"
     let verified = false
@@ -115,7 +119,7 @@ export async function runHeldSubmissionRoute(
     if (!transport || !isCurrent(scope)) return "unavailable"
 
     if (!await renewCompletedFillJobLease(context.job, scope) || !isCurrent(scope)) return "unavailable"
-    const gate = createApplicationSubmissionStartGate(context.completedFillPool ?? getPool(), scope)
+    const gate = createApplicationSubmissionStartGate(context.completedFillPool ?? getPool(), scope, ledger)
     state.submissionExecutionStartAttempted = true
     const arm = await gate.arm()
     if (arm === "stopped") return "stopped"

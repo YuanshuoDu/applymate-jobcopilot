@@ -11,6 +11,8 @@ import { hasNormallyCompletedApplicationSubmissionTurnWithClient, hasNormallyCom
 import { readCompletedFillSubmitReservationScope, readReviewedApplicationSubmitMaterial, readReviewedApplicationSubmitSelection, type CompletedFillSubmitReservationBinding } from "./reviewed-application-submit-material.js"
 import { acquireSourceMaterialFence } from "./source-material-fence.js"
 import { UNCONFIRMED_SUBMISSION_MESSAGE, updateJobForSubmissionWithClient } from "./submission-guard.js"
+import { markCompletedFillExecutionUnknownWithClient, matchesCompletedFillLedgerScope,
+  readCompletedFillExecutionForRecoveryWithClient, type CompletedFillLedgerIdentity } from "./application-completed-fill-execution-ledger.js"
 
 export type CompletedFillSubmitOutcome = "submitted" | "uncertain" | "unavailable" | "commit_unknown"
 type Input = Readonly<{ kind: "browser" | "preparation"; result: unknown }> | Readonly<{ kind: "replay" }>
@@ -26,6 +28,7 @@ const INVALID_IDENTITY = IDENTITY_KEYS.map(key => `(jsonb_typeof("data"->'${key}
 /** Close only the original, privately confirmed completed-Fill attempt. */
 export async function settleCompletedFillSubmission(
   pool: Pool, scope: Readonly<ApplicationSubmissionStartScope>, binding: CompletedFillSubmitReservationBinding, input: Input,
+  ledger?: CompletedFillLedgerIdentity,
 ): Promise<CompletedFillSubmitOutcome> {
   const requested = scope
   let bound: Readonly<ApplicationSubmissionStartScope> | null
@@ -35,6 +38,7 @@ export async function settleCompletedFillSubmission(
       || bound.workerTaskId !== scope.workerTaskId || bound.executionId !== scope.executionId) return "unavailable"
   } catch { return "unavailable" }
   scope = bound
+  if (ledger && !matchesCompletedFillLedgerScope(ledger, scope, ledger.sourceTurnId, ledger.artifactHash)) return "unavailable"
   const current = () => {
     try { return readCompletedFillSubmitReservationScope(binding, requested) === bound && requested.turnId === bound!.turnId
       && requested.workerTaskId === bound!.workerTaskId && requested.executionId === bound!.executionId } catch { return false }
@@ -63,7 +67,7 @@ export async function settleCompletedFillSubmission(
     await client.query("SELECT set_config($1, $2, true)", ["app.user_id", scope.userId]); requireCurrent()
     await acquireSourceMaterialFence(client, [scope.userId]); requireCurrent()
     const tx = client
-    const fenced = await withExactAttemptFence(tx, scope, () => settleLocked(pool, tx, scope, desired, prior, requireCurrent))
+    const fenced = await withExactAttemptFence(tx, scope, () => settleLocked(pool, tx, scope, desired, prior, requireCurrent, ledger))
     requireCurrent()
     if (fenced.kind !== "current" || !fenced.value) {
       const rolledBack = await tx.query("ROLLBACK").catch(() => undefined); open = false
@@ -87,7 +91,8 @@ export async function settleCompletedFillSubmission(
   return current() ? result?.outcome ?? "unavailable" : "unavailable"
 }
 
-async function settleLocked(pool: Pool, client: PoolClient, scope: Readonly<ApplicationSubmissionStartScope>, desired: Result | "replay", prior: Readonly<{ outcome: Result; marker: boolean }> | undefined, check: () => void): Promise<Readonly<{ outcome: Result; marker: boolean }> | null> {
+async function settleLocked(pool: Pool, client: PoolClient, scope: Readonly<ApplicationSubmissionStartScope>, desired: Result | "replay", prior: Readonly<{ outcome: Result; marker: boolean }> | undefined, check: () => void,
+  ledger?: CompletedFillLedgerIdentity): Promise<Readonly<{ outcome: Result; marker: boolean }> | null> {
   const tasks = await client.query<Task>(`SELECT app."status", app."checkpoint", app."workerTaskId", app."error", app."completedAt",
     job."status" AS "jobStatus", job."workflowState", job."appliedAt" AS "jobAppliedAt" FROM "application_tasks" app
     JOIN "Job" job ON job."id"=app."jobId" AND job."userId"=app."userId"
@@ -137,7 +142,8 @@ async function settleLocked(pool: Pool, client: PoolClient, scope: Readonly<Appl
     || (desired !== "replay" && expires <= Date.now()) || (attempt && attempt.artifactHash !== approval.scope.resourceHash)) return null
   const material = await readReviewedApplicationSubmitMaterial({ client, identity: scope, sourceTurnId: selection.sourceTurnId,
     currentSource: true, approval: { ...approval.scope, payload: approval.payload } }); check()
-  if (!material?.reviewedCoverLetter || material.artifactHash !== approval.scope.resourceHash) return null
+  if (!material?.reviewedCoverLetter || material.artifactHash !== approval.scope.resourceHash
+    || (ledger && (ledger.sourceTurnId !== selection.sourceTurnId || ledger.artifactHash !== material.artifactHash))) return null
   if (!await protocolIsSafe(client, scope, outcome, marker)) return null
   check()
   const eventData = { executionId: scope.executionId, workerTaskId: scope.workerTaskId, applicationTaskId: scope.applicationTaskId,
@@ -167,6 +173,9 @@ async function settleLocked(pool: Pool, client: PoolClient, scope: Readonly<Appl
     ? settled.rows.length !== 1 || settled.rows[0]?.actor !== "worker" || settled.rows[0]?.body !== "Submit execution settled" || settled.rows[0]?.exact !== true
     : settled.rows.length !== 0)) return null
   if (desired === "replay") return { outcome, marker }
+  if (ledger && outcome === "submitted" && !await hasExactGrantedExecution(client, ledger, attempt?.id ?? "")) return null
+  if (ledger && outcome === "uncertain" && !await markCompletedFillExecutionUnknownWithClient(client, ledger)) return null
+  check()
   if (outcome === "submitted") {
     if (!await updateJobForSubmissionWithClient(client, scope, { status: "applied", workflowState: "submitted", applied: true, expectedWorkflowStates: ["submitting"] })) throw new Error("completed_fill_job_changed")
     check()
@@ -177,6 +186,15 @@ async function settleLocked(pool: Pool, client: PoolClient, scope: Readonly<Appl
   if (marker && !await recordSubmissionExecutionSettledWithClient(client, scope)) throw new Error("completed_fill_settlement_changed")
   check()
   return { outcome, marker }
+}
+
+/** Observes the same committed grant and attempt while the exact Task is still filling. */
+async function hasExactGrantedExecution(client: PoolClient, ledger: CompletedFillLedgerIdentity, attemptId: string): Promise<boolean> {
+  const { executionId: _executionId, ...scope } = ledger.scope
+  const read = await readCompletedFillExecutionForRecoveryWithClient(client, { ledgerId: ledger.ledgerId, generation: ledger.generation,
+    sourceTurnId: ledger.sourceTurnId, artifactHash: ledger.artifactHash, dispatchKey: ledger.dispatchKey, scope })
+  return read?.state === "granted" && read.attemptId === attemptId && read.identity.scope.executionId === ledger.scope.executionId
+    && read.identity.queueLeaseHash === ledger.queueLeaseHash
 }
 
 /** Reject ambiguous Stop records and any Stop, including duplicates or foreign identities. */

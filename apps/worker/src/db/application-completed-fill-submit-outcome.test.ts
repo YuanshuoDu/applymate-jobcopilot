@@ -4,11 +4,13 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 import { createCompletedFillSubmitReservationBinding } from "./reviewed-application-submit-material.js"
 import { settleCompletedFillSubmission } from "./application-completed-fill-submit-outcome.js"
 
-const mocks = vi.hoisted(() => ({ fence: vi.fn(), source: vi.fn(), completed: vi.fn(), replayCompleted: vi.fn(), marker: vi.fn(), stages: vi.fn(), selection: vi.fn(), material: vi.fn(), approval: vi.fn(), consume: vi.fn(), consumePreparation: vi.fn(), taskWrite: vi.fn(), jobWrite: vi.fn(), settled: vi.fn(), evidence: vi.fn() }))
+const mocks = vi.hoisted(() => ({ fence: vi.fn(), source: vi.fn(), completed: vi.fn(), replayCompleted: vi.fn(), marker: vi.fn(), stages: vi.fn(), selection: vi.fn(), material: vi.fn(), approval: vi.fn(), consume: vi.fn(), consumePreparation: vi.fn(), taskWrite: vi.fn(), jobWrite: vi.fn(), settled: vi.fn(), evidence: vi.fn(), readLedger: vi.fn(), unknownLedger: vi.fn() }))
 vi.mock("../queue/application-submit-fence.js", async original => ({ ...await original<typeof import("../queue/application-submit-fence.js")>(), withExactAttemptFence: mocks.fence, recordSubmissionExecutionSettledWithClient: mocks.settled }))
 vi.mock("../queue/application-submission-evidence.js", () => ({ recordApplicationSubmissionEvidence: mocks.evidence }))
 vi.mock("../queue/application-completed-fill-browser.js", () => ({ consumeCompletedFillBrowserResult: mocks.consume }))
 vi.mock("../queue/application-completed-fill-runner.js", () => ({ consumeCompletedFillPreparationFailure: mocks.consumePreparation }))
+vi.mock("./application-completed-fill-execution-ledger.js", async original => ({ ...await original<typeof import("./application-completed-fill-execution-ledger.js")>(),
+  readCompletedFillExecutionForRecoveryWithClient: mocks.readLedger, markCompletedFillExecutionUnknownWithClient: mocks.unknownLedger }))
 vi.mock("./source-material-fence.js", () => ({ acquireSourceMaterialFence: mocks.source }))
 vi.mock("./reviewed-application-submit-turn-state.js", () => ({ hasNormallyCompletedApplicationSubmissionTurnWithClient: mocks.completed, hasNormallyCompletedApplicationSubmissionTurnForReplayWithClient: mocks.replayCompleted, hasExpectedApplicationSubmissionStartMarkerWithClient: mocks.marker }))
 vi.mock("./application-submission-stop-state.js", () => ({ hasExactApplicationSubmissionDispatchGrantWithClient: mocks.stages }))
@@ -20,6 +22,8 @@ vi.mock("./submission-guard.js", async original => ({ ...await original<typeof i
 const scope = { userId: "owner", sessionId: "session", turnId: "fill", fillTurnId: "fill", applicationTaskId: "application",
   jobId: "job", approvalId: "approval", constraintHash: "a".repeat(64), workerTaskId: "worker", executionId: "execution" }
 const resourceHash = "b".repeat(64), materialHash = "c".repeat(64), answersHash = "d".repeat(64)
+const ledger = Object.freeze({ scope: Object.freeze({ ...scope }), ledgerId: "ledger", sourceTurnId: "source", artifactHash: resourceHash,
+  generation: 1, dispatchKey: "dispatch", queueLeaseHash: "e".repeat(64) })
 const approval = { id: scope.approvalId, type: "submit_application", status: "consumed", scopeHash: scope.constraintHash,
   decidedAt: "2026-01-01T00:00:00.000Z", consumedAt: "2026-01-01T00:00:01.000Z",
   scope: { userId: scope.userId, sessionId: scope.sessionId, turnId: scope.fillTurnId, jobId: scope.jobId,
@@ -80,6 +84,8 @@ beforeEach(() => {
   mocks.stages.mockResolvedValue(true); mocks.selection.mockResolvedValue({ kind: "selected", sourceTurnId: "source" })
   mocks.approval.mockResolvedValue(approval); mocks.material.mockResolvedValue({ artifactHash: resourceHash, reviewedCoverLetter: "approved" })
   mocks.taskWrite.mockResolvedValue(true); mocks.jobWrite.mockResolvedValue(true); mocks.settled.mockResolvedValue(true)
+  mocks.readLedger.mockResolvedValue({ state: "granted", identity: ledger, attemptId: "attempt", claimedAtMs: 1, deadlineAtMs: 3_600_001 })
+  mocks.unknownLedger.mockResolvedValue(true)
 })
 
 function verified(f: ReturnType<typeof fixture>) {
@@ -101,6 +107,45 @@ describe("completed Fill submission settlement", () => {
     expect(mocks.completed).toHaveBeenCalledWith(f.client, scope); expect(mocks.replayCompleted).not.toHaveBeenCalled()
     expect(mocks.taskWrite).toHaveBeenCalledOnce(); expect(mocks.jobWrite).toHaveBeenCalledOnce(); expect(mocks.settled).toHaveBeenCalledOnce()
     expect(f.query.mock.calls.at(-1)?.[0]).toBe("COMMIT")
+  })
+  it("requires the exact committed private grant and attempt before submitting", async () => {
+    const f = fixture(); const input = verified(f)
+    await expect(settleCompletedFillSubmission(f.pool, scope, f.binding, input, ledger)).resolves.toBe("submitted")
+    expect(mocks.readLedger).toHaveBeenCalledWith(f.client, expect.objectContaining({ ledgerId: ledger.ledgerId, scope: expect.not.objectContaining({ executionId: scope.executionId }) }))
+    expect(mocks.readLedger.mock.invocationCallOrder[0]).toBeLessThan(mocks.jobWrite.mock.invocationCallOrder[0]!)
+    expect(mocks.unknownLedger).not.toHaveBeenCalled()
+  })
+  it.each([
+    { state: "unknown", attemptId: "attempt" }, { state: "granted", attemptId: "other-attempt" },
+    { state: "granted", attemptId: "attempt", wrongExecution: true }, { state: "granted", attemptId: "attempt", wrongLease: true },
+  ] as const)("refuses private success without an exact granted attempt", async fault => {
+    const f = fixture(); const input = verified(f)
+    mocks.readLedger.mockResolvedValue({ state: fault.state, identity: { ...ledger,
+      ...(fault.wrongExecution ? { scope: { ...scope, executionId: "other" } } : {}), ...(fault.wrongLease ? { queueLeaseHash: "f".repeat(64) } : {}) },
+      attemptId: fault.attemptId, claimedAtMs: 1, deadlineAtMs: 3_600_001 })
+    await expect(settleCompletedFillSubmission(f.pool, scope, f.binding, input, ledger)).resolves.toBe("unavailable")
+    expect(f.query).toHaveBeenCalledWith("ROLLBACK"); expect(f.query).not.toHaveBeenCalledWith("COMMIT")
+    expect(mocks.jobWrite).not.toHaveBeenCalled(); expect(mocks.taskWrite).not.toHaveBeenCalled(); expect(mocks.settled).not.toHaveBeenCalled()
+  })
+  it("records private uncertainty in the same transaction before changing Task state", async () => {
+    const f = fixture(); f.data.attempts[0]!.state = "failed"; f.data.attempts[0]!.responseRef = null
+    f.data.attempts[0]!.errorCode = "provider_unavailable"
+    const result = Object.freeze({ state: "uncertain", dispatchAcknowledged: false, receiptVerified: false })
+    mocks.consume.mockImplementation((value, binding) => value === result && binding === f.binding ? result : null)
+    await expect(settleCompletedFillSubmission(f.pool, scope, f.binding, { kind: "browser", result }, ledger)).resolves.toBe("uncertain")
+    expect(mocks.unknownLedger).toHaveBeenCalledWith(f.client, ledger)
+    expect(mocks.unknownLedger.mock.invocationCallOrder[0]).toBeLessThan(mocks.taskWrite.mock.invocationCallOrder[0]!)
+    expect(f.query.mock.calls.at(-1)?.[0]).toBe("COMMIT")
+  })
+  it("rolls back private Task settlement when the exact ledger refuses unknown", async () => {
+    const f = fixture(); f.data.attempts[0]!.state = "failed"; f.data.attempts[0]!.responseRef = null
+    f.data.attempts[0]!.errorCode = "provider_unavailable"
+    const result = Object.freeze({ state: "uncertain", dispatchAcknowledged: false, receiptVerified: false })
+    mocks.consume.mockImplementation((value, binding) => value === result && binding === f.binding ? result : null)
+    mocks.unknownLedger.mockResolvedValue(false)
+    await expect(settleCompletedFillSubmission(f.pool, scope, f.binding, { kind: "browser", result }, ledger)).resolves.toBe("unavailable")
+    expect(f.query).toHaveBeenCalledWith("ROLLBACK"); expect(f.query).not.toHaveBeenCalledWith("COMMIT")
+    expect(mocks.taskWrite).not.toHaveBeenCalled(); expect(mocks.jobWrite).not.toHaveBeenCalled()
   })
   it("does not report submitted if the original scope drifts during optional evidence projection", async () => {
     const requested = { ...scope }; const f = fixture(requested); const input = verified(f)

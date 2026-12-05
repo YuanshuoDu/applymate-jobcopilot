@@ -8,7 +8,7 @@ import { createFixtureOwnedCompletedFillExecution } from "./application-complete
 
 const mocks = vi.hoisted(() => ({
   admission: vi.fn(), prepare: vi.fn(), browser: vi.fn(), consumeBrowser: vi.fn(),
-  settleStop: vi.fn(), settleSubmit: vi.fn(),
+  settleStop: vi.fn(), settleSubmit: vi.fn(), readLedger: vi.fn(),
   browserProofs: new WeakMap<object, { state: string; scope: unknown; binding: unknown }>(),
   preparationProofs: new WeakMap<object, { scope: unknown; binding: unknown }>(),
   pool: {},
@@ -20,6 +20,7 @@ vi.mock("../db/application-completed-fill-submit-outcome.js", () => ({ settleCom
 vi.mock("./application-completed-fill-admission.js", () => ({ createCompletedFillAdmission: mocks.admission }))
 vi.mock("./application-completed-fill-runner.js", () => ({ prepareCompletedFillRun: mocks.prepare }))
 vi.mock("./application-completed-fill-browser.js", () => ({ consumeCompletedFillBrowserResult: mocks.consumeBrowser }))
+vi.mock("./application-completed-fill-claim.js", () => ({ readCommittedCompletedFillLedgerIdentity: mocks.readLedger }))
 vi.mock("./apply-browser-session.js", () => ({ runCompletedFillBrowserSession: mocks.browser }))
 
 const scope = Object.freeze({ userId: "user", sessionId: "session", turnId: "turn", fillTurnId: "turn",
@@ -27,6 +28,8 @@ const scope = Object.freeze({ userId: "user", sessionId: "session", turnId: "tur
   workerTaskId: "worker-task", executionId: "execution" }) as ApplicationSubmissionStartScope
 const binding = Object.freeze({}) as CompletedFillSubmitReservationBinding
 const handoff = Object.freeze({}) as CompletedFillClaimHandoff
+const ledger = Object.freeze({ scope, ledgerId: "ledger", sourceTurnId: "source", artifactHash: "b".repeat(64),
+  generation: 1, dispatchKey: "dispatch", queueLeaseHash: "c".repeat(64) })
 const target = Object.freeze({ workerTaskId: "worker-task", submitPayload: Object.freeze({ applyUrl: "https://boards.greenhouse.io/acme/jobs/1" }) }) as unknown as SubmitOutboxIntent
 const context = Object.freeze({}) as never
 const transport = vi.fn(async () => null)
@@ -61,6 +64,7 @@ function configureMocks(): void {
     return Object.freeze({ state: proof.state })
   })
   mocks.settleStop.mockResolvedValue("stopped")
+  mocks.readLedger.mockReturnValue(ledger)
   mocks.settleSubmit.mockImplementation(async (_pool: unknown, current: unknown, owner: unknown, input: unknown) => {
     if (!input || typeof input !== "object") return "unavailable"
     const value = input as { kind?: unknown; result?: unknown }
@@ -138,7 +142,7 @@ describe("fixture-owned completed Fill execution", () => {
     mocks.preparationProofs.set(preparation, { scope, binding })
     nextPreparation = preparation as unknown as CompletedFillPreparation
     await expect(runReady()).resolves.toBeUndefined()
-    expect(mocks.settleSubmit).toHaveBeenCalledWith(mocks.pool, scope, binding, { kind: "preparation", result: preparation })
+    expect(mocks.settleSubmit).toHaveBeenCalledWith(mocks.pool, scope, binding, { kind: "preparation", result: preparation }, ledger)
     expect(failedDispose).toHaveBeenCalledOnce()
     expect(mocks.browser).not.toHaveBeenCalled()
   })
@@ -161,7 +165,7 @@ describe("fixture-owned completed Fill execution", () => {
     nextBrowserResult = Object.freeze({ state: "acknowledged_and_received" })
     await expect(runReady()).rejects.toThrow("completed_fill_execution_unavailable")
     expect(dispose).toHaveBeenCalledOnce()
-    expect(mocks.settleSubmit).toHaveBeenCalledWith(mocks.pool, scope, binding, { kind: "browser", result: nextBrowserResult })
+    expect(mocks.settleSubmit).toHaveBeenCalledWith(mocks.pool, scope, binding, { kind: "browser", result: nextBrowserResult }, ledger)
     expect(mocks.settleStop).not.toHaveBeenCalled()
   })
 
@@ -170,7 +174,7 @@ describe("fixture-owned completed Fill execution", () => {
     nextBrowserResult = issueBrowserResult("acknowledged_and_received")
     await expect(runReady()).resolves.toBeUndefined()
     expect(dispose).toHaveBeenCalledOnce()
-    expect(mocks.settleSubmit).toHaveBeenCalledWith(mocks.pool, scope, binding, { kind: "browser", result: nextBrowserResult })
+    expect(mocks.settleSubmit).toHaveBeenCalledWith(mocks.pool, scope, binding, { kind: "browser", result: nextBrowserResult }, ledger)
     expect(dispose.mock.invocationCallOrder[0]).toBeLessThan(mocks.settleSubmit.mock.invocationCallOrder[0]!)
     expect(mocks.settleStop).not.toHaveBeenCalled()
   })
@@ -190,7 +194,7 @@ describe("fixture-owned completed Fill execution", () => {
     await expect(runReady()).resolves.toBeUndefined()
     expect(mocks.consumeBrowser).toHaveBeenCalledWith(nextBrowserResult, binding, scope)
     expect(mocks.consumeBrowser.mock.invocationCallOrder[0]).toBeLessThan(mocks.settleStop.mock.invocationCallOrder[0]!)
-    expect(mocks.settleStop).toHaveBeenCalledWith(mocks.pool, scope, binding)
+    expect(mocks.settleStop).toHaveBeenCalledWith(mocks.pool, scope, binding, ledger)
     expect(mocks.settleSubmit).not.toHaveBeenCalled()
   })
 
@@ -199,7 +203,7 @@ describe("fixture-owned completed Fill execution", () => {
     nextBrowserResult = issueBrowserResult("stopped")
     nextPreparation = readyPreparation(async () => false)
     await expect(runReady()).rejects.toThrow("completed_fill_execution_unavailable")
-    expect(mocks.settleStop).toHaveBeenCalledWith(mocks.pool, scope, binding)
+    expect(mocks.settleStop).toHaveBeenCalledWith(mocks.pool, scope, binding, ledger)
     expect(dispose).toHaveBeenCalledOnce()
   })
 
@@ -240,7 +244,7 @@ describe("fixture-owned completed Fill execution", () => {
     await pending
     expect(executionError).toBeInstanceOf(Error)
     expect((executionError as Error).message).toBe("completed_fill_execution_unavailable")
-    expect(mocks.settleSubmit).toHaveBeenCalledWith(mocks.pool, scope, binding, { kind: "browser", result: uncertain })
+    expect(mocks.settleSubmit).toHaveBeenCalledWith(mocks.pool, scope, binding, { kind: "browser", result: uncertain }, ledger)
     expect(dispose).toHaveBeenCalledOnce()
   })
 

@@ -4,14 +4,17 @@ import type { Pool, PoolClient } from "pg"
 import type { ApplicationSubmissionStartScope } from "../db/application-task-state.js"
 import { completedFillDispatchTopic, COMPLETED_FILL_DISPATCH_TOPIC, LEGACY_SUBMIT_DISPATCH_TOPIC,
   lockCompletedFillPrivateSource, matchesCompletedFillPrivateSubmitPayload, type CompletedFillDispatchTarget } from "../db/completed-fill-dispatch-intent.js"
-import { createCompletedFillSubmitReservationBinding, readReviewedApplicationSubmitSelection, type CompletedFillSubmitReservationBinding } from "../db/reviewed-application-submit-material.js"
-import { claimCompletedFillExecutionWithClient, readCompletedFillDispatchStateWithClient } from "../db/application-completed-fill-execution-ledger.js"
+import { createCompletedFillSubmitReservationBinding, readCompletedFillSubmitReservationScope, readReviewedApplicationSubmitSelection,
+  type CompletedFillSubmitReservationBinding } from "../db/reviewed-application-submit-material.js"
+import { claimCompletedFillExecutionWithClient, matchesCompletedFillLedgerScope, readCompletedFillDispatchStateWithClient,
+  type CompletedFillLedgerIdentity } from "../db/application-completed-fill-execution-ledger.js"
 import { inspectApprovedReviewedSubmissionStart, inspectQueuedReviewedSubmissionReadiness } from "../db/reviewed-application-submit-pre-arm.js"
 import { claimUnattendedSubmissionWithClient, withExactSubmissionClientWrite } from "../db/submission-guard.js"
 import type { SubmitOutboxIntent } from "./application-submit-outbox-terminal-recovery.js"
 import { completedFillQueueClaimIdentities } from "./application-completed-fill-outbox.js"
 
 const committedTargets = new WeakMap<CompletedFillSubmitReservationBinding, SubmitOutboxIntent>()
+const committedLedgers = new WeakMap<CompletedFillSubmitReservationBinding, CompletedFillLedgerIdentity>()
 const confirmedFailures = new WeakMap<Error, Readonly<{ scope: Readonly<ApplicationSubmissionStartScope>; binding: CompletedFillSubmitReservationBinding }>>()
 
 /** A confirmed claim that lost currentness grants no browser target, but may be settled by its exact owner. */
@@ -27,6 +30,18 @@ export function consumeCommittedCompletedFillTarget(binding: CompletedFillSubmit
   const target = committedTargets.get(binding)
   committedTargets.delete(binding)
   return target ?? null
+}
+
+/** Returns only the ledger committed with this exact private reservation binding. */
+export function readCommittedCompletedFillLedgerIdentity(
+  binding: CompletedFillSubmitReservationBinding, scope: Readonly<ApplicationSubmissionStartScope>,
+): CompletedFillLedgerIdentity | null {
+  try {
+    const identity = committedLedgers.get(binding)
+    const bound = readCompletedFillSubmitReservationScope(binding, scope)
+    return identity && bound && matchesCompletedFillLedgerScope(identity, bound, identity.sourceTurnId, identity.artifactHash)
+      ? identity : null
+  } catch { return null }
 }
 
 /** Caller uses this read only after acquiring the queued readiness locks. */
@@ -71,6 +86,7 @@ export async function claimCompletedFillSubmission(
   const client = await pool.connect()
   let open = false, beginSent = false, commitSent = false, discard = false
   let committedBinding: CompletedFillSubmitReservationBinding | undefined
+  let committedLedger: CompletedFillLedgerIdentity | undefined
   const requireCurrent = async () => { if (!await isCurrent()) throw new Error("completed_fill_claim_unavailable") }
   try {
     beginSent = true
@@ -111,12 +127,14 @@ export async function claimCompletedFillSubmission(
       const state = await readCompletedFillDispatchStateWithClient(client, identities.dispatch)
       if (!state || state.executionState !== "queued" || state.dispatchState !== "published" || !state.sourcePublished
         || !await claimCompletedFillExecutionWithClient(client, identities.ledger)) throw new Error("completed_fill_claim_unavailable")
+      committedLedger = identities.ledger
       await requireCurrent()
     }
     commitSent = true
     if ((await client.query("COMMIT")).command !== "COMMIT") throw new Error("completed_fill_claim_unavailable")
     open = false
     committedBinding = binding
+    if (committedLedger) committedLedgers.set(binding, committedLedger)
     let current = false
     try { current = await isCurrent() } catch { /* The committed claim is no longer usable. */ }
     if (!current) {

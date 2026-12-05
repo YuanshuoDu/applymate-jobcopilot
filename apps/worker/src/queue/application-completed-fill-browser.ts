@@ -3,6 +3,8 @@ import { matchesApplyTaskSubmitPayload } from "@jobcopilot/shared"
 import type { Page, Request, Route } from "playwright-core"
 import { getPool } from "../db/apply-results.js"
 import type { ApplicationSubmissionStartScope } from "../db/application-task-state.js"
+import { COMPLETED_FILL_DISPATCH_TOPIC, completedFillDispatchTopic } from "../db/completed-fill-dispatch-intent.js"
+import type { CompletedFillLedgerIdentity } from "../db/application-completed-fill-execution-ledger.js"
 import { readCompletedFillSubmitReservationScope, type CompletedFillSubmitReservationBinding } from "../db/reviewed-application-submit-material.js"
 import type { SubmissionRequestIntent } from "../flows/submission-intent.js"
 import type { HarnessResult } from "../harness/agent-harness.js"
@@ -10,7 +12,7 @@ import { linkAbortSignals } from "../runtime/interrupt/bridge.js"
 import { createPgApplicationSubmitTool, type ApplicationSubmitOutput, type ApplicationSubmitToolDependencies } from "../runtime/tools/application-submit-tool.js"
 import { APPLY_TIMEOUT_MS } from "./apply-job-finalization.js"
 import type { ApplyJobRunContext } from "./apply-job-runner.js"
-import { consumeCommittedCompletedFillTarget } from "./application-completed-fill-claim.js"
+import { consumeCommittedCompletedFillTarget, readCommittedCompletedFillLedgerIdentity } from "./application-completed-fill-claim.js"
 import { matchesSubmitJobPayload, type SubmitOutboxIntent } from "./application-submit-outbox-terminal-recovery.js"
 import { createHeldSubmissionRouteProtection, readHeldSubmissionRouteOutcome, type HeldSubmissionRouteProtection } from "./application-submission-held-route.js"
 import type { ReviewedGreenhouseSubmitFormIntent } from "./reviewed-greenhouse-submit-request.js"
@@ -36,6 +38,7 @@ type ArmRoute = (intent: SubmissionRequestIntent, protection: HeldSubmissionRout
 const engaged = new WeakSet<CompletedFillSubmitReservationBinding>()
 const validated = new WeakSet<CompletedFillBrowserOptions>()
 const targets = new WeakMap<CompletedFillBrowserOptions, SubmitOutboxIntent>()
+const executionLedgers = new WeakMap<CompletedFillBrowserOptions, CompletedFillLedgerIdentity>()
 const results = new WeakMap<CompletedFillBrowserResult, Readonly<{ binding: CompletedFillSubmitReservationBinding; scope: Readonly<ApplicationSubmissionStartScope> }>>()
 
 /** A completed strategy result belongs to one committed admission and can be consumed only once. */
@@ -73,9 +76,12 @@ export function validateCompletedFillBrowserOptions(context: ApplyJobRunContext,
     engaged.add(completedFillBinding)
     const target = consumeCommittedCompletedFillTarget(completedFillBinding)
     if (!target) return null
+    const ledger = readCommittedCompletedFillLedgerIdentity(completedFillBinding, bound)
+    if (completedFillDispatchTopic(target) === COMPLETED_FILL_DISPATCH_TOPIC && !ledger) return null
     const result = Object.freeze({ ...options, scope: bound })
     targets.set(result, target)
-    if (!isCurrentCompletedFillBrowser(context, result)) { targets.delete(result); return null }
+    if (ledger) executionLedgers.set(result, ledger)
+    if (!isCurrentCompletedFillBrowser(context, result)) { targets.delete(result); executionLedgers.delete(result); return null }
     validated.add(result)
     return result
   } catch { return null }
@@ -112,6 +118,7 @@ export async function runCompletedFillBrowserStrategy(
   let sealed = false, protection: HeldSubmissionRouteProtection | undefined, routeInstall: Promise<boolean> | undefined
   let adapter: HeldAdapter | undefined, token = "", close: (() => Promise<"closed" | "uncertain">) | undefined
   let dispatchAcknowledged = false, receiptVerified = false, transportClosed = false, retired = false
+  const ledger = executionLedgers.get(options)
   const current = () => isCurrentCompletedFillBrowser(context, options)
   const live = () => !sealed && current()
   const arm: FormGuard = (form, letter) => {
@@ -121,7 +128,7 @@ export async function runCompletedFillBrowserStrategy(
       const prepared = await options.prepareTransport(page, form.destination, token)
       if (!live() || !prepared || typeof prepared.prepareHeld !== "function" || typeof prepared.observeReceipt !== "function") return false
       adapter = prepared
-      protection = createHeldSubmissionRouteProtection({ scope: options.scope, attemptToken: token, formIntent: form,
+      protection = createHeldSubmissionRouteProtection({ scope: options.scope, attemptToken: token, formIntent: form, ...(ledger ? { ledger } : {}),
         approvedLetter: letter, async afterArmed(signal) {
           if (!current()) throw new Error("completed_fill_binding_unavailable")
           await options.afterArmed?.(signal)

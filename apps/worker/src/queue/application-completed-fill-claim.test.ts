@@ -6,17 +6,20 @@ import { COMPLETED_FILL_DISPATCH_TOPIC, type CompletedFillDispatchTarget } from 
 import type { SubmitOutboxIntent } from "./application-submit-outbox-terminal-recovery.js"
 
 const mocks = vi.hoisted(() => ({ queued: vi.fn(), post: vi.fn(), claim: vi.fn(), fence: vi.fn(), bind: vi.fn(), ledger: vi.fn(),
-  dispatchState: vi.fn(), selection: vi.fn() }))
+  dispatchState: vi.fn(), selection: vi.fn(), matchesLedgerScope: vi.fn(), readBinding: vi.fn() }))
 vi.mock("../db/reviewed-application-submit-pre-arm.js", () => ({
   inspectQueuedReviewedSubmissionReadiness: mocks.queued, inspectApprovedReviewedSubmissionStart: mocks.post,
 }))
-vi.mock("../db/reviewed-application-submit-material.js", () => ({ createCompletedFillSubmitReservationBinding: mocks.bind, readReviewedApplicationSubmitSelection: mocks.selection }))
+vi.mock("../db/reviewed-application-submit-material.js", () => ({ createCompletedFillSubmitReservationBinding: mocks.bind,
+  readCompletedFillSubmitReservationScope: mocks.readBinding, readReviewedApplicationSubmitSelection: mocks.selection }))
 vi.mock("../db/application-completed-fill-execution-ledger.js", () => ({ claimCompletedFillExecutionWithClient: mocks.ledger,
-  readCompletedFillDispatchStateWithClient: mocks.dispatchState }))
+  readCompletedFillDispatchStateWithClient: mocks.dispatchState, matchesCompletedFillLedgerScope: mocks.matchesLedgerScope }))
 vi.mock("../db/submission-guard.js", () => ({
   claimUnattendedSubmissionWithClient: mocks.claim, withExactSubmissionClientWrite: mocks.fence,
 }))
-import { claimCompletedFillSubmission, consumeCommittedCompletedFillTarget, consumeConfirmedCompletedFillClaimFailure } from "./application-completed-fill-claim.js"
+import { claimCompletedFillSubmission, consumeCommittedCompletedFillTarget, consumeConfirmedCompletedFillClaimFailure,
+  readCommittedCompletedFillLedgerIdentity } from "./application-completed-fill-claim.js"
+import { completedFillQueueClaimIdentities } from "./application-completed-fill-outbox.js"
 
 const scope: ApplicationSubmissionStartScope = {
   userId: "owner", sessionId: "session", turnId: "fill", fillTurnId: "fill", applicationTaskId: "task",
@@ -55,10 +58,13 @@ beforeEach(() => {
   mocks.post.mockResolvedValue({ kind: "approved_reviewed_unreserved" })
   mocks.claim.mockResolvedValue("claimed")
   mocks.bind.mockReturnValue(binding)
+  mocks.readBinding.mockImplementation((candidate, expected) => candidate === binding ? expected : null)
   mocks.ledger.mockResolvedValue(true)
   mocks.dispatchState.mockImplementation(async (_client, identity) => identity?.sourceTurnId === "source"
     ? { executionState: "queued", dispatchState: "published", sourcePublished: true } : null)
   mocks.selection.mockResolvedValue({ kind: "selected", sourceTurnId: "source" })
+  mocks.matchesLedgerScope.mockImplementation((identity, expectedScope, source, artifact) => identity?.sourceTurnId === source
+    && identity?.artifactHash === artifact && Object.keys(expectedScope).every(key => identity?.scope?.[key] === expectedScope[key]))
   mocks.fence.mockImplementation(async (_client, _scope, _phase, write) => ({ kind: "current", value: await write() }))
 })
 
@@ -144,6 +150,17 @@ describe("completed Fill atomic claim", () => {
     expect(mocks.dispatchState.mock.calls[0]?.[1]).toMatchObject({ scope: { userId: scope.userId, workerTaskId: scope.workerTaskId }, generation: 1 })
     expect(JSON.stringify(mocks.ledger.mock.calls[0]?.[1])).not.toContain("bull-lock-token")
     expect(mocks.ledger).toHaveBeenCalledOnce()
+  })
+  it("retains only the exact ledger identity committed with the private binding", async () => {
+    const f = fixture(); const original = f.query.getMockImplementation()!
+    f.query.mockImplementation(async sql => sql.includes('"resourceHash"')
+      ? { command: "SELECT", rows: [{ resourceHash: ledger.artifactHash }] } : original(sql))
+    expect(readCommittedCompletedFillLedgerIdentity(binding as never, scope)).toBeNull()
+    await claimCompletedFillSubmission(f.pool, scope, privateTarget(), () => true, "bull-lock-token")
+    const expected = completedFillQueueClaimIdentities(scope, "source", ledger.artifactHash, "bull-lock-token")?.ledger
+    expect(readCommittedCompletedFillLedgerIdentity(binding as never, scope)).toEqual(expected)
+    expect(readCommittedCompletedFillLedgerIdentity(binding as never, { ...scope, userId: "foreign" })).toBeNull()
+    expect(readCommittedCompletedFillLedgerIdentity(binding as never, { ...scope, executionId: "other" })).toBeNull()
   })
   it("rejects private work without its published ledger identity before connecting", async () => {
     const f = fixture()

@@ -1,4 +1,5 @@
 import type { ApplicationSubmissionStartScope } from "../db/application-task-state.js"
+import { readCommittedCompletedFillLedgerIdentity } from "./application-completed-fill-claim.js"
 import { settleCompletedFillStop } from "../db/application-completed-fill-stop-outcome.js"
 import { settleCompletedFillSubmission } from "../db/application-completed-fill-submit-outcome.js"
 import type { CompletedFillSubmitReservationBinding } from "../db/reviewed-application-submit-material.js"
@@ -40,6 +41,8 @@ async function executeOwnedAttempt(
   prepareInertTransport: InertTransportFactory,
   afterArmed: CompletedFillBrowserOptions["afterArmed"],
 ): Promise<void> {
+  const ledger = readCommittedCompletedFillLedgerIdentity(binding, scope)
+  if (!ledger) throw new Error("completed_fill_execution_unavailable")
   const preparation = await prepareCompletedFillRun(handoff)
   if (preparation.state === "pre_claim_unavailable") throw new Error("completed_fill_execution_unavailable")
   if (!sameAuthority(preparation, scope, binding)) {
@@ -48,18 +51,19 @@ async function executeOwnedAttempt(
   }
 
   if (preparation.state === "post_claim_unavailable") {
-    await settlePreparationFailure(scope, binding, preparation)
+    await settlePreparationFailure(scope, binding, preparation, ledger)
     return
   }
 
-  await executeReadyBrowser(scope, binding, preparation, prepareInertTransport, afterArmed)
+  await executeReadyBrowser(scope, binding, preparation, prepareInertTransport, afterArmed, ledger)
 }
 
 async function settlePreparationFailure(
   scope: Readonly<ApplicationSubmissionStartScope>, binding: CompletedFillSubmitReservationBinding, preparation: FailedPreparation,
+  ledger: NonNullable<ReturnType<typeof readCommittedCompletedFillLedgerIdentity>>,
 ): Promise<void> {
   const cleaned = await disposeSafely(preparation.dispose)
-  const outcome = await settleCompletedFillSubmission(preparation.pool, scope, binding, { kind: "preparation", result: preparation })
+  const outcome = await settleCompletedFillSubmission(preparation.pool, scope, binding, { kind: "preparation", result: preparation }, ledger)
   if (outcome !== "uncertain" || !cleaned) throw new Error("completed_fill_execution_unavailable")
 }
 
@@ -67,6 +71,7 @@ async function executeReadyBrowser(
   scope: Readonly<ApplicationSubmissionStartScope>, binding: CompletedFillSubmitReservationBinding,
   preparation: ReadyPreparation, prepareInertTransport: InertTransportFactory,
   afterArmed: CompletedFillBrowserOptions["afterArmed"],
+  ledger: NonNullable<ReturnType<typeof readCommittedCompletedFillLedgerIdentity>>,
 ): Promise<void> {
   const pool = preparation.pool
   let browserResult: unknown
@@ -84,7 +89,7 @@ async function executeReadyBrowser(
   if (hint === "stopped") {
     const confirmed = consumeCompletedFillBrowserResult(browserResult, binding, scope)
     if (confirmed?.state !== "stopped") throw new Error("completed_fill_execution_unavailable")
-    if (await settleCompletedFillStop(pool, scope, binding) !== "stopped") {
+    if (await settleCompletedFillStop(pool, scope, binding, ledger) !== "stopped") {
       throw new Error("completed_fill_execution_unavailable")
     }
     if (!cleaned) throw new Error("completed_fill_execution_unavailable")
@@ -94,7 +99,7 @@ async function executeReadyBrowser(
   if (hint === "acknowledged_and_received" && !cleaned) {
     throw new Error("completed_fill_execution_unavailable")
   }
-  const outcome = await settleCompletedFillSubmission(pool, scope, binding, { kind: "browser", result: browserResult })
+  const outcome = await settleCompletedFillSubmission(pool, scope, binding, { kind: "browser", result: browserResult }, ledger)
   if (outcome !== (hint === "uncertain" ? "uncertain" : "submitted")) throw new Error("completed_fill_execution_unavailable")
   if (!cleaned) throw new Error("completed_fill_execution_unavailable")
 }
