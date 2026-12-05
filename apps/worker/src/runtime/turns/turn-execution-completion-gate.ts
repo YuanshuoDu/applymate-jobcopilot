@@ -222,6 +222,7 @@ export async function checkTaskGraphTerminalVerification(client: pg.PoolClient, 
       ...scope, turnLeaseOwner: lease.ownerId, turnLeaseVersion: lease.leaseVersion,
       parentLeaseOwner: lease.ownerId, parentAttemptCount: rootAttemptCount,
     }, loaded, graphRevision: loaded.item?.revision ?? 0, rootAttemptCount }) : undefined
+    if (hasSponsorshipControls && !finalSponsorshipVerification) return deny()
     const binding = buildTaskGraphFinalSummaryBinding(loaded, historicalNodeIndices, resolvedRepairTaskIds, retiredScouts, finalSponsorshipVerification)
     if (!binding && retiredScouts.size > 0) return deny("result_applicability")
     return binding ? { ok: true, [TASK_GRAPH_FINAL_SUMMARY_BINDING]: binding } : { ok: true }
