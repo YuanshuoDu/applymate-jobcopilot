@@ -11,7 +11,7 @@ import {
 
 import { hashArtifactContent } from "../artifacts/hash"
 import { waitItemId } from "../broker/item-ids"
-import { readOwnedCoverLetterHead } from "./owned-agent-artifact-read"
+import { readOwnedCoverLetterHead, readOwnedReviewedCoverLetterVersion } from "./owned-agent-artifact-read"
 import { protocolScope } from "./types"
 
 const ISSUED_EVENT = "reviewed_application_review_issued"
@@ -180,19 +180,14 @@ async function currentReviewedArtifact(tx: Tx, approval: Approval, proof: Review
     tx.agentItem.findFirst({ where: { id: graphId, sessionId, turnId: sourceTurnId, taskId: rootTaskId,
       type: "task_graph", revision: proof.graphRevision }, select: { id: true } }),
     readOwnedCoverLetterHead(tx, { userId, artifactId, jobId, version, contentHash }),
-    tx.agentArtifactVersion.findFirst({ where: { artifactId, version, userId, sessionId, jobId, artifactType: "cover_letter",
-      contentHash, sourceDigest, taskId: proof.writerTaskId }, select: { id: true, content: true } }),
+    readOwnedReviewedCoverLetterVersion(tx, { userId, sessionId, jobId, artifactId, version, contentHash, sourceDigest,
+      writerTaskId: proof.writerTaskId, reviewerTaskId: proof.reviewerTaskId,
+      reviewerToolCallId: proof.reviewerToolCallId, reviewHash: proof.reviewHash }),
   ])
   if (root?.id !== rootTaskId || graph?.id !== graphId || head?.id !== artifactId
     || !sameJson(head.content, { kind: "agent_artifact_version", artifactId, version, contentHash })
     || typeof material?.content !== "string" || hashArtifactContent(material.content) !== contentHash) return false
-  const receipts = await tx.agentArtifactReview.findMany({
-    where: { artifactVersionId: material.id, userId, sessionId, jobId, artifactId, version, contentHash, sourceDigest,
-      currentSourceDigest: sourceDigest, status: "passed", taskId: proof.reviewerTaskId,
-      toolCallId: proof.reviewerToolCallId, reviewHash: proof.reviewHash },
-    take: 2, select: { id: true },
-  })
-  return receipts.length === 1
+  return true
 }
 
 function selectedSource(value: unknown, jobId: string): boolean {
