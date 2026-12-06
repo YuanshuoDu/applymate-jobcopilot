@@ -1034,7 +1034,7 @@ const TURN_DIAGNOSTIC_STATUSES = new Set([
 ])
 const ITEM_DIAGNOSTIC_STATUSES = new Set(["started", "completed", "failed", "cancelled"])
 const STEP_DIAGNOSTIC_STATUSES = new Set([
-  "queued", "running", "completed", "failed", "interrupted", "waiting_for_tool", "waiting_for_approval", "waiting_for_user",
+  "queued", "running", "streaming", "completed", "failed", "interrupted", "waiting_for_tool", "waiting_for_approval", "waiting_for_user",
 ])
 const ROOT_FAILURE_EVENT_TYPES = new Set(["turn.failed", "step.completed", "final.rejected", "task.failed"])
 const TOOL_ITEM_TYPES = new Set(["tool_call", "tool_result"])
@@ -2611,6 +2611,66 @@ function compactTurnProgressDiagnostics(progress: string, maxCharacters = 1_600)
     })),
   }
   return boundedDiagnostic(JSON.stringify(snapshot), maxCharacters)
+}
+
+const OBJECTIVE_RESTART_EVENT_TYPES = new Set([
+  "step.started", "cognitive.agenda", "model.started", "model.completed", "model.usage", "model.failed",
+  "step.completed", "turn.failed", "turn.completed", "tool_call.failed",
+])
+
+function compactObjectiveRestartProgress(progress: string): string {
+  let parsed: RecordValue | null = null
+  try { parsed = record(JSON.parse(progress) as unknown) } catch { return JSON.stringify({ available: false }) }
+  if (!parsed) return JSON.stringify({ available: false })
+  const turn = record(parsed.turn)
+  const tasks = Array.isArray(parsed.tasks) ? parsed.tasks.map(record).filter((value): value is RecordValue => value !== null) : []
+  const waits = Array.isArray(parsed.waits) ? parsed.waits.map(record).filter((value): value is RecordValue => value !== null) : []
+  const rootSteps = Array.isArray(parsed.rootSteps) ? parsed.rootSteps.map(record).filter((value): value is RecordValue => value !== null) : []
+  const events = Array.isArray(parsed.recentEvents) ? parsed.recentEvents.map(record).filter((value): value is RecordValue => value !== null) : []
+  const toolItems = Array.isArray(parsed.rootToolItems) ? parsed.rootToolItems.map(record).filter((value): value is RecordValue => value !== null) : []
+  const rootTaskId = typeof turn?.rootTaskId === "string" ? turn.rootTaskId : null
+  const snapshot = {
+    available: true,
+    turn: turn ? {
+      status: diagnosticEnum(turn.status, TURN_DIAGNOSTIC_STATUSES) ?? "other",
+      errorCode: turn.error ? diagnosticErrorCode(turn.error) ?? "other" : "none",
+      revision: diagnosticBoundedCount(turn.revision),
+      leaseVersion: diagnosticBoundedCount(turn.leaseVersion),
+      leaseOwnerPresent: turn.leaseOwnerId !== null,
+    } : null,
+    tasks: tasks.slice(0, 6).map(task => ({
+      root: rootTaskId !== null && task.id === rootTaskId,
+      status: diagnosticEnum(task.status, TASK_DIAGNOSTIC_STATUSES) ?? "other",
+      attempts: diagnosticBoundedCount(task.attemptCount),
+      failureCode: task.failureReason ? diagnosticErrorCode(task.failureReason) ?? "other" : "none",
+    })),
+    waits: waits.slice(0, 6).map(wait => ({
+      status: diagnosticEnum(wait.status, WAIT_DIAGNOSTIC_STATUSES) ?? "other",
+      targetCount: diagnosticCount(wait.targetTaskIds),
+      matchedCount: diagnosticCount(wait.matchedTaskIds),
+      suspended: wait.suspendedAt !== null,
+      resolved: wait.resolvedAt !== null,
+      consumed: wait.consumedAt !== null,
+    })),
+    rootSteps: rootSteps.slice(0, 12).map(step => ({
+      ordinal: diagnosticBoundedCount(step.ordinal),
+      status: diagnosticEnum(step.status, STEP_DIAGNOSTIC_STATUSES) ?? "other",
+      errorCode: diagnosticErrorCode(step.errorCode),
+    })),
+    rootToolItems: toolItems.slice(0, 8).map(item => ({
+      type: diagnosticEnum(item.type, TOOL_ITEM_TYPES) ?? "other",
+      status: diagnosticEnum(item.status, ITEM_DIAGNOSTIC_STATUSES) ?? "other",
+      toolName: diagnosticEnum(item.toolName, TOOL_DIAGNOSTIC_NAMES) ?? "other",
+      toolStatus: diagnosticEnum(item.toolStatus, ITEM_DIAGNOSTIC_STATUSES) ?? "other",
+      errorCode: diagnosticErrorCode(item.errorCode),
+      outputStatus: diagnosticEnum(item.outputStatus, TOOL_RESULT_DIAGNOSTIC_STATUSES) ?? "other",
+      matchedTaskCount: diagnosticBoundedCount(item.outputMatchedTaskCount),
+    })),
+    recentEventCounts: Object.fromEntries([...OBJECTIVE_RESTART_EVENT_TYPES].map(type => [
+      type, Math.min(events.filter(event => event.type === type).length, 100),
+    ])),
+  }
+  return boundedDiagnostic(JSON.stringify(snapshot), 1_600)
 }
 
 const SCOUT_HISTORY_ROOT_FAILURE_STAGES = new Set([
@@ -15443,9 +15503,16 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
           const rawProgress = await turnProgressDiagnostics(pool!, value.turnId, DISCOVERY_RESTART_WAIT_CALL_ID, [
             DISCOVERY_RESTART_ANALYST_PLAN_CALL_ID, DISCOVERY_RESTART_ANALYST_WAIT_CALL_ID,
           ])
-          progress = compactTurnProgressDiagnostics(rawProgress, 2_400)
+          progress = compactObjectiveRestartProgress(rawProgress)
         } catch { /* Keep the bounded status projection if diagnostic reads fail. */ }
-        const workerEvents = processDiscoveryTurnWorkerDiagnostics(undefined, workerThree).slice(-8)
+        const workerEvents = processDiscoveryTurnWorkerDiagnostics(undefined, workerThree).slice(-8).map(event => ({
+          event: diagnosticEnum(event.event, DISCOVERY_TURN_WORKER_EVENTS) ?? "other",
+          generation: boundedWorkerDiagnosticNumber(event.generation, 0, 100_000),
+          errorName: event.errorName === null ? null
+            : diagnosticEnum(event.errorName, DISCOVERY_TURN_WORKER_ERROR_NAMES) ?? "other",
+          errorCode: event.errorCode === null ? null
+            : diagnosticEnum(event.errorCode, DISCOVERY_TURN_WORKER_ERROR_CODES) ?? "other",
+        }))
         throw new Error(`objectiveTurnFailure=${JSON.stringify(failure)}; objectiveWorkerFailure=${JSON.stringify(objectiveRestartFailureProjection(workerThree))}; objectiveWorkerEvents=${JSON.stringify(workerEvents)}; objectiveProgress=${progress}`)
       }
       const resumed = await pool!.query<{
@@ -16669,6 +16736,22 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
             ])) ?? "other"
           }
         } else if (published) dispatchState = "unavailable"
+        let queueLock: RecordValue = { available: false }
+        if (generation !== null && scoutDispatchQueue && redis) {
+          try {
+            const lockKey = scoutDispatchQueue.toKey(subagentDispatchJobId(taskId, generation)) + ":lock"
+            const [exists, ttlMs] = await Promise.all([redis.exists(lockKey), redis.pttl(lockKey)])
+            queueLock = {
+              available: true,
+              present: exists === 1,
+              ttlState: ttlMs === -2 ? "missing" : ttlMs === -1 ? "persistent"
+                : Number.isSafeInteger(ttlMs) && ttlMs >= 0 ? "expiring" : "other",
+              remainingMs: Number.isSafeInteger(ttlMs) && ttlMs >= 0 ? Math.min(ttlMs, 300_000) : null,
+            }
+          } catch {
+            queueLock = { available: false }
+          }
+        }
 
         const markerPrefix = `P3_DISCOVERY_CHILD_STARTED ${taskId} scout`
         const settledPrefix = `P3_DISCOVERY_CHILD_SETTLED ${taskId} scout `
@@ -16691,7 +16774,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
           attemptTwoStepCount: boundedWorkerDiagnosticNumber(current.attemptTwoStepCount, 0, 100_000),
           attemptTwoModelStartedCount: boundedWorkerDiagnosticNumber(current.attemptTwoModelStartedCount, 0, 100_000),
           attemptTwoUnmatchedModelStartedCount: boundedWorkerDiagnosticNumber(current.attemptTwoUnmatchedModelStartedCount, 0, 100_000),
-          dispatch: { attemptCount: dispatchCount, published, generation, exactQueueJob, state: dispatchState },
+          dispatch: { attemptCount: dispatchCount, published, generation, exactQueueJob, state: dispatchState, queueLock },
           historyReference: {
             exactScopedReferencePresent: references.rows[0]?.count === 1,
             expectedDigestAndSize: references.rows[0]?.matchesExpected === true,
