@@ -95,9 +95,10 @@ describe("exact committed agenda supersession", () => {
       payload: { stepId: step.id, taskId: owner.rootTaskId, status: "waiting_for_dependency", toolCallCount: 1 } }
     const wait = {
       id: "wait-1", userId: owner.userId, sessionId: owner.sessionId, turnId: owner.turnId, parentTaskId: owner.rootTaskId,
-      stepId: step.id, idempotencyKey: "root-wait-call", targetTaskIds: ["scout-a"], mode: "all", status: "ready", deadlineAt,
-      matchedTaskIds: ["scout-a"], result: { request: { targetTaskIds: ["scout-a"], mode: "all", timeoutMs: 1_000 }, outcome: {
-        waitId: "wait-1", status: "ready", taskIds: ["scout-a"], deadlineAt: deadlineAt.toISOString(), matchedTaskIds: ["scout-a"],
+      stepId: step.id, idempotencyKey: "root-wait-call", targetTaskIds: ["scout-a"], mode: "all", status: "ready",
+      createdAt: new Date("2026-12-01T00:00:00.000Z"), deadlineAt,
+      matchedTaskIds: ["scout-a"], result: { request: { targetTaskIds: ["scout-a"], mode: "all", timeoutMs: 30_000 }, outcome: {
+        waitId: "wait-1", status: "ready", targetTaskIds: ["scout-a"], matchedTaskIds: ["scout-a"],
         tasks: [{ taskId: "scout-a", status: "completed", role: "scout", result: null, failureReason: null }],
       } }, suspendedAt: new Date("2026-12-01T00:00:00.000Z"), resolvedAt: new Date("2026-12-01T00:00:10.000Z"),
       consumedAt: new Date("2026-12-01T00:00:11.000Z"),
@@ -112,13 +113,15 @@ describe("exact committed agenda supersession", () => {
     expect(exact.result?.closure).toMatchObject({ agendaId: agenda.eventId, closeId: close.id, wait: { id: wait.id } })
     const waitRead = exact.query.mock.calls.find(([sql]) => sql.includes('FROM "agent_wait_conditions"'))
     expect(waitRead?.[0]).toContain("LIMIT 2 FOR SHARE")
+    expect(waitRead?.[0]).toContain('"createdAt"')
     expect(waitRead?.[1]).toEqual([owner.userId, owner.sessionId, owner.turnId, owner.rootTaskId, step.id])
     for (const waitRows of [[], [wait, { ...wait, id: "duplicate" }], [{ ...wait, consumedAt: null }],
       [{ ...wait, consumedAt: new Date("2026-12-01T00:00:09.000Z") }],
       [{ ...wait, userId: "foreign" }], [{ ...wait, sessionId: "foreign" }], [{ ...wait, turnId: "foreign" }],
       [{ ...wait, parentTaskId: "foreign" }], [{ ...wait, stepId: "foreign" }],
       [{ ...wait, result: { ...wait.result, outcome: { ...wait.result.outcome, waitId: "other" } } }],
-      [{ ...wait, result: { ...wait.result, outcome: { ...wait.result.outcome, deadlineAt: "2026-12-01T00:00:31.000Z" } } }]]) {
+      [{ ...wait, deadlineAt: new Date("2026-12-01T00:00:31.000Z") }],
+      [{ ...wait, result: { ...wait.result, outcome: { ...wait.result.outcome, deadlineAt: "2026-12-01T00:00:30.000Z" } } }]]) {
       expect((await load(waitRows)).result).toBeNull()
     }
     expect((await load([wait], { ...close, payload: { ...close.payload, status: "completed" } })).result).toBeNull()
