@@ -170,13 +170,14 @@ describe('GET /api/admin/v1/ai/usage', () => {
         estimated_cost_usd: 0,
       })])
 
-    const response = await GET(new NextRequest('http://localhost/api/admin/v1/ai/usage'))
+    const response = await GET(new NextRequest('http://localhost/api/admin/v1/ai/usage?accounting=usage-observation.v1'))
     const payload = await response.json()
 
-    expect(payload.summary).toEqual({ calls: 1, errors: 0, errorRate: 0, costUsd: 0 })
+    expect(payload.accountingVersion).toBe('usage-observation.v1')
+    expect(payload.summary.costUsd).toBe(payload.summary.costObservation.knownTotal)
+    expect(payload.summary.costObservation).toEqual({ knownTotal: 0, unknownCount: 0 })
     expect(payload.trend[0].cost).toBe(0)
     expect(payload.providers[0].cost).toBe(0)
-    expect(payload.accountingVersion).toBeUndefined()
   })
 
   it('keeps summary, daily, and provider unknown-cost counts reconciled across legacy and observed rows', async () => {

@@ -1,9 +1,10 @@
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
-import { AdminAiUsageTrendsContent } from './AdminAiUsageTrends'
+import { AdminAiUsageTrendsContent, parseUsageAccountingResponse } from './AdminAiUsageTrends'
 
 const usage = {
+  days: 30,
   accountingVersion: 'usage-observation.v1' as const,
   summary: {
     calls: 3,
@@ -30,6 +31,59 @@ const usage = {
     avgLatency: 80,
   }],
 }
+
+describe('parseUsageAccountingResponse', () => {
+  it('accepts a structurally complete partial response with an explicitly unknown zero subtotal', () => {
+    const allUnknown = {
+      ...usage,
+      summary: { ...usage.summary, costUsd: null, costObservation: { knownTotal: 0, unknownCount: 2 } },
+      trend: usage.trend.map(row => ({ ...row, cost: null, costObservation: { knownTotal: 0, unknownCount: 2 } })),
+      providers: usage.providers.map(row => ({ ...row, cost: null, costObservation: { knownTotal: 0, unknownCount: 2 } })),
+    }
+
+    expect(parseUsageAccountingResponse(allUnknown)).toMatchObject({
+      summary: { costUsd: null, costObservation: { knownTotal: 0, unknownCount: 2 } },
+    })
+  })
+
+  it('accepts normal cross-group float addition within the bounded tolerance', () => {
+    const rounded = {
+      days: 30,
+      accountingVersion: 'usage-observation.v1',
+      summary: { calls: 3, errors: 1, errorRate: 33.3, costUsd: 0.3, costObservation: { knownTotal: 0.3, unknownCount: 0 } },
+      trend: [{ day: usage.trend[0].day, calls: 3, errors: 1, cost: 0.3, costObservation: { knownTotal: 0.3, unknownCount: 0 }, avgLatency: 80 }],
+      providers: [
+        { provider: 'provider-a', model: 'model-a', calls: 2, errors: 1, cost: 0.1, costObservation: { knownTotal: 0.1, unknownCount: 0 }, avgLatency: 80 },
+        { provider: 'provider-b', model: 'model-b', calls: 1, errors: 0, cost: 0.2, costObservation: { knownTotal: 0.2, unknownCount: 0 }, avgLatency: 80 },
+      ],
+    }
+
+    expect(parseUsageAccountingResponse(rounded)).not.toBeNull()
+    expect(parseUsageAccountingResponse({ ...rounded, providers: rounded.providers.map(row => ({ ...row, costObservation: { ...row.costObservation, knownTotal: row.provider === 'provider-a' ? 0.11 : 0.2 }, cost: row.provider === 'provider-a' ? 0.11 : 0.2 })) })).toBeNull()
+  })
+
+  it('rejects missing evidence and inconsistent cost, counts, dates, and finite-number constraints', () => {
+    const missing = { ...usage, summary: { ...usage.summary, costObservation: undefined } }
+    const costMismatch = { ...usage, trend: usage.trend.map(row => ({ ...row, cost: 0 })) }
+    const zeroCostContradiction = { ...usage, summary: { ...usage.summary, costUsd: 0, costObservation: { knownTotal: 0, unknownCount: 2 } } }
+    const nullCostKnownZero = {
+      ...usage,
+      summary: { ...usage.summary, costUsd: null, costObservation: { knownTotal: 0, unknownCount: 0 } },
+      trend: usage.trend.map(row => ({ ...row, cost: null, costObservation: { knownTotal: 0, unknownCount: 0 } })),
+      providers: usage.providers.map(row => ({ ...row, cost: null, costObservation: { knownTotal: 0, unknownCount: 0 } })),
+    }
+    const invalidKnown = { ...usage, summary: { ...usage.summary, costObservation: { knownTotal: Number.NaN, unknownCount: 0 } } }
+    const unsafeCount = { ...usage, summary: { ...usage.summary, calls: Number.MAX_SAFE_INTEGER + 1 } }
+    const invalidDate = { ...usage, trend: usage.trend.map(row => ({ ...row, day: 'not-a-date' })) }
+    const invalidVersion = { ...usage, accountingVersion: 'usage-observation.v2' }
+    const invalidLabel = { ...usage, providers: usage.providers.map(row => ({ ...row, provider: { injected: true } })) }
+    const negativeLatency = { ...usage, trend: usage.trend.map(row => ({ ...row, avgLatency: -1 })) }
+
+    for (const candidate of [missing, costMismatch, zeroCostContradiction, nullCostKnownZero, invalidKnown, unsafeCount, invalidDate, invalidVersion, invalidLabel, negativeLatency]) {
+      expect(parseUsageAccountingResponse(candidate)).toBeNull()
+    }
+  })
+})
 
 describe('AdminAiUsageTrends', () => {
   it('shows the known subtotal alongside unknown rows in English', () => {

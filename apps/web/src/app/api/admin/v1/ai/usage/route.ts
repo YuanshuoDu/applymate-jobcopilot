@@ -239,7 +239,7 @@ export async function GET(request: NextRequest) {
   const exactCost = Number(result.cost.knownTotal.toFixed(6))
   const response = observationAccounting ? {
     days, accountingVersion: OBSERVATION_ACCOUNTING,
-    summary: { ...summary, costUsd: result.cost.unknownCount === 0 ? exactCost : null, costObservation: result.cost },
+    summary: { ...summary, costUsd: result.cost.unknownCount === 0 ? result.cost.knownTotal : null, costObservation: result.cost },
     trend: result.trend, providers: result.providers,
   } : {
     days, summary: { ...summary, costUsd: exactCost },
