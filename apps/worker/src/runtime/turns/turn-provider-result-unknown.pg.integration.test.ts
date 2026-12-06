@@ -771,13 +771,25 @@ describeWithPostgres("provider-unknown recovery before Root rebind on disposable
       phase = "cut_readback"
       const cut = await pool.query<{ rootTaskId: string; stepId: string; stepStatus: string; finishReason: string | null;
         inputTokens: number; outputTokens: number; cost: number; starts: string; completions: string; usages: string;
-        callItems: string; resultItems: string; stepClosures: string }>(`SELECT turn."rootTaskId", step."id" AS "stepId", step."status" AS "stepStatus",
+        callItems: string; resultItems: string; callRevision: number; resultRevision: number; activityItems: string;
+        activityRevision: number | null; activityEvents: string; stepClosures: string }>(`SELECT turn."rootTaskId", step."id" AS "stepId", step."status" AS "stepStatus",
           step."finishReason", step."inputTokens", step."outputTokens", step."estimatedCostUsd"::double precision AS "cost",
           (SELECT COUNT(*)::text FROM "agent_events" WHERE "turnId"=$2 AND "taskId"=step."taskId" AND "correlationId"=step."id" AND "type"='model.started') AS "starts",
           (SELECT COUNT(*)::text FROM "agent_events" WHERE "turnId"=$2 AND "taskId"=step."taskId" AND "correlationId"=step."id" AND "type"='model.completed') AS "completions",
           (SELECT COUNT(*)::text FROM "agent_events" WHERE "turnId"=$2 AND "taskId"=step."taskId" AND "correlationId"=step."id" AND "type"='model.usage') AS "usages",
           (SELECT COUNT(*)::text FROM "agent_items" WHERE "turnId"=$2 AND "taskId"=step."taskId" AND "stepId"=step."id" AND "type"='tool_call' AND "status"='completed') AS "callItems",
           (SELECT COUNT(*)::text FROM "agent_items" WHERE "turnId"=$2 AND "taskId"=step."taskId" AND "stepId"=step."id" AND "type"='tool_result' AND "status"='completed') AS "resultItems",
+          (SELECT MIN("revision") FROM "agent_items" WHERE "turnId"=$2 AND "taskId"=step."taskId" AND "stepId"=step."id" AND "type"='tool_call' AND "status"='completed') AS "callRevision",
+          (SELECT MIN("revision") FROM "agent_items" WHERE "turnId"=$2 AND "taskId"=step."taskId" AND "stepId"=step."id" AND "type"='tool_result' AND "status"='completed') AS "resultRevision",
+          (SELECT COUNT(*)::text FROM "agent_items" WHERE "turnId"=$2 AND "taskId"=step."taskId" AND "stepId"=step."id" AND "type"='subagent_activity' AND "status"='completed') AS "activityItems",
+          (SELECT MIN("revision") FROM "agent_items" WHERE "turnId"=$2 AND "taskId"=step."taskId" AND "stepId"=step."id" AND "type"='subagent_activity' AND "status"='completed') AS "activityRevision",
+          (SELECT COUNT(*)::text FROM "agent_events" AS activity_event JOIN "agent_items" AS activity_item
+            ON activity_item."id"=activity_event."itemId" AND activity_item."sessionId"=activity_event."sessionId"
+              AND activity_item."turnId"=activity_event."turnId" AND activity_item."taskId"=activity_event."taskId"
+            WHERE activity_event."sessionId"=$1 AND activity_event."turnId"=$2 AND activity_event."taskId"=step."taskId"
+              AND activity_item."stepId"=step."id" AND activity_item."type"='subagent_activity'
+              AND activity_event."type"='item.completed' AND activity_event."actor"='tool'
+              AND activity_event."idempotencyKey"=('coordination-activity:' || $1 || ':completed-discovery-list:list_subagents')) AS "activityEvents",
           (SELECT COUNT(*)::text FROM "agent_events" WHERE "turnId"=$2 AND "taskId"=step."taskId" AND "correlationId"=step."id" AND "type"='step.completed') AS "stepClosures"
         FROM "agent_turns" AS turn JOIN "agent_steps" AS step ON step."sessionId"=turn."sessionId" AND step."turnId"=turn."id"
           AND step."taskId"=turn."rootTaskId" WHERE turn."sessionId"=$1 AND turn."id"=$2 AND turn."userId"=$3`,
@@ -787,7 +799,8 @@ describeWithPostgres("provider-unknown recovery before Root rebind on disposable
       const persisted = cut.rows[0]!
       expect(persisted).toMatchObject({ rootTaskId: expect.any(String), stepStatus: "streaming", finishReason: null,
         inputTokens: 0, outputTokens: 0, cost: 0, starts: "1", completions: "1", usages: "1",
-        callItems: "1", resultItems: "1", stepClosures: "0" })
+        callItems: "1", resultItems: "1", callRevision: 1, resultRevision: 1,
+        activityItems: "1", activityRevision: 0, activityEvents: "1", stepClosures: "0" })
       phase = "commentary_readback"
       const commentary = await pool.query<{ itemId: string; status: string; phase: string; revision: number; id: string; type: string;
         causationId: string | null; usageId: string; callStartCauseId: string | null }>(`SELECT item."id" AS "itemId", item."status", item."phase", item."revision",

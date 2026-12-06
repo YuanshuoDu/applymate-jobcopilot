@@ -49,9 +49,9 @@ function fixture() {
     goal: "Find relevant jobs", clientMessageId: "start-1", intent: { kind: "interactive_discovery_shortlist", version: 1 },
     content: [{ type: "text", text: "Find relevant jobs" }],
   } }
-  const call = { id: callItemId, stepId, taskId: scope.rootTaskId, type: "tool_call", status: "completed", phase: null, revision: 2,
+  const call = { id: callItemId, stepId, taskId: scope.rootTaskId, type: "tool_call", status: "completed", phase: null, revision: 1,
     content: { toolCallId: callId, toolName: "jobs.search", toolVersion: "1", status: "completed", errorCode: null, input: { query: "Dublin" } } }
-  const result = { id: resultItemId, stepId, taskId: scope.rootTaskId, type: "tool_result", status: "completed", phase: null, revision: 2,
+  const result = { id: resultItemId, stepId, taskId: scope.rootTaskId, type: "tool_result", status: "completed", phase: null, revision: 1,
     content: { toolCallId: callId, output: { jobs: [{ title: "Engineer" }] }, errorCode: null } }
   const items = [call, result] as Record<string, unknown>[]
   const start = event("model.started", "model-start", 3, { causationId: "agenda-event", payload: { provider: "fixture", model: "fixture-model", taskId: scope.rootTaskId } })
@@ -63,12 +63,12 @@ function fixture() {
   const toolStart = event("tool_call.started", "tool-start", 7, { correlationId: callId, itemId: callItemId,
     causationId: callStart.id, idempotencyKey: `turn:${scope.turnId}:event:tool-started:${callId}`,
     eventItemType: "tool_call", eventItemStepId: stepId, eventItemTaskId: scope.rootTaskId })
-  const callDone = itemEvent("item.completed", "call-done", 8, callItemId, "tool_call", `tool-call-completed:${callId}:${callItemId}:2`, { causationId: toolStart.id })
+  const callDone = itemEvent("item.completed", "call-done", 8, callItemId, "tool_call", `tool-call-completed:${callId}:${callItemId}:1`, { causationId: toolStart.id })
   const toolDone = event("tool_call.completed", "tool-done", 9, { correlationId: callId, itemId: callItemId, causationId: callDone.id,
     idempotencyKey: `turn:${scope.turnId}:event:tool-finished:${callId}`, eventItemType: "tool_call", eventItemStepId: stepId,
     eventItemTaskId: scope.rootTaskId, payload: { toolCallId: callId, toolName: "jobs.search", status: "completed", errorCode: null, taskId: scope.rootTaskId } })
   const resultStart = itemEvent("item.started", "result-start", 10, resultItemId, "tool_result", `item-started:${resultItemId}`, { causationId: toolDone.id })
-  const resultDone = itemEvent("item.completed", "result-done", 11, resultItemId, "tool_result", `tool-result-completed:${callId}:${resultItemId}:2`, { causationId: resultStart.id })
+  const resultDone = itemEvent("item.completed", "result-done", 11, resultItemId, "tool_result", `tool-result-completed:${callId}:${resultItemId}:1`, { causationId: resultStart.id })
   const events = [stepStart, agendaEvent, start, completed, modelUsage, callStart, toolStart, callDone, toolDone, resultStart, resultDone]
   const client = { release: vi.fn(), query: vi.fn(async (sql: string) => {
     if (sql.includes("\"sub_agent_tasks\" AS task")) return { rows: [{ id: scope.rootTaskId, attemptCount: 1, status: "running", interruptRequestedAt: null, recoverableLease: true }] }
@@ -137,7 +137,7 @@ function addSecondListCall(f: ReturnType<typeof fixture>) {
     causationId: callStart.id, idempotencyKey: `turn:${scope.turnId}:event:tool-started:${secondId}`, eventItemType: "tool_call",
     eventItemStepId: stepId, eventItemTaskId: scope.rootTaskId })
   const callDone = itemEvent("item.completed", "call-done-2", 16, secondCallItemId, "tool_call",
-    `tool-call-completed:${secondId}:${secondCallItemId}:2`, { causationId: toolStart.id })
+    `tool-call-completed:${secondId}:${secondCallItemId}:1`, { causationId: toolStart.id })
   const toolDone = event("tool_call.completed", "tool-done-2", 17, { correlationId: secondId, itemId: secondCallItemId,
     causationId: callDone.id, idempotencyKey: `turn:${scope.turnId}:event:tool-finished:${secondId}`, eventItemType: "tool_call",
     eventItemStepId: stepId, eventItemTaskId: scope.rootTaskId,
@@ -145,7 +145,7 @@ function addSecondListCall(f: ReturnType<typeof fixture>) {
   const resultStart = itemEvent("item.started", "result-start-2", 18, secondResultItemId, "tool_result",
     `item-started:${secondResultItemId}`, { causationId: toolDone.id })
   const resultDone = itemEvent("item.completed", "result-done-2", 19, secondResultItemId, "tool_result",
-    `tool-result-completed:${secondId}:${secondResultItemId}:2`, { causationId: resultStart.id })
+    `tool-result-completed:${secondId}:${secondResultItemId}:1`, { causationId: resultStart.id })
   addListActivity(f, secondCall, secondResult, toolDone, 15, "activity-item-2")
   f.events.push(callStart, toolStart, callDone, toolDone, resultStart, resultDone)
 }
@@ -154,7 +154,7 @@ describe("completed interactive discovery tool-batch recovery", () => {
   beforeEach(() => vi.clearAllMocks())
 
   it.each(["sync throw", "async rejection"] as const)("isolates direct causal reader diagnostics that %s", async failureMode => {
-    const proofItems = [{ id: "proof-item", stepId, taskId: scope.rootTaskId, type: "tool_call", status: "completed", phase: null, revision: 2 }]
+    const proofItems = [{ id: "proof-item", stepId, taskId: scope.rootTaskId, type: "tool_call", status: "completed", phase: null, revision: 1 }]
     const proofEvents = [{ id: "proof-event", type: "step.started", sequence: "1" }]
     const query = vi.fn(async (sql: string) => ({ rows: sql.includes('FROM "agent_items" AS item') ? proofItems : proofEvents }))
     const reporter = vi.fn((_stage: InteractiveDiscoveryRecoveryStage) => {
@@ -215,6 +215,33 @@ describe("completed interactive discovery tool-batch recovery", () => {
     expect(mocks.append).toHaveBeenCalledWith({}, [expect.objectContaining({ type: "step.completed", causationId: "result-done",
       payload: { stepId, status: "completed", toolCallCount: 1, taskId: scope.rootTaskId } })], f.client)
     expect(mocks.binding).toHaveBeenCalledWith(f.client, { ...scope, stepId }, stepId, "agenda-event")
+  })
+
+  it.each([
+    ["tool call is still at its creation revision", (f: ReturnType<typeof fixture>) => { f.call.revision = 0 }],
+    ["tool call is still incomplete at its creation revision", (f: ReturnType<typeof fixture>) => {
+      f.call.revision = 0; f.call.status = "started"
+    }],
+    ["tool call has an extra revision", (f: ReturnType<typeof fixture>) => { f.call.revision = 2 }],
+    ["tool result is still at its creation revision", (f: ReturnType<typeof fixture>) => { f.result.revision = 0 }],
+    ["tool result is still incomplete at its creation revision", (f: ReturnType<typeof fixture>) => {
+      f.result.revision = 0; f.result.status = "started"
+    }],
+    ["tool result has an extra revision", (f: ReturnType<typeof fixture>) => { f.result.revision = 2 }],
+    ["tool call completion key claims another revision", (f: ReturnType<typeof fixture>) => {
+      Object.assign(f.events.find(row => row.id === "call-done")!, { idempotencyKey: `turn:${scope.turnId}:event:tool-call-completed:${callId}:${callItemId}:2` })
+    }],
+    ["tool result completion key claims another revision", (f: ReturnType<typeof fixture>) => {
+      Object.assign(f.events.find(row => row.id === "result-done")!, { idempotencyKey: `turn:${scope.turnId}:event:tool-result-completed:${callId}:${resultItemId}:2` })
+    }],
+  ])("rejects incomplete or forged tool item revision evidence: %s", async (_label, mutate) => {
+    const f = fixture()
+    mutate(f)
+    await expect(recoverInteractiveDiscoveryCompletedToolBatch({ client: f.client as never, pool: {} as never, lease: f.lease,
+      turn: f.turn, rootTaskId: scope.rootTaskId, step: f.step, steps: [f.step], items: f.items, events: f.events,
+      agenda: f.agenda as never, now: new Date() })).resolves.toBeNull()
+    expect(f.client.query.mock.calls.some(([sql]) => sql.startsWith("UPDATE \"agent_steps\""))).toBe(false)
+    expect(mocks.append).not.toHaveBeenCalled()
   })
 
   it("reports only the current owner-query boundary when its SQL operation fails", async () => {
@@ -320,6 +347,12 @@ describe("completed interactive discovery tool-batch recovery", () => {
     }],
     ["duplicate activity item", (f: ReturnType<typeof fixture>) => {
       const activity = addListActivity(f); f.items.push({ ...activity, id: "duplicate-activity" })
+    }],
+    ["activity item has an updated revision", (f: ReturnType<typeof fixture>) => {
+      addListActivity(f); Object.assign(f.items.find(row => row.id === "activity-item")!, { revision: 1 })
+    }],
+    ["activity item has multiple updates", (f: ReturnType<typeof fixture>) => {
+      addListActivity(f); Object.assign(f.items.find(row => row.id === "activity-item")!, { revision: 2 })
     }],
     ["other tool activity", (f: ReturnType<typeof fixture>) => {
       addListActivity(f); (f.call.content as Record<string, unknown>).toolName = "jobs.search"

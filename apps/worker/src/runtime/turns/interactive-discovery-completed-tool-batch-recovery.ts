@@ -129,7 +129,7 @@ function proveCompletedToolBatch(input: {
   for (const ordered of orderedCalls) {
     const callItem = ordered.callItem
     const call = object(callItem.content), callId = call?.toolCallId, toolName = call?.toolName
-    if (callItem.taskId !== scope.rootTaskId || callItem.status !== "completed" || callItem.phase !== null || Number(callItem.revision) !== 2
+    if (callItem.taskId !== scope.rootTaskId || callItem.status !== "completed" || callItem.phase !== null || Number(callItem.revision) !== 1
       || !identifier(callItem.id) || callItem.stepId !== stepId || !exactKeys(call, ["toolCallId", "toolName", "toolVersion", "status", "errorCode", "input"])
       || !identifier(callId) || callIds.has(callId) || !identifier(toolName) || DISCOVERY_SPECIAL_TOOLS.has(toolName)
       || call.toolVersion !== "1" || call.status !== "completed" || call.errorCode !== null || !object(call.input)) return reject("tool_batch_call_item_rejected")
@@ -137,26 +137,26 @@ function proveCompletedToolBatch(input: {
     const matches = results.filter(result => object(result.content)?.toolCallId === callId)
     const resultItem = matches[0], result = object(resultItem?.content)
     if (matches.length !== 1 || !resultItem || resultItem.taskId !== scope.rootTaskId || resultItem.stepId !== stepId
-      || resultItem.status !== "completed" || resultItem.phase !== null || Number(resultItem.revision) !== 2 || !identifier(resultItem.id)
+      || resultItem.status !== "completed" || resultItem.phase !== null || Number(resultItem.revision) !== 1 || !identifier(resultItem.id)
       || !exactKeys(result, ["toolCallId", "output", "errorCode"]) || result.toolCallId !== callId || result.errorCode !== null) return reject("tool_batch_result_item_rejected")
     const recovered = restored.observations.filter(observation => observation.id === `tool-result:${callId}`)
     if (recovered.length !== 1 || !isDeepStrictEqual(object(recovered[0]!.content)?.output, result.output)
       || restored.pending.some(pending => pending.stepId === stepId && pending.call.id === callId)) return reject("tool_batch_result_item_rejected")
 
     const callStarted = [ordered.start!]
-    const callCompleted = itemEvents(events, "item.completed", callItem, scope, `tool-call-completed:${callId}:${callItem.id}:2`)
+    const callCompleted = itemEvents(events, "item.completed", callItem, scope, `tool-call-completed:${callId}:${callItem.id}:1`)
     const toolStarted: Row[] = rowsFor(events, "tool_call.started", callId, `tool-started:${callId}`, scope, stepId)
       .filter(event => event.itemId === callItem.id || event.correlationId === callId)
     const toolCompleted: Row[] = rowsFor(events, "tool_call.completed", callId, `tool-finished:${callId}`, scope, stepId)
       .filter(event => event.itemId === callItem.id || event.correlationId === callId)
     const resultStarted = itemEvents(events, "item.started", resultItem, scope, `item-started:${resultItem.id}`)
-    const resultCompleted = itemEvents(events, "item.completed", resultItem, scope, `tool-result-completed:${callId}:${resultItem.id}:2`)
+    const resultCompleted = itemEvents(events, "item.completed", resultItem, scope, `tool-result-completed:${callId}:${resultItem.id}:1`)
     if (callStarted.length !== 1 || callCompleted.length !== 1 || toolStarted.length !== 1 || toolCompleted.length !== 1
       || resultStarted.length !== 1 || resultCompleted.length !== 1) return reject("tool_batch_item_lifecycle_rejected")
     const callStartEvent = callStarted[0]!, callDoneEvent = callCompleted[0]!, toolStartEvent = toolStarted[0]!, toolDoneEvent = toolCompleted[0]!
     const resultStartEvent = resultStarted[0]!, resultDoneEvent = resultCompleted[0]!
     if (!interactiveDiscoveryItemEventMatchesScope(callStartEvent, "item.started", callItem, scope, `item-started:${callItem.id}`)
-      || callStartEvent.payload !== null || !interactiveDiscoveryItemEventMatchesScope(callDoneEvent, "item.completed", callItem, scope, `tool-call-completed:${callId}:${callItem.id}:2`)
+      || callStartEvent.payload !== null || !interactiveDiscoveryItemEventMatchesScope(callDoneEvent, "item.completed", callItem, scope, `tool-call-completed:${callId}:${callItem.id}:1`)
       || callDoneEvent.payload !== null || !scopedEvent(toolStartEvent, "tool_call.started", callId, `tool-started:${callId}`, scope, callItem.id as string)
       || toolStartEvent.eventItemType !== "tool_call" || toolStartEvent.eventItemStepId !== stepId || toolStartEvent.eventItemTaskId !== scope.rootTaskId
       || toolStartEvent.payload !== null || !scopedEvent(toolDoneEvent, "tool_call.completed", callId, `tool-finished:${callId}`, scope, callItem.id as string)
@@ -165,7 +165,7 @@ function proveCompletedToolBatch(input: {
       || eventPayload(toolDoneEvent)?.status !== "completed" || eventPayload(toolDoneEvent)?.errorCode !== null
       || toolDoneEvent.eventItemType !== "tool_call" || toolDoneEvent.eventItemStepId !== stepId || toolDoneEvent.eventItemTaskId !== scope.rootTaskId
       || eventPayload(toolDoneEvent)?.taskId !== scope.rootTaskId || !interactiveDiscoveryItemEventMatchesScope(resultStartEvent, "item.started", resultItem, scope, `item-started:${resultItem.id}`)
-      || resultStartEvent.payload !== null || !interactiveDiscoveryItemEventMatchesScope(resultDoneEvent, "item.completed", resultItem, scope, `tool-result-completed:${callId}:${resultItem.id}:2`)
+      || resultStartEvent.payload !== null || !interactiveDiscoveryItemEventMatchesScope(resultDoneEvent, "item.completed", resultItem, scope, `tool-result-completed:${callId}:${resultItem.id}:1`)
       || resultDoneEvent.payload !== null || toolStartEvent.causationId !== callStartEvent.id || callDoneEvent.causationId !== toolStartEvent.id
       || toolDoneEvent.causationId !== callDoneEvent.id || resultStartEvent.causationId !== toolDoneEvent.id || resultDoneEvent.causationId !== resultStartEvent.id) return reject("tool_batch_item_lifecycle_rejected")
     const sequences = [callStartEvent, toolStartEvent, callDoneEvent, toolDoneEvent, resultStartEvent, resultDoneEvent].map(event => parseSequence(event.sequence))

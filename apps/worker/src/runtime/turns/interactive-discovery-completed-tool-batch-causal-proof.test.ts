@@ -122,14 +122,14 @@ describe("interactive discovery completed-batch causal proof", () => {
   })
 
   it("accepts exact loaded tool rows while keeping their bodies out of the proof comparison", () => {
-    const call = { id: "call-item", stepId: "step-1", taskId: scope.rootTaskId, type: "tool_call", status: "completed", phase: null, revision: 2 }
+    const call = { id: "call-item", stepId: "step-1", taskId: scope.rootTaskId, type: "tool_call", status: "completed", phase: null, revision: 1 }
     const result = { ...call, id: "result-item", type: "tool_result" }
     expect(interactiveDiscoveryLoadedItemProjectionRejection([call, result, reason], [{ ...call, content: { private: true } }, { ...result, content: { private: true } }], scope.rootTaskId, "step-1")).toBeNull()
   })
 
   it("accepts only a closed root list activity projection matching the loaded item", () => {
     const activity = activityFixture()
-    const call = { id: "call-item", stepId: "step-1", taskId: scope.rootTaskId, type: "tool_call", status: "completed", phase: null, revision: 2 }
+    const call = { id: "call-item", stepId: "step-1", taskId: scope.rootTaskId, type: "tool_call", status: "completed", phase: null, revision: 1 }
     const result = { ...call, id: "result-item", type: "tool_result" }
     expect(interactiveDiscoveryLoadedItemProjectionRejection([call, result, activity.proofItem],
       [{ ...call }, { ...result }, activity.loadedItem], scope.rootTaskId, "step-1")).toBeNull()
@@ -161,6 +161,12 @@ describe("interactive discovery completed-batch causal proof", () => {
       .toBe("tool_batch_activity_event_rejected")
     expect(proveInteractiveDiscoveryListActivity({ ...input, events: [{ ...fixture.event, turnId: "foreign-turn" }] }))
       .toBe("tool_batch_activity_event_rejected")
+    expect(proveInteractiveDiscoveryListActivity({ ...input, events: [{ ...fixture.event, correlationId: "foreign-turn" }] }))
+      .toBe("tool_batch_activity_event_rejected")
+    expect(proveInteractiveDiscoveryListActivity({ ...input, events: [{ ...fixture.event, causationId: "unexpected-parent" }] }))
+      .toBe("tool_batch_activity_event_rejected")
+    expect(proveInteractiveDiscoveryListActivity({ ...input, events: [{ ...fixture.event, itemId: "foreign-item" }] }))
+      .toBe("tool_batch_activity_event_rejected")
     expect(proveInteractiveDiscoveryListActivity({ ...input, events: [{ ...fixture.event, actor: "orchestrator" }] }))
       .toBe("tool_batch_activity_event_rejected")
     expect(proveInteractiveDiscoveryListActivity({ ...input, events: [{ ...fixture.event, eventItemTaskId: "foreign-root" }] }))
@@ -170,6 +176,10 @@ describe("interactive discovery completed-batch causal proof", () => {
     expect(proveInteractiveDiscoveryListActivity({ ...input, events: [{ ...fixture.event, activityPayloadOperation: "spawn_subagent" }] }))
       .toBe("tool_batch_activity_event_rejected")
     expect(proveInteractiveDiscoveryListActivity({ ...input, events: [{ ...fixture.event, sequence: "6" }] }))
+      .toBe("tool_batch_activity_call_link_rejected")
+    expect(proveInteractiveDiscoveryListActivity({ ...input, events: [{ ...fixture.event, sequence: "7" }] }))
+      .toBe("tool_batch_activity_call_link_rejected")
+    expect(proveInteractiveDiscoveryListActivity({ ...input, events: [{ ...fixture.event, sequence: "9" }] }))
       .toBe("tool_batch_activity_call_link_rejected")
     expect(proveInteractiveDiscoveryListActivity({ ...input, stepItems: [] })).toBe("tool_batch_activity_item_rejected")
     expect(proveInteractiveDiscoveryListActivity({ ...input, stepItems: [{ ...fixture.proofItem, stepId: "other-step" }] }))
@@ -199,7 +209,7 @@ describe("interactive discovery completed-batch causal proof", () => {
     ["loaded revision mismatch", "tool_batch_loaded_row_revision_mismatch", null, (items: Record<string, unknown>[]) => [{ ...items[0], revision: 3 }, items[1]]],
     ["extra loaded Step item", "tool_batch_loaded_item_count_mismatch", null, (items: Record<string, unknown>[]) => [...items, { ...items[0], id: "extra" }]],
   ] as const)("reports a fixed category for %s", (_label, expected, mutateProof, mutateLoaded) => {
-    const call = { id: "call-item", stepId: "step-1", taskId: scope.rootTaskId, type: "tool_call", status: "completed", phase: null, revision: 2 }
+    const call = { id: "call-item", stepId: "step-1", taskId: scope.rootTaskId, type: "tool_call", status: "completed", phase: null, revision: 1 }
     const result = { ...call, id: "result-item", type: "tool_result" }
     const proof: Record<string, unknown>[] = [call, result, reason]
     const loaded: Record<string, unknown>[] = [call, result]
