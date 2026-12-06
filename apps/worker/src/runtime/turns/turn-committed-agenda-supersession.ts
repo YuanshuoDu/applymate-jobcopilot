@@ -103,7 +103,7 @@ export async function retireCommittedAgendaStep(client: Client, input: AgendaSup
 }
 
 export type AgendaPredecessor = Readonly<{ agendaId: string; closeId: string; agendaSequence: bigint; closedSequence: bigint;
-  receipt: string; steer?: BoundAgendaSteer }>
+  receipt: string; steer?: BoundAgendaSteer; wait?: Readonly<{ id: string; receipt: string }> }>
 
 function agendaClosureRows(events: readonly Row[], scope: PreAgendaScope, stepId: string, type: string, key: string): Row[] {
   return events.filter(event => event.type === type && (event.correlationId === stepId
@@ -111,7 +111,8 @@ function agendaClosureRows(events: readonly Row[], scope: PreAgendaScope, stepId
     || event.idempotencyKey === `turn:${scope.turnId}:event:${key}`))
 }
 
-function completedAgenda(events: readonly Row[], scope: PreAgendaScope, step: PreAgendaStep): AgendaPredecessor | null {
+function completedAgenda(events: readonly Row[], scope: PreAgendaScope, step: PreAgendaStep,
+  expectedStatus: "completed" | "waiting_for_dependency" = "completed"): AgendaPredecessor | null {
   const agendaKey = cognitiveAgendaReceiptIdempotencyKey(step.id), closeKey = "step-completed:" + step.id
   if (!agendaKey) return null
   const agendas = agendaClosureRows(events, scope, step.id, COGNITIVE_AGENDA_EVENT_TYPE, agendaKey)
@@ -123,13 +124,68 @@ function completedAgenda(events: readonly Row[], scope: PreAgendaScope, step: Pr
   const body = close.payload as Row | null
   if (!body) return null
   const keys = Object.keys(body).sort().join(",")
-  if (body.stepId !== step.id || body.taskId !== scope.rootTaskId || body.status !== "completed"
-    || (keys !== "status,stepId,taskId" && !(keys === "status,stepId,taskId,toolCallCount"
-      && Number.isSafeInteger(body.toolCallCount) && Number(body.toolCallCount) >= 0))) return null
+  if (body.stepId !== step.id || body.taskId !== scope.rootTaskId || body.status !== expectedStatus
+    || (keys !== "status,stepId,taskId,toolCallCount" && !(expectedStatus === "completed" && keys === "status,stepId,taskId"))
+    || Object.hasOwn(body, "toolCallCount") && (!Number.isSafeInteger(body.toolCallCount) || Number(body.toolCallCount) < (expectedStatus === "completed" ? 0 : 1))) return null
   const agendaSequence = preAgendaSequence(agenda.sequence), closedSequence = preAgendaSequence(close.sequence)
   if (agendaSequence === null || closedSequence === null || closedSequence <= agendaSequence) return null
   const payload = (agenda.payload as { payload?: unknown } | null)?.payload ?? agenda.payload
   return { agendaId: agenda.id, closeId: close.id, agendaSequence, closedSequence, receipt: canonicalJson(payload) }
+}
+
+const MAX_WAIT_TARGETS = 8, MAX_WAIT_TIMEOUT_MS = 24 * 60 * 60 * 1_000
+const TERMINAL_WAIT_TASKS = new Set(["completed", "failed", "interrupted", "cancelled", "closed", "passed", "skipped"])
+const VALID_WAIT_TASKS = new Set(["queued", "running", "retrying", "waiting", "waiting_for_user", ...TERMINAL_WAIT_TASKS])
+function recordValue(value: unknown): Row | null {
+  const parsed = typeof value === "string" ? (() => { try { return JSON.parse(value) as unknown } catch { return null } })() : value
+  return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Row : null
+}
+function waitDate(value: unknown): string | null {
+  const parsed = value instanceof Date ? value : new Date(String(value))
+  return Number.isFinite(parsed.getTime()) ? parsed.toISOString() : null
+}
+function waitIds(value: unknown): string[] | null {
+  const parsed = typeof value === "string" ? (() => { try { return JSON.parse(value) as unknown } catch { return null } })() : value
+  return Array.isArray(parsed) && parsed.length <= MAX_WAIT_TARGETS
+    && parsed.every(item => typeof item === "string" && item.trim() === item && item.length > 0 && item.length <= 256)
+    && new Set(parsed).size === parsed.length ? ([...parsed] as string[]).sort() : null
+}
+function committedWait(row: Row, scope: PreAgendaScope, step: PreAgendaStep): { id: string; receipt: string } | null {
+  const targets = waitIds(row.targetTaskIds), matched = waitIds(row.matchedTaskIds)
+  const stored = recordValue(row.result), request = recordValue(stored?.request), outcome = recordValue(stored?.outcome)
+  if (!targets || targets.length === 0 || !matched || !outcome || !request || Object.keys(stored ?? {}).sort().join(",") !== "outcome,request"
+    || !["all", "any"].includes(String(row.mode)) || row.status !== "ready" || !row.suspendedAt || !row.resolvedAt || !row.consumedAt
+    || row.userId !== scope.userId || row.sessionId !== scope.sessionId || row.turnId !== scope.turnId
+    || row.parentTaskId !== scope.rootTaskId || row.stepId !== step.id || typeof row.id !== "string" || !row.id || row.id.trim() !== row.id || row.id.length > 256
+    || typeof row.idempotencyKey !== "string" || !row.idempotencyKey || row.idempotencyKey.trim() !== row.idempotencyKey || row.idempotencyKey.length > 256
+    || matched.some(id => !targets.includes(id)) || matched.length === 0 || row.mode === "all" && matched.length !== targets.length) return null
+  const deadlineAt = waitDate(row.deadlineAt), suspendedAt = waitDate(row.suspendedAt), resolvedAt = waitDate(row.resolvedAt), consumedAt = waitDate(row.consumedAt)
+  if (Object.keys(request).sort().join(",") !== "mode,targetTaskIds,timeoutMs" || request.mode !== row.mode
+    || !Number.isSafeInteger(request.timeoutMs) || Number(request.timeoutMs) < 1 || Number(request.timeoutMs) > MAX_WAIT_TIMEOUT_MS
+    || canonicalJson(waitIds(request.targetTaskIds)) !== canonicalJson(targets)
+    || !deadlineAt || !suspendedAt || !resolvedAt || !consumedAt
+    || Date.parse(suspendedAt) > Date.parse(resolvedAt) || Date.parse(resolvedAt) > Date.parse(deadlineAt) || Date.parse(consumedAt) < Date.parse(resolvedAt)
+    || Object.keys(outcome).sort().join(",") !== "deadlineAt,matchedTaskIds,status,taskIds,tasks,waitId"
+    || outcome.waitId !== row.id || outcome.status !== "ready"
+    || outcome.deadlineAt !== deadlineAt || canonicalJson(waitIds(outcome.taskIds)) !== canonicalJson(targets)
+    || canonicalJson(waitIds(outcome.matchedTaskIds)) !== canonicalJson(matched)
+    || !Array.isArray(outcome.tasks) || outcome.tasks.length !== targets.length) return null
+  const tasks = outcome.tasks.map(recordValue)
+  if (tasks.some(task => !task || Object.keys(task).sort().join(",") !== "failureReason,result,role,status,taskId"
+    || typeof task.taskId !== "string" || !targets.includes(task.taskId) || typeof task.status !== "string" || !VALID_WAIT_TASKS.has(task.status)
+    || typeof task.role !== "string" || !task.role.trim() || !(task.failureReason === null || typeof task.failureReason === "string"))
+    || new Set(tasks.map(task => task?.taskId)).size !== targets.length) return null
+  const terminal = tasks.filter((task): task is Row => !!task && typeof task.status === "string" && TERMINAL_WAIT_TASKS.has(task.status)).map(task => task.taskId).sort()
+  if (canonicalJson(terminal) !== canonicalJson(matched)) return null
+  return { id: row.id, receipt: canonicalJson({ id: row.id, mode: row.mode, request, outcome, targetTaskIds: targets, matchedTaskIds: matched, suspendedAt, resolvedAt, consumedAt }) }
+}
+async function readCommittedAgendaWaitPredecessor(client: Client, scope: PreAgendaScope, step: PreAgendaStep) {
+  const result = await client.query<Row>(`SELECT "id", "userId", "sessionId", "turnId", "parentTaskId", "stepId", "idempotencyKey", "targetTaskIds", "mode",
+      "status", "deadlineAt", "matchedTaskIds", "result", "suspendedAt", "resolvedAt", "consumedAt"
+    FROM "agent_wait_conditions" WHERE "userId" = $1 AND "sessionId" = $2 AND "turnId" = $3
+      AND "parentTaskId" = $4 AND "stepId" = $5 ORDER BY "id" LIMIT 2 FOR SHARE`,
+  [scope.userId, scope.sessionId, scope.turnId, scope.rootTaskId, step.id])
+  return result.rows.length === 1 ? committedWait(result.rows[0]!, scope, step) : null
 }
 
 /** Validates the closed receipt and its exact user acceptance, pending or already claimed by the adjacent successor. */
@@ -158,6 +214,11 @@ async function readRetiredAgenda(
 export async function readAgendaPredecessor(client: Client, scope: PreAgendaScope, row: Row | undefined, previous: PreAgendaStep,
   events: readonly Row[], successor?: PreAgendaStep): Promise<AgendaPredecessor | null> {
   if (row?.status === "completed" && row.errorCode === null) return completedAgenda(events, scope, previous)
+  if (row?.status === "waiting_for_tool" && row.errorCode === null && row.finishReason === "tool_calls") {
+    const closure = completedAgenda(events, scope, previous, "waiting_for_dependency")
+    const wait = closure && await readCommittedAgendaWaitPredecessor(client, scope, previous)
+    return closure && wait ? { ...closure, wait } : null
+  }
   return supersededAgendaStep(row) ? readRetiredAgenda(client, scope, row, previous, events, successor) : null
 }
 

@@ -340,4 +340,19 @@ describe("committed agenda private reopening proof", () => {
       expect(Object.isFrozen(staged?.proof.previousReceipt)).toBe(true)
     } finally { predecessorMock.mockReset() }
   })
+  it("rejects a pre-model proof when the consumed ready-wait receipt drifts on recheck", async () => {
+    const previous = { id: "step-a", ordinal: 0, cursor: 3n, inputIds: ["original"] }
+    const priorContext = { ...context, stepId: previous.id, inputThroughSequence: previous.cursor, consumedInputIds: previous.inputIds }
+    const prior = buildCognitiveAgendaStepReceipt({ ...receiptInputAt(), scope: priorContext, context: priorContext,
+      agenda: buildCognitiveActionAgenda(priorContext), inputThroughSequence: previous.cursor, consumedInputIds: previous.inputIds })!
+    const closure = (waitReceipt: string) => ({ agendaId: "previous-agenda", closeId: "wait-close",
+      agendaSequence: 4n, closedSequence: 5n, receipt: JSON.stringify(prior), wait: { id: "wait-1", receipt: waitReceipt } })
+    predecessorMock.mockResolvedValueOnce({ step: previous, closure: closure("first" as string) })
+      .mockResolvedValueOnce({ step: previous, closure: closure("changed" as string) })
+    const priorRow = { ...previous, taskId: scope.rootTaskId, status: "waiting_for_tool", errorCode: null,
+      finishReason: "tool_calls", attempt: 1, inputThroughSequence: previous.cursor.toString(), consumedInputIds: previous.inputIds }
+    try {
+      await expect(prepareCommittedAgendaStep(clientWithModel().client, resumeScope, [priorRow, stepRow], receipt)).resolves.toBeNull()
+    } finally { predecessorMock.mockReset() }
+  })
 })

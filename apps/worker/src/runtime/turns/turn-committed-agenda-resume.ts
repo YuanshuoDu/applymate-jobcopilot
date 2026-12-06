@@ -153,7 +153,7 @@ function sameStep(left: PreAgendaStep, right: PreAgendaStep): boolean {
 function sameClosure(left: AgendaPredecessor, right: AgendaPredecessor): boolean {
   return left.agendaId === right.agendaId && left.closeId === right.closeId && left.agendaSequence === right.agendaSequence
     && left.closedSequence === right.closedSequence && left.receipt === right.receipt && left.steer?.id === right.steer?.id
-    && left.steer?.eventId === right.steer?.eventId && left.steer?.itemId === right.steer?.itemId && left.steer?.sequence === right.steer?.sequence
+    && left.steer?.eventId === right.steer?.eventId && left.steer?.itemId === right.steer?.itemId && left.steer?.sequence === right.steer?.sequence && left.wait?.id === right.wait?.id && left.wait?.receipt === right.wait?.receipt
 }
 async function recheckResume(client: QueryClient, data: ResumeData, expectedSteer?: BoundAgendaSteer, allowExpiredPriorRootLease = false): Promise<boolean> {
   const { scope, latest, previous, closure, agenda } = data

@@ -86,6 +86,44 @@ describe("exact committed agenda supersession", () => {
     expect(query.mock.calls[1]?.[0]).toContain(`event."payload"->'payload'->>'stepId' = $3`)
   })
 
+  it("accepts a waiting predecessor only with its exact consumed ready Root wait", async () => {
+    const deadlineAt = new Date("2026-12-01T00:00:30.000Z")
+    const waitingStep = { ...step, taskId: owner.rootTaskId, attempt: 1, inputThroughSequence: "9", consumedInputIds: step.inputIds,
+      status: "waiting_for_tool", errorCode: null, finishReason: "tool_calls", inputTokens: 17, outputTokens: 4, estimatedCostUsd: 0 }
+    const close = { ...agendaRow, id: "wait-close", type: "step.completed", sequence: "12",
+      idempotencyKey: `turn:${owner.turnId}:event:step-completed:${step.id}`,
+      payload: { stepId: step.id, taskId: owner.rootTaskId, status: "waiting_for_dependency", toolCallCount: 1 } }
+    const wait = {
+      id: "wait-1", userId: owner.userId, sessionId: owner.sessionId, turnId: owner.turnId, parentTaskId: owner.rootTaskId,
+      stepId: step.id, idempotencyKey: "root-wait-call", targetTaskIds: ["scout-a"], mode: "all", status: "ready", deadlineAt,
+      matchedTaskIds: ["scout-a"], result: { request: { targetTaskIds: ["scout-a"], mode: "all", timeoutMs: 1_000 }, outcome: {
+        waitId: "wait-1", status: "ready", taskIds: ["scout-a"], deadlineAt: deadlineAt.toISOString(), matchedTaskIds: ["scout-a"],
+        tasks: [{ taskId: "scout-a", status: "completed", role: "scout", result: null, failureReason: null }],
+      } }, suspendedAt: new Date("2026-12-01T00:00:00.000Z"), resolvedAt: new Date("2026-12-01T00:00:10.000Z"),
+      consumedAt: new Date("2026-12-01T00:00:11.000Z"),
+    }
+    const load = async (waitRows: readonly unknown[], closeEvent = close) => {
+      const query = vi.fn(async (sql: string, _values?: unknown[]) => ({ rows: sql.includes('FROM "agent_steps" WHERE') ? [waitingStep]
+        : sql.includes('FROM "agent_events" AS event') ? [agendaRow, closeEvent]
+          : sql.includes('FROM "agent_wait_conditions"') ? waitRows : [] }))
+      return { result: await readStoredAgendaPredecessor({ query } as unknown as Pick<pg.PoolClient, "query">, owner, step.id), query }
+    }
+    const exact = await load([wait])
+    expect(exact.result?.closure).toMatchObject({ agendaId: agenda.eventId, closeId: close.id, wait: { id: wait.id } })
+    const waitRead = exact.query.mock.calls.find(([sql]) => sql.includes('FROM "agent_wait_conditions"'))
+    expect(waitRead?.[0]).toContain("LIMIT 2 FOR SHARE")
+    expect(waitRead?.[1]).toEqual([owner.userId, owner.sessionId, owner.turnId, owner.rootTaskId, step.id])
+    for (const waitRows of [[], [wait, { ...wait, id: "duplicate" }], [{ ...wait, consumedAt: null }],
+      [{ ...wait, consumedAt: new Date("2026-12-01T00:00:09.000Z") }],
+      [{ ...wait, userId: "foreign" }], [{ ...wait, sessionId: "foreign" }], [{ ...wait, turnId: "foreign" }],
+      [{ ...wait, parentTaskId: "foreign" }], [{ ...wait, stepId: "foreign" }],
+      [{ ...wait, result: { ...wait.result, outcome: { ...wait.result.outcome, waitId: "other" } } }],
+      [{ ...wait, result: { ...wait.result, outcome: { ...wait.result.outcome, deadlineAt: "2026-12-01T00:00:31.000Z" } } }]]) {
+      expect((await load(waitRows)).result).toBeNull()
+    }
+    expect((await load([wait], { ...close, payload: { ...close.payload, status: "completed" } })).result).toBeNull()
+  })
+
   it("reconstructs only the exact retired Step and its pending accepted steer", async () => {
     const retiredStep = { ...step, taskId: owner.rootTaskId, attempt: 1, inputThroughSequence: "9", consumedInputIds: step.inputIds,
       status: "interrupted", errorCode: "agenda_superseded_by_steer", finishReason: null, inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 }
