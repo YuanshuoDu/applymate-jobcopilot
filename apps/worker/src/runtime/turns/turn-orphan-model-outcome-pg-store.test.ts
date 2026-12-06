@@ -214,11 +214,13 @@ describe("private orphan model outcome PostgreSQL adapter", () => {
       'FOREIGN KEY ("rootTaskId", "turnId", "sessionId") REFERENCES "sub_agent_tasks"("id", "turnId", "sessionId") ON DELETE CASCADE',
       'FOREIGN KEY ("stepId", "turnId", "sessionId") REFERENCES "agent_steps"("id", "turnId", "sessionId") ON DELETE CASCADE',
       "ENABLE ROW LEVEL SECURITY", "current_setting('app.user_id', true)",
-      'GRANT SELECT, INSERT ON TABLE "agent_orphan_model_outcomes"',
+      'GRANT SELECT ON TABLE "agent_orphan_model_outcomes"',
       'GRANT UPDATE ("stepId") ON TABLE "agent_orphan_model_outcomes"',
       'WITH CHECK (false)', 'BEFORE UPDATE ON "agent_orphan_model_outcomes"',
     ]
     expect(requiredMigrationFacts.map(fact => migration.includes(fact))).toEqual(requiredMigrationFacts.map(() => true))
+    expect(migration.includes('agent_orphan_model_outcomes_tenant_insert')).toBe(false)
+    expect(migration.includes('GRANT INSERT')).toBe(false)
     expect(migration.includes("GRANT DELETE")).toBe(false)
     expect(migration.includes("BEFORE DELETE")).toBe(false)
     expect(migration.includes('"agent_outbox"')).toBe(false)

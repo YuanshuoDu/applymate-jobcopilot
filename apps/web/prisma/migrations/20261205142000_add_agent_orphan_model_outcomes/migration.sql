@@ -93,10 +93,8 @@ CREATE POLICY "agent_orphan_model_outcomes_tenant_select"
   ON "agent_orphan_model_outcomes"
   FOR SELECT
   USING ("userId" = NULLIF(current_setting('app.user_id', true), ''));
-CREATE POLICY "agent_orphan_model_outcomes_tenant_insert"
-  ON "agent_orphan_model_outcomes"
-  FOR INSERT
-  WITH CHECK ("userId" = NULLIF(current_setting('app.user_id', true), ''));
+-- There is deliberately no INSERT policy or candidate INSERT grant yet. No
+-- trusted effect-close writer exists to bind a first write to model.started.
 -- FOR SHARE needs a narrowly-scoped UPDATE privilege for row locking. The
 -- false check and immutable trigger prevent changing any outcome row.
 CREATE POLICY "agent_orphan_model_outcomes_lock_only"
@@ -126,7 +124,7 @@ DO $$
 BEGIN
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'applymate_candidate') THEN
     REVOKE ALL ON TABLE "agent_orphan_model_outcomes" FROM applymate_candidate;
-    GRANT SELECT, INSERT ON TABLE "agent_orphan_model_outcomes" TO applymate_candidate;
+    GRANT SELECT ON TABLE "agent_orphan_model_outcomes" TO applymate_candidate;
     GRANT UPDATE ("stepId") ON TABLE "agent_orphan_model_outcomes" TO applymate_candidate;
   END IF;
 END

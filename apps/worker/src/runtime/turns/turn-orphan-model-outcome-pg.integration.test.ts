@@ -7,7 +7,10 @@ import {
   type OrphanModelOutcomeKey,
   type SealedOrphanModelOutcome,
 } from "./turn-orphan-model-outcome.js"
-import { createPgOrphanModelOutcomePrivateStore } from "./turn-orphan-model-outcome-pg-store.js"
+import {
+  createPgOrphanModelOutcomePrivateStore,
+  OrphanModelOutcomePgStoreError,
+} from "./turn-orphan-model-outcome-pg-store.js"
 
 const DATABASE_NAME = "applymate_agent_brain_ci"
 const EXPECTED_DATABASE_URL = `postgresql://postgres:postgres@127.0.0.1:5432/${DATABASE_NAME}`
@@ -51,6 +54,10 @@ const identities: readonly OrphanModelOutcomeIdentity[] = [
 ]
 const testKey: OrphanModelOutcomeKey = { keyId: `orphan-outcome-test-${suffix}`, bytes: randomBytes(32) }
 const store = createPgOrphanModelOutcomePrivateStore()
+const INSERT_ENVELOPE_SQL = `INSERT INTO "agent_orphan_model_outcomes" (
+    "userId", "sessionId", "turnId", "rootTaskId", "stepId", "attempt", "modelStartedEventId",
+    "leaseOwnerId", "leaseVersion", "leaseStartedAt", "sealedOutcome"
+  ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb)`
 let admin: Pool | undefined
 let candidate: Pool | undefined
 
@@ -127,11 +134,7 @@ async function withCandidate<T>(userId: string, operation: (client: PoolClient) 
 }
 
 async function insertEnvelope(client: PoolClient, identity: OrphanModelOutcomeIdentity, sealed: unknown): Promise<void> {
-  await client.query(`INSERT INTO "agent_orphan_model_outcomes" (
-      "userId", "sessionId", "turnId", "rootTaskId", "stepId", "attempt", "modelStartedEventId",
-      "leaseOwnerId", "leaseVersion", "leaseStartedAt", "sealedOutcome"
-    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb)`,
-  [...identityValues(identity), JSON.stringify(sealed)])
+  await client.query(INSERT_ENVELOPE_SQL, [...identityValues(identity), JSON.stringify(sealed)])
 }
 
 function pgErrorField(error: unknown, field: "code" | "constraint"): unknown {
@@ -161,6 +164,25 @@ async function expectCandidateMutationDenied(
     client.release()
   }
   expect(pgErrorField(failure, "code")).toBe(expectedCode)
+}
+
+async function expectCandidateStorePersistDenied(
+  userId: string, identity: OrphanModelOutcomeIdentity, sealed: SealedOrphanModelOutcome,
+): Promise<void> {
+  const client = await candidate!.connect()
+  try {
+    await beginCandidate(client, userId)
+    await client.query("SAVEPOINT candidate_outcome_insert")
+    let failure: unknown
+    try { await store.persistInEffectCloseTransaction({ transaction: client, identity, sealed }) } catch (error: unknown) { failure = error }
+    await client.query("ROLLBACK TO SAVEPOINT candidate_outcome_insert")
+    await client.query("RELEASE SAVEPOINT candidate_outcome_insert")
+    expect(failure instanceof OrphanModelOutcomePgStoreError ? failure.code : null)
+      .toBe("orphan_model_outcome_store_unavailable")
+  } finally {
+    await client.query("ROLLBACK").catch(() => undefined)
+    client.release()
+  }
 }
 
 async function expectAdminUpdateTriggerDenied(sql: string, values: readonly unknown[] = []): Promise<void> {
@@ -205,7 +227,7 @@ describePg("private orphan model outcome storage on disposable PostgreSQL", () =
     await admin.end()
   })
 
-  it("checks envelope shape, candidate permissions, same-Step races, tenant isolation, and cascades", async () => {
+  it("keeps candidate first writes closed and preserves read isolation and Step uniqueness", async () => {
     const [identityA, identityB] = identities as [OrphanModelOutcomeIdentity, OrphanModelOutcomeIdentity]
     const sealedA = seal(identityA)
     const sealedB = seal(identityB)
@@ -218,13 +240,17 @@ describePg("private orphan model outcome storage on disposable PostgreSQL", () =
         has_column_privilege('applymate_candidate', 'agent_orphan_model_outcomes', 'sealedOutcome', 'UPDATE') AS "canRewriteEnvelope",
         has_table_privilege('applymate_candidate', 'agent_orphan_model_outcomes', 'DELETE') AS "canDelete",
         has_table_privilege('applymate_candidate', 'agent_orphan_model_outcomes', 'TRUNCATE') AS "canTruncate"`)
-    expect(privileges.rows[0]).toEqual({ canSelect: true, canInsert: true, canLockByStep: true,
+    expect(privileges.rows[0]).toEqual({ canSelect: true, canInsert: false, canLockByStep: true,
       canRewriteEnvelope: false, canDelete: false, canTruncate: false })
     const rls = await admin!.query<{ rowSecurity: boolean }>(
       `SELECT relrowsecurity AS "rowSecurity" FROM pg_class WHERE oid = 'public.agent_orphan_model_outcomes'::regclass`)
     expect(rls.rows[0]?.rowSecurity).toBe(true)
 
-    await withCandidate(identityB.userId, async client => {
+    // The admin fixture connection checks only table constraints and seeds a
+    // row for read-isolation coverage; it is not a trusted runtime writer.
+    const seedClient = await admin!.connect()
+    try {
+      await seedClient.query("BEGIN")
       const invalid = [
         { ...sealedB, keyId: null },
         { ...sealedB, keyId: 17 },
@@ -238,26 +264,43 @@ describePg("private orphan model outcome storage on disposable PostgreSQL", () =
         { ...sealedB, keyId: "\u00a0key-id" },
         { ...sealedB, unexpected: true },
       ]
-      for (const envelope of invalid) await expectEnvelopeCheckFailure(client, identityB, envelope)
-      await insertEnvelope(client, identityB, sealedB)
-    })
+      for (const envelope of invalid) await expectEnvelopeCheckFailure(seedClient, identityB, envelope)
+      await insertEnvelope(seedClient, identityB, sealedB)
+      await seedClient.query("COMMIT")
+    } catch (error: unknown) {
+      await seedClient.query("ROLLBACK").catch(() => undefined)
+      throw error
+    } finally { seedClient.release() }
     expect(await outcomeCount(identityB.stepId)).toBe(1)
+
+    const poisonEnvelope = { ...sealedA, ciphertext: "AA" }
+    await expectCandidateMutationDenied(identityA.userId, INSERT_ENVELOPE_SQL,
+      [...identityValues(identityA), JSON.stringify(poisonEnvelope)])
+    await expectCandidateStorePersistDenied(identityA.userId, identityA, sealedA)
+    expect(await outcomeCount(identityA.stepId)).toBe(0)
+
+    await withCandidate(identityB.userId, async client => {
+      const readB = await store.readInRecoveryTransaction({ transaction: client, identity: identityB })
+      expect(sameSealedEnvelope(readB, sealedB)).toBe(true)
+    })
     await withCandidate(identityA.userId, async client => {
       const foreign = await client.query(`SELECT "stepId" FROM "agent_orphan_model_outcomes" WHERE "stepId" = $1`, [identityB.stepId])
       expect(foreign.rows).toEqual([])
     })
 
-    const first = await candidate!.connect()
-    const second = await candidate!.connect()
+    // The two admin transactions below exercise ON CONFLICT serialization
+    // only. They are not a production authority or an approved insert path.
+    const first = await admin!.connect()
+    const second = await admin!.connect()
     const competingA = seal(identityA)
     expect(competingA.nonce !== sealedA.nonce).toBe(true)
     let firstTransactionOpen = false
     let secondTransactionOpen = false
     let pendingSecond: Promise<"inserted" | "same" | "conflict"> | undefined
     try {
-      await beginCandidate(first, identityA.userId)
+      await first.query("BEGIN")
       firstTransactionOpen = true
-      await beginCandidate(second, identityA.userId)
+      await second.query("BEGIN")
       secondTransactionOpen = true
       const firstPid = (await first.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0]?.pid
       const secondPid = (await second.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0]?.pid
@@ -280,13 +323,20 @@ describePg("private orphan model outcome storage on disposable PostgreSQL", () =
     const storedA = await withCandidate(identityA.userId, client =>
       store.readInRecoveryTransaction({ transaction: client, identity: identityA }))
     expect(sameSealedEnvelope(storedA, sealedA)).toBe(true)
-    expect(await withCandidate(identityA.userId, client =>
-      store.persistInEffectCloseTransaction({ transaction: client, identity: identityA, sealed: sealedA }))).toBe("same")
+    const exactReplayClient = await admin!.connect()
+    try {
+      expect(await store.persistInEffectCloseTransaction({
+        transaction: exactReplayClient, identity: identityA, sealed: sealedA,
+      })).toBe("same")
+    } finally { exactReplayClient.release() }
 
     const changedAttempt = { ...identityA, attempt: identityA.attempt + 1 }
-    expect(await withCandidate(identityA.userId, client => store.persistInEffectCloseTransaction({
-      transaction: client, identity: changedAttempt, sealed: seal(changedAttempt),
-    }))).toBe("conflict")
+    const driftClient = await admin!.connect()
+    try {
+      expect(await store.persistInEffectCloseTransaction({
+        transaction: driftClient, identity: changedAttempt, sealed: seal(changedAttempt),
+      })).toBe("conflict")
+    } finally { driftClient.release() }
 
     await withCandidate(identityA.userId, async client => {
       const readA = await store.readInRecoveryTransaction({ transaction: client, identity: identityA })
