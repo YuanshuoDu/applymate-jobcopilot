@@ -129,11 +129,25 @@ describe("parked settled Apply phase observation", () => {
     expect(result.error).toBeUndefined()
     expect(result.status).toBe(0)
     const sample = JSON.parse(result.stdout)
-    expect(sample).toMatchObject({ state: "exact", referenced: 1, origins: { node_runtime: 1 } })
+    expect(sample).toMatchObject({ state: "exact", referenced: 1, observed: 1, origins: { node_runtime: 1 } })
     expect(Object.keys(sample.origins).sort()).toEqual(["bullmq", "ioredis", "node_runtime", "other", "parked_fixture",
       "postgres", "reviewed_transport", "settled_publisher", "submit_publisher", "wake_consumer"].sort())
     expect(result.stdout).not.toContain(".test.ts")
     expect(result.stderr).toBe("")
+  })
+
+  it("preserves saturated counts when the timer snapshot cannot be reconciled", async () => {
+    const { spawnSync } = await import("node:child_process")
+    const moduleUrl = new URL("./application-task-full-loop.parked-settled-apply-observation.fixture.mjs", import.meta.url).href
+    const script = `import { startParkedSettledTimeoutOriginObserver as start } from ${JSON.stringify(moduleUrl)};
+      const observer = start(() => []), timer = setTimeout(() => undefined, 10000), sample = observer.snapshot();
+      clearTimeout(timer); observer.close(); process.stdout.write(JSON.stringify(sample));`
+    const result = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 5_000 })
+    expect(result.error).toBeUndefined()
+    expect(result.status).toBe(0)
+    const sample = JSON.parse(result.stdout)
+    expect(sample).toMatchObject({ state: "ambiguous", referenced: 1, observed: 0 })
+    expect(Object.values(sample.origins).every((count: unknown) => count === 0)).toBe(true)
   })
 
   it("lets an otherwise idle child exit without waiting for either sample", async () => {

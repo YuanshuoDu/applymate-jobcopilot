@@ -510,7 +510,8 @@ function isSaturatedResourceCount(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= 2
 }
 type ParkedSettledTimeoutOriginSample = Readonly<{ stage: string; snapshot: Readonly<{
-  state: "exact" | "ambiguous"; referenced: number; origins: Readonly<Record<typeof PARKED_SETTLED_TIMEOUT_ORIGIN_LABELS[number], number>>
+  state: "exact" | "ambiguous"; referenced: number; observed: number
+  origins: Readonly<Record<typeof PARKED_SETTLED_TIMEOUT_ORIGIN_LABELS[number], number>>
 }> }>
 function parseParkedSettledTimeoutOrigins(line: unknown): ParkedSettledTimeoutOriginSample | null {
   if (typeof line !== "string" || !line.startsWith(PARKED_SETTLED_TIMEOUT_ORIGINS_PREFIX) || line.length > 512) return null
@@ -521,12 +522,13 @@ function parseParkedSettledTimeoutOrigins(line: unknown): ParkedSettledTimeoutOr
   try { value = JSON.parse(encoded) } catch { return null }
   const row = jsonRecord(value), labels = [...PARKED_SETTLED_TIMEOUT_ORIGIN_LABELS]
   const origins = jsonRecord(row?.origins)
-  const keys = ["state", "referenced", "origins"]
+  const keys = ["state", "referenced", "observed", "origins"]
   const named = [...encoded.matchAll(/"([^"\\]*)"\s*:/g)].map(match => match[1])
   if (!row || Object.keys(row).sort().join(",") !== keys.sort().join(",") || named.length !== keys.length + labels.length
     || new Set(named).size !== named.length || named.some(name => !keys.includes(name!) && !labels.includes(name as typeof labels[number]))
     || !origins || Object.keys(origins).sort().join(",") !== [...labels].sort().join(",")
-    || row.state !== "exact" && row.state !== "ambiguous" || !isSaturatedResourceCount(row.referenced)) return null
+    || row.state !== "exact" && row.state !== "ambiguous" || !isSaturatedResourceCount(row.referenced)
+    || !isSaturatedResourceCount(row.observed)) return null
   const counts = {} as Record<typeof PARKED_SETTLED_TIMEOUT_ORIGIN_LABELS[number], number>
   for (const label of labels) {
     const count = origins[label]
@@ -535,9 +537,10 @@ function parseParkedSettledTimeoutOrigins(line: unknown): ParkedSettledTimeoutOr
   }
   const sum = labels.reduce((total, label) => total + counts[label], 0)
   const referenced = row.referenced
-  if (row.state === "ambiguous" && (referenced !== 0 || sum !== 0)
-    || row.state === "exact" && (sum < referenced || referenced < 2 && sum !== referenced)) return null
-  return { stage, snapshot: { state: row.state, referenced, origins: counts } }
+  const observed = row.observed
+  if (row.state === "ambiguous" && sum !== 0
+    || row.state === "exact" && (observed !== referenced || sum < referenced || referenced < 2 && sum !== referenced)) return null
+  return { stage, snapshot: { state: row.state, referenced, observed, origins: counts } }
 }
 function projectParkedSettledTimeoutOrigins(lines: readonly string[] | undefined) {
   const markers = (lines ?? []).filter(line => line.startsWith(PARKED_SETTLED_TIMEOUT_ORIGINS_PREFIX))
@@ -1130,7 +1133,7 @@ describe("Parked settled shutdown stage projection", () => {
   it("projects only fixed labels for referenced timeout origins", () => {
     const origins = Object.fromEntries(PARKED_SETTLED_TIMEOUT_ORIGIN_LABELS.map(label => [label, 0]))
     origins.parked_fixture = 1
-    const snapshot = { state: "exact", referenced: 1, origins }
+    const snapshot = { state: "exact", referenced: 1, observed: 1, origins }
     const line = `${PARKED_SETTLED_TIMEOUT_ORIGINS_PREFIX}last_chance ${JSON.stringify(snapshot)}`
     const sanitized = sanitizeParkedSettledApplyWorkerLine(line)
     expect(sanitized).toBe(line)
@@ -1140,11 +1143,18 @@ describe("Parked settled shutdown stage projection", () => {
     ] })
     expect(projectParkedSettledTimeoutOrigins([sanitized, sanitized])).toEqual({ state: "ambiguous", samples: [] })
     expect(projectParkedSettledTimeoutOrigins([])).toEqual({ state: "not_observed", samples: [] })
+    const countMismatch = { state: "ambiguous", referenced: 1, observed: 0,
+      origins: Object.fromEntries(PARKED_SETTLED_TIMEOUT_ORIGIN_LABELS.map(label => [label, 0])) }
+    const mismatchLine = `${PARKED_SETTLED_TIMEOUT_ORIGINS_PREFIX}nomination_pool_close ${JSON.stringify(countMismatch)}`
+    expect(projectParkedSettledTimeoutOrigins([sanitizeParkedSettledApplyWorkerLine(mismatchLine)])).toEqual({ state: "exact", samples: [
+      { stage: "nomination_pool_close", snapshot: countMismatch },
+    ] })
 
     const malformed = [
       `${PARKED_SETTLED_TIMEOUT_ORIGINS_PREFIX}private_stage ${JSON.stringify(snapshot)}`,
       `${PARKED_SETTLED_TIMEOUT_ORIGINS_PREFIX}last_chance ${JSON.stringify({ ...snapshot, processId: "secret" })}`,
       `${PARKED_SETTLED_TIMEOUT_ORIGINS_PREFIX}last_chance ${JSON.stringify({ ...snapshot, referenced: 3 })}`,
+      `${PARKED_SETTLED_TIMEOUT_ORIGINS_PREFIX}last_chance ${JSON.stringify({ ...snapshot, observed: 3 })}`,
       `${PARKED_SETTLED_TIMEOUT_ORIGINS_PREFIX}last_chance {"state":"exact","referenced":1,"origins":{"other":1,"other":0}}`,
       `${PARKED_SETTLED_TIMEOUT_ORIGINS_PREFIX}last_chance ${"x".repeat(520)}`,
     ]

@@ -96,7 +96,7 @@ const timeoutOrigin = stack => {
 let activeTimeoutObserver
 
 /** Observes live referenced Timeout origins with fixed labels; the hook adds no handles. */
-export function startParkedSettledTimeoutOriginObserver() {
+export function startParkedSettledTimeoutOriginObserver(getResources = () => process.getActiveResourcesInfo()) {
   const active = new Map()
   let exact = true
   const hook = createHook({
@@ -114,6 +114,7 @@ export function startParkedSettledTimeoutOriginObserver() {
     snapshot() {
       const origins = Object.fromEntries(timeoutOrigins.map(origin => [origin, 0]))
       let referenced = 0
+      let observed = 0
       try {
         for (const entry of active.values()) {
           const hasRef = entry.resource.hasRef()
@@ -122,11 +123,11 @@ export function startParkedSettledTimeoutOriginObserver() {
           referenced++
           origins[entry.origin] = Math.min(2, origins[entry.origin] + 1)
         }
-        const reportedTimeouts = process.getActiveResourcesInfo().filter(name => name === "Timeout").length
-        if (Math.min(2, reportedTimeouts) !== Math.min(2, referenced)) exact = false
+        observed = getResources().filter(name => name === "Timeout").length
+        if (Math.min(2, observed) !== Math.min(2, referenced)) exact = false
       } catch { exact = false }
-      return exact ? { state: "exact", referenced: Math.min(2, referenced), origins }
-        : { state: "ambiguous", referenced: 0, origins: Object.fromEntries(timeoutOrigins.map(origin => [origin, 0])) }
+      return { state: exact ? "exact" : "ambiguous", referenced: Math.min(2, referenced), observed: Math.min(2, observed),
+        origins: exact ? origins : Object.fromEntries(timeoutOrigins.map(origin => [origin, 0])) }
     },
     close() {
       hook.disable()
