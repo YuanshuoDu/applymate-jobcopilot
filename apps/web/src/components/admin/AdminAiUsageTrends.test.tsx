@@ -102,6 +102,28 @@ describe('parseUsageAccountingResponse', () => {
     expect(parseUsageAccountingResponse(mismatchAboveAbsoluteCap)).toBeNull()
   })
 
+  it('rejects duplicate trend days and provider/model keys after aggregate totals reconcile', () => {
+    const summary = {
+      calls: 6, errors: 2, errorRate: 33.3, costUsd: null,
+      costObservation: { knownTotal: 0.03, unknownCount: 4 },
+    }
+    const duplicateDay = {
+      ...usage,
+      summary,
+      trend: [usage.trend[0], { ...usage.trend[0], calls: 3, errors: 1 }],
+      providers: [{ ...usage.providers[0], calls: 6, errors: 2, costObservation: summary.costObservation }],
+    }
+    const duplicateProvider = {
+      ...usage,
+      summary,
+      trend: [{ ...usage.trend[0], calls: 6, errors: 2, costObservation: summary.costObservation }],
+      providers: [usage.providers[0], { ...usage.providers[0] }],
+    }
+
+    expect(parseUsageAccountingResponse(duplicateDay)).toBeNull()
+    expect(parseUsageAccountingResponse(duplicateProvider)).toBeNull()
+  })
+
   it('rejects missing evidence and inconsistent cost, counts, dates, and finite-number constraints', () => {
     const missing = { ...usage, summary: { ...usage.summary, costObservation: undefined } }
     const costMismatch = { ...usage, trend: usage.trend.map(row => ({ ...row, cost: 0 })) }
