@@ -22098,8 +22098,10 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         throw new Error("Killed Root Worker no longer owned the exact live Turn lease")
       }
       const rootLeaseAtCut = await pool!.query<{ status: string; attemptCount: number; leaseOwner: string | null;
-        leaseExpiresAt: Date | null; interruptRequestedAt: Date | null }>(
-        `SELECT "status", "attemptCount", "leaseOwner", "leaseExpiresAt", "interruptRequestedAt"
+        leaseExpiresAt: Date | null; interruptRequestedAt: Date | null; failureReason: string | null;
+        completedAt: Date | null; closedAt: Date | null; nextAttemptAt: Date | null }>(
+        `SELECT "status", "attemptCount", "leaseOwner", "leaseExpiresAt", "interruptRequestedAt",
+           "failureReason", "completedAt", "closedAt", "nextAttemptAt"
          FROM "sub_agent_tasks" WHERE "id"=$1 AND "sessionId"=$2 AND "turnId"=$3
            AND "rootTaskId"=$1 AND "parentTaskId" IS NULL AND "role"='orchestrator' AND "taskType"='root'`,
         [rootTaskId, value.sessionId, value.turnId])
@@ -22108,7 +22110,9 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         || rootLeaseAtCutRow.attemptCount !== 1 || rootLeaseAtCutRow.leaseOwner !== latestTurnAtCrash.leaseOwnerId
         || !(rootLeaseAtCutRow.leaseExpiresAt instanceof Date) || rootLeaseAtCutRow.leaseExpiresAt.getTime() <= Date.now()
         || rootLeaseAtCutRow.leaseExpiresAt.getTime() !== latestTurnAtCrash.leaseExpiresAt.getTime()
-        || rootLeaseAtCutRow.interruptRequestedAt !== null) {
+        || rootLeaseAtCutRow.interruptRequestedAt !== null || rootLeaseAtCutRow.failureReason !== null
+        || rootLeaseAtCutRow.completedAt !== null || rootLeaseAtCutRow.closedAt !== null
+        || rootLeaseAtCutRow.nextAttemptAt !== null) {
         throw new Error("Killed Root Worker did not leave its exact synchronized Root lease")
       }
       const expiredTurnLease = await pool!.query(
@@ -22124,7 +22128,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
            AND root."parentTaskId" IS NULL AND root."role" = 'orchestrator' AND root."taskType" = 'root'
            AND root."status" = 'running' AND root."attemptCount" = 1 AND root."leaseOwner" = $4
            AND root."leaseExpiresAt" = $5 AND root."leaseExpiresAt" > clock_timestamp()
-           AND root."interruptRequestedAt" IS NULL
+           AND root."interruptRequestedAt" IS NULL AND root."failureReason" IS NULL
+           AND root."completedAt" IS NULL AND root."closedAt" IS NULL AND root."nextAttemptAt" IS NULL
            AND EXISTS (SELECT 1 FROM "agent_sessions" session WHERE session."id" = $2 AND session."userId" = $6)
            AND EXISTS (SELECT 1 FROM "agent_turns" turn WHERE turn."id" = $3 AND turn."sessionId" = $2
              AND turn."userId" = $6 AND turn."rootTaskId" = $1 AND turn."status" = 'in_progress'
