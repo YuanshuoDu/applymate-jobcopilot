@@ -3054,6 +3054,14 @@ async function seed(
   ])
 }
 
+function taskGraphPrimaryOwnerSeedStatus(
+  env: Readonly<Record<string, string | undefined>>,
+): "queued" | "waiting_for_user" {
+  return env.CI === "true" && (env.AGENT_TASK_GRAPH_PREMODEL_RESTART_CASE === "objective_start"
+    || env.AGENT_TASK_GRAPH_PREMODEL_RESTART_CASE === "interactive_discovery")
+    ? "waiting_for_user" : "queued"
+}
+
 async function activateFixtureTurn(pool: Pool, value: Fixture): Promise<void> {
   const activated = await pool.query(`UPDATE "agent_turns" SET "status" = 'queued', "completedAt" = NULL,
       "leaseOwnerId" = NULL, "leaseExpiresAt" = NULL, "leaseStartedAt" = NULL, "updatedAt" = CURRENT_TIMESTAMP
@@ -11351,6 +11359,18 @@ describe("TaskGraph repair wait model-visible outcome fixture", () => {
 })
 
 describe("TaskGraph fixture lease guard unit", () => {
+  it("parks only the unused shared owner for the exact focused pre-model restart cases", () => {
+    expect(taskGraphPrimaryOwnerSeedStatus({})).toBe("queued")
+    expect(taskGraphPrimaryOwnerSeedStatus({ CI: "false", AGENT_TASK_GRAPH_PREMODEL_RESTART_CASE: "objective_start" }))
+      .toBe("queued")
+    expect(taskGraphPrimaryOwnerSeedStatus({ CI: "true", AGENT_TASK_GRAPH_PREMODEL_RESTART_CASE: "objective_start" }))
+      .toBe("waiting_for_user")
+    expect(taskGraphPrimaryOwnerSeedStatus({ CI: "true", AGENT_TASK_GRAPH_PREMODEL_RESTART_CASE: "interactive_discovery" }))
+      .toBe("waiting_for_user")
+    expect(taskGraphPrimaryOwnerSeedStatus({ CI: "true", AGENT_TASK_GRAPH_PREMODEL_RESTART_CASE: "other" }))
+      .toBe("queued")
+  })
+
   it("rejects a mismatched lease identity before recording its goal", () => {
     const owner = fixture()
     const foreignLease = {
@@ -11445,8 +11465,29 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       redisCommandConnection: redis,
       closeSharedRedisConnections: async () => undefined,
     }))
-    // Each production bootstrap runs database-wide turn recovery; keep inactive fixtures out of its queue scan.
-    await seed(pool, owner)
+    // Each production bootstrap runs database-wide turn recovery; focused restart runs must keep this unused owner parked.
+    const sharedOwnerStatus = taskGraphPrimaryOwnerSeedStatus(process.env)
+    const restartOwners = [objectivePreModelRestartOwner, discoveryRestartOwner]
+    if (sharedOwnerStatus === "waiting_for_user" && restartOwners.some(candidate => candidate.userId === owner.userId
+      || candidate.sessionId === owner.sessionId || candidate.turnId === owner.turnId)) {
+      throw new Error("Focused restart fixture identity aliases the unused shared owner")
+    }
+    await seed(pool, owner, sharedOwnerStatus)
+    if (sharedOwnerStatus === "waiting_for_user") {
+      const parkedOwner = await pool.query<{ status: string; dispatchCount: number }>(
+        `SELECT turn."status", (SELECT COUNT(*)::int FROM "agent_outbox" AS dispatch
+           WHERE dispatch."aggregateId" = turn."sessionId" AND dispatch."topic" = 'agent.turn.dispatch'
+             AND dispatch."idempotencyKey" = 'turn-dispatch:' || turn."id") AS "dispatchCount"
+         FROM "agent_turns" AS turn
+         JOIN "agent_sessions" AS session ON session."id" = turn."sessionId" AND session."userId" = turn."userId"
+         WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3 LIMIT 2`,
+        [owner.turnId, owner.sessionId, owner.userId],
+      )
+      if (parkedOwner.rows.length !== 1 || parkedOwner.rows[0]?.status !== "waiting_for_user"
+        || parkedOwner.rows[0]?.dispatchCount !== 0) {
+        throw new Error("Unused shared TaskGraph owner was not durably parked before focused restart")
+      }
+    }
     await seed(pool, resumeFailureOwner, "waiting_for_user", TASK_GRAPH_FIXTURE_TURN_LIMITS)
     await seed(pool, failureOwner, "waiting_for_user")
     await seed(pool, operationalFailureOwner, "waiting_for_user", TASK_GRAPH_FIXTURE_TURN_LIMITS)

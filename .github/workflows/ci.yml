@@ -1468,6 +1468,7 @@ jobs:
         if: ${{ always() && !cancelled() && steps.worker_integration_build.outcome == 'success' && (steps.task_graph_resume_broad.outcome == 'skipped' || steps.task_graph_resume_broad.outcome == 'failure') }}
         env:
           CI: "true"
+          AGENT_TASK_GRAPH_PREMODEL_RESTART_CASE: objective_start
           DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
           AGENT_RUNTIME_PG_TEST_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
           AGENT_RUNTIME_PG_TEST_DISPOSABLE: "true"
@@ -1514,6 +1515,7 @@ jobs:
         if: ${{ always() && !cancelled() && steps.worker_integration_build.outcome == 'success' }}
         env:
           CI: "true"
+          AGENT_TASK_GRAPH_PREMODEL_RESTART_CASE: interactive_discovery
           AGENT_RUNTIME_PG_TEST_REQUIRED: "true"
           AGENT_TURN_REDIS_TEST_URL: redis://127.0.0.1:6379/15
           AGENT_TURN_REDIS_TEST_DISPOSABLE: "true"
