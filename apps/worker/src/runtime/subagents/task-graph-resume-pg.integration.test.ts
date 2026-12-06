@@ -9774,7 +9774,8 @@ describe("compact TaskGraph wait failure diagnostics", () => {
 
     const output = processFixtureDiagnostics(child)
 
-    expect(output).toContain("pid=42 exitCode=null signal=none stdoutLineCount=2 stderrLineCount=1")
+    expect(output).toContain("exitCode=null signal=none stdoutLineCount=2 stderrLineCount=1")
+    expect(output).not.toContain("pid=")
     expect(output.slice(output.indexOf(prefix) + prefix.length)).toBe(JSON.stringify({
       likelyCause: "wait_row_missing_or_parent_mismatch", graphNodeCount: 2,
       missingKeys: { graphTasks: ["summary"] },
