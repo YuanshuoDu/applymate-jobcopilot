@@ -1475,6 +1475,20 @@ function latestProcessFixtureStage(
   return stage
 }
 
+const CAUSAL_SQLSTATE_CLASS_LABELS = new Set(["unavailable", ...["00", "01", "02", "03", "08", "09", "0A", "0B", "0F", "0L", "0P", "0Z", "10", "11", "12",
+  "13", "14", "15", "16", "17", "18", "19", "1B", "20", "21", "22", "23", "24", "25", "26", "27", "28", "2B", "2D", "2F", "34",
+  "38", "39", "3B", "3D", "3F", "40", "42", "44", "53", "54", "55", "57", "58", "72", "F0", "F1", "F2", "F3", "F4", "FH", "HV", "P0", "XX"]
+  .map(value => `class_${value}`)])
+const CAUSAL_SQLSTATE_SOURCE_LABELS = new Set(["direct", "cause", "original_error", "parent", "nested", "none"])
+function safeDiscoveryCausalSqlState(output: readonly string[]) {
+  const marker = output.find(line => line.startsWith("P3_DISCOVERY_CAUSAL_SQLSTATE "))
+  const match = marker && /^P3_DISCOVERY_CAUSAL_SQLSTATE ([A-Za-z0-9_]+) ([A-Za-z0-9_]+)$/.exec(marker)
+  return {
+    sqlStateClass: match && CAUSAL_SQLSTATE_CLASS_LABELS.has(match[1]!) ? match[1]! : marker ? "other" : "not_observed",
+    source: match && CAUSAL_SQLSTATE_SOURCE_LABELS.has(match[2]!) ? match[2]! : marker ? "other" : "none",
+  }
+}
+
 const DISCOVERY_RECOVERY_STAGE_ALLOWLIST = new Set([
   "state_loader_entered", "state_loader_returned", "turn_input_ineligible", "candidate_eligible", "candidate_ineligible",
   "owner_fence_rejected", "root_fence_rejected", "step_fence_rejected", "causal_evidence_unavailable", "tool_batch_proof_rejected",
@@ -9142,6 +9156,18 @@ describe("compact TaskGraph wait failure diagnostics", () => {
     expect(denied).toBe("not_started")
     expect(JSON.stringify({ projected, denied })).not.toContain("private")
     expect(JSON.stringify({ projected, denied })).not.toContain("user-content")
+  })
+
+  it("projects only fixed SQLSTATE classes and wrapper labels from recovery workers", () => {
+    const projected = safeDiscoveryCausalSqlState([
+      "P3_DISCOVERY_CAUSAL_SQLSTATE class_42 cause",
+      "P3_DISCOVERY_CAUSAL_SQLSTATE private-sql private-wrapper",
+    ])
+    const unavailable = safeDiscoveryCausalSqlState(["P3_DISCOVERY_CAUSAL_SQLSTATE secret-code secret-value"])
+    expect(projected).toEqual({ sqlStateClass: "class_42", source: "cause" })
+    expect(unavailable).toEqual({ sqlStateClass: "other", source: "other" })
+    expect(JSON.stringify({ projected, unavailable })).not.toContain("private")
+    expect(JSON.stringify({ projected, unavailable })).not.toContain("secret")
   })
 
   it("projects WorkerOne pre-suspension failures without stderr or fixture identities", () => {
@@ -17115,6 +17141,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
             new Set(["not_started", "other", ...DISCOVERY_RECOVERY_STAGE_ALLOWLIST])),
           workerThreeRecoveryStage: latestProcessFixtureStage(workerThree?.output ?? [], DISCOVERY_RECOVERY_STAGE_MARKERS,
             new Set(["not_started", "other", ...DISCOVERY_RECOVERY_STAGE_ALLOWLIST])),
+          workerTwoCausalItemsSqlState: safeDiscoveryCausalSqlState(workerTwo?.output ?? []),
+          workerThreeCausalItemsSqlState: safeDiscoveryCausalSqlState(workerThree?.output ?? []),
           workerTwoModelFactoryEntered: workerTwo?.output.includes("P3_DISCOVERY_MODEL_FACTORY_ENTERED") === true,
           workerThreeModelFactoryEntered: workerThree?.output.includes("P3_DISCOVERY_MODEL_FACTORY_ENTERED") === true,
           workerThreeStage: latestProcessFixtureStage(workerThree?.output ?? [], [

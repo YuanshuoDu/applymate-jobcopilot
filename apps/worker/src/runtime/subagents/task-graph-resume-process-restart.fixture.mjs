@@ -16,6 +16,7 @@ import { PgSubagentTaskStore } from "./pg-store.ts"
 import { AgentTreeManager } from "./manager.ts"
 import { parseSubagentDispatchJobId } from "./dispatch-identity.ts"
 import { createCorrectionWriterRestartModel } from "./task-graph-correction-writer-restart.fixture-support.mjs"
+import { withCausalItemsQueryDiagnostics } from "../turns/turn-provider-result-unknown-process.fixture-support.mjs"
 import { TASK_GRAPH_TEMPLATES } from "./task-graph-templates.ts"
 import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, TASK_GRAPH_VERIFICATION_SCHEMA_VERSION_V2 } from "../planning/task-graph-verification.ts"
 import { TASK_GRAPH_VERIFIER_VERSION } from "./task-graph-pg-verification.ts"
@@ -1829,7 +1830,7 @@ async function startDiscoveryRuntime(workerOwnerId, resume) {
       let stateLoadFailed = false
       let state
       try {
-        state = await loadCanonicalTurnState(statePool, lease, now, {
+        state = await loadCanonicalTurnState(withCausalItemsQueryDiagnostics(statePool, mode), lease, now, {
           ...loaderOptions,
           reportRecoveryStage(stage) {
             if (!DISCOVERY_RECOVERY_STAGES.has(stage)) return

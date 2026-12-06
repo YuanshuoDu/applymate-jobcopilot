@@ -1,4 +1,12 @@
 const phases = new Set(["model_factory_called", "model_factory_not_called", "stream_entered", "restored_result_missing", "restored_result_verified"])
+const causalSqlStateClasses = new Set(["00", "01", "02", "03", "08", "09", "0A", "0B", "0F", "0L", "0P", "0Z", "10", "11", "12", "13",
+  "14", "15", "16", "17", "18", "19", "1B", "20", "21", "22", "23", "24", "25", "26", "27", "28", "2B", "2D", "2F", "34",
+  "38", "39", "3B", "3D", "3F", "40", "42", "44", "53", "54", "55", "57", "58", "72", "F0", "F1", "F2", "F3", "F4", "FH", "HV", "P0", "XX"])
+const causalWrapperKeys = new Map([["cause", "cause"], ["originalError", "original_error"], ["parent", "parent"]])
+const causalQueryMarkers = new Map([
+  ["recover-completed-tools", "COMPLETED_TOOL_RECOVERY_CAUSAL_SQLSTATE"],
+  ["resume-discovery", "P3_DISCOVERY_CAUSAL_SQLSTATE"],
+])
 const recoveryStages = new Set(["state_loader_entered", "state_loader_returned", "turn_input_ineligible", "candidate_eligible", "candidate_ineligible",
   "owner_fence_rejected", "root_fence_rejected", "step_fence_rejected", "causal_evidence_unavailable", "tool_batch_proof_rejected",
   "tool_batch_step_fence_rejected", "tool_batch_agenda_rejected", "tool_batch_step_start_rejected", "tool_batch_model_receipts_rejected",
@@ -20,6 +28,65 @@ const recoveryStages = new Set(["state_loader_entered", "state_loader_returned",
   "step_update_started", "step_event_append_started",
   "state_load_failed", "state_loaded"])
 
+function safeOwnData(value, key) {
+  if (!value || (typeof value !== "object" && typeof value !== "function")) return undefined
+  try {
+    const descriptor = Object.getOwnPropertyDescriptor(value, key)
+    return descriptor && Object.hasOwn(descriptor, "value") ? descriptor.value : undefined
+  } catch { return undefined }
+}
+
+export function projectCausalItemsSqlState(error) {
+  let current = error
+  let source = "direct"
+  const seen = new Set()
+  for (let depth = 0; depth < 3 && current && (typeof current === "object" || typeof current === "function"); depth += 1) {
+    if (seen.has(current)) break
+    seen.add(current)
+    const code = safeOwnData(current, "code")
+    if (typeof code === "string" && /^[0-9A-Z]{5}$/.test(code) && causalSqlStateClasses.has(code.slice(0, 2))) {
+      return { sqlStateClass: `class_${code.slice(0, 2)}`, source }
+    }
+    let next
+    let nextSource
+    for (const [key, label] of causalWrapperKeys) {
+      const candidate = safeOwnData(current, key)
+      if (candidate && (typeof candidate === "object" || typeof candidate === "function")) {
+        next = candidate
+        nextSource = label
+        break
+      }
+    }
+    if (!next) break
+    current = next
+    source = depth === 0 ? nextSource : "nested"
+  }
+  return { sqlStateClass: "unavailable", source: "none" }
+}
+
+export function withCausalItemsQueryDiagnostics(pool, mode) {
+  const marker = causalQueryMarkers.get(mode)
+  if (!marker) return pool
+  const connect = pool.connect.bind(pool)
+  return {
+    async connect(...args) {
+      const client = await connect(...args)
+      const query = client.query.bind(client)
+      client.query = async (sql, ...queryArgs) => {
+        try { return await query(sql, ...queryArgs) }
+        catch (error) {
+          if (typeof sql === "string" && sql.includes('FROM "agent_items" AS item') && sql.includes('JOIN "agent_steps" AS proof_step')) {
+            const diagnostic = projectCausalItemsSqlState(error)
+            process.stdout.write(`${marker} ${diagnostic.sqlStateClass} ${diagnostic.source}\n`)
+          }
+          throw error
+        }
+      }
+      return client
+    },
+  }
+}
+
 export function reportCompletedToolPhase(mode, phase) {
   if (mode === "recover-completed-tools" && phases.has(phase)) process.stdout.write(`COMPLETED_TOOL_RECOVERY_PHASE ${phase}\n`)
 }
@@ -33,7 +100,8 @@ export function createCompletedToolRecoveryStateLoader(mode, loader) {
     const trace = mode === "recover-completed-tools"
     if (trace) reportCompletedToolRecoveryStage(mode, "state_loader_entered")
     try {
-      const state = await loader(pool, lease, at, { ...options, ...(trace ? { reportRecoveryStage: stage => reportCompletedToolRecoveryStage(mode, stage) } : {}) })
+      const statePool = trace ? withCausalItemsQueryDiagnostics(pool, mode) : pool
+      const state = await loader(statePool, lease, at, { ...options, ...(trace ? { reportRecoveryStage: stage => reportCompletedToolRecoveryStage(mode, stage) } : {}) })
       if (trace) reportCompletedToolRecoveryStage(mode, "state_loader_returned")
       return state
     } catch (error) {

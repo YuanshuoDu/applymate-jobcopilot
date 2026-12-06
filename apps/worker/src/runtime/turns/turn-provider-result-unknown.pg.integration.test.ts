@@ -80,6 +80,11 @@ const safeCompletedBatchFailureNames = new Set(["AssertionError", "Error", "Type
 const safeCompletedBatchSqlStateCategories = new Set(["none", "undefined_column", "undefined_table", "undefined_function", "syntax_or_access",
   "constraint_violation", "data_exception", "transaction_rollback", "connection_exception", "resource_limit", "cancelled", "other_sqlstate",
   "database_client", "non_sqlstate_code"])
+const safeCausalSqlStateClasses = new Set(["not_observed", "unavailable", ...["00", "01", "02", "03", "08", "09", "0A", "0B", "0F", "0L", "0P", "0Z", "10", "11", "12",
+  "13", "14", "15", "16", "17", "18", "19", "1B", "20", "21", "22", "23", "24", "25", "26", "27", "28", "2B", "2D", "2F", "34",
+  "38", "39", "3B", "3D", "3F", "40", "42", "44", "53", "54", "55", "57", "58", "72", "F0", "F1", "F2", "F3", "F4", "FH", "HV", "P0", "XX"]
+  .map(value => `class_${value}`)])
+const safeCausalSqlStateSources = new Set(["direct", "cause", "original_error", "parent", "nested", "none"])
 function safeCompletedBatchSqlStateCategory(value: unknown, errorName: string): string {
   if (typeof value !== "string" || value.length === 0) return "none"
   if (/^P\d{4}$/.test(value) && (errorName === "PrismaClientKnownRequestError" || errorName === "PrismaClientInitializationError")) return "database_client"
@@ -100,6 +105,14 @@ function safeCompletedBatchErrorName(value: unknown): string {
   const name = value && typeof value === "object" && "name" in value ? (value as { name?: unknown }).name : undefined
   return typeof name === "string" && safeCompletedBatchFailureNames.has(name) ? name : "other"
 }
+function safeCompletedCausalSqlState(child: Child) {
+  const marker = child.lines.find(line => line.startsWith("COMPLETED_TOOL_RECOVERY_CAUSAL_SQLSTATE "))
+  const match = marker && /^COMPLETED_TOOL_RECOVERY_CAUSAL_SQLSTATE ([A-Za-z0-9_]+) ([A-Za-z0-9_]+)$/.exec(marker)
+  return {
+    sqlStateClass: match && safeCausalSqlStateClasses.has(match[1]!) ? match[1]! : marker ? "other" : "not_observed",
+    source: match && safeCausalSqlStateSources.has(match[2]!) ? match[2]! : marker ? "other" : "none",
+  }
+}
 function safeCompletedBatchChildDiagnostic(label: "initial" | "recovery", child: Child | undefined) {
   if (!child) return { label, present: false }
   const stderrText = child.errors.slice(0, 32).join("\n")
@@ -117,6 +130,7 @@ function safeCompletedBatchChildDiagnostic(label: "initial" | "recovery", child:
     signal: child.signalCode === null ? "none" : child.signalCode === "SIGKILL" ? "sigkill" : "other",
     stderrLineCount: Math.min(child.errors.length, 32), errorName,
     sqlStateCategory: sqlStateMatch ? safeCompletedBatchSqlStateCategory(sqlStateMatch[1], errorName) : "none",
+    causalSqlState: safeCompletedCausalSqlState(child),
     recoveryFailures, ackFailures,
     recoveryPhases: observedCompletedRecoveryPhases(child).slice(0, 8),
     recoveryStages: observedCompletedRecoveryStages(child).slice(0, 12),
@@ -294,6 +308,40 @@ describe("completed provider tool batch failure diagnostics", () => {
     } finally { output.mockRestore() }
   })
 
+  it("projects only an allowlisted SQLSTATE class and fixed wrapper source", async () => {
+    const supportPath: string = "./turn-provider-result-unknown-process.fixture-support.mjs"
+    const support = await import(supportPath) as unknown as {
+      projectCausalItemsSqlState(error: unknown): { sqlStateClass: string; source: string }
+    }
+    const direct = Object.assign(new Error("private query text"), { code: "42P10" })
+    const wrapped = Object.assign(new Error("private wrapper"), { cause: Object.assign(new Error("private server detail"), { code: "22023" }) })
+    const malformed = Object.assign(new Error("private"), { code: "secret" })
+    expect(support.projectCausalItemsSqlState(direct)).toEqual({ sqlStateClass: "class_42", source: "direct" })
+    expect(support.projectCausalItemsSqlState(wrapped)).toEqual({ sqlStateClass: "class_22", source: "cause" })
+    expect(support.projectCausalItemsSqlState(malformed)).toEqual({ sqlStateClass: "unavailable", source: "none" })
+    expect(JSON.stringify([direct, wrapped, malformed].map(support.projectCausalItemsSqlState))).not.toContain("private")
+  })
+
+  it("emits the fixed SQLSTATE marker only for the causal-items query", async () => {
+    const supportPath: string = "./turn-provider-result-unknown-process.fixture-support.mjs"
+    const support = await import(supportPath) as unknown as {
+      withCausalItemsQueryDiagnostics(pool: { connect(): Promise<{ query: (sql: string) => Promise<unknown> }> }, mode: string):
+        { connect(): Promise<{ query: (sql: string) => Promise<unknown> }> }
+    }
+    const failure = Object.assign(new Error("private SQL and row detail"), { code: "42P10" })
+    const pool = { connect: async () => ({ query: async () => { throw failure } }) }
+    const diagnostic = support.withCausalItemsQueryDiagnostics(pool, "recover-completed-tools")
+    const output = vi.spyOn(process.stdout, "write").mockImplementation(() => true)
+    try {
+      const client = await diagnostic.connect()
+      await expect(client.query('SELECT * FROM "agent_items" AS item JOIN "agent_steps" AS proof_step ON true')).rejects.toBe(failure)
+      expect(output).toHaveBeenCalledWith("COMPLETED_TOOL_RECOVERY_CAUSAL_SQLSTATE class_42 direct\n")
+      output.mockClear()
+      await expect(client.query('SELECT * FROM "agent_items" AS other_item')).rejects.toBe(failure)
+      expect(output).not.toHaveBeenCalled()
+    } finally { output.mockRestore() }
+  })
+
   it("keeps failure reports to fixed stage, error-name, SQLSTATE classes, and bounded worker phases", () => {
     const privateText = "private-error-text-and-query"
     const cause = Object.assign(new Error(privateText), { code: "23505" })
@@ -309,7 +357,7 @@ describe("completed provider tool batch failure diagnostics", () => {
       causeSqlStateCategory: "constraint_violation",
       children: [{ label: "initial", present: true, exit: "running", signal: "none", stderrLineCount: 2,
         errorName: "PostgresError", sqlStateCategory: "undefined_table", recoveryFailures: [], ackFailures: [], recoveryPhases: ["model_factory_called"],
-        recoveryStages: ["tool_batch_recovered"] }, { label: "recovery", present: false }],
+        causalSqlState: { sqlStateClass: "not_observed", source: "none" }, recoveryStages: ["tool_batch_recovered"] }, { label: "recovery", present: false }],
     })
     expect(JSON.stringify(projected)).not.toContain(privateText)
     expect(JSON.stringify(projected)).not.toContain("42703")
