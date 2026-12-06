@@ -10,12 +10,12 @@ import { lockTurnEngineOpenSession, lockTurnEngineOwnedTurn, type TurnEnginePool
 import { restoreToolCallState } from "./persisted-tool-call-state.js"
 import { parseModelCompletedReceipt } from "./model-completed-receipt.js"
 import { providerResultUnknownTurnInputKind } from "./provider-result-unknown-turn-input.js"
-import { interactiveDiscoveryItemEventMatchesScope, interactiveDiscoveryStepEventsMatchChain, interactiveDiscoveryLoadedItemProjectionRejection, proveInteractiveDiscoveryListActivity, proveInteractiveDiscoveryOutputLifecycle, readInteractiveDiscoveryStepCausalProof, sequence as parseSequence, validId as identifier, type InteractiveDiscoveryCompletedToolBatchProofRejection, type InteractiveDiscoveryRecoveryStage } from "./interactive-discovery-completed-tool-batch-causal-proof.js"
+import { interactiveDiscoveryItemEventMatchesScope, interactiveDiscoveryStepEventsMatchChain, interactiveDiscoveryLoadedItemProjectionRejection, proveInteractiveDiscoveryListActivity, proveInteractiveDiscoveryOutputLifecycle, readInteractiveDiscoveryStepCausalProof, safeInteractiveDiscoveryRecoveryReporter, sequence as parseSequence, validId as identifier, type InteractiveDiscoveryCompletedToolBatchProofRejection, type InteractiveDiscoveryRecoveryStage } from "./interactive-discovery-completed-tool-batch-causal-proof.js"
 import type { TurnLease } from "./lease.js"; export type { InteractiveDiscoveryRecoveryStage } from "./interactive-discovery-completed-tool-batch-causal-proof.js"
+export { safeInteractiveDiscoveryRecoveryReporter }
 
 type Row = Record<string, unknown>; type Client = Pick<pg.PoolClient, "query" | "release">
 type Scope = Readonly<{ userId: string; sessionId: string; turnId: string; rootTaskId: string }>; type Usage = Readonly<{ inputTokens: number; outputTokens: number; estimatedCostUsd: number }>; type Recovery = Readonly<{ toolCallCount: number; usage: Usage }>
-export function safeInteractiveDiscoveryRecoveryReporter(callback?: (stage: InteractiveDiscoveryRecoveryStage) => unknown): (stage: InteractiveDiscoveryRecoveryStage) => void { return stage => { try { void Promise.resolve(callback?.(stage)).catch(() => undefined) } catch { /* Diagnostics never change recovery. */ } } }
 const DISCOVERY_SPECIAL_TOOLS = new Set(["agent.ask_user", "agent.wait", "wait_subagents"])
 
 function object(value: unknown): Row | null { return value && typeof value === "object" && !Array.isArray(value) ? value as Row : null }

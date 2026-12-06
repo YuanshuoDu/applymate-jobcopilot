@@ -1,4 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
+import { readInteractiveDiscoveryStepCausalEvents, readInteractiveDiscoveryStepCausalProof, readInteractiveDiscoveryStepItems,
+  type InteractiveDiscoveryRecoveryStage } from "./interactive-discovery-completed-tool-batch-causal-proof.js"
 
 const mocks = vi.hoisted(() => ({
   append: vi.fn(async () => [{ id: "closed-event" }]),
@@ -150,6 +152,47 @@ function addSecondListCall(f: ReturnType<typeof fixture>) {
 
 describe("completed interactive discovery tool-batch recovery", () => {
   beforeEach(() => vi.clearAllMocks())
+
+  it.each(["sync throw", "async rejection"] as const)("isolates direct causal reader diagnostics that %s", async failureMode => {
+    const proofItems = [{ id: "proof-item", stepId, taskId: scope.rootTaskId, type: "tool_call", status: "completed", phase: null, revision: 2 }]
+    const proofEvents = [{ id: "proof-event", type: "step.started", sequence: "1" }]
+    const query = vi.fn(async (sql: string) => ({ rows: sql.includes('FROM "agent_items" AS item') ? proofItems : proofEvents }))
+    const reporter = vi.fn((_stage: InteractiveDiscoveryRecoveryStage) => {
+      if (failureMode === "sync throw") throw new Error("private diagnostic failure")
+      return Promise.reject(new Error("private diagnostic failure"))
+    })
+    const readers: Array<() => Promise<unknown>> = [
+      () => readInteractiveDiscoveryStepItems({ query } as never, scope, stepId, reporter),
+      () => readInteractiveDiscoveryStepCausalEvents({ query } as never, scope, stepId, reporter),
+      () => readInteractiveDiscoveryStepCausalProof({ query } as never, scope, stepId, reporter),
+    ]
+    const expected = [proofItems, proofEvents, { items: proofItems, events: proofEvents }]
+    const queryCounts = [1, 1, 2]
+    const expectedStages: InteractiveDiscoveryRecoveryStage[][] = [["causal_items_query_started"], ["causal_events_query_started"],
+      ["causal_items_query_started", "causal_events_query_started"]]
+    for (let index = 0; index < readers.length; index += 1) {
+      query.mockClear(); reporter.mockClear()
+      await expect(readers[index]!()).resolves.toEqual(expected[index])
+      expect(query).toHaveBeenCalledTimes(queryCounts[index])
+      expect(reporter.mock.calls.map(([stage]) => stage)).toEqual(expectedStages[index])
+      await new Promise<void>(resolve => setImmediate(resolve))
+    }
+
+    const queryFailure = new Error("private query failure")
+    const failingQuery = vi.fn(async () => { throw queryFailure })
+    const failingReaders: Array<() => Promise<unknown>> = [
+      () => readInteractiveDiscoveryStepItems({ query: failingQuery } as never, scope, stepId, reporter),
+      () => readInteractiveDiscoveryStepCausalEvents({ query: failingQuery } as never, scope, stepId, reporter),
+      () => readInteractiveDiscoveryStepCausalProof({ query: failingQuery } as never, scope, stepId, reporter),
+    ]
+    for (let index = 0; index < failingReaders.length; index += 1) {
+      reporter.mockClear(); failingQuery.mockClear()
+      await expect(failingReaders[index]!()).rejects.toBe(queryFailure)
+      expect(failingQuery).toHaveBeenCalledTimes(1)
+      expect(reporter.mock.calls.map(([stage]) => stage)).toEqual([expectedStages[index]![0]])
+      await new Promise<void>(resolve => setImmediate(resolve))
+    }
+  })
 
   it("closes only the exact persisted tool batch and reuses its known usage", async () => {
     const f = fixture()
