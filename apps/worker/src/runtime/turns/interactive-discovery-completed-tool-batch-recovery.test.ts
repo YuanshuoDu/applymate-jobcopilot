@@ -244,6 +244,24 @@ describe("completed interactive discovery tool-batch recovery", () => {
     expect(mocks.append).not.toHaveBeenCalled()
   })
 
+  it.each([
+    ["foreign call-item event", (f: ReturnType<typeof fixture>) => { Object.assign(f.events.find(row => row.id === "call-start")!, { userId: "foreign-user" }) }, "tool_batch_item_lifecycle_call_rejected"],
+    ["wrong tool-start key", (f: ReturnType<typeof fixture>) => { Object.assign(f.events.find(row => row.id === "tool-start")!, { idempotencyKey: "foreign-key" }) }, "tool_batch_item_lifecycle_tool_start_rejected"],
+    ["wrong tool-completion task", (f: ReturnType<typeof fixture>) => { Object.assign(f.events.find(row => row.id === "tool-done")!.payload as Record<string, unknown>, { taskId: "foreign-root" }) }, "tool_batch_item_lifecycle_tool_completion_rejected"],
+    ["wrong result-completion revision key", (f: ReturnType<typeof fixture>) => { Object.assign(f.events.find(row => row.id === "result-done")!, { idempotencyKey: `turn:${scope.turnId}:event:tool-result-completed:${callId}:${resultItemId}:2` }) }, "tool_batch_item_lifecycle_result_rejected"],
+    ["detached causal link", (f: ReturnType<typeof fixture>) => { Object.assign(f.events.find(row => row.id === "result-start")!, { causationId: "foreign-event" }) }, "tool_batch_item_lifecycle_causation_rejected"],
+    ["non-increasing event sequence", (f: ReturnType<typeof fixture>) => { Object.assign(f.events.find(row => row.id === "tool-start")!, { sequence: "6" }) }, "tool_batch_causal_chain_rejected"],
+  ] as const)("rejects mismatched lifecycle proof: %s", async (_label, mutate, expectedStage) => {
+    const f = fixture(), stages: string[] = []
+    mutate(f)
+    await expect(recoverInteractiveDiscoveryCompletedToolBatch({ client: f.client as never, pool: {} as never, lease: f.lease,
+      turn: f.turn, rootTaskId: scope.rootTaskId, step: f.step, steps: [f.step], items: f.items, events: f.events,
+      agenda: f.agenda as never, now: new Date(), reportStage: stage => stages.push(stage) })).resolves.toBeNull()
+    expect(stages).toContain(expectedStage)
+    expect(f.client.query.mock.calls.some(([sql]) => sql.startsWith("UPDATE \"agent_steps\""))).toBe(false)
+    expect(mocks.append).not.toHaveBeenCalled()
+  })
+
   it("reports only the current owner-query boundary when its SQL operation fails", async () => {
     const f = fixture(), stages: string[] = [], failure = Object.assign(new Error("private fixture error"), { code: "42703" })
     mocks.session.mockRejectedValueOnce(failure)

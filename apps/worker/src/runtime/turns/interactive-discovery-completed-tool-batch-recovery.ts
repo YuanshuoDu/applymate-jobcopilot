@@ -152,22 +152,22 @@ function proveCompletedToolBatch(input: {
     const resultStarted = itemEvents(events, "item.started", resultItem, scope, `item-started:${resultItem.id}`)
     const resultCompleted = itemEvents(events, "item.completed", resultItem, scope, `tool-result-completed:${callId}:${resultItem.id}:1`)
     if (callStarted.length !== 1 || callCompleted.length !== 1 || toolStarted.length !== 1 || toolCompleted.length !== 1
-      || resultStarted.length !== 1 || resultCompleted.length !== 1) return reject("tool_batch_item_lifecycle_rejected")
+      || resultStarted.length !== 1 || resultCompleted.length !== 1) return reject("tool_batch_item_lifecycle_inventory_rejected")
     const callStartEvent = callStarted[0]!, callDoneEvent = callCompleted[0]!, toolStartEvent = toolStarted[0]!, toolDoneEvent = toolCompleted[0]!
     const resultStartEvent = resultStarted[0]!, resultDoneEvent = resultCompleted[0]!
     if (!interactiveDiscoveryItemEventMatchesScope(callStartEvent, "item.started", callItem, scope, `item-started:${callItem.id}`)
-      || callStartEvent.payload !== null || !interactiveDiscoveryItemEventMatchesScope(callDoneEvent, "item.completed", callItem, scope, `tool-call-completed:${callId}:${callItem.id}:1`)
-      || callDoneEvent.payload !== null || !scopedEvent(toolStartEvent, "tool_call.started", callId, `tool-started:${callId}`, scope, callItem.id as string)
-      || toolStartEvent.eventItemType !== "tool_call" || toolStartEvent.eventItemStepId !== stepId || toolStartEvent.eventItemTaskId !== scope.rootTaskId
-      || toolStartEvent.payload !== null || !scopedEvent(toolDoneEvent, "tool_call.completed", callId, `tool-finished:${callId}`, scope, callItem.id as string)
-      || !exactKeys(eventPayload(toolDoneEvent), ["toolCallId", "toolName", "status", "errorCode", "taskId"])
-      || eventPayload(toolDoneEvent)?.toolCallId !== callId || eventPayload(toolDoneEvent)?.toolName !== toolName
-      || eventPayload(toolDoneEvent)?.status !== "completed" || eventPayload(toolDoneEvent)?.errorCode !== null
-      || toolDoneEvent.eventItemType !== "tool_call" || toolDoneEvent.eventItemStepId !== stepId || toolDoneEvent.eventItemTaskId !== scope.rootTaskId
-      || eventPayload(toolDoneEvent)?.taskId !== scope.rootTaskId || !interactiveDiscoveryItemEventMatchesScope(resultStartEvent, "item.started", resultItem, scope, `item-started:${resultItem.id}`)
-      || resultStartEvent.payload !== null || !interactiveDiscoveryItemEventMatchesScope(resultDoneEvent, "item.completed", resultItem, scope, `tool-result-completed:${callId}:${resultItem.id}:1`)
-      || resultDoneEvent.payload !== null || toolStartEvent.causationId !== callStartEvent.id || callDoneEvent.causationId !== toolStartEvent.id
-      || toolDoneEvent.causationId !== callDoneEvent.id || resultStartEvent.causationId !== toolDoneEvent.id || resultDoneEvent.causationId !== resultStartEvent.id) return reject("tool_batch_item_lifecycle_rejected")
+      || callStartEvent.payload !== null || !interactiveDiscoveryItemEventMatchesScope(callDoneEvent, "item.completed", callItem, scope, `tool-call-completed:${callId}:${callItem.id}:1`) || callDoneEvent.payload !== null) return reject("tool_batch_item_lifecycle_call_rejected")
+    if (!scopedEvent(toolStartEvent, "tool_call.started", callId, `tool-started:${callId}`, scope, callItem.id as string)
+      || toolStartEvent.eventItemType !== "tool_call" || toolStartEvent.eventItemStepId !== stepId || toolStartEvent.eventItemTaskId !== scope.rootTaskId || toolStartEvent.payload !== null) return reject("tool_batch_item_lifecycle_tool_start_rejected")
+    const toolDonePayload = eventPayload(toolDoneEvent)
+    if (!scopedEvent(toolDoneEvent, "tool_call.completed", callId, `tool-finished:${callId}`, scope, callItem.id as string)
+      || !exactKeys(toolDonePayload, ["toolCallId", "toolName", "status", "errorCode", "taskId"])
+      || toolDonePayload.toolCallId !== callId || toolDonePayload.toolName !== toolName || toolDonePayload.status !== "completed"
+      || toolDonePayload.errorCode !== null || toolDoneEvent.eventItemType !== "tool_call" || toolDoneEvent.eventItemStepId !== stepId
+      || toolDoneEvent.eventItemTaskId !== scope.rootTaskId || toolDonePayload.taskId !== scope.rootTaskId) return reject("tool_batch_item_lifecycle_tool_completion_rejected")
+    if (!interactiveDiscoveryItemEventMatchesScope(resultStartEvent, "item.started", resultItem, scope, `item-started:${resultItem.id}`)
+      || resultStartEvent.payload !== null || !interactiveDiscoveryItemEventMatchesScope(resultDoneEvent, "item.completed", resultItem, scope, `tool-result-completed:${callId}:${resultItem.id}:1`) || resultDoneEvent.payload !== null) return reject("tool_batch_item_lifecycle_result_rejected")
+    if (toolStartEvent.causationId !== callStartEvent.id || callDoneEvent.causationId !== toolStartEvent.id || toolDoneEvent.causationId !== callDoneEvent.id || resultStartEvent.causationId !== toolDoneEvent.id || resultDoneEvent.causationId !== resultStartEvent.id) return reject("tool_batch_item_lifecycle_causation_rejected")
     const sequences = [callStartEvent, toolStartEvent, callDoneEvent, toolDoneEvent, resultStartEvent, resultDoneEvent].map(event => parseSequence(event.sequence))
     if (sequences.some(value => value === null) || sequences[0]! <= expectedCauseSequence || callStartEvent.causationId !== expectedCauseId || sequences[0]! >= sequences[1]!
       || sequences[1]! >= sequences[2]! || sequences[2]! >= sequences[3]! || sequences[3]! >= sequences[4]! || sequences[4]! >= sequences[5]!) return reject("tool_batch_causal_chain_rejected")

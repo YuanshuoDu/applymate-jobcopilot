@@ -62,7 +62,9 @@ const safeCompletedRecoveryStages = new Set(["state_loader_entered", "state_load
   "tool_batch_loaded_row_missing", "tool_batch_loaded_row_duplicate", "tool_batch_loaded_row_step_mismatch",
   "tool_batch_loaded_row_task_mismatch", "tool_batch_loaded_row_type_mismatch", "tool_batch_loaded_row_status_mismatch",
   "tool_batch_loaded_row_phase_mismatch", "tool_batch_loaded_row_revision_mismatch", "tool_batch_loaded_item_count_mismatch",
-  "tool_batch_result_item_rejected", "tool_batch_item_lifecycle_rejected", "tool_batch_causal_chain_rejected", "tool_batch_close_evidence_rejected",
+  "tool_batch_result_item_rejected", "tool_batch_item_lifecycle_rejected", "tool_batch_item_lifecycle_inventory_rejected",
+  "tool_batch_item_lifecycle_call_rejected", "tool_batch_item_lifecycle_tool_start_rejected", "tool_batch_item_lifecycle_tool_completion_rejected",
+  "tool_batch_item_lifecycle_result_rejected", "tool_batch_item_lifecycle_causation_rejected", "tool_batch_causal_chain_rejected", "tool_batch_close_evidence_rejected",
   "session_lock_started", "turn_lock_started", "admission_check_started", "root_fence_read_started", "step_fence_read_started",
   "causal_items_query_started", "causal_events_query_started", "causal_proof_evaluation_started", "context_binding_read_started",
   ...["database_undefined_column", "database_undefined_relation", "database_undefined_function", "database_type_mismatch", "database_syntax",
@@ -306,10 +308,15 @@ describe("completed provider tool batch failure diagnostics", () => {
     }
     const output = vi.spyOn(process.stdout, "write").mockImplementation(() => true)
     try {
+      const lifecycleStages = ["tool_batch_item_lifecycle_inventory_rejected", "tool_batch_item_lifecycle_call_rejected",
+        "tool_batch_item_lifecycle_tool_start_rejected", "tool_batch_item_lifecycle_tool_completion_rejected",
+        "tool_batch_item_lifecycle_result_rejected", "tool_batch_item_lifecycle_causation_rejected"]
+      for (const stage of lifecycleStages) support.reportCompletedToolRecoveryStage("recover-completed-tools", stage)
       support.reportCompletedToolRecoveryStage("recover-completed-tools", "causal_items_query_failed_database_type_mismatch")
       support.reportCompletedToolRecoveryStage("recover-completed-tools", "causal_items_query_failed_private")
-      expect(output).toHaveBeenCalledTimes(1)
-      expect(output).toHaveBeenCalledWith("COMPLETED_TOOL_RECOVERY_STAGE causal_items_query_failed_database_type_mismatch\n")
+      expect(output).toHaveBeenCalledTimes(lifecycleStages.length + 1)
+      expect(output.mock.calls.map(([line]) => line)).toEqual([...lifecycleStages.map(stage => `COMPLETED_TOOL_RECOVERY_STAGE ${stage}\n`),
+        "COMPLETED_TOOL_RECOVERY_STAGE causal_items_query_failed_database_type_mismatch\n"])
     } finally { output.mockRestore() }
   })
 
@@ -771,7 +778,8 @@ describeWithPostgres("provider-unknown recovery before Root rebind on disposable
       phase = "cut_readback"
       const cut = await pool.query<{ rootTaskId: string; stepId: string; stepStatus: string; finishReason: string | null;
         inputTokens: number; outputTokens: number; cost: number; starts: string; completions: string; usages: string;
-        callItems: string; resultItems: string; callRevision: number; resultRevision: number; activityItems: string;
+        callItems: string; resultItems: string; callRevision: number; resultRevision: number; callCompletionEvents: string;
+        resultCompletionEvents: string; activityItems: string;
         activityRevision: number | null; activityEvents: string; stepClosures: string }>(`SELECT turn."rootTaskId", step."id" AS "stepId", step."status" AS "stepStatus",
           step."finishReason", step."inputTokens", step."outputTokens", step."estimatedCostUsd"::double precision AS "cost",
           (SELECT COUNT(*)::text FROM "agent_events" WHERE "turnId"=$2 AND "taskId"=step."taskId" AND "correlationId"=step."id" AND "type"='model.started') AS "starts",
@@ -781,6 +789,61 @@ describeWithPostgres("provider-unknown recovery before Root rebind on disposable
           (SELECT COUNT(*)::text FROM "agent_items" WHERE "turnId"=$2 AND "taskId"=step."taskId" AND "stepId"=step."id" AND "type"='tool_result' AND "status"='completed') AS "resultItems",
           (SELECT MIN("revision") FROM "agent_items" WHERE "turnId"=$2 AND "taskId"=step."taskId" AND "stepId"=step."id" AND "type"='tool_call' AND "status"='completed') AS "callRevision",
           (SELECT MIN("revision") FROM "agent_items" WHERE "turnId"=$2 AND "taskId"=step."taskId" AND "stepId"=step."id" AND "type"='tool_result' AND "status"='completed') AS "resultRevision",
+          (SELECT COUNT(*)::text FROM "agent_items" AS item
+            JOIN "agent_events" AS item_start ON item_start."sessionId"=item."sessionId" AND item_start."turnId"=item."turnId"
+              AND item_start."taskId"=item."taskId" AND item_start."itemId"=item."id" AND item_start."type"='item.started'
+              AND item_start."actor"='orchestrator' AND item_start."correlationId"=item."stepId"
+              AND item_start."idempotencyKey"=('turn:' || item."turnId" || ':event:item-started:' || item."id")
+            JOIN "agent_events" AS tool_start ON tool_start."sessionId"=item."sessionId" AND tool_start."turnId"=item."turnId"
+              AND tool_start."taskId"=item."taskId" AND tool_start."itemId"=item."id" AND tool_start."type"='tool_call.started'
+              AND tool_start."actor"='orchestrator' AND tool_start."correlationId"=(item."content"->>'toolCallId')
+              AND tool_start."causationId"=item_start."id"
+              AND tool_start."idempotencyKey"=('turn:' || item."turnId" || ':event:tool-started:' || (item."content"->>'toolCallId'))
+            JOIN "agent_events" AS event ON event."sessionId"=item."sessionId" AND event."turnId"=item."turnId"
+              AND event."taskId"=item."taskId" AND event."itemId"=item."id" AND event."type"='item.completed'
+              AND event."actor"='orchestrator' AND event."correlationId"=item."id" AND event."causationId"=tool_start."id"
+              AND event."sequence">tool_start."sequence"
+              AND event."idempotencyKey"=('turn:' || item."turnId" || ':event:tool-call-completed:' || (item."content"->>'toolCallId') || ':' || item."id" || ':1')
+            WHERE item."sessionId"=step."sessionId" AND item."turnId"=step."turnId" AND item."taskId"=step."taskId" AND item."stepId"=step."id"
+              AND item."type"='tool_call' AND item."status"='completed' AND item."revision"=1
+              AND item_start."sequence"<tool_start."sequence" AND tool_start."sequence"<event."sequence") AS "callCompletionEvents",
+          (SELECT COUNT(*)::text FROM "agent_items" AS item
+            JOIN "agent_items" AS call_item ON call_item."sessionId"=item."sessionId" AND call_item."turnId"=item."turnId"
+              AND call_item."taskId"=item."taskId" AND call_item."stepId"=item."stepId" AND call_item."type"='tool_call'
+              AND call_item."status"='completed' AND call_item."revision"=1
+              AND call_item."content"->>'toolCallId'=item."content"->>'toolCallId'
+            JOIN "agent_events" AS call_start ON call_start."sessionId"=call_item."sessionId" AND call_start."turnId"=call_item."turnId"
+              AND call_start."taskId"=call_item."taskId" AND call_start."itemId"=call_item."id" AND call_start."type"='item.started'
+              AND call_start."actor"='orchestrator' AND call_start."correlationId"=call_item."stepId"
+              AND call_start."idempotencyKey"=('turn:' || call_item."turnId" || ':event:item-started:' || call_item."id")
+            JOIN "agent_events" AS tool_start ON tool_start."sessionId"=call_item."sessionId" AND tool_start."turnId"=call_item."turnId"
+              AND tool_start."taskId"=call_item."taskId" AND tool_start."itemId"=call_item."id" AND tool_start."type"='tool_call.started'
+              AND tool_start."actor"='orchestrator' AND tool_start."correlationId"=(call_item."content"->>'toolCallId')
+              AND tool_start."causationId"=call_start."id"
+              AND tool_start."idempotencyKey"=('turn:' || call_item."turnId" || ':event:tool-started:' || (call_item."content"->>'toolCallId'))
+            JOIN "agent_events" AS call_done ON call_done."sessionId"=call_item."sessionId" AND call_done."turnId"=call_item."turnId"
+              AND call_done."taskId"=call_item."taskId" AND call_done."itemId"=call_item."id" AND call_done."type"='item.completed'
+              AND call_done."actor"='orchestrator' AND call_done."correlationId"=call_item."id" AND call_done."causationId"=tool_start."id"
+              AND call_done."idempotencyKey"=('turn:' || call_item."turnId" || ':event:tool-call-completed:' || (call_item."content"->>'toolCallId') || ':' || call_item."id" || ':1')
+            JOIN "agent_events" AS tool_done ON tool_done."sessionId"=call_item."sessionId" AND tool_done."turnId"=call_item."turnId"
+              AND tool_done."taskId"=call_item."taskId" AND tool_done."itemId"=call_item."id" AND tool_done."type"='tool_call.completed'
+              AND tool_done."actor"='orchestrator' AND tool_done."correlationId"=(call_item."content"->>'toolCallId')
+              AND tool_done."causationId"=call_done."id"
+              AND tool_done."idempotencyKey"=('turn:' || call_item."turnId" || ':event:tool-finished:' || (call_item."content"->>'toolCallId'))
+            JOIN "agent_events" AS item_start ON item_start."sessionId"=item."sessionId" AND item_start."turnId"=item."turnId"
+              AND item_start."taskId"=item."taskId" AND item_start."itemId"=item."id" AND item_start."type"='item.started'
+              AND item_start."actor"='orchestrator' AND item_start."correlationId"=item."stepId" AND item_start."causationId"=tool_done."id"
+              AND item_start."idempotencyKey"=('turn:' || item."turnId" || ':event:item-started:' || item."id")
+            JOIN "agent_events" AS event ON event."sessionId"=item."sessionId" AND event."turnId"=item."turnId"
+              AND event."taskId"=item."taskId" AND event."itemId"=item."id" AND event."type"='item.completed'
+              AND event."actor"='orchestrator' AND event."correlationId"=item."id" AND event."causationId"=item_start."id"
+              AND event."sequence">item_start."sequence"
+              AND event."idempotencyKey"=('turn:' || item."turnId" || ':event:tool-result-completed:' || (item."content"->>'toolCallId') || ':' || item."id" || ':1')
+            WHERE item."sessionId"=step."sessionId" AND item."turnId"=step."turnId" AND item."taskId"=step."taskId" AND item."stepId"=step."id"
+              AND item."type"='tool_result' AND item."status"='completed' AND item."revision"=1
+              AND call_start."sequence"<tool_start."sequence" AND tool_start."sequence"<call_done."sequence"
+              AND call_done."sequence"<tool_done."sequence" AND tool_done."sequence"<item_start."sequence"
+              AND item_start."sequence"<event."sequence") AS "resultCompletionEvents",
           (SELECT COUNT(*)::text FROM "agent_items" WHERE "turnId"=$2 AND "taskId"=step."taskId" AND "stepId"=step."id" AND "type"='subagent_activity' AND "status"='completed') AS "activityItems",
           (SELECT MIN("revision") FROM "agent_items" WHERE "turnId"=$2 AND "taskId"=step."taskId" AND "stepId"=step."id" AND "type"='subagent_activity' AND "status"='completed') AS "activityRevision",
           (SELECT COUNT(*)::text FROM "agent_events" AS activity_event JOIN "agent_items" AS activity_item
@@ -788,7 +851,9 @@ describeWithPostgres("provider-unknown recovery before Root rebind on disposable
               AND activity_item."turnId"=activity_event."turnId" AND activity_item."taskId"=activity_event."taskId"
             WHERE activity_event."sessionId"=$1 AND activity_event."turnId"=$2 AND activity_event."taskId"=step."taskId"
               AND activity_item."stepId"=step."id" AND activity_item."type"='subagent_activity'
+              AND activity_item."status"='completed' AND activity_item."phase"='commentary' AND activity_item."revision"=0
               AND activity_event."type"='item.completed' AND activity_event."actor"='tool'
+              AND activity_event."correlationId"=activity_item."turnId" AND activity_event."causationId" IS NULL
               AND activity_event."idempotencyKey"=('coordination-activity:' || $1 || ':completed-discovery-list:list_subagents')) AS "activityEvents",
           (SELECT COUNT(*)::text FROM "agent_events" WHERE "turnId"=$2 AND "taskId"=step."taskId" AND "correlationId"=step."id" AND "type"='step.completed') AS "stepClosures"
         FROM "agent_turns" AS turn JOIN "agent_steps" AS step ON step."sessionId"=turn."sessionId" AND step."turnId"=turn."id"
@@ -800,6 +865,7 @@ describeWithPostgres("provider-unknown recovery before Root rebind on disposable
       expect(persisted).toMatchObject({ rootTaskId: expect.any(String), stepStatus: "streaming", finishReason: null,
         inputTokens: 0, outputTokens: 0, cost: 0, starts: "1", completions: "1", usages: "1",
         callItems: "1", resultItems: "1", callRevision: 1, resultRevision: 1,
+        callCompletionEvents: "1", resultCompletionEvents: "1",
         activityItems: "1", activityRevision: 0, activityEvents: "1", stepClosures: "0" })
       phase = "commentary_readback"
       const commentary = await pool.query<{ itemId: string; status: string; phase: string; revision: number; id: string; type: string;

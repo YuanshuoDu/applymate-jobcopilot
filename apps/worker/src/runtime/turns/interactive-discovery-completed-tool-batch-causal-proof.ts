@@ -9,7 +9,8 @@ export type InteractiveDiscoveryCompletedToolBatchProofRejection =
   | "tool_batch_model_receipts_rejected" | "tool_batch_model_usage_rejected" | "tool_batch_output_lifecycle_rejected"
   | "tool_batch_loaded_item_projection_rejected" | "tool_batch_reasoning_commentary_lifecycle_rejected"
   | "tool_batch_call_inventory_rejected" | "tool_batch_call_item_rejected" | "tool_batch_result_item_rejected"
-  | "tool_batch_item_lifecycle_rejected" | "tool_batch_causal_chain_rejected" | "tool_batch_close_evidence_rejected"
+  | "tool_batch_item_lifecycle_rejected" | "tool_batch_item_lifecycle_inventory_rejected" | "tool_batch_item_lifecycle_call_rejected" | "tool_batch_item_lifecycle_tool_start_rejected" | "tool_batch_item_lifecycle_tool_completion_rejected" | "tool_batch_item_lifecycle_result_rejected" | "tool_batch_item_lifecycle_causation_rejected"
+  | "tool_batch_causal_chain_rejected" | "tool_batch_close_evidence_rejected"
   | "tool_batch_activity_item_rejected" | "tool_batch_activity_event_rejected" | "tool_batch_activity_call_link_rejected"
   | InteractiveDiscoveryLoadedItemProjectionRejection
 export type InteractiveDiscoveryLoadedItemProjectionRejection =
