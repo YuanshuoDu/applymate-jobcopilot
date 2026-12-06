@@ -378,8 +378,14 @@ describe("completed provider tool batch failure diagnostics", () => {
     expect(JSON.stringify(projected)).not.toContain(privateText)
     expect(JSON.stringify(projected)).not.toContain("42703")
     expect(JSON.stringify(projected)).not.toContain("42P01")
-    const duplicateMarkerChild = { ...child, lines: [...child.lines, "COMPLETED_TOOL_RECOVERY_CAUSAL_SQLSTATE class_22 cause"] }
-    const duplicate = completedBatchFailureDiagnostic("recovery_worker_start", error, duplicateMarkerChild, undefined)
+    const duplicate = (() => {
+      child.lines.push("COMPLETED_TOOL_RECOVERY_CAUSAL_SQLSTATE class_22 cause")
+      try {
+        return completedBatchFailureDiagnostic("recovery_worker_start", error, child, undefined)
+      } finally {
+        child.lines.pop()
+      }
+    })()
     expect(duplicate.children[0]?.causalSqlState).toEqual({ sqlStateClass: "other", source: "other" })
     expect(safeCompletedBatchSqlStateCategory("P0001", "PostgresError")).toBe("other_sqlstate")
     expect(safeCompletedBatchSqlStateCategory("P2025", "PrismaClientKnownRequestError")).toBe("database_client")
