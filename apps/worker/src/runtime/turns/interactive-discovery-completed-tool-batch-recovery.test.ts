@@ -116,6 +116,20 @@ describe("completed interactive discovery tool-batch recovery", () => {
     expect(mocks.binding).toHaveBeenCalledWith(f.client, { ...scope, stepId }, stepId, "agenda-event")
   })
 
+  it("keeps synchronous and asynchronous diagnostic observer failures outside recovery", async () => {
+    const syncReporter = vi.fn((_stage: string) => { throw new Error("sync diagnostic failure") })
+    const asyncReporter = vi.fn(async (_stage: string) => { throw new Error("async diagnostic failure") })
+    for (const reportStage of [syncReporter, asyncReporter]) {
+      const f = fixture()
+      await expect(recoverInteractiveDiscoveryCompletedToolBatch({ client: f.client as never, pool: {} as never, lease: f.lease,
+        turn: { ...f.turn, status: "failed" }, rootTaskId: scope.rootTaskId, step: f.step, steps: [f.step], items: f.items,
+        events: f.events, agenda: f.agenda as never, now: new Date(), reportStage })).resolves.toBeNull()
+    }
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(syncReporter).toHaveBeenCalledWith("candidate_ineligible")
+    expect(asyncReporter).toHaveBeenCalledWith("candidate_ineligible")
+  })
+
   it("continues a fully durable batch through real reasoning and commentary item lifecycles", async () => {
     const f = fixture()
     addWriterOutputBridge(f)

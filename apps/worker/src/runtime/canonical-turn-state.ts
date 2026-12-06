@@ -21,7 +21,7 @@ import { recoverCanonicalTurnQuestionContext } from "./turns/turn-question-runti
 import { buildCanonicalTurnResumeState } from "./canonical-turn-wait-resume-accounting.js"
 import { applyCompletionRecovery, FINAL_EVIDENCE_RECOVERY_FEEDBACK } from "./turns/completion-recovery-context.js"
 import { restoreTaskGraphDenialProgress, TASK_GRAPH_DENIAL_CHECKPOINT_EVENT_TYPE } from "./turns/task-graph-denial-resume.js"
-import { recoverInteractiveDiscoveryCompletedToolBatch, type InteractiveDiscoveryRecoveryStage } from "./turns/interactive-discovery-completed-tool-batch-recovery.js"
+import { recoverInteractiveDiscoveryCompletedToolBatch, safeInteractiveDiscoveryRecoveryReporter, type InteractiveDiscoveryRecoveryStage } from "./turns/interactive-discovery-completed-tool-batch-recovery.js"
 export type CanonicalTurnState = {
   readonly scope: TenantScope
   readonly source?: TurnSource; readonly ordinaryObjectiveContextBinding?: true; readonly providerResultUnknownContextBinding?: true
@@ -84,7 +84,7 @@ function turnIntent(value: unknown): CanonicalTurnIntent | undefined {
 }
 export type CanonicalTurnStateLoadOptions = { readonly consumeWaitOutcomes?: boolean; readonly durableWaitControlReader?: import("./tools/coordination-types.js").DurableWaitControlReader; readonly reportRecoveryStage?: (stage: InteractiveDiscoveryRecoveryStage) => void }
 export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lease: TurnLease, now = new Date(), options: CanonicalTurnStateLoadOptions = {}): Promise<CanonicalTurnState> {
-  const reportRecoveryStage = (stage: InteractiveDiscoveryRecoveryStage): void => { try { options.reportRecoveryStage?.(stage) } catch { /* Diagnostics do not control transaction flow. */ } }
+  const reportRecoveryStage = safeInteractiveDiscoveryRecoveryReporter(options.reportRecoveryStage)
   const client = await pool.connect()
   let committed = false, discard = false
   try {

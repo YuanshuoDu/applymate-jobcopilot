@@ -17,6 +17,7 @@ type Row = Record<string, unknown>; type Client = Pick<pg.PoolClient, "query" | 
 type Scope = Readonly<{ userId: string; sessionId: string; turnId: string; rootTaskId: string }>; type Usage = Readonly<{ inputTokens: number; outputTokens: number; estimatedCostUsd: number }>; type Recovery = Readonly<{ toolCallCount: number; usage: Usage }>
 export type InteractiveDiscoveryRecoveryStage = "turn_input_ineligible" | "candidate_eligible" | "candidate_ineligible" | "owner_fence_rejected" | "root_fence_rejected" | "step_fence_rejected" | "causal_evidence_unavailable"
   | "tool_batch_proof_rejected" | "context_binding_mismatch" | "step_write_conflict" | "step_event_conflict" | "tool_batch_recovered" | "pre_model_resume_rejected" | "state_load_failed" | "state_loaded" | "state_loader_entered" | "state_loader_returned"
+export function safeInteractiveDiscoveryRecoveryReporter(callback?: (stage: InteractiveDiscoveryRecoveryStage) => unknown): (stage: InteractiveDiscoveryRecoveryStage) => void { return stage => { try { void Promise.resolve(callback?.(stage)).catch(() => undefined) } catch { /* Diagnostics never change recovery. */ } } }
 const DISCOVERY_SPECIAL_TOOLS = new Set(["agent.ask_user", "agent.wait", "wait_subagents"])
 
 function object(value: unknown): Row | null { return value && typeof value === "object" && !Array.isArray(value) ? value as Row : null }
@@ -199,14 +200,14 @@ function proveCompletedToolBatch(input: {
 export async function recoverInteractiveDiscoveryCompletedToolBatch(input: {
   readonly client: Client; readonly pool: TurnEnginePool; readonly lease: TurnLease; readonly turn: Row; readonly rootTaskId: string
   readonly step: Row; readonly steps: readonly Row[]; readonly items: readonly Row[]; readonly events: readonly Row[]
-  readonly agenda?: CognitiveAgendaReceipt; readonly now: Date; readonly reportStage?: (stage: InteractiveDiscoveryRecoveryStage) => void
+  readonly agenda?: CognitiveAgendaReceipt; readonly now: Date; readonly reportStage?: (stage: InteractiveDiscoveryRecoveryStage) => unknown
 }): Promise<Recovery | null> {
-  const { client, pool, lease, turn, rootTaskId, step, steps, items, events, agenda, now } = input
+  const { client, pool, lease, turn, rootTaskId, step, steps, items, events, agenda, now } = input, reportStage = safeInteractiveDiscoveryRecoveryReporter(input.reportStage)
   if (providerResultUnknownTurnInputKind(turn.input, turn.source, turn.executionMode, rootTaskId) !== "interactive_discovery"
     || turn.status !== "in_progress" || step.status !== "streaming" || !identifier(step.id) || steps.at(-1)?.id !== step.id
-    || steps.filter(row => row.status === "streaming").length !== 1) { input.reportStage?.("candidate_ineligible"); return null }
+    || steps.filter(row => row.status === "streaming").length !== 1) { reportStage("candidate_ineligible"); return null }
   const owner = executionOwnerFence({ kind: "turn", taskId: rootTaskId, lease })
-  if (!await lockTurnEngineOpenSession(client, owner) || !await lockTurnEngineOwnedTurn(client, owner)) { input.reportStage?.("owner_fence_rejected"); return null }
+  if (!await lockTurnEngineOpenSession(client, owner) || !await lockTurnEngineOwnedTurn(client, owner)) { reportStage("owner_fence_rejected"); return null }
   await assertSessionWorkAdmission(client, owner)
   const root = await client.query<Row>(`WITH wall_clock AS MATERIALIZED (SELECT clock_timestamp() AS "at")
     SELECT task."id", task."attemptCount", task."status", task."interruptRequestedAt",
@@ -217,34 +218,33 @@ export async function recoverInteractiveDiscoveryCompletedToolBatch(input: {
     JOIN "agent_sessions" AS session ON session."id"=task."sessionId" AND session."userId"=$5
     FOR UPDATE OF task`, [rootTaskId, lease.sessionId, lease.turnId, lease.ownerId, lease.userId])
   if (root.rows.length !== 1 || Number(root.rows[0]!.attemptCount) !== 1 || root.rows[0]!.status !== "running"
-    || root.rows[0]!.interruptRequestedAt != null || root.rows[0]!.recoverableLease !== true) { input.reportStage?.("root_fence_rejected"); return null }
+    || root.rows[0]!.interruptRequestedAt != null || root.rows[0]!.recoverableLease !== true) { reportStage("root_fence_rejected"); return null }
   const locked = await client.query<Row>(`SELECT "id", "taskId", "ordinal", "attempt", "status", "finishReason", "errorCode", "completedAt",
       "inputThroughSequence", "consumedInputIds", "providerResponseId", "providerConversationId", "modelProfileSnapshot",
       "inputTokens", "outputTokens", "estimatedCostUsd"
     FROM "agent_steps" WHERE "id"=$1 AND "sessionId"=$2 AND "turnId"=$3 AND "taskId"=$4 AND "attempt"=1 FOR UPDATE`,
   [step.id, lease.sessionId, lease.turnId, rootTaskId])
   const current = locked.rows[0]
-  if (!current || !sameStep(current, step)) { input.reportStage?.("step_fence_rejected"); return null }
+  if (!current || !sameStep(current, step)) { reportStage("step_fence_rejected"); return null }
   const causalProof = await readInteractiveDiscoveryStepCausalProof(client, { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId }, step.id)
-  if (!causalProof) { input.reportStage?.("causal_evidence_unavailable"); return null }
+  if (!causalProof) { reportStage("causal_evidence_unavailable"); return null }
   const proof = proveCompletedToolBatch({ scope: { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId },
     step: current, items, events, stepProofItems: causalProof.items, causalEvents: causalProof.events, agenda })
-  if (!proof) { input.reportStage?.("tool_batch_proof_rejected"); return null }
+  if (!proof) { reportStage("tool_batch_proof_rejected"); return null }
   const digest = await readAgendaContextBindingDigest(client, { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId, stepId: proof.stepId }, proof.stepId,
     proof.agendaEventId)
-  if (!digest) { input.reportStage?.("context_binding_mismatch"); return null }
+  if (!digest) { reportStage("context_binding_mismatch"); return null }
   const update = await client.query(`UPDATE "agent_steps" SET "status"='completed', "finishReason"='tool_calls', "errorCode"=NULL,
       "inputTokens"=$1, "outputTokens"=$2, "estimatedCostUsd"=$3, "completedAt"=$4
     WHERE "id"=$5 AND "sessionId"=$6 AND "turnId"=$7 AND "taskId"=$8 AND "attempt"=1 AND "status"='streaming'
       AND "finishReason" IS NULL AND "errorCode" IS NULL AND "completedAt" IS NULL AND "inputTokens"=0 AND "outputTokens"=0 AND "estimatedCostUsd"=0`,
   [proof.usage.inputTokens, proof.usage.outputTokens, proof.usage.estimatedCostUsd, now, proof.stepId, lease.sessionId, lease.turnId, rootTaskId])
-  if (update.rowCount !== 1) { input.reportStage?.("step_write_conflict"); throw new Error("interactive_discovery_result_step_conflict") }
+  if (update.rowCount !== 1) { reportStage("step_write_conflict"); throw new Error("interactive_discovery_result_step_conflict") }
   const appended = await appendTurnEngineEventBatch(pool, [{ owner, id: randomUUID(), itemId: null, type: "step.completed", correlationId: proof.stepId,
     causationId: proof.closeCauseId, idempotencyKey: `turn:${lease.turnId}:event:step-completed:${proof.stepId}`,
     payload: { stepId: proof.stepId, status: "completed", toolCallCount: proof.toolCallCount, taskId: rootTaskId } }], client)
-  if (appended.length !== 1) { input.reportStage?.("step_event_conflict"); throw new Error("interactive_discovery_result_step_event_conflict") }
-  Object.assign(step, { status: "completed", finishReason: "tool_calls", errorCode: null, completedAt: now,
-    inputTokens: proof.usage.inputTokens, outputTokens: proof.usage.outputTokens, estimatedCostUsd: proof.usage.estimatedCostUsd })
-  input.reportStage?.("tool_batch_recovered")
+  if (appended.length !== 1) { reportStage("step_event_conflict"); throw new Error("interactive_discovery_result_step_event_conflict") }
+  Object.assign(step, { status: "completed", finishReason: "tool_calls", errorCode: null, completedAt: now, inputTokens: proof.usage.inputTokens, outputTokens: proof.usage.outputTokens, estimatedCostUsd: proof.usage.estimatedCostUsd })
+  reportStage("tool_batch_recovered")
   return { toolCallCount: proof.toolCallCount, usage: proof.usage }
 }
