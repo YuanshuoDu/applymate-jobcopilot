@@ -122,7 +122,7 @@ describePg('personal usage with disposable PostgreSQL', () => {
     }, { timeout: 30_000 })
   }, 40_000)
 
-  it('adds nullable observations without backfilling legacy numeric defaults or conflating JSON null', async () => {
+  it('adds nullable observations while keeping legacy numeric columns required and distinct from JSON null', async () => {
     const usageMigration = readFileSync(join(process.cwd(), 'prisma/migrations/20261205183000_agent_model_usage_observation/migration.sql'), 'utf8')
     const stepMigration = readFileSync(join(process.cwd(), 'prisma/migrations/20261206001000_agent_step_usage_observation/migration.sql'), 'utf8')
     await db.$transaction(async tx => {
@@ -153,9 +153,11 @@ describePg('personal usage with disposable PostgreSQL', () => {
         outputTokens: { kind: 'known', value: 0 },
         cost: { kind: 'known', value: 0, source: 'adapter_estimate' },
       })
+      // The numeric zero is a legacy compatibility value only. Readers that do not
+      // understand this observation would misreport the unknown cost as zero.
       await tx.$executeRawUnsafe(`INSERT INTO ai_usage_events
         (id,input_tokens,output_tokens,estimated_cost_usd,usage_observation_schema_version,usage_observation)
-        VALUES ('partial',11,4,NULL,$1,$2::jsonb)`, version, partialObservation)
+        VALUES ('partial',11,4,0,$1,$2::jsonb)`, version, partialObservation)
       await tx.$executeRawUnsafe(`INSERT INTO ai_usage_events
         (id,input_tokens,output_tokens,estimated_cost_usd,usage_observation_schema_version,usage_observation)
         VALUES ('known-zero',0,0,0,$1,$2::jsonb)`, version, knownZeroObservation)
@@ -163,9 +165,13 @@ describePg('personal usage with disposable PostgreSQL', () => {
       await tx.$executeRawUnsafe("INSERT INTO ai_usage_events (id) VALUES ('legacy-after-migration')")
       await tx.$executeRawUnsafe("INSERT INTO agent_steps (id) VALUES ('json-null-step')")
       await tx.$executeRawUnsafe("UPDATE agent_steps SET \"usageObservation\"='null'::jsonb WHERE id='json-null-step'")
+      await tx.$executeRawUnsafe('SAVEPOINT before_nullable_numeric_probe')
+      await expect(tx.$executeRawUnsafe(`INSERT INTO ai_usage_events
+        (id,input_tokens,output_tokens,estimated_cost_usd) VALUES ('null-numeric',11,4,NULL)`)).rejects.toThrow()
+      await tx.$executeRawUnsafe('ROLLBACK TO SAVEPOINT before_nullable_numeric_probe')
 
       const rows = await tx.$queryRawUnsafe<Array<{
-        id: string; input_tokens: number | null; output_tokens: number | null; estimated_cost_usd: number | null;
+        id: string; input_tokens: number; output_tokens: number; estimated_cost_usd: number;
         usage_observation_schema_version: string | null; observation_is_sql_null: boolean;
         observation_json_type: string | null; cost_kind: string | null; cost_reason: string | null; cost_value: string | null;
       }>>(`SELECT id,input_tokens,output_tokens,estimated_cost_usd,usage_observation_schema_version,
@@ -176,7 +182,7 @@ describePg('personal usage with disposable PostgreSQL', () => {
       expect(byId['legacy-default']).toMatchObject({ input_tokens: 0, output_tokens: 0, estimated_cost_usd: 0, usage_observation_schema_version: null, observation_is_sql_null: true })
       expect(byId['legacy-known']).toMatchObject({ input_tokens: 11, output_tokens: 4, estimated_cost_usd: 0, usage_observation_schema_version: null, observation_is_sql_null: true })
       expect(byId['legacy-after-migration']).toMatchObject({ input_tokens: 0, output_tokens: 0, estimated_cost_usd: 0, usage_observation_schema_version: null, observation_is_sql_null: true })
-      expect(byId.partial).toMatchObject({ input_tokens: 11, output_tokens: 4, estimated_cost_usd: null, usage_observation_schema_version: version, observation_is_sql_null: false, observation_json_type: 'object', cost_kind: 'unknown', cost_reason: 'provider_omitted', cost_value: null })
+      expect(byId.partial).toMatchObject({ input_tokens: 11, output_tokens: 4, estimated_cost_usd: 0, usage_observation_schema_version: version, observation_is_sql_null: false, observation_json_type: 'object', cost_kind: 'unknown', cost_reason: 'provider_omitted', cost_value: null })
       expect(byId['known-zero']).toMatchObject({ input_tokens: 0, output_tokens: 0, estimated_cost_usd: 0, usage_observation_schema_version: version, observation_is_sql_null: false, observation_json_type: 'object', cost_kind: 'known', cost_value: '0' })
       expect(byId['json-null']).toMatchObject({ usage_observation_schema_version: null, observation_is_sql_null: false, observation_json_type: 'null' })
 
@@ -190,12 +196,16 @@ describePg('personal usage with disposable PostgreSQL', () => {
       expect(stepById['legacy-step']).toMatchObject({ inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0, observation_is_sql_null: true, observation_json_type: null })
       expect(stepById['json-null-step']).toMatchObject({ observation_is_sql_null: false, observation_json_type: 'null' })
 
-      const nullableColumns = await tx.$queryRawUnsafe<Array<{ attname: string; attnotnull: boolean }>>(`
+      const columnNullability = await tx.$queryRawUnsafe<Array<{ attname: string; attnotnull: boolean }>>(`
         SELECT attname,attnotnull FROM pg_attribute
         WHERE (attrelid='pg_temp.ai_usage_events'::regclass AND attname IN ('input_tokens','output_tokens','estimated_cost_usd','usage_observation_schema_version','usage_observation'))
           OR (attrelid='pg_temp.agent_steps'::regclass AND attname='usageObservation')`)
-      expect(nullableColumns).toHaveLength(6)
-      expect(nullableColumns.every(column => !column.attnotnull)).toBe(true)
+      expect(columnNullability).toHaveLength(6)
+      const byColumn = Object.fromEntries(columnNullability.map(column => [column.attname, column.attnotnull]))
+      expect(byColumn).toMatchObject({
+        input_tokens: true, output_tokens: true, estimated_cost_usd: true,
+        usage_observation_schema_version: false, usage_observation: false, usageObservation: false,
+      })
     }, { timeout: 30_000 })
   }, 40_000)
 

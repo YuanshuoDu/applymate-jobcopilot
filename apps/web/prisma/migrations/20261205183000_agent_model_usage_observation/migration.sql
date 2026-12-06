@@ -1,9 +1,7 @@
--- Keep legacy numeric values and defaults unchanged; a missing observation stays unavailable.
--- v1 writers remain disabled until all readers understand these nullable projections.
+-- Keep legacy numeric nullability, values and defaults unchanged for old Prisma clients and readers.
+-- Unknown dimensions live only in the versioned observation; legacy aggregates treat numeric zero as known.
+-- Do not enable partial-observation writers until every reader uses this observation contract.
 ALTER TABLE "ai_usage_events"
-  ALTER COLUMN "input_tokens" DROP NOT NULL,
-  ALTER COLUMN "output_tokens" DROP NOT NULL,
-  ALTER COLUMN "estimated_cost_usd" DROP NOT NULL,
   ADD COLUMN "usage_observation_schema_version" TEXT,
   ADD COLUMN "usage_observation" JSONB;
 
