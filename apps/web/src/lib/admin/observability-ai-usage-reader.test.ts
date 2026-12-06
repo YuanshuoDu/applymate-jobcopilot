@@ -206,6 +206,8 @@ describe('admin observability AI usage reader', () => {
     mocks.queryRaw.mockRejectedValue(new Error('database unavailable'))
     await expect(readAdminAiUsageSnapshot(since, until)).resolves.toMatchObject({
       available: false,
+      calls: 0,
+      errors: 0,
       estimatedCostUsd: null,
       costObservation: { state: 'unavailable' },
     })

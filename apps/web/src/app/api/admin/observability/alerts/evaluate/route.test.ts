@@ -44,14 +44,18 @@ vi.mock('@/lib/db', () => ({
 import { GET } from './route'
 
 function alertRule(metric: string, operator: string, threshold = 1) {
-  return { id: 'rule-id', key: metric === 'ai_cost_usd' ? 'ai.cost' : 'ops.success', name: 'Alert', metric, operator, threshold, windowMin: 5, severity: 'high', enabled: true }
+  const key = metric === 'ai_cost_usd' ? 'ai.cost' : metric === 'ai_error_rate' ? 'ai.error_rate' : 'ops.success'
+  return { id: 'rule-id', key, name: 'Alert', metric, operator, threshold, windowMin: 5, severity: 'high', enabled: true }
 }
 
-function snapshot(costState: 'complete' | 'partial' | 'unavailable', estimatedCostUsd: number | null) {
+function snapshot(costState: 'complete' | 'partial' | 'unavailable', estimatedCostUsd: number | null, aiAvailable = true, calls = 0, errors = 0) {
   return {
     overall: { successRate: 25, captchaRate: 0, avgDurationMs: 20 },
     ai: {
-      errorRate: 0,
+      available: aiAvailable,
+      calls,
+      errors,
+      errorRate: calls ? Number((errors / calls * 100).toFixed(1)) : 0,
       estimatedCostUsd,
       costObservation: costState === 'partial' ? { state: costState, unknownCount: 1 } : { state: costState },
     },
@@ -133,6 +137,80 @@ describe('admin observability alert evaluation', () => {
       expect(mocks.createEvent).not.toHaveBeenCalled()
       expect(mocks.createIncident).not.toHaveBeenCalled()
     }
+  })
+
+  it('keeps AI error rate evaluable when only cost observation is partial', async () => {
+    mocks.findRules.mockResolvedValue([alertRule('ai_error_rate', 'lte', 0)])
+    mocks.snapshot.mockResolvedValue(snapshot('partial', null, true, 1, 0))
+
+    const response = await GET(request())
+
+    await expect(response.json()).resolves.toMatchObject({ fired: ['ai.error_rate'], unavailable: [] })
+    expect(mocks.createEvent).toHaveBeenCalledWith({ data: expect.objectContaining({ metric: 'ai_error_rate', value: 0 }) })
+  })
+
+  it.each(['gt', 'gte', 'lt', 'lte'] as const)('reports unavailable AI error rate and skips %s without alert side effects', async (operator) => {
+    mocks.findRules.mockResolvedValue([alertRule('ai_error_rate', operator, 1)])
+    // The failed database read currently projects zero counts and a synthetic zero rate.
+    mocks.snapshot.mockResolvedValue(snapshot('unavailable', null, false))
+
+    const response = await GET(request())
+
+    expect(response.status).toBe(200)
+    await expect(response.json()).resolves.toMatchObject({
+      checked: 1,
+      fired: [],
+      unavailable: [{ key: 'ai.error_rate', state: 'unavailable' }],
+    })
+    expect(mocks.findEvent).not.toHaveBeenCalled()
+    expect(mocks.createEvent).not.toHaveBeenCalled()
+    expect(mocks.createIncident).not.toHaveBeenCalled()
+    expect(mocks.updateRule).not.toHaveBeenCalled()
+    expect(mocks.notify).not.toHaveBeenCalled()
+    expect(mocks.audit).toHaveBeenCalledWith(expect.objectContaining({
+      action: 'observability.alerts_evaluated',
+      after: { checked: 1, fired: [], unavailable: [{ key: 'ai.error_rate', state: 'unavailable' }] },
+    }))
+  })
+
+  it.each([
+    ['gt', false],
+    ['gte', true],
+    ['lt', false],
+    ['lte', true],
+  ] as const)('evaluates a complete known-zero AI error rate with %s', async (operator, expectedToFire) => {
+    mocks.findRules.mockResolvedValue([alertRule('ai_error_rate', operator, 0)])
+    mocks.snapshot.mockResolvedValue(snapshot('complete', 0, true))
+
+    const response = await GET(request())
+
+    await expect(response.json()).resolves.toMatchObject({ fired: expectedToFire ? ['ai.error_rate'] : [], unavailable: [] })
+    if (expectedToFire) {
+      expect(mocks.createEvent).toHaveBeenCalledWith({ data: expect.objectContaining({ metric: 'ai_error_rate', value: 0 }) })
+      expect(mocks.createIncident).toHaveBeenCalledTimes(1)
+    } else {
+      expect(mocks.createEvent).not.toHaveBeenCalled()
+      expect(mocks.createIncident).not.toHaveBeenCalled()
+    }
+  })
+
+  it('still evaluates non-AI rules while an AI usage read is unavailable', async () => {
+    mocks.findRules.mockResolvedValue([
+      alertRule('ai_error_rate', 'lte', 1),
+      alertRule('success_rate', 'lt', 50),
+    ])
+    mocks.snapshot.mockResolvedValue(snapshot('unavailable', null, false))
+
+    const response = await GET(request())
+
+    await expect(response.json()).resolves.toMatchObject({
+      fired: ['ops.success'],
+      unavailable: [{ key: 'ai.error_rate', state: 'unavailable' }],
+    })
+    expect(mocks.createEvent).toHaveBeenCalledTimes(1)
+    expect(mocks.createEvent).toHaveBeenCalledWith({ data: expect.objectContaining({ metric: 'success_rate', value: 25 }) })
+    expect(mocks.createIncident).toHaveBeenCalledTimes(1)
+    expect(mocks.notify).toHaveBeenCalledTimes(1)
   })
 
   it('keeps non-cost metrics evaluable while AI cost is unknown', async () => {

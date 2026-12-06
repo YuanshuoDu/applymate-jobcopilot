@@ -97,6 +97,10 @@ async function evaluate(request: NextRequest) {
   const unavailable: Array<{ key: string; state: 'partial' | 'unavailable' }> = []
   for (const rule of rules) {
     const value = metricValue(rule.metric, snapshot, queue, redis, neon, azureKeyVault)
+    if (rule.metric === 'ai_error_rate' && snapshot.ai.available === false) {
+      unavailable.push({ key: rule.key, state: 'unavailable' })
+      continue
+    }
     if (rule.metric === 'ai_cost_usd' && (snapshot.ai.costObservation.state !== 'complete' || typeof value !== 'number' || !Number.isFinite(value))) {
       unavailable.push({ key: rule.key, state: snapshot.ai.costObservation.state === 'partial' ? 'partial' : 'unavailable' })
       continue
