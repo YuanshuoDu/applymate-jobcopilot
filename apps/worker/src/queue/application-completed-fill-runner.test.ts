@@ -146,7 +146,7 @@ describe("private completed Fill Worker preparation", () => {
     expect(context.state.approvedTurnScope).toBe(claim.scope)
     expect(mocks.load).toHaveBeenCalledExactlyOnceWith(mocks.pool, claim.scope.userId, claim.scope.jobId, applyUrl, claim.scope.applicationTaskId, claim.scope)
     expect(mocks.postClaim).toHaveBeenNthCalledWith(1, mocks.pool, mocks.client, claim.scope, claim.completedFillBinding)
-    expect(mocks.postClaim).toHaveBeenNthCalledWith(2, mocks.pool, mocks.client, claim.scope, claim.completedFillBinding)
+    expect(mocks.postClaim).toHaveBeenNthCalledWith(2, mocks.pool, mocks.client, claim.scope, claim.completedFillBinding, undefined)
     expect(repeatedAttempt).toEqual(preClaimUnavailable)
     expect(context.state.stopController.signal.reason).toBe(cancellation)
     expect(mocks.claim).toHaveBeenCalledOnce()
