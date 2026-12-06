@@ -3753,8 +3753,24 @@ function activeRecoveryScanErrors(lines: readonly string[]) {
     const matches = lines.filter(line => line.startsWith(prefix)).length
     return matches === 0 ? "zero" : matches === 1 ? "one" : "multiple"
   }
+  const reclaimFailurePrefix = "[turn-recovery] scan failed:"
+  const failures = lines.flatMap((line, index) => {
+    if (!line.startsWith(reclaimFailurePrefix)) return []
+    let end = index + 1
+    while (end < lines.length && end < index + 8 && !lines[end]!.startsWith(reclaimFailurePrefix)) end += 1
+    return [lines.slice(index, end).join(" ").toLowerCase()]
+  })
+  const cause = (failure: string): string => failure.includes("active_reviewed_fill_reclaim_proof_unavailable")
+    ? "reclaim_proof_rejected"
+    : failure.includes("active_reviewed_fill_reclaim_receipt_unconfirmed") ? "reclaim_receipt_unconfirmed"
+      : /\b42501\b|permission denied/.test(failure) ? "permission_denied"
+        : /\b(?:42p01|42703)\b|does not exist/.test(failure) ? "schema_unavailable"
+          : /\b(?:40p01|40001|55p03|57014)\b|deadlock|serialization failure|lock timeout|statement timeout/.test(failure)
+            ? "database_contention" : "unknown"
+  const causes = [...new Set(failures.map(cause))]
   return { reclaimScan: count("[turn-recovery] scan failed:"), activeStage: count("[turn-recovery] active reviewed Fill staging scan failed"),
-    activeRedrive: count("[turn-recovery] active reviewed Fill redrive scan failed") }
+    activeRedrive: count("[turn-recovery] active reviewed Fill redrive scan failed"),
+    reclaimScanCause: causes.length === 0 ? "none" : causes.length === 1 ? causes[0] : "mixed" }
 }
 
 function projectActiveRecoveryTimeout(input: {
@@ -3969,8 +3985,22 @@ describe("active reviewed Fill recovery timeout diagnostic", () => {
       scanTurnRows: [{ ...base.scanTurnRows[0]!, rootTaskId: "private-other-root" }],
       recoveryWorkerErrors: ["[turn-recovery] scan failed: private-error-prose"] })
     expect(projection.staleScan).toMatchObject({ gate: "eligible", rootBinding: "mismatch" })
-    expect(projection.worker.scannerErrors).toMatchObject({ reclaimScan: "one" })
+    expect(projection.worker.scannerErrors).toMatchObject({ reclaimScan: "one", reclaimScanCause: "unknown" })
     expect(JSON.stringify(projection)).not.toContain("private-error-prose")
+  })
+
+  it.each([
+    ["Error: active_reviewed_fill_reclaim_proof_unavailable", "reclaim_proof_rejected"],
+    ["error: permission denied for table private_table code: 42501", "permission_denied"],
+    ["error: relation private_table does not exist code: 42P01", "schema_unavailable"],
+    ["error: deadlock detected code: 40P01", "database_contention"],
+    ["Error: active_reviewed_fill_reclaim_receipt_unconfirmed", "reclaim_receipt_unconfirmed"],
+  ] as const)("projects only a fixed recovery scan cause for case %#", (error, cause) => {
+    const projection = projectActiveRecoveryTimeout({ ...base,
+      recoveryWorkerErrors: [`[turn-recovery] scan failed: ${error}`] })
+    expect(projection.worker.scannerErrors).toMatchObject({ reclaimScan: "one", reclaimScanCause: cause })
+    expect(JSON.stringify(projection)).not.toContain("private_table")
+    expect(JSON.stringify(projection)).not.toContain(error)
   })
 })
 
