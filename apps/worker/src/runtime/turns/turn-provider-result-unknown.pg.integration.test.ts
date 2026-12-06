@@ -321,6 +321,9 @@ describeWithPostgres("provider-unknown recovery before Root rebind on disposable
         source: "user", content: [{ type: "text", text: objective }],
         intent: { kind: "interactive_discovery_shortlist", version: 1 } })
       if (started.disposition !== "started") throw new Error("Interactive discovery fixture was not started")
+      const beforeEnsure = await pool.query<{ rootTaskId: string | null }>(`SELECT "rootTaskId" FROM "agent_turns"
+        WHERE "id"=$1 AND "sessionId"=$2 AND "userId"=$3`, [started.turnId, sessionId, userId])
+      expect(beforeEnsure.rows).toEqual([{ rootTaskId: null }])
 
       const leaseMs = 15_000, heartbeatMs = 30_000
       const initial = await recoverTurnQueue(pool, queue, `unknown-discovery-worker-a-${suffix}`)
@@ -415,6 +418,9 @@ describeWithPostgres("provider-unknown recovery before Root rebind on disposable
       const started = await commands.discoveryStart.start({ sessionId, userId, clientMessageId: `completed-discovery-${suffix}`,
         source: "user", content: [{ type: "text", text: objective }], intent: { kind: "interactive_discovery_shortlist", version: 1 } })
       if (started.disposition !== "started") throw new Error("Interactive discovery fixture was not started")
+      const beforeEnsure = await pool.query<{ rootTaskId: string | null }>(`SELECT "rootTaskId" FROM "agent_turns"
+        WHERE "id"=$1 AND "sessionId"=$2 AND "userId"=$3`, [started.turnId, sessionId, userId])
+      expect(beforeEnsure.rows).toEqual([{ rootTaskId: null }])
 
       const leaseMs = 15_000, heartbeatMs = 30_000
       const initial = await recoverTurnQueue(pool, queue, `completed-discovery-worker-a-${suffix}`)

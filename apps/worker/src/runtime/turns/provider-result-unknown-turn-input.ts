@@ -35,3 +35,28 @@ export function providerResultUnknownTurnInputKind(input: unknown, source: unkno
   return part && hasExactKeys(part, ["type", "text"]) && part.type === "text" && part.text === body.goal
     ? "interactive_discovery" : null
 }
+
+export function providerResultUnknownTurnBindings(input: unknown, source: unknown, executionMode: unknown, rootTaskId: unknown): {
+  readonly ordinaryObjectiveContextBinding?: true
+  readonly providerResultUnknownContextBinding?: true
+} {
+  const kind = providerResultUnknownTurnInputKind(input, source, executionMode, rootTaskId)
+  return {
+    ...(kind === "ordinary_objective" ? { ordinaryObjectiveContextBinding: true as const } : {}),
+    ...(kind ? { providerResultUnknownContextBinding: true as const } : {}),
+  }
+}
+
+type ContextBindingTurn = {
+  readonly turnInput?: unknown; readonly source?: unknown; readonly executionMode?: unknown; readonly rootTaskId?: string
+  readonly ordinaryObjectiveContextBinding?: true; readonly providerResultUnknownContextBinding?: true
+}
+type BoundContextBindingTurn<T extends ContextBindingTurn> = Omit<T, "ordinaryObjectiveContextBinding" | "providerResultUnknownContextBinding"> & {
+  readonly ordinaryObjectiveContextBinding?: true; readonly providerResultUnknownContextBinding?: true
+}
+export function bindProviderResultUnknownTurnContext<T extends ContextBindingTurn>(state: T, rootTaskId: unknown): BoundContextBindingTurn<T> {
+  if (!nonBlank(rootTaskId)) throw new Error("canonical_root_task_identity_missing")
+  if (state.rootTaskId !== undefined && state.rootTaskId !== rootTaskId) throw new Error("canonical_root_task_identity_mismatch")
+  const { ordinaryObjectiveContextBinding: _oldObjectiveBinding, providerResultUnknownContextBinding: _oldUnknownBinding, ...persistedState } = state
+  return { ...persistedState, ...providerResultUnknownTurnBindings(state.turnInput, state.source, state.executionMode, rootTaskId) }
+}

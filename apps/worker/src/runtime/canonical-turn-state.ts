@@ -25,7 +25,7 @@ import { recoverInteractiveDiscoveryCompletedToolBatch } from "./turns/interacti
 export type CanonicalTurnState = {
   readonly scope: TenantScope
   readonly source?: TurnSource; readonly ordinaryObjectiveContextBinding?: true; readonly providerResultUnknownContextBinding?: true
-  readonly automationRunMode?: "scheduled" | "manual"
+  readonly automationRunMode?: "scheduled" | "manual"; readonly executionMode?: string | null
   readonly goal: string
   /** Original persisted Turn payload for canonical objective resolution only; never model context. */
   readonly turnInput?: unknown
@@ -227,7 +227,7 @@ export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lea
     const intent = turnIntent(turn.input), result = {
       scope, goal, turnInput: turn.input, ...(source ? { source } : {}), ...(ordinaryEnvelope ? { ordinaryObjectiveContextBinding: true as const } : {}),
       ...(resultInputKind ? { providerResultUnknownContextBinding: true as const } : {}), ...(runMode ? { automationRunMode: runMode } : {}),
-      modelProfileSnapshot: json(turn.modelProfileSnapshot), toolPolicySnapshot: turn.toolPolicySnapshot ?? {}, budgetSnapshot: turn.budgetSnapshot ?? {},
+      modelProfileSnapshot: json(turn.modelProfileSnapshot), toolPolicySnapshot: turn.toolPolicySnapshot ?? {}, budgetSnapshot: turn.budgetSnapshot ?? {}, executionMode: typeof turn.executionMode === "string" ? turn.executionMode : null,
       ...(intent ? { intent } : {}),
       contextSnapshotPinned: turn.contextSnapshotId !== null && turn.contextSnapshotId !== undefined,
       steeringMarkers, ...(restoredAgenda && agendaScope === "current" ? { cognitiveAgendaReceipt: restoredAgenda } : {}), ...(restored.pending.length ? { pendingToolCalls: restored.pending } : {}), ...(rootTaskId ? { rootTaskId } : {}),

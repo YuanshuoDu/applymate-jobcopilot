@@ -18,6 +18,7 @@ import type { TurnLease } from "./turns/lease.js"
 import type { TurnEngineOptions, TurnEngineStore } from "./turns/turn-engine-types.js"
 import { loadCanonicalTurnState, type CanonicalTurnState, type CanonicalTurnStateLoadOptions } from "./canonical-turn-state.js"
 import { recoverProviderResultUnknown } from "./turns/turn-provider-result-unknown-recovery.js"
+import { bindProviderResultUnknownTurnContext } from "./turns/provider-result-unknown-turn-input.js"
 import { loadSelectedJobPreparation } from "./selected-job-preparation.js"
 import { taskGraphRuntimeForTurn } from "./subagents/task-graph-templates.js"
 import { readSelectedJobSourceDigestWithClient } from "./subagents/selected-job-artifact-context.js"
@@ -126,6 +127,7 @@ export async function createCanonicalTurnRuntime(pool: pg.Pool, options: Canonic
     const { interactiveDiscoveryMode, objectiveTaskGraphMode, taskGraphPlanningEnabled, selectedJobMode, selectedJobBatch, scheduledDraftMode, selectedJobPreparation,
       turnCoordination, nativeQuestionWaitEnabled, toolCapabilities, lifecycle, toolRuntime, rootTools, root, durableWaitPort } = setup
     let { state, runtime: batchRuntime } = prepareCanonicalSelectedJobBatchRuntime({ pool, lease, root, state: setup.state, selectedJobBatch, commandPort: options.taskGraphCommandPort, rootTasks, now })
+    state = bindProviderResultUnknownTurnContext(state, root.id)
     const selectedJobRootMode = selectedJobMode || Boolean(selectedJobBatch)
     let acceptedGraphWitness: Extract<Awaited<ReturnType<typeof selectedJobArtifactCompletionGateWithWitness>>, { ok: true }>['witness'] | undefined
     const nativeVerification = createCanonicalNativeVerificationRuntime({

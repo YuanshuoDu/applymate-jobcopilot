@@ -507,11 +507,12 @@ describe("loadCanonicalTurnState", () => {
   it("enables private result binding only for the closed eligible user Turn envelopes", async () => {
     const discoveryInput = { goal: "Find roles", content: [{ type: "text", text: "Find roles" }], clientMessageId: "discovery-1",
       intent: { kind: "interactive_discovery_shortlist", version: 1 } }
-    const load = (input: unknown) => loadCanonicalTurnState(pool({ turn: { input, source: "user", executionMode: "canonical_task_graph",
-      rootTaskId: "root-1", contextSnapshotId: null, modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: {} } }), lease)
+    const load = (input: unknown, rootTaskId: string | null = "root-1") => loadCanonicalTurnState(pool({ turn: { input, source: "user", executionMode: "canonical_task_graph",
+      rootTaskId, contextSnapshotId: null, modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: {} } }), lease)
     await expect(load(discoveryInput)).resolves.toMatchObject({
-      providerResultUnknownContextBinding: true,
+      providerResultUnknownContextBinding: true, executionMode: "canonical_task_graph",
     })
+    await expect(load(discoveryInput, null)).resolves.not.toHaveProperty("providerResultUnknownContextBinding")
     await expect(load({ ...discoveryInput, selectedJobPreparation: { jobId: "job-1" } })).resolves.not.toHaveProperty("providerResultUnknownContextBinding")
     const ordinary = { goal: "Find roles", content: [{ type: "text", text: "Find roles" }], clientMessageId: "objective-1",
       intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT }
