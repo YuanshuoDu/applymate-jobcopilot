@@ -2628,6 +2628,13 @@ function compactObjectiveRestartProgress(progress: string): string {
   const rootSteps = Array.isArray(parsed.rootSteps) ? parsed.rootSteps.map(record).filter((value): value is RecordValue => value !== null) : []
   const events = Array.isArray(parsed.recentEvents) ? parsed.recentEvents.map(record).filter((value): value is RecordValue => value !== null) : []
   const toolItems = Array.isArray(parsed.rootToolItems) ? parsed.rootToolItems.map(record).filter((value): value is RecordValue => value !== null) : []
+  const rootFailure = record(parsed.rootFailure)
+  const rootFailureEvents = Array.isArray(rootFailure?.events)
+    ? rootFailure.events.map(record).filter((value): value is RecordValue => value !== null) : []
+  const executionFailures = Array.isArray(parsed.executionFailures)
+    ? parsed.executionFailures.map(record).filter((value): value is RecordValue => value !== null) : []
+  const toolFailures = Array.isArray(parsed.diagnosticToolFailures)
+    ? parsed.diagnosticToolFailures.map(record).filter((value): value is RecordValue => value !== null) : []
   const rootTaskId = typeof turn?.rootTaskId === "string" ? turn.rootTaskId : null
   const snapshot = {
     available: true,
@@ -2666,11 +2673,37 @@ function compactObjectiveRestartProgress(progress: string): string {
       outputStatus: diagnosticEnum(item.outputStatus, TOOL_RESULT_DIAGNOSTIC_STATUSES) ?? "other",
       matchedTaskCount: diagnosticBoundedCount(item.outputMatchedTaskCount),
     })),
+    rootFailure: rootFailure ? {
+      taskFound: rootFailure.taskFound === true,
+      reasonPresent: rootFailure.reasonPresent === true,
+      reasonCode: diagnosticErrorCode(rootFailure.reasonCode),
+      reasonClass: diagnosticEnum(rootFailure.reasonClass, new Set([
+        "database", "invalid_output", "tool_schema", "wait_receipt", "tool_replay", "completion_gate", "task_graph", "execution", "other",
+      ])),
+      events: rootFailureEvents.slice(0, 4).map(event => ({
+        eventType: diagnosticEnum(event.eventType, ROOT_FAILURE_EVENT_TYPES) ?? "other",
+        status: diagnosticEnum(event.status, new Set(["completed", "failed", "interrupted"])) ?? "other",
+        errorCode: diagnosticErrorCode(event.errorCode),
+        errorClass: diagnosticEnum(event.errorClass, new Set([
+          "database", "invalid_output", "tool_schema", "wait_receipt", "tool_replay", "completion_gate", "task_graph", "execution", "other",
+        ])),
+      })),
+    } : null,
+    executionFailures: executionFailures.slice(0, 4).map(failure => ({
+      eventType: diagnosticEnum(failure.eventType, new Set(["step.completed", "turn.failed"])) ?? "other",
+      status: diagnosticEnum(failure.status, new Set(["failed", "interrupted"])) ?? "other",
+      errorCode: diagnosticErrorCode(failure.errorCode),
+    })),
+    toolFailures: toolFailures.slice(0, 4).map(failure => ({
+      toolName: diagnosticEnum(failure.toolName, TOOL_DIAGNOSTIC_NAMES) ?? "other",
+      status: diagnosticEnum(failure.status, ITEM_DIAGNOSTIC_STATUSES) ?? "other",
+      errorCode: diagnosticErrorCode(failure.errorCode),
+    })),
     recentEventCounts: Object.fromEntries([...OBJECTIVE_RESTART_EVENT_TYPES].map(type => [
       type, Math.min(events.filter(event => event.type === type).length, 100),
     ])),
   }
-  return boundedDiagnostic(JSON.stringify(snapshot), 1_600)
+  return boundedDiagnostic(JSON.stringify(snapshot), 2_000)
 }
 
 const SCOUT_HISTORY_ROOT_FAILURE_STAGES = new Set([
@@ -15513,7 +15546,42 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
           errorCode: event.errorCode === null ? null
             : diagnosticEnum(event.errorCode, DISCOVERY_TURN_WORKER_ERROR_CODES) ?? "other",
         }))
-        throw new Error(`objectiveTurnFailure=${JSON.stringify(failure)}; objectiveWorkerFailure=${JSON.stringify(objectiveRestartFailureProjection(workerThree))}; objectiveWorkerEvents=${JSON.stringify(workerEvents)}; objectiveProgress=${progress}`)
+        const failedGeneration = [...workerEvents].reverse().find(event =>
+          event.event === "failed" && typeof event.generation === "number")?.generation
+        let queueJob: RecordValue = { available: false }
+        let diagnosticQueue: Queue | undefined
+        try {
+          if (typeof failedGeneration === "number" && redis) {
+            diagnosticQueue = new Queue(TURN_QUEUE_NAME, { connection: redis, skipVersionCheck: true })
+            await diagnosticQueue.waitUntilReady()
+            const job = await diagnosticQueue.getJob(turnDispatch.turnJobId(value.turnId, failedGeneration))
+            if (!job) queueJob = { available: true, present: false }
+            else {
+              const failedReason = typeof job.failedReason === "string" ? job.failedReason : null
+              const leadingCode = failedReason ? /^([a-z][a-z0-9_]{0,80}|[0-9A-Z]{5})(?=[:\s]|$)/.exec(failedReason)?.[1] : null
+              queueJob = {
+                available: true,
+                present: true,
+                state: diagnosticEnum(await job.getState(), new Set([
+                  "waiting", "active", "delayed", "completed", "failed", "paused", "waiting-children", "prioritized",
+                ])) ?? "other",
+                attemptsMade: boundedWorkerDiagnosticNumber(job.attemptsMade, 0, 100_000),
+                configuredAttempts: boundedWorkerDiagnosticNumber(job.opts.attempts, 1, 100_000),
+                failedReasonCategory: failedReason === null ? "none"
+                  : leadingCode && ERROR_DIAGNOSTIC_CODES.has(leadingCode) ? leadingCode
+                    : leadingCode?.startsWith("task_graph_") ? "task_graph_other"
+                      : /^[0-9A-Z]{5}$/.test(leadingCode ?? "") ? "database_sqlstate" : "other",
+              }
+            }
+          }
+        } catch {
+          queueJob = { available: false }
+        } finally {
+          if (diagnosticQueue) {
+            try { await diagnosticQueue.close() } catch { /* Preserve the original recovery failure. */ }
+          }
+        }
+        throw new Error(`objectiveTurnFailure=${JSON.stringify(failure)}; objectiveWorkerFailure=${JSON.stringify(objectiveRestartFailureProjection(workerThree))}; objectiveWorkerEvents=${JSON.stringify(workerEvents)}; objectiveQueueJob=${JSON.stringify(queueJob)}; objectiveProgress=${progress}`)
       }
       const resumed = await pool!.query<{
         status: string; agendaEventId: string | null; stepStarted: number; agendas: number
