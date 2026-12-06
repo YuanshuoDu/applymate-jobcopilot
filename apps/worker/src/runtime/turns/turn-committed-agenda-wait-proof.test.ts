@@ -72,6 +72,21 @@ describe("canonical committed agenda Wait proof", () => {
       tasks: [{ ...reportRow.result.outcome.tasks[0], repairReceipt: { ...repairReceipt, graphRootTaskId: "foreign-root" } }] } } }, scope, stepId)).toBeNull()
   })
 
+  it("accepts an initially ready Wait without resolvedAt after suspension and consumption", () => {
+    const immediateReady = { ...row, resolvedAt: null }
+    expect(readCommittedAgendaWaitProof(immediateReady, scope, stepId)?.id).toBe(row.id)
+    expect(readCommittedAgendaWaitProof({ ...row, resolvedAt: undefined }, scope, stepId)).toBeNull()
+  })
+
+  it("accepts resolver completion before the later handoff suspension", () => {
+    const resolvedFirst = { ...row,
+      resolvedAt: new Date("2026-12-01T00:00:10.000Z"),
+      suspendedAt: new Date("2026-12-01T00:00:11.000Z"),
+      consumedAt: new Date("2026-12-01T00:00:12.000Z"),
+    }
+    expect(readCommittedAgendaWaitProof(resolvedFirst, scope, stepId)?.id).toBe(row.id)
+  })
+
   it.each([
     ["foreign owner", { userId: "another-user" }],
     ["foreign session", { sessionId: "another-session" }],
@@ -80,7 +95,10 @@ describe("canonical committed agenda Wait proof", () => {
     ["foreign step", { stepId: "another-step" }],
     ["missing creation time", { createdAt: null }],
     ["row deadline drift", { deadlineAt: new Date(deadlineAt.getTime() + 1) }],
-    ["suspension after resolution", { suspendedAt: new Date("2026-12-01T00:00:11.000Z") }],
+    ["suspension before creation", { suspendedAt: new Date("2026-11-30T23:59:59.999Z") }],
+    ["suspension after deadline", { suspendedAt: new Date("2026-12-01T00:00:30.001Z") }],
+    ["resolution before creation", { resolvedAt: new Date("2026-11-30T23:59:59.999Z") }],
+    ["resolution after deadline", { resolvedAt: new Date("2026-12-01T00:00:30.001Z") }],
     ["consumption before resolution", { consumedAt: new Date("2026-12-01T00:00:09.000Z") }],
     ["wrong mode", { mode: "any" }],
   ] as const)("rejects %s", (_label, patch) => {

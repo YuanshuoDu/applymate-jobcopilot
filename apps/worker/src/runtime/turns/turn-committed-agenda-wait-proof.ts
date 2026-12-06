@@ -148,10 +148,12 @@ export function readCommittedAgendaWaitProof(row: Row, scope: Scope, stepId: str
     || request.mode !== mode || !Number.isSafeInteger(request.timeoutMs) || Number(request.timeoutMs) < 1 || Number(request.timeoutMs) > MAX_TIMEOUT_MS
     || canonicalJson(ids(request.targetTaskIds)) !== canonicalJson(targets)) return null
   const createdAt = timestamp(row.createdAt), deadlineAt = timestamp(row.deadlineAt), suspendedAt = timestamp(row.suspendedAt)
-  const resolvedAt = timestamp(row.resolvedAt), consumedAt = timestamp(row.consumedAt)
-  if (createdAt === null || deadlineAt === null || suspendedAt === null || resolvedAt === null || consumedAt === null
+  const resolvedAt = row.resolvedAt === null ? null : timestamp(row.resolvedAt), consumedAt = timestamp(row.consumedAt)
+  if (createdAt === null || deadlineAt === null || suspendedAt === null || (resolvedAt === null && row.resolvedAt !== null) || consumedAt === null
     || deadlineAt !== createdAt + Number(request.timeoutMs)
-    || createdAt > suspendedAt || suspendedAt > resolvedAt || resolvedAt > deadlineAt || consumedAt < resolvedAt
+    || suspendedAt < createdAt || suspendedAt > deadlineAt
+    || (resolvedAt !== null && (resolvedAt < createdAt || resolvedAt > deadlineAt))
+    || consumedAt < suspendedAt || (resolvedAt !== null && consumedAt < resolvedAt)
     || !validOutcome(outcome, row.id, String(mode), targets, matched, scope.rootTaskId)) return null
   let receipt: string
   try {
