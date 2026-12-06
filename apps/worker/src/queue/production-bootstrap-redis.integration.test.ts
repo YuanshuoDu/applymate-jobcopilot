@@ -509,6 +509,6 @@ describeWithRedis("production Turn dispatch and consumer (real Redis/BullMQ)", (
     expect(executions).toHaveLength(1)
     expect(executions[0]).toMatchObject({ ...ids, ownerId: payload.ownerId, leaseVersion: 1 })
     expect(fixture.state.turn).toMatchObject({ status: "completed", leaseOwnerId: null, leaseVersion: 1 })
-    expect(fixture.state.modeLookupShapes).toEqual(expect.arrayContaining(["id-source-mode", "source-mode"]))
+    expect(fixture.state.modeLookupShapes).toEqual(["source-mode", "source-mode"])
   }, 25_000)
 })
