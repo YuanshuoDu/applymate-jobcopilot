@@ -155,11 +155,11 @@ function sameClosure(left: AgendaPredecessor, right: AgendaPredecessor): boolean
     && left.closedSequence === right.closedSequence && left.receipt === right.receipt && left.steer?.id === right.steer?.id
     && left.steer?.eventId === right.steer?.eventId && left.steer?.itemId === right.steer?.itemId && left.steer?.sequence === right.steer?.sequence
 }
-async function recheckResume(client: QueryClient, data: ResumeData, expectedSteer?: BoundAgendaSteer): Promise<boolean> {
+async function recheckResume(client: QueryClient, data: ResumeData, expectedSteer?: BoundAgendaSteer, allowExpiredPriorRootLease = false): Promise<boolean> {
   const { scope, latest, previous, closure, agenda } = data
   const { lockTaskGraphScope } = await import("../subagents/task-graph-pg-state.js")
   await lockTaskGraphScope(client, { ...scope, parentTaskId: scope.rootTaskId, stepId: latest.id, parentAttemptCount: 1,
-    turnLeaseOwner: scope.ownerId, turnLeaseVersion: scope.leaseVersion, parentLeaseOwner: scope.ownerId }, true)
+    turnLeaseOwner: scope.ownerId, turnLeaseVersion: scope.leaseVersion, parentLeaseOwner: scope.ownerId }, true, allowExpiredPriorRootLease ? { allowExpiredPriorRootLease: true } : undefined)
   if (previous) {
     const { readStoredAgendaPredecessor } = await import("./turn-committed-agenda-supersession.js")
     const stored = await readStoredAgendaPredecessor(client, scope, previous.id, latest)
@@ -186,7 +186,7 @@ export async function prepareCommittedAgendaStep(client: QueryClient, scope: Res
   if (older && !previous) return null
   const { lockTaskGraphScope } = await import("../subagents/task-graph-pg-state.js")
   await lockTaskGraphScope(client, { ...scope, parentTaskId: scope.rootTaskId, stepId: latest.id, parentAttemptCount: 1,
-    turnLeaseOwner: scope.ownerId, turnLeaseVersion: scope.leaseVersion, parentLeaseOwner: scope.ownerId }, true)
+    turnLeaseOwner: scope.ownerId, turnLeaseVersion: scope.leaseVersion, parentLeaseOwner: scope.ownerId }, true, { allowExpiredPriorRootLease: true })
   const stored = previous && await (await import("./turn-committed-agenda-supersession.js")).readStoredAgendaPredecessor(client, scope, previous.id, latest)
   if (previous && (!stored || !sameStep(stored.step, previous))) return null
   const closure = stored?.closure
@@ -205,7 +205,7 @@ export async function prepareCommittedAgendaStep(client: QueryClient, scope: Res
   const data: ResumeData = { scope: Object.freeze({ ...scope }), latest: Object.freeze({ ...latest, inputIds: Object.freeze([...latest.inputIds]) }),
     ...(previous ? { previous: Object.freeze({ ...previous, inputIds: Object.freeze([...previous.inputIds]) }) } : {}), ...(closure ? { closure: freezeReceipt(closure) } : {}),
     agenda, profileKey: start.profileKey, startEventId: start.eventId, startSequence: start.sequence }
-  if (!await recheckResume(client, data)) return null
+  if (!await recheckResume(client, data, undefined, true)) return null
   const proof = Object.freeze({ stepId: latest.id, ordinal: latest.ordinal, attempt: 1 as const, inputThroughSequence: latest.cursor,
     consumedInputIds: Object.freeze([...latest.inputIds]), priorConsumedInputIds: Object.freeze([...(previous?.inputIds ?? [])]),
     startEventId: start.eventId, committedAgenda: agenda, ...(prior ? { previousReceipt: freezeReceipt(prior) } : {}) })

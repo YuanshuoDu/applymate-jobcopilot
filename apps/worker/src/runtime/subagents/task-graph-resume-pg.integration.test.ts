@@ -15396,6 +15396,16 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       )
       expect(scout.rows).toHaveLength(1)
       expect(scout.rows[0]?.status).toBe("queued")
+      if (!rootTaskId) throw new Error("ObjectiveStart Root identity was missing")
+      const expirePriorRootLease = async (ownerId: string): Promise<void> => {
+        const expired = await pool!.query(`UPDATE "sub_agent_tasks" SET "leaseExpiresAt"=clock_timestamp()-INTERVAL '1 second',
+            "updatedAt"=CURRENT_TIMESTAMP
+          WHERE "id"=$1 AND "sessionId"=$2 AND "turnId"=$3 AND "rootTaskId"=$1 AND "status"='running'
+            AND "attemptCount"=1 AND "leaseOwner"=$4 AND "leaseExpiresAt">clock_timestamp()
+            AND "interruptRequestedAt" IS NULL RETURNING "id"`,
+        [rootTaskId, value.sessionId, value.turnId, ownerId])
+        expect(expired.rowCount).toBe(1)
+      }
       const originalWait = await pool!.query<{ content: unknown }>(
         `SELECT "content" FROM "agent_items" WHERE "sessionId"=$1 AND "turnId"=$2 AND "taskId"=$3
            AND "type"='tool_result' AND "content"->>'toolCallId'=$4 LIMIT 2`,
@@ -15416,6 +15426,17 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       expect(workerOne.kill("SIGKILL")).toBe(true)
       await firstExit
       expect(workerOne.signalCode).toBe("SIGKILL")
+      const firstRootOwnerId = `p3-process-restart-discovery-worker-${workerOne.pid}`
+      const firstRootLease = await pool!.query<{ status: string; attemptCount: number; leaseOwner: string | null; leaseExpiresAt: Date | null; leaseValid: boolean }>(
+        `SELECT "status", "attemptCount", "leaseOwner", "leaseExpiresAt", "leaseExpiresAt">clock_timestamp() AS "leaseValid" FROM "sub_agent_tasks"
+         WHERE "id"=$1 AND "sessionId"=$2 AND "turnId"=$3 AND "rootTaskId"=$1`,
+        [rootTaskId, value.sessionId, value.turnId],
+      )
+      expect(firstRootLease.rows).toHaveLength(1)
+      expect(firstRootLease.rows[0]).toMatchObject({ status: "running", attemptCount: 1, leaseOwner: firstRootOwnerId,
+        leaseExpiresAt: expect.any(Date), leaseValid: true })
+      expect(firstRootLease.rows[0]!.leaseExpiresAt!.getTime()).toBeGreaterThan(Date.now())
+      await expirePriorRootLease(firstRootOwnerId)
       const resetDispatch = await pool!.query(
         `UPDATE "agent_outbox" SET "publishedAt"=NULL WHERE "id"=$1 AND "publishedAt" IS NOT NULL RETURNING "id"`,
         [initialDispatch.rows[0]!.id],
@@ -15515,6 +15536,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       expect(workerTwo.kill("SIGKILL")).toBe(true)
       await secondExit
       expect(workerTwo.signalCode).toBe("SIGKILL")
+      await expirePriorRootLease(checkpointOwnerId)
       const expiredLease = await pool!.query(
         `UPDATE "agent_turns" SET "leaseExpiresAt"=clock_timestamp()-INTERVAL '1 second', "updatedAt"=CURRENT_TIMESTAMP
          WHERE "id"=$1 AND "sessionId"=$2 AND "userId"=$3 AND "status"='in_progress'
@@ -15525,6 +15547,16 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
 
       workerThree = startTaskGraphRestartWorker("resume-discovery", { ...value, jobId, objectiveStart: true }, workerEnv)
       await waitForProcessLine(workerThree, "P3_DISCOVERY_SECOND_WORKER_READY ", 45_000)
+      await waitForProcessLine(workerThree, "P3_OBJECTIVE_ROOT_MODEL_STREAM ", 90_000)
+      const reboundRoot = await pool!.query<{ status: string; attemptCount: number; leaseOwner: string | null; leaseExpiresAt: Date | null; leaseValid: boolean; interruptRequestedAt: Date | null }>(
+        `SELECT "status", "attemptCount", "leaseOwner", "leaseExpiresAt", "leaseExpiresAt">clock_timestamp() AS "leaseValid", "interruptRequestedAt" FROM "sub_agent_tasks"
+         WHERE "id"=$1 AND "sessionId"=$2 AND "turnId"=$3 AND "rootTaskId"=$1`,
+        [rootTaskId, value.sessionId, value.turnId],
+      )
+      expect(reboundRoot.rows).toHaveLength(1)
+      expect(reboundRoot.rows[0]).toMatchObject({ status: "running", attemptCount: 1,
+        leaseOwner: `p3-process-restart-discovery-worker-${workerThree.pid}`, interruptRequestedAt: null,
+        leaseExpiresAt: expect.any(Date), leaseValid: true })
       try {
         await waitForTurnStatus(pool!, value.turnId, "completed", 90_000, DISCOVERY_RESTART_WAIT_CALL_ID, [
           DISCOVERY_RESTART_ANALYST_PLAN_CALL_ID, DISCOVERY_RESTART_ANALYST_WAIT_CALL_ID,
