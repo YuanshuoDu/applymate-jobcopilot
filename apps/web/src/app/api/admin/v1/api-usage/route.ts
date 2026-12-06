@@ -9,13 +9,14 @@ import { readNeonUsage } from '@/lib/admin/neon-usage'
 import { readAzureKeyVaultUsage } from '@/lib/admin/azure-key-vault-usage'
 import { quotaPeriodBounds, type QuotaPeriod } from '@/lib/api-usage/quota-period'
 import { MODEL_CATALOGUE } from '@/lib/model-router'
+import { readAdminAiUsageReport } from '@/lib/admin-api-usage-report-reader'
+import { adminUsageAccounting, legacyAdminUsageGroup } from '@/lib/admin-api-usage-observation-reader'
 import { loadOptimizationRows } from './optimization-rows'
 
 type JobRow = { provider: string; operation: string; credentialSource: string; calls: number; jobs: number; errors: number; avgLatency: number | null; lastEventAt: Date | null }
-type AiRow = { provider: string; model: string; credentialSource: string; calls: number; inputTokens: number; outputTokens: number; cost: number; errors: number; avgLatency: number | null; lastEventAt: Date | null }
 type ExternalRow = { provider: string; operation: string; credentialSource: string; calls: number; inputBytes: number; outputBytes: number; cost: number; errors: number; avgLatency: number | null; lastEventAt: Date | null }
-type TrendRow = { day: Date; category: string; calls: number; errors: number; units: number; cost: number }
-type UserSummaryRow = { userId: string; category: 'job' | 'ai' | 'external'; calls: number; jobs: number; tokens: number; bytes: number; cost: number; errors: number; avgLatency: number | null; lastEventAt: Date | null }
+type TrendRow = { day: Date; category: string; calls: number; errors: number; units: number | null; cost: number | null }
+type UserSummaryRow = { userId: string; category: 'job' | 'ai' | 'external'; calls: number; jobs: number; tokens: number | null; bytes: number; cost: number | null; errors: number; avgLatency: number | null; lastEventAt: Date | null }
 type UserDetailRow = UserSummaryRow & { provider: string; operationModel: string; featureKey: string | null; runtime: string; credentialSource: string }
 const number = (value: unknown) => Number(value ?? 0)
 const latestEvent = (rows: Array<{ lastEventAt: Date | string | null }>) => rows.reduce<Date | null>((latest, row) => {
@@ -23,6 +24,8 @@ const latestEvent = (rows: Array<{ lastEventAt: Date | string | null }>) => rows
   const current = new Date(row.lastEventAt)
   return !latest || current > latest ? current : latest
 }, null)
+const recentFirst = (a: { lastEventAt: Date | string | null }, b: { lastEventAt: Date | string | null }) =>
+  new Date(b.lastEventAt ?? 0).getTime() - new Date(a.lastEventAt ?? 0).getTime()
 
 function configuredExternalCost(provider: string): boolean {
   const key = `EXTERNAL_API_COST_PER_REQUEST_${provider.toUpperCase().replace(/[^A-Z0-9]/g, '_')}`
@@ -61,11 +64,26 @@ export async function GET(request: NextRequest) {
   const rawUserId = request.nextUrl.searchParams.get('userId')?.trim() ?? ''
   if (rawUserId && !/^[a-zA-Z0-9._:-]{1,120}$/.test(rawUserId)) return NextResponse.json({ error: 'Invalid user filter' }, { status: 400 })
   const selectedUserId = rawUserId || undefined
+  const rawAccounting = request.nextUrl.searchParams.get('accounting')?.trim() ?? ''
+  if (rawAccounting && rawAccounting !== 'usage-observation.v1') return NextResponse.json({ error: 'Unsupported accounting version' }, { status: 400 })
+  const accountingOptIn = rawAccounting === 'usage-observation.v1'
   const jobProviderFilter = provider ? Prisma.sql`AND provider = ${provider}` : Prisma.empty
-  const aiProviderFilter = provider ? Prisma.sql`AND provider = ${provider}` : Prisma.empty
   const externalProviderFilter = provider ? Prisma.sql`AND provider = ${provider}` : Prisma.empty
-  const since = new Date(Date.now() - days * 86_400_000)
-  const [jobRows, aiRows, externalRows, trend, userRows, userDetails, quotas, optimizationRows, redisSnapshot, neonSnapshot, azureKeyVaultSnapshot] = await Promise.all([
+  const now = new Date()
+  const since = new Date(now.getTime() - days * 86_400_000)
+  let aiReport
+  try {
+    aiReport = await readAdminAiUsageReport({ since, now, provider, selectedUserId })
+  } catch {
+    return NextResponse.json({ error: 'Usage accounting is unavailable', code: 'usage_accounting_unavailable' }, { status: 503, headers: { 'Cache-Control': 'no-store', 'x-request-id': actor.requestId } })
+  }
+  if (!accountingOptIn && (aiReport.hasUnknown || aiReport.summary.tokens === null || aiReport.summary.costUsd === null)) {
+    return NextResponse.json({ error: 'Usage accounting is incomplete', code: 'usage_accounting_unavailable' }, { status: 503, headers: { 'Cache-Control': 'no-store', 'x-request-id': actor.requestId } })
+  }
+  if (aiReport.quotas.some(quota => !['ai', 'job'].includes(quota.category) || (quota.category === 'ai' && !aiReport.quotaUsage.has(quota.id)))) {
+    return NextResponse.json({ error: 'Usage accounting is unavailable', code: 'usage_accounting_unavailable' }, { status: 503, headers: { 'Cache-Control': 'no-store', 'x-request-id': actor.requestId } })
+  }
+  const [jobRows, externalRows, trend, userRows, userDetails, optimizationRows, redisSnapshot, neonSnapshot, azureKeyVaultSnapshot] = await Promise.all([
     db.$queryRaw<JobRow[]>`
       SELECT provider, operation, credential_source AS "credentialSource",
         SUM(request_count)::int AS calls, SUM(jobs_returned)::int AS jobs,
@@ -73,14 +91,6 @@ export async function GET(request: NextRequest) {
         ROUND(AVG(latency_ms))::int AS "avgLatency", MAX(created_at) AS "lastEventAt"
       FROM job_api_usage_events WHERE created_at >= ${since} ${jobProviderFilter}
       GROUP BY provider, operation, credential_source ORDER BY calls DESC`,
-    db.$queryRaw<AiRow[]>`
-      SELECT provider, model, credential_source AS "credentialSource", COUNT(*)::int AS calls,
-        SUM(input_tokens)::int AS "inputTokens", SUM(output_tokens)::int AS "outputTokens",
-        COALESCE(SUM(estimated_cost_usd), 0)::float AS cost,
-        COUNT(*) FILTER (WHERE status = 'error')::int AS errors,
-        ROUND(AVG(latency_ms))::int AS "avgLatency", MAX(created_at) AS "lastEventAt"
-      FROM ai_usage_events WHERE created_at >= ${since} ${aiProviderFilter} AND status IN ('success', 'error')
-      GROUP BY provider, model, credential_source ORDER BY cost DESC, calls DESC`,
     loadExternalRows(since, provider),
     db.$queryRaw<TrendRow[]>`
       SELECT day, category, SUM(calls)::int AS calls, SUM(errors)::int AS errors,
@@ -89,10 +99,6 @@ export async function GET(request: NextRequest) {
           SUM(request_count) AS calls, COUNT(*) FILTER (WHERE status = 'error') AS errors,
           SUM(jobs_returned) AS units, 0::numeric AS cost
         FROM job_api_usage_events WHERE created_at >= ${since} ${jobProviderFilter} GROUP BY DATE_TRUNC('day', created_at)
-        UNION ALL
-        SELECT DATE_TRUNC('day', created_at), 'ai', COUNT(*), COUNT(*) FILTER (WHERE status = 'error'),
-          SUM(input_tokens + output_tokens), SUM(estimated_cost_usd)
-        FROM ai_usage_events WHERE created_at >= ${since} ${aiProviderFilter} AND status IN ('success', 'error') GROUP BY DATE_TRUNC('day', created_at)
         UNION ALL
         SELECT DATE_TRUNC('day', created_at), 'external', SUM(request_count), COUNT(*) FILTER (WHERE status = 'error'),
           SUM(input_bytes + output_bytes), SUM(estimated_cost_usd)
@@ -106,16 +112,6 @@ export async function GET(request: NextRequest) {
         ROUND(AVG(latency_ms))::int AS "avgLatency", MAX(created_at) AS "lastEventAt"
       FROM job_api_usage_events
       WHERE user_id IS NOT NULL AND created_at >= ${since} ${jobProviderFilter}
-      GROUP BY user_id
-      UNION ALL
-      SELECT user_id AS "userId", 'ai' AS category,
-        COUNT(*)::int AS calls, 0::int AS jobs,
-        SUM(input_tokens + output_tokens)::int AS tokens, 0::int AS bytes,
-        COALESCE(SUM(estimated_cost_usd), 0)::float AS cost,
-        COUNT(*) FILTER (WHERE status = 'error')::int AS errors,
-        ROUND(AVG(latency_ms))::int AS "avgLatency", MAX(created_at) AS "lastEventAt"
-      FROM ai_usage_events
-      WHERE user_id IS NOT NULL AND created_at >= ${since} ${aiProviderFilter} AND status IN ('success', 'error')
       GROUP BY user_id
       UNION ALL
       SELECT user_id AS "userId", 'external' AS category, SUM(request_count)::int AS calls, 0::int AS jobs,
@@ -134,24 +130,12 @@ export async function GET(request: NextRequest) {
       WHERE user_id = ${selectedUserId} AND created_at >= ${since} ${jobProviderFilter}
       GROUP BY user_id, provider, operation, runtime, credential_source
       UNION ALL
-      SELECT user_id AS "userId", 'ai' AS category, provider,
-        model AS "operationModel", feature_key AS "featureKey", runtime,
-        credential_source AS "credentialSource", COUNT(*)::int AS calls,
-        0::int AS jobs, SUM(input_tokens + output_tokens)::int AS tokens, 0::int AS bytes,
-        COALESCE(SUM(estimated_cost_usd), 0)::float AS cost,
-        COUNT(*) FILTER (WHERE status = 'error')::int AS errors,
-        ROUND(AVG(latency_ms))::int AS "avgLatency", MAX(created_at) AS "lastEventAt"
-      FROM ai_usage_events
-      WHERE user_id = ${selectedUserId} AND created_at >= ${since} ${aiProviderFilter} AND status IN ('success', 'error')
-      GROUP BY user_id, provider, model, feature_key, runtime, credential_source
-      UNION ALL
       SELECT user_id AS "userId", 'external' AS category, provider, operation AS "operationModel",
         NULL::text AS "featureKey", 'unknown' AS runtime, credential_source AS "credentialSource", SUM(request_count)::int AS calls,
         0::int AS jobs, 0::int AS tokens, SUM(input_bytes + output_bytes)::int AS bytes, COALESCE(SUM(estimated_cost_usd), 0)::float AS cost,
         COUNT(*) FILTER (WHERE status = 'error')::int AS errors, ROUND(AVG(latency_ms))::int AS "avgLatency", MAX(created_at) AS "lastEventAt"
       FROM external_api_usage_events WHERE user_id = ${selectedUserId} AND created_at >= ${since} ${externalProviderFilter} GROUP BY user_id, provider, operation, credential_source
       ORDER BY "lastEventAt" DESC` : Promise.resolve([] as UserDetailRow[]),
-    db.apiQuota.findMany({ where: { enabled: true, ...(provider ? { provider } : {}) }, orderBy: [{ category: 'asc' }, { provider: 'asc' }, { operation: 'asc' }] }),
     loadOptimizationRows(since, provider),
     provider === 'upstash-redis' || !provider ? (process.env.NODE_ENV === 'test' ? Promise.resolve(null) : readRedisUsage()) : Promise.resolve(null),
     provider === 'neon-postgres' || !provider ? (process.env.NODE_ENV === 'test' ? Promise.resolve(null) : readNeonUsage()) : Promise.resolve(null),
@@ -165,32 +149,32 @@ export async function GET(request: NextRequest) {
     return { ...item, calls: rows.reduce((sum, row) => sum + number(row.calls), 0), jobs: rows.reduce((sum, row) => sum + number(row.jobs), 0), errors: rows.reduce((sum, row) => sum + number(row.errors), 0), avgLatency: rows.length ? Math.round(rows.reduce((sum, row) => sum + number(row.avgLatency), 0) / rows.length) : 0, lastEventAt: latestEvent(rows), operations: rows }
   })
 
-  const quotaUsage = await Promise.all(quotas.map(async quota => {
-    const bounds = quotaPeriodBounds(quota.period as QuotaPeriod, quota.resetDay)
-    let used = 0
+  const quotaUsage = await Promise.all(aiReport.quotas.map(async quota => {
+    const bounds = quotaPeriodBounds(quota.period as QuotaPeriod, quota.resetDay, now)
     if (quota.category === 'job') {
       const where = { provider: quota.provider, ...(quota.operation === '*' ? {} : { operation: quota.operation }), credentialSource: 'platform', createdAt: { gte: bounds.start, lt: bounds.end } }
+      let used = 0
       if (quota.metric === 'jobs') used = number((await db.jobApiUsageEvent.aggregate({ where, _sum: { jobsReturned: true } }))._sum.jobsReturned)
       else used = number((await db.jobApiUsageEvent.aggregate({ where, _sum: { requestCount: true } }))._sum.requestCount)
-    } else {
-      const rows = await db.aiUsageEvent.aggregate({ where: { provider: quota.provider, credentialSource: 'platform', status: { in: ['success', 'error'] }, createdAt: { gte: bounds.start, lt: bounds.end } }, _sum: { inputTokens: true, outputTokens: true, estimatedCostUsd: true }, _count: true })
-      if (quota.metric === 'input_tokens') used = number(rows._sum.inputTokens)
-      else if (quota.metric === 'output_tokens') used = number(rows._sum.outputTokens)
-      else if (quota.metric === 'cost_usd') used = number(rows._sum.estimatedCostUsd)
-      else used = number(rows._count)
+      return { ...quota, limit: number(quota.limit), used, remaining: Math.max(0, number(quota.limit) - used), percent: number(quota.limit) ? Number((used / number(quota.limit) * 100).toFixed(1)) : 0, periodStart: bounds.start, periodEnd: bounds.end }
     }
-    return { ...quota, limit: number(quota.limit), used, remaining: Math.max(0, number(quota.limit) - used), percent: number(quota.limit) ? Number((used / number(quota.limit) * 100).toFixed(1)) : 0, periodStart: bounds.start, periodEnd: bounds.end }
+    const aiUsage = aiReport.quotaUsage.get(quota.id)!
+    return { ...quota, limit: number(quota.limit), used: aiUsage.used,
+      remaining: aiUsage.remaining, percent: aiUsage.percent,
+      ...(accountingOptIn ? { calls: aiUsage.calls, accounting: aiUsage.accounting } : {}), periodStart: bounds.start, periodEnd: bounds.end }
   }))
 
   const jobCalls = providers.reduce((sum, row) => sum + row.calls, 0)
   const jobErrors = providers.reduce((sum, row) => sum + row.errors, 0)
-  const knownAiKeys = new Set(aiRows.map(row => `${row.provider}:${row.model}`))
+  const knownAiKeys = new Set(aiReport.providers.map(row => `${row.provider}:${row.model}`))
   const aiProviders = [
-    ...aiRows.map(row => ({ ...row, calls: number(row.calls), inputTokens: number(row.inputTokens), outputTokens: number(row.outputTokens), cost: number(row.cost), errors: number(row.errors), avgLatency: number(row.avgLatency) })),
-    ...MODEL_CATALOGUE.filter(model => (!provider || model.provider === provider) && !knownAiKeys.has(`${model.provider}:${model.model}`)).map(model => ({ provider: model.provider, model: model.model, credentialSource: 'platform', calls: 0, inputTokens: 0, outputTokens: 0, cost: 0, errors: 0, avgLatency: 0, lastEventAt: null })),
+    ...aiReport.providers.map(({ accounting, ...row }) => ({ ...row, ...(accountingOptIn ? { accounting } : {}) })),
+    ...MODEL_CATALOGUE.filter(model => (!provider || model.provider === provider) && !knownAiKeys.has(`${model.provider}:${model.model}`)).map(model => {
+      const empty = legacyAdminUsageGroup({ calls: 0, errors: 0, latencyTotal: 0, inputTokens: 0, outputTokens: 0, cost: 0, lastEventAt: null })
+      return { provider: model.provider, model: model.model, credentialSource: 'platform', calls: 0, inputTokens: 0, outputTokens: 0, cost: 0, errors: 0, avgLatency: 0, lastEventAt: null,
+        ...(accountingOptIn ? { accounting: adminUsageAccounting(empty) } : {}) }
+    }),
   ]
-  const aiCalls = aiProviders.reduce((sum, row) => sum + row.calls, 0)
-  const aiErrors = aiProviders.reduce((sum, row) => sum + row.errors, 0)
   const aiCatalogue = [...new Set(MODEL_CATALOGUE.map(model => model.provider))].sort().map(key => ({ key, label: key }))
   const externalStats = new Map<string, ExternalRow[]>()
   for (const row of externalRows) externalStats.set(row.provider, [...(externalStats.get(row.provider) ?? []), row])
@@ -227,14 +211,24 @@ export async function GET(request: NextRequest) {
     shadowValidApplyUrls: summary.shadowValidApplyUrls + (row.eventType === 'shadow_comparison' ? number(row.validApplyUrls) : 0),
     shadowCompleteDescriptions: summary.shadowCompleteDescriptions + (row.eventType === 'shadow_comparison' ? number(row.completeDescriptions) : 0),
   }), { cacheHits: 0, singleflightHits: 0, providerSkips: 0, shadowJobs: 0, shadowNetNewJobs: 0, shadowValidApplyUrls: 0, shadowCompleteDescriptions: 0 })
+  const aiSummary = { calls: aiReport.summary.calls, tokens: aiReport.summary.tokens,
+    costUsd: accountingOptIn || aiReport.summary.costUsd === null ? aiReport.summary.costUsd : Number(aiReport.summary.costUsd.toFixed(6)),
+    errors: aiReport.summary.errors, errorRate: aiReport.summary.errorRate,
+    ...(accountingOptIn ? { accounting: aiReport.summary.accounting } : {}) }
+  const aiTrend = aiReport.trend.map(({ accounting, ...row }) => ({ ...row, ...(accountingOptIn ? { accounting } : {}) }))
+  const outputTrend = [...trend, ...aiTrend].map(row => ({ ...row, calls: number(row.calls), errors: number(row.errors),
+    units: row.units === null ? null : number(row.units), cost: row.cost === null ? null : number(row.cost) }))
+  const outputUsers = [...(userRows ?? []), ...aiReport.users.map(({ accounting, ...row }) => ({ ...row, ...(accountingOptIn ? { accounting } : {}) }))].sort(recentFirst)
+  const outputUserDetails = [...(userDetails ?? []), ...aiReport.userDetails.map(({ accounting, ...row }) => ({ ...row, ...(accountingOptIn ? { accounting } : {}) }))].sort(recentFirst)
   return NextResponse.json({ generatedAt: new Date(), days, provider: provider ?? null, selectedUserId: selectedUserId ?? null,
+    ...(accountingOptIn ? { accounting: { schemaVersion: 'usage-observation.v1' } } : {}),
     catalog: { job: JOB_API_PROVIDERS.map(item => ({ key: item.key, label: item.label })), ai: aiCatalogue, external: EXTERNAL_API_PROVIDERS.map(item => ({ key: item.key, label: item.label })) },
     freshness: { lastEventAt: latestEvent([...providers, ...aiProviders, ...externalProviders.map(row => ({ lastEventAt: row.lastEventAt ?? row.sampledAt }))]), external: { upstashRedis: redisSnapshot ? { source: redisSnapshot.source, period: redisSnapshot.period, sampledAt: redisSnapshot.sampledAt, status: 'live' } : { source: 'unavailable', period: null, sampledAt: null, status: 'unavailable' }, neonPostgres: neonSnapshot ? { source: neonSnapshot.source, period: neonSnapshot.period, sampledAt: neonSnapshot.sampledAt, status: 'live' } : { source: 'unavailable', period: null, sampledAt: null, status: 'unavailable' }, azureKeyVault: azureKeyVaultSnapshot ? { source: azureKeyVaultSnapshot.source, period: azureKeyVaultSnapshot.period, sampledAt: azureKeyVaultSnapshot.sampledAt, status: 'live' } : { source: 'unavailable', period: null, sampledAt: null, status: 'unavailable' } } },
     job: { summary: { calls: jobCalls, jobs: providers.reduce((sum, row) => sum + row.jobs, 0), errors: jobErrors, errorRate: jobCalls ? Number((jobErrors / jobCalls * 100).toFixed(1)) : 0 }, providers },
-    ai: { summary: { calls: aiCalls, tokens: aiProviders.reduce((sum, row) => sum + row.inputTokens + row.outputTokens, 0), costUsd: Number(aiProviders.reduce((sum, row) => sum + row.cost, 0).toFixed(6)), errors: aiErrors, errorRate: aiCalls ? Number((aiErrors / aiCalls * 100).toFixed(1)) : 0 }, providers: aiProviders },
+    ai: { summary: aiSummary, providers: aiProviders },
     external: { summary: { calls: externalCalls, dataBytes: externalDataBytes, costUsd: Number(externalCost.toFixed(6)), currency: externalCurrency, costKnown: externalAggregateCostKnown, errors: externalErrors, errorRate: externalCalls ? Number((externalErrors / externalCalls * 100).toFixed(1)) : 0 }, providers: externalProviders },
-    quotas: quotaUsage, optimization, trend: trend.map(row => ({ ...row, calls: number(row.calls), errors: number(row.errors), units: number(row.units), cost: number(row.cost) })),
-    users: (userRows ?? []).map(row => ({ ...row, calls: number(row.calls), jobs: number(row.jobs), tokens: number(row.tokens), cost: number(row.cost), errors: number(row.errors), avgLatency: number(row.avgLatency) })),
-    userDetails: (userDetails ?? []).map(row => ({ ...row, calls: number(row.calls), jobs: number(row.jobs), tokens: number(row.tokens), cost: number(row.cost), errors: number(row.errors), avgLatency: number(row.avgLatency) })),
+    quotas: quotaUsage, optimization, trend: outputTrend.sort((a, b) => a.day.getTime() - b.day.getTime() || a.category.localeCompare(b.category)),
+    users: outputUsers.map(row => ({ ...row, calls: number(row.calls), jobs: number(row.jobs), tokens: row.tokens === null ? null : number(row.tokens), cost: row.cost === null ? null : number(row.cost), errors: number(row.errors), avgLatency: number(row.avgLatency) })),
+    userDetails: outputUserDetails.map(row => ({ ...row, calls: number(row.calls), jobs: number(row.jobs), tokens: row.tokens === null ? null : number(row.tokens), cost: row.cost === null ? null : number(row.cost), errors: number(row.errors), avgLatency: number(row.avgLatency) })),
   }, { headers: { 'Cache-Control': 'no-store', 'x-request-id': actor.requestId } })
 }
