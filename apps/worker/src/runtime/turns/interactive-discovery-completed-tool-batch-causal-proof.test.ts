@@ -105,6 +105,22 @@ describe("interactive discovery completed-batch causal proof", () => {
     expect(JSON.stringify(report.mock.calls)).not.toContain("42804")
   })
 
+  it("guards activity JSONB subtraction and integer casts with nested CASE branches", async () => {
+    const itemQuery = vi.fn(async () => ({ rows: [] }))
+    await readInteractiveDiscoveryStepItems({ query: itemQuery } as never, scope, "step-1")
+    const itemSql = String(itemQuery.mock.calls[0]?.[0]).replace(/\s+/g, " ")
+    expect(itemSql).toContain("CASE WHEN item.\"type\"='subagent_activity' AND jsonb_typeof(item.\"content\")='object' THEN CASE WHEN item.\"content\" - ARRAY['operation','data'] = '{}'::jsonb AND jsonb_typeof(item.\"content\"->'data')='object' THEN CASE WHEN (item.\"content\"->'data') - ARRAY['count'] = '{}'::jsonb AND jsonb_typeof(item.\"content\"->'data'->'count')='number'")
+    expect(itemSql).toContain("CASE WHEN (item.\"content\"->'data'->>'count') ~ '^(0|[1-9][0-9]?)$' THEN CASE WHEN (item.\"content\"->'data'->>'count')::int BETWEEN 0 AND 50")
+    expect(itemSql).not.toContain("AND item.\"content\"->'data' - ARRAY")
+    expect(itemSql).not.toContain("AND (item.\"content\"->'data'->>'count')::int")
+
+    const eventQuery = vi.fn(async () => ({ rows: [] }))
+    await readInteractiveDiscoveryStepCausalEvents({ query: eventQuery } as never, scope, "step-1")
+    const eventSql = String(eventQuery.mock.calls[0]?.[0]).replace(/\s+/g, " ")
+    expect(eventSql).toContain("CASE WHEN event_item.\"type\"='subagent_activity' AND jsonb_typeof(event.\"payload\")='object' THEN event.\"payload\" - ARRAY['type','operation','status']")
+    expect(eventSql).not.toContain("AND event.\"payload\" - ARRAY")
+  })
+
   it("accepts exact loaded tool rows while keeping their bodies out of the proof comparison", () => {
     const call = { id: "call-item", stepId: "step-1", taskId: scope.rootTaskId, type: "tool_call", status: "completed", phase: null, revision: 2 }
     const result = { ...call, id: "result-item", type: "tool_result" }

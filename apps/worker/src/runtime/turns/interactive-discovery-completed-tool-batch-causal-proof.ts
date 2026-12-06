@@ -61,14 +61,16 @@ export async function readInteractiveDiscoveryStepItems(client: Client, scope: S
   let rows: Row[]
   try { rows = (await client.query<Row>(`SELECT item."id", item."stepId", item."taskId", item."type", item."status", item."phase", item."revision",
       CASE WHEN item."type"='subagent_activity' THEN item."content"->>'operation' END AS "activityOperation",
-      CASE WHEN item."type"='subagent_activity' THEN jsonb_typeof(item."content")='object'
-        AND item."content" - ARRAY['operation','data'] = '{}'::jsonb
-        AND jsonb_typeof(item."content"->'data')='object' AND item."content"->'data' - ARRAY['count'] = '{}'::jsonb
-        AND jsonb_typeof(item."content"->'data'->'count')='number' ELSE false END AS "activityContentClosed",
-      CASE WHEN item."type"='subagent_activity' AND jsonb_typeof(item."content"->'data'->'count')='number'
-        AND (item."content"->'data'->>'count') ~ '^(0|[1-9][0-9]?)$'
-        AND (item."content"->'data'->>'count')::int BETWEEN 0 AND 50
-        THEN (item."content"->'data'->>'count')::int END AS "activityCount",
+      CASE WHEN item."type"='subagent_activity' AND jsonb_typeof(item."content")='object' THEN CASE
+        WHEN item."content" - ARRAY['operation','data'] = '{}'::jsonb AND jsonb_typeof(item."content"->'data')='object' THEN CASE
+          WHEN (item."content"->'data') - ARRAY['count'] = '{}'::jsonb AND jsonb_typeof(item."content"->'data'->'count')='number' THEN true ELSE false END
+        ELSE false END ELSE false END AS "activityContentClosed",
+      CASE WHEN item."type"='subagent_activity' AND jsonb_typeof(item."content")='object' THEN CASE
+        WHEN item."content" - ARRAY['operation','data'] = '{}'::jsonb AND jsonb_typeof(item."content"->'data')='object' THEN CASE
+          WHEN (item."content"->'data') - ARRAY['count'] = '{}'::jsonb AND jsonb_typeof(item."content"->'data'->'count')='number' THEN CASE
+            WHEN (item."content"->'data'->>'count') ~ '^(0|[1-9][0-9]?)$' THEN CASE
+              WHEN (item."content"->'data'->>'count')::int BETWEEN 0 AND 50 THEN (item."content"->'data'->>'count')::int
+            END END END END END AS "activityCount",
       CASE WHEN item."type"='subagent_activity' THEN item."completedAt" IS NOT NULL ELSE false END AS "activityCompleted"
     FROM "agent_items" AS item
     JOIN "agent_sessions" AS item_session ON item_session."id"=item."sessionId" AND item_session."userId"=$1
@@ -92,8 +94,8 @@ export async function readInteractiveDiscoveryStepCausalEvents(client: Client, s
       CASE WHEN event_item."type"='subagent_activity' THEN event."payload"->>'type' END AS "activityPayloadType",
       CASE WHEN event_item."type"='subagent_activity' THEN event."payload"->>'operation' END AS "activityPayloadOperation",
       CASE WHEN event_item."type"='subagent_activity' THEN event."payload"->>'status' END AS "activityPayloadStatus",
-      CASE WHEN event_item."type"='subagent_activity' THEN jsonb_typeof(event."payload")='object'
-        AND event."payload" - ARRAY['type','operation','status'] = '{}'::jsonb ELSE false END AS "activityPayloadClosed"
+      CASE WHEN event_item."type"='subagent_activity' AND jsonb_typeof(event."payload")='object'
+        THEN event."payload" - ARRAY['type','operation','status'] = '{}'::jsonb ELSE false END AS "activityPayloadClosed"
     FROM "agent_events" AS event
     JOIN "agent_sessions" AS event_session ON event_session."id"=event."sessionId" AND event_session."userId"=$1
     JOIN "agent_turns" AS event_turn ON event_turn."id"=event."turnId" AND event_turn."sessionId"=event."sessionId" AND event_turn."userId"=$1

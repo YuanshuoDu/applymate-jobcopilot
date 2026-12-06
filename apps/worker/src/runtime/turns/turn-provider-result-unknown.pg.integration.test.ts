@@ -8,6 +8,8 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
 import { recoverTurnQueue } from "./recovery-scanner.js"
 import { claimTurnLease } from "./lease.js"
 import { recoverProviderResultUnknown } from "./turn-provider-result-unknown-recovery.js"
+import { proveInteractiveDiscoveryListActivity, readInteractiveDiscoveryStepCausalEvents,
+  readInteractiveDiscoveryStepItems } from "./interactive-discovery-completed-tool-batch-causal-proof.js"
 import type { TurnJobPayload, TurnLease } from "./lease.js"
 
 function disposableUrl(): string | null {
@@ -650,6 +652,88 @@ describeWithPostgres("provider-unknown recovery before Root rebind on disposable
   }, 120_000)
 
   it("continues a fully durable discovery tool batch after SIGKILL without replaying its call", async () => {
+    const projectionClient = await pool.connect()
+    try {
+      await projectionClient.query("BEGIN")
+      await projectionClient.query(`CREATE TEMP TABLE "agent_sessions" ("id" text, "userId" text) ON COMMIT DROP`)
+      await projectionClient.query(`CREATE TEMP TABLE "agent_turns" ("id" text, "sessionId" text, "userId" text) ON COMMIT DROP`)
+      await projectionClient.query(`CREATE TEMP TABLE "agent_steps" ("id" text, "sessionId" text, "turnId" text, "taskId" text, "attempt" integer, "status" text) ON COMMIT DROP`)
+      await projectionClient.query(`CREATE TEMP TABLE "agent_items" ("id" text, "sessionId" text, "turnId" text, "stepId" text,
+        "taskId" text, "type" text, "status" text, "phase" text, "revision" integer, "content" jsonb,
+        "completedAt" timestamptz, "createdAt" timestamptz) ON COMMIT DROP`)
+      await projectionClient.query(`CREATE TEMP TABLE "agent_events" ("id" text, "type" text, "actor" text, "sessionId" text,
+        "turnId" text, "taskId" text, "sequence" bigint, "correlationId" text, "causationId" text, "itemId" text,
+        "idempotencyKey" text, "payload" jsonb) ON COMMIT DROP`)
+      const projectionScope = { userId: "projection-user", sessionId: "projection-session", turnId: "projection-turn", rootTaskId: "projection-root" }
+      await projectionClient.query(`INSERT INTO "agent_sessions" VALUES ($1, $2)`, [projectionScope.sessionId, projectionScope.userId])
+      await projectionClient.query(`INSERT INTO "agent_turns" VALUES ($1, $2, $3)`, [projectionScope.turnId, projectionScope.sessionId, projectionScope.userId])
+      await projectionClient.query(`INSERT INTO "agent_steps" VALUES ($1, $2, $3, $4, 1, 'streaming')`,
+        ["projection-step", projectionScope.sessionId, projectionScope.turnId, projectionScope.rootTaskId])
+      const payloads = [
+        { id: "valid", json: `{"operation":"list_subagents","data":{"count":2}}`, closed: true, count: 2 },
+        { id: "valid-event-bad-payload", json: `{"operation":"list_subagents","data":{"count":2}}`, closed: true, count: 2 },
+        { id: "zero", json: `{"operation":"list_subagents","data":{"count":0}}`, closed: true, count: 0 },
+        { id: "content-array", json: `[]`, closed: false, count: null },
+        { id: "content-scalar", json: `"scalar"`, closed: false, count: null },
+        { id: "json-null", json: `null`, closed: false, count: null },
+        { id: "sql-null", json: null, closed: false, count: null },
+        { id: "data-array", json: `{"operation":"list_subagents","data":[]}`, closed: false, count: null },
+        { id: "count-null", json: `{"operation":"list_subagents","data":{"count":null}}`, closed: false, count: null },
+        { id: "content-extra", json: `{"operation":"list_subagents","data":{"count":2},"extra":true}`, closed: false, count: null },
+        { id: "data-extra", json: `{"operation":"list_subagents","data":{"count":2,"extra":true}}`, closed: false, count: null },
+        { id: "negative", json: `{"operation":"list_subagents","data":{"count":-1}}`, closed: true, count: null },
+        { id: "over-range", json: `{"operation":"list_subagents","data":{"count":51}}`, closed: true, count: null },
+        { id: "over-int32", json: `{"operation":"list_subagents","data":{"count":2147483648}}`, closed: true, count: null },
+        { id: "long-number", json: `{"operation":"list_subagents","data":{"count":99999999999999999999999999999999999999999999999999}}`, closed: true, count: null },
+        { id: "fraction", json: `{"operation":"list_subagents","data":{"count":2.5}}`, closed: true, count: null },
+        { id: "exponent", json: `{"operation":"list_subagents","data":{"count":1e40}}`, closed: true, count: null },
+        { id: "string-count", json: `{"operation":"list_subagents","data":{"count":"2"}}`, closed: false, count: null },
+      ] as const
+      for (const payload of payloads) {
+        await projectionClient.query(`INSERT INTO "agent_items" VALUES ($1, $2, $3, $4, $5, 'subagent_activity', 'completed',
+          'commentary', 0, $6::jsonb, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
+        [payload.id, projectionScope.sessionId, projectionScope.turnId, "projection-step", projectionScope.rootTaskId, payload.json])
+      }
+      const eventPayloads = [
+        { id: "valid-event", itemId: "valid", callId: "call-good", sequence: 2,
+          payload: `{"type":"subagent_activity","operation":"list_subagents","status":"completed"}` },
+        { id: "scalar-event", itemId: "valid-event-bad-payload", callId: "call-bad", sequence: 5, payload: `[]` },
+      ] as const
+      for (const event of eventPayloads) {
+        await projectionClient.query(`INSERT INTO "agent_events" VALUES ($1, 'item.completed', 'tool', $2, $3, $4, $5,
+          $3, NULL, $6, $7, $8::jsonb)`, [event.id, projectionScope.sessionId, projectionScope.turnId,
+          projectionScope.rootTaskId, event.sequence, event.itemId,
+          `coordination-activity:${projectionScope.sessionId}:${event.callId}:list_subagents`, event.payload])
+      }
+      const projected = await readInteractiveDiscoveryStepItems(projectionClient, projectionScope, "projection-step")
+      expect(projected).toHaveLength(payloads.length)
+      expect(projected?.every(row => !("content" in row))).toBe(true)
+      for (const payload of payloads) {
+        const row = projected?.find(candidate => candidate.id === payload.id)
+        expect(row).toMatchObject({ activityContentClosed: payload.closed, activityCount: payload.count })
+      }
+      const events = await readInteractiveDiscoveryStepCausalEvents(projectionClient, projectionScope, "projection-step")
+      expect(events).toHaveLength(2)
+      expect(events?.map(event => event.activityPayloadClosed)).toEqual([true, false])
+      const loadedActivity = (id: string) => ({ id, stepId: "projection-step", taskId: projectionScope.rootTaskId,
+        type: "subagent_activity", status: "completed", phase: "commentary", revision: 0,
+        content: { operation: "list_subagents", data: { count: 2 } } })
+      const proofInput = { stepItems: projected ?? [], loadedItems: [loadedActivity("valid"), loadedActivity("valid-event-bad-payload")],
+        events: events ?? [], scope: projectionScope, stepId: "projection-step" }
+      expect(proveInteractiveDiscoveryListActivity({ ...proofInput, callId: "call-good",
+        toolStartEvent: { sequence: "1" }, toolDoneEvent: { sequence: "3" } })).toMatchObject({ itemId: "valid" })
+      expect(proveInteractiveDiscoveryListActivity({ ...proofInput, callId: "call-bad",
+        toolStartEvent: { sequence: "4" }, toolDoneEvent: { sequence: "6" } })).toBe("tool_batch_activity_event_rejected")
+      const afterRejectedEvent = await projectionClient.query<{ status: string; terminalEventCount: string }>(`SELECT step."status",
+          (SELECT COUNT(*)::text FROM "agent_events" AS event WHERE event."turnId"=step."turnId"
+            AND event."taskId"=step."taskId" AND event."type" IN ('step.completed','model.completed')) AS "terminalEventCount"
+        FROM "agent_steps" AS step WHERE step."id"='projection-step'`)
+      expect(afterRejectedEvent.rows).toEqual([{ status: "streaming", terminalEventCount: "0" }])
+    } finally {
+      await projectionClient.query("ROLLBACK")
+      projectionClient.release()
+    }
+
     const suffix = randomUUID(), userId = `completed-discovery-owner-${suffix}`, sessionId = `completed-discovery-session-${suffix}`
     const objective = "Discover and shortlist relevant jobs from my saved job inventory, using target roles and locations when configured."
     const commands = await createStartCommand()

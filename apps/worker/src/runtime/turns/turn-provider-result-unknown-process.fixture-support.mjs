@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto"
 
 const phases = new Set(["model_factory_called", "model_factory_not_called", "stream_entered", "restored_result_missing", "restored_result_verified"])
-const causalItemsQueryFingerprint = "5f5e4b8c29d440c91a86cd866b2966aa6d3fc812e3c4e8bfb5c8d60f434cd73c"
+const causalItemsQueryFingerprint = "63991c3c5074a16ee842433e180012610e423f89cd178eb311b2d5492d591150"
 const causalSqlStateClasses = new Set(["00", "01", "02", "03", "08", "09", "0A", "0B", "0F", "0L", "0P", "0Z", "10", "11", "12", "13",
   "14", "15", "16", "17", "18", "19", "1B", "20", "21", "22", "23", "24", "25", "26", "27", "28", "2B", "2D", "2F", "34",
   "38", "39", "3B", "3D", "3F", "40", "42", "44", "53", "54", "55", "57", "58", "72", "F0", "F1", "F2", "F3", "F4", "FH", "HV", "P0", "XX"])

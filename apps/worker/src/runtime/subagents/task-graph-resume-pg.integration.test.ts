@@ -16975,6 +16975,15 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         [value.turnId, value.sessionId, value.userId, checkpointOwnerId, checkpointTurn.rows[0]!.leaseVersion],
       )
       expect(expiredCheckpointLease.rowCount).toBe(1)
+      const expiredCheckpointRootLease = await pool!.query(
+        `UPDATE "sub_agent_tasks" SET "leaseExpiresAt" = clock_timestamp() - INTERVAL '1 second', "updatedAt" = CURRENT_TIMESTAMP
+         WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "rootTaskId" = $1 AND "status" = 'running'
+           AND "attemptCount" = $4 AND "leaseOwner" = $5 AND "leaseExpiresAt" > clock_timestamp()
+           AND "interruptRequestedAt" IS NULL AND "failureReason" IS NULL AND "completedAt" IS NULL
+           AND "closedAt" IS NULL AND "nextAttemptAt" IS NULL RETURNING "id"`,
+        [rootTaskId, value.sessionId, value.turnId, heldStep.rootAttemptCount, killedWorkerTwoResolverOwnerId],
+      )
+      expect(expiredCheckpointRootLease.rowCount).toBe(1)
       let workerThreeHandoffLineage: RecordValue = { available: false }
       try {
         const handoff = await pool!.query<RecordValue>(`SELECT turn."status" AS "turnStatus",
@@ -17003,6 +17012,10 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
           ownerAligned: row.ownerAligned === true,
         } : { available: false }
       } catch { workerThreeHandoffLineage = { available: false } }
+      expect(workerThreeHandoffLineage).toMatchObject({ available: true, turnStatus: "in_progress", turnLeaseExpired: true,
+        turnOwnerIsPrevious: true, turnVersionIsCheckpoint: true, rootStatus: "running", rootAttemptIsInitial: true,
+        rootOwnerIsPrevious: true, rootLeaseExpired: true,
+        rootNotInterrupted: true, ownerAligned: true })
 
       workerThree = startTaskGraphRestartWorker("resume-discovery", { ...value, jobId }, restartWorkerEnv)
       await waitForProcessLine(workerThree, "P3_DISCOVERY_SECOND_WORKER_READY ", 45_000)
