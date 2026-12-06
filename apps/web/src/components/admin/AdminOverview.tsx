@@ -8,7 +8,7 @@ import type { PlatformIntegrationStatus } from '@/lib/admin/integration-status'
 import { AdminAlertRulesPanel } from './AdminAlertRulesPanel'
 import { useI18n } from '@/lib/i18n'
 
-type Metrics = { overall: { total: number; successRate: number; avgDurationMs: number; captchaRate: number; last24h: { count: number; successRate: number } }; trend: Array<{ day: string; count: number; successRate: number; captchaRate: number }>; ai?: { available?: boolean; calls: number; errors: number; errorRate: number; estimatedCostUsd: number; avgLatencyMs: number }; platform: { registeredUsers: number; registrationsLast7d: number; plans: Record<string, number>; sources: { employers: number; jobs: number }; overdueSupportCases: number } }
+type Metrics = { overall: { total: number; successRate: number; avgDurationMs: number; captchaRate: number; last24h: { count: number; successRate: number } }; trend: Array<{ day: string; count: number; successRate: number; captchaRate: number }>; ai?: { available?: boolean; calls: number; errors: number; errorRate: number; estimatedCostUsd: number | null; avgLatencyMs: number; costObservation?: { state: 'complete' | 'partial' | 'unavailable'; unknownCount?: number } }; platform: { registeredUsers: number; registrationsLast7d: number; plans: Record<string, number>; sources: { employers: number; jobs: number }; overdueSupportCases: number } }
 type AlertData = { events: Array<{ id: string; ruleKey: string; metric: string; value: number; threshold: number; severity: string; status: string; createdAt: string }> }
 type QueueData = { queues: { counts: Record<string, number> }[] }
 type PlatformData = { integrations: PlatformIntegrationStatus; readiness?: DeploymentReadiness }
@@ -20,7 +20,7 @@ function Metric({ label, value, detail }: { label: string; value: string; detail
 
 export function AdminOverview({ permissions }: AdminOverviewProps) {
   const { t } = useI18n()
-  const { data, loading, error } = useApi<Metrics>('/api/admin/v1/observability')
+  const { data, loading, error } = useApi<Metrics>('/api/admin/v1/observability?includeAiCostObservation=1')
   const canReadQueues = permissions.includes('queues.read')
   const queueSummary = useApi<QueueData>('/api/admin/v1/queues', { enabled: canReadQueues })
   const platformSummary = useApi<PlatformData>('/api/admin/v1/platform', { cache: false })
@@ -43,6 +43,20 @@ export function AdminOverview({ permissions }: AdminOverviewProps) {
   const readyIntegrations = integrationChecks.filter(([, ready]) => ready).length
   const queued = queueSummary.data?.queues.reduce((sum, queue) => sum + (queue.counts.waiting ?? 0) + (queue.counts.active ?? 0), 0) ?? 0
   const planSummary = platform ? Object.entries(platform.plans).map(([plan, count]) => `${plan}: ${count}`).join(' · ') || t('admin.noAccounts') : t('admin.loadingPlanMix')
+  const aiCostState = data?.ai?.costObservation?.state
+  const aiCostAmount = data?.ai?.estimatedCostUsd
+  const hasKnownAiCost = aiCostState === 'complete'
+    && typeof aiCostAmount === 'number'
+    && Number.isFinite(aiCostAmount)
+    && aiCostAmount >= 0
+  const aiCostValue = typeof aiCostAmount === 'number' && hasKnownAiCost
+    ? `$${aiCostAmount.toFixed(4)}`
+    : '—'
+  const aiCostDetail = aiCostState === 'partial'
+    ? t('admin.aiCostIncomplete')
+    : aiCostState === 'unavailable' || !hasKnownAiCost || data?.ai?.available === false
+      ? t('admin.aiCostUnavailable')
+      : `${data?.ai?.calls ?? 0} ${t('admin.calls')} · ${data?.ai?.avgLatencyMs ?? 0}ms ${t('admin.average')}`
   return <div className="admin-page">
     <header className="admin-header"><div><h1>{t('admin.platformOverview')}</h1><p>{t('admin.operationalHealthAlerts')}</p></div><div className="admin-header-time"><CalendarDays size={18} /> {t('admin.internalConsole')}</div></header>
     <div className="admin-overview">
@@ -56,7 +70,7 @@ export function AdminOverview({ permissions }: AdminOverviewProps) {
         <Metric label={t('admin.discoverySources')} value={loading ? '...' : String(platform?.sources.employers ?? 0)} detail={`${platform?.sources.jobs ?? 0} ${t('admin.indexedJobs')}`} />
         <Metric label={t('admin.queueWorkload')} value={!canReadQueues ? '—' : queueSummary.loading ? '...' : String(queued)} detail={!canReadQueues ? t('admin.notAvailableRole') : queueSummary.error ? t('admin.controlPlaneUnavailable') : t('admin.waitingActiveJobs')} />
         <Metric label={t('admin.overdueSupport')} value={loading ? '...' : String(platform?.overdueSupportCases ?? 0)} detail={t('admin.casesBeyondSla')} />
-        <Metric label={t('admin.aiCost')} value={loading ? '...' : `$${data?.ai?.estimatedCostUsd?.toFixed(4) ?? '0.0000'}`} detail={data?.ai?.available === false ? t('admin.unavailableMigration') : `${data?.ai?.calls ?? 0} ${t('admin.calls')} · ${data?.ai?.avgLatencyMs ?? 0}ms ${t('admin.average')}`} />
+        <Metric label={t('admin.aiCost')} value={loading ? '...' : aiCostValue} detail={aiCostDetail} />
       </div>
       <section className="admin-status-panel"><ShieldCheck size={19} /><div><strong>{t('admin.privacyControlsActive')}</strong><p>{planSummary}. {t('admin.allowListedMetadata')}</p></div></section>
       <section className="admin-status-panel"><div><strong>{t('admin.operationalTrend')}</strong><div className="admin-trend-grid">{(data?.trend ?? []).slice(-3).map((point) => <div className="admin-trend-row" key={point.day}><span>{new Date(point.day).toLocaleDateString()}</span><div className="admin-trend-bar"><i style={{ width: `${Math.min(100, Math.max(0, point.successRate))}%` }} /></div><strong>{point.count} {t('admin.runs')} · {point.successRate}%</strong></div>)}</div><p>{(alertSummary.data?.events ?? []).filter(event => event.status === 'open').length} {t('admin.openAlertEvents')}</p></div></section>

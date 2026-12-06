@@ -39,6 +39,7 @@ describe('AdminOverview', () => {
       return {
         data: {
           overall: { total: 1, successRate: 100, avgDurationMs: 10, captchaRate: 0, last24h: { count: 1, successRate: 100 } },
+          ai: { available: true, calls: 0, errors: 0, errorRate: 0, estimatedCostUsd: 0, avgLatencyMs: 0, costObservation: { state: 'complete' } },
           platform: { registeredUsers: 1, registrationsLast7d: 1, plans: { free: 1 }, sources: { employers: 1, jobs: 1 }, overdueSupportCases: 0 },
         },
         loading: false,
@@ -59,7 +60,29 @@ describe('AdminOverview', () => {
     expect(html).toContain('Worker controls need: URL and shared secret')
     expect(html).toContain('Ready')
     expect(html).toContain('Missing')
+    expect(html).toContain('$0.0000')
+    expect(mocks.useApi).toHaveBeenCalledWith('/api/admin/v1/observability?includeAiCostObservation=1')
     expect(mocks.useApi).toHaveBeenCalledWith('/api/admin/v1/queues', { enabled: true })
+  })
+
+  it.each([
+    ['partial', 'Cost total is incomplete'],
+    ['unavailable', 'Cost total unavailable'],
+  ] as const)('renders %s AI cost as unknown instead of zero', (state, expectedDetail) => {
+    mocks.useApi.mockImplementationOnce(() => ({
+      data: {
+        overall: { total: 1, successRate: 100, avgDurationMs: 10, captchaRate: 0, last24h: { count: 1, successRate: 100 } },
+        ai: { available: true, calls: 2, errors: 0, errorRate: 0, estimatedCostUsd: null, avgLatencyMs: 10, costObservation: state === 'partial' ? { state, unknownCount: 1 } : { state } },
+        platform: { registeredUsers: 1, registrationsLast7d: 1, plans: { free: 1 }, sources: { employers: 1, jobs: 1 }, overdueSupportCases: 0 },
+      },
+      loading: false,
+      error: null,
+    }))
+    const html = renderToStaticMarkup(React.createElement(AdminOverview, { permissions: ['observability.read'] }))
+
+    expect(html).toContain(expectedDetail)
+    expect(html).toContain('>—</strong>')
+    expect(html).not.toContain('$0.0000')
   })
 
   it('does not request queue data for roles without queues.read', () => {
