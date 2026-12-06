@@ -164,7 +164,7 @@ describe("protected completed Fill Worker mode", () => {
     if (fault === "unpaused") queue.applyQueue.isPaused.mockResolvedValue(false)
     if (fault === "active after pause check") queue.applyWorker.isRunning.mockReturnValueOnce(false).mockReturnValueOnce(true)
     if (fault === "autorun enabled") queue.applyWorker.opts.autorun = true
-    await expect(createControl({ queue, environment: await readEnvironment(), report })).rejects.toThrow(abortMarker)
+    await expect(createControl({ queue, pool: fixturePool(), environment: await readEnvironment(), report })).rejects.toThrow(abortMarker)
     expect(mocks.createController).not.toHaveBeenCalled()
     expect(queue.applyWorker.run).not.toHaveBeenCalled()
     expect(report).not.toHaveBeenCalled()

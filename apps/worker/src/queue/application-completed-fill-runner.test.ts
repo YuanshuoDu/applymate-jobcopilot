@@ -1,5 +1,6 @@
 import type { ApplyTaskPayload } from "@jobcopilot/shared"
 import type { Job } from "bullmq"
+import type { Pool } from "pg"
 import { createHash } from "node:crypto"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import type { ApplicationSubmissionStartScope } from "../db/application-task-state.js"
@@ -63,7 +64,7 @@ function bind(
   const job = { id: target.workerTaskId, data } as unknown as Job<ApplyTaskPayload>
   let outcome: CompletedFillWorkerPreparation | undefined
   let originalScope: Readonly<ApplicationSubmissionStartScope> | undefined
-  const admission = createCompletedFillAdmission({ target, pool: mocks.pool, async onReady(scope) {
+  const admission = createCompletedFillAdmission({ target, pool: mocks.pool as unknown as Pool, async onReady(scope) {
     originalScope = scope
     if (onReady) await onReady(scope)
     else outcome = await prepareCompletedFillWorkerContext(scope, undefined, observeMilestone)
