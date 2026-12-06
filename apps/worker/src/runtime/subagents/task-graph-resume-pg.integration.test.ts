@@ -6155,6 +6155,47 @@ function boundedWorkerDiagnosticNumber(value: unknown, minimum: number, maximum:
     ? value : null
 }
 
+function scoutHistoryRecoveryTraceDiagnostic(worker: ProcessFixtureChild): RecordValue {
+  const prefix = "P3_DISCOVERY_SCOUT_RECOVERY_TRACE "
+  const line = worker.output.find(value => value.startsWith(prefix))
+  if (!line) return { available: false }
+  try {
+    const source = record(JSON.parse(line.slice(prefix.length)) as unknown)
+    const dispatch = record(source?.dispatch)
+    const expectedKeys = ["scanCount", "candidateNotSeenScanCount", "candidateSeenScanCount", "targetSeen",
+      "firstTargetSeenRejectionStage", "waitProjectionDisposition", "waitProjectionStage", "childWaitResumable",
+      "waitRegistrationFound", "waitRegistrationRejected", "blockingExternalCall", "dispatch", "malformedTrace"]
+    const exact = !!source && Object.keys(source).length === expectedKeys.length
+      && expectedKeys.every(key => Object.hasOwn(source, key))
+    const projectedDispatch = dispatch && Object.keys(dispatch).length === SUCCESSIVE_RECOVERY_DISPATCH_FIELDS.length
+      && SUCCESSIVE_RECOVERY_DISPATCH_FIELDS.every(key => Object.hasOwn(dispatch, key))
+      ? Object.fromEntries(SUCCESSIVE_RECOVERY_DISPATCH_FIELDS.map(key =>
+        [key, typeof dispatch[key] === "boolean" ? dispatch[key] : null])) : null
+    if (!exact || source!.dispatch !== null && projectedDispatch === null) return { available: false }
+    const nullableEnum = (value: unknown, allowed: ReadonlySet<string>) => value === null
+      ? null : diagnosticEnum(value, allowed) ?? "other"
+    const nullableBoolean = (value: unknown) => typeof value === "boolean" ? value : null
+    return {
+      available: true,
+      scanCount: diagnosticBoundedCount(source!.scanCount),
+      candidateNotSeenScanCount: diagnosticBoundedCount(source!.candidateNotSeenScanCount),
+      candidateSeenScanCount: diagnosticBoundedCount(source!.candidateSeenScanCount),
+      targetSeen: nullableBoolean(source!.targetSeen),
+      firstTargetSeenRejectionStage: nullableEnum(source!.firstTargetSeenRejectionStage, SUCCESSIVE_RECOVERY_STAGES),
+      waitProjectionDisposition: nullableEnum(source!.waitProjectionDisposition, SUCCESSIVE_WAIT_PROJECTION_DISPOSITIONS),
+      waitProjectionStage: nullableEnum(source!.waitProjectionStage, SUCCESSIVE_WAIT_PROJECTION_STAGES),
+      childWaitResumable: nullableBoolean(source!.childWaitResumable),
+      waitRegistrationFound: nullableBoolean(source!.waitRegistrationFound),
+      waitRegistrationRejected: nullableBoolean(source!.waitRegistrationRejected),
+      blockingExternalCall: nullableBoolean(source!.blockingExternalCall),
+      dispatch: projectedDispatch,
+      malformedTrace: source!.malformedTrace === true,
+    }
+  } catch {
+    return { available: false }
+  }
+}
+
 function processDiscoveryTurnWorkerDiagnostics(
   workerTwo: ProcessFixtureChild | null | undefined,
   workerThree: ProcessFixtureChild | null | undefined,
@@ -17479,6 +17520,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
             scoutQueueBindingUnavailable: worker.output.includes("P3_DISCOVERY_SCOUT_QUEUE_BINDING_UNAVAILABLE"),
             stderrLineCount: Math.min(worker.errors.length, 100),
           },
+          recoveryTrace: scoutHistoryRecoveryTraceDiagnostic(worker),
           resumeLoaderFailure: scoutHistoryResumeFailureDiagnostics(worker.output),
         }
       } catch {
@@ -17774,7 +17816,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         ...value, jobId, paddingJobId, scoutHistoryWitness: true, historyReference: before.reference,
         observeScoutQueue: true, scoutTaskId: scoutTaskIdForCleanup, scoutRootTaskId: rootTaskIdForCleanup,
         scoutOriginalDispatchGeneration: originalDispatchGeneration, scoutRetryDispatchGeneration: retryDispatchGeneration,
-      }, restartWorkerEnv)
+      }, { ...restartWorkerEnv, NODE_ENV: "test", AGENT_RUNTIME_PG_TEST_RECOVERY_TRACE_TASK_ID: scoutTaskIdForCleanup! })
       checkpoint("waiting_for_recovery_worker")
       await waitForProcessLine(workerThree, "P3_DISCOVERY_SECOND_WORKER_READY ", 45_000)
       checkpoint("recovery_worker_ready")
@@ -17785,6 +17827,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
           workerThree, 180_000, scoutTaskIdForCleanup!, () => checkpoint("scout_retry_started"),
         )
       } catch (error) {
+        workerThree.stdin?.write("emit-discovery-scout-recovery-trace\n")
+        await waitForProcessLine(workerThree, "P3_DISCOVERY_SCOUT_RECOVERY_TRACE ", 2_000).catch(() => undefined)
         const resumeFailureSnapshot = await scoutHistoryResumeFailureCheckpoint(
           scoutTaskIdForCleanup!, rootTaskId!, before.reference, workerThree,
         )

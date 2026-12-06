@@ -94,8 +94,8 @@ let archivedWaitChildProgress = 0
 let successiveSeattleSearchHeld = false
 const successiveHeldChildren = new Set()
 const successiveClaimedBeforeModel = new Set()
-let successiveRecoveryTrace
-let successiveRecoveryTraceEmitted = false
+let subagentRecoveryTrace
+let subagentRecoveryTraceEmitted = false
 const successiveChildLeases = new Map()
 let successiveRootLease = null
 let successiveRootProviderRequests = 0
@@ -123,11 +123,13 @@ const SUCCESSIVE_WAIT_PROJECTION_DISPOSITIONS = new Set(["skipped", "repaired", 
 const SUCCESSIVE_DISPATCH_KEYS = ["present", "payloadValid", "task", "session", "root", "owner", "generation", "published"]
 function boundedRecoveryCount(value) { return Number.isSafeInteger(value) && value >= 0 ? Math.min(value, 10_000) : 0 }
 function recoveryTraceBoolean(value) { return typeof value === "boolean" ? value : null }
-function armSuccessiveRecoveryTrace() {
+function armSubagentRecoveryTrace() {
   const target = process.env.AGENT_RUNTIME_PG_TEST_RECOVERY_TRACE_TASK_ID
-  if (mode !== "resume-successive-replan" || process.env.NODE_ENV !== "test"
+  const supportedMode = mode === "resume-successive-replan"
+    || mode === "resume-discovery" && ids.scoutHistoryWitness === true
+  if (!supportedMode || process.env.NODE_ENV !== "test"
     || typeof target !== "string" || !target || target.length > 256) return
-  successiveRecoveryTrace = { scanCount: 0, candidateNotSeenScanCount: 0, candidateSeenScanCount: 0,
+  subagentRecoveryTrace = { scanCount: 0, candidateNotSeenScanCount: 0, candidateSeenScanCount: 0,
     targetSeen: false, firstTargetSeenRejectionStage: null, waitProjectionDisposition: null,
     waitProjectionStage: null, childWaitResumable: null, waitRegistrationFound: null,
     waitRegistrationRejected: null, blockingExternalCall: null, dispatch: null, malformedTrace: false }
@@ -139,36 +141,37 @@ function armSuccessiveRecoveryTrace() {
       const source = record(JSON.parse(line.slice(SUCCESSIVE_RECOVERY_TRACE_PREFIX.length)))
       const stage = source && SUCCESSIVE_RECOVERY_STAGES.has(source.rejectionStage) ? source.rejectionStage : null
       const pages = source && Array.isArray(source.pages) ? source.pages : null
-      if (!source || !stage || !pages || pages.length > 16) { successiveRecoveryTrace.malformedTrace = true; return }
+      if (!source || !stage || !pages || pages.length > 16) { subagentRecoveryTrace.malformedTrace = true; return }
       const targetSeen = pages.some(page => record(page)?.targetSeen === true)
-      successiveRecoveryTrace.scanCount = boundedRecoveryCount(successiveRecoveryTrace.scanCount + 1)
+      subagentRecoveryTrace.scanCount = boundedRecoveryCount(subagentRecoveryTrace.scanCount + 1)
       if (targetSeen) {
-        successiveRecoveryTrace.targetSeen = true
-        successiveRecoveryTrace.candidateSeenScanCount = boundedRecoveryCount(successiveRecoveryTrace.candidateSeenScanCount + 1)
-        if (successiveRecoveryTrace.firstTargetSeenRejectionStage === null) {
-          successiveRecoveryTrace.firstTargetSeenRejectionStage = stage
-          successiveRecoveryTrace.waitProjectionDisposition = SUCCESSIVE_WAIT_PROJECTION_DISPOSITIONS.has(source.waitProjectionDisposition)
+        subagentRecoveryTrace.targetSeen = true
+        subagentRecoveryTrace.candidateSeenScanCount = boundedRecoveryCount(subagentRecoveryTrace.candidateSeenScanCount + 1)
+        if (subagentRecoveryTrace.firstTargetSeenRejectionStage === null) {
+          subagentRecoveryTrace.firstTargetSeenRejectionStage = stage
+          subagentRecoveryTrace.waitProjectionDisposition = SUCCESSIVE_WAIT_PROJECTION_DISPOSITIONS.has(source.waitProjectionDisposition)
             ? source.waitProjectionDisposition : "other"
-          successiveRecoveryTrace.waitProjectionStage = SUCCESSIVE_WAIT_PROJECTION_STAGES.has(source.waitProjectionStage)
+          subagentRecoveryTrace.waitProjectionStage = SUCCESSIVE_WAIT_PROJECTION_STAGES.has(source.waitProjectionStage)
             ? source.waitProjectionStage : source.waitProjectionStage === undefined ? null : "other"
-          successiveRecoveryTrace.childWaitResumable = recoveryTraceBoolean(source.childWaitResumable)
-          successiveRecoveryTrace.waitRegistrationFound = recoveryTraceBoolean(source.waitRegistrationFound)
-          successiveRecoveryTrace.waitRegistrationRejected = recoveryTraceBoolean(source.waitRegistrationRejected)
-          successiveRecoveryTrace.blockingExternalCall = recoveryTraceBoolean(source.blockingExternalCall)
+          subagentRecoveryTrace.childWaitResumable = recoveryTraceBoolean(source.childWaitResumable)
+          subagentRecoveryTrace.waitRegistrationFound = recoveryTraceBoolean(source.waitRegistrationFound)
+          subagentRecoveryTrace.waitRegistrationRejected = recoveryTraceBoolean(source.waitRegistrationRejected)
+          subagentRecoveryTrace.blockingExternalCall = recoveryTraceBoolean(source.blockingExternalCall)
           const dispatch = record(source.dispatch)
-          successiveRecoveryTrace.dispatch = dispatch ? Object.fromEntries(SUCCESSIVE_DISPATCH_KEYS.map(key =>
+          subagentRecoveryTrace.dispatch = dispatch ? Object.fromEntries(SUCCESSIVE_DISPATCH_KEYS.map(key =>
             [key, recoveryTraceBoolean(dispatch[key])])) : null
         }
       } else if (stage === "candidate_not_seen") {
-        successiveRecoveryTrace.candidateNotSeenScanCount = boundedRecoveryCount(successiveRecoveryTrace.candidateNotSeenScanCount + 1)
+        subagentRecoveryTrace.candidateNotSeenScanCount = boundedRecoveryCount(subagentRecoveryTrace.candidateNotSeenScanCount + 1)
       }
-    } catch { successiveRecoveryTrace.malformedTrace = true }
+    } catch { subagentRecoveryTrace.malformedTrace = true }
   }
 }
-function emitSuccessiveRecoveryTrace() {
-  if (!successiveRecoveryTrace || successiveRecoveryTraceEmitted) return
-  successiveRecoveryTraceEmitted = true
-  say("P3_SUCCESSIVE_REPLAN_RECOVERY_TRACE " + JSON.stringify(successiveRecoveryTrace))
+function emitSubagentRecoveryTrace() {
+  if (!subagentRecoveryTrace || subagentRecoveryTraceEmitted) return
+  subagentRecoveryTraceEmitted = true
+  const marker = mode === "resume-discovery" ? "P3_DISCOVERY_SCOUT_RECOVERY_TRACE " : "P3_SUCCESSIVE_REPLAN_RECOVERY_TRACE "
+  say(marker + JSON.stringify(subagentRecoveryTrace))
 }
 function noReservationUsageAuthorization() {
   return {
@@ -2015,7 +2018,7 @@ async function waitForSuccessiveDublinReclaim(rootTaskId, taskId, priorAttempt, 
       && row.interruptRequestedAt === null) return row
     await sleep(25)
   }
-  emitSuccessiveRecoveryTrace()
+  emitSubagentRecoveryTrace()
   throw new Error("p3_successive_replan_dublin_not_reclaimed")
 }
 function successiveBerlinResultVerified(row, expectedJobId) {
@@ -2395,7 +2398,7 @@ async function waitForSuccessiveUnknownTerminal(rootTaskId, timeoutMs = 90_000) 
   throw new Error("p3_successive_replan_unknown_terminal_not_committed")
 }
 async function runSuccessiveReplanWorker(resume) {
-  if (resume) armSuccessiveRecoveryTrace()
+  if (resume) armSubagentRecoveryTrace()
   const ownerId = "p3-process-restart-successive-worker-" + process.pid
   const calls = successiveWaitIds(ids)
   const runtime = await startSuccessiveReplanRuntime(ownerId, resume, calls)
@@ -3019,6 +3022,12 @@ async function runDiscoverySecondWorker() {
     },
   })
   const { createProductionWorkerBootstrap } = await import("../../queue/production-bootstrap.ts")
+  if (ids.scoutHistoryWitness === true) {
+    armSubagentRecoveryTrace()
+    if (subagentRecoveryTrace) {
+      void waitForCommand("emit-discovery-scout-recovery-trace").then(emitSubagentRecoveryTrace)
+    }
+  }
   bootstrap = await createProductionWorkerBootstrap({ pool, runtime, ownerId, turnRecoveryIntervalMs: 10,
     waitResolver: { intervalMs: 10, ownerId: "p3-process-restart-discovery-wait-resolver-" + process.pid },
     subagents: { intervalMs: 10, async execute({ lease }) {
