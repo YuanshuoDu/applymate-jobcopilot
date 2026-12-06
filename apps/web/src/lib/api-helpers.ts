@@ -7,7 +7,7 @@ import { db } from '@/lib/db'
 import { safeAuth } from '@/lib/safe-auth'
 import { EXTENSION_TOKEN_AUDIENCE, EXTENSION_TOKEN_ISSUER, getAuthJwtSecret } from '@/lib/auth-secret'
 import { resolvePlatformRoute } from '@/lib/admin/ai-config'
-import { activateTenantContext } from '@/lib/db/tenant-store'
+import { activateTenantContext, runWithTenantContext } from '@/lib/db/tenant-store'
 import { isFeatureAllowed, resolveAiAccess } from '@/lib/entitlements'
 import { authVersionFromClaim, isCurrentAuthVersion } from '@/lib/auth-version'
 import { normalizeEmail } from '@/lib/auth-identifiers'
@@ -71,6 +71,16 @@ export async function requireAuth(
   }
 
   return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
+}
+
+/** Run authenticated route work under the verified user's PostgreSQL tenant context. */
+export async function requireAuthWithTenantContext(
+  req: NextRequest,
+  handler: (userId: string) => Promise<Response>,
+): Promise<Response> {
+  const auth = await requireAuth(req)
+  if (isErrorResponse(auth)) return auth
+  return runWithTenantContext(auth.userId, () => handler(auth.userId))
 }
 
 async function activeAccountOrDenied(userId: string, expectedAuthVersion?: number) {

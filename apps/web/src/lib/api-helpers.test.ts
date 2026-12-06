@@ -5,6 +5,7 @@ const mocks = vi.hoisted(() => ({
   jwtVerify: vi.fn(),
   safeAuth: vi.fn(),
   activateTenantContext: vi.fn(),
+  runWithTenantContext: vi.fn(),
   userFindUnique: vi.fn(),
   userFindMany: vi.fn(),
 }))
@@ -12,7 +13,10 @@ const mocks = vi.hoisted(() => ({
 vi.mock('next/headers', () => ({ headers: mocks.headers }))
 vi.mock('jose', () => ({ jwtVerify: mocks.jwtVerify }))
 vi.mock('@/lib/safe-auth', () => ({ safeAuth: mocks.safeAuth }))
-vi.mock('@/lib/db/tenant-store', () => ({ activateTenantContext: mocks.activateTenantContext }))
+vi.mock('@/lib/db/tenant-store', () => ({
+  activateTenantContext: mocks.activateTenantContext,
+  runWithTenantContext: mocks.runWithTenantContext,
+}))
 vi.mock('@/lib/rate-limit', () => ({ checkRateLimit: vi.fn() }))
 vi.mock('@/lib/model-router', () => ({ resolveFeatureConfig: vi.fn() }))
 vi.mock('@/lib/db', () => ({ db: { user: { findUnique: mocks.userFindUnique, findMany: mocks.userFindMany } } }))
@@ -27,6 +31,7 @@ describe('requireAuth', () => {
     mocks.jwtVerify.mockReset()
     mocks.safeAuth.mockReset()
     mocks.activateTenantContext.mockReset()
+    mocks.runWithTenantContext.mockReset()
     mocks.userFindUnique.mockReset()
     mocks.userFindMany.mockReset()
     mocks.jwtVerify.mockResolvedValue({ payload: { sub: 'extension-user', authVersion } })
@@ -187,5 +192,41 @@ describe('requireAuth', () => {
     expect((result as Response).status).toBe(401)
     expect(mocks.safeAuth).not.toHaveBeenCalled()
     expect(mocks.activateTenantContext).not.toHaveBeenCalled()
+  })
+
+  it('runs authenticated route work under the exact verified tenant', async () => {
+    const order: string[] = []
+    mocks.runWithTenantContext.mockImplementation((userId: string, callback: () => unknown) => {
+      order.push(`tenant:${userId}`)
+      return callback()
+    })
+    const { requireAuthWithTenantContext } = await import('./api-helpers')
+    const handler = vi.fn(async (userId: string) => {
+      order.push(`handler:${userId}`)
+      return Response.json({ userId })
+    })
+
+    const response = await requireAuthWithTenantContext(new Request('http://localhost/api/jobs', {
+      headers: { Authorization: 'Bearer extension-token' },
+    }) as never, handler)
+
+    expect(response.status).toBe(200)
+    await expect(response.json()).resolves.toEqual({ userId: 'extension-user' })
+    expect(order).toEqual(['tenant:extension-user', 'handler:extension-user'])
+    expect(mocks.runWithTenantContext).toHaveBeenCalledExactlyOnceWith('extension-user', expect.any(Function))
+  })
+
+  it('returns authentication errors before entering tenant-scoped route work', async () => {
+    mocks.jwtVerify.mockRejectedValue(new Error('expired'))
+    const { requireAuthWithTenantContext } = await import('./api-helpers')
+    const handler = vi.fn(async () => Response.json({ reached: true }))
+
+    const response = await requireAuthWithTenantContext(new Request('http://localhost/api/jobs', {
+      headers: { Authorization: 'Bearer expired-extension-token' },
+    }) as never, handler)
+
+    expect(response.status).toBe(401)
+    expect(handler).not.toHaveBeenCalled()
+    expect(mocks.runWithTenantContext).not.toHaveBeenCalled()
   })
 })
