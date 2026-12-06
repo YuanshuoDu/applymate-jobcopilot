@@ -6395,8 +6395,7 @@ function processFixtureDiagnostics(child: ProcessFixtureChild): string {
       // Ignore malformed progress markers and keep the latest valid bounded marker.
     }
   }
-  const processState = "pid=" + (Number.isSafeInteger(child.pid) ? child.pid : "unavailable")
-    + " exitCode=" + (child.exitCode === null ? "null"
+  const processState = "exitCode=" + (child.exitCode === null ? "null"
       : typeof child.exitCode === "number" && Number.isInteger(child.exitCode) ? child.exitCode : "unavailable")
     + " signal=" + (child.signalCode === null ? "none" : "received")
     + " stdoutLineCount=" + child.output.length + " stderrLineCount=" + child.errors.length
@@ -6413,8 +6412,12 @@ function processFixtureDiagnostics(child: ProcessFixtureChild): string {
       // Ignore malformed fixture diagnostics and keep looking for a valid line.
     }
   }
+  const discoveryFailure = latestProcessFixtureJsonDiagnostic(child.output,
+    DISCOVERY_FIRST_WORKER_FAILURE_PREFIX, DISCOVERY_FIRST_WORKER_FAILURE_DIAGNOSTIC_FIELDS)
+  const discoveryFailureLine = discoveryFailure
+    ? " " + DISCOVERY_FIRST_WORKER_FAILURE_PREFIX + JSON.stringify(discoveryFailure) : ""
   const progressLine = archivedWaitProgress ? " archivedWaitProgress=" + JSON.stringify(archivedWaitProgress) : ""
-  const diagnostic = processState + progressLine + (safeLine ? " " + safeLine : " fixtureDiagnostics=unavailable")
+  const diagnostic = processState + progressLine + (safeLine ? " " + safeLine : " fixtureDiagnostics=unavailable") + discoveryFailureLine
   return boundedDiagnostic(diagnostic, 1_600)
 }
 
@@ -7554,6 +7557,26 @@ const PROCESS_RESTART_CHILD_EXCEPTION_DIAGNOSTIC_FIELDS = {
   stage: new Set(["dispatch_context", "source_wait_state", "source_dispatch_state", "source_lookup", "source_verification", "source_completion", "dependent_dispatch", "dependency_context", "follow_up_context", "execute_child", "other"]),
   errorName: new Set(["Error", "TypeError", "RangeError", "ReferenceError", "SyntaxError", "AbortError", "TimeoutError", "other"]),
   failureCode: new Set(["invalid_structured_result", "model_incomplete", "invalid_output", "tool_execution_failed", "timeout", "cancelled", "step_limit", "budget_exhausted", "no_progress", "evidence_missing", "evidence_conflict", "final_unverified", "child_turn_missing", "child_resume_unavailable", "child_resume_evidence_unavailable", "selected_job_sources_unavailable", "selected_job_context_unavailable", "subagent_role_unknown", "database_deadlock", "database_serialization", "fixture_error", "other"]),
+}
+const DISCOVERY_FIRST_WORKER_FAILURE_PREFIX = "P3_DISCOVERY_FIRST_WORKER_FAILURE "
+const DISCOVERY_FIRST_WORKER_FAILURE_DIAGNOSTIC_FIELDS = {
+  phase: new Set(["process_start", "runtime_start", "bootstrap_start", "child_queue_pause", "turn_admission_query",
+    "turn_admission_check", "turn_fixture_activate", "turn_enqueue", "parent_suspension_wait", "awaiting_stop",
+    "selected_job_worker_close", "bootstrap_close", "pool_close", "redis_close", "other"]),
+  errorName: new Set(["Error", "TypeError", "RangeError", "ReferenceError", "SyntaxError", "AbortError", "TimeoutError",
+    "ConnectionError", "MaxRetriesPerRequestError", "ReplyError", "TurnEngineError", "CoordinationError",
+    "PrismaClientKnownRequestError", "PrismaClientInitializationError", "DatabaseError", "PostgresError", "other"]),
+  errorCodeCategory: new Set(["ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EPIPE", "EAI_AGAIN", "ECONNABORTED", "NR_CLOSED",
+    "postgres_undefined_column", "postgres_undefined_table", "postgres_undefined_function", "postgres_syntax_or_access",
+    "postgres_constraint", "postgres_data_exception", "postgres_transaction", "postgres_connection", "postgres_resource",
+    "postgres_cancelled", "postgres_other", "prisma_error", "other", "none"]),
+  causeName: new Set(["Error", "TypeError", "RangeError", "ReferenceError", "SyntaxError", "AbortError", "TimeoutError",
+    "ConnectionError", "MaxRetriesPerRequestError", "ReplyError", "TurnEngineError", "CoordinationError",
+    "PrismaClientKnownRequestError", "PrismaClientInitializationError", "DatabaseError", "PostgresError", "none", "other"]),
+  causeCodeCategory: new Set(["ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EPIPE", "EAI_AGAIN", "ECONNABORTED", "NR_CLOSED",
+    "postgres_undefined_column", "postgres_undefined_table", "postgres_undefined_function", "postgres_syntax_or_access",
+    "postgres_constraint", "postgres_data_exception", "postgres_transaction", "postgres_connection", "postgres_resource",
+    "postgres_cancelled", "postgres_other", "prisma_error", "other", "none"]),
 }
 const PROCESS_RESTART_CHILD_LEASE_SCOPE_PHASES = new Set([
   "dispatch_context", "source_wait_state", "source_dispatch_state", "source_lookup", "source_verification",
@@ -8997,6 +9020,30 @@ describe("compact TaskGraph wait failure diagnostics", () => {
     expect(valid).toEqual([{ ...marker }])
     expect(invalid).toEqual([])
     expect(JSON.stringify(valid)).not.toContain("42703")
+  })
+
+  it("projects WorkerOne pre-suspension failures without stderr or fixture identities", () => {
+    const marker = {
+      phase: "bootstrap_start", errorName: "PostgresError", errorCodeCategory: "postgres_undefined_column",
+      causeName: "Error", causeCodeCategory: "postgres_syntax_or_access",
+      userId: "private-user", sessionId: "private-session", turnId: "private-turn", message: "private SQL and detail",
+    }
+    const output = [`${DISCOVERY_FIRST_WORKER_FAILURE_PREFIX}${JSON.stringify(marker)}`]
+    const projected = latestProcessFixtureJsonDiagnostic(output, DISCOVERY_FIRST_WORKER_FAILURE_PREFIX,
+      DISCOVERY_FIRST_WORKER_FAILURE_DIAGNOSTIC_FIELDS)
+    const diagnostics = processFixtureDiagnostics({
+      pid: 12345, exitCode: 1, signalCode: null, output, errors: ["private stderr stack"],
+    } as unknown as ProcessFixtureChild)
+
+    expect(projected).toEqual({ phase: "bootstrap_start", errorName: "PostgresError",
+      errorCodeCategory: "postgres_undefined_column", causeName: "Error", causeCodeCategory: "postgres_syntax_or_access" })
+    expect(diagnostics).toContain(`${DISCOVERY_FIRST_WORKER_FAILURE_PREFIX}{"phase":"bootstrap_start"`)
+    expect(diagnostics).not.toContain("private")
+    expect(diagnostics).not.toContain("userId")
+    expect(diagnostics).not.toContain("sessionId")
+    expect(diagnostics).not.toContain("turnId")
+    expect(diagnostics).not.toContain("pid=")
+    expect(diagnostics).not.toContain("12345")
   })
 
   it("projects child runtime scope markers to bounded booleans and counts", () => {
