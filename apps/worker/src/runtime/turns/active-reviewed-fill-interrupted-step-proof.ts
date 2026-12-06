@@ -144,8 +144,8 @@ async function readModelTimeline(client: Client, lease: TurnLease, rootTaskId: s
     || !exactJson(stepEvent.payload, { stepId, ordinal, taskId: rootTaskId })) return { ok: false, stage: "model_step_started" }
   const timeline = await client.query<Row>(`SELECT "id","sessionId","turnId","taskId","itemId","sequence","type","actor",
       "correlationId","causationId","idempotencyKey","payload" FROM "agent_events"
-    WHERE "sessionId"=$1 AND "turnId"=$2 AND "sequence">=$3::bigint ORDER BY "sequence" ASC LIMIT 5 FOR SHARE`,
-  [lease.sessionId, lease.turnId, stepSeq])
+    WHERE "sessionId"=$1 AND "turnId"=$2 AND "sequence">=$3::bigint AND "taskId"=$4
+    ORDER BY "sequence" ASC LIMIT 5 FOR SHARE`, [lease.sessionId, lease.turnId, stepSeq, rootTaskId])
   if (timeline.rows.length < 2 || timeline.rows.length > 3 || timeline.rows.length === 5 || timeline.rows[0]?.id !== stepEvent.id)
     return { ok: false, stage: "model_event_window" }
   const turnKey = "turn:" + lease.turnId + ":event:turn-started"
