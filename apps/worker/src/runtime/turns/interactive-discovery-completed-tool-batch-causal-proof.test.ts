@@ -64,6 +64,17 @@ describe("interactive discovery completed-batch causal proof", () => {
     expect(interactiveDiscoveryStepEventsMatchChain(expected.map((event, index) => index === 2 ? { ...event, userId: "foreign-user" } : event), expected)).toBe(false)
   })
 
+  it("compares distinct SQL projections without weakening activity proof", () => {
+    const ordinary = outputFixture().events[0]!
+    const projectedOrdinary = { ...ordinary, activityPayloadType: null, activityPayloadOperation: null,
+      activityPayloadStatus: null, activityPayloadClosed: false }
+    expect(interactiveDiscoveryStepEventsMatchChain([projectedOrdinary], [ordinary])).toBe(true)
+    const activity = activityFixture().event
+    expect(interactiveDiscoveryStepEventsMatchChain([activity], [activity])).toBe(true)
+    expect(interactiveDiscoveryStepEventsMatchChain([{ ...activity, activityPayloadOperation: "spawn_subagent" }], [activity])).toBe(false)
+    expect(interactiveDiscoveryStepEventsMatchChain([{ ...activity, activityPayloadClosed: false }], [activity])).toBe(false)
+  })
+
   it("loads bounded exact-Step item identity with a closed activity-only projection", async () => {
     const client = { query: vi.fn(async (_sql: string, _values?: readonly unknown[]) => ({ rows: [] })) }
     const result = await readInteractiveDiscoveryStepItems(client as never, scope, "step-1")

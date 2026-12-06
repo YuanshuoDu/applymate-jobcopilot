@@ -20,7 +20,8 @@ export type InteractiveDiscoveryLoadedItemProjectionRejection =
   | "tool_batch_activity_operation_rejected" | "tool_batch_activity_payload_rejected"
 const MAX_STEP_EVENTS = 1024
 const MAX_STEP_ITEMS = 258
-const EVENT_LINK_FIELDS = ["id", "type", "userId", "sessionId", "turnId", "taskId", "actor", "sequence", "correlationId", "causationId", "itemId", "idempotencyKey", "eventItemType", "eventItemStepId", "eventItemTaskId", "activityPayloadType", "activityPayloadOperation", "activityPayloadStatus", "activityPayloadClosed"] as const
+const EVENT_LINK_FIELDS = ["id", "type", "userId", "sessionId", "turnId", "taskId", "actor", "sequence", "correlationId", "causationId", "itemId", "idempotencyKey", "eventItemType", "eventItemStepId", "eventItemTaskId"] as const
+const ACTIVITY_EVENT_LINK_FIELDS = ["activityPayloadType", "activityPayloadOperation", "activityPayloadStatus", "activityPayloadClosed"] as const
 
 export function sequence(value: unknown): bigint | null {
   if (typeof value !== "string" && typeof value !== "bigint") return null
@@ -222,5 +223,6 @@ export function interactiveDiscoveryStepEventsMatchChain(actual: readonly Row[],
   return ranked.length === expected.length && expected.every((event, index) => {
     const observed = ranked[index]?.event
     return !!observed && EVENT_LINK_FIELDS.every(key => event[key] === observed[key])
+      && (observed.eventItemType !== "subagent_activity" || ACTIVITY_EVENT_LINK_FIELDS.every(key => event[key] === observed[key]))
   })
 }
