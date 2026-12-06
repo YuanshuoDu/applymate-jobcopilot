@@ -45,7 +45,7 @@ export function observeParkedSettledResources(report, input, getResources = () =
 
 /** These optional observations never keep an otherwise idle fixture alive. */
 export function scheduleParkedSettledResourceSamples(report, input, getResources = () => process.getActiveResourcesInfo()) {
-  for (const [stage, delay] of [["early", 250], ["near_deadline", 8_000]]) {
+  for (const [stage, delay] of [["early", 250], ["near_deadline", 8_000], ["last_chance", 9_500]]) {
     let timer
     try {
       timer = setTimeout(() => {

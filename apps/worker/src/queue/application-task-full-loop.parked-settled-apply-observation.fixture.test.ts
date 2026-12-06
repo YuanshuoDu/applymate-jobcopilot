@@ -53,20 +53,22 @@ describe("parked settled Apply phase observation", () => {
     expect(() => observe(() => { throw new Error("private") }, { readableEnded: false, destroyed: false }, () => [])).not.toThrow()
   })
 
-  it("schedules two unrefed, closed samples and ignores observation errors", async () => {
+  it("schedules three unrefed, closed samples and ignores observation errors", async () => {
     const { scheduleParkedSettledResourceSamples: schedule } = await loadObservation()
     vi.useFakeTimers()
     const timers = vi.spyOn(globalThis, "setTimeout")
     try {
       const report = vi.fn()
       schedule(report, { readableEnded: true, destroyed: false }, () => ["private", "TCPWrap"])
-      expect(timers.mock.calls.map(call => call[1])).toEqual([250, 8_000])
+      expect(timers.mock.calls.map(call => call[1])).toEqual([250, 8_000, 9_500])
       expect(timers.mock.results.every(result => result.value.hasRef() === false)).toBe(true)
       vi.advanceTimersByTime(250)
       vi.advanceTimersByTime(7_750)
+      vi.advanceTimersByTime(1_500)
       expect(report.mock.calls.map(call => call[0])).toEqual([
         'PARKED_SETTLED_RESOURCE_SAMPLE early {"pipe":0,"tcp":1,"timer":0,"immediate":0,"process":0,"other":1,"stdin":"ended"}',
         'PARKED_SETTLED_RESOURCE_SAMPLE near_deadline {"pipe":0,"tcp":1,"timer":0,"immediate":0,"process":0,"other":1,"stdin":"ended"}',
+        'PARKED_SETTLED_RESOURCE_SAMPLE last_chance {"pipe":0,"tcp":1,"timer":0,"immediate":0,"process":0,"other":1,"stdin":"ended"}',
       ])
       schedule(() => { throw new Error("private") }, { readableEnded: false, destroyed: false }, () => { throw new Error("private") })
       expect(() => vi.advanceTimersByTime(8_000)).not.toThrow()

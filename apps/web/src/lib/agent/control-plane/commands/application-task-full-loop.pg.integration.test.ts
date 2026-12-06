@@ -401,19 +401,19 @@ function projectParkedSettledResources(lines: readonly string[] | undefined): { 
 }
 const PARKED_SETTLED_SAMPLE_PREFIX = "PARKED_SETTLED_RESOURCE_SAMPLE "
 const PARKED_SETTLED_SAMPLE_INVALID = `${PARKED_SETTLED_SAMPLE_PREFIX}invalid`
-type ParkedSettledSample = Readonly<{ stage: "early" | "near_deadline"; resources: ParkedSettledResources }>
+type ParkedSettledSample = Readonly<{ stage: "early" | "near_deadline" | "last_chance"; resources: ParkedSettledResources }>
 function parseParkedSettledSample(line: unknown): ParkedSettledSample | null {
   if (typeof line !== "string" || !line.startsWith(PARKED_SETTLED_SAMPLE_PREFIX) || line.length > 300) return null
   const raw = line.slice(PARKED_SETTLED_SAMPLE_PREFIX.length), split = raw.indexOf(" ")
   const stage = raw.slice(0, split)
-  if (stage !== "early" && stage !== "near_deadline") return null
+  if (stage !== "early" && stage !== "near_deadline" && stage !== "last_chance") return null
   const resources = parseParkedSettledResources(PARKED_SETTLED_RESOURCES_PREFIX + raw.slice(split + 1))
   return resources ? { stage, resources } : null
 }
 function projectParkedSettledSamples(lines: readonly string[] | undefined): { state: "absent" | "invalid" | "ambiguous" | "exact"; samples?: ParkedSettledSample[] } {
   const markers = (lines ?? []).filter(line => line.startsWith(PARKED_SETTLED_SAMPLE_PREFIX))
   if (!markers.length) return { state: "absent" }
-  if (markers.length > 2) return { state: "ambiguous" }
+  if (markers.length > 3) return { state: "ambiguous" }
   const parsed = markers.map(parseParkedSettledSample)
   if (parsed.some(sample => sample === null)) return { state: "invalid" }
   const samples = parsed as ParkedSettledSample[]
@@ -902,17 +902,18 @@ describe("ApplicationTask full-loop stage trace parser", () => {
 })
 
 describe("Parked settled shutdown stage projection", () => {
-  it("retains only two distinct fixed delayed samples", () => {
+  it("retains only three distinct fixed delayed samples", () => {
     const resources = { pipe: 2, tcp: 1, timer: 0, immediate: 0, process: 0, other: 2, stdin: "ended" }
     const early = `${PARKED_SETTLED_SAMPLE_PREFIX}early ${JSON.stringify(resources)}`
     const late = `${PARKED_SETTLED_SAMPLE_PREFIX}near_deadline ${JSON.stringify(resources)}`
+    const last = `${PARKED_SETTLED_SAMPLE_PREFIX}last_chance ${JSON.stringify(resources)}`
     expect(isParkedSettledWorkerMarker(sanitizeParkedSettledApplyWorkerLine(early))).toBe(true)
-    expect(projectParkedSettledSamples([early, late])).toEqual({ state: "exact", samples: [
-      { stage: "early", resources }, { stage: "near_deadline", resources },
+    expect(projectParkedSettledSamples([early, late, last])).toEqual({ state: "exact", samples: [
+      { stage: "early", resources }, { stage: "near_deadline", resources }, { stage: "last_chance", resources },
     ] })
     expect(projectParkedSettledSamples([])).toEqual({ state: "absent" })
     expect(projectParkedSettledSamples([early, early])).toEqual({ state: "ambiguous" })
-    expect(projectParkedSettledSamples([early, late, early])).toEqual({ state: "ambiguous" })
+    expect(projectParkedSettledSamples([early, late, last, early])).toEqual({ state: "ambiguous" })
     for (const line of [`${PARKED_SETTLED_SAMPLE_PREFIX}private ${JSON.stringify(resources)}`,
       `${PARKED_SETTLED_SAMPLE_PREFIX}early ${JSON.stringify({ ...resources, private: "secret" })}`,
       `${PARKED_SETTLED_SAMPLE_PREFIX}early unavailable`]) {
@@ -1366,6 +1367,136 @@ async function waitForTask(predicate: (task: ApplicationTaskRow) => boolean, tim
   throw new Error(`ApplicationTask state timeout: ${diagnostics}`)
 }
 
+const SUBMISSION_TERMINAL_DIAGNOSTIC_EVENTS = [
+  "submission_queued", "submission_execution_started", "submission_execution_settled", "submission_terminal_observed",
+] as const
+type SubmissionTerminalDiagnosticScope = Readonly<{
+  applicationTaskId: string; userId: string; jobId: string; sessionId: string; fillTurnId: string
+  workerTaskId: string; approvalId: string; constraintHash: unknown
+}>
+type SubmissionTerminalDiagnosticInput = Readonly<{
+  scope: SubmissionTerminalDiagnosticScope
+  task: { status: unknown; checkpoint: unknown; workerTaskId: unknown; error: unknown } | null
+  expectedWorkerTaskId: string
+  attempts: readonly { state: unknown; responseRef: unknown; errorCode: unknown }[]
+  events: readonly { type: unknown; actor: unknown; data: unknown }[]
+  eventsTruncated: boolean
+  queue: { state: unknown; attemptsMade: unknown; attemptsStarted: unknown; exactJob: boolean } | null
+}>
+function exactSubmissionDiagnosticEvent(event: SubmissionTerminalDiagnosticInput["events"][number],
+  scope: SubmissionTerminalDiagnosticScope, type: typeof SUBMISSION_TERMINAL_DIAGNOSTIC_EVENTS[number]): boolean {
+  const data = jsonRecord(event.data)
+  if (!data || event.type !== type) return false
+  const identity = { applicationTaskId: scope.applicationTaskId, userId: scope.userId, jobId: scope.jobId,
+    sessionId: scope.sessionId, fillTurnId: scope.fillTurnId, workerTaskId: scope.workerTaskId,
+    approvalId: scope.approvalId, constraintHash: scope.constraintHash }
+  if (!Object.entries(identity).every(([key, value]) => data[key] === value)) return false
+  if (type === "submission_queued") return event.actor === "user"
+    && isDeepStrictEqual(data, { ...identity, receiptId: scope.approvalId })
+  if (event.actor !== "worker") return false
+  if (type === "submission_execution_started" || type === "submission_execution_settled") {
+    return typeof data.executionId === "string" && data.executionId.length > 0
+      && Object.keys(data).sort().join(",") === ["applicationTaskId", "approvalId", "constraintHash", "executionId",
+        "fillTurnId", "jobId", "sessionId", "userId", "workerTaskId"].sort().join(",")
+  }
+  const terminalKeys = [...Object.keys(identity), "receiptId", "terminalState", "attemptsMade", "attempts"].sort()
+  return type === "submission_terminal_observed" && Object.keys(data).sort().join(",") === terminalKeys.join(",")
+    && data.receiptId === scope.approvalId && (data.terminalState === "completed" || data.terminalState === "failed")
+    && Number.isSafeInteger(data.attemptsMade) && Number.isSafeInteger(data.attempts) && Number(data.attemptsMade) >= 0
+    && Number(data.attempts) >= 1 && (data.terminalState !== "failed" || Number(data.attemptsMade) >= Number(data.attempts))
+}
+function projectSubmissionTerminalTimeout(input: SubmissionTerminalDiagnosticInput) {
+  const taskStates = new Set(["discovered", "queued", "waiting_for_authorization", "filling", "submission_uncertain",
+    "submitted", "failed", "cancelled"])
+  const checkpoints = new Set(["form_filled", "browser_active", "submission_request_started", "submission_uncertain",
+    "submission_verified", "turn_stopped_before_submit"])
+  const attemptStates = new Set(["reserved", "submitted", "failed"])
+  const queueStates = new Set(["waiting", "active", "delayed", "completed", "failed", "paused", "waiting-children", "prioritized"])
+  const attempt = input.attempts.length === 1 ? input.attempts[0] : undefined
+  const queue = input.queue
+  const executionIds = (type: "submission_execution_started" | "submission_execution_settled") => input.events
+    .filter(event => exactSubmissionDiagnosticEvent(event, input.scope, type))
+    .map(event => jsonRecord(event.data)?.executionId).filter((value): value is string => typeof value === "string")
+  const startedIds = executionIds("submission_execution_started"), settledIds = executionIds("submission_execution_settled")
+  const executionPair = input.eventsTruncated ? "ambiguous"
+    : startedIds.length === 0 && settledIds.length === 0 ? "none"
+      : startedIds.length === 1 && settledIds.length === 1 ? startedIds[0] === settledIds[0] ? "exact" : "mismatch"
+        : startedIds.length === 1 && settledIds.length === 0 ? "started_only"
+          : startedIds.length === 0 && settledIds.length === 1 ? "settled_only" : "ambiguous"
+  return {
+    task: { row: input.task ? "exact" : "missing", status: diagnosticState(input.task?.status, taskStates, "missing"),
+      checkpoint: diagnosticState(input.task?.checkpoint, checkpoints, "missing"),
+      errorCode: diagnosticMachineErrorCode(input.task?.error) ?? "none",
+      workerTaskMatches: input.task?.workerTaskId === input.expectedWorkerTaskId },
+    attempt: { rows: diagnosticCount(input.attempts.length),
+      state: input.attempts.length === 1 ? diagnosticState(attempt?.state, attemptStates, "missing") : "unavailable",
+      responseRefPresent: Boolean(attempt?.responseRef), errorCode: diagnosticMachineErrorCode(attempt?.errorCode) ?? "none" },
+    events: Object.fromEntries(SUBMISSION_TERMINAL_DIAGNOSTIC_EVENTS.map(type => [type, input.eventsTruncated ? "ambiguous"
+      : diagnosticCount(input.events.filter(event => exactSubmissionDiagnosticEvent(event, input.scope, type)).length)])),
+    executionPair,
+    queue: queue ? { state: diagnosticState(queue.state, queueStates, "missing"),
+      attemptsMade: smallCount(queue.attemptsMade), attemptsStarted: smallCount(queue.attemptsStarted), exactJob: queue.exactJob }
+      : { state: "unavailable" },
+  }
+}
+
+async function submissionTerminalTimeoutCheckpoint(expected: {
+  taskId: string; userId: string; jobId: string; sessionId: string; fillTurnId: string; workerTaskId: string; approvalId: string
+  constraintHash: unknown
+}) {
+  let deadlineTimer: ReturnType<typeof setTimeout> | undefined
+  let queueDeadlineTimer: ReturnType<typeof setTimeout> | undefined
+  try {
+    const snapshot = await Promise.race([
+      (async () => {
+        const rows = await testDb.$transaction(async tx => {
+          await tx.$executeRaw`SET LOCAL statement_timeout = '1500ms'`
+          const [task, attempts, events] = await Promise.all([
+            tx.applicationTask.findFirst({ where: { id: expected.taskId, userId: expected.userId, jobId: expected.jobId,
+              sessionId: expected.sessionId, fillTurnId: expected.fillTurnId },
+              select: { status: true, checkpoint: true, workerTaskId: true, error: true } }),
+            tx.submissionAttempt.findMany({ where: { receiptId: expected.approvalId, userId: expected.userId, jobId: expected.jobId },
+              select: { state: true, responseRef: true, errorCode: true }, take: 2 }),
+            tx.applicationTaskEvent.findMany({ where: { taskId: expected.taskId, type: { in: [...SUBMISSION_TERMINAL_DIAGNOSTIC_EVENTS] } },
+              select: { type: true, actor: true, data: true }, orderBy: { createdAt: "desc" }, take: 101 }),
+          ])
+          return { task, attempts, events }
+        }, { maxWait: 500, timeout: 2_500 })
+        const workerTaskMatches = rows.task?.workerTaskId === expected.workerTaskId
+        const queue = workerTaskMatches && applyQueue
+          ? await Promise.race([
+              (async () => {
+                const job = await applyQueue!.getJob(expected.workerTaskId)
+                return job ? { job, state: await job.getState() } : null
+              })(),
+              new Promise<null>(resolveQueueDeadline => {
+                queueDeadlineTimer = setTimeout(() => resolveQueueDeadline(null), 1_000)
+                queueDeadlineTimer.unref?.()
+              }),
+            ])
+          : null
+        return projectSubmissionTerminalTimeout({ scope: { applicationTaskId: expected.taskId, userId: expected.userId,
+          jobId: expected.jobId, sessionId: expected.sessionId, fillTurnId: expected.fillTurnId,
+          workerTaskId: expected.workerTaskId, approvalId: expected.approvalId, constraintHash: expected.constraintHash },
+          task: rows.task, expectedWorkerTaskId: expected.workerTaskId, attempts: rows.attempts,
+          events: rows.events.slice(0, 100), eventsTruncated: rows.events.length > 100,
+          queue: queue?.job ? { state: queue.state, attemptsMade: queue.job.attemptsMade, attemptsStarted: queue.job.attemptsStarted,
+            exactJob: queue.job.id === rows.task?.workerTaskId && rows.task?.workerTaskId === expected.workerTaskId } : null })
+      })(),
+      new Promise<null>(resolveDeadline => {
+        deadlineTimer = setTimeout(() => resolveDeadline(null), 4_000)
+        deadlineTimer.unref?.()
+      }),
+    ])
+    return snapshot ?? { state: "unavailable" as const }
+  } catch {
+    return { state: "unavailable" as const }
+  } finally {
+    if (deadlineTimer) clearTimeout(deadlineTimer)
+    if (queueDeadlineTimer) clearTimeout(queueDeadlineTimer)
+  }
+}
+
 async function waitForSubmissionTerminalProof(expected: {
   taskId: string
   userId: string
@@ -1401,8 +1532,53 @@ async function waitForSubmissionTerminalProof(expected: {
     if (exactProof) return proofs
     await delay(100)
   }
-  throw new Error(`Timed out waiting for one exact Worker submission terminal proof; count=${latestCount}`)
+  const checkpoint = await submissionTerminalTimeoutCheckpoint(expected)
+  throw new Error(`Timed out waiting for one exact Worker submission terminal proof; count=${latestCount}; checkpoint=${JSON.stringify(checkpoint)}`)
 }
+
+describe("submission terminal timeout checkpoint", () => {
+  it("keeps exact progress while dropping IDs and raw error data", () => {
+    const scope = { applicationTaskId: "private-task", userId: "private-user", jobId: "private-job", sessionId: "private-session",
+      fillTurnId: "private-turn", workerTaskId: "private-worker", approvalId: "private-approval", constraintHash: "private-hash" }
+    const queuedEvent = { type: "submission_queued", actor: "user", data: { ...scope, receiptId: scope.approvalId } }
+    const startedEvent = { type: "submission_execution_started", actor: "worker", data: { ...scope, executionId: "private-execution" } }
+    const settledEvent = { ...startedEvent, type: "submission_execution_settled" }
+    const terminalEvent = { type: "submission_terminal_observed", actor: "worker", data: { ...scope, receiptId: scope.approvalId,
+      terminalState: "completed", attemptsMade: 1, attempts: 1 } }
+    const baseInput = {
+      scope,
+      task: { status: "filling", checkpoint: "submission_request_started", workerTaskId: "private-worker", error: "private failure" },
+      expectedWorkerTaskId: "private-worker", attempts: [{ state: "reserved", responseRef: null, errorCode: "private error" }],
+      events: [queuedEvent, startedEvent, settledEvent, terminalEvent], eventsTruncated: false,
+      queue: { state: "active", attemptsMade: 1, attemptsStarted: 1, exactJob: true },
+    } satisfies SubmissionTerminalDiagnosticInput
+    const projection = projectSubmissionTerminalTimeout(baseInput)
+    expect(projection).toMatchObject({ task: { status: "filling", checkpoint: "submission_request_started", errorCode: "present",
+      workerTaskMatches: true }, attempt: { rows: "one", state: "reserved", responseRefPresent: false, errorCode: "present" },
+      events: { submission_queued: "one", submission_execution_started: "one", submission_execution_settled: "one",
+        submission_terminal_observed: "one" }, executionPair: "exact",
+      queue: { state: "active", attemptsMade: "one", attemptsStarted: "one", exactJob: true } })
+    expect(JSON.stringify(projection)).not.toContain("private")
+    const mismatched = projectSubmissionTerminalTimeout({
+      scope: { applicationTaskId: "private-task", userId: "private-user", jobId: "private-job", sessionId: "private-session",
+        fillTurnId: "private-turn", workerTaskId: "private-worker", approvalId: "private-approval", constraintHash: "private-hash" },
+      task: { status: "filling", checkpoint: "submission_request_started", workerTaskId: "private-worker", error: null },
+      expectedWorkerTaskId: "different-worker", attempts: [], events: [], eventsTruncated: false, queue: null,
+    })
+    expect(mismatched.task.workerTaskMatches).toBe(false)
+    expect(JSON.stringify(mismatched)).not.toContain("different-worker")
+    const oldApprovalEvent = { ...startedEvent, data: { ...startedEvent.data, approvalId: "old-approval", executionId: "old-execution" } }
+    const scopedMismatch = projectSubmissionTerminalTimeout({ ...baseInput, events: [oldApprovalEvent] })
+    expect(scopedMismatch.events.submission_execution_started).toBe("none")
+    const mismatchedExecution = projectSubmissionTerminalTimeout({ ...baseInput,
+      events: [startedEvent, { ...settledEvent, data: { ...settledEvent.data, executionId: "another-execution" } }] })
+    expect(mismatchedExecution.executionPair).toBe("mismatch")
+    expect(mismatchedExecution.events.submission_execution_started).toBe("one")
+    expect(mismatchedExecution.events.submission_execution_settled).toBe("one")
+    expect(JSON.stringify(mismatchedExecution)).not.toContain("private-execution")
+    expect(JSON.stringify(mismatchedExecution)).not.toContain("another-execution")
+  })
+})
 
 async function matchingQueueJobs(queue: InstanceType<typeof Queue> | undefined, field: "turnId" | "taskId", id: string) {
   if (!queue) return []
