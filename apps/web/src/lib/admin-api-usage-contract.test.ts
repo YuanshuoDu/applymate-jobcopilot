@@ -128,13 +128,21 @@ describe('admin API usage accounting protocol', () => {
     expect(parseAdminApiUsagePayload(payload)).toBeNull()
   })
 
-  it('uses a bounded calls-based gamma tolerance and allows huge exact totals only', () => {
-    const smallGroups = knownCostPayload(0.1, 100_000)
-    dict(smallGroups.ai).providers = Array.from({ length: 100_000 }, (_, index) => ({
-      provider: `provider-${index}`, model: 'small', credentialSource: 'platform', calls: 1, inputTokens: 0, outputTokens: 0,
-      cost: 0.000001, errors: 0, avgLatency: 0, lastEventAt: null,
-      accounting: emptyV1AccountingWithCost(0.000001),
-    }))
+  it('accepts bounded dual-path provider sums and exact huge totals while rejecting large drift', () => {
+    const calls = 100_000, callsPerProvider = calls / 2, costPerCall = 0.000001
+    let summaryCost = 0
+    const providerCosts = [0, 0]
+    for (let index = 0; index < calls; index++) {
+      summaryCost += costPerCall
+      providerCosts[index < callsPerProvider ? 0 : 1] += costPerCall
+    }
+    const smallGroups = knownCostPayload(summaryCost, calls)
+    const providerRows = providerCosts.map((cost, index) => ({ provider: `provider-${index}`, model: 'small', credentialSource: 'platform',
+      calls: callsPerProvider, inputTokens: 0, outputTokens: 0, cost, errors: 0, avgLatency: 0, lastEventAt: null,
+      accounting: emptyV1AccountingWithCost(cost) }))
+    expect(providerRows.map(row => row.calls)).toEqual([50_000, 50_000])
+    expect(providerCosts[0] + providerCosts[1]).not.toBe(summaryCost)
+    dict(smallGroups.ai).providers = providerRows
     expect(parseAdminApiUsagePayload(smallGroups)).not.toBeNull()
 
     expect(parseAdminApiUsagePayload(knownCostPayload(1e300, 1))).not.toBeNull()
