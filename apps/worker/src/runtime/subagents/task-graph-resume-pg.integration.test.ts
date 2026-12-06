@@ -17364,7 +17364,10 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         "p3-process-restart-discovery-worker-" + pid,
         "p3-process-restart-discovery-wait-resolver-" + pid,
       ]))
+      const acceptedStartOwnerId = `web:${value.turnId}`
+      expectedQueueOwners.add(acceptedStartOwnerId)
       const queueProducerByOwner = new Map<string, string>()
+      queueProducerByOwner.set(acceptedStartOwnerId, "web_start")
       queueOwnerPids.forEach((pid, index) => {
         const workerNumber = index + 1
         queueProducerByOwner.set("p3-process-restart-discovery-worker-" + pid, `worker${workerNumber}_dispatcher`)
