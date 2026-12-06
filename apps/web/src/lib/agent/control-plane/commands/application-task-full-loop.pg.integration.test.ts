@@ -3692,7 +3692,9 @@ const ACTIVE_REVIEWED_FILL_TERMINAL_STAGES = ["input", "owner_lookup", "transact
   "settled_accounting_after_interrupted_proof_identity", "settled_accounting_after_interrupted_proof_owner_scope",
   "settled_accounting_after_interrupted_proof_step_rows", "settled_accounting_after_interrupted_proof_step_origin",
   "settled_accounting_after_interrupted_proof_late_input", "settled_accounting_after_interrupted_proof_step_effects",
-  "settled_accounting_after_interrupted_proof_model_timeline", "settled_accounting_after_interrupted_proof_event_outbox",
+  "settled_accounting_after_interrupted_proof_model_step_started", "settled_accounting_after_interrupted_proof_model_event_window",
+  "settled_accounting_after_interrupted_proof_model_turn_started", "settled_accounting_after_interrupted_proof_model_agenda",
+  "settled_accounting_after_interrupted_proof_model_started", "settled_accounting_after_interrupted_proof_event_outbox",
   "settled_terminal_admission", "settled_terminal_write", "worker_capability"] as const
 
 function multipartAttemptMatches(payload: Record<string, unknown> | null, attempt: MultipartWakeAttempt) {
@@ -4118,6 +4120,12 @@ describe("active reviewed Fill recovery timeout diagnostic", () => {
       terminalStage: "settled_accounting_after_interrupted_proof_step_origin", privateText: "private backend prose" }))
       .toEqual({ state: "exact", status: "skipped", reasonCode: "active_reviewed_fill_unavailable",
         terminalStage: "settled_accounting_after_interrupted_proof_step_origin" })
+    for (const stage of ["settled_accounting_after_interrupted_proof_model_step_started", "settled_accounting_after_interrupted_proof_model_event_window",
+      "settled_accounting_after_interrupted_proof_model_turn_started", "settled_accounting_after_interrupted_proof_model_agenda",
+      "settled_accounting_after_interrupted_proof_model_started", "settled_accounting_after_interrupted_proof_event_outbox"]) {
+      expect(multipartTurnReturnvalueProjection({ status: "skipped", reasonCode: "active_reviewed_fill_unavailable", terminalStage: stage }))
+        .toMatchObject({ state: "exact", status: "skipped", terminalStage: stage })
+    }
     for (const stage of ["database detail", "", 42, "settled_proof "]) {
       expect(multipartTurnReturnvalueProjection({ status: "skipped", reasonCode: "active_reviewed_fill_unavailable", terminalStage: stage }))
         .toEqual({ state: "invalid" })

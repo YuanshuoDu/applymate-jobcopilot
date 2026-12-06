@@ -19,7 +19,12 @@ const ACCOUNTING_PROOF_STAGES: Record<ActiveReviewedFillInterruptedStepProofStag
   identity: "settled_accounting_after_interrupted_proof_identity", owner_scope: "settled_accounting_after_interrupted_proof_owner_scope",
   step_rows: "settled_accounting_after_interrupted_proof_step_rows", step_origin: "settled_accounting_after_interrupted_proof_step_origin",
   late_input: "settled_accounting_after_interrupted_proof_late_input", step_effects: "settled_accounting_after_interrupted_proof_step_effects",
-  model_timeline: "settled_accounting_after_interrupted_proof_model_timeline", event_outbox: "settled_accounting_after_interrupted_proof_event_outbox",
+  model_step_started: "settled_accounting_after_interrupted_proof_model_step_started",
+  model_event_window: "settled_accounting_after_interrupted_proof_model_event_window",
+  model_turn_started: "settled_accounting_after_interrupted_proof_model_turn_started",
+  model_agenda: "settled_accounting_after_interrupted_proof_model_agenda",
+  model_started: "settled_accounting_after_interrupted_proof_model_started",
+  event_outbox: "settled_accounting_after_interrupted_proof_event_outbox",
 }
 
 /** Completes an already-settled reviewed Fill using only the original transaction and claim. */

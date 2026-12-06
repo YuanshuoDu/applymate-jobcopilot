@@ -10,10 +10,12 @@ import { toRepositoryJson } from "./turn-engine-types.js"
 
 type Row = Record<string, unknown>
 type Client = Pick<PoolClient, "query">
-type TimelineRead = Readonly<{ ok: true; stepStarted: Row; modelStarted: Row }> | Readonly<{ ok: false; stage: "model_timeline" | "event_outbox" }>
+type TimelineRead = Readonly<{ ok: true; stepStarted: Row; modelStarted: Row }> | Readonly<{ ok: false; stage:
+  | "model_step_started" | "model_event_window" | "model_turn_started" | "model_agenda" | "model_started" | "event_outbox" }>
 const ROOT_STEP_TERMINAL = ["completed", "failed", "interrupted", "waiting_for_tool", "waiting_for_approval", "waiting_for_user"]
 export type ActiveReviewedFillInterruptedStepProofStage = "identity" | "owner_scope" | "step_rows" | "step_origin"
-  | "late_input" | "step_effects" | "model_timeline" | "event_outbox"
+  | "late_input" | "step_effects" | "model_step_started" | "model_event_window" | "model_turn_started"
+  | "model_agenda" | "model_started" | "event_outbox"
 type Observe = (stage: ActiveReviewedFillInterruptedStepProofStage) => void
 export type ActiveReviewedFillInterruptedStepProof = Readonly<{
   origin: ActiveReviewedFillStepOriginRecord
@@ -116,7 +118,8 @@ export async function readActiveReviewedFillInterruptedStepProof(client: Client,
     || !counter(toolCount?.toolCallCount) || toolCount?.openCount !== 0) return unavailable(observe, "step_effects")
   const timeline = await readModelTimeline(client, lease, r.rootTaskId, stepId, Number(last.ordinal))
   if (!timeline.ok) return unavailable(observe, timeline.stage)
-  if (!validId(timeline.stepStarted.id) || !validId(timeline.modelStarted.id)) return unavailable(observe, "model_timeline")
+  if (!validId(timeline.stepStarted.id)) return unavailable(observe, "model_step_started")
+  if (!validId(timeline.modelStarted.id)) return unavailable(observe, "model_started")
   return Object.freeze({ origin, stepId, stepOrdinal: Number(last.ordinal), stepAttempt: Number(last.attempt),
     inputThroughSequence: origin.origin.inputThroughSequence, stepCount: steps.rows.length, toolCallCount: toolCount.toolCallCount,
     accountingSteps: Object.freeze(steps.rows.map(step => Object.freeze({ ...step }))),
@@ -138,13 +141,13 @@ async function readModelTimeline(client: Client, lease: TurnLease, rootTaskId: s
     WHERE "sessionId"=$1 AND "turnId"=$2 AND "idempotencyKey"=$3 LIMIT 2 FOR SHARE`, [lease.sessionId, lease.turnId, startKey])
   const stepEvent = started.rows[0], stepSeq = sequence(stepEvent?.sequence)
   if (started.rows.length !== 1 || !stepEvent || !stepSeq || !eventBase(stepEvent, lease, rootTaskId, stepId, "step.started", startKey)
-    || !exactJson(stepEvent.payload, { stepId, ordinal, taskId: rootTaskId })) return { ok: false, stage: "model_timeline" }
+    || !exactJson(stepEvent.payload, { stepId, ordinal, taskId: rootTaskId })) return { ok: false, stage: "model_step_started" }
   const timeline = await client.query<Row>(`SELECT "id","sessionId","turnId","taskId","itemId","sequence","type","actor",
       "correlationId","causationId","idempotencyKey","payload" FROM "agent_events"
     WHERE "sessionId"=$1 AND "turnId"=$2 AND "sequence">=$3::bigint ORDER BY "sequence" ASC LIMIT 5 FOR SHARE`,
   [lease.sessionId, lease.turnId, stepSeq])
   if (timeline.rows.length < 2 || timeline.rows.length > 3 || timeline.rows.length === 5 || timeline.rows[0]?.id !== stepEvent.id)
-    return { ok: false, stage: "model_timeline" }
+    return { ok: false, stage: "model_event_window" }
   const turnKey = "turn:" + lease.turnId + ":event:turn-started"
   const turnStarts = await client.query<Row>(`SELECT "id","sessionId","turnId","taskId","itemId","sequence","type","actor",
       "correlationId","causationId","idempotencyKey","payload" FROM "agent_events"
@@ -152,14 +155,14 @@ async function readModelTimeline(client: Client, lease: TurnLease, rootTaskId: s
   const turnStart = turnStarts.rows[0]
   if (turnStarts.rows.length !== 1 || !turnStart || !eventBase(turnStart, lease, rootTaskId, lease.turnId, "turn.started", turnKey)
     || turnStart.causationId !== null || !object(turnStart.payload) || object(turnStart.payload)!.taskId !== rootTaskId
-    || object(turnStart.payload)!.rootTaskId !== rootTaskId || stepEvent.causationId !== turnStart.id) return { ok: false, stage: "model_timeline" }
+    || object(turnStart.payload)!.rootTaskId !== rootTaskId || stepEvent.causationId !== turnStart.id) return { ok: false, stage: "model_turn_started" }
   let modelIndex = 1
   if (timeline.rows.length === 3) {
     const agenda = timeline.rows[1]!, agendaKey = cognitiveAgendaReceiptIdempotencyKey(stepId)
     if (!agendaKey || !eventBase(agenda, lease, rootTaskId, stepId, COGNITIVE_AGENDA_EVENT_TYPE, agendaKey)
       || agenda.causationId !== stepEvent.id || !parseCognitiveAgendaReceipt(agenda.payload, {
         sessionId: lease.sessionId, turnId: lease.turnId, taskId: rootTaskId, stepId,
-      })) return { ok: false, stage: "model_timeline" }
+      })) return { ok: false, stage: "model_agenda" }
     modelIndex = 2
   }
   const modelStarted = timeline.rows[modelIndex]!, modelKey = "turn:" + lease.turnId + ":event:model-started:" + stepId
@@ -167,7 +170,7 @@ async function readModelTimeline(client: Client, lease: TurnLease, rootTaskId: s
   if (!eventBase(modelStarted, lease, rootTaskId, stepId, "model.started", modelKey)
     || modelStarted.causationId !== timeline.rows[modelIndex - 1]!.id || !model
     || Object.keys(model).sort().join(",") !== "model,provider,taskId" || model.taskId !== rootTaskId
-    || !validText(model.provider) || !validText(model.model)) return { ok: false, stage: "model_timeline" }
+    || !validText(model.provider) || !validText(model.model)) return { ok: false, stage: "model_started" }
   for (const event of [stepEvent, ...(modelIndex === 2 ? [timeline.rows[1]!] : []), modelStarted]) {
     if (!await hasEventOutbox(client, event)) return { ok: false, stage: "event_outbox" }
   }
