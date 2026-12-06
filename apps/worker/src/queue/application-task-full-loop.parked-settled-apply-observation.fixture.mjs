@@ -98,13 +98,13 @@ let activeTimeoutObserver
 /** Observes live referenced Timeout origins with fixed labels; the hook adds no handles. */
 export function startParkedSettledTimeoutOriginObserver(getResources = () => process.getActiveResourcesInfo()) {
   const active = new Map()
-  let exact = true
+  let trackingIntact = true
   const hook = createHook({
     init(asyncId, type, _triggerAsyncId, resource) {
       if (type !== "Timeout") return
-      if (active.size >= 512 || !resource || typeof resource.hasRef !== "function") { exact = false; return }
+      if (active.size >= 512 || !resource || typeof resource.hasRef !== "function") { trackingIntact = false; return }
       let stack = ""
-      try { stack = new Error().stack ?? "" } catch { exact = false }
+      try { stack = new Error().stack ?? "" } catch { trackingIntact = false }
       active.set(asyncId, { resource, origin: timeoutOrigin(stack) })
     },
     destroy(asyncId) { active.delete(asyncId) },
@@ -115,19 +115,20 @@ export function startParkedSettledTimeoutOriginObserver(getResources = () => pro
       const origins = Object.fromEntries(timeoutOrigins.map(origin => [origin, 0]))
       let referenced = 0
       let observed = 0
+      let snapshotExact = trackingIntact
       try {
         for (const entry of active.values()) {
           const hasRef = entry.resource.hasRef()
-          if (typeof hasRef !== "boolean") { exact = false; continue }
+          if (typeof hasRef !== "boolean") { trackingIntact = false; snapshotExact = false; continue }
           if (!hasRef) continue
           referenced++
           origins[entry.origin] = Math.min(2, origins[entry.origin] + 1)
         }
         observed = getResources().filter(name => name === "Timeout").length
-        if (Math.min(2, observed) !== Math.min(2, referenced)) exact = false
-      } catch { exact = false }
-      return { state: exact ? "exact" : "ambiguous", referenced: Math.min(2, referenced), observed: Math.min(2, observed),
-        origins: exact ? origins : Object.fromEntries(timeoutOrigins.map(origin => [origin, 0])) }
+        if (Math.min(2, observed) !== Math.min(2, referenced)) snapshotExact = false
+      } catch { snapshotExact = false }
+      return { state: snapshotExact ? "exact" : "ambiguous", referenced: Math.min(2, referenced), observed: Math.min(2, observed),
+        origins: snapshotExact ? origins : Object.fromEntries(timeoutOrigins.map(origin => [origin, 0])) }
     },
     close() {
       hook.disable()

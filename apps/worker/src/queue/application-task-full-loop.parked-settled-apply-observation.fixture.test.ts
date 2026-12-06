@@ -150,6 +150,41 @@ describe("parked settled Apply phase observation", () => {
     expect(Object.values(sample.origins).every((count: unknown) => count === 0)).toBe(true)
   })
 
+  it("allows a later reconciled snapshot after one transient count mismatch", async () => {
+    const { spawnSync } = await import("node:child_process")
+    const moduleUrl = new URL("./application-task-full-loop.parked-settled-apply-observation.fixture.mjs", import.meta.url).href
+    const script = `import { startParkedSettledTimeoutOriginObserver as start } from ${JSON.stringify(moduleUrl)};
+      let calls = 0; const observer = start(() => calls++ === 0 ? [] : process.getActiveResourcesInfo());
+      const timer = setTimeout(() => undefined, 10000), first = observer.snapshot(), second = observer.snapshot();
+      clearTimeout(timer); observer.close(); process.stdout.write(JSON.stringify([first, second]));`
+    const result = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 5_000 })
+    expect(result.error).toBeUndefined()
+    expect(result.status).toBe(0)
+    const [first, second] = JSON.parse(result.stdout)
+    expect(first).toMatchObject({ state: "ambiguous", referenced: 1, observed: 0 })
+    expect(Object.values(first.origins).every((count: unknown) => count === 0)).toBe(true)
+    expect(second).toMatchObject({ state: "exact", referenced: 1, observed: 1, origins: { node_runtime: 1 } })
+    expect(result.stderr).toBe("")
+  })
+
+  it("keeps snapshots ambiguous after the bounded timer tracker loses an entry", async () => {
+    const { spawnSync } = await import("node:child_process")
+    const moduleUrl = new URL("./application-task-full-loop.parked-settled-apply-observation.fixture.mjs", import.meta.url).href
+    const script = `import { startParkedSettledTimeoutOriginObserver as start } from ${JSON.stringify(moduleUrl)};
+      const observer = start(), timers = Array.from({ length: 513 }, () => setTimeout(() => undefined, 10000));
+      const full = observer.snapshot(); timers.forEach(timer => clearTimeout(timer));
+      await new Promise(resolve => setImmediate(resolve)); const cleared = observer.snapshot(); observer.close();
+      process.stdout.write(JSON.stringify([full, cleared]));`
+    const result = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 5_000 })
+    expect(result.error).toBeUndefined()
+    expect(result.status).toBe(0)
+    const [full, cleared] = JSON.parse(result.stdout)
+    expect(full.state).toBe("ambiguous")
+    expect(cleared).toMatchObject({ state: "ambiguous", referenced: 0, observed: 0 })
+    expect(Object.values(cleared.origins).every((count: unknown) => count === 0)).toBe(true)
+    expect(result.stderr).toBe("")
+  })
+
   it("lets an otherwise idle child exit without waiting for either sample", async () => {
     const { spawnSync } = await import("node:child_process")
     const moduleUrl = new URL("./application-task-full-loop.parked-settled-apply-observation.fixture.mjs", import.meta.url).href
