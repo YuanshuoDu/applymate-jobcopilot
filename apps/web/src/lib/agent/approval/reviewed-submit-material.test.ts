@@ -218,6 +218,12 @@ describe("reviewed submit material", () => {
     await expect(state.read()).resolves.toEqual(state.expected)
   })
 
+  it("rejects a present but malformed legacy base instead of treating it as absent", async () => {
+    const state = await fixture("legacy")
+    state.base.baseHash = hashArtifactContent("different manifest")
+    await expect(state.read()).resolves.toEqual(unavailable)
+  })
+
   it("denies newer review evidence without the persisted selector even if the remaining receipt uses v1", async () => {
     const legacy = await fixture("legacy"), reviewed = await fixture()
     legacy.artifacts[0] = reviewed.base

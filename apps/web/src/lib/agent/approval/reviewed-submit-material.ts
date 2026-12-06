@@ -3,7 +3,7 @@ import { Prisma } from "@prisma/client"
 import { hashApprovalNonce, hashApprovalScope, isApprovalHash, OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT } from "@jobcopilot/agent-protocol"
 import {
   bindReviewedApplicationSubmissionMaterial, buildApplicationSubmissionManifest, canonicalJson, hashAgentReceiptValue,
-  hashApplicationSubmissionMaterial, isApplicationSubmissionManifest, parseReviewedApplicationFillBrowserStartEvent,
+  hashApplicationSubmissionMaterial, parseReviewedApplicationFillBrowserStartEvent,
   parseReviewedApplicationFillSource, readAgentSelectedJobMaterial,
   type ApplicationSubmissionMaterial, type LegacyApplicationSubmissionMaterial, type ReviewedApplicationFillSourceSelection,
   type AgentSelectedJobQueryParameter, type ReviewedApplicationMaterialProof,
@@ -13,7 +13,7 @@ import { hashArtifactContent } from "../artifacts/hash"
 import { AgentCommandError } from "../control-plane/commands/errors"
 import { lockOpenSession } from "../control-plane/commands/transaction"
 import { acquireSourceMaterialFence } from "../source-material-fence"
-import { hasOwnedApplicationArtifact, readOwnedCoverLetterHead } from "./owned-agent-artifact-read"
+import { readOwnedApplicationArtifactStatus, readOwnedCoverLetterHead } from "./owned-agent-artifact-read"
 import { protocolScope } from "./types"
 
 const STARTED = "reviewed_application_fill_browser_started"
@@ -84,11 +84,8 @@ export async function resolveReviewedSubmitMaterial(
 
   const selection = parseReviewedApplicationFillSource(fill.input)
   if (selection.kind === "invalid" || (hint && !sameJson(selection, hint))) return UNAVAILABLE
-  const [starts, base] = await Promise.all([
-    tx.applicationTaskEvent.findMany({ where: { taskId: applicationTaskId, type: STARTED,
-      data: { path: ["fillTurnId"], equals: fillTurnId } }, take: 2, select: { taskId: true, type: true, actor: true, data: true } }),
-    hasOwnedApplicationArtifact(tx, { userId, applicationTaskId, jobId }),
-  ])
+  const starts = await tx.applicationTaskEvent.findMany({ where: { taskId: applicationTaskId, type: STARTED,
+    data: { path: ["fillTurnId"], equals: fillTurnId } }, take: 2, select: { taskId: true, type: true, actor: true, data: true } })
   const legacy = { applicationTaskId, jobId, resumeId: task.resumeId, coverLetterId: task.coverLetterId }
   if (!await ownedFormMaterials(tx, userId, legacy)) return UNAVAILABLE
   let material: ApplicationSubmissionMaterial = legacy
@@ -96,7 +93,7 @@ export async function resolveReviewedSubmitMaterial(
     const start = starts.length === 1 ? starts[0] : null
     const binding = start?.actor === "worker" && start.type === STARTED && start.taskId === applicationTaskId
       ? parseReviewedApplicationFillBrowserStartEvent(start.data) : null
-    if (!binding || !base || !id(fill.rootTaskId) || fill.source !== "user"
+    if (!binding || !id(fill.rootTaskId) || fill.source !== "user"
       || !["waiting_for_approval", "queued", "in_progress", "completed"].includes(fill.status)
       || binding.userId !== userId || binding.sessionId !== sessionId || binding.fillTurnId !== fillTurnId
       || binding.applicationTaskId !== applicationTaskId || binding.jobId !== jobId
@@ -119,7 +116,13 @@ export async function resolveReviewedSubmitMaterial(
   const materialHash = await hashApplicationSubmissionMaterial(material)
   if (!manifest || !materialHash) return UNAVAILABLE
   const artifactHash = hashArtifactContent(manifest)
-  if (base && !validBase(base, userId, legacy, artifactHash)) return UNAVAILABLE
+  const baseStatus = await readOwnedApplicationArtifactStatus(tx, {
+    userId, applicationTaskId, jobId, expectedHash: artifactHash,
+    constraintHash: hashArtifactContent({ applicationTaskId, jobId }), manifest,
+  })
+  if (baseStatus === "invalid" || baseStatus === "unavailable" || (selection.kind === "selected" && baseStatus !== "valid")) {
+    return UNAVAILABLE
+  }
   const mode = selection.kind === "selected" ? "reviewed" : "legacy"
   const now = input.now ?? new Date()
   const { resourceHash, scopeHash, expiresAt } = approval
@@ -131,7 +134,7 @@ export async function resolveReviewedSubmitMaterial(
   if (mode === "reviewed" && (approval.id !== `application-fill:${applicationTaskId}:${fillTurnId}`
     || approval.toolCallId !== "application-submit:" + applicationTaskId || !validDate(approval.decidedAt)
     || approval.decidedAt > now || approval.decidedAt >= expiresAt)) return UNAVAILABLE
-  if (base && !(resourceHash === artifactHash.slice(7) || (mode === "legacy" && resourceHash === artifactHash))) return UNAVAILABLE
+  if (baseStatus === "valid" && !(resourceHash === artifactHash.slice(7) || (mode === "legacy" && resourceHash === artifactHash))) return UNAVAILABLE
   if (!await replayReceiptScopeMatches(approval, input)) return UNAVAILABLE
   if (mode === "reviewed" && !await currentReviewedReceipt(tx, input, approval.revision)) return UNAVAILABLE
   return { mode, resourceHash, materialHash, answersHash, scopeHash }
@@ -172,15 +175,6 @@ async function currentReviewedReceipt(tx: Tx, input: ReviewedSubmitMaterialInput
   return !await tx.agentEvent.findFirst({
     where: { sessionId, type: "goal.revision", sequence: { gt: request.sequence } }, select: { id: true },
   })
-}
-
-function validBase(row: Prisma.AgentArtifactGetPayload<{}>, userId: string, material: LegacyApplicationSubmissionMaterial, expectedHash: string): boolean {
-  const { applicationTaskId, jobId } = material, ref = "application-task:" + applicationTaskId
-  return row.id === "application:" + applicationTaskId && row.userId === userId && row.jobId === jobId && row.artifactType === "application" && row.lifecycle === "base"
-    && row.baseId === row.id && row.baseHash === expectedHash && row.hash === expectedHash && row.version === 1 && row.previousHash === null
-    && row.constraintHash === hashArtifactContent({ applicationTaskId, jobId }) && row.provenanceRefs.length === 1 && row.provenanceRefs[0] === ref
-    && row.evidenceRefs.length === 1 && row.evidenceRefs[0] === ref
-    && isApplicationSubmissionManifest(row.content) && hashArtifactContent(row.content) === expectedHash
 }
 
 async function currentReviewedSource(tx: Tx, userId: string, sessionId: string, proof: ReviewedApplicationMaterialProof): Promise<boolean> {

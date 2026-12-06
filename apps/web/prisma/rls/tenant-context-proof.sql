@@ -51,6 +51,7 @@ ALTER TABLE app_private.tenant_context_signing_keys OWNER TO applymate_tenant_pr
 REVOKE ALL ON TABLE app_private.tenant_context_signing_keys FROM PUBLIC;
 
 SET ROLE applymate_tenant_proof_owner;
+DROP FUNCTION IF EXISTS app_private.app_has_owned_application_artifact(text, text, text);
 CREATE OR REPLACE FUNCTION app_private.verified_tenant_context_user_id()
 RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 DECLARE
@@ -147,19 +148,38 @@ BEGIN
 END;
 $$;
 
-CREATE OR REPLACE FUNCTION app_private.app_has_owned_application_artifact(
-  p_user_id text, p_application_task_id text, p_job_id text
-) RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
-DECLARE v_user_id text;
+CREATE OR REPLACE FUNCTION app_private.app_read_owned_application_artifact_status(
+  p_user_id text, p_application_task_id text, p_job_id text, p_expected_hash text,
+  p_constraint_hash text, p_manifest jsonb
+) RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+DECLARE v_user_id text; v_status text;
 BEGIN
   v_user_id := app_private.verified_tenant_context_user_id();
-  IF v_user_id IS NULL OR p_user_id IS DISTINCT FROM v_user_id THEN RETURN false; END IF;
-  RETURN EXISTS (
-    SELECT 1 FROM public.agent_artifact AS artifact
+  IF v_user_id IS NULL OR p_user_id IS DISTINCT FROM v_user_id
+    OR p_application_task_id IS NULL OR length(p_application_task_id) = 0 OR length(p_application_task_id) > 256
+    OR btrim(p_application_task_id) <> p_application_task_id
+    OR p_job_id IS NULL OR length(p_job_id) = 0 OR length(p_job_id) > 256 OR btrim(p_job_id) <> p_job_id
+    OR p_expected_hash IS NULL OR p_expected_hash !~ '^sha256:[a-f0-9]{64}$'
+    OR p_constraint_hash IS NULL OR p_constraint_hash !~ '^sha256:[a-f0-9]{64}$'
+    OR jsonb_typeof(p_manifest) IS DISTINCT FROM 'object'
+    OR p_manifest->>'applicationTaskId' IS DISTINCT FROM p_application_task_id
+    OR p_manifest->>'jobId' IS DISTINCT FROM p_job_id THEN
+    RAISE EXCEPTION 'application artifact status context unavailable';
+  END IF;
+  SELECT CASE WHEN artifact."artifactType" = 'application'
+      AND artifact."lifecycle" = 'base'::public."AgentArtifactLifecycle"
+      AND artifact."baseId" = artifact."id" AND artifact."baseHash" = p_expected_hash
+      AND artifact."hash" = p_expected_hash AND artifact."version" = 1 AND artifact."previousHash" IS NULL
+      AND artifact."constraintHash" = p_constraint_hash
+      AND artifact."provenanceRefs" = ARRAY['application-task:' || p_application_task_id]::text[]
+      AND artifact."evidenceRefs" = ARRAY['application-task:' || p_application_task_id]::text[]
+      AND artifact."content" = p_manifest THEN 'valid' ELSE 'invalid' END
+    INTO v_status
+    FROM public.agent_artifact AS artifact
     WHERE artifact."id" = 'application:' || p_application_task_id
-      AND artifact."userId" = v_user_id
-      AND artifact."jobId" = p_job_id
-  );
+      AND artifact."userId" = v_user_id AND artifact."jobId" = p_job_id;
+  IF NOT FOUND THEN RETURN 'missing'; END IF;
+  RETURN v_status;
 END;
 $$;
 
@@ -195,7 +215,7 @@ BEGIN
 END $$;
 REVOKE ALL ON FUNCTION app_private.verified_tenant_context_user_id() FROM PUBLIC;
 REVOKE ALL ON FUNCTION app_private.app_read_runtime_feature_flag_decision(text, text, text) FROM PUBLIC;
-REVOKE ALL ON FUNCTION app_private.app_has_owned_application_artifact(text, text, text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION app_private.app_read_owned_application_artifact_status(text, text, text, text, text, jsonb) FROM PUBLIC;
 REVOKE ALL ON FUNCTION app_private.app_read_owned_cover_letter_head(text, text, text, integer, text) FROM PUBLIC;
 DO $$
 BEGIN
@@ -203,7 +223,7 @@ BEGIN
     REVOKE ALL ON SCHEMA app_private FROM applymate_candidate;
     REVOKE ALL ON FUNCTION app_private.verified_tenant_context_user_id() FROM applymate_candidate;
     REVOKE ALL ON FUNCTION app_private.app_read_runtime_feature_flag_decision(text, text, text) FROM applymate_candidate;
-    REVOKE ALL ON FUNCTION app_private.app_has_owned_application_artifact(text, text, text) FROM applymate_candidate;
+    REVOKE ALL ON FUNCTION app_private.app_read_owned_application_artifact_status(text, text, text, text, text, jsonb) FROM applymate_candidate;
     REVOKE ALL ON FUNCTION app_private.app_read_owned_cover_letter_head(text, text, text, integer, text) FROM applymate_candidate;
   END IF;
 END $$;
@@ -212,5 +232,6 @@ GRANT EXECUTE ON FUNCTION public.hmac(bytea, bytea, text) TO applymate_tenant_pr
 GRANT SELECT ("id", "authVersion", "accountStatus") ON public."User" TO applymate_tenant_proof_owner;
 GRANT SELECT ("key", environment, enabled, "rolloutPercent", "targetPlans", "targetUserIds", status, "rollbackAt")
   ON public."PlatformFeatureFlag" TO applymate_tenant_proof_owner;
-GRANT SELECT ("id", "content", "userId", "jobId", "artifactType", "lifecycle", "version", "hash")
+GRANT SELECT ("id", "content", "userId", "jobId", "artifactType", "lifecycle", "version", "hash",
+  "baseId", "baseHash", "previousHash", "constraintHash", "provenanceRefs", "evidenceRefs")
   ON public.agent_artifact TO applymate_tenant_proof_owner;

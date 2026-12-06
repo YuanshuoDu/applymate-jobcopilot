@@ -16,8 +16,14 @@ REVOKE ALL ON SCHEMA app_private FROM PUBLIC, applymate_candidate;
 REVOKE ALL ON TABLE app_private.tenant_context_signing_keys FROM PUBLIC, applymate_candidate;
 REVOKE ALL ON FUNCTION app_private.verified_tenant_context_user_id() FROM PUBLIC, applymate_candidate;
 REVOKE ALL ON FUNCTION app_private.app_read_runtime_feature_flag_decision(text, text, text) FROM PUBLIC, applymate_candidate;
-REVOKE ALL ON FUNCTION app_private.app_has_owned_application_artifact(text, text, text) FROM PUBLIC, applymate_candidate;
+REVOKE ALL ON FUNCTION app_private.app_read_owned_application_artifact_status(text, text, text, text, text, jsonb) FROM PUBLIC, applymate_candidate;
 REVOKE ALL ON FUNCTION app_private.app_read_owned_cover_letter_head(text, text, text, integer, text) FROM PUBLIC, applymate_candidate;
+DO $$
+BEGIN
+  IF to_regprocedure('app_private.app_has_owned_application_artifact(text,text,text)') IS NOT NULL THEN
+    EXECUTE 'REVOKE ALL ON FUNCTION app_private.app_has_owned_application_artifact(text, text, text) FROM PUBLIC, applymate_candidate';
+  END IF;
+END $$;
 
 GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE
   "User", "Account", "Session", "user_plan_changes", "user_plan_subscriptions", "user_feature_overrides",

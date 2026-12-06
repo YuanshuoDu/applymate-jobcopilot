@@ -13,7 +13,7 @@ const migrationSql = readFileSync(new URL(
 ), "utf8")
 const tenantContextProofSql = readFileSync(new URL("../../prisma/rls/tenant-context-proof.sql", import.meta.url), "utf8")
 const enableSql = readFileSync(new URL("../../prisma/rls/enable.sql", import.meta.url), "utf8")
-  .replace("\\ir tenant-context-proof.sql", tenantContextProofSql)
+  .replace("\\ir tenant-context-proof.sql", () => tenantContextProofSql)
 const grantsSql = readFileSync(new URL("../../prisma/rls/role-grants.sql", import.meta.url), "utf8")
 
 type PgQueryResult<Row> = { rows: Row[]; rowCount: number | null }

@@ -19,8 +19,10 @@ describe('candidate RLS rollout SQL', () => {
   it('keeps activation deployment-gated and covers tenant child tables', () => {
     const enable = readFileSync(`${rlsRoot}enable.sql`, 'utf8')
     const proof = readFileSync(`${rlsRoot}tenant-context-proof.sql`, 'utf8')
-    const sql = enable.replace('\\ir tenant-context-proof.sql', proof)
+    const sql = enable.replace('\\ir tenant-context-proof.sql', () => proof)
     expect(enable).toContain('\\ir tenant-context-proof.sql')
+    expect(sql).toContain('DO $$')
+    expect(sql).toContain('END $$;')
     expect(sql).toContain("current_setting('app.applymate_enable_rls', true) IS DISTINCT FROM 'on'")
     expect(sql).toContain("set_config('app.applymate_enable_rls_xid', txid_current()::text, true)")
     expect(sql).toContain("rolname = session_user AND rolsuper")

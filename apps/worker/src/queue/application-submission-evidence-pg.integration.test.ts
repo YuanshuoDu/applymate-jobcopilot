@@ -259,7 +259,7 @@ async function candidateTransaction<T>(userId: string, work: (client: PoolClient
     await client.query("SET LOCAL app.applymate_enable_rls = 'on'")
     const proof = await readFile(new URL("../../../web/prisma/rls/tenant-context-proof.sql", import.meta.url), "utf8")
     const enable = (await readFile(new URL("../../../web/prisma/rls/enable.sql", import.meta.url), "utf8"))
-      .replace("\\ir tenant-context-proof.sql", proof)
+      .replace("\\ir tenant-context-proof.sql", () => proof)
     const grants = await readFile(new URL("../../../web/prisma/rls/role-grants.sql", import.meta.url), "utf8")
     await client.query(enable)
     await client.query(grants)

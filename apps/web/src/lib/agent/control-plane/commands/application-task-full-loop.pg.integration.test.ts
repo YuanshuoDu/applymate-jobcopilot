@@ -1088,7 +1088,7 @@ function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "revi
   | "reviewed-completed-fill-worker", order?: CompletedFillOrder): Child {
   if ((mode === "reviewed-completed-fill-worker") !== (order !== undefined)) throw new Error("completed_fill_fixture_mode_unavailable")
   if (order) assertCompletedFillIntegrationGuard()
-  const fixtureEnvironment = {
+  const fixtureEnvironment: Record<string, string | undefined> = {
     ...process.env,
     DATABASE_URL: order ? process.env.COMPLETED_FILL_ORDINARY_WORKER_DATABASE_URL! : databaseUrl!,
     AGENT_RUNTIME_PG_TEST_URL: databaseUrl!,
@@ -2584,18 +2584,40 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
   afterAll(async () => {
     let cleanupError: unknown
     if (tenantProofCapabilitiesGranted) {
+      const revokes = [
+        `REVOKE USAGE ON SCHEMA app_private FROM applymate_candidate`,
+        `REVOKE EXECUTE ON FUNCTION app_private.app_read_runtime_feature_flag_decision(text, text, text) FROM applymate_candidate`,
+        `REVOKE EXECUTE ON FUNCTION app_private.app_read_owned_application_artifact_status(text, text, text, text, text, jsonb) FROM applymate_candidate`,
+        `REVOKE EXECUTE ON FUNCTION app_private.app_read_owned_cover_letter_head(text, text, text, integer, text) FROM applymate_candidate`,
+      ]
+      for (const statement of revokes) {
+        try { await testDb.$executeRawUnsafe(statement) }
+        catch { cleanupError ??= new Error("full_loop_tenant_proof_capability_cleanup_unconfirmed") }
+      }
       try {
-        await testDb.$executeRawUnsafe(`REVOKE USAGE ON SCHEMA app_private FROM applymate_candidate`)
-        await testDb.$executeRawUnsafe(`REVOKE EXECUTE ON FUNCTION app_private.app_read_runtime_feature_flag_decision(text, text, text) FROM applymate_candidate`)
-        await testDb.$executeRawUnsafe(`REVOKE EXECUTE ON FUNCTION app_private.app_has_owned_application_artifact(text, text, text) FROM applymate_candidate`)
-        await testDb.$executeRawUnsafe(`REVOKE EXECUTE ON FUNCTION app_private.app_read_owned_cover_letter_head(text, text, text, integer, text) FROM applymate_candidate`)
-      } catch { cleanupError = new Error("full_loop_tenant_proof_capability_cleanup_unconfirmed") }
+        const access = await testDb.$queryRaw<Array<{
+          candidate_schema_denied: boolean; candidate_functions_denied: boolean
+          web_schema_denied: boolean; web_functions_denied: boolean
+        }>>`
+          SELECT NOT has_schema_privilege('applymate_candidate', 'app_private', 'USAGE') AS candidate_schema_denied,
+            bool_and(NOT has_function_privilege('applymate_candidate', p.oid, 'EXECUTE')) AS candidate_functions_denied,
+            NOT has_schema_privilege('applymate_full_loop_web', 'app_private', 'USAGE') AS web_schema_denied,
+            bool_and(NOT has_function_privilege('applymate_full_loop_web', p.oid, 'EXECUTE')) AS web_functions_denied
+          FROM pg_proc AS p
+          WHERE p.pronamespace = 'app_private'::regnamespace
+            AND p.proname IN ('verified_tenant_context_user_id', 'app_read_runtime_feature_flag_decision',
+              'app_read_owned_application_artifact_status', 'app_read_owned_cover_letter_head')
+        `
+        if (access.length !== 1 || Object.values(access[0] ?? {}).some(value => value !== true)) {
+          cleanupError ??= new Error("full_loop_tenant_proof_capability_cleanup_unconfirmed")
+        }
+      } catch { cleanupError ??= new Error("full_loop_tenant_proof_capability_acl_readback_unconfirmed") }
     }
     if (tenantProofKeyInstalled) {
       try { await testDb.$executeRaw`DELETE FROM app_private.tenant_context_signing_keys WHERE key_id = ${tenantProofKeyId}` }
       catch { cleanupError ??= new Error("full_loop_tenant_proof_key_cleanup_unconfirmed") }
     }
-    try { await stopFixture(worker) } catch (error) { cleanupError = error }
+    try { await stopFixture(worker) } catch (error) { cleanupError ??= error }
     try { await stopFixture(site) } catch (error) { cleanupError ??= error }
     try { await stopReviewedBridge() } catch (error) { cleanupError ??= error }
     try { await completedFillObserver?.$disconnect() } catch (error) { cleanupError ??= error }
@@ -2673,7 +2695,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       id: ids.execution, userId: ids.user, sessionId: ids.session, status: "running", checkpoint: "gate", attemptCount: 1,
     } })
 
-    const ownerToken = await signedBearer(ids.user)
+    const sseOwnerToken = await signedBearer(ids.user)
     const { db: restrictedWebDb } = await import("@/lib/db")
     const roleEvidence = await runWithTenantContext(ids.user, () => restrictedWebDb.$transaction(tx => tx.$queryRaw<Array<{
       web_login: boolean; candidate_role: boolean
@@ -2696,11 +2718,12 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       function_count: number; all_security_definer: boolean; dedicated_owner: boolean; owner_restricted: boolean
       owner_not_target_table_owner: boolean; owner_can_read_required_flag_columns: boolean
       owner_cannot_read_flag_audit_columns: boolean; owner_can_read_artifact_scope_columns: boolean
-      owner_cannot_read_artifact_provenance: boolean; owner_has_no_table_level_select: boolean
+      owner_cannot_read_unneeded_artifact_columns: boolean; owner_has_no_table_level_select: boolean
       candidate_cannot_execute: boolean; candidate_cannot_use_schema: boolean; candidate_cannot_read_key: boolean
       candidate_not_owner_member: boolean; web_not_owner_member: boolean
       owner_has_no_members: boolean; owner_has_no_memberships: boolean
       web_cannot_use_schema: boolean; web_cannot_read_key: boolean; web_cannot_execute_private_functions: boolean
+      old_artifact_capability_absent: boolean
       owner_cannot_read_user_email: boolean; owner_can_read_auth_version: boolean
     }>>`
       SELECT count(*)::int AS function_count,
@@ -2720,11 +2743,12 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         WHERE has_column_privilege('applymate_tenant_proof_owner', 'public."PlatformFeatureFlag"', flag_column.column_name, 'SELECT'))
         AS owner_cannot_read_flag_audit_columns,
       (SELECT bool_and(has_column_privilege('applymate_tenant_proof_owner', 'public.agent_artifact', column_name, 'SELECT'))
-        FROM unnest(ARRAY['id','content','userId','jobId','artifactType','lifecycle','version','hash']) AS artifact_column(column_name))
+        FROM unnest(ARRAY['id','content','userId','jobId','artifactType','lifecycle','version','hash','baseId','baseHash',
+          'previousHash','constraintHash','provenanceRefs','evidenceRefs']) AS artifact_column(column_name))
         AS owner_can_read_artifact_scope_columns,
-      NOT EXISTS (SELECT 1 FROM unnest(ARRAY['constraintHash','provenanceRefs','evidenceRefs','previousHash','createdAt','updatedAt']) AS artifact_column(column_name)
+      NOT EXISTS (SELECT 1 FROM unnest(ARRAY['createdAt','updatedAt']) AS artifact_column(column_name)
         WHERE has_column_privilege('applymate_tenant_proof_owner', 'public.agent_artifact', artifact_column.column_name, 'SELECT'))
-        AS owner_cannot_read_artifact_provenance,
+        AS owner_cannot_read_unneeded_artifact_columns,
       NOT has_table_privilege('applymate_tenant_proof_owner', 'public."User"', 'SELECT')
         AND NOT has_table_privilege('applymate_tenant_proof_owner', 'public."PlatformFeatureFlag"', 'SELECT')
         AND NOT has_table_privilege('applymate_tenant_proof_owner', 'public.agent_artifact', 'SELECT')
@@ -2739,63 +2763,94 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         NOT has_schema_privilege('applymate_full_loop_web', 'app_private', 'USAGE') AS web_cannot_use_schema,
         NOT has_table_privilege('applymate_full_loop_web', 'app_private.tenant_context_signing_keys', 'SELECT') AS web_cannot_read_key,
         bool_and(NOT has_function_privilege('applymate_full_loop_web', p.oid, 'EXECUTE')) AS web_cannot_execute_private_functions,
+        to_regprocedure('app_private.app_has_owned_application_artifact(text,text,text)') IS NULL AS old_artifact_capability_absent,
         NOT has_column_privilege('applymate_tenant_proof_owner', 'public."User"', 'email', 'SELECT') AS owner_cannot_read_user_email,
         has_column_privilege('applymate_tenant_proof_owner', 'public."User"', 'authVersion', 'SELECT') AS owner_can_read_auth_version
       FROM pg_proc AS p JOIN pg_roles AS owner ON owner.oid = p.proowner
       WHERE p.pronamespace = 'app_private'::regnamespace
         AND p.proname IN ('verified_tenant_context_user_id', 'app_read_runtime_feature_flag_decision',
-          'app_has_owned_application_artifact', 'app_read_owned_cover_letter_head')
+          'app_read_owned_application_artifact_status', 'app_read_owned_cover_letter_head')
     `
     expect(proofOwnerAudit).toEqual([{
       function_count: 4, all_security_definer: true, dedicated_owner: true, owner_restricted: true,
       owner_not_target_table_owner: true, owner_can_read_required_flag_columns: true,
       owner_cannot_read_flag_audit_columns: true, owner_can_read_artifact_scope_columns: true,
-      owner_cannot_read_artifact_provenance: true, owner_has_no_table_level_select: true,
+      owner_cannot_read_unneeded_artifact_columns: true, owner_has_no_table_level_select: true,
       candidate_cannot_execute: true, candidate_cannot_use_schema: true, candidate_cannot_read_key: true,
       candidate_not_owner_member: true, web_not_owner_member: true,
       owner_has_no_members: true, owner_has_no_memberships: true,
       web_cannot_use_schema: true, web_cannot_read_key: true, web_cannot_execute_private_functions: true,
+      old_artifact_capability_absent: true,
       owner_cannot_read_user_email: true, owner_can_read_auth_version: true,
     }])
 
-    const deniedPrivateCapability = await runWithTenantContext(ids.user, () => restrictedWebDb.$transaction(async tx => {
+    const artifactProbe = {
+      taskId: `proof-missing-task-${runId}`,
+      jobId: `proof-missing-job-${runId}`,
+      expectedHash: `sha256:${"0".repeat(64)}`,
+      constraintHash: `sha256:${"1".repeat(64)}`,
+    }
+    const artifactManifest = JSON.stringify({ applicationTaskId: artifactProbe.taskId, jobId: artifactProbe.jobId })
+    const readArtifactStatus = async (tx: Prisma.TransactionClient, userId: string) => {
+      const rows = await tx.$queryRaw<Array<{ status: string }>>`
+        SELECT app_private.app_read_owned_application_artifact_status(
+          ${userId}, ${artifactProbe.taskId}, ${artifactProbe.jobId}, ${artifactProbe.expectedHash},
+          ${artifactProbe.constraintHash}, ${artifactManifest}::jsonb) AS status
+      `
+      return rows.length === 1 ? rows[0]?.status ?? null : null
+    }
+    const rejectedSql = async (tx: Prisma.TransactionClient, query: () => Promise<unknown>) => {
+      await tx.$executeRawUnsafe('SAVEPOINT tenant_context_capability_probe')
       try {
-        await tx.$queryRaw`SELECT app_private.app_has_owned_application_artifact(${ids.user}, 'missing-task', 'missing-job')`
+        await query()
+        await tx.$executeRawUnsafe('RELEASE SAVEPOINT tenant_context_capability_probe')
+        return false
+      } catch {
+        await tx.$executeRawUnsafe('ROLLBACK TO SAVEPOINT tenant_context_capability_probe')
+        await tx.$executeRawUnsafe('RELEASE SAVEPOINT tenant_context_capability_probe')
+        return true
+      }
+    }
+    const deniedPrivateCapability = await restrictedWebDb.$transaction(async tx => {
+      try {
+        await readArtifactStatus(tx, ids.user)
         return false
       } catch (error) { return isPgPermissionDenied(error) }
-    }))
+    })
     expect(deniedPrivateCapability).toBe(true)
     tenantProofCapabilitiesGranted = true
     await testDb.$executeRawUnsafe(`GRANT USAGE ON SCHEMA app_private TO applymate_candidate`)
     await testDb.$executeRawUnsafe(`GRANT EXECUTE ON FUNCTION app_private.app_read_runtime_feature_flag_decision(text, text, text) TO applymate_candidate`)
-    await testDb.$executeRawUnsafe(`GRANT EXECUTE ON FUNCTION app_private.app_has_owned_application_artifact(text, text, text) TO applymate_candidate`)
+    await testDb.$executeRawUnsafe(`GRANT EXECUTE ON FUNCTION app_private.app_read_owned_application_artifact_status(text, text, text, text, text, jsonb) TO applymate_candidate`)
     await testDb.$executeRawUnsafe(`GRANT EXECUTE ON FUNCTION app_private.app_read_owned_cover_letter_head(text, text, text, integer, text) TO applymate_candidate`)
 
-    const featureEnvironment = platformEnvironment(process.env)
-    const rejectedDecision = async (tx: Prisma.TransactionClient) => {
-      await tx.$executeRawUnsafe('SAVEPOINT tenant_context_proof_probe')
-      try {
-        await tx.$queryRaw`SELECT enabled FROM app_private.app_read_runtime_feature_flag_decision(
-          'AGENT_EVENT_SSE_V2', ${featureEnvironment}, 'pro')`
-        await tx.$executeRawUnsafe('RELEASE SAVEPOINT tenant_context_proof_probe')
-        return false
-      } catch {
-        await tx.$executeRawUnsafe('ROLLBACK TO SAVEPOINT tenant_context_proof_probe')
-        await tx.$executeRawUnsafe('RELEASE SAVEPOINT tenant_context_proof_probe')
-        return true
+    const rejectedDecision = async (tx: Prisma.TransactionClient) => rejectedSql(tx, async () => {
+      await tx.$queryRaw`SELECT enabled FROM app_private.app_read_runtime_feature_flag_decision(
+        'AGENT_EVENT_SSE_V2', ${featureEnvironment}, 'pro')`
+    })
+    const rejectedArtifactStatus = async (tx: Prisma.TransactionClient, userId: string) => rejectedSql(tx, async () => {
+      await readArtifactStatus(tx, userId)
+    })
+    const rejectedTenantProof = async (tx: Prisma.TransactionClient, userId = ids.user) => ({
+      featureFlag: await rejectedDecision(tx),
+      artifactStatus: await rejectedArtifactStatus(tx, userId),
+    })
+
+    const directGucOnlyRejected = await restrictedWebDb.$transaction(async tx => {
+      await tx.$executeRawUnsafe('SET LOCAL ROLE "applymate_candidate"')
+      const directIdentity = await tx.$queryRaw<Array<{ web_login: boolean; candidate_role: boolean }>>`
+        SELECT session_user = 'applymate_full_loop_web' AS web_login,
+          current_user = 'applymate_candidate' AS candidate_role
+      `
+      if (directIdentity.length !== 1 || directIdentity[0]?.web_login !== true || directIdentity[0]?.candidate_role !== true) {
+        throw new Error('tenant_context_direct_login_identity_mismatch')
       }
-    }
-
-    const directGucOnlyRejected = await runWithTenantContext(ids.foreignUser, () => restrictedWebDb.$transaction(async tx => {
       await tx.$executeRaw`SELECT set_config('app.user_id', ${ids.foreignUser}, true)`
-      return rejectedDecision(tx)
-    }))
-    expect(directGucOnlyRejected).toBe(true)
-
-    const mismatchedOwner = await runWithTenantContext(ids.user, () => restrictedWebDb.$transaction(tx => tx.$queryRaw<Array<{
-      artifact_exists: boolean
-    }>>`SELECT app_private.app_has_owned_application_artifact(${ids.foreignUser}, 'foreign-task', 'foreign-job') AS artifact_exists`))
-    expect(mismatchedOwner).toEqual([{ artifact_exists: false }])
+      await tx.$executeRaw`SELECT set_config('app.tenant_context_proof', '', true)`
+      await tx.$executeRaw`SELECT set_config('app.tenant_context_signature', '', true)`
+      return rejectedTenantProof(tx, ids.foreignUser)
+    })
+    expect(directGucOnlyRejected).toEqual({ featureFlag: true, artifactStatus: true })
 
     const { requireAuthWithTenantContext } = await import('@/lib/api-helpers')
     const { createTenantContextProof } = await import('@/lib/db/tenant-context-proof')
@@ -2819,12 +2874,11 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           SELECT current_setting('app.tenant_context_proof', true) AS payload,
             current_setting('app.tenant_context_signature', true) AS signature
         `
+        const artifactStatus = await readArtifactStatus(tx, ids.user)
+        const mismatchedOwnerRejected = await rejectedArtifactStatus(tx, ids.foreignUser)
         const changedGuc = await tx.$executeRaw`SELECT set_config('app.user_id', ${ids.foreignUser}, true)`
-        const crossOwner = await tx.$queryRaw<Array<{ artifact_exists: boolean }>>`
-          SELECT app_private.app_has_owned_application_artifact(${ids.foreignUser}, 'missing-task', 'missing-job') AS artifact_exists
-        `
-        const changedGucRejected = await rejectedDecision(tx)
-        return { decisions, proofRows, changedGuc, crossOwner, changedGucRejected }
+        const changedGucRejected = await rejectedTenantProof(tx, ids.foreignUser)
+        return { decisions, proofRows, artifactStatus, mismatchedOwnerRejected, changedGuc, changedGucRejected }
       })
       capturedTenantProof = projection.proofRows.length === 1 && projection.proofRows[0]
         ? { payload: projection.proofRows[0].payload, signature: projection.proofRows[0].signature }
@@ -2833,18 +2887,20 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         targeted: projection.decisions[0]?.targets_current_user === true,
         rollbackAtType: projection.decisions[0]?.rollback_at_type ?? null,
         rollbackTypeMatchesSource: projection.decisions[0]?.rollback_type_matches_source === true,
-        changedGuc: Boolean(projection.changedGuc), crossOwner: projection.crossOwner[0]?.artifact_exists === true,
+        artifactStatus: projection.artifactStatus, mismatchedOwnerRejected: projection.mismatchedOwnerRejected,
+        changedGuc: Boolean(projection.changedGuc),
         changedGucRejected: projection.changedGucRejected })
     })
     expect(authenticatedProjection.status).toBe(200)
     expect(await authenticatedProjection.json()).toEqual({
       enabled: true, targeted: true, rollbackAtType: 'timestamp without time zone',
       rollbackTypeMatchesSource: true,
-      changedGuc: true, crossOwner: false, changedGucRejected: true,
+      artifactStatus: 'missing', mismatchedOwnerRejected: true,
+      changedGuc: true, changedGucRejected: { featureFlag: true, artifactStatus: true },
     })
     expect(capturedTenantProof).not.toBeNull()
     const { GET: readAgentEvents } = await import("@/app/api/agent/sessions/[id]/events/route")
-    const eventResponse = await readAgentEvents(apiRequest(`/api/agent/sessions/${ids.session}/events`, ownerToken, "GET"), {
+    const eventResponse = await readAgentEvents(apiRequest(`/api/agent/sessions/${ids.session}/events`, sseOwnerToken, "GET"), {
       params: Promise.resolve({ id: ids.session }),
     })
     expect(eventResponse.status).toBe(200)
@@ -2855,9 +2911,9 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       await tx.$executeRaw`SELECT set_config('app.user_id', ${ids.user}, true)`
       await tx.$executeRaw`SELECT set_config('app.tenant_context_proof', ${capturedTenantProof!.payload}, true)`
       await tx.$executeRaw`SELECT set_config('app.tenant_context_signature', ${capturedTenantProof!.signature}, true)`
-      return rejectedDecision(tx)
+      return rejectedTenantProof(tx)
     }))
-    expect(replayRejected).toBe(true)
+    expect(replayRejected).toEqual({ featureFlag: true, artifactStatus: true })
 
     const { authVersion } = await testDb.user.findUniqueOrThrow({ where: { id: ids.user }, select: { authVersion: true } })
     const forgedRejected = await runWithTenantContext(ids.foreignUser, () => restrictedWebDb.$transaction(async tx => {
@@ -2868,14 +2924,19 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           current_setting('role', true) AS active_role`
       const identity = identities[0]
       if (!identity) throw new Error('tenant_context_forgery_identity_missing')
-      const signedShape = await createTenantContextProof(ids.foreignUser, authVersion, identity)
+      const signedShape = await createTenantContextProof(ids.user, authVersion, {
+        backendPid: identity.backend_pid, transactionId: identity.transaction_id, databaseName: identity.database_name,
+        sessionUser: identity.session_user, activeRole: identity.active_role,
+      })
       if (!signedShape) throw new Error('tenant_context_forgery_shape_unavailable')
+      const forgedPayload = signedShape.payload.replace(`|${ids.user}|`, `|${ids.foreignUser}|`)
+      if (forgedPayload === signedShape.payload) throw new Error('tenant_context_forgery_payload_unavailable')
       await tx.$executeRaw`SELECT set_config('app.user_id', ${ids.foreignUser}, true)`
-      await tx.$executeRaw`SELECT set_config('app.tenant_context_proof', ${signedShape.payload}, true)`
-      await tx.$executeRaw`SELECT set_config('app.tenant_context_signature', ${'0'.repeat(64)}, true)`
-      return rejectedDecision(tx)
+      await tx.$executeRaw`SELECT set_config('app.tenant_context_proof', ${forgedPayload}, true)`
+      await tx.$executeRaw`SELECT set_config('app.tenant_context_signature', ${signedShape.signature}, true)`
+      return rejectedTenantProof(tx, ids.foreignUser)
     }))
-    expect(forgedRejected).toBe(true)
+    expect(forgedRejected).toEqual({ featureFlag: true, artifactStatus: true })
 
     const missingSignatureRejected = await runWithTenantContext(ids.user, () => restrictedWebDb.$transaction(async tx => {
       const identities = await tx.$queryRaw<Array<{
@@ -2885,14 +2946,17 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           current_setting('role', true) AS active_role`
       const identity = identities[0]
       if (!identity) throw new Error('tenant_context_missing_signature_identity_missing')
-      const signedShape = await createTenantContextProof(ids.user, authVersion, identity)
+      const signedShape = await createTenantContextProof(ids.user, authVersion, {
+        backendPid: identity.backend_pid, transactionId: identity.transaction_id, databaseName: identity.database_name,
+        sessionUser: identity.session_user, activeRole: identity.active_role,
+      })
       if (!signedShape) throw new Error('tenant_context_missing_signature_shape_unavailable')
       await tx.$executeRaw`SELECT set_config('app.user_id', ${ids.user}, true)`
       await tx.$executeRaw`SELECT set_config('app.tenant_context_proof', ${signedShape.payload}, true)`
       await tx.$executeRaw`SELECT set_config('app.tenant_context_signature', '', true)`
-      return rejectedDecision(tx)
+      return rejectedTenantProof(tx)
     }))
-    expect(missingSignatureRejected).toBe(true)
+    expect(missingSignatureRejected).toEqual({ featureFlag: true, artifactStatus: true })
 
     const expiredRejected = await runWithTenantContext(ids.user, () => restrictedWebDb.$transaction(async tx => {
       const identities = await tx.$queryRaw<Array<{
@@ -2902,14 +2966,17 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           current_setting('role', true) AS active_role`
       const identity = identities[0]
       if (!identity) throw new Error('tenant_context_expiry_identity_missing')
-      const expired = await createTenantContextProof(ids.user, authVersion, identity, Date.now() - 40_000)
+      const expired = await createTenantContextProof(ids.user, authVersion, {
+        backendPid: identity.backend_pid, transactionId: identity.transaction_id, databaseName: identity.database_name,
+        sessionUser: identity.session_user, activeRole: identity.active_role,
+      }, Date.now() - 40_000)
       if (!expired) throw new Error('tenant_context_expiry_proof_unavailable')
       await tx.$executeRaw`SELECT set_config('app.user_id', ${ids.user}, true)`
       await tx.$executeRaw`SELECT set_config('app.tenant_context_proof', ${expired.payload}, true)`
       await tx.$executeRaw`SELECT set_config('app.tenant_context_signature', ${expired.signature}, true)`
-      return rejectedDecision(tx)
+      return rejectedTenantProof(tx)
     }))
-    expect(expiredRejected).toBe(true)
+    expect(expiredRejected).toEqual({ featureFlag: true, artifactStatus: true })
 
     const gateContext: PipelineCtx = {
       userId: ids.user, sessionId: ids.session, turnId: ids.gateTurn, executionAttempt: { id: ids.execution, attemptCount: 1 },

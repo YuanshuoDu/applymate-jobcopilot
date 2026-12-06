@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const mocks = vi.hoisted(() => ({
-  findUser: vi.fn(), findFlag: vi.fn(), rls: vi.fn(() => false), tenantUser: vi.fn(() => null), authenticated: vi.fn(() => false),
+  findUser: vi.fn(), findFlag: vi.fn(), rls: vi.fn(() => false), tenantUser: vi.fn((): string | null => null), authenticated: vi.fn(() => false),
   transaction: vi.fn(), findTenantUser: vi.fn(), queryRaw: vi.fn(),
 }))
 

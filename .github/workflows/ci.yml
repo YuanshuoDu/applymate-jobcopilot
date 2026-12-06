@@ -194,6 +194,7 @@ jobs:
           const { Client } = require("pg")
           const root = process.env.GITHUB_WORKSPACE
           const sql = name => readFileSync(resolve(root, "apps/web/prisma/rls", name), "utf8")
+          const enableSql = sql("enable.sql").replace("\\ir tenant-context-proof.sql", () => sql("tenant-context-proof.sql"))
           const roles = [
             ["applymate_full_loop_web", "COMPLETED_FILL_WEB_DATABASE_URL"],
             ["applymate_full_loop_worker", "COMPLETED_FILL_ORDINARY_WORKER_DATABASE_URL"],
@@ -207,7 +208,7 @@ jobs:
               stage = "rls"
               await client.query("BEGIN")
               await client.query("SELECT set_config('app.applymate_enable_rls', 'on', false)")
-              await client.query(sql("enable.sql"))
+              await client.query(enableSql)
               await client.query(sql("role-grants.sql"))
               await client.query("COMMIT")
               stage = "logins"

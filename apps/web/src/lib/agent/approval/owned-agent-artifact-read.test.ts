@@ -1,17 +1,33 @@
+import { buildApplicationSubmissionManifest } from "@jobcopilot/shared"
 import { beforeEach, describe, expect, it, vi } from "vitest"
+
+import { hashArtifactContent } from "../artifacts/hash"
 
 const mocks = vi.hoisted(() => ({ rls: vi.fn(() => false), tenantUser: vi.fn(() => "owner-1"), authenticated: vi.fn(() => false) }))
 vi.mock("@/lib/db/tenant-store", () => ({ tenantRlsEnabled: mocks.rls, currentTenantUserId: mocks.tenantUser, isTenantContextAuthenticated: mocks.authenticated }))
 
-import { hasOwnedApplicationArtifact, readOwnedCoverLetterHead } from "./owned-agent-artifact-read"
+import { readOwnedApplicationArtifactStatus, readOwnedCoverLetterHead } from "./owned-agent-artifact-read"
 
 const input = { userId: "owner-1", applicationTaskId: "application-1", jobId: "job-1" }
+const material = { applicationTaskId: input.applicationTaskId, jobId: input.jobId, resumeId: "resume-1", coverLetterId: null }
+const manifest = buildApplicationSubmissionManifest(material, "a".repeat(64))!
+const expectedHash = hashArtifactContent(manifest)
+const constraintHash = hashArtifactContent({ applicationTaskId: input.applicationTaskId, jobId: input.jobId })
+const artifactId = "application:" + input.applicationTaskId
+const applicationInput = { ...input, expectedHash, constraintHash, manifest }
+const artifact = {
+  id: artifactId, userId: input.userId, jobId: input.jobId, artifactType: "application", lifecycle: "base",
+  baseId: artifactId, baseHash: expectedHash, hash: expectedHash, version: 1, previousHash: null,
+  constraintHash, provenanceRefs: ["application-task:" + input.applicationTaskId],
+  evidenceRefs: ["application-task:" + input.applicationTaskId], content: manifest,
+}
 const cover = { userId: "owner-1", artifactId: "draft-1", jobId: "job-1", version: 2, contentHash: "sha256:" + "a".repeat(64) }
 
 function tx(rows: unknown[] = []) {
   return {
     agentArtifact: { findFirst: vi.fn(async () => rows[0] ?? null) },
-    $queryRaw: vi.fn(async () => rows),
+    $queryRaw: vi.fn(async (_query: unknown, ..._values: unknown[]) => rows),
+    $queryRawUnsafe: vi.fn(async (_query: string, ..._values: unknown[]) => rows),
   }
 }
 
@@ -22,30 +38,54 @@ describe("owned AgentArtifact reader", () => {
     mocks.authenticated.mockReset().mockReturnValue(false)
   })
 
-  it("keeps the existing owner and job predicates outside RLS mode", async () => {
-    const client = tx([{ id: "application:application-1" }])
-    await expect(hasOwnedApplicationArtifact(client as never, input)).resolves.toBe(true)
+  it("returns valid only for the exact owner/job immutable manifest", async () => {
+    const client = tx([artifact])
+    await expect(readOwnedApplicationArtifactStatus(client as never, applicationInput)).resolves.toBe("valid")
     expect(client.agentArtifact.findFirst).toHaveBeenCalledWith({
-      where: { id: "application:application-1", userId: input.userId, jobId: input.jobId }, select: { id: true },
+      where: { id: artifactId, userId: input.userId, jobId: input.jobId },
+      select: {
+        id: true, userId: true, jobId: true, artifactType: true, lifecycle: true, baseId: true,
+        baseHash: true, hash: true, version: true, previousHash: true, constraintHash: true,
+        provenanceRefs: true, evidenceRefs: true, content: true,
+      },
     })
   })
 
-  it("uses only the exact capability in RLS mode and rejects an altered owner parameter", async () => {
+  it("distinguishes a truly absent legacy row from a present malformed owned row", async () => {
+    await expect(readOwnedApplicationArtifactStatus(tx() as never, applicationInput)).resolves.toBe("missing")
+    await expect(readOwnedApplicationArtifactStatus(tx([{ ...artifact, evidenceRefs: [] }]) as never, applicationInput)).resolves.toBe("invalid")
+    await expect(readOwnedApplicationArtifactStatus(tx([{ ...artifact, content: { ...manifest, jobId: "other-job" } }]) as never, applicationInput)).resolves.toBe("invalid")
+  })
+
+  it("uses only the authenticated status capability and rejects an altered owner parameter", async () => {
     mocks.rls.mockReturnValue(true)
     mocks.authenticated.mockReturnValue(true)
-    const client = tx([{ artifact_exists: true }])
-    await expect(hasOwnedApplicationArtifact(client as never, { ...input, userId: "other-owner" })).resolves.toBe(false)
-    expect(client.$queryRaw).not.toHaveBeenCalled()
+    const client = tx([{ status: "valid" }])
+    await expect(readOwnedApplicationArtifactStatus(client as never, { ...applicationInput, userId: "other-owner" })).resolves.toBe("unavailable")
+    expect(client.$queryRawUnsafe).not.toHaveBeenCalled()
     expect(client.agentArtifact.findFirst).not.toHaveBeenCalled()
   })
 
-  it("uses the exact owner capability when authenticated tenant context matches", async () => {
+  it("accepts only a single closed status returned by the restricted capability", async () => {
     mocks.rls.mockReturnValue(true)
     mocks.authenticated.mockReturnValue(true)
-    const client = tx([{ artifact_exists: true }])
-    await expect(hasOwnedApplicationArtifact(client as never, input)).resolves.toBe(true)
-    expect(client.$queryRaw).toHaveBeenCalledTimes(1)
+    const client = tx([{ status: "invalid" }])
+    await expect(readOwnedApplicationArtifactStatus(client as never, applicationInput)).resolves.toBe("invalid")
+    expect(client.$queryRawUnsafe).toHaveBeenCalledTimes(1)
+    expect(client.$queryRawUnsafe.mock.calls[0]?.[0]).toContain("app_read_owned_application_artifact_status")
     expect(client.agentArtifact.findFirst).not.toHaveBeenCalled()
+    await expect(readOwnedApplicationArtifactStatus(tx([{ status: "foreign" }]) as never, applicationInput)).resolves.toBe("unavailable")
+    await expect(readOwnedApplicationArtifactStatus(tx([{}, {}]) as never, applicationInput)).resolves.toBe("unavailable")
+  })
+
+  it("returns unavailable when the restricted read or verified identity is unavailable", async () => {
+    mocks.rls.mockReturnValue(true)
+    mocks.authenticated.mockReturnValue(true)
+    const denied = tx()
+    denied.$queryRawUnsafe.mockRejectedValue(new Error("permission denied for function"))
+    await expect(readOwnedApplicationArtifactStatus(denied as never, applicationInput)).resolves.toBe("unavailable")
+    mocks.tenantUser.mockReturnValue("other-owner")
+    await expect(readOwnedApplicationArtifactStatus(tx([{ status: "missing" }]) as never, applicationInput)).resolves.toBe("unavailable")
   })
 
   it("returns only one exact cover-letter head and keeps malformed requests closed", async () => {
@@ -55,36 +95,20 @@ describe("owned AgentArtifact reader", () => {
     const client = tx([head])
     await expect(readOwnedCoverLetterHead(client as never, cover)).resolves.toEqual(head)
     await expect(readOwnedCoverLetterHead(client as never, { ...cover, version: 0 })).resolves.toBeNull()
-    expect(client.$queryRaw).toHaveBeenCalledTimes(1)
+    expect(client.$queryRawUnsafe).toHaveBeenCalledTimes(1)
     expect(client.agentArtifact.findFirst).not.toHaveBeenCalled()
   })
 
-  it("does not issue the capability query when the authenticated tenant differs", async () => {
-    mocks.rls.mockReturnValue(true)
-    mocks.authenticated.mockReturnValue(true)
-    mocks.tenantUser.mockReturnValue("other-owner")
-    const client = tx([{ id: cover.artifactId, content: {} }])
-    await expect(readOwnedCoverLetterHead(client as never, cover)).resolves.toBeNull()
-    expect(client.$queryRaw).not.toHaveBeenCalled()
-    expect(client.agentArtifact.findFirst).not.toHaveBeenCalled()
-  })
-
-  it("does not issue a private capability without a verified HTTP tenant context", async () => {
+  it("does not issue a private capability without a verified HTTP tenant context or candidate grant", async () => {
     mocks.rls.mockReturnValue(true)
     mocks.authenticated.mockReturnValue(false)
-    const client = tx([{ artifact_exists: true }])
-    await expect(hasOwnedApplicationArtifact(client as never, input)).resolves.toBe(false)
+    const client = tx([{ status: "valid" }])
+    await expect(readOwnedApplicationArtifactStatus(client as never, applicationInput)).resolves.toBe("unavailable")
     await expect(readOwnedCoverLetterHead(client as never, cover)).resolves.toBeNull()
-    expect(client.$queryRaw).not.toHaveBeenCalled()
+    expect(client.$queryRawUnsafe).not.toHaveBeenCalled()
     expect(client.agentArtifact.findFirst).not.toHaveBeenCalled()
-  })
-
-  it("fails closed when the candidate role has no capability execution grant", async () => {
-    mocks.rls.mockReturnValue(true)
-    const client = tx()
-    client.$queryRaw.mockRejectedValue(new Error("permission denied for function"))
-    await expect(hasOwnedApplicationArtifact(client as never, input)).resolves.toBe(false)
-    await expect(readOwnedCoverLetterHead(client as never, cover)).resolves.toBeNull()
-    expect(client.agentArtifact.findFirst).not.toHaveBeenCalled()
+    mocks.authenticated.mockReturnValue(true)
+    client.$queryRawUnsafe.mockRejectedValue(new Error("permission denied for function"))
+    await expect(readOwnedApplicationArtifactStatus(client as never, applicationInput)).resolves.toBe("unavailable")
   })
 })

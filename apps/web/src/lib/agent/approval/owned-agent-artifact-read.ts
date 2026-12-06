@@ -1,27 +1,52 @@
 import type { Prisma } from "@prisma/client"
+import { canonicalJson, isApplicationSubmissionManifest } from "@jobcopilot/shared"
 
 import { currentTenantUserId, isTenantContextAuthenticated, tenantRlsEnabled } from "@/lib/db/tenant-store"
+import { hashArtifactContent } from "../artifacts/hash"
 
 type Tx = Prisma.TransactionClient
-type ApplicationArtifactInput = Readonly<{ userId: string; applicationTaskId: string; jobId: string }>
+type ApplicationArtifactInput = Readonly<{
+  userId: string
+  applicationTaskId: string
+  jobId: string
+  expectedHash: string
+  constraintHash: string
+  manifest: Prisma.JsonValue
+}>
+type ApplicationArtifactRow = Readonly<{
+  id: string; userId: string; jobId: string; artifactType: string; lifecycle: string; baseId: string | null
+  baseHash: string | null; hash: string; version: number; previousHash: string | null; constraintHash: string
+  provenanceRefs: string[]; evidenceRefs: string[]; content: Prisma.JsonValue
+}>
+export type OwnedApplicationArtifactStatus = "missing" | "valid" | "invalid" | "unavailable"
 type CoverLetterHeadInput = Readonly<{ userId: string; artifactId: string; jobId: string; version: number; contentHash: string }>
 type CoverLetterHead = Readonly<{ id: string; content: Prisma.JsonValue }>
 
-export async function hasOwnedApplicationArtifact(tx: Tx, input: ApplicationArtifactInput): Promise<boolean> {
-  if (!validApplicationArtifactInput(input)) return false
+export async function readOwnedApplicationArtifactStatus(tx: Tx, input: ApplicationArtifactInput): Promise<OwnedApplicationArtifactStatus> {
+  if (!validApplicationArtifactInput(input)) return "unavailable"
   const id = "application:" + input.applicationTaskId
-  if (!tenantRlsEnabled()) {
-    const row = await tx.agentArtifact.findFirst({ where: { id, userId: input.userId, jobId: input.jobId }, select: { id: true } })
-    return row?.id === id
-  }
-  if (currentTenantUserId() !== input.userId || !isTenantContextAuthenticated(input.userId)) return false
   try {
-    const rows = await tx.$queryRaw<{ artifact_exists: boolean }[]>`
-      SELECT app_private.app_has_owned_application_artifact(${input.userId}, ${input.applicationTaskId}, ${input.jobId}) AS artifact_exists
-    `
-    return rows.length === 1 && rows[0]?.artifact_exists === true
+    if (!tenantRlsEnabled()) {
+      const row = await tx.agentArtifact.findFirst({
+        where: { id, userId: input.userId, jobId: input.jobId },
+        select: {
+          id: true, userId: true, jobId: true, artifactType: true, lifecycle: true, baseId: true,
+          baseHash: true, hash: true, version: true, previousHash: true, constraintHash: true,
+          provenanceRefs: true, evidenceRefs: true, content: true,
+        },
+      })
+      if (!row) return "missing"
+      return validApplicationArtifact(row, input) ? "valid" : "invalid"
+    }
+    if (currentTenantUserId() !== input.userId || !isTenantContextAuthenticated(input.userId)) return "unavailable"
+    const rows = await tx.$queryRawUnsafe<{ status: string }[]>(
+      "SELECT app_private.app_read_owned_application_artifact_status($1, $2, $3, $4, $5, $6::jsonb) AS status",
+      input.userId, input.applicationTaskId, input.jobId, input.expectedHash, input.constraintHash, JSON.stringify(input.manifest),
+    )
+    const status = rows.length === 1 ? rows[0]?.status : undefined
+    return status === "missing" || status === "valid" || status === "invalid" ? status : "unavailable"
   } catch {
-    return false
+    return "unavailable"
   }
 }
 
@@ -46,6 +71,22 @@ export async function readOwnedCoverLetterHead(tx: Tx, input: CoverLetterHeadInp
 
 function validApplicationArtifactInput(input: ApplicationArtifactInput): boolean {
   return validUserId(input.userId) && validId(input.applicationTaskId) && validId(input.jobId)
+    && isApplicationSubmissionManifest(input.manifest)
+    && /^sha256:[a-f0-9]{64}$/.test(input.expectedHash)
+    && /^sha256:[a-f0-9]{64}$/.test(input.constraintHash)
+    && hashArtifactContent(input.manifest) === input.expectedHash
+    && input.manifest.applicationTaskId === input.applicationTaskId
+    && input.manifest.jobId === input.jobId
+}
+
+function validApplicationArtifact(row: ApplicationArtifactRow, input: ApplicationArtifactInput): boolean {
+  const id = "application:" + input.applicationTaskId, ref = "application-task:" + input.applicationTaskId
+  return row.id === id && row.userId === input.userId && row.jobId === input.jobId
+    && row.artifactType === "application" && row.lifecycle === "base" && row.baseId === id
+    && row.baseHash === input.expectedHash && row.hash === input.expectedHash && row.version === 1 && row.previousHash === null
+    && row.constraintHash === input.constraintHash && row.provenanceRefs.length === 1 && row.provenanceRefs[0] === ref
+    && row.evidenceRefs.length === 1 && row.evidenceRefs[0] === ref && isApplicationSubmissionManifest(row.content)
+    && hashArtifactContent(row.content) === input.expectedHash && canonicalJson(row.content) === canonicalJson(input.manifest)
 }
 
 function validCoverLetterHeadInput(input: CoverLetterHeadInput): boolean {

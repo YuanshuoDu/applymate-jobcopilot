@@ -31,6 +31,12 @@ function bytesToHex(value: ArrayBuffer): string {
   return Array.from(new Uint8Array(value), byte => byte.toString(16).padStart(2, "0")).join("")
 }
 
+function toArrayBuffer(value: Uint8Array): ArrayBuffer {
+  const buffer = new ArrayBuffer(value.byteLength)
+  new Uint8Array(buffer).set(value)
+  return buffer
+}
+
 function validDatabaseIdentity(value: TenantDatabaseIdentity): boolean {
   return Number.isSafeInteger(value.backendPid) && value.backendPid > 0
     && TX_ID_PATTERN.test(value.transactionId)
@@ -61,8 +67,8 @@ export async function createTenantContextProof(
   ].join("|")
 
   try {
-    const key = await subtle.importKey("raw", bytesFromHex(keyHex), { name: "HMAC", hash: "SHA-256" }, false, ["sign"])
-    const signature = await subtle.sign("HMAC", key, new TextEncoder().encode(payload))
+    const key = await subtle.importKey("raw", toArrayBuffer(bytesFromHex(keyHex)), { name: "HMAC", hash: "SHA-256" }, false, ["sign"])
+    const signature = await subtle.sign("HMAC", key, toArrayBuffer(new TextEncoder().encode(payload)))
     return { payload, signature: bytesToHex(signature) }
   } catch {
     return null
