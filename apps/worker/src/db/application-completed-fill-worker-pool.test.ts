@@ -92,9 +92,10 @@ describe("private completed Fill Worker pool", () => {
   it("closes on query errors without exposing connection data", async () => {
     const ordinary = fakePool(identity("ordinary"))
     const isolated = fakePool(new Error("secret connection details"))
-    const failure = await configured(ordinary, isolated).catch(error => error as Error)
-    expect(failure.message).toBe("completed_fill_worker_pool_unavailable")
-    expect(failure.message).not.toContain("secret")
+    const failure = await configured(ordinary, isolated).then(() => null, (error: unknown) =>
+      error instanceof Error ? error.message : "unexpected_error")
+    expect(failure).toBe("completed_fill_worker_pool_unavailable")
+    expect(failure).not.toContain("secret")
     expect(isolated.end).toHaveBeenCalledOnce()
   })
 

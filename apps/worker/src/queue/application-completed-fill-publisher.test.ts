@@ -106,10 +106,11 @@ function fixture(options: Readonly<{
     }),
     release: vi.fn(),
   }
-  const pool = {
-    query: vi.fn(async () => ({ rowCount: 1, rows: matchesCompletedFillPrivateOutbox({ id: row.id, topic: row.topic,
+  const poolQuery = vi.fn(async () => ({ rowCount: 1, rows: matchesCompletedFillPrivateOutbox({ id: row.id, topic: row.topic,
       aggregateId: row.aggregateId, idempotencyKey: row.idempotencyKey, payload: row.payload }, identity, submitPayload.applyUrl)
-      ? [{ id: row.id, userId: identity.userId }] : [] })),
+      ? [{ id: row.id, userId: identity.userId }] : [] }))
+  const pool = {
+    query: poolQuery,
     connect: vi.fn(async () => client),
   } as unknown as Pool
   mocks.readiness.mockResolvedValue({ kind: "ready" })
@@ -119,7 +120,7 @@ function fixture(options: Readonly<{
     sourcePublished: options.published === true,
   }))
   mocks.acknowledge.mockImplementation(async () => { events.push("acknowledge"); return true })
-  return { pool, queue, queueGetJob, queueAdd, client, job, row, events }
+  return { pool, poolQuery, queue, queueGetJob, queueAdd, client, job, row, events }
 }
 
 beforeEach(() => vi.resetAllMocks())
@@ -209,7 +210,7 @@ describe("private completed Fill outbox publisher", () => {
     expect(f.events.indexOf("add")).toBeLessThan(f.events.indexOf("acknowledge"))
     expect(f.client.release).toHaveBeenCalledOnce()
     expect(f.pool.query).toHaveBeenCalledWith(expect.stringContaining("completed_fill_execution_private_source_page_v1"), [null, 25])
-    expect(f.pool.query.mock.calls[0]?.[0]).not.toContain('FROM "agent_outbox"')
+    expect(f.poolQuery.mock.calls[0]?.[0]).not.toContain('FROM "agent_outbox"')
     expect(f.client.query).toHaveBeenCalledWith(expect.stringContaining("completed_fill_execution_private_source_lock_v1"), [f.row.id, identity.userId])
     expect(f.client.query.mock.calls.find(([sql]) => sql.includes("private_source_lock_v1"))?.[0]).not.toContain('FROM "agent_outbox"')
   })

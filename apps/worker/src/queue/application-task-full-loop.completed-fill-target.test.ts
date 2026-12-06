@@ -50,7 +50,7 @@ function witness(applyUrl: string = REVIEWED_MULTIPART_URL as string) {
   const final = { schemaVersion: "agent-harness.v2.final", completed: true, terminalReason: "goal_satisfied",
     evidenceRefs: ["approved-application-fill-completed"], response: "Task-reported results: synthetic Fill completed.",
     stepCount: 2, toolCallCount: 1, usage }
-  const rows = {
+  const rows: Rows = {
     tenant: [{ bound: true }],
     root: [{ rootTaskId, result: { status: "completed", finalItemId, stepCount: 2, toolCallCount: 1, waitId: null },
       finalResponse: JSON.stringify(final), leaseVersion: 3, finalItemId, content: { text: final.response, final },
@@ -64,7 +64,7 @@ function witness(applyUrl: string = REVIEWED_MULTIPART_URL as string) {
       data: { ...identity, approvalId, workerTaskId } }],
     outbox: [{ id: outboxId, topic, aggregateId: sessionId, idempotencyKey, published: true, payload: storedPayload }],
     privateLock: [], dispatch: [],
-  } satisfies Rows
+  }
   return { rows, storedPayload }
 }
 

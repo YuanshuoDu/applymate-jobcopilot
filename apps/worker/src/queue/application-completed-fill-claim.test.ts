@@ -30,7 +30,7 @@ const target: SubmitOutboxIntent = {
 }
 let binding: Readonly<Record<string, never>>
 function fixture() {
-  const query = vi.fn(async (sql: string): Promise<{ command: string; rows: Record<string, unknown>[]; rowCount?: number }> =>
+  const query = vi.fn(async (sql: string, _values?: readonly unknown[]): Promise<{ command: string; rows: Record<string, unknown>[]; rowCount?: number }> =>
     ({ command: sql, rows: sql.includes('outbox."payload"') ? [{ exact: true }] : [] }))
   const release = vi.fn()
   const client = { query, release } as unknown as PoolClient
@@ -53,8 +53,8 @@ describe("completed Fill atomic claim", () => {
     generation: 1, dispatchKey: "dispatch", queueLeaseHash: "c".repeat(64) }
   it("commits the exact execution ledger claim on the same client as the canonical claim", async () => {
     const f = fixture(); const original = f.query.getMockImplementation()!
-    f.query.mockImplementation(async sql => sql.includes('"resourceHash"')
-      ? { command: "SELECT", rows: [{ resourceHash: ledger.artifactHash }] } : original(sql))
+    f.query.mockImplementation(async (sql, values) => sql.includes('"resourceHash"')
+      ? { command: "SELECT", rows: [{ resourceHash: ledger.artifactHash }] } : original(sql, values))
     await expect(claimCompletedFillSubmission(f.pool, scope, target, () => true, ledger)).resolves.toBe(binding)
     expect(mocks.selection).toHaveBeenCalledWith(f.client, scope)
     expect(mocks.ledger).toHaveBeenCalledOnce()
@@ -65,8 +65,8 @@ describe("completed Fill atomic claim", () => {
   })
   it.each(["ledger", "source", "approval"] as const)("rolls back both claims when %s proof is unavailable", async fault => {
     const f = fixture(); const original = f.query.getMockImplementation()!
-    f.query.mockImplementation(async sql => sql.includes('"resourceHash"')
-      ? { command: "SELECT", rows: fault === "approval" ? [] : [{ resourceHash: ledger.artifactHash }] } : original(sql))
+    f.query.mockImplementation(async (sql, values) => sql.includes('"resourceHash"')
+      ? { command: "SELECT", rows: fault === "approval" ? [] : [{ resourceHash: ledger.artifactHash }] } : original(sql, values))
     if (fault === "source") mocks.selection.mockResolvedValue({ kind: "selected", sourceTurnId: "other" })
     if (fault === "ledger") mocks.ledger.mockResolvedValue(false)
     await expect(claimCompletedFillSubmission(f.pool, scope, target, () => true, ledger)).rejects.toThrow("completed_fill_claim_unavailable")

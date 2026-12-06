@@ -122,7 +122,7 @@ describe("reviewed private transport handoff", () => {
       const options: CompletedFillBrowserOptions = {
         scope, completedFillBinding: createCompletedFillSubmitReservationBinding(scope), prepareTransport, afterArmed: vi.fn(),
       };
-      return { ...current, options, prepareTransport, privatePool };
+      return { ...current, options, prepareTransport, privatePool, scope };
     }
 
     beforeEach(() => {
@@ -136,7 +136,7 @@ describe("reviewed private transport handoff", () => {
     });
 
     it("forwards the exact private binding without performing ordinary outcome writes or fallback", async () => {
-      const { context, options, page, prepareTransport } = completedFixture();
+      const { context, options, page, prepareTransport, privatePool, scope } = completedFixture();
       await expect(runCompletedFillBrowserSession(context, options)).resolves.toEqual({ state: "stopped" });
       expect(page.goto).toHaveBeenCalledOnce();
       expect(prepareTransport).toHaveBeenCalledExactlyOnceWith(page, form.intent, expect.stringMatching(/^[a-f0-9-]{36}$/));

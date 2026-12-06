@@ -4,8 +4,7 @@ import { Readable } from "node:stream"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import type { ReviewedSubmissionStartAck } from "./application-submission-route-gate.js"
 // @ts-expect-error Fixture-only JavaScript module has no declaration; Vitest resolves it directly.
-import { REVIEWED_MULTIPART_PATH, REVIEWED_MULTIPART_URL, REVIEWED_COMPLETED_FILL_PATH,
-  REVIEWED_COMPLETED_FILL_URL, provisionReviewedSubmitTransport } from "./application-task-full-loop.reviewed-submit-transport.mjs"
+import { REVIEWED_MULTIPART_PATH, REVIEWED_MULTIPART_URL, REVIEWED_COMPLETED_FILL_PATH, REVIEWED_COMPLETED_FILL_URL, provisionReviewedSubmitTransport } from "./application-task-full-loop.reviewed-submit-transport.mjs"
 // @ts-expect-error Fixture-only JavaScript module has no declaration; Vitest resolves it directly.
 import { REVIEWED_COVER_LETTER } from "./application-task-full-loop.fixture-support.mjs"
 
