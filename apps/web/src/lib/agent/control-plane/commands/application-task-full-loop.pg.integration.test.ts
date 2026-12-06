@@ -8640,18 +8640,24 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         const stepStart = stepStarts[0]
         const modelWindow = stepStarts.length === 1 && stepStart ? await testDb.agentEvent.findMany({ where: { sessionId, turnId: fillTurnId,
           sequence: { gte: stepStart.sequence } }, orderBy: { sequence: "asc" }, take: 5,
-          select: { id: true, type: true, correlationId: true } }) : []
+          select: { id: true, type: true, correlationId: true, taskId: true } }) : []
         const modelWindowKinds = modelWindow.map(event => event.id === stepStart?.id ? "step_started"
           : event.id === modelStart.id ? "model_started"
             : event.type === "cognitive.agenda" && event.correlationId === streamingStep.id ? "agenda"
               : event.type.startsWith("item.") ? "item_event"
                 : event.type.startsWith("tool_call.") ? "tool_event"
-                  : event.type.startsWith("model.") ? "other_model_event" : "other_event")
+                  : event.type === "approval.resolved" ? "approval_resolved"
+                    : event.type === "approval.consumed" ? "approval_consumed"
+                      : event.type === "external_action.reserved" ? "external_action_reserved"
+                        : event.type.startsWith("model.") ? "other_model_event" : "other_event")
+        const modelWindowTaskScopes = modelWindow.map(event => event.taskId === rootTaskId ? "root"
+          : event.taskId === applicationTaskId ? "application" : event.taskId == null ? "none" : "other")
         console.info("REVIEWED_MULTIPART_MODEL_EVENT_WINDOW " + JSON.stringify({
           stepStartCount: stepStarts.length === 1 ? "one" : stepStarts.length === 0 ? "zero" : "multiple",
           firstIsStepStarted: modelWindow[0]?.id === stepStart?.id,
           count: modelWindow.length < 4 ? String(modelWindow.length) : "four_or_more",
           orderedKinds: modelWindowKinds,
+          taskScopes: modelWindowTaskScopes,
         }))
         const originScope = { userId, sessionId, turnId: fillTurnId, rootTaskId, stepId: streamingStep.id }
         const expectedOrigin: ActiveStepOriginExpected = { ...originScope, ownerId: cutTurn.leaseOwnerId,
