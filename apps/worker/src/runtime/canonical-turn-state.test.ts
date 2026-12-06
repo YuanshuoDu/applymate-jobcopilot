@@ -504,6 +504,23 @@ describe("loadCanonicalTurnState", () => {
     }
   })
 
+  it("enables private result binding only for the closed eligible user Turn envelopes", async () => {
+    const discoveryInput = { goal: "Find roles", content: [{ type: "text", text: "Find roles" }], clientMessageId: "discovery-1",
+      intent: { kind: "interactive_discovery_shortlist", version: 1 } }
+    const load = (input: unknown, rootTaskId: string | null = "root-1") => loadCanonicalTurnState(pool({ turn: { input, source: "user", executionMode: "canonical_task_graph",
+      rootTaskId, contextSnapshotId: null, modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: {} } }), lease)
+    await expect(load(discoveryInput)).resolves.toMatchObject({
+      providerResultUnknownContextBinding: true, executionMode: "canonical_task_graph",
+    })
+    await expect(load(discoveryInput, null)).resolves.not.toHaveProperty("providerResultUnknownContextBinding")
+    await expect(load({ ...discoveryInput, selectedJobPreparation: { jobId: "job-1" } })).resolves.not.toHaveProperty("providerResultUnknownContextBinding")
+    const ordinary = { goal: "Find roles", content: [{ type: "text", text: "Find roles" }], clientMessageId: "objective-1",
+      intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT }
+    await expect(load(ordinary)).resolves.toMatchObject({
+      ordinaryObjectiveContextBinding: true, providerResultUnknownContextBinding: true,
+    })
+  })
+
   it("projects a fenced answered question once into recovered steer history", async () => {
     const question = { id: "question-item", type: "question", userId: "user-1", turnUserId: "user-1", sessionId: "session-1", turnId: "turn-1", taskId: null,
       stepId: null, status: "completed", content: { waitKind: "question", questionId: "question-1", toolCallId: "question-call-1", question: "Continue?", options: [{ label: "Yes", value: "yes" }], answer: "yes", answerAvailable: true } }
@@ -862,6 +879,53 @@ describe("loadCanonicalTurnState", () => {
     } finally { prepare.mockRestore() }
   })
 
+  it("stages a closed interactive-discovery envelope for same-Step pre-model recovery", async () => {
+    const afterCommit = vi.fn(), proof = { stepId: "step-1" } as never
+    const prepare = vi.spyOn(agendaProof, "prepareCommittedAgendaStep").mockResolvedValue({ proof, afterCommit })
+    const step = { id: "step-1", ordinal: 0, attempt: 1, status: "streaming", taskId: "root-1",
+      inputThroughSequence: "4", consumedInputIds: ["input-1"], inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 }
+    const goal = "Find jobs"
+    const fake = pool({ proofHint: true, turn: { source: "user", executionMode: "canonical_task_graph",
+      input: { goal, clientMessageId: "discovery-start", content: [{ type: "text", text: goal }],
+        intent: { kind: "interactive_discovery_shortlist", version: 1 } }, rootTaskId: "root-1", contextSnapshotId: null,
+      modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: {} }, steps: [step],
+      events: [agendaEvent("20", {}, { inputThroughSequence: 4n, consumedInputIds: ["input-1"] })] })
+    try {
+      await expect(loadCanonicalTurnState(fake, lease)).resolves.toMatchObject({
+        providerResultUnknownContextBinding: true, resume: { preAgendaStep: proof },
+      })
+      expect(prepare).toHaveBeenCalledOnce()
+      expect(prepare.mock.calls[0]?.[1]).toMatchObject({ userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId,
+        rootTaskId: "root-1", ownerId: lease.ownerId, leaseVersion: lease.leaseVersion,
+        clientMessageId: "discovery-start" })
+      expect(afterCommit).toHaveBeenCalledOnce()
+    } finally { prepare.mockRestore() }
+  })
+
+  it("keeps recovery transaction semantics when diagnostic callbacks throw", async () => {
+    const afterCommit = vi.fn(), proof = { stepId: "step-1" } as never
+    const prepare = vi.spyOn(agendaProof, "prepareCommittedAgendaStep")
+      .mockResolvedValueOnce({ proof, afterCommit }).mockResolvedValueOnce(null)
+    const step = { id: "step-1", ordinal: 0, attempt: 1, status: "streaming", taskId: "root-1",
+      inputThroughSequence: "4", consumedInputIds: ["input-1"], inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 }
+    const turn = { source: "user", executionMode: "canonical_task_graph", input: { goal: "Find jobs", clientMessageId: "start",
+      content: [{ type: "text", text: "Find jobs" }], intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT }, rootTaskId: "root-1",
+      contextSnapshotId: null, modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: {} }
+    const diagnostics = () => { throw new Error("diagnostic observer failure") }
+    const success = pool({ proofHint: true, turn, steps: [step], events: [agendaEvent("20", {}, { inputThroughSequence: 4n, consumedInputIds: ["input-1"] })] })
+    const failure = pool({ proofHint: true, turn, steps: [step], events: [agendaEvent("20", {}, { inputThroughSequence: 4n, consumedInputIds: ["input-1"] })] })
+    try {
+      await expect(loadCanonicalTurnState(success, lease, new Date(), { reportRecoveryStage: diagnostics }))
+        .resolves.toMatchObject({ resume: { preAgendaStep: proof } })
+      expect(afterCommit).toHaveBeenCalledOnce()
+      expect(success.client.query.mock.calls.some(([sql]) => sql === "COMMIT")).toBe(true)
+      await expect(loadCanonicalTurnState(failure, lease, new Date(), { reportRecoveryStage: diagnostics }))
+        .rejects.toThrow("committed_agenda_resume_fence_invalid")
+      expect(failure.client.query.mock.calls.filter(([sql]) => sql === "ROLLBACK")).toHaveLength(1)
+      expect(failure.client.release).not.toHaveBeenCalledWith(true)
+    } finally { prepare.mockRestore() }
+  })
+
   it.each(["COMMIT", "ROLLBACK", "lost"] as const)("activates a retired-Step continuation only after confirmed %s", async outcome => {
     const afterCommit = vi.fn(), proof = { stepId: "step-1", closeId: "close", nextOrdinal: 1 }
     const prepare = vi.spyOn(retiredAgenda, "prepareRetiredAgendaResume").mockResolvedValue({ proof, afterCommit })
@@ -947,6 +1011,71 @@ describe("loadCanonicalTurnState", () => {
       steps: [{ id: "step-1", ordinal: 0, attempt: 1, status: "streaming", taskId: "root-1",
         inputThroughSequence: "4", consumedInputIds: [], inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 }] })
     await expect(loadCanonicalTurnState(fake, lease)).rejects.toThrow("committed_agenda_resume_fence_invalid")
+  })
+
+  it("does not apply the malformed-discovery recovery guard without a current committed agenda", async () => {
+    const fake = pool({ turn: { source: "user", executionMode: "canonical_task_graph",
+      input: { goal: "Find jobs", clientMessageId: "start", content: [{ type: "text", text: "Find jobs" }],
+        intent: { kind: "interactive_discovery_shortlist", version: 1 }, extra: true }, rootTaskId: "root-1",
+      contextSnapshotId: null, modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: {} },
+      steps: [{ id: "step-1", ordinal: 0, attempt: 1, status: "streaming", taskId: "root-1",
+        inputThroughSequence: "4", consumedInputIds: ["input-1"], inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 }], events: [] })
+    await expect(loadCanonicalTurnState(fake, lease)).resolves.toMatchObject({ intent: { kind: "interactive_discovery_shortlist", version: 1 } })
+  })
+
+  it.each([
+    ["missing content", { goal: "Find jobs", clientMessageId: "start" }],
+    ["missing client message", { goal: "Find jobs", content: [{ type: "text", text: "Find jobs" }] }],
+    ["unrecognized envelope field", { goal: "Find jobs", clientMessageId: "start", content: [{ type: "text", text: "Find jobs" }], extra: true }],
+  ])("rejects streaming interactive discovery recovery with %s before starting another Step", async (_label, fields) => {
+    const prepare = vi.spyOn(agendaProof, "prepareCommittedAgendaStep")
+    const fake = pool({ proofHint: true, turn: { source: "user", executionMode: "canonical_task_graph",
+      input: { ...fields, intent: { kind: "interactive_discovery_shortlist", version: 1 } }, rootTaskId: "root-1",
+      contextSnapshotId: null, modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: {} },
+      steps: [{ id: "step-1", ordinal: 0, attempt: 1, status: "streaming", taskId: "root-1",
+        inputThroughSequence: "4", consumedInputIds: ["input-1"], inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 }],
+      events: [agendaEvent("20", {}, { inputThroughSequence: 4n, consumedInputIds: ["input-1"] })] })
+    try {
+      await expect(loadCanonicalTurnState(fake, lease)).rejects.toThrow("committed_agenda_resume_fence_invalid")
+      expect(prepare).not.toHaveBeenCalled()
+      expect(fake.client.query.mock.calls.filter(([sql]) => sql === "ROLLBACK")).toHaveLength(1)
+    } finally { prepare.mockRestore() }
+  })
+
+  it.each([
+    ["missing resume fence", agendaEvent("20")],
+    ["another Step", agendaEvent("20", { stepId: "step-0" })],
+  ])("fails closed on malformed discovery input with a committed %s agenda", async (_label, agenda) => {
+    const prepare = vi.spyOn(agendaProof, "prepareCommittedAgendaStep")
+    const fake = pool({ proofHint: true, turn: { source: "user", executionMode: "canonical_task_graph",
+      input: { goal: "Find jobs", clientMessageId: "start", content: [{ type: "text", text: "Find jobs" }],
+        intent: { kind: "interactive_discovery_shortlist", version: 1 }, extra: true }, rootTaskId: "root-1",
+      contextSnapshotId: null, modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: {} },
+      steps: [{ id: "step-1", ordinal: 0, attempt: 1, status: "streaming", taskId: "root-1",
+        inputThroughSequence: "4", consumedInputIds: ["input-1"], inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 }],
+      events: [agenda] })
+    try {
+      await expect(loadCanonicalTurnState(fake, lease)).rejects.toThrow("committed_agenda_resume_fence_invalid")
+      expect(prepare).not.toHaveBeenCalled()
+      expect(fake.client.query.mock.calls.filter(([sql]) => sql === "ROLLBACK")).toHaveLength(1)
+    } finally { prepare.mockRestore() }
+  })
+
+  it("rejects a foreign agenda receipt before discovery recovery admission", async () => {
+    const prepare = vi.spyOn(agendaProof, "prepareCommittedAgendaStep")
+    const foreign = { ...agendaEvent("20", {}, { inputThroughSequence: 4n, consumedInputIds: ["input-1"] }), userId: "other-user" }
+    const fake = pool({ proofHint: true, turn: { source: "user", executionMode: "canonical_task_graph",
+      input: { goal: "Find jobs", clientMessageId: "start", content: [{ type: "text", text: "Find jobs" }],
+        intent: { kind: "interactive_discovery_shortlist", version: 1 }, extra: true }, rootTaskId: "root-1",
+      contextSnapshotId: null, modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: {} },
+      steps: [{ id: "step-1", ordinal: 0, attempt: 1, status: "streaming", taskId: "root-1",
+        inputThroughSequence: "4", consumedInputIds: ["input-1"], inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 }],
+      events: [foreign] })
+    try {
+      await expect(loadCanonicalTurnState(fake, lease)).rejects.toThrow("cognitive_agenda_scope_invalid")
+      expect(prepare).not.toHaveBeenCalled()
+      expect(fake.client.query.mock.calls.filter(([sql]) => sql === "ROLLBACK")).toHaveLength(1)
+    } finally { prepare.mockRestore() }
   })
 
   it.each([

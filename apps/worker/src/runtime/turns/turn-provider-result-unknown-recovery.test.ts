@@ -22,6 +22,8 @@ const lease: TurnLease = { turnId: "turn-1", sessionId: "session-1", userId: "us
 const rootTaskId = "root-1"
 const ordinaryInput = { goal: "Find roles", content: [{ type: "text", text: "Find roles" }], clientMessageId: "message-1",
   intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT }
+const discoveryInput = { goal: "Find roles", content: [{ type: "text", text: "Find roles" }], clientMessageId: "message-2",
+  intent: { kind: "interactive_discovery_shortlist", version: 1 } }
 const contextDigest = "a".repeat(64)
 const commit = { status: "provider_result_unknown", errorCode: "provider_result_unknown", receiptEventId: "receipt-1",
   contextDigest, events: [] }
@@ -65,9 +67,21 @@ describe("provider result unknown startup recovery", () => {
     expect(fake.client.release).toHaveBeenCalledWith(undefined)
   })
 
+  it("terminalizes the exact leased interactive-discovery Turn before canonical replay", async () => {
+    const fake = fixture({ turn: { rootTaskId, source: "user", executionMode: "canonical_task_graph", input: discoveryInput } })
+    await expect(recoverProviderResultUnknown(fake.pool, lease, now)).resolves.toEqual(commit)
+    expect(mocks.terminal).toHaveBeenCalledOnce()
+    expect(mocks.terminal.mock.calls[0]?.[0]).toBe(fake.client)
+    expect(mocks.terminal.mock.calls[0]?.[1]).toMatchObject({ kind: "turn", userId: lease.userId, sessionId: lease.sessionId,
+      turnId: lease.turnId, rootTaskId, ownerId: lease.ownerId, leaseVersion: lease.leaseVersion })
+    expect(mocks.terminal.mock.calls[0]?.slice(2, 6)).toEqual(["step-1", "agenda-1", null, now])
+  })
+
   it.each([
     ["foreign input shape", { ...ordinaryInput, unknown: true }],
     ["missing objective intent", { ...ordinaryInput, intent: { kind: "other" } }],
+    ["extra discovery selector", { ...discoveryInput, selectedJobPreparation: { jobId: "foreign-job" } }],
+    ["unknown discovery version", { ...discoveryInput, intent: { kind: "interactive_discovery_shortlist", version: 2 } }],
   ])("does not recover %s", async (_label, input) => {
     const fake = fixture({ turn: { rootTaskId, source: "user", executionMode: "canonical_task_graph", input } })
     await expect(recoverProviderResultUnknown(fake.pool, lease, now)).resolves.toBeNull()

@@ -49,8 +49,37 @@ const successiveWaitIds = ids => ({
 const TASK_GRAPH_KEY_ALLOWLIST = new Set(["source", "summary", followUpKey])
 const CHILD_FAILURE_DIAGNOSTIC_CODES = new Set(["invalid_structured_result", "model_incomplete", "invalid_output", "tool_execution_failed", "timeout", "cancelled", "step_limit", "budget_exhausted", "no_progress", "evidence_missing", "evidence_conflict", "final_unverified", "child_turn_missing", "child_resume_unavailable", "child_resume_evidence_unavailable", "selected_job_sources_unavailable", "selected_job_context_unavailable", "subagent_role_unknown"])
 const CHILD_EXCEPTION_DIAGNOSTIC_NAMES = new Set(["Error", "TypeError", "RangeError", "ReferenceError", "SyntaxError", "AbortError", "TimeoutError"])
-const TURN_WORKER_ERROR_DIAGNOSTIC_NAMES = new Set(["Error", "TypeError", "RangeError", "ReferenceError", "AbortError", "TimeoutError", "ConnectionError", "MaxRetriesPerRequestError", "ReplyError"])
-const TURN_WORKER_ERROR_DIAGNOSTIC_CODES = new Set(["ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EPIPE", "EAI_AGAIN", "ECONNABORTED", "NR_CLOSED"])
+const TURN_WORKER_ERROR_DIAGNOSTIC_NAMES = new Set(["Error", "TypeError", "RangeError", "ReferenceError", "AbortError", "TimeoutError", "ConnectionError", "MaxRetriesPerRequestError", "ReplyError", "TurnEngineError", "CoordinationError", "PrismaClientKnownRequestError", "PrismaClientInitializationError", "DatabaseError", "PostgresError", "other"])
+const TURN_WORKER_ERROR_DIAGNOSTIC_CODES = new Set(["ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EPIPE", "EAI_AGAIN", "ECONNABORTED", "NR_CLOSED",
+  "postgres_undefined_column", "postgres_undefined_table", "postgres_undefined_function", "postgres_syntax_or_access", "postgres_constraint",
+  "postgres_data_exception", "postgres_transaction", "postgres_connection", "postgres_resource", "postgres_cancelled", "postgres_other",
+  "prisma_error", "other", "none"])
+const DISCOVERY_FIRST_WORKER_FAILURE_PREFIX = "P3_DISCOVERY_FIRST_WORKER_FAILURE "
+const DISCOVERY_FIRST_WORKER_PHASES = new Set(["process_start", "runtime_start", "bootstrap_start", "child_queue_pause",
+  "turn_admission_query", "turn_admission_check", "turn_fixture_activate", "turn_enqueue", "parent_suspension_wait", "awaiting_stop",
+  "selected_job_worker_close", "bootstrap_close", "pool_close", "redis_close", "other"])
+const DISCOVERY_RECOVERY_STAGES = new Set(["state_loader_entered", "state_loader_returned", "turn_input_ineligible",
+  "candidate_eligible", "candidate_ineligible", "owner_fence_rejected", "root_fence_rejected", "step_fence_rejected",
+  "causal_evidence_unavailable", "tool_batch_proof_rejected", "tool_batch_step_fence_rejected", "tool_batch_agenda_rejected",
+  "tool_batch_step_start_rejected", "tool_batch_model_receipts_rejected", "tool_batch_model_usage_rejected",
+  "tool_batch_output_lifecycle_rejected", "tool_batch_loaded_item_projection_rejected",
+  "tool_batch_reasoning_commentary_lifecycle_rejected", "tool_batch_call_inventory_rejected", "tool_batch_call_item_rejected",
+  "tool_batch_result_item_rejected", "tool_batch_item_lifecycle_rejected", "tool_batch_causal_chain_rejected",
+  "tool_batch_close_evidence_rejected", "tool_batch_activity_item_rejected", "tool_batch_activity_event_rejected",
+  "tool_batch_activity_call_link_rejected", "tool_batch_activity_operation_rejected", "tool_batch_activity_payload_rejected",
+  "tool_batch_loaded_proof_over_limit", "tool_batch_loaded_proof_id_invalid",
+  "tool_batch_loaded_proof_id_duplicate", "tool_batch_loaded_proof_step_mismatch", "tool_batch_loaded_proof_task_mismatch",
+  "tool_batch_loaded_proof_type_unsupported", "tool_batch_loaded_row_missing", "tool_batch_loaded_row_duplicate",
+  "tool_batch_loaded_row_step_mismatch", "tool_batch_loaded_row_task_mismatch", "tool_batch_loaded_row_type_mismatch",
+  "tool_batch_loaded_row_status_mismatch", "tool_batch_loaded_row_phase_mismatch", "tool_batch_loaded_row_revision_mismatch",
+  "tool_batch_loaded_item_count_mismatch", "context_binding_mismatch", "step_write_conflict", "step_event_conflict",
+  "tool_batch_recovered", "pre_model_resume_rejected", "state_load_failed", "state_loaded",
+  "causal_items_query_started", "causal_events_query_started", "causal_proof_evaluation_started", "context_binding_read_started",
+  "step_update_started", "step_event_append_started",
+  ...["database_undefined_column", "database_undefined_relation", "database_undefined_function", "database_type_mismatch",
+    "database_syntax", "database_constraint", "database_authorization", "database_transaction", "database_connection",
+    "database_resource", "database_cancelled", "database_other", "database_client", "driver_closed", "driver_connection",
+    "driver_timeout", "driver_aborted", "other"].map(category => `causal_items_query_failed_${category}`)])
 const TURN_STATUS_ALLOWLIST = new Set(["queued", "in_progress", "waiting_for_dependency", "waiting_for_approval", "waiting_for_user", "completed", "interrupted", "failed", "cancelled"])
 const STEP_STATUS_ALLOWLIST = new Set(["completed", "failed", "interrupted", "waiting_for_tool", "waiting_for_approval", "waiting_for_user"])
 const ROOT_TASK_STATUS_ALLOWLIST = new Set(["queued", "running", "retrying", "waiting", "waiting_for_user", "completed", "failed", "interrupted", "cancelled", "closed"])
@@ -89,6 +118,8 @@ let bootstrap
 let selectedJobWorker
 let sharedRedisModule
 let stdinBuffer = ""
+let discoveryFirstWorkerPhase = "process_start"
+let discoveryFirstWorkerFailureReported = false
 let initialWaitLineage = null
 let archivedWaitChildProgress = 0
 let successiveSeattleSearchHeld = false
@@ -290,6 +321,121 @@ function assertSafeFailureCategoryProjection() {
     || safeScoutRestartModelFailureCategory(new Error("p3_durable_wait_result_missing:private-detail"), true) !== "other"
     || safeFailureCategory(sharedWaitError) !== "other") {
     throw new Error("p3_failure_category_projection_self_test_failed")
+  }
+}
+const DIAGNOSTIC_PROPERTY_UNSAFE = Symbol("diagnostic_property_unsafe")
+function safeDiagnosticOwnDataProperty(value, key) {
+  if (!value || (typeof value !== "object" && typeof value !== "function")) return null
+  try {
+    const descriptor = Object.getOwnPropertyDescriptor(value, key)
+    if (!descriptor) return null
+    return Object.hasOwn(descriptor, "value") ? descriptor.value : DIAGNOSTIC_PROPERTY_UNSAFE
+  } catch { return DIAGNOSTIC_PROPERTY_UNSAFE }
+}
+function safeDiagnosticErrorNameValue(error) {
+  let current = error
+  for (let depth = 0; current && depth < 5; depth += 1) {
+    const name = safeDiagnosticOwnDataProperty(current, "name")
+    if (name === DIAGNOSTIC_PROPERTY_UNSAFE) return DIAGNOSTIC_PROPERTY_UNSAFE
+    if (name !== null) return typeof name === "string" && name.length <= 64 ? name : DIAGNOSTIC_PROPERTY_UNSAFE
+    try { current = Object.getPrototypeOf(current) } catch { return DIAGNOSTIC_PROPERTY_UNSAFE }
+  }
+  return DIAGNOSTIC_PROPERTY_UNSAFE
+}
+function safeDiagnosticCause(error) {
+  const cause = safeDiagnosticOwnDataProperty(error, "cause")
+  if (cause === null) return null
+  if (cause === DIAGNOSTIC_PROPERTY_UNSAFE || !cause || (typeof cause !== "object" && typeof cause !== "function") || cause === error) {
+    return DIAGNOSTIC_PROPERTY_UNSAFE
+  }
+  const next = safeDiagnosticOwnDataProperty(cause, "cause")
+  return next === DIAGNOSTIC_PROPERTY_UNSAFE || next === cause || next === error ? DIAGNOSTIC_PROPERTY_UNSAFE : cause
+}
+function safeTurnWorkerErrorName(error) {
+  const name = safeDiagnosticErrorNameValue(error)
+  return typeof name === "string" && TURN_WORKER_ERROR_DIAGNOSTIC_NAMES.has(name) ? name : "other"
+}
+function turnWorkerErrorCodeCategory(code, outerName, directName) {
+  if (typeof code !== "string") return "none"
+  if (code.length === 0 || code.length > 32) return "other"
+  if (TURN_WORKER_ERROR_DIAGNOSTIC_CODES.has(code) && !code.startsWith("postgres_") && code !== "prisma_error" && code !== "other" && code !== "none") return code
+  if (/^P\d{4}$/.test(code) && (outerName === "PrismaClientKnownRequestError" || outerName === "PrismaClientInitializationError"
+    || directName === "PrismaClientKnownRequestError" || directName === "PrismaClientInitializationError")) return "prisma_error"
+  if (code === "42703") return "postgres_undefined_column"
+  if (code === "42P01") return "postgres_undefined_table"
+  if (code === "42883") return "postgres_undefined_function"
+  if (code === "42601") return "postgres_syntax_or_access"
+  if (/^[0-9A-Z]{5}$/.test(code)) {
+    if (code.startsWith("23")) return "postgres_constraint"
+    if (code.startsWith("22")) return "postgres_data_exception"
+    if (code.startsWith("40")) return "postgres_transaction"
+    if (code.startsWith("08")) return "postgres_connection"
+    if (code.startsWith("53")) return "postgres_resource"
+    if (code.startsWith("57")) return "postgres_cancelled"
+    return "postgres_other"
+  }
+  return "other"
+}
+function safeTurnWorkerErrorCodeCategory(error, includeCause = true) {
+  const outerName = safeTurnWorkerErrorName(error)
+  const code = safeDiagnosticOwnDataProperty(error, "code")
+  if (code === DIAGNOSTIC_PROPERTY_UNSAFE) return "other"
+  if (code !== null) return turnWorkerErrorCodeCategory(code, outerName, outerName)
+  if (!includeCause) return "none"
+  const cause = safeDiagnosticCause(error)
+  if (cause === DIAGNOSTIC_PROPERTY_UNSAFE) return "other"
+  if (cause === null) return "none"
+  const causeCode = safeDiagnosticOwnDataProperty(cause, "code")
+  if (causeCode === DIAGNOSTIC_PROPERTY_UNSAFE) return "other"
+  return causeCode === null ? "none" : turnWorkerErrorCodeCategory(causeCode, outerName, safeTurnWorkerErrorName(cause))
+}
+function assertTurnWorkerErrorDiagnosticProjection() {
+  const privateError = Object.assign(new Error("private SQL and detail"), { code: "42703" })
+  const unknown = Object.assign(new Error("private detail"), { code: "secret-code" })
+  const unknownWithCause = Object.assign(new Error("private"), { code: "secret-code", cause: Object.assign(new Error(), { code: "P2025" }) })
+  const getterError = new Error("private")
+  Object.defineProperty(getterError, "cause", { get() { throw new Error("private getter detail") } })
+  const cyclicCause = new Error("private")
+  Object.defineProperty(cyclicCause, "cause", { value: cyclicCause })
+  const oversizedCode = Object.assign(new Error("private"), { code: "x".repeat(33) })
+  if (safeTurnWorkerErrorName(privateError) !== "Error"
+    || safeTurnWorkerErrorCodeCategory(privateError) !== "postgres_undefined_column"
+    || safeTurnWorkerErrorCodeCategory(Object.assign(new Error("private"), { code: "P0001" })) !== "postgres_other"
+    || safeTurnWorkerErrorCodeCategory(Object.assign(new Error("private", { cause: Object.assign(new Error(), { code: "P2025" }) }), { name: "PrismaClientKnownRequestError" })) !== "prisma_error"
+    || safeTurnWorkerErrorCodeCategory(unknown) !== "other"
+    || safeTurnWorkerErrorCodeCategory(unknownWithCause) !== "other"
+    || safeTurnWorkerErrorCodeCategory(getterError) !== "other"
+    || safeTurnWorkerErrorCodeCategory(cyclicCause) !== "other"
+    || safeTurnWorkerErrorCodeCategory(oversizedCode) !== "other"
+    || safeTurnWorkerErrorCodeCategory(new Error("no code")) !== "none") {
+    throw new Error("turn_worker_error_projection_self_test_failed")
+  }
+  assertDiscoveryFirstWorkerFailureProjection()
+}
+function discoveryFirstWorkerFailureProjection(error, phase = discoveryFirstWorkerPhase) {
+  const cause = safeDiagnosticCause(error)
+  return {
+    phase: DISCOVERY_FIRST_WORKER_PHASES.has(phase) ? phase : "other",
+    errorName: safeTurnWorkerErrorName(error), errorCodeCategory: safeTurnWorkerErrorCodeCategory(error),
+    causeName: cause === DIAGNOSTIC_PROPERTY_UNSAFE ? "other" : cause ? safeTurnWorkerErrorName(cause) : "none",
+    causeCodeCategory: cause === DIAGNOSTIC_PROPERTY_UNSAFE ? "other" : cause ? safeTurnWorkerErrorCodeCategory(cause, false) : "none",
+  }
+}
+function reportDiscoveryFirstWorkerFailure(error, phase = discoveryFirstWorkerPhase) {
+  if (mode !== "park-discovery" || discoveryFirstWorkerFailureReported) return
+  discoveryFirstWorkerFailureReported = true
+  say(DISCOVERY_FIRST_WORKER_FAILURE_PREFIX + JSON.stringify(discoveryFirstWorkerFailureProjection(error, phase)))
+}
+function assertDiscoveryFirstWorkerFailureProjection() {
+  const cause = Object.assign(new Error("private SQL detail"), { name: "PostgresError", code: "42601" })
+  const error = Object.assign(new Error("private owner and turn ids"), { code: "42703", cause })
+  const projected = discoveryFirstWorkerFailureProjection(error, "bootstrap_start")
+  const serialized = JSON.stringify(projected)
+  if (projected.phase !== "bootstrap_start" || projected.errorName !== "Error"
+    || projected.errorCodeCategory !== "postgres_undefined_column" || projected.causeName !== "PostgresError"
+    || projected.causeCodeCategory !== "postgres_syntax_or_access" || serialized.includes("private")
+    || serialized.includes("42703") || serialized.includes("42601") || Object.keys(projected).length !== 5) {
+    throw new Error("p3_discovery_first_worker_failure_projection_invalid")
   }
 }
 function captureModelStreamFailure(model, onFailure) {
@@ -1677,10 +1823,27 @@ async function startDiscoveryRuntime(workerOwnerId, resume) {
   let waitOutcomeCheckpointUsed = false
   let modelStartBarrierUsed = false
   let objectiveModelStreamCount = 0
-  const stateLoader = resume && mode === "resume-discovery" && ids.checkpointAfterWaitConsume === true
+  const stateLoader = resume && mode === "resume-discovery"
     ? async (statePool, lease, now, loaderOptions) => {
-      const state = await loadCanonicalTurnState(statePool, lease, now, loaderOptions)
-      if (!waitOutcomeCheckpointUsed && lease.turnId === ids.turnId && loaderOptions?.consumeWaitOutcomes === true) {
+      say("P3_DISCOVERY_RECOVERY_STAGE state_loader_entered")
+      let stateLoadFailed = false
+      let state
+      try {
+        state = await loadCanonicalTurnState(statePool, lease, now, {
+          ...loaderOptions,
+          reportRecoveryStage(stage) {
+            if (!DISCOVERY_RECOVERY_STAGES.has(stage)) return
+            if (stage === "state_load_failed") stateLoadFailed = true
+            say(`P3_DISCOVERY_RECOVERY_STAGE ${stage}`)
+          },
+        })
+      } catch (error) {
+        if (!stateLoadFailed) say("P3_DISCOVERY_RECOVERY_STAGE state_load_failed")
+        throw error
+      }
+      say("P3_DISCOVERY_RECOVERY_STAGE state_loader_returned")
+      if (ids.checkpointAfterWaitConsume === true && !waitOutcomeCheckpointUsed
+        && lease.turnId === ids.turnId && loaderOptions?.consumeWaitOutcomes === true) {
         waitOutcomeCheckpointUsed = true
         say("P3_DISCOVERY_WAIT_OUTCOME_COMMITTED")
         await waitForCommand("continue-after-wait-outcome-commit")
@@ -1715,6 +1878,7 @@ async function startDiscoveryRuntime(workerOwnerId, resume) {
     ...(stateLoader ? { stateLoader } : {}),
     ...(turnEngineStoreFactory ? { turnEngineStoreFactory } : {}),
     modelRuntimeFactory() {
+      if (resume && mode === "resume-discovery") say("P3_DISCOVERY_MODEL_FACTORY_ENTERED")
       let modelRounds = 0
       let checkingArchivedScoutWait = false
       const adapter = {
@@ -2861,32 +3025,41 @@ async function runSecondWorker() {
 }
 async function runDiscoveryFirstWorker() {
   const ownerId = "p3-process-restart-discovery-worker-" + process.pid
+  discoveryFirstWorkerPhase = "runtime_start"
   const runtime = await startDiscoveryRuntime(ownerId, false)
+  discoveryFirstWorkerPhase = "bootstrap_start"
   const { createProductionWorkerBootstrap } = await import("../../queue/production-bootstrap.ts")
   bootstrap = await createProductionWorkerBootstrap({ pool, runtime, ownerId, turnRecoveryIntervalMs: 10,
     waitResolver: { intervalMs: 10, ownerId: "p3-process-restart-discovery-wait-resolver-" + process.pid },
     subagents: { intervalMs: 10, async execute() { throw new Error("p3_discovery_first_worker_must_not_execute_children") } } })
   const subagentWorker = bootstrap.subagents?.queue?.worker
   if (typeof subagentWorker?.pause !== "function") throw new Error("p3_discovery_first_worker_subagent_pause_unavailable")
+  discoveryFirstWorkerPhase = "child_queue_pause"
   await subagentWorker.pause()
   if (ids.objectiveStart === true) {
     const processOwners = [ownerId, "p3-process-restart-discovery-wait-resolver-" + process.pid]
+    discoveryFirstWorkerPhase = "turn_admission_query"
     const admitted = await pool.query(`SELECT "id" FROM "agent_turns" WHERE "id"=$1 AND "sessionId"=$2 AND "userId"=$3
       AND "source"='user' AND "executionMode"='canonical_task_graph'
       AND (("status"='queued' AND "leaseOwnerId" IS NULL)
         OR ("status"='in_progress' AND "leaseOwnerId"=ANY($4::text[]))
         OR ("status"='waiting_for_dependency' AND ("leaseOwnerId" IS NULL OR "leaseOwnerId"=ANY($4::text[]))))`,
     [ids.turnId, ids.sessionId, ids.userId, processOwners])
+    discoveryFirstWorkerPhase = "turn_admission_check"
     if (admitted.rows.length !== 1) throw new Error("p3_discovery_objective_start_turn_not_admitted")
   } else {
+    discoveryFirstWorkerPhase = "turn_fixture_activate"
     const activated = await pool.query(`UPDATE "agent_turns" SET "status" = 'queued', "completedAt" = NULL,
         "leaseOwnerId" = NULL, "leaseExpiresAt" = NULL, "leaseStartedAt" = NULL, "updatedAt" = CURRENT_TIMESTAMP
       WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3 AND "status" = 'waiting_for_user'`, [ids.turnId, ids.sessionId, ids.userId])
     if (activated.rowCount !== 1) throw new Error("p3_discovery_first_worker_fixture_turn_not_parked")
     const { enqueueTurn } = await import("../turns/turn-queue.ts")
+    discoveryFirstWorkerPhase = "turn_enqueue"
     await enqueueTurn(pool, bootstrap.turns.queue, { turnId: ids.turnId, sessionId: ids.sessionId, ownerId })
   }
+  discoveryFirstWorkerPhase = "parent_suspension_wait"
   await waitForDiscoveryParentSuspended(ownerId)
+  discoveryFirstWorkerPhase = "awaiting_stop"
   await waitForStop()
 }
 async function runDiscoverySecondWorker() {
@@ -3129,19 +3302,29 @@ async function runDiscoverySecondWorker() {
       let generation = null
       let errorName = null
       let errorCode = null
+      let job = source
+      let failure = null
       if (event === "stalled") {
         if (typeof source !== "string" || !source.startsWith(turnJobPrefix)) return
         generation = generationForJob({ id: source })
         if (generation === null) return
       } else if (event === "error") {
-        const name = source instanceof Error ? source.name : null
-        errorName = TURN_WORKER_ERROR_DIAGNOSTIC_NAMES.has(name) ? name : "other"
-        const code = record(source)?.code
-        errorCode = typeof code === "string" && TURN_WORKER_ERROR_DIAGNOSTIC_CODES.has(code) ? code : "other"
-      } else if (event !== "observer_attached") {
-        const payload = record(source?.data)
+        failure = source
+        errorName = safeTurnWorkerErrorName(failure)
+        errorCode = safeTurnWorkerErrorCodeCategory(failure)
+      } else if (event === "failed") {
+        const failed = record(source)
+        job = failed?.job
+        failure = failed?.error
+        errorName = safeTurnWorkerErrorName(failure)
+        errorCode = safeTurnWorkerErrorCodeCategory(failure)
+        const payload = record(job?.data)
         if (payload?.turnId !== ids.turnId || payload.sessionId !== ids.sessionId) return
-        generation = generationForJob(source)
+        generation = generationForJob(job)
+      } else if (event !== "observer_attached") {
+        const payload = record(job?.data)
+        if (payload?.turnId !== ids.turnId || payload.sessionId !== ids.sessionId) return
+        generation = generationForJob(job)
       }
       const workerState = turnWorker
       const opts = record(workerState?.opts) ?? {}
@@ -3169,7 +3352,7 @@ async function runDiscoverySecondWorker() {
     observeTurnWorker("observer_attached")
     turnWorker.on("active", job => observeTurnWorker("active", job))
     turnWorker.on("completed", job => observeTurnWorker("completed", job))
-    turnWorker.on("failed", job => observeTurnWorker("failed", job))
+    turnWorker.on("failed", (job, error) => observeTurnWorker("failed", { job, error }))
     // Observe Worker errors without adding a consuming listener or changing BullMQ's default error handling.
     turnWorker.on(errorMonitor, error => observeTurnWorker("error", error))
     turnWorker.on("stalled", (jobId, previousState) => {
@@ -3185,6 +3368,7 @@ try {
   assertPersistedGraphComparator()
   assertInitialPlanToolPair()
   assertSafeFailureCategoryProjection()
+  assertTurnWorkerErrorDiagnosticProjection()
   assertSourceProjectionDiagnostic()
   if (mode === "self-test") say("P3_FIXTURE_SELF_TEST_OK")
   else if (mode === "worker2-input-guard-self-test") {
@@ -3211,6 +3395,7 @@ try {
   }
   else throw new Error("p3_unknown_process_restart_mode")
 } catch (error) {
+  if (mode === "park-discovery") reportDiscoveryFirstWorkerFailure(error)
   if (mode === "resume-discovery" && ids.objectiveStart === true) {
     const source = record(error), cause = record(source?.cause)
     const errorNames = new Set(["AssertionError", "CoordinationError", "Error", "TypeError", "RangeError",
@@ -3222,12 +3407,29 @@ try {
       causeName: cause ? errorName(cause) : "none", causeCodePresent: typeof cause?.code === "string",
     }))
   }
-  process.stderr.write((error instanceof Error ? error.stack ?? error.message : String(error)) + "\n"); process.exitCode = 1
+  process.stderr.write(mode === "park-discovery" ? "p3_discovery_first_worker_failed\n"
+    : (error instanceof Error ? error.stack ?? error.message : String(error)) + "\n"); process.exitCode = 1
   process.stdin.off("data", onStdinData); process.stdin.pause(); process.stdin.destroy()
 } finally {
-  try { if (selectedJobWorker) await selectedJobWorker.close() } catch (error) { process.stderr.write("p3_selected_job_worker_close_failed:" + String(error) + "\n"); process.exitCode = 1 }
-  try { if (bootstrap) await bootstrap.close() } catch (error) { process.stderr.write("p3_bootstrap_close_failed:" + String(error) + "\n"); process.exitCode = 1 }
-  try { await pool.end() } catch (error) { process.stderr.write("p3_pool_end_failed:" + String(error) + "\n"); process.exitCode = 1 }
+  try { if (selectedJobWorker) await selectedJobWorker.close() } catch (error) {
+    if (mode === "park-discovery") reportDiscoveryFirstWorkerFailure(error, "selected_job_worker_close")
+    process.stderr.write(mode === "park-discovery" ? "p3_discovery_first_worker_cleanup_failed\n" : "p3_selected_job_worker_close_failed:" + String(error) + "\n")
+    process.exitCode = 1
+  }
+  try { if (bootstrap) await bootstrap.close() } catch (error) {
+    if (mode === "park-discovery") reportDiscoveryFirstWorkerFailure(error, "bootstrap_close")
+    process.stderr.write(mode === "park-discovery" ? "p3_discovery_first_worker_cleanup_failed\n" : "p3_bootstrap_close_failed:" + String(error) + "\n")
+    process.exitCode = 1
+  }
+  try { await pool.end() } catch (error) {
+    if (mode === "park-discovery") reportDiscoveryFirstWorkerFailure(error, "pool_close")
+    process.stderr.write(mode === "park-discovery" ? "p3_discovery_first_worker_cleanup_failed\n" : "p3_pool_end_failed:" + String(error) + "\n")
+    process.exitCode = 1
+  }
   try { if (sharedRedisModule) await sharedRedisModule.closeSharedRedisConnections() }
-  catch (error) { process.stderr.write("p3_redis_close_failed:" + String(error) + "\n"); process.exitCode = 1 }
+  catch (error) {
+    if (mode === "park-discovery") reportDiscoveryFirstWorkerFailure(error, "redis_close")
+    process.stderr.write(mode === "park-discovery" ? "p3_discovery_first_worker_cleanup_failed\n" : "p3_redis_close_failed:" + String(error) + "\n")
+    process.exitCode = 1
+  }
 }

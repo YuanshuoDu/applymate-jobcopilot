@@ -3766,6 +3766,40 @@ describe("createCanonicalTurnRuntime", () => {
     expect(requestText).toContain("PRIVATE_DISCOVERY_PREFERENCE_SENTINEL")
   })
 
+  it("rebuilds the binding from the exact Turn envelope after the first Root is ensured", async () => {
+    const turnInput = { goal: "Find jobs", content: [{ type: "text", text: "Find jobs" }], clientMessageId: "discovery-rootless",
+      intent: { kind: "interactive_discovery_shortlist", version: 1 } }
+    const stateLoader = vi.fn(async () => state({ source: "user", executionMode: "canonical_task_graph", turnInput,
+      intent: { kind: "interactive_discovery_shortlist", version: 1 }, providerResultUnknownContextBinding: true }))
+    const modelRuntimeFactory = vi.fn(async (_input: Parameters<NonNullable<CanonicalTurnRuntimeOptions["modelRuntimeFactory"]>>[0]) => ({
+      adapter: model(() => [{ type: "text_delta", text: "done" }, { type: "completed", finishReason: "stop" }]), registry: {} as never, candidates: [],
+    }))
+    const exact = await taskGraphRootSurface(false, false, "agent.spawn", "agent.interrupt", true, turnInput, true, false, false,
+      { stateLoader, modelRuntimeFactory })
+    expect(exact.roots.ensure).toHaveBeenCalledOnce()
+    expect(stateLoader).toHaveBeenCalledOnce()
+    expect(modelRuntimeFactory).toHaveBeenCalledOnce()
+    expect(modelRuntimeFactory.mock.calls[0]?.[0].state).toMatchObject({ providerResultUnknownContextBinding: true })
+    expect(modelRuntimeFactory.mock.calls[0]?.[0].state).not.toHaveProperty("ordinaryObjectiveContextBinding")
+
+    const malformedModelRuntimeFactory = vi.fn(async (_input: Parameters<NonNullable<CanonicalTurnRuntimeOptions["modelRuntimeFactory"]>>[0]) => ({
+      adapter: model(() => [{ type: "text_delta", text: "done" }, { type: "completed", finishReason: "stop" }]), registry: {} as never, candidates: [],
+    }))
+    await taskGraphRootSurface(false, false, "agent.spawn", "agent.interrupt", true, { ...turnInput, clientSupplied: true }, true, false, false,
+      { stateLoader: async () => state({ source: "user", executionMode: "canonical_task_graph",
+        turnInput: { ...turnInput, clientSupplied: true }, intent: { kind: "interactive_discovery_shortlist", version: 1 },
+        providerResultUnknownContextBinding: true }), modelRuntimeFactory: malformedModelRuntimeFactory })
+    expect(malformedModelRuntimeFactory).toHaveBeenCalledOnce()
+    expect(malformedModelRuntimeFactory.mock.calls[0]?.[0].state).not.toHaveProperty("providerResultUnknownContextBinding")
+
+    const mismatchedRootModelFactory = vi.fn(modelRuntimeFactory)
+    await expect(taskGraphRootSurface(false, false, "agent.spawn", "agent.interrupt", true, turnInput, true, false, false,
+      { stateLoader: async () => state({ source: "user", executionMode: "canonical_task_graph", turnInput,
+        intent: { kind: "interactive_discovery_shortlist", version: 1 }, rootTaskId: "foreign-root" }),
+        modelRuntimeFactory: mismatchedRootModelFactory })).rejects.toThrow("canonical_root_task_identity_mismatch")
+    expect(mismatchedRootModelFactory).not.toHaveBeenCalled()
+  })
+
   it("rejects a full Persona-bearing request at real Harness admission before provider fetch", async () => {
     let providerCalls = 0
     const providerFetch: HarnessFetch = async () => {

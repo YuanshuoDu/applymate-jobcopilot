@@ -7,7 +7,7 @@ import { buildCognitiveAgendaReceipt, COGNITIVE_AGENDA_EVENT_TYPE, COGNITIVE_AGE
 import type { ContextBlock, StepContext } from "../context/step-context-builder.js"
 import { TASK_GRAPH_OBJECTIVE_PROGRESS_OBSERVATION_ID, TASK_GRAPH_OBJECTIVE_PROGRESS_SCHEMA_VERSION } from "../context/task-graph-objective-progress.js"
 import { admitCommittedAgendaModelStart, admitPreAgendaStep, prepareCommittedAgendaStep, committedAgendaHasNoActiveWork, committedAgendaReceipt, committedModelStart,
-  readCommittedAgenda, readInputBoundStepAgenda, readStoredInputBoundStepAgenda, recheckCommittedAgenda,
+  lockCandidateAgendaSession, readCommittedAgenda, readInputBoundStepAgenda, readStoredInputBoundStepAgenda, recheckCommittedAgenda,
   resolveCommittedAgendaRetirement, revokeCommittedAgendaProof } from "./turn-committed-agenda-resume.js"
 
 const graphScopeLockMock = vi.hoisted(() => vi.fn(async (..._args: unknown[]) => ({})))
@@ -56,6 +56,16 @@ function fakeRows(rows: readonly unknown[]) {
 }
 
 describe("private committed Root agenda evidence", () => {
+  it("locks the Session before the Turn for an interactive-discovery resume candidate", async () => {
+    const { client, query } = fakeRows([{ id: scope.turnId }])
+    await expect(lockCandidateAgendaSession(client, { userId: scope.userId, sessionId: scope.sessionId, turnId: scope.turnId,
+      ownerId: "owner", leaseVersion: 1 }, false)).resolves.toBe(true)
+    expect(query.mock.calls[0]?.[0]).toContain(`turn."input"->'intent'->>'kind' = ANY($4::text[])`)
+    expect(query.mock.calls[0]?.[1]).toEqual([scope.turnId, scope.sessionId, scope.userId,
+      ["objective_task_graph_execution", "interactive_discovery_shortlist"]])
+    expect(query.mock.calls[1]?.[0]).toContain(`"id" = $1 AND "userId" = $2 FOR UPDATE`)
+  })
+
   it("rebinds the exact stored agenda and rejects a different committed content or causal event", async () => {
     const saved = readCommittedAgenda([agenda], scope, step)!
     expect(saved).toMatchObject({ eventId: agenda.id, startEventId: agenda.causationId, sequence: 10n })
