@@ -130,6 +130,8 @@ export {
   ModelRoleSchema,
   ModelToolCallSchema,
   ModelUsageSchema,
+  MODEL_USAGE_OBSERVATION_SCHEMA_VERSION,
+  ModelUsageObservationSchema,
 } from './model.js'
 export {
   PLAN_LEDGER_MAX_PERSISTED_NODES,
@@ -155,6 +157,7 @@ export type {
   ModelToolResultPart,
   ModelToolUsePart,
   ModelUsage,
+  ModelUsageObservation,
 } from './model.js'
 export {
   ANSWER_EVIDENCE_MAX_EXCERPT_CHARACTERS,
