@@ -10,13 +10,13 @@ import { lockTurnEngineOpenSession, lockTurnEngineOwnedTurn, type TurnEnginePool
 import { restoreToolCallState } from "./persisted-tool-call-state.js"
 import { parseModelCompletedReceipt } from "./model-completed-receipt.js"
 import { providerResultUnknownTurnInputKind } from "./provider-result-unknown-turn-input.js"
-import { interactiveDiscoveryItemEventMatchesScope, interactiveDiscoveryStepEventsMatchChain, interactiveDiscoveryStepItemsMatchLoadedTools, proveInteractiveDiscoveryOutputLifecycle, readInteractiveDiscoveryStepCausalProof } from "./interactive-discovery-completed-tool-batch-causal-proof.js"
+import { interactiveDiscoveryItemEventMatchesScope, interactiveDiscoveryStepEventsMatchChain, interactiveDiscoveryStepItemsMatchLoadedTools, proveInteractiveDiscoveryOutputLifecycle, readInteractiveDiscoveryStepCausalProof, type InteractiveDiscoveryCompletedToolBatchProofRejection } from "./interactive-discovery-completed-tool-batch-causal-proof.js"
 import type { TurnLease } from "./lease.js"
 
 type Row = Record<string, unknown>; type Client = Pick<pg.PoolClient, "query" | "release">
 type Scope = Readonly<{ userId: string; sessionId: string; turnId: string; rootTaskId: string }>; type Usage = Readonly<{ inputTokens: number; outputTokens: number; estimatedCostUsd: number }>; type Recovery = Readonly<{ toolCallCount: number; usage: Usage }>
 export type InteractiveDiscoveryRecoveryStage = "turn_input_ineligible" | "candidate_eligible" | "candidate_ineligible" | "owner_fence_rejected" | "root_fence_rejected" | "step_fence_rejected" | "causal_evidence_unavailable"
-  | "tool_batch_proof_rejected" | "context_binding_mismatch" | "step_write_conflict" | "step_event_conflict" | "tool_batch_recovered" | "pre_model_resume_rejected" | "state_load_failed" | "state_loaded" | "state_loader_entered" | "state_loader_returned"
+  | "tool_batch_proof_rejected" | InteractiveDiscoveryCompletedToolBatchProofRejection | "context_binding_mismatch" | "step_write_conflict" | "step_event_conflict" | "tool_batch_recovered" | "pre_model_resume_rejected" | "state_load_failed" | "state_loaded" | "state_loader_entered" | "state_loader_returned"
 export function safeInteractiveDiscoveryRecoveryReporter(callback?: (stage: InteractiveDiscoveryRecoveryStage) => unknown): (stage: InteractiveDiscoveryRecoveryStage) => void { return stage => { try { void Promise.resolve(callback?.(stage)).catch(() => undefined) } catch { /* Diagnostics never change recovery. */ } } }
 const DISCOVERY_SPECIAL_TOOLS = new Set(["agent.ask_user", "agent.wait", "wait_subagents"])
 
@@ -69,34 +69,34 @@ function sameStep(left: Row, right: Row): boolean {
 function proveCompletedToolBatch(input: {
   readonly scope: Scope; readonly step: Row; readonly items: readonly Row[]; readonly events: readonly Row[]
   readonly stepProofItems: readonly Row[]; readonly causalEvents: readonly Row[]; readonly agenda?: CognitiveAgendaReceipt
+  readonly reportStage: (stage: InteractiveDiscoveryRecoveryStage) => void
 }): (Recovery & { readonly stepId: string; readonly closeCauseId: string; readonly agendaEventId: string }) | null {
-  const { scope, step, items, events, stepProofItems, causalEvents, agenda } = input
+  const { scope, step, items, events, stepProofItems, causalEvents, agenda } = input, reject = (stage: InteractiveDiscoveryCompletedToolBatchProofRejection) => { input.reportStage(stage); return null }
   const stepId = step.id
   if (!identifier(stepId) || step.taskId !== scope.rootTaskId || Number(step.attempt) !== 1 || step.status !== "streaming"
     || step.finishReason != null || step.errorCode != null || step.completedAt != null || step.providerResponseId != null
     || step.providerConversationId != null || step.inputTokens == null || step.outputTokens == null || step.estimatedCostUsd == null
     || Number(step.inputTokens) !== 0 || Number(step.outputTokens) !== 0 || Number(step.estimatedCostUsd) !== 0
     || !agenda?.resumeFence || agenda.stepId !== stepId || agenda.resumeFence.inputThroughSequence !== String(step.inputThroughSequence)
-    || !isDeepStrictEqual(agenda.resumeFence.consumedInputIds, step.consumedInputIds)) return null
+    || !isDeepStrictEqual(agenda.resumeFence.consumedInputIds, step.consumedInputIds)) return reject("tool_batch_step_fence_rejected")
   const agendaKey = cognitiveAgendaReceiptIdempotencyKey(stepId)
-  if (!agendaKey) return null
+  if (!agendaKey) return reject("tool_batch_agenda_rejected")
   const agendaRows = rowsFor(events, COGNITIVE_AGENDA_EVENT_TYPE, stepId, agendaKey, scope, stepId)
   const agendaEvent = agendaRows[0]
-  if (agendaRows.length !== 1 || !agendaEvent || !scopedEvent(agendaEvent, COGNITIVE_AGENDA_EVENT_TYPE, stepId, agendaKey, scope, null)) return null
+  if (agendaRows.length !== 1 || !agendaEvent || !scopedEvent(agendaEvent, COGNITIVE_AGENDA_EVENT_TYPE, stepId, agendaKey, scope, null)) return reject("tool_batch_agenda_rejected")
   const parsedAgenda = parseCognitiveAgendaReceipt(eventPayload(agendaEvent), { sessionId: scope.sessionId, turnId: scope.turnId, taskId: scope.rootTaskId, stepId })
-  if (!parsedAgenda || !isDeepStrictEqual(parsedAgenda, agenda)) return null
-
+  if (!parsedAgenda || !isDeepStrictEqual(parsedAgenda, agenda)) return reject("tool_batch_agenda_rejected")
   const stepStarts = rowsFor(events, "step.started", stepId, `step-started:${stepId}`, scope, stepId)
   const stepStart = stepStarts[0], stepStartPayload = stepStart && eventPayload(stepStart)
   if (stepStarts.length !== 1 || !stepStart || !scopedEvent(stepStart, "step.started", stepId, `step-started:${stepId}`, scope, null)
     || !exactKeys(stepStartPayload, ["stepId", "ordinal", "taskId"]) || stepStartPayload.stepId !== stepId
-    || stepStartPayload.taskId !== scope.rootTaskId || stepStartPayload.ordinal !== step.ordinal || agendaEvent.causationId !== stepStart.id) return null
+    || stepStartPayload.taskId !== scope.rootTaskId || stepStartPayload.ordinal !== step.ordinal || agendaEvent.causationId !== stepStart.id) return reject("tool_batch_step_start_rejected")
 
   const starts = rowsFor(events, "model.started", stepId, `model-started:${stepId}`, scope, stepId)
   const completions = rowsFor(events, "model.completed", stepId, `model-completed:${stepId}`, scope, stepId)
   const usages = rowsFor(events, "model.usage", stepId, `model-usage:${stepId}`, scope, stepId)
   const failures = rowsFor(events, "model.failed", stepId, `model-failed:${stepId}`, scope, stepId)
-  if (starts.length !== 1 || completions.length !== 1 || usages.length !== 1 || failures.length !== 0) return null
+  if (starts.length !== 1 || completions.length !== 1 || usages.length !== 1 || failures.length !== 0) return reject("tool_batch_model_receipts_rejected")
   const started = starts[0]!, completed = completions[0]!, usageEvent = usages[0]!
   const profile = object(step.modelProfileSnapshot), startedPayload = eventPayload(started), usagePayload = eventPayload(usageEvent)
   const completedReceipt = parseModelCompletedReceipt(eventPayload(completed))
@@ -112,27 +112,27 @@ function proveCompletedToolBatch(input: {
     || completionKeys?.length !== 4
     || !scopedEvent(usageEvent, "model.usage", stepId, `model-usage:${stepId}`, scope, null)
     || !exactKeys(usagePayload, ["provider", "model", "usage", "taskId"]) || usagePayload.taskId !== scope.rootTaskId
-    || usagePayload.provider !== startedPayload.provider || usagePayload.model !== startedPayload.model) return null
+    || usagePayload.provider !== startedPayload.provider || usagePayload.model !== startedPayload.model) return reject("tool_batch_model_receipts_rejected")
   const usage = validUsage(usagePayload.usage)
-  if (!usage || started.causationId !== agendaEvent.id || completed.causationId !== started.id || usageEvent.causationId !== completed.id) return null
+  if (!usage || started.causationId !== agendaEvent.id || completed.causationId !== started.id || usageEvent.causationId !== completed.id) return reject("tool_batch_model_usage_rejected")
   const startSequence = sequence(stepStart.sequence), agendaSequence = sequence(agendaEvent.sequence), modelStartSequence = sequence(started.sequence)
   const completionSequence = sequence(completed.sequence), usageSequence = sequence(usageEvent.sequence)
   if (!startSequence || !agendaSequence || !modelStartSequence || !completionSequence || !usageSequence
-    || startSequence >= agendaSequence || agendaSequence >= modelStartSequence || modelStartSequence >= completionSequence || completionSequence >= usageSequence) return null
+    || startSequence >= agendaSequence || agendaSequence >= modelStartSequence || modelStartSequence >= completionSequence || completionSequence >= usageSequence) return reject("tool_batch_model_usage_rejected")
 
   const calls = items.filter(item => item.stepId === stepId && item.type === "tool_call")
   const results = items.filter(item => item.stepId === stepId && item.type === "tool_result")
   const stepItems = stepProofItems
   const loadedToolItems = items.filter(item => item.stepId === stepId && (item.type === "tool_call" || item.type === "tool_result"))
-  if (!interactiveDiscoveryStepItemsMatchLoadedTools(stepItems, loadedToolItems, scope.rootTaskId)) return null
+  if (!interactiveDiscoveryStepItemsMatchLoadedTools(stepItems, loadedToolItems, scope.rootTaskId)) return reject("tool_batch_output_lifecycle_rejected")
   const output = proveInteractiveDiscoveryOutputLifecycle({ items: stepItems, events, scope, stepId, usageEvent, usageSequence })
-  if (!output) return null
-  if (calls.length !== completedReceipt.toolCallCount || results.length !== calls.length) return null
+  if (!output) return reject("tool_batch_output_lifecycle_rejected")
+  if (calls.length !== completedReceipt.toolCallCount || results.length !== calls.length) return reject("tool_batch_call_inventory_rejected")
   const orderedCalls = calls.map(callItem => {
     const starts = itemEvents(events, "item.started", callItem, scope, `item-started:${callItem.id}`)
     return { callItem, start: starts[0], count: starts.length, sequence: sequence(starts[0]?.sequence) }
   })
-  if (orderedCalls.some(call => call.count !== 1 || !call.start || !call.sequence)) return null
+  if (orderedCalls.some(call => call.count !== 1 || !call.start || !call.sequence)) return reject("tool_batch_call_inventory_rejected")
   orderedCalls.sort((left, right) => left.sequence! < right.sequence! ? -1 : left.sequence! > right.sequence! ? 1 : 0)
   const restored = restoreToolCallState(items, events)
   const callIds = new Set<string>(), resultCloseEvents: Array<{ id: string; sequence: bigint }> = []
@@ -144,16 +144,16 @@ function proveCompletedToolBatch(input: {
     if (callItem.taskId !== scope.rootTaskId || callItem.status !== "completed" || callItem.phase !== null || Number(callItem.revision) !== 2
       || !identifier(callItem.id) || callItem.stepId !== stepId || !exactKeys(call, ["toolCallId", "toolName", "toolVersion", "status", "errorCode", "input"])
       || !identifier(callId) || callIds.has(callId) || !identifier(toolName) || DISCOVERY_SPECIAL_TOOLS.has(toolName)
-      || call.toolVersion !== "1" || call.status !== "completed" || call.errorCode !== null || !object(call.input)) return null
+      || call.toolVersion !== "1" || call.status !== "completed" || call.errorCode !== null || !object(call.input)) return reject("tool_batch_call_item_rejected")
     callIds.add(callId)
     const matches = results.filter(result => object(result.content)?.toolCallId === callId)
     const resultItem = matches[0], result = object(resultItem?.content)
     if (matches.length !== 1 || !resultItem || resultItem.taskId !== scope.rootTaskId || resultItem.stepId !== stepId
       || resultItem.status !== "completed" || resultItem.phase !== null || Number(resultItem.revision) !== 2 || !identifier(resultItem.id)
-      || !exactKeys(result, ["toolCallId", "output", "errorCode"]) || result.toolCallId !== callId || result.errorCode !== null) return null
+      || !exactKeys(result, ["toolCallId", "output", "errorCode"]) || result.toolCallId !== callId || result.errorCode !== null) return reject("tool_batch_result_item_rejected")
     const recovered = restored.observations.filter(observation => observation.id === `tool-result:${callId}`)
     if (recovered.length !== 1 || !isDeepStrictEqual(object(recovered[0]!.content)?.output, result.output)
-      || restored.pending.some(pending => pending.stepId === stepId && pending.call.id === callId)) return null
+      || restored.pending.some(pending => pending.stepId === stepId && pending.call.id === callId)) return reject("tool_batch_result_item_rejected")
 
     const callStarted = [ordered.start!]
     const callCompleted = itemEvents(events, "item.completed", callItem, scope, `tool-call-completed:${callId}:${callItem.id}:2`)
@@ -164,7 +164,7 @@ function proveCompletedToolBatch(input: {
     const resultStarted = itemEvents(events, "item.started", resultItem, scope, `item-started:${resultItem.id}`)
     const resultCompleted = itemEvents(events, "item.completed", resultItem, scope, `tool-result-completed:${callId}:${resultItem.id}:2`)
     if (callStarted.length !== 1 || callCompleted.length !== 1 || toolStarted.length !== 1 || toolCompleted.length !== 1
-      || resultStarted.length !== 1 || resultCompleted.length !== 1) return null
+      || resultStarted.length !== 1 || resultCompleted.length !== 1) return reject("tool_batch_item_lifecycle_rejected")
     const callStartEvent = callStarted[0]!, callDoneEvent = callCompleted[0]!, toolStartEvent = toolStarted[0]!, toolDoneEvent = toolCompleted[0]!
     const resultStartEvent = resultStarted[0]!, resultDoneEvent = resultCompleted[0]!
     if (!interactiveDiscoveryItemEventMatchesScope(callStartEvent, "item.started", callItem, scope, `item-started:${callItem.id}`)
@@ -179,19 +179,19 @@ function proveCompletedToolBatch(input: {
       || eventPayload(toolDoneEvent)?.taskId !== scope.rootTaskId || !interactiveDiscoveryItemEventMatchesScope(resultStartEvent, "item.started", resultItem, scope, `item-started:${resultItem.id}`)
       || resultStartEvent.payload !== null || !interactiveDiscoveryItemEventMatchesScope(resultDoneEvent, "item.completed", resultItem, scope, `tool-result-completed:${callId}:${resultItem.id}:2`)
       || resultDoneEvent.payload !== null || toolStartEvent.causationId !== callStartEvent.id || callDoneEvent.causationId !== toolStartEvent.id
-      || toolDoneEvent.causationId !== callDoneEvent.id || resultStartEvent.causationId !== toolDoneEvent.id || resultDoneEvent.causationId !== resultStartEvent.id) return null
+      || toolDoneEvent.causationId !== callDoneEvent.id || resultStartEvent.causationId !== toolDoneEvent.id || resultDoneEvent.causationId !== resultStartEvent.id) return reject("tool_batch_item_lifecycle_rejected")
     const sequences = [callStartEvent, toolStartEvent, callDoneEvent, toolDoneEvent, resultStartEvent, resultDoneEvent].map(event => sequence(event.sequence))
     if (sequences.some(value => value === null) || sequences[0]! <= expectedCauseSequence || callStartEvent.causationId !== expectedCauseId || sequences[0]! >= sequences[1]!
-      || sequences[1]! >= sequences[2]! || sequences[2]! >= sequences[3]! || sequences[3]! >= sequences[4]! || sequences[4]! >= sequences[5]!) return null
+      || sequences[1]! >= sequences[2]! || sequences[2]! >= sequences[3]! || sequences[3]! >= sequences[4]! || sequences[4]! >= sequences[5]!) return reject("tool_batch_causal_chain_rejected")
     lifecycleEvents.push(callStartEvent, toolStartEvent, callDoneEvent, toolDoneEvent, resultStartEvent, resultDoneEvent)
     expectedCauseId = resultDoneEvent.id as string
     expectedCauseSequence = sequences[5]!
     resultCloseEvents.push({ id: String(resultDoneEvent.id), sequence: sequences[5]! })
   }
-  if (results.length !== callIds.size || events.some(event => event.type === "tool_call.failed" && event.eventItemStepId === stepId)) return null
+  if (results.length !== callIds.size || events.some(event => event.type === "tool_call.failed" && event.eventItemStepId === stepId)) return reject("tool_batch_close_evidence_rejected")
   const closes = rowsFor(events, "step.completed", stepId, `step-completed:${stepId}`, scope, stepId)
-  if (closes.length !== 0 || resultCloseEvents.length !== calls.length || resultCloseEvents.some(value => value.sequence <= usageSequence)) return null
-  if (!interactiveDiscoveryStepEventsMatchChain(causalEvents, lifecycleEvents)) return null
+  if (closes.length !== 0 || resultCloseEvents.length !== calls.length || resultCloseEvents.some(value => value.sequence <= usageSequence)) return reject("tool_batch_close_evidence_rejected")
+  if (!interactiveDiscoveryStepEventsMatchChain(causalEvents, lifecycleEvents)) return reject("tool_batch_causal_chain_rejected")
   const lastResult = resultCloseEvents.reduce((latest, candidate) => candidate.sequence > latest.sequence ? candidate : latest)
   return { stepId, toolCallCount: calls.length, usage, closeCauseId: lastResult.id, agendaEventId: agendaEvent.id as string }
 }
@@ -229,7 +229,7 @@ export async function recoverInteractiveDiscoveryCompletedToolBatch(input: {
   const causalProof = await readInteractiveDiscoveryStepCausalProof(client, { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId }, step.id)
   if (!causalProof) { reportStage("causal_evidence_unavailable"); return null }
   const proof = proveCompletedToolBatch({ scope: { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId },
-    step: current, items, events, stepProofItems: causalProof.items, causalEvents: causalProof.events, agenda })
+    step: current, items, events, stepProofItems: causalProof.items, causalEvents: causalProof.events, agenda, reportStage })
   if (!proof) { reportStage("tool_batch_proof_rejected"); return null }
   const digest = await readAgendaContextBindingDigest(client, { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId, stepId: proof.stepId }, proof.stepId,
     proof.agendaEventId)

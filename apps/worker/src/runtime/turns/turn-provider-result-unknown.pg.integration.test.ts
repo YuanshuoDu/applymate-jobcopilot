@@ -49,6 +49,9 @@ const safeAckFailures = new Set(["ACK_PHASE_FAILURE_TERMINAL_COMMITTED", "ACK_PH
 const safeCompletedRecoveryPhases = new Set(["model_factory_called", "model_factory_not_called", "stream_entered", "restored_result_missing", "restored_result_verified"])
 const safeCompletedRecoveryStages = new Set(["state_loader_entered", "state_loader_returned", "turn_input_ineligible", "candidate_eligible", "candidate_ineligible",
   "owner_fence_rejected", "root_fence_rejected", "step_fence_rejected", "causal_evidence_unavailable", "tool_batch_proof_rejected",
+  "tool_batch_step_fence_rejected", "tool_batch_agenda_rejected", "tool_batch_step_start_rejected", "tool_batch_model_receipts_rejected",
+  "tool_batch_model_usage_rejected", "tool_batch_output_lifecycle_rejected", "tool_batch_call_inventory_rejected", "tool_batch_call_item_rejected",
+  "tool_batch_result_item_rejected", "tool_batch_item_lifecycle_rejected", "tool_batch_causal_chain_rejected", "tool_batch_close_evidence_rejected",
   "context_binding_mismatch", "step_write_conflict", "step_event_conflict", "tool_batch_recovered", "pre_model_resume_rejected", "state_load_failed", "state_loaded"])
 const safeCompletedRecoveryFailures = new Set(["database", "persistence_conflict", "step_conflict", "step_event_conflict", "provider_result_unknown", "commit_unconfirmed",
   "pre_model_resume_rejected", "turn_not_owned", "turn_input_invalid", "error"])

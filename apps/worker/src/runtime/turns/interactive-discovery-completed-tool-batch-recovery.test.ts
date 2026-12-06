@@ -146,7 +146,7 @@ describe("completed interactive discovery tool-batch recovery", () => {
     await expect(recoverInteractiveDiscoveryCompletedToolBatch({ client: proofRejected.client as never, pool: {} as never, lease: proofRejected.lease,
       turn: proofRejected.turn, rootTaskId: scope.rootTaskId, step: proofRejected.step, steps: [proofRejected.step], items: proofRejected.items,
       events: proofRejected.events, agenda: proofRejected.agenda as never, now: new Date(), reportStage: stage => proofStages.push(stage) })).resolves.toBeNull()
-    expect(proofStages).toEqual(["tool_batch_proof_rejected"])
+    expect(proofStages).toEqual(["tool_batch_model_usage_rejected", "tool_batch_proof_rejected"])
 
     const bindingRejected = fixture(), bindingStages: string[] = []
     mocks.binding.mockResolvedValueOnce("")

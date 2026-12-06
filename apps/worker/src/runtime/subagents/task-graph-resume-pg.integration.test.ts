@@ -16199,7 +16199,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         JOIN "sub_agent_tasks" AS root ON root."id"=turn."rootTaskId" AND root."sessionId"=turn."sessionId"
           AND root."turnId"=turn."id" AND root."rootTaskId"=root."id" AND root."parentTaskId" IS NULL
           AND root."role"='orchestrator' AND root."taskType"='root'
-        JOIN LATERAL (SELECT "id", "ordinal", "attempt", "status" FROM "agent_steps"
+        JOIN LATERAL (SELECT "id", "ordinal", "attempt", "status", "errorCode", "finishReason", "completedAt" FROM "agent_steps"
           WHERE "sessionId"=turn."sessionId" AND "turnId"=turn."id" AND "taskId"=turn."rootTaskId"
           ORDER BY "ordinal" DESC, "attempt" DESC LIMIT 1) AS step ON true
         WHERE turn."id"=$1 AND turn."sessionId"=$3 AND turn."userId"=$2 AND turn."rootTaskId"=$4
