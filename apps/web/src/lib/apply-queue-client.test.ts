@@ -410,8 +410,7 @@ describe("apply queue submission recovery check", () => {
       constraintHash: identity.constraintHash, workerTaskId: identity.workerTaskId } };
     const outboxRows = vi.fn().mockResolvedValue([privateIntent]);
     const events = vi.fn().mockResolvedValue([event]);
-    const tx = { agentOutbox: { findMany: outboxRows }, applicationTaskEvent: { findMany: events } }
-      as unknown as Parameters<typeof resolveExistingSubmitIntent>[0];
+    const tx = { agentOutbox: { findMany: outboxRows }, applicationTaskEvent: { findMany: events } } as unknown as Parameters<typeof resolveExistingSubmitIntent>[0];
 
     await expect(resolveExistingSubmitIntent(tx, intent)).resolves.toBe(identity.workerTaskId);
   });
@@ -425,8 +424,7 @@ describe("apply queue submission recovery check", () => {
       constraintHash: identity.constraintHash, workerTaskId: identity.workerTaskId };
     const outboxRows = vi.fn();
     const events = vi.fn();
-    const tx = { agentOutbox: { findMany: outboxRows }, applicationTaskEvent: { findMany: events } }
-      as unknown as Parameters<typeof resolveExistingSubmitIntent>[0];
+    const tx = { agentOutbox: { findMany: outboxRows }, applicationTaskEvent: { findMany: events } } as unknown as Parameters<typeof resolveExistingSubmitIntent>[0];
 
     outboxRows.mockResolvedValueOnce([intent, privateIntent]);
     events.mockResolvedValueOnce([{ data: eventData }]);
