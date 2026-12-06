@@ -128,7 +128,7 @@ function validOutcome(value: Row, waitId: string, mode: string, targets: readonl
   })) return false
   const terminal = tasks.filter((task): task is Row => !!task && typeof task.status === "string" && TERMINAL.has(task.status))
     .map(task => String(task.taskId)).sort()
-  return terminal.length > 0 && canonicalJson(terminal) === canonicalJson(matched)
+  return matched.every(id => terminal.includes(id)) && (mode !== "all" || canonicalJson(terminal) === canonicalJson(matched))
     && (mode !== "all" || matched.length === targets.length)
 }
 
@@ -151,8 +151,8 @@ export function readCommittedAgendaWaitProof(row: Row, scope: Scope, stepId: str
   const resolvedAt = row.resolvedAt === null ? null : timestamp(row.resolvedAt), consumedAt = timestamp(row.consumedAt)
   if (createdAt === null || deadlineAt === null || suspendedAt === null || (resolvedAt === null && row.resolvedAt !== null) || consumedAt === null
     || deadlineAt !== createdAt + Number(request.timeoutMs)
-    || suspendedAt < createdAt || suspendedAt > deadlineAt
-    || (resolvedAt !== null && (resolvedAt < createdAt || resolvedAt > deadlineAt))
+    || suspendedAt < createdAt || (suspendedAt > deadlineAt && resolvedAt === null)
+    || (resolvedAt !== null && (resolvedAt < createdAt || resolvedAt >= deadlineAt))
     || consumedAt < suspendedAt || (resolvedAt !== null && consumedAt < resolvedAt)
     || !validOutcome(outcome, row.id, String(mode), targets, matched, scope.rootTaskId)) return null
   let receipt: string
