@@ -21284,6 +21284,15 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       ])
       const allowedModules = new Set(["tsx", "bullmq", "pg", "ioredis", "@jobcopilot/agent-protocol"])
       const names = new Map<string, number>(), codes = new Map<string, number>(), fixtureCodes = new Map<string, number>()
+      const fixtureDiagnostics: Record<string, boolean> = {}
+      const successiveUnknownDiagnosticKeys = [
+        "turnFailed", "turnErrorUnknown", "rootFailed", "rootErrorUnknown", "stepFailed", "stepErrorUnknown",
+        "oneModelStart", "startEventPresent", "noModelCompletion", "noUsage", "noModelFailure", "oneReceipt",
+        "replacementLeasePresent", "receiptSchemaValid", "receiptUserMatches", "receiptSessionMatches",
+        "receiptTurnMatches", "receiptRootMatches", "receiptStepMatches", "receiptOwnerMatchesLease",
+        "receiptLeaseMatches", "agendaEventPresent", "contextDigestValid", "receiptStartMatches",
+        "noFailureEventReference", "usageUnknown", "noProviderReplay", "noBerlinPlan",
+      ] as const
       const observedPhases: string[] = []
       let moduleName = "none", sourceFrame = "none"
       const add = (counts: Map<string, number>, value: string) => counts.set(value, Math.min(3, (counts.get(value) ?? 0) + 1))
@@ -21325,6 +21334,15 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         if (code && allowedCodes.has(code[1]!)) add(codes, code[1]!)
         const fixtureCode = line.match(/\b(p3_[a-z0-9_]{1,80})\b/i)
         if (fixtureCode) add(fixtureCodes, fixtureCode[1]!.toLowerCase())
+        const successiveDiagnostic = line.match(/\bp3_successive_replan_unknown_terminal_invalid\s+(\{.*\})$/)
+        if (successiveDiagnostic) {
+          try {
+            const parsed = record(JSON.parse(successiveDiagnostic[1]!))
+            for (const key of successiveUnknownDiagnosticKeys) {
+              if (typeof parsed[key] === "boolean") fixtureDiagnostics[key] = parsed[key] as boolean
+            }
+          } catch { /* Malformed diagnostic data is omitted. */ }
+        }
         if (moduleName === "none") {
           const missing = line.match(/Cannot find (?:package|module) ['"]([^'"]{1,100})['"]/)
           if (missing) moduleName = allowedModules.has(missing[1]!) ? missing[1]! : "other"
@@ -21338,7 +21356,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         phase, observedPhases: observedPhases.slice(0, 8),
         exitCode: child.exitCode, stdoutLineCount: child.output.length,
         stderrLineCount: child.errors.length, errorNames: Object.fromEntries(names), errorCodes: Object.fromEntries(codes),
-        fixtureCodes: Object.fromEntries(fixtureCodes), missingModule: moduleName, firstWorkerFrame: sourceFrame,
+        fixtureCodes: Object.fromEntries(fixtureCodes), fixtureDiagnostics: { ...fixtureDiagnostics },
+        missingModule: moduleName, firstWorkerFrame: sourceFrame,
       }
     }
     const waitForStartupMarker = async (child: ProcessFixtureChild, prefix: string, timeoutMs: number) => {

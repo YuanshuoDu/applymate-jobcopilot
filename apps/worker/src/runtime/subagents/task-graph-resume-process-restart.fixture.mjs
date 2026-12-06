@@ -2371,21 +2371,28 @@ async function waitForSuccessiveUnknownTerminal(rootTaskId, timeoutMs = 90_000) 
     if (row?.turnStatus === "failed") {
       const receipt = record(row.receipt)
       const lease = successiveRootLease
-      const exact = row.turnError === "provider_result_unknown" && row.rootStatus === "failed"
-        && row.rootError === "provider_result_unknown" && row.stepStatus === "failed" && row.stepError === "provider_result_unknown"
-        && row.modelStarts === 1 && typeof row.modelStartedEventId === "string" && row.modelCompletions === 0
-        && row.modelUsageEvents === 0 && row.modelFailures === 0 && row.receiptCount === 1 && !!lease
-        && receipt?.schemaVersion === "agent-harness.v2.provider-result-unknown.v1"
-        && receipt.userId === ids.userId && receipt.sessionId === ids.sessionId && receipt.turnId === ids.turnId
-        && receipt.rootTaskId === rootTaskId && receipt.stepId === row.stepId
-        && receipt.terminalOwnerId === lease.ownerId && Number(receipt.terminalLeaseVersion) === lease.leaseVersion
-        && typeof receipt.agendaEventId === "string" && receipt.agendaEventId.length > 0
-        && typeof receipt.contextDigest === "string" && /^[a-f0-9]{64}$/.test(receipt.contextDigest)
-        && receipt.modelStartedEventId === row.modelStartedEventId && receipt.modelFailedEventId === null
-        && receipt.usage === "unknown"
       const berlinPlans = await countSuccessiveBerlinPlans(rootTaskId)
-      if (!exact || successiveRootProviderRequests !== 0 || berlinPlans !== 0) {
-        throw new Error("p3_successive_replan_unknown_terminal_invalid")
+      const evidence = {
+        turnFailed: row.turnStatus === "failed", turnErrorUnknown: row.turnError === "provider_result_unknown",
+        rootFailed: row.rootStatus === "failed", rootErrorUnknown: row.rootError === "provider_result_unknown",
+        stepFailed: row.stepStatus === "failed", stepErrorUnknown: row.stepError === "provider_result_unknown",
+        oneModelStart: row.modelStarts === 1, startEventPresent: typeof row.modelStartedEventId === "string",
+        noModelCompletion: row.modelCompletions === 0, noUsage: row.modelUsageEvents === 0, noModelFailure: row.modelFailures === 0,
+        oneReceipt: row.receiptCount === 1, replacementLeasePresent: !!lease,
+        receiptSchemaValid: receipt?.schemaVersion === "agent-harness.v2.provider-result-unknown.v1",
+        receiptUserMatches: receipt?.userId === ids.userId, receiptSessionMatches: receipt?.sessionId === ids.sessionId,
+        receiptTurnMatches: receipt?.turnId === ids.turnId, receiptRootMatches: receipt?.rootTaskId === rootTaskId,
+        receiptStepMatches: receipt?.stepId === row.stepId,
+        receiptOwnerMatchesLease: !!lease && receipt?.terminalOwnerId === lease.ownerId,
+        receiptLeaseMatches: !!lease && Number(receipt?.terminalLeaseVersion) === lease.leaseVersion,
+        agendaEventPresent: typeof receipt?.agendaEventId === "string" && receipt.agendaEventId.length > 0,
+        contextDigestValid: typeof receipt?.contextDigest === "string" && /^[a-f0-9]{64}$/.test(receipt.contextDigest),
+        receiptStartMatches: receipt?.modelStartedEventId === row.modelStartedEventId,
+        noFailureEventReference: receipt?.modelFailedEventId === null, usageUnknown: receipt?.usage === "unknown",
+        noProviderReplay: successiveRootProviderRequests === 0, noBerlinPlan: berlinPlans === 0,
+      }
+      if (Object.values(evidence).some(value => !value)) {
+        throw new Error("p3_successive_replan_unknown_terminal_invalid " + JSON.stringify(evidence))
       }
       return { terminalStatePersisted: true, exactStepReceipt: true, receiptMatchesReplacementLease: true,
         modelStartHasNoResult: true, usageUnknown: true, noProviderReplay: true, noBerlinPlan: true }
