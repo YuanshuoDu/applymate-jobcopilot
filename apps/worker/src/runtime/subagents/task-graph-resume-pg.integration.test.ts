@@ -15438,7 +15438,15 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         ])
       } catch (error) {
         const failure = waitForTurnStatusFailureDiagnostic(error)
-        throw new Error(`objectiveTurnFailure=${JSON.stringify(failure)}; objectiveWorkerFailure=${JSON.stringify(objectiveRestartFailureProjection(workerThree))}`)
+        let progress = JSON.stringify({ available: false })
+        try {
+          const rawProgress = await turnProgressDiagnostics(pool!, value.turnId, DISCOVERY_RESTART_WAIT_CALL_ID, [
+            DISCOVERY_RESTART_ANALYST_PLAN_CALL_ID, DISCOVERY_RESTART_ANALYST_WAIT_CALL_ID,
+          ])
+          progress = compactTurnProgressDiagnostics(rawProgress, 2_400)
+        } catch { /* Keep the bounded status projection if diagnostic reads fail. */ }
+        const workerEvents = processDiscoveryTurnWorkerDiagnostics(undefined, workerThree).slice(-8)
+        throw new Error(`objectiveTurnFailure=${JSON.stringify(failure)}; objectiveWorkerFailure=${JSON.stringify(objectiveRestartFailureProjection(workerThree))}; objectiveWorkerEvents=${JSON.stringify(workerEvents)}; objectiveProgress=${progress}`)
       }
       const resumed = await pool!.query<{
         status: string; agendaEventId: string | null; stepStarted: number; agendas: number
