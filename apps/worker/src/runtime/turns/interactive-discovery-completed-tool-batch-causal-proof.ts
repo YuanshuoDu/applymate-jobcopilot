@@ -9,6 +9,13 @@ export type InteractiveDiscoveryCompletedToolBatchProofRejection =
   | "tool_batch_loaded_item_projection_rejected" | "tool_batch_reasoning_commentary_lifecycle_rejected"
   | "tool_batch_call_inventory_rejected" | "tool_batch_call_item_rejected" | "tool_batch_result_item_rejected"
   | "tool_batch_item_lifecycle_rejected" | "tool_batch_causal_chain_rejected" | "tool_batch_close_evidence_rejected"
+  | InteractiveDiscoveryLoadedItemProjectionRejection
+export type InteractiveDiscoveryLoadedItemProjectionRejection =
+  | "tool_batch_loaded_proof_over_limit" | "tool_batch_loaded_proof_id_invalid" | "tool_batch_loaded_proof_id_duplicate"
+  | "tool_batch_loaded_proof_step_mismatch" | "tool_batch_loaded_proof_task_mismatch" | "tool_batch_loaded_proof_type_unsupported"
+  | "tool_batch_loaded_row_missing" | "tool_batch_loaded_row_duplicate" | "tool_batch_loaded_row_step_mismatch"
+  | "tool_batch_loaded_row_task_mismatch" | "tool_batch_loaded_row_type_mismatch" | "tool_batch_loaded_row_status_mismatch"
+  | "tool_batch_loaded_row_phase_mismatch" | "tool_batch_loaded_row_revision_mismatch" | "tool_batch_loaded_item_count_mismatch"
 const MAX_STEP_EVENTS = 1024
 const MAX_STEP_ITEMS = 258
 const EVENT_LINK_FIELDS = ["id", "type", "userId", "sessionId", "turnId", "taskId", "actor", "sequence", "correlationId", "causationId", "itemId", "idempotencyKey", "eventItemType", "eventItemStepId", "eventItemTaskId"] as const
@@ -71,16 +78,40 @@ export async function readInteractiveDiscoveryStepCausalProof(client: Client, sc
   return events ? { items, events } : null
 }
 
-function sameStepItem(left: Row, right: Row | undefined): boolean {
-  return !!right && left.id === right.id && left.stepId === right.stepId && left.taskId === right.taskId && left.type === right.type
-    && left.status === right.status && left.phase === right.phase && Number(left.revision) === Number(right.revision)
-}
-export function interactiveDiscoveryStepItemsMatchLoadedTools(stepItems: readonly Row[], loadedItems: readonly Row[], rootTaskId: string): boolean {
+export function interactiveDiscoveryLoadedItemProjectionRejection(
+  stepItems: readonly Row[], loadedItems: readonly Row[], rootTaskId: string, stepId: string,
+): InteractiveDiscoveryLoadedItemProjectionRejection | null {
+  if (stepItems.length > MAX_STEP_ITEMS) return "tool_batch_loaded_proof_over_limit"
+  const proofIds = new Set<string>()
+  for (const item of stepItems) {
+    if (!validId(item.id)) return "tool_batch_loaded_proof_id_invalid"
+    if (proofIds.has(item.id)) return "tool_batch_loaded_proof_id_duplicate"
+    proofIds.add(item.id)
+    if (item.stepId !== stepId) return "tool_batch_loaded_proof_step_mismatch"
+    if (item.taskId !== rootTaskId) return "tool_batch_loaded_proof_task_mismatch"
+    if (!["tool_call", "tool_result", "reasoning_summary", "agent_message"].includes(String(item.type)))
+      return "tool_batch_loaded_proof_type_unsupported"
+  }
   const proofTools = stepItems.filter(item => item.type === "tool_call" || item.type === "tool_result")
-  return stepItems.length <= MAX_STEP_ITEMS && proofTools.length === loadedItems.length
-    && stepItems.every(item => validId(item.id) && item.taskId === rootTaskId
-      && ["tool_call", "tool_result", "reasoning_summary", "agent_message"].includes(String(item.type)))
-    && proofTools.every(item => loadedItems.some(loaded => sameStepItem(item, loaded)))
+  const loadedById = new Map<string, Row>(), duplicateLoadedIds = new Set<string>()
+  for (const item of loadedItems) {
+    if (typeof item.id !== "string") continue
+    if (loadedById.has(item.id)) duplicateLoadedIds.add(item.id)
+    else loadedById.set(item.id, item)
+  }
+  for (const item of proofTools) {
+    if (duplicateLoadedIds.has(item.id as string)) return "tool_batch_loaded_row_duplicate"
+    const loaded = loadedById.get(item.id as string)
+    if (!loaded) return "tool_batch_loaded_row_missing"
+    if (loaded.stepId !== item.stepId) return "tool_batch_loaded_row_step_mismatch"
+    if (loaded.taskId !== item.taskId) return "tool_batch_loaded_row_task_mismatch"
+    if (loaded.type !== item.type) return "tool_batch_loaded_row_type_mismatch"
+    if (loaded.status !== item.status) return "tool_batch_loaded_row_status_mismatch"
+    if (loaded.phase !== item.phase) return "tool_batch_loaded_row_phase_mismatch"
+    if (Number(loaded.revision) !== Number(item.revision)) return "tool_batch_loaded_row_revision_mismatch"
+  }
+  const loadedStepTools = loadedItems.filter(item => item.stepId === stepId && (item.type === "tool_call" || item.type === "tool_result"))
+  return proofTools.length === loadedStepTools.length ? null : "tool_batch_loaded_item_count_mismatch"
 }
 
 /** Accept only the real reasoning/commentary item lifecycle, causally chained from usage to the first tool call. */

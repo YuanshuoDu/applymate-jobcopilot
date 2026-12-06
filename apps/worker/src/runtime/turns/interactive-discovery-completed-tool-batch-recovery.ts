@@ -10,7 +10,7 @@ import { lockTurnEngineOpenSession, lockTurnEngineOwnedTurn, type TurnEnginePool
 import { restoreToolCallState } from "./persisted-tool-call-state.js"
 import { parseModelCompletedReceipt } from "./model-completed-receipt.js"
 import { providerResultUnknownTurnInputKind } from "./provider-result-unknown-turn-input.js"
-import { interactiveDiscoveryItemEventMatchesScope, interactiveDiscoveryStepEventsMatchChain, interactiveDiscoveryStepItemsMatchLoadedTools, proveInteractiveDiscoveryOutputLifecycle, readInteractiveDiscoveryStepCausalProof, type InteractiveDiscoveryCompletedToolBatchProofRejection } from "./interactive-discovery-completed-tool-batch-causal-proof.js"
+import { interactiveDiscoveryItemEventMatchesScope, interactiveDiscoveryStepEventsMatchChain, interactiveDiscoveryLoadedItemProjectionRejection, proveInteractiveDiscoveryOutputLifecycle, readInteractiveDiscoveryStepCausalProof, type InteractiveDiscoveryCompletedToolBatchProofRejection } from "./interactive-discovery-completed-tool-batch-causal-proof.js"
 import type { TurnLease } from "./lease.js"
 
 type Row = Record<string, unknown>; type Client = Pick<pg.PoolClient, "query" | "release">
@@ -123,8 +123,8 @@ function proveCompletedToolBatch(input: {
   const calls = items.filter(item => item.stepId === stepId && item.type === "tool_call")
   const results = items.filter(item => item.stepId === stepId && item.type === "tool_result")
   const stepItems = stepProofItems
-  const loadedToolItems = items.filter(item => item.stepId === stepId && (item.type === "tool_call" || item.type === "tool_result"))
-  if (!interactiveDiscoveryStepItemsMatchLoadedTools(stepItems, loadedToolItems, scope.rootTaskId)) return reject("tool_batch_loaded_item_projection_rejected")
+  const projectionRejection = interactiveDiscoveryLoadedItemProjectionRejection(stepItems, items, scope.rootTaskId, stepId)
+  if (projectionRejection) return reject(projectionRejection)
   const output = proveInteractiveDiscoveryOutputLifecycle({ items: stepItems, events, scope, stepId, usageEvent, usageSequence })
   if (!output) return reject("tool_batch_reasoning_commentary_lifecycle_rejected")
   if (calls.length !== completedReceipt.toolCallCount || results.length !== calls.length) return reject("tool_batch_call_inventory_rejected")

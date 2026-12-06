@@ -163,7 +163,7 @@ describe("completed interactive discovery tool-batch recovery", () => {
       turn: projectionRejected.turn, rootTaskId: scope.rootTaskId, step: projectionRejected.step, steps: [projectionRejected.step],
       items: projectionRejected.items.filter(item => item.type !== "tool_call"), events: projectionRejected.events,
       agenda: projectionRejected.agenda as never, now: new Date(), reportStage: stage => projectionStages.push(stage) })).resolves.toBeNull()
-    expect(projectionStages).toEqual(["tool_batch_loaded_item_projection_rejected", "tool_batch_proof_rejected"])
+    expect(projectionStages).toEqual(["tool_batch_loaded_row_missing", "tool_batch_proof_rejected"])
 
     const lifecycleRejected = fixture(), lifecycleStages: string[] = []
     addWriterOutputBridge(lifecycleRejected)

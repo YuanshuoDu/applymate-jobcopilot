@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest"
-import { interactiveDiscoveryStepEventsMatchChain, interactiveDiscoveryStepItemsMatchLoadedTools, proveInteractiveDiscoveryOutputLifecycle,
+import { interactiveDiscoveryStepEventsMatchChain, interactiveDiscoveryLoadedItemProjectionRejection, proveInteractiveDiscoveryOutputLifecycle,
   readInteractiveDiscoveryStepCausalEvents, readInteractiveDiscoveryStepItems } from "./interactive-discovery-completed-tool-batch-causal-proof.js"
 
 const scope = { userId: "user-1", sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1" }
@@ -68,12 +68,36 @@ describe("interactive discovery completed-batch causal proof", () => {
     await expect(readInteractiveDiscoveryStepItems(client as never, scope, "step-1")).resolves.toBeNull()
   })
 
-  it("binds every durable tool item to the metadata-only Step proof", () => {
+  it("accepts exact loaded tool rows while keeping their bodies out of the proof comparison", () => {
     const call = { id: "call-item", stepId: "step-1", taskId: scope.rootTaskId, type: "tool_call", status: "completed", phase: null, revision: 2 }
     const result = { ...call, id: "result-item", type: "tool_result" }
-    expect(interactiveDiscoveryStepItemsMatchLoadedTools([call, result, reason], [{ ...call, content: { private: true } }, { ...result, content: { private: true } }], scope.rootTaskId)).toBe(true)
-    expect(interactiveDiscoveryStepItemsMatchLoadedTools([call, { ...result, taskId: "foreign-root" }], [call, result], scope.rootTaskId)).toBe(false)
-    expect(interactiveDiscoveryStepItemsMatchLoadedTools([call, result], [call], scope.rootTaskId)).toBe(false)
+    expect(interactiveDiscoveryLoadedItemProjectionRejection([call, result, reason], [{ ...call, content: { private: true } }, { ...result, content: { private: true } }], scope.rootTaskId, "step-1")).toBeNull()
+  })
+
+  it.each([
+    ["proof over limit", "tool_batch_loaded_proof_over_limit", (items: Record<string, unknown>[]) => Array.from({ length: 259 }, (_, index) => ({ ...items[0], id: `item-${index}` })), null],
+    ["invalid proof ID", "tool_batch_loaded_proof_id_invalid", (items: Record<string, unknown>[]) => [{ ...items[0], id: "bad\nid" }, ...items.slice(1)], null],
+    ["duplicate proof ID", "tool_batch_loaded_proof_id_duplicate", (items: Record<string, unknown>[]) => [items[0], { ...items[1], id: items[0]!.id }], null],
+    ["proof Step mismatch", "tool_batch_loaded_proof_step_mismatch", (items: Record<string, unknown>[]) => [{ ...items[0], stepId: "other-step" }, ...items.slice(1)], null],
+    ["proof task mismatch", "tool_batch_loaded_proof_task_mismatch", (items: Record<string, unknown>[]) => [{ ...items[0], taskId: "foreign-root" }, ...items.slice(1)], null],
+    ["unsupported proof type", "tool_batch_loaded_proof_type_unsupported", (items: Record<string, unknown>[]) => [{ ...items[0], type: "question" }, ...items.slice(1)], null],
+    ["missing loaded row", "tool_batch_loaded_row_missing", null, (items: Record<string, unknown>[]) => [items[1]]],
+    ["duplicate loaded row", "tool_batch_loaded_row_duplicate", null, (items: Record<string, unknown>[]) => [...items, items[0]]],
+    ["loaded Step mismatch", "tool_batch_loaded_row_step_mismatch", null, (items: Record<string, unknown>[]) => [{ ...items[0], stepId: "other-step" }, items[1]]],
+    ["loaded task mismatch", "tool_batch_loaded_row_task_mismatch", null, (items: Record<string, unknown>[]) => [{ ...items[0], taskId: "foreign-root" }, items[1]]],
+    ["loaded type mismatch", "tool_batch_loaded_row_type_mismatch", null, (items: Record<string, unknown>[]) => [{ ...items[0], type: "tool_result" }, items[1]]],
+    ["loaded status mismatch", "tool_batch_loaded_row_status_mismatch", null, (items: Record<string, unknown>[]) => [{ ...items[0], status: "streaming" }, items[1]]],
+    ["loaded phase mismatch", "tool_batch_loaded_row_phase_mismatch", null, (items: Record<string, unknown>[]) => [{ ...items[0], phase: "commentary" }, items[1]]],
+    ["loaded revision mismatch", "tool_batch_loaded_row_revision_mismatch", null, (items: Record<string, unknown>[]) => [{ ...items[0], revision: 3 }, items[1]]],
+    ["extra loaded Step item", "tool_batch_loaded_item_count_mismatch", null, (items: Record<string, unknown>[]) => [...items, { ...items[0], id: "extra" }]],
+  ] as const)("reports a fixed category for %s", (_label, expected, mutateProof, mutateLoaded) => {
+    const call = { id: "call-item", stepId: "step-1", taskId: scope.rootTaskId, type: "tool_call", status: "completed", phase: null, revision: 2 }
+    const result = { ...call, id: "result-item", type: "tool_result" }
+    const proof: Record<string, unknown>[] = [call, result, reason]
+    const loaded: Record<string, unknown>[] = [call, result]
+    const proofItems = mutateProof ? mutateProof(proof) : proof
+    const loadedItems = mutateLoaded ? mutateLoaded(loaded) : loaded
+    expect(interactiveDiscoveryLoadedItemProjectionRejection(proofItems, loadedItems, scope.rootTaskId, "step-1")).toBe(expected)
   })
 
   it("reads bounded Step event metadata without selecting event payloads", async () => {
