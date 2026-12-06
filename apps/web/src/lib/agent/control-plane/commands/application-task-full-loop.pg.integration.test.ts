@@ -374,10 +374,14 @@ const PARKED_SETTLED_SHUTDOWN_STAGES = new Set(["shutdown_command", "apply_worke
 const PARKED_SETTLED_SHUTDOWN_DISPOSITIONS = new Set(["started", "completed", "failed"])
 const PARKED_SETTLED_SHUTDOWN_STAGE_INVALID = `${PARKED_SETTLED_SHUTDOWN_STAGE_PREFIX}invalid`
 const PARKED_SETTLED_SHUTDOWN_STAGE_LIMIT = PARKED_SETTLED_SHUTDOWN_STAGES.size * PARKED_SETTLED_SHUTDOWN_DISPOSITIONS.size
+const PARKED_SETTLED_SHUTDOWN_RESOURCES_PREFIX = "PARKED_SETTLED_SHUTDOWN_RESOURCES "
+const PARKED_SETTLED_SHUTDOWN_RESOURCES_INVALID = `${PARKED_SETTLED_SHUTDOWN_RESOURCES_PREFIX}invalid`
+const PARKED_SETTLED_STREAM_STATES = new Set(["ended", "destroyed", "open", "unavailable"])
 const PARKED_SETTLED_RESOURCES_PREFIX = "PARKED_SETTLED_RESOURCES "
 const PARKED_SETTLED_RESOURCES_INVALID = `${PARKED_SETTLED_RESOURCES_PREFIX}invalid`
 type ParkedSettledResources = Readonly<{ pipe: number; tcp: number; timer: number; immediate: number; process: number; other: number;
   stdin: "ended" | "destroyed" | "open" | "unavailable" }>
+type ParkedSettledStreamState = ParkedSettledResources["stdin"]
 function parseParkedSettledResources(line: unknown): ParkedSettledResources | null {
   if (typeof line !== "string" || !line.startsWith(PARKED_SETTLED_RESOURCES_PREFIX) || line.length > 256) return null
   const raw = line.slice(PARKED_SETTLED_RESOURCES_PREFIX.length)
@@ -456,12 +460,55 @@ function projectParkedSettledShutdownTrace(lines: readonly string[] | undefined)
   if (stages.some(stage => stage === null)) return { state: "invalid", stages: [] }
   return { state: "exact", stages: stages.filter((stage): stage is ParkedSettledShutdownStage => stage !== null) }
 }
+type ParkedSettledShutdownResourceSample = Readonly<{
+  stage: string
+  resources: Readonly<ParkedSettledResources & { stdout: ParkedSettledStreamState; stderr: ParkedSettledStreamState }>
+}>
+type ParkedSettledShutdownResourcesProjection = Readonly<{
+  state: "not_observed" | "exact" | "invalid" | "ambiguous"
+  samples: readonly ParkedSettledShutdownResourceSample[]
+}>
+function parseParkedSettledShutdownResources(line: unknown): ParkedSettledShutdownResourceSample | null {
+  if (typeof line !== "string" || !line.startsWith(PARKED_SETTLED_SHUTDOWN_RESOURCES_PREFIX) || line.length > 384) return null
+  const raw = line.slice(PARKED_SETTLED_SHUTDOWN_RESOURCES_PREFIX.length), split = raw.indexOf(" ")
+  const stage = raw.slice(0, split), encoded = raw.slice(split + 1)
+  if (split < 1 || !PARKED_SETTLED_SHUTDOWN_STAGES.has(stage) || !encoded) return null
+  let value: unknown
+  try { value = JSON.parse(encoded) } catch { return null }
+  const row = jsonRecord(value)
+  const keys = ["pipe", "tcp", "timer", "immediate", "process", "other", "stdin", "stdout", "stderr"]
+  const named = [...encoded.matchAll(/"([^"\\]*)"\s*:/g)].map(match => match[1])
+  if (!row || Object.keys(row).sort().join(",") !== [...keys].sort().join(",") || named.length !== keys.length
+    || new Set(named).size !== keys.length || named.some(name => !keys.includes(name!))
+    || typeof row.stdout !== "string" || !PARKED_SETTLED_STREAM_STATES.has(row.stdout)
+    || typeof row.stderr !== "string" || !PARKED_SETTLED_STREAM_STATES.has(row.stderr)) return null
+  const resources = parseParkedSettledResources(PARKED_SETTLED_RESOURCES_PREFIX + JSON.stringify({
+    pipe: row.pipe, tcp: row.tcp, timer: row.timer, immediate: row.immediate, process: row.process, other: row.other, stdin: row.stdin,
+  }))
+  return resources ? { stage, resources: { ...resources, stdout: row.stdout as ParkedSettledStreamState,
+    stderr: row.stderr as ParkedSettledStreamState } } : null
+}
+function projectParkedSettledShutdownResources(lines: readonly string[] | undefined): ParkedSettledShutdownResourcesProjection {
+  const markers = (lines ?? []).filter(line => line.startsWith(PARKED_SETTLED_SHUTDOWN_RESOURCES_PREFIX))
+  if (!markers.length) return { state: "not_observed", samples: [] }
+  if (markers.length > PARKED_SETTLED_SHUTDOWN_STAGES.size) return { state: "ambiguous", samples: [] }
+  const samples = markers.map(parseParkedSettledShutdownResources)
+  if (samples.some(sample => sample === null)) return { state: "invalid", samples: [] }
+  const exact = samples.filter((sample): sample is ParkedSettledShutdownResourceSample => sample !== null)
+  return new Set(exact.map(sample => sample.stage)).size === exact.length
+    ? { state: "exact", samples: exact } : { state: "ambiguous", samples: [] }
+}
 function parseParkedSettledApplyWorkerPhase(line: unknown): string | null {
   if (typeof line !== "string" || !line.startsWith(PARKED_SETTLED_APPLY_PHASE_PREFIX)) return null
   const phase = line.slice(PARKED_SETTLED_APPLY_PHASE_PREFIX.length)
   return PARKED_SETTLED_APPLY_WORKER_PHASES.has(phase) ? phase : null
 }
 function sanitizeParkedSettledApplyWorkerLine(line: string): string {
+  if (line.startsWith(PARKED_SETTLED_SHUTDOWN_RESOURCES_PREFIX)) {
+    const sample = parseParkedSettledShutdownResources(line)
+    return sample ? `${PARKED_SETTLED_SHUTDOWN_RESOURCES_PREFIX}${sample.stage} ${JSON.stringify(sample.resources)}`
+      : PARKED_SETTLED_SHUTDOWN_RESOURCES_INVALID
+  }
   if (line.startsWith(PARKED_SETTLED_SAMPLE_PREFIX)) {
     const sample = parseParkedSettledSample(line)
     return sample ? `${PARKED_SETTLED_SAMPLE_PREFIX}${sample.stage} ${JSON.stringify(sample.resources)}` : PARKED_SETTLED_SAMPLE_INVALID
@@ -504,6 +551,7 @@ function isParkedSettledWorkerMarker(line: string): boolean {
   return PARKED_SETTLED_WORKER_MARKERS.has(line)
     || parseParkedSettledResumeStage(line) !== null || line === `${PARKED_SETTLED_RESUME_STAGE_PREFIX}invalid`
     || parseParkedSettledShutdownStage(line) !== null || line === PARKED_SETTLED_SHUTDOWN_STAGE_INVALID
+    || parseParkedSettledShutdownResources(line) !== null || line === PARKED_SETTLED_SHUTDOWN_RESOURCES_INVALID
     || parseParkedSettledResources(line) !== null || line === PARKED_SETTLED_RESOURCES_INVALID
     || parseParkedSettledSample(line) !== null || line === PARKED_SETTLED_SAMPLE_INVALID
     || line.startsWith(PARKED_SETTLED_TRANSPORT_SELECTION_PREFIX)
@@ -987,6 +1035,39 @@ describe("Parked settled shutdown stage projection", () => {
     expect(projectParkedSettledShutdownTrace(Array.from({ length: PARKED_SETTLED_SHUTDOWN_STAGE_LIMIT + 1 },
       () => markers[0]!))).toEqual({ state: "ambiguous", stages: [] })
     expect(JSON.stringify(projectParkedSettledShutdownTrace(markers))).not.toContain("private")
+  })
+
+  it("projects bounded per-stage shutdown resources through a closed shape", () => {
+    const resources = { pipe: 2, tcp: 0, timer: 1, immediate: 0, process: 0, other: 0,
+      stdin: "ended", stdout: "open", stderr: "open" }
+    const redis = `${PARKED_SETTLED_SHUTDOWN_RESOURCES_PREFIX}redis_close ${JSON.stringify(resources)}`
+    const queue = `${PARKED_SETTLED_SHUTDOWN_RESOURCES_PREFIX}queue_close ${JSON.stringify(resources)}`
+    const sanitized = sanitizeParkedSettledApplyWorkerLine(redis)
+    expect(sanitized).toBe(redis)
+    expect(isParkedSettledWorkerMarker(sanitized)).toBe(true)
+    expect(projectParkedSettledShutdownResources([queue, sanitized])).toEqual({ state: "exact", samples: [
+      { stage: "queue_close", resources }, { stage: "redis_close", resources },
+    ] })
+    expect(projectParkedSettledShutdownResources([])).toEqual({ state: "not_observed", samples: [] })
+    expect(projectParkedSettledShutdownResources([redis, redis])).toEqual({ state: "ambiguous", samples: [] })
+    expect(projectParkedSettledShutdownResources(Array.from({ length: PARKED_SETTLED_SHUTDOWN_STAGES.size + 1 }, () => redis)))
+      .toEqual({ state: "ambiguous", samples: [] })
+
+    const malformed = [
+      `${PARKED_SETTLED_SHUTDOWN_RESOURCES_PREFIX}private_stage ${JSON.stringify(resources)}`,
+      `${PARKED_SETTLED_SHUTDOWN_RESOURCES_PREFIX}redis_close ${JSON.stringify({ ...resources, privateId: "secret" })}`,
+      `${PARKED_SETTLED_SHUTDOWN_RESOURCES_PREFIX}redis_close ${JSON.stringify({ ...resources, other: 3 })}`,
+      `${PARKED_SETTLED_SHUTDOWN_RESOURCES_PREFIX}redis_close ${JSON.stringify({ ...resources, stdout: "open private" })}`,
+      `${PARKED_SETTLED_SHUTDOWN_RESOURCES_PREFIX}redis_close {"pipe":0,"pipe":1}`,
+      `${PARKED_SETTLED_SHUTDOWN_RESOURCES_PREFIX}redis_close ${"x".repeat(400)}`,
+    ]
+    for (const line of malformed) {
+      const invalid = sanitizeParkedSettledApplyWorkerLine(line)
+      expect(invalid).toBe(PARKED_SETTLED_SHUTDOWN_RESOURCES_INVALID)
+      expect(isParkedSettledWorkerMarker(invalid)).toBe(true)
+      expect(projectParkedSettledShutdownResources([invalid])).toEqual({ state: "invalid", samples: [] })
+      expect(invalid).not.toContain("secret")
+    }
   })
 
   it("sanitizes unlisted stages without retaining their value", () => {
@@ -8768,6 +8849,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
             console.error(`PARKED_SETTLED_WORKER_JOIN_LAST_STAGE ${projection.state} ${projection.stage} ${projection.disposition}`)
             console.error("PARKED_SETTLED_WORKER_SHUTDOWN_STAGES "
               + JSON.stringify(projectParkedSettledShutdownTrace(previousWorker?.lines)))
+            console.error("PARKED_SETTLED_WORKER_SHUTDOWN_RESOURCES "
+              + JSON.stringify(projectParkedSettledShutdownResources(previousWorker?.lines)))
           }
         }
         await stopFixture(previousWorker, { closeInput: true, requireGraceful: true, timeoutMs: 10_000,
