@@ -114,7 +114,6 @@ EXCEPTION WHEN OTHERS THEN
   RETURN NULL;
 END;
 $$;
-
 CREATE OR REPLACE FUNCTION app_private.app_read_runtime_feature_flag_decision(
   p_key text, p_environment text, p_plan text
 ) RETURNS TABLE(
@@ -147,7 +146,6 @@ BEGIN
       AND (flag."rollbackAt" IS NULL OR flag."rollbackAt" > clock_timestamp());
 END;
 $$;
-
 CREATE OR REPLACE FUNCTION app_private.app_read_owned_application_artifact_status(
   p_user_id text, p_application_task_id text, p_job_id text, p_expected_hash text,
   p_constraint_hash text, p_manifest jsonb
@@ -182,7 +180,6 @@ BEGIN
   RETURN v_status;
 END;
 $$;
-
 CREATE OR REPLACE FUNCTION app_private.app_read_owned_cover_letter_head(
   p_user_id text, p_artifact_id text, p_job_id text, p_version integer, p_content_hash text
 ) RETURNS TABLE(id text, content jsonb)
@@ -203,6 +200,24 @@ BEGIN
       AND artifact."hash" = p_content_hash;
 END;
 $$;
+CREATE OR REPLACE FUNCTION app_private.app_read_owned_reviewed_cover_letter_version(
+  p_user_id text, p_session_id text, p_job_id text, p_artifact_id text, p_version integer, p_content_hash text,
+  p_source_digest text, p_writer_task_id text, p_reviewer_task_id text, p_reviewer_tool_call_id text, p_review_hash text
+) RETURNS TABLE(content text) LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+DECLARE v_user_id text; BEGIN v_user_id := app_private.verified_tenant_context_user_id();
+  IF v_user_id IS NULL OR p_user_id IS DISTINCT FROM v_user_id OR p_version IS NULL OR p_version <= 0
+    OR p_content_hash IS NULL OR p_content_hash !~ '^sha256:[a-f0-9]{64}$' OR p_source_digest IS NULL OR p_source_digest !~ '^sha256:[a-f0-9]{64}$' OR p_review_hash IS NULL OR p_review_hash !~ '^sha256:[a-f0-9]{64}$'
+    OR EXISTS (
+      SELECT 1 FROM unnest(ARRAY[p_session_id,p_job_id,p_artifact_id,p_writer_task_id,p_reviewer_task_id,p_reviewer_tool_call_id]) AS ids(id)
+      WHERE id IS NULL OR length(id) NOT BETWEEN 1 AND 256 OR btrim(id) <> id) THEN RAISE EXCEPTION 'reviewed cover letter context unavailable'; END IF;
+  RETURN QUERY SELECT version_row."content" #>> '{}' FROM public.agent_artifact_version AS version_row JOIN public.agent_artifact_review AS review
+    ON (review."userId",review."sessionId",review."jobId",review."artifactId",review."version",review."contentHash",review."sourceDigest") =
+       (version_row."userId",version_row."sessionId",version_row."jobId",version_row."artifactId",version_row."version",version_row."contentHash",version_row."sourceDigest")
+    WHERE version_row."userId" = v_user_id AND version_row."sessionId" = p_session_id AND version_row."jobId" = p_job_id AND version_row."artifactId" = p_artifact_id
+      AND version_row."version" = p_version AND version_row."artifactType" = 'cover_letter' AND version_row."contentHash" = p_content_hash AND version_row."sourceDigest" = p_source_digest
+      AND version_row."taskId" = p_writer_task_id AND jsonb_typeof(version_row."content") = 'string' AND length(version_row."content" #>> '{}') <= 20000
+      AND review."currentSourceDigest" = p_source_digest AND review."status" = 'passed' AND review."taskId" = p_reviewer_task_id AND review."toolCallId" = p_reviewer_tool_call_id AND review."reviewHash" = p_review_hash
+    GROUP BY version_row."content" HAVING count(*) = 1; END; $$;
 
 RESET ROLE;
 REVOKE applymate_tenant_proof_owner FROM CURRENT_USER;
@@ -213,18 +228,14 @@ BEGIN
     RAISE EXCEPTION 'tenant proof owner membership must not persist';
   END IF;
 END $$;
-REVOKE ALL ON FUNCTION app_private.verified_tenant_context_user_id() FROM PUBLIC;
-REVOKE ALL ON FUNCTION app_private.app_read_runtime_feature_flag_decision(text, text, text) FROM PUBLIC;
-REVOKE ALL ON FUNCTION app_private.app_read_owned_application_artifact_status(text, text, text, text, text, jsonb) FROM PUBLIC;
-REVOKE ALL ON FUNCTION app_private.app_read_owned_cover_letter_head(text, text, text, integer, text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION app_private.verified_tenant_context_user_id(), app_private.app_read_runtime_feature_flag_decision(text, text, text), app_private.app_read_owned_application_artifact_status(text, text, text, text, text, jsonb),
+  app_private.app_read_owned_cover_letter_head(text, text, text, integer, text), app_private.app_read_owned_reviewed_cover_letter_version(text, text, text, text, integer, text, text, text, text, text, text) FROM PUBLIC;
 DO $$
 BEGIN
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'applymate_candidate') THEN
     REVOKE ALL ON SCHEMA app_private FROM applymate_candidate;
-    REVOKE ALL ON FUNCTION app_private.verified_tenant_context_user_id() FROM applymate_candidate;
-    REVOKE ALL ON FUNCTION app_private.app_read_runtime_feature_flag_decision(text, text, text) FROM applymate_candidate;
-    REVOKE ALL ON FUNCTION app_private.app_read_owned_application_artifact_status(text, text, text, text, text, jsonb) FROM applymate_candidate;
-    REVOKE ALL ON FUNCTION app_private.app_read_owned_cover_letter_head(text, text, text, integer, text) FROM applymate_candidate;
+    REVOKE ALL ON FUNCTION app_private.verified_tenant_context_user_id(), app_private.app_read_runtime_feature_flag_decision(text, text, text), app_private.app_read_owned_application_artifact_status(text, text, text, text, text, jsonb),
+      app_private.app_read_owned_cover_letter_head(text, text, text, integer, text), app_private.app_read_owned_reviewed_cover_letter_version(text, text, text, text, integer, text, text, text, text, text, text) FROM applymate_candidate;
   END IF;
 END $$;
 GRANT SELECT ON app_private.tenant_context_signing_keys TO applymate_tenant_proof_owner;
@@ -235,3 +246,5 @@ GRANT SELECT ("key", environment, enabled, "rolloutPercent", "targetPlans", "tar
 GRANT SELECT ("id", "content", "userId", "jobId", "artifactType", "lifecycle", "version", "hash",
   "baseId", "baseHash", "previousHash", "constraintHash", "provenanceRefs", "evidenceRefs")
   ON public.agent_artifact TO applymate_tenant_proof_owner;
+GRANT SELECT ("content", "userId", "sessionId", "jobId", "artifactId", "version", "artifactType", "contentHash", "sourceDigest", "taskId") ON public.agent_artifact_version TO applymate_tenant_proof_owner;
+GRANT SELECT ("userId", "sessionId", "jobId", "artifactId", "version", "contentHash", "sourceDigest", "currentSourceDigest", "status", "taskId", "toolCallId", "reviewHash") ON public.agent_artifact_review TO applymate_tenant_proof_owner;

@@ -13,7 +13,7 @@ import { hashArtifactContent } from "../artifacts/hash"
 import { AgentCommandError } from "../control-plane/commands/errors"
 import { lockOpenSession } from "../control-plane/commands/transaction"
 import { acquireSourceMaterialFence } from "../source-material-fence"
-import { readOwnedApplicationArtifactStatus, readOwnedCoverLetterHead } from "./owned-agent-artifact-read"
+import { readOwnedApplicationArtifactStatus, readOwnedCoverLetterHead, readOwnedReviewedCoverLetterVersion } from "./owned-agent-artifact-read"
 import { protocolScope } from "./types"
 
 const STARTED = "reviewed_application_fill_browser_started"
@@ -195,17 +195,14 @@ async function currentReviewedSource(tx: Tx, userId: string, sessionId: string, 
     tx.agentItem.findFirst({ where: { id: graphId, sessionId, turnId: sourceTurnId, taskId: rootTaskId,
       type: "task_graph", revision: proof.graphRevision }, select: { id: true } }),
     readOwnedCoverLetterHead(tx, { userId, artifactId, jobId, version, contentHash }),
-    tx.agentArtifactVersion.findFirst({ where: { artifactId, version, userId, sessionId, jobId, artifactType: "cover_letter",
-      contentHash, sourceDigest, taskId: proof.writerTaskId }, select: { content: true, reviews: {
-        where: { userId, sessionId, jobId, artifactId, version, contentHash, sourceDigest, currentSourceDigest: sourceDigest, status: "passed",
-          taskId: proof.reviewerTaskId, toolCallId: proof.reviewerToolCallId, reviewHash: proof.reviewHash },
-        take: 2, select: { id: true },
-      } } }),
+    readOwnedReviewedCoverLetterVersion(tx, { userId, sessionId, jobId, artifactId, version, contentHash, sourceDigest,
+      writerTaskId: proof.writerTaskId, reviewerTaskId: proof.reviewerTaskId,
+      reviewerToolCallId: proof.reviewerToolCallId, reviewHash: proof.reviewHash }),
   ])
   if (root?.id !== rootTaskId || graph?.id !== graphId || head?.id !== artifactId
     || !sameJson(head.content, { kind: "agent_artifact_version", artifactId, version, contentHash })
     || typeof material?.content !== "string" || material.content.length > 20_000 || !material.content.trim()
-    || hashArtifactContent(material.content) !== contentHash || material.reviews.length !== 1) return false
+    || hashArtifactContent(material.content) !== contentHash) return false
   try {
     const current = await readAgentSelectedJobMaterial({ query: async <T>(sql: string, params: readonly AgentSelectedJobQueryParameter[]) => ({
       rows: await tx.$queryRawUnsafe<T[]>(sql, ...params),

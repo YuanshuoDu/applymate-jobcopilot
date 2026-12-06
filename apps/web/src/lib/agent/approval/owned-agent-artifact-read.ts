@@ -11,7 +11,7 @@ type ApplicationArtifactInput = Readonly<{
   jobId: string
   expectedHash: string
   constraintHash: string
-  manifest: Prisma.JsonValue
+  manifest: unknown
 }>
 type ApplicationArtifactRow = Readonly<{
   id: string; userId: string; jobId: string; artifactType: string; lifecycle: string; baseId: string | null
@@ -21,6 +21,11 @@ type ApplicationArtifactRow = Readonly<{
 export type OwnedApplicationArtifactStatus = "missing" | "valid" | "invalid" | "unavailable"
 type CoverLetterHeadInput = Readonly<{ userId: string; artifactId: string; jobId: string; version: number; contentHash: string }>
 type CoverLetterHead = Readonly<{ id: string; content: Prisma.JsonValue }>
+type ReviewedCoverLetterVersionInput = Readonly<{
+  userId: string; sessionId: string; jobId: string; artifactId: string; version: number; contentHash: string
+  sourceDigest: string; writerTaskId: string; reviewerTaskId: string; reviewerToolCallId: string; reviewHash: string
+}>
+type ReviewedCoverLetterVersion = Readonly<{ content: unknown }>
 
 export async function readOwnedApplicationArtifactStatus(tx: Tx, input: ApplicationArtifactInput): Promise<OwnedApplicationArtifactStatus> {
   if (!validApplicationArtifactInput(input)) return "unavailable"
@@ -69,6 +74,36 @@ export async function readOwnedCoverLetterHead(tx: Tx, input: CoverLetterHeadInp
   }
 }
 
+export async function readOwnedReviewedCoverLetterVersion(tx: Tx, input: ReviewedCoverLetterVersionInput): Promise<ReviewedCoverLetterVersion | null> {
+  if (!validReviewedCoverLetterVersionInput(input)) return null
+  const where = { artifactId: input.artifactId, version: input.version, userId: input.userId, sessionId: input.sessionId,
+    jobId: input.jobId, artifactType: "cover_letter", contentHash: input.contentHash, sourceDigest: input.sourceDigest,
+    taskId: input.writerTaskId }
+  if (!tenantRlsEnabled()) {
+    const row = await tx.agentArtifactVersion.findFirst({ where, select: { content: true, reviews: {
+      where: { userId: input.userId, sessionId: input.sessionId, jobId: input.jobId, artifactId: input.artifactId,
+        version: input.version, contentHash: input.contentHash, sourceDigest: input.sourceDigest,
+        currentSourceDigest: input.sourceDigest, status: "passed", taskId: input.reviewerTaskId,
+        toolCallId: input.reviewerToolCallId, reviewHash: input.reviewHash },
+      take: 2, select: { id: true },
+    } } })
+    return row?.reviews.length === 1 ? { content: row.content } : null
+  }
+  if (currentTenantUserId() !== input.userId || !isTenantContextAuthenticated(input.userId)) return null
+  try {
+    const rows = await tx.$queryRaw<ReviewedCoverLetterVersion[]>`
+      SELECT material.content
+      FROM app_private.app_read_owned_reviewed_cover_letter_version(
+        ${input.userId}, ${input.sessionId}, ${input.jobId}, ${input.artifactId}, ${input.version},
+        ${input.contentHash}, ${input.sourceDigest}, ${input.writerTaskId}, ${input.reviewerTaskId},
+        ${input.reviewerToolCallId}, ${input.reviewHash}) AS material
+    `
+    return rows.length === 1 && typeof rows[0]?.content === "string" ? rows[0] : null
+  } catch {
+    return null
+  }
+}
+
 function validApplicationArtifactInput(input: ApplicationArtifactInput): boolean {
   return validUserId(input.userId) && validId(input.applicationTaskId) && validId(input.jobId)
     && isApplicationSubmissionManifest(input.manifest)
@@ -92,6 +127,13 @@ function validApplicationArtifact(row: ApplicationArtifactRow, input: Applicatio
 function validCoverLetterHeadInput(input: CoverLetterHeadInput): boolean {
   return validUserId(input.userId) && validId(input.artifactId) && validId(input.jobId)
     && Number.isSafeInteger(input.version) && input.version > 0 && /^sha256:[a-f0-9]{64}$/.test(input.contentHash)
+}
+
+function validReviewedCoverLetterVersionInput(input: ReviewedCoverLetterVersionInput): boolean {
+  return validUserId(input.userId) && [input.sessionId, input.jobId, input.artifactId, input.writerTaskId,
+    input.reviewerTaskId, input.reviewerToolCallId].every(validId)
+    && Number.isSafeInteger(input.version) && input.version > 0
+    && [input.contentHash, input.sourceDigest, input.reviewHash].every(value => /^sha256:[a-f0-9]{64}$/.test(value))
 }
 
 function validUserId(value: string): boolean {

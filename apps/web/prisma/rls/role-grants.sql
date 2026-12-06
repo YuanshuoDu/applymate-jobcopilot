@@ -18,6 +18,9 @@ REVOKE ALL ON FUNCTION app_private.verified_tenant_context_user_id() FROM PUBLIC
 REVOKE ALL ON FUNCTION app_private.app_read_runtime_feature_flag_decision(text, text, text) FROM PUBLIC, applymate_candidate;
 REVOKE ALL ON FUNCTION app_private.app_read_owned_application_artifact_status(text, text, text, text, text, jsonb) FROM PUBLIC, applymate_candidate;
 REVOKE ALL ON FUNCTION app_private.app_read_owned_cover_letter_head(text, text, text, integer, text) FROM PUBLIC, applymate_candidate;
+REVOKE ALL ON FUNCTION app_private.app_read_owned_reviewed_cover_letter_version(text, text, text, text, integer, text, text, text, text, text, text) FROM PUBLIC, applymate_candidate;
+GRANT USAGE ON SCHEMA app_private TO applymate_candidate;
+GRANT EXECUTE ON FUNCTION app_private.app_read_owned_reviewed_cover_letter_version(text, text, text, text, integer, text, text, text, text, text, text) TO applymate_candidate;
 DO $$
 BEGIN
   IF to_regprocedure('app_private.app_has_owned_application_artifact(text,text,text)') IS NOT NULL THEN

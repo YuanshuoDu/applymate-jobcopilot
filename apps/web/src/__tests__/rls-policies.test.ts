@@ -75,6 +75,16 @@ describe('candidate RLS rollout SQL', () => {
     expect(sql).not.toContain('GRANT ALL PRIVILEGES ON ALL TABLES')
   })
 
+  it('grants only the signed reviewed-version reader without artifact table access', () => {
+    const sql = readFileSync(`${rlsRoot}role-grants.sql`, 'utf8')
+    expect(sql).toContain('REVOKE ALL ON SCHEMA app_private FROM PUBLIC, applymate_candidate')
+    expect(sql).toContain('GRANT USAGE ON SCHEMA app_private TO applymate_candidate')
+    expect(sql).toMatch(/GRANT EXECUTE ON FUNCTION app_private\.app_read_owned_reviewed_cover_letter_version\(text,\s*text,\s*text,\s*text,\s*integer,\s*text,\s*text,\s*text,\s*text,\s*text,\s*text\) TO applymate_candidate/)
+    expect(sql).toMatch(/REVOKE ALL ON FUNCTION app_private\.app_read_owned_reviewed_cover_letter_version\(text,\s*text,\s*text,\s*text,\s*integer,\s*text,\s*text,\s*text,\s*text,\s*text,\s*text\) FROM PUBLIC, applymate_candidate/)
+    expect(sql).not.toContain('agent_artifact_version')
+    expect(sql).not.toContain('agent_artifact_review')
+  })
+
   it('keeps agent wait visibility scoped to the current tenant', () => {
     const migration = readFileSync(fileURLToPath(new URL('../../prisma/migrations/20260908030000_add_agent_tool_result_references/migration.sql', import.meta.url)), 'utf8')
     expect(migration).toContain('ALTER TABLE "agent_wait_conditions" ENABLE ROW LEVEL SECURITY')

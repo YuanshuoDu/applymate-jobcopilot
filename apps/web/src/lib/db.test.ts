@@ -37,7 +37,7 @@ describe('tenant-aware Prisma runtime', () => {
     activateTenantContext('user_123')
 
     await expect(db.$transaction(async () => 'safe')).resolves.toBe('safe')
-    expect(mocks.tx.$executeRaw).toHaveBeenCalledTimes(1)
+    expect(mocks.tx.$executeRaw).toHaveBeenCalledTimes(3)
     expect(mocks.tx.$executeRawUnsafe).toHaveBeenCalledWith('SET LOCAL ROLE "applymate_candidate"')
   })
 })
