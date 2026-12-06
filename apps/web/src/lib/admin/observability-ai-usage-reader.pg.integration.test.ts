@@ -6,15 +6,22 @@ import { readAdminAiUsageSnapshot } from './observability-ai-usage-reader'
 
 const EXPECTED_DATABASE_URL = 'postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci'
 
+const collectionGuard = {
+  ci: process.env.CI === 'true',
+  databaseUrlExact: process.env.DATABASE_URL === EXPECTED_DATABASE_URL,
+  pgTestUrlExact: process.env.AGENT_RUNTIME_PG_TEST_URL === EXPECTED_DATABASE_URL,
+  disposable: process.env.AGENT_RUNTIME_PG_TEST_DISPOSABLE === 'true',
+  required: process.env.AGENT_RUNTIME_PG_TEST_REQUIRED === 'true',
+}
+
 function disposableDatabaseUrl(): string | null {
-  const required = process.env.AGENT_RUNTIME_PG_TEST_REQUIRED === 'true'
   const value = process.env.AGENT_RUNTIME_PG_TEST_URL
   if (!value) {
-    if (required) throw new Error('Admin observability PostgreSQL tests require the dedicated disposable URL')
+    if (collectionGuard.required) throw new Error('Admin observability PostgreSQL tests require the dedicated disposable URL')
     return null
   }
-  if (process.env.CI !== 'true' || process.env.AGENT_RUNTIME_PG_TEST_DISPOSABLE !== 'true'
-    || value !== EXPECTED_DATABASE_URL || process.env.DATABASE_URL !== EXPECTED_DATABASE_URL) {
+  if (!collectionGuard.ci || !collectionGuard.disposable || !collectionGuard.pgTestUrlExact || !collectionGuard.databaseUrlExact
+    || value !== EXPECTED_DATABASE_URL) {
     throw new Error('Admin observability PostgreSQL tests require the exact loopback disposable CI database')
   }
   return value
@@ -22,6 +29,9 @@ function disposableDatabaseUrl(): string | null {
 
 const databaseUrl = disposableDatabaseUrl()
 const describeWithPostgres = databaseUrl ? describe : describe.skip
+const collectionGuardSuffix = collectionGuard.ci && collectionGuard.required
+  ? ` [admin-observability-collection-guard:ci=${collectionGuard.ci},databaseUrlExact=${collectionGuard.databaseUrlExact},pgTestUrlExact=${collectionGuard.pgTestUrlExact},disposable=${collectionGuard.disposable},required=${collectionGuard.required}]`
+  : ''
 const suffix = randomUUID().replaceAll('-', '')
 const idPrefix = `observability-cost-${suffix}-`
 const expectedFixtureRows = 1 + 1 + 2 + 3 + 501 + 25_001
@@ -107,7 +117,7 @@ async function insertLegacy(id: string, cost: number, createdAt: Date) {
   `
 }
 
-describeWithPostgres('admin AI usage reader on protected disposable PostgreSQL', () => {
+describeWithPostgres(`admin AI usage reader on protected disposable PostgreSQL${collectionGuardSuffix}`, () => {
   beforeAll(async () => {
     await runFixtureStage('client_init', async () => {
       fixtureDb = new PrismaClient({ datasources: { db: { url: databaseUrl! } } })

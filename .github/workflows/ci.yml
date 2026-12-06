@@ -676,6 +676,19 @@ jobs:
             expectedCases.sort((left, right) => left.name.localeCompare(right.name))
             const suite = Array.isArray(suites) && suites.length === 1 ? suites[0] : null
             const cases = suite?.assertionResults
+            const suiteTitle = Array.isArray(cases) && cases.length > 0 && Array.isArray(cases[0].ancestorTitles)
+              ? cases[0].ancestorTitles[0]
+              : null
+            const collectionGuardMatch = typeof suiteTitle === "string"
+              ? suiteTitle.match(/\[admin-observability-collection-guard:ci=(true|false),databaseUrlExact=(true|false),pgTestUrlExact=(true|false),disposable=(true|false),required=(true|false)\]$/)
+              : null
+            const collectionGuard = collectionGuardMatch ? {
+              ci: collectionGuardMatch[1] === "true",
+              databaseUrlExact: collectionGuardMatch[2] === "true",
+              pgTestUrlExact: collectionGuardMatch[3] === "true",
+              disposable: collectionGuardMatch[4] === "true",
+              required: collectionGuardMatch[5] === "true",
+            } : null
             const testStatuses = new Map((Array.isArray(cases) ? cases : []).map(test => [test.title, test.status]))
             const caseStatusAllowlist = new Set(["passed", "failed", "pending", "skipped", "todo"])
             const safeCases = expectedCases.map(test => {
@@ -707,6 +720,7 @@ jobs:
               && skipped === 0 && runnerExit === 0 && suite?.name === expectedPath && suite.status === "passed"
               && Array.isArray(cases) && cases.length === expectedCases.length
               && safeCases.every(test => test.status === "passed")
+              && collectionGuard !== null && Object.values(collectionGuard).every(value => value === true)
               && JSON.stringify(cases.map(test => test.title).sort()) === JSON.stringify(expectedCases.map(test => test.name).sort())
             if (!passed) {
               const safeStatus = value => ["passed", "failed", "pending", "skipped", "todo"].includes(value) ? value : "missing"
@@ -718,11 +732,13 @@ jobs:
                 pending,
                 todo,
                 skipped,
+                collectionGuard: collectionGuard ?? { status: "missing" },
                 cases: safeCases.map(test => ({ ...test, status: safeStatus(test.status) })),
                 fixtureDiagnostics: [...fixtureDiagnostics.values()],
               }))
               process.exitCode = 1
             } else {
+              console.log(JSON.stringify({ event: "admin_observability_ai_cost_reader_collection_guard", ...collectionGuard }))
               console.log("admin_observability_ai_cost_reader_passed_6")
             }
           } catch {
