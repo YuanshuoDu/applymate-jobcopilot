@@ -1,10 +1,60 @@
 'use client'
 
-import { useEffect, useState } from 'react'
+import React, { useEffect, useState } from 'react'
 import { fetchWithTimeout } from '@/lib/hooks'
 import { useI18n } from '@/lib/i18n'
 
-type Usage = { summary: { calls: number; errors: number; errorRate: number; costUsd: number }; trend: Array<{ day: string; calls: number; errors: number; cost: number; avgLatency: number }>; providers: Array<{ provider: string; model: string; calls: number; errors: number; cost: number; avgLatency: number }> }
+type CostObservation = { knownTotal: number; unknownCount: number }
+type TrendRow = { day: string; calls: number; errors: number; cost: number | null; costObservation: CostObservation; avgLatency: number }
+type ProviderRow = { provider: string; model: string; calls: number; errors: number; cost: number | null; costObservation: CostObservation; avgLatency: number }
+type Usage = {
+  summary: { calls: number; errors: number; errorRate: number; costUsd: number | null; costObservation: CostObservation }
+  trend: TrendRow[]
+  providers: ProviderRow[]
+}
+type Translator = (key: string) => string
+
+function formatCost(cost: CostObservation, t: Translator): string {
+  const known = '$' + cost.knownTotal.toFixed(4)
+  if (cost.unknownCount === 0) return known
+  if (cost.knownTotal === 0) return cost.unknownCount + ' ' + t('aiUsage.costUnknownRows')
+  return t('aiUsage.costKnownSubtotal') + ': ' + known + ' · ' +
+    cost.unknownCount + ' ' + t('aiUsage.costUnknownRows')
+}
+
+export function AdminAiUsageTrendsContent({ usage, t }: { usage: Usage; t: Translator }) {
+  const maxCalls = Math.max(...usage.trend.map(item => item.calls), 1)
+  return <section className="admin-ai-config">
+    <div className="admin-controls-title"><div><h2>{t('aiUsage.title')}</h2><p>{t('aiUsage.description')}</p></div></div>
+    <div className="admin-metric-grid">
+      <div className="admin-metric"><span>{t('aiUsage.calls')}</span><strong>{usage.summary.calls}</strong></div>
+      <div className="admin-metric"><span>{t('aiUsage.estimatedCost')}</span><strong>{formatCost(usage.summary.costObservation, t)}</strong></div>
+      <div className="admin-metric"><span>{t('aiUsage.errorRate')}</span><strong>{usage.summary.errorRate}%</strong></div>
+    </div>
+    <div className="admin-trend-grid">
+      {usage.trend.length === 0 ? <p>{t('aiUsage.empty')}</p> : usage.trend.map(item =>
+        <div className="admin-trend-row" key={item.day}>
+          <strong>{new Date(item.day).toLocaleDateString()}</strong>
+          <span className="admin-trend-bar"><i style={{ width: Math.max(3, item.calls / maxCalls * 100) + '%' }} /></span>
+          <span>{item.calls} {t('aiUsage.calls')} · {item.avgLatency}ms · {formatCost(item.costObservation, t)}</span>
+        </div>)}
+    </div>
+    <div className="admin-table-wrap" style={{ marginTop: 18 }}>
+      <table className="admin-table">
+        <thead><tr><th>{t('aiUsage.providerModel')}</th><th>{t('aiUsage.calls')}</th><th>{t('aiUsage.errors')}</th><th>{t('aiUsage.cost')}</th><th>{t('aiUsage.latency')}</th></tr></thead>
+        <tbody>{usage.providers.map(item =>
+          <tr key={item.provider + ':' + item.model}>
+            <td>{item.provider} · {item.model}</td>
+            <td>{item.calls}</td>
+            <td>{item.errors}</td>
+            <td>{formatCost(item.costObservation, t)}</td>
+            <td>{item.avgLatency}ms</td>
+          </tr>)}
+        </tbody>
+      </table>
+    </div>
+  </section>
+}
 
 export function AdminAiUsageTrends() {
   const { t } = useI18n()
@@ -20,6 +70,5 @@ export function AdminAiUsageTrends() {
     return () => { active = false }
   }, [])
   if (!usage) return <section className="admin-ai-config"><p role="status">{error || t('aiUsage.loading')}</p></section>
-  const maxCalls = Math.max(...usage.trend.map(item => item.calls), 1)
-  return <section className="admin-ai-config"><div className="admin-controls-title"><div><h2>{t('aiUsage.title')}</h2><p>{t('aiUsage.description')}</p></div></div><div className="admin-metric-grid"><div className="admin-metric"><span>{t('aiUsage.calls')}</span><strong>{usage.summary.calls}</strong></div><div className="admin-metric"><span>{t('aiUsage.estimatedCost')}</span><strong>${usage.summary.costUsd.toFixed(4)}</strong></div><div className="admin-metric"><span>{t('aiUsage.errorRate')}</span><strong>{usage.summary.errorRate}%</strong></div></div><div className="admin-trend-grid">{usage.trend.length === 0 ? <p>{t('aiUsage.empty')}</p> : usage.trend.map(item => <div className="admin-trend-row" key={item.day}><strong>{new Date(item.day).toLocaleDateString()}</strong><span className="admin-trend-bar"><i style={{ width: `${Math.max(3, item.calls / maxCalls * 100)}%` }} /></span><span>{item.calls} {t('aiUsage.calls')} · {item.avgLatency}ms · ${item.cost.toFixed(4)}</span></div>)}</div><div className="admin-table-wrap" style={{ marginTop: 18 }}><table className="admin-table"><thead><tr><th>{t('aiUsage.providerModel')}</th><th>{t('aiUsage.calls')}</th><th>{t('aiUsage.errors')}</th><th>{t('aiUsage.cost')}</th><th>{t('aiUsage.latency')}</th></tr></thead><tbody>{usage.providers.map(item => <tr key={`${item.provider}:${item.model}`}><td>{item.provider} · {item.model}</td><td>{item.calls}</td><td>{item.errors}</td><td>${item.cost.toFixed(4)}</td><td>{item.avgLatency}ms</td></tr>)}</tbody></table></div></section>
+  return <AdminAiUsageTrendsContent usage={usage} t={t} />
 }
