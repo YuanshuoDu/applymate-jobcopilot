@@ -106,7 +106,7 @@ describe("interactive discovery completed-batch causal proof", () => {
   })
 
   it("guards activity JSONB subtraction and integer casts with nested CASE branches", async () => {
-    const itemQuery = vi.fn(async () => ({ rows: [] }))
+    const itemQuery = vi.fn(async (_sql: string) => ({ rows: [] }))
     await readInteractiveDiscoveryStepItems({ query: itemQuery } as never, scope, "step-1")
     const itemSql = String(itemQuery.mock.calls[0]?.[0]).replace(/\s+/g, " ")
     expect(itemSql).toContain("CASE WHEN item.\"type\"='subagent_activity' AND jsonb_typeof(item.\"content\")='object' THEN CASE WHEN item.\"content\" - ARRAY['operation','data'] = '{}'::jsonb AND jsonb_typeof(item.\"content\"->'data')='object' THEN CASE WHEN (item.\"content\"->'data') - ARRAY['count'] = '{}'::jsonb AND jsonb_typeof(item.\"content\"->'data'->'count')='number'")
@@ -114,7 +114,7 @@ describe("interactive discovery completed-batch causal proof", () => {
     expect(itemSql).not.toContain("AND item.\"content\"->'data' - ARRAY")
     expect(itemSql).not.toContain("AND (item.\"content\"->'data'->>'count')::int")
 
-    const eventQuery = vi.fn(async () => ({ rows: [] }))
+    const eventQuery = vi.fn(async (_sql: string) => ({ rows: [] }))
     await readInteractiveDiscoveryStepCausalEvents({ query: eventQuery } as never, scope, "step-1")
     const eventSql = String(eventQuery.mock.calls[0]?.[0]).replace(/\s+/g, " ")
     expect(eventSql).toContain("CASE WHEN event_item.\"type\"='subagent_activity' AND jsonb_typeof(event.\"payload\")='object' THEN event.\"payload\" - ARRAY['type','operation','status']")
