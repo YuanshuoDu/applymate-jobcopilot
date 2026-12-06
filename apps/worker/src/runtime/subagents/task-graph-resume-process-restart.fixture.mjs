@@ -1693,6 +1693,7 @@ async function startDiscoveryRuntime(workerOwnerId, resume) {
         id: resume ? "p3-process-restart-discovery-resume-model" : "p3-process-restart-discovery-plan-model", profile: modelProfile(),
         async *stream(request) {
           modelRounds++
+          if (ids.objectiveStart === true) say("P3_OBJECTIVE_ROOT_MODEL_STREAM " + JSON.stringify({ round: modelRounds }))
           checkingArchivedScoutWait = false
           const graph = graphFromRequest(request), nodes = Array.isArray(graph?.nodes) ? graph.nodes.map(record) : []
           if (!resume && modelRounds === 1) {
@@ -2830,12 +2831,23 @@ async function runDiscoveryFirstWorker() {
   const subagentWorker = bootstrap.subagents?.queue?.worker
   if (typeof subagentWorker?.pause !== "function") throw new Error("p3_discovery_first_worker_subagent_pause_unavailable")
   await subagentWorker.pause()
-  const activated = await pool.query(`UPDATE "agent_turns" SET "status" = 'queued', "completedAt" = NULL,
-      "leaseOwnerId" = NULL, "leaseExpiresAt" = NULL, "leaseStartedAt" = NULL, "updatedAt" = CURRENT_TIMESTAMP
-    WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3 AND "status" = 'waiting_for_user'`, [ids.turnId, ids.sessionId, ids.userId])
-  if (activated.rowCount !== 1) throw new Error("p3_discovery_first_worker_fixture_turn_not_parked")
-  const { enqueueTurn } = await import("../turns/turn-queue.ts")
-  await enqueueTurn(pool, bootstrap.turns.queue, { turnId: ids.turnId, sessionId: ids.sessionId, ownerId })
+  if (ids.objectiveStart === true) {
+    const processOwners = [ownerId, "p3-process-restart-discovery-wait-resolver-" + process.pid]
+    const admitted = await pool.query(`SELECT "id" FROM "agent_turns" WHERE "id"=$1 AND "sessionId"=$2 AND "userId"=$3
+      AND "source"='user' AND "executionMode"='canonical_task_graph'
+      AND (("status"='queued' AND "leaseOwnerId" IS NULL)
+        OR ("status"='in_progress' AND "leaseOwnerId"=ANY($4::text[]))
+        OR ("status"='waiting_for_dependency' AND ("leaseOwnerId" IS NULL OR "leaseOwnerId"=ANY($4::text[]))))`,
+    [ids.turnId, ids.sessionId, ids.userId, processOwners])
+    if (admitted.rows.length !== 1) throw new Error("p3_discovery_objective_start_turn_not_admitted")
+  } else {
+    const activated = await pool.query(`UPDATE "agent_turns" SET "status" = 'queued', "completedAt" = NULL,
+        "leaseOwnerId" = NULL, "leaseExpiresAt" = NULL, "leaseStartedAt" = NULL, "updatedAt" = CURRENT_TIMESTAMP
+      WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3 AND "status" = 'waiting_for_user'`, [ids.turnId, ids.sessionId, ids.userId])
+    if (activated.rowCount !== 1) throw new Error("p3_discovery_first_worker_fixture_turn_not_parked")
+    const { enqueueTurn } = await import("../turns/turn-queue.ts")
+    await enqueueTurn(pool, bootstrap.turns.queue, { turnId: ids.turnId, sessionId: ids.sessionId, ownerId })
+  }
   await waitForDiscoveryParentSuspended(ownerId)
   await waitForStop()
 }
@@ -3016,6 +3028,45 @@ async function runDiscoverySecondWorker() {
       say("P3_DISCOVERY_CHILD_SETTLED " + lease.id + " " + lease.role + " " + outcome.status)
       return outcome
     } } })
+  if (ids.observeScoutQueue === true) {
+    const taskId = ids.scoutTaskId, rootTaskId = ids.scoutRootTaskId
+    const originalGeneration = ids.scoutOriginalDispatchGeneration, retryGeneration = ids.scoutRetryDispatchGeneration
+    const childWorker = bootstrap.subagents?.queue?.worker
+    if (typeof taskId !== "string" || typeof rootTaskId !== "string"
+      || !Number.isSafeInteger(originalGeneration) || originalGeneration < 0
+      || !Number.isSafeInteger(retryGeneration) || retryGeneration !== originalGeneration + 1
+      || typeof childWorker?.on !== "function") {
+      say("P3_DISCOVERY_SCOUT_QUEUE_BINDING_UNAVAILABLE")
+    } else {
+      const observed = new Set()
+      const mark = event => {
+        if (["observer_bound", "active", "stalled", "completed", "failed", "worker_error"].includes(event)
+          && !observed.has(event)) {
+          observed.add(event)
+          say("P3_DISCOVERY_SCOUT_QUEUE_EVENT " + event)
+        }
+      }
+      const exactJobGeneration = job => {
+        const row = record(job), payload = parseSubagentJobPayload(row?.data)
+        const generation = typeof row?.id === "string" ? parseSubagentDispatchJobId(row.id, taskId)?.generation : undefined
+        if (payload?.taskId !== taskId || payload.sessionId !== ids.sessionId || payload.rootTaskId !== rootTaskId) return null
+        if (generation === originalGeneration) return "original"
+        if (generation === retryGeneration) return "retry"
+        return null
+      }
+      childWorker.on("active", job => { const generation = exactJobGeneration(job); if (generation) mark(generation + "_active") })
+      childWorker.on("completed", job => { const generation = exactJobGeneration(job); if (generation) mark(generation + "_completed") })
+      childWorker.on("failed", job => { const generation = exactJobGeneration(job); if (generation) mark(generation + "_failed") })
+      childWorker.on("stalled", jobId => {
+        if (typeof jobId !== "string") return
+        const generation = parseSubagentDispatchJobId(jobId, taskId)?.generation
+        if (generation === originalGeneration) mark("original_stalled")
+        if (generation === retryGeneration) mark("retry_stalled")
+      })
+      childWorker.on(errorMonitor, () => mark("worker_error"))
+      mark("observer_bound")
+    }
+  }
   const turnWorker = bootstrap.turns?.worker
   const workerLabel = ids.checkpointAfterWaitConsume === true ? "worker2" : "worker3"
   let turnWorkerDiagnosticCount = 0
@@ -3116,6 +3167,17 @@ try {
   }
   else throw new Error("p3_unknown_process_restart_mode")
 } catch (error) {
+  if (mode === "resume-discovery" && ids.objectiveStart === true) {
+    const source = record(error), cause = record(source?.cause)
+    const errorNames = new Set(["AssertionError", "CoordinationError", "Error", "TypeError", "RangeError",
+      "ReferenceError", "SyntaxError", "AggregateError", "PrismaClientKnownRequestError", "DatabaseError", "PostgresError"])
+    const errorName = value => errorNames.has(record(value)?.name) ? record(value).name : "other"
+    say("P3_OBJECTIVE_RESTART_FAILURE " + JSON.stringify({
+      failureCategory: safeFailureCategory(error), guardMarker: restoredGraphGuardMarker(error), errorName: errorName(error),
+      codePresent: typeof source?.code === "string", causeCategory: cause ? safeFailureCategory(cause) : "none",
+      causeName: cause ? errorName(cause) : "none", causeCodePresent: typeof cause?.code === "string",
+    }))
+  }
   process.stderr.write((error instanceof Error ? error.stack ?? error.message : String(error)) + "\n"); process.exitCode = 1
   process.stdin.off("data", onStdinData); process.stdin.pause(); process.stdin.destroy()
 } finally {
