@@ -21,6 +21,7 @@ import { afterAll, beforeAll, describe, expect, it, onTestFailed, vi } from "vit
 
 import { EXTENSION_TOKEN_AUDIENCE, EXTENSION_TOKEN_ISSUER, getAuthJwtSecret } from "@/lib/auth-secret"
 import { protocolScope, type ApprovalScopeInput } from "@/lib/agent/approval/types"
+import { runWithTenantContext } from "@/lib/db/tenant-store"
 import { acquireSourceMaterialFence } from "@/lib/agent/source-material-fence"
 import type { ApplicationPackage, PipelineCtx } from "@/lib/agent/types"
 import { COMPLETED_FILL_DISPATCH_TOPIC } from "@/lib/completed-fill-dispatch-intent"
@@ -2630,7 +2631,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       job, score: 92, matchedKeywords: ["TypeScript"], missingKeywords: [],
       recommendation: "Strong synthetic match; continue to a user-reviewed fill.",
     }
-    const gateResult = await runGate([gatePackage], gateContext)
+    const gateResult = await runWithTenantContext(ids.user, () => runGate([gatePackage], gateContext))
     expect(gateResult).toBeTruthy()
     const gateTask = await testDb.applicationTask.findUnique({ where: { userId_jobId: { userId: ids.user, jobId: ids.job } } })
     expect(gateTask).toMatchObject({ userId: ids.user, jobId: ids.job, sessionId: ids.session, status: "waiting_for_user", checkpoint: "materials_ready" })

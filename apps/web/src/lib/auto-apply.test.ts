@@ -15,6 +15,7 @@ const mocks = vi.hoisted(() => ({
   txQueuedEventFindFirst: vi.fn(),
   txTaskEventFindMany: vi.fn(),
   txTaskEventCreate: vi.fn(),
+  outboxFindUnique: vi.fn(),
   outboxFindMany: vi.fn(),
   outboxCreate: vi.fn(),
   reviewedMaterialOverride: vi.fn(),
@@ -150,7 +151,7 @@ describe("auto-apply authorization", () => {
         findMany: (query: { where: { type: string } }) => query.where.type === "submission_queued" ? mocks.txTaskEventFindMany(query) : Promise.resolve([]),
         create: mocks.txTaskEventCreate,
       },
-      agentOutbox: { findMany: mocks.outboxFindMany, create: mocks.outboxCreate },
+      agentOutbox: { findUnique: mocks.outboxFindUnique, findMany: mocks.outboxFindMany, create: mocks.outboxCreate },
       activity: { create: mocks.txActivityCreate },
       $queryRaw: (query: Prisma.Sql | TemplateStringsArray) => !("text" in query) || query.text.includes('"agent_approvals"')
         ? mocks.approvalLock(query)
@@ -194,6 +195,7 @@ describe("auto-apply authorization", () => {
     mocks.taskUpdate.mockResolvedValue({});
     mocks.taskEventCreate.mockResolvedValue({});
     mocks.txTaskEventCreate.mockResolvedValue({});
+    mocks.outboxFindUnique.mockResolvedValue(null);
     mocks.outboxFindMany.mockResolvedValue([]);
     mocks.outboxCreate.mockImplementation(async ({ data }: { data: unknown }) => data);
     mocks.txActivityCreate.mockResolvedValue({});

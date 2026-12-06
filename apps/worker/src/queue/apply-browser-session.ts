@@ -29,7 +29,7 @@ export async function runCompletedFillBrowserSession(context: ApplyJobRunContext
   try {
     const staged = validateCompletedFillBrowserOptions(context, options);
     if (!staged || !context.completedFillLedger || !context.completedFillPool || !isAllowedAtsDestination(context.payload.applyUrl, "greenhouse", context.payload.applyUrl)
-      || await context.isQueuePaused() || await readReviewedSubmissionRequirement(context) !== "selected"
+      || await context.isQueuePaused() || await readReviewedSubmissionRequirement(context, true) !== "selected"
       || !(await evaluateUnattendedApplyControl(context.completedFillPool, context.taskContext!.applyUrl, staged.scope.userId)).allowed) {
       return UNVERIFIED_COMPLETED_FILL_BROWSER;
     }

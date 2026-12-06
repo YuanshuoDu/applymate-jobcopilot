@@ -74,6 +74,7 @@ export async function requireAuth(
 }
 
 async function activeAccountOrDenied(userId: string, expectedAuthVersion?: number) {
+  activateTenantContext(userId)
   const user = await db.user.findUnique({ where: { id: userId }, select: { accountStatus: true, authVersion: true } })
   return activeAccountResult(userId, user, expectedAuthVersion)
 }
@@ -86,6 +87,7 @@ async function activeAccountEmailOrDenied(email: string, expectedAuthVersion: nu
   })
   const user = candidates.length === 1 ? candidates[0] : null
   if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
+  activateTenantContext(user.id)
   return activeAccountResult(user.id, user, expectedAuthVersion)
 }
 
@@ -97,7 +99,6 @@ function activeAccountResult(
   if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
   if (user.accountStatus !== 'active') return NextResponse.json({ error: 'Account suspended' }, { status: 403 })
   if (expectedAuthVersion !== undefined && !isCurrentAuthVersion(expectedAuthVersion, user.authVersion)) return NextResponse.json({ error: 'Session expired' }, { status: 401 })
-  activateTenantContext(userId)
   return { userId }
 }
 

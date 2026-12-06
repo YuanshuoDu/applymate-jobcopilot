@@ -4,6 +4,7 @@ const mocks = vi.hoisted(() => ({
   headers: vi.fn(),
   jwtVerify: vi.fn(),
   safeAuth: vi.fn(),
+  activateTenantContext: vi.fn(),
   userFindUnique: vi.fn(),
   userFindMany: vi.fn(),
 }))
@@ -11,6 +12,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock('next/headers', () => ({ headers: mocks.headers }))
 vi.mock('jose', () => ({ jwtVerify: mocks.jwtVerify }))
 vi.mock('@/lib/safe-auth', () => ({ safeAuth: mocks.safeAuth }))
+vi.mock('@/lib/db/tenant-store', () => ({ activateTenantContext: mocks.activateTenantContext }))
 vi.mock('@/lib/rate-limit', () => ({ checkRateLimit: vi.fn() }))
 vi.mock('@/lib/model-router', () => ({ resolveFeatureConfig: vi.fn() }))
 vi.mock('@/lib/db', () => ({ db: { user: { findUnique: mocks.userFindUnique, findMany: mocks.userFindMany } } }))
@@ -24,6 +26,7 @@ describe('requireAuth', () => {
     mocks.headers.mockReset()
     mocks.jwtVerify.mockReset()
     mocks.safeAuth.mockReset()
+    mocks.activateTenantContext.mockReset()
     mocks.userFindUnique.mockReset()
     mocks.userFindMany.mockReset()
     mocks.jwtVerify.mockResolvedValue({ payload: { sub: 'extension-user', authVersion } })
@@ -43,6 +46,23 @@ describe('requireAuth', () => {
       issuer: 'applymate-extension',
       audience: 'applymate-extension',
     })
+  })
+
+  it('sets the verified user tenant before reading its account under RLS', async () => {
+    const order: string[] = []
+    mocks.activateTenantContext.mockImplementation(() => { order.push('tenant') })
+    mocks.userFindUnique.mockImplementation(async () => {
+      order.push('account')
+      return { accountStatus: 'active', authVersion, updatedAt }
+    })
+    const { requireAuth } = await import('./api-helpers')
+
+    await expect(requireAuth(new Request('http://localhost/api/jobs', {
+      headers: { Authorization: 'Bearer extension-token' },
+    }) as never)).resolves.toEqual({ userId: 'extension-user' })
+
+    expect(order).toEqual(['tenant', 'account'])
+    expect(mocks.activateTenantContext).toHaveBeenCalledExactlyOnceWith('extension-user')
   })
 
   it('reads the real request header for GET routes without a request parameter', async () => {
@@ -166,5 +186,6 @@ describe('requireAuth', () => {
     expect(result).toBeInstanceOf(Response)
     expect((result as Response).status).toBe(401)
     expect(mocks.safeAuth).not.toHaveBeenCalled()
+    expect(mocks.activateTenantContext).not.toHaveBeenCalled()
   })
 })
