@@ -16442,6 +16442,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       expect(waitingTurn.rows[0]).toMatchObject({ status: "waiting_for_dependency", leaseVersion: 1 })
       const rootTaskId = waitingTurn.rows[0]?.rootTaskId
       expect(rootTaskId).toBeTruthy()
+      if (!rootTaskId) throw new Error("Interactive discovery Root task was not established")
       const source = await pool!.query<{ id: string; status: string }>(
         `SELECT "id", "status" FROM "sub_agent_tasks" WHERE "turnId" = $1 AND "sessionId" = $2 AND "parentTaskId" = $3 AND "role" = 'scout'`,
         [value.turnId, value.sessionId, rootTaskId],
@@ -16709,6 +16710,34 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         [value.turnId, value.sessionId, value.userId, checkpointOwnerId, checkpointTurn.rows[0]!.leaseVersion],
       )
       expect(expiredCheckpointLease.rowCount).toBe(1)
+      let workerThreeHandoffLineage: RecordValue = { available: false }
+      try {
+        const handoff = await pool!.query<RecordValue>(`SELECT turn."status" AS "turnStatus",
+            turn."leaseOwnerId" = $5 AS "turnOwnerIsPrevious", turn."leaseVersion" = $6 AS "turnVersionIsCheckpoint",
+            turn."leaseExpiresAt" <= clock_timestamp() AS "turnLeaseExpired",
+            root."status" AS "rootStatus", root."attemptCount" = 1 AS "rootAttemptIsInitial",
+            root."leaseOwner" = $5 AS "rootOwnerIsPrevious", root."leaseExpiresAt" <= clock_timestamp() AS "rootLeaseExpired",
+            root."interruptRequestedAt" IS NULL AS "rootNotInterrupted",
+            turn."leaseOwnerId" IS NOT DISTINCT FROM root."leaseOwner" AS "ownerAligned"
+          FROM "agent_turns" AS turn JOIN "sub_agent_tasks" AS root
+            ON root."id" = turn."rootTaskId" AND root."sessionId" = turn."sessionId" AND root."turnId" = turn."id"
+          WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3 AND turn."rootTaskId" = $4 LIMIT 2`,
+        [value.turnId, value.sessionId, value.userId, rootTaskId, checkpointOwnerId, checkpointTurn.rows[0]!.leaseVersion])
+        const row = handoff.rows.length === 1 ? handoff.rows[0] : undefined
+        workerThreeHandoffLineage = row ? {
+          available: true,
+          turnStatus: diagnosticEnum(row.turnStatus, TURN_DIAGNOSTIC_STATUSES) ?? "other",
+          turnOwnerIsPrevious: row.turnOwnerIsPrevious === true,
+          turnVersionIsCheckpoint: row.turnVersionIsCheckpoint === true,
+          turnLeaseExpired: row.turnLeaseExpired === true,
+          rootStatus: diagnosticEnum(row.rootStatus, TASK_DIAGNOSTIC_STATUSES) ?? "other",
+          rootAttemptIsInitial: row.rootAttemptIsInitial === true,
+          rootOwnerIsPrevious: row.rootOwnerIsPrevious === true,
+          rootLeaseExpired: row.rootLeaseExpired === true,
+          rootNotInterrupted: row.rootNotInterrupted === true,
+          ownerAligned: row.ownerAligned === true,
+        } : { available: false }
+      } catch { workerThreeHandoffLineage = { available: false } }
 
       workerThree = startTaskGraphRestartWorker("resume-discovery", { ...value, jobId }, restartWorkerEnv)
       await waitForProcessLine(workerThree, "P3_DISCOVERY_SECOND_WORKER_READY ", 45_000)
