@@ -1534,7 +1534,7 @@ jobs:
           test ! -e "$RESULT_PATH"
           pnpm --filter @jobcopilot/worker exec vitest run --no-file-parallelism \
             src/runtime/subagents/task-graph-resume-pg.integration.test.ts \
-            --testNamePattern='^restores interactive discovery across a real Worker restart and replays its child dispatch once$' \
+            --testNamePattern='restores interactive discovery across a real Worker restart and replays its child dispatch once$' \
             --reporter=default --reporter=json --outputFile.json="$RESULT_PATH"
           node - "$RESULT_PATH" <<'NODE'
           const { readFileSync } = require("node:fs")

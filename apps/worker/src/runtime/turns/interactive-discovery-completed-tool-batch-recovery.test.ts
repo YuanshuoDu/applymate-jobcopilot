@@ -81,15 +81,15 @@ function fixture() {
 }
 
 function addWriterOutputBridge(f: ReturnType<typeof fixture>) {
-  const reason = { id: "reason-1", stepId, taskId: scope.rootTaskId, type: "reasoning_summary", status: "completed", phase: "commentary", revision: 3, content: null }
-  const commentary = { id: "commentary-1", stepId, taskId: scope.rootTaskId, type: "agent_message", status: "completed", phase: "commentary", revision: 3, content: null }
+  const reason = { id: "reason-1", stepId, taskId: scope.rootTaskId, type: "reasoning_summary", status: "completed", phase: "commentary", revision: 2, content: null }
+  const commentary = { id: "commentary-1", stepId, taskId: scope.rootTaskId, type: "agent_message", status: "completed", phase: "commentary", revision: 2, content: null }
   const chain = [
     itemEvent("item.started", "reason-start", 6, reason.id, reason.type, `item-started:${reason.id}`, { causationId: "model-usage" }),
-    itemEvent("item.delta", "reason-delta", 7, reason.id, reason.type, `reasoning-delta:${reason.id}:2`, { correlationId: reason.id, causationId: "reason-start" }),
-    itemEvent("item.completed", "reason-done", 8, reason.id, reason.type, `reasoning-completed:${reason.id}:3`, { correlationId: reason.id, causationId: "reason-delta" }),
+    itemEvent("item.delta", "reason-delta", 7, reason.id, reason.type, `reasoning-delta:${reason.id}:1`, { correlationId: reason.id, causationId: "reason-start" }),
+    itemEvent("item.completed", "reason-done", 8, reason.id, reason.type, `reasoning-completed:${reason.id}:2`, { correlationId: reason.id, causationId: "reason-delta" }),
     itemEvent("item.started", "commentary-start", 9, commentary.id, commentary.type, `item-started:${commentary.id}`, { causationId: "reason-done" }),
-    itemEvent("item.delta", "commentary-delta", 10, commentary.id, commentary.type, `commentary-delta:${commentary.id}:2`, { correlationId: commentary.id, causationId: "commentary-start" }),
-    itemEvent("item.completed", "commentary-done", 11, commentary.id, commentary.type, `commentary-completed:${commentary.id}:3`, { correlationId: commentary.id, causationId: "commentary-delta" }),
+    itemEvent("item.delta", "commentary-delta", 10, commentary.id, commentary.type, `commentary-delta:${commentary.id}:1`, { correlationId: commentary.id, causationId: "commentary-start" }),
+    itemEvent("item.completed", "commentary-done", 11, commentary.id, commentary.type, `commentary-completed:${commentary.id}:2`, { correlationId: commentary.id, causationId: "commentary-delta" }),
   ]
   f.events.push(...chain)
   for (const row of f.events) if (Number(row.sequence) >= 6 && !chain.includes(row)) row.sequence = String(Number(row.sequence) + chain.length)

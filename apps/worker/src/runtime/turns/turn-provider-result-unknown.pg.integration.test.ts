@@ -456,12 +456,12 @@ describeWithPostgres("provider-unknown recovery before Root rebind on disposable
           AND item."taskId"=step."taskId" AND item."stepId"=step."id"
         JOIN "agent_events" AS event ON event."sessionId"=item."sessionId" AND event."turnId"=item."turnId" AND event."itemId"=item."id"
         WHERE step."sessionId"=$1 AND step."turnId"=$2 AND step."taskId"=$3 AND step."id"=$4
-          AND item."type"='agent_message' AND item."phase"='commentary' AND item."status"='completed' AND item."revision"=3
+          AND item."type"='agent_message' AND item."phase"='commentary' AND item."status"='completed' AND item."revision"=2
           AND event."type" IN ('item.started', 'item.delta', 'item.completed') ORDER BY event."sequence" ASC`,
       [sessionId, started.turnId, persisted.rootTaskId, persisted.stepId])
       expect(commentary.rows).toHaveLength(3)
       expect(commentary.rows.map(row => row.type)).toEqual(["item.started", "item.delta", "item.completed"])
-      expect(commentary.rows.every(row => row.itemId === commentary.rows[0]!.itemId && row.status === "completed" && row.phase === "commentary" && row.revision === 3)).toBe(true)
+      expect(commentary.rows.every(row => row.itemId === commentary.rows[0]!.itemId && row.status === "completed" && row.phase === "commentary" && row.revision === 2)).toBe(true)
       expect(commentary.rows[0]!.causationId).toBe(commentary.rows[0]!.usageId)
       expect(commentary.rows[1]!.causationId).toBe(commentary.rows[0]!.id)
       expect(commentary.rows[2]!.causationId).toBe(commentary.rows[1]!.id)

@@ -5,8 +5,8 @@ import { interactiveDiscoveryStepEventsMatchChain, interactiveDiscoveryStepItems
 const scope = { userId: "user-1", sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1" }
 const usage = { id: "usage-1" }
 type OutputItem = { id: string; stepId: string; taskId: string; type: "reasoning_summary" | "agent_message"; status: string; phase: string; revision: number }
-const reason: OutputItem = { id: "reason-1", stepId: "step-1", taskId: scope.rootTaskId, type: "reasoning_summary", status: "completed", phase: "commentary", revision: 3 }
-const commentary: OutputItem = { id: "commentary-1", stepId: "step-1", taskId: scope.rootTaskId, type: "agent_message", status: "completed", phase: "commentary", revision: 3 }
+const reason: OutputItem = { id: "reason-1", stepId: "step-1", taskId: scope.rootTaskId, type: "reasoning_summary", status: "completed", phase: "commentary", revision: 2 }
+const commentary: OutputItem = { id: "commentary-1", stepId: "step-1", taskId: scope.rootTaskId, type: "agent_message", status: "completed", phase: "commentary", revision: 2 }
 
 function itemEvent(type: string, id: string, seq: number, item: OutputItem, key: string, cause: string) {
   return { id, type, userId: scope.userId, sessionId: scope.sessionId, turnId: scope.turnId, taskId: scope.rootTaskId,
@@ -16,11 +16,11 @@ function itemEvent(type: string, id: string, seq: number, item: OutputItem, key:
 }
 function outputFixture() {
   const reasonStart = itemEvent("item.started", "reason-start", 6, reason, `item-started:${reason.id}`, usage.id)
-  const reasonDelta = itemEvent("item.delta", "reason-delta", 7, reason, `reasoning-delta:${reason.id}:2`, reasonStart.id)
-  const reasonDone = itemEvent("item.completed", "reason-done", 8, reason, `reasoning-completed:${reason.id}:3`, reasonDelta.id)
+  const reasonDelta = itemEvent("item.delta", "reason-delta", 7, reason, `reasoning-delta:${reason.id}:1`, reasonStart.id)
+  const reasonDone = itemEvent("item.completed", "reason-done", 8, reason, `reasoning-completed:${reason.id}:2`, reasonDelta.id)
   const commentaryStart = itemEvent("item.started", "commentary-start", 9, commentary, `item-started:${commentary.id}`, reasonDone.id)
-  const commentaryDelta = itemEvent("item.delta", "commentary-delta", 10, commentary, `commentary-delta:${commentary.id}:2`, commentaryStart.id)
-  const commentaryDone = itemEvent("item.completed", "commentary-done", 11, commentary, `commentary-completed:${commentary.id}:3`, commentaryDelta.id)
+  const commentaryDelta = itemEvent("item.delta", "commentary-delta", 10, commentary, `commentary-delta:${commentary.id}:1`, commentaryStart.id)
+  const commentaryDone = itemEvent("item.completed", "commentary-done", 11, commentary, `commentary-completed:${commentary.id}:2`, commentaryDelta.id)
   return { items: [reason, commentary], events: [reasonStart, reasonDelta, reasonDone, commentaryStart, commentaryDelta, commentaryDone] }
 }
 
@@ -36,7 +36,7 @@ describe("interactive discovery completed-batch causal proof", () => {
     ["missing lifecycle event", (fixture: ReturnType<typeof outputFixture>) => { fixture.events.splice(1, 1) }],
     ["detached start", (fixture: ReturnType<typeof outputFixture>) => { fixture.events[0]!.causationId = "other-event" }],
     ["foreign item lineage", (fixture: ReturnType<typeof outputFixture>) => { fixture.events[2]!.eventItemTaskId = "foreign-root" }],
-    ["wrong item revision", (fixture: ReturnType<typeof outputFixture>) => { fixture.items[0]!.revision = 2 }],
+    ["wrong item revision", (fixture: ReturnType<typeof outputFixture>) => { fixture.items[0]!.revision = 3 }],
     ["duplicate commentary item", (fixture: ReturnType<typeof outputFixture>) => { fixture.items.push({ ...commentary, id: "commentary-2" }) }],
   ])("rejects %s", (_label, mutate) => {
     const fixture = outputFixture()

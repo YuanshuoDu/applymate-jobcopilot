@@ -83,7 +83,7 @@ export function proveInteractiveDiscoveryOutputLifecycle(input: {
   readonly usageEvent: Row; readonly usageSequence: bigint
 }): { readonly events: readonly Row[]; readonly cause: Row; readonly sequence: bigint } | null {
   const outputs = input.items.filter(item => item.stepId === input.stepId && (item.type === "reasoning_summary" || item.type === "agent_message"))
-  if (outputs.some(item => item.taskId !== input.scope.rootTaskId || item.phase !== "commentary" || item.status !== "completed" || Number(item.revision) !== 3)
+  if (outputs.some(item => item.taskId !== input.scope.rootTaskId || item.phase !== "commentary" || item.status !== "completed" || Number(item.revision) !== 2)
     || outputs.filter(item => item.type === "reasoning_summary").length > 1 || outputs.filter(item => item.type === "agent_message").length > 1) return null
   const ordered = [outputs.find(item => item.type === "reasoning_summary"), outputs.find(item => item.type === "agent_message")].filter((item): item is Row => !!item)
   let cause = input.usageEvent, lastSequence = input.usageSequence
@@ -91,14 +91,16 @@ export function proveInteractiveDiscoveryOutputLifecycle(input: {
   for (const item of ordered) {
     const id = String(item.id), name = item.type === "reasoning_summary" ? "reasoning" : "commentary"
     const started = eventRows(input.events, "item.started", id, input.scope.turnId, `item-started:${id}`)
-    const delta = eventRows(input.events, "item.delta", id, input.scope.turnId, `${name}-delta:${id}:2`)
-    const completed = eventRows(input.events, "item.completed", id, input.scope.turnId, `${name}-completed:${id}:3`)
+    const deltaKey = `${name}-delta:${id}:1`
+    const completedKey = `${name}-completed:${id}:2`
+    const delta = eventRows(input.events, "item.delta", id, input.scope.turnId, deltaKey)
+    const completed = eventRows(input.events, "item.completed", id, input.scope.turnId, completedKey)
     if (started.length !== 1 || delta.length !== 1 || completed.length !== 1) return null
     const first = started[0]!, middle = delta[0]!, last = completed[0]!
     const firstSequence = sequence(first.sequence), middleSequence = sequence(middle.sequence), completedSequence = sequence(last.sequence)
     if (!interactiveDiscoveryItemEventMatchesScope(first, "item.started", item, input.scope, `item-started:${id}`) || first.payload !== null
-      || !interactiveDiscoveryItemEventMatchesScope(middle, "item.delta", item, input.scope, `${name}-delta:${id}:2`) || middle.payload !== null
-      || !interactiveDiscoveryItemEventMatchesScope(last, "item.completed", item, input.scope, `${name}-completed:${id}:3`) || last.payload !== null
+      || !interactiveDiscoveryItemEventMatchesScope(middle, "item.delta", item, input.scope, deltaKey) || middle.payload !== null
+      || !interactiveDiscoveryItemEventMatchesScope(last, "item.completed", item, input.scope, completedKey) || last.payload !== null
       || first.causationId !== cause.id || middle.causationId !== first.id || last.causationId !== middle.id
       || !firstSequence || !middleSequence || !completedSequence || firstSequence <= lastSequence
       || firstSequence >= middleSequence || middleSequence >= completedSequence) return null
