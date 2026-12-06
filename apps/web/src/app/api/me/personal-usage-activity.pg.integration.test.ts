@@ -12,18 +12,27 @@ vi.mock('@/lib/api-helpers', () => ({
 // A fail-closed transport stub ensures the integration never contacts a provider.
 vi.mock('@jobcopilot/shared/pinned-outbound', () => ({ pinnedFetch: auth.pinnedFetch }))
 
-/** Refuse every database except the designated disposable loopback instance. */
+/** Refuse every database except the designated disposable loopback profiles. */
 function disposableUrl(): string | null {
   const value = process.env.PERSONAL_USAGE_PG_TEST_URL
   if (!value) {
     if (process.env.PERSONAL_USAGE_PG_TEST_REQUIRED === 'true') throw new Error('A disposable local PostgreSQL instance is required')
     return null
   }
-  const url = new URL(value)
+  const dedicatedWorkflowUrl = 'postgresql://postgres@127.0.0.1:56372/personal_usage_disposable'
+  const agentRuntimeUsageUrl = 'postgresql://postgres:postgres@127.0.0.1:5432/personal_usage_disposable'
+  const agentRuntimeDatabaseUrl = 'postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci'
+  const dedicatedWorkflow = value === dedicatedWorkflowUrl
+  const agentRuntime = value === agentRuntimeUsageUrl && process.env.CI === 'true' &&
+    process.env.DATABASE_URL === agentRuntimeUsageUrl &&
+    process.env.AGENT_RUNTIME_PG_TEST_URL === agentRuntimeDatabaseUrl &&
+    process.env.AGENT_RUNTIME_PG_TEST_DISPOSABLE === 'true' &&
+    process.env.AGENT_RUNTIME_PG_TEST_REQUIRED === 'true' &&
+    process.env.PERSONAL_USAGE_PG_TEST_REQUIRED === 'true'
   if (process.env.PERSONAL_USAGE_PG_TEST_DISPOSABLE !== 'true' ||
-    url.protocol !== 'postgresql:' || url.hostname !== '127.0.0.1' || url.port !== '56372' ||
-    url.username !== 'postgres' || url.password || url.pathname !== '/personal_usage_disposable' ||
-    url.search || url.hash) throw new Error('Only the designated disposable local PostgreSQL URL is allowed')
+    (!dedicatedWorkflow && !agentRuntime)) {
+    throw new Error('Only a designated disposable Personal Usage PostgreSQL profile is allowed')
+  }
   return value
 }
 
