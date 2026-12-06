@@ -3046,6 +3046,17 @@ async function activateFixtureTurn(pool: Pool, value: Fixture): Promise<void> {
   if (activated.rowCount !== 1) throw new Error("TaskGraph fixture turn was not parked before activation")
 }
 
+async function parkUntouchedSeededTurn(pool: Pool, value: Fixture): Promise<void> {
+  await pool.query(`UPDATE "agent_turns" AS turn SET "status" = 'waiting_for_user', "updatedAt" = CURRENT_TIMESTAMP
+    WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3 AND turn."status" = 'queued'
+      AND turn."rootTaskId" IS NULL
+      AND NOT EXISTS (SELECT 1 FROM "agent_steps" AS step WHERE step."sessionId" = turn."sessionId"
+        AND step."turnId" = turn."id")
+      AND NOT EXISTS (SELECT 1 FROM "agent_outbox" AS dispatch WHERE dispatch."aggregateId" = turn."sessionId"
+        AND dispatch."topic" = 'agent.turn.dispatch' AND dispatch."idempotencyKey" = 'turn-dispatch:' || turn."id")`,
+  [value.turnId, value.sessionId, value.userId])
+}
+
 async function seedRootFollowup(pool: Pick<Pool, "connect">, value: Fixture, lease: TurnLease): Promise<{ id: string; sequence: string }> {
   const client = await pool.connect()
   try {
@@ -15850,6 +15861,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     let workerTwo: ProcessFixtureChild | undefined
     let workerThree: ProcessFixtureChild | undefined
     try {
+      await parkUntouchedSeededTurn(pool!, owner)
       workerOne = startTaskGraphRestartWorker("park-discovery", { ...value, jobId, objectiveStart: true }, workerEnv)
       await waitForProcessLine(workerOne, "P3_DISCOVERY_PARENT_SUSPENDED ", 45_000)
       const waiting = await pool!.query<{ rootTaskId: string | null; leaseVersion: number; status: string }>(
@@ -21203,7 +21215,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     }
     const startupFailureProjection = (
       child: ProcessFixtureChild,
-      phase: "before_seattle_waiting_marker" | "after_berlin_plan_before_dublin_interrupt" = "before_seattle_waiting_marker",
+      phase: "before_seattle_waiting_marker" | "after_berlin_plan_before_dublin_interrupt" | "after_unknown_result_recovery" = "before_seattle_waiting_marker",
     ) => {
       const allowedNames = new Set([
         "Error", "TypeError", "RangeError", "ReferenceError", "SyntaxError", "AbortError", "TimeoutError",
@@ -21234,6 +21246,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         ["P3_SUCCESSIVE_REPLAN_FINAL ", "final"],
         ["P3_SUCCESSIVE_REPLAN_BERLIN_REQUEST ", "berlin_request"],
         ["P3_SUCCESSIVE_REPLAN_BERLIN_LIST_PROOF ", "berlin_list_proof"],
+        ["P3_SUCCESSIVE_REPLAN_UNKNOWN_TERMINAL ", "unknown_terminal"],
       ])
       for (const line of child.output) {
         const markerPhase = [...phaseByMarker].find(([prefix]) => line.startsWith(prefix))?.[1]
@@ -21758,6 +21771,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     }
 
     try {
+      await parkUntouchedSeededTurn(pool!, owner)
       firstWorker = startTaskGraphRestartWorker("park-successive-replan", fixtureInput, workerEnv)
       const initialWait = await waitForStartupMarker(firstWorker, "P3_SUCCESSIVE_REPLAN_SEATTLE_WAITING ", 60_000)
       assertMarker(initialWait, "P3_SUCCESSIVE_REPLAN_SEATTLE_WAITING ", { planAccepted: true, waitSuspended: true, seattleLive: true })
@@ -22015,7 +22029,16 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       resumeWorker = startTaskGraphRestartWorker("resume-successive-replan", { ...fixtureInput, dublinAttemptBeforeRestart }, {
         ...workerEnv, NODE_ENV: "test", AGENT_RUNTIME_PG_TEST_RECOVERY_TRACE_TASK_ID: dublinTaskId,
       })
-      const unknownTerminal = await waitForProcessLine(resumeWorker, "P3_SUCCESSIVE_REPLAN_UNKNOWN_TERMINAL ", 90_000)
+      let unknownTerminal: string
+      try {
+        unknownTerminal = await waitForProcessLine(resumeWorker, "P3_SUCCESSIVE_REPLAN_UNKNOWN_TERMINAL ", 90_000)
+      } catch (error: unknown) {
+        const category = error instanceof Error && error.message.startsWith("Worker exited before")
+          ? "worker_exit_before_marker" : "marker_wait_failed"
+        throw new Error(`Successive replan recovery marker failed: ${category}; startup=${JSON.stringify(
+          startupFailureProjection(resumeWorker, "after_unknown_result_recovery"),
+        )}`)
+      }
       assertMarker(unknownTerminal, "P3_SUCCESSIVE_REPLAN_UNKNOWN_TERMINAL ", {
         terminalStatePersisted: true, exactStepReceipt: true, receiptMatchesReplacementLease: true,
         modelStartHasNoResult: true, usageUnknown: true, noProviderReplay: true, noBerlinPlan: true, providerRequests: 0,
