@@ -157,6 +157,24 @@ describe("completed interactive discovery tool-batch recovery", () => {
     expect(bindingRejected.client.query.mock.calls.some(([sql]) => sql.startsWith("UPDATE \"agent_steps\""))).toBe(false)
   })
 
+  it("separates loaded-item projection and reasoning/commentary lifecycle proof failures", async () => {
+    const projectionRejected = fixture(), projectionStages: string[] = []
+    await expect(recoverInteractiveDiscoveryCompletedToolBatch({ client: projectionRejected.client as never, pool: {} as never, lease: projectionRejected.lease,
+      turn: projectionRejected.turn, rootTaskId: scope.rootTaskId, step: projectionRejected.step, steps: [projectionRejected.step],
+      items: projectionRejected.items.filter(item => item.type !== "tool_call"), events: projectionRejected.events,
+      agenda: projectionRejected.agenda as never, now: new Date(), reportStage: stage => projectionStages.push(stage) })).resolves.toBeNull()
+    expect(projectionStages).toEqual(["tool_batch_loaded_item_projection_rejected", "tool_batch_proof_rejected"])
+
+    const lifecycleRejected = fixture(), lifecycleStages: string[] = []
+    addWriterOutputBridge(lifecycleRejected)
+    Object.assign(lifecycleRejected.events.find(row => row.id === "commentary-delta")!, { causationId: "detached-output" })
+    await expect(recoverInteractiveDiscoveryCompletedToolBatch({ client: lifecycleRejected.client as never, pool: {} as never, lease: lifecycleRejected.lease,
+      turn: lifecycleRejected.turn, rootTaskId: scope.rootTaskId, step: lifecycleRejected.step, steps: [lifecycleRejected.step],
+      items: lifecycleRejected.items, events: lifecycleRejected.events, agenda: lifecycleRejected.agenda as never,
+      now: new Date(), reportStage: stage => lifecycleStages.push(stage) })).resolves.toBeNull()
+    expect(lifecycleStages).toEqual(["tool_batch_reasoning_commentary_lifecycle_rejected", "tool_batch_proof_rejected"])
+  })
+
   it.each([
     ["detached call start", (f: ReturnType<typeof fixture>) => {
       addWriterOutputBridge(f); Object.assign(f.events.find(row => row.id === "call-start")!, { causationId: "model-usage" })

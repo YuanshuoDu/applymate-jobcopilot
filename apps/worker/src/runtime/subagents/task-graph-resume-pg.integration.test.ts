@@ -89,6 +89,15 @@ import { buildCognitiveActionAgenda } from "../turns/cognitive-action-agenda.js"
 import { buildCognitiveAgendaReceipt, cognitiveAgendaReceiptIdempotencyKey } from "../turns/cognitive-agenda-receipt.js"
 
 const DATABASE_NAME = "applymate_agent_brain_ci"
+const INTERACTIVE_DISCOVERY_RESUME_PHASES = [
+  "test_entered", "command_persisted", "worker_one_suspended", "worker_two_wait_committed", "pre_model_gate_reached",
+  "held_step_query_started", "held_step_query_returned", "held_step_row_count_checked", "held_step_snapshot_checked",
+  "held_step_owner_checked", "held_step_lineage_checked", "consumed_input_checked",
+] as const
+type InteractiveDiscoveryResumePhase = typeof INTERACTIVE_DISCOVERY_RESUME_PHASES[number]
+function reportInteractiveDiscoveryResumePhase(phase: InteractiveDiscoveryResumePhase): void {
+  if (process.env.CI === "true" && INTERACTIVE_DISCOVERY_RESUME_PHASES.includes(phase)) process.stdout.write(`P3_DISCOVERY_RESUME_PHASE ${phase}\n`)
+}
 const authorizeUnreservedUsage = async () => ({
   outputReservationRequired: false,
   maxOutputTokens: null,
@@ -15826,6 +15835,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
   }, 240_000)
 
   it("restores interactive discovery across a real Worker restart and replays its child dispatch once", async () => {
+    reportInteractiveDiscoveryResumePhase("test_entered")
     const restartCaseStartedAt = Date.now()
     if (interactiveDiscoveryTraceArtifactPath) await rm(interactiveDiscoveryTraceArtifactPath, { force: true })
     const [{ TURN_QUEUE_NAME }, subagentQueue, turnDispatch] = await Promise.all([
@@ -15987,6 +15997,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       } finally { await startService.prisma.$disconnect() }
       expect(started?.disposition).toBe("started")
       if (!started) throw new Error("Production AgentCommandService did not start discovery Turn")
+      reportInteractiveDiscoveryResumePhase("command_persisted")
       value.turnId = started.turnId
       const durableStart = await pool!.query<{ input: unknown; source: string; executionMode: string | null; status: string }>(
         `SELECT "input", "source", "executionMode", "status" FROM "agent_turns"
@@ -16017,6 +16028,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
 
       workerOne = startTaskGraphRestartWorker("park-discovery", { ...value, jobId, objectiveStart: true }, restartWorkerEnv)
       await waitForProcessLine(workerOne, "P3_DISCOVERY_PARENT_SUSPENDED ", 45_000)
+      reportInteractiveDiscoveryResumePhase("worker_one_suspended")
       const waitingTurn = await pool!.query<{ status: string; leaseVersion: number; rootTaskId: string | null }>(
         `SELECT "status", "leaseVersion", "rootTaskId" FROM "agent_turns" WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3`,
         [value.turnId, value.sessionId, value.userId],
@@ -16064,6 +16076,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       }, restartWorkerEnv)
       await waitForProcessLine(workerTwo, "P3_DISCOVERY_SECOND_WORKER_READY ", 45_000)
       await waitForProcessLine(workerTwo, "P3_DISCOVERY_WAIT_OUTCOME_COMMITTED", 90_000)
+      reportInteractiveDiscoveryResumePhase("worker_two_wait_committed")
       const checkpointOwnerId = `p3-process-restart-discovery-wait-resolver-${workerTwo.pid}`
       const checkpointTurn = await pool!.query<{
         status: string; rootTaskId: string | null; leaseOwnerId: string | null; leaseVersion: number; leaseExpiresAt: Date | null
@@ -16156,6 +16169,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       expect(record(JSON.parse(preModelGateLine.slice("P3_DISCOVERY_ROOT_BEFORE_MODEL_START ".length)))).toEqual({
         modelStartedPersisted: false,
       })
+      reportInteractiveDiscoveryResumePhase("pre_model_gate_reached")
+      reportInteractiveDiscoveryResumePhase("held_step_query_started")
       const preModelStep = await pool!.query<{
         turnStatus: string; turnOwnerId: string | null; turnLeaseVersion: number; stepId: string; ordinal: number
         attempt: number; stepStatus: string; stepErrorCode: string | null; stepFinishReason: string | null
@@ -16206,7 +16221,9 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
           AND turn."status"='in_progress' AND turn."leaseOwnerId"=$5 AND turn."leaseVersion"=$6
         LIMIT 2`, [value.turnId, value.userId, value.sessionId, rootTaskId, checkpointTurn.rows[0]!.leaseOwnerId,
         checkpointTurn.rows[0]!.leaseVersion])
+      reportInteractiveDiscoveryResumePhase("held_step_query_returned")
       expect(preModelStep.rows).toHaveLength(1)
+      reportInteractiveDiscoveryResumePhase("held_step_row_count_checked")
       const heldStep = preModelStep.rows[0]!
       expect(heldStep).toMatchObject({ turnStatus: "in_progress", turnOwnerId: checkpointTurn.rows[0]!.leaseOwnerId,
         turnLeaseVersion: checkpointTurn.rows[0]!.leaseVersion, ordinal: expect.any(Number), attempt: 1,
@@ -16216,6 +16233,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         turnInterruptRequestCount: 0, turnInterruptedCount: 0, rootStatus: "running",
         rootAttemptCount: expect.any(Number), rootLeaseOwner: workerOwnerId(workerTwo.pid!),
         rootLeaseExpiresAt: expect.any(Date), rootInterruptRequestedAt: null })
+      reportInteractiveDiscoveryResumePhase("held_step_snapshot_checked")
       expect(heldStep.rootAttemptCount).toBeGreaterThan(0)
       expect(heldStep.rootLeaseExpiresAt!.getTime()).toBeGreaterThan(Date.now())
       expect(heldStep.stepId).not.toBe(checkpointStep.rows[0]!.id)
@@ -16225,6 +16243,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         `SELECT COUNT(*)::int AS "count" FROM "agent_outbox" WHERE "aggregateId"=$1 AND "topic"='agent.events'
           AND "idempotencyKey"=$2`, [value.sessionId, `agent-event:${heldStep.agendaEventId}`])
       expect(agendaOutbox.rows).toEqual([{ count: 1 }])
+      reportInteractiveDiscoveryResumePhase("held_step_owner_checked")
       const consumedCommandInput = await pool!.query<{
         status: string; consumedByStepId: string; consumedAt: Date; stepId: string; consumedInputIds: unknown
         stepStartedCount: number
@@ -16246,6 +16265,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       expect(consumedCommandInput.rows[0]).toMatchObject({ status: "consumed", consumedByStepId: expect.any(String),
         consumedAt: expect.any(Date), stepId: consumedCommandInput.rows[0]?.consumedByStepId,
         consumedInputIds: [started.inputId], stepStartedCount: 1 })
+      reportInteractiveDiscoveryResumePhase("held_step_lineage_checked")
+      reportInteractiveDiscoveryResumePhase("consumed_input_checked")
 
       const secondExit = waitForProcessExit(workerTwo)
       workerTwo.terminationSignal = "SIGKILL"

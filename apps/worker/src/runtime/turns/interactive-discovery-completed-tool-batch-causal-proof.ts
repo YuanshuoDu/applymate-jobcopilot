@@ -6,6 +6,7 @@ type Client = Pick<pg.PoolClient, "query">
 export type InteractiveDiscoveryCompletedToolBatchProofRejection =
   | "tool_batch_step_fence_rejected" | "tool_batch_agenda_rejected" | "tool_batch_step_start_rejected"
   | "tool_batch_model_receipts_rejected" | "tool_batch_model_usage_rejected" | "tool_batch_output_lifecycle_rejected"
+  | "tool_batch_loaded_item_projection_rejected" | "tool_batch_reasoning_commentary_lifecycle_rejected"
   | "tool_batch_call_inventory_rejected" | "tool_batch_call_item_rejected" | "tool_batch_result_item_rejected"
   | "tool_batch_item_lifecycle_rejected" | "tool_batch_causal_chain_rejected" | "tool_batch_close_evidence_rejected"
 const MAX_STEP_EVENTS = 1024

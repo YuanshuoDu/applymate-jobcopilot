@@ -124,9 +124,9 @@ function proveCompletedToolBatch(input: {
   const results = items.filter(item => item.stepId === stepId && item.type === "tool_result")
   const stepItems = stepProofItems
   const loadedToolItems = items.filter(item => item.stepId === stepId && (item.type === "tool_call" || item.type === "tool_result"))
-  if (!interactiveDiscoveryStepItemsMatchLoadedTools(stepItems, loadedToolItems, scope.rootTaskId)) return reject("tool_batch_output_lifecycle_rejected")
+  if (!interactiveDiscoveryStepItemsMatchLoadedTools(stepItems, loadedToolItems, scope.rootTaskId)) return reject("tool_batch_loaded_item_projection_rejected")
   const output = proveInteractiveDiscoveryOutputLifecycle({ items: stepItems, events, scope, stepId, usageEvent, usageSequence })
-  if (!output) return reject("tool_batch_output_lifecycle_rejected")
+  if (!output) return reject("tool_batch_reasoning_commentary_lifecycle_rejected")
   if (calls.length !== completedReceipt.toolCallCount || results.length !== calls.length) return reject("tool_batch_call_inventory_rejected")
   const orderedCalls = calls.map(callItem => {
     const starts = itemEvents(events, "item.started", callItem, scope, `item-started:${callItem.id}`)
