@@ -1,0 +1,92 @@
+import { describe, expect, it } from 'vitest'
+import { parseAdminApiUsagePayload } from './admin-api-usage-contract'
+
+type Dict = Record<string, unknown>
+const dict = (value: unknown) => value as Dict
+
+function common(): Dict {
+  return { generatedAt: '2026-12-06T12:00:00.000Z', days: 30, provider: null, selectedUserId: null,
+    catalog: { job: [], ai: [], external: [] }, job: { summary: { calls: 0, jobs: 0, errors: 0, errorRate: 0 }, providers: [] },
+    ai: { summary: { calls: 0, tokens: 0, costUsd: 0, errors: 0, errorRate: 0 }, providers: [] },
+    external: { summary: { calls: 0, errors: 0, errorRate: 0, dataBytes: 0, costUsd: 0, currency: null, costKnown: true }, providers: [] },
+    users: [], userDetails: [], quotas: [], trend: [], optimization: { cacheHits: 0, singleflightHits: 0, providerSkips: 0,
+      shadowJobs: 0, shadowNetNewJobs: 0, shadowValidApplyUrls: 0, shadowCompleteDescriptions: 0 } }
+}
+
+function partialV1() {
+  const payload = common()
+  payload.accounting = { schemaVersion: 'usage-observation.v1' }
+  const ai = dict(payload.ai)
+  ai.summary = { calls: 2, tokens: null, costUsd: null, errors: 0, errorRate: 0,
+    accounting: { inputTokens: { knownTotal: 5, unknownCount: 1 }, outputTokens: { knownTotal: 0, unknownCount: 1 },
+      totalTokens: { knownTotal: 5, unknownCount: 1 }, cost: { knownTotal: 0.05, unknownCount: 1 } } }
+  ai.providers = [{ provider: 'model-a', model: 'model-a-v1', credentialSource: 'platform', calls: 2, inputTokens: null,
+    outputTokens: null, cost: null, errors: 0, avgLatency: 5, lastEventAt: '2026-12-06T11:00:00.000Z',
+    accounting: { inputTokens: { knownTotal: 5, unknownCount: 1 }, outputTokens: { knownTotal: 0, unknownCount: 1 },
+      totalTokens: { knownTotal: 5, unknownCount: 1 }, cost: { knownTotal: 0.05, unknownCount: 1 } } }]
+  payload.trend = [{ day: '2026-12-06T00:00:00.000Z', category: 'ai', calls: 2, errors: 0, units: null, cost: null,
+    accounting: { totalTokens: { knownTotal: 5, unknownCount: 1 }, cost: { knownTotal: 0.05, unknownCount: 1 } } }]
+  payload.quotas = [{ id: 'ai-cost', category: 'ai', provider: 'model-a', operation: '*', metric: 'cost_usd', planName: 'Platform',
+    period: 'month', limit: 10, resetDay: 1, version: 1, used: null, remaining: null, percent: null,
+    periodStart: '2026-12-01T00:00:00.000Z', periodEnd: '2027-01-01T00:00:00.000Z', accounting: { knownTotal: 0.05, unknownCount: 1 } }]
+  return payload
+}
+
+describe('admin API usage accounting protocol', () => {
+  it('keeps a legacy known zero distinct and accepted', () => {
+    const parsed = parseAdminApiUsagePayload(common())
+    expect(parsed?.accountingVersion).toBe('legacy')
+    expect(parsed?.ai.summary.accounting.totalTokens).toEqual({ knownTotal: 0, unknownCount: 0 })
+  })
+
+  it('accepts explicit partial dimensions and null quota headroom', () => {
+    const parsed = parseAdminApiUsagePayload(partialV1())
+    expect(parsed?.accountingVersion).toBe('usage-observation.v1')
+    expect(parsed?.ai.summary.accounting.totalTokens).toEqual({ knownTotal: 5, unknownCount: 1 })
+    expect(parsed?.quotas[0]).toMatchObject({ used: null, remaining: null, percent: null, accounting: { knownTotal: 0.05, unknownCount: 1 } })
+  })
+
+  it('rejects unknown values represented as numeric zero or malformed accounting', () => {
+    const numericFallback = partialV1()
+    dict(dict(numericFallback.ai).summary).tokens = 0
+    expect(parseAdminApiUsagePayload(numericFallback)).toBeNull()
+    const malformed = partialV1()
+    dict(dict(dict(malformed.ai).summary).accounting).cost = { knownTotal: 0.05, unknownCount: 1, reason: 'not-allowed' }
+    expect(parseAdminApiUsagePayload(malformed)).toBeNull()
+  })
+
+  it('rejects unknown quota remaining values and unsupported or mixed versions', () => {
+    const guessedQuota = partialV1()
+    const guessedQuotaRows = Array.isArray(guessedQuota.quotas) ? guessedQuota.quotas : []
+    dict(guessedQuotaRows[0]).remaining = 9.95
+    expect(parseAdminApiUsagePayload(guessedQuota)).toBeNull()
+    const unknownVersion = partialV1()
+    dict(unknownVersion.accounting).schemaVersion = 'usage-observation.v2'
+    expect(parseAdminApiUsagePayload(unknownVersion)).toBeNull()
+    const mixed = partialV1()
+    const mixedProviders = dict(mixed.ai).providers as unknown[]
+    delete dict(mixedProviders[0]).accounting
+    expect(parseAdminApiUsagePayload(mixed)).toBeNull()
+  })
+
+  it('rejects v1 accounting fields mixed into a legacy envelope', () => {
+    const mixed = common()
+    const ai = dict(mixed.ai)
+    ai.providers = [{ provider: 'model-a', model: 'model-a-v1', credentialSource: 'platform', calls: 0, inputTokens: 0,
+      outputTokens: 0, cost: 0, errors: 0, avgLatency: 0, lastEventAt: null, accounting: emptyV1Accounting() }]
+    expect(parseAdminApiUsagePayload(mixed)).toBeNull()
+  })
+
+  it('rejects provider-to-summary aggregation drift', () => {
+    const mismatched = partialV1()
+    const ai = dict(mismatched.ai), providers = ai.providers as unknown[]
+    const accounting = dict(dict(providers[0]).accounting)
+    dict(accounting.totalTokens).knownTotal = 6
+    expect(parseAdminApiUsagePayload(mismatched)).toBeNull()
+  })
+})
+
+function emptyV1Accounting() {
+  return { inputTokens: { knownTotal: 0, unknownCount: 0 }, outputTokens: { knownTotal: 0, unknownCount: 0 },
+    totalTokens: { knownTotal: 0, unknownCount: 0 }, cost: { knownTotal: 0, unknownCount: 0 } }
+}
