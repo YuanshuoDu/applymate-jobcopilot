@@ -60,8 +60,12 @@ const safeCompletedRecoveryStages = new Set(["state_loader_entered", "state_load
   "tool_batch_loaded_row_task_mismatch", "tool_batch_loaded_row_type_mismatch", "tool_batch_loaded_row_status_mismatch",
   "tool_batch_loaded_row_phase_mismatch", "tool_batch_loaded_row_revision_mismatch", "tool_batch_loaded_item_count_mismatch",
   "tool_batch_result_item_rejected", "tool_batch_item_lifecycle_rejected", "tool_batch_causal_chain_rejected", "tool_batch_close_evidence_rejected",
+  "session_lock_started", "turn_lock_started", "admission_check_started", "root_fence_read_started", "step_fence_read_started",
+  "causal_items_query_started", "causal_events_query_started", "causal_proof_evaluation_started", "context_binding_read_started",
+  "step_update_started", "step_event_append_started",
   "context_binding_mismatch", "step_write_conflict", "step_event_conflict", "tool_batch_recovered", "pre_model_resume_rejected", "state_load_failed", "state_loaded"])
-const safeCompletedRecoveryFailures = new Set(["database", "persistence_conflict", "step_conflict", "step_event_conflict", "provider_result_unknown", "commit_unconfirmed",
+const safeCompletedRecoveryFailures = new Set(["database_undefined_column", "database_undefined_relation", "database_type_mismatch", "database_syntax",
+  "database_constraint", "database_authorization", "database_transaction", "database_schema", "database_other", "persistence_conflict", "step_conflict", "step_event_conflict", "provider_result_unknown", "commit_unconfirmed",
   "pre_model_resume_rejected", "turn_not_owned", "turn_input_invalid", "error"])
 type Prisma = { $disconnect(): Promise<void> }
 type Start = { start(input: { sessionId: string; userId: string; clientMessageId: string; source: "user"; objective: string;

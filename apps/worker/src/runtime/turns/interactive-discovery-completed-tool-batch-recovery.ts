@@ -10,13 +10,11 @@ import { lockTurnEngineOpenSession, lockTurnEngineOwnedTurn, type TurnEnginePool
 import { restoreToolCallState } from "./persisted-tool-call-state.js"
 import { parseModelCompletedReceipt } from "./model-completed-receipt.js"
 import { providerResultUnknownTurnInputKind } from "./provider-result-unknown-turn-input.js"
-import { interactiveDiscoveryItemEventMatchesScope, interactiveDiscoveryStepEventsMatchChain, interactiveDiscoveryLoadedItemProjectionRejection, proveInteractiveDiscoveryListActivity, proveInteractiveDiscoveryOutputLifecycle, readInteractiveDiscoveryStepCausalProof, sequence as parseSequence, validId as identifier, type InteractiveDiscoveryCompletedToolBatchProofRejection } from "./interactive-discovery-completed-tool-batch-causal-proof.js"
-import type { TurnLease } from "./lease.js"
+import { interactiveDiscoveryItemEventMatchesScope, interactiveDiscoveryStepEventsMatchChain, interactiveDiscoveryLoadedItemProjectionRejection, proveInteractiveDiscoveryListActivity, proveInteractiveDiscoveryOutputLifecycle, readInteractiveDiscoveryStepCausalProof, sequence as parseSequence, validId as identifier, type InteractiveDiscoveryCompletedToolBatchProofRejection, type InteractiveDiscoveryRecoveryStage } from "./interactive-discovery-completed-tool-batch-causal-proof.js"
+import type { TurnLease } from "./lease.js"; export type { InteractiveDiscoveryRecoveryStage } from "./interactive-discovery-completed-tool-batch-causal-proof.js"
 
 type Row = Record<string, unknown>; type Client = Pick<pg.PoolClient, "query" | "release">
 type Scope = Readonly<{ userId: string; sessionId: string; turnId: string; rootTaskId: string }>; type Usage = Readonly<{ inputTokens: number; outputTokens: number; estimatedCostUsd: number }>; type Recovery = Readonly<{ toolCallCount: number; usage: Usage }>
-export type InteractiveDiscoveryRecoveryStage = "turn_input_ineligible" | "candidate_eligible" | "candidate_ineligible" | "owner_fence_rejected" | "root_fence_rejected" | "step_fence_rejected" | "causal_evidence_unavailable"
-  | "tool_batch_proof_rejected" | InteractiveDiscoveryCompletedToolBatchProofRejection | "context_binding_mismatch" | "step_write_conflict" | "step_event_conflict" | "tool_batch_recovered" | "pre_model_resume_rejected" | "state_load_failed" | "state_loaded" | "state_loader_entered" | "state_loader_returned"
 export function safeInteractiveDiscoveryRecoveryReporter(callback?: (stage: InteractiveDiscoveryRecoveryStage) => unknown): (stage: InteractiveDiscoveryRecoveryStage) => void { return stage => { try { void Promise.resolve(callback?.(stage)).catch(() => undefined) } catch { /* Diagnostics never change recovery. */ } } }
 const DISCOVERY_SPECIAL_TOOLS = new Set(["agent.ask_user", "agent.wait", "wait_subagents"])
 
@@ -204,10 +202,13 @@ export async function recoverInteractiveDiscoveryCompletedToolBatch(input: {
   if (providerResultUnknownTurnInputKind(turn.input, turn.source, turn.executionMode, rootTaskId) !== "interactive_discovery"
     || turn.status !== "in_progress" || step.status !== "streaming" || !identifier(step.id) || steps.at(-1)?.id !== step.id
     || steps.filter(row => row.status === "streaming").length !== 1) { reportStage("candidate_ineligible"); return null }
-  const owner = executionOwnerFence({ kind: "turn", taskId: rootTaskId, lease })
-  if (!await lockTurnEngineOpenSession(client, owner) || !await lockTurnEngineOwnedTurn(client, owner)) { reportStage("owner_fence_rejected"); return null }
-  await assertSessionWorkAdmission(client, owner)
-  const root = await client.query<Row>(`WITH wall_clock AS MATERIALIZED (SELECT clock_timestamp() AS "at")
+  const owner = executionOwnerFence({ kind: "turn", taskId: rootTaskId, lease }); reportStage("session_lock_started")
+  const sessionLocked = await lockTurnEngineOpenSession(client, owner)
+  if (!sessionLocked) { reportStage("owner_fence_rejected"); return null }
+  reportStage("turn_lock_started"); const turnLocked = await lockTurnEngineOwnedTurn(client, owner)
+  if (!turnLocked) { reportStage("owner_fence_rejected"); return null }
+  reportStage("admission_check_started"); await assertSessionWorkAdmission(client, owner)
+  reportStage("root_fence_read_started"); const root = await client.query<Row>(`WITH wall_clock AS MATERIALIZED (SELECT clock_timestamp() AS "at")
     SELECT task."id", task."attemptCount", task."status", task."interruptRequestedAt",
       ((task."leaseOwner"=$4 AND task."leaseExpiresAt">wall_clock."at")
         OR (task."leaseOwner" IS NOT NULL AND task."leaseExpiresAt"<=wall_clock."at")) AS "recoverableLease"
@@ -217,27 +218,29 @@ export async function recoverInteractiveDiscoveryCompletedToolBatch(input: {
     FOR UPDATE OF task`, [rootTaskId, lease.sessionId, lease.turnId, lease.ownerId, lease.userId])
   if (root.rows.length !== 1 || Number(root.rows[0]!.attemptCount) !== 1 || root.rows[0]!.status !== "running"
     || root.rows[0]!.interruptRequestedAt != null || root.rows[0]!.recoverableLease !== true) { reportStage("root_fence_rejected"); return null }
-  const locked = await client.query<Row>(`SELECT "id", "taskId", "ordinal", "attempt", "status", "finishReason", "errorCode", "completedAt",
+  reportStage("step_fence_read_started"); const locked = await client.query<Row>(`SELECT "id", "taskId", "ordinal", "attempt", "status", "finishReason", "errorCode", "completedAt",
       "inputThroughSequence", "consumedInputIds", "providerResponseId", "providerConversationId", "modelProfileSnapshot",
       "inputTokens", "outputTokens", "estimatedCostUsd"
     FROM "agent_steps" WHERE "id"=$1 AND "sessionId"=$2 AND "turnId"=$3 AND "taskId"=$4 AND "attempt"=1 FOR UPDATE`,
   [step.id, lease.sessionId, lease.turnId, rootTaskId])
   const current = locked.rows[0]
   if (!current || !sameStep(current, step)) { reportStage("step_fence_rejected"); return null }
-  const causalProof = await readInteractiveDiscoveryStepCausalProof(client, { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId }, step.id)
+  const causalProof = await readInteractiveDiscoveryStepCausalProof(client, { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId }, step.id, reportStage)
   if (!causalProof) { reportStage("causal_evidence_unavailable"); return null }
+  reportStage("causal_proof_evaluation_started")
   const proof = proveCompletedToolBatch({ scope: { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId }, step: current,
     items, events, stepProofItems: causalProof.items, causalEvents: causalProof.events, agenda, reportStage })
   if (!proof) { reportStage("tool_batch_proof_rejected"); return null }
+  reportStage("context_binding_read_started")
   const digest = await readAgendaContextBindingDigest(client, { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId, stepId: proof.stepId }, proof.stepId, proof.agendaEventId)
   if (!digest) { reportStage("context_binding_mismatch"); return null }
-  const update = await client.query(`UPDATE "agent_steps" SET "status"='completed', "finishReason"='tool_calls', "errorCode"=NULL,
+  reportStage("step_update_started"); const update = await client.query(`UPDATE "agent_steps" SET "status"='completed', "finishReason"='tool_calls', "errorCode"=NULL,
       "inputTokens"=$1, "outputTokens"=$2, "estimatedCostUsd"=$3, "completedAt"=$4
     WHERE "id"=$5 AND "sessionId"=$6 AND "turnId"=$7 AND "taskId"=$8 AND "attempt"=1 AND "status"='streaming'
       AND "finishReason" IS NULL AND "errorCode" IS NULL AND "completedAt" IS NULL AND "inputTokens"=0 AND "outputTokens"=0 AND "estimatedCostUsd"=0`,
   [proof.usage.inputTokens, proof.usage.outputTokens, proof.usage.estimatedCostUsd, now, proof.stepId, lease.sessionId, lease.turnId, rootTaskId])
   if (update.rowCount !== 1) { reportStage("step_write_conflict"); throw new Error("interactive_discovery_result_step_conflict") }
-  const appended = await appendTurnEngineEventBatch(pool, [{ owner, id: randomUUID(), itemId: null, type: "step.completed", correlationId: proof.stepId,
+  reportStage("step_event_append_started"); const appended = await appendTurnEngineEventBatch(pool, [{ owner, id: randomUUID(), itemId: null, type: "step.completed", correlationId: proof.stepId,
     causationId: proof.closeCauseId, idempotencyKey: `turn:${lease.turnId}:event:step-completed:${proof.stepId}`,
     payload: { stepId: proof.stepId, status: "completed", toolCallCount: proof.toolCallCount, taskId: rootTaskId } }], client)
   if (appended.length !== 1) { reportStage("step_event_conflict"); throw new Error("interactive_discovery_result_step_event_conflict") }

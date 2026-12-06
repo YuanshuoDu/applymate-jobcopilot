@@ -158,13 +158,36 @@ describe("completed interactive discovery tool-batch recovery", () => {
       turn: f.turn, rootTaskId: scope.rootTaskId, step: f.step, steps: [f.step], items: f.items, events: f.events,
       agenda: f.agenda as never, now: new Date("2026-12-05T00:00:00Z"), reportStage: stage => stages.push(stage) })
     expect(recovered).toEqual({ toolCallCount: 1, usage })
-    expect(stages).toEqual(["tool_batch_recovered"])
+    expect(stages).toEqual(["session_lock_started", "turn_lock_started", "admission_check_started", "root_fence_read_started",
+      "step_fence_read_started", "causal_items_query_started", "causal_events_query_started", "causal_proof_evaluation_started",
+      "context_binding_read_started", "step_update_started", "step_event_append_started", "tool_batch_recovered"])
     expect(f.client.query).toHaveBeenCalledWith(expect.stringContaining("SET \"status\"='completed'"), [
       usage.inputTokens, usage.outputTokens, usage.estimatedCostUsd, expect.any(Date), stepId, scope.sessionId, scope.turnId, scope.rootTaskId,
     ])
     expect(mocks.append).toHaveBeenCalledWith({}, [expect.objectContaining({ type: "step.completed", causationId: "result-done",
       payload: { stepId, status: "completed", toolCallCount: 1, taskId: scope.rootTaskId } })], f.client)
     expect(mocks.binding).toHaveBeenCalledWith(f.client, { ...scope, stepId }, stepId, "agenda-event")
+  })
+
+  it("reports only the current owner-query boundary when its SQL operation fails", async () => {
+    const f = fixture(), stages: string[] = [], failure = Object.assign(new Error("private fixture error"), { code: "42703" })
+    mocks.session.mockRejectedValueOnce(failure)
+    await expect(recoverInteractiveDiscoveryCompletedToolBatch({ client: f.client as never, pool: {} as never, lease: f.lease,
+      turn: f.turn, rootTaskId: scope.rootTaskId, step: f.step, steps: [f.step], items: f.items, events: f.events,
+      agenda: f.agenda as never, now: new Date(), reportStage: stage => stages.push(stage) })).rejects.toBe(failure)
+    expect(stages).toEqual(["session_lock_started"])
+    expect(mocks.append).not.toHaveBeenCalled()
+
+    const causal = fixture(), causalStages: string[] = [], original = causal.client.query.getMockImplementation()!
+    causal.client.query.mockImplementation(async (sql: string) => {
+      if (sql.includes('FROM "agent_items" AS item')) throw failure
+      return original(sql)
+    })
+    await expect(recoverInteractiveDiscoveryCompletedToolBatch({ client: causal.client as never, pool: {} as never, lease: causal.lease,
+      turn: causal.turn, rootTaskId: scope.rootTaskId, step: causal.step, steps: [causal.step], items: causal.items, events: causal.events,
+      agenda: causal.agenda as never, now: new Date(), reportStage: stage => causalStages.push(stage) })).rejects.toBe(failure)
+    expect(causalStages).toEqual(["session_lock_started", "turn_lock_started", "admission_check_started", "root_fence_read_started",
+      "step_fence_read_started", "causal_items_query_started"])
   })
 
   it("keeps synchronous and asynchronous diagnostic observer failures outside recovery", async () => {
@@ -271,14 +294,18 @@ describe("completed interactive discovery tool-batch recovery", () => {
     await expect(recoverInteractiveDiscoveryCompletedToolBatch({ client: proofRejected.client as never, pool: {} as never, lease: proofRejected.lease,
       turn: proofRejected.turn, rootTaskId: scope.rootTaskId, step: proofRejected.step, steps: [proofRejected.step], items: proofRejected.items,
       events: proofRejected.events, agenda: proofRejected.agenda as never, now: new Date(), reportStage: stage => proofStages.push(stage) })).resolves.toBeNull()
-    expect(proofStages).toEqual(["tool_batch_model_usage_rejected", "tool_batch_proof_rejected"])
+    expect(proofStages).toEqual(["session_lock_started", "turn_lock_started", "admission_check_started", "root_fence_read_started",
+      "step_fence_read_started", "causal_items_query_started", "causal_events_query_started", "causal_proof_evaluation_started",
+      "tool_batch_model_usage_rejected", "tool_batch_proof_rejected"])
 
     const bindingRejected = fixture(), bindingStages: string[] = []
     mocks.binding.mockResolvedValueOnce("")
     await expect(recoverInteractiveDiscoveryCompletedToolBatch({ client: bindingRejected.client as never, pool: {} as never, lease: bindingRejected.lease,
       turn: bindingRejected.turn, rootTaskId: scope.rootTaskId, step: bindingRejected.step, steps: [bindingRejected.step], items: bindingRejected.items,
       events: bindingRejected.events, agenda: bindingRejected.agenda as never, now: new Date(), reportStage: stage => bindingStages.push(stage) })).resolves.toBeNull()
-    expect(bindingStages).toEqual(["context_binding_mismatch"])
+    expect(bindingStages).toEqual(["session_lock_started", "turn_lock_started", "admission_check_started", "root_fence_read_started",
+      "step_fence_read_started", "causal_items_query_started", "causal_events_query_started", "causal_proof_evaluation_started",
+      "context_binding_read_started", "context_binding_mismatch"])
     expect(bindingRejected.client.query.mock.calls.some(([sql]) => sql.startsWith("UPDATE \"agent_steps\""))).toBe(false)
   })
 
@@ -288,7 +315,9 @@ describe("completed interactive discovery tool-batch recovery", () => {
       turn: projectionRejected.turn, rootTaskId: scope.rootTaskId, step: projectionRejected.step, steps: [projectionRejected.step],
       items: projectionRejected.items.filter(item => item.type !== "tool_call"), events: projectionRejected.events,
       agenda: projectionRejected.agenda as never, now: new Date(), reportStage: stage => projectionStages.push(stage) })).resolves.toBeNull()
-    expect(projectionStages).toEqual(["tool_batch_loaded_row_missing", "tool_batch_proof_rejected"])
+    expect(projectionStages).toEqual(["session_lock_started", "turn_lock_started", "admission_check_started", "root_fence_read_started",
+      "step_fence_read_started", "causal_items_query_started", "causal_events_query_started", "causal_proof_evaluation_started",
+      "tool_batch_loaded_row_missing", "tool_batch_proof_rejected"])
 
     const lifecycleRejected = fixture(), lifecycleStages: string[] = []
     addWriterOutputBridge(lifecycleRejected)
@@ -297,7 +326,9 @@ describe("completed interactive discovery tool-batch recovery", () => {
       turn: lifecycleRejected.turn, rootTaskId: scope.rootTaskId, step: lifecycleRejected.step, steps: [lifecycleRejected.step],
       items: lifecycleRejected.items, events: lifecycleRejected.events, agenda: lifecycleRejected.agenda as never,
       now: new Date(), reportStage: stage => lifecycleStages.push(stage) })).resolves.toBeNull()
-    expect(lifecycleStages).toEqual(["tool_batch_reasoning_commentary_lifecycle_rejected", "tool_batch_proof_rejected"])
+    expect(lifecycleStages).toEqual(["session_lock_started", "turn_lock_started", "admission_check_started", "root_fence_read_started",
+      "step_fence_read_started", "causal_items_query_started", "causal_events_query_started",
+      "causal_proof_evaluation_started", "tool_batch_reasoning_commentary_lifecycle_rejected", "tool_batch_proof_rejected"])
   })
 
   it.each([

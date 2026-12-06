@@ -18,6 +18,12 @@ export type InteractiveDiscoveryLoadedItemProjectionRejection =
   | "tool_batch_loaded_row_task_mismatch" | "tool_batch_loaded_row_type_mismatch" | "tool_batch_loaded_row_status_mismatch"
   | "tool_batch_loaded_row_phase_mismatch" | "tool_batch_loaded_row_revision_mismatch" | "tool_batch_loaded_item_count_mismatch"
   | "tool_batch_activity_operation_rejected" | "tool_batch_activity_payload_rejected"
+export type InteractiveDiscoveryRecoveryStage =
+  | "turn_input_ineligible" | "candidate_eligible" | "candidate_ineligible" | "owner_fence_rejected" | "root_fence_rejected" | "step_fence_rejected" | "causal_evidence_unavailable"
+  | "tool_batch_proof_rejected" | InteractiveDiscoveryCompletedToolBatchProofRejection | "context_binding_mismatch" | "step_write_conflict" | "step_event_conflict" | "tool_batch_recovered" | "pre_model_resume_rejected" | "state_load_failed" | "state_loaded" | "state_loader_entered" | "state_loader_returned"
+  | "session_lock_started" | "turn_lock_started" | "admission_check_started" | "root_fence_read_started" | "step_fence_read_started"
+  | "causal_items_query_started" | "causal_events_query_started" | "causal_proof_evaluation_started" | "context_binding_read_started"
+  | "step_update_started" | "step_event_append_started"
 const MAX_STEP_EVENTS = 1024
 const MAX_STEP_ITEMS = 258
 const EVENT_LINK_FIELDS = ["id", "type", "userId", "sessionId", "turnId", "taskId", "actor", "sequence", "correlationId", "causationId", "itemId", "idempotencyKey", "eventItemType", "eventItemStepId", "eventItemTaskId"] as const
@@ -44,7 +50,9 @@ export function interactiveDiscoveryItemEventMatchesScope(event: Row, type: stri
 }
 
 /** Read only item identity for one locked Step; never load item bodies. */
-export async function readInteractiveDiscoveryStepItems(client: Client, scope: Scope, stepId: string): Promise<Row[] | null> {
+export async function readInteractiveDiscoveryStepItems(client: Client, scope: Scope, stepId: string,
+  reportStage?: (stage: InteractiveDiscoveryRecoveryStage) => void): Promise<Row[] | null> {
+  reportStage?.("causal_items_query_started")
   const result = await client.query<Row>(`SELECT item."id", item."stepId", item."taskId", item."type", item."status", item."phase", item."revision",
       CASE WHEN item."type"='subagent_activity' THEN item."content"->>'operation' END AS "activityOperation",
       CASE WHEN item."type"='subagent_activity' THEN jsonb_typeof(item."content")='object'
@@ -67,7 +75,9 @@ export async function readInteractiveDiscoveryStepItems(client: Client, scope: S
 }
 
 /** Read only event identity and lineage for one locked Step; never load event bodies. */
-export async function readInteractiveDiscoveryStepCausalEvents(client: Client, scope: Scope, stepId: string): Promise<Row[] | null> {
+export async function readInteractiveDiscoveryStepCausalEvents(client: Client, scope: Scope, stepId: string,
+  reportStage?: (stage: InteractiveDiscoveryRecoveryStage) => void): Promise<Row[] | null> {
+  reportStage?.("causal_events_query_started")
   const result = await client.query<Row>(`SELECT event."id", event."type", event."actor", event_session."userId" AS "userId",
       event."sessionId", event."turnId", event."taskId", event."sequence", event."correlationId", event."causationId",
       event."itemId", event."idempotencyKey", event_item."type" AS "eventItemType", event_item."stepId" AS "eventItemStepId",
@@ -89,10 +99,11 @@ export async function readInteractiveDiscoveryStepCausalEvents(client: Client, s
   return result.rows.length > MAX_STEP_EVENTS ? null : result.rows
 }
 
-export async function readInteractiveDiscoveryStepCausalProof(client: Client, scope: Scope, stepId: string) {
-  const items = await readInteractiveDiscoveryStepItems(client, scope, stepId)
+export async function readInteractiveDiscoveryStepCausalProof(client: Client, scope: Scope, stepId: string,
+  reportStage?: (stage: InteractiveDiscoveryRecoveryStage) => void) {
+  const items = await readInteractiveDiscoveryStepItems(client, scope, stepId, reportStage)
   if (!items) return null
-  const events = await readInteractiveDiscoveryStepCausalEvents(client, scope, stepId)
+  const events = await readInteractiveDiscoveryStepCausalEvents(client, scope, stepId, reportStage)
   return events ? { items, events } : null
 }
 
