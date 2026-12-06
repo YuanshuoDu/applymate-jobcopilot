@@ -166,7 +166,7 @@ describe("interactive discovery completed-batch causal proof", () => {
     expect(proveInteractiveDiscoveryListActivity({ ...input, events: [{ ...fixture.event, causationId: "unexpected-parent" }] }))
       .toBe("tool_batch_activity_event_rejected")
     expect(proveInteractiveDiscoveryListActivity({ ...input, events: [{ ...fixture.event, itemId: "foreign-item" }] }))
-      .toBe("tool_batch_activity_event_rejected")
+      .toBe("tool_batch_activity_item_rejected")
     expect(proveInteractiveDiscoveryListActivity({ ...input, events: [{ ...fixture.event, actor: "orchestrator" }] }))
       .toBe("tool_batch_activity_event_rejected")
     expect(proveInteractiveDiscoveryListActivity({ ...input, events: [{ ...fixture.event, eventItemTaskId: "foreign-root" }] }))

@@ -63,6 +63,8 @@ const safeCompletedRecoveryStages = new Set(["state_loader_entered", "state_load
   "tool_batch_loaded_row_task_mismatch", "tool_batch_loaded_row_type_mismatch", "tool_batch_loaded_row_status_mismatch",
   "tool_batch_loaded_row_phase_mismatch", "tool_batch_loaded_row_revision_mismatch", "tool_batch_loaded_item_count_mismatch",
   "tool_batch_result_item_rejected", "tool_batch_item_lifecycle_rejected", "tool_batch_item_lifecycle_inventory_rejected",
+  "tool_batch_call_item_completion_inventory_rejected", "tool_batch_tool_start_inventory_rejected", "tool_batch_tool_completion_inventory_rejected",
+  "tool_batch_result_item_start_inventory_rejected", "tool_batch_result_item_completion_inventory_rejected",
   "tool_batch_item_lifecycle_call_rejected", "tool_batch_item_lifecycle_tool_start_rejected", "tool_batch_item_lifecycle_tool_completion_rejected",
   "tool_batch_item_lifecycle_result_rejected", "tool_batch_item_lifecycle_causation_rejected", "tool_batch_causal_chain_rejected", "tool_batch_close_evidence_rejected",
   "session_lock_started", "turn_lock_started", "admission_check_started", "root_fence_read_started", "step_fence_read_started",
@@ -309,6 +311,8 @@ describe("completed provider tool batch failure diagnostics", () => {
     const output = vi.spyOn(process.stdout, "write").mockImplementation(() => true)
     try {
       const lifecycleStages = ["tool_batch_item_lifecycle_inventory_rejected", "tool_batch_item_lifecycle_call_rejected",
+        "tool_batch_call_item_completion_inventory_rejected", "tool_batch_tool_start_inventory_rejected", "tool_batch_tool_completion_inventory_rejected",
+        "tool_batch_result_item_start_inventory_rejected", "tool_batch_result_item_completion_inventory_rejected",
         "tool_batch_item_lifecycle_tool_start_rejected", "tool_batch_item_lifecycle_tool_completion_rejected",
         "tool_batch_item_lifecycle_result_rejected", "tool_batch_item_lifecycle_causation_rejected"]
       for (const stage of lifecycleStages) support.reportCompletedToolRecoveryStage("recover-completed-tools", stage)

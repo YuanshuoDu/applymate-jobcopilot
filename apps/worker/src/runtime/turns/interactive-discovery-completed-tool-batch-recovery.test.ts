@@ -262,6 +262,23 @@ describe("completed interactive discovery tool-batch recovery", () => {
     expect(mocks.append).not.toHaveBeenCalled()
   })
 
+  it.each([
+    ["missing tool-call item completion", "call-done", "tool_batch_call_item_completion_inventory_rejected"],
+    ["missing tool start", "tool-start", "tool_batch_tool_start_inventory_rejected"],
+    ["missing tool completion", "tool-done", "tool_batch_tool_completion_inventory_rejected"],
+    ["missing tool-result item start", "result-start", "tool_batch_result_item_start_inventory_rejected"],
+    ["missing tool-result item completion", "result-done", "tool_batch_result_item_completion_inventory_rejected"],
+  ] as const)("classifies missing lifecycle evidence without closing the Step: %s", async (_label, eventId, expectedStage) => {
+    const f = fixture(), stages: string[] = []
+    f.events.splice(f.events.findIndex(row => row.id === eventId), 1)
+    await expect(recoverInteractiveDiscoveryCompletedToolBatch({ client: f.client as never, pool: {} as never, lease: f.lease,
+      turn: f.turn, rootTaskId: scope.rootTaskId, step: f.step, steps: [f.step], items: f.items, events: f.events,
+      agenda: f.agenda as never, now: new Date(), reportStage: stage => stages.push(stage) })).resolves.toBeNull()
+    expect(stages).toContain(expectedStage)
+    expect(f.client.query.mock.calls.some(([sql]) => sql.startsWith("UPDATE \"agent_steps\""))).toBe(false)
+    expect(mocks.append).not.toHaveBeenCalled()
+  })
+
   it("reports only the current owner-query boundary when its SQL operation fails", async () => {
     const f = fixture(), stages: string[] = [], failure = Object.assign(new Error("private fixture error"), { code: "42703" })
     mocks.session.mockRejectedValueOnce(failure)

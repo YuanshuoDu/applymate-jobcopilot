@@ -1563,13 +1563,34 @@ jobs:
           const { readFileSync } = require("node:fs")
           const { basename } = require("node:path")
           const report = JSON.parse(readFileSync(process.argv[2], "utf8"))
-          const suite = report?.testResults?.[0]
-          const tests = Array.isArray(suite?.assertionResults) ? suite.assertionResults : []
           const expected = "restores interactive discovery across a real Worker restart and replays its child dispatch once"
-          if (report?.success !== true || report.testResults?.length !== 1 || suite?.status !== "passed"
-            || basename(suite.name ?? "") !== "task-graph-resume-pg.integration.test.ts"
-            || report.numPassedTests !== 1 || report.numFailedTests !== 0 || report.numPendingTests !== 0
-            || tests.length !== 1 || tests.filter(test => test?.title === expected && test?.status === "passed").length !== 1) {
+          const exactCasePassedOnce = candidate => {
+            const suite = candidate?.testResults?.[0]
+            const tests = Array.isArray(suite?.assertionResults) ? suite.assertionResults : []
+            const selected = tests.filter(test => test?.title === expected)
+            const executed = tests.filter(test => test?.status === "passed" || test?.status === "failed")
+            return candidate?.success === true && candidate.testResults?.length === 1 && suite?.status === "passed"
+              && basename(suite.name ?? "") === "task-graph-resume-pg.integration.test.ts"
+              && candidate.numPassedTests === 1 && candidate.numFailedTests === 0
+              && selected.length === 1 && selected[0]?.status === "passed" && executed.length === 1
+          }
+          const diagnosticReport = assertionResults => ({
+            success: assertionResults.every(test => test.status !== "failed"),
+            numPassedTests: assertionResults.filter(test => test.status === "passed").length,
+            numFailedTests: assertionResults.filter(test => test.status === "failed").length,
+            numPendingTests: assertionResults.filter(test => test.status === "pending").length,
+            testResults: [{ name: "src/runtime/subagents/task-graph-resume-pg.integration.test.ts", status: "passed", assertionResults }],
+          })
+          const skippedControl = diagnosticReport([{ title: expected, status: "passed" }, ...Array.from({ length: 194 }, (_, index) => ({ title: `unselected-${index}`, status: "pending" }))])
+          const missingControl = diagnosticReport([{ title: "different case", status: "passed" }])
+          const pendingControl = diagnosticReport([{ title: expected, status: "pending" }])
+          const duplicateControl = diagnosticReport([{ title: expected, status: "passed" }, { title: expected, status: "passed" }])
+          if (!exactCasePassedOnce(skippedControl) || exactCasePassedOnce(missingControl)
+            || exactCasePassedOnce(pendingControl) || exactCasePassedOnce(duplicateControl)) {
+            console.error("Interactive discovery result guard self-test failed.")
+            process.exit(1)
+          }
+          if (!exactCasePassedOnce(report)) {
             console.error("Interactive discovery pre-model same-Step restart did not execute and pass the exact required case.")
             process.exit(1)
           }
