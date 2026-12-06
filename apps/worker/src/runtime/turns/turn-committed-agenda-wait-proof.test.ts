@@ -74,7 +74,9 @@ describe("canonical committed agenda Wait proof", () => {
 
   it("accepts an initially ready Wait without resolvedAt after suspension and consumption", () => {
     const immediateReady = { ...row, resolvedAt: null }
-    expect(readCommittedAgendaWaitProof(immediateReady, scope, stepId)?.id).toBe(row.id)
+    const proof = readCommittedAgendaWaitProof(immediateReady, scope, stepId)
+    expect(proof?.id).toBe(row.id)
+    expect(JSON.parse(proof!.receipt)).toMatchObject({ resolvedAt: null })
     expect(readCommittedAgendaWaitProof({ ...row, resolvedAt: undefined }, scope, stepId)).toBeNull()
   })
 

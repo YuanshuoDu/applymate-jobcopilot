@@ -161,7 +161,7 @@ export function readCommittedAgendaWaitProof(row: Row, scope: Scope, stepId: str
       parentTaskId: row.parentTaskId, stepId: row.stepId, idempotencyKey: row.idempotencyKey, mode, request, outcome,
       targetTaskIds: targets, matchedTaskIds: matched, createdAt: new Date(createdAt).toISOString(),
       deadlineAt: new Date(deadlineAt).toISOString(), suspendedAt: new Date(suspendedAt).toISOString(),
-      resolvedAt: new Date(resolvedAt).toISOString(), consumedAt: new Date(consumedAt).toISOString() })
+      resolvedAt: resolvedAt === null ? null : new Date(resolvedAt).toISOString(), consumedAt: new Date(consumedAt).toISOString() })
     if (Buffer.byteLength(receipt, "utf8") > MAX_RECEIPT_BYTES) return null
   } catch { return null }
   return { id: row.id, receipt }
