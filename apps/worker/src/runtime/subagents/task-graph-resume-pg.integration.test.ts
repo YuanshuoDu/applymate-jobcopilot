@@ -1286,6 +1286,16 @@ const PROCESS_RESTART_GUARD_MARKERS = new Set([
   "source_projection_missing", "scout_not_completed", "replan_tool_missing", "analyst_plan_task_mismatch",
   "analyst_wait_tool_missing", "analyst_task_missing", "analyst_wait_receipt_invalid", "final_graph_incomplete", "other", "none",
 ])
+const OBJECTIVE_RESTART_FAILURE_CATEGORIES = new Set([
+  "database_deadlock", "database_serialization", "database_lock_wait", "coordination_invalid_input",
+  "coordination_task_not_found", "coordination_scope_error", "coordination_wait_unavailable", "wait_handoff_state",
+  "turn_lease_state", "generic_tool_execution_failed", "business_precondition_failed", "turn_output_invalid",
+  "turn_budget_exhausted", "plan_ledger_projection_invalid", "task_graph_failure", "other", "none",
+])
+const OBJECTIVE_RESTART_ERROR_NAMES = new Set([
+  "AssertionError", "CoordinationError", "Error", "TypeError", "RangeError", "ReferenceError", "SyntaxError",
+  "AggregateError", "PrismaClientKnownRequestError", "DatabaseError", "PostgresError", "other", "none",
+])
 const PROCESS_RESTART_PLAN_EVENT_TYPES = new Set([
   "tool_call.started", "tool_call.completed", "tool_call.failed", "tool_call.interrupted",
   "item.started", "item.completed", "item.failed", "item.interrupted",
@@ -6280,6 +6290,45 @@ function processFixtureDiagnostics(child: ProcessFixtureChild): string {
   const progressLine = archivedWaitProgress ? " archivedWaitProgress=" + JSON.stringify(archivedWaitProgress) : ""
   const diagnostic = processState + progressLine + (safeLine ? " " + safeLine : " fixtureDiagnostics=unavailable")
   return boundedDiagnostic(diagnostic, 1_600)
+}
+
+const OBJECTIVE_RESTART_FAILURE_PREFIX = "P3_OBJECTIVE_RESTART_FAILURE "
+const OBJECTIVE_RESTART_MODEL_STREAM_PREFIX = "P3_OBJECTIVE_ROOT_MODEL_STREAM "
+function objectiveRestartFailureProjection(child: ProcessFixtureChild): RecordValue {
+  const markers = child.output.filter(line => line.startsWith(OBJECTIVE_RESTART_FAILURE_PREFIX))
+  const rounds = child.output.flatMap(line => {
+    if (!line.startsWith(OBJECTIVE_RESTART_MODEL_STREAM_PREFIX)) return []
+    try {
+      const source = record(JSON.parse(line.slice(OBJECTIVE_RESTART_MODEL_STREAM_PREFIX.length)) as unknown)
+      return typeof source?.round === "number" && Number.isSafeInteger(source.round) && source.round >= 1 && source.round <= 20
+        ? [source.round] : []
+    } catch { return [] }
+  })
+  if (markers.length !== 1) return {
+    available: false, markerCount: diagnosticBoundedCount(markers.length), modelRoundCount: Math.min(rounds.length, 20),
+    modelRounds: rounds.slice(0, 8), stderrLineCount: diagnosticBoundedCount(child.errors.length),
+  }
+  try {
+    const source = record(JSON.parse(markers[0]!.slice(OBJECTIVE_RESTART_FAILURE_PREFIX.length)) as unknown)
+    if (!source || Object.keys(source).sort().join(",") !== "causeCategory,causeCodePresent,causeName,codePresent,errorName,failureCategory,guardMarker"
+      || typeof source.codePresent !== "boolean" || typeof source.causeCodePresent !== "boolean") {
+      return { available: false, markerCount: 1, modelRoundCount: Math.min(rounds.length, 20), modelRounds: rounds.slice(0, 8) }
+    }
+    return {
+      available: true,
+      failureCategory: diagnosticEnum(source.failureCategory, OBJECTIVE_RESTART_FAILURE_CATEGORIES) ?? "other",
+      guardMarker: diagnosticEnum(source.guardMarker, PROCESS_RESTART_GUARD_MARKERS) ?? "other",
+      errorName: diagnosticEnum(source.errorName, OBJECTIVE_RESTART_ERROR_NAMES) ?? "other",
+      codePresent: source.codePresent,
+      causeCategory: diagnosticEnum(source.causeCategory, OBJECTIVE_RESTART_FAILURE_CATEGORIES) ?? "other",
+      causeName: diagnosticEnum(source.causeName, OBJECTIVE_RESTART_ERROR_NAMES) ?? "other",
+      causeCodePresent: source.causeCodePresent,
+      modelRoundCount: Math.min(rounds.length, 20), modelRounds: rounds.slice(0, 8),
+      stderrLineCount: diagnosticBoundedCount(child.errors.length),
+    }
+  } catch {
+    return { available: false, markerCount: 1, modelRoundCount: Math.min(rounds.length, 20), modelRounds: rounds.slice(0, 8) }
+  }
 }
 
 function jsonObjectEnd(source: string, start: number): number | null {
@@ -15383,9 +15432,14 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
 
       workerThree = startTaskGraphRestartWorker("resume-discovery", { ...value, jobId, objectiveStart: true }, workerEnv)
       await waitForProcessLine(workerThree, "P3_DISCOVERY_SECOND_WORKER_READY ", 45_000)
-      await waitForTurnStatus(pool!, value.turnId, "completed", 90_000, DISCOVERY_RESTART_WAIT_CALL_ID, [
-        DISCOVERY_RESTART_ANALYST_PLAN_CALL_ID, DISCOVERY_RESTART_ANALYST_WAIT_CALL_ID,
-      ])
+      try {
+        await waitForTurnStatus(pool!, value.turnId, "completed", 90_000, DISCOVERY_RESTART_WAIT_CALL_ID, [
+          DISCOVERY_RESTART_ANALYST_PLAN_CALL_ID, DISCOVERY_RESTART_ANALYST_WAIT_CALL_ID,
+        ])
+      } catch (error) {
+        const failure = waitForTurnStatusFailureDiagnostic(error)
+        throw new Error(`objectiveTurnFailure=${JSON.stringify(failure)}; objectiveWorkerFailure=${JSON.stringify(objectiveRestartFailureProjection(workerThree))}`)
+      }
       const resumed = await pool!.query<{
         status: string; agendaEventId: string | null; stepStarted: number; agendas: number
         modelStarted: number; modelCompleted: number; modelUsage: number; modelFailed: number

@@ -3167,6 +3167,17 @@ try {
   }
   else throw new Error("p3_unknown_process_restart_mode")
 } catch (error) {
+  if (mode === "resume-discovery" && ids.objectiveStart === true) {
+    const source = record(error), cause = record(source?.cause)
+    const errorNames = new Set(["AssertionError", "CoordinationError", "Error", "TypeError", "RangeError",
+      "ReferenceError", "SyntaxError", "AggregateError", "PrismaClientKnownRequestError", "DatabaseError", "PostgresError"])
+    const errorName = value => errorNames.has(record(value)?.name) ? record(value).name : "other"
+    say("P3_OBJECTIVE_RESTART_FAILURE " + JSON.stringify({
+      failureCategory: safeFailureCategory(error), guardMarker: restoredGraphGuardMarker(error), errorName: errorName(error),
+      codePresent: typeof source?.code === "string", causeCategory: cause ? safeFailureCategory(cause) : "none",
+      causeName: cause ? errorName(cause) : "none", causeCodePresent: typeof cause?.code === "string",
+    }))
+  }
   process.stderr.write((error instanceof Error ? error.stack ?? error.message : String(error)) + "\n"); process.exitCode = 1
   process.stdin.off("data", onStdinData); process.stdin.pause(); process.stdin.destroy()
 } finally {
