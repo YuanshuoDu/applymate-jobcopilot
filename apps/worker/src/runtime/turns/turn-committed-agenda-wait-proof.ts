@@ -128,7 +128,7 @@ function validOutcome(value: Row, waitId: string, mode: string, targets: readonl
   })) return false
   const terminal = tasks.filter((task): task is Row => !!task && typeof task.status === "string" && TERMINAL.has(task.status))
     .map(task => String(task.taskId)).sort()
-  return terminal.length > 0 && canonicalJson(terminal) === canonicalJson(matched)
+  return matched.every(id => terminal.includes(id)) && (mode !== "all" || canonicalJson(terminal) === canonicalJson(matched))
     && (mode !== "all" || matched.length === targets.length)
 }
 
@@ -148,10 +148,12 @@ export function readCommittedAgendaWaitProof(row: Row, scope: Scope, stepId: str
     || request.mode !== mode || !Number.isSafeInteger(request.timeoutMs) || Number(request.timeoutMs) < 1 || Number(request.timeoutMs) > MAX_TIMEOUT_MS
     || canonicalJson(ids(request.targetTaskIds)) !== canonicalJson(targets)) return null
   const createdAt = timestamp(row.createdAt), deadlineAt = timestamp(row.deadlineAt), suspendedAt = timestamp(row.suspendedAt)
-  const resolvedAt = timestamp(row.resolvedAt), consumedAt = timestamp(row.consumedAt)
-  if (createdAt === null || deadlineAt === null || suspendedAt === null || resolvedAt === null || consumedAt === null
+  const resolvedAt = row.resolvedAt === null ? null : timestamp(row.resolvedAt), consumedAt = timestamp(row.consumedAt)
+  if (createdAt === null || deadlineAt === null || suspendedAt === null || (resolvedAt === null && row.resolvedAt !== null) || consumedAt === null
     || deadlineAt !== createdAt + Number(request.timeoutMs)
-    || createdAt > suspendedAt || suspendedAt > resolvedAt || resolvedAt > deadlineAt || consumedAt < resolvedAt
+    || suspendedAt < createdAt || (suspendedAt > deadlineAt && resolvedAt === null)
+    || (resolvedAt !== null && (resolvedAt < createdAt || resolvedAt >= deadlineAt))
+    || consumedAt < suspendedAt || (resolvedAt !== null && consumedAt < resolvedAt)
     || !validOutcome(outcome, row.id, String(mode), targets, matched, scope.rootTaskId)) return null
   let receipt: string
   try {
@@ -159,7 +161,7 @@ export function readCommittedAgendaWaitProof(row: Row, scope: Scope, stepId: str
       parentTaskId: row.parentTaskId, stepId: row.stepId, idempotencyKey: row.idempotencyKey, mode, request, outcome,
       targetTaskIds: targets, matchedTaskIds: matched, createdAt: new Date(createdAt).toISOString(),
       deadlineAt: new Date(deadlineAt).toISOString(), suspendedAt: new Date(suspendedAt).toISOString(),
-      resolvedAt: new Date(resolvedAt).toISOString(), consumedAt: new Date(consumedAt).toISOString() })
+      resolvedAt: resolvedAt === null ? null : new Date(resolvedAt).toISOString(), consumedAt: new Date(consumedAt).toISOString() })
     if (Buffer.byteLength(receipt, "utf8") > MAX_RECEIPT_BYTES) return null
   } catch { return null }
   return { id: row.id, receipt }

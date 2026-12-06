@@ -72,6 +72,54 @@ describe("canonical committed agenda Wait proof", () => {
       tasks: [{ ...reportRow.result.outcome.tasks[0], repairReceipt: { ...repairReceipt, graphRootTaskId: "foreign-root" } }] } } }, scope, stepId)).toBeNull()
   })
 
+  it("accepts an initially ready Wait without resolvedAt after suspension and consumption", () => {
+    const immediateReady = { ...row, resolvedAt: null }
+    const proof = readCommittedAgendaWaitProof(immediateReady, scope, stepId)
+    expect(proof?.id).toBe(row.id)
+    expect(JSON.parse(proof!.receipt)).toMatchObject({ resolvedAt: null })
+    expect(readCommittedAgendaWaitProof({ ...row, resolvedAt: undefined }, scope, stepId)).toBeNull()
+  })
+
+  it("accepts a timely ready resolution followed by a late handoff", () => {
+    const resolvedFirst = { ...row,
+      resolvedAt: new Date("2026-12-01T00:00:29.999Z"),
+      suspendedAt: new Date("2026-12-01T00:00:30.001Z"),
+      consumedAt: new Date("2026-12-01T00:00:30.002Z"),
+    }
+    expect(readCommittedAgendaWaitProof(resolvedFirst, scope, stepId)?.id).toBe(row.id)
+  })
+
+  it("rejects an initially ready Wait handed off after deadline without a timely resolution receipt", () => {
+    const lateWithoutResolution = { ...row, resolvedAt: null,
+      suspendedAt: new Date("2026-12-01T00:00:30.001Z"),
+      consumedAt: new Date("2026-12-01T00:00:30.002Z"),
+    }
+    expect(readCommittedAgendaWaitProof(lateWithoutResolution, scope, stepId)).toBeNull()
+  })
+
+  it("rejects a ready outcome that no longer proves a matched terminal task", () => {
+    const incompleteOutcome = { ...row, resolvedAt: null,
+      suspendedAt: deadlineAt,
+      consumedAt: new Date("2026-12-01T00:00:30.001Z"),
+      result: { ...row.result, outcome: { ...outcome,
+        tasks: [{ ...outcome.tasks[0], status: "running", result: null }] } },
+    }
+    expect(readCommittedAgendaWaitProof(incompleteOutcome, scope, stepId)).toBeNull()
+  })
+
+  it("accepts later terminal targets in a ready any-mode outcome without rewriting matched targets", () => {
+    const anyMode = { ...row, mode: "any", targetTaskIds: ["scout-a", "scout-b"], matchedTaskIds: ["scout-a"],
+      result: { request: { targetTaskIds: ["scout-a", "scout-b"], mode: "any", timeoutMs: 30_000 }, outcome: {
+        waitId: row.id, status: "ready", targetTaskIds: ["scout-a", "scout-b"], matchedTaskIds: ["scout-a"],
+        tasks: ["scout-a", "scout-b"].map(taskId => ({ taskId, status: "completed", role: "scout", result: { truncated: true }, failureReason: null })),
+      } },
+    }
+    expect(readCommittedAgendaWaitProof(anyMode, scope, stepId)?.id).toBe(row.id)
+    const wrongMatchedStatus = { ...anyMode, result: { ...anyMode.result, outcome: { ...anyMode.result.outcome,
+      tasks: [{ ...anyMode.result.outcome.tasks[0], status: "running", result: null }, anyMode.result.outcome.tasks[1]] } } }
+    expect(readCommittedAgendaWaitProof(wrongMatchedStatus, scope, stepId)).toBeNull()
+  })
+
   it.each([
     ["foreign owner", { userId: "another-user" }],
     ["foreign session", { sessionId: "another-session" }],
@@ -80,7 +128,10 @@ describe("canonical committed agenda Wait proof", () => {
     ["foreign step", { stepId: "another-step" }],
     ["missing creation time", { createdAt: null }],
     ["row deadline drift", { deadlineAt: new Date(deadlineAt.getTime() + 1) }],
-    ["suspension after resolution", { suspendedAt: new Date("2026-12-01T00:00:11.000Z") }],
+    ["suspension before creation", { suspendedAt: new Date("2026-11-30T23:59:59.999Z") }],
+    ["resolution before creation", { resolvedAt: new Date("2026-11-30T23:59:59.999Z") }],
+    ["resolution at deadline", { resolvedAt: deadlineAt }],
+    ["resolution after deadline", { resolvedAt: new Date("2026-12-01T00:00:30.001Z") }],
     ["consumption before resolution", { consumedAt: new Date("2026-12-01T00:00:09.000Z") }],
     ["wrong mode", { mode: "any" }],
   ] as const)("rejects %s", (_label, patch) => {
