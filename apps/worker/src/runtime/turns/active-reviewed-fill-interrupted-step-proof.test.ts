@@ -54,7 +54,7 @@ const agendaPayload = { schemaVersion: "agent-harness.cognitive-agenda-receipt.v
   signals: { pendingInputs: emptySignal, approvals: emptySignal, activeWaits: emptySignal, unresolved: emptySignal,
     completionVerification: emptySignal, steering: { present: false, fresh: false, active: emptySignal, newlyObserved: emptySignal } } }
 const agenda = { ...stepStarted, id: "agenda", sequence: "12", type: "cognitive.agenda", causationId: stepStarted.id,
-  idempotencyKey: `cognitive.agenda:${stepId}`, payload: agendaPayload }
+  idempotencyKey: `turn:${lease.turnId}:event:cognitive.agenda:${stepId}`, payload: agendaPayload }
 const agendaModelStarted = { ...modelStarted, sequence: "13", causationId: agenda.id }
 const applicationApprovalConsumed = { ...modelStarted, id: "application-approval-consumed", taskId: receipt.applicationTaskId, itemId: "approval-1",
   sequence: "14", type: "approval.consumed", actor: "user", correlationId: receipt.approvalId, causationId: null,

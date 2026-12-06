@@ -158,7 +158,8 @@ async function readModelTimeline(client: Client, lease: TurnLease, rootTaskId: s
     || object(turnStart.payload)!.rootTaskId !== rootTaskId || stepEvent.causationId !== turnStart.id) return { ok: false, stage: "model_turn_started" }
   let modelIndex = 1
   if (timeline.rows.length === 3) {
-    const agenda = timeline.rows[1]!, agendaKey = cognitiveAgendaReceiptIdempotencyKey(stepId)
+    const agenda = timeline.rows[1]!, agendaSuffix = cognitiveAgendaReceiptIdempotencyKey(stepId)
+    const agendaKey = agendaSuffix ? `turn:${lease.turnId}:event:${agendaSuffix}` : null
     if (!agendaKey || !eventBase(agenda, lease, rootTaskId, stepId, COGNITIVE_AGENDA_EVENT_TYPE, agendaKey)
       || agenda.causationId !== stepEvent.id || !parseCognitiveAgendaReceipt(agenda.payload, {
         sessionId: lease.sessionId, turnId: lease.turnId, taskId: rootTaskId, stepId,
