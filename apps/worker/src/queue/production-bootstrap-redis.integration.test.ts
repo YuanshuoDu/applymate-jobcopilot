@@ -4,6 +4,7 @@ import { Queue, type Job } from "bullmq"
 import { Redis } from "ioredis"
 import { SESSION_CONTROL_RECOVERY_MAX_BATCH } from "../runtime/session-control/pause-recovery.js"
 import { RUNNABLE_SESSION } from "../runtime/session-gate.js"
+import { ACTIVE_REVIEWED_FILL_RESERVED_ORIGIN, TURN_DISPATCH_TOPIC } from "../runtime/turns/recovery-scanner-common.js"
 
 const RUN_REDIS_INTEGRATION = process.env.RUN_AGENT_TURN_REDIS_INTEGRATION === "1"
 
@@ -74,6 +75,7 @@ function createSqlFixture(ids: { turnId: string; sessionId: string; userId: stri
     outbox: null as FixtureOutbox | null,
     claimAttempts: [] as Array<{ turnId: string; sessionId: string; ownerId: string }>,
     modeLookupShapes: [] as Array<"id-source-mode" | "source-mode">,
+    queuedDispatchRepairScans: 0,
     afterPrivateCompletionRead: null as (() => void) | null,
   }
 
@@ -105,6 +107,21 @@ function createSqlFixture(ids: { turnId: string; sessionId: string; userId: stri
       }
       if (sql.includes("WITH candidates AS") || sql.includes("WITH stale AS")) return none
       const normalizedSql = sql.replace(/\s+/g, " ").trim()
+      if (normalizedSql.startsWith('SELECT turn."id", turn."sessionId", turn."leaseVersion" AS "turnLeaseVersion", turn."revision" AS "turnRevision", dispatch."id" AS "dispatchId", dispatch."attemptCount" AS "dispatchAttemptCount", dispatch."publishedAt"::text AS "dispatchPublishedAt" FROM "agent_turns" AS turn')) {
+        state.queuedDispatchRepairScans += 1
+        const reservedFence = `NOT (${ACTIVE_REVIEWED_FILL_RESERVED_ORIGIN.replace(/\s+/g, " ").trim()})`
+        const runnableSession = RUNNABLE_SESSION.replace(/\s+/g, " ").trim()
+        if (!normalizedSql.includes('LEFT JOIN "agent_outbox" AS dispatch ON dispatch."topic" = $1 AND dispatch."aggregateId" = turn."sessionId" AND dispatch."idempotencyKey" = \'turn-dispatch:\' || turn."id"')
+          || !normalizedSql.includes(runnableSession) || !normalizedSql.includes(reservedFence)
+          || !normalizedSql.includes('turn."status" = \'queued\' AND turn."leaseOwnerId" IS NULL')
+          || !normalizedSql.includes('(dispatch."id" IS NULL OR dispatch."publishedAt" IS NOT NULL)')
+          || !normalizedSql.includes('ORDER BY turn."createdAt" ASC, turn."id" ASC LIMIT $2 FOR UPDATE OF turn, session SKIP LOCKED')
+          || values.length !== 2 || values[0] !== TURN_DISPATCH_TOPIC || !Number.isInteger(values[1]) || Number(values[1]) < 1) {
+          throw new Error("Queued Turn repair fixture expected the exact bounded unpublished-dispatch scan")
+        }
+        if (state.turn.status === "queued" && state.outbox?.topic === TURN_DISPATCH_TOPIC && state.outbox.publishedAt === null) return none
+        throw new Error("Queued Turn repair fixture expected the already-pending exact dispatch")
+      }
       if (normalizedSql.startsWith('SELECT turn."id" AS "turnId",turn."sessionId",session."userId" FROM "agent_outbox" AS receipt')) {
         const expected = `SELECT turn."id" AS "turnId",turn."sessionId",session."userId"
           FROM "agent_outbox" AS receipt JOIN "agent_turns" AS turn ON turn."id"=receipt."payload"->>'fillTurnId'
@@ -290,6 +307,19 @@ describe("production bootstrap SQL fixture", () => {
     const client = await fixture.pool.connect()
     await expect(client.query('SELECT turn."id" AS "turnId",turn."sessionId",session."userId" FROM "agent_outbox" AS receipt')).rejects.toThrow()
     await expect(client.query('SELECT 1 FROM "agent_outbox" WHERE "unexpected" = $1', ["x"])).rejects.toThrow("Unexpected SQL")
+  })
+
+  it("keeps the exact unpublished dispatch out of the bounded queue-repair scan", async () => {
+    const fixture = createSqlFixture({ turnId: "fixture-turn", sessionId: "fixture-session", userId: "fixture-user" })
+    fixture.state.outbox = { id: "pending-dispatch", topic: TURN_DISPATCH_TOPIC, aggregateId: fixture.state.turn.sessionId,
+      idempotencyKey: `turn-dispatch:${fixture.state.turn.id}`,
+      payload: { turnId: fixture.state.turn.id, sessionId: fixture.state.turn.sessionId, ownerId: "fixture-owner" },
+      publishedAt: null, attemptCount: 0, lastError: null }
+    const { ensureQueuedTurnDispatches } = await import("../runtime/turns/recovery-scanner-queue-repair.js")
+
+    await expect(ensureQueuedTurnDispatches(fixture.pool as never, { add: vi.fn() } as never, "repair-owner", 10)).resolves.toBe(0)
+    expect(fixture.state.queuedDispatchRepairScans).toBe(1)
+    expect(fixture.state.outbox).toMatchObject({ publishedAt: null, attemptCount: 0, lastError: null })
   })
 
   it("honors the real claim fence for both reserved keys even with a mismatched aggregate", async () => {
