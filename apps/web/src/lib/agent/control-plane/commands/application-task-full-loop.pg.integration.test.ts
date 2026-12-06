@@ -1381,8 +1381,41 @@ type SubmissionTerminalDiagnosticInput = Readonly<{
   attempts: readonly { state: unknown; responseRef: unknown; errorCode: unknown }[]
   events: readonly { type: unknown; actor: unknown; data: unknown }[]
   eventsTruncated: boolean
-  queue: { state: unknown; attemptsMade: unknown; attemptsStarted: unknown; exactJob: boolean } | null
+  queue: SubmissionTerminalQueueObservation
 }>
+type SubmissionTerminalQueueObservation =
+  | { kind: "not_attempted"; reason: "worker_task_mismatch" | "queue_unavailable" }
+  | { kind: "missing" | "job_id_mismatch" | "job_lookup_failed" | "job_lookup_timeout" | "state_lookup_failed" | "state_lookup_timeout" }
+  | { kind: "exact_job"; state: unknown; attemptsMade: unknown; attemptsStarted: unknown }
+type SubmissionTerminalQueueJob = Readonly<{
+  id: string | undefined; attemptsMade: unknown; attemptsStarted: unknown; getState(): Promise<unknown>
+}>
+type SubmissionTerminalQueueReader = Readonly<{ getJob(id: string): Promise<SubmissionTerminalQueueJob | undefined> }>
+async function observeSubmissionTerminalQueue(queue: SubmissionTerminalQueueReader | undefined, workerTaskMatches: boolean,
+  expectedWorkerTaskId: string, timeoutMs = 1_000): Promise<SubmissionTerminalQueueObservation> {
+  if (!workerTaskMatches) return { kind: "not_attempted", reason: "worker_task_mismatch" }
+  if (!queue) return { kind: "not_attempted", reason: "queue_unavailable" }
+  let stage: "job_lookup" | "state_lookup" = "job_lookup"
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const lookup = (async (): Promise<SubmissionTerminalQueueObservation> => {
+    try {
+      const job = await queue.getJob(expectedWorkerTaskId)
+      if (!job) return { kind: "missing" }
+      if (job.id !== expectedWorkerTaskId) return { kind: "job_id_mismatch" }
+      stage = "state_lookup"
+      return { kind: "exact_job", state: await job.getState(), attemptsMade: job.attemptsMade,
+        attemptsStarted: job.attemptsStarted }
+    } catch {
+      return { kind: stage === "job_lookup" ? "job_lookup_failed" : "state_lookup_failed" }
+    }
+  })()
+  try {
+    return await Promise.race([lookup, new Promise<SubmissionTerminalQueueObservation>(resolveQueueDeadline => {
+      timer = setTimeout(() => resolveQueueDeadline({ kind: stage === "job_lookup" ? "job_lookup_timeout" : "state_lookup_timeout" }), timeoutMs)
+      timer.unref?.()
+    })])
+  } finally { if (timer) clearTimeout(timer) }
+}
 function exactSubmissionDiagnosticEvent(event: SubmissionTerminalDiagnosticInput["events"][number],
   scope: SubmissionTerminalDiagnosticScope, type: typeof SUBMISSION_TERMINAL_DIAGNOSTIC_EVENTS[number]): boolean {
   const data = jsonRecord(event.data)
@@ -1434,9 +1467,9 @@ function projectSubmissionTerminalTimeout(input: SubmissionTerminalDiagnosticInp
     events: Object.fromEntries(SUBMISSION_TERMINAL_DIAGNOSTIC_EVENTS.map(type => [type, input.eventsTruncated ? "ambiguous"
       : diagnosticCount(input.events.filter(event => exactSubmissionDiagnosticEvent(event, input.scope, type)).length)])),
     executionPair,
-    queue: queue ? { state: diagnosticState(queue.state, queueStates, "missing"),
-      attemptsMade: smallCount(queue.attemptsMade), attemptsStarted: smallCount(queue.attemptsStarted), exactJob: queue.exactJob }
-      : { state: "unavailable" },
+    queue: queue.kind === "exact_job" ? { lookup: "exact_job", state: diagnosticState(queue.state, queueStates, "missing"),
+      attemptsMade: smallCount(queue.attemptsMade), attemptsStarted: smallCount(queue.attemptsStarted), exactJob: true }
+      : { lookup: queue.kind, state: "unavailable", ...(queue.kind === "not_attempted" ? { reason: queue.reason } : {}), exactJob: false },
   }
 }
 
@@ -1445,7 +1478,6 @@ async function submissionTerminalTimeoutCheckpoint(expected: {
   constraintHash: unknown
 }) {
   let deadlineTimer: ReturnType<typeof setTimeout> | undefined
-  let queueDeadlineTimer: ReturnType<typeof setTimeout> | undefined
   try {
     const snapshot = await Promise.race([
       (async () => {
@@ -1463,25 +1495,13 @@ async function submissionTerminalTimeoutCheckpoint(expected: {
           return { task, attempts, events }
         }, { maxWait: 500, timeout: 2_500 })
         const workerTaskMatches = rows.task?.workerTaskId === expected.workerTaskId
-        const queue = workerTaskMatches && applyQueue
-          ? await Promise.race([
-              (async () => {
-                const job = await applyQueue!.getJob(expected.workerTaskId)
-                return job ? { job, state: await job.getState() } : null
-              })(),
-              new Promise<null>(resolveQueueDeadline => {
-                queueDeadlineTimer = setTimeout(() => resolveQueueDeadline(null), 1_000)
-                queueDeadlineTimer.unref?.()
-              }),
-            ])
-          : null
+        const queueRead = await observeSubmissionTerminalQueue(applyQueue, workerTaskMatches, expected.workerTaskId)
         return projectSubmissionTerminalTimeout({ scope: { applicationTaskId: expected.taskId, userId: expected.userId,
           jobId: expected.jobId, sessionId: expected.sessionId, fillTurnId: expected.fillTurnId,
           workerTaskId: expected.workerTaskId, approvalId: expected.approvalId, constraintHash: expected.constraintHash },
           task: rows.task, expectedWorkerTaskId: expected.workerTaskId, attempts: rows.attempts,
           events: rows.events.slice(0, 100), eventsTruncated: rows.events.length > 100,
-          queue: queue?.job ? { state: queue.state, attemptsMade: queue.job.attemptsMade, attemptsStarted: queue.job.attemptsStarted,
-            exactJob: queue.job.id === rows.task?.workerTaskId && rows.task?.workerTaskId === expected.workerTaskId } : null })
+          queue: queueRead })
       })(),
       new Promise<null>(resolveDeadline => {
         deadlineTimer = setTimeout(() => resolveDeadline(null), 4_000)
@@ -1493,7 +1513,6 @@ async function submissionTerminalTimeoutCheckpoint(expected: {
     return { state: "unavailable" as const }
   } finally {
     if (deadlineTimer) clearTimeout(deadlineTimer)
-    if (queueDeadlineTimer) clearTimeout(queueDeadlineTimer)
   }
 }
 
@@ -1537,6 +1556,35 @@ async function waitForSubmissionTerminalProof(expected: {
 }
 
 describe("submission terminal timeout checkpoint", () => {
+  it("classifies bounded exact queue observations without exposing lookup errors", async () => {
+    const workerTaskId = "private-worker"
+    const getJob = vi.fn(async () => ({ id: workerTaskId, attemptsMade: 2, attemptsStarted: 2,
+      getState: async () => "active" }))
+    expect(await observeSubmissionTerminalQueue({ getJob }, true, workerTaskId)).toEqual({ kind: "exact_job", state: "active",
+      attemptsMade: 2, attemptsStarted: 2 })
+    expect(await observeSubmissionTerminalQueue({ getJob: async () => undefined }, true, workerTaskId)).toEqual({ kind: "missing" })
+    expect(await observeSubmissionTerminalQueue({ getJob: async () => ({ id: "other-worker", attemptsMade: 1, attemptsStarted: 1,
+      getState: async () => "active" }) }, true, workerTaskId)).toEqual({ kind: "job_id_mismatch" })
+    const lookupError = await observeSubmissionTerminalQueue({ getJob: async () => { throw new Error("private lookup error") } }, true,
+      workerTaskId)
+    expect(lookupError).toEqual({ kind: "job_lookup_failed" })
+    expect(JSON.stringify(lookupError)).not.toContain("private")
+    const stateError = await observeSubmissionTerminalQueue({ getJob: async () => ({ id: workerTaskId, attemptsMade: 1, attemptsStarted: 1,
+      getState: async () => { throw new Error("private state error") } }) }, true, workerTaskId)
+    expect(stateError).toEqual({ kind: "state_lookup_failed" })
+    expect(JSON.stringify(stateError)).not.toContain("private")
+    expect(await observeSubmissionTerminalQueue({ getJob: () => new Promise<SubmissionTerminalQueueJob | undefined>(() => {}) }, true, workerTaskId, 1))
+      .toEqual({ kind: "job_lookup_timeout" })
+    expect(await observeSubmissionTerminalQueue({ getJob: async () => ({ id: workerTaskId, attemptsMade: 1, attemptsStarted: 1,
+      getState: () => new Promise(() => {}) }) }, true, workerTaskId, 1)).toEqual({ kind: "state_lookup_timeout" })
+    const skipped = vi.fn(async () => undefined)
+    expect(await observeSubmissionTerminalQueue({ getJob: skipped }, false, workerTaskId)).toEqual({ kind: "not_attempted",
+      reason: "worker_task_mismatch" })
+    expect(skipped).not.toHaveBeenCalled()
+    expect(await observeSubmissionTerminalQueue(undefined, true, workerTaskId)).toEqual({ kind: "not_attempted",
+      reason: "queue_unavailable" })
+  })
+
   it("keeps exact progress while dropping IDs and raw error data", () => {
     const scope = { applicationTaskId: "private-task", userId: "private-user", jobId: "private-job", sessionId: "private-session",
       fillTurnId: "private-turn", workerTaskId: "private-worker", approvalId: "private-approval", constraintHash: "private-hash" }
@@ -1550,23 +1598,28 @@ describe("submission terminal timeout checkpoint", () => {
       task: { status: "filling", checkpoint: "submission_request_started", workerTaskId: "private-worker", error: "private failure" },
       expectedWorkerTaskId: "private-worker", attempts: [{ state: "reserved", responseRef: null, errorCode: "private error" }],
       events: [queuedEvent, startedEvent, settledEvent, terminalEvent], eventsTruncated: false,
-      queue: { state: "active", attemptsMade: 1, attemptsStarted: 1, exactJob: true },
+      queue: { kind: "exact_job", state: "active", attemptsMade: 1, attemptsStarted: 1 },
     } satisfies SubmissionTerminalDiagnosticInput
     const projection = projectSubmissionTerminalTimeout(baseInput)
     expect(projection).toMatchObject({ task: { status: "filling", checkpoint: "submission_request_started", errorCode: "present",
       workerTaskMatches: true }, attempt: { rows: "one", state: "reserved", responseRefPresent: false, errorCode: "present" },
       events: { submission_queued: "one", submission_execution_started: "one", submission_execution_settled: "one",
         submission_terminal_observed: "one" }, executionPair: "exact",
-      queue: { state: "active", attemptsMade: "one", attemptsStarted: "one", exactJob: true } })
+      queue: { lookup: "exact_job", state: "active", attemptsMade: "one", attemptsStarted: "one", exactJob: true } })
     expect(JSON.stringify(projection)).not.toContain("private")
     const mismatched = projectSubmissionTerminalTimeout({
       scope: { applicationTaskId: "private-task", userId: "private-user", jobId: "private-job", sessionId: "private-session",
         fillTurnId: "private-turn", workerTaskId: "private-worker", approvalId: "private-approval", constraintHash: "private-hash" },
       task: { status: "filling", checkpoint: "submission_request_started", workerTaskId: "private-worker", error: null },
-      expectedWorkerTaskId: "different-worker", attempts: [], events: [], eventsTruncated: false, queue: null,
+      expectedWorkerTaskId: "different-worker", attempts: [], events: [], eventsTruncated: false,
+      queue: { kind: "not_attempted", reason: "worker_task_mismatch" },
     })
     expect(mismatched.task.workerTaskMatches).toBe(false)
+    expect(mismatched.queue).toEqual({ lookup: "not_attempted", state: "unavailable", reason: "worker_task_mismatch", exactJob: false })
     expect(JSON.stringify(mismatched)).not.toContain("different-worker")
+    const unavailableQueue = projectSubmissionTerminalTimeout({ ...baseInput,
+      queue: { kind: "not_attempted", reason: "queue_unavailable" } })
+    expect(unavailableQueue.queue).toEqual({ lookup: "not_attempted", state: "unavailable", reason: "queue_unavailable", exactJob: false })
     const oldApprovalEvent = { ...startedEvent, data: { ...startedEvent.data, approvalId: "old-approval", executionId: "old-execution" } }
     const scopedMismatch = projectSubmissionTerminalTimeout({ ...baseInput, events: [oldApprovalEvent] })
     expect(scopedMismatch.events.submission_execution_started).toBe("none")
@@ -1577,6 +1630,11 @@ describe("submission terminal timeout checkpoint", () => {
     expect(mismatchedExecution.events.submission_execution_settled).toBe("one")
     expect(JSON.stringify(mismatchedExecution)).not.toContain("private-execution")
     expect(JSON.stringify(mismatchedExecution)).not.toContain("another-execution")
+    for (const kind of ["missing", "job_id_mismatch", "job_lookup_failed", "job_lookup_timeout", "state_lookup_failed", "state_lookup_timeout"] as const) {
+      const observed = projectSubmissionTerminalTimeout({ ...baseInput, queue: { kind } })
+      expect(observed.queue).toMatchObject({ lookup: kind, state: "unavailable", exactJob: false })
+      expect(JSON.stringify(observed)).not.toContain("private")
+    }
   })
 })
 
