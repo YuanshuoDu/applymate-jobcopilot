@@ -259,6 +259,20 @@ type ApplicationTaskRow = {
 }
 const workerCwd = resolve(process.cwd(), "../worker")
 const fixturePath = resolve(workerCwd, "src/queue/application-task-full-loop.fixture.mjs")
+type CompletedFillDispatchScope = Readonly<{
+  userId: string; sessionId: string; fillTurnId: string; applicationTaskId: string; jobId: string
+  approvalId: string; constraintHash: string; workerTaskId: string; sourceTurnId: string; artifactHash: string
+}>
+type CompletedFillDispatchKeys = Readonly<{
+  ledgerId: string; outboxId: string; dispatchKey: string; sourceIdempotencyKey: string
+}>
+async function completedFillDispatchKeys(scope: CompletedFillDispatchScope, generation: number): Promise<CompletedFillDispatchKeys | null> {
+  const outboxPath = resolve(workerCwd, "src/queue/application-completed-fill-outbox.ts")
+  const outbox = await import(outboxPath) as {
+    completedFillDispatchKeys(scope: CompletedFillDispatchScope, generation: number): CompletedFillDispatchKeys | null
+  }
+  return outbox.completedFillDispatchKeys(scope, generation)
+}
 const socketPath = join(tmpdir(), `applymate-${runId}.sock`)
 const tlsPaths = ["AGENT_TEST_TLS_CERT_PATH", "AGENT_TEST_TLS_KEY_PATH", "AGENT_TEST_TLS_CA_PATH"] as const
 const testDb = new PrismaClient({ datasources: { db: { url: databaseUrl ?? DATABASE_URL } } })
@@ -3744,8 +3758,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       throw new Error("completed_fill_fixture_original_intent_invalid")
     }
     const intent = { ...identity, workerTaskId, submitPayload }
-    const { completedFillDispatchKeys } = await import("../../../../../../worker/src/queue/application-completed-fill-outbox.js")
-    const keys = completedFillDispatchKeys({ userId, sessionId, turnId: fillTurnId, fillTurnId, applicationTaskId,
+    const keys = await completedFillDispatchKeys({ userId, sessionId, fillTurnId, applicationTaskId,
       jobId, approvalId, constraintHash, workerTaskId, sourceTurnId: fill.sourceTurnId, artifactHash }, 1)
     if (!keys || !await ordinaryQueue.isPaused() || await privateQueue.isPaused() || await privateQueue.getWorkersCount() > 1) {
       throw new Error("completed_fill_fixture_publisher_guard_unavailable")
@@ -3787,8 +3800,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
   async function assertCompletedFillExecutionSettlement(
     intent: PersistedCompletedFillIntent, fill: ReviewedFillWitness, state: "stopped" | "granted", ordinaryQueue: InstanceType<typeof Queue>,
   ) {
-    const { completedFillDispatchKeys } = await import("../../../../../../worker/src/queue/application-completed-fill-outbox.js")
-    const keys = completedFillDispatchKeys({ userId: intent.userId, sessionId: intent.sessionId, fillTurnId: intent.fillTurnId,
+    const keys = await completedFillDispatchKeys({ userId: intent.userId, sessionId: intent.sessionId, fillTurnId: intent.fillTurnId,
       applicationTaskId: intent.applicationTaskId, jobId: intent.jobId, approvalId: intent.receiptId, constraintHash: intent.constraintHash,
       workerTaskId: intent.workerTaskId, sourceTurnId: fill.sourceTurnId, artifactHash: fill.artifactHash }, 1)
     if (!keys) throw new Error("completed_fill_fixture_terminal_keys_unavailable")

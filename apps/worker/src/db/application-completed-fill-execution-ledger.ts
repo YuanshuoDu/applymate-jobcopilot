@@ -96,7 +96,7 @@ export async function readCompletedFillDispatchStateWithClient(
   const result = await client.query<Record<string, unknown>>(`SELECT "executionState", "dispatchState", "sourcePublished"
     FROM public.completed_fill_execution_dispatch_state_v1(
       $1::text, $2::integer, $3::text, $4::text, $5::text, $6::text, $7::text, $8::text,
-      $9::text, $10::text, $11::text, $12::text, $13::text, $14::text, $15::text, $16::text)`, dispatchValues(input))
+      $9::text, $10::text, $11::text, $12::text, $13::text, $14::text, $15::text, $16::text)`, [...dispatchValues(input)])
   const row = result.rows[0]
   if (result.rowCount !== 1 || result.rows.length !== 1 || !row
     || Object.keys(row).sort().join(",") !== "dispatchState,executionState,sourcePublished"
@@ -114,7 +114,7 @@ export async function publishCompletedFillDispatchWithClient(
   if (!validDispatch(input)) return false
   const result = await client.query<{ applied: boolean }>(`SELECT public.completed_fill_execution_publish_v2(
     $1::text, $2::integer, $3::text, $4::text, $5::text, $6::text, $7::text, $8::text,
-    $9::text, $10::text, $11::text, $12::text, $13::text, $14::text, $15::text, $16::text) AS applied`, dispatchValues(input))
+    $9::text, $10::text, $11::text, $12::text, $13::text, $14::text, $15::text, $16::text) AS applied`, [...dispatchValues(input)])
   const row = result.rows[0]
   return result.rowCount === 1 && result.rows.length === 1 && !!row
     && Object.keys(row).sort().join(",") === "applied" && row.applied === true

@@ -106,7 +106,7 @@ function fixture(options: Readonly<{
     }),
     release: vi.fn(),
   }
-  const poolQuery = vi.fn(async () => ({ rowCount: 1, rows: matchesCompletedFillPrivateOutbox({ id: row.id, topic: row.topic,
+  const poolQuery = vi.fn(async (_sql: string, _values?: readonly unknown[]) => ({ rowCount: 1, rows: matchesCompletedFillPrivateOutbox({ id: row.id, topic: row.topic,
       aggregateId: row.aggregateId, idempotencyKey: row.idempotencyKey, payload: row.payload }, identity, submitPayload.applyUrl)
       ? [{ id: row.id, userId: identity.userId }] : [] }))
   const pool = {
