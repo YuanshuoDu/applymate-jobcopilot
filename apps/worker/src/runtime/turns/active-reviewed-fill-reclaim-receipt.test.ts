@@ -9,6 +9,7 @@ import {
   type ActiveReviewedFillReclaimCas,
 } from "./active-reviewed-fill-reclaim-receipt.js"
 import { ACTIVE_REVIEWED_FILL_SUBMIT_GENERATION_SCHEMA } from "../../db/active-reviewed-fill-submit-generation.js"
+import { reviewedFillDependencyWaitReceipt } from "../../queue/settled-approved-fill-dependency-park.js"
 
 const start = new Date("2030-01-01T00:00:00.000Z")
 const capturedExpiry = "2030-01-01T00:00:30.000Z"
@@ -38,21 +39,47 @@ const priorDispatch = {
   publishedAt: new Date("2030-01-01T00:00:15.000Z"), lastError: null,
 }
 const event = { id: "evt_reviewed_submit_generation_execution-1", actor: "worker", body: "Active reviewed Fill submit generation captured", data: generation }
+const filler = { id: "filler-1", status: "completed", attemptCount: 2, leaseOwner: null, leaseExpiresAt: null, interruptRequestedAt: null }
+const dependencyIdentity = {
+  userId: "user-1", sessionId: "session-1", fillTurnId: "turn-1", rootTaskId: "root-1",
+  applicationTaskId: "application-1", jobId: "job-1", approvalId: "approval-1",
+}
+const dependencyProof = {
+  waitId: "wait-6cc3d9d4-d4e5-4db4-b4ac-1f948df759a1", stepCount: 2, toolCallCount: 1,
+  fillerTaskId: "filler-1", fillerAttemptCount: 2, waitStepId: "step-1", waitToolCallId: "tool-call-1",
+}
+const dependencyResult = { status: "waiting_for_dependency", waitId: dependencyProof.waitId, stepCount: 2, toolCallCount: 1, finalItemId: null }
+const dependencyConsumedAt = new Date("2030-01-01T00:01:00.000Z")
+function makeDependencyReceipt(identity = dependencyIdentity, proof = dependencyProof, consumedAt = dependencyConsumedAt) {
+  return { ...reviewedFillDependencyWaitReceipt(identity, proof, consumedAt), createdAt: consumedAt }
+}
+const dependencyReceipt = makeDependencyReceipt()
+const dependencyWait = { id: dependencyProof.waitId, userId: dependencyIdentity.userId,
+  sessionId: dependencyIdentity.sessionId, consumedAt: dependencyConsumedAt }
+const dependencyFiller = { ...filler, taskType: "application_fill_for_review", completedAt: new Date("2030-01-01T00:00:55.000Z"),
+  closedAt: null, nextAttemptAt: null, failureReason: null }
 const root = {
   id: "root-1", status: "running", role: "orchestrator", taskType: "root", attemptCount: 1, leaseOwner: "worker-1",
   leaseExpiresAt: effectiveExpiry, interruptRequestedAt: null, failureReason: null, completedAt: null, closedAt: null,
   nextAttemptAt: null, result: null,
 }
-const filler = { id: "filler-1", status: "completed", attemptCount: 2, leaseOwner: null, leaseExpiresAt: null, interruptRequestedAt: null }
 
 function client(overrides: {
   appRows?: unknown[]; generationRows?: unknown[]; root?: Record<string, unknown> | null; fillerRows?: unknown[]
   stopped?: boolean; paused?: boolean; prior?: unknown[]; dispatchRows?: unknown[]; inserted?: boolean
+  dependencyReceiptRows?: unknown[]; dependencyWaitRows?: unknown[]; dependencyFillerRows?: unknown[]; priorAppUserId?: string | null
 } = {}) {
   const calls: Array<{ sql: string; values?: unknown[] }> = []
   let insertedPayload: unknown
   const query = vi.fn(async (sql: string, values?: unknown[]) => {
     calls.push({ sql, values })
+    if (sql.startsWith(`SELECT current_setting('app.user_id', true)`)) return { rows: [{ userId: overrides.priorAppUserId ?? null }], rowCount: 1 }
+    if (sql.startsWith(`SELECT set_config('app.user_id'`)) return { rows: [{ set_config: values?.[0] }], rowCount: 1 }
+    if (sql.startsWith('SELECT "id","type","actor","body","data","createdAt" FROM "application_task_events"'))
+      return { rows: overrides.dependencyReceiptRows ?? [], rowCount: (overrides.dependencyReceiptRows ?? []).length }
+    if (sql.startsWith('SELECT "id","userId","sessionId","consumedAt" FROM "agent_wait_conditions"'))
+      return { rows: overrides.dependencyWaitRows ?? [], rowCount: (overrides.dependencyWaitRows ?? []).length }
+    if (sql.includes('JOIN "agent_steps"')) return { rows: overrides.dependencyFillerRows ?? [], rowCount: (overrides.dependencyFillerRows ?? []).length }
     if (sql.includes('SELECT app."id" AS "applicationTaskId"')) return { rows: overrides.appRows ?? [application], rowCount: (overrides.appRows ?? [application]).length }
     if (sql.includes('SELECT "id","actor","body","data" FROM "application_task_events"')) return { rows: overrides.generationRows ?? [event], rowCount: (overrides.generationRows ?? [event]).length }
     if (sql.includes('FROM "sub_agent_tasks"') && sql.includes("application_filler")) return { rows: overrides.fillerRows ?? [filler], rowCount: (overrides.fillerRows ?? [filler]).length }
@@ -100,6 +127,20 @@ describe("active reviewed Fill reclaim receipt", () => {
     expect(fake.insertedPayload).not.toHaveProperty("reviewedCoverLetter")
   })
 
+  it("reclaims a running Root with an old dependency result only after its exact Wait is consumed", async () => {
+    const fake = client({ root: { ...root, result: dependencyResult }, dependencyReceiptRows: [dependencyReceipt],
+      dependencyWaitRows: [dependencyWait], dependencyFillerRows: [dependencyFiller], priorAppUserId: "previous-owner" })
+
+    await expect(recordActiveReviewedFillReclaimReceipt(fake.client, owner, now)).resolves.toBe(true)
+
+    expect(fake.calls.some(call => call.sql.includes('FROM "agent_wait_conditions"')
+      && call.values?.[0] === dependencyIdentity.userId && call.values?.[1] === dependencyIdentity.sessionId
+      && call.values?.[2] === dependencyProof.waitId)).toBe(true)
+    expect(fake.calls.filter(call => call.sql.startsWith(`SELECT set_config('app.user_id'`)).map(call => call.values?.[0]))
+      .toEqual(["user-1", "previous-owner"])
+    expect(fake.insertedPayload).toMatchObject({ rootTaskId: "root-1", rootAttemptCount: 1, fillerTaskId: "filler-1", fillerAttemptCount: 2 })
+  })
+
   it.each([
     ["different owner", { turnOwnerId: "other-worker", rootLeaseOwnerId: "other-worker" }],
     ["different lease version", { turnLeaseVersion: 3 }],
@@ -130,12 +171,49 @@ describe("active reviewed Fill reclaim receipt", () => {
     ["malformed", { generationRows: [{ ...event, data: { ...generation, extra: true } }] }],
     ["stopped", { stopped: true }],
     ["paused", { paused: true }],
-    ["dependency parked", { root: { ...root, result: { status: "waiting_for_dependency" } } }],
+    ["missing settled dependency proof", { root: { ...root, result: dependencyResult } }],
+    ["still parked Root", { root: { ...root, status: "waiting", result: dependencyResult } }],
     ["wrong Root attempt", { root: { ...root, attemptCount: 2 } }],
     ["wrong filler attempt", { fillerRows: [{ ...filler, attemptCount: 1 }] }],
     ["prior private receipt", { prior: [{ id: "prior" }] }],
   ])("does not write for %s evidence", async (_label, overrides) => {
     const fake = client(overrides)
+    await expect(recordActiveReviewedFillReclaimReceipt(fake.client, owner, now)).resolves.toBe(false)
+    expect(fake.calls.some(call => call.sql.startsWith('INSERT INTO "agent_outbox"'))).toBe(false)
+  })
+
+  it.each([
+    ["duplicate consumed receipt", { dependencyReceiptRows: [dependencyReceipt, dependencyReceipt] }],
+    ["missing Wait row", { dependencyReceiptRows: [dependencyReceipt], dependencyWaitRows: [], dependencyFillerRows: [dependencyFiller] }],
+    ["duplicate Wait row", { dependencyReceiptRows: [dependencyReceipt], dependencyWaitRows: [dependencyWait, dependencyWait],
+      dependencyFillerRows: [dependencyFiller] }],
+    ["unconsumed Wait", { dependencyReceiptRows: [dependencyReceipt], dependencyWaitRows: [{ ...dependencyWait, consumedAt: null }],
+      dependencyFillerRows: [dependencyFiller] }],
+    ["wrong Filler attempt", { dependencyReceiptRows: [dependencyReceipt], dependencyWaitRows: [dependencyWait],
+      dependencyFillerRows: [{ ...dependencyFiller, attemptCount: 1 }] }],
+    ["wrong Filler identity", { dependencyReceiptRows: [dependencyReceipt], dependencyWaitRows: [dependencyWait],
+      dependencyFillerRows: [{ ...dependencyFiller, id: "other-filler" }] }],
+    ["stopped Turn", { dependencyReceiptRows: [dependencyReceipt], dependencyWaitRows: [dependencyWait],
+      dependencyFillerRows: [dependencyFiller], stopped: true }],
+    ["paused Session", { dependencyReceiptRows: [dependencyReceipt], dependencyWaitRows: [dependencyWait],
+      dependencyFillerRows: [dependencyFiller], paused: true }],
+  ])("fails closed for a running Root's dependency result with %s", async (_label, overrides) => {
+    const fake = client({ root: { ...root, result: dependencyResult }, ...overrides })
+    await expect(recordActiveReviewedFillReclaimReceipt(fake.client, owner, now)).resolves.toBe(false)
+    expect(fake.calls.some(call => call.sql.startsWith('INSERT INTO "agent_outbox"'))).toBe(false)
+    expect(fake.calls.filter(call => call.sql.startsWith(`SELECT set_config('app.user_id'`)).map(call => call.values?.[0]))
+      .toEqual(["user-1", ""])
+  })
+
+  it.each([
+    ["owner", { userId: "other-user" }], ["Session", { sessionId: "other-session" }],
+    ["Turn", { fillTurnId: "other-turn" }], ["Root", { rootTaskId: "other-root" }],
+    ["application", { applicationTaskId: "other-application" }], ["Job", { jobId: "other-job" }],
+    ["approval", { approvalId: "other-approval" }],
+  ])("rejects a settled dependency receipt bound to another %s", async (_label, patch) => {
+    const fake = client({ root: { ...root, result: dependencyResult },
+      dependencyReceiptRows: [makeDependencyReceipt({ ...dependencyIdentity, ...patch })],
+      dependencyWaitRows: [dependencyWait], dependencyFillerRows: [dependencyFiller] })
     await expect(recordActiveReviewedFillReclaimReceipt(fake.client, owner, now)).resolves.toBe(false)
     expect(fake.calls.some(call => call.sql.startsWith('INSERT INTO "agent_outbox"'))).toBe(false)
   })
