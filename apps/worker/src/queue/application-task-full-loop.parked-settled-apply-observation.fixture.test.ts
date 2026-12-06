@@ -6,7 +6,11 @@ type Observation = {
   waitForParkedSettledWorker(queue: { applyQueue: { getWorkersCount(): Promise<number> } }): Promise<void>
   projectParkedSettledResources(resources: unknown, stdin: unknown): { pipe: number; tcp: number; timer: number;
     immediate: number; process: number; other: number; stdin: string } | null
+  projectParkedSettledShutdownResources(resources: unknown, streams: unknown): { pipe: number; tcp: number; timer: number;
+    immediate: number; process: number; other: number; stdin: string; stdout: string; stderr: string } | null
   observeParkedSettledResources(report: (message: string) => void, input: unknown, getResources?: () => unknown): void
+  observeParkedSettledShutdownStage(report: (message: string) => void, stage: string, action: () => unknown,
+    observation?: { getResources?: () => unknown; getStreams?: () => unknown }): Promise<unknown>
   scheduleParkedSettledResourceSamples(report: (message: string) => void, input: unknown, getResources?: () => unknown): void
 }
 
@@ -37,6 +41,44 @@ describe("parked settled Apply phase observation", () => {
       { readableEnded: false, destroyed: "false" }, new Proxy({}, { ownKeys: () => { throw new Error("private") } })]) {
       expect(project([], stdin)?.stdin).toBe("unavailable")
     }
+  })
+
+  it("projects bounded close-stage resources and stdio states without identifiers", async () => {
+    const { projectParkedSettledShutdownResources: project } = await loadObservation()
+    expect(project(["PipeWrap", "Timeout"], {
+      stdin: { readableEnded: true, destroyed: false }, stdout: { writableEnded: false, destroyed: false },
+      stderr: { writableEnded: true, destroyed: false },
+    })).toEqual({ pipe: 1, tcp: 0, timer: 1, immediate: 0, process: 0, other: 0,
+      stdin: "ended", stdout: "open", stderr: "ended" })
+    expect(project(["Timeout"], { stdin: { readableEnded: false, destroyed: false },
+      stdout: { writableEnded: false, destroyed: false, secret: "private" }, stderr: { writableEnded: false, destroyed: false } }))
+      .toEqual({ pipe: 0, tcp: 0, timer: 1, immediate: 0, process: 0, other: 0,
+        stdin: "open", stdout: "unavailable", stderr: "open" })
+    expect(project(["PipeWrap"], { stdin: { readableEnded: false, destroyed: false }, stdout: { writableEnded: false, destroyed: false } })).toBeNull()
+  })
+
+  it("samples synchronously after a close stage without changing its result or failure", async () => {
+    const { observeParkedSettledShutdownStage: observe } = await loadObservation()
+    const report = vi.fn(), getResources = vi.fn(() => ["PipeWrap"]), getStreams = vi.fn(() => ({
+      stdin: { readableEnded: true, destroyed: false }, stdout: { writableEnded: false, destroyed: false },
+      stderr: { writableEnded: false, destroyed: false },
+    }))
+    await expect(observe(report, "queue_close", async () => "closed", { getResources, getStreams })).resolves.toBe("closed")
+    expect(getResources).toHaveBeenCalledOnce()
+    expect(getStreams).toHaveBeenCalledOnce()
+    expect(report.mock.calls.map(call => call[0])).toEqual([
+      "PARKED_SETTLED_SHUTDOWN_STAGE queue_close started", "PARKED_SETTLED_SHUTDOWN_STAGE queue_close completed",
+      'PARKED_SETTLED_SHUTDOWN_RESOURCES queue_close {"pipe":1,"tcp":0,"timer":0,"immediate":0,"process":0,"other":0,"stdin":"ended","stdout":"open","stderr":"open"}',
+    ])
+    report.mockClear()
+    const error = new Error("private close error")
+    await expect(observe(report, "redis_close", async () => { throw error }, { getResources: () => [], getStreams }))
+      .rejects.toBe(error)
+    expect(report.mock.calls.map(call => call[0])).toEqual([
+      "PARKED_SETTLED_SHUTDOWN_STAGE redis_close started", "PARKED_SETTLED_SHUTDOWN_STAGE redis_close failed",
+      'PARKED_SETTLED_SHUTDOWN_RESOURCES redis_close {"pipe":0,"tcp":0,"timer":0,"immediate":0,"process":0,"other":0,"stdin":"ended","stdout":"open","stderr":"open"}',
+    ])
+    expect(JSON.stringify(report.mock.calls)).not.toContain("private")
   })
 
   it("reports one safe projection or a fixed unavailable marker without changing shutdown", async () => {

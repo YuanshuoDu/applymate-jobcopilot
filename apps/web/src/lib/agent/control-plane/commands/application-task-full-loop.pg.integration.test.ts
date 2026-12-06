@@ -1408,6 +1408,7 @@ type SubmissionTerminalDiagnosticScope = Readonly<{
 type SubmissionTerminalDiagnosticInput = Readonly<{
   scope: SubmissionTerminalDiagnosticScope
   task: { status: unknown; checkpoint: unknown; workerTaskId: unknown; error: unknown } | null
+  rootExecution?: SubmissionRootExecutionDiagnosticInput
   expectedWorkerTaskId: string
   attempts: readonly { state: unknown; responseRef: unknown; errorCode: unknown }[]
   events: readonly { type: unknown; actor: unknown; data: unknown }[]
@@ -1415,6 +1416,15 @@ type SubmissionTerminalDiagnosticInput = Readonly<{
   queue: SubmissionTerminalQueueObservation
   expectedSubmitOutboxId?: string
   submitOutboxRows: readonly SubmissionTerminalOutboxRow[] | null
+}>
+type SubmissionRootExecutionDiagnosticInput = Readonly<{
+  turns: readonly { id: unknown; userId: unknown; sessionId: unknown; rootTaskId: unknown; status: unknown; error: unknown }[]
+  roots: readonly { id: unknown; rootTaskId: unknown; sessionId: unknown; turnId: unknown; parentTaskId: unknown;
+    role: unknown; taskType: unknown; status: unknown; failureReason: unknown; attemptCount: unknown }[]
+  steps: readonly { taskId: unknown; sessionId: unknown; turnId: unknown; status: unknown; errorCode: unknown }[]
+  events: readonly { taskId: unknown; sessionId: unknown; turnId: unknown; correlationId: unknown; type: unknown; actor: unknown;
+    payloadTurnId: unknown; payloadTaskId: unknown; errorCode: unknown }[]
+  eventsTruncated: boolean
 }>
 type SubmissionTerminalOutboxRow = Readonly<{
   id: unknown; topic: unknown; aggregateId: unknown; idempotencyKey: unknown; payload: unknown
@@ -1550,6 +1560,7 @@ function projectSubmissionTerminalTimeout(input: SubmissionTerminalDiagnosticInp
       checkpoint: diagnosticState(input.task?.checkpoint, checkpoints, "missing"),
       errorCode: diagnosticMachineErrorCode(input.task?.error) ?? "none",
       workerTaskMatches: input.task?.workerTaskId === input.expectedWorkerTaskId },
+    rootExecution: projectSubmissionRootExecution(input.scope, input.rootExecution),
     attempt: { rows: diagnosticCount(input.attempts.length),
       state: input.attempts.length === 1 ? diagnosticState(attempt?.state, attemptStates, "missing") : "unavailable",
       responseRefPresent: Boolean(attempt?.responseRef), errorCode: diagnosticMachineErrorCode(attempt?.errorCode) ?? "none" },
@@ -1560,6 +1571,49 @@ function projectSubmissionTerminalTimeout(input: SubmissionTerminalDiagnosticInp
     queue: queue.kind === "exact_job" ? { lookup: "exact_job", state: diagnosticState(queue.state, queueStates, "missing"),
       attemptsMade: smallCount(queue.attemptsMade), attemptsStarted: smallCount(queue.attemptsStarted), exactJob: true }
       : { lookup: queue.kind, state: "unavailable", ...(queue.kind === "not_attempted" ? { reason: queue.reason } : {}), exactJob: false },
+  }
+}
+
+function projectSubmissionRootExecution(scope: SubmissionTerminalDiagnosticScope, input?: SubmissionRootExecutionDiagnosticInput) {
+  const unavailable = { turn: "unavailable", turnErrorCode: "none", root: "unavailable", rootFailureReasonCode: "none",
+    rootAttempts: "unavailable", rootSteps: "unavailable", recentSteps: [], terminalEvents: "unavailable" }
+  if (!input) return unavailable
+  if (input.turns.length !== 1) return { ...unavailable, turn: input.turns.length === 0 ? "missing" : "ambiguous" }
+  const turn = input.turns[0]!
+  if (turn.id !== scope.fillTurnId || turn.userId !== scope.userId || turn.sessionId !== scope.sessionId) {
+    return { ...unavailable, turn: "mismatch" }
+  }
+  const turnState = diagnosticState(turn.status, new Set(["queued", "in_progress", "waiting_for_user", "waiting_for_approval",
+    "waiting_for_dependency", "completed", "failed", "interrupted", "cancelled"]), "missing")
+  const rootId = typeof turn.rootTaskId === "string" && turn.rootTaskId.length > 0 ? turn.rootTaskId : null
+  if (!rootId) return { ...unavailable, turn: turnState, turnErrorCode: diagnosticMachineErrorCode(turn.error) ?? "none", root: "missing" }
+  if (input.roots.length !== 1) return { ...unavailable, turn: turnState, turnErrorCode: diagnosticMachineErrorCode(turn.error) ?? "none",
+    root: input.roots.length === 0 ? "missing" : "ambiguous" }
+  const root = input.roots[0]!
+  if (root.id !== rootId || root.rootTaskId !== rootId || root.sessionId !== scope.sessionId || root.turnId !== scope.fillTurnId
+    || root.parentTaskId !== null || root.role !== "orchestrator" || root.taskType !== "root") {
+    return { ...unavailable, turn: turnState, turnErrorCode: diagnosticMachineErrorCode(turn.error) ?? "none", root: "mismatch" }
+  }
+  const exactSteps = input.steps.filter(step => step.taskId === rootId && step.sessionId === scope.sessionId && step.turnId === scope.fillTurnId)
+  const eventCandidates = input.events.filter(event => event.taskId === rootId && event.sessionId === scope.sessionId && event.turnId === scope.fillTurnId
+    && (event.type === "turn.failed" || event.type === "turn.completed") && event.actor === "orchestrator")
+  const exactEvents = eventCandidates.filter(event => event.correlationId === scope.fillTurnId
+    && event.payloadTurnId === scope.fillTurnId && event.payloadTaskId === rootId)
+  const terminalEvent = input.eventsTruncated ? "ambiguous" : exactEvents.length === 0 ? "none"
+    : exactEvents.length > 1 ? "ambiguous" : eventCandidates.length !== exactEvents.length ? "mismatch" : "one"
+  const terminalErrorCode = terminalEvent === "one" ? diagnosticMachineErrorCode(exactEvents[0]?.errorCode) ?? "none" : "none"
+  const rootStates = new Set(["queued", "running", "waiting", "completed", "failed", "interrupted", "cancelled"])
+  const stepStates = new Set(["streaming", "waiting_for_tool", "waiting_for_approval", "waiting_for_user", "completed", "failed", "interrupted"])
+  return {
+    turn: turnState,
+    turnErrorCode: diagnosticMachineErrorCode(turn.error) ?? "none",
+    root: diagnosticState(root.status, rootStates, "missing"),
+    rootFailureReasonCode: diagnosticMachineErrorCode(root.failureReason) ?? "none",
+    rootAttempts: smallCount(root.attemptCount),
+    rootSteps: exactSteps.length >= 3 ? "multiple" : diagnosticCount(exactSteps.length),
+    recentSteps: exactSteps.slice(0, 3).map(step => ({ status: diagnosticState(step.status, stepStates, "missing"),
+      errorCode: diagnosticMachineErrorCode(step.errorCode) ?? "none" })),
+    terminalEvents: terminalEvent === "one" ? `${exactEvents[0]!.type === "turn.failed" ? "failed" : "completed"}:${terminalErrorCode}` : terminalEvent,
   }
 }
 
@@ -1589,14 +1643,33 @@ async function submissionTerminalTimeoutCheckpoint(expected: {
               WHERE outbox."id" = ${expected.submitOutboxId}
               LIMIT 2`,
           ])
-          return { task, attempts, events, submitOutboxRows }
+          const turns = await tx.agentTurn.findMany({ where: { id: expected.fillTurnId, userId: expected.userId, sessionId: expected.sessionId },
+            select: { id: true, userId: true, sessionId: true, rootTaskId: true, status: true, error: true }, take: 2 })
+          const rootId = turns.length === 1 && typeof turns[0]?.rootTaskId === "string" ? turns[0].rootTaskId : null
+          const [roots, steps, terminalEvents] = rootId ? await Promise.all([
+            tx.subAgentTask.findMany({ where: { id: rootId, rootTaskId: rootId, sessionId: expected.sessionId, turnId: expected.fillTurnId,
+              parentTaskId: null, role: "orchestrator", taskType: "root" }, select: { id: true, rootTaskId: true, sessionId: true, turnId: true,
+              parentTaskId: true, role: true, taskType: true, status: true, failureReason: true, attemptCount: true }, take: 2 }),
+            tx.agentStep.findMany({ where: { taskId: rootId, sessionId: expected.sessionId, turnId: expected.fillTurnId },
+              orderBy: { ordinal: "desc" }, select: { taskId: true, sessionId: true, turnId: true, status: true, errorCode: true }, take: 3 }),
+            tx.$queryRaw<{ taskId: string; sessionId: string; turnId: string; correlationId: string; type: string; actor: string;
+              payloadTurnId: string | null; payloadTaskId: string | null; errorCode: string | null }[]>`
+              SELECT "taskId", "sessionId", "turnId", "correlationId", "type", "actor",
+                "payload"->>'turnId' AS "payloadTurnId", "payload"->>'taskId' AS "payloadTaskId",
+                "payload"->>'errorCode' AS "errorCode"
+              FROM "agent_events" WHERE "sessionId" = ${expected.sessionId} AND "turnId" = ${expected.fillTurnId}
+                AND "taskId" = ${rootId} AND "type" IN ('turn.failed', 'turn.completed')
+              ORDER BY "sequence" DESC LIMIT 4`,
+          ]) : [[], [], []]
+          return { task, attempts, events, submitOutboxRows, rootExecution: { turns, roots, steps, events: terminalEvents,
+            eventsTruncated: terminalEvents.length > 3 } }
         }, { maxWait: 500, timeout: 2_500 })
         const workerTaskMatches = rows.task?.workerTaskId === expected.workerTaskId
         const queueRead = await observeSubmissionTerminalQueue(applyQueue, workerTaskMatches, expected.workerTaskId)
         return projectSubmissionTerminalTimeout({ scope: { applicationTaskId: expected.taskId, userId: expected.userId,
           jobId: expected.jobId, sessionId: expected.sessionId, fillTurnId: expected.fillTurnId,
           workerTaskId: expected.workerTaskId, approvalId: expected.approvalId, constraintHash: expected.constraintHash },
-          task: rows.task, expectedWorkerTaskId: expected.workerTaskId, attempts: rows.attempts,
+          task: rows.task, rootExecution: rows.rootExecution, expectedWorkerTaskId: expected.workerTaskId, attempts: rows.attempts,
           events: rows.events.slice(0, 100), eventsTruncated: rows.events.length > 100,
           queue: queueRead, expectedSubmitOutboxId: expected.submitOutboxId, submitOutboxRows: rows.submitOutboxRows })
       })(),
@@ -1745,6 +1818,48 @@ describe("submission terminal timeout checkpoint", () => {
       expect(observed.queue).toMatchObject({ lookup: kind, state: "unavailable", exactJob: false })
       expect(JSON.stringify(observed)).not.toContain("private")
     }
+  })
+
+  it("projects the exact Fill Root failure branch without exposing row identities or prose", () => {
+    const scope = { applicationTaskId: "private-task", userId: "private-user", jobId: "private-job", sessionId: "private-session",
+      fillTurnId: "private-turn", workerTaskId: "private-worker", approvalId: "private-approval", constraintHash: "private-hash" }
+    const rootExecution: SubmissionRootExecutionDiagnosticInput = {
+      turns: [{ id: scope.fillTurnId, userId: scope.userId, sessionId: scope.sessionId, rootTaskId: "private-root", status: "failed",
+        error: "model_execution_failed" }],
+      roots: [{ id: "private-root", rootTaskId: "private-root", sessionId: scope.sessionId, turnId: scope.fillTurnId, parentTaskId: null,
+        role: "orchestrator", taskType: "root", status: "failed", failureReason: "model_execution_failed", attemptCount: 1 }],
+      steps: [{ taskId: "private-root", sessionId: scope.sessionId, turnId: scope.fillTurnId, status: "failed", errorCode: "model_execution_failed" }],
+      events: [{ taskId: "private-root", sessionId: scope.sessionId, turnId: scope.fillTurnId, correlationId: scope.fillTurnId,
+        type: "turn.failed", actor: "orchestrator", payloadTurnId: scope.fillTurnId, payloadTaskId: "private-root",
+        errorCode: "model_execution_failed" }],
+      eventsTruncated: false,
+    }
+    const base: SubmissionTerminalDiagnosticInput = {
+      scope, task: { status: "failed", checkpoint: "execution_failed", workerTaskId: scope.workerTaskId, error: "private harness prose" },
+      rootExecution, expectedWorkerTaskId: scope.workerTaskId, attempts: [], events: [], eventsTruncated: false,
+      queue: { kind: "missing" }, submitOutboxRows: null,
+    }
+    const projected = projectSubmissionTerminalTimeout(base)
+    expect(projected.rootExecution).toEqual({ turn: "failed", turnErrorCode: "model_execution_failed", root: "failed",
+      rootFailureReasonCode: "model_execution_failed", rootAttempts: "one", rootSteps: "one",
+      recentSteps: [{ status: "failed", errorCode: "model_execution_failed" }], terminalEvents: "failed:model_execution_failed" })
+    const serialized = JSON.stringify(projected)
+    for (const hidden of ["private", "model prose", "final"]) expect(serialized).not.toContain(hidden)
+    expect(projectSubmissionTerminalTimeout({ ...base,
+      rootExecution: { ...rootExecution, turns: [{ ...rootExecution.turns[0]!, userId: "foreign-owner" }] } }).rootExecution.turn)
+      .toBe("mismatch")
+    expect(projectSubmissionTerminalTimeout({ ...base,
+      rootExecution: { ...rootExecution, steps: [...rootExecution.steps,
+        { taskId: "foreign-root", sessionId: scope.sessionId, turnId: scope.fillTurnId, status: "completed", errorCode: null }] } })
+      .rootExecution.recentSteps).toEqual([{ status: "failed", errorCode: "model_execution_failed" }])
+    expect(projectSubmissionTerminalTimeout({ ...base,
+      rootExecution: { ...rootExecution, events: [...rootExecution.events,
+        { ...rootExecution.events[0]!, payloadTaskId: "foreign-root" }] } }).rootExecution.terminalEvents).toBe("mismatch")
+    expect(projectSubmissionTerminalTimeout({ ...base,
+      rootExecution: { ...rootExecution, roots: [rootExecution.roots[0]!, rootExecution.roots[0]!] } }).rootExecution.root)
+      .toBe("ambiguous")
+    expect(projectSubmissionTerminalTimeout({ ...base,
+      rootExecution: { ...rootExecution, eventsTruncated: true } }).rootExecution.terminalEvents).toBe("ambiguous")
   })
 
   it("classifies only the exact submit outbox row with bounded publication state", async () => {

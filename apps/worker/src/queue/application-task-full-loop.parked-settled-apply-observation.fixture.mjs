@@ -43,6 +43,47 @@ export function observeParkedSettledResources(report, input, getResources = () =
   try { report(`PARKED_SETTLED_RESOURCES ${value ? JSON.stringify(value) : "unavailable"}`) } catch {}
 }
 
+function exactStreamState(value, endedKey) {
+  try {
+    if (!value || typeof value !== "object" || Array.isArray(value)
+      || (Object.getPrototypeOf(value) !== Object.prototype && Object.getPrototypeOf(value) !== null)
+      || Reflect.ownKeys(value).length !== 2) return "unavailable"
+    const ended = Object.getOwnPropertyDescriptor(value, endedKey), destroyed = Object.getOwnPropertyDescriptor(value, "destroyed")
+    if (!ended?.enumerable || !destroyed?.enumerable || !("value" in ended) || !("value" in destroyed)
+      || typeof ended.value !== "boolean" || typeof destroyed.value !== "boolean") return "unavailable"
+    return ended.value ? "ended" : destroyed.value ? "destroyed" : "open"
+  } catch { return "unavailable" }
+}
+
+export function projectParkedSettledShutdownResources(resources, input) {
+  try {
+    if (!input || typeof input !== "object" || Array.isArray(input)
+      || (Object.getPrototypeOf(input) !== Object.prototype && Object.getPrototypeOf(input) !== null)
+      || Reflect.ownKeys(input).length !== 3) return null
+    const stdin = Object.getOwnPropertyDescriptor(input, "stdin")
+    const stdout = Object.getOwnPropertyDescriptor(input, "stdout")
+    const stderr = Object.getOwnPropertyDescriptor(input, "stderr")
+    if (!stdin?.enumerable || !stdout?.enumerable || !stderr?.enumerable
+      || !("value" in stdin) || !("value" in stdout) || !("value" in stderr)) return null
+    const base = projectParkedSettledResources(resources, stdin.value)
+    return base ? { ...base, stdout: exactStreamState(stdout.value, "writableEnded"), stderr: exactStreamState(stderr.value, "writableEnded") } : null
+  } catch { return null }
+}
+
+function processStreamStates() {
+  const state = (stream, endedKey) => {
+    try { return { [endedKey]: stream[endedKey], destroyed: stream.destroyed } } catch { return null }
+  }
+  return { stdin: state(process.stdin, "readableEnded"), stdout: state(process.stdout, "writableEnded"), stderr: state(process.stderr, "writableEnded") }
+}
+
+export function observeParkedSettledShutdownResources(report, stage, getResources = () => process.getActiveResourcesInfo(), getStreams = processStreamStates) {
+  if (!shutdownStages.has(stage)) return
+  let value = null
+  try { value = projectParkedSettledShutdownResources(getResources(), getStreams()) } catch {}
+  try { report(`PARKED_SETTLED_SHUTDOWN_RESOURCES ${stage} ${value ? JSON.stringify(value) : "unavailable"}`) } catch {}
+}
+
 /** These optional observations never keep an otherwise idle fixture alive. */
 export function scheduleParkedSettledResourceSamples(report, input, getResources = () => process.getActiveResourcesInfo()) {
   for (const [stage, delay] of [["early", 250], ["near_deadline", 8_000], ["last_chance", 9_500]]) {
@@ -109,7 +150,7 @@ function reportShutdownStage(report, stage, disposition) {
   try { report(`PARKED_SETTLED_SHUTDOWN_STAGE ${stage} ${disposition}`) } catch { /* Optional observation. */ }
 }
 
-export async function observeParkedSettledShutdownStage(report, stage, action) {
+export async function observeParkedSettledShutdownStage(report, stage, action, observation = {}) {
   reportShutdownStage(report, stage, "started")
   try {
     const result = await action()
@@ -118,5 +159,7 @@ export async function observeParkedSettledShutdownStage(report, stage, action) {
   } catch (error) {
     reportShutdownStage(report, stage, "failed")
     throw error
+  } finally {
+    observeParkedSettledShutdownResources(report, stage, observation.getResources, observation.getStreams)
   }
 }
