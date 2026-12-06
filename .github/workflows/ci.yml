@@ -181,6 +181,70 @@ jobs:
         env:
           DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
         run: pnpm --filter @jobcopilot/web exec prisma migrate deploy --schema prisma/schema.prisma
+      - name: Provision isolated Web and Worker logins and verify private ledger ACL
+        env:
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+        run: |
+          set -euo pipefail
+          test "$DATABASE_URL" = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci"
+          pnpm --filter @jobcopilot/worker exec node - <<'NODE'
+          const { randomBytes } = require("node:crypto")
+          const { appendFileSync, readFileSync } = require("node:fs")
+          const { resolve } = require("node:path")
+          const { Client } = require("pg")
+          const root = process.env.GITHUB_WORKSPACE
+          const sql = name => readFileSync(resolve(root, "apps/web/prisma/rls", name), "utf8")
+          const roles = [
+            ["applymate_full_loop_web", "COMPLETED_FILL_WEB_DATABASE_URL"],
+            ["applymate_full_loop_worker", "COMPLETED_FILL_ORDINARY_WORKER_DATABASE_URL"],
+            ["applymate_full_loop_completed_worker", "COMPLETED_FILL_PRIVATE_WORKER_DATABASE_URL"],
+          ].map(([name, env]) => ({ name, env, password: randomBytes(32).toString("hex") }))
+          const client = new Client({ connectionString: process.env.DATABASE_URL })
+          let stage = "connect"
+          async function main() {
+            try {
+              await client.connect()
+              stage = "rls"
+              await client.query("BEGIN")
+              await client.query("SELECT set_config('app.applymate_enable_rls', 'on', false)")
+              await client.query(sql("enable.sql"))
+              await client.query(sql("role-grants.sql"))
+              await client.query("COMMIT")
+              stage = "logins"
+              await client.query("BEGIN")
+              for (const role of roles) await client.query(`CREATE ROLE "${role.name}" WITH LOGIN PASSWORD '${role.password}' NOSUPERUSER NOCREATEDB NOCREATEROLE INHERIT NOREPLICATION NOBYPASSRLS`)
+              await client.query("GRANT applymate_candidate TO applymate_full_loop_web, applymate_full_loop_worker, applymate_full_loop_completed_worker")
+              await client.query("COMMIT")
+              stage = "ledger"
+              await client.query(sql("completed-fill-execution-ledger.sql"))
+              stage = "dispatch"
+              await client.query(sql("completed-fill-execution-dispatch.sql"))
+              stage = "acl-audit"
+              await client.query("SELECT set_config('app.completed_fill_worker_login', $1, false), set_config('app.completed_fill_web_login', $2, false)",
+                ["applymate_full_loop_completed_worker", "applymate_full_loop_web"])
+              await client.query(sql("completed-fill-execution-verification.sql"))
+              stage = "environment"
+              const admin = new URL(process.env.DATABASE_URL)
+              const lines = []
+              for (const role of roles) {
+                const url = new URL(admin)
+                url.username = role.name
+                url.password = role.password
+                const value = url.toString()
+                process.stdout.write(`::add-mask::${value}\n`)
+                lines.push(`${role.env}=${value}`)
+              }
+              appendFileSync(process.env.GITHUB_ENV, lines.join("\n") + "\n", { encoding: "utf8", mode: 0o600 })
+            } catch {
+              await client.query("ROLLBACK").catch(() => undefined)
+              process.stderr.write(`COMPLETED_FILL_DISPOSABLE_SETUP_FAILED:${stage}\n`)
+              process.exitCode = 1
+            } finally {
+              await client.end().catch(() => { process.exitCode = 1 })
+            }
+          }
+          main().catch(() => { process.stderr.write("COMPLETED_FILL_DISPOSABLE_SETUP_FAILED:unexpected\n"); process.exitCode = 1 })
+          NODE
       - name: Generate the Web Prisma client
         env:
           DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
@@ -198,6 +262,8 @@ jobs:
         env:
           CI: "true"
           DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          RLS_RUNTIME_MODE: "on"
+          RLS_CANDIDATE_ROLE: applymate_candidate
           AGENT_RUNTIME_PG_TEST_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
           AGENT_RUNTIME_PG_TEST_DISPOSABLE: "true"
           AGENT_RUNTIME_PG_TEST_REQUIRED: "true"
@@ -273,6 +339,27 @@ jobs:
           test "$CI" = "true"
           test "$DATABASE_URL" = "$EXPECTED_PG_URL"
           test "$AGENT_RUNTIME_PG_TEST_URL" = "$EXPECTED_PG_URL"
+          test -n "$COMPLETED_FILL_WEB_DATABASE_URL"
+          test -n "$COMPLETED_FILL_ORDINARY_WORKER_DATABASE_URL"
+          test -n "$COMPLETED_FILL_PRIVATE_WORKER_DATABASE_URL"
+          node -e '
+            const expected = new Map([
+              ["COMPLETED_FILL_WEB_DATABASE_URL", "applymate_full_loop_web"],
+              ["COMPLETED_FILL_ORDINARY_WORKER_DATABASE_URL", "applymate_full_loop_worker"],
+              ["COMPLETED_FILL_PRIVATE_WORKER_DATABASE_URL", "applymate_full_loop_completed_worker"],
+            ]);
+            for (const [name, login] of expected) {
+              const url = new URL(process.env[name]);
+              if (url.protocol !== "postgresql:" || url.hostname !== "127.0.0.1" || url.port !== "5432"
+                || url.pathname !== "/applymate_agent_brain_ci" || url.username !== login || !url.password || url.search || url.hash) {
+                throw new Error("COMPLETED_FILL_DATABASE_IDENTITY_GUARD_FAILED");
+              }
+            }
+          '
+          test "$RLS_RUNTIME_MODE" = "on"
+          test "$RLS_CANDIDATE_ROLE" = "applymate_candidate"
+          DATABASE_URL="$COMPLETED_FILL_WEB_DATABASE_URL"
+          export DATABASE_URL
           test "$AGENT_RUNTIME_PG_TEST_DISPOSABLE" = "true"
           test "$AGENT_RUNTIME_PG_TEST_REQUIRED" = "true"
           test "$RUN_AGENT_TURN_REDIS_INTEGRATION" = "1"
@@ -471,6 +558,12 @@ jobs:
             AGENT_TEST_TLS_CA_PATH="$AGENT_TEST_TLS_CA_PATH" \
             CI="$CI" \
             DATABASE_URL="$DATABASE_URL" \
+            COMPLETED_FILL_WEB_DATABASE_URL="$COMPLETED_FILL_WEB_DATABASE_URL" \
+            COMPLETED_FILL_ORDINARY_WORKER_DATABASE_URL="$COMPLETED_FILL_ORDINARY_WORKER_DATABASE_URL" \
+            COMPLETED_FILL_PRIVATE_WORKER_DATABASE_URL="$COMPLETED_FILL_PRIVATE_WORKER_DATABASE_URL" \
+            ENABLE_COMPLETED_FILL_PRIVATE_WORKER="1" \
+            RLS_RUNTIME_MODE="$RLS_RUNTIME_MODE" \
+            RLS_CANDIDATE_ROLE="$RLS_CANDIDATE_ROLE" \
             AGENT_RUNTIME_PG_TEST_URL="$AGENT_RUNTIME_PG_TEST_URL" \
             AGENT_RUNTIME_PG_TEST_DISPOSABLE="$AGENT_RUNTIME_PG_TEST_DISPOSABLE" \
             AGENT_RUNTIME_PG_TEST_REQUIRED="$AGENT_RUNTIME_PG_TEST_REQUIRED" \

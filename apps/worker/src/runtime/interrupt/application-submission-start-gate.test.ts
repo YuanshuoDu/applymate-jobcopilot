@@ -33,7 +33,7 @@ function fixture() {
     if (sql === "BEGIN" || sql === "COMMIT" || sql === "ROLLBACK") calls.push(sql)
     if (sql === "COMMIT" && ++commits === failCommitAt) throw new Error("commit outcome unavailable")
     if (sql === "ROLLBACK" && ++rollbacks === failRollbackAt) throw new Error("rollback failed")
-    return { rows: [], rowCount: 1 }
+    return { command: sql === "BEGIN" || sql === "COMMIT" || sql === "ROLLBACK" ? sql : "SELECT 1", rows: [], rowCount: 1 }
   })
   const release = vi.fn((_error?: Error | boolean) => {
     if (++releases === failReleaseAt) throw new Error("client disposal failed")

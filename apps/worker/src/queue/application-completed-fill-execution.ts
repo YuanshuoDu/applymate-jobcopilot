@@ -2,7 +2,6 @@ import { UnrecoverableError } from "bullmq"
 import { settleCompletedFillSubmissionStop } from "../db/application-completed-fill-stop-outcome.js"
 import { settleCompletedFillSubmissionOutcome, type CompletedFillSubmitSettlement } from "../db/application-completed-fill-submit-outcome.js"
 import type { ApplicationSubmissionStartScope } from "../db/application-task-state.js"
-import { getPool } from "../db/apply-results.js"
 import { readCompletedFillSubmitReservationScope } from "../db/reviewed-application-submit-material.js"
 import { getPersonaValue } from "../flows/helpers.js"
 import type { CompletedFillClaimSettlement } from "./application-completed-fill-admission.js"
@@ -157,8 +156,12 @@ async function joinBrowserSession(context: ApplyJobRunContext, options: Complete
 
 async function settle(claim: CompletedFillClaimSettlement, outcome: CompletedFillBrowserResult): Promise<ExecutionDisposition> {
   const { scope, completedFillBinding } = claim
-  const pool = getPool()
-  if (outcome.state !== "stopped") return settleCompletedFillSubmissionOutcome(pool, scope, completedFillBinding, outcome)
-  const stopped = await settleCompletedFillSubmissionStop(pool, scope, completedFillBinding)
+  const { pool, completedFillLedger } = claim
+  if (outcome.state !== "stopped") return completedFillLedger
+    ? settleCompletedFillSubmissionOutcome(pool, scope, completedFillBinding, outcome, completedFillLedger)
+    : settleCompletedFillSubmissionOutcome(pool, scope, completedFillBinding, outcome)
+  const stopped = completedFillLedger
+    ? await settleCompletedFillSubmissionStop(pool, scope, completedFillBinding, completedFillLedger)
+    : await settleCompletedFillSubmissionStop(pool, scope, completedFillBinding)
   return stopped === "unavailable" ? unavailable : { state: "stopped", written: stopped === "settled" }
 }

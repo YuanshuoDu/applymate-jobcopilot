@@ -351,10 +351,14 @@ async function mountQueue(state: Awaited<ReturnType<typeof fixture>>) {
         events.push(data)
       }),
     },
-    agentOutbox: { findUnique: findFirst(intents), create: vi.fn(async ({ data }: { data: typeof intents[number] }) => {
-      trace.push("outbox-write")
-      intents.push(data)
-    }) },
+    agentOutbox: {
+      findUnique: findFirst(intents),
+      findMany: vi.fn(async ({ where }: Query) => intents.filter(row => matches(row, where))),
+      create: vi.fn(async ({ data }: { data: typeof intents[number] }) => {
+        trace.push("outbox-write")
+        intents.push(data)
+      }),
+    },
     activity: { create: vi.fn(async () => { trace.push("activity-write") }) },
   }
   queue.db.user.findUnique.mockResolvedValue({ accountStatus: "active" })

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto"
 import type { ApplyTaskPayload } from "@jobcopilot/shared"
 import { DelayedError, UnrecoverableError, type Job } from "bullmq"
+import type { Pool } from "pg"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import {
   claimCompletedFillBrowser, createCompletedFillAdmission, createCompletedFillJobProcessor, takeConfirmedCompletedFillBrowserClaim,
@@ -8,6 +9,7 @@ import {
 } from "./application-completed-fill-admission.js"
 import type { ApplicationSubmissionStartScope } from "../db/application-task-state.js"
 import { readCompletedFillSubmitReservationScope } from "../db/reviewed-application-submit-material.js"
+import { LEGACY_SUBMIT_DISPATCH_TOPIC } from "../db/completed-fill-dispatch-intent.js"
 import type { SubmitOutboxIntent } from "./application-submit-outbox-terminal-recovery.js"
 
 const mocks = vi.hoisted(() => {
@@ -51,9 +53,10 @@ const target: SubmitOutboxIntent = {
 const unavailable = { name: "UnrecoverableError", message: "completed_fill_admission_unavailable" }
 
 function bind() {
+  const pool = mocks.pool as unknown as Pool
   const onReady = vi.fn<Parameters<typeof createCompletedFillAdmission>[0]["onReady"]>().mockResolvedValue(undefined)
   const isQueuePaused = vi.fn<() => Promise<boolean>>().mockResolvedValue(false)
-  const admission = createCompletedFillAdmission({ target, onReady })
+  const admission = createCompletedFillAdmission({ target, pool, onReady })
   const processor = createCompletedFillJobProcessor(admission, isQueuePaused)
   const moveToDelayed = vi.fn<Job<ApplyTaskPayload>["moveToDelayed"]>().mockResolvedValue(undefined)
   const job = {
@@ -66,7 +69,8 @@ function bind() {
 }
 
 function queryResult(sql: string) {
-  return { rows: sql.includes('outbox."payload"') ? [{ exact: true }] : [] }
+  return { command: sql === "BEGIN" || sql === "COMMIT" || sql === "ROLLBACK" ? sql : "SELECT 1",
+    rows: sql.includes('outbox."payload"') ? [{ exact: true }] : [] }
 }
 
 beforeEach(() => {
@@ -98,9 +102,11 @@ describe("private completed Fill admission", () => {
     expect(mocks.client.query).toHaveBeenNthCalledWith(1, "BEGIN")
     expect(mocks.client.query).toHaveBeenNthCalledWith(2, "SELECT set_config($1, $2, true)", ["app.user_id", identity.userId])
     expect(mocks.inspect).toHaveBeenCalledExactlyOnceWith(mocks.pool, mocks.client, scope)
-    expect(mocks.client.query).toHaveBeenNthCalledWith(3, expect.stringContaining('outbox."payload"->\'submitPayload\' = $6::jsonb'), [
-      identity.jobId, identity.userId, target.submitPayload.applyUrl, identity.sessionId, target.workerTaskId, JSON.stringify(target.submitPayload),
-    ])
+    const delivery = mocks.client.query.mock.calls.find(([sql]) => sql.includes('outbox."payload" = $6::jsonb'))
+    expect(delivery).toEqual([expect.stringContaining('outbox."payload" = $6::jsonb'), [
+      identity.jobId, identity.userId, target.submitPayload.applyUrl, identity.sessionId, target.workerTaskId, JSON.stringify(target),
+      `application-submit-outbox-${digest}`, `application-submit:${digest}`, LEGACY_SUBMIT_DISPATCH_TOPIC,
+    ]])
     expect(mocks.client.query).toHaveBeenNthCalledWith(4, "COMMIT")
     expect(mocks.client.release.mock.invocationCallOrder[0]).toBeLessThan(onReady.mock.invocationCallOrder[0]!)
     const queryCalls = mocks.client.query.mock.invocationCallOrder
@@ -114,7 +120,7 @@ describe("private completed Fill admission", () => {
   it("accepts only the registered admission object and requires its handler", async () => {
     const { admission, job, onReady, isQueuePaused } = bind()
     const forged = { ...admission }
-    const incomplete = createCompletedFillAdmission({ target, onReady: undefined as never })
+    const incomplete = createCompletedFillAdmission({ target, pool: mocks.pool as unknown as Pool, onReady: undefined as never })
     for (const candidate of [forged, incomplete]) {
       const processor = createCompletedFillJobProcessor(candidate, isQueuePaused)
       await expect(processor(job as unknown as Job<ApplyTaskPayload>, ownerToken)).rejects.toMatchObject(unavailable)
@@ -145,7 +151,7 @@ describe("private completed Fill admission", () => {
   it("snapshots the target before later mutation by its owner", async () => {
     const original = { ...target, submitPayload: { ...target.submitPayload } }
     const onReady = vi.fn().mockResolvedValue(undefined)
-    const admission = createCompletedFillAdmission({ target: original, onReady })
+    const admission = createCompletedFillAdmission({ target: original, pool: mocks.pool as unknown as Pool, onReady })
     Object.assign(original.submitPayload, { receiptId: "changed-approval", applyUrl: "https://unrelated.invalid" })
     Object.assign(original, { workerTaskId: "different-job" })
     const { job } = bind()
@@ -323,7 +329,8 @@ async function atomicClaim(fault?: ClaimFault) {
     }
     if (sql.includes('outbox."payload"')) {
       expect(args).toEqual([identity.jobId, identity.userId, target.submitPayload.applyUrl, identity.sessionId,
-        target.workerTaskId, JSON.stringify(target.submitPayload)])
+        target.workerTaskId, JSON.stringify(target), `application-submit-outbox-${digest}`,
+        `application-submit:${digest}`, LEGACY_SUBMIT_DISPATCH_TOPIC])
       return result([{ exact: fault !== "changed destination" }])
     }
     if (sql.includes('FROM "agent_outbox"')) return result(fault === "stale outbox" ? [] : [outbox])
@@ -449,7 +456,7 @@ describe("atomic completed Fill browser claim", () => {
       expect(takeConfirmedCompletedFillClaimForSettlement({ ...confirmed }, scope)).toBeNull()
       expect(takeConfirmedCompletedFillClaimForSettlement(confirmed, { ...scope })).toBeNull()
       const proof = takeConfirmedCompletedFillClaimForSettlement(confirmed, scope)
-      expect(proof).toEqual({ scope, completedFillBinding: mocks.inspectPostClaim.mock.calls[0]?.[3] })
+      expect(proof).toEqual({ scope, completedFillBinding: mocks.inspectPostClaim.mock.calls[0]?.[3], completedFillLedger: null, pool: mocks.pool })
       expect(proof?.scope).toBe(scope)
       expect(proof?.completedFillBinding).toBe(mocks.inspectPostClaim.mock.calls[0]?.[3])
       expect(Object.isFrozen(proof)).toBe(true)

@@ -4,7 +4,7 @@ import { Readable } from "node:stream"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import type { ReviewedSubmissionStartAck } from "./application-submission-route-gate.js"
 // @ts-expect-error Fixture-only JavaScript module has no declaration; Vitest resolves it directly.
-import { REVIEWED_MULTIPART_PATH, REVIEWED_MULTIPART_URL, provisionReviewedSubmitTransport } from "./application-task-full-loop.reviewed-submit-transport.mjs"
+import { REVIEWED_MULTIPART_PATH, REVIEWED_MULTIPART_URL, REVIEWED_COMPLETED_FILL_PATH, REVIEWED_COMPLETED_FILL_URL, provisionReviewedSubmitTransport } from "./application-task-full-loop.reviewed-submit-transport.mjs"
 // @ts-expect-error Fixture-only JavaScript module has no declaration; Vitest resolves it directly.
 import { REVIEWED_COVER_LETTER } from "./application-task-full-loop.fixture-support.mjs"
 
@@ -91,18 +91,19 @@ function multipart(resume: Buffer) {
 }
 
 async function prepare({
+  destination = REVIEWED_MULTIPART_URL,
   headers = Promise.resolve([{ name: "Content-Type", value: contentType }]),
   body = multipart(resumeBytes),
-}: { headers?: Promise<Header[]>; body?: Buffer } = {}) {
+}: { destination?: string; headers?: Promise<Header[]>; body?: Buffer } = {}) {
   const capture = deferred<string>()
   const report = vi.fn((event: string) => {
     if (event.startsWith("REVIEWED_MULTIPART_CAPTURE ")) capture.resolve(event)
   })
   const frame = {}
-  const page = Object.assign(new EventEmitter(), { url: () => REVIEWED_MULTIPART_URL, mainFrame: () => frame })
+  const page = Object.assign(new EventEmitter(), { url: () => destination, mainFrame: () => frame })
   const pausedRequest = {
     method: () => "POST",
-    url: () => REVIEWED_MULTIPART_URL,
+    url: () => destination,
     redirectedFrom: () => null,
     isNavigationRequest: () => true,
     frame: () => frame,
@@ -111,7 +112,7 @@ async function prepare({
   }
   const prepared: PreparedFixture | null = await provisionReviewedSubmitTransport({
     socketPath, ca, resumePath: "/tmp/resume.pdf", expectedFirstName: "Fixture", report,
-  })(page, { method: "POST", url: REVIEWED_MULTIPART_URL }, attemptToken)
+  })(page, { method: "POST", url: destination }, attemptToken)
   if (!prepared) throw new Error("reviewed fixture preparation unavailable")
   const observe = () => page.emit("request", pausedRequest)
   return { prepared, pausedRequest, observe, capture: capture.promise, body, report }
@@ -233,6 +234,25 @@ describe("Stage 8 held multipart binding", () => {
     network.assign()
     network.request.emit("finish")
     expect(await released).toEqual({ status: "started", attemptToken })
+  })
+
+  it("supports only the exact private completed-Fill target on the same loopback transport", async () => {
+    const { prepared, pausedRequest, observe } = await prepare({ destination: REVIEWED_COMPLETED_FILL_URL })
+    const network = wire()
+    observe()
+    const released = prepared.release(pausedRequest, new AbortController().signal)
+    await expect(network.created).resolves.toMatchObject({ path: REVIEWED_COMPLETED_FILL_PATH })
+    network.socket.authorized = true
+    network.assign()
+    network.request.emit("finish")
+    await expect(released).resolves.toEqual({ status: "started", attemptToken })
+
+    const denied = await provisionReviewedSubmitTransport({ socketPath, ca, resumePath: "/tmp/resume.pdf",
+      expectedFirstName: "Fixture", report: vi.fn() })(
+      Object.assign(new EventEmitter(), { url: () => "https://boards.greenhouse.io/example-other/jobs/1", mainFrame: () => ({}) }),
+      { method: "POST", url: "https://boards.greenhouse.io/example-other/jobs/1" }, attemptToken,
+    )
+    expect(denied).toBeNull()
   })
 })
 

@@ -28,9 +28,9 @@ export async function runApplyBrowserSession(context: ApplyJobRunContext, protec
 export async function runCompletedFillBrowserSession(context: ApplyJobRunContext, options: CompletedFillBrowserOptions): Promise<CompletedFillBrowserResult> {
   try {
     const staged = validateCompletedFillBrowserOptions(context, options);
-    if (!staged || !isAllowedAtsDestination(context.payload.applyUrl, "greenhouse", context.payload.applyUrl)
-      || await context.isQueuePaused() || await readReviewedSubmissionRequirement(context) !== "selected"
-      || !(await evaluateUnattendedApplyControl(getPool(), context.taskContext!.applyUrl, staged.scope.userId)).allowed) {
+    if (!staged || !context.completedFillLedger || !context.completedFillPool || !isAllowedAtsDestination(context.payload.applyUrl, "greenhouse", context.payload.applyUrl)
+      || await context.isQueuePaused() || await readReviewedSubmissionRequirement(context, true) !== "selected"
+      || !(await evaluateUnattendedApplyControl(context.completedFillPool, context.taskContext!.applyUrl, staged.scope.userId)).allowed) {
       return UNVERIFIED_COMPLETED_FILL_BROWSER;
     }
     return await runBrowserSession(context, undefined, staged) ?? UNVERIFIED_COMPLETED_FILL_BROWSER;
@@ -39,7 +39,7 @@ export async function runCompletedFillBrowserSession(context: ApplyJobRunContext
 async function runBrowserSession(
   context: ApplyJobRunContext, protectReviewedTransport?: ProtectReviewedSubmitTransport, staged?: CompletedFillBrowserOptions,
 ): Promise<CompletedFillBrowserResult | void> {
-  const { payload, state } = context;
+  const { payload, state } = context, pool = staged ? context.completedFillPool! : getPool();
   const { applicationTaskId, operation, userId, jobId, resumePath, coverLetterPath, dryRun } = payload;
   const taskContext = context.taskContext!;
   return withCloakContext(userId, async (page) => {
@@ -53,12 +53,12 @@ async function runBrowserSession(
       return;
     }
     if (!await applicationTaskStillActive(
-      getPool(),
+      pool,
       applicationTaskId, userId, jobId, operation === "submit" ? "submit" : "fill", context.submissionIdentity ?? undefined,
     )) {
       if (staged) return UNVERIFIED_COMPLETED_FILL_BROWSER;
       if (state.approvedTurnScope && await isApplicationSubmissionStopped(
-        getPool(), state.approvedTurnScope,
+        pool, state.approvedTurnScope,
       )) {
         await context.lifecycle!.interruptStoppedTurn();
         if (state.submissionClaimed) throw new Error("Agent turn was stopped before the application submission request started.");
@@ -92,18 +92,18 @@ async function runBrowserSession(
       state.queueCatchStarted || state.stopController.signal.aborted || state.turnStopped || state.submissionFenceUnavailable;
     const canSubmit = async (): Promise<boolean> => {
       if (submissionInterrupted() || !await challengeAllowsAction() || await context.isQueuePaused()) return false;
-      if (!await applicationTaskStillActive(getPool(), applicationTaskId, userId, jobId, "submit", context.submissionIdentity ?? undefined)) {
+      if (!await applicationTaskStillActive(pool, applicationTaskId, userId, jobId, "submit", context.submissionIdentity ?? undefined)) {
         if (staged) state.submissionTaskInactive = true;
         else if (state.approvedTurnScope) {
           try {
-            if (await isApplicationSubmissionStopped(getPool(), state.approvedTurnScope)) await context.lifecycle!.interruptStoppedTurn();
+            if (await isApplicationSubmissionStopped(pool, state.approvedTurnScope)) await context.lifecycle!.interruptStoppedTurn();
             else state.submissionTaskInactive = true;
           } catch { state.submissionFenceUnavailable = true; }
         }
         return false;
       }
       if ((staged && page.url() !== taskContext.applyUrl) || !isAllowedAtsDestination(page.url(), state.flow, taskContext.applyUrl)) return false;
-      return (await evaluateUnattendedApplyControl(getPool(), taskContext.applyUrl, userId)).allowed && !submissionInterrupted();
+      return (await evaluateUnattendedApplyControl(pool, taskContext.applyUrl, userId)).allowed && !submissionInterrupted();
     };
     const canArm = () => !state.armedSubmissionIntent && !state.submissionCandidateSeen && !state.submissionRequestStarted;
     const installRoute = async (intent: SubmissionRequestIntent, protection: SubmissionRequestProtection): Promise<boolean> => {

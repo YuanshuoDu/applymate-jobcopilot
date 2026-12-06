@@ -18,8 +18,10 @@ const mocks = vi.hoisted(() => ({
 }))
 
 vi.mock("@/lib/api-helpers", () => ({
-  requireAuth: mocks.requireAuth,
-  isErrorResponse: (value: unknown) => value instanceof Response,
+  requireAuthWithTenantContext: async (request: Request, handler: (userId: string) => Promise<Response>) => {
+    const auth = await mocks.requireAuth(request)
+    return auth instanceof Response ? auth : handler(auth.userId)
+  },
   ok: (data: unknown, status = 200) => Response.json(data, { status }),
   err: (message: string, status = 400) => Response.json({ error: message }, { status }),
 }))
@@ -78,6 +80,15 @@ describe("GET /api/agent/application-tasks retry readiness projection", () => {
     expect(mocks.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({
       userId: "user_1", sessionId: "session_1", fillTurnSessionId: "session_1", fillTurnUserId: "user_1", fillTurnId: { not: null },
     }) }))
+  })
+
+  it("returns authentication errors before reading application tasks", async () => {
+    mocks.requireAuth.mockResolvedValueOnce(Response.json({ error: "unauthorized" }, { status: 401 }))
+
+    const response = await getReadiness()
+
+    expect(response.status).toBe(401)
+    expect(mocks.findMany).not.toHaveBeenCalled()
   })
 
   it("does not mark a retry ready while its bound Turn is active", async () => {

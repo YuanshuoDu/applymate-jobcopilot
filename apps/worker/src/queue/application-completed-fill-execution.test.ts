@@ -1,5 +1,6 @@
 import type { ApplyTaskPayload } from "@jobcopilot/shared"
 import type { Job } from "bullmq"
+import type { Pool } from "pg"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import type { CompletedFillSubmitSettlement } from "../db/application-completed-fill-submit-outcome.js"
 import type { ApplicationSubmissionStartScope } from "../db/application-task-state.js"
@@ -68,7 +69,8 @@ function fixture(options: Parameters<typeof createCompletedFillExecution>[0] = {
   const isCurrent = vi.fn(() => !worker.signal.aborted && !options.signal?.aborted)
   const completedFillBinding = createCompletedFillSubmitReservationBinding(scope)
   const claim: CompletedFillClaimHandoff = {
-    scope, completedFillBinding, submitPayload, job, isQueuePaused, workerSignal: worker.signal, isCurrent,
+    scope, completedFillBinding, completedFillLedger: null, submitPayload, job, pool: mocks.pool as unknown as Pool,
+    isQueuePaused, workerSignal: worker.signal, isCurrent,
   }
   const context = createApplyJobRunContext({ job, payload: submitPayload, isQueuePaused, workerTaskId: scope.workerTaskId, executionId: scope.executionId })
   context.taskContext = {
@@ -226,9 +228,7 @@ describe("private completed Fill Worker execution", () => {
   it("settles only uncertainty for confirmed-claim setup failure and opens no browser", async () => {
     const observeMilestone = vi.fn()
     const test = fixture({ target, prepareTransport: vi.fn(), observeMilestone })
-    mocks.prepare.mockResolvedValueOnce({ kind: "post_claim_unavailable", claim: {
-      scope, completedFillBinding: test.completedFillBinding,
-    } } satisfies CompletedFillWorkerPreparation)
+    mocks.prepare.mockResolvedValueOnce({ kind: "post_claim_unavailable", claim: test.claim } satisfies CompletedFillWorkerPreparation)
     mocks.settleOutcome.mockResolvedValueOnce(uncertainty)
     await expect(test.onReady()).resolves.toBeUndefined()
     expect(mocks.browser).not.toHaveBeenCalled()
@@ -262,6 +262,7 @@ describe("private completed Fill Worker execution", () => {
   it.each(["copied scope", "forged binding"] as const)("rejects an invalid post-claim handoff with %s", async fault => {
     const test = fixture()
     mocks.prepare.mockResolvedValueOnce({ kind: "post_claim_unavailable", claim: {
+      ...test.claim,
       scope: fault === "copied scope" ? { ...scope } : scope,
       completedFillBinding: fault === "forged binding" ? { ...test.completedFillBinding } : test.completedFillBinding,
     } } satisfies CompletedFillWorkerPreparation)

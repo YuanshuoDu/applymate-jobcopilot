@@ -3,6 +3,7 @@ import { EventEmitter } from "node:events"
 import { hashApprovalScope } from "@jobcopilot/agent-protocol"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { ApplicationSubmissionStartScope } from "../db/application-task-state.js"
+import { COMPLETED_FILL_DISPATCH_TOPIC } from "../db/completed-fill-dispatch-intent.js"
 import { protocolScope } from "../runtime/approval/types.js"
 import type { createCompletedFillExecution } from "./application-completed-fill-execution.js"
 import type { SubmitOutboxIntent } from "./application-submit-outbox-terminal-recovery.js"
@@ -11,7 +12,7 @@ import { COMPLETED_FILL_GRANT_FIRST_ARMED, createGuardedCompletedFillFixtureCont
 // @ts-expect-error The fixture-only ESM module is loaded directly by Vitest.
 import { COMPLETED_FILL_GRANT_FIRST_ACK_HELD, COMPLETED_FILL_STOP_FIRST_ARMED } from "./application-task-full-loop.completed-fill-barriers.fixture.mjs"
 // @ts-expect-error The fixture-only ESM module is loaded directly by Vitest.
-import { REVIEWED_MULTIPART_URL } from "./application-task-full-loop.reviewed-submit-transport.mjs"
+import { REVIEWED_COMPLETED_FILL_URL } from "./application-task-full-loop.reviewed-submit-transport.mjs"
 
 type Options = Parameters<typeof createCompletedFillExecution>[0]
 type Ready = Readonly<ApplicationSubmissionStartScope>
@@ -41,16 +42,21 @@ const applicationTaskId = "fixture-application", jobId = "fixture-job", sourceTu
 const approvalId = `application-fill:${applicationTaskId}:${fillTurnId}`
 const coords = { userId, sessionId, fillTurnId, rootTaskId, applicationTaskId, jobId, sourceTurnId, approvalId }
 const database = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci"
+const ordinaryDatabase = "postgresql://applymate_full_loop_worker:fixture-only@127.0.0.1:5432/applymate_agent_brain_ci"
+const privateDatabase = "postgresql://applymate_full_loop_completed_worker:fixture-only@127.0.0.1:5432/applymate_agent_brain_ci"
 const socketPath = "/fixture/synthetic.sock.rs", caPath = "/fixture/ca.pem", ca = Buffer.from("synthetic-fixture-CA")
 const env = {
   CI: "true", AGENT_RUNTIME_PG_TEST_DISPOSABLE: "true", AGENT_RUNTIME_PG_TEST_REQUIRED: "true",
-  AGENT_RUNTIME_PG_TEST_URL: database, DATABASE_URL: database,
+  AGENT_RUNTIME_PG_TEST_URL: database, DATABASE_URL: ordinaryDatabase, COMPLETED_FILL_ORDINARY_WORKER_DATABASE_URL: ordinaryDatabase,
+  COMPLETED_FILL_PRIVATE_WORKER_DATABASE_URL: privateDatabase, ENABLE_COMPLETED_FILL_PRIVATE_WORKER: "1",
+  RLS_RUNTIME_MODE: "on", RLS_CANDIDATE_ROLE: "applymate_candidate", PGAPPNAME: "test-completed-fill-controller",
   AGENT_TURN_REDIS_TEST_DISPOSABLE: "true", RUN_AGENT_TURN_REDIS_INTEGRATION: "1",
   AGENT_TURN_REDIS_TEST_URL: "redis://127.0.0.1:6379/15", REDIS_URL: "redis://127.0.0.1:6379/15",
   APPLICATION_TASK_FULL_LOOP_EGRESS_ISOLATED: "true", CLOAK_PROXY_URL: "http://127.0.0.1:9443",
   CLOAKBROWSER_AUTO_UPDATE: "false", APPLICATION_TASK_FULL_LOOP_USER_ID: userId,
+  APPLICATION_TASK_FULL_LOOP_SOCKET_PATH: "/fixture/synthetic.sock",
   AGENT_TEST_TLS_CERT_PATH: "/fixture/cert", AGENT_TEST_TLS_KEY_PATH: "/fixture/key", AGENT_TEST_TLS_CA_PATH: caPath,
-  APPLICATION_TASK_FULL_LOOP_SOCKET_PATH: "/fixture/synthetic.sock", APPLICATION_TASK_FULL_LOOP_REVIEWED_FILL_SOCKET_PATH: "/fixture/bridge.sock",
+  APPLICATION_TASK_FULL_LOOP_REVIEWED_FILL_SOCKET_PATH: "/fixture/bridge.sock",
 }
 const hash = (value: string) => createHash("sha256").update(value).digest("hex")
 const approvalScope = { resourceHash: "a".repeat(64), materialHash: "b".repeat(64), answersHash: "c".repeat(64),
@@ -61,8 +67,9 @@ const constraintHash = await hashApprovalScope(protocolScope({ ...approvalScope,
 const digest = hash(JSON.stringify([applicationTaskId, fillTurnId, approvalId]))
 const workerTaskId = `apply-submit-${digest}`
 const identity = { applicationTaskId, userId, jobId, sessionId, fillTurnId, receiptId: approvalId, constraintHash }
-const target = { ...identity, workerTaskId, submitPayload: { ...identity, operation: "submit", applyUrl: REVIEWED_MULTIPART_URL as string,
+const target = { ...identity, workerTaskId, submitPayload: { ...identity, operation: "submit", applyUrl: REVIEWED_COMPLETED_FILL_URL as string,
   personaId: "server-side", resumePath: "" } } satisfies SubmitOutboxIntent
+const privateTarget = { ...target, dispatchTopic: COMPLETED_FILL_DISPATCH_TOPIC }
 const ready: Ready = Object.freeze({ applicationTaskId, userId, jobId, sessionId, fillTurnId, turnId: fillTurnId,
   approvalId, constraintHash, workerTaskId, executionId: "fixture-original-execution" })
 const stopped = { state: "stopped", written: true } as const
@@ -85,12 +92,23 @@ function deferred<T>() {
 function queryResult(sql: string) {
   const stepId = `approved-fill-resume:${hash(fillTurnId)}:7:2`, finalItemId = `turn:${fillTurnId}:item:final:${stepId}`
   const usage = { inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 }
+  const publishedAt = mocks.published ? new Date("2030-01-02T03:04:05.000Z") : null
   const final = { schemaVersion: "agent-harness.v2.final", completed: true, terminalReason: "goal_satisfied",
     evidenceRefs: ["approved-application-fill-completed"], response: "Task-reported results: synthetic.", stepCount: 2, toolCallCount: 1, usage }
   if (sql === "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY") return { command: "BEGIN" }
+  if (sql === "COMMIT") return { command: "COMMIT" }
   if (sql === "ROLLBACK") return { command: "ROLLBACK" }
-  if (sql.startsWith("SELECT set_config")) return { rows: [] }
+  if (sql.startsWith("SELECT set_config")) return { command: "SELECT 1", rows: [] }
   if (sql.includes("transaction_read_only")) return { rows: [{ bound: true }] }
+  if (sql.includes("completed_fill_execution_private_source_lock_v1")) return { rowCount: 1, rows: [{
+    aggregateId: sessionId, applicationTaskId, attemptCount: mocks.published ? 1 : 0, constraintHash, fillTurnId,
+    id: `application-submit-outbox-${digest}`, idempotencyKey: `application-submit:${digest}`, jobId,
+    publishedAt, receiptId: approvalId, sessionId, topic: COMPLETED_FILL_DISPATCH_TOPIC, userId, workerTaskId,
+  }] }
+  if (sql.includes("completed_fill_execution_dispatch_state_v1")) return { rowCount: 1, rows: [{
+    executionState: "queued", dispatchState: mocks.published ? "published" : "pending", sourcePublished: mocks.published,
+  }] }
+  if (sql.includes('SELECT "url" FROM "Job"')) return { rows: [{ url: REVIEWED_COMPLETED_FILL_URL }] }
   if (sql.includes('FROM "agent_sessions" AS session')) return { rows: [{ rootTaskId, stepId, finalItemId, leaseVersion: 7, ordinal: 2,
     rootCompleted: true, terminalCompleted: true, terminalPayload: { turnId: fillTurnId, taskId: rootTaskId, finalItemId, usage },
     result: { status: "completed", finalItemId, stepCount: 2, toolCallCount: 1, waitId: null },
@@ -100,8 +118,9 @@ function queryResult(sql: string) {
     schemaVersion: "agent-harness.v2.selected-job-reviewed-fill-source.v1", sourceTurnId } } }] }
   if (sql.includes('FROM "application_tasks" AS task')) return { rows: [{ actor: "user", body: "User approved this job for background submission.",
     data: { ...identity, approvalId, workerTaskId } }] }
-  if (sql.includes('FROM "agent_outbox"')) return { rows: [{ id: `application-submit-outbox-${digest}`, topic: "application.submit.dispatch",
-    aggregateId: sessionId, idempotencyKey: `application-submit:${digest}`, payload: structuredClone(target), published: mocks.published }] }
+  if (sql.includes('FROM "agent_outbox"')) return { rows: [{ id: `application-submit-outbox-${digest}`, topic: COMPLETED_FILL_DISPATCH_TOPIC,
+    aggregateId: sessionId, idempotencyKey: `application-submit:${digest}`, payload: structuredClone(target), publishedAt,
+    attemptCount: mocks.published ? 1 : 0, lastError: null }] }
   throw new Error("unrecognized test query")
 }
 
@@ -117,13 +136,17 @@ function fixture(order: "stop-first" | "grant-first", overrides: Record<string, 
   }
   mocks.createWorker.mockImplementation(function MockWorker() { return worker })
   const connection = { options: { host: "127.0.0.1", port: 6379, db: 15 } }, name = "apply-tasks"
-  const job = { id: workerTaskId, name: "apply", data: structuredClone(target.submitPayload), getState: vi.fn(async () => "paused") }
+  const job = { id: workerTaskId, name: "apply", data: structuredClone(target.submitPayload), getState: vi.fn(async () => "waiting") }
   const applyQueue = { name, opts: { connection, prefix: "bull" }, isPaused: vi.fn(async () => true), getJob: vi.fn(async () => job),
     getJobCounts: vi.fn(async () => ({ waiting: 0, paused: 1, active: 0, delayed: 0, prioritized: 0, "waiting-children": 0 })),
     client: Promise.resolve({ get: vi.fn(async () => null) }), toKey: (key: string) => `bull:apply-tasks:${key}`,
     pause: vi.fn(), resume: vi.fn(), add: vi.fn() }
   const applyWorker = { name, opts: { connection, prefix: "bull" }, isRunning: vi.fn(() => false), close: vi.fn(), run: vi.fn() }
-  const queue = { QUEUE_NAME: name, connection, applyQueue, applyWorker }
+  const completedFillQueue = { name: "apply-completed-fill-v1", opts: { connection, prefix: "bull" },
+    isPaused: vi.fn(async () => false), getJob: vi.fn(async () => job),
+    getJobCounts: vi.fn(async () => ({ waiting: 1, paused: 0, active: 0, delayed: 0, prioritized: 0, "waiting-children": 0 })),
+    client: Promise.resolve({ get: vi.fn(async () => null) }), toKey: (key: string) => `bull:apply-completed-fill-v1:${key}` }
+  const queue = { QUEUE_NAME: name, connection, applyQueue, applyWorker, completedFillQueue }
   const report = vi.fn(), handle = { attemptToken: token, continue: vi.fn(async () => ({ status: "started", attemptToken: token })),
     close: vi.fn(async (): Promise<"closed" | "uncertain"> => "closed") }
   const original = { prepareHeld: vi.fn(async () => handle),
@@ -159,10 +182,11 @@ function fixture(order: "stop-first" | "grant-first", overrides: Record<string, 
       await runSettlement()
     }, readDisposition: () => disposition }
   })
-  const controller = createGuardedCompletedFillFixtureController({ order, queue, coordinates: coords, socketPath, ca, report, ...overrides })
+  const pool = mocks.getPool() as { options: { connectionString: string }; connect: typeof mocks.connect }
+  const controller = createGuardedCompletedFillFixtureController({ order, queue, pool, coordinates: coords, socketPath, ca, report, ...overrides })
   controllers.push(controller)
   const onReady = () => mocks.admit.mock.calls[0]?.[0].onReady(ready) as Promise<void>
-  return { controller, worker, queue, job, report, handle, original, originalPreparation, runSettlement, onReady, loop, arm }
+  return { controller, worker, queue, job, pool, report, handle, original, originalPreparation, runSettlement, onReady, loop, arm }
 }
 
 beforeEach(() => {
@@ -173,7 +197,7 @@ beforeEach(() => {
   mocks.readFile.mockReset().mockResolvedValue(ca)
   mocks.query.mockReset().mockImplementation(async (sql: string) => queryResult(sql))
   mocks.connect.mockReset().mockResolvedValue({ query: mocks.query, release: mocks.release })
-  mocks.getPool.mockReset().mockReturnValue({ options: { connectionString: database }, connect: mocks.connect })
+  mocks.getPool.mockReset().mockReturnValue({ options: { connectionString: privateDatabase }, connect: mocks.connect })
   mocks.createProcessor.mockReturnValue(vi.fn())
   mocks.admit.mockReturnValue(Object.freeze({}))
 })
@@ -205,12 +229,12 @@ describe("guarded completed Fill fixture controller", () => {
     await controller.start()
     await expect(controller.start()).rejects.toThrow(startError)
     expect(test.worker.run).toHaveBeenCalledOnce()
-    expect(mocks.createWorker).toHaveBeenCalledExactlyOnceWith("apply-tasks", expect.any(Function), expect.objectContaining({ autorun: false, concurrency: 1 }))
+    expect(mocks.createWorker).toHaveBeenCalledExactlyOnceWith("apply-completed-fill-v1", expect.any(Function), expect.objectContaining({ autorun: false, concurrency: 1 }))
     expect(mocks.query.mock.calls.at(0)).toEqual(["BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"])
     expect(mocks.query.mock.calls.at(1)).toEqual(["SELECT set_config($1, $2, true)", ["app.user_id", userId]])
     expect(mocks.query.mock.calls.at(-1)).toEqual(["ROLLBACK"])
     expect(mocks.release.mock.invocationCallOrder[0]).toBeLessThan(test.worker.run.mock.invocationCallOrder[0]!)
-    expect(mocks.execute).toHaveBeenCalledExactlyOnceWith({ target, signal: expect.any(AbortSignal),
+    expect(mocks.execute).toHaveBeenCalledExactlyOnceWith({ target: privateTarget, signal: expect.any(AbortSignal),
       prepareTransport: expect.any(Function), afterArmed: expect.any(Function), observeMilestone,
       observeRouteBoundary: expect.any(Function) })
     expect(observeMilestone).not.toHaveBeenCalled()
@@ -276,7 +300,7 @@ describe("guarded completed Fill fixture controller", () => {
       if (fault === "ordinary Worker live") test.queue.applyWorker.isRunning.mockReturnValue(true)
       if (fault === "unsafe socket") mocks.lstat.mockResolvedValue({ isSocket: () => true, mode: 0o140666, uid: 1234 })
       if (fault === "wrong CA") mocks.readFile.mockResolvedValue(Buffer.from("different authority"))
-      if (fault === "non-fixture pool") mocks.getPool.mockReturnValue({ options: {}, connect: mocks.connect })
+      if (fault === "non-fixture pool") test.pool.options.connectionString = database
       if (fault === "unpublished") mocks.published = false
       if (fault === "wrong queued payload") test.job.data = { ...test.job.data, personaId: "other-payload" }
       if (fault === "rollback unconfirmed") mocks.query.mockImplementation(async (sql: string) => sql === "ROLLBACK" ? {} : queryResult(sql))
