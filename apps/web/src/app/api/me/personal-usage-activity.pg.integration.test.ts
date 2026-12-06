@@ -177,7 +177,7 @@ describePg('personal usage and activity handlers with disposable PostgreSQL', ()
     await fixture!.$executeRawUnsafe(`INSERT INTO ai_usage_events
       (id,user_id,feature_key,provider,model,input_tokens,output_tokens,status,runtime,created_at,
        usage_observation_schema_version,usage_observation)
-      VALUES ($1,$2,'coverLetter','provider','model-a',900,0,'success','web',$3,$4,$5::jsonb)`,
+      VALUES ($1,$2,'coverLetter','provider','model-a',900,777,'success','web',$3,$4,$5::jsonb)`,
       usageIds[8], userA, observedAt, observationVersion, partialObservation)
     await fixture!.$executeRawUnsafe(`INSERT INTO ai_usage_events
       (id,user_id,feature_key,provider,model,input_tokens,output_tokens,status,runtime,created_at,
