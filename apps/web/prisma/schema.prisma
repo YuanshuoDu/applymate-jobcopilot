@@ -2429,6 +2429,54 @@ model AgentNativeSemanticRejection {
   @@map("agent_native_semantic_rejections")
 }
 
+// Storage-only child-attempt crash-recovery prototype. These models are
+// intentionally absent from generated clients until a separately reviewed
+// Worker identity and same-transaction writer/reader exist.
+model AgentChildAttemptRecoveryJournal {
+  id                    String   @id @db.VarChar(256)
+  schemaVersion         String   @db.VarChar(96)
+  userId                String   @db.VarChar(200)
+  sessionId             String   @db.VarChar(200)
+  turnId                String   @db.VarChar(200)
+  rootTaskId            String   @db.VarChar(200)
+  taskId                String   @db.VarChar(200)
+  taskAttempt           Int
+  leaseOwnerId          String   @db.VarChar(200)
+  turnLeaseVersion      Int
+  stepId                String   @db.VarChar(200)
+  stepAttempt           Int
+  modelStartedEventId   String   @unique(map: "agent_child_attempt_recovery_journals_start_event_key") @db.VarChar(200)
+  createdAt             DateTime @default(now()) @db.Timestamptz(3)
+  records               AgentChildAttemptRecoveryJournalRecord[]
+
+  @@unique([userId, sessionId, turnId, rootTaskId, taskId, taskAttempt, leaseOwnerId, turnLeaseVersion, stepId, stepAttempt, modelStartedEventId], map: "agent_child_attempt_recovery_journals_identity_key")
+  @@index([userId, sessionId, turnId, taskId, taskAttempt], map: "agent_child_attempt_recovery_journals_scope_idx")
+  @@map("agent_child_attempt_recovery_journals")
+  @@ignore
+}
+
+model AgentChildAttemptRecoveryJournalRecord {
+  journalId          String   @db.VarChar(256)
+  sequence           BigInt
+  schemaVersion      String   @db.VarChar(96)
+  kind               String   @db.VarChar(64)
+  routeAttemptId     String?  @db.VarChar(16)
+  provider           String?  @db.VarChar(128)
+  model              String?  @db.VarChar(128)
+  webOperationId     String?  @db.VarChar(256)
+  outcome            String?  @db.VarChar(16)
+  settlementAck      String?  @db.VarChar(16)
+  settlement         String?  @db.VarChar(16)
+  terminalStatus     String?  @db.VarChar(16)
+  resultDigest       String?  @db.Char(64)
+  createdAt          DateTime @default(now()) @db.Timestamptz(3)
+  journal            AgentChildAttemptRecoveryJournal @relation(fields: [journalId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@id([journalId, sequence], map: "agent_child_attempt_recovery_journal_records_pkey")
+  @@map("agent_child_attempt_recovery_journal_records")
+  @@ignore
+}
+
 model AgentMailboxMessage {
   id             String    @id @default(cuid())
   sessionId      String
