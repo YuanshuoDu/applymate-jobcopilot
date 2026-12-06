@@ -17611,7 +17611,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
           [owner.turnId, owner.sessionId, owner.userId],
         ),
         pool!.query<{ status: string; leaseOwnerId: string | null; liveLease: boolean }>(
-          `SELECT "status", "leaseOwnerId", "leaseExpiresAt" > clock_timestamp() AS "liveLease"
+          `SELECT "status", "leaseOwnerId", COALESCE("leaseExpiresAt" > clock_timestamp(), false) AS "liveLease"
            FROM "agent_turns" WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3`,
           [owner.turnId, owner.sessionId, owner.userId],
         ),
@@ -17625,6 +17625,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       if (!payload || payload.turnId !== owner.turnId || payload.sessionId !== owner.sessionId || !payload.ownerId.trim()) {
         throw new Error("Base owner dispatch is not bound to its registered fixture")
       }
+      const processOwnerId = `p3-process-restart-discovery-worker-${processId}`
+      if (payload.ownerId !== processOwnerId) throw new Error("Base owner dispatch is not bound to the exact Worker PID")
       const current = fixtureDispatchGenerations(row.attemptCount, row.publishedAt).find(entry => entry.currentGeneration)
       if (!current) throw new Error("Base owner dispatch has no current fixture generation")
       const jobId = turnDispatch.turnJobId(owner.turnId, current.generation)
@@ -17639,10 +17641,9 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       }
       if (await job.getState() !== "active") return
       const lease = turn.rows[0]!
-      const processOwnerId = `p3-process-restart-discovery-worker-${processId}`
       const lockPresent = await redis.exists(turnCleanupQueue.toKey(jobId) + ":lock")
-      if (lease.status !== "in_progress" || lease.leaseOwnerId !== processOwnerId || lease.liveLease !== true || lockPresent !== 1) {
-        throw new Error("Active base owner job lacks the exact Worker PID lease and Redis claim")
+      if (lease.status !== "waiting_for_dependency" || lease.leaseOwnerId !== null || lease.liveLease !== false || lockPresent !== 1) {
+        throw new Error("Active suspended base owner job lacks the exact released-wait state and Redis claim")
       }
       child.fixtureScopes = [...child.fixtureScopes ?? [], { sessionId: owner.sessionId, turnId: owner.turnId }]
       noteFixtureSigkillTurnJob(child, turnQueueName, jobId)
