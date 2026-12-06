@@ -96,8 +96,9 @@ const MAX_FLOAT_AGGREGATION_TOLERANCE = 0.000001 // USD absolute cap for cross-g
 function observationsMatch(rows: readonly { costObservation: CostObservation }[], expected: CostObservation, calls: number, groupCount: number): boolean {
   const unknownCount = rows.reduce((sum, row) => sum + row.costObservation.unknownCount, 0)
   const knownTotal = rows.reduce((sum, row) => sum + row.costObservation.knownTotal, 0)
-  if (!Number.isSafeInteger(unknownCount) || unknownCount !== expected.unknownCount || !Number.isFinite(knownTotal)) return false
-  if (rows.length === 1 && knownTotal === expected.knownTotal) return true
+  if (!safeCount(calls) || !safeCount(groupCount) || !safeCount(expected.unknownCount) || !finiteNonNegative(expected.knownTotal)) return false
+  if (!Number.isSafeInteger(unknownCount) || unknownCount !== expected.unknownCount || !finiteNonNegative(knownTotal)) return false
+  if (knownTotal === expected.knownTotal) return true
   // Calls bound raw cost additions; groupCount bounds reduction operations in each path.
   const operations = calls + groupCount + 2
   if (!Number.isSafeInteger(operations)) return false

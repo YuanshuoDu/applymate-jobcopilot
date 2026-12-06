@@ -62,7 +62,7 @@ describe('parseUsageAccountingResponse', () => {
     expect(parseUsageAccountingResponse({ ...rounded, providers: rounded.providers.map(row => ({ ...row, costObservation: { ...row.costObservation, knownTotal: row.provider === 'provider-a' ? 0.11 : 0.2 }, cost: row.provider === 'provider-a' ? 0.11 : 0.2 })) })).toBeNull()
   })
 
-  it('uses the raw call count for a bounded 100k-term roundoff allowance and fails closed above the absolute cap', () => {
+  it('uses the raw call count for a bounded 100k-term allowance, accepts exact huge sums, and fails closed above the cap', () => {
     let total = 0
     let providerA = 0
     let providerB = 0
@@ -87,13 +87,19 @@ describe('parseUsageAccountingResponse', () => {
     expect(groupedDelta).toBeLessThan(2e-11)
     expect(parseUsageAccountingResponse(manyTerms)).not.toBeNull()
 
-    const aboveAbsoluteCap = {
+    const exactHuge = {
       ...manyTerms,
       summary: { ...manyTerms.summary, costUsd: 1e12, costObservation: { knownTotal: 1e12, unknownCount: 0 } },
       trend: manyTerms.trend.map(row => ({ ...row, cost: 1e12, costObservation: { knownTotal: 1e12, unknownCount: 0 } })),
       providers: [makeGroup('provider-a', 5e11), makeGroup('provider-b', 5e11)],
     }
-    expect(parseUsageAccountingResponse(aboveAbsoluteCap)).toBeNull()
+    expect(parseUsageAccountingResponse(exactHuge)).not.toBeNull()
+
+    const mismatchAboveAbsoluteCap = {
+      ...exactHuge,
+      providers: [makeGroup('provider-a', 5e11), makeGroup('provider-b', 5e11 + 0.01)],
+    }
+    expect(parseUsageAccountingResponse(mismatchAboveAbsoluteCap)).toBeNull()
   })
 
   it('rejects missing evidence and inconsistent cost, counts, dates, and finite-number constraints', () => {
