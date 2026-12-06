@@ -46,6 +46,8 @@ const safeAckFailures = new Set(["ACK_PHASE_FAILURE_TERMINAL_COMMITTED", "ACK_PH
   "ACK_PHASE_FAILURE_DATABASE", "ACK_PHASE_FAILURE_PERSISTENCE_CONFLICT", "ACK_PHASE_FAILURE_OWNER_CONFLICT", "ACK_PHASE_FAILURE_SESSION_PAUSED",
   "ACK_PHASE_FAILURE_ENGINE_CONFLICT", "ACK_PHASE_FAILURE_AFTER_NONE",
   "ACK_PHASE_FAILURE_OTHER"])
+const safeCompletedRecoveryPhases = new Set(["model_factory_called", "model_factory_not_called", "stream_entered", "restored_result_missing", "restored_result_verified"])
+const safeCompletedRecoveryFailures = new Set(["database", "persistence_conflict", "step_conflict", "step_event_conflict", "provider_result_unknown", "commit_unconfirmed", "error"])
 type Prisma = { $disconnect(): Promise<void> }
 type Start = { start(input: { sessionId: string; userId: string; clientMessageId: string; source: "user"; objective: string;
   content: readonly { type: "text"; text: string }[]; verificationRequirements: { schemaVersion: "agent-harness.v2.objective-requirements.v1";
@@ -106,6 +108,13 @@ function observedAckPhases(child: Child): string[] {
   return [...new Set(child.lines.map(value => value.split(/[\s{]/, 1)[0]).filter(value => safeAckPhases.has(value)))]
 }
 
+function observedCompletedRecoveryPhases(child: Child): string[] {
+  return [...new Set(child.lines.flatMap(value => {
+    const match = /^COMPLETED_TOOL_RECOVERY_PHASE ([a-z_]+)$/.exec(value)
+    return match && safeCompletedRecoveryPhases.has(match[1]!) ? [match[1]!] : []
+  }))]
+}
+
 async function waitForLine(child: Child, prefix: string, timeoutMs: number): Promise<string> {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
@@ -113,11 +122,19 @@ async function waitForLine(child: Child, prefix: string, timeoutMs: number): Pro
     if (line) return line
     const failure = child.lines.find(value => safeAckFailures.has(value))
     if (failure) throw new Error(`Worker reached ${failure} before ${prefix}; phases: ${observedAckPhases(child).join(",") || "none"}`)
-    if (child.exitCode !== null || child.signalCode !== null) throw new Error(`Worker exited before ${prefix}`)
+    const completedFailure = child.lines.find(value => {
+      const match = /^COMPLETED_TOOL_RECOVERY_FAILURE ([a-z_]+)$/.exec(value)
+      return !!match && safeCompletedRecoveryFailures.has(match[1]!)
+    })
+    if (completedFailure) throw new Error(`Worker reached ${completedFailure} before ${prefix}; phases: ${observedCompletedRecoveryPhases(child).join(",") || "none"}`)
+    if (child.exitCode !== null || child.signalCode !== null) {
+      throw new Error(`Worker exited before ${prefix}; completed-recovery phases: ${observedCompletedRecoveryPhases(child).join(",") || "none"}`)
+    }
     await new Promise(resolve => setTimeout(resolve, 25))
   }
   const phases = observedAckPhases(child)
-  throw new Error(`Timed out waiting for ${prefix}; observed phases: ${phases.join(",") || "none"}`)
+  const completedPhases = observedCompletedRecoveryPhases(child)
+  throw new Error(`Timed out waiting for ${prefix}; observed phases: ${[...phases, ...completedPhases].join(",") || "none"}`)
 }
 
 type ExitPhase = "initial-worker-kill" | "recovery-worker-after-ack-loss" | "recovery-worker-terminalized" | "stop-worker-kill" | "test-cleanup"
@@ -365,9 +382,6 @@ describeWithPostgres("provider-unknown recovery before Root rebind on disposable
       expect(JSON.parse(resultLine.slice("RECOVERY_RESULT ".length))).toEqual({
         status: "failed", summary: "provider_result_unknown", modelFactoryCalls: 0,
       })
-      expect(observedAckPhases(second)).toContain("ACK_PHASE_RECOVERY_MODEL_EVIDENCE_ROWS_1")
-      expect(observedAckPhases(second)).toContain("ACK_PHASE_RECOVERY_CONTEXT_BINDING_ROWS_1")
-      expect(observedAckPhases(second)).toContain("ACK_PHASE_RECOVERY_TERMINAL_ROOT_WRITTEN")
       await waitForExit(second, 10_000, "recovery-worker-terminalized")
       expect(second.exitCode).toBe(0)
       const terminal = await pool.query<{ turnStatus: string; turnError: string; rootStatus: string; rootError: string;

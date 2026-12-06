@@ -3,6 +3,7 @@ import { createCanonicalTurnRuntime } from "../canonical-turn-runtime.ts"
 import { closeSharedRedisConnections } from "../../redis.js"
 import { runTurnJob } from "./turn-queue.ts"
 import { createPgTurnEngineStore } from "./turn-engine-store.ts"
+import { reportCompletedToolFailure, reportRestoredToolObservation } from "./turn-provider-result-unknown-process.fixture-support.mjs"
 
 const [, , mode, raw] = process.argv
 const input = JSON.parse(raw)
@@ -11,10 +12,7 @@ const ackPhases = new Set()
 let recoveryClient = null
 let runtime
 function ackPhase(name) {
-  if ((mode === "recover-unknown" || mode === "recover-unknown-ack-lost") && !ackPhases.has(name)) {
-    ackPhases.add(name)
-    process.stdout.write(`${name}\n`)
-  }
+  if ((mode === "recover-unknown" || mode === "recover-unknown-ack-lost") && !ackPhases.has(name)) { ackPhases.add(name); process.stdout.write(`${name}\n`) }
 }
 function queryPhase(sql) {
   if (sql === "BEGIN") return "begin"
@@ -162,8 +160,7 @@ function completedToolBatchModelRuntime() {
       yield { type: "completed", finishReason: "tool_calls" }
       return
     }
-    if (!JSON.stringify(request.messages).includes("completed-discovery-list")) throw new Error("fixture_restored_tool_observation_missing")
-    process.stdout.write("RESTORED_TOOL_RESULT_IN_MODEL_CONTEXT\n")
+    if (!reportRestoredToolObservation(mode, request.messages)) throw new Error("fixture_restored_tool_observation_missing")
     await new Promise(() => undefined)
   } }, registry: {}, candidates: [] }
 }
@@ -229,6 +226,8 @@ try {
     && code !== "provider_result_unknown_recovery_commit_unconfirmed") ackPhase(safeFailurePhase(error))
   if (mode === "recover-unknown-ack-lost" && code === "provider_result_unknown_recovery_commit_unconfirmed") {
     process.stdout.write(`ACK_LOST_RESULT ${JSON.stringify({ errorCode: code, modelFactoryCalls })}\n`)
+  } else if (reportCompletedToolFailure(mode, error, modelFactoryCalls)) {
+    process.exitCode = 1
   } else {
     process.stdout.write(`FIXTURE_ERROR ${code}\n`)
     process.exitCode = 1
