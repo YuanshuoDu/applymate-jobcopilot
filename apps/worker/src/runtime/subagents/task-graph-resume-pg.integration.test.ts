@@ -16361,14 +16361,82 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     let workerThree: ProcessFixtureChild | undefined
     const acceptedSteers: { inputId: string; sequence: string }[] = []
     try {
-      await parkUntouchedSeededTurn(pool!, owner)
-      const parkedSharedSeed = await pool!.query<{ status: string; rootTaskId: string | null }>(
-        `SELECT turn."status", turn."rootTaskId" FROM "agent_turns" AS turn
-         JOIN "agent_sessions" AS session ON session."id"=turn."sessionId" AND session."userId"=turn."userId"
-         WHERE turn."id"=$1 AND turn."sessionId"=$2 AND turn."userId"=$3 LIMIT 2`,
-        [owner.turnId, owner.sessionId, owner.userId],
-      )
-      expect(parkedSharedSeed.rows).toEqual([{ status: "waiting_for_user", rootTaskId: null }])
+      type SharedSeedState = {
+        status: string; rootTaskId: string | null; completedAt: Date | null; finalResponse: string | null
+        leaseOwnerId: string | null; leaseExpiresAt: Date | null; leaseStartedAt: Date | null
+        stepCount: number; activeStepCount: number; turnDispatchCount: number; pendingTurnDispatchCount: number
+        activeTaskCount: number; pendingSubagentDispatchCount: number
+        rootId: string | null; rootSessionId: string | null; rootTurnId: string | null; rootRootTaskId: string | null
+        rootParentTaskId: string | null; rootRole: string | null; rootTaskType: string | null; rootStatus: string | null
+        rootCompletedAt: Date | null; rootLeaseOwner: string | null; rootLeaseExpiresAt: Date | null
+        rootInterruptRequestedAt: Date | null
+      }
+      const readSharedSeedState = async (): Promise<SharedSeedState> => {
+        const result = await pool!.query<SharedSeedState>(`SELECT turn."status", turn."rootTaskId", turn."completedAt",
+            turn."finalResponse", turn."leaseOwnerId", turn."leaseExpiresAt", turn."leaseStartedAt",
+            (SELECT COUNT(*)::int FROM "agent_steps" AS step
+              WHERE step."sessionId"=turn."sessionId" AND step."turnId"=turn."id") AS "stepCount",
+            (SELECT COUNT(*)::int FROM "agent_steps" AS step
+              WHERE step."sessionId"=turn."sessionId" AND step."turnId"=turn."id"
+                AND step."status" NOT IN ('completed', 'failed', 'interrupted')) AS "activeStepCount",
+            (SELECT COUNT(*)::int FROM "agent_outbox" AS dispatch
+              WHERE dispatch."aggregateId"=turn."sessionId" AND dispatch."topic"='agent.turn.dispatch'
+                AND dispatch."idempotencyKey"='turn-dispatch:' || turn."id") AS "turnDispatchCount",
+            (SELECT COUNT(*)::int FROM "agent_outbox" AS dispatch
+              WHERE dispatch."aggregateId"=turn."sessionId" AND dispatch."topic"='agent.turn.dispatch'
+                AND dispatch."idempotencyKey"='turn-dispatch:' || turn."id" AND dispatch."publishedAt" IS NULL)
+              AS "pendingTurnDispatchCount",
+            (SELECT COUNT(*)::int FROM "sub_agent_tasks" AS task
+              WHERE task."sessionId"=turn."sessionId" AND task."turnId"=turn."id"
+                AND task."status" NOT IN ('completed', 'failed', 'interrupted', 'cancelled', 'closed')) AS "activeTaskCount",
+            (SELECT COUNT(*)::int FROM "agent_outbox" AS dispatch
+              WHERE dispatch."aggregateId"=turn."sessionId" AND dispatch."topic"='agent.subagent.dispatch'
+                AND dispatch."publishedAt" IS NULL) AS "pendingSubagentDispatchCount",
+            root."id" AS "rootId", root."sessionId" AS "rootSessionId", root."turnId" AS "rootTurnId",
+            root."rootTaskId" AS "rootRootTaskId", root."parentTaskId" AS "rootParentTaskId",
+            root."role" AS "rootRole", root."taskType" AS "rootTaskType", root."status" AS "rootStatus",
+            root."completedAt" AS "rootCompletedAt", root."leaseOwner" AS "rootLeaseOwner",
+            root."leaseExpiresAt" AS "rootLeaseExpiresAt", root."interruptRequestedAt" AS "rootInterruptRequestedAt"
+          FROM "agent_turns" AS turn
+          JOIN "agent_sessions" AS session ON session."id"=turn."sessionId" AND session."userId"=turn."userId"
+          LEFT JOIN "sub_agent_tasks" AS root ON root."id"=turn."rootTaskId" AND root."sessionId"=turn."sessionId"
+            AND root."turnId"=turn."id" AND root."rootTaskId"=turn."rootTaskId"
+          WHERE turn."id"=$1 AND turn."sessionId"=$2 AND turn."userId"=$3 LIMIT 2`,
+        [owner.turnId, owner.sessionId, owner.userId])
+        expect(result.rows).toHaveLength(1)
+        return result.rows[0]!
+      }
+      const untouchedSeed = {
+        rootTaskId: null, completedAt: null, finalResponse: null,
+        leaseOwnerId: null, leaseExpiresAt: null, leaseStartedAt: null,
+        stepCount: 0, activeStepCount: 0, turnDispatchCount: 0, pendingTurnDispatchCount: 0,
+        activeTaskCount: 0, pendingSubagentDispatchCount: 0,
+      }
+      const initialSharedSeed = await readSharedSeedState()
+      if (initialSharedSeed.status === "queued") {
+        expect(initialSharedSeed).toMatchObject({ status: "queued", ...untouchedSeed })
+        await parkUntouchedSeededTurn(pool!, owner)
+        expect(await readSharedSeedState()).toMatchObject({ status: "waiting_for_user", ...untouchedSeed })
+      } else if (initialSharedSeed.status === "waiting_for_user") {
+        expect(initialSharedSeed).toMatchObject({ status: "waiting_for_user", ...untouchedSeed })
+      } else if (initialSharedSeed.status === "completed") {
+        // Recovery scans queued Turns and stale in-progress Turns. Completed history may retain completed Steps and published dispatches;
+        // no active work or pending dispatch may remain.
+        expect(initialSharedSeed).toMatchObject({
+          status: "completed", completedAt: expect.any(Date), finalResponse: expect.any(String),
+          leaseOwnerId: null, leaseExpiresAt: null, leaseStartedAt: null,
+          activeStepCount: 0, pendingTurnDispatchCount: 0, activeTaskCount: 0, pendingSubagentDispatchCount: 0,
+          rootId: initialSharedSeed.rootTaskId, rootSessionId: owner.sessionId, rootTurnId: owner.turnId,
+          rootRootTaskId: initialSharedSeed.rootTaskId, rootParentTaskId: null, rootRole: "orchestrator",
+          rootTaskType: "root", rootStatus: "completed", rootCompletedAt: expect.any(Date),
+          rootLeaseOwner: null, rootLeaseExpiresAt: null, rootInterruptRequestedAt: null,
+        })
+        expect(initialSharedSeed.rootTaskId).toEqual(expect.any(String))
+        if (typeof initialSharedSeed.finalResponse !== "string") throw new Error("Completed shared seed has no final response")
+        expect(initialSharedSeed.finalResponse.trim().length).toBeGreaterThan(0)
+      } else {
+        throw new Error("Shared TaskGraph seed Turn is neither untouched, safely parked, nor terminal")
+      }
       workerOne = startTaskGraphRestartWorker("park-discovery", { ...value, jobId, objectiveStart: true }, workerEnv)
       await waitForProcessLine(workerOne, "P3_DISCOVERY_PARENT_SUSPENDED ", 45_000)
       const waiting = await pool!.query<{ rootTaskId: string | null; leaseVersion: number; status: string }>(
