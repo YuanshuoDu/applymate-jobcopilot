@@ -22053,13 +22053,13 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
             AND rootStep."turnId"=turn."id" AND rootStep."taskId"=root."id") AS "rootStepCount"
         FROM "agent_turns" AS turn
         JOIN "agent_sessions" AS session ON session."id"=turn."sessionId" AND session."userId"=$3
-        JOIN "sub_agent_tasks" AS root ON root."id"=$5 AND root."id"=turn."rootTaskId" AND root."sessionId"=turn."sessionId"
+        JOIN "sub_agent_tasks" AS root ON root."id"=$6 AND root."id"=turn."rootTaskId" AND root."sessionId"=turn."sessionId"
           AND root."turnId"=turn."id" AND root."rootTaskId"=root."id" AND root."parentTaskId" IS NULL
         JOIN LATERAL (SELECT "id", "attempt", "status", "errorCode" FROM "agent_steps" WHERE "sessionId"=turn."sessionId"
           AND "turnId"=turn."id" AND "taskId"=root."id" ORDER BY "ordinal" DESC, "attempt" DESC LIMIT 1) AS step ON true
         WHERE turn."id"=$1 AND turn."sessionId"=$2 AND turn."userId"=$3 AND turn."rootTaskId"=root."id"
           AND turn."status"='in_progress' AND turn."leaseOwnerId"=$4 AND turn."leaseVersion"=$5
-        LIMIT 2`, [value.turnId, value.sessionId, value.userId, turnAtCut.leaseOwnerId, turnAtCut.leaseVersion])
+        LIMIT 2`, [value.turnId, value.sessionId, value.userId, turnAtCut.leaseOwnerId, turnAtCut.leaseVersion, rootTaskId])
       const startedStep = crashBoundary.rows[0]
       if (crashBoundary.rows.length !== 1 || !startedStep || startedStep.stepStatus !== "streaming"
         || startedStep.stepAttempt !== 1 || startedStep.stepError !== null || startedStep.agendaEvents !== 1
