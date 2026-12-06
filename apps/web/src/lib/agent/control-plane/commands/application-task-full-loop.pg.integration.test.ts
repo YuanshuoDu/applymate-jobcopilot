@@ -3748,6 +3748,103 @@ function activeRecoveryMarkerCount(lines: readonly string[], marker: string): "z
   return count === 0 ? "zero" : count === 1 ? "one" : "multiple"
 }
 
+type ActiveReclaimProofStage = "turn_fence" | "candidate" | "generation" | "root" | "filler" | "dependency_wait"
+  | "stop" | "pause" | "prior_reclaim" | "prior_dispatch" | "write_reached" | "unavailable"
+
+function activeReclaimProofStageForQuery(sql: string, previous: ActiveReclaimProofStage): ActiveReclaimProofStage {
+  if (sql.includes("current_setting('app.user_id'") || sql.includes('FROM "agent_wait_conditions"')) return "dependency_wait"
+  if (sql.startsWith('SELECT app."id" AS "applicationTaskId"')) return "candidate"
+  if (sql.startsWith('SELECT "id","actor","body","data" FROM "application_task_events"'))
+    return previous === "dependency_wait" ? previous : "generation"
+  if (sql.includes('FROM "sub_agent_tasks"') && sql.includes("application_filler"))
+    return previous === "dependency_wait" ? previous : "filler"
+  if (sql.includes('FROM "sub_agent_tasks"')) return previous === "dependency_wait" ? previous : "root"
+  if (sql.includes("turn.interrupted")) return "stop"
+  if (sql.includes("session.pause_requested")) return "pause"
+  if (sql.startsWith('SELECT 1 FROM "agent_outbox"')) return "prior_reclaim"
+  if (sql.includes('"publishedAt","lastError"') && sql.includes('FROM "agent_outbox"')) return "prior_dispatch"
+  return previous
+}
+
+function activeReclaimBlockedWriteStage(sql: string): "write_reached" | "unavailable" {
+  return /^INSERT\s+INTO\s+"agent_outbox"/i.test(sql.trimStart()) ? "write_reached" : "unavailable"
+}
+
+type ActiveReclaimProbeClient = Readonly<{
+  query: (sql: string, values?: readonly unknown[]) => Promise<{ rows: Record<string, unknown>[]; rowCount: number | null }>
+}>
+
+async function readActiveReclaimProofStage(scope: {
+  userId: string; sessionId: string; turnId: string; rootTaskId: string; priorLeaseVersion: number
+}): Promise<ActiveReclaimProofStage> {
+  if (!databaseUrl) return "unavailable"
+  const Pool = (workerRequire("pg") as { Pool: new (options: { connectionString: string; max: number; connectionTimeoutMillis: number }) => {
+    connect(): Promise<ActiveReclaimProbeClient & { release(error?: Error): void }>; end(): Promise<void>
+  } }).Pool
+  const pool = new Pool({ connectionString: databaseUrl, max: 1, connectionTimeoutMillis: 500 })
+  let client: (ActiveReclaimProbeClient & { release(error?: Error): void }) | undefined
+  let stage: ActiveReclaimProofStage = "turn_fence"
+  const blockedWrite = "active_reclaim_diagnostic_write_blocked"
+  try {
+    client = await pool.connect()
+    await client.query("BEGIN")
+    await client.query("SET LOCAL statement_timeout='500ms'")
+    await client.query("SELECT set_config('app.user_id',$1,true)", [scope.userId])
+    const locked = await client.query(`SELECT turn."id",turn."userId",turn."sessionId",turn."rootTaskId",turn."source",turn."executionMode",
+        turn."status",turn."leaseOwnerId",turn."leaseVersion",turn."leaseStartedAt",turn."leaseExpiresAt",turn."revision",
+        session."userId" AS "sessionUserId",session."status" AS "sessionStatus"
+      FROM "agent_turns" turn JOIN "agent_sessions" session ON session."id"=turn."sessionId"
+      WHERE turn."id"=$1 AND turn."userId"=$2 AND turn."sessionId"=$3 AND turn."rootTaskId"=$4
+        AND session."userId"=$2 FOR UPDATE OF session,turn NOWAIT`, [scope.turnId, scope.userId, scope.sessionId, scope.rootTaskId])
+    const turn = locked.rows.length === 1 ? locked.rows[0] : null
+    const version = turn?.leaseVersion, revision = turn?.revision
+    const started = turn?.leaseStartedAt, expires = turn?.leaseExpiresAt
+    if (!turn || turn.id !== scope.turnId || turn.userId !== scope.userId || turn.sessionId !== scope.sessionId
+      || turn.sessionUserId !== scope.userId || turn.sessionStatus !== "running" || turn.rootTaskId !== scope.rootTaskId
+      || turn.source !== "user" || turn.executionMode !== "canonical_task_graph" || turn.status !== "in_progress"
+      || typeof turn.leaseOwnerId !== "string" || !turn.leaseOwnerId || !Number.isSafeInteger(version)
+      || version !== scope.priorLeaseVersion || !Number.isSafeInteger(revision) || !(started instanceof Date)
+      || !(expires instanceof Date) || expires > new Date()) return "turn_fence"
+    const module = await vi.importActual<{ recordActiveReviewedFillReclaimReceipt: (
+      client: ActiveReclaimProbeClient, row: Record<string, unknown>, now: Date) => Promise<boolean>
+    }>(resolve(workerCwd, "src/runtime/turns/active-reviewed-fill-reclaim-receipt.ts"))
+    const probe: ActiveReclaimProbeClient = { query: async (sql, values) => {
+      if (!/^SELECT\b/i.test(sql.trimStart())) {
+        stage = activeReclaimBlockedWriteStage(sql)
+        throw new Error(blockedWrite)
+      }
+      stage = activeReclaimProofStageForQuery(sql, stage)
+      return client!.query(sql, values ? [...values] : undefined)
+    } }
+    stage = "generation"
+    const row = { id: turn.id, userId: turn.userId, sessionId: turn.sessionId, sessionUserId: turn.sessionUserId,
+      sessionStatus: turn.sessionStatus, rootTaskId: turn.rootTaskId, source: turn.source, executionMode: turn.executionMode,
+      leaseOwnerId: turn.leaseOwnerId, leaseVersion: version, leaseStartedAt: started,
+      leaseExpiresAt: expires, revision, queuedLeaseVersion: Number(version) + 1, queuedRevision: Number(revision) + 1 }
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const replay = module.recordActiveReviewedFillReclaimReceipt(probe, row, new Date()).catch(error => {
+      stage = error instanceof Error && error.message === blockedWrite ? "write_reached" : "unavailable"
+    })
+    const completed = await Promise.race([replay.then(() => true), new Promise<boolean>(resolve => {
+      timer = setTimeout(() => resolve(false), 900)
+      timer.unref?.()
+    })])
+    if (timer) clearTimeout(timer)
+    if (!completed) {
+      stage = "unavailable"
+      client.release(new Error("active_reclaim_diagnostic_window_elapsed"))
+      client = undefined
+      return stage
+    }
+    return stage
+  } catch { return "unavailable" }
+  finally {
+    await client?.query("ROLLBACK").catch(() => undefined)
+    client?.release()
+    await pool.end().catch(() => undefined)
+  }
+}
+
 function activeRecoveryScanErrors(lines: readonly string[]) {
   const count = (prefix: string): "zero" | "one" | "multiple" => {
     const matches = lines.filter(line => line.startsWith(prefix)).length
@@ -3782,6 +3879,7 @@ function projectActiveRecoveryTimeout(input: {
   dispatchRows: readonly unknown[]; pendingRows: readonly unknown[]; signatureRows: readonly unknown[]
   stepRows: readonly unknown[]; terminalRows: readonly unknown[]; dlqRows: readonly unknown[]
   queueJob: unknown; queueJobState: unknown; queuePaused: unknown
+  reclaimProofStage: ActiveReclaimProofStage
   recoveryWorkerLines: readonly string[]; recoveryWorkerErrors: readonly string[]; recoveryWorkerExited: boolean
 }) {
   const { scope } = input
@@ -3877,7 +3975,8 @@ function projectActiveRecoveryTimeout(input: {
       failureReason: exactRoot ? diagnosticMachineErrorCode(root?.failureReason) ?? "none" : "none",
       leaseOwnerPresent: exactRoot && typeof root?.leaseOwner === "string" && root.leaseOwner.length > 0,
       leaseLive: exactRoot && root?.leaseExpiresAt instanceof Date && root.leaseExpiresAt > new Date() },
-    receipts: { reclaim: reclaimState, link: linkState, dispatch: dispatchState, dispatchPublished: Boolean(dispatchPublished),
+    receipts: { reclaim: reclaimState, reclaimProofStage: input.reclaimProofStage, link: linkState,
+      dispatch: dispatchState, dispatchPublished: Boolean(dispatchPublished),
       pendingAccounting: input.pendingRows.length === 0 ? "missing" : input.pendingRows.length === 1 ? "one" : "ambiguous",
       signature: input.signatureRows.length === 0 ? "missing" : input.signatureRows.length === 1 ? "one" : "ambiguous" },
     queue: { paused: typeof input.queuePaused === "boolean" ? input.queuePaused : "unavailable",
@@ -3929,6 +4028,7 @@ describe("active reviewed Fill recovery timeout diagnostic", () => {
   const queueJob = { id: jobId, name: "turn", data: { turnId: scope.turnId, sessionId: scope.sessionId, ownerId: recoveryOwner },
     attemptsMade: 2, attemptsStarted: 2, opts: { attempts: 5 },
     returnvalue: { status: "skipped", reasonCode: "active_reviewed_fill_unavailable", summary: "private backend prose" } }
+  const reclaimProofStage: ActiveReclaimProofStage = "unavailable"
   const base = { scope, expectedReclaimKey,
     scanTurnRows: [{ id: scope.turnId, userId: scope.userId, sessionId: scope.sessionId, rootTaskId: scope.rootTaskId,
       source: "user", executionMode: "canonical_task_graph", status: "in_progress", leaseExpiresAt: new Date("2026-01-01T00:00:00.000Z") }],
@@ -3940,7 +4040,8 @@ describe("active reviewed Fill recovery timeout diagnostic", () => {
     reclaimRows, linkRows, dispatchRows, pendingRows: [], signatureRows: [],
     stepRows: [{ id: scope.stepId, sessionId: scope.sessionId, turnId: scope.turnId, taskId: scope.rootTaskId,
       status: "streaming", errorCode: null }], terminalRows: [], dlqRows: [], queueJob, queueJobState: "completed", queuePaused: false,
-    recoveryWorkerLines: ["REVIEWED_ACTIVE_RECOVERY_READY", "REVIEWED_ACTIVE_RECOVERY_WORKER_ERROR"], recoveryWorkerErrors: [], recoveryWorkerExited: false }
+    reclaimProofStage, recoveryWorkerLines: ["REVIEWED_ACTIVE_RECOVERY_READY", "REVIEWED_ACTIVE_RECOVERY_WORKER_ERROR"],
+    recoveryWorkerErrors: [], recoveryWorkerExited: false }
 
   it("reports a closed active-consumer outcome without identifiers or error prose", () => {
     const projection = projectActiveRecoveryTimeout(base)
@@ -3948,7 +4049,7 @@ describe("active reviewed Fill recovery timeout diagnostic", () => {
       turn: { state: "exact", status: "queued", leaseAdvanced: true },
       root: { state: "exact", status: "running", leaseOwnerPresent: true, leaseLive: false },
       receipts: { reclaim: "exact", link: "exact", dispatch: "exact", dispatchPublished: true,
-        pendingAccounting: "missing", signature: "missing" },
+        reclaimProofStage: "unavailable", pendingAccounting: "missing", signature: "missing" },
       queue: { state: "completed", attemptsMade: 2, attemptsStarted: 2,
         result: { state: "exact", status: "skipped", reasonCode: "active_reviewed_fill_unavailable" },
         dlq: { state: "missing" } },
@@ -3962,12 +4063,42 @@ describe("active reviewed Fill recovery timeout diagnostic", () => {
       "private backend prose"]) expect(serialized).not.toContain(privateValue)
   })
 
+  it("classifies only closed predicate gates from the real Worker query sequence", () => {
+    expect(activeReclaimProofStageForQuery('SELECT app."id" AS "applicationTaskId" FROM "application_tasks"', "generation"))
+      .toBe("candidate")
+    expect(activeReclaimProofStageForQuery('SELECT "id","actor","body","data" FROM "application_task_events"', "candidate"))
+      .toBe("generation")
+    expect(activeReclaimProofStageForQuery('SELECT "id","status" FROM "sub_agent_tasks"', "generation")).toBe("root")
+    expect(activeReclaimProofStageForQuery('SELECT "id","status" FROM "sub_agent_tasks" WHERE "role"=\'application_filler\'', "root"))
+      .toBe("filler")
+    expect(activeReclaimProofStageForQuery("SELECT current_setting('app.user_id', true)", "filler")).toBe("dependency_wait")
+    expect(activeReclaimProofStageForQuery('SELECT "id" FROM "application_task_events"', "dependency_wait")).toBe("dependency_wait")
+    expect(activeReclaimProofStageForQuery('SELECT 1 FROM "agent_outbox"', "pause")).toBe("prior_reclaim")
+    expect(activeReclaimProofStageForQuery('SELECT "publishedAt","lastError" FROM "agent_outbox"', "prior_reclaim"))
+      .toBe("prior_dispatch")
+    expect(activeReclaimProofStageForQuery("SELECT 1 FROM \"agent_events\" WHERE \"type\"='turn.interrupted'", "filler"))
+      .toBe("stop")
+    expect(activeReclaimProofStageForQuery("SELECT 1 FROM \"agent_events\" WHERE \"type\"='session.pause_requested'", "stop"))
+      .toBe("pause")
+    expect(activeReclaimBlockedWriteStage('INSERT INTO "agent_outbox" VALUES ($1)')).toBe("write_reached")
+    expect(activeReclaimBlockedWriteStage('UPDATE "agent_turns" SET "status"=$1')).toBe("unavailable")
+  })
+
   it("rejects foreign linked rows and keeps the queue lookup unarmed", () => {
     const foreignLink = { ...linkRows[0]!, payload: { ...linkRows[0]!.payload, userId: "private-foreign-owner" } }
     const projection = projectActiveRecoveryTimeout({ ...base, linkRows: [foreignLink], queueJob: undefined, queueJobState: "not_linked" })
     expect(projection).toMatchObject({ receipts: { link: "invalid", dispatch: "invalid" }, queue: { state: "not_linked" } })
     expect(JSON.stringify(projection)).not.toContain("private-foreign-owner")
   })
+
+  it.each(["turn_fence", "candidate", "generation", "root", "filler", "dependency_wait", "stop", "pause",
+    "prior_reclaim", "prior_dispatch", "write_reached", "unavailable"] as const)(
+    "projects only the fixed reclaim proof stage %s", stage => {
+      const projection = projectActiveRecoveryTimeout({ ...base, reclaimProofStage: stage })
+      expect(projection.receipts.reclaimProofStage).toBe(stage)
+      expect(JSON.stringify(projection)).not.toContain("private-")
+      expect(JSON.stringify(projection)).not.toContain("private backend prose")
+    })
 
   it.each([
     [{ sessionRows: [{ id: "private-session", userId: "private-user", status: "archived" }] }, "session_not_runnable"],
@@ -4014,6 +4145,7 @@ async function captureActiveRecoveryTimeout(input: {
       const { userId, sessionId, turnId, rootTaskId, stepId, priorLeaseVersion } = input.scope
       const outboxSelect = { id: true, topic: true, aggregateId: true, idempotencyKey: true, payload: true,
         publishedAt: true, attemptCount: true, lastError: true } as const
+      const reclaimProofStagePromise = readActiveReclaimProofStage(input.scope)
       const [scanTurnRows, sessionRows, terminalOnlyRows, generationRows, turnRows, rootRows, reclaimRows, linkRows,
         dispatchRows, pendingRows, signatureRows, stepRows, terminalRows, dlqRows, queuePaused] =
         await Promise.all([
@@ -4087,9 +4219,10 @@ async function captureActiveRecoveryTimeout(input: {
       const queueJob = jobId === null ? undefined : await turnQueue?.getJob(jobId)
       const queueJobState = jobId === null ? "not_linked" : !turnQueue ? "unavailable"
         : !queueJob ? "missing" : await queueJob.getState().catch(() => "unavailable")
+      const reclaimProofStage = await reclaimProofStagePromise
       return projectActiveRecoveryTimeout({ scope: input.scope, expectedReclaimKey: input.expectedReclaimKey,
         scanTurnRows, sessionRows, terminalOnlyRows, generationRows, turnRows, rootRows, reclaimRows, linkRows,
-        dispatchRows, pendingRows, signatureRows, stepRows, terminalRows, dlqRows,
+        dispatchRows, pendingRows, signatureRows, stepRows, terminalRows, dlqRows, reclaimProofStage,
         queueJob, queueJobState, queuePaused, recoveryWorkerLines: input.worker.lines, recoveryWorkerErrors: input.worker.errors,
         recoveryWorkerExited: exited(input.worker) })
     }, Date.now() + MULTIPART_WAKE_DIAGNOSTIC_MS)
