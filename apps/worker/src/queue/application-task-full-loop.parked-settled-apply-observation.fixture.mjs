@@ -1,3 +1,5 @@
+import { createHook } from "node:async_hooks"
+
 const phases = new Set([
   "worker_start_command", "worker_exact_intent", "worker_queue_preflight", "worker_guarded_setup",
   "worker_registration", "worker_last_readiness", "worker_armed_marker",
@@ -77,15 +79,81 @@ function processStreamStates() {
   return { stdin: state(process.stdin, "readableEnded"), stdout: state(process.stdout, "writableEnded"), stderr: state(process.stderr, "writableEnded") }
 }
 
+const timeoutOrigins = ["settled_publisher", "submit_publisher", "wake_consumer", "bullmq", "ioredis", "postgres",
+  "reviewed_transport", "parked_fixture", "node_runtime", "other"]
+const timeoutOrigin = stack => {
+  const callerStack = stack.split("\n").filter(line => !line.includes("application-task-full-loop.parked-settled-apply-observation.fixture.mjs")).join("\n")
+  return callerStack.includes("settled-approved-fill-resume-publisher") ? "settled_publisher"
+    : callerStack.includes("application-submit-outbox") ? "submit_publisher"
+      : callerStack.includes("runtime/wakeup/consumer") || callerStack.includes("runtime\\wakeup\\consumer") ? "wake_consumer"
+        : callerStack.toLowerCase().includes("bullmq") ? "bullmq"
+          : callerStack.toLowerCase().includes("ioredis") ? "ioredis"
+            : callerStack.includes("pg-pool") || callerStack.includes("/pg/") || callerStack.includes("\\pg\\") ? "postgres"
+              : callerStack.includes("application-task-full-loop.reviewed-submit-transport") ? "reviewed_transport"
+                : callerStack.includes("application-task-full-loop.parked-settled") ? "parked_fixture"
+                  : callerStack.includes("node:") ? "node_runtime" : "other"
+}
+let activeTimeoutObserver
+
+/** Observes live referenced Timeout origins with fixed labels; the hook adds no handles. */
+export function startParkedSettledTimeoutOriginObserver() {
+  const active = new Map()
+  let exact = true
+  const hook = createHook({
+    init(asyncId, type, _triggerAsyncId, resource) {
+      if (type !== "Timeout") return
+      if (active.size >= 512 || !resource || typeof resource.hasRef !== "function") { exact = false; return }
+      let stack = ""
+      try { stack = new Error().stack ?? "" } catch { exact = false }
+      active.set(asyncId, { resource, origin: timeoutOrigin(stack) })
+    },
+    destroy(asyncId) { active.delete(asyncId) },
+  })
+  hook.enable()
+  const observer = {
+    snapshot() {
+      const origins = Object.fromEntries(timeoutOrigins.map(origin => [origin, 0]))
+      let referenced = 0
+      try {
+        for (const entry of active.values()) {
+          const hasRef = entry.resource.hasRef()
+          if (typeof hasRef !== "boolean") { exact = false; continue }
+          if (!hasRef) continue
+          referenced++
+          origins[entry.origin] = Math.min(2, origins[entry.origin] + 1)
+        }
+        const reportedTimeouts = process.getActiveResourcesInfo().filter(name => name === "Timeout").length
+        if (Math.min(2, reportedTimeouts) !== Math.min(2, referenced)) exact = false
+      } catch { exact = false }
+      return exact ? { state: "exact", referenced: Math.min(2, referenced), origins }
+        : { state: "ambiguous", referenced: 0, origins: Object.fromEntries(timeoutOrigins.map(origin => [origin, 0])) }
+    },
+    close() {
+      hook.disable()
+      active.clear()
+      if (activeTimeoutObserver === observer) activeTimeoutObserver = undefined
+    },
+  }
+  activeTimeoutObserver?.close()
+  activeTimeoutObserver = observer
+  return observer
+}
+
+function reportParkedSettledTimeoutOrigins(report, stage) {
+  if (!activeTimeoutObserver) return
+  try { report(`PARKED_SETTLED_TIMEOUT_ORIGINS ${stage} ${JSON.stringify(activeTimeoutObserver.snapshot())}`) } catch {}
+}
+
 export function observeParkedSettledShutdownResources(report, stage, getResources = () => process.getActiveResourcesInfo(), getStreams = processStreamStates) {
   if (!shutdownStages.has(stage)) return
   let value = null
   try { value = projectParkedSettledShutdownResources(getResources(), getStreams()) } catch {}
   try { report(`PARKED_SETTLED_SHUTDOWN_RESOURCES ${stage} ${value ? JSON.stringify(value) : "unavailable"}`) } catch {}
+  reportParkedSettledTimeoutOrigins(report, stage)
 }
 
 /** These optional observations never keep an otherwise idle fixture alive. */
-export function scheduleParkedSettledResourceSamples(report, input, getResources = () => process.getActiveResourcesInfo()) {
+export function scheduleParkedSettledResourceSamples(report, input, getResources = () => process.getActiveResourcesInfo(), timeoutObserver) {
   for (const [stage, delay] of [["early", 250], ["near_deadline", 8_000], ["last_chance", 9_500]]) {
     let timer
     try {
@@ -93,6 +161,8 @@ export function scheduleParkedSettledResourceSamples(report, input, getResources
         let value = null
         try { value = projectParkedSettledResources(getResources(), { readableEnded: input.readableEnded, destroyed: input.destroyed }) } catch {}
         try { report(`PARKED_SETTLED_RESOURCE_SAMPLE ${stage} ${value ? JSON.stringify(value) : "unavailable"}`) } catch {}
+        reportParkedSettledTimeoutOrigins(report, stage)
+        if (stage === "last_chance") timeoutObserver?.close()
       }, delay)
       timer.unref()
     } catch { if (timer) clearTimeout(timer) }

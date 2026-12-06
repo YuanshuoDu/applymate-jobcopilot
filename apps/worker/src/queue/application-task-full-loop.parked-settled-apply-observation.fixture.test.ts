@@ -11,7 +11,9 @@ type Observation = {
   observeParkedSettledResources(report: (message: string) => void, input: unknown, getResources?: () => unknown): void
   observeParkedSettledShutdownStage(report: (message: string) => void, stage: string, action: () => unknown,
     observation?: { getResources?: () => unknown; getStreams?: () => unknown }): Promise<unknown>
-  scheduleParkedSettledResourceSamples(report: (message: string) => void, input: unknown, getResources?: () => unknown): void
+  scheduleParkedSettledResourceSamples(report: (message: string) => void, input: unknown, getResources?: () => unknown,
+    timeoutObserver?: { snapshot(): unknown; close(): void }): void
+  startParkedSettledTimeoutOriginObserver(): { snapshot(): { state: string; referenced: number; origins: Record<string, number> }; close(): void }
 }
 
 const loadObservation = () => vi.importActual<Observation>("./application-task-full-loop.parked-settled-apply-observation.fixture.mjs")
@@ -117,11 +119,29 @@ describe("parked settled Apply phase observation", () => {
     } finally { timers.mockRestore(); vi.useRealTimers() }
   })
 
+  it("classifies only live referenced timers and never exposes their creation stack", async () => {
+    const { spawnSync } = await import("node:child_process")
+    const moduleUrl = new URL("./application-task-full-loop.parked-settled-apply-observation.fixture.mjs", import.meta.url).href
+    const script = `import { startParkedSettledTimeoutOriginObserver as start } from ${JSON.stringify(moduleUrl)};
+      const observer = start(), unrefed = setTimeout(() => undefined, 10000), referenced = setTimeout(() => undefined, 10000);
+      unrefed.unref(); process.stdout.write(JSON.stringify(observer.snapshot())); clearTimeout(unrefed); clearTimeout(referenced); observer.close();`
+    const result = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 5_000 })
+    expect(result.error).toBeUndefined()
+    expect(result.status).toBe(0)
+    const sample = JSON.parse(result.stdout)
+    expect(sample).toMatchObject({ state: "exact", referenced: 1, origins: { node_runtime: 1 } })
+    expect(Object.keys(sample.origins).sort()).toEqual(["bullmq", "ioredis", "node_runtime", "other", "parked_fixture",
+      "postgres", "reviewed_transport", "settled_publisher", "submit_publisher", "wake_consumer"].sort())
+    expect(result.stdout).not.toContain(".test.ts")
+    expect(result.stderr).toBe("")
+  })
+
   it("lets an otherwise idle child exit without waiting for either sample", async () => {
     const { spawnSync } = await import("node:child_process")
     const moduleUrl = new URL("./application-task-full-loop.parked-settled-apply-observation.fixture.mjs", import.meta.url).href
-    const script = `import { scheduleParkedSettledResourceSamples } from ${JSON.stringify(moduleUrl)};
-      scheduleParkedSettledResourceSamples(line => process.stdout.write(line + "\\n"), { readableEnded: true, destroyed: false });
+    const script = `import { scheduleParkedSettledResourceSamples, startParkedSettledTimeoutOriginObserver } from ${JSON.stringify(moduleUrl)};
+      const observer = startParkedSettledTimeoutOriginObserver();
+      scheduleParkedSettledResourceSamples(line => process.stdout.write(line + "\\n"), { readableEnded: true, destroyed: false }, undefined, observer);
       process.stdout.write("idle_child_exited\\n");`
     const result = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 5_000 })
     expect(result.error).toBeUndefined()

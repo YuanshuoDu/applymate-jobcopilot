@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto"
 import { isDeepStrictEqual } from "node:util"
 import { isAbsolute, resolve } from "node:path"
-import { assertParkedSettledRole, observeParkedSettledResources, observeParkedSettledShutdownStage, parkedSettledApplyPhaseMarker, readParkedSettledCommand, scheduleParkedSettledResourceSamples, waitForParkedSettledWorker } from "./application-task-full-loop.parked-settled-apply-observation.fixture.mjs"
+import { assertParkedSettledRole, observeParkedSettledResources, observeParkedSettledShutdownStage, parkedSettledApplyPhaseMarker, readParkedSettledCommand, scheduleParkedSettledResourceSamples, startParkedSettledTimeoutOriginObserver, waitForParkedSettledWorker } from "./application-task-full-loop.parked-settled-apply-observation.fixture.mjs"
 
 const DATABASE = "applymate_agent_brain_ci"
 const DATABASE_URL = `postgresql://postgres:postgres@127.0.0.1:5432/${DATABASE}`
@@ -159,7 +159,7 @@ export function createParkedSettledResumeStageObserver(report) {
 }
 
 export async function runParkedSettledFillWorker({ env, input, report, platform = process.platform }) {
-  const guard = requireProtectedFixture(env, platform)
+  const guard = requireProtectedFixture(env, platform), timeoutObserver = startParkedSettledTimeoutOriginObserver()
   const { Pool } = await import("pg")
   const workerPool = new Pool({ connectionString: guard.worker.connectionString, max: 4, connectionTimeoutMillis: 5_000 })
   const nominationPool = new Pool({ connectionString: guard.nomination.connectionString, max: 1, connectionTimeoutMillis: 5_000 })
@@ -245,6 +245,6 @@ export async function runParkedSettledFillWorker({ env, input, report, platform 
     try { await observeParkedSettledShutdownStage(report, "nomination_pool_close", () => nominationPool.end()) } catch {}
     try { await observeParkedSettledShutdownStage(report, "redis_close", () => redis?.closeSharedRedisConnections()) } catch {}
     observeParkedSettledResources(report, process.stdin)
-    scheduleParkedSettledResourceSamples(report, process.stdin)
+    scheduleParkedSettledResourceSamples(report, process.stdin, () => process.getActiveResourcesInfo(), timeoutObserver)
   }
 }

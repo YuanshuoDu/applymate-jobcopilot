@@ -498,6 +498,57 @@ function projectParkedSettledShutdownResources(lines: readonly string[] | undefi
   return new Set(exact.map(sample => sample.stage)).size === exact.length
     ? { state: "exact", samples: exact } : { state: "ambiguous", samples: [] }
 }
+const PARKED_SETTLED_TIMEOUT_ORIGINS_PREFIX = "PARKED_SETTLED_TIMEOUT_ORIGINS "
+const PARKED_SETTLED_TIMEOUT_ORIGIN_LABELS = ["settled_publisher", "submit_publisher", "wake_consumer", "bullmq", "ioredis",
+  "postgres", "reviewed_transport", "parked_fixture", "node_runtime", "other"] as const
+const PARKED_SETTLED_TIMEOUT_ORIGIN_SET = new Set<string>(PARKED_SETTLED_TIMEOUT_ORIGIN_LABELS)
+const PARKED_SETTLED_TIMEOUT_SAMPLE_STAGES = new Set(["early", "near_deadline", "last_chance"])
+const PARKED_SETTLED_TIMEOUT_ORIGIN_STAGE_SET = new Set([...PARKED_SETTLED_SHUTDOWN_STAGES, ...PARKED_SETTLED_TIMEOUT_SAMPLE_STAGES])
+const PARKED_SETTLED_TIMEOUT_ORIGIN_LIMIT = PARKED_SETTLED_TIMEOUT_ORIGIN_STAGE_SET.size
+const PARKED_SETTLED_TIMEOUT_ORIGINS_INVALID = `${PARKED_SETTLED_TIMEOUT_ORIGINS_PREFIX}invalid`
+function isSaturatedResourceCount(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= 2
+}
+type ParkedSettledTimeoutOriginSample = Readonly<{ stage: string; snapshot: Readonly<{
+  state: "exact" | "ambiguous"; referenced: number; origins: Readonly<Record<typeof PARKED_SETTLED_TIMEOUT_ORIGIN_LABELS[number], number>>
+}> }>
+function parseParkedSettledTimeoutOrigins(line: unknown): ParkedSettledTimeoutOriginSample | null {
+  if (typeof line !== "string" || !line.startsWith(PARKED_SETTLED_TIMEOUT_ORIGINS_PREFIX) || line.length > 512) return null
+  const raw = line.slice(PARKED_SETTLED_TIMEOUT_ORIGINS_PREFIX.length), split = raw.indexOf(" ")
+  const stage = raw.slice(0, split), encoded = raw.slice(split + 1)
+  if (split < 1 || !PARKED_SETTLED_TIMEOUT_ORIGIN_STAGE_SET.has(stage) || !encoded) return null
+  let value: unknown
+  try { value = JSON.parse(encoded) } catch { return null }
+  const row = jsonRecord(value), labels = [...PARKED_SETTLED_TIMEOUT_ORIGIN_LABELS]
+  const origins = jsonRecord(row?.origins)
+  const keys = ["state", "referenced", "origins"]
+  const named = [...encoded.matchAll(/"([^"\\]*)"\s*:/g)].map(match => match[1])
+  if (!row || Object.keys(row).sort().join(",") !== keys.sort().join(",") || named.length !== keys.length + labels.length
+    || new Set(named).size !== named.length || named.some(name => !keys.includes(name!) && !labels.includes(name as typeof labels[number]))
+    || !origins || Object.keys(origins).sort().join(",") !== [...labels].sort().join(",")
+    || row.state !== "exact" && row.state !== "ambiguous" || !isSaturatedResourceCount(row.referenced)) return null
+  const counts = {} as Record<typeof PARKED_SETTLED_TIMEOUT_ORIGIN_LABELS[number], number>
+  for (const label of labels) {
+    const count = origins[label]
+    if (!isSaturatedResourceCount(count)) return null
+    counts[label] = count
+  }
+  const sum = labels.reduce((total, label) => total + counts[label], 0)
+  const referenced = row.referenced
+  if (row.state === "ambiguous" && (referenced !== 0 || sum !== 0)
+    || row.state === "exact" && (sum < referenced || referenced < 2 && sum !== referenced)) return null
+  return { stage, snapshot: { state: row.state, referenced, origins: counts } }
+}
+function projectParkedSettledTimeoutOrigins(lines: readonly string[] | undefined) {
+  const markers = (lines ?? []).filter(line => line.startsWith(PARKED_SETTLED_TIMEOUT_ORIGINS_PREFIX))
+  if (!markers.length) return { state: "not_observed", samples: [] }
+  if (markers.length > PARKED_SETTLED_TIMEOUT_ORIGIN_LIMIT) return { state: "ambiguous", samples: [] }
+  const samples = markers.map(parseParkedSettledTimeoutOrigins)
+  if (samples.some(sample => sample === null)) return { state: "invalid", samples: [] }
+  const exact = samples.filter((sample): sample is ParkedSettledTimeoutOriginSample => sample !== null)
+  return new Set(exact.map(sample => sample.stage)).size === exact.length
+    ? { state: "exact", samples: exact } : { state: "ambiguous", samples: [] }
+}
 function parseParkedSettledApplyWorkerPhase(line: unknown): string | null {
   if (typeof line !== "string" || !line.startsWith(PARKED_SETTLED_APPLY_PHASE_PREFIX)) return null
   const phase = line.slice(PARKED_SETTLED_APPLY_PHASE_PREFIX.length)
@@ -508,6 +559,11 @@ function sanitizeParkedSettledApplyWorkerLine(line: string): string {
     const sample = parseParkedSettledShutdownResources(line)
     return sample ? `${PARKED_SETTLED_SHUTDOWN_RESOURCES_PREFIX}${sample.stage} ${JSON.stringify(sample.resources)}`
       : PARKED_SETTLED_SHUTDOWN_RESOURCES_INVALID
+  }
+  if (line.startsWith(PARKED_SETTLED_TIMEOUT_ORIGINS_PREFIX)) {
+    const sample = parseParkedSettledTimeoutOrigins(line)
+    return sample ? `${PARKED_SETTLED_TIMEOUT_ORIGINS_PREFIX}${sample.stage} ${JSON.stringify(sample.snapshot)}`
+      : PARKED_SETTLED_TIMEOUT_ORIGINS_INVALID
   }
   if (line.startsWith(PARKED_SETTLED_SAMPLE_PREFIX)) {
     const sample = parseParkedSettledSample(line)
@@ -552,6 +608,7 @@ function isParkedSettledWorkerMarker(line: string): boolean {
     || parseParkedSettledResumeStage(line) !== null || line === `${PARKED_SETTLED_RESUME_STAGE_PREFIX}invalid`
     || parseParkedSettledShutdownStage(line) !== null || line === PARKED_SETTLED_SHUTDOWN_STAGE_INVALID
     || parseParkedSettledShutdownResources(line) !== null || line === PARKED_SETTLED_SHUTDOWN_RESOURCES_INVALID
+    || parseParkedSettledTimeoutOrigins(line) !== null || line === PARKED_SETTLED_TIMEOUT_ORIGINS_INVALID
     || parseParkedSettledResources(line) !== null || line === PARKED_SETTLED_RESOURCES_INVALID
     || parseParkedSettledSample(line) !== null || line === PARKED_SETTLED_SAMPLE_INVALID
     || line.startsWith(PARKED_SETTLED_TRANSPORT_SELECTION_PREFIX)
@@ -1066,6 +1123,36 @@ describe("Parked settled shutdown stage projection", () => {
       expect(invalid).toBe(PARKED_SETTLED_SHUTDOWN_RESOURCES_INVALID)
       expect(isParkedSettledWorkerMarker(invalid)).toBe(true)
       expect(projectParkedSettledShutdownResources([invalid])).toEqual({ state: "invalid", samples: [] })
+      expect(invalid).not.toContain("secret")
+    }
+  })
+
+  it("projects only fixed labels for referenced timeout origins", () => {
+    const origins = Object.fromEntries(PARKED_SETTLED_TIMEOUT_ORIGIN_LABELS.map(label => [label, 0]))
+    origins.parked_fixture = 1
+    const snapshot = { state: "exact", referenced: 1, origins }
+    const line = `${PARKED_SETTLED_TIMEOUT_ORIGINS_PREFIX}last_chance ${JSON.stringify(snapshot)}`
+    const sanitized = sanitizeParkedSettledApplyWorkerLine(line)
+    expect(sanitized).toBe(line)
+    expect(isParkedSettledWorkerMarker(sanitized)).toBe(true)
+    expect(projectParkedSettledTimeoutOrigins([sanitized])).toEqual({ state: "exact", samples: [
+      { stage: "last_chance", snapshot },
+    ] })
+    expect(projectParkedSettledTimeoutOrigins([sanitized, sanitized])).toEqual({ state: "ambiguous", samples: [] })
+    expect(projectParkedSettledTimeoutOrigins([])).toEqual({ state: "not_observed", samples: [] })
+
+    const malformed = [
+      `${PARKED_SETTLED_TIMEOUT_ORIGINS_PREFIX}private_stage ${JSON.stringify(snapshot)}`,
+      `${PARKED_SETTLED_TIMEOUT_ORIGINS_PREFIX}last_chance ${JSON.stringify({ ...snapshot, processId: "secret" })}`,
+      `${PARKED_SETTLED_TIMEOUT_ORIGINS_PREFIX}last_chance ${JSON.stringify({ ...snapshot, referenced: 3 })}`,
+      `${PARKED_SETTLED_TIMEOUT_ORIGINS_PREFIX}last_chance {"state":"exact","referenced":1,"origins":{"other":1,"other":0}}`,
+      `${PARKED_SETTLED_TIMEOUT_ORIGINS_PREFIX}last_chance ${"x".repeat(520)}`,
+    ]
+    for (const raw of malformed) {
+      const invalid = sanitizeParkedSettledApplyWorkerLine(raw)
+      expect(invalid).toBe(PARKED_SETTLED_TIMEOUT_ORIGINS_INVALID)
+      expect(isParkedSettledWorkerMarker(invalid)).toBe(true)
+      expect(projectParkedSettledTimeoutOrigins([invalid])).toEqual({ state: "invalid", samples: [] })
       expect(invalid).not.toContain("secret")
     }
   })
@@ -8851,6 +8938,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
               + JSON.stringify(projectParkedSettledShutdownTrace(previousWorker?.lines)))
             console.error("PARKED_SETTLED_WORKER_SHUTDOWN_RESOURCES "
               + JSON.stringify(projectParkedSettledShutdownResources(previousWorker?.lines)))
+            console.error("PARKED_SETTLED_WORKER_TIMEOUT_ORIGINS "
+              + JSON.stringify(projectParkedSettledTimeoutOrigins(previousWorker?.lines)))
           }
         }
         await stopFixture(previousWorker, { closeInput: true, requireGraceful: true, timeoutMs: 10_000,
