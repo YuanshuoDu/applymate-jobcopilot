@@ -15,6 +15,17 @@ function capacity(nodes: readonly TaskGraphCurrentNode[]) {
   return "nodeCapacity" in value ? value.nodeCapacity : undefined
 }
 
+function planningFacts() {
+  const count = (knownCount: number) => ({ coverage: "complete", knownCount })
+  return {
+    graphRevision: 4,
+    counts: {
+      analyzedJobs: count(6), artifactReferences: count(7), discoveredJobs: count(8),
+      prepareJobs: count(9), reviewOutcomes: count(10),
+    },
+  }
+}
+
 describe("current TaskGraph capacity projection", () => {
   it("reserves only the last lifetime slot while typed criteria have no accepted repair", () => {
     const value = capacity([currentNode({ verificationCriterionIds: ["finding-count"] })])
@@ -52,5 +63,53 @@ describe("current TaskGraph capacity projection", () => {
     const base = { kind: "task_graph_current", revision: 4, nodes }
 
     expect(withTaskGraphCurrentPlanningObservation(base, undefined, 4, nodes, 160_000)).toEqual(base)
+  })
+
+  it("keeps capacity and drops optional counts when both facts cannot fit together", () => {
+    const nodes = [currentNode({ verificationCriterionIds: ["finding-count"] })]
+    const base = { kind: "task_graph_current", revision: 4, nodes, padding: "x".repeat(800) }
+    const facts = planningFacts()
+    const capacityOnly = withTaskGraphCurrentPlanningObservation(base, undefined, 4, nodes, 10_000)
+    const countsOnly = withTaskGraphCurrentPlanningObservation(base, facts, 4, nodes, 10_000)
+    const capacityValue = "nodeCapacity" in capacityOnly ? capacityOnly.nodeCapacity : undefined
+    const countValue = "taskReportedCounts" in countsOnly ? countsOnly.taskReportedCounts : undefined
+    expect(capacityValue).toBeDefined()
+    expect(countValue).toBeDefined()
+
+    const capacityLength = JSON.stringify({ ...base, nodeCapacity: capacityValue }).length
+    const countsLength = JSON.stringify({ ...base, taskReportedCounts: countValue }).length
+    const maxChars = Math.max(capacityLength, countsLength)
+    const combinedLength = JSON.stringify({ ...base, nodeCapacity: capacityValue, taskReportedCounts: countValue }).length
+    expect(capacityLength).toBeLessThanOrEqual(maxChars)
+    expect(countsLength).toBeLessThanOrEqual(maxChars)
+    expect(combinedLength).toBeGreaterThan(maxChars)
+
+    const result = withTaskGraphCurrentPlanningObservation(base, facts, 4, nodes, maxChars)
+    expect(JSON.stringify(result).length).toBeLessThanOrEqual(maxChars)
+    expect(result).toHaveProperty("nodeCapacity", capacityValue)
+    expect(result).not.toHaveProperty("taskReportedCounts")
+  })
+
+  it("retains capacity and counts when all projected facts fit", () => {
+    const nodes = [currentNode({ verificationCriterionIds: ["finding-count"] })]
+    const base = { kind: "task_graph_current", revision: 4, nodes }
+    const facts = planningFacts()
+
+    const result = withTaskGraphCurrentPlanningObservation(base, facts, 4, nodes, 10_000)
+
+    expect(result).toHaveProperty("nodeCapacity")
+    expect(result).toHaveProperty("taskReportedCounts")
+    expect(JSON.stringify(result).length).toBeLessThanOrEqual(10_000)
+  })
+
+  it("omits capacity when the base plus capacity exceeds the limit", () => {
+    const nodes = [currentNode({ verificationCriterionIds: ["finding-count"] })]
+    const base = { kind: "task_graph_current", revision: 4, nodes }
+    const maxChars = JSON.stringify(base).length
+
+    const result = withTaskGraphCurrentPlanningObservation(base, undefined, 4, nodes, maxChars)
+
+    expect(result).toEqual(base)
+    expect(JSON.stringify(result).length).toBe(maxChars)
   })
 })
