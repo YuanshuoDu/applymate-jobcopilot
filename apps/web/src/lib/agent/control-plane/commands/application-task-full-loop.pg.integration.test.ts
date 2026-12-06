@@ -1388,7 +1388,7 @@ type SubmissionTerminalQueueObservation =
   | { kind: "missing" | "job_id_mismatch" | "job_lookup_failed" | "job_lookup_timeout" | "state_lookup_failed" | "state_lookup_timeout" }
   | { kind: "exact_job"; state: unknown; attemptsMade: unknown; attemptsStarted: unknown }
 type SubmissionTerminalQueueJob = Readonly<{
-  id: string | undefined; attemptsMade: unknown; attemptsStarted: unknown; getState(): Promise<unknown>
+  id?: string; attemptsMade: unknown; attemptsStarted: unknown; getState(): Promise<unknown>
 }>
 type SubmissionTerminalQueueReader = Readonly<{ getJob(id: string): Promise<SubmissionTerminalQueueJob | undefined> }>
 async function observeSubmissionTerminalQueue(queue: SubmissionTerminalQueueReader | undefined, workerTaskMatches: boolean,
