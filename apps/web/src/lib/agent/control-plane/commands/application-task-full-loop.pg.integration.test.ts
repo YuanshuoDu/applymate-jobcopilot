@@ -3805,7 +3805,7 @@ async function readActiveReclaimProofStage(scope: {
       || typeof turn.leaseOwnerId !== "string" || !turn.leaseOwnerId || !Number.isSafeInteger(version)
       || version !== scope.priorLeaseVersion || !Number.isSafeInteger(revision) || !(started instanceof Date)
       || !(expires instanceof Date) || expires > new Date()) return "turn_fence"
-    const module = await vi.importActual<{ recordActiveReviewedFillReclaimReceipt: (
+    const reclaimReceiptModule = await vi.importActual<{ recordActiveReviewedFillReclaimReceipt: (
       client: ActiveReclaimProbeClient, row: Record<string, unknown>, now: Date) => Promise<boolean>
     }>(resolve(workerCwd, "src/runtime/turns/active-reviewed-fill-reclaim-receipt.ts"))
     const probe: ActiveReclaimProbeClient = { query: async (sql, values) => {
@@ -3822,7 +3822,7 @@ async function readActiveReclaimProofStage(scope: {
       leaseOwnerId: turn.leaseOwnerId, leaseVersion: version, leaseStartedAt: started,
       leaseExpiresAt: expires, revision, queuedLeaseVersion: Number(version) + 1, queuedRevision: Number(revision) + 1 }
     let timer: ReturnType<typeof setTimeout> | undefined
-    const replay = module.recordActiveReviewedFillReclaimReceipt(probe, row, new Date()).catch(error => {
+    const replay = reclaimReceiptModule.recordActiveReviewedFillReclaimReceipt(probe, row, new Date()).catch(error => {
       stage = error instanceof Error && error.message === blockedWrite ? "write_reached" : "unavailable"
     })
     const completed = await Promise.race([replay.then(() => true), new Promise<boolean>(resolve => {
