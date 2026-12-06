@@ -59,30 +59,66 @@ const rootHistoryDiagnosticBudget: RootHistoryDiagnosticBudget = { count: 0 }
 type RootHistoryCaseLabel = "typed_contract_filter" | "readiness_fence" | "cross_session_window" | "scheduled_window" | "suite_cleanup"
 type RootHistoryCaseStage = "seed" | "projection" | "index" | "fallback" | "cleanup"
 type RootHistoryCaseEvent = "start" | "pass" | "failure"
+type RootHistoryCaseReporter = (event: RootHistoryCaseEvent, caseLabel: RootHistoryCaseLabel, stage: RootHistoryCaseStage) => void
 const MAX_ROOT_HISTORY_CASE_EVENTS = 64
 let rootHistoryCaseEventCount = 0
 
 function writeRootHistoryCaseEvent(event: RootHistoryCaseEvent, caseLabel: RootHistoryCaseLabel, stage: RootHistoryCaseStage): void {
   if (rootHistoryCaseEventCount >= MAX_ROOT_HISTORY_CASE_EVENTS) return
   rootHistoryCaseEventCount += 1
-  process.stderr.write(`[root-history-case-pg] ${event} case=${caseLabel} stage=${stage}\n`)
+  try {
+    process.stderr.write(`[root-history-case-pg] ${event} case=${caseLabel} stage=${stage}\n`)
+  } catch {
+    // Diagnostics are best-effort and must not affect the test operation.
+  }
+}
+
+function reportRootHistoryCaseEventBestEffort(
+  reporter: RootHistoryCaseReporter,
+  event: RootHistoryCaseEvent,
+  caseLabel: RootHistoryCaseLabel,
+  stage: RootHistoryCaseStage,
+): void {
+  try {
+    reporter(event, caseLabel, stage)
+  } catch {
+    // Keep diagnostic failures separate from the observed operation result.
+  }
 }
 
 async function observeRootHistoryCaseStage<T>(
   caseLabel: RootHistoryCaseLabel,
   stage: RootHistoryCaseStage,
   run: () => Promise<T>,
+  reporter: RootHistoryCaseReporter = writeRootHistoryCaseEvent,
 ): Promise<T> {
-  writeRootHistoryCaseEvent("start", caseLabel, stage)
+  reportRootHistoryCaseEventBestEffort(reporter, "start", caseLabel, stage)
   try {
     const result = await run()
-    writeRootHistoryCaseEvent("pass", caseLabel, stage)
+    reportRootHistoryCaseEventBestEffort(reporter, "pass", caseLabel, stage)
     return result
   } catch (error: unknown) {
-    writeRootHistoryCaseEvent("failure", caseLabel, stage)
+    reportRootHistoryCaseEventBestEffort(reporter, "failure", caseLabel, stage)
     throw error
   }
 }
+
+describe("Root history PostgreSQL stage diagnostics", () => {
+  it("preserves successful operation results when the reporter throws", async () => {
+    const reporter: RootHistoryCaseReporter = () => { throw new Error("reporter failure") }
+    const run = async () => "completed"
+
+    await expect(observeRootHistoryCaseStage("typed_contract_filter", "seed", run, reporter)).resolves.toBe("completed")
+  })
+
+  it("preserves the original rejection when the reporter throws", async () => {
+    const reporter: RootHistoryCaseReporter = () => { throw new Error("reporter failure") }
+    const originalFailure = new Error("operation failure")
+    const run = async (): Promise<never> => { throw originalFailure }
+
+    await expect(observeRootHistoryCaseStage("typed_contract_filter", "seed", run, reporter)).rejects.toBe(originalFailure)
+  })
+})
 
 function reserveRootHistoryDiagnosticEvent(
   budget: RootHistoryDiagnosticBudget,
@@ -104,7 +140,11 @@ function writeRootHistoryDiagnostic(
 ): void {
   if (!reserveRootHistoryDiagnosticEvent(rootHistoryDiagnosticBudget, event, stage)) return
   const kind = failure ? ` kind=${failure}` : ""
-  process.stderr.write(`[root-history-pg] ${event} stage=${stage}${kind}\n`)
+  try {
+    process.stderr.write(`[root-history-pg] ${event} stage=${stage}${kind}\n`)
+  } catch {
+    // A closed diagnostic stream must not replace the operation result.
+  }
 }
 
 function disposableUrl(): string | null {
