@@ -1493,16 +1493,35 @@ jobs:
           node - "$RESULT_PATH" <<'NODE'
           const { readFileSync } = require("node:fs")
           const { basename } = require("node:path")
-          const report = JSON.parse(readFileSync(process.argv[2], "utf8"))
-          const suite = report?.testResults?.[0]
-          const tests = Array.isArray(suite?.assertionResults) ? suite.assertionResults : []
           const expected = "recovers the same pre-model Step after a real ObjectiveStart Worker restart"
-          const executed = tests.filter(test => test?.status === "passed" || test?.status === "failed")
-          if (report?.success !== true || report.testResults?.length !== 1 || suite?.status !== "passed"
-            || basename(suite.name ?? "") !== "task-graph-resume-pg.integration.test.ts"
-            || report.numPassedTests !== 1 || report.numFailedTests !== 0
-            || tests.filter(test => test?.title === expected && test?.status === "passed").length !== 1
-            || executed.length !== 1) {
+          const exactObjectiveStartPassed = report => {
+            const suites = Array.isArray(report?.testResults) ? report.testResults : []
+            const suite = suites[0]
+            const tests = Array.isArray(suite?.assertionResults) ? suite.assertionResults : []
+            const selected = tests.filter(test => test?.title === expected)
+            const executed = tests.filter(test => test?.status === "passed" || test?.status === "failed")
+            return report?.success === true && suites.length === 1 && suite?.status === "passed"
+              && basename(suite.name ?? "") === "task-graph-resume-pg.integration.test.ts"
+              && report.numPassedTests === 1 && report.numFailedTests === 0
+              && selected.length === 1 && selected[0]?.status === "passed" && executed.length === 1
+          }
+          const suiteName = "apps/worker/src/runtime/subagents/task-graph-resume-pg.integration.test.ts"
+          const reportFor = assertionResults => ({ success: true, numPassedTests: assertionResults.filter(test => test.status === "passed").length,
+            numFailedTests: assertionResults.filter(test => test.status === "failed").length,
+            testResults: [{ status: "passed", name: suiteName, assertionResults }] })
+          const guardChecks = [
+            [true, reportFor([{ title: expected, status: "passed" }, { title: "filtered case", status: "pending" }])],
+            [false, reportFor([{ title: "different case", status: "passed" }])],
+            [false, reportFor([{ title: expected, status: "pending" }])],
+            [false, reportFor([{ title: expected, status: "passed" }, { title: expected, status: "passed" }])],
+            [false, reportFor([{ title: expected, status: "passed" }, { title: "extra executed case", status: "passed" }])],
+          ]
+          if (guardChecks.some(([accepted, report]) => exactObjectiveStartPassed(report) !== accepted)) {
+            console.error("ObjectiveStart pre-model restart report guard self-check failed.")
+            process.exit(1)
+          }
+          const report = JSON.parse(readFileSync(process.argv[2], "utf8"))
+          if (!exactObjectiveStartPassed(report)) {
             console.error("ObjectiveStart pre-model restart acceptance did not execute and pass exactly the named case.")
             process.exit(1)
           }
