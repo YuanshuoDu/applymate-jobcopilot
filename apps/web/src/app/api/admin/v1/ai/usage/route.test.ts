@@ -110,12 +110,13 @@ describe('GET /api/admin/v1/ai/usage', () => {
 
     expect(response.headers.get('Cache-Control')).toBe('no-store')
     expect(response.headers.get('x-request-id')).toBe('req-1')
-    expect(payload.summary).toMatchObject({
-      calls: 2, errors: 1, costUsd: 0.03,
-      costObservation: { knownTotal: 0.03, unknownCount: 0 },
+    expect(payload.summary).toEqual({ calls: 2, errors: 1, errorRate: 50, costUsd: 0.03 })
+    expect(payload.trend[0]).toEqual({
+      day: '2026-11-12T00:00:00.000Z', calls: 2, errors: 1, cost: 0.03, avgLatency: 80,
     })
-    expect(payload.trend[0]).toMatchObject({ calls: 2, errors: 1, cost: 0.03, avgLatency: 80 })
-    expect(payload.providers[0]).toMatchObject({ provider: 'minimax', model: 'MiniMax-M3', cost: 0.03 })
+    expect(payload.providers[0]).toEqual({
+      provider: 'minimax', model: 'MiniMax-M3', calls: 2, errors: 1, cost: 0.03, avgLatency: 80,
+    })
     expect(mocks.requireAdmin).toHaveBeenCalledWith('ai_budget.read', expect.any(NextRequest))
 
     const calls = queryCalls()
@@ -155,8 +156,7 @@ describe('GET /api/admin/v1/ai/usage', () => {
     const response = await GET(new NextRequest('http://localhost/api/admin/v1/ai/usage'))
     const payload = await response.json()
 
-    expect(payload.summary.costUsd).toBe(0)
-    expect(payload.summary.costObservation).toEqual({ knownTotal: 0, unknownCount: 0 })
+    expect(payload.summary).toEqual({ calls: 1, errors: 0, errorRate: 0, costUsd: 0 })
     expect(payload.trend[0].cost).toBe(0)
     expect(payload.providers[0].cost).toBe(0)
   })
@@ -173,10 +173,10 @@ describe('GET /api/admin/v1/ai/usage', () => {
     const response = await GET(new NextRequest('http://localhost/api/admin/v1/ai/usage'))
     const payload = await response.json()
 
-    expect(payload.summary.costUsd).toBe(0)
-    expect(payload.summary.costObservation).toEqual({ knownTotal: 0, unknownCount: 0 })
+    expect(payload.summary).toEqual({ calls: 1, errors: 0, errorRate: 0, costUsd: 0 })
     expect(payload.trend[0].cost).toBe(0)
     expect(payload.providers[0].cost).toBe(0)
+    expect(payload.accountingVersion).toBeUndefined()
   })
 
   it('keeps summary, daily, and provider unknown-cost counts reconciled across legacy and observed rows', async () => {
@@ -204,12 +204,13 @@ describe('GET /api/admin/v1/ai/usage', () => {
         }),
       ])
 
-    const response = await GET(new NextRequest('http://localhost/api/admin/v1/ai/usage'))
+    const response = await GET(new NextRequest('http://localhost/api/admin/v1/ai/usage?accounting=usage-observation.v1'))
     const payload = await response.json()
     const sumUnknown = (rows: Array<{ costObservation: { unknownCount: number } }>) =>
       rows.reduce((sum, row) => sum + row.costObservation.unknownCount, 0)
 
     expect(payload.summary.calls).toBe(5)
+    expect(payload.accountingVersion).toBe('usage-observation.v1')
     expect(payload.summary.costObservation.knownTotal).toBeCloseTo(0.35, 12)
     expect(payload.summary.costObservation.unknownCount).toBe(2)
     expect(payload.summary.costObservation.unknownCount).toBe(sumUnknown(payload.trend))
@@ -237,10 +238,11 @@ describe('GET /api/admin/v1/ai/usage', () => {
       .mockResolvedValueOnce(firstPage)
       .mockResolvedValueOnce([invalid])
 
-    const response = await GET(new NextRequest('http://localhost/api/admin/v1/ai/usage?days=30'))
+    const response = await GET(new NextRequest('http://localhost/api/admin/v1/ai/usage?days=30&accounting=usage-observation.v1'))
     const payload = await response.json()
 
     expect(payload.summary.calls).toBe(501)
+    expect(payload.accountingVersion).toBe('usage-observation.v1')
     expect(payload.summary.costUsd).toBeNull()
     expect(payload.summary.costObservation.knownTotal).toBeCloseTo(5, 12)
     expect(payload.summary.costObservation.unknownCount).toBe(1)
@@ -292,10 +294,11 @@ describe('GET /api/admin/v1/ai/usage', () => {
         }),
       ])
 
-    const response = await GET(new NextRequest('http://localhost/api/admin/v1/ai/usage'))
+    const response = await GET(new NextRequest('http://localhost/api/admin/v1/ai/usage?accounting=usage-observation.v1'))
     const payload = await response.json()
 
     expect(payload.summary.calls).toBe(4)
+    expect(payload.accountingVersion).toBe('usage-observation.v1')
     expect(payload.summary.costUsd).toBeNull()
     expect(payload.summary.costObservation).toEqual({ knownTotal: 0, unknownCount: 4 })
     expect(payload.providers[0].costObservation).toEqual({ knownTotal: 0, unknownCount: 4 })
@@ -310,6 +313,34 @@ describe('GET /api/admin/v1/ai/usage', () => {
     const response = await GET(new NextRequest('http://localhost/api/admin/v1/ai/usage'))
 
     expect(response.status).toBe(403)
+    expect(mocks.transaction).not.toHaveBeenCalled()
+  })
+
+  it('returns structured unavailable for legacy clients when any cost is unknown', async () => {
+    mocks.queryRaw
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([observation('unknown-cost', {
+        usage_observation: { ...observationPayload, cost: { kind: 'unknown' } },
+        estimated_cost_usd: 100,
+      })])
+
+    const response = await GET(new NextRequest('http://localhost/api/admin/v1/ai/usage'))
+    const payload = await response.json()
+
+    expect(response.status).toBe(503)
+    expect(response.headers.get('x-request-id')).toBe('req-1')
+    expect(payload).toEqual({ error: 'AI usage cost unavailable', code: 'ai_usage_cost_unavailable' })
+    expect(JSON.stringify(payload)).not.toContain('knownTotal')
+  })
+
+  it('rejects unsupported or repeated accounting options before opening a snapshot', async () => {
+    const unsupported = await GET(new NextRequest('http://localhost/api/admin/v1/ai/usage?accounting=future'))
+    expect(unsupported.status).toBe(400)
+    expect(await unsupported.json()).toEqual({ error: 'Unsupported accounting mode', code: 'unsupported_accounting_mode' })
+    const repeated = await GET(new NextRequest('http://localhost/api/admin/v1/ai/usage?accounting=usage-observation.v1&accounting=usage-observation.v1'))
+    expect(repeated.status).toBe(400)
+    expect(mocks.requireAdmin).toHaveBeenCalledTimes(2)
     expect(mocks.transaction).not.toHaveBeenCalled()
   })
 })

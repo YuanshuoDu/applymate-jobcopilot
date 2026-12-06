@@ -13,16 +13,13 @@ type LegacyTrendRow = LegacyUsageMetrics & { day: Date }
 type LegacyProviderRow = LegacyUsageMetrics & { provider: string; model: string }
 type ObservationRow = {
   id: string; created_at: Date; day: Date; provider: string; model: string; status: string
-  input_tokens: number; output_tokens: number; estimated_cost_usd: number
-  usage_observation_schema_version: string | null; usage_observation: unknown
-  usage_observation_is_sql_null: boolean; latency_ms: number | null
+  input_tokens: number; output_tokens: number; estimated_cost_usd: number; usage_observation_schema_version: string | null
+  usage_observation: unknown; usage_observation_is_sql_null: boolean; latency_ms: number | null
 }
-type UsageBucket = {
-  day: Date; calls: number; errors: number; cost: UsageMetricAggregate
-  latencyTotal: number; latencyCount: number; provider?: string; model?: string
-}
+type UsageBucket = { day: Date; calls: number; errors: number; cost: UsageMetricAggregate; latencyTotal: number; latencyCount: number; provider?: string; model?: string }
 type Cursor = { createdAt: Date; id: string }
 const OBSERVATION_PAGE_SIZE = 500
+const OBSERVATION_ACCOUNTING = 'usage-observation.v1'
 const NO_DAY = new Date(0)
 const LEGACY_TREND_SQL = `
   SELECT DATE_TRUNC('day', created_at) AS day,
@@ -179,9 +176,18 @@ function publicProviderBucket(bucket: UsageBucket) {
   return { provider: bucket.provider, model: bucket.model, ...publicValues }
 }
 
+function legacyCostRow<T extends { cost: number | null; costObservation: UsageMetricAggregate }>(row: T): Omit<T, 'costObservation'> {
+  if (row.cost === null || row.costObservation.unknownCount !== 0) throw new AiUsageReadModelError()
+  const { costObservation: _costObservation, ...legacy } = row
+  return legacy
+}
+
 export async function GET(request: NextRequest) {
   const actor = await requireAdmin('ai_budget.read', request)
   if (isAdminResponse(actor)) return actor
+  const accountingValues = request.nextUrl.searchParams.getAll('accounting')
+  const observationAccounting = accountingValues.length === 1 && accountingValues[0] === OBSERVATION_ACCOUNTING
+  if (accountingValues.length > 0 && !observationAccounting) return NextResponse.json({ error: 'Unsupported accounting mode', code: 'unsupported_accounting_mode' }, { status: 400, headers: { 'Cache-Control': 'no-store', 'x-request-id': actor.requestId } })
   const days = Math.min(Math.max(Number(request.nextUrl.searchParams.get('days') ?? '30') || 30, 1), 365)
   const since = new Date(Date.now() - days * 86_400_000)
   const result = await db.$transaction(async tx => {
@@ -227,17 +233,17 @@ export async function GET(request: NextRequest) {
     }
   }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead, timeout: 30_000, maxWait: 5_000 })
 
-  const costUsd = result.cost.unknownCount === 0 ? Number(result.cost.knownTotal.toFixed(6)) : null
-  return NextResponse.json({
-    days,
-    summary: {
-      calls: result.calls,
-      errors: result.errors,
-      errorRate: result.calls ? Number((result.errors / result.calls * 100).toFixed(1)) : 0,
-      costUsd,
-      costObservation: result.cost,
-    },
-    trend: result.trend,
-    providers: result.providers,
-  }, { headers: { 'Cache-Control': 'no-store', 'x-request-id': actor.requestId } })
+  const headers = { 'Cache-Control': 'no-store', 'x-request-id': actor.requestId }
+  if (!observationAccounting && result.cost.unknownCount > 0) return NextResponse.json({ error: 'AI usage cost unavailable', code: 'ai_usage_cost_unavailable' }, { status: 503, headers })
+  const summary = { calls: result.calls, errors: result.errors, errorRate: result.calls ? Number((result.errors / result.calls * 100).toFixed(1)) : 0 }
+  const exactCost = Number(result.cost.knownTotal.toFixed(6))
+  const response = observationAccounting ? {
+    days, accountingVersion: OBSERVATION_ACCOUNTING,
+    summary: { ...summary, costUsd: result.cost.unknownCount === 0 ? exactCost : null, costObservation: result.cost },
+    trend: result.trend, providers: result.providers,
+  } : {
+    days, summary: { ...summary, costUsd: exactCost },
+    trend: result.trend.map(legacyCostRow), providers: result.providers.map(legacyCostRow),
+  }
+  return NextResponse.json(response, { headers })
 }

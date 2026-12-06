@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest'
 import { AdminAiUsageTrendsContent } from './AdminAiUsageTrends'
 
 const usage = {
+  accountingVersion: 'usage-observation.v1' as const,
   summary: {
     calls: 3,
     errors: 1,

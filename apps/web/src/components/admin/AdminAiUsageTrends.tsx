@@ -8,6 +8,7 @@ type CostObservation = { knownTotal: number; unknownCount: number }
 type TrendRow = { day: string; calls: number; errors: number; cost: number | null; costObservation: CostObservation; avgLatency: number }
 type ProviderRow = { provider: string; model: string; calls: number; errors: number; cost: number | null; costObservation: CostObservation; avgLatency: number }
 type Usage = {
+  accountingVersion: 'usage-observation.v1'
   summary: { calls: number; errors: number; errorRate: number; costUsd: number | null; costObservation: CostObservation }
   trend: TrendRow[]
   providers: ProviderRow[]
@@ -61,10 +62,11 @@ export function AdminAiUsageTrends() {
   const [error, setError] = useState('')
   useEffect(() => {
     let active = true
-    void fetchWithTimeout('/api/admin/v1/ai/usage?days=30', { cache: 'no-store' }).then(async response => {
+    void fetchWithTimeout('/api/admin/v1/ai/usage?days=30&accounting=usage-observation.v1', { cache: 'no-store' }).then(async response => {
       const payload = await response.json().catch(() => null) as Usage | { error?: string } | null
       if (!response.ok) throw new Error(payload && 'error' in payload ? payload.error ?? t('aiUsage.loadFailed') : t('aiUsage.loadFailed'))
-      return payload as Usage
+      if (!payload || !('accountingVersion' in payload) || payload.accountingVersion !== 'usage-observation.v1') throw new Error(t('aiUsage.loadFailed'))
+      return payload
     }).then(payload => { if (active) setUsage(payload) }).catch(loadError => { if (active) setError(loadError instanceof Error ? loadError.message : t('aiUsage.loadFailed')) })
     return () => { active = false }
   }, [])
