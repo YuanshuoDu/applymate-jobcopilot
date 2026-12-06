@@ -10,7 +10,8 @@ import { admitCommittedAgendaModelStart, admitPreAgendaStep, prepareCommittedAge
   lockCandidateAgendaSession, readCommittedAgenda, readInputBoundStepAgenda, readStoredInputBoundStepAgenda, recheckCommittedAgenda,
   resolveCommittedAgendaRetirement, revokeCommittedAgendaProof } from "./turn-committed-agenda-resume.js"
 
-vi.mock("../subagents/task-graph-pg-state.js", () => ({ lockTaskGraphScope: vi.fn(async () => ({})) }))
+const graphScopeLockMock = vi.hoisted(() => vi.fn(async (..._args: unknown[]) => ({})))
+vi.mock("../subagents/task-graph-pg-state.js", () => ({ lockTaskGraphScope: graphScopeLockMock }))
 const predecessorMock = vi.hoisted(() => vi.fn())
 vi.mock("./turn-committed-agenda-supersession.js", async importOriginal => ({
   ...await importOriginal<typeof import("./turn-committed-agenda-supersession.js")>(), readStoredAgendaPredecessor: predecessorMock,
@@ -251,13 +252,18 @@ describe("committed agenda private reopening proof", () => {
     return { client: { query } as unknown as Pick<pg.PoolClient, "query">, query }
   }
   it("keeps proof unusable until activation and makes both handoffs one-shot", async () => {
+    graphScopeLockMock.mockClear()
     const { client } = clientWithModel()
     const staged = await prepareCommittedAgendaStep(client, resumeScope, [stepRow], receipt)
     expect(staged).not.toBeNull()
+    expect(graphScopeLockMock.mock.calls.map(call => call[3])).toEqual([
+      { allowExpiredPriorRootLease: true }, { allowExpiredPriorRootLease: true },
+    ])
     expect(await admitPreAgendaStep(client, staged!.proof, owner, profile)).toBe(false)
     staged!.afterCommit()
     const admitted = await admitPreAgendaStep(client, staged!.proof, owner, profile)
     expect(admitted).not.toBe(false)
+    expect(graphScopeLockMock.mock.calls.at(-1)?.[3]).toBeUndefined()
     expect(await admitPreAgendaStep(client, staged!.proof, owner, profile)).toBe(false)
     const event = { owner, id: "event", type: "model.started", itemId: null, correlationId: step.id,
       causationId: agenda.id, idempotencyKey: modelStart.idempotencyKey, payload: modelStart.payload }
