@@ -268,15 +268,44 @@ function assertSafeFailureCategoryProjection() {
     throw new Error("p3_failure_category_projection_self_test_failed")
   }
 }
-function safeTurnWorkerErrorName(error) {
-  const name = error instanceof Error ? error.name : null
-  return TURN_WORKER_ERROR_DIAGNOSTIC_NAMES.has(name) ? name : "other"
+const DIAGNOSTIC_PROPERTY_UNSAFE = Symbol("diagnostic_property_unsafe")
+function safeDiagnosticOwnDataProperty(value, key) {
+  if (!value || (typeof value !== "object" && typeof value !== "function")) return null
+  try {
+    const descriptor = Object.getOwnPropertyDescriptor(value, key)
+    if (!descriptor) return null
+    return Object.hasOwn(descriptor, "value") ? descriptor.value : DIAGNOSTIC_PROPERTY_UNSAFE
+  } catch { return DIAGNOSTIC_PROPERTY_UNSAFE }
 }
-function safeTurnWorkerErrorCodeCategory(error) {
-  const code = record(error)?.code
+function safeDiagnosticErrorNameValue(error) {
+  let current = error
+  for (let depth = 0; current && depth < 5; depth += 1) {
+    const name = safeDiagnosticOwnDataProperty(current, "name")
+    if (name === DIAGNOSTIC_PROPERTY_UNSAFE) return DIAGNOSTIC_PROPERTY_UNSAFE
+    if (name !== null) return typeof name === "string" && name.length <= 64 ? name : DIAGNOSTIC_PROPERTY_UNSAFE
+    try { current = Object.getPrototypeOf(current) } catch { return DIAGNOSTIC_PROPERTY_UNSAFE }
+  }
+  return DIAGNOSTIC_PROPERTY_UNSAFE
+}
+function safeDiagnosticCause(error) {
+  const cause = safeDiagnosticOwnDataProperty(error, "cause")
+  if (cause === null) return null
+  if (cause === DIAGNOSTIC_PROPERTY_UNSAFE || !cause || (typeof cause !== "object" && typeof cause !== "function") || cause === error) {
+    return DIAGNOSTIC_PROPERTY_UNSAFE
+  }
+  const next = safeDiagnosticOwnDataProperty(cause, "cause")
+  return next === DIAGNOSTIC_PROPERTY_UNSAFE || next === cause || next === error ? DIAGNOSTIC_PROPERTY_UNSAFE : cause
+}
+function safeTurnWorkerErrorName(error) {
+  const name = safeDiagnosticErrorNameValue(error)
+  return typeof name === "string" && TURN_WORKER_ERROR_DIAGNOSTIC_NAMES.has(name) ? name : "other"
+}
+function turnWorkerErrorCodeCategory(code, outerName, directName) {
   if (typeof code !== "string") return "none"
+  if (code.length === 0 || code.length > 32) return "other"
   if (TURN_WORKER_ERROR_DIAGNOSTIC_CODES.has(code) && !code.startsWith("postgres_") && code !== "prisma_error" && code !== "other" && code !== "none") return code
-  if (/^P\d{4}$/.test(code) && (error?.name === "PrismaClientKnownRequestError" || error?.name === "PrismaClientInitializationError")) return "prisma_error"
+  if (/^P\d{4}$/.test(code) && (outerName === "PrismaClientKnownRequestError" || outerName === "PrismaClientInitializationError"
+    || directName === "PrismaClientKnownRequestError" || directName === "PrismaClientInitializationError")) return "prisma_error"
   if (code === "42703") return "postgres_undefined_column"
   if (code === "42P01") return "postgres_undefined_table"
   if (code === "42883") return "postgres_undefined_function"
@@ -292,14 +321,37 @@ function safeTurnWorkerErrorCodeCategory(error) {
   }
   return "other"
 }
+function safeTurnWorkerErrorCodeCategory(error, includeCause = true) {
+  const outerName = safeTurnWorkerErrorName(error)
+  const code = safeDiagnosticOwnDataProperty(error, "code")
+  if (code === DIAGNOSTIC_PROPERTY_UNSAFE) return "other"
+  if (code !== null) return turnWorkerErrorCodeCategory(code, outerName, outerName)
+  if (!includeCause) return "none"
+  const cause = safeDiagnosticCause(error)
+  if (cause === DIAGNOSTIC_PROPERTY_UNSAFE) return "other"
+  if (cause === null) return "none"
+  const causeCode = safeDiagnosticOwnDataProperty(cause, "code")
+  if (causeCode === DIAGNOSTIC_PROPERTY_UNSAFE) return "other"
+  return causeCode === null ? "none" : turnWorkerErrorCodeCategory(causeCode, outerName, safeTurnWorkerErrorName(cause))
+}
 function assertTurnWorkerErrorDiagnosticProjection() {
   const privateError = Object.assign(new Error("private SQL and detail"), { code: "42703" })
   const unknown = Object.assign(new Error("private detail"), { code: "secret-code" })
+  const unknownWithCause = Object.assign(new Error("private"), { code: "secret-code", cause: Object.assign(new Error(), { code: "P2025" }) })
+  const getterError = new Error("private")
+  Object.defineProperty(getterError, "cause", { get() { throw new Error("private getter detail") } })
+  const cyclicCause = new Error("private")
+  Object.defineProperty(cyclicCause, "cause", { value: cyclicCause })
+  const oversizedCode = Object.assign(new Error("private"), { code: "x".repeat(33) })
   if (safeTurnWorkerErrorName(privateError) !== "Error"
     || safeTurnWorkerErrorCodeCategory(privateError) !== "postgres_undefined_column"
     || safeTurnWorkerErrorCodeCategory(Object.assign(new Error("private"), { code: "P0001" })) !== "postgres_other"
     || safeTurnWorkerErrorCodeCategory(Object.assign(new Error("private", { cause: Object.assign(new Error(), { code: "P2025" }) }), { name: "PrismaClientKnownRequestError" })) !== "prisma_error"
     || safeTurnWorkerErrorCodeCategory(unknown) !== "other"
+    || safeTurnWorkerErrorCodeCategory(unknownWithCause) !== "other"
+    || safeTurnWorkerErrorCodeCategory(getterError) !== "other"
+    || safeTurnWorkerErrorCodeCategory(cyclicCause) !== "other"
+    || safeTurnWorkerErrorCodeCategory(oversizedCode) !== "other"
     || safeTurnWorkerErrorCodeCategory(new Error("no code")) !== "none") {
     throw new Error("turn_worker_error_projection_self_test_failed")
   }
