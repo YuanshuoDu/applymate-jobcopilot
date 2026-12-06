@@ -30,7 +30,8 @@ const usage = { inputTokens: 17, outputTokens: 5, estimatedCostUsd: 0.003 }
 function event(type: string, id: string, sequence: number, patch: Record<string, unknown> = {}) {
   return { id, type, userId: scope.userId, sessionId: scope.sessionId, turnId: scope.turnId, taskId: scope.rootTaskId,
     actor: "orchestrator", itemId: null, correlationId: stepId, causationId: null, sequence: String(sequence),
-    idempotencyKey: `turn:${scope.turnId}:event:${type.replaceAll(".", "-")}:${stepId}`, payload: null, ...patch }
+    idempotencyKey: `turn:${scope.turnId}:event:${type.replaceAll(".", "-")}:${stepId}`, eventItemType: null, eventItemStepId: null,
+    eventItemTaskId: null, payload: null, ...patch }
 }
 function itemEvent(type: string, id: string, sequence: number, itemId: string, itemType: string, key: string, patch: Record<string, unknown> = {}) {
   return event(type, id, sequence, { itemId, correlationId: type === "item.started" ? stepId : itemId,
@@ -50,6 +51,7 @@ function fixture() {
     content: { toolCallId: callId, toolName: "jobs.search", toolVersion: "1", status: "completed", errorCode: null, input: { query: "Dublin" } } }
   const result = { id: resultItemId, stepId, taskId: scope.rootTaskId, type: "tool_result", status: "completed", phase: null, revision: 2,
     content: { toolCallId: callId, output: { jobs: [{ title: "Engineer" }] }, errorCode: null } }
+  const items = [call, result] as Record<string, unknown>[]
   const start = event("model.started", "model-start", 3, { causationId: "agenda-event", payload: { provider: "fixture", model: "fixture-model", taskId: scope.rootTaskId } })
   const completed = event("model.completed", "model-done", 4, { causationId: start.id, payload: { provider: "fixture", model: "fixture-model", taskId: scope.rootTaskId, toolCallCount: 1 } })
   const modelUsage = event("model.usage", "model-usage", 5, { causationId: completed.id, payload: { provider: "fixture", model: "fixture-model", taskId: scope.rootTaskId, usage } })
@@ -69,10 +71,30 @@ function fixture() {
   const client = { release: vi.fn(), query: vi.fn(async (sql: string) => {
     if (sql.includes("\"sub_agent_tasks\" AS task")) return { rows: [{ id: scope.rootTaskId, attemptCount: 1, status: "running", interruptRequestedAt: null, recoverableLease: true }] }
     if (sql.includes("FROM \"agent_steps\"")) return { rows: [lockedStep] }
+    if (sql.includes("FROM \"agent_items\" AS item")) return { rows: items.map(row => ({ id: row.id, stepId: row.stepId, taskId: row.taskId,
+      type: row.type, status: row.status, phase: row.phase, revision: row.revision })) }
+    if (sql.includes("FROM \"agent_events\" AS event")) return { rows: events }
     if (sql.startsWith("UPDATE \"agent_steps\"")) return { rows: [], rowCount: 1 }
     return { rows: [], rowCount: 0 }
   }) }
-  return { scope, lease, agenda, usage, step, lockedStep, turn, call, result, events, client }
+  return { scope, lease, agenda, usage, step, lockedStep, turn, call, result, items, events, client }
+}
+
+function addWriterOutputBridge(f: ReturnType<typeof fixture>) {
+  const reason = { id: "reason-1", stepId, taskId: scope.rootTaskId, type: "reasoning_summary", status: "completed", phase: "commentary", revision: 3, content: null }
+  const commentary = { id: "commentary-1", stepId, taskId: scope.rootTaskId, type: "agent_message", status: "completed", phase: "commentary", revision: 3, content: null }
+  const chain = [
+    itemEvent("item.started", "reason-start", 6, reason.id, reason.type, `item-started:${reason.id}`, { causationId: "model-usage" }),
+    itemEvent("item.delta", "reason-delta", 7, reason.id, reason.type, `reasoning-delta:${reason.id}:2`, { correlationId: reason.id, causationId: "reason-start" }),
+    itemEvent("item.completed", "reason-done", 8, reason.id, reason.type, `reasoning-completed:${reason.id}:3`, { correlationId: reason.id, causationId: "reason-delta" }),
+    itemEvent("item.started", "commentary-start", 9, commentary.id, commentary.type, `item-started:${commentary.id}`, { causationId: "reason-done" }),
+    itemEvent("item.delta", "commentary-delta", 10, commentary.id, commentary.type, `commentary-delta:${commentary.id}:2`, { correlationId: commentary.id, causationId: "commentary-start" }),
+    itemEvent("item.completed", "commentary-done", 11, commentary.id, commentary.type, `commentary-completed:${commentary.id}:3`, { correlationId: commentary.id, causationId: "commentary-delta" }),
+  ]
+  f.events.push(...chain)
+  for (const row of f.events) if (Number(row.sequence) >= 6 && !chain.includes(row)) row.sequence = String(Number(row.sequence) + chain.length)
+  Object.assign(f.events.find(row => row.id === "call-start")!, { causationId: "commentary-done" })
+  f.items.push(reason, commentary)
 }
 
 describe("completed interactive discovery tool-batch recovery", () => {
@@ -81,7 +103,7 @@ describe("completed interactive discovery tool-batch recovery", () => {
   it("closes only the exact persisted tool batch and reuses its known usage", async () => {
     const f = fixture()
     const recovered = await recoverInteractiveDiscoveryCompletedToolBatch({ client: f.client as never, pool: {} as never, lease: f.lease,
-      turn: f.turn, rootTaskId: scope.rootTaskId, step: f.step, steps: [f.step], items: [f.call, f.result], events: f.events,
+      turn: f.turn, rootTaskId: scope.rootTaskId, step: f.step, steps: [f.step], items: f.items, events: f.events,
       agenda: f.agenda as never, now: new Date("2026-12-05T00:00:00Z") })
     expect(recovered).toEqual({ toolCallCount: 1, usage })
     expect(f.client.query).toHaveBeenCalledWith(expect.stringContaining("SET \"status\"='completed'"), [
@@ -90,6 +112,39 @@ describe("completed interactive discovery tool-batch recovery", () => {
     expect(mocks.append).toHaveBeenCalledWith({}, [expect.objectContaining({ type: "step.completed", causationId: "result-done",
       payload: { stepId, status: "completed", toolCallCount: 1, taskId: scope.rootTaskId } })], f.client)
     expect(mocks.binding).toHaveBeenCalledWith(f.client, { ...scope, stepId }, stepId, "agenda-event")
+  })
+
+  it("continues a fully durable batch through real reasoning and commentary item lifecycles", async () => {
+    const f = fixture()
+    addWriterOutputBridge(f)
+    const recovered = await recoverInteractiveDiscoveryCompletedToolBatch({ client: f.client as never, pool: {} as never, lease: f.lease,
+      turn: f.turn, rootTaskId: scope.rootTaskId, step: f.step, steps: [f.step], items: f.items, events: f.events,
+      agenda: f.agenda as never, now: new Date("2026-12-05T00:00:00Z") })
+    expect(recovered).toEqual({ toolCallCount: 1, usage })
+    expect(mocks.append).toHaveBeenCalledWith({}, [expect.objectContaining({ type: "step.completed", causationId: "result-done" })], f.client)
+  })
+
+  it.each([
+    ["detached call start", (f: ReturnType<typeof fixture>) => {
+      addWriterOutputBridge(f); Object.assign(f.events.find(row => row.id === "call-start")!, { causationId: "model-usage" })
+    }],
+    ["foreign bridge item", (f: ReturnType<typeof fixture>) => {
+      addWriterOutputBridge(f); Object.assign(f.events.find(row => row.id === "commentary-done")!, { eventItemTaskId: "foreign-root" })
+    }],
+    ["extra unallowed step event", (f: ReturnType<typeof fixture>) => {
+      const extra = event("agent.input.accepted", "extra-step-event", 6)
+      f.events.push(extra)
+      for (const row of f.events) if (Number(row.sequence) >= 6 && row !== extra) row.sequence = String(Number(row.sequence) + 1)
+    }],
+  ])("fails closed for %s", async (_label, mutate) => {
+    const f = fixture()
+    mutate(f)
+    const recovered = await recoverInteractiveDiscoveryCompletedToolBatch({ client: f.client as never, pool: {} as never, lease: f.lease,
+      turn: f.turn, rootTaskId: scope.rootTaskId, step: f.step, steps: [f.step], items: f.items, events: f.events,
+      agenda: f.agenda as never, now: new Date("2026-12-05T00:00:00Z") })
+    expect(recovered).toBeNull()
+    expect(f.client.query.mock.calls.some(([sql]) => sql.startsWith("UPDATE \"agent_steps\""))).toBe(false)
+    expect(mocks.append).not.toHaveBeenCalled()
   })
 
   it.each([
@@ -106,7 +161,7 @@ describe("completed interactive discovery tool-batch recovery", () => {
     const f = fixture()
     mutate(f)
     const recovered = await recoverInteractiveDiscoveryCompletedToolBatch({ client: f.client as never, pool: {} as never, lease: f.lease,
-      turn: f.turn, rootTaskId: scope.rootTaskId, step: f.step, steps: [f.step], items: [f.call, f.result], events: f.events,
+      turn: f.turn, rootTaskId: scope.rootTaskId, step: f.step, steps: [f.step], items: f.items, events: f.events,
       agenda: f.agenda as never, now: new Date("2026-12-05T00:00:00Z") })
     expect(recovered).toBeNull()
     expect(f.client.query.mock.calls.some(([sql]) => sql.startsWith("UPDATE \"agent_steps\""))).toBe(false)

@@ -704,15 +704,16 @@ jobs:
           const expected = [
             "recovers an unknown result after Worker exit and lost COMMIT ACK without overriding a stale owner or user Stop",
             "terminalizes an interactive-discovery result after SIGKILL following the durable model start",
+            "continues a fully durable discovery tool batch after SIGKILL without replaying its call",
           ]
           if (report?.success !== true || report.testResults?.length !== 1 || suite?.status !== "passed"
             || basename(suite.name ?? "") !== "turn-provider-result-unknown.pg.integration.test.ts"
             || report.numPassedTests !== expected.length || report.numFailedTests !== 0 || report.numPendingTests !== 0
             || tests.length !== expected.length || expected.some(title => tests.filter(test => test?.title === title && test?.status === "passed").length !== 1)) {
-            console.error("Provider-result unknown restart acceptance did not execute and pass both required cases.")
+            console.error("Provider-result unknown restart acceptance did not execute and pass all required cases.")
             process.exit(1)
           }
-          console.log("Verified ordinary and interactive-discovery provider-result unknown restart cases passed.")
+          console.log("Verified all required provider-result unknown restart cases passed.")
           NODE
       - name: Verify digest-verified Scout history after a real child Worker restart
         env:

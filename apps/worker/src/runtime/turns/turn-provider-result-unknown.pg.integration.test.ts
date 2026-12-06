@@ -443,6 +443,29 @@ describeWithPostgres("provider-unknown recovery before Root rebind on disposable
       expect(persisted).toMatchObject({ rootTaskId: expect.any(String), stepStatus: "streaming", finishReason: null,
         inputTokens: 0, outputTokens: 0, cost: 0, starts: "1", completions: "1", usages: "1",
         callItems: "1", resultItems: "1", stepClosures: "0" })
+      const commentary = await pool.query<{ itemId: string; status: string; phase: string; revision: number; id: string; type: string;
+        causationId: string | null; usageId: string; callStartCauseId: string | null }>(`SELECT item."id" AS "itemId", item."status", item."phase", item."revision",
+          event."id", event."type", event."causationId",
+          (SELECT usage_event."id" FROM "agent_events" AS usage_event WHERE usage_event."sessionId"=$1 AND usage_event."turnId"=$2 AND usage_event."taskId"=step."taskId"
+            AND usage_event."correlationId"=step."id" AND usage_event."type"='model.usage') AS "usageId",
+          (SELECT call_start."causationId" FROM "agent_events" AS call_start JOIN "agent_items" AS call_item
+            ON call_item."id"=call_start."itemId" AND call_item."sessionId"=call_start."sessionId" AND call_item."turnId"=call_start."turnId"
+            WHERE call_start."sessionId"=$1 AND call_start."turnId"=$2 AND call_start."taskId"=step."taskId"
+              AND call_item."stepId"=step."id" AND call_item."type"='tool_call' AND call_start."type"='item.started') AS "callStartCauseId"
+        FROM "agent_steps" AS step JOIN "agent_items" AS item ON item."sessionId"=step."sessionId" AND item."turnId"=step."turnId"
+          AND item."taskId"=step."taskId" AND item."stepId"=step."id"
+        JOIN "agent_events" AS event ON event."sessionId"=item."sessionId" AND event."turnId"=item."turnId" AND event."itemId"=item."id"
+        WHERE step."sessionId"=$1 AND step."turnId"=$2 AND step."taskId"=$3 AND step."id"=$4
+          AND item."type"='agent_message' AND item."phase"='commentary' AND item."status"='completed' AND item."revision"=3
+          AND event."type" IN ('item.started', 'item.delta', 'item.completed') ORDER BY event."sequence" ASC`,
+      [sessionId, started.turnId, persisted.rootTaskId, persisted.stepId])
+      expect(commentary.rows).toHaveLength(3)
+      expect(commentary.rows.map(row => row.type)).toEqual(["item.started", "item.delta", "item.completed"])
+      expect(commentary.rows.every(row => row.itemId === commentary.rows[0]!.itemId && row.status === "completed" && row.phase === "commentary" && row.revision === 3)).toBe(true)
+      expect(commentary.rows[0]!.causationId).toBe(commentary.rows[0]!.usageId)
+      expect(commentary.rows[1]!.causationId).toBe(commentary.rows[0]!.id)
+      expect(commentary.rows[2]!.causationId).toBe(commentary.rows[1]!.id)
+      expect(commentary.rows[0]!.callStartCauseId).toBe(commentary.rows[2]!.id)
       const binding = await pool.query<{ count: string }>(`SELECT COUNT(*)::text AS "count" FROM "agent_outbox"
         WHERE "aggregateId"=$1 AND "topic"='agent.private.step-context-binding.v1'
           AND "payload"->>'userId'=$2 AND "payload"->>'turnId'=$3 AND "payload"->>'rootTaskId'=$4 AND "payload"->>'stepId'=$5`,

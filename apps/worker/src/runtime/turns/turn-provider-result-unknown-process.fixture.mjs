@@ -156,6 +156,7 @@ function modelRuntime() {
 function completedToolBatchModelRuntime() {
   return { adapter: { id: "provider-result-unknown-fixture", profile, async *stream(request) {
     if (mode === "start-completed-tools") {
+      yield { type: "text_delta", text: "Searching jobs." }
       yield { type: "tool_call_completed", callId: "completed-discovery-list", name: "agent.list", arguments: { includeTerminal: false } }
       yield { type: "usage", inputTokens: 17, outputTokens: 5, estimatedCostUsd: 0.003 }
       yield { type: "completed", finishReason: "tool_calls" }
