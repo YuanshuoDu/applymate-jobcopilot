@@ -102,10 +102,12 @@ describe("completed interactive discovery tool-batch recovery", () => {
 
   it("closes only the exact persisted tool batch and reuses its known usage", async () => {
     const f = fixture()
+    const stages: string[] = []
     const recovered = await recoverInteractiveDiscoveryCompletedToolBatch({ client: f.client as never, pool: {} as never, lease: f.lease,
       turn: f.turn, rootTaskId: scope.rootTaskId, step: f.step, steps: [f.step], items: f.items, events: f.events,
-      agenda: f.agenda as never, now: new Date("2026-12-05T00:00:00Z") })
+      agenda: f.agenda as never, now: new Date("2026-12-05T00:00:00Z"), reportStage: stage => stages.push(stage) })
     expect(recovered).toEqual({ toolCallCount: 1, usage })
+    expect(stages).toEqual(["tool_batch_recovered"])
     expect(f.client.query).toHaveBeenCalledWith(expect.stringContaining("SET \"status\"='completed'"), [
       usage.inputTokens, usage.outputTokens, usage.estimatedCostUsd, expect.any(Date), stepId, scope.sessionId, scope.turnId, scope.rootTaskId,
     ])
@@ -122,6 +124,23 @@ describe("completed interactive discovery tool-batch recovery", () => {
       agenda: f.agenda as never, now: new Date("2026-12-05T00:00:00Z") })
     expect(recovered).toEqual({ toolCallCount: 1, usage })
     expect(mocks.append).toHaveBeenCalledWith({}, [expect.objectContaining({ type: "step.completed", causationId: "result-done" })], f.client)
+  })
+
+  it("reports proof rejection separately from context-binding mismatch", async () => {
+    const proofRejected = fixture(), proofStages: string[] = []
+    Object.assign(proofRejected.events[4]!, { causationId: "detached-completion" })
+    await expect(recoverInteractiveDiscoveryCompletedToolBatch({ client: proofRejected.client as never, pool: {} as never, lease: proofRejected.lease,
+      turn: proofRejected.turn, rootTaskId: scope.rootTaskId, step: proofRejected.step, steps: [proofRejected.step], items: proofRejected.items,
+      events: proofRejected.events, agenda: proofRejected.agenda as never, now: new Date(), reportStage: stage => proofStages.push(stage) })).resolves.toBeNull()
+    expect(proofStages).toEqual(["tool_batch_proof_rejected"])
+
+    const bindingRejected = fixture(), bindingStages: string[] = []
+    mocks.binding.mockResolvedValueOnce("")
+    await expect(recoverInteractiveDiscoveryCompletedToolBatch({ client: bindingRejected.client as never, pool: {} as never, lease: bindingRejected.lease,
+      turn: bindingRejected.turn, rootTaskId: scope.rootTaskId, step: bindingRejected.step, steps: [bindingRejected.step], items: bindingRejected.items,
+      events: bindingRejected.events, agenda: bindingRejected.agenda as never, now: new Date(), reportStage: stage => bindingStages.push(stage) })).resolves.toBeNull()
+    expect(bindingStages).toEqual(["context_binding_mismatch"])
+    expect(bindingRejected.client.query.mock.calls.some(([sql]) => sql.startsWith("UPDATE \"agent_steps\""))).toBe(false)
   })
 
   it.each([

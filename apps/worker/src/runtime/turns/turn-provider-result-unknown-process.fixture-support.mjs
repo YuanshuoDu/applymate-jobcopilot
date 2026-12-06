@@ -1,7 +1,30 @@
 const phases = new Set(["model_factory_called", "model_factory_not_called", "stream_entered", "restored_result_missing", "restored_result_verified"])
+const recoveryStages = new Set(["state_loader_entered", "state_loader_returned", "turn_input_ineligible", "candidate_eligible", "candidate_ineligible",
+  "owner_fence_rejected", "root_fence_rejected", "step_fence_rejected", "causal_evidence_unavailable", "tool_batch_proof_rejected",
+  "context_binding_mismatch", "step_write_conflict", "step_event_conflict", "tool_batch_recovered", "pre_model_resume_rejected",
+  "state_load_failed", "state_loaded"])
 
 export function reportCompletedToolPhase(mode, phase) {
   if (mode === "recover-completed-tools" && phases.has(phase)) process.stdout.write(`COMPLETED_TOOL_RECOVERY_PHASE ${phase}\n`)
+}
+
+export function reportCompletedToolRecoveryStage(mode, stage) {
+  if (mode === "recover-completed-tools" && recoveryStages.has(stage)) process.stdout.write(`COMPLETED_TOOL_RECOVERY_STAGE ${stage}\n`)
+}
+
+export function createCompletedToolRecoveryStateLoader(mode, loader) {
+  return async (pool, lease, at, options = {}) => {
+    const trace = mode === "recover-completed-tools"
+    if (trace) reportCompletedToolRecoveryStage(mode, "state_loader_entered")
+    try {
+      const state = await loader(pool, lease, at, { ...options, ...(trace ? { reportRecoveryStage: stage => reportCompletedToolRecoveryStage(mode, stage) } : {}) })
+      if (trace) reportCompletedToolRecoveryStage(mode, "state_loader_returned")
+      return state
+    } catch (error) {
+      if (trace) reportCompletedToolRecoveryStage(mode, "state_load_failed")
+      throw error
+    }
+  }
 }
 
 export function reportRestoredToolObservation(mode, messages) {
@@ -28,7 +51,18 @@ export function reportCompletedToolFailure(mode, error, modelFactoryCalls) {
     ["provider_result_unknown", "provider_result_unknown"],
     ["provider_result_unknown_recovery_commit_unconfirmed", "commit_unconfirmed"],
   ])
-  const category = codeCategories.get(code) ?? (/^[0-9A-Z]{5}$/.test(code) ? "database" : "error")
-  process.stdout.write(`COMPLETED_TOOL_RECOVERY_FAILURE ${category}\n`)
+  const messageCategories = new Map([
+    ["committed_agenda_resume_fence_invalid", "pre_model_resume_rejected"],
+    ["turn_not_owned", "turn_not_owned"],
+    ["turn_goal_missing", "turn_input_invalid"],
+    ["turn_intent_invalid", "turn_input_invalid"],
+    ["interactive_discovery_result_step_conflict", "step_conflict"],
+    ["interactive_discovery_result_step_event_conflict", "step_event_conflict"],
+    ["provider_result_unknown", "provider_result_unknown"],
+    ["provider_result_unknown_recovery_commit_unconfirmed", "commit_unconfirmed"],
+  ])
+  const safeCategory = codeCategories.get(code) ?? messageCategories.get(typeof record?.message === "string" ? record.message : "")
+    ?? (/^[0-9A-Z]{5}$/.test(code) ? "database" : "error")
+  process.stdout.write(`COMPLETED_TOOL_RECOVERY_FAILURE ${safeCategory}\n`)
   return true
 }

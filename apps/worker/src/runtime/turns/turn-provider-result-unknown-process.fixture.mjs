@@ -3,7 +3,7 @@ import { createCanonicalTurnRuntime } from "../canonical-turn-runtime.ts"
 import { closeSharedRedisConnections } from "../../redis.js"
 import { runTurnJob } from "./turn-queue.ts"
 import { createPgTurnEngineStore } from "./turn-engine-store.ts"
-import { reportCompletedToolFailure, reportRestoredToolObservation } from "./turn-provider-result-unknown-process.fixture-support.mjs"
+import { createCompletedToolRecoveryStateLoader, reportCompletedToolFailure, reportRestoredToolObservation } from "./turn-provider-result-unknown-process.fixture-support.mjs"
 
 const [, , mode, raw] = process.argv
 const input = JSON.parse(raw)
@@ -167,9 +167,8 @@ function completedToolBatchModelRuntime() {
 
 try {
   if (!["start-unknown", "recover-unknown", "recover-unknown-ack-lost", "start-completed-tools", "recover-completed-tools"].includes(mode)) throw new Error("fixture_mode_invalid")
-  const [{ createPgTaskGraphCommandPort }, { TASK_GRAPH_TEMPLATES }] = await Promise.all([
-    import("../subagents/pg-task-graph-command-port.ts"),
-    import("../subagents/task-graph-templates.ts"),
+  const [{ createPgTaskGraphCommandPort }, { TASK_GRAPH_TEMPLATES }, { loadCanonicalTurnState }] = await Promise.all([
+    import("../subagents/pg-task-graph-command-port.ts"), import("../subagents/task-graph-templates.ts"), import("../canonical-turn-state.ts"),
   ])
   const productionFlags = {
     taskGraphPlanningEnabled: true,
@@ -184,6 +183,7 @@ try {
     productionFlags,
     taskGraphCommandPort: createPgTaskGraphCommandPort(pool),
     taskGraphTemplates: TASK_GRAPH_TEMPLATES,
+    stateLoader: createCompletedToolRecoveryStateLoader(mode, loadCanonicalTurnState),
     authorizeUsage: async () => ({
       outputReservationRequired: false,
       maxOutputTokens: null,

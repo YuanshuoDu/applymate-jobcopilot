@@ -21,7 +21,7 @@ import { recoverCanonicalTurnQuestionContext } from "./turns/turn-question-runti
 import { buildCanonicalTurnResumeState } from "./canonical-turn-wait-resume-accounting.js"
 import { applyCompletionRecovery, FINAL_EVIDENCE_RECOVERY_FEEDBACK } from "./turns/completion-recovery-context.js"
 import { restoreTaskGraphDenialProgress, TASK_GRAPH_DENIAL_CHECKPOINT_EVENT_TYPE } from "./turns/task-graph-denial-resume.js"
-import { recoverInteractiveDiscoveryCompletedToolBatch } from "./turns/interactive-discovery-completed-tool-batch-recovery.js"
+import { recoverInteractiveDiscoveryCompletedToolBatch, type InteractiveDiscoveryRecoveryStage } from "./turns/interactive-discovery-completed-tool-batch-recovery.js"
 export type CanonicalTurnState = {
   readonly scope: TenantScope
   readonly source?: TurnSource; readonly ordinaryObjectiveContextBinding?: true; readonly providerResultUnknownContextBinding?: true
@@ -84,7 +84,7 @@ function turnIntent(value: unknown): CanonicalTurnIntent | undefined {
   if (parsed.kind === SELECTED_JOB_BATCH_PREPARATION_INTENT.kind) return SELECTED_JOB_BATCH_PREPARATION_INTENT
   throw new Error("turn_intent_invalid")
 }
-export type CanonicalTurnStateLoadOptions = { readonly consumeWaitOutcomes?: boolean; readonly durableWaitControlReader?: import("./tools/coordination-types.js").DurableWaitControlReader }
+export type CanonicalTurnStateLoadOptions = { readonly consumeWaitOutcomes?: boolean; readonly durableWaitControlReader?: import("./tools/coordination-types.js").DurableWaitControlReader; readonly reportRecoveryStage?: (stage: InteractiveDiscoveryRecoveryStage) => void }
 export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lease: TurnLease, now = new Date(), options: CanonicalTurnStateLoadOptions = {}): Promise<CanonicalTurnState> {
   const client = await pool.connect()
   let committed = false, discard = false
@@ -187,10 +187,10 @@ export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lea
       lease, rootTaskId, steps: stepsResult.rows, items: itemsResult.rows, events: eventsResult.rows, observations: snapshot.toolObservations, snapshot,
       reader: options.durableWaitControlReader, now,
     }) : undefined
-    const persistedIntent = object(persistedInput.intent), resultInputKind = providerResultUnknownTurnInputKind(turn.input, source, turn.executionMode, rootTaskId), candidate = stepsResult.rows.at(-1)
-    const completedBatch = resultInputKind === "interactive_discovery" && rootTaskId && candidate?.status === "streaming" && restoredAgenda
+    const persistedIntent = object(persistedInput.intent), resultInputKind = providerResultUnknownTurnInputKind(turn.input, source, turn.executionMode, rootTaskId), candidate = stepsResult.rows.at(-1), completedBatchCandidate = resultInputKind === "interactive_discovery" && !!rootTaskId && candidate?.status === "streaming" && !!restoredAgenda
+    options.reportRecoveryStage?.(resultInputKind === "interactive_discovery" ? completedBatchCandidate ? "candidate_eligible" : "candidate_ineligible" : "turn_input_ineligible"); const completedBatch = completedBatchCandidate && candidate && rootTaskId && restoredAgenda
       ? await recoverInteractiveDiscoveryCompletedToolBatch({ client, pool, lease, turn, rootTaskId, step: candidate, steps: stepsResult.rows, items: itemsResult.rows,
-        events: eventsResult.rows, agenda: restoredAgenda, now }) : null
+        events: eventsResult.rows, agenda: restoredAgenda, now, reportStage: options.reportRecoveryStage }) : null
     const last = stepsResult.rows[stepsResult.rows.length - 1]
     const taskGraphDenialProgress = rootTaskId ? restoreTaskGraphDenialProgress({ steps: stepsResult.rows, items: itemsResult.rows,
       events: eventsResult.rows, scope: { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId } }) : undefined
@@ -216,7 +216,7 @@ export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lea
     const needsProof = !!(!retiredSuccessor && committedAgendaResumeScope && last?.status === "streaming" && agendaScope === "current")
     const staged = needsProof && restoredAgenda?.resumeFence && last?.id === restoredAgenda.stepId && proofHint && baseResume ? await prepareCommittedAgendaStep(client,
       { ...committedAgendaResumeScope!, ownerId: lease.ownerId, leaseVersion: lease.leaseVersion, clientMessageId: persistedInput.clientMessageId as string }, stepsResult.rows, restoredAgenda!) : null
-    if (needsProof && !staged) throw new Error("committed_agenda_resume_fence_invalid")
+    if (needsProof && !staged) { options.reportRecoveryStage?.("pre_model_resume_rejected"); throw new Error("committed_agenda_resume_fence_invalid") }
     const retirementNomination = last?.errorCode === "agenda_superseded_by_steer" || !!(ordinaryObjective && typeof last?.id === "string"
       && await hasRetiredAgendaNomination(client, ordinaryObjective, last.id))
     if (retirementNomination && (!ordinaryObjective || !baseResume || !proofHint || typeof last?.id !== "string")) throw new Error("retired_agenda_resume_fence_invalid")
@@ -238,13 +238,13 @@ export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lea
     const commitResult = await client.query("COMMIT")
     if ((staged || retired || retiredSuccessor || completedBatch) && commitResult.command !== "COMMIT") throw new Error("committed_agenda_commit_unconfirmed")
     discard = false
-    committed = true
+    committed = true; options.reportRecoveryStage?.("state_loaded")
     staged?.afterCommit()
     retired?.afterCommit()
     retiredSuccessor?.afterCommit()
     return result
   } catch (error: unknown) {
-    if (!committed) await client.query("ROLLBACK").catch(() => undefined)
+    options.reportRecoveryStage?.("state_load_failed"); if (!committed) await client.query("ROLLBACK").catch(() => undefined)
     throw error
   } finally { client.release(discard ? true : undefined) }
 }

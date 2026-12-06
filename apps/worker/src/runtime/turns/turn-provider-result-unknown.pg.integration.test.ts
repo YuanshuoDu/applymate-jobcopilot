@@ -47,7 +47,11 @@ const safeAckFailures = new Set(["ACK_PHASE_FAILURE_TERMINAL_COMMITTED", "ACK_PH
   "ACK_PHASE_FAILURE_ENGINE_CONFLICT", "ACK_PHASE_FAILURE_AFTER_NONE",
   "ACK_PHASE_FAILURE_OTHER"])
 const safeCompletedRecoveryPhases = new Set(["model_factory_called", "model_factory_not_called", "stream_entered", "restored_result_missing", "restored_result_verified"])
-const safeCompletedRecoveryFailures = new Set(["database", "persistence_conflict", "step_conflict", "step_event_conflict", "provider_result_unknown", "commit_unconfirmed", "error"])
+const safeCompletedRecoveryStages = new Set(["state_loader_entered", "state_loader_returned", "turn_input_ineligible", "candidate_eligible", "candidate_ineligible",
+  "owner_fence_rejected", "root_fence_rejected", "step_fence_rejected", "causal_evidence_unavailable", "tool_batch_proof_rejected",
+  "context_binding_mismatch", "step_write_conflict", "step_event_conflict", "tool_batch_recovered", "pre_model_resume_rejected", "state_load_failed", "state_loaded"])
+const safeCompletedRecoveryFailures = new Set(["database", "persistence_conflict", "step_conflict", "step_event_conflict", "provider_result_unknown", "commit_unconfirmed",
+  "pre_model_resume_rejected", "turn_not_owned", "turn_input_invalid", "error"])
 type Prisma = { $disconnect(): Promise<void> }
 type Start = { start(input: { sessionId: string; userId: string; clientMessageId: string; source: "user"; objective: string;
   content: readonly { type: "text"; text: string }[]; verificationRequirements: { schemaVersion: "agent-harness.v2.objective-requirements.v1";
@@ -115,6 +119,13 @@ function observedCompletedRecoveryPhases(child: Child): string[] {
   }))]
 }
 
+function observedCompletedRecoveryStages(child: Child): string[] {
+  return [...new Set(child.lines.flatMap(value => {
+    const match = /^COMPLETED_TOOL_RECOVERY_STAGE ([a-z_]+)$/.exec(value)
+    return match && safeCompletedRecoveryStages.has(match[1]!) ? [match[1]!] : []
+  }))]
+}
+
 async function waitForLine(child: Child, prefix: string, timeoutMs: number): Promise<string> {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
@@ -126,15 +137,15 @@ async function waitForLine(child: Child, prefix: string, timeoutMs: number): Pro
       const match = /^COMPLETED_TOOL_RECOVERY_FAILURE ([a-z_]+)$/.exec(value)
       return !!match && safeCompletedRecoveryFailures.has(match[1]!)
     })
-    if (completedFailure) throw new Error(`Worker reached ${completedFailure} before ${prefix}; phases: ${observedCompletedRecoveryPhases(child).join(",") || "none"}`)
+    if (completedFailure) throw new Error(`Worker reached ${completedFailure} before ${prefix}; phases: ${observedCompletedRecoveryPhases(child).join(",") || "none"}; stages: ${observedCompletedRecoveryStages(child).join(",") || "none"}`)
     if (child.exitCode !== null || child.signalCode !== null) {
-      throw new Error(`Worker exited before ${prefix}; completed-recovery phases: ${observedCompletedRecoveryPhases(child).join(",") || "none"}`)
+      throw new Error(`Worker exited before ${prefix}; completed-recovery phases: ${observedCompletedRecoveryPhases(child).join(",") || "none"}; stages: ${observedCompletedRecoveryStages(child).join(",") || "none"}`)
     }
     await new Promise(resolve => setTimeout(resolve, 25))
   }
   const phases = observedAckPhases(child)
   const completedPhases = observedCompletedRecoveryPhases(child)
-  throw new Error(`Timed out waiting for ${prefix}; observed phases: ${[...phases, ...completedPhases].join(",") || "none"}`)
+  throw new Error(`Timed out waiting for ${prefix}; observed phases: ${[...phases, ...completedPhases].join(",") || "none"}; stages: ${observedCompletedRecoveryStages(child).join(",") || "none"}`)
 }
 
 type ExitPhase = "initial-worker-kill" | "recovery-worker-after-ack-loss" | "recovery-worker-terminalized" | "stop-worker-kill" | "test-cleanup"
