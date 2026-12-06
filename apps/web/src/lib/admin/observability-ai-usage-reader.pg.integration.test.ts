@@ -1,10 +1,12 @@
 import { randomUUID } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { PrismaClient } from '@prisma/client'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { MODEL_USAGE_OBSERVATION_SCHEMA_VERSION } from '@jobcopilot/agent-model'
 import { readAdminAiUsageSnapshot } from './observability-ai-usage-reader'
 
 const EXPECTED_DATABASE_URL = 'postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci'
+const fixtureRuntime = 'unknown'
 
 const collectionGuard = {
   ci: process.env.CI === 'true',
@@ -158,6 +160,11 @@ async function finalizeFixture(): Promise<void> {
 describe('admin observability fixture setup error handling', () => {
   it('keeps a successful beforeAll setup ready', async () => {
     await expect(captureFixtureSetup(async () => {})).resolves.toBeUndefined()
+    const migration = readFileSync(new URL('../../../prisma/migrations/20260826143000_add_api_usage_runtime/migration.sql', import.meta.url), 'utf8')
+    const runtimeConstraint = migration.match(/ADD CONSTRAINT "ai_usage_events_runtime_check"\s+CHECK \("runtime" IN \(([^)]+)\)\)/)
+    expect(runtimeConstraint).not.toBeNull()
+    const allowedRuntimes = Array.from(runtimeConstraint?.[1]?.matchAll(/'([^']+)'/g) ?? [], match => match[1])
+    expect(allowedRuntimes).toContain(fixtureRuntime)
   })
 
   it('classifies a failed beforeAll setup without exposing its message', async () => {
@@ -177,7 +184,7 @@ async function insertLegacy(id: string, cost: number, createdAt: Date) {
     INSERT INTO public.ai_usage_events
       (id, feature_key, provider, model, credential_source, runtime, input_tokens, output_tokens,
        estimated_cost_usd, usage_observation_schema_version, usage_observation, latency_ms, status, created_at)
-    VALUES (${id}, 'observability_reader_fixture', 'fixture', 'fixture', 'platform', 'test', 0, 0,
+    VALUES (${id}, 'observability_reader_fixture', 'fixture', 'fixture', 'platform', ${fixtureRuntime}, 0, 0,
       ${cost}, NULL, NULL, 1, 'success', ${createdAt})
   `
 }
@@ -204,7 +211,7 @@ describeWithPostgres(`admin AI usage reader on protected disposable PostgreSQL${
       INSERT INTO public.ai_usage_events
         (id, feature_key, provider, model, credential_source, runtime, input_tokens, output_tokens,
          estimated_cost_usd, usage_observation_schema_version, usage_observation, latency_ms, status, created_at)
-      VALUES (${ids.jsonNull}, 'observability_reader_fixture', 'fixture', 'fixture', 'platform', 'test', 0, 0,
+      VALUES (${ids.jsonNull}, 'observability_reader_fixture', 'fixture', 'fixture', 'platform', ${fixtureRuntime}, 0, 0,
         987.654, ${observationVersion}, 'null'::jsonb, 1, 'success', ${times.jsonNull})
       `)
       await runFixtureStage('seed_sign_cancellation', async () => {
@@ -216,11 +223,11 @@ describeWithPostgres(`admin AI usage reader on protected disposable PostgreSQL${
         (id, feature_key, provider, model, credential_source, runtime, input_tokens, output_tokens,
          estimated_cost_usd, usage_observation_schema_version, usage_observation, latency_ms, status, created_at)
       VALUES
-        (${ids.nonFiniteNan}, 'observability_reader_fixture', 'fixture', 'fixture', 'platform', 'test', 0, 0,
+        (${ids.nonFiniteNan}, 'observability_reader_fixture', 'fixture', 'fixture', 'platform', ${fixtureRuntime}, 0, 0,
           'NaN'::double precision, NULL, NULL, 1, 'success', ${times.nonFinite}),
-        (${ids.nonFinitePositiveInfinity}, 'observability_reader_fixture', 'fixture', 'fixture', 'platform', 'test', 0, 0,
+        (${ids.nonFinitePositiveInfinity}, 'observability_reader_fixture', 'fixture', 'fixture', 'platform', ${fixtureRuntime}, 0, 0,
           'Infinity'::double precision, NULL, NULL, 1, 'success', ${times.nonFinite}),
-        (${ids.nonFiniteNegativeInfinity}, 'observability_reader_fixture', 'fixture', 'fixture', 'platform', 'test', 0, 0,
+        (${ids.nonFiniteNegativeInfinity}, 'observability_reader_fixture', 'fixture', 'fixture', 'platform', ${fixtureRuntime}, 0, 0,
           '-Infinity'::double precision, NULL, NULL, 1, 'success', ${times.nonFinite})
       `)
       await runFixtureStage('seed_keyset_page', async () => fixtureDb!.$executeRaw`
@@ -228,7 +235,7 @@ describeWithPostgres(`admin AI usage reader on protected disposable PostgreSQL${
         (id, user_id, feature_key, provider, model, credential_source, runtime, input_tokens, output_tokens,
          estimated_cost_usd, usage_observation_schema_version, usage_observation, latency_ms, status, created_at)
       SELECT ${ids.pagePrefix} || lpad(ordinal::text, 5, '0'), NULL, 'observability_reader_fixture', 'fixture', 'fixture',
-        'platform', 'test', 0, 0, 123.456, ${observationVersion},
+        'platform', ${fixtureRuntime}, 0, 0, 123.456, ${observationVersion},
         jsonb_build_object(
           'schemaVersion', ${observationVersion},
           'inputTokens', jsonb_build_object('kind', 'known', 'value', 0),
@@ -243,7 +250,7 @@ describeWithPostgres(`admin AI usage reader on protected disposable PostgreSQL${
         (id, user_id, feature_key, provider, model, credential_source, runtime, input_tokens, output_tokens,
          estimated_cost_usd, usage_observation_schema_version, usage_observation, latency_ms, status, created_at)
       SELECT ${ids.capPrefix} || lpad(ordinal::text, 5, '0'), NULL, 'observability_reader_fixture', 'fixture', 'fixture',
-        'platform', 'test', 0, 0, 99.99, ${observationVersion}, 'null'::jsonb, 1, 'success', ${times.overCap}
+        'platform', ${fixtureRuntime}, 0, 0, 99.99, ${observationVersion}, 'null'::jsonb, 1, 'success', ${times.overCap}
       FROM generate_series(1, 25001) AS series(ordinal)
       `)
       fixtureSeeded = true
