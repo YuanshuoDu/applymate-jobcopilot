@@ -2643,10 +2643,10 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     // production command starts the TaskGraph fill; this does not exercise the initial Gate approval route.
     await testDb.agentTurn.update({ where: { id: ids.gateTurn }, data: { status: "completed", completedAt: new Date() } })
     await testDb.agentExecution.update({ where: { id: ids.execution }, data: { status: "completed", completedAt: new Date() } })
-    const fillCommand = await new AgentCommandService(db).startApplicationFillForReview({
+    const fillCommand = await runWithTenantContext(ids.user, () => new AgentCommandService(db).startApplicationFillForReview({
       sessionId: ids.session, userId: ids.user, applicationTaskId: gateTaskId,
       clientMessageId: `full-loop-fill-${runId}`,
-    })
+    }))
     expect(fillCommand.disposition).toBe("started")
     const firstFillTurnId = fillCommand.turnId
     expect(firstFillTurnId).toBeTruthy()
