@@ -43,6 +43,18 @@ export async function publishCompletedFillDispatchBatch(input: Readonly<{
   return published
 }
 
+/** Starts only when a caller explicitly composes the isolated private publisher. */
+export function startCompletedFillDispatchPublisher(pool: Pool, queue: PublisherQueue, options: Readonly<{ enabled: boolean; pollMs?: number; onError?: () => void }>) {
+  if (options.enabled !== true) return { async close() {} }
+  const configured = Number(options.pollMs ?? 250), pollMs = Number.isInteger(configured) && configured >= 250 && configured <= 30_000 ? configured : 250
+  let closed = false, inFlight: Promise<void> | null = null
+  const run = () => { if (closed || inFlight) return; const current = publishCompletedFillDispatchBatch({ enabled: true, pool, queue })
+    .then(() => undefined, () => { try { options.onError?.() } catch { /* Diagnostics cannot alter publication. */ } })
+    .finally(() => { if (inFlight === current) inFlight = null }); inFlight = current }
+  const timer = setInterval(run, pollMs); timer.unref?.(); run()
+  return { async close() { closed = true; clearInterval(timer); await inFlight } }
+}
+
 async function selectPage(pool: Pool, limit: number): Promise<SourceCandidate[]> {
   const page = async (after?: string) => (await pool.query<SourceCandidate>(`SELECT "id", "userId"
     FROM public.completed_fill_execution_private_source_page_v1($1::text, $2::integer)`,

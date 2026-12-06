@@ -1,5 +1,6 @@
 import type { ApplyTaskPayload } from "@jobcopilot/shared"
 import type { Job } from "bullmq"
+import type { Pool } from "pg"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import type { CompletedFillSubmitSettlement } from "../db/application-completed-fill-submit-outcome.js"
 import type { ApplicationSubmissionStartScope } from "../db/application-task-state.js"
@@ -68,7 +69,8 @@ function fixture(options: Parameters<typeof createCompletedFillExecution>[0] = {
   const isCurrent = vi.fn(() => !worker.signal.aborted && !options.signal?.aborted)
   const completedFillBinding = createCompletedFillSubmitReservationBinding(scope)
   const claim: CompletedFillClaimHandoff = {
-    scope, completedFillBinding, submitPayload, job, isQueuePaused, workerSignal: worker.signal, isCurrent,
+    scope, completedFillBinding, completedFillLedger: null, submitPayload, job, pool: mocks.pool as unknown as Pool,
+    isQueuePaused, workerSignal: worker.signal, isCurrent,
   }
   const context = createApplyJobRunContext({ job, payload: submitPayload, isQueuePaused, workerTaskId: scope.workerTaskId, executionId: scope.executionId })
   context.taskContext = {

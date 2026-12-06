@@ -52,6 +52,13 @@ describe("completed Fill execution ledger transaction primitives", () => {
     expect(verification).toContain("'public.completed_fill_execution_private_source_lock_v1(text,text)'::regprocedure::oid")
   })
 
+  it("stages only the exact private dispatch topic, never an ordinary submission intent", () => {
+    const verification = readFileSync(new URL("../../../web/prisma/rls/completed-fill-execution-verification.sql", import.meta.url), "utf8")
+    const stage = verification.split("CREATE OR REPLACE FUNCTION public.completed_fill_execution_stage_v1")[1]?.split("END; $$;")[0]
+    expect(stage).toContain('"topic" = \'application.completed-fill.dispatch.v1\'')
+    expect(stage).not.toContain("application.submit.dispatch")
+  })
+
   it("claims only the exact queued execution and published original queue delivery on the caller's client", async () => {
     const f = client()
     expect(await claimCompletedFillExecutionWithClient(f.client, identity)).toBe(true)

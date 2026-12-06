@@ -33,6 +33,7 @@ import {
   resolveExistingSubmitIntent,
   verifyAndCancelSubmissionJob,
 } from "./apply-queue-client";
+import { COMPLETED_FILL_DISPATCH_TOPIC } from "./completed-fill-dispatch-intent";
 
 const submitPayload = {
   applicationTaskId: "task-1",
@@ -382,20 +383,58 @@ describe("apply queue submission recovery check", () => {
       constraintHash: identity.constraintHash,
       workerTaskId: identity.workerTaskId,
     };
-    const findUnique = vi.fn().mockResolvedValue(intent);
-    const findMany = vi.fn().mockResolvedValue([{ data: queuedEvent }]);
+    const outboxRows = vi.fn().mockResolvedValue([intent]);
+    const events = vi.fn().mockResolvedValue([{ data: queuedEvent }]);
     const tx = {
-      agentOutbox: { findUnique },
-      applicationTaskEvent: { findMany },
+      agentOutbox: { findMany: outboxRows },
+      applicationTaskEvent: { findMany: events },
     } as unknown as Parameters<typeof resolveExistingSubmitIntent>[0];
 
     await expect(resolveExistingSubmitIntent(tx, intent)).resolves.toBe(identity.workerTaskId);
-    expect(findUnique).toHaveBeenCalledWith({ where: { idempotencyKey: intent.idempotencyKey } });
-    expect(findMany).toHaveBeenCalledWith({
+    expect(outboxRows).toHaveBeenCalledWith({ where: { OR: [
+      { idempotencyKey: intent.idempotencyKey }, { id: intent.id },
+    ] } });
+    expect(events).toHaveBeenCalledWith({
       where: { taskId: submitPayload.applicationTaskId, type: "submission_queued" }, select: { data: true },
     });
-    expect(findUnique).toHaveBeenCalledTimes(1);
-    expect(findMany).toHaveBeenCalledTimes(1);
+    expect(outboxRows).toHaveBeenCalledTimes(1);
+    expect(events).toHaveBeenCalledTimes(1);
+  });
+
+  it("replays one exact private-topic intent without depending on current configuration", async () => {
+    const intent = createSubmitIntent(submitPayload);
+    const identity = intent.payload;
+    const privateIntent = { ...intent, topic: COMPLETED_FILL_DISPATCH_TOPIC };
+    const event = { data: { applicationTaskId: identity.applicationTaskId, userId: identity.userId, jobId: identity.jobId,
+      sessionId: identity.sessionId, fillTurnId: identity.fillTurnId, approvalId: identity.receiptId, receiptId: identity.receiptId,
+      constraintHash: identity.constraintHash, workerTaskId: identity.workerTaskId } };
+    const outboxRows = vi.fn().mockResolvedValue([privateIntent]);
+    const events = vi.fn().mockResolvedValue([event]);
+    const tx = { agentOutbox: { findMany: outboxRows }, applicationTaskEvent: { findMany: events } }
+      as unknown as Parameters<typeof resolveExistingSubmitIntent>[0];
+
+    await expect(resolveExistingSubmitIntent(tx, intent)).resolves.toBe(identity.workerTaskId);
+  });
+
+  it("rejects conflicting ordinary/private rows or duplicate events for one worker attempt", async () => {
+    const intent = createSubmitIntent(submitPayload);
+    const identity = intent.payload;
+    const privateIntent = { ...intent, topic: COMPLETED_FILL_DISPATCH_TOPIC };
+    const eventData = { applicationTaskId: identity.applicationTaskId, userId: identity.userId, jobId: identity.jobId,
+      sessionId: identity.sessionId, fillTurnId: identity.fillTurnId, approvalId: identity.receiptId, receiptId: identity.receiptId,
+      constraintHash: identity.constraintHash, workerTaskId: identity.workerTaskId };
+    const outboxRows = vi.fn();
+    const events = vi.fn();
+    const tx = { agentOutbox: { findMany: outboxRows }, applicationTaskEvent: { findMany: events } }
+      as unknown as Parameters<typeof resolveExistingSubmitIntent>[0];
+
+    outboxRows.mockResolvedValueOnce([intent, privateIntent]);
+    events.mockResolvedValueOnce([{ data: eventData }]);
+    await expect(resolveExistingSubmitIntent(tx, intent)).rejects.toThrow("conflicts with the current approved attempt");
+
+    outboxRows.mockResolvedValueOnce([privateIntent]);
+    events.mockResolvedValueOnce([{ data: eventData }, { data: { ...eventData, receiptId: "another-approval" } }]);
+    await expect(resolveExistingSubmitIntent(tx, intent)).rejects.toThrow("conflicts with the current approved attempt");
   });
 
   it("rejects a changed outbox identity or submission event", async () => {
@@ -412,22 +451,22 @@ describe("apply queue submission recovery check", () => {
       constraintHash: identity.constraintHash,
       workerTaskId: identity.workerTaskId,
     };
-    const findUnique = vi.fn();
-    const findMany = vi.fn();
+    const outboxRows = vi.fn();
+    const events = vi.fn();
     const tx = {
-      agentOutbox: { findUnique },
-      applicationTaskEvent: { findMany },
+      agentOutbox: { findMany: outboxRows },
+      applicationTaskEvent: { findMany: events },
     } as unknown as Parameters<typeof resolveExistingSubmitIntent>[0];
 
-    findUnique.mockResolvedValueOnce({
+    outboxRows.mockResolvedValueOnce([{
       ...intent,
       payload: { ...intent.payload, fillTurnId: "another-turn" },
-    });
-    findMany.mockResolvedValueOnce([{ data: queuedEvent }]);
+    }]);
+    events.mockResolvedValueOnce([{ data: queuedEvent }]);
     await expect(resolveExistingSubmitIntent(tx, intent)).rejects.toThrow("conflicts with the current approved attempt");
 
-    findUnique.mockResolvedValueOnce(intent);
-    findMany.mockResolvedValueOnce([{ data: { ...queuedEvent, receiptId: "another-approval" } }]);
+    outboxRows.mockResolvedValueOnce([intent]);
+    events.mockResolvedValueOnce([{ data: { ...queuedEvent, receiptId: "another-approval" } }]);
     await expect(resolveExistingSubmitIntent(tx, intent)).rejects.toThrow("conflicts with the current approved attempt");
   });
 

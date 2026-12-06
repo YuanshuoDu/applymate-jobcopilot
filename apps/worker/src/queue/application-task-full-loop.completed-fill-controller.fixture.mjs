@@ -7,7 +7,7 @@ import {
 } from "./application-task-full-loop.completed-fill-barriers.fixture.mjs"
 import { readGuardedCompletedFillTarget } from "./application-task-full-loop.completed-fill-target.fixture.mjs"
 import { createGuardedCompletedFillFixtureWorker } from "./application-task-full-loop.completed-fill-worker.fixture.mjs"
-import { provisionReviewedSubmitTransport, REVIEWED_MULTIPART_URL } from "./application-task-full-loop.reviewed-submit-transport.mjs"
+import { provisionReviewedSubmitTransport, REVIEWED_MULTIPART_URL, REVIEWED_COMPLETED_FILL_URL } from "./application-task-full-loop.reviewed-submit-transport.mjs"
 
 export const COMPLETED_FILL_GRANT_FIRST_ARMED = "COMPLETED_FILL_GRANT_FIRST_ARMED"
 
@@ -26,13 +26,11 @@ const ROUTE_BOUNDARIES = new Set([
 ])
 
 function failure(action) { return new Error(`completed_fill_fixture_controller_${action}_unavailable`) }
-
 function deferred() {
   let resolve
   const promise = new Promise(done => { resolve = done })
   return { promise, resolve }
 }
-
 function settlementFor(disposition) {
   const state = disposition?.state
   if (["stopped", "submitted", "submission_uncertain"].includes(state) && typeof disposition.written === "boolean") {
@@ -44,10 +42,10 @@ function settlementFor(disposition) {
 
 /** Owns one guarded Apply Worker and its held transport. The fixture owner publishes and resumes the queue. */
 export function createGuardedCompletedFillFixtureController(options) {
-  const { order, queue, coordinates, socketPath, ca, report, signal, observeMilestone } = options ?? {}
+  const { order, queue, pool, coordinates, socketPath, ca, report, signal, observeMilestone } = options ?? {}
   const markers = order === "stop-first" ? [COMPLETED_FILL_STOP_FIRST_ARMED]
     : order === "grant-first" ? [COMPLETED_FILL_GRANT_FIRST_ARMED, COMPLETED_FILL_GRANT_FIRST_ACK_HELD] : []
-  if (!markers.length || !queue || !coordinates || typeof report !== "function" || !Buffer.isBuffer(ca) || !ca.length
+  if (!markers.length || !queue || !pool || !coordinates || typeof report !== "function" || !Buffer.isBuffer(ca) || !ca.length
     || typeof socketPath !== "string" || (signal !== undefined && !(signal instanceof AbortSignal))) throw failure("setup")
   const scope = Object.freeze({ ...coordinates })
   const authority = Buffer.from(ca)
@@ -70,7 +68,7 @@ export function createGuardedCompletedFillFixtureController(options) {
   }
 
   async function assemble() {
-    worker = await createGuardedCompletedFillFixtureWorker({ queue, async bindVerifiedAttempt() {
+    worker = await createGuardedCompletedFillFixtureWorker({ queue, pool, async bindVerifiedAttempt() {
       if (scope.userId !== process.env.APPLICATION_TASK_FULL_LOOP_USER_ID) throw failure("binding")
       await checkProtectedReceiver(socketPath, authority)
       if (lifetime.signal.aborted) throw failure("binding")
@@ -108,7 +106,8 @@ export function createGuardedCompletedFillFixtureController(options) {
   }
 
   async function prepareTransport(page, intent, attemptToken, facts) {
-    if (!active || finished || transported || lifetime.signal.aborted || intent?.method !== "POST" || intent.url !== REVIEWED_MULTIPART_URL
+    if (!active || finished || transported || lifetime.signal.aborted || intent?.method !== "POST"
+      || ![REVIEWED_MULTIPART_URL, REVIEWED_COMPLETED_FILL_URL].includes(intent.url)
       || !Object.isFrozen(facts) || typeof facts?.resumeTempPath !== "string" || !facts.resumeTempPath.trim()
       || typeof facts.firstName !== "string" || !facts.firstName.trim()) return null
     transported = true

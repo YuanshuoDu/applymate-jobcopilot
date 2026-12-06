@@ -2,10 +2,11 @@ import { createHash } from "node:crypto"
 import { hashApprovalScope } from "@jobcopilot/agent-protocol"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { protocolScope } from "../runtime/approval/types.js"
+import { completedFillDispatchKeys } from "./application-completed-fill-outbox.js"
 // @ts-expect-error The fixture-only ESM module is loaded directly by Vitest.
 import { readGuardedCompletedFillTarget } from "./application-task-full-loop.completed-fill-target.fixture.mjs"
 // @ts-expect-error The fixture-only ESM module is loaded directly by Vitest.
-import { REVIEWED_MULTIPART_URL } from "./application-task-full-loop.reviewed-submit-transport.mjs"
+import { REVIEWED_COMPLETED_FILL_URL, REVIEWED_MULTIPART_URL } from "./application-task-full-loop.reviewed-submit-transport.mjs"
 
 const userId = "full-loop-user-synthetic"
 const sessionId = "synthetic-session", fillTurnId = "synthetic-fill", rootTaskId = "synthetic-original-root"
@@ -27,6 +28,7 @@ const stepId = `approved-fill-resume:${turnDigest}:3:2`
 const finalItemId = `turn:${fillTurnId}:item:final:${stepId}`
 const terminalEventId = `turn:${fillTurnId}:event:turn-completed`
 
+const privateTopic = "application.completed-fill.dispatch.v1"
 const reads = {
   tenant: "current_setting('app.user_id', true)",
   root: 'FROM "agent_sessions" AS session',
@@ -34,13 +36,15 @@ const reads = {
   selection: 'SELECT "input" FROM "agent_turns"',
   queued: 'FROM "application_tasks" AS task',
   outbox: 'FROM "agent_outbox"',
+  privateLock: "completed_fill_execution_private_source_lock_v1",
+  dispatch: "completed_fill_execution_dispatch_state_v1",
 }
 type Read = keyof typeof reads
 type Rows = Record<Read, Record<string, unknown>[]>
 
-function witness() {
+function witness(applyUrl: string = REVIEWED_MULTIPART_URL as string) {
   const identity = { applicationTaskId, userId, jobId, sessionId, fillTurnId, receiptId: approvalId, constraintHash }
-  const submitPayload = { ...identity, operation: "submit", applyUrl: REVIEWED_MULTIPART_URL as string, personaId: "server-side", resumePath: "" }
+  const submitPayload = { ...identity, operation: "submit", applyUrl, personaId: "server-side", resumePath: "" }
   const storedPayload = { ...identity, workerTaskId, submitPayload }
   const usage = { inputTokens: 7, outputTokens: 9, estimatedCostUsd: 0.0001 }
   const final = { schemaVersion: "agent-harness.v2.final", completed: true, terminalReason: "goal_satisfied",
@@ -59,8 +63,24 @@ function witness() {
     queued: [{ actor: "user", body: "User approved this job for background submission.",
       data: { ...identity, approvalId, workerTaskId } }],
     outbox: [{ id: outboxId, topic, aggregateId: sessionId, idempotencyKey, published: true, payload: storedPayload }],
+    privateLock: [], dispatch: [],
   } satisfies Rows
   return { rows, storedPayload }
+}
+
+function privateWitness() {
+  const { rows, storedPayload } = witness(REVIEWED_COMPLETED_FILL_URL as string)
+  const artifactHash = approvalScope.resourceHash
+  const keys = completedFillDispatchKeys({ userId, sessionId, fillTurnId, applicationTaskId, jobId,
+    approvalId, constraintHash, workerTaskId, sourceTurnId, artifactHash }, 1)!
+  const publishedAt = new Date("2030-01-02T03:04:05.000Z")
+  rows.privateLock = [{ aggregateId: sessionId, applicationTaskId, attemptCount: 1, constraintHash,
+    fillTurnId, id: outboxId, idempotencyKey, jobId, publishedAt, receiptId: approvalId, sessionId,
+    topic: privateTopic, userId, workerTaskId }]
+  rows.outbox = [{ id: outboxId, topic: privateTopic, aggregateId: sessionId, idempotencyKey,
+    payload: storedPayload, publishedAt, attemptCount: 1, lastError: null }]
+  rows.dispatch = [{ executionState: "queued", dispatchState: "published", sourcePublished: true }]
+  return { rows, storedPayload, keys }
 }
 
 function guardedClient(rows: Rows) {
@@ -109,6 +129,37 @@ describe("guarded completed Fill fixture target", () => {
     expect(statements[4]).toContain("job.url = $7")
     expect(statements[5]).toContain('"aggregateId" = $1 AND "topic" = $2')
     expect(statements[5]).toContain('"publishedAt" IS NOT NULL AND "lastError" IS NULL AND "attemptCount" > 0')
+  })
+
+  it("returns a private target only after its published ledger identity is re-read", async () => {
+    const { rows, storedPayload, keys } = privateWitness()
+    const client = guardedClient(rows)
+    const target = await readGuardedCompletedFillTarget(client, coordinates, { privateDispatch: true })
+    expect(target).toMatchObject({ ...storedPayload, dispatchTopic: privateTopic })
+    expect(target?.submitPayload.applyUrl).toBe(REVIEWED_COMPLETED_FILL_URL)
+    expect(Object.isFrozen(target)).toBe(true)
+    expect(Object.isFrozen(target?.submitPayload)).toBe(true)
+    expect(client.query.mock.calls.map(([, values]) => values)).toEqual([
+      [userId], [sessionId, userId, fillTurnId, terminalEventId],
+      [userId, sessionId, fillTurnId, applicationTaskId, jobId, `application-submit:${applicationTaskId}`],
+      [fillTurnId, sessionId, userId],
+      [applicationTaskId, userId, jobId, sessionId, fillTurnId, workerTaskId, REVIEWED_COMPLETED_FILL_URL, approvalId],
+      [outboxId, userId], [outboxId, sessionId, privateTopic],
+      [keys.ledgerId, 1, userId, sessionId, fillTurnId, sourceTurnId, applicationTaskId, jobId, approvalId,
+        workerTaskId, constraintHash, approvalScope.resourceHash, keys.outboxId, keys.dispatchKey,
+        keys.sourceOutboxId, keys.sourceIdempotencyKey],
+    ])
+  })
+
+  it.each([
+    { dispatch: [{ executionState: "claimed", dispatchState: "published", sourcePublished: true }] },
+    { dispatch: [] },
+    { privateLock: [{ ...privateWitness().rows.privateLock[0], receiptId: "another-approval" }] },
+    { outbox: [{ ...privateWitness().rows.outbox[0], publishedAt: null, attemptCount: 0 }] },
+  ])("fails closed when the private publication witness is absent or changed", async override => {
+    const { rows } = privateWitness()
+    expect(await readGuardedCompletedFillTarget(guardedClient({ ...rows, ...override }), coordinates,
+      { privateDispatch: true })).toBeNull()
   })
 
   it.each([

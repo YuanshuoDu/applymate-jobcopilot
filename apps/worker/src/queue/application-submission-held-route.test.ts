@@ -3,13 +3,14 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 import type { ApplicationSubmissionStartScope } from "../db/application-task-state.js"
 import type { ApplyJobRunContext } from "./apply-job-runner.js"
 import type { ReviewedSubmissionStartAck } from "./application-submission-route-gate.js"
+import { rememberCompletedFillQueueLease } from "./application-completed-fill-claim.js"
 import {
   createHeldSubmissionRouteProtection, observeHeldSubmissionRouteBoundary, readHeldSubmissionRouteOutcome, runHeldSubmissionRoute,
 } from "./application-submission-held-route.js"
 
 const mocks = vi.hoisted(() => ({
   pool: { connect: vi.fn() },
-  inspect: vi.fn(), markStarted: vi.fn(), recordStage: vi.fn(), hasGrant: vi.fn(),
+  inspect: vi.fn(), markStarted: vi.fn(), recordStage: vi.fn(), hasGrant: vi.fn(), startGate: vi.fn(),
 }))
 vi.mock("../db/apply-results.js", () => ({ getPool: () => mocks.pool }))
 vi.mock("../db/application-task-state.js", () => ({ markSubmissionRequestStarted: mocks.markStarted }))
@@ -17,6 +18,9 @@ vi.mock("../db/reviewed-application-submit-request-fence.js", () => ({ inspectAp
 vi.mock("../db/application-submission-stop-state.js", () => ({
   recordApplicationSubmissionStopStage: mocks.recordStage,
   hasExactApplicationSubmissionDispatchGrantWithClient: mocks.hasGrant,
+}))
+vi.mock("../runtime/interrupt/application-submission-start-gate.js", () => ({
+  createApplicationSubmissionStartGate: mocks.startGate,
 }))
 
 const identity = {
@@ -73,6 +77,33 @@ beforeEach(() => {
   mocks.markStarted.mockResolvedValue("started")
   mocks.recordStage.mockResolvedValue("recorded")
   mocks.hasGrant.mockResolvedValue(true)
+  mocks.startGate.mockReturnValue({ arm: vi.fn().mockResolvedValue("inactive"), grant: vi.fn() })
+})
+
+describe("private completed-Fill pool selection", () => {
+  it("fails closed when a committed private ledger has no dedicated pool", async () => {
+    const test = fixture()
+    test.context.completedFillLedger = Object.freeze({}) as NonNullable<ApplyJobRunContext["completedFillLedger"]>
+    test.context.job = {} as ApplyJobRunContext["job"]
+    rememberCompletedFillQueueLease(test.context.job, scope, async () => true)
+    await test.run()
+    expect(mocks.startGate).not.toHaveBeenCalled()
+    expect(mocks.pool.connect).not.toHaveBeenCalled()
+    expect(test.start).not.toHaveBeenCalled()
+    expect(test.outcome()).toBe("unavailable")
+  })
+
+  it("binds a private ledger gate to the dedicated pool rather than the ordinary pool", async () => {
+    const test = fixture(), privatePool = { connect: vi.fn() }
+    test.context.completedFillLedger = Object.freeze({}) as NonNullable<ApplyJobRunContext["completedFillLedger"]>
+    test.context.completedFillPool = privatePool as unknown as NonNullable<ApplyJobRunContext["completedFillPool"]>
+    test.context.job = {} as ApplyJobRunContext["job"]
+    rememberCompletedFillQueueLease(test.context.job, scope, async () => true)
+    await test.run()
+    expect(mocks.startGate).toHaveBeenCalledExactlyOnceWith(privatePool, scope, test.context.completedFillLedger)
+    expect(mocks.pool.connect).not.toHaveBeenCalled()
+    expect(test.outcome()).toBe("unavailable")
+  })
 })
 
 describe("the staged route uses the real arm, grant and held acknowledgement coordinators", () => {

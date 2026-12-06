@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto"
 import { matchesApplyTaskSubmitPayload } from "@jobcopilot/shared"
 import type { Page, Request } from "playwright-core"
-import { getPool } from "../db/apply-results.js"
 import type { ApplicationSubmissionStartScope } from "../db/application-task-state.js"
 import { readCompletedFillSubmitReservationScope, readReviewedApplicationSubmitSelection, type CompletedFillSubmitReservationBinding } from "../db/reviewed-application-submit-material.js"
 import { prepareReviewedGreenhouseSubmitForm, runGreenhouseFlow } from "../flows/greenhouse-flow.js"
@@ -73,9 +72,9 @@ export function validateCompletedFillBrowserOptions(context: ApplyJobRunContext,
 }
 
 export async function readReviewedSubmissionRequirement(context: ApplyJobRunContext): Promise<"absent" | "selected" | "required"> {
-  const identity = context.submissionIdentity; if (!identity) return "required";
+  const identity = context.submissionIdentity, pool = context.completedFillPool; if (!identity || !pool || !context.completedFillLedger) return "required";
   try {
-    const client = await getPool().connect();
+    const client = await pool.connect();
     try {
       await client.query("BEGIN READ ONLY"); await client.query("SELECT set_config($1, $2, true)", ["app.user_id", identity.userId]);
       const selection = await readReviewedApplicationSubmitSelection(client, identity);
@@ -103,7 +102,8 @@ export async function executeBrowserSubmitTool(
   ports: Omit<Parameters<typeof createPgApplicationSubmitTool>[0], "pool" | "identity">,
 ): Promise<ApplicationSubmitOutput> {
   const { userId, jobId, applicationTaskId, receiptId, constraintHash } = context.payload
-  const tool = createPgApplicationSubmitTool({ pool: getPool(), identity, ...ports })
+  const pool = context.completedFillLedger && context.completedFillPool; if (!pool) throw new Error("completed_fill_private_pool_unavailable")
+  const tool = createPgApplicationSubmitTool({ pool, identity, ...ports })
   const linkedSignal = linkAbortSignals([AbortSignal.timeout(APPLY_TIMEOUT_MS), context.state.stopController.signal])
   try {
     return await tool.execute({

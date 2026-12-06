@@ -23,7 +23,7 @@ vi.mock("./application-submit-outbox-terminal-recovery.js", () => ({
   matchesSubmitJobPayload: (actual: unknown, intent: { submitPayload: unknown }) =>
     JSON.stringify(actual) === JSON.stringify(intent.submitPayload),
 }))
-import { publishCompletedFillDispatchBatch } from "./application-completed-fill-publisher.js"
+import { publishCompletedFillDispatchBatch, startCompletedFillDispatchPublisher } from "./application-completed-fill-publisher.js"
 
 const digest = createHash("sha256").update(JSON.stringify(["application", "fill", "approval"])).digest("hex")
 const workerTaskId = "apply-submit-" + digest
@@ -125,6 +125,22 @@ function fixture(options: Readonly<{
 beforeEach(() => vi.resetAllMocks())
 
 describe("private completed Fill outbox publisher", () => {
+  it("keeps the poller dormant unless explicitly enabled", async () => {
+    const f = fixture()
+    const publisher = startCompletedFillDispatchPublisher(f.pool, f.queue, { enabled: false })
+    await publisher.close()
+    expect(f.queue.isPaused).not.toHaveBeenCalled()
+    expect(f.pool.query).not.toHaveBeenCalled()
+  })
+
+  it("runs one bounded private batch and joins it on close", async () => {
+    const f = fixture()
+    const publisher = startCompletedFillDispatchPublisher(f.pool, f.queue, { enabled: true, pollMs: 30_000 })
+    await vi.waitFor(() => expect(f.queue.isPaused).toHaveBeenCalledOnce())
+    await publisher.close()
+    expect(f.pool.query).toHaveBeenCalledOnce()
+  })
+
   it("recognizes the exact synthetic private outbox intent", () => {
     const row = sourceRow()
     expect(matchesCompletedFillPrivateOutbox({

@@ -73,7 +73,7 @@ BEGIN
       OR "idempotencyKey" = regexp_replace(p_worker, '^apply-submit-', 'application-submit:') OR "payload"->>'workerTaskId' = p_worker LIMIT 2) AS candidates) <> 1 OR NOT EXISTS (
     SELECT 1 FROM public."agent_outbox" WHERE "id" = regexp_replace(p_worker, '^apply-submit-', 'application-submit-outbox-')
       AND "idempotencyKey" = regexp_replace(p_worker, '^apply-submit-', 'application-submit:')
-      AND "topic" = 'application.submit.dispatch' AND "aggregateId" = p_session AND jsonb_typeof("payload"->'submitPayload') = 'object'
+      AND "topic" = 'application.completed-fill.dispatch.v1' AND "aggregateId" = p_session AND jsonb_typeof("payload"->'submitPayload') = 'object'
       AND "payload" - 'submitPayload' = jsonb_build_object('applicationTaskId', p_application, 'userId', p_user, 'jobId', p_job,
         'sessionId', p_session, 'fillTurnId', p_fill, 'receiptId', p_approval, 'constraintHash', p_constraint, 'workerTaskId', p_worker)
       AND "payload"->'submitPayload' @> jsonb_build_object('applicationTaskId', p_application, 'userId', p_user, 'jobId', p_job,

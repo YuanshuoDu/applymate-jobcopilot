@@ -1,4 +1,5 @@
 import type { Pool, PoolClient } from "pg"
+import { createHash } from "node:crypto"
 import { hashApprovalScope } from "@jobcopilot/agent-protocol"
 import {
   APPLICATION_SUBMISSION_STOP_PROTOCOL_SCHEMA,
@@ -6,8 +7,10 @@ import {
   type ApplicationSubmissionStopStage,
 } from "@jobcopilot/shared/application-submission-stop-protocol"
 import { describe, expect, it, vi } from "vitest"
+import { completedFillQueueClaimIdentities } from "../queue/application-completed-fill-outbox.js"
 import { protocolScope } from "../runtime/approval/types.js"
 import { settleCompletedFillSubmissionStop } from "./application-completed-fill-stop-outcome.js"
+import type { CompletedFillLedgerIdentity } from "./application-completed-fill-execution-ledger.js"
 import type { ApplicationSubmissionStartScope } from "./application-task-state.js"
 import { createCompletedFillSubmitReservationBinding } from "./reviewed-application-submit-material.js"
 import { STOPPED_BEFORE_SUBMISSION_MESSAGE } from "./reviewed-application-submit-stop.js"
@@ -18,9 +21,11 @@ vi.mock("./reviewed-application-submit-material.js", async (importOriginal) => (
   readReviewedApplicationSubmitMaterial: readMaterial,
 }))
 
+const applicationTaskId = "application", fillTurnId = "fill", approvalId = "approval"
+const workerTaskId = `apply-submit-${createHash("sha256").update(JSON.stringify([applicationTaskId, fillTurnId, approvalId])).digest("hex")}`
 const fill = {
-  userId: "owner", sessionId: "session", turnId: "fill", fillTurnId: "fill", applicationTaskId: "application",
-  jobId: "job", approvalId: "approval", workerTaskId: "worker", executionId: "execution",
+  userId: "owner", sessionId: "session", turnId: fillTurnId, fillTurnId, applicationTaskId,
+  jobId: "job", approvalId, workerTaskId, executionId: "execution",
 }
 const artifactHash = "a".repeat(64)
 const approvalScope = protocolScope({
@@ -56,12 +61,14 @@ type Options = {
   rollbackCommand?: string
   commitRolledBack?: boolean
   lostCommitResponse?: boolean
+  failLedgerStop?: boolean
 }
 
 async function fixture(options: Options = {}) {
   const constraintHash = await hashApprovalScope(approvalScope)
   const scope: ApplicationSubmissionStartScope = { ...fill, constraintHash }
   const binding = createCompletedFillSubmitReservationBinding(scope)
+  const ledger = completedFillQueueClaimIdentities(scope, "source-turn", artifactHash, "fixture-lock")!.ledger
   const { turnId: _turnId, executionId, ...attemptKey } = scope
   const stopKey = { ...attemptKey, receiptId: scope.approvalId }
   const stageRows = (options.stages ?? ["armed", "stop_requested"]).map(stage => ({
@@ -74,6 +81,8 @@ async function fixture(options: Options = {}) {
     id: "attempt", userId: scope.userId, jobId: scope.jobId, receiptId: scope.approvalId, constraintHash,
     artifactHash, state: "reserved", responseRef: null, errorCode: null, ...options.attempt,
   }
+  let durableAttempt = { ...attempt }
+  let pendingAttempt: typeof attempt | undefined
   let durable = {
     status: "filling", checkpoint: "submission_request_started", workerTaskId: scope.workerTaskId,
     completedAt: null, error: null, jobStatus: "saved", workflowState: "submitting", appliedAt: null, ...options.target,
@@ -86,10 +95,12 @@ async function fixture(options: Options = {}) {
   const query = vi.fn(async (sql: string, values: unknown[] = []) => {
     if (sql === "BEGIN") {
       pending = { ...durable }
+      pendingAttempt = { ...durableAttempt }
       return result()
     }
     if (sql === "ROLLBACK") {
       pending = undefined
+      pendingAttempt = undefined
       return result([], options.rollbackCommand ?? "ROLLBACK")
     }
     if (!pending) throw new Error("Missing test transaction")
@@ -99,7 +110,9 @@ async function fixture(options: Options = {}) {
         return result([], "ROLLBACK")
       }
       durable = pending
+      durableAttempt = pendingAttempt ?? durableAttempt
       pending = undefined
+      pendingAttempt = undefined
       if (lostCommitResponse) {
         lostCommitResponse = false
         throw new Error("Test connection failed after commit")
@@ -134,7 +147,7 @@ async function fixture(options: Options = {}) {
     if (sql.includes('job."appliedAt"')) return result([pending])
     if (sql.includes('FROM "submission_attempt"')) {
       expect(values).toEqual([scope.approvalId, scope.userId, scope.jobId])
-      return result([attempt])
+      return result(pendingAttempt ? [pendingAttempt] : [])
     }
     if (sql.includes('FROM "agent_approvals"')) {
       expect(values).toEqual([scope.approvalId, scope.userId])
@@ -154,6 +167,14 @@ async function fixture(options: Options = {}) {
     if (sql.includes("'submission_evidence_recorded'")) {
       expect(values).toEqual([scope.applicationTaskId, scope.approvalId, scope.workerTaskId, executionId, attempt.id])
       return result(options.successEvidence ? [{ id: "success-proof" }] : [])
+    }
+    if (sql.includes("completed_fill_execution_stop_v1")) return result([{ applied: !options.failLedgerStop }])
+    if (sql.startsWith('UPDATE "submission_attempt"')) {
+      expect(values).toEqual(["user_stopped_before_release", attempt.id, scope.userId, scope.jobId,
+        scope.approvalId, scope.constraintHash, artifactHash])
+      if (!pendingAttempt) return result()
+      Object.assign(pendingAttempt, { state: "failed", errorCode: "user_stopped_before_release" })
+      return result([{ id: attempt.id }])
     }
     if (sql.startsWith('UPDATE "application_tasks"')) {
       expect(values).toEqual([
@@ -179,14 +200,33 @@ async function fixture(options: Options = {}) {
   const connect = vi.fn(async () => client)
   const pool = { connect } as unknown as Pool
   return {
-    pool, scope, binding, query, release, connect, client,
-    settle: () => settleCompletedFillSubmissionStop(pool, scope, binding),
-    state: () => durable,
+    pool, scope, binding, ledger, query, release, connect, client,
+    settle: (identity?: CompletedFillLedgerIdentity) => settleCompletedFillSubmissionStop(pool, scope, binding, identity),
+    state: () => ({ ...durable, attempt: durableAttempt }),
     mutations: () => query.mock.calls.filter(([sql]) => /^\s*(INSERT|UPDATE|DELETE)\s/.test(sql)),
   }
 }
 
 describe("completed Fill Stop-first settlement", () => {
+  it("fails the exact attempt and closes its private ledger with the same Stop transaction", async () => {
+    const test = await fixture()
+    await expect(test.settle(test.ledger)).resolves.toBe("settled")
+    expect(test.state()).toMatchObject({ status: "failed", workflowState: "ready_to_apply",
+      attempt: { state: "failed", errorCode: "user_stopped_before_release" } })
+    const statements = test.query.mock.calls.map(([sql]) => sql)
+    expect(statements.findIndex(sql => sql.startsWith('UPDATE "submission_attempt"')))
+      .toBeLessThan(statements.findIndex(sql => sql.startsWith('UPDATE "application_tasks"')))
+    expect(statements.indexOf("COMMIT")).toBeGreaterThan(statements.findIndex(sql => sql.includes("completed_fill_execution_stop_v1")))
+  })
+
+  it("rolls back both Stop writes when the private ledger refuses the exact transition", async () => {
+    const test = await fixture({ failLedgerStop: true })
+    await expect(test.settle(test.ledger)).resolves.toBe("unavailable")
+    expect(test.state()).toMatchObject({ status: "filling", workflowState: "submitting",
+      attempt: { state: "reserved", errorCode: null } })
+    expect(test.query.mock.calls.map(([sql]) => sql)).toContain("ROLLBACK")
+  })
+
   it("uses the owner lock order and atomically settles only the exact Task and Job", async () => {
     const test = await fixture()
     await expect(test.settle()).resolves.toBe("settled")

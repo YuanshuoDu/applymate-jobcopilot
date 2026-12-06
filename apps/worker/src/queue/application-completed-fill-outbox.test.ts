@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto"
 import { describe, expect, it, vi } from "vitest"
-import { completedFillDispatchKeys, stageCompletedFillDispatchWithClient } from "./application-completed-fill-outbox.js"
+import { completedFillDispatchKeys, completedFillQueueClaimIdentities, stageCompletedFillDispatchWithClient } from "./application-completed-fill-outbox.js"
 
 const workerTaskId = `apply-submit-${createHash("sha256").update(JSON.stringify(["application", "fill", "approval"])).digest("hex")}`
 const scope = { userId: "user", sessionId: "session", fillTurnId: "fill", sourceTurnId: "source", applicationTaskId: "application",
@@ -57,6 +57,20 @@ describe("completed Fill typed dispatch identity", () => {
     expect(await stageCompletedFillDispatchWithClient({ query } as never, scope, 1)).toBeNull()
     query.mockRejectedValueOnce(new Error("synthetic database failure"))
     await expect(stageCompletedFillDispatchWithClient({ query } as never, scope, 1)).rejects.toThrow("synthetic database failure")
+  })
+
+  it("binds a private ledger identity to the live queue token without persisting the token", () => {
+    const identity = completedFillQueueClaimIdentities({ ...scope, turnId: scope.fillTurnId, executionId: "execution" },
+      scope.sourceTurnId, scope.artifactHash, "bull-lock-token")
+    const replay = completedFillQueueClaimIdentities({ ...scope, turnId: scope.fillTurnId, executionId: "execution" },
+      scope.sourceTurnId, scope.artifactHash, "bull-lock-token")
+    const changed = completedFillQueueClaimIdentities({ ...scope, turnId: scope.fillTurnId, executionId: "execution" },
+      scope.sourceTurnId, scope.artifactHash, "other-lock-token")
+    expect(identity).toEqual(replay)
+    expect(identity?.ledger.queueLeaseHash).not.toBe(changed?.ledger.queueLeaseHash)
+    expect(JSON.stringify(identity)).not.toContain("bull-lock-token")
+    expect(completedFillQueueClaimIdentities({ ...scope, turnId: scope.fillTurnId, executionId: "execution" },
+      scope.sourceTurnId, scope.artifactHash, "0")).toBeNull()
   })
 
   it("takes one identity snapshot before deriving keys and issuing the query", async () => {
