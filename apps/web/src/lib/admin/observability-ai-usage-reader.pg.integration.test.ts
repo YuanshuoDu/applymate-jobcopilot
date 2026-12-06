@@ -50,6 +50,48 @@ const ids = {
 const observationVersion = MODEL_USAGE_OBSERVATION_SCHEMA_VERSION
 let fixtureDb: PrismaClient | undefined
 let fixtureSeeded = false
+type FixtureStage = 'client_init' | 'connect' | 'seed_legacy_zero' | 'seed_json_null' | 'seed_sign_cancellation' | 'seed_nonfinite' | 'seed_keyset_page' | 'seed_row_cap' | 'cleanup_delete' | 'cleanup_disconnect'
+
+const DATABASE_ERROR_CATEGORIES: Record<string, string> = {
+  '22003': 'numeric_out_of_range',
+  '22P02': 'invalid_text_representation',
+  '23502': 'not_null_violation',
+  '23503': 'foreign_key_violation',
+  '23505': 'unique_violation',
+  '25006': 'read_only_violation',
+  '40001': 'serialization_failure',
+  '42501': 'insufficient_privilege',
+  '42P01': 'undefined_table',
+  '42703': 'undefined_column',
+  '42883': 'undefined_function',
+  '53300': 'too_many_connections',
+  '57014': 'query_cancelled',
+  P1001: 'connection_unreachable',
+  P1002: 'connection_timeout',
+  P1017: 'connection_closed',
+  P2010: 'raw_query_failed',
+  P2021: 'missing_table',
+  P2022: 'missing_column',
+  P2023: 'data_conversion',
+}
+
+function safeDatabaseErrorCategory(error: unknown): string {
+  if (error === null || typeof error !== 'object') return 'other'
+  const record = error as Record<string, unknown>
+  const meta = record.meta !== null && typeof record.meta === 'object' ? record.meta as Record<string, unknown> : null
+  for (const candidate of [meta?.code, record.code]) {
+    if (typeof candidate === 'string' && DATABASE_ERROR_CATEGORIES[candidate]) return DATABASE_ERROR_CATEGORIES[candidate]!
+  }
+  return 'other'
+}
+
+async function runFixtureStage(stage: FixtureStage, operation: () => Promise<unknown>): Promise<void> {
+  try {
+    await operation()
+  } catch (error) {
+    throw new Error(`ADMIN_OBSERVABILITY_PG_FIXTURE:${stage}:${safeDatabaseErrorCategory(error)}`)
+  }
+}
 
 function rangeAt(timestamp: Date) {
   return { since: new Date(timestamp.getTime() - 1_000), until: new Date(timestamp.getTime() + 1_000) }
@@ -67,19 +109,23 @@ async function insertLegacy(id: string, cost: number, createdAt: Date) {
 
 describeWithPostgres('admin AI usage reader on protected disposable PostgreSQL', () => {
   beforeAll(async () => {
-    fixtureDb = new PrismaClient({ datasources: { db: { url: databaseUrl! } } })
-    await fixtureDb.$connect()
-    await insertLegacy(ids.legacyZero, 0, times.legacyZero)
-    await fixtureDb.$executeRaw`
+    await runFixtureStage('client_init', async () => {
+      fixtureDb = new PrismaClient({ datasources: { db: { url: databaseUrl! } } })
+    })
+    await runFixtureStage('connect', async () => fixtureDb!.$connect())
+    await runFixtureStage('seed_legacy_zero', async () => insertLegacy(ids.legacyZero, 0, times.legacyZero))
+    await runFixtureStage('seed_json_null', async () => fixtureDb!.$executeRaw`
       INSERT INTO public.ai_usage_events
         (id, feature_key, provider, model, credential_source, runtime, input_tokens, output_tokens,
          estimated_cost_usd, usage_observation_schema_version, usage_observation, latency_ms, status, created_at)
       VALUES (${ids.jsonNull}, 'observability_reader_fixture', 'fixture', 'fixture', 'platform', 'test', 0, 0,
         987.654, ${observationVersion}, 'null'::jsonb, 1, 'success', ${times.jsonNull})
-    `
-    await insertLegacy(ids.signPositive, 1, times.signCancellation)
-    await insertLegacy(ids.signNegative, -1, times.signCancellation)
-    await fixtureDb.$executeRaw`
+    `)
+    await runFixtureStage('seed_sign_cancellation', async () => {
+      await insertLegacy(ids.signPositive, 1, times.signCancellation)
+      await insertLegacy(ids.signNegative, -1, times.signCancellation)
+    })
+    await runFixtureStage('seed_nonfinite', async () => fixtureDb!.$executeRaw`
       INSERT INTO public.ai_usage_events
         (id, feature_key, provider, model, credential_source, runtime, input_tokens, output_tokens,
          estimated_cost_usd, usage_observation_schema_version, usage_observation, latency_ms, status, created_at)
@@ -90,8 +136,8 @@ describeWithPostgres('admin AI usage reader on protected disposable PostgreSQL',
           'Infinity'::double precision, NULL, NULL, 1, 'success', ${times.nonFinite}),
         (${ids.nonFiniteNegativeInfinity}, 'observability_reader_fixture', 'fixture', 'fixture', 'platform', 'test', 0, 0,
           '-Infinity'::double precision, NULL, NULL, 1, 'success', ${times.nonFinite})
-    `
-    await fixtureDb.$executeRaw`
+    `)
+    await runFixtureStage('seed_keyset_page', async () => fixtureDb!.$executeRaw`
       INSERT INTO public.ai_usage_events
         (id, user_id, feature_key, provider, model, credential_source, runtime, input_tokens, output_tokens,
          estimated_cost_usd, usage_observation_schema_version, usage_observation, latency_ms, status, created_at)
@@ -105,25 +151,27 @@ describeWithPostgres('admin AI usage reader on protected disposable PostgreSQL',
         ),
         1, 'success', ${times.paged}
       FROM generate_series(1, 501) AS series(ordinal)
-    `
-    await fixtureDb.$executeRaw`
+    `)
+    await runFixtureStage('seed_row_cap', async () => fixtureDb!.$executeRaw`
       INSERT INTO public.ai_usage_events
         (id, user_id, feature_key, provider, model, credential_source, runtime, input_tokens, output_tokens,
          estimated_cost_usd, usage_observation_schema_version, usage_observation, latency_ms, status, created_at)
       SELECT ${ids.capPrefix} || lpad(ordinal::text, 5, '0'), NULL, 'observability_reader_fixture', 'fixture', 'fixture',
         'platform', 'test', 0, 0, 99.99, ${observationVersion}, 'null'::jsonb, 1, 'success', ${times.overCap}
       FROM generate_series(1, 25001) AS series(ordinal)
-    `
+    `)
     fixtureSeeded = true
   }, 30_000)
 
   afterAll(async () => {
     if (!fixtureDb) return
     try {
-      const deleted = await fixtureDb.$executeRaw`DELETE FROM public.ai_usage_events WHERE id LIKE ${`${idPrefix}%`}`
-      if (fixtureSeeded) expect(deleted).toBe(expectedFixtureRows)
+      await runFixtureStage('cleanup_delete', async () => {
+        const deleted = await fixtureDb!.$executeRaw`DELETE FROM public.ai_usage_events WHERE id LIKE ${`${idPrefix}%`}`
+        if (fixtureSeeded) expect(deleted).toBe(expectedFixtureRows)
+      })
     } finally {
-      await fixtureDb.$disconnect()
+      await runFixtureStage('cleanup_disconnect', async () => fixtureDb!.$disconnect())
     }
   })
 

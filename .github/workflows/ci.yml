@@ -633,13 +633,15 @@ jobs:
             echo 'admin_observability_ai_cost_reader_guard_failed' >&2
             exit 1
           fi
-          if ! pnpm --filter @jobcopilot/web exec vitest run --no-file-parallelism \
+          vitest_exit=0
+          pnpm --filter @jobcopilot/web exec vitest run --no-file-parallelism \
             src/lib/admin/observability-ai-usage-reader.pg.integration.test.ts \
-            --reporter=default --reporter=json --outputFile.json="$RESULT_PATH" > /dev/null 2>&1; then
-            echo 'admin_observability_ai_cost_reader_tests_failed' >&2
+            --reporter=default --reporter=json --outputFile.json="$RESULT_PATH" > /dev/null 2>&1 || vitest_exit=$?
+          if [[ ! -s "$RESULT_PATH" ]]; then
+            echo 'admin_observability_ai_cost_reader_report_missing' >&2
             exit 1
           fi
-          node - "$RESULT_PATH" <<'NODE'
+          node - "$RESULT_PATH" "$vitest_exit" <<'NODE'
           try {
             const { readFileSync } = require("node:fs")
             const path = require("node:path")
@@ -647,21 +649,65 @@ jobs:
             const suites = report.testResults
             const expectedPath = path.resolve(process.env.GITHUB_WORKSPACE, "apps/web/src/lib/admin/observability-ai-usage-reader.pg.integration.test.ts")
             const expectedCases = [
-              "preserves a real legacy zero as a complete known total",
-              "treats a real JSONB null as unknown despite a nonzero compatibility cost",
-              "does not let positive and negative legacy costs cancel into a known zero",
-              "counts PostgreSQL NaN and infinities as unknown legacy costs",
-              "reconciles tied real rows across the 500-row keyset boundary",
-              "returns unavailable without a subtotal above the real non-legacy row cap",
-            ].sort()
+              { name: "preserves a real legacy zero as a complete known total", stage: "read_legacy_zero" },
+              { name: "treats a real JSONB null as unknown despite a nonzero compatibility cost", stage: "read_json_null" },
+              { name: "does not let positive and negative legacy costs cancel into a known zero", stage: "read_sign_cancellation" },
+              { name: "counts PostgreSQL NaN and infinities as unknown legacy costs", stage: "read_nonfinite" },
+              { name: "reconciles tied real rows across the 500-row keyset boundary", stage: "read_keyset_page" },
+              { name: "returns unavailable without a subtotal above the real non-legacy row cap", stage: "read_row_cap" },
+            ]
+            expectedCases.sort((left, right) => left.name.localeCompare(right.name))
             const suite = Array.isArray(suites) && suites.length === 1 ? suites[0] : null
             const cases = suite?.assertionResults
-            if (report.success !== true || report.numTotalTests !== expectedCases.length || report.numPassedTests !== expectedCases.length
-              || report.numFailedTests !== 0 || report.numPendingTests !== 0 || report.numTodoTests !== 0
-              || suite?.name !== expectedPath || suite.status !== "passed" || !Array.isArray(cases)
-              || cases.length !== expectedCases.length || cases.some(test => test.status !== "passed")
-              || JSON.stringify(cases.map(test => test.title).sort()) !== JSON.stringify(expectedCases)) throw new Error()
-            console.log("admin_observability_ai_cost_reader_passed_6")
+            const testStatuses = new Map((Array.isArray(cases) ? cases : []).map(test => [test.title, test.status]))
+            const caseStatusAllowlist = new Set(["passed", "failed", "pending", "skipped", "todo"])
+            const safeCases = expectedCases.map(test => {
+              const status = testStatuses.get(test.name)
+              return { test: test.name, stage: test.stage, status: caseStatusAllowlist.has(status) ? status : "missing" }
+            })
+            const fixtureStages = new Set(["client_init", "connect", "seed_legacy_zero", "seed_json_null", "seed_sign_cancellation", "seed_nonfinite", "seed_keyset_page", "seed_row_cap", "cleanup_delete", "cleanup_disconnect"])
+            const errorCategories = new Set(["numeric_out_of_range", "invalid_text_representation", "not_null_violation", "foreign_key_violation", "unique_violation", "read_only_violation", "serialization_failure", "insufficient_privilege", "undefined_table", "undefined_column", "undefined_function", "too_many_connections", "query_cancelled", "connection_unreachable", "connection_timeout", "connection_closed", "raw_query_failed", "missing_table", "missing_column", "data_conversion", "other"])
+            const fixtureDiagnostics = new Map()
+            function findFixtureDiagnostics(value) {
+              if (typeof value === "string") {
+                const marker = /ADMIN_OBSERVABILITY_PG_FIXTURE:([a-z_]+):([a-z_]+)/g
+                for (const match of value.matchAll(marker)) {
+                  if (fixtureStages.has(match[1]) && errorCategories.has(match[2])) fixtureDiagnostics.set(`${match[1]}:${match[2]}`, { stage: match[1], category: match[2] })
+                }
+              } else if (Array.isArray(value)) {
+                for (const item of value) findFixtureDiagnostics(item)
+              } else if (value !== null && typeof value === "object") {
+                for (const item of Object.values(value)) findFixtureDiagnostics(item)
+              }
+            }
+            findFixtureDiagnostics(report)
+            const pending = Number.isInteger(report.numPendingTests) ? report.numPendingTests : null
+            const todo = Number.isInteger(report.numTodoTests) ? report.numTodoTests : null
+            const skipped = pending !== null && todo !== null && pending >= todo ? pending - todo : null
+            const runnerExit = Number(process.argv[3])
+            const passed = report.success === true && report.numTotalTests === expectedCases.length
+              && report.numPassedTests === expectedCases.length && report.numFailedTests === 0
+              && skipped === 0 && runnerExit === 0 && suite?.name === expectedPath && suite.status === "passed"
+              && Array.isArray(cases) && cases.length === expectedCases.length
+              && safeCases.every(test => test.status === "passed")
+              && JSON.stringify(cases.map(test => test.title).sort()) === JSON.stringify(expectedCases.map(test => test.name).sort())
+            if (!passed) {
+              const safeStatus = value => ["passed", "failed", "pending", "skipped", "todo"].includes(value) ? value : "missing"
+              console.error(JSON.stringify({
+                event: "admin_observability_ai_cost_reader_failed",
+                total: Number.isInteger(report.numTotalTests) ? report.numTotalTests : null,
+                passed: Number.isInteger(report.numPassedTests) ? report.numPassedTests : null,
+                failed: Number.isInteger(report.numFailedTests) ? report.numFailedTests : null,
+                pending,
+                todo,
+                skipped,
+                cases: safeCases.map(test => ({ ...test, status: safeStatus(test.status) })),
+                fixtureDiagnostics: [...fixtureDiagnostics.values()],
+              }))
+              process.exitCode = 1
+            } else {
+              console.log("admin_observability_ai_cost_reader_passed_6")
+            }
           } catch {
             console.error("admin_observability_ai_cost_reader_report_failed")
             process.exitCode = 1
