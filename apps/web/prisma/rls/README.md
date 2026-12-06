@@ -2,7 +2,9 @@
 
 The application uses Prisma connection pooling, so `app.user_id` must be set with `SET LOCAL` inside the same transaction as the candidate query. Use `src/lib/db/tenant-context.ts` for candidate-service transactions; do not set this value with a session-level `SET`.
 
-`enable.sql` is intentionally deployment-gated. Run it only with a candidate-service database role after the tenant-query inventory and cross-tenant SQL tests pass. Running it against the current shared Prisma connection before that migration will deny existing candidate traffic because those requests do not yet carry a tenant transaction context.
+`enable.sql` is intentionally deployment-gated. Apply it only after the tenant-query inventory and cross-tenant SQL tests pass, using the audited direct superuser migration connection described below; do not run the migration as the candidate-service database role. Running it against the current shared Prisma connection before that migration will deny existing candidate traffic because those requests do not yet carry a tenant transaction context.
+
+`enable.sql` includes `tenant-context-proof.sql` with psql's `\ir` command. This entrypoint requires a direct, audited PostgreSQL superuser migration connection, without `SET ROLE`; an ordinary `CREATEROLE` login is rejected. Run it in one transaction so the temporary proof-owner membership cannot be committed before it is revoked. From the repository root, use `psql --single-transaction --set ON_ERROR_STOP=1 --command "SET LOCAL app.applymate_enable_rls = 'on'" --file apps/web/prisma/rls/enable.sql`. The SQL checks that one transaction spans the entrypoint and include. JavaScript and Prisma test harnesses must load `tenant-context-proof.sql` and substitute its text for that include inside their transaction before executing or inspecting the SQL. Keep the candidate grants revoked until the narrow proof capabilities have been independently reviewed; this proof does not make the existing mutable-GUC RLS policies tenant-safe.
 
 Candidate requests activate their tenant context in `requireAuth`, and the
 Prisma runtime wrapper starts an interactive transaction, sets `app.user_id`,

@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto"
+import { createHash, randomBytes, randomUUID } from "node:crypto"
 import { createRequire } from "node:module"
 import { spawn, type ChildProcess } from "node:child_process"
 import { createServer, type Server } from "node:http"
@@ -11,6 +11,7 @@ import { isDeepStrictEqual } from "node:util"
 
 import { Prisma, PrismaClient } from "@prisma/client"
 import { hashApprovalNonce, hashApprovalScope, isApprovalHash } from "@jobcopilot/agent-protocol"
+import { platformEnvironment } from "@jobcopilot/shared/feature-flags"
 import { bindReviewedApplicationSubmissionMaterial, canonicalJson, hashApplicationSubmissionMaterial, hashReviewedApplicationMaterialProof, isApplicationSubmissionManifest,
   matchesApplyTaskSubmitPayload, parseReviewedApplicationFillBrowserStartEvent, REVIEWED_APPLICATION_FILL_SOURCE_SCHEMA, type ApplyTaskSubmitIdentity } from "@jobcopilot/shared"
 import { APPLICATION_SUBMISSION_STOP_PROTOCOL_SCHEMA, applicationSubmissionStopEventId, matchesExactApplicationSubmissionStopAttempt,
@@ -66,6 +67,8 @@ const observerApplicationName = `full-loop-observer.${runId}`
 const workerApplicationName = (order: CompletedFillOrder) => `full-loop-worker.${runId}.${order}`
 const webDatabaseUrl = process.env.COMPLETED_FILL_WEB_DATABASE_URL
 const taggedWebUrl = `${webDatabaseUrl ?? DATABASE_URL}?application_name=${webApplicationName}`
+const tenantProofKeyId = `full-loop-${runId}`
+const tenantProofKeyHex = randomBytes(32).toString("hex")
 const SAFE_DIAGNOSTIC_ERROR_CODES = new Set([
   "turn_execution_failed",
   "no_progress",
@@ -116,6 +119,13 @@ const SAFE_DIAGNOSTIC_ERROR_CODES = new Set([
 function diagnosticMachineErrorCode(value: unknown): string | null {
   if (value === null || value === undefined) return null
   return typeof value === "string" && SAFE_DIAGNOSTIC_ERROR_CODES.has(value) ? value : "present"
+}
+
+function isPgPermissionDenied(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false
+  const value = error as { code?: unknown; meta?: unknown }
+  const meta = value.meta && typeof value.meta === "object" ? value.meta as { code?: unknown } : null
+  return value.code === "42501" || (value.code === "P2010" && meta?.code === "42501")
 }
 
 const SAFE_SUBMIT_OUTBOX_ERROR_CATEGORIES = [
@@ -296,6 +306,7 @@ let completedFillQueue: InstanceType<typeof Queue> | undefined
 let turnQueue: InstanceType<typeof Queue> | undefined
 let subagentQueue: InstanceType<typeof Queue> | undefined
 let createdUsers: string[] = []
+let createdFeatureFlagId: string | null = null
 let dbConnected = false
 let priorApplicationFillTaskGraph: string | undefined
 let priorWorkerSecret: string | undefined
@@ -303,6 +314,10 @@ let reviewedBridge: Server | undefined
 let reviewedRouteDb: PrismaClient | undefined
 let completedFillObserver: PrismaClient | undefined
 let priorWebDatabaseUrl: string | undefined
+let priorTenantProofKeyId: string | undefined
+let priorTenantProofSigningKey: string | undefined
+let tenantProofKeyInstalled = false
+let tenantProofCapabilitiesGranted = false
 const reviewedScopes: Array<{ userId: string; sessionId: string; jobId: string }> = []
 const reviewedBridgeAttempts: Array<{ outboxId: string; status: string | null; lost: boolean }> = []
 
@@ -331,10 +346,18 @@ beforeAll(() => {
   }
   priorWebDatabaseUrl = process.env.DATABASE_URL
   process.env.DATABASE_URL = taggedWebUrl
+  priorTenantProofKeyId = process.env.RLS_TENANT_CONTEXT_KEY_ID
+  priorTenantProofSigningKey = process.env.RLS_TENANT_CONTEXT_SIGNING_KEY
+  process.env.RLS_TENANT_CONTEXT_KEY_ID = tenantProofKeyId
+  process.env.RLS_TENANT_CONTEXT_SIGNING_KEY = tenantProofKeyHex
 })
 
 afterAll(() => {
   if (priorWebDatabaseUrl !== undefined) process.env.DATABASE_URL = priorWebDatabaseUrl
+  if (priorTenantProofKeyId === undefined) delete process.env.RLS_TENANT_CONTEXT_KEY_ID
+  else process.env.RLS_TENANT_CONTEXT_KEY_ID = priorTenantProofKeyId
+  if (priorTenantProofSigningKey === undefined) delete process.env.RLS_TENANT_CONTEXT_SIGNING_KEY
+  else process.env.RLS_TENANT_CONTEXT_SIGNING_KEY = priorTenantProofSigningKey
 })
 
 async function requireTaggedConnection(client: Pick<Prisma.TransactionClient, "$queryRaw">, applicationName: string): Promise<void> {
@@ -1065,31 +1088,38 @@ function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "revi
   | "reviewed-completed-fill-worker", order?: CompletedFillOrder): Child {
   if ((mode === "reviewed-completed-fill-worker") !== (order !== undefined)) throw new Error("completed_fill_fixture_mode_unavailable")
   if (order) assertCompletedFillIntegrationGuard()
+  const fixtureEnvironment = {
+    ...process.env,
+    DATABASE_URL: order ? process.env.COMPLETED_FILL_ORDINARY_WORKER_DATABASE_URL! : databaseUrl!,
+    AGENT_RUNTIME_PG_TEST_URL: databaseUrl!,
+    REDIS_URL: redisUrl!, AGENT_TURN_REDIS_TEST_URL: redisUrl!,
+    AGENT_RUNTIME_PG_TEST_DISPOSABLE: "true", AGENT_RUNTIME_PG_TEST_REQUIRED: "true",
+    AGENT_TURN_REDIS_TEST_DISPOSABLE: "true", RUN_AGENT_TURN_REDIS_INTEGRATION: "1",
+    CLOAK_PROXY_URL: "http://127.0.0.1:9443", APPLICATION_TASK_FULL_LOOP_SOCKET_PATH: socketPath,
+    APPLICATION_TASK_FULL_LOOP_REVIEWED_FILL_SOCKET_PATH: reviewedBridgeSocket,
+    APPLICATION_TASK_FULL_LOOP_STAGE_OBSERVER_TEST: mode === "worker" ? "true" : "false",
+    BULLMQ_STALLED_INTERVAL_MS: "30000",
+    ...(mode !== "site" ? {
+      APPLICATION_TASK_FULL_LOOP_USER_ID: order ? completedFillCandidates[order].userId
+        : mode === "reviewed-submit-worker" ? multipartCandidate.userId
+          : mode === "reviewed-pre-intent-worker" ? preIntentCandidate.userId : ids.user,
+    } : {}),
+    ...(order ? { PGAPPNAME: workerApplicationName(order) } : {}),
+    ...(order ? {
+      ENABLE_COMPLETED_FILL_PRIVATE_WORKER: "1",
+      COMPLETED_FILL_ORDINARY_WORKER_DATABASE_URL: process.env.COMPLETED_FILL_ORDINARY_WORKER_DATABASE_URL!,
+      COMPLETED_FILL_PRIVATE_WORKER_DATABASE_URL: process.env.COMPLETED_FILL_PRIVATE_WORKER_DATABASE_URL!,
+    } : {}),
+  }
+  delete fixtureEnvironment.RLS_TENANT_CONTEXT_KEY_ID
+  delete fixtureEnvironment.RLS_TENANT_CONTEXT_SIGNING_KEY
+  if (fixtureEnvironment.RLS_TENANT_CONTEXT_KEY_ID !== undefined
+    || fixtureEnvironment.RLS_TENANT_CONTEXT_SIGNING_KEY !== undefined) {
+    throw new Error("tenant_context_signing_key_fixture_isolation_failed")
+  }
   const child = spawn(process.execPath, ["--import", "tsx", fixturePath, mode], {
     cwd: workerCwd,
-    env: {
-      ...process.env,
-      DATABASE_URL: order ? process.env.COMPLETED_FILL_ORDINARY_WORKER_DATABASE_URL! : databaseUrl!,
-      AGENT_RUNTIME_PG_TEST_URL: databaseUrl!,
-      REDIS_URL: redisUrl!, AGENT_TURN_REDIS_TEST_URL: redisUrl!,
-      AGENT_RUNTIME_PG_TEST_DISPOSABLE: "true", AGENT_RUNTIME_PG_TEST_REQUIRED: "true",
-      AGENT_TURN_REDIS_TEST_DISPOSABLE: "true", RUN_AGENT_TURN_REDIS_INTEGRATION: "1",
-      CLOAK_PROXY_URL: "http://127.0.0.1:9443", APPLICATION_TASK_FULL_LOOP_SOCKET_PATH: socketPath,
-      APPLICATION_TASK_FULL_LOOP_REVIEWED_FILL_SOCKET_PATH: reviewedBridgeSocket,
-      APPLICATION_TASK_FULL_LOOP_STAGE_OBSERVER_TEST: mode === "worker" ? "true" : "false",
-      BULLMQ_STALLED_INTERVAL_MS: "30000",
-      ...(mode !== "site" ? {
-        APPLICATION_TASK_FULL_LOOP_USER_ID: order ? completedFillCandidates[order].userId
-          : mode === "reviewed-submit-worker" ? multipartCandidate.userId
-            : mode === "reviewed-pre-intent-worker" ? preIntentCandidate.userId : ids.user,
-      } : {}),
-      ...(order ? { PGAPPNAME: workerApplicationName(order) } : {}),
-      ...(order ? {
-        ENABLE_COMPLETED_FILL_PRIVATE_WORKER: "1",
-        COMPLETED_FILL_ORDINARY_WORKER_DATABASE_URL: process.env.COMPLETED_FILL_ORDINARY_WORKER_DATABASE_URL!,
-        COMPLETED_FILL_PRIVATE_WORKER_DATABASE_URL: process.env.COMPLETED_FILL_PRIVATE_WORKER_DATABASE_URL!,
-      } : {}),
-    },
+    env: fixtureEnvironment,
     stdio: ["pipe", "pipe", "pipe"],
   }) as Child
   Object.defineProperties(child, {
@@ -1842,6 +1872,7 @@ async function cleanRunArtifacts(): Promise<void> {
   if (reviewedScopes.length) {
     await testDb.agentArtifact.deleteMany({ where: { OR: reviewedScopes.map(({ userId, jobId }) => ({ userId, jobId })) } })
   }
+  if (createdFeatureFlagId) await testDb.platformFeatureFlag.deleteMany({ where: { id: createdFeatureFlagId } })
   if (createdUsers.length) await testDb.user.deleteMany({ where: { id: { in: createdUsers } } })
   await unlink(socketPath).catch(() => undefined)
   if (failedQueueCleanup) throw new Error("Scoped BullMQ cleanup left owned jobs behind")
@@ -2534,6 +2565,11 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     }
     await testDb.$connect()
     dbConnected = true
+    tenantProofKeyInstalled = true
+    await testDb.$executeRaw`
+      INSERT INTO app_private.tenant_context_signing_keys (key_id, signing_key, valid_from, valid_until)
+      VALUES (${tenantProofKeyId}, decode(${tenantProofKeyHex}, 'hex'), clock_timestamp() - interval '1 minute', clock_timestamp() + interval '4 hours')
+    `
     const observerUrl = `${DATABASE_URL}?application_name=${observerApplicationName}`
       + "&connection_limit=1&connect_timeout=2&pool_timeout=2&socket_timeout=2"
     completedFillObserver = new PrismaClient({ datasources: { db: { url: observerUrl } } })
@@ -2547,6 +2583,18 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
 
   afterAll(async () => {
     let cleanupError: unknown
+    if (tenantProofCapabilitiesGranted) {
+      try {
+        await testDb.$executeRawUnsafe(`REVOKE USAGE ON SCHEMA app_private FROM applymate_candidate`)
+        await testDb.$executeRawUnsafe(`REVOKE EXECUTE ON FUNCTION app_private.app_read_runtime_feature_flag_decision(text, text, text) FROM applymate_candidate`)
+        await testDb.$executeRawUnsafe(`REVOKE EXECUTE ON FUNCTION app_private.app_has_owned_application_artifact(text, text, text) FROM applymate_candidate`)
+        await testDb.$executeRawUnsafe(`REVOKE EXECUTE ON FUNCTION app_private.app_read_owned_cover_letter_head(text, text, text, integer, text) FROM applymate_candidate`)
+      } catch { cleanupError = new Error("full_loop_tenant_proof_capability_cleanup_unconfirmed") }
+    }
+    if (tenantProofKeyInstalled) {
+      try { await testDb.$executeRaw`DELETE FROM app_private.tenant_context_signing_keys WHERE key_id = ${tenantProofKeyId}` }
+      catch { cleanupError ??= new Error("full_loop_tenant_proof_key_cleanup_unconfirmed") }
+    }
     try { await stopFixture(worker) } catch (error) { cleanupError = error }
     try { await stopFixture(site) } catch (error) { cleanupError ??= error }
     try { await stopReviewedBridge() } catch (error) { cleanupError ??= error }
@@ -2606,6 +2654,17 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       workflowState: "ready_to_apply", status: "saved",
     } })
     await testDb.agentSession.create({ data: { id: ids.session, userId: ids.user, goal: "Create and safely complete a synthetic job application", status: "running", source: "application_full_loop" } })
+    const featureEnvironment = platformEnvironment(process.env)
+    const existingFeatureFlag = await testDb.platformFeatureFlag.findUnique({
+      where: { key_environment: { key: "AGENT_EVENT_SSE_V2", environment: featureEnvironment } }, select: { id: true },
+    })
+    if (existingFeatureFlag) throw new Error("full_loop_feature_flag_fixture_not_isolated")
+    const featureFlag = await testDb.platformFeatureFlag.create({ data: {
+      id: `full-loop-feature-flag-${runId}`, key: "AGENT_EVENT_SSE_V2", environment: featureEnvironment,
+      enabled: true, rolloutPercent: 0, targetPlans: [], targetUserIds: [ids.user], status: "active", version: 1,
+      createdById: ids.user, updatedById: ids.user,
+    }, select: { id: true } })
+    createdFeatureFlagId = featureFlag.id
     await testDb.agentTurn.create({ data: {
       id: ids.gateTurn, userId: ids.user, sessionId: ids.session, source: "user", status: "waiting_for_approval",
       input: { goal: "Review synthetic application materials" }, modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: {},
@@ -2613,6 +2672,244 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     await testDb.agentExecution.create({ data: {
       id: ids.execution, userId: ids.user, sessionId: ids.session, status: "running", checkpoint: "gate", attemptCount: 1,
     } })
+
+    const ownerToken = await signedBearer(ids.user)
+    const { db: restrictedWebDb } = await import("@/lib/db")
+    const roleEvidence = await runWithTenantContext(ids.user, () => restrictedWebDb.$transaction(tx => tx.$queryRaw<Array<{
+      web_login: boolean; candidate_role: boolean
+    }>>`SELECT session_user = 'applymate_full_loop_web' AS web_login,
+      current_user = 'applymate_candidate' AS candidate_role`))
+    expect(roleEvidence).toEqual([{ web_login: true, candidate_role: true }])
+
+    const deniedDirectReads = await runWithTenantContext(ids.user, async () => {
+      const readDenied = async (read: (tx: Prisma.TransactionClient) => Promise<unknown>) => {
+        try { await restrictedWebDb.$transaction(read); return false } catch (error) { return isPgPermissionDenied(error) }
+      }
+      return {
+        featureFlag: await readDenied(tx => tx.$queryRaw`SELECT "id" FROM public."PlatformFeatureFlag" LIMIT 1`),
+        artifact: await readDenied(tx => tx.$queryRaw`SELECT "id" FROM public.agent_artifact LIMIT 1`),
+      }
+    })
+    expect(deniedDirectReads).toEqual({ featureFlag: true, artifact: true })
+
+    const proofOwnerAudit = await testDb.$queryRaw<Array<{
+      function_count: number; all_security_definer: boolean; dedicated_owner: boolean; owner_restricted: boolean
+      owner_not_target_table_owner: boolean; owner_can_read_required_flag_columns: boolean
+      owner_cannot_read_flag_audit_columns: boolean; owner_can_read_artifact_scope_columns: boolean
+      owner_cannot_read_artifact_provenance: boolean; owner_has_no_table_level_select: boolean
+      candidate_cannot_execute: boolean; candidate_cannot_use_schema: boolean; candidate_cannot_read_key: boolean
+      candidate_not_owner_member: boolean; web_not_owner_member: boolean
+      owner_has_no_members: boolean; owner_has_no_memberships: boolean
+      web_cannot_use_schema: boolean; web_cannot_read_key: boolean; web_cannot_execute_private_functions: boolean
+      owner_cannot_read_user_email: boolean; owner_can_read_auth_version: boolean
+    }>>`
+      SELECT count(*)::int AS function_count,
+        bool_and(p.prosecdef) AS all_security_definer,
+        bool_and(owner.rolname = 'applymate_tenant_proof_owner') AS dedicated_owner,
+        bool_and(NOT owner.rolcanlogin AND NOT owner.rolsuper AND NOT owner.rolbypassrls
+          AND NOT owner.rolcreatedb AND NOT owner.rolcreaterole) AS owner_restricted,
+        bool_and(NOT EXISTS (
+          SELECT 1 FROM pg_class AS target JOIN pg_namespace AS schema ON schema.oid = target.relnamespace
+          WHERE schema.nspname = 'public' AND target.relname IN ('User', 'PlatformFeatureFlag', 'agent_artifact')
+          AND target.relowner = 'applymate_tenant_proof_owner'::regrole
+        )) AS owner_not_target_table_owner,
+      (SELECT bool_and(has_column_privilege('applymate_tenant_proof_owner', 'public."PlatformFeatureFlag"', column_name, 'SELECT'))
+        FROM unnest(ARRAY['key','environment','enabled','rolloutPercent','targetPlans','targetUserIds','status','rollbackAt']) AS flag_column(column_name))
+        AS owner_can_read_required_flag_columns,
+      NOT EXISTS (SELECT 1 FROM unnest(ARRAY['id','version','createdById','approvedById','updatedById','createdAt','updatedAt']) AS flag_column(column_name)
+        WHERE has_column_privilege('applymate_tenant_proof_owner', 'public."PlatformFeatureFlag"', flag_column.column_name, 'SELECT'))
+        AS owner_cannot_read_flag_audit_columns,
+      (SELECT bool_and(has_column_privilege('applymate_tenant_proof_owner', 'public.agent_artifact', column_name, 'SELECT'))
+        FROM unnest(ARRAY['id','content','userId','jobId','artifactType','lifecycle','version','hash']) AS artifact_column(column_name))
+        AS owner_can_read_artifact_scope_columns,
+      NOT EXISTS (SELECT 1 FROM unnest(ARRAY['constraintHash','provenanceRefs','evidenceRefs','previousHash','createdAt','updatedAt']) AS artifact_column(column_name)
+        WHERE has_column_privilege('applymate_tenant_proof_owner', 'public.agent_artifact', artifact_column.column_name, 'SELECT'))
+        AS owner_cannot_read_artifact_provenance,
+      NOT has_table_privilege('applymate_tenant_proof_owner', 'public."User"', 'SELECT')
+        AND NOT has_table_privilege('applymate_tenant_proof_owner', 'public."PlatformFeatureFlag"', 'SELECT')
+        AND NOT has_table_privilege('applymate_tenant_proof_owner', 'public.agent_artifact', 'SELECT')
+        AS owner_has_no_table_level_select,
+        bool_and(NOT has_function_privilege('applymate_candidate', p.oid, 'EXECUTE')) AS candidate_cannot_execute,
+        NOT has_schema_privilege('applymate_candidate', 'app_private', 'USAGE') AS candidate_cannot_use_schema,
+        NOT has_table_privilege('applymate_candidate', 'app_private.tenant_context_signing_keys', 'SELECT') AS candidate_cannot_read_key,
+        NOT pg_has_role('applymate_candidate', 'applymate_tenant_proof_owner', 'MEMBER') AS candidate_not_owner_member,
+        NOT pg_has_role('applymate_full_loop_web', 'applymate_tenant_proof_owner', 'MEMBER') AS web_not_owner_member,
+        NOT EXISTS (SELECT 1 FROM pg_auth_members WHERE roleid = 'applymate_tenant_proof_owner'::regrole) AS owner_has_no_members,
+        NOT EXISTS (SELECT 1 FROM pg_auth_members WHERE member = 'applymate_tenant_proof_owner'::regrole) AS owner_has_no_memberships,
+        NOT has_schema_privilege('applymate_full_loop_web', 'app_private', 'USAGE') AS web_cannot_use_schema,
+        NOT has_table_privilege('applymate_full_loop_web', 'app_private.tenant_context_signing_keys', 'SELECT') AS web_cannot_read_key,
+        bool_and(NOT has_function_privilege('applymate_full_loop_web', p.oid, 'EXECUTE')) AS web_cannot_execute_private_functions,
+        NOT has_column_privilege('applymate_tenant_proof_owner', 'public."User"', 'email', 'SELECT') AS owner_cannot_read_user_email,
+        has_column_privilege('applymate_tenant_proof_owner', 'public."User"', 'authVersion', 'SELECT') AS owner_can_read_auth_version
+      FROM pg_proc AS p JOIN pg_roles AS owner ON owner.oid = p.proowner
+      WHERE p.pronamespace = 'app_private'::regnamespace
+        AND p.proname IN ('verified_tenant_context_user_id', 'app_read_runtime_feature_flag_decision',
+          'app_has_owned_application_artifact', 'app_read_owned_cover_letter_head')
+    `
+    expect(proofOwnerAudit).toEqual([{
+      function_count: 4, all_security_definer: true, dedicated_owner: true, owner_restricted: true,
+      owner_not_target_table_owner: true, owner_can_read_required_flag_columns: true,
+      owner_cannot_read_flag_audit_columns: true, owner_can_read_artifact_scope_columns: true,
+      owner_cannot_read_artifact_provenance: true, owner_has_no_table_level_select: true,
+      candidate_cannot_execute: true, candidate_cannot_use_schema: true, candidate_cannot_read_key: true,
+      candidate_not_owner_member: true, web_not_owner_member: true,
+      owner_has_no_members: true, owner_has_no_memberships: true,
+      web_cannot_use_schema: true, web_cannot_read_key: true, web_cannot_execute_private_functions: true,
+      owner_cannot_read_user_email: true, owner_can_read_auth_version: true,
+    }])
+
+    const deniedPrivateCapability = await runWithTenantContext(ids.user, () => restrictedWebDb.$transaction(async tx => {
+      try {
+        await tx.$queryRaw`SELECT app_private.app_has_owned_application_artifact(${ids.user}, 'missing-task', 'missing-job')`
+        return false
+      } catch (error) { return isPgPermissionDenied(error) }
+    }))
+    expect(deniedPrivateCapability).toBe(true)
+    tenantProofCapabilitiesGranted = true
+    await testDb.$executeRawUnsafe(`GRANT USAGE ON SCHEMA app_private TO applymate_candidate`)
+    await testDb.$executeRawUnsafe(`GRANT EXECUTE ON FUNCTION app_private.app_read_runtime_feature_flag_decision(text, text, text) TO applymate_candidate`)
+    await testDb.$executeRawUnsafe(`GRANT EXECUTE ON FUNCTION app_private.app_has_owned_application_artifact(text, text, text) TO applymate_candidate`)
+    await testDb.$executeRawUnsafe(`GRANT EXECUTE ON FUNCTION app_private.app_read_owned_cover_letter_head(text, text, text, integer, text) TO applymate_candidate`)
+
+    const featureEnvironment = platformEnvironment(process.env)
+    const rejectedDecision = async (tx: Prisma.TransactionClient) => {
+      await tx.$executeRawUnsafe('SAVEPOINT tenant_context_proof_probe')
+      try {
+        await tx.$queryRaw`SELECT enabled FROM app_private.app_read_runtime_feature_flag_decision(
+          'AGENT_EVENT_SSE_V2', ${featureEnvironment}, 'pro')`
+        await tx.$executeRawUnsafe('RELEASE SAVEPOINT tenant_context_proof_probe')
+        return false
+      } catch {
+        await tx.$executeRawUnsafe('ROLLBACK TO SAVEPOINT tenant_context_proof_probe')
+        await tx.$executeRawUnsafe('RELEASE SAVEPOINT tenant_context_proof_probe')
+        return true
+      }
+    }
+
+    const directGucOnlyRejected = await runWithTenantContext(ids.foreignUser, () => restrictedWebDb.$transaction(async tx => {
+      await tx.$executeRaw`SELECT set_config('app.user_id', ${ids.foreignUser}, true)`
+      return rejectedDecision(tx)
+    }))
+    expect(directGucOnlyRejected).toBe(true)
+
+    const mismatchedOwner = await runWithTenantContext(ids.user, () => restrictedWebDb.$transaction(tx => tx.$queryRaw<Array<{
+      artifact_exists: boolean
+    }>>`SELECT app_private.app_has_owned_application_artifact(${ids.foreignUser}, 'foreign-task', 'foreign-job') AS artifact_exists`))
+    expect(mismatchedOwner).toEqual([{ artifact_exists: false }])
+
+    const { requireAuthWithTenantContext } = await import('@/lib/api-helpers')
+    const { createTenantContextProof } = await import('@/lib/db/tenant-context-proof')
+    let capturedTenantProof: { payload: string; signature: string } | null = null
+    const authenticatedProjection = await requireAuthWithTenantContext(apiRequest('/api/tenant-proof-check', await signedBearer(ids.user), 'GET'), async () => {
+      const projection = await db.$transaction(async tx => {
+        const decisions = await tx.$queryRaw<Array<{
+          enabled: boolean; targets_current_user: boolean; rollback_at_type: string
+          rollback_type_matches_source: boolean
+        }>>`
+          SELECT enabled, targets_current_user, pg_typeof(rollback_at)::text AS rollback_at_type,
+            pg_typeof(rollback_at)::oid = (
+              SELECT source.atttypid FROM pg_attribute AS source
+              WHERE source.attrelid = 'public."PlatformFeatureFlag"'::regclass
+                AND source.attname = 'rollbackAt' AND NOT source.attisdropped
+            ) AS rollback_type_matches_source
+          FROM app_private.app_read_runtime_feature_flag_decision(
+            'AGENT_EVENT_SSE_V2', ${featureEnvironment}, 'pro')
+        `
+        const proofRows = await tx.$queryRaw<Array<{ payload: string; signature: string }>>`
+          SELECT current_setting('app.tenant_context_proof', true) AS payload,
+            current_setting('app.tenant_context_signature', true) AS signature
+        `
+        const changedGuc = await tx.$executeRaw`SELECT set_config('app.user_id', ${ids.foreignUser}, true)`
+        const crossOwner = await tx.$queryRaw<Array<{ artifact_exists: boolean }>>`
+          SELECT app_private.app_has_owned_application_artifact(${ids.foreignUser}, 'missing-task', 'missing-job') AS artifact_exists
+        `
+        const changedGucRejected = await rejectedDecision(tx)
+        return { decisions, proofRows, changedGuc, crossOwner, changedGucRejected }
+      })
+      capturedTenantProof = projection.proofRows.length === 1 && projection.proofRows[0]
+        ? { payload: projection.proofRows[0].payload, signature: projection.proofRows[0].signature }
+        : null
+      return Response.json({ enabled: projection.decisions[0]?.enabled === true,
+        targeted: projection.decisions[0]?.targets_current_user === true,
+        rollbackAtType: projection.decisions[0]?.rollback_at_type ?? null,
+        rollbackTypeMatchesSource: projection.decisions[0]?.rollback_type_matches_source === true,
+        changedGuc: Boolean(projection.changedGuc), crossOwner: projection.crossOwner[0]?.artifact_exists === true,
+        changedGucRejected: projection.changedGucRejected })
+    })
+    expect(authenticatedProjection.status).toBe(200)
+    expect(await authenticatedProjection.json()).toEqual({
+      enabled: true, targeted: true, rollbackAtType: 'timestamp without time zone',
+      rollbackTypeMatchesSource: true,
+      changedGuc: true, crossOwner: false, changedGucRejected: true,
+    })
+    expect(capturedTenantProof).not.toBeNull()
+    const { GET: readAgentEvents } = await import("@/app/api/agent/sessions/[id]/events/route")
+    const eventResponse = await readAgentEvents(apiRequest(`/api/agent/sessions/${ids.session}/events`, ownerToken, "GET"), {
+      params: Promise.resolve({ id: ids.session }),
+    })
+    expect(eventResponse.status).toBe(200)
+    expect(eventResponse.headers.get("content-type")).toContain("text/event-stream")
+    await eventResponse.body?.cancel()
+
+    const replayRejected = await runWithTenantContext(ids.user, () => restrictedWebDb.$transaction(async tx => {
+      await tx.$executeRaw`SELECT set_config('app.user_id', ${ids.user}, true)`
+      await tx.$executeRaw`SELECT set_config('app.tenant_context_proof', ${capturedTenantProof!.payload}, true)`
+      await tx.$executeRaw`SELECT set_config('app.tenant_context_signature', ${capturedTenantProof!.signature}, true)`
+      return rejectedDecision(tx)
+    }))
+    expect(replayRejected).toBe(true)
+
+    const { authVersion } = await testDb.user.findUniqueOrThrow({ where: { id: ids.user }, select: { authVersion: true } })
+    const forgedRejected = await runWithTenantContext(ids.foreignUser, () => restrictedWebDb.$transaction(async tx => {
+      const identities = await tx.$queryRaw<Array<{
+        backend_pid: number; transaction_id: string; database_name: string; session_user: string; active_role: string
+      }>>`SELECT pg_backend_pid() AS backend_pid, txid_current()::text AS transaction_id,
+          current_database()::text AS database_name, session_user::text AS session_user,
+          current_setting('role', true) AS active_role`
+      const identity = identities[0]
+      if (!identity) throw new Error('tenant_context_forgery_identity_missing')
+      const signedShape = await createTenantContextProof(ids.foreignUser, authVersion, identity)
+      if (!signedShape) throw new Error('tenant_context_forgery_shape_unavailable')
+      await tx.$executeRaw`SELECT set_config('app.user_id', ${ids.foreignUser}, true)`
+      await tx.$executeRaw`SELECT set_config('app.tenant_context_proof', ${signedShape.payload}, true)`
+      await tx.$executeRaw`SELECT set_config('app.tenant_context_signature', ${'0'.repeat(64)}, true)`
+      return rejectedDecision(tx)
+    }))
+    expect(forgedRejected).toBe(true)
+
+    const missingSignatureRejected = await runWithTenantContext(ids.user, () => restrictedWebDb.$transaction(async tx => {
+      const identities = await tx.$queryRaw<Array<{
+        backend_pid: number; transaction_id: string; database_name: string; session_user: string; active_role: string
+      }>>`SELECT pg_backend_pid() AS backend_pid, txid_current()::text AS transaction_id,
+          current_database()::text AS database_name, session_user::text AS session_user,
+          current_setting('role', true) AS active_role`
+      const identity = identities[0]
+      if (!identity) throw new Error('tenant_context_missing_signature_identity_missing')
+      const signedShape = await createTenantContextProof(ids.user, authVersion, identity)
+      if (!signedShape) throw new Error('tenant_context_missing_signature_shape_unavailable')
+      await tx.$executeRaw`SELECT set_config('app.user_id', ${ids.user}, true)`
+      await tx.$executeRaw`SELECT set_config('app.tenant_context_proof', ${signedShape.payload}, true)`
+      await tx.$executeRaw`SELECT set_config('app.tenant_context_signature', '', true)`
+      return rejectedDecision(tx)
+    }))
+    expect(missingSignatureRejected).toBe(true)
+
+    const expiredRejected = await runWithTenantContext(ids.user, () => restrictedWebDb.$transaction(async tx => {
+      const identities = await tx.$queryRaw<Array<{
+        backend_pid: number; transaction_id: string; database_name: string; session_user: string; active_role: string
+      }>>`SELECT pg_backend_pid() AS backend_pid, txid_current()::text AS transaction_id,
+          current_database()::text AS database_name, session_user::text AS session_user,
+          current_setting('role', true) AS active_role`
+      const identity = identities[0]
+      if (!identity) throw new Error('tenant_context_expiry_identity_missing')
+      const expired = await createTenantContextProof(ids.user, authVersion, identity, Date.now() - 40_000)
+      if (!expired) throw new Error('tenant_context_expiry_proof_unavailable')
+      await tx.$executeRaw`SELECT set_config('app.user_id', ${ids.user}, true)`
+      await tx.$executeRaw`SELECT set_config('app.tenant_context_proof', ${expired.payload}, true)`
+      await tx.$executeRaw`SELECT set_config('app.tenant_context_signature', ${expired.signature}, true)`
+      return rejectedDecision(tx)
+    }))
+    expect(expiredRejected).toBe(true)
 
     const gateContext: PipelineCtx = {
       userId: ids.user, sessionId: ids.session, turnId: ids.gateTurn, executionAttempt: { id: ids.execution, attemptCount: 1 },

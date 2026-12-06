@@ -9,8 +9,15 @@ BEGIN
 END $$;
 
 GRANT applymate_candidate TO CURRENT_USER;
+REVOKE applymate_tenant_proof_owner FROM applymate_candidate;
 GRANT USAGE ON SCHEMA public TO applymate_candidate;
 GRANT EXECUTE ON FUNCTION app_current_user_id() TO applymate_candidate;
+REVOKE ALL ON SCHEMA app_private FROM PUBLIC, applymate_candidate;
+REVOKE ALL ON TABLE app_private.tenant_context_signing_keys FROM PUBLIC, applymate_candidate;
+REVOKE ALL ON FUNCTION app_private.verified_tenant_context_user_id() FROM PUBLIC, applymate_candidate;
+REVOKE ALL ON FUNCTION app_private.app_read_runtime_feature_flag_decision(text, text, text) FROM PUBLIC, applymate_candidate;
+REVOKE ALL ON FUNCTION app_private.app_has_owned_application_artifact(text, text, text) FROM PUBLIC, applymate_candidate;
+REVOKE ALL ON FUNCTION app_private.app_read_owned_cover_letter_head(text, text, text, integer, text) FROM PUBLIC, applymate_candidate;
 
 GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE
   "User", "Account", "Session", "user_plan_changes", "user_plan_subscriptions", "user_feature_overrides",

@@ -13,6 +13,7 @@ import { hashArtifactContent } from "../artifacts/hash"
 import { AgentCommandError } from "../control-plane/commands/errors"
 import { lockOpenSession } from "../control-plane/commands/transaction"
 import { acquireSourceMaterialFence } from "../source-material-fence"
+import { hasOwnedApplicationArtifact, readOwnedCoverLetterHead } from "./owned-agent-artifact-read"
 import { protocolScope } from "./types"
 
 const STARTED = "reviewed_application_fill_browser_started"
@@ -86,7 +87,7 @@ export async function resolveReviewedSubmitMaterial(
   const [starts, base] = await Promise.all([
     tx.applicationTaskEvent.findMany({ where: { taskId: applicationTaskId, type: STARTED,
       data: { path: ["fillTurnId"], equals: fillTurnId } }, take: 2, select: { taskId: true, type: true, actor: true, data: true } }),
-    tx.agentArtifact.findFirst({ where: { id: "application:" + applicationTaskId, userId } }),
+    hasOwnedApplicationArtifact(tx, { userId, applicationTaskId, jobId }),
   ])
   const legacy = { applicationTaskId, jobId, resumeId: task.resumeId, coverLetterId: task.coverLetterId }
   if (!await ownedFormMaterials(tx, userId, legacy)) return UNAVAILABLE
@@ -199,8 +200,7 @@ async function currentReviewedSource(tx: Tx, userId: string, sessionId: string, 
       rootTaskId, parentTaskId: null, role: "orchestrator", taskType: "root", depth: 0, status: "completed" }, select: { id: true } }),
     tx.agentItem.findFirst({ where: { id: graphId, sessionId, turnId: sourceTurnId, taskId: rootTaskId,
       type: "task_graph", revision: proof.graphRevision }, select: { id: true } }),
-    tx.agentArtifact.findFirst({ where: { id: artifactId, userId, jobId, artifactType: "cover_letter", lifecycle: "draft",
-      version, hash: contentHash }, select: { id: true, content: true } }),
+    readOwnedCoverLetterHead(tx, { userId, artifactId, jobId, version, contentHash }),
     tx.agentArtifactVersion.findFirst({ where: { artifactId, version, userId, sessionId, jobId, artifactType: "cover_letter",
       contentHash, sourceDigest, taskId: proof.writerTaskId }, select: { content: true, reviews: {
         where: { userId, sessionId, jobId, artifactId, version, contentHash, sourceDigest, currentSourceDigest: sourceDigest, status: "passed",

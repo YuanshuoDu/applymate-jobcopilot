@@ -6,7 +6,9 @@ const migrationPath = fileURLToPath(new URL("../../prisma/migrations/20260902100
 const schemaPath = fileURLToPath(new URL("../../prisma/schema.prisma", import.meta.url))
 const migration = readFileSync(migrationPath, "utf8")
 const schema = readFileSync(schemaPath, "utf8")
-const rls = readFileSync(fileURLToPath(new URL("../../prisma/rls/enable.sql", import.meta.url)), "utf8")
+const rlsEnable = readFileSync(fileURLToPath(new URL("../../prisma/rls/enable.sql", import.meta.url)), "utf8")
+const rlsProof = readFileSync(fileURLToPath(new URL("../../prisma/rls/tenant-context-proof.sql", import.meta.url)), "utf8")
+const rls = rlsEnable.replace("\\ir tenant-context-proof.sql", rlsProof)
 const grants = readFileSync(fileURLToPath(new URL("../../prisma/rls/role-grants.sql", import.meta.url)), "utf8")
 
 describe("AH2-034 context snapshot migration contract", () => {

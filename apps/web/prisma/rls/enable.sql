@@ -1,9 +1,10 @@
 -- Deployment-gated PostgreSQL RLS activation. See README.md.
 DO $$
 BEGIN
-  IF current_setting('app.applymate_enable_rls', true) <> 'on' THEN
+  IF current_setting('app.applymate_enable_rls', true) IS DISTINCT FROM 'on' THEN
     RAISE EXCEPTION 'Set app.applymate_enable_rls=on in the controlled deployment session before enabling candidate RLS';
   END IF;
+  PERFORM set_config('app.applymate_enable_rls_xid', txid_current()::text, true);
 END $$;
 
 CREATE OR REPLACE FUNCTION app_current_user_id()
@@ -11,6 +12,8 @@ RETURNS text
 LANGUAGE sql
 STABLE
 AS $$ SELECT NULLIF(current_setting('app.user_id', true), '') $$;
+
+\ir tenant-context-proof.sql
 
 ALTER TABLE "User" ENABLE ROW LEVEL SECURITY;
 ALTER TABLE "Account" ENABLE ROW LEVEL SECURITY;

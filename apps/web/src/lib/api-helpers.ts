@@ -7,7 +7,7 @@ import { db } from '@/lib/db'
 import { safeAuth } from '@/lib/safe-auth'
 import { EXTENSION_TOKEN_AUDIENCE, EXTENSION_TOKEN_ISSUER, getAuthJwtSecret } from '@/lib/auth-secret'
 import { resolvePlatformRoute } from '@/lib/admin/ai-config'
-import { activateTenantContext, runWithTenantContext } from '@/lib/db/tenant-store'
+import { activateTenantContext, markTenantContextAuthenticated, runWithTenantContext } from '@/lib/db/tenant-store'
 import { isFeatureAllowed, resolveAiAccess } from '@/lib/entitlements'
 import { authVersionFromClaim, isCurrentAuthVersion } from '@/lib/auth-version'
 import { normalizeEmail } from '@/lib/auth-identifiers'
@@ -109,6 +109,7 @@ function activeAccountResult(
   if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
   if (user.accountStatus !== 'active') return NextResponse.json({ error: 'Account suspended' }, { status: 403 })
   if (expectedAuthVersion !== undefined && !isCurrentAuthVersion(expectedAuthVersion, user.authVersion)) return NextResponse.json({ error: 'Session expired' }, { status: 401 })
+  markTenantContextAuthenticated(userId, user.authVersion)
   return { userId }
 }
 

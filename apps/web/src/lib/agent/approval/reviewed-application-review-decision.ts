@@ -11,6 +11,7 @@ import {
 
 import { hashArtifactContent } from "../artifacts/hash"
 import { waitItemId } from "../broker/item-ids"
+import { readOwnedCoverLetterHead } from "./owned-agent-artifact-read"
 import { protocolScope } from "./types"
 
 const ISSUED_EVENT = "reviewed_application_review_issued"
@@ -178,8 +179,7 @@ async function currentReviewedArtifact(tx: Tx, approval: Approval, proof: Review
       rootTaskId, parentTaskId: null, role: "orchestrator", taskType: "root", depth: 0, status: "completed" }, select: { id: true } }),
     tx.agentItem.findFirst({ where: { id: graphId, sessionId, turnId: sourceTurnId, taskId: rootTaskId,
       type: "task_graph", revision: proof.graphRevision }, select: { id: true } }),
-    tx.agentArtifact.findFirst({ where: { id: artifactId, userId, jobId, artifactType: "cover_letter", lifecycle: "draft",
-      version, hash: contentHash }, select: { id: true, content: true } }),
+    readOwnedCoverLetterHead(tx, { userId, artifactId, jobId, version, contentHash }),
     tx.agentArtifactVersion.findFirst({ where: { artifactId, version, userId, sessionId, jobId, artifactType: "cover_letter",
       contentHash, sourceDigest, taskId: proof.writerTaskId }, select: { id: true, content: true } }),
   ])

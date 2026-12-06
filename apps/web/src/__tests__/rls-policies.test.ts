@@ -5,9 +5,29 @@ import { describe, expect, it } from 'vitest'
 const rlsRoot = fileURLToPath(new URL('../../prisma/rls/', import.meta.url))
 
 describe('candidate RLS rollout SQL', () => {
+  it('rejects missing or unexpected activation values and unprivileged migration logins', () => {
+    const enable = readFileSync(`${rlsRoot}enable.sql`, 'utf8')
+    const proof = readFileSync(`${rlsRoot}tenant-context-proof.sql`, 'utf8')
+    expect(enable).toContain("current_setting('app.applymate_enable_rls', true) IS DISTINCT FROM 'on'")
+    const identityGuard = proof.indexOf('rolname = session_user AND rolsuper')
+    const roleCreation = proof.indexOf('CREATE ROLE applymate_tenant_proof_owner')
+    expect(identityGuard).toBeGreaterThanOrEqual(0)
+    expect(roleCreation).toBeGreaterThan(identityGuard)
+    expect(proof).toContain('tenant proof setup requires the audited superuser migration login')
+  })
+
   it('keeps activation deployment-gated and covers tenant child tables', () => {
-    const sql = readFileSync(`${rlsRoot}enable.sql`, 'utf8')
-    expect(sql).toContain("current_setting('app.applymate_enable_rls', true) <> 'on'")
+    const enable = readFileSync(`${rlsRoot}enable.sql`, 'utf8')
+    const proof = readFileSync(`${rlsRoot}tenant-context-proof.sql`, 'utf8')
+    const sql = enable.replace('\\ir tenant-context-proof.sql', proof)
+    expect(enable).toContain('\\ir tenant-context-proof.sql')
+    expect(sql).toContain("current_setting('app.applymate_enable_rls', true) IS DISTINCT FROM 'on'")
+    expect(sql).toContain("set_config('app.applymate_enable_rls_xid', txid_current()::text, true)")
+    expect(sql).toContain("rolname = session_user AND rolsuper")
+    expect(sql).toContain('tenant proof setup requires the audited superuser migration login')
+    expect(sql).toContain('tenant proof setup requires one surrounding transaction')
+    expect(sql).toContain('tenant proof setup requires the direct migration login')
+    expect(sql).toContain('REVOKE applymate_tenant_proof_owner FROM CURRENT_USER')
     for (const table of ['"User"', '"application_tasks"', '"application_task_events"', '"apply_results"', '"form_patterns"', '"ai_budgets"', '"job_api_usage_events"', '"discovery_optimization_events"', '"ai_usage_events"', '"external_api_usage_events"', '"ai_budget_adjustments"', '"agent_sessions"', '"agent_turns"', '"agent_steps"', '"agent_inputs"', '"agent_items"', '"agent_events"', '"agent_outbox"', '"sub_agent_tasks"', '"agent_mailbox_messages"', '"agent_action_reservations"', '"support_cases"', '"support_case_messages"']) {
       expect(sql).toContain(`ALTER TABLE ${table} ENABLE ROW LEVEL SECURITY`)
     }

@@ -5,6 +5,7 @@ const mocks = vi.hoisted(() => ({
   jwtVerify: vi.fn(),
   safeAuth: vi.fn(),
   activateTenantContext: vi.fn(),
+  markTenantContextAuthenticated: vi.fn(),
   runWithTenantContext: vi.fn(),
   userFindUnique: vi.fn(),
   userFindMany: vi.fn(),
@@ -15,6 +16,7 @@ vi.mock('jose', () => ({ jwtVerify: mocks.jwtVerify }))
 vi.mock('@/lib/safe-auth', () => ({ safeAuth: mocks.safeAuth }))
 vi.mock('@/lib/db/tenant-store', () => ({
   activateTenantContext: mocks.activateTenantContext,
+  markTenantContextAuthenticated: mocks.markTenantContextAuthenticated,
   runWithTenantContext: mocks.runWithTenantContext,
 }))
 vi.mock('@/lib/rate-limit', () => ({ checkRateLimit: vi.fn() }))
@@ -31,6 +33,7 @@ describe('requireAuth', () => {
     mocks.jwtVerify.mockReset()
     mocks.safeAuth.mockReset()
     mocks.activateTenantContext.mockReset()
+    mocks.markTenantContextAuthenticated.mockReset()
     mocks.runWithTenantContext.mockReset()
     mocks.userFindUnique.mockReset()
     mocks.userFindMany.mockReset()
@@ -47,6 +50,7 @@ describe('requireAuth', () => {
     }) as never)
 
     expect(result).toEqual({ userId: 'extension-user' })
+    expect(mocks.markTenantContextAuthenticated).toHaveBeenCalledExactlyOnceWith('extension-user', authVersion)
     expect(mocks.jwtVerify).toHaveBeenCalledWith('extension-token', expect.anything(), {
       issuer: 'applymate-extension',
       audience: 'applymate-extension',
@@ -68,6 +72,7 @@ describe('requireAuth', () => {
 
     expect(order).toEqual(['tenant', 'account'])
     expect(mocks.activateTenantContext).toHaveBeenCalledExactlyOnceWith('extension-user')
+    expect(mocks.markTenantContextAuthenticated).toHaveBeenCalledExactlyOnceWith('extension-user', authVersion)
   })
 
   it('reads the real request header for GET routes without a request parameter', async () => {
@@ -125,6 +130,7 @@ describe('requireAuth', () => {
 
     expect(result).toBeInstanceOf(Response)
     expect((result as Response).status).toBe(status)
+    expect(mocks.markTenantContextAuthenticated).not.toHaveBeenCalled()
   })
 
   it('rejects a web session after a security-sensitive auth version change', async () => {
@@ -137,6 +143,7 @@ describe('requireAuth', () => {
 
     expect(result).toBeInstanceOf(Response)
     expect((result as Response).status).toBe(401)
+    expect(mocks.markTenantContextAuthenticated).not.toHaveBeenCalled()
   })
 
   it('accepts a legacy bearer token after an unrelated profile update', async () => {
