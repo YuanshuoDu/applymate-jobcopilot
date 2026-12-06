@@ -6900,7 +6900,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       if (!parkedFillRootId) throw new Error("reviewed_fill_root_missing_at_native_approval_wait")
       const parkedFillRoot = await testDb.subAgentTask.findFirstOrThrow({ where: { id: parkedFillRootId, rootTaskId: parkedFillRootId,
         sessionId, turnId: fillTurnId, parentTaskId: null, role: "orchestrator", taskType: "root", session: { userId } } })
-      expect(parkedFillRoot).toMatchObject({ status: "waiting_for_approval", leaseOwner: null, leaseExpiresAt: null })
+      expect(parkedFillRoot).toMatchObject({ status: "waiting", leaseOwner: null, leaseExpiresAt: null })
       const after = await pollReviewed("reviewed_letter_exact_browser_readback_missing", async () => {
         const stats = await requestFixtureStats()
         return stats.reviewedMaterialExactCount > before.reviewedMaterialExactCount ? stats : null
