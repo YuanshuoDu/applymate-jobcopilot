@@ -21338,8 +21338,10 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         if (successiveDiagnostic) {
           try {
             const parsed = record(JSON.parse(successiveDiagnostic[1]!))
-            for (const key of successiveUnknownDiagnosticKeys) {
-              if (typeof parsed[key] === "boolean") fixtureDiagnostics[key] = parsed[key] as boolean
+            if (parsed) {
+              for (const key of successiveUnknownDiagnosticKeys) {
+                if (typeof parsed[key] === "boolean") fixtureDiagnostics[key] = parsed[key] as boolean
+              }
             }
           } catch { /* Malformed diagnostic data is omitted. */ }
         }
