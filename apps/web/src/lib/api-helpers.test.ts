@@ -203,6 +203,11 @@ describe('requireAuth', () => {
 
   it('runs authenticated route work under the exact verified tenant', async () => {
     const order: string[] = []
+    mocks.jwtVerify.mockResolvedValue({ payload: { sub: 'extension-user' } })
+    mocks.userFindUnique.mockResolvedValue({ accountStatus: 'active', authVersion: 4, updatedAt })
+    mocks.markTenantContextAuthenticated.mockImplementation((userId: string, version: number) => {
+      order.push(`authenticated:${userId}:${version}`)
+    })
     mocks.runWithTenantContext.mockImplementation((userId: string, callback: () => unknown) => {
       order.push(`tenant:${userId}`)
       return callback()
@@ -219,7 +224,12 @@ describe('requireAuth', () => {
 
     expect(response.status).toBe(200)
     await expect(response.json()).resolves.toEqual({ userId: 'extension-user' })
-    expect(order).toEqual(['tenant:extension-user', 'handler:extension-user'])
+    expect(order).toEqual([
+      'authenticated:extension-user:4',
+      'tenant:extension-user',
+      'authenticated:extension-user:4',
+      'handler:extension-user',
+    ])
     expect(mocks.runWithTenantContext).toHaveBeenCalledExactlyOnceWith('extension-user', expect.any(Function))
   })
 

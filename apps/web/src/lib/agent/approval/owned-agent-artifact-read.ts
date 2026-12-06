@@ -57,7 +57,7 @@ export async function readOwnedApplicationArtifactStatus(tx: Tx, input: Applicat
 
 export async function readOwnedCoverLetterHead(tx: Tx, input: CoverLetterHeadInput): Promise<CoverLetterHead | null> {
   if (!validCoverLetterHeadInput(input)) return null
-  const where = { id: input.artifactId, userId: input.userId, jobId: input.jobId, artifactType: "cover_letter", lifecycle: "draft", version: input.version, hash: input.contentHash }
+  const where = { id: input.artifactId, userId: input.userId, jobId: input.jobId, artifactType: "cover_letter", lifecycle: "draft" as const, version: input.version, hash: input.contentHash }
   if (!tenantRlsEnabled()) {
     const row = await tx.agentArtifact.findFirst({ where, select: { id: true, content: true } })
     return row?.id === input.artifactId ? row : null
@@ -94,7 +94,7 @@ export async function readOwnedReviewedCoverLetterVersion(tx: Tx, input: Reviewe
     const rows = await tx.$queryRaw<ReviewedCoverLetterVersion[]>`
       SELECT material.content
       FROM app_private.app_read_owned_reviewed_cover_letter_version(
-        ${input.userId}, ${input.sessionId}, ${input.jobId}, ${input.artifactId}, ${input.version},
+        ${input.userId}, ${input.sessionId}, ${input.jobId}, ${input.artifactId}, ${input.version}::integer,
         ${input.contentHash}, ${input.sourceDigest}, ${input.writerTaskId}, ${input.reviewerTaskId},
         ${input.reviewerToolCallId}, ${input.reviewHash}) AS material
     `

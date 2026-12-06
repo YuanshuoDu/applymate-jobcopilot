@@ -14,11 +14,13 @@ import { normalizeEmail } from '@/lib/auth-identifiers'
 
 const JWT_SECRET = getAuthJwtSecret()
 
+type VerifiedAuthIdentity = Readonly<{ userId: string; authVersion: number }>
+
 /** Get authenticated userId — supports both NextAuth session and Extension Bearer token */
-export async function requireAuth(
+async function authenticateRequest(
   req?: NextRequest,
   requiredFeature?: string,
-): Promise<{ userId: string } | NextResponse> {
+): Promise<VerifiedAuthIdentity | NextResponse> {
   // Extension Bearer token. Do not trust x-user-id: it is a client-settable
   // header unless every proxy strips it before the request reaches this route.
   // `headers()` keeps token auth working for GET handlers that do not declare
@@ -73,14 +75,25 @@ export async function requireAuth(
   return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
 }
 
+export async function requireAuth(
+  req?: NextRequest,
+  requiredFeature?: string,
+): Promise<{ userId: string } | NextResponse> {
+  const auth = await authenticateRequest(req, requiredFeature)
+  return isErrorResponse(auth) ? auth : { userId: auth.userId }
+}
+
 /** Run authenticated route work under the verified user's PostgreSQL tenant context. */
 export async function requireAuthWithTenantContext(
   req: NextRequest,
   handler: (userId: string) => Promise<Response>,
 ): Promise<Response> {
-  const auth = await requireAuth(req)
+  const auth = await authenticateRequest(req)
   if (isErrorResponse(auth)) return auth
-  return runWithTenantContext(auth.userId, () => handler(auth.userId))
+  return runWithTenantContext(auth.userId, () => {
+    markTenantContextAuthenticated(auth.userId, auth.authVersion)
+    return handler(auth.userId)
+  })
 }
 
 async function activeAccountOrDenied(userId: string, expectedAuthVersion?: number) {
@@ -110,7 +123,7 @@ function activeAccountResult(
   if (user.accountStatus !== 'active') return NextResponse.json({ error: 'Account suspended' }, { status: 403 })
   if (expectedAuthVersion !== undefined && !isCurrentAuthVersion(expectedAuthVersion, user.authVersion)) return NextResponse.json({ error: 'Session expired' }, { status: 401 })
   markTenantContextAuthenticated(userId, user.authVersion)
-  return { userId }
+  return { userId, authVersion: user.authVersion }
 }
 
 export function isErrorResponse(val: unknown): val is NextResponse {

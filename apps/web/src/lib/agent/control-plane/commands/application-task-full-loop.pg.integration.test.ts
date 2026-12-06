@@ -1088,8 +1088,9 @@ function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "revi
   | "reviewed-completed-fill-worker", order?: CompletedFillOrder): Child {
   if ((mode === "reviewed-completed-fill-worker") !== (order !== undefined)) throw new Error("completed_fill_fixture_mode_unavailable")
   if (order) assertCompletedFillIntegrationGuard()
-  const fixtureEnvironment: Record<string, string | undefined> = {
+  const fixtureEnvironment: NodeJS.ProcessEnv = {
     ...process.env,
+    NODE_ENV: process.env.NODE_ENV ?? "test",
     DATABASE_URL: order ? process.env.COMPLETED_FILL_ORDINARY_WORKER_DATABASE_URL! : databaseUrl!,
     AGENT_RUNTIME_PG_TEST_URL: databaseUrl!,
     REDIS_URL: redisUrl!, AGENT_TURN_REDIS_TEST_URL: redisUrl!,
@@ -2842,7 +2843,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     const readReviewedVersion = async (tx: Prisma.TransactionClient, userId: string) => tx.$queryRaw<Array<{ content: string }>>`
       SELECT content FROM app_private.app_read_owned_reviewed_cover_letter_version(
         ${userId}, ${reviewedVersionProbe.sessionId}, ${reviewedVersionProbe.jobId}, ${reviewedVersionProbe.artifactId},
-        ${reviewedVersionProbe.version}, ${reviewedVersionProbe.contentHash}, ${reviewedVersionProbe.sourceDigest},
+        ${reviewedVersionProbe.version}::integer, ${reviewedVersionProbe.contentHash}, ${reviewedVersionProbe.sourceDigest},
         ${reviewedVersionProbe.writerTaskId}, ${reviewedVersionProbe.reviewerTaskId},
         ${reviewedVersionProbe.reviewerToolCallId}, ${reviewedVersionProbe.reviewHash})
     `
