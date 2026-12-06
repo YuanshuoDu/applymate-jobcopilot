@@ -15835,7 +15835,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       expect(resetDispatch.rowCount).toBe(1)
 
       workerTwo = startTaskGraphRestartWorker("resume-discovery", {
-        ...value, jobId, checkpointAfterWaitConsume: true,
+        ...value, jobId, checkpointAfterWaitConsume: true, holdRootBeforeModelStart: true,
       }, restartWorkerEnv)
       await waitForProcessLine(workerTwo, "P3_DISCOVERY_SECOND_WORKER_READY ", 45_000)
       await waitForProcessLine(workerTwo, "P3_DISCOVERY_WAIT_OUTCOME_COMMITTED", 90_000)
