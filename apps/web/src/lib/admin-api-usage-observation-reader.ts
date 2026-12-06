@@ -99,12 +99,16 @@ export function metricKnownValue(metric: { knownTotal: number; unknownCount: num
 
 export function legacyAdminUsageGroup(row: {
   calls: unknown; errors: unknown; latencyTotal: unknown; inputTokens: unknown; outputTokens: unknown;
-  cost: unknown; lastEventAt: Date | string | null;
+  cost: unknown; lastEventAt: Date | string | null; invalidInputRows?: unknown; invalidOutputRows?: unknown;
+  invalidCostRows?: unknown; invalidLatencyRows?: unknown;
 }): AdminUsageGroup {
   const asNumber = (value: unknown, integer: boolean) => {
     const result = Number(value ?? 0)
     if (!Number.isFinite(result) || result < 0 || (integer && !Number.isSafeInteger(result))) throw new AdminUsageReadUnavailableError()
     return result
+  }
+  if ([row.invalidInputRows, row.invalidOutputRows, row.invalidCostRows, row.invalidLatencyRows].some(value => asNumber(value, true) > 0)) {
+    throw new AdminUsageReadUnavailableError()
   }
   const inputTokens = asNumber(row.inputTokens, true)
   const outputTokens = asNumber(row.outputTokens, true)

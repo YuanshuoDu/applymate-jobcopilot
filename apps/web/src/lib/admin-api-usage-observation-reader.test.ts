@@ -5,6 +5,7 @@ import {
   ADMIN_USAGE_OBSERVATION_MAX_ROWS,
   ADMIN_USAGE_OBSERVATION_PAGE_SIZE,
   AdminUsageReadUnavailableError,
+  legacyAdminUsageGroup,
   readAdminUsageObservations,
 } from './admin-api-usage-observation-reader'
 
@@ -79,5 +80,10 @@ describe('admin API usage observation reader', () => {
     const { tx } = fakeTx([[{ count: 1 }], new Error('private database detail')])
     await expect(readAdminUsageObservations(tx, { since: now, now, quotas: [] }))
       .rejects.toThrow('Admin usage observations are unavailable')
+  })
+
+  it('fails closed when a legacy row-level invalid count would be hidden by an aggregate sum', () => {
+    expect(() => legacyAdminUsageGroup({ calls: 2, errors: 0, latencyTotal: 1, inputTokens: 0, outputTokens: 0, cost: 0.1, lastEventAt: null,
+      invalidInputRows: 1, invalidOutputRows: 1, invalidCostRows: 1 })).toThrow(AdminUsageReadUnavailableError)
   })
 })

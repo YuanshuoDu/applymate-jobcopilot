@@ -1,6 +1,7 @@
 import type { Lang } from '@/lib/i18n'
 
 export type AdminApiUsageCopy = {
+  loading: string
   unavailable: string
   invalidResponse: string
   knownTotal: (value: string) => string
@@ -11,12 +12,12 @@ export type AdminApiUsageCopy = {
 }
 
 const messages: Record<Lang, Omit<AdminApiUsageCopy, 'knownTotal' | 'knownCost' | 'incompleteCalls'>> = {
-  en: { unavailable: 'Usage accounting is unavailable.', invalidResponse: 'The usage response could not be verified.', allMetered: 'All calls fully metered.', remainingUnavailable: 'Remaining quota is unavailable while usage is incomplete.' },
-  zh: { unavailable: '用量核算暂不可用。', invalidResponse: '无法验证用量响应。', allMetered: '所有调用均已完整计量。', remainingUnavailable: '用量未完整时无法计算剩余额度。' },
-  de: { unavailable: 'Die Nutzungsabrechnung ist nicht verfügbar.', invalidResponse: 'Die Nutzungsantwort konnte nicht geprüft werden.', allMetered: 'Alle Aufrufe sind vollständig erfasst.', remainingUnavailable: 'Bei unvollständiger Erfassung ist das Restkontingent nicht verfügbar.' },
-  fr: { unavailable: 'Le suivi d’utilisation est indisponible.', invalidResponse: 'La réponse d’utilisation n’a pas pu être vérifiée.', allMetered: 'Tous les appels sont entièrement mesurés.', remainingUnavailable: 'Le quota restant est indisponible tant que l’usage est incomplet.' },
-  es: { unavailable: 'El cálculo del uso no está disponible.', invalidResponse: 'No se pudo verificar la respuesta de uso.', allMetered: 'Todas las llamadas están medidas por completo.', remainingUnavailable: 'El cupo restante no está disponible mientras el uso sea incompleto.' },
-  nl: { unavailable: 'Gebruiksberekening is niet beschikbaar.', invalidResponse: 'Het gebruiksantwoord kon niet worden gecontroleerd.', allMetered: 'Alle aanroepen zijn volledig gemeten.', remainingUnavailable: 'Resterend quotum is niet beschikbaar zolang gebruik onvolledig is.' },
+  en: { loading: 'Loading usage…', unavailable: 'Usage accounting is unavailable.', invalidResponse: 'The usage response could not be verified.', allMetered: 'All calls fully metered.', remainingUnavailable: 'Remaining quota is unavailable while usage is incomplete.' },
+  zh: { loading: '正在加载用量…', unavailable: '用量核算暂不可用。', invalidResponse: '无法验证用量响应。', allMetered: '所有调用均已完整计量。', remainingUnavailable: '用量未完整时无法计算剩余额度。' },
+  de: { loading: 'Nutzung wird geladen…', unavailable: 'Die Nutzungsabrechnung ist nicht verfügbar.', invalidResponse: 'Die Nutzungsantwort konnte nicht geprüft werden.', allMetered: 'Alle Aufrufe sind vollständig erfasst.', remainingUnavailable: 'Bei unvollständiger Erfassung ist das Restkontingent nicht verfügbar.' },
+  fr: { loading: 'Chargement de l’utilisation…', unavailable: 'Le suivi d’utilisation est indisponible.', invalidResponse: 'La réponse d’utilisation n’a pas pu être vérifiée.', allMetered: 'Tous les appels sont entièrement mesurés.', remainingUnavailable: 'Le quota restant est indisponible tant que l’usage est incomplet.' },
+  es: { loading: 'Cargando uso…', unavailable: 'El cálculo del uso no está disponible.', invalidResponse: 'No se pudo verificar la respuesta de uso.', allMetered: 'Todas las llamadas están medidas por completo.', remainingUnavailable: 'El cupo restante no está disponible mientras el uso sea incompleto.' },
+  nl: { loading: 'Gebruik laden…', unavailable: 'Gebruiksberekening is niet beschikbaar.', invalidResponse: 'Het gebruiksantwoord kon niet worden gecontroleerd.', allMetered: 'Alle aanroepen zijn volledig gemeten.', remainingUnavailable: 'Resterend quotum is niet beschikbaar zolang gebruik onvolledig is.' },
 }
 
 export function adminApiUsageCopy(lang: Lang): AdminApiUsageCopy {

@@ -161,7 +161,7 @@ export async function GET(request: NextRequest) {
     const aiUsage = aiReport.quotaUsage.get(quota.id)!
     return { ...quota, limit: number(quota.limit), used: aiUsage.used,
       remaining: aiUsage.remaining, percent: aiUsage.percent,
-      ...(accountingOptIn ? { accounting: aiUsage.accounting } : {}), periodStart: bounds.start, periodEnd: bounds.end }
+      ...(accountingOptIn ? { calls: aiUsage.calls, accounting: aiUsage.accounting } : {}), periodStart: bounds.start, periodEnd: bounds.end }
   }))
 
   const jobCalls = providers.reduce((sum, row) => sum + row.calls, 0)

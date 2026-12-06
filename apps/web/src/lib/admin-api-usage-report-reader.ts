@@ -4,10 +4,10 @@ import { quotaPeriodBounds, type QuotaPeriod } from './api-usage/quota-period'
 import {
   adminUsageAccounting, adminUsageDayKey, adminUsageGroupKey, legacyAdminUsageGroup,
   mergeAdminUsageGroups, metricKnownValue, readAdminUsageObservations,
-  type AdminUsageAccounting, type AdminUsageGroup,
+  ADMIN_USAGE_OBSERVATION_PAGE_SIZE, type AdminUsageAccounting, type AdminUsageGroup,
 } from './admin-api-usage-observation-reader'
 
-type LegacyRow = { calls: bigint | number; errors: bigint | number; latencyTotal: bigint | number; inputTokens: bigint | number; outputTokens: bigint | number; cost: number; lastEventAt: Date | null }
+type LegacyRow = { calls: bigint | number; errors: bigint | number; latencyTotal: bigint | number; inputTokens: bigint | number; outputTokens: bigint | number; cost: number; lastEventAt: Date | null; invalidInputRows: bigint | number; invalidOutputRows: bigint | number; invalidCostRows: bigint | number; invalidLatencyRows: bigint | number }
 type ProviderRow = LegacyRow & { provider: string; model: string; credentialSource: string }
 type DayRow = LegacyRow & { day: Date }
 type UserRow = LegacyRow & { userId: string }
@@ -23,7 +23,7 @@ export type AdminAiProviderRow = {
 export type AdminAiTrendRow = { day: Date; category: 'ai'; calls: number; errors: number; units: number | null; cost: number | null; accounting: Pick<AdminUsageAccounting, 'totalTokens' | 'cost'> }
 export type AdminAiUserRow = { userId: string; category: 'ai'; calls: number; jobs: 0; tokens: number | null; bytes: 0; cost: number | null; errors: number; avgLatency: number; lastEventAt: Date | null; accounting: Pick<AdminUsageAccounting, 'totalTokens' | 'cost'> }
 export type AdminAiDetailRow = AdminAiUserRow & { provider: string; operationModel: string; featureKey: string | null; runtime: string; credentialSource: string }
-export type AdminAiQuotaUsage = { used: number | null; remaining: number | null; percent: number | null; periodStart: Date; periodEnd: Date; accounting: QuotaMetric }
+export type AdminAiQuotaUsage = { calls: number; used: number | null; remaining: number | null; percent: number | null; periodStart: Date; periodEnd: Date; accounting: QuotaMetric }
 
 export type AdminAiUsageReport = {
   providers: AdminAiProviderRow[]
@@ -40,12 +40,30 @@ const emptyLegacy = (): AdminUsageGroup => legacyAdminUsageGroup({ calls: 0, err
 const metricFromGroup = (group: AdminUsageGroup, metric: string): QuotaMetric => metric === 'input_tokens' ? group.usage.inputTokens : metric === 'output_tokens' ? group.usage.outputTokens : metric === 'cost_usd' ? group.usage.cost : { knownTotal: group.usage.calls, unknownCount: 0 }
 
 function zeroLegacy(lastEventAt: Date | null = null): LegacyRow {
-  return { calls: 0, errors: 0, latencyTotal: 0, inputTokens: 0, outputTokens: 0, cost: 0, lastEventAt }
+  return { calls: 0, errors: 0, latencyTotal: 0, inputTokens: 0, outputTokens: 0, cost: 0, lastEventAt,
+    invalidInputRows: 0, invalidOutputRows: 0, invalidCostRows: 0, invalidLatencyRows: 0 }
 }
 
-function sameMetric(a: QuotaMetric, b: QuotaMetric, rowCount: number): boolean {
-  const tolerance = Number.EPSILON * Math.max(1, Math.abs(a.knownTotal), Math.abs(b.knownTotal)) * (rowCount + 1)
-  return a.unknownCount === b.unknownCount && Math.abs(a.knownTotal - b.knownTotal) <= tolerance
+const MAX_FLOAT_AGGREGATION_TOLERANCE = 0.000001
+
+export function reconcileUsageCost(a: number, b: number, calls: number, groupCount: number): boolean {
+  if (![a, b].every(value => Number.isFinite(value) && value >= 0) || !Number.isSafeInteger(calls) || calls < 0 ||
+    !Number.isSafeInteger(groupCount) || groupCount < 0) return false
+  if (a === b) return true
+  const operations = calls + groupCount + 2
+  if (!Number.isSafeInteger(operations)) return false
+  const product = operations * (Number.EPSILON / 2)
+  if (!Number.isFinite(product) || product < 0 || product >= 1) return false
+  const gamma = product / (1 - product)
+  const bound = 2 * gamma * Math.max(a, b)
+  return Number.isFinite(bound) && bound <= MAX_FLOAT_AGGREGATION_TOLERANCE && Math.abs(a - b) <= bound
+}
+
+function sameMetric(a: QuotaMetric, b: QuotaMetric, calls: number, groupCount: number, decimal = false): boolean {
+  if (a.unknownCount !== b.unknownCount || !Number.isSafeInteger(a.unknownCount) || a.unknownCount < 0 ||
+    !Number.isSafeInteger(b.unknownCount) || b.unknownCount < 0 || !Number.isFinite(a.knownTotal) || a.knownTotal < 0 ||
+    !Number.isFinite(b.knownTotal) || b.knownTotal < 0) return false
+  return decimal ? reconcileUsageCost(a.knownTotal, b.knownTotal, calls, groupCount) : a.knownTotal === b.knownTotal
 }
 
 function recentFirst<T extends { lastEventAt: Date | null }>(a: T, b: T): number {
@@ -70,26 +88,42 @@ export async function readAdminAiUsageReport(input: { since: Date; provider?: st
       tx.$queryRaw<ProviderRow[]>`SELECT provider, model, credential_source AS "credentialSource", COUNT(*)::bigint calls,
         COUNT(*) FILTER (WHERE status='error')::bigint errors, COALESCE(SUM(latency_ms),0)::bigint AS "latencyTotal",
         COALESCE(SUM(input_tokens),0)::bigint AS "inputTokens", COALESCE(SUM(output_tokens),0)::bigint AS "outputTokens",
-        COALESCE(SUM(estimated_cost_usd),0)::double precision cost, MAX(created_at) AS "lastEventAt"
+        COALESCE(SUM(estimated_cost_usd),0)::double precision cost, MAX(created_at) AS "lastEventAt",
+        COUNT(*) FILTER (WHERE input_tokens IS NULL OR input_tokens < 0)::bigint AS "invalidInputRows",
+        COUNT(*) FILTER (WHERE output_tokens IS NULL OR output_tokens < 0)::bigint AS "invalidOutputRows",
+        COUNT(*) FILTER (WHERE estimated_cost_usd IS NULL OR estimated_cost_usd < 0 OR estimated_cost_usd::text IN ('NaN','Infinity','-Infinity'))::bigint AS "invalidCostRows",
+        COUNT(*) FILTER (WHERE latency_ms IS NULL OR latency_ms < 0)::bigint AS "invalidLatencyRows"
         FROM ai_usage_events WHERE created_at >= ${input.since} ${providerFilter} ${eventFilter} ${legacy}
         GROUP BY provider, model, credential_source ORDER BY cost DESC, calls DESC`,
       tx.$queryRaw<DayRow[]>`SELECT DATE_TRUNC('day', created_at) AS day, COUNT(*)::bigint calls,
         COUNT(*) FILTER (WHERE status='error')::bigint errors, COALESCE(SUM(latency_ms),0)::bigint AS "latencyTotal",
         COALESCE(SUM(input_tokens),0)::bigint AS "inputTokens", COALESCE(SUM(output_tokens),0)::bigint AS "outputTokens",
-        COALESCE(SUM(estimated_cost_usd),0)::double precision cost, MAX(created_at) AS "lastEventAt"
+        COALESCE(SUM(estimated_cost_usd),0)::double precision cost, MAX(created_at) AS "lastEventAt",
+        COUNT(*) FILTER (WHERE input_tokens IS NULL OR input_tokens < 0)::bigint AS "invalidInputRows",
+        COUNT(*) FILTER (WHERE output_tokens IS NULL OR output_tokens < 0)::bigint AS "invalidOutputRows",
+        COUNT(*) FILTER (WHERE estimated_cost_usd IS NULL OR estimated_cost_usd < 0 OR estimated_cost_usd::text IN ('NaN','Infinity','-Infinity'))::bigint AS "invalidCostRows",
+        COUNT(*) FILTER (WHERE latency_ms IS NULL OR latency_ms < 0)::bigint AS "invalidLatencyRows"
         FROM ai_usage_events WHERE created_at >= ${input.since} ${providerFilter} ${eventFilter} ${legacy}
         GROUP BY DATE_TRUNC('day', created_at) ORDER BY day`,
       tx.$queryRaw<UserRow[]>`SELECT user_id AS "userId", COUNT(*)::bigint calls,
         COUNT(*) FILTER (WHERE status='error')::bigint errors, COALESCE(SUM(latency_ms),0)::bigint AS "latencyTotal",
         COALESCE(SUM(input_tokens),0)::bigint AS "inputTokens", COALESCE(SUM(output_tokens),0)::bigint AS "outputTokens",
-        COALESCE(SUM(estimated_cost_usd),0)::double precision cost, MAX(created_at) AS "lastEventAt"
+        COALESCE(SUM(estimated_cost_usd),0)::double precision cost, MAX(created_at) AS "lastEventAt",
+        COUNT(*) FILTER (WHERE input_tokens IS NULL OR input_tokens < 0)::bigint AS "invalidInputRows",
+        COUNT(*) FILTER (WHERE output_tokens IS NULL OR output_tokens < 0)::bigint AS "invalidOutputRows",
+        COUNT(*) FILTER (WHERE estimated_cost_usd IS NULL OR estimated_cost_usd < 0 OR estimated_cost_usd::text IN ('NaN','Infinity','-Infinity'))::bigint AS "invalidCostRows",
+        COUNT(*) FILTER (WHERE latency_ms IS NULL OR latency_ms < 0)::bigint AS "invalidLatencyRows"
         FROM ai_usage_events WHERE user_id IS NOT NULL AND created_at >= ${input.since} ${providerFilter} ${eventFilter} ${legacy}
         GROUP BY user_id ORDER BY "lastEventAt" DESC`,
       input.selectedUserId ? tx.$queryRaw<DetailRow[]>`SELECT user_id AS "userId", provider, model, feature_key AS "featureKey",
         runtime, credential_source AS "credentialSource", COUNT(*)::bigint calls,
         COUNT(*) FILTER (WHERE status='error')::bigint errors, COALESCE(SUM(latency_ms),0)::bigint AS "latencyTotal",
         COALESCE(SUM(input_tokens),0)::bigint AS "inputTokens", COALESCE(SUM(output_tokens),0)::bigint AS "outputTokens",
-        COALESCE(SUM(estimated_cost_usd),0)::double precision cost, MAX(created_at) AS "lastEventAt"
+        COALESCE(SUM(estimated_cost_usd),0)::double precision cost, MAX(created_at) AS "lastEventAt",
+        COUNT(*) FILTER (WHERE input_tokens IS NULL OR input_tokens < 0)::bigint AS "invalidInputRows",
+        COUNT(*) FILTER (WHERE output_tokens IS NULL OR output_tokens < 0)::bigint AS "invalidOutputRows",
+        COUNT(*) FILTER (WHERE estimated_cost_usd IS NULL OR estimated_cost_usd < 0 OR estimated_cost_usd::text IN ('NaN','Infinity','-Infinity'))::bigint AS "invalidCostRows",
+        COUNT(*) FILTER (WHERE latency_ms IS NULL OR latency_ms < 0)::bigint AS "invalidLatencyRows"
         FROM ai_usage_events WHERE user_id = ${input.selectedUserId} AND created_at >= ${input.since} ${providerFilter} ${eventFilter} ${legacy}
         GROUP BY user_id, provider, model, feature_key, runtime, credential_source ORDER BY "lastEventAt" DESC` : Promise.resolve([] as DetailRow[]),
       readAdminUsageObservations(tx, { ...input, quotas: scopes, now }),
@@ -116,9 +150,10 @@ export async function readAdminAiUsageReport(input: { since: Date; provider?: st
     for (const row of providers) summaryGroup = mergeAdminUsageGroups(summaryGroup, row.group)
     const reportObs = observations.summary
     const groupedObs = observations.providers.size ? [...observations.providers.values()].reduce(mergeAdminUsageGroups, emptyLegacy()) : emptyLegacy()
-    if (groupedObs.usage.calls !== reportObs.usage.calls || !sameMetric(groupedObs.usage.inputTokens, reportObs.usage.inputTokens, observations.scannedRows) ||
-      !sameMetric(groupedObs.usage.outputTokens, reportObs.usage.outputTokens, observations.scannedRows) || !sameMetric(groupedObs.usage.totalTokens, reportObs.usage.totalTokens, observations.scannedRows) ||
-      !sameMetric(groupedObs.usage.cost, reportObs.usage.cost, observations.scannedRows)) throw new Error('Admin usage group reconciliation failed')
+    const reconciliationGroups = Math.max(observations.providers.size, Math.ceil(observations.scannedRows / ADMIN_USAGE_OBSERVATION_PAGE_SIZE))
+    if (groupedObs.usage.calls !== reportObs.usage.calls || !sameMetric(groupedObs.usage.inputTokens, reportObs.usage.inputTokens, reportObs.usage.calls, reconciliationGroups) ||
+      !sameMetric(groupedObs.usage.outputTokens, reportObs.usage.outputTokens, reportObs.usage.calls, reconciliationGroups) || !sameMetric(groupedObs.usage.totalTokens, reportObs.usage.totalTokens, reportObs.usage.calls, reconciliationGroups) ||
+      !sameMetric(groupedObs.usage.cost, reportObs.usage.cost, reportObs.usage.calls, reconciliationGroups, true)) throw new Error('Admin usage group reconciliation failed')
     const allDayRows = new Map(dayRows.map(row => [adminUsageDayKey(row.day), row]))
     for (const key of observations.days.keys()) {
       if (!allDayRows.has(key)) allDayRows.set(key, { ...zeroLegacy(), day: new Date(`${key}T00:00:00.000Z`) })
@@ -161,13 +196,17 @@ export async function readAdminAiUsageReport(input: { since: Date; provider?: st
         COALESCE(SUM(input_tokens) FILTER (WHERE usage_observation_schema_version IS NULL AND usage_observation IS NULL),0)::bigint AS "inputTokens",
         COALESCE(SUM(output_tokens) FILTER (WHERE usage_observation_schema_version IS NULL AND usage_observation IS NULL),0)::bigint AS "outputTokens",
         COALESCE(SUM(estimated_cost_usd) FILTER (WHERE usage_observation_schema_version IS NULL AND usage_observation IS NULL),0)::double precision cost,
-        NULL::timestamptz AS "lastEventAt"
+        NULL::timestamptz AS "lastEventAt",
+        COUNT(*) FILTER (WHERE usage_observation_schema_version IS NULL AND usage_observation IS NULL AND (input_tokens IS NULL OR input_tokens < 0))::bigint AS "invalidInputRows",
+        COUNT(*) FILTER (WHERE usage_observation_schema_version IS NULL AND usage_observation IS NULL AND (output_tokens IS NULL OR output_tokens < 0))::bigint AS "invalidOutputRows",
+        COUNT(*) FILTER (WHERE usage_observation_schema_version IS NULL AND usage_observation IS NULL AND (estimated_cost_usd IS NULL OR estimated_cost_usd < 0 OR estimated_cost_usd::text IN ('NaN','Infinity','-Infinity')))::bigint AS "invalidCostRows",
+        COUNT(*) FILTER (WHERE usage_observation_schema_version IS NULL AND usage_observation IS NULL AND (latency_ms IS NULL OR latency_ms < 0))::bigint AS "invalidLatencyRows"
         FROM ai_usage_events WHERE provider = ${quota.provider} AND credential_source = 'platform' AND status IN ('success','error')
           AND created_at >= ${bounds.start} AND created_at < ${bounds.end}`
       const group = mergeAdminUsageGroups(makeGroup(legacyRow ?? zeroLegacy()), observations.quotas.get(quota.id))
       const accounting = metricFromGroup(group, quota.metric)
       const used = metricKnownValue(accounting)
-      quotaUsage.set(quota.id, { used, remaining: used === null ? null : Math.max(0, quota.limit - used),
+      quotaUsage.set(quota.id, { calls: group.usage.calls, used, remaining: used === null ? null : Math.max(0, quota.limit - used),
         percent: used === null ? null : quota.limit ? Number((used / quota.limit * 100).toFixed(1)) : 0,
         periodStart: bounds.start, periodEnd: bounds.end, accounting })
     }

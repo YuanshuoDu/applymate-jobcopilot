@@ -56,7 +56,7 @@ describe('GET /api/admin/v1/api-usage', () => {
     partial.summary = { calls: 2, tokens: null, costUsd: null, errors: 0, errorRate: 0, accounting }
     const aiQuota = { id: 'ai-cost', category: 'ai', provider: 'minimax', operation: '*', metric: 'cost_usd', planName: 'Platform', period: 'month', limit: 10, resetDay: 1, version: 1 }
     partial.quotas = [aiQuota]
-    partial.quotaUsage = new Map([['ai-cost', { used: null, remaining: null, percent: null, periodStart: new Date('2026-12-01T00:00:00Z'),
+    partial.quotaUsage = new Map([['ai-cost', { calls: 2, used: null, remaining: null, percent: null, periodStart: new Date('2026-12-01T00:00:00Z'),
       periodEnd: new Date('2027-01-01T00:00:00Z'), accounting: { knownTotal: 0.05, unknownCount: 1 } }]])
     mocks.aiReport.mockResolvedValue(partial)
 
@@ -65,7 +65,7 @@ describe('GET /api/admin/v1/api-usage', () => {
     expect(response.status).toBe(200)
     expect(payload.accounting).toEqual({ schemaVersion: 'usage-observation.v1' })
     expect(payload.ai.summary).toMatchObject({ tokens: null, costUsd: null, accounting: { totalTokens: { knownTotal: 5, unknownCount: 1 }, cost: { knownTotal: 0.05, unknownCount: 1 } } })
-    expect(payload.quotas[0]).toMatchObject({ used: null, remaining: null, percent: null, accounting: { knownTotal: 0.05, unknownCount: 1 } })
+    expect(payload.quotas[0]).toMatchObject({ calls: 2, used: null, remaining: null, percent: null, accounting: { knownTotal: 0.05, unknownCount: 1 } })
     expect(parseAdminApiUsagePayload(payload)?.accountingVersion).toBe('usage-observation.v1')
     expect(JSON.stringify(payload)).not.toMatch(/usageObservation|reason|rawValue|eventId/i)
   })

@@ -12,6 +12,20 @@ const format = (value: number) => new Intl.NumberFormat().format(value)
 const formatBytes = (value: number) => value < 1024 ? `${format(value)} B` : value < 1024 * 1024 ? `${(value / 1024).toFixed(1)} KB` : value < 1024 * 1024 * 1024 ? `${(value / 1024 / 1024).toFixed(1)} MB` : `${(value / 1024 / 1024 / 1024).toFixed(2)} GB`
 const formatCost = (value: number, currency: string | null = 'USD') => `${currency && currency !== 'USD' ? `${currency} ` : '$'}${value.toFixed(4)}`
 
+export async function loadAdminApiUsage(url: string, copy: ReturnType<typeof adminApiUsageCopy>, loadError: string): Promise<{ data: Payload | null; error: string }> {
+  try {
+    const response = await fetch(url, { cache: 'no-store' })
+    const payload: unknown = await response.json().catch(() => null)
+    if (!response.ok) return { data: null, error: response.status === 503 ? copy.unavailable : loadError }
+    const data = parseAdminApiUsagePayload(payload)
+    return data ? { data, error: '' } : { data: null, error: copy.invalidResponse }
+  } catch { return { data: null, error: copy.unavailable } }
+}
+
+export function AdminApiUsageLoadState({ loading, error, copy }: { loading: boolean; error: string; copy: ReturnType<typeof adminApiUsageCopy> }) {
+  return <section className="api-usage-load-state" role={loading ? 'status' : 'alert'}>{loading ? copy.loading : error || copy.unavailable}</section>
+}
+
 export function AdminApiUsagePage({ canUpdateJob, canUpdateAi }: { canUpdateJob: boolean; canUpdateAi: boolean }) {
   const { t, lang } = useI18n()
   const copy = useMemo(() => adminApiUsageCopy(lang), [lang])
@@ -28,16 +42,8 @@ export function AdminApiUsagePage({ canUpdateJob, canUpdateAi }: { canUpdateJob:
     params.set('accounting', 'usage-observation.v1')
     if (provider) params.set('provider', provider)
     if (selectedUserId) params.set('userId', selectedUserId)
-    try {
-      const response = await fetch(`/api/admin/v1/api-usage?${params}`, { cache: 'no-store' })
-      const payload: unknown = await response.json().catch(() => null)
-      if (!response.ok) { setData(null); setError(response.status === 503 ? copy.unavailable : t('apiUsage.loadError')) }
-      else {
-        const parsed = parseAdminApiUsagePayload(payload)
-        if (!parsed) { setData(null); setError(copy.invalidResponse) }
-        else { setData(parsed); setError('') }
-      }
-    } catch { setData(null); setError(copy.unavailable) } finally { setLoading(false) }
+    const result = await loadAdminApiUsage(`/api/admin/v1/api-usage?${params}`, copy, t('apiUsage.loadError'))
+    setData(result.data); setError(result.error); setLoading(false)
   }, [days, provider, selectedUserId, t, copy])
 
   useEffect(() => { void load(); const timer = window.setInterval(() => void load(), 60_000); return () => window.clearInterval(timer) }, [load])
@@ -62,8 +68,8 @@ export function AdminApiUsagePage({ canUpdateJob, canUpdateAi }: { canUpdateJob:
   return <div className="admin-page">
     <header className="admin-header"><div><h1>{t('apiUsage.title')}</h1><p>{t('apiUsage.subtitle')}</p></div><button className="admin-secondary" onClick={() => void load()} disabled={loading}><RefreshCw size={14} />{t('apiUsage.refresh')}</button></header>
     <div className="admin-privacy"><ShieldCheck size={20} /><span><strong>{t('apiUsage.privacyTitle')}</strong> {t('apiUsage.privacy')}</span></div>
-    {error && <div className="admin-alert">{error}</div>}
-    <main className="api-usage-layout">
+    {error && data && <div className="admin-alert" role="alert">{error}</div>}
+    {data ? <main className="api-usage-layout">
       <div className="api-usage-toolbar" role="tablist" aria-label={t('apiUsage.category')}>
         <button role="tab" aria-selected={category === 'job'} data-active={category === 'job'} onClick={() => { setCategory('job'); setProvider(''); setSelectedUserId('') }}>{t('apiUsage.jobApis')}</button>
         <button role="tab" aria-selected={category === 'ai'} data-active={category === 'ai'} onClick={() => { setCategory('ai'); setProvider(''); setSelectedUserId('') }}>{t('apiUsage.modelApis')}</button>
@@ -83,7 +89,7 @@ export function AdminApiUsagePage({ canUpdateJob, canUpdateAi }: { canUpdateJob:
       {category !== 'external' && <section className="api-usage-section"><h2>{t('apiUsage.quotas')}</h2><p>{t('apiUsage.quotaHelp')}</p><div className="api-quota-grid">{data?.quotas.filter(quota => quota.category === category).map(quota => <QuotaCard key={quota.id} quota={quota} editable={category === 'job' ? canUpdateJob : canUpdateAi} onSave={saveQuota} t={t} copy={copy} />)}</div></section>}
       <section className="api-usage-section"><h2>{t('apiUsage.trend')}</h2><div className="admin-trend-grid">{trends.length ? trends.map(row => <div className="admin-trend-row" key={row.day}><span>{new Date(row.day).toLocaleDateString()}</span><div className="admin-trend-bar"><i style={{ width: `${row.calls / maxTrend * 100}%` }} /></div><strong>{format(row.calls)} {t('apiUsage.callsShort')}</strong></div>) : <p>{t('apiUsage.noData')}</p>}</div></section>
       <section className="api-usage-section"><h2>{t('apiUsage.breakdown')}</h2><div className="admin-table-wrap"><table className="admin-table"><thead><tr><th>{t('apiUsage.provider')}</th><th>{t('apiUsage.operationModel')}</th><th>{t('apiUsage.owner')}</th><th>{t('apiUsage.calls')}</th><th>{category === 'job' ? t('apiUsage.jobsReturned') : category === 'ai' ? t('apiUsage.tokens') : t('apiUsage.data')}</th><th>{t('apiUsage.cost')}</th><th>{t('apiUsage.errors')}</th><th>{t('apiUsage.latency')}</th><th>{t('apiUsage.lastEvent')}</th></tr></thead><tbody>{category === 'job' ? data?.job.providers.map(provider => <tr key={provider.key}><td>{provider.label}</td><td>{provider.operations.map(row => row.operation).join(', ') || '—'}{provider.maxJobsPerResponse ? ` · ${t('apiUsage.maxJobs')} ${provider.maxJobsPerResponse}` : ''}{provider.fullJobData ? ` · ${t('apiUsage.fullData')}` : ''}</td><td>{provider.operations.map(row => t(`apiUsage.owner.${row.credentialSource}`)).filter((v, i, a) => a.indexOf(v) === i).join(', ') || t(`apiUsage.owner.${provider.access === 'public' ? 'public' : 'platform'}`)}</td><td>{format(provider.calls)}</td><td>{format(provider.jobs)}</td><td>—</td><td>{format(provider.errors)}</td><td>{format(provider.avgLatency)} ms</td><td>{freshness(provider.lastEventAt, t)}</td></tr>) : category === 'ai' ? data?.ai.providers.map(provider => <tr key={`${provider.provider}-${provider.model}-${provider.credentialSource}`}><td>{provider.provider}</td><td>{provider.model}</td><td>{t(`apiUsage.owner.${provider.credentialSource}`)}</td><td>{format(provider.calls)}</td><td>{copy.knownTotal(format(provider.accounting.totalTokens.knownTotal))} · {copy.incompleteCalls(provider.accounting.totalTokens.unknownCount)}</td><td>{copy.knownCost(formatCost(provider.accounting.cost.knownTotal))} · {copy.incompleteCalls(provider.accounting.cost.unknownCount)}</td><td>{format(provider.errors)}</td><td>{format(provider.avgLatency)} ms</td><td>{freshness(provider.lastEventAt, t)}</td></tr>) : data?.external.providers.map(provider => <tr key={provider.key}><td>{t(`apiUsage.provider.${provider.key}`)}</td><td>{provider.operations.map(row => row.operation).join(', ') || t(`apiUsage.telemetry.${provider.telemetry}`)} · {t(`apiUsage.telemetry.${provider.source}`)}{provider.period ? ` · ${t(`apiUsage.periodScope.${provider.period}`)}` : ''}{provider.alertTriggered ? ` · ${t('apiUsage.alertTriggered')}` : ''}</td><td>{t(`apiUsage.owner.${provider.access === 'user' ? 'user' : provider.access === 'internal' ? 'internal' : 'platform'}`)}</td><td>{format(provider.calls)}</td><td>{provider.metrics?.length ? provider.metrics.map(metric => formatExternalMetric(metric, t)).join(' · ') : formatBytes(provider.inputBytes + provider.outputBytes)}</td><td>{provider.costKnown === false ? '—' : `${formatCost(provider.cost, provider.currency)}${provider.alertThresholdUsd !== null ? ` / ${formatCost(provider.alertThresholdUsd, provider.currency)}` : ''}${provider.maxBudgetUsd !== null ? ` (${t('apiUsage.budgetCap')} ${formatCost(provider.maxBudgetUsd, provider.currency)})` : ''}`}</td><td>{format(provider.errors)}</td><td>{format(provider.avgLatency)} ms</td><td>{provider.sampledAt ? freshness(provider.sampledAt, t) : freshness(provider.lastEventAt, t)}</td></tr>)}</tbody></table></div></section>
-    </main>
+    </main> : <AdminApiUsageLoadState loading={loading} error={error} copy={copy} />}
   </div>
 }
 

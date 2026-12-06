@@ -54,11 +54,15 @@ const describePg = databaseUrl ? describe : describe.skip
 const suffix = randomUUID().replaceAll('-', '')
 const provider = `admin-fixture-${suffix}`
 const otherProvider = `admin-other-${suffix}`
+const nanProvider = `admin-nan-${suffix}`
+const infinityProvider = `admin-infinity-${suffix}`
 const quotaId = `admin-quota-${suffix}`
 const userA = `admin-owner-a-${suffix}`
 const userB = `admin-owner-b-${suffix}`
 const pagePrefix = `admin-page-${suffix}-`
-const eventIds = [`admin-known-${suffix}`, `admin-json-null-${suffix}`, `admin-legacy-${suffix}`, `admin-outside-${suffix}`, `admin-other-provider-${suffix}`]
+const eventIds = [`admin-known-${suffix}`, `admin-json-null-${suffix}`, `admin-legacy-${suffix}`, `admin-outside-${suffix}`, `admin-other-provider-${suffix}`,
+  `admin-negative-input-${suffix}`, `admin-positive-input-${suffix}`, `admin-negative-output-${suffix}`, `admin-positive-output-${suffix}`,
+  `admin-nan-cost-${suffix}`, `admin-infinity-cost-${suffix}`, `admin-negative-infinity-cost-${suffix}`]
 let fixture: PrismaClient | undefined
 let runtimeDb: PrismaClient | undefined
 let handler: typeof import('./route').GET
@@ -159,7 +163,7 @@ describePg('admin usage route against disposable PostgreSQL', () => {
     expect(body.trend.filter((row: { category: string }) => row.category === 'ai')).toEqual([expect.objectContaining({ calls: 254 })])
     expect(body.users).toHaveLength(2)
     expect(body.userDetails).toEqual([expect.objectContaining({ userId: userA, calls: 253 })])
-    expect(body.quotas).toEqual([expect.objectContaining({ id: quotaId, used: null, remaining: null, percent: null, accounting: { knownTotal: 0.02, unknownCount: 2 } })])
+    expect(body.quotas).toEqual([expect.objectContaining({ id: quotaId, calls: 254, used: null, remaining: null, percent: null, accounting: { knownTotal: 0.02, unknownCount: 2 } })])
     expect(JSON.stringify(body)).not.toContain(eventIds[0])
     expect(JSON.stringify(body)).not.toContain(eventIds[1])
     expect(JSON.stringify(body)).not.toContain('provider_omitted')
@@ -170,5 +174,32 @@ describePg('admin usage route against disposable PostgreSQL', () => {
     expect(otherOwnerBody.selectedUserId).toBe(userB)
     expect(otherOwnerBody.userDetails).toEqual([expect.objectContaining({ userId: userB, calls: 1, tokens: 20 })])
     expect(otherOwnerBody.userDetails).not.toEqual(expect.arrayContaining([expect.objectContaining({ userId: userA })]))
+  })
+
+  it('fails closed on row-level negative tokens and cost and on non-finite legacy costs', async () => {
+    const now = new Date()
+    const insertLegacy = async (id: string, rowProvider: string, input: number, output: number, cost: string) => {
+      await fixture!.$executeRaw`INSERT INTO ai_usage_events (id, user_id, feature_key, provider, model, input_tokens, output_tokens,
+        estimated_cost_usd, latency_ms, status, error_code, credential_source, runtime, created_at)
+        VALUES (${id}, ${userA}, 'fixture', ${rowProvider}, 'invalid-legacy', ${input}, ${output}, ${cost}::double precision,
+          1, 'success', NULL, 'platform', 'web', ${now})`
+    }
+    await insertLegacy(eventIds[5], provider, -2, 0, '0.25')
+    await insertLegacy(eventIds[6], provider, 2, 0, '0.25')
+    await insertLegacy(eventIds[7], provider, 0, -3, '-0.05')
+    await insertLegacy(eventIds[8], provider, 0, 3, '0.05')
+    const negativeResponse = await handler(new NextRequest(`http://localhost/api/admin/v1/api-usage?provider=${provider}&days=30&accounting=usage-observation.v1`))
+    expect(negativeResponse.status).toBe(503)
+    expect((await negativeResponse.json()).ai).toBeUndefined()
+
+    await insertLegacy(eventIds[9], nanProvider, 0, 0, 'NaN')
+    const nanResponse = await handler(new NextRequest(`http://localhost/api/admin/v1/api-usage?provider=${nanProvider}&days=30&accounting=usage-observation.v1`))
+    expect(nanResponse.status).toBe(503)
+    await insertLegacy(eventIds[10], infinityProvider, 0, 0, 'Infinity')
+    const infinityResponse = await handler(new NextRequest(`http://localhost/api/admin/v1/api-usage?provider=${infinityProvider}&days=30&accounting=usage-observation.v1`))
+    expect(infinityResponse.status).toBe(503)
+    await insertLegacy(eventIds[11], infinityProvider, 0, 0, '-Infinity')
+    const negativeInfinityResponse = await handler(new NextRequest(`http://localhost/api/admin/v1/api-usage?provider=${infinityProvider}&days=30&accounting=usage-observation.v1`))
+    expect(negativeInfinityResponse.status).toBe(503)
   })
 })

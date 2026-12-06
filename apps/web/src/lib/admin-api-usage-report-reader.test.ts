@@ -4,7 +4,7 @@ import { MODEL_USAGE_OBSERVATION_SCHEMA_VERSION } from '@jobcopilot/agent-model'
 
 const mocks = vi.hoisted(() => ({ transaction: vi.fn(), queryRaw: vi.fn(), executeRaw: vi.fn(), quotaFindMany: vi.fn(), options: null as unknown }))
 vi.mock('@/lib/db', () => ({ db: { $transaction: mocks.transaction } }))
-import { readAdminAiUsageReport } from './admin-api-usage-report-reader'
+import { readAdminAiUsageReport, reconcileUsageCost } from './admin-api-usage-report-reader'
 
 const since = new Date('2026-12-01T00:00:00.000Z')
 const now = new Date('2026-12-06T12:00:00.000Z')
@@ -62,5 +62,13 @@ describe('admin AI usage report reader', () => {
     expect(report.hasUnknown).toBe(true)
     expect(JSON.stringify(report)).not.toContain('private-event-id')
     expect(JSON.stringify(report)).not.toContain('usage_not_reported')
+  })
+
+  it('uses the calls-based gamma bound with a strict dollar cap', () => {
+    expect(reconcileUsageCost(0.025, 0.025 + 9.81e-15, 25_000, 25_000)).toBe(true)
+    expect(reconcileUsageCost(1e12, 1e12, 1, 1)).toBe(true)
+    expect(reconcileUsageCost(1e12, 1e12 + 0.001, 25_000, 25_000)).toBe(false)
+    expect(reconcileUsageCost(0.1, Number.NaN, 25_000, 25_000)).toBe(false)
+    expect(reconcileUsageCost(0.1, Number.POSITIVE_INFINITY, 25_000, 25_000)).toBe(false)
   })
 })

@@ -27,7 +27,7 @@ function partialV1() {
   payload.trend = [{ day: '2026-12-06T00:00:00.000Z', category: 'ai', calls: 2, errors: 0, units: null, cost: null,
     accounting: { totalTokens: { knownTotal: 5, unknownCount: 1 }, cost: { knownTotal: 0.05, unknownCount: 1 } } }]
   payload.quotas = [{ id: 'ai-cost', category: 'ai', provider: 'model-a', operation: '*', metric: 'cost_usd', planName: 'Platform',
-    period: 'month', limit: 10, resetDay: 1, version: 1, used: null, remaining: null, percent: null,
+    period: 'month', limit: 10, resetDay: 1, version: 1, calls: 2, used: null, remaining: null, percent: null,
     periodStart: '2026-12-01T00:00:00.000Z', periodEnd: '2027-01-01T00:00:00.000Z', accounting: { knownTotal: 0.05, unknownCount: 1 } }]
   return payload
 }
@@ -84,9 +84,86 @@ describe('admin API usage accounting protocol', () => {
     dict(accounting.totalTokens).knownTotal = 6
     expect(parseAdminApiUsagePayload(mismatched)).toBeNull()
   })
+
+  it('rejects per-scope unknown counts above calls across trend, users, details, and quota', () => {
+    const trend = partialV1()
+    const trendRow = (trend.trend as unknown[])[0]
+    dict(dict(trendRow).accounting).cost = { knownTotal: 0.05, unknownCount: 3 }
+    expect(parseAdminApiUsagePayload(trend)).toBeNull()
+
+    const user = partialV1()
+    user.users = [{ userId: 'owner', category: 'ai', calls: 1, jobs: 0, tokens: null, bytes: 0, cost: null, errors: 0, avgLatency: 1, lastEventAt: null,
+      accounting: { totalTokens: { knownTotal: 5, unknownCount: 1 }, cost: { knownTotal: 0.05, unknownCount: 2 } } }]
+    expect(parseAdminApiUsagePayload(user)).toBeNull()
+
+    const detail = partialV1()
+    detail.userDetails = [{ userId: 'owner', category: 'ai', calls: 1, jobs: 0, tokens: null, bytes: 0, cost: null, errors: 0, avgLatency: 1, lastEventAt: null,
+      accounting: { totalTokens: { knownTotal: 5, unknownCount: 1 }, cost: { knownTotal: 0.05, unknownCount: 2 } },
+      provider: 'model-a', operationModel: 'model-a-v1', featureKey: null, runtime: 'web', credentialSource: 'platform' }]
+    expect(parseAdminApiUsagePayload(detail)).toBeNull()
+
+    const quota = partialV1()
+    dict((quota.quotas as unknown[])[0]).calls = 0
+    expect(parseAdminApiUsagePayload(quota)).toBeNull()
+  })
+
+  it('accepts one call with one unknown on each of two days and rejects two unknowns in a one-call day', () => {
+    const payload = common()
+    payload.accounting = { schemaVersion: 'usage-observation.v1' }
+    dict(payload.ai).summary = { calls: 2, tokens: 0, costUsd: null, errors: 0, errorRate: 0,
+      accounting: { inputTokens: { knownTotal: 0, unknownCount: 0 }, outputTokens: { knownTotal: 0, unknownCount: 0 },
+        totalTokens: { knownTotal: 0, unknownCount: 0 }, cost: { knownTotal: 0, unknownCount: 2 } } }
+    dict(payload.ai).providers = [{ provider: 'model-a', model: 'model-a-v1', credentialSource: 'platform', calls: 2,
+      inputTokens: 0, outputTokens: 0, cost: null, errors: 0, avgLatency: 1, lastEventAt: null,
+      accounting: { inputTokens: { knownTotal: 0, unknownCount: 0 }, outputTokens: { knownTotal: 0, unknownCount: 0 },
+        totalTokens: { knownTotal: 0, unknownCount: 0 }, cost: { knownTotal: 0, unknownCount: 2 } } }]
+    payload.trend = [
+      { day: '2026-12-05T00:00:00.000Z', category: 'ai', calls: 1, errors: 0, units: 0, cost: null,
+        accounting: { totalTokens: { knownTotal: 0, unknownCount: 0 }, cost: { knownTotal: 0, unknownCount: 1 } } },
+      { day: '2026-12-06T00:00:00.000Z', category: 'ai', calls: 1, errors: 0, units: 0, cost: null,
+        accounting: { totalTokens: { knownTotal: 0, unknownCount: 0 }, cost: { knownTotal: 0, unknownCount: 1 } } },
+    ]
+    expect(parseAdminApiUsagePayload(payload)).not.toBeNull()
+    dict(dict((payload.trend as unknown[])[0]).accounting).cost = { knownTotal: 0, unknownCount: 2 }
+    expect(parseAdminApiUsagePayload(payload)).toBeNull()
+  })
+
+  it('uses a bounded calls-based gamma tolerance and allows huge exact totals only', () => {
+    const smallGroups = knownCostPayload(0.1, 100_000)
+    dict(smallGroups.ai).providers = Array.from({ length: 100_000 }, (_, index) => ({
+      provider: `provider-${index}`, model: 'small', credentialSource: 'platform', calls: 1, inputTokens: 0, outputTokens: 0,
+      cost: 0.000001, errors: 0, avgLatency: 0, lastEventAt: null,
+      accounting: emptyV1AccountingWithCost(0.000001),
+    }))
+    expect(parseAdminApiUsagePayload(smallGroups)).not.toBeNull()
+
+    expect(parseAdminApiUsagePayload(knownCostPayload(1e300, 1))).not.toBeNull()
+    const inconsistent = knownCostPayload(1e12, 1)
+    const provider = dict((dict(inconsistent.ai).providers as unknown[])[0])
+    provider.cost = 1e12 + 0.001
+    dict(provider.accounting).cost = { knownTotal: 1e12 + 0.001, unknownCount: 0 }
+    expect(parseAdminApiUsagePayload(inconsistent)).toBeNull()
+  })
 })
 
 function emptyV1Accounting() {
   return { inputTokens: { knownTotal: 0, unknownCount: 0 }, outputTokens: { knownTotal: 0, unknownCount: 0 },
     totalTokens: { knownTotal: 0, unknownCount: 0 }, cost: { knownTotal: 0, unknownCount: 0 } }
+}
+
+function emptyV1AccountingWithCost(cost: number) {
+  return { inputTokens: { knownTotal: 0, unknownCount: 0 }, outputTokens: { knownTotal: 0, unknownCount: 0 },
+    totalTokens: { knownTotal: 0, unknownCount: 0 }, cost: { knownTotal: cost, unknownCount: 0 } }
+}
+
+function knownCostPayload(cost: number, calls: number): Dict {
+  const payload = common()
+  payload.accounting = { schemaVersion: 'usage-observation.v1' }
+  const accounting = emptyV1AccountingWithCost(cost)
+  dict(payload.ai).summary = { calls, tokens: 0, costUsd: cost, errors: 0, errorRate: 0, accounting }
+  dict(payload.ai).providers = [{ provider: 'model-a', model: 'model-a-v1', credentialSource: 'platform', calls,
+    inputTokens: 0, outputTokens: 0, cost, errors: 0, avgLatency: 0, lastEventAt: null, accounting }]
+  payload.trend = [{ day: '2026-12-06T00:00:00.000Z', category: 'ai', calls, errors: 0, units: 0, cost,
+    accounting: { totalTokens: { knownTotal: 0, unknownCount: 0 }, cost: { knownTotal: cost, unknownCount: 0 } } }]
+  return payload
 }
