@@ -6626,6 +6626,52 @@ async function objectivePreModelRestartFailureDiagnostic(pool: Pool, child: Proc
   }
 }
 
+async function objectiveQueueGenerationFailureDiagnostics(
+  child: ProcessFixtureChild,
+  turnId: string,
+  queueName: string,
+  connection: Redis | undefined,
+): Promise<RecordValue> {
+  const failedGenerations = [...new Set(processDiscoveryTurnWorkerDiagnostics(null, child).flatMap(event =>
+    event.event === "failed" && typeof event.generation === "number" ? [event.generation] : []))].slice(-3)
+  if (!connection) return { available: false }
+  if (failedGenerations.length === 0) return { available: true, jobs: [] }
+  const queue = new Queue(queueName, { connection, skipVersionCheck: true })
+  const jobs: RecordValue[] = []
+  try {
+    await queue.waitUntilReady()
+    for (const generation of failedGenerations) {
+      const job = await queue.getJob(turnJobId(turnId, generation))
+      if (!job) {
+        jobs.push({ generation, present: false })
+        continue
+      }
+      const failedReason = typeof job.failedReason === "string" ? job.failedReason : null
+      const leadingCode = failedReason
+        ? /^([a-z][a-z0-9_]{0,80}|[0-9A-Z]{5})(?=[:\s]|$)/.exec(failedReason)?.[1]
+        : null
+      jobs.push({
+        generation,
+        present: true,
+        state: diagnosticEnum(await job.getState(), new Set([
+          "waiting", "active", "delayed", "completed", "failed", "paused", "waiting-children", "prioritized",
+        ])) ?? "other",
+        attemptsMade: boundedWorkerDiagnosticNumber(job.attemptsMade, 0, 100_000),
+        configuredAttempts: boundedWorkerDiagnosticNumber(job.opts.attempts, 1, 100_000),
+        failedReasonCategory: failedReason === null ? "none"
+          : leadingCode && ERROR_DIAGNOSTIC_CODES.has(leadingCode) ? leadingCode
+            : leadingCode?.startsWith("task_graph_") ? "task_graph_other"
+              : /^[0-9A-Z]{5}$/.test(leadingCode ?? "") ? "database_sqlstate" : "other",
+      })
+    }
+    return { available: true, jobs }
+  } catch {
+    return { available: false }
+  } finally {
+    try { await queue.close() } catch { /* Preserve the fixed diagnostic result. */ }
+  }
+}
+
 function scoutHistoryResumeFailureDiagnostics(output: readonly string[]): RecordValue {
   let markerCount = 0
   const markers: string[] = []
@@ -15659,10 +15705,14 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         } catch {
           safeDiagnostic = { available: false }
         }
+        const queueJobs = await objectiveQueueGenerationFailureDiagnostics(
+          workerThree, value.turnId, TURN_QUEUE_NAME, redis,
+        )
         const failureKind = error instanceof Error && error.message.startsWith("Timed out waiting for")
           ? "timeout" : "worker_exit_or_wait_error"
         throw new Error("ObjectiveStart same-Step resume gate failure: " + failureKind
-          + "; safeDiagnostic=" + JSON.stringify(safeDiagnostic))
+          + "; safeDiagnostic=" + JSON.stringify(safeDiagnostic)
+          + "; queueJobs=" + JSON.stringify(queueJobs))
       }
       expect(record(JSON.parse(resumedGateLine.slice("P3_DISCOVERY_ROOT_BEFORE_MODEL_START ".length)))).toEqual({
         modelStartedPersisted: false,
