@@ -690,6 +690,35 @@ describe("owner-agnostic turn execution loop", () => {
     })
   })
 
+  it("records an unknown result after model.started when the exact Turn context-binding gate is set", async () => {
+    const root = fixture(identity("turn", "root-1"))
+    const record = vi.fn(async (_input: unknown) => ({ status: "provider_result_unknown" as const,
+      errorCode: "provider_result_unknown" as const, receiptEventId: "unknown-receipt", contextDigest: "a".repeat(64), events: [] }))
+    root.options = {
+      ...root.options,
+      providerResultUnknownContextBinding: true,
+      store: { ...root.options.store, recordProviderResultUnknown: record as unknown as NonNullable<TurnExecutionStore["recordProviderResultUnknown"]> },
+      model: { ...root.options.model, async *stream(request: HarnessModelRequest): AsyncGenerator<ModelStreamEvent> {
+        root.requests.push(request)
+        throw new Error("provider_invocation_lost")
+      } },
+    }
+
+    const result = await runTurnExecutionLoop(root.options)
+
+    expect(result).toMatchObject({ status: "failed", errorCode: "provider_result_unknown", stepCount: 1 })
+    expect(record).toHaveBeenCalledOnce()
+    expect(record.mock.calls[0]?.[0]).toMatchObject({ identity: root.options.identity, stepId: "turn:turn-1:step:0",
+      agendaEventId: expect.any(String), now: expect.any(Date) })
+    expect((record.mock.calls[0]?.[0] as { contextDigest?: unknown }).contextDigest).toMatch(/^[a-f0-9]{64}$/)
+    const modelStarts = root.events.filter(event => event.type === "model.started")
+    expect(new Set(modelStarts.map(event => event.id)).size).toBe(1)
+    expect(root.requests).toHaveLength(1)
+    const modelFailures = root.events.filter(event => event.type === "model.failed")
+    expect(new Set(modelFailures.map(event => event.id)).size).toBe(1)
+    expect(root.events.some(event => event.type === "model.completed" || event.type === "model.usage")).toBe(false)
+  })
+
   it("does not invent or persist malformed provider usage", async () => {
     const root = fixture(identity("turn", "root-1")), executeTool = vi.fn(root.options.executeTool)
     root.options = {

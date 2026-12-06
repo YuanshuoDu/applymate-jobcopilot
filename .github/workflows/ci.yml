@@ -701,15 +701,19 @@ jobs:
           const report = JSON.parse(readFileSync(process.argv[2], "utf8"))
           const suite = report?.testResults?.[0]
           const tests = Array.isArray(suite?.assertionResults) ? suite.assertionResults : []
-          const expected = "recovers an unknown result after Worker exit and lost COMMIT ACK without overriding a stale owner or user Stop"
+          const expected = [
+            "recovers an unknown result after Worker exit and lost COMMIT ACK without overriding a stale owner or user Stop",
+            "terminalizes an interactive-discovery result after SIGKILL following the durable model start",
+            "continues a fully durable discovery tool batch after SIGKILL without replaying its call",
+          ]
           if (report?.success !== true || report.testResults?.length !== 1 || suite?.status !== "passed"
             || basename(suite.name ?? "") !== "turn-provider-result-unknown.pg.integration.test.ts"
-            || report.numPassedTests !== 1 || report.numFailedTests !== 0 || report.numPendingTests !== 0
-            || tests.length !== 1 || tests.filter(test => test?.title === expected && test?.status === "passed").length !== 1) {
-            console.error("Provider-result unknown restart acceptance did not execute and pass exactly the named case.")
+            || report.numPassedTests !== expected.length || report.numFailedTests !== 0 || report.numPendingTests !== 0
+            || tests.length !== expected.length || expected.some(title => tests.filter(test => test?.title === title && test?.status === "passed").length !== 1)) {
+            console.error("Provider-result unknown restart acceptance did not execute and pass all required cases.")
             process.exit(1)
           }
-          console.log("Verified the exact provider-result unknown restart case passed.")
+          console.log("Verified all required provider-result unknown restart cases passed.")
           NODE
       - name: Verify digest-verified Scout history after a real child Worker restart
         env:
@@ -1505,6 +1509,48 @@ jobs:
             process.exit(1)
           }
           console.log("Verified the exact ObjectiveStart pre-model restart case passed.")
+          NODE
+      - name: Verify interactive discovery pre-model same-Step recovery on disposable PostgreSQL and Redis
+        if: ${{ always() && !cancelled() && steps.worker_integration_build.outcome == 'success' }}
+        env:
+          CI: "true"
+          AGENT_RUNTIME_PG_TEST_REQUIRED: "true"
+          AGENT_TURN_REDIS_TEST_URL: redis://127.0.0.1:6379/15
+          AGENT_TURN_REDIS_TEST_DISPOSABLE: "true"
+          REDIS_URL: redis://127.0.0.1:6379/15
+          AGENT_PLAN_LEDGER_TRACE_ARTIFACT_PATH: ${{ runner.temp }}/task-graph-plan-ledger.json
+          AGENT_INTERACTIVE_DISCOVERY_TRACE_ARTIFACT_PATH: ${{ runner.temp }}/interactive-discovery-trace.json
+          RESULT_PATH: ${{ runner.temp }}/interactive-discovery-prerestart-vitest.json
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$CI" = "true"
+          test "$AGENT_RUNTIME_PG_TEST_REQUIRED" = "true"
+          test "$AGENT_RUNTIME_PG_TEST_DISPOSABLE" = "true"
+          test "$AGENT_RUNTIME_PG_TEST_URL" = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci"
+          test "$AGENT_TURN_REDIS_TEST_URL" = "redis://127.0.0.1:6379/15"
+          test "$AGENT_TURN_REDIS_TEST_DISPOSABLE" = "true"
+          test "$REDIS_URL" = "$AGENT_TURN_REDIS_TEST_URL"
+          test ! -e "$RESULT_PATH"
+          pnpm --filter @jobcopilot/worker exec vitest run --no-file-parallelism \
+            src/runtime/subagents/task-graph-resume-pg.integration.test.ts \
+            --testNamePattern='restores interactive discovery across a real Worker restart and replays its child dispatch once$' \
+            --reporter=default --reporter=json --outputFile.json="$RESULT_PATH"
+          node - "$RESULT_PATH" <<'NODE'
+          const { readFileSync } = require("node:fs")
+          const { basename } = require("node:path")
+          const report = JSON.parse(readFileSync(process.argv[2], "utf8"))
+          const suite = report?.testResults?.[0]
+          const tests = Array.isArray(suite?.assertionResults) ? suite.assertionResults : []
+          const expected = "restores interactive discovery across a real Worker restart and replays its child dispatch once"
+          if (report?.success !== true || report.testResults?.length !== 1 || suite?.status !== "passed"
+            || basename(suite.name ?? "") !== "task-graph-resume-pg.integration.test.ts"
+            || report.numPassedTests !== 1 || report.numFailedTests !== 0 || report.numPendingTests !== 0
+            || tests.length !== 1 || tests.filter(test => test?.title === expected && test?.status === "passed").length !== 1) {
+            console.error("Interactive discovery pre-model same-Step restart did not execute and pass the exact required case.")
+            process.exit(1)
+          }
+          console.log("Verified the exact interactive discovery pre-model same-Step restart case passed.")
           NODE
       - name: Install Chromium for the persisted Plan Ledger browser fixture
         run: pnpm exec playwright install --with-deps chromium

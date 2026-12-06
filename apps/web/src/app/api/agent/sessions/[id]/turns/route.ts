@@ -29,6 +29,7 @@ const MODEL_SETTINGS_RECOVERY_TAGS = new Map<string, "settings_changed" | "setti
 ])
 const UNKNOWN_RESULT_FAILURE_REASON = "provider_result_unknown"
 const ORDINARY_OBJECTIVE_INPUT_KEYS = new Set(["goal", "content", "clientMessageId", "intent", "verificationRequirements"])
+const DISCOVERY_INPUT_KEYS = ["goal", "content", "clientMessageId", "intent"]
 
 const TURN_SELECT = {
   id: true, sessionId: true, source: true, executionMode: true, status: true, revision: true, input: true, rootTaskId: true,
@@ -66,12 +67,21 @@ function hasObjectiveTaskGraphIntent(value: unknown): boolean {
     && "kind" in intent && intent.kind === "objective_task_graph_execution"
 }
 
-function isOrdinaryObjectiveInput(value: unknown): boolean {
+function isProviderResultUnknownInput(value: unknown): boolean {
   const input = value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null
-  return Boolean(input && Object.keys(input).every(key => ORDINARY_OBJECTIVE_INPUT_KEYS.has(key))
-    && typeof input.goal === "string" && Boolean(input.goal.trim())
-    && typeof input.clientMessageId === "string" && Boolean(input.clientMessageId.trim())
-    && Array.isArray(input.content) && input.content.length > 0 && hasObjectiveTaskGraphIntent(input))
+  if (!input || typeof input.goal !== "string" || !input.goal.trim() || typeof input.clientMessageId !== "string"
+    || !input.clientMessageId.trim() || !Array.isArray(input.content) || input.content.length === 0
+    || !validate(TurnIntentSchema, input.intent) || !input.intent || typeof input.intent !== "object" || Array.isArray(input.intent)) return false
+  const intent = input.intent as Record<string, unknown>
+  if (intent.kind === "objective_task_graph_execution") {
+    return Object.keys(input).every(key => ORDINARY_OBJECTIVE_INPUT_KEYS.has(key))
+  }
+  if (intent.kind !== "interactive_discovery_shortlist" || intent.version !== 1
+    || Object.keys(input).sort().join("\0") !== [...DISCOVERY_INPUT_KEYS].sort().join("\0") || input.content.length !== 1) return false
+  const part = input.content[0] && typeof input.content[0] === "object" && !Array.isArray(input.content[0])
+    ? input.content[0] as Record<string, unknown> : null
+  return Boolean(part && Object.keys(part).sort().join("\0") === ["text", "type"].join("\0")
+    && part.type === "text" && part.text === input.goal)
 }
 
 function activeTurnProjection(row: TurnWithRootQueryRow | null, locationScope: ActiveTurnLocationScopeProjection | null) {
@@ -124,7 +134,7 @@ async function projectTurnPage(tx: Prisma.TransactionClient, rows: TurnWithRootQ
     const root = rootId ? rootsById.get(rootId) : undefined
     if (!root || row.error !== UNKNOWN_RESULT_FAILURE_REASON || !Number.isSafeInteger(row.leaseVersion) || row.leaseVersion < 1
       || !exactUnknownRoot(root as UnknownRootRow | undefined, row) || row.source !== "user"
-      || row.executionMode !== "canonical_task_graph" || !isOrdinaryObjectiveInput(row.input)) return []
+      || row.executionMode !== "canonical_task_graph" || !isProviderResultUnknownInput(row.input)) return []
     return [{ row, root }]
   })
   const verifiedTurnIds = unknownTargets.length ? await readProviderResultUnknownTurnIds(tx, {
