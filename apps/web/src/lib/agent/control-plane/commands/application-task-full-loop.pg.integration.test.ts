@@ -421,6 +421,10 @@ function projectParkedSettledSamples(lines: readonly string[] | undefined): { st
     ? { state: "exact", samples } : { state: "ambiguous" }
 }
 type ParkedSettledShutdownStage = Readonly<{ stage: string; disposition: string }>
+type ParkedSettledShutdownTraceProjection = Readonly<{
+  state: "not_observed" | "exact" | "invalid" | "ambiguous"
+  stages: readonly ParkedSettledShutdownStage[]
+}>
 type ParkedSettledShutdownProjection = Readonly<{
   state: "not_observed" | "exact" | "invalid" | "ambiguous"
   stage: string
@@ -441,6 +445,16 @@ function projectParkedSettledShutdownStage(lines: readonly string[] | undefined)
   if (parsed.some(stage => stage === null)) return { state: "invalid", stage: "unclassified", disposition: "unclassified" }
   const last = parsed[parsed.length - 1]!
   return { state: "exact", stage: last!.stage, disposition: last!.disposition }
+}
+function projectParkedSettledShutdownTrace(lines: readonly string[] | undefined): ParkedSettledShutdownTraceProjection {
+  const markers = (lines ?? []).filter(line => line.startsWith(PARKED_SETTLED_SHUTDOWN_STAGE_PREFIX))
+  if (!markers.length) return { state: "not_observed", stages: [] }
+  if (markers.length > PARKED_SETTLED_SHUTDOWN_STAGE_LIMIT || new Set(markers).size !== markers.length) {
+    return { state: "ambiguous", stages: [] }
+  }
+  const stages = markers.map(parseParkedSettledShutdownStage)
+  if (stages.some(stage => stage === null)) return { state: "invalid", stages: [] }
+  return { state: "exact", stages: stages.filter((stage): stage is ParkedSettledShutdownStage => stage !== null) }
 }
 function parseParkedSettledApplyWorkerPhase(line: unknown): string | null {
   if (typeof line !== "string" || !line.startsWith(PARKED_SETTLED_APPLY_PHASE_PREFIX)) return null
@@ -958,6 +972,23 @@ describe("Parked settled shutdown stage projection", () => {
     ])).toEqual({ state: "exact", stage: "private_runtime_close", disposition: "started" })
   })
 
+  it("projects only the bounded ordered shutdown stage markers", () => {
+    const markers = ["PARKED_SETTLED_SHUTDOWN_STAGE apply_worker_close started",
+      "PARKED_SETTLED_SHUTDOWN_STAGE apply_worker_close completed", "PARKED_SETTLED_SHUTDOWN_STAGE redis_close started",
+      "PARKED_SETTLED_SHUTDOWN_STAGE redis_close completed"]
+    expect(projectParkedSettledShutdownTrace(markers)).toEqual({ state: "exact", stages: [
+      { stage: "apply_worker_close", disposition: "started" }, { stage: "apply_worker_close", disposition: "completed" },
+      { stage: "redis_close", disposition: "started" }, { stage: "redis_close", disposition: "completed" },
+    ] })
+    expect(projectParkedSettledShutdownTrace([])).toEqual({ state: "not_observed", stages: [] })
+    expect(projectParkedSettledShutdownTrace(["PARKED_SETTLED_SHUTDOWN_STAGE redis_close started private detail"]))
+      .toEqual({ state: "invalid", stages: [] })
+    expect(projectParkedSettledShutdownTrace([markers[0]!, markers[0]!])).toEqual({ state: "ambiguous", stages: [] })
+    expect(projectParkedSettledShutdownTrace(Array.from({ length: PARKED_SETTLED_SHUTDOWN_STAGE_LIMIT + 1 },
+      () => markers[0]!))).toEqual({ state: "ambiguous", stages: [] })
+    expect(JSON.stringify(projectParkedSettledShutdownTrace(markers))).not.toContain("private")
+  })
+
   it("sanitizes unlisted stages without retaining their value", () => {
     const sanitized = sanitizeParkedSettledApplyWorkerLine("PARKED_SETTLED_SHUTDOWN_STAGE private_detail started")
     expect(sanitized).toBe(PARKED_SETTLED_SHUTDOWN_STAGE_INVALID)
@@ -1382,6 +1413,18 @@ type SubmissionTerminalDiagnosticInput = Readonly<{
   events: readonly { type: unknown; actor: unknown; data: unknown }[]
   eventsTruncated: boolean
   queue: SubmissionTerminalQueueObservation
+  expectedSubmitOutboxId?: string
+  submitOutboxRows: readonly SubmissionTerminalOutboxRow[] | null
+}>
+type SubmissionTerminalOutboxRow = Readonly<{
+  id: unknown; topic: unknown; aggregateId: unknown; idempotencyKey: unknown; payload: unknown
+  publishedAt: unknown; attemptCount: unknown; lastError: unknown; ownerUserId: unknown
+}>
+type SubmissionTerminalDispatchProjection = Readonly<{
+  row: "not_attempted" | "unavailable" | "missing" | "ambiguous" | "mismatch" | "exact"
+  publication: "unavailable" | "unpublished" | "published" | "invalid"
+  attemptCount: string
+  errorCategory: "unavailable" | "none" | "other" | SafeSubmitOutboxErrorCategory
 }>
 type SubmissionTerminalQueueObservation =
   | { kind: "not_attempted"; reason: "worker_task_mismatch" | "queue_unavailable" }
@@ -1438,11 +1481,57 @@ function exactSubmissionDiagnosticEvent(event: SubmissionTerminalDiagnosticInput
     && Number.isSafeInteger(data.attemptsMade) && Number.isSafeInteger(data.attempts) && Number(data.attemptsMade) >= 0
     && Number(data.attempts) >= 1 && (data.terminalState !== "failed" || Number(data.attemptsMade) >= Number(data.attempts))
 }
+function expectedSubmissionDispatchIds(scope: SubmissionTerminalDiagnosticScope) {
+  const digest = createHash("sha256").update(JSON.stringify([scope.applicationTaskId, scope.fillTurnId, scope.approvalId]) ?? "").digest("hex")
+  return { workerTaskId: `apply-submit-${digest}`, idempotencyKey: `application-submit:${digest}`,
+    outboxId: `application-submit-outbox-${digest}` }
+}
+function exactSubmissionDispatchPayload(payload: unknown, scope: SubmissionTerminalDiagnosticScope,
+  workerTaskId: string): boolean {
+  if (typeof scope.constraintHash !== "string" || !/^[a-f0-9]{64}$/.test(scope.constraintHash)) return false
+  const intent = jsonRecord(payload)
+  const intentKeys = ["applicationTaskId", "userId", "jobId", "sessionId", "fillTurnId", "receiptId", "constraintHash",
+    "workerTaskId", "submitPayload"].sort()
+  if (!intent || Object.keys(intent).sort().join(",") !== intentKeys.join(",")) return false
+  const identity: ApplyTaskSubmitIdentity = { applicationTaskId: scope.applicationTaskId, userId: scope.userId, jobId: scope.jobId,
+    sessionId: scope.sessionId, fillTurnId: scope.fillTurnId, receiptId: scope.approvalId, constraintHash: scope.constraintHash }
+  const submitted = jsonRecord(intent.submitPayload)
+  if (!submitted || !matchesApplyTaskSubmitPayload(submitted, identity)) return false
+  const submittedKeys = ["applicationTaskId", "jobId", "userId", "applyUrl", "personaId", "resumePath", "operation", "sessionId",
+    "fillTurnId", "receiptId", "constraintHash"]
+  if (submitted.coverLetterPath !== undefined) submittedKeys.push("coverLetterPath")
+  if (submitted.dryRun !== undefined) submittedKeys.push("dryRun")
+  return Object.keys(submitted).sort().join(",") === submittedKeys.sort().join(",")
+    && intent.applicationTaskId === scope.applicationTaskId && intent.userId === scope.userId
+    && intent.jobId === scope.jobId && intent.sessionId === scope.sessionId && intent.fillTurnId === scope.fillTurnId
+    && intent.receiptId === scope.approvalId && intent.constraintHash === scope.constraintHash
+    && intent.workerTaskId === workerTaskId
+}
+function projectSubmissionTerminalDispatch(input: Pick<SubmissionTerminalDiagnosticInput,
+  "scope" | "expectedWorkerTaskId" | "expectedSubmitOutboxId" | "submitOutboxRows">): SubmissionTerminalDispatchProjection {
+  const hidden = (row: SubmissionTerminalDispatchProjection["row"]): SubmissionTerminalDispatchProjection => ({
+    row, publication: "unavailable", attemptCount: "unavailable", errorCategory: "unavailable",
+  })
+  if (input.expectedSubmitOutboxId === undefined) return hidden("not_attempted")
+  const ids = expectedSubmissionDispatchIds(input.scope)
+  if (input.expectedSubmitOutboxId !== ids.outboxId || input.expectedWorkerTaskId !== ids.workerTaskId) return hidden("mismatch")
+  if (input.submitOutboxRows === null) return hidden("unavailable")
+  if (input.submitOutboxRows.length === 0) return hidden("missing")
+  if (input.submitOutboxRows.length !== 1) return hidden("ambiguous")
+  const row = input.submitOutboxRows[0]!
+  if (row.id !== ids.outboxId || row.topic !== "application.submit.dispatch" || row.aggregateId !== input.scope.sessionId
+    || row.ownerUserId !== input.scope.userId || row.idempotencyKey !== ids.idempotencyKey
+    || !exactSubmissionDispatchPayload(row.payload, input.scope, input.expectedWorkerTaskId)) return hidden("mismatch")
+  const publication = row.publishedAt === null ? "unpublished"
+    : row.publishedAt instanceof Date && Number.isFinite(row.publishedAt.getTime()) ? "published" : "invalid"
+  return { row: "exact", publication, attemptCount: smallCount(row.attemptCount),
+    errorCategory: diagnosticSubmitOutboxErrorCategory(row.lastError) }
+}
 function projectSubmissionTerminalTimeout(input: SubmissionTerminalDiagnosticInput) {
   const taskStates = new Set(["discovered", "queued", "waiting_for_authorization", "filling", "submission_uncertain",
     "submitted", "failed", "cancelled"])
   const checkpoints = new Set(["form_filled", "browser_active", "submission_request_started", "submission_uncertain",
-    "submission_verified", "turn_stopped_before_submit"])
+    "submission_verified", "turn_stopped_before_submit", "execution_failed", "worker_failed"])
   const attemptStates = new Set(["reserved", "submitted", "failed"])
   const queueStates = new Set(["waiting", "active", "delayed", "completed", "failed", "paused", "waiting-children", "prioritized"])
   const attempt = input.attempts.length === 1 ? input.attempts[0] : undefined
@@ -1467,6 +1556,7 @@ function projectSubmissionTerminalTimeout(input: SubmissionTerminalDiagnosticInp
     events: Object.fromEntries(SUBMISSION_TERMINAL_DIAGNOSTIC_EVENTS.map(type => [type, input.eventsTruncated ? "ambiguous"
       : diagnosticCount(input.events.filter(event => exactSubmissionDiagnosticEvent(event, input.scope, type)).length)])),
     executionPair,
+    submitDispatch: projectSubmissionTerminalDispatch(input),
     queue: queue.kind === "exact_job" ? { lookup: "exact_job", state: diagnosticState(queue.state, queueStates, "missing"),
       attemptsMade: smallCount(queue.attemptsMade), attemptsStarted: smallCount(queue.attemptsStarted), exactJob: true }
       : { lookup: queue.kind, state: "unavailable", ...(queue.kind === "not_attempted" ? { reason: queue.reason } : {}), exactJob: false },
@@ -1475,7 +1565,7 @@ function projectSubmissionTerminalTimeout(input: SubmissionTerminalDiagnosticInp
 
 async function submissionTerminalTimeoutCheckpoint(expected: {
   taskId: string; userId: string; jobId: string; sessionId: string; fillTurnId: string; workerTaskId: string; approvalId: string
-  constraintHash: unknown
+  constraintHash: unknown; submitOutboxId?: string
 }) {
   let deadlineTimer: ReturnType<typeof setTimeout> | undefined
   try {
@@ -1483,7 +1573,7 @@ async function submissionTerminalTimeoutCheckpoint(expected: {
       (async () => {
         const rows = await testDb.$transaction(async tx => {
           await tx.$executeRaw`SET LOCAL statement_timeout = '1500ms'`
-          const [task, attempts, events] = await Promise.all([
+          const [task, attempts, events, submitOutboxRows] = await Promise.all([
             tx.applicationTask.findFirst({ where: { id: expected.taskId, userId: expected.userId, jobId: expected.jobId,
               sessionId: expected.sessionId, fillTurnId: expected.fillTurnId },
               select: { status: true, checkpoint: true, workerTaskId: true, error: true } }),
@@ -1491,8 +1581,15 @@ async function submissionTerminalTimeoutCheckpoint(expected: {
               select: { state: true, responseRef: true, errorCode: true }, take: 2 }),
             tx.applicationTaskEvent.findMany({ where: { taskId: expected.taskId, type: { in: [...SUBMISSION_TERMINAL_DIAGNOSTIC_EVENTS] } },
               select: { type: true, actor: true, data: true }, orderBy: { createdAt: "desc" }, take: 101 }),
+            expected.submitOutboxId === undefined ? Promise.resolve(null) : tx.$queryRaw<SubmissionTerminalOutboxRow[]>`
+              SELECT outbox."id", outbox."topic", outbox."aggregateId", outbox."idempotencyKey", outbox."payload",
+                outbox."publishedAt", outbox."attemptCount", outbox."lastError", session."userId" AS "ownerUserId"
+              FROM "agent_outbox" AS outbox
+              LEFT JOIN "agent_sessions" AS session ON session."id" = outbox."aggregateId"
+              WHERE outbox."id" = ${expected.submitOutboxId}
+              LIMIT 2`,
           ])
-          return { task, attempts, events }
+          return { task, attempts, events, submitOutboxRows }
         }, { maxWait: 500, timeout: 2_500 })
         const workerTaskMatches = rows.task?.workerTaskId === expected.workerTaskId
         const queueRead = await observeSubmissionTerminalQueue(applyQueue, workerTaskMatches, expected.workerTaskId)
@@ -1501,7 +1598,7 @@ async function submissionTerminalTimeoutCheckpoint(expected: {
           workerTaskId: expected.workerTaskId, approvalId: expected.approvalId, constraintHash: expected.constraintHash },
           task: rows.task, expectedWorkerTaskId: expected.workerTaskId, attempts: rows.attempts,
           events: rows.events.slice(0, 100), eventsTruncated: rows.events.length > 100,
-          queue: queueRead })
+          queue: queueRead, expectedSubmitOutboxId: expected.submitOutboxId, submitOutboxRows: rows.submitOutboxRows })
       })(),
       new Promise<null>(resolveDeadline => {
         deadlineTimer = setTimeout(() => resolveDeadline(null), 4_000)
@@ -1525,6 +1622,7 @@ async function waitForSubmissionTerminalProof(expected: {
   workerTaskId: string
   approvalId: string
   constraintHash: unknown
+  submitOutboxId?: string
 }, timeoutMs = 120_000) {
   const until = Date.now() + timeoutMs
   let latestCount = 0
@@ -1598,6 +1696,7 @@ describe("submission terminal timeout checkpoint", () => {
       task: { status: "filling", checkpoint: "submission_request_started", workerTaskId: "private-worker", error: "private failure" },
       expectedWorkerTaskId: "private-worker", attempts: [{ state: "reserved", responseRef: null, errorCode: "private error" }],
       events: [queuedEvent, startedEvent, settledEvent, terminalEvent], eventsTruncated: false,
+      submitOutboxRows: null,
       queue: { kind: "exact_job", state: "active", attemptsMade: 1, attemptsStarted: 1 },
     } satisfies SubmissionTerminalDiagnosticInput
     const projection = projectSubmissionTerminalTimeout(baseInput)
@@ -1605,13 +1704,24 @@ describe("submission terminal timeout checkpoint", () => {
       workerTaskMatches: true }, attempt: { rows: "one", state: "reserved", responseRefPresent: false, errorCode: "present" },
       events: { submission_queued: "one", submission_execution_started: "one", submission_execution_settled: "one",
         submission_terminal_observed: "one" }, executionPair: "exact",
+      submitDispatch: { row: "not_attempted", publication: "unavailable", attemptCount: "unavailable",
+        errorCategory: "unavailable" },
       queue: { lookup: "exact_job", state: "active", attemptsMade: "one", attemptsStarted: "one", exactJob: true } })
     expect(JSON.stringify(projection)).not.toContain("private")
+    for (const checkpoint of ["execution_failed", "worker_failed"] as const) {
+      expect(projectSubmissionTerminalTimeout({ ...baseInput,
+        task: { ...baseInput.task!, status: "failed", checkpoint, workerTaskId: "private-worker", error: "private failure" } })
+      .task.checkpoint).toBe(checkpoint)
+    }
+    expect(projectSubmissionTerminalTimeout({ ...baseInput,
+      task: { ...baseInput.task!, status: "failed", checkpoint: "private checkpoint", workerTaskId: "private-worker", error: "private failure" } })
+    .task.checkpoint).toBe("other")
     const mismatched = projectSubmissionTerminalTimeout({
       scope: { applicationTaskId: "private-task", userId: "private-user", jobId: "private-job", sessionId: "private-session",
         fillTurnId: "private-turn", workerTaskId: "private-worker", approvalId: "private-approval", constraintHash: "private-hash" },
       task: { status: "filling", checkpoint: "submission_request_started", workerTaskId: "private-worker", error: null },
       expectedWorkerTaskId: "different-worker", attempts: [], events: [], eventsTruncated: false,
+      submitOutboxRows: null,
       queue: { kind: "not_attempted", reason: "worker_task_mismatch" },
     })
     expect(mismatched.task.workerTaskMatches).toBe(false)
@@ -1635,6 +1745,37 @@ describe("submission terminal timeout checkpoint", () => {
       expect(observed.queue).toMatchObject({ lookup: kind, state: "unavailable", exactJob: false })
       expect(JSON.stringify(observed)).not.toContain("private")
     }
+  })
+
+  it("classifies only the exact submit outbox row with bounded publication state", async () => {
+    const { createSubmitIntent } = await import("@/lib/apply-queue-client")
+    const constraintHash = "a".repeat(64)
+    const baseScope = { applicationTaskId: "private-task", userId: "private-user", jobId: "private-job",
+      sessionId: "private-session", fillTurnId: "private-turn", approvalId: "private-approval", constraintHash }
+    const identity = { userId: baseScope.userId, sessionId: baseScope.sessionId, jobId: baseScope.jobId,
+      applicationTaskId: baseScope.applicationTaskId, fillTurnId: baseScope.fillTurnId, receiptId: baseScope.approvalId, constraintHash }
+    const submit = createSubmitIntent({ ...identity, operation: "submit", applyUrl: "https://example.test/private",
+      personaId: "private-persona", resumePath: "private-resume" })
+    const scope: SubmissionTerminalDiagnosticScope = { ...baseScope, workerTaskId: submit.payload.workerTaskId }
+    const row: SubmissionTerminalOutboxRow = { id: submit.id, topic: "application.submit.dispatch", aggregateId: scope.sessionId,
+      idempotencyKey: submit.idempotencyKey, payload: submit.payload, publishedAt: null, attemptCount: 0, lastError: null,
+      ownerUserId: scope.userId }
+    const input = { scope, expectedWorkerTaskId: submit.payload.workerTaskId, expectedSubmitOutboxId: submit.id,
+      submitOutboxRows: [row] }
+    expect(projectSubmissionTerminalDispatch(input)).toEqual({ row: "exact", publication: "unpublished", attemptCount: "zero",
+      errorCategory: "none" })
+    expect(projectSubmissionTerminalDispatch({ ...input, submitOutboxRows: [{ ...row, publishedAt: new Date(), attemptCount: 1 }] }))
+      .toEqual({ row: "exact", publication: "published", attemptCount: "one", errorCategory: "none" })
+    expect(projectSubmissionTerminalDispatch({ ...input, submitOutboxRows: [] }).row).toBe("missing")
+    expect(projectSubmissionTerminalDispatch({ ...input, submitOutboxRows: [row, row] }).row).toBe("ambiguous")
+    expect(projectSubmissionTerminalDispatch({ ...input,
+      submitOutboxRows: [{ ...row, payload: { ...jsonRecord(row.payload), sessionId: "foreign-session" } }] }).row).toBe("mismatch")
+    expect(projectSubmissionTerminalDispatch({ ...input, submitOutboxRows: [{ ...row, ownerUserId: "foreign-owner" }] }).row)
+      .toBe("mismatch")
+    const privateError = projectSubmissionTerminalDispatch({ ...input,
+      submitOutboxRows: [{ ...row, lastError: "private transport prose" }] })
+    expect(privateError.errorCategory).toBe("other")
+    expect(JSON.stringify(privateError)).not.toContain("private")
   })
 })
 
@@ -7470,7 +7611,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       const constraintHash = jsonString(submitOutbox.payload, "constraintHash")
       if (!constraintHash) throw new Error("reviewed_submit_constraint_hash_missing")
       const terminalProofs = await waitForSubmissionTerminalProof({ taskId: applicationTaskId, userId, jobId, sessionId,
-        fillTurnId, workerTaskId, approvalId: submit.id, constraintHash }, 120_000)
+        fillTurnId, workerTaskId, approvalId: submit.id, constraintHash, submitOutboxId: submitOutbox.id }, 120_000)
       const terminalData = jsonRecord(terminalProofs[0]?.data)
       expect(terminalData?.terminalState).toBe("completed")
       const submittedTask = await pollReviewed("reviewed_submit_task_not_verified", async () => {
@@ -8510,6 +8651,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           if (outcome === "forced_timeout" || outcome === "forced_timeout_unconfirmed") {
             const projection = projectParkedSettledShutdownStage(previousWorker?.lines)
             console.error(`PARKED_SETTLED_WORKER_JOIN_LAST_STAGE ${projection.state} ${projection.stage} ${projection.disposition}`)
+            console.error("PARKED_SETTLED_WORKER_SHUTDOWN_STAGES "
+              + JSON.stringify(projectParkedSettledShutdownTrace(previousWorker?.lines)))
           }
         }
         await stopFixture(previousWorker, { closeInput: true, requireGraceful: true, timeoutMs: 10_000,
