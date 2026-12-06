@@ -3748,17 +3748,42 @@ function activeRecoveryMarkerCount(lines: readonly string[], marker: string): "z
   return count === 0 ? "zero" : count === 1 ? "one" : "multiple"
 }
 
+function activeRecoveryScanErrors(lines: readonly string[]) {
+  const count = (prefix: string): "zero" | "one" | "multiple" => {
+    const matches = lines.filter(line => line.startsWith(prefix)).length
+    return matches === 0 ? "zero" : matches === 1 ? "one" : "multiple"
+  }
+  return { reclaimScan: count("[turn-recovery] scan failed:"), activeStage: count("[turn-recovery] active reviewed Fill staging scan failed"),
+    activeRedrive: count("[turn-recovery] active reviewed Fill redrive scan failed") }
+}
+
 function projectActiveRecoveryTimeout(input: {
   scope: Readonly<{ userId: string; sessionId: string; turnId: string; rootTaskId: string; stepId: string; priorLeaseVersion: number
     applicationTaskId: string; jobId: string; workerTaskId: string; approvalId: string; executionId: string }>
   expectedReclaimKey: string
+  scanTurnRows: readonly unknown[]; sessionRows: readonly unknown[]; terminalOnlyRows: readonly unknown[]; generationRows: readonly unknown[]
   turnRows: readonly unknown[]; rootRows: readonly unknown[]; reclaimRows: readonly unknown[]; linkRows: readonly unknown[]
   dispatchRows: readonly unknown[]; pendingRows: readonly unknown[]; signatureRows: readonly unknown[]
   stepRows: readonly unknown[]; terminalRows: readonly unknown[]; dlqRows: readonly unknown[]
   queueJob: unknown; queueJobState: unknown; queuePaused: unknown
-  recoveryWorkerLines: readonly string[]; recoveryWorkerExited: boolean
+  recoveryWorkerLines: readonly string[]; recoveryWorkerErrors: readonly string[]; recoveryWorkerExited: boolean
 }) {
   const { scope } = input
+  const scanTurn = input.scanTurnRows.length === 1 ? jsonRecord(input.scanTurnRows[0]) : null
+  const exactScanTurn = scanTurn?.id === scope.turnId && scanTurn.userId === scope.userId && scanTurn.sessionId === scope.sessionId
+  const exactScanRoot = exactScanTurn && scanTurn?.rootTaskId === scope.rootTaskId
+  const session = input.sessionRows.length === 1 ? jsonRecord(input.sessionRows[0]) : null
+  const exactSession = session?.id === scope.sessionId && session.userId === scope.userId
+  const sourceMode = scanTurn?.source === "user" ? "user" : scanTurn?.source === "automation" ? "automation" : "other"
+  const scanLeaseExpired = exactScanTurn && (scanTurn?.leaseExpiresAt === null
+    || scanTurn?.leaseExpiresAt instanceof Date && scanTurn.leaseExpiresAt <= new Date())
+  const scanGate = !exactScanTurn ? "turn_scope_unavailable"
+    : !exactSession ? "session_scope_unavailable"
+      : session?.status === "aborted" || session?.status === "archived" ? "session_not_runnable"
+        : scanTurn?.status !== "in_progress" ? "turn_not_in_progress"
+          : sourceMode === "automation" && scanTurn?.executionMode !== "canonical_task_graph" ? "source_mode_rejected"
+            : !scanLeaseExpired ? "lease_not_expired_or_unavailable"
+              : input.terminalOnlyRows.length > 0 ? "terminal_only_receipt_present" : "eligible"
   const turn = input.turnRows.length === 1 ? jsonRecord(input.turnRows[0]) : null
   const exactTurn = turn?.id === scope.turnId && turn.userId === scope.userId && turn.sessionId === scope.sessionId
     && turn.executionMode === "canonical_task_graph" && turn.rootTaskId === scope.rootTaskId
@@ -3819,6 +3844,11 @@ function projectActiveRecoveryTimeout(input: {
   const terminalCount = (value: number): "zero" | "one" | "multiple" => value === 0 ? "zero" : value === 1 ? "one" : "multiple"
   return {
     snapshotAvailable: true,
+    staleScan: { gate: scanGate, rootBinding: !exactScanTurn ? "unavailable" : exactScanRoot ? "exact" : "mismatch",
+      sourceMode, generationCandidate: input.generationRows.length === 0 ? "missing"
+      : input.generationRows.length === 1 ? "one" : "ambiguous",
+      terminalOnlyReceipt: input.terminalOnlyRows.length === 0 ? "missing"
+        : input.terminalOnlyRows.length === 1 ? "one" : "ambiguous" },
     turn: { state: activeRecoveryRowsState(input.turnRows, Boolean(exactTurn)),
       status: exactTurn ? multipartDiagnosticState(turn?.status, ACTIVE_RECOVERY_STATUSES) : "missing",
       errorCode: exactTurn ? diagnosticMachineErrorCode(turn?.error) ?? "none" : "none",
@@ -3849,6 +3879,7 @@ function projectActiveRecoveryTimeout(input: {
     worker: { exited: input.recoveryWorkerExited,
       ready: activeRecoveryMarkerCount(input.recoveryWorkerLines, "REVIEWED_ACTIVE_RECOVERY_READY"),
       error: activeRecoveryMarkerCount(input.recoveryWorkerLines, "REVIEWED_ACTIVE_RECOVERY_WORKER_ERROR"),
+      scannerErrors: activeRecoveryScanErrors(input.recoveryWorkerErrors),
       modelCalled: activeRecoveryMarkerCount(input.recoveryWorkerLines, "ACTIVE_REVIEWED_FILL_RECOVERY_MODEL_CALLED") },
   }
 }
@@ -3883,6 +3914,9 @@ describe("active reviewed Fill recovery timeout diagnostic", () => {
     attemptsMade: 2, attemptsStarted: 2, opts: { attempts: 5 },
     returnvalue: { status: "skipped", reasonCode: "active_reviewed_fill_unavailable", summary: "private backend prose" } }
   const base = { scope, expectedReclaimKey,
+    scanTurnRows: [{ id: scope.turnId, userId: scope.userId, sessionId: scope.sessionId, rootTaskId: scope.rootTaskId,
+      source: "user", executionMode: "canonical_task_graph", status: "in_progress", leaseExpiresAt: new Date("2026-01-01T00:00:00.000Z") }],
+    sessionRows: [{ id: scope.sessionId, userId: scope.userId, status: "running" }], terminalOnlyRows: [], generationRows: [{ id: "private-generation" }],
     turnRows: [{ id: scope.turnId, userId: scope.userId, sessionId: scope.sessionId, executionMode: "canonical_task_graph",
       rootTaskId: scope.rootTaskId, status: "queued", error: "private backend prose", leaseOwnerId: null, leaseExpiresAt: null, leaseVersion: 6 }],
     rootRows: [{ id: scope.rootTaskId, rootTaskId: scope.rootTaskId, parentTaskId: null, sessionId: scope.sessionId, turnId: scope.turnId,
@@ -3890,7 +3924,7 @@ describe("active reviewed Fill recovery timeout diagnostic", () => {
     reclaimRows, linkRows, dispatchRows, pendingRows: [], signatureRows: [],
     stepRows: [{ id: scope.stepId, sessionId: scope.sessionId, turnId: scope.turnId, taskId: scope.rootTaskId,
       status: "streaming", errorCode: null }], terminalRows: [], dlqRows: [], queueJob, queueJobState: "completed", queuePaused: false,
-    recoveryWorkerLines: ["REVIEWED_ACTIVE_RECOVERY_READY", "REVIEWED_ACTIVE_RECOVERY_WORKER_ERROR"], recoveryWorkerExited: false }
+    recoveryWorkerLines: ["REVIEWED_ACTIVE_RECOVERY_READY", "REVIEWED_ACTIVE_RECOVERY_WORKER_ERROR"], recoveryWorkerErrors: [], recoveryWorkerExited: false }
 
   it("reports a closed active-consumer outcome without identifiers or error prose", () => {
     const projection = projectActiveRecoveryTimeout(base)
@@ -3903,7 +3937,8 @@ describe("active reviewed Fill recovery timeout diagnostic", () => {
         result: { state: "exact", status: "skipped", reasonCode: "active_reviewed_fill_unavailable" },
         dlq: { state: "missing" } },
       terminal: { originalStep: "exact", stepStatus: "streaming", interrupted: "zero", failed: "zero", completed: "zero" },
-      worker: { exited: false, ready: "one", error: "one", modelCalled: "zero" },
+      worker: { exited: false, ready: "one", error: "one", scannerErrors: { reclaimScan: "zero", activeStage: "zero", activeRedrive: "zero" }, modelCalled: "zero" },
+      staleScan: { gate: "eligible", rootBinding: "exact", sourceMode: "user", generationCandidate: "one", terminalOnlyReceipt: "missing" },
     })
     const serialized = JSON.stringify(projection)
     for (const privateValue of ["private-user", "private-session", "private-turn", "private-root", "private-step",
@@ -3917,6 +3952,26 @@ describe("active reviewed Fill recovery timeout diagnostic", () => {
     expect(projection).toMatchObject({ receipts: { link: "invalid", dispatch: "invalid" }, queue: { state: "not_linked" } })
     expect(JSON.stringify(projection)).not.toContain("private-foreign-owner")
   })
+
+  it.each([
+    [{ sessionRows: [{ id: "private-session", userId: "private-user", status: "archived" }] }, "session_not_runnable"],
+    [{ scanTurnRows: [{ ...base.scanTurnRows[0]!, leaseExpiresAt: new Date("2999-01-01T00:00:00.000Z") }] }, "lease_not_expired_or_unavailable"],
+    [{ scanTurnRows: [{ ...base.scanTurnRows[0]!, source: "automation", executionMode: "legacy" }] }, "source_mode_rejected"],
+    [{ terminalOnlyRows: [{ idempotencyKey: `reviewed-fill-terminal-only:${scope.turnId}` }] }, "terminal_only_receipt_present"],
+  ] as const)("classifies only closed stale-scan gates for case %#", (overrides, gate) => {
+    const projection = projectActiveRecoveryTimeout({ ...base, ...overrides })
+    expect(projection.staleScan.gate).toBe(gate)
+    expect(JSON.stringify(projection)).not.toContain("private-")
+  })
+
+  it("separates the ordinary scan from a mismatched active Root and redacts scanner errors", () => {
+    const projection = projectActiveRecoveryTimeout({ ...base,
+      scanTurnRows: [{ ...base.scanTurnRows[0]!, rootTaskId: "private-other-root" }],
+      recoveryWorkerErrors: ["[turn-recovery] scan failed: private-error-prose"] })
+    expect(projection.staleScan).toMatchObject({ gate: "eligible", rootBinding: "mismatch" })
+    expect(projection.worker.scannerErrors).toMatchObject({ reclaimScan: "one" })
+    expect(JSON.stringify(projection)).not.toContain("private-error-prose")
+  })
 })
 
 async function captureActiveRecoveryTimeout(input: {
@@ -3929,11 +3984,18 @@ async function captureActiveRecoveryTimeout(input: {
       const { userId, sessionId, turnId, rootTaskId, stepId, priorLeaseVersion } = input.scope
       const outboxSelect = { id: true, topic: true, aggregateId: true, idempotencyKey: true, payload: true,
         publishedAt: true, attemptCount: true, lastError: true } as const
-      const [turnRows, rootRows, reclaimRows, linkRows, dispatchRows, pendingRows, signatureRows, stepRows, terminalRows, dlqRows, queuePaused] =
+      const [scanTurnRows, sessionRows, terminalOnlyRows, generationRows, turnRows, rootRows, reclaimRows, linkRows,
+        dispatchRows, pendingRows, signatureRows, stepRows, terminalRows, dlqRows, queuePaused] =
         await Promise.all([
-          testDb.agentTurn.findMany({ where: { id: turnId, userId, sessionId, executionMode: "canonical_task_graph" }, take: 2,
-            select: { id: true, userId: true, sessionId: true, executionMode: true, rootTaskId: true, status: true, error: true,
-              leaseOwnerId: true, leaseExpiresAt: true, leaseVersion: true } }),
+          testDb.agentTurn.findMany({ where: { id: turnId, userId, sessionId }, take: 2,
+            select: { id: true, userId: true, sessionId: true, executionMode: true, source: true, rootTaskId: true, status: true,
+              error: true, leaseOwnerId: true, leaseStartedAt: true, leaseExpiresAt: true, leaseVersion: true, revision: true } }),
+          testDb.agentSession.findMany({ where: { id: sessionId, userId }, take: 2, select: { id: true, userId: true, status: true } }),
+          testDb.agentOutbox.findMany({ where: { idempotencyKey: { in: [`reviewed-fill-terminal-only:${turnId}`,
+            `reviewed-fill-terminal-only-recovery:${turnId}`] } }, take: 3, select: { idempotencyKey: true } }),
+          testDb.applicationTaskEvent.findMany({ where: { taskId: input.scope.applicationTaskId,
+            type: "reviewed_fill_submit_generation_captured", task: { is: { userId, sessionId, fillTurnId: turnId } } },
+            take: 2, select: { id: true } }),
           testDb.subAgentTask.findMany({ where: { id: rootTaskId, rootTaskId, parentTaskId: null, sessionId, turnId,
             role: "orchestrator", taskType: "root", turn: { is: { id: turnId, userId, sessionId } } }, take: 2,
             select: { id: true, rootTaskId: true, parentTaskId: true, sessionId: true, turnId: true, role: true, taskType: true,
@@ -3993,8 +4055,10 @@ async function captureActiveRecoveryTimeout(input: {
       const queueJobState = jobId === null ? "not_linked" : !turnQueue ? "unavailable"
         : !queueJob ? "missing" : await queueJob.getState().catch(() => "unavailable")
       return projectActiveRecoveryTimeout({ scope: input.scope, expectedReclaimKey: input.expectedReclaimKey,
-        turnRows, rootRows, reclaimRows, linkRows, dispatchRows, pendingRows, signatureRows, stepRows, terminalRows, dlqRows,
-        queueJob, queueJobState, queuePaused, recoveryWorkerLines: input.worker.lines, recoveryWorkerExited: exited(input.worker) })
+        scanTurnRows, sessionRows, terminalOnlyRows, generationRows, turnRows, rootRows, reclaimRows, linkRows,
+        dispatchRows, pendingRows, signatureRows, stepRows, terminalRows, dlqRows,
+        queueJob, queueJobState, queuePaused, recoveryWorkerLines: input.worker.lines, recoveryWorkerErrors: input.worker.errors,
+        recoveryWorkerExited: exited(input.worker) })
     }, Date.now() + MULTIPART_WAKE_DIAGNOSTIC_MS)
   } catch {
     return { snapshotAvailable: false }
