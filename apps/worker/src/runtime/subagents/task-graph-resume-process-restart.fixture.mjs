@@ -1649,6 +1649,7 @@ async function startRuntime(workerOwnerId, resume, manager) {
 async function startDiscoveryRuntime(workerOwnerId, resume) {
   let waitOutcomeCheckpointUsed = false
   let modelStartBarrierUsed = false
+  let objectiveModelStreamCount = 0
   const stateLoader = resume && mode === "resume-discovery" && ids.checkpointAfterWaitConsume === true
     ? async (statePool, lease, now, loaderOptions) => {
       const state = await loadCanonicalTurnState(statePool, lease, now, loaderOptions)
@@ -1693,7 +1694,10 @@ async function startDiscoveryRuntime(workerOwnerId, resume) {
         id: resume ? "p3-process-restart-discovery-resume-model" : "p3-process-restart-discovery-plan-model", profile: modelProfile(),
         async *stream(request) {
           modelRounds++
-          if (ids.objectiveStart === true) say("P3_OBJECTIVE_ROOT_MODEL_STREAM " + JSON.stringify({ round: modelRounds }))
+          if (ids.objectiveStart === true) {
+            objectiveModelStreamCount++
+            say("P3_OBJECTIVE_ROOT_MODEL_STREAM " + JSON.stringify({ round: objectiveModelStreamCount, runtimeRound: modelRounds }))
+          }
           checkingArchivedScoutWait = false
           const graph = graphFromRequest(request), nodes = Array.isArray(graph?.nodes) ? graph.nodes.map(record) : []
           if (!resume && modelRounds === 1) {
