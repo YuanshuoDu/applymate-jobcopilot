@@ -633,6 +633,23 @@ jobs:
             echo 'admin_observability_ai_cost_reader_guard_failed' >&2
             exit 1
           fi
+          export CI DATABASE_URL AGENT_RUNTIME_PG_TEST_URL AGENT_RUNTIME_PG_TEST_DISPOSABLE AGENT_RUNTIME_PG_TEST_REQUIRED
+          if ! pnpm --filter @jobcopilot/web exec node -e '
+          const expected = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci"
+          const projection = {
+            event: "admin_observability_ai_cost_reader_child_env",
+            ci: process.env.CI === "true",
+            databaseUrlExact: process.env.DATABASE_URL === expected,
+            pgTestUrlExact: process.env.AGENT_RUNTIME_PG_TEST_URL === expected,
+            disposable: process.env.AGENT_RUNTIME_PG_TEST_DISPOSABLE === "true",
+            required: process.env.AGENT_RUNTIME_PG_TEST_REQUIRED === "true",
+          }
+          console.log(JSON.stringify(projection))
+          if (Object.entries(projection).some(([key, value]) => key !== "event" && value !== true)) process.exitCode = 1
+          '; then
+            echo 'admin_observability_ai_cost_reader_child_env_failed' >&2
+            exit 1
+          fi
           vitest_exit=0
           pnpm --filter @jobcopilot/web exec vitest run --no-file-parallelism \
             src/lib/admin/observability-ai-usage-reader.pg.integration.test.ts \
