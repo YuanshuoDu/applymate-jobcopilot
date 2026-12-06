@@ -11,6 +11,11 @@ vi.mock('@/lib/admin/audit', () => ({ writeAdminAudit: mocks.audit }))
 vi.mock('@/lib/admin/queue-slo', () => ({ getQueueSloSnapshot: mocks.queue }))
 
 describe('GET /api/admin/v1/observability', () => {
+  const incompleteCostStates = [
+    ['partial', { state: 'partial', unknownCount: 1 }],
+    ['unavailable', { state: 'unavailable' }],
+  ] as const
+
   beforeEach(() => {
     vi.resetModules()
     mocks.requireAdmin.mockReset()
@@ -48,25 +53,25 @@ describe('GET /api/admin/v1/observability', () => {
     expect(mocks.audit).toHaveBeenCalledWith(expect.objectContaining({ action: 'observability.viewed', actorUserId: 'admin-1' }))
   })
 
-  it('returns an explicit 503 for incomplete cost to legacy clients', async () => {
+  it.each(incompleteCostStates)('returns an explicit 503 for %s cost to legacy clients', async (state, costObservation) => {
     mocks.snapshot.mockResolvedValue({
       overall: { total: 3 },
       byAts: [],
-      ai: { available: true, calls: 2, errors: 0, errorRate: 0, estimatedCostUsd: null, avgLatencyMs: 4, costObservation: { state: 'partial', unknownCount: 1 } },
+      ai: { available: state === 'partial', calls: 2, errors: 0, errorRate: 0, estimatedCostUsd: null, avgLatencyMs: 4, costObservation },
     })
     const { GET } = await import('@/app/api/admin/v1/observability/route')
     const response = await GET(new Request('http://localhost/api/admin/v1/observability') as never)
     expect(response.status).toBe(503)
     expect(response.headers.get('cache-control')).toBe('no-store')
-    await expect(response.json()).resolves.toEqual({ error: 'AI cost observation is unavailable', code: 'ai_cost_observation_unavailable', state: 'partial' })
+    await expect(response.json()).resolves.toEqual({ error: 'AI cost observation is unavailable', code: 'ai_cost_observation_unavailable', state })
     expect(mocks.audit).toHaveBeenCalledWith(expect.objectContaining({ action: 'observability.viewed' }))
   })
 
-  it('returns nullable cost state only to the explicit observation-aware caller', async () => {
+  it.each(incompleteCostStates)('returns nullable %s cost state only to the explicit observation-aware caller', async (state, costObservation) => {
     mocks.snapshot.mockResolvedValue({
       overall: { total: 3 },
       byAts: [],
-      ai: { available: true, calls: 2, errors: 1, errorRate: 50, estimatedCostUsd: null, avgLatencyMs: 4, costObservation: { state: 'partial', unknownCount: 1 } },
+      ai: { available: state === 'partial', calls: 2, errors: 1, errorRate: 50, estimatedCostUsd: null, avgLatencyMs: 4, costObservation },
     })
     const { GET } = await import('@/app/api/admin/v1/observability/route')
     const response = await GET(new Request('http://localhost/api/admin/v1/observability?includeAiCostObservation=1') as never)
@@ -74,7 +79,7 @@ describe('GET /api/admin/v1/observability', () => {
     expect(response.headers.get('cache-control')).toBe('no-store')
     await expect(response.json()).resolves.toMatchObject({
       accountingVersion: 'ai-cost-observation.v1',
-      ai: { estimatedCostUsd: null, costObservation: { state: 'partial', unknownCount: 1 } },
+      ai: { estimatedCostUsd: null, costObservation },
     })
   })
 

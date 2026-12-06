@@ -65,11 +65,14 @@ describe('AdminOverview', () => {
     expect(mocks.useApi).toHaveBeenCalledWith('/api/admin/v1/queues', { enabled: true })
   })
 
-  it('renders partial AI cost as unknown instead of zero', () => {
+  it.each([
+    ['partial', 'Cost total is incomplete'],
+    ['unavailable', 'Cost total unavailable'],
+  ] as const)('renders %s AI cost as unknown instead of zero', (state, expectedDetail) => {
     mocks.useApi.mockImplementationOnce(() => ({
       data: {
         overall: { total: 1, successRate: 100, avgDurationMs: 10, captchaRate: 0, last24h: { count: 1, successRate: 100 } },
-        ai: { available: true, calls: 2, errors: 0, errorRate: 0, estimatedCostUsd: null, avgLatencyMs: 10, costObservation: { state: 'partial', unknownCount: 1 } },
+        ai: { available: true, calls: 2, errors: 0, errorRate: 0, estimatedCostUsd: null, avgLatencyMs: 10, costObservation: state === 'partial' ? { state, unknownCount: 1 } : { state } },
         platform: { registeredUsers: 1, registrationsLast7d: 1, plans: { free: 1 }, sources: { employers: 1, jobs: 1 }, overdueSupportCases: 0 },
       },
       loading: false,
@@ -77,7 +80,7 @@ describe('AdminOverview', () => {
     }))
     const html = renderToStaticMarkup(React.createElement(AdminOverview, { permissions: ['observability.read'] }))
 
-    expect(html).toContain('Cost total is incomplete')
+    expect(html).toContain(expectedDetail)
     expect(html).toContain('>—</strong>')
     expect(html).not.toContain('$0.0000')
   })

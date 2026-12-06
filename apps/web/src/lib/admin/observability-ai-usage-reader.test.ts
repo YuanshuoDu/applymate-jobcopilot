@@ -149,6 +149,8 @@ describe('admin observability AI usage reader', () => {
       costObservation: { state: 'partial', unknownCount: 1 },
     })
     const query = sqlText(mocks.queryRaw.mock.calls[0])
+    expect(query).toContain('estimated_cost_usd >= 0')
+    expect(query).toContain('estimated_cost_usd < 0')
     expect(query).toContain("estimated_cost_usd::text IN ('NaN', 'Infinity', '-Infinity')")
   })
 

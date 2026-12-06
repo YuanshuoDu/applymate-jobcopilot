@@ -608,6 +608,65 @@ jobs:
         env:
           DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
         run: pnpm --filter @jobcopilot/web exec prisma generate --schema prisma/schema.prisma
+      - name: Build admin observability reader workspace dependencies
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
+        run: pnpm turbo build --filter=@jobcopilot/agent-model
+      - name: Verify admin observability AI-cost reader on disposable PostgreSQL
+        env:
+          CI: "true"
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          AGENT_RUNTIME_PG_TEST_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          AGENT_RUNTIME_PG_TEST_DISPOSABLE: "true"
+          AGENT_RUNTIME_PG_TEST_REQUIRED: "true"
+          RESULT_PATH: ${{ runner.temp }}/admin-observability-ai-cost-reader-vitest.json
+        shell: bash
+        run: |
+          set -euo pipefail
+          readonly EXPECTED_PG_URL=postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          trap 'rm -f -- "$RESULT_PATH" > /dev/null 2>&1' EXIT
+          if ! rm -f -- "$RESULT_PATH" > /dev/null 2>&1; then
+            echo 'admin_observability_ai_cost_reader_report_failed' >&2
+            exit 1
+          fi
+          if [[ "$CI" != true || "$DATABASE_URL" != "$EXPECTED_PG_URL" || "$AGENT_RUNTIME_PG_TEST_URL" != "$EXPECTED_PG_URL" || "$AGENT_RUNTIME_PG_TEST_DISPOSABLE" != true || "$AGENT_RUNTIME_PG_TEST_REQUIRED" != true ]]; then
+            echo 'admin_observability_ai_cost_reader_guard_failed' >&2
+            exit 1
+          fi
+          if ! pnpm --filter @jobcopilot/web exec vitest run --no-file-parallelism \
+            src/lib/admin/observability-ai-usage-reader.pg.integration.test.ts \
+            --reporter=default --reporter=json --outputFile.json="$RESULT_PATH" > /dev/null 2>&1; then
+            echo 'admin_observability_ai_cost_reader_tests_failed' >&2
+            exit 1
+          fi
+          node - "$RESULT_PATH" <<'NODE'
+          try {
+            const { readFileSync } = require("node:fs")
+            const path = require("node:path")
+            const report = JSON.parse(readFileSync(process.argv[2], "utf8"))
+            const suites = report.testResults
+            const expectedPath = path.resolve(process.env.GITHUB_WORKSPACE, "apps/web/src/lib/admin/observability-ai-usage-reader.pg.integration.test.ts")
+            const expectedCases = [
+              "preserves a real legacy zero as a complete known total",
+              "treats a real JSONB null as unknown despite a nonzero compatibility cost",
+              "does not let positive and negative legacy costs cancel into a known zero",
+              "counts PostgreSQL NaN and infinities as unknown legacy costs",
+              "reconciles tied real rows across the 500-row keyset boundary",
+              "returns unavailable without a subtotal above the real non-legacy row cap",
+            ].sort()
+            const suite = Array.isArray(suites) && suites.length === 1 ? suites[0] : null
+            const cases = suite?.assertionResults
+            if (report.success !== true || report.numTotalTests !== expectedCases.length || report.numPassedTests !== expectedCases.length
+              || report.numFailedTests !== 0 || report.numPendingTests !== 0 || report.numTodoTests !== 0
+              || suite?.name !== expectedPath || suite.status !== "passed" || !Array.isArray(cases)
+              || cases.length !== expectedCases.length || cases.some(test => test.status !== "passed")
+              || JSON.stringify(cases.map(test => test.title).sort()) !== JSON.stringify(expectedCases)) throw new Error()
+            console.log("admin_observability_ai_cost_reader_passed_6")
+          } catch {
+            console.error("admin_observability_ai_cost_reader_report_failed")
+            process.exitCode = 1
+          }
+          NODE
       - name: Verify partial usage storage and candidate ACL on disposable PostgreSQL
         env:
           CI: "true"
