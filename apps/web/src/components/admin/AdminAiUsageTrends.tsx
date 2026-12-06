@@ -17,7 +17,6 @@ type Translator = (key: string) => string
 function formatCost(cost: CostObservation, t: Translator): string {
   const known = '$' + cost.knownTotal.toFixed(4)
   if (cost.unknownCount === 0) return known
-  if (cost.knownTotal === 0) return cost.unknownCount + ' ' + t('aiUsage.costUnknownRows')
   return t('aiUsage.costKnownSubtotal') + ': ' + known + ' · ' +
     cost.unknownCount + ' ' + t('aiUsage.costUnknownRows')
 }

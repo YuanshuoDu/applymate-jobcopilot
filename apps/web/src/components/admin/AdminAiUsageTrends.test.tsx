@@ -53,7 +53,7 @@ describe('AdminAiUsageTrends', () => {
     expect(html).not.toContain('>$0.0000<')
   })
 
-  it('does not present all-unknown rows as an exact zero', () => {
+  it('labels zero known subtotal and unknown rows without presenting it as the total', () => {
     const allUnknown = {
       ...usage,
       summary: { ...usage.summary, costObservation: { knownTotal: 0, unknownCount: 2 } },
@@ -77,9 +77,8 @@ describe('AdminAiUsageTrends', () => {
 
     const html = renderToStaticMarkup(React.createElement(AdminAiUsageTrendsContent, { usage: allUnknown, t }))
 
-    expect(html.match(/2 rows with unknown cost/g)).toHaveLength(3)
-    expect(html).not.toContain('$0.0000')
-    expect(html).not.toContain('Known subtotal')
+    expect(html.match(/Known subtotal: \$0\.0000 · 2 rows with unknown cost/g)).toHaveLength(3)
+    expect(html).not.toContain('>$0.0000<')
   })
   it('keeps exact legacy zero localized without an unknown label', () => {
     const exactUsage = {
