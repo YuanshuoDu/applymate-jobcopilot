@@ -556,6 +556,8 @@ jobs:
       - uses: actions/setup-node@v4
         with: { node-version: 20, cache: pnpm }
       - run: pnpm install --frozen-lockfile
+      - name: Build Web workspace dependencies for the admin usage route witness
+        run: pnpm turbo build --filter=@jobcopilot/web^...
       - name: Prepare the candidate role before the token-ledger migration
         env:
           DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
@@ -608,6 +610,60 @@ jobs:
         env:
           DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
         run: pnpm --filter @jobcopilot/web exec prisma generate --schema prisma/schema.prisma
+      - name: Verify admin usage trend route compatibility on disposable PostgreSQL
+        env:
+          CI: "true"
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          AGENT_RUNTIME_PG_TEST_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          AGENT_RUNTIME_PG_TEST_DISPOSABLE: "true"
+          AGENT_RUNTIME_PG_TEST_REQUIRED: "true"
+          RESULT_PATH: ${{ runner.temp }}/admin-usage-route-vitest.json
+        shell: bash
+        run: |
+          set -euo pipefail
+          readonly EXPECTED_PG_URL=postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          trap 'rm -f -- "$RESULT_PATH" > /dev/null 2>&1' EXIT
+          if ! rm -f -- "$RESULT_PATH" > /dev/null 2>&1; then
+            echo 'admin_usage_route_report_failed' >&2
+            exit 1
+          fi
+          if [[ "$CI" != true || "$DATABASE_URL" != "$EXPECTED_PG_URL" || "$AGENT_RUNTIME_PG_TEST_URL" != "$EXPECTED_PG_URL" || "$AGENT_RUNTIME_PG_TEST_DISPOSABLE" != true || "$AGENT_RUNTIME_PG_TEST_REQUIRED" != true ]]; then
+            echo 'admin_usage_route_guard_failed' >&2
+            exit 1
+          fi
+          if ! pnpm --filter @jobcopilot/web exec vitest run --no-file-parallelism \
+            src/app/api/admin/v1/ai/usage/route.pg.integration.test.ts \
+            --reporter=json --outputFile.json="$RESULT_PATH" > /dev/null 2>&1; then
+            echo 'admin_usage_route_tests_failed' >&2
+            exit 1
+          fi
+          node - "$RESULT_PATH" <<'NODE'
+          try {
+            const { readFileSync } = require("node:fs")
+            const path = require("node:path")
+            const report = JSON.parse(readFileSync(process.argv[2], "utf8"))
+            const suites = report.testResults
+            const expectedFile = path.resolve(process.env.GITHUB_WORKSPACE, "apps/web/src/app/api/admin/v1/ai/usage/route.pg.integration.test.ts")
+            const expectedTitles = [
+              "preserves dual-SQL-NULL legacy known zero and the exact v1 response shape",
+              "returns legacy 503 and opted-in unknown accounting for partial sentinel and JSON-null rows",
+              "keyset-pages more than 500 observations sharing one timestamp exactly once",
+              "retains the read-only RepeatableRead snapshot across a concurrent observation update",
+            ]
+            const assertions = Array.isArray(suites) && suites.length === 1 ? suites[0].assertionResults : null
+            const actualTitles = Array.isArray(assertions) ? assertions.map(test => test.title).sort() : []
+            if (report.success !== true || report.numTotalTests !== 4 || report.numPassedTests !== 4
+              || report.numFailedTests !== 0 || report.numPendingTests !== 0 || !Array.isArray(suites) || suites.length !== 1
+              || suites[0].name !== expectedFile || suites[0].status !== "passed" || !Array.isArray(assertions)
+              || assertions.length !== 4 || assertions.some(test => test.status !== "passed")
+              || new Set(actualTitles).size !== 4
+              || JSON.stringify(actualTitles) !== JSON.stringify(expectedTitles.slice().sort())) throw new Error()
+            console.log("admin_usage_route_passed_4")
+          } catch {
+            console.error("admin_usage_route_report_failed")
+            process.exitCode = 1
+          }
+          NODE
       - name: Verify partial usage storage and candidate ACL on disposable PostgreSQL
         env:
           CI: "true"
