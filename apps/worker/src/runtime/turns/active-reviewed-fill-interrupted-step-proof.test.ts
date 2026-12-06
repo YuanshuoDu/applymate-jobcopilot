@@ -26,14 +26,28 @@ const settled = { schemaVersion: "agent-harness.v2.approved-fill-settled-termina
 describe("active reviewed Fill interrupted Step proof", () => {
   it("fails closed before reading the database when the settled approval identity drifts", async () => {
     const client = { query: vi.fn() } as unknown as PoolClient
-    await expect(readActiveReviewedFillInterruptedStepProof(client, { lease, reclaim, settled: { ...settled, approvalId: "foreign" } })).resolves.toBeNull()
+    const stages: string[] = []
+    await expect(readActiveReviewedFillInterruptedStepProof(client, { lease, reclaim, settled: { ...settled, approvalId: "foreign" } },
+      stage => stages.push(stage))).resolves.toBeNull()
+    expect(stages).toEqual(["identity"])
     expect(client.query).not.toHaveBeenCalled()
   })
 
   it("fails closed when the exact leased Turn/Root is no longer live", async () => {
     const query = vi.fn().mockResolvedValue({ rows: [], rowCount: 0 })
     const client = { query } as unknown as PoolClient
-    await expect(readActiveReviewedFillInterruptedStepProof(client, { lease, reclaim, settled })).resolves.toBeNull()
+    const stages: string[] = []
+    await expect(readActiveReviewedFillInterruptedStepProof(client, { lease, reclaim, settled }, stage => stages.push(stage))).resolves.toBeNull()
+    expect(stages).toEqual(["owner_scope"])
     expect(query).toHaveBeenCalledOnce()
+  })
+
+  it("keeps proof diagnostics fixed and non-authoritative", async () => {
+    const client = { query: vi.fn() } as unknown as PoolClient
+    const observe = vi.fn(() => { throw new Error("must not escape") })
+    await expect(readActiveReviewedFillInterruptedStepProof(client, { lease, reclaim, settled: { ...settled, approvalId: "foreign" } }, observe))
+      .resolves.toBeNull()
+    expect(observe).toHaveBeenCalledExactlyOnceWith("identity")
+    expect(client.query).not.toHaveBeenCalled()
   })
 })

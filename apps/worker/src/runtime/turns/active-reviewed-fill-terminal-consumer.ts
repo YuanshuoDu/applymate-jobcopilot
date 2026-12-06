@@ -8,12 +8,19 @@ import { bindActiveReviewedFillTerminalAdmission } from "./active-reviewed-fill-
 import { inspectActiveReviewedFillTerminalTransactionProof, withActiveReviewedFillTerminalClaim,
   type ActiveReviewedFillTerminalStage } from "./active-reviewed-fill-terminal-claim.js"
 import { commitActiveReviewedFillInterruptedTerminalInTransaction } from "./active-reviewed-fill-interrupted-terminal.js"
-import { readActiveReviewedFillInterruptedStepProof } from "./active-reviewed-fill-interrupted-step-proof.js"
+import { readActiveReviewedFillInterruptedStepProof, type ActiveReviewedFillInterruptedStepProofStage } from "./active-reviewed-fill-interrupted-step-proof.js"
 import { LeaseUnavailable } from "./lease-transaction.js"
 import type { TurnJobPayload } from "./lease.js"
 import { createSettledApprovedFillTerminalAdmission, settledApprovedFillTerminalAdmissionData,
   SETTLED_FILL_NOMINATED_PROOF_KEYS, type SettledApprovedFillTerminalNomination } from "./settled-approved-fill-terminal-admission.js"
 import { commitSettledApprovedFillTerminalInTransaction } from "./turn-engine-terminal-commit.js"
+
+const ACCOUNTING_PROOF_STAGES: Record<ActiveReviewedFillInterruptedStepProofStage, ActiveReviewedFillTerminalStage> = {
+  identity: "settled_accounting_after_interrupted_proof_identity", owner_scope: "settled_accounting_after_interrupted_proof_owner_scope",
+  step_rows: "settled_accounting_after_interrupted_proof_step_rows", step_origin: "settled_accounting_after_interrupted_proof_step_origin",
+  late_input: "settled_accounting_after_interrupted_proof_late_input", step_effects: "settled_accounting_after_interrupted_proof_step_effects",
+  model_timeline: "settled_accounting_after_interrupted_proof_model_timeline", event_outbox: "settled_accounting_after_interrupted_proof_event_outbox",
+}
 
 /** Completes an already-settled reviewed Fill using only the original transaction and claim. */
 export async function consumeActiveReviewedFillTerminal(input: Readonly<{
@@ -26,7 +33,9 @@ export async function consumeActiveReviewedFillTerminal(input: Readonly<{
     if (!active) throw new LeaseUnavailable()
     const { lease, proof, reclaim, link, approvals } = active
     observe("interrupted_step_proof")
-    if (typeof client.query === "function" && await readActiveReviewedFillInterruptedStepProof(client, { lease, reclaim, settled: proof })) {
+    let interruptedProofStage: ActiveReviewedFillInterruptedStepProofStage | undefined
+    if (typeof client.query === "function" && await readActiveReviewedFillInterruptedStepProof(client,
+      { lease, reclaim, settled: proof }, stage => { interruptedProofStage = stage })) {
       observe("interrupted_terminal_write")
       return commitActiveReviewedFillInterruptedTerminalInTransaction({ client, chronologyLock, capability })
     }
@@ -35,7 +44,10 @@ export async function consumeActiveReviewedFillTerminal(input: Readonly<{
     const accounting = await readSettledApprovedFillAccounting(client, {
       userId: lease.userId, sessionId: lease.sessionId, fillTurnId: lease.turnId, rootTaskId,
     })
-    if (!accounting) throw new LeaseUnavailable()
+    if (!accounting) {
+      if (interruptedProofStage) observe(ACCOUNTING_PROOF_STAGES[interruptedProofStage])
+      throw new LeaseUnavailable()
+    }
     const nomination = { schemaVersion: "agent-harness.v2.approved-fill-terminal-nomination.v1",
       ...Object.fromEntries(SETTLED_FILL_NOMINATED_PROOF_KEYS.map(key => [key, proof[key]])),
     } as SettledApprovedFillTerminalNomination

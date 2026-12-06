@@ -18,11 +18,13 @@ import { withTurnTerminalTransaction } from "./turn-engine-terminal-transaction.
 import type { AtomicTurnCompletionResult } from "./turn-engine-types.js"
 import { verifyActiveReviewedFillTerminalResult, type ActiveReviewedFillInterruptedTerminalResult } from "./active-reviewed-fill-interrupted-terminal.js"
 import type { ActiveReviewedFillAccountingSigner } from "./active-reviewed-fill-accounting-signature.js"
+import type { ActiveReviewedFillInterruptedStepProofStage } from "./active-reviewed-fill-interrupted-step-proof.js"
 type Row = Record<string, unknown>
 type SettledInput = Parameters<typeof readApprovedFillSettledTerminalProof>[1]
 export type ActiveReviewedFillTerminalStage = "input" | "owner_lookup" | "transaction" | "chronology" | "session" | "admission" | "turn" |
   "reclaim_receipt" | "dispatch_link" | "queue_coordinates" | "turn_claim" | "root_rebind" | "settled_proof" | "terminal_callback" |
   "terminal_verification" | "dispatch_ack" | "interrupted_step_proof" | "interrupted_terminal_write" | "settled_accounting" |
+  `settled_accounting_after_interrupted_proof_${ActiveReviewedFillInterruptedStepProofStage}` |
   "settled_terminal_admission" | "settled_terminal_write" | "worker_capability"
 const proofBrand: unique symbol = Symbol("ActiveReviewedFillTerminalTransactionProof")
 export type ActiveReviewedFillTerminalTransactionProof = Readonly<{ [proofBrand]: true }>
@@ -231,7 +233,6 @@ function matchesSettledProof(proof: ApprovedFillSettledTerminalProof, reclaim: A
     && proof.submissionAttemptId === r.reservationId && proof.artifactHash === r.artifactHash
     && proof.executionId === r.executionId && proof.startedEventId === r.startEventId
 }
-
 
 function dispatchGeneration(turnId: string, jobId: string | undefined): number | undefined {
   if (typeof jobId !== "string" || jobId.length > 2048) return undefined

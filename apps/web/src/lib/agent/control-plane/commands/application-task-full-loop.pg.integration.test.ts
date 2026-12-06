@@ -3689,6 +3689,10 @@ const MULTIPART_QUEUE_RESULT_REASONS = {
 const ACTIVE_REVIEWED_FILL_TERMINAL_STAGES = ["input", "owner_lookup", "transaction", "chronology", "session", "admission", "turn",
   "reclaim_receipt", "dispatch_link", "queue_coordinates", "turn_claim", "root_rebind", "settled_proof", "terminal_callback",
   "terminal_verification", "dispatch_ack", "interrupted_step_proof", "interrupted_terminal_write", "settled_accounting",
+  "settled_accounting_after_interrupted_proof_identity", "settled_accounting_after_interrupted_proof_owner_scope",
+  "settled_accounting_after_interrupted_proof_step_rows", "settled_accounting_after_interrupted_proof_step_origin",
+  "settled_accounting_after_interrupted_proof_late_input", "settled_accounting_after_interrupted_proof_step_effects",
+  "settled_accounting_after_interrupted_proof_model_timeline", "settled_accounting_after_interrupted_proof_event_outbox",
   "settled_terminal_admission", "settled_terminal_write", "worker_capability"] as const
 
 function multipartAttemptMatches(payload: Record<string, unknown> | null, attempt: MultipartWakeAttempt) {
@@ -4110,6 +4114,10 @@ describe("active reviewed Fill recovery timeout diagnostic", () => {
     expect(multipartTurnReturnvalueProjection({ status: "skipped", reasonCode: "active_reviewed_fill_unavailable",
       terminalStage: "interrupted_step_proof", privateText: "private backend prose" })).toEqual({ state: "exact", status: "skipped",
       reasonCode: "active_reviewed_fill_unavailable", terminalStage: "interrupted_step_proof" })
+    expect(multipartTurnReturnvalueProjection({ status: "skipped", reasonCode: "active_reviewed_fill_unavailable",
+      terminalStage: "settled_accounting_after_interrupted_proof_step_origin", privateText: "private backend prose" }))
+      .toEqual({ state: "exact", status: "skipped", reasonCode: "active_reviewed_fill_unavailable",
+        terminalStage: "settled_accounting_after_interrupted_proof_step_origin" })
     for (const stage of ["database detail", "", 42, "settled_proof "]) {
       expect(multipartTurnReturnvalueProjection({ status: "skipped", reasonCode: "active_reviewed_fill_unavailable", terminalStage: stage }))
         .toEqual({ state: "invalid" })
