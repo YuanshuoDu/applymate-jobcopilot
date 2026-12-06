@@ -80,24 +80,30 @@ function processStreamStates() {
 }
 
 const timeoutOrigins = ["settled_publisher", "submit_publisher", "wake_consumer", "bullmq", "ioredis", "postgres",
-  "reviewed_transport", "parked_fixture", "node_runtime", "other"]
+  "reviewed_transport", "parked_fixture", "worker_runtime", "node_runtime", "other"]
+const timeoutSampleStages = ["early", "near_deadline", "last_chance"]
 const timeoutOrigin = stack => {
-  const callerStack = stack.split("\n").filter(line => !line.includes("application-task-full-loop.parked-settled-apply-observation.fixture.mjs")).join("\n")
-  return callerStack.includes("settled-approved-fill-resume-publisher") ? "settled_publisher"
-    : callerStack.includes("application-submit-outbox") ? "submit_publisher"
-      : callerStack.includes("runtime/wakeup/consumer") || callerStack.includes("runtime\\wakeup\\consumer") ? "wake_consumer"
-        : callerStack.toLowerCase().includes("bullmq") ? "bullmq"
-          : callerStack.toLowerCase().includes("ioredis") ? "ioredis"
-            : callerStack.includes("pg-pool") || callerStack.includes("/pg/") || callerStack.includes("\\pg\\") ? "postgres"
-              : callerStack.includes("application-task-full-loop.reviewed-submit-transport") ? "reviewed_transport"
-                : callerStack.includes("application-task-full-loop.parked-settled") ? "parked_fixture"
-                  : callerStack.includes("node:") ? "node_runtime" : "other"
+  const frames = stack.split("\n").filter(line => /^\s*at /.test(line)
+    && !line.includes("application-task-full-loop.parked-settled-apply-observation.fixture.mjs"))
+  const caller = frames.find(line => !line.includes("node:") && !line.includes("internal/"))
+  if (!caller) return "node_runtime"
+  const callerFrame = caller.toLowerCase()
+  return callerFrame.includes("settled-approved-fill-resume-publisher") ? "settled_publisher"
+    : callerFrame.includes("application-submit-outbox") ? "submit_publisher"
+      : callerFrame.includes("runtime/wakeup/consumer") || callerFrame.includes("runtime\\wakeup\\consumer") ? "wake_consumer"
+        : callerFrame.includes("bullmq") ? "bullmq"
+          : callerFrame.includes("ioredis") ? "ioredis"
+            : callerFrame.includes("pg-pool") || callerFrame.includes("/pg/") || callerFrame.includes("\\pg\\") ? "postgres"
+              : callerFrame.includes("application-task-full-loop.reviewed-submit-transport") ? "reviewed_transport"
+                : callerFrame.includes("application-task-full-loop.parked-settled") ? "parked_fixture"
+                  : /[\\/]apps[\\/]worker[\\/]/i.test(caller) ? "worker_runtime" : "other"
 }
 let activeTimeoutObserver
 
 /** Observes live referenced Timeout origins with fixed labels; the hook adds no handles. */
 export function startParkedSettledTimeoutOriginObserver(getResources = () => process.getActiveResourcesInfo()) {
   const active = new Map()
+  const samples = new Map()
   let trackingIntact = true
   const hook = createHook({
     init(asyncId, type, _triggerAsyncId, resource) {
@@ -111,28 +117,35 @@ export function startParkedSettledTimeoutOriginObserver(getResources = () => pro
   })
   hook.enable()
   const observer = {
-    snapshot() {
+    snapshot(stage) {
       const origins = Object.fromEntries(timeoutOrigins.map(origin => [origin, 0]))
+      const liveIds = new Set()
       let referenced = 0
       let observed = 0
       let snapshotExact = trackingIntact
       try {
-        for (const entry of active.values()) {
+        for (const [asyncId, entry] of active) {
           const hasRef = entry.resource.hasRef()
           if (typeof hasRef !== "boolean") { trackingIntact = false; snapshotExact = false; continue }
           if (!hasRef) continue
+          liveIds.add(asyncId)
           referenced++
           origins[entry.origin] = Math.min(2, origins[entry.origin] + 1)
         }
         observed = getResources().filter(name => name === "Timeout").length
         if (Math.min(2, observed) !== Math.min(2, referenced)) snapshotExact = false
       } catch { snapshotExact = false }
+      if (timeoutSampleStages.includes(stage)) samples.set(stage, samples.has(stage) ? null : snapshotExact ? liveIds : null)
+      const sets = [...samples.values()]
+      const continuity = sets.length < timeoutSampleStages.length ? "incomplete" : sets.some(set => !set) ? "ambiguous"
+        : [...sets[0]].some(asyncId => sets.every(set => set.has(asyncId))) ? "same_timer" : "no_same_timer"
       return { state: snapshotExact ? "exact" : "ambiguous", referenced: Math.min(2, referenced), observed: Math.min(2, observed),
-        origins: snapshotExact ? origins : Object.fromEntries(timeoutOrigins.map(origin => [origin, 0])) }
+        origins: snapshotExact ? origins : Object.fromEntries(timeoutOrigins.map(origin => [origin, 0])), continuity }
     },
     close() {
       hook.disable()
       active.clear()
+      samples.clear()
       if (activeTimeoutObserver === observer) activeTimeoutObserver = undefined
     },
   }
@@ -143,7 +156,7 @@ export function startParkedSettledTimeoutOriginObserver(getResources = () => pro
 
 function reportParkedSettledTimeoutOrigins(report, stage) {
   if (!activeTimeoutObserver) return
-  try { report(`PARKED_SETTLED_TIMEOUT_ORIGINS ${stage} ${JSON.stringify(activeTimeoutObserver.snapshot())}`) } catch {}
+  try { report(`PARKED_SETTLED_TIMEOUT_ORIGINS ${stage} ${JSON.stringify(activeTimeoutObserver.snapshot(stage))}`) } catch {}
 }
 
 export function observeParkedSettledShutdownResources(report, stage, getResources = () => process.getActiveResourcesInfo(), getStreams = processStreamStates) {

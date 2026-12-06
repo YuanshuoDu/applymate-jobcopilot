@@ -13,7 +13,8 @@ type Observation = {
     observation?: { getResources?: () => unknown; getStreams?: () => unknown }): Promise<unknown>
   scheduleParkedSettledResourceSamples(report: (message: string) => void, input: unknown, getResources?: () => unknown,
     timeoutObserver?: { snapshot(): unknown; close(): void }): void
-  startParkedSettledTimeoutOriginObserver(): { snapshot(): { state: string; referenced: number; origins: Record<string, number> }; close(): void }
+  startParkedSettledTimeoutOriginObserver(): { snapshot(stage?: string): { state: string; referenced: number; observed: number;
+    origins: Record<string, number>; continuity: string }; close(): void }
 }
 
 const loadObservation = () => vi.importActual<Observation>("./application-task-full-loop.parked-settled-apply-observation.fixture.mjs")
@@ -129,9 +130,9 @@ describe("parked settled Apply phase observation", () => {
     expect(result.error).toBeUndefined()
     expect(result.status).toBe(0)
     const sample = JSON.parse(result.stdout)
-    expect(sample).toMatchObject({ state: "exact", referenced: 1, observed: 1, origins: { node_runtime: 1 } })
+    expect(sample).toMatchObject({ state: "exact", referenced: 1, observed: 1, origins: { worker_runtime: 1 }, continuity: "incomplete" })
     expect(Object.keys(sample.origins).sort()).toEqual(["bullmq", "ioredis", "node_runtime", "other", "parked_fixture",
-      "postgres", "reviewed_transport", "settled_publisher", "submit_publisher", "wake_consumer"].sort())
+      "postgres", "reviewed_transport", "settled_publisher", "submit_publisher", "wake_consumer", "worker_runtime"].sort())
     expect(result.stdout).not.toContain(".test.ts")
     expect(result.stderr).toBe("")
   })
@@ -163,7 +164,27 @@ describe("parked settled Apply phase observation", () => {
     const [first, second] = JSON.parse(result.stdout)
     expect(first).toMatchObject({ state: "ambiguous", referenced: 1, observed: 0 })
     expect(Object.values(first.origins).every((count: unknown) => count === 0)).toBe(true)
-    expect(second).toMatchObject({ state: "exact", referenced: 1, observed: 1, origins: { node_runtime: 1 } })
+    expect(second).toMatchObject({ state: "exact", referenced: 1, observed: 1, origins: { worker_runtime: 1 }, continuity: "incomplete" })
+    expect(result.stderr).toBe("")
+  })
+
+  it("reports only whether one referenced timer spans all three bounded samples", async () => {
+    const { spawnSync } = await import("node:child_process")
+    const moduleUrl = new URL("./application-task-full-loop.parked-settled-apply-observation.fixture.mjs", import.meta.url).href
+    const script = `import { startParkedSettledTimeoutOriginObserver as start } from ${JSON.stringify(moduleUrl)};
+      const observer = start(), stable = setTimeout(() => undefined, 60000);
+      observer.snapshot("early"); observer.snapshot("near_deadline"); const same = observer.snapshot("last_chance"); clearTimeout(stable);
+      observer.close(); const changedObserver = start(), first = setTimeout(() => undefined, 60000);
+      changedObserver.snapshot("early"); clearTimeout(first);
+      await new Promise(resolve => setImmediate(resolve)); const second = setTimeout(() => undefined, 60000);
+      changedObserver.snapshot("near_deadline"); clearTimeout(second); await new Promise(resolve => setImmediate(resolve));
+      const third = setTimeout(() => undefined, 60000); const changed = changedObserver.snapshot("last_chance");
+      clearTimeout(third); changedObserver.close(); process.stdout.write(JSON.stringify([same.continuity, changed.continuity]));`
+    const result = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 5_000 })
+    expect(result.error).toBeUndefined()
+    expect(result.status).toBe(0)
+    expect(JSON.parse(result.stdout)).toEqual(["same_timer", "no_same_timer"])
+    expect(result.stdout).not.toContain("asyncId")
     expect(result.stderr).toBe("")
   })
 

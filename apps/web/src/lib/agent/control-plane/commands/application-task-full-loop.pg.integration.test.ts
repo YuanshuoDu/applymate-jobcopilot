@@ -500,7 +500,7 @@ function projectParkedSettledShutdownResources(lines: readonly string[] | undefi
 }
 const PARKED_SETTLED_TIMEOUT_ORIGINS_PREFIX = "PARKED_SETTLED_TIMEOUT_ORIGINS "
 const PARKED_SETTLED_TIMEOUT_ORIGIN_LABELS = ["settled_publisher", "submit_publisher", "wake_consumer", "bullmq", "ioredis",
-  "postgres", "reviewed_transport", "parked_fixture", "node_runtime", "other"] as const
+  "postgres", "reviewed_transport", "parked_fixture", "worker_runtime", "node_runtime", "other"] as const
 const PARKED_SETTLED_TIMEOUT_ORIGIN_SET = new Set<string>(PARKED_SETTLED_TIMEOUT_ORIGIN_LABELS)
 const PARKED_SETTLED_TIMEOUT_SAMPLE_STAGES = new Set(["early", "near_deadline", "last_chance"])
 const PARKED_SETTLED_TIMEOUT_ORIGIN_STAGE_SET = new Set([...PARKED_SETTLED_SHUTDOWN_STAGES, ...PARKED_SETTLED_TIMEOUT_SAMPLE_STAGES])
@@ -511,6 +511,7 @@ function isSaturatedResourceCount(value: unknown): value is number {
 }
 type ParkedSettledTimeoutOriginSample = Readonly<{ stage: string; snapshot: Readonly<{
   state: "exact" | "ambiguous"; referenced: number; observed: number
+  continuity: "incomplete" | "ambiguous" | "same_timer" | "no_same_timer"
   origins: Readonly<Record<typeof PARKED_SETTLED_TIMEOUT_ORIGIN_LABELS[number], number>>
 }> }>
 function parseParkedSettledTimeoutOrigins(line: unknown): ParkedSettledTimeoutOriginSample | null {
@@ -522,12 +523,14 @@ function parseParkedSettledTimeoutOrigins(line: unknown): ParkedSettledTimeoutOr
   try { value = JSON.parse(encoded) } catch { return null }
   const row = jsonRecord(value), labels = [...PARKED_SETTLED_TIMEOUT_ORIGIN_LABELS]
   const origins = jsonRecord(row?.origins)
-  const keys = ["state", "referenced", "observed", "origins"]
+  const keys = ["state", "referenced", "observed", "origins", "continuity"]
   const named = [...encoded.matchAll(/"([^"\\]*)"\s*:/g)].map(match => match[1])
   if (!row || Object.keys(row).sort().join(",") !== keys.sort().join(",") || named.length !== keys.length + labels.length
     || new Set(named).size !== named.length || named.some(name => !keys.includes(name!) && !labels.includes(name as typeof labels[number]))
     || !origins || Object.keys(origins).sort().join(",") !== [...labels].sort().join(",")
-    || row.state !== "exact" && row.state !== "ambiguous" || !isSaturatedResourceCount(row.referenced)
+    || row.state !== "exact" && row.state !== "ambiguous"
+    || !["incomplete", "ambiguous", "same_timer", "no_same_timer"].includes(String(row.continuity))
+    || !isSaturatedResourceCount(row.referenced)
     || !isSaturatedResourceCount(row.observed)) return null
   const counts = {} as Record<typeof PARKED_SETTLED_TIMEOUT_ORIGIN_LABELS[number], number>
   for (const label of labels) {
@@ -540,7 +543,8 @@ function parseParkedSettledTimeoutOrigins(line: unknown): ParkedSettledTimeoutOr
   const observed = row.observed
   if (row.state === "ambiguous" && sum !== 0
     || row.state === "exact" && (observed !== referenced || sum < referenced || referenced < 2 && sum !== referenced)) return null
-  return { stage, snapshot: { state: row.state, referenced, observed, origins: counts } }
+  return { stage, snapshot: { state: row.state, referenced, observed, origins: counts,
+    continuity: row.continuity as ParkedSettledTimeoutOriginSample["snapshot"]["continuity"] } }
 }
 function projectParkedSettledTimeoutOrigins(lines: readonly string[] | undefined) {
   const markers = (lines ?? []).filter(line => line.startsWith(PARKED_SETTLED_TIMEOUT_ORIGINS_PREFIX))
@@ -1133,7 +1137,7 @@ describe("Parked settled shutdown stage projection", () => {
   it("projects only fixed labels for referenced timeout origins", () => {
     const origins = Object.fromEntries(PARKED_SETTLED_TIMEOUT_ORIGIN_LABELS.map(label => [label, 0]))
     origins.parked_fixture = 1
-    const snapshot = { state: "exact", referenced: 1, observed: 1, origins }
+    const snapshot = { state: "exact", referenced: 1, observed: 1, origins, continuity: "same_timer" }
     const line = `${PARKED_SETTLED_TIMEOUT_ORIGINS_PREFIX}last_chance ${JSON.stringify(snapshot)}`
     const sanitized = sanitizeParkedSettledApplyWorkerLine(line)
     expect(sanitized).toBe(line)
@@ -1143,7 +1147,7 @@ describe("Parked settled shutdown stage projection", () => {
     ] })
     expect(projectParkedSettledTimeoutOrigins([sanitized, sanitized])).toEqual({ state: "ambiguous", samples: [] })
     expect(projectParkedSettledTimeoutOrigins([])).toEqual({ state: "not_observed", samples: [] })
-    const countMismatch = { state: "ambiguous", referenced: 1, observed: 0,
+    const countMismatch = { state: "ambiguous", referenced: 1, observed: 0, continuity: "ambiguous",
       origins: Object.fromEntries(PARKED_SETTLED_TIMEOUT_ORIGIN_LABELS.map(label => [label, 0])) }
     const mismatchLine = `${PARKED_SETTLED_TIMEOUT_ORIGINS_PREFIX}nomination_pool_close ${JSON.stringify(countMismatch)}`
     expect(projectParkedSettledTimeoutOrigins([sanitizeParkedSettledApplyWorkerLine(mismatchLine)])).toEqual({ state: "exact", samples: [
@@ -1153,6 +1157,7 @@ describe("Parked settled shutdown stage projection", () => {
     const malformed = [
       `${PARKED_SETTLED_TIMEOUT_ORIGINS_PREFIX}private_stage ${JSON.stringify(snapshot)}`,
       `${PARKED_SETTLED_TIMEOUT_ORIGINS_PREFIX}last_chance ${JSON.stringify({ ...snapshot, processId: "secret" })}`,
+      `${PARKED_SETTLED_TIMEOUT_ORIGINS_PREFIX}last_chance ${JSON.stringify({ ...snapshot, continuity: "unknown" })}`,
       `${PARKED_SETTLED_TIMEOUT_ORIGINS_PREFIX}last_chance ${JSON.stringify({ ...snapshot, referenced: 3 })}`,
       `${PARKED_SETTLED_TIMEOUT_ORIGINS_PREFIX}last_chance ${JSON.stringify({ ...snapshot, observed: 3 })}`,
       `${PARKED_SETTLED_TIMEOUT_ORIGINS_PREFIX}last_chance {"state":"exact","referenced":1,"origins":{"other":1,"other":0}}`,
