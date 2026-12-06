@@ -1,5 +1,6 @@
 import type { ApplyTaskPayload } from "@jobcopilot/shared"
 import type { Job } from "bullmq"
+import { createHash } from "node:crypto"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import type { ApplicationSubmissionStartScope } from "../db/application-task-state.js"
 import type { TaskContext } from "../db/load-task-context.js"
@@ -35,9 +36,10 @@ const identity = {
   userId: "owner", jobId: "job", applicationTaskId: "application", sessionId: "session", fillTurnId: "fill", receiptId: "approval",
   constraintHash: "a".repeat(64),
 }
+const workerTaskId = `apply-submit-${createHash("sha256").update(JSON.stringify([identity.applicationTaskId, identity.fillTurnId, identity.receiptId])).digest("hex")}`
 const applyUrl = "https://boards.greenhouse.io/example-fixture/jobs/1"
 const target: SubmitOutboxIntent = {
-  ...identity, workerTaskId: "exact-worker-job",
+  ...identity, workerTaskId,
   submitPayload: { ...identity, operation: "submit", applyUrl, resumePath: "", personaId: "stored-persona" },
 }
 const reviewedTask: TaskContext = {

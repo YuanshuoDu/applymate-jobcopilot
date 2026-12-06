@@ -41,16 +41,21 @@ const applicationTaskId = "fixture-application", jobId = "fixture-job", sourceTu
 const approvalId = `application-fill:${applicationTaskId}:${fillTurnId}`
 const coords = { userId, sessionId, fillTurnId, rootTaskId, applicationTaskId, jobId, sourceTurnId, approvalId }
 const database = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci"
+const ordinaryDatabase = "postgresql://applymate_full_loop_worker:fixture-only@127.0.0.1:5432/applymate_agent_brain_ci"
+const privateDatabase = "postgresql://applymate_full_loop_completed_worker:fixture-only@127.0.0.1:5432/applymate_agent_brain_ci"
 const socketPath = "/fixture/synthetic.sock.rs", caPath = "/fixture/ca.pem", ca = Buffer.from("synthetic-fixture-CA")
 const env = {
   CI: "true", AGENT_RUNTIME_PG_TEST_DISPOSABLE: "true", AGENT_RUNTIME_PG_TEST_REQUIRED: "true",
-  AGENT_RUNTIME_PG_TEST_URL: database, DATABASE_URL: database,
+  AGENT_RUNTIME_PG_TEST_URL: database, DATABASE_URL: ordinaryDatabase, COMPLETED_FILL_ORDINARY_WORKER_DATABASE_URL: ordinaryDatabase,
+  COMPLETED_FILL_PRIVATE_WORKER_DATABASE_URL: privateDatabase, ENABLE_COMPLETED_FILL_PRIVATE_WORKER: "1",
+  RLS_RUNTIME_MODE: "on", RLS_CANDIDATE_ROLE: "applymate_candidate", PGAPPNAME: "test-completed-fill-controller",
   AGENT_TURN_REDIS_TEST_DISPOSABLE: "true", RUN_AGENT_TURN_REDIS_INTEGRATION: "1",
   AGENT_TURN_REDIS_TEST_URL: "redis://127.0.0.1:6379/15", REDIS_URL: "redis://127.0.0.1:6379/15",
   APPLICATION_TASK_FULL_LOOP_EGRESS_ISOLATED: "true", CLOAK_PROXY_URL: "http://127.0.0.1:9443",
   CLOAKBROWSER_AUTO_UPDATE: "false", APPLICATION_TASK_FULL_LOOP_USER_ID: userId,
+  APPLICATION_TASK_FULL_LOOP_SOCKET_PATH: "/fixture/synthetic.sock",
   AGENT_TEST_TLS_CERT_PATH: "/fixture/cert", AGENT_TEST_TLS_KEY_PATH: "/fixture/key", AGENT_TEST_TLS_CA_PATH: caPath,
-  APPLICATION_TASK_FULL_LOOP_SOCKET_PATH: "/fixture/synthetic.sock", APPLICATION_TASK_FULL_LOOP_REVIEWED_FILL_SOCKET_PATH: "/fixture/bridge.sock",
+  APPLICATION_TASK_FULL_LOOP_REVIEWED_FILL_SOCKET_PATH: "/fixture/bridge.sock",
 }
 const hash = (value: string) => createHash("sha256").update(value).digest("hex")
 const approvalScope = { resourceHash: "a".repeat(64), materialHash: "b".repeat(64), answersHash: "c".repeat(64),
@@ -88,8 +93,9 @@ function queryResult(sql: string) {
   const final = { schemaVersion: "agent-harness.v2.final", completed: true, terminalReason: "goal_satisfied",
     evidenceRefs: ["approved-application-fill-completed"], response: "Task-reported results: synthetic.", stepCount: 2, toolCallCount: 1, usage }
   if (sql === "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY") return { command: "BEGIN" }
+  if (sql === "COMMIT") return { command: "COMMIT" }
   if (sql === "ROLLBACK") return { command: "ROLLBACK" }
-  if (sql.startsWith("SELECT set_config")) return { rows: [] }
+  if (sql.startsWith("SELECT set_config")) return { command: "SELECT 1", rows: [] }
   if (sql.includes("transaction_read_only")) return { rows: [{ bound: true }] }
   if (sql.includes('FROM "agent_sessions" AS session')) return { rows: [{ rootTaskId, stepId, finalItemId, leaseVersion: 7, ordinal: 2,
     rootCompleted: true, terminalCompleted: true, terminalPayload: { turnId: fillTurnId, taskId: rootTaskId, finalItemId, usage },

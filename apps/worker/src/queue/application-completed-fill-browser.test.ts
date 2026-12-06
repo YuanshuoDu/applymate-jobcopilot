@@ -40,7 +40,9 @@ function deferred<T>() {
 }
 
 function client() {
-  return { query: vi.fn<(statement: string) => Promise<unknown>>().mockResolvedValue({}), release: vi.fn() }
+  return { query: vi.fn<(statement: string) => Promise<unknown>>().mockImplementation(async statement => ({
+    command: statement === "BEGIN" || statement === "COMMIT" || statement === "ROLLBACK" ? statement : "SELECT 1", rows: [],
+  })), release: vi.fn() }
 }
 
 function nativeGuards(input: Parameters<typeof runGreenhouseFlow>[2]) {
@@ -287,7 +289,7 @@ describe("staged browser settlement", () => {
     test.click({ reject })
     const committing = deferred<void>(), commit = deferred<void>()
     test.holdClient.query.mockImplementation(statement => {
-      if (statement !== "COMMIT") return Promise.resolve({})
+      if (statement !== "COMMIT") return Promise.resolve({ command: statement === "BEGIN" || statement === "ROLLBACK" ? statement : "SELECT 1", rows: [] })
       committing.resolve(undefined)
       return commit.promise
     })

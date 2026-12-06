@@ -40,7 +40,9 @@ function deferred<T>() {
 }
 
 function client() {
-  const query = vi.fn<(statement: string, values?: unknown[]) => Promise<unknown>>().mockResolvedValue({})
+  const query = vi.fn<(statement: string, values?: unknown[]) => Promise<unknown>>().mockImplementation(async statement => ({
+    command: statement === "BEGIN" || statement === "COMMIT" || statement === "ROLLBACK" ? statement : "SELECT 1", rows: [],
+  }))
   return { query, release: vi.fn() }
 }
 

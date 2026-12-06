@@ -89,7 +89,8 @@ function guardedClient(rows: Rows) {
     expect(sql).not.toMatch(/\b(?:FOR UPDATE|FOR SHARE|INSERT INTO|UPDATE\s+"|DELETE FROM|set_config)\b/i)
     const found = (Object.keys(reads) as Read[]).filter(key => sql.includes(reads[key]))
     expect(found).toHaveLength(1)
-    return { rows: rows[found[0]!] }
+    const result = rows[found[0]!]
+    return { rows: result, rowCount: result.length }
   })
   return { query }
 }

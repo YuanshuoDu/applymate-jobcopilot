@@ -8,6 +8,7 @@ import {
 } from "./application-completed-fill-admission.js"
 import type { ApplicationSubmissionStartScope } from "../db/application-task-state.js"
 import { readCompletedFillSubmitReservationScope } from "../db/reviewed-application-submit-material.js"
+import { LEGACY_SUBMIT_DISPATCH_TOPIC } from "../db/completed-fill-dispatch-intent.js"
 import type { SubmitOutboxIntent } from "./application-submit-outbox-terminal-recovery.js"
 
 const mocks = vi.hoisted(() => {
@@ -66,7 +67,8 @@ function bind() {
 }
 
 function queryResult(sql: string) {
-  return { rows: sql.includes('outbox."payload"') ? [{ exact: true }] : [] }
+  return { command: sql === "BEGIN" || sql === "COMMIT" || sql === "ROLLBACK" ? sql : "SELECT 1",
+    rows: sql.includes('outbox."payload"') ? [{ exact: true }] : [] }
 }
 
 beforeEach(() => {
@@ -98,9 +100,11 @@ describe("private completed Fill admission", () => {
     expect(mocks.client.query).toHaveBeenNthCalledWith(1, "BEGIN")
     expect(mocks.client.query).toHaveBeenNthCalledWith(2, "SELECT set_config($1, $2, true)", ["app.user_id", identity.userId])
     expect(mocks.inspect).toHaveBeenCalledExactlyOnceWith(mocks.pool, mocks.client, scope)
-    expect(mocks.client.query).toHaveBeenNthCalledWith(3, expect.stringContaining('outbox."payload"->\'submitPayload\' = $6::jsonb'), [
-      identity.jobId, identity.userId, target.submitPayload.applyUrl, identity.sessionId, target.workerTaskId, JSON.stringify(target.submitPayload),
-    ])
+    const delivery = mocks.client.query.mock.calls.find(([sql]) => sql.includes('outbox."payload" = $6::jsonb'))
+    expect(delivery).toEqual([expect.stringContaining('outbox."payload" = $6::jsonb'), [
+      identity.jobId, identity.userId, target.submitPayload.applyUrl, identity.sessionId, target.workerTaskId, JSON.stringify(target),
+      `application-submit-outbox-${digest}`, `application-submit:${digest}`, LEGACY_SUBMIT_DISPATCH_TOPIC,
+    ]])
     expect(mocks.client.query).toHaveBeenNthCalledWith(4, "COMMIT")
     expect(mocks.client.release.mock.invocationCallOrder[0]).toBeLessThan(onReady.mock.invocationCallOrder[0]!)
     const queryCalls = mocks.client.query.mock.invocationCallOrder

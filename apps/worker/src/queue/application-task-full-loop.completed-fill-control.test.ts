@@ -37,10 +37,16 @@ const owner = "full-loop-user-control-fixture", applicationTaskId = "fixture-app
 const coordinates: StopCoordinates = Object.freeze({ userId: owner, applicationTaskId, fillTurnId, jobId: "fixture-job",
   sessionId: "fixture-session", approvalId: `application-fill:${applicationTaskId}:${fillTurnId}`, rootTaskId: "fixture-root", sourceTurnId: "fixture-source" })
 const socket = "/fixture/site.sock", caPath = "/fixture/tls-ca.pem", ca = Buffer.from("synthetic-test-ca")
-const database = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci", redis = "redis://127.0.0.1:6379/15"
+const database = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci"
+const ordinaryDatabase = "postgresql://applymate_full_loop_worker:fixture-only@127.0.0.1:5432/applymate_agent_brain_ci"
+const privateDatabase = "postgresql://applymate_full_loop_completed_worker:fixture-only@127.0.0.1:5432/applymate_agent_brain_ci"
+const redis = "redis://127.0.0.1:6379/15"
 const env = {
   CI: "true", AGENT_RUNTIME_PG_TEST_DISPOSABLE: "true", AGENT_RUNTIME_PG_TEST_REQUIRED: "true",
-  AGENT_RUNTIME_PG_TEST_URL: database, DATABASE_URL: database, AGENT_TURN_REDIS_TEST_DISPOSABLE: "true",
+  AGENT_RUNTIME_PG_TEST_URL: database, DATABASE_URL: ordinaryDatabase,
+  COMPLETED_FILL_ORDINARY_WORKER_DATABASE_URL: ordinaryDatabase, COMPLETED_FILL_PRIVATE_WORKER_DATABASE_URL: privateDatabase,
+  ENABLE_COMPLETED_FILL_PRIVATE_WORKER: "1", RLS_RUNTIME_MODE: "on", RLS_CANDIDATE_ROLE: "applymate_candidate",
+  AGENT_TURN_REDIS_TEST_DISPOSABLE: "true",
   RUN_AGENT_TURN_REDIS_INTEGRATION: "1", AGENT_TURN_REDIS_TEST_URL: redis, REDIS_URL: redis,
   APPLICATION_TASK_FULL_LOOP_EGRESS_ISOLATED: "true", CLOAK_PROXY_URL: "http://127.0.0.1:9443",
   CLOAKBROWSER_AUTO_UPDATE: "false", APPLICATION_TASK_FULL_LOOP_USER_ID: owner, APPLICATION_TASK_FULL_LOOP_SOCKET_PATH: socket,
