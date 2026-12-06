@@ -16391,7 +16391,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       cleanupFailure = cleanupProblems.length ? cleanupProblems.join("; ") : undefined
     }
     if (cleanupFailure) throw new Error("Scout discovery history fixture cleanup failed: " + cleanupFailure)
-  }, 300_000)
+  // Bounded waits can use 575s and normal recovery cleanup another 210s; retain 115s for setup and scheduling.
+  }, 900_000)
 
   it("keeps pre-steer Scout evidence out of the current final summary after a real replan", async () => {
     const value = replanApplicabilityOwner

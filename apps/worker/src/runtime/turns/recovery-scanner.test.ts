@@ -130,7 +130,7 @@ describe("Turn recovery scanner", () => {
     expect(sql.match(/session\."status" NOT IN/g)?.length).toBeGreaterThanOrEqual(2)
   })
 
-  it("marks a captured reviewed-submit origin active even when the exact second receipt is unavailable", async () => {
+  it("rejects a captured reviewed-submit origin when its exact recovery proof is unavailable", async () => {
     const fake = pool()
     const original = fake.client.query.getMockImplementation()!
     fake.client.query.mockImplementation(async (sql: string, params?: unknown[]) => {
@@ -139,15 +139,13 @@ describe("Turn recovery scanner", () => {
       return original(sql, params)
     })
 
-    const reclaimed = await reclaimExpiredTurns(fake.pool, new Date("2026-09-01T00:00:00.000Z"), 50)
-
-    expect(reclaimed).toEqual([{ turnId: "turn_1", sessionId: "session_1", previousLeaseVersion: 9,
-      dispatchLane: "active_reviewed_fill" }])
+    await expect(reclaimExpiredTurns(fake.pool, new Date("2026-09-01T00:00:00.000Z"), 50))
+      .rejects.toThrow("active_reviewed_fill_reclaim_proof_unavailable")
     expect(fake.calls.some(([sql]) => sql.startsWith('INSERT INTO "agent_outbox"')
       && sql.includes("active-reviewed-fill-reclaim"))).toBe(false)
   })
 
-  it("skips generic dispatch on an active reclaim whose exact private receipt was unavailable", async () => {
+  it("does not run queue dispatch when active recovery proof is unavailable", async () => {
     const fake = pool()
     const original = fake.client.query.getMockImplementation()!
     fake.client.query.mockImplementation(async (sql: string, params?: unknown[]) => {
@@ -158,7 +156,7 @@ describe("Turn recovery scanner", () => {
     const queue = { add: vi.fn() }
 
     await expect(recoverTurnQueue(fake.pool, queue, "generic-owner", new Date("2026-09-01T00:00:00.000Z")))
-      .resolves.toMatchObject({ reclaimed: 1 })
+      .rejects.toThrow("active_reviewed_fill_reclaim_proof_unavailable")
 
     expect(fake.calls.some(([sql]) => sql.includes('INSERT INTO "agent_outbox"') && sql.includes("turn-dispatch:turn_1"))).toBe(false)
     expect(fake.calls.some(([sql]) => sql.includes('UPDATE "agent_outbox"') && sql.includes("turn-dispatch:turn_1"))).toBe(false)

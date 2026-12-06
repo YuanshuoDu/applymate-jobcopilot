@@ -10,7 +10,13 @@ import { toRepositoryJson } from "./turn-engine-types.js"
 
 type Row = Record<string, unknown>
 type Client = Pick<PoolClient, "query">
+type TimelineRead = Readonly<{ ok: true; stepStarted: Row; modelStarted: Row }> | Readonly<{ ok: false; stage:
+  | "model_step_started" | "model_event_window" | "model_turn_started" | "model_agenda" | "model_started" | "event_outbox" }>
 const ROOT_STEP_TERMINAL = ["completed", "failed", "interrupted", "waiting_for_tool", "waiting_for_approval", "waiting_for_user"]
+export type ActiveReviewedFillInterruptedStepProofStage = "identity" | "owner_scope" | "step_rows" | "step_origin"
+  | "late_input" | "step_effects" | "model_step_started" | "model_event_window" | "model_turn_started"
+  | "model_agenda" | "model_started" | "event_outbox"
+type Observe = (stage: ActiveReviewedFillInterruptedStepProofStage) => void
 export type ActiveReviewedFillInterruptedStepProof = Readonly<{
   origin: ActiveReviewedFillStepOriginRecord
   stepId: string; stepOrdinal: number; stepAttempt: number; inputThroughSequence: string
@@ -24,9 +30,9 @@ export type ActiveReviewedFillInterruptedStepProof = Readonly<{
 /** Reads only the exact old Step whose model request started but has no durable outcome. */
 export async function readActiveReviewedFillInterruptedStepProof(client: Client, input: Readonly<{
   lease: TurnLease; reclaim: ActiveReviewedFillReclaimRecord; settled: ApprovedFillSettledTerminalProof
-}>): Promise<ActiveReviewedFillInterruptedStepProof | null> {
+}>, observe?: Observe): Promise<ActiveReviewedFillInterruptedStepProof | null> {
   const { lease, reclaim, settled } = input, r = reclaim.receipt
-  if (!matchesApprovedAttempt(lease, r, settled)) return null
+  if (!matchesApprovedAttempt(lease, r, settled)) return unavailable(observe, "identity")
   const current = await client.query<Row>(`SELECT session."id" AS "sessionId",session."userId",session."status" AS "sessionStatus",
       turn."id" AS "turnId",turn."rootTaskId",turn."source",turn."executionMode",turn."status" AS "turnStatus",
       turn."leaseOwnerId",turn."leaseVersion",turn."leaseStartedAt",turn."leaseExpiresAt",turn."revision",
@@ -69,33 +75,33 @@ export async function readActiveReviewedFillInterruptedStepProof(client: Client,
     || !sameDate(scope.rootLeaseExpiresAt, lease.leaseExpiresAt) || scope.interruptRequestedAt != null
     || scope.failureReason != null || scope.rootCompletedAt != null || scope.closedAt != null || scope.nextAttemptAt != null
     || !date(scope.checkedAt) || !counter(scope.turnInputTokens) || !counter(scope.turnOutputTokens)
-    || !decimal(scope.turnEstimatedCostUsd)) return null
+    || !decimal(scope.turnEstimatedCostUsd)) return unavailable(observe, "owner_scope")
 
   const steps = await client.query<Row>(`SELECT "id","sessionId","turnId","taskId","ordinal","attempt","status",
       "inputThroughSequence","consumedInputIds","inputTokens","outputTokens","estimatedCostUsd","finishReason","errorCode",
       "startedAt","completedAt" FROM "agent_steps" WHERE "sessionId"=$1 AND "turnId"=$2 AND "taskId"=$3
     ORDER BY "ordinal" ASC,"attempt" ASC LIMIT 65 FOR UPDATE`, [lease.sessionId, lease.turnId, r.rootTaskId])
-  if (steps.rows.length < 1 || steps.rows.length > 64) return null
+  if (steps.rows.length < 1 || steps.rows.length > 64) return unavailable(observe, "step_rows")
   const last = steps.rows[steps.rows.length - 1]!, stepId = last.id
   if (!validId(stepId) || last.sessionId !== lease.sessionId || last.turnId !== lease.turnId || last.taskId !== r.rootTaskId
     || !counter(last.ordinal) || !counter(last.attempt) || last.status !== "streaming" || last.completedAt != null
     || last.finishReason != null || last.errorCode != null || !validIds(last.consumedInputIds) || !date(last.startedAt)
-    || !counter(last.inputTokens) || !counter(last.outputTokens) || !decimal(last.estimatedCostUsd)) return null
+    || !counter(last.inputTokens) || !counter(last.outputTokens) || !decimal(last.estimatedCostUsd)) return unavailable(observe, "step_rows")
   if (!steps.rows.every((step, index) => counter(step.ordinal) && counter(step.inputTokens) && counter(step.outputTokens)
     && typeof step.estimatedCostUsd === "string" && /^\d+(?:\.\d+)?$/.test(step.estimatedCostUsd)
     && /^\d{1,19}$/.test(String(step.inputThroughSequence))
     && (index === steps.rows.length - 1 ? step === last && step.status === "streaming" && step.completedAt == null
-      : ROOT_STEP_TERMINAL.includes(String(step.status)) && date(step.completedAt)))) return null
+      : ROOT_STEP_TERMINAL.includes(String(step.status)) && date(step.completedAt)))) return unavailable(observe, "step_rows")
   const origin = await readActiveReviewedFillStepOriginWithClient(client, {
     userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId: r.rootTaskId, stepId,
   })
   if (!origin || !matchesOrigin(origin, lease, reclaim, settled) || origin.origin.stepOrdinal !== last.ordinal
-    || origin.origin.stepAttempt !== last.attempt || origin.origin.inputThroughSequence !== String(last.inputThroughSequence)) return null
+    || origin.origin.stepAttempt !== last.attempt || origin.origin.inputThroughSequence !== String(last.inputThroughSequence)) return unavailable(observe, "step_origin")
   const pending = await client.query<Row>(`SELECT "id" FROM "agent_inputs" WHERE "sessionId"=$1 AND "userId"=$2
       AND "targetTurnId"=$3 AND "delivery"='steer' AND "status" IN ('accepted','queued','consumed')
       AND "cancelledAt" IS NULL AND "acceptedSequence">$4::bigint LIMIT 1 FOR SHARE`,
   [lease.sessionId, lease.userId, lease.turnId, origin.origin.inputThroughSequence])
-  if (pending.rows.length !== 0) return null
+  if (pending.rows.length !== 0) return unavailable(observe, "late_input")
 
   const [items, waits, tools] = await Promise.all([
     client.query<Row>(`SELECT "id" FROM "agent_items" WHERE "sessionId"=$1 AND "turnId"=$2 AND "taskId"=$3
@@ -109,10 +115,11 @@ export async function readActiveReviewedFillInterruptedStepProof(client: Client,
   ])
   const toolCount = tools.rows[0]
   if (items.rows.length !== 0 || waits.rows.length !== 0 || tools.rows.length !== 1
-    || !counter(toolCount?.toolCallCount) || toolCount?.openCount !== 0) return null
+    || !counter(toolCount?.toolCallCount) || toolCount?.openCount !== 0) return unavailable(observe, "step_effects")
   const timeline = await readModelTimeline(client, lease, r.rootTaskId, stepId, Number(last.ordinal))
-  if (!timeline) return null
-  if (!validId(timeline.stepStarted.id) || !validId(timeline.modelStarted.id)) return null
+  if (!timeline.ok) return unavailable(observe, timeline.stage)
+  if (!validId(timeline.stepStarted.id)) return unavailable(observe, "model_step_started")
+  if (!validId(timeline.modelStarted.id)) return unavailable(observe, "model_started")
   return Object.freeze({ origin, stepId, stepOrdinal: Number(last.ordinal), stepAttempt: Number(last.attempt),
     inputThroughSequence: origin.origin.inputThroughSequence, stepCount: steps.rows.length, toolCallCount: toolCount.toolCallCount,
     accountingSteps: Object.freeze(steps.rows.map(step => Object.freeze({ ...step }))),
@@ -122,19 +129,25 @@ export async function readActiveReviewedFillInterruptedStepProof(client: Client,
     recordedAt: date(scope.checkedAt)!.toISOString() })
 }
 
-async function readModelTimeline(client: Client, lease: TurnLease, rootTaskId: string, stepId: string, ordinal: number) {
+function unavailable(observe: Observe | undefined, stage: ActiveReviewedFillInterruptedStepProofStage): null {
+  try { observe?.(stage) } catch { /* Diagnostics cannot affect proof decisions. */ }
+  return null
+}
+
+async function readModelTimeline(client: Client, lease: TurnLease, rootTaskId: string, stepId: string, ordinal: number): Promise<TimelineRead> {
   const startKey = "turn:" + lease.turnId + ":event:step-started:" + stepId
   const started = await client.query<Row>(`SELECT "id","sessionId","turnId","taskId","itemId","sequence","type","actor",
       "correlationId","causationId","idempotencyKey","payload" FROM "agent_events"
     WHERE "sessionId"=$1 AND "turnId"=$2 AND "idempotencyKey"=$3 LIMIT 2 FOR SHARE`, [lease.sessionId, lease.turnId, startKey])
   const stepEvent = started.rows[0], stepSeq = sequence(stepEvent?.sequence)
   if (started.rows.length !== 1 || !stepEvent || !stepSeq || !eventBase(stepEvent, lease, rootTaskId, stepId, "step.started", startKey)
-    || !exactJson(stepEvent.payload, { stepId, ordinal, taskId: rootTaskId })) return null
+    || !exactJson(stepEvent.payload, { stepId, ordinal, taskId: rootTaskId })) return { ok: false, stage: "model_step_started" }
   const timeline = await client.query<Row>(`SELECT "id","sessionId","turnId","taskId","itemId","sequence","type","actor",
       "correlationId","causationId","idempotencyKey","payload" FROM "agent_events"
-    WHERE "sessionId"=$1 AND "turnId"=$2 AND "sequence">=$3::bigint ORDER BY "sequence" ASC LIMIT 5 FOR SHARE`,
-  [lease.sessionId, lease.turnId, stepSeq])
-  if (timeline.rows.length < 2 || timeline.rows.length > 3 || timeline.rows.length === 5 || timeline.rows[0]?.id !== stepEvent.id) return null
+    WHERE "sessionId"=$1 AND "turnId"=$2 AND "sequence">=$3::bigint AND "taskId"=$4
+    ORDER BY "sequence" ASC LIMIT 5 FOR SHARE`, [lease.sessionId, lease.turnId, stepSeq, rootTaskId])
+  if (timeline.rows.length < 2 || timeline.rows.length > 3 || timeline.rows.length === 5 || timeline.rows[0]?.id !== stepEvent.id)
+    return { ok: false, stage: "model_event_window" }
   const turnKey = "turn:" + lease.turnId + ":event:turn-started"
   const turnStarts = await client.query<Row>(`SELECT "id","sessionId","turnId","taskId","itemId","sequence","type","actor",
       "correlationId","causationId","idempotencyKey","payload" FROM "agent_events"
@@ -142,14 +155,15 @@ async function readModelTimeline(client: Client, lease: TurnLease, rootTaskId: s
   const turnStart = turnStarts.rows[0]
   if (turnStarts.rows.length !== 1 || !turnStart || !eventBase(turnStart, lease, rootTaskId, lease.turnId, "turn.started", turnKey)
     || turnStart.causationId !== null || !object(turnStart.payload) || object(turnStart.payload)!.taskId !== rootTaskId
-    || object(turnStart.payload)!.rootTaskId !== rootTaskId || stepEvent.causationId !== turnStart.id) return null
+    || object(turnStart.payload)!.rootTaskId !== rootTaskId || stepEvent.causationId !== turnStart.id) return { ok: false, stage: "model_turn_started" }
   let modelIndex = 1
   if (timeline.rows.length === 3) {
-    const agenda = timeline.rows[1]!, agendaKey = cognitiveAgendaReceiptIdempotencyKey(stepId)
+    const agenda = timeline.rows[1]!, agendaSuffix = cognitiveAgendaReceiptIdempotencyKey(stepId)
+    const agendaKey = agendaSuffix ? `turn:${lease.turnId}:event:${agendaSuffix}` : null
     if (!agendaKey || !eventBase(agenda, lease, rootTaskId, stepId, COGNITIVE_AGENDA_EVENT_TYPE, agendaKey)
       || agenda.causationId !== stepEvent.id || !parseCognitiveAgendaReceipt(agenda.payload, {
         sessionId: lease.sessionId, turnId: lease.turnId, taskId: rootTaskId, stepId,
-      })) return null
+      })) return { ok: false, stage: "model_agenda" }
     modelIndex = 2
   }
   const modelStarted = timeline.rows[modelIndex]!, modelKey = "turn:" + lease.turnId + ":event:model-started:" + stepId
@@ -157,11 +171,11 @@ async function readModelTimeline(client: Client, lease: TurnLease, rootTaskId: s
   if (!eventBase(modelStarted, lease, rootTaskId, stepId, "model.started", modelKey)
     || modelStarted.causationId !== timeline.rows[modelIndex - 1]!.id || !model
     || Object.keys(model).sort().join(",") !== "model,provider,taskId" || model.taskId !== rootTaskId
-    || !validText(model.provider) || !validText(model.model)) return null
+    || !validText(model.provider) || !validText(model.model)) return { ok: false, stage: "model_started" }
   for (const event of [stepEvent, ...(modelIndex === 2 ? [timeline.rows[1]!] : []), modelStarted]) {
-    if (!await hasEventOutbox(client, event)) return null
+    if (!await hasEventOutbox(client, event)) return { ok: false, stage: "event_outbox" }
   }
-  return { stepStarted: stepEvent, modelStarted }
+  return { ok: true, stepStarted: stepEvent, modelStarted }
 }
 
 async function hasEventOutbox(client: Client, event: Row): Promise<boolean> {

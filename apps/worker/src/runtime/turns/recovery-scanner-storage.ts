@@ -70,7 +70,10 @@ export async function reclaimExpiredTurns(pool: LeasePool, now: Date, limit: num
       [now, remaining],
     )
     for (const row of result.rows) {
-      if (row.hasReviewedGenerationCandidate === true) await recordActiveReviewedFillReclaimReceipt(client, row, now)
+      if (row.hasReviewedGenerationCandidate === true) {
+        const recorded = await recordActiveReviewedFillReclaimReceipt(client, row, now)
+        if (!recorded) throw new Error("active_reviewed_fill_reclaim_proof_unavailable")
+      }
     }
     const reclaimed = result.rows.map((row) => ({ turnId: row.id, sessionId: row.sessionId,
       previousLeaseVersion: (row.queuedLeaseVersion ?? row.leaseVersion) - 1,

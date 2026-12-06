@@ -144,6 +144,24 @@ describe("finishApplicationTask", () => {
 
     expect(query.mock.calls[3]?.[1]).toEqual(["session_1", "running"]);
     expect(query.mock.calls[3]?.[0]).toContain("status NOT IN ('aborted', 'archived', 'completed', 'failed')");
+    expect(query.mock.calls[3]?.[0]).toContain('($2 <> \'completed\' OR NOT EXISTS (SELECT 1 FROM "agent_turns" AS active');
+    expect(query).toHaveBeenCalledTimes(4);
+  });
+
+  it("does not complete a submitted Fill Session while its canonical Turn is still in progress", async () => {
+    const { pool, query } = testPool();
+    query
+      .mockResolvedValueOnce({ rowCount: 1, rows: [{ sessionId: "session_1" }] })
+      .mockResolvedValueOnce({ rowCount: 1, rows: [] })
+      .mockResolvedValueOnce({ rows: [{ status: "submitted" }] })
+      .mockResolvedValueOnce({ rowCount: 0, rows: [] });
+
+    await finishApplicationTask(pool, "task_1", "submitted", "submission_verified", null, "submit", submissionIdentity);
+
+    const refresh = String(query.mock.calls[3]?.[0]);
+    expect(refresh).toContain('AND ($2 <> \'completed\' OR NOT EXISTS (SELECT 1 FROM "agent_turns" AS active');
+    expect(refresh).toContain('active."sessionId" = $1 AND active."status" = \'in_progress\'');
+    expect(query.mock.calls[3]?.[1]).toEqual(["session_1", "completed"]);
     expect(query).toHaveBeenCalledTimes(4);
   });
 

@@ -3,6 +3,7 @@ import type { PoolClient } from "pg"
 import type { ApplicationSubmissionStartScope } from "../../db/application-task-state.js"
 import { readActiveReviewedFillSubmitGenerationReceipt, type ActiveReviewedFillSubmitGeneration } from "../../db/active-reviewed-fill-submit-generation.js"
 import type { SubmissionRequestProof } from "../../db/reviewed-application-submit-request-fence.js"
+import { readSettledApprovedFillDependencyPark } from "../../queue/settled-approved-fill-dependency-park.js"
 import { activeReviewedFillReclaimKeyPrefix, parseTurnJobPayload } from "./lease.js"
 import { TURN_DISPATCH_TOPIC, turnDispatchKey } from "./recovery-scanner-common.js"
 
@@ -57,15 +58,28 @@ export async function recordActiveReviewedFillReclaimReceipt(client: PoolClient,
   const r = root.rows[0], rootExpiry = iso(r?.leaseExpiresAt as Date | string | null | undefined)
   if (root.rows.length !== 1 || r?.status !== "running" || r.role !== "orchestrator" || r.taskType !== "root"
     || r.attemptCount !== candidate.rootAttemptCount || r.leaseOwner !== row.leaseOwnerId || rootExpiry !== effectiveExpiry
-    || r.interruptRequestedAt != null || r.failureReason != null || r.completedAt != null || r.closedAt != null || r.nextAttemptAt != null
-    || isDependencyPark(r.result)) return false
+    || r.interruptRequestedAt != null || r.failureReason != null || r.completedAt != null || r.closedAt != null || r.nextAttemptAt != null) return false
   const filler = await client.query<Record<string, unknown>>(`SELECT "id","status","attemptCount","leaseOwner","leaseExpiresAt","interruptRequestedAt"
     FROM "sub_agent_tasks" WHERE "id"=$1 AND "sessionId"=$2 AND "turnId"=$3 AND "rootTaskId"=$4
       AND "role"='application_filler' AND "taskType"='application_fill_for_review' LIMIT 2 FOR SHARE`,
   [candidate.fillerTaskId, row.sessionId, row.id, candidate.rootTaskId])
   const f = filler.rows[0]
-  if (filler.rows.length !== 1 || f?.status !== "completed" || f.attemptCount !== candidate.fillerAttemptCount
+  if (filler.rows.length !== 1 || f?.id !== candidate.fillerTaskId || f.status !== "completed" || f.attemptCount !== candidate.fillerAttemptCount
     || f.leaseOwner != null || f.leaseExpiresAt != null || f.interruptRequestedAt != null) return false
+  if (isDependencyPark(r.result)) {
+    const previous = await client.query<{ userId: string | null }>(`SELECT current_setting('app.user_id', true) AS "userId"`)
+    if (previous.rows.length !== 1 || (previous.rows[0]?.userId !== null && typeof previous.rows[0]?.userId !== "string")) return false
+    await client.query(`SELECT set_config('app.user_id',$1,true)`, [row.userId])
+    let dependency: Awaited<ReturnType<typeof readSettledApprovedFillDependencyPark>>
+    try {
+      dependency = await readSettledApprovedFillDependencyPark(client, { userId: candidate.userId, sessionId: candidate.sessionId,
+        fillTurnId: candidate.fillTurnId, rootTaskId: candidate.rootTaskId, applicationTaskId: candidate.applicationTaskId,
+        jobId: candidate.jobId, approvalId: candidate.approvalId }, r.result)
+    } finally {
+      await client.query(`SELECT set_config('app.user_id',$1,true)`, [previous.rows[0]?.userId ?? ""])
+    }
+    if (!dependency || dependency.fillerTaskId !== f.id || dependency.fillerAttemptCount !== f.attemptCount) return false
+  }
   const stopped = await client.query(`SELECT 1 FROM "agent_events" WHERE "sessionId"=$1 AND "turnId"=$2 AND "type"='turn.interrupted' LIMIT 1`, [row.sessionId, row.id])
   if (stopped.rows.length) return false
   const paused = await client.query(`SELECT 1 FROM "agent_events" pause WHERE pause."sessionId"=$1 AND pause."turnId"=$2

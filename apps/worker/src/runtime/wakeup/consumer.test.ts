@@ -273,6 +273,7 @@ function fakePool(options: FakeOptions = {}) {
         const row = dispatchRows.find(candidate => candidate.idempotencyKey === String(params?.[0]))
         return row ? { rows: [{ aggregateId: row.aggregateId, topic: row.topic ?? "agent.turn.dispatch" }], rowCount: 1 } : { rows: [], rowCount: 0 }
       }
+      if (sql.includes('active_app."fillTurnId"=turn."id"')) return { rows: [], rowCount: 0 }
       if (sql.includes('SELECT turn."id"') && sql.includes('FROM "agent_turns"')) return { rows: turn ? [{ id: currentWakeup.turnId }] : [], rowCount: turn ? 1 : 0 }
       if (sql.includes('SELECT turn."userId"')) {
         const selected = params?.[0] === options.queuedTurnId
@@ -401,14 +402,15 @@ describe("Agent wakeup consumer", () => {
           role: "orchestrator", taskType: "root", attemptCount: 1, depth: 0, completedAt: null,
           status: rootTaskStatusFromTurnResult(engineResult), result: { ...engineResult, finalItemId: null } }]
       }
-      if (sql.includes('FROM "application_tasks"')) {
+      if (sql.includes('SELECT "id","userId","jobId","sessionId","fillTurnId","fillTurnSessionId","fillTurnUserId"')
+        && sql.includes('FROM "application_tasks"')) {
         expect(params).toEqual([identity.applicationTaskId, identity.userId, sessionId, turnId])
         return [{ id: identity.applicationTaskId, userId: identity.userId, sessionId, jobId: identity.jobId, fillTurnId: turnId,
           fillTurnSessionId: sessionId, fillTurnUserId: identity.userId,
           status: authorized ? "filling" : "waiting_for_authorization", checkpoint: authorized ? "submission_authorized" : "form_filled",
           workerTaskId: authorized ? "submission_1" : null }]
       }
-      if (sql.includes('FROM "application_task_events"')) {
+      if (sql.includes('SELECT "id","type","actor","body","data","createdAt" FROM "application_task_events"')) {
         expect(params).toEqual([identity.applicationTaskId, receipt.type, receipt.id, turnId, waitId])
         return [{ ...receipt, createdAt: stamp }]
       }
@@ -423,13 +425,14 @@ describe("Agent wakeup consumer", () => {
       }
     } })
     const resumed = outcome === "resumed"
-    await expect(drainAgentWakeups(fake.pool, 1)).resolves.toBe(outcome === "deferred" ? 0 : 1)
-    expect(fake.turn).toMatchObject({ status: resumed ? "queued" : "waiting_for_approval" })
-    expect(fake.dispatchRows()).toHaveLength(Number(resumed))
-    expect(hasWrite(fake.calls)).toBe(resumed)
+    const processed = await drainAgentWakeups(fake.pool, 1)
     expect(fake.outboxUpdates).toEqual(outcome === "deferred" ? [] : [
       { id: "outbox_1", lastError: resumed ? null : "wait_scope_mismatch" },
     ])
+    expect(processed).toBe(outcome === "deferred" ? 0 : 1)
+    expect(fake.turn).toMatchObject({ status: resumed ? "queued" : "waiting_for_approval" })
+    expect(fake.dispatchRows()).toHaveLength(Number(resumed))
+    expect(hasWrite(fake.calls)).toBe(resumed)
     if (outcome === "deferred") expect(fake.rows.get("outbox_1")?.publishedAt).toBeNull()
   })
 
