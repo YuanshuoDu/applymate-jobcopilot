@@ -99,6 +99,7 @@ describe("owned AgentArtifact reader", () => {
     await expect(readOwnedCoverLetterHead(client as never, cover)).resolves.toEqual(head)
     await expect(readOwnedCoverLetterHead(client as never, { ...cover, version: 0 })).resolves.toBeNull()
     expect(client.$queryRaw).toHaveBeenCalledTimes(1)
+    expect(String(client.$queryRaw.mock.calls[0]?.[0])).toContain("::integer")
     expect(client.agentArtifact.findFirst).not.toHaveBeenCalled()
   })
 

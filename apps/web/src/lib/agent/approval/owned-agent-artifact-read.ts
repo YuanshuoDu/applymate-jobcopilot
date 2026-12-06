@@ -66,7 +66,7 @@ export async function readOwnedCoverLetterHead(tx: Tx, input: CoverLetterHeadInp
   try {
     const rows = await tx.$queryRaw<CoverLetterHead[]>`
       SELECT artifact.id, artifact.content
-      FROM app_private.app_read_owned_cover_letter_head(${input.userId}, ${input.artifactId}, ${input.jobId}, ${input.version}, ${input.contentHash}) AS artifact
+      FROM app_private.app_read_owned_cover_letter_head(${input.userId}, ${input.artifactId}, ${input.jobId}, ${input.version}::integer, ${input.contentHash}) AS artifact
     `
     return rows.length === 1 && rows[0]?.id === input.artifactId ? rows[0] : null
   } catch {
