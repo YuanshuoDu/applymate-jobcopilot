@@ -1754,6 +1754,28 @@ async function startDiscoveryRuntime(workerOwnerId, resume) {
             }))
             throw new Error("p3_discovery_restored_scout_not_completed")
           }
+          if (ids.boundedV1ObjectiveResume === true) {
+            if (ids.objectiveStart !== true || typeof ids.boundedV1ObjectiveWaitId !== "string"
+              || analyst || nodes.length !== 1 || scout.key !== "scout") {
+              throw new Error("p3_bounded_v1_objective_graph_invalid")
+            }
+            checkingArchivedScoutWait = true
+            let archivedScoutWait
+            try {
+              archivedScoutWait = waitOutcomeFromRequest(request, outcome => outcome.status === "ready"
+                && outcome.waitId === ids.boundedV1ObjectiveWaitId
+                && Array.isArray(outcome.targetTaskIds) && outcome.targetTaskIds.length === 1
+                && outcome.targetTaskIds[0] === scout.taskId
+                && Array.isArray(outcome.matchedTaskIds) && outcome.matchedTaskIds.length === 1
+                && outcome.matchedTaskIds[0] === scout.taskId
+                && outcome.tasks.length === 1 && record(outcome.tasks[0])?.taskId === scout.taskId
+                && record(outcome.tasks[0])?.role === "scout" && record(outcome.tasks[0])?.status === "completed")
+            } finally { checkingArchivedScoutWait = false }
+            assertPassedVerificationReport(record(archivedScoutWait.tasks[0])?.verificationReport, "candidate-count")
+            say("P3_BOUNDED_V1_OBJECTIVE_FINAL_CANDIDATE")
+            yield { type: "text_delta", text: JSON.stringify({ schemaVersion: "agent-harness.v2.final", response: "p3-process-restart-bounded-v1-witness" }) }
+            yield { type: "completed", finishReason: "stop" }; return
+          }
           if (!analyst) {
             checkingArchivedScoutWait = true
             waitOutcomeFromRequest(request, outcome => outcome.status === "ready"
