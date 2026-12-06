@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto"
 import type pg from "pg"
 
 import { TurnLeaseError, type LeasePool, type TurnJobPayload } from "./lease.js"
+import { ProviderResultUnknownTerminalError } from "./turn-provider-result-unknown-terminal.js"
 
 export const TURN_MAX_ATTEMPTS = 5
 export const TURN_DLQ_TOPIC = "agent.turn.dlq"
@@ -13,10 +14,11 @@ export type TurnFailureReasonCode =
   | "max_retries_exhausted"
   | "execution_failed"
   | "lease_lost"
+  | "provider_result_unknown_unconfirmed"
   | typeof COGNITIVE_AGENDA_RESUME_FENCE_INVALID
 
 export type TurnFailureDecision =
-  | { disposition: "retry"; reasonCode: "execution_failed" | "lease_lost" | typeof COGNITIVE_AGENDA_RESUME_FENCE_INVALID }
+  | { disposition: "retry"; reasonCode: "execution_failed" | "lease_lost" | "provider_result_unknown_unconfirmed" | typeof COGNITIVE_AGENDA_RESUME_FENCE_INVALID }
   | { disposition: "dead_letter"; reasonCode: "schema_invalid_payload" | "max_retries_exhausted" }
   | { disposition: "skip"; reasonCode: "lease_not_available" }
 
@@ -43,6 +45,9 @@ export function classifyTurnFailure(
   }
   if (error instanceof TurnLeaseError && error.code === "lease_lost") {
     return { disposition: "retry", reasonCode: "lease_lost" }
+  }
+  if (error instanceof ProviderResultUnknownTerminalError && error.commit === null) {
+    return { disposition: "retry", reasonCode: "provider_result_unknown_unconfirmed" }
   }
   if (error instanceof SyntaxError || asError(error).name === "TurnQueuePayloadError") {
     return { disposition: "dead_letter", reasonCode: "schema_invalid_payload" }

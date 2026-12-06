@@ -4,6 +4,8 @@ import { Type } from "@sinclair/typebox"
 
 vi.mock("ioredis", () => ({ Redis: vi.fn().mockImplementation(() => ({ disconnect: vi.fn() })) }))
 vi.mock("./selected-job-preparation.js", () => ({ loadSelectedJobPreparation: vi.fn(async () => undefined) }))
+const providerUnknownRecovery = vi.hoisted(() => ({ recover: vi.fn(async () => null as { errorCode: "provider_result_unknown" } | null) }))
+vi.mock("./turns/turn-provider-result-unknown-recovery.js", () => ({ recoverProviderResultUnknown: providerUnknownRecovery.recover }))
 const selectedJobHistory = vi.hoisted(() => ({ load: vi.fn(async (..._args: unknown[]) => [] as unknown[]) }))
 vi.mock("./context/selected-job-history-store.js", () => ({ createPgSelectedJobHistoryStore: () => selectedJobHistory }))
 const selectedJobDirectHistory = vi.hoisted(() => ({ load: vi.fn(async (..._args: unknown[]) => [] as unknown[]) }))
@@ -31,6 +33,7 @@ vi.mock("./context/discovery-persona-facts-pg.js", () => ({
 }))
 vi.mock("./context/root-task-history-direct-store.js", () => ({ createPgDirectRootTaskHistoryStore: () => rootTaskHistory }))
 beforeEach(() => {
+  providerUnknownRecovery.recover.mockReset().mockResolvedValue(null)
   selectedJobHistory.load.mockReset().mockImplementation(async () => [])
   selectedJobDirectHistory.load.mockReset().mockImplementation(async () => [])
   rootTaskHistory.load.mockReset().mockImplementation(async () => [])
@@ -3225,7 +3228,8 @@ describe("createCanonicalTurnRuntime", () => {
       const fixture = await recoveryFixture({ childAt })
       const { runtime, query, lifecycle, requestSamples, runtimeTool, modelRuntimeFactory, started, expectedOrdinal, hydrateSteering } = fixture
       try {
-        await expect(runtime.execute({ lease: restartLease, signal: new AbortController().signal })).resolves.toMatchObject({ status: "failed" })
+        await expect(runtime.execute({ lease: restartLease, signal: new AbortController().signal }))
+          .rejects.toMatchObject({ name: "ProviderResultUnknownTerminalError", commit: null })
         expect(expectedOrdinal).toBe(nextOrdinal)
         expect(modelRuntimeFactory).toHaveBeenCalledOnce()
         expect(modelRuntimeFactory).toHaveBeenCalledWith(expect.objectContaining({ state: expect.objectContaining({
@@ -6539,6 +6543,21 @@ describe("createCanonicalTurnRuntime", () => {
     expect(roots.finish).not.toHaveBeenCalled()
     expect(executionProjection.finish).toHaveBeenCalledWith(expect.objectContaining({ result: expect.objectContaining({ errorCode: "no_progress" }) }))
     expect(sessionProjection.finish).toHaveBeenCalledWith(expect.objectContaining({ result: expect.objectContaining({ errorCode: "no_progress" }) }))
+  })
+
+  it("returns a recovered unknown provider result before loading state or constructing a model", async () => {
+    const pool = { connect: vi.fn() }
+    const stateLoader = vi.fn(async () => { throw new Error("state_loader_must_not_run") })
+    const modelRuntimeFactory = vi.fn(async () => { throw new Error("model_factory_must_not_run") })
+    providerUnknownRecovery.recover.mockResolvedValueOnce({ errorCode: "provider_result_unknown" })
+    const runtime = await createCanonicalTurnRuntime(pool as never, { workerId: lease.ownerId, stateLoader, modelRuntimeFactory })
+
+    await expect(runtime.execute({ lease, signal: new AbortController().signal }))
+      .resolves.toEqual({ status: "failed", summary: "provider_result_unknown" })
+    expect(providerUnknownRecovery.recover).toHaveBeenCalledWith(pool, lease, expect.any(Date))
+    expect(stateLoader).not.toHaveBeenCalled()
+    expect(modelRuntimeFactory).not.toHaveBeenCalled()
+    await runtime.close()
   })
 
 
