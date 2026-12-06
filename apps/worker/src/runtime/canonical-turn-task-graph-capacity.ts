@@ -24,18 +24,19 @@ export function withTaskGraphCurrentPlanningObservation<T extends Record<string,
   maxChars: number,
 ): PlanningObservation<T> {
   const counts = projectTaskGraphPlanningCounts(planningFacts, revision)
-  const withCounts = withTaskGraphPlanningCounts(base, counts, maxChars)
   const capacity = projectCurrentCapacity(nodes)
-  let withCapacity: Record<string, unknown> = withCounts
+  // Keep the exact current append budget ahead of optional summaries under the context cap.
+  let withCapacity: Record<string, unknown> = base
   if (capacity) {
     try {
-      const candidate = { ...withCounts, nodeCapacity: capacity }
+      const candidate = { ...base, nodeCapacity: capacity }
       const serialized = JSON.stringify(candidate)
       if (serialized && serialized.length <= maxChars) withCapacity = candidate
     } catch { /* Capacity is optional; keep the already-projected observation. */ }
   }
+  const withCounts = withTaskGraphPlanningCounts(withCapacity, counts, maxChars)
   const overlap = projectTaskGraphPlanningScoutOverlap(planningFacts, revision, nodes)
-  return withTaskGraphPlanningScoutOverlap(withCapacity, overlap, maxChars) as PlanningObservation<T>
+  return withTaskGraphPlanningScoutOverlap(withCounts, overlap, maxChars) as PlanningObservation<T>
 }
 
 function projectCurrentCapacity(nodes: readonly TaskGraphCurrentNode[]): TaskGraphNodeCapacity | undefined {
