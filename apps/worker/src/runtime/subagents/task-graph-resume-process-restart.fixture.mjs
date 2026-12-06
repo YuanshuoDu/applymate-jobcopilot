@@ -49,8 +49,11 @@ const successiveWaitIds = ids => ({
 const TASK_GRAPH_KEY_ALLOWLIST = new Set(["source", "summary", followUpKey])
 const CHILD_FAILURE_DIAGNOSTIC_CODES = new Set(["invalid_structured_result", "model_incomplete", "invalid_output", "tool_execution_failed", "timeout", "cancelled", "step_limit", "budget_exhausted", "no_progress", "evidence_missing", "evidence_conflict", "final_unverified", "child_turn_missing", "child_resume_unavailable", "child_resume_evidence_unavailable", "selected_job_sources_unavailable", "selected_job_context_unavailable", "subagent_role_unknown"])
 const CHILD_EXCEPTION_DIAGNOSTIC_NAMES = new Set(["Error", "TypeError", "RangeError", "ReferenceError", "SyntaxError", "AbortError", "TimeoutError"])
-const TURN_WORKER_ERROR_DIAGNOSTIC_NAMES = new Set(["Error", "TypeError", "RangeError", "ReferenceError", "AbortError", "TimeoutError", "ConnectionError", "MaxRetriesPerRequestError", "ReplyError"])
-const TURN_WORKER_ERROR_DIAGNOSTIC_CODES = new Set(["ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EPIPE", "EAI_AGAIN", "ECONNABORTED", "NR_CLOSED"])
+const TURN_WORKER_ERROR_DIAGNOSTIC_NAMES = new Set(["Error", "TypeError", "RangeError", "ReferenceError", "AbortError", "TimeoutError", "ConnectionError", "MaxRetriesPerRequestError", "ReplyError", "TurnEngineError", "CoordinationError", "PrismaClientKnownRequestError", "PrismaClientInitializationError", "DatabaseError", "PostgresError", "other"])
+const TURN_WORKER_ERROR_DIAGNOSTIC_CODES = new Set(["ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EPIPE", "EAI_AGAIN", "ECONNABORTED", "NR_CLOSED",
+  "postgres_undefined_column", "postgres_undefined_table", "postgres_undefined_function", "postgres_syntax_or_access", "postgres_constraint",
+  "postgres_data_exception", "postgres_transaction", "postgres_connection", "postgres_resource", "postgres_cancelled", "postgres_other",
+  "prisma_error", "other", "none"])
 const TURN_STATUS_ALLOWLIST = new Set(["queued", "in_progress", "waiting_for_dependency", "waiting_for_approval", "waiting_for_user", "completed", "interrupted", "failed", "cancelled"])
 const STEP_STATUS_ALLOWLIST = new Set(["completed", "failed", "interrupted", "waiting_for_tool", "waiting_for_approval", "waiting_for_user"])
 const ROOT_TASK_STATUS_ALLOWLIST = new Set(["queued", "running", "retrying", "waiting", "waiting_for_user", "completed", "failed", "interrupted", "cancelled", "closed"])
@@ -263,6 +266,42 @@ function assertSafeFailureCategoryProjection() {
     || safeScoutRestartModelFailureCategory(new Error("p3_durable_wait_result_missing:private-detail"), true) !== "other"
     || safeFailureCategory(sharedWaitError) !== "other") {
     throw new Error("p3_failure_category_projection_self_test_failed")
+  }
+}
+function safeTurnWorkerErrorName(error) {
+  const name = error instanceof Error ? error.name : null
+  return TURN_WORKER_ERROR_DIAGNOSTIC_NAMES.has(name) ? name : "other"
+}
+function safeTurnWorkerErrorCodeCategory(error) {
+  const code = record(error)?.code
+  if (typeof code !== "string") return "none"
+  if (TURN_WORKER_ERROR_DIAGNOSTIC_CODES.has(code) && !code.startsWith("postgres_") && code !== "prisma_error" && code !== "other" && code !== "none") return code
+  if (/^P\d{4}$/.test(code) && (error?.name === "PrismaClientKnownRequestError" || error?.name === "PrismaClientInitializationError")) return "prisma_error"
+  if (code === "42703") return "postgres_undefined_column"
+  if (code === "42P01") return "postgres_undefined_table"
+  if (code === "42883") return "postgres_undefined_function"
+  if (code === "42601") return "postgres_syntax_or_access"
+  if (/^[0-9A-Z]{5}$/.test(code)) {
+    if (code.startsWith("23")) return "postgres_constraint"
+    if (code.startsWith("22")) return "postgres_data_exception"
+    if (code.startsWith("40")) return "postgres_transaction"
+    if (code.startsWith("08")) return "postgres_connection"
+    if (code.startsWith("53")) return "postgres_resource"
+    if (code.startsWith("57")) return "postgres_cancelled"
+    return "postgres_other"
+  }
+  return "other"
+}
+function assertTurnWorkerErrorDiagnosticProjection() {
+  const privateError = Object.assign(new Error("private SQL and detail"), { code: "42703" })
+  const unknown = Object.assign(new Error("private detail"), { code: "secret-code" })
+  if (safeTurnWorkerErrorName(privateError) !== "Error"
+    || safeTurnWorkerErrorCodeCategory(privateError) !== "postgres_undefined_column"
+    || safeTurnWorkerErrorCodeCategory(Object.assign(new Error("private"), { code: "P0001" })) !== "postgres_other"
+    || safeTurnWorkerErrorCodeCategory(Object.assign(new Error("private", { cause: Object.assign(new Error(), { code: "P2025" }) }), { name: "PrismaClientKnownRequestError" })) !== "prisma_error"
+    || safeTurnWorkerErrorCodeCategory(unknown) !== "other"
+    || safeTurnWorkerErrorCodeCategory(new Error("no code")) !== "none") {
+    throw new Error("turn_worker_error_projection_self_test_failed")
   }
 }
 function captureModelStreamFailure(model, onFailure) {
@@ -3085,19 +3124,29 @@ async function runDiscoverySecondWorker() {
       let generation = null
       let errorName = null
       let errorCode = null
+      let job = source
+      let failure = null
       if (event === "stalled") {
         if (typeof source !== "string" || !source.startsWith(turnJobPrefix)) return
         generation = generationForJob({ id: source })
         if (generation === null) return
       } else if (event === "error") {
-        const name = source instanceof Error ? source.name : null
-        errorName = TURN_WORKER_ERROR_DIAGNOSTIC_NAMES.has(name) ? name : "other"
-        const code = record(source)?.code
-        errorCode = typeof code === "string" && TURN_WORKER_ERROR_DIAGNOSTIC_CODES.has(code) ? code : "other"
-      } else if (event !== "observer_attached") {
-        const payload = record(source?.data)
+        failure = source
+        errorName = safeTurnWorkerErrorName(failure)
+        errorCode = safeTurnWorkerErrorCodeCategory(failure)
+      } else if (event === "failed") {
+        const failed = record(source)
+        job = failed?.job
+        failure = failed?.error
+        errorName = safeTurnWorkerErrorName(failure)
+        errorCode = safeTurnWorkerErrorCodeCategory(failure)
+        const payload = record(job?.data)
         if (payload?.turnId !== ids.turnId || payload.sessionId !== ids.sessionId) return
-        generation = generationForJob(source)
+        generation = generationForJob(job)
+      } else if (event !== "observer_attached") {
+        const payload = record(job?.data)
+        if (payload?.turnId !== ids.turnId || payload.sessionId !== ids.sessionId) return
+        generation = generationForJob(job)
       }
       const workerState = turnWorker
       const opts = record(workerState?.opts) ?? {}
@@ -3125,7 +3174,7 @@ async function runDiscoverySecondWorker() {
     observeTurnWorker("observer_attached")
     turnWorker.on("active", job => observeTurnWorker("active", job))
     turnWorker.on("completed", job => observeTurnWorker("completed", job))
-    turnWorker.on("failed", job => observeTurnWorker("failed", job))
+    turnWorker.on("failed", (job, error) => observeTurnWorker("failed", { job, error }))
     // Observe Worker errors without adding a consuming listener or changing BullMQ's default error handling.
     turnWorker.on(errorMonitor, error => observeTurnWorker("error", error))
     turnWorker.on("stalled", (jobId, previousState) => {
@@ -3141,6 +3190,7 @@ try {
   assertPersistedGraphComparator()
   assertInitialPlanToolPair()
   assertSafeFailureCategoryProjection()
+  assertTurnWorkerErrorDiagnosticProjection()
   assertSourceProjectionDiagnostic()
   if (mode === "self-test") say("P3_FIXTURE_SELF_TEST_OK")
   else if (mode === "worker2-input-guard-self-test") {

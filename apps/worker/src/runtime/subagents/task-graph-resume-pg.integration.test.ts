@@ -6157,8 +6157,11 @@ const SCOUT_HISTORY_RESUME_VALIDATION_STAGES = new Set([
 ])
 const DISCOVERY_TURN_WORKER_NAMES = new Set(["worker2", "worker3"])
 const DISCOVERY_TURN_WORKER_EVENTS = new Set(["observer_attached", "active", "completed", "failed", "error", "stalled"])
-const DISCOVERY_TURN_WORKER_ERROR_NAMES = new Set(["Error", "TypeError", "RangeError", "ReferenceError", "AbortError", "TimeoutError", "ConnectionError", "MaxRetriesPerRequestError", "ReplyError", "other"])
-const DISCOVERY_TURN_WORKER_ERROR_CODES = new Set(["ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EPIPE", "EAI_AGAIN", "ECONNABORTED", "NR_CLOSED", "other"])
+const DISCOVERY_TURN_WORKER_ERROR_NAMES = new Set(["Error", "TypeError", "RangeError", "ReferenceError", "AbortError", "TimeoutError", "ConnectionError", "MaxRetriesPerRequestError", "ReplyError", "TurnEngineError", "CoordinationError", "PrismaClientKnownRequestError", "DatabaseError", "PostgresError", "other"])
+const DISCOVERY_TURN_WORKER_ERROR_CODES = new Set(["ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EPIPE", "EAI_AGAIN", "ECONNABORTED", "NR_CLOSED",
+  "postgres_undefined_column", "postgres_undefined_table", "postgres_undefined_function", "postgres_syntax_or_access", "postgres_constraint",
+  "postgres_data_exception", "postgres_transaction", "postgres_connection", "postgres_resource", "postgres_cancelled", "postgres_other",
+  "prisma_error", "other", "none"])
 const DISCOVERY_TURN_WORKER_KEYS = new Set([
   "worker", "event", "isRunning", "isPaused", "stalledInterval", "lockDuration", "concurrency",
   "activeRegistryCount", "generation", "errorName", "errorCode",
@@ -6189,7 +6192,7 @@ function processDiscoveryTurnWorkerDiagnostics(
         if (worker !== expectedWorker || !event) continue
         const errorName = source.errorName === null ? null : diagnosticEnum(source.errorName, DISCOVERY_TURN_WORKER_ERROR_NAMES)
         const errorCode = source.errorCode === null ? null : diagnosticEnum(source.errorCode, DISCOVERY_TURN_WORKER_ERROR_CODES)
-        if (event === "error" ? !errorName || !errorCode : errorName !== null || errorCode !== null) continue
+        if (event === "error" || event === "failed" ? !errorName || !errorCode : errorName !== null || errorCode !== null) continue
         const nullableBoolean = (value: unknown): boolean | null => typeof value === "boolean" ? value : null
         projected.push({
           worker,
@@ -8976,6 +8979,24 @@ describe("compact TaskGraph wait failure diagnostics", () => {
     expect(JSON.stringify({ outcome, exception, knownFailure })).not.toContain("private")
     expect(JSON.stringify({ outcome, exception, knownFailure })).not.toContain("userId")
     expect(JSON.stringify({ outcome, exception, knownFailure })).not.toContain("taskId")
+  })
+
+  it("projects WorkerThree failed-job errors only as fixed name and SQLSTATE categories", () => {
+    const marker = {
+      worker: "worker3", event: "failed", isRunning: true, isPaused: false, stalledInterval: 30_000,
+      lockDuration: 60_000, concurrency: 1, activeRegistryCount: 1, generation: 2,
+      errorName: "PostgresError", errorCode: "postgres_undefined_column",
+    }
+    const valid = processDiscoveryTurnWorkerDiagnostics(undefined, {
+      output: [`${DISCOVERY_TURN_WORKER_MARKER}${JSON.stringify(marker)}`],
+    } as unknown as ProcessFixtureChild)
+    const invalid = processDiscoveryTurnWorkerDiagnostics(undefined, {
+      output: [`${DISCOVERY_TURN_WORKER_MARKER}${JSON.stringify({ ...marker, errorCode: "42703" })}`],
+    } as unknown as ProcessFixtureChild)
+
+    expect(valid).toEqual([{ ...marker }])
+    expect(invalid).toEqual([])
+    expect(JSON.stringify(valid)).not.toContain("42703")
   })
 
   it("projects child runtime scope markers to bounded booleans and counts", () => {
