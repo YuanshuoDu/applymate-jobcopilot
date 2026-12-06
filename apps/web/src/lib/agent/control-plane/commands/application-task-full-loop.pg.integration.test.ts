@@ -3802,17 +3802,16 @@ async function readActiveReclaimProofStage(scope: {
     const turn = locked.rows.length === 1 ? locked.rows[0] : null
     const version = turn?.leaseVersion, revision = turn?.revision
     const started = turn?.leaseStartedAt, expires = turn?.leaseExpiresAt
-    const turnFenceStage: ActiveReclaimProofStage | null = !turn || turn.id !== scope.turnId || turn.userId !== scope.userId
-      || turn.sessionId !== scope.sessionId || turn.sessionUserId !== scope.userId || turn.rootTaskId !== scope.rootTaskId
-      ? "turn_fence_scope"
-      : turn.sessionStatus !== "running" ? "turn_fence_session_status"
-        : turn.source !== "user" || turn.executionMode !== "canonical_task_graph" || turn.status !== "in_progress" ? "turn_fence_turn_state"
-          : typeof turn.leaseOwnerId !== "string" || !turn.leaseOwnerId ? "turn_fence_lease_owner"
-            : !Number.isSafeInteger(version) || version !== scope.priorLeaseVersion ? "turn_fence_lease_version"
-              : !Number.isSafeInteger(revision) ? "turn_fence_revision"
-                : !(started instanceof Date) || !Number.isFinite(started.getTime()) ? "turn_fence_lease_started_at"
-                  : !(expires instanceof Date) || !Number.isFinite(expires.getTime()) ? "turn_fence_lease_expiry"
-                    : expires > new Date() ? "turn_fence_not_expired" : null
+    if (!turn || turn.id !== scope.turnId || turn.userId !== scope.userId || turn.sessionId !== scope.sessionId
+      || turn.sessionUserId !== scope.userId || turn.rootTaskId !== scope.rootTaskId) return "turn_fence_scope"
+    const turnFenceStage: ActiveReclaimProofStage | null = turn.sessionStatus !== "running" ? "turn_fence_session_status"
+      : turn.source !== "user" || turn.executionMode !== "canonical_task_graph" || turn.status !== "in_progress" ? "turn_fence_turn_state"
+        : typeof turn.leaseOwnerId !== "string" || !turn.leaseOwnerId ? "turn_fence_lease_owner"
+          : !Number.isSafeInteger(version) || version !== scope.priorLeaseVersion ? "turn_fence_lease_version"
+            : !Number.isSafeInteger(revision) ? "turn_fence_revision"
+              : !(started instanceof Date) || !Number.isFinite(started.getTime()) ? "turn_fence_lease_started_at"
+                : !(expires instanceof Date) || !Number.isFinite(expires.getTime()) ? "turn_fence_lease_expiry"
+                  : expires > new Date() ? "turn_fence_not_expired" : null
     if (turnFenceStage) return turnFenceStage
     const reclaimReceiptModule = await vi.importActual<{ recordActiveReviewedFillReclaimReceipt: (
       client: ActiveReclaimProbeClient, row: Record<string, unknown>, now: Date) => Promise<boolean>
