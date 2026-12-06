@@ -70,7 +70,8 @@ beforeEach(() => {
 })
 
 describe("completed Fill atomic claim", () => {
-  const ledger = completedFillQueueClaimIdentities(scope, "source", "b".repeat(64), queueToken)!.ledger
+  const identities = completedFillQueueClaimIdentities(scope, "source", "b".repeat(64), queueToken)!
+  const ledger = identities.ledger
   it("commits the exact execution ledger claim on the same client as the canonical claim", async () => {
     const f = fixture(); const original = f.query.getMockImplementation()!
     f.query.mockImplementation(async (sql, values) => sql.includes('"resourceHash"')
@@ -142,7 +143,7 @@ describe("completed Fill atomic claim", () => {
     expect(sourceLock?.[1]).toEqual([`application-submit-outbox-${scope.workerTaskId.slice("apply-submit-".length)}`, scope.userId])
     expect(f.query.mock.calls.some(([sql]) => sql.includes('SELECT "url" FROM "Job"'))).toBe(true)
     expect(f.query.mock.calls.some(([sql]) => sql.includes('outbox."payload"'))).toBe(false)
-    expect(f.query.mock.calls.some(([sql]) => sql.includes("completed_fill_execution_dispatch_state_v1"))).toBe(true)
+    expect(mocks.dispatchState).toHaveBeenCalledExactlyOnceWith(f.client, identities.dispatch)
     expect(mocks.ledger).toHaveBeenCalledOnce()
   })
   it("rejects private work without its published ledger identity before connecting", async () => {

@@ -456,7 +456,7 @@ describe("atomic completed Fill browser claim", () => {
       expect(takeConfirmedCompletedFillClaimForSettlement({ ...confirmed }, scope)).toBeNull()
       expect(takeConfirmedCompletedFillClaimForSettlement(confirmed, { ...scope })).toBeNull()
       const proof = takeConfirmedCompletedFillClaimForSettlement(confirmed, scope)
-      expect(proof).toEqual({ scope, completedFillBinding: mocks.inspectPostClaim.mock.calls[0]?.[3] })
+      expect(proof).toEqual({ scope, completedFillBinding: mocks.inspectPostClaim.mock.calls[0]?.[3], completedFillLedger: null, pool: mocks.pool })
       expect(proof?.scope).toBe(scope)
       expect(proof?.completedFillBinding).toBe(mocks.inspectPostClaim.mock.calls[0]?.[3])
       expect(Object.isFrozen(proof)).toBe(true)

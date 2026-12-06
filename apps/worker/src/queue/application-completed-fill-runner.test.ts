@@ -108,41 +108,47 @@ describe("private completed Fill Worker preparation", () => {
   })
 
   it("builds the canonical context from the real one-use queue handoff", async () => {
+    let unregisteredAttempt: CompletedFillWorkerPreparation | undefined
+    let preparation: CompletedFillWorkerPreparation | undefined
+    let repeatedAttempt: CompletedFillWorkerPreparation | undefined
+    let cancellation: Error | undefined
     const test = bind(async scope => {
-      await expect(prepareCompletedFillWorkerContext({ ...scope })).resolves.toEqual(preClaimUnavailable)
-      const result = await prepareCompletedFillWorkerContext(scope)
-      expect(result.kind).toBe("ready")
-      if (result.kind !== "ready") return
-      const { context, claim } = result
-      expect(claim.scope).toBe(scope)
-      expect(context.job).toBe(test.job)
-      expect(context.isQueuePaused).toBe(test.isQueuePaused)
-      expect(context.payload).toBe(claim.submitPayload)
-      expect(context.payload).not.toBe(test.job.data)
-      expect(Object.isFrozen(context.payload)).toBe(true)
-      expect(context.workerTaskId).toBe(scope.workerTaskId)
-      expect(context.executionId).toBe(scope.executionId)
-      expect(context.submissionIdentity).toEqual({
-        applicationTaskId: scope.applicationTaskId, userId: scope.userId, jobId: scope.jobId, sessionId: scope.sessionId,
-        fillTurnId: scope.fillTurnId, approvalId: scope.approvalId, constraintHash: scope.constraintHash,
-      })
-      expect(context.taskContext).toBe(reviewedTask)
-      expect(context.lifecycle).toBe(lifecycle)
-      expect(context.state).toMatchObject({ approvedTurnScope: scope, submissionClaimed: true, flow: "greenhouse",
-        browserAttemptStarted: false, stopProbe: null })
-      expect(context.state.approvedTurnScope).toBe(scope)
-      expect(mocks.load).toHaveBeenCalledExactlyOnceWith(mocks.pool, scope.userId, scope.jobId, applyUrl, scope.applicationTaskId, scope)
-      expect(mocks.postClaim).toHaveBeenNthCalledWith(1, mocks.pool, mocks.client, scope, claim.completedFillBinding)
-      expect(mocks.postClaim).toHaveBeenNthCalledWith(2, mocks.pool, mocks.client, scope, claim.completedFillBinding)
-      await expect(prepareCompletedFillWorkerContext(scope)).resolves.toEqual(preClaimUnavailable)
-
-      const cancel = new Error("fixture worker cancelled")
-      test.worker.abort(cancel)
-      expect(context.state.stopController.signal.reason).toBe(cancel)
-      result.dispose()
-      result.dispose()
+      unregisteredAttempt = await prepareCompletedFillWorkerContext({ ...scope })
+      preparation = await prepareCompletedFillWorkerContext(scope)
+      if (preparation.kind !== "ready") return
+      repeatedAttempt = await prepareCompletedFillWorkerContext(scope)
+      cancellation = new Error("fixture worker cancelled")
+      test.worker.abort(cancellation)
+      preparation.dispose()
+      preparation.dispose()
     })
     await expect(test.run()).resolves.toBeUndefined()
+    expect(unregisteredAttempt).toEqual(preClaimUnavailable)
+    expect(preparation?.kind).toBe("ready")
+    if (preparation?.kind !== "ready") return
+    const { context, claim } = preparation
+    expect(claim.scope).toBe(test.scope())
+    expect(context.job).toBe(test.job)
+    expect(context.isQueuePaused).toBe(test.isQueuePaused)
+    expect(context.payload).toBe(claim.submitPayload)
+    expect(context.payload).not.toBe(test.job.data)
+    expect(Object.isFrozen(context.payload)).toBe(true)
+    expect(context.workerTaskId).toBe(claim.scope.workerTaskId)
+    expect(context.executionId).toBe(claim.scope.executionId)
+    expect(context.submissionIdentity).toEqual({
+      applicationTaskId: claim.scope.applicationTaskId, userId: claim.scope.userId, jobId: claim.scope.jobId, sessionId: claim.scope.sessionId,
+      fillTurnId: claim.scope.fillTurnId, approvalId: claim.scope.approvalId, constraintHash: claim.scope.constraintHash,
+    })
+    expect(context.taskContext).toBe(reviewedTask)
+    expect(context.lifecycle).toBe(lifecycle)
+    expect(context.state).toMatchObject({ approvedTurnScope: claim.scope, submissionClaimed: true, flow: "greenhouse",
+      browserAttemptStarted: false, stopProbe: null })
+    expect(context.state.approvedTurnScope).toBe(claim.scope)
+    expect(mocks.load).toHaveBeenCalledExactlyOnceWith(mocks.pool, claim.scope.userId, claim.scope.jobId, applyUrl, claim.scope.applicationTaskId, claim.scope)
+    expect(mocks.postClaim).toHaveBeenNthCalledWith(1, mocks.pool, mocks.client, claim.scope, claim.completedFillBinding)
+    expect(mocks.postClaim).toHaveBeenNthCalledWith(2, mocks.pool, mocks.client, claim.scope, claim.completedFillBinding)
+    expect(repeatedAttempt).toEqual(preClaimUnavailable)
+    expect(context.state.stopController.signal.reason).toBe(cancellation)
     expect(mocks.claim).toHaveBeenCalledOnce()
     expect(mocks.control).toHaveBeenCalledTimes(2)
     expect(mocks.unlink).toHaveBeenCalledExactlyOnceWith(reviewedTask.resumeTempPath)
