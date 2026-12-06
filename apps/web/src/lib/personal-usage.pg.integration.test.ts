@@ -29,8 +29,25 @@ let db: PrismaClient
 let candidateCreated = false
 
 function sqlStatements(sql: string): string[] {
-  return sql.match(/\s*DO\s+\$\$[\s\S]*?\$\$;|\s*[^;]+;/g)?.map(statement => statement.trim()).filter(Boolean) ?? []
+  const withoutLineComments = sql.replace(/--[^\r\n]*/g, "")
+  return withoutLineComments.match(/\s*DO\s+\$\$[\s\S]*?\$\$;|\s*[^;]+;/g)?.map(statement => statement.trim()).filter(Boolean) ?? []
 }
+
+describe('migration fixture SQL statements', () => {
+  it('ignores semicolons inside line comments', () => {
+    expect(sqlStatements('-- migration comment; still a comment\nALTER TABLE example ADD COLUMN value text;'))
+      .toEqual(['ALTER TABLE example ADD COLUMN value text;'])
+  })
+
+  it('keeps the observation migration DDL intact after stripping comments', () => {
+    const sql = readFileSync(join(process.cwd(), 'prisma/migrations/20261205183000_agent_model_usage_observation/migration.sql'), 'utf8')
+    const statements = sqlStatements(sql)
+    expect(statements).toHaveLength(2)
+    expect(statements[0]).toMatch(/^ALTER TABLE "ai_usage_events"/)
+    expect(statements[1]).toMatch(/^DO \$\$/)
+    expect(statements.join('\n')).not.toContain('legacy aggregates treat numeric zero as known')
+  })
+})
 
 describePg('personal usage with disposable PostgreSQL', () => {
   beforeAll(async () => {
