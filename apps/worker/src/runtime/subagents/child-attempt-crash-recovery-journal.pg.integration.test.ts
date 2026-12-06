@@ -145,12 +145,12 @@ describePg("child attempt journal PostgreSQL ACL prototype", () => {
 
   it("has no foreign-key cascade from mutable task history", async () => {
     const fks = await admin!.query<{ tableName: string; constraintName: string; deleteAction: string; referencedTable: string }>(
-      `SELECT relation.relname AS "tableName", constraint.conname AS "constraintName",
-          constraint.confdeltype::text AS "deleteAction", referenced.relname AS "referencedTable"
-        FROM pg_constraint AS constraint JOIN pg_class AS relation ON relation.oid = constraint.conrelid
-        JOIN pg_class AS referenced ON referenced.oid = constraint.confrelid
+      `SELECT relation.relname AS "tableName", pg_constraint_row.conname AS "constraintName",
+          pg_constraint_row.confdeltype::text AS "deleteAction", referenced.relname AS "referencedTable"
+        FROM pg_constraint AS pg_constraint_row JOIN pg_class AS relation ON relation.oid = pg_constraint_row.conrelid
+        JOIN pg_class AS referenced ON referenced.oid = pg_constraint_row.confrelid
         JOIN pg_namespace AS namespace ON namespace.oid = relation.relnamespace
-        WHERE namespace.nspname = $1 AND constraint.contype = 'f'`, [schema])
+        WHERE namespace.nspname = $1 AND pg_constraint_row.contype = 'f'`, [schema])
     expect(fks.rows).toEqual([expect.objectContaining({
       tableName: "agent_child_attempt_recovery_journal_records", deleteAction: "r",
       referencedTable: "agent_child_attempt_recovery_journals",
