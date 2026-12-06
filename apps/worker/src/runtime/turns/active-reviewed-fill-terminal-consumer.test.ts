@@ -67,9 +67,12 @@ describe("private active reviewed Fill terminal consumer", () => {
   })
   it("routes an exact active streaming Step to the private interruption writer before normal accounting", async () => {
     const interrupted = { stepId: "step-1", stepOrdinal: 1, stepAttempt: 1 }
+    const stages: string[] = []
     mocks.interruptedProof.mockResolvedValueOnce(interrupted)
     mocks.claim.mockImplementationOnce(async (_input, callback) => callback(queriedClient, lock, capability))
-    await expect(consumeActiveReviewedFillTerminal(request)).resolves.toEqual({ status: "interrupted", stepId: "step-1", receiptId: "pending-1" })
+    await expect(consumeActiveReviewedFillTerminal({ ...request, onStage: stage => { stages.push(stage) } }))
+      .resolves.toEqual({ status: "interrupted", stepId: "step-1", receiptId: "pending-1" })
+    expect(stages).toEqual(["interrupted_step_proof", "interrupted_terminal_write"])
     expect(mocks.interruptedProof).toHaveBeenCalledWith(queriedClient, { lease, reclaim: scope.reclaim, settled: proof })
     expect(mocks.interruptedWriter).toHaveBeenCalledWith({ client: queriedClient, chronologyLock: lock, capability })
     expect(mocks.accounting).not.toHaveBeenCalled()

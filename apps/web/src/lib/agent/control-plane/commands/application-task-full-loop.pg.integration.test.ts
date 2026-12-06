@@ -3686,6 +3686,10 @@ const MULTIPART_QUEUE_RESULT_REASONS = {
   requeued: ["session_pause_requested", "lease_lost", "question_steering_refresh_committed"],
   dead_lettered: MULTIPART_DLQ_REASONS,
 } as const
+const ACTIVE_REVIEWED_FILL_TERMINAL_STAGES = ["input", "owner_lookup", "transaction", "chronology", "session", "admission", "turn",
+  "reclaim_receipt", "dispatch_link", "queue_coordinates", "turn_claim", "root_rebind", "settled_proof", "terminal_callback",
+  "terminal_verification", "dispatch_ack", "interrupted_step_proof", "interrupted_terminal_write", "settled_accounting",
+  "settled_terminal_admission", "settled_terminal_write", "worker_capability"] as const
 
 function multipartAttemptMatches(payload: Record<string, unknown> | null, attempt: MultipartWakeAttempt) {
   return payload?.turnId === attempt.turnId && payload.sessionId === attempt.sessionId && payload.ownerId === attempt.ownerId
@@ -3712,14 +3716,19 @@ function multipartTurnDlqProjection(rows: readonly unknown[], attempt: Multipart
 
 function multipartTurnReturnvalueProjection(value: unknown) {
   if (value == null) return { state: "missing" as const }
-  const result = jsonRecord(value), status = result?.status, reasonCode = result?.reasonCode
+  const result = jsonRecord(value), status = result?.status, reasonCode = result?.reasonCode, terminalStage = result?.terminalStage
+  const hasTerminalStage = result !== null && Object.hasOwn(result, "terminalStage")
+  if (hasTerminalStage && (status !== "skipped" || reasonCode !== "active_reviewed_fill_unavailable"
+    || !ACTIVE_REVIEWED_FILL_TERMINAL_STAGES.includes(terminalStage as typeof ACTIVE_REVIEWED_FILL_TERMINAL_STAGES[number]))) {
+    return { state: "invalid" as const }
+  }
   if (typeof status !== "string") return { state: "invalid" as const }
   if (MULTIPART_LEASE_RESULTS.includes(status) && reasonCode === undefined) {
     return { state: "exact" as const, status, reasonCode: null }
   }
   if (typeof reasonCode === "string" && Object.hasOwn(MULTIPART_QUEUE_RESULT_REASONS, status)
     && (MULTIPART_QUEUE_RESULT_REASONS[status as keyof typeof MULTIPART_QUEUE_RESULT_REASONS] as readonly string[]).includes(reasonCode)) {
-    return { state: "exact" as const, status, reasonCode }
+    return { state: "exact" as const, status, reasonCode, ...(hasTerminalStage ? { terminalStage } : {}) }
   }
   return { state: "invalid" as const }
 }
@@ -4038,7 +4047,8 @@ describe("active reviewed Fill recovery timeout diagnostic", () => {
   const jobId = `agent-turn-${Buffer.from(scope.turnId, "utf8").toString("base64url")}-${generation}`
   const queueJob = { id: jobId, name: "turn", data: { turnId: scope.turnId, sessionId: scope.sessionId, ownerId: recoveryOwner },
     attemptsMade: 2, attemptsStarted: 2, opts: { attempts: 5 },
-    returnvalue: { status: "skipped", reasonCode: "active_reviewed_fill_unavailable", summary: "private backend prose" } }
+    returnvalue: { status: "skipped", reasonCode: "active_reviewed_fill_unavailable", terminalStage: "settled_proof",
+      summary: "private backend prose" } }
   const reclaimProofStage: ActiveReclaimProofStage = "unavailable"
   const base = { scope, expectedReclaimKey,
     scanTurnRows: [{ id: scope.turnId, userId: scope.userId, sessionId: scope.sessionId, rootTaskId: scope.rootTaskId,
@@ -4062,7 +4072,7 @@ describe("active reviewed Fill recovery timeout diagnostic", () => {
       receipts: { reclaim: "exact", link: "exact", dispatch: "exact", dispatchPublished: true,
         reclaimProofStage: "unavailable", pendingAccounting: "missing", signature: "missing" },
       queue: { state: "completed", attemptsMade: 2, attemptsStarted: 2,
-        result: { state: "exact", status: "skipped", reasonCode: "active_reviewed_fill_unavailable" },
+        result: { state: "exact", status: "skipped", reasonCode: "active_reviewed_fill_unavailable", terminalStage: "settled_proof" },
         dlq: { state: "missing" } },
       terminal: { originalStep: "exact", stepStatus: "streaming", interrupted: "zero", failed: "zero", completed: "zero" },
       worker: { exited: false, ready: "one", error: "one", scannerErrors: { reclaimScan: "zero", activeStage: "zero", activeRedrive: "zero" }, modelCalled: "zero" },
@@ -4094,6 +4104,17 @@ describe("active reviewed Fill recovery timeout diagnostic", () => {
       .toBe("pause")
     expect(activeReclaimBlockedWriteStage('INSERT INTO "agent_outbox" VALUES ($1)')).toBe("write_reached")
     expect(activeReclaimBlockedWriteStage('UPDATE "agent_turns" SET "status"=$1')).toBe("unavailable")
+  })
+
+  it("projects only an allowlisted active terminal stage and rejects private stage text", () => {
+    expect(multipartTurnReturnvalueProjection({ status: "skipped", reasonCode: "active_reviewed_fill_unavailable",
+      terminalStage: "interrupted_step_proof", privateText: "private backend prose" })).toEqual({ state: "exact", status: "skipped",
+      reasonCode: "active_reviewed_fill_unavailable", terminalStage: "interrupted_step_proof" })
+    for (const stage of ["database detail", "", 42, "settled_proof "]) {
+      expect(multipartTurnReturnvalueProjection({ status: "skipped", reasonCode: "active_reviewed_fill_unavailable", terminalStage: stage }))
+        .toEqual({ state: "invalid" })
+    }
+    expect(multipartTurnReturnvalueProjection({ status: "failed", terminalStage: "settled_proof" })).toEqual({ state: "invalid" })
   })
 
   it("rejects foreign linked rows and keeps the queue lookup unarmed", () => {
