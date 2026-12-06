@@ -8535,7 +8535,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           fillTurnId, workerTaskId, approvalId, constraintHash }) }])
 
         // The submitted receipt is durable while the original Root is still held by this exact live lease.
-        const [cutTurn, cutRoot, priorDispatches, historyBefore, finalCountBefore, terminalCountBefore] = await Promise.all([
+        const [cutTurn, cutRoot, priorDispatches, historyBefore, finalCountBefore, terminalCountBefore, sessionAtCut] = await Promise.all([
           testDb.agentTurn.findFirstOrThrow({ where: fillScope, select: { status: true, rootTaskId: true, leaseOwnerId: true,
             leaseVersion: true, leaseStartedAt: true, leaseExpiresAt: true, revision: true } }),
           testDb.subAgentTask.findFirstOrThrow({ where: { id: rootTaskId, rootTaskId, sessionId, turnId: fillTurnId,
@@ -8545,9 +8545,10 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           readReviewedFillHistory({ sessionId, turnId: fillTurnId }),
           testDb.agentItem.count({ where: { sessionId, turnId: fillTurnId, type: "agent_message", phase: "final_answer" } }),
           testDb.agentEvent.count({ where: { sessionId, turnId: fillTurnId, type: "turn.completed" } }),
+          testDb.agentSession.findFirstOrThrow({ where: { id: sessionId, userId }, select: { status: true } }),
         ])
         const priorDispatch = priorDispatches[0]
-        if (cutTurn.status !== "in_progress" || cutTurn.rootTaskId !== rootTaskId || !cutTurn.leaseOwnerId
+        if (cutTurn.status !== "in_progress" || cutTurn.rootTaskId !== rootTaskId || sessionAtCut.status !== "running" || !cutTurn.leaseOwnerId
           || cutTurn.leaseOwnerId !== activeFill.leaseOwnerId || cutTurn.leaseVersion !== activeFill.leaseVersion
           || !cutTurn.leaseStartedAt || !cutTurn.leaseExpiresAt || cutTurn.leaseExpiresAt <= new Date()
           || cutRoot.status !== "running" || cutRoot.attemptCount !== heldRoot?.attemptCount
