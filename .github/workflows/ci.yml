@@ -1486,7 +1486,7 @@ jobs:
           test "$AGENT_TURN_REDIS_TEST_DISPOSABLE" = "true"
           test "$REDIS_URL" = "$EXPECTED_REDIS_URL"
           test ! -e "$RESULT_PATH"
-          TEST_PATTERN='^recovers the same pre-model Step after a real ObjectiveStart Worker restart$'
+          TEST_PATTERN='recovers the same pre-model Step after a real ObjectiveStart Worker restart$'
           pnpm --filter @jobcopilot/worker exec vitest run --no-file-parallelism \
             src/runtime/subagents/task-graph-resume-pg.integration.test.ts \
             --testNamePattern="$TEST_PATTERN" --reporter=default --reporter=json --outputFile.json="$RESULT_PATH"
