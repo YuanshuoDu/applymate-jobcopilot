@@ -119,7 +119,8 @@ function createSqlFixture(ids: { turnId: string; sessionId: string; userId: stri
           || values.length !== 2 || values[0] !== TURN_DISPATCH_TOPIC || !Number.isInteger(values[1]) || Number(values[1]) < 1) {
           throw new Error("Queued Turn repair fixture expected the exact bounded unpublished-dispatch scan")
         }
-        if (state.turn.status === "queued" && state.outbox?.topic === TURN_DISPATCH_TOPIC && state.outbox.publishedAt === null) return none
+        if (state.turn.status !== "queued") return none
+        if (state.outbox?.topic === TURN_DISPATCH_TOPIC && state.outbox.publishedAt === null) return none
         throw new Error("Queued Turn repair fixture expected the already-pending exact dispatch")
       }
       if (normalizedSql.startsWith('SELECT turn."id" AS "turnId",turn."sessionId",session."userId" FROM "agent_outbox" AS receipt')) {
