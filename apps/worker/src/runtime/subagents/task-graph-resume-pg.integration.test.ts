@@ -17405,10 +17405,15 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       try {
         const snapshot = await pool!.query<{
           taskStatus: string; attemptCount: number; failureReason: string | null; leaseExpired: boolean
+          recoveryTaskRunning: boolean; recoverySessionRunnable: boolean; retryDue: boolean; rootRecoveryEligible: boolean
           latestStepStatus: string | null; latestStepAttempt: number | null
           attemptTwoStepCount: number; attemptTwoModelStartedCount: number; attemptTwoUnmatchedModelStartedCount: number
         }>(`SELECT task."status" AS "taskStatus", task."attemptCount", task."failureReason",
                    task."leaseExpiresAt" <= clock_timestamp() AS "leaseExpired",
+                   task."status" = 'running' AS "recoveryTaskRunning",
+                   (session."status" IN ('aborted', 'archived') OR ${RUNNABLE_SESSION}) AS "recoverySessionRunnable",
+                   (task."nextAttemptAt" IS NULL OR task."nextAttemptAt" <= clock_timestamp()) AS "retryDue",
+                   (${rootRecoveryEligibility}) AS "rootRecoveryEligible",
                    (SELECT step."status" FROM "agent_steps" AS step WHERE step."sessionId" = task."sessionId"
                     AND step."turnId" = task."turnId" AND step."taskId" = task."id" ORDER BY step."ordinal" DESC LIMIT 1) AS "latestStepStatus",
                    (SELECT step."attempt" FROM "agent_steps" AS step WHERE step."sessionId" = task."sessionId"
@@ -17506,6 +17511,13 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
           attemptTwoStepCount: boundedWorkerDiagnosticNumber(current.attemptTwoStepCount, 0, 100_000),
           attemptTwoModelStartedCount: boundedWorkerDiagnosticNumber(current.attemptTwoModelStartedCount, 0, 100_000),
           attemptTwoUnmatchedModelStartedCount: boundedWorkerDiagnosticNumber(current.attemptTwoUnmatchedModelStartedCount, 0, 100_000),
+          recoveryCandidate: {
+            taskRunning: current.recoveryTaskRunning === true,
+            sessionRunnable: current.recoverySessionRunnable === true,
+            leaseExpired: current.leaseExpired === true,
+            retryDue: current.retryDue === true,
+            rootEligible: current.rootRecoveryEligible === true,
+          },
           dispatch: { attemptCount: dispatchCount, published, generation, exactQueueJob, state: dispatchState, queueLock },
           historyReference: {
             exactScopedReferencePresent: references.rows[0]?.count === 1,
