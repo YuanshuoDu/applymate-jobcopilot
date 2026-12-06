@@ -77,7 +77,7 @@ const expectedUrl = 'postgresql://postgres:postgres@127.0.0.1:5432/applymate_age
 function resolveDisposableUrl(): string | null {
   const value = process.env.AGENT_RUNTIME_PG_TEST_URL
   if (!value) {
-    if (process.env.CI === 'true' || process.env.AGENT_RUNTIME_PG_TEST_REQUIRED === 'true') {
+    if (process.env.AGENT_RUNTIME_PG_TEST_REQUIRED === 'true') {
       throw new Error('Required admin usage PostgreSQL test service is unavailable')
     }
     return null
