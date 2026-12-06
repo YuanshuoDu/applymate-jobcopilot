@@ -93,6 +93,18 @@ describe("interactive discovery completed-batch causal proof", () => {
     await expect(readInteractiveDiscoveryStepItems(client as never, scope, "step-1")).resolves.toBeNull()
   })
 
+  it("reports only a fixed category when the causal item query fails and rethrows unchanged", async () => {
+    const error = Object.assign(new Error("private query and row detail"), { name: "PostgresError", code: "42804" })
+    const query = vi.fn(async () => { throw error })
+    const report = vi.fn()
+    await expect(readInteractiveDiscoveryStepItems({ query } as never, scope, "step-1", report)).rejects.toBe(error)
+    expect(report.mock.calls).toEqual([[
+      "causal_items_query_started",
+    ], ["causal_items_query_failed_database_type_mismatch"]])
+    expect(JSON.stringify(report.mock.calls)).not.toContain("private")
+    expect(JSON.stringify(report.mock.calls)).not.toContain("42804")
+  })
+
   it("accepts exact loaded tool rows while keeping their bodies out of the proof comparison", () => {
     const call = { id: "call-item", stepId: "step-1", taskId: scope.rootTaskId, type: "tool_call", status: "completed", phase: null, revision: 2 }
     const result = { ...call, id: "result-item", type: "tool_result" }

@@ -13,6 +13,10 @@ const recoveryStages = new Set(["state_loader_entered", "state_loader_returned",
   "context_binding_mismatch", "step_write_conflict", "step_event_conflict", "tool_batch_recovered", "pre_model_resume_rejected",
   "session_lock_started", "turn_lock_started", "admission_check_started", "root_fence_read_started", "step_fence_read_started",
   "causal_items_query_started", "causal_events_query_started", "causal_proof_evaluation_started", "context_binding_read_started",
+  ...["database_undefined_column", "database_undefined_relation", "database_undefined_function", "database_type_mismatch", "database_syntax",
+    "database_constraint", "database_authorization", "database_transaction", "database_connection", "database_resource",
+    "database_cancelled", "database_other", "database_client", "driver_closed", "driver_connection", "driver_timeout", "driver_aborted", "other"]
+    .map(category => `causal_items_query_failed_${category}`),
   "step_update_started", "step_event_append_started",
   "state_load_failed", "state_loaded"])
 

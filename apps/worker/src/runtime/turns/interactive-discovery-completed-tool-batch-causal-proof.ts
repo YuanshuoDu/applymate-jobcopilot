@@ -1,4 +1,5 @@
 import type pg from "pg"
+import { classifyInteractiveDiscoveryCausalQueryFailure, type InteractiveDiscoveryCausalQueryFailureCategory } from "./interactive-discovery-causal-query-error.js"
 
 type Row = Record<string, unknown>
 type Scope = Readonly<{ userId: string; sessionId: string; turnId: string; rootTaskId: string }>
@@ -23,6 +24,7 @@ export type InteractiveDiscoveryRecoveryStage =
   | "tool_batch_proof_rejected" | InteractiveDiscoveryCompletedToolBatchProofRejection | "context_binding_mismatch" | "step_write_conflict" | "step_event_conflict" | "tool_batch_recovered" | "pre_model_resume_rejected" | "state_load_failed" | "state_loaded" | "state_loader_entered" | "state_loader_returned"
   | "session_lock_started" | "turn_lock_started" | "admission_check_started" | "root_fence_read_started" | "step_fence_read_started"
   | "causal_items_query_started" | "causal_events_query_started" | "causal_proof_evaluation_started" | "context_binding_read_started"
+  | `causal_items_query_failed_${InteractiveDiscoveryCausalQueryFailureCategory}`
   | "step_update_started" | "step_event_append_started"
 export function safeInteractiveDiscoveryRecoveryReporter(callback?: (stage: InteractiveDiscoveryRecoveryStage) => unknown): (stage: InteractiveDiscoveryRecoveryStage) => void {
   return stage => { try { void Promise.resolve(callback?.(stage)).catch(() => undefined) } catch { /* Diagnostics never change recovery. */ } }
@@ -55,8 +57,9 @@ export function interactiveDiscoveryItemEventMatchesScope(event: Row, type: stri
 /** Read only item identity for one locked Step; never load item bodies. */
 export async function readInteractiveDiscoveryStepItems(client: Client, scope: Scope, stepId: string,
   reportStage?: (stage: InteractiveDiscoveryRecoveryStage) => unknown): Promise<Row[] | null> {
-  safeInteractiveDiscoveryRecoveryReporter(reportStage)("causal_items_query_started")
-  const result = await client.query<Row>(`SELECT item."id", item."stepId", item."taskId", item."type", item."status", item."phase", item."revision",
+  const report = safeInteractiveDiscoveryRecoveryReporter(reportStage); report("causal_items_query_started")
+  let rows: Row[]
+  try { rows = (await client.query<Row>(`SELECT item."id", item."stepId", item."taskId", item."type", item."status", item."phase", item."revision",
       CASE WHEN item."type"='subagent_activity' THEN item."content"->>'operation' END AS "activityOperation",
       CASE WHEN item."type"='subagent_activity' THEN jsonb_typeof(item."content")='object'
         AND item."content" - ARRAY['operation','data'] = '{}'::jsonb
@@ -73,8 +76,9 @@ export async function readInteractiveDiscoveryStepItems(client: Client, scope: S
     JOIN "agent_steps" AS proof_step ON proof_step."id"=$5 AND proof_step."sessionId"=$2 AND proof_step."turnId"=$3
       AND proof_step."taskId"=$4 AND proof_step."attempt"=1
     WHERE item."sessionId"=$2 AND item."turnId"=$3 AND item."stepId"=$5
-    ORDER BY item."createdAt" ASC, item."id" ASC LIMIT 259`, [scope.userId, scope.sessionId, scope.turnId, scope.rootTaskId, stepId])
-  return result.rows.length > MAX_STEP_ITEMS ? null : result.rows
+    ORDER BY item."createdAt" ASC, item."id" ASC LIMIT 259`, [scope.userId, scope.sessionId, scope.turnId, scope.rootTaskId, stepId])).rows }
+  catch (error) { report(`causal_items_query_failed_${classifyInteractiveDiscoveryCausalQueryFailure(error)}`); throw error }
+  return rows.length > MAX_STEP_ITEMS ? null : rows
 }
 
 /** Read only event identity and lineage for one locked Step; never load event bodies. */
@@ -106,8 +110,7 @@ export async function readInteractiveDiscoveryStepCausalProof(client: Client, sc
   reportStage?: (stage: InteractiveDiscoveryRecoveryStage) => unknown) {
   const report = safeInteractiveDiscoveryRecoveryReporter(reportStage)
   const items = await readInteractiveDiscoveryStepItems(client, scope, stepId, report)
-  if (!items) return null
-  const events = await readInteractiveDiscoveryStepCausalEvents(client, scope, stepId, report)
+  if (!items) return null; const events = await readInteractiveDiscoveryStepCausalEvents(client, scope, stepId, report)
   return events ? { items, events } : null
 }
 

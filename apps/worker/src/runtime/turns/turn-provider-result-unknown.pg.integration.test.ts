@@ -3,7 +3,7 @@ import { createRequire } from "node:module"
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process"
 import { fileURLToPath } from "node:url"
 import { Pool } from "pg"
-import { afterAll, beforeAll, describe, expect, it } from "vitest"
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
 import { recoverTurnQueue } from "./recovery-scanner.js"
 import { claimTurnLease } from "./lease.js"
 import { recoverProviderResultUnknown } from "./turn-provider-result-unknown-recovery.js"
@@ -62,6 +62,10 @@ const safeCompletedRecoveryStages = new Set(["state_loader_entered", "state_load
   "tool_batch_result_item_rejected", "tool_batch_item_lifecycle_rejected", "tool_batch_causal_chain_rejected", "tool_batch_close_evidence_rejected",
   "session_lock_started", "turn_lock_started", "admission_check_started", "root_fence_read_started", "step_fence_read_started",
   "causal_items_query_started", "causal_events_query_started", "causal_proof_evaluation_started", "context_binding_read_started",
+  ...["database_undefined_column", "database_undefined_relation", "database_undefined_function", "database_type_mismatch", "database_syntax",
+    "database_constraint", "database_authorization", "database_transaction", "database_connection", "database_resource",
+    "database_cancelled", "database_other", "database_client", "driver_closed", "driver_connection", "driver_timeout", "driver_aborted", "other"]
+    .map(category => `causal_items_query_failed_${category}`),
   "step_update_started", "step_event_append_started",
   "context_binding_mismatch", "step_write_conflict", "step_event_conflict", "tool_batch_recovered", "pre_model_resume_rejected", "state_load_failed", "state_loaded"])
 const safeCompletedRecoveryFailures = new Set(["database_undefined_column", "database_undefined_relation", "database_type_mismatch", "database_syntax",
@@ -276,6 +280,20 @@ async function waitForExpiry(pool: Pool, turnId: string): Promise<void> {
 }
 
 describe("completed provider tool batch failure diagnostics", () => {
+  it("prints only allowlisted causal item query categories through the fixture reporter", async () => {
+    const supportPath: string = "./turn-provider-result-unknown-process.fixture-support.mjs"
+    const support = await import(supportPath) as unknown as {
+      reportCompletedToolRecoveryStage(mode: string, stage: string): void
+    }
+    const output = vi.spyOn(process.stdout, "write").mockImplementation(() => true)
+    try {
+      support.reportCompletedToolRecoveryStage("recover-completed-tools", "causal_items_query_failed_database_type_mismatch")
+      support.reportCompletedToolRecoveryStage("recover-completed-tools", "causal_items_query_failed_private")
+      expect(output).toHaveBeenCalledTimes(1)
+      expect(output).toHaveBeenCalledWith("COMPLETED_TOOL_RECOVERY_STAGE causal_items_query_failed_database_type_mismatch\n")
+    } finally { output.mockRestore() }
+  })
+
   it("keeps failure reports to fixed stage, error-name, SQLSTATE classes, and bounded worker phases", () => {
     const privateText = "private-error-text-and-query"
     const cause = Object.assign(new Error(privateText), { code: "23505" })
