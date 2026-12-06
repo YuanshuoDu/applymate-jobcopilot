@@ -149,7 +149,7 @@ describe("reviewed private transport handoff", () => {
       expect(runApplyBrowserStrategy).not.toHaveBeenCalled();
       expect(persistApplyJobOutcome).not.toHaveBeenCalled();
       expect(evaluateUnattendedApplyControl).toHaveBeenCalledWith(privatePool, applyUrl, "owner");
-      expect(applicationTaskStillActive).toHaveBeenCalledWith(privatePool, "task", "owner", "job", "submit", scope);
+      expect(applicationTaskStillActive).toHaveBeenCalledWith(privatePool, "task", "owner", "job", "submit", context.submissionIdentity);
       expect(getPool).not.toHaveBeenCalled();
       await expect(runCompletedFillBrowserSession(context, options)).resolves.toEqual(unverified);
       expect(withCloakContext).toHaveBeenCalledOnce();

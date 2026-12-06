@@ -165,7 +165,7 @@ function fixture(order: "stop-first" | "grant-first", overrides: Record<string, 
       await runSettlement()
     }, readDisposition: () => disposition }
   })
-  const controller = createGuardedCompletedFillFixtureController({ order, queue, coordinates: coords, socketPath, ca, report, ...overrides })
+  const controller = createGuardedCompletedFillFixtureController({ order, queue, pool: mocks.getPool(), coordinates: coords, socketPath, ca, report, ...overrides })
   controllers.push(controller)
   const onReady = () => mocks.admit.mock.calls[0]?.[0].onReady(ready) as Promise<void>
   return { controller, worker, queue, job, report, handle, original, originalPreparation, runSettlement, onReady, loop, arm }

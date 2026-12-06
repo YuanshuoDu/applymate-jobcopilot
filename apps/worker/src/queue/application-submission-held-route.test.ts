@@ -19,9 +19,13 @@ vi.mock("../db/application-submission-stop-state.js", () => ({
   recordApplicationSubmissionStopStage: mocks.recordStage,
   hasExactApplicationSubmissionDispatchGrantWithClient: mocks.hasGrant,
 }))
-vi.mock("../runtime/interrupt/application-submission-start-gate.js", () => ({
-  createApplicationSubmissionStartGate: mocks.startGate,
-}))
+vi.mock("../runtime/interrupt/application-submission-start-gate.js", async original => {
+  const actual = await original<typeof import("../runtime/interrupt/application-submission-start-gate.js")>()
+  return { ...actual, createApplicationSubmissionStartGate: (...args: Parameters<typeof actual.createApplicationSubmissionStartGate>) => {
+    mocks.startGate(...args)
+    return actual.createApplicationSubmissionStartGate(...args)
+  } }
+})
 
 const identity = {
   userId: "owner", sessionId: "session", jobId: "job", fillTurnId: "fill",
@@ -39,10 +43,13 @@ function deferred<T>() {
   return { promise, resolve }
 }
 
+function transactionResult(statement: string) {
+  const command = /^(BEGIN|COMMIT|ROLLBACK)(?:\s|$)/.exec(statement)?.[1] ?? "SELECT 1"
+  return { command, rows: [] }
+}
+
 function client() {
-  const query = vi.fn<(statement: string, values?: unknown[]) => Promise<unknown>>().mockImplementation(async statement => ({
-    command: statement === "BEGIN" || statement === "COMMIT" || statement === "ROLLBACK" ? statement : "SELECT 1", rows: [],
-  }))
+  const query = vi.fn<(statement: string, values?: unknown[]) => Promise<unknown>>().mockImplementation(async statement => transactionResult(statement))
   return { query, release: vi.fn() }
 }
 
@@ -79,7 +86,7 @@ beforeEach(() => {
   mocks.markStarted.mockResolvedValue("started")
   mocks.recordStage.mockResolvedValue("recorded")
   mocks.hasGrant.mockResolvedValue(true)
-  mocks.startGate.mockReturnValue({ arm: vi.fn().mockResolvedValue("inactive"), grant: vi.fn() })
+  mocks.startGate.mockReset()
 })
 
 describe("private completed-Fill pool selection", () => {
@@ -111,10 +118,10 @@ describe("private completed-Fill pool selection", () => {
 describe("the staged route uses the real arm, grant and held acknowledgement coordinators", () => {
   it("publishes the local ACK after the actual held commit and browser abort settle", async () => {
     const test = fixture()
-    const commit = deferred<void>(), committing = deferred<void>()
+    const commit = deferred<{ command: string }>(), committing = deferred<void>()
     const abort = deferred<void>(), aborting = deferred<void>()
     test.hold.query.mockImplementation(statement => {
-      if (statement !== "COMMIT") return Promise.resolve({})
+      if (statement !== "COMMIT") return Promise.resolve(transactionResult(statement))
       committing.resolve(undefined)
       return commit.promise
     })
@@ -139,7 +146,7 @@ describe("the staged route uses the real arm, grant and held acknowledgement coo
     expect(test.state.submissionRequestStarted).toBe(false)
     expect(test.outcome()).toBeNull()
 
-    commit.resolve(undefined)
+    commit.resolve({ command: "COMMIT" })
     await aborting.promise
     expect(test.state.submissionRequestStarted).toBe(false)
     expect(test.outcome()).toBeNull()
@@ -212,7 +219,7 @@ describe("the staged route uses the real arm, grant and held acknowledgement coo
         const failedTransaction = fault === "ambiguous arm commit" ? test.arm : fault === "ambiguous grant commit" ? test.grant : test.hold
         failedTransaction.query.mockImplementation(async statement => {
           if (statement === "COMMIT") throw new Error("unconfirmed commit")
-          return {}
+          return transactionResult(statement)
         })
       }
 

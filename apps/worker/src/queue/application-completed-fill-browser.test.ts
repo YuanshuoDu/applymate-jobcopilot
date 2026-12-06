@@ -287,7 +287,7 @@ describe("staged browser settlement", () => {
   it.each([false, true])("joins the held commit and browser abort after native completion (reject=%s)", async reject => {
     const test = fixture()
     test.click({ reject })
-    const committing = deferred<void>(), commit = deferred<void>()
+    const committing = deferred<void>(), commit = deferred<{ command: string }>()
     test.holdClient.query.mockImplementation(statement => {
       if (statement !== "COMMIT") return Promise.resolve({ command: statement === "BEGIN" || statement === "ROLLBACK" ? statement : "SELECT 1", rows: [] })
       committing.resolve(undefined)
@@ -329,7 +329,7 @@ describe("staged browser settlement", () => {
     expect(test.routeContinue).not.toHaveBeenCalled()
     expect(test.prepareHeld).toHaveBeenCalledOnce()
 
-    commit.resolve(undefined)
+    commit.resolve({ command: "COMMIT" })
     await aborting.promise
     expect(test.observeReceipt).not.toHaveBeenCalled()
     aborted.resolve(undefined)

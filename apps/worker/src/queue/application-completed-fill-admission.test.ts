@@ -54,7 +54,7 @@ const unavailable = { name: "UnrecoverableError", message: "completed_fill_admis
 function bind() {
   const onReady = vi.fn<Parameters<typeof createCompletedFillAdmission>[0]["onReady"]>().mockResolvedValue(undefined)
   const isQueuePaused = vi.fn<() => Promise<boolean>>().mockResolvedValue(false)
-  const admission = createCompletedFillAdmission({ target, onReady })
+  const admission = createCompletedFillAdmission({ target, pool: mocks.pool, onReady })
   const processor = createCompletedFillJobProcessor(admission, isQueuePaused)
   const moveToDelayed = vi.fn<Job<ApplyTaskPayload>["moveToDelayed"]>().mockResolvedValue(undefined)
   const job = {
@@ -118,7 +118,7 @@ describe("private completed Fill admission", () => {
   it("accepts only the registered admission object and requires its handler", async () => {
     const { admission, job, onReady, isQueuePaused } = bind()
     const forged = { ...admission }
-    const incomplete = createCompletedFillAdmission({ target, onReady: undefined as never })
+    const incomplete = createCompletedFillAdmission({ target, pool: mocks.pool, onReady: undefined as never })
     for (const candidate of [forged, incomplete]) {
       const processor = createCompletedFillJobProcessor(candidate, isQueuePaused)
       await expect(processor(job as unknown as Job<ApplyTaskPayload>, ownerToken)).rejects.toMatchObject(unavailable)
@@ -149,7 +149,7 @@ describe("private completed Fill admission", () => {
   it("snapshots the target before later mutation by its owner", async () => {
     const original = { ...target, submitPayload: { ...target.submitPayload } }
     const onReady = vi.fn().mockResolvedValue(undefined)
-    const admission = createCompletedFillAdmission({ target: original, onReady })
+    const admission = createCompletedFillAdmission({ target: original, pool: mocks.pool, onReady })
     Object.assign(original.submitPayload, { receiptId: "changed-approval", applyUrl: "https://unrelated.invalid" })
     Object.assign(original, { workerTaskId: "different-job" })
     const { job } = bind()

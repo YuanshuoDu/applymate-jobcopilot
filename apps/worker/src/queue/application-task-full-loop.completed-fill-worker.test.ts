@@ -138,7 +138,7 @@ describe("guarded completed Fill fixture Worker", () => {
     expect(test.completedFillQueue.getJobCounts).toHaveBeenCalledExactlyOnceWith("waiting", "paused", "active", "delayed", "prioritized", "waiting-children")
     expect(test.getLock).toHaveBeenCalledExactlyOnceWith(`bull:apply-completed-fill-v1:${test.target.workerTaskId}:lock`)
     const selected = mocks.admit.mock.calls[0]?.[0]
-    expect(selected).toEqual({ target: test.target, onReady: test.onReady })
+    expect(selected).toEqual({ target: test.target, pool: mocks.pool, onReady: test.onReady })
     expect(selected.target).not.toBe(test.target)
     expect(Object.isFrozen(selected.target)).toBe(true)
     expect(Object.isFrozen(selected.target.submitPayload)).toBe(true)

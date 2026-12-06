@@ -12,7 +12,7 @@ const mocks = vi.hoisted(() => {
   const client = { query: vi.fn(), release: vi.fn() }
   const pool = { connect: vi.fn(async () => client) }
   return {
-    client, pool, getPool: vi.fn(() => pool), queued: vi.fn(), postClaim: vi.fn(), claim: vi.fn(), load: vi.fn(),
+    client, pool, getPool: vi.fn(() => pool), queued: vi.fn(), postClaim: vi.fn(), claim: vi.fn(), fence: vi.fn(), load: vi.fn(),
     control: vi.fn(), lifecycle: vi.fn(), finalize: vi.fn(), failure: vi.fn(), unlink: vi.fn(), stopProbe: vi.fn(),
   }
 })
@@ -23,7 +23,9 @@ vi.mock("../db/reviewed-application-submit-pre-arm.js", () => ({
   inspectQueuedReviewedSubmissionReadiness: mocks.queued,
   inspectApprovedReviewedSubmissionStart: mocks.postClaim,
 }))
-vi.mock("../db/submission-guard.js", () => ({ claimUnattendedSubmissionWithClient: mocks.claim }))
+vi.mock("../db/submission-guard.js", () => ({
+  claimUnattendedSubmissionWithClient: mocks.claim, withExactSubmissionClientWrite: mocks.fence,
+}))
 vi.mock("../rate-limit.js", () => ({ checkRateLimit: vi.fn(async () => ({ allowed: true })) }))
 vi.mock("./unattended-apply-control.js", () => ({ evaluateUnattendedApplyControl: mocks.control }))
 vi.mock("./apply-job-finalization.js", () => ({
@@ -61,7 +63,7 @@ function bind(
   const job = { id: target.workerTaskId, data } as unknown as Job<ApplyTaskPayload>
   let outcome: CompletedFillWorkerPreparation | undefined
   let originalScope: Readonly<ApplicationSubmissionStartScope> | undefined
-  const admission = createCompletedFillAdmission({ target, async onReady(scope) {
+  const admission = createCompletedFillAdmission({ target, pool: mocks.pool, async onReady(scope) {
     originalScope = scope
     if (onReady) await onReady(scope)
     else outcome = await prepareCompletedFillWorkerContext(scope, undefined, observeMilestone)
@@ -78,6 +80,7 @@ beforeEach(() => {
   mocks.queued.mockReset().mockResolvedValue({ kind: "ready" })
   mocks.postClaim.mockReset().mockResolvedValue(approved)
   mocks.claim.mockReset().mockResolvedValue("claimed")
+  mocks.fence.mockReset().mockImplementation(async (_client, _scope, _phase, write) => ({ kind: "current", value: await write() }))
   mocks.load.mockReset().mockResolvedValue(reviewedTask)
   mocks.control.mockReset().mockResolvedValue(allowed)
   mocks.lifecycle.mockReset().mockReturnValue(lifecycle)

@@ -6,12 +6,14 @@ import { COMPLETED_FILL_DISPATCH_TOPIC, type CompletedFillDispatchTarget } from 
 import { completedFillQueueClaimIdentities } from "./application-completed-fill-outbox.js"
 import type { SubmitOutboxIntent } from "./application-submit-outbox-terminal-recovery.js"
 
-const mocks = vi.hoisted(() => ({ queued: vi.fn(), post: vi.fn(), claim: vi.fn(), fence: vi.fn(), bind: vi.fn(), ledger: vi.fn(), selection: vi.fn() }))
+const mocks = vi.hoisted(() => ({ queued: vi.fn(), post: vi.fn(), claim: vi.fn(), fence: vi.fn(), bind: vi.fn(), ledger: vi.fn(), selection: vi.fn(), dispatchState: vi.fn() }))
 vi.mock("../db/reviewed-application-submit-pre-arm.js", () => ({
   inspectQueuedReviewedSubmissionReadiness: mocks.queued, inspectApprovedReviewedSubmissionStart: mocks.post,
 }))
 vi.mock("../db/reviewed-application-submit-material.js", () => ({ createCompletedFillSubmitReservationBinding: mocks.bind, readReviewedApplicationSubmitSelection: mocks.selection }))
-vi.mock("../db/application-completed-fill-execution-ledger.js", () => ({ claimCompletedFillExecutionWithClient: mocks.ledger }))
+vi.mock("../db/application-completed-fill-execution-ledger.js", () => ({
+  claimCompletedFillExecutionWithClient: mocks.ledger, readCompletedFillDispatchStateWithClient: mocks.dispatchState,
+}))
 vi.mock("../db/submission-guard.js", () => ({
   claimUnattendedSubmissionWithClient: mocks.claim, withExactSubmissionClientWrite: mocks.fence,
 }))
@@ -63,6 +65,7 @@ beforeEach(() => {
   mocks.claim.mockResolvedValue("claimed")
   mocks.bind.mockReturnValue(binding)
   mocks.ledger.mockResolvedValue(true); mocks.selection.mockResolvedValue({ kind: "selected", sourceTurnId: "source" })
+  mocks.dispatchState.mockResolvedValue({ executionState: "queued", dispatchState: "published", sourcePublished: true })
   mocks.fence.mockImplementation(async (_client, _scope, _phase, write) => ({ kind: "current", value: await write() }))
 })
 
