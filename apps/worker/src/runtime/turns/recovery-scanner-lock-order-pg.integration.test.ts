@@ -95,6 +95,14 @@ describeWithPostgres("Turn dispatch and claim lock order on disposable PostgreSQ
         "idempotencyKey" text NOT NULL UNIQUE, "payload" jsonb NOT NULL,
         "publishedAt" timestamptz, "lastError" text, "attemptCount" integer NOT NULL DEFAULT 0
       )`)
+      // Ordinary Turn claim now proves there is no linked reviewed Fill submission generation.
+      await client.query(`CREATE TABLE "application_tasks" (
+        "id" text PRIMARY KEY, "userId" text NOT NULL, "sessionId" text,
+        "fillTurnId" text, "fillTurnSessionId" text, "fillTurnUserId" text
+      )`)
+      await client.query(`CREATE TABLE "application_task_events" (
+        "id" text PRIMARY KEY, "taskId" text NOT NULL, "type" text NOT NULL
+      )`)
     } finally {
       client.release()
     }
