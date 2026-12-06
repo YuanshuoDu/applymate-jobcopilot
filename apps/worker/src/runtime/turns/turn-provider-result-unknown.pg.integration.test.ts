@@ -67,6 +67,73 @@ const safeCompletedRecoveryStages = new Set(["state_loader_entered", "state_load
 const safeCompletedRecoveryFailures = new Set(["database_undefined_column", "database_undefined_relation", "database_type_mismatch", "database_syntax",
   "database_constraint", "database_authorization", "database_transaction", "database_schema", "database_other", "persistence_conflict", "step_conflict", "step_event_conflict", "provider_result_unknown", "commit_unconfirmed",
   "pre_model_resume_rejected", "turn_not_owned", "turn_input_invalid", "error"])
+const safeCompletedBatchFailureStages = new Set(["user_row_write", "session_row_write", "start_command", "start_readback", "initial_dispatch",
+  "first_worker_durable_batch", "cut_readback", "cut_assertions", "commentary_readback", "commentary_assertions", "binding_readback",
+  "binding_assertions", "worker_one_kill", "lease_expiry", "recovery_dispatch", "recovery_worker_start", "restored_context",
+  "restored_step_readback", "completion_event_readback", "step_close_readback", "queue_empty", "recovery_worker_stop"])
+const safeCompletedBatchFailureNames = new Set(["AssertionError", "Error", "TypeError", "RangeError", "ReferenceError", "SyntaxError",
+  "AggregateError", "TimeoutError", "PrismaClientKnownRequestError", "PrismaClientInitializationError", "DatabaseError", "PostgresError", "other"])
+const safeCompletedBatchSqlStateCategories = new Set(["none", "undefined_column", "undefined_table", "undefined_function", "syntax_or_access",
+  "constraint_violation", "data_exception", "transaction_rollback", "connection_exception", "resource_limit", "cancelled", "other_sqlstate",
+  "database_client", "non_sqlstate_code"])
+function safeCompletedBatchSqlStateCategory(value: unknown, errorName: string): string {
+  if (typeof value !== "string" || value.length === 0) return "none"
+  if (/^P\d{4}$/.test(value) && (errorName === "PrismaClientKnownRequestError" || errorName === "PrismaClientInitializationError")) return "database_client"
+  if (!/^[0-9A-Z]{5}$/.test(value)) return "non_sqlstate_code"
+  if (value === "42703") return "undefined_column"
+  if (value === "42P01") return "undefined_table"
+  if (value === "42883") return "undefined_function"
+  if (value === "42601") return "syntax_or_access"
+  if (value.startsWith("23")) return "constraint_violation"
+  if (value.startsWith("22")) return "data_exception"
+  if (value.startsWith("40")) return "transaction_rollback"
+  if (value.startsWith("08")) return "connection_exception"
+  if (value.startsWith("53")) return "resource_limit"
+  if (value.startsWith("57")) return "cancelled"
+  return "other_sqlstate"
+}
+function safeCompletedBatchErrorName(value: unknown): string {
+  const name = value && typeof value === "object" && "name" in value ? (value as { name?: unknown }).name : undefined
+  return typeof name === "string" && safeCompletedBatchFailureNames.has(name) ? name : "other"
+}
+function safeCompletedBatchChildDiagnostic(label: "initial" | "recovery", child: Child | undefined) {
+  if (!child) return { label, present: false }
+  const stderrText = child.errors.slice(0, 32).join("\n")
+  const sqlStateMatch = /(?:sqlstate|code)\s*[\[=: ]\s*([0-9A-Z]{5})/i.exec(stderrText)
+  const errorLine = child.errors.find(line => /^[A-Za-z][A-Za-z0-9]*:/.test(line))
+  const errorName = errorLine ? safeCompletedBatchErrorName({ name: errorLine.slice(0, errorLine.indexOf(":")) }) : "none"
+  const recoveryFailures = child.lines.flatMap(line => {
+    const match = /^COMPLETED_TOOL_RECOVERY_FAILURE ([a-z_]+)$/.exec(line)
+    return match && safeCompletedRecoveryFailures.has(match[1]!) ? [match[1]!] : []
+  }).slice(0, 4)
+  const ackFailures = child.lines.filter(line => safeAckFailures.has(line)).slice(0, 4)
+  return {
+    label, present: true,
+    exit: child.exitCode === null ? "running" : child.exitCode === 0 ? "zero" : "nonzero",
+    signal: child.signalCode === null ? "none" : child.signalCode === "SIGKILL" ? "sigkill" : "other",
+    stderrLineCount: Math.min(child.errors.length, 32), errorName,
+    sqlStateCategory: sqlStateMatch ? safeCompletedBatchSqlStateCategory(sqlStateMatch[1], errorName) : "none",
+    recoveryFailures, ackFailures,
+    recoveryPhases: observedCompletedRecoveryPhases(child).slice(0, 8),
+    recoveryStages: observedCompletedRecoveryStages(child).slice(0, 12),
+  }
+}
+function completedBatchFailureDiagnostic(stage: string, error: unknown, initial: Child | undefined, recovery: Child | undefined) {
+  const source = error && typeof error === "object" ? error as { code?: unknown; cause?: unknown } : undefined
+  const cause = source?.cause && typeof source.cause === "object" ? source.cause as { code?: unknown } : undefined
+  const errorName = safeCompletedBatchErrorName(error)
+  const causeErrorName = safeCompletedBatchErrorName(source?.cause)
+  const sqlStateCategory = safeCompletedBatchSqlStateCategory(source?.code, errorName)
+  const causeSqlStateCategory = safeCompletedBatchSqlStateCategory(cause?.code, causeErrorName)
+  const isDatabaseCategory = (category: string) => category !== "none" && category !== "non_sqlstate_code"
+  const failureKind = errorName === "AssertionError" ? "assertion"
+    : isDatabaseCategory(sqlStateCategory) || isDatabaseCategory(causeSqlStateCategory) ? "database" : errorName === "TimeoutError" ? "timeout" : "runtime"
+  return {
+    stage: safeCompletedBatchFailureStages.has(stage) ? stage : "other",
+    errorName, failureKind, sqlStateCategory, causeSqlStateCategory,
+    children: [safeCompletedBatchChildDiagnostic("initial", initial), safeCompletedBatchChildDiagnostic("recovery", recovery)],
+  }
+}
 type Prisma = { $disconnect(): Promise<void> }
 type Start = { start(input: { sessionId: string; userId: string; clientMessageId: string; source: "user"; objective: string;
   content: readonly { type: "text"; text: string }[]; verificationRequirements: { schemaVersion: "agent-harness.v2.objective-requirements.v1";
@@ -94,7 +161,7 @@ async function createStartCommand() {
   } catch (error) { await prisma.$disconnect(); throw error }
 }
 
-type Child = ChildProcessWithoutNullStreams & { lines: string[] }
+type Child = ChildProcessWithoutNullStreams & { lines: string[]; errors: string[] }
 function startProcess(mode: string, input: unknown): Child {
   const child = spawn(process.execPath, ["--import", "tsx", fixturePath, mode, JSON.stringify(input)], {
     cwd: workerCwd,
@@ -111,7 +178,10 @@ function startProcess(mode: string, input: unknown): Child {
     stdio: ["pipe", "pipe", "pipe"],
   }) as Child
   child.lines = []
+  child.errors = []
   let buffer = ""
+  let stderrBuffer = ""
+  let stderrBytes = 0
   child.stdout.setEncoding("utf8")
   child.stdout.on("data", (chunk: string) => {
     buffer += chunk
@@ -119,7 +189,19 @@ function startProcess(mode: string, input: unknown): Child {
     buffer = parts.pop() ?? ""
     child.lines.push(...parts.map(line => line.trim()).filter(Boolean))
   })
-  child.stderr.resume()
+  child.stderr.setEncoding("utf8")
+  child.stderr.on("data", (chunk: string) => {
+    if (stderrBytes >= 16_384) return
+    const boundedChunk = chunk.slice(0, 16_384 - stderrBytes)
+    stderrBytes += boundedChunk.length
+    stderrBuffer += boundedChunk
+    const parts = stderrBuffer.split("\n")
+    stderrBuffer = parts.pop() ?? ""
+    if (child.errors.length < 32) child.errors.push(...parts.slice(0, 32 - child.errors.length).map(line => line.slice(0, 512)))
+  })
+  child.stderr.on("end", () => {
+    if (stderrBuffer && child.errors.length < 32) child.errors.push(stderrBuffer.slice(0, 512))
+  })
   return child
 }
 
@@ -192,6 +274,40 @@ async function waitForExpiry(pool: Pool, turnId: string): Promise<void> {
   }
   throw new Error("Turn lease did not expire")
 }
+
+describe("completed provider tool batch failure diagnostics", () => {
+  it("keeps failure reports to fixed stage, error-name, SQLSTATE classes, and bounded worker phases", () => {
+    const privateText = "private-error-text-and-query"
+    const cause = Object.assign(new Error(privateText), { code: "23505" })
+    const error = Object.assign(new Error(privateText, { cause }), { code: "42703" })
+    const child = {
+      lines: ["COMPLETED_TOOL_RECOVERY_PHASE model_factory_called", "COMPLETED_TOOL_RECOVERY_STAGE tool_batch_recovered"],
+      errors: [`PostgresError: ${privateText}`, "database code 42P01"], exitCode: null, signalCode: null,
+    } as unknown as Child
+    const projected = completedBatchFailureDiagnostic("cut_readback", error, child, undefined)
+
+    expect(projected).toEqual({
+      stage: "cut_readback", errorName: "Error", failureKind: "database", sqlStateCategory: "undefined_column",
+      causeSqlStateCategory: "constraint_violation",
+      children: [{ label: "initial", present: true, exit: "running", signal: "none", stderrLineCount: 2,
+        errorName: "PostgresError", sqlStateCategory: "undefined_table", recoveryFailures: [], ackFailures: [], recoveryPhases: ["model_factory_called"],
+        recoveryStages: ["tool_batch_recovered"] }, { label: "recovery", present: false }],
+    })
+    expect(JSON.stringify(projected)).not.toContain(privateText)
+    expect(JSON.stringify(projected)).not.toContain("42703")
+    expect(JSON.stringify(projected)).not.toContain("42P01")
+    expect(safeCompletedBatchSqlStateCategory("P0001", "PostgresError")).toBe("other_sqlstate")
+    expect(safeCompletedBatchSqlStateCategory("P2025", "PrismaClientKnownRequestError")).toBe("database_client")
+  })
+
+  it("maps unknown names and non-SQLSTATE codes to closed diagnostic values", () => {
+    const projected = completedBatchFailureDiagnostic("private-stage", Object.assign(new Error("private"), { name: "PrivateError", code: "secret-code" }), undefined, undefined)
+    expect(projected).toEqual({ stage: "other", errorName: "other", failureKind: "runtime", sqlStateCategory: "non_sqlstate_code",
+      causeSqlStateCategory: "none", children: [{ label: "initial", present: false }, { label: "recovery", present: false }] })
+    expect(JSON.stringify(projected)).not.toContain("secret")
+    expect([...safeCompletedBatchSqlStateCategories].every(value => !value.includes("42703"))).toBe(true)
+  })
+})
 
 describeWithPostgres("provider-unknown recovery before Root rebind on disposable PostgreSQL", () => {
   let pool: Pool
@@ -449,28 +565,35 @@ describeWithPostgres("provider-unknown recovery before Root rebind on disposable
     const queued: TurnJobPayload[] = []
     const queue = { add: async (_name: string, payload: TurnJobPayload) => { queued.push(payload) }, getJobState: async () => "unknown" as const }
     let first: Child | undefined, second: Child | undefined, fixtureCreated = false
+    let phase = "user_row_write"
     try {
       await pool.query(`INSERT INTO "User" ("id", "email", "updatedAt") VALUES ($1, $2, CURRENT_TIMESTAMP)`,
         [userId, `${userId}@example.invalid`])
       fixtureCreated = true
+      phase = "session_row_write"
       await pool.query(`INSERT INTO "agent_sessions" ("id", "userId", "goal", "status", "source", "updatedAt")
         VALUES ($1, $2, $3, 'running', 'test', CURRENT_TIMESTAMP)`, [sessionId, userId, objective])
+      phase = "start_command"
       const started = await commands.discoveryStart.start({ sessionId, userId, clientMessageId: `completed-discovery-${suffix}`,
         source: "user", content: [{ type: "text", text: objective }], intent: { kind: "interactive_discovery_shortlist", version: 1 } })
       if (started.disposition !== "started") throw new Error("Interactive discovery fixture was not started")
+      phase = "start_readback"
       const beforeEnsure = await pool.query<{ rootTaskId: string | null }>(`SELECT "rootTaskId" FROM "agent_turns"
         WHERE "id"=$1 AND "sessionId"=$2 AND "userId"=$3`, [started.turnId, sessionId, userId])
       expect(beforeEnsure.rows).toEqual([{ rootTaskId: null }])
 
       const leaseMs = 15_000, heartbeatMs = 30_000
+      phase = "initial_dispatch"
       const initial = await recoverTurnQueue(pool, queue, `completed-discovery-worker-a-${suffix}`)
       expect(initial.dispatched).toBe(1)
       const originalJob = queued.shift()
       if (!originalJob || originalJob.turnId !== started.turnId || originalJob.sessionId !== sessionId) {
         throw new Error("Initial discovery Turn dispatch is unavailable")
       }
+      phase = "first_worker_durable_batch"
       first = startProcess("start-completed-tools", { payload: originalJob, leaseMs, heartbeatMs })
       await waitForLine(first, "TOOL_BATCH_DURABLE_BEFORE_STEP_CLOSE", 30_000)
+      phase = "cut_readback"
       const cut = await pool.query<{ rootTaskId: string; stepId: string; stepStatus: string; finishReason: string | null;
         inputTokens: number; outputTokens: number; cost: number; starts: string; completions: string; usages: string;
         callItems: string; resultItems: string; stepClosures: string }>(`SELECT turn."rootTaskId", step."id" AS "stepId", step."status" AS "stepStatus",
@@ -484,11 +607,13 @@ describeWithPostgres("provider-unknown recovery before Root rebind on disposable
         FROM "agent_turns" AS turn JOIN "agent_steps" AS step ON step."sessionId"=turn."sessionId" AND step."turnId"=turn."id"
           AND step."taskId"=turn."rootTaskId" WHERE turn."sessionId"=$1 AND turn."id"=$2 AND turn."userId"=$3`,
       [sessionId, started.turnId, userId])
+      phase = "cut_assertions"
       expect(cut.rows).toHaveLength(1)
       const persisted = cut.rows[0]!
       expect(persisted).toMatchObject({ rootTaskId: expect.any(String), stepStatus: "streaming", finishReason: null,
         inputTokens: 0, outputTokens: 0, cost: 0, starts: "1", completions: "1", usages: "1",
         callItems: "1", resultItems: "1", stepClosures: "0" })
+      phase = "commentary_readback"
       const commentary = await pool.query<{ itemId: string; status: string; phase: string; revision: number; id: string; type: string;
         causationId: string | null; usageId: string; callStartCauseId: string | null }>(`SELECT item."id" AS "itemId", item."status", item."phase", item."revision",
           event."id", event."type", event."causationId",
@@ -505,6 +630,7 @@ describeWithPostgres("provider-unknown recovery before Root rebind on disposable
           AND item."type"='agent_message' AND item."phase"='commentary' AND item."status"='completed' AND item."revision"=2
           AND event."type" IN ('item.started', 'item.delta', 'item.completed') ORDER BY event."sequence" ASC`,
       [sessionId, started.turnId, persisted.rootTaskId, persisted.stepId])
+      phase = "commentary_assertions"
       expect(commentary.rows).toHaveLength(3)
       expect(commentary.rows.map(row => row.type)).toEqual(["item.started", "item.delta", "item.completed"])
       expect(commentary.rows.every(row => row.itemId === commentary.rows[0]!.itemId && row.status === "completed" && row.phase === "commentary" && row.revision === 2)).toBe(true)
@@ -512,23 +638,30 @@ describeWithPostgres("provider-unknown recovery before Root rebind on disposable
       expect(commentary.rows[1]!.causationId).toBe(commentary.rows[0]!.id)
       expect(commentary.rows[2]!.causationId).toBe(commentary.rows[1]!.id)
       expect(commentary.rows[0]!.callStartCauseId).toBe(commentary.rows[2]!.id)
+      phase = "binding_readback"
       const binding = await pool.query<{ count: string }>(`SELECT COUNT(*)::text AS "count" FROM "agent_outbox"
         WHERE "aggregateId"=$1 AND "topic"='agent.private.step-context-binding.v1'
           AND "payload"->>'userId'=$2 AND "payload"->>'turnId'=$3 AND "payload"->>'rootTaskId'=$4 AND "payload"->>'stepId'=$5`,
       [sessionId, userId, started.turnId, persisted.rootTaskId, persisted.stepId])
+      phase = "binding_assertions"
       expect(binding.rows).toEqual([{ count: "1" }])
 
+      phase = "worker_one_kill"
       first.kill("SIGKILL")
       await waitForExit(first, 10_000, "initial-worker-kill")
+      phase = "lease_expiry"
       await waitForExpiry(pool, started.turnId)
+      phase = "recovery_dispatch"
       const reclaimed = await recoverTurnQueue(pool, queue, `completed-discovery-worker-b-${suffix}`)
       expect(reclaimed).toMatchObject({ reclaimed: 1, dispatched: 1 })
       const recoveryJob = queued.shift()
       if (!recoveryJob || recoveryJob.turnId !== started.turnId || recoveryJob.sessionId !== sessionId) {
         throw new Error("Reclaimed discovery Turn dispatch is unavailable")
       }
+      phase = "recovery_worker_start"
       second = startProcess("recover-completed-tools", { payload: recoveryJob, leaseMs, heartbeatMs })
       await waitForLine(second, "RESTORED_TOOL_RESULT_IN_MODEL_CONTEXT", 30_000)
+      phase = "restored_step_readback"
       const resumed = await pool.query<{ id: string; ordinal: number; status: string; finishReason: string | null;
         inputTokens: number; outputTokens: number; cost: number }>(`SELECT "id", "ordinal", "status", "finishReason", "inputTokens", "outputTokens", "estimatedCostUsd"::double precision AS "cost"
         FROM "agent_steps" WHERE "sessionId"=$1 AND "turnId"=$2 AND "taskId"=$3 ORDER BY "ordinal" ASC`,
@@ -537,6 +670,7 @@ describeWithPostgres("provider-unknown recovery before Root rebind on disposable
       expect(resumed.rows[0]).toMatchObject({ id: persisted.stepId, ordinal: 0, status: "completed", finishReason: "tool_calls",
         inputTokens: 17, outputTokens: 5, cost: 0.003 })
       expect(resumed.rows[1]).toMatchObject({ ordinal: 1, status: "streaming" })
+      phase = "completion_event_readback"
       const evidence = await pool.query<{ type: string; count: string }>(`SELECT "type", COUNT(*)::text AS "count" FROM "agent_events"
         WHERE "sessionId"=$1 AND "turnId"=$2 AND "taskId"=$3
           AND "type" IN ('model.started', 'model.completed', 'model.usage', 'tool_call.started', 'tool_call.completed', 'tool_call.failed', 'step.completed', 'agent.plan.provider_result_unknown_receipt')
@@ -546,6 +680,7 @@ describeWithPostgres("provider-unknown recovery before Root rebind on disposable
         "tool_call.started": "1", "tool_call.completed": "1", "step.completed": "1" })
       expect(counts["tool_call.failed"]).toBeUndefined()
       expect(counts["agent.plan.provider_result_unknown_receipt"]).toBeUndefined()
+      phase = "step_close_readback"
       const close = await pool.query<{ causationId: string | null; payload: unknown }>(`SELECT "causationId", "payload" FROM "agent_events"
         WHERE "sessionId"=$1 AND "turnId"=$2 AND "taskId"=$3 AND "type"='step.completed' AND "correlationId"=$4`,
       [sessionId, started.turnId, persisted.rootTaskId, persisted.stepId])
@@ -556,9 +691,16 @@ describeWithPostgres("provider-unknown recovery before Root rebind on disposable
       expect(resultEvent.rows).toHaveLength(1)
       expect(close.rows).toEqual([{ causationId: resultEvent.rows[0]!.id,
         payload: { stepId: persisted.stepId, status: "completed", toolCallCount: 1, taskId: persisted.rootTaskId } }])
+      phase = "queue_empty"
       expect(queued).toHaveLength(0)
+      phase = "recovery_worker_stop"
       second.kill("SIGKILL")
       await waitForExit(second, 10_000, "recovery-worker-terminalized")
+    } catch (error) {
+      if (process.env.CI === "true") {
+        process.stdout.write(`P3_PROVIDER_UNKNOWN_TEST_FAILURE ${JSON.stringify(completedBatchFailureDiagnostic(phase, error, first, second))}\n`)
+      }
+      throw error
     } finally {
       first?.kill("SIGKILL")
       second?.kill("SIGKILL")
