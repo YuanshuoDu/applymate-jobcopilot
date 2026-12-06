@@ -17642,13 +17642,13 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       if (await job.getState() !== "active") return
       const lease = turn.rows[0]!
       const lockPresent = await redis.exists(turnCleanupQueue.toKey(jobId) + ":lock")
-      const releasedWaitProof = {
-        turnWaiting: lease.status === "waiting_for_dependency", ownerReleased: lease.leaseOwnerId === null,
-        leaseNotLive: lease.liveLease === false, redisClaimHeld: lockPresent === 1,
+      const activeOwnerProof = {
+        turnInProgress: lease.status === "in_progress", ownerMatchesWorker: lease.leaseOwnerId === processOwnerId,
+        leaseLive: lease.liveLease === true, redisClaimHeld: lockPresent === 1,
       }
-      if (Object.values(releasedWaitProof).some(value => !value)) {
-        throw new Error("Active suspended base owner job lacks the exact released-wait state and Redis claim "
-          + JSON.stringify(releasedWaitProof))
+      if (Object.values(activeOwnerProof).some(value => !value)) {
+        throw new Error("Active base owner job lacks the exact Worker PID lease and Redis claim "
+          + JSON.stringify(activeOwnerProof))
       }
       child.fixtureScopes = [...child.fixtureScopes ?? [], { sessionId: owner.sessionId, turnId: owner.turnId }]
       noteFixtureSigkillTurnJob(child, turnQueueName, jobId)
