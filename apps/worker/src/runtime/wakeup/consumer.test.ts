@@ -402,7 +402,8 @@ describe("Agent wakeup consumer", () => {
           role: "orchestrator", taskType: "root", attemptCount: 1, depth: 0, completedAt: null,
           status: rootTaskStatusFromTurnResult(engineResult), result: { ...engineResult, finalItemId: null } }]
       }
-      if (sql.includes('FROM "application_tasks"')) {
+      if (sql.includes('SELECT "id","userId","jobId","sessionId","fillTurnId","fillTurnSessionId","fillTurnUserId"')
+        && sql.includes('FROM "application_tasks"')) {
         expect(params).toEqual([identity.applicationTaskId, identity.userId, sessionId, turnId])
         return [{ id: identity.applicationTaskId, userId: identity.userId, sessionId, jobId: identity.jobId, fillTurnId: turnId,
           fillTurnSessionId: sessionId, fillTurnUserId: identity.userId,

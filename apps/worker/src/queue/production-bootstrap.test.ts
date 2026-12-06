@@ -521,7 +521,7 @@ describe("production Worker bootstrap", () => {
     let published = false
     const calls: string[] = []
     const client = {
-      query: vi.fn(async (sql: string) => {
+      query: vi.fn(async (sql: string, params?: unknown[]) => {
         calls.push(sql)
         if (sql === "BEGIN" || sql === "COMMIT" || sql === "ROLLBACK") return { command: sql, rows: [], rowCount: 1 }
         if (sql.includes("WITH candidates AS") || sql.includes("WITH stale")) return { rows: [], rowCount: 0 }
@@ -531,7 +531,16 @@ describe("production Worker bootstrap", () => {
         }
         if (sql.includes('SELECT session."id" FROM "agent_sessions"')) return { rows: [{ id: payload.sessionId }], rowCount: 1 }
         if (sql.includes('SELECT dispatch."id" FROM "agent_outbox"')) return published ? { rows: [], rowCount: 0 } : { rows: [{ id: "dispatch_1" }], rowCount: 1 }
-        if (sql.includes('SELECT turn."id"') && sql.includes("turnSession")) return { rows: [{ id: payload.turnId }], rowCount: 1 }
+        if (sql.includes('AS reclaim') && sql.includes('AS captured') && sql.includes('AS linked')) {
+          expect(params).toEqual([`active-reviewed-fill-reclaim:v1:${payload.turnId}:`, payload.turnId,
+            payload.sessionId, "user_dispatch", "dispatch_1", `turn-dispatch:${payload.turnId}`])
+          return { rows: [{ reclaim: false, captured: false, linked: false }], rowCount: 1 }
+        }
+        if (sql.includes('SELECT turn."id"') && sql.includes("turnSession")) return { rows: [{
+          id: payload.turnId, sessionId: payload.sessionId, userId: "user_dispatch", rootTaskId: "root_dispatch",
+          status: "queued", source: "user", executionMode: "canonical_task_graph", leaseOwnerId: null,
+          leaseStartedAt: null, leaseExpiresAt: null, leaseVersion: 1, revision: 1, completedAt: null, error: null,
+        }], rowCount: 1 }
         if (sql.includes('UPDATE "agent_outbox"') && sql.includes('"publishedAt" = CURRENT_TIMESTAMP')) {
           published = true
           return { rows: [{ id: "dispatch_1" }], rowCount: 1 }
