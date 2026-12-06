@@ -7,7 +7,7 @@ import { useApi } from '@/lib/hooks'
 import { useI18n } from '@/lib/i18n'
 import type { PersonalUsageDays } from '@/lib/personal-usage'
 import { SETTINGS_USAGE_COPY } from './settings-usage-copy'
-import { validPersonalActivity, validPersonalUsage } from './settings-usage-validation'
+import { displayUsageAccounting, validPersonalActivity, validPersonalUsage } from './settings-usage-validation'
 
 export function SettingsUsageActivity() {
   const { lang } = useI18n()
@@ -95,13 +95,20 @@ function UsageDetails({ days, ownerId, onUsageControl }: { days: PersonalUsageDa
   const number = (value: number) => new Intl.NumberFormat(lang).format(value)
   const day = (value: string) => new Intl.DateTimeFormat(lang, { month: 'short', day: 'numeric', timeZone: 'UTC' }).format(new Date(value))
   const maxCalls = Math.max(1, ...(data?.daily.map(row => row.calls) ?? []))
+  const summaryAccounting = data ? displayUsageAccounting(data.summary) : null
   useEffect(() => { onUsageControl({ days, loading: usage.loading, refetch: usage.refetch }) }, [days, usage.loading, usage.refetch, onUsageControl])
   return <>
     {!usage.loading && (usage.error || !data) ? <div role="alert" className="settings-usage-card"><p>{c.error}</p><button type="button" onClick={() => void usage.refetch()}>{c.retry}</button></div>
       : usage.loading || !data ? <p role="status">{c.loading}</p> : <>
         <div className="settings-usage-metrics">
-          {[{ label: c.requests, value: data.summary.calls }, { label: c.input, value: data.summary.inputTokens }, { label: c.output, value: data.summary.outputTokens }].map(metric =>
-            <div className="settings-usage-card" key={metric.label}><span>{metric.label}</span><strong>{number(metric.value)}</strong></div>)}
+          {[
+            { label: c.requests, value: data.summary.calls, unknown: 0 },
+            { label: c.input, value: summaryAccounting!.inputTokens.knownTotal, unknown: summaryAccounting!.inputTokens.unknownCount },
+            { label: c.output, value: summaryAccounting!.outputTokens.knownTotal, unknown: summaryAccounting!.outputTokens.unknownCount },
+          ].map(metric => <div className="settings-usage-card" key={metric.label}>
+            <span>{metric.label}</span><strong>{number(metric.value)}</strong>
+            {metric.unknown > 0 && <small>{number(metric.unknown)} {c.unmeasuredRequests}</small>}
+          </div>)}
         </div>
         <p className="settings-usage-note">{c.scope}</p>
         <section className="settings-usage-card">
@@ -117,13 +124,21 @@ function UsageDetails({ days, ownerId, onUsageControl }: { days: PersonalUsageDa
           </>}
           <details><summary>{c.details}</summary><div className="settings-usage-table-scroll">
             <table><caption className="sr-only">{c.daily}</caption><thead><tr><th scope="col">{c.date}</th><th scope="col">{c.requests}</th><th scope="col">{c.tokens}</th></tr></thead>
-              <tbody>{data.daily.map(row => <tr key={row.date}><th scope="row">{day(row.date)}</th><td>{number(row.calls)}</td><td>{number(row.totalTokens)}</td></tr>)}</tbody></table>
+              <tbody>{data.daily.map(row => {
+                const unmeasured = displayUsageAccounting(row).totalTokens.unknownCount
+                return <tr key={row.date}><th scope="row">{day(row.date)}</th><td>{number(row.calls)}</td><td>{number(row.totalTokens)}
+                  {unmeasured > 0 && <small>{number(unmeasured)} {c.unmeasuredRequests}</small>}</td></tr>
+              })}</tbody></table>
           </div></details>
         </section>
         {data.models.length > 0 && <section className="settings-usage-card">
           <h3>{c.models}</h3><div className="settings-usage-table-scroll">
             <table><caption className="sr-only">{c.models}</caption><thead><tr><th scope="col">{c.model}</th><th scope="col">{c.requests}</th><th scope="col">{c.tokens}</th></tr></thead>
-              <tbody>{data.models.map(row => <tr key={JSON.stringify([row.provider, row.model])}><th scope="row">{row.model}<small>{row.provider}</small></th><td>{number(row.calls)}</td><td>{number(row.totalTokens)}</td></tr>)}</tbody></table>
+              <tbody>{data.models.map(row => {
+                const unmeasured = displayUsageAccounting(row).totalTokens.unknownCount
+                return <tr key={JSON.stringify([row.provider, row.model])}><th scope="row">{row.model}<small>{row.provider}</small></th>
+                  <td>{number(row.calls)}</td><td>{number(row.totalTokens)}{unmeasured > 0 && <small>{number(unmeasured)} {c.unmeasuredRequests}</small>}</td></tr>
+              })}</tbody></table>
           </div>
         </section>}
       </>}
