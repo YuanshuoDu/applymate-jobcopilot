@@ -6527,6 +6527,97 @@ async function waitForProcessLine(child: ProcessFixtureChild, prefix: string, ti
   throw new Error("Timed out waiting for " + prefix + "; " + processFixtureDiagnostics(child))
 }
 
+async function objectivePreModelRestartFailureDiagnostic(pool: Pool, child: ProcessFixtureChild, scope: {
+  turnId: string; sessionId: string; userId: string; rootTaskId: string; heldStepId: string; waitId: string
+  priorLeaseVersion: number
+}): Promise<RecordValue> {
+  const workerOwnerId = `p3-process-restart-discovery-worker-${child.pid}`
+  const resolverOwnerId = `p3-process-restart-discovery-wait-resolver-${child.pid}`
+  const [turnResult, waitResult] = await Promise.all([
+    pool.query<{
+      turnStatus: string | null; turnOwnerMatchesWorker: boolean | null; turnOwnerMatchesResolver: boolean | null
+      turnOwnerPresent: boolean | null; turnLeaseValid: boolean | null; leaseAdvanced: boolean | null
+      rootStatus: string | null; rootOwnerMatchesWorker: boolean | null; rootOwnerMatchesResolver: boolean | null
+      rootOwnerPresent: boolean | null; rootLeaseValid: boolean | null; latestStepStatus: string | null
+      latestStepOrdinal: number | null; latestStepIsHeld: boolean | null; latestStepErrorPresent: boolean | null
+      stepStarted: number; agenda: number; modelStarted: number; modelCompleted: number; modelUsage: number; modelFailed: number
+    }>(`SELECT turn."status" AS "turnStatus", turn."leaseOwnerId"=$4 AS "turnOwnerMatchesWorker",
+          turn."leaseOwnerId"=$5 AS "turnOwnerMatchesResolver", turn."leaseOwnerId" IS NOT NULL AS "turnOwnerPresent",
+          turn."leaseExpiresAt">clock_timestamp() AS "turnLeaseValid", turn."leaseVersion">$6 AS "leaseAdvanced",
+          root."status" AS "rootStatus", root."leaseOwner"=$4 AS "rootOwnerMatchesWorker",
+          root."leaseOwner"=$5 AS "rootOwnerMatchesResolver", root."leaseOwner" IS NOT NULL AS "rootOwnerPresent",
+          root."leaseExpiresAt">clock_timestamp() AS "rootLeaseValid", latest."status" AS "latestStepStatus",
+          latest."ordinal" AS "latestStepOrdinal", latest."id"=$7 AS "latestStepIsHeld",
+          latest."errorCode" IS NOT NULL AS "latestStepErrorPresent",
+          (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+            AND event."turnId"=turn."id" AND event."taskId"=turn."rootTaskId" AND event."type"='step.started'
+            AND event."correlationId"=latest."id") AS "stepStarted",
+          (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+            AND event."turnId"=turn."id" AND event."taskId"=turn."rootTaskId" AND event."type"='cognitive.agenda'
+            AND event."correlationId"=latest."id") AS "agenda",
+          (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+            AND event."turnId"=turn."id" AND event."taskId"=turn."rootTaskId" AND event."type"='model.started'
+            AND event."correlationId"=latest."id") AS "modelStarted",
+          (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+            AND event."turnId"=turn."id" AND event."taskId"=turn."rootTaskId" AND event."type"='model.completed'
+            AND event."correlationId"=latest."id") AS "modelCompleted",
+          (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+            AND event."turnId"=turn."id" AND event."taskId"=turn."rootTaskId" AND event."type"='model.usage'
+            AND event."correlationId"=latest."id") AS "modelUsage",
+          (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+            AND event."turnId"=turn."id" AND event."taskId"=turn."rootTaskId" AND event."type"='model.failed'
+            AND event."correlationId"=latest."id") AS "modelFailed"
+        FROM "agent_turns" AS turn
+        LEFT JOIN "sub_agent_tasks" AS root ON root."id"=turn."rootTaskId" AND root."sessionId"=turn."sessionId"
+          AND root."turnId"=turn."id" AND root."rootTaskId"=turn."rootTaskId"
+        LEFT JOIN LATERAL (SELECT step."id", step."status", step."ordinal", step."errorCode"
+          FROM "agent_steps" AS step WHERE step."sessionId"=turn."sessionId" AND step."turnId"=turn."id"
+            AND step."taskId"=turn."rootTaskId" ORDER BY step."ordinal" DESC LIMIT 1) AS latest ON true
+        WHERE turn."id"=$1 AND turn."sessionId"=$2 AND turn."userId"=$3 AND turn."rootTaskId"=$8 LIMIT 2`,
+    [scope.turnId, scope.sessionId, scope.userId, workerOwnerId, resolverOwnerId, scope.priorLeaseVersion,
+      scope.heldStepId, scope.rootTaskId]),
+    pool.query<{ status: string | null; consumedAt: Date | null }>(`SELECT "status", "consumedAt" FROM "agent_wait_conditions"
+      WHERE "id"=$1 AND "userId"=$2 AND "sessionId"=$3 AND "turnId"=$4 LIMIT 2`,
+    [scope.waitId, scope.userId, scope.sessionId, scope.turnId]),
+  ])
+  const turn = turnResult.rows.length === 1 ? turnResult.rows[0] : null
+  const wait = waitResult.rows.length === 1 ? waitResult.rows[0] : null
+  const count = (value: unknown) => diagnosticBoundedCount(value) ?? 0
+  return {
+    process: {
+      running: child.exitCode === null && child.signalCode === null,
+      signalReceived: child.signalCode !== null,
+      stdoutLineCount: count(child.output.length), stderrLineCount: count(child.errors.length),
+      readyMarkerSeen: child.output.some(line => line.startsWith("P3_DISCOVERY_SECOND_WORKER_READY ")),
+      rootBeforeModelMarkerSeen: child.output.some(line => line.startsWith("P3_DISCOVERY_ROOT_BEFORE_MODEL_START ")),
+      objectiveFailureMarkerSeen: child.output.some(line => line.startsWith("P3_OBJECTIVE_RESTART_FAILURE ")),
+    },
+    turn: turn ? {
+      status: diagnosticEnum(turn.turnStatus, PROCESS_FIXTURE_TURN_STATUSES) ?? "other",
+      ownerPresent: turn.turnOwnerPresent === true, ownerMatchesWorker: turn.turnOwnerMatchesWorker === true,
+      ownerMatchesResolver: turn.turnOwnerMatchesResolver === true, leaseValid: turn.turnLeaseValid === true,
+      leaseAdvanced: turn.leaseAdvanced === true,
+    } : { rowAvailable: false },
+    root: turn ? {
+      status: diagnosticEnum(turn.rootStatus, PROCESS_FIXTURE_TASK_STATUSES) ?? "other",
+      ownerPresent: turn.rootOwnerPresent === true, ownerMatchesWorker: turn.rootOwnerMatchesWorker === true,
+      ownerMatchesResolver: turn.rootOwnerMatchesResolver === true, leaseValid: turn.rootLeaseValid === true,
+    } : { rowAvailable: false },
+    latestStep: turn ? {
+      status: diagnosticEnum(turn.latestStepStatus, STEP_DIAGNOSTIC_STATUSES) ?? "other",
+      ordinal: count(turn.latestStepOrdinal), isHeldStep: turn.latestStepIsHeld === true,
+      errorPresent: turn.latestStepErrorPresent === true,
+      stepStarted: count(turn.stepStarted), agenda: count(turn.agenda), modelStarted: count(turn.modelStarted),
+      modelCompleted: count(turn.modelCompleted), modelUsage: count(turn.modelUsage), modelFailed: count(turn.modelFailed),
+    } : { rowAvailable: false },
+    wait: {
+      rowCount: count(waitResult.rows.length),
+      status: wait ? diagnosticEnum(wait.status, WAIT_DIAGNOSTIC_STATUSES) ?? "other" : "none",
+      consumed: wait?.consumedAt instanceof Date,
+    },
+  }
+}
+
 function scoutHistoryResumeFailureDiagnostics(output: readonly string[]): RecordValue {
   let markerCount = 0
   const markers: string[] = []
@@ -15547,7 +15638,24 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         ...value, jobId, objectiveStart: true, holdRootBeforeModelStart: true,
       }, workerEnv)
       await waitForProcessLine(workerThree, "P3_DISCOVERY_SECOND_WORKER_READY ", 45_000)
-      const resumedGateLine = await waitForProcessLine(workerThree, "P3_DISCOVERY_ROOT_BEFORE_MODEL_START ", 90_000)
+      let resumedGateLine: string
+      try {
+        resumedGateLine = await waitForProcessLine(workerThree, "P3_DISCOVERY_ROOT_BEFORE_MODEL_START ", 90_000)
+      } catch (error: unknown) {
+        let safeDiagnostic: RecordValue = { available: false }
+        try {
+          safeDiagnostic = await objectivePreModelRestartFailureDiagnostic(pool!, workerThree, {
+            turnId: value.turnId, sessionId: value.sessionId, userId: value.userId, rootTaskId,
+            heldStepId: heldStep.id, waitId: wait.id, priorLeaseVersion: checkpoint.rows[0]!.leaseVersion,
+          })
+        } catch {
+          safeDiagnostic = { available: false }
+        }
+        const failureKind = error instanceof Error && error.message.startsWith("Timed out waiting for")
+          ? "timeout" : "worker_exit_or_wait_error"
+        throw new Error("ObjectiveStart same-Step resume gate failure: " + failureKind
+          + "; safeDiagnostic=" + JSON.stringify(safeDiagnostic))
+      }
       expect(record(JSON.parse(resumedGateLine.slice("P3_DISCOVERY_ROOT_BEFORE_MODEL_START ".length)))).toEqual({
         modelStartedPersisted: false,
       })
