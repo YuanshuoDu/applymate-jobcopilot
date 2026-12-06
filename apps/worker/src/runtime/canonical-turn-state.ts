@@ -21,6 +21,7 @@ import { recoverCanonicalTurnQuestionContext } from "./turns/turn-question-runti
 import { buildCanonicalTurnResumeState } from "./canonical-turn-wait-resume-accounting.js"
 import { applyCompletionRecovery, FINAL_EVIDENCE_RECOVERY_FEEDBACK } from "./turns/completion-recovery-context.js"
 import { restoreTaskGraphDenialProgress, TASK_GRAPH_DENIAL_CHECKPOINT_EVENT_TYPE } from "./turns/task-graph-denial-resume.js"
+import { recoverInteractiveDiscoveryCompletedToolBatch } from "./turns/interactive-discovery-completed-tool-batch-recovery.js"
 export type CanonicalTurnState = {
   readonly scope: TenantScope
   readonly source?: TurnSource; readonly ordinaryObjectiveContextBinding?: true; readonly providerResultUnknownContextBinding?: true
@@ -109,12 +110,12 @@ export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lea
     }
     const consumedWaits = options.consumeWaitOutcomes ? await consumeDurableWaitOutcomes({ client, lease, turn, now }) : []
     const stepsResult = await client.query<Row>(
-      `SELECT "id", "taskId", "ordinal", "attempt", "status", "finishReason", "errorCode", "inputThroughSequence", "consumedInputIds", "inputTokens", "outputTokens", "estimatedCostUsd"
+      `SELECT "id", "taskId", "ordinal", "attempt", "status", "finishReason", "errorCode", "completedAt", "inputThroughSequence", "consumedInputIds", "providerResponseId", "providerConversationId", "modelProfileSnapshot", "inputTokens", "outputTokens", "estimatedCostUsd"
        FROM "agent_steps" WHERE "turnId" = $1 AND "sessionId" = $2 AND ("taskId" IS NULL OR "taskId" = $3)
        ORDER BY "ordinal" ASC, "attempt" ASC`, [lease.turnId, lease.sessionId, turn.rootTaskId],
     )
     const itemsResult = await client.query<Row>(
-      `SELECT "id", "stepId", "taskId", "type", "status", "revision", "content" FROM "agent_items" WHERE "turnId" = $1 AND "sessionId" = $2
+      `SELECT "id", "stepId", "taskId", "type", "status", "phase", "revision", "content" FROM "agent_items" WHERE "turnId" = $1 AND "sessionId" = $2
        AND ("taskId" IS NULL OR "taskId" = $3) AND "type" IN ('tool_call', 'tool_result') ORDER BY "createdAt" ASC, "id" ASC`, [lease.turnId, lease.sessionId, turn.rootTaskId],
     )
     const eventsResult = await client.query<Row>(
@@ -123,7 +124,7 @@ export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lea
        JOIN "agent_sessions" AS event_session ON event_session."id" = event."sessionId" AND event_session."userId" = $4
        JOIN "agent_turns" AS event_turn ON event_turn."id" = event."turnId" AND event_turn."sessionId" = event."sessionId" AND event_turn."userId" = $4 LEFT JOIN "agent_items" AS event_item ON event_item."id" = event."itemId" AND event_item."sessionId" = event."sessionId" AND event_item."turnId" = event."turnId" AND event_item."taskId" = $3
        WHERE event."turnId" = $1 AND event."sessionId" = $2 AND (event."taskId" IS NULL OR event."taskId" = $3)
-          AND event."type" IN ('model.started', 'model.completed', 'model.usage', 'tool_call.started', 'tool_call.completed', 'tool_call.failed', 'step.completed', 'final.rejected', 'item.started', 'item.delta', 'item.completed', '${STEERING_MARKER_EVENT_TYPE}', '${COGNITIVE_AGENDA_EVENT_TYPE}', '${TASK_GRAPH_DENIAL_CHECKPOINT_EVENT_TYPE}')
+         AND event."type" IN ('step.started', 'model.started', 'model.completed', 'model.usage', 'model.failed', 'tool_call.started', 'tool_call.completed', 'tool_call.failed', 'step.completed', 'final.rejected', 'item.started', 'item.delta', 'item.completed', '${STEERING_MARKER_EVENT_TYPE}', '${COGNITIVE_AGENDA_EVENT_TYPE}', '${TASK_GRAPH_DENIAL_CHECKPOINT_EVENT_TYPE}')
        ORDER BY event."sequence" ASC`, [lease.turnId, lease.sessionId, turn.rootTaskId, lease.userId],
     )
     const priorInputs = await client.query<Row>(
@@ -186,20 +187,20 @@ export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lea
       lease, rootTaskId, steps: stepsResult.rows, items: itemsResult.rows, events: eventsResult.rows, observations: snapshot.toolObservations, snapshot,
       reader: options.durableWaitControlReader, now,
     }) : undefined
+    const persistedIntent = object(persistedInput.intent), resultInputKind = providerResultUnknownTurnInputKind(turn.input, source, turn.executionMode, rootTaskId), candidate = stepsResult.rows.at(-1)
+    const completedBatch = resultInputKind === "interactive_discovery" && rootTaskId && candidate?.status === "streaming" && restoredAgenda
+      ? await recoverInteractiveDiscoveryCompletedToolBatch({ client, pool, lease, turn, rootTaskId, step: candidate, steps: stepsResult.rows, items: itemsResult.rows,
+        events: eventsResult.rows, agenda: restoredAgenda, now }) : null
     const last = stepsResult.rows[stepsResult.rows.length - 1]
-    const taskGraphDenialProgress = rootTaskId ? restoreTaskGraphDenialProgress({
-      steps: stepsResult.rows, items: itemsResult.rows, events: eventsResult.rows,
-      scope: { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId },
-    }) : undefined
+    const taskGraphDenialProgress = rootTaskId ? restoreTaskGraphDenialProgress({ steps: stepsResult.rows, items: itemsResult.rows,
+      events: eventsResult.rows, scope: { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId } }) : undefined
     const ordinalResult = await client.query<Row>(
       `SELECT MAX("ordinal") AS "maxOrdinal" FROM "agent_steps" WHERE "turnId" = $1 AND "sessionId" = $2`, [lease.turnId, lease.sessionId],
     )
     const maxOrdinal = ordinalResult.rows[0]?.maxOrdinal === null || ordinalResult.rows[0]?.maxOrdinal === undefined ? null : Number(ordinalResult.rows[0].maxOrdinal)
     const baseResume = buildCanonicalTurnResumeState({ last, maxOrdinal, steps: stepsResult.rows,
       persistedToolCallCount: itemsResult.rows.filter(item => item.type === "tool_call").length, items: itemsResult.rows, events: eventsResult.rows,
-      scope: { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId: rootTaskId ?? "" }, recoveredWaitControl,
-      taskGraphDenialProgress })
-    const persistedIntent = object(persistedInput.intent), resultInputKind = providerResultUnknownTurnInputKind(turn.input, source, turn.executionMode, rootTaskId)
+      scope: { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId: rootTaskId ?? "" }, recoveredWaitControl, taskGraphDenialProgress })
     const ordinaryEnvelope = resultInputKind === "ordinary_objective"
     const objectiveScope = rootTaskId ? { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId } : undefined
     const ordinaryObjective = ordinaryEnvelope ? objectiveScope : undefined
@@ -233,9 +234,9 @@ export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lea
       ...(rootInput.rows[0] ? { rootInputId: rootInput.rows[0].id } : {}), snapshot, ...(resume ? { resume } : {}), ...(recoveredWaitControl ? { recoveredWaitControl } : {}),
       ...(selectedJobMemories ? { selectedJobMemories } : {}),
     }
-    discard = !!staged || !!retired || !!retiredSuccessor
+    discard = !!staged || !!retired || !!retiredSuccessor || !!completedBatch
     const commitResult = await client.query("COMMIT")
-    if ((staged || retired || retiredSuccessor) && commitResult.command !== "COMMIT") throw new Error("committed_agenda_commit_unconfirmed")
+    if ((staged || retired || retiredSuccessor || completedBatch) && commitResult.command !== "COMMIT") throw new Error("committed_agenda_commit_unconfirmed")
     discard = false
     committed = true
     staged?.afterCommit()

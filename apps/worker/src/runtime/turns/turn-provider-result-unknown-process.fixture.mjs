@@ -2,6 +2,7 @@ import { Pool } from "pg"
 import { createCanonicalTurnRuntime } from "../canonical-turn-runtime.ts"
 import { closeSharedRedisConnections } from "../../redis.js"
 import { runTurnJob } from "./turn-queue.ts"
+import { createPgTurnEngineStore } from "./turn-engine-store.ts"
 
 const [, , mode, raw] = process.argv
 const input = JSON.parse(raw)
@@ -152,9 +153,22 @@ function modelRuntime() {
     await new Promise(() => undefined)
   } }, registry: {}, candidates: [] }
 }
+function completedToolBatchModelRuntime() {
+  return { adapter: { id: "provider-result-unknown-fixture", profile, async *stream(request) {
+    if (mode === "start-completed-tools") {
+      yield { type: "tool_call_completed", callId: "completed-discovery-list", name: "agent.list", arguments: { includeTerminal: false } }
+      yield { type: "usage", inputTokens: 17, outputTokens: 5, estimatedCostUsd: 0.003 }
+      yield { type: "completed", finishReason: "tool_calls" }
+      return
+    }
+    if (!JSON.stringify(request.messages).includes("completed-discovery-list")) throw new Error("fixture_restored_tool_observation_missing")
+    process.stdout.write("RESTORED_TOOL_RESULT_IN_MODEL_CONTEXT\n")
+    await new Promise(() => undefined)
+  } }, registry: {}, candidates: [] }
+}
 
 try {
-  if (mode !== "start-unknown" && mode !== "recover-unknown" && mode !== "recover-unknown-ack-lost") throw new Error("fixture_mode_invalid")
+  if (!["start-unknown", "recover-unknown", "recover-unknown-ack-lost", "start-completed-tools", "recover-completed-tools"].includes(mode)) throw new Error("fixture_mode_invalid")
   const [{ createPgTaskGraphCommandPort }, { TASK_GRAPH_TEMPLATES }] = await Promise.all([
     import("../subagents/pg-task-graph-command-port.ts"),
     import("../subagents/task-graph-templates.ts"),
@@ -178,10 +192,21 @@ try {
       settle: async () => undefined,
       settleUnknown: async () => undefined,
     }),
+    turnEngineStoreFactory: (currentPool, terminalGuard) => {
+      const base = createPgTurnEngineStore(currentPool, terminalGuard)
+      return { ...base, async updateStep(input) {
+        if (mode === "start-completed-tools" && input.status === "completed" && input.finishReason === "tool_calls") {
+          process.stdout.write("TOOL_BATCH_DURABLE_BEFORE_STEP_CLOSE\n")
+          await new Promise(() => undefined)
+        }
+        return base.updateStep(input)
+      } }
+    },
     modelRuntimeFactory: () => {
       modelFactoryCalls += 1
-      if (mode !== "start-unknown") throw new Error("fixture_recovery_must_not_call_model")
-      return modelRuntime()
+      if (mode === "start-unknown") return modelRuntime()
+      if (mode === "start-completed-tools" || mode === "recover-completed-tools") return completedToolBatchModelRuntime()
+      throw new Error("fixture_recovery_must_not_call_model")
     },
   })
   ackPhase("ACK_PHASE_RUNTIME_READY")

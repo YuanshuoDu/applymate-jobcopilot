@@ -1,0 +1,235 @@
+import { randomUUID } from "node:crypto"
+import { isDeepStrictEqual } from "node:util"
+import type pg from "pg"
+import { COGNITIVE_AGENDA_EVENT_TYPE, cognitiveAgendaReceiptIdempotencyKey, parseCognitiveAgendaReceipt, type CognitiveAgendaReceipt } from "./cognitive-agenda-receipt.js"
+import { assertSessionWorkAdmission } from "../session-gate.js"
+import { executionOwnerFence } from "../execution-owner.js"
+import { readAgendaContextBindingDigest } from "./turn-agenda-context-binding.js"
+import { appendTurnEngineEventBatch } from "./turn-engine-event-batch.js"
+import { lockTurnEngineOpenSession, lockTurnEngineOwnedTurn, type TurnEnginePool } from "./turn-engine-owner-sql.js"
+import { restoreToolCallState } from "./persisted-tool-call-state.js"
+import { parseModelCompletedReceipt } from "./model-completed-receipt.js"
+import { providerResultUnknownTurnInputKind } from "./provider-result-unknown-turn-input.js"
+import type { TurnLease } from "./lease.js"
+
+type Row = Record<string, unknown>
+type Client = Pick<pg.PoolClient, "query" | "release">
+type Scope = Readonly<{ userId: string; sessionId: string; turnId: string; rootTaskId: string }>
+type Usage = Readonly<{ inputTokens: number; outputTokens: number; estimatedCostUsd: number }>
+type Recovery = Readonly<{ toolCallCount: number; usage: Usage }>
+const DISCOVERY_SPECIAL_TOOLS = new Set(["agent.ask_user", "agent.wait", "wait_subagents"])
+
+function object(value: unknown): Row | null { return value && typeof value === "object" && !Array.isArray(value) ? value as Row : null }
+function exactKeys(value: Row | null, keys: readonly string[]): value is Row {
+  if (!value || (Object.getPrototypeOf(value) !== Object.prototype && Object.getPrototypeOf(value) !== null)) return false
+  const actual = Reflect.ownKeys(value)
+  return actual.length === keys.length && actual.every(key => typeof key === "string" && keys.includes(key))
+    && keys.every(key => { const descriptor = Object.getOwnPropertyDescriptor(value, key); return !!descriptor?.enumerable && "value" in descriptor })
+}
+function identifier(value: unknown, maximum = 256): value is string {
+  return typeof value === "string" && !!value && value.length <= maximum && value.trim() === value && !/[\u0000-\u001f\u007f]/.test(value)
+}
+function sequence(value: unknown): bigint | null {
+  if (typeof value !== "string" && typeof value !== "bigint") return null
+  const raw = String(value)
+  if (!/^[1-9][0-9]{0,18}$/.test(raw)) return null
+  const result = BigInt(raw)
+  return result <= 9_223_372_036_854_775_807n ? result : null
+}
+function eventPayload(event: Row): Row | null { return object(event.payload) }
+function scopedEvent(event: Row, type: string, correlationId: string, key: string, scope: Scope, itemId: string | null): boolean {
+  return event.type === type && event.userId === scope.userId && event.sessionId === scope.sessionId && event.turnId === scope.turnId
+    && event.taskId === scope.rootTaskId && event.actor === "orchestrator" && event.itemId === itemId
+    && event.correlationId === correlationId && event.idempotencyKey === `turn:${scope.turnId}:event:${key}` && identifier(event.id)
+}
+function rowsFor(events: readonly Row[], type: string, correlationId: string, key: string, scope: Scope, stepId: string): Row[] {
+  return events.filter(event => event.type === type && (event.correlationId === correlationId
+    || event.idempotencyKey === `turn:${scope.turnId}:event:${key}` || event.eventItemStepId === stepId
+    || eventPayload(event)?.stepId === stepId))
+}
+function itemEvents(events: readonly Row[], type: string, item: Row, scope: Scope, suffix: string): Row[] {
+  const itemId = String(item.id)
+  return events.filter(event => event.type === type && (event.itemId === itemId || event.correlationId === itemId
+    || event.idempotencyKey === `turn:${scope.turnId}:event:${suffix}`))
+}
+function validUsage(value: unknown): Usage | null {
+  const usage = object(value)
+  if (!exactKeys(usage, ["inputTokens", "outputTokens", "estimatedCostUsd"])
+    || !Number.isSafeInteger(usage.inputTokens) || Number(usage.inputTokens) < 0
+    || !Number.isSafeInteger(usage.outputTokens) || Number(usage.outputTokens) < 0
+    || typeof usage.estimatedCostUsd !== "number" || !Number.isFinite(usage.estimatedCostUsd) || usage.estimatedCostUsd < 0) return null
+  return { inputTokens: Number(usage.inputTokens), outputTokens: Number(usage.outputTokens), estimatedCostUsd: usage.estimatedCostUsd }
+}
+function sameStep(left: Row, right: Row): boolean {
+  return left.id === right.id && left.taskId === right.taskId && Number(left.ordinal) === Number(right.ordinal)
+    && Number(left.attempt) === Number(right.attempt) && String(left.inputThroughSequence) === String(right.inputThroughSequence)
+    && isDeepStrictEqual(left.consumedInputIds, right.consumedInputIds)
+}
+function itemEventScope(event: Row, type: string, item: Row, scope: Scope, key: string): boolean {
+  const correlationId = type === "item.started" ? String(item.stepId) : String(item.id)
+  return scopedEvent(event, type, correlationId, key, scope, String(item.id))
+    && event.eventItemType === item.type && event.eventItemStepId === item.stepId && event.eventItemTaskId === item.taskId
+}
+
+function proveCompletedToolBatch(input: {
+  readonly scope: Scope; readonly step: Row; readonly items: readonly Row[]; readonly events: readonly Row[]
+  readonly agenda?: CognitiveAgendaReceipt
+}): (Recovery & { readonly stepId: string; readonly closeCauseId: string; readonly agendaEventId: string }) | null {
+  const { scope, step, items, events, agenda } = input
+  const stepId = step.id
+  if (!identifier(stepId) || step.taskId !== scope.rootTaskId || Number(step.attempt) !== 1 || step.status !== "streaming"
+    || step.finishReason != null || step.errorCode != null || step.completedAt != null || step.providerResponseId != null
+    || step.providerConversationId != null || step.inputTokens == null || step.outputTokens == null || step.estimatedCostUsd == null
+    || Number(step.inputTokens) !== 0 || Number(step.outputTokens) !== 0 || Number(step.estimatedCostUsd) !== 0
+    || !agenda?.resumeFence || agenda.stepId !== stepId || agenda.resumeFence.inputThroughSequence !== String(step.inputThroughSequence)
+    || !isDeepStrictEqual(agenda.resumeFence.consumedInputIds, step.consumedInputIds)) return null
+  const agendaKey = cognitiveAgendaReceiptIdempotencyKey(stepId)
+  if (!agendaKey) return null
+  const agendaRows = rowsFor(events, COGNITIVE_AGENDA_EVENT_TYPE, stepId, agendaKey, scope, stepId)
+  const agendaEvent = agendaRows[0]
+  if (agendaRows.length !== 1 || !agendaEvent || !scopedEvent(agendaEvent, COGNITIVE_AGENDA_EVENT_TYPE, stepId, agendaKey, scope, null)) return null
+  const parsedAgenda = parseCognitiveAgendaReceipt(eventPayload(agendaEvent), { sessionId: scope.sessionId, turnId: scope.turnId, taskId: scope.rootTaskId, stepId })
+  if (!parsedAgenda || !isDeepStrictEqual(parsedAgenda, agenda)) return null
+
+  const stepStarts = rowsFor(events, "step.started", stepId, `step-started:${stepId}`, scope, stepId)
+  const stepStart = stepStarts[0], stepStartPayload = stepStart && eventPayload(stepStart)
+  if (stepStarts.length !== 1 || !stepStart || !scopedEvent(stepStart, "step.started", stepId, `step-started:${stepId}`, scope, null)
+    || !exactKeys(stepStartPayload, ["stepId", "ordinal", "taskId"]) || stepStartPayload.stepId !== stepId
+    || stepStartPayload.taskId !== scope.rootTaskId || stepStartPayload.ordinal !== step.ordinal || agendaEvent.causationId !== stepStart.id) return null
+
+  const starts = rowsFor(events, "model.started", stepId, `model-started:${stepId}`, scope, stepId)
+  const completions = rowsFor(events, "model.completed", stepId, `model-completed:${stepId}`, scope, stepId)
+  const usages = rowsFor(events, "model.usage", stepId, `model-usage:${stepId}`, scope, stepId)
+  const failures = rowsFor(events, "model.failed", stepId, `model-failed:${stepId}`, scope, stepId)
+  if (starts.length !== 1 || completions.length !== 1 || usages.length !== 1 || failures.length !== 0) return null
+  const started = starts[0]!, completed = completions[0]!, usageEvent = usages[0]!
+  const profile = object(step.modelProfileSnapshot), startedPayload = eventPayload(started), usagePayload = eventPayload(usageEvent)
+  const completedReceipt = parseModelCompletedReceipt(eventPayload(completed))
+  const completionKeys = eventPayload(completed) && Reflect.ownKeys(eventPayload(completed)!)
+  if (!scopedEvent(started, "model.started", stepId, `model-started:${stepId}`, scope, null)
+    || !exactKeys(startedPayload, ["provider", "model", "taskId"]) || startedPayload.taskId !== scope.rootTaskId
+    || typeof profile?.provider !== "string" || typeof profile.model !== "string"
+    || startedPayload.provider !== profile.provider || startedPayload.model !== profile.model
+    || !scopedEvent(completed, "model.completed", stepId, `model-completed:${stepId}`, scope, null) || !completedReceipt
+    || completedReceipt.taskId !== scope.rootTaskId || completedReceipt.provider !== startedPayload.provider
+    || completedReceipt.model !== startedPayload.model || completedReceipt.toolCallCount === undefined
+    || completedReceipt.toolCallCount < 1 || completedReceipt.toolCallCount > 128
+    || completionKeys?.length !== 4
+    || !scopedEvent(usageEvent, "model.usage", stepId, `model-usage:${stepId}`, scope, null)
+    || !exactKeys(usagePayload, ["provider", "model", "usage", "taskId"]) || usagePayload.taskId !== scope.rootTaskId
+    || usagePayload.provider !== startedPayload.provider || usagePayload.model !== startedPayload.model) return null
+  const usage = validUsage(usagePayload.usage)
+  if (!usage || started.causationId !== agendaEvent.id || completed.causationId !== started.id || usageEvent.causationId !== completed.id) return null
+  const startSequence = sequence(stepStart.sequence), agendaSequence = sequence(agendaEvent.sequence), modelStartSequence = sequence(started.sequence)
+  const completionSequence = sequence(completed.sequence), usageSequence = sequence(usageEvent.sequence)
+  if (!startSequence || !agendaSequence || !modelStartSequence || !completionSequence || !usageSequence
+    || startSequence >= agendaSequence || agendaSequence >= modelStartSequence || modelStartSequence >= completionSequence || completionSequence >= usageSequence) return null
+
+  const calls = items.filter(item => item.stepId === stepId && item.type === "tool_call")
+  const results = items.filter(item => item.stepId === stepId && item.type === "tool_result")
+  if (calls.length !== completedReceipt.toolCallCount || results.length !== calls.length) return null
+  const restored = restoreToolCallState(items, events)
+  const callIds = new Set<string>(), resultCloseEvents: Array<{ id: string; sequence: bigint }> = []
+  for (const callItem of calls) {
+    const call = object(callItem.content), callId = call?.toolCallId, toolName = call?.toolName
+    if (callItem.taskId !== scope.rootTaskId || callItem.status !== "completed" || callItem.phase !== null || Number(callItem.revision) !== 2
+      || !identifier(callItem.id) || callItem.stepId !== stepId || !exactKeys(call, ["toolCallId", "toolName", "toolVersion", "status", "errorCode", "input"])
+      || !identifier(callId) || callIds.has(callId) || !identifier(toolName) || DISCOVERY_SPECIAL_TOOLS.has(toolName)
+      || call.toolVersion !== "1" || call.status !== "completed" || call.errorCode !== null || !object(call.input)) return null
+    callIds.add(callId)
+    const matches = results.filter(result => object(result.content)?.toolCallId === callId)
+    const resultItem = matches[0], result = object(resultItem?.content)
+    if (matches.length !== 1 || !resultItem || resultItem.taskId !== scope.rootTaskId || resultItem.stepId !== stepId
+      || resultItem.status !== "completed" || resultItem.phase !== null || Number(resultItem.revision) !== 2 || !identifier(resultItem.id)
+      || !exactKeys(result, ["toolCallId", "output", "errorCode"]) || result.toolCallId !== callId || result.errorCode !== null) return null
+    const recovered = restored.observations.filter(observation => observation.id === `tool-result:${callId}`)
+    if (recovered.length !== 1 || !isDeepStrictEqual(object(recovered[0]!.content)?.output, result.output)
+      || restored.pending.some(pending => pending.stepId === stepId && pending.call.id === callId)) return null
+
+    const callStarted = itemEvents(events, "item.started", callItem, scope, `item-started:${callItem.id}`)
+    const callCompleted = itemEvents(events, "item.completed", callItem, scope, `tool-call-completed:${callId}:${callItem.id}:2`)
+    const toolStarted: Row[] = rowsFor(events, "tool_call.started", callId, `tool-started:${callId}`, scope, stepId)
+      .filter(event => event.itemId === callItem.id || event.correlationId === callId)
+    const toolCompleted: Row[] = rowsFor(events, "tool_call.completed", callId, `tool-finished:${callId}`, scope, stepId)
+      .filter(event => event.itemId === callItem.id || event.correlationId === callId)
+    const resultStarted = itemEvents(events, "item.started", resultItem, scope, `item-started:${resultItem.id}`)
+    const resultCompleted = itemEvents(events, "item.completed", resultItem, scope, `tool-result-completed:${callId}:${resultItem.id}:2`)
+    if (callStarted.length !== 1 || callCompleted.length !== 1 || toolStarted.length !== 1 || toolCompleted.length !== 1
+      || resultStarted.length !== 1 || resultCompleted.length !== 1) return null
+    const callStartEvent = callStarted[0]!, callDoneEvent = callCompleted[0]!, toolStartEvent = toolStarted[0]!, toolDoneEvent = toolCompleted[0]!
+    const resultStartEvent = resultStarted[0]!, resultDoneEvent = resultCompleted[0]!
+    if (!itemEventScope(callStartEvent, "item.started", callItem, scope, `item-started:${callItem.id}`)
+      || callStartEvent.payload !== null || !itemEventScope(callDoneEvent, "item.completed", callItem, scope, `tool-call-completed:${callId}:${callItem.id}:2`)
+      || callDoneEvent.payload !== null || !scopedEvent(toolStartEvent, "tool_call.started", callId, `tool-started:${callId}`, scope, callItem.id as string)
+      || toolStartEvent.eventItemType !== "tool_call" || toolStartEvent.eventItemStepId !== stepId || toolStartEvent.eventItemTaskId !== scope.rootTaskId
+      || toolStartEvent.payload !== null || !scopedEvent(toolDoneEvent, "tool_call.completed", callId, `tool-finished:${callId}`, scope, callItem.id as string)
+      || !exactKeys(eventPayload(toolDoneEvent), ["toolCallId", "toolName", "status", "errorCode", "taskId"])
+      || eventPayload(toolDoneEvent)?.toolCallId !== callId || eventPayload(toolDoneEvent)?.toolName !== toolName
+      || eventPayload(toolDoneEvent)?.status !== "completed" || eventPayload(toolDoneEvent)?.errorCode !== null
+      || toolDoneEvent.eventItemType !== "tool_call" || toolDoneEvent.eventItemStepId !== stepId || toolDoneEvent.eventItemTaskId !== scope.rootTaskId
+      || eventPayload(toolDoneEvent)?.taskId !== scope.rootTaskId || !itemEventScope(resultStartEvent, "item.started", resultItem, scope, `item-started:${resultItem.id}`)
+      || resultStartEvent.payload !== null || !itemEventScope(resultDoneEvent, "item.completed", resultItem, scope, `tool-result-completed:${callId}:${resultItem.id}:2`)
+      || resultDoneEvent.payload !== null || toolStartEvent.causationId !== callStartEvent.id || callDoneEvent.causationId !== toolStartEvent.id
+      || toolDoneEvent.causationId !== callDoneEvent.id || resultStartEvent.causationId !== toolDoneEvent.id || resultDoneEvent.causationId !== resultStartEvent.id) return null
+    const sequences = [callStartEvent, toolStartEvent, callDoneEvent, toolDoneEvent, resultStartEvent, resultDoneEvent].map(event => sequence(event.sequence))
+    if (sequences.some(value => value === null) || sequences[0]! <= usageSequence || sequences[0]! >= sequences[1]!
+      || sequences[1]! >= sequences[2]! || sequences[2]! >= sequences[3]! || sequences[3]! >= sequences[4]! || sequences[4]! >= sequences[5]!) return null
+    resultCloseEvents.push({ id: String(resultDoneEvent.id), sequence: sequences[5]! })
+  }
+  if (results.length !== callIds.size || events.some(event => event.type === "tool_call.failed" && event.eventItemStepId === stepId)) return null
+  const closes = rowsFor(events, "step.completed", stepId, `step-completed:${stepId}`, scope, stepId)
+  if (closes.length !== 0 || resultCloseEvents.length !== calls.length || resultCloseEvents.some(value => value.sequence <= usageSequence)) return null
+  const lastResult = resultCloseEvents.reduce((latest, candidate) => candidate.sequence > latest.sequence ? candidate : latest)
+  return { stepId, toolCallCount: calls.length, usage, closeCauseId: lastResult.id, agendaEventId: agendaEvent.id as string }
+}
+
+/** Close only a fully persisted discovery tool batch inside the caller's owner-fenced state transaction. */
+export async function recoverInteractiveDiscoveryCompletedToolBatch(input: {
+  readonly client: Client; readonly pool: TurnEnginePool; readonly lease: TurnLease; readonly turn: Row; readonly rootTaskId: string
+  readonly step: Row; readonly steps: readonly Row[]; readonly items: readonly Row[]; readonly events: readonly Row[]
+  readonly agenda?: CognitiveAgendaReceipt; readonly now: Date
+}): Promise<Recovery | null> {
+  const { client, pool, lease, turn, rootTaskId, step, steps, items, events, agenda, now } = input
+  if (providerResultUnknownTurnInputKind(turn.input, turn.source, turn.executionMode, rootTaskId) !== "interactive_discovery"
+    || turn.status !== "in_progress" || step.status !== "streaming" || steps.at(-1)?.id !== step.id
+    || steps.filter(row => row.status === "streaming").length !== 1) return null
+  const owner = executionOwnerFence({ kind: "turn", taskId: rootTaskId, lease })
+  if (!await lockTurnEngineOpenSession(client, owner) || !await lockTurnEngineOwnedTurn(client, owner)) return null
+  await assertSessionWorkAdmission(client, owner)
+  const root = await client.query<Row>(`WITH wall_clock AS MATERIALIZED (SELECT clock_timestamp() AS "at")
+    SELECT task."id", task."attemptCount", task."status", task."interruptRequestedAt",
+      ((task."leaseOwner"=$4 AND task."leaseExpiresAt">wall_clock."at")
+        OR (task."leaseOwner" IS NOT NULL AND task."leaseExpiresAt"<=wall_clock."at")) AS "recoverableLease"
+    FROM wall_clock JOIN "sub_agent_tasks" AS task ON task."id"=$1 AND task."sessionId"=$2 AND task."turnId"=$3
+      AND task."rootTaskId"=$1 AND task."parentTaskId" IS NULL AND task."role"='orchestrator' AND task."taskType"='root'
+    JOIN "agent_sessions" AS session ON session."id"=task."sessionId" AND session."userId"=$5
+    FOR UPDATE OF task`, [rootTaskId, lease.sessionId, lease.turnId, lease.ownerId, lease.userId])
+  if (root.rows.length !== 1 || Number(root.rows[0]!.attemptCount) !== 1 || root.rows[0]!.status !== "running"
+    || root.rows[0]!.interruptRequestedAt != null || root.rows[0]!.recoverableLease !== true) return null
+  const locked = await client.query<Row>(`SELECT "id", "taskId", "ordinal", "attempt", "status", "finishReason", "errorCode", "completedAt",
+      "inputThroughSequence", "consumedInputIds", "providerResponseId", "providerConversationId", "modelProfileSnapshot",
+      "inputTokens", "outputTokens", "estimatedCostUsd"
+    FROM "agent_steps" WHERE "id"=$1 AND "sessionId"=$2 AND "turnId"=$3 AND "taskId"=$4 AND "attempt"=1 FOR UPDATE`,
+  [step.id, lease.sessionId, lease.turnId, rootTaskId])
+  const current = locked.rows[0]
+  if (!current || !sameStep(current, step)) return null
+  const proof = proveCompletedToolBatch({ scope: { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId },
+    step: current, items, events, agenda })
+  if (!proof) return null
+  const digest = await readAgendaContextBindingDigest(client, { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId, stepId: proof.stepId }, proof.stepId,
+    proof.agendaEventId)
+  if (!digest) return null
+  const update = await client.query(`UPDATE "agent_steps" SET "status"='completed', "finishReason"='tool_calls', "errorCode"=NULL,
+      "inputTokens"=$1, "outputTokens"=$2, "estimatedCostUsd"=$3, "completedAt"=$4
+    WHERE "id"=$5 AND "sessionId"=$6 AND "turnId"=$7 AND "taskId"=$8 AND "attempt"=1 AND "status"='streaming'
+      AND "finishReason" IS NULL AND "errorCode" IS NULL AND "completedAt" IS NULL AND "inputTokens"=0 AND "outputTokens"=0 AND "estimatedCostUsd"=0`,
+  [proof.usage.inputTokens, proof.usage.outputTokens, proof.usage.estimatedCostUsd, now, proof.stepId, lease.sessionId, lease.turnId, rootTaskId])
+  if (update.rowCount !== 1) throw new Error("interactive_discovery_result_step_conflict")
+  const appended = await appendTurnEngineEventBatch(pool, [{ owner, id: randomUUID(), itemId: null, type: "step.completed", correlationId: proof.stepId,
+    causationId: proof.closeCauseId, idempotencyKey: `turn:${lease.turnId}:event:step-completed:${proof.stepId}`,
+    payload: { stepId: proof.stepId, status: "completed", toolCallCount: proof.toolCallCount, taskId: rootTaskId } }], client)
+  if (appended.length !== 1) throw new Error("interactive_discovery_result_step_event_conflict")
+  Object.assign(step, { status: "completed", finishReason: "tool_calls", errorCode: null, completedAt: now,
+    inputTokens: proof.usage.inputTokens, outputTokens: proof.usage.outputTokens, estimatedCostUsd: proof.usage.estimatedCostUsd })
+  return { toolCallCount: proof.toolCallCount, usage: proof.usage }
+}
