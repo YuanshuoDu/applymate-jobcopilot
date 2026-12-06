@@ -22091,12 +22091,47 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       noteFixtureSigkillTurnJob(firstWorker, turnQueueName!, turnDispatch.turnJobId(value.turnId, generation))
       await killProcessFixture(firstWorker)
       if (firstWorker.signalCode !== "SIGKILL") throw new Error("First Root Worker process was not killed at the exact crash cut")
-      const expiredRootLease = await pool!.query(
+      const latestTurnAtCrash = await currentTurn()
+      if (latestTurnAtCrash.status !== "in_progress" || latestTurnAtCrash.leaseOwnerId !== turnAtCut.leaseOwnerId
+        || latestTurnAtCrash.leaseVersion !== turnAtCut.leaseVersion
+        || !(latestTurnAtCrash.leaseExpiresAt instanceof Date) || latestTurnAtCrash.leaseExpiresAt.getTime() <= Date.now()) {
+        throw new Error("Killed Root Worker no longer owned the exact live Turn lease")
+      }
+      const rootLeaseAtCut = await pool!.query<{ status: string; attemptCount: number; leaseOwner: string | null;
+        leaseExpiresAt: Date | null; interruptRequestedAt: Date | null }>(
+        `SELECT "status", "attemptCount", "leaseOwner", "leaseExpiresAt", "interruptRequestedAt"
+         FROM "sub_agent_tasks" WHERE "id"=$1 AND "sessionId"=$2 AND "turnId"=$3
+           AND "rootTaskId"=$1 AND "parentTaskId" IS NULL AND "role"='orchestrator' AND "taskType"='root'`,
+        [rootTaskId, value.sessionId, value.turnId])
+      const rootLeaseAtCutRow = rootLeaseAtCut.rows[0]
+      if (rootLeaseAtCut.rows.length !== 1 || !rootLeaseAtCutRow || rootLeaseAtCutRow.status !== "running"
+        || rootLeaseAtCutRow.attemptCount !== 1 || rootLeaseAtCutRow.leaseOwner !== latestTurnAtCrash.leaseOwnerId
+        || !(rootLeaseAtCutRow.leaseExpiresAt instanceof Date) || rootLeaseAtCutRow.leaseExpiresAt.getTime() <= Date.now()
+        || rootLeaseAtCutRow.leaseExpiresAt.getTime() !== latestTurnAtCrash.leaseExpiresAt.getTime()
+        || rootLeaseAtCutRow.interruptRequestedAt !== null) {
+        throw new Error("Killed Root Worker did not leave its exact synchronized Root lease")
+      }
+      const expiredTurnLease = await pool!.query(
         `UPDATE "agent_turns" SET "leaseExpiresAt" = clock_timestamp() - INTERVAL '1 second', "updatedAt" = CURRENT_TIMESTAMP
          WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3 AND "rootTaskId" = $4
            AND "status" = 'in_progress' AND "leaseOwnerId" = $5 AND "leaseVersion" = $6
            AND "leaseExpiresAt" > clock_timestamp() RETURNING "id"`,
-        [value.turnId, value.sessionId, value.userId, rootTaskId, turnAtCut.leaseOwnerId, turnAtCut.leaseVersion])
+        [value.turnId, value.sessionId, value.userId, rootTaskId, latestTurnAtCrash.leaseOwnerId, latestTurnAtCrash.leaseVersion])
+      if (expiredTurnLease.rowCount !== 1) throw new Error("Exact killed Turn lease was not expired for recovery")
+      const expiredRootLease = await pool!.query(
+        `UPDATE "sub_agent_tasks" AS root SET "leaseExpiresAt" = clock_timestamp() - INTERVAL '1 second', "updatedAt" = CURRENT_TIMESTAMP
+         WHERE root."id" = $1 AND root."sessionId" = $2 AND root."turnId" = $3 AND root."rootTaskId" = $1
+           AND root."parentTaskId" IS NULL AND root."role" = 'orchestrator' AND root."taskType" = 'root'
+           AND root."status" = 'running' AND root."attemptCount" = 1 AND root."leaseOwner" = $4
+           AND root."leaseExpiresAt" = $5 AND root."leaseExpiresAt" > clock_timestamp()
+           AND root."interruptRequestedAt" IS NULL
+           AND EXISTS (SELECT 1 FROM "agent_sessions" session WHERE session."id" = $2 AND session."userId" = $6)
+           AND EXISTS (SELECT 1 FROM "agent_turns" turn WHERE turn."id" = $3 AND turn."sessionId" = $2
+             AND turn."userId" = $6 AND turn."rootTaskId" = $1 AND turn."status" = 'in_progress'
+             AND turn."leaseOwnerId" = $4 AND turn."leaseVersion" = $7 AND turn."leaseExpiresAt" <= clock_timestamp())
+         RETURNING root."id"`,
+        [rootTaskId, value.sessionId, value.turnId, latestTurnAtCrash.leaseOwnerId, rootLeaseAtCutRow.leaseExpiresAt,
+          value.userId, latestTurnAtCrash.leaseVersion])
       if (expiredRootLease.rowCount !== 1) throw new Error("Exact killed Root lease was not expired for recovery")
       const expiredDublinLease = await pool!.query(
         `UPDATE "sub_agent_tasks" SET "leaseExpiresAt" = clock_timestamp() - INTERVAL '1 second', "updatedAt" = CURRENT_TIMESTAMP
