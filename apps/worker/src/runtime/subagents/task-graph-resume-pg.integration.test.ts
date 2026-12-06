@@ -15426,17 +15426,14 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       expect(workerOne.kill("SIGKILL")).toBe(true)
       await firstExit
       expect(workerOne.signalCode).toBe("SIGKILL")
-      const firstRootOwnerId = `p3-process-restart-discovery-worker-${workerOne.pid}`
-      const firstRootLease = await pool!.query<{ status: string; attemptCount: number; leaseOwner: string | null; leaseExpiresAt: Date | null; leaseValid: boolean }>(
+      const firstRootLease = await pool!.query<{ status: string; attemptCount: number; leaseOwner: string | null; leaseExpiresAt: Date | null; leaseValid: boolean | null }>(
         `SELECT "status", "attemptCount", "leaseOwner", "leaseExpiresAt", "leaseExpiresAt">clock_timestamp() AS "leaseValid" FROM "sub_agent_tasks"
          WHERE "id"=$1 AND "sessionId"=$2 AND "turnId"=$3 AND "rootTaskId"=$1`,
         [rootTaskId, value.sessionId, value.turnId],
       )
       expect(firstRootLease.rows).toHaveLength(1)
-      expect(firstRootLease.rows[0]).toMatchObject({ status: "running", attemptCount: 1, leaseOwner: firstRootOwnerId,
-        leaseExpiresAt: expect.any(Date), leaseValid: true })
-      expect(firstRootLease.rows[0]!.leaseExpiresAt!.getTime()).toBeGreaterThan(Date.now())
-      await expirePriorRootLease(firstRootOwnerId)
+      expect(firstRootLease.rows[0]).toEqual({ status: "waiting", attemptCount: 1, leaseOwner: null,
+        leaseExpiresAt: null, leaseValid: null })
       const resetDispatch = await pool!.query(
         `UPDATE "agent_outbox" SET "publishedAt"=NULL WHERE "id"=$1 AND "publishedAt" IS NOT NULL RETURNING "id"`,
         [initialDispatch.rows[0]!.id],
