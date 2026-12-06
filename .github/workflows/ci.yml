@@ -666,6 +666,8 @@ jobs:
             const suites = report.testResults
             const expectedPath = path.resolve(process.env.GITHUB_WORKSPACE, "apps/web/src/lib/admin/observability-ai-usage-reader.pg.integration.test.ts")
             const expectedCases = [
+              { name: "keeps a successful beforeAll setup ready", stage: "setup_success" },
+              { name: "classifies a failed beforeAll setup without exposing its message", stage: "setup_failure" },
               { name: "preserves a real legacy zero as a complete known total", stage: "read_legacy_zero" },
               { name: "treats a real JSONB null as unknown despite a nonzero compatibility cost", stage: "read_json_null" },
               { name: "does not let positive and negative legacy costs cancel into a known zero", stage: "read_sign_cancellation" },
@@ -676,8 +678,9 @@ jobs:
             expectedCases.sort((left, right) => left.name.localeCompare(right.name))
             const suite = Array.isArray(suites) && suites.length === 1 ? suites[0] : null
             const cases = suite?.assertionResults
-            const suiteTitle = Array.isArray(cases) && cases.length > 0 && Array.isArray(cases[0].ancestorTitles)
-              ? cases[0].ancestorTitles[0]
+            const suiteTitle = Array.isArray(cases)
+              ? cases.flatMap(test => Array.isArray(test.ancestorTitles) ? test.ancestorTitles : [])
+                .find(title => typeof title === "string" && title.includes("[admin-observability-collection-guard:")) ?? null
               : null
             const collectionGuardMatch = typeof suiteTitle === "string"
               ? suiteTitle.match(/\[admin-observability-collection-guard:ci=(true|false),databaseUrlExact=(true|false),pgTestUrlExact=(true|false),disposable=(true|false),required=(true|false),databaseUrlPresent=(true|false),describeMode=(active|skip)\]$/)
@@ -697,7 +700,7 @@ jobs:
               const status = testStatuses.get(test.name)
               return { test: test.name, stage: test.stage, status: caseStatusAllowlist.has(status) ? status : "missing" }
             })
-            const fixtureStages = new Set(["client_init", "connect", "seed_legacy_zero", "seed_json_null", "seed_sign_cancellation", "seed_nonfinite", "seed_keyset_page", "seed_row_cap", "cleanup_delete", "cleanup_disconnect"])
+            const fixtureStages = new Set(["client_init", "connect", "verify_prefix_unowned", "before_all", "seed_legacy_zero", "seed_json_null", "seed_sign_cancellation", "seed_nonfinite", "seed_keyset_page", "seed_row_cap", "cleanup_delete", "cleanup_disconnect"])
             const errorCategories = new Set(["numeric_out_of_range", "invalid_text_representation", "not_null_violation", "foreign_key_violation", "unique_violation", "read_only_violation", "serialization_failure", "insufficient_privilege", "undefined_table", "undefined_column", "undefined_function", "too_many_connections", "query_cancelled", "connection_unreachable", "connection_timeout", "connection_closed", "raw_query_failed", "missing_table", "missing_column", "data_conversion", "other"])
             const fixtureDiagnostics = new Map()
             function findFixtureDiagnostics(value) {
@@ -777,7 +780,7 @@ jobs:
               process.exitCode = 1
             } else {
               console.log(JSON.stringify({ event: "admin_observability_ai_cost_reader_collection_guard", ...collectionGuard, suiteStatus, reportSuccess: report.success === true }))
-              console.log("admin_observability_ai_cost_reader_passed_6")
+              console.log("admin_observability_ai_cost_reader_passed_8_including_6_real_pg_cases")
             }
           } catch {
             console.error("admin_observability_ai_cost_reader_report_failed")

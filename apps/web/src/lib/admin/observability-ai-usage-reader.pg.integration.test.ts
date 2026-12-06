@@ -61,7 +61,12 @@ const ids = {
 const observationVersion = MODEL_USAGE_OBSERVATION_SCHEMA_VERSION
 let fixtureDb: PrismaClient | undefined
 let fixtureSeeded = false
-type FixtureStage = 'client_init' | 'connect' | 'seed_legacy_zero' | 'seed_json_null' | 'seed_sign_cancellation' | 'seed_nonfinite' | 'seed_keyset_page' | 'seed_row_cap' | 'cleanup_delete' | 'cleanup_disconnect'
+let fixtureConnected = false
+let fixturePrefixClaimed = false
+let fixtureFinalized = false
+type FixtureStage = 'client_init' | 'connect' | 'verify_prefix_unowned' | 'seed_legacy_zero' | 'seed_json_null' | 'seed_sign_cancellation' | 'seed_nonfinite' | 'seed_keyset_page' | 'seed_row_cap' | 'cleanup_delete' | 'cleanup_disconnect'
+type FixtureFailure = { stage: FixtureStage | 'before_all'; category: string }
+let fixtureFailure: FixtureFailure | undefined
 
 const DATABASE_ERROR_CATEGORIES: Record<string, string> = {
   '22003': 'numeric_out_of_range',
@@ -96,13 +101,72 @@ function safeDatabaseErrorCategory(error: unknown): string {
   return 'other'
 }
 
+async function captureFixtureSetup(operation: () => Promise<void>): Promise<FixtureFailure | undefined> {
+  try {
+    await operation()
+    return undefined
+  } catch (error) {
+    return { stage: 'before_all', category: safeDatabaseErrorCategory(error) }
+  }
+}
+
 async function runFixtureStage(stage: FixtureStage, operation: () => Promise<unknown>): Promise<void> {
   try {
     await operation()
   } catch (error) {
-    throw new Error(`ADMIN_OBSERVABILITY_PG_FIXTURE:${stage}:${safeDatabaseErrorCategory(error)}`)
+    const category = safeDatabaseErrorCategory(error)
+    fixtureFailure ??= { stage, category }
+    throw new Error(`ADMIN_OBSERVABILITY_PG_FIXTURE:${stage}:${category}`)
   }
 }
+
+function assertFixtureReady(): void {
+  if (databaseUrl && fixtureDb && fixtureConnected && fixtureSeeded && !fixtureFailure) return
+  const failure = fixtureFailure ?? { stage: 'before_all', category: 'other' }
+  throw new Error(`ADMIN_OBSERVABILITY_PG_FIXTURE:${failure.stage}:${failure.category}`)
+}
+
+async function cleanupFixtureRows(): Promise<void> {
+  if (!fixtureDb || !fixtureConnected || !fixturePrefixClaimed) return
+  await runFixtureStage('cleanup_delete', async () => {
+    const deleted = await fixtureDb!.$executeRaw`DELETE FROM public.ai_usage_events WHERE id LIKE ${`${idPrefix}%`}`
+    if (fixtureSeeded) expect(deleted).toBe(expectedFixtureRows)
+  })
+  fixturePrefixClaimed = false
+}
+
+async function finalizeFixture(): Promise<void> {
+  if (!fixtureDb || fixtureFinalized) return
+  let failure: unknown
+  try {
+    await cleanupFixtureRows()
+  } catch (error) {
+    failure = error
+  }
+  try {
+    await runFixtureStage('cleanup_disconnect', async () => {
+      await fixtureDb!.$disconnect()
+      fixtureConnected = false
+    })
+  } catch (error) {
+    failure ??= error
+  }
+  fixtureFinalized = true
+  if (failure) throw failure
+}
+
+describe('admin observability fixture setup error handling', () => {
+  it('keeps a successful beforeAll setup ready', async () => {
+    await expect(captureFixtureSetup(async () => {})).resolves.toBeUndefined()
+  })
+
+  it('classifies a failed beforeAll setup without exposing its message', async () => {
+    const error = Object.assign(new Error('synthetic fixture failure detail'), { code: 'P1001' })
+    const failure = await captureFixtureSetup(async () => { throw error })
+    expect(failure).toEqual({ stage: 'before_all', category: 'connection_unreachable' })
+    expect(JSON.stringify(failure)).not.toContain('synthetic fixture failure detail')
+  })
+})
 
 function rangeAt(timestamp: Date) {
   return { since: new Date(timestamp.getTime() - 1_000), until: new Date(timestamp.getTime() + 1_000) }
@@ -120,23 +184,34 @@ async function insertLegacy(id: string, cost: number, createdAt: Date) {
 
 describeWithPostgres(`admin AI usage reader on protected disposable PostgreSQL${collectionGuardSuffix}`, () => {
   beforeAll(async () => {
-    await runFixtureStage('client_init', async () => {
-      fixtureDb = new PrismaClient({ datasources: { db: { url: databaseUrl! } } })
-    })
-    await runFixtureStage('connect', async () => fixtureDb!.$connect())
-    await runFixtureStage('seed_legacy_zero', async () => insertLegacy(ids.legacyZero, 0, times.legacyZero))
-    await runFixtureStage('seed_json_null', async () => fixtureDb!.$executeRaw`
+    const fallbackFailure = await captureFixtureSetup(async () => {
+      await runFixtureStage('client_init', async () => {
+        fixtureDb = new PrismaClient({ datasources: { db: { url: databaseUrl! } } })
+      })
+      await runFixtureStage('connect', async () => {
+        await fixtureDb!.$connect()
+        fixtureConnected = true
+      })
+      await runFixtureStage('verify_prefix_unowned', async () => {
+        const rows = await fixtureDb!.$queryRaw<Array<{ count: bigint | number }>>`
+          SELECT COUNT(*) AS count FROM public.ai_usage_events WHERE id LIKE ${`${idPrefix}%`}
+        `
+        if (rows.length !== 1 || rows[0]!.count.toString() !== '0') throw new Error('Fixture prefix is not unowned')
+        fixturePrefixClaimed = true
+      })
+      await runFixtureStage('seed_legacy_zero', async () => insertLegacy(ids.legacyZero, 0, times.legacyZero))
+      await runFixtureStage('seed_json_null', async () => fixtureDb!.$executeRaw`
       INSERT INTO public.ai_usage_events
         (id, feature_key, provider, model, credential_source, runtime, input_tokens, output_tokens,
          estimated_cost_usd, usage_observation_schema_version, usage_observation, latency_ms, status, created_at)
       VALUES (${ids.jsonNull}, 'observability_reader_fixture', 'fixture', 'fixture', 'platform', 'test', 0, 0,
         987.654, ${observationVersion}, 'null'::jsonb, 1, 'success', ${times.jsonNull})
-    `)
-    await runFixtureStage('seed_sign_cancellation', async () => {
-      await insertLegacy(ids.signPositive, 1, times.signCancellation)
-      await insertLegacy(ids.signNegative, -1, times.signCancellation)
-    })
-    await runFixtureStage('seed_nonfinite', async () => fixtureDb!.$executeRaw`
+      `)
+      await runFixtureStage('seed_sign_cancellation', async () => {
+        await insertLegacy(ids.signPositive, 1, times.signCancellation)
+        await insertLegacy(ids.signNegative, -1, times.signCancellation)
+      })
+      await runFixtureStage('seed_nonfinite', async () => fixtureDb!.$executeRaw`
       INSERT INTO public.ai_usage_events
         (id, feature_key, provider, model, credential_source, runtime, input_tokens, output_tokens,
          estimated_cost_usd, usage_observation_schema_version, usage_observation, latency_ms, status, created_at)
@@ -147,8 +222,8 @@ describeWithPostgres(`admin AI usage reader on protected disposable PostgreSQL${
           'Infinity'::double precision, NULL, NULL, 1, 'success', ${times.nonFinite}),
         (${ids.nonFiniteNegativeInfinity}, 'observability_reader_fixture', 'fixture', 'fixture', 'platform', 'test', 0, 0,
           '-Infinity'::double precision, NULL, NULL, 1, 'success', ${times.nonFinite})
-    `)
-    await runFixtureStage('seed_keyset_page', async () => fixtureDb!.$executeRaw`
+      `)
+      await runFixtureStage('seed_keyset_page', async () => fixtureDb!.$executeRaw`
       INSERT INTO public.ai_usage_events
         (id, user_id, feature_key, provider, model, credential_source, runtime, input_tokens, output_tokens,
          estimated_cost_usd, usage_observation_schema_version, usage_observation, latency_ms, status, created_at)
@@ -162,63 +237,65 @@ describeWithPostgres(`admin AI usage reader on protected disposable PostgreSQL${
         ),
         1, 'success', ${times.paged}
       FROM generate_series(1, 501) AS series(ordinal)
-    `)
-    await runFixtureStage('seed_row_cap', async () => fixtureDb!.$executeRaw`
+      `)
+      await runFixtureStage('seed_row_cap', async () => fixtureDb!.$executeRaw`
       INSERT INTO public.ai_usage_events
         (id, user_id, feature_key, provider, model, credential_source, runtime, input_tokens, output_tokens,
          estimated_cost_usd, usage_observation_schema_version, usage_observation, latency_ms, status, created_at)
       SELECT ${ids.capPrefix} || lpad(ordinal::text, 5, '0'), NULL, 'observability_reader_fixture', 'fixture', 'fixture',
         'platform', 'test', 0, 0, 99.99, ${observationVersion}, 'null'::jsonb, 1, 'success', ${times.overCap}
       FROM generate_series(1, 25001) AS series(ordinal)
-    `)
-    fixtureSeeded = true
+      `)
+      fixtureSeeded = true
+    })
+    fixtureFailure ??= fallbackFailure
   }, 30_000)
 
-  afterAll(async () => {
-    if (!fixtureDb) return
-    try {
-      await runFixtureStage('cleanup_delete', async () => {
-        const deleted = await fixtureDb!.$executeRaw`DELETE FROM public.ai_usage_events WHERE id LIKE ${`${idPrefix}%`}`
-        if (fixtureSeeded) expect(deleted).toBe(expectedFixtureRows)
-      })
-    } finally {
-      await runFixtureStage('cleanup_disconnect', async () => fixtureDb!.$disconnect())
-    }
-  })
+  afterAll(async () => finalizeFixture())
 
   it('preserves a real legacy zero as a complete known total', async () => {
+    assertFixtureReady()
     const { since, until } = rangeAt(times.legacyZero)
     const snapshot = await readAdminAiUsageSnapshot(since, until)
     expect(snapshot).toMatchObject({ calls: 1, estimatedCostUsd: 0, costObservation: { state: 'complete' } })
   })
 
   it('treats a real JSONB null as unknown despite a nonzero compatibility cost', async () => {
+    assertFixtureReady()
     const { since, until } = rangeAt(times.jsonNull)
     const snapshot = await readAdminAiUsageSnapshot(since, until)
     expect(snapshot).toMatchObject({ estimatedCostUsd: null, costObservation: { state: 'partial', unknownCount: 1 } })
   })
 
   it('does not let positive and negative legacy costs cancel into a known zero', async () => {
+    assertFixtureReady()
     const { since, until } = rangeAt(times.signCancellation)
     const snapshot = await readAdminAiUsageSnapshot(since, until)
     expect(snapshot).toMatchObject({ estimatedCostUsd: null, costObservation: { state: 'partial', unknownCount: 1 } })
   })
 
   it('counts PostgreSQL NaN and infinities as unknown legacy costs', async () => {
+    assertFixtureReady()
     const { since, until } = rangeAt(times.nonFinite)
     const snapshot = await readAdminAiUsageSnapshot(since, until)
     expect(snapshot).toMatchObject({ estimatedCostUsd: null, costObservation: { state: 'partial', unknownCount: 3 } })
   })
 
   it('reconciles tied real rows across the 500-row keyset boundary', async () => {
+    assertFixtureReady()
     const { since, until } = rangeAt(times.paged)
     const snapshot = await readAdminAiUsageSnapshot(since, until)
     expect(snapshot).toMatchObject({ calls: 501, estimatedCostUsd: 0.0501, costObservation: { state: 'complete' } })
   })
 
   it('returns unavailable without a subtotal above the real non-legacy row cap', async () => {
-    const { since, until } = rangeAt(times.overCap)
-    const snapshot = await readAdminAiUsageSnapshot(since, until)
-    expect(snapshot).toMatchObject({ estimatedCostUsd: null, costObservation: { state: 'unavailable' } })
+    assertFixtureReady()
+    try {
+      const { since, until } = rangeAt(times.overCap)
+      const snapshot = await readAdminAiUsageSnapshot(since, until)
+      expect(snapshot).toMatchObject({ estimatedCostUsd: null, costObservation: { state: 'unavailable' } })
+    } finally {
+      await finalizeFixture()
+    }
   })
 })
