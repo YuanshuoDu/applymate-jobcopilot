@@ -16364,7 +16364,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       type SharedSeedState = {
         status: string; rootTaskId: string | null; completedAt: Date | null; finalResponse: string | null
         leaseOwnerId: string | null; leaseExpiresAt: Date | null; leaseStartedAt: Date | null
-        stepCount: number; activeStepCount: number; turnDispatchCount: number; pendingTurnDispatchCount: number
+        stepCount: number; taskRowCount: number; activeStepCount: number; turnDispatchCount: number; pendingTurnDispatchCount: number
         activeTaskCount: number; pendingSubagentDispatchCount: number
         rootId: string | null; rootSessionId: string | null; rootTurnId: string | null; rootRootTaskId: string | null
         rootParentTaskId: string | null; rootRole: string | null; rootTaskType: string | null; rootStatus: string | null
@@ -16376,6 +16376,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
             turn."finalResponse", turn."leaseOwnerId", turn."leaseExpiresAt", turn."leaseStartedAt",
             (SELECT COUNT(*)::int FROM "agent_steps" AS step
               WHERE step."sessionId"=turn."sessionId" AND step."turnId"=turn."id") AS "stepCount",
+            (SELECT COUNT(*)::int FROM "sub_agent_tasks" AS task
+              WHERE task."sessionId"=turn."sessionId" AND task."turnId"=turn."id") AS "taskRowCount",
             (SELECT COUNT(*)::int FROM "agent_steps" AS step
               WHERE step."sessionId"=turn."sessionId" AND step."turnId"=turn."id"
                 AND step."status" NOT IN ('completed', 'failed', 'interrupted')) AS "activeStepCount",
@@ -16409,7 +16411,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       const untouchedSeed = {
         rootTaskId: null, completedAt: null, finalResponse: null,
         leaseOwnerId: null, leaseExpiresAt: null, leaseStartedAt: null,
-        stepCount: 0, activeStepCount: 0, turnDispatchCount: 0, pendingTurnDispatchCount: 0,
+        stepCount: 0, taskRowCount: 0, activeStepCount: 0, turnDispatchCount: 0, pendingTurnDispatchCount: 0,
         activeTaskCount: 0, pendingSubagentDispatchCount: 0,
       }
       const initialSharedSeed = await readSharedSeedState()
