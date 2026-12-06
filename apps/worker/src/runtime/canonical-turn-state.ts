@@ -48,7 +48,6 @@ export type CanonicalTurnState = {
   readonly resume?: TurnResumeState
   readonly recoveredWaitControl?: import("./turns/turn-execution-wait.js").RecoveredArchivedWaitControl
 }
-
 export type CanonicalTurnIntent = TurnIntent
 export const INTERACTIVE_DISCOVERY_INTENT: Extract<TurnIntent, { kind: "interactive_discovery_shortlist" }> = Object.freeze({ kind: "interactive_discovery_shortlist", version: 1 })
 type Row = Record<string, unknown>
@@ -208,10 +207,11 @@ export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lea
     const retiredSuccessor = ordinaryObjective ? await prepareRetiredStartedSuccessorCandidate({ client,
       owner: executionOwnerFence({ kind: "turn", taskId: ordinaryObjective.rootTaskId, lease }), ordinaryObjective, proofHint,
       steps: stepsResult.rows, events: eventsResult.rows, receipt: restoredAgenda, nextOrdinal: baseResume?.nextOrdinal }) : null
-    const agendaScope = await validateCanonicalAgendaResumeFence({ client, receipt: restoredAgenda,
-      steps: stepsResult.rows, events: eventsResult.rows, ordinaryObjective, retiredStartedSuccessor: !!retiredSuccessor })
+    const agendaScope = await validateCanonicalAgendaResumeFence({ client, receipt: restoredAgenda, steps: stepsResult.rows, events: eventsResult.rows, ordinaryObjective, retiredStartedSuccessor: !!retiredSuccessor })
     if (source === "user" && turn.executionMode === "canonical_task_graph" && last?.status === "streaming" && agendaScope === "current"
-      && persistedIntent.kind === OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.kind && validate(TurnIntentSchema, persistedIntent) && !ordinaryObjective)
+      && ((persistedIntent.kind === OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.kind && validate(TurnIntentSchema, persistedIntent) && !ordinaryObjective)
+        || (persistedIntent.kind === INTERACTIVE_DISCOVERY_INTENT.kind && validate(TurnIntentSchema, persistedIntent) && resultInputKind !== "interactive_discovery"
+          && restoredAgenda)))
       throw new Error("committed_agenda_resume_fence_invalid")
     const needsProof = !!(!retiredSuccessor && committedAgendaResumeScope && last?.status === "streaming" && agendaScope === "current")
     const staged = needsProof && restoredAgenda?.resumeFence && last?.id === restoredAgenda.stepId && proofHint && baseResume ? await prepareCommittedAgendaStep(client,
