@@ -16231,7 +16231,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         stepStartedCount: 1, agendaCount: 1, modelStartedCount: 0,
         modelCompletedCount: 0, modelUsageCount: 0, modelFailedCount: 0,
         turnInterruptRequestCount: 0, turnInterruptedCount: 0, rootStatus: "running",
-        rootAttemptCount: expect.any(Number), rootLeaseOwner: workerOwnerId(workerTwo.pid!),
+        rootAttemptCount: expect.any(Number), rootLeaseOwner: resolverOwnerId(workerTwo.pid!),
         rootLeaseExpiresAt: expect.any(Date), rootInterruptRequestedAt: null })
       reportInteractiveDiscoveryResumePhase("held_step_snapshot_checked")
       expect(heldStep.rootAttemptCount).toBeGreaterThan(0)
