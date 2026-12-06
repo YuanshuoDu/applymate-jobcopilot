@@ -266,7 +266,7 @@ describe("completed interactive discovery tool-batch recovery", () => {
     const f = fixture()
     addListActivity(f)
     const recovered = await recoverInteractiveDiscoveryCompletedToolBatch({ client: f.client as never, pool: {} as never, lease: f.lease,
-      turn: f.turn, rootTaskId: scope.rootTaskId, step: f.step, steps: [f.step], items: f.items, events: f.events,
+      turn: f.turn, rootTaskId: scope.rootTaskId, step: f.step, steps: [f.step], items: f.items.filter(item => item.type !== "subagent_activity"), events: f.events,
       agenda: f.agenda as never, now: new Date("2026-12-05T00:00:00Z") })
     expect(recovered).toEqual({ toolCallCount: 1, usage })
     expect(mocks.append).toHaveBeenCalledWith({}, [expect.objectContaining({ type: "step.completed", causationId: "result-done" })], f.client)
@@ -277,7 +277,7 @@ describe("completed interactive discovery tool-batch recovery", () => {
     addListActivity(f, f.call, f.result, f.events.find(row => row.id === "tool-done")!, 8, "activity-item-1", true)
     addSecondListCall(f)
     await expect(recoverInteractiveDiscoveryCompletedToolBatch({ client: f.client as never, pool: {} as never, lease: f.lease,
-      turn: f.turn, rootTaskId: scope.rootTaskId, step: f.step, steps: [f.step], items: f.items, events: f.events,
+      turn: f.turn, rootTaskId: scope.rootTaskId, step: f.step, steps: [f.step], items: f.items.filter(item => item.type !== "subagent_activity"), events: f.events,
       agenda: f.agenda as never, now: new Date() })).resolves.toMatchObject({ toolCallCount: 2 })
     expect(mocks.append).toHaveBeenCalledWith({}, [expect.objectContaining({ type: "step.completed", payload: expect.objectContaining({ toolCallCount: 2 }) })], f.client)
   })
@@ -330,7 +330,7 @@ describe("completed interactive discovery tool-batch recovery", () => {
     const f = fixture()
     mutate(f)
     await expect(recoverInteractiveDiscoveryCompletedToolBatch({ client: f.client as never, pool: {} as never, lease: f.lease,
-      turn: f.turn, rootTaskId: scope.rootTaskId, step: f.step, steps: [f.step], items: f.items, events: f.events,
+      turn: f.turn, rootTaskId: scope.rootTaskId, step: f.step, steps: [f.step], items: f.items.filter(item => item.type !== "subagent_activity"), events: f.events,
       agenda: f.agenda as never, now: new Date() })).resolves.toBeNull()
     expect(f.client.query.mock.calls.some(([sql]) => sql.startsWith("UPDATE \"agent_steps\""))).toBe(false)
     expect(mocks.append).not.toHaveBeenCalled()

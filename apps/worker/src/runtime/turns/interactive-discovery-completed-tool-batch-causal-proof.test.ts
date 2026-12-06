@@ -133,6 +133,8 @@ describe("interactive discovery completed-batch causal proof", () => {
     const result = { ...call, id: "result-item", type: "tool_result" }
     expect(interactiveDiscoveryLoadedItemProjectionRejection([call, result, activity.proofItem],
       [{ ...call }, { ...result }, activity.loadedItem], scope.rootTaskId, "step-1")).toBeNull()
+    expect(interactiveDiscoveryLoadedItemProjectionRejection([call, result, activity.proofItem],
+      [{ ...call }, { ...result }], scope.rootTaskId, "step-1")).toBeNull()
     expect(interactiveDiscoveryLoadedItemProjectionRejection([call, result, { ...activity.proofItem, taskId: "foreign-root" }],
       [{ ...call }, { ...result }, activity.loadedItem], scope.rootTaskId, "step-1")).toBe("tool_batch_loaded_proof_task_mismatch")
     expect(interactiveDiscoveryLoadedItemProjectionRejection([call, result, { ...activity.proofItem, activityOperation: "spawn_subagent" }],
@@ -147,6 +149,9 @@ describe("interactive discovery completed-batch causal proof", () => {
     const input = { ...fixture, stepItems: [fixture.proofItem], loadedItems: [fixture.loadedItem], events: [fixture.event], scope,
       stepId: "step-1", callId: "call-list" }
     expect(proveInteractiveDiscoveryListActivity(input)).toMatchObject({ itemId: "activity-1", event: fixture.event })
+    expect(proveInteractiveDiscoveryListActivity({ ...input, loadedItems: [] })).toMatchObject({ itemId: "activity-1", event: fixture.event })
+    expect(proveInteractiveDiscoveryListActivity({ ...input, loadedItems: [], stepItems: [{ ...fixture.proofItem, activityCount: 51 }] }))
+      .toBe("tool_batch_activity_item_rejected")
     expect(proveInteractiveDiscoveryListActivity({ ...input, events: [] })).toBe("tool_batch_activity_event_rejected")
     expect(proveInteractiveDiscoveryListActivity({ ...input, events: [{ ...fixture.event, idempotencyKey: "wrong-call-key" }] }))
       .toBe("tool_batch_activity_event_rejected")
@@ -166,6 +171,7 @@ describe("interactive discovery completed-batch causal proof", () => {
       .toBe("tool_batch_activity_event_rejected")
     expect(proveInteractiveDiscoveryListActivity({ ...input, events: [{ ...fixture.event, sequence: "6" }] }))
       .toBe("tool_batch_activity_call_link_rejected")
+    expect(proveInteractiveDiscoveryListActivity({ ...input, stepItems: [] })).toBe("tool_batch_activity_item_rejected")
     expect(proveInteractiveDiscoveryListActivity({ ...input, stepItems: [{ ...fixture.proofItem, stepId: "other-step" }] }))
       .toBe("tool_batch_activity_item_rejected")
     expect(proveInteractiveDiscoveryListActivity({ ...input, stepItems: [{ ...fixture.proofItem, taskId: "foreign-root" }] }))

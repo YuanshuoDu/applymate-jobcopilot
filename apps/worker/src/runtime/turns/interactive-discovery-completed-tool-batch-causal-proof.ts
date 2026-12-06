@@ -145,14 +145,13 @@ export function interactiveDiscoveryLoadedItemProjectionRejection(
   for (const item of [...proofTools, ...proofActivities]) {
     if (duplicateLoadedIds.has(item.id as string)) return "tool_batch_loaded_row_duplicate"
     const loaded = loadedById.get(item.id as string)
-    if (!loaded) return "tool_batch_loaded_row_missing"
-    if (loaded.stepId !== item.stepId) return "tool_batch_loaded_row_step_mismatch"
-    if (loaded.taskId !== item.taskId) return "tool_batch_loaded_row_task_mismatch"
-    if (loaded.type !== item.type) return "tool_batch_loaded_row_type_mismatch"
-    if (loaded.status !== item.status) return "tool_batch_loaded_row_status_mismatch"
-    if (loaded.phase !== item.phase) return "tool_batch_loaded_row_phase_mismatch"
-    if (Number(loaded.revision) !== Number(item.revision)) return "tool_batch_loaded_row_revision_mismatch"
-    if (item.type === "subagent_activity") {
+    if (!loaded && item.type !== "subagent_activity") return "tool_batch_loaded_row_missing"
+    if (loaded && (loaded.stepId !== item.stepId || loaded.taskId !== item.taskId || loaded.type !== item.type
+      || loaded.status !== item.status || loaded.phase !== item.phase || Number(loaded.revision) !== Number(item.revision)))
+      return loaded.stepId !== item.stepId ? "tool_batch_loaded_row_step_mismatch" : loaded.taskId !== item.taskId ? "tool_batch_loaded_row_task_mismatch"
+        : loaded.type !== item.type ? "tool_batch_loaded_row_type_mismatch" : loaded.status !== item.status ? "tool_batch_loaded_row_status_mismatch"
+          : loaded.phase !== item.phase ? "tool_batch_loaded_row_phase_mismatch" : "tool_batch_loaded_row_revision_mismatch"
+    if (item.type === "subagent_activity" && loaded) {
       const content = loaded.content && typeof loaded.content === "object" && !Array.isArray(loaded.content) ? loaded.content as Row : null
       const data = content?.data && typeof content.data === "object" && !Array.isArray(content.data) ? content.data as Row : null
       const contentKeys = content && Object.keys(content).sort().join(","), dataKeys = data && Object.keys(data).sort().join(",")
@@ -178,19 +177,21 @@ export function proveInteractiveDiscoveryListActivity(input: {
   const event = eventCandidates[0]!, itemId = event.itemId
   const items = input.stepItems.filter(item => item.type === "subagent_activity" && item.id === itemId)
   const loaded = input.loadedItems.filter(item => item.id === itemId)
-  if (items.length !== 1 || loaded.length !== 1) return "tool_batch_activity_item_rejected"
-  const item = items[0]!, loadedItem = loaded[0]!
+  if (items.length !== 1 || loaded.length > 1) return "tool_batch_activity_item_rejected"
+  const item = items[0]!, loadedItem = loaded[0]
   if (item.taskId !== input.scope.rootTaskId || item.stepId !== input.stepId || item.type !== "subagent_activity"
     || item.status !== "completed" || item.phase !== "commentary" || Number(item.revision) !== 0 || item.activityCompleted !== true
     || item.activityOperation !== "list_subagents" || item.activityContentClosed !== true || !Number.isSafeInteger(item.activityCount)
-    || Number(item.activityCount) < 0 || Number(item.activityCount) > 50 || loadedItem.taskId !== item.taskId || loadedItem.stepId !== item.stepId
-    || loadedItem.type !== item.type || loadedItem.status !== item.status || loadedItem.phase !== item.phase
-    || Number(loadedItem.revision) !== Number(item.revision)) return "tool_batch_activity_item_rejected"
-  const content = loadedItem.content && typeof loadedItem.content === "object" && !Array.isArray(loadedItem.content) ? loadedItem.content as Row : null
-  const data = content?.data && typeof content.data === "object" && !Array.isArray(content.data) ? content.data as Row : null
-  if (!content || Object.keys(content).sort().join(",") !== "data,operation" || !data || Object.keys(data).join(",") !== "count"
-    || content.operation !== "list_subagents" || !Number.isSafeInteger(data.count) || Number(data.count) < 0 || Number(data.count) > 50
-    || data.count !== item.activityCount) return "tool_batch_activity_item_rejected"
+    || Number(item.activityCount) < 0 || Number(item.activityCount) > 50 || loadedItem && (loadedItem.taskId !== item.taskId || loadedItem.stepId !== item.stepId
+      || loadedItem.type !== item.type || loadedItem.status !== item.status || loadedItem.phase !== item.phase || Number(loadedItem.revision) !== Number(item.revision)))
+    return "tool_batch_activity_item_rejected"
+  if (loadedItem) {
+    const content = loadedItem.content && typeof loadedItem.content === "object" && !Array.isArray(loadedItem.content) ? loadedItem.content as Row : null
+    const data = content?.data && typeof content.data === "object" && !Array.isArray(content.data) ? content.data as Row : null
+    if (!content || Object.keys(content).sort().join(",") !== "data,operation" || !data || Object.keys(data).join(",") !== "count"
+      || content.operation !== "list_subagents" || !Number.isSafeInteger(data.count) || Number(data.count) < 0 || Number(data.count) > 50
+      || data.count !== item.activityCount) return "tool_batch_activity_item_rejected"
+  }
   if (event.type !== "item.completed" || event.userId !== input.scope.userId || event.sessionId !== input.scope.sessionId
     || event.turnId !== input.scope.turnId || event.taskId !== input.scope.rootTaskId || event.actor !== "tool"
     || event.itemId !== item.id || event.correlationId !== input.scope.turnId || event.causationId !== null
