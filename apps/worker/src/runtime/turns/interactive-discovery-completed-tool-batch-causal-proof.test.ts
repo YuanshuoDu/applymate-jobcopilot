@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest"
-import { interactiveDiscoveryStepEventsMatchChain, interactiveDiscoveryLoadedItemProjectionRejection, proveInteractiveDiscoveryOutputLifecycle,
+import { interactiveDiscoveryStepEventsMatchChain, interactiveDiscoveryLoadedItemProjectionRejection, proveInteractiveDiscoveryListActivity, proveInteractiveDiscoveryOutputLifecycle,
   readInteractiveDiscoveryStepCausalEvents, readInteractiveDiscoveryStepItems } from "./interactive-discovery-completed-tool-batch-causal-proof.js"
 
 const scope = { userId: "user-1", sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1" }
@@ -7,6 +7,18 @@ const usage = { id: "usage-1" }
 type OutputItem = { id: string; stepId: string; taskId: string; type: "reasoning_summary" | "agent_message"; status: string; phase: string; revision: number }
 const reason: OutputItem = { id: "reason-1", stepId: "step-1", taskId: scope.rootTaskId, type: "reasoning_summary", status: "completed", phase: "commentary", revision: 2 }
 const commentary: OutputItem = { id: "commentary-1", stepId: "step-1", taskId: scope.rootTaskId, type: "agent_message", status: "completed", phase: "commentary", revision: 2 }
+const activityKey = `coordination-activity:${scope.sessionId}:call-list:list_subagents`
+function activityFixture() {
+  const proofItem = { id: "activity-1", stepId: "step-1", taskId: scope.rootTaskId, type: "subagent_activity", status: "completed",
+    phase: "commentary", revision: 0, activityOperation: "list_subagents", activityContentClosed: true, activityCount: 2, activityCompleted: true }
+  const loadedItem = { ...proofItem, content: { operation: "list_subagents", data: { count: 2 } } }
+  const event = { id: "activity-event", type: "item.completed", userId: scope.userId, sessionId: scope.sessionId, turnId: scope.turnId,
+    taskId: scope.rootTaskId, actor: "tool", sequence: "8", correlationId: scope.turnId, causationId: null, itemId: proofItem.id,
+    idempotencyKey: activityKey, eventItemType: "subagent_activity", eventItemStepId: proofItem.stepId, eventItemTaskId: proofItem.taskId,
+    activityPayloadType: "subagent_activity", activityPayloadOperation: "list_subagents", activityPayloadStatus: "completed", activityPayloadClosed: true }
+  return { proofItem, loadedItem, event, toolStartEvent: { type: "tool_call.started", sequence: "7" },
+    toolDoneEvent: { type: "tool_call.completed", sequence: "9" } }
+}
 
 function itemEvent(type: string, id: string, seq: number, item: OutputItem, key: string, cause: string) {
   return { id, type, userId: scope.userId, sessionId: scope.sessionId, turnId: scope.turnId, taskId: scope.rootTaskId,
@@ -52,14 +64,16 @@ describe("interactive discovery completed-batch causal proof", () => {
     expect(interactiveDiscoveryStepEventsMatchChain(expected.map((event, index) => index === 2 ? { ...event, userId: "foreign-user" } : event), expected)).toBe(false)
   })
 
-  it("loads bounded exact-Step item metadata without reading item content", async () => {
+  it("loads bounded exact-Step item identity with a closed activity-only projection", async () => {
     const client = { query: vi.fn(async (_sql: string, _values?: readonly unknown[]) => ({ rows: [] })) }
     const result = await readInteractiveDiscoveryStepItems(client as never, scope, "step-1")
     const [sql, values] = client.query.mock.calls[0]!
     expect(result).toEqual([])
     expect(sql).toContain("LIMIT 259")
     expect(sql).toContain('proof_step."taskId"=$4 AND proof_step."attempt"=1')
-    expect(sql.slice(0, sql.indexOf("FROM"))).not.toContain('"content"')
+    expect(sql).toContain('item."content"->>\'operation\'')
+    expect(sql).toContain('AS "activityCount"')
+    expect(sql.slice(0, sql.indexOf("FROM"))).not.toContain('item."content",')
     expect(values).toEqual([scope.userId, scope.sessionId, scope.turnId, scope.rootTaskId, "step-1"])
   })
 
@@ -72,6 +86,55 @@ describe("interactive discovery completed-batch causal proof", () => {
     const call = { id: "call-item", stepId: "step-1", taskId: scope.rootTaskId, type: "tool_call", status: "completed", phase: null, revision: 2 }
     const result = { ...call, id: "result-item", type: "tool_result" }
     expect(interactiveDiscoveryLoadedItemProjectionRejection([call, result, reason], [{ ...call, content: { private: true } }, { ...result, content: { private: true } }], scope.rootTaskId, "step-1")).toBeNull()
+  })
+
+  it("accepts only a closed root list activity projection matching the loaded item", () => {
+    const activity = activityFixture()
+    const call = { id: "call-item", stepId: "step-1", taskId: scope.rootTaskId, type: "tool_call", status: "completed", phase: null, revision: 2 }
+    const result = { ...call, id: "result-item", type: "tool_result" }
+    expect(interactiveDiscoveryLoadedItemProjectionRejection([call, result, activity.proofItem],
+      [{ ...call }, { ...result }, activity.loadedItem], scope.rootTaskId, "step-1")).toBeNull()
+    expect(interactiveDiscoveryLoadedItemProjectionRejection([call, result, { ...activity.proofItem, taskId: "foreign-root" }],
+      [{ ...call }, { ...result }, activity.loadedItem], scope.rootTaskId, "step-1")).toBe("tool_batch_loaded_proof_task_mismatch")
+    expect(interactiveDiscoveryLoadedItemProjectionRejection([call, result, { ...activity.proofItem, activityOperation: "spawn_subagent" }],
+      [{ ...call }, { ...result }, activity.loadedItem], scope.rootTaskId, "step-1")).toBe("tool_batch_activity_operation_rejected")
+    expect(interactiveDiscoveryLoadedItemProjectionRejection([call, result, activity.proofItem],
+      [{ ...call }, { ...result }, { ...activity.loadedItem, content: { operation: "list_subagents", data: { count: 2, taskId: "foreign" } } }],
+      scope.rootTaskId, "step-1")).toBe("tool_batch_activity_payload_rejected")
+  })
+
+  it("binds list activity to one exact call key, owner item, and call span", () => {
+    const fixture = activityFixture()
+    const input = { ...fixture, stepItems: [fixture.proofItem], loadedItems: [fixture.loadedItem], events: [fixture.event], scope,
+      stepId: "step-1", callId: "call-list" }
+    expect(proveInteractiveDiscoveryListActivity(input)).toMatchObject({ itemId: "activity-1", event: fixture.event })
+    expect(proveInteractiveDiscoveryListActivity({ ...input, events: [] })).toBe("tool_batch_activity_event_rejected")
+    expect(proveInteractiveDiscoveryListActivity({ ...input, events: [{ ...fixture.event, idempotencyKey: "wrong-call-key" }] }))
+      .toBe("tool_batch_activity_event_rejected")
+    expect(proveInteractiveDiscoveryListActivity({ ...input, events: [{ ...fixture.event, userId: "foreign-user" }] }))
+      .toBe("tool_batch_activity_event_rejected")
+    expect(proveInteractiveDiscoveryListActivity({ ...input, events: [{ ...fixture.event, sessionId: "foreign-session" }] }))
+      .toBe("tool_batch_activity_event_rejected")
+    expect(proveInteractiveDiscoveryListActivity({ ...input, events: [{ ...fixture.event, turnId: "foreign-turn" }] }))
+      .toBe("tool_batch_activity_event_rejected")
+    expect(proveInteractiveDiscoveryListActivity({ ...input, events: [{ ...fixture.event, actor: "orchestrator" }] }))
+      .toBe("tool_batch_activity_event_rejected")
+    expect(proveInteractiveDiscoveryListActivity({ ...input, events: [{ ...fixture.event, eventItemTaskId: "foreign-root" }] }))
+      .toBe("tool_batch_activity_event_rejected")
+    expect(proveInteractiveDiscoveryListActivity({ ...input, events: [{ ...fixture.event, eventItemStepId: "other-step" }] }))
+      .toBe("tool_batch_activity_event_rejected")
+    expect(proveInteractiveDiscoveryListActivity({ ...input, events: [{ ...fixture.event, activityPayloadOperation: "spawn_subagent" }] }))
+      .toBe("tool_batch_activity_event_rejected")
+    expect(proveInteractiveDiscoveryListActivity({ ...input, events: [{ ...fixture.event, sequence: "6" }] }))
+      .toBe("tool_batch_activity_call_link_rejected")
+    expect(proveInteractiveDiscoveryListActivity({ ...input, stepItems: [{ ...fixture.proofItem, stepId: "other-step" }] }))
+      .toBe("tool_batch_activity_item_rejected")
+    expect(proveInteractiveDiscoveryListActivity({ ...input, stepItems: [{ ...fixture.proofItem, taskId: "foreign-root" }] }))
+      .toBe("tool_batch_activity_item_rejected")
+    expect(proveInteractiveDiscoveryListActivity({ ...input, loadedItems: [{ ...fixture.loadedItem, taskId: "foreign-root" }] }))
+      .toBe("tool_batch_activity_item_rejected")
+    expect(proveInteractiveDiscoveryListActivity({ ...input, events: [fixture.event, { ...fixture.event, id: "duplicate" }] }))
+      .toBe("tool_batch_activity_event_rejected")
   })
 
   it.each([
@@ -100,13 +163,15 @@ describe("interactive discovery completed-batch causal proof", () => {
     expect(interactiveDiscoveryLoadedItemProjectionRejection(proofItems, loadedItems, scope.rootTaskId, "step-1")).toBe(expected)
   })
 
-  it("reads bounded Step event metadata without selecting event payloads", async () => {
+  it("reads bounded Step event metadata with only an activity payload projection", async () => {
     const client = { query: vi.fn(async (_sql: string, _values?: readonly unknown[]) => ({ rows: [] })) }
     const result = await readInteractiveDiscoveryStepCausalEvents(client as never, scope, "step-1")
     const [sql, values] = client.query.mock.calls[0]!
     expect(result).toEqual([])
     expect(sql).toContain("LIMIT 1025")
-    expect(sql.slice(0, sql.indexOf("WHERE"))).not.toContain('event."payload"')
+    expect(sql).toContain('event."payload"->>\'operation\'')
+    expect(sql).toContain('AS "activityPayloadClosed"')
+    expect(sql.slice(0, sql.indexOf("FROM"))).not.toContain('event."payload",')
     expect(values).toEqual([scope.userId, scope.sessionId, scope.turnId, scope.rootTaskId, "step-1"])
   })
 

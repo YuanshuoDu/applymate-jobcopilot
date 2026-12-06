@@ -10,7 +10,7 @@ import { lockTurnEngineOpenSession, lockTurnEngineOwnedTurn, type TurnEnginePool
 import { restoreToolCallState } from "./persisted-tool-call-state.js"
 import { parseModelCompletedReceipt } from "./model-completed-receipt.js"
 import { providerResultUnknownTurnInputKind } from "./provider-result-unknown-turn-input.js"
-import { interactiveDiscoveryItemEventMatchesScope, interactiveDiscoveryStepEventsMatchChain, interactiveDiscoveryLoadedItemProjectionRejection, proveInteractiveDiscoveryOutputLifecycle, readInteractiveDiscoveryStepCausalProof, type InteractiveDiscoveryCompletedToolBatchProofRejection } from "./interactive-discovery-completed-tool-batch-causal-proof.js"
+import { interactiveDiscoveryItemEventMatchesScope, interactiveDiscoveryStepEventsMatchChain, interactiveDiscoveryLoadedItemProjectionRejection, proveInteractiveDiscoveryListActivity, proveInteractiveDiscoveryOutputLifecycle, readInteractiveDiscoveryStepCausalProof, sequence as parseSequence, validId as identifier, type InteractiveDiscoveryCompletedToolBatchProofRejection } from "./interactive-discovery-completed-tool-batch-causal-proof.js"
 import type { TurnLease } from "./lease.js"
 
 type Row = Record<string, unknown>; type Client = Pick<pg.PoolClient, "query" | "release">
@@ -27,31 +27,20 @@ function exactKeys(value: Row | null, keys: readonly string[]): value is Row {
   return actual.length === keys.length && actual.every(key => typeof key === "string" && keys.includes(key))
     && keys.every(key => { const descriptor = Object.getOwnPropertyDescriptor(value, key); return !!descriptor?.enumerable && "value" in descriptor })
 }
-function identifier(value: unknown, maximum = 256): value is string {
-  return typeof value === "string" && !!value && value.length <= maximum && value.trim() === value && !/[\u0000-\u001f\u007f]/.test(value)
-}
-function sequence(value: unknown): bigint | null {
-  if (typeof value !== "string" && typeof value !== "bigint") return null
-  const raw = String(value)
-  if (!/^[1-9][0-9]{0,18}$/.test(raw)) return null
-  const result = BigInt(raw)
-  return result <= 9_223_372_036_854_775_807n ? result : null
-}
 function eventPayload(event: Row): Row | null { return object(event.payload) }
 function scopedEvent(event: Row, type: string, correlationId: string, key: string, scope: Scope, itemId: string | null): boolean {
   return event.type === type && event.userId === scope.userId && event.sessionId === scope.sessionId && event.turnId === scope.turnId
-    && event.taskId === scope.rootTaskId && event.actor === "orchestrator" && event.itemId === itemId
-    && event.correlationId === correlationId && event.idempotencyKey === `turn:${scope.turnId}:event:${key}` && identifier(event.id)
+    && event.taskId === scope.rootTaskId && event.actor === "orchestrator" && event.itemId === itemId && event.correlationId === correlationId
+    && event.idempotencyKey === `turn:${scope.turnId}:event:${key}` && identifier(event.id)
 }
 function rowsFor(events: readonly Row[], type: string, correlationId: string, key: string, scope: Scope, stepId: string): Row[] {
-  return events.filter(event => event.type === type && (event.correlationId === correlationId
-    || event.idempotencyKey === `turn:${scope.turnId}:event:${key}` || event.eventItemStepId === stepId
+  return events.filter(event => event.type === type && (event.correlationId === correlationId || event.idempotencyKey === `turn:${scope.turnId}:event:${key}`
+    || event.eventItemStepId === stepId
     || eventPayload(event)?.stepId === stepId))
 }
 function itemEvents(events: readonly Row[], type: string, item: Row, scope: Scope, suffix: string): Row[] {
   const itemId = String(item.id)
-  return events.filter(event => event.type === type && (event.itemId === itemId || event.correlationId === itemId
-    || event.idempotencyKey === `turn:${scope.turnId}:event:${suffix}`))
+  return events.filter(event => event.type === type && (event.itemId === itemId || event.correlationId === itemId || event.idempotencyKey === `turn:${scope.turnId}:event:${suffix}`))
 }
 function validUsage(value: unknown): Usage | null {
   const usage = object(value)
@@ -62,9 +51,8 @@ function validUsage(value: unknown): Usage | null {
   return { inputTokens: Number(usage.inputTokens), outputTokens: Number(usage.outputTokens), estimatedCostUsd: usage.estimatedCostUsd }
 }
 function sameStep(left: Row, right: Row): boolean {
-  return left.id === right.id && left.taskId === right.taskId && Number(left.ordinal) === Number(right.ordinal)
-    && Number(left.attempt) === Number(right.attempt) && String(left.inputThroughSequence) === String(right.inputThroughSequence)
-    && isDeepStrictEqual(left.consumedInputIds, right.consumedInputIds)
+  return left.id === right.id && left.taskId === right.taskId && Number(left.ordinal) === Number(right.ordinal) && Number(left.attempt) === Number(right.attempt)
+    && String(left.inputThroughSequence) === String(right.inputThroughSequence) && isDeepStrictEqual(left.consumedInputIds, right.consumedInputIds)
 }
 function proveCompletedToolBatch(input: {
   readonly scope: Scope; readonly step: Row; readonly items: readonly Row[]; readonly events: readonly Row[]
@@ -115,8 +103,8 @@ function proveCompletedToolBatch(input: {
     || usagePayload.provider !== startedPayload.provider || usagePayload.model !== startedPayload.model) return reject("tool_batch_model_receipts_rejected")
   const usage = validUsage(usagePayload.usage)
   if (!usage || started.causationId !== agendaEvent.id || completed.causationId !== started.id || usageEvent.causationId !== completed.id) return reject("tool_batch_model_usage_rejected")
-  const startSequence = sequence(stepStart.sequence), agendaSequence = sequence(agendaEvent.sequence), modelStartSequence = sequence(started.sequence)
-  const completionSequence = sequence(completed.sequence), usageSequence = sequence(usageEvent.sequence)
+  const startSequence = parseSequence(stepStart.sequence), agendaSequence = parseSequence(agendaEvent.sequence), modelStartSequence = parseSequence(started.sequence)
+  const completionSequence = parseSequence(completed.sequence), usageSequence = parseSequence(usageEvent.sequence)
   if (!startSequence || !agendaSequence || !modelStartSequence || !completionSequence || !usageSequence
     || startSequence >= agendaSequence || agendaSequence >= modelStartSequence || modelStartSequence >= completionSequence || completionSequence >= usageSequence) return reject("tool_batch_model_usage_rejected")
 
@@ -128,9 +116,11 @@ function proveCompletedToolBatch(input: {
   const output = proveInteractiveDiscoveryOutputLifecycle({ items: stepItems, events, scope, stepId, usageEvent, usageSequence })
   if (!output) return reject("tool_batch_reasoning_commentary_lifecycle_rejected")
   if (calls.length !== completedReceipt.toolCallCount || results.length !== calls.length) return reject("tool_batch_call_inventory_rejected")
+  const activities = stepItems.filter(item => item.type === "subagent_activity")
+  if (activities.length !== calls.filter(call => object(call.content)?.toolName === "agent.list").length) return reject("tool_batch_activity_call_link_rejected")
   const orderedCalls = calls.map(callItem => {
     const starts = itemEvents(events, "item.started", callItem, scope, `item-started:${callItem.id}`)
-    return { callItem, start: starts[0], count: starts.length, sequence: sequence(starts[0]?.sequence) }
+    return { callItem, start: starts[0], count: starts.length, sequence: parseSequence(starts[0]?.sequence) }
   })
   if (orderedCalls.some(call => call.count !== 1 || !call.start || !call.sequence)) return reject("tool_batch_call_inventory_rejected")
   orderedCalls.sort((left, right) => left.sequence! < right.sequence! ? -1 : left.sequence! > right.sequence! ? 1 : 0)
@@ -180,15 +170,23 @@ function proveCompletedToolBatch(input: {
       || resultStartEvent.payload !== null || !interactiveDiscoveryItemEventMatchesScope(resultDoneEvent, "item.completed", resultItem, scope, `tool-result-completed:${callId}:${resultItem.id}:2`)
       || resultDoneEvent.payload !== null || toolStartEvent.causationId !== callStartEvent.id || callDoneEvent.causationId !== toolStartEvent.id
       || toolDoneEvent.causationId !== callDoneEvent.id || resultStartEvent.causationId !== toolDoneEvent.id || resultDoneEvent.causationId !== resultStartEvent.id) return reject("tool_batch_item_lifecycle_rejected")
-    const sequences = [callStartEvent, toolStartEvent, callDoneEvent, toolDoneEvent, resultStartEvent, resultDoneEvent].map(event => sequence(event.sequence))
+    const sequences = [callStartEvent, toolStartEvent, callDoneEvent, toolDoneEvent, resultStartEvent, resultDoneEvent].map(event => parseSequence(event.sequence))
     if (sequences.some(value => value === null) || sequences[0]! <= expectedCauseSequence || callStartEvent.causationId !== expectedCauseId || sequences[0]! >= sequences[1]!
       || sequences[1]! >= sequences[2]! || sequences[2]! >= sequences[3]! || sequences[3]! >= sequences[4]! || sequences[4]! >= sequences[5]!) return reject("tool_batch_causal_chain_rejected")
-    lifecycleEvents.push(callStartEvent, toolStartEvent, callDoneEvent, toolDoneEvent, resultStartEvent, resultDoneEvent)
+    let activityEvent: Row | undefined
+    if (toolName === "agent.list") {
+      const activity = proveInteractiveDiscoveryListActivity({ stepItems, loadedItems: items, events: causalEvents, scope, stepId,
+        callId, toolStartEvent, toolDoneEvent })
+      if (typeof activity !== "object") return reject(activity)
+      activityEvent = activity.event
+    }
+    lifecycleEvents.push(callStartEvent, toolStartEvent, ...(activityEvent ? [activityEvent] : []), callDoneEvent, toolDoneEvent, resultStartEvent, resultDoneEvent)
     expectedCauseId = resultDoneEvent.id as string
     expectedCauseSequence = sequences[5]!
     resultCloseEvents.push({ id: String(resultDoneEvent.id), sequence: sequences[5]! })
   }
   if (results.length !== callIds.size || events.some(event => event.type === "tool_call.failed" && event.eventItemStepId === stepId)) return reject("tool_batch_close_evidence_rejected")
+  if (lifecycleEvents.filter(event => event.eventItemType === "subagent_activity").length !== activities.length) return reject("tool_batch_activity_call_link_rejected")
   const closes = rowsFor(events, "step.completed", stepId, `step-completed:${stepId}`, scope, stepId)
   if (closes.length !== 0 || resultCloseEvents.length !== calls.length || resultCloseEvents.some(value => value.sequence <= usageSequence)) return reject("tool_batch_close_evidence_rejected")
   if (!interactiveDiscoveryStepEventsMatchChain(causalEvents, lifecycleEvents)) return reject("tool_batch_causal_chain_rejected")
@@ -228,11 +226,10 @@ export async function recoverInteractiveDiscoveryCompletedToolBatch(input: {
   if (!current || !sameStep(current, step)) { reportStage("step_fence_rejected"); return null }
   const causalProof = await readInteractiveDiscoveryStepCausalProof(client, { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId }, step.id)
   if (!causalProof) { reportStage("causal_evidence_unavailable"); return null }
-  const proof = proveCompletedToolBatch({ scope: { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId },
-    step: current, items, events, stepProofItems: causalProof.items, causalEvents: causalProof.events, agenda, reportStage })
+  const proof = proveCompletedToolBatch({ scope: { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId }, step: current,
+    items, events, stepProofItems: causalProof.items, causalEvents: causalProof.events, agenda, reportStage })
   if (!proof) { reportStage("tool_batch_proof_rejected"); return null }
-  const digest = await readAgendaContextBindingDigest(client, { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId, stepId: proof.stepId }, proof.stepId,
-    proof.agendaEventId)
+  const digest = await readAgendaContextBindingDigest(client, { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId, stepId: proof.stepId }, proof.stepId, proof.agendaEventId)
   if (!digest) { reportStage("context_binding_mismatch"); return null }
   const update = await client.query(`UPDATE "agent_steps" SET "status"='completed', "finishReason"='tool_calls', "errorCode"=NULL,
       "inputTokens"=$1, "outputTokens"=$2, "estimatedCostUsd"=$3, "completedAt"=$4

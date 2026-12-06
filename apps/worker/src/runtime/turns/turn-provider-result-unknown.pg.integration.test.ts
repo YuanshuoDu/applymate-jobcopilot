@@ -52,6 +52,8 @@ const safeCompletedRecoveryStages = new Set(["state_loader_entered", "state_load
   "tool_batch_step_fence_rejected", "tool_batch_agenda_rejected", "tool_batch_step_start_rejected", "tool_batch_model_receipts_rejected",
   "tool_batch_model_usage_rejected", "tool_batch_output_lifecycle_rejected", "tool_batch_call_inventory_rejected", "tool_batch_call_item_rejected",
   "tool_batch_loaded_item_projection_rejected", "tool_batch_reasoning_commentary_lifecycle_rejected",
+  "tool_batch_activity_operation_rejected", "tool_batch_activity_payload_rejected", "tool_batch_activity_item_rejected",
+  "tool_batch_activity_event_rejected", "tool_batch_activity_call_link_rejected",
   "tool_batch_loaded_proof_over_limit", "tool_batch_loaded_proof_id_invalid", "tool_batch_loaded_proof_id_duplicate",
   "tool_batch_loaded_proof_step_mismatch", "tool_batch_loaded_proof_task_mismatch", "tool_batch_loaded_proof_type_unsupported",
   "tool_batch_loaded_row_missing", "tool_batch_loaded_row_duplicate", "tool_batch_loaded_row_step_mismatch",
