@@ -6658,6 +6658,7 @@ async function objectiveQueueGenerationFailureDiagnostics(
         ])) ?? "other",
         attemptsMade: boundedWorkerDiagnosticNumber(job.attemptsMade, 0, 100_000),
         configuredAttempts: boundedWorkerDiagnosticNumber(job.opts.attempts, 1, 100_000),
+        failurePhase: objectiveQueueFailurePhase(job.stacktrace),
         failedReasonCategory: failedReason === null ? "none"
           : leadingCode && ERROR_DIAGNOSTIC_CODES.has(leadingCode) ? leadingCode
             : leadingCode?.startsWith("task_graph_") ? "task_graph_other"
@@ -6698,6 +6699,33 @@ function scoutHistoryResumeFailureDiagnostics(output: readonly string[]): Record
     events,
     ...(markerCount > markers.length ? { truncated: true } : {}),
   }
+}
+
+const OBJECTIVE_QUEUE_FAILURE_PHASES = [
+  ["canonical-turn-state.", "canonical_turn_state"],
+  ["canonical-turn-runtime-turn-setup.", "runtime_turn_setup"],
+  ["canonical-turn-agenda-resume.", "canonical_agenda_resume"],
+  ["turn-committed-agenda-resume.", "committed_agenda_resume"],
+  ["turn-provider-result-unknown-recovery.", "provider_unknown_recovery"],
+  ["turn-pre-agenda-model-failure.", "pre_agenda_model_failure"],
+  ["turn-execution-loop.", "turn_execution_loop"],
+  ["turn-engine-helpers.", "turn_engine_helpers"],
+  ["turn-engine-store.", "turn_engine_store"],
+  ["turn-engine-event-batch.", "turn_engine_event_batch"],
+  ["step-context-builder.", "step_context_builder"],
+  ["task-graph-resume-process-restart.fixture.", "restart_fixture"],
+] as const
+
+function objectiveQueueFailurePhase(stacktrace: unknown): string {
+  if (!Array.isArray(stacktrace)) return "unavailable"
+  const frames = (stacktrace as unknown[]).slice(0, 16)
+    .filter((frame): frame is string => typeof frame === "string")
+  if (frames.length === 0) return "unavailable"
+  for (const frame of frames) {
+    const phase = OBJECTIVE_QUEUE_FAILURE_PHASES.find(([source]) => frame.includes(source))?.[1]
+    if (phase) return phase
+  }
+  return "other"
 }
 
 async function waitForScoutHistoryResumeLine(
