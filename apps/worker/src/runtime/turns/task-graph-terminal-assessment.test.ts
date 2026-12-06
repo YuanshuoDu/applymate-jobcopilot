@@ -1,12 +1,15 @@
 import { describe, expect, it } from "vitest"
 import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION } from "../planning/task-graph-verification.js"
+import { SCOUT_SHARED_OUTPUT_BUDGET_DENIAL } from "../subagents/scout-shared-output-budget-denial.js"
 import { ROLE_RESULT_SCHEMA } from "../subagents/role-results.js"
 import { TASK_GRAPH_REPAIR_RECEIPT_SCHEMA_VERSION } from "../subagents/task-graph-command-port.js"
 import { TASK_GRAPH_VERIFIER_VERSION, taskGraphResultDigest } from "../subagents/task-graph-pg-verification.js"
 import { TASK_GRAPH_SNAPSHOT_VERSION, type StoredTaskGraphNode } from "../subagents/task-graph-snapshot.js"
 import type { GraphTaskRow, LoadedGraph } from "../subagents/task-graph-pg-state.js"
 import {
+  TASK_GRAPH_DENIAL_CHECKPOINT_SCHEMA,
   buildTaskGraphDenialCheckpoint,
+  gateReport,
   parseTaskGraphDenialCheckpoint,
   projectVerifiedCompletedTaskIds,
   repairReportState,
@@ -161,11 +164,124 @@ function repairedGraph(coveredCriterion: "criterion-a" | "criterion-b"): LoadedG
   }
 }
 
+const budgetScoutRegistration = {
+  role: "scout",
+  taskType: "job_discovery",
+  expectedOutputSchema: { schemaVersion: ROLE_RESULT_SCHEMA, role: "scout" },
+  allowedActions: ["jobs.discover"],
+} as const satisfies NonNullable<StoredTaskGraphNode["registeredScoutEnvelope"]>
+const budgetFailureEnvelope = {
+  status: "failed",
+  stepCount: 1,
+  toolCallCount: 0,
+  finalItemId: null,
+  taskGraphVerificationReport: {
+    ...report("unverified"),
+    reasonCode: "result_invalid",
+    criteria: criteria.map(({ id }) => ({ criterionId: id, status: "unverified", reasonCode: "result_invalid" })),
+  },
+}
+
+type BudgetDeniedGraphOptions = Readonly<{
+  revision?: number
+  verifiedSummary?: string
+  deniedNode?: Partial<StoredTaskGraphNode>
+  deniedTask?: Partial<GraphTaskRow>
+}>
+
+function budgetDeniedGraph(options: BudgetDeniedGraphOptions = {}): LoadedGraph {
+  const verified = typedNode({ key: "verified-scout", taskId: "task-verified-scout" })
+  const denied = typedNode({ key: "budget-scout", taskId: "task-budget-scout", registeredScoutEnvelope: budgetScoutRegistration })
+  const siblingResult = result(options.verifiedSummary ?? "Verified search results", true)
+  const structuredResult = {
+    ...siblingResult,
+    candidates: [...siblingResult.candidates, { jobId: "job-2", source: "fixture", url: null, evidenceIds: ["read:job:job-2"] }],
+    evidence: [...siblingResult.evidence, { id: "read:job:job-2", kind: "job", ref: "job-2", source: "fixture" }],
+  }
+  return {
+    rootTaskId,
+    snapshot: { schemaVersion: TASK_GRAPH_SNAPSHOT_VERSION, nodes: [verified, { ...denied, ...options.deniedNode }] },
+    item: { id: "task-graph:root-1", revision: options.revision ?? 7, content: {}, createdAt: new Date(1) },
+    state: null,
+    tasks: new Map<string, GraphTaskRow>([
+      [verified.taskId, { id: verified.taskId, status: "completed", role: "scout", taskType: "job_discovery", failureReason: null,
+        result: { structuredResult, taskGraphVerificationReport: report("passed", structuredResult) } }],
+      [denied.taskId, { id: denied.taskId, status: "failed", role: "scout", taskType: "job_discovery", attemptCount: 2,
+        failureReason: SCOUT_SHARED_OUTPUT_BUDGET_DENIAL, result: budgetFailureEnvelope, ...options.deniedTask }],
+    ]),
+  }
+}
+
+describe("TaskGraph Scout budget denial checkpoint", () => {
+  it("keeps a stable budget denial checkpoint alongside an independently verified sibling", () => {
+    const graph = budgetDeniedGraph()
+    const checkpoint = buildTaskGraphDenialCheckpoint(graph, rootTaskId)
+    expect(checkpoint).toEqual({
+      schemaVersion: TASK_GRAPH_DENIAL_CHECKPOINT_SCHEMA, taskId: rootTaskId, graphRevision: 7,
+      verificationDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
+    })
+    const reread = budgetDeniedGraph({ deniedTask: { result: JSON.stringify(budgetFailureEnvelope) } })
+    expect(buildTaskGraphDenialCheckpoint(reread, rootTaskId)).toEqual(checkpoint)
+    const reports = new Map(graph.snapshot!.nodes.map(node => {
+      const task = graph.tasks.get(node.taskId)!
+      const assessment = gateReport(node, task.result, task.role)
+      expect(assessment).not.toBeNull()
+      return [node.taskId, assessment!] as const
+    }))
+    expect(projectVerifiedCompletedTaskIds(reports, graph.tasks)).toEqual(new Set(["task-verified-scout"]))
+  })
+
+  it.each([
+    ["attempt", { deniedTask: { attemptCount: 3 } }],
+    ["closed reason", { deniedTask: { failureReason: "task_graph_verification_unverified" } }],
+    ["graph revision", { revision: 8 }],
+    ["node key at the same revision", { deniedNode: { key: "revised-budget-scout" } }],
+    ["verified sibling result", { verifiedSummary: "Different verified results" }],
+  ] satisfies [string, BudgetDeniedGraphOptions][])("invalidates the previous digest when the %s changes", (_name, options) => {
+    const original = buildTaskGraphDenialCheckpoint(budgetDeniedGraph(), rootTaskId)
+    const latest = buildTaskGraphDenialCheckpoint(budgetDeniedGraph(options), rootTaskId)
+    expect(original).not.toBeNull()
+    expect(latest).not.toBeNull()
+    expect(latest?.verificationDigest).not.toBe(original?.verificationDigest)
+  })
+
+  it.each([
+    ["decorated failure code", { deniedTask: { failureReason: "output_budget_exhausted_extra" } }],
+    ["wrong task identity", { deniedTask: { id: "different-task" } }],
+    ["wrong role", { deniedTask: { role: "analyst" } }],
+    ["wrong task type", { deniedTask: { taskType: "research" } }],
+    ["missing attempt", { deniedTask: { attemptCount: undefined } }],
+    ["non-positive attempt", { deniedTask: { attemptCount: 0 } }],
+    ["non-integer attempt", { deniedTask: { attemptCount: 1.5 } }],
+    ["queued retry", { deniedTask: { status: "queued" } }],
+    ["active retry", { deniedTask: { status: "retrying" } }],
+    ["nested Scout profile", { deniedTask: { contextIsCanonicalNestedScoutProfile: true } }],
+    ["delegating Scout registration", { deniedNode: { registeredScoutEnvelope: {
+      ...budgetScoutRegistration, allowedActions: ["jobs.discover", "scout.delegate"],
+    } } }],
+    ["unregistered Scout", { deniedNode: { registeredScoutEnvelope: undefined } }],
+    ["repair node", { deniedNode: { repairOf: {
+      graphRootTaskId: rootTaskId, nodeKey: "verified-scout", taskId: "task-verified-scout", criterionIds: ["criterion-a"],
+    } } }],
+    ["repair receipt", { deniedTask: { result: { ...budgetFailureEnvelope, taskGraphRepairReceipt: {} } } }],
+    ["malformed execution envelope", { deniedTask: { result: { ...budgetFailureEnvelope, stepCount: -1 } } }],
+    ["forged envelope marker", { deniedTask: { result: { ...budgetFailureEnvelope, trustedBudgetDenial: true } } }],
+    ["unverified report with a different cause", { deniedTask: { result: {
+      ...budgetFailureEnvelope, taskGraphVerificationReport: report("unverified"),
+    } } }],
+    ["report carrying proof digests", { deniedTask: { result: { ...budgetFailureEnvelope, taskGraphVerificationReport: {
+      ...budgetFailureEnvelope.taskGraphVerificationReport, evidenceDigest, resultDigest: evidenceDigest,
+    } } } }],
+  ] satisfies [string, BudgetDeniedGraphOptions][])("refuses a budget checkpoint for %s", (_name, options) => {
+    expect(buildTaskGraphDenialCheckpoint(budgetDeniedGraph(options), rootTaskId)).toBeNull()
+  })
+})
+
 describe("TaskGraph terminal assessment checkpoint", () => {
   it("changes for current graph, report and result binding state at the same revision", () => {
     const base = failedGraph()
     const baseline = taskGraphTerminalVerificationDigest(base, rootTaskId)
-    expect(baseline).toMatch(/^[a-f0-9]{64}$/)
+    expect(baseline).toBe("d2b323a42b5a29a66458a65c34c029b42e0d587b8c9ba43d8ebbaef277b6d7e7")
     expect(taskGraphTerminalVerificationDigest(failedGraph({ key: "scout-revised" }), rootTaskId)).not.toBe(baseline)
     expect(taskGraphTerminalVerificationDigest(failedGraph({ summary: "changed result", revision: 7 }), rootTaskId)).not.toBe(baseline)
 
