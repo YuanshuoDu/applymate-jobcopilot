@@ -1475,6 +1475,33 @@ function latestProcessFixtureStage(
   return stage
 }
 
+const DISCOVERY_RECOVERY_STAGE_ALLOWLIST = new Set([
+  "state_loader_entered", "state_loader_returned", "turn_input_ineligible", "candidate_eligible", "candidate_ineligible",
+  "owner_fence_rejected", "root_fence_rejected", "step_fence_rejected", "causal_evidence_unavailable", "tool_batch_proof_rejected",
+  "tool_batch_step_fence_rejected", "tool_batch_agenda_rejected", "tool_batch_step_start_rejected", "tool_batch_model_receipts_rejected",
+  "tool_batch_model_usage_rejected", "tool_batch_output_lifecycle_rejected", "tool_batch_loaded_item_projection_rejected",
+  "tool_batch_reasoning_commentary_lifecycle_rejected", "tool_batch_call_inventory_rejected", "tool_batch_call_item_rejected",
+  "tool_batch_result_item_rejected", "tool_batch_item_lifecycle_rejected", "tool_batch_causal_chain_rejected",
+  "tool_batch_close_evidence_rejected", "tool_batch_activity_item_rejected", "tool_batch_activity_event_rejected",
+  "tool_batch_activity_call_link_rejected", "tool_batch_activity_operation_rejected", "tool_batch_activity_payload_rejected",
+  "tool_batch_loaded_proof_over_limit", "tool_batch_loaded_proof_id_invalid",
+  "tool_batch_loaded_proof_id_duplicate", "tool_batch_loaded_proof_step_mismatch", "tool_batch_loaded_proof_task_mismatch",
+  "tool_batch_loaded_proof_type_unsupported", "tool_batch_loaded_row_missing", "tool_batch_loaded_row_duplicate",
+  "tool_batch_loaded_row_step_mismatch", "tool_batch_loaded_row_task_mismatch", "tool_batch_loaded_row_type_mismatch",
+  "tool_batch_loaded_row_status_mismatch", "tool_batch_loaded_row_phase_mismatch", "tool_batch_loaded_row_revision_mismatch",
+  "tool_batch_loaded_item_count_mismatch", "context_binding_mismatch", "step_write_conflict", "step_event_conflict",
+  "tool_batch_recovered", "pre_model_resume_rejected", "state_load_failed", "state_loaded", "session_lock_started",
+  "turn_lock_started", "admission_check_started", "root_fence_read_started", "step_fence_read_started",
+  "causal_items_query_started", "causal_events_query_started", "causal_proof_evaluation_started", "context_binding_read_started",
+  "step_update_started", "step_event_append_started",
+  ...["database_undefined_column", "database_undefined_relation", "database_undefined_function", "database_type_mismatch",
+    "database_syntax", "database_constraint", "database_authorization", "database_transaction", "database_connection",
+    "database_resource", "database_cancelled", "database_other", "database_client", "driver_closed", "driver_connection",
+    "driver_timeout", "driver_aborted", "other"].map(category => `causal_items_query_failed_${category}`),
+])
+const DISCOVERY_RECOVERY_STAGE_MARKERS = [...DISCOVERY_RECOVERY_STAGE_ALLOWLIST]
+  .map(stage => [`P3_DISCOVERY_RECOVERY_STAGE ${stage}`, stage] as const)
+
 function processLineWaitFailureKind(error: unknown, prefix: string): string {
   const message = error instanceof Error ? error.message : ""
   if (message.startsWith(`Worker exited before ${prefix}`)) return "exited_before_marker"
@@ -9020,6 +9047,24 @@ describe("compact TaskGraph wait failure diagnostics", () => {
     expect(valid).toEqual([{ ...marker }])
     expect(invalid).toEqual([])
     expect(JSON.stringify(valid)).not.toContain("42703")
+  })
+
+  it("projects discovery recovery stages only through the fixed allowlist", () => {
+    const output = [
+      "P3_DISCOVERY_RECOVERY_STAGE state_loader_entered",
+      "P3_DISCOVERY_RECOVERY_STAGE candidate_eligible",
+      "P3_DISCOVERY_RECOVERY_STAGE tool_batch_activity_call_link_rejected",
+      "P3_DISCOVERY_RECOVERY_STAGE private-user-content",
+    ]
+    const projected = latestProcessFixtureStage(output, DISCOVERY_RECOVERY_STAGE_MARKERS,
+      new Set(["not_started", "other", ...DISCOVERY_RECOVERY_STAGE_ALLOWLIST]))
+    const denied = latestProcessFixtureStage(["P3_DISCOVERY_RECOVERY_STAGE private-user-content"],
+      DISCOVERY_RECOVERY_STAGE_MARKERS, new Set(["not_started", "other", ...DISCOVERY_RECOVERY_STAGE_ALLOWLIST]))
+
+    expect(projected).toBe("tool_batch_activity_call_link_rejected")
+    expect(denied).toBe("not_started")
+    expect(JSON.stringify({ projected, denied })).not.toContain("private")
+    expect(JSON.stringify({ projected, denied })).not.toContain("user-content")
   })
 
   it("projects WorkerOne pre-suspension failures without stderr or fixture identities", () => {
@@ -16686,6 +16731,9 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       expect(record(JSON.parse(preModelGateLine.slice("P3_DISCOVERY_ROOT_BEFORE_MODEL_START ".length)))).toEqual({
         modelStartedPersisted: false,
       })
+      expect(workerTwo.output).toContain("P3_DISCOVERY_RECOVERY_STAGE state_loaded")
+      expect(workerTwo.output).toContain("P3_DISCOVERY_RECOVERY_STAGE state_loader_returned")
+      expect(workerTwo.output).toContain("P3_DISCOVERY_MODEL_FACTORY_ENTERED")
       reportInteractiveDiscoveryResumePhase("pre_model_gate_reached")
       reportInteractiveDiscoveryResumePhase("held_step_query_started")
       const preModelStep = await pool!.query<{
@@ -16984,6 +17032,12 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
           taskStatusCounts: diagnosticStatusCounts(taskStatusCounts),
           childTasks: diagnosticDiscoveryTasks(tasks.rows),
           workerThreeFailure: workerThree ? objectiveRestartFailureProjection(workerThree) : { available: false },
+          workerTwoRecoveryStage: latestProcessFixtureStage(workerTwo?.output ?? [], DISCOVERY_RECOVERY_STAGE_MARKERS,
+            new Set(["not_started", "other", ...DISCOVERY_RECOVERY_STAGE_ALLOWLIST])),
+          workerThreeRecoveryStage: latestProcessFixtureStage(workerThree?.output ?? [], DISCOVERY_RECOVERY_STAGE_MARKERS,
+            new Set(["not_started", "other", ...DISCOVERY_RECOVERY_STAGE_ALLOWLIST])),
+          workerTwoModelFactoryEntered: workerTwo?.output.includes("P3_DISCOVERY_MODEL_FACTORY_ENTERED") === true,
+          workerThreeModelFactoryEntered: workerThree?.output.includes("P3_DISCOVERY_MODEL_FACTORY_ENTERED") === true,
           workerThreeStage: latestProcessFixtureStage(workerThree?.output ?? [], [
             ["P3_DISCOVERY_SECOND_WORKER_READY ", "ready"],
             ["P3_DISCOVERY_WAIT_OUTCOME_COMMITTED", "wait_outcome_committed"],

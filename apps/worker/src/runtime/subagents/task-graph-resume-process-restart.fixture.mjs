@@ -58,6 +58,28 @@ const DISCOVERY_FIRST_WORKER_FAILURE_PREFIX = "P3_DISCOVERY_FIRST_WORKER_FAILURE
 const DISCOVERY_FIRST_WORKER_PHASES = new Set(["process_start", "runtime_start", "bootstrap_start", "child_queue_pause",
   "turn_admission_query", "turn_admission_check", "turn_fixture_activate", "turn_enqueue", "parent_suspension_wait", "awaiting_stop",
   "selected_job_worker_close", "bootstrap_close", "pool_close", "redis_close", "other"])
+const DISCOVERY_RECOVERY_STAGES = new Set(["state_loader_entered", "state_loader_returned", "turn_input_ineligible",
+  "candidate_eligible", "candidate_ineligible", "owner_fence_rejected", "root_fence_rejected", "step_fence_rejected",
+  "causal_evidence_unavailable", "tool_batch_proof_rejected", "tool_batch_step_fence_rejected", "tool_batch_agenda_rejected",
+  "tool_batch_step_start_rejected", "tool_batch_model_receipts_rejected", "tool_batch_model_usage_rejected",
+  "tool_batch_output_lifecycle_rejected", "tool_batch_loaded_item_projection_rejected",
+  "tool_batch_reasoning_commentary_lifecycle_rejected", "tool_batch_call_inventory_rejected", "tool_batch_call_item_rejected",
+  "tool_batch_result_item_rejected", "tool_batch_item_lifecycle_rejected", "tool_batch_causal_chain_rejected",
+  "tool_batch_close_evidence_rejected", "tool_batch_activity_item_rejected", "tool_batch_activity_event_rejected",
+  "tool_batch_activity_call_link_rejected", "tool_batch_activity_operation_rejected", "tool_batch_activity_payload_rejected",
+  "tool_batch_loaded_proof_over_limit", "tool_batch_loaded_proof_id_invalid",
+  "tool_batch_loaded_proof_id_duplicate", "tool_batch_loaded_proof_step_mismatch", "tool_batch_loaded_proof_task_mismatch",
+  "tool_batch_loaded_proof_type_unsupported", "tool_batch_loaded_row_missing", "tool_batch_loaded_row_duplicate",
+  "tool_batch_loaded_row_step_mismatch", "tool_batch_loaded_row_task_mismatch", "tool_batch_loaded_row_type_mismatch",
+  "tool_batch_loaded_row_status_mismatch", "tool_batch_loaded_row_phase_mismatch", "tool_batch_loaded_row_revision_mismatch",
+  "tool_batch_loaded_item_count_mismatch", "context_binding_mismatch", "step_write_conflict", "step_event_conflict",
+  "tool_batch_recovered", "pre_model_resume_rejected", "state_load_failed", "state_loaded",
+  "causal_items_query_started", "causal_events_query_started", "causal_proof_evaluation_started", "context_binding_read_started",
+  "step_update_started", "step_event_append_started",
+  ...["database_undefined_column", "database_undefined_relation", "database_undefined_function", "database_type_mismatch",
+    "database_syntax", "database_constraint", "database_authorization", "database_transaction", "database_connection",
+    "database_resource", "database_cancelled", "database_other", "database_client", "driver_closed", "driver_connection",
+    "driver_timeout", "driver_aborted", "other"].map(category => `causal_items_query_failed_${category}`)])
 const TURN_STATUS_ALLOWLIST = new Set(["queued", "in_progress", "waiting_for_dependency", "waiting_for_approval", "waiting_for_user", "completed", "interrupted", "failed", "cancelled"])
 const STEP_STATUS_ALLOWLIST = new Set(["completed", "failed", "interrupted", "waiting_for_tool", "waiting_for_approval", "waiting_for_user"])
 const ROOT_TASK_STATUS_ALLOWLIST = new Set(["queued", "running", "retrying", "waiting", "waiting_for_user", "completed", "failed", "interrupted", "cancelled", "closed"])
@@ -1773,9 +1795,25 @@ async function startRuntime(workerOwnerId, resume, manager) {
 async function startDiscoveryRuntime(workerOwnerId, resume) {
   let waitOutcomeCheckpointUsed = false
   let modelStartBarrierUsed = false
-  const stateLoader = resume && mode === "resume-discovery" && ids.checkpointAfterWaitConsume === true
+  const stateLoader = resume && mode === "resume-discovery"
     ? async (statePool, lease, now, loaderOptions) => {
-      const state = await loadCanonicalTurnState(statePool, lease, now, loaderOptions)
+      say("P3_DISCOVERY_RECOVERY_STAGE state_loader_entered")
+      let stateLoadFailed = false
+      let state
+      try {
+        state = await loadCanonicalTurnState(statePool, lease, now, {
+          ...loaderOptions,
+          reportRecoveryStage(stage) {
+            if (!DISCOVERY_RECOVERY_STAGES.has(stage)) return
+            if (stage === "state_load_failed") stateLoadFailed = true
+            say(`P3_DISCOVERY_RECOVERY_STAGE ${stage}`)
+          },
+        })
+      } catch (error) {
+        if (!stateLoadFailed) say("P3_DISCOVERY_RECOVERY_STAGE state_load_failed")
+        throw error
+      }
+      say("P3_DISCOVERY_RECOVERY_STAGE state_loader_returned")
       if (!waitOutcomeCheckpointUsed && lease.turnId === ids.turnId && loaderOptions?.consumeWaitOutcomes === true) {
         waitOutcomeCheckpointUsed = true
         say("P3_DISCOVERY_WAIT_OUTCOME_COMMITTED")
@@ -1811,6 +1849,7 @@ async function startDiscoveryRuntime(workerOwnerId, resume) {
     ...(stateLoader ? { stateLoader } : {}),
     ...(turnEngineStoreFactory ? { turnEngineStoreFactory } : {}),
     modelRuntimeFactory() {
+      if (resume && mode === "resume-discovery") say("P3_DISCOVERY_MODEL_FACTORY_ENTERED")
       let modelRounds = 0
       let checkingArchivedScoutWait = false
       const adapter = {
