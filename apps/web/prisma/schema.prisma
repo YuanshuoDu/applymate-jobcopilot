@@ -2435,6 +2435,7 @@ model AgentNativeSemanticRejection {
 model AgentChildAttemptRecoveryJournal {
   id                    String   @id @db.VarChar(256)
   schemaVersion         String   @db.VarChar(96)
+  throughSequence       Int      @default(0)
   userId                String   @db.VarChar(200)
   sessionId             String   @db.VarChar(200)
   turnId                String   @db.VarChar(200)

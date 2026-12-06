@@ -4,7 +4,7 @@ const JOURNAL_VERSION = "agent-harness.v2.child-attempt-recovery.v1"
 const SEQUENCE_VERSION = "agent-harness.v2.child-attempt-recovery-sequence.v1"
 const IDENTITY_KEYS = ["userId", "sessionId", "turnId", "rootTaskId", "taskId", "taskAttempt", "leaseOwnerId", "stepId", "stepAttempt", "turnLeaseVersion"] as const
 const JOURNAL_IDENTITY_KEYS = [...IDENTITY_KEYS, "modelStartedEventId"] as const
-const JOURNAL_KEYS = ["id", "schemaVersion", ...JOURNAL_IDENTITY_KEYS] as const
+const JOURNAL_KEYS = ["id", "schemaVersion", "throughSequence", ...JOURNAL_IDENTITY_KEYS] as const
 const RECORD_KEYS = ["journalId", "sequence", "schemaVersion", "kind", "routeAttemptId", "provider", "model", "webOperationId",
   "outcome", "settlementAck", "settlement", "terminalStatus", "resultDigest"] as const
 const KINDS = new Set([
@@ -132,15 +132,20 @@ function baseIdentity(value: JournalIdentity): ChildAttemptCrashRecoveryIdentity
     stepAttempt: value.stepAttempt, turnLeaseVersion: value.turnLeaseVersion }
 }
 
-/** Projects joined rows only; it authenticates neither the reader nor any database authority. */
+/**
+ * Projects rows only. It checks completeness against the supplied persisted high-water, but authenticates neither the
+ * owner-scoped reader nor database authority. A future caller must lock the exact owner-scoped header and read all
+ * records for that journal with ORDER BY sequence before passing either value here.
+ */
 export function projectUntrustedChildAttemptCrashRecoveryJournal(parentRowsValue: unknown, recordRowsValue: unknown,
   expectedValue: unknown): ChildAttemptCrashRecoveryJournalProjection | null {
   try {
     if (!Array.isArray(parentRowsValue) || parentRowsValue.length !== 1 || !Array.isArray(recordRowsValue)
       || recordRowsValue.length < 1 || recordRowsValue.length > 10_000) return null
     const parent = row(parentRowsValue[0]), expected = identity(expectedValue)
+    const throughSequence = parent ? sequenceNumber(parent.throughSequence) : null
     if (!parent || !exact(parent, JOURNAL_KEYS) || !expected || parent.schemaVersion !== JOURNAL_VERSION
-      || !id(parent.id, 256)) return null
+      || !id(parent.id, 256) || throughSequence === null || recordRowsValue.length !== throughSequence) return null
     const observed = identity({
       userId: parent.userId, sessionId: parent.sessionId, turnId: parent.turnId, rootTaskId: parent.rootTaskId,
       taskId: parent.taskId, taskAttempt: parent.taskAttempt, leaseOwnerId: parent.leaseOwnerId,
@@ -158,7 +163,7 @@ export function projectUntrustedChildAttemptCrashRecoveryJournal(parentRowsValue
     const entries = parsed.map(item => item.sequence)
     const finishReceiptCandidates = parsed.flatMap(item => item.finish ? [item.finish] : [])
     return { journalId: parent.id as string, identity: baseIdentity(expected), modelStartedEventId: expected.modelStartedEventId,
-      sequenceProof: { schemaVersion: SEQUENCE_VERSION, identity: baseIdentity(expected), throughSequence: entries.length, entries },
+      sequenceProof: { schemaVersion: SEQUENCE_VERSION, identity: baseIdentity(expected), throughSequence, entries },
       finishReceiptCandidates }
   } catch { return null }
 }

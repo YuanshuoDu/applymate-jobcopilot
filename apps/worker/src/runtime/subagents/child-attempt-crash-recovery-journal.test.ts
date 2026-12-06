@@ -8,7 +8,8 @@ const identity = {
   taskAttempt: 2, leaseOwnerId: "child-worker-2", stepId: "step-a", stepAttempt: 1, turnLeaseVersion: 4,
   modelStartedEventId: "event-model-started-a",
 }
-const parent = { id: "journal-a", schemaVersion: journalVersion, ...identity }
+const parent = { id: "journal-a", schemaVersion: journalVersion, throughSequence: 1, ...identity }
+const header = (throughSequence: number) => ({ ...parent, throughSequence })
 
 function raw(sequence: number | string, kind: string, extra: Record<string, unknown> = {}) {
   return {
@@ -20,7 +21,7 @@ function raw(sequence: number | string, kind: string, extra: Record<string, unkn
 
 describe("untrusted child attempt recovery journal projection", () => {
   it("projects one exact identity and a dense pre-provider sequence without authorizing recovery", () => {
-    const result = projectUntrustedChildAttemptCrashRecoveryJournal([parent], [
+    const result = projectUntrustedChildAttemptCrashRecoveryJournal([header(2)], [
       raw(1, "checkpoint_pre_provider"), raw("2", "model_started"),
     ], identity)
 
@@ -32,14 +33,15 @@ describe("untrusted child attempt recovery journal projection", () => {
     })
     expect(result?.modelStartedEventId).toBe(identity.modelStartedEventId)
     expect(result?.sequenceProof.entries.map(entry => entry.sequence)).toEqual([1, 2])
+    expect(result?.sequenceProof.throughSequence).toBe(2)
   })
 
   it.each([
     ["duplicate parent", [parent, parent], [raw(1, "checkpoint_pre_provider")]],
     ["missing entries", [parent], []],
-    ["duplicate sequence", [parent], [raw(1, "checkpoint_pre_provider"), raw(1, "model_started")]],
-    ["gapped sequence", [parent], [raw(1, "checkpoint_pre_provider"), raw(3, "model_started")]],
-    ["out of order", [parent], [raw(2, "checkpoint_pre_provider"), raw(1, "model_started")]],
+    ["duplicate sequence", [header(2)], [raw(1, "checkpoint_pre_provider"), raw(1, "model_started")]],
+    ["gapped sequence", [header(2)], [raw(1, "checkpoint_pre_provider"), raw(3, "model_started")]],
+    ["out of order", [header(2)], [raw(2, "checkpoint_pre_provider"), raw(1, "model_started")]],
     ["foreign journal", [parent], [{ ...raw(1, "checkpoint_pre_provider"), journalId: "journal-other" }]],
     ["unlisted record field", [parent], [{ ...raw(1, "checkpoint_pre_provider"), prompt: "must not be stored" }]],
     ["malformed route receipt", [parent], [raw(1, "web_authorized", { routeAttemptId: "route-1", provider: "p", model: "m" })]],
@@ -47,10 +49,14 @@ describe("untrusted child attempt recovery journal projection", () => {
     expect(projectUntrustedChildAttemptCrashRecoveryJournal(parents, records, identity)).toBeNull()
   })
 
+  it("rejects a dense prefix that does not reach the persisted header watermark", () => {
+    expect(projectUntrustedChildAttemptCrashRecoveryJournal([header(2)], [raw(1, "checkpoint_pre_provider")], identity)).toBeNull()
+  })
+
   it("rejects sparse record arrays", () => {
     const records = new Array(2) as unknown[]
     records[0] = raw(1, "checkpoint_pre_provider")
-    expect(projectUntrustedChildAttemptCrashRecoveryJournal([parent], records, identity)).toBeNull()
+    expect(projectUntrustedChildAttemptCrashRecoveryJournal([header(2)], records, identity)).toBeNull()
   })
 
   it.each([
@@ -63,7 +69,7 @@ describe("untrusted child attempt recovery journal projection", () => {
   })
 
   it("keeps route and finish evidence closed and labels terminal data as a candidate", () => {
-    const result = projectUntrustedChildAttemptCrashRecoveryJournal([parent], [
+    const result = projectUntrustedChildAttemptCrashRecoveryJournal([header(2)], [
       raw(1, "web_authorized", { routeAttemptId: "route-1", provider: "minimax", model: "M3", webOperationId: "usage-op-a" }),
       raw(2, "finish_committed", { terminalStatus: "completed", resultDigest: "a".repeat(64) }),
     ], identity)

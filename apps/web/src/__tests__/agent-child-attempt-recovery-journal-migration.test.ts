@@ -2,13 +2,14 @@ import { readFileSync } from "node:fs"
 import { fileURLToPath } from "node:url"
 import { describe, expect, it } from "vitest"
 
-const migration = readFileSync(fileURLToPath(new URL("../../prisma/migrations/20261206143000_add_child_attempt_recovery_journal/migration.sql", import.meta.url)), "utf8")
+const migration = readFileSync(fileURLToPath(new URL("../../prisma/migrations/20261206150000_add_child_attempt_recovery_journal/migration.sql", import.meta.url)), "utf8")
 const schema = readFileSync(fileURLToPath(new URL("../../prisma/schema.prisma", import.meta.url)), "utf8")
 
 describe("child attempt recovery journal storage contract", () => {
   it("stores the complete child, Turn lease, Step attempt, and original model-start identity", () => {
     for (const column of ["userId", "sessionId", "turnId", "rootTaskId", "taskId", "taskAttempt", "leaseOwnerId",
-      "turnLeaseVersion", "stepId", "stepAttempt", "modelStartedEventId"]) expect(migration).toContain(`"${column}"`)
+      "turnLeaseVersion", "stepId", "stepAttempt", "modelStartedEventId", "throughSequence"]) expect(migration).toContain(`"${column}"`)
+    expect(migration).toContain('"throughSequence" BETWEEN 0 AND 10000')
     expect(migration).toContain('"taskAttempt" > 0 AND "stepAttempt" > 0 AND "turnLeaseVersion" >= 0')
     expect(migration).toContain('UNIQUE ("modelStartedEventId")')
     expect(migration).toContain('PRIMARY KEY ("journalId", "sequence")')
@@ -45,6 +46,9 @@ describe("child attempt recovery journal storage contract", () => {
       expect(start).toBeGreaterThanOrEqual(0)
       const end = schema.indexOf("\n}", start)
       expect(schema.slice(start, end)).toContain("@@ignore")
+      if (modelName === "AgentChildAttemptRecoveryJournal") {
+        expect(schema.slice(start, end)).toContain("throughSequence       Int      @default(0)")
+      }
     }
   })
 })

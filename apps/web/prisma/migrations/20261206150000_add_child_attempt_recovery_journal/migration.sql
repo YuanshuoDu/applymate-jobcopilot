@@ -4,6 +4,7 @@
 CREATE TABLE "agent_child_attempt_recovery_journals" (
   "id" VARCHAR(256) NOT NULL,
   "schemaVersion" VARCHAR(96) NOT NULL,
+  "throughSequence" INTEGER NOT NULL DEFAULT 0,
   "userId" VARCHAR(200) NOT NULL,
   "sessionId" VARCHAR(200) NOT NULL,
   "turnId" VARCHAR(200) NOT NULL,
@@ -19,6 +20,9 @@ CREATE TABLE "agent_child_attempt_recovery_journals" (
   CONSTRAINT "agent_child_attempt_recovery_journals_pkey" PRIMARY KEY ("id"),
   CONSTRAINT "agent_child_attempt_recovery_journals_schema_check" CHECK (
     "schemaVersion" = 'agent-harness.v2.child-attempt-recovery.v1'
+  ),
+  CONSTRAINT "agent_child_attempt_recovery_journals_sequence_watermark_check" CHECK (
+    "throughSequence" BETWEEN 0 AND 10000
   ),
   CONSTRAINT "agent_child_attempt_recovery_journals_identity_check" CHECK (
     octet_length("id") BETWEEN 1 AND 256

@@ -5,7 +5,7 @@ import { Client } from "pg"
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
 
 const DATABASE_NAME = "applymate_agent_brain_ci"
-const migration = readFileSync(fileURLToPath(new URL("../../../../web/prisma/migrations/20261206143000_add_child_attempt_recovery_journal/migration.sql", import.meta.url)), "utf8")
+const migration = readFileSync(fileURLToPath(new URL("../../../../web/prisma/migrations/20261206150000_add_child_attempt_recovery_journal/migration.sql", import.meta.url)), "utf8")
 
 function disposableUrl(): string | null {
   const required = process.env.AGENT_RUNTIME_PG_TEST_REQUIRED === "true", value = process.env.AGENT_RUNTIME_PG_TEST_URL
@@ -121,9 +121,9 @@ describePg("child attempt journal PostgreSQL ACL prototype", () => {
   it("rejects incomplete typed records and retains evidence when a journal delete is attempted", async () => {
     const journalId = `journal-${suffix}`
     await admin!.query(`INSERT INTO "${schema}"."agent_child_attempt_recovery_journals"
-      ("id", "schemaVersion", "userId", "sessionId", "turnId", "rootTaskId", "taskId", "taskAttempt",
+      ("id", "schemaVersion", "throughSequence", "userId", "sessionId", "turnId", "rootTaskId", "taskId", "taskAttempt",
        "leaseOwnerId", "turnLeaseVersion", "stepId", "stepAttempt", "modelStartedEventId")
-      VALUES ($1, 'agent-harness.v2.child-attempt-recovery.v1', 'user-a', 'session-a', 'turn-a', 'root-a',
+      VALUES ($1, 'agent-harness.v2.child-attempt-recovery.v1', 1, 'user-a', 'session-a', 'turn-a', 'root-a',
         'child-a', 1, 'child-worker-a', 0, 'step-a', 1, $2)`, [journalId, `event-${suffix}`])
     const records = `"${schema}"."agent_child_attempt_recovery_journal_records"`
     const record = (kind: string, sequence = 1, route = false) => admin!.query(
@@ -135,6 +135,9 @@ describePg("child attempt journal PostgreSQL ACL prototype", () => {
     await expect(record("budget_settlement_unknown", 1)).rejects.toMatchObject({ code: "23514" })
     await expect(record("finish_committed", 1)).rejects.toMatchObject({ code: "23514" })
     await expect(record("web_authorized", 1, true)).rejects.toMatchObject({ code: "23514" })
+    await expect(admin!.query(`UPDATE "${schema}"."agent_child_attempt_recovery_journals"
+      SET "throughSequence" = 10001 WHERE "id" = $1`, [journalId]))
+      .rejects.toMatchObject({ code: "23514" })
     await record("checkpoint_pre_provider")
     await expect(admin!.query(`DELETE FROM "${schema}"."agent_child_attempt_recovery_journals" WHERE "id" = $1`, [journalId]))
       .rejects.toMatchObject({ code: "23503" })
