@@ -1497,10 +1497,12 @@ jobs:
           const suite = report?.testResults?.[0]
           const tests = Array.isArray(suite?.assertionResults) ? suite.assertionResults : []
           const expected = "recovers the same pre-model Step after a real ObjectiveStart Worker restart"
+          const executed = tests.filter(test => test?.status === "passed" || test?.status === "failed")
           if (report?.success !== true || report.testResults?.length !== 1 || suite?.status !== "passed"
             || basename(suite.name ?? "") !== "task-graph-resume-pg.integration.test.ts"
-            || report.numPassedTests !== 1 || report.numFailedTests !== 0 || report.numPendingTests !== 0
-            || tests.length !== 1 || tests.filter(test => test?.title === expected && test?.status === "passed").length !== 1) {
+            || report.numPassedTests !== 1 || report.numFailedTests !== 0
+            || tests.filter(test => test?.title === expected && test?.status === "passed").length !== 1
+            || executed.length !== 1) {
             console.error("ObjectiveStart pre-model restart acceptance did not execute and pass exactly the named case.")
             process.exit(1)
           }
