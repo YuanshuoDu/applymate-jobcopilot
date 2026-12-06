@@ -92,7 +92,9 @@ const DATABASE_NAME = "applymate_agent_brain_ci"
 const INTERACTIVE_DISCOVERY_RESUME_PHASES = [
   "test_entered", "command_persisted", "worker_one_suspended", "worker_two_wait_committed", "pre_model_gate_reached",
   "held_step_query_started", "held_step_query_returned", "held_step_row_count_checked", "held_step_snapshot_checked",
-  "held_step_owner_checked", "held_step_lineage_checked", "consumed_input_checked",
+  "held_step_owner_checked", "held_step_lineage_checked", "consumed_input_checked", "worker_three_ready",
+  "turn_completion_wait_started", "turn_completion_wait_failed", "turn_completion_wait_returned",
+  "wait_predecessor_read_started", "wait_predecessor_read_returned", "final_turn_projection_started", "final_turn_projection_returned",
 ] as const
 type InteractiveDiscoveryResumePhase = typeof INTERACTIVE_DISCOVERY_RESUME_PHASES[number]
 function reportInteractiveDiscoveryResumePhase(phase: InteractiveDiscoveryResumePhase): void {
@@ -16306,6 +16308,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
 
       workerThree = startTaskGraphRestartWorker("resume-discovery", { ...value, jobId }, restartWorkerEnv)
       await waitForProcessLine(workerThree, "P3_DISCOVERY_SECOND_WORKER_READY ", 45_000)
+      reportInteractiveDiscoveryResumePhase("worker_three_ready")
       const workerThreeOwnerId = workerOwnerId(workerThree.pid!)
       const workerThreeResolverOwnerId = resolverOwnerId(workerThree.pid!)
       for (const event of processDiscoveryTurnWorkerDiagnostics(workerTwo, workerThree)) {
@@ -16374,6 +16377,33 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
           restartRuntimeStateDiagnostics(pool!, value.turnId),
           agentPlanLifecycleDiagnostics(pool!, value.turnId, PROCESS_FIXTURE_DISCOVERY_ANALYST_PLAN_CALL_ID),
         ])
+        reportInteractiveDiscoveryResumePhase("wait_predecessor_read_started")
+        let waitPredecessor: RecordValue = { available: false }
+        try {
+          const previous = await pool!.query<{
+            status: string; errorCode: string | null; completedAt: Date | null; completionEventCount: number
+          }>(`SELECT step."status", step."errorCode", step."completedAt",
+               (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=step."sessionId"
+                 AND event."turnId"=step."turnId" AND event."taskId"=step."taskId" AND event."type"='step.completed'
+                 AND event."correlationId"=step."id") AS "completionEventCount"
+             FROM "agent_steps" AS step
+             JOIN "agent_turns" AS turn ON turn."id"=step."turnId" AND turn."sessionId"=step."sessionId"
+             JOIN "agent_sessions" AS session ON session."id"=turn."sessionId" AND session."userId"=turn."userId"
+             WHERE step."id"=$1 AND step."sessionId"=$2 AND step."turnId"=$3 AND step."taskId"=$4
+               AND turn."id"=$3 AND turn."userId"=$5 AND turn."rootTaskId"=$4 AND session."userId"=$5 LIMIT 2`,
+          [checkpointStep.rows[0]!.id, value.sessionId, value.turnId, rootTaskId, value.userId],
+        )
+          const row = previous.rows.length === 1 ? previous.rows[0] : undefined
+          waitPredecessor = {
+            rowCount: diagnosticBoundedCount(previous.rows.length),
+            status: row ? diagnosticEnum(row.status, new Set(["waiting_for_tool", "waiting_for_dependency", "completed", "interrupted", "failed"])) ?? "other"
+              : previous.rows.length > 1 ? "ambiguous" : "missing",
+            errorPresent: row ? row.errorCode !== null && row.errorCode !== undefined : null,
+            completedAtPresent: row?.completedAt instanceof Date,
+            completionEventCount: diagnosticBoundedCount(row?.completionEventCount),
+          }
+        } catch { waitPredecessor = { available: false } }
+        reportInteractiveDiscoveryResumePhase("wait_predecessor_read_returned")
         const searchObservation = callCount > 0 ? "yes" : missingSearchMarker ? "no" : "unknown"
         const processStage = processOutputs.some(line => line.startsWith("P3_DISCOVERY_RESTORED_FINAL_GRAPH "))
           ? "restored_final_graph"
@@ -16399,15 +16429,19 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
           waitStatuses,
           waitTargetCounts: waits.rows.map(wait => diagnosticBoundedCount(wait.targetCount)),
           runtimeState,
+          waitPredecessor,
           analystPlan,
           queueRecovery: queueRecoveryFailureDiagnostics(),
         }
       }
       try {
+        reportInteractiveDiscoveryResumePhase("turn_completion_wait_started")
         await waitForTurnStatus(pool!, value.turnId, "completed", 90_000, DISCOVERY_RESTART_WAIT_CALL_ID, [
           DISCOVERY_RESTART_ANALYST_PLAN_CALL_ID, DISCOVERY_RESTART_ANALYST_WAIT_CALL_ID,
         ])
+        reportInteractiveDiscoveryResumePhase("turn_completion_wait_returned")
       } catch (error) {
+        reportInteractiveDiscoveryResumePhase("turn_completion_wait_failed")
         throw new Error(`Interactive discovery restart diagnostics=${JSON.stringify({
           ...(await collectRestartDiscoveryDiagnostics()),
           waitForTurnStatusFailure: waitForTurnStatusFailureDiagnostic(error),
@@ -16490,10 +16524,12 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         analystOutcomeTasks[0]?.verificationReport,
         "finding-count",
       )
+      reportInteractiveDiscoveryResumePhase("final_turn_projection_started")
       const turn = await pool!.query<{ status: string; finalResponse: string | null; leaseVersion: number }>(
         `SELECT "status", "finalResponse", "leaseVersion" FROM "agent_turns" WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3`,
         [value.turnId, value.sessionId, value.userId],
       )
+      reportInteractiveDiscoveryResumePhase("final_turn_projection_returned")
       expect(turn.rows[0]?.leaseVersion).toBeGreaterThan(checkpointTurn.rows[0]!.leaseVersion)
       const resumedPreModelStep = await pool!.query<{
         status: string; stepStartedCount: number; agendaCount: number; agendaEventId: string | null
