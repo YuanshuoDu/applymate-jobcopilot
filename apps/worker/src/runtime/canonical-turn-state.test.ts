@@ -879,6 +879,30 @@ describe("loadCanonicalTurnState", () => {
     } finally { prepare.mockRestore() }
   })
 
+  it("keeps recovery transaction semantics when diagnostic callbacks throw", async () => {
+    const afterCommit = vi.fn(), proof = { stepId: "step-1" } as never
+    const prepare = vi.spyOn(agendaProof, "prepareCommittedAgendaStep")
+      .mockResolvedValueOnce({ proof, afterCommit }).mockResolvedValueOnce(null)
+    const step = { id: "step-1", ordinal: 0, attempt: 1, status: "streaming", taskId: "root-1",
+      inputThroughSequence: "4", consumedInputIds: ["input-1"], inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 }
+    const turn = { source: "user", executionMode: "canonical_task_graph", input: { goal: "Find jobs", clientMessageId: "start",
+      content: [{ type: "text", text: "Find jobs" }], intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT }, rootTaskId: "root-1",
+      contextSnapshotId: null, modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: {} }
+    const diagnostics = () => { throw new Error("diagnostic observer failure") }
+    const success = pool({ proofHint: true, turn, steps: [step], events: [agendaEvent("20", {}, { inputThroughSequence: 4n, consumedInputIds: ["input-1"] })] })
+    const failure = pool({ proofHint: true, turn, steps: [step], events: [agendaEvent("20", {}, { inputThroughSequence: 4n, consumedInputIds: ["input-1"] })] })
+    try {
+      await expect(loadCanonicalTurnState(success, lease, new Date(), { reportRecoveryStage: diagnostics }))
+        .resolves.toMatchObject({ resume: { preAgendaStep: proof } })
+      expect(afterCommit).toHaveBeenCalledOnce()
+      expect(success.client.query.mock.calls.some(([sql]) => sql === "COMMIT")).toBe(true)
+      await expect(loadCanonicalTurnState(failure, lease, new Date(), { reportRecoveryStage: diagnostics }))
+        .rejects.toThrow("committed_agenda_resume_fence_invalid")
+      expect(failure.client.query.mock.calls.filter(([sql]) => sql === "ROLLBACK")).toHaveLength(1)
+      expect(failure.client.release).not.toHaveBeenCalledWith(true)
+    } finally { prepare.mockRestore() }
+  })
+
   it.each(["COMMIT", "ROLLBACK", "lost"] as const)("activates a retired-Step continuation only after confirmed %s", async outcome => {
     const afterCommit = vi.fn(), proof = { stepId: "step-1", closeId: "close", nextOrdinal: 1 }
     const prepare = vi.spyOn(retiredAgenda, "prepareRetiredAgendaResume").mockResolvedValue({ proof, afterCommit })
