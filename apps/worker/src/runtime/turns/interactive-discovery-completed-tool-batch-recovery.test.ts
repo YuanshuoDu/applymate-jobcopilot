@@ -185,11 +185,16 @@ describe("completed interactive discovery tool-batch recovery", () => {
       () => readInteractiveDiscoveryStepCausalEvents({ query: failingQuery } as never, scope, stepId, reporter),
       () => readInteractiveDiscoveryStepCausalProof({ query: failingQuery } as never, scope, stepId, reporter),
     ]
+    const expectedFailureStages: InteractiveDiscoveryRecoveryStage[][] = [
+      ["causal_items_query_started", "causal_items_query_failed_other"],
+      ["causal_events_query_started"],
+      ["causal_items_query_started", "causal_items_query_failed_other"],
+    ]
     for (let index = 0; index < failingReaders.length; index += 1) {
       reporter.mockClear(); failingQuery.mockClear()
       await expect(failingReaders[index]!()).rejects.toBe(queryFailure)
       expect(failingQuery).toHaveBeenCalledTimes(1)
-      expect(reporter.mock.calls.map(([stage]) => stage)).toEqual([expectedStages[index]![0]])
+      expect(reporter.mock.calls.map(([stage]) => stage)).toEqual(expectedFailureStages[index])
       await new Promise<void>(resolve => setImmediate(resolve))
     }
   })
@@ -230,7 +235,7 @@ describe("completed interactive discovery tool-batch recovery", () => {
       turn: causal.turn, rootTaskId: scope.rootTaskId, step: causal.step, steps: [causal.step], items: causal.items, events: causal.events,
       agenda: causal.agenda as never, now: new Date(), reportStage: stage => causalStages.push(stage) })).rejects.toBe(failure)
     expect(causalStages).toEqual(["session_lock_started", "turn_lock_started", "admission_check_started", "root_fence_read_started",
-      "step_fence_read_started", "causal_items_query_started"])
+      "step_fence_read_started", "causal_items_query_started", "causal_items_query_failed_database_undefined_column"])
   })
 
   it("keeps synchronous and asynchronous diagnostic observer failures outside recovery", async () => {
