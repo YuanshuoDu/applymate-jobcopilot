@@ -181,7 +181,7 @@ describe("private completed Fill Worker preparation", () => {
     const scope = test.scope()
     const result = test.outcome()
     expect(result).toEqual({ kind: "post_claim_unavailable", claim: {
-      scope, completedFillBinding: mocks.postClaim.mock.calls[0]?.[3],
+      scope, completedFillBinding: mocks.postClaim.mock.calls[0]?.[3], completedFillLedger: null, pool: mocks.pool,
     } })
     if (result?.kind === "post_claim_unavailable") {
       expect(result.claim.scope).toBe(scope)
@@ -215,7 +215,7 @@ describe("private completed Fill Worker preparation", () => {
       if (result?.kind !== "post_claim_unavailable") return
       expect(result.claim.scope).toBe(test.scope())
       expect(result.claim.completedFillBinding).toBe(mocks.postClaim.mock.calls[0]?.[3])
-      expect(Object.keys(result.claim).sort()).toEqual(["completedFillBinding", "scope"])
+      expect(Object.keys(result.claim).sort()).toEqual(["completedFillBinding", "completedFillLedger", "pool", "scope"])
       expect(result).not.toHaveProperty("context")
       expect(mocks.claim).toHaveBeenCalledOnce()
       expect(mocks.lifecycle).not.toHaveBeenCalled()

@@ -72,7 +72,7 @@ export function createGuardedCompletedFillFixtureController(options) {
       if (scope.userId !== process.env.APPLICATION_TASK_FULL_LOOP_USER_ID) throw failure("binding")
       await checkProtectedReceiver(socketPath, authority)
       if (lifetime.signal.aborted) throw failure("binding")
-      const target = await readTarget(scope, lifetime.signal)
+      const target = await readTarget(pool, scope, lifetime.signal)
       if (!target || lifetime.signal.aborted) throw failure("binding")
       const [{ createCompletedFillExecution }, { observeCompletedFillMilestone }] = await Promise.all([
         import("./application-completed-fill-execution.js"), import("./application-completed-fill-runner.js"),
@@ -228,17 +228,16 @@ async function checkProtectedReceiver(socketPath, ca) {
     || !ca.equals(fixtureCA)) throw failure("receiver")
 }
 
-async function readTarget(scope, signal) {
-  const { getPool } = await import("../db/apply-results.js")
-  const pool = getPool()
-  const dbUrl = process.env.AGENT_RUNTIME_PG_TEST_URL
-  if (signal.aborted || !dbUrl || dbUrl !== process.env.DATABASE_URL || pool.options?.connectionString !== dbUrl) return null
+async function readTarget(pool, scope, signal) {
+  const privateDbUrl = process.env.COMPLETED_FILL_PRIVATE_WORKER_DATABASE_URL
+  if (signal.aborted || !privateDbUrl || pool.options?.connectionString !== privateDbUrl
+    || privateDbUrl === process.env.AGENT_RUNTIME_PG_TEST_URL) return null
   const client = await pool.connect()
   if (signal.aborted) { client.release(); return null }
   try {
     if ((await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")).command !== "BEGIN" || signal.aborted) return null
     await client.query("SELECT set_config($1, $2, true)", ["app.user_id", scope.userId])
-    return signal.aborted ? null : await readGuardedCompletedFillTarget(client, scope)
+    return signal.aborted ? null : await readGuardedCompletedFillTarget(client, scope, { privateDispatch: true })
   } finally {
     const rollback = await client.query("ROLLBACK").catch(() => null)
     if (rollback?.command !== "ROLLBACK") {

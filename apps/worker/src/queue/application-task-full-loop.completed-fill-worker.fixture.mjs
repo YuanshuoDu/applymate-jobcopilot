@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto"
 import process from "node:process"
+import { COMPLETED_FILL_DISPATCH_TOPIC } from "../db/completed-fill-dispatch-intent.js"
 import { REVIEWED_COMPLETED_FILL_URL } from "./application-task-full-loop.reviewed-submit-transport.mjs"
 
 const ADMIN_DATABASE_URL = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci"
@@ -57,7 +58,9 @@ function exactKeys(value, keys) {
 function fixtureBinding(value, userId) {
   if (!exactKeys(value, ["target", "onReady"]) || typeof value.onReady !== "function") throw new Error()
   const { target, onReady } = value
-  if (!exactKeys(target, TARGET_KEYS) || target.userId !== userId
+  const privateDispatch = target?.dispatchTopic === COMPLETED_FILL_DISPATCH_TOPIC
+  const targetKeys = privateDispatch ? [...TARGET_KEYS, "dispatchTopic"] : TARGET_KEYS
+  if (!exactKeys(target, targetKeys) || (Object.hasOwn(target, "dispatchTopic") && !privateDispatch) || target.userId !== userId
     || !IDENTITY_KEYS.every(key => typeof target[key] === "string" && target[key].length <= 256
       && target[key].length > 0 && target[key].trim() === target[key] && !/[\u0000-\u001f\u007f]/.test(target[key]))
     || !/^[a-f0-9]{64}$/.test(target.constraintHash)

@@ -131,17 +131,18 @@ describe("completed Fill atomic claim", () => {
     expect(mocks.post.mock.invocationCallOrder[0]).toBeLessThan(f.query.mock.invocationCallOrder.at(-1)!)
     expect(f.query.mock.calls.at(-1)?.[0]).toBe("COMMIT")
   })
-  it("locks only the closed private topic and omits the process marker from persisted JSON comparison", async () => {
+  it("locks only the private source and reads its URL and published dispatch state", async () => {
     const f = fixture()
     const original = f.query.getMockImplementation()!
     f.query.mockImplementation(async sql => sql.includes('"resourceHash"')
       ? { command: "SELECT", rows: [{ resourceHash: ledger.artifactHash }] } : original(sql))
     const privateTarget = makePrivateTarget()
     await expect(claimCompletedFillSubmission(f.pool, scope, privateTarget, () => true, ledger, queueToken)).resolves.toBe(binding)
-    const delivery = f.query.mock.calls.find(([sql]) => sql.includes('outbox."payload"'))
-    expect(delivery?.[0]).toContain('outbox."topic" = $9')
-    expect(delivery?.[1]?.[8]).toBe(COMPLETED_FILL_DISPATCH_TOPIC)
-    expect(JSON.parse(String(delivery?.[1]?.[5]))).not.toHaveProperty("dispatchTopic")
+    const sourceLock = f.query.mock.calls.find(([sql]) => sql.includes("completed_fill_execution_private_source_lock_v1"))
+    expect(sourceLock?.[1]).toEqual([`application-submit-outbox-${scope.workerTaskId.slice("apply-submit-".length)}`, scope.userId])
+    expect(f.query.mock.calls.some(([sql]) => sql.includes('SELECT "url" FROM "Job"'))).toBe(true)
+    expect(f.query.mock.calls.some(([sql]) => sql.includes('outbox."payload"'))).toBe(false)
+    expect(f.query.mock.calls.some(([sql]) => sql.includes("completed_fill_execution_dispatch_state_v1"))).toBe(true)
     expect(mocks.ledger).toHaveBeenCalledOnce()
   })
   it("rejects private work without its published ledger identity before connecting", async () => {

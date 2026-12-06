@@ -415,8 +415,9 @@ it("joins a real Worker child while its parent's stdin pipe stays open", async (
   const probe = [
     "import { createCompletedFillStopFixtureControl } from " + JSON.stringify(moduleUrl),
     "const applyWorker = { opts: { autorun: false }, isRunning: () => false, close: () => new Promise(resolve => setImmediate(resolve)) }",
-    "const queue = { applyWorker, applyQueue: { isPaused: async () => true } }",
-    "const control = await createCompletedFillStopFixtureControl({ queue, environment: {}, report: () => {} })",
+    "const queue = { applyWorker, applyQueue: { isPaused: async () => true }, completedFillQueue: { isPaused: async () => false } }",
+    "const pool = { connect: async () => { throw new Error('fixture pool must not be used') } }",
+    "const control = await createCompletedFillStopFixtureControl({ queue, pool, environment: {}, report: () => {} })",
     'process.stdin.setEncoding("utf8")',
     "const stopped = control.waitForParent(process.stdin, () => {})",
     'process.stdout.write("PIPE_READY\\n")',

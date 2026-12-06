@@ -329,7 +329,7 @@ async function atomicClaim(fault?: ClaimFault) {
     }
     if (sql.includes('outbox."payload"')) {
       expect(args).toEqual([identity.jobId, identity.userId, target.submitPayload.applyUrl, identity.sessionId,
-        target.workerTaskId, JSON.stringify(target.submitPayload)])
+        target.workerTaskId, JSON.stringify(target)])
       return result([{ exact: fault !== "changed destination" }])
     }
     if (sql.includes('FROM "agent_outbox"')) return result(fault === "stale outbox" ? [] : [outbox])
