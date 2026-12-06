@@ -1481,7 +1481,9 @@ const CAUSAL_SQLSTATE_CLASS_LABELS = new Set(["unavailable", ...["00", "01", "02
   .map(value => `class_${value}`)])
 const CAUSAL_SQLSTATE_SOURCE_LABELS = new Set(["direct", "cause", "original_error", "parent", "nested", "none"])
 function safeDiscoveryCausalSqlState(output: readonly string[]) {
-  const marker = output.find(line => line.startsWith("P3_DISCOVERY_CAUSAL_SQLSTATE "))
+  const markers = output.filter(line => line.startsWith("P3_DISCOVERY_CAUSAL_SQLSTATE "))
+  if (markers.length > 1) return { sqlStateClass: "other", source: "other" }
+  const marker = markers[0]
   const match = marker && /^P3_DISCOVERY_CAUSAL_SQLSTATE ([A-Za-z0-9_]+) ([A-Za-z0-9_]+)$/.exec(marker)
   return {
     sqlStateClass: match && CAUSAL_SQLSTATE_CLASS_LABELS.has(match[1]!) ? match[1]! : marker ? "other" : "not_observed",
@@ -9159,15 +9161,16 @@ describe("compact TaskGraph wait failure diagnostics", () => {
   })
 
   it("projects only fixed SQLSTATE classes and wrapper labels from recovery workers", () => {
-    const projected = safeDiscoveryCausalSqlState([
-      "P3_DISCOVERY_CAUSAL_SQLSTATE class_42 cause",
-      "P3_DISCOVERY_CAUSAL_SQLSTATE private-sql private-wrapper",
+    const projected = safeDiscoveryCausalSqlState(["P3_DISCOVERY_CAUSAL_SQLSTATE class_42 cause"])
+    const duplicate = safeDiscoveryCausalSqlState([
+      "P3_DISCOVERY_CAUSAL_SQLSTATE class_42 cause", "P3_DISCOVERY_CAUSAL_SQLSTATE private-sql private-wrapper",
     ])
     const unavailable = safeDiscoveryCausalSqlState(["P3_DISCOVERY_CAUSAL_SQLSTATE secret-code secret-value"])
     expect(projected).toEqual({ sqlStateClass: "class_42", source: "cause" })
+    expect(duplicate).toEqual({ sqlStateClass: "other", source: "other" })
     expect(unavailable).toEqual({ sqlStateClass: "other", source: "other" })
-    expect(JSON.stringify({ projected, unavailable })).not.toContain("private")
-    expect(JSON.stringify({ projected, unavailable })).not.toContain("secret")
+    expect(JSON.stringify({ projected, duplicate, unavailable })).not.toContain("private")
+    expect(JSON.stringify({ projected, duplicate, unavailable })).not.toContain("secret")
   })
 
   it("projects WorkerOne pre-suspension failures without stderr or fixture identities", () => {

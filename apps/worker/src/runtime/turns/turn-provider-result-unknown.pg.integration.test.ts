@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto"
 import { createRequire } from "node:module"
+import { readFile } from "node:fs/promises"
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process"
 import { fileURLToPath } from "node:url"
 import { Pool } from "pg"
@@ -106,7 +107,9 @@ function safeCompletedBatchErrorName(value: unknown): string {
   return typeof name === "string" && safeCompletedBatchFailureNames.has(name) ? name : "other"
 }
 function safeCompletedCausalSqlState(child: Child) {
-  const marker = child.lines.find(line => line.startsWith("COMPLETED_TOOL_RECOVERY_CAUSAL_SQLSTATE "))
+  const markers = child.lines.filter(line => line.startsWith("COMPLETED_TOOL_RECOVERY_CAUSAL_SQLSTATE "))
+  if (markers.length > 1) return { sqlStateClass: "other", source: "other" }
+  const marker = markers[0]
   const match = marker && /^COMPLETED_TOOL_RECOVERY_CAUSAL_SQLSTATE ([A-Za-z0-9_]+) ([A-Za-z0-9_]+)$/.exec(marker)
   return {
     sqlStateClass: match && safeCausalSqlStateClasses.has(match[1]!) ? match[1]! : marker ? "other" : "not_observed",
@@ -326,19 +329,31 @@ describe("completed provider tool batch failure diagnostics", () => {
     const supportPath: string = "./turn-provider-result-unknown-process.fixture-support.mjs"
     const support = await import(supportPath) as unknown as {
       withCausalItemsQueryDiagnostics(pool: { connect(): Promise<{ query: (sql: string) => Promise<unknown> }> }, mode: string):
-        { connect(): Promise<{ query: (sql: string) => Promise<unknown> }> }
+        { connect(): Promise<{ query: (sql: string) => Promise<unknown>; release(): void }> }
     }
     const failure = Object.assign(new Error("private SQL and row detail"), { code: "42P10" })
-    const pool = { connect: async () => ({ query: async () => { throw failure } }) }
+    const originalQuery = async () => { throw failure }
+    const originalRelease = () => undefined
+    const pooledClient = { query: originalQuery, release: originalRelease }
+    const pool = { connect: async () => pooledClient }
     const diagnostic = support.withCausalItemsQueryDiagnostics(pool, "recover-completed-tools")
+    const querySource = await readFile(new URL("./interactive-discovery-completed-tool-batch-causal-proof.ts", import.meta.url), "utf8")
+    const match = /client\.query<Row>\(`([\s\S]*?)`, \[scope\.userId, scope\.sessionId, scope\.turnId, scope\.rootTaskId, stepId\]\)/.exec(querySource)
+    if (!match?.[1]) throw new Error("Causal-items source query is unavailable")
+    const causalQuery = match[1]
+    const nearMatch = causalQuery.replace('SELECT item."id"', "SELECT *")
+    expect(nearMatch).not.toBe(causalQuery)
     const output = vi.spyOn(process.stdout, "write").mockImplementation(() => true)
     try {
       const client = await diagnostic.connect()
-      await expect(client.query('SELECT * FROM "agent_items" AS item JOIN "agent_steps" AS proof_step ON true')).rejects.toBe(failure)
+      await expect(client.query(causalQuery)).rejects.toBe(failure)
       expect(output).toHaveBeenCalledWith("COMPLETED_TOOL_RECOVERY_CAUSAL_SQLSTATE class_42 direct\n")
       output.mockClear()
-      await expect(client.query('SELECT * FROM "agent_items" AS other_item')).rejects.toBe(failure)
+      await expect(client.query(nearMatch)).rejects.toBe(failure)
       expect(output).not.toHaveBeenCalled()
+      client.release()
+      expect(pooledClient.query).toBe(originalQuery)
+      expect(pooledClient.release).toBe(originalRelease)
     } finally { output.mockRestore() }
   })
 
@@ -347,7 +362,8 @@ describe("completed provider tool batch failure diagnostics", () => {
     const cause = Object.assign(new Error(privateText), { code: "23505" })
     const error = Object.assign(new Error(privateText, { cause }), { code: "42703" })
     const child = {
-      lines: ["COMPLETED_TOOL_RECOVERY_PHASE model_factory_called", "COMPLETED_TOOL_RECOVERY_STAGE tool_batch_recovered"],
+      lines: ["COMPLETED_TOOL_RECOVERY_PHASE model_factory_called", "COMPLETED_TOOL_RECOVERY_STAGE tool_batch_recovered",
+        "COMPLETED_TOOL_RECOVERY_CAUSAL_SQLSTATE class_42 cause"],
       errors: [`PostgresError: ${privateText}`, "database code 42P01"], exitCode: null, signalCode: null,
     } as unknown as Child
     const projected = completedBatchFailureDiagnostic("cut_readback", error, child, undefined)
@@ -357,11 +373,14 @@ describe("completed provider tool batch failure diagnostics", () => {
       causeSqlStateCategory: "constraint_violation",
       children: [{ label: "initial", present: true, exit: "running", signal: "none", stderrLineCount: 2,
         errorName: "PostgresError", sqlStateCategory: "undefined_table", recoveryFailures: [], ackFailures: [], recoveryPhases: ["model_factory_called"],
-        causalSqlState: { sqlStateClass: "not_observed", source: "none" }, recoveryStages: ["tool_batch_recovered"] }, { label: "recovery", present: false }],
+        causalSqlState: { sqlStateClass: "class_42", source: "cause" }, recoveryStages: ["tool_batch_recovered"] }, { label: "recovery", present: false }],
     })
     expect(JSON.stringify(projected)).not.toContain(privateText)
     expect(JSON.stringify(projected)).not.toContain("42703")
     expect(JSON.stringify(projected)).not.toContain("42P01")
+    const duplicateMarkerChild = { ...child, lines: [...child.lines, "COMPLETED_TOOL_RECOVERY_CAUSAL_SQLSTATE class_22 cause"] }
+    const duplicate = completedBatchFailureDiagnostic("recovery_worker_start", error, duplicateMarkerChild, undefined)
+    expect(duplicate.children[0]?.causalSqlState).toEqual({ sqlStateClass: "other", source: "other" })
     expect(safeCompletedBatchSqlStateCategory("P0001", "PostgresError")).toBe("other_sqlstate")
     expect(safeCompletedBatchSqlStateCategory("P2025", "PrismaClientKnownRequestError")).toBe("database_client")
   })

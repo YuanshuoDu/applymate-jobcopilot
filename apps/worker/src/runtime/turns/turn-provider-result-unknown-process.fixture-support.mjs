@@ -1,4 +1,7 @@
+import { createHash } from "node:crypto"
+
 const phases = new Set(["model_factory_called", "model_factory_not_called", "stream_entered", "restored_result_missing", "restored_result_verified"])
+const causalItemsQueryFingerprint = "5f5e4b8c29d440c91a86cd866b2966aa6d3fc812e3c4e8bfb5c8d60f434cd73c"
 const causalSqlStateClasses = new Set(["00", "01", "02", "03", "08", "09", "0A", "0B", "0F", "0L", "0P", "0Z", "10", "11", "12", "13",
   "14", "15", "16", "17", "18", "19", "1B", "20", "21", "22", "23", "24", "25", "26", "27", "28", "2B", "2D", "2F", "34",
   "38", "39", "3B", "3D", "3F", "40", "42", "44", "53", "54", "55", "57", "58", "72", "F0", "F1", "F2", "F3", "F4", "FH", "HV", "P0", "XX"])
@@ -36,6 +39,12 @@ function safeOwnData(value, key) {
   } catch { return undefined }
 }
 
+function isCausalItemsProofQuery(sql) {
+  if (typeof sql !== "string") return false
+  const normalized = sql.replace(/\s+/g, " ").trim()
+  return createHash("sha256").update(normalized).digest("hex") === causalItemsQueryFingerprint
+}
+
 export function projectCausalItemsSqlState(error) {
   let current = error
   let source = "direct"
@@ -71,16 +80,24 @@ export function withCausalItemsQueryDiagnostics(pool, mode) {
   return {
     async connect(...args) {
       const client = await connect(...args)
-      const query = client.query.bind(client)
+      const originalQuery = client.query
+      const originalRelease = client.release
+      const query = originalQuery.bind(client)
+      const release = originalRelease.bind(client)
       client.query = async (sql, ...queryArgs) => {
         try { return await query(sql, ...queryArgs) }
         catch (error) {
-          if (typeof sql === "string" && sql.includes('FROM "agent_items" AS item') && sql.includes('JOIN "agent_steps" AS proof_step')) {
+          if (isCausalItemsProofQuery(sql)) {
             const diagnostic = projectCausalItemsSqlState(error)
             process.stdout.write(`${marker} ${diagnostic.sqlStateClass} ${diagnostic.source}\n`)
           }
           throw error
         }
+      }
+      client.release = (...releaseArgs) => {
+        client.query = originalQuery
+        client.release = originalRelease
+        return release(...releaseArgs)
       }
       return client
     },
