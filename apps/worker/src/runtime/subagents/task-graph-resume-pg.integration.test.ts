@@ -15542,9 +15542,24 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       )
       expect(expiredLease.rowCount).toBe(1)
 
-      workerThree = startTaskGraphRestartWorker("resume-discovery", { ...value, jobId, objectiveStart: true }, workerEnv)
+      workerThree = startTaskGraphRestartWorker("resume-discovery", {
+        ...value, jobId, objectiveStart: true, holdRootBeforeModelStart: true,
+      }, workerEnv)
       await waitForProcessLine(workerThree, "P3_DISCOVERY_SECOND_WORKER_READY ", 45_000)
-      await waitForProcessLine(workerThree, "P3_OBJECTIVE_ROOT_MODEL_STREAM ", 90_000)
+      const resumedGateLine = await waitForProcessLine(workerThree, "P3_DISCOVERY_ROOT_BEFORE_MODEL_START ", 90_000)
+      expect(record(JSON.parse(resumedGateLine.slice("P3_DISCOVERY_ROOT_BEFORE_MODEL_START ".length)))).toEqual({
+        modelStartedPersisted: false,
+      })
+      const resumedTurnLease = await pool!.query<{
+        status: string; rootTaskId: string | null; leaseOwnerId: string | null; leaseVersion: number; leaseExpiresAt: Date | null
+      }>(`SELECT "status", "rootTaskId", "leaseOwnerId", "leaseVersion", "leaseExpiresAt" FROM "agent_turns"
+          WHERE "id"=$1 AND "sessionId"=$2 AND "userId"=$3`, [value.turnId, value.sessionId, value.userId])
+      expect(resumedTurnLease.rows).toHaveLength(1)
+      expect(resumedTurnLease.rows[0]).toMatchObject({ status: "in_progress", rootTaskId,
+        leaseOwnerId: `p3-process-restart-discovery-worker-${workerThree.pid}`,
+        leaseVersion: expect.any(Number), leaseExpiresAt: expect.any(Date) })
+      expect(resumedTurnLease.rows[0]!.leaseVersion).toBeGreaterThan(checkpoint.rows[0]!.leaseVersion)
+      expect(resumedTurnLease.rows[0]!.leaseExpiresAt!.getTime()).toBeGreaterThan(Date.now())
       const reboundRoot = await pool!.query<{ status: string; attemptCount: number; leaseOwner: string | null; leaseExpiresAt: Date | null; leaseValid: boolean; interruptRequestedAt: Date | null }>(
         `SELECT "status", "attemptCount", "leaseOwner", "leaseExpiresAt", "leaseExpiresAt">clock_timestamp() AS "leaseValid", "interruptRequestedAt" FROM "sub_agent_tasks"
          WHERE "id"=$1 AND "sessionId"=$2 AND "turnId"=$3 AND "rootTaskId"=$1`,
@@ -15554,6 +15569,17 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       expect(reboundRoot.rows[0]).toMatchObject({ status: "running", attemptCount: 1,
         leaseOwner: `p3-process-restart-discovery-worker-${workerThree.pid}`, interruptRequestedAt: null,
         leaseExpiresAt: expect.any(Date), leaseValid: true })
+      const beforeModelStart = await pool!.query<{ status: string; modelStarted: number }>(
+        `SELECT step."status", (SELECT COUNT(*)::int FROM "agent_events" AS event
+            WHERE event."sessionId"=step."sessionId" AND event."turnId"=step."turnId"
+              AND event."taskId"=step."taskId" AND event."type"='model.started' AND event."correlationId"=step."id")
+            AS "modelStarted"
+         FROM "agent_steps" AS step WHERE step."id"=$1 AND step."sessionId"=$2 AND step."turnId"=$3 AND step."taskId"=$4`,
+        [heldStep.id, value.sessionId, value.turnId, rootTaskId],
+      )
+      expect(beforeModelStart.rows).toEqual([{ status: "streaming", modelStarted: 0 }])
+      workerThree.stdin?.write("continue-before-model-start\n")
+      await waitForProcessLine(workerThree, "P3_OBJECTIVE_ROOT_MODEL_STREAM ", 90_000)
       try {
         await waitForTurnStatus(pool!, value.turnId, "completed", 90_000, DISCOVERY_RESTART_WAIT_CALL_ID, [
           DISCOVERY_RESTART_ANALYST_PLAN_CALL_ID, DISCOVERY_RESTART_ANALYST_WAIT_CALL_ID,
@@ -15665,7 +15691,14 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     } finally {
       if (workerOne && !processFixtureExited(workerOne)) await killProcessFixture(workerOne)
       if (workerTwo && !processFixtureExited(workerTwo)) await killProcessFixture(workerTwo)
-      if (workerThree && !processFixtureExited(workerThree)) await killProcessFixture(workerThree)
+      if (workerThree && !processFixtureExited(workerThree)) {
+        for (const event of processDiscoveryTurnWorkerDiagnostics(undefined, workerThree)) {
+          if (event.event === "active" && typeof event.generation === "number") {
+            noteFixtureSigkillTurnJob(workerThree, TURN_QUEUE_NAME, turnDispatch.turnJobId(value.turnId, event.generation))
+          }
+        }
+        await killProcessFixture(workerThree)
+      }
     }
   }, 240_000)
 
