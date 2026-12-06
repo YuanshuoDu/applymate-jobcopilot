@@ -16622,14 +16622,15 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
           ownerLabels.set(workerOwnerId(workerThree.pid), "worker3")
           ownerLabels.set(resolverOwnerId(workerThree.pid), "worker3_wait_resolver")
         }
-        const agendaProof = await interactiveDiscoveryAgendaProofDiagnostics({
+        const workerThreeHandoffLineage: RecordValue = { available: false }
+        const agendaProof = rootTaskId ? await interactiveDiscoveryAgendaProofDiagnostics({
           pool: pool!, userId: value.userId, sessionId: value.sessionId, turnId: value.turnId, rootTaskId,
           scoutTaskIds: tasks.rows.filter(task => task.role === "scout").map(task => task.id).slice(0, 8),
           waitCallId: DISCOVERY_RESTART_WAIT_CALL_ID,
           waitIdempotencyKey: `p3-process-restart-discovery-wait:${value.turnId}`,
           ownerLabels, objectiveStartFixtureMode: true, workerThreeHandoffLineage,
           waitOutcomeCheckpointObserved: workerTwo?.output.some(line => line.startsWith("P3_DISCOVERY_WAIT_OUTCOME_COMMITTED")) === true,
-        })
+        }) : { available: false }
         const [runtimeState, analystPlan] = await Promise.all([
           restartRuntimeStateDiagnostics(pool!, value.turnId),
           agentPlanLifecycleDiagnostics(pool!, value.turnId, PROCESS_FIXTURE_DISCOVERY_ANALYST_PLAN_CALL_ID),
