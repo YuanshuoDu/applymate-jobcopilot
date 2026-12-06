@@ -6583,6 +6583,11 @@ async function objectivePreModelRestartFailureDiagnostic(pool: Pool, child: Proc
   const turn = turnResult.rows.length === 1 ? turnResult.rows[0] : null
   const wait = waitResult.rows.length === 1 ? waitResult.rows[0] : null
   const count = (value: unknown) => diagnosticBoundedCount(value) ?? 0
+  let progress: RecordValue = { available: false }
+  try {
+    progress = record(JSON.parse(compactObjectiveRestartProgress(await turnProgressDiagnostics(pool, scope.turnId)) as unknown))
+      ?? { available: false }
+  } catch { progress = { available: false } }
   return {
     process: {
       running: child.exitCode === null && child.signalCode === null,
@@ -6610,6 +6615,9 @@ async function objectivePreModelRestartFailureDiagnostic(pool: Pool, child: Proc
       stepStarted: count(turn.stepStarted), agenda: count(turn.agenda), modelStarted: count(turn.modelStarted),
       modelCompleted: count(turn.modelCompleted), modelUsage: count(turn.modelUsage), modelFailed: count(turn.modelFailed),
     } : { rowAvailable: false },
+    objectiveFailure: objectiveRestartFailureProjection(child),
+    workerEvents: processDiscoveryTurnWorkerDiagnostics(null, child),
+    progress,
     wait: {
       rowCount: count(waitResult.rows.length),
       status: wait ? diagnosticEnum(wait.status, WAIT_DIAGNOSTIC_STATUSES) ?? "other" : "none",
