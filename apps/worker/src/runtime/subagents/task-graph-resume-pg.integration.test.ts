@@ -6162,7 +6162,8 @@ function scoutHistoryRecoveryTraceDiagnostic(worker: ProcessFixtureChild): Recor
   try {
     const source = record(JSON.parse(line.slice(prefix.length)) as unknown)
     const dispatch = record(source?.dispatch)
-    const expectedKeys = ["scanCount", "candidateNotSeenScanCount", "candidateSeenScanCount", "targetSeen",
+    const expectedKeys = ["scanCount", "candidateNotSeenScanCount", "candidateSeenScanCount",
+      "maxRecoveryPageCount", "maxFirstPageCandidateCount", "singleFullPageScanCount", "pagesTruncatedScanCount", "targetSeen",
       "firstTargetSeenRejectionStage", "waitProjectionDisposition", "waitProjectionStage", "childWaitResumable",
       "waitRegistrationFound", "waitRegistrationRejected", "blockingExternalCall", "dispatch", "malformedTrace"]
     const exact = !!source && Object.keys(source).length === expectedKeys.length
@@ -6180,6 +6181,10 @@ function scoutHistoryRecoveryTraceDiagnostic(worker: ProcessFixtureChild): Recor
       scanCount: diagnosticBoundedCount(source!.scanCount),
       candidateNotSeenScanCount: diagnosticBoundedCount(source!.candidateNotSeenScanCount),
       candidateSeenScanCount: diagnosticBoundedCount(source!.candidateSeenScanCount),
+      maxRecoveryPageCount: diagnosticBoundedCount(source!.maxRecoveryPageCount),
+      maxFirstPageCandidateCount: diagnosticBoundedCount(source!.maxFirstPageCandidateCount),
+      singleFullPageScanCount: diagnosticBoundedCount(source!.singleFullPageScanCount),
+      pagesTruncatedScanCount: diagnosticBoundedCount(source!.pagesTruncatedScanCount),
       targetSeen: nullableBoolean(source!.targetSeen),
       firstTargetSeenRejectionStage: nullableEnum(source!.firstTargetSeenRejectionStage, SUCCESSIVE_RECOVERY_STAGES),
       waitProjectionDisposition: nullableEnum(source!.waitProjectionDisposition, SUCCESSIVE_WAIT_PROJECTION_DISPOSITIONS),
@@ -8941,6 +8946,26 @@ describe("persisted TaskGraph wait scope", () => {
 })
 
 describe("compact TaskGraph wait failure diagnostics", () => {
+  it("projects bounded recovery scan page counts without task identities", () => {
+    const worker = { output: [`P3_DISCOVERY_SCOUT_RECOVERY_TRACE ${JSON.stringify({
+      scanCount: 310, candidateNotSeenScanCount: 310, candidateSeenScanCount: 0,
+      maxRecoveryPageCount: 1, maxFirstPageCandidateCount: 50, singleFullPageScanCount: 310,
+      pagesTruncatedScanCount: 0, targetSeen: false, firstTargetSeenRejectionStage: null,
+      waitProjectionDisposition: "skipped", waitProjectionStage: null, childWaitResumable: null,
+      waitRegistrationFound: null, waitRegistrationRejected: null, blockingExternalCall: null,
+      dispatch: null, malformedTrace: false,
+    })}`] } as ProcessFixtureChild
+
+    const projected = scoutHistoryRecoveryTraceDiagnostic(worker)
+    expect(projected).toMatchObject({
+      available: true, scanCount: 310, candidateNotSeenScanCount: 310, candidateSeenScanCount: 0,
+      maxRecoveryPageCount: 1, maxFirstPageCandidateCount: 50, singleFullPageScanCount: 310,
+      pagesTruncatedScanCount: 0, targetSeen: false,
+    })
+    expect(JSON.stringify(projected)).not.toContain("taskId")
+    expect(JSON.stringify(projected)).not.toContain("sessionId")
+  })
+
   it("projects Scout resume failures through a closed stage and category allowlist", () => {
     const projected = scoutHistoryResumeFailureDiagnostics([
       `${SCOUT_HISTORY_RESUME_FAILURE_PREFIX}${JSON.stringify({

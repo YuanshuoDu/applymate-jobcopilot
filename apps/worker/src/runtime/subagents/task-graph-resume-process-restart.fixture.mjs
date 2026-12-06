@@ -130,6 +130,7 @@ function armSubagentRecoveryTrace() {
   if (!supportedMode || process.env.NODE_ENV !== "test"
     || typeof target !== "string" || !target || target.length > 256) return
   subagentRecoveryTrace = { scanCount: 0, candidateNotSeenScanCount: 0, candidateSeenScanCount: 0,
+    maxRecoveryPageCount: 0, maxFirstPageCandidateCount: 0, singleFullPageScanCount: 0, pagesTruncatedScanCount: 0,
     targetSeen: false, firstTargetSeenRejectionStage: null, waitProjectionDisposition: null,
     waitProjectionStage: null, childWaitResumable: null, waitRegistrationFound: null,
     waitRegistrationRejected: null, blockingExternalCall: null, dispatch: null, malformedTrace: false }
@@ -141,9 +142,32 @@ function armSubagentRecoveryTrace() {
       const source = record(JSON.parse(line.slice(SUCCESSIVE_RECOVERY_TRACE_PREFIX.length)))
       const stage = source && SUCCESSIVE_RECOVERY_STAGES.has(source.rejectionStage) ? source.rejectionStage : null
       const pages = source && Array.isArray(source.pages) ? source.pages : null
-      if (!source || !stage || !pages || pages.length > 16) { subagentRecoveryTrace.malformedTrace = true; return }
+      const pageCount = source && Number.isSafeInteger(source.pageCount) && source.pageCount >= 0
+        && source.pageCount <= 10_000 ? source.pageCount : null
+      const pageSummaries = pages?.map(record)
+      const malformedPage = pageSummaries?.some(page => {
+        if (!page || Object.keys(page).sort().join(",") !== "candidates,cursorUsed,page,targetSeen") return true
+        return !Number.isSafeInteger(page.page) || page.page < 1 || page.page > pageCount
+          || !Number.isSafeInteger(page.candidates) || page.candidates < 0 || page.candidates > 50
+          || typeof page.targetSeen !== "boolean" || typeof page.cursorUsed !== "boolean"
+      }) ?? true
+      if (!source || !stage || !pages || pages.length > 16 || pageCount === null
+        || typeof source.pagesTruncated !== "boolean"
+        || !pageSummaries || malformedPage) {
+        subagentRecoveryTrace.malformedTrace = true
+        return
+      }
       const targetSeen = pages.some(page => record(page)?.targetSeen === true)
       subagentRecoveryTrace.scanCount = boundedRecoveryCount(subagentRecoveryTrace.scanCount + 1)
+      subagentRecoveryTrace.maxRecoveryPageCount = Math.max(subagentRecoveryTrace.maxRecoveryPageCount, pageCount)
+      const firstPageCandidateCount = pageSummaries[0]?.candidates ?? 0
+      subagentRecoveryTrace.maxFirstPageCandidateCount = Math.max(subagentRecoveryTrace.maxFirstPageCandidateCount, firstPageCandidateCount)
+      if (pageCount === 1 && firstPageCandidateCount === 50) {
+        subagentRecoveryTrace.singleFullPageScanCount = boundedRecoveryCount(subagentRecoveryTrace.singleFullPageScanCount + 1)
+      }
+      if (source.pagesTruncated) {
+        subagentRecoveryTrace.pagesTruncatedScanCount = boundedRecoveryCount(subagentRecoveryTrace.pagesTruncatedScanCount + 1)
+      }
       if (targetSeen) {
         subagentRecoveryTrace.targetSeen = true
         subagentRecoveryTrace.candidateSeenScanCount = boundedRecoveryCount(subagentRecoveryTrace.candidateSeenScanCount + 1)
