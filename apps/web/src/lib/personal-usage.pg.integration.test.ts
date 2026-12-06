@@ -28,6 +28,27 @@ const role = 'usage_reader_' + randomUUID().replaceAll('-', '')
 let db: PrismaClient
 let candidateCreated = false
 
+function sqlStatements(sql: string): string[] {
+  const withoutLineComments = sql.replace(/--[^\r\n]*/g, "")
+  return withoutLineComments.match(/\s*DO\s+\$\$[\s\S]*?\$\$;|\s*[^;]+;/g)?.map(statement => statement.trim()).filter(Boolean) ?? []
+}
+
+describe('migration fixture SQL statements', () => {
+  it('ignores semicolons inside line comments', () => {
+    expect(sqlStatements('-- migration comment; still a comment\nALTER TABLE example ADD COLUMN value text;'))
+      .toEqual(['ALTER TABLE example ADD COLUMN value text;'])
+  })
+
+  it('keeps the observation migration DDL intact after stripping comments', () => {
+    const sql = readFileSync(join(process.cwd(), 'prisma/migrations/20261205183000_agent_model_usage_observation/migration.sql'), 'utf8')
+    const statements = sqlStatements(sql)
+    expect(statements).toHaveLength(2)
+    expect(statements[0]).toMatch(/^ALTER TABLE "ai_usage_events"/)
+    expect(statements[1]).toMatch(/^DO \$\$/)
+    expect(statements.join('\n')).not.toContain('legacy aggregates treat numeric zero as known')
+  })
+})
+
 describePg('personal usage with disposable PostgreSQL', () => {
   beforeAll(async () => {
     db = new PrismaClient({ datasources: { db: { url: databaseUrl! } } })
@@ -118,19 +139,112 @@ describePg('personal usage with disposable PostgreSQL', () => {
     }, { timeout: 30_000 })
   }, 40_000)
 
+  it('adds nullable observations while keeping legacy numeric columns required and distinct from JSON null', async () => {
+    const usageMigration = readFileSync(join(process.cwd(), 'prisma/migrations/20261205183000_agent_model_usage_observation/migration.sql'), 'utf8')
+    const stepMigration = readFileSync(join(process.cwd(), 'prisma/migrations/20261206001000_agent_step_usage_observation/migration.sql'), 'utf8')
+    await db.$transaction(async tx => {
+      await tx.$executeRawUnsafe(`CREATE TEMP TABLE ai_usage_events (
+        id text primary key, input_tokens integer NOT NULL DEFAULT 0,
+        output_tokens integer NOT NULL DEFAULT 0, estimated_cost_usd double precision NOT NULL DEFAULT 0
+      ) ON COMMIT DROP`)
+      await tx.$executeRawUnsafe(`CREATE TEMP TABLE agent_steps (
+        id text primary key, "inputTokens" integer NOT NULL DEFAULT 0,
+        "outputTokens" integer NOT NULL DEFAULT 0, "estimatedCostUsd" numeric NOT NULL DEFAULT 0
+      ) ON COMMIT DROP`)
+      await tx.$executeRawUnsafe("INSERT INTO ai_usage_events (id) VALUES ('legacy-default')")
+      await tx.$executeRawUnsafe("INSERT INTO ai_usage_events VALUES ('legacy-known',11,4,0)")
+      await tx.$executeRawUnsafe("INSERT INTO agent_steps (id) VALUES ('legacy-step')")
+      for (const statement of sqlStatements(usageMigration)) await tx.$executeRawUnsafe(statement)
+      for (const statement of sqlStatements(stepMigration)) await tx.$executeRawUnsafe(statement)
+
+      const version = 'agent-harness.v2.model-usage-observation.v1'
+      const partialObservation = JSON.stringify({
+        schemaVersion: version,
+        inputTokens: { kind: 'known', value: 11 },
+        outputTokens: { kind: 'known', value: 4 },
+        cost: { kind: 'unknown', reason: 'provider_omitted' },
+      })
+      const knownZeroObservation = JSON.stringify({
+        schemaVersion: version,
+        inputTokens: { kind: 'known', value: 0 },
+        outputTokens: { kind: 'known', value: 0 },
+        cost: { kind: 'known', value: 0, source: 'adapter_estimate' },
+      })
+      // The numeric zero is a legacy compatibility value only. Readers that do not
+      // understand this observation would misreport the unknown cost as zero.
+      await tx.$executeRawUnsafe(`INSERT INTO ai_usage_events
+        (id,input_tokens,output_tokens,estimated_cost_usd,usage_observation_schema_version,usage_observation)
+        VALUES ('partial',11,4,0,$1,$2::jsonb)`, version, partialObservation)
+      await tx.$executeRawUnsafe(`INSERT INTO ai_usage_events
+        (id,input_tokens,output_tokens,estimated_cost_usd,usage_observation_schema_version,usage_observation)
+        VALUES ('known-zero',0,0,0,$1,$2::jsonb)`, version, knownZeroObservation)
+      await tx.$executeRawUnsafe("INSERT INTO ai_usage_events (id,usage_observation) VALUES ('json-null','null'::jsonb)")
+      await tx.$executeRawUnsafe("INSERT INTO ai_usage_events (id) VALUES ('legacy-after-migration')")
+      await tx.$executeRawUnsafe("INSERT INTO agent_steps (id) VALUES ('json-null-step')")
+      await tx.$executeRawUnsafe("UPDATE agent_steps SET \"usageObservation\"='null'::jsonb WHERE id='json-null-step'")
+      await tx.$executeRawUnsafe('SAVEPOINT before_nullable_numeric_probe')
+      await expect(tx.$executeRawUnsafe(`INSERT INTO ai_usage_events
+        (id,input_tokens,output_tokens,estimated_cost_usd) VALUES ('null-numeric',11,4,NULL)`)).rejects.toThrow()
+      await tx.$executeRawUnsafe('ROLLBACK TO SAVEPOINT before_nullable_numeric_probe')
+
+      const rows = await tx.$queryRawUnsafe<Array<{
+        id: string; input_tokens: number; output_tokens: number; estimated_cost_usd: number;
+        usage_observation_schema_version: string | null; observation_is_sql_null: boolean;
+        observation_json_type: string | null; cost_kind: string | null; cost_reason: string | null; cost_value: string | null;
+      }>>(`SELECT id,input_tokens,output_tokens,estimated_cost_usd,usage_observation_schema_version,
+        usage_observation IS NULL AS observation_is_sql_null,jsonb_typeof(usage_observation) AS observation_json_type,
+        usage_observation #>> '{cost,kind}' AS cost_kind,usage_observation #>> '{cost,reason}' AS cost_reason,
+        usage_observation #>> '{cost,value}' AS cost_value FROM ai_usage_events ORDER BY id`)
+      const byId = Object.fromEntries(rows.map(row => [row.id, row]))
+      expect(byId['legacy-default']).toMatchObject({ input_tokens: 0, output_tokens: 0, estimated_cost_usd: 0, usage_observation_schema_version: null, observation_is_sql_null: true })
+      expect(byId['legacy-known']).toMatchObject({ input_tokens: 11, output_tokens: 4, estimated_cost_usd: 0, usage_observation_schema_version: null, observation_is_sql_null: true })
+      expect(byId['legacy-after-migration']).toMatchObject({ input_tokens: 0, output_tokens: 0, estimated_cost_usd: 0, usage_observation_schema_version: null, observation_is_sql_null: true })
+      expect(byId.partial).toMatchObject({ input_tokens: 11, output_tokens: 4, estimated_cost_usd: 0, usage_observation_schema_version: version, observation_is_sql_null: false, observation_json_type: 'object', cost_kind: 'unknown', cost_reason: 'provider_omitted', cost_value: null })
+      expect(byId['known-zero']).toMatchObject({ input_tokens: 0, output_tokens: 0, estimated_cost_usd: 0, usage_observation_schema_version: version, observation_is_sql_null: false, observation_json_type: 'object', cost_kind: 'known', cost_value: '0' })
+      expect(byId['json-null']).toMatchObject({ usage_observation_schema_version: null, observation_is_sql_null: false, observation_json_type: 'null' })
+
+      const stepRows = await tx.$queryRawUnsafe<Array<{
+        id: string; inputTokens: number; outputTokens: number; estimatedCostUsd: number;
+        observation_is_sql_null: boolean; observation_json_type: string | null;
+      }>>(`SELECT id,"inputTokens","outputTokens","estimatedCostUsd"::float8 AS "estimatedCostUsd",
+        "usageObservation" IS NULL AS observation_is_sql_null,jsonb_typeof("usageObservation") AS observation_json_type
+        FROM agent_steps ORDER BY id`)
+      const stepById = Object.fromEntries(stepRows.map(row => [row.id, row]))
+      expect(stepById['legacy-step']).toMatchObject({ inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0, observation_is_sql_null: true, observation_json_type: null })
+      expect(stepById['json-null-step']).toMatchObject({ observation_is_sql_null: false, observation_json_type: 'null' })
+
+      const columnNullability = await tx.$queryRawUnsafe<Array<{ attname: string; attnotnull: boolean }>>(`
+        SELECT attname,attnotnull FROM pg_attribute
+        WHERE (attrelid='pg_temp.ai_usage_events'::regclass AND attname IN ('input_tokens','output_tokens','estimated_cost_usd','usage_observation_schema_version','usage_observation'))
+          OR (attrelid='pg_temp.agent_steps'::regclass AND attname='usageObservation')`)
+      expect(columnNullability).toHaveLength(6)
+      const byColumn = Object.fromEntries(columnNullability.map(column => [column.attname, column.attnotnull]))
+      expect(byColumn).toMatchObject({
+        input_tokens: true, output_tokens: true, estimated_cost_usd: true,
+        usage_observation_schema_version: false, usage_observation: false, usageObservation: false,
+      })
+    }, { timeout: 30_000 })
+  }, 40_000)
+
   it.each(['role-first', 'migration-first'] as const)('preserves direct candidate grants in %s rollout order', async order => {
     const roleName = 'usage_order_' + randomUUID().replaceAll('-', '')
     const schemaName = 'usage_fn_' + randomUUID().replaceAll('-', '')
     const readSql = (file: string) => readFileSync(join(process.cwd(), file), 'utf8').replace(/--[^\r\n]*/g, '').replaceAll('applymate_candidate', roleName)
     const grants = readSql('prisma/rls/role-grants.sql')
     const migration = readSql('prisma/migrations/20261028220000_secure_personal_ai_usage/migration.sql')
+    const observationMigration = readSql('prisma/migrations/20261205183000_agent_model_usage_observation/migration.sql')
+    const stepMigration = readSql('prisma/migrations/20261206001000_agent_step_usage_observation/migration.sql')
     const statements = (sql: string) => sql.match(/\s*DO\s+\$\$[\s\S]*?\$\$;|\s*[^;]+;/g) ?? []
     const names = [...new Set([...grants.matchAll(/"([A-Za-z_][A-Za-z0-9_]*)"/g)].map(match => match[1]))]
     await db.$transaction(async tx => {
       await tx.$executeRawUnsafe(`CREATE SCHEMA "${schemaName}"`)
       await tx.$executeRawUnsafe(`CREATE FUNCTION "${schemaName}".app_current_user_id() RETURNS text LANGUAGE sql STABLE AS $$ SELECT NULLIF(current_setting('app.user_id', true), '') $$`)
       await tx.$executeRawUnsafe(`SET LOCAL search_path TO pg_temp, "${schemaName}", public`)
-      await tx.$executeRawUnsafe('CREATE TEMP TABLE ai_usage_events (user_id text, status text, input_tokens integer, output_tokens integer, estimated_cost_usd double precision, error_code text) ON COMMIT DROP')
+      await tx.$executeRawUnsafe(`CREATE TEMP TABLE ai_usage_events (
+        id text, user_id text, status text, input_tokens integer, output_tokens integer,
+        estimated_cost_usd double precision, error_code text, provider text, model text, runtime text,
+        credential_source text, latency_ms integer, created_at timestamp(3)
+      ) ON COMMIT DROP`)
       for (const name of names.filter(name => name !== 'ai_usage_events')) await tx.$executeRawUnsafe(`CREATE TEMP TABLE "${name}" (id integer) ON COMMIT DROP`)
       const execute = async (sql: string) => { for (const statement of statements(sql)) await tx.$executeRawUnsafe(statement) }
       if (order === 'role-first') {
@@ -138,12 +252,19 @@ describePg('personal usage with disposable PostgreSQL', () => {
         // Simulate a previously applied broad table grant.
         await tx.$executeRawUnsafe(`GRANT UPDATE, DELETE ON ai_usage_events TO "${roleName}"`)
         await execute(migration)
+        await execute(observationMigration)
+        await execute(stepMigration)
       } else {
         await execute(migration)
+        await execute(observationMigration)
+        await execute(stepMigration)
         await execute(grants)
       }
       const check = async () => {
-        const rows = await tx.$queryRawUnsafe<Array<{readable: boolean; insertable: boolean; all_update: boolean; deletable: boolean; owner_update: boolean; columns_ok: boolean}>>(`
+        const rows = await tx.$queryRawUnsafe<Array<{
+          readable: boolean; insertable: boolean; all_update: boolean; deletable: boolean; owner_update: boolean;
+          columns_ok: boolean; unrelated_update: boolean;
+        }>>(`
           SELECT has_table_privilege($1, 'pg_temp.ai_usage_events', 'SELECT') AS readable,
             has_table_privilege($1, 'pg_temp.ai_usage_events', 'INSERT') AS insertable,
             has_table_privilege($1, 'pg_temp.ai_usage_events', 'UPDATE') AS all_update,
@@ -153,8 +274,20 @@ describePg('personal usage with disposable PostgreSQL', () => {
             has_column_privilege($1, 'pg_temp.ai_usage_events', 'input_tokens', 'UPDATE') AND
             has_column_privilege($1, 'pg_temp.ai_usage_events', 'output_tokens', 'UPDATE') AND
             has_column_privilege($1, 'pg_temp.ai_usage_events', 'estimated_cost_usd', 'UPDATE') AND
-            has_column_privilege($1, 'pg_temp.ai_usage_events', 'error_code', 'UPDATE') AS columns_ok`, roleName)
-        expect(rows[0]).toEqual({ readable: true, insertable: true, all_update: false, deletable: false, owner_update: false, columns_ok: true })
+            has_column_privilege($1, 'pg_temp.ai_usage_events', 'error_code', 'UPDATE') AND
+            has_column_privilege($1, 'pg_temp.ai_usage_events', 'usage_observation_schema_version', 'UPDATE') AND
+            has_column_privilege($1, 'pg_temp.ai_usage_events', 'usage_observation', 'UPDATE') AS columns_ok,
+            has_column_privilege($1, 'pg_temp.ai_usage_events', 'provider', 'UPDATE') OR
+            has_column_privilege($1, 'pg_temp.ai_usage_events', 'model', 'UPDATE') OR
+            has_column_privilege($1, 'pg_temp.ai_usage_events', 'runtime', 'UPDATE') OR
+            has_column_privilege($1, 'pg_temp.ai_usage_events', 'credential_source', 'UPDATE') OR
+            has_column_privilege($1, 'pg_temp.ai_usage_events', 'latency_ms', 'UPDATE') OR
+            has_column_privilege($1, 'pg_temp.ai_usage_events', 'created_at', 'UPDATE') OR
+            has_column_privilege($1, 'pg_temp.ai_usage_events', 'id', 'UPDATE') AS unrelated_update`, roleName)
+        expect(rows[0]).toEqual({
+          readable: true, insertable: true, all_update: false, deletable: false,
+          owner_update: false, columns_ok: true, unrelated_update: false,
+        })
       }
       await check()
       // Reapplying the role script must not restore table-wide writes.

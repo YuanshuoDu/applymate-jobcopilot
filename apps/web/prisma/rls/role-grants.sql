@@ -31,6 +31,23 @@ GRANT SELECT, INSERT ON TABLE "ai_usage_events" TO applymate_candidate;
 GRANT UPDATE (status, input_tokens, output_tokens, estimated_cost_usd, error_code)
   ON TABLE "ai_usage_events" TO applymate_candidate;
 
+-- The versioned usage observation is updated only by the broker settlement path.
+-- Keep this column grant safe when the script runs before its additive migration.
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'applymate_candidate')
+    AND (
+      SELECT COUNT(*) = 2
+      FROM pg_attribute
+      WHERE attrelid = to_regclass('ai_usage_events')
+        AND attnum > 0
+        AND NOT attisdropped
+        AND attname IN ('usage_observation_schema_version', 'usage_observation')
+    ) THEN
+    EXECUTE 'GRANT UPDATE (usage_observation_schema_version, usage_observation) ON TABLE "ai_usage_events" TO applymate_candidate';
+  END IF;
+END $$;
+
 -- Agent wait details are observational; candidate requests may read waits but never mutate them.
 GRANT SELECT ON TABLE "agent_wait_conditions" TO applymate_candidate;
 

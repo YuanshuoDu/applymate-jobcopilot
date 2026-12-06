@@ -608,6 +608,34 @@ jobs:
         env:
           DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
         run: pnpm --filter @jobcopilot/web exec prisma generate --schema prisma/schema.prisma
+      - name: Verify partial usage storage and candidate ACL on disposable PostgreSQL
+        env:
+          CI: "true"
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/personal_usage_disposable
+          PERSONAL_USAGE_PG_TEST_URL: postgresql://postgres:postgres@127.0.0.1:5432/personal_usage_disposable
+          PERSONAL_USAGE_PG_TEST_DISPOSABLE: "true"
+          PERSONAL_USAGE_PG_TEST_REQUIRED: "true"
+        run: |
+          set -euo pipefail
+          readonly EXPECTED_USAGE_URL=postgresql://postgres:postgres@127.0.0.1:5432/personal_usage_disposable
+          if [[ "$CI" != true || "$DATABASE_URL" != "$EXPECTED_USAGE_URL" || "$PERSONAL_USAGE_PG_TEST_URL" != "$EXPECTED_USAGE_URL" || "$PERSONAL_USAGE_PG_TEST_DISPOSABLE" != true || "$PERSONAL_USAGE_PG_TEST_REQUIRED" != true ]]; then
+            echo 'personal_usage_storage_guard_failed' >&2
+            exit 1
+          fi
+          pnpm --filter @jobcopilot/worker exec node - <<'NODE'
+          const { Client } = require("pg")
+          async function main() {
+            const client = new Client({ connectionString: "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci" })
+            await client.connect()
+            try {
+              await client.query("CREATE DATABASE personal_usage_disposable")
+            } finally {
+              await client.end()
+            }
+          }
+          main().catch(error => { console.error(error); process.exitCode = 1 })
+          NODE
+          pnpm --filter @jobcopilot/web exec vitest run --no-file-parallelism src/lib/personal-usage.pg.integration.test.ts
       - name: Verify root usage migration grants and tenant RLS on disposable PostgreSQL
         env:
           CI: "true"
@@ -1517,6 +1545,11 @@ jobs:
           test "$AGENT_TURN_REDIS_TEST_DISPOSABLE" = "true"
           test "$REDIS_URL" = "$AGENT_TURN_REDIS_TEST_URL"
           pnpm --filter @jobcopilot/worker exec vitest run --no-file-parallelism src/runtime/subagents/durable-child-wait-pg.integration.test.ts
+      - name: Build Web workspace dependencies before SSE replay test
+        if: ${{ !cancelled() }}
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
+        run: pnpm turbo build --filter=@jobcopilot/web^...
       - name: Verify disconnected Worker event replay through the authenticated SSE route
         if: ${{ !cancelled() }}
         env:
