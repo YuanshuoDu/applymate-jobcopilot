@@ -4004,6 +4004,9 @@ function projectActiveRecoveryTimeout(input: {
       error: activeRecoveryMarkerCount(input.recoveryWorkerLines, "REVIEWED_ACTIVE_RECOVERY_WORKER_ERROR"),
       scannerErrors: activeRecoveryScanErrors(input.recoveryWorkerErrors),
       modelCalled: activeRecoveryMarkerCount(input.recoveryWorkerLines, "ACTIVE_REVIEWED_FILL_RECOVERY_MODEL_CALLED") },
+    session: { state: activeRecoveryRowsState(input.sessionRows, Boolean(exactSession)),
+      status: exactSession ? multipartDiagnosticState(session?.status,
+        ["running", "waiting_for_user", "paused", "completed", "failed", "aborted", "archived"]) : "missing" },
   }
 }
 
@@ -4064,6 +4067,7 @@ describe("active reviewed Fill recovery timeout diagnostic", () => {
       terminal: { originalStep: "exact", stepStatus: "streaming", interrupted: "zero", failed: "zero", completed: "zero" },
       worker: { exited: false, ready: "one", error: "one", scannerErrors: { reclaimScan: "zero", activeStage: "zero", activeRedrive: "zero" }, modelCalled: "zero" },
       staleScan: { gate: "eligible", rootBinding: "exact", sourceMode: "user", generationCandidate: "one", terminalOnlyReceipt: "missing" },
+      session: { state: "exact", status: "running" },
     })
     const serialized = JSON.stringify(projection)
     for (const privateValue of ["private-user", "private-session", "private-turn", "private-root", "private-step",
@@ -4097,6 +4101,29 @@ describe("active reviewed Fill recovery timeout diagnostic", () => {
     const projection = projectActiveRecoveryTimeout({ ...base, linkRows: [foreignLink], queueJob: undefined, queueJobState: "not_linked" })
     expect(projection).toMatchObject({ receipts: { link: "invalid", dispatch: "invalid" }, queue: { state: "not_linked" } })
     expect(JSON.stringify(projection)).not.toContain("private-foreign-owner")
+  })
+
+  it.each([["running", "running"], ["waiting_for_user", "waiting_for_user"], ["paused", "paused"],
+    ["unlisted-private-status", "other"]] as const)(
+    "projects only the exact Session status enum (%s)", (status, expected) => {
+      const projection = projectActiveRecoveryTimeout({ ...base,
+        sessionRows: [{ ...base.sessionRows[0]!, status }] })
+      expect(projection.session).toEqual({ state: "exact", status: expected })
+      expect(JSON.stringify(projection)).not.toContain("private-session")
+      expect(JSON.stringify(projection)).not.toContain("unlisted-private-status")
+    })
+
+  it("does not project Session state when its owner binding is foreign", () => {
+    const projection = projectActiveRecoveryTimeout({ ...base,
+      sessionRows: [{ ...base.sessionRows[0]!, userId: "private-foreign-owner" }] })
+    expect(projection.session).toEqual({ state: "invalid", status: "missing" })
+    expect(JSON.stringify(projection)).not.toContain("private-foreign-owner")
+  })
+
+  it("does not project Session state when the scoped read is ambiguous", () => {
+    const projection = projectActiveRecoveryTimeout({ ...base,
+      sessionRows: [base.sessionRows[0]!, base.sessionRows[0]!] })
+    expect(projection.session).toEqual({ state: "ambiguous", status: "missing" })
   })
 
   it.each(["turn_fence", "turn_fence_scope", "turn_fence_session_status", "turn_fence_turn_state",
