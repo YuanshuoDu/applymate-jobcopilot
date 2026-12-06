@@ -16,6 +16,7 @@ const mocks = vi.hoisted(() => {
   }
   return {
     requireAuth: vi.fn(), message: vi.fn(), resumeFindMany: vi.fn(), sessionFindFirst: vi.fn(), jobFindFirst: vi.fn(),
+    err: vi.fn(),
     runWithTenantContext: vi.fn(async (_userId: string, callback: () => unknown) => {
       tenantContextActive = true
       try { return await callback() } finally { tenantContextActive = false }

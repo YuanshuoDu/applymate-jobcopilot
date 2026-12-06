@@ -2635,7 +2635,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     expect(gateResult).toBeTruthy()
     const gateTask = await testDb.applicationTask.findUnique({ where: { userId_jobId: { userId: ids.user, jobId: ids.job } } })
     expect(gateTask).toMatchObject({ userId: ids.user, jobId: ids.job, sessionId: ids.session, status: "waiting_for_user", checkpoint: "materials_ready" })
-    gateTaskId = gateTask!.id
+    const exactGateTaskId = gateTask!.id
+    gateTaskId = exactGateTaskId
     expect(await testDb.applicationTaskEvent.count({ where: { taskId: gateTaskId, type: "materials_ready" } })).toBe(1)
     expect(await testDb.agentApproval.count({ where: { userId: ids.user, sessionId: ids.session, type: "review_application", status: "pending" } })).toBe(1)
 
@@ -2644,7 +2645,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     await testDb.agentTurn.update({ where: { id: ids.gateTurn }, data: { status: "completed", completedAt: new Date() } })
     await testDb.agentExecution.update({ where: { id: ids.execution }, data: { status: "completed", completedAt: new Date() } })
     const fillCommand = await runWithTenantContext(ids.user, () => new AgentCommandService(db).startApplicationFillForReview({
-      sessionId: ids.session, userId: ids.user, applicationTaskId: gateTaskId,
+      sessionId: ids.session, userId: ids.user, applicationTaskId: exactGateTaskId,
       clientMessageId: `full-loop-fill-${runId}`,
     }))
     expect(fillCommand.disposition).toBe("started")
