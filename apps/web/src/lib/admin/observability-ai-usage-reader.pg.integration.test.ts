@@ -29,8 +29,9 @@ function disposableDatabaseUrl(): string | null {
 
 const databaseUrl = disposableDatabaseUrl()
 const describeWithPostgres = databaseUrl ? describe : describe.skip
+const describeMode = databaseUrl ? 'active' : 'skip'
 const collectionGuardSuffix = collectionGuard.ci && collectionGuard.required
-  ? ` [admin-observability-collection-guard:ci=${collectionGuard.ci},databaseUrlExact=${collectionGuard.databaseUrlExact},pgTestUrlExact=${collectionGuard.pgTestUrlExact},disposable=${collectionGuard.disposable},required=${collectionGuard.required}]`
+  ? ` [admin-observability-collection-guard:ci=${collectionGuard.ci},databaseUrlExact=${collectionGuard.databaseUrlExact},pgTestUrlExact=${collectionGuard.pgTestUrlExact},disposable=${collectionGuard.disposable},required=${collectionGuard.required},databaseUrlPresent=${Boolean(databaseUrl)},describeMode=${describeMode}]`
   : ''
 const suffix = randomUUID().replaceAll('-', '')
 const idPrefix = `observability-cost-${suffix}-`

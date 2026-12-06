@@ -680,7 +680,7 @@ jobs:
               ? cases[0].ancestorTitles[0]
               : null
             const collectionGuardMatch = typeof suiteTitle === "string"
-              ? suiteTitle.match(/\[admin-observability-collection-guard:ci=(true|false),databaseUrlExact=(true|false),pgTestUrlExact=(true|false),disposable=(true|false),required=(true|false)\]$/)
+              ? suiteTitle.match(/\[admin-observability-collection-guard:ci=(true|false),databaseUrlExact=(true|false),pgTestUrlExact=(true|false),disposable=(true|false),required=(true|false),databaseUrlPresent=(true|false),describeMode=(active|skip)\]$/)
               : null
             const collectionGuard = collectionGuardMatch ? {
               ci: collectionGuardMatch[1] === "true",
@@ -688,6 +688,8 @@ jobs:
               pgTestUrlExact: collectionGuardMatch[3] === "true",
               disposable: collectionGuardMatch[4] === "true",
               required: collectionGuardMatch[5] === "true",
+              databaseUrlPresent: collectionGuardMatch[6] === "true",
+              describeMode: collectionGuardMatch[7],
             } : null
             const testStatuses = new Map((Array.isArray(cases) ? cases : []).map(test => [test.title, test.status]))
             const caseStatusAllowlist = new Set(["passed", "failed", "pending", "skipped", "todo"])
@@ -711,6 +713,35 @@ jobs:
               }
             }
             findFixtureDiagnostics(report)
+            const suiteMessage = typeof suite?.message === "string" ? suite.message : ""
+            const suiteMessageFixture = suiteMessage.match(/ADMIN_OBSERVABILITY_PG_FIXTURE:([a-z_]+):([a-z_]+)/)
+            const databaseErrorCategories = new Map([
+              ["22003", "numeric_out_of_range"], ["22P02", "invalid_text_representation"],
+              ["23502", "not_null_violation"], ["23503", "foreign_key_violation"],
+              ["23505", "unique_violation"], ["25006", "read_only_violation"],
+              ["40001", "serialization_failure"], ["42501", "insufficient_privilege"],
+              ["42P01", "undefined_table"], ["42703", "undefined_column"],
+              ["42883", "undefined_function"], ["53300", "too_many_connections"],
+              ["57014", "query_cancelled"], ["P1001", "connection_unreachable"],
+              ["P1002", "connection_timeout"], ["P1017", "connection_closed"],
+              ["P2010", "raw_query_failed"], ["P2021", "missing_table"],
+              ["P2022", "missing_column"], ["P2023", "data_conversion"],
+            ])
+            let suiteMessageDiagnostic = { stage: "none", category: "none" }
+            if (suiteMessage) {
+              const lifecycleStage = /beforeAll/i.test(suiteMessage) ? "before_all" : /afterAll/i.test(suiteMessage) ? "after_all" : null
+              if (suiteMessageFixture && fixtureStages.has(suiteMessageFixture[1]) && errorCategories.has(suiteMessageFixture[2])) {
+                suiteMessageDiagnostic = { stage: suiteMessageFixture[1], category: suiteMessageFixture[2] }
+              } else {
+                const errorCode = suiteMessage.match(/\b(22003|22P02|23502|23503|23505|25006|40001|42501|42P01|42703|42883|53300|57014|P1001|P1002|P1017|P2010|P2021|P2022|P2023)\b/)?.[1]
+                if (errorCode && databaseErrorCategories.has(errorCode)) suiteMessageDiagnostic = { stage: lifecycleStage ?? "suite", category: databaseErrorCategories.get(errorCode) }
+                else if (/timed?\s*out|timeout/i.test(suiteMessage)) suiteMessageDiagnostic = { stage: lifecycleStage ?? "suite", category: "hook_timeout" }
+                else if (/SyntaxError|ERR_MODULE_NOT_FOUND|Cannot find module/i.test(suiteMessage)) suiteMessageDiagnostic = { stage: "suite", category: "module_load_failure" }
+                else if (lifecycleStage) suiteMessageDiagnostic = { stage: lifecycleStage, category: "hook_failure" }
+                else suiteMessageDiagnostic = { stage: "suite", category: "other" }
+              }
+            }
+            const suiteStatus = ["passed", "failed", "pending", "skipped"].includes(suite?.status) ? suite.status : "missing"
             const pending = Number.isInteger(report.numPendingTests) ? report.numPendingTests : null
             const todo = Number.isInteger(report.numTodoTests) ? report.numTodoTests : null
             const skipped = pending !== null && todo !== null && pending >= todo ? pending - todo : null
@@ -720,7 +751,10 @@ jobs:
               && skipped === 0 && runnerExit === 0 && suite?.name === expectedPath && suite.status === "passed"
               && Array.isArray(cases) && cases.length === expectedCases.length
               && safeCases.every(test => test.status === "passed")
-              && collectionGuard !== null && Object.values(collectionGuard).every(value => value === true)
+              && collectionGuard?.ci === true && collectionGuard.databaseUrlExact === true
+              && collectionGuard.pgTestUrlExact === true && collectionGuard.disposable === true
+              && collectionGuard.required === true && collectionGuard.databaseUrlPresent === true
+              && collectionGuard.describeMode === "active"
               && JSON.stringify(cases.map(test => test.title).sort()) === JSON.stringify(expectedCases.map(test => test.name).sort())
             if (!passed) {
               const safeStatus = value => ["passed", "failed", "pending", "skipped", "todo"].includes(value) ? value : "missing"
@@ -729,6 +763,10 @@ jobs:
                 total: Number.isInteger(report.numTotalTests) ? report.numTotalTests : null,
                 passed: Number.isInteger(report.numPassedTests) ? report.numPassedTests : null,
                 failed: Number.isInteger(report.numFailedTests) ? report.numFailedTests : null,
+                reportSuccess: report.success === true,
+                failedSuites: Number.isInteger(report.numFailedTestSuites) ? report.numFailedTestSuites : null,
+                suiteStatus,
+                suiteMessageDiagnostic,
                 pending,
                 todo,
                 skipped,
@@ -738,7 +776,7 @@ jobs:
               }))
               process.exitCode = 1
             } else {
-              console.log(JSON.stringify({ event: "admin_observability_ai_cost_reader_collection_guard", ...collectionGuard }))
+              console.log(JSON.stringify({ event: "admin_observability_ai_cost_reader_collection_guard", ...collectionGuard, suiteStatus, reportSuccess: report.success === true }))
               console.log("admin_observability_ai_cost_reader_passed_6")
             }
           } catch {
