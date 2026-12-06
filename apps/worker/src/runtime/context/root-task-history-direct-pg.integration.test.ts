@@ -103,23 +103,6 @@ async function observeRootHistoryCaseStage<T>(
   }
 }
 
-describe("Root history PostgreSQL stage diagnostics", () => {
-  it("preserves successful operation results when the reporter throws", async () => {
-    const reporter: RootHistoryCaseReporter = () => { throw new Error("reporter failure") }
-    const run = async () => "completed"
-
-    await expect(observeRootHistoryCaseStage("typed_contract_filter", "seed", run, reporter)).resolves.toBe("completed")
-  })
-
-  it("preserves the original rejection when the reporter throws", async () => {
-    const reporter: RootHistoryCaseReporter = () => { throw new Error("reporter failure") }
-    const originalFailure = new Error("operation failure")
-    const run = async (): Promise<never> => { throw originalFailure }
-
-    await expect(observeRootHistoryCaseStage("typed_contract_filter", "seed", run, reporter)).rejects.toBe(originalFailure)
-  })
-})
-
 function reserveRootHistoryDiagnosticEvent(
   budget: RootHistoryDiagnosticBudget,
   event: RootHistoryDiagnosticEvent,
@@ -426,6 +409,24 @@ type Source = Readonly<{
 }>
 
 const databaseUrl = disposableUrl(), describePg = databaseUrl ? describe : describe.skip, suffix = randomUUID()
+if (!databaseUrl) {
+  describe("Root history PostgreSQL stage diagnostics", () => {
+    it("preserves successful operation results when the reporter throws", async () => {
+      const reporter: RootHistoryCaseReporter = () => { throw new Error("reporter failure") }
+      const run = async () => "completed"
+
+      await expect(observeRootHistoryCaseStage("typed_contract_filter", "seed", run, reporter)).resolves.toBe("completed")
+    })
+
+    it("preserves the original rejection when the reporter throws", async () => {
+      const reporter: RootHistoryCaseReporter = () => { throw new Error("reporter failure") }
+      const originalFailure = new Error("operation failure")
+      const run = async (): Promise<never> => { throw originalFailure }
+
+      await expect(observeRootHistoryCaseStage("typed_contract_filter", "seed", run, reporter)).rejects.toBe(originalFailure)
+    })
+  })
+}
 const userId = `root-history-user-${suffix}`, otherUserId = `root-history-other-user-${suffix}`
 const sessionId = `root-history-session-${suffix}`, otherSessionId = `root-history-other-session-${suffix}`
 const scheduledSessionId = `root-history-scheduled-session-${suffix}`
