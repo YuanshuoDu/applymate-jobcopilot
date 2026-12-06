@@ -23,7 +23,7 @@ function metricValue(metric: string, snapshot: Awaited<ReturnType<typeof getObse
   if (metric === 'captcha_rate') return snapshot.overall.captchaRate
   if (metric === 'avg_duration_ms') return snapshot.overall.avgDurationMs
   if (metric === 'ai_error_rate') return snapshot.ai.errorRate
-  if (metric === 'ai_cost_usd') return snapshot.ai.estimatedCostUsd
+  if (metric === 'ai_cost_usd') return snapshot.ai.costObservation.state === 'complete' ? snapshot.ai.estimatedCostUsd : null
   // The REST INFO fallback is an instance-lifetime counter, so it must not
   // satisfy a monthly cost alert. Only management API stats are alertable.
   if (metric === 'redis_cost_usd') return redis?.period === 'current_month' ? redis.estimatedCostUsd : null
@@ -94,8 +94,13 @@ async function evaluate(request: NextRequest) {
   const neon = rules.some((rule) => rule.metric === 'neon_cost_usd') ? await readNeonUsage() : null
   const azureKeyVault = rules.some((rule) => rule.metric === 'azure_key_vault_cost_usd') ? await readAzureKeyVaultUsage() : null
   const fired: string[] = []
+  const unavailable: Array<{ key: string; state: 'partial' | 'unavailable' }> = []
   for (const rule of rules) {
     const value = metricValue(rule.metric, snapshot, queue, redis, neon, azureKeyVault)
+    if (rule.metric === 'ai_cost_usd' && (snapshot.ai.costObservation.state !== 'complete' || typeof value !== 'number' || !Number.isFinite(value))) {
+      unavailable.push({ key: rule.key, state: snapshot.ai.costObservation.state === 'partial' ? 'partial' : 'unavailable' })
+      continue
+    }
     if (value === null || !breached(value, rule.operator, rule.threshold)) continue
     const since = new Date(Date.now() - rule.windowMin * 60_000)
     const existing = await db.adminAlertEvent.findFirst({ where: { ruleKey: rule.key, status: 'open', createdAt: { gte: since } }, select: { id: true } })
@@ -107,8 +112,8 @@ async function evaluate(request: NextRequest) {
     await notifyAdministrators({ permission: 'observability.read', type: 'observability_alert_fired', title: `Alert fired: ${rule.name}`, body: `${rule.metric} is ${value}; threshold ${rule.operator} ${rule.threshold}.`, entityType: 'incident', entityId: incident.id, dedupeKey: `alert:${event.id}` }).catch(() => undefined)
     fired.push(rule.key)
   }
-  await writeAdminAudit({ requestId: 'observability-alert-cron', action: 'observability.alerts_evaluated', outcome: 'success', after: { checked: rules.length, fired } }).catch(() => undefined)
-  return NextResponse.json({ checked: rules.length, fired })
+  await writeAdminAudit({ requestId: 'observability-alert-cron', action: 'observability.alerts_evaluated', outcome: 'success', after: { checked: rules.length, fired, unavailable } }).catch(() => undefined)
+  return NextResponse.json({ checked: rules.length, fired, unavailable })
 }
 
 export async function GET(request: NextRequest) {
