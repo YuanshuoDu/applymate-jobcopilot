@@ -43,6 +43,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter @jobcopilot/agent-protocol build
       - run: pnpm --filter @jobcopilot/shared build
+      - run: pnpm --filter @jobcopilot/agent-model build
       - run: pnpm --filter @jobcopilot/web exec prisma generate
       - name: Verify real PostgreSQL aggregation, RLS and account-scoped API handlers
         run: >-

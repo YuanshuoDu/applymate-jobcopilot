@@ -12,18 +12,27 @@ vi.mock('@/lib/api-helpers', () => ({
 // A fail-closed transport stub ensures the integration never contacts a provider.
 vi.mock('@jobcopilot/shared/pinned-outbound', () => ({ pinnedFetch: auth.pinnedFetch }))
 
-/** Refuse every database except the designated disposable loopback instance. */
+/** Refuse every database except the designated disposable loopback profiles. */
 function disposableUrl(): string | null {
   const value = process.env.PERSONAL_USAGE_PG_TEST_URL
   if (!value) {
     if (process.env.PERSONAL_USAGE_PG_TEST_REQUIRED === 'true') throw new Error('A disposable local PostgreSQL instance is required')
     return null
   }
-  const url = new URL(value)
+  const dedicatedWorkflowUrl = 'postgresql://postgres@127.0.0.1:56372/personal_usage_disposable'
+  const agentRuntimeUsageUrl = 'postgresql://postgres:postgres@127.0.0.1:5432/personal_usage_disposable'
+  const agentRuntimeDatabaseUrl = 'postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci'
+  const dedicatedWorkflow = value === dedicatedWorkflowUrl
+  const agentRuntime = value === agentRuntimeUsageUrl && process.env.CI === 'true' &&
+    process.env.DATABASE_URL === agentRuntimeUsageUrl &&
+    process.env.AGENT_RUNTIME_PG_TEST_URL === agentRuntimeDatabaseUrl &&
+    process.env.AGENT_RUNTIME_PG_TEST_DISPOSABLE === 'true' &&
+    process.env.AGENT_RUNTIME_PG_TEST_REQUIRED === 'true' &&
+    process.env.PERSONAL_USAGE_PG_TEST_REQUIRED === 'true'
   if (process.env.PERSONAL_USAGE_PG_TEST_DISPOSABLE !== 'true' ||
-    url.protocol !== 'postgresql:' || url.hostname !== '127.0.0.1' || url.port !== '56372' ||
-    url.username !== 'postgres' || url.password || url.pathname !== '/personal_usage_disposable' ||
-    url.search || url.hash) throw new Error('Only the designated disposable local PostgreSQL URL is allowed')
+    (!dedicatedWorkflow && !agentRuntime)) {
+    throw new Error('Only a designated disposable Personal Usage PostgreSQL profile is allowed')
+  }
   return value
 }
 
@@ -40,7 +49,7 @@ const userShared = 'owner-shared-' + suffix
 const activityIds = Array.from({ length: 14 }, (_, i) => 'activity-' + suffix + '-' + String(i).padStart(2, '0'))
 const foreignActivity = 'foreign-' + suffix
 const auditActivityIds = Array.from({ length: 14 }, (_, i) => 'audit-' + suffix + '-' + i)
-const usageIds = ['success', 'error', 'reserved', 'released', 'admin', 'probe', 'old', 'foreign'].map(name => name + '-' + suffix)
+const usageIds = ['success', 'error', 'reserved', 'released', 'admin', 'probe', 'old', 'foreign', 'partial', 'json-null'].map(name => name + '-' + suffix)
 const cache = globalThis as unknown as { prisma?: PrismaClient }
 const oldPrisma = cache.prisma
 const priorEnvironment = { DATABASE_URL: process.env.DATABASE_URL, RLS_RUNTIME_MODE: process.env.RLS_RUNTIME_MODE, RLS_CANDIDATE_ROLE: process.env.RLS_CANDIDATE_ROLE }
@@ -72,7 +81,7 @@ describePg('personal usage and activity handlers with disposable PostgreSQL', ()
     scoped.searchParams.set('schema', schema)
     scoped.searchParams.set('connection_limit', '1')
     fixture = new PrismaClient({ datasources: { db: { url: scoped.toString() } } })
-    await fixture.$executeRawUnsafe("CREATE TABLE ai_usage_events (id text PRIMARY KEY, user_id text, feature_key text NOT NULL, provider text NOT NULL, model text NOT NULL, input_tokens integer NOT NULL, output_tokens integer NOT NULL, estimated_cost_usd double precision NOT NULL DEFAULT 0, latency_ms integer NOT NULL DEFAULT 0, status text NOT NULL, error_code text, credential_source text NOT NULL DEFAULT 'platform', runtime text NOT NULL, output_reservation_required boolean NOT NULL DEFAULT false, provider_started_at timestamp(3), usage_start_protocol_version integer NOT NULL DEFAULT 0 CHECK (usage_start_protocol_version IN (0, 1)), created_at timestamp(3) NOT NULL DEFAULT timezone('UTC', CURRENT_TIMESTAMP), CHECK (provider_started_at IS NULL OR usage_start_protocol_version = 1))")
+    await fixture.$executeRawUnsafe("CREATE TABLE ai_usage_events (id text PRIMARY KEY, user_id text, feature_key text NOT NULL, provider text NOT NULL, model text NOT NULL, input_tokens integer NOT NULL, output_tokens integer NOT NULL, estimated_cost_usd double precision NOT NULL DEFAULT 0, latency_ms integer NOT NULL DEFAULT 0, status text NOT NULL, error_code text, credential_source text NOT NULL DEFAULT 'platform', runtime text NOT NULL, output_reservation_required boolean NOT NULL DEFAULT false, provider_started_at timestamp(3), usage_start_protocol_version integer NOT NULL DEFAULT 0 CHECK (usage_start_protocol_version IN (0, 1)), created_at timestamp(3) NOT NULL DEFAULT timezone('UTC', CURRENT_TIMESTAMP), usage_observation_schema_version text, usage_observation jsonb, CHECK (provider_started_at IS NULL OR usage_start_protocol_version = 1))")
     usageTableCreated = true
     await fixture.$executeRawUnsafe('CREATE TABLE "Activity" (id text PRIMARY KEY, "userId" text NOT NULL, text text NOT NULL, "createdAt" timestamp(3) NOT NULL)')
     activityTableCreated = true
@@ -153,7 +162,8 @@ describePg('personal usage and activity handlers with disposable PostgreSQL', ()
     expect(response.headers.get('Cache-Control')).toBe('no-store')
     const a = await response.json()
     expect(a.ownerId).toBe(userA)
-    expect(a.summary).toEqual({ calls: 3, inputTokens: 230, outputTokens: 125, totalTokens: 355 })
+    expect(a.summary).toMatchObject({ calls: 3, inputTokens: 230, outputTokens: 125, totalTokens: 355,
+      usageAccounting: { inputTokens: { knownTotal: 230, unknownCount: 0 }, outputTokens: { knownTotal: 125, unknownCount: 0 } } })
     expect(a.daily).toHaveLength(7)
     expect(a.models).toHaveLength(2)
 
@@ -162,8 +172,55 @@ describePg('personal usage and activity handlers with disposable PostgreSQL', ()
     const b = await bResponse.json()
     expect(b.ownerId).toBe(userB)
     expect(bResponse.status).toBe(200)
-    expect(b.summary).toEqual({ calls: 1, inputTokens: 999, outputTokens: 333, totalTokens: 1332 })
+    expect(b.summary).toMatchObject({ calls: 1, inputTokens: 999, outputTokens: 333, totalTokens: 1332,
+      usageAccounting: { totalTokens: { knownTotal: 1332, unknownCount: 0 } } })
     expect(b.daily).toHaveLength(30)
+  })
+
+  it('projects partial and JSON-null observations through the authenticated owner RLS route', async () => {
+    const observedAt = new Date(Date.now() - 60_000)
+    const observationVersion = 'agent-harness.v2.model-usage-observation.v1'
+    const partialObservation = JSON.stringify({ schemaVersion: observationVersion,
+      inputTokens: { kind: 'known', value: 7 }, outputTokens: { kind: 'unknown', reason: 'provider_omitted' },
+      cost: { kind: 'unknown', reason: 'settlement_unobserved' } })
+    await fixture!.$executeRawUnsafe(`INSERT INTO ai_usage_events
+      (id,user_id,feature_key,provider,model,input_tokens,output_tokens,status,runtime,created_at,
+       usage_observation_schema_version,usage_observation)
+      VALUES ($1,$2,'coverLetter','provider','model-a',900,777,'success','web',$3,$4,$5::jsonb)`,
+      usageIds[8], userA, observedAt, observationVersion, partialObservation)
+    await fixture!.$executeRawUnsafe(`INSERT INTO ai_usage_events
+      (id,user_id,feature_key,provider,model,input_tokens,output_tokens,status,runtime,created_at,
+       usage_observation_schema_version,usage_observation)
+      VALUES ($1,$2,'coverLetter','provider','model-b',50,60,'success','web',$3,NULL,'null'::jsonb)`,
+      usageIds[9], userA, observedAt)
+
+    auth.requireAuth.mockResolvedValue({ userId: userA })
+    const response = await usageHandler(new NextRequest('http://localhost/api/me/usage?days=7&userId=' + userB))
+    expect(response.status).toBe(200)
+    const ownerA = await response.json()
+    expect(ownerA.ownerId).toBe(userA)
+    expect(ownerA.summary).toMatchObject({ calls: 5, inputTokens: 237, outputTokens: 125, totalTokens: 355,
+      usageAccounting: { schemaVersion: 'agent-harness.v2.personal-usage-accounting.v1',
+        inputTokens: { knownTotal: 237, unknownCount: 1 }, outputTokens: { knownTotal: 125, unknownCount: 2 },
+        totalTokens: { knownTotal: 355, unknownCount: 2 } } })
+    const ownerAJson = JSON.stringify(ownerA)
+    expect(ownerAJson).not.toContain(usageIds[8])
+    expect(ownerAJson).not.toContain(usageIds[9])
+    expect(ownerAJson).not.toContain('provider_omitted')
+    expect(ownerAJson).not.toContain('settlement_unobserved')
+
+    auth.requireAuth.mockResolvedValue({ userId: userB })
+    const ownerBResponse = await usageHandler(new NextRequest('http://localhost/api/me/usage?days=7&userId=' + userA))
+    expect(ownerBResponse.status).toBe(200)
+    const ownerB = await ownerBResponse.json()
+    expect(ownerB.ownerId).toBe(userB)
+    expect(ownerB.summary).toMatchObject({ calls: 1, inputTokens: 999, outputTokens: 333, totalTokens: 1332,
+      usageAccounting: { inputTokens: { knownTotal: 999, unknownCount: 0 }, outputTokens: { knownTotal: 333, unknownCount: 0 } } })
+    const ownerBJson = JSON.stringify(ownerB)
+    expect(ownerBJson).not.toContain(usageIds[8])
+    expect(ownerBJson).not.toContain(usageIds[9])
+    expect(ownerBJson).not.toContain('provider_omitted')
+    expect(ownerBJson).not.toContain('settlement_unobserved')
   })
 
   it('writes real model and direct usage through Prisma/RLS, then reads it through the usage handler', async () => {
@@ -190,7 +247,8 @@ describePg('personal usage and activity handlers with disposable PostgreSQL', ()
     expect(response.status).toBe(200)
     const body = await response.json()
     expect(body.ownerId).toBe(userWriter)
-    expect(body.summary).toEqual({ calls: 2, inputTokens: 18, outputTokens: 36, totalTokens: 54 })
+    expect(body.summary).toMatchObject({ calls: 2, inputTokens: 18, outputTokens: 36, totalTokens: 54,
+      usageAccounting: { totalTokens: { knownTotal: 54, unknownCount: 0 } } })
     expect(body.models).toEqual([expect.objectContaining({ provider: 'minimax', model: 'MiniMax-M3', calls: 2 })])
   }, 20_000)
 
@@ -207,7 +265,8 @@ describePg('personal usage and activity handlers with disposable PostgreSQL', ()
     expect(response.status).toBe(200)
     const body = await response.json()
     expect(body.ownerId).toBe(userShared)
-    expect(body.summary).toEqual({ calls: 1, inputTokens: 8, outputTokens: 3, totalTokens: 11 })
+    expect(body.summary).toMatchObject({ calls: 1, inputTokens: 8, outputTokens: 3, totalTokens: 11,
+      usageAccounting: { totalTokens: { knownTotal: 11, unknownCount: 0 } } })
   }, 20_000)
   it('returns exactly 12 original activity records with deterministic ties and no foreign or extra fields', async () => {
     auth.requireAuth.mockResolvedValue({ userId: userA })
