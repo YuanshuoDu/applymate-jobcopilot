@@ -62,6 +62,40 @@ describe('parseUsageAccountingResponse', () => {
     expect(parseUsageAccountingResponse({ ...rounded, providers: rounded.providers.map(row => ({ ...row, costObservation: { ...row.costObservation, knownTotal: row.provider === 'provider-a' ? 0.11 : 0.2 }, cost: row.provider === 'provider-a' ? 0.11 : 0.2 })) })).toBeNull()
   })
 
+  it('uses the raw call count for a bounded 100k-term roundoff allowance and fails closed above the absolute cap', () => {
+    let total = 0
+    let providerA = 0
+    let providerB = 0
+    for (let index = 0; index < 100_000; index += 1) {
+      total += 0.0001
+      if (index < 50_000) providerA += 0.0001
+      else providerB += 0.0001
+    }
+    const makeGroup = (provider: string, cost: number) => ({
+      provider, model: 'model', calls: 50_000, errors: 0, cost,
+      costObservation: { knownTotal: cost, unknownCount: 0 }, avgLatency: 80,
+    })
+    const manyTerms = {
+      days: 30,
+      accountingVersion: 'usage-observation.v1',
+      summary: { calls: 100_000, errors: 0, errorRate: 0, costUsd: total, costObservation: { knownTotal: total, unknownCount: 0 } },
+      trend: [{ day: usage.trend[0].day, calls: 100_000, errors: 0, cost: total, costObservation: { knownTotal: total, unknownCount: 0 }, avgLatency: 80 }],
+      providers: [makeGroup('provider-a', providerA), makeGroup('provider-b', providerB)],
+    }
+    const groupedDelta = Math.abs(total - (providerA + providerB))
+    expect(groupedDelta).toBeGreaterThan(1e-11)
+    expect(groupedDelta).toBeLessThan(2e-11)
+    expect(parseUsageAccountingResponse(manyTerms)).not.toBeNull()
+
+    const aboveAbsoluteCap = {
+      ...manyTerms,
+      summary: { ...manyTerms.summary, costUsd: 1e12, costObservation: { knownTotal: 1e12, unknownCount: 0 } },
+      trend: manyTerms.trend.map(row => ({ ...row, cost: 1e12, costObservation: { knownTotal: 1e12, unknownCount: 0 } })),
+      providers: [makeGroup('provider-a', 5e11), makeGroup('provider-b', 5e11)],
+    }
+    expect(parseUsageAccountingResponse(aboveAbsoluteCap)).toBeNull()
+  })
+
   it('rejects missing evidence and inconsistent cost, counts, dates, and finite-number constraints', () => {
     const missing = { ...usage, summary: { ...usage.summary, costObservation: undefined } }
     const costMismatch = { ...usage, trend: usage.trend.map(row => ({ ...row, cost: 0 })) }
@@ -78,8 +112,16 @@ describe('parseUsageAccountingResponse', () => {
     const invalidVersion = { ...usage, accountingVersion: 'usage-observation.v2' }
     const invalidLabel = { ...usage, providers: usage.providers.map(row => ({ ...row, provider: { injected: true } })) }
     const negativeLatency = { ...usage, trend: usage.trend.map(row => ({ ...row, avgLatency: -1 })) }
+    const unknownSummaryCountExceedsCalls = { ...usage, summary: { ...usage.summary, costUsd: null, costObservation: { knownTotal: 0.015, unknownCount: 4 } } }
+    const unknownGroupCountExceedsCalls = { ...usage, providers: usage.providers.map(row => ({ ...row, cost: null, costObservation: { knownTotal: 0.015, unknownCount: 4 } })) }
+    const costWithoutCalls = {
+      ...usage,
+      summary: { calls: 0, errors: 0, errorRate: 0, costUsd: 0.015, costObservation: { knownTotal: 0.015, unknownCount: 0 } },
+      trend: usage.trend.map(row => ({ ...row, calls: 0, errors: 0, cost: 0.015, costObservation: { knownTotal: 0.015, unknownCount: 0 }, avgLatency: 0 })),
+      providers: usage.providers.map(row => ({ ...row, calls: 0, errors: 0, cost: 0.015, costObservation: { knownTotal: 0.015, unknownCount: 0 }, avgLatency: 0 })),
+    }
 
-    for (const candidate of [missing, costMismatch, zeroCostContradiction, nullCostKnownZero, invalidKnown, unsafeCount, invalidDate, invalidVersion, invalidLabel, negativeLatency]) {
+    for (const candidate of [missing, costMismatch, zeroCostContradiction, nullCostKnownZero, invalidKnown, unsafeCount, invalidDate, invalidVersion, invalidLabel, negativeLatency, unknownSummaryCountExceedsCalls, unknownGroupCountExceedsCalls, costWithoutCalls]) {
       expect(parseUsageAccountingResponse(candidate)).toBeNull()
     }
   })

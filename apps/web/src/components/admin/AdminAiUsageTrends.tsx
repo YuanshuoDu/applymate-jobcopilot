@@ -56,7 +56,8 @@ function parseTrendRow(value: unknown): TrendRow | null {
   if (!Number.isFinite(date.getTime()) || date.toISOString() !== value.day) return null
   if (!safeCount(value.calls) || !safeCount(value.errors) || value.errors > value.calls || !safeCount(value.avgLatency)) return null
   const costObservation = parseCostObservation(value.costObservation)
-  if (!costObservation || !costMatches(value.cost, costObservation)) return null
+  if (!costObservation || costObservation.unknownCount > value.calls || !costMatches(value.cost, costObservation)) return null
+  if (value.calls === 0 && (costObservation.knownTotal !== 0 || value.avgLatency !== 0)) return null
   return { day: value.day, calls: value.calls, errors: value.errors, cost: value.cost, costObservation, avgLatency: value.avgLatency }
 }
 
@@ -64,7 +65,8 @@ function parseProviderRow(value: unknown): ProviderRow | null {
   if (!isRecord(value) || !safeLabel(value.provider) || !safeLabel(value.model)) return null
   if (!safeCount(value.calls) || !safeCount(value.errors) || value.errors > value.calls || !safeCount(value.avgLatency)) return null
   const costObservation = parseCostObservation(value.costObservation)
-  if (!costObservation || !costMatches(value.cost, costObservation)) return null
+  if (!costObservation || costObservation.unknownCount > value.calls || !costMatches(value.cost, costObservation)) return null
+  if (value.calls === 0 && (costObservation.knownTotal !== 0 || value.avgLatency !== 0)) return null
   return { provider: value.provider, model: value.model, calls: value.calls, errors: value.errors, cost: value.cost, costObservation, avgLatency: value.avgLatency }
 }
 
@@ -74,7 +76,8 @@ function parseSummary(value: unknown): Usage['summary'] | null {
   const expectedRate = value.calls ? Number((value.errors / value.calls * 100).toFixed(1)) : 0
   if (value.errorRate !== expectedRate) return null
   const costObservation = parseCostObservation(value.costObservation)
-  if (!costObservation || !costMatches(value.costUsd, costObservation)) return null
+  if (!costObservation || costObservation.unknownCount > value.calls || !costMatches(value.costUsd, costObservation)) return null
+  if (value.calls === 0 && costObservation.knownTotal !== 0) return null
   return { calls: value.calls, errors: value.errors, errorRate: value.errorRate, costUsd: value.costUsd, costObservation }
 }
 
@@ -88,14 +91,24 @@ function errorsTotal(rows: readonly { errors: number }[]): number | null {
   return Number.isSafeInteger(total) ? total : null
 }
 
-function observationsMatch(rows: readonly { costObservation: CostObservation }[], expected: CostObservation): boolean {
+const MAX_FLOAT_AGGREGATION_TOLERANCE = 0.000001 // USD absolute cap for cross-group roundoff.
+
+function observationsMatch(rows: readonly { costObservation: CostObservation }[], expected: CostObservation, calls: number, groupCount: number): boolean {
   const unknownCount = rows.reduce((sum, row) => sum + row.costObservation.unknownCount, 0)
   const knownTotal = rows.reduce((sum, row) => sum + row.costObservation.knownTotal, 0)
-  const scale = Math.max(1, Math.abs(knownTotal), Math.abs(expected.knownTotal))
-  const relativeTolerance = Math.min(1e-9, Number.EPSILON * Math.max(4, rows.length * 4))
-  const tolerance = Math.max(1e-12, scale * relativeTolerance)
-  return Number.isSafeInteger(unknownCount) && unknownCount === expected.unknownCount &&
-    Number.isFinite(knownTotal) && Math.abs(knownTotal - expected.knownTotal) <= tolerance
+  if (!Number.isSafeInteger(unknownCount) || unknownCount !== expected.unknownCount || !Number.isFinite(knownTotal)) return false
+  if (rows.length === 1 && knownTotal === expected.knownTotal) return true
+  // Calls bound raw cost additions; groupCount bounds reduction operations in each path.
+  const operations = calls + groupCount + 2
+  if (!Number.isSafeInteger(operations)) return false
+  const unitRoundoff = Number.EPSILON / 2
+  const product = operations * unitRoundoff
+  if (!Number.isFinite(product) || product < 0 || product >= 1) return false
+  const gamma = product / (1 - product)
+  const scale = Math.max(Math.abs(knownTotal), Math.abs(expected.knownTotal))
+  const absoluteBound = 2 * gamma * scale // Compare two bounded IEEE-754 summation paths.
+  return Number.isFinite(absoluteBound) && absoluteBound <= MAX_FLOAT_AGGREGATION_TOLERANCE &&
+    Math.abs(knownTotal - expected.knownTotal) <= absoluteBound
 }
 
 export function parseUsageAccountingResponse(value: unknown): Usage | null {
@@ -110,7 +123,9 @@ export function parseUsageAccountingResponse(value: unknown): Usage | null {
     const validProviders = providers as ProviderRow[]
     if (countTotal(validTrend) !== summary.calls || countTotal(validProviders) !== summary.calls) return null
     if (errorsTotal(validTrend) !== summary.errors || errorsTotal(validProviders) !== summary.errors) return null
-    if (!observationsMatch(validTrend, summary.costObservation) || !observationsMatch(validProviders, summary.costObservation)) return null
+    const groupCount = Math.max(validTrend.length, validProviders.length)
+    if (!observationsMatch(validTrend, summary.costObservation, summary.calls, groupCount) ||
+      !observationsMatch(validProviders, summary.costObservation, summary.calls, groupCount)) return null
     if (validTrend.some((row, index) => index > 0 && validTrend[index - 1].day >= row.day)) return null
     const providerKeys = new Set(validProviders.map(row => JSON.stringify([row.provider, row.model])))
     if (providerKeys.size !== validProviders.length) return null
