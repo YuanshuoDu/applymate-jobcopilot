@@ -22244,7 +22244,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         JOIN "agent_steps" AS step ON step."id"=$4 AND step."sessionId"=turn."sessionId"
           AND step."turnId"=turn."id" AND step."taskId"=root."id"
         WHERE turn."id"=$1 AND turn."sessionId"=$2 AND turn."userId"=$3 AND turn."rootTaskId"=root."id"
-        LIMIT 2`, [value.turnId, value.sessionId, value.userId, crashStepId, rootTaskId])
+        LIMIT 2`, [value.turnId, value.sessionId, value.userId, crashStepId])
       const terminal = terminalState.rows[0]
       const receipt = record(terminal?.receipt)
       if (terminalState.rows.length !== 1 || !terminal || terminal.stepId !== crashStepId
@@ -25099,7 +25099,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       policy: defaultSubagentPolicy(), now: new Date() })
     if (!rootLease?.leaseOwner) throw new Error("Coverage advisory fixture root did not acquire its lease")
     const stepId = `p3-coverage-advisory-step-${value.suffix}`
-    const inputId = `p3-coverage-advisory-checkpoint-${value.suffix}`
+    const inputId = value.suffix
     await pool!.query(`INSERT INTO "agent_steps"
       ("id", "sessionId", "turnId", "taskId", "ordinal", "attempt", "status", "inputThroughSequence", "consumedInputIds", "modelProfileSnapshot")
       VALUES ($1, $2, $3, $4, 0, 1, 'streaming', 1, $5::jsonb, '{}'::jsonb)`,
