@@ -6585,7 +6585,7 @@ async function objectivePreModelRestartFailureDiagnostic(pool: Pool, child: Proc
   const count = (value: unknown) => diagnosticBoundedCount(value) ?? 0
   let progress: RecordValue = { available: false }
   try {
-    progress = record(JSON.parse(compactObjectiveRestartProgress(await turnProgressDiagnostics(pool, scope.turnId)) as unknown))
+    progress = record(JSON.parse(compactObjectiveRestartProgress(await turnProgressDiagnostics(pool, scope.turnId))) as unknown)
       ?? { available: false }
   } catch { progress = { available: false } }
   return {
