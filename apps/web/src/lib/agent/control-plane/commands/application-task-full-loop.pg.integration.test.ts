@@ -2376,7 +2376,13 @@ async function queueOperationBeforeDeadline<T>(
 }
 
 const RUNNABLE_SYNTHETIC_APPLY_STATES = ["waiting", "active", "delayed", "paused", "waiting-children", "prioritized"] as const
-const PARKED_SETTLED_QUEUE_SCAN_LIMIT = 256
+const PARKED_SETTLED_QUEUE_SCAN_STATES = ALL_QUEUE_STATES
+const PARKED_SETTLED_QUEUE_SCAN_STATE_SET = new Set<string>(PARKED_SETTLED_QUEUE_SCAN_STATES)
+const PARKED_SETTLED_QUEUE_SCAN_LIMIT = 512
+
+function mayIgnoreParkedSettledQueueEntry(classification: string, state: string): boolean {
+  return classification === "foreign_exact" && PARKED_SETTLED_QUEUE_SCAN_STATE_SET.has(state)
+}
 
 type ParkedSettledQueueScope = Readonly<{
   userId: string; sessionId: string; jobId: string; applicationTaskId: string; fillTurnId: string; approvalId: string
@@ -2424,7 +2430,8 @@ function projectParkedSettledQueueJob(job: { id?: string; name?: string; data: u
 describe("parked settled queue scope", () => {
   const scope = { userId: "private-user", sessionId: "private-session", jobId: "private-job",
     applicationTaskId: "private-application", fillTurnId: "private-turn", approvalId: "private-approval", constraintHash: "a".repeat(64) }
-  it("ignores unrelated paused queue jobs but identifies exact or malformed target deliveries", () => {
+  it("ignores only exact foreign jobs and keeps target, malformed, or unreadable deliveries blocking", () => {
+    expect(PARKED_SETTLED_QUEUE_SCAN_STATES).toEqual(expect.arrayContaining(["completed", "failed"]))
     const workerTaskId = expectedSubmissionDispatchIds({ ...scope, workerTaskId: "" }).workerTaskId
     const payload = (identity: typeof scope) => ({ applicationTaskId: identity.applicationTaskId, userId: identity.userId,
       jobId: identity.jobId, sessionId: identity.sessionId, fillTurnId: identity.fillTurnId, receiptId: identity.approvalId,
@@ -2450,6 +2457,13 @@ describe("parked settled queue scope", () => {
       .toMatchObject({ candidate: false, classification: "unidentifiable" })
     expect(projectParkedSettledQueueJob({ id: "unscoped", data: { unknown: true } }, scope, workerTaskId))
       .toMatchObject({ candidate: false, classification: "unidentifiable" })
+    expect(mayIgnoreParkedSettledQueueEntry("foreign_exact", "completed")).toBe(true)
+    expect(mayIgnoreParkedSettledQueueEntry("foreign_exact", "failed")).toBe(true)
+    expect(mayIgnoreParkedSettledQueueEntry("target_or_mismatch", "completed")).toBe(false)
+    expect(mayIgnoreParkedSettledQueueEntry("target_or_mismatch", "failed")).toBe(false)
+    expect(mayIgnoreParkedSettledQueueEntry("unidentifiable", "completed")).toBe(false)
+    expect(mayIgnoreParkedSettledQueueEntry("foreign_exact", "unknown")).toBe(false)
+    expect(mayIgnoreParkedSettledQueueEntry("unidentifiable", "waiting")).toBe(false)
   })
 })
 
@@ -9235,14 +9249,22 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         || await queueOperationBeforeDeadline(queue, () => queue.getWorkersCount(), isolationDeadline) !== 0) {
         throw new Error("parked_settled_original_quiescence_unconfirmed")
       }
-      const verifyRunnableQueueEmpty = async (approved?: { workerTaskId: string; constraintHash: string }) => {
+      const verifyTargetQueueClear = async (approved?: { workerTaskId: string; constraintHash: string }) => {
         const expectedSubmit = expectedSubmissionDispatchIds({ userId, sessionId, jobId, applicationTaskId,
           fillTurnId, workerTaskId: "", approvalId, constraintHash: "" })
-        const [task, jobs, submitOutboxRows, reservedAttempts, queuedEvents] = await Promise.all([
+        const jobs: Awaited<ReturnType<typeof queue.getJobs>> = []
+        let scanIncomplete = false
+        const queueScanDeadline = Date.now() + 10_000
+        for (const state of PARKED_SETTLED_QUEUE_SCAN_STATES) {
+          const remaining = PARKED_SETTLED_QUEUE_SCAN_LIMIT - jobs.length
+          const page = await queueOperationBeforeDeadline(queue,
+            () => queue.getJobs([state], 0, remaining), queueScanDeadline)
+          if (page.length > remaining) { scanIncomplete = true; break }
+          jobs.push(...page)
+        }
+        const [task, submitOutboxRows, reservedAttempts, queuedEvents] = await Promise.all([
           testDb.applicationTask.findFirst({ where: { id: applicationTaskId, userId, sessionId, jobId, fillTurnId },
             select: { workerTaskId: true } }),
-          queueOperationBeforeDeadline(queue,
-            () => queue.getJobs([...RUNNABLE_SYNTHETIC_APPLY_STATES], 0, PARKED_SETTLED_QUEUE_SCAN_LIMIT - 1), Date.now() + 10_000),
           testDb.agentOutbox.findMany({ where: { OR: [
             { id: expectedSubmit.outboxId }, { idempotencyKey: expectedSubmit.idempotencyKey },
             { aggregateId: sessionId, topic: "application.submit.dispatch",
@@ -9275,29 +9297,32 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         const entries = await Promise.all(jobs.map(async job => {
           const entry = projectParkedSettledQueueJob(job, { userId, sessionId, jobId, applicationTaskId, fillTurnId, approvalId,
             ...(approved ? { constraintHash: approved.constraintHash } : {}) }, expectedWorkerTaskId)
-          if (entry.classification === "foreign_exact") return null
-          const state = await job.getState().catch(() => "unknown")
+          const observedState = await job.getState().catch(() => "unknown")
+          const state = PARKED_SETTLED_QUEUE_SCAN_STATE_SET.has(observedState) ? observedState : "unknown"
+          if (mayIgnoreParkedSettledQueueEntry(entry.classification, state)) return null
           return {
-            state: (RUNNABLE_SYNTHETIC_APPLY_STATES as readonly string[]).includes(state) ? state : "other",
+            state,
             ...entry,
           }
         }))
-        const scanIncomplete = jobs.length === PARKED_SETTLED_QUEUE_SCAN_LIMIT
         const conflicts = entries.filter((entry): entry is NonNullable<typeof entry> => entry !== null)
         const incompleteIdentity = conflicts.some(entry => entry.classification === "unidentifiable")
+        const stateUnavailable = conflicts.some(entry => entry.state === "unknown")
         const targetJobs = conflicts.some(entry => entry.candidate)
-        if (scanIncomplete || incompleteIdentity || targetJobs) {
+        if (scanIncomplete || incompleteIdentity || stateUnavailable || targetJobs) {
           try { console.error("PARKED_SETTLED_QUEUE_CONFLICT_DIAGNOSTIC " + JSON.stringify({
-            state: scanIncomplete ? "scan_incomplete" : incompleteIdentity ? "identity_unavailable" : "target_job_present", entries: conflicts,
+            state: scanIncomplete ? "scan_incomplete" : incompleteIdentity ? "identity_unavailable"
+              : stateUnavailable ? "state_unavailable" : "target_job_present", entries: conflicts,
           })) } catch { /* The scoped queue proof remains mandatory. */ }
           throw new Error(scanIncomplete ? "parked_settled_queue_scope_unbounded"
-            : incompleteIdentity ? "parked_settled_queue_identity_unavailable" : "parked_settled_queue_conflict")
+            : incompleteIdentity ? "parked_settled_queue_identity_unavailable"
+              : stateUnavailable ? "parked_settled_queue_state_unavailable" : "parked_settled_queue_conflict")
         }
         if (entries.some(entry => entry === null)) console.info("PARKED_SETTLED_QUEUE_SCOPE_DIAGNOSTIC " + JSON.stringify({
           state: "target_clear", foreignJobs: smallCount(entries.length), scan: "complete",
         }))
       }
-      await verifyRunnableQueueEmpty()
+      await verifyTargetQueueClear()
       console.log("PARKED_SETTLED_ORIGINAL_DEPENDENCY_CLOSED")
       console.log("PARKED_SETTLED_ORIGINAL_QUIESCED")
 
@@ -9324,7 +9349,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         artifactHash: approved.artifactHash, rootTaskId: parked.rootTaskId }
 
       stage = "protected_apply_arming"
-      await verifyRunnableQueueEmpty(approved)
+      await verifyTargetQueueClear(approved)
       if (!settledWorker.stdin || exited(settledWorker)) throw new Error("parked_settled_worker_command_unavailable")
       applyArmingPhase = "receiver_arm_command"
       receiverArming = true
@@ -9336,7 +9361,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       applyArmingPhase = "worker_armed_wait"
       await waitLine(settledWorker, "PARKED_SETTLED_APPLY_ARMED")
       applyArmingPhase = "post_arm_queue_preflight"
-      await verifyRunnableQueueEmpty(approved)
+      await verifyTargetQueueClear(approved)
       applyArmingPhase = "worker_count_check"
       await pollReviewed("parked_settled_apply_isolation_unconfirmed", async () => {
         const [paused, workers] = await Promise.all([queue.isPaused(), queue.getWorkersCount()])
