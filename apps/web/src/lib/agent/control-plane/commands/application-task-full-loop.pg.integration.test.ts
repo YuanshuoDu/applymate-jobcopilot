@@ -4500,9 +4500,10 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         select: { status: true, checkpoint: true },
       })
       expect(approvedTask).toEqual({ status: "filling", checkpoint: "submission_authorized" })
-      wakeScope = { userId, sessionId, jobId, applicationTaskId, fillTurnId, rootTaskId, approvalId,
+      const currentWakeScope: MultipartWakeScope = { userId, sessionId, jobId, applicationTaskId, fillTurnId, rootTaskId, approvalId,
         priorLeaseVersion: pendingFill.leaseVersion }
-      const atApprovalAck = captureMultipartWakeDiagnostic(wakeScope, approvalResponse, submitWorker)
+      wakeScope = currentWakeScope
+      const atApprovalAck = captureMultipartWakeDiagnostic(currentWakeScope, approvalResponse, submitWorker)
       const dispatches = await testDb.agentOutbox.findMany({ where: { topic: "application.submit.dispatch", aggregateId: sessionId } })
       expect(dispatches).toHaveLength(1)
       const dispatch = dispatches[0]!, workerTaskId = jsonString(dispatch.payload, "workerTaskId"), constraintHash = jsonString(dispatch.payload, "constraintHash")
@@ -4512,7 +4513,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       // The persisted approval pauses the Fill Turn. The real decision wakes its Root.
       await waitLine(submitWorker, "REVIEWED_MULTIPART_FINAL_HELD").catch((error: unknown) => {
         if (error instanceof Error && error.message.startsWith("Fixture line REVIEWED_MULTIPART_FINAL_HELD missing;")) {
-          holdTimeoutDiagnostics = Promise.all([atApprovalAck, captureMultipartWakeDiagnostic(wakeScope, undefined, submitWorker)])
+          holdTimeoutDiagnostics = Promise.all([atApprovalAck, captureMultipartWakeDiagnostic(currentWakeScope, undefined, submitWorker)])
         }
         throw error
       })
