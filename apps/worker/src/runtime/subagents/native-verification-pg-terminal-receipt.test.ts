@@ -48,8 +48,14 @@ const dispatch = { id: "subagent-dispatch-123e4567-e89b-12d3-a456-426614174000",
     rootTaskId: scope.rootTaskId, ownerId: "coordination-123e4567-e89b-12d3-a456-426614174000" } }
 const eventOutbox = { id: `agent-outbox-${event.id}`, topic: "agent.session.event", aggregateId: scope.sessionId,
   idempotencyKey: `agent-event:${event.id}`, payload: envelope }
-function client(overrides: { eventRows?: unknown[]; outboxRows?: unknown[]; stepRows?: unknown[] } = {}) {
-  const query = vi.fn(async (sql: string) => {
+const familyIds = [scope.rootTaskId, "graph-1", control.controlTaskId, "nested-scout-1"]
+const candidateRow = { id: control.controlTaskId, sessionId: scope.sessionId, turnId: scope.turnId, rootTaskId: scope.rootTaskId,
+  parentTaskId: scope.rootTaskId, role: "auditor", taskType: "native_verification", userId: scope.userId, turnUserId: scope.userId,
+  turnRootTaskId: scope.rootTaskId, expectedOutputSchema: control, context: { nativeVerificationPacket: packet } }
+function client(overrides: { eventRows?: unknown[]; requestTaskRows?: unknown[]; candidateRows?: unknown[]; outboxRows?: unknown[]; stepRows?: unknown[] } = {}) {
+  const query = vi.fn(async (sql: string, _values?: readonly unknown[]) => {
+    if (sql.includes('SELECT event."taskId"')) return { rows: overrides.requestTaskRows ?? [{ taskId: control.controlTaskId }] }
+    if (sql.includes('FROM "sub_agent_tasks" AS task')) return { rows: overrides.candidateRows ?? [candidateRow] }
     if (sql.includes('FROM "agent_events" AS event')) return { rows: overrides.eventRows ?? [event] }
     if (sql.includes('FROM "agent_steps" AS step')) return { rows: overrides.stepRows ?? [{ id: "step-1", status: "completed", attempt: 1,
       taskId: scope.rootTaskId, attemptCount: 1 }] }
@@ -59,12 +65,15 @@ function client(overrides: { eventRows?: unknown[]; outboxRows?: unknown[]; step
   return { query }
 }
 const ids = ["graph-1", control.controlTaskId]
+function read(source: ReturnType<typeof client>, directIds = ids, graphIds = ["graph-1"], allFamilyIds = familyIds) {
+  return readNativeVerificationTerminalReceipts(source as never, scope, directIds, graphIds, allFamilyIds)
+}
 
 beforeEach(() => proofsMock.mockReset().mockResolvedValue([proof()]))
 
 describe("native verification terminal request receipts", () => {
   it("accepts one exact issued control and projects only bounded digests", async () => {
-    const result = await readNativeVerificationTerminalReceipts(client() as never, scope, ids, ["graph-1"])
+    const result = await read(client())
     expect(result).toEqual([{ schemaVersion: "agent-harness.v2.native-verification-terminal-receipt.v1",
       taskId: control.controlTaskId, status: "completed", disposition: "passed",
       requestReceiptDigest: digestNativeVerificationValue(request), evidencePacketDigest: control.evidencePacketDigest,
@@ -74,61 +83,82 @@ describe("native verification terminal request receipts", () => {
   })
 
   it("fails closed when the direct set has an unissued or duplicate classification", async () => {
-    await expect(readNativeVerificationTerminalReceipts(client() as never, scope, ["graph-1", "extra-1"], ["graph-1"]))
+    await expect(read(client(), ["graph-1", "extra-1"]))
       .rejects.toThrow("root_terminal_native_control_unavailable")
-    await expect(readNativeVerificationTerminalReceipts(client() as never, scope, ids, ["graph-1", control.controlTaskId]))
+    await expect(read(client(), ids, ["graph-1", control.controlTaskId]))
       .rejects.toThrow("root_terminal_native_control_unavailable")
     proofsMock.mockResolvedValue([])
-    await expect(readNativeVerificationTerminalReceipts(client() as never, scope, ids, ["graph-1"]))
+    await expect(read(client()))
       .rejects.toThrow("root_terminal_native_control_unavailable")
   })
 
   it("rejects duplicate or mismatched issuance events and missing causal Root Step", async () => {
-    await expect(readNativeVerificationTerminalReceipts(client({ eventRows: [event, event] }) as never, scope, ids, ["graph-1"]))
+    await expect(read(client({ requestTaskRows: [{ taskId: control.controlTaskId }, { taskId: control.controlTaskId }] })))
       .rejects.toThrow("root_terminal_native_control_unavailable")
-    await expect(readNativeVerificationTerminalReceipts(client({ eventRows: [{ ...event, actor: "subagent" }] }) as never, scope, ids, ["graph-1"]))
+    await expect(read(client({ eventRows: [{ ...event, actor: "subagent" }] })))
       .rejects.toThrow("root_terminal_native_control_unavailable")
-    await expect(readNativeVerificationTerminalReceipts(client({ stepRows: [] }) as never, scope, ids, ["graph-1"]))
+    await expect(read(client({ stepRows: [] })))
       .rejects.toThrow("root_terminal_native_control_unavailable")
+  })
+
+  it("rejects control candidates nested under a graph child, foreign-root candidates, or missing issuance markers", async () => {
+    await expect(read(client({ candidateRows: [{ ...candidateRow, parentTaskId: "graph-1" }] })))
+      .rejects.toThrow("root_terminal_native_control_unavailable")
+    await expect(read(client({ candidateRows: [{ ...candidateRow, rootTaskId: "foreign-root", parentTaskId: "foreign-root" }] })))
+      .rejects.toThrow("root_terminal_native_control_unavailable")
+    proofsMock.mockResolvedValue([])
+    await expect(read(client({ candidateRows: [{ ...candidateRow, role: "scout", taskType: "job_discovery",
+      expectedOutputSchema: {}, context: { nativeVerificationPacket: packet } }] })))
+      .rejects.toThrow("root_terminal_native_control_unavailable")
+    proofsMock.mockResolvedValue([])
+    await expect(read(client({ candidateRows: [], requestTaskRows: [{ taskId: control.controlTaskId }] })))
+      .rejects.toThrow("root_terminal_native_control_unavailable")
+  })
+
+  it("allows an ordinary nested Scout in the same terminal family without treating its role as a control", async () => {
+    const db = client()
+    await expect(read(db, ids, ["graph-1"], familyIds)).resolves.toHaveLength(1)
+    const candidateQuery = db.query.mock.calls.find(([sql]) => sql.includes('FROM "sub_agent_tasks" AS task'))
+    expect(candidateQuery?.[1]?.[0]).toEqual(familyIds)
   })
 
   it("rejects wrong owner/task/target bindings, packet digest drift, and malformed terminal reports", async () => {
     const original = proof()
-    await expect(readNativeVerificationTerminalReceipts(client() as never, scope, ids, ["graph-1"]))
+    await expect(read(client()))
       .resolves.toHaveLength(1)
     proofsMock.mockResolvedValue([proof({ task: { ...original.task, control: { ...control,
       owner: { ...control.owner, userId: "foreign-user" } } } })])
-    await expect(readNativeVerificationTerminalReceipts(client() as never, scope, ids, ["graph-1"]))
+    await expect(read(client()))
       .rejects.toThrow("root_terminal_native_control_unavailable")
     proofsMock.mockResolvedValue([proof({ task: { ...original.task, taskId: "other-task" } })])
-    await expect(readNativeVerificationTerminalReceipts(client() as never, scope, ids, ["graph-1"]))
+    await expect(read(client()))
       .rejects.toThrow("root_terminal_native_control_unavailable")
     proofsMock.mockResolvedValue([proof({ task: { ...original.task, control: { ...control, evidencePacketDigest: "f".repeat(64) } } })])
-    await expect(readNativeVerificationTerminalReceipts(client() as never, scope, ids, ["graph-1"]))
+    await expect(read(client()))
       .rejects.toThrow("root_terminal_native_control_unavailable")
     proofsMock.mockResolvedValue([proof({ task: { ...original.task, result: { nativeVerificationReport: { malformed: true } } } })])
-    await expect(readNativeVerificationTerminalReceipts(client() as never, scope, ids, ["graph-1"]))
+    await expect(read(client()))
       .rejects.toThrow("root_terminal_native_control_unavailable")
   })
 
   it("rejects missing or unexpected dispatch/event outbox records", async () => {
-    await expect(readNativeVerificationTerminalReceipts(client({ outboxRows: [dispatch] }) as never, scope, ids, ["graph-1"]))
+    await expect(read(client({ outboxRows: [dispatch] })))
       .rejects.toThrow("root_terminal_native_control_unavailable")
-    await expect(readNativeVerificationTerminalReceipts(client({ outboxRows: [dispatch, eventOutbox, dispatch] }) as never, scope, ids, ["graph-1"]))
+    await expect(read(client({ outboxRows: [dispatch, eventOutbox, dispatch] })))
       .rejects.toThrow("root_terminal_native_control_unavailable")
-    await expect(readNativeVerificationTerminalReceipts(client({ outboxRows: [dispatch, { ...eventOutbox, aggregateId: "foreign-session" }] }) as never, scope, ids, ["graph-1"]))
+    await expect(read(client({ outboxRows: [dispatch, { ...eventOutbox, aggregateId: "foreign-session" }] })))
       .rejects.toThrow("root_terminal_native_control_unavailable")
   })
 
   it("requires a current parsed report for completed controls and rejects leaked reports on other terminals", async () => {
     proofsMock.mockResolvedValue([proof({ task: { ...proof().task, attemptCount: 2 } })])
-    await expect(readNativeVerificationTerminalReceipts(client() as never, scope, ids, ["graph-1"]))
+    await expect(read(client()))
       .rejects.toThrow("root_terminal_native_control_unavailable")
     proofsMock.mockResolvedValue([proof({ task: { ...proof().task, status: "failed", result: { nativeVerificationReport: report } }, report: null, reportDigest: null, disposition: "uncertain" })])
-    await expect(readNativeVerificationTerminalReceipts(client() as never, scope, ids, ["graph-1"]))
+    await expect(read(client()))
       .rejects.toThrow("root_terminal_native_control_unavailable")
     proofsMock.mockResolvedValue([proof({ task: { ...proof().task, status: "failed", result: null }, report: null, reportDigest: null, disposition: "uncertain" })])
-    await expect(readNativeVerificationTerminalReceipts(client() as never, scope, ids, ["graph-1"])).resolves.toMatchObject([
+    await expect(read(client())).resolves.toMatchObject([
       { taskId: control.controlTaskId, status: "failed", disposition: "uncertain", reportDigest: null },
     ])
   })

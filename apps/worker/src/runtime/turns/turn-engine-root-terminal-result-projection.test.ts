@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { ROLE_RESULT_SCHEMA } from "../subagents/role-results.js"
 import { TASK_GRAPH_SNAPSHOT_VERSION, parseTaskGraphSnapshot, taskGraphState } from "../subagents/task-graph-snapshot.js"
+import { NESTED_SCOUT_PROFILE_MARKER } from "../subagents/nested-scout-profile.js"
 import type { LoadedGraph } from "../subagents/task-graph-pg-state.js"
 import { loadTaskGraph } from "../subagents/task-graph-pg-state.js"
 import { readRootAllTerminalResultProjection, ROOT_TERMINAL_RESULT_PROJECTION_SCHEMA } from "./turn-engine-root-terminal-result-projection.js"
@@ -24,6 +25,20 @@ function fixture(status = "completed", result: unknown = { status: "completed", 
     contextIsEmpty: true, attemptCount: 1, failureReason: status === "failed" ? "private raw failure" : null, result }
   return { rootTaskId: scope.rootTaskId, item: { id: "graph-1", revision: 1, content: snapshot, createdAt: new Date(0) },
     snapshot, state: taskGraphState(snapshot, 1, new Map([[row.id, { status: status as never, failureReason: row.failureReason }]]), []),
+    tasks: new Map([[row.id, row as never]]) }
+}
+function nestedScoutFixture(): LoadedGraph {
+  const result = { schemaVersion: ROLE_RESULT_SCHEMA, role: "scout", status: "completed", candidates: [], evidence: [], summary: "bounded" }
+  const snapshot = parseTaskGraphSnapshot({ schemaVersion: TASK_GRAPH_SNAPSHOT_VERSION, nodes: [{ key: "scout-1", templateId: "scout",
+    goal: "bounded nested Scout", successCriteria: ["return typed results"], dependsOn: [], depth: 1,
+    taskId: "child-1", verificationDisposition: "legacy_unverified" }] })
+  const row = { id: "child-1", status: "completed", role: "scout", taskType: "job_discovery",
+    expectedOutputSchema: { schemaVersion: ROLE_RESULT_SCHEMA, role: "scout" },
+    allowedActions: ["wait_subagents", "scout.delegate", "scout.results"], context: { nestedScoutProfile: NESTED_SCOUT_PROFILE_MARKER },
+    attemptCount: 1, failureReason: null, result: { status: "completed", stepCount: 1, toolCallCount: 0,
+      finalItemId: null, finalText: "private prose", structuredResult: result } }
+  return { rootTaskId: scope.rootTaskId, item: { id: "graph-1", revision: 1, content: snapshot, createdAt: new Date(0) },
+    snapshot, state: taskGraphState(snapshot, 1, new Map([[row.id, { status: "completed", failureReason: null }]]), []),
     tasks: new Map([[row.id, row as never]]) }
 }
 function rows(status = "completed") {
@@ -86,6 +101,20 @@ describe("Root all-terminal result projection", () => {
       sessionId: "session-1", turnId: "turn-1", userId: "user-1", status: "completed" }]
     await expect(readRootAllTerminalResultProjection(client(unexpectedAuditorChild) as never, { scope, expectedDescendantCount: 3 }))
       .rejects.toThrow("root_budget_terminal_result_unavailable")
+  })
+
+  it("keeps a legal nested Scout subtree inside its direct graph node", async () => {
+    graphMock.mockResolvedValue(nestedScoutFixture())
+    const family = [...rows(), { id: "nested-scout-1", parentTaskId: "child-1", rootTaskId: "root-1",
+      sessionId: "session-1", turnId: "turn-1", userId: "user-1", status: "completed", role: "scout", taskType: "job_discovery",
+      expectedOutputSchema: { schemaVersion: ROLE_RESULT_SCHEMA, role: "scout" },
+      allowedActions: ["jobs.discover", "tool_results.read"],
+      context: { nestedScoutSourceSlice: ["greenhouse"], nestedScoutQueryScope: [{ source: "greenhouse" }] } }]
+    const db = client(family)
+    const result = await readRootAllTerminalResultProjection(db as never, { scope, expectedDescendantCount: 2 })
+    expect(result.nodes).toHaveLength(1)
+    expect(result.nativeControls).toBeUndefined()
+    expect(nativeReceiptsMock).toHaveBeenCalledWith(db, scope, ["child-1"], ["child-1"], ["root-1", "child-1", "nested-scout-1"])
   })
 
   it("rejects missing family rows, non-root ancestry, and completed results without a safe projection", async () => {

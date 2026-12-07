@@ -1,5 +1,6 @@
 import type pg from "pg"
-import { canonicalNativeVerificationJson, digestNativeVerificationValue, type NativeVerificationReport } from "./native-verification-contract.js"
+import { NATIVE_VERIFICATION_CONTROL_SCHEMA, NATIVE_VERIFICATION_PACKET_CONTEXT_KEY, canonicalNativeVerificationJson, digestNativeVerificationValue,
+  type NativeVerificationReport } from "./native-verification-contract.js"
 import { readNativeVerificationControlProofs, type NativeVerificationControlProof } from "./native-verification-pg-readback.js"
 import { parseNativeVerificationReport } from "./native-verification-report.js"
 import type { NativeVerificationReadScope } from "./native-verification-pg-request.js"
@@ -16,6 +17,8 @@ export type NativeVerificationTerminalReceipt = Readonly<{
 const TERMINAL = new Set<TerminalStatus>(["completed", "failed", "interrupted", "cancelled", "closed"])
 const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+const MAX_ROOT_FAMILY_ROWS = 257
+const CONTROL_MARKER_KEYS = ["controlOperationId", "controlTaskId", "owner", "target", "goalDigest", "criteriaDigest", "evidencePacketDigest"]
 function unavailable(): never { throw new Error("root_terminal_native_control_unavailable") }
 function record(value: unknown): Row | null {
   const parsed = typeof value === "string" ? (() => { try { return JSON.parse(value) as unknown } catch { return null } })() : value
@@ -54,21 +57,86 @@ function expectedEventEnvelope(event: Row, scope: NativeVerificationReadScope, t
 
 /** Proves every direct graph-out Root task from its native issuance receipt and current private result. */
 export async function readNativeVerificationTerminalReceipts(
-  client: Queryable, scope: NativeVerificationReadScope, directIds: readonly string[], graphIds: readonly string[],
+  client: Queryable, scope: NativeVerificationReadScope, directIds: readonly string[], graphIds: readonly string[], familyIds: readonly string[],
 ): Promise<readonly NativeVerificationTerminalReceipt[]> {
   const direct = new Set(directIds), graph = new Set(graphIds)
-  if (direct.size !== directIds.length || graph.size !== graphIds.length || graphIds.some(id => !direct.has(id))) return unavailable()
+  const family = new Set(familyIds)
+  if (family.size !== familyIds.length || family.size < direct.size + 1 || family.size > MAX_ROOT_FAMILY_ROWS
+    || !family.has(scope.rootTaskId) || direct.size !== directIds.length || graph.size !== graphIds.length
+    || direct.has(scope.rootTaskId) || directIds.some(id => !family.has(id)) || graphIds.some(id => !direct.has(id))) return unavailable()
   const graphOut = directIds.filter(id => !graph.has(id))
   if (graphOut.some(id => graph.has(id))) return unavailable()
+  const candidates = await readFamilyControlCandidates(client, scope, familyIds)
   const proofs = await readNativeVerificationControlProofs(client, scope)
-  if (proofs.length !== graphOut.length || new Set(proofs.map(item => item.task.taskId)).size !== proofs.length
-    || new Set(proofs.map(item => item.task.control.controlOperationId)).size !== proofs.length
-    || proofs.some(item => !graphOut.includes(item.task.taskId))) return unavailable()
+  const proofIds = proofs.map(item => item.task.taskId), operations = proofs.map(item => item.task.control.controlOperationId)
+  if (!sameSet(candidates, proofIds) || !sameSet(await readRequestEventTaskIds(client, scope), proofIds)
+    || proofs.length !== graphOut.length || new Set(proofIds).size !== proofs.length
+    || new Set(operations).size !== proofs.length || proofs.some(item => !graphOut.includes(item.task.taskId))) return unavailable()
   const output: NativeVerificationTerminalReceipt[] = []
   for (const proof of proofs) output.push(await verifyControl(client, scope, proof))
   if (new Set(output.map(item => item.taskId)).size !== graphOut.length
     || graphOut.some(id => !output.some(item => item.taskId === id))) return unavailable()
   return Object.freeze(output.sort((left, right) => left.taskId.localeCompare(right.taskId)))
+}
+
+function sameSet(left: readonly string[], right: readonly string[]): boolean {
+  return left.length === right.length && new Set(left).size === left.length && new Set(right).size === right.length
+    && left.every(id => right.includes(id))
+}
+
+function controlCandidate(row: Row): boolean {
+  const marker = record(row.expectedOutputSchema)
+  const context = record(row.context)
+  return row.role === "auditor" || row.taskType === "native_verification"
+    || marker?.schemaVersion === NATIVE_VERIFICATION_CONTROL_SCHEMA
+    || CONTROL_MARKER_KEYS.some(key => marker && Object.hasOwn(marker, key))
+    || context !== null && Object.hasOwn(context, NATIVE_VERIFICATION_PACKET_CONTEXT_KEY)
+}
+
+async function readFamilyControlCandidates(client: Queryable, scope: NativeVerificationReadScope, familyIds: readonly string[]): Promise<string[]> {
+  const result = await client.query<Row>(`SELECT task."id", task."sessionId", task."turnId", task."rootTaskId", task."parentTaskId",
+      task."role", task."taskType", task."expectedOutputSchema", task."context", session."userId" AS "userId",
+      turn."userId" AS "turnUserId", turn."rootTaskId" AS "turnRootTaskId"
+    FROM "sub_agent_tasks" AS task JOIN "agent_sessions" AS session ON session."id" = task."sessionId"
+    JOIN "agent_turns" AS turn ON turn."id" = task."turnId" AND turn."sessionId" = task."sessionId"
+    WHERE task."id" = ANY($1::text[])
+      AND (task."role" = 'auditor' OR task."taskType" = 'native_verification'
+        OR task."expectedOutputSchema"->>'schemaVersion' = $2 OR task."expectedOutputSchema" ?| $3::text[]
+        OR task."context" ? $4)
+    ORDER BY task."id" LIMIT $5 FOR SHARE OF task`,
+  [familyIds, NATIVE_VERIFICATION_CONTROL_SCHEMA, CONTROL_MARKER_KEYS, NATIVE_VERIFICATION_PACKET_CONTEXT_KEY,
+    MAX_ROOT_FAMILY_ROWS + 1])
+  if (result.rows.length > MAX_ROOT_FAMILY_ROWS) return unavailable()
+  const candidates: string[] = []
+  for (const raw of result.rows) {
+    const row = record(raw)
+    if (!row || !ID.test(String(row.id ?? "")) || !familyIds.includes(String(row.id))
+      || row.sessionId !== scope.sessionId || row.turnId !== scope.turnId || row.rootTaskId !== scope.rootTaskId
+      || row.userId !== scope.userId || row.turnUserId !== scope.userId || row.turnRootTaskId !== scope.rootTaskId
+      || row.parentTaskId !== scope.rootTaskId
+      || !controlCandidate(row)) return unavailable()
+    candidates.push(String(row.id))
+  }
+  if (new Set(candidates).size !== candidates.length) return unavailable()
+  return candidates
+}
+
+async function readRequestEventTaskIds(client: Queryable, scope: NativeVerificationReadScope): Promise<string[]> {
+  const result = await client.query<Row>(`SELECT event."taskId" FROM "agent_events" AS event
+    JOIN "agent_sessions" AS session ON session."id" = event."sessionId"
+    JOIN "agent_turns" AS turn ON turn."id" = event."turnId" AND turn."sessionId" = event."sessionId"
+    WHERE event."sessionId" = $1 AND event."turnId" = $2 AND event."type" = 'native_verification.requested'
+      AND turn."rootTaskId" = $3 AND session."userId" = $4 AND turn."userId" = $4
+    ORDER BY event."sequence" LIMIT $5 FOR SHARE OF event`,
+  [scope.sessionId, scope.turnId, scope.rootTaskId, scope.userId, MAX_ROOT_FAMILY_ROWS + 1])
+  if (result.rows.length > MAX_ROOT_FAMILY_ROWS) return unavailable()
+  const taskIds: string[] = []
+  for (const row of result.rows) {
+    if (!row || !ID.test(String(row.taskId ?? ""))) return unavailable()
+    taskIds.push(String(row.taskId))
+  }
+  if (new Set(taskIds).size !== taskIds.length) return unavailable()
+  return taskIds
 }
 
 async function verifyControl(client: Queryable, scope: NativeVerificationReadScope, proof: NativeVerificationControlProof): Promise<NativeVerificationTerminalReceipt> {

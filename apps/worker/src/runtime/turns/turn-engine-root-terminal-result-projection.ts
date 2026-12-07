@@ -96,7 +96,7 @@ export async function readRootAllTerminalResultProjection(
   const graphIds = loaded.snapshot.nodes.map(node => node.taskId)
   if (graphIds.some(id => !directIds.has(id))) return unavailable()
   let nativeControls: readonly NativeVerificationTerminalReceipt[]
-  try { nativeControls = await readNativeVerificationTerminalReceipts(client, scope, [...directIds], graphIds) } catch { return unavailable() }
+  try { nativeControls = await readNativeVerificationTerminalReceipts(client, scope, [...directIds], graphIds, [...rows.keys()]) } catch { return unavailable() }
   const controlIds = new Set(nativeControls.map(control => control.taskId))
   for (const [id, row] of rows) {
     if (id === scope.rootTaskId) continue

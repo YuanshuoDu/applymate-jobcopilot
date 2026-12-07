@@ -270,6 +270,11 @@ describePg("Root terminal native verification receipts on disposable PostgreSQL"
       await rejectedProjection(client)
       await client.query("ROLLBACK TO SAVEPOINT native_receipt_marker")
 
+      await client.query("SAVEPOINT native_receipt_forged_marker_identity")
+      await client.query(`UPDATE "sub_agent_tasks" SET "role" = 'scout', "taskType" = 'job_discovery' WHERE "id" = $1`, [controlTaskId])
+      await rejectedProjection(client)
+      await client.query("ROLLBACK TO SAVEPOINT native_receipt_forged_marker_identity")
+
       await client.query("SAVEPOINT native_receipt_wrong_owner")
       await client.query(`UPDATE "sub_agent_tasks" SET "expectedOutputSchema" = jsonb_set("expectedOutputSchema",
         '{owner,userId}', to_jsonb($2::text), true) WHERE "id" = $1`, [controlTaskId, `foreign-${ids.user}`])
@@ -294,6 +299,23 @@ describePg("Root terminal native verification receipts on disposable PostgreSQL"
       expect(wrongParent.rowCount).toBe(1)
       await rejectedProjection(client)
       await client.query("ROLLBACK TO SAVEPOINT native_receipt_wrong_parent")
+
+      await client.query("SAVEPOINT native_receipt_cross_root")
+      const foreignRootId = `root-terminal-foreign-root-${suffix}`
+      const foreignRoot = await client.query(`INSERT INTO "sub_agent_tasks"
+        ("id", "sessionId", "turnId", "rootTaskId", "parentTaskId", "path", "depth", "role", "taskType", "status", "goal",
+         "constraints", "successCriteria", "allowedActions", "context", "expectedOutputSchema", "modelProfileSnapshot", "toolPolicySnapshot",
+         "budgetSnapshot", "attemptCount", "maxAttempts", "updatedAt")
+        VALUES ($1, $2, $3, NULL, NULL, '/foreign-root', 0, 'orchestrator', 'root', 'running', 'foreign root',
+          '[]'::jsonb, '[]'::jsonb, '[]'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, 1, 2,
+          CURRENT_TIMESTAMP) RETURNING "id"`, [foreignRootId, ids.session, ids.turn])
+      expect(foreignRoot.rowCount).toBe(1)
+      await client.query(`UPDATE "sub_agent_tasks" SET "rootTaskId" = "id" WHERE "id" = $1`, [foreignRootId])
+      const movedControl = await client.query(`UPDATE "sub_agent_tasks" SET "rootTaskId" = $2, "parentTaskId" = $2
+        WHERE "id" = $1 RETURNING "id"`, [controlTaskId, foreignRootId])
+      expect(movedControl.rowCount).toBe(1)
+      await rejectedProjection(client, 1)
+      await client.query("ROLLBACK TO SAVEPOINT native_receipt_cross_root")
 
       await client.query("SAVEPOINT native_receipt_packet_drift")
       await client.query(`UPDATE "sub_agent_tasks" SET "context" = '{}'::jsonb WHERE "id" = $1`, [controlTaskId])
