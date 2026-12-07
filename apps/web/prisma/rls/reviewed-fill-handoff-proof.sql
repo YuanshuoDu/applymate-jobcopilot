@@ -49,8 +49,7 @@ SET ROLE applymate_tenant_proof_owner;
 CREATE OR REPLACE FUNCTION app_private.register_reviewed_fill_handoff_owner(p_outbox_id text)
 RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 DECLARE
-  v_operation text := 'tenant_context';
-  v_user_id text := app_private.verified_tenant_context_user_id();
+  v_operation text := 'tenant_context'; v_user_id text := app_private.verified_tenant_context_user_id();
   v_auth_version integer;
   v_payload jsonb;
   v_session_id text;
@@ -68,7 +67,8 @@ DECLARE
 BEGIN
   IF v_diagnostics THEN PERFORM set_config('app.reviewed_fill_handoff_registration_stage', '', true); END IF;
   v_operation := 'input_identity';
-  IF v_user_id IS NULL OR p_outbox_id IS NULL OR p_outbox_id !~ '^[A-Za-z0-9_-]{1,256}$' THEN
+  IF v_user_id IS NULL OR p_outbox_id IS NULL OR length(p_outbox_id) NOT BETWEEN 1 AND 256
+    OR p_outbox_id !~ '^[A-Za-z0-9_-]+$' THEN
     IF v_diagnostics THEN PERFORM set_config('app.reviewed_fill_handoff_registration_stage', 'tenant_context', true); END IF;
     RETURN false;
   END IF;
@@ -191,12 +191,14 @@ DECLARE
   v_issued bigint; v_expires bigint; v_now bigint := floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint;
   v_outbox text; v_nonce text; v_owner record; v_current_version integer;
 BEGIN
-  IF p_outbox_id IS NULL OR p_outbox_id !~ '^[A-Za-z0-9_-]{1,256}$' OR v_payload IS NULL
+  IF p_outbox_id IS NULL OR length(p_outbox_id) NOT BETWEEN 1 AND 256
+    OR p_outbox_id !~ '^[A-Za-z0-9_-]+$' OR v_payload IS NULL
     OR length(v_payload) > 1024 OR v_signature IS NULL OR v_signature !~ '^[a-f0-9]{64}$'
     OR NULLIF(current_setting('app.user_id', true), '') IS NOT NULL THEN RETURN; END IF;
   v_claims := string_to_array(v_payload, '|');
   IF cardinality(v_claims) <> 11 OR v_claims[1] <> 'applymate.reviewed-fill-owner-lookup.v1'
-    OR v_claims[2] !~ '^[A-Za-z0-9_-]{1,64}$' OR v_claims[3] !~ '^[A-Za-z0-9_-]{1,256}$'
+    OR v_claims[2] !~ '^[A-Za-z0-9_-]{1,64}$' OR length(v_claims[3]) NOT BETWEEN 1 AND 256
+    OR v_claims[3] !~ '^[A-Za-z0-9_-]+$'
     OR v_claims[4] !~ '^[A-Za-z_][A-Za-z0-9_$-]{0,62}$' OR v_claims[5] <> 'applymate_candidate'
     OR v_claims[6] !~ '^[A-Za-z0-9_][A-Za-z0-9_$-]{0,62}$' OR v_claims[7] !~ '^[1-9][0-9]{0,9}$'
     OR v_claims[8] !~ '^[0-9]{1,20}$' OR v_claims[9] !~ '^[0-9]{13}$'
