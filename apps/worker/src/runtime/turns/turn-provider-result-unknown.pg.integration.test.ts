@@ -67,7 +67,7 @@ const safeCompletedRecoveryStages = new Set(["state_loader_entered", "state_load
   "tool_batch_tool_completion_inventory_rejected",
   "tool_batch_result_item_start_inventory_rejected", "tool_batch_result_item_completion_inventory_rejected",
   "tool_batch_item_lifecycle_call_rejected", "tool_batch_item_lifecycle_tool_start_rejected", "tool_batch_item_lifecycle_tool_completion_rejected",
-  "tool_batch_item_lifecycle_result_rejected", "tool_batch_item_lifecycle_causation_rejected", "tool_batch_causal_chain_rejected", "tool_batch_close_evidence_rejected",
+  "tool_batch_item_lifecycle_result_rejected", "tool_batch_item_lifecycle_causation_rejected", "tool_batch_lifecycle_mirror_rejected", "tool_batch_causal_chain_rejected", "tool_batch_close_evidence_rejected",
   "session_lock_started", "turn_lock_started", "admission_check_started", "root_fence_read_started", "step_fence_read_started",
   "causal_items_query_started", "causal_events_query_started", "causal_proof_evaluation_started", "context_binding_read_started",
   ...["database_undefined_column", "database_undefined_relation", "database_undefined_function", "database_type_mismatch", "database_syntax",
@@ -392,7 +392,7 @@ describe("completed provider tool batch failure diagnostics", () => {
         "tool_batch_tool_completion_inventory_rejected",
         "tool_batch_result_item_start_inventory_rejected", "tool_batch_result_item_completion_inventory_rejected",
         "tool_batch_item_lifecycle_tool_start_rejected", "tool_batch_item_lifecycle_tool_completion_rejected",
-        "tool_batch_item_lifecycle_result_rejected", "tool_batch_item_lifecycle_causation_rejected"]
+        "tool_batch_item_lifecycle_result_rejected", "tool_batch_item_lifecycle_causation_rejected", "tool_batch_lifecycle_mirror_rejected"]
       for (const stage of lifecycleStages) support.reportCompletedToolRecoveryStage("recover-completed-tools", stage)
       support.reportCompletedToolRecoveryStage("recover-completed-tools", "causal_items_query_failed_database_type_mismatch")
       support.reportCompletedToolRecoveryStage("recover-completed-tools", "causal_items_query_failed_private")

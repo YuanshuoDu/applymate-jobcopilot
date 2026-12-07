@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { readInteractiveDiscoveryStepCausalEvents, readInteractiveDiscoveryStepCausalProof, readInteractiveDiscoveryStepItems,
   type InteractiveDiscoveryRecoveryStage } from "./interactive-discovery-completed-tool-batch-causal-proof.js"
@@ -28,6 +29,25 @@ const lease = { ...scope, ownerId: "worker-1", leaseVersion: 4, leaseStartedAt: 
 const stepId = "step-1", callId = "call-1", callItemId = "call-item-1", resultItemId = "result-item-1"
 const agenda = { schemaVersion: "agenda-test", ...scope, stepId, resumeFence: { inputThroughSequence: "4", consumedInputIds: ["input-1"] } }
 const usage = { inputTokens: 17, outputTokens: 5, estimatedCostUsd: 0.003 }
+
+function toolLifecycleMirror(callId: string, toolName: string, phase: "started" | "completed", sequence: number, output: unknown) {
+  const input = toolName === "agent.list" ? {} : { query: "Dublin" }
+  const sourcePayload = phase === "started"
+    ? { toolCallId: callId, toolName, toolVersion: "1", status: "started", input }
+    : { toolCallId: callId, toolName, toolVersion: "1", status: "completed", output, errorCode: null }
+  const digest = createHash("sha256").update(JSON.stringify(sourcePayload)).digest("hex").slice(0, 24)
+  return { id: `tool-lifecycle:turn:${scope.rootTaskId}:${callId}:${phase}:${digest}`,
+    type: phase === "started" ? "tool_call.started" : "tool_call.completed", ...scope, actor: "orchestrator", itemId: null,
+    correlationId: callId, causationId: null, sequence: String(sequence),
+    idempotencyKey: `turn:${scope.rootTaskId}:tool-lifecycle:${callId}:${phase}:${digest}`, payload: phase === "started" ? null : sourcePayload }
+}
+
+function refreshToolLifecycleMirror(f: ReturnType<typeof fixture>, callId: string, toolName: string, phase: "started" | "completed", output: unknown) {
+  const type = phase === "started" ? "tool_call.started" : "tool_call.completed"
+  const current = f.events.find(row => row.type === type && row.correlationId === callId && row.itemId === null)
+  if (!current) throw new Error("fixture_tool_lifecycle_mirror_missing")
+  Object.assign(current, toolLifecycleMirror(callId, toolName, phase, Number(current.sequence), output))
+}
 
 function event(type: string, id: string, sequence: number, patch: Record<string, unknown> = {}) {
   return { id, type, userId: scope.userId, sessionId: scope.sessionId, turnId: scope.turnId, taskId: scope.rootTaskId,
@@ -63,17 +83,19 @@ function fixture() {
   const toolStart = event("tool_call.started", "tool-start", 7, { correlationId: callId, itemId: callItemId,
     causationId: callStart.id, idempotencyKey: `turn:${scope.turnId}:event:tool-started:${callId}`,
     eventItemType: "tool_call", eventItemStepId: stepId, eventItemTaskId: scope.rootTaskId })
-  const callDone = itemEvent("item.completed", "call-done", 8, callItemId, "tool_call", `tool-call-completed:${callId}:${callItemId}:1`, { causationId: toolStart.id })
-  const toolDone = event("tool_call.completed", "tool-done", 9, { correlationId: callId, itemId: callItemId, causationId: callDone.id,
+  const lifecycleStart = toolLifecycleMirror(callId, "jobs.search", "started", 8, null)
+  const lifecycleDone = toolLifecycleMirror(callId, "jobs.search", "completed", 9, (result.content as Record<string, unknown>).output)
+  const callDone = itemEvent("item.completed", "call-done", 10, callItemId, "tool_call", `tool-call-completed:${callId}:${callItemId}:1`, { causationId: toolStart.id })
+  const toolDone = event("tool_call.completed", "tool-done", 11, { correlationId: callId, itemId: callItemId, causationId: callDone.id,
     idempotencyKey: `turn:${scope.turnId}:event:tool-finished:${callId}`, eventItemType: "tool_call", eventItemStepId: stepId,
     eventItemTaskId: scope.rootTaskId, payload: { toolCallId: callId, toolName: "jobs.search", status: "completed", errorCode: null, taskId: scope.rootTaskId } })
-  const resultStart = itemEvent("item.started", "result-start", 10, resultItemId, "tool_result", `item-started:${resultItemId}`, { causationId: toolDone.id })
-  const resultDone = itemEvent("item.completed", "result-done", 11, resultItemId, "tool_result", `tool-result-completed:${callId}:${resultItemId}:1`, { causationId: resultStart.id })
-  const events = [stepStart, agendaEvent, start, completed, modelUsage, callStart, toolStart, callDone, toolDone, resultStart, resultDone]
+  const resultStart = itemEvent("item.started", "result-start", 12, resultItemId, "tool_result", `item-started:${resultItemId}`, { causationId: toolDone.id })
+  const resultDone = itemEvent("item.completed", "result-done", 13, resultItemId, "tool_result", `tool-result-completed:${callId}:${resultItemId}:1`, { causationId: resultStart.id })
+  const events = [stepStart, agendaEvent, start, completed, modelUsage, callStart, toolStart, lifecycleStart, lifecycleDone, callDone, toolDone, resultStart, resultDone]
   const client = { release: vi.fn(), query: vi.fn(async (sql: string) => {
     if (sql.includes("\"sub_agent_tasks\" AS task")) return { rows: [{ id: scope.rootTaskId, attemptCount: 1, status: "running", interruptRequestedAt: null, recoverableLease: true }] }
     if (sql.includes("FROM \"agent_steps\"")) return { rows: [lockedStep] }
-    if (sql.includes("FROM \"agent_items\" AS item")) return { rows: items.map(row => {
+    if (sql.includes("FROM \"agent_items\" AS item")) return { rows: items.filter(row => row.stepId === stepId).map(row => {
       const content = row.content && typeof row.content === "object" && !Array.isArray(row.content) ? row.content as Record<string, unknown> : null
       const data = content?.data && typeof content.data === "object" && !Array.isArray(content.data) ? content.data as Record<string, unknown> : null
       const closed = row.type === "subagent_activity" && !!content && Object.keys(content).sort().join(",") === "data,operation"
@@ -82,7 +104,11 @@ function fixture() {
         activityOperation: row.type === "subagent_activity" ? content?.operation : null, activityContentClosed: closed,
         activityCount: closed ? data?.count : null, activityCompleted: row.type === "subagent_activity" && row.completedAt instanceof Date }
     }) }
-    if (sql.includes("FROM \"agent_events\" AS event")) return { rows: [...events].sort((left, right) => Number(left.sequence) - Number(right.sequence)) }
+    if (sql.includes("FROM \"agent_events\" AS event")) {
+      const ordered = [...events].sort((left, right) => Number(left.sequence) - Number(right.sequence))
+      return { rows: sql.includes('event_item."stepId"=$5') ? ordered.filter(row => row.correlationId === stepId
+        || row.eventItemStepId === stepId || (row.payload && typeof row.payload === "object" && (row.payload as Record<string, unknown>).stepId === stepId)) : ordered }
+    }
     if (sql.startsWith("UPDATE \"agent_steps\"")) return { rows: [], rowCount: 1 }
     return { rows: [], rowCount: 0 }
   }) }
@@ -107,11 +133,16 @@ function addWriterOutputBridge(f: ReturnType<typeof fixture>) {
 }
 
 function addListActivity(f: ReturnType<typeof fixture>, call: Record<string, unknown> = f.call, result: Record<string, unknown> = f.result,
-  toolDone: Record<string, unknown> = f.events.find(row => row.id === "tool-done")!, at = 8, itemId = "activity-item", shiftExisting = true) {
+  toolDone: Record<string, unknown> = f.events.find(row => row.id === "tool-done")!, at = 9, itemId = "activity-item", shiftExisting = true) {
   const callContent = call.content as Record<string, unknown>, callId = String(callContent.toolCallId)
   callContent.toolName = "agent.list"
+  callContent.input = {}
   ;(result.content as Record<string, unknown>).output = { tasks: [] }
   Object.assign(toolDone, { payload: { ...(toolDone.payload as Record<string, unknown>), toolName: "agent.list" } })
+  if (f.events.some(row => row.correlationId === callId && row.itemId === null && row.type === "tool_call.started")) {
+    refreshToolLifecycleMirror(f, callId, "agent.list", "started", null)
+    refreshToolLifecycleMirror(f, callId, "agent.list", "completed", { tasks: [] })
+  }
   if (shiftExisting) for (const row of f.events.filter(row => Number(row.sequence) >= at)) row.sequence = String(Number(row.sequence) + 1)
   const activity = { id: itemId, stepId, taskId: scope.rootTaskId, type: "subagent_activity", status: "completed", phase: "commentary",
     revision: 0, completedAt: new Date(), content: { operation: "list_subagents", data: { count: 1 } } }
@@ -132,22 +163,24 @@ function addSecondListCall(f: ReturnType<typeof fixture>) {
   ;(f.items as Record<string, unknown>[]).push(secondCall, secondResult)
   const modelDone = f.events.find(row => row.id === "model-done")!
   Object.assign(modelDone, { payload: { ...(modelDone.payload as unknown as Record<string, unknown>), toolCallCount: 2 } })
-  const callStart = itemEvent("item.started", "call-start-2", 13, secondCallItemId, "tool_call", `item-started:${secondCallItemId}`, { causationId: "result-done" })
-  const toolStart = event("tool_call.started", "tool-start-2", 14, { correlationId: secondId, itemId: secondCallItemId,
+  const callStart = itemEvent("item.started", "call-start-2", 15, secondCallItemId, "tool_call", `item-started:${secondCallItemId}`, { causationId: "result-done" })
+  const toolStart = event("tool_call.started", "tool-start-2", 16, { correlationId: secondId, itemId: secondCallItemId,
     causationId: callStart.id, idempotencyKey: `turn:${scope.turnId}:event:tool-started:${secondId}`, eventItemType: "tool_call",
     eventItemStepId: stepId, eventItemTaskId: scope.rootTaskId })
-  const callDone = itemEvent("item.completed", "call-done-2", 16, secondCallItemId, "tool_call",
+  const lifecycleStart = toolLifecycleMirror(secondId, "agent.list", "started", 17, null)
+  const callDone = itemEvent("item.completed", "call-done-2", 20, secondCallItemId, "tool_call",
     `tool-call-completed:${secondId}:${secondCallItemId}:1`, { causationId: toolStart.id })
-  const toolDone = event("tool_call.completed", "tool-done-2", 17, { correlationId: secondId, itemId: secondCallItemId,
+  const toolDone = event("tool_call.completed", "tool-done-2", 21, { correlationId: secondId, itemId: secondCallItemId,
     causationId: callDone.id, idempotencyKey: `turn:${scope.turnId}:event:tool-finished:${secondId}`, eventItemType: "tool_call",
     eventItemStepId: stepId, eventItemTaskId: scope.rootTaskId,
     payload: { toolCallId: secondId, toolName: "agent.list", status: "completed", errorCode: null, taskId: scope.rootTaskId } })
-  const resultStart = itemEvent("item.started", "result-start-2", 18, secondResultItemId, "tool_result",
+  const lifecycleDone = toolLifecycleMirror(secondId, "agent.list", "completed", 19, { tasks: [] })
+  const resultStart = itemEvent("item.started", "result-start-2", 22, secondResultItemId, "tool_result",
     `item-started:${secondResultItemId}`, { causationId: toolDone.id })
-  const resultDone = itemEvent("item.completed", "result-done-2", 19, secondResultItemId, "tool_result",
+  const resultDone = itemEvent("item.completed", "result-done-2", 23, secondResultItemId, "tool_result",
     `tool-result-completed:${secondId}:${secondResultItemId}:1`, { causationId: resultStart.id })
-  addListActivity(f, secondCall, secondResult, toolDone, 15, "activity-item-2")
-  f.events.push(callStart, toolStart, callDone, toolDone, resultStart, resultDone)
+  addListActivity(f, secondCall, secondResult, toolDone, 18, "activity-item-2", false)
+  f.events.push(callStart, toolStart, lifecycleStart, lifecycleDone, callDone, toolDone, resultStart, resultDone)
 }
 
 describe("completed interactive discovery tool-batch recovery", () => {
@@ -246,6 +279,11 @@ describe("completed interactive discovery tool-batch recovery", () => {
 
   it.each([
     ["foreign call-item event", (f: ReturnType<typeof fixture>) => { Object.assign(f.events.find(row => row.id === "call-start")!, { userId: "foreign-user" }) }, "tool_batch_item_lifecycle_call_rejected"],
+    ["missing generic lifecycle start mirror", (f: ReturnType<typeof fixture>) => { f.events.splice(f.events.findIndex(row => row.id.startsWith("tool-lifecycle:turn:root-1:call-1:started:")), 1) }, "tool_batch_lifecycle_mirror_rejected"],
+    ["duplicate generic lifecycle completion mirror", (f: ReturnType<typeof fixture>) => { f.events.push({ ...f.events.find(row => row.id.startsWith("tool-lifecycle:turn:root-1:call-1:completed:"))!, sequence: "10" }) }, "tool_batch_lifecycle_mirror_rejected"],
+    ["lifecycle mirror has foreign owner scope", (f: ReturnType<typeof fixture>) => { Object.assign(f.events.find(row => row.id.startsWith("tool-lifecycle:turn:root-1:call-1:completed:"))!, { taskId: "foreign-root" }) }, "tool_batch_lifecycle_mirror_rejected"],
+    ["call ID is reused by another root Step", (f: ReturnType<typeof fixture>) => { f.items.push({ id: "prior-call-item", stepId: "prior-step", taskId: scope.rootTaskId,
+      type: "tool_call", status: "completed", phase: null, revision: 1, content: { toolCallId: callId } }) }, "tool_batch_lifecycle_mirror_rejected"],
     ["wrong tool-start key", (f: ReturnType<typeof fixture>) => { Object.assign(f.events.find(row => row.id === "tool-start")!, { idempotencyKey: "foreign-key" }) }, "tool_batch_item_lifecycle_tool_start_rejected"],
     ["wrong tool-completion task", (f: ReturnType<typeof fixture>) => { Object.assign(f.events.find(row => row.id === "tool-done")!, { payload: { toolCallId: callId, toolName: "jobs.search", status: "completed", errorCode: null, taskId: "foreign-root" } }) }, "tool_batch_item_lifecycle_tool_completion_rejected"],
     ["wrong result-completion revision key", (f: ReturnType<typeof fixture>) => { Object.assign(f.events.find(row => row.id === "result-done")!, { idempotencyKey: `turn:${scope.turnId}:event:tool-result-completed:${callId}:${resultItemId}:2` }) }, "tool_batch_item_lifecycle_result_rejected"],
@@ -347,7 +385,7 @@ describe("completed interactive discovery tool-batch recovery", () => {
 
   it("keeps repeated agent.list calls isolated by their own call key and span", async () => {
     const f = fixture()
-    addListActivity(f, f.call, f.result, f.events.find(row => row.id === "tool-done")!, 8, "activity-item-1", true)
+    addListActivity(f, f.call, f.result, f.events.find(row => row.id === "tool-done")!, 9, "activity-item-1", true)
     addSecondListCall(f)
     await expect(recoverInteractiveDiscoveryCompletedToolBatch({ client: f.client as never, pool: {} as never, lease: f.lease,
       turn: f.turn, rootTaskId: scope.rootTaskId, step: f.step, steps: [f.step], items: f.items.filter(item => item.type !== "subagent_activity"), events: f.events,
@@ -357,11 +395,11 @@ describe("completed interactive discovery tool-batch recovery", () => {
 
   it.each([
     ["second activity reuses the first call key", (f: ReturnType<typeof fixture>) => {
-      addListActivity(f, f.call, f.result, f.events.find(row => row.id === "tool-done")!, 8, "activity-item-1", true); addSecondListCall(f)
+      addListActivity(f, f.call, f.result, f.events.find(row => row.id === "tool-done")!, 9, "activity-item-1", true); addSecondListCall(f)
       Object.assign(f.events.find(row => row.id === "activity-item-2-event")!, { idempotencyKey: `coordination-activity:${scope.sessionId}:${callId}:list_subagents` })
     }],
     ["second activity escapes its call span", (f: ReturnType<typeof fixture>) => {
-      addListActivity(f, f.call, f.result, f.events.find(row => row.id === "tool-done")!, 8, "activity-item-1", true); addSecondListCall(f)
+      addListActivity(f, f.call, f.result, f.events.find(row => row.id === "tool-done")!, 9, "activity-item-1", true); addSecondListCall(f)
       Object.assign(f.events.find(row => row.id === "activity-item-2-event")!, { sequence: "20" })
     }],
   ])("fails closed when repeated agent.list calls lose distinct proof: %s", async (_label, mutate) => {

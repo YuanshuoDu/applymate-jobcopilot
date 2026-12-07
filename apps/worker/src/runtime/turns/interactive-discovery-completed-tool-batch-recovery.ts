@@ -10,6 +10,7 @@ import { lockTurnEngineOpenSession, lockTurnEngineOwnedTurn, type TurnEnginePool
 import { restoreToolCallState } from "./persisted-tool-call-state.js"
 import { parseModelCompletedReceipt } from "./model-completed-receipt.js"
 import { providerResultUnknownTurnInputKind } from "./provider-result-unknown-turn-input.js"
+import { interactiveDiscoveryToolLifecycleMirrorsMatch } from "./interactive-discovery-tool-lifecycle-mirror.js"
 import { interactiveDiscoveryItemEventMatchesScope, interactiveDiscoveryStepEventsMatchChain, interactiveDiscoveryLoadedItemProjectionRejection, proveInteractiveDiscoveryListActivity, proveInteractiveDiscoveryOutputLifecycle, readInteractiveDiscoveryStepCausalProof, safeInteractiveDiscoveryRecoveryReporter, sequence as parseSequence, validId as identifier, type InteractiveDiscoveryCompletedToolBatchProofRejection, type InteractiveDiscoveryRecoveryStage } from "./interactive-discovery-completed-tool-batch-causal-proof.js"
 import type { TurnLease } from "./lease.js"; export type { InteractiveDiscoveryRecoveryStage } from "./interactive-discovery-completed-tool-batch-causal-proof.js"
 export { safeInteractiveDiscoveryRecoveryReporter }
@@ -76,7 +77,6 @@ function proveCompletedToolBatch(input: {
   if (stepStarts.length !== 1 || !stepStart || !scopedEvent(stepStart, "step.started", stepId, `step-started:${stepId}`, scope, null)
     || !exactKeys(stepStartPayload, ["stepId", "ordinal", "taskId"]) || stepStartPayload.stepId !== stepId
     || stepStartPayload.taskId !== scope.rootTaskId || stepStartPayload.ordinal !== step.ordinal || agendaEvent.causationId !== stepStart.id) return reject("tool_batch_step_start_rejected")
-
   const starts = rowsFor(events, "model.started", stepId, `model-started:${stepId}`, scope, stepId)
   const completions = rowsFor(events, "model.completed", stepId, `model-completed:${stepId}`, scope, stepId)
   const usages = rowsFor(events, "model.usage", stepId, `model-usage:${stepId}`, scope, stepId)
@@ -104,7 +104,6 @@ function proveCompletedToolBatch(input: {
   const completionSequence = parseSequence(completed.sequence), usageSequence = parseSequence(usageEvent.sequence)
   if (!startSequence || !agendaSequence || !modelStartSequence || !completionSequence || !usageSequence
     || startSequence >= agendaSequence || agendaSequence >= modelStartSequence || modelStartSequence >= completionSequence || completionSequence >= usageSequence) return reject("tool_batch_model_usage_rejected")
-
   const calls = items.filter(item => item.stepId === stepId && item.type === "tool_call")
   const results = items.filter(item => item.stepId === stepId && item.type === "tool_result")
   const stepItems = stepProofItems
@@ -141,11 +140,10 @@ function proveCompletedToolBatch(input: {
     const recovered = restored.observations.filter(observation => observation.id === `tool-result:${callId}`)
     if (recovered.length !== 1 || !isDeepStrictEqual(object(recovered[0]!.content)?.output, result.output)
       || restored.pending.some(pending => pending.stepId === stepId && pending.call.id === callId)) return reject("tool_batch_result_item_rejected")
-
     const callStarted = [ordered.start!], callCompleted = itemEvents(events, "item.completed", callItem, scope, `tool-call-completed:${callId}:${callItem.id}:1`)
-    const toolStarted: Row[] = rowsFor(events, "tool_call.started", callId, `tool-started:${callId}`, scope, stepId)
+    const toolStarted: Row[] = rowsFor(causalEvents, "tool_call.started", callId, `tool-started:${callId}`, scope, stepId)
       .filter(event => event.itemId === callItem.id || event.correlationId === callId)
-    const toolCompleted: Row[] = rowsFor(events, "tool_call.completed", callId, `tool-finished:${callId}`, scope, stepId)
+    const toolCompleted: Row[] = rowsFor(causalEvents, "tool_call.completed", callId, `tool-finished:${callId}`, scope, stepId)
       .filter(event => event.itemId === callItem.id || event.correlationId === callId)
     const resultStarted = itemEvents(events, "item.started", resultItem, scope, `item-started:${resultItem.id}`)
     const resultCompleted = itemEvents(events, "item.completed", resultItem, scope, `tool-result-completed:${callId}:${resultItem.id}:1`)
@@ -171,6 +169,9 @@ function proveCompletedToolBatch(input: {
     const sequences = [callStartEvent, toolStartEvent, callDoneEvent, toolDoneEvent, resultStartEvent, resultDoneEvent].map(event => parseSequence(event.sequence))
     if (sequences.some(value => value === null) || sequences[0]! <= expectedCauseSequence || callStartEvent.causationId !== expectedCauseId || sequences[0]! >= sequences[1]!
       || sequences[1]! >= sequences[2]! || sequences[2]! >= sequences[3]! || sequences[3]! >= sequences[4]! || sequences[4]! >= sequences[5]!) return reject("tool_batch_causal_chain_rejected")
+    if (!interactiveDiscoveryToolLifecycleMirrorsMatch({ events, loadedItems: items, callItemId: callItem.id as string, scope, callId, toolName,
+      expectedOutput: result.output, canonicalStartedEvent: toolStartEvent, canonicalCompletedEvent: toolDoneEvent, callItemCompletedEvent: callDoneEvent }))
+      return reject("tool_batch_lifecycle_mirror_rejected")
     let activityEvent: Row | undefined
     if (toolName === "agent.list") {
       const activity = proveInteractiveDiscoveryListActivity({ stepItems, loadedItems: items, events: causalEvents, scope, stepId,
@@ -191,7 +192,6 @@ function proveCompletedToolBatch(input: {
   const lastResult = resultCloseEvents.reduce((latest, candidate) => candidate.sequence > latest.sequence ? candidate : latest)
   return { stepId, toolCallCount: calls.length, usage, closeCauseId: lastResult.id, agendaEventId: agendaEvent.id as string }
 }
-
 /** Close only a fully persisted discovery tool batch inside the caller's owner-fenced state transaction. */
 export async function recoverInteractiveDiscoveryCompletedToolBatch(input: {
   readonly client: Client; readonly pool: TurnEnginePool; readonly lease: TurnLease; readonly turn: Row; readonly rootTaskId: string
