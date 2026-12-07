@@ -189,6 +189,12 @@ try {
     pool, leaseMs: input.leaseMs, heartbeatMs: input.heartbeatMs,
     execute: async ({ lease, signal }) => {
       ackPhase("ACK_PHASE_EXECUTE_ENTERED")
+      if (input.pauseAfterClaim === true) {
+        if (mode !== "recover-unknown-ack-lost") throw new Error("fixture_claim_barrier_mode_invalid")
+        process.stdout.write("WORKER_B_CLAIMED\n")
+        const command = await new Promise(resolve => process.stdin.once("data", resolve))
+        if (String(command).trim() !== "continue-unknown-recovery") throw new Error("fixture_claim_barrier_command_invalid")
+      }
       const execution = await runtime.execute({ lease, signal })
       ackPhase("ACK_PHASE_EXECUTE_RETURNED")
       return execution

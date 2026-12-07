@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url"
 import { Pool } from "pg"
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
 import { recoverTurnQueue } from "./recovery-scanner.js"
-import { claimTurnLease } from "./lease.js"
+import { claimTurnLease, releaseTurnLease } from "./lease.js"
 import { recoverProviderResultUnknown } from "./turn-provider-result-unknown-recovery.js"
 import type { TurnJobPayload, TurnLease } from "./lease.js"
 
@@ -217,13 +217,55 @@ describeWithPostgres("provider-unknown recovery before Root rebind on disposable
           AND root."sessionId"=$1 AND root."turnId"=$2 AND root."attemptCount"=1`, [sessionId, started.turnId, originalJob.ownerId])
       expect(oldRoot.rows[0]).toEqual({ expired: true, stillOwnedByOldWorker: true })
       await expect(recoverProviderResultUnknown(pool, activeLease, new Date())).resolves.toBeNull()
-      const afterReclaimStaleAttempt = await pool.query<{ ownerId: string | null; turnStatus: string; receipts: string }>(`SELECT turn."leaseOwnerId" AS "ownerId",turn."status" AS "turnStatus",
+      const afterReclaimStaleAttempt = await pool.query<{ ownerId: string | null; leaseVersion: number; turnStatus: string; receipts: string }>(`SELECT turn."leaseOwnerId" AS "ownerId",turn."leaseVersion",turn."status" AS "turnStatus",
         (SELECT COUNT(*)::text FROM "agent_events" AS event WHERE event."sessionId"=$1 AND event."turnId"=$2
           AND event."type"='agent.plan.provider_result_unknown_receipt') AS "receipts"
         FROM "agent_turns" AS turn WHERE turn."sessionId"=$1 AND turn."id"=$2`, [sessionId, started.turnId])
-      expect(afterReclaimStaleAttempt.rows).toEqual([{ ownerId: null, turnStatus: "queued", receipts: "0" }])
+      expect(afterReclaimStaleAttempt.rows).toEqual([{
+        ownerId: null, leaseVersion: activeLease.leaseVersion + 1, turnStatus: "queued", receipts: "0",
+      }])
 
-      second = startProcess("recover-unknown-ack-lost", { payload: recoveryJob, leaseMs, heartbeatMs, loseTerminalCommitAck: true })
+      second = startProcess("recover-unknown-ack-lost", { payload: recoveryJob, leaseMs, heartbeatMs,
+        loseTerminalCommitAck: true, pauseAfterClaim: true })
+      await waitForLine(second, "WORKER_B_CLAIMED", 30_000)
+      const readClaimedRecovery = async () => {
+        const snapshot = await pool.query<{ ownerId: string | null; leaseVersion: number; leaseStartedAt: Date | null;
+          leaseExpiresAt: Date | null; turnStatus: string; rootStatus: string | null; rootOwner: string | null;
+          rootLeaseExpiresAt: Date | null; rootAttemptCount: number | null; stepId: string | null; stepStatus: string | null;
+          stepError: string | null; modelStarts: string; usages: string; receipts: string }>(`SELECT
+          turn."leaseOwnerId" AS "ownerId",turn."leaseVersion",turn."leaseStartedAt",turn."leaseExpiresAt",turn."status" AS "turnStatus",
+          root."status" AS "rootStatus",root."leaseOwner" AS "rootOwner",root."leaseExpiresAt" AS "rootLeaseExpiresAt",root."attemptCount" AS "rootAttemptCount",
+          step."id" AS "stepId",step."status" AS "stepStatus",step."errorCode" AS "stepError",
+          (SELECT COUNT(*)::text FROM "agent_events" WHERE "sessionId"=$1 AND "turnId"=$2 AND "type"='model.started') AS "modelStarts",
+          (SELECT COUNT(*)::text FROM "agent_events" WHERE "sessionId"=$1 AND "turnId"=$2 AND "type"='model.usage') AS "usages",
+          (SELECT COUNT(*)::text FROM "agent_events" WHERE "sessionId"=$1 AND "turnId"=$2
+            AND "type"='agent.plan.provider_result_unknown_receipt') AS "receipts"
+          FROM "agent_turns" AS turn
+          LEFT JOIN "sub_agent_tasks" AS root ON root."id"=turn."rootTaskId" AND root."sessionId"=turn."sessionId"
+            AND root."turnId"=turn."id" AND root."parentTaskId" IS NULL
+          LEFT JOIN LATERAL (SELECT "id","status","errorCode" FROM "agent_steps" AS candidate
+            WHERE candidate."sessionId"=turn."sessionId" AND candidate."turnId"=turn."id" AND candidate."taskId"=root."id"
+            ORDER BY candidate."ordinal" DESC,candidate."attempt" DESC LIMIT 1) AS step ON TRUE
+          WHERE turn."sessionId"=$1 AND turn."id"=$2 AND turn."userId"=$3`, [sessionId, started.turnId, userId])
+        if (snapshot.rows.length !== 1) throw new Error("Claimed recovery snapshot is unavailable")
+        return snapshot.rows[0]!
+      }
+      const claimedBeforeStaleOwner = await readClaimedRecovery()
+      expect(claimedBeforeStaleOwner).toMatchObject({ ownerId: recoveryJob.ownerId,
+        turnStatus: "in_progress", rootStatus: "running", rootOwner: originalJob.ownerId, rootAttemptCount: 1,
+        stepStatus: "streaming", modelStarts: "1", usages: "0", receipts: "0" })
+      expect(claimedBeforeStaleOwner.leaseVersion).toBe(afterReclaimStaleAttempt.rows[0]!.leaseVersion + 1)
+      if (claimedBeforeStaleOwner.ownerId === activeLease.ownerId || !claimedBeforeStaleOwner.leaseStartedAt
+        || !claimedBeforeStaleOwner.leaseExpiresAt || claimedBeforeStaleOwner.leaseExpiresAt.getTime() <= Date.now()
+        || !claimedBeforeStaleOwner.rootLeaseExpiresAt || claimedBeforeStaleOwner.rootLeaseExpiresAt.getTime() > Date.now()) {
+        throw new Error("Worker B's exact lease or the held Step could not be verified")
+      }
+      await expect(recoverProviderResultUnknown(pool, activeLease, new Date())).resolves.toBeNull()
+      await expect(releaseTurnLease(pool, activeLease, "queued", new Date())).resolves.toBe(false)
+      const claimedAfterStaleOwner = await readClaimedRecovery()
+      expect(claimedAfterStaleOwner).toEqual(claimedBeforeStaleOwner)
+      expect(first.lines.filter(line => line === "PROVIDER_STREAM_ENTERED")).toHaveLength(1)
+      if (!second.stdin.write("continue-unknown-recovery\n")) throw new Error("Worker B recovery barrier could not be released")
       const resultLine = await waitForLine(second, "ACK_LOST_RESULT ", 30_000)
       expect(JSON.parse(resultLine.slice("ACK_LOST_RESULT ".length))).toEqual({
         errorCode: "provider_result_unknown_recovery_commit_unconfirmed", modelFactoryCalls: 0,
