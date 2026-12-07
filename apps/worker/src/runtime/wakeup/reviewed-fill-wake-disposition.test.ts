@@ -14,6 +14,7 @@ vi.mock("../../queue/settled-approved-fill-dependency-park.js", async () => {
 })
 
 import { createGenericWakeupPager, deferProtectedReviewedSubmitWake, observeProtectedReviewedSubmitWake, readReviewedFillWakeDisposition } from "./reviewed-fill-wake-disposition.js"
+import type { AgentTurnWakeupPayload } from "./types.js"
 
 const identity = { userId: "owner", sessionId: "session", fillTurnId: "fill", rootTaskId: "root",
   applicationTaskId: "application", approvalId: "application-fill:application:fill",
@@ -112,11 +113,31 @@ describe("reviewed Fill wake disposition", () => {
     ]))
   })
 
+  it("resumes only the exact current approval wake after a settled dependency park", async () => {
+    const parkedRoot = { ...root, status: "waiting", result: dependency }
+    const wake: AgentTurnWakeupPayload = { eventId: "wake_event", sessionId: identity.sessionId, turnId: identity.fillTurnId,
+      itemId: identity.itemId, waitKind: "approval", waitId: identity.approvalId, toolCallId: identity.toolCallId,
+      status: "approved", nextTurnRevision: 9 }
+    const client = ownedClient(parkedRoot).client
+
+    await expect(readReviewedFillWakeDisposition(client, identity, wake)).resolves.toBe("ordinary")
+    await expect(deferProtectedReviewedSubmitWake(client, wake, identity.userId, identity.rootTaskId)).resolves.toBeNull()
+    await expect(readReviewedFillWakeDisposition(client, identity, { ...wake, nextTurnRevision: 10 })).resolves.toBe("parked")
+    await expect(readReviewedFillWakeDisposition(client, identity, { ...wake, sessionId: "foreign_session" })).resolves.toBe("parked")
+    await expect(readReviewedFillWakeDisposition(ownedClient({ ...parkedRoot, turnSource: "automation" }).client, identity, wake))
+      .resolves.toBe("parked")
+    await expect(readReviewedFillWakeDisposition(ownedClient({ ...parkedRoot, turnExecutionMode: "legacy" }).client, identity, wake))
+      .resolves.toBe("parked")
+    await expect(readReviewedFillWakeDisposition(ownedClient({ ...parkedRoot, turnStatus: "waiting_for_user" }).client, identity, wake))
+      .resolves.toBe("parked")
+    expect(control.calls).toHaveLength(7)
+  })
+
   it("defers only an exact parked submit candidate", async () => {
     const payload = { eventId: "wake-event", sessionId: "session", turnId: "fill", itemId: identity.itemId,
       waitKind: "approval" as const, waitId: identity.approvalId, toolCallId: identity.toolCallId,
       status: "approved" as const, nextTurnRevision: 9 }
-    await expect(observeProtectedReviewedSubmitWake(ownedClient({ ...root, status: "waiting", result: dependency }).client,
+    await expect(observeProtectedReviewedSubmitWake(ownedClient({ ...root, status: "waiting", result: dependency, turnRevision: 10 }).client,
       payload, "owner", "root")).resolves.toMatchObject({ status: "deferred" })
     await expect(observeProtectedReviewedSubmitWake(ownedClient().client, payload, "owner", "root")).resolves.toBeNull()
     await expect(observeProtectedReviewedSubmitWake(ownedClient().client, { ...payload, waitId: "ordinary" }, "owner", "root"))

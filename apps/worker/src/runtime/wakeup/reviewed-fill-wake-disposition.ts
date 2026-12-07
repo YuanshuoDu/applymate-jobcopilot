@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto"
 import type { PoolClient } from "pg"
-import { readSettledApprovedFillDependencyPark, readReviewedFillDependencyResult } from "../../queue/settled-approved-fill-dependency-park.js"
-import type { ReviewedFillDependencyIdentity } from "../../queue/settled-approved-fill-dependency-park.js"
+import { readSettledApprovedFillDependencyPark, readReviewedFillDependencyResult, type ReviewedFillDependencyIdentity } from "../../queue/settled-approved-fill-dependency-park.js"
 import { TerminalWakeupError } from "../wait-settlement.js"
 import { readReviewedFillMarker, withWakeupTransaction, type SettledFillWakeHint } from "./settled-fill-hold.js"
 import { AGENT_TURN_WAKEUP_TOPIC, exactWakeKeys, isExactWakeEnvelope, isReviewedSubmitWakeCandidate, readWakeCursor, readWakeRecord,
@@ -10,8 +9,7 @@ import { AGENT_TURN_WAKEUP_TOPIC, exactWakeKeys, isExactWakeEnvelope, isReviewed
 
 type Client = Pick<PoolClient, "query">
 type Pool = Readonly<{ connect: () => Promise<PoolClient> }>
-type Row = Record<string, unknown>
-type WakeSweep = Readonly<{ through: WakeCursor; after?: WakeCursor }>
+type Row = Record<string, unknown>; type WakeSweep = Readonly<{ through: WakeCursor; after?: WakeCursor }>
 const genericCursor = new WeakMap<object, WakeSweep>()
 const MAX_GENERIC_WAKEUP_PAGES = 16
 const HANDOFF_TOPIC = "application.submit.enqueue-handoff.v1"
@@ -20,9 +18,7 @@ const HEX_256 = /^[a-f0-9]{64}$/
 const HANDOFF_FIELDS = ["schemaVersion","userId","sessionId","fillTurnId","applicationTaskId","jobId","approvalId","decisionEventId","scopeHash","approvedTurnRevision"]
 export const DEFAULT_WAKEUP_BATCH_SIZE = 10, DEFAULT_WAKEUP_POLL_MS = 1_000
 export type WakeupRowOutcome = "published" | "deferred" | "protected_deferred" | "retry" | "skipped"
-export type ReviewedFillWakeIdentity = Pick<ReviewedFillDependencyIdentity,
-  "userId" | "sessionId" | "fillTurnId" | "rootTaskId" | "applicationTaskId" | "approvalId">
-  & Readonly<{ itemId: string; toolCallId: string }>
+export type ReviewedFillWakeIdentity = Pick<ReviewedFillDependencyIdentity, "userId" | "sessionId" | "fillTurnId" | "rootTaskId" | "applicationTaskId" | "approvalId"> & Readonly<{ itemId: string; toolCallId: string }>
 export type ReviewedFillWakeDisposition = "ordinary" | "parked" | "handoff_pending" | "blocked"
 
 export function isExactReviewedSubmitWakeCandidate(payload: AgentTurnWakeupPayload): boolean {
@@ -133,8 +129,12 @@ export async function readReviewedFillWakeDisposition(
   if (dependency || resultStatus === "waiting_for_dependency" || root.status === "waiting") {
     if (!dependency || !authorizedTask(task) || (root.status !== "waiting" && root.status !== "running")) return "blocked"
     const proof = await readSettledApprovedFillDependencyPark(client, { ...identity, jobId: String(task.jobId) }, root.result)
+    const currentApproval = !!wake && isExactReviewedSubmitWakeCandidate(wake)
+      && wake.sessionId === identity.sessionId && wake.turnId === identity.fillTurnId && wake.waitId === identity.approvalId
+      && wake.itemId === identity.itemId && wake.toolCallId === identity.toolCallId && wake.nextTurnRevision === root.turnRevision
+      && root.status === "waiting" && root.turnStatus === "waiting_for_approval" && root.turnSource === "user" && root.turnExecutionMode === "canonical_task_graph"
     return proof && proof.stepCount === dependency.stepCount && proof.toolCallCount === dependency.toolCallCount
-      ? "parked" : "blocked"
+      ? currentApproval ? "ordinary" : "parked" : "blocked"
   }
   if (root.status !== "running" && root.status !== "waiting_for_user") return "blocked"
   if (authorizedTask(task)) return root.result === null || ordinaryApprovalResult(root.result, identity.approvalId) ? "ordinary" : "blocked"

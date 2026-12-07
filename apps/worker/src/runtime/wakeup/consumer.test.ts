@@ -370,7 +370,7 @@ describe("Agent wakeup consumer", () => {
 
   it.each([
     { lane: "ordinary approval", active: true, authorized: true, consumed: false, outcome: "resumed" },
-    { lane: "settled dependency", active: false, authorized: true, consumed: true, outcome: "deferred" },
+    { lane: "settled dependency with current approval", active: false, authorized: true, consumed: true, outcome: "resumed" },
     { lane: "unproven dependency", active: false, authorized: true, consumed: false, outcome: "blocked" },
     { lane: "dependency before submit intent", active: false, authorized: false, consumed: true, outcome: "blocked" },
   ])("separates the same approved submit wake at the original Root for $lane", async ({ active, authorized, consumed, outcome }) => {
@@ -401,6 +401,7 @@ describe("Agent wakeup consumer", () => {
         expect(params).toEqual([identity.rootTaskId, sessionId, turnId, identity.userId])
         return [{ ...cleared, id: identity.rootTaskId, sessionId, turnId, rootTaskId: identity.rootTaskId, parentTaskId: null,
           role: "orchestrator", taskType: "root", attemptCount: 1, depth: 0, completedAt: null,
+          turnSource: "user", turnExecutionMode: "canonical_task_graph", turnStatus: turn.status, turnRevision: turn.revision,
           status: rootTaskStatusFromTurnResult(engineResult), result: { ...engineResult, finalItemId: null } }]
       }
       if (sql.includes('SELECT "id","userId","jobId","sessionId","fillTurnId","fillTurnSessionId","fillTurnUserId"')
