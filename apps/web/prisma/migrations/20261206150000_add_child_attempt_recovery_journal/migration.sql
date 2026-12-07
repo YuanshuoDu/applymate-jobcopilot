@@ -38,6 +38,9 @@ CREATE TABLE "agent_child_attempt_recovery_journals" (
   CONSTRAINT "agent_child_attempt_recovery_journals_attempt_check" CHECK (
     "taskAttempt" > 0 AND "stepAttempt" > 0 AND "turnLeaseVersion" >= 0
   ),
+  CONSTRAINT "agent_child_attempt_recovery_journals_task_is_child_check" CHECK (
+    "taskId" <> "rootTaskId"
+  ),
   CONSTRAINT "agent_child_attempt_recovery_journals_identity_key" UNIQUE (
     "userId", "sessionId", "turnId", "rootTaskId", "taskId", "taskAttempt",
     "leaseOwnerId", "turnLeaseVersion", "stepId", "stepAttempt", "modelStartedEventId"

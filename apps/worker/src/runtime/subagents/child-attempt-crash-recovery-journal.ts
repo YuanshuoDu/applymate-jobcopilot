@@ -76,7 +76,7 @@ function identity(value: unknown): JournalIdentity | null {
   if (!item || !exact(item, JOURNAL_IDENTITY_KEYS)
     || !["userId", "sessionId", "turnId", "rootTaskId", "taskId", "leaseOwnerId", "stepId", "modelStartedEventId"].every(key => key in item)) return null
   if (!["userId", "sessionId", "turnId", "rootTaskId", "taskId", "leaseOwnerId", "stepId", "modelStartedEventId"].every(key => id(item[key]))
-    || !integer(item.taskAttempt, 1) || !integer(item.stepAttempt, 1) || !integer(item.turnLeaseVersion, 0)) return null
+    || item.taskId === item.rootTaskId || !integer(item.taskAttempt, 1) || !integer(item.stepAttempt, 1) || !integer(item.turnLeaseVersion, 0)) return null
   return item as unknown as JournalIdentity
 }
 

@@ -120,6 +120,12 @@ describePg("child attempt journal PostgreSQL ACL prototype", () => {
 
   it("rejects incomplete typed records and retains evidence when a journal delete is attempted", async () => {
     const journalId = `journal-${suffix}`
+    await expect(admin!.query(`INSERT INTO "${schema}"."agent_child_attempt_recovery_journals"
+      ("id", "schemaVersion", "throughSequence", "userId", "sessionId", "turnId", "rootTaskId", "taskId", "taskAttempt",
+       "leaseOwnerId", "turnLeaseVersion", "stepId", "stepAttempt", "modelStartedEventId")
+      VALUES ($1, 'agent-harness.v2.child-attempt-recovery.v1', 0, 'user-a', 'session-a', 'turn-a', 'root-a',
+        'root-a', 1, 'child-worker-a', 0, 'step-a', 1, $2)`, [`root-journal-${suffix}`, `root-event-${suffix}`]))
+      .rejects.toMatchObject({ code: "23514" })
     await admin!.query(`INSERT INTO "${schema}"."agent_child_attempt_recovery_journals"
       ("id", "schemaVersion", "throughSequence", "userId", "sessionId", "turnId", "rootTaskId", "taskId", "taskAttempt",
        "leaseOwnerId", "turnLeaseVersion", "stepId", "stepAttempt", "modelStartedEventId")

@@ -36,6 +36,13 @@ describe("untrusted child attempt recovery journal projection", () => {
     expect(result?.sequenceProof.throughSequence).toBe(2)
   })
 
+  it("rejects a consistently matching Root identity as child evidence", () => {
+    const rootIdentity = { ...identity, taskId: identity.rootTaskId }
+    const rootHeader = { ...parent, ...rootIdentity }
+
+    expect(projectUntrustedChildAttemptCrashRecoveryJournal([rootHeader], [raw(1, "checkpoint_pre_provider")], rootIdentity)).toBeNull()
+  })
+
   it.each([
     ["duplicate parent", [parent, parent], [raw(1, "checkpoint_pre_provider")]],
     ["missing entries", [parent], []],
