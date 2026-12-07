@@ -43,7 +43,6 @@ const reviewedGoal = "FULL_LOOP_REVIEWED_SOURCE: produce and review a selected-j
 const reviewedLetter = "SYNTHETIC REVIEWED COVER LETTER — isolated fill only."
 const reviewedDestination = "https://boards.greenhouse.io/example-reviewed/jobs/1"
 const reviewedMultipartDestination = "https://boards.greenhouse.io/example-reviewed-native/jobs/1"
-const reviewedSuccessDestination = "https://boards.greenhouse.io/example-reviewed-success/jobs/1"
 const reviewedBridgeSecret = `full-loop-reviewed-bridge-${runId}`
 const reviewedBridgeSocket = join(tmpdir(), `am-${runId.slice(0, 16)}-rf.sock`)
 const workbenchRecoverySocket = join(tmpdir(), `am-${runId.slice(0, 16)}-sr.sock`)
@@ -753,7 +752,7 @@ async function fixtureAccountingPublicKey(child: Child): Promise<FixtureAccounti
   throw new Error("reviewed_accounting_public_key_timeout")
 }
 
-function spawnFixture(mode: "site" | "worker" | "reviewed-held-worker" | "reviewed-browser-probe" | "reviewed-submit-worker" | "reviewed-submit-step-origin-worker" | "reviewed-pre-intent-worker"
+function spawnFixture(mode: "site" | "worker" | "reviewed-held-worker" | "reviewed-browser-probe" | "reviewed-submit-worker" | "reviewed-submit-step-origin-worker" | "reviewed-submit-held-step-origin-worker" | "reviewed-pre-intent-worker"
   | "workbench-submit-recovery-publisher" | "parked-settled-fill-worker" | "reviewed-multipart-original-worker"
   | "reviewed-active-recovery-worker"
   | "reviewed-terminal-only-pre-intent-worker" | "reviewed-terminal-only-claim-worker" | "reviewed-terminal-only-claim-crash-worker",
@@ -800,7 +799,8 @@ function spawnFixture(mode: "site" | "worker" | "reviewed-held-worker" | "review
       ...(mode !== "site" ? {
         APPLICATION_TASK_FULL_LOOP_USER_ID: workerUserId ?? (reviewedWitness === "parked-settled" || mode === "parked-settled-fill-worker" ? parkedSettledCandidate.userId
           : reviewedWitness === "submit-recovery" ? submitRecoveryCandidate.userId
-          : mode === "reviewed-submit-worker" || mode === "reviewed-submit-step-origin-worker" || mode === "reviewed-multipart-original-worker" || mode === "reviewed-active-recovery-worker" ? multipartCandidate.userId
+          : mode === "reviewed-submit-worker" || mode === "reviewed-submit-step-origin-worker" || mode === "reviewed-submit-held-step-origin-worker"
+            || mode === "reviewed-multipart-original-worker" || mode === "reviewed-active-recovery-worker" ? multipartCandidate.userId
           : terminalOnlyWorker ? (restartCandidate ?? preIntentCandidate).userId
           : mode === "reviewed-pre-intent-worker"
             ? (reviewedWitness === "post-intent" ? postIntentCandidate : restartCandidate ?? preIntentCandidate).userId : ids.user),
@@ -5609,8 +5609,8 @@ async function startReviewedSource(label: ReviewedFillLabel | "denied"): Promise
   reviewedScopes.push(scope)
   await testDb.job.create({ data: {
     id: scope.jobId, userId, company: "ApplyMate Synthetic Fixture Employer", role: "Software Engineer", location: "Dublin",
-    url: label === "multipart" || label === "parked-settled" ? reviewedMultipartDestination
-      : label === "active-recovery" ? reviewedSuccessDestination : reviewedDestination,
+    url: label === "multipart" || label === "parked-settled" || label === "active-recovery"
+      ? reviewedMultipartDestination : reviewedDestination,
     description: "Synthetic selected-job description for isolated reviewed form-fill testing.",
     keywords: "TypeScript", score: 92, workflowState: "ready_to_apply", status: "saved",
   } })
@@ -7763,6 +7763,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       await stopFixture(previousWorker)
       expect(previousWorker.exitCode).toBe(0)
     }
+    if (!reviewedBrowserContained) await witnessBrowserContainment()
     worker = spawnFixture("worker", "pre-intent", undefined, undefined, activeRecoveryCandidate.userId)
     await waitLine(worker, "WORKER_READY", 90_000)
     worker.stdin?.write("start-reviewed-wakeups\n")
@@ -7910,7 +7911,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         return stats.reviewedMaterialExactCount > before.reviewedMaterialExactCount ? stats : null
       }, 20_000)
       expect(after.submitCount).toBe(before.submitCount)
-      expect(after.reviewedSuccessGetCount).toBeGreaterThan(before.reviewedSuccessGetCount)
+      expect(after.reviewedGetCount).toBeGreaterThan(before.reviewedGetCount)
       await assertNoReviewedSubmit(sessionId, applicationTaskId)
 
       const { GET: getApproval } = await import("@/app/api/agent/sessions/[id]/approvals/[approvalId]/route")
@@ -7921,6 +7922,19 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       const receiptNonce = jsonString(await jsonResponse(nonceResponse), "receiptNonce")
       if (!receiptNonce) throw new Error("reviewed_submit_receipt_nonce_missing")
       expect(receiptNonce.length).toBeGreaterThan(20)
+      const fillWorker = worker
+      if (!fillWorker) throw new Error("reviewed_fill_worker_unavailable_before_submit")
+      await stopFixture(fillWorker, { requireGraceful: true })
+      expect(fillWorker.exitCode).toBe(0)
+      expect(await testDb.agentTurn.findFirstOrThrow({ where: { id: fillTurnId, userId, sessionId },
+        select: { status: true, leaseOwnerId: true, leaseStartedAt: true, leaseExpiresAt: true } }))
+        .toEqual({ status: "waiting_for_approval", leaseOwnerId: null, leaseStartedAt: null, leaseExpiresAt: null })
+      worker = spawnFixture("reviewed-submit-held-step-origin-worker", "pre-intent", undefined, undefined, userId)
+      await waitLine(worker, "WORKER_READY", 90_000)
+      const submitWorkerCommands = worker.stdin
+      if (!submitWorkerCommands) throw new Error("reviewed_submit_worker_command_unavailable")
+      submitWorkerCommands.write(`arm-reviewed-multipart-final ${fillTurnId}\n`)
+      await waitLine(worker, "REVIEWED_MULTIPART_FINAL_ARMED")
       const { POST: approvalAction } = await import("@/app/api/agent/sessions/[id]/actions/route")
       const submitDecision = await approvalAction(apiRequest(`/api/agent/sessions/${sessionId}/actions`, scenario.token, "POST", {
         type: "approval_response", approvalId: submit.id, decision: "approved", receiptNonce,
@@ -7935,6 +7949,23 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       if (!workerTaskId) throw new Error("reviewed_submit_worker_task_missing")
       const constraintHash = jsonString(submitOutbox.payload, "constraintHash")
       if (!constraintHash) throw new Error("reviewed_submit_constraint_hash_missing")
+      submitWorkerCommands.write("start-reviewed-wakeups\n")
+      await waitLine(worker, "REVIEWED_WAKEUP_CONSUMER_READY")
+      await waitLine(worker, "REVIEWED_MULTIPART_FINAL_HELD", 120_000)
+      const receiverCommands = site?.stdin
+      if (!site || !receiverCommands || exited(site)) throw new Error("reviewed_multipart_receiver_unavailable")
+      receiverCommands.write("arm-reviewed-multipart-receiver\n")
+      await waitLine(site, "REVIEWED_MULTIPART_RECEIVER_ARMED")
+      submitWorkerCommands.write("start-reviewed-multipart-apply\n")
+      const capture = await waitLine(worker, "REVIEWED_MULTIPART_CAPTURE", 60_000)
+      expect(capture).toBe("REVIEWED_MULTIPART_CAPTURE bound")
+      expect(worker.lines).toContain("REVIEWED_MULTIPART_TRANSPORT_SELECTION selected")
+      await Promise.all([waitLine(site, "REVIEWED_MULTIPART_RECEIVER_ACCEPTED"),
+        waitLine(worker, "REVIEWED_MULTIPART_START_ACKNOWLEDGED"), waitLine(worker, "REVIEWED_MULTIPART_RECEIPT_OBSERVING")])
+      expect(await requestFixtureStats()).toMatchObject({ reviewedReceiverRequestCount: before.reviewedReceiverRequestCount + 1,
+        reviewedReceiverAcceptedCount: before.reviewedReceiverAcceptedCount + 1, reviewedReceiverReceiptCount: before.reviewedReceiverReceiptCount })
+      receiverCommands.write("release-reviewed-multipart-receipt\n")
+      await waitLine(worker, "REVIEWED_MULTIPART_RECEIPT_VERIFIED")
       const terminalProofs = await waitForSubmissionTerminalProof({ taskId: applicationTaskId, userId, jobId, sessionId,
         fillTurnId, workerTaskId, approvalId: submit.id, constraintHash, submitOutboxId: submitOutbox.id }, 120_000)
       const terminalData = jsonRecord(terminalProofs[0]?.data)
@@ -7962,10 +7993,13 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       expect(submitResolutionEvents[0]?.payload).toMatchObject({ waitKind: "approval", waitId: submit.id, itemId: submitWaitItemId,
         turnId: fillTurnId, toolCallId: submit.toolCallId, status: "approved" })
       const submittedStats = await requestFixtureStats()
-      expect(submittedStats.reviewedSuccessSubmitCount).toBe(1)
+      expect(submittedStats.reviewedReceiverRequestCount - before.reviewedReceiverRequestCount).toBe(1)
+      expect(submittedStats.reviewedReceiverAcceptedCount - before.reviewedReceiverAcceptedCount).toBe(1)
+      expect(submittedStats.reviewedReceiverReceiptCount - before.reviewedReceiverReceiptCount).toBe(1)
       expect(submittedStats.reviewedSubmitCount).toBe(0)
       expect(submittedStats.blocked).toEqual([])
 
+      submitWorkerCommands.write("release-reviewed-multipart-final\n")
       await waitLine(worker!, "ACTIVE_REVIEWED_FILL_FINAL_HELD", 120_000)
       const liveTurn = await testDb.agentTurn.findFirstOrThrow({ where: { id: fillTurnId, userId, sessionId } })
       const rootTaskId = liveTurn.rootTaskId
@@ -8069,7 +8103,10 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       expect(await testDb.agentApproval.count({ where: { userId, sessionId, type: "submit_application" } })).toBe(1)
       expect(await testDb.applicationTaskEvent.count({ where: { taskId: applicationTaskId, type: "submission_terminal_observed", actor: "worker" } })).toBe(1)
       expect(await testDb.submissionAttempt.count({ where: { userId, jobId } })).toBe(1)
-      expect((await requestFixtureStats()).reviewedSuccessSubmitCount).toBe(1)
+      const finalStats = await requestFixtureStats()
+      expect(finalStats.reviewedReceiverRequestCount - before.reviewedReceiverRequestCount).toBe(1)
+      expect(finalStats.reviewedReceiverAcceptedCount - before.reviewedReceiverAcceptedCount).toBe(1)
+      expect(finalStats.reviewedReceiverReceiptCount - before.reviewedReceiverReceiptCount).toBe(1)
 
       const previousKeyId = process.env.REVIEWED_FILL_ACCOUNTING_PUBLIC_KEY_ID
       const previousPublicKey = process.env.REVIEWED_FILL_ACCOUNTING_PUBLIC_KEY
