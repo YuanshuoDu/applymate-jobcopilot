@@ -465,7 +465,10 @@ function durableCompositionPool(input: {
         return response<T>(state.outbox.filter(item => String(item.idempotencyKey) === String(params[0])))
       }
       if (sql.includes('SELECT dispatch."id", dispatch."aggregateId", dispatch."payload", dispatch."attemptCount"') && sql.includes('FROM "agent_outbox" AS dispatch')) {
-        return response<T>(state.outbox.filter(item => String(item.topic) === String(params[0]) && item.publishedAt == null).map(item => ({ id: item.id, aggregateId: item.aggregateId, userId: state.session.userId, payload: item.payload, attemptCount: item.attemptCount })))
+        return response<T>(state.outbox.filter(item => String(item.id) === String(params[0])
+          && String(item.aggregateId) === String(params[1]) && String(item.topic) === String(params[2])
+          && state.session.userId === params[3] && item.publishedAt == null)
+          .map(item => ({ id: item.id, aggregateId: item.aggregateId, userId: state.session.userId, payload: item.payload, attemptCount: item.attemptCount })))
       }
       if (sql.includes('SELECT dispatch."id" FROM "agent_outbox" AS dispatch')) {
         return response<T>(state.outbox.filter(item => String(item.id) === String(params[0]) && String(item.aggregateId) === String(params[1]) && String(item.topic) === String(params[2]) && item.publishedAt == null).map(item => ({ id: item.id })))
@@ -503,7 +506,7 @@ describe("production Worker bootstrap", () => {
     let published = false
     const calls: string[] = []
     const client = {
-      query: vi.fn(async (sql: string) => {
+      query: vi.fn(async (sql: string, params: readonly unknown[] = []) => {
         calls.push(sql)
         if (sql === "BEGIN" || sql === "COMMIT" || sql === "ROLLBACK") return { rows: [], rowCount: 1 }
         if (sql.includes("has_function_privilege")) return { rows: [{ enabled: false }], rowCount: 1 }
@@ -513,7 +516,9 @@ describe("production Worker bootstrap", () => {
           return published ? { rows: [], rowCount: 0 } : { rows: [{ id: "dispatch_1", aggregateId: payload.sessionId, userId: "user_dispatch" }], rowCount: 1 }
         }
         if (sql.includes('SELECT dispatch."id", dispatch."aggregateId", dispatch."payload", dispatch."attemptCount"')) {
-          return published ? { rows: [], rowCount: 0 } : { rows: [{ id: "dispatch_1", aggregateId: payload.sessionId, userId: "user_dispatch", payload, attemptCount: 4 }], rowCount: 1 }
+          const matches = String(params[0]) === "dispatch_1" && String(params[1]) === payload.sessionId
+            && params[2] === "agent.turn.dispatch" && params[3] === "user_dispatch" && !published
+          return matches ? { rows: [{ id: "dispatch_1", aggregateId: payload.sessionId, userId: "user_dispatch", payload, attemptCount: 4 }], rowCount: 1 } : { rows: [], rowCount: 0 }
         }
         if (sql.includes('SELECT session."id" FROM "agent_sessions"')) return { rows: [{ id: payload.sessionId }], rowCount: 1 }
         if (sql.includes('SELECT dispatch."id" FROM "agent_outbox"')) return published ? { rows: [], rowCount: 0 } : { rows: [{ id: "dispatch_1" }], rowCount: 1 }

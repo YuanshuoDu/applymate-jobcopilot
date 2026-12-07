@@ -337,7 +337,7 @@ describe("Turn recovery scanner", () => {
     expect(addedJobIds).toEqual([turnJobId("turn:1", 0), turnJobId("turn:1", 2)])
     expect(addedJobIds.every((id) => !id.includes(":"))).toBe(true)
     expect(queue.add).toHaveBeenCalledWith("turn", expect.anything(), expect.objectContaining({ jobId: turnJobId("turn:1", 2) }))
-    expect(client.query.mock.calls.filter(([sql]) => sql.includes('UPDATE "agent_outbox"') && sql.includes('WHERE "id" = $1 AND "publishedAt" IS NULL')).length).toBeGreaterThanOrEqual(2)
+    expect(client.query.mock.calls.filter(([sql]) => sql.includes('UPDATE "agent_outbox"') && sql.includes('WHERE "id" = $1 AND "aggregateId" = $2 AND "topic" = $3 AND "publishedAt" IS NULL')).length).toBeGreaterThanOrEqual(2)
   })
 
   it("re-enqueues pending DB intents with a deterministic BullMQ job id", async () => {
@@ -357,7 +357,7 @@ describe("Turn recovery scanner", () => {
     await expect(dispatchPendingTurnOutbox(fake.pool, queue)).rejects.toThrow("redis unavailable")
     const failure = fake.calls.find(([sql]) => sql.includes('SET "attemptCount" = "attemptCount" + 1'))
     expect(failure?.[0]).toContain('"publishedAt" = CASE WHEN $3 THEN CURRENT_TIMESTAMP ELSE "publishedAt" END')
-    expect(failure?.[1]).toEqual(["outbox_1", "queue_add_failed", false])
+    expect(failure?.[1]).toEqual(["outbox_1", "queue_add_failed", false, "session_1", "agent.turn.dispatch"])
   })
 
   it("keeps the generation unchanged when publish bookkeeping fails after enqueue", async () => {
@@ -365,10 +365,13 @@ describe("Turn recovery scanner", () => {
     const client = {
       query: vi.fn(async (sql: string, params?: unknown[]) => {
         calls.push([sql, params])
-        if (sql.includes('FROM "agent_outbox"') && sql.includes("SELECT")) return { rows: [{ id: "outbox_1", payload: { turnId: "turn_1", sessionId: "session_1", ownerId: "owner_1" }, attemptCount: 4 }], rowCount: 1 }
+        if (sql.includes("has_function_privilege")) return { rows: [{ enabled: false }], rowCount: 1 }
+        if (sql.includes('ORDER BY dispatch."createdAt" ASC')) return { rows: [{ id: "outbox_1", aggregateId: "session_1", userId: "user_1" }], rowCount: 1 }
+        if (sql.includes('SELECT dispatch."id", dispatch."aggregateId", dispatch."payload", dispatch."attemptCount", session."userId"')) return { rows: [{ id: "outbox_1", aggregateId: "session_1", userId: "user_1", payload: { turnId: "turn_1", sessionId: "session_1", ownerId: "owner_1" }, attemptCount: 4 }], rowCount: 1 }
         if (sql.includes('WHERE turn."id" = $1') && sql.includes("FOR UPDATE OF turn, turnSession")) return { rows: [{ id: "turn_1" }], rowCount: 1 }
-        if (sql.includes('WHERE "id" = $1 AND "publishedAt" IS NULL')) throw new Error("database unavailable")
+        if (sql.includes('WHERE "id" = $1 AND "aggregateId" = $2 AND "topic" = $3 AND "publishedAt" IS NULL')) throw new Error("database unavailable")
         if (sql.includes('FROM "agent_sessions"')) return { rows: [{ id: "session_1" }], rowCount: 1 }
+        if (sql.includes('FROM "agent_outbox"') && sql.includes("SELECT")) return { rows: [{ id: "outbox_1", payload: { turnId: "turn_1", sessionId: "session_1", ownerId: "owner_1" }, attemptCount: 4 }], rowCount: 1 }
         return { rows: [], rowCount: 1 }
       }),
       release: vi.fn(),
@@ -385,11 +388,14 @@ describe("Turn recovery scanner", () => {
     const client = {
       query: vi.fn(async (sql: string, params?: unknown[]) => {
         calls.push([sql, params])
+        if (sql.includes("has_function_privilege")) return { rows: [{ enabled: false }], rowCount: 1 }
+        if (sql.includes('ORDER BY dispatch."createdAt" ASC')) return { rows: [{ id: "dispatch_1", aggregateId: "session_1", userId: "user_1" }], rowCount: 1 }
+        if (sql.includes('SELECT dispatch."id", dispatch."aggregateId", dispatch."payload", dispatch."attemptCount", session."userId"')) return { rows: [{ id: "dispatch_1", aggregateId: "session_1", userId: "user_1", payload: { turnId: "turn_1", sessionId: "session_1", ownerId: "owner_2" }, attemptCount: 1 }], rowCount: 1 }
         if (sql.includes("WITH stale")) return { rows: [{ id: "turn_1", sessionId: "session_1", leaseVersion: 2 }], rowCount: 1 }
         if (sql.includes('FROM "agent_turns" AS turn') && sql.includes('LEFT JOIN "agent_outbox" AS dispatch')) return { rows: [{ id: "turn_1", sessionId: "session_1" }], rowCount: 1 }
         if (sql.includes('WHERE turn."id" = $1') && (sql.includes("FOR UPDATE OF turn, session") || sql.includes("FOR UPDATE OF turn, turnSession"))) return { rows: [{ id: "turn_1" }], rowCount: 1 }
         if (sql.includes('FROM "agent_sessions"')) return { rows: [{ id: "session_1" }], rowCount: 1 }
-        if (sql.includes('FROM "agent_outbox"') && sql.includes("SELECT")) return { rows: [{ id: "dispatch_1", payload: { turnId: "turn_1", sessionId: "session_1", ownerId: "owner_2" } }], rowCount: 1 }
+        if (sql.includes('FROM "agent_outbox"') && sql.includes("SELECT")) return { rows: [{ id: "dispatch_1", aggregateId: "session_1", userId: "user_1", payload: { turnId: "turn_1", sessionId: "session_1", ownerId: "owner_2" }, attemptCount: 1 }], rowCount: 1 }
         return { rows: [], rowCount: 1 }
       }),
       release: vi.fn(),

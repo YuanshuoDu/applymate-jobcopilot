@@ -72,7 +72,8 @@ function fixture(initial: DispatchState | null = {
         }
         return { rows: [], rowCount: 0 }
       }
-      if (sql.includes('SET "publishedAt" = CURRENT_TIMESTAMP') && sql.includes('WHERE "id" = $1 AND "publishedAt" IS NULL')) {
+      if (sql.includes('SET "publishedAt" = CURRENT_TIMESTAMP')
+        && sql.includes('WHERE "id" = $1 AND "aggregateId" = $2 AND "topic" = $3 AND "publishedAt" IS NULL')) {
         const dispatch = state.dispatch
         if (dispatch && dispatch.id === params?.[0] && dispatch.publishedAt === null) {
           state.dispatch = { ...dispatch, attemptCount: dispatch.attemptCount + 1, publishedAt: "2026-09-24 01:01:00.000000+00" }
