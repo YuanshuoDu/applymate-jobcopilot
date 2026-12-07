@@ -6,6 +6,7 @@ import { Pool } from "pg"
 import { createCanonicalTurnRuntime } from "../canonical-turn-runtime.ts"
 import { loadCanonicalTurnState } from "../canonical-turn-state.ts"
 import { createPgTurnEngineStore } from "../turns/turn-engine-store.ts"
+import { inspectAgendaContextBinding, readAgendaContextBindingDigest } from "../turns/turn-agenda-context-binding.ts"
 import { createPgTaskGraphCommandPort } from "./pg-task-graph-command-port.ts"
 import { ROLE_RESULT_SCHEMA } from "./role-results.ts"
 import { createProductionChildExecutor } from "./production-child-runtime.ts"
@@ -237,6 +238,27 @@ function objectiveModelStartFailure(error) {
   const knownCode = MODEL_START_FAILURE_CODES.has(code) ? code : MODEL_START_FAILURE_MESSAGES.get(message)
   const sqlState = typeof code === "string" && /^[0-9A-Z]{5}$/.test(code) ? code : null
   return { failure: knownCode ?? safeFailureCategory(error), sqlState }
+}
+async function objectiveAgendaContextBindingDiagnostic(pool, input) {
+  const binding = inspectAgendaContextBinding(input)
+  if (!binding || typeof input?.causationId !== "string") {
+    return { available: false, receiptPresent: false, contextDigestMatchesCurrent: false }
+  }
+  let client
+  let transactionOpen = false
+  try {
+    client = await pool.connect()
+    await client.query("BEGIN")
+    transactionOpen = true
+    await client.query("SELECT set_config($1, $2, true)", ["app.user_id", binding.scope.userId])
+    const storedDigest = await readAgendaContextBindingDigest(client, binding.scope, binding.scope.stepId, input.causationId)
+    await client.query("COMMIT")
+    transactionOpen = false
+    return { available: true, receiptPresent: typeof storedDigest === "string", contextDigestMatchesCurrent: storedDigest === binding.digest }
+  } catch {
+    if (client && transactionOpen) await client.query("ROLLBACK").catch(() => undefined)
+    return { available: false, receiptPresent: false, contextDigestMatchesCurrent: false }
+  } finally { client?.release() }
 }
 async function inspectObjectiveModelStartInput(pool, input, ids, workerLeaseOwnerIds) {
   if (input?.type !== "model.started") return { admitted: false, reason: "not_model_started" }
@@ -1791,7 +1813,13 @@ async function startDiscoveryRuntime(workerOwnerId, resume, workerLeaseOwnerIds 
           try { result = await store.appendEvent(input, proof) }
           catch (error) {
             if (gate.admitted) {
-              try { say("P3_OBJECTIVE_MODEL_START_APPEND_REJECTED " + JSON.stringify(objectiveModelStartFailure(error))) } catch {}
+              try {
+                const failure = objectiveModelStartFailure(error)
+                const contextBinding = failure.failure === "agenda_context_model_start_receipt_missing"
+                  ? await objectiveAgendaContextBindingDiagnostic(storePool, input)
+                  : { available: false, receiptPresent: false, contextDigestMatchesCurrent: false }
+                say("P3_OBJECTIVE_MODEL_START_APPEND_REJECTED " + JSON.stringify({ ...failure, contextBinding }))
+              } catch {}
             }
             throw error
           }

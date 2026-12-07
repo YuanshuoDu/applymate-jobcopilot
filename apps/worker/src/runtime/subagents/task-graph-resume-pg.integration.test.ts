@@ -6725,7 +6725,8 @@ async function objectivePreModelRestartFailureDiagnostic(pool: Pool, child: Proc
   } catch { progress = { available: false } }
   const modelStartFailurePrefix = "P3_OBJECTIVE_MODEL_START_APPEND_REJECTED "
   const modelStartFailureLine = child.output.find(line => line.startsWith(modelStartFailurePrefix))
-  let modelStartAppendFailure: RecordValue = { observed: false, failure: "none", sqlState: "none" }
+  let modelStartAppendFailure: RecordValue = { observed: false, failure: "none", sqlState: "none",
+    contextBinding: { available: false, receiptPresent: false, contextDigestMatchesCurrent: false } }
   if (modelStartFailureLine) {
     try {
       const marker = record(JSON.parse(modelStartFailureLine.slice(modelStartFailurePrefix.length)) as unknown)
@@ -6733,8 +6734,14 @@ async function objectivePreModelRestartFailureDiagnostic(pool: Pool, child: Proc
         observed: true,
         failure: diagnosticEnum(marker?.failure, MODEL_START_APPEND_FAILURE_CATEGORIES) ?? "other",
         sqlState: typeof marker?.sqlState === "string" && /^[0-9A-Z]{5}$/.test(marker.sqlState) ? marker.sqlState : "none",
+        contextBinding: {
+          available: record(marker?.contextBinding)?.available === true,
+          receiptPresent: record(marker?.contextBinding)?.receiptPresent === true,
+          contextDigestMatchesCurrent: record(marker?.contextBinding)?.contextDigestMatchesCurrent === true,
+        },
       }
-    } catch { modelStartAppendFailure = { observed: true, failure: "malformed", sqlState: "none" } }
+    } catch { modelStartAppendFailure = { observed: true, failure: "malformed", sqlState: "none",
+      contextBinding: { available: false, receiptPresent: false, contextDigestMatchesCurrent: false } } }
   }
   return {
     process: {
