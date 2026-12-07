@@ -1,6 +1,7 @@
 import { createHook } from "node:async_hooks"
 const phases = new Set([
-  "worker_role_validation", "worker_runtime_modules", "worker_queue_setup", "worker_private_runtime_prepare", "worker_wake_observer", "worker_resume_observer", "worker_private_runtime_start", "worker_ready_marker",
+  "worker_role_validation", "worker_runtime_modules", "worker_queue_setup", "worker_apply_worker_close", "worker_apply_results_pool",
+  "worker_queue_idle_check", "worker_private_runtime_prepare", "worker_wake_observer", "worker_resume_observer", "worker_private_runtime_start", "worker_ready_marker",
   "worker_start_command", "worker_exact_intent", "worker_queue_preflight", "worker_guarded_setup",
   "worker_registration", "worker_last_readiness", "worker_armed_marker",
 ])

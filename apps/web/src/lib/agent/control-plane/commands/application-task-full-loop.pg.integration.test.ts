@@ -5485,6 +5485,7 @@ async function readMultipartWakeDiagnostic(scope: MultipartWakeScope, runtimeWor
     wake: {
       recorded: Boolean(wake),
       outbox: !wakeOutbox ? "missing" : wakeOutbox.published ? "published" : wakeOutbox.lastError ? "errored" : "pending",
+      attempts: wakeOutbox?.attemptCount ?? null,
       errorCode: diagnosticWakeErrorCode(wakeOutbox?.lastError),
     },
     requeuedByApproval: Boolean(resumed),

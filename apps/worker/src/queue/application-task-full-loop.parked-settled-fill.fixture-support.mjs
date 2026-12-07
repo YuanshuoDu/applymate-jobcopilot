@@ -174,12 +174,12 @@ export async function runParkedSettledFillWorker({ env, input, report, platform 
       import("../runtime/wakeup/settled-fill-hold.js"), import("../runtime/wakeup/types.js"),
     ])
     queue = queueModule
-    phase = "worker_queue_setup"; await queue.applyWorker.close()
-    applyResultsPool = applyResults.getPool()
+    phase = "worker_apply_worker_close"; await queue.applyWorker.close()
+    phase = "worker_apply_results_pool"; applyResultsPool = applyResults.getPool()
     closeSlots = cloak.closeAllSlots
     redis = redisModule
     const destination = transportModule.REVIEWED_MULTIPART_URL
-    await assertRunnableQueue(queue, undefined, false)
+    phase = "worker_queue_idle_check"; await assertRunnableQueue(queue, undefined, false)
     phase = "worker_private_runtime_prepare"; const prepared = await privateModule.preparePrivateSettledFillRuntime({ workerPool, submitQueue: queue.applyQueue, nomination: { pool: nominationPool, owners: [guard.userId] } })
     phase = "worker_wake_observer"; wakeObserver = wakeDiagnostic.observeParkedSettledWakeFailures(
       workerPool, guard.userId, report,
