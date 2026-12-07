@@ -21,7 +21,8 @@ const TOOL_CALL_PREFIX = "review_application:"
 const REVIEW_TITLE = "Review selected application"
 const REVIEW_BODY = "Approve these reviewed materials for a later form fill. This approval does not authorize submission."
 const UNAVAILABLE = Object.freeze({ status: "unavailable" } as const)
-type WaitFailure = "wait_item" | "wait_content" | "wait_events" | "wait_event_scope" | "wait_request" | "wait_start"
+type WaitFailure = "wait_item" | "wait_content" | "wait_events" | "wait_event_scope" | "wait_request"
+  | "wait_start_missing" | "wait_start_task" | "wait_start_item" | "wait_start_idempotency" | "wait_start_payload"
 type DiagnosticCategory = "input" | "approval" | "source_fence" | "turn" | "issuance" | "nonce" | WaitFailure
   | "task" | "artifact" | "material" | "exception" | "accepted"
 type Tx = Prisma.TransactionClient
@@ -179,10 +180,12 @@ async function currentWait(tx: Tx, approval: Approval, turnId: string, taskId: s
     || issuedScopeHash.length !== 64 || !sameJson(request.payload, { approvalId, action: "review_application", scopeHash: issuedScopeHash, revision })) {
     return "wait_request"
   }
-  // The canonical Wait projector deliberately emits item.started without a task binding.
-  if (!start || start.taskId !== null || start.itemId !== itemId || start.correlationId !== itemId
-    || start.idempotencyKey !== "agent-wait:" + itemId + ":started"
-    || !sameJson(start.payload, { itemId, waitKind: "approval", approvalId, toolCallId })) return "wait_start"
+  // Keep the rejection closed while identifying which exact persisted start predicate failed.
+  if (!start) return "wait_start_missing"
+  if (start.taskId !== null) return "wait_start_task"
+  if (start.itemId !== itemId || start.correlationId !== itemId) return "wait_start_item"
+  if (start.idempotencyKey !== "agent-wait:" + itemId + ":started") return "wait_start_idempotency"
+  if (!sameJson(start.payload, { itemId, waitKind: "approval", approvalId, toolCallId })) return "wait_start_payload"
   return null
 }
 
