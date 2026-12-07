@@ -199,7 +199,7 @@ async function seedFixture(pool: Pool, maxSteps = 128): Promise<Fixture> {
   const sessionId = `root-budget-session-${suffix}`
   const turnId = `root-budget-turn-${suffix}`
   const rootTaskId = `root-budget-root-${suffix}`
-  const rootStepId = `root-budget-step-${suffix}`
+  const rootStepId = `turn:${turnId}:step:0`
   const turnOwner = `root-budget-owner-${suffix}`
   const budgetSnapshot = { limits: { maxSteps }, subagentPolicy: policy }
 
