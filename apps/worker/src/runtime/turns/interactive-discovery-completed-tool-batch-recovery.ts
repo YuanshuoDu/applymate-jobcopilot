@@ -13,7 +13,6 @@ import { providerResultUnknownTurnInputKind } from "./provider-result-unknown-tu
 import { interactiveDiscoveryItemEventMatchesScope, interactiveDiscoveryStepEventsMatchChain, interactiveDiscoveryLoadedItemProjectionRejection, proveInteractiveDiscoveryListActivity, proveInteractiveDiscoveryOutputLifecycle, readInteractiveDiscoveryStepCausalProof, safeInteractiveDiscoveryRecoveryReporter, sequence as parseSequence, validId as identifier, type InteractiveDiscoveryCompletedToolBatchProofRejection, type InteractiveDiscoveryRecoveryStage } from "./interactive-discovery-completed-tool-batch-causal-proof.js"
 import type { TurnLease } from "./lease.js"; export type { InteractiveDiscoveryRecoveryStage } from "./interactive-discovery-completed-tool-batch-causal-proof.js"
 export { safeInteractiveDiscoveryRecoveryReporter }
-
 type Row = Record<string, unknown>; type Client = Pick<pg.PoolClient, "query" | "release">
 type Scope = Readonly<{ userId: string; sessionId: string; turnId: string; rootTaskId: string }>; type Usage = Readonly<{ inputTokens: number; outputTokens: number; estimatedCostUsd: number }>; type Recovery = Readonly<{ toolCallCount: number; usage: Usage }>
 const DISCOVERY_SPECIAL_TOOLS = new Set(["agent.ask_user", "agent.wait", "wait_subagents"])
@@ -150,7 +149,8 @@ function proveCompletedToolBatch(input: {
       .filter(event => event.itemId === callItem.id || event.correlationId === callId)
     const resultStarted = itemEvents(events, "item.started", resultItem, scope, `item-started:${resultItem.id}`)
     const resultCompleted = itemEvents(events, "item.completed", resultItem, scope, `tool-result-completed:${callId}:${resultItem.id}:1`)
-    if (callCompleted.length !== 1 || toolStarted.length !== 1) return reject(callCompleted.length !== 1 ? "tool_batch_call_item_completion_inventory_rejected" : "tool_batch_tool_start_inventory_rejected")
+    if (callCompleted.length !== 1) return reject("tool_batch_call_item_completion_inventory_rejected")
+    if (toolStarted.length !== 1) return reject(toolStarted.length === 0 ? "tool_batch_tool_start_missing_rejected" : "tool_batch_tool_start_ambiguous_rejected")
     if (toolCompleted.length !== 1 || resultStarted.length !== 1) return reject(toolCompleted.length !== 1 ? "tool_batch_tool_completion_inventory_rejected" : "tool_batch_result_item_start_inventory_rejected")
     if (resultCompleted.length !== 1) return reject("tool_batch_result_item_completion_inventory_rejected")
     const callStartEvent = callStarted[0]!, callDoneEvent = callCompleted[0]!, toolStartEvent = toolStarted[0]!, toolDoneEvent = toolCompleted[0]!

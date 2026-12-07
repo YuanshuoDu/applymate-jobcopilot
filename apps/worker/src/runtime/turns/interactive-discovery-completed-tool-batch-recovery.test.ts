@@ -264,7 +264,7 @@ describe("completed interactive discovery tool-batch recovery", () => {
 
   it.each([
     ["missing tool-call item completion", "call-done", "tool_batch_call_item_completion_inventory_rejected"],
-    ["missing tool start", "tool-start", "tool_batch_tool_start_inventory_rejected"],
+    ["missing tool start", "tool-start", "tool_batch_tool_start_missing_rejected"],
     ["missing tool completion", "tool-done", "tool_batch_tool_completion_inventory_rejected"],
     ["missing tool-result item start", "result-start", "tool_batch_result_item_start_inventory_rejected"],
     ["missing tool-result item completion", "result-done", "tool_batch_result_item_completion_inventory_rejected"],
@@ -275,6 +275,17 @@ describe("completed interactive discovery tool-batch recovery", () => {
       turn: f.turn, rootTaskId: scope.rootTaskId, step: f.step, steps: [f.step], items: f.items, events: f.events,
       agenda: f.agenda as never, now: new Date(), reportStage: stage => stages.push(stage) })).resolves.toBeNull()
     expect(stages).toContain(expectedStage)
+    expect(f.client.query.mock.calls.some(([sql]) => sql.startsWith("UPDATE \"agent_steps\""))).toBe(false)
+    expect(mocks.append).not.toHaveBeenCalled()
+  })
+
+  it("classifies duplicate tool-start evidence as ambiguous without closing the Step", async () => {
+    const f = fixture(), stages: string[] = [], start = f.events.find(row => row.id === "tool-start")!
+    f.events.push({ ...start, id: "duplicate-tool-start", sequence: "12", idempotencyKey: `turn:${scope.turnId}:event:tool-started:duplicate-tool-start` })
+    await expect(recoverInteractiveDiscoveryCompletedToolBatch({ client: f.client as never, pool: {} as never, lease: f.lease,
+      turn: f.turn, rootTaskId: scope.rootTaskId, step: f.step, steps: [f.step], items: f.items, events: f.events,
+      agenda: f.agenda as never, now: new Date(), reportStage: stage => stages.push(stage) })).resolves.toBeNull()
+    expect(stages).toContain("tool_batch_tool_start_ambiguous_rejected")
     expect(f.client.query.mock.calls.some(([sql]) => sql.startsWith("UPDATE \"agent_steps\""))).toBe(false)
     expect(mocks.append).not.toHaveBeenCalled()
   })
