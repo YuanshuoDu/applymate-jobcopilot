@@ -2887,6 +2887,10 @@ describe("Active reviewed wake stage diagnostic", () => {
       .toBe("invalid")
     expect(parseActiveReviewedWakeObservation([`${ACTIVE_WAKE_OBSERVATION_PREFIX}{"stage":"secret","scans":1,"scansCapped":false}`]).stage)
       .toBe("invalid")
+    expect(parseActiveReviewedWakeObservation([`${ACTIVE_WAKE_OBSERVATION_PREFIX}{"stage":"scan_empty","scans":1,"scansCapped":true}`]).stage)
+      .toBe("invalid")
+    expect(parseActiveReviewedWakeObservation([`${ACTIVE_WAKE_OBSERVATION_PREFIX}{"stage":"scan_empty","scans":17,"scansCapped":true}`]).stage)
+      .toBe("invalid")
   })
 })
 
