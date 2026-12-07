@@ -17,6 +17,7 @@ const DATABASE_NAME = "applymate_agent_brain_ci"
 const SAFE_DIAGNOSTIC_ERROR_CODES = new Set([
   "final_unverified", "step_limit", "model_incomplete", "persistence_conflict", "invalid_output",
   "budget_exhausted", "no_progress", "evidence_missing", "evidence_conflict", "business_precondition_failed",
+  "turn_execution_failed", "root_step_budget_history_invalid",
   "discovery_memory_overflow", "root_budget_wait_all_terminal_evidence_unavailable", "root_budget_wait_target_limit",
   "root_budget_wait_target_deadline_unresolved", "root_budget_wait_scope_changed", "root_budget_wait_turn_fenced",
   "root_budget_wait_step_intent_invalid", "root_budget_wait_store_unavailable", "root_budget_wait_handoff_unavailable",
@@ -57,6 +58,8 @@ type Fixture = {
   rootStepId: string
   maxSteps: number
   turnOwner: string
+  leaseStartedAt: Date
+  leaseExpiresAt: Date
   policy: SubagentPolicy
   store: PgSubagentTaskStore
   commandPort: ReturnType<typeof createPgTaskGraphCommandPort>
@@ -204,20 +207,29 @@ async function seedFixture(pool: Pool, maxSteps = 128): Promise<Fixture> {
     [userId, `${userId}@example.invalid`])
   await pool.query(`INSERT INTO "agent_sessions" ("id", "userId", "goal", "status", "source", "updatedAt")
     VALUES ($1, $2, 'shared Root child budget acceptance', 'running', 'test', CURRENT_TIMESTAMP)`, [sessionId, userId])
-  await pool.query(`INSERT INTO "agent_turns"
+  const insertedTurn = await pool.query<{ leaseStartedAt: Date; leaseExpiresAt: Date }>(`INSERT INTO "agent_turns"
     ("id", "sessionId", "userId", "status", "source", "input", "modelProfileSnapshot", "toolPolicySnapshot", "budgetSnapshot",
      "leaseOwnerId", "leaseExpiresAt", "leaseStartedAt", "leaseVersion", "updatedAt")
     VALUES ($1, $2, $3, 'in_progress', 'user', '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, $4::jsonb,
-      $5, CURRENT_TIMESTAMP + INTERVAL '5 minutes', CURRENT_TIMESTAMP, 1, CURRENT_TIMESTAMP)`,
+      $5, CURRENT_TIMESTAMP + INTERVAL '5 minutes', CURRENT_TIMESTAMP, 1, CURRENT_TIMESTAMP)
+    RETURNING "leaseStartedAt", "leaseExpiresAt"`,
   [turnId, sessionId, userId, JSON.stringify(budgetSnapshot), turnOwner])
-  await pool.query(`INSERT INTO "sub_agent_tasks"
+  const durableLease = insertedTurn.rows[0]
+  if (!durableLease || !(durableLease.leaseStartedAt instanceof Date) || !(durableLease.leaseExpiresAt instanceof Date)) {
+    throw new Error("root budget fixture did not persist its lease epoch")
+  }
+  const insertedRoot = await pool.query<{ leaseExpiresAt: Date }>(`INSERT INTO "sub_agent_tasks"
     ("id", "sessionId", "turnId", "rootTaskId", "parentTaskId", "path", "depth", "role", "taskType", "status", "goal",
      "constraints", "successCriteria", "allowedActions", "context", "expectedOutputSchema", "modelProfileSnapshot", "toolPolicySnapshot",
      "budgetSnapshot", "attemptCount", "maxAttempts", "leaseOwner", "leaseExpiresAt", "updatedAt")
     VALUES ($1, $2, $3, NULL, NULL, '/root', 0, 'orchestrator', 'root', 'running', 'shared Root child budget acceptance',
       '[]'::jsonb, '[]'::jsonb, '["agent.plan", "jobs.search"]'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb,
-      $4::jsonb, 1, 2, $5, CURRENT_TIMESTAMP + INTERVAL '5 minutes', CURRENT_TIMESTAMP)`,
-  [rootTaskId, sessionId, turnId, JSON.stringify(budgetSnapshot), turnOwner])
+      $4::jsonb, 1, 2, $5, $6, CURRENT_TIMESTAMP) RETURNING "leaseExpiresAt"`,
+  [rootTaskId, sessionId, turnId, JSON.stringify(budgetSnapshot), turnOwner, durableLease.leaseExpiresAt])
+  if (insertedRoot.rows.length !== 1 || !(insertedRoot.rows[0]?.leaseExpiresAt instanceof Date)
+    || insertedRoot.rows[0].leaseExpiresAt.getTime() !== durableLease.leaseExpiresAt.getTime()) {
+    throw new Error("root budget fixture Turn and Root leases do not share one epoch")
+  }
   await pool.query(`UPDATE "sub_agent_tasks" SET "rootTaskId" = $1 WHERE "id" = $1`, [rootTaskId])
   await pool.query(`UPDATE "agent_turns" SET "rootTaskId" = $1 WHERE "id" = $2`, [rootTaskId, turnId])
   await pool.query(`INSERT INTO "agent_steps"
@@ -226,7 +238,8 @@ async function seedFixture(pool: Pool, maxSteps = 128): Promise<Fixture> {
   [rootStepId, sessionId, turnId, rootTaskId])
 
   return {
-    userId, sessionId, turnId, rootTaskId, rootStepId, maxSteps, turnOwner, policy,
+    userId, sessionId, turnId, rootTaskId, rootStepId, maxSteps, turnOwner,
+    leaseStartedAt: durableLease.leaseStartedAt, leaseExpiresAt: durableLease.leaseExpiresAt, policy,
     store: new PgSubagentTaskStore(pool as unknown as PgSubagentPool),
     commandPort: createPgTaskGraphCommandPort(pool as unknown as PgSubagentPool),
   }
@@ -235,6 +248,27 @@ async function seedFixture(pool: Pool, maxSteps = 128): Promise<Fixture> {
 type HeldRootExecution = Readonly<{ release(): void; done: ReturnType<TurnEngine["run"]> }>
 
 async function runRootUntilModel(value: Fixture): Promise<HeldRootExecution> {
+  const leaseResult = await pool!.query<{ turnStatus: string; leaseOwnerId: string; leaseVersion: number; leaseStartedAt: Date;
+    leaseExpiresAt: Date; rootStatus: string; leaseOwner: string; attemptCount: number; rootLeaseExpiresAt: Date }>(`SELECT turn."status" AS "turnStatus", turn."leaseOwnerId",
+      turn."leaseVersion", turn."leaseStartedAt", turn."leaseExpiresAt", root."status" AS "rootStatus",
+      root."leaseOwner", root."attemptCount", root."leaseExpiresAt" AS "rootLeaseExpiresAt"
+    FROM "agent_turns" AS turn
+    JOIN "agent_sessions" AS session ON session."id" = turn."sessionId" AND session."userId" = turn."userId"
+    JOIN "sub_agent_tasks" AS root ON root."id" = turn."rootTaskId" AND root."sessionId" = turn."sessionId" AND root."turnId" = turn."id"
+      AND root."rootTaskId" = root."id"
+    WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3 AND turn."rootTaskId" = $4`,
+  [value.turnId, value.sessionId, value.userId, value.rootTaskId])
+  const persistedLease = leaseResult.rows[0]
+  if (!persistedLease || persistedLease.turnStatus !== "in_progress" || persistedLease.leaseOwnerId !== value.turnOwner
+    || persistedLease.leaseVersion !== 1 || !(persistedLease.leaseStartedAt instanceof Date)
+    || !(persistedLease.leaseExpiresAt instanceof Date) || persistedLease.rootStatus !== "running"
+    || persistedLease.leaseOwner !== value.turnOwner || Number(persistedLease.attemptCount) !== 1
+    || !(persistedLease.rootLeaseExpiresAt instanceof Date)
+    || persistedLease.leaseStartedAt.getTime() !== value.leaseStartedAt.getTime()
+    || persistedLease.leaseExpiresAt.getTime() !== value.leaseExpiresAt.getTime()
+    || persistedLease.rootLeaseExpiresAt.getTime() !== persistedLease.leaseExpiresAt.getTime()) {
+    throw new Error("root budget fixture persisted lease epoch is not exact")
+  }
   const priorData = await pool!.query<{ matchingSteps: number; otherSteps: number; items: number; events: number }>(`SELECT
     (SELECT COUNT(*)::int FROM "agent_steps" WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "taskId" = $4) AS "matchingSteps",
     (SELECT COUNT(*)::int FROM "agent_steps" WHERE "sessionId" = $2 AND "turnId" = $3 AND "taskId" = $4 AND "id" <> $1) AS "otherSteps",
@@ -260,10 +294,11 @@ async function runRootUntilModel(value: Fixture): Promise<HeldRootExecution> {
       yield { type: "completed", finishReason: "stop" }
     },
   }
-  const now = new Date(), controller = new AbortController()
+  const controller = new AbortController()
   const done = new TurnEngine({
-    lease: { userId: value.userId, sessionId: value.sessionId, turnId: value.turnId, ownerId: value.turnOwner,
-      leaseVersion: 1, leaseStartedAt: now, leaseExpiresAt: new Date(now.getTime() + 5 * 60_000) },
+    lease: { userId: value.userId, sessionId: value.sessionId, turnId: value.turnId, ownerId: persistedLease.leaseOwnerId,
+      leaseVersion: persistedLease.leaseVersion, leaseStartedAt: persistedLease.leaseStartedAt,
+      leaseExpiresAt: persistedLease.leaseExpiresAt },
     scope: { userId: value.userId }, goal: "shared Root and child Step budget acceptance",
     snapshot: { system: [], profile: [], steerHistory: [], businessRefs: [], toolObservations: [] },
     contextBuilder: { build: async ({ sessionId, turnId, stepId }): Promise<StepContext> => ({
@@ -288,6 +323,7 @@ async function runRootUntilModel(value: Fixture): Promise<HeldRootExecution> {
         const code = typeof outcome.result.errorCode === "string" && SAFE_DIAGNOSTIC_ERROR_CODES.has(outcome.result.errorCode)
           ? outcome.result.errorCode : "other"
         const waitKind = outcome.result.waitKind ?? "none"
+        const failureProjection = await readRootFailureProjection(value).catch(() => "failureProjection=unavailable")
         throw new Error([
           "root budget Turn resolved before model barrier",
           `status=${outcome.result.status}`,
@@ -295,6 +331,7 @@ async function runRootUntilModel(value: Fixture): Promise<HeldRootExecution> {
           `steps=${outcome.result.stepCount}`,
           `calls=${outcome.result.toolCallCount}`,
           `waitKind=${waitKind}`,
+          failureProjection,
         ].join(", "))
       }
       throw new Error(outcome.kind === "rejected"
@@ -307,6 +344,56 @@ async function runRootUntilModel(value: Fixture): Promise<HeldRootExecution> {
     await Promise.race([done.catch(() => undefined), new Promise(resolve => setTimeout(resolve, 5_000))])
     throw error
   } finally { if (timeout) clearTimeout(timeout) }
+}
+
+async function readRootFailureProjection(value: Fixture): Promise<string> {
+  const result = await pool!.query<Record<string, unknown>>(`SELECT
+      session."status" AS "sessionStatus", turn."status" AS "turnStatus", turn."error" AS "turnError",
+      root."status" AS "rootStatus", root."failureReason" AS "rootFailureReason",
+      step."status" AS "stepStatus", step."errorCode" AS "stepErrorCode",
+      (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId" = turn."sessionId" AND event."turnId" = turn."id"
+        AND event."taskId" = root."id" AND event."correlationId" = $5 AND event."type" = 'step.started' AND event."actor" = 'orchestrator') AS "stepStartedEvents",
+      (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId" = turn."sessionId" AND event."turnId" = turn."id"
+        AND event."taskId" = root."id" AND event."correlationId" = $5 AND event."type" = 'cognitive.agenda' AND event."actor" = 'orchestrator') AS "agendaEvents",
+      (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId" = turn."sessionId" AND event."turnId" = turn."id"
+        AND event."taskId" = root."id" AND event."correlationId" = $5 AND event."type" = 'model.started' AND event."actor" = 'orchestrator') AS "modelStartedEvents",
+      (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId" = turn."sessionId" AND event."turnId" = turn."id"
+        AND event."taskId" = root."id" AND event."type" = 'turn.failed' AND event."actor" = 'orchestrator') AS "turnFailedEvents",
+      (SELECT MAX(event."payload"->>'errorCode') FROM "agent_events" AS event WHERE event."sessionId" = turn."sessionId" AND event."turnId" = turn."id"
+        AND event."taskId" = root."id" AND event."type" = 'turn.failed' AND event."actor" = 'orchestrator') AS "turnFailedCode"
+    FROM "agent_turns" AS turn
+    JOIN "agent_sessions" AS session ON session."id" = turn."sessionId" AND session."userId" = turn."userId"
+    JOIN "sub_agent_tasks" AS root ON root."id" = turn."rootTaskId" AND root."sessionId" = turn."sessionId" AND root."turnId" = turn."id"
+      AND root."rootTaskId" = root."id"
+    LEFT JOIN "agent_steps" AS step ON step."id" = $5 AND step."sessionId" = turn."sessionId" AND step."turnId" = turn."id"
+      AND step."taskId" = root."id"
+    WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3 AND turn."rootTaskId" = $4`,
+  [value.turnId, value.sessionId, value.userId, value.rootTaskId, value.rootStepId])
+  const row = result.rows[0]
+  if (!row) return "failureStage=scope_unavailable"
+  const stepStarted = Number(row.stepStartedEvents ?? 0), agenda = Number(row.agendaEvents ?? 0), modelStarted = Number(row.modelStartedEvents ?? 0)
+  const failureStage = row.stepStatus == null ? "before_step_row" : stepStarted === 0 ? "before_step_started"
+    : agenda === 0 ? "before_agenda" : modelStarted === 0 ? "before_model_started" : "after_model_started"
+  const category = (candidate: unknown): string => typeof candidate === "string" && SAFE_DIAGNOSTIC_ERROR_CODES.has(candidate)
+    ? candidate : candidate == null ? "none" : "other"
+  const status = (candidate: unknown): string => typeof candidate === "string"
+    && ["running", "in_progress", "waiting_for_dependency", "completed", "failed", "interrupted", "queued"].includes(candidate)
+    ? candidate : candidate == null ? "none" : "other"
+  return [
+    `failureStage=${failureStage}`,
+    `session=${status(row.sessionStatus)}`,
+    `turn=${status(row.turnStatus)}`,
+    `turnError=${category(row.turnError)}`,
+    `root=${status(row.rootStatus)}`,
+    `rootFailure=${category(row.rootFailureReason)}`,
+    `step=${status(row.stepStatus)}`,
+    `stepError=${category(row.stepErrorCode)}`,
+    `stepStarted=${stepStarted}`,
+    `agenda=${agenda}`,
+    `modelStarted=${modelStarted}`,
+    `turnFailed=${Number(row.turnFailedEvents ?? 0)}`,
+    `turnFailedCode=${category(row.turnFailedCode)}`,
+  ].join(",")
 }
 
 async function hasProductionAgenda(value: Fixture): Promise<boolean> {
