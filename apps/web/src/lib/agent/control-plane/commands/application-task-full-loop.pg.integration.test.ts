@@ -132,17 +132,26 @@ function safeCompletedFillFailureCategory(error: unknown): string {
   return reviewedFailure && SAFE_DIAGNOSTIC_ERROR_CODES.has(reviewedFailure[1]!) ? reviewedFailure[1]! : "unavailable"
 }
 
+function reviewedTurnWaitFailure(error: unknown): "timeout" | "worker_exited" | "other" {
+  if (!(error instanceof Error)) return "other"
+  if (error.message === "reviewed_turn_terminal_timeout") return "timeout"
+  if (error.message === "reviewed_turn_terminal_timeout: worker_exited") return "worker_exited"
+  return "other"
+}
+
 function safeReviewedWakeupCheckpoint(value: unknown): Record<string, unknown> {
   const checkpoint = jsonRecord(value)
-  if (checkpoint?.snapshotAvailable !== true) return { snapshotAvailable: false }
   const category = (value: unknown, allowed: readonly string[]) =>
     value == null ? null : typeof value === "string" && allowed.includes(value) ? value : "other"
+  if (checkpoint?.snapshotAvailable !== true) return { snapshotAvailable: false,
+    terminalWait: category(checkpoint?.terminalWait, ["timeout", "worker_exited", "other"]) }
   const count = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= 100_000 ? value : null
   const turn = jsonRecord(checkpoint.turn), wait = jsonRecord(checkpoint.wait)
   const wakeup = jsonRecord(checkpoint.wakeup), dispatch = jsonRecord(checkpoint.dispatch), queue = jsonRecord(checkpoint.queue)
   const outbox = jsonRecord(wakeup?.outbox)
   return {
     snapshotAvailable: true,
+    terminalWait: category(checkpoint.terminalWait, ["timeout", "worker_exited", "other"]),
     turn: turn ? { status: category(turn.status, ["queued", "in_progress", "waiting_for_dependency", "waiting_for_approval",
       "waiting_for_user", "interrupted", "cancelled", "failed", "completed"]), revision: count(turn.revision),
       leaseVersion: count(turn.leaseVersion), leased: typeof turn.leased === "boolean" ? turn.leased : null,
@@ -186,6 +195,19 @@ describe("completed Fill integration failure categories", () => {
     expect(safeCompletedFillFailureCategory(new Error("reviewed_fill_failed:unknown"))).toBe("unavailable")
   })
 
+  it("classifies only the two exact reviewed Turn terminal wait failures", () => {
+    expect(reviewedTurnWaitFailure(new Error("reviewed_turn_terminal_timeout"))).toBe("timeout")
+    expect(reviewedTurnWaitFailure(new Error("reviewed_turn_terminal_timeout: worker_exited"))).toBe("worker_exited")
+    expect(reviewedTurnWaitFailure(new Error("reviewed_turn_terminal_timeout; private detail"))).toBe("other")
+  })
+
+  it("retains only one exact multipart capture status", () => {
+    expect(safeMultipartCaptureStatus(["REVIEWED_MULTIPART_CAPTURE bound"])).toBe("bound")
+    expect(safeMultipartCaptureStatus(["REVIEWED_MULTIPART_CAPTURE attachment_mismatch"])).toBe("attachment_mismatch")
+    expect(safeMultipartCaptureStatus(["REVIEWED_MULTIPART_CAPTURE attachment_mismatch extra"])).toBe("other")
+    expect(safeMultipartCaptureStatus(["REVIEWED_MULTIPART_CAPTURE bound", "REVIEWED_MULTIPART_CAPTURE bound"])).toBe("ambiguous")
+  })
+
   it("keeps only closed checkpoint categories and bounded counters", () => {
     const projection = safeReviewedWakeupCheckpoint({ snapshotAvailable: true,
       turn: { status: "completed", revision: 5, leaseVersion: 3, leased: false, leaseLive: false, leaseOwnerId: "discarded-detail" },
@@ -203,8 +225,8 @@ describe("completed Fill integration failure categories", () => {
       queue: { paused: false, generation: 0, exactJob: true, state: "failed", failureCategory: "lease_not_available",
         attemptsStarted: 1, attemptsMade: 1 } })
     expect(JSON.stringify(projection)).not.toContain("discarded-detail")
-    expect(safeReviewedWakeupCheckpoint({ snapshotAvailable: true, turn: { status: "private", revision: -1 } }))
-      .toMatchObject({ snapshotAvailable: true, turn: { status: "other", revision: null } })
+    expect(safeReviewedWakeupCheckpoint({ snapshotAvailable: true, terminalWait: "worker_exited", turn: { status: "private", revision: -1 } }))
+      .toMatchObject({ snapshotAvailable: true, terminalWait: "worker_exited", turn: { status: "other", revision: null } })
   })
 })
 
@@ -4046,10 +4068,11 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     const { userId, sessionId, jobId, applicationTaskId, fillTurnId, approvalId, artifactHash } = fill
     const scope = { sessionId, turnId: fillTurnId }, waitItemId = "agent-wait:approval:" + approvalId
     const turn = await reviewedTurnTerminal(userId, sessionId, fillTurnId).catch(async (error: unknown) => {
-      if (!(error instanceof Error) || error.message !== "reviewed_turn_terminal_timeout") throw error
+      const terminalWait = reviewedTurnWaitFailure(error)
+      if (terminalWait === "other") throw error
       const checkpoint = await reviewedWakeupCheckpoint(userId, sessionId, fillTurnId, waitItemId)
         .catch(() => ({ snapshotAvailable: false }))
-      throw new Error("reviewed_pre_intent_terminal_timeout; safe checkpoint=" + JSON.stringify(checkpoint))
+      throw new Error("reviewed_pre_intent_terminal_timeout; safe checkpoint=" + JSON.stringify({ ...checkpoint, terminalWait }))
     })
     expect(turn.status === "completed", "original Fill terminal status").toBe(true)
     expect(turn.rootTaskId === rootTaskId, "original Fill Root").toBe(true)
@@ -4544,7 +4567,16 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         } catch { /* The original fixture timeout owns the test outcome. */ }
       }
     }
-    expect((await reviewedTurnTerminal(userId, sessionId, fillTurnId)).status).toBe("completed")
+    try { expect((await reviewedTurnTerminal(userId, sessionId, fillTurnId)).status).toBe("completed") }
+    catch (error) {
+      const terminalWait = reviewedTurnWaitFailure(error)
+      const checkpoint = await reviewedWakeupCheckpoint(userId, sessionId, fillTurnId, "agent-wait:approval:" + approvalId)
+        .catch(() => ({ snapshotAvailable: false }))
+      process.stderr.write(`REVIEWED_MULTIPART_TURN_TIMEOUT ${JSON.stringify({ captureStatus, outcome: nativeBound ? "submitted" : "manual",
+        checkpoint: safeReviewedWakeupCheckpoint({ ...checkpoint, terminalWait }) })}\n`)
+      throw new Error(terminalWait === "timeout" ? "reviewed_multipart_turn_timeout"
+        : terminalWait === "worker_exited" ? "reviewed_multipart_turn_worker_exited" : "reviewed_multipart_turn_unavailable")
+    }
     process.stdout.write(nativeBound
       ? "REVIEWED_MULTIPART_HOST_DELIVERED_EXACT_ATTACHMENT_AND_RECEIPT\n"
       : "REVIEWED_MULTIPART_HOST_FAIL_CLOSED_ZERO_PRIVATE_REQUESTS\n")
