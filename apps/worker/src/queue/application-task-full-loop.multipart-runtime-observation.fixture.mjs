@@ -1,5 +1,9 @@
 const OBSERVATION_PREFIX = "REVIEWED_MULTIPART_RUNTIME_OBSERVATION "
 const SCOPE_FIELDS = ["userId", "sessionId", "fillTurnId", "applicationTaskId", "rootTaskId", "approvalId"]
+const TURN_ENGINE_ERROR_CODES = new Set([
+  "final_unverified", "step_limit", "model_incomplete", "persistence_conflict", "invalid_output", "budget_exhausted",
+  "no_progress", "evidence_missing", "evidence_conflict", "business_precondition_failed", "discovery_memory_overflow",
+])
 const CATEGORIES = new Map([
   ["application_fill_binding_invalid", "application_fill_binding_invalid"],
   ["application_fill_state_invalid", "application_fill_state_invalid"],
@@ -10,6 +14,12 @@ const CATEGORIES = new Map([
   ["cognitive_agenda_receipt_invalid", "cognitive_agenda_receipt_invalid"],
   ["cognitive_agenda_resume_fence_invalid", "cognitive_agenda_resume_fence_invalid"],
   ["lease_not_available", "lease_not_available"], ["lease_lost", "lease_lost"],
+  ["final_unverified", "final_unverified"], ["step_limit", "step_limit"],
+  ["model_incomplete", "model_incomplete"], ["invalid_output", "invalid_output"],
+  ["budget_exhausted", "budget_exhausted"], ["no_progress", "no_progress"],
+  ["evidence_missing", "evidence_missing"], ["evidence_conflict", "evidence_conflict"],
+  ["business_precondition_failed", "business_precondition_failed"],
+  ["discovery_memory_overflow", "discovery_memory_overflow"],
   ["persistence_conflict", "persistence_conflict"],
 ])
 const SQLSTATES = new Map([
@@ -23,6 +33,7 @@ function categoryOf(value) {
   if (typeof code === "string" && SQLSTATES.has(code)) return SQLSTATES.get(code)
   if (typeof code === "string" && CATEGORIES.has(code)) return CATEGORIES.get(code)
   const message = value instanceof Error ? value.message : typeof value === "string" ? value : undefined
+  if (typeof message === "string" && TURN_ENGINE_ERROR_CODES.has(message)) return "unknown"
   return CATEGORIES.get(message) ?? "unknown"
 }
 

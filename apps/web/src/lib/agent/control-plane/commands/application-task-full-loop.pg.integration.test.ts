@@ -77,9 +77,13 @@ const webDatabaseUrl = process.env.COMPLETED_FILL_WEB_DATABASE_URL
 const taggedWebUrl = `${webDatabaseUrl ?? DATABASE_URL}?application_name=${webApplicationName}`
 const tenantProofKeyId = `full-loop-${runId}`
 const tenantProofKeyHex = randomBytes(32).toString("hex")
+const TURN_ENGINE_ERROR_CODES = [
+  "final_unverified", "step_limit", "model_incomplete", "persistence_conflict", "invalid_output", "budget_exhausted",
+  "no_progress", "evidence_missing", "evidence_conflict", "business_precondition_failed", "discovery_memory_overflow",
+] as const
 const SAFE_DIAGNOSTIC_ERROR_CODES = new Set([
+  ...TURN_ENGINE_ERROR_CODES,
   "turn_execution_failed",
-  "no_progress",
   "reviewed_application_review_denied",
   "model_execution_failed",
   "application_fill_state_invalid",
@@ -2479,9 +2483,10 @@ function multipartRuntimeObservationProjection(lines: readonly string[] | undefi
   if (records.length > 4) return { state: "ambiguous" as const }
   const phases = ["state_loader", "fill_preparation_loader", "canonical_execute"], outcomes = ["threw", "returned_failure"]
   const categories = ["unknown", "application_fill_binding_invalid", "application_fill_state_invalid",
+    ...TURN_ENGINE_ERROR_CODES,
     "application_fill_material_unavailable", "turn_not_owned", "turn_goal_missing", "turn_intent_invalid",
     "selected_job_preparation_invalid", "scheduled_automation_context_invalid", "cognitive_agenda_receipt_invalid",
-    "cognitive_agenda_resume_fence_invalid", "lease_not_available", "lease_lost", "persistence_conflict",
+    "cognitive_agenda_resume_fence_invalid", "lease_not_available", "lease_lost",
     "database_foreign_key_conflict", "database_unique_conflict", "database_serialization_failure", "database_deadlock",
     "database_lock_unavailable", "database_query_cancelled"]
   const observations: Array<{ phase: string; outcome: string; category: string }> = []
@@ -2499,6 +2504,17 @@ function multipartRuntimeObservationProjection(lines: readonly string[] | undefi
 }
 
 describe("multipart runtime observation projection", () => {
+  it.each(TURN_ENGINE_ERROR_CODES)("accepts only closed TurnEngineError code %s", code => {
+    const line = MULTIPART_RUNTIME_OBSERVATION_PREFIX + JSON.stringify({
+      phase: "canonical_execute", outcome: "threw", category: code,
+    })
+    expect(diagnosticMachineErrorCode(code)).toBe(code)
+    expect(diagnosticMachineErrorCode(`private message ${code}`)).toBe("present")
+    expect(multipartRuntimeObservationProjection([line])).toEqual({
+      state: "observed", observations: [{ phase: "canonical_execute", outcome: "threw", category: code }],
+    })
+  })
+
   it("keeps only the fixed phase and machine category", () => {
     const privateText = "private error text, material, body, and identity"
     const line = `REVIEWED_MULTIPART_RUNTIME_OBSERVATION ${JSON.stringify({ phase: "canonical_execute",
