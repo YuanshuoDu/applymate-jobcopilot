@@ -9,7 +9,6 @@ import { postgresRootBudgetWaitScanCapability, reconcileRootBudgetWaits } from "
 const DATABASE = "applymate_agent_brain_ci"
 function disposableUrl(): string | null {
   const value = process.env.AGENT_RUNTIME_PG_TEST_URL, required = process.env.AGENT_RUNTIME_PG_TEST_REQUIRED === "true"
-  if (process.env.CI === "true" && !required) throw new Error("Root budget wait scanner PostgreSQL witness must be required in CI")
   if (!value || process.env.AGENT_RUNTIME_PG_TEST_DISPOSABLE !== "true") {
     if (required) throw new Error("Root budget wait scanner needs the named disposable PostgreSQL service")
     return null

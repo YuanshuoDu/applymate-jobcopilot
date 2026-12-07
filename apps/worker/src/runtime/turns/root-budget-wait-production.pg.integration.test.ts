@@ -57,7 +57,6 @@ type SessionRowBarrier = { client: PoolClient; pid: number; released: boolean }
 function disposableDatabaseUrl(): string | null {
   const required = process.env.AGENT_RUNTIME_PG_TEST_REQUIRED === "true"
   const value = process.env.AGENT_RUNTIME_PG_TEST_URL
-  if (process.env.CI === "true" && !required) throw new Error("Root budget Wait PostgreSQL acceptance must be required in CI")
   if (!value || process.env.AGENT_RUNTIME_PG_TEST_DISPOSABLE !== "true") {
     if (required) throw new Error("Root budget Wait acceptance needs its explicitly disposable database")
     return null

@@ -107,7 +107,7 @@ describe("pg-store task creation helpers", () => {
     expect(rootBudgetMocks.childCreation).toHaveBeenCalledOnce()
     expect(rootBudgetMocks.childCreation).toHaveBeenCalledWith(fixture.client, expect.objectContaining({
       kind: "turn", userId: "user-1", sessionId: "session-1", turnId: "turn-1", taskId: "root-1", rootTaskId: "root-1",
-    }), 2, 1)
+    }), 2, 1, undefined)
     expect(fixture.insertValues).toHaveLength(1)
 
     const nested = authorizedCreateFixture(authorityParent())
@@ -125,7 +125,7 @@ describe("pg-store task creation helpers", () => {
       userId: "user-1", sessionId: "session-1", turnId: "turn-1", parentTaskId: "root-1",
       role: "analyst", taskType: "research", goal: "Inspect evidence", policy: normalizeSubagentPolicy(),
     }, true)).rejects.toThrow("root_budget_wait_target_limit")
-    expect(rootBudgetMocks.childCreation).toHaveBeenCalledWith(fixture.client, expect.objectContaining({ taskId: "root-1" }), 0, 1)
+    expect(rootBudgetMocks.childCreation).toHaveBeenCalledWith(fixture.client, expect.objectContaining({ taskId: "root-1" }), 0, 1, undefined)
     expect(fixture.insertValues).toHaveLength(0)
   })
 
