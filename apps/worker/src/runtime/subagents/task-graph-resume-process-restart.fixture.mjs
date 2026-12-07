@@ -6,6 +6,7 @@ import { Pool } from "pg"
 import { createCanonicalTurnRuntime } from "../canonical-turn-runtime.ts"
 import { loadCanonicalTurnState } from "../canonical-turn-state.ts"
 import { createPgTurnEngineStore } from "../turns/turn-engine-store.ts"
+import { inspectAgendaContextBinding } from "../turns/turn-agenda-context-binding.ts"
 import { createPgTaskGraphCommandPort } from "./pg-task-graph-command-port.ts"
 import { ROLE_RESULT_SCHEMA } from "./role-results.ts"
 import { createProductionChildExecutor } from "./production-child-runtime.ts"
@@ -237,6 +238,24 @@ function objectiveModelStartFailure(error) {
   const knownCode = MODEL_START_FAILURE_CODES.has(code) ? code : MODEL_START_FAILURE_MESSAGES.get(message)
   const sqlState = typeof code === "string" && /^[0-9A-Z]{5}$/.test(code) ? code : null
   return { failure: knownCode ?? safeFailureCategory(error), sqlState }
+}
+function isObjectiveModelStartInput(input, ids, workerOwnerId) {
+  const owner = record(input?.owner), payload = record(input?.payload), binding = inspectAgendaContextBinding(input)
+  const stepId = input?.correlationId
+  return input?.type === "model.started" && owner?.kind === "turn" && payload !== null
+    && typeof ids.rootTaskId === "string" && owner.userId === ids.userId && owner.sessionId === ids.sessionId
+    && owner.turnId === ids.turnId && owner.taskId === ids.rootTaskId && owner.rootTaskId === ids.rootTaskId
+    && owner.ownerId === workerOwnerId && Number.isSafeInteger(owner.leaseVersion) && owner.leaseVersion > 0
+    && owner.leaseExpiresAt instanceof Date && Number.isFinite(owner.leaseExpiresAt.getTime())
+    && typeof stepId === "string" && stepId.trim() === stepId && stepId.length > 0
+    && input.idempotencyKey === `turn:${ids.turnId}:event:model-started:${stepId}` && input.itemId === null
+    && typeof input.causationId === "string" && input.causationId.trim() === input.causationId && input.causationId.length > 0
+    && input.actor === undefined && Object.keys(payload).sort().join(",") === "model,provider,taskId"
+    && payload.taskId === ids.rootTaskId && typeof payload.model === "string" && payload.model.length > 0
+    && typeof payload.provider === "string" && payload.provider.length > 0
+    && binding?.scope.userId === ids.userId && binding.scope.sessionId === ids.sessionId
+    && binding.scope.turnId === ids.turnId && binding.scope.rootTaskId === ids.rootTaskId
+    && binding.scope.stepId === stepId && binding.ownerId === workerOwnerId && binding.leaseVersion === owner.leaseVersion
 }
 function archivedWaitProgress(phase, progress = 0, errorKind = "none") {
   const safePhase = ARCHIVED_WAIT_PROGRESS_PHASES.has(phase) ? phase : "other"
@@ -1711,8 +1730,7 @@ async function startDiscoveryRuntime(workerOwnerId, resume) {
       return {
         ...store,
         async appendEvent(input, proof) {
-          if (!modelStartBarrierUsed && input?.type === "model.started" && input.owner?.kind === "turn"
-            && input.owner.turnId === ids.turnId) {
+          if (!modelStartBarrierUsed && isObjectiveModelStartInput(input, ids, workerOwnerId)) {
             modelStartBarrierUsed = true
             say("P3_DISCOVERY_ROOT_BEFORE_MODEL_START " + JSON.stringify({ modelStartedPersisted: false }))
             await waitForCommand("continue-before-model-start")
@@ -1721,12 +1739,12 @@ async function startDiscoveryRuntime(workerOwnerId, resume) {
           let result
           try { result = await store.appendEvent(input, proof) }
           catch (error) {
-            if (input?.type === "model.started" && input.owner?.kind === "turn" && input.owner.turnId === ids.turnId) {
+            if (isObjectiveModelStartInput(input, ids, workerOwnerId)) {
               try { say("P3_OBJECTIVE_MODEL_START_APPEND_REJECTED " + JSON.stringify(objectiveModelStartFailure(error))) } catch {}
             }
             throw error
           }
-          if (input?.type === "model.started" && input.owner?.kind === "turn" && input.owner.turnId === ids.turnId) {
+          if (isObjectiveModelStartInput(input, ids, workerOwnerId)) {
             say("P3_OBJECTIVE_MODEL_START_PERSISTED")
           }
           return result
