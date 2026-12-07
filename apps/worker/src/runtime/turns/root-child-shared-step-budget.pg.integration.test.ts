@@ -14,6 +14,14 @@ import { TurnEngine } from "./turn-engine.js"
 import { ROOT_CHILD_STEP_BUDGET_ENABLED_ENV } from "./turn-engine-root-step-reservations.js"
 
 const DATABASE_NAME = "applymate_agent_brain_ci"
+const SAFE_DIAGNOSTIC_ERROR_CODES = new Set([
+  "final_unverified", "step_limit", "model_incomplete", "persistence_conflict", "invalid_output",
+  "budget_exhausted", "no_progress", "evidence_missing", "evidence_conflict", "business_precondition_failed",
+  "discovery_memory_overflow", "root_budget_wait_all_terminal_evidence_unavailable", "root_budget_wait_target_limit",
+  "root_budget_wait_target_deadline_unresolved", "root_budget_wait_scope_changed", "root_budget_wait_turn_fenced",
+  "root_budget_wait_step_intent_invalid", "root_budget_wait_store_unavailable", "root_budget_wait_handoff_unavailable",
+  "root_budget_wait_candidate_unknown_result", "root_budget_terminal_result_unavailable", "root_budget_wait_binding_conflict",
+])
 const FIXTURE_MODEL_PROFILE = {
   provider: "fixture", model: "fixture-model", nativeTools: true, structuredOutput: true, streaming: true, continuationCursor: false,
   supportsParallelTools: false, supportsStreamingToolArgs: true, supportsReasoningSummary: true, supportsResponseContinuation: false,
@@ -277,9 +285,8 @@ async function runRootUntilModel(value: Fixture): Promise<HeldRootExecution> {
     if (outcome.kind !== "model_started") {
       controller.abort(new Error("root budget agenda model barrier did not open"))
       if (outcome.kind === "turn_resolved") {
-        const code = typeof outcome.result.errorCode === "string"
-          && /^(?:[a-z][a-z0-9_]{0,80}|[0-9A-Z]{5})$/.test(outcome.result.errorCode)
-          ? outcome.result.errorCode : "none"
+        const code = typeof outcome.result.errorCode === "string" && SAFE_DIAGNOSTIC_ERROR_CODES.has(outcome.result.errorCode)
+          ? outcome.result.errorCode : "other"
         const waitKind = outcome.result.waitKind ?? "none"
         throw new Error([
           "root budget Turn resolved before model barrier",
@@ -433,24 +440,21 @@ async function insertRootBudgetWaitBinding(value: Fixture, wait: { waitId: strin
 }
 
 async function seedForeignTurnRoot(value: Fixture): Promise<{ rootTaskId: string }> {
-  const suffix = randomUUID(), sessionId = `root-budget-foreign-session-${suffix}`
-  const turnId = `root-budget-foreign-turn-${suffix}`, rootTaskId = `root-budget-foreign-root-${suffix}`
-  await pool!.query(`INSERT INTO "agent_sessions" ("id", "userId", "goal", "status", "source", "updatedAt")
-    VALUES ($1, $2, 'cross-Turn Root constraint fixture', 'running', 'test', CURRENT_TIMESTAMP)`, [sessionId, value.userId])
+  const suffix = randomUUID(), turnId = `root-budget-foreign-turn-${suffix}`, rootTaskId = `root-budget-foreign-root-${suffix}`
   await pool!.query(`INSERT INTO "agent_turns"
     ("id", "sessionId", "userId", "status", "source", "input", "modelProfileSnapshot", "toolPolicySnapshot", "budgetSnapshot",
-     "leaseOwnerId", "leaseExpiresAt", "leaseStartedAt", "leaseVersion", "updatedAt")
-    VALUES ($1, $2, $3, 'in_progress', 'user', '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb,
-      $4, CURRENT_TIMESTAMP + INTERVAL '5 minutes', CURRENT_TIMESTAMP, 1, CURRENT_TIMESTAMP)`,
-  [turnId, sessionId, value.userId, `${value.turnOwner}-foreign`])
+     "leaseOwnerId", "leaseExpiresAt", "leaseStartedAt", "leaseVersion", "completedAt", "updatedAt")
+    VALUES ($1, $2, $3, 'failed', 'user', '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb,
+      NULL, NULL, NULL, 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
+  [turnId, value.sessionId, value.userId])
   await pool!.query(`INSERT INTO "sub_agent_tasks"
     ("id", "sessionId", "turnId", "rootTaskId", "parentTaskId", "path", "depth", "role", "taskType", "status", "goal",
      "constraints", "successCriteria", "allowedActions", "context", "expectedOutputSchema", "modelProfileSnapshot", "toolPolicySnapshot",
-     "budgetSnapshot", "attemptCount", "maxAttempts", "leaseOwner", "leaseExpiresAt", "updatedAt")
-    VALUES ($1, $2, $3, NULL, NULL, '/root', 0, 'orchestrator', 'root', 'running', 'foreign root fixture',
+     "budgetSnapshot", "attemptCount", "maxAttempts", "failureReason", "completedAt", "leaseOwner", "leaseExpiresAt", "updatedAt")
+    VALUES ($1, $2, $3, NULL, NULL, '/root', 0, 'orchestrator', 'root', 'failed', 'foreign root fixture',
       '[]'::jsonb, '[]'::jsonb, '[]'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb,
-      '{}'::jsonb, 1, 1, $4, CURRENT_TIMESTAMP + INTERVAL '5 minutes', CURRENT_TIMESTAMP)`,
-  [rootTaskId, sessionId, turnId, `${value.turnOwner}-foreign`])
+      '{}'::jsonb, 1, 1, 'fixture terminal', CURRENT_TIMESTAMP, NULL, NULL, CURRENT_TIMESTAMP)`,
+  [rootTaskId, value.sessionId, turnId])
   await pool!.query(`UPDATE "sub_agent_tasks" SET "rootTaskId" = $1 WHERE "id" = $1`, [rootTaskId])
   await pool!.query(`UPDATE "agent_turns" SET "rootTaskId" = $1 WHERE "id" = $2`, [rootTaskId, turnId])
   return { rootTaskId }
