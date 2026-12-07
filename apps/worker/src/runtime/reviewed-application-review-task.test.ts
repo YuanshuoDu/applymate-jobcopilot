@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest"
 import { hashReviewedApplicationMaterialProof, type ReviewedApplicationMaterialProof } from "@jobcopilot/shared"
 import {
-  lockOrCreateReviewedApplicationTask, readReviewedApplicationReviewBinding,
+  lockOrCreateReviewedApplicationTask, readReviewedApplicationReviewBinding, readReviewedApplicationReviewReplay,
   writeReviewedApplicationReviewBinding, REVIEW_BINDING_EVENT, REVIEW_BINDING_SCHEMA, type ReviewedApplicationReviewBinding,
 } from "./reviewed-application-review-task.js"
 
@@ -30,6 +30,23 @@ function readyRow(overrides: Record<string, unknown> = {}) {
 }
 
 describe("reviewed application review task binding", () => {
+  it("reports only a fixed replay-denial stage in explicit test mode", async () => {
+    vi.stubEnv("NODE_ENV", "test")
+    vi.stubEnv("AGENT_REVIEWED_APPLICATION_REVIEW_ISSUANCE_DIAGNOSTICS", "1")
+    const output = vi.spyOn(console, "info").mockImplementation(() => undefined)
+    try {
+      await expect(readReviewedApplicationReviewReplay({ query: vi.fn() } as never, {
+        value: null, lease: {} as never, intent: { jobId: scope.jobId, sourceTurnId: proof.sourceTurnId }, proof,
+        applicationTaskId: "application-1", approvalId: "review-1", toolCallId: "call-1",
+        hashes: { resourceHash: "a", materialHash: "b", answersHash: "c" }, title: "title", body: "body", now: scope.now,
+      })).resolves.toBeNull()
+      expect(output).toHaveBeenCalledExactlyOnceWith("reviewed_application_review_replay_denied=receipt")
+    } finally {
+      output.mockRestore()
+      vi.unstubAllEnvs()
+    }
+  })
+
   it("creates one same-Session ready task without an upsert reset", async () => {
     const query = vi.fn(async (sql: string, _params?: readonly unknown[]) => sql.includes("INSERT INTO \"application_tasks\"")
       ? { rows: [], rowCount: 1 } : { rows: [readyRow()], rowCount: 1 })

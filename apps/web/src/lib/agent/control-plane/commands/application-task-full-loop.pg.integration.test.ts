@@ -228,6 +228,8 @@ const REVIEW_ISSUANCE_DIAGNOSTIC_STAGES = new Set([
   "approval_hashes", "stored_approval", "approval_replay", "binding_conflict", "approval_issue", "approval_receipt",
   "binding_write", "commit",
 ])
+const REVIEW_REPLAY_DIAGNOSTIC_PREFIX = "reviewed_application_review_replay_denied="
+const REVIEW_REPLAY_DIAGNOSTIC_STAGES = new Set(["receipt", "status", "dates", "binding", "scope", "events", "wait"])
 
 type Child = ChildProcess & {
   readonly lines: string[]
@@ -244,6 +246,11 @@ function reviewIssuanceFailureStage(lines: readonly string[], markerOffset: numb
   const marker = lines.filter(line => line.startsWith(REVIEW_ISSUANCE_DIAGNOSTIC_PREFIX)).slice(markerOffset).at(-1)
   const stage = marker?.match(/^reviewed_application_review_issuance_(?:denied|exception)=([a-z_]+)$/)?.[1]
   return stage && REVIEW_ISSUANCE_DIAGNOSTIC_STAGES.has(stage) ? stage : "unavailable"
+}
+function reviewReplayFailureStage(lines: readonly string[], markerOffset: number): string {
+  const marker = lines.filter(line => line.startsWith(REVIEW_REPLAY_DIAGNOSTIC_PREFIX)).slice(markerOffset).at(-1)
+  const stage = marker?.slice(REVIEW_REPLAY_DIAGNOSTIC_PREFIX.length)
+  return stage && REVIEW_REPLAY_DIAGNOSTIC_STAGES.has(stage) ? stage : "unavailable"
 }
 type FixtureStats = {
   submitCount: number
@@ -2623,6 +2630,7 @@ async function readReviewedSourceProof(scenario: ReviewedScenario) {
 async function issueReviewedWait(scenario: ReviewedScenario, label: string) {
   const diagnosticWorker = worker
   const priorIssuanceMarkerCount = diagnosticWorker?.lines.filter(line => line.startsWith(REVIEW_ISSUANCE_DIAGNOSTIC_PREFIX)).length ?? 0
+  const priorReplayMarkerCount = diagnosticWorker?.lines.filter(line => line.startsWith(REVIEW_REPLAY_DIAGNOSTIC_PREFIX)).length ?? 0
   const { POST: review } = await import("@/app/api/agent/sessions/[id]/reviewed-application-review/route")
   const { userId, sessionId, jobId, sourceTurnId, token } = scenario
   const response = await review(apiRequest(`/api/agent/sessions/${sessionId}/reviewed-application-review`, token, "POST", {
@@ -2636,7 +2644,9 @@ async function issueReviewedWait(scenario: ReviewedScenario, label: string) {
     const turn = await testDb.agentTurn.findFirst({ where: { id: reviewTurnId, sessionId, userId }, select: { status: true, error: true, leaseOwnerId: true } })
     if (turn?.status === "failed") {
       const stage = reviewIssuanceFailureStage(diagnosticWorker?.lines ?? [], priorIssuanceMarkerCount)
+      const replayStage = reviewReplayFailureStage(diagnosticWorker?.lines ?? [], priorReplayMarkerCount)
       console.info(`reviewed_application_review_issuer_failure_stage=${stage}`)
+      console.info(`reviewed_application_review_replay_failure_stage=${replayStage}`)
       throw new Error(`reviewed_application_review_failed: ${diagnosticMachineErrorCode(turn.error) ?? "unknown"}`)
     }
     return turn?.status === "waiting_for_approval" && turn.leaseOwnerId === null ? testDb.agentApproval.findUnique({ where: { id: approvalId } }) : null
@@ -3601,6 +3611,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     const reviewedWorker = worker, reviewedStdin = reviewedWorker?.stdin
     if (!reviewedWorker || !reviewedStdin) throw new Error("reviewed_worker_command_unavailable")
     const issuanceMarkerOffset = reviewedWorker.lines.filter(line => line.startsWith(REVIEW_ISSUANCE_DIAGNOSTIC_PREFIX)).length
+    const replayMarkerOffset = reviewedWorker.lines.filter(line => line.startsWith(REVIEW_REPLAY_DIAGNOSTIC_PREFIX)).length
     cleanup?.(async () => {
       if (exited(reviewedWorker)) return
       reviewedStdin.write("stop-reviewed-wakeups\n")
@@ -3683,6 +3694,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         rootStatus: root ? multipartDiagnosticState(root.status, ["queued", "running", "retrying", "waiting", "waiting_for_user", "completed", "failed", "interrupted", "cancelled", "closed"]) : "unavailable",
         rootFailureReasonCode: root ? diagnosticMachineErrorCode(root.failureReason) ?? "none" : "none",
         reviewIssuanceFailureStage: reviewIssuanceFailureStage(reviewedWorker.lines, issuanceMarkerOffset),
+        reviewReplayFailureStage: reviewReplayFailureStage(reviewedWorker.lines, replayMarkerOffset),
         rootAttemptCount: root?.attemptCount ?? 0, rootLeaseActive: Boolean(root?.leaseOwner || root?.leaseExpiresAt), failedEventCount,
         steps: steps.map(step => ({ ordinal: step.ordinal, attempt: step.attempt,
           status: multipartDiagnosticState(step.status, ["queued", "running", "streaming", "waiting_for_tool", "completed", "failed", "interrupted", "cancelled"]),
