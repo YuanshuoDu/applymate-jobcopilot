@@ -6457,6 +6457,23 @@ function processFixtureDiagnostics(child: ProcessFixtureChild): string {
 
 const OBJECTIVE_RESTART_FAILURE_PREFIX = "P3_OBJECTIVE_RESTART_FAILURE "
 const OBJECTIVE_RESTART_MODEL_STREAM_PREFIX = "P3_OBJECTIVE_ROOT_MODEL_STREAM "
+const OBJECTIVE_MODEL_START_GATE_ACTIVE_MARKER = "P3_DISCOVERY_MODEL_START_GATE_ACTIVE"
+const OBJECTIVE_MODEL_START_GATE_REJECTION_PREFIX = "P3_DISCOVERY_MODEL_START_GATE_REJECTED "
+const OBJECTIVE_MODEL_START_GATE_REASONS = new Set([
+  "not_model_started", "event_scope", "event_lease", "event_identity", "event_payload", "step_not_active",
+  "lease_not_current", "agenda_missing", "model_start_exists", "query_result", "query_error", "admitted",
+])
+function objectiveModelStartGateRejection(child: ProcessFixtureChild): string {
+  const markers = child.output.filter(line => line.startsWith(OBJECTIVE_MODEL_START_GATE_REJECTION_PREFIX))
+  if (markers.length === 0) return "none"
+  if (markers.length > 1) return "duplicate"
+  try {
+    const source = record(JSON.parse(markers[0]!.slice(OBJECTIVE_MODEL_START_GATE_REJECTION_PREFIX.length)) as unknown)
+    return source && Object.keys(source).sort().join(",") === "reason"
+      ? diagnosticEnum(source.reason, OBJECTIVE_MODEL_START_GATE_REASONS) ?? "other"
+      : "malformed"
+  } catch { return "malformed" }
+}
 function objectiveRestartFailureProjection(child: ProcessFixtureChild): RecordValue {
   const markers = child.output.filter(line => line.startsWith(OBJECTIVE_RESTART_FAILURE_PREFIX))
   const rounds = child.output.flatMap(line => {
@@ -6696,6 +6713,8 @@ async function objectivePreModelRestartFailureDiagnostic(pool: Pool, child: Proc
   const wait = waitResult.rows.length === 1 ? waitResult.rows[0] : null
   const boundedState = boundedStateResult.rows.length === 1 ? boundedStateResult.rows[0] : null
   const count = (value: unknown) => diagnosticBoundedCount(value) ?? 0
+  const modelStartGateActive = child.output.includes(OBJECTIVE_MODEL_START_GATE_ACTIVE_MARKER)
+  const modelStartGateRejection = objectiveModelStartGateRejection(child)
   const consumedInputIds = Array.isArray(boundedState?.latestConsumedInputIds)
     && boundedState.latestConsumedInputIds.every(inputId => typeof inputId === "string")
     ? boundedState.latestConsumedInputIds as string[] : null
@@ -6727,6 +6746,7 @@ async function objectivePreModelRestartFailureDiagnostic(pool: Pool, child: Proc
       rootBeforeModelMarkerSeen: child.output.some(line => line.startsWith("P3_DISCOVERY_ROOT_BEFORE_MODEL_START ")),
       modelStartContinueMarkerSeen: child.output.includes("P3_OBJECTIVE_MODEL_START_CONTINUED"),
       modelStartPersistedMarkerSeen: child.output.includes("P3_OBJECTIVE_MODEL_START_PERSISTED"),
+      modelStartGateActiveMarkerSeen: modelStartGateActive, modelStartGateRejection,
       modelStartAppendFailure,
       modelStreamMarkerSeen: child.output.some(line => line.startsWith("P3_OBJECTIVE_ROOT_MODEL_STREAM ")),
       objectiveFailureMarkerSeen: child.output.some(line => line.startsWith("P3_OBJECTIVE_RESTART_FAILURE ")),
@@ -16091,7 +16111,28 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       await waitForProcessLine(workerTwo, "P3_DISCOVERY_SECOND_WORKER_READY ", 45_000)
       await waitForProcessLine(workerTwo, "P3_DISCOVERY_WAIT_OUTCOME_COMMITTED", 90_000)
       workerTwo.stdin?.write("continue-after-wait-outcome-commit\n")
-      const gateLine = await waitForProcessLine(workerTwo, "P3_DISCOVERY_ROOT_BEFORE_MODEL_START ", 90_000)
+      let gateLine: string
+      try {
+        gateLine = await waitForProcessLine(workerTwo, "P3_DISCOVERY_ROOT_BEFORE_MODEL_START ", 90_000)
+      } catch (error: unknown) {
+        let safeDiagnostic: RecordValue = { available: false }
+        let diagnosticWaitLookupCount = 0
+        try {
+          const diagnosticWait = await pool!.query<{ id: string }>(`SELECT "id" FROM "agent_wait_conditions"
+            WHERE "userId"=$1 AND "sessionId"=$2 AND "turnId"=$3 AND "parentTaskId"=$4 AND "idempotencyKey"=$5 LIMIT 2`,
+          [value.userId, value.sessionId, value.turnId, rootTaskId, `p3-process-restart-discovery-wait:${value.turnId}`])
+          diagnosticWaitLookupCount = diagnosticWait.rows.length
+          safeDiagnostic = await objectivePreModelRestartFailureDiagnostic(pool!, workerTwo, {
+            turnId: value.turnId, sessionId: value.sessionId, userId: value.userId, rootTaskId,
+            heldStepId: null, waitId: diagnosticWait.rows.length === 1 ? diagnosticWait.rows[0]!.id : "diagnostic-wait-unavailable",
+            priorLeaseVersion: waiting.rows[0]!.leaseVersion, workerSlot: "worker2",
+          })
+        } catch { safeDiagnostic = { available: false } }
+        const failureKind = error instanceof Error && error.message.startsWith("Timed out waiting for")
+          ? "timeout" : "worker_exit_or_wait_error"
+        throw new Error("ObjectiveStart same-Step pre-model gate failure: " + failureKind
+          + "; safeDiagnostic=" + boundedDiagnostic(JSON.stringify({ ...safeDiagnostic, diagnosticWaitLookupCount }), 3_200))
+      }
       expect(record(JSON.parse(gateLine.slice("P3_DISCOVERY_ROOT_BEFORE_MODEL_START ".length)))).toEqual({
         modelStartedPersisted: false,
       })
@@ -16711,7 +16752,9 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
           const toolOutput = waitResult ? await readWaitToolOutput(waitResult, expected.callId, stepId) : null
           const outputTasks = Array.isArray(toolOutput?.tasks) ? toolOutput.tasks.map(record).filter((task): task is RecordValue => task !== null) : []
           const outputTaskById = new Map(outputTasks.map(task => [task.taskId, task]))
-          const toolOutputValid = waitCallItems.length === 1 && waitResultItems.length === 1
+          const toolOutputShapeValid = toolOutput !== null
+            && Object.keys(toolOutput).sort().join(",") === "matchedTaskIds,status,targetTaskIds,tasks,waitId"
+          const toolOutputValid = toolOutputShapeValid && waitCallItems.length === 1 && waitResultItems.length === 1
             && waitCallContent?.toolName === "agent.wait" && waitCallContent?.status === "completed"
             && waitCallContent?.toolVersion === "1" && waitCallContent?.errorCode === null
             && waitCallInput?.idempotencyKey === expected.idempotencyKey
@@ -16719,9 +16762,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
             && sameUniqueIds(targetIds, asStringList(waitCallInput?.taskIds))
             && waitResultContent?.toolCallId === expected.callId && waitResultContent?.errorCode === null
             && toolOutput?.waitId === wait.id && toolOutput?.status === "ready"
-            && typeof toolOutput?.deadlineAt === "string"
-            && Date.parse(toolOutput.deadlineAt) === wait.deadlineAt?.getTime()
-            && sameUniqueIds(targetIds, asStringList(toolOutput?.taskIds))
+            && sameUniqueIds(targetIds, asStringList(toolOutput?.targetTaskIds))
             && sameUniqueIds(targetIds, asStringList(toolOutput?.matchedTaskIds))
             && outputTasks.length === expected.targetCount && outputTaskById.size === outputTasks.length
             && targetIds.every(id => {
