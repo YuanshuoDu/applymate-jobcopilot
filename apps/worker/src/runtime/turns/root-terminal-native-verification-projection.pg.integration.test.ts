@@ -29,6 +29,7 @@ function disposableUrl(): string | null {
 const databaseUrl = disposableUrl(), describePg = databaseUrl ? describe : describe.skip
 const suffix = randomUUID(), ids = {
   user: `root-terminal-native-user-${suffix}`, session: `root-terminal-native-session-${suffix}`,
+  job: `root-terminal-native-job-${suffix}`,
   turn: `root-terminal-native-turn-${suffix}`, root: `root-terminal-native-root-${suffix}`,
   rootStep: `root-terminal-native-step-${suffix}`, turnOwner: `root-terminal-native-turn-owner-${suffix}`,
   taskOwner: `root-terminal-native-task-owner-${suffix}`,
@@ -43,6 +44,9 @@ let pool: Pool | undefined
 async function seed(): Promise<void> {
   await pool!.query(`INSERT INTO "User" ("id", "email", "updatedAt") VALUES ($1, $2, CURRENT_TIMESTAMP)`,
     [ids.user, `${ids.user}@example.invalid`])
+  await pool!.query(`INSERT INTO "Job" ("id", "userId", "company", "role", "location", "status", "source", "description", "updatedAt")
+    VALUES ($1, $2, 'Synthetic Employer', 'Research Engineer', 'Dublin', 'saved', 'agent', 'Synthetic source for evidence binding', CURRENT_TIMESTAMP)`,
+  [ids.job, ids.user])
   await pool!.query(`INSERT INTO "agent_sessions" ("id", "userId", "goal", "status", "source", "updatedAt")
     VALUES ($1, $2, 'Root terminal native receipt', 'running', 'test', CURRENT_TIMESTAMP)`, [ids.session, ids.user])
   await pool!.query(`INSERT INTO "agent_turns"
@@ -69,8 +73,30 @@ async function seed(): Promise<void> {
 
 type ProductionWorkerPhase = "analyst_source" | "native_auditor"
 const NON_COMPLETED_WORKER_OUTCOMES = new Set(["retrying", "failed", "waiting", "waiting_for_user", "interrupted", "skipped", "lease_lost"])
+const SOURCE_SEARCH_CALL_ID = "root-terminal-native-source-search"
+type SourceModelTrace = { searchCalls: number; successfulReceiptReads: number }
 
-async function completeWithProductionWorker(taskId: string, phase: ProductionWorkerPhase): Promise<string> {
+function record(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null
+}
+
+function sourceEvidenceFromSearchReceipt(request: HarnessModelRequest): { id: string; kind: "job"; ref: string; source: string } {
+  const receipts = request.messages.flatMap(message => message.role === "tool"
+    ? message.content.flatMap(part => part.type === "tool_result" && part.toolUseId === SOURCE_SEARCH_CALL_ID ? [part] : [])
+    : [])
+  const receipt = receipts[0]
+  if (receipts.length !== 1 || !receipt || receipt.isError === true) throw new Error("root_terminal_native_source_search_receipt_unavailable")
+  let output: unknown
+  try { output = JSON.parse(receipt.content) as unknown } catch { throw new Error("root_terminal_native_source_search_receipt_unavailable") }
+  const rows = record(output)?.jobs
+  const job = Array.isArray(rows) && rows.length === 1 ? record(rows[0]) : null
+  if (!job || job.id !== ids.job || typeof job.source !== "string" || !job.source.trim()) {
+    throw new Error("root_terminal_native_source_search_receipt_unavailable")
+  }
+  return { id: `read:job:${job.id}`, kind: "job", ref: job.id, source: job.source }
+}
+
+async function completeWithProductionWorker(taskId: string, phase: ProductionWorkerPhase, sourceTrace?: SourceModelTrace): Promise<string> {
   const [{ AgentTreeManager }, { createProductionChildExecutor }, { PgSubagentTaskStore }, { runSubagentQueueJob }] = await Promise.all([
     import("../subagents/manager.js"), import("../subagents/production-child-runtime.js"),
     import("../subagents/pg-store.js"), import("../../queue/subagent-pause-dispatch.js"),
@@ -92,10 +118,26 @@ async function completeWithProductionWorker(taskId: string, phase: ProductionWor
           criteria: packet.criteria.map(item => ({ criterionId: item.criterionId, disposition: "passed", reasonCode: "meets_criterion",
             evidenceReferenceIds: [packet.target.referenceId, ...packet.evidence.filter(entry => entry.kind === "tool_result").map(entry => entry.referenceId)] })) })
       } else if (task.role === "analyst" && task.taskType === "research") {
-        output = JSON.stringify({ schemaVersion: ROLE_RESULT_SCHEMA, role: "analyst", status: "completed",
-          findings: [{ jobId: "synthetic-job-1", score: 8, evidenceIds: ["source-evidence-1"] }],
-          evidence: [{ id: "source-evidence-1", kind: "source", ref: "source:fixture", source: "fixture" }],
-          summary: "One synthetic source fact." })
+        if (phase !== "analyst_source") throw new Error("root_terminal_native_model_role_unavailable")
+        let calls = 0
+        return { id: "root-terminal-native-verifier", profile, async *stream(request: HarnessModelRequest) {
+          calls += 1
+          if (calls === 1) {
+            if (sourceTrace) sourceTrace.searchCalls += 1
+            yield { type: "tool_call_completed", callId: SOURCE_SEARCH_CALL_ID, name: "jobs.search",
+              arguments: { target: "Research Engineer", location: "Dublin", source: "agent", limit: 5 } }
+            yield { type: "completed", finishReason: "tool_calls" }
+            return
+          }
+          const evidence = sourceEvidenceFromSearchReceipt(request)
+          if (sourceTrace) sourceTrace.successfulReceiptReads += 1
+          output = JSON.stringify({ schemaVersion: ROLE_RESULT_SCHEMA, role: "analyst", status: "completed",
+            findings: [{ jobId: evidence.ref, score: 8, evidenceIds: [evidence.id] }], evidence: [evidence],
+            summary: "One synthetic source fact." })
+          yield { type: "text_delta", text: output }
+          yield { type: "usage", inputTokens: 23, outputTokens: 7, estimatedCostUsd: 0.001 }
+          yield { type: "completed", finishReason: "stop" }
+        } } satisfies ModelAdapter
       } else throw new Error("root_terminal_native_model_role_unavailable")
       return { id: "root-terminal-native-verifier", profile, async *stream(_request: HarnessModelRequest) {
         yield { type: "text_delta", text: output }
@@ -139,7 +181,22 @@ describePg("Root terminal native verification receipts on disposable PostgreSQL"
         goal, successCriteria: criteria, allowedActions: ["jobs.search"], context: { fixture: "root-terminal-native-projection" } },
       outputSchemaMarker: { schemaVersion: ROLE_RESULT_SCHEMA, role: "analyst" } })
     const sourceTaskId = source.child.taskId
-    await completeWithProductionWorker(sourceTaskId, "analyst_source")
+    const sourceTrace: SourceModelTrace = { searchCalls: 0, successfulReceiptReads: 0 }
+    await completeWithProductionWorker(sourceTaskId, "analyst_source", sourceTrace)
+    expect(sourceTrace).toEqual({ searchCalls: 1, successfulReceiptReads: 1 })
+    const searchItems = await pool!.query<{ calls: number; results: number; jobId: string | null; jobSource: string | null }>(`SELECT
+      (SELECT COUNT(*)::int FROM "agent_items" WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" = $3
+        AND "type" = 'tool_call' AND "status" = 'completed' AND "content"->>'toolCallId' = $4
+        AND "content"->>'toolName' = 'jobs.search') AS "calls",
+      (SELECT COUNT(*)::int FROM "agent_items" WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" = $3
+        AND "type" = 'tool_result' AND "status" = 'completed' AND "content"->>'toolCallId' = $4
+        AND "content"->>'errorCode' IS NULL) AS "results",
+      (SELECT "content"->'output'->'jobs'->0->>'id' FROM "agent_items" WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" = $3
+        AND "type" = 'tool_result' AND "content"->>'toolCallId' = $4 LIMIT 1) AS "jobId",
+      (SELECT "content"->'output'->'jobs'->0->>'source' FROM "agent_items" WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" = $3
+        AND "type" = 'tool_result' AND "content"->>'toolCallId' = $4 LIMIT 1) AS "jobSource"`,
+    [ids.session, ids.turn, sourceTaskId, SOURCE_SEARCH_CALL_ID])
+    expect(searchItems.rows[0]).toEqual({ calls: 1, results: 1, jobId: ids.job, jobSource: "agent" })
     const graph = await pool!.query<{ count: number }>(`SELECT COUNT(*)::int AS "count" FROM "agent_items"
       WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "taskId" = $4 AND "type" = 'task_graph'` ,
     [taskGraphItemId(ids.root), ids.session, ids.turn, ids.root])
