@@ -151,16 +151,17 @@ async function currentWait(tx: Tx, approval: Approval, turnId: string, taskId: s
     waitKind: "approval", approvalId, toolCallId, action: "review_application", title, body, impact,
     scopeHash, receiptRevision: revision, expiresAt: expiresAt.toISOString(), decision: null,
   }) || events.length !== 2 || events.some(event => event.sessionId !== sessionId || event.turnId !== turnId
-    || event.taskId !== taskId || event.actor !== "orchestrator")) return false
+    || event.actor !== "orchestrator")) return false
   const request = events.find(event => event.type === "approval.requested")
   const start = events.find(event => event.type === "item.started")
   const issuedScopeHash = record(request?.payload)?.scopeHash
   // The request event retains its original hash when the current receipt and Wait are rotated.
-  return Boolean(request && request.itemId === null && request.correlationId === approvalId
+  return Boolean(request && request.taskId === taskId && request.itemId === null && request.correlationId === approvalId
     && request.idempotencyKey === "approval:" + approvalId + ":requested"
     && isApprovalHash(issuedScopeHash) && issuedScopeHash.length === 64
     && sameJson(request.payload, { approvalId, action: "review_application", scopeHash: issuedScopeHash, revision })
-    && start && start.itemId === itemId && start.correlationId === itemId
+    // The canonical Wait projector deliberately emits item.started without a task binding.
+    && start && start.taskId === null && start.itemId === itemId && start.correlationId === itemId
     && start.idempotencyKey === "agent-wait:" + itemId + ":started"
     && sameJson(start.payload, { itemId, waitKind: "approval", approvalId, toolCallId }))
 }

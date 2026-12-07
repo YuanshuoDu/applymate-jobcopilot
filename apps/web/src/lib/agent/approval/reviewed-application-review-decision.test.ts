@@ -74,7 +74,8 @@ async function fixture() {
   const request = { sessionId, turnId, taskId, itemId: null, actor: "orchestrator", type: "approval.requested",
     correlationId: approvalId, idempotencyKey: "approval:" + approvalId + ":requested",
     payload: { approvalId, action, scopeHash: approval.scopeHash, revision } }
-  const started = { sessionId, turnId, taskId, itemId, actor: "orchestrator", type: "item.started",
+  // projectApprovalWaitInTransaction emits item.started with taskId null.
+  const started = { sessionId, turnId, taskId: null as string | null, itemId, actor: "orchestrator", type: "item.started",
     correlationId: itemId, idempotencyKey: "agent-wait:" + itemId + ":started",
     payload: { itemId, waitKind: "approval", approvalId, toolCallId } }
   const task = { ...identity, id: taskId, resumeId: baseResume.id, status: "waiting_for_user", checkpoint: "materials_ready",
@@ -251,6 +252,7 @@ describe("readReviewedApplicationReviewDecision", () => {
     ["foreign session owner", state => { state.approval.session.userId = "foreign" }],
     ["wrong Wait scope", state => { state.wait.content.scopeHash = "0".repeat(64) }],
     ["missing Wait start fact", state => { state.auditEvents.pop() }],
+    ["wrong approval request task", state => { state.request.taskId = "another-task" }],
     ["wrong Wait owner task", state => { state.started.taskId = "another-task" }],
     ["resolved receipt", state => { state.approval.status = "approved" }],
     ["receipt hash drift", state => { state.approval.scopeHash = "0".repeat(64) }],
