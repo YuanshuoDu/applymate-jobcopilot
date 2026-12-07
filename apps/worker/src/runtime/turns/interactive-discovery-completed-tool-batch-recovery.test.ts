@@ -29,8 +29,14 @@ const lease = { ...scope, ownerId: "worker-1", leaseVersion: 4, leaseStartedAt: 
 const stepId = "step-1", callId = "call-1", callItemId = "call-item-1", resultItemId = "result-item-1"
 const agenda = { schemaVersion: "agenda-test", ...scope, stepId, resumeFence: { inputThroughSequence: "4", consumedInputIds: ["input-1"] } }
 const usage = { inputTokens: 17, outputTokens: 5, estimatedCostUsd: 0.003 }
+type EventRow = {
+  id: string; type: string; userId: string; sessionId: string; turnId: string; taskId: string; actor: string
+  itemId: string | null; correlationId: string; causationId: string | null; sequence: string; idempotencyKey: string
+  eventItemType: string | null; eventItemStepId: string | null; eventItemTaskId: string | null; payload: unknown
+  [key: string]: unknown
+}
 
-function toolLifecycleMirror(callId: string, toolName: string, phase: "started" | "completed", sequence: number, output: unknown): Record<string, unknown> {
+function toolLifecycleMirror(callId: string, toolName: string, phase: "started" | "completed", sequence: number, output: unknown): EventRow {
   const input = toolName === "agent.list" ? {} : { query: "Dublin" }
   const sourcePayload = phase === "started"
     ? { toolCallId: callId, toolName, toolVersion: "1", status: "started", input }
@@ -39,7 +45,8 @@ function toolLifecycleMirror(callId: string, toolName: string, phase: "started" 
   return { id: `tool-lifecycle:turn:${scope.rootTaskId}:${callId}:${phase}:${digest}`,
     type: phase === "started" ? "tool_call.started" : "tool_call.completed", ...scope, actor: "orchestrator", itemId: null,
     correlationId: callId, causationId: null, sequence: String(sequence),
-    idempotencyKey: `turn:${scope.rootTaskId}:tool-lifecycle:${callId}:${phase}:${digest}`, payload: phase === "started" ? null : sourcePayload }
+    idempotencyKey: `turn:${scope.rootTaskId}:tool-lifecycle:${callId}:${phase}:${digest}`,
+    eventItemType: null, eventItemStepId: null, eventItemTaskId: null, payload: phase === "started" ? null : sourcePayload }
 }
 
 function refreshToolLifecycleMirror(f: ReturnType<typeof fixture>, callId: string, toolName: string, phase: "started" | "completed", output: unknown) {
@@ -49,7 +56,7 @@ function refreshToolLifecycleMirror(f: ReturnType<typeof fixture>, callId: strin
   Object.assign(current, toolLifecycleMirror(callId, toolName, phase, Number(current.sequence), output))
 }
 
-function event(type: string, id: string, sequence: number, patch: Record<string, unknown> = {}) {
+function event(type: string, id: string, sequence: number, patch: Record<string, unknown> = {}): EventRow {
   return { id, type, userId: scope.userId, sessionId: scope.sessionId, turnId: scope.turnId, taskId: scope.rootTaskId,
     actor: "orchestrator", itemId: null, correlationId: stepId, causationId: null, sequence: String(sequence),
     idempotencyKey: `turn:${scope.turnId}:event:${type.replaceAll(".", "-")}:${stepId}`, eventItemType: null, eventItemStepId: null,
@@ -91,7 +98,7 @@ function fixture() {
     eventItemTaskId: scope.rootTaskId, payload: { toolCallId: callId, toolName: "jobs.search", status: "completed", errorCode: null, taskId: scope.rootTaskId } })
   const resultStart = itemEvent("item.started", "result-start", 12, resultItemId, "tool_result", `item-started:${resultItemId}`, { causationId: toolDone.id })
   const resultDone = itemEvent("item.completed", "result-done", 13, resultItemId, "tool_result", `tool-result-completed:${callId}:${resultItemId}:1`, { causationId: resultStart.id })
-  const events: Record<string, unknown>[] = [stepStart, agendaEvent, start, completed, modelUsage, callStart, toolStart, lifecycleStart, lifecycleDone, callDone, toolDone, resultStart, resultDone]
+  const events: EventRow[] = [stepStart, agendaEvent, start, completed, modelUsage, callStart, toolStart, lifecycleStart, lifecycleDone, callDone, toolDone, resultStart, resultDone]
   const client = { release: vi.fn(), query: vi.fn(async (sql: string) => {
     if (sql.includes("\"sub_agent_tasks\" AS task")) return { rows: [{ id: scope.rootTaskId, attemptCount: 1, status: "running", interruptRequestedAt: null, recoverableLease: true }] }
     if (sql.includes("FROM \"agent_steps\"")) return { rows: [lockedStep] }
