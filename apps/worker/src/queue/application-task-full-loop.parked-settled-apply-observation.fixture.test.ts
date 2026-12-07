@@ -224,6 +224,7 @@ describe("parked settled Apply phase observation", () => {
     expect(parkedSettledApplyPhaseMarker("worker_exact_intent")).toBe("PARKED_SETTLED_APPLY_PHASE worker_exact_intent")
     expect(parkedSettledApplyPhaseMarker("worker_private_runtime_start")).toBe("PARKED_SETTLED_APPLY_PHASE worker_private_runtime_start")
     expect(parkedSettledApplyPhaseMarker("worker_apply_worker_close")).toBe("PARKED_SETTLED_APPLY_PHASE worker_apply_worker_close")
+    expect(parkedSettledApplyPhaseMarker("worker_apply_results_pool")).toBe("PARKED_SETTLED_APPLY_PHASE worker_apply_results_pool")
     expect(parkedSettledApplyPhaseMarker("worker_queue_idle_check")).toBe("PARKED_SETTLED_APPLY_PHASE worker_queue_idle_check")
     expect(parkedSettledApplyPhaseMarker("private detail")).toBe("PARKED_SETTLED_APPLY_PHASE unclassified")
     expect(parkedSettledApplyPhaseMarker({ phase: "worker_registration" })).toBe("PARKED_SETTLED_APPLY_PHASE unclassified")
