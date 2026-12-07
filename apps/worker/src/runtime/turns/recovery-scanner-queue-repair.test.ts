@@ -65,7 +65,9 @@ function fixture(initial: DispatchState | null = {
       }
       if (sql.includes('INSERT INTO "agent_outbox"')) {
         if (!state.dispatch) {
-          state.dispatch = { id: String(params?.[0]), attemptCount: 0, publishedAt: null, payload: params?.[4] }
+          state.dispatch = {
+            id: String(params?.[0]), topic: String(params?.[1]), attemptCount: 0, publishedAt: null, payload: params?.[4],
+          }
           return { rows: [], rowCount: 1 }
         }
         return { rows: [], rowCount: 0 }
