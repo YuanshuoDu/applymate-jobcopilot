@@ -195,6 +195,7 @@ jobs:
           const root = process.env.GITHUB_WORKSPACE
           const sql = name => readFileSync(resolve(root, "apps/web/prisma/rls", name), "utf8")
           const enableSql = sql("enable.sql").replace("\\ir tenant-context-proof.sql", () => sql("tenant-context-proof.sql"))
+            .replace("\\ir reviewed-fill-handoff-proof.sql", () => sql("reviewed-fill-handoff-proof.sql"))
           const roles = [
             ["applymate_full_loop_web", "COMPLETED_FILL_WEB_DATABASE_URL"],
             ["applymate_full_loop_worker", "COMPLETED_FILL_ORDINARY_WORKER_DATABASE_URL"],

@@ -14,6 +14,7 @@ STABLE
 AS $$ SELECT NULLIF(current_setting('app.user_id', true), '') $$;
 
 \ir tenant-context-proof.sql
+\ir reviewed-fill-handoff-proof.sql
 
 ALTER TABLE "User" ENABLE ROW LEVEL SECURITY;
 ALTER TABLE "Account" ENABLE ROW LEVEL SECURITY;

@@ -1,6 +1,7 @@
 import type { Prisma } from "@prisma/client"
 import { buildReviewedFillHandoffOutboxData } from "@jobcopilot/shared"
 
+import { isTenantContextAuthenticated, tenantRlsEnabled } from "@/lib/db/tenant-store"
 import { acquireSourceMaterialFence } from "../source-material-fence"
 import type { ResolvedApprovalRow } from "./decision"
 import type { readReviewedApplicationReviewDecision } from "./reviewed-application-review-decision"
@@ -154,7 +155,20 @@ export async function appendReviewedFillSourceBindingInTransaction(
     predecessorTurnId: approval.turnId,
   })
   if (!handoff) throw new ApprovalStoreError("approval_integrity_error", "Reviewed application handoff is incomplete")
-  await tx.agentOutbox.create({ data: { ...handoff, payload: handoff.payload as Prisma.InputJsonValue } })
+  const outbox = await tx.agentOutbox.create({
+    data: { ...handoff, payload: handoff.payload as Prisma.InputJsonValue }, select: { id: true },
+  })
+  if (tenantRlsEnabled()) {
+    if (!isTenantContextAuthenticated(approval.userId)) {
+      throw new ApprovalStoreError("approval_integrity_error", "Reviewed application handoff owner is unavailable")
+    }
+    const registered = await tx.$queryRaw<Array<{ registered: boolean }>>`
+      SELECT app_private.register_reviewed_fill_handoff_owner(${outbox.id}) AS registered
+    `
+    if (registered.length !== 1 || registered[0]?.registered !== true) {
+      throw new ApprovalStoreError("approval_integrity_error", "Reviewed application handoff owner is unavailable")
+    }
+  }
 }
 
 function safeId(value: unknown): value is string {

@@ -1,8 +1,8 @@
-import { describe, expect, it, vi } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import type { PrismaClient } from "@prisma/client"
 import { buildReviewedFillHandoffOutboxData } from "@jobcopilot/shared"
 
-import { receiveReviewedFillHandoff, ReviewedFillHandoffNotFoundError } from "./reviewed-fill-handoff-receiver"
+import { receiveReviewedFillHandoff, resolveReviewedFillHandoffOwner, ReviewedFillHandoffNotFoundError } from "./reviewed-fill-handoff-receiver"
 
 const stored = {
   id: "handoff-row",
@@ -21,6 +21,8 @@ function fixture(row: unknown = stored) {
 }
 
 describe("reviewed fill receiver", () => {
+  afterEach(() => vi.unstubAllEnvs())
+
   it("uses only the exact persisted closed outbox row for dispatch", async () => {
     const f = fixture()
     await expect(receiveReviewedFillHandoff(f.db, stored.id, f.dispatch)).resolves.toBe("queued")
@@ -59,5 +61,63 @@ describe("reviewed fill receiver", () => {
     const transient = new Error("temporary fixture failure")
     f.dispatch.mockRejectedValueOnce(transient)
     await expect(receiveReviewedFillHandoff(f.db, stored.id, f.dispatch)).rejects.toBe(transient)
+  })
+
+  it("resolves only the database-returned owner with a transaction-bound proof that carries no user claim", async () => {
+    vi.stubEnv("RLS_CANDIDATE_ROLE", "applymate_candidate")
+    vi.stubEnv("RLS_TENANT_CONTEXT_KEY_ID", "run-key")
+    vi.stubEnv("RLS_TENANT_CONTEXT_SIGNING_KEY", "ab".repeat(32))
+    const tx = {
+      $executeRawUnsafe: vi.fn(async () => 1),
+      $executeRaw: vi.fn(async (_query?: unknown, _value?: unknown) => 1),
+      $queryRaw: vi.fn(async (..._args: unknown[]) => [
+        { backend_pid: 4312, transaction_id: "92751", database_name: "applymate_agent_brain_ci", session_user: "applymate_full_loop_web", active_role: "applymate_candidate" },
+      ]),
+    }
+    tx.$queryRaw.mockResolvedValueOnce([
+      { backend_pid: 4312, transaction_id: "92751", database_name: "applymate_agent_brain_ci", session_user: "applymate_full_loop_web", active_role: "applymate_candidate" },
+    ] as never).mockResolvedValueOnce([{ user_id: "user-1", auth_version: 4 }] as never)
+    const db = { $transaction: vi.fn(async (work: (client: typeof tx) => Promise<unknown>) => work(tx)) }
+
+    await expect(resolveReviewedFillHandoffOwner(db as never, stored.id)).resolves.toEqual({ userId: "user-1", authVersion: 4 })
+    expect(tx.$executeRawUnsafe).toHaveBeenCalledExactlyOnceWith('SET LOCAL ROLE "applymate_candidate"')
+    expect(tx.$queryRaw).toHaveBeenCalledTimes(2)
+    expect(String(tx.$queryRaw.mock.calls[1]?.[0])).toContain("resolve_reviewed_fill_handoff_owner")
+    expect(tx.$queryRaw.mock.calls[1]?.[1]).toBe(stored.id)
+    const signedPayload = tx.$executeRaw.mock.calls[0]?.[1]
+    expect(signedPayload).toContain(stored.id)
+    expect(signedPayload).not.toContain("user-1")
+  })
+
+  it.each([
+    { rows: [] },
+    { rows: [{ user_id: "user-1", auth_version: -1 }] },
+    { rows: [{ user_id: "other|owner", auth_version: 1 }] },
+    { rows: [{ user_id: "user-1", auth_version: 1 }, { user_id: "user-1", auth_version: 1 }] },
+  ])("fails closed for missing, ambiguous or malformed owner readback", async ({ rows }) => {
+    vi.stubEnv("RLS_CANDIDATE_ROLE", "applymate_candidate")
+    vi.stubEnv("RLS_TENANT_CONTEXT_KEY_ID", "run-key")
+    vi.stubEnv("RLS_TENANT_CONTEXT_SIGNING_KEY", "ab".repeat(32))
+    const tx = {
+      $executeRawUnsafe: vi.fn(async () => 1), $executeRaw: vi.fn(async () => 1),
+      $queryRaw: vi.fn(async (..._args: unknown[]) => [])
+        .mockResolvedValueOnce([
+        { backend_pid: 4312, transaction_id: "92751", database_name: "applymate_agent_brain_ci", session_user: "applymate_full_loop_web", active_role: "applymate_candidate" },
+      ] as never).mockResolvedValueOnce(rows as never),
+    }
+    const db = { $transaction: vi.fn(async (work: (client: typeof tx) => Promise<unknown>) => work(tx)) }
+    await expect(resolveReviewedFillHandoffOwner(db as never, stored.id)).resolves.toBeNull()
+  })
+
+  it("never falls back to caller identity when signing or candidate-role setup is unavailable", async () => {
+    const db = { $transaction: vi.fn(async () => { throw new Error("must not run") }) }
+    vi.stubEnv("RLS_CANDIDATE_ROLE", "applymate_candidate")
+    await expect(resolveReviewedFillHandoffOwner(db as never, stored.id)).resolves.toBeNull()
+    expect(db.$transaction).not.toHaveBeenCalled()
+    vi.stubEnv("RLS_TENANT_CONTEXT_KEY_ID", "run-key")
+    vi.stubEnv("RLS_TENANT_CONTEXT_SIGNING_KEY", "ab".repeat(32))
+    vi.stubEnv("RLS_CANDIDATE_ROLE", "other_candidate")
+    await expect(resolveReviewedFillHandoffOwner(db as never, stored.id)).resolves.toBeNull()
+    expect(db.$transaction).not.toHaveBeenCalled()
   })
 })

@@ -23,6 +23,7 @@ import { afterAll, beforeAll, describe, expect, it, onTestFailed, vi } from "vit
 import { EXTENSION_TOKEN_AUDIENCE, EXTENSION_TOKEN_ISSUER, getAuthJwtSecret } from "@/lib/auth-secret"
 import { protocolScope, type ApprovalScopeInput } from "@/lib/agent/approval/types"
 import { runWithTenantContext } from "@/lib/db/tenant-store"
+import { createReviewedFillOwnerLookupProof, createTenantContextProof, type TenantDatabaseIdentity } from "@/lib/db/tenant-context-proof"
 import { acquireSourceMaterialFence } from "@/lib/agent/source-material-fence"
 import type { ApplicationPackage, PipelineCtx } from "@/lib/agent/types"
 import { COMPLETED_FILL_DISPATCH_TOPIC } from "@/lib/completed-fill-dispatch-intent"
@@ -320,6 +321,7 @@ let tenantProofKeyInstalled = false
 let tenantProofCapabilitiesGranted = false
 const reviewedScopes: Array<{ userId: string; sessionId: string; jobId: string }> = []
 const reviewedBridgeAttempts: Array<{ outboxId: string; status: string | null; lost: boolean }> = []
+let reviewedOwnerLookupControls: Record<string, boolean> | null = null
 
 function checkTlsAndIsolation(): void {
   if (!enabled) return
@@ -1401,6 +1403,9 @@ async function startReviewedBridge(): Promise<void> {
       }
       const rawBody = Buffer.concat(chunks).toString("utf8")
       const outboxId = jsonString(JSON.parse(rawBody), "outboxId")
+      if (outboxId && !reviewedOwnerLookupControls) {
+        reviewedOwnerLookupControls = await verifyReviewedOwnerLookupBoundaries(outboxId)
+      }
       const secret = incoming.headers["x-agent-worker-secret"]
       const response = await POST(new NextRequest(`http://localhost${route}`, {
         method: "POST", body: rawBody, headers: { "content-type": "application/json", "x-agent-worker-secret": typeof secret === "string" ? secret : "" },
@@ -1429,6 +1434,110 @@ async function stopReviewedBridge(): Promise<void> {
   }
   await unlink(reviewedBridgeSocket).catch(() => undefined)
   await reviewedRouteDb?.$disconnect()
+}
+
+async function verifyReviewedOwnerLookupBoundaries(outboxId: string): Promise<Record<string, boolean>> {
+  if (!reviewedRouteDb) throw new Error("reviewed_owner_lookup_connection_unavailable")
+  type IdentityRow = { backend_pid: number; transaction_id: string; database_name: string; session_user: string; active_role: string }
+  type OwnerRow = { user_id: string; auth_version: number }
+  const withCandidate = <T>(work: (tx: Prisma.TransactionClient, identity: TenantDatabaseIdentity) => Promise<T>) =>
+    reviewedRouteDb!.$transaction(async tx => {
+      await tx.$executeRawUnsafe('SET LOCAL ROLE "applymate_candidate"')
+      const rows = await tx.$queryRaw<IdentityRow[]>`SELECT pg_backend_pid() AS backend_pid,
+        txid_current()::text AS transaction_id, current_database()::text AS database_name,
+        session_user::text AS session_user, current_setting('role', true) AS active_role`
+      if (rows.length !== 1 || !rows[0]) throw new Error("reviewed_owner_lookup_identity_unavailable")
+      const row = rows[0]
+      return work(tx, { backendPid: row.backend_pid, transactionId: row.transaction_id,
+        databaseName: row.database_name, sessionUser: row.session_user, activeRole: row.active_role })
+    })
+  const resolve = (tx: Prisma.TransactionClient, id: string) => tx.$queryRaw<OwnerRow[]>`
+    SELECT user_id, auth_version FROM app_private.resolve_reviewed_fill_handoff_owner(${id})`
+  const bindProof = async (tx: Prisma.TransactionClient, proof: { payload: string; signature: string } | null) => {
+    await tx.$executeRaw`SELECT set_config('app.reviewed_fill_owner_lookup_proof', ${proof?.payload ?? ""}, true)`
+    await tx.$executeRaw`SELECT set_config('app.reviewed_fill_owner_lookup_signature', ${proof?.signature ?? ""}, true)`
+  }
+  const owner = await testDb.user.findUniqueOrThrow({ where: { id: ids.user }, select: { authVersion: true } })
+  const fakeGuc = await withCandidate(async (tx) => {
+    await tx.$executeRaw`SELECT set_config('app.user_id', ${ids.foreignUser}, true)`
+    return (await resolve(tx, outboxId)).length === 0
+  })
+  const forgedRegistration = await withCandidate(async (tx, identity) => {
+    await bindProof(tx, await createTenantContextProof(ids.user, owner.authVersion, identity))
+    await tx.$executeRaw`SELECT set_config('app.user_id', ${ids.foreignUser}, true)`
+    const rows = await tx.$queryRaw<Array<{ registered: boolean }>>`
+      SELECT app_private.register_reviewed_fill_handoff_owner(${outboxId}) AS registered`
+    return rows.length === 1 && rows[0]?.registered === false
+  })
+  const wrongPurpose = await withCandidate(async (tx, identity) => {
+    await bindProof(tx, await createTenantContextProof(ids.user, owner.authVersion, identity))
+    return (await resolve(tx, outboxId)).length === 0
+  })
+  const authenticatedGucProof = await withCandidate(async (tx, identity) => {
+    await bindProof(tx, await createReviewedFillOwnerLookupProof(outboxId, identity))
+    await tx.$executeRaw`SELECT set_config('app.user_id', ${ids.foreignUser}, true)`
+    return (await resolve(tx, outboxId)).length === 0
+  })
+  const wrongOutbox = await withCandidate(async (tx, identity) => {
+    await bindProof(tx, await createReviewedFillOwnerLookupProof(outboxId, identity))
+    return (await resolve(tx, `${outboxId}-other`)).length === 0
+  })
+  const badSignature = await withCandidate(async (tx, identity) => {
+    const proof = await createReviewedFillOwnerLookupProof(outboxId, identity)
+    await bindProof(tx, proof && { ...proof, signature: `${proof.signature[0] === "0" ? "1" : "0"}${proof.signature.slice(1)}` })
+    return (await resolve(tx, outboxId)).length === 0
+  })
+  const expired = await withCandidate(async (tx, identity) => {
+    await bindProof(tx, await createReviewedFillOwnerLookupProof(outboxId, identity, Date.now() - 60_000))
+    return (await resolve(tx, outboxId)).length === 0
+  })
+  const oldTransactionProof = await withCandidate(async (_tx, identity) =>
+    createReviewedFillOwnerLookupProof(outboxId, identity))
+  const staleTransaction = await withCandidate(async tx => {
+    await bindProof(tx, await oldTransactionProof)
+    return (await resolve(tx, outboxId)).length === 0
+  })
+  const deferred = <T,>() => {
+    let resolve!: (value: T) => void
+    const promise = new Promise<T>(done => { resolve = done })
+    return { promise, resolve }
+  }
+  const proofReady = deferred<Awaited<ReturnType<typeof createReviewedFillOwnerLookupProof>>>()
+  const concurrentStart = deferred<void>()
+  const concurrentReplayReady = deferred<void>()
+  const singleUse = withCandidate(async (tx, identity) => {
+    const proof = await createReviewedFillOwnerLookupProof(outboxId, identity)
+    proofReady.resolve(proof)
+    if (!proof) return false
+    await bindProof(tx, proof)
+    await concurrentStart.promise
+    const results = await Promise.all([resolve(tx, outboxId), resolve(tx, outboxId)])
+    const accepted = results.filter(rows => rows.length === 1 && rows[0]?.user_id === ids.user
+      && rows[0]?.auth_version === owner.authVersion)
+    return accepted.length === 1 && results.filter(rows => rows.length === 0).length === 1
+  }).catch(() => {
+    proofReady.resolve(null)
+    concurrentReplayReady.resolve(undefined)
+    return false
+  })
+  const crossTransactionReplay = withCandidate(async tx => {
+    await bindProof(tx, await proofReady.promise)
+    concurrentReplayReady.resolve(undefined)
+    await concurrentStart.promise
+    return (await resolve(tx, outboxId)).length === 0
+  }).catch(() => {
+    concurrentReplayReady.resolve(undefined)
+    return false
+  })
+  await concurrentReplayReady.promise
+  concurrentStart.resolve(undefined)
+  const [singleUseAccepted, crossTransactionReplayRejected] = await Promise.all([singleUse, crossTransactionReplay])
+  const concurrentReplay = singleUseAccepted && crossTransactionReplayRejected
+  const acl = await testDb.$queryRaw<Array<{ owner_table_denied: boolean; nonce_table_denied: boolean }>>`
+    SELECT NOT has_table_privilege('applymate_full_loop_web', 'app_private.reviewed_fill_handoff_owners', 'SELECT') AS owner_table_denied,
+      NOT has_table_privilege('applymate_full_loop_web', 'app_private.reviewed_fill_handoff_lookup_nonces', 'SELECT') AS nonce_table_denied`
+  return { fakeGuc, forgedRegistration, wrongPurpose, authenticatedGucProof, wrongOutbox, badSignature, expired, staleTransaction, concurrentReplay,
+    ownerTableDenied: acl[0]?.owner_table_denied === true, nonceTableDenied: acl[0]?.nonce_table_denied === true }
 }
 
 async function seedCandidate({ userId, resumeId, email } = { userId: ids.user, resumeId: ids.resume, email: candidateEmail }) {
@@ -2591,6 +2700,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         `REVOKE EXECUTE ON FUNCTION app_private.app_read_owned_application_artifact_status(text, text, text, text, text, jsonb) FROM applymate_candidate`,
         `REVOKE EXECUTE ON FUNCTION app_private.app_read_owned_cover_letter_head(text, text, text, integer, text) FROM applymate_candidate`,
         `REVOKE EXECUTE ON FUNCTION app_private.app_read_owned_reviewed_cover_letter_version(text, text, text, text, integer, text, text, text, text, text, text) FROM applymate_candidate`,
+        `REVOKE EXECUTE ON FUNCTION app_private.register_reviewed_fill_handoff_owner(text) FROM applymate_candidate`,
+        `REVOKE EXECUTE ON FUNCTION app_private.resolve_reviewed_fill_handoff_owner(text) FROM applymate_candidate`,
       ]
       for (const statement of revokes) {
         try { await testDb.$executeRawUnsafe(statement) }
@@ -2609,7 +2720,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           WHERE p.pronamespace = 'app_private'::regnamespace
             AND p.proname IN ('verified_tenant_context_user_id', 'app_read_runtime_feature_flag_decision',
               'app_read_owned_application_artifact_status', 'app_read_owned_cover_letter_head',
-              'app_read_owned_reviewed_cover_letter_version')
+              'app_read_owned_reviewed_cover_letter_version','register_reviewed_fill_handoff_owner',
+              'resolve_reviewed_fill_handoff_owner')
         `
         if (access.length !== 1 || Object.values(access[0] ?? {}).some(value => value !== true)) {
           cleanupError ??= new Error("full_loop_tenant_proof_capability_cleanup_unconfirmed")
@@ -2727,12 +2839,17 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       owner_cannot_read_unneeded_artifact_columns: boolean; owner_has_no_table_level_select: boolean
       owner_can_read_reviewed_version_scope_columns: boolean; owner_cannot_read_unneeded_version_columns: boolean
       owner_can_read_reviewed_receipt_scope_columns: boolean; owner_cannot_read_unneeded_review_columns: boolean
+      owner_can_read_handoff_scope_columns: boolean; owner_cannot_read_unneeded_handoff_columns: boolean
       candidate_cannot_execute_other_private_functions: boolean; candidate_can_execute_reviewed_version: boolean
-      candidate_can_use_private_schema: boolean; candidate_cannot_read_key: boolean
+      candidate_can_register_handoff_owner: boolean; candidate_can_resolve_handoff_owner: boolean
+      candidate_cannot_access_handoff_tables: boolean
+      candidate_can_use_private_schema: boolean; candidate_cannot_access_key: boolean
       candidate_not_owner_member: boolean; web_not_owner_member: boolean
       owner_has_no_members: boolean; owner_has_no_memberships: boolean
-      web_can_use_private_schema: boolean; web_cannot_read_key: boolean
+      web_can_use_private_schema: boolean
       web_cannot_execute_other_private_functions: boolean; web_can_execute_reviewed_version: boolean
+      web_can_register_handoff_owner: boolean; web_can_resolve_handoff_owner: boolean
+      web_cannot_access_handoff_tables: boolean; web_cannot_access_key: boolean
       old_artifact_capability_absent: boolean
       owner_cannot_read_user_email: boolean; owner_can_read_auth_version: boolean
     }>>`
@@ -2743,7 +2860,9 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           AND NOT owner.rolcreatedb AND NOT owner.rolcreaterole) AS owner_restricted,
         bool_and(NOT EXISTS (
           SELECT 1 FROM pg_class AS target JOIN pg_namespace AS schema ON schema.oid = target.relnamespace
-          WHERE schema.nspname = 'public' AND target.relname IN ('User', 'PlatformFeatureFlag', 'agent_artifact', 'agent_artifact_version', 'agent_artifact_review')
+          WHERE schema.nspname = 'public' AND target.relname IN ('User', 'PlatformFeatureFlag', 'agent_artifact',
+            'agent_artifact_version', 'agent_artifact_review', 'agent_sessions', 'application_tasks',
+            'agent_approvals', 'application_task_events', 'agent_outbox')
           AND target.relowner = 'applymate_tenant_proof_owner'::regrole
         )) AS owner_not_target_table_owner,
       (SELECT bool_and(has_column_privilege('applymate_tenant_proof_owner', 'public."PlatformFeatureFlag"', column_name, 'SELECT'))
@@ -2771,28 +2890,112 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       NOT EXISTS (SELECT 1 FROM unnest(ARRAY['id','findings','evidenceRefs','createdAt']) AS review_column(column_name)
         WHERE has_column_privilege('applymate_tenant_proof_owner', 'public.agent_artifact_review', review_column.column_name, 'SELECT'))
         AS owner_cannot_read_unneeded_review_columns,
+      (SELECT bool_and(has_column_privilege('applymate_tenant_proof_owner', 'public."User"', column_name, 'SELECT'))
+        FROM unnest(ARRAY['id','authVersion','accountStatus']) AS handoff_column(column_name))
+        AND (SELECT bool_and(has_column_privilege('applymate_tenant_proof_owner', 'public.agent_sessions', column_name, 'SELECT'))
+        FROM unnest(ARRAY['id','userId']) AS handoff_column(column_name))
+        AND (SELECT bool_and(has_column_privilege('applymate_tenant_proof_owner', 'public.application_tasks', column_name, 'SELECT'))
+        FROM unnest(ARRAY['id','userId','sessionId','jobId','status','checkpoint','fillTurnId','fillTurnSessionId',
+          'fillTurnUserId','workerTaskId','startedAt','completedAt']) AS handoff_column(column_name))
+        AND (SELECT bool_and(has_column_privilege('applymate_tenant_proof_owner', 'public.agent_approvals', column_name, 'SELECT'))
+        FROM unnest(ARRAY['id','userId','sessionId','taskId','turnId','toolCallId','jobId','type','status','consumedAt']) AS handoff_column(column_name))
+        AND (SELECT bool_and(has_column_privilege('applymate_tenant_proof_owner', 'public.application_task_events', column_name, 'SELECT'))
+        FROM unnest(ARRAY['taskId','type','actor','body','data']) AS handoff_column(column_name))
+        AND (SELECT bool_and(has_column_privilege('applymate_tenant_proof_owner', 'public.agent_outbox', column_name, 'SELECT'))
+        FROM unnest(ARRAY['id','topic','aggregateId','idempotencyKey','payload']) AS handoff_column(column_name))
+        AS owner_can_read_handoff_scope_columns,
+      NOT has_column_privilege('applymate_tenant_proof_owner', 'public."User"', 'email', 'SELECT')
+        AND NOT has_column_privilege('applymate_tenant_proof_owner', 'public.application_tasks', 'question', 'SELECT')
+        AND NOT has_column_privilege('applymate_tenant_proof_owner', 'public.application_task_events', 'id', 'SELECT')
+        AND NOT has_column_privilege('applymate_tenant_proof_owner', 'public.agent_outbox', 'lastError', 'SELECT')
+        AND NOT has_column_privilege('applymate_tenant_proof_owner', 'public.agent_outbox', 'publishedAt', 'SELECT')
+        AND NOT has_column_privilege('applymate_tenant_proof_owner', 'public.agent_outbox', 'attemptCount', 'SELECT')
+        AS owner_cannot_read_unneeded_handoff_columns,
       NOT has_table_privilege('applymate_tenant_proof_owner', 'public."User"', 'SELECT')
         AND NOT has_table_privilege('applymate_tenant_proof_owner', 'public."PlatformFeatureFlag"', 'SELECT')
         AND NOT has_table_privilege('applymate_tenant_proof_owner', 'public.agent_artifact', 'SELECT')
         AND NOT has_table_privilege('applymate_tenant_proof_owner', 'public.agent_artifact_version', 'SELECT')
         AND NOT has_table_privilege('applymate_tenant_proof_owner', 'public.agent_artifact_review', 'SELECT')
+        AND NOT has_table_privilege('applymate_tenant_proof_owner', 'public.agent_sessions', 'SELECT')
+        AND NOT has_table_privilege('applymate_tenant_proof_owner', 'public.application_tasks', 'SELECT')
+        AND NOT has_table_privilege('applymate_tenant_proof_owner', 'public.agent_approvals', 'SELECT')
+        AND NOT has_table_privilege('applymate_tenant_proof_owner', 'public.application_task_events', 'SELECT')
+        AND NOT has_table_privilege('applymate_tenant_proof_owner', 'public.agent_outbox', 'SELECT')
         AS owner_has_no_table_level_select,
         bool_and(NOT has_function_privilege('applymate_candidate', p.oid, 'EXECUTE'))
-          FILTER (WHERE p.proname <> 'app_read_owned_reviewed_cover_letter_version') AS candidate_cannot_execute_other_private_functions,
+          FILTER (WHERE p.proname NOT IN ('app_read_owned_reviewed_cover_letter_version',
+            'register_reviewed_fill_handoff_owner','resolve_reviewed_fill_handoff_owner')) AS candidate_cannot_execute_other_private_functions,
         has_function_privilege('applymate_candidate', 'app_private.app_read_owned_reviewed_cover_letter_version(text,text,text,text,integer,text,text,text,text,text,text)', 'EXECUTE')
           AS candidate_can_execute_reviewed_version,
+        has_function_privilege('applymate_candidate', 'app_private.register_reviewed_fill_handoff_owner(text)', 'EXECUTE')
+          AS candidate_can_register_handoff_owner,
+        has_function_privilege('applymate_candidate', 'app_private.resolve_reviewed_fill_handoff_owner(text)', 'EXECUTE')
+          AS candidate_can_resolve_handoff_owner,
+        NOT has_table_privilege('applymate_candidate', 'app_private.reviewed_fill_handoff_owners', 'SELECT')
+          AND NOT has_table_privilege('applymate_candidate', 'app_private.reviewed_fill_handoff_owners', 'INSERT')
+          AND NOT has_table_privilege('applymate_candidate', 'app_private.reviewed_fill_handoff_owners', 'UPDATE')
+          AND NOT has_table_privilege('applymate_candidate', 'app_private.reviewed_fill_handoff_owners', 'DELETE')
+          AND NOT has_any_column_privilege('applymate_candidate', 'app_private.reviewed_fill_handoff_owners', 'SELECT')
+          AND NOT has_any_column_privilege('applymate_candidate', 'app_private.reviewed_fill_handoff_owners', 'INSERT')
+          AND NOT has_any_column_privilege('applymate_candidate', 'app_private.reviewed_fill_handoff_owners', 'UPDATE')
+          AND NOT has_any_column_privilege('applymate_candidate', 'app_private.reviewed_fill_handoff_owners', 'REFERENCES')
+          AND NOT has_table_privilege('applymate_candidate', 'app_private.reviewed_fill_handoff_lookup_nonces', 'SELECT')
+          AND NOT has_table_privilege('applymate_candidate', 'app_private.reviewed_fill_handoff_lookup_nonces', 'INSERT')
+          AND NOT has_table_privilege('applymate_candidate', 'app_private.reviewed_fill_handoff_lookup_nonces', 'UPDATE')
+          AND NOT has_table_privilege('applymate_candidate', 'app_private.reviewed_fill_handoff_lookup_nonces', 'DELETE')
+          AND NOT has_any_column_privilege('applymate_candidate', 'app_private.reviewed_fill_handoff_lookup_nonces', 'SELECT')
+          AND NOT has_any_column_privilege('applymate_candidate', 'app_private.reviewed_fill_handoff_lookup_nonces', 'INSERT')
+          AND NOT has_any_column_privilege('applymate_candidate', 'app_private.reviewed_fill_handoff_lookup_nonces', 'UPDATE')
+          AND NOT has_any_column_privilege('applymate_candidate', 'app_private.reviewed_fill_handoff_lookup_nonces', 'REFERENCES')
+          AS candidate_cannot_access_handoff_tables,
         has_schema_privilege('applymate_candidate', 'app_private', 'USAGE') AS candidate_can_use_private_schema,
-        NOT has_table_privilege('applymate_candidate', 'app_private.tenant_context_signing_keys', 'SELECT') AS candidate_cannot_read_key,
+        NOT has_table_privilege('applymate_candidate', 'app_private.tenant_context_signing_keys', 'SELECT')
+          AND NOT has_table_privilege('applymate_candidate', 'app_private.tenant_context_signing_keys', 'INSERT')
+          AND NOT has_table_privilege('applymate_candidate', 'app_private.tenant_context_signing_keys', 'UPDATE')
+          AND NOT has_table_privilege('applymate_candidate', 'app_private.tenant_context_signing_keys', 'DELETE')
+          AND NOT has_any_column_privilege('applymate_candidate', 'app_private.tenant_context_signing_keys', 'SELECT')
+          AND NOT has_any_column_privilege('applymate_candidate', 'app_private.tenant_context_signing_keys', 'INSERT')
+          AND NOT has_any_column_privilege('applymate_candidate', 'app_private.tenant_context_signing_keys', 'UPDATE')
+          AND NOT has_any_column_privilege('applymate_candidate', 'app_private.tenant_context_signing_keys', 'REFERENCES') AS candidate_cannot_access_key,
         NOT pg_has_role('applymate_candidate', 'applymate_tenant_proof_owner', 'MEMBER') AS candidate_not_owner_member,
         NOT pg_has_role('applymate_full_loop_web', 'applymate_tenant_proof_owner', 'MEMBER') AS web_not_owner_member,
         NOT EXISTS (SELECT 1 FROM pg_auth_members WHERE roleid = 'applymate_tenant_proof_owner'::regrole) AS owner_has_no_members,
         NOT EXISTS (SELECT 1 FROM pg_auth_members WHERE member = 'applymate_tenant_proof_owner'::regrole) AS owner_has_no_memberships,
         has_schema_privilege('applymate_full_loop_web', 'app_private', 'USAGE') AS web_can_use_private_schema,
-        NOT has_table_privilege('applymate_full_loop_web', 'app_private.tenant_context_signing_keys', 'SELECT') AS web_cannot_read_key,
         bool_and(NOT has_function_privilege('applymate_full_loop_web', p.oid, 'EXECUTE'))
-          FILTER (WHERE p.proname <> 'app_read_owned_reviewed_cover_letter_version') AS web_cannot_execute_other_private_functions,
+          FILTER (WHERE p.proname NOT IN ('app_read_owned_reviewed_cover_letter_version',
+            'register_reviewed_fill_handoff_owner','resolve_reviewed_fill_handoff_owner')) AS web_cannot_execute_other_private_functions,
         has_function_privilege('applymate_full_loop_web', 'app_private.app_read_owned_reviewed_cover_letter_version(text,text,text,text,integer,text,text,text,text,text,text)', 'EXECUTE')
           AS web_can_execute_reviewed_version,
+        has_function_privilege('applymate_full_loop_web', 'app_private.register_reviewed_fill_handoff_owner(text)', 'EXECUTE')
+          AS web_can_register_handoff_owner,
+        has_function_privilege('applymate_full_loop_web', 'app_private.resolve_reviewed_fill_handoff_owner(text)', 'EXECUTE')
+          AS web_can_resolve_handoff_owner,
+        NOT has_table_privilege('applymate_full_loop_web', 'app_private.reviewed_fill_handoff_owners', 'SELECT')
+          AND NOT has_table_privilege('applymate_full_loop_web', 'app_private.reviewed_fill_handoff_owners', 'INSERT')
+          AND NOT has_table_privilege('applymate_full_loop_web', 'app_private.reviewed_fill_handoff_owners', 'UPDATE')
+          AND NOT has_table_privilege('applymate_full_loop_web', 'app_private.reviewed_fill_handoff_owners', 'DELETE')
+          AND NOT has_any_column_privilege('applymate_full_loop_web', 'app_private.reviewed_fill_handoff_owners', 'SELECT')
+          AND NOT has_any_column_privilege('applymate_full_loop_web', 'app_private.reviewed_fill_handoff_owners', 'INSERT')
+          AND NOT has_any_column_privilege('applymate_full_loop_web', 'app_private.reviewed_fill_handoff_owners', 'UPDATE')
+          AND NOT has_any_column_privilege('applymate_full_loop_web', 'app_private.reviewed_fill_handoff_owners', 'REFERENCES')
+          AND NOT has_table_privilege('applymate_full_loop_web', 'app_private.reviewed_fill_handoff_lookup_nonces', 'SELECT')
+          AND NOT has_table_privilege('applymate_full_loop_web', 'app_private.reviewed_fill_handoff_lookup_nonces', 'INSERT')
+          AND NOT has_table_privilege('applymate_full_loop_web', 'app_private.reviewed_fill_handoff_lookup_nonces', 'UPDATE')
+          AND NOT has_table_privilege('applymate_full_loop_web', 'app_private.reviewed_fill_handoff_lookup_nonces', 'DELETE')
+          AND NOT has_any_column_privilege('applymate_full_loop_web', 'app_private.reviewed_fill_handoff_lookup_nonces', 'SELECT')
+          AND NOT has_any_column_privilege('applymate_full_loop_web', 'app_private.reviewed_fill_handoff_lookup_nonces', 'INSERT')
+          AND NOT has_any_column_privilege('applymate_full_loop_web', 'app_private.reviewed_fill_handoff_lookup_nonces', 'UPDATE')
+          AND NOT has_any_column_privilege('applymate_full_loop_web', 'app_private.reviewed_fill_handoff_lookup_nonces', 'REFERENCES')
+          AS web_cannot_access_handoff_tables,
+        NOT has_table_privilege('applymate_full_loop_web', 'app_private.tenant_context_signing_keys', 'SELECT')
+          AND NOT has_table_privilege('applymate_full_loop_web', 'app_private.tenant_context_signing_keys', 'INSERT')
+          AND NOT has_table_privilege('applymate_full_loop_web', 'app_private.tenant_context_signing_keys', 'UPDATE')
+          AND NOT has_table_privilege('applymate_full_loop_web', 'app_private.tenant_context_signing_keys', 'DELETE')
+          AND NOT has_any_column_privilege('applymate_full_loop_web', 'app_private.tenant_context_signing_keys', 'SELECT')
+          AND NOT has_any_column_privilege('applymate_full_loop_web', 'app_private.tenant_context_signing_keys', 'INSERT')
+          AND NOT has_any_column_privilege('applymate_full_loop_web', 'app_private.tenant_context_signing_keys', 'UPDATE')
+          AND NOT has_any_column_privilege('applymate_full_loop_web', 'app_private.tenant_context_signing_keys', 'REFERENCES') AS web_cannot_access_key,
         to_regprocedure('app_private.app_has_owned_application_artifact(text,text,text)') IS NULL AS old_artifact_capability_absent,
         NOT has_column_privilege('applymate_tenant_proof_owner', 'public."User"', 'email', 'SELECT') AS owner_cannot_read_user_email,
         has_column_privilege('applymate_tenant_proof_owner', 'public."User"', 'authVersion', 'SELECT') AS owner_can_read_auth_version
@@ -2800,21 +3003,27 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       WHERE p.pronamespace = 'app_private'::regnamespace
         AND p.proname IN ('verified_tenant_context_user_id', 'app_read_runtime_feature_flag_decision',
           'app_read_owned_application_artifact_status', 'app_read_owned_cover_letter_head',
-          'app_read_owned_reviewed_cover_letter_version')
+          'app_read_owned_reviewed_cover_letter_version','register_reviewed_fill_handoff_owner',
+          'resolve_reviewed_fill_handoff_owner')
     `
     expect(proofOwnerAudit).toEqual([{
-      function_count: 5, all_security_definer: true, dedicated_owner: true, owner_restricted: true,
+      function_count: 7, all_security_definer: true, dedicated_owner: true, owner_restricted: true,
       owner_not_target_table_owner: true, owner_can_read_required_flag_columns: true,
       owner_cannot_read_flag_audit_columns: true, owner_can_read_artifact_scope_columns: true,
       owner_cannot_read_unneeded_artifact_columns: true, owner_has_no_table_level_select: true,
       owner_can_read_reviewed_version_scope_columns: true, owner_cannot_read_unneeded_version_columns: true,
       owner_can_read_reviewed_receipt_scope_columns: true, owner_cannot_read_unneeded_review_columns: true,
+      owner_can_read_handoff_scope_columns: true, owner_cannot_read_unneeded_handoff_columns: true,
       candidate_cannot_execute_other_private_functions: true, candidate_can_execute_reviewed_version: true,
-      candidate_can_use_private_schema: true, candidate_cannot_read_key: true,
+      candidate_can_register_handoff_owner: true, candidate_can_resolve_handoff_owner: true,
+      candidate_cannot_access_handoff_tables: true,
+      candidate_can_use_private_schema: true, candidate_cannot_access_key: true,
       candidate_not_owner_member: true, web_not_owner_member: true,
       owner_has_no_members: true, owner_has_no_memberships: true,
-      web_can_use_private_schema: true, web_cannot_read_key: true,
+      web_can_use_private_schema: true,
       web_cannot_execute_other_private_functions: true, web_can_execute_reviewed_version: true,
+      web_can_register_handoff_owner: true, web_can_resolve_handoff_owner: true,
+      web_cannot_access_handoff_tables: true, web_cannot_access_key: true,
       old_artifact_capability_absent: true,
       owner_cannot_read_user_email: true, owner_can_read_auth_version: true,
     }])
@@ -3395,6 +3604,10 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           sessionId, applicationTaskId, predecessorTurnId: reviewTurnId })
         await pollReviewed("reviewed_fill_deferred_delivery_missing", async () => reviewedBridgeAttempts.some(
           attempt => attempt.outboxId === outbox.id && attempt.status === "deferred" && !attempt.lost) ? true : null, 30_000)
+        expect(reviewedOwnerLookupControls).toEqual({ fakeGuc: true, forgedRegistration: true, wrongPurpose: true,
+          authenticatedGucProof: true,
+          wrongOutbox: true, badSignature: true, expired: true, staleTransaction: true, concurrentReplay: true,
+          ownerTableDenied: true, nonceTableDenied: true })
         expect(await testDb.agentOutbox.findUniqueOrThrow({ where: { id: outbox.id }, select: { publishedAt: true, attemptCount: true } }))
           .toEqual({ publishedAt: null, attemptCount: 0 })
         expect(await testDb.applicationTask.findUniqueOrThrow({ where: { id: applicationTaskId }, select: { fillTurnId: true } }))

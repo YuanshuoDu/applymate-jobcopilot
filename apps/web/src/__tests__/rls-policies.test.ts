@@ -19,7 +19,9 @@ describe('candidate RLS rollout SQL', () => {
   it('keeps activation deployment-gated and covers tenant child tables', () => {
     const enable = readFileSync(`${rlsRoot}enable.sql`, 'utf8')
     const proof = readFileSync(`${rlsRoot}tenant-context-proof.sql`, 'utf8')
+    const handoffProof = readFileSync(`${rlsRoot}reviewed-fill-handoff-proof.sql`, 'utf8')
     const sql = enable.replace('\\ir tenant-context-proof.sql', () => proof)
+      .replace('\\ir reviewed-fill-handoff-proof.sql', () => handoffProof)
     expect(enable).toContain('\\ir tenant-context-proof.sql')
     expect(sql).toContain('DO $$')
     expect(sql).toContain('END $$;')
@@ -29,6 +31,11 @@ describe('candidate RLS rollout SQL', () => {
     expect(sql).toContain('tenant proof setup requires the audited superuser migration login')
     expect(sql).toContain('tenant proof setup requires one surrounding transaction')
     expect(sql).toContain('tenant proof setup requires the direct migration login')
+    expect(sql).toContain('applymate.reviewed-fill-owner-lookup.v1')
+    expect(sql).toContain('reviewed_fill_handoff_lookup_nonces')
+    expect(sql).toContain('NULLIF(current_setting(\'app.user_id\', true), \'\') IS NOT NULL')
+    expect(handoffProof).toContain("IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'applymate_candidate')")
+    expect(handoffProof).toContain("REVOKE ALL ON TABLE app_private.reviewed_fill_handoff_owners, app_private.reviewed_fill_handoff_lookup_nonces FROM applymate_candidate")
     expect(sql).toContain('REVOKE applymate_tenant_proof_owner FROM CURRENT_USER')
     for (const table of ['"User"', '"application_tasks"', '"application_task_events"', '"apply_results"', '"form_patterns"', '"ai_budgets"', '"job_api_usage_events"', '"discovery_optimization_events"', '"ai_usage_events"', '"external_api_usage_events"', '"ai_budget_adjustments"', '"agent_sessions"', '"agent_turns"', '"agent_steps"', '"agent_inputs"', '"agent_items"', '"agent_events"', '"agent_outbox"', '"sub_agent_tasks"', '"agent_mailbox_messages"', '"agent_action_reservations"', '"support_cases"', '"support_case_messages"']) {
       expect(sql).toContain(`ALTER TABLE ${table} ENABLE ROW LEVEL SECURITY`)
@@ -83,6 +90,25 @@ describe('candidate RLS rollout SQL', () => {
     expect(sql).toMatch(/REVOKE ALL ON FUNCTION app_private\.app_read_owned_reviewed_cover_letter_version\(text,\s*text,\s*text,\s*text,\s*integer,\s*text,\s*text,\s*text,\s*text,\s*text,\s*text\) FROM PUBLIC, applymate_candidate/)
     expect(sql).not.toContain('agent_artifact_version')
     expect(sql).not.toContain('agent_artifact_review')
+  })
+
+  it('grants only the exact persisted reviewed handoff owner resolver', () => {
+    const sql = readFileSync(`${rlsRoot}role-grants.sql`, 'utf8')
+    expect(sql).toMatch(/REVOKE ALL ON FUNCTION app_private\.register_reviewed_fill_handoff_owner\(text\), app_private\.resolve_reviewed_fill_handoff_owner\(text\) FROM PUBLIC, applymate_candidate/)
+    expect(sql).toMatch(/GRANT EXECUTE ON FUNCTION app_private\.register_reviewed_fill_handoff_owner\(text\), app_private\.resolve_reviewed_fill_handoff_owner\(text\) TO applymate_candidate/)
+    expect(sql).not.toContain('GRANT SELECT ON app_private.reviewed_fill_handoff_owners TO applymate_candidate')
+    expect(sql).not.toContain('GRANT SELECT ON app_private.reviewed_fill_handoff_lookup_nonces TO applymate_candidate')
+    expect(sql).toContain('REVOKE SELECT (key_id, signing_key, valid_from, valid_until)')
+    expect(sql).toContain('REVOKE INSERT (key_id, signing_key, valid_from, valid_until)')
+    expect(sql).toContain('REVOKE UPDATE (key_id, signing_key, valid_from, valid_until)')
+    expect(sql).toContain('REVOKE REFERENCES (key_id, signing_key, valid_from, valid_until)')
+  })
+
+  it('uses PostgreSQL-supported JSONB key enumeration in handoff proof checks', () => {
+    const proof = readFileSync(`${rlsRoot}reviewed-fill-handoff-proof.sql`, 'utf8')
+    expect(proof).not.toContain('jsonb_object_length')
+    expect(proof).toContain('count(*) FROM jsonb_object_keys(v_payload)')
+    expect(proof).toContain('count(*) FROM jsonb_object_keys(e.data)')
   })
 
   it('keeps agent wait visibility scoped to the current tenant', () => {
