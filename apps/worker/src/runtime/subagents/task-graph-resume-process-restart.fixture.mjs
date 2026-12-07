@@ -238,42 +238,61 @@ function objectiveModelStartFailure(error) {
   const sqlState = typeof code === "string" && /^[0-9A-Z]{5}$/.test(code) ? code : null
   return { failure: knownCode ?? safeFailureCategory(error), sqlState }
 }
-async function isObjectiveModelStartInput(pool, input, ids, workerOwnerId) {
+async function inspectObjectiveModelStartInput(pool, input, ids, workerOwnerId) {
+  if (input?.type !== "model.started") return { admitted: false, reason: "not_model_started" }
   const owner = record(input?.owner), payload = record(input?.payload)
   const stepId = input?.correlationId
-  if (!(input?.type === "model.started" && owner?.kind === "turn" && payload !== null
-    && typeof ids.rootTaskId === "string" && owner.userId === ids.userId && owner.sessionId === ids.sessionId
-    && owner.turnId === ids.turnId && owner.taskId === ids.rootTaskId && owner.rootTaskId === ids.rootTaskId
-    && owner.ownerId === workerOwnerId && Number.isSafeInteger(owner.leaseVersion) && owner.leaseVersion > 0
-    && owner.leaseExpiresAt instanceof Date && Number.isFinite(owner.leaseExpiresAt.getTime())
-    && typeof stepId === "string" && stepId.trim() === stepId && stepId.length > 0
-    && input.idempotencyKey === `turn:${ids.turnId}:event:model-started:${stepId}` && input.itemId === null
-    && typeof input.causationId === "string" && input.causationId.trim() === input.causationId && input.causationId.length > 0
-    && input.actor === undefined && Object.keys(payload).sort().join(",") === "model,provider,taskId"
-    && payload.taskId === ids.rootTaskId && typeof payload.model === "string" && payload.model.length > 0
-    && typeof payload.provider === "string" && payload.provider.length > 0)) return false
+  if (typeof ids.rootTaskId !== "string" || owner.kind !== "turn" || owner.userId !== ids.userId
+    || owner.sessionId !== ids.sessionId || owner.turnId !== ids.turnId || owner.taskId !== ids.rootTaskId
+    || owner.rootTaskId !== ids.rootTaskId) return { admitted: false, reason: "event_scope" }
+  if (owner.ownerId !== workerOwnerId || !Number.isSafeInteger(owner.leaseVersion) || owner.leaseVersion <= 0
+    || !(owner.leaseExpiresAt instanceof Date) || !Number.isFinite(owner.leaseExpiresAt.getTime())) {
+    return { admitted: false, reason: "event_lease" }
+  }
+  if (typeof stepId !== "string" || stepId.trim() !== stepId || stepId.length === 0
+    || input.idempotencyKey !== `turn:${ids.turnId}:event:model-started:${stepId}` || input.itemId !== null
+    || typeof input.causationId !== "string" || input.causationId.trim() !== input.causationId
+    || input.causationId.length === 0 || input.actor !== undefined) {
+    return { admitted: false, reason: "event_identity" }
+  }
+  if (Object.keys(payload).sort().join(",") !== "model,provider,taskId" || payload.taskId !== ids.rootTaskId
+    || typeof payload.model !== "string" || payload.model.length === 0
+    || typeof payload.provider !== "string" || payload.provider.length === 0) {
+    return { admitted: false, reason: "event_payload" }
+  }
   try {
-    const result = await pool.query(`SELECT step."id" FROM "agent_steps" AS step
+    const result = await pool.query(`SELECT
+      EXISTS (SELECT 1 FROM "agent_steps" AS step
       JOIN "agent_turns" AS turn ON turn."id"=step."turnId" AND turn."sessionId"=step."sessionId"
         AND turn."rootTaskId"=step."taskId"
       JOIN "agent_sessions" AS session ON session."id"=turn."sessionId" AND session."userId"=turn."userId"
       WHERE step."id"=$1 AND step."sessionId"=$2 AND step."turnId"=$3 AND step."taskId"=$4
         AND step."status"='streaming' AND step."completedAt" IS NULL
-        AND turn."userId"=$5 AND session."userId"=$5 AND turn."status"='in_progress' AND turn."leaseOwnerId"=$6
-        AND turn."leaseVersion"=$7 AND turn."leaseExpiresAt">clock_timestamp()
-        AND EXISTS (SELECT 1 FROM "agent_events" AS agenda WHERE agenda."sessionId"=step."sessionId"
-          AND agenda."turnId"=step."turnId" AND agenda."taskId"=step."taskId" AND agenda."correlationId"=step."id"
-          AND agenda."idempotencyKey"=('turn:' || step."turnId" || ':event:cognitive.agenda:' || step."id")
-          AND agenda."type"='cognitive.agenda' AND agenda."actor"='orchestrator' AND agenda."itemId" IS NULL
-          AND agenda."payload"->>'schemaVersion' IN ('agent-harness.cognitive-agenda-receipt.v1','agent-harness.cognitive-agenda-receipt.v2')
-          AND agenda."payload"->>'sessionId'=$2 AND agenda."payload"->>'turnId'=$3
-          AND agenda."payload"->>'taskId'=$4 AND agenda."payload"->>'stepId'=$1)
-        AND NOT EXISTS (SELECT 1 FROM "agent_events" AS started WHERE started."sessionId"=$2
-          AND started."turnId"=$3 AND started."taskId"=$4 AND started."type"='model.started'
-          AND started."correlationId"=$1)
-      LIMIT 2`, [stepId, owner.sessionId, owner.turnId, owner.rootTaskId, owner.userId, owner.ownerId, owner.leaseVersion])
-    return result.rows.length === 1
-  } catch { return false }
+        AND turn."userId"=$5 AND session."userId"=$5) AS "stepValid",
+      EXISTS (SELECT 1 FROM "agent_turns" AS turn
+        JOIN "agent_sessions" AS session ON session."id"=turn."sessionId" AND session."userId"=turn."userId"
+        WHERE turn."id"=$3 AND turn."sessionId"=$2 AND turn."userId"=$5 AND turn."rootTaskId"=$4
+          AND turn."status"='in_progress' AND turn."leaseOwnerId"=$6 AND turn."leaseVersion"=$7
+          AND turn."leaseExpiresAt">clock_timestamp()) AS "leaseValid",
+      EXISTS (SELECT 1 FROM "agent_events" AS agenda WHERE agenda."sessionId"=$2
+        AND agenda."turnId"=$3 AND agenda."taskId"=$4 AND agenda."correlationId"=$1
+        AND agenda."idempotencyKey"=('turn:' || $3 || ':event:cognitive.agenda:' || $1)
+        AND agenda."type"='cognitive.agenda' AND agenda."actor"='orchestrator' AND agenda."itemId" IS NULL
+        AND agenda."payload"->>'schemaVersion' IN ('agent-harness.cognitive-agenda-receipt.v1','agent-harness.cognitive-agenda-receipt.v2')
+        AND agenda."payload"->>'sessionId'=$2 AND agenda."payload"->>'turnId'=$3
+        AND agenda."payload"->>'taskId'=$4 AND agenda."payload"->>'stepId'=$1) AS "agendaValid",
+      NOT EXISTS (SELECT 1 FROM "agent_events" AS started WHERE started."sessionId"=$2
+        AND started."turnId"=$3 AND started."taskId"=$4 AND started."type"='model.started'
+        AND started."correlationId"=$1) AS "noPriorModelStart"`,
+    [stepId, owner.sessionId, owner.turnId, owner.rootTaskId, owner.userId, owner.ownerId, owner.leaseVersion])
+    const row = result.rows.length === 1 ? result.rows[0] : null
+    if (!row) return { admitted: false, reason: "query_result" }
+    if (row.stepValid !== true) return { admitted: false, reason: "step_not_active" }
+    if (row.leaseValid !== true) return { admitted: false, reason: "lease_not_current" }
+    if (row.agendaValid !== true) return { admitted: false, reason: "agenda_missing" }
+    if (row.noPriorModelStart !== true) return { admitted: false, reason: "model_start_exists" }
+    return { admitted: true, reason: "admitted" }
+  } catch { return { admitted: false, reason: "query_error" } }
 }
 function archivedWaitProgress(phase, progress = 0, errorKind = "none") {
   const safePhase = ARCHIVED_WAIT_PROGRESS_PHASES.has(phase) ? phase : "other"
@@ -1730,6 +1749,7 @@ async function startRuntime(workerOwnerId, resume, manager) {
 async function startDiscoveryRuntime(workerOwnerId, resume) {
   let waitOutcomeCheckpointUsed = false
   let modelStartBarrierUsed = false
+  let modelStartGateDiagnosticUsed = false
   let objectiveModelStreamCount = 0
   const stateLoader = resume && mode === "resume-discovery" && ids.checkpointAfterWaitConsume === true
     ? async (statePool, lease, now, loaderOptions) => {
@@ -1744,12 +1764,20 @@ async function startDiscoveryRuntime(workerOwnerId, resume) {
     : undefined
   const turnEngineStoreFactory = resume && mode === "resume-discovery" && ids.holdRootBeforeModelStart === true
     ? (storePool, terminalGuard) => {
+      say("P3_DISCOVERY_MODEL_START_GATE_ACTIVE")
       const store = createPgTurnEngineStore(storePool, terminalGuard)
       return {
         ...store,
         async appendEvent(input, proof) {
-          const targetModelStart = await isObjectiveModelStartInput(storePool, input, ids, workerOwnerId)
-          if (!modelStartBarrierUsed && targetModelStart) {
+          const gate = await inspectObjectiveModelStartInput(storePool, input, ids, workerOwnerId)
+          const owner = record(input?.owner), payload = record(input?.payload)
+          const rootModelStartCandidate = input?.type === "model.started"
+            && (owner.taskId === ids.rootTaskId || owner.rootTaskId === ids.rootTaskId || payload.taskId === ids.rootTaskId)
+          if (!modelStartGateDiagnosticUsed && rootModelStartCandidate && !gate.admitted) {
+            modelStartGateDiagnosticUsed = true
+            say("P3_DISCOVERY_MODEL_START_GATE_REJECTED " + JSON.stringify({ reason: gate.reason }))
+          }
+          if (!modelStartBarrierUsed && gate.admitted) {
             modelStartBarrierUsed = true
             say("P3_DISCOVERY_ROOT_BEFORE_MODEL_START " + JSON.stringify({ modelStartedPersisted: false }))
             await waitForCommand("continue-before-model-start")
@@ -1758,12 +1786,12 @@ async function startDiscoveryRuntime(workerOwnerId, resume) {
           let result
           try { result = await store.appendEvent(input, proof) }
           catch (error) {
-            if (targetModelStart) {
+            if (gate.admitted) {
               try { say("P3_OBJECTIVE_MODEL_START_APPEND_REJECTED " + JSON.stringify(objectiveModelStartFailure(error))) } catch {}
             }
             throw error
           }
-          if (targetModelStart) {
+          if (gate.admitted) {
             say("P3_OBJECTIVE_MODEL_START_PERSISTED")
           }
           return result

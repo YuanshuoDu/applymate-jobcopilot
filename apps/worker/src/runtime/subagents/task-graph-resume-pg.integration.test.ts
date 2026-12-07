@@ -16642,9 +16642,14 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
             && Buffer.byteLength(encoded, "utf8") === row.byteCount ? record(row.sanitizedJson) : null
         }
         const closedWaitResults: boolean[] = []
-        for (const expected of expectedWaits) {
+        const failedWaitProofStages: string[] = []
+        const recordWaitFailure = (index: number, stage: string) => {
+          closedWaitResults.push(false)
+          failedWaitProofStages.push(`${index}:${stage}`)
+        }
+        for (const [waitIndex, expected] of expectedWaits.entries()) {
           const matchingWaits = waitRows.rows.filter(wait => wait.idempotencyKey === expected.idempotencyKey)
-          if (matchingWaits.length !== 1) { closedWaitResults.push(false); continue }
+          if (matchingWaits.length !== 1) { recordWaitFailure(waitIndex, "wait_row"); continue }
           const wait = matchingWaits[0]!
           const targetIds = asStringList(wait.targetTaskIds), matchedIds = asStringList(wait.matchedTaskIds)
           const outcome = record(record(wait.result)?.outcome)
@@ -16664,7 +16669,10 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
             && sameUniqueIds(targetIds, matchedIds) && sameUniqueIds(targetIds, outcomeTargetIds)
             && sameUniqueIds(targetIds, outcomeMatchedIds) && outcome?.waitId === wait.id && outcome?.status === "ready"
             && outcomeTasks.length === expected.targetCount
-          if (!waitScopeValid || !waitOutcomeValid || !targetIds) { closedWaitResults.push(false); continue }
+          if (!waitScopeValid || !waitOutcomeValid || !targetIds) {
+            recordWaitFailure(waitIndex, !waitScopeValid ? "wait_scope" : "wait_outcome")
+            continue
+          }
           const targets = await pool!.query<{
             id: string; status: string; role: string; parentTaskId: string | null; rootTaskId: string | null
             turnId: string; sessionId: string
@@ -16720,7 +16728,9 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
               const target = targetById.get(id), task = outputTaskById.get(id)
               return Boolean(target && task && task.status === target.status && task.role === target.role)
             })
-          if (!targetsClosed || !itemPairsClosed || !toolOutputValid) { closedWaitResults.push(false); continue }
+          if (!targetsClosed) { recordWaitFailure(waitIndex, "targets"); continue }
+          if (!itemPairsClosed) { recordWaitFailure(waitIndex, "item_pairs"); continue }
+          if (!toolOutputValid) { recordWaitFailure(waitIndex, "tool_output"); continue }
           const callIdsForStep = callItems.map(item => String(record(item.content)?.toolCallId))
           const allItemIds = stepItems.map(item => item.id)
           const stepEvents = seedEvents.rows.filter(event => event.correlationId === stepId)
@@ -16791,7 +16801,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
             && BigInt(callCompleted.sequence) < BigInt(resultItemCompleted.sequence)
             && BigInt(resultItemStarted.sequence) < BigInt(resultItemCompleted.sequence)
             && BigInt(resultItemCompleted.sequence) < BigInt(stepCompleted.sequence))
-          closedWaitResults.push(waitScopeValid && waitOutcomeValid && targetsClosed && itemPairsClosed && toolOutputValid && eventsClosed)
+          if (!eventsClosed) { recordWaitFailure(waitIndex, "events"); continue }
+          closedWaitResults.push(true)
         }
         const distinctWaitSteps = waitRows.rows.length === 2 && new Set(waitRows.rows.map(wait => wait.stepId)).size === 2
         const activeStepsMatchWaits = activeSeedSteps.rows.length === initialSharedSeed.activeStepCount
@@ -16800,10 +16811,10 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         // A waiting_for_tool status is accepted only with its exact consumed Wait, tool result,
         // and step.completed closure; all other unfinished work still fails closed.
         expect({ waitRowCount: waitRows.rows.length, scopedWaitCount: seedWaitCount.rows[0]?.count,
-          distinctWaitSteps, activeStepsMatchWaits, closedWaitStepCount: closedWaitResults.filter(Boolean).length,
+          distinctWaitSteps, activeStepsMatchWaits, closedWaitStepCount: closedWaitResults.filter(Boolean).length, failedWaitProofStages,
           activeStepCount: initialSharedSeed.activeStepCount, activeStatusCounts }).toEqual({
           waitRowCount: 2, scopedWaitCount: 2, distinctWaitSteps: true, activeStepsMatchWaits: true,
-          closedWaitStepCount: 2, activeStepCount: 2, activeStatusCounts: { waiting_for_tool: 2 },
+          closedWaitStepCount: 2, failedWaitProofStages: [], activeStepCount: 2, activeStatusCounts: { waiting_for_tool: 2 },
         })
       } else {
         throw new Error("Shared TaskGraph seed Turn is neither untouched, safely parked, nor terminal")
