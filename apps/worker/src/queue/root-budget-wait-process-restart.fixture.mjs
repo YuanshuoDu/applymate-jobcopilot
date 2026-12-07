@@ -1,0 +1,250 @@
+import { Pool } from "pg"
+import { createCanonicalTurnRuntime } from "../runtime/canonical-turn-runtime.ts"
+import { ROOT_CHILD_STEP_BUDGET_ENABLED_ENV } from "../runtime/turns/turn-engine-root-step-reservations.ts"
+import { createProductionChildExecutor } from "../runtime/subagents/production-child-runtime.ts"
+import { createPgTaskGraphCommandPort } from "../runtime/subagents/pg-task-graph-command-port.ts"
+import { TASK_GRAPH_TEMPLATES } from "../runtime/subagents/task-graph-template-definitions.ts"
+import { postgresRootBudgetWaitScanCapability, startRootBudgetWaitResolver } from "../runtime/subagents/root-budget-wait-resolver-scheduler.ts"
+import { startProductionAgentRuntime as startProductionAgentRuntimeHelper } from "./production-bootstrap.ts"
+import { startProductionWorkerRuntime } from "./production-worker-runtime.ts"
+import { assertRootWaitContext, createProcessFixtureIO, fixtureModelAdapter } from "./root-budget-wait-process-restart.fixture-support.mjs"
+
+const [, , mode, rawIds] = process.argv
+const ids = JSON.parse(rawIds)
+const pool = new Pool({ connectionString: process.env.AGENT_RUNTIME_PG_TEST_URL, max: 8 })
+const workerTwoRuntimeTimeoutMs = 360_000
+const noOpProjection = { start: async () => undefined, finish: async () => undefined }
+const io = createProcessFixtureIO()
+const { say, waitForCommand } = io
+const authorizeUsage = async () => ({
+  outputReservationRequired: false, maxOutputTokens: null,
+  release() {}, settle() {}, settleUnknown() {},
+})
+let bootstrap
+function sleep(ms) { return new Promise(resolve => setTimeout(resolve, ms)) }
+async function startFixtureRuntime(workerId, productionFlags, runtimeOptions, bootstrapOptions) {
+  if (process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV] !== "true") throw new Error("root_budget_process_fixture_flag_missing")
+  bootstrap = await startProductionWorkerRuntime({
+    pool, workerId, productionFlags,
+    onBootstrapReady(ready) { bootstrap = ready },
+    startAgentRunWorker() {},
+  }, {
+    createOptionalProductionChildExecutor({ enabled, ...childOptions }) {
+      if (!enabled) return undefined
+      return createProductionChildExecutor({
+        ...childOptions,
+        authorizeUsage,
+        modelRuntimeFactory: () => fixtureModelAdapter("root-budget-child-fixture-model", async function* () {
+          say("CHILD_MODEL_REQUEST 1")
+          yield { type: "text_delta", text: JSON.stringify({
+            schemaVersion: "agent-harness.v2.subagent.result",
+            role: "scout",
+            status: "completed",
+            candidates: [],
+            evidence: [],
+            summary: "Deterministic empty scout result.",
+          }) }
+          yield { type: "completed", finishReason: "stop" }
+        }),
+      })
+    },
+    createCanonicalTurnRuntime(runtimePool, productionOptions) {
+      return createCanonicalTurnRuntime(runtimePool, { ...runtimeOptions, ...productionOptions })
+    },
+    createWorkerUsageAuthorizer() { return authorizeUsage },
+    createCanonicalExecutionProjection() { return noOpProjection },
+    createCanonicalSessionProjection() { return noOpProjection },
+    startProductionAgentRuntime(startupOptions) {
+      return startProductionAgentRuntimeHelper({
+        ...startupOptions,
+        bootstrapOptions: runtime => {
+          const composed = typeof startupOptions.bootstrapOptions === "function"
+            ? startupOptions.bootstrapOptions(runtime) : startupOptions.bootstrapOptions
+          const merged = { ...composed, ...bootstrapOptions }
+          if (composed?.subagents || bootstrapOptions.subagents) {
+            merged.subagents = { ...composed?.subagents, ...bootstrapOptions.subagents }
+          }
+          if (composed?.waitResolver || bootstrapOptions.waitResolver) {
+            merged.waitResolver = { ...composed?.waitResolver, ...bootstrapOptions.waitResolver }
+          }
+          return merged
+        },
+      })
+    },
+  })
+}
+
+async function acceptMessage() {
+  const databaseUrl = process.env.AGENT_RUNTIME_PG_TEST_URL
+  if (!databaseUrl) throw new Error("root_budget_command_acceptance_requires_disposable_postgres")
+  process.env.DATABASE_URL = databaseUrl
+  const [{ db }, { AgentCommandService }] = await Promise.all([
+    import("../../../web/src/lib/db.ts"),
+    import("../../../web/src/lib/agent/control-plane/commands/agent-command-service.ts"),
+  ])
+  const command = {
+    sessionId: ids.sessionId, userId: ids.userId,
+    clientMessageId: `root-budget-restart-message:${ids.suffix}`,
+    source: "user", delivery: "follow_up",
+    content: [{ type: "text", text: "Plan one child task, wait for its durable result, then evaluate the result." }],
+  }
+  try {
+    const service = new AgentCommandService(db)
+    const accepted = await service.message(command)
+    const duplicate = await service.message(command)
+    say(`COMMAND_ACCEPTED ${JSON.stringify({ accepted, duplicate })}`)
+  } finally { await db.$disconnect() }
+}
+
+async function waitForPersistedWait(timeoutMs = 45_000) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    const result = await pool.query(`SELECT wait."id", wait."stepId", wait."status", wait."suspendedAt", wait."targetTaskIds",
+        turn."status" AS "turnStatus", turn."leaseOwnerId", turn."rootTaskId", step."status" AS "stepStatus"
+      FROM "agent_root_budget_waits" AS wait
+      JOIN "agent_turns" AS turn ON turn."id" = wait."turnId" AND turn."sessionId" = wait."sessionId" AND turn."userId" = wait."userId"
+      JOIN "agent_steps" AS step ON step."id" = wait."stepId" AND step."sessionId" = wait."sessionId" AND step."turnId" = wait."turnId"
+      WHERE wait."turnId" = $1 AND wait."userId" = $2 AND wait."sessionId" = $3 AND wait."protocolVersion" = 1`,
+    [ids.turnId, ids.userId, ids.sessionId])
+    const row = result.rows[0]
+    const targets = Array.isArray(row?.targetTaskIds) ? row.targetTaskIds : []
+    if (result.rows.length === 1 && row?.status === "waiting" && row.suspendedAt != null
+      && row.turnStatus === "waiting_for_dependency" && row.leaseOwnerId == null
+      && row.stepStatus === "waiting_for_dependency" && typeof row.rootTaskId === "string" && targets.length === 1) {
+      ids.waitId = row.id
+      ids.waitStepId = row.stepId
+      ids.rootTaskId = row.rootTaskId
+      ids.childTaskId = targets[0]
+      say("ROOT_WAIT_PERSISTED")
+      return
+    }
+    await sleep(20)
+  }
+  throw new Error("root_budget_wait_process_fixture_timeout")
+}
+async function workerOne() {
+  let modelCalls = 0
+  const callId = `root-budget-plan:${ids.suffix}`
+  await startFixtureRuntime(`root-budget-worker-one-${process.pid}`, {
+    taskGraphPlanningEnabled: true, childExecutionEnabled: true, coordinationEnabled: true, consumeWaitOutcomes: true, canonicalAutomationEnabled: false,
+  }, {
+    modelRuntimeFactory() {
+      return {
+        adapter: fixtureModelAdapter("root-budget-worker-one-model", async function* (request) {
+          modelCalls += 1
+          say(`ROOT_PLAN_MODEL_REQUEST ${modelCalls}`)
+          if (modelCalls > 2) throw new Error("root_budget_worker_one_unexpected_model_request")
+          if (modelCalls === 1) {
+            const names = request.tools.flatMap(tool => typeof tool?.name === "string" ? [tool.name] : [])
+            if (!names.includes("agent.plan")) throw new Error("root_budget_plan_tool_unavailable")
+            yield {
+              type: "tool_call_completed", callId, name: "agent.plan",
+              arguments: { expectedRevision: 0, nodes: [{ key: "restart-child", templateId: "scout",
+                goal: "Produce a deterministic child result", successCriteria: ["Persist the child result"], dependsOn: [] }] },
+            }
+            yield { type: "completed", finishReason: "tool_calls" }
+            return
+          }
+          if (modelCalls !== 2) throw new Error("root_budget_worker_one_unexpected_model_request")
+          yield { type: "text_delta", text: "The child plan is durably accepted." }
+          yield { type: "completed", finishReason: "stop" }
+        }),
+        registry: {}, candidates: [],
+      }
+    },
+    taskGraphCommandPort: createPgTaskGraphCommandPort(pool),
+    taskGraphTemplates: TASK_GRAPH_TEMPLATES,
+  }, {
+    ownerId: `root-budget-worker-one-${process.pid}`, turnRecoveryIntervalMs: 10,
+    waitResolver: { intervalMs: 10, ownerId: `root-budget-generic-wait-${process.pid}` },
+    subagents: { intervalMs: 10 },
+    rootBudgetWaitResolverFactory(pool, options) {
+      return startRootBudgetWaitResolver(pool, { ...options, intervalMs: 10 })
+    },
+  })
+  say("WORKER_READY one")
+  await waitForPersistedWait()
+  await waitForCommand("shutdown")
+}
+
+async function waitForTurnCompletion(timeoutMs = workerTwoRuntimeTimeoutMs) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    const result = await pool.query(`SELECT "status" FROM "agent_turns" WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3`,
+      [ids.turnId, ids.sessionId, ids.userId])
+    const status = result.rows[0]?.status
+    if (status === "completed") { say("ROOT_TURN_COMPLETED"); return }
+    if (["failed", "interrupted", "cancelled", "closed"].includes(String(status))) throw new Error("root_budget_worker_two_turn_terminal_failure")
+    await sleep(20)
+  }
+  throw new Error("root_budget_worker_two_turn_completion_timeout")
+}
+
+async function workerTwo() {
+  let modelCalls = 0
+  await startFixtureRuntime(`root-budget-worker-two-${process.pid}`, {
+    taskGraphPlanningEnabled: true, childExecutionEnabled: true, coordinationEnabled: true, consumeWaitOutcomes: true, canonicalAutomationEnabled: false,
+  }, {
+    modelRuntimeFactory() {
+      return {
+        adapter: fixtureModelAdapter("root-budget-worker-two-model", async function* (request) {
+          modelCalls += 1
+          say(`ROOT_EVALUATION_MODEL_REQUEST ${modelCalls}`)
+          if (modelCalls !== 1) throw new Error("root_budget_worker_two_duplicate_model_request")
+          assertRootWaitContext(request, ids.waitId)
+          say("ROOT_WAIT_CONTEXT_VERIFIED")
+          yield { type: "text_delta", text: "The persisted child outcome was evaluated after the Worker restart." }
+          yield { type: "completed", finishReason: "stop" }
+        }),
+        registry: {}, candidates: [],
+      }
+    },
+    taskGraphCommandPort: createPgTaskGraphCommandPort(pool),
+    taskGraphTemplates: TASK_GRAPH_TEMPLATES,
+  }, {
+    ownerId: `root-budget-worker-two-${process.pid}`, turnRecoveryIntervalMs: 10,
+    waitResolver: { intervalMs: 10, ownerId: `root-budget-generic-wait-${process.pid}` },
+    subagents: { intervalMs: 10 },
+    rootBudgetWaitResolverFactory(pool, options) {
+      return startRootBudgetWaitResolver(pool, { ...options, intervalMs: 10 })
+    },
+  })
+  say("WORKER_READY two")
+  await waitForTurnCompletion()
+  await waitForCommand("shutdown")
+}
+
+async function run() {
+  if (mode === "accept-message") return acceptMessage()
+  if (mode === "worker-one") return workerOne()
+  if (mode === "worker-two") return workerTwo()
+  throw new Error("unknown_root_budget_process_restart_mode")
+}
+
+try {
+  await run()
+} catch (error) {
+  const message = error instanceof Error && /^[a-z0-9_]{1,96}$/.test(error.message) ? error.message : "root_budget_fixture_unclassified_error"
+  process.stderr.write(`${message}\n`)
+  process.exitCode = 1
+} finally {
+  io.close()
+  if (bootstrap) {
+    try { await bootstrap.close() }
+    catch (error) {
+      const message = error instanceof Error && /^[a-z0-9_]{1,96}$/.test(error.message) ? error.message : "root_budget_fixture_close_failed"
+      process.stderr.write(`bootstrap_close: ${message}\n`)
+      process.exitCode = 1
+    }
+  }
+  if (mode === "accept-message") await pool.end()
+  if (mode !== "accept-message") {
+    await pool.end()
+    try { await import("../redis.ts").then(module => module.closeSharedRedisConnections()) }
+    catch (error) {
+      const message = error instanceof Error && /^[a-z0-9_]{1,96}$/.test(error.message) ? error.message : "root_budget_fixture_redis_close_failed"
+      process.stderr.write(`redis_close: ${message}\n`)
+      process.exitCode = 1
+    }
+  }
+}

@@ -1470,6 +1470,81 @@ jobs:
         env:
           AGENT_RUNTIME_PG_TEST_REQUIRED: "true"
         run: pnpm --filter @jobcopilot/worker exec vitest run src/runtime/turns/recovery-scanner-lock-order-pg.integration.test.ts
+  root-budget-wait-process-restart:
+    name: Root budget Wait process restart on isolated PostgreSQL and Redis
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    # This job owns fresh service containers. Run no other DB 15 queue consumer here.
+    services: *agent-runtime-services
+    env:
+      CI: "true"
+      DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+      AGENT_RUNTIME_PG_TEST_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+      AGENT_RUNTIME_PG_TEST_DISPOSABLE: "true"
+      AGENT_RUNTIME_PG_TEST_REQUIRED: "true"
+      AGENT_TURN_REDIS_TEST_URL: redis://127.0.0.1:6379/15
+      AGENT_TURN_REDIS_TEST_DISPOSABLE: "true"
+      RUN_AGENT_TURN_REDIS_INTEGRATION: "1"
+      REDIS_URL: redis://127.0.0.1:6379/15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 20, cache: pnpm }
+      - run: pnpm install --frozen-lockfile
+      - *prepare-agent-runtime-candidate-role
+      - *apply-agent-runtime-migrations
+      - *generate-agent-runtime-prisma
+      - *build-agent-runtime-worker
+      - name: Verify the exact Root budget Wait process restart on disposable services
+        run: |
+          set -euo pipefail
+          test "$CI" = "true"
+          test "$DATABASE_URL" = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci"
+          test "$AGENT_RUNTIME_PG_TEST_URL" = "$DATABASE_URL"
+          test "$AGENT_RUNTIME_PG_TEST_DISPOSABLE" = "true"
+          test "$AGENT_RUNTIME_PG_TEST_REQUIRED" = "true"
+          test "$AGENT_TURN_REDIS_TEST_URL" = "redis://127.0.0.1:6379/15"
+          test "$AGENT_TURN_REDIS_TEST_DISPOSABLE" = "true"
+          test "$RUN_AGENT_TURN_REDIS_INTEGRATION" = "1"
+          test "$REDIS_URL" = "$AGENT_TURN_REDIS_TEST_URL"
+
+          RESULT_PATH="$RUNNER_TEMP/root-budget-wait-process-restart-vitest.json"
+          test ! -e "$RESULT_PATH"
+          pnpm --filter @jobcopilot/worker exec vitest run --no-file-parallelism \
+            src/runtime/turns/root-budget-wait-process-restart.pg.integration.test.ts \
+            --reporter=default --reporter=json --outputFile.json="$RESULT_PATH"
+          node - "$RESULT_PATH" <<'NODE'
+          const { readFileSync } = require("node:fs")
+          const { basename } = require("node:path")
+          let report
+          try {
+            report = JSON.parse(readFileSync(process.argv[2], "utf8"))
+          } catch {
+            console.error("Root budget process restart Vitest report was missing or unreadable.")
+            process.exit(1)
+          }
+          const expected = new Set([
+            "fails before mutation when the prior queue state is paused or unreadable",
+            "keeps ownership across ambiguous pause and resume acknowledgements for cleanup retry",
+            "reports cleanup failure after the original test error",
+            "restarts at a durable Root Wait, runs the real child lifecycle, binds one candidate, and dispatches once",
+          ])
+          const suites = Array.isArray(report?.testResults) ? report.testResults : []
+          const assertions = suites.length === 1 && basename(suites[0]?.name ?? "")
+            === "root-budget-wait-process-restart.pg.integration.test.ts"
+            && suites[0]?.status === "passed" && Array.isArray(suites[0]?.assertionResults)
+            ? suites[0].assertionResults : []
+          const titles = assertions.map(test => test?.title)
+          const passed = assertions.length === expected.size && titles.every(title => expected.has(title))
+            && new Set(titles).size === expected.size && assertions.every(test => test?.status === "passed")
+          if (report?.success !== true || !passed || report.numPassedTests !== expected.size
+            || report.numFailedTests !== 0 || report.numPendingTests !== 0) {
+            console.error("Root budget process restart witnesses did not all execute and pass without skips.")
+            process.exit(1)
+          }
+          console.log("Verified all four Root budget process restart witnesses passed without skips.")
+          NODE
   agent-native-v3-restart:
     name: Native v3 Objective history restart on disposable PostgreSQL and Redis
     runs-on: ubuntu-24.04

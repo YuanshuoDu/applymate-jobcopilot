@@ -1,0 +1,469 @@
+import { randomUUID } from "node:crypto"
+import { spawn, type ChildProcess } from "node:child_process"
+import { fileURLToPath } from "node:url"
+import { Queue } from "bullmq"
+import { Redis } from "ioredis"
+import { Pool } from "pg"
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
+import { ROOT_CHILD_STEP_BUDGET_ENABLED_ENV } from "./turn-engine-root-step-reservations.js"
+import { rootBudgetWaitCandidateStepId } from "../subagents/root-budget-wait-protocol.js"
+
+const DATABASE_NAME = "applymate_agent_brain_ci"
+const fixturePath = fileURLToPath(new URL("../../queue/root-budget-wait-process-restart.fixture.mjs", import.meta.url))
+const workerCwd = fileURLToPath(new URL("../../..", import.meta.url))
+const childTimeoutMs = 8_000
+const workerOneWaitTimeoutMs = 70_000
+const workerTwoCompletionTimeoutMs = 150_000
+const workerTwoContextTimeoutMs = 90_000
+const workerTwoTerminalTimeoutMs = 90_000
+// The outer budget covers Worker 1 setup/restart plus Worker 2's sequential 330s phases and cleanup.
+const processRestartIntegrationTimeoutMs = 600_000
+
+type WorkerChild = ChildProcess & { output: string[]; errors: string[] }
+type FixtureIds = { suffix: string; userId: string; sessionId: string; turnId?: string; waitId?: string; rootTaskId?: string; childTaskId?: string }
+type WaitSnapshot = { waitId: string; waitStepId: string; rootTaskId: string; childTaskId: string }
+type TestPausableQueue = { isPaused(): Promise<boolean>; pause(): Promise<unknown>; resume(): Promise<unknown> }
+type PauseOwnership = { mayBePausedByTest: boolean }
+
+async function pauseExclusiveTestQueue(queue: TestPausableQueue, ownership: PauseOwnership): Promise<void> {
+  const wasPaused = await queue.isPaused()
+  if (wasPaused) throw new Error("Disposable child queue was already paused before test mutation")
+  ownership.mayBePausedByTest = true
+  await queue.pause()
+  if (!await queue.isPaused()) throw new Error("Disposable child queue pause could not be confirmed")
+}
+
+async function resumeOwnedTestQueue(queue: TestPausableQueue, ownership: PauseOwnership): Promise<void> {
+  if (!ownership.mayBePausedByTest) return
+  await queue.resume()
+  if (await queue.isPaused()) throw new Error("Disposable child queue resume could not be confirmed")
+  ownership.mayBePausedByTest = false
+}
+
+function includeCleanupFailure(primary: unknown, cleanup: unknown): AggregateError {
+  return new AggregateError([primary, cleanup], "Root budget process restart test and cleanup both failed", { cause: primary })
+}
+
+describe("Root budget disposable queue pause ownership", () => {
+  it("fails before mutation when the prior queue state is paused or unreadable", async () => {
+    const ownership: PauseOwnership = { mayBePausedByTest: false }
+    const pause = vi.fn(async () => undefined)
+    const resume = vi.fn(async () => undefined)
+    const alreadyPaused: TestPausableQueue = { isPaused: vi.fn(async () => true), pause, resume }
+    await expect(pauseExclusiveTestQueue(alreadyPaused, ownership)).rejects.toThrow("already paused")
+    expect(pause).not.toHaveBeenCalled()
+    expect(ownership.mayBePausedByTest).toBe(false)
+
+    const statusError = new Error("queue status unavailable")
+    const unreadable: TestPausableQueue = { isPaused: vi.fn(async () => { throw statusError }), pause, resume }
+    await expect(pauseExclusiveTestQueue(unreadable, ownership)).rejects.toBe(statusError)
+    expect(pause).not.toHaveBeenCalled()
+    expect(ownership.mayBePausedByTest).toBe(false)
+  })
+
+  it("keeps ownership across ambiguous pause and resume acknowledgements for cleanup retry", async () => {
+    let paused = false
+    let resumeAttempts = 0
+    const pauseAckError = new Error("pause acknowledgement lost")
+    const resumeAckError = new Error("resume acknowledgement lost")
+    const queue: TestPausableQueue = {
+      isPaused: vi.fn(async () => paused),
+      pause: vi.fn(async () => { paused = true; throw pauseAckError }),
+      resume: vi.fn(async () => {
+        resumeAttempts += 1
+        paused = false
+        if (resumeAttempts === 1) throw resumeAckError
+      }),
+    }
+    const ownership: PauseOwnership = { mayBePausedByTest: false }
+    await expect(pauseExclusiveTestQueue(queue, ownership)).rejects.toBe(pauseAckError)
+    expect(ownership.mayBePausedByTest).toBe(true)
+    await expect(resumeOwnedTestQueue(queue, ownership)).rejects.toBe(resumeAckError)
+    expect(ownership.mayBePausedByTest).toBe(true)
+    await expect(resumeOwnedTestQueue(queue, ownership)).resolves.toBeUndefined()
+    expect(ownership.mayBePausedByTest).toBe(false)
+    expect(resumeAttempts).toBe(2)
+  })
+
+  it("reports cleanup failure after the original test error", () => {
+    const primary = new Error("test assertion failed")
+    const cleanup = new Error("queue resume failed")
+    const combined = includeCleanupFailure(primary, cleanup)
+    expect(combined.errors).toEqual([primary, cleanup])
+    expect(combined.cause).toBe(primary)
+  })
+})
+
+function disposableDatabaseUrl(): string | null {
+  const required = process.env.AGENT_RUNTIME_PG_TEST_REQUIRED === "true"
+  const value = process.env.AGENT_RUNTIME_PG_TEST_URL
+  if (process.env.CI === "true" && !required) throw new Error("Root budget process restart PostgreSQL service must be required in CI")
+  if (!value || process.env.AGENT_RUNTIME_PG_TEST_DISPOSABLE !== "true") {
+    if (required) throw new Error("Root budget process restart requires the dedicated disposable PostgreSQL service")
+    return null
+  }
+  const url = new URL(value)
+  if (url.protocol !== "postgresql:" || url.hostname !== "127.0.0.1" || url.port !== "5432"
+    || url.username !== "postgres" || url.password !== "postgres" || url.pathname !== `/${DATABASE_NAME}`
+    || url.search || url.hash) throw new Error("Root budget process restart accepts only the named loopback disposable PostgreSQL service")
+  return value
+}
+
+function disposableRedisUrl(): string | null {
+  const required = process.env.RUN_AGENT_TURN_REDIS_INTEGRATION === "1"
+  const value = process.env.AGENT_TURN_REDIS_TEST_URL
+  if (process.env.CI === "true" && !required) throw new Error("Root budget process restart Redis service must be required in CI")
+  if (!value || process.env.AGENT_TURN_REDIS_TEST_DISPOSABLE !== "true") {
+    if (required) throw new Error("Root budget process restart requires the dedicated disposable Redis service")
+    return null
+  }
+  const url = new URL(value)
+  if (url.protocol !== "redis:" || !["127.0.0.1", "localhost", "::1"].includes(url.hostname)
+    || url.port !== "6379" || url.pathname !== "/15" || url.username || url.password || url.search || url.hash) {
+    throw new Error("Root budget process restart accepts only the disposable loopback Redis DB 15 service")
+  }
+  return value
+}
+
+function assertDisposableSubagentQueueScope(): void {
+  if (!redisUrl || process.env.AGENT_TURN_REDIS_TEST_DISPOSABLE !== "true"
+    || process.env.RUN_AGENT_TURN_REDIS_INTEGRATION !== "1"
+    || new URL(redisUrl).pathname !== "/15" || !redis || !subagentQueue) {
+    throw new Error("Root budget queue pause requires the owned disposable Redis DB 15 service")
+  }
+}
+
+const databaseUrl = disposableDatabaseUrl()
+const redisUrl = disposableRedisUrl()
+if (databaseUrl && redisUrl && process.env.CI === "true" && process.platform !== "linux") {
+  throw new Error("Required Root budget process restart acceptance needs Linux SIGKILL support")
+}
+const describeWithServices = databaseUrl && redisUrl ? describe : describe.skip
+const ownedProcesses: WorkerChild[] = []
+let pool: Pool | undefined
+let redis: Redis | undefined
+let turnQueue: Queue<Record<string, unknown>> | undefined
+let subagentQueue: Queue<Record<string, unknown>> | undefined
+let subagentJobId: ((taskId: string, generation?: number) => string) | undefined
+const queuePauseOwnership: PauseOwnership = { mayBePausedByTest: false }
+let fixtureIds: FixtureIds | undefined
+let closeSharedRedisConnections: (() => Promise<void>) | undefined
+let originalDatabaseUrl: string | undefined
+let originalRedisUrl: string | undefined
+
+function startFixtureProcess(mode: "accept-message" | "worker-one" | "worker-two", ids: FixtureIds): WorkerChild {
+  const child = spawn(process.execPath, ["--import", "tsx", fixturePath, mode, JSON.stringify(ids)], {
+    cwd: workerCwd,
+    env: { ...process.env, CI: "true", DATABASE_URL: databaseUrl!, REDIS_URL: redisUrl!,
+      AGENT_RUNTIME_PG_TEST_URL: databaseUrl!, AGENT_TURN_REDIS_TEST_URL: redisUrl!,
+      [ROOT_CHILD_STEP_BUDGET_ENABLED_ENV]: "true" },
+    stdio: ["pipe", "pipe", "pipe"],
+  }) as WorkerChild
+  child.output = []
+  child.errors = []
+  let stdout = ""
+  let stderr = ""
+  child.stdout?.setEncoding("utf8")
+  child.stderr?.setEncoding("utf8")
+  child.stdout?.on("data", (chunk: string) => {
+    stdout += chunk
+    const lines = stdout.split("\n")
+    stdout = lines.pop() ?? ""
+    child.output.push(...lines.map(line => line.trim()).filter(Boolean))
+  })
+  child.stderr?.on("data", (chunk: string) => {
+    stderr += chunk
+    const lines = stderr.split("\n")
+    stderr = lines.pop() ?? ""
+    child.errors.push(...lines.map(line => line.trim()).filter(Boolean))
+  })
+  ownedProcesses.push(child)
+  return child
+}
+
+async function waitForLine(child: WorkerChild, prefix: string, timeoutMs: number): Promise<string> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    const line = child.output.find(value => value.startsWith(prefix))
+    if (line) return line
+    if (child.exitCode !== null || child.signalCode !== null) throw new Error(`Fixture exited before ${prefix}; stderrLines=${child.errors.length}`)
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
+  throw new Error(`Timed out at ${prefix}; stdout=${child.output.join(" | ")}; stderrLines=${child.errors.length}`)
+}
+
+async function waitForQueueJob(queue: Queue<Record<string, unknown>>, jobId: string, timeoutMs: number): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (await queue.getJob(jobId)) return
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
+  throw new Error("Timed out waiting for the durable child dispatch job")
+}
+
+function waitForExit(child: WorkerChild, stage: string, timeoutMs: number): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const cleanup = () => { clearTimeout(timer); child.off("exit", onExit); child.off("error", onError) }
+    const onExit = () => { cleanup(); resolve() }
+    const onError = () => { cleanup(); reject(new Error(`${stage}: fixture process error`)) }
+    const timer = setTimeout(() => { cleanup(); reject(new Error(`${stage}: fixture process did not exit`)) }, timeoutMs)
+    child.once("exit", onExit)
+    child.once("error", onError)
+    if (child.exitCode !== null || child.signalCode !== null) onExit()
+  })
+}
+
+async function stopOwnedProcess(child: WorkerChild): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return
+  try { child.stdin?.write("shutdown\n") } catch { /* The process may already be exiting. */ }
+  try { await waitForExit(child, "graceful cleanup", childTimeoutMs); return } catch { /* Fall through to the exact owned PID. */ }
+  if (!child.pid || !child.kill("SIGKILL")) throw new Error("Owned fixture process rejected SIGKILL during cleanup")
+  await waitForExit(child, "forced cleanup", childTimeoutMs)
+  if (child.signalCode !== "SIGKILL") throw new Error("Owned fixture process did not report SIGKILL exit")
+}
+
+async function waitForPersistedWait(ids: FixtureIds, timeoutMs: number): Promise<WaitSnapshot> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    const state = await pool!.query<{ waitId: string; waitStepId: string; waitStatus: string; suspendedAt: Date | null;
+      targetTaskIds: unknown; turnStatus: string; leaseOwnerId: string | null; rootTaskId: string;
+      stepStatus: string; childTaskId: string | null; childStatus: string | null }>(`SELECT wait."id" AS "waitId", wait."stepId" AS "waitStepId",
+        wait."status" AS "waitStatus", wait."suspendedAt", wait."targetTaskIds", turn."status" AS "turnStatus",
+        turn."leaseOwnerId", turn."rootTaskId", step."status" AS "stepStatus", child."id" AS "childTaskId",
+        child."status" AS "childStatus"
+      FROM "agent_root_budget_waits" AS wait
+      JOIN "agent_turns" AS turn ON turn."id" = wait."turnId" AND turn."sessionId" = wait."sessionId" AND turn."userId" = wait."userId"
+      JOIN "agent_steps" AS step ON step."id" = wait."stepId" AND step."sessionId" = wait."sessionId" AND step."turnId" = wait."turnId"
+        AND step."taskId" = wait."rootTaskId"
+      JOIN "sub_agent_tasks" AS child ON child."id" = wait."targetTaskIds"->>0 AND child."sessionId" = wait."sessionId"
+        AND child."turnId" = wait."turnId" AND child."rootTaskId" = wait."rootTaskId" AND child."parentTaskId" = wait."rootTaskId"
+      WHERE wait."turnId" = $1 AND wait."userId" = $2 AND wait."sessionId" = $3 AND wait."protocolVersion" = 1`,
+    [ids.turnId, ids.userId, ids.sessionId])
+    const row = state.rows[0]
+    if (state.rows.length === 1 && row?.waitStatus === "waiting" && row.suspendedAt instanceof Date
+      && row.turnStatus === "waiting_for_dependency" && row.leaseOwnerId === null
+      && row.stepStatus === "waiting_for_dependency" && row.childTaskId && row.childStatus === "queued") {
+      const targetIds = Array.isArray(row.targetTaskIds) ? row.targetTaskIds : []
+      if (targetIds.length === 1 && targetIds[0] === row.childTaskId) {
+        return { waitId: row.waitId, waitStepId: row.waitStepId, rootTaskId: row.rootTaskId, childTaskId: row.childTaskId }
+      }
+    }
+    await new Promise(resolve => setTimeout(resolve, 25))
+  }
+  throw new Error("Timed out waiting for the durable Root Wait, parked Step, and queued child")
+}
+
+async function removeFixtureQueueJobs(queue: Queue<Record<string, unknown>>, ids: FixtureIds): Promise<void> {
+  if (!ids.turnId) return
+  const jobs = await queue.getJobs(["waiting", "active", "delayed", "paused", "failed", "completed"], 0, 1_000)
+  for (const job of jobs) {
+    const isTurn = job.data.turnId === ids.turnId && job.data.sessionId === ids.sessionId
+    const isChild = typeof ids.childTaskId === "string" && job.data.taskId === ids.childTaskId && job.data.sessionId === ids.sessionId
+    if (!isTurn && !isChild || typeof job.id !== "string") continue
+    await redis!.del(`${queue.toKey(job.id)}:lock`)
+    await job.remove()
+  }
+}
+
+async function cleanupTest(): Promise<void> {
+  const cleanupFailures: unknown[] = []
+  const attempt = async (operation: () => Promise<unknown>) => {
+    try { await operation() }
+    catch (error) { cleanupFailures.push(error) }
+  }
+  try {
+    for (const child of [...ownedProcesses].reverse()) await attempt(() => stopOwnedProcess(child))
+    if (turnQueue && redis && fixtureIds) await attempt(() => removeFixtureQueueJobs(turnQueue!, fixtureIds!))
+    if (subagentQueue && redis && fixtureIds) await attempt(() => removeFixtureQueueJobs(subagentQueue!, fixtureIds!))
+    if (pool && fixtureIds) await attempt(async () => {
+      await pool!.query(`DELETE FROM "agent_outbox" WHERE "aggregateId" = $1`, [fixtureIds!.sessionId])
+      await pool!.query(`DELETE FROM "User" WHERE "id" = $1`, [fixtureIds!.userId])
+    })
+  } finally {
+    if (queuePauseOwnership.mayBePausedByTest && subagentQueue) {
+      await attempt(() => resumeOwnedTestQueue(subagentQueue!, queuePauseOwnership))
+    }
+  }
+  if (cleanupFailures.length === 1) throw cleanupFailures[0]
+  if (cleanupFailures.length > 1) throw new AggregateError(cleanupFailures, "Root budget process restart cleanup had multiple failures")
+}
+
+describeWithServices("Root budget Wait process restart on disposable PostgreSQL and Redis", () => {
+  beforeAll(async () => {
+    originalDatabaseUrl = process.env.DATABASE_URL
+    originalRedisUrl = process.env.REDIS_URL
+    process.env.DATABASE_URL = databaseUrl!
+    process.env.REDIS_URL = redisUrl!
+    pool = new Pool({ connectionString: databaseUrl!, max: 8 })
+    redis = new Redis(redisUrl!, { maxRetriesPerRequest: null, connectTimeout: 2_000,
+      retryStrategy: attempt => attempt > 3 ? null : 100 })
+    await redis.ping()
+    const [{ SUBAGENT_QUEUE_NAME, subagentJobId: makeSubagentJobId }, { TURN_QUEUE_NAME }, redisModule] = await Promise.all([
+      import("../../queue/subagent-queue.js"), import("./turn-queue.js"), import("../../redis.js"),
+    ])
+    subagentJobId = makeSubagentJobId
+    closeSharedRedisConnections = redisModule.closeSharedRedisConnections
+    turnQueue = new Queue(TURN_QUEUE_NAME, { connection: redis, skipVersionCheck: true })
+    subagentQueue = new Queue(SUBAGENT_QUEUE_NAME, { connection: redis, skipVersionCheck: true })
+    await Promise.all([turnQueue.waitUntilReady(), subagentQueue.waitUntilReady()])
+    if (await subagentQueue.isPaused()) throw new Error("Disposable child queue was already paused before the test")
+  }, 20_000)
+
+  afterAll(async () => {
+    try { await cleanupTest() }
+    finally {
+      await Promise.all([turnQueue?.close(), subagentQueue?.close()])
+      await closeSharedRedisConnections?.()
+      if (redis && redis.status !== "end") await redis.quit()
+      await pool?.end()
+      if (originalDatabaseUrl === undefined) delete process.env.DATABASE_URL
+      else process.env.DATABASE_URL = originalDatabaseUrl
+      if (originalRedisUrl === undefined) delete process.env.REDIS_URL
+      else process.env.REDIS_URL = originalRedisUrl
+    }
+  })
+
+  it("restarts at a durable Root Wait, runs the real child lifecycle, binds one candidate, and dispatches once", async () => {
+    const suffix = randomUUID()
+    fixtureIds = { suffix, userId: `root-budget-restart-user-${suffix}`, sessionId: `root-budget-restart-session-${suffix}` }
+    const ids = fixtureIds
+    let testFailure: unknown
+    let hasTestFailure = false
+    try {
+      await pool!.query(`INSERT INTO "User" ("id", "email", "updatedAt") VALUES ($1, $2, CURRENT_TIMESTAMP)`,
+        [ids.userId, `${ids.userId}@example.invalid`])
+      await pool!.query(`INSERT INTO "agent_sessions" ("id", "userId", "goal", "status", "source", "updatedAt")
+        VALUES ($1, $2, 'Recover a Root Wait after Worker restart', 'running', 'test', CURRENT_TIMESTAMP)`, [ids.sessionId, ids.userId])
+
+      const acceptanceProcess = startFixtureProcess("accept-message", ids)
+      const acceptanceLine = await waitForLine(acceptanceProcess, "COMMAND_ACCEPTED ", 20_000)
+      await waitForExit(acceptanceProcess, "command acceptance", 10_000)
+      expect(acceptanceProcess.exitCode).toBe(0)
+      const acceptance = JSON.parse(acceptanceLine.slice("COMMAND_ACCEPTED ".length)) as {
+        accepted: { turnId: string; disposition: string }; duplicate: { turnId: string; disposition: string }
+      }
+      expect(acceptance.accepted.disposition).toBe("started")
+      expect(acceptance.duplicate).toMatchObject({ turnId: acceptance.accepted.turnId, disposition: "duplicate" })
+      ids.turnId = acceptance.accepted.turnId
+
+      // Configure only the accepted, still-queued disposable Turn before its first Worker claim.
+      const boundedTurn = await pool!.query(`UPDATE "agent_turns" SET "budgetSnapshot" = $4::jsonb
+        WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3 AND "status" = 'queued'
+          AND "leaseOwnerId" IS NULL AND "rootTaskId" IS NULL RETURNING "id"`,
+      [ids.turnId, ids.sessionId, ids.userId, JSON.stringify({ limits: { maxSteps: 4 } })])
+      expect(boundedTurn.rowCount).toBe(1)
+
+      const turns = await pool!.query<{ id: string; rootTaskId: string | null }>(`SELECT "id", "rootTaskId" FROM "agent_turns"
+        WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3`, [ids.turnId, ids.sessionId, ids.userId])
+      expect(turns.rows).toHaveLength(1)
+
+      assertDisposableSubagentQueueScope()
+      await pauseExclusiveTestQueue(subagentQueue!, queuePauseOwnership)
+      expect(await subagentQueue!.isPaused()).toBe(true)
+      const workerOne = startFixtureProcess("worker-one", ids)
+      await waitForLine(workerOne, "WORKER_READY one", 20_000)
+      await waitForLine(workerOne, "ROOT_WAIT_PERSISTED", workerOneWaitTimeoutMs)
+      const wait = await waitForPersistedWait(ids, 10_000)
+      ids.waitId = wait.waitId
+      ids.rootTaskId = wait.rootTaskId
+      ids.childTaskId = wait.childTaskId
+      const candidateId = rootBudgetWaitCandidateStepId(wait.waitId)
+      if (!candidateId) throw new Error("Root Wait did not produce its deterministic candidate ID")
+
+      const plannedChildren = await pool!.query<{ id: string; role: string; taskType: string; status: string; attemptCount: number }>(`SELECT "id", "role", "taskType", "status", "attemptCount"
+        FROM "sub_agent_tasks" WHERE "sessionId" = $1 AND "turnId" = $2 AND "rootTaskId" = $3 AND "parentTaskId" = $3`,
+      [ids.sessionId, ids.turnId, wait.rootTaskId])
+      expect(plannedChildren.rows).toEqual([{ id: wait.childTaskId, role: "scout", taskType: "job_discovery", status: "queued", attemptCount: 0 }])
+      await waitForQueueJob(subagentQueue!, subagentJobId!(wait.childTaskId), 15_000)
+      const planDispatch = await subagentQueue!.getJob(subagentJobId!(wait.childTaskId))
+      expect(planDispatch).toBeDefined()
+      expect(await planDispatch!.getState()).toMatch(/^(waiting|paused)$/)
+      const candidateBeforeRestart = await pool!.query(`SELECT 1 FROM "agent_steps" WHERE "id" = $1`, [candidateId])
+      expect(candidateBeforeRestart.rowCount).toBe(0)
+      expect(await pool!.query(`SELECT 1 FROM "agent_root_budget_wait_bindings" WHERE "waitId" = $1`, [wait.waitId])).toMatchObject({ rowCount: 0 })
+      expect(workerOne.output.filter(line => line.startsWith("ROOT_PLAN_MODEL_REQUEST "))).toEqual([
+        "ROOT_PLAN_MODEL_REQUEST 1", "ROOT_PLAN_MODEL_REQUEST 2",
+      ])
+
+      if (!workerOne.pid) throw new Error("Worker one did not expose its owned child PID")
+      const workerOnePid = workerOne.pid
+      const workerOneExit = waitForExit(workerOne, "Worker one SIGKILL restart boundary", childTimeoutMs)
+      const killed = workerOne.kill("SIGKILL")
+      expect(killed).toBe(true)
+      await workerOneExit
+      expect({ pid: workerOne.pid, signalCode: workerOne.signalCode }).toEqual({ pid: workerOnePid, signalCode: "SIGKILL" })
+      const parked = await pool!.query<{ status: string; leaseOwnerId: string | null }>(`SELECT "status", "leaseOwnerId" FROM "agent_turns"
+        WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3`, [ids.turnId, ids.sessionId, ids.userId])
+      expect(parked.rows).toEqual([{ status: "waiting_for_dependency", leaseOwnerId: null }])
+      expect(await pool!.query(`SELECT 1 FROM "agent_steps" WHERE "id" = $1`, [candidateId])).toMatchObject({ rowCount: 0 })
+
+      await resumeOwnedTestQueue(subagentQueue!, queuePauseOwnership)
+      expect(await subagentQueue!.isPaused()).toBe(false)
+      const workerTwo = startFixtureProcess("worker-two", ids)
+      await waitForLine(workerTwo, "WORKER_READY two", 25_000)
+      await waitForLine(workerTwo, "CHILD_MODEL_REQUEST 1", workerTwoCompletionTimeoutMs)
+      await waitForLine(workerTwo, "ROOT_WAIT_CONTEXT_VERIFIED", workerTwoContextTimeoutMs)
+      await waitForLine(workerTwo, "ROOT_TURN_COMPLETED", workerTwoTerminalTimeoutMs)
+
+      expect(workerTwo.output.filter(line => line.startsWith("CHILD_MODEL_REQUEST "))).toEqual(["CHILD_MODEL_REQUEST 1"])
+      expect(workerTwo.output.filter(line => line.startsWith("ROOT_EVALUATION_MODEL_REQUEST "))).toEqual(["ROOT_EVALUATION_MODEL_REQUEST 1"])
+      const final = await pool!.query<{ turnStatus: string; rootStatus: string; childStatus: string; childAttemptCount: number;
+        waitStatus: string; consumedAt: Date | null; waitStepStatus: string; candidateStatus: string | null }>(`SELECT turn."status" AS "turnStatus",
+          root."status" AS "rootStatus", child."status" AS "childStatus", child."attemptCount" AS "childAttemptCount",
+          wait."status" AS "waitStatus", wait."consumedAt", waitStep."status" AS "waitStepStatus", candidate."status" AS "candidateStatus"
+        FROM "agent_turns" AS turn
+        JOIN "sub_agent_tasks" AS root ON root."id" = turn."rootTaskId" AND root."turnId" = turn."id" AND root."sessionId" = turn."sessionId"
+        JOIN "sub_agent_tasks" AS child ON child."id" = $4 AND child."rootTaskId" = root."id" AND child."turnId" = turn."id" AND child."sessionId" = turn."sessionId"
+        JOIN "agent_root_budget_waits" AS wait ON wait."id" = $5 AND wait."turnId" = turn."id" AND wait."rootTaskId" = root."id"
+        JOIN "agent_steps" AS waitStep ON waitStep."id" = wait."stepId" AND waitStep."turnId" = turn."id"
+        LEFT JOIN "agent_steps" AS candidate ON candidate."id" = $6 AND candidate."turnId" = turn."id"
+        WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3`,
+      [ids.turnId, ids.sessionId, ids.userId, wait.childTaskId, wait.waitId, candidateId])
+      expect(final.rows).toHaveLength(1)
+      expect(final.rows[0]).toMatchObject({ turnStatus: "completed", rootStatus: "completed", childStatus: "completed",
+        childAttemptCount: 1, waitStatus: "ready", waitStepStatus: "completed", candidateStatus: "completed" })
+      expect(final.rows[0]?.consumedAt).toBeInstanceOf(Date)
+
+      const binding = await pool!.query<{ waitId: string; stepId: string; inputThroughSequence: string; outcomeDigest: string; contextDigest: string }>(`SELECT "waitId", "stepId",
+        "inputThroughSequence", "outcomeDigest", "contextDigest" FROM "agent_root_budget_wait_bindings"
+        WHERE "userId" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "rootTaskId" = $4 AND "waitId" = $5`,
+      [ids.userId, ids.sessionId, ids.turnId, wait.rootTaskId, wait.waitId])
+      expect(binding.rows).toHaveLength(1)
+      expect(binding.rows[0]).toMatchObject({ waitId: wait.waitId, stepId: candidateId })
+      expect(binding.rows[0]?.outcomeDigest).toMatch(/^sha256:[a-f0-9]{64}$/)
+      expect(binding.rows[0]?.contextDigest).toMatch(/^sha256:[a-f0-9]{64}$/)
+      const candidateEvents = await pool!.query<{ type: string; count: number }>(`SELECT "type", COUNT(*)::int AS "count" FROM "agent_events"
+        WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" = $3 AND "correlationId" = $4
+          AND "type" IN ('step.started', 'model.started', 'model.completed', 'model.usage', 'step.completed') GROUP BY "type"`,
+      [ids.sessionId, ids.turnId, wait.rootTaskId, candidateId])
+      expect(Object.fromEntries(candidateEvents.rows.map(row => [row.type, row.count]))).toEqual({
+        "step.started": 1, "model.started": 1, "model.completed": 1, "model.usage": 1, "step.completed": 1,
+      })
+      const waitResumed = await pool!.query<{ count: number }>(`SELECT COUNT(*)::int AS "count" FROM "agent_events"
+        WHERE "sessionId" = $1 AND "turnId" = $2 AND "type" = 'turn.resumed' AND "idempotencyKey" = $3`,
+      [ids.sessionId, ids.turnId, `root-budget-wait:${wait.waitId}:resumed`])
+      expect(waitResumed.rows[0]?.count).toBe(1)
+      const dispatch = await pool!.query<{ count: number; ownerId: string | null }>(`SELECT COUNT(*)::int AS "count", MAX("payload"->>'ownerId') AS "ownerId"
+        FROM "agent_outbox" WHERE "aggregateId" = $1 AND "topic" = 'agent.turn.dispatch' AND "idempotencyKey" = $2`,
+      [ids.sessionId, `turn-dispatch:${ids.turnId}`])
+      expect(dispatch.rows).toEqual([{ count: 1, ownerId: `root-budget-wait:${wait.waitId}` }])
+      const childDispatch = await pool!.query<{ count: number }>(`SELECT COUNT(*)::int AS "count" FROM "agent_outbox"
+        WHERE "aggregateId" = $1 AND "topic" = 'agent.subagent.dispatch' AND "idempotencyKey" = $2`,
+      [ids.sessionId, `subagent-dispatch:${wait.childTaskId}`])
+      expect(childDispatch.rows[0]?.count).toBe(1)
+
+      workerTwo.stdin?.write("shutdown\n")
+      await waitForExit(workerTwo, "Worker two graceful shutdown", 20_000)
+      expect(workerTwo.exitCode).toBe(0)
+    } catch (error) {
+      testFailure = error
+      hasTestFailure = true
+    }
+    try { await cleanupTest() }
+    catch (cleanupError) {
+      if (hasTestFailure) testFailure = includeCleanupFailure(testFailure, cleanupError)
+      else { testFailure = cleanupError; hasTestFailure = true }
+    }
+    if (hasTestFailure) throw testFailure
+  }, processRestartIntegrationTimeoutMs)
+})
