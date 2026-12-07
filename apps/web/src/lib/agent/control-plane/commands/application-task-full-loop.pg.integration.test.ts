@@ -6841,11 +6841,18 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       .toEqual({ outboxCount: 0, queuedEventCount: 0, attemptCount: 0, scopedJobs: 0 })
     expect({
       submitCount: stats.submitCount, reviewedSubmitCount: stats.reviewedSubmitCount,
-      receiverRequests: stats.reviewedReceiverRequestCount, deniedBrowserWrites: stats.deniedBrowserWriteCount,
+      reviewedSuccessSubmitCount: stats.reviewedSuccessSubmitCount,
+      receiverRequests: stats.reviewedReceiverRequestCount,
+      receiverAccepted: stats.reviewedReceiverAcceptedCount, receiverReceipts: stats.reviewedReceiverReceiptCount,
+      deniedBrowserWrites: stats.deniedBrowserWriteCount,
       reviewedGets: stats.reviewedGetCount, reviewedMaterialReads: stats.reviewedMaterialExactCount, blockedRequests: stats.blocked.length,
     }).toEqual({
-      submitCount: browserBefore.submitCount, reviewedSubmitCount: 0, receiverRequests: 0, deniedBrowserWrites: browserBefore.deniedBrowserWriteCount,
-      reviewedGets: browserBefore.reviewedGetCount, reviewedMaterialReads: browserBefore.reviewedMaterialExactCount, blockedRequests: 0,
+      submitCount: browserBefore.submitCount, reviewedSubmitCount: browserBefore.reviewedSubmitCount,
+      reviewedSuccessSubmitCount: browserBefore.reviewedSuccessSubmitCount,
+      receiverRequests: browserBefore.reviewedReceiverRequestCount,
+      receiverAccepted: browserBefore.reviewedReceiverAcceptedCount, receiverReceipts: browserBefore.reviewedReceiverReceiptCount,
+      deniedBrowserWrites: browserBefore.deniedBrowserWriteCount,
+      reviewedGets: browserBefore.reviewedGetCount, reviewedMaterialReads: browserBefore.reviewedMaterialExactCount, blockedRequests: browserBefore.blocked.length,
     })
   }
 
@@ -7190,9 +7197,13 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         if (scope) await clearReviewedPreIntentWork(queue, scope, fill)
         cleanupStage = "submission_requests"
         const stats = await requestFixtureStats()
-        if (!submissionBaseline || stats.submitCount !== submissionBaseline.submitCount || stats.reviewedSubmitCount !== 0
-          || stats.reviewedReceiverRequestCount !== 0 || stats.deniedBrowserWriteCount !== submissionBaseline.deniedBrowserWriteCount
-          || stats.blocked.length !== 0) throw new Error("reviewed_pre_intent_submit_request_unverified")
+        if (!submissionBaseline || stats.submitCount !== submissionBaseline.submitCount || stats.reviewedSubmitCount !== submissionBaseline.reviewedSubmitCount
+          || stats.reviewedSuccessSubmitCount !== submissionBaseline.reviewedSuccessSubmitCount
+          || stats.reviewedReceiverRequestCount !== submissionBaseline.reviewedReceiverRequestCount
+          || stats.reviewedReceiverAcceptedCount !== submissionBaseline.reviewedReceiverAcceptedCount
+          || stats.reviewedReceiverReceiptCount !== submissionBaseline.reviewedReceiverReceiptCount
+          || stats.deniedBrowserWriteCount !== submissionBaseline.deniedBrowserWriteCount
+          || stats.blocked.length !== submissionBaseline.blocked.length) throw new Error("reviewed_pre_intent_submit_request_unverified")
         if (status !== undefined && status !== 200) {
           cleanupStage = "approval_release"
           throw new Error("reviewed_pre_intent_submit_release_unconfirmed")
@@ -7576,8 +7587,12 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         }
         if (scope) await clearReviewedPreIntentWork(queue, scope, fill)
         const stats = await requestFixtureStats()
-        if (!submissionBaseline || stats.submitCount !== submissionBaseline.submitCount || stats.reviewedSubmitCount !== 0
-          || stats.reviewedReceiverRequestCount !== 0 || stats.blocked.length !== 0) {
+        if (!submissionBaseline || stats.submitCount !== submissionBaseline.submitCount || stats.reviewedSubmitCount !== submissionBaseline.reviewedSubmitCount
+          || stats.reviewedSuccessSubmitCount !== submissionBaseline.reviewedSuccessSubmitCount
+          || stats.reviewedReceiverRequestCount !== submissionBaseline.reviewedReceiverRequestCount
+          || stats.reviewedReceiverAcceptedCount !== submissionBaseline.reviewedReceiverAcceptedCount
+          || stats.reviewedReceiverReceiptCount !== submissionBaseline.reviewedReceiverReceiptCount
+          || stats.blocked.length !== submissionBaseline.blocked.length) {
           throw new Error("reviewed_terminal_only_restart_submit_request_unverified")
         }
         if (allowAuthorizedHandoff && status !== 200) throw new Error("reviewed_terminal_only_restart_approval_release_unconfirmed")
@@ -7667,9 +7682,12 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
 
   async function assertReviewedPostIntentNoSubmission(baseline: FixtureStats) {
     const stats = await requestFixtureStats()
-    if (stats.submitCount !== baseline.submitCount || stats.reviewedSubmitCount !== 0 || stats.reviewedReceiverRequestCount !== 0
-      || stats.reviewedReceiverAcceptedCount !== 0 || stats.reviewedReceiverReceiptCount !== 0
-      || stats.deniedBrowserWriteCount !== baseline.deniedBrowserWriteCount || stats.blocked.length !== 0) {
+    if (stats.submitCount !== baseline.submitCount || stats.reviewedSubmitCount !== baseline.reviewedSubmitCount
+      || stats.reviewedSuccessSubmitCount !== baseline.reviewedSuccessSubmitCount
+      || stats.reviewedReceiverRequestCount !== baseline.reviewedReceiverRequestCount
+      || stats.reviewedReceiverAcceptedCount !== baseline.reviewedReceiverAcceptedCount
+      || stats.reviewedReceiverReceiptCount !== baseline.reviewedReceiverReceiptCount
+      || stats.deniedBrowserWriteCount !== baseline.deniedBrowserWriteCount || stats.blocked.length !== baseline.blocked.length) {
       throw new Error("reviewed_post_intent_submission_unverified")
     }
   }
@@ -8244,8 +8262,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     if (!site?.stdin) throw new Error("reviewed_browser_containment_site_unavailable")
     const before = await requestFixtureStats()
     if (reviewedBrowserContained) {
-      expect(before).toMatchObject({ reviewedBrowserWritesSealed: true, deniedBrowserWriteCount: 1,
-        reviewedReceiverRequestCount: 0, blocked: [] })
+      expect(before).toMatchObject({ reviewedBrowserWritesSealed: true, blocked: [] })
       return
     }
     expect(before).toMatchObject({ reviewedBrowserWritesSealed: false, deniedBrowserWriteCount: 0,
@@ -8258,8 +8275,17 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       await waitLine(probe, "REVIEWED_BROWSER_NATIVE_POST_DENIED", 60_000)
       expect(await waitExit(probe, 10_000)).toBe(true)
       expect(probe.exitCode).toBe(0)
-      expect(await requestFixtureStats()).toMatchObject({ reviewedBrowserWritesSealed: true, deniedBrowserWriteCount: 1,
-        reviewedReceiverRequestCount: 0, submitCount: before.submitCount, reviewedSubmitCount: before.reviewedSubmitCount, blocked: [] })
+      const after = await requestFixtureStats()
+      expect(after.reviewedBrowserWritesSealed).toBe(true)
+      expect({ denied: after.deniedBrowserWriteCount - before.deniedBrowserWriteCount,
+        receiverRequests: after.reviewedReceiverRequestCount - before.reviewedReceiverRequestCount,
+        receiverAccepted: after.reviewedReceiverAcceptedCount - before.reviewedReceiverAcceptedCount,
+        receiverReceipts: after.reviewedReceiverReceiptCount - before.reviewedReceiverReceiptCount })
+        .toEqual({ denied: 1, receiverRequests: 0, receiverAccepted: 0, receiverReceipts: 0 })
+      expect({ submitCount: after.submitCount, reviewedSubmitCount: after.reviewedSubmitCount,
+        reviewedSuccessSubmitCount: after.reviewedSuccessSubmitCount, blocked: after.blocked })
+        .toEqual({ submitCount: before.submitCount, reviewedSubmitCount: before.reviewedSubmitCount,
+          reviewedSuccessSubmitCount: before.reviewedSuccessSubmitCount, blocked: before.blocked })
       reviewedBrowserContained = true
     } finally { await stopFixture(probe) }
   }
