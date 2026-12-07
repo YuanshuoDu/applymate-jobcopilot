@@ -24,6 +24,65 @@ type FixtureIds = { suffix: string; userId: string; sessionId: string; turnId?: 
 type WaitSnapshot = { waitId: string; waitStepId: string; rootTaskId: string; childTaskId: string }
 type TestPausableQueue = { isPaused(): Promise<boolean>; pause(): Promise<unknown>; resume(): Promise<unknown> }
 type PauseOwnership = { mayBePausedByTest: boolean }
+type FixtureDiagnosticSource = Pick<WorkerChild, "output" | "errors">
+
+const FIXTURE_PROGRESS_MARKERS = new Map<string, string>([
+  ["WORKER_READY one", "worker_ready_one"], ["WORKER_READY two", "worker_ready_two"],
+  ["ROOT_WAIT_PERSISTED", "root_wait_persisted"], ["ROOT_WAIT_CONTEXT_VERIFIED", "root_wait_context_verified"],
+  ["ROOT_TURN_COMPLETED", "root_turn_completed"],
+])
+const FIXTURE_ERROR_CATEGORIES = new Map<string, string>([
+  ["canonical_root_budget_wait_resolver_unavailable", "wait_resolver"],
+  ["root_budget_process_fixture_flag_missing", "configuration"],
+  ["root_budget_command_acceptance_requires_disposable_postgres", "configuration"],
+  ["root_budget_wait_process_fixture_timeout", "wait_persistence"],
+  ["root_budget_worker_one_unexpected_model_request", "fixture_model"],
+  ["root_budget_worker_two_duplicate_model_request", "fixture_model"],
+  ["root_budget_plan_tool_unavailable", "fixture_model"],
+  ["root_budget_wait_context_message_missing_or_ambiguous", "context_validation"],
+  ["root_budget_wait_context_message_invalid", "context_validation"],
+  ["root_budget_wait_context_identity_or_status_invalid", "context_validation"],
+  ["root_budget_worker_two_turn_terminal_failure", "turn_terminal"],
+  ["root_budget_worker_two_turn_completion_timeout", "turn_timeout"],
+  ["root_budget_fixture_unclassified_error", "other"],
+  ["root_budget_fixture_close_failed", "cleanup"],
+  ["root_budget_fixture_redis_close_failed", "cleanup"],
+])
+
+function safeFixtureProgress(output: readonly string[]): string {
+  const stages: string[] = []
+  for (const line of output) {
+    const fixed = FIXTURE_PROGRESS_MARKERS.get(line)
+    if (fixed) { stages.push(fixed); continue }
+    const request = /^(ROOT_PLAN_MODEL_REQUEST|ROOT_EVALUATION_MODEL_REQUEST|CHILD_MODEL_REQUEST) ([1-5])$/.exec(line)
+    if (request) stages.push(`${request[1]!.toLowerCase()}_${request[2]}`)
+  }
+  return stages.slice(-8).join(">") || "none"
+}
+
+function safeFixturePhase(progress: string): string {
+  if (progress.includes("root_turn_completed")) return "completed"
+  if (progress.includes("root_wait_context_verified")) return "post_restart_evaluation"
+  if (progress.includes("root_wait_persisted")) return "parked_wait"
+  if (progress.includes("child_model_request_")) return "child_execution"
+  if (progress.includes("root_plan_model_request_2")) return "post_plan_wait"
+  if (progress.includes("root_plan_model_request_1")) return "root_plan"
+  if (progress.includes("worker_ready_one") || progress.includes("worker_ready_two")) return "turn_queue_dispatch"
+  if (progress.includes("worker_ready_")) return "runtime_ready"
+  return "bootstrap"
+}
+
+function safeFixtureErrorCategory(errors: readonly string[]): string {
+  const first = errors[0]
+  if (!first) return "none"
+  if (first.startsWith("bootstrap_close: ") || first.startsWith("redis_close: ")) return "cleanup"
+  return FIXTURE_ERROR_CATEGORIES.get(first) ?? "other"
+}
+
+function fixtureFailureDiagnostic(child: FixtureDiagnosticSource): string {
+  const stages = safeFixtureProgress(child.output)
+  return `phase=${safeFixturePhase(stages)}; stages=${stages}; category=${safeFixtureErrorCategory(child.errors)}; stderrLines=${child.errors.length}`
+}
 
 async function pauseExclusiveTestQueue(queue: TestPausableQueue, ownership: PauseOwnership): Promise<void> {
   const wasPaused = await queue.isPaused()
@@ -91,6 +150,23 @@ describe("Root budget disposable queue pause ownership", () => {
     const combined = includeCleanupFailure(primary, cleanup)
     expect(combined.errors).toEqual([primary, cleanup])
     expect(combined.cause).toBe(primary)
+  })
+
+  it("projects only fixed process progress and error categories", () => {
+    const diagnostic = fixtureFailureDiagnostic({
+      output: ["WORKER_READY one", "ROOT_PLAN_MODEL_REQUEST 1", "COMMAND_ACCEPTED {\"turnId\":\"private-id\"}"],
+      errors: ["canonical_root_budget_wait_resolver_unavailable", "private stderr"],
+    })
+    expect(diagnostic).toBe("phase=root_plan; stages=worker_ready_one>root_plan_model_request_1; category=wait_resolver; stderrLines=2")
+    expect(diagnostic).not.toContain("private-id")
+    expect(diagnostic).not.toContain("private stderr")
+  })
+
+  it("maps unknown process errors and output to bounded placeholders", () => {
+    expect(fixtureFailureDiagnostic({ output: ["raw output with an ID"], errors: ["raw error text"] }))
+      .toBe("phase=bootstrap; stages=none; category=other; stderrLines=1")
+    expect(fixtureFailureDiagnostic({ output: ["WORKER_READY one"], errors: [] }))
+      .toBe("phase=turn_queue_dispatch; stages=worker_ready_one; category=none; stderrLines=0")
   })
 })
 
@@ -186,10 +262,10 @@ async function waitForLine(child: WorkerChild, prefix: string, timeoutMs: number
   while (Date.now() < deadline) {
     const line = child.output.find(value => value.startsWith(prefix))
     if (line) return line
-    if (child.exitCode !== null || child.signalCode !== null) throw new Error(`Fixture exited before ${prefix}; stderrLines=${child.errors.length}`)
+    if (child.exitCode !== null || child.signalCode !== null) throw new Error(`Fixture exited before ${prefix}; ${fixtureFailureDiagnostic(child)}`)
     await new Promise(resolve => setTimeout(resolve, 20))
   }
-  throw new Error(`Timed out at ${prefix}; stdout=${child.output.join(" | ")}; stderrLines=${child.errors.length}`)
+  throw new Error(`Timed out at ${prefix}; ${fixtureFailureDiagnostic(child)}`)
 }
 
 async function waitForQueueJob(queue: Queue<Record<string, unknown>>, jobId: string, timeoutMs: number): Promise<void> {
