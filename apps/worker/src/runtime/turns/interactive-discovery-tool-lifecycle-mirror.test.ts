@@ -5,7 +5,9 @@ import { interactiveDiscoveryToolLifecycleMirrorsMatch } from "./interactive-dis
 const scope = { userId: "user-1", sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1" }
 const callId = "call-1", toolName = "jobs.search", expectedOutput = { jobs: [{ title: "Engineer" }] }
 
-function mirror(phase: "started" | "completed", sequenceNumber: number, patch: Record<string, unknown> = {}) {
+type Row = Record<string, unknown>
+
+function mirror(phase: "started" | "completed", sequenceNumber: number, patch: Row = {}): Row {
   const sourcePayload = phase === "started"
     ? { toolCallId: callId, toolName, toolVersion: "1", status: "started", input: { query: "Dublin" } }
     : { toolCallId: callId, toolName, toolVersion: "1", status: "completed", output: expectedOutput, errorCode: null }
@@ -21,14 +23,14 @@ function mirror(phase: "started" | "completed", sequenceNumber: number, patch: R
   }
 }
 
-function fixture() {
-  const loadedItems = [{ id: "call-item-1", type: "tool_call", content: { toolCallId: callId } }]
-  const canonicalStartedEvent = { id: "canonical-start", type: "tool_call.started", itemId: "call-item-1",
+function fixture(): { events: Row[]; loadedItems: Row[]; callItemId: string; canonicalStartedEvent: Row; canonicalCompletedEvent: Row; callItemCompletedEvent: Row } {
+  const loadedItems: Row[] = [{ id: "call-item-1", type: "tool_call", content: { toolCallId: callId } }]
+  const canonicalStartedEvent: Row = { id: "canonical-start", type: "tool_call.started", itemId: "call-item-1",
     idempotencyKey: "turn:turn-1:event:tool-started:call-1", sequence: "7" }
-  const canonicalCompletedEvent = { id: "canonical-completed", type: "tool_call.completed", itemId: "call-item-1",
+  const canonicalCompletedEvent: Row = { id: "canonical-completed", type: "tool_call.completed", itemId: "call-item-1",
     idempotencyKey: "turn:turn-1:event:tool-finished:call-1", sequence: "11" }
-  const callItemCompletedEvent = { id: "call-item-completed", type: "item.completed", itemId: "call-item-1", sequence: "10" }
-  const events = [canonicalStartedEvent, mirror("started", 8), mirror("completed", 9), callItemCompletedEvent, canonicalCompletedEvent]
+  const callItemCompletedEvent: Row = { id: "call-item-completed", type: "item.completed", itemId: "call-item-1", sequence: "10" }
+  const events: Row[] = [canonicalStartedEvent, mirror("started", 8), mirror("completed", 9), callItemCompletedEvent, canonicalCompletedEvent]
   return { events, loadedItems, callItemId: "call-item-1", canonicalStartedEvent, canonicalCompletedEvent, callItemCompletedEvent }
 }
 

@@ -30,7 +30,7 @@ const stepId = "step-1", callId = "call-1", callItemId = "call-item-1", resultIt
 const agenda = { schemaVersion: "agenda-test", ...scope, stepId, resumeFence: { inputThroughSequence: "4", consumedInputIds: ["input-1"] } }
 const usage = { inputTokens: 17, outputTokens: 5, estimatedCostUsd: 0.003 }
 
-function toolLifecycleMirror(callId: string, toolName: string, phase: "started" | "completed", sequence: number, output: unknown) {
+function toolLifecycleMirror(callId: string, toolName: string, phase: "started" | "completed", sequence: number, output: unknown): Record<string, unknown> {
   const input = toolName === "agent.list" ? {} : { query: "Dublin" }
   const sourcePayload = phase === "started"
     ? { toolCallId: callId, toolName, toolVersion: "1", status: "started", input }
@@ -91,7 +91,7 @@ function fixture() {
     eventItemTaskId: scope.rootTaskId, payload: { toolCallId: callId, toolName: "jobs.search", status: "completed", errorCode: null, taskId: scope.rootTaskId } })
   const resultStart = itemEvent("item.started", "result-start", 12, resultItemId, "tool_result", `item-started:${resultItemId}`, { causationId: toolDone.id })
   const resultDone = itemEvent("item.completed", "result-done", 13, resultItemId, "tool_result", `tool-result-completed:${callId}:${resultItemId}:1`, { causationId: resultStart.id })
-  const events = [stepStart, agendaEvent, start, completed, modelUsage, callStart, toolStart, lifecycleStart, lifecycleDone, callDone, toolDone, resultStart, resultDone]
+  const events: Record<string, unknown>[] = [stepStart, agendaEvent, start, completed, modelUsage, callStart, toolStart, lifecycleStart, lifecycleDone, callDone, toolDone, resultStart, resultDone]
   const client = { release: vi.fn(), query: vi.fn(async (sql: string) => {
     if (sql.includes("\"sub_agent_tasks\" AS task")) return { rows: [{ id: scope.rootTaskId, attemptCount: 1, status: "running", interruptRequestedAt: null, recoverableLease: true }] }
     if (sql.includes("FROM \"agent_steps\"")) return { rows: [lockedStep] }
