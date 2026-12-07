@@ -129,12 +129,8 @@ export async function readReviewedFillWakeDisposition(
   if (dependency || resultStatus === "waiting_for_dependency" || root.status === "waiting") {
     if (!dependency || !authorizedTask(task) || (root.status !== "waiting" && root.status !== "running")) return "blocked"
     const proof = await readSettledApprovedFillDependencyPark(client, { ...identity, jobId: String(task.jobId) }, root.result)
-    const currentApproval = !!wake && isExactReviewedSubmitWakeCandidate(wake)
-      && wake.sessionId === identity.sessionId && wake.turnId === identity.fillTurnId && wake.waitId === identity.approvalId
-      && wake.itemId === identity.itemId && wake.toolCallId === identity.toolCallId && wake.nextTurnRevision === root.turnRevision
-      && root.status === "waiting" && root.turnStatus === "waiting_for_approval" && root.turnSource === "user" && root.turnExecutionMode === "canonical_task_graph"
     return proof && proof.stepCount === dependency.stepCount && proof.toolCallCount === dependency.toolCallCount
-      ? currentApproval ? "ordinary" : "parked" : "blocked"
+      ? "parked" : "blocked"
   }
   if (root.status !== "running" && root.status !== "waiting_for_user") return "blocked"
   if (authorizedTask(task)) return root.result === null || ordinaryApprovalResult(root.result, identity.approvalId) ? "ordinary" : "blocked"
