@@ -195,9 +195,9 @@ function safeReviewedWakeupCheckpoint(value: unknown): Record<string, unknown> {
 function reviewedSourceTurnFailureProjection(input: {
   waitError: unknown
   checkpoint: Record<string, unknown>
-  turn: { status?: unknown; error?: unknown } | null
+  turn: { status?: unknown; error?: unknown; rootTaskId?: unknown } | null
   root: { status?: unknown; failureReason?: unknown } | null
-  step: { status?: unknown; errorCode?: unknown } | null
+  step: { id?: unknown; status?: unknown; errorCode?: unknown } | null
   modelStarted: boolean
 }) {
   const statuses = ["queued", "in_progress", "waiting_for_dependency", "waiting_for_approval", "waiting_for_user",
@@ -584,6 +584,33 @@ async function requireTaggedConnection(client: Pick<Prisma.TransactionClient, "$
   if (rows.length !== 1 || rows[0]?.guarded !== true) throw new Error("reviewed_tagged_pg_connection_unavailable")
 }
 
+async function assertRestrictedTurnDispatchLogin(): Promise<void> {
+  const connectionString = process.env.COMPLETED_FILL_ORDINARY_WORKER_DATABASE_URL
+  if (!connectionString) throw new Error("turn_dispatch_worker_login_unavailable")
+  type ProbeClient = {
+    connect(): Promise<void>
+    query(sql: string): Promise<{ rows: Array<Record<string, unknown>>; fields: Array<{ name: string }> }>
+    end(): Promise<void>
+  }
+  const { Client } = workerRequire("pg") as { Client: new (options: { connectionString: string }) => ProbeClient }
+  const client = new Client({ connectionString })
+  let connected = false
+  try {
+    await client.connect()
+    connected = true
+    const identity = await client.query("SELECT current_user, session_user, current_database(), pg_catalog.has_function_privilege(current_user, 'public.agent_turn_dispatch_private_source_page_v1(integer)', 'EXECUTE') AS can_dispatch")
+    const row = identity.rows[0]
+    if (!row || identity.rows.length !== 1 || row.current_user !== "applymate_full_loop_worker"
+      || row.session_user !== "applymate_full_loop_worker" || row.current_database !== "applymate_agent_brain_ci"
+      || row.can_dispatch !== true) throw new Error("turn_dispatch_worker_login_identity_invalid")
+    const page = await client.query("SELECT * FROM public.agent_turn_dispatch_private_source_page_v1(50)")
+    if (page.fields.map(field => field.name).join(",") !== "id,aggregateId,userId" || page.rows.length > 50) {
+      throw new Error("turn_dispatch_worker_login_projection_invalid")
+    }
+  } finally {
+    if (connected) await client.end()
+  }
+}
 function assertCompletedFillIntegrationGuard(): void {
   checkTlsAndIsolation()
   if (!enabled || databaseUrl !== DATABASE_URL || redisUrl !== REDIS_URL || process.env.DATABASE_URL !== taggedWebUrl
@@ -3026,6 +3053,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     if (await completedFillQueue.isPaused() || (await completedFillQueue.getJobs(liveApplyStates, 0, -1)).length !== 0) {
       throw new Error("completed_fill_fixture_private_queue_not_fresh")
     }
+    await assertRestrictedTurnDispatchLogin()
     await testDb.$connect()
     dbConnected = true
     tenantProofKeyInstalled = true

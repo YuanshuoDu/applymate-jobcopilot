@@ -216,7 +216,67 @@ jobs:
               await client.query("BEGIN")
               for (const role of roles) await client.query(`CREATE ROLE "${role.name}" WITH LOGIN PASSWORD '${role.password}' NOSUPERUSER NOCREATEDB NOCREATEROLE INHERIT NOREPLICATION NOBYPASSRLS`)
               await client.query("GRANT applymate_candidate TO applymate_full_loop_web, applymate_full_loop_worker, applymate_full_loop_completed_worker")
+
               await client.query("COMMIT")
+              stage = "turn-dispatch-capability"
+              await client.query(sql("turn-dispatch-capability.sql"))
+              await client.query("GRANT applymate_turn_dispatch_capability TO applymate_full_loop_worker")
+              const turnDispatchAcl = await client.query(`
+                SELECT
+                  pg_catalog.has_function_privilege('applymate_full_loop_worker', 'public.agent_turn_dispatch_private_source_page_v1(integer)', 'EXECUTE') AS worker_execute,
+                  pg_catalog.has_function_privilege('applymate_full_loop_web', 'public.agent_turn_dispatch_private_source_page_v1(integer)', 'EXECUTE') AS web_execute,
+                  pg_catalog.has_function_privilege('applymate_candidate', 'public.agent_turn_dispatch_private_source_page_v1(integer)', 'EXECUTE') AS candidate_execute,
+                  pg_catalog.pg_has_role('applymate_full_loop_worker', 'applymate_turn_dispatch_capability', 'MEMBER') AS worker_member,
+                  pg_catalog.pg_has_role('applymate_full_loop_web', 'applymate_turn_dispatch_capability', 'MEMBER') AS web_member,
+                  pg_catalog.has_any_column_privilege('applymate_turn_dispatch_capability', 'public.agent_outbox', 'SELECT') AS capability_column_select,
+                  (SELECT bool_or(pg_catalog.has_table_privilege('applymate_turn_dispatch_capability', relation_name, privilege_name))
+                   FROM unnest(ARRAY['public.agent_outbox', 'public.agent_sessions', 'public.agent_turns']) AS relation_names(relation_name)
+                   CROSS JOIN unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER']) AS privileges(privilege_name)) AS capability_table_privileges,
+                  (SELECT bool_or(pg_catalog.has_any_column_privilege('applymate_turn_dispatch_capability', relation_name, privilege_name))
+                   FROM unnest(ARRAY['public.agent_outbox', 'public.agent_sessions', 'public.agent_turns']) AS relation_names(relation_name)
+                   CROSS JOIN unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'REFERENCES']) AS privileges(privilege_name)) AS capability_column_privileges,
+                  owner_role.rolcanlogin AS owner_login,
+                  owner_role.rolsuper AS owner_superuser,
+                  owner_role.rolbypassrls AS owner_bypass_rls,
+                  function_row.proowner = owner_role.oid AS function_owner_matches,
+                  EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members WHERE roleid = owner_role.oid OR member = owner_role.oid) AS owner_has_membership,
+                  (SELECT bool_or(pg_catalog.has_table_privilege(owner_role.oid, relation_name, privilege_name))
+                   FROM unnest(ARRAY['public.agent_outbox', 'public.agent_sessions', 'public.agent_turns']) AS relation_names(relation_name)
+                   CROSS JOIN unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER']) AS privileges(privilege_name)) AS owner_table_privileges,
+                  (SELECT bool_or(pg_catalog.has_any_column_privilege(owner_role.oid, relation_name, privilege_name))
+                   FROM unnest(ARRAY['public.agent_outbox', 'public.agent_sessions', 'public.agent_turns']) AS relation_names(relation_name)
+                   CROSS JOIN unnest(ARRAY['INSERT', 'UPDATE', 'REFERENCES']) AS privileges(privilege_name)) AS owner_column_write_privileges,
+                  pg_catalog.has_any_column_privilege(owner_role.oid, 'public.agent_outbox', 'SELECT') AS owner_outbox_columns,
+                  pg_catalog.has_any_column_privilege(owner_role.oid, 'public.agent_sessions', 'SELECT') AS owner_session_columns,
+                  pg_catalog.has_any_column_privilege(owner_role.oid, 'public.agent_turns', 'SELECT') AS owner_turn_columns,
+                  pg_catalog.has_any_column_privilege(owner_role.oid, 'public.agent_outbox', 'UPDATE') AS owner_outbox_update
+                FROM pg_catalog.pg_roles AS owner_role
+                JOIN pg_catalog.pg_proc AS function_row
+                  ON function_row.oid = pg_catalog.to_regprocedure('public.agent_turn_dispatch_private_source_page_v1(integer)')
+                WHERE owner_role.rolname = 'applymate_turn_dispatch_reader_owner'
+              `)
+              const dispatchAcl = turnDispatchAcl.rows[0]
+              if (!dispatchAcl?.worker_execute || dispatchAcl.web_execute || dispatchAcl.candidate_execute
+                || !dispatchAcl.worker_member || dispatchAcl.web_member || dispatchAcl.capability_column_select
+                || dispatchAcl.capability_table_privileges || dispatchAcl.capability_column_privileges
+                || dispatchAcl.owner_login || dispatchAcl.owner_superuser || !dispatchAcl.owner_bypass_rls
+                || !dispatchAcl.function_owner_matches || dispatchAcl.owner_has_membership
+                || dispatchAcl.owner_table_privileges || dispatchAcl.owner_column_write_privileges
+                || !dispatchAcl.owner_outbox_columns || !dispatchAcl.owner_session_columns || !dispatchAcl.owner_turn_columns) {
+                throw new Error("TURN_DISPATCH_CAPABILITY_ACL_FAILED")
+              }
+              await client.query("SET ROLE applymate_full_loop_worker")
+              const dispatchPage = await client.query("SELECT * FROM public.agent_turn_dispatch_private_source_page_v1(1)")
+              if (dispatchPage.fields.map(field => field.name).join(",") !== "id,aggregateId,userId") {
+                throw new Error("TURN_DISPATCH_PAGE_SHAPE_FAILED")
+              }
+              await client.query("RESET ROLE")
+              await client.query("SET ROLE applymate_full_loop_web")
+              let webDispatchDenied = false
+              try { await client.query("SELECT * FROM public.agent_turn_dispatch_private_source_page_v1(1)") }
+              catch (error) { webDispatchDenied = error?.code === "42501" }
+              await client.query("RESET ROLE")
+              if (!webDispatchDenied) throw new Error("TURN_DISPATCH_WEB_CALL_NOT_DENIED")
               stage = "ledger"
               await client.query(sql("completed-fill-execution-ledger.sql"))
               stage = "dispatch"

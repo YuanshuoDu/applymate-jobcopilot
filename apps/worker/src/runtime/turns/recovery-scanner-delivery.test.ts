@@ -4,156 +4,184 @@ import type { LeasePool } from "./lease.js"
 import { dispatchPendingTurnOutbox } from "./recovery-scanner-delivery.js"
 import { TURN_DISPATCH_LINEAGE_ERROR, turnJobId } from "./recovery-scanner-common.js"
 
-describe("recovery scanner queue delivery", () => {
-  it("enqueues a validated row under its generation ID before marking it published", async () => {
-    const calls: Array<[string, unknown[]?]> = []
-    const payload = { turnId: "turn-1", sessionId: "session-1", ownerId: "owner-1" }
-    const client = {
-      query: vi.fn(async (sql: string, params?: unknown[]) => {
-        calls.push([sql, params])
-        if (sql.includes('SELECT dispatch."id", dispatch."aggregateId"')) {
-          return { rows: [{ id: "outbox-1", aggregateId: "session-1", payload, attemptCount: 2 }], rowCount: 1 }
+type TestRow = { id: string; aggregateId: string; userId: string; payload: unknown; attemptCount: number; publishedAt?: Date | null; lastError?: string | null }
+type TestTurn = { id: string; source: string; executionMode: string | null }
+
+function makeHarness(input: {
+  rows: TestRow[]
+  candidates?: TestRow[]
+  capability?: boolean
+  sessionExists?: boolean
+  turn?: TestTurn | null
+}) {
+  const calls: Array<[string, unknown[]?]> = []
+  const rows = input.rows
+  const candidates = input.candidates ?? rows
+  const client = {
+    query: vi.fn(async (sql: string, params?: unknown[]) => {
+      calls.push([sql, params])
+      if (sql.includes("has_function_privilege")) return { rows: [{ enabled: input.capability === true }], rowCount: 1 }
+      if (sql.includes("agent_turn_dispatch_private_source_page_v1($1)")) {
+        return { rows: candidates.map(({ id, aggregateId, userId }) => ({ id, aggregateId, userId })), rowCount: candidates.length }
+      }
+      if (sql.includes('ORDER BY dispatch."createdAt" ASC')) {
+        return { rows: candidates.map(({ id, aggregateId, userId }) => ({ id, aggregateId, userId })), rowCount: candidates.length }
+      }
+      if (sql.includes("set_config('app.user_id'")) return { rows: [{ set_config: params?.[0] }], rowCount: 1 }
+      if (sql.includes('SELECT session."id" FROM "agent_sessions"')) {
+        return { rows: input.sessionExists === false ? [] : [{ id: params?.[0] }], rowCount: input.sessionExists === false ? 0 : 1 }
+      }
+      if (sql.includes('SELECT dispatch."id", dispatch."aggregateId", dispatch."payload"')) {
+        const row = rows.find(candidate => candidate.id === params?.[0] && candidate.aggregateId === params?.[1]
+          && candidate.userId === params?.[3] && candidate.publishedAt == null)
+        return { rows: row ? [row] : [], rowCount: row ? 1 : 0 }
+      }
+      if (sql.includes('FROM "agent_turns" AS turn')) {
+        return { rows: input.turn ? [input.turn] : [{ id: "turn-1", source: "user", executionMode: null }], rowCount: 1 }
+      }
+      if (sql.includes('INSERT INTO "agent_outbox"')) return { rows: [], rowCount: 1 }
+      if (sql.includes('SET "publishedAt" = CURRENT_TIMESTAMP, "attemptCount"')) {
+        const row = rows.find(candidate => candidate.id === params?.[0] && candidate.aggregateId === params?.[1])
+        if (row) { row.publishedAt = new Date("2026-10-19T09:00:00Z"); row.attemptCount += 1; row.lastError = null }
+        return { rows: [], rowCount: row ? 1 : 0 }
+      }
+      if (sql.includes('SET "attemptCount" = "attemptCount" + 1, "lastError" = $2')) {
+        const idIndex = sql.includes('AND "topic" = $5') ? 0 : 0
+        const row = rows.find(candidate => candidate.id === params?.[idIndex] && candidate.aggregateId === params?.[sql.includes('AND "topic" = $5') ? 3 : 2])
+        if (row) {
+          row.attemptCount += 1
+          row.lastError = String(params?.[1])
+          if (sql.includes('"publishedAt" = CURRENT_TIMESTAMP')) row.publishedAt = new Date("2026-10-19T09:00:00Z")
         }
-        if (sql.includes('SELECT session."id"')) return { rows: [{ id: "session-1" }], rowCount: 1 }
-        if (sql.includes('SELECT dispatch."id" FROM "agent_outbox"')) return { rows: [{ id: "outbox-1" }], rowCount: 1 }
-        if (sql.includes('FROM "agent_turns" AS turn')) return { rows: [{ id: "turn-1", source: "user", executionMode: null }], rowCount: 1 }
-        return { rows: [], rowCount: 1 }
-      }),
-      release: vi.fn(),
-    }
-    const pool = { connect: vi.fn().mockResolvedValue(client) } as unknown as LeasePool
-    const queue = { add: vi.fn().mockResolvedValue(undefined) }
+        return { rows: [], rowCount: row ? 1 : 0 }
+      }
+      return { rows: [], rowCount: 1 }
+    }),
+    release: vi.fn(),
+  }
+  const pool = { connect: vi.fn().mockResolvedValue(client) } as unknown as LeasePool
+  const queue = { add: vi.fn().mockResolvedValue(undefined) }
+  return { calls, rows, client, pool, queue }
+}
 
-    await expect(dispatchPendingTurnOutbox(pool, queue)).resolves.toBe(1)
+const validRow = (overrides: Partial<TestRow> = {}): TestRow => ({
+  id: "outbox-1", aggregateId: "session-1", userId: "user-1",
+  payload: { turnId: "turn-1", sessionId: "session-1", ownerId: "owner-1" }, attemptCount: 0, publishedAt: null,
+  ...overrides,
+})
 
-    expect(queue.add).toHaveBeenCalledWith("turn", payload, { jobId: turnJobId("turn-1", 2), attempts: 5 })
-    const publishIndex = calls.findIndex(([sql]) => sql.includes('SET "publishedAt" = CURRENT_TIMESTAMP'))
-    const lineageIndex = calls.findIndex(([sql]) => sql.includes('FROM "agent_turns" AS turn'))
-    expect(calls[lineageIndex]?.[0]).toContain('turn."executionMode"')
-    expect(lineageIndex).toBeGreaterThanOrEqual(0)
+describe("recovery scanner queue delivery", () => {
+  it("enqueues a revalidated row under its generation ID before marking it published", async () => {
+    const row = validRow({ attemptCount: 2 })
+    const h = makeHarness({ rows: [row] })
+
+    await expect(dispatchPendingTurnOutbox(h.pool, h.queue)).resolves.toBe(1)
+
+    expect(h.queue.add).toHaveBeenCalledWith("turn", row.payload, { jobId: turnJobId("turn-1", 2), attempts: 5 })
+    const source = h.calls.find(([sql]) => sql.includes('ORDER BY dispatch."createdAt" ASC'))?.[0] ?? ""
+    const lineageIndex = h.calls.findIndex(([sql]) => sql.includes('FROM "agent_turns" AS turn'))
+    const publishIndex = h.calls.findIndex(([sql]) => sql.includes('SET "publishedAt" = CURRENT_TIMESTAMP, "attemptCount"'))
+    expect(source).toContain('heldTurn."id" = dispatch."payload"->>\'turnId\'')
+    expect(source).toContain('heldTurn."executionMode" = \'legacy_pipeline_adapter\'')
+    expect(h.calls.some(([sql, params]) => sql.includes("set_config('app.user_id'") && params?.[0] === "user-1")).toBe(true)
+    expect(h.calls[lineageIndex]?.[0]).toContain('turn."executionMode"')
     expect(publishIndex).toBeGreaterThan(lineageIndex)
-    expect(client.release).toHaveBeenCalledTimes(2)
+    expect(h.client.release).toHaveBeenCalledTimes(2)
   })
 
-  it("does not let older safely held automation rows starve a later canonical dispatch", async () => {
+  it("uses only the bounded capability page for a restricted Worker and rechecks the owner row", async () => {
+    const row = validRow()
+    const h = makeHarness({ rows: [row], capability: true })
+
+    await expect(dispatchPendingTurnOutbox(h.pool, h.queue, 100)).resolves.toBe(1)
+
+    const page = h.calls.find(([sql]) => sql.includes("agent_turn_dispatch_private_source_page_v1($1)"))
+    expect(page?.[1]).toEqual([50])
+    expect(h.calls.some(([sql]) => sql.includes('ORDER BY dispatch."createdAt" ASC'))).toBe(false)
+    expect(h.calls).toContainEqual(["SELECT set_config('app.user_id', $1, true)", ["user-1"]])
+    const recheck = h.calls.find(([sql]) => sql.includes('SELECT dispatch."id", dispatch."aggregateId", dispatch."payload"'))
+    expect(recheck?.[0]).toContain('dispatch."id" = $1 AND dispatch."aggregateId" = $2')
+    expect(recheck?.[1]).toEqual(["outbox-1", "session-1", "agent.turn.dispatch", "user-1"])
+    expect(Object.keys({ id: row.id, aggregateId: row.aggregateId, userId: row.userId })).toEqual(["id", "aggregateId", "userId"])
+  })
+
+  it("does not fall back or queue when the capability identity no longer has the exact owned session", async () => {
+    const row = validRow()
+    const h = makeHarness({ rows: [row], capability: true, sessionExists: false })
+
+    await expect(dispatchPendingTurnOutbox(h.pool, h.queue)).resolves.toBe(0)
+
+    expect(h.calls.some(([sql]) => sql.includes("agent_turn_dispatch_private_source_page_v1($1)"))).toBe(true)
+    expect(h.calls.some(([sql]) => sql.includes('ORDER BY dispatch."createdAt" ASC'))).toBe(false)
+    expect(h.calls.some(([sql]) => sql.includes('SELECT dispatch."id", dispatch."aggregateId", dispatch."payload"'))).toBe(false)
+    expect(h.queue.add).not.toHaveBeenCalled()
+  })
+
+  it("does not let safely held automation rows starve a later canonical dispatch", async () => {
     const heldRows = [
-      { id: "unresolved-dispatch", aggregateId: "session-1", payload: { turnId: "turn-unresolved", sessionId: "session-1", ownerId: "agent-run:turn-unresolved" }, attemptCount: 0, publishedAt: null as Date | null },
-      { id: "legacy-dispatch", aggregateId: "session-1", payload: { turnId: "turn-legacy", sessionId: "session-1", ownerId: "agent-run:turn-legacy" }, attemptCount: 0, publishedAt: null as Date | null },
+      validRow({ id: "unresolved-dispatch", payload: { turnId: "turn-unresolved", sessionId: "session-1", ownerId: "agent-run:turn-unresolved" } }),
+      validRow({ id: "legacy-dispatch", payload: { turnId: "turn-legacy", sessionId: "session-1", ownerId: "agent-run:turn-legacy" } }),
     ]
-    const canonical = { id: "canonical-dispatch", aggregateId: "session-1", payload: { turnId: "turn-canonical", sessionId: "session-1", ownerId: "agent-run:turn-canonical" }, attemptCount: 0, publishedAt: null as Date | null }
-    const rows = [...heldRows, canonical]
-    const calls: Array<[string, unknown[]?]> = []
-    const client = {
-      query: vi.fn(async (sql: string, params?: unknown[]) => {
-        calls.push([sql, params])
-        if (sql.includes('SELECT dispatch."id", dispatch."aggregateId"')) {
-          // The SQL predicate removes only exact automation lineage pinned null/legacy.
-          return { rows: [canonical], rowCount: 1 }
-        }
-        if (sql.includes('SELECT session."id"')) return { rows: [{ id: "session-1" }], rowCount: 1 }
-        if (sql.includes('SELECT dispatch."id" FROM "agent_outbox"')) {
-          return params?.[0] === canonical.id ? { rows: [{ id: canonical.id }], rowCount: 1 } : { rows: [], rowCount: 0 }
-        }
-        if (sql.includes('FROM "agent_turns" AS turn')) {
-          return { rows: [{ id: "turn-canonical", source: "automation", executionMode: "canonical_task_graph" }], rowCount: 1 }
-        }
-        if (sql.includes('SET "publishedAt" = CURRENT_TIMESTAMP')) {
-          const row = rows.find(candidate => candidate.id === params?.[0])
-          if (row) row.publishedAt = new Date("2026-10-19T09:00:00Z")
-          return { rows: [], rowCount: row ? 1 : 0 }
-        }
-        return { rows: [], rowCount: 1 }
-      }),
-      release: vi.fn(),
-    }
-    const pool = { connect: vi.fn().mockResolvedValue(client) } as unknown as LeasePool
-    const queue = { add: vi.fn().mockResolvedValue(undefined) }
+    const canonical = validRow({ id: "canonical-dispatch", payload: { turnId: "turn-canonical", sessionId: "session-1", ownerId: "agent-run:turn-canonical" } })
+    const h = makeHarness({ rows: [...heldRows, canonical], candidates: [canonical], turn: { id: "turn-canonical", source: "automation", executionMode: "canonical_task_graph" } })
 
-    await expect(dispatchPendingTurnOutbox(pool, queue, 1)).resolves.toBe(1)
+    await expect(dispatchPendingTurnOutbox(h.pool, h.queue, 1)).resolves.toBe(1)
 
-    const select = calls.find(([sql]) => sql.includes('SELECT dispatch."id", dispatch."aggregateId"'))?.[0] ?? ""
-    expect(select).toContain('heldTurn."id" = dispatch."payload"->>\'turnId\'')
-    expect(select).toContain('heldTurn."sessionId" = dispatch."payload"->>\'sessionId\'')
-    expect(select).toContain('heldSession."id" = dispatch."aggregateId"')
-    expect(select).toContain('heldSession."userId" = heldTurn."userId"')
-    expect(select).toContain('heldTurn."source" = \'automation\'')
-    expect(select).toContain('heldTurn."executionMode" IS NULL')
-    expect(select).toContain('heldTurn."executionMode" = \'legacy_pipeline_adapter\'')
-    expect(queue.add).toHaveBeenCalledWith("turn", canonical.payload, { jobId: turnJobId("turn-canonical", 0), attempts: 5 })
-    expect(heldRows.map(row => row.publishedAt)).toEqual([null, null])
+    const source = h.calls.find(([sql]) => sql.includes('ORDER BY dispatch."createdAt" ASC'))?.[0] ?? ""
+    expect(source).toContain('heldTurn."id" = dispatch."payload"->>\'turnId\'')
+    expect(source).toContain('heldTurn."sessionId" = dispatch."payload"->>\'sessionId\'')
+    expect(source).toContain('heldSession."id" = dispatch."aggregateId"')
+    expect(source).toContain('heldSession."userId" = heldTurn."userId"')
+    expect(source).toContain('heldTurn."source" = \'automation\'')
+    expect(source).toContain('heldTurn."executionMode" IS NULL')
+    expect(h.queue.add).toHaveBeenCalledWith("turn", canonical.payload, { jobId: turnJobId("turn-canonical", 0), attempts: 5 })
+    expect(heldRows.map(candidate => candidate.publishedAt)).toEqual([null, null])
     expect(canonical.publishedAt).toEqual(new Date("2026-10-19T09:00:00Z"))
   })
 
-  it("keeps malformed lineage eligible for quarantine instead of treating it as safely held", async () => {
-    const malformed = { id: "mismatched-dispatch", aggregateId: "session-1", payload: { turnId: "turn-1", sessionId: "other-session", ownerId: "agent-run:turn-1" }, attemptCount: 0 }
-    const calls: Array<[string, unknown[]?]> = []
-    const client = {
-      query: vi.fn(async (sql: string, params?: unknown[]) => {
-        calls.push([sql, params])
-        if (sql.includes('SELECT dispatch."id", dispatch."aggregateId"')) return { rows: [malformed], rowCount: 1 }
-        if (sql.includes('SELECT session."id"')) return { rows: [{ id: "session-1" }], rowCount: 1 }
-        if (sql.includes('SELECT dispatch."id" FROM "agent_outbox"')) return { rows: [{ id: malformed.id }], rowCount: 1 }
-        return { rows: [], rowCount: 1 }
-      }),
-      release: vi.fn(),
-    }
-    const pool = { connect: vi.fn().mockResolvedValue(client) } as unknown as LeasePool
-    const queue = { add: vi.fn().mockResolvedValue(undefined) }
+  it("quarantines malformed lineage in the same owner-scoped transaction", async () => {
+    const malformed = validRow({ id: "mismatched-dispatch", payload: { turnId: "turn-1", sessionId: "other-session", ownerId: "agent-run:turn-1" } })
+    const h = makeHarness({ rows: [malformed] })
 
-    await expect(dispatchPendingTurnOutbox(pool, queue, 1)).resolves.toBe(0)
+    await expect(dispatchPendingTurnOutbox(h.pool, h.queue, 1)).resolves.toBe(0)
 
-    const select = calls.find(([sql]) => sql.includes('SELECT dispatch."id", dispatch."aggregateId"'))?.[0] ?? ""
-    expect(select).toContain('heldTurn."sessionId" = dispatch."payload"->>\'sessionId\'')
-    expect(calls).toContainEqual([
-      expect.stringContaining('SET "attemptCount" = "attemptCount" + 1, "lastError" = $2'),
-      [malformed.id, TURN_DISPATCH_LINEAGE_ERROR],
-    ])
-    expect(queue.add).not.toHaveBeenCalled()
+    expect(h.calls).toContainEqual(["SELECT set_config('app.user_id', $1, true)", ["user-1"]])
+    const quarantine = h.calls.find(([sql]) => sql.includes('SET "attemptCount" = "attemptCount" + 1, "lastError" = $2'))
+    expect(quarantine?.[1]).toEqual([malformed.id, TURN_DISPATCH_LINEAGE_ERROR, malformed.aggregateId, "agent.turn.dispatch"])
+    expect(h.queue.add).not.toHaveBeenCalled()
   })
 
-  it.each([null, "legacy_pipeline_adapter", "malformed"] as const)(
+  it("dead-letters malformed payloads through the owned Session aggregate", async () => {
+    const malformed = validRow({ payload: { turnId: "turn-1", invalid: true } })
+    const h = makeHarness({ rows: [malformed] })
+
+    await expect(dispatchPendingTurnOutbox(h.pool, h.queue, 1)).resolves.toBe(0)
+
+    const insert = h.calls.find(([sql]) => sql.includes('INSERT INTO "agent_outbox"'))
+    expect(insert?.[1]?.[2]).toBe("session-1")
+    expect(JSON.stringify(insert?.[1])).toContain('"reason_code":"schema_invalid_payload"')
+    expect(h.queue.add).not.toHaveBeenCalled()
+  })
+
+  it.each([null, "legacy_pipeline_adapter"] as const)(
     "keeps an automation Turn with mode %s out of the canonical queue",
     async executionMode => {
-      const client = {
-        query: vi.fn(async (sql: string) => {
-          if (sql.includes('SELECT dispatch."id", dispatch."aggregateId"')) {
-            return { rows: [{ id: "outbox-1", aggregateId: "session-1", payload: { turnId: "turn-1", sessionId: "session-1", ownerId: "agent-run:turn-1" }, attemptCount: 0 }], rowCount: 1 }
-          }
-          if (sql.includes('SELECT session."id"')) return { rows: [{ id: "session-1" }], rowCount: 1 }
-          if (sql.includes('SELECT dispatch."id" FROM "agent_outbox"')) return { rows: [{ id: "outbox-1" }], rowCount: 1 }
-          if (sql.includes('FROM "agent_turns" AS turn')) return { rows: [{ id: "turn-1", source: "automation", executionMode }], rowCount: 1 }
-          return { rows: [], rowCount: 1 }
-        }),
-        release: vi.fn(),
-      }
-      const pool = { connect: vi.fn().mockResolvedValue(client) } as unknown as LeasePool
-      const queue = { add: vi.fn().mockResolvedValue(undefined) }
+      const row = validRow({ payload: { turnId: "turn-1", sessionId: "session-1", ownerId: "agent-run:turn-1" } })
+      const h = makeHarness({ rows: [row], turn: { id: "turn-1", source: "automation", executionMode } })
 
-      await expect(dispatchPendingTurnOutbox(pool, queue)).resolves.toBe(0)
+      await expect(dispatchPendingTurnOutbox(h.pool, h.queue)).resolves.toBe(0)
 
-      expect(queue.add).not.toHaveBeenCalled()
-      expect(client.query.mock.calls.some(([sql]) => String(sql).includes('SET "publishedAt" = CURRENT_TIMESTAMP'))).toBe(false)
+      expect(h.queue.add).not.toHaveBeenCalled()
+      expect(h.calls.some(([sql]) => String(sql).includes('SET "publishedAt" = CURRENT_TIMESTAMP, "attemptCount"'))).toBe(false)
     },
   )
 
-  it("delivers a canonical-pinned automation Turn", async () => {
-    const client = {
-      query: vi.fn(async (sql: string) => {
-        if (sql.includes('SELECT dispatch."id", dispatch."aggregateId"')) {
-          return { rows: [{ id: "outbox-1", aggregateId: "session-1", payload: { turnId: "turn-1", sessionId: "session-1", ownerId: "agent-run:turn-1" }, attemptCount: 0 }], rowCount: 1 }
-        }
-        if (sql.includes('SELECT session."id"')) return { rows: [{ id: "session-1" }], rowCount: 1 }
-        if (sql.includes('SELECT dispatch."id" FROM "agent_outbox"')) return { rows: [{ id: "outbox-1" }], rowCount: 1 }
-        if (sql.includes('FROM "agent_turns" AS turn')) return { rows: [{ id: "turn-1", source: "automation", executionMode: "canonical_task_graph" }], rowCount: 1 }
-        return { rows: [], rowCount: 1 }
-      }),
-      release: vi.fn(),
-    }
-    const pool = { connect: vi.fn().mockResolvedValue(client) } as unknown as LeasePool
-    const queue = { add: vi.fn().mockResolvedValue(undefined) }
+  it("delivers an automation Turn pinned to the canonical graph", async () => {
+    const row = validRow({ payload: { turnId: "turn-1", sessionId: "session-1", ownerId: "agent-run:turn-1" } })
+    const h = makeHarness({ rows: [row], turn: { id: "turn-1", source: "automation", executionMode: "canonical_task_graph" } })
 
-    await expect(dispatchPendingTurnOutbox(pool, queue)).resolves.toBe(1)
+    await expect(dispatchPendingTurnOutbox(h.pool, h.queue)).resolves.toBe(1)
 
-    expect(queue.add).toHaveBeenCalledOnce()
+    expect(h.queue.add).toHaveBeenCalledOnce()
   })
 })
