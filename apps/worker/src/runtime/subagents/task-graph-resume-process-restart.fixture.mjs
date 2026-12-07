@@ -1699,8 +1699,13 @@ async function startDiscoveryRuntime(workerOwnerId, resume) {
             modelStartBarrierUsed = true
             say("P3_DISCOVERY_ROOT_BEFORE_MODEL_START " + JSON.stringify({ modelStartedPersisted: false }))
             await waitForCommand("continue-before-model-start")
+            say("P3_OBJECTIVE_MODEL_START_CONTINUED")
           }
-          return store.appendEvent(input, proof)
+          const result = await store.appendEvent(input, proof)
+          if (input?.type === "model.started" && input.owner?.kind === "turn" && input.owner.turnId === ids.turnId) {
+            say("P3_OBJECTIVE_MODEL_START_PERSISTED")
+          }
+          return result
         },
       }
     }

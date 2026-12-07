@@ -6704,6 +6704,9 @@ async function objectivePreModelRestartFailureDiagnostic(pool: Pool, child: Proc
       readyMarkerSeen: child.output.some(line => line.startsWith("P3_DISCOVERY_SECOND_WORKER_READY ")),
       waitOutcomeCommittedMarkerSeen: child.output.some(line => line.startsWith("P3_DISCOVERY_WAIT_OUTCOME_COMMITTED")),
       rootBeforeModelMarkerSeen: child.output.some(line => line.startsWith("P3_DISCOVERY_ROOT_BEFORE_MODEL_START ")),
+      modelStartContinueMarkerSeen: child.output.includes("P3_OBJECTIVE_MODEL_START_CONTINUED"),
+      modelStartPersistedMarkerSeen: child.output.includes("P3_OBJECTIVE_MODEL_START_PERSISTED"),
+      modelStreamMarkerSeen: child.output.some(line => line.startsWith("P3_OBJECTIVE_ROOT_MODEL_STREAM ")),
       objectiveFailureMarkerSeen: child.output.some(line => line.startsWith("P3_OBJECTIVE_RESTART_FAILURE ")),
     },
     turn: turn ? {
@@ -17188,8 +17191,28 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       )
       expect(beforeResumeModel.rows).toEqual([{ id: heldStep.id, ordinal: expectedHeldOrdinal,
         status: "streaming", stepStarted: 1, agendas: 1, modelStarted: 0 }])
+      const resumeModelDeadline = Date.now() + 90_000
+      const waitForResumeModelPhase = (prefix: string) =>
+        waitForProcessLine(workerThree!, prefix, Math.max(1, resumeModelDeadline - Date.now()))
       workerThree.stdin?.write("continue-before-model-start\n")
-      await waitForProcessLine(workerThree, "P3_OBJECTIVE_ROOT_MODEL_STREAM ", 90_000)
+      try {
+        await waitForResumeModelPhase("P3_OBJECTIVE_MODEL_START_CONTINUED")
+        await waitForResumeModelPhase("P3_OBJECTIVE_MODEL_START_PERSISTED")
+        await waitForResumeModelPhase("P3_OBJECTIVE_ROOT_MODEL_STREAM ")
+      } catch (error: unknown) {
+        let safeDiagnostic: RecordValue = { available: false }
+        try {
+          safeDiagnostic = await objectivePreModelRestartFailureDiagnostic(pool!, workerThree, {
+            turnId: value.turnId, sessionId: value.sessionId, userId: value.userId, rootTaskId,
+            heldStepId: heldStep.id, waitId: wait.id, priorLeaseVersion: checkpoint.rows[0]!.leaseVersion,
+            acceptedInputIds: acceptedSteers.map(input => input.inputId), workerSlot: "worker3",
+          })
+        } catch { safeDiagnostic = { available: false } }
+        const failureKind = error instanceof Error && error.message.startsWith("Timed out waiting for")
+          ? "timeout" : "worker_exit_or_wait_error"
+        throw new Error("Bounded-v1 ObjectiveStart resumed model phase failure: " + failureKind
+          + "; safeDiagnostic=" + JSON.stringify(safeDiagnostic))
+      }
       await waitForTurnStatus(pool!, value.turnId, "completed", 90_000, DISCOVERY_RESTART_WAIT_CALL_ID)
       const resumed = await pool!.query<{
         id: string; ordinal: number; status: string; inputThroughSequence: string; consumedInputIds: unknown
