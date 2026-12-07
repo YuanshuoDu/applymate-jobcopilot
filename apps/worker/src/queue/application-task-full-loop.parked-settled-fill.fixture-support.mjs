@@ -166,30 +166,30 @@ export async function runParkedSettledFillWorker({ env, input, report, platform 
   let queue, applyWorker, applyRun, privateRuntime, applyResultsPool, closeSlots, redis, wakeObserver, releaseResumeObserver,
     runFailed = false, phase = "worker_start_command"
   try {
-    await Promise.all([assertParkedSettledRole(workerPool, guard.worker.login, false, DATABASE), assertParkedSettledRole(nominationPool, guard.nomination.login, true, DATABASE)])
-    const [queueModule, privateModule, transportModule, shared, cloak, redisModule, applyResults, wakeDiagnostic, holdValidators, wakeTypes] = await Promise.all([
+    phase = "worker_role_validation"; await Promise.all([assertParkedSettledRole(workerPool, guard.worker.login, false, DATABASE), assertParkedSettledRole(nominationPool, guard.nomination.login, true, DATABASE)])
+    phase = "worker_runtime_modules"; const [queueModule, privateModule, transportModule, shared, cloak, redisModule, applyResults, wakeDiagnostic, holdValidators, wakeTypes] = await Promise.all([
       import("./apply-queue.js"), import("./private-settled-fill-runtime.js"), import("./application-task-full-loop.reviewed-submit-transport.mjs"),
       import("@jobcopilot/shared"), import("../cloak/pool.js"), import("../redis.js"), import("../db/apply-results.js"),
       import("./application-task-full-loop.parked-settled-wake-diagnostic.fixture.mjs"),
       import("../runtime/wakeup/settled-fill-hold.js"), import("../runtime/wakeup/types.js"),
     ])
     queue = queueModule
-    await queue.applyWorker.close()
+    phase = "worker_queue_setup"; await queue.applyWorker.close()
     applyResultsPool = applyResults.getPool()
     closeSlots = cloak.closeAllSlots
     redis = redisModule
     const destination = transportModule.REVIEWED_MULTIPART_URL
     await assertRunnableQueue(queue, undefined, false)
-    const prepared = await privateModule.preparePrivateSettledFillRuntime({ workerPool, submitQueue: queue.applyQueue, nomination: { pool: nominationPool, owners: [guard.userId] } })
-    wakeObserver = wakeDiagnostic.observeParkedSettledWakeFailures(
+    phase = "worker_private_runtime_prepare"; const prepared = await privateModule.preparePrivateSettledFillRuntime({ workerPool, submitQueue: queue.applyQueue, nomination: { pool: nominationPool, owners: [guard.userId] } })
+    phase = "worker_wake_observer"; wakeObserver = wakeDiagnostic.observeParkedSettledWakeFailures(
       workerPool, guard.userId, report,
       { exactApprovedFillWait: holdValidators.exactApprovedFillWait, scopeMatches: holdValidators.scopeMatches, parseWakeup: wakeTypes.parseWakeup })
-    try {
+    phase = "worker_resume_observer"; try {
       const { registerSettledFillResumeObserver } = await import("./settled-approved-fill-resume-observation.js")
       releaseResumeObserver = registerSettledFillResumeObserver(workerPool, createParkedSettledResumeStageObserver(report))
     } catch { /* Failure to observe must not affect the real operation. */ }
-    privateRuntime = await privateModule.startPrivateSettledFillRuntime(prepared)
-    report("PARKED_SETTLED_FILL_READY")
+    phase = "worker_private_runtime_start"; privateRuntime = await privateModule.startPrivateSettledFillRuntime(prepared)
+    phase = "worker_ready_marker"; report("PARKED_SETTLED_FILL_READY")
     const line = await readParkedSettledCommand(input)
     const match = /^run-parked-settled-apply (apply-submit-[a-f0-9]{64})$/.exec(line)
     if (!match) throw new Error("parked_settled_apply_command_invalid")

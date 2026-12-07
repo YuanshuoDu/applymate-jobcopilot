@@ -408,7 +408,9 @@ const PARKED_SETTLED_APPLY_PHASE_PREFIX = "PARKED_SETTLED_APPLY_PHASE "
 const PARKED_SETTLED_APPLY_WEB_PHASES = new Set(["queue_preflight", "receiver_arm_command", "receiver_arm_wait",
   "worker_start_command", "worker_armed_wait", "post_arm_queue_preflight", "worker_count_check", "complete"])
 const PARKED_SETTLED_APPLY_WORKER_PHASES = new Set(["worker_start_command", "worker_exact_intent", "worker_queue_preflight",
-  "worker_guarded_setup", "worker_registration", "worker_last_readiness", "worker_armed_marker"])
+  "worker_guarded_setup", "worker_registration", "worker_last_readiness", "worker_armed_marker", "worker_role_validation",
+  "worker_runtime_modules", "worker_queue_setup", "worker_private_runtime_prepare", "worker_wake_observer",
+  "worker_resume_observer", "worker_private_runtime_start", "worker_ready_marker"])
 const PARKED_SETTLED_SHUTDOWN_STAGE_PREFIX = "PARKED_SETTLED_SHUTDOWN_STAGE "
 const PARKED_SETTLED_SHUTDOWN_STAGES = new Set(["shutdown_command", "apply_worker_close", "apply_run", "private_runtime_close",
   "cleanup_apply_worker_close", "cleanup_apply_run", "queue_worker_close", "queue_close", "browser_slots_close",
@@ -695,7 +697,7 @@ function parkedSettledPrivateRuntimeDiagnostic(child: Child | undefined) {
   }
 }
 const PARKED_SETTLED_WAKE_DIAGNOSTIC_PREFIX = "PARKED_SETTLED_WAKE_DIAGNOSTIC "
-const PARKED_SETTLED_WAKE_DIAGNOSTIC_CATEGORIES = new Set(["permission_denied", "transaction_aborted", "deadlock", "serialization",
+const PARKED_SETTLED_WAKE_DIAGNOSTIC_CATEGORIES = new Set(["permission_denied", "transaction_aborted", "deadlock", "serialization", "lock_unavailable",
   "constraint", "connection", "postgres_other", "non_postgres_query_error", "non_query"])
 const PARKED_SETTLED_WAKE_DIAGNOSTIC_FAMILIES = new Set(["source_fence", "tenant_context", "session", "turn", "task_graph",
   "application_task", "job", "wait_item", "approval", "event_lineage", "submission_attempt", "application_event", "artifact",
@@ -2873,6 +2875,8 @@ describe("Parked settled wake timeout diagnostic", () => {
     expect(parkedSettledWakeProcessingDiagnostic([`${PARKED_SETTLED_WAKE_DIAGNOSTIC_PREFIX}{"category":"permission_denied","family":"artifact","handling":"processing_error_committed","phase":"reviewed_material","id":"private"}`]))
       .toEqual({ category: "invalid", family: "none", handling: "invalid", phase: "unclassified" })
     expect(parseParkedSettledWakeDiagnostic(`${PARKED_SETTLED_WAKE_DIAGNOSTIC_PREFIX}{"category":"secret","family":"artifact","handling":"processing_error_committed","phase":"reviewed_material"}`)).toBeNull()
+    expect(parseParkedSettledWakeDiagnostic(`${PARKED_SETTLED_WAKE_DIAGNOSTIC_PREFIX}{"category":"lock_unavailable","family":"session","handling":"processing_error_committed","phase":"current_scope"}`))
+      .toEqual({ category: "lock_unavailable", family: "session", handling: "processing_error_committed", phase: "current_scope" })
     expect(parseParkedSettledWakeDiagnostic(`${PARKED_SETTLED_WAKE_DIAGNOSTIC_PREFIX}{"category":"non_query","family":"none","handling":"processing_error_committed","phase":"secret"}`)).toBeNull()
     expect(parseParkedSettledWakeDiagnostic("private error text")).toBeNull()
   })
@@ -2912,6 +2916,9 @@ describe("Parked settled Apply arming diagnostic", () => {
       `${PARKED_SETTLED_APPLY_PHASE_PREFIX}worker_registration`,
       `${PARKED_SETTLED_APPLY_PHASE_PREFIX}worker_last_readiness`,
     ])).toEqual({ webPhase: "worker_start_command", workerPhase: "ambiguous" })
+    expect(parkedSettledApplyArmingDiagnostic("worker_start_command", [
+      `${PARKED_SETTLED_APPLY_PHASE_PREFIX}worker_private_runtime_start`,
+    ])).toEqual({ webPhase: "worker_start_command", workerPhase: "worker_private_runtime_start" })
   })
 
   it("projects a failed private-runtime startup without output details", () => {
@@ -8350,7 +8357,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       if (!workerTaskId) throw new Error("reviewed_submit_worker_task_missing")
       const constraintHash = jsonString(submitOutbox.payload, "constraintHash")
       if (!constraintHash) throw new Error("reviewed_submit_constraint_hash_missing")
-      submitWorkerCommands.write("start-reviewed-wakeups\n")
+      submitWorkerCommands.write(`start-reviewed-wakeups ${fillTurnId}\n`)
       await waitLine(worker, "REVIEWED_WAKEUP_CONSUMER_READY")
       try {
         await waitLine(worker, "REVIEWED_MULTIPART_FINAL_HELD", 120_000)
@@ -8364,6 +8371,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           ])
           console.error("REVIEWED_MULTIPART_FINAL_HOLD_DIAGNOSTIC " + JSON.stringify(diagnostic))
           console.error("REVIEWED_MULTIPART_FINAL_WAKE_DIAGNOSTIC " + JSON.stringify(wake))
+          console.error("ACTIVE_REVIEWED_WAKE_FAILURE_DIAGNOSTIC "
+            + JSON.stringify(parkedSettledWakeProcessingDiagnostic(worker?.lines)))
         } catch { /* The stage observation cannot change the protected outcome. */ }
         throw error
       }

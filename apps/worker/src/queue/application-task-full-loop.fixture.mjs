@@ -494,7 +494,7 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, 
   process.stdin.setEncoding("utf8")
   let buffer = ""
   // The approval wakeup consumer belongs to the reviewed witness window.
-  let reviewedWakeups, closedReviewedWakeups
+  let reviewedWakeups, closedReviewedWakeups, reviewedWakeFailureObserver
   const quiescenceRequested = await new Promise(resolve => process.stdin.on("data", function onWorkerCommand(chunk) {
     buffer += chunk
     const lines = buffer.split("\n")
@@ -520,25 +520,37 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, 
     if (commands.includes("shutdown")) { multipartGate?.release(); if (activeReviewedRecovery) process.stdin.destroy(); else process.stdin.pause(); resolve(false); return }
     armMultipartFinalGate(commands, multipartGate)
     if (multipartGate?.holding && commands.includes("start-reviewed-multipart-apply") && !applyWorker.isRunning()) startApplyWorker()
-    if (!reviewedWakeups && commands.includes("start-reviewed-wakeups")) {
-      reviewedWakeups = import("../runtime/wakeup/consumer.ts").then(({ startAgentWakeupConsumer }) => {
+    const wakeCommand = commands.find(value => value === "start-reviewed-wakeups"
+      || /^start-reviewed-wakeups [A-Za-z0-9_-]{1,160}$/.test(value))
+    if (!reviewedWakeups && wakeCommand) {
+      const activeTargetTurnId = /^start-reviewed-wakeups ([A-Za-z0-9_-]{1,160})$/.exec(wakeCommand)?.[1]
+      reviewedWakeups = (async () => {
+        if (activeTargetTurnId) {
+          const diagnostic = await import("./application-task-full-loop.active-wake-diagnostic.fixture.mjs")
+          reviewedWakeFailureObserver = diagnostic.observeActiveReviewedWakeFailures(pool, userId, activeTargetTurnId, say)
+        }
+        const { startAgentWakeupConsumer } = await import("../runtime/wakeup/consumer.ts")
         const consumer = startAgentWakeupConsumer(pool, terminalOnly ? { applicationFillTerminalOnlyWake: terminalOnly.capability } : undefined)
         say("REVIEWED_WAKEUP_CONSUMER_READY")
         return consumer
-      }).catch(() => { say("REVIEWED_WAKEUP_CONSUMER_START_FAILED") })
+      })().catch(() => { say("REVIEWED_WAKEUP_CONSUMER_START_FAILED") })
     }
     if (reviewedWakeups && !closedReviewedWakeups && commands.includes("stop-reviewed-wakeups")) {
       closedReviewedWakeups = reviewedWakeups.then(async consumer => {
         await consumer?.close()
+        reviewedWakeFailureObserver?.close()
+        reviewedWakeFailureObserver = undefined
         say("REVIEWED_WAKEUP_CONSUMER_CLOSED")
       })
     }
   }))
-  await closeFullLoopFixtureWorker({
-    quiescenceRequested, reviewedWakeups, closedReviewedWakeups, publisher, bootstrap,
-    applyWorker, applyQueue: queue.applyQueue, closeAllSlots, pool, redis,
-    loadApplyResultsPool: async () => (await import("../db/apply-results.ts")).getPool(),
-  })
+  try {
+    await closeFullLoopFixtureWorker({
+      quiescenceRequested, reviewedWakeups, closedReviewedWakeups, publisher, bootstrap,
+      applyWorker, applyQueue: queue.applyQueue, closeAllSlots, pool, redis,
+      loadApplyResultsPool: async () => (await import("../db/apply-results.ts")).getPool(),
+    })
+  } finally { reviewedWakeFailureObserver?.close() }
 }
 if (mode === "site") await startSite()
 else if (mode === "worker") await startWorker()

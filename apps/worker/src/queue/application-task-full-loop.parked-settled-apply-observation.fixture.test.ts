@@ -222,6 +222,7 @@ describe("parked settled Apply phase observation", () => {
   it("emits only closed fixed phase markers", async () => {
     const { parkedSettledApplyPhaseMarker } = await loadObservation()
     expect(parkedSettledApplyPhaseMarker("worker_exact_intent")).toBe("PARKED_SETTLED_APPLY_PHASE worker_exact_intent")
+    expect(parkedSettledApplyPhaseMarker("worker_private_runtime_start")).toBe("PARKED_SETTLED_APPLY_PHASE worker_private_runtime_start")
     expect(parkedSettledApplyPhaseMarker("private detail")).toBe("PARKED_SETTLED_APPLY_PHASE unclassified")
     expect(parkedSettledApplyPhaseMarker({ phase: "worker_registration" })).toBe("PARKED_SETTLED_APPLY_PHASE unclassified")
   })
