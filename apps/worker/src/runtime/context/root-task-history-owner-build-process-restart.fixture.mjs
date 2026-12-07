@@ -123,8 +123,12 @@ function modelFactory(input, control, reads) {
         else yield { type: "tool_call_completed", callId: "owner-build-list", name: "agent.list", arguments: {} }
       } else {
         if (probe && !planReplayed) {
+          const lockedFullReplay = input.mode === "native-v3-b" && reads.lockedRemovedSource && reads.lockedRetainedSource
           const replayMatches = () => control.phase() === "replay" && !reads.replay
-            && (input.historyScope ? reads.removedSourceRechecked && reads.retainedSourceRechecked && JSON.stringify(historyFrames(request)) === original
+            && (input.historyScope ? lockedFullReplay
+              ? request.metadata?.turnId === input.probeTurnId && request.metadata?.taskId === input.probeRootTaskId
+                && historyFrames(request).length === 0 && !JSON.stringify(request.messages).includes("OWNER_BUILD_SOURCE_PRIVATE")
+              : reads.removedSourceRechecked && reads.retainedSourceRechecked && JSON.stringify(historyFrames(request)) === original
               : input.mode === "native-v3-b"
               ? reads.removedSourceRechecked && historyFrames(request).length === 0 && !JSON.stringify(request.messages).includes("OWNER_BUILD_SOURCE_PRIVATE")
               : historyProjection(request) === original)
@@ -136,6 +140,7 @@ function modelFactory(input, control, reads) {
               probeTaskId = acceptedPlan.nodes[0].taskId
               probeNodeKey = acceptedPlan.nodes[0].key
               marker("OWNER_BUILD_PLAN_ACCEPTED")
+              if (lockedFullReplay) marker("OWNER_BUILD_LOCKED_REQUEST_NO_HISTORY")
               if (!await control.awaitPlanReplay()) throw new Error("owner_build_fixture_shutdown")
               if (!replayMatches()) throw new Error("replay_changed")
             }
@@ -210,7 +215,7 @@ async function run(input) {
     max: 8, connectionTimeoutMillis: 5_000 })
   const control = ownerBuildFixtureControls(marker, input.mode === "native-v3-a", ["native-v3-b", "native-v3-c"].includes(input.mode),
     input.mode === "native-v3-b", input.mode === "native-v3-c")
-  const reads = observeOwnerBuildQueries(pool, input, control.phase)
+  const reads = observeOwnerBuildQueries(pool, input, control.phase, control)
   let bootstrap, nominationPool
   try {
     nominationPool = await startRuntime(pool, input, control, reads, value => { bootstrap = value })
