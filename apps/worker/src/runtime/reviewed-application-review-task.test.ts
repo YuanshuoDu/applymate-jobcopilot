@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from "vitest"
+import { hashApprovalNonce, hashApprovalScope } from "@jobcopilot/agent-protocol"
 import { hashReviewedApplicationMaterialProof, type ReviewedApplicationMaterialProof } from "@jobcopilot/shared"
+import { protocolScope } from "./approval/types.js"
 import {
   lockOrCreateReviewedApplicationTask, readReviewedApplicationReviewBinding, readReviewedApplicationReviewReplay,
   writeReviewedApplicationReviewBinding, REVIEW_BINDING_EVENT, REVIEW_BINDING_SCHEMA, type ReviewedApplicationReviewBinding,
@@ -29,6 +31,53 @@ function readyRow(overrides: Record<string, unknown> = {}) {
     fillTurnSessionId: null, fillTurnUserId: null, startedAt: null, completedAt: null, ...overrides }
 }
 
+async function replayFixture(overrides: { request?: Record<string, unknown>; started?: Record<string, unknown> } = {}) {
+  const expiresAt = new Date(binding.receiptScope.expiresAt), decidedAt = new Date("2026-11-21T10:05:00.000Z")
+  const nonceHash = await hashApprovalNonce("replay-test-nonce")
+  const receiptScope = { userId: binding.userId, sessionId: binding.sessionId, turnId: binding.reviewTurnId, jobId: binding.jobId,
+    toolCallId: binding.receiptScope.toolCallId, action: "review_application" as const, resourceHash: binding.receiptScope.resourceHash,
+    materialHash: binding.receiptScope.materialHash, answersHash: binding.receiptScope.answersHash,
+    revision: binding.receiptScope.revision, expiresAt }
+  const scopeHash = await hashApprovalScope(protocolScope(receiptScope, nonceHash))
+  const approval = { id: binding.approvalId, userId: binding.userId, sessionId: binding.sessionId, turnId: binding.reviewTurnId,
+    taskId: binding.applicationTaskId, jobId: binding.jobId, toolCallId: binding.receiptScope.toolCallId, type: "review_application",
+    status: "approved", resourceHash: binding.receiptScope.resourceHash, materialHash: binding.receiptScope.materialHash,
+    answersHash: binding.receiptScope.answersHash, scopeHash, nonceHash, revision: binding.receiptScope.revision, expiresAt, decidedAt,
+    consumedAt: null, payload: { applicationTaskId: binding.applicationTaskId, jobId: binding.jobId },
+    impact: { externalSubmission: false, jobId: binding.jobId }, title: "Review selected application",
+    body: "Approve these reviewed materials for a later form fill. This approval does not authorize submission." }
+  const waitId = `agent-wait:approval:${binding.approvalId}`
+  const request = { sessionId: binding.sessionId, turnId: binding.reviewTurnId, itemId: null, taskId: binding.applicationTaskId,
+    type: "approval.requested", actor: "orchestrator", correlationId: binding.approvalId,
+    idempotencyKey: `approval:${binding.approvalId}:requested`,
+    payload: { action: "review_application", approvalId: binding.approvalId, revision: binding.receiptScope.revision, scopeHash },
+    ...overrides.request }
+  const started = { sessionId: binding.sessionId, turnId: binding.reviewTurnId, itemId: waitId, taskId: null,
+    type: "item.started", actor: "orchestrator", correlationId: waitId, idempotencyKey: `agent-wait:${waitId}:started`,
+    payload: { approvalId: binding.approvalId, itemId: waitId, toolCallId: binding.receiptScope.toolCallId, waitKind: "approval" },
+    ...overrides.started }
+  const item = { id: waitId, sessionId: binding.sessionId, turnId: binding.reviewTurnId, stepId: null, taskId: null,
+    type: "approval_request", status: "completed", phase: "commentary", revision: 1, startedAt: scope.now,
+    completedAt: decidedAt, content: { action: "review_application", approvalId: binding.approvalId, body: approval.body,
+      decision: "approved", expiresAt: expiresAt.toISOString(), impact: approval.impact, receiptRevision: binding.receiptScope.revision,
+      respondedAt: decidedAt.toISOString(), responseAvailable: true, scopeHash, title: approval.title,
+      toolCallId: binding.receiptScope.toolCallId, waitKind: "approval" } }
+  const bindingRow = { taskId: binding.applicationTaskId, type: REVIEW_BINDING_EVENT, actor: "worker",
+    body: "Reviewed application approval binding recorded.", data: binding }
+  const query = vi.fn(async (sql: string, params: readonly unknown[] = []) => {
+    if (sql.includes('FROM "application_task_events"')) return { rows: [bindingRow], rowCount: 1 }
+    if (sql.includes('FROM "agent_events"')) return { rows: [params[2] === "approval.requested" ? request : started], rowCount: 1 }
+    if (sql.includes('FROM "agent_items"')) return { rows: [item], rowCount: 1 }
+    return { rows: [], rowCount: 0 }
+  })
+  return { client: { query } as never, query, input: { value: approval,
+    lease: { userId: binding.userId, sessionId: binding.sessionId, turnId: binding.reviewTurnId } as never,
+    intent: { jobId: binding.jobId, sourceTurnId: proof.sourceTurnId }, proof, applicationTaskId: binding.applicationTaskId,
+    approvalId: binding.approvalId, toolCallId: binding.receiptScope.toolCallId,
+    hashes: { resourceHash: binding.receiptScope.resourceHash, materialHash: binding.receiptScope.materialHash,
+      answersHash: binding.receiptScope.answersHash }, title: approval.title, body: approval.body, now: scope.now } }
+}
+
 describe("reviewed application review task binding", () => {
   it("reports only a fixed replay-denial stage in explicit test mode", async () => {
     vi.stubEnv("NODE_ENV", "test")
@@ -45,6 +94,28 @@ describe("reviewed application review task binding", () => {
       output.mockRestore()
       vi.unstubAllEnvs()
     }
+  })
+
+  it("replays an approved Wait using the writer's taskless item.started event", async () => {
+    const fixture = await replayFixture()
+    await expect(readReviewedApplicationReviewReplay(fixture.client, fixture.input)).resolves.toEqual({
+      status: "approved", approvalId: binding.approvalId, waitItemId: `agent-wait:approval:${binding.approvalId}`,
+    })
+    expect(fixture.query).toHaveBeenCalledWith(expect.stringContaining('FROM "agent_events"'),
+      [binding.sessionId, binding.reviewTurnId, "approval.requested", `approval:${binding.approvalId}:requested`])
+    expect(fixture.query).toHaveBeenCalledWith(expect.stringContaining('FROM "agent_events"'),
+      [binding.sessionId, binding.reviewTurnId, "item.started", `agent-wait:agent-wait:approval:${binding.approvalId}:started`])
+  })
+
+  it.each([
+    ["ApplicationTask-bound Wait event", { started: { taskId: binding.applicationTaskId } }],
+    ["foreign Task-bound Wait event", { started: { taskId: "another-application" } }],
+    ["foreign-Session Wait event", { started: { sessionId: "another-session" } }],
+    ["unbound approval request", { request: { taskId: null } }],
+  ])("rejects a replay with a %s", async (_name, overrides) => {
+    const fixture = await replayFixture(overrides)
+    await expect(readReviewedApplicationReviewReplay(fixture.client, fixture.input)).resolves.toBeNull()
+    expect(fixture.query.mock.calls.some(([sql]) => sql.includes('FROM "agent_items"'))).toBe(false)
   })
 
   it("creates one same-Session ready task without an upsert reset", async () => {

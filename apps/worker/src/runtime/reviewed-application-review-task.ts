@@ -166,7 +166,7 @@ async function validReviewEvents(client: Queryable, lease: TurnLease, taskId: st
   const started = await readAuditEvent(client, lease, "item.started", `agent-wait:${waitId}:started`)
   const startEvent = record(started[0]), startPayload = record(startEvent?.payload)
   return started.length === 1 && Boolean(startEvent && startPayload && exactKeys(startPayload, "approvalId,itemId,toolCallId,waitKind")
-    && startEvent.sessionId === lease.sessionId && startEvent.turnId === lease.turnId && startEvent.taskId === taskId
+    && startEvent.sessionId === lease.sessionId && startEvent.turnId === lease.turnId && startEvent.taskId === null
     && startEvent.itemId === waitId && startEvent.type === "item.started" && startEvent.actor === "orchestrator"
     && startEvent.correlationId === waitId && startEvent.idempotencyKey === `agent-wait:${waitId}:started`
     && startPayload.approvalId === approval.id && startPayload.itemId === waitId

@@ -128,7 +128,7 @@ beforeEach(() => {
     mocks.state.requestEvent = { sessionId: lease.sessionId, turnId: lease.turnId, itemId: null, taskId: issue.taskId,
       type: "approval.requested", actor: "orchestrator", correlationId: issue.approvalId,
       idempotencyKey: `approval:${issue.approvalId}:requested`, payload: { approvalId: issue.approvalId, action: "review_application", scopeHash, revision: issue.scope.revision } }
-    mocks.state.startedEvent = { sessionId: lease.sessionId, turnId: lease.turnId, itemId: waitId, taskId: issue.taskId,
+    mocks.state.startedEvent = { sessionId: lease.sessionId, turnId: lease.turnId, itemId: waitId, taskId: null,
       type: "item.started", actor: "orchestrator", correlationId: waitId, idempotencyKey: `agent-wait:${waitId}:started`,
       payload: { itemId: waitId, waitKind: "approval", approvalId: issue.approvalId, toolCallId: issue.scope.toolCallId } }
     mocks.state.wait = { id: waitId, sessionId: lease.sessionId, turnId: lease.turnId, stepId: null, taskId: null,
