@@ -122,6 +122,22 @@ function diagnosticMachineErrorCode(value: unknown): string | null {
   return typeof value === "string" && SAFE_DIAGNOSTIC_ERROR_CODES.has(value) ? value : "present"
 }
 
+function safeCompletedFillFailureCategory(error: unknown): string {
+  if (!(error instanceof Error)) return "unavailable"
+  if (/^completed_fill_[a-z_]{1,90}$/.test(error.message)) return error.message
+  const reviewedFailure = /^reviewed_fill_failed:([a-z0-9_]{1,90})$/.exec(error.message)
+  return reviewedFailure && SAFE_DIAGNOSTIC_ERROR_CODES.has(reviewedFailure[1]!) ? reviewedFailure[1]! : "unavailable"
+}
+
+describe("completed Fill integration failure categories", () => {
+  it("retains only allowlisted machine failures", () => {
+    expect(safeCompletedFillFailureCategory(new Error("reviewed_fill_failed:application_fill_state_invalid")))
+      .toBe("application_fill_state_invalid")
+    expect(safeCompletedFillFailureCategory(new Error("reviewed_fill_failed:private database details"))).toBe("unavailable")
+    expect(safeCompletedFillFailureCategory(new Error("reviewed_fill_failed:unknown"))).toBe("unavailable")
+  })
+})
+
 function isPgPermissionDenied(error: unknown): boolean {
   if (!error || typeof error !== "object") return false
   const value = error as { code?: unknown; meta?: unknown }
@@ -1649,6 +1665,42 @@ async function waitForSubmissionTerminalProof(expected: {
     await delay(100)
   }
   throw new Error(`Timed out waiting for one exact Worker submission terminal proof; count=${latestCount}`)
+}
+
+async function readMultipartSubmissionTerminalDiagnostic(expected: {
+  taskId: string; userId: string; jobId: string; sessionId: string; fillTurnId: string; workerTaskId: string; approvalId: string
+}) {
+  try {
+    const [task, attempts, terminalProofs, job] = await Promise.all([
+      testDb.applicationTask.findFirst({ where: { id: expected.taskId, userId: expected.userId, jobId: expected.jobId,
+        sessionId: expected.sessionId, fillTurnId: expected.fillTurnId, workerTaskId: expected.workerTaskId },
+        select: { status: true, checkpoint: true } }),
+      testDb.submissionAttempt.findMany({ where: { receiptId: expected.approvalId, userId: expected.userId, jobId: expected.jobId },
+        take: 2, select: { state: true, errorCode: true, responseRef: true } }),
+      testDb.applicationTaskEvent.findMany({ where: { taskId: expected.taskId, type: "submission_terminal_observed", actor: "worker" },
+        take: 2, select: { id: true } }),
+      applyQueue?.getJob(expected.workerTaskId),
+    ])
+    const attempt = attempts.length === 1 ? attempts[0] : null
+    const queueState = job ? await job.getState() : null
+    const queuePayload = jsonRecord(job?.data)
+    const counter = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null
+    return {
+      task: task ? { status: multipartDiagnosticState(task.status, ["queued", "filling", "waiting_for_authorization", "waiting_for_user", "submitted", "failed"]),
+        checkpoint: multipartDiagnosticState(task.checkpoint, ["queued", "form_filled", "submission_authorized", "submission_request_started", "submission_uncertain", "submission_verified", "failed"]) }
+        : "missing",
+      attemptCount: attempts.length,
+      attempt: attempt ? { state: multipartDiagnosticState(attempt.state, ["reserved", "submitted", "failed"]),
+        errorCode: diagnosticSubmissionAttemptErrorCode(attempt.errorCode) ?? "none", responseRefPresent: attempt.responseRef !== null } : null,
+      terminalProofCount: terminalProofs.length,
+      queue: job ? { exactBinding: job.id === expected.workerTaskId && queuePayload?.applicationTaskId === expected.taskId
+          && queuePayload.userId === expected.userId && queuePayload.jobId === expected.jobId
+          && queuePayload.sessionId === expected.sessionId && queuePayload.fillTurnId === expected.fillTurnId
+          && queuePayload.receiptId === expected.approvalId && queuePayload.operation === "submit",
+        state: multipartDiagnosticState(queueState, ALL_QUEUE_STATES), attemptsMade: counter(job.attemptsMade), attemptsStarted: counter(job.attemptsStarted) }
+        : "missing",
+    }
+  } catch { return { state: "unavailable" as const } }
 }
 
 async function matchingQueueJobs(queue: InstanceType<typeof Queue> | undefined, field: "turnId" | "taskId", id: string) {
@@ -4323,7 +4375,16 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           .map(status => `REVIEWED_MULTIPART_CAPTURE ${status}`)).toContain(capture)
       }
 
-      await waitForSubmissionTerminalProof({ taskId: applicationTaskId, userId, jobId, sessionId, fillTurnId, workerTaskId, approvalId, constraintHash })
+      try {
+        await waitForSubmissionTerminalProof({ taskId: applicationTaskId, userId, jobId, sessionId, fillTurnId, workerTaskId, approvalId, constraintHash })
+      } catch (error) {
+        try {
+          const diagnostic = await beforeDeadline(() => readMultipartSubmissionTerminalDiagnostic({ taskId: applicationTaskId,
+            userId, jobId, sessionId, fillTurnId, workerTaskId, approvalId }), Date.now() + 2_500)
+          process.stderr.write(`REVIEWED_MULTIPART_TERMINAL_DIAGNOSTIC ${JSON.stringify(diagnostic)}\n`)
+        } catch { process.stderr.write("REVIEWED_MULTIPART_TERMINAL_DIAGNOSTIC unavailable\n") }
+        throw error
+      }
       const [attempt, terminalTask, approvedReceipt] = await Promise.all([
         testDb.submissionAttempt.findUniqueOrThrow({ where: { receiptId: approvalId } }),
         testDb.applicationTask.findUniqueOrThrow({ where: { id: applicationTaskId } }),
@@ -4655,7 +4716,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       await assertCompletedFillExecutionSettlement(intent, fill, order === "stop-first" ? "stopped" : "granted", ordinaryQueue)
       expect(settlement.state).toBe(expectedState)
     } catch (error) {
-      const safe = error instanceof Error && /^completed_fill_[a-z_]{1,90}$/.test(error.message) ? error.message : "unavailable"
+      const safe = safeCompletedFillFailureCategory(error)
       failure = new Error("completed_fill_integration_" + stage + "_" + safe)
       if (earlyPreArmWitness) failure.message += "_worker_milestone_" + lastCompletedFillWorkerMilestone(earlyPreArmWitness.workerMarkers)
     } finally {
