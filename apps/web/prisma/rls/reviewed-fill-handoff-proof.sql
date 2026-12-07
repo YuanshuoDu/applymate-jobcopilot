@@ -158,13 +158,13 @@ EXCEPTION WHEN OTHERS THEN
       WHEN v_sqlstate = '42501' THEN 'sql_permission' WHEN v_sqlstate = '42703' THEN 'sql_missing_column'
       WHEN v_sqlstate = '42P01' THEN 'sql_missing_table' WHEN v_sqlstate = '42883' THEN 'sql_missing_function'
       WHEN v_sqlstate LIKE '23%' THEN 'sql_constraint' WHEN v_sqlstate LIKE '42%' THEN 'sql_name_or_syntax'
-      WHEN v_sqlstate LIKE 'P0%' THEN 'sql_plpgsql_exception' WHEN v_sqlstate = '22023' THEN 'sql_invalid_parameter'
-      WHEN v_sqlstate LIKE '22%' THEN 'sql_data_exception'
+      WHEN v_sqlstate LIKE 'P0%' THEN 'sql_plpgsql_exception' WHEN v_sqlstate LIKE '22%' THEN 'sqlstate_' || v_sqlstate
       WHEN v_sqlstate LIKE '25%' THEN 'sql_transaction_state' WHEN v_sqlstate LIKE '28%' THEN 'sql_authorization'
       WHEN v_sqlstate LIKE '40%' THEN 'sql_transaction_rollback' WHEN v_sqlstate LIKE '53%' THEN 'sql_resource_error'
       WHEN v_sqlstate LIKE '55%' THEN 'sql_object_state' WHEN v_sqlstate LIKE '57%' THEN 'sql_operator_intervention'
       WHEN v_sqlstate LIKE '58%' THEN 'sql_system_error' WHEN v_sqlstate LIKE '0A%' THEN 'sql_feature_not_supported'
-      WHEN v_sqlstate LIKE 'XX%' THEN 'sql_internal_error' ELSE 'sql_other' END, true);
+      WHEN v_sqlstate LIKE 'XX%' THEN 'sql_internal_error' WHEN v_sqlstate ~ '^[0-9A-Z]{5}$' THEN 'sqlstate_' || v_sqlstate
+      ELSE 'sql_other' END, true);
   END IF;
   RETURN false;
 END; $$;
