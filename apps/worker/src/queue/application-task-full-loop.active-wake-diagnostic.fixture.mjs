@@ -41,12 +41,13 @@ export function observeActiveReviewedWakeFailures(pool, ownerId, targetTurnId, r
   if (typeof ownerId !== "string" || !ownerId || typeof targetTurnId !== "string" || !/^[A-Za-z0-9_-]{1,160}$/.test(targetTurnId))
     throw new Error("active_wake_diagnostic_scope_invalid")
   const originalConnect = pool.connect, candidates = new Map(), states = new WeakMap(), clients = new Set()
-  let overflow = false, emitted = false, closed = false, targetOutboxId = null, stage = "scan_not_observed", scanCount = 0
+  let overflow = false, emitted = false, closed = false, targetOutboxId = null, stage = "scan_not_observed", preCommitStage = "none", scanCount = 0
   const observation = value => {
     if (!OBSERVATION_STAGES.has(value)) return
     stage = value
   }
   const snapshot = () => Object.freeze({ stage: OBSERVATION_STAGES.has(stage) ? stage : "scan_not_observed",
+    preCommitStage: OBSERVATION_STAGES.has(preCommitStage) || preCommitStage === "none" ? preCommitStage : "none",
     scans: Math.min(scanCount, 16), scansCapped: scanCount > 16 })
   const emit = state => {
     if (emitted || overflow || candidates.size !== 1) return
@@ -105,7 +106,10 @@ export function observeActiveReviewedWakeFailures(pool, ownerId, targetTurnId, r
             state.inTransaction = false; state.failure = null; state.failurePhase = null; state.phase = null; return
           }
           if (command === "COMMIT") {
-            if (state.targetProcessing && stage !== "acknowledged" && stage !== "query_failed") observation("committed_without_ack")
+            if (state.targetProcessing && stage !== "acknowledged" && stage !== "query_failed") {
+              preCommitStage = stage
+              observation("committed_without_ack")
+            }
             state.inTransaction = false; state.failure = null; state.failurePhase = null; state.phase = null; state.targetProcessing = false; return
           }
           if (state.inTransaction) state.phase = queryClassification(sql, state.phase).phase ?? state.phase

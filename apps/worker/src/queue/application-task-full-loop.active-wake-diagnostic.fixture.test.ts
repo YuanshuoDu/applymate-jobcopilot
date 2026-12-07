@@ -4,7 +4,8 @@ type QueryResult = { rows: unknown[]; rowCount: number; command?: string }
 type Client = { query: (...args: unknown[]) => Promise<QueryResult>; release: (...args: unknown[]) => unknown }
 type Pool = { connect: (...args: unknown[]) => Promise<Client> }
 type Diagnostic = { observeActiveReviewedWakeFailures(pool: Pool, ownerId: string, turnId: string,
-  report: (line: string) => void): { snapshot(): Readonly<{ stage: string; scans: number; scansCapped: boolean }>; reportSnapshot(): void; close(): void } }
+  report: (line: string) => void): { snapshot(): Readonly<{ stage: string; preCommitStage: string; scans: number; scansCapped: boolean }>;
+  reportSnapshot(): void; close(): void } }
 
 const OWNER = "full-loop-user-a", SESSION = "session-a", TURN = "turn-a", OUTBOX = "wake-a"
 const HINT_SQL = `SELECT "id","aggregateId","payload","createdAt"::text AS "createdAt" FROM "agent_outbox"
@@ -111,9 +112,9 @@ describe("active reviewed wake diagnostic observer", () => {
     await client.query(TARGET_SESSION_LOCK_SQL, [SESSION])
     await client.query(TARGET_TURN_LOCK_SQL, [TURN, SESSION, OWNER])
 
-    expect(observer.snapshot()).toEqual({ stage: "turn_locked", scans: 1, scansCapped: false })
+    expect(observer.snapshot()).toEqual({ stage: "turn_locked", preCommitStage: "none", scans: 1, scansCapped: false })
     observer.reportSnapshot()
-    expect(output).toEqual(['ACTIVE_REVIEWED_WAKE_OBSERVATION {"stage":"turn_locked","scans":1,"scansCapped":false}'])
+    expect(output).toEqual(['ACTIVE_REVIEWED_WAKE_OBSERVATION {"stage":"turn_locked","preCommitStage":"none","scans":1,"scansCapped":false}'])
     for (const value of [OWNER, SESSION, TURN, OUTBOX, "root-a", "event-a", "agent.turn.wakeup"]) expect(output.join(" ")).not.toContain(value)
     observer.close()
     expect(f.pool.connect).toBe(f.originalConnect)
@@ -130,7 +131,7 @@ describe("active reviewed wake diagnostic observer", () => {
     await client.query(HINT_SQL, ["agent.turn.wakeup", null, null, "2030-01-01", "wake-z", 10])
     await client.query("COMMIT")
 
-    expect(observer.snapshot()).toEqual({ stage: "scan_empty", scans: 1, scansCapped: false })
+    expect(observer.snapshot()).toEqual({ stage: "scan_empty", preCommitStage: "none", scans: 1, scansCapped: false })
     observer.close()
   })
 
@@ -145,7 +146,7 @@ describe("active reviewed wake diagnostic observer", () => {
     }
     await client.query("COMMIT")
 
-    expect(observer.snapshot()).toEqual({ stage: "scan_empty", scans: 16, scansCapped: true })
+    expect(observer.snapshot()).toEqual({ stage: "scan_empty", preCommitStage: "none", scans: 16, scansCapped: true })
     observer.close()
   })
 
@@ -158,8 +159,29 @@ describe("active reviewed wake diagnostic observer", () => {
     await client.query(BOUNDS_SQL, ["agent.turn.wakeup"])
     await client.query("COMMIT")
 
-    expect(observer.snapshot()).toEqual({ stage: "bounds_empty", scans: 0, scansCapped: false })
+    expect(observer.snapshot()).toEqual({ stage: "bounds_empty", preCommitStage: "none", scans: 0, scansCapped: false })
     expect(output).toEqual([])
+    observer.close()
+  })
+
+  it("retains the last exact target stage before an unacknowledged commit", async () => {
+    const { observeActiveReviewedWakeFailures } = await loadDiagnostic()
+    const f = fixture(), output: string[] = []
+    const observer = observeActiveReviewedWakeFailures(f.pool, OWNER, TURN, line => output.push(line))
+    const client = await f.pool.connect()
+    await client.query("BEGIN")
+    await client.query(HINT_SQL, ["agent.turn.wakeup", null, null, "2030-01-01", "wake-z", 10])
+    await client.query("COMMIT")
+    await client.query("BEGIN")
+    await client.query(CLAIM_SQL, [OUTBOX, "agent.turn.wakeup"])
+    await client.query(TARGET_SESSION_LOCK_SQL, [SESSION])
+    await client.query(TARGET_TURN_LOCK_SQL, [TURN, SESSION, OWNER])
+    await client.query("COMMIT")
+
+    expect(observer.snapshot()).toEqual({ stage: "committed_without_ack", preCommitStage: "turn_locked", scans: 1, scansCapped: false })
+    observer.reportSnapshot()
+    expect(output).toEqual(['ACTIVE_REVIEWED_WAKE_OBSERVATION {"stage":"committed_without_ack","preCommitStage":"turn_locked","scans":1,"scansCapped":false}'])
+    for (const value of [OWNER, SESSION, TURN, OUTBOX, "root-a", "event-a"]) expect(output.join(" ")).not.toContain(value)
     observer.close()
   })
 })

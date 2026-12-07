@@ -2859,38 +2859,45 @@ const ACTIVE_WAKE_OBSERVATION_STAGES = new Set(["scan_not_observed", "bounds_sta
   "turn_lock_started", "turn_locked", "turn_missing", "wait_proof_started", "lease_check_started", "resume_started",
   "dispatch_started", "ack_started", "acknowledged", "committed_without_ack", "rolled_back", "query_failed"])
 
+function isActiveWakeObservationStage(value: unknown): value is string {
+  return typeof value === "string" && ACTIVE_WAKE_OBSERVATION_STAGES.has(value)
+}
+
 function parseActiveReviewedWakeObservation(lines: readonly string[] | undefined): Readonly<{
-  stage: string; scans: number | null; scansCapped: boolean
+  stage: string; preCommitStage: string; scans: number | null; scansCapped: boolean
 }> {
   const markers = (lines ?? []).filter(line => line.startsWith(ACTIVE_WAKE_OBSERVATION_PREFIX))
-  if (markers.length !== 1) return { stage: markers.length ? "ambiguous" : "not_observed", scans: null, scansCapped: false }
+  if (markers.length !== 1) return { stage: markers.length ? "ambiguous" : "not_observed", preCommitStage: "unavailable", scans: null, scansCapped: false }
   let value: unknown
   try { value = JSON.parse(markers[0]!.slice(ACTIVE_WAKE_OBSERVATION_PREFIX.length)) } catch {
-    return { stage: "invalid", scans: null, scansCapped: false }
+    return { stage: "invalid", preCommitStage: "unavailable", scans: null, scansCapped: false }
   }
   const row = jsonRecord(value)
-  if (!row || Object.keys(row).sort().join(",") !== "scans,scansCapped,stage"
-    || typeof row.stage !== "string" || !ACTIVE_WAKE_OBSERVATION_STAGES.has(row.stage)
+  if (!row || Object.keys(row).sort().join(",") !== "preCommitStage,scans,scansCapped,stage"
+    || !isActiveWakeObservationStage(row.stage)
+    || !(row.preCommitStage === "none" || isActiveWakeObservationStage(row.preCommitStage))
     || typeof row.scans !== "number" || !Number.isSafeInteger(row.scans) || row.scans < 0 || row.scans > 16
     || typeof row.scansCapped !== "boolean" || row.scansCapped && row.scans !== 16)
-    return { stage: "invalid", scans: null, scansCapped: false }
-  return { stage: row.stage, scans: row.scans, scansCapped: row.scansCapped }
+    return { stage: "invalid", preCommitStage: "unavailable", scans: null, scansCapped: false }
+  return { stage: row.stage, preCommitStage: row.preCommitStage, scans: row.scans, scansCapped: row.scansCapped }
 }
 
 describe("Active reviewed wake stage diagnostic", () => {
   it("accepts one exact closed stage and rejects missing, duplicate, malformed, or identity-bearing output", () => {
-    const marker = `${ACTIVE_WAKE_OBSERVATION_PREFIX}{"stage":"turn_locked","scans":1,"scansCapped":false}`
-    expect(parseActiveReviewedWakeObservation([marker])).toEqual({ stage: "turn_locked", scans: 1, scansCapped: false })
-    expect(parseActiveReviewedWakeObservation([])).toEqual({ stage: "not_observed", scans: null, scansCapped: false })
+    const marker = `${ACTIVE_WAKE_OBSERVATION_PREFIX}{"stage":"turn_locked","preCommitStage":"none","scans":1,"scansCapped":false}`
+    expect(parseActiveReviewedWakeObservation([marker])).toEqual({ stage: "turn_locked", preCommitStage: "none", scans: 1, scansCapped: false })
+    expect(parseActiveReviewedWakeObservation([])).toEqual({ stage: "not_observed", preCommitStage: "unavailable", scans: null, scansCapped: false })
     expect(parseActiveReviewedWakeObservation([marker, marker]).stage).toBe("ambiguous")
-    expect(parseActiveReviewedWakeObservation([`${ACTIVE_WAKE_OBSERVATION_PREFIX}{"stage":"turn_locked","scans":1,"scansCapped":false,"id":"private"}`]).stage)
+    expect(parseActiveReviewedWakeObservation([`${ACTIVE_WAKE_OBSERVATION_PREFIX}{"stage":"turn_locked","preCommitStage":"none","scans":1,"scansCapped":false,"id":"private"}`]).stage)
       .toBe("invalid")
-    expect(parseActiveReviewedWakeObservation([`${ACTIVE_WAKE_OBSERVATION_PREFIX}{"stage":"secret","scans":1,"scansCapped":false}`]).stage)
+    expect(parseActiveReviewedWakeObservation([`${ACTIVE_WAKE_OBSERVATION_PREFIX}{"stage":"secret","preCommitStage":"none","scans":1,"scansCapped":false}`]).stage)
       .toBe("invalid")
-    expect(parseActiveReviewedWakeObservation([`${ACTIVE_WAKE_OBSERVATION_PREFIX}{"stage":"scan_empty","scans":1,"scansCapped":true}`]).stage)
+    expect(parseActiveReviewedWakeObservation([`${ACTIVE_WAKE_OBSERVATION_PREFIX}{"stage":"scan_empty","preCommitStage":"none","scans":1,"scansCapped":true}`]).stage)
       .toBe("invalid")
-    expect(parseActiveReviewedWakeObservation([`${ACTIVE_WAKE_OBSERVATION_PREFIX}{"stage":"scan_empty","scans":17,"scansCapped":true}`]).stage)
+    expect(parseActiveReviewedWakeObservation([`${ACTIVE_WAKE_OBSERVATION_PREFIX}{"stage":"scan_empty","preCommitStage":"none","scans":17,"scansCapped":true}`]).stage)
       .toBe("invalid")
+    expect(parseActiveReviewedWakeObservation([`${ACTIVE_WAKE_OBSERVATION_PREFIX}{"stage":"committed_without_ack","preCommitStage":"lease_check_started","scans":16,"scansCapped":true}`]))
+      .toEqual({ stage: "committed_without_ack", preCommitStage: "lease_check_started", scans: 16, scansCapped: true })
   })
 })
 
@@ -6234,6 +6241,9 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
 
   // The real Apply queue is shared by this disposable fixture; prove its parked lane before prior scenarios enqueue work.
   it("holds, submits and atomically settles one original parked Workbench Fill", runParkedSettledOriginalScenario, 300_000)
+  // This queue-sensitive control runs before the other scenarios can enqueue unrelated apply work.
+  it("requires the actual native multipart attachment before one protected submission and receipt",
+    runNativeMultipartAttachmentScenario, 300_000)
 
   it("runs Gate → authenticated form answer → scoped submit approval → durable BullMQ/Worker with uncertain-submit no-replay", async () => {
     onTestFailed(async () => {
@@ -6261,6 +6271,10 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       process.stderr.write(`APPLICATION_TASK_FULL_LOOP_FAILURE ${JSON.stringify(snapshot)}\n`)
     })
     checkTlsAndIsolation()
+    if (!worker || exited(worker)) {
+      worker = spawnFixture("worker")
+      await waitLine(worker, "WORKER_READY", 90_000)
+    }
     const [{ db }, { runGate }, { AgentCommandService }, { formAnswerKeyForSelector }] = await Promise.all([
       import("@/lib/db"), import("@/lib/agent/stages/gate"),
       import("@/lib/agent/control-plane/commands/agent-command-service"),
@@ -9658,7 +9672,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     if (failure) throw failure
   }
 
-  it("requires the actual native multipart attachment before one protected submission and receipt", async () => {
+  async function runNativeMultipartAttachmentScenario() {
     if (parkedApplyQueueHandoff === "cleanup_unconfirmed" || parkedApplyQueueHandoff === "initially_paused") {
       throw new Error(`reviewed_multipart_apply_queue_${parkedApplyQueueHandoff}`)
     }
@@ -10274,7 +10288,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       ? "REVIEWED_MULTIPART_HOST_DELIVERED_EXACT_ATTACHMENT_AND_RECEIPT\n"
       : "REVIEWED_MULTIPART_HOST_FAIL_CLOSED_ZERO_PRIVATE_REQUESTS\n")
     if (!nativeBound) throw new Error("reviewed_multipart_native_attachment_and_receipt_unproven")
-  }, 300_000)
+  }
 })
 
 async function requestFixtureStats(): Promise<FixtureStats> {
