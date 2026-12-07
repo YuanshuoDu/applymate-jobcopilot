@@ -8468,7 +8468,10 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       await waitLine(worker, "WORKER_READY", 90_000)
       const submitWorkerCommands = worker.stdin
       if (!submitWorkerCommands) throw new Error("reviewed_submit_worker_command_unavailable")
-      submitWorkerCommands.write(`arm-reviewed-multipart-final ${fillTurnId}\n`)
+      const observationScope = JSON.stringify({ userId, sessionId, fillTurnId, applicationTaskId,
+        rootTaskId: parkedFillRootId, approvalId: submit.id })
+      submitWorkerCommands.write(`arm-reviewed-multipart-runtime-observation ${observationScope}\narm-reviewed-multipart-final ${fillTurnId}\n`)
+      await waitLine(worker, "REVIEWED_MULTIPART_RUNTIME_OBSERVATION_ARMED")
       await waitLine(worker, "REVIEWED_MULTIPART_FINAL_ARMED")
       const { POST: approvalAction } = await import("@/app/api/agent/sessions/[id]/actions/route")
       const submitDecision = await approvalAction(apiRequest(`/api/agent/sessions/${sessionId}/actions`, scenario.token, "POST", {
