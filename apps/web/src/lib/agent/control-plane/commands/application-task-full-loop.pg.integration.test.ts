@@ -124,6 +124,22 @@ function diagnosticMachineErrorCode(value: unknown): string | null {
   return typeof value === "string" && SAFE_DIAGNOSTIC_ERROR_CODES.has(value) ? value : "present"
 }
 
+const SAFE_SUBMISSION_ERROR_CODES = new Set([
+  "browser_412", "browser_failed", "browser_manual", "idempotency_conflict", "idempotency_replay", "invalid_input",
+  "invalid_state", "not_found", "provider_error", "provider_invalid_response", "reviewed_submission_adapter_unavailable",
+  "reviewed_submission_invalid", "stale_artifact", "submission_attempt_fenced", "submission_failed", "submission_guard_denied",
+  "submission_in_flight", "submission_scope_mismatch", "target_not_found",
+])
+
+function diagnosticSubmissionErrorCode(value: unknown): string {
+  if (value === null || value === undefined) return "none"
+  if (typeof value !== "string") return "present"
+  if (SAFE_SUBMISSION_ERROR_CODES.has(value)) return value
+  if (/^approval_[a-z0-9_]+$/.test(value)) return "approval_error"
+  if (/^[a-z0-9_-]+_(?:\d{3}|error)$/.test(value)) return "provider_response_error"
+  return "present"
+}
+
 const SAFE_SUBMIT_OUTBOX_ERROR_CATEGORIES = [
   "queue_delivery_or_ack_failed",
   "terminal:invalid_intent_payload",
@@ -1741,7 +1757,7 @@ function projectSubmissionTerminalTimeout(input: SubmissionTerminalDiagnosticInp
   return {
     task: { row: input.task ? "exact" : "missing", status: diagnosticState(input.task?.status, taskStates, "missing"),
       checkpoint: diagnosticState(input.task?.checkpoint, checkpoints, "missing"),
-      errorCode: diagnosticMachineErrorCode(input.task?.error) ?? "none",
+      errorCode: diagnosticSubmissionErrorCode(input.task?.error),
       workerTaskMatches: input.task?.workerTaskId === input.expectedWorkerTaskId },
     rootExecution: projectSubmissionRootExecution(input.scope, input.rootExecution),
     attempt: { rows: diagnosticCount(input.attempts.length),
@@ -1964,6 +1980,17 @@ describe("submission terminal timeout checkpoint", () => {
         errorCategory: "unavailable" },
       queue: { lookup: "exact_job", state: "active", attemptsMade: "one", attemptsStarted: "one", exactJob: true } })
     expect(JSON.stringify(projection)).not.toContain("private")
+    const knownSubmitError = projectSubmissionTerminalTimeout({ ...baseInput,
+      task: { ...baseInput.task!, error: "reviewed_submission_adapter_unavailable" } })
+    expect(knownSubmitError.task.errorCode).toBe("reviewed_submission_adapter_unavailable")
+    const providerError = projectSubmissionTerminalTimeout({ ...baseInput,
+      task: { ...baseInput.task!, error: "synthetic-provider_503" } })
+    expect(providerError.task.errorCode).toBe("provider_response_error")
+    expect(JSON.stringify(providerError)).not.toContain("synthetic-provider")
+    const privateError = projectSubmissionTerminalTimeout({ ...baseInput,
+      task: { ...baseInput.task!, error: "private error with task data" } })
+    expect(privateError.task.errorCode).toBe("present")
+    expect(JSON.stringify(privateError)).not.toContain("private error with task data")
     for (const checkpoint of ["execution_failed", "worker_failed"] as const) {
       expect(projectSubmissionTerminalTimeout({ ...baseInput,
         task: { ...baseInput.task!, status: "failed", checkpoint, workerTaskId: "private-worker", error: "private failure" } })
