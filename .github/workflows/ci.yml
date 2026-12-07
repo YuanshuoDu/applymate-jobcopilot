@@ -623,7 +623,7 @@ jobs:
             const path = require("node:path")
             const report = JSON.parse(readFileSync(process.argv[2], "utf8"))
             const testStatus = Number(process.argv[3])
-            const suites = report.testResults
+            const suites = Array.isArray(report.testResults) ? report.testResults : []
             const expected = path.resolve(process.env.GITHUB_WORKSPACE, "apps/worker/src/runtime/subagents/child-attempt-crash-recovery-journal.pg.integration.test.ts")
             const testLabels = new Map([
               ["keeps default ACL grants and inherited candidate permissions off both tables", "acl"],
@@ -633,6 +633,7 @@ jobs:
             const category = message => {
               if (/23514|check constraint/i.test(message)) return "check_constraint"
               if (/23503|foreign key/i.test(message)) return "foreign_key"
+              if (/row[- ]level security|row_security|\brls\b/i.test(message)) return "row_security"
               if (/42501|permission denied/i.test(message)) return "permission"
               if (/42P01|42704|does not exist/i.test(message)) return "missing_object"
               if (/ECONNREFUSED|ETIMEDOUT|timeout|connection/i.test(message)) return "connection"
@@ -640,7 +641,7 @@ jobs:
               return "other"
             }
             const tests = suites.length === 1 && Array.isArray(suites[0].assertionResults) ? suites[0].assertionResults : []
-            const valid = testStatus === 0 && report.success === true && report.numTotalTests === 3 && report.numPassedTests === 3
+            const valid = Array.isArray(report.testResults) && testStatus === 0 && report.success === true && report.numTotalTests === 3 && report.numPassedTests === 3
               && report.numFailedTests === 0 && report.numPendingTests === 0 && suites.length === 1
               && suites[0].name === expected && suites[0].status === "passed" && tests.length === 3
               && tests.every(test => test.status === "passed")

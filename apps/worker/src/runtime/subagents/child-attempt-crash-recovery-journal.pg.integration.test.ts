@@ -59,11 +59,20 @@ describePg("child attempt journal PostgreSQL ACL prototype", () => {
       await admin.query(`SET LOCAL ROLE "${migrationRole}"`)
       await admin.query(`SET LOCAL search_path TO "${schema}"`)
       await admin.query(migration)
+      await admin.query("SET LOCAL ROLE NONE")
+      const elevatedSession = await admin.query<{ currentIsSession: boolean; canBypassRls: boolean }>(
+        `SELECT current_user = session_user AS "currentIsSession",
+          (SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user) AS "canBypassRls"`)
+      expect(elevatedSession.rows).toEqual([{ currentIsSession: true, canBypassRls: true }])
       await admin.query(`INSERT INTO "agent_child_attempt_recovery_journals"
         ("id", "schemaVersion", "throughSequence", "userId", "sessionId", "turnId", "rootTaskId", "taskId", "taskAttempt",
          "leaseOwnerId", "turnLeaseVersion", "stepId", "stepAttempt", "modelStartedEventId")
         VALUES ($1, 'agent-harness.v2.child-attempt-recovery.v1', 0, 'legacy-user', 'legacy-session', 'legacy-turn', 'legacy-root',
           'legacy-root', 1, 'legacy-worker', 0, 'legacy-step', 1, $2)`, [legacyRootJournalId, `legacy-event-${suffix}`])
+      await admin.query(`SET LOCAL ROLE "${migrationRole}"`)
+      const migrationIdentity = await admin.query<{ isMigrationRole: boolean }>(
+        "SELECT current_user = $1 AS \"isMigrationRole\"", [migrationRole])
+      expect(migrationIdentity.rows).toEqual([{ isMigrationRole: true }])
       await admin.query(childIdentityMigration)
       await admin.query("COMMIT")
     } catch (error) {
