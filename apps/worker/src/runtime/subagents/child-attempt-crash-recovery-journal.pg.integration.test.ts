@@ -6,6 +6,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest"
 
 const DATABASE_NAME = "applymate_agent_brain_ci"
 const migration = readFileSync(fileURLToPath(new URL("../../../../web/prisma/migrations/20261206150000_add_child_attempt_recovery_journal/migration.sql", import.meta.url)), "utf8")
+const childIdentityMigration = readFileSync(fileURLToPath(new URL("../../../../web/prisma/migrations/20261207120000_child_attempt_recovery_journal_child_check/migration.sql", import.meta.url)), "utf8")
 
 function disposableUrl(): string | null {
   const required = process.env.AGENT_RUNTIME_PG_TEST_REQUIRED === "true", value = process.env.AGENT_RUNTIME_PG_TEST_URL
@@ -25,6 +26,7 @@ function disposableUrl(): string | null {
 const databaseUrl = disposableUrl()
 const describePg = databaseUrl ? describe : describe.skip
 const suffix = randomUUID().replaceAll("-", "")
+const legacyRootJournalId = `legacy-root-journal-${suffix}`
 const schema = `child_journal_${suffix}`
 const migrationRole = `child_journal_migrator_${suffix}`
 const defaultAclRole = `child_journal_acl_${suffix}`
@@ -57,6 +59,12 @@ describePg("child attempt journal PostgreSQL ACL prototype", () => {
       await admin.query(`SET LOCAL ROLE "${migrationRole}"`)
       await admin.query(`SET LOCAL search_path TO "${schema}"`)
       await admin.query(migration)
+      await admin.query(`INSERT INTO "agent_child_attempt_recovery_journals"
+        ("id", "schemaVersion", "throughSequence", "userId", "sessionId", "turnId", "rootTaskId", "taskId", "taskAttempt",
+         "leaseOwnerId", "turnLeaseVersion", "stepId", "stepAttempt", "modelStartedEventId")
+        VALUES ($1, 'agent-harness.v2.child-attempt-recovery.v1', 0, 'legacy-user', 'legacy-session', 'legacy-turn', 'legacy-root',
+          'legacy-root', 1, 'legacy-worker', 0, 'legacy-step', 1, $2)`, [legacyRootJournalId, `legacy-event-${suffix}`])
+      await admin.query(childIdentityMigration)
       await admin.query("COMMIT")
     } catch (error) {
       await admin.query("ROLLBACK").catch(() => undefined)
@@ -118,7 +126,21 @@ describePg("child attempt journal PostgreSQL ACL prototype", () => {
     expect(ownerMembership.rows[0]?.member).toBe(false)
   })
 
-  it("rejects incomplete typed records and retains evidence when a journal delete is attempted", async () => {
+  it("rejects new and updated self-root rows while retaining historical rows and delete fences", async () => {
+    const constraint = await admin!.query<{ validated: boolean }>(
+      `SELECT pg_constraint_row.convalidated AS "validated"
+        FROM pg_constraint AS pg_constraint_row JOIN pg_class AS relation ON relation.oid = pg_constraint_row.conrelid
+        JOIN pg_namespace AS namespace ON namespace.oid = relation.relnamespace
+        WHERE namespace.nspname = $1 AND relation.relname = 'agent_child_attempt_recovery_journals'
+          AND pg_constraint_row.conname = 'agent_child_attempt_recovery_journals_task_is_child_check'`, [schema])
+    expect(constraint.rows).toEqual([{ validated: false }])
+    const legacyRow = await admin!.query<{ rowCount: string }>(
+      `SELECT count(*)::text AS "rowCount" FROM "${schema}"."agent_child_attempt_recovery_journals" WHERE "id" = $1`, [legacyRootJournalId])
+    expect(legacyRow.rows).toEqual([{ rowCount: "1" }])
+    await expect(admin!.query(`UPDATE "${schema}"."agent_child_attempt_recovery_journals"
+      SET "taskId" = "rootTaskId" WHERE "id" = $1`, [legacyRootJournalId]))
+      .rejects.toMatchObject({ code: "23514" })
+
     const journalId = `journal-${suffix}`
     await expect(admin!.query(`INSERT INTO "${schema}"."agent_child_attempt_recovery_journals"
       ("id", "schemaVersion", "throughSequence", "userId", "sessionId", "turnId", "rootTaskId", "taskId", "taskAttempt",
