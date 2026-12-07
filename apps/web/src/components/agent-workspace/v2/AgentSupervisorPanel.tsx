@@ -8,6 +8,7 @@ import { useI18n } from '@/lib/i18n'
 import { TaskTreePanel } from './TaskTreePanel'
 import { CognitiveAgendaCard, type CognitiveAgendaTaskLabel } from './cognitive-agenda-card'
 import { AgentApprovalLedgerCard } from './AgentApprovalLedgerCard'
+import { AgentRootBudgetWaitStatusCard } from './AgentRootBudgetWaitStatusCard'
 import { AgentQuestionInputCard } from './AgentQuestionInputCard'
 import type { SupervisorTurnSummary } from './task-tree-projection'
 import { AgentSupervisorPlanView, supervisorPlanSelectionControls } from './AgentSupervisorPlanView'
@@ -45,7 +46,7 @@ export function AgentSupervisorPanel(props: AgentSupervisorPanelProps) {
 }
 
 function SessionSupervisorPanel({ sessionId, timeline }: { readonly sessionId: string; readonly timeline: AgentTimelineSnapshot }) {
-  const { t } = useI18n()
+  const { lang, t } = useI18n()
   const [selectedNodeState, setSelectedNodeState] = useState<{ sessionId: string; id: string } | null>(null)
   const selectionControls = supervisorPlanSelectionControls(selectedNodeState, sessionId, setSelectedNodeState)
   const [acceptedPreparation, setAcceptedPreparation] = useState<{ sessionId: string; turnId: string; sequence: string } | null>(null)
@@ -56,6 +57,10 @@ function SessionSupervisorPanel({ sessionId, timeline }: { readonly sessionId: s
   )
   const tasksQuery = useApi<TasksResponse>(
     sessionId ? `/api/agent/sessions/${encodedSessionId}/tasks?limit=100` : '',
+    { enabled: Boolean(sessionId), cache: false, latestOnly: true },
+  )
+  const rootBudgetWaitStatusQuery = useApi<{ rootBudgetWaitStatus?: unknown }>(
+    sessionId ? `/api/agent/sessions/${encodedSessionId}/root-budget-wait` : '',
     { enabled: Boolean(sessionId), cache: false, latestOnly: true },
   )
   const selectedPreparationTurnId = useMemo(() => sessionId ? selectedJobPreparationTurnId(timeline.items, sessionId, acceptedPreparation?.sessionId === sessionId ? acceptedPreparation : null) : null, [acceptedPreparation, sessionId, timeline.items])
@@ -77,6 +82,7 @@ function SessionSupervisorPanel({ sessionId, timeline }: { readonly sessionId: s
   const { data: turnsData, refetch: refetchTurns } = turnsQuery
   const { data: tasksData, refetch: refetchTasks } = tasksQuery
   const { data: graphTasksData, refetch: refetchGraphTasks } = graphTasksQuery
+  const { data: rootBudgetWaitStatusData, refetch: refetchRootBudgetWaitStatus } = rootBudgetWaitStatusQuery
   const hasMore = turnHistory.hasMore || taskHistory.hasMore
   const loadingMore = turnHistory.loading || taskHistory.loading
   const loadMoreFailed = turnHistory.failed || taskHistory.failed
@@ -95,12 +101,14 @@ function SessionSupervisorPanel({ sessionId, timeline }: { readonly sessionId: s
     }
     if (previousLifecycleKey.current === lifecycleKey) return
     previousLifecycleKey.current = lifecycleKey
-    if (turnsData || tasksData || graphTasksData) {
+    if (turnsData || tasksData || graphTasksData || rootBudgetWaitStatusData) {
       refetchTurns()
       refetchTasks()
       refetchGraphTasks()
+      refetchRootBudgetWaitStatus()
     }
-  }, [lifecycleKey, sessionId, tasksData, turnsData, graphTasksData, refetchGraphTasks, refetchTasks, refetchTurns])
+  }, [lifecycleKey, sessionId, tasksData, turnsData, graphTasksData, rootBudgetWaitStatusData,
+    refetchGraphTasks, refetchRootBudgetWaitStatus, refetchTasks, refetchTurns])
   const agendaTaskLabels = useMemo(() => new Map<string, CognitiveAgendaTaskLabel>(tasks.map(task => [task.id, {
     label: safeAgendaTaskLabel(task.role) || safeAgendaTaskLabel(task.taskType),
     root: !task.parentTaskId,
@@ -119,7 +127,8 @@ function SessionSupervisorPanel({ sessionId, timeline }: { readonly sessionId: s
     refetchTurns()
     refetchTasks()
     refetchGraphTasks()
-  }, [refetchGraphTasks, refetchTasks, refetchTurns])
+    refetchRootBudgetWaitStatus()
+  }, [refetchGraphTasks, refetchRootBudgetWaitStatus, refetchTasks, refetchTurns])
   const draftArtifactRef = useMemo(() => {
     if (!sessionId) return null
     const identity = selectedTaskGraphIdentity(timeline.items, sessionId, selectedPreparationTurnId)
@@ -164,6 +173,7 @@ function SessionSupervisorPanel({ sessionId, timeline }: { readonly sessionId: s
       </div>
       {loading && <p aria-live="polite" style={messageStyle}>{t('agent.loadingTasks')}</p>}
       {error && <p role="alert" style={{ ...messageStyle, color: 'var(--c-danger)' }}>{t('agent.supervisorUnavailable')}</p>}
+      <AgentRootBudgetWaitStatusCard projection={rootBudgetWaitStatusData?.rootBudgetWaitStatus} lang={lang} />
       <AgentApprovalLedgerCard ledger={timeline.approvalLedger} sessionId={sessionId} turns={approvalTurns} onAccepted={refetchSupervisorRecords} selectionKey={selection.manualSelectedId ?? ''} />
       <AgentQuestionInputCard sessionId={sessionId} items={timeline.items} turns={questionTurns} onAccepted={refetchSupervisorRecords} selectionKey={selection.manualSelectedId ?? ''} />
       <SelectedJobPreparationCard sessionId={sessionId} restoredJobId={restoredSelectedJobId} onAccepted={handlePreparationAccepted} />
