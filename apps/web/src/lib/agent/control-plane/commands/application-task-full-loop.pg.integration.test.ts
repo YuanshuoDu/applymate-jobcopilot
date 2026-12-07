@@ -2862,7 +2862,7 @@ describe("Parked settled Apply arming diagnostic", () => {
 
   it("projects a failed private-runtime startup without output details", () => {
     expect(parkedSettledPrivateRuntimeDiagnostic({ lines: [`${PARKED_SETTLED_APPLY_PHASE_PREFIX}worker_start_command`],
-      errors: [], exitCode: 1, signalCode: null } as Child)).toEqual({
+      errors: [], exitCode: 1, signalCode: null } as unknown as Child)).toEqual({
       workerPhase: "worker_start_command", child: "nonzero", stdoutMarkers: "one", stderrMarkers: "zero",
     })
     expect(parkedSettledPrivateRuntimeDiagnostic({ lines: [`${PARKED_SETTLED_APPLY_PHASE_PREFIX}private detail`],
@@ -8288,7 +8288,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       } catch (error) {
         try {
           const diagnostic = await captureActiveMultipartTerminalDiagnostic({
-            userId, sessionId, turnId: fillTurnId, rootTaskId: parkedFillRootId, jobId, applicationTaskId, approvalId,
+            userId, sessionId, turnId: fillTurnId, rootTaskId: parkedFillRootId, jobId, applicationTaskId, approvalId: submit.id,
             nativeBound: false, workerLines: worker?.lines ?? [], receiverLines: site?.lines ?? [],
           })
           console.error("REVIEWED_MULTIPART_FINAL_HOLD_DIAGNOSTIC " + JSON.stringify(diagnostic))
