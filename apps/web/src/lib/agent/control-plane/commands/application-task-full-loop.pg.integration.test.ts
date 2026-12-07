@@ -671,6 +671,8 @@ function parkedSettledPrivateRuntimeDiagnostic(child: Child | undefined) {
       : child.exitCode === null ? "running" : child.exitCode === 0 ? "clean" : "nonzero",
     stdoutMarkers: smallCount(child?.lines.length ?? 0),
     stderrMarkers: smallCount(child?.errors.length ?? 0),
+    resume: projectParkedSettledResumeStages(child?.lines),
+    wake: parkedSettledWakeProcessingDiagnostic(child?.lines),
   }
 }
 const PARKED_SETTLED_WAKE_DIAGNOSTIC_PREFIX = "PARKED_SETTLED_WAKE_DIAGNOSTIC "
@@ -2864,13 +2866,26 @@ describe("Parked settled Apply arming diagnostic", () => {
     expect(parkedSettledPrivateRuntimeDiagnostic({ lines: [`${PARKED_SETTLED_APPLY_PHASE_PREFIX}worker_start_command`],
       errors: [], exitCode: 1, signalCode: null } as unknown as Child)).toEqual({
       workerPhase: "worker_start_command", child: "nonzero", stdoutMarkers: "one", stderrMarkers: "zero",
+      resume: { state: "not_observed", stages: [] },
+      wake: { category: "not_observed", family: "none", handling: "not_observed", phase: "unclassified" },
     })
     expect(parkedSettledPrivateRuntimeDiagnostic({ lines: [`${PARKED_SETTLED_APPLY_PHASE_PREFIX}private detail`],
       errors: ["private error"], exitCode: null, signalCode: null } as unknown as Child)).toEqual({
       workerPhase: "invalid", child: "running", stdoutMarkers: "one", stderrMarkers: "one",
+      resume: { state: "not_observed", stages: [] },
+      wake: { category: "not_observed", family: "none", handling: "not_observed", phase: "unclassified" },
     })
     expect(parkedSettledPrivateRuntimeDiagnostic(undefined)).toEqual({
       workerPhase: "not_observed", child: "missing", stdoutMarkers: "zero", stderrMarkers: "zero",
+      resume: { state: "not_observed", stages: [] },
+      wake: { category: "not_observed", family: "none", handling: "not_observed", phase: "unclassified" },
+    })
+    expect(parkedSettledPrivateRuntimeDiagnostic({ lines: [
+      `${PARKED_SETTLED_RESUME_STAGE_PREFIX}claim unavailable`,
+      `${PARKED_SETTLED_WAKE_DIAGNOSTIC_PREFIX}{"category":"permission_denied","family":"outbox","handling":"processing_error_committed","phase":"wake_ack"}`,
+    ], errors: [], exitCode: 1, signalCode: null } as unknown as Child)).toMatchObject({
+      resume: { state: "exact", stages: [{ stage: "claim", disposition: "unavailable" }] },
+      wake: { category: "permission_denied", family: "outbox", handling: "processing_error_committed", phase: "wake_ack" },
     })
   })
 
