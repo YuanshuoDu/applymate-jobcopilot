@@ -3599,7 +3599,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           try {
             const response = await approve(label)
             if (response.status !== 202) {
-              const body = await jsonResponse(response.clone()).catch(() => ({}))
+              const body = await jsonResponse(response.clone()).catch((): Record<string, unknown> => ({}))
               const allowed = new Set(["wait_not_found", "wait_not_pending", "wait_scope_mismatch", "wait_revision_mismatch", "wait_expired", "wait_invalid_answer", "wait_invalid_command"])
               const code = typeof body.code === "string" && allowed.has(body.code) ? body.code : "unavailable"
               console.info(`reviewed_approval_http=${code}`)
