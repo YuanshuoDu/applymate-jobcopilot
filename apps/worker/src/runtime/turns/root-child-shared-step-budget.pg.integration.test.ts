@@ -224,7 +224,7 @@ async function seedFixture(pool: Pool, maxSteps = 128): Promise<Fixture> {
   }
 }
 
-type HeldRootExecution = Readonly<{ release(): void; done: Promise<unknown> }>
+type HeldRootExecution = Readonly<{ release(): void; done: ReturnType<TurnEngine["run"]> }>
 
 async function runRootUntilModel(value: Fixture): Promise<HeldRootExecution> {
   const priorData = await pool!.query<{ matchingSteps: number; otherSteps: number; items: number; events: number }>(`SELECT
@@ -271,13 +271,27 @@ async function runRootUntilModel(value: Fixture): Promise<HeldRootExecution> {
   try {
     const outcome = await Promise.race([
       modelStarted.then(() => ({ kind: "model_started" as const })),
-      done.then(() => ({ kind: "completed_early" as const }), error => ({ kind: "failed" as const, error })),
+      done.then(result => ({ kind: "turn_resolved" as const, result }), () => ({ kind: "rejected" as const })),
       new Promise<{ kind: "timeout" }>(resolve => { timeout = setTimeout(() => resolve({ kind: "timeout" }), 10_000) }),
     ])
     if (outcome.kind !== "model_started") {
       controller.abort(new Error("root budget agenda model barrier did not open"))
-      throw new Error(outcome.kind === "failed"
-        ? `root budget real execution failed before its model barrier: ${outcome.error instanceof Error ? outcome.error.message : "unknown"}`
+      if (outcome.kind === "turn_resolved") {
+        const code = typeof outcome.result.errorCode === "string"
+          && /^(?:[a-z][a-z0-9_]{0,80}|[0-9A-Z]{5})$/.test(outcome.result.errorCode)
+          ? outcome.result.errorCode : "none"
+        const waitKind = outcome.result.waitKind ?? "none"
+        throw new Error([
+          "root budget Turn resolved before model barrier",
+          `status=${outcome.result.status}`,
+          `code=${code}`,
+          `steps=${outcome.result.stepCount}`,
+          `calls=${outcome.result.toolCallCount}`,
+          `waitKind=${waitKind}`,
+        ].join(", "))
+      }
+      throw new Error(outcome.kind === "rejected"
+        ? "root budget real execution rejected before its model barrier"
         : "root budget real execution did not reach its model barrier")
     }
     return { release: unblockModel, done }
@@ -419,13 +433,16 @@ async function insertRootBudgetWaitBinding(value: Fixture, wait: { waitId: strin
 }
 
 async function seedForeignTurnRoot(value: Fixture): Promise<{ rootTaskId: string }> {
-  const turnId = `root-budget-foreign-turn-${randomUUID()}`, rootTaskId = `root-budget-foreign-root-${randomUUID()}`
+  const suffix = randomUUID(), sessionId = `root-budget-foreign-session-${suffix}`
+  const turnId = `root-budget-foreign-turn-${suffix}`, rootTaskId = `root-budget-foreign-root-${suffix}`
+  await pool!.query(`INSERT INTO "agent_sessions" ("id", "userId", "goal", "status", "source", "updatedAt")
+    VALUES ($1, $2, 'cross-Turn Root constraint fixture', 'running', 'test', CURRENT_TIMESTAMP)`, [sessionId, value.userId])
   await pool!.query(`INSERT INTO "agent_turns"
     ("id", "sessionId", "userId", "status", "source", "input", "modelProfileSnapshot", "toolPolicySnapshot", "budgetSnapshot",
      "leaseOwnerId", "leaseExpiresAt", "leaseStartedAt", "leaseVersion", "updatedAt")
     VALUES ($1, $2, $3, 'in_progress', 'user', '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb,
       $4, CURRENT_TIMESTAMP + INTERVAL '5 minutes', CURRENT_TIMESTAMP, 1, CURRENT_TIMESTAMP)`,
-  [turnId, value.sessionId, value.userId, `${value.turnOwner}-foreign`])
+  [turnId, sessionId, value.userId, `${value.turnOwner}-foreign`])
   await pool!.query(`INSERT INTO "sub_agent_tasks"
     ("id", "sessionId", "turnId", "rootTaskId", "parentTaskId", "path", "depth", "role", "taskType", "status", "goal",
      "constraints", "successCriteria", "allowedActions", "context", "expectedOutputSchema", "modelProfileSnapshot", "toolPolicySnapshot",
@@ -433,7 +450,7 @@ async function seedForeignTurnRoot(value: Fixture): Promise<{ rootTaskId: string
     VALUES ($1, $2, $3, NULL, NULL, '/root', 0, 'orchestrator', 'root', 'running', 'foreign root fixture',
       '[]'::jsonb, '[]'::jsonb, '[]'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb,
       '{}'::jsonb, 1, 1, $4, CURRENT_TIMESTAMP + INTERVAL '5 minutes', CURRENT_TIMESTAMP)`,
-  [rootTaskId, value.sessionId, turnId, `${value.turnOwner}-foreign`])
+  [rootTaskId, sessionId, turnId, `${value.turnOwner}-foreign`])
   await pool!.query(`UPDATE "sub_agent_tasks" SET "rootTaskId" = $1 WHERE "id" = $1`, [rootTaskId])
   await pool!.query(`UPDATE "agent_turns" SET "rootTaskId" = $1 WHERE "id" = $2`, [rootTaskId, turnId])
   return { rootTaskId }
