@@ -16410,18 +16410,19 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     expect(turnStart.rows).toHaveLength(1)
     expect(turnStart.rows[0]).toMatchObject({ source: "user", executionMode: "canonical_task_graph", status: "queued" })
     expect(record(turnStart.rows[0]?.input)?.intent).toEqual(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT)
-    // Before the post-Wait Root Step, the Root has used its Plan and Wait Steps and Scout has used one child Step.
-    // The exact root-family ledger is therefore 3/4; the post-Wait Root Step occupies the last slot.
+    // Before the post-Wait Root Step, the Root has used Plan and Wait while Scout uses two Steps
+    // for the search tool call and its result. The root-family ledger is therefore 4/5.
+    // The post-Wait Root Step occupies the final slot.
     // ObjectiveStart has no client budget override; bound only this synthetic queued Turn.
     const boundedTurnBudget = await pool!.query<{ budgetSnapshot: unknown }>(`UPDATE "agent_turns"
       SET "budgetSnapshot" = jsonb_set(
         jsonb_set(COALESCE("budgetSnapshot", '{}'::jsonb), '{limits}', COALESCE("budgetSnapshot"->'limits', '{}'::jsonb), true),
-        '{limits,maxSteps}', '4'::jsonb, true)
+        '{limits,maxSteps}', '5'::jsonb, true)
       WHERE "id"=$1 AND "sessionId"=$2 AND "userId"=$3 AND "source"='user'
         AND "executionMode"='canonical_task_graph' AND "status"='queued' AND "rootTaskId" IS NULL
       RETURNING "budgetSnapshot"`, [value.turnId, value.sessionId, value.userId])
     expect(boundedTurnBudget.rows).toHaveLength(1)
-    expect(record(record(boundedTurnBudget.rows[0]?.budgetSnapshot)?.limits)?.maxSteps).toBe(4)
+    expect(record(record(boundedTurnBudget.rows[0]?.budgetSnapshot)?.limits)?.maxSteps).toBe(5)
     await pool!.query(`INSERT INTO "Job" ("id", "userId", "company", "role", "location", "status", "url", "description", "source", "updatedAt")
       VALUES ($1, $2, 'Objective Restart Fixture', 'Software Engineer', 'Dublin', 'saved', $3, 'Bounded restart role', 'greenhouse', CURRENT_TIMESTAMP)`,
     [jobId, value.userId, `https://jobs.example.invalid/${jobId}`])
@@ -16597,10 +16598,10 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         [value.turnId, value.sessionId, value.userId, rootTaskId, scout.rows[0]!.id],
       )
       expect(preStepBudget.rows).toHaveLength(1)
-      expect(preStepBudget.rows[0]).toMatchObject({ usedSteps: 2, scoutSteps: 1, familyUsedSteps: 3 })
+      expect(preStepBudget.rows[0]).toMatchObject({ usedSteps: 2, scoutSteps: 2, familyUsedSteps: 4 })
       const preStepMax = record(record(preStepBudget.rows[0]?.turnBudget)?.limits)?.maxSteps
-      expect(preStepMax).toBe(4)
-      expect(record(record(preStepBudget.rows[0]?.rootBudget)?.limits)?.maxSteps).toBe(4)
+      expect(preStepMax).toBe(5)
+      expect(record(record(preStepBudget.rows[0]?.rootBudget)?.limits)?.maxSteps).toBe(5)
       expect((preStepMax as number) - preStepBudget.rows[0]!.familyUsedSteps).toBe(1)
       const steerService = await createDisposableWebSteerService(databaseUrl!)
       try {
@@ -16760,7 +16761,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         rootLeaseOwner: `p3-process-restart-discovery-wait-resolver-${workerTwo.pid}`,
         rootAttemptCount: 1, rootLeaseExpiresAt: expect.any(Date), rootLeaseValid: true, rootInterruptRequestedAt: null,
         status: "streaming", stepStarted: 1, agendas: 1, modelStarted: 0, modelCompleted: 0, modelUsage: 0, modelFailed: 0,
-        rootStepCount: 3, scoutStepCount: 1, rootFamilyStepCount: 4, rootAgendaCount: 3, ordinal: 2 })
+        rootStepCount: 3, scoutStepCount: 2, rootFamilyStepCount: 5, rootAgendaCount: 3, ordinal: 2 })
       expect(heldStep.agendaEventId).toEqual(expect.any(String))
       expect(heldStep.ordinal).toBeGreaterThan(waitStep.rows[0]!.ordinal)
       const rootBudget = await pool!.query<{
@@ -16783,9 +16784,9 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         [value.turnId, value.sessionId, value.userId, rootTaskId, scout.rows[0]!.id],
       )
       expect(rootBudget.rows).toHaveLength(1)
-      expect(rootBudget.rows[0]).toMatchObject({ usedSteps: 3, scoutSteps: 1, familyUsedSteps: 4 })
-      expect(record(record(rootBudget.rows[0]?.turnBudget)?.limits)?.maxSteps).toBe(4)
-      expect(record(record(rootBudget.rows[0]?.rootBudget)?.limits)?.maxSteps).toBe(4)
+      expect(rootBudget.rows[0]).toMatchObject({ usedSteps: 3, scoutSteps: 2, familyUsedSteps: 5 })
+      expect(record(record(rootBudget.rows[0]?.turnBudget)?.limits)?.maxSteps).toBe(5)
+      expect(record(record(rootBudget.rows[0]?.rootBudget)?.limits)?.maxSteps).toBe(5)
       const consumedIds = Array.isArray(heldStep.consumedInputIds)
         && heldStep.consumedInputIds.every(inputId => typeof inputId === "string")
         ? heldStep.consumedInputIds as string[] : null
@@ -17000,9 +17001,9 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         [value.turnId, value.sessionId, value.userId, rootTaskId, scout.rows[0]!.id],
       )
       expect(finalBudget.rows).toHaveLength(1)
-      expect(finalBudget.rows[0]).toMatchObject({ usedSteps: 3, scoutSteps: 1, familyUsedSteps: 4 })
-      expect(record(record(finalBudget.rows[0]?.turnBudget)?.limits)?.maxSteps).toBe(4)
-      expect(record(record(finalBudget.rows[0]?.rootBudget)?.limits)?.maxSteps).toBe(4)
+      expect(finalBudget.rows[0]).toMatchObject({ usedSteps: 3, scoutSteps: 2, familyUsedSteps: 5 })
+      expect(record(record(finalBudget.rows[0]?.turnBudget)?.limits)?.maxSteps).toBe(5)
+      expect(record(record(finalBudget.rows[0]?.rootBudget)?.limits)?.maxSteps).toBe(5)
       expect(workerThree.output.filter(line => line === "P3_BOUNDED_V1_OBJECTIVE_FINAL_CANDIDATE")).toHaveLength(1)
       const rounds = workerThree.output.filter(line => line.startsWith("P3_OBJECTIVE_ROOT_MODEL_STREAM "))
         .map(line => record(JSON.parse(line.slice("P3_OBJECTIVE_ROOT_MODEL_STREAM ".length)))?.round)
