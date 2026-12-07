@@ -2590,7 +2590,7 @@ function multipartRuntimeObservationProjection(lines: readonly string[] | undefi
     ...TURN_ENGINE_ERROR_CODES,
     "application_fill_material_unavailable", "turn_not_owned", "turn_goal_missing", "turn_intent_invalid",
     "selected_job_preparation_invalid", "scheduled_automation_context_invalid", "cognitive_agenda_receipt_invalid",
-    "cognitive_agenda_resume_fence_invalid", "lease_not_available", "lease_lost",
+    "cognitive_agenda_resume_fence_invalid", "lease_not_available", "lease_lost", "session_pause_requested",
     "database_foreign_key_conflict", "database_unique_conflict", "database_serialization_failure", "database_deadlock",
     "database_lock_unavailable", "database_query_cancelled"]
   const observations: Array<{ phase: string; outcome: string; category: string }> = []
@@ -2711,7 +2711,7 @@ function multipartTurnDlqProjection(rows: readonly { aggregateId: string; topic:
 function multipartTurnReturnvalueProjection(value: unknown) {
   if (value == null) return { state: "missing" as const }
   const result = jsonRecord(value), status = result?.status, reasonCode = result?.reasonCode
-  if (typeof status !== "string") return { state: "invalid" as const }
+  if (typeof status !== "string") return { state: "invalid" as const, reason: "status_missing" as const }
   if (MULTIPART_LEASE_RESULTS.includes(status) && reasonCode === undefined) {
     return { state: "exact" as const, status, reasonCode: null }
   }
@@ -2719,16 +2719,22 @@ function multipartTurnReturnvalueProjection(value: unknown) {
     && (MULTIPART_QUEUE_RESULT_REASONS[status as keyof typeof MULTIPART_QUEUE_RESULT_REASONS] as readonly string[]).includes(reasonCode)) {
     return { state: "exact" as const, status, reasonCode }
   }
-  return { state: "invalid" as const }
+  return { state: "invalid" as const,
+    reason: Object.hasOwn(MULTIPART_QUEUE_RESULT_REASONS, status) ? "reason_unrecognized" as const : "status_unrecognized" as const }
 }
 
 function multipartTurnJobProjection(value: unknown, expectedJobId: string | null, attempt: MultipartWakeAttempt) {
   if (value == null) return { state: "missing" as const }
   const job = jsonRecord(value), payload = jsonRecord(job?.data)
-  if (!expectedJobId || !job || job.id !== expectedJobId || job.name !== "turn" || !payload
-    || Object.keys(payload).sort().join(",") !== "ownerId,sessionId,turnId" || !multipartAttemptMatches(payload, attempt)) {
-    return { state: "invalid" as const }
-  }
+  if (!expectedJobId) return { state: "invalid" as const, reason: "expected_job_id_missing" as const }
+  if (!job) return { state: "invalid" as const, reason: "job_record_invalid" as const }
+  if (job.id !== expectedJobId) return { state: "invalid" as const, reason: "job_id_mismatch" as const }
+  if (job.name !== "turn") return { state: "invalid" as const, reason: "job_name_mismatch" as const }
+  if (!payload) return { state: "invalid" as const, reason: "payload_invalid" as const }
+  if (Object.keys(payload).sort().join(",") !== "ownerId,sessionId,turnId") return { state: "invalid" as const, reason: "payload_shape_mismatch" as const }
+  if (payload.turnId !== attempt.turnId) return { state: "invalid" as const, reason: "turn_mismatch" as const }
+  if (payload.sessionId !== attempt.sessionId) return { state: "invalid" as const, reason: "session_mismatch" as const }
+  if (payload.ownerId !== attempt.ownerId) return { state: "invalid" as const, reason: "owner_mismatch" as const }
   return { state: "exact" as const, attemptsMade: multipartAttemptCount(job.attemptsMade),
     attemptsStarted: multipartAttemptCount(job.attemptsStarted), attemptLimit: multipartAttemptCount(jsonRecord(job.opts)?.attempts),
     result: multipartTurnReturnvalueProjection(job.returnvalue) }
@@ -2763,10 +2769,15 @@ describe("multipart resumed Turn queue diagnostic", () => {
 
   it("fails closed on queue identity drift and unallowlisted result values or reason pairs", () => {
     expect(multipartTurnJobProjection(undefined, job.id, attempt)).toEqual({ state: "missing" })
-    for (const mismatch of [{ ...job, id: "wrong-job" }, { ...job, name: "wrong-name" },
-      ...[{ ownerId: "wrong-owner" }, { sessionId: "wrong-session" }, { turnId: "wrong-turn" }]
-        .map(overrides => ({ ...job, data: { ...attempt, ...overrides } }))]) {
-      expect(multipartTurnJobProjection(mismatch, job.id, attempt)).toEqual({ state: "invalid" })
+    const mismatches: Array<[unknown, string]> = [
+      [{ ...job, id: "wrong-job" }, "job_id_mismatch"], [{ ...job, name: "wrong-name" }, "job_name_mismatch"],
+      ...[{ ownerId: "wrong-owner", reason: "owner_mismatch" }, { sessionId: "wrong-session", reason: "session_mismatch" },
+        { turnId: "wrong-turn", reason: "turn_mismatch" }]
+        .map(({ reason, ...overrides }) => [{ ...job, data: { ...attempt, ...overrides } }, reason] as [unknown, string]),
+      [{ ...job, data: { ...attempt, extra: true } }, "payload_shape_mismatch"],
+    ]
+    for (const [mismatch, reason] of mismatches) {
+      expect(multipartTurnJobProjection(mismatch, job.id, attempt)).toEqual({ state: "invalid", reason })
     }
     for (const value of ["private text", { status: "private status", reasonCode },
       { status: "requeued", reasonCode }, { status: "dead_lettered", reasonCode: "private reason" }]) {

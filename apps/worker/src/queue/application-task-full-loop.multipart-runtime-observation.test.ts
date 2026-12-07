@@ -58,6 +58,16 @@ describe("multipart runtime failure observation", () => {
     expect(JSON.stringify(emit.mock.calls)).not.toContain(failure.message)
   })
 
+  it("projects the closed session-pause code without its message", async () => {
+    const emit = vi.fn(), failure = Object.assign(new Error("private pause detail"), { code: "session_pause_requested" })
+    const observe = await createObservation(emit)
+    const runtime = await observe.wrapRuntimeFactory(async () => ({ execute: async () => { throw failure } }), sourceState, sourceState)("pool", {})
+    expect(observe.arm(scope)).toBe(true)
+    await expect(runtime.execute({ lease })).rejects.toBe(failure)
+    expect(emit).toHaveBeenCalledWith(expect.stringContaining('"category":"session_pause_requested"'))
+    expect(JSON.stringify(emit.mock.calls)).not.toContain(failure.message)
+  })
+
   it.each([
     "final_unverified", "step_limit", "model_incomplete", "persistence_conflict", "invalid_output", "budget_exhausted",
     "no_progress", "evidence_missing", "evidence_conflict", "business_precondition_failed", "discovery_memory_overflow",

@@ -15,6 +15,7 @@ const CATEGORIES = new Map([
   ["cognitive_agenda_receipt_invalid", "cognitive_agenda_receipt_invalid"],
   ["cognitive_agenda_resume_fence_invalid", "cognitive_agenda_resume_fence_invalid"],
   ["lease_not_available", "lease_not_available"], ["lease_lost", "lease_lost"],
+  ["session_pause_requested", "session_pause_requested"],
   ["final_unverified", "final_unverified"], ["step_limit", "step_limit"],
   ["model_incomplete", "model_incomplete"], ["invalid_output", "invalid_output"],
   ["budget_exhausted", "budget_exhausted"], ["no_progress", "no_progress"],
