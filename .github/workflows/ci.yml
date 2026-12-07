@@ -556,7 +556,7 @@ jobs:
         with: { node-version: 20, cache: pnpm }
       - run: pnpm install --frozen-lockfile
       - &prepare-agent-runtime-candidate-role
-        name: Prepare the candidate role before the token-ledger migration
+        name: Prepare candidate and Root Wait locker roles before migrations
         env:
           DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
         run: |
@@ -567,9 +567,11 @@ jobs:
           const { resolve } = require("node:path")
           const grants = readFileSync(resolve(process.env.GITHUB_WORKSPACE, "apps/web/prisma/rls/role-grants.sql"), "utf8")
           const roleBlock = grants.match(/DO \$\$[\s\S]*?CREATE ROLE applymate_candidate[\s\S]*?END \$\$;/)?.[0]
+          const lockerSection = grants.slice(grants.indexOf("-- Separate non-login owner for the Root Wait binding lock function."))
+          const bindingLockerBlock = lockerSection.match(/DO \$\$[\s\S]*?END \$\$;/)?.[0]
           const membership = grants.match(/^GRANT applymate_candidate TO CURRENT_USER;$/m)?.[0]
           const schemaUsage = grants.match(/^GRANT USAGE ON SCHEMA public TO applymate_candidate;$/m)?.[0]
-          if (!roleBlock || !membership || !schemaUsage) throw new Error("Could not find the minimal candidate role setup in role-grants.sql")
+          if (!roleBlock || !bindingLockerBlock || !membership || !schemaUsage) throw new Error("Could not find the candidate and Root Wait locker role setup in role-grants.sql")
           async function main() {
             const client = new Client({ connectionString: process.env.DATABASE_URL })
             await client.connect()
@@ -578,6 +580,7 @@ jobs:
               await client.query(roleBlock)
               await client.query(membership)
               await client.query(schemaUsage)
+              await client.query(bindingLockerBlock)
               await client.query("COMMIT")
             } catch (error) {
               await client.query("ROLLBACK").catch(() => undefined)
@@ -1511,6 +1514,9 @@ jobs:
 
           RESULT_PATH="$RUNNER_TEMP/root-budget-wait-process-restart-vitest.json"
           test ! -e "$RESULT_PATH"
+          pnpm --filter @jobcopilot/worker exec vitest run --no-file-parallelism \
+            src/runtime/turns/root-budget-wait-binding-lock.pg.integration.test.ts \
+            --reporter=default
           pnpm --filter @jobcopilot/worker exec vitest run --no-file-parallelism \
             src/runtime/turns/root-budget-wait-process-restart.pg.integration.test.ts \
             --reporter=default --reporter=json --outputFile.json="$RESULT_PATH"
