@@ -7741,6 +7741,11 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
   async function witnessBrowserContainment() {
     if (!site?.stdin) throw new Error("reviewed_browser_containment_site_unavailable")
     const before = await requestFixtureStats()
+    if (reviewedBrowserContained) {
+      expect(before).toMatchObject({ reviewedBrowserWritesSealed: true, deniedBrowserWriteCount: 1,
+        reviewedReceiverRequestCount: 0, blocked: [] })
+      return
+    }
     expect(before).toMatchObject({ reviewedBrowserWritesSealed: false, deniedBrowserWriteCount: 0,
       reviewedReceiverRequestCount: 0, blocked: [] })
     // Keep write denial latched through teardown, after the existing submission witnesses.
