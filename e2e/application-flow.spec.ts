@@ -253,7 +253,10 @@ async function install(page: Page, options: { stale?: boolean; taskCheckpoint?: 
       if (pathname === '/api/agent/automations') return json(route, { automations: [] })
       if (pathname === '/api/agent/health') return json(route, { successRate: 100, captchaRate: 0, avgDurationMs: 1000, patternCacheRate: 100, last24hRuns: 1 })
       if (pathname === '/api/agent/sessions') return json(route, options.twoJobQuestions ? { sessions: ['session-a', 'session-b'].map(id => ({ id, goal: 'Fixture application task', status: 'waiting_for_user', updatedAt: time })), lastOpenedSessionId: 'session-a' } : { sessions: [{ id: 'original-session', goal: 'Fixture application task', status: 'waiting_for_approval', updatedAt: time }], lastOpenedSessionId: 'original-session' })
-      if (request.method() === 'GET' && /^\/api\/agent\/sessions\/(?:original-session|session-[ab])\/root-budget-wait$/.test(pathname)) {
+      const expectedRootWaitStatusPath = options.twoJobQuestions
+        ? /^\/api\/agent\/sessions\/session-[ab]\/root-budget-wait$/.test(pathname)
+        : pathname === '/api/agent/sessions/original-session/root-budget-wait'
+      if (request.method() === 'GET' && expectedRootWaitStatusPath) {
         return json(route, { rootBudgetWaitStatus: null })
       }
       if (options.twoJobQuestions && /^\/api\/agent\/sessions\/session-[ab](?:\/|$)/.test(pathname)) {
