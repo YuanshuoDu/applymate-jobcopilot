@@ -126,7 +126,7 @@ describe("multipart runtime failure observation", () => {
     expect(unrecognizedEmit).toHaveBeenCalledWith(expect.stringContaining('"category":"unknown"'))
     expect(JSON.stringify(unrecognizedEmit.mock.calls)).not.toContain("private_provider_detail")
     expect(JSON.stringify(unrecognizedEmit.mock.calls)).not.toContain("secret")
-    const unknownEmit = vi.fn(), unknown = new Error("private message, stack, and identity")
+    const unknownEmit = vi.fn(), unknown = Object.assign(new Error("private message, stack, and identity"), { name: "PrivateSensitiveError" })
     const unknownObserver = await createObservation(unknownEmit)
     const unknownRuntime = await unknownObserver.wrapRuntimeFactory(async () => ({ execute: async () => { throw unknown } }), sourceState, sourceState)("pool", {})
     expect(unknownObserver.arm(scope)).toBe(true)

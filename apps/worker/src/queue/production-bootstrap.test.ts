@@ -251,6 +251,7 @@ function durableCompositionPool(input: {
         state.chronologyTransaction = null
         return response<T>([], 1)
       }
+      if (sql.includes("has_function_privilege")) return response<T>([{ enabled: false }], 1)
       if (sql.includes("set_config")) return response<T>([], 1)
       if (statement === "SELECT pg_advisory_xact_lock(hashtextextended($1::text || $2::text, 0))") {
         const transaction = state.chronologyTransaction
@@ -310,6 +311,12 @@ function durableCompositionPool(input: {
       if (sql.includes("WITH candidates AS") && sql.includes('UPDATE "agent_outbox"')) return response<T>([])
       if (sql.includes("WITH stale AS") && sql.includes('UPDATE "agent_turns"')) return response<T>([])
       if (sql.includes('LEFT JOIN "agent_outbox" AS dispatch') && sql.includes('turn."status" = \'queued\'')) return response<T>([])
+      if (sql.includes('ORDER BY dispatch."createdAt" ASC')) {
+        const candidates = state.outbox.filter(item => item.topic === "agent.turn.dispatch"
+          && item.aggregateId === state.session.id && item.publishedAt == null)
+          .map(item => ({ id: item.id, aggregateId: item.aggregateId, userId: state.session.userId }))
+        return response<T>(candidates)
+      }
 
       if (sql.includes('FROM "agent_wait_conditions"')) {
         const current = waitRow()
@@ -458,7 +465,7 @@ function durableCompositionPool(input: {
         return response<T>(state.outbox.filter(item => String(item.idempotencyKey) === String(params[0])))
       }
       if (sql.includes('SELECT dispatch."id", dispatch."aggregateId", dispatch."payload", dispatch."attemptCount"') && sql.includes('FROM "agent_outbox" AS dispatch')) {
-        return response<T>(state.outbox.filter(item => String(item.topic) === String(params[0]) && item.publishedAt == null).map(item => ({ id: item.id, aggregateId: item.aggregateId, payload: item.payload, attemptCount: item.attemptCount })))
+        return response<T>(state.outbox.filter(item => String(item.topic) === String(params[0]) && item.publishedAt == null).map(item => ({ id: item.id, aggregateId: item.aggregateId, userId: state.session.userId, payload: item.payload, attemptCount: item.attemptCount })))
       }
       if (sql.includes('SELECT dispatch."id" FROM "agent_outbox" AS dispatch')) {
         return response<T>(state.outbox.filter(item => String(item.id) === String(params[0]) && String(item.aggregateId) === String(params[1]) && String(item.topic) === String(params[2]) && item.publishedAt == null).map(item => ({ id: item.id })))
@@ -499,10 +506,14 @@ describe("production Worker bootstrap", () => {
       query: vi.fn(async (sql: string) => {
         calls.push(sql)
         if (sql === "BEGIN" || sql === "COMMIT" || sql === "ROLLBACK") return { rows: [], rowCount: 1 }
+        if (sql.includes("has_function_privilege")) return { rows: [{ enabled: false }], rowCount: 1 }
         if (sql.includes("WITH candidates AS") || sql.includes("WITH stale")) return { rows: [], rowCount: 0 }
         if (sql.includes('FROM "agent_turns" AS turn') && sql.includes('LEFT JOIN "agent_outbox" AS dispatch')) return { rows: [], rowCount: 0 }
+        if (sql.includes('ORDER BY dispatch."createdAt" ASC')) {
+          return published ? { rows: [], rowCount: 0 } : { rows: [{ id: "dispatch_1", aggregateId: payload.sessionId, userId: "user_dispatch" }], rowCount: 1 }
+        }
         if (sql.includes('SELECT dispatch."id", dispatch."aggregateId", dispatch."payload", dispatch."attemptCount"')) {
-          return published ? { rows: [], rowCount: 0 } : { rows: [{ id: "dispatch_1", aggregateId: payload.sessionId, payload, attemptCount: 4 }], rowCount: 1 }
+          return published ? { rows: [], rowCount: 0 } : { rows: [{ id: "dispatch_1", aggregateId: payload.sessionId, userId: "user_dispatch", payload, attemptCount: 4 }], rowCount: 1 }
         }
         if (sql.includes('SELECT session."id" FROM "agent_sessions"')) return { rows: [{ id: payload.sessionId }], rowCount: 1 }
         if (sql.includes('SELECT dispatch."id" FROM "agent_outbox"')) return published ? { rows: [], rowCount: 0 } : { rows: [{ id: "dispatch_1" }], rowCount: 1 }

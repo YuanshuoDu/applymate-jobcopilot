@@ -33,6 +33,7 @@ function pool(rows: unknown[] = [], sessionStatus: string | null = "running", qu
   const client = {
     query: vi.fn(async (sql: string, params?: unknown[]) => {
       calls.push([sql, params])
+      if (sql.includes("has_function_privilege")) return { rows: [{ enabled: false }], rowCount: 1 }
       if (sql.includes("WITH stale")) return open ? { rows: [{ id: "turn_1", sessionId: "session_1", leaseVersion: 9 }], rowCount: 1 } : { rows: [], rowCount: 0 }
       if (sql.includes("WITH candidates AS")) {
         const candidates = matchingLegacyRows(legacyRows)
@@ -40,6 +41,24 @@ function pool(rows: unknown[] = [], sessionStatus: string | null = "running", qu
       }
       if (sql.includes('WHERE turn."id" = $1') && sql.includes("FOR UPDATE OF turn, session")) return { rows: lineageRows, rowCount: lineageRows.length }
       if (sql.includes('WHERE turn."id" = $1') && sql.includes("FOR UPDATE OF turn, turnSession")) return { rows: lineageRows, rowCount: lineageRows.length }
+      if (sql.includes('ORDER BY dispatch."createdAt" ASC')) {
+        const identities = rows.flatMap(value => {
+          const row = record(value)
+          return typeof row?.id === "string" ? [{
+            id: row.id,
+            aggregateId: typeof row.aggregateId === "string" ? row.aggregateId : "session_1",
+            userId: typeof row.userId === "string" ? row.userId : "user_1",
+          }] : []
+        })
+        return open ? { rows: identities, rowCount: identities.length } : { rows: [], rowCount: 0 }
+      }
+      if (sql.includes('SELECT dispatch."id", dispatch."aggregateId", dispatch."payload", dispatch."attemptCount", session."userId"')) {
+        const scopedRows = rows.map(value => {
+          const row = record(value) ?? {}
+          return { ...row, aggregateId: typeof row.aggregateId === "string" ? row.aggregateId : "session_1", userId: typeof row.userId === "string" ? row.userId : "user_1" }
+        })
+        return open ? { rows: scopedRows, rowCount: scopedRows.length } : { rows: [], rowCount: 0 }
+      }
       if (sql.includes('FROM "agent_turns" AS turn')) return open ? { rows: queuedRows, rowCount: queuedRows.length } : { rows: [], rowCount: 0 }
       if (sql.includes('FROM "agent_outbox"') && sql.includes('SELECT')) return open ? { rows, rowCount: rows.length } : { rows: [], rowCount: 0 }
       if (sql.includes('FROM "agent_sessions"')) return open ? { rows: [{ id: "session_1" }], rowCount: 1 } : { rows: [], rowCount: 0 }
@@ -248,7 +267,7 @@ describe("Turn recovery scanner", () => {
 
     expect(queue.add).not.toHaveBeenCalled()
     const quarantine = fake.calls.find(([sql]) => sql.includes('"lastError" = $2') && sql.includes('"publishedAt" = CURRENT_TIMESTAMP'))
-    expect(quarantine?.[1]).toEqual(["outbox_poison", "turn_dispatch_lineage_mismatch"])
+    expect(quarantine?.[1]).toEqual(["outbox_poison", "turn_dispatch_lineage_mismatch", "session_1", "agent.turn.dispatch"])
   })
 
   it.each([
@@ -272,10 +291,14 @@ describe("Turn recovery scanner", () => {
     const state = { attemptCount: 0, published: false }
     const client = {
       query: vi.fn(async (sql: string, params?: unknown[]) => {
+        if (sql.includes("has_function_privilege")) return { rows: [{ enabled: false }], rowCount: 1 }
         if (sql.includes('WHERE turn."id" = $1') && (sql.includes("FOR UPDATE OF turn, session") || sql.includes("FOR UPDATE OF turn, turnSession"))) return { rows: [{ id: "turn:1" }], rowCount: 1 }
+        if (sql.includes('ORDER BY dispatch."createdAt" ASC')) {
+          return state.published ? { rows: [], rowCount: 0 } : { rows: [{ id: "dispatch_1", aggregateId: "session_1", userId: "user_1" }], rowCount: 1 }
+        }
         if (sql.includes('FROM "agent_outbox"') && sql.includes("SELECT")) {
           return state.published ? { rows: [], rowCount: 0 } : {
-            rows: [{ id: "dispatch_1", payload: { turnId: "turn:1", sessionId: "session_1", ownerId: "owner_1" }, attemptCount: state.attemptCount }], rowCount: 1,
+            rows: [{ id: "dispatch_1", aggregateId: "session_1", userId: "user_1", payload: { turnId: "turn:1", sessionId: "session_1", ownerId: "owner_1" }, attemptCount: state.attemptCount }], rowCount: 1,
           }
         }
         if (sql.includes('SET "publishedAt" = CURRENT_TIMESTAMP') && !sql.includes('WHERE "id" = $1 AND "publishedAt" IS NULL')) {

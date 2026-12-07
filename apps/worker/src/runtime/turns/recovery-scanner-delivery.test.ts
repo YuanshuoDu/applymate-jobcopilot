@@ -159,7 +159,7 @@ describe("recovery scanner queue delivery", () => {
 
     const insert = h.calls.find(([sql]) => sql.includes('INSERT INTO "agent_outbox"'))
     expect(insert?.[1]?.[2]).toBe("session-1")
-    expect(JSON.stringify(insert?.[1])).toContain('"reason_code":"schema_invalid_payload"')
+    expect(String(insert?.[1]?.[4])).toContain('"reason_code":"schema_invalid_payload"')
     expect(h.queue.add).not.toHaveBeenCalled()
   })
 

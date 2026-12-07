@@ -13,10 +13,17 @@ function fixture(initial: DispatchState | null = {
   const state: { dispatch: DispatchState | null } = { dispatch: initial }
   const client = {
     query: vi.fn(async (sql: string, params?: unknown[]) => {
+      if (sql.includes("has_function_privilege")) return { rows: [{ enabled: false }], rowCount: 1 }
+      if (sql.includes('ORDER BY dispatch."createdAt" ASC')) {
+        const dispatch = state.dispatch
+        return dispatch && dispatch.publishedAt === null
+          ? { rows: [{ id: dispatch.id, aggregateId: "session_1", userId: "user_1" }], rowCount: 1 }
+          : { rows: [], rowCount: 0 }
+      }
       if (sql.includes('SELECT dispatch."id", dispatch."aggregateId"') && sql.includes('FROM "agent_outbox" AS dispatch')) {
         const dispatch = state.dispatch
         return dispatch && dispatch.publishedAt === null
-          ? { rows: [{ ...dispatch, aggregateId: "session_1" }], rowCount: 1 }
+          ? { rows: [{ ...dispatch, aggregateId: "session_1", userId: "user_1" }], rowCount: 1 }
           : { rows: [], rowCount: 0 }
       }
       if (sql.includes('SELECT dispatch."id" FROM "agent_outbox" AS dispatch')) {
