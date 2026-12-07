@@ -2494,7 +2494,7 @@ async function reviewedWakeupCheckpoint(userId: string, sessionId: string, turnI
     queue: { paused: queuePaused ?? null, generation, exactJob,
       state: queueState, failureCategory: exactJob && queueState === "failed" ? reviewedWakeupJobFailure(job.failedReason) : null,
       attemptsStarted: exactJob ? count(job.attemptsStarted) : null, attemptsMade: exactJob ? count(job.attemptsMade) : null,
-      processorOutcome: exactJob ? multipartTurnReturnvalueProjection(job.returnvalue)
+      processorOutcome: exactJob ? multipartTurnReturnvalueProjection(jsonRecord(job)?.returnvalue)
         : { state: job == null ? "missing" : "invalid", reason: "job_identity_unproved" } },
   }
 }
