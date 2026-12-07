@@ -16522,9 +16522,262 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         expect(Object.values(safeStatusCounts).every(value => value !== null)).toBe(true)
         expect(Object.values(safeStatusCounts).reduce<number>((sum, value) => sum + (typeof value === "number" ? value : 0), 0))
           .toBe(initialSharedSeed.stepCount)
-        // Include only fixed Step status labels in a failed assertion; never print row IDs or payloads.
-        expect({ activeStepCount: initialSharedSeed.activeStepCount, activeStatusCounts }).toEqual({
-          activeStepCount: 0, activeStatusCounts: {},
+        const seedRootTaskId = initialSharedSeed.rootTaskId
+        if (typeof seedRootTaskId !== "string") throw new Error("Completed shared seed has no Root identity")
+        const expectedWaits = [
+          { callId: WAIT_CALL_ID, idempotencyKey: `p3-task-graph-wait:${owner.turnId}`, targetCount: 3 },
+          { callId: FOLLOW_UP_WAIT_CALL_ID, idempotencyKey: `p3-task-graph-follow-up-wait:${owner.turnId}`, targetCount: 2 },
+        ]
+        const seedWaitCount = await pool!.query<{ count: number }>(`SELECT COUNT(*)::int AS "count" FROM "agent_wait_conditions"
+          WHERE "userId"=$1 AND "sessionId"=$2 AND "turnId"=$3 AND "parentTaskId"=$4`,
+        [owner.userId, owner.sessionId, owner.turnId, seedRootTaskId])
+        const waitRows = await pool!.query<{
+          id: string; stepId: string; idempotencyKey: string; targetTaskIds: unknown; matchedTaskIds: unknown
+          mode: string; status: string; deadlineAt: Date | null; resolvedAt: Date | null; suspendedAt: Date | null
+          consumedAt: Date | null; result: unknown; turnRootTaskId: string | null; turnStatus: string | null
+          rootId: string | null; rootSessionId: string | null; rootTurnId: string | null; rootRootTaskId: string | null
+          rootRole: string | null; rootTaskType: string | null; rootStatus: string | null
+          stepIdBound: string | null; stepSessionId: string | null; stepTurnId: string | null; stepTaskId: string | null
+          stepStatus: string | null; stepAttempt: number | null; stepCompletedAt: Date | null; stepOrdinal: number | null
+        }>(`SELECT wait."id", wait."stepId", wait."idempotencyKey", wait."targetTaskIds", wait."matchedTaskIds",
+            wait."mode", wait."status", wait."deadlineAt", wait."resolvedAt", wait."suspendedAt", wait."consumedAt", wait."result",
+            turn."rootTaskId" AS "turnRootTaskId", turn."status" AS "turnStatus",
+            root."id" AS "rootId", root."sessionId" AS "rootSessionId", root."turnId" AS "rootTurnId",
+            root."rootTaskId" AS "rootRootTaskId", root."role" AS "rootRole", root."taskType" AS "rootTaskType",
+            root."status" AS "rootStatus", step."id" AS "stepIdBound", step."sessionId" AS "stepSessionId",
+            step."turnId" AS "stepTurnId", step."taskId" AS "stepTaskId", step."status" AS "stepStatus",
+            step."attempt" AS "stepAttempt", step."completedAt" AS "stepCompletedAt", step."ordinal" AS "stepOrdinal"
+          FROM "agent_wait_conditions" AS wait
+          JOIN "agent_sessions" AS session ON session."id"=wait."sessionId" AND session."userId"=wait."userId"
+          LEFT JOIN "agent_turns" AS turn ON turn."id"=wait."turnId" AND turn."sessionId"=wait."sessionId"
+            AND turn."userId"=wait."userId"
+          LEFT JOIN "sub_agent_tasks" AS root ON root."id"=wait."parentTaskId" AND root."sessionId"=wait."sessionId"
+            AND root."turnId"=wait."turnId" AND root."rootTaskId"=wait."parentTaskId"
+          LEFT JOIN "agent_steps" AS step ON step."id"=wait."stepId" AND step."sessionId"=wait."sessionId"
+            AND step."turnId"=wait."turnId"
+          WHERE wait."userId"=$1 AND wait."sessionId"=$2 AND wait."turnId"=$3 AND wait."parentTaskId"=$4
+            AND wait."idempotencyKey"=ANY($5::text[]) ORDER BY array_position($5::text[], wait."idempotencyKey")`,
+        [owner.userId, owner.sessionId, owner.turnId, seedRootTaskId, expectedWaits.map(wait => wait.idempotencyKey)])
+        const asStringList = (value: unknown): string[] | null => Array.isArray(value)
+          && value.every(item => typeof item === "string") ? value as string[] : null
+        const sameUniqueIds = (left: string[] | null, right: string[] | null): boolean => Boolean(left && right
+          && left.length === right.length && new Set(left).size === left.length && new Set(right).size === right.length
+          && left.every(id => right.includes(id)))
+        const terminalTaskStatuses = new Set(["completed", "failed", "interrupted", "cancelled", "closed", "passed", "skipped"])
+        const activeSeedSteps = await pool!.query<{ id: string; taskId: string | null; status: string; completedAt: Date | null }>(
+          `SELECT step."id", step."taskId", step."status", step."completedAt" FROM "agent_steps" AS step
+           JOIN "agent_turns" AS turn ON turn."id"=step."turnId" AND turn."sessionId"=step."sessionId"
+           JOIN "agent_sessions" AS session ON session."id"=turn."sessionId" AND session."userId"=turn."userId"
+           WHERE session."userId"=$1 AND turn."sessionId"=$2 AND turn."id"=$3
+             AND step."status" NOT IN ('completed','failed','interrupted')`,
+          [owner.userId, owner.sessionId, owner.turnId],
+        )
+        const waitStepIds = waitRows.rows.map(wait => wait.stepId)
+        const seedToolItems = await pool!.query<{
+          id: string; stepId: string | null; taskId: string | null; type: string; status: string; revision: number
+          content: unknown; startedAt: Date | null; completedAt: Date | null
+        }>(`SELECT item."id", item."stepId", item."taskId", item."type", item."status", item."revision", item."content",
+            item."startedAt", item."completedAt" FROM "agent_items" AS item
+          JOIN "agent_sessions" AS session ON session."id"=item."sessionId" AND session."userId"=$1
+          WHERE item."sessionId"=$2 AND item."turnId"=$3 AND item."taskId"=$4 AND item."stepId"=ANY($5::text[])
+            AND item."type" IN ('tool_call','tool_result') ORDER BY item."stepId", item."createdAt", item."id"`,
+        [owner.userId, owner.sessionId, owner.turnId, seedRootTaskId, waitStepIds])
+        const itemCallIds = seedToolItems.rows.map(item => record(item.content)?.toolCallId)
+          .filter((id): id is string => typeof id === "string")
+        const seedEvents = await pool!.query<{
+          id: string; type: string; actor: string; itemId: string | null; taskId: string | null; correlationId: string
+          idempotencyKey: string | null; sequence: string; payload: unknown
+        }>(`SELECT event."id", event."type", event."actor", event."itemId", event."taskId", event."correlationId",
+            event."idempotencyKey", event."sequence"::text AS "sequence", event."payload"
+          FROM "agent_events" AS event JOIN "agent_sessions" AS session
+            ON session."id"=event."sessionId" AND session."userId"=$1
+          WHERE event."sessionId"=$2 AND event."turnId"=$3 AND event."taskId"=$4
+            AND event."type" IN ('step.started','step.completed','tool_call.started','tool_call.completed','item.started','item.completed')
+            AND (event."correlationId"=ANY($5::text[]) OR event."itemId"=ANY($6::text[]))`,
+        [owner.userId, owner.sessionId, owner.turnId, seedRootTaskId, [...waitStepIds, ...itemCallIds], seedToolItems.rows.map(item => item.id)])
+        const readWaitToolOutput = async (item: typeof seedToolItems.rows[number], callId: string, stepId: string): Promise<RecordValue | null> => {
+          const output = record(record(item.content)?.output)
+          if (!output || typeof output.$ref !== "string") return output
+          const exactKeys = Object.keys(output).sort().join(",") === "$ref,sha256,sizeBytes"
+          if (!exactKeys || typeof output.sha256 !== "string" || typeof output.sizeBytes !== "number") return null
+          const reference = await pool!.query<{
+            id: string; userId: string; sessionId: string; turnId: string; stepId: string; taskId: string
+            toolCallId: string; sanitizedJson: unknown; sha256: string; byteCount: number
+          }>(`SELECT "id", "userId", "sessionId", "turnId", "stepId", "taskId", "toolCallId", "sanitizedJson", "sha256", "byteCount"
+            FROM "agent_tool_result_references" WHERE "id"=$1 AND "userId"=$2 AND "sessionId"=$3
+              AND "turnId"=$4 AND "stepId"=$5 AND "taskId"=$6 AND "toolCallId"=$7`,
+          [output.$ref, owner.userId, owner.sessionId, owner.turnId, stepId, seedRootTaskId, callId])
+          if (reference.rows.length !== 1) return null
+          const row = reference.rows[0]!
+          let encoded: string
+          try { encoded = canonicalJson(row.sanitizedJson as RepositoryJsonValue) } catch { return null }
+          const digest = createHash("sha256").update(encoded, "utf8").digest("hex")
+          return row.sha256 === output.sha256 && row.sha256 === digest && row.byteCount === output.sizeBytes
+            && Buffer.byteLength(encoded, "utf8") === row.byteCount ? record(row.sanitizedJson) : null
+        }
+        const closedWaitResults: boolean[] = []
+        for (const expected of expectedWaits) {
+          const matchingWaits = waitRows.rows.filter(wait => wait.idempotencyKey === expected.idempotencyKey)
+          if (matchingWaits.length !== 1) { closedWaitResults.push(false); continue }
+          const wait = matchingWaits[0]!
+          const targetIds = asStringList(wait.targetTaskIds), matchedIds = asStringList(wait.matchedTaskIds)
+          const outcome = record(record(wait.result)?.outcome)
+          const outcomeTargetIds = asStringList(outcome?.targetTaskIds), outcomeMatchedIds = asStringList(outcome?.matchedTaskIds)
+          const outcomeTasks = Array.isArray(outcome?.tasks) ? outcome.tasks.map(record).filter((task): task is RecordValue => task !== null) : []
+          const waitScopeValid = wait.turnRootTaskId === seedRootTaskId && wait.turnStatus === "completed"
+            && wait.rootId === seedRootTaskId && wait.rootSessionId === owner.sessionId && wait.rootTurnId === owner.turnId
+            && wait.rootRootTaskId === seedRootTaskId && wait.rootRole === "orchestrator" && wait.rootTaskType === "root"
+            && wait.rootStatus === "completed" && wait.stepIdBound === wait.stepId && wait.stepSessionId === owner.sessionId
+            && wait.stepTurnId === owner.turnId && wait.stepTaskId === seedRootTaskId && wait.stepStatus === "waiting_for_tool"
+            && wait.stepAttempt === 1 && wait.stepCompletedAt instanceof Date && Number.isSafeInteger(wait.stepOrdinal)
+          const timestampsValid = wait.deadlineAt instanceof Date && wait.resolvedAt instanceof Date
+            && wait.suspendedAt instanceof Date && wait.consumedAt instanceof Date
+            && wait.suspendedAt <= wait.resolvedAt && wait.resolvedAt <= wait.deadlineAt && wait.consumedAt >= wait.resolvedAt
+          const waitOutcomeValid = wait.mode === "all" && wait.status === "ready" && timestampsValid
+            && Boolean(targetIds && targetIds.length === expected.targetCount && new Set(targetIds).size === targetIds.length)
+            && sameUniqueIds(targetIds, matchedIds) && sameUniqueIds(targetIds, outcomeTargetIds)
+            && sameUniqueIds(targetIds, outcomeMatchedIds) && outcome?.waitId === wait.id && outcome?.status === "ready"
+            && outcomeTasks.length === expected.targetCount
+          if (!waitScopeValid || !waitOutcomeValid || !targetIds) { closedWaitResults.push(false); continue }
+          const targets = await pool!.query<{
+            id: string; status: string; role: string; parentTaskId: string | null; rootTaskId: string | null
+            turnId: string; sessionId: string
+          }>(`SELECT task."id", task."status", task."role", task."parentTaskId", task."rootTaskId", task."turnId", task."sessionId"
+            FROM "sub_agent_tasks" AS task JOIN "agent_sessions" AS session
+              ON session."id"=task."sessionId" AND session."userId"=$1
+            WHERE task."sessionId"=$2 AND task."turnId"=$3 AND task."rootTaskId"=$4 AND task."parentTaskId"=$4
+              AND task."id"=ANY($5::text[])`, [owner.userId, owner.sessionId, owner.turnId, seedRootTaskId, targetIds])
+          const targetById = new Map(targets.rows.map(task => [task.id, task]))
+          const outcomeById = new Map(outcomeTasks.map(task => [task.taskId, task]))
+          const targetsClosed = targets.rows.length === targetIds.length && outcomeById.size === outcomeTasks.length
+            && targetIds.every(id => {
+              const target = targetById.get(id), task = outcomeById.get(id)
+              return Boolean(target && task && target.sessionId === owner.sessionId && target.turnId === owner.turnId
+                && target.rootTaskId === seedRootTaskId && target.parentTaskId === seedRootTaskId
+                && terminalTaskStatuses.has(target.status) && task.status === target.status && task.role === target.role)
+            })
+          const stepId = wait.stepId
+          const stepItems = seedToolItems.rows.filter(item => item.stepId === stepId)
+          const callItems = stepItems.filter(item => item.type === "tool_call")
+          const resultItems = stepItems.filter(item => item.type === "tool_result")
+          const itemPairsClosed = callItems.length > 0 && callItems.every(item => item.taskId === seedRootTaskId
+            && item.status === "completed" && item.completedAt instanceof Date && item.revision > 0
+            && typeof record(item.content)?.toolCallId === "string"
+            && callItems.filter(candidate => record(candidate.content)?.toolCallId === record(item.content)?.toolCallId).length === 1
+            && resultItems.filter(candidate => record(candidate.content)?.toolCallId === record(item.content)?.toolCallId).length === 1)
+            && resultItems.length === callItems.length && resultItems.every(item => item.taskId === seedRootTaskId
+              && item.status === "completed" && item.completedAt instanceof Date && item.revision > 0
+              && typeof record(item.content)?.toolCallId === "string"
+              && resultItems.filter(candidate => record(candidate.content)?.toolCallId === record(item.content)?.toolCallId).length === 1)
+          const waitCallItems = callItems.filter(item => record(item.content)?.toolCallId === expected.callId)
+          const waitResultItems = resultItems.filter(item => record(item.content)?.toolCallId === expected.callId)
+          const waitCall = waitCallItems[0], waitResult = waitResultItems[0]
+          const waitCallContent = record(waitCall?.content), waitCallInput = record(waitCallContent?.input)
+          const waitResultContent = record(waitResult?.content)
+          const toolOutput = waitResult ? await readWaitToolOutput(waitResult, expected.callId, stepId) : null
+          const outputTasks = Array.isArray(toolOutput?.tasks) ? toolOutput.tasks.map(record).filter((task): task is RecordValue => task !== null) : []
+          const outputTaskById = new Map(outputTasks.map(task => [task.taskId, task]))
+          const toolOutputValid = waitCallItems.length === 1 && waitResultItems.length === 1
+            && waitCallContent?.toolName === "agent.wait" && waitCallContent?.status === "completed"
+            && waitCallContent?.toolVersion === "1" && waitCallContent?.errorCode === null
+            && waitCallInput?.idempotencyKey === expected.idempotencyKey
+            && waitCallInput?.mode === "all" && waitCallInput?.timeoutMs === 20_000
+            && sameUniqueIds(targetIds, asStringList(waitCallInput?.taskIds))
+            && waitResultContent?.toolCallId === expected.callId && waitResultContent?.errorCode === null
+            && toolOutput?.waitId === wait.id && toolOutput?.status === "ready"
+            && typeof toolOutput?.deadlineAt === "string"
+            && Date.parse(toolOutput.deadlineAt) === wait.deadlineAt?.getTime()
+            && sameUniqueIds(targetIds, asStringList(toolOutput?.taskIds))
+            && sameUniqueIds(targetIds, asStringList(toolOutput?.matchedTaskIds))
+            && outputTasks.length === expected.targetCount && outputTaskById.size === outputTasks.length
+            && targetIds.every(id => {
+              const target = targetById.get(id), task = outputTaskById.get(id)
+              return Boolean(target && task && task.status === target.status && task.role === target.role)
+            })
+          if (!targetsClosed || !itemPairsClosed || !toolOutputValid) { closedWaitResults.push(false); continue }
+          const callIdsForStep = callItems.map(item => String(record(item.content)?.toolCallId))
+          const allItemIds = stepItems.map(item => item.id)
+          const stepEvents = seedEvents.rows.filter(event => event.correlationId === stepId)
+          const callEvents = seedEvents.rows.filter(event => callIdsForStep.includes(event.correlationId))
+          const itemEvents = seedEvents.rows.filter(event => allItemIds.includes(event.itemId ?? ""))
+          const eventOne = (events: typeof seedEvents.rows, type: string, correlationId: string) => {
+            const matches = events.filter(event => event.type === type && event.correlationId === correlationId)
+            return matches.length === 1 ? matches[0] : null
+          }
+          const itemEventOne = (events: typeof seedEvents.rows, type: string, itemId: string) => {
+            const matches = events.filter(event => event.type === type && event.itemId === itemId)
+            return matches.length === 1 ? matches[0] : null
+          }
+          const stepStarted = eventOne(stepEvents, "step.started", stepId)
+          const stepCompleted = eventOne(stepEvents, "step.completed", stepId)
+          const callStarted = eventOne(callEvents, "tool_call.started", expected.callId)
+          const callCompleted = eventOne(callEvents, "tool_call.completed", expected.callId)
+          const callItemStarted = waitCall ? itemEventOne(itemEvents, "item.started", waitCall.id) : null
+          const callItemCompleted = waitCall ? eventOne(itemEvents, "item.completed", waitCall.id) : null
+          const resultItemStarted = waitResult ? itemEventOne(itemEvents, "item.started", waitResult.id) : null
+          const resultItemCompleted = waitResult ? eventOne(itemEvents, "item.completed", waitResult.id) : null
+          const eventPayload = (event: typeof seedEvents.rows[number] | null) => record(event?.payload)
+          const startPayload = eventPayload(stepStarted), closePayload = eventPayload(stepCompleted)
+          const callStartPayload = eventPayload(callStarted), callClosePayload = eventPayload(callCompleted)
+          const stepCallCount = closePayload?.toolCallCount
+          const eventsClosed = Boolean(stepStarted && stepCompleted && callStarted && callCompleted
+            && callItemStarted && callItemCompleted && resultItemStarted && resultItemCompleted && waitCall && waitResult
+            && [stepStarted, stepCompleted].every(event => event.actor === "orchestrator" && event.taskId === seedRootTaskId
+              && event.itemId === null && event.idempotencyKey === `turn:${owner.turnId}:event:${event.type === "step.started" ? "step-started" : "step-completed"}:${stepId}`)
+            && startPayload?.stepId === stepId && startPayload?.taskId === seedRootTaskId
+            && startPayload?.ordinal === wait.stepOrdinal
+            && closePayload?.stepId === stepId && closePayload?.taskId === seedRootTaskId
+            && closePayload?.status === "waiting_for_dependency" && Number.isSafeInteger(stepCallCount)
+            && stepCallCount === callItems.length
+            && callStarted.actor === "orchestrator" && callCompleted.actor === "orchestrator"
+            && callStarted.taskId === seedRootTaskId && callCompleted.taskId === seedRootTaskId
+            && callStarted.itemId === waitCall?.id && callCompleted.itemId === waitCall?.id
+            && callStarted.idempotencyKey === `turn:${owner.turnId}:event:tool-started:${expected.callId}`
+            && callCompleted.idempotencyKey === `turn:${owner.turnId}:event:tool-finished:${expected.callId}`
+            && callStartPayload?.toolCallId === expected.callId && callStartPayload?.toolName === "agent.wait"
+            && callClosePayload?.toolCallId === expected.callId && callClosePayload?.toolName === "agent.wait"
+            && callClosePayload?.status === "completed" && callClosePayload?.errorCode === null
+            && callItemStarted.actor === "orchestrator" && callItemStarted.taskId === seedRootTaskId
+            && callItemStarted.itemId === waitCall.id && callItemStarted.correlationId === stepId
+            && callItemStarted.idempotencyKey === `turn:${owner.turnId}:event:item-started:${waitCall.id}`
+            && callStarted.causationId === callItemStarted.id
+            && callItemCompleted.actor === "orchestrator" && callItemCompleted.taskId === seedRootTaskId
+            && callItemCompleted.itemId === waitCall.id && callItemCompleted.correlationId === waitCall.id
+            && callItemCompleted.causationId === callStarted.id
+            && callItemCompleted.idempotencyKey === `turn:${owner.turnId}:event:tool-call-completed:${expected.callId}:${waitCall.id}:${waitCall.revision}`
+            && resultItemCompleted.actor === "orchestrator" && resultItemCompleted.taskId === seedRootTaskId
+            && callCompleted.causationId === callItemCompleted.id
+            && resultItemStarted.actor === "orchestrator" && resultItemStarted.taskId === seedRootTaskId
+            && resultItemStarted.itemId === waitResult.id && resultItemStarted.correlationId === stepId
+            && resultItemStarted.idempotencyKey === `turn:${owner.turnId}:event:item-started:${waitResult.id}`
+            && resultItemStarted.causationId === callCompleted.id
+            && resultItemCompleted.itemId === waitResult.id && resultItemCompleted.correlationId === waitResult.id
+            && resultItemCompleted.causationId === resultItemStarted.id
+            && resultItemCompleted.idempotencyKey === `turn:${owner.turnId}:event:tool-result-completed:${expected.callId}:${waitResult.id}:${waitResult.revision}`
+            && eventPayload(callItemCompleted)?.itemId === waitCall.id && eventPayload(callItemCompleted)?.status === "completed"
+            && eventPayload(resultItemCompleted)?.itemId === waitResult.id && eventPayload(resultItemCompleted)?.status === "completed"
+            && BigInt(stepStarted.sequence) < BigInt(callItemStarted.sequence)
+            && BigInt(callItemStarted.sequence) < BigInt(callStarted.sequence)
+            && BigInt(callStarted.sequence) < BigInt(callItemCompleted.sequence)
+            && BigInt(stepStarted.sequence) < BigInt(callStarted.sequence)
+            && BigInt(callStarted.sequence) < BigInt(callCompleted.sequence)
+            && BigInt(callCompleted.sequence) < BigInt(resultItemStarted.sequence)
+            && BigInt(callCompleted.sequence) < BigInt(resultItemCompleted.sequence)
+            && BigInt(resultItemStarted.sequence) < BigInt(resultItemCompleted.sequence)
+            && BigInt(resultItemCompleted.sequence) < BigInt(stepCompleted.sequence))
+          closedWaitResults.push(waitScopeValid && waitOutcomeValid && targetsClosed && itemPairsClosed && toolOutputValid && eventsClosed)
+        }
+        const distinctWaitSteps = waitRows.rows.length === 2 && new Set(waitRows.rows.map(wait => wait.stepId)).size === 2
+        const activeStepsMatchWaits = activeSeedSteps.rows.length === initialSharedSeed.activeStepCount
+          && activeSeedSteps.rows.length === 2 && activeSeedSteps.rows.every(step => step.status === "waiting_for_tool"
+            && step.taskId === seedRootTaskId && step.completedAt instanceof Date && waitStepIds.includes(step.id))
+        // A waiting_for_tool status is accepted only with its exact consumed Wait, tool result,
+        // and step.completed closure; all other unfinished work still fails closed.
+        expect({ waitRowCount: waitRows.rows.length, scopedWaitCount: seedWaitCount.rows[0]?.count,
+          distinctWaitSteps, activeStepsMatchWaits, closedWaitStepCount: closedWaitResults.filter(Boolean).length,
+          activeStepCount: initialSharedSeed.activeStepCount, activeStatusCounts }).toEqual({
+          waitRowCount: 2, scopedWaitCount: 2, distinctWaitSteps: true, activeStepsMatchWaits: true,
+          closedWaitStepCount: 2, activeStepCount: 2, activeStatusCounts: { waiting_for_tool: 2 },
         })
       } else {
         throw new Error("Shared TaskGraph seed Turn is neither untouched, safely parked, nor terminal")
