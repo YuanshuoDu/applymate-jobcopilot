@@ -181,6 +181,11 @@ async function processWakeupRow(pool: Pick<pg.Pool, "connect">, row: SettledFill
         transactionOpen = false
         return "published"
       }
+      if (!privateMode && isExactReviewedSubmitWakeCandidate(payload) && error !== null && typeof error === "object" && "code" in error && error.code === "55P03") {
+        await client.query("ROLLBACK")
+        transactionOpen = false
+        return "deferred"
+      }
       await client.query("ROLLBACK").catch(() => undefined)
       transactionOpen = false
       await recordWakeupFailure(client, row, privateMode, nominatedOwner)

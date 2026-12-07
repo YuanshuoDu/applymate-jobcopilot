@@ -344,6 +344,7 @@ function fakePool(options: FakeOptions = {}) {
   return {
     pool, client, calls, outboxUpdates, rows, dispatchRows: () => dispatchRows, execution,
     get turn() { return turn }, setLiveLease(hasLiveLease: boolean) { if (turn) turn = { ...turn, hasLiveLease } },
+    setSessionLockUnavailable(unavailable: boolean) { options.sessionLockUnavailable = unavailable },
   }
 }
 
@@ -460,27 +461,32 @@ describe("Agent wakeup consumer", () => {
     expect(wakeDisposition.defer).toHaveBeenCalledOnce()
   })
 
-  it("retries a reviewed wake on Session lock contention without blocking a later outbox row", async () => {
+  it("defers a reviewed wake on Session lock contention and resumes it after the lock clears", async () => {
     const approvalId = "application-fill:application_1:fill_turn"
     const reviewed: AgentTurnWakeupPayload = { eventId: "reviewed_contention", sessionId: "session_1", turnId: "fill_turn",
       itemId: `agent-wait:approval:${approvalId}`, waitKind: "approval", waitId: approvalId,
       toolCallId: "application-submit:application_1", status: "approved", nextTurnRevision: 9 }
-    const later: AgentTurnWakeupPayload = { ...wakeup, eventId: "later_ordinary", turnId: "queued_turn" }
     const fake = fakePool({ payload: reviewed,
-      rows: [
-        { id: "reviewed_outbox", aggregateId: reviewed.sessionId, payload: wakeupEnvelope(reviewed), createdAt: new Date("2026-12-01T10:00:00Z") },
-        { id: "later_outbox", aggregateId: "session_1", payload: wakeupEnvelope(later), createdAt: new Date("2026-12-01T10:00:01Z") },
-      ], queuedTurnId: "queued_turn", sessionLockUnavailable: true })
+      rows: [{ id: "reviewed_outbox", aggregateId: reviewed.sessionId, payload: wakeupEnvelope(reviewed) }],
+      item: { status: "completed", taskId: null, content: { waitKind: "approval", approvalId, toolCallId: reviewed.toolCallId } },
+      sessionLockUnavailable: true })
 
-    await expect(drainAgentWakeups(fake.pool, 1)).resolves.toBe(1)
+    await expect(drainAgentWakeups(fake.pool, 1)).resolves.toBe(0)
     expect(fake.rows.get("reviewed_outbox")?.publishedAt).toBeNull()
-    expect(fake.rows.get("later_outbox")?.publishedAt).not.toBeNull()
-    expect(fake.outboxUpdates).toEqual([
-      { id: "reviewed_outbox", lastError: "processing_error" }, { id: "later_outbox", lastError: null },
-    ])
+    expect(fake.outboxUpdates).toEqual([])
     expect(fake.dispatchRows()).toHaveLength(0)
     expect(fake.calls.some(([sql]) => sql.includes("FOR UPDATE NOWAIT"))).toBe(true)
+    expect(fake.calls.some(([sql]) => sql === "ROLLBACK")).toBe(true)
     expect(fake.calls.some(([sql]) => sql.includes('UPDATE "agent_turns"'))).toBe(false)
+
+    fake.setSessionLockUnavailable(false)
+    await expect(drainAgentWakeups(fake.pool, 1)).resolves.toBe(0)
+    expect(fake.rows.get("reviewed_outbox")?.publishedAt).toBeNull()
+    expect(fake.outboxUpdates).toEqual([])
+    await expect(drainAgentWakeups(fake.pool, 1)).resolves.toBe(1)
+    expect(fake.rows.get("reviewed_outbox")?.publishedAt).not.toBeNull()
+    expect(fake.outboxUpdates).toEqual([{ id: "reviewed_outbox", lastError: null }])
+    expect(fake.dispatchRows()).toHaveLength(1)
   })
 
   it.each(["queued", "in_progress"] as const)("keeps an exact parked duplicate %s wake pending", async status => {

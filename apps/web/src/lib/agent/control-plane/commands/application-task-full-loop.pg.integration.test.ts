@@ -4341,9 +4341,19 @@ type PostIntentWakeModules = Readonly<{
   readReviewedFillWakeDisposition: (client: PostIntentPgClient, identity: Record<string, string>, payload: PostIntentWakePayload) => Promise<string>
   deferProtectedReviewedSubmitWake: (client: PostIntentPgClient, payload: PostIntentWakePayload, userId: string, rootTaskId: string) => Promise<{ status: string } | null>
 }>
+type ParkedWakeReadStage = "root_scope" | "application_task" | "dependency_receipt" | "dependency_wait" | "dependency_filler" | "handoff" | "unclassified"
+function parkedWakeReadStage(sql: string): ParkedWakeReadStage {
+  if (sql.includes('FROM "sub_agent_tasks" AS root')) return "root_scope"
+  if (sql.includes('FROM "application_task_events"')) return "dependency_receipt"
+  if (sql.includes('FROM "agent_wait_conditions"')) return "dependency_wait"
+  if (sql.includes('FROM "sub_agent_tasks" AS filler')) return "dependency_filler"
+  if (sql.includes('FROM "application_tasks"')) return "application_task"
+  if (sql.includes('FROM "agent_outbox"')) return "handoff"
+  return "unclassified"
+}
 
 async function provePostIntentParkedWake(client: PostIntentPgClient, scope: PostIntentParkedScope,
-  modules: PostIntentWakeModules): Promise<"parked" | "ordinary" | "blocked" | "handoff_pending" | "unknown"> {
+  modules: PostIntentWakeModules, observeReadStage = false): Promise<"parked" | "ordinary" | "blocked" | "handoff_pending" | "unknown" | `blocked_after_${ParkedWakeReadStage}`> {
   try {
     await client.query("BEGIN")
     await client.query("SET LOCAL statement_timeout = '2000ms'")
@@ -4392,7 +4402,14 @@ async function provePostIntentParkedWake(client: PostIntentPgClient, scope: Post
     await modules.assertWakeupEvent(client, payload)
     const identity = { userId: scope.userId, sessionId: scope.sessionId, fillTurnId: scope.fillTurnId,
       rootTaskId: scope.rootTaskId, applicationTaskId: scope.applicationTaskId, approvalId: scope.approvalId, itemId, toolCallId }
-    const disposition = await modules.readReviewedFillWakeDisposition(client, identity, payload)
+    let lastReadStage: ParkedWakeReadStage = "unclassified"
+    const observedClient: PostIntentPgClient = observeReadStage ? { ...client, query: async (sql, values) => {
+      const result = await client.query(sql, values), stage = parkedWakeReadStage(sql)
+      if (stage !== "unclassified") lastReadStage = stage
+      return result
+    } } : client
+    const disposition = await modules.readReviewedFillWakeDisposition(observedClient, identity, payload)
+    if (observeReadStage && disposition === "blocked") return `blocked_after_${lastReadStage}`
     if (disposition !== "parked") return disposition === "ordinary" || disposition === "blocked" || disposition === "handoff_pending"
       ? disposition : "unknown"
     const deferred = await modules.deferProtectedReviewedSubmitWake(client, payload, scope.userId, scope.rootTaskId)
@@ -4416,7 +4433,7 @@ async function readPostIntentParkedWake(scope: PostIntentParkedScope): Promise<A
     const disposition = await vi.importActual<Pick<PostIntentWakeModules, "readReviewedFillWakeDisposition" | "deferProtectedReviewedSubmitWake">>(
       resolve(workerCwd, "src/runtime/wakeup/reviewed-fill-wake-disposition.ts"))
     client = await pool.connect()
-    return await provePostIntentParkedWake(client, scope, { ...wake, ...settlement, ...disposition })
+    return await provePostIntentParkedWake(client, scope, { ...wake, ...settlement, ...disposition }, true)
   } catch { return "unknown" }
   finally { client?.release(); await pool.end().catch(() => undefined) }
 }
@@ -4471,6 +4488,14 @@ describe("post-intent parked wake proof", () => {
     const { client, modules } = fixture(status)
     expect(await provePostIntentParkedWake(client, scope, modules)).toBe(status === "unexpected" ? "unknown" : status)
     expect(modules.deferProtectedReviewedSubmitWake).not.toHaveBeenCalled()
+  })
+  it("reports only a closed last-read stage for a blocked Worker disposition", async () => {
+    const { client, modules } = fixture("blocked")
+    vi.mocked(modules.readReviewedFillWakeDisposition).mockImplementation(async observed => {
+      await observed.query('SELECT "id" FROM "agent_wait_conditions"')
+      return "blocked"
+    })
+    await expect(provePostIntentParkedWake(client, scope, modules, true)).resolves.toBe("blocked_after_dependency_wait")
   })
   it("rejects an already acknowledged wake and an unavailable deferral", async () => {
     const acknowledged = fixture("parked", { publishedAt: new Date() })
