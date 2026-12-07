@@ -11,6 +11,15 @@ export const REVIEWED_MATERIAL_SOURCE_BOUND = "reviewed_material_source_bound" a
 export const REVIEWED_MATERIAL_SOURCE_BINDING_SCHEMA = "agent-harness.v2.reviewed-material-source-binding.v1" as const
 const BINDING_BODY = "Reviewed material source bound."
 
+type SourceBindingDiagnostic = "binding_event_written" | "handoff_outbox_written" | "tenant_context_missing"
+  | "owner_registration_started" | "owner_registration_accepted"
+
+function diagnoseSourceBinding(category: SourceBindingDiagnostic): void {
+  if (process.env.NODE_ENV === "test" && process.env.AGENT_REVIEWED_APPROVAL_DIAGNOSTICS === "1") {
+    console.info(`reviewed_approval_binding=${category}`)
+  }
+}
+
 type Tx = Prisma.TransactionClient
 type VerifiedSource = Extract<Awaited<ReturnType<typeof readReviewedApplicationReviewDecision>>, { status: "reviewed_approved" }>
 type LockPrefixInput = Readonly<{ approvalId: string; userId: string; sessionId: string }>
@@ -147,6 +156,7 @@ export async function appendReviewedFillSourceBindingInTransaction(
       data: binding as Prisma.InputJsonValue,
     },
   })
+  diagnoseSourceBinding("binding_event_written")
   const handoff = buildReviewedFillHandoffOutboxData({
     userId: approval.userId,
     sessionId: approval.sessionId,
@@ -158,16 +168,20 @@ export async function appendReviewedFillSourceBindingInTransaction(
   const outbox = await tx.agentOutbox.create({
     data: { ...handoff, payload: handoff.payload as Prisma.InputJsonValue }, select: { id: true },
   })
+  diagnoseSourceBinding("handoff_outbox_written")
   if (tenantRlsEnabled()) {
     if (!isTenantContextAuthenticated(approval.userId)) {
+      diagnoseSourceBinding("tenant_context_missing")
       throw new ApprovalStoreError("approval_integrity_error", "Reviewed application handoff owner is unavailable")
     }
+    diagnoseSourceBinding("owner_registration_started")
     const registered = await tx.$queryRaw<Array<{ registered: boolean }>>`
       SELECT app_private.register_reviewed_fill_handoff_owner(${outbox.id}) AS registered
     `
     if (registered.length !== 1 || registered[0]?.registered !== true) {
       throw new ApprovalStoreError("approval_integrity_error", "Reviewed application handoff owner is unavailable")
     }
+    diagnoseSourceBinding("owner_registration_accepted")
   }
 }
 

@@ -207,6 +207,7 @@ export async function decideApproval(db: PrismaClient, input: ApprovalDecisionIn
     if (approval.turnId !== turn.id) throw waitScopeMismatch()
     const content = record(item.content)
     if (content.approvalId !== approval.id || content.toolCallId !== (approval.toolCallId ?? null) || content.scopeHash !== approval.scopeHash) throw waitScopeMismatch()
+    if (approval.type === "review_application" && process.env.NODE_ENV === "test" && process.env.AGENT_REVIEWED_APPROVAL_DIAGNOSTICS === "1") console.info("reviewed_approval_transition=broker_content_accepted")
     return finishWait(tx, {
       sessionId: input.sessionId, userId: input.userId, waitKind: "approval", waitId: input.waitId, itemId, turnId: turn.id,
       taskId: approval.taskId,

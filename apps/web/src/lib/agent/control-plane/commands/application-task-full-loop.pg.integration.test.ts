@@ -3596,7 +3596,16 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         const decision = await (async () => {
           const previous = process.env.AGENT_REVIEWED_APPROVAL_DIAGNOSTICS
           process.env.AGENT_REVIEWED_APPROVAL_DIAGNOSTICS = "1"
-          try { return await approve(label) }
+          try {
+            const response = await approve(label)
+            if (response.status !== 202) {
+              const body = await jsonResponse(response.clone()).catch(() => ({}))
+              const allowed = new Set(["wait_not_found", "wait_not_pending", "wait_scope_mismatch", "wait_revision_mismatch", "wait_expired", "wait_invalid_answer", "wait_invalid_command"])
+              const code = typeof body.code === "string" && allowed.has(body.code) ? body.code : "unavailable"
+              console.info(`reviewed_approval_http=${code}`)
+            }
+            return response
+          }
           finally {
             if (previous === undefined) delete process.env.AGENT_REVIEWED_APPROVAL_DIAGNOSTICS
             else process.env.AGENT_REVIEWED_APPROVAL_DIAGNOSTICS = previous
