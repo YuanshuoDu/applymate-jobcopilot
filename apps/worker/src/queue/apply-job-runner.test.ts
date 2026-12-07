@@ -137,6 +137,24 @@ describe("submit context admission before the browser and legacy materials", () 
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it("clears the deadline when browser work is rejected", async () => {
+    const refusal = new Error("synthetic browser refusal");
+    mocks.runBrowser.mockRejectedValueOnce(refusal);
+
+    await expect(process(job)).rejects.toBe(refusal);
+    expect(mocks.failure).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("clears the deadline when browser work resolves after a stop", async () => {
+    mocks.runBrowser.mockResolvedValueOnce({ status: "failed", turns: 0, durationMs: 0,
+      error: "Agent turn was stopped before the application submission request started.", log: [] });
+
+    await expect(process(job)).resolves.toBeUndefined();
+    expect(mocks.finalize).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it("injects a reviewed transport only after the claimed, server-owned attempt is loaded", async () => {
     const protect = vi.fn(async () => null);
     const createTransport = vi.fn(() => protect);
