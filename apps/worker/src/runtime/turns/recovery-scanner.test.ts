@@ -58,11 +58,15 @@ function pool(rows: unknown[] = [], sessionStatus: string | null = "running", qu
         return open ? { rows: page, rowCount: page.length } : { rows: [], rowCount: 0 }
       }
       if (sql.includes('SELECT session."id" FROM "agent_sessions" AS session') && sql.includes("FOR UPDATE")) {
-        const matches = String(params?.[0]) === "session_1" && String(params?.[1]) === "user_1"
+        const ownerScoped = sql.includes('session."userId" = $2')
+        const matches = String(params?.[0]) === "session_1"
+          && (ownerScoped ? String(params?.[1]) === "user_1" : params?.length === 1)
         return open && matches ? { rows: [{ id: "session_1" }], rowCount: 1 } : { rows: [], rowCount: 0 }
       }
       if (sql.includes('SELECT "id" FROM "agent_sessions"') && sql.includes("FOR UPDATE")) {
-        const matches = String(params?.[0]) === "session_1" && String(params?.[1]) === "user_1"
+        const ownerScoped = sql.includes('"userId" = $2')
+        const matches = String(params?.[0]) === "session_1"
+          && (ownerScoped ? String(params?.[1]) === "user_1" : params?.length === 1)
         return open && matches ? { rows: [{ id: "session_1" }], rowCount: 1 } : { rows: [], rowCount: 0 }
       }
       if (sql.includes('SELECT dispatch."id", dispatch."aggregateId", dispatch."payload", dispatch."attemptCount", session."userId"')) {
@@ -232,6 +236,7 @@ describe("Turn recovery scanner", () => {
     const pendingCanonical = {
       ...publishedLegacy,
       aggregateId: "session_1",
+      userId: "user_1",
       payload: { turnId: "turn_1", sessionId: "session_1", ownerId: "recovery-owner" },
       attemptCount: 2,
       publishedAt: null,
@@ -285,7 +290,10 @@ describe("Turn recovery scanner", () => {
     ["aggregate/payload session mismatch", { turnId: "turn_1", sessionId: "session_2", ownerId: "owner_1" }, [{ id: "turn_1" }]],
     ["turn/session mismatch", { turnId: "turn_other", sessionId: "session_1", ownerId: "owner_1" }, []],
   ] as const)("quarantines a poisoned %s dispatch without queueing it", async (_kind, payload, lineageRows) => {
-    const fake = pool([{ id: "outbox_poison", aggregateId: "session_1", payload }], "running", [], [], lineageRows)
+    const fake = pool([{
+      id: "outbox_poison", aggregateId: "session_1", userId: "user_1", topic: "agent.turn.dispatch",
+      payload, publishedAt: null, attemptCount: 0,
+    }], "running", [], [], lineageRows)
     const queue = { add: vi.fn() }
 
     await expect(dispatchPendingTurnOutbox(fake.pool, queue)).resolves.toBe(0)
@@ -324,7 +332,9 @@ describe("Turn recovery scanner", () => {
           return matches ? { rows: [{ id: "dispatch_1", aggregateId: "session_1", userId: "user_1" }], rowCount: 1 } : { rows: [], rowCount: 0 }
         }
         if (sql.includes('SELECT session."id" FROM "agent_sessions" AS session') && sql.includes("FOR UPDATE")) {
-          const matches = params?.[0] === "session_1" && params[1] === "user_1"
+          const ownerScoped = sql.includes('session."userId" = $2')
+          const matches = params?.[0] === "session_1"
+            && (ownerScoped ? params[1] === "user_1" : params.length === 1)
           return matches ? { rows: [{ id: "session_1" }], rowCount: 1 } : { rows: [], rowCount: 0 }
         }
         if (sql.includes('SELECT "id" FROM "agent_sessions"') && sql.includes("FOR UPDATE")) {
@@ -380,7 +390,10 @@ describe("Turn recovery scanner", () => {
   })
 
   it("re-enqueues pending DB intents with a deterministic BullMQ job id", async () => {
-    const fake = pool([{ id: "outbox_1", payload: { turnId: "turn_1", sessionId: "session_1", ownerId: "owner_1" }, attemptCount: 4 }])
+    const fake = pool([{
+      id: "outbox_1", aggregateId: "session_1", userId: "user_1", topic: "agent.turn.dispatch",
+      payload: { turnId: "turn_1", sessionId: "session_1", ownerId: "owner_1" }, attemptCount: 4, publishedAt: null,
+    }])
     const queue = { add: vi.fn().mockResolvedValue({ id: turnJobId("turn_1") }) }
     await dispatchPendingTurnOutbox(fake.pool, queue)
     const outboxScan = fake.calls.find(([sql]) => sql.includes('FROM "agent_outbox" AS dispatch') && sql.includes('SELECT dispatch."id"'))?.[0] ?? ""
@@ -391,7 +404,10 @@ describe("Turn recovery scanner", () => {
   })
 
   it("records queue add failures without publishing the outbox row", async () => {
-    const fake = pool([{ id: "outbox_1", payload: { turnId: "turn_1", sessionId: "session_1", ownerId: "owner_1" }, attemptCount: 4 }])
+    const fake = pool([{
+      id: "outbox_1", aggregateId: "session_1", userId: "user_1", topic: "agent.turn.dispatch",
+      payload: { turnId: "turn_1", sessionId: "session_1", ownerId: "owner_1" }, attemptCount: 4, publishedAt: null,
+    }])
     const queue = { add: vi.fn().mockRejectedValue(new Error("redis unavailable")) }
     await expect(dispatchPendingTurnOutbox(fake.pool, queue)).rejects.toThrow("redis unavailable")
     const failure = fake.calls.find(([sql]) => sql.includes('SET "attemptCount" = "attemptCount" + 1'))
@@ -488,7 +504,10 @@ describe("Turn recovery scanner", () => {
   })
 
   it.each(["aborted", "archived", null] as const)("does not reclaim, repair, or queue a %s session", async (sessionStatus) => {
-    const fake = pool([{ id: "outbox_1", payload: { turnId: "turn_1", sessionId: "session_1", ownerId: "owner_1" } }], sessionStatus)
+    const fake = pool([{
+      id: "outbox_1", aggregateId: "session_1", userId: "user_1", topic: "agent.turn.dispatch",
+      payload: { turnId: "turn_1", sessionId: "session_1", ownerId: "owner_1" }, publishedAt: null,
+    }], sessionStatus)
     const queue = { add: vi.fn() }
     const report = await recoverTurnQueue(fake.pool, queue, "owner_1", new Date("2026-09-01T00:00:00.000Z"))
 
@@ -521,7 +540,10 @@ describe("Turn recovery scanner", () => {
   })
 
   it.each(["running", "paused", "waiting_for_user"] as const)("keeps recovery compatible with an open %s session", async (sessionStatus) => {
-    const fake = pool([{ id: "dispatch_1", payload: { turnId: "turn_1", sessionId: "session_1", ownerId: "owner_1" } }], sessionStatus, [{ id: "turn_1", sessionId: "session_1" }])
+    const fake = pool([{
+      id: "dispatch_1", aggregateId: "session_1", userId: "user_1", topic: "agent.turn.dispatch",
+      payload: { turnId: "turn_1", sessionId: "session_1", ownerId: "owner_1" }, publishedAt: null,
+    }], sessionStatus, [{ id: "turn_1", sessionId: "session_1" }])
     const queue = { add: vi.fn().mockResolvedValue(undefined) }
     const report = await recoverTurnQueue(fake.pool, queue, "owner_1", new Date("2026-09-01T00:00:00.000Z"))
 
