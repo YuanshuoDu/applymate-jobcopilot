@@ -1198,6 +1198,8 @@ const bootstrapLinkTopic = "agent.root-task-history.owner-build.bootstrap-contin
 const ownerBuildMarkers = new Set([
   "OWNER_BUILD_READY", "OWNER_BUILD_PROBE_ARMED", "OWNER_BUILD_CAPTURED", "OWNER_BUILD_PLAN_ACCEPTED", "OWNER_BUILD_REPLAYED", "OWNER_BUILD_CLOSED",
   "OWNER_BUILD_NOMINATOR_ATTESTED", "OWNER_BUILD_NOMINATION_HELD", "OWNER_BUILD_COLD_ARMED", "OWNER_BUILD_COLD_HISTORY_UNAVAILABLE",
+  "OWNER_BUILD_REPLAY_SOURCE_READ_ARMED", "OWNER_BUILD_REPLAY_SOURCE_READ_HELD", "OWNER_BUILD_LOCKED_REQUEST_NO_HISTORY",
+  "OWNER_BUILD_PROBE_IDENTITY_BOUND",
   "OWNER_BUILD_PROBE_MODEL_SELECTED", "OWNER_BUILD_PROBE_MODEL_NOT_SELECTED", "OWNER_BUILD_CAPTURE_FAILED", "OWNER_BUILD_CHILD_RESULT_VERIFIED",
   "OWNER_BUILD_CHILD_WAIT_ISSUED", "OWNER_BUILD_CHILD_WAIT_REPLY_SEEN", "OWNER_BUILD_CHILD_WAIT_RESUMED_RESULT_SEEN",
   "OWNER_BUILD_CHILD_RESULT_PAGE_REQUESTED", "OWNER_BUILD_CHILD_RESULT_PAGE_VERIFIED",
@@ -1296,9 +1298,15 @@ function buildWitnessExited({ process }: BuildWitnessWorker): boolean {
   return process.exitCode !== null || process.signalCode !== null
 }
 function buildWitnessCommand(worker: BuildWitnessWorker,
-  command: "arm-probe" | "resume-probe" | "resume-plan-replay" | "arm-cold" | "release-nomination" | "shutdown"): void {
+  command: "arm-probe" | "resume-probe" | "resume-plan-replay" | "arm-cold" | "hold-replay-source-read"
+    | "release-replay-source-read" | "release-nomination" | "shutdown"): void {
   ownerBuildCheck(worker.process.stdin?.writable && !buildWitnessExited(worker), "worker_command_channel")
   worker.process.stdin!.write(command + "\n")
+}
+function bindBuildWitnessProbeIdentity(worker: BuildWitnessWorker, identity: { turnId: string; rootTaskId: string }): void {
+  ownerBuildCheck(worker.process.stdin?.writable && !buildWitnessExited(worker)
+    && identity.turnId.length > 0 && identity.rootTaskId.length > 0, "worker_probe_identity_channel")
+  worker.process.stdin!.write("bind-probe-identity " + JSON.stringify(identity) + "\n")
 }
 
 async function waitForOwnerBuild<T>(predicate: string, read: () => Promise<T | undefined>,
@@ -1313,8 +1321,8 @@ async function waitForOwnerBuild<T>(predicate: string, read: () => Promise<T | u
   throw new OwnerBuildWitnessError(predicate + "_timeout")
 }
 
-async function ownerBuildMarker(worker: BuildWitnessWorker, marker: string): Promise<void> {
-  await waitForOwnerBuild(marker, async () => worker.markers.has(marker) ? true : undefined, worker)
+async function ownerBuildMarker(worker: BuildWitnessWorker, marker: string, durationMs = 20_000): Promise<void> {
+  await waitForOwnerBuild(marker, async () => worker.markers.has(marker) ? true : undefined, worker, durationMs)
 }
 
 const probeTurnStatuses = new Set(["queued", "in_progress", "waiting_for_dependency", "waiting_for_user", "waiting_for_approval",
@@ -2739,6 +2747,9 @@ async function runOwnerBuildRestartWitness(): Promise<void> {
     const setReplayStage = (phase: string) => { stage = "replay_lock_contention:" + phase }
     const replayAnchor = { ...probe, rootTaskId: original.snapshot.taskId }
     const replayStepId = await readNativeProbeStreamingStepId(observer, probe, replayAnchor.rootTaskId)
+    setReplayStage("bind_probe_identity")
+    bindBuildWitnessProbeIdentity(workerB, { turnId: replayAnchor.turnId, rootTaskId: replayAnchor.rootTaskId })
+    await ownerBuildMarker(workerB, "OWNER_BUILD_PROBE_IDENTITY_BOUND")
     const blockedReplay = await withBusyOwnerBuildGraph(observer, [source.rootTaskId, retained.rootTaskId], () =>
       revalidateNativeOwnerBuildReplay(observer, replayAnchor, replayStepId, original, [source, retained],
         phase => setReplayStage("blocked_" + phase)), phase => setReplayStage("blocked_" + phase))
@@ -2759,9 +2770,17 @@ async function runOwnerBuildRestartWitness(): Promise<void> {
     setReplayStage("unlocked_result")
     ownerBuildCheck(unlockedReplay.length === original.snapshot.payload.outcomes.length
       && unlockedReplay.every(value => value.sourceSessionDiffers === true), "replay_after_unlock_unproved")
-    stage = "park_for_snapshot_restart"
+    stage = "replay_lock_contention:worker_request_under_lock"
+    buildWitnessCommand(workerB, "hold-replay-source-read")
+    await ownerBuildMarker(workerB, "OWNER_BUILD_REPLAY_SOURCE_READ_ARMED")
     buildWitnessCommand(workerB, "resume-probe")
-    await ownerBuildMarker(workerB, "OWNER_BUILD_PLAN_ACCEPTED")
+    await ownerBuildMarker(workerB, "OWNER_BUILD_REPLAY_SOURCE_READ_HELD", 5_000)
+    await withBusyOwnerBuildGraph(observer, [source.rootTaskId, retained.rootTaskId], async () => {
+      buildWitnessCommand(workerB, "release-replay-source-read")
+      await ownerBuildMarker(workerB, "OWNER_BUILD_PLAN_ACCEPTED", 5_000)
+      await ownerBuildMarker(workerB, "OWNER_BUILD_LOCKED_REQUEST_NO_HISTORY", 5_000)
+    }, phase => setReplayStage("worker_" + phase))
+    stage = "park_for_snapshot_restart"
     const sourceAnalyst = sourceChildren.dispatches[0]
     ownerBuildCheck(sourceAnalyst, "source_analyst_identity_missing")
     const plan = await readOwnerBuildPlannerPlan(observer, probe, sourceAnalyst.taskId)
