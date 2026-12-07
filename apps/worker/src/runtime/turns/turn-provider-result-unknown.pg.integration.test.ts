@@ -162,6 +162,62 @@ function completedBatchFailureDiagnostic(stage: string, error: unknown, initial:
     children: [safeCompletedBatchChildDiagnostic("initial", initial), safeCompletedBatchChildDiagnostic("recovery", recovery)],
   }
 }
+function safeCompletedToolStartCounts(value: unknown) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return { status: "unavailable" as const }
+  const row = value as Record<string, unknown>
+  const count = (entry: unknown): number | null => {
+    const parsed = typeof entry === "number" ? entry : typeof entry === "string" && /^\d{1,4}$/.test(entry) ? Number(entry) : NaN
+    return Number.isSafeInteger(parsed) && parsed >= 0 && parsed <= 1024 ? parsed : null
+  }
+  const expectedCallItems = count(row.expectedCallItems), stepStarts = count(row.stepStarts)
+  const correlationStarts = count(row.correlationStarts), itemStarts = count(row.itemStarts)
+  const keyStarts = count(row.keyStarts), distinctEvents = count(row.distinctEvents)
+  const distinctItems = count(row.distinctItems), distinctCorrelations = count(row.distinctCorrelations)
+  if (expectedCallItems === null || stepStarts === null || correlationStarts === null || itemStarts === null || keyStarts === null
+    || distinctEvents === null || distinctItems === null || distinctCorrelations === null)
+    return { status: "invalid" as const }
+  return { status: "available" as const, expectedCallItems, stepStarts, correlationStarts, itemStarts, keyStarts,
+    distinctEvents, distinctItems, distinctCorrelations }
+}
+function completedToolStartCandidates<T extends { type: string; itemId: string | null; correlationId: string | null }>(
+  events: readonly T[], expectedCallItemIds: ReadonlySet<string>, callId: string,
+): readonly T[] {
+  return events.filter(event => event.type === "tool_call.started"
+    && (event.correlationId === callId || expectedCallItemIds.has(event.itemId ?? "")))
+}
+async function readCompletedToolStartCounts(pool: Pool, scope: { userId: string; sessionId: string; turnId: string; rootTaskId: string; stepId: string }) {
+  try {
+    const result = await pool.query(`WITH expected_call AS (
+        SELECT item."id" FROM "agent_items" AS item
+        JOIN "agent_sessions" AS item_session ON item_session."id"=item."sessionId" AND item_session."userId"=$6
+        JOIN "agent_turns" AS item_turn ON item_turn."id"=item."turnId" AND item_turn."sessionId"=item."sessionId"
+          AND item_turn."userId"=$6 AND item_turn."rootTaskId"=$3
+        JOIN "agent_steps" AS expected_step ON expected_step."id"=item."stepId" AND expected_step."sessionId"=item."sessionId"
+          AND expected_step."turnId"=item."turnId" AND expected_step."taskId"=$3 AND expected_step."attempt"=1
+        WHERE item."sessionId"=$1 AND item."turnId"=$2 AND item."taskId"=$3 AND item."stepId"=$4
+          AND item."type"='tool_call' AND item."content"->>'toolCallId'=$5
+      ), candidate_start AS (
+        SELECT event."id", event."itemId", event."correlationId", event."idempotencyKey", item."stepId" AS "eventItemStepId"
+        FROM "agent_events" AS event LEFT JOIN "agent_items" AS item ON item."id"=event."itemId"
+          AND item."sessionId"=event."sessionId" AND item."turnId"=event."turnId" AND item."taskId"=$3
+        JOIN "agent_sessions" AS event_session ON event_session."id"=event."sessionId" AND event_session."userId"=$6
+        JOIN "agent_turns" AS event_turn ON event_turn."id"=event."turnId" AND event_turn."sessionId"=event."sessionId"
+          AND event_turn."userId"=$6 AND event_turn."rootTaskId"=$3
+        WHERE event."sessionId"=$1 AND event."turnId"=$2 AND (event."taskId" IS NULL OR event."taskId"=$3)
+          AND event."type"='tool_call.started'
+          AND (event."correlationId"=$5 OR event."itemId" IN (SELECT "id" FROM expected_call))
+      )
+      SELECT (SELECT COUNT(*)::int FROM expected_call) AS "expectedCallItems",
+        COUNT(*) FILTER (WHERE "eventItemStepId"=$4)::int AS "stepStarts",
+        COUNT(*) FILTER (WHERE "correlationId"=$5)::int AS "correlationStarts",
+        COUNT(*) FILTER (WHERE "itemId" IN (SELECT "id" FROM expected_call))::int AS "itemStarts",
+        COUNT(*) FILTER (WHERE "idempotencyKey"=('turn:' || $2 || ':event:tool-started:' || $5))::int AS "keyStarts",
+        COUNT(DISTINCT "id")::int AS "distinctEvents", COUNT(DISTINCT "itemId")::int AS "distinctItems",
+        COUNT(DISTINCT "correlationId")::int AS "distinctCorrelations" FROM candidate_start`,
+    [scope.sessionId, scope.turnId, scope.rootTaskId, scope.stepId, "completed-discovery-list", scope.userId])
+    return safeCompletedToolStartCounts(result.rows[0])
+  } catch { return { status: "unavailable" as const } }
+}
 type Prisma = { $disconnect(): Promise<void> }
 type Start = { start(input: { sessionId: string; userId: string; clientMessageId: string; source: "user"; objective: string;
   content: readonly { type: "text"; text: string }[]; verificationRequirements: { schemaVersion: "agent-harness.v2.objective-requirements.v1";
@@ -304,6 +360,26 @@ async function waitForExpiry(pool: Pool, turnId: string): Promise<void> {
 }
 
 describe("completed provider tool batch failure diagnostics", () => {
+  it("matches only the expected tool-call item or correlation in the candidate projection", () => {
+    const events = [
+      { type: "tool_call.started", itemId: "target-call-item", correlationId: "wrong-correlation" },
+      { type: "tool_call.started", itemId: "prior-step-item", correlationId: "completed-discovery-list" },
+      { type: "tool_call.started", itemId: "other-call-item", correlationId: "other-call", stepId: "current-step" },
+      { type: "tool_call.completed", itemId: "target-call-item", correlationId: "completed-discovery-list" },
+    ]
+    expect(completedToolStartCandidates(events, new Set(["target-call-item"]), "completed-discovery-list")).toEqual(events.slice(0, 2))
+  })
+
+  it("projects only bounded tool-start counts and drops unexpected row values", () => {
+    expect(safeCompletedToolStartCounts({ expectedCallItems: "1", stepStarts: "2", correlationStarts: "2", itemStarts: "1",
+      keyStarts: "1", distinctEvents: "2", distinctItems: "2", distinctCorrelations: "1", privateId: "do-not-print" })).toEqual({
+      status: "available", expectedCallItems: 1, stepStarts: 2, correlationStarts: 2, itemStarts: 1,
+      keyStarts: 1, distinctEvents: 2, distinctItems: 2, distinctCorrelations: 1,
+    })
+    expect(safeCompletedToolStartCounts({ expectedCallItems: "99999" })).toEqual({ status: "invalid" })
+    expect(JSON.stringify(safeCompletedToolStartCounts({ privateId: "private-user-id" }))).not.toContain("private-user-id")
+  })
+
   it("prints only allowlisted causal item query categories through the fixture reporter", async () => {
     const supportPath: string = "./turn-provider-result-unknown-process.fixture-support.mjs"
     const support = await import(supportPath) as unknown as {
@@ -370,6 +446,21 @@ describe("completed provider tool batch failure diagnostics", () => {
       expect(pooledClient.query).toBe(originalQuery)
       expect(pooledClient.release).toBe(originalRelease)
     } finally { output.mockRestore() }
+  })
+
+  it("queries the exact owner scope and production tool-start candidate predicate", async () => {
+    const query = vi.fn(async (_sql: string, _values?: readonly unknown[]) => ({ rows: [{ expectedCallItems: 1, stepStarts: 1, correlationStarts: 1, itemStarts: 1,
+      keyStarts: 1, distinctEvents: 1, distinctItems: 1, distinctCorrelations: 1 }] }))
+    const scope = { userId: "diagnostic-user", sessionId: "diagnostic-session", turnId: "diagnostic-turn",
+      rootTaskId: "diagnostic-root", stepId: "diagnostic-step" }
+    expect(await readCompletedToolStartCounts({ query } as unknown as Pool, scope)).toMatchObject({ status: "available", stepStarts: 1 })
+    const [sql, values] = query.mock.calls[0]!
+    expect(sql).toContain('(event."correlationId"=$5 OR event."itemId" IN (SELECT "id" FROM expected_call))')
+    expect(sql).not.toContain('OR item."stepId"=$4')
+    expect(sql).toContain('event_turn."rootTaskId"=$3')
+    expect(sql).toContain('item_turn."rootTaskId"=$3')
+    expect(sql).toContain('expected_step."taskId"=$3 AND expected_step."attempt"=1')
+    expect(values).toEqual([scope.sessionId, scope.turnId, scope.rootTaskId, scope.stepId, "completed-discovery-list", scope.userId])
   })
 
   it("keeps failure reports to fixed stage, error-name, SQLSTATE classes, and bounded worker phases", () => {
@@ -753,6 +844,7 @@ describeWithPostgres("provider-unknown recovery before Root rebind on disposable
     const queued: TurnJobPayload[] = []
     const queue = { add: async (_name: string, payload: TurnJobPayload) => { queued.push(payload) }, getJobState: async () => "unknown" as const }
     let first: Child | undefined, second: Child | undefined, fixtureCreated = false
+    let diagnosticScope: { userId: string; sessionId: string; turnId: string; rootTaskId: string; stepId: string } | undefined
     let phase = "user_row_write"
     try {
       await pool.query(`INSERT INTO "User" ("id", "email", "updatedAt") VALUES ($1, $2, CURRENT_TIMESTAMP)`,
@@ -868,6 +960,7 @@ describeWithPostgres("provider-unknown recovery before Root rebind on disposable
       phase = "cut_assertions"
       expect(cut.rows).toHaveLength(1)
       const persisted = cut.rows[0]!
+      diagnosticScope = { userId, sessionId, turnId: started.turnId, rootTaskId: persisted.rootTaskId, stepId: persisted.stepId }
       expect(persisted).toMatchObject({ rootTaskId: expect.any(String), stepStatus: "streaming", finishReason: null,
         inputTokens: 0, outputTokens: 0, cost: 0, starts: "1", completions: "1", usages: "1",
         callItems: "1", resultItems: "1", callRevision: 1, resultRevision: 1,
@@ -958,7 +1051,10 @@ describeWithPostgres("provider-unknown recovery before Root rebind on disposable
       await waitForExit(second, 10_000, "recovery-worker-terminalized")
     } catch (error) {
       if (process.env.CI === "true") {
-        process.stdout.write(`P3_PROVIDER_UNKNOWN_TEST_FAILURE ${JSON.stringify(completedBatchFailureDiagnostic(phase, error, first, second))}\n`)
+        const diagnostic = completedBatchFailureDiagnostic(phase, error, first, second)
+        const toolStarts = phase === "recovery_worker_start" && diagnosticScope
+          ? await readCompletedToolStartCounts(pool, diagnosticScope) : { status: "not_applicable" }
+        process.stdout.write(`P3_PROVIDER_UNKNOWN_TEST_FAILURE ${JSON.stringify({ ...diagnostic, persistedToolStarts: toolStarts })}\n`)
       }
       throw error
     } finally {
