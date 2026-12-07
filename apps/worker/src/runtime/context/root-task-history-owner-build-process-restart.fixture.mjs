@@ -123,10 +123,11 @@ function modelFactory(input, control, reads) {
         else yield { type: "tool_call_completed", callId: "owner-build-list", name: "agent.list", arguments: {} }
       } else {
         if (probe && !planReplayed) {
-          const lockedFullReplay = input.mode === "native-v3-b" && reads.lockedRemovedSource && reads.lockedRetainedSource
+          const identity = control.probeIdentity?.()
+          const lockedFullReplay = input.mode === "native-v3-b" && reads.lockedRemovedSource && reads.lockedRetainedSource && identity
           const replayMatches = () => control.phase() === "replay" && !reads.replay
             && (input.historyScope ? lockedFullReplay
-              ? request.metadata?.turnId === input.probeTurnId && request.metadata?.taskId === input.probeRootTaskId
+              ? request.metadata?.turnId === identity.turnId && request.metadata?.taskId === identity.rootTaskId
                 && historyFrames(request).length === 0 && !JSON.stringify(request.messages).includes("OWNER_BUILD_SOURCE_PRIVATE")
               : reads.removedSourceRechecked && reads.retainedSourceRechecked && JSON.stringify(historyFrames(request)) === original
               : input.mode === "native-v3-b"
