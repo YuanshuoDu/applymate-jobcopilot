@@ -4,7 +4,7 @@ import type { LeasePool } from "./lease.js"
 import { dispatchPendingTurnOutbox } from "./recovery-scanner-delivery.js"
 import { TURN_DISPATCH_LINEAGE_ERROR, turnJobId } from "./recovery-scanner-common.js"
 
-type TestRow = { id: string; aggregateId: string; userId: string; payload: unknown; attemptCount: number; publishedAt?: Date | null; lastError?: string | null }
+type TestRow = { id: string; aggregateId: string; userId: string; topic?: string; payload: unknown; attemptCount: number; publishedAt?: Date | null; lastError?: string | null }
 type TestTurn = { id: string; source: string; executionMode: string | null }
 
 function makeHarness(input: {
@@ -22,17 +22,27 @@ function makeHarness(input: {
       calls.push([sql, params])
       if (sql.includes("has_function_privilege")) return { rows: [{ enabled: input.capability === true }], rowCount: 1 }
       if (sql.includes("agent_turn_dispatch_private_source_page_v1($1)")) {
-        return { rows: candidates.map(({ id, aggregateId, userId }) => ({ id, aggregateId, userId })), rowCount: candidates.length }
+        const page = candidates.filter(candidate => candidate.topic === "agent.turn.dispatch")
+          .slice(0, Math.max(0, Number(params?.[0]) || 0)).map(({ id, aggregateId, userId }) => ({ id, aggregateId, userId }))
+        return { rows: page, rowCount: page.length }
       }
       if (sql.includes('ORDER BY dispatch."createdAt" ASC')) {
-        return { rows: candidates.map(({ id, aggregateId, userId }) => ({ id, aggregateId, userId })), rowCount: candidates.length }
+        const page = sql.includes('SELECT dispatch."id", dispatch."aggregateId", session."userId"')
+          ? candidates.filter(candidate => candidate.topic === params?.[0])
+          .slice(0, Math.max(0, Number(params?.[1]) || 0)).map(({ id, aggregateId, userId }) => ({ id, aggregateId, userId }))
+          : []
+        return { rows: page, rowCount: page.length }
       }
       if (sql.includes("set_config('app.user_id'")) return { rows: [{ set_config: params?.[0] }], rowCount: 1 }
-      if (sql.includes('SELECT session."id" FROM "agent_sessions"')) {
-        return { rows: input.sessionExists === false ? [] : [{ id: params?.[0] }], rowCount: input.sessionExists === false ? 0 : 1 }
+      if ((sql.includes('SELECT session."id" FROM "agent_sessions"') || sql.includes('SELECT "id" FROM "agent_sessions"'))
+        && sql.includes("FOR UPDATE")) {
+        const owned = input.sessionExists !== false && rows.some(candidate => candidate.aggregateId === params?.[0]
+          && candidate.userId === params?.[1])
+        return { rows: owned ? [{ id: params?.[0] }] : [], rowCount: owned ? 1 : 0 }
       }
-      if (sql.includes('SELECT dispatch."id", dispatch."aggregateId", dispatch."payload"')) {
+      if (sql.includes('SELECT dispatch."id", dispatch."aggregateId", dispatch."payload", dispatch."attemptCount", session."userId"')) {
         const row = rows.find(candidate => candidate.id === params?.[0] && candidate.aggregateId === params?.[1]
+          && candidate.topic === params?.[2]
           && candidate.userId === params?.[3] && candidate.publishedAt == null)
         return { rows: row ? [row] : [], rowCount: row ? 1 : 0 }
       }
@@ -41,7 +51,10 @@ function makeHarness(input: {
       }
       if (sql.includes('INSERT INTO "agent_outbox"')) return { rows: [], rowCount: 1 }
       if (sql.includes('SET "publishedAt" = CURRENT_TIMESTAMP, "attemptCount"')) {
-        const row = rows.find(candidate => candidate.id === params?.[0] && candidate.aggregateId === params?.[1])
+        const row = sql.includes('WHERE "id" = $1 AND "aggregateId" = $2 AND "topic" = $3 AND "publishedAt" IS NULL')
+          ? rows.find(candidate => candidate.id === params?.[0] && candidate.aggregateId === params?.[1]
+            && candidate.topic === params?.[2] && candidate.publishedAt == null)
+          : undefined
         if (row) { row.publishedAt = new Date("2026-10-19T09:00:00Z"); row.attemptCount += 1; row.lastError = null }
         return { rows: [], rowCount: row ? 1 : 0 }
       }
@@ -66,6 +79,7 @@ function makeHarness(input: {
 
 const validRow = (overrides: Partial<TestRow> = {}): TestRow => ({
   id: "outbox-1", aggregateId: "session-1", userId: "user-1",
+  topic: "agent.turn.dispatch",
   payload: { turnId: "turn-1", sessionId: "session-1", ownerId: "owner-1" }, attemptCount: 0, publishedAt: null,
   ...overrides,
 })
@@ -103,6 +117,24 @@ describe("recovery scanner queue delivery", () => {
     expect(recheck?.[0]).toContain('dispatch."id" = $1 AND dispatch."aggregateId" = $2')
     expect(recheck?.[1]).toEqual(["outbox-1", "session-1", "agent.turn.dispatch", "user-1"])
     expect(Object.keys({ id: row.id, aggregateId: row.aggregateId, userId: row.userId })).toEqual(["id", "aggregateId", "userId"])
+  })
+
+  it("caps the fallback identity page at the same dispatch batch bound", async () => {
+    const h = makeHarness({ rows: [validRow()] })
+
+    await expect(dispatchPendingTurnOutbox(h.pool, h.queue, 100)).resolves.toBe(1)
+
+    const page = h.calls.find(([sql]) => sql.includes('ORDER BY dispatch."createdAt" ASC'))
+    expect(page?.[1]).toEqual(["agent.turn.dispatch", 50])
+  })
+
+  it("does not treat a dispatch identity without its exact topic as eligible", async () => {
+    const row = validRow()
+    delete row.topic
+    const h = makeHarness({ rows: [row] })
+
+    await expect(dispatchPendingTurnOutbox(h.pool, h.queue)).resolves.toBe(0)
+    expect(h.queue.add).not.toHaveBeenCalled()
   })
 
   it("does not fall back or queue when the capability identity no longer has the exact owned session", async () => {

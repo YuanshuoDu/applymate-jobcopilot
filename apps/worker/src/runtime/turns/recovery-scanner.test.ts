@@ -42,22 +42,47 @@ function pool(rows: unknown[] = [], sessionStatus: string | null = "running", qu
       if (sql.includes('WHERE turn."id" = $1') && sql.includes("FOR UPDATE OF turn, session")) return { rows: lineageRows, rowCount: lineageRows.length }
       if (sql.includes('WHERE turn."id" = $1') && sql.includes("FOR UPDATE OF turn, turnSession")) return { rows: lineageRows, rowCount: lineageRows.length }
       if (sql.includes('ORDER BY dispatch."createdAt" ASC')) {
+        if (!sql.includes('SELECT dispatch."id", dispatch."aggregateId", session."userId"')) return { rows: [], rowCount: 0 }
         const identities = rows.flatMap(value => {
           const row = record(value)
-          return typeof row?.id === "string" ? [{
+          const aggregateId = row?.aggregateId
+          const userId = row?.userId
+          return typeof row?.id === "string" && String(params?.[0]) === "agent.turn.dispatch"
+            && row.topic === params?.[0] && aggregateId === "session_1" && userId === "user_1" && row.publishedAt == null ? [{
             id: row.id,
-            aggregateId: typeof row.aggregateId === "string" ? row.aggregateId : "session_1",
-            userId: typeof row.userId === "string" ? row.userId : "user_1",
+            aggregateId,
+            userId,
           }] : []
         })
-        return open ? { rows: identities, rowCount: identities.length } : { rows: [], rowCount: 0 }
+        const page = identities.slice(0, Math.max(0, Number(params?.[1]) || 0))
+        return open ? { rows: page, rowCount: page.length } : { rows: [], rowCount: 0 }
+      }
+      if (sql.includes('SELECT session."id" FROM "agent_sessions" AS session') && sql.includes("FOR UPDATE")) {
+        const matches = String(params?.[0]) === "session_1" && String(params?.[1]) === "user_1"
+        return open && matches ? { rows: [{ id: "session_1" }], rowCount: 1 } : { rows: [], rowCount: 0 }
+      }
+      if (sql.includes('SELECT "id" FROM "agent_sessions"') && sql.includes("FOR UPDATE")) {
+        const matches = String(params?.[0]) === "session_1" && String(params?.[1]) === "user_1"
+        return open && matches ? { rows: [{ id: "session_1" }], rowCount: 1 } : { rows: [], rowCount: 0 }
       }
       if (sql.includes('SELECT dispatch."id", dispatch."aggregateId", dispatch."payload", dispatch."attemptCount", session."userId"')) {
-        const scopedRows = rows.map(value => {
+        const scopedRows = rows.flatMap(value => {
           const row = record(value) ?? {}
-          return { ...row, aggregateId: typeof row.aggregateId === "string" ? row.aggregateId : "session_1", userId: typeof row.userId === "string" ? row.userId : "user_1" }
+          const matches = String(row.id) === String(params?.[0]) && row.aggregateId === String(params?.[1])
+            && row.topic === params?.[2] && row.userId === String(params?.[3]) && row.publishedAt == null
+          return matches ? [row] : []
         })
         return open ? { rows: scopedRows, rowCount: scopedRows.length } : { rows: [], rowCount: 0 }
+      }
+      if (sql.includes('SELECT dispatch."id" FROM "agent_outbox" AS dispatch')
+        && sql.includes('dispatch."aggregateId" = $2') && sql.includes('dispatch."topic" = $3')
+        && sql.includes('dispatch."publishedAt" IS NULL')) {
+        const matches = rows.some(value => {
+          const row = record(value) ?? {}
+          return String(row.id) === String(params?.[0]) && row.aggregateId === String(params?.[1])
+            && row.topic === params?.[2] && row.publishedAt == null
+        })
+        return open && matches ? { rows: [{ id: params?.[0] }], rowCount: 1 } : { rows: [], rowCount: 0 }
       }
       if (sql.includes('FROM "agent_turns" AS turn')) return open ? { rows: queuedRows, rowCount: queuedRows.length } : { rows: [], rowCount: 0 }
       if (sql.includes('FROM "agent_outbox"') && sql.includes('SELECT')) return open ? { rows, rowCount: rows.length } : { rows: [], rowCount: 0 }
@@ -294,19 +319,33 @@ describe("Turn recovery scanner", () => {
         if (sql.includes("has_function_privilege")) return { rows: [{ enabled: false }], rowCount: 1 }
         if (sql.includes('WHERE turn."id" = $1') && (sql.includes("FOR UPDATE OF turn, session") || sql.includes("FOR UPDATE OF turn, turnSession"))) return { rows: [{ id: "turn:1" }], rowCount: 1 }
         if (sql.includes('ORDER BY dispatch."createdAt" ASC')) {
-          return state.published ? { rows: [], rowCount: 0 } : { rows: [{ id: "dispatch_1", aggregateId: "session_1", userId: "user_1" }], rowCount: 1 }
+          const matches = sql.includes('SELECT dispatch."id", dispatch."aggregateId", session."userId"')
+            && !state.published && params?.[0] === "agent.turn.dispatch" && Number(params?.[1]) >= 1
+          return matches ? { rows: [{ id: "dispatch_1", aggregateId: "session_1", userId: "user_1" }], rowCount: 1 } : { rows: [], rowCount: 0 }
         }
-        if (sql.includes('FROM "agent_outbox"') && sql.includes("SELECT")) {
-          return state.published ? { rows: [], rowCount: 0 } : {
+        if (sql.includes('SELECT session."id" FROM "agent_sessions" AS session') && sql.includes("FOR UPDATE")) {
+          const matches = params?.[0] === "session_1" && params[1] === "user_1"
+          return matches ? { rows: [{ id: "session_1" }], rowCount: 1 } : { rows: [], rowCount: 0 }
+        }
+        if (sql.includes('SELECT "id" FROM "agent_sessions"') && sql.includes("FOR UPDATE")) {
+          const matches = params?.[0] === "session_1" && params[1] === "user_1"
+          return matches ? { rows: [{ id: "session_1" }], rowCount: 1 } : { rows: [], rowCount: 0 }
+        }
+        if (sql.includes('SELECT dispatch."id", dispatch."aggregateId", dispatch."payload", dispatch."attemptCount", session."userId"')) {
+          const matches = !state.published && params?.[0] === "dispatch_1" && params?.[1] === "session_1"
+            && params?.[2] === "agent.turn.dispatch" && params?.[3] === "user_1"
+          return matches ? {
             rows: [{ id: "dispatch_1", aggregateId: "session_1", userId: "user_1", payload: { turnId: "turn:1", sessionId: "session_1", ownerId: "owner_1" }, attemptCount: state.attemptCount }], rowCount: 1,
-          }
+          } : { rows: [], rowCount: 0 }
         }
-        if (sql.includes('SET "publishedAt" = CURRENT_TIMESTAMP') && !sql.includes('WHERE "id" = $1 AND "publishedAt" IS NULL')) {
-          if (!state.published) {
+        if (sql.includes('SET "publishedAt" = CURRENT_TIMESTAMP')
+          && sql.includes('WHERE "id" = $1 AND "aggregateId" = $2 AND "topic" = $3 AND "publishedAt" IS NULL')) {
+          const matches = params?.[0] === "dispatch_1" && params?.[1] === "session_1" && params?.[2] === "agent.turn.dispatch" && !state.published
+          if (matches) {
             state.published = true
             state.attemptCount += 1
           }
-          return { rows: [], rowCount: 1 }
+          return { rows: [], rowCount: matches ? 1 : 0 }
         }
         if (sql.includes('FROM "agent_sessions"')) return { rows: [{ id: "session_1" }], rowCount: 1 }
         if (sql.includes('ON CONFLICT ("idempotencyKey") DO UPDATE')) {
@@ -366,8 +405,23 @@ describe("Turn recovery scanner", () => {
       query: vi.fn(async (sql: string, params?: unknown[]) => {
         calls.push([sql, params])
         if (sql.includes("has_function_privilege")) return { rows: [{ enabled: false }], rowCount: 1 }
-        if (sql.includes('ORDER BY dispatch."createdAt" ASC')) return { rows: [{ id: "outbox_1", aggregateId: "session_1", userId: "user_1" }], rowCount: 1 }
-        if (sql.includes('SELECT dispatch."id", dispatch."aggregateId", dispatch."payload", dispatch."attemptCount", session."userId"')) return { rows: [{ id: "outbox_1", aggregateId: "session_1", userId: "user_1", payload: { turnId: "turn_1", sessionId: "session_1", ownerId: "owner_1" }, attemptCount: 4 }], rowCount: 1 }
+        if (sql.includes('ORDER BY dispatch."createdAt" ASC')) {
+          const matches = sql.includes('SELECT dispatch."id", dispatch."aggregateId", session."userId"')
+            && params?.[0] === "agent.turn.dispatch" && Number(params?.[1]) >= 1
+          return matches ? { rows: [{ id: "outbox_1", aggregateId: "session_1", userId: "user_1" }], rowCount: 1 } : { rows: [], rowCount: 0 }
+        }
+        if (sql.includes('SELECT session."id" FROM "agent_sessions" AS session') && sql.includes("FOR UPDATE")) {
+          const matches = params?.[0] === "session_1" && params?.[1] === "user_1"
+          return { rows: matches ? [{ id: "session_1" }] : [], rowCount: matches ? 1 : 0 }
+        }
+        if (sql.includes('SELECT "id" FROM "agent_sessions"') && sql.includes("FOR UPDATE")) {
+          const matches = params?.[0] === "session_1" && params?.[1] === "user_1"
+          return { rows: matches ? [{ id: "session_1" }] : [], rowCount: matches ? 1 : 0 }
+        }
+        if (sql.includes('SELECT dispatch."id", dispatch."aggregateId", dispatch."payload", dispatch."attemptCount", session."userId"')) {
+          const matches = params?.[0] === "outbox_1" && params?.[1] === "session_1" && params?.[2] === "agent.turn.dispatch" && params?.[3] === "user_1"
+          return { rows: matches ? [{ id: "outbox_1", aggregateId: "session_1", userId: "user_1", payload: { turnId: "turn_1", sessionId: "session_1", ownerId: "owner_1" }, attemptCount: 4 }] : [], rowCount: matches ? 1 : 0 }
+        }
         if (sql.includes('WHERE turn."id" = $1') && sql.includes("FOR UPDATE OF turn, turnSession")) return { rows: [{ id: "turn_1" }], rowCount: 1 }
         if (sql.includes('WHERE "id" = $1 AND "aggregateId" = $2 AND "topic" = $3 AND "publishedAt" IS NULL')) throw new Error("database unavailable")
         if (sql.includes('FROM "agent_sessions"')) return { rows: [{ id: "session_1" }], rowCount: 1 }
@@ -389,8 +443,23 @@ describe("Turn recovery scanner", () => {
       query: vi.fn(async (sql: string, params?: unknown[]) => {
         calls.push([sql, params])
         if (sql.includes("has_function_privilege")) return { rows: [{ enabled: false }], rowCount: 1 }
-        if (sql.includes('ORDER BY dispatch."createdAt" ASC')) return { rows: [{ id: "dispatch_1", aggregateId: "session_1", userId: "user_1" }], rowCount: 1 }
-        if (sql.includes('SELECT dispatch."id", dispatch."aggregateId", dispatch."payload", dispatch."attemptCount", session."userId"')) return { rows: [{ id: "dispatch_1", aggregateId: "session_1", userId: "user_1", payload: { turnId: "turn_1", sessionId: "session_1", ownerId: "owner_2" }, attemptCount: 1 }], rowCount: 1 }
+        if (sql.includes('ORDER BY dispatch."createdAt" ASC')) {
+          const matches = sql.includes('SELECT dispatch."id", dispatch."aggregateId", session."userId"')
+            && params?.[0] === "agent.turn.dispatch" && Number(params?.[1]) >= 1
+          return matches ? { rows: [{ id: "dispatch_1", aggregateId: "session_1", userId: "user_1" }], rowCount: 1 } : { rows: [], rowCount: 0 }
+        }
+        if (sql.includes('SELECT session."id" FROM "agent_sessions" AS session') && sql.includes("FOR UPDATE")) {
+          const matches = params?.[0] === "session_1" && params?.[1] === "user_1"
+          return { rows: matches ? [{ id: "session_1" }] : [], rowCount: matches ? 1 : 0 }
+        }
+        if (sql.includes('SELECT "id" FROM "agent_sessions"') && sql.includes("FOR UPDATE")) {
+          const matches = params?.[0] === "session_1" && params?.[1] === "user_1"
+          return { rows: matches ? [{ id: "session_1" }] : [], rowCount: matches ? 1 : 0 }
+        }
+        if (sql.includes('SELECT dispatch."id", dispatch."aggregateId", dispatch."payload", dispatch."attemptCount", session."userId"')) {
+          const matches = params?.[0] === "dispatch_1" && params?.[1] === "session_1" && params?.[2] === "agent.turn.dispatch" && params?.[3] === "user_1"
+          return { rows: matches ? [{ id: "dispatch_1", aggregateId: "session_1", userId: "user_1", payload: { turnId: "turn_1", sessionId: "session_1", ownerId: "owner_2" }, attemptCount: 1 }] : [], rowCount: matches ? 1 : 0 }
+        }
         if (sql.includes("WITH stale")) return { rows: [{ id: "turn_1", sessionId: "session_1", leaseVersion: 2 }], rowCount: 1 }
         if (sql.includes('FROM "agent_turns" AS turn') && sql.includes('LEFT JOIN "agent_outbox" AS dispatch')) return { rows: [{ id: "turn_1", sessionId: "session_1" }], rowCount: 1 }
         if (sql.includes('WHERE turn."id" = $1') && (sql.includes("FOR UPDATE OF turn, session") || sql.includes("FOR UPDATE OF turn, turnSession"))) return { rows: [{ id: "turn_1" }], rowCount: 1 }

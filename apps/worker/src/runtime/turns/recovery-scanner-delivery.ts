@@ -24,6 +24,7 @@ export async function dispatchPendingTurnOutbox(
   limit = TURN_DISPATCH_MAX_BATCH,
 ): Promise<number> {
   if (!Number.isInteger(limit) || limit < 1) throw new RangeError("Turn dispatch limit must be positive")
+  const pageLimit = Math.min(limit, TURN_DISPATCH_MAX_BATCH)
   const rows = await withTransaction(pool, async (client) => {
     const capability = await client.query<{ enabled: boolean }>(
       `SELECT pg_catalog.to_regprocedure($1) IS NOT NULL
@@ -33,7 +34,7 @@ export async function dispatchPendingTurnOutbox(
     if (capability.rows[0]?.enabled === true) {
       const page = await client.query<OutboxIdentity>(
         `SELECT * FROM public.agent_turn_dispatch_private_source_page_v1($1)`,
-        [Math.min(limit, TURN_DISPATCH_MAX_BATCH)],
+        [pageLimit],
       )
       return page.rows
     }
@@ -59,7 +60,7 @@ export async function dispatchPendingTurnOutbox(
          )
        ORDER BY dispatch."createdAt" ASC, dispatch."id" ASC
        LIMIT $2 FOR UPDATE OF dispatch, session SKIP LOCKED`,
-      [TURN_DISPATCH_TOPIC, limit],
+      [TURN_DISPATCH_TOPIC, pageLimit],
     )
     return result.rows
   })
