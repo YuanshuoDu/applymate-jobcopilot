@@ -3937,6 +3937,8 @@ type SelectedJobRestartFailureDiagnostic = Readonly<{
   readCallPresent: boolean
   readCallUnique: boolean
   readCallStatus: string
+  readStartEventCount: number | "unknown"
+  readTerminalEventCount: number | "unknown"
   readResultPresent: boolean
   readResultUnique: boolean
   readResultStatus: string
@@ -3978,6 +3980,7 @@ function selectedJobRestartUnavailableDiagnostic(worker: ProcessFixtureChild): S
     reviewerPresent: false, reviewerUnique: false, reviewerStatus: "unknown", reviewerAttemptCount: "unknown",
     reviewerResultPresent: false, reviewerFailureCategory: "unknown",
     readCallPresent: false, readCallUnique: false, readCallStatus: "unknown",
+    readStartEventCount: "unknown", readTerminalEventCount: "unknown",
     readResultPresent: false, readResultUnique: false, readResultStatus: "unknown",
     readOutputPresent: false, readErrorCategory: "unknown",
     ...selectedJobRestartWorkerDiagnostic(worker),
@@ -4012,6 +4015,8 @@ async function selectedJobRestartFailureDiagnostic(
   let readCallPresent = false
   let readCallUnique = false
   let readCallStatus = "unknown"
+  let readStartEventCount: number | "unknown" = "unknown"
+  let readTerminalEventCount: number | "unknown" = "unknown"
   let readResultPresent = false
   let readResultUnique = false
   let readResultStatus = "unknown"
@@ -4096,6 +4101,30 @@ async function selectedJobRestartFailureDiagnostic(
         readOutputPresent = results.some(item => item.outputPresent === true)
         readErrorCategory = results.length === 1
           ? selectedJobReviewFailureCategory(results[0]?.errorCode) : results.length > 1 ? "multiple" : "none"
+        const toolEvents = await selectedJobDiagnosticQuery<{ eventType: unknown; count: unknown }>(client, `SELECT event."type" AS "eventType", COUNT(*)::int AS "count"
+          FROM "agent_events" AS event
+          JOIN "agent_sessions" AS owner_session ON owner_session."id" = event."sessionId" AND owner_session."userId" = $1
+          JOIN "agent_turns" AS owner_turn ON owner_turn."id" = event."turnId" AND owner_turn."sessionId" = event."sessionId"
+            AND owner_turn."userId" = owner_session."userId" AND owner_turn."rootTaskId" = $4
+          JOIN "sub_agent_tasks" AS task ON task."id" = event."taskId" AND task."sessionId" = event."sessionId"
+            AND task."turnId" = event."turnId" AND task."rootTaskId" = $4 AND task."parentTaskId" = $4
+            AND task."role" = 'reviewer' AND task."taskType" = 'cover_letter_review'
+          JOIN "agent_items" AS call_item ON call_item."id" = event."itemId" AND call_item."sessionId" = event."sessionId"
+            AND call_item."turnId" = event."turnId" AND call_item."taskId" = task."id" AND call_item."type" = 'tool_call'
+            AND call_item."content"->>'toolCallId' = $6 AND call_item."content"->>'toolName' = 'artifact.version.read'
+          WHERE event."sessionId" = $2 AND event."turnId" = $3 AND event."taskId" = $5 AND event."actor" = 'subagent'
+            AND event."correlationId" = $6 AND event."type" IN ('tool_call.started', 'tool_call.completed', 'tool_call.failed')
+            AND event."idempotencyKey" IN ($7, $8)
+          GROUP BY event."type" LIMIT 4`, [value.userId, value.sessionId, value.turnId, trace.rootTaskId,
+          trace.stopReviewerTask.id, readCallId, `task:${trace.stopReviewerTask.id}:event:tool-started:${readCallId}`,
+          `task:${trace.stopReviewerTask.id}:event:tool-finished:${readCallId}`])
+        const countFor = (types: readonly string[]) => toolEvents.rows.reduce<number | null>((total, row) => {
+          if (typeof row.eventType !== "string" || !types.includes(row.eventType)) return total
+          const count = diagnosticBoundedCount(row.count)
+          return total === null || count === null || total + count > 10_000 ? null : total + count
+        }, 0)
+        readStartEventCount = countFor(["tool_call.started"]) ?? "unknown"
+        readTerminalEventCount = countFor(["tool_call.completed", "tool_call.failed"]) ?? "unknown"
       }
     } catch {
       destroyClient = true
@@ -4117,7 +4146,8 @@ async function selectedJobRestartFailureDiagnostic(
   return {
     databaseState, transactionRolledBack, reviewerPresent, reviewerUnique, reviewerStatus,
     reviewerAttemptCount, reviewerResultPresent, reviewerFailureCategory,
-    readCallPresent, readCallUnique, readCallStatus, readResultPresent, readResultUnique,
+    readCallPresent, readCallUnique, readCallStatus, readStartEventCount, readTerminalEventCount,
+    readResultPresent, readResultUnique,
     readResultStatus, readOutputPresent, readErrorCategory,
     ...selectedJobRestartWorkerDiagnostic(worker),
   }
@@ -14608,6 +14638,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       turnBoundaryCompactionEnabled: false,
     }
     let rootRuntimeExecutions = 0
+    const rootRuntimeExecutionScopes: Array<"target" | "other"> = []
     let descendantExecuted = false
     let resumedAfterFailure = false
     let failedResumeRootStage: "not_started" | "initial_plan" | "initial_wait" | "resumed_root" | "graph_status" | "hydrated_wait" | "resumed" = "not_started"
@@ -14639,7 +14670,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         analyst: { role: "analyst", taskType: "research", allowedActions: ["jobs.search"] },
       },
       authorizeUsage: authorizeUnreservedUsage,
-      modelRuntimeFactory: () => {
+      modelRuntimeFactory: ({ state }) => {
+        rootRuntimeExecutionScopes.push(state.scope.userId === failureOwner.userId && state.snapshot.goal?.id === `turn-goal:${failureOwner.turnId}` ? "target" : "other")
         const execution = ++rootRuntimeExecutions
         let modelRounds = 0
         const model: ModelAdapter = {
@@ -14871,7 +14903,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     )
     const rootTaskId = turn.rows[0]?.rootTaskId
     expect(rootTaskId).toBeTruthy()
-    expect(rootRuntimeExecutions).toBe(2)
+    expect(rootRuntimeExecutions, JSON.stringify(rootRuntimeExecutionScopes.slice(0, 8))).toBe(2)
     expect(resumedAfterFailure, failedResumeDiagnostic()).toBe(true)
     expect(descendantExecuted).toBe(false)
     expect(turn.rows[0]?.status).toBe("failed")
