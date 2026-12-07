@@ -517,6 +517,7 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, 
     originalPlanGate?.armFromCommands(commands)
     armMultipartRuntimeObservation(commands, observer.observation, say)
     if (commands.includes("release-reviewed-multipart-final")) multipartGate?.release()
+    if (commands.includes("report-reviewed-wake-observation")) reviewedWakeFailureObserver?.reportSnapshot()
     if (commands.includes("shutdown")) { multipartGate?.release(); if (activeReviewedRecovery) process.stdin.destroy(); else process.stdin.pause(); resolve(false); return }
     armMultipartFinalGate(commands, multipartGate)
     if (multipartGate?.holding && commands.includes("start-reviewed-multipart-apply") && !applyWorker.isRunning()) startApplyWorker()

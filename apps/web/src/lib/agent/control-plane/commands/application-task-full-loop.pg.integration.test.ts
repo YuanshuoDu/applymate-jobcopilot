@@ -2853,6 +2853,43 @@ function boundedWakeAttemptCount(value: unknown): Readonly<{ attempts: number | 
   return { attempts: Math.min(value, 16), attemptsCapped: value > 16 }
 }
 
+const ACTIVE_WAKE_OBSERVATION_PREFIX = "ACTIVE_REVIEWED_WAKE_OBSERVATION "
+const ACTIVE_WAKE_OBSERVATION_STAGES = new Set(["scan_not_observed", "bounds_started", "bounds_empty", "bounds_ready", "scan_empty", "target_shape_rejected", "target_returned",
+  "claim_started", "claim_skipped", "claim_acquired", "session_lock_started", "session_locked", "session_missing",
+  "turn_lock_started", "turn_locked", "turn_missing", "wait_proof_started", "lease_check_started", "resume_started",
+  "dispatch_started", "ack_started", "acknowledged", "committed_without_ack", "rolled_back", "query_failed"])
+
+function parseActiveReviewedWakeObservation(lines: readonly string[] | undefined): Readonly<{
+  stage: string; scans: number | null; scansCapped: boolean
+}> {
+  const markers = (lines ?? []).filter(line => line.startsWith(ACTIVE_WAKE_OBSERVATION_PREFIX))
+  if (markers.length !== 1) return { stage: markers.length ? "ambiguous" : "not_observed", scans: null, scansCapped: false }
+  let value: unknown
+  try { value = JSON.parse(markers[0]!.slice(ACTIVE_WAKE_OBSERVATION_PREFIX.length)) } catch {
+    return { stage: "invalid", scans: null, scansCapped: false }
+  }
+  const row = jsonRecord(value)
+  if (!row || Object.keys(row).sort().join(",") !== "scans,scansCapped,stage"
+    || typeof row.stage !== "string" || !ACTIVE_WAKE_OBSERVATION_STAGES.has(row.stage)
+    || typeof row.scans !== "number" || !Number.isSafeInteger(row.scans) || row.scans < 0 || row.scans > 16
+    || typeof row.scansCapped !== "boolean" || row.scansCapped && row.scans !== 16)
+    return { stage: "invalid", scans: null, scansCapped: false }
+  return { stage: row.stage, scans: row.scans, scansCapped: row.scansCapped }
+}
+
+describe("Active reviewed wake stage diagnostic", () => {
+  it("accepts one exact closed stage and rejects missing, duplicate, malformed, or identity-bearing output", () => {
+    const marker = `${ACTIVE_WAKE_OBSERVATION_PREFIX}{"stage":"turn_locked","scans":1,"scansCapped":false}`
+    expect(parseActiveReviewedWakeObservation([marker])).toEqual({ stage: "turn_locked", scans: 1, scansCapped: false })
+    expect(parseActiveReviewedWakeObservation([])).toEqual({ stage: "not_observed", scans: null, scansCapped: false })
+    expect(parseActiveReviewedWakeObservation([marker, marker]).stage).toBe("ambiguous")
+    expect(parseActiveReviewedWakeObservation([`${ACTIVE_WAKE_OBSERVATION_PREFIX}{"stage":"turn_locked","scans":1,"scansCapped":false,"id":"private"}`]).stage)
+      .toBe("invalid")
+    expect(parseActiveReviewedWakeObservation([`${ACTIVE_WAKE_OBSERVATION_PREFIX}{"stage":"secret","scans":1,"scansCapped":false}`]).stage)
+      .toBe("invalid")
+  })
+})
+
 describe("Parked settled wake timeout diagnostic", () => {
   it("projects only fixed outcomes and a bounded attempt count", () => {
     expect(parkedSettledWakeTimeoutDiagnostic(null)).toEqual({ state: "missing", attempts: null, attemptsCapped: false })
@@ -8375,6 +8412,11 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         await waitLine(worker, "REVIEWED_MULTIPART_FINAL_HELD", 120_000)
       } catch (error) {
         try {
+          if (worker?.stdin && !exited(worker)) {
+            worker.stdin.write("report-reviewed-wake-observation\n")
+            await waitLine(worker, ACTIVE_WAKE_OBSERVATION_PREFIX, 1_000).catch(() => undefined)
+          }
+          const wakeObservation = parseActiveReviewedWakeObservation(worker?.lines)
           const [diagnostic, wake] = await Promise.all([
             captureActiveMultipartTerminalDiagnostic({ userId, sessionId, turnId: fillTurnId, rootTaskId: parkedFillRootId,
               jobId, applicationTaskId, approvalId: submit.id, nativeBound: false,
@@ -8383,6 +8425,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           ])
           console.error("REVIEWED_MULTIPART_FINAL_HOLD_DIAGNOSTIC " + JSON.stringify(diagnostic))
           console.error("REVIEWED_MULTIPART_FINAL_WAKE_DIAGNOSTIC " + JSON.stringify(wake))
+          console.error(ACTIVE_WAKE_OBSERVATION_PREFIX + JSON.stringify(wakeObservation))
           console.error("ACTIVE_REVIEWED_WAKE_FAILURE_DIAGNOSTIC "
             + JSON.stringify(parkedSettledWakeProcessingDiagnostic(worker?.lines)))
         } catch { /* The stage observation cannot change the protected outcome. */ }
