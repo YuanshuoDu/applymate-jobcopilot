@@ -16757,8 +16757,9 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
           const toolOutputValid = toolOutputShapeValid && waitCallItems.length === 1 && waitResultItems.length === 1
             && waitCallContent?.toolName === "agent.wait" && waitCallContent?.status === "completed"
             && waitCallContent?.toolVersion === "1" && waitCallContent?.errorCode === null
+            && Object.keys(waitCallInput ?? {}).sort().join(",") === "idempotencyKey,mode,taskIds,timeoutMs"
             && waitCallInput?.idempotencyKey === expected.idempotencyKey
-            && waitCallInput?.mode === "all" && waitCallInput?.timeoutMs === 20_000
+            && waitCallInput?.mode === "all" && waitCallInput?.timeoutMs === 30_000
             && sameUniqueIds(targetIds, asStringList(waitCallInput?.taskIds))
             && waitResultContent?.toolCallId === expected.callId && waitResultContent?.errorCode === null
             && toolOutput?.waitId === wait.id && toolOutput?.status === "ready"

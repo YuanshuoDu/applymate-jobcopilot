@@ -238,16 +238,18 @@ function objectiveModelStartFailure(error) {
   const sqlState = typeof code === "string" && /^[0-9A-Z]{5}$/.test(code) ? code : null
   return { failure: knownCode ?? safeFailureCategory(error), sqlState }
 }
-async function inspectObjectiveModelStartInput(pool, input, ids, workerOwnerId) {
+async function inspectObjectiveModelStartInput(pool, input, ids, workerLeaseOwnerIds) {
   if (input?.type !== "model.started") return { admitted: false, reason: "not_model_started" }
   const owner = record(input?.owner), payload = record(input?.payload)
   const stepId = input?.correlationId
   if (typeof ids.rootTaskId !== "string" || owner.kind !== "turn" || owner.userId !== ids.userId
     || owner.sessionId !== ids.sessionId || owner.turnId !== ids.turnId || owner.taskId !== ids.rootTaskId
     || owner.rootTaskId !== ids.rootTaskId) return { admitted: false, reason: "event_scope" }
-  if (owner.ownerId !== workerOwnerId || !Number.isSafeInteger(owner.leaseVersion) || owner.leaseVersion <= 0
-    || !(owner.leaseExpiresAt instanceof Date) || !Number.isFinite(owner.leaseExpiresAt.getTime())) {
-    return { admitted: false, reason: "event_lease" }
+  const ownerMatchesExpected = Array.isArray(workerLeaseOwnerIds) && workerLeaseOwnerIds.includes(owner.ownerId)
+  const leaseVersionValid = Number.isSafeInteger(owner.leaseVersion) && owner.leaseVersion > 0
+  const leaseExpiryValid = owner.leaseExpiresAt instanceof Date && Number.isFinite(owner.leaseExpiresAt.getTime())
+  if (!ownerMatchesExpected || !leaseVersionValid || !leaseExpiryValid) {
+    return { admitted: false, reason: "event_lease", ownerMatchesExpected, leaseVersionValid, leaseExpiryValid }
   }
   if (typeof stepId !== "string" || stepId.trim() !== stepId || stepId.length === 0
     || input.idempotencyKey !== `turn:${ids.turnId}:event:model-started:${stepId}` || input.itemId !== null
@@ -273,7 +275,7 @@ async function inspectObjectiveModelStartInput(pool, input, ids, workerOwnerId) 
         JOIN "agent_sessions" AS session ON session."id"=turn."sessionId" AND session."userId"=turn."userId"
         WHERE turn."id"=$3 AND turn."sessionId"=$2 AND turn."userId"=$5 AND turn."rootTaskId"=$4
           AND turn."status"='in_progress' AND turn."leaseOwnerId"=$6 AND turn."leaseVersion"=$7
-          AND turn."leaseExpiresAt">clock_timestamp()) AS "leaseValid",
+          AND turn."leaseExpiresAt"=$8 AND turn."leaseExpiresAt">clock_timestamp()) AS "leaseValid",
       EXISTS (SELECT 1 FROM "agent_events" AS agenda WHERE agenda."sessionId"=$2
         AND agenda."turnId"=$3 AND agenda."taskId"=$4 AND agenda."correlationId"=$1
         AND agenda."idempotencyKey"=('turn:' || $3 || ':event:cognitive.agenda:' || $1)
@@ -284,7 +286,7 @@ async function inspectObjectiveModelStartInput(pool, input, ids, workerOwnerId) 
       NOT EXISTS (SELECT 1 FROM "agent_events" AS started WHERE started."sessionId"=$2
         AND started."turnId"=$3 AND started."taskId"=$4 AND started."type"='model.started'
         AND started."correlationId"=$1) AS "noPriorModelStart"`,
-    [stepId, owner.sessionId, owner.turnId, owner.rootTaskId, owner.userId, owner.ownerId, owner.leaseVersion])
+    [stepId, owner.sessionId, owner.turnId, owner.rootTaskId, owner.userId, owner.ownerId, owner.leaseVersion, owner.leaseExpiresAt])
     const row = result.rows.length === 1 ? result.rows[0] : null
     if (!row) return { admitted: false, reason: "query_result" }
     if (row.stepValid !== true) return { admitted: false, reason: "step_not_active" }
@@ -1746,7 +1748,7 @@ async function startRuntime(workerOwnerId, resume, manager) {
     },
   })
 }
-async function startDiscoveryRuntime(workerOwnerId, resume) {
+async function startDiscoveryRuntime(workerOwnerId, resume, workerLeaseOwnerIds = [workerOwnerId]) {
   let waitOutcomeCheckpointUsed = false
   let modelStartBarrierUsed = false
   let modelStartGateDiagnosticUsed = false
@@ -1769,13 +1771,15 @@ async function startDiscoveryRuntime(workerOwnerId, resume) {
       return {
         ...store,
         async appendEvent(input, proof) {
-          const gate = await inspectObjectiveModelStartInput(storePool, input, ids, workerOwnerId)
+          const gate = await inspectObjectiveModelStartInput(storePool, input, ids, workerLeaseOwnerIds)
           const owner = record(input?.owner), payload = record(input?.payload)
           const rootModelStartCandidate = input?.type === "model.started"
             && (owner.taskId === ids.rootTaskId || owner.rootTaskId === ids.rootTaskId || payload.taskId === ids.rootTaskId)
           if (!modelStartGateDiagnosticUsed && rootModelStartCandidate && !gate.admitted) {
             modelStartGateDiagnosticUsed = true
-            say("P3_DISCOVERY_MODEL_START_GATE_REJECTED " + JSON.stringify({ reason: gate.reason }))
+            say("P3_DISCOVERY_MODEL_START_GATE_REJECTED " + JSON.stringify({ reason: gate.reason,
+              ownerMatchesExpected: gate.ownerMatchesExpected === true, leaseVersionValid: gate.leaseVersionValid === true,
+              leaseExpiryValid: gate.leaseExpiryValid === true }))
           }
           if (!modelStartBarrierUsed && gate.admitted) {
             modelStartBarrierUsed = true
@@ -3008,7 +3012,8 @@ async function runDiscoveryFirstWorker() {
 async function runDiscoverySecondWorker() {
   assertNoPrivateArtifactFixtureData(ids)
   const ownerId = "p3-process-restart-discovery-worker-" + process.pid
-  const runtime = await startDiscoveryRuntime(ownerId, true)
+  const waitResolverOwnerId = "p3-process-restart-discovery-wait-resolver-" + process.pid
+  const runtime = await startDiscoveryRuntime(ownerId, true, [ownerId, waitResolverOwnerId])
   const { createProductionChildExecutor } = await import("./production-child-runtime.ts")
   const historyModule = ids.scoutHistoryWitness === true
     ? await import("./task-graph-scout-history-restart.fixture-support.mjs") : undefined
@@ -3176,7 +3181,7 @@ async function runDiscoverySecondWorker() {
     }
   }
   bootstrap = await createProductionWorkerBootstrap({ pool, runtime, ownerId, turnRecoveryIntervalMs: 10,
-    waitResolver: { intervalMs: 10, ownerId: "p3-process-restart-discovery-wait-resolver-" + process.pid },
+    waitResolver: { intervalMs: 10, ownerId: waitResolverOwnerId },
     subagents: { intervalMs: 10, async execute({ lease }) {
       say("P3_DISCOVERY_CHILD_STARTED " + lease.id + " " + lease.role)
       const outcome = await executeChild({ lease })
