@@ -108,13 +108,24 @@ describe("multipart runtime failure observation", () => {
   })
 
   it("records a returned machine failure and redacts unknown exception details", async () => {
-    const emit = vi.fn(), result = { status: "failed", summary: "persistence_conflict" }
+    const emit = vi.fn(), result = { status: "failed", errorCode: "persistence_conflict", privateDetail: "do not project" }
     const observe = await createObservation(emit)
     const runtime = await observe.wrapRuntimeFactory(async () => ({ execute: async () => result }), sourceState, sourceState)("pool", {})
     expect(observe.arm(scope)).toBe(true)
     await expect(runtime.execute({ lease })).resolves.toBe(result)
     expect(emit).toHaveBeenCalledWith(expect.stringContaining('{"phase":"canonical_execute","outcome":"returned_failure","category":"persistence_conflict"}'))
+    expect(JSON.stringify(emit.mock.calls)).not.toContain("do not project")
 
+    const unrecognizedEmit = vi.fn()
+    const unrecognizedObserver = await createObservation(unrecognizedEmit)
+    const unrecognizedResult = { status: "failed", errorCode: "private_provider_detail", privateDetail: "secret" }
+    const unrecognizedRuntime = await unrecognizedObserver.wrapRuntimeFactory(
+      async () => ({ execute: async () => unrecognizedResult }), sourceState, sourceState)("pool", {})
+    expect(unrecognizedObserver.arm(scope)).toBe(true)
+    await expect(unrecognizedRuntime.execute({ lease })).resolves.toBe(unrecognizedResult)
+    expect(unrecognizedEmit).toHaveBeenCalledWith(expect.stringContaining('"category":"unknown"'))
+    expect(JSON.stringify(unrecognizedEmit.mock.calls)).not.toContain("private_provider_detail")
+    expect(JSON.stringify(unrecognizedEmit.mock.calls)).not.toContain("secret")
     const unknownEmit = vi.fn(), unknown = new Error("private message, stack, and identity")
     const unknownObserver = await createObservation(unknownEmit)
     const unknownRuntime = await unknownObserver.wrapRuntimeFactory(async () => ({ execute: async () => { throw unknown } }), sourceState, sourceState)("pool", {})

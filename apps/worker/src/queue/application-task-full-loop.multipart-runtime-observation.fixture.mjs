@@ -84,7 +84,7 @@ export function createMultipartRuntimeObservation({ expectedUserId, emit }) {
     return { ...runtime, execute: async input => {
       try {
         const result = await runtime.execute(input)
-        if (result?.status === "failed") report(input?.lease, "canonical_execute", "returned_failure", result.summary)
+        if (result?.status === "failed") report(input?.lease, "canonical_execute", "returned_failure", { code: result.errorCode })
         return result
       } catch (error) { report(input?.lease, "canonical_execute", "threw", error); throw error }
     } }
