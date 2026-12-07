@@ -48,7 +48,10 @@ export function readRootBudgetWaitStatusProjection(value: unknown): RootBudgetWa
 
 function formatDeadline(value: string, lang: string): string {
   const locale = lang === 'zh' ? 'zh-CN' : 'en-IE'
-  return new Intl.DateTimeFormat(locale, { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(value))
+  return new Intl.DateTimeFormat(locale, {
+    year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit',
+    timeZone: 'UTC', timeZoneName: 'short',
+  }).format(new Date(value))
 }
 
 export function AgentRootBudgetWaitStatusCard({ projection: rawProjection, lang }: { readonly projection: unknown; readonly lang: string }) {
@@ -62,10 +65,12 @@ export function AgentRootBudgetWaitStatusCard({ projection: rawProjection, lang 
   return (
     <section aria-label={copy.heading} data-root-budget-wait-status={projection.status} style={cardStyle}>
       <strong>{copy.heading}</strong>
-      <span role="status">{statusLabel}</span>
+      <div role="status" aria-live="polite" aria-atomic="true" style={textStyle}>
+        <span>{statusLabel}.</span>{' '}
+        <span>{copy.progress(projection.endedTargetCount, projection.targetCount)}</span>
+      </div>
       <p style={textStyle}>{copy.message[projection.status]}</p>
       {showPause && <p role="note" style={textStyle}>{copy.paused}</p>}
-      <p style={textStyle}>{copy.progress(projection.endedTargetCount, projection.targetCount)}</p>
       <p style={textStyle}>{copy.deadline}: <time dateTime={projection.deadlineAt}>{deadline}</time></p>
     </section>
   )

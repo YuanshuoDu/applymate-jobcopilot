@@ -18,6 +18,7 @@ describe('AgentRootBudgetWaitStatusCard', () => {
     expect(html).toContain('Waiting for child work')
     expect(html).toContain('1 of 3 child task trees have ended')
     expect(html).toContain('dateTime="2026-12-07T18:00:00.000Z"')
+    expect(html).toContain('UTC')
     expect(html).not.toContain('taskId')
     expect(html).not.toContain('rootTaskId')
     expect(html).not.toContain('leaseOwnerId')
@@ -54,6 +55,16 @@ describe('AgentRootBudgetWaitStatusCard', () => {
 
   it('renders nothing when no backend projection exists', () => {
     expect(render(null)).toBe('')
+  })
+
+  it('announces status and progress through one polite atomic live region', () => {
+    const html = render(projection)
+    expect(html.match(/role="status"/g)).toHaveLength(1)
+    expect(html).toContain('aria-live="polite"')
+    expect(html).toContain('aria-atomic="true"')
+    const liveRegion = html.match(/<div[^>]*role="status"[^>]*>(.*?)<\/div>/)?.[1]
+    expect(liveRegion).toContain('Waiting for child work.')
+    expect(liveRegion).toContain('1 of 3 child task trees have ended')
   })
 
   it('requires a valid persisted deadline for every status in both languages', () => {
