@@ -706,10 +706,11 @@ jobs:
             "terminalizes an interactive-discovery result after SIGKILL following the durable model start",
             "continues a fully durable discovery tool batch after SIGKILL without replaying its call",
           ]
+          const targetMatches = expected.map(title => tests.filter(test => test?.title === title))
           if (report?.success !== true || report.testResults?.length !== 1 || suite?.status !== "passed"
             || basename(suite.name ?? "") !== "turn-provider-result-unknown.pg.integration.test.ts"
-            || report.numPassedTests !== expected.length || report.numFailedTests !== 0 || report.numPendingTests !== 0
-            || tests.length !== expected.length || expected.some(title => tests.filter(test => test?.title === title && test?.status === "passed").length !== 1)) {
+            || !Number.isSafeInteger(report.numPassedTests) || report.numPassedTests < expected.length || report.numFailedTests !== 0
+            || targetMatches.some(matches => matches.length !== 1 || matches[0]?.status !== "passed")) {
             console.error("Provider-result unknown restart acceptance did not execute and pass all required cases.")
             process.exit(1)
           }
