@@ -59,6 +59,7 @@ DECLARE
   v_job_id text;
   v_binding jsonb;
   v_event_count integer;
+  v_sqlstate text;
   v_diagnostics boolean := current_database() = 'applymate_agent_brain_ci'
     AND session_user = 'applymate_full_loop_web'
     AND current_setting('application_name', true) LIKE 'full-loop-web.%'
@@ -152,7 +153,22 @@ BEGIN
   RETURN false;
 EXCEPTION WHEN OTHERS THEN
   IF v_diagnostics THEN
-    BEGIN PERFORM set_config('app.reviewed_fill_handoff_registration_stage', 'exception', true); EXCEPTION WHEN OTHERS THEN NULL; END;
+    GET STACKED DIAGNOSTICS v_sqlstate = RETURNED_SQLSTATE;
+    IF v_sqlstate = '42501' THEN
+      PERFORM set_config('app.reviewed_fill_handoff_registration_stage', 'sql_permission', true);
+    ELSIF v_sqlstate = '42703' THEN
+      PERFORM set_config('app.reviewed_fill_handoff_registration_stage', 'sql_missing_column', true);
+    ELSIF v_sqlstate = '42P01' THEN
+      PERFORM set_config('app.reviewed_fill_handoff_registration_stage', 'sql_missing_table', true);
+    ELSIF v_sqlstate = '42883' THEN
+      PERFORM set_config('app.reviewed_fill_handoff_registration_stage', 'sql_missing_function', true);
+    ELSIF v_sqlstate LIKE '23%' THEN
+      PERFORM set_config('app.reviewed_fill_handoff_registration_stage', 'sql_constraint', true);
+    ELSIF v_sqlstate LIKE '42%' THEN
+      PERFORM set_config('app.reviewed_fill_handoff_registration_stage', 'sql_name_or_syntax', true);
+    ELSE
+      PERFORM set_config('app.reviewed_fill_handoff_registration_stage', 'sql_other', true);
+    END IF;
   END IF;
   RETURN false;
 END; $$;

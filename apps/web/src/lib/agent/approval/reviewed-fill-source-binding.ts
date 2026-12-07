@@ -18,7 +18,10 @@ type SourceBindingDiagnostic = "binding_event_written" | "handoff_outbox_written
   | "owner_registration_rejected_identity_shape" | "owner_registration_rejected_approval_id"
   | "owner_registration_rejected_outbox_rebind" | "owner_registration_rejected_approval"
   | "owner_registration_rejected_task" | "owner_registration_rejected_binding_event"
-  | "owner_registration_rejected_owner_row" | "owner_registration_rejected_exception"
+  | "owner_registration_rejected_owner_row" | "owner_registration_rejected_sql_permission"
+  | "owner_registration_rejected_sql_missing_column" | "owner_registration_rejected_sql_missing_table"
+  | "owner_registration_rejected_sql_missing_function" | "owner_registration_rejected_sql_constraint"
+  | "owner_registration_rejected_sql_name_or_syntax" | "owner_registration_rejected_sql_other"
 
 function diagnoseSourceBinding(category: SourceBindingDiagnostic): void {
   if (process.env.NODE_ENV === "test" && process.env.AGENT_REVIEWED_APPROVAL_DIAGNOSTICS === "1") {
@@ -190,7 +193,9 @@ export async function appendReviewedFillSourceBindingInTransaction(
     if (registered.length !== 1 || registered[0]?.registered !== true) {
       if (diagnostics) {
         const categories = new Set(["tenant_context", "active_user", "outbox_payload_read", "outbox_payload_shape",
-          "identity_shape", "approval_id", "outbox_rebind", "approval", "task", "binding_event", "owner_row", "exception"])
+          "identity_shape", "approval_id", "outbox_rebind", "approval", "task", "binding_event", "owner_row",
+          "sql_permission", "sql_missing_column", "sql_missing_table", "sql_missing_function", "sql_constraint",
+          "sql_name_or_syntax", "sql_other"])
         const category = registered[0]?.stage
         if (typeof category === "string" && categories.has(category)) {
           diagnoseSourceBinding(`owner_registration_rejected_${category}` as SourceBindingDiagnostic)
