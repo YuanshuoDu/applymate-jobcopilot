@@ -622,10 +622,12 @@ describe("Agent wakeup consumer", () => {
     expect(fake.dispatchRows()).toHaveLength(0)
 
     fake.setLiveLease(false)
-    await expect(drainAgentWakeups(fake.pool, 2)).resolves.toBe(2)
+    await expect(drainAgentWakeups(fake.pool, 2)).resolves.toBe(1)
+    expect(fake.rows.get("scheduled_answer_1")?.publishedAt).toBeNull()
+    await expect(drainAgentWakeups(fake.pool, 2)).resolves.toBe(1)
     expect(fake.outboxUpdates).toEqual([
-      { id: "scheduled_answer_1", lastError: null },
       { id: "scheduled_answer_2", lastError: null },
+      { id: "scheduled_answer_1", lastError: null },
     ])
     expect(fake.calls.filter(([sql]) => sql.includes('UPDATE "agent_turns"') && sql.includes("SET \"status\" = 'queued'")).length).toBe(1)
     expect(fake.dispatchRows()).toHaveLength(1)
@@ -874,6 +876,38 @@ describe("Agent wakeup consumer", () => {
       { id: "outbox_1", lastError: "processing_error" },
       { id: "outbox_1", lastError: null },
     ])
+  })
+
+  it("advances past a live scheduled wake so an earlier processing failure can retry", async () => {
+    const retry = { ...wakeup, eventId: "retry_target", turnId: "queued_turn" }
+    const deferred = { ...wakeup, eventId: "scheduled_later" }
+    const fake = fakePool({ payload: retry, failEventOnce: true, turn: {
+      userId: "user_1", status: "waiting_for_user", revision: 6, source: "automation",
+      executionMode: "canonical_task_graph", input: { automationRunMode: "scheduled" },
+      rootTaskId: "root_1", hasLiveLease: true,
+    }, item: {
+      status: "completed", taskId: null,
+      content: { waitKind: "question", questionId: retry.waitId, toolCallId: retry.toolCallId,
+        answer: "continue", answerAvailable: true },
+    }, rows: [
+      { id: "retry_target", aggregateId: "session_1", payload: wakeupEnvelope(retry), createdAt: "2026-12-01 10:00:00.000" },
+      { id: "scheduled_later", aggregateId: "session_1", payload: wakeupEnvelope(deferred), createdAt: "2026-12-01 10:00:01.000" },
+    ], queuedTurnId: "queued_turn" })
+
+    await expect(drainAgentWakeups(fake.pool, 1)).resolves.toBe(0)
+    expect(fake.outboxUpdates).toEqual([{ id: "retry_target", lastError: "processing_error" }])
+    await expect(drainAgentWakeups(fake.pool, 1)).resolves.toBe(0)
+    fake.setLiveLease(false)
+    await expect(drainAgentWakeups(fake.pool, 1)).resolves.toBe(2)
+
+    expect(fake.outboxUpdates).toEqual([
+      { id: "retry_target", lastError: "processing_error" },
+      { id: "retry_target", lastError: null },
+      { id: "scheduled_later", lastError: null },
+    ])
+    expect(fake.rows.get("retry_target")?.publishedAt).not.toBeNull()
+    expect(fake.rows.get("scheduled_later")?.publishedAt).not.toBeNull()
+    expect(fake.dispatchRows()).toHaveLength(1)
   })
 
   it("holds only the nominated settled Fill wake and continues to an ordinary question", async () => {

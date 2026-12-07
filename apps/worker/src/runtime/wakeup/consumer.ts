@@ -207,8 +207,8 @@ export async function drainAgentWakeups(pool: Pick<pg.Pool, "connect">, batchSiz
     for (const row of rows) {
       if (stopRequested?.()) return processed
       const outcome = await processWakeupRow(pool, row, options)
-      if (outcome === "deferred") return processed
       pager?.advance(row)
+      if (outcome === "deferred") return processed
       if (outcome === "published") processed += 1
       if (outcome === "retry") retryPending = true
     }
