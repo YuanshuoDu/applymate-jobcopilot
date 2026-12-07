@@ -6590,12 +6590,12 @@ async function waitForProcessLine(child: ProcessFixtureChild, prefix: string, ti
 }
 
 async function objectivePreModelRestartFailureDiagnostic(pool: Pool, child: ProcessFixtureChild, scope: {
-  turnId: string; sessionId: string; userId: string; rootTaskId: string; heldStepId: string; waitId: string
-  priorLeaseVersion: number
+  turnId: string; sessionId: string; userId: string; rootTaskId: string; heldStepId: string | null; waitId: string
+  priorLeaseVersion: number; acceptedInputIds?: readonly string[]; workerSlot?: "worker2" | "worker3"
 }): Promise<RecordValue> {
   const workerOwnerId = `p3-process-restart-discovery-worker-${child.pid}`
   const resolverOwnerId = `p3-process-restart-discovery-wait-resolver-${child.pid}`
-  const [turnResult, waitResult] = await Promise.all([
+  const [turnResult, waitResult, boundedStateResult] = await Promise.all([
     pool.query<{
       turnStatus: string | null; turnOwnerMatchesWorker: boolean | null; turnOwnerMatchesResolver: boolean | null
       turnOwnerPresent: boolean | null; turnLeaseValid: boolean | null; leaseAdvanced: boolean | null
@@ -6641,10 +6641,56 @@ async function objectivePreModelRestartFailureDiagnostic(pool: Pool, child: Proc
     pool.query<{ status: string | null; consumedAt: Date | null }>(`SELECT "status", "consumedAt" FROM "agent_wait_conditions"
       WHERE "id"=$1 AND "userId"=$2 AND "sessionId"=$3 AND "turnId"=$4 LIMIT 2`,
     [scope.waitId, scope.userId, scope.sessionId, scope.turnId]),
+    pool.query<{
+      stepCount: number; latestStepStatus: string | null; latestStepOrdinal: number | null
+      latestInputThroughSequence: string | null; latestConsumedInputIds: unknown
+      agendaCount: number; agendaSchemaVersion: string | null
+      acceptedInputRows: number; consumedAcceptedInputRows: number; cursorCoversAcceptedInputs: boolean
+      turnMaxSteps: number | null; rootMaxSteps: number | null
+    }>(`SELECT
+        (SELECT COUNT(*)::int FROM "agent_steps" AS step
+          WHERE step."sessionId"=turn."sessionId" AND step."turnId"=turn."id" AND step."taskId"=root."id") AS "stepCount",
+        latest."status" AS "latestStepStatus", latest."ordinal" AS "latestStepOrdinal",
+        latest."inputThroughSequence"::text AS "latestInputThroughSequence", latest."consumedInputIds" AS "latestConsumedInputIds",
+        (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+          AND event."turnId"=turn."id" AND event."taskId"=root."id" AND event."type"='cognitive.agenda'
+          AND event."correlationId"=latest."id") AS "agendaCount",
+        (SELECT COALESCE(event."payload"->'payload'->>'schemaVersion', event."payload"->>'schemaVersion')
+          FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId" AND event."turnId"=turn."id"
+            AND event."taskId"=root."id" AND event."type"='cognitive.agenda' AND event."correlationId"=latest."id"
+          ORDER BY event."sequence" DESC LIMIT 1) AS "agendaSchemaVersion",
+        (SELECT COUNT(*)::int FROM "agent_inputs" AS input WHERE input."id"=ANY($5::text[])
+          AND input."userId"=turn."userId" AND input."sessionId"=turn."sessionId"
+          AND input."targetTurnId"=turn."id" AND input."delivery"='steer') AS "acceptedInputRows",
+        (SELECT COUNT(*)::int FROM "agent_inputs" AS input WHERE input."id"=ANY($5::text[])
+          AND input."userId"=turn."userId" AND input."sessionId"=turn."sessionId"
+          AND input."targetTurnId"=turn."id" AND input."delivery"='steer'
+          AND input."status"='consumed' AND input."consumedByStepId"=latest."id") AS "consumedAcceptedInputRows",
+        CASE WHEN latest."id" IS NULL THEN false ELSE latest."inputThroughSequence"::numeric >= COALESCE((
+          SELECT MAX(input."acceptedSequence") FROM "agent_inputs" AS input WHERE input."id"=ANY($5::text[])
+            AND input."userId"=turn."userId" AND input."sessionId"=turn."sessionId"
+            AND input."targetTurnId"=turn."id" AND input."delivery"='steer'), 0) END AS "cursorCoversAcceptedInputs",
+        CASE WHEN jsonb_typeof(turn."budgetSnapshot"->'limits'->'maxSteps')='number'
+          THEN (turn."budgetSnapshot"->'limits'->>'maxSteps')::int ELSE NULL END AS "turnMaxSteps",
+        CASE WHEN jsonb_typeof(root."budgetSnapshot"->'limits'->'maxSteps')='number'
+          THEN (root."budgetSnapshot"->'limits'->>'maxSteps')::int ELSE NULL END AS "rootMaxSteps"
+      FROM "agent_turns" AS turn
+      JOIN "agent_sessions" AS session ON session."id"=turn."sessionId" AND session."userId"=turn."userId"
+      JOIN "sub_agent_tasks" AS root ON root."id"=turn."rootTaskId" AND root."sessionId"=turn."sessionId"
+        AND root."turnId"=turn."id" AND root."rootTaskId"=turn."rootTaskId"
+      LEFT JOIN LATERAL (SELECT step."id", step."status", step."ordinal", step."inputThroughSequence", step."consumedInputIds"
+        FROM "agent_steps" AS step WHERE step."sessionId"=turn."sessionId" AND step."turnId"=turn."id"
+          AND step."taskId"=root."id" ORDER BY step."ordinal" DESC LIMIT 1) AS latest ON true
+      WHERE turn."id"=$1 AND turn."sessionId"=$2 AND turn."userId"=$3 AND turn."rootTaskId"=$4 LIMIT 2`,
+    [scope.turnId, scope.sessionId, scope.userId, scope.rootTaskId, scope.acceptedInputIds ?? []]),
   ])
   const turn = turnResult.rows.length === 1 ? turnResult.rows[0] : null
   const wait = waitResult.rows.length === 1 ? waitResult.rows[0] : null
+  const boundedState = boundedStateResult.rows.length === 1 ? boundedStateResult.rows[0] : null
   const count = (value: unknown) => diagnosticBoundedCount(value) ?? 0
+  const consumedInputIds = Array.isArray(boundedState?.latestConsumedInputIds)
+    && boundedState.latestConsumedInputIds.every(inputId => typeof inputId === "string")
+    ? boundedState.latestConsumedInputIds as string[] : null
   let progress: RecordValue = { available: false }
   try {
     progress = record(JSON.parse(compactObjectiveRestartProgress(await turnProgressDiagnostics(pool, scope.turnId))) as unknown)
@@ -6656,6 +6702,7 @@ async function objectivePreModelRestartFailureDiagnostic(pool: Pool, child: Proc
       signalReceived: child.signalCode !== null,
       stdoutLineCount: count(child.output.length), stderrLineCount: count(child.errors.length),
       readyMarkerSeen: child.output.some(line => line.startsWith("P3_DISCOVERY_SECOND_WORKER_READY ")),
+      waitOutcomeCommittedMarkerSeen: child.output.some(line => line.startsWith("P3_DISCOVERY_WAIT_OUTCOME_COMMITTED")),
       rootBeforeModelMarkerSeen: child.output.some(line => line.startsWith("P3_DISCOVERY_ROOT_BEFORE_MODEL_START ")),
       objectiveFailureMarkerSeen: child.output.some(line => line.startsWith("P3_OBJECTIVE_RESTART_FAILURE ")),
     },
@@ -6672,13 +6719,35 @@ async function objectivePreModelRestartFailureDiagnostic(pool: Pool, child: Proc
     } : { rowAvailable: false },
     latestStep: turn ? {
       status: diagnosticEnum(turn.latestStepStatus, STEP_DIAGNOSTIC_STATUSES) ?? "other",
-      ordinal: count(turn.latestStepOrdinal), isHeldStep: turn.latestStepIsHeld === true,
+      ordinal: count(turn.latestStepOrdinal), isHeldStep: scope.heldStepId === null ? null : turn.latestStepIsHeld === true,
       errorPresent: turn.latestStepErrorPresent === true,
       stepStarted: count(turn.stepStarted), agenda: count(turn.agenda), modelStarted: count(turn.modelStarted),
       modelCompleted: count(turn.modelCompleted), modelUsage: count(turn.modelUsage), modelFailed: count(turn.modelFailed),
     } : { rowAvailable: false },
+    boundedV1: boundedState ? {
+      rootStepCount: count(boundedState.stepCount),
+      maxSteps: {
+        turn: diagnosticBoundedCount(boundedState.turnMaxSteps),
+        root: diagnosticBoundedCount(boundedState.rootMaxSteps),
+      },
+      latestStep: {
+        status: diagnosticEnum(boundedState.latestStepStatus, STEP_DIAGNOSTIC_STATUSES) ?? "none",
+        ordinal: count(boundedState.latestStepOrdinal),
+        inputCursorPresent: typeof boundedState.latestInputThroughSequence === "string",
+        consumedInputCount: consumedInputIds ? diagnosticBoundedCount(consumedInputIds.length) : null,
+        consumedInputIdsUnique: consumedInputIds ? new Set(consumedInputIds).size === consumedInputIds.length : false,
+        agendaCount: count(boundedState.agendaCount),
+        agendaSchemaVersion: boundedState.agendaSchemaVersion === "agent-harness.cognitive-agenda-receipt.v1"
+          ? "agent-harness.cognitive-agenda-receipt.v1" : boundedState.agendaSchemaVersion === null ? "missing" : "other",
+      },
+      acceptedSteerIdCount: count(scope.acceptedInputIds?.length ?? 0),
+      acceptedSteerRows: count(boundedState.acceptedInputRows),
+      consumedAcceptedSteerRows: count(boundedState.consumedAcceptedInputRows),
+      cursorCoversAcceptedSteers: boundedState.cursorCoversAcceptedInputs === true,
+    } : { available: false },
     objectiveFailure: objectiveRestartFailureProjection(child),
-    workerEvents: processDiscoveryTurnWorkerDiagnostics(null, child),
+      workerEvents: scope.workerSlot === "worker2"
+        ? processDiscoveryTurnWorkerDiagnostics(child, null) : processDiscoveryTurnWorkerDiagnostics(null, child),
     progress,
     wait: {
       rowCount: count(waitResult.rows.length),
@@ -16364,7 +16433,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       type SharedSeedState = {
         status: string; rootTaskId: string | null; completedAt: Date | null; finalResponse: string | null
         leaseOwnerId: string | null; leaseExpiresAt: Date | null; leaseStartedAt: Date | null
-        stepCount: number; taskRowCount: number; activeStepCount: number; turnDispatchCount: number; pendingTurnDispatchCount: number
+        stepCount: number; stepStatusCounts: unknown; taskRowCount: number; activeStepCount: number
+        turnDispatchCount: number; pendingTurnDispatchCount: number
         activeTaskCount: number; pendingSubagentDispatchCount: number
         rootId: string | null; rootSessionId: string | null; rootTurnId: string | null; rootRootTaskId: string | null
         rootParentTaskId: string | null; rootRole: string | null; rootTaskType: string | null; rootStatus: string | null
@@ -16376,6 +16446,10 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
             turn."finalResponse", turn."leaseOwnerId", turn."leaseExpiresAt", turn."leaseStartedAt",
             (SELECT COUNT(*)::int FROM "agent_steps" AS step
               WHERE step."sessionId"=turn."sessionId" AND step."turnId"=turn."id") AS "stepCount",
+            COALESCE((SELECT jsonb_object_agg(statuses."status", statuses."count") FROM (
+              SELECT step."status", COUNT(*)::int AS "count" FROM "agent_steps" AS step
+              WHERE step."sessionId"=turn."sessionId" AND step."turnId"=turn."id" GROUP BY step."status"
+            ) AS statuses), '{}'::jsonb) AS "stepStatusCounts",
             (SELECT COUNT(*)::int FROM "sub_agent_tasks" AS task
               WHERE task."sessionId"=turn."sessionId" AND task."turnId"=turn."id") AS "taskRowCount",
             (SELECT COUNT(*)::int FROM "agent_steps" AS step
@@ -16411,7 +16485,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       const untouchedSeed = {
         rootTaskId: null, completedAt: null, finalResponse: null,
         leaseOwnerId: null, leaseExpiresAt: null, leaseStartedAt: null,
-        stepCount: 0, taskRowCount: 0, activeStepCount: 0, turnDispatchCount: 0, pendingTurnDispatchCount: 0,
+        stepCount: 0, stepStatusCounts: {}, taskRowCount: 0, activeStepCount: 0,
+        turnDispatchCount: 0, pendingTurnDispatchCount: 0,
         activeTaskCount: 0, pendingSubagentDispatchCount: 0,
       }
       const initialSharedSeed = await readSharedSeedState()
@@ -16427,7 +16502,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         expect(initialSharedSeed).toMatchObject({
           status: "completed", completedAt: expect.any(Date), finalResponse: expect.any(String),
           leaseOwnerId: null, leaseExpiresAt: null, leaseStartedAt: null,
-          activeStepCount: 0, pendingTurnDispatchCount: 0, activeTaskCount: 0, pendingSubagentDispatchCount: 0,
+          pendingTurnDispatchCount: 0, activeTaskCount: 0, pendingSubagentDispatchCount: 0,
           rootId: initialSharedSeed.rootTaskId, rootSessionId: owner.sessionId, rootTurnId: owner.turnId,
           rootRootTaskId: initialSharedSeed.rootTaskId, rootParentTaskId: null, rootRole: "orchestrator",
           rootTaskType: "root", rootStatus: "completed", rootCompletedAt: expect.any(Date),
@@ -16436,6 +16511,19 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         expect(initialSharedSeed.rootTaskId).toEqual(expect.any(String))
         if (typeof initialSharedSeed.finalResponse !== "string") throw new Error("Completed shared seed has no final response")
         expect(initialSharedSeed.finalResponse.trim().length).toBeGreaterThan(0)
+        const statusCounts = record(initialSharedSeed.stepStatusCounts) ?? {}
+        const safeStatusCounts = Object.fromEntries(Object.entries(statusCounts).map(([status, value]) => [
+          STEP_DIAGNOSTIC_STATUSES.has(status) ? status : "other", diagnosticBoundedCount(value),
+        ]))
+        const activeStatusCounts = Object.fromEntries(Object.entries(safeStatusCounts).filter(([status]) =>
+          status !== "completed" && status !== "failed" && status !== "interrupted"))
+        expect(Object.values(safeStatusCounts).every(value => value !== null)).toBe(true)
+        expect(Object.values(safeStatusCounts).reduce<number>((sum, value) => sum + (typeof value === "number" ? value : 0), 0))
+          .toBe(initialSharedSeed.stepCount)
+        // Include only fixed Step status labels in a failed assertion; never print row IDs or payloads.
+        expect({ activeStepCount: initialSharedSeed.activeStepCount, activeStatusCounts }).toEqual({
+          activeStepCount: 0, activeStatusCounts: {},
+        })
       } else {
         throw new Error("Shared TaskGraph seed Turn is neither untouched, safely parked, nor terminal")
       }
@@ -16528,7 +16616,32 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       expect(acceptedRows.rows).toHaveLength(72)
       expect(acceptedRows.rows.every(row => row.delivery === "steer" && row.status === "accepted")).toBe(true)
       workerTwo.stdin?.write("continue-after-wait-outcome-commit\n")
-      const gateLine = await waitForProcessLine(workerTwo, "P3_DISCOVERY_ROOT_BEFORE_MODEL_START ", 90_000)
+      let gateLine: string
+      try {
+        gateLine = await waitForProcessLine(workerTwo, "P3_DISCOVERY_ROOT_BEFORE_MODEL_START ", 90_000)
+      } catch {
+        let safeDiagnostic: RecordValue = { available: false }
+        let diagnosticWaitLookupCount = 0
+        try {
+          const diagnosticWait = await pool!.query<{ id: string }>(`SELECT wait."id" FROM "agent_wait_conditions" AS wait
+            JOIN "agent_turns" AS turn ON turn."id"=wait."turnId" AND turn."sessionId"=wait."sessionId"
+              AND turn."userId"=wait."userId" AND turn."rootTaskId"=wait."parentTaskId"
+            JOIN "agent_sessions" AS session ON session."id"=turn."sessionId" AND session."userId"=turn."userId"
+            WHERE wait."userId"=$1 AND wait."sessionId"=$2 AND wait."turnId"=$3 AND wait."parentTaskId"=$4
+              AND wait."idempotencyKey"=$5 LIMIT 2`,
+          [value.userId, value.sessionId, value.turnId, rootTaskId, `p3-process-restart-discovery-wait:${value.turnId}`])
+          diagnosticWaitLookupCount = diagnosticWait.rows.length
+          safeDiagnostic = await objectivePreModelRestartFailureDiagnostic(pool!, workerTwo, {
+            turnId: value.turnId, sessionId: value.sessionId, userId: value.userId, rootTaskId,
+            heldStepId: null, waitId: diagnosticWait.rows.length === 1 ? diagnosticWait.rows[0]!.id : "diagnostic-wait-unavailable",
+            priorLeaseVersion: waiting.rows[0]!.leaseVersion, acceptedInputIds: acceptedSteers.map(input => input.inputId),
+            workerSlot: "worker2",
+          })
+        } catch { safeDiagnostic = { available: false } }
+        throw new Error(`Bounded-v1 ObjectiveStart pre-model gate was not reached; safe=${boundedDiagnostic(
+          JSON.stringify({ ...safeDiagnostic, diagnosticWaitLookupCount }), 3_200,
+        )}`)
+      }
       expect(record(JSON.parse(gateLine.slice("P3_DISCOVERY_ROOT_BEFORE_MODEL_START ".length)))).toEqual({ modelStartedPersisted: false })
       expect(workerTwo.output.filter(line => line.startsWith("P3_OBJECTIVE_ROOT_MODEL_STREAM "))).toHaveLength(0)
       const checkpointOwnerId = `p3-process-restart-discovery-wait-resolver-${workerTwo.pid}`
