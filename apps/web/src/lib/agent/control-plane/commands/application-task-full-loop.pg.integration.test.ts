@@ -125,16 +125,86 @@ function diagnosticMachineErrorCode(value: unknown): string | null {
 function safeCompletedFillFailureCategory(error: unknown): string {
   if (!(error instanceof Error)) return "unavailable"
   if (/^completed_fill_[a-z_]{1,90}$/.test(error.message)) return error.message
+  if (error.message.startsWith("reviewed_pre_intent_terminal_timeout; safe checkpoint=")) {
+    return "reviewed_pre_intent_terminal_timeout"
+  }
   const reviewedFailure = /^reviewed_fill_failed:([a-z0-9_]{1,90})$/.exec(error.message)
   return reviewedFailure && SAFE_DIAGNOSTIC_ERROR_CODES.has(reviewedFailure[1]!) ? reviewedFailure[1]! : "unavailable"
+}
+
+function safeReviewedWakeupCheckpoint(value: unknown): Record<string, unknown> {
+  const checkpoint = jsonRecord(value)
+  if (checkpoint?.snapshotAvailable !== true) return { snapshotAvailable: false }
+  const category = (value: unknown, allowed: readonly string[]) =>
+    value == null ? null : typeof value === "string" && allowed.includes(value) ? value : "other"
+  const count = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= 100_000 ? value : null
+  const turn = jsonRecord(checkpoint.turn), wait = jsonRecord(checkpoint.wait)
+  const wakeup = jsonRecord(checkpoint.wakeup), dispatch = jsonRecord(checkpoint.dispatch), queue = jsonRecord(checkpoint.queue)
+  const outbox = jsonRecord(wakeup?.outbox)
+  return {
+    snapshotAvailable: true,
+    turn: turn ? { status: category(turn.status, ["queued", "in_progress", "waiting_for_dependency", "waiting_for_approval",
+      "waiting_for_user", "interrupted", "cancelled", "failed", "completed"]), revision: count(turn.revision),
+      leaseVersion: count(turn.leaseVersion), leased: typeof turn.leased === "boolean" ? turn.leased : null,
+      leaseLive: typeof turn.leaseLive === "boolean" ? turn.leaseLive : null } : null,
+    wait: wait ? { status: category(wait.status, ["started", "completed", "failed", "cancelled", "interrupted"]),
+      decision: category(wait.decision, ["approved", "rejected"]) } : null,
+    wakeup: wakeup ? { eventCount: count(wakeup.eventCount), nextRevision: count(wakeup.nextRevision),
+      eventAvailability: category(wakeup.eventAvailability, ["false", "redacted", "missing", "other"]),
+      outboxAvailability: category(wakeup.outboxAvailability, ["false", "redacted", "missing", "other"]),
+      outbox: outbox ? { attemptCount: count(outbox.attemptCount), published: typeof outbox.published === "boolean" ? outbox.published : null,
+        lastError: category(outbox.lastError, ["schema_invalid_payload", "outbox_scope_mismatch", "event_lineage_mismatch",
+          "item_lineage_mismatch", "tool_lineage_mismatch", "turn_revision_conflict", "wait_scope_mismatch",
+          "processing_error", "turn_dispatch_lineage_mismatch", "queue_add_failed"]) } : null } : null,
+    dispatch: dispatch ? { attemptCount: count(dispatch.attemptCount), published: typeof dispatch.published === "boolean" ? dispatch.published : null,
+      lastError: category(dispatch.lastError, ["schema_invalid_payload", "outbox_scope_mismatch", "event_lineage_mismatch",
+        "item_lineage_mismatch", "tool_lineage_mismatch", "turn_revision_conflict", "wait_scope_mismatch",
+        "processing_error", "turn_dispatch_lineage_mismatch", "queue_add_failed"]) } : null,
+    queue: queue ? { paused: typeof queue.paused === "boolean" ? queue.paused : null, generation: count(queue.generation),
+      exactJob: typeof queue.exactJob === "boolean" ? queue.exactJob : null,
+      state: category(queue.state, [...ALL_QUEUE_STATES, "identity_mismatch", "missing"]),
+      failureCategory: category(queue.failureCategory, ["approved_fill_terminal_completion_missing", "lease_not_available",
+        "postgres_lease_timestamp_type", "postgres_parameter_type", "other"]),
+      attemptsStarted: count(queue.attemptsStarted), attemptsMade: count(queue.attemptsMade) } : null,
+  }
+}
+
+function reviewedPreIntentCheckpointEvidence(error: unknown): string | null {
+  const prefix = "reviewed_pre_intent_terminal_timeout; safe checkpoint="
+  if (!(error instanceof Error) || !error.message.startsWith(prefix)) return null
+  try { return JSON.stringify(safeReviewedWakeupCheckpoint(JSON.parse(error.message.slice(prefix.length)))) }
+  catch { return JSON.stringify({ snapshotAvailable: false }) }
 }
 
 describe("completed Fill integration failure categories", () => {
   it("retains only allowlisted machine failures", () => {
     expect(safeCompletedFillFailureCategory(new Error("reviewed_fill_failed:application_fill_state_invalid")))
       .toBe("application_fill_state_invalid")
+    expect(safeCompletedFillFailureCategory(new Error("reviewed_pre_intent_terminal_timeout; safe checkpoint={}")))
+      .toBe("reviewed_pre_intent_terminal_timeout")
     expect(safeCompletedFillFailureCategory(new Error("reviewed_fill_failed:private database details"))).toBe("unavailable")
     expect(safeCompletedFillFailureCategory(new Error("reviewed_fill_failed:unknown"))).toBe("unavailable")
+  })
+
+  it("keeps only closed checkpoint categories and bounded counters", () => {
+    const projection = safeReviewedWakeupCheckpoint({ snapshotAvailable: true,
+      turn: { status: "completed", revision: 5, leaseVersion: 3, leased: false, leaseLive: false, leaseOwnerId: "discarded-detail" },
+      wait: { status: "completed", decision: "approved", content: "discarded-detail" },
+      wakeup: { eventCount: 1, nextRevision: 6, eventAvailability: "redacted", outboxAvailability: "missing",
+        outbox: { attemptCount: 2, published: false, lastError: "processing_error", payload: "discarded-detail" } },
+      dispatch: { attemptCount: 0, published: false, lastError: "queue_add_failed", payload: "discarded-detail" },
+      queue: { paused: false, generation: 0, exactJob: true, state: "failed", failureCategory: "lease_not_available",
+        attemptsStarted: 1, attemptsMade: 1, jobId: "discarded-detail" } })
+    expect(projection).toMatchObject({ snapshotAvailable: true, turn: { status: "completed", revision: 5, leaseVersion: 3,
+      leased: false, leaseLive: false }, wait: { status: "completed", decision: "approved" },
+      wakeup: { eventCount: 1, nextRevision: 6, eventAvailability: "redacted", outboxAvailability: "missing",
+        outbox: { attemptCount: 2, published: false, lastError: "processing_error" } },
+      dispatch: { attemptCount: 0, published: false, lastError: "queue_add_failed" },
+      queue: { paused: false, generation: 0, exactJob: true, state: "failed", failureCategory: "lease_not_available",
+        attemptsStarted: 1, attemptsMade: 1 } })
+    expect(JSON.stringify(projection)).not.toContain("discarded-detail")
+    expect(safeReviewedWakeupCheckpoint({ snapshotAvailable: true, turn: { status: "private", revision: -1 } }))
+      .toMatchObject({ snapshotAvailable: true, turn: { status: "other", revision: null } })
   })
 })
 
@@ -1669,6 +1739,7 @@ async function waitForSubmissionTerminalProof(expected: {
 
 async function readMultipartSubmissionTerminalDiagnostic(expected: {
   taskId: string; userId: string; jobId: string; sessionId: string; fillTurnId: string; workerTaskId: string; approvalId: string
+  captureStatus: string
 }) {
   try {
     const [task, attempts, terminalProofs, job] = await Promise.all([
@@ -1687,8 +1758,10 @@ async function readMultipartSubmissionTerminalDiagnostic(expected: {
     const counter = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null
     return {
       task: task ? { status: multipartDiagnosticState(task.status, ["queued", "filling", "waiting_for_authorization", "waiting_for_user", "submitted", "failed"]),
-        checkpoint: multipartDiagnosticState(task.checkpoint, ["queued", "form_filled", "submission_authorized", "submission_request_started", "submission_uncertain", "submission_verified", "failed"]) }
+        checkpoint: multipartDiagnosticState(task.checkpoint, ["queued", "form_filled", "submission_authorized", "submission_request_started", "submission_uncertain", "submission_verified", "user_takeover", "failed"]) }
         : "missing",
+      captureStatus: multipartDiagnosticState(expected.captureStatus,
+        ["bound", "attachment_unavailable", "attachment_mismatch", "headers_unavailable", "length_mismatch", "first_name_mismatch", "missing", "ambiguous", "other"]),
       attemptCount: attempts.length,
       attempt: attempt ? { state: multipartDiagnosticState(attempt.state, ["reserved", "submitted", "failed"]),
         errorCode: diagnosticSubmissionAttemptErrorCode(attempt.errorCode) ?? "none", responseRefPresent: attempt.responseRef !== null } : null,
@@ -1701,6 +1774,45 @@ async function readMultipartSubmissionTerminalDiagnostic(expected: {
         : "missing",
     }
   } catch { return { state: "unavailable" as const } }
+}
+
+const SAFE_MULTIPART_CAPTURE_STATUSES = ["REVIEWED_MULTIPART_CAPTURE bound", "REVIEWED_MULTIPART_CAPTURE attachment_unavailable",
+  "REVIEWED_MULTIPART_CAPTURE attachment_mismatch", "REVIEWED_MULTIPART_CAPTURE headers_unavailable",
+  "REVIEWED_MULTIPART_CAPTURE length_mismatch", "REVIEWED_MULTIPART_CAPTURE first_name_mismatch"] as const
+
+function safeMultipartCaptureStatus(lines: readonly string[]): string {
+  const captures = lines.filter(line => line.startsWith("REVIEWED_MULTIPART_CAPTURE "))
+  if (captures.length === 0) return "missing"
+  if (captures.length !== 1) return "ambiguous"
+  const status = captures[0]!
+  return SAFE_MULTIPART_CAPTURE_STATUSES.includes(status as typeof SAFE_MULTIPART_CAPTURE_STATUSES[number])
+    ? status.slice("REVIEWED_MULTIPART_CAPTURE ".length) : "other"
+}
+
+async function waitForMultipartSubmissionOutcome(expected: {
+  taskId: string; userId: string; jobId: string; sessionId: string; fillTurnId: string; workerTaskId: string
+  approvalId: string; constraintHash: string
+}, outcome: "submitted" | "manual", timeoutMs = 120_000): Promise<void> {
+  const until = Date.now() + timeoutMs
+  while (Date.now() < until) {
+    const [task, attempts] = await Promise.all([
+      testDb.applicationTask.findFirst({ where: { id: expected.taskId, userId: expected.userId, jobId: expected.jobId,
+        sessionId: expected.sessionId, fillTurnId: expected.fillTurnId, workerTaskId: expected.workerTaskId },
+        select: { status: true, checkpoint: true, workerTaskId: true, fillTurnId: true } }),
+      testDb.submissionAttempt.findMany({ where: { receiptId: expected.approvalId, userId: expected.userId, jobId: expected.jobId },
+        take: 2, select: { state: true, errorCode: true, responseRef: true, constraintHash: true } }),
+    ])
+    const attempt = attempts.length === 1 ? attempts[0] : null
+    if (!task || !attempt) { await delay(100); continue }
+    const exactScope = task.workerTaskId === expected.workerTaskId && task.fillTurnId === expected.fillTurnId
+      && attempt.constraintHash === expected.constraintHash
+    if (exactScope && outcome === "submitted" && task.status === "submitted" && task.checkpoint === "submission_verified"
+      && attempt.state === "submitted" && attempt.errorCode === null && attempt.responseRef === `application:${expected.taskId}`) return
+    if (exactScope && outcome === "manual" && task.status === "waiting_for_user" && task.checkpoint === "user_takeover"
+      && attempt.state === "failed" && attempt.errorCode === "browser_manual" && attempt.responseRef === null) return
+    await delay(100)
+  }
+  throw new Error("reviewed_multipart_submit_outcome_timeout")
 }
 
 async function matchingQueueJobs(queue: InstanceType<typeof Queue> | undefined, field: "turnId" | "taskId", id: string) {
@@ -4354,8 +4466,13 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       await waitLine(receiver, "REVIEWED_MULTIPART_RECEIVER_ARMED")
       submitWorkerCommands.write("start-reviewed-multipart-apply\n")
 
-      const capture = await waitLine(submitWorker, "REVIEWED_MULTIPART_CAPTURE", 60_000)
-      nativeBound = capture === "REVIEWED_MULTIPART_CAPTURE bound"
+      try { await waitLine(submitWorker, "REVIEWED_MULTIPART_CAPTURE", 60_000) }
+      catch {
+        process.stderr.write(`REVIEWED_MULTIPART_CAPTURE_DIAGNOSTIC ${safeMultipartCaptureStatus(submitWorker.lines)}\n`)
+        throw new Error("reviewed_multipart_capture_timeout")
+      }
+      const captureStatus = safeMultipartCaptureStatus(submitWorker.lines)
+      nativeBound = captureStatus === "bound"
       if (nativeBound) {
         await Promise.all([waitLine(receiver, "REVIEWED_MULTIPART_RECEIVER_ACCEPTED"),
           waitLine(submitWorker, "REVIEWED_MULTIPART_START_ACKNOWLEDGED"), waitLine(submitWorker, "REVIEWED_MULTIPART_RECEIPT_OBSERVING")])
@@ -4371,16 +4488,17 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         receiverCommands.write("release-reviewed-multipart-receipt\n")
         await waitLine(submitWorker, "REVIEWED_MULTIPART_RECEIPT_VERIFIED")
       } else {
-        expect(["attachment_unavailable", "attachment_mismatch", "headers_unavailable", "length_mismatch", "first_name_mismatch"]
-          .map(status => `REVIEWED_MULTIPART_CAPTURE ${status}`)).toContain(capture)
+        expect(["attachment_unavailable", "attachment_mismatch", "headers_unavailable", "length_mismatch", "first_name_mismatch"])
+          .toContain(captureStatus)
       }
 
       try {
-        await waitForSubmissionTerminalProof({ taskId: applicationTaskId, userId, jobId, sessionId, fillTurnId, workerTaskId, approvalId, constraintHash })
+        await waitForMultipartSubmissionOutcome({ taskId: applicationTaskId, userId, jobId, sessionId, fillTurnId,
+          workerTaskId, approvalId, constraintHash }, nativeBound ? "submitted" : "manual")
       } catch (error) {
         try {
           const diagnostic = await beforeDeadline(() => readMultipartSubmissionTerminalDiagnostic({ taskId: applicationTaskId,
-            userId, jobId, sessionId, fillTurnId, workerTaskId, approvalId }), Date.now() + 2_500)
+            userId, jobId, sessionId, fillTurnId, workerTaskId, approvalId, captureStatus }), Date.now() + 2_500)
           process.stderr.write(`REVIEWED_MULTIPART_TERMINAL_DIAGNOSTIC ${JSON.stringify(diagnostic)}\n`)
         } catch { process.stderr.write("REVIEWED_MULTIPART_TERMINAL_DIAGNOSTIC unavailable\n") }
         throw error
@@ -4404,8 +4522,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         expect(starts).toEqual([{ data: expect.objectContaining({ applicationTaskId, userId, jobId, sessionId,
           fillTurnId, workerTaskId, approvalId, constraintHash }) }])
       } else {
-        expect(attempt.state).not.toBe("submitted")
-        expect(attempt.responseRef).toBeNull()
+        expect(attempt).toMatchObject({ state: "failed", errorCode: "browser_manual", responseRef: null })
+        expect(terminalTask).toMatchObject({ status: "waiting_for_user", checkpoint: "user_takeover", workerTaskId, fillTurnId })
         expect(submitWorker.lines).not.toContain("REVIEWED_MULTIPART_START_ACKNOWLEDGED")
         expect(submitWorker.lines).not.toContain("REVIEWED_MULTIPART_RECEIPT_VERIFIED")
       }
@@ -4718,6 +4836,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     } catch (error) {
       const safe = safeCompletedFillFailureCategory(error)
       failure = new Error("completed_fill_integration_" + stage + "_" + safe)
+      const checkpoint = reviewedPreIntentCheckpointEvidence(error)
+      if (checkpoint) failure.message += "_checkpoint_" + checkpoint
       if (earlyPreArmWitness) failure.message += "_worker_milestone_" + lastCompletedFillWorkerMilestone(earlyPreArmWitness.workerMarkers)
     } finally {
       lifetime.abort()
