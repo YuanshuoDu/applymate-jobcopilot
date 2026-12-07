@@ -58,7 +58,9 @@ const multipartCandidate = { userId: `${ids.user}-multipart`, resumeId: `${ids.r
 const preIntentCandidate = { userId: `${ids.user}-pre-intent`, resumeId: `${ids.resume}-pre-intent`, email: `p${candidateEmail}` }
 const completedFillOrders = ["stop-first", "grant-first"] as const
 type CompletedFillOrder = typeof completedFillOrders[number]
+type ReviewedSourceStartBoundary = "seed" | "worker" | "job" | "session" | "message_route" | "message_post" | "source_turn" | "source_root"
 type ReviewedFillWitnessBoundary = "source" | "source_proof" | "wait_issuance" | "fixture_stats" | "worker"
+  | `source_${ReviewedSourceStartBoundary}`
   | "consumer" | "decision" | "deferred_ack" | "review_terminal" | "review_graph" | "fill_publish"
   | "fill_task" | "fill_turn" | "browser_binding" | "manifest" | "submit_approval" | "submit_material" | "browser_readback"
 type CompletedFillOriginalBoundary = `witness_${ReviewedFillWitnessBoundary}` | "turn_wait" | "root" | "filler" | "browser_baseline"
@@ -134,7 +136,9 @@ function safeCompletedFillFailureCategory(error: unknown): string {
     return "reviewed_pre_intent_terminal_timeout"
   }
   const reviewedFailure = /^reviewed_fill_failed:([a-z0-9_]{1,90})$/.exec(error.message)
-  return reviewedFailure && SAFE_DIAGNOSTIC_ERROR_CODES.has(reviewedFailure[1]!) ? reviewedFailure[1]! : "unavailable"
+  if (reviewedFailure && SAFE_DIAGNOSTIC_ERROR_CODES.has(reviewedFailure[1]!)) return reviewedFailure[1]!
+  const sourceFailure = /^reviewed_source_turn_failed:([a-z0-9_]{1,90})$/.exec(error.message)
+  return sourceFailure && SAFE_DIAGNOSTIC_ERROR_CODES.has(sourceFailure[1]!) ? sourceFailure[1]! : "unavailable"
 }
 
 function reviewedTurnWaitFailure(error: unknown): "timeout" | "worker_exited" | "other" {
@@ -2765,11 +2769,13 @@ function captureMultipartWakeDiagnostic(scope: MultipartWakeScope, ack?: Respons
 
 type MultipartWakeDiagnostic = Awaited<ReturnType<typeof captureMultipartWakeDiagnostic>>
 
-async function startReviewedSource(label: ReviewedSourceLabel): Promise<ReviewedScenario> {
+async function startReviewedSource(label: ReviewedSourceLabel, reportBoundary?: (boundary: ReviewedSourceStartBoundary) => void): Promise<ReviewedScenario> {
   const order = label === "stop-first" || label === "grant-first" ? label : undefined
   const candidate = order ? completedFillCandidates[order]
     : label === "multipart" ? multipartCandidate : label === "pre-intent" ? preIntentCandidate : undefined
+  reportBoundary?.("seed")
   const { userId, id: resumeId } = await seedCandidate(candidate)
+  reportBoundary?.("worker")
   if (!worker || exited(worker)) {
     if (order || label === "pre-intent") throw new Error("reviewed_pre_intent_worker_inactive")
     worker = spawnFixture("worker")
@@ -2777,25 +2783,31 @@ async function startReviewedSource(label: ReviewedSourceLabel): Promise<Reviewed
   }
   const scope = { userId, jobId: `full-loop-reviewed-job-${runId}-${label}`, sessionId: `full-loop-reviewed-session-${runId}-${label}` }
   reviewedScopes.push(scope)
+  reportBoundary?.("job")
   await testDb.job.create({ data: {
     id: scope.jobId, userId, company: "ApplyMate Synthetic Fixture Employer", role: "Software Engineer", location: "Dublin",
     url: order ? reviewedCompletedFillDestination : label === "multipart" ? reviewedMultipartDestination : reviewedDestination,
     description: "Synthetic selected-job description for isolated reviewed form-fill testing.",
     keywords: "TypeScript", score: 92, workflowState: "ready_to_apply", status: "saved",
   } })
+  reportBoundary?.("session")
   await testDb.agentSession.create({ data: { id: scope.sessionId, userId, goal: "Review a synthetic job application", status: "running", source: "application_full_loop" } })
   const token = await signedBearer(userId)
+  reportBoundary?.("message_route")
   const { POST: message } = await import("@/app/api/agent/sessions/[id]/messages/route")
   const response = await message(apiRequest(`/api/agent/sessions/${scope.sessionId}/messages`, token, "POST", {
     clientMessageId: `reviewed-source-${runId}-${label}`, delivery: "follow_up",
     content: [{ type: "text", text: reviewedGoal }], selectedJobPreparation: { jobId: scope.jobId },
   }), { params: Promise.resolve({ id: scope.sessionId }) })
+  reportBoundary?.("message_post")
   expect(response.status).toBe(202)
   const sourceTurnId = jsonString(await jsonResponse(response), "turnId")
   if (!sourceTurnId) throw new Error("reviewed_source_turn_missing")
+  reportBoundary?.("source_turn")
   const turn = await reviewedTurnTerminal(userId, scope.sessionId, sourceTurnId)
   if (turn.status !== "completed") throw new Error(`reviewed_source_turn_failed: ${diagnosticMachineErrorCode(turn.error) ?? "unknown"}`)
   expect(turn).toMatchObject({ source: "user", executionMode: "canonical_task_graph", input: { selectedJobPreparation: { jobId: scope.jobId } } })
+  reportBoundary?.("source_root")
   if (!turn.rootTaskId) throw new Error("reviewed_source_root_missing")
   return { ...scope, resumeId, token, sourceTurnId, sourceRootId: turn.rootTaskId }
 }
@@ -3806,7 +3818,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     reportBoundary?: (boundary: ReviewedFillWitnessBoundary) => void) {
     const bridgeOffset = reviewedBridgeAttempts.length
     reportBoundary?.("source")
-    const scenario = await startReviewedSource(label)
+    const scenario = await startReviewedSource(label, boundary => reportBoundary?.(`source_${boundary}`))
     reportBoundary?.("source_proof")
     const proof = await readReviewedSourceProof(scenario)
     const { userId, resumeId, sessionId, jobId, sourceTurnId } = scenario
