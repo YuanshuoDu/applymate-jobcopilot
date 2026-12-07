@@ -4272,6 +4272,12 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       expect(submitWorker.lines.includes("REVIEWED_MULTIPART_RUNTIME_OBSERVATION_ARMED")).toBe(true)
       const approvalResponse = await approve()
       expect(approvalResponse.status).toBe(200)
+      const approvedTask = await testDb.applicationTask.findFirst({
+        where: { id: applicationTaskId, userId, jobId, sessionId, fillTurnId,
+          fillTurnSessionId: sessionId, fillTurnUserId: userId },
+        select: { status: true, checkpoint: true },
+      })
+      expect(approvedTask).toEqual({ status: "filling", checkpoint: "submission_authorized" })
       const wakeScope = { userId, sessionId, jobId, applicationTaskId, fillTurnId, rootTaskId, approvalId, priorLeaseVersion: pendingFill.leaseVersion }
       const atApprovalAck = captureMultipartWakeDiagnostic(wakeScope, approvalResponse, submitWorker)
       const dispatches = await testDb.agentOutbox.findMany({ where: { topic: "application.submit.dispatch", aggregateId: sessionId } })
@@ -4545,16 +4551,17 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     if (!ordinaryQueue || !queue || !observer || !turnQueue || !subagentQueue) throw new Error("completed_fill_fixture_resources_unavailable")
     const lifetime = new AbortController()
     let selected: Child | undefined, receiver: Child | undefined, joined: Promise<boolean> | undefined
-    let wasPaused: boolean | undefined, ordinaryWasPaused: boolean | undefined, failure: Error | undefined
+    let privateWasPaused: boolean | undefined, ordinaryWasPaused: boolean | undefined, failure: Error | undefined
     let earlyPreArmWitness: CompletedFillPreArmWitness | undefined
     let stage = "setup"
     const retire = () => joined ??= joinCompletedFillProcess(selected)
     const abort = () => { lifetime.abort(); void retire() }
     try {
       assertCompletedFillIntegrationGuard()
-      wasPaused = await queue.isPaused()
+      privateWasPaused = await queue.isPaused()
       ordinaryWasPaused = await ordinaryQueue.isPaused()
-      if (wasPaused || await ordinaryQueue.isPaused()) throw new Error("completed_fill_fixture_queue_state_invalid")
+      if (privateWasPaused) throw new Error("completed_fill_fixture_private_queue_paused")
+      if (ordinaryWasPaused) throw new Error("completed_fill_fixture_ordinary_queue_paused")
       await ordinaryQueue.pause()
       await stopFixture(worker)
       if ((worker && !exited(worker)) || await ordinaryQueue.getWorkersCount() !== 0 || await queue.getWorkersCount() > 1
@@ -4654,17 +4661,17 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     } finally {
       lifetime.abort()
       let cleanupFailed = false
-      if (wasPaused !== undefined) {
+      if (privateWasPaused !== undefined) {
         try { await queueOperationBeforeDeadline(queue, () => queue.pause(), Date.now() + 4_000) } catch { cleanupFailed = true }
       }
       const workerClosed = await retire()
       const siteClosed = await joinCompletedFillProcess(receiver)
       cleanupFailed ||= !workerClosed || !siteClosed
-      if (!failure && !cleanupFailed && wasPaused !== undefined) {
+      if (!failure && !cleanupFailed && privateWasPaused !== undefined) {
         try {
           await liveCompletedFillJob(queue)
           if (await queue.getWorkersCount() !== 0) throw new Error("completed_fill_fixture_worker_not_closed")
-          if (!wasPaused) await queueOperationBeforeDeadline(queue, () => queue.resume(), Date.now() + 4_000)
+          if (!privateWasPaused) await queueOperationBeforeDeadline(queue, () => queue.resume(), Date.now() + 4_000)
         } catch { cleanupFailed = true }
       }
       if (workerClosed && ordinaryWasPaused === false) {
