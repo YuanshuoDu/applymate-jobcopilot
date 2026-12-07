@@ -327,6 +327,7 @@ const { Queue } = workerRequire("bullmq") as { Queue: new (name: string, options
 let site: Child | undefined
 let siteReady = false
 let worker: Child | undefined
+let activeRecoveryWorker: Child | undefined
 let applyQueue: InstanceType<typeof Queue> | undefined
 let turnQueue: InstanceType<typeof Queue> | undefined
 let subagentQueue: InstanceType<typeof Queue> | undefined
@@ -6210,6 +6211,10 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     subagentQueue = new Queue("agent-subagents", { connection: { host: "127.0.0.1", port: 6379, db: 15 } })
     await testDb.$connect()
     dbConnected = true
+    const foreignUser = await testDb.user.create({ data: {
+      id: ids.foreignUser, email: `${ids.foreignUser}@example.test`, name: "Other Candidate", plan: "pro",
+    } })
+    createdUsers.push(foreignUser.id)
     await startReviewedBridge()
     site = spawnFixture("site")
     await waitLine(site, "FIXTURE_READY")
@@ -6271,6 +6276,12 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       process.stderr.write(`APPLICATION_TASK_FULL_LOOP_FAILURE ${JSON.stringify(snapshot)}\n`)
     })
     checkTlsAndIsolation()
+    if (activeRecoveryWorker) {
+      const recoveryWorker = activeRecoveryWorker
+      await stopFixture(recoveryWorker, { requireGraceful: true })
+      if (worker === recoveryWorker) worker = undefined
+      activeRecoveryWorker = undefined
+    }
     if (!worker || exited(worker)) {
       worker = spawnFixture("worker")
       await waitLine(worker, "WORKER_READY", 90_000)
@@ -6282,8 +6293,6 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     ])
     expect(db).toBeDefined()
     const resume = await seedCandidate()
-    const foreignUser = await testDb.user.create({ data: { id: ids.foreignUser, email: `${ids.foreignUser}@example.test`, name: "Other Candidate", plan: "pro" } })
-    createdUsers.push(foreignUser.id)
     const job = await testDb.job.create({ data: {
       id: ids.job, userId: ids.user, company: "ApplyMate Synthetic Fixture Employer", role: "Software Engineer", location: "Dublin",
       url: "https://boards.greenhouse.io/example/jobs/1", description: "Synthetic role description for isolated form-fill testing.", keywords: "TypeScript", score: 92,
@@ -10032,6 +10041,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         process.stdout.write("REVIEWED_MULTIPART_STREAMING_CUT_CONFIRMED\n")
         worker = undefined
         const recoveryWorker = worker = spawnFixture("reviewed-active-recovery-worker")
+        activeRecoveryWorker = recoveryWorker
         await waitLine(recoveryWorker, "FIXTURE_READY", 90_000)
         const fixtureKey = await fixtureAccountingPublicKey(recoveryWorker)
         // The Worker observed a pool connection; it is not the later transaction client.
