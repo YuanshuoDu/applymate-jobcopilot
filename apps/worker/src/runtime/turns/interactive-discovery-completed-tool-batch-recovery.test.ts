@@ -43,7 +43,8 @@ function toolLifecycleMirror(callId: string, toolName: string, phase: "started" 
     : { toolCallId: callId, toolName, toolVersion: "1", status: "completed", output, errorCode: null }
   const digest = createHash("sha256").update(JSON.stringify(sourcePayload)).digest("hex").slice(0, 24)
   return { id: `tool-lifecycle:turn:${scope.rootTaskId}:${callId}:${phase}:${digest}`,
-    type: phase === "started" ? "tool_call.started" : "tool_call.completed", ...scope, actor: "orchestrator", itemId: null,
+    type: phase === "started" ? "tool_call.started" : "tool_call.completed", ...scope, taskId: scope.rootTaskId,
+    actor: "orchestrator", itemId: null,
     correlationId: callId, causationId: null, sequence: String(sequence),
     idempotencyKey: `turn:${scope.rootTaskId}:tool-lifecycle:${callId}:${phase}:${digest}`,
     eventItemType: null, eventItemStepId: null, eventItemTaskId: null, payload: phase === "started" ? null : sourcePayload }
