@@ -67,7 +67,10 @@ async function seed(): Promise<void> {
     VALUES ($1, $2, $3, $4, 0, 1, 'streaming', 0, '[]'::jsonb, '{}'::jsonb)`, [ids.rootStep, ids.session, ids.turn, ids.root])
 }
 
-async function completeWithProductionWorker(taskId: string): Promise<string> {
+type ProductionWorkerPhase = "analyst_source" | "native_auditor"
+const NON_COMPLETED_WORKER_OUTCOMES = new Set(["retrying", "failed", "waiting", "waiting_for_user", "interrupted", "skipped", "lease_lost"])
+
+async function completeWithProductionWorker(taskId: string, phase: ProductionWorkerPhase): Promise<string> {
   const [{ AgentTreeManager }, { createProductionChildExecutor }, { PgSubagentTaskStore }, { runSubagentQueueJob }] = await Promise.all([
     import("../subagents/manager.js"), import("../subagents/production-child-runtime.js"),
     import("../subagents/pg-store.js"), import("../../queue/subagent-pause-dispatch.js"),
@@ -104,7 +107,10 @@ async function completeWithProductionWorker(taskId: string): Promise<string> {
   try {
     const outcome = await runSubagentQueueJob(pool as unknown as PgSubagentPool, manager, executor,
       { taskId, sessionId: ids.session, rootTaskId: ids.root, ownerId: `root-terminal-native-${randomUUID()}` })
-    if (outcome.status !== "completed") throw new Error("root_terminal_native_control_did_not_complete")
+    if (outcome.status !== "completed") {
+      const status = NON_COMPLETED_WORKER_OUTCOMES.has(outcome.status) ? outcome.status : "unknown"
+      throw new Error(`root_terminal_native_${phase}_${status}`)
+    }
     return taskId
   } finally { await manager.shutdown() }
 }
@@ -133,7 +139,7 @@ describePg("Root terminal native verification receipts on disposable PostgreSQL"
         goal, successCriteria: criteria, allowedActions: ["jobs.search"], context: { fixture: "root-terminal-native-projection" } },
       outputSchemaMarker: { schemaVersion: ROLE_RESULT_SCHEMA, role: "analyst" } })
     const sourceTaskId = source.child.taskId
-    await completeWithProductionWorker(sourceTaskId)
+    await completeWithProductionWorker(sourceTaskId, "analyst_source")
     const graph = await pool!.query<{ count: number }>(`SELECT COUNT(*)::int AS "count" FROM "agent_items"
       WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "taskId" = $4 AND "type" = 'task_graph'` ,
     [taskGraphItemId(ids.root), ids.session, ids.turn, ids.root])
@@ -155,7 +161,7 @@ describePg("Root terminal native verification receipts on disposable PostgreSQL"
           AND "type" = 'native_verification.requested' AND "taskId" = $2)) AS "eventOutboxes"`,
     [ids.session, controlTaskId, `native-verification-request:${(await readControlOperation(controlTaskId))}`, `subagent-dispatch:${controlTaskId}`])
     expect(durable.rows[0]).toEqual({ requests: 1, dispatches: 1, eventOutboxes: 1 })
-    await completeWithProductionWorker(controlTaskId)
+    await completeWithProductionWorker(controlTaskId, "native_auditor")
 
     const client = await pool!.connect()
     try {
