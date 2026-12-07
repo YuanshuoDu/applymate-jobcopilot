@@ -3593,7 +3593,15 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     await turnQueue.pause()
     const handoff = await (async () => {
       try {
-        const decision = await approve(label)
+        const decision = await (async () => {
+          const previous = process.env.AGENT_REVIEWED_APPROVAL_DIAGNOSTICS
+          process.env.AGENT_REVIEWED_APPROVAL_DIAGNOSTICS = "1"
+          try { return await approve(label) }
+          finally {
+            if (previous === undefined) delete process.env.AGENT_REVIEWED_APPROVAL_DIAGNOSTICS
+            else process.env.AGENT_REVIEWED_APPROVAL_DIAGNOSTICS = previous
+          }
+        })()
         expect(decision.status).toBe(202)
         expect(await jsonResponse(decision)).toMatchObject({ waitId: approvalId, turnId: reviewTurnId, status: "approved", disposition: "resolved" })
         const outboxes = await testDb.agentOutbox.findMany({ where: { topic: "agent.reviewed-fill.dispatch", aggregateId: sessionId } })
