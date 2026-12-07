@@ -16580,10 +16580,13 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       await waitForProcessLine(workerTwo, "P3_DISCOVERY_WAIT_OUTCOME_COMMITTED", 90_000)
       const preStepBudget = await pool!.query<{
         turnBudget: unknown; rootBudget: unknown; usedSteps: number; scoutSteps: number; familyUsedSteps: number
+        maxOrdinal: number | null
       }>(
         `SELECT turn."budgetSnapshot" AS "turnBudget", root."budgetSnapshot" AS "rootBudget",
           (SELECT COUNT(*)::int FROM "agent_steps" AS step WHERE step."sessionId"=turn."sessionId"
             AND step."turnId"=turn."id" AND step."taskId"=turn."rootTaskId") AS "usedSteps",
+          (SELECT MAX(step."ordinal")::int FROM "agent_steps" AS step
+            WHERE step."sessionId"=turn."sessionId" AND step."turnId"=turn."id") AS "maxOrdinal",
           (SELECT COUNT(*)::int FROM "agent_steps" AS step WHERE step."sessionId"=turn."sessionId"
             AND step."turnId"=turn."id" AND step."taskId"=$5) AS "scoutSteps",
           (SELECT COUNT(*)::int FROM "agent_steps" AS family_step
@@ -16598,11 +16601,17 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         [value.turnId, value.sessionId, value.userId, rootTaskId, scout.rows[0]!.id],
       )
       expect(preStepBudget.rows).toHaveLength(1)
-      expect(preStepBudget.rows[0]).toMatchObject({ usedSteps: 2, scoutSteps: 2, familyUsedSteps: 4 })
-      const preStepMax = record(record(preStepBudget.rows[0]?.turnBudget)?.limits)?.maxSteps
+      const preStepLedger = preStepBudget.rows[0]!
+      expect(preStepLedger).toMatchObject({ usedSteps: 2, scoutSteps: 2, familyUsedSteps: 4 })
+      if (typeof preStepLedger.maxOrdinal !== "number" || !Number.isSafeInteger(preStepLedger.maxOrdinal)
+        || preStepLedger.maxOrdinal < 0) {
+        throw new Error("ObjectiveStart pre-Step ordinal ledger was invalid")
+      }
+      const expectedHeldOrdinal = preStepLedger.maxOrdinal + 1
+      const preStepMax = record(record(preStepLedger.turnBudget)?.limits)?.maxSteps
       expect(preStepMax).toBe(5)
-      expect(record(record(preStepBudget.rows[0]?.rootBudget)?.limits)?.maxSteps).toBe(5)
-      expect((preStepMax as number) - preStepBudget.rows[0]!.familyUsedSteps).toBe(1)
+      expect(record(record(preStepLedger.rootBudget)?.limits)?.maxSteps).toBe(5)
+      expect((preStepMax as number) - preStepLedger.familyUsedSteps).toBe(1)
       const steerService = await createDisposableWebSteerService(databaseUrl!)
       try {
         for (let index = 0; index < 72; index += 1) {
@@ -16761,7 +16770,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         rootLeaseOwner: `p3-process-restart-discovery-wait-resolver-${workerTwo.pid}`,
         rootAttemptCount: 1, rootLeaseExpiresAt: expect.any(Date), rootLeaseValid: true, rootInterruptRequestedAt: null,
         status: "streaming", stepStarted: 1, agendas: 1, modelStarted: 0, modelCompleted: 0, modelUsage: 0, modelFailed: 0,
-        rootStepCount: 3, scoutStepCount: 2, rootFamilyStepCount: 5, rootAgendaCount: 3, ordinal: 2 })
+        rootStepCount: 3, scoutStepCount: 2, rootFamilyStepCount: 5, rootAgendaCount: 3, ordinal: expectedHeldOrdinal })
+      expect(heldStep.ordinal).toBe(expectedHeldOrdinal)
       expect(heldStep.agendaEventId).toEqual(expect.any(String))
       expect(heldStep.ordinal).toBeGreaterThan(waitStep.rows[0]!.ordinal)
       const rootBudget = await pool!.query<{
@@ -16906,8 +16916,10 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       expect(reboundRoot.rows[0]).toMatchObject({ status: "running", attemptCount: 1,
         leaseOwner: `p3-process-restart-discovery-worker-${workerThree.pid}`,
         leaseExpiresAt: expect.any(Date), leaseValid: true, interruptRequestedAt: null })
-      const beforeResumeModel = await pool!.query<{ status: string; stepStarted: number; agendas: number; modelStarted: number }>(
-        `SELECT step."status",
+      const beforeResumeModel = await pool!.query<{
+        id: string; ordinal: number; status: string; stepStarted: number; agendas: number; modelStarted: number
+      }>(
+        `SELECT step."id", step."ordinal", step."status",
           (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=step."sessionId"
             AND event."turnId"=step."turnId" AND event."taskId"=step."taskId" AND event."type"='step.started'
             AND event."correlationId"=step."id") AS "stepStarted",
@@ -16920,14 +16932,17 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
          FROM "agent_steps" AS step WHERE step."id"=$1 AND step."sessionId"=$2 AND step."turnId"=$3 AND step."taskId"=$4`,
         [heldStep.id, value.sessionId, value.turnId, rootTaskId],
       )
-      expect(beforeResumeModel.rows).toEqual([{ status: "streaming", stepStarted: 1, agendas: 1, modelStarted: 0 }])
+      expect(beforeResumeModel.rows).toEqual([{ id: heldStep.id, ordinal: expectedHeldOrdinal,
+        status: "streaming", stepStarted: 1, agendas: 1, modelStarted: 0 }])
       workerThree.stdin?.write("continue-before-model-start\n")
       await waitForProcessLine(workerThree, "P3_OBJECTIVE_ROOT_MODEL_STREAM ", 90_000)
       await waitForTurnStatus(pool!, value.turnId, "completed", 90_000, DISCOVERY_RESTART_WAIT_CALL_ID)
       const resumed = await pool!.query<{
-        status: string; inputThroughSequence: string; consumedInputIds: unknown; rootStepCount: number; rootAgendaCount: number
+        id: string; ordinal: number; status: string; inputThroughSequence: string; consumedInputIds: unknown
+        rootStepCount: number; rootAgendaCount: number
         agendaEventId: string | null; stepStarted: number; agendas: number; modelStarted: number; modelCompleted: number; modelFailed: number
-      }>(`SELECT step."status", step."inputThroughSequence"::text AS "inputThroughSequence", step."consumedInputIds",
+      }>(`SELECT step."id", step."ordinal", step."status",
+          step."inputThroughSequence"::text AS "inputThroughSequence", step."consumedInputIds",
           (SELECT COUNT(*)::int FROM "agent_steps" AS root_step WHERE root_step."sessionId"=step."sessionId"
             AND root_step."turnId"=step."turnId" AND root_step."taskId"=step."taskId") AS "rootStepCount",
           (SELECT COUNT(*)::int FROM "agent_events" AS root_event WHERE root_event."sessionId"=step."sessionId"
@@ -16957,7 +16972,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
           AND turn."userId"=$5 AND turn."rootTaskId"=$4 AND session."userId"=$5 LIMIT 2`,
       [heldStep.id, value.sessionId, value.turnId, rootTaskId, value.userId])
       expect(resumed.rows).toHaveLength(1)
-      expect(resumed.rows[0]).toMatchObject({ status: "completed", inputThroughSequence: heldStep.inputThroughSequence,
+      expect(resumed.rows[0]).toMatchObject({ id: heldStep.id, ordinal: expectedHeldOrdinal,
+        status: "completed", inputThroughSequence: heldStep.inputThroughSequence,
         consumedInputIds: consumedIds, rootStepCount: 3, rootAgendaCount: 3, agendaEventId: heldStep.agendaEventId,
         stepStarted: 1, agendas: 1, modelStarted: 1, modelCompleted: 1, modelFailed: 0 })
       const completedTurn = await pool!.query<{ status: string; finalResponse: string | null }>(
