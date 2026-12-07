@@ -15,14 +15,14 @@ const scope: ApprovalScopeInput = {
   expiresAt: timeAt(60),
 }
 
-async function makeRow(): Promise<Record<string, unknown>> {
+async function makeRow(value: ApprovalScopeInput = scope): Promise<Record<string, unknown>> {
   const nonceHash = await hashApprovalNonce("nonce_1")
-  const scopeHash = await hashApprovalScope(protocolScope(scope, nonceHash))
+  const scopeHash = await hashApprovalScope(protocolScope(value, nonceHash))
   return {
-    id: "approval_1", sessionId: scope.sessionId, taskId: "task_1", userId: scope.userId, turnId: scope.turnId, toolCallId: scope.toolCallId,
-    jobId: scope.jobId, type: scope.action, status: "approved", title: "Submit", body: "Review", payload: { jobId: scope.jobId },
-    resourceHash: scope.resourceHash, materialHash: scope.materialHash, answersHash: scope.answersHash, scopeHash, nonceHash,
-    revision: scope.revision, expiresAt: scope.expiresAt, decidedAt: new Date(), consumedAt: null, createdAt: new Date(),
+    id: "approval_1", sessionId: value.sessionId, taskId: "task_1", userId: value.userId, turnId: value.turnId, toolCallId: value.toolCallId,
+    jobId: value.jobId, type: value.action, status: "approved", title: "Submit", body: "Review", payload: { jobId: value.jobId },
+    resourceHash: value.resourceHash, materialHash: value.materialHash, answersHash: value.answersHash, scopeHash, nonceHash,
+    revision: value.revision, expiresAt: value.expiresAt, decidedAt: new Date(), consumedAt: null, createdAt: new Date(),
   }
 }
 
@@ -128,6 +128,31 @@ describe("Worker PG approval store", () => {
     expect(calls).not.toContain("BEGIN")
     expect(calls).not.toContain("COMMIT")
     expect(calls.some(text => text.includes('UPDATE "agent_turns" SET "status" = \'waiting_for_approval\''))).toBe(true)
+  })
+
+  it("keeps the taskless Wait start separate from the task-bound approval request", async () => {
+    const reviewScope = { ...scope, action: "review_application" as const }
+    const row = await makeRow(reviewScope)
+    const { pool, client } = fakePool(row)
+    const store = createPgApprovalStore(pool, { userId: scope.userId })
+
+    await store.issueInTransaction(client as never, {
+      approvalId: row.id as string, taskId: "application_task_1", scope: reviewScope,
+      title: "Review", body: "Approve the reviewed materials", payload: { applicationTaskId: "application_task_1" }, nonce: "nonce_1",
+    })
+
+    const writes = (client.query.mock.calls as Array<[string, unknown[]?]>)
+      .filter(([sql]) => sql.includes('INSERT INTO "agent_events"'))
+    const waitStarted = writes.find(([, values]) => values?.[6] === "item.started")?.[1]
+    const approvalRequested = writes.find(([, values]) => values?.[6] === "approval.requested")?.[1]
+    expect(waitStarted?.[4]).toBeNull()
+    expect(approvalRequested?.[4]).toBe("application_task_1")
+
+    const outbox = (client.query.mock.calls as Array<[string, unknown[]?]>)
+      .filter(([sql]) => sql.includes('INSERT INTO "agent_outbox"'))
+      .map(([, values]) => JSON.parse(String(values?.[3])) as { type: string; taskId: string | null })
+    expect(outbox.find(event => event.type === "item.started")?.taskId).toBeNull()
+    expect(outbox.find(event => event.type === "approval.requested")?.taskId).toBe("application_task_1")
   })
 
   it("rolls back issue when projectApprovalWait loses the open-session fence", async () => {
