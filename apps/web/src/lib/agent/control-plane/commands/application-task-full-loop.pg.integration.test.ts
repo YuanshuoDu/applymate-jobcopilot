@@ -58,7 +58,10 @@ const multipartCandidate = { userId: `${ids.user}-multipart`, resumeId: `${ids.r
 const preIntentCandidate = { userId: `${ids.user}-pre-intent`, resumeId: `${ids.resume}-pre-intent`, email: `p${candidateEmail}` }
 const completedFillOrders = ["stop-first", "grant-first"] as const
 type CompletedFillOrder = typeof completedFillOrders[number]
-type CompletedFillOriginalBoundary = "witness" | "turn_wait" | "root" | "filler" | "browser_baseline"
+type ReviewedFillWitnessBoundary = "source" | "source_proof" | "wait_issuance" | "fixture_stats" | "worker"
+  | "consumer" | "decision" | "deferred_ack" | "review_terminal" | "review_graph" | "fill_publish"
+  | "fill_task" | "fill_turn" | "browser_binding" | "manifest" | "submit_approval" | "submit_material" | "browser_readback"
+type CompletedFillOriginalBoundary = `witness_${ReviewedFillWitnessBoundary}` | "turn_wait" | "root" | "filler" | "browser_baseline"
   | "routes" | "approval_receipt" | "approval_park" | "pre_intent_before" | "terminal" | "pre_intent_after" | "entry_state"
 type ReviewedSourceLabel = "positive" | "denied" | "multipart" | "pre-intent" | CompletedFillOrder
 const completedFillCandidates = {
@@ -3799,13 +3802,19 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     expect((await requestFixtureStats()).submitCount).toBe(1)
   }, 300_000)
 
-  async function witnessReviewedFill(label: Exclude<ReviewedSourceLabel, "denied">, cleanup?: (callback: () => Promise<void>) => void) {
+  async function witnessReviewedFill(label: Exclude<ReviewedSourceLabel, "denied">, cleanup?: (callback: () => Promise<void>) => void,
+    reportBoundary?: (boundary: ReviewedFillWitnessBoundary) => void) {
     const bridgeOffset = reviewedBridgeAttempts.length
+    reportBoundary?.("source")
     const scenario = await startReviewedSource(label)
+    reportBoundary?.("source_proof")
     const proof = await readReviewedSourceProof(scenario)
     const { userId, resumeId, sessionId, jobId, sourceTurnId } = scenario
+    reportBoundary?.("wait_issuance")
     const { approvalId, waitItemId, reviewTurnId, applicationTaskId, approve } = await issueReviewedWait(scenario, label)
+    reportBoundary?.("fixture_stats")
     const before = await requestFixtureStats()
+    reportBoundary?.("worker")
     if (!turnQueue) throw new Error("reviewed_turn_queue_unavailable")
     const reviewedWorker = worker, reviewedStdin = reviewedWorker?.stdin
     if (!reviewedWorker || !reviewedStdin) throw new Error("reviewed_worker_command_unavailable")
@@ -3816,11 +3825,13 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       reviewedStdin.write("stop-reviewed-wakeups\n")
       await waitLine(reviewedWorker, "REVIEWED_WAKEUP_CONSUMER_CLOSED")
     })
+    reportBoundary?.("consumer")
     reviewedStdin.write("start-reviewed-wakeups\n")
     await waitLine(reviewedWorker, "REVIEWED_WAKEUP_CONSUMER_READY")
     // Let the real publisher run while only the successor Turn dequeue is paused.
     // The accepted decision and its wakeup/outbox are still written by the broker.
     await turnQueue.pause()
+    reportBoundary?.("decision")
     const handoff = await (async () => {
       try {
         const decision = await (async () => {
@@ -3851,6 +3862,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         expect(outbox).toMatchObject({ idempotencyKey: `agent-reviewed-fill:${approvalId}`, publishedAt: null, attemptCount: 0 })
         expect(outbox.payload).toEqual({ schemaVersion: "agent-harness.v2.reviewed-fill-handoff.v1", approvalId, userId,
           sessionId, applicationTaskId, predecessorTurnId: reviewTurnId })
+        reportBoundary?.("deferred_ack")
         await pollReviewed("reviewed_fill_deferred_delivery_missing", async () => reviewedBridgeAttempts.some(
           attempt => attempt.outboxId === outbox.id && attempt.status === "deferred" && !attempt.lost) ? true : null, 30_000)
         expect(reviewedOwnerLookupControls).toEqual({ fakeGuc: true, forgedRegistration: true, wrongPurpose: true,
@@ -3868,6 +3880,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       }
     })()
 
+    reportBoundary?.("review_terminal")
     const review = await reviewedTurnTerminal(userId, sessionId, reviewTurnId).catch(async (error: unknown) => {
       if (!(error instanceof Error) || error.message !== "reviewed_turn_terminal_timeout") throw error
       const checkpoint = await reviewedWakeupCheckpoint(userId, sessionId, reviewTurnId, waitItemId)
@@ -3901,6 +3914,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       }) + "\n")
     }
     expect(review).toMatchObject({ status: "completed", executionMode: "canonical_task_graph", leaseOwnerId: null, leaseExpiresAt: null })
+    reportBoundary?.("review_graph")
     const reviewRoot = await testDb.subAgentTask.findFirstOrThrow({ where: { id: review.rootTaskId ?? "", rootTaskId: review.rootTaskId ?? "", sessionId,
       turnId: reviewTurnId, parentTaskId: null, role: "orchestrator", taskType: "root" } })
     expect(reviewRoot).toMatchObject({ status: "completed", attemptCount: 1, failureReason: null, leaseOwner: null,
@@ -3915,6 +3929,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       sessionId, applicationTaskId, jobId, sourceTurnId,
     } }])
 
+    reportBoundary?.("fill_publish")
     const published = await pollReviewed("reviewed_fill_lost_ack_recovery_timeout", async () => {
       const current = await testDb.agentOutbox.findUniqueOrThrow({ where: { id: handoff.id }, select: { publishedAt: true, attemptCount: true } })
       return current.publishedAt ? current : null
@@ -3925,6 +3940,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     expect(attempts.filter(attempt => attempt.status !== "deferred").map(({ status, lost }) => ({ status, lost })))
       .toEqual(label === "positive" ? [{ status: "queued", lost: true }, { status: "duplicate", lost: false }] : [{ status: "queued", lost: false }])
 
+    reportBoundary?.("fill_task")
     const fill = await pollReviewed("reviewed_fill_form_filled_timeout", async () => {
       const task = await testDb.applicationTask.findUniqueOrThrow({ where: { id: applicationTaskId } })
       if (task.status === "failed") throw new Error(`reviewed_fill_failed: ${diagnosticMachineErrorCode(task.error) ?? "unknown"}`)
@@ -3932,6 +3948,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     }, 150_000)
     const fillTurnId = fill.fillTurnId
     if (!fillTurnId) throw new Error("reviewed_fill_turn_missing")
+    reportBoundary?.("fill_turn")
     expect(fill).toMatchObject({ userId, resumeId, fillTurnUserId: userId, sessionId, fillTurnSessionId: sessionId, jobId })
     const turns = await testDb.agentTurn.findMany({ where: { userId, sessionId }, select: { id: true, input: true, executionMode: true } })
     expect(turns.map(turn => turn.id).sort()).toEqual([fillTurnId, reviewTurnId, sourceTurnId].sort())
@@ -3940,6 +3957,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     } })
     expect(await testDb.agentOutbox.count({ where: { aggregateId: sessionId, topic: "agent.turn.dispatch", idempotencyKey: `turn-dispatch:${fillTurnId}` } })).toBe(1)
     expect(await testDb.agentInput.count({ where: { userId, sessionId, clientMessageId: handoff.idempotencyKey, targetTurnId: fillTurnId } })).toBe(1)
+    reportBoundary?.("browser_binding")
     const browserProofs = await testDb.applicationTaskEvent.findMany({ where: { taskId: applicationTaskId,
       type: "reviewed_application_fill_browser_started", actor: "worker" }, select: { data: true } })
     expect(browserProofs).toHaveLength(1)
@@ -3953,15 +3971,18 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
 
     const reviewedCoverLetterHash = await hashReviewedApplicationMaterialProof(proof)
     if (!reviewedCoverLetterHash) throw new Error("reviewed_source_proof_hash_invalid")
+    reportBoundary?.("manifest")
     const manifest = await testDb.agentArtifact.findUniqueOrThrow({ where: { id: `application:${applicationTaskId}` } })
     expect(manifest).toMatchObject({ userId, jobId, artifactType: "application", lifecycle: "base" })
     expect(isApplicationSubmissionManifest(manifest.content)).toBe(true)
+    reportBoundary?.("submit_approval")
     const approvals = await testDb.agentApproval.findMany({ where: { userId, sessionId, type: "submit_application" } })
     expect(approvals).toHaveLength(1)
     const submit = approvals[0]!
     const receiptPayload = { applicationTaskId, jobId, resumeId: fill.resumeId, coverLetterId: fill.coverLetterId }
     expect(submit).toMatchObject({ status: "pending", consumedAt: null, decidedAt: null, jobId, taskId: applicationTaskId, turnId: fillTurnId })
     expect(canonicalJson(submit.payload) === canonicalJson(receiptPayload)).toBe(true)
+    reportBoundary?.("submit_material")
     const approvedMaterial = await bindReviewedApplicationSubmissionMaterial(submit.payload, browserBinding.proof)
     if (!approvedMaterial) throw new Error("reviewed_submit_material_binding_invalid")
     expect(approvedMaterial.reviewedCoverLetterHash === reviewedCoverLetterHash).toBe(true)
@@ -3972,6 +3993,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     expect(await testDb.agentItem.findUniqueOrThrow({ where: { id: `agent-wait:approval:${submit.id}` } })).toMatchObject({
       sessionId, turnId: fillTurnId, type: "approval_request", status: "started", content: { approvalId: submit.id, action: "submit_application" },
     })
+    reportBoundary?.("browser_readback")
     const after = await pollReviewed("reviewed_letter_exact_browser_readback_missing", async () => {
       const stats = await requestFixtureStats()
       return stats.reviewedMaterialExactCount > before.reviewedMaterialExactCount ? stats : null
@@ -4435,7 +4457,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     const { userId, sessionId, jobId, applicationTaskId, fillTurnId, approvalId, artifactHash, fillerTaskId, fillerAttemptCount } =
       await witnessReviewedFill("multipart", onTestFinished)
     const fillScope = { id: fillTurnId, userId, sessionId }
-    let nativeBound = false, captureStatus = "missing"
+    let nativeBound = false, captureStatus = "missing", wakeScope: MultipartWakeScope | undefined
     let holdTimeoutDiagnostics: Promise<[MultipartWakeDiagnostic, MultipartWakeDiagnostic]> | undefined
     try {
       const pendingFill = await testDb.agentTurn.findFirstOrThrow({ where: fillScope,
@@ -4478,7 +4500,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         select: { status: true, checkpoint: true },
       })
       expect(approvedTask).toEqual({ status: "filling", checkpoint: "submission_authorized" })
-      const wakeScope = { userId, sessionId, jobId, applicationTaskId, fillTurnId, rootTaskId, approvalId, priorLeaseVersion: pendingFill.leaseVersion }
+      wakeScope = { userId, sessionId, jobId, applicationTaskId, fillTurnId, rootTaskId, approvalId,
+        priorLeaseVersion: pendingFill.leaseVersion }
       const atApprovalAck = captureMultipartWakeDiagnostic(wakeScope, approvalResponse, submitWorker)
       const dispatches = await testDb.agentOutbox.findMany({ where: { topic: "application.submit.dispatch", aggregateId: sessionId } })
       expect(dispatches).toHaveLength(1)
@@ -4585,7 +4608,9 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       const terminalWait = reviewedTurnWaitFailure(error)
       const checkpoint = await reviewedWakeupCheckpoint(userId, sessionId, fillTurnId, "agent-wait:approval:" + approvalId)
         .catch(() => ({ snapshotAvailable: false }))
-      const wakeDiagnostic = await captureMultipartWakeDiagnostic(wakeScope, undefined, submitWorker)
+      const wakeDiagnostic = wakeScope
+        ? await captureMultipartWakeDiagnostic(wakeScope, undefined, submitWorker).catch(() => MULTIPART_WAKE_UNAVAILABLE)
+        : MULTIPART_WAKE_UNAVAILABLE
       process.stderr.write(`REVIEWED_MULTIPART_TURN_TIMEOUT ${JSON.stringify({ captureStatus, outcome: nativeBound ? "submitted" : "manual",
         checkpoint: safeReviewedWakeupCheckpoint({ ...checkpoint, terminalWait }), wakeDiagnostic })}\n`)
       throw new Error(terminalWait === "timeout" ? "reviewed_multipart_turn_timeout"
@@ -4606,8 +4631,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       }
       throw error
     }
-    reportBoundary("witness")
-    const fill = await witnessReviewedFill(order)
+    const fill = await witnessReviewedFill(order, undefined, boundary => reportBoundary(`witness_${boundary}`))
     const { userId, sessionId, jobId, applicationTaskId, fillTurnId, approvalId, fillerTaskId, fillerAttemptCount } = fill
     reportBoundary("turn_wait")
     const pending = await pollReviewed("completed_fill_fixture_original_wait_missing", () => testDb.agentTurn.findFirst({
