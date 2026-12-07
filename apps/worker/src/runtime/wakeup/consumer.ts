@@ -204,14 +204,23 @@ export async function drainAgentWakeups(pool: Pick<pg.Pool, "connect">, batchSiz
       ? await selectSettledFillWakeHints(pool, options, batchSize) : await pager!.next()
     if (rows.length === 0) return processed
     let retryPending = false
+    const deferredAggregates = new Set<string>()
     for (const row of rows) {
       if (stopRequested?.()) return processed
+      if (pager && deferredAggregates.has(row.aggregateId)) {
+        continue
+      }
       const outcome = await processWakeupRow(pool, row, options)
       pager?.advance(row)
-      if (outcome === "deferred") return processed
+      if (outcome === "deferred") {
+        if (!pager) return processed
+        deferredAggregates.add(row.aggregateId)
+        continue
+      }
       if (outcome === "published") processed += 1
       if (outcome === "retry") retryPending = true
     }
+    if (pager && deferredAggregates.size > 0) return processed
     if (stopRequested?.() || retryPending && !pager) return processed
   }
 }

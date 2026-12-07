@@ -6166,6 +6166,9 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     if (cleanupError) throw cleanupError
   }, 60_000)
 
+  // The real Apply queue is shared by this disposable fixture; prove its parked lane before prior scenarios enqueue work.
+  it("holds, submits and atomically settles one original parked Workbench Fill", runParkedSettledOriginalScenario, 300_000)
+
   it("runs Gate → authenticated form answer → scoped submit approval → durable BullMQ/Worker with uncertain-submit no-replay", async () => {
     onTestFailed(async () => {
       let snapshot: unknown
@@ -9253,7 +9256,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     })
   }
 
-  it("holds, submits and atomically settles one original parked Workbench Fill", async () => {
+  async function runParkedSettledOriginalScenario() {
     parkedApplyQueueHandoff = "cleanup_unconfirmed"
     const queue = applyQueue
     if (!queue) throw new Error("parked_settled_apply_queue_unavailable")
@@ -9581,7 +9584,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       }
     }
     if (failure) throw failure
-  }, 300_000)
+  }
 
   it("requires the actual native multipart attachment before one protected submission and receipt", async () => {
     if (parkedApplyQueueHandoff === "cleanup_unconfirmed" || parkedApplyQueueHandoff === "initially_paused") {

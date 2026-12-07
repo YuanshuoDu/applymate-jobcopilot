@@ -910,6 +910,30 @@ describe("Agent wakeup consumer", () => {
     expect(fake.dispatchRows()).toHaveLength(1)
   })
 
+  it("continues a bounded sweep past a deferred Session but leaves its later wakes pending", async () => {
+    const deferred: AgentTurnWakeupPayload = { ...wakeup, eventId: "live_scheduled", turnId: "scheduled_turn" }
+    const sameSession: AgentTurnWakeupPayload = { ...wakeup, eventId: "same_session_later", turnId: "later_turn" }
+    const otherSession: AgentTurnWakeupPayload = { ...wakeup, eventId: "other_session_later", sessionId: "session_2", turnId: "queued_turn" }
+    const fake = fakePool({ payload: deferred, turn: { userId: "user_1", status: "waiting_for_user", revision: 6,
+      source: "automation", executionMode: "canonical_task_graph", input: { automationRunMode: "scheduled" },
+      rootTaskId: "scheduled_root", hasLiveLease: true }, item: { status: "completed", taskId: null,
+      content: { waitKind: "question", questionId: deferred.waitId, toolCallId: deferred.toolCallId,
+        answer: "continue", answerAvailable: true } }, queuedTurnId: otherSession.turnId, rows: [
+      { id: "deferred_outbox", aggregateId: "session_1", payload: wakeupEnvelope(deferred), createdAt: "2026-12-01 10:00:00.000" },
+      { id: "same_session_outbox", aggregateId: "session_1", payload: wakeupEnvelope(sameSession), createdAt: "2026-12-01 10:00:01.000" },
+      { id: "other_session_outbox", aggregateId: "session_2", payload: wakeupEnvelope(otherSession), createdAt: "2026-12-01 10:00:02.000" },
+    ] })
+
+    await expect(drainAgentWakeups(fake.pool, 3)).resolves.toBe(1)
+
+    expect(fake.rows.get("deferred_outbox")?.publishedAt).toBeNull()
+    expect(fake.rows.get("same_session_outbox")?.publishedAt).toBeNull()
+    expect(fake.rows.get("other_session_outbox")?.publishedAt).not.toBeNull()
+    expect(fake.outboxUpdates).toEqual([{ id: "other_session_outbox", lastError: null }])
+    expect(fake.turn).toMatchObject({ status: "waiting_for_user", hasLiveLease: true })
+    expect(fake.dispatchRows()).toHaveLength(0)
+  })
+
   it("holds only the nominated settled Fill wake and continues to an ordinary question", async () => {
     const fake = fakePool({ rows: [
       { id: "settled_fill", aggregateId: "session_1", payload: settledSubmitEnvelope() },
