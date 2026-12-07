@@ -1522,6 +1522,8 @@ function processLineWaitFailureKind(error: unknown, prefix: string): string {
   const message = error instanceof Error ? error.message : ""
   if (message.startsWith(`Worker exited before ${prefix}`)) return "exited_before_marker"
   if (message.startsWith(`Timed out waiting for ${prefix}`)) return "timeout"
+  if (message.startsWith("Worker exited before ") && message.includes(" marker;")) return "exited_before_marker"
+  if (message.startsWith("Timed out waiting for ") && message.includes(" marker;")) return "timeout"
   return "other"
 }
 
@@ -9070,6 +9072,18 @@ describe("persisted TaskGraph wait scope", () => {
 })
 
 describe("compact TaskGraph wait failure diagnostics", () => {
+  it("classifies restart marker exit and timeout without exposing the message", () => {
+    expect(processLineWaitFailureKind(
+      new Error("Worker exited before Scout history resume marker; process details omitted"),
+      "P3_DISCOVERY_SCOUT_HISTORY_RESUMED ",
+    )).toBe("exited_before_marker")
+    expect(processLineWaitFailureKind(
+      new Error("Timed out waiting for Scout history resume marker; process details omitted"),
+      "P3_DISCOVERY_SCOUT_HISTORY_RESUMED ",
+    )).toBe("timeout")
+    expect(processLineWaitFailureKind(new Error("unclassified private detail"), "P3_MARKER ")).toBe("other")
+  })
+
   it("projects bounded recovery scan page counts without task identities", () => {
     const worker = { output: [`P3_DISCOVERY_SCOUT_RECOVERY_TRACE ${JSON.stringify({
       scanCount: 310, candidateNotSeenScanCount: 310, candidateSeenScanCount: 0,
@@ -18048,6 +18062,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
             sizeBytes: boundedWorkerDiagnosticNumber(reference.sizeBytes, 0, 10_000_000),
           },
           worker: {
+            processState: worker.signalCode !== null ? "signaled" : worker.exitCode !== null ? "exited" : "running",
             scoutStartedMarkerCount: Math.min(worker.output.filter(line => line.startsWith(markerPrefix)).length, 100),
             scoutSettledMarkerCount: Math.min(worker.output.filter(line => line.startsWith(settledPrefix)).length, 100),
             exactScoutQueueEvents: Object.fromEntries(queueEventKinds.map(kind => [kind,
