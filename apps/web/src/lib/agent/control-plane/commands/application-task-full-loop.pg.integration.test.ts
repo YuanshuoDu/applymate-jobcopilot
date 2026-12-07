@@ -2392,11 +2392,12 @@ type ParkedSettledQueueScope = Readonly<{
 function projectParkedSettledQueueJob(job: { id?: string; name?: string; data: unknown }, scope: ParkedSettledQueueScope, workerTaskId: string) {
   const data = jsonRecord(job.data)
   const applicationMatches = data?.applicationTaskId === scope.applicationTaskId
-  const fillScopeMatches = data?.userId === scope.userId && data?.sessionId === scope.sessionId
-    && data?.jobId === scope.jobId && data?.fillTurnId === scope.fillTurnId
+  const fillTurnMatches = data?.fillTurnId === scope.fillTurnId
   const approvalMatches = data?.receiptId === scope.approvalId
   const ownerJobMatches = data?.userId === scope.userId && data?.jobId === scope.jobId
-  const candidate = job.id === workerTaskId || applicationMatches || fillScopeMatches || approvalMatches || ownerJobMatches
+  const sessionJobMatches = data?.sessionId === scope.sessionId && data?.jobId === scope.jobId
+  const candidate = job.id === workerTaskId || applicationMatches || fillTurnMatches || approvalMatches
+    || ownerJobMatches || sessionJobMatches
   const identityComplete = typeof job.id === "string" && job.id.length > 0
     && [data?.userId, data?.sessionId, data?.jobId, data?.applicationTaskId, data?.fillTurnId, data?.receiptId, data?.constraintHash]
       .every(value => typeof value === "string" && value.length > 0 && value.trim() === value)
@@ -2445,6 +2446,14 @@ describe("parked settled queue scope", () => {
     const sameOwnerJob = { ...foreignScope, userId: scope.userId, jobId: scope.jobId }
     const sameOwnerJobTaskId = expectedSubmissionDispatchIds({ ...sameOwnerJob, workerTaskId: "" }).workerTaskId
     expect(projectParkedSettledQueueJob({ id: sameOwnerJobTaskId, name: "apply", data: payload(sameOwnerJob) }, scope, workerTaskId))
+      .toMatchObject({ candidate: true, exactIdentity: false, classification: "target_or_mismatch" })
+    const sameSessionJob = { ...foreignScope, sessionId: scope.sessionId, jobId: scope.jobId }
+    const sameSessionJobTaskId = expectedSubmissionDispatchIds({ ...sameSessionJob, workerTaskId: "" }).workerTaskId
+    expect(projectParkedSettledQueueJob({ id: sameSessionJobTaskId, name: "apply", data: payload(sameSessionJob) }, scope, workerTaskId))
+      .toMatchObject({ candidate: true, exactIdentity: false, classification: "target_or_mismatch" })
+    const sameFillTurn = { ...foreignScope, fillTurnId: scope.fillTurnId }
+    const sameFillTurnTaskId = expectedSubmissionDispatchIds({ ...sameFillTurn, workerTaskId: "" }).workerTaskId
+    expect(projectParkedSettledQueueJob({ id: sameFillTurnTaskId, name: "apply", data: payload(sameFillTurn) }, scope, workerTaskId))
       .toMatchObject({ candidate: true, exactIdentity: false, classification: "target_or_mismatch" })
     expect(projectParkedSettledQueueJob({ id: workerTaskId, name: "apply", data: payload(scope) }, scope, workerTaskId))
       .toMatchObject({ candidate: true, exactIdentity: true })
