@@ -3644,6 +3644,30 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         .catch(() => ({ snapshotAvailable: false }))
       throw new Error(`reviewed_turn_terminal_timeout; safe checkpoint=${JSON.stringify(checkpoint)}`)
     })
+    if (review.status !== "completed") {
+      const rootTaskId = review.rootTaskId
+      const [roots, steps, failedEventCount] = await Promise.all([
+        rootTaskId ? testDb.subAgentTask.findMany({ where: { id: rootTaskId, rootTaskId, sessionId, turnId: reviewTurnId,
+          parentTaskId: null, role: "orchestrator", taskType: "root" }, take: 2,
+          select: { status: true, failureReason: true, attemptCount: true, leaseOwner: true, leaseExpiresAt: true } }) : Promise.resolve([]),
+        rootTaskId ? testDb.agentStep.findMany({ where: { sessionId, turnId: reviewTurnId, taskId: rootTaskId },
+          orderBy: [{ ordinal: "desc" }, { attempt: "desc" }], take: 3,
+          select: { ordinal: true, attempt: true, status: true, finishReason: true, errorCode: true } }) : Promise.resolve([]),
+        rootTaskId ? testDb.agentEvent.count({ where: { sessionId, turnId: reviewTurnId, taskId: rootTaskId,
+          type: "turn.failed", actor: "orchestrator" } }) : Promise.resolve(0),
+      ])
+      const root = roots.length === 1 ? roots[0] : null
+      process.stdout.write("reviewed_review_turn_failure " + JSON.stringify({
+        turnStatus: multipartDiagnosticState(review.status, ["completed", "failed", "interrupted", "cancelled"]),
+        turnErrorCode: diagnosticMachineErrorCode(review.error) ?? "none", rootRows: roots.length,
+        rootStatus: root ? multipartDiagnosticState(root.status, ["queued", "running", "retrying", "waiting", "waiting_for_user", "completed", "failed", "interrupted", "cancelled", "closed"]) : "unavailable",
+        rootFailureReasonCode: root ? diagnosticMachineErrorCode(root.failureReason) ?? "none" : "none",
+        rootAttemptCount: root?.attemptCount ?? 0, rootLeaseActive: Boolean(root?.leaseOwner || root?.leaseExpiresAt), failedEventCount,
+        steps: steps.map(step => ({ ordinal: step.ordinal, attempt: step.attempt,
+          status: multipartDiagnosticState(step.status, ["queued", "running", "streaming", "waiting_for_tool", "completed", "failed", "interrupted", "cancelled"]),
+          finishReason: diagnosticMachineErrorCode(step.finishReason) ?? "none", errorCode: diagnosticMachineErrorCode(step.errorCode) ?? "none" })),
+      }) + "\n")
+    }
     expect(review).toMatchObject({ status: "completed", executionMode: "canonical_task_graph", leaseOwnerId: null, leaseExpiresAt: null })
     const reviewRoot = await testDb.subAgentTask.findFirstOrThrow({ where: { id: review.rootTaskId ?? "", rootTaskId: review.rootTaskId ?? "", sessionId,
       turnId: reviewTurnId, parentTaskId: null, role: "orchestrator", taskType: "root" } })
