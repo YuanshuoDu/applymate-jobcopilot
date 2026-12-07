@@ -92,6 +92,12 @@ export async function readInteractiveDiscoveryStepCausalEvents(client: Client, s
       event."sessionId", event."turnId", event."taskId", event."sequence", event."correlationId", event."causationId",
       event."itemId", event."idempotencyKey", NULL::jsonb AS "payload", event_item."type" AS "eventItemType", event_item."stepId" AS "eventItemStepId",
       event_item."taskId" AS "eventItemTaskId",
+      CASE WHEN event."type"='tool_call.completed' THEN CASE WHEN jsonb_typeof(event."payload")='object'
+        THEN jsonb_build_object('toolCallId', event."payload"->'toolCallId', 'toolName', event."payload"->'toolName',
+          'status', event."payload"->'status', 'errorCode', event."payload"->'errorCode', 'taskId', event."payload"->'taskId') ELSE NULL::jsonb END
+        ELSE NULL::jsonb END AS "toolCompletionPayload",
+      CASE WHEN event."type"='tool_call.completed' THEN CASE WHEN jsonb_typeof(event."payload")='object'
+        THEN event."payload" - ARRAY['toolCallId','toolName','status','errorCode','taskId'] = '{}'::jsonb ELSE false END ELSE false END AS "toolCompletionPayloadClosed",
       CASE WHEN event_item."type"='subagent_activity' THEN event."payload"->>'type' END AS "activityPayloadType",
       CASE WHEN event_item."type"='subagent_activity' THEN event."payload"->>'operation' END AS "activityPayloadOperation",
       CASE WHEN event_item."type"='subagent_activity' THEN event."payload"->>'status' END AS "activityPayloadStatus",

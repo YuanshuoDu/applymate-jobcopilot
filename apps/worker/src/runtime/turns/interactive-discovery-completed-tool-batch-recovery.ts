@@ -157,8 +157,9 @@ function proveCompletedToolBatch(input: {
       || callStartEvent.payload !== null || !interactiveDiscoveryItemEventMatchesScope(callDoneEvent, "item.completed", callItem, scope, `tool-call-completed:${callId}:${callItem.id}:1`) || callDoneEvent.payload !== null) return reject("tool_batch_item_lifecycle_call_rejected")
     if (!scopedEvent(toolStartEvent, "tool_call.started", callId, `tool-started:${callId}`, scope, callItem.id as string)
       || toolStartEvent.eventItemType !== "tool_call" || toolStartEvent.eventItemStepId !== stepId || toolStartEvent.eventItemTaskId !== scope.rootTaskId || toolStartEvent.payload !== null) return reject("tool_batch_item_lifecycle_tool_start_rejected")
-    const toolDonePayload = eventPayload(toolDoneEvent)
+    const toolDonePayload = object(toolDoneEvent.toolCompletionPayload)
     if (!scopedEvent(toolDoneEvent, "tool_call.completed", callId, `tool-finished:${callId}`, scope, callItem.id as string)
+      || toolDoneEvent.toolCompletionPayloadClosed !== true
       || !exactKeys(toolDonePayload, ["toolCallId", "toolName", "status", "errorCode", "taskId"])
       || toolDonePayload.toolCallId !== callId || toolDonePayload.toolName !== toolName || toolDonePayload.status !== "completed"
       || toolDonePayload.errorCode !== null || toolDoneEvent.eventItemType !== "tool_call" || toolDoneEvent.eventItemStepId !== stepId

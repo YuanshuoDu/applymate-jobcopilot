@@ -58,10 +58,18 @@ function refreshToolLifecycleMirror(f: ReturnType<typeof fixture>, callId: strin
 }
 
 function event(type: string, id: string, sequence: number, patch: Record<string, unknown> = {}): EventRow {
-  return { id, type, userId: scope.userId, sessionId: scope.sessionId, turnId: scope.turnId, taskId: scope.rootTaskId,
+  const row: EventRow = { id, type, userId: scope.userId, sessionId: scope.sessionId, turnId: scope.turnId, taskId: scope.rootTaskId,
     actor: "orchestrator", itemId: null, correlationId: stepId, causationId: null, sequence: String(sequence),
     idempotencyKey: `turn:${scope.turnId}:event:${type.replaceAll(".", "-")}:${stepId}`, eventItemType: null, eventItemStepId: null,
     eventItemTaskId: null, payload: null, ...patch }
+  if (type === "tool_call.completed") setToolCompletionPayload(row, row.payload)
+  return row
+}
+function setToolCompletionPayload(row: EventRow, value: unknown): void {
+  const keys = ["toolCallId", "toolName", "status", "errorCode", "taskId"]
+  const payload = value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null
+  Object.assign(row, { payload: value, toolCompletionPayload: payload ? Object.fromEntries(keys.map(key => [key, payload[key]])) : null,
+    toolCompletionPayloadClosed: !!payload && Object.keys(payload).length === keys.length && keys.every(key => Object.hasOwn(payload, key)) })
 }
 function itemEvent(type: string, id: string, sequence: number, itemId: string, itemType: string, key: string, patch: Record<string, unknown> = {}) {
   return event(type, id, sequence, { itemId, correlationId: type === "item.started" ? stepId : itemId,
@@ -146,7 +154,7 @@ function addListActivity(f: ReturnType<typeof fixture>, call: Record<string, unk
   callContent.toolName = "agent.list"
   callContent.input = {}
   ;(result.content as Record<string, unknown>).output = { tasks: [] }
-  Object.assign(toolDone, { payload: { ...(toolDone.payload as Record<string, unknown>), toolName: "agent.list" } })
+  setToolCompletionPayload(toolDone as EventRow, { ...(toolDone.payload as Record<string, unknown>), toolName: "agent.list" })
   if (f.events.some(row => row.correlationId === callId && row.itemId === null && row.type === "tool_call.started")) {
     refreshToolLifecycleMirror(f, callId, "agent.list", "started", null)
     refreshToolLifecycleMirror(f, callId, "agent.list", "completed", { tasks: [] })
@@ -291,7 +299,8 @@ describe("completed interactive discovery tool-batch recovery", () => {
     ["duplicate generic lifecycle completion mirror", (f: ReturnType<typeof fixture>) => { f.events.push({ ...f.events.find(row => row.id.startsWith("tool-lifecycle:turn:root-1:call-1:completed:"))!, sequence: "10" }) }, "tool_batch_lifecycle_mirror_rejected"],
     ["lifecycle mirror has foreign owner scope", (f: ReturnType<typeof fixture>) => { Object.assign(f.events.find(row => row.id.startsWith("tool-lifecycle:turn:root-1:call-1:completed:"))!, { taskId: "foreign-root" }) }, "tool_batch_lifecycle_mirror_rejected"],
     ["wrong tool-start key", (f: ReturnType<typeof fixture>) => { Object.assign(f.events.find(row => row.id === "tool-start")!, { idempotencyKey: "foreign-key" }) }, "tool_batch_item_lifecycle_tool_start_rejected"],
-    ["wrong tool-completion task", (f: ReturnType<typeof fixture>) => { Object.assign(f.events.find(row => row.id === "tool-done")!, { payload: { toolCallId: callId, toolName: "jobs.search", status: "completed", errorCode: null, taskId: "foreign-root" } }) }, "tool_batch_item_lifecycle_tool_completion_rejected"],
+    ["wrong tool-completion task", (f: ReturnType<typeof fixture>) => { setToolCompletionPayload(f.events.find(row => row.id === "tool-done")!, { toolCallId: callId, toolName: "jobs.search", status: "completed", errorCode: null, taskId: "foreign-root" }) }, "tool_batch_item_lifecycle_tool_completion_rejected"],
+    ["tool-completion projection is not closed", (f: ReturnType<typeof fixture>) => { f.events.find(row => row.id === "tool-done")!.toolCompletionPayloadClosed = false }, "tool_batch_item_lifecycle_tool_completion_rejected"],
     ["wrong result-completion revision key", (f: ReturnType<typeof fixture>) => { Object.assign(f.events.find(row => row.id === "result-done")!, { idempotencyKey: `turn:${scope.turnId}:event:tool-result-completed:${callId}:${resultItemId}:2` }) }, "tool_batch_item_lifecycle_result_rejected"],
     ["detached causal link", (f: ReturnType<typeof fixture>) => { Object.assign(f.events.find(row => row.id === "result-start")!, { causationId: "foreign-event" }) }, "tool_batch_item_lifecycle_causation_rejected"],
     ["non-increasing event sequence", (f: ReturnType<typeof fixture>) => { Object.assign(f.events.find(row => row.id === "tool-start")!, { sequence: "6" }) }, "tool_batch_causal_chain_rejected"],
@@ -458,7 +467,7 @@ describe("completed interactive discovery tool-batch recovery", () => {
     ["other tool activity", (f: ReturnType<typeof fixture>) => {
       addListActivity(f); (f.call.content as Record<string, unknown>).toolName = "jobs.search"
       const toolDone = f.events.find(row => row.id === "tool-done")!
-      Object.assign(toolDone, { payload: { ...(toolDone.payload as unknown as Record<string, unknown>), toolName: "jobs.search" } })
+      setToolCompletionPayload(toolDone, { ...(toolDone.payload as unknown as Record<string, unknown>), toolName: "jobs.search" })
     }],
   ])("fails closed for %s", async (_label, mutate) => {
     const f = fixture()
@@ -547,7 +556,7 @@ describe("completed interactive discovery tool-batch recovery", () => {
     ["special wait tool", (f: ReturnType<typeof fixture>) => {
       Object.assign(f.call.content, { toolName: "agent.wait" })
       const toolDone = f.events.find(row => row.id === "tool-done")!
-      Object.assign(toolDone, { payload: { toolCallId: callId, toolName: "agent.wait", status: "completed", errorCode: null, taskId: scope.rootTaskId } })
+      setToolCompletionPayload(toolDone, { toolCallId: callId, toolName: "agent.wait", status: "completed", errorCode: null, taskId: scope.rootTaskId })
       refreshToolLifecycleMirror(f, callId, "agent.wait", "started", null)
       refreshToolLifecycleMirror(f, callId, "agent.wait", "completed", (f.result.content as Record<string, unknown>).output)
     }],
