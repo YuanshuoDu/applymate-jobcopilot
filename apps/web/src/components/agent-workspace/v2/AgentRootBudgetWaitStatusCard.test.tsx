@@ -1,0 +1,75 @@
+import React from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { describe, expect, it } from 'vitest'
+
+import { AgentRootBudgetWaitStatusCard, readRootBudgetWaitStatusProjection } from './AgentRootBudgetWaitStatusCard'
+
+const projection = {
+  status: 'waiting', paused: false, deadlineAt: '2026-12-07T18:00:00.000Z', targetCount: 3, endedTargetCount: 1,
+}
+
+function render(value: unknown, lang = 'en'): string {
+  return renderToStaticMarkup(<AgentRootBudgetWaitStatusCard projection={value} lang={lang} />)
+}
+
+describe('AgentRootBudgetWaitStatusCard', () => {
+  it('renders only the closed progress summary and never invents task identities', () => {
+    const html = render(projection)
+    expect(html).toContain('Waiting for child work')
+    expect(html).toContain('1 of 3 child task trees have ended')
+    expect(html).toContain('dateTime="2026-12-07T18:00:00.000Z"')
+    expect(html).not.toContain('taskId')
+    expect(html).not.toContain('rootTaskId')
+    expect(html).not.toContain('leaseOwnerId')
+  })
+
+  it('explains paused waits without changing their outcome', () => {
+    const html = render({ ...projection, paused: true, status: 'ready', endedTargetCount: 3 })
+    expect(html).toContain('data-root-budget-wait-status="ready"')
+    expect(html).toContain('The Root will evaluate the results next')
+    expect(html).toContain('This wait is preserved while the session is paused')
+    expect(html).toContain('Resume the session')
+  })
+
+  it('keeps timeout and scope conflict visibly distinct from ready', () => {
+    const timeout = render({ ...projection, status: 'timed_out' })
+    const scopeConflict = render({ ...projection, status: 'scope_conflict' })
+    expect(timeout).toContain('Wait timed out')
+    expect(timeout).toContain('timeout does not mean it completed')
+    expect(scopeConflict).toContain('Task scope changed')
+    expect(scopeConflict).toContain('reassess the plan')
+  })
+
+  it('does not present interrupted or closed waits as automatically continuing', () => {
+    expect(render({ ...projection, status: 'interrupted' })).toContain('will not continue automatically')
+    expect(render({ ...projection, status: 'closed' })).toContain('will not continue automatically')
+  })
+
+  it('shows Chinese status and next-step copy', () => {
+    const html = render({ ...projection, status: 'timed_out', paused: true }, 'zh')
+    expect(html).toContain('等待已超时')
+    expect(html).toContain('超时不代表任务已完成')
+    expect(html).toContain('恢复会话')
+  })
+
+  it('renders nothing when no backend projection exists', () => {
+    expect(render(null)).toBe('')
+  })
+
+  it('fails closed on extra private fields, invalid counts, statuses, or dates', () => {
+    const privatePayload = { ...projection, taskId: 'internal-task-id', credential: 'secret-value' }
+    expect(readRootBudgetWaitStatusProjection(privatePayload)).toBeNull()
+    expect(render(privatePayload)).toBe('')
+    expect(readRootBudgetWaitStatusProjection({ ...projection, targetCount: 65 })).toBeNull()
+    expect(readRootBudgetWaitStatusProjection({ ...projection, endedTargetCount: 4 })).toBeNull()
+    expect(readRootBudgetWaitStatusProjection({ ...projection, status: 'ready', endedTargetCount: 2 })).toBeNull()
+    expect(readRootBudgetWaitStatusProjection({ ...projection, status: 'completed' })).toBeNull()
+    expect(readRootBudgetWaitStatusProjection({ ...projection, deadlineAt: 'not-a-date' })).toBeNull()
+  })
+
+  it('rejects malformed projections with extra identifiers', () => {
+    expect(render(undefined)).toBe('')
+    expect(render({ ...projection, rootTaskId: 'root-123' })).toBe('')
+    expect(readRootBudgetWaitStatusProjection({ ...projection, targetCount: 0 })).toBeNull()
+  })
+})
