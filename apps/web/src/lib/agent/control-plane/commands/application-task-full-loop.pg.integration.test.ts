@@ -4259,6 +4259,37 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     return { steps, fillers, executionStarts }
   }
 
+  async function emitPreIntentTerminalDiagnostic(fill: ReviewedFillWitness, turn: { status: string; error: unknown; rootTaskId: string | null }) {
+    try {
+      const { userId, sessionId, fillTurnId } = fill, rootTaskId = turn.rootTaskId
+      const [roots, steps, checkpoint] = await Promise.all([
+        rootTaskId ? testDb.subAgentTask.findMany({ where: { id: rootTaskId, rootTaskId, parentTaskId: null, sessionId, turnId: fillTurnId,
+          role: "orchestrator", taskType: "root", turn: { is: { id: fillTurnId, sessionId, userId } } }, take: 2,
+          select: { id: true, status: true, failureReason: true } }) : Promise.resolve([]),
+        rootTaskId ? testDb.agentStep.findMany({ where: { sessionId, turnId: fillTurnId, taskId: rootTaskId },
+          orderBy: [{ ordinal: "desc" }, { attempt: "desc" }], take: 1, select: { id: true, status: true, errorCode: true } }) : Promise.resolve([]),
+        reviewedWakeupCheckpoint(userId, sessionId, fillTurnId, `agent-wait:approval:${fill.approvalId}`)
+          .catch(() => ({ snapshotAvailable: false })),
+      ])
+      const root = roots.length === 1 ? roots[0]! : null, step = steps[0] ?? null
+      const modelStarted = Boolean(root && step && await testDb.agentEvent.count({ where: { sessionId, turnId: fillTurnId,
+        taskId: rootTaskId!, itemId: step.id, type: "model.started", actor: "orchestrator" } }))
+      process.stderr.write(`REVIEWED_PRE_INTENT_TERMINAL_FAILURE ${JSON.stringify({
+        turnStatus: multipartDiagnosticState(turn.status, ["queued", "in_progress", "waiting_for_dependency", "waiting_for_approval",
+          "waiting_for_user", "interrupted", "cancelled", "failed", "completed"]),
+        turnErrorCode: diagnosticMachineErrorCode(turn.error) ?? "none",
+        rootStatus: root ? multipartDiagnosticState(root.status, ["queued", "running", "retrying", "waiting", "waiting_for_user",
+          "completed", "failed", "interrupted", "cancelled", "closed"]) : roots.length > 1 ? "ambiguous" : "missing",
+        rootFailureReasonCode: root ? diagnosticMachineErrorCode(root.failureReason) ?? "none" : "none",
+        lastStep: step ? multipartDiagnosticState(step.status, ["queued", "streaming", "running", "waiting_for_tool", "waiting_for_approval",
+          "waiting_for_user", "completed", "failed", "interrupted", "cancelled"]) : "missing",
+        stepErrorCode: diagnosticMachineErrorCode(step?.errorCode) ?? "none", modelStarted,
+        runtimeObservation: multipartRuntimeObservationProjection(preIntentWorker?.runtimeObservationLines),
+        checkpoint: safeReviewedWakeupCheckpoint(checkpoint),
+      })}\n`)
+    } catch { process.stderr.write('REVIEWED_PRE_INTENT_TERMINAL_FAILURE {"diagnostic":"unavailable"}\n') }
+  }
+
   async function assertReviewedPreIntentTerminal(fill: ReviewedFillWitness, rootTaskId: string, pendingLeaseVersion: number,
     before: Awaited<ReturnType<typeof readReviewedFillHistory>>) {
     const { userId, sessionId, jobId, applicationTaskId, fillTurnId, approvalId, artifactHash } = fill
@@ -4270,6 +4301,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         .catch(() => ({ snapshotAvailable: false }))
       throw new Error("reviewed_pre_intent_terminal_timeout; safe checkpoint=" + JSON.stringify({ ...checkpoint, terminalWait }))
     })
+    if (turn.status !== "completed") await emitPreIntentTerminalDiagnostic(fill, turn)
     expect(turn.status === "completed", "original Fill terminal status").toBe(true)
     expect(turn.rootTaskId === rootTaskId, "original Fill Root").toBe(true)
     expect(turn.leaseVersion).toBeGreaterThan(pendingLeaseVersion)
