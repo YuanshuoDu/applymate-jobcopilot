@@ -5570,7 +5570,7 @@ function activeMultipartTerminalProjection(input: {
     "scopeHash", "title", "toolCallId", "waitKind",
   ].sort().join(","))
   const exactApprovalWait = exactTurn && wait?.id === `agent-wait:approval:${input.approvalId}`
-    && wait.sessionId === input.sessionId && wait.turnId === input.turnId && wait.taskId === input.rootTaskId
+    && wait.sessionId === input.sessionId && wait.turnId === input.turnId && wait.stepId === null && wait.taskId === null
     && wait.type === "approval_request"
   const waitBound = Boolean(exactApproval && exactApprovalWait && wait?.status === "completed" && wait.completedAt instanceof Date
     && wait.revision === 1 && exactWaitContent && approval?.decidedAt instanceof Date && approval.expiresAt instanceof Date
@@ -5757,7 +5757,7 @@ async function captureActiveMultipartTerminalDiagnostic(input: {
             status: true, title: true, body: true, revision: true, scopeHash: true, expiresAt: true, decidedAt: true, consumedAt: true } }),
         testDb.agentItem.findMany({ where: { id: `agent-wait:approval:${input.approvalId}`, sessionId: input.sessionId,
           turnId: input.turnId, type: "approval_request" }, take: 2,
-          select: { id: true, sessionId: true, turnId: true, taskId: true, type: true, status: true, revision: true,
+          select: { id: true, sessionId: true, turnId: true, stepId: true, taskId: true, type: true, status: true, revision: true,
             completedAt: true, content: true } }),
         testDb.applicationTask.findMany({ where: { id: input.applicationTaskId, userId: input.userId, sessionId: input.sessionId,
           jobId: input.jobId, fillTurnId: input.turnId }, take: 2,
@@ -5860,7 +5860,7 @@ describe("active multipart terminal diagnostic projection", () => {
       taskId: identity.applicationTaskId, turnId: identity.turnId, type: "submit_application", status: "approved", title: "Review application",
       body: "Approve the reviewed application", revision: 1, scopeHash: scope.constraintHash, expiresAt, decidedAt, consumedAt: null }
     const wait = { id: `agent-wait:approval:${identity.approvalId}`, sessionId: identity.sessionId, turnId: identity.turnId,
-      taskId: identity.rootTaskId, type: "approval_request", status: "completed", revision: 1, completedAt: decidedAt, content: {
+      stepId: null, taskId: null, type: "approval_request", status: "completed", revision: 1, completedAt: decidedAt, content: {
         waitKind: "approval", approvalId: identity.approvalId, action: "submit_application", decision: "approved",
         toolCallId: `application-submit:${identity.applicationTaskId}`, title: approval.title, body: approval.body,
         impact: { externalSubmission: true, jobId: identity.jobId }, scopeHash: scope.constraintHash, receiptRevision: 1,
