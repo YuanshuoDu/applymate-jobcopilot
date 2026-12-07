@@ -141,7 +141,7 @@ function safeCompletedFillFailureCategory(error: unknown): string {
   }
   const reviewedFailure = /^reviewed_fill_failed:([a-z0-9_]{1,90})$/.exec(error.message)
   if (reviewedFailure && SAFE_DIAGNOSTIC_ERROR_CODES.has(reviewedFailure[1]!)) return reviewedFailure[1]!
-  const sourceFailure = /^reviewed_source_turn_failed:([a-z0-9_]{1,90})$/.exec(error.message)
+  const sourceFailure = /^reviewed_source_turn_failed:\s*([a-z0-9_]{1,90})$/.exec(error.message)
   return sourceFailure && SAFE_DIAGNOSTIC_ERROR_CODES.has(sourceFailure[1]!) ? sourceFailure[1]! : "unavailable"
 }
 
@@ -202,9 +202,12 @@ describe("completed Fill integration failure categories", () => {
   it("retains only allowlisted machine failures", () => {
     expect(safeCompletedFillFailureCategory(new Error("reviewed_fill_failed:application_fill_state_invalid")))
       .toBe("application_fill_state_invalid")
+    expect(safeCompletedFillFailureCategory(new Error("reviewed_source_turn_failed: persistence_conflict")))
+      .toBe("persistence_conflict")
     expect(safeCompletedFillFailureCategory(new Error("reviewed_pre_intent_terminal_timeout; safe checkpoint={}")))
       .toBe("reviewed_pre_intent_terminal_timeout")
     expect(safeCompletedFillFailureCategory(new Error("reviewed_fill_failed:private database details"))).toBe("unavailable")
+    expect(safeCompletedFillFailureCategory(new Error("reviewed_source_turn_failed: private database details"))).toBe("unavailable")
     expect(safeCompletedFillFailureCategory(new Error("reviewed_fill_failed:unknown"))).toBe("unavailable")
   })
 
