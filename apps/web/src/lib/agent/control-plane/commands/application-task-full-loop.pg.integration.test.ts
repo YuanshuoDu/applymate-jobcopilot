@@ -163,6 +163,7 @@ function safeReviewedWakeupCheckpoint(value: unknown): Record<string, unknown> {
   const turn = jsonRecord(checkpoint.turn), wait = jsonRecord(checkpoint.wait)
   const wakeup = jsonRecord(checkpoint.wakeup), dispatch = jsonRecord(checkpoint.dispatch), queue = jsonRecord(checkpoint.queue)
   const outbox = jsonRecord(wakeup?.outbox)
+  const processorOutcome = jsonRecord(queue?.processorOutcome)
   return {
     snapshotAvailable: true,
     terminalWait: category(checkpoint.terminalWait, ["timeout", "worker_exited", "other"]),
@@ -188,7 +189,15 @@ function safeReviewedWakeupCheckpoint(value: unknown): Record<string, unknown> {
       state: category(queue.state, [...ALL_QUEUE_STATES, "identity_mismatch", "missing"]),
       failureCategory: category(queue.failureCategory, ["approved_fill_terminal_completion_missing", "lease_not_available",
         "postgres_lease_timestamp_type", "postgres_parameter_type", "other"]),
-      attemptsStarted: count(queue.attemptsStarted), attemptsMade: count(queue.attemptsMade) } : null,
+      attemptsStarted: count(queue.attemptsStarted), attemptsMade: count(queue.attemptsMade),
+      processorOutcome: processorOutcome ? {
+        state: category(processorOutcome.state, ["missing", "invalid", "exact"]),
+        status: category(processorOutcome.status, ["queued", "waiting_for_dependency", "waiting_for_approval", "waiting_for_user",
+          "interrupted", "failed", "completed", "skipped", "requeued", "dead_lettered"]),
+        reasonCode: category(processorOutcome.reasonCode, ["lease_not_available", "lease_lost", "session_pause_requested",
+          "question_steering_refresh_committed", "schema_invalid_payload", "max_retries_exhausted"]),
+        reason: category(processorOutcome.reason, ["status_missing", "reason_unrecognized", "status_unrecognized", "job_identity_unproved"]),
+      } : null } : null,
   }
 }
 
@@ -303,14 +312,16 @@ describe("completed Fill integration failure categories", () => {
         outbox: { attemptCount: 2, published: false, lastError: "processing_error", payload: "discarded-detail" } },
       dispatch: { attemptCount: 0, published: false, lastError: "queue_add_failed", payload: "discarded-detail" },
       queue: { paused: false, generation: 0, exactJob: true, state: "failed", failureCategory: "lease_not_available",
-        attemptsStarted: 1, attemptsMade: 1, jobId: "discarded-detail" } })
+        attemptsStarted: 1, attemptsMade: 1, jobId: "discarded-detail",
+        processorOutcome: { state: "exact", status: "dead_lettered", reasonCode: "max_retries_exhausted", private: "discarded-detail" } } })
     expect(projection).toMatchObject({ snapshotAvailable: true, turn: { status: "completed", revision: 5, leaseVersion: 3,
       leased: false, leaseLive: false }, wait: { status: "completed", decision: "approved" },
       wakeup: { eventCount: 1, nextRevision: 6, eventAvailability: "redacted", outboxAvailability: "missing",
         outbox: { attemptCount: 2, published: false, lastError: "processing_error" } },
       dispatch: { attemptCount: 0, published: false, lastError: "queue_add_failed" },
       queue: { paused: false, generation: 0, exactJob: true, state: "failed", failureCategory: "lease_not_available",
-        attemptsStarted: 1, attemptsMade: 1 } })
+        attemptsStarted: 1, attemptsMade: 1,
+        processorOutcome: { state: "exact", status: "dead_lettered", reasonCode: "max_retries_exhausted", reason: null } } })
     expect(JSON.stringify(projection)).not.toContain("discarded-detail")
     expect(safeReviewedWakeupCheckpoint({ snapshotAvailable: true, terminalWait: "worker_exited", turn: { status: "private", revision: -1 } }))
       .toMatchObject({ snapshotAvailable: true, terminalWait: "worker_exited", turn: { status: "other", revision: null } })
@@ -2482,7 +2493,9 @@ async function reviewedWakeupCheckpoint(userId: string, sessionId: string, turnI
     dispatch: dispatchSummary,
     queue: { paused: queuePaused ?? null, generation, exactJob,
       state: queueState, failureCategory: exactJob && queueState === "failed" ? reviewedWakeupJobFailure(job.failedReason) : null,
-      attemptsStarted: exactJob ? count(job.attemptsStarted) : null, attemptsMade: exactJob ? count(job.attemptsMade) : null },
+      attemptsStarted: exactJob ? count(job.attemptsStarted) : null, attemptsMade: exactJob ? count(job.attemptsMade) : null,
+      processorOutcome: exactJob ? multipartTurnReturnvalueProjection(job.returnvalue)
+        : { state: job == null ? "missing" : "invalid", reason: "job_identity_unproved" } },
   }
 }
 
@@ -4263,16 +4276,23 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     runtimeObservationLines: readonly string[] | undefined) {
     try {
       const { userId, sessionId, fillTurnId } = fill, rootTaskId = turn.rootTaskId
-      const [roots, steps, checkpoint] = await Promise.all([
+      const [roots, steps, failedEvents, checkpoint] = await Promise.all([
         rootTaskId ? testDb.subAgentTask.findMany({ where: { id: rootTaskId, rootTaskId, parentTaskId: null, sessionId, turnId: fillTurnId,
           role: "orchestrator", taskType: "root", turn: { is: { id: fillTurnId, sessionId, userId } } }, take: 2,
-          select: { id: true, status: true, failureReason: true } }) : Promise.resolve([]),
+          select: { id: true, rootTaskId: true, parentTaskId: true, sessionId: true, turnId: true, role: true, taskType: true,
+            status: true, failureReason: true } }) : Promise.resolve([]),
         rootTaskId ? testDb.agentStep.findMany({ where: { sessionId, turnId: fillTurnId, taskId: rootTaskId },
           orderBy: [{ ordinal: "desc" }, { attempt: "desc" }], take: 1, select: { id: true, status: true, errorCode: true } }) : Promise.resolve([]),
+        rootTaskId ? testDb.agentEvent.findMany({ where: { sessionId, turnId: fillTurnId, taskId: rootTaskId,
+          type: "turn.failed", actor: "orchestrator" }, take: 2, select: { id: true, sessionId: true, turnId: true,
+          taskId: true, type: true, actor: true, correlationId: true, itemId: true, sequence: true, idempotencyKey: true, payload: true } })
+          : Promise.resolve([]),
         reviewedWakeupCheckpoint(userId, sessionId, fillTurnId, `agent-wait:approval:${fill.approvalId}`)
           .catch(() => ({ snapshotAvailable: false })),
       ])
       const root = roots.length === 1 ? roots[0]! : null, step = steps[0] ?? null
+      const terminal = multipartRootFailureProjection({ rootRows: roots, failedEvents, userId, sessionId, turnId: fillTurnId,
+        rootTaskId: rootTaskId ?? "", turnStatus: turn.status, turnError: turn.error })
       const modelStarted = Boolean(root && step && await testDb.agentEvent.count({ where: { sessionId, turnId: fillTurnId,
         taskId: rootTaskId!, itemId: step.id, type: "model.started", actor: "orchestrator" } }))
       process.stderr.write(`REVIEWED_PRE_INTENT_TERMINAL_FAILURE ${JSON.stringify({
@@ -4285,6 +4305,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         lastStep: step ? multipartDiagnosticState(step.status, ["queued", "streaming", "running", "waiting_for_tool", "waiting_for_approval",
           "waiting_for_user", "completed", "failed", "interrupted", "cancelled"]) : "missing",
         stepErrorCode: diagnosticMachineErrorCode(step?.errorCode) ?? "none", modelStarted,
+        terminalEvent: { state: terminal.terminalEventState, errorCode: terminal.terminalEventErrorCode },
         runtimeObservation: multipartRuntimeObservationProjection(runtimeObservationLines),
         checkpoint: safeReviewedWakeupCheckpoint(checkpoint),
       })}\n`)
