@@ -6,10 +6,12 @@ import { loadTaskGraph } from "../subagents/task-graph-pg-state.js"
 import { readRootAllTerminalResultProjection, ROOT_TERMINAL_RESULT_PROJECTION_SCHEMA } from "./turn-engine-root-terminal-result-projection.js"
 
 const graphMock = vi.hoisted(() => vi.fn())
+const nativeReceiptsMock = vi.hoisted(() => vi.fn())
 vi.mock("../subagents/task-graph-pg-state.js", async importOriginal => {
   const actual = await importOriginal<typeof import("../subagents/task-graph-pg-state.js")>()
   return { ...actual, loadTaskGraph: graphMock }
 })
+vi.mock("../subagents/native-verification-pg-terminal-receipt.js", () => ({ readNativeVerificationTerminalReceipts: nativeReceiptsMock }))
 
 const scope = { userId: "user-1", sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1", parentTaskId: "root-1" }
 const success = { schemaVersion: ROLE_RESULT_SCHEMA, role: "writer", status: "completed",
@@ -35,7 +37,7 @@ function client(familyRows: readonly unknown[]) {
   return { query }
 }
 
-beforeEach(() => graphMock.mockReset())
+beforeEach(() => { graphMock.mockReset(); nativeReceiptsMock.mockReset().mockResolvedValue([]) })
 
 describe("Root all-terminal result projection", () => {
   it("returns only the existing bounded role projection for an exact terminal graph", async () => {
@@ -65,7 +67,24 @@ describe("Root all-terminal result projection", () => {
       .rejects.toThrow("root_budget_terminal_result_unavailable")
     const extra = [...rows(), { id: "extra-1", parentTaskId: "root-1", rootTaskId: "root-1",
       sessionId: "session-1", turnId: "turn-1", userId: "user-1", status: "completed" }]
+    nativeReceiptsMock.mockRejectedValue(new Error("root_terminal_native_control_unavailable"))
     await expect(readRootAllTerminalResultProjection(client(extra) as never, { scope, expectedDescendantCount: 2 }))
+      .rejects.toThrow("root_budget_terminal_result_unavailable")
+  })
+
+  it("includes only the exact receipt-bound native control projection", async () => {
+    graphMock.mockResolvedValue(fixture())
+    nativeReceiptsMock.mockResolvedValue([{ taskId: "auditor-1", status: "completed", disposition: "passed",
+      requestReceiptDigest: "c".repeat(64), evidencePacketDigest: "d".repeat(64), reportDigest: "e".repeat(64) }])
+    const family = [...rows(), { id: "auditor-1", parentTaskId: "root-1", rootTaskId: "root-1",
+      sessionId: "session-1", turnId: "turn-1", userId: "user-1", status: "completed" }]
+    const result = await readRootAllTerminalResultProjection(client(family) as never, { scope, expectedDescendantCount: 2 })
+    expect(result.nativeControls).toEqual([{ taskId: "auditor-1", status: "completed", disposition: "passed",
+      requestReceiptDigest: "c".repeat(64), evidencePacketDigest: "d".repeat(64), reportDigest: "e".repeat(64) }])
+    expect(JSON.stringify(result)).not.toContain("private prose")
+    const unexpectedAuditorChild = [...family, { id: "auditor-grandchild", parentTaskId: "auditor-1", rootTaskId: "root-1",
+      sessionId: "session-1", turnId: "turn-1", userId: "user-1", status: "completed" }]
+    await expect(readRootAllTerminalResultProjection(client(unexpectedAuditorChild) as never, { scope, expectedDescendantCount: 3 }))
       .rejects.toThrow("root_budget_terminal_result_unavailable")
   })
 

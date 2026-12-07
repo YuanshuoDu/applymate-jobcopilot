@@ -6,6 +6,7 @@ import type { TaskGraphResultProjection } from "../subagents/task-graph-command-
 import type { TaskGraphExecutionFailureCategory } from "../subagents/task-graph-failure-category.js"
 import type { TaskGraphStructuredOutputFailureCategory } from "../subagents/task-graph-structured-failure-category.js"
 import { TASK_GRAPH_RESULT_PROJECTION_TOTAL_BYTE_LIMIT } from "../subagents/task-graph-result-projection.js"
+import { readNativeVerificationTerminalReceipts, type NativeVerificationTerminalReceipt } from "../subagents/native-verification-pg-terminal-receipt.js"
 
 export const ROOT_TERMINAL_RESULT_PROJECTION_SCHEMA = "agent-harness.v2.root-terminal-results.v1" as const
 const TERMINAL = new Set(["completed", "failed", "interrupted", "cancelled", "closed"])
@@ -23,6 +24,7 @@ export type RootAllTerminalResultProjection = Readonly<{
   schemaVersion: typeof ROOT_TERMINAL_RESULT_PROJECTION_SCHEMA
   graphRevision: number
   nodes: readonly RootTerminalResultEntry[]
+  nativeControls?: readonly NativeVerificationTerminalReceipt[]
 }>
 
 function unavailable(): never { throw new Error("root_budget_terminal_result_unavailable") }
@@ -92,7 +94,21 @@ export async function readRootAllTerminalResultProjection(
     }
   }
   const graphIds = loaded.snapshot.nodes.map(node => node.taskId)
-  if (directIds.size !== graphIds.length || graphIds.some(id => !directIds.has(id))) return unavailable()
+  if (graphIds.some(id => !directIds.has(id))) return unavailable()
+  let nativeControls: readonly NativeVerificationTerminalReceipt[]
+  try { nativeControls = await readNativeVerificationTerminalReceipts(client, scope, [...directIds], graphIds) } catch { return unavailable() }
+  const controlIds = new Set(nativeControls.map(control => control.taskId))
+  for (const [id, row] of rows) {
+    if (id === scope.rootTaskId) continue
+    let parentId = row.parentTaskId
+    const visited = new Set<string>([id])
+    while (parentId !== scope.rootTaskId) {
+      if (!safeText(parentId) || visited.has(parentId)) return unavailable()
+      if (controlIds.has(parentId)) return unavailable()
+      visited.add(parentId)
+      parentId = rows.get(parentId)?.parentTaskId
+    }
+  }
   let current
   try { current = currentTaskGraph(loaded) } catch { return unavailable() }
   if (current.revision !== loaded.state.revision || current.nodes.length !== loaded.snapshot.nodes.length) return unavailable()
@@ -109,7 +125,8 @@ export async function readRootAllTerminalResultProjection(
     } else entries.push({ slot, key: node.key, status: node.status })
   }
   const projection = Object.freeze({ schemaVersion: ROOT_TERMINAL_RESULT_PROJECTION_SCHEMA,
-    graphRevision: current.revision, nodes: Object.freeze(entries.map(entry => Object.freeze(entry))) })
+    graphRevision: current.revision, nodes: Object.freeze(entries.map(entry => Object.freeze(entry))),
+    ...(nativeControls.length ? { nativeControls } : {}) })
   let bytes: number
   try { bytes = Buffer.byteLength(JSON.stringify(projection), "utf8") } catch { return unavailable() }
   if (bytes > TASK_GRAPH_RESULT_PROJECTION_TOTAL_BYTE_LIMIT + 4_096) return unavailable()
