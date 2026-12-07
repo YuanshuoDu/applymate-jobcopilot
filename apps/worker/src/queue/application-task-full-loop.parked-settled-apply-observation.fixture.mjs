@@ -1,9 +1,9 @@
 import { createHook } from "node:async_hooks"
 const phases = new Set([
-  "worker_role_validation", "worker_runtime_modules", "worker_queue_setup", "worker_apply_worker_close", "worker_apply_results_pool",
-  "worker_queue_idle_check", "worker_private_runtime_prepare", "worker_wake_observer", "worker_resume_observer", "worker_private_runtime_start", "worker_ready_marker",
-  "worker_start_command", "worker_exact_intent", "worker_queue_preflight", "worker_guarded_setup",
-  "worker_registration", "worker_last_readiness", "worker_armed_marker",
+  "worker_role_validation", "worker_runtime_modules", "worker_queue_setup", "worker_apply_worker_close", "worker_apply_results_pool", "worker_queue_pause_check", "worker_queue_worker_count_check",
+  "worker_queue_idle_check", "worker_queue_runnable_check", "worker_queue_target_fresh_check", "worker_private_runtime_prepare", "worker_wake_observer",
+  "worker_resume_observer", "worker_private_runtime_start", "worker_ready_marker", "worker_start_command", "worker_exact_intent", "worker_queue_preflight",
+  "worker_guarded_setup", "worker_registration", "worker_last_readiness", "worker_armed_marker",
 ])
 
 export function parkedSettledApplyPhaseMarker(value) {
@@ -45,7 +45,6 @@ export function observeParkedSettledResources(report, input, getResources = () =
   try { value = projectParkedSettledResources(getResources(), { readableEnded: input.readableEnded, destroyed: input.destroyed }) } catch {}
   try { report(`PARKED_SETTLED_RESOURCES ${value ? JSON.stringify(value) : "unavailable"}`) } catch {}
 }
-
 function exactStreamState(value, endedKey) {
   try {
     if (!value || typeof value !== "object" || Array.isArray(value)

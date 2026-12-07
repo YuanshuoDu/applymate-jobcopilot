@@ -126,16 +126,16 @@ async function resolveExactIntent(pool, userId, workerTaskId, destination, match
   })
 }
 
-async function assertRunnableQueue(queue, expected, allowTarget) {
-  if (await queue.applyQueue.isPaused() !== true || await queue.applyQueue.getWorkersCount() !== 0) {
-    throw new Error("parked_settled_apply_queue_not_idle")
-  }
+async function assertRunnableQueue(queue, expected, allowTarget, setPhase) {
+  setPhase("worker_queue_pause_check")
+  if (await queue.applyQueue.isPaused() !== true) throw new Error("parked_settled_apply_queue_not_idle")
+  setPhase("worker_queue_worker_count_check")
+  if (await queue.applyQueue.getWorkersCount() !== 0) throw new Error("parked_settled_apply_queue_not_idle")
+  setPhase("worker_queue_runnable_check")
   const jobs = await queue.applyQueue.getJobs(RUNNABLE, 0, 1)
-  if (jobs.length > 1 || (!allowTarget && jobs.length > 0)
-    || (jobs.length === 1 && (!expected || !matchesParkedSettledApplyJob(jobs[0], expected)))) {
-    throw new Error("parked_settled_apply_queue_conflict")
-  }
+  if (jobs.length > 1 || (!allowTarget && jobs.length > 0) || (jobs.length === 1 && (!expected || !matchesParkedSettledApplyJob(jobs[0], expected)))) throw new Error("parked_settled_apply_queue_conflict")
   if (expected) {
+    setPhase("worker_queue_target_fresh_check")
     const job = await queue.applyQueue.getJob(expected.workerTaskId)
     if (job && (!matchesParkedSettledApplyJob(job, expected) || !["waiting", "paused", "wait"].includes(await job.getState())
       || job.attemptsMade !== 0 || job.attemptsStarted !== 0)) throw new Error("parked_settled_apply_target_not_fresh")
@@ -179,7 +179,7 @@ export async function runParkedSettledFillWorker({ env, input, report, platform 
     closeSlots = cloak.closeAllSlots
     redis = redisModule
     const destination = transportModule.REVIEWED_MULTIPART_URL
-    phase = "worker_queue_idle_check"; await assertRunnableQueue(queue, undefined, false)
+    phase = "worker_queue_idle_check"; await assertRunnableQueue(queue, undefined, false, value => { phase = value })
     phase = "worker_private_runtime_prepare"; const prepared = await privateModule.preparePrivateSettledFillRuntime({ workerPool, submitQueue: queue.applyQueue, nomination: { pool: nominationPool, owners: [guard.userId] } })
     phase = "worker_wake_observer"; wakeObserver = wakeDiagnostic.observeParkedSettledWakeFailures(
       workerPool, guard.userId, report,
@@ -196,7 +196,7 @@ export async function runParkedSettledFillWorker({ env, input, report, platform 
     phase = "worker_exact_intent"
     const expected = await resolveExactIntent(workerPool, guard.userId, match[1], destination, shared.matchesApplyTaskSubmitPayload)
     phase = "worker_queue_preflight"
-    await assertRunnableQueue(queue, expected, true)
+    await assertRunnableQueue(queue, expected, true, value => { phase = value })
     phase = "worker_guarded_setup"
     const ca = await (await import("node:fs/promises")).readFile(env.AGENT_TEST_TLS_CA_PATH)
     const socketPath = guard.socket + ".rs"

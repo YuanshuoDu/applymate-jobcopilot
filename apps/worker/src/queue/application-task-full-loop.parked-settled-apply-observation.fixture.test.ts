@@ -226,6 +226,10 @@ describe("parked settled Apply phase observation", () => {
     expect(parkedSettledApplyPhaseMarker("worker_apply_worker_close")).toBe("PARKED_SETTLED_APPLY_PHASE worker_apply_worker_close")
     expect(parkedSettledApplyPhaseMarker("worker_apply_results_pool")).toBe("PARKED_SETTLED_APPLY_PHASE worker_apply_results_pool")
     expect(parkedSettledApplyPhaseMarker("worker_queue_idle_check")).toBe("PARKED_SETTLED_APPLY_PHASE worker_queue_idle_check")
+    for (const phase of ["worker_queue_pause_check", "worker_queue_worker_count_check", "worker_queue_runnable_check",
+      "worker_queue_target_fresh_check"]) {
+      expect(parkedSettledApplyPhaseMarker(phase)).toBe(`PARKED_SETTLED_APPLY_PHASE ${phase}`)
+    }
     expect(parkedSettledApplyPhaseMarker("private detail")).toBe("PARKED_SETTLED_APPLY_PHASE unclassified")
     expect(parkedSettledApplyPhaseMarker({ phase: "worker_registration" })).toBe("PARKED_SETTLED_APPLY_PHASE unclassified")
   })
