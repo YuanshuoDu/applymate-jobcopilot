@@ -49,6 +49,7 @@ SET ROLE applymate_tenant_proof_owner;
 CREATE OR REPLACE FUNCTION app_private.register_reviewed_fill_handoff_owner(p_outbox_id text)
 RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 DECLARE
+  v_operation text := 'tenant_context';
   v_user_id text := app_private.verified_tenant_context_user_id();
   v_auth_version integer;
   v_payload jsonb;
@@ -66,27 +67,32 @@ DECLARE
     AND current_setting('app.reviewed_approval_diagnostics', true) = '1';
 BEGIN
   IF v_diagnostics THEN PERFORM set_config('app.reviewed_fill_handoff_registration_stage', '', true); END IF;
+  v_operation := 'input_identity';
   IF v_user_id IS NULL OR p_outbox_id IS NULL OR p_outbox_id !~ '^[A-Za-z0-9_-]{1,256}$' THEN
     IF v_diagnostics THEN PERFORM set_config('app.reviewed_fill_handoff_registration_stage', 'tenant_context', true); END IF;
     RETURN false;
   END IF;
+  v_operation := 'active_user';
   SELECT "authVersion" INTO v_auth_version FROM public."User"
     WHERE "id" = v_user_id AND "accountStatus"::text = 'active';
   IF NOT FOUND THEN
     IF v_diagnostics THEN PERFORM set_config('app.reviewed_fill_handoff_registration_stage', 'active_user', true); END IF;
     RETURN false;
   END IF;
+  v_operation := 'outbox_payload_read';
   SELECT payload INTO v_payload FROM public."agent_outbox" WHERE "id" = p_outbox_id
     AND topic = 'agent.reviewed-fill.dispatch';
   IF NOT FOUND OR jsonb_typeof(v_payload) IS DISTINCT FROM 'object' THEN
     IF v_diagnostics THEN PERFORM set_config('app.reviewed_fill_handoff_registration_stage', 'outbox_payload_read', true); END IF;
     RETURN false;
   END IF;
+  v_operation := 'outbox_payload_shape';
   IF (SELECT count(*) FROM jsonb_object_keys(v_payload)) <> 6 OR v_payload->>'schemaVersion' <> 'agent-harness.v2.reviewed-fill-handoff.v1'
     OR v_payload->>'userId' IS DISTINCT FROM v_user_id THEN
     IF v_diagnostics THEN PERFORM set_config('app.reviewed_fill_handoff_registration_stage', 'outbox_payload_shape', true); END IF;
     RETURN false;
   END IF;
+  v_operation := 'identity_shape';
   v_session_id := v_payload->>'sessionId'; v_task_id := v_payload->>'applicationTaskId';
   v_approval_id := v_payload->>'approvalId'; v_predecessor_id := v_payload->>'predecessorTurnId';
   IF EXISTS (SELECT 1 FROM unnest(ARRAY[v_session_id,v_task_id,v_approval_id,v_predecessor_id]) AS ids(value)
@@ -98,6 +104,7 @@ BEGIN
     IF v_diagnostics THEN PERFORM set_config('app.reviewed_fill_handoff_registration_stage', 'approval_id', true); END IF;
     RETURN false;
   END IF;
+  v_operation := 'outbox_rebind';
   IF NOT EXISTS (SELECT 1 FROM public."agent_outbox" o JOIN public."agent_sessions" s
       ON s."id" = o."aggregateId" AND s."userId" = v_user_id
     WHERE o."id" = p_outbox_id AND o.topic = 'agent.reviewed-fill.dispatch'
@@ -108,6 +115,7 @@ BEGIN
     IF v_diagnostics THEN PERFORM set_config('app.reviewed_fill_handoff_registration_stage', 'outbox_rebind', true); END IF;
     RETURN false;
   END IF;
+  v_operation := 'approval_read';
   SELECT "jobId" INTO v_job_id FROM public."agent_approvals" WHERE "id" = v_approval_id
     AND "userId" = v_user_id AND "sessionId" = v_session_id AND "taskId" = v_task_id
     AND "turnId" = v_predecessor_id AND "toolCallId" = 'review_application:' || v_predecessor_id
@@ -116,6 +124,7 @@ BEGIN
     IF v_diagnostics THEN PERFORM set_config('app.reviewed_fill_handoff_registration_stage', 'approval', true); END IF;
     RETURN false;
   END IF;
+  v_operation := 'task_read';
   IF NOT EXISTS (SELECT 1 FROM public."application_tasks" t WHERE t."id" = v_task_id
       AND t."userId" = v_user_id AND t."sessionId" = v_session_id AND t."jobId" = v_job_id
       AND t.status = 'waiting_for_user' AND t.checkpoint = 'materials_ready' AND t."fillTurnId" IS NULL
@@ -124,6 +133,7 @@ BEGIN
     IF v_diagnostics THEN PERFORM set_config('app.reviewed_fill_handoff_registration_stage', 'task', true); END IF;
     RETURN false;
   END IF;
+  v_operation := 'binding_event_read';
   v_binding := jsonb_build_object('schemaVersion','agent-harness.v2.reviewed-material-source-binding.v1',
     'approvalId',v_approval_id,'reviewTurnId',v_predecessor_id,'applicationTaskId',v_task_id,
     'userId',v_user_id,'sessionId',v_session_id,'jobId',v_job_id);
@@ -139,10 +149,12 @@ BEGIN
     IF v_diagnostics THEN PERFORM set_config('app.reviewed_fill_handoff_registration_stage', 'binding_event', true); END IF;
     RETURN false;
   END IF;
+  v_operation := 'owner_row_write';
   INSERT INTO app_private.reviewed_fill_handoff_owners
     (outbox_id,user_id,auth_version,session_id,application_task_id,approval_id,predecessor_turn_id)
   VALUES (p_outbox_id,v_user_id,v_auth_version,v_session_id,v_task_id,v_approval_id,v_predecessor_id)
   ON CONFLICT (outbox_id) DO NOTHING;
+  v_operation := 'owner_row_verify';
   IF EXISTS (SELECT 1 FROM app_private.reviewed_fill_handoff_owners m WHERE m.outbox_id = p_outbox_id
     AND m.user_id = v_user_id AND m.auth_version = v_auth_version AND m.session_id = v_session_id
     AND m.application_task_id = v_task_id AND m.approval_id = v_approval_id AND m.predecessor_turn_id = v_predecessor_id) THEN
@@ -158,7 +170,8 @@ EXCEPTION WHEN OTHERS THEN
       WHEN v_sqlstate = '42501' THEN 'sql_permission' WHEN v_sqlstate = '42703' THEN 'sql_missing_column'
       WHEN v_sqlstate = '42P01' THEN 'sql_missing_table' WHEN v_sqlstate = '42883' THEN 'sql_missing_function'
       WHEN v_sqlstate LIKE '23%' THEN 'sql_constraint' WHEN v_sqlstate LIKE '42%' THEN 'sql_name_or_syntax'
-      WHEN v_sqlstate LIKE 'P0%' THEN 'sql_plpgsql_exception' WHEN v_sqlstate LIKE '22%' THEN 'sqlstate_' || v_sqlstate
+      WHEN v_sqlstate LIKE 'P0%' THEN 'sql_plpgsql_exception'
+      WHEN v_sqlstate LIKE '22%' THEN 'sqlstate_' || v_sqlstate || '_after_' || v_operation
       WHEN v_sqlstate LIKE '25%' THEN 'sql_transaction_state' WHEN v_sqlstate LIKE '28%' THEN 'sql_authorization'
       WHEN v_sqlstate LIKE '40%' THEN 'sql_transaction_rollback' WHEN v_sqlstate LIKE '53%' THEN 'sql_resource_error'
       WHEN v_sqlstate LIKE '55%' THEN 'sql_object_state' WHEN v_sqlstate LIKE '57%' THEN 'sql_operator_intervention'

@@ -35,12 +35,6 @@ function diagnoseSourceBinding(category: SourceBindingDiagnostic): void {
     console.info(`reviewed_approval_binding=${category}`)
   }
 }
-function diagnoseSourceBindingSqlState(code: string): void {
-  if (process.env.NODE_ENV === "test" && process.env.AGENT_REVIEWED_APPROVAL_DIAGNOSTICS === "1" && /^[0-9A-Z]{5}$/.test(code)) {
-    console.info(`reviewed_approval_binding=owner_registration_sqlstate_${code}`)
-  }
-}
-
 type Tx = Prisma.TransactionClient
 type VerifiedSource = Extract<Awaited<ReturnType<typeof readReviewedApplicationReviewDecision>>, { status: "reviewed_approved" }>
 type LockPrefixInput = Readonly<{ approvalId: string; userId: string; sessionId: string }>
@@ -213,8 +207,8 @@ export async function appendReviewedFillSourceBindingInTransaction(
         const category = registered[0]?.stage
         if (typeof category === "string" && categories.has(category)) {
           diagnoseSourceBinding(`owner_registration_rejected_${category}` as SourceBindingDiagnostic)
-        } else if (typeof category === "string" && /^sqlstate_[0-9A-Z]{5}$/.test(category)) {
-          diagnoseSourceBindingSqlState(category.slice("sqlstate_".length))
+        } else if (typeof category === "string" && /^sqlstate_[0-9A-Z]{5}_after_(tenant_context|input_identity|active_user|outbox_payload_read|outbox_payload_shape|identity_shape|outbox_rebind|approval_read|task_read|binding_event_read|owner_row_write|owner_row_verify)$/.test(category)) {
+          diagnoseSourceBinding(`owner_registration_${category}` as SourceBindingDiagnostic)
         }
       }
       throw new ApprovalStoreError("approval_integrity_error", "Reviewed application handoff owner is unavailable")
