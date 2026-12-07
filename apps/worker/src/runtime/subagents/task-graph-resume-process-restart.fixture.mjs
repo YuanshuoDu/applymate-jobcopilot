@@ -256,29 +256,22 @@ async function isObjectiveModelStartInput(pool, input, ids, workerOwnerId) {
     const result = await pool.query(`SELECT step."id" FROM "agent_steps" AS step
       JOIN "agent_turns" AS turn ON turn."id"=step."turnId" AND turn."sessionId"=step."sessionId"
         AND turn."rootTaskId"=step."taskId"
-      JOIN "agent_events" AS step_start ON step_start."sessionId"=step."sessionId" AND step_start."turnId"=step."turnId"
-        AND step_start."taskId"=step."taskId" AND step_start."correlationId"=step."id"
-        AND step_start."type"='step.started' AND step_start."actor"='orchestrator'
-        AND step_start."idempotencyKey"=('turn:' || step."turnId" || ':event:step-started:' || step."id")
-        AND step_start."payload"->>'stepId'=step."id" AND step_start."payload"->>'taskId'=step."taskId"
-        AND step_start."payload"->>'ordinal'=step."ordinal"::text
-      JOIN "agent_events" AS agenda ON agenda."sessionId"=step."sessionId" AND agenda."turnId"=step."turnId"
-        AND agenda."taskId"=step."taskId" AND agenda."correlationId"=step."id" AND agenda."causationId"=step_start."id"
+      JOIN "agent_sessions" AS session ON session."id"=turn."sessionId" AND session."userId"=turn."userId"
       WHERE step."id"=$1 AND step."sessionId"=$2 AND step."turnId"=$3 AND step."taskId"=$4
         AND step."status"='streaming' AND step."completedAt" IS NULL
-        AND turn."userId"=$5 AND turn."status"='in_progress' AND turn."leaseOwnerId"=$6
+        AND turn."userId"=$5 AND session."userId"=$5 AND turn."status"='in_progress' AND turn."leaseOwnerId"=$6
         AND turn."leaseVersion"=$7 AND turn."leaseExpiresAt">clock_timestamp()
-        AND agenda."id"=$8 AND agenda."idempotencyKey"=('turn:' || step."turnId" || ':event:cognitive.agenda:' || step."id")
-        AND agenda."type"='cognitive.agenda' AND agenda."actor"='orchestrator'
-        AND agenda."itemId" IS NULL
-        AND agenda."payload"->>'schemaVersion' IN ('agent-harness.cognitive-agenda-receipt.v1','agent-harness.cognitive-agenda-receipt.v2')
-        AND agenda."payload"->>'sessionId'=$2 AND agenda."payload"->>'turnId'=$3
-        AND agenda."payload"->>'taskId'=$4 AND agenda."payload"->>'stepId'=$1
+        AND EXISTS (SELECT 1 FROM "agent_events" AS agenda WHERE agenda."sessionId"=step."sessionId"
+          AND agenda."turnId"=step."turnId" AND agenda."taskId"=step."taskId" AND agenda."correlationId"=step."id"
+          AND agenda."idempotencyKey"=('turn:' || step."turnId" || ':event:cognitive.agenda:' || step."id")
+          AND agenda."type"='cognitive.agenda' AND agenda."actor"='orchestrator' AND agenda."itemId" IS NULL
+          AND agenda."payload"->>'schemaVersion' IN ('agent-harness.cognitive-agenda-receipt.v1','agent-harness.cognitive-agenda-receipt.v2')
+          AND agenda."payload"->>'sessionId'=$2 AND agenda."payload"->>'turnId'=$3
+          AND agenda."payload"->>'taskId'=$4 AND agenda."payload"->>'stepId'=$1)
         AND NOT EXISTS (SELECT 1 FROM "agent_events" AS started WHERE started."sessionId"=$2
           AND started."turnId"=$3 AND started."taskId"=$4 AND started."type"='model.started'
           AND started."correlationId"=$1)
-      LIMIT 2`, [stepId, owner.sessionId, owner.turnId, owner.rootTaskId, owner.userId, owner.ownerId,
-      owner.leaseVersion, input.causationId])
+      LIMIT 2`, [stepId, owner.sessionId, owner.turnId, owner.rootTaskId, owner.userId, owner.ownerId, owner.leaseVersion])
     return result.rows.length === 1
   } catch { return false }
 }
