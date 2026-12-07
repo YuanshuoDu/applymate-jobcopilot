@@ -5,7 +5,7 @@ import { rootBudgetWaitStatusCopy, type RootBudgetWaitStatus } from './root-budg
 export interface RootBudgetWaitStatusProjection {
   readonly status: RootBudgetWaitStatus
   readonly paused: boolean
-  readonly deadlineAt: string | null
+  readonly deadlineAt: string
   readonly targetCount: number
   readonly endedTargetCount: number
 }
@@ -22,8 +22,7 @@ function hasExactKeys(value: Record<string, unknown>, expected: readonly string[
   return keys.length === sortedExpected.length && keys.every((key, index) => key === sortedExpected[index])
 }
 
-function validDeadline(value: unknown): value is string | null {
-  if (value === null) return true
+function validDeadline(value: unknown): value is string {
   if (typeof value !== 'string') return false
   const date = new Date(value)
   return Number.isFinite(date.getTime()) && date.toISOString() === value
@@ -59,7 +58,7 @@ export function AgentRootBudgetWaitStatusCard({ projection: rawProjection, lang 
   const copy = rootBudgetWaitStatusCopy(lang)
   const statusLabel = copy.status[projection.status]
   const showPause = projection.paused && projection.status !== 'interrupted' && projection.status !== 'closed'
-  const deadline = projection.deadlineAt ? formatDeadline(projection.deadlineAt, lang) : null
+  const deadline = formatDeadline(projection.deadlineAt, lang)
   return (
     <section aria-label={copy.heading} data-root-budget-wait-status={projection.status} style={cardStyle}>
       <strong>{copy.heading}</strong>
@@ -67,7 +66,7 @@ export function AgentRootBudgetWaitStatusCard({ projection: rawProjection, lang 
       <p style={textStyle}>{copy.message[projection.status]}</p>
       {showPause && <p role="note" style={textStyle}>{copy.paused}</p>}
       <p style={textStyle}>{copy.progress(projection.endedTargetCount, projection.targetCount)}</p>
-      {deadline && <p style={textStyle}>{copy.deadline}: <time dateTime={projection.deadlineAt ?? undefined}>{deadline}</time></p>}
+      <p style={textStyle}>{copy.deadline}: <time dateTime={projection.deadlineAt}>{deadline}</time></p>
     </section>
   )
 }

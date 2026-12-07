@@ -56,6 +56,24 @@ describe('AgentRootBudgetWaitStatusCard', () => {
     expect(render(null)).toBe('')
   })
 
+  it('requires a valid persisted deadline for every status in both languages', () => {
+    const statuses = ['waiting', 'ready', 'timed_out', 'scope_conflict', 'interrupted', 'closed'] as const
+    for (const lang of ['en', 'zh']) {
+      for (const status of statuses) {
+        const valid = { ...projection, status, endedTargetCount: status === 'ready' ? 3 : 1 }
+        expect(render(valid, lang)).toContain('dateTime="2026-12-07T18:00:00.000Z"')
+        expect(render({ ...valid, deadlineAt: null }, lang)).toBe('')
+        const missingDeadline = {
+          status: valid.status,
+          paused: valid.paused,
+          targetCount: valid.targetCount,
+          endedTargetCount: valid.endedTargetCount,
+        }
+        expect(render(missingDeadline, lang)).toBe('')
+      }
+    }
+  })
+
   it('fails closed on extra private fields, invalid counts, statuses, or dates', () => {
     const privatePayload = { ...projection, taskId: 'internal-task-id', credential: 'secret-value' }
     expect(readRootBudgetWaitStatusProjection(privatePayload)).toBeNull()
