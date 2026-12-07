@@ -57,6 +57,7 @@ interface RootBudgetWaitStatusRow {
   readonly turnRootTaskId: unknown
   readonly turnStatus: unknown
   readonly turnLeaseOwnerId: unknown
+  readonly turnLeaseStartedAt: unknown
   readonly turnLeaseExpiresAt: unknown
   readonly rootId: unknown
   readonly rootSessionId: unknown
@@ -66,6 +67,10 @@ interface RootBudgetWaitStatusRow {
   readonly rootRole: unknown
   readonly rootTaskType: unknown
   readonly rootStatus: unknown
+  readonly rootLeaseOwner: unknown
+  readonly rootLeaseExpiresAt: unknown
+  readonly rootInterruptRequestedAt: unknown
+  readonly rootClosedAt: unknown
   readonly stepIdJoined: unknown
   readonly stepSessionId: unknown
   readonly stepTurnId: unknown
@@ -124,10 +129,11 @@ export async function readRootBudgetWaitStatus(
       session."id" AS "sessionIdJoined", session."userId" AS "sessionUserId", session."status" AS "sessionStatus",
       turn."id" AS "turnIdJoined", turn."sessionId" AS "turnSessionId", turn."userId" AS "turnUserId",
       turn."rootTaskId" AS "turnRootTaskId", turn."status" AS "turnStatus", turn."leaseOwnerId" AS "turnLeaseOwnerId",
-      turn."leaseExpiresAt" AS "turnLeaseExpiresAt",
+      turn."leaseStartedAt" AS "turnLeaseStartedAt", turn."leaseExpiresAt" AS "turnLeaseExpiresAt",
       root."id" AS "rootId", root."sessionId" AS "rootSessionId", root."turnId" AS "rootTurnId",
       root."rootTaskId" AS "rootRootTaskId", root."parentTaskId" AS "rootParentTaskId", root."role" AS "rootRole",
-      root."taskType" AS "rootTaskType", root."status" AS "rootStatus",
+      root."taskType" AS "rootTaskType", root."status" AS "rootStatus", root."leaseOwner" AS "rootLeaseOwner",
+      root."leaseExpiresAt" AS "rootLeaseExpiresAt", root."interruptRequestedAt" AS "rootInterruptRequestedAt", root."closedAt" AS "rootClosedAt",
       step."id" AS "stepIdJoined", step."sessionId" AS "stepSessionId", step."turnId" AS "stepTurnId",
       step."taskId" AS "stepTaskId", step."attempt" AS "stepAttempt", step."status" AS "stepStatus",
       clock_timestamp() AS "readAt"
@@ -153,9 +159,11 @@ function projectRow(row: RootBudgetWaitStatusRow, owner: RootBudgetWaitStatusOwn
     || row.rootTaskId !== owner.rootTaskId || row.sessionIdJoined !== owner.sessionId || row.sessionUserId !== owner.userId
     || row.turnIdJoined !== owner.turnId || row.turnSessionId !== owner.sessionId || row.turnUserId !== owner.userId
     || row.turnRootTaskId !== owner.rootTaskId || row.turnStatus !== 'waiting_for_dependency'
-    || row.turnLeaseOwnerId !== null || row.turnLeaseExpiresAt !== null || row.rootId !== owner.rootTaskId || row.rootSessionId !== owner.sessionId
+    || row.turnLeaseOwnerId !== null || row.turnLeaseStartedAt !== null || row.turnLeaseExpiresAt !== null
+    || row.rootId !== owner.rootTaskId || row.rootSessionId !== owner.sessionId
     || row.rootTurnId !== owner.turnId || row.rootRootTaskId !== owner.rootTaskId || row.rootParentTaskId !== null
-    || row.rootRole !== 'orchestrator' || row.rootTaskType !== 'root' || row.rootStatus !== 'running'
+    || row.rootRole !== 'orchestrator' || row.rootTaskType !== 'root' || row.rootStatus !== 'waiting'
+    || row.rootLeaseOwner !== null || row.rootLeaseExpiresAt !== null || row.rootInterruptRequestedAt !== null || row.rootClosedAt !== null
     || row.stepIdJoined !== row.stepId || row.stepSessionId !== owner.sessionId || row.stepTurnId !== owner.turnId
     || row.stepTaskId !== owner.rootTaskId || row.stepAttempt !== 1 || !validId(row.waitId) || row.idempotencyKey !== row.waitId
     || !validId(row.stepId) || row.protocolVersion !== 1 || !validAnchor(row) || row.targetIdsValid !== true

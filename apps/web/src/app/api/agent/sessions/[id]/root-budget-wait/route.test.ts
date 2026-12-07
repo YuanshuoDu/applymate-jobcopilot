@@ -31,8 +31,9 @@ function validRow(overrides: Record<string, unknown> = {}) {
     targetIdsValid: true, matchedIdsValid: true, matchedSubset: true,
     sessionIdJoined: 'session_1', sessionUserId: 'user_1', sessionStatus: 'running', turnIdJoined: 'turn_1', turnSessionId: 'session_1',
     turnUserId: 'user_1', turnRootTaskId: 'root_1', turnStatus: 'waiting_for_dependency', turnLeaseOwnerId: null,
-    turnLeaseExpiresAt: null, rootId: 'root_1', rootSessionId: 'session_1', rootTurnId: 'turn_1', rootRootTaskId: 'root_1',
-    rootParentTaskId: null, rootRole: 'orchestrator', rootTaskType: 'root', rootStatus: 'running', stepIdJoined: 'step_1',
+    turnLeaseStartedAt: null, turnLeaseExpiresAt: null, rootId: 'root_1', rootSessionId: 'session_1', rootTurnId: 'turn_1', rootRootTaskId: 'root_1',
+    rootParentTaskId: null, rootRole: 'orchestrator', rootTaskType: 'root', rootStatus: 'waiting', rootLeaseOwner: null,
+    rootLeaseExpiresAt: null, rootInterruptRequestedAt: null, rootClosedAt: null, stepIdJoined: 'step_1',
     stepSessionId: 'session_1', stepTurnId: 'turn_1', stepTaskId: 'root_1', stepAttempt: 1, stepStatus: 'waiting_for_dependency', readAt: now,
     ...overrides,
   }
