@@ -13,6 +13,12 @@ const BINDING_BODY = "Reviewed material source bound."
 
 type SourceBindingDiagnostic = "binding_event_written" | "handoff_outbox_written" | "tenant_context_missing"
   | "owner_registration_started" | "owner_registration_accepted"
+  | "owner_registration_rejected_tenant_context" | "owner_registration_rejected_active_user"
+  | "owner_registration_rejected_outbox_payload_read" | "owner_registration_rejected_outbox_payload_shape"
+  | "owner_registration_rejected_identity_shape" | "owner_registration_rejected_approval_id"
+  | "owner_registration_rejected_outbox_rebind" | "owner_registration_rejected_approval"
+  | "owner_registration_rejected_task" | "owner_registration_rejected_binding_event"
+  | "owner_registration_rejected_owner_row" | "owner_registration_rejected_exception"
 
 function diagnoseSourceBinding(category: SourceBindingDiagnostic): void {
   if (process.env.NODE_ENV === "test" && process.env.AGENT_REVIEWED_APPROVAL_DIAGNOSTICS === "1") {
@@ -175,10 +181,21 @@ export async function appendReviewedFillSourceBindingInTransaction(
       throw new ApprovalStoreError("approval_integrity_error", "Reviewed application handoff owner is unavailable")
     }
     diagnoseSourceBinding("owner_registration_started")
-    const registered = await tx.$queryRaw<Array<{ registered: boolean }>>`
-      SELECT app_private.register_reviewed_fill_handoff_owner(${outbox.id}) AS registered
+    const diagnostics = process.env.NODE_ENV === "test" && process.env.AGENT_REVIEWED_APPROVAL_DIAGNOSTICS === "1"
+    if (diagnostics) await tx.$executeRaw`SELECT set_config('app.reviewed_approval_diagnostics', '1', true)`
+    const registered = await tx.$queryRaw<Array<{ registered: boolean; stage: string | null }>>`
+      SELECT app_private.register_reviewed_fill_handoff_owner(${outbox.id}) AS registered,
+        current_setting('app.reviewed_fill_handoff_registration_stage', true) AS stage
     `
     if (registered.length !== 1 || registered[0]?.registered !== true) {
+      if (diagnostics) {
+        const categories = new Set(["tenant_context", "active_user", "outbox_payload_read", "outbox_payload_shape",
+          "identity_shape", "approval_id", "outbox_rebind", "approval", "task", "binding_event", "owner_row", "exception"])
+        const category = registered[0]?.stage
+        if (typeof category === "string" && categories.has(category)) {
+          diagnoseSourceBinding(`owner_registration_rejected_${category}` as SourceBindingDiagnostic)
+        }
+      }
       throw new ApprovalStoreError("approval_integrity_error", "Reviewed application handoff owner is unavailable")
     }
     diagnoseSourceBinding("owner_registration_accepted")

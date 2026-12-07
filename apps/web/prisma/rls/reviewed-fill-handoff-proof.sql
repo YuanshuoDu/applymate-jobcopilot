@@ -59,38 +59,70 @@ DECLARE
   v_job_id text;
   v_binding jsonb;
   v_event_count integer;
+  v_diagnostics boolean := current_database() = 'applymate_agent_brain_ci'
+    AND session_user = 'applymate_full_loop_web'
+    AND current_setting('application_name', true) LIKE 'full-loop-web.%'
+    AND current_setting('app.reviewed_approval_diagnostics', true) = '1';
 BEGIN
-  IF v_user_id IS NULL OR p_outbox_id IS NULL OR p_outbox_id !~ '^[A-Za-z0-9_-]{1,256}$' THEN RETURN false; END IF;
+  IF v_diagnostics THEN PERFORM set_config('app.reviewed_fill_handoff_registration_stage', '', true); END IF;
+  IF v_user_id IS NULL OR p_outbox_id IS NULL OR p_outbox_id !~ '^[A-Za-z0-9_-]{1,256}$' THEN
+    IF v_diagnostics THEN PERFORM set_config('app.reviewed_fill_handoff_registration_stage', 'tenant_context', true); END IF;
+    RETURN false;
+  END IF;
   SELECT "authVersion" INTO v_auth_version FROM public."User"
     WHERE "id" = v_user_id AND "accountStatus"::text = 'active';
-  IF NOT FOUND THEN RETURN false; END IF;
+  IF NOT FOUND THEN
+    IF v_diagnostics THEN PERFORM set_config('app.reviewed_fill_handoff_registration_stage', 'active_user', true); END IF;
+    RETURN false;
+  END IF;
   SELECT payload INTO v_payload FROM public."agent_outbox" WHERE "id" = p_outbox_id
     AND topic = 'agent.reviewed-fill.dispatch';
-  IF NOT FOUND OR jsonb_typeof(v_payload) IS DISTINCT FROM 'object' THEN RETURN false; END IF;
+  IF NOT FOUND OR jsonb_typeof(v_payload) IS DISTINCT FROM 'object' THEN
+    IF v_diagnostics THEN PERFORM set_config('app.reviewed_fill_handoff_registration_stage', 'outbox_payload_read', true); END IF;
+    RETURN false;
+  END IF;
   IF (SELECT count(*) FROM jsonb_object_keys(v_payload)) <> 6 OR v_payload->>'schemaVersion' <> 'agent-harness.v2.reviewed-fill-handoff.v1'
-    OR v_payload->>'userId' IS DISTINCT FROM v_user_id THEN RETURN false; END IF;
+    OR v_payload->>'userId' IS DISTINCT FROM v_user_id THEN
+    IF v_diagnostics THEN PERFORM set_config('app.reviewed_fill_handoff_registration_stage', 'outbox_payload_shape', true); END IF;
+    RETURN false;
+  END IF;
   v_session_id := v_payload->>'sessionId'; v_task_id := v_payload->>'applicationTaskId';
   v_approval_id := v_payload->>'approvalId'; v_predecessor_id := v_payload->>'predecessorTurnId';
   IF EXISTS (SELECT 1 FROM unnest(ARRAY[v_session_id,v_task_id,v_approval_id,v_predecessor_id]) AS ids(value)
-    WHERE value IS NULL OR length(value) NOT BETWEEN 1 AND 256 OR btrim(value) <> value) THEN RETURN false; END IF;
-  IF v_approval_id <> 'reviewed-application-review:' || v_predecessor_id THEN RETURN false; END IF;
+    WHERE value IS NULL OR length(value) NOT BETWEEN 1 AND 256 OR btrim(value) <> value) THEN
+    IF v_diagnostics THEN PERFORM set_config('app.reviewed_fill_handoff_registration_stage', 'identity_shape', true); END IF;
+    RETURN false;
+  END IF;
+  IF v_approval_id <> 'reviewed-application-review:' || v_predecessor_id THEN
+    IF v_diagnostics THEN PERFORM set_config('app.reviewed_fill_handoff_registration_stage', 'approval_id', true); END IF;
+    RETURN false;
+  END IF;
   IF NOT EXISTS (SELECT 1 FROM public."agent_outbox" o JOIN public."agent_sessions" s
       ON s."id" = o."aggregateId" AND s."userId" = v_user_id
     WHERE o."id" = p_outbox_id AND o.topic = 'agent.reviewed-fill.dispatch'
       AND o."aggregateId" = v_session_id AND o."idempotencyKey" = 'agent-reviewed-fill:' || v_approval_id
       AND o.payload = jsonb_build_object('schemaVersion','agent-harness.v2.reviewed-fill-handoff.v1',
         'userId',v_user_id,'sessionId',v_session_id,'applicationTaskId',v_task_id,
-        'approvalId',v_approval_id,'predecessorTurnId',v_predecessor_id)) THEN RETURN false; END IF;
+        'approvalId',v_approval_id,'predecessorTurnId',v_predecessor_id)) THEN
+    IF v_diagnostics THEN PERFORM set_config('app.reviewed_fill_handoff_registration_stage', 'outbox_rebind', true); END IF;
+    RETURN false;
+  END IF;
   SELECT "jobId" INTO v_job_id FROM public."agent_approvals" WHERE "id" = v_approval_id
     AND "userId" = v_user_id AND "sessionId" = v_session_id AND "taskId" = v_task_id
     AND "turnId" = v_predecessor_id AND "toolCallId" = 'review_application:' || v_predecessor_id
     AND type = 'review_application' AND status = 'approved' AND "consumedAt" IS NULL;
-  IF NOT FOUND OR v_job_id IS NULL OR length(v_job_id) NOT BETWEEN 1 AND 256 OR btrim(v_job_id) <> v_job_id THEN RETURN false; END IF;
+  IF NOT FOUND OR v_job_id IS NULL OR length(v_job_id) NOT BETWEEN 1 AND 256 OR btrim(v_job_id) <> v_job_id THEN
+    IF v_diagnostics THEN PERFORM set_config('app.reviewed_fill_handoff_registration_stage', 'approval', true); END IF;
+    RETURN false;
+  END IF;
   IF NOT EXISTS (SELECT 1 FROM public."application_tasks" t WHERE t."id" = v_task_id
       AND t."userId" = v_user_id AND t."sessionId" = v_session_id AND t."jobId" = v_job_id
       AND t.status = 'waiting_for_user' AND t.checkpoint = 'materials_ready' AND t."fillTurnId" IS NULL
       AND t."fillTurnSessionId" IS NULL AND t."fillTurnUserId" IS NULL AND t."workerTaskId" IS NULL
-      AND t."startedAt" IS NULL AND t."completedAt" IS NULL) THEN RETURN false; END IF;
+      AND t."startedAt" IS NULL AND t."completedAt" IS NULL) THEN
+    IF v_diagnostics THEN PERFORM set_config('app.reviewed_fill_handoff_registration_stage', 'task', true); END IF;
+    RETURN false;
+  END IF;
   v_binding := jsonb_build_object('schemaVersion','agent-harness.v2.reviewed-material-source-binding.v1',
     'approvalId',v_approval_id,'reviewTurnId',v_predecessor_id,'applicationTaskId',v_task_id,
     'userId',v_user_id,'sessionId',v_session_id,'jobId',v_job_id);
@@ -102,15 +134,27 @@ BEGIN
       AND length(e.data->>'sourceTurnId') BETWEEN 1 AND 256
       AND btrim(e.data->>'sourceTurnId') = e.data->>'sourceTurnId'
       AND e.data->>'sourceTurnId' <> v_predecessor_id;
-  IF v_event_count <> 1 THEN RETURN false; END IF;
+  IF v_event_count <> 1 THEN
+    IF v_diagnostics THEN PERFORM set_config('app.reviewed_fill_handoff_registration_stage', 'binding_event', true); END IF;
+    RETURN false;
+  END IF;
   INSERT INTO app_private.reviewed_fill_handoff_owners
     (outbox_id,user_id,auth_version,session_id,application_task_id,approval_id,predecessor_turn_id)
   VALUES (p_outbox_id,v_user_id,v_auth_version,v_session_id,v_task_id,v_approval_id,v_predecessor_id)
   ON CONFLICT (outbox_id) DO NOTHING;
-  RETURN EXISTS (SELECT 1 FROM app_private.reviewed_fill_handoff_owners m WHERE m.outbox_id = p_outbox_id
+  IF EXISTS (SELECT 1 FROM app_private.reviewed_fill_handoff_owners m WHERE m.outbox_id = p_outbox_id
     AND m.user_id = v_user_id AND m.auth_version = v_auth_version AND m.session_id = v_session_id
-    AND m.application_task_id = v_task_id AND m.approval_id = v_approval_id AND m.predecessor_turn_id = v_predecessor_id);
-EXCEPTION WHEN OTHERS THEN RETURN false;
+    AND m.application_task_id = v_task_id AND m.approval_id = v_approval_id AND m.predecessor_turn_id = v_predecessor_id) THEN
+    IF v_diagnostics THEN PERFORM set_config('app.reviewed_fill_handoff_registration_stage', 'registered', true); END IF;
+    RETURN true;
+  END IF;
+  IF v_diagnostics THEN PERFORM set_config('app.reviewed_fill_handoff_registration_stage', 'owner_row', true); END IF;
+  RETURN false;
+EXCEPTION WHEN OTHERS THEN
+  IF v_diagnostics THEN
+    BEGIN PERFORM set_config('app.reviewed_fill_handoff_registration_stage', 'exception', true); EXCEPTION WHEN OTHERS THEN NULL; END;
+  END IF;
+  RETURN false;
 END; $$;
 
 CREATE OR REPLACE FUNCTION app_private.resolve_reviewed_fill_handoff_owner(p_outbox_id text)

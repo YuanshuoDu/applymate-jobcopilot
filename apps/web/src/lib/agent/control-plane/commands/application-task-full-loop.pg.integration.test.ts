@@ -3601,7 +3601,9 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
             if (response.status !== 202) {
               const body = await jsonResponse(response.clone()).catch((): Record<string, unknown> => ({}))
               const allowed = new Set(["wait_not_found", "wait_not_pending", "wait_scope_mismatch", "wait_revision_mismatch", "wait_expired", "wait_invalid_answer", "wait_invalid_command"])
-              const code = typeof body.code === "string" && allowed.has(body.code) ? body.code : "unavailable"
+              const error = body.error && typeof body.error === "object" && !Array.isArray(body.error)
+                ? body.error as Record<string, unknown> : {}
+              const code = typeof error.code === "string" && allowed.has(error.code) ? error.code : "unavailable"
               console.info(`reviewed_approval_http=${code}`)
             }
             return response
