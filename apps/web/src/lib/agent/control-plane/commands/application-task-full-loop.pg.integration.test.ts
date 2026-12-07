@@ -2413,10 +2413,11 @@ function projectParkedSettledQueueJob(job: { id?: string; name?: string; data: u
   const applicationMatches = data?.applicationTaskId === scope.applicationTaskId
   const fillTurnMatches = data?.fillTurnId === scope.fillTurnId
   const approvalMatches = data?.receiptId === scope.approvalId
+  const jobMatches = data?.jobId === scope.jobId
   const ownerJobMatches = data?.userId === scope.userId && data?.jobId === scope.jobId
   const sessionJobMatches = data?.sessionId === scope.sessionId && data?.jobId === scope.jobId
   const candidate = job.id === workerTaskId || applicationMatches || fillTurnMatches || approvalMatches
-    || ownerJobMatches || sessionJobMatches
+    || jobMatches || ownerJobMatches || sessionJobMatches
   const identityComplete = typeof job.id === "string" && job.id.length > 0
     && [data?.userId, data?.sessionId, data?.jobId, data?.applicationTaskId, data?.fillTurnId, data?.receiptId, data?.constraintHash]
       .every(value => typeof value === "string" && value.length > 0 && value.trim() === value)
@@ -2462,6 +2463,10 @@ describe("parked settled queue scope", () => {
     const foreignWorkerTaskId = expectedSubmissionDispatchIds({ ...foreignScope, workerTaskId: "" }).workerTaskId
     expect(projectParkedSettledQueueJob({ id: foreignWorkerTaskId, name: "apply", data: payload(foreignScope) }, scope, workerTaskId))
       .toMatchObject({ candidate: false, classification: "foreign_exact" })
+    const sameJobForeignScope = { ...foreignScope, jobId: scope.jobId }
+    const sameJobForeignTaskId = expectedSubmissionDispatchIds({ ...sameJobForeignScope, workerTaskId: "" }).workerTaskId
+    expect(projectParkedSettledQueueJob({ id: sameJobForeignTaskId, name: "apply", data: payload(sameJobForeignScope) }, scope, workerTaskId))
+      .toMatchObject({ candidate: true, exactIdentity: false, classification: "target_or_mismatch" })
     const sameOwnerJob = { ...foreignScope, userId: scope.userId, jobId: scope.jobId }
     const sameOwnerJobTaskId = expectedSubmissionDispatchIds({ ...sameOwnerJob, workerTaskId: "" }).workerTaskId
     expect(projectParkedSettledQueueJob({ id: sameOwnerJobTaskId, name: "apply", data: payload(sameOwnerJob) }, scope, workerTaskId))
