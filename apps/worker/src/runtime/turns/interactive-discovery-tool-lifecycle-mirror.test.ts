@@ -15,7 +15,7 @@ function mirror(phase: "started" | "completed", sequenceNumber: number, patch: R
   return {
     id: "tool-lifecycle:turn:" + scope.rootTaskId + ":" + callId + ":" + phase + ":" + digest,
     type: phase === "started" ? "tool_call.started" : "tool_call.completed",
-    ...scope, actor: "orchestrator", itemId: null, correlationId: callId, causationId: null,
+    ...scope, taskId: scope.rootTaskId, actor: "orchestrator", itemId: null, correlationId: callId, causationId: null,
     sequence: String(sequenceNumber),
     idempotencyKey: "turn:" + scope.rootTaskId + ":tool-lifecycle:" + callId + ":" + phase + ":" + digest,
     payload: phase === "started" ? null : sourcePayload,

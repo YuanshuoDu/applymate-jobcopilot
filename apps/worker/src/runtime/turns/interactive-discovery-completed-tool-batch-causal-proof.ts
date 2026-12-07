@@ -90,7 +90,7 @@ export async function readInteractiveDiscoveryStepCausalEvents(client: Client, s
   safeInteractiveDiscoveryRecoveryReporter(reportStage)("causal_events_query_started")
   const result = await client.query<Row>(`SELECT event."id", event."type", event."actor", event_session."userId" AS "userId",
       event."sessionId", event."turnId", event."taskId", event."sequence", event."correlationId", event."causationId",
-      event."itemId", event."idempotencyKey", event_item."type" AS "eventItemType", event_item."stepId" AS "eventItemStepId",
+      event."itemId", event."idempotencyKey", NULL::jsonb AS "payload", event_item."type" AS "eventItemType", event_item."stepId" AS "eventItemStepId",
       event_item."taskId" AS "eventItemTaskId",
       CASE WHEN event_item."type"='subagent_activity' THEN event."payload"->>'type' END AS "activityPayloadType",
       CASE WHEN event_item."type"='subagent_activity' THEN event."payload"->>'operation' END AS "activityPayloadOperation",

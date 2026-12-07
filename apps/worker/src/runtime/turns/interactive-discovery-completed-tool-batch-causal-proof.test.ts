@@ -117,7 +117,9 @@ describe("interactive discovery completed-batch causal proof", () => {
     const eventQuery = vi.fn(async (_sql: string) => ({ rows: [] }))
     await readInteractiveDiscoveryStepCausalEvents({ query: eventQuery } as never, scope, "step-1")
     const eventSql = String(eventQuery.mock.calls[0]?.[0]).replace(/\s+/g, " ")
+    expect(eventSql).toContain('NULL::jsonb AS "payload"')
     expect(eventSql).toContain("CASE WHEN event_item.\"type\"='subagent_activity' AND jsonb_typeof(event.\"payload\")='object' THEN event.\"payload\" - ARRAY['type','operation','status']")
+    expect(eventSql).not.toContain('event."payload" AS "payload"')
     expect(eventSql).not.toContain("AND event.\"payload\" - ARRAY")
   })
 

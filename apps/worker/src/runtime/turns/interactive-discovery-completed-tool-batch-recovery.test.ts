@@ -290,8 +290,6 @@ describe("completed interactive discovery tool-batch recovery", () => {
     ["missing generic lifecycle start mirror", (f: ReturnType<typeof fixture>) => { f.events.splice(f.events.findIndex(row => row.id.startsWith("tool-lifecycle:turn:root-1:call-1:started:")), 1) }, "tool_batch_lifecycle_mirror_rejected"],
     ["duplicate generic lifecycle completion mirror", (f: ReturnType<typeof fixture>) => { f.events.push({ ...f.events.find(row => row.id.startsWith("tool-lifecycle:turn:root-1:call-1:completed:"))!, sequence: "10" }) }, "tool_batch_lifecycle_mirror_rejected"],
     ["lifecycle mirror has foreign owner scope", (f: ReturnType<typeof fixture>) => { Object.assign(f.events.find(row => row.id.startsWith("tool-lifecycle:turn:root-1:call-1:completed:"))!, { taskId: "foreign-root" }) }, "tool_batch_lifecycle_mirror_rejected"],
-    ["call ID is reused by another root Step", (f: ReturnType<typeof fixture>) => { f.items.push({ id: "prior-call-item", stepId: "prior-step", taskId: scope.rootTaskId,
-      type: "tool_call", status: "completed", phase: null, revision: 1, content: { toolCallId: callId } }) }, "tool_batch_lifecycle_mirror_rejected"],
     ["wrong tool-start key", (f: ReturnType<typeof fixture>) => { Object.assign(f.events.find(row => row.id === "tool-start")!, { idempotencyKey: "foreign-key" }) }, "tool_batch_item_lifecycle_tool_start_rejected"],
     ["wrong tool-completion task", (f: ReturnType<typeof fixture>) => { Object.assign(f.events.find(row => row.id === "tool-done")!, { payload: { toolCallId: callId, toolName: "jobs.search", status: "completed", errorCode: null, taskId: "foreign-root" } }) }, "tool_batch_item_lifecycle_tool_completion_rejected"],
     ["wrong result-completion revision key", (f: ReturnType<typeof fixture>) => { Object.assign(f.events.find(row => row.id === "result-done")!, { idempotencyKey: `turn:${scope.turnId}:event:tool-result-completed:${callId}:${resultItemId}:2` }) }, "tool_batch_item_lifecycle_result_rejected"],
@@ -304,6 +302,17 @@ describe("completed interactive discovery tool-batch recovery", () => {
       turn: f.turn, rootTaskId: scope.rootTaskId, step: f.step, steps: [f.step], items: f.items, events: f.events,
       agenda: f.agenda as never, now: new Date(), reportStage: stage => stages.push(stage) })).resolves.toBeNull()
     expect(stages).toContain(expectedStage)
+    expect(f.client.query.mock.calls.some(([sql]) => sql.startsWith("UPDATE \"agent_steps\""))).toBe(false)
+    expect(mocks.append).not.toHaveBeenCalled()
+  })
+
+  it("rejects a call ID reused by another Step before writing recovery state", async () => {
+    const f = fixture()
+    f.items.push({ id: "prior-call-item", stepId: "prior-step", taskId: scope.rootTaskId,
+      type: "tool_call", status: "completed", phase: null, revision: 1, content: { toolCallId: callId } })
+    await expect(recoverInteractiveDiscoveryCompletedToolBatch({ client: f.client as never, pool: {} as never, lease: f.lease,
+      turn: f.turn, rootTaskId: scope.rootTaskId, step: f.step, steps: [f.step], items: f.items, events: f.events,
+      agenda: f.agenda as never, now: new Date() })).rejects.toThrow("tool_result_replay_uncertain")
     expect(f.client.query.mock.calls.some(([sql]) => sql.startsWith("UPDATE \"agent_steps\""))).toBe(false)
     expect(mocks.append).not.toHaveBeenCalled()
   })
@@ -408,7 +417,7 @@ describe("completed interactive discovery tool-batch recovery", () => {
     }],
     ["second activity escapes its call span", (f: ReturnType<typeof fixture>) => {
       addListActivity(f, f.call, f.result, f.events.find(row => row.id === "tool-done")!, 9, "activity-item-1", true); addSecondListCall(f)
-      Object.assign(f.events.find(row => row.id === "activity-item-2-event")!, { sequence: "20" })
+      Object.assign(f.events.find(row => row.id === "activity-item-2-event")!, { sequence: "22" })
     }],
   ])("fails closed when repeated agent.list calls lose distinct proof: %s", async (_label, mutate) => {
     const f = fixture(); mutate(f)
@@ -535,7 +544,13 @@ describe("completed interactive discovery tool-batch recovery", () => {
     ["model start detached from agenda", (f: ReturnType<typeof fixture>) => { Object.assign(f.events[2]!, { causationId: "foreign-agenda" }) }],
     ["foreign result owner", (f: ReturnType<typeof fixture>) => { f.events[10] = { ...f.events[10]!, userId: "foreign-user" } }],
     ["ambiguous repeated model completion", (f: ReturnType<typeof fixture>) => { f.events.push({ ...f.events[3]!, id: "second-model-completion", sequence: "12" }) }],
-    ["special wait tool", (f: ReturnType<typeof fixture>) => { Object.assign(f.call, { content: { ...f.call.content, toolName: "agent.wait" } }); Object.assign(f.events[8]!, { payload: { toolCallId: callId, toolName: "agent.wait", status: "completed", errorCode: null, taskId: scope.rootTaskId } }) }],
+    ["special wait tool", (f: ReturnType<typeof fixture>) => {
+      Object.assign(f.call.content, { toolName: "agent.wait" })
+      const toolDone = f.events.find(row => row.id === "tool-done")!
+      Object.assign(toolDone, { payload: { toolCallId: callId, toolName: "agent.wait", status: "completed", errorCode: null, taskId: scope.rootTaskId } })
+      refreshToolLifecycleMirror(f, callId, "agent.wait", "started", null)
+      refreshToolLifecycleMirror(f, callId, "agent.wait", "completed", (f.result.content as Record<string, unknown>).output)
+    }],
     ["text-only completion", (f: ReturnType<typeof fixture>) => { Object.assign(f.events[3]!, { payload: { provider: "fixture", model: "fixture-model", taskId: scope.rootTaskId, toolCallCount: 0 } }); f.events.splice(5) }],
   ])("fails closed for %s", async (_label, mutate) => {
     const f = fixture()
