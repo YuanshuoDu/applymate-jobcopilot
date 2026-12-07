@@ -11,6 +11,8 @@ import { defaultSubagentPolicy, type PgSubagentPool, type SubagentPolicy } from 
 import type { TaskGraphScheduleInput } from "../subagents/task-graph-command-port.js"
 import { createPgTurnEngineStore } from "./turn-engine-store.js"
 import { TurnEngine } from "./turn-engine.js"
+import { cognitiveAgendaReceiptIdempotencyKey } from "./cognitive-agenda-receipt.js"
+import { executionId, type TurnExecutionIdentity } from "./turn-execution-types.js"
 import { ROOT_CHILD_STEP_BUDGET_ENABLED_ENV } from "./turn-engine-root-step-reservations.js"
 
 const DATABASE_NAME = "applymate_agent_brain_ci"
@@ -28,6 +30,34 @@ const FIXTURE_MODEL_PROFILE = {
   supportsParallelTools: false, supportsStreamingToolArgs: true, supportsReasoningSummary: true, supportsResponseContinuation: false,
   supportsProviderConversation: false, supportsBackgroundResponse: false, maxContextTokens: null, maxOutputTokens: null, costClass: "low" as const,
 }
+
+function rootStepFixtureIdFactory(turnId: string, rootStepId: string): (scoped: string) => string {
+  const canonicalRootStepId = `turn:${turnId}:step:0`
+  if (rootStepId !== canonicalRootStepId) throw new Error("root budget fixture Step id is not canonical")
+  return scoped => scoped === canonicalRootStepId ? canonicalRootStepId : scoped
+}
+
+describe("shared Step budget fixture ID mapping", () => {
+  it("reuses only the exact Root Step ID and keeps start and agenda event IDs distinct", () => {
+    const turnId = "fixture-turn"
+    const rootTaskId = "fixture-root"
+    const rootStepId = `turn:${turnId}:step:0`
+    const identity: TurnExecutionIdentity = {
+      kind: "turn", userId: "fixture-user", sessionId: "fixture-session", turnId,
+      taskId: rootTaskId, rootTaskId, ownerId: "fixture-owner", leaseVersion: 1,
+      leaseExpiresAt: new Date("2099-01-01T00:00:00.000Z"),
+    }
+    const idFactory = rootStepFixtureIdFactory(turnId, rootStepId)
+    const agendaKey = cognitiveAgendaReceiptIdempotencyKey(rootStepId)
+    if (!agendaKey) throw new Error("canonical fixture agenda key unavailable")
+    const mappedRootStepIds = [idFactory(rootStepId), idFactory(rootStepId)]
+    const stepStartedId = idFactory(executionId(identity, `event:step-started:${rootStepId}`))
+    const agendaEventId = idFactory(executionId(identity, `event:${agendaKey}`))
+
+    expect(mappedRootStepIds).toEqual([rootStepId, rootStepId])
+    expect(new Set([rootStepId, stepStartedId, agendaEventId]).size).toBe(3)
+  })
+})
 
 function disposableDatabaseUrl(): string | null {
   const required = process.env.AGENT_RUNTIME_PG_TEST_REQUIRED === "true"
@@ -308,7 +338,7 @@ async function runRootUntilModel(value: Fixture): Promise<HeldRootExecution> {
     store: createPgTurnEngineStore(pool!), model, tools: [], executeTool: async () => { throw new Error("unexpected fixture tool call") },
     rootTaskId: value.rootTaskId, taskId: value.rootTaskId, actorRole: "orchestrator", maxSteps: value.maxSteps,
     budget: { maxSteps: value.maxSteps }, now: () => new Date(), signal: controller.signal,
-    idFactory: scoped => scoped.endsWith(":step:0") ? value.rootStepId : scoped,
+    idFactory: rootStepFixtureIdFactory(value.turnId, value.rootStepId),
   }).run()
   let timeout: ReturnType<typeof setTimeout> | undefined
   try {
