@@ -4422,7 +4422,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     const { userId, sessionId, jobId, applicationTaskId, fillTurnId, approvalId, artifactHash, fillerTaskId, fillerAttemptCount } =
       await witnessReviewedFill("multipart", onTestFinished)
     const fillScope = { id: fillTurnId, userId, sessionId }
-    let nativeBound = false
+    let nativeBound = false, captureStatus = "missing"
     let holdTimeoutDiagnostics: Promise<[MultipartWakeDiagnostic, MultipartWakeDiagnostic]> | undefined
     try {
       const pendingFill = await testDb.agentTurn.findFirstOrThrow({ where: fillScope,
@@ -4494,7 +4494,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         process.stderr.write(`REVIEWED_MULTIPART_CAPTURE_DIAGNOSTIC ${safeMultipartCaptureStatus(submitWorker.lines)}\n`)
         throw new Error("reviewed_multipart_capture_timeout")
       }
-      const captureStatus = safeMultipartCaptureStatus(submitWorker.lines)
+      captureStatus = safeMultipartCaptureStatus(submitWorker.lines)
       nativeBound = captureStatus === "bound"
       if (nativeBound) {
         await Promise.all([waitLine(receiver, "REVIEWED_MULTIPART_RECEIVER_ACCEPTED"),
