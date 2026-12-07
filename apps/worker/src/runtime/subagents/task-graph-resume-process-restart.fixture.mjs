@@ -211,6 +211,16 @@ const ARCHIVED_WAIT_PROGRESS_PHASES = new Set([
   "child_finish_failed", "child_finished", "child_pending", "wait_call_emitted", "model_stream_failed",
 ])
 const ARCHIVED_WAIT_ERROR_KINDS = new Set(["none", "error", "type_error", "range_error", "syntax_error", "non_error"])
+const MODEL_START_FAILURE_CODES = new Set([
+  "agenda_context_model_start_scope_invalid", "agenda_context_model_start_receipt_missing",
+  "committed_agenda_model_start_invalid", "pre_agenda_commit_unconfirmed", "session_pause_requested",
+])
+const MODEL_START_FAILURE_MESSAGES = new Map([
+  ["agenda_context_model_start_scope_invalid", "agenda_context_model_start_scope_invalid"],
+  ["agenda_context_model_start_receipt_missing", "agenda_context_model_start_receipt_missing"],
+  ["committed_agenda_model_start_invalid", "committed_agenda_model_start_invalid"],
+  ["pre_agenda_commit_unconfirmed", "pre_agenda_commit_unconfirmed"],
+])
 function archivedWaitFailureKind(error) {
   try {
     if (error instanceof TypeError) return "type_error"
@@ -220,6 +230,13 @@ function archivedWaitFailureKind(error) {
   } catch {
     return "non_error"
   }
+}
+function objectiveModelStartFailure(error) {
+  const code = record(error)?.code
+  const message = error instanceof Error ? error.message : ""
+  const knownCode = MODEL_START_FAILURE_CODES.has(code) ? code : MODEL_START_FAILURE_MESSAGES.get(message)
+  const sqlState = typeof code === "string" && /^[0-9A-Z]{5}$/.test(code) ? code : null
+  return { failure: knownCode ?? safeFailureCategory(error), sqlState }
 }
 function archivedWaitProgress(phase, progress = 0, errorKind = "none") {
   const safePhase = ARCHIVED_WAIT_PROGRESS_PHASES.has(phase) ? phase : "other"
@@ -1701,7 +1718,14 @@ async function startDiscoveryRuntime(workerOwnerId, resume) {
             await waitForCommand("continue-before-model-start")
             say("P3_OBJECTIVE_MODEL_START_CONTINUED")
           }
-          const result = await store.appendEvent(input, proof)
+          let result
+          try { result = await store.appendEvent(input, proof) }
+          catch (error) {
+            if (input?.type === "model.started" && input.owner?.kind === "turn" && input.owner.turnId === ids.turnId) {
+              try { say("P3_OBJECTIVE_MODEL_START_APPEND_REJECTED " + JSON.stringify(objectiveModelStartFailure(error))) } catch {}
+            }
+            throw error
+          }
           if (input?.type === "model.started" && input.owner?.kind === "turn" && input.owner.turnId === ids.turnId) {
             say("P3_OBJECTIVE_MODEL_START_PERSISTED")
           }

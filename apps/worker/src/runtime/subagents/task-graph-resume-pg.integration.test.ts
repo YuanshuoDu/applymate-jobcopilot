@@ -89,6 +89,14 @@ import { buildCognitiveActionAgenda } from "../turns/cognitive-action-agenda.js"
 import { buildCognitiveAgendaReceipt, cognitiveAgendaReceiptIdempotencyKey } from "../turns/cognitive-agenda-receipt.js"
 
 const DATABASE_NAME = "applymate_agent_brain_ci"
+const MODEL_START_APPEND_FAILURE_CATEGORIES = new Set([
+  "agenda_context_model_start_scope_invalid", "agenda_context_model_start_receipt_missing",
+  "committed_agenda_model_start_invalid", "pre_agenda_commit_unconfirmed", "session_pause_requested",
+  "database_deadlock", "database_serialization", "database_lock_wait", "coordination_invalid_input",
+  "coordination_task_not_found", "coordination_scope_error", "coordination_wait_unavailable", "wait_handoff_state",
+  "turn_lease_state", "generic_tool_execution_failed", "business_precondition_failed", "turn_output_invalid",
+  "turn_budget_exhausted", "plan_ledger_projection_invalid", "task_graph_failure", "other",
+])
 const authorizeUnreservedUsage = async () => ({
   outputReservationRequired: false,
   maxOutputTokens: null,
@@ -6696,6 +6704,19 @@ async function objectivePreModelRestartFailureDiagnostic(pool: Pool, child: Proc
     progress = record(JSON.parse(compactObjectiveRestartProgress(await turnProgressDiagnostics(pool, scope.turnId))) as unknown)
       ?? { available: false }
   } catch { progress = { available: false } }
+  const modelStartFailurePrefix = "P3_OBJECTIVE_MODEL_START_APPEND_REJECTED "
+  const modelStartFailureLine = child.output.find(line => line.startsWith(modelStartFailurePrefix))
+  let modelStartAppendFailure: RecordValue = { observed: false, failure: "none", sqlState: "none" }
+  if (modelStartFailureLine) {
+    try {
+      const marker = record(JSON.parse(modelStartFailureLine.slice(modelStartFailurePrefix.length)) as unknown)
+      modelStartAppendFailure = {
+        observed: true,
+        failure: diagnosticEnum(marker?.failure, MODEL_START_APPEND_FAILURE_CATEGORIES) ?? "other",
+        sqlState: typeof marker?.sqlState === "string" && /^[0-9A-Z]{5}$/.test(marker.sqlState) ? marker.sqlState : "none",
+      }
+    } catch { modelStartAppendFailure = { observed: true, failure: "malformed", sqlState: "none" } }
+  }
   return {
     process: {
       running: child.exitCode === null && child.signalCode === null,
@@ -6706,6 +6727,7 @@ async function objectivePreModelRestartFailureDiagnostic(pool: Pool, child: Proc
       rootBeforeModelMarkerSeen: child.output.some(line => line.startsWith("P3_DISCOVERY_ROOT_BEFORE_MODEL_START ")),
       modelStartContinueMarkerSeen: child.output.includes("P3_OBJECTIVE_MODEL_START_CONTINUED"),
       modelStartPersistedMarkerSeen: child.output.includes("P3_OBJECTIVE_MODEL_START_PERSISTED"),
+      modelStartAppendFailure,
       modelStreamMarkerSeen: child.output.some(line => line.startsWith("P3_OBJECTIVE_ROOT_MODEL_STREAM ")),
       objectiveFailureMarkerSeen: child.output.some(line => line.startsWith("P3_OBJECTIVE_RESTART_FAILURE ")),
     },
