@@ -524,7 +524,7 @@ describe("Turn recovery scanner", () => {
         calls.push(sql)
         if (sql.includes('FROM "agent_outbox" AS dispatch') && sql.includes("SELECT dispatch.")) {
           scanCompleted = true
-          return { rows: [{ id: "dispatch_1", aggregateId: "session_1", payload: { turnId: "turn_1", sessionId: "session_1", ownerId: "owner_1" }, attemptCount: 0 }], rowCount: 1 }
+          return { rows: [{ id: "dispatch_1", aggregateId: "session_1", userId: "user_1" }], rowCount: 1 }
         }
         if (scanCompleted && sql.includes('FROM "agent_sessions"')) return { rows: [], rowCount: 0 }
         return { rows: [], rowCount: 1 }
