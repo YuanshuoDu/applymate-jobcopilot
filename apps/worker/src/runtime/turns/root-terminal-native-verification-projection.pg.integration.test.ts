@@ -29,7 +29,7 @@ function disposableUrl(): string | null {
 const databaseUrl = disposableUrl(), describePg = databaseUrl ? describe : describe.skip
 const suffix = randomUUID(), ids = {
   user: `root-terminal-native-user-${suffix}`, session: `root-terminal-native-session-${suffix}`,
-  job: `root-terminal-native-job-${suffix}`,
+  job: randomUUID(),
   turn: `root-terminal-native-turn-${suffix}`, root: `root-terminal-native-root-${suffix}`,
   rootStep: `root-terminal-native-step-${suffix}`, turnOwner: `root-terminal-native-turn-owner-${suffix}`,
   taskOwner: `root-terminal-native-task-owner-${suffix}`,
