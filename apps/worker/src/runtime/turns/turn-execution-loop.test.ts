@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 
 import type pg from "pg"
 import { Value } from "@sinclair/typebox/value"
@@ -57,6 +57,10 @@ import { SCHEDULED_PIPELINE_RECOVERY_STEP_PROFILE_KEY, scheduledPipelineRecovery
 import { SCHEDULED_POST_GATE_PLAN_REQUIRED_FEEDBACK, SCHEDULED_POST_GATE_PLAN_REQUIRED_INSTRUCTION } from "../subagents/scheduled-post-gate-contract.js"
 import { buildFinalAnswerEvidenceBindingMap } from "./final-answer-evidence.js"
 import { stableAnswerEvidenceJson } from "./final-answer-evidence-json.js"
+import { ROOT_CHILD_STEP_BUDGET_ENABLED_ENV } from "./turn-engine-root-step-reservations.js"
+import { rootBudgetWaitCandidateStepId } from "../subagents/root-budget-wait-protocol.js"
+import { ROOT_TERMINAL_RESULT_PROJECTION_SCHEMA } from "./turn-engine-root-terminal-result-projection.js"
+import { rootTerminalResultsContextBlock, rootTerminalResultsProjectionDigest, snapshotRootTerminalModelRequest } from "./root-budget-terminal-result-model-request.js"
 
 const profile = {
   provider: "fixture", model: "fixture-model", nativeTools: true, structuredOutput: true, streaming: true, continuationCursor: false,
@@ -137,6 +141,7 @@ function fixture(owner: TurnExecutionIdentity, toolResult?: TurnEngineToolResult
   const requests: HarnessModelRequest[] = []
   const store: TurnExecutionStore = {
     startStep: async ({ identity, stepId, attempt, ordinal, inputThroughSequence, consumedInputIds }) => { stepTasks.push(identity.taskId); stepAttempts.push(attempt); stepInputs.push({ inputThroughSequence, consumedInputIds: [...consumedInputIds] }); return { id: stepId, ordinal } },
+    startRootTerminalEvaluation: async () => ({ kind: "not_applicable" }),
     updateStep: async ({ status, finishReason, inputTokens, outputTokens, estimatedCostUsd }) => { stepStatuses.push(status); stepUpdates.push({ status, finishReason, inputTokens, outputTokens, estimatedCostUsd }) },
     createItem: async ({ itemId }) => { const item = { id: itemId, revision: 0 }; items.push(item); return item },
     updateItem: async ({ itemId, expectedRevision }) => ({ id: itemId, revision: expectedRevision + 1 }),
@@ -5127,5 +5132,211 @@ describe("private final dependency wait admission", () => {
     expect(callbackInputs[0]?.context.blocks.some(block => block.layer === "tool_observation")).toBe(true)
     expect(child.requests).toHaveLength(2)
     expect(child.events.some(event => event.type === "tool_call.started" && event.payload && isRecord(event.payload) && event.payload.toolName === "wait_subagents")).toBe(false)
+  })
+})
+
+describe("Root shared-step budget execution handoff", () => {
+  afterEach(() => vi.unstubAllEnvs())
+
+  function terminalEvaluationFixture(withToolCall = false) {
+    const root = fixture(identity("turn", "root-1")), stepId = "root-budget-evaluate:fixture", step = { id: stepId, ordinal: 3 }
+    const projection = { schemaVersion: ROOT_TERMINAL_RESULT_PROJECTION_SCHEMA, graphRevision: 7,
+      nodes: [{ slot: 0, key: "writer-slot", status: "completed", result: {
+        schemaVersion: "agent-harness.v2.task-graph.result-projection", trust: "untrusted", availability: "available",
+        role: "writer", status: "completed", artifactRef: { artifactId: "artifact-1", version: 1,
+          contentHash: `sha256:${"a".repeat(64)}`, sourceDigest: `sha256:${"b".repeat(64)}` },
+      } }] } as const
+    const projectionDigest = rootTerminalResultsProjectionDigest(projection)!
+    const timeline: string[] = [], baseStore = root.options.store, baseBuild = root.options.contextBuilder.build
+    let startCount = 0, boundRequest: HarnessModelRequest | undefined
+    const start = vi.fn(async () => {
+      startCount += 1
+      return startCount === 1 ? { kind: "started" as const, step, projection, startedEventId: "persisted-started",
+        startedCausationId: "turn-started-cause", remainingTurnSteps: 0 } : { kind: "not_applicable" as const }
+    })
+    const bind = vi.fn(async (input: Parameters<NonNullable<TurnExecutionStore["bindRootTerminalEvaluation"]>>[0]) => {
+      timeline.push("bind")
+      const preparedRequest = snapshotRootTerminalModelRequest(input.preparedRequest)
+      boundRequest = preparedRequest
+      return { kind: "bound" as const, step, projection, preparedRequest, bindingEventId: "binding-event",
+        projectionDigest, contextDigest: "b".repeat(64), requestProof: Object.freeze({}) } as never
+    })
+    const modelStarted = vi.fn(async (input: Parameters<NonNullable<TurnExecutionStore["appendRootTerminalEvaluationModelStarted"]>>[0]) => {
+      timeline.push("model.started")
+      expect(input.request).toBe(boundRequest)
+      expect(input.event.causationId).toBe(root.events.find(event => event.type === COGNITIVE_AGENDA_EVENT_TYPE)?.id)
+      return { id: "model-started-event" }
+    })
+    const model: ModelAdapter = { ...root.options.model, async *stream(request: HarnessModelRequest) {
+      root.requests.push(request); timeline.push("provider")
+      if (withToolCall) {
+        yield { type: "tool_call_completed", callId: "terminal-tool-call", name: "jobs.search", arguments: { location: "Dublin" } }
+        yield { type: "completed", finishReason: "tool_calls" }
+      } else {
+        yield { type: "text_delta", text: "The requested draft is ready." }
+        yield { type: "completed", finishReason: "stop" }
+      }
+    } }
+    root.options = { ...root.options, model,
+      contextBuilder: { build: async input => {
+        const context = await baseBuild(input)
+        if (!input.rootTerminalResults) return context
+        const block = rootTerminalResultsContextBlock(input.rootTerminalResults)
+        if (!block) throw new Error("terminal_context_block_invalid")
+        return { ...context, blocks: [...context.blocks, block] }
+      } },
+      store: { ...baseStore, startRootTerminalEvaluation: start, bindRootTerminalEvaluation: bind,
+        appendRootTerminalEvaluationModelStarted: modelStarted,
+        appendEvent: async input => { timeline.push(input.type); return baseStore.appendEvent(input) } },
+    }
+    return { root, step, projection, projectionDigest, timeline, start, bind, modelStarted, get boundRequest() { return boundRequest } }
+  }
+
+  it("keeps the existing provider path unchanged when the feature flag is off", async () => {
+    vi.stubEnv(ROOT_CHILD_STEP_BUDGET_ENABLED_ENV, "false")
+    const root = fixture(identity("turn", "root-1")), legacyStart = vi.fn(root.options.store.startStep)
+    const rootStart = vi.fn()
+    root.options = { ...root.options, store: { ...root.options.store, startStep: legacyStart, startRootStepOrWait: rootStart } }
+
+    const result = await runTurnExecutionLoop(root.options)
+
+    expect(result.status).toBe("completed")
+    expect(legacyStart).toHaveBeenCalledTimes(2)
+    expect(rootStart).not.toHaveBeenCalled()
+    expect(root.requests).toHaveLength(2)
+  })
+
+  it("returns strict server-wait state without building model context or calling the provider", async () => {
+    vi.stubEnv(ROOT_CHILD_STEP_BUDGET_ENABLED_ENV, "true")
+    const root = fixture(identity("turn", "root-1")), waitId = "root-budget-wait:fixture"
+    const build = vi.fn(root.options.contextBuilder.build)
+    const start = vi.fn(async () => ({ kind: "waiting" as const, step: { id: "wait-step", ordinal: 3 }, waitId,
+      stepStartedCausationId: "root-event-before-wait" } as never))
+    root.options = { ...root.options, contextBuilder: { build }, store: { ...root.options.store, startRootStepOrWait: start } }
+
+    const result = await runTurnExecutionLoop(root.options)
+
+    expect(result).toMatchObject({ status: "waiting_for_dependency", waitId, waitKind: "root_budget" })
+    expect(start).toHaveBeenCalledOnce()
+    expect(build).not.toHaveBeenCalled()
+    expect(root.requests).toHaveLength(0)
+    expect(root.events.some(event => event.type === "model.started")).toBe(false)
+  })
+
+  it("binds the exact candidate before model.started and sends the bound request", async () => {
+    vi.stubEnv(ROOT_CHILD_STEP_BUDGET_ENABLED_ENV, "true")
+    const root = fixture(identity("turn", "root-1"), undefined, citationSnapshot().toolObservations, async () => ({ ok: true }))
+    root.options = { ...root.options, snapshot: citationSnapshot() }
+    const waitId = "root-budget-wait:fixture", stepId = rootBudgetWaitCandidateStepId(waitId)!
+    const projection = { id: waitId, kind: "root_budget_wait_outcome", outcome: { status: "ready" } }
+    const order: string[] = [], start = vi.fn(async () => ({ kind: "wake_candidate_required" as const, waitId } as never))
+    const candidate = vi.fn(async () => ({ kind: "candidate" as const, step: { id: stepId, ordinal: 4 }, waitId,
+      outcomeDigest: "a".repeat(64), projection, binding: "unbound" as const, resumeEventId: "resume-event",
+      stepStartedCausationId: "resume-event", remainingTurnSteps: 1 } as never))
+    let forwardedWait: unknown, boundRequest: HarnessModelRequest | undefined
+    const build = root.options.contextBuilder.build
+    const bind = vi.fn(async (input: { preparedRequest: HarnessModelRequest }) => {
+      order.push("bind")
+      boundRequest = { ...input.preparedRequest, metadata: { ...input.preparedRequest.metadata, traceId: "bound-request" } }
+      return { kind: "bound" as const, step: { id: stepId, ordinal: 4 }, waitId, outcomeDigest: "a".repeat(64),
+        contextDigest: "b".repeat(64), projection, preparedRequest: boundRequest } as never
+    })
+    const append = root.options.store.appendEvent
+    root.options = {
+      ...root.options,
+      contextBuilder: { build: async input => { forwardedWait = input.rootBudgetWait; return build(input) } },
+      store: { ...root.options.store, startRootStepOrWait: start, startRootBudgetWakeCandidate: candidate, bindRootBudgetWakeCandidate: bind,
+        appendEvent: async input => {
+          if (input.type === "step.started") order.push("step.started")
+          if (input.type === "model.started") order.push("model.started")
+          return append(input)
+        } },
+      model: { ...root.options.model, async *stream(request: HarnessModelRequest): AsyncGenerator<ModelStreamEvent> {
+        root.requests.push(request); order.push("provider")
+        yield { type: "text_delta", text: "A verified Dublin role [[source:S1]]." }
+        yield { type: "completed", finishReason: "stop" }
+      } },
+    }
+
+    const result = await runTurnExecutionLoop(root.options)
+
+    expect(result).toMatchObject({ status: "completed" })
+    expect(forwardedWait).toEqual({ waitId, outcomeDigest: "a".repeat(64), projection })
+    expect(bind).toHaveBeenCalledOnce()
+    expect(root.requests).toHaveLength(1)
+    expect(root.requests[0]).toBe(boundRequest)
+    expect(order.indexOf("bind")).toBeGreaterThanOrEqual(0)
+    expect(order.indexOf("bind")).toBeLessThan(order.indexOf("step.started"))
+    expect(order.indexOf("step.started")).toBeLessThan(order.indexOf("model.started"))
+    expect(order.indexOf("model.started")).toBeLessThan(order.indexOf("provider"))
+  })
+
+  it("does not call the provider when candidate binding fails", async () => {
+    vi.stubEnv(ROOT_CHILD_STEP_BUDGET_ENABLED_ENV, "true")
+    const root = fixture(identity("turn", "root-1")), waitId = "root-budget-wait:fixture"
+    const stepId = rootBudgetWaitCandidateStepId(waitId)!
+    const start = vi.fn(async () => ({ kind: "wake_candidate_required" as const, waitId } as never))
+    const candidate = vi.fn(async () => ({ kind: "candidate" as const, step: { id: stepId, ordinal: 4 }, waitId,
+      outcomeDigest: "a".repeat(64), projection: { id: waitId, kind: "root_budget_wait_outcome", outcome: { status: "ready" } },
+      binding: "unbound" as const, resumeEventId: "resume-event", stepStartedCausationId: "resume-event", remainingTurnSteps: 1 } as never))
+    const bind = vi.fn(async () => { throw Object.assign(new Error("root_budget_wait_binding_conflict"), { code: "root_budget_wait_binding_conflict" }) })
+    root.options = { ...root.options, store: { ...root.options.store, startRootStepOrWait: start,
+      startRootBudgetWakeCandidate: candidate, bindRootBudgetWakeCandidate: bind } }
+
+    const result = await runTurnExecutionLoop(root.options)
+
+    expect(result).toMatchObject({ status: "failed", errorCode: "root_budget_wait_binding_conflict" })
+    expect(bind).toHaveBeenCalledOnce()
+    expect(root.requests).toHaveLength(0)
+    expect(root.events.some(event => event.type === "model.started")).toBe(false)
+  })
+
+  it("fails closed when all-terminal result evidence is unavailable", async () => {
+    vi.stubEnv(ROOT_CHILD_STEP_BUDGET_ENABLED_ENV, "true")
+    const root = fixture(identity("turn", "root-1")), start = vi.fn(async () => {
+      throw Object.assign(new Error("root_budget_wait_all_terminal_evidence_unavailable"), { code: "root_budget_wait_all_terminal_evidence_unavailable" })
+    })
+    root.options = { ...root.options, store: { ...root.options.store, startRootStepOrWait: start } }
+
+    const result = await runTurnExecutionLoop(root.options)
+
+    expect(result).toMatchObject({ status: "failed", errorCode: "root_budget_wait_all_terminal_evidence_unavailable" })
+    expect(root.requests).toHaveLength(0)
+    expect(root.events.some(event => event.type === "model.started")).toBe(false)
+  })
+
+  it("binds safe all-terminal results before model.started and sends that frozen request", async () => {
+    vi.stubEnv(ROOT_CHILD_STEP_BUDGET_ENABLED_ENV, "true")
+    const terminal = terminalEvaluationFixture()
+    terminal.root.options = { ...terminal.root.options,
+      snapshot: { ...terminal.root.options.snapshot, businessRefs: [{ id: "artifact-1", kind: "artifact", ownerId: "user-1" }] } }
+
+    const result = await runTurnExecutionLoop(terminal.root.options)
+
+    expect(result.status, result.status === "failed" ? `terminal evaluation failed: ${result.errorCode}; timeline=${terminal.timeline.join(",")}; bind=${terminal.bind.mock.calls.length}; gate=${terminal.modelStarted.mock.calls.length}` : "terminal evaluation did not complete").toBe("completed")
+    expect(terminal.start).toHaveBeenCalledOnce()
+    expect(terminal.bind).toHaveBeenCalledOnce()
+    expect(terminal.modelStarted).toHaveBeenCalledOnce()
+    expect(terminal.root.requests).toHaveLength(1)
+    expect(terminal.root.requests[0]).toBe(terminal.boundRequest)
+    expect(Object.isFrozen(terminal.root.requests[0])).toBe(true)
+    expect(terminal.root.requests[0]?.messages.some(message => message.content.some(part => part.type === "text" && part.text.includes(terminal.projectionDigest)))).toBe(true)
+    expect(terminal.timeline.indexOf("bind")).toBeLessThan(terminal.timeline.indexOf("model.started"))
+    expect(terminal.timeline.indexOf("model.started")).toBeLessThan(terminal.timeline.indexOf("provider"))
+  })
+
+  it("rejects terminal evaluation tool calls before executing tools or claiming completion", async () => {
+    vi.stubEnv(ROOT_CHILD_STEP_BUDGET_ENABLED_ENV, "true")
+    const terminal = terminalEvaluationFixture(true), executeTool = vi.fn(terminal.root.options.executeTool)
+    terminal.root.options = { ...terminal.root.options, executeTool }
+
+    const result = await runTurnExecutionLoop(terminal.root.options)
+
+    expect(result).toMatchObject({ status: "failed", errorCode: "budget_exhausted" })
+    expect(terminal.root.requests).toHaveLength(1)
+    expect(terminal.modelStarted).toHaveBeenCalledOnce()
+    expect(executeTool).not.toHaveBeenCalled()
+    expect(terminal.root.events.some(event => event.type === "tool_call.started")).toBe(false)
+    expect(result.status).not.toBe("completed")
   })
 })

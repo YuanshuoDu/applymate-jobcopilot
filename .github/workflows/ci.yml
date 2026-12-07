@@ -1484,6 +1484,123 @@ jobs:
       - *apply-agent-runtime-migrations
       - *generate-agent-runtime-prisma
       - *build-agent-runtime-worker
+      - name: Verify Root wait database constraints and shared Step cap
+        env:
+          CI: "true"
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          AGENT_RUNTIME_PG_TEST_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          AGENT_RUNTIME_PG_TEST_DISPOSABLE: "true"
+          AGENT_RUNTIME_PG_TEST_REQUIRED: "true"
+        run: |
+          set -euo pipefail
+          test "$CI" = "true"
+          test "$DATABASE_URL" = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci"
+          test "$AGENT_RUNTIME_PG_TEST_URL" = "$DATABASE_URL"
+          test "$AGENT_RUNTIME_PG_TEST_DISPOSABLE" = "true"
+          test "$AGENT_RUNTIME_PG_TEST_REQUIRED" = "true"
+          RESULT_PATH="$RUNNER_TEMP/root-child-shared-step-budget-vitest.json"
+          test ! -e "$RESULT_PATH"
+          pnpm --filter @jobcopilot/worker exec vitest run --no-file-parallelism \
+            src/runtime/turns/root-child-shared-step-budget.pg.integration.test.ts \
+            --reporter=default --reporter=json --outputFile.json="$RESULT_PATH"
+          node - "$RESULT_PATH" <<'NODE'
+          const { readFileSync } = require("node:fs")
+          const { basename } = require("node:path")
+          let report
+          try {
+            report = JSON.parse(readFileSync(process.argv[2], "utf8"))
+          } catch {
+            console.error("Shared Root child Step budget PostgreSQL report was missing or unreadable.")
+            process.exit(1)
+          }
+          const expected = new Set([
+            "commits an initial two-child TaskGraph plan with exact shared Step reservations",
+            "rolls back an over-budget initial two-child TaskGraph plan without durable side effects",
+            "rejects a strict legacy child create when no validated TaskGraph anchor exists",
+            "rejects malformed Root wait manifests and cross-Turn root references in PostgreSQL",
+          ])
+          const suites = Array.isArray(report?.testResults) ? report.testResults : []
+          const assertions = suites.length === 1 && basename(suites[0]?.name ?? "") === "root-child-shared-step-budget.pg.integration.test.ts"
+            && suites[0]?.status === "passed" && Array.isArray(suites[0]?.assertionResults)
+            ? suites[0].assertionResults : []
+          const titles = assertions.map(test => test?.title)
+          const passed = assertions.length === expected.size && titles.every(title => expected.has(title))
+            && new Set(titles).size === expected.size && assertions.every(test => test?.status === "passed")
+          if (report?.success !== true || !passed || report.numPassedTests !== 4
+            || report.numFailedTests !== 0 || report.numPendingTests !== 0) {
+            console.error("Shared Root child Step budget PostgreSQL witnesses did not all execute and pass without skips.")
+            process.exit(1)
+          }
+          console.log("Verified all four shared Root child Step budget PostgreSQL witnesses passed without skips.")
+          NODE
+      - name: Verify production Root budget Wait races and scheduler discovery on disposable PostgreSQL
+        env:
+          CI: "true"
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          AGENT_RUNTIME_PG_TEST_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          AGENT_RUNTIME_PG_TEST_DISPOSABLE: "true"
+          AGENT_RUNTIME_PG_TEST_REQUIRED: "true"
+        run: |
+          set -euo pipefail
+          test "$CI" = "true"
+          test "$DATABASE_URL" = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci"
+          test "$AGENT_RUNTIME_PG_TEST_URL" = "$DATABASE_URL"
+          test "$AGENT_RUNTIME_PG_TEST_DISPOSABLE" = "true"
+          test "$AGENT_RUNTIME_PG_TEST_REQUIRED" = "true"
+
+          RESULT_PATH="$RUNNER_TEMP/root-budget-wait-resolver-scheduler-vitest.json"
+          test ! -e "$RESULT_PATH"
+          pnpm --filter @jobcopilot/worker exec vitest run --no-file-parallelism \
+            src/runtime/turns/root-budget-wait-production.pg.integration.test.ts \
+            src/runtime/subagents/root-budget-wait-resolver-scheduler.pg.integration.test.ts \
+            --reporter=default --reporter=json --outputFile.json="$RESULT_PATH"
+          node - "$RESULT_PATH" <<'NODE'
+          const { readFileSync } = require("node:fs")
+          const { basename } = require("node:path")
+          let report
+          try {
+            report = JSON.parse(readFileSync(process.argv[2], "utf8"))
+          } catch {
+            console.error("Root budget Wait PostgreSQL report was missing or unreadable.")
+            process.exit(1)
+          }
+          const expected = new Map([
+            ["root-budget-wait-production.pg.integration.test.ts", new Set([
+              "pause wins the Session row-lock queue, defers dispatch, and duplicate resume dispatches once",
+              "Stop wins the Session row-lock queue and prevents resolver dispatch",
+              "resolver wins the Session row-lock queue and duplicate resolution creates no second dispatch",
+            ])],
+            ["root-budget-wait-resolver-scheduler.pg.integration.test.ts", new Set([
+              "discovers cross-session Wait scopes and replays ready-before-handoff rows after cursor wrap without claiming dispatch",
+              "rejects the NOLOGIN NOBYPASSRLS candidate role before attempting global discovery",
+              "rejects a globally trusted scanner missing a resolver write column and accepts complete grants",
+            ])],
+          ])
+          const suites = Array.isArray(report?.testResults) ? report.testResults : []
+          const seen = new Set()
+          let passed = 0
+          let valid = suites.length === expected.size
+          for (const suite of suites) {
+            const name = basename(suite?.name ?? "")
+            const titles = expected.get(name)
+            const assertions = Array.isArray(suite?.assertionResults) ? suite.assertionResults : []
+            const actualTitles = assertions.map(test => test?.title)
+            if (!titles || seen.has(name) || suite?.status !== "passed" || assertions.length !== titles.size
+              || actualTitles.some(title => !titles.has(title)) || new Set(actualTitles).size !== titles.size
+              || assertions.some(test => test?.status !== "passed")) {
+              valid = false
+              continue
+            }
+            seen.add(name)
+            passed += assertions.length
+          }
+          if (report?.success !== true || !valid || seen.size !== expected.size
+            || report.numPassedTests !== 6 || report.numFailedTests !== 0 || report.numPendingTests !== 0) {
+            console.error("Root budget Wait PostgreSQL witnesses did not all execute and pass without skips.")
+            process.exit(1)
+          }
+          console.log("Verified all six Root budget Wait PostgreSQL witness cases passed without skips.")
+          NODE
       - name: Verify the exact native v3 Objective history restart
         env: *objective-snapshot-test-env
         shell: bash

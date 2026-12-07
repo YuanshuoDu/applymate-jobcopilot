@@ -1,0 +1,343 @@
+import { randomUUID } from "node:crypto"
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest"
+import { Pool } from "pg"
+import { createPgTaskGraphCommandPort } from "../subagents/pg-task-graph-command-port.js"
+import { PgSubagentTaskStore } from "../subagents/pg-store.js"
+import { TASK_GRAPH_TEMPLATES } from "../subagents/task-graph-template-definitions.js"
+import { taskGraphItemId } from "../subagents/task-graph-snapshot.js"
+import { defaultSubagentPolicy, type PgSubagentPool, type SubagentPolicy } from "../subagents/types.js"
+import type { TaskGraphScheduleInput } from "../subagents/task-graph-command-port.js"
+import { ROOT_CHILD_STEP_BUDGET_ENABLED_ENV } from "./turn-engine-root-step-reservations.js"
+
+const DATABASE_NAME = "applymate_agent_brain_ci"
+
+function disposableDatabaseUrl(): string | null {
+  const required = process.env.AGENT_RUNTIME_PG_TEST_REQUIRED === "true"
+  const value = process.env.AGENT_RUNTIME_PG_TEST_URL
+  if (process.env.CI === "true" && !required) throw new Error("Shared-step-budget PostgreSQL acceptance must be required in CI")
+  if (!value || process.env.AGENT_RUNTIME_PG_TEST_DISPOSABLE !== "true") {
+    if (required) throw new Error("Shared-step-budget PostgreSQL acceptance needs its explicitly disposable database")
+    return null
+  }
+  const url = new URL(value)
+  if (url.protocol !== "postgresql:" || url.hostname !== "127.0.0.1" || url.port !== "5432"
+    || url.username !== "postgres" || url.password !== "postgres" || url.pathname !== `/${DATABASE_NAME}`
+    || url.search || url.hash) throw new Error("Shared-step-budget acceptance accepts only the named loopback disposable database")
+  return value
+}
+
+const databaseUrl = disposableDatabaseUrl()
+const describePg = databaseUrl ? describe : describe.skip
+const policy: SubagentPolicy = { ...defaultSubagentPolicy(), maxConcurrency: 128, maxFanOut: 128 }
+const previousBudgetFlag = process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV]
+let pool: Pool | undefined
+let fixture: Fixture | undefined
+
+type Fixture = {
+  userId: string
+  sessionId: string
+  turnId: string
+  rootTaskId: string
+  rootStepId: string
+  turnOwner: string
+  policy: SubagentPolicy
+  store: PgSubagentTaskStore
+  commandPort: ReturnType<typeof createPgTaskGraphCommandPort>
+}
+
+type SideEffectSnapshot = {
+  directWaitableSubtrees: number
+  tasks: number
+  steps: number
+  graphItems: number
+  events: number
+  outbox: number
+  dispatches: number
+}
+
+describePg("shared Root and child Step budget on disposable PostgreSQL", () => {
+  beforeAll(async () => {
+    process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV] = "true"
+    pool = new Pool({ connectionString: databaseUrl!, max: 4 })
+  })
+
+  afterAll(async () => {
+    await pool?.end()
+    if (previousBudgetFlag === undefined) delete process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV]
+    else process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV] = previousBudgetFlag
+  })
+
+  beforeEach(async () => {
+    fixture = await seedFixture(pool!)
+  })
+
+  afterEach(async () => {
+    if (!fixture || !pool) return
+    await deleteFixture(fixture)
+    fixture = undefined
+  })
+
+  it("commits an initial two-child TaskGraph plan with exact shared Step reservations", async () => {
+    await deleteFixture(fixture!)
+    fixture = await seedFixture(pool!, 5)
+    const before = await sideEffectSnapshot(fixture!)
+
+    const receipt = await fixture!.commandPort.appendAndSchedule(planInput(fixture!, [
+      { key: "planned-scout-a", templateId: "scout", goal: "Search for current roles A", successCriteria: ["Persist relevant results"], dependsOn: [] },
+      { key: "planned-scout-b", templateId: "scout", goal: "Search for current roles B", successCriteria: ["Persist relevant results"], dependsOn: [] },
+    ]))
+
+    expect(receipt).toMatchObject({ status: "accepted", revision: 1, nodes: [
+      { key: "planned-scout-a", status: "queued" }, { key: "planned-scout-b", status: "queued" },
+    ] })
+    expect(receipt.readyTaskIds).toHaveLength(2)
+    expect(await waitableDirectSubtreeCount(fixture!)).toBe(2)
+    const after = await sideEffectSnapshot(fixture!)
+    expect(after.tasks).toBe(before.tasks + 2)
+    expect(after.graphItems).toBe(1)
+    expect(after.events).toBeGreaterThan(before.events)
+    expect(after.outbox).toBeGreaterThan(before.outbox)
+    expect(after.dispatches).toBe(before.dispatches + 2)
+  })
+
+  it("rolls back an over-budget initial two-child TaskGraph plan without durable side effects", async () => {
+    await deleteFixture(fixture!)
+    fixture = await seedFixture(pool!, 4)
+    const before = await sideEffectSnapshot(fixture!)
+
+    await expect(fixture!.commandPort.appendAndSchedule(planInput(fixture!, [
+      { key: "planned-scout-a", templateId: "scout", goal: "Search for current roles A", successCriteria: ["Persist relevant results"], dependsOn: [] },
+      { key: "planned-scout-b", templateId: "scout", goal: "Search for current roles B", successCriteria: ["Persist relevant results"], dependsOn: [] },
+    ]))).rejects.toMatchObject({ code: "budget_exhausted", metric: "steps", limit: 4, used: 1, attempted: 5 })
+
+    expect(await sideEffectSnapshot(fixture!)).toEqual(before)
+    expect(await waitableDirectSubtreeCount(fixture!)).toBe(0)
+  })
+
+  it("rejects a strict legacy child create when no validated TaskGraph anchor exists", async () => {
+    const before = await sideEffectSnapshot(fixture!)
+    await expect(createDirectChildren(fixture!, 1)).rejects.toThrow("root_step_budget_task_graph_anchor_required")
+    expect(await sideEffectSnapshot(fixture!)).toEqual(before)
+  })
+
+  it("rejects malformed Root wait manifests and cross-Turn root references in PostgreSQL", async () => {
+    const grants = await pool!.query<{ candidateExecute: boolean; publicExecute: boolean }>(`SELECT
+      has_function_privilege('applymate_candidate', 'public.agent_root_budget_wait_string_array_valid(jsonb,integer,integer)', 'EXECUTE')
+        AND has_function_privilege('applymate_candidate', 'public.agent_root_budget_wait_matched_ids_valid(jsonb,jsonb)', 'EXECUTE')
+        AND has_function_privilege('applymate_candidate', 'public.agent_root_budget_wait_consumed_input_ids_valid(jsonb)', 'EXECUTE') AS "candidateExecute",
+      EXISTS (SELECT 1 FROM pg_proc AS proc CROSS JOIN LATERAL aclexplode(COALESCE(proc.proacl, acldefault('f', proc.proowner))) AS acl
+        WHERE proc.oid IN ('public.agent_root_budget_wait_string_array_valid(jsonb,integer,integer)'::regprocedure,
+          'public.agent_root_budget_wait_matched_ids_valid(jsonb,jsonb)'::regprocedure,
+          'public.agent_root_budget_wait_consumed_input_ids_valid(jsonb)'::regprocedure)
+          AND acl.grantee = 0 AND acl.privilege_type = 'EXECUTE') AS "publicExecute"`)
+    expect(grants.rows[0]).toEqual({ candidateExecute: true, publicExecute: false })
+    const valid = { targetTaskIds: ["target-a", "target-b"], matchedTaskIds: [] }
+    await insertRootBudgetWait(fixture!, valid)
+    const invalidCases = [
+      { anchorRevision: null },
+      { targetTaskIds: ["target-a", "target-a"] },
+      { targetTaskIds: ["target-a", 7] },
+      { targetTaskIds: { target: "target-a" } },
+      { targetTaskIds: [" "] },
+      { targetTaskIds: [] },
+      { matchedTaskIds: ["target-a", "target-a"] },
+      { matchedTaskIds: [7] },
+      { matchedTaskIds: { matched: "target-a" } },
+      { status: "ready" as const, matchedTaskIds: ["target-a"], resolved: true, result: { status: "ready" } },
+      { status: "ready" as const, matchedTaskIds: ["target-a", "other-target"], resolved: true, result: { status: "ready" } },
+    ]
+    for (const invalid of invalidCases) {
+      await expect(insertRootBudgetWait(fixture!, { ...valid, ...invalid })).rejects.toMatchObject({ code: "23514" })
+    }
+
+    const foreign = await seedForeignTurnRoot(fixture!)
+    await expect(insertRootBudgetWait(fixture!, { ...valid, rootTaskId: foreign.rootTaskId })).rejects.toMatchObject({ code: "23503" })
+
+    const emptyBindingWait = await insertRootBudgetWait(fixture!, valid)
+    await expect(insertRootBudgetWaitBinding(fixture!, emptyBindingWait, [])).resolves.toBeUndefined()
+    const fullBindingWait = await insertRootBudgetWait(fixture!, valid)
+    await expect(insertRootBudgetWaitBinding(fixture!, fullBindingWait, Array.from({ length: 256 }, (_, index) => `input-${index}`)))
+      .resolves.toBeUndefined()
+
+    for (const invalidIds of ["not-an-array", [""], [" input-1"], ["input-1", 7], ["input-1", "input-1"],
+      Array.from({ length: 257 }, (_, index) => `input-${index}`)]) {
+      const wait = await insertRootBudgetWait(fixture!, valid)
+      await expect(insertRootBudgetWaitBinding(fixture!, wait, invalidIds)).rejects.toMatchObject({ code: "23514" })
+    }
+  })
+})
+
+async function seedFixture(pool: Pool, maxSteps = 128): Promise<Fixture> {
+  const suffix = randomUUID()
+  const userId = `root-budget-user-${suffix}`
+  const sessionId = `root-budget-session-${suffix}`
+  const turnId = `root-budget-turn-${suffix}`
+  const rootTaskId = `root-budget-root-${suffix}`
+  const rootStepId = `root-budget-step-${suffix}`
+  const turnOwner = `root-budget-owner-${suffix}`
+  const budgetSnapshot = { limits: { maxSteps }, subagentPolicy: policy }
+
+  await pool.query(`INSERT INTO "User" ("id", "email", "updatedAt") VALUES ($1, $2, CURRENT_TIMESTAMP)`,
+    [userId, `${userId}@example.invalid`])
+  await pool.query(`INSERT INTO "agent_sessions" ("id", "userId", "goal", "status", "source", "updatedAt")
+    VALUES ($1, $2, 'shared Root child budget acceptance', 'running', 'test', CURRENT_TIMESTAMP)`, [sessionId, userId])
+  await pool.query(`INSERT INTO "agent_turns"
+    ("id", "sessionId", "userId", "status", "source", "input", "modelProfileSnapshot", "toolPolicySnapshot", "budgetSnapshot",
+     "leaseOwnerId", "leaseExpiresAt", "leaseStartedAt", "leaseVersion", "updatedAt")
+    VALUES ($1, $2, $3, 'in_progress', 'user', '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, $4::jsonb,
+      $5, CURRENT_TIMESTAMP + INTERVAL '5 minutes', CURRENT_TIMESTAMP, 1, CURRENT_TIMESTAMP)`,
+  [turnId, sessionId, userId, JSON.stringify(budgetSnapshot), turnOwner])
+  await pool.query(`INSERT INTO "sub_agent_tasks"
+    ("id", "sessionId", "turnId", "rootTaskId", "parentTaskId", "path", "depth", "role", "taskType", "status", "goal",
+     "constraints", "successCriteria", "allowedActions", "context", "expectedOutputSchema", "modelProfileSnapshot", "toolPolicySnapshot",
+     "budgetSnapshot", "attemptCount", "maxAttempts", "leaseOwner", "leaseExpiresAt", "updatedAt")
+    VALUES ($1, $2, $3, NULL, NULL, '/root', 0, 'orchestrator', 'root', 'running', 'shared Root child budget acceptance',
+      '[]'::jsonb, '[]'::jsonb, '["agent.plan", "jobs.search"]'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb,
+      $4::jsonb, 1, 2, $5, CURRENT_TIMESTAMP + INTERVAL '5 minutes', CURRENT_TIMESTAMP)`,
+  [rootTaskId, sessionId, turnId, JSON.stringify(budgetSnapshot), turnOwner])
+  await pool.query(`UPDATE "sub_agent_tasks" SET "rootTaskId" = $1 WHERE "id" = $1`, [rootTaskId])
+  await pool.query(`UPDATE "agent_turns" SET "rootTaskId" = $1 WHERE "id" = $2`, [rootTaskId, turnId])
+  await pool.query(`INSERT INTO "agent_steps"
+    ("id", "sessionId", "turnId", "taskId", "ordinal", "attempt", "status", "inputThroughSequence", "consumedInputIds", "modelProfileSnapshot")
+    VALUES ($1, $2, $3, $4, 1, 1, 'streaming', 0, '[]'::jsonb, '{}'::jsonb)`,
+  [rootStepId, sessionId, turnId, rootTaskId])
+
+  return {
+    userId, sessionId, turnId, rootTaskId, rootStepId, turnOwner, policy,
+    store: new PgSubagentTaskStore(pool as unknown as PgSubagentPool),
+    commandPort: createPgTaskGraphCommandPort(pool as unknown as PgSubagentPool),
+  }
+}
+
+async function deleteFixture(value: Fixture): Promise<void> {
+  await pool!.query(`DELETE FROM "agent_outbox" WHERE "aggregateId" = $1`, [value.sessionId])
+  await pool!.query(`DELETE FROM "User" WHERE "id" = $1`, [value.userId])
+}
+
+async function createDirectChildren(value: Fixture, count: number): Promise<string[]> {
+  const childIds: string[] = []
+  for (let index = 0; index < count; index += 1) {
+    const child = await value.store.create({
+      userId: value.userId,
+      sessionId: value.sessionId,
+      turnId: value.turnId,
+      parentTaskId: value.rootTaskId,
+      role: "scout",
+      taskType: "job_search",
+      goal: `Existing direct child ${index}`,
+      allowedActions: ["jobs.search"],
+      context: {},
+      expectedOutputSchema: {},
+      policy: value.policy,
+    })
+    childIds.push(child.id)
+  }
+  return childIds
+}
+
+function planInput(value: Fixture, nodes: TaskGraphScheduleInput["proposal"]["nodes"] = [
+  { key: "planned-scout", templateId: "scout", goal: "Search for current roles", successCriteria: ["Persist relevant results"], dependsOn: [] },
+]): TaskGraphScheduleInput {
+  return {
+    scope: {
+      userId: value.userId,
+      sessionId: value.sessionId,
+      turnId: value.turnId,
+      rootTaskId: value.rootTaskId,
+      parentTaskId: value.rootTaskId,
+      stepId: value.rootStepId,
+      turnLeaseOwner: value.turnOwner,
+      turnLeaseVersion: 1,
+      parentLeaseOwner: value.turnOwner,
+      parentAttemptCount: 1,
+    },
+    proposal: { expectedRevision: 0, nodes },
+    templates: { scout: TASK_GRAPH_TEMPLATES.scout },
+  }
+}
+
+async function waitableDirectSubtreeCount(value: Fixture): Promise<number> {
+  const result = await pool!.query<{ count: number }>(`WITH RECURSIVE tree("directTaskId", "taskId", "status") AS (
+      SELECT task."id", task."id", task."status" FROM "sub_agent_tasks" AS task
+      WHERE task."sessionId" = $1 AND task."turnId" = $2 AND task."rootTaskId" = $3 AND task."parentTaskId" = $3
+      UNION ALL
+      SELECT tree."directTaskId", child."id", child."status" FROM tree
+      JOIN "sub_agent_tasks" AS child ON child."parentTaskId" = tree."taskId" AND child."sessionId" = $1
+        AND child."turnId" = $2 AND child."rootTaskId" = $3
+    )
+    SELECT COUNT(DISTINCT "directTaskId")::int AS "count" FROM tree
+    WHERE "status" NOT IN ('completed', 'failed', 'interrupted', 'cancelled', 'closed')`, [value.sessionId, value.turnId, value.rootTaskId])
+  return result.rows[0]?.count ?? 0
+}
+
+async function sideEffectSnapshot(value: Fixture): Promise<SideEffectSnapshot> {
+  const row = (await pool!.query<SideEffectSnapshot>(`SELECT
+      (SELECT COUNT(*)::int FROM "sub_agent_tasks" AS task JOIN "agent_sessions" AS session
+        ON session."id" = task."sessionId" AND session."userId" = $1
+        WHERE task."sessionId" = $2 AND task."turnId" = $3 AND task."rootTaskId" = $4) AS "tasks",
+      (SELECT COUNT(*)::int FROM "agent_steps" AS step JOIN "agent_sessions" AS session
+        ON session."id" = step."sessionId" AND session."userId" = $1
+        WHERE step."sessionId" = $2 AND step."turnId" = $3
+          AND (step."taskId" = $4 OR EXISTS (SELECT 1 FROM "sub_agent_tasks" AS task
+            WHERE task."id" = step."taskId" AND task."sessionId" = $2 AND task."turnId" = $3 AND task."rootTaskId" = $4))) AS "steps",
+      (SELECT COUNT(*)::int FROM "agent_items" AS item WHERE item."sessionId" = $2 AND item."turnId" = $3
+        AND item."id" = $5 AND item."taskId" = $4) AS "graphItems",
+      (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId" = $2 AND event."turnId" = $3) AS "events",
+      (SELECT COUNT(*)::int FROM "agent_outbox" WHERE "aggregateId" = $2) AS "outbox",
+      (SELECT COUNT(*)::int FROM "agent_outbox" WHERE "aggregateId" = $2 AND "topic" = 'agent.subagent.dispatch') AS "dispatches"`,
+  [value.userId, value.sessionId, value.turnId, value.rootTaskId, taskGraphItemId(value.rootTaskId)])).rows[0]
+  if (!row) throw new Error("shared-step-budget fixture could not read its scoped side-effect snapshot")
+  return { ...row, directWaitableSubtrees: await waitableDirectSubtreeCount(value) }
+}
+
+async function insertRootBudgetWait(value: Fixture, overrides: Partial<{
+  anchorRevision: number | null; targetTaskIds: unknown; matchedTaskIds: unknown; status: "waiting" | "ready"
+  resolved: boolean; result: unknown; rootTaskId: string
+}> = {}): Promise<{ waitId: string; stepId: string }> {
+  const suffix = randomUUID(), stepId = `root-budget-wait-step-${suffix}`, waitId = `root-budget-wait-${suffix}`
+  await pool!.query(`INSERT INTO "agent_steps"
+    ("id", "sessionId", "turnId", "taskId", "ordinal", "attempt", "status", "inputThroughSequence", "consumedInputIds", "modelProfileSnapshot")
+    VALUES ($1, $2, $3, $4, 2, 1, 'queued', 0, '[]'::jsonb, '{}'::jsonb)`,
+  [stepId, value.sessionId, value.turnId, value.rootTaskId])
+  await pool!.query(`INSERT INTO "agent_root_budget_waits"
+    ("id", "userId", "sessionId", "turnId", "rootTaskId", "stepId", "idempotencyKey", "protocolVersion",
+     "anchorKind", "anchorReceiptEventId", "anchorStepId", "anchorStepOrdinal", "anchorRevision", "targetTaskIds", "matchedTaskIds",
+     "status", "deadlineAt", "resolvedAt", "result")
+    VALUES ($1, $2, $3, $4, $5, $6, $7, 1, 'task_graph', $8, $9, 1, $10, $11::jsonb, $12::jsonb,
+      $13, CURRENT_TIMESTAMP + INTERVAL '30 minutes', $14, $15::jsonb)`,
+  [waitId, value.userId, value.sessionId, value.turnId, overrides.rootTaskId ?? value.rootTaskId, stepId, waitId,
+    `root-budget-anchor-${suffix}`, value.rootStepId, overrides.anchorRevision === undefined ? 1 : overrides.anchorRevision,
+    JSON.stringify(overrides.targetTaskIds ?? ["target-a", "target-b"]), JSON.stringify(overrides.matchedTaskIds ?? []),
+    overrides.status ?? "waiting", overrides.resolved ? new Date() : null,
+    overrides.result === undefined ? null : JSON.stringify(overrides.result)])
+  return { waitId, stepId }
+}
+
+async function insertRootBudgetWaitBinding(value: Fixture, wait: { waitId: string; stepId: string }, consumedInputIds: unknown): Promise<void> {
+  await pool!.query(`INSERT INTO "agent_root_budget_wait_bindings"
+    ("waitId", "userId", "sessionId", "turnId", "rootTaskId", "stepId", "inputThroughSequence", "consumedInputIds", "outcomeDigest", "contextDigest")
+    VALUES ($1, $2, $3, $4, $5, $6, 0, $7::jsonb, $8, $9)`,
+  [wait.waitId, value.userId, value.sessionId, value.turnId, value.rootTaskId, wait.stepId,
+    JSON.stringify(consumedInputIds), "0".repeat(64), "1".repeat(64)])
+}
+
+async function seedForeignTurnRoot(value: Fixture): Promise<{ rootTaskId: string }> {
+  const turnId = `root-budget-foreign-turn-${randomUUID()}`, rootTaskId = `root-budget-foreign-root-${randomUUID()}`
+  await pool!.query(`INSERT INTO "agent_turns"
+    ("id", "sessionId", "userId", "status", "source", "input", "modelProfileSnapshot", "toolPolicySnapshot", "budgetSnapshot",
+     "leaseOwnerId", "leaseExpiresAt", "leaseStartedAt", "leaseVersion", "updatedAt")
+    VALUES ($1, $2, $3, 'in_progress', 'user', '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb,
+      $4, CURRENT_TIMESTAMP + INTERVAL '5 minutes', CURRENT_TIMESTAMP, 1, CURRENT_TIMESTAMP)`,
+  [turnId, value.sessionId, value.userId, `${value.turnOwner}-foreign`])
+  await pool!.query(`INSERT INTO "sub_agent_tasks"
+    ("id", "sessionId", "turnId", "rootTaskId", "parentTaskId", "path", "depth", "role", "taskType", "status", "goal",
+     "constraints", "successCriteria", "allowedActions", "context", "expectedOutputSchema", "modelProfileSnapshot", "toolPolicySnapshot",
+     "budgetSnapshot", "attemptCount", "maxAttempts", "leaseOwner", "leaseExpiresAt", "updatedAt")
+    VALUES ($1, $2, $3, NULL, NULL, '/root', 0, 'orchestrator', 'root', 'running', 'foreign root fixture',
+      '[]'::jsonb, '[]'::jsonb, '[]'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb,
+      '{}'::jsonb, 1, 1, $4, CURRENT_TIMESTAMP + INTERVAL '5 minutes', CURRENT_TIMESTAMP)`,
+  [rootTaskId, value.sessionId, turnId, `${value.turnOwner}-foreign`])
+  await pool!.query(`UPDATE "sub_agent_tasks" SET "rootTaskId" = $1 WHERE "id" = $1`, [rootTaskId])
+  await pool!.query(`UPDATE "agent_turns" SET "rootTaskId" = $1 WHERE "id" = $2`, [rootTaskId, turnId])
+  return { rootTaskId }
+}

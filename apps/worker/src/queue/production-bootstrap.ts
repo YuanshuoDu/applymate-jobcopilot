@@ -18,6 +18,9 @@ import type { RootTaskHistoryEligibleOwnerBuildDispatcherOptions } from "./root-
 import { TurnShutdownController } from "../runtime/turns/shutdown.js"
 import { createPgDurableWaitPort } from "../runtime/subagents/durable-wait-store.js"
 import { startDurableWaitResolver, type DurableWaitResolverOptions } from "../runtime/subagents/durable-wait-resolver.js"
+import { createRootBudgetWaitHandoff } from "../runtime/subagents/root-budget-wait-handoff.js"
+import { postgresRootBudgetWaitScanCapability, startRootBudgetWaitResolver } from "../runtime/subagents/root-budget-wait-resolver-scheduler.js"
+import { rootChildSharedStepBudgetEnabled } from "../runtime/turns/turn-engine-root-step-reservations.js"
 
 type LeasePool = Pick<pg.Pool, "connect">
 
@@ -36,23 +39,13 @@ export interface CanonicalTurnRuntime {
 type TurnConsumer = ReturnType<typeof createTurnQueue>
 type TurnConsumerFactory = (options: Parameters<typeof createTurnQueue>[0]) => TurnConsumer
 type TurnRecovery = ReturnType<typeof startTurnRecoveryScanner>
-type TurnRecoveryFactory = (
-  pool: LeasePool,
-  queue: TurnDispatchQueue,
-  ownerId?: string,
-  intervalMs?: number,
-) => TurnRecovery
+type TurnRecoveryFactory = (pool: LeasePool, queue: TurnDispatchQueue, ownerId?: string, intervalMs?: number) => TurnRecovery
 type WaitResolver = ReturnType<typeof startDurableWaitResolver>
 type WaitResolverFactory = (pool: LeasePool, options: DurableWaitResolverOptions) => WaitResolver
 type SubagentConsumer = ReturnType<typeof createSubagentQueue>
 type SubagentConsumerFactory = (options: Parameters<typeof createSubagentQueue>[0]) => SubagentConsumer
 type SubagentRecovery = ReturnType<typeof startSubagentRecoveryScanner>
-type SubagentRecoveryFactory = (
-  pool: LeasePool,
-  queue: SubagentQueueLike,
-  manager: AgentTreeManager,
-  intervalMs?: number,
-) => SubagentRecovery
+type SubagentRecoveryFactory = (pool: LeasePool, queue: SubagentQueueLike, manager: AgentTreeManager, intervalMs?: number) => SubagentRecovery
 
 export interface ProductionBootstrapOptions {
   readonly pool: LeasePool
@@ -65,14 +58,13 @@ export interface ProductionBootstrapOptions {
   readonly waitResolverFactory?: WaitResolverFactory
   /** Optional dependency wait reconciliation; startup keeps this disabled by default. */
   readonly waitResolver?: DurableWaitResolverOptions
+  readonly rootBudgetWaitResolverFactory?: typeof startRootBudgetWaitResolver
   /** Trusted process opt-in for the private owner-history queue. */
   readonly rootTaskHistoryOwnerBuild?: true | RootTaskHistoryEligibleOwnerBuildDispatcherOptions
   /** Child execution is intentionally opt-in until its production executor is bound. */
   readonly subagents?: {
-    readonly execute: SubagentExecutor
-    readonly intervalMs?: number
-    readonly queueFactory?: SubagentConsumerFactory
-    readonly recoveryFactory?: SubagentRecoveryFactory
+    readonly execute: SubagentExecutor; readonly intervalMs?: number
+    readonly queueFactory?: SubagentConsumerFactory; readonly recoveryFactory?: SubagentRecoveryFactory
     readonly queue?: SubagentQueueLike
   }
 }
@@ -82,18 +74,14 @@ export interface ProductionWorkerBootstrap {
   readonly turns: TurnConsumer
   readonly turnRecovery: TurnRecovery
   readonly waitResolver?: WaitResolver
-  readonly subagents?: {
-    readonly queue: SubagentConsumer
-    readonly recovery: SubagentRecovery
-  }
+  readonly subagents?: { readonly queue: SubagentConsumer; readonly recovery: SubagentRecovery }
   close(): Promise<void>
 }
 
 export interface ProductionAgentRuntimeStartupOptions {
   readonly pool: LeasePool
   readonly createRuntime: () => Promise<CanonicalTurnRuntime>
-  readonly bootstrapOptions?: Omit<ProductionBootstrapOptions, "pool" | "runtime">
-    | ((runtime: CanonicalTurnRuntime) => Omit<ProductionBootstrapOptions, "pool" | "runtime">)
+  readonly bootstrapOptions?: Omit<ProductionBootstrapOptions, "pool" | "runtime"> | ((runtime: CanonicalTurnRuntime) => Omit<ProductionBootstrapOptions, "pool" | "runtime">)
   /** Synchronously transfers cleanup ownership to the Worker's startup fence. */
   readonly onBootstrapReady?: (bootstrap: ProductionWorkerBootstrap) => void
   readonly startAgentRunWorker: () => void
@@ -158,6 +146,7 @@ export async function createProductionWorkerBootstrap(
   let turnRecovery: TurnRecovery | null = null
   let turnShutdown: TurnShutdownController | null = null
   let waitResolver: WaitResolver | null = null
+  let rootBudgetWaitResolver: ReturnType<typeof startRootBudgetWaitResolver> | null = null
   let subagentConsumer: SubagentConsumer | null = null
   let subagentRecovery: SubagentRecovery | null = null
   let ownerHistoryBuild: { close(): Promise<void> } | undefined
@@ -166,6 +155,7 @@ export async function createProductionWorkerBootstrap(
     subagentConsumer ? async () => { await subagentConsumer!.worker.pause?.(true) } : undefined,
     subagentRecovery ? () => subagentRecovery!.close() : undefined,
     waitResolver ? () => waitResolver!.close() : undefined,
+    rootBudgetWaitResolver ? () => rootBudgetWaitResolver!.close() : undefined,
     turnShutdown ? () => turnShutdown!.shutdown(reason) : undefined,
     turns ? () => options.runtime.manager.shutdown() : undefined,
     subagentConsumer ? () => subagentConsumer!.close() : undefined,
@@ -173,6 +163,18 @@ export async function createProductionWorkerBootstrap(
   ])
   try {
     assertCanonicalWiring(options)
+    if (rootChildSharedStepBudgetEnabled()) {
+      rootBudgetWaitResolver = (options.rootBudgetWaitResolverFactory ?? startRootBudgetWaitResolver)(options.pool, {
+        enabled: true, capability: postgresRootBudgetWaitScanCapability,
+        onReport: value => { if (value.errorCode && value.errorCode !== "root_budget_wait_scan_busy") console.warn("[root-budget-wait-resolver]", {
+          status: value.status, errorCode: value.errorCode, scanned: value.scanned, resolved: value.resolved,
+          dispatched: value.dispatched, failed: value.failed,
+        }) },
+      })
+      if ((await rootBudgetWaitResolver.runNow()).status === "unavailable") {
+        throw new Error("canonical_root_budget_wait_resolver_unavailable")
+      }
+    }
     if (!turnFactory) turnFactory = (await import("../runtime/turns/turn-queue.js")).createTurnQueue
     if (!recoveryFactory) recoveryFactory = (await import("../runtime/turns/recovery-scanner.js")).startTurnRecoveryScanner
     // Keep construction inside the cleanup boundary. Queue constructors can
@@ -186,6 +188,7 @@ export async function createProductionWorkerBootstrap(
       waitHandoff: async input => {
         await createPgDurableWaitPort(options.pool).suspendAndRelease(input)
       },
+      rootBudgetWaitHandoff: createRootBudgetWaitHandoff(options.pool),
     })
     // Build the shutdown fence before starting recovery. If scanner startup
     // fails, active turns still need to be aborted and released for restart.

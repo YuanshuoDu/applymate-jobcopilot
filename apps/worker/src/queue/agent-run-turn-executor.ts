@@ -7,6 +7,7 @@ import { toRepositoryJson, type TurnEngineOptions } from "../runtime/turns/turn-
 import type { LeasePool } from "../runtime/turns/lease.js"
 import { createPgRootTaskStore } from "../runtime/subagents/root-task-store.js"
 import { createPgDurableWaitPort } from "../runtime/subagents/durable-wait-store.js"
+import { createRootBudgetWaitHandoff } from "../runtime/subagents/root-budget-wait-handoff.js"
 import type { AgentRunTaskPayload } from "./agent-run-queue.js"
 import { pinnedFetch } from "@jobcopilot/shared"
 
@@ -173,7 +174,7 @@ export async function runCanonicalAgentTurn(
     { data: { turnId: payload.turnId, sessionId: payload.sessionId, ownerId: `agent-run:${payload.turnId}` }, attemptsMade: task.attemptsMade },
     { pool, waitHandoff: async ({ lease, waitId, now }) => {
       await createPgDurableWaitPort(pool).suspendAndRelease({ lease, waitId, now })
-    }, execute: async ({ lease, signal }): Promise<TurnExecutionResult> => {
+    }, rootBudgetWaitHandoff: createRootBudgetWaitHandoff(pool), execute: async ({ lease, signal }): Promise<TurnExecutionResult> => {
       const rootTaskStore = createPgRootTaskStore(pool)
       const root = await rootTaskStore.ensure({ lease, goal: base.goal, allowedActions: [PIPELINE_TOOL.name], now: new Date() })
       const result = await new TurnEngine({ ...base, lease, signal, rootTaskId: root.id, taskId: root.id, completionGate: async () => rootTaskStore.checkCompletion!({ lease, rootTaskId: root.id, now: new Date() }) }).run()

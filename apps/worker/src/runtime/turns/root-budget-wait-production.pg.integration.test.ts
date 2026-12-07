@@ -1,0 +1,520 @@
+import { randomUUID } from "node:crypto"
+import { createRequire } from "node:module"
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest"
+import { Pool, type PoolClient } from "pg"
+import type { RepositoryJsonValue, TenantScope } from "@jobcopilot/agent-protocol"
+import type { ModelAdapter, ModelCapabilityProfile } from "@jobcopilot/agent-model"
+import { executionOwnerFence, type TurnExecutionOwnerFence } from "../execution-owner.js"
+import { createPgContextOwnerFence, StepContextBuilder } from "../context/step-context-builder.js"
+import { createPgInputClaimStore } from "../context/input-claim-store.js"
+import { defaultSubagentPolicy, type PgSubagentPool, type SubagentPolicy } from "../subagents/types.js"
+import { PgSubagentTaskStore } from "../subagents/pg-store.js"
+import { createPgRootTaskStore } from "../subagents/root-task-store.js"
+import { createRootBudgetWaitHandoff } from "../subagents/root-budget-wait-handoff.js"
+import type { RootBudgetWaitPool } from "../subagents/root-budget-wait-db.js"
+import { rootBudgetWaitContextInputFromOutcome } from "../subagents/root-budget-wait-model-request.js"
+import { rootBudgetWaitCandidateStepId } from "../subagents/root-budget-wait-protocol.js"
+import { resolveRootBudgetWait } from "../subagents/root-budget-wait-resolver.js"
+import { createPgTaskGraphCommandPort } from "../subagents/pg-task-graph-command-port.js"
+import { TASK_GRAPH_TEMPLATES } from "../subagents/task-graph-template-definitions.js"
+import { taskGraphProposalKey } from "../subagents/task-graph-receipt-keys.js"
+import { reconcilePendingSessionControls } from "../session-control/pause-recovery.js"
+import { claimTurnLease, releaseTurnLease, type TurnLease } from "./lease.js"
+import { createPgTurnEngineStore } from "./turn-engine-store.js"
+import { buildModelRequest } from "./turn-engine-messages.js"
+import { ROOT_CHILD_STEP_BUDGET_ENABLED_ENV } from "./turn-engine-root-step-reservations.js"
+
+const DATABASE_NAME = "applymate_agent_brain_ci"
+// Invoke the production resolver transaction directly; this does not exercise bootstrap scanner wiring.
+const PROFILE: ModelCapabilityProfile = {
+  provider: "fixture", model: "fixture-model", nativeTools: false, structuredOutput: false, streaming: true,
+  continuationCursor: false, supportsParallelTools: false, supportsStreamingToolArgs: false,
+  supportsReasoningSummary: false, supportsResponseContinuation: false, supportsProviderConversation: false,
+  supportsBackgroundResponse: false, maxContextTokens: null, maxOutputTokens: 512, costClass: "unknown",
+}
+const MODEL_SNAPSHOT: RepositoryJsonValue = { provider: PROFILE.provider, model: PROFILE.model }
+const BUDGET_SNAPSHOT: RepositoryJsonValue = { limits: { maxSteps: 4 } }
+const webRequire = createRequire(new URL("../../../../web/package.json", import.meta.url))
+const previousBudgetFlag = process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV]
+
+type DisposablePrisma = { $disconnect(): Promise<void> }
+type SessionControlService = Readonly<{ control(command: {
+  sessionId: string; userId: string; clientMessageId: string; action: "pause" | "resume"
+  expectedTurnId: string; expectedRevision: number
+}): Promise<{ status: string; disposition: string }> }>
+type InterruptService = Readonly<{ interrupt(command: {
+  sessionId: string; userId: string; clientMessageId: string; source: "user"
+  expectedTurnId: string | null; expectedRevision?: number | null
+}): Promise<{ disposition: string; turnId: string }> }>
+type WebServices = { prisma: DisposablePrisma; controls: SessionControlService; commands: InterruptService }
+type Fixture = {
+  suffix: string; userId: string; sessionId: string; turnId: string; rootTaskId: string
+  rootStepId: string; childTaskId: string; childOwnerId: string; waitId: string
+  policy: SubagentPolicy; taskStore: PgSubagentTaskStore
+}
+type SessionRowBarrier = { client: PoolClient; pid: number; released: boolean }
+
+function disposableDatabaseUrl(): string | null {
+  const required = process.env.AGENT_RUNTIME_PG_TEST_REQUIRED === "true"
+  const value = process.env.AGENT_RUNTIME_PG_TEST_URL
+  if (process.env.CI === "true" && !required) throw new Error("Root budget Wait PostgreSQL acceptance must be required in CI")
+  if (!value || process.env.AGENT_RUNTIME_PG_TEST_DISPOSABLE !== "true") {
+    if (required) throw new Error("Root budget Wait acceptance needs its explicitly disposable database")
+    return null
+  }
+  const url = new URL(value)
+  if (url.protocol !== "postgresql:" || url.hostname !== "127.0.0.1" || url.port !== "5432"
+    || url.username !== "postgres" || url.password !== "postgres" || url.pathname !== `/${DATABASE_NAME}`
+    || url.search || url.hash) throw new Error("Root budget Wait acceptance accepts only the named loopback disposable database")
+  return value
+}
+
+const databaseUrl = disposableDatabaseUrl()
+const describePg = databaseUrl ? describe : describe.skip
+let pool: Pool | undefined
+let fixture: Fixture | undefined
+
+describePg("Root budget Wait production transactions on disposable PostgreSQL", () => {
+  beforeAll(async () => {
+    process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV] = "true"
+    pool = new Pool({ connectionString: databaseUrl!, max: 6 })
+  })
+
+  afterAll(async () => {
+    await pool?.end()
+    if (previousBudgetFlag === undefined) delete process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV]
+    else process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV] = previousBudgetFlag
+  })
+
+  afterEach(async () => {
+    if (!fixture || !pool) return
+    await pool.query(`DELETE FROM "agent_outbox" WHERE "aggregateId" = $1`, [fixture.sessionId])
+    await pool.query(`DELETE FROM "User" WHERE "id" = $1`, [fixture.userId])
+    fixture = undefined
+  })
+
+  it("pause wins the Session row-lock queue, defers dispatch, and duplicate resume dispatches once", async () => {
+    fixture = await createWaitFixture(pool!)
+    await finishChild(pool!, fixture)
+    const pauseApplicationName = namedApplication(fixture.suffix, "pause")
+    const resolverApplicationName = namedApplication(fixture.suffix, "pause-resolver")
+    const web = await createWebServices(databaseUrl!, pauseApplicationName)
+    const resolverPool = createNamedPool(databaseUrl!, resolverApplicationName)
+    let barrier: SessionRowBarrier | undefined
+    let barrierReleased = false
+    const pending: Promise<unknown>[] = []
+    try {
+      barrier = await holdSessionRow(pool!, fixture)
+      const revision = await readTurnRevision(pool!, fixture.turnId)
+      const pause = web.controls.control({ sessionId: fixture.sessionId, userId: fixture.userId,
+        clientMessageId: `pause-${fixture.suffix}`, action: "pause", expectedTurnId: fixture.turnId, expectedRevision: revision })
+      pending.push(pause)
+      const pausePid = await waitForRowLockWaiter(pool!, pauseApplicationName, [barrier.pid])
+      const resolve = resolveRootBudgetWait({ pool: resolverPool, userId: fixture.userId, sessionId: fixture.sessionId,
+        waitId: fixture.waitId, now: new Date() })
+      pending.push(resolve)
+      await waitForRowLockWaiter(pool!, resolverApplicationName, [barrier.pid, pausePid])
+      await releaseSessionRow(barrier)
+      barrierReleased = true
+      await expect(pause).resolves.toMatchObject({ status: "pausing", disposition: "requested" })
+      await expect(resolve).resolves.toMatchObject({ waitId: fixture.waitId, status: "ready", dispatched: false })
+      expect(await readWaitStatus(pool!, fixture)).toBe("ready")
+      expect(await turnDispatchCount(pool!, fixture)).toBe(0)
+      expect((await reconcilePendingSessionControls(pool!)).reconciled).toBe(1)
+      expect(await readSessionStatus(pool!, fixture.sessionId)).toBe("paused")
+
+      const resumeRevision = await readTurnRevision(pool!, fixture.turnId)
+      const resumeCommand = { sessionId: fixture.sessionId, userId: fixture.userId,
+        clientMessageId: `resume-${fixture.suffix}`, action: "resume" as const, expectedTurnId: fixture.turnId, expectedRevision: resumeRevision }
+      await expect(web.controls.control(resumeCommand)).resolves.toMatchObject({ status: "resuming", disposition: "requested" })
+      await expect(web.controls.control(resumeCommand)).resolves.toMatchObject({ status: "resuming", disposition: "duplicate" })
+      const resumed = await reconcilePendingSessionControls(pool!)
+      expect(resumed).toMatchObject({ scanned: 1, reconciled: 1, failed: 0 })
+      expect(await readSessionStatus(pool!, fixture.sessionId)).toBe("running")
+      expect(await turnDispatchCount(pool!, fixture)).toBe(1)
+      await expect(web.controls.control(resumeCommand)).resolves.toMatchObject({ disposition: "duplicate" })
+      expect(await reconcilePendingSessionControls(pool!)).toMatchObject({ scanned: 0, reconciled: 0, failed: 0 })
+      expect(await turnDispatchCount(pool!, fixture)).toBe(1)
+      const postResumeRepeat = await resolveRootBudgetWait({ pool: pool!, userId: fixture.userId, sessionId: fixture.sessionId,
+        waitId: fixture.waitId, now: new Date() })
+      expect(postResumeRepeat).toMatchObject({ waitId: fixture.waitId, status: "ready", dispatched: false })
+      expect(await turnDispatchCount(pool!, fixture)).toBe(1)
+
+      const resumedLease = await claimTurnLease(pool!, { turnId: fixture.turnId, sessionId: fixture.sessionId,
+        ownerId: `root-budget-wait:${fixture.waitId}` })
+      const roots = createPgRootTaskStore(pool! as unknown as PgSubagentPool)
+      const root = await roots.ensure({ lease: resumedLease, goal: "Exercise a production Root budget Wait",
+        allowedActions: ["agent.plan", "jobs.search"], modelProfileSnapshot: MODEL_SNAPSHOT,
+        toolPolicySnapshot: {}, budgetSnapshot: BUDGET_SNAPSHOT })
+      expect(root.id).toBe(fixture.rootTaskId)
+      const owner = turnOwner(root.id, resumedLease)
+      const store = createPgTurnEngineStore(pool!)
+      const intent = { owner, stepId: `turn:${fixture.turnId}:step:2`, ordinal: 2, attempt: 1 as const,
+        inputThroughSequence: 0n, consumedInputIds: [] as string[], modelProfileSnapshot: MODEL_SNAPSHOT,
+        now: new Date(), causationId: null }
+      await expect(store.startRootStepOrWait!(intent)).resolves.toMatchObject({ kind: "wake_candidate_required", waitId: fixture.waitId })
+      const firstCandidate = await store.startRootBudgetWakeCandidate!({ owner, waitId: fixture.waitId,
+        inputThroughSequence: 0n, modelProfileSnapshot: MODEL_SNAPSHOT })
+      expect(firstCandidate).toMatchObject({ kind: "candidate", binding: "unbound", waitId: fixture.waitId })
+      const firstBinding = await bindCandidate(pool!, fixture, resumedLease, owner, firstCandidate)
+      expect(firstBinding.kind).toBe("bound")
+      const firstStepStartedEventId = await persistCandidateStartedEvent(store, fixture, owner, firstCandidate)
+      expect(await countEvent(pool!, fixture, firstCandidate.step.id, "model.started")).toBe(0)
+
+      // Requeue before model.started, then take a fresh lease to exercise the exact replay boundary.
+      expect(await releaseTurnLease(pool!, resumedLease, "queued")).toBe(true)
+      const restartedLease = await claimTurnLease(pool!, { turnId: fixture.turnId, sessionId: fixture.sessionId,
+        ownerId: `root-budget-wait:${fixture.waitId}` })
+      await roots.ensure({ lease: restartedLease, goal: "Exercise a production Root budget Wait",
+        allowedActions: ["agent.plan", "jobs.search"], modelProfileSnapshot: MODEL_SNAPSHOT,
+        toolPolicySnapshot: {}, budgetSnapshot: BUDGET_SNAPSHOT })
+      const restartedOwner = turnOwner(fixture.rootTaskId, restartedLease)
+      const replayIntent = { ...intent, owner: restartedOwner, now: new Date() }
+      await expect(store.startRootStepOrWait!(replayIntent)).resolves.toMatchObject({ kind: "candidate_replay_required", waitId: fixture.waitId })
+      const replayCandidate = await store.startRootBudgetWakeCandidate!({ owner: restartedOwner, waitId: fixture.waitId,
+        inputThroughSequence: 0n, modelProfileSnapshot: MODEL_SNAPSHOT })
+      expect(replayCandidate).toMatchObject({ kind: "candidate", binding: "bound_replay", waitId: fixture.waitId,
+        step: { id: firstCandidate.step.id, ordinal: firstCandidate.step.ordinal } })
+      expect(replayCandidate.stepStartedEventId).toBe(firstStepStartedEventId)
+      const replayBinding = await bindCandidate(pool!, fixture, restartedLease, restartedOwner, replayCandidate)
+      expect(replayBinding.kind).toBe("bound_replay")
+      expect(replayBinding.contextDigest).toBe(firstBinding.contextDigest)
+      expect(await candidateBindingCount(pool!, fixture)).toBe(1)
+      expect(await countEvent(pool!, fixture, firstCandidate.step.id, "model.started")).toBe(0)
+      expect(await turnDispatchCount(pool!, fixture)).toBe(1)
+    } finally {
+      if (barrier && !barrierReleased) await releaseSessionRow(barrier)
+      await Promise.allSettled(pending)
+      await resolverPool.end()
+      await web.prisma.$disconnect()
+    }
+  }, 30_000)
+
+  it("Stop wins the Session row-lock queue and prevents resolver dispatch", async () => {
+    fixture = await createWaitFixture(pool!)
+    await finishChild(pool!, fixture)
+    const stopApplicationName = namedApplication(fixture.suffix, "stop")
+    const resolverApplicationName = namedApplication(fixture.suffix, "stop-resolver")
+    const web = await createWebServices(databaseUrl!, stopApplicationName)
+    const resolverPool = createNamedPool(databaseUrl!, resolverApplicationName)
+    let barrier: SessionRowBarrier | undefined
+    let barrierReleased = false
+    const pending: Promise<unknown>[] = []
+    try {
+      barrier = await holdSessionRow(pool!, fixture)
+      const revision = await readTurnRevision(pool!, fixture.turnId)
+      const stopCommand = { sessionId: fixture.sessionId, userId: fixture.userId, clientMessageId: `stop-${fixture.suffix}`,
+        source: "user" as const, expectedTurnId: fixture.turnId, expectedRevision: revision }
+      const stop = web.commands.interrupt(stopCommand)
+      pending.push(stop)
+      const stopPid = await waitForRowLockWaiter(pool!, stopApplicationName, [barrier.pid])
+      const resolve = resolveRootBudgetWait({ pool: resolverPool, userId: fixture.userId, sessionId: fixture.sessionId,
+        waitId: fixture.waitId, now: new Date() })
+      pending.push(resolve)
+      await waitForRowLockWaiter(pool!, resolverApplicationName, [barrier.pid, stopPid])
+      await releaseSessionRow(barrier)
+      barrierReleased = true
+      await expect(stop).resolves.toMatchObject({ disposition: "interrupted" })
+      await expect(resolve).resolves.toMatchObject({ waitId: fixture.waitId, status: "interrupted", dispatched: false })
+      expect(await readWaitStatus(pool!, fixture)).toBe("interrupted")
+      expect(await readTurnStatus(pool!, fixture.turnId)).toBe("interrupted")
+
+      const finalResolution = await resolveRootBudgetWait({ pool: pool!, userId: fixture.userId, sessionId: fixture.sessionId,
+        waitId: fixture.waitId, now: new Date() })
+      expect(finalResolution.dispatched).toBe(false)
+      expect(await turnDispatchCount(pool!, fixture)).toBe(0)
+      expect(await candidateBindingCount(pool!, fixture)).toBe(0)
+      expect(await countEvent(pool!, fixture, rootBudgetWaitCandidateStepId(fixture.waitId)!, "model.started")).toBe(0)
+    } finally {
+      if (barrier && !barrierReleased) await releaseSessionRow(barrier)
+      await Promise.allSettled(pending)
+      await resolverPool.end()
+      await web.prisma.$disconnect()
+    }
+  }, 30_000)
+
+  it("resolver wins the Session row-lock queue and duplicate resolution creates no second dispatch", async () => {
+    fixture = await createWaitFixture(pool!)
+    await finishChild(pool!, fixture)
+    const stopApplicationName = namedApplication(fixture.suffix, "late-stop")
+    const resolverApplicationName = namedApplication(fixture.suffix, "first-resolver")
+    const web = await createWebServices(databaseUrl!, stopApplicationName)
+    const resolverPool = createNamedPool(databaseUrl!, resolverApplicationName)
+    let barrier: SessionRowBarrier | undefined
+    let barrierReleased = false
+    const pending: Promise<unknown>[] = []
+    try {
+      barrier = await holdSessionRow(pool!, fixture)
+      const revision = await readTurnRevision(pool!, fixture.turnId)
+      const stopCommand = { sessionId: fixture.sessionId, userId: fixture.userId, clientMessageId: `late-stop-${fixture.suffix}`,
+        source: "user" as const, expectedTurnId: fixture.turnId, expectedRevision: revision }
+      const resolve = resolveRootBudgetWait({ pool: resolverPool, userId: fixture.userId, sessionId: fixture.sessionId,
+        waitId: fixture.waitId, now: new Date() })
+      pending.push(resolve)
+      const resolverPid = await waitForRowLockWaiter(pool!, resolverApplicationName, [barrier.pid])
+      const stop = web.commands.interrupt(stopCommand)
+      pending.push(stop)
+      await waitForRowLockWaiter(pool!, stopApplicationName, [barrier.pid, resolverPid])
+      await releaseSessionRow(barrier)
+      barrierReleased = true
+      await expect(resolve).resolves.toMatchObject({ waitId: fixture.waitId, status: "ready", dispatched: true })
+      await expect(stop).rejects.toMatchObject({ code: "active_turn_changed" })
+      expect(await readWaitStatus(pool!, fixture)).toBe("ready")
+
+      const duplicate = await resolveRootBudgetWait({ pool: resolverPool, userId: fixture.userId, sessionId: fixture.sessionId,
+        waitId: fixture.waitId, now: new Date() })
+      expect(duplicate).toMatchObject({ waitId: fixture.waitId, status: "ready", dispatched: false })
+      expect(await turnDispatchCount(pool!, fixture)).toBe(1)
+      expect(await candidateBindingCount(pool!, fixture)).toBe(0)
+      expect(await countEvent(pool!, fixture, rootBudgetWaitCandidateStepId(fixture.waitId)!, "model.started")).toBe(0)
+    } finally {
+      if (barrier && !barrierReleased) await releaseSessionRow(barrier)
+      await Promise.allSettled(pending)
+      await resolverPool.end()
+      await web.prisma.$disconnect()
+    }
+  }, 30_000)
+})
+
+async function createWebServices(connectionString: string, applicationName: string): Promise<WebServices> {
+  const loaded: unknown = webRequire("@prisma/client")
+  const constructor = loaded && typeof loaded === "object" ? (loaded as { PrismaClient?: unknown }).PrismaClient : undefined
+  if (typeof constructor !== "function") throw new Error("Web Prisma client constructor is unavailable")
+  const datasource = new URL(connectionString)
+  datasource.searchParams.set("application_name", applicationName)
+  const prisma = new (constructor as new (options: { datasourceUrl: string }) => DisposablePrisma)({ datasourceUrl: datasource.toString() })
+  try {
+    const controlsModuleName = "@/lib/agent/control-plane/commands/session-control"
+    const commandsModuleName = "@/lib/agent/control-plane/commands/agent-command-service"
+    const [controlsModule, commandsModule]: [unknown, unknown] = await Promise.all([import(controlsModuleName), import(commandsModuleName)])
+    const controlsConstructor = controlsModule && typeof controlsModule === "object"
+      ? (controlsModule as { AgentSessionControlService?: unknown }).AgentSessionControlService : undefined
+    const commandsConstructor = commandsModule && typeof commandsModule === "object"
+      ? (commandsModule as { AgentCommandService?: unknown }).AgentCommandService : undefined
+    if (typeof controlsConstructor !== "function" || typeof commandsConstructor !== "function") throw new Error("Web session control services are unavailable")
+    return {
+      prisma,
+      controls: new (controlsConstructor as new (db: unknown) => SessionControlService)(prisma),
+      commands: new (commandsConstructor as new (db: unknown) => InterruptService)(prisma),
+    }
+  } catch (error: unknown) {
+    await prisma.$disconnect()
+    throw error
+  }
+}
+
+function namedApplication(suffix: string, purpose: string): string {
+  return `rbw-${suffix.replaceAll("-", "").slice(0, 12)}-${purpose}`
+}
+
+function createNamedPool(connectionString: string, applicationName: string): Pool {
+  return new Pool({ connectionString, application_name: applicationName, max: 1 })
+}
+
+async function holdSessionRow(database: Pool, value: Fixture): Promise<SessionRowBarrier> {
+  const client = await database.connect()
+  try {
+    await client.query("BEGIN")
+    const locked = await client.query(`SELECT "id" FROM "agent_sessions" WHERE "id" = $1 AND "userId" = $2 FOR UPDATE`, [value.sessionId, value.userId])
+    if (locked.rowCount !== 1) throw new Error("Root budget fixture could not hold its exact Session barrier")
+    const pid = (await client.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0]?.pid
+    if (!Number.isSafeInteger(pid) || Number(pid) < 1) throw new Error("Root budget fixture Session barrier PID is unavailable")
+    return { client, pid: Number(pid), released: false }
+  } catch (error: unknown) {
+    await client.query("ROLLBACK").catch(() => undefined)
+    client.release()
+    throw error
+  }
+}
+
+async function releaseSessionRow(barrier: SessionRowBarrier): Promise<void> {
+  if (barrier.released) return
+  barrier.released = true
+  try { await barrier.client.query("COMMIT") }
+  finally { barrier.client.release() }
+}
+
+async function waitForRowLockWaiter(database: Pool, applicationName: string, blockingPids: readonly number[]): Promise<number> {
+  const deadline = Date.now() + 10_000
+  while (Date.now() < deadline) {
+    const result = await database.query<{ pid: number; waitType: string | null; blockers: number[] }>(`SELECT activity.pid,
+      activity.wait_event_type AS "waitType", pg_blocking_pids(activity.pid) AS "blockers"
+      FROM pg_stat_activity AS activity WHERE activity.application_name = $1 AND activity.state = 'active'
+        AND activity.query ILIKE '%agent_sessions%' AND activity.query ILIKE '%FOR UPDATE%'
+      ORDER BY activity.query_start DESC LIMIT 1`, [applicationName])
+    const waiter = result.rows[0]
+    const blockers = Array.isArray(waiter?.blockers) ? waiter.blockers.map(Number) : []
+    if (waiter?.waitType === "Lock" && blockingPids.every(pid => blockers.includes(pid))) return Number(waiter.pid)
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  throw new Error("Root budget fixture timed out waiting for the expected Session row-lock queue")
+}
+
+async function createWaitFixture(database: Pool): Promise<Fixture> {
+  const suffix = randomUUID(), userId = `root-budget-wait-user-${suffix}`, sessionId = `root-budget-wait-session-${suffix}`
+  const turnId = `root-budget-wait-turn-${suffix}`, rootTaskId = `root-${turnId}`
+  const rootStepId = `turn:${turnId}:step:0`, childOwnerId = `root-budget-child-owner-${suffix}`
+  const policy = { ...defaultSubagentPolicy(), maxConcurrency: 8, maxFanOut: 8 }
+  const taskStore = new PgSubagentTaskStore(database as unknown as PgSubagentPool)
+  const created: Fixture = { suffix, userId, sessionId, turnId, rootTaskId, rootStepId,
+    childTaskId: "", childOwnerId, waitId: "", policy, taskStore }
+  try {
+    await database.query(`INSERT INTO "User" ("id", "email", "updatedAt") VALUES ($1, $2, CURRENT_TIMESTAMP)`,
+      [userId, `${userId}@example.invalid`])
+    await database.query(`INSERT INTO "agent_sessions" ("id", "userId", "goal", "status", "source", "updatedAt")
+      VALUES ($1, $2, 'Root budget Wait production acceptance', 'running', 'test', CURRENT_TIMESTAMP)`, [sessionId, userId])
+    await database.query(`INSERT INTO "agent_turns"
+      ("id", "sessionId", "userId", "status", "source", "input", "modelProfileSnapshot", "toolPolicySnapshot", "budgetSnapshot", "updatedAt")
+      VALUES ($1, $2, $3, 'queued', 'user', $4::jsonb, $5::jsonb, '{}'::jsonb, $6::jsonb, CURRENT_TIMESTAMP)`,
+    [turnId, sessionId, userId, JSON.stringify({ goal: "Exercise a production Root budget Wait" }), JSON.stringify(MODEL_SNAPSHOT), JSON.stringify(BUDGET_SNAPSHOT)])
+
+    const lease = await claimTurnLease(database, { turnId, sessionId, ownerId: `root-budget-initial-${suffix}` })
+    const roots = createPgRootTaskStore(database as unknown as PgSubagentPool)
+    const root = await roots.ensure({ lease, goal: "Exercise a production Root budget Wait",
+      allowedActions: ["agent.plan", "jobs.search"], modelProfileSnapshot: MODEL_SNAPSHOT,
+      toolPolicySnapshot: {}, budgetSnapshot: BUDGET_SNAPSHOT })
+    if (root.id !== rootTaskId) throw new Error("Root budget fixture could not create the expected Root task")
+    const owner = turnOwner(root.id, lease)
+    const turnStore = createPgTurnEngineStore(database)
+    const started = await turnStore.startStep({ owner, stepId: rootStepId, ordinal: 0, attempt: 1,
+      inputThroughSequence: 0n, consumedInputIds: [], modelProfileSnapshot: MODEL_SNAPSHOT, now: new Date() })
+    await turnStore.appendEvent({ owner, id: `turn:${turnId}:event:step-started:${rootStepId}`, itemId: null,
+      type: "step.started", correlationId: rootStepId, causationId: null,
+      idempotencyKey: `turn:${turnId}:event:step-started:${rootStepId}`,
+      payload: { stepId: rootStepId, ordinal: started.ordinal, taskId: root.id } })
+    const plan = await createPgTaskGraphCommandPort(database as unknown as PgSubagentPool).appendAndSchedule({
+      scope: { userId, sessionId, turnId, rootTaskId, parentTaskId: rootTaskId, stepId: rootStepId,
+        turnLeaseOwner: lease.ownerId, turnLeaseVersion: lease.leaseVersion,
+        parentLeaseOwner: lease.ownerId, parentAttemptCount: 1 },
+      proposal: { expectedRevision: 0, nodes: [{ key: "wait-target", templateId: "scout",
+        goal: "Search for current roles", successCriteria: ["Persist relevant results"], dependsOn: [] }] },
+      templates: TASK_GRAPH_TEMPLATES,
+    })
+    expect(plan.status).toBe("accepted")
+    const children = await database.query<{ id: string }>(`SELECT "id" FROM "sub_agent_tasks"
+      WHERE "sessionId" = $1 AND "turnId" = $2 AND "rootTaskId" = $3 AND "parentTaskId" = $3`, [sessionId, turnId, rootTaskId])
+    if (children.rows.length !== 1) throw new Error("Root budget fixture did not persist exactly one planned child")
+    created.childTaskId = children.rows[0]!.id
+    const claimed = await taskStore.claim({ taskId: created.childTaskId, sessionId, ownerId: childOwnerId,
+      policy, now: new Date() })
+    if (!claimed || claimed.status !== "running" || !Number.isSafeInteger(claimed.attemptCount)) {
+      throw new Error("Root budget fixture could not claim the planned child through its real lease writer")
+    }
+
+    const planEvent = await database.query<{ id: string }>(`SELECT "id" FROM "agent_events" WHERE "sessionId" = $1
+      AND "turnId" = $2 AND "taskId" = $3 AND "idempotencyKey" = $4`,
+    [sessionId, turnId, rootTaskId, taskGraphProposalKey(rootTaskId, 0)])
+    if (planEvent.rows.length !== 1) throw new Error("Root budget fixture could not read the committed TaskGraph plan receipt")
+    await turnStore.updateStep({ owner, stepId: rootStepId, status: "completed", finishReason: null, errorCode: null,
+      inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0, now: new Date() })
+    const completed = await turnStore.appendEvent({ owner, id: `turn:${turnId}:event:step-completed:${rootStepId}`, itemId: null,
+      type: "step.completed", correlationId: rootStepId, causationId: planEvent.rows[0]!.id,
+      idempotencyKey: `turn:${turnId}:event:step-completed:${rootStepId}`,
+      payload: { stepId: rootStepId, status: "completed", taskId: rootTaskId, toolCallCount: 1 } })
+    const wait = await turnStore.startRootStepOrWait!({ owner, stepId: `turn:${turnId}:step:1`, ordinal: 1, attempt: 1,
+      inputThroughSequence: 0n, consumedInputIds: [], modelProfileSnapshot: MODEL_SNAPSHOT,
+      now: new Date(), causationId: completed.id })
+    if (wait.kind !== "waiting") throw new Error("Root budget fixture did not enter the durable dependency Wait")
+    created.waitId = wait.waitId
+    await roots.finish({ lease, rootTaskId, result: { status: "waiting_for_dependency", stepCount: 2,
+      toolCallCount: 1, waitId: wait.waitId, waitKind: "root_budget" }, now: new Date() })
+    const handoff = await createRootBudgetWaitHandoff(database as unknown as RootBudgetWaitPool)({
+      lease, waitId: wait.waitId, now: new Date(),
+    })
+    if (handoff.status !== "suspended") throw new Error("Root budget fixture did not commit the Wait handoff")
+    return created
+  } catch (error: unknown) {
+    await database.query(`DELETE FROM "agent_outbox" WHERE "aggregateId" = $1`, [sessionId]).catch(() => undefined)
+    await database.query(`DELETE FROM "User" WHERE "id" = $1`, [userId]).catch(() => undefined)
+    throw error
+  }
+}
+
+async function finishChild(database: Pool, value: Fixture): Promise<void> {
+  const claimed = await value.taskStore.get(value.childTaskId, value.sessionId)
+  if (!claimed || claimed.status !== "running" || claimed.leaseOwner !== value.childOwnerId) {
+    throw new Error("Root budget fixture child lease was not durable before terminalization")
+  }
+  const finished = await value.taskStore.finish({ taskId: value.childTaskId, sessionId: value.sessionId,
+    ownerId: value.childOwnerId, attemptCount: claimed.attemptCount, status: "failed",
+    failureReason: "task_graph_verification_unverified", retryDisposition: "terminal", now: new Date() })
+  expect(finished).toBe("failed")
+  const terminal = await database.query<{ status: string; completedAt: Date | null; leaseOwner: string | null }>(`SELECT "status", "completedAt", "leaseOwner"
+    FROM "sub_agent_tasks" WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "rootTaskId" = $4`,
+  [value.childTaskId, value.sessionId, value.turnId, value.rootTaskId])
+  expect(terminal.rows).toEqual([{ status: "failed", completedAt: expect.any(Date), leaseOwner: null }])
+  const receipt = await database.query<{ count: number }>(`SELECT COUNT(*)::int AS "count" FROM "agent_events"
+    WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" = $3 AND "type" = 'task.failed'`,
+  [value.sessionId, value.turnId, value.childTaskId])
+  expect(receipt.rows[0]?.count).toBe(1)
+}
+
+async function bindCandidate(database: Pool, value: Fixture, lease: TurnLease,
+  owner: TurnExecutionOwnerFence, candidate: Awaited<ReturnType<NonNullable<ReturnType<typeof createPgTurnEngineStore>["startRootBudgetWakeCandidate"]>>>):
+  Promise<Awaited<ReturnType<NonNullable<ReturnType<typeof createPgTurnEngineStore>["bindRootBudgetWakeCandidate"]>>>> {
+  const input = rootBudgetWaitContextInputFromOutcome(candidate.projection.outcome)
+  if (!input || input.waitId !== value.waitId) throw new Error("Root budget fixture candidate has no strict outcome projection")
+  const scope: TenantScope = { userId: value.userId }
+  const builder = new StepContextBuilder(createPgInputClaimStore(database, scope), createPgContextOwnerFence(database))
+  const snapshot = { system: [], profile: [], steerHistory: [], businessRefs: [], toolObservations: [] }
+  const context = await builder.build({ scope, sessionId: value.sessionId, turnId: value.turnId, stepId: candidate.step.id,
+    taskId: value.rootTaskId, snapshot, now: new Date(), lease: { ownerId: lease.ownerId, leaseVersion: lease.leaseVersion, now: new Date() },
+    rootBudgetWait: input })
+  const model = { profile: PROFILE } as unknown as ModelAdapter
+  const request = buildModelRequest({ context, model, tools: [], sessionId: value.sessionId, turnId: value.turnId,
+    stepId: candidate.step.id, userId: value.userId, taskId: value.rootTaskId, rootTaskId: value.rootTaskId,
+    signal: new AbortController().signal })
+  return createPgTurnEngineStore(database).bindRootBudgetWakeCandidate!({ owner, waitId: value.waitId, context, preparedRequest: request })
+}
+
+async function persistCandidateStartedEvent(store: ReturnType<typeof createPgTurnEngineStore>, value: Fixture,
+  owner: TurnExecutionOwnerFence, candidate: { step: { id: string; ordinal: number }; stepStartedCausationId: string }): Promise<string> {
+  const key = `turn:${value.turnId}:event:step-started:${candidate.step.id}`
+  return (await store.appendEvent({ owner, id: key, itemId: null, type: "step.started", correlationId: candidate.step.id,
+    causationId: candidate.stepStartedCausationId, idempotencyKey: key,
+    payload: { stepId: candidate.step.id, ordinal: candidate.step.ordinal, taskId: value.rootTaskId } })).id
+}
+
+function turnOwner(rootTaskId: string, lease: TurnLease): TurnExecutionOwnerFence {
+  const owner = executionOwnerFence({ kind: "turn", taskId: rootTaskId, lease })
+  if (owner.kind !== "turn") throw new Error("Root budget fixture requires a Root Turn owner fence")
+  return owner
+}
+
+async function turnDispatchCount(database: Pool, value: Fixture): Promise<number> {
+  const result = await database.query<{ count: number }>(`SELECT COUNT(*)::int AS "count" FROM "agent_outbox"
+    WHERE "aggregateId" = $1 AND "topic" = 'agent.turn.dispatch' AND "idempotencyKey" = $2`,
+  [value.sessionId, `turn-dispatch:${value.turnId}`])
+  return result.rows[0]?.count ?? 0
+}
+async function candidateBindingCount(database: Pool, value: Fixture): Promise<number> {
+  const result = await database.query<{ count: number }>(`SELECT COUNT(*)::int AS "count" FROM "agent_root_budget_wait_bindings"
+    WHERE "userId" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "rootTaskId" = $4 AND "waitId" = $5`,
+  [value.userId, value.sessionId, value.turnId, value.rootTaskId, value.waitId])
+  return result.rows[0]?.count ?? 0
+}
+async function countEvent(database: Pool, value: Fixture, stepId: string, type: string): Promise<number> {
+  const result = await database.query<{ count: number }>(`SELECT COUNT(*)::int AS "count" FROM "agent_events"
+    WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" = $3 AND "correlationId" = $4 AND "type" = $5`,
+  [value.sessionId, value.turnId, value.rootTaskId, stepId, type])
+  return result.rows[0]?.count ?? 0
+}
+async function readTurnRevision(database: Pool, turnId: string): Promise<number> {
+  const result = await database.query<{ revision: number }>(`SELECT "revision" FROM "agent_turns" WHERE "id" = $1`, [turnId])
+  if (result.rows.length !== 1 || !Number.isSafeInteger(result.rows[0]?.revision)) throw new Error("Root budget fixture Turn revision is unavailable")
+  return result.rows[0]!.revision
+}
+async function readWaitStatus(database: Pool, value: Fixture): Promise<string> {
+  const result = await database.query<{ status: string }>(`SELECT "status" FROM "agent_root_budget_waits"
+    WHERE "id" = $1 AND "userId" = $2 AND "sessionId" = $3 AND "turnId" = $4 AND "rootTaskId" = $5`,
+  [value.waitId, value.userId, value.sessionId, value.turnId, value.rootTaskId])
+  return result.rows[0]?.status ?? "missing"
+}
+async function readTurnStatus(database: Pool, turnId: string): Promise<string> {
+  const result = await database.query<{ status: string }>(`SELECT "status" FROM "agent_turns" WHERE "id" = $1`, [turnId])
+  return result.rows[0]?.status ?? "missing"
+}
+async function readSessionStatus(database: Pool, sessionId: string): Promise<string> {
+  const result = await database.query<{ status: string }>(`SELECT "status" FROM "agent_sessions" WHERE "id" = $1`, [sessionId])
+  return result.rows[0]?.status ?? "missing"
+}

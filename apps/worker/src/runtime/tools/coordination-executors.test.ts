@@ -35,6 +35,7 @@ import { NATIVE_VERIFICATION_REPORT_SCHEMA } from "../subagents/native-verificat
 import { SessionPauseRequestedError } from "../session-gate.js"
 import type { TaskGraphCommandPort, TaskGraphNativeCommandInput, TaskGraphNativeCommandReceipt } from "../subagents/task-graph-command-port.js"
 import { resolveRootTaskVerificationRequirements, type RootTaskVerificationRequirementsResolution } from "../context/root-task-objective.js"
+import { ROOT_CHILD_STEP_BUDGET_ENABLED_ENV } from "../turns/turn-engine-root-step-reservations.js"
 
 const baseTask: CoordinationTaskView = {
   id: "root-1", userId: "user-a", sessionId: "session-a", turnId: "turn-a", rootTaskId: "root-1", parentTaskId: null,
@@ -48,6 +49,16 @@ const validRequirements: RootTaskVerificationRequirementsResolution = {
 
 function makeTask(overrides: Partial<CoordinationTaskView> = {}): CoordinationTaskView {
   return { ...baseTask, ...overrides }
+}
+
+async function withStrictRootBudget<T>(work: () => Promise<T>): Promise<T> {
+  const previousFlag = process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV]
+  process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV] = "true"
+  try { return await work() }
+  finally {
+    if (previousFlag === undefined) delete process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV]
+    else process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV] = previousFlag
+  }
 }
 
 function nativeVerificationReport() {
@@ -338,6 +349,33 @@ describe("coordination executors", () => {
     expect(runtime.store.activities).toHaveLength(0)
   })
 
+  it("rejects legacy Root spawn and follow-up before reads or manager side effects in strict mode", async () => {
+    const runtime = makeRuntime()
+    const replayLookup = vi.spyOn(runtime.store, "getSpawnReplay")
+    const taskLookup = vi.spyOn(runtime.store, "getTask")
+    const recordSpawn = vi.spyOn(runtime.store, "recordSpawn")
+    const currentGraphRead = vi.fn(async () => ({ revision: 1, nodes: [{ key: "planned", taskId: "planned-child", dependsOn: [] }] }))
+    const options = { ...runtime.options, nativeCoordination: {
+      enabled: false, commandPort: { readCurrent: currentGraphRead } as unknown as TaskGraphCommandPort,
+      turnLeaseOwner: "worker-1", turnLeaseVersion: 3, parentLeaseOwner: "worker-1", parentAttemptCount: () => 1,
+    } }
+    const root = context({ taskId: "root-1", rootTaskId: "root-1", actorRole: "orchestrator" })
+
+    await withStrictRootBudget(async () => {
+      await expect(executeSpawn(root, { idempotencyKey: "graph-out-spawn", role: "scout", taskType: "research", goal: "Search" }, options))
+        .rejects.toMatchObject({ code: "root_step_budget_task_graph_authority_required" })
+      await expect(executeFollowup(root, { idempotencyKey: "graph-out-followup", taskId: "planned-child", goal: "Continue" }, options))
+        .rejects.toMatchObject({ code: "root_step_budget_task_graph_authority_required" })
+    })
+
+    expect(currentGraphRead).not.toHaveBeenCalled()
+    expect(replayLookup).not.toHaveBeenCalled()
+    expect(taskLookup).not.toHaveBeenCalled()
+    expect(recordSpawn).not.toHaveBeenCalled()
+    expect(runtime.manager.spawn).not.toHaveBeenCalled()
+    expect(runtime.store.activities).toHaveLength(0)
+  })
+
   it.each([
     ["profile marker", { context: { nestedScoutProfile: "applymate:nested-scout-profile:v1" } }],
     ["source scope", { context: { nestedScoutSourceSlice: ["greenhouse"] } }],
@@ -385,8 +423,10 @@ describe("coordination executors", () => {
       successCriteria: ["Cite sources"], allowedActions: ["jobs.search"], context: { region: "Berlin" },
     }
 
-    const first = await executeSpawn(rootContext, input, options)
-    const replay = await executeSpawn(rootContext, input, options)
+    const [first, replay] = await withStrictRootBudget(async () => [
+      await executeSpawn(rootContext, input, options),
+      await executeSpawn(rootContext, input, options),
+    ] as const)
 
     expect(calls).toHaveLength(2)
     expect(calls[0]?.request).toMatchObject({ kind: "spawn", role: "scout", taskType: "inspect", goal: input.goal, constraints: input.constraints, successCriteria: input.successCriteria, allowedActions: input.allowedActions, context: input.context })
@@ -418,8 +458,10 @@ describe("coordination executors", () => {
     const input: FollowupInput = { taskId: source.taskId, idempotencyKey: "followup-key", goal: "Recheck", constraints: ["Read only"], successCriteria: ["Explain"], context: { note: "caller" } }
     const lookup = vi.spyOn(runtime.store, "getTask")
     const root = context({ taskId: "root-1", rootTaskId: "root-1", actorRole: "orchestrator", delegateOutputSchemaMarker: { schemaVersion: ROLE_RESULT_SCHEMA, role: "scout" } })
-    const result = await executeFollowup(root, input, options)
-    const replay = await executeFollowup(root, input, options)
+    const [result, replay] = await withStrictRootBudget(async () => [
+      await executeFollowup(root, input, options),
+      await executeFollowup(root, input, options),
+    ] as const)
 
     expect(received[0]?.request).toMatchObject({ kind: "followup", sourceTaskId: source.taskId, goal: input.goal, constraints: input.constraints, successCriteria: input.successCriteria, context: input.context })
     expect(received[1]?.request).toMatchObject({ kind: "followup", idempotencyKey: received[0]?.request.idempotencyKey, sourceTaskId: source.taskId })

@@ -2,6 +2,11 @@ import type { RepositoryJsonValue } from "@jobcopilot/agent-protocol"
 import type { ExecutionOwnerFence } from "../execution-owner.js"
 import { assertCurrentItemLineage, assertCurrentStepLineage, lockTurnEngineOpenSession as lockOpenSession, lockTurnEngineOwnedTurn as lockOwnedTurn, ownerFenceSql, turnEngineTenantTransaction as tenantTransaction, type TurnEnginePool, type TurnEngineQueryClient as QueryClient, type TurnEngineRow as Row } from "./turn-engine-owner-sql.js"
 import { enforceRootStepAndUsageBudgets, enforceRootToolCallBudget } from "./turn-engine-root-budget.js"
+import { readRootStepReservations, rootChildSharedStepBudgetEnabled } from "./turn-engine-root-step-reservations.js"
+import { startRootStepOrWait } from "./root-budget-wait-step-store.js"
+import { startRootBudgetWakeCandidate } from "./root-budget-wait-wake-store.js"
+import { bindRootBudgetWakeCandidate } from "./root-budget-wait-binding-store.js"
+import { appendRootTerminalEvaluationModelStarted, bindRootTerminalEvaluation, startRootTerminalEvaluation } from "./root-budget-terminal-result-store.js"
 import { toRepositoryJson, type TurnEngineItem, type TurnEngineStore, type TurnEngineStep } from "./turn-engine-types.js"
 import { commitTurnTerminal, conflict, type TurnEngineTerminalGuard } from "./turn-engine-terminal-commit.js"
 import { assertSessionWorkAdmission } from "../session-gate.js"
@@ -66,10 +71,13 @@ export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: Tu
           const row = existing.rows[0]
           if (row.taskId !== input.owner.taskId || Number(row.attempt) !== input.attempt || String(row.inputThroughSequence) !== input.inputThroughSequence.toString()
             || !sameJson(row.consumedInputIds, input.consumedInputIds) || !sameJson(row.modelProfileSnapshot, input.modelProfileSnapshot)) throw conflict(`step ${input.stepId} identity`)
+          const sharedRemaining = rootChildSharedStepBudgetEnabled()
+            && (input.owner.kind === "turn" || input.owner.taskId === input.owner.rootTaskId)
+            ? (await readRootStepReservations(client, input.owner)).rootRemaining : undefined
           await client.query("COMMIT"); committed = true
-          return { id: String(row.id), ordinal: Number(row.ordinal) }
+          return Object.assign({ id: String(row.id), ordinal: Number(row.ordinal) }, sharedRemaining === undefined ? {} : { remainingTurnSteps: sharedRemaining })
         }
-        await enforceRootStepAndUsageBudgets(client, input.owner)
+        const sharedRemaining = await enforceRootStepAndUsageBudgets(client, input.owner)
         const ordinalResult = await client.query<{ ordinal: number | string }>(`SELECT COALESCE(MAX("ordinal"), -1) + 1 AS "ordinal" FROM "agent_steps" WHERE "turnId" = $1 AND "sessionId" = $2`, [input.owner.turnId, input.owner.sessionId])
         const ordinal = Number(ordinalResult.rows[0]?.ordinal ?? 0)
         const result = await client.query<{ id: string }>(`INSERT INTO "agent_steps"
@@ -77,10 +85,16 @@ export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: Tu
           VALUES ($1, $2, $3, $4, $5, $6, 'streaming', $7, $8::jsonb, $9::jsonb, $10) RETURNING "id"`, [input.stepId, input.owner.sessionId, input.owner.turnId, input.owner.taskId, ordinal, input.attempt, input.inputThroughSequence.toString(), json([...input.consumedInputIds]), json(input.modelProfileSnapshot), input.now])
         if (!result.rows[0]) throw conflict(`step ${input.stepId}`)
         await client.query("COMMIT"); committed = true
-        return { id: result.rows[0].id, ordinal }
+        return Object.assign({ id: result.rows[0].id, ordinal }, sharedRemaining === undefined ? {} : { remainingTurnSteps: sharedRemaining })
       } catch (error: unknown) { if (!committed) await client.query("ROLLBACK").catch(() => undefined); throw error }
       finally { client.release() }
     },
+    startRootStepOrWait: input => startRootStepOrWait(pool, input),
+    startRootBudgetWakeCandidate: input => startRootBudgetWakeCandidate(pool, input),
+    bindRootBudgetWakeCandidate: input => bindRootBudgetWakeCandidate(pool, input),
+    startRootTerminalEvaluation: input => startRootTerminalEvaluation(pool, input),
+    bindRootTerminalEvaluation: input => bindRootTerminalEvaluation(pool, input),
+    appendRootTerminalEvaluationModelStarted: input => appendRootTerminalEvaluationModelStarted(pool, input),
     async updateStep(input): Promise<void> {
       return tenantTransaction(pool, input.owner.userId, async client => {
         if (!await lockOpenSession(client, input.owner)) throw conflict(`step ${input.stepId}`)

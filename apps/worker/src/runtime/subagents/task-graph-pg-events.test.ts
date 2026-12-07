@@ -5,8 +5,53 @@ import { loadTaskGraphCancellationSource } from "./task-graph-pg-supersession.js
 import { taskGraphFingerprint, taskGraphItemId, TASK_GRAPH_SNAPSHOT_VERSION } from "./task-graph-snapshot.js"
 import type { GraphScope } from "./task-graph-pg-state.js"
 import type { TaskGraphEvent } from "../planning/task-graph.js"
+import { ROOT_CHILD_STEP_BUDGET_ENABLED_ENV } from "../turns/turn-engine-root-step-reservations.js"
+
+const rootBudgetMocks = vi.hoisted(() => ({ enforce: vi.fn() }))
+vi.mock("../turns/turn-engine-root-budget.js", async importOriginal => ({
+  ...await importOriginal<typeof import("../turns/turn-engine-root-budget.js")>(),
+  enforceRootStepBudget: rootBudgetMocks.enforce,
+}))
 
 describe("TaskGraph event persistence", () => {
+  it("gates a Root plan before snapshot, event, or dispatch writes", async () => {
+    vi.stubEnv(ROOT_CHILD_STEP_BUDGET_ENABLED_ENV, "true")
+    const calls: string[] = []
+    rootBudgetMocks.enforce.mockImplementationOnce(async (client: unknown, owner: unknown, required: number) => {
+      calls.push("budget")
+      expect(client).toBe(db)
+      expect(owner).toMatchObject({ kind: "turn", userId: "user-1", sessionId: "session-1", turnId: "turn-1",
+        taskId: "root-1", rootTaskId: "root-1" })
+      expect(required).toBe(2)
+    })
+    const db = { query: vi.fn(async (sql: string) => {
+      calls.push(sql)
+      if (sql.startsWith('INSERT INTO "agent_items"')) return { rows: [{ id: taskGraphItemId("root-1") }], rowCount: 1 }
+      if (sql.startsWith('UPDATE "agent_sessions"')) return { rows: [{ eventSequence: "1" }], rowCount: 1 }
+      return { rows: [], rowCount: 1 }
+    }) } as unknown as Pick<pg.PoolClient, "query">
+    const scope: GraphScope = { userId: "user-1", sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1", parentTaskId: "root-1",
+      stepId: "root-step-1", turnLeaseOwner: "turn-owner", turnLeaseVersion: 1, parentLeaseOwner: "root-owner", parentAttemptCount: 1 }
+    try {
+      await writePlanReceipt(db, { scope, state: { revision: 1, nodes: [], appliedEvents: [] },
+        snapshot: { schemaVersion: TASK_GRAPH_SNAPSHOT_VERSION, nodes: [] }, expectedRevision: 0, now: new Date(0),
+        idempotencyKey: "plan-key", fingerprint: taskGraphFingerprint({ expectedRevision: 0, nodes: [] }),
+        receipt: { status: "accepted", revision: 1, nodes: [], readyTaskIds: [] } })
+      expect(calls[0]).toBe("budget")
+      expect(calls.some(call => call.includes('INSERT INTO "agent_items"'))).toBe(true)
+      expect(calls.some(call => call.includes('INSERT INTO "agent_outbox"'))).toBe(true)
+
+      rootBudgetMocks.enforce.mockRejectedValueOnce(new Error("root_shared_steps_exhausted"))
+      const rejected = { query: vi.fn() } as unknown as Pick<pg.PoolClient, "query">
+      await expect(writePlanReceipt(rejected, { scope, state: { revision: 1, nodes: [], appliedEvents: [] },
+        snapshot: { schemaVersion: TASK_GRAPH_SNAPSHOT_VERSION, nodes: [] }, expectedRevision: 0, now: new Date(0),
+        idempotencyKey: "rejected-plan", fingerprint: taskGraphFingerprint({ expectedRevision: 0, nodes: [] }),
+        receipt: { status: "accepted", revision: 1, nodes: [], readyTaskIds: [] } }))
+        .rejects.toThrow("root_shared_steps_exhausted")
+      expect(rejected.query).not.toHaveBeenCalled()
+    } finally { vi.unstubAllEnvs() }
+  })
+
   it("returns persisted event identity and leaves normal plan payloads v1-shaped", async () => {
     const calls: Array<{ sql: string; values?: unknown[] }> = []
     const client = { query: vi.fn(async (sql: string, values?: unknown[]) => {

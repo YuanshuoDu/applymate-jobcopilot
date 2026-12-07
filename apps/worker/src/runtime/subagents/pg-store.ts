@@ -16,6 +16,31 @@ import { recoverExpiredTaskGraphChildren } from "./pg-store-task-graph-deadline-
 import type { AtomicSubagentSpawnFromLeaseInput } from "./types.js"
 import { finishSubagentTask, type FinishSubagentTaskInput } from "./pg-store-finish.js"
 import { recoverExpiredNestedScoutChildren } from "./nested-scout-deadline-recovery.js"
+import { rootChildSharedStepBudgetEnabled } from "../turns/turn-engine-root-step-reservations.js"
+
+const ROOT_TASK_GRAPH_AUTHORITY_REQUIRED = "root_step_budget_task_graph_authority_required"
+const ROOT_TASK_PARENT_LINEAGE_INVALID = "root_step_budget_parent_lineage_invalid"
+
+async function assertGenericTurnRootCreationUsesTaskGraph(
+  client: Pick<pg.PoolClient, "query">,
+  input: Pick<SubagentTaskSpec, "sessionId" | "turnId" | "parentTaskId">,
+): Promise<void> {
+  if (!rootChildSharedStepBudgetEnabled()) return
+  if (input.turnId && !input.parentTaskId) throw new Error(ROOT_TASK_GRAPH_AUTHORITY_REQUIRED)
+  if (!input.parentTaskId) return
+  const result = await client.query<{ id: string; rootTaskId: string | null; parentTaskId: string | null; turnId: string | null }>(
+    `SELECT "id", "rootTaskId", "parentTaskId", "turnId" FROM "sub_agent_tasks"
+      WHERE "id" = $1 AND "sessionId" = $2 AND ($3::text IS NULL OR "turnId" = $3) FOR UPDATE`,
+    [input.parentTaskId, input.sessionId, input.turnId ?? null],
+  )
+  const parent = result.rows[0]
+  if (!parent) throw new Error("Parent task is unavailable")
+  if (parent.id === input.parentTaskId && parent.parentTaskId == null) {
+    if (parent.rootTaskId != null && parent.rootTaskId !== parent.id) throw new Error(ROOT_TASK_PARENT_LINEAGE_INVALID)
+    throw new Error(ROOT_TASK_GRAPH_AUTHORITY_REQUIRED)
+  }
+}
+
 export class PgSubagentTaskStore implements SubagentStore {
   constructor(private readonly pool: PgSubagentPool, private readonly leaseMs = 60_000) {}
   async get(taskId: string, sessionId: string): Promise<SubagentTaskRecord | null> {
@@ -28,6 +53,7 @@ export class PgSubagentTaskStore implements SubagentStore {
       await lockSubagentSession(client, input)
       if (input.turnId) await lockSubagentTurnForWork(client, { sessionId: input.sessionId, userId: input.userId, turnId: input.turnId })
       else if (input.parentTaskId) throw new Error("Subagent child requires an owning Turn")
+      await assertGenericTurnRootCreationUsesTaskGraph(client, input)
       await assertFallbackPlannerRootCanDispatch(client, input)
       return createSubagentTask(client, input, true)
     })
@@ -38,6 +64,7 @@ export class PgSubagentTaskStore implements SubagentStore {
         await client.query(`SELECT set_config('app.user_id', $1, true)`, [input.userId])
         await lockSubagentSession(client, input)
         if (input.turnId) await lockSubagentTurn(client, { sessionId: input.sessionId, userId: input.userId, turnId: input.turnId })
+        await assertGenericTurnRootCreationUsesTaskGraph(client, input)
         const key = spawnKey(input.sessionId, input.spawnIdempotencyKey)
         const existing = await client.query(`SELECT "payload" FROM "agent_outbox" WHERE "topic" = 'agent.subagent.spawn' AND "aggregateId" = $1 AND "idempotencyKey" = $2 FOR UPDATE`, [input.sessionId, key])
         if (existing.rows[0]) {
