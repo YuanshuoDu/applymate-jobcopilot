@@ -173,7 +173,6 @@ describe("Root budget disposable queue pause ownership", () => {
 function disposableDatabaseUrl(): string | null {
   const required = process.env.AGENT_RUNTIME_PG_TEST_REQUIRED === "true"
   const value = process.env.AGENT_RUNTIME_PG_TEST_URL
-  if (process.env.CI === "true" && !required) throw new Error("Root budget process restart PostgreSQL service must be required in CI")
   if (!value || process.env.AGENT_RUNTIME_PG_TEST_DISPOSABLE !== "true") {
     if (required) throw new Error("Root budget process restart requires the dedicated disposable PostgreSQL service")
     return null
@@ -188,7 +187,6 @@ function disposableDatabaseUrl(): string | null {
 function disposableRedisUrl(): string | null {
   const required = process.env.RUN_AGENT_TURN_REDIS_INTEGRATION === "1"
   const value = process.env.AGENT_TURN_REDIS_TEST_URL
-  if (process.env.CI === "true" && !required) throw new Error("Root budget process restart Redis service must be required in CI")
   if (!value || process.env.AGENT_TURN_REDIS_TEST_DISPOSABLE !== "true") {
     if (required) throw new Error("Root budget process restart requires the dedicated disposable Redis service")
     return null

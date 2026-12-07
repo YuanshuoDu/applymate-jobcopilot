@@ -1528,6 +1528,8 @@ jobs:
             "fails before mutation when the prior queue state is paused or unreadable",
             "keeps ownership across ambiguous pause and resume acknowledgements for cleanup retry",
             "reports cleanup failure after the original test error",
+            "projects only fixed process progress and error categories",
+            "maps unknown process errors and output to bounded placeholders",
             "restarts at a durable Root Wait, runs the real child lifecycle, binds one candidate, and dispatches once",
           ])
           const suites = Array.isArray(report?.testResults) ? report.testResults : []
@@ -1543,7 +1545,7 @@ jobs:
             console.error("Root budget process restart witnesses did not all execute and pass without skips.")
             process.exit(1)
           }
-          console.log("Verified all four Root budget process restart witnesses passed without skips.")
+          console.log("Verified all six Root budget process restart witnesses passed without skips.")
           NODE
   agent-native-v3-restart:
     name: Native v3 Objective history restart on disposable PostgreSQL and Redis
