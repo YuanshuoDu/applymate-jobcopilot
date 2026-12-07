@@ -80,8 +80,8 @@ async function transaction<T>(pool: RootBudgetWaitPool, work: (client: pg.PoolCl
 
 async function claimCursor(client: Queryable, ownerId: string, token: string): Promise<Cursor | "busy" | null> {
   const inserted = await client.query<Row>(`INSERT INTO "agent_outbox" ("id", "topic", "aggregateId", "idempotencyKey", "payload", "publishedAt")
-    VALUES ($1, $2, $3, $4, jsonb_build_object('protocolVersion', 1, 'afterTurnId', NULL, 'leaseOwnerId', $5,
-      'leaseToken', $6, 'leaseExpiresAt', clock_timestamp() + INTERVAL '60 seconds'), clock_timestamp())
+    VALUES ($1, $2, $3, $4, jsonb_build_object('protocolVersion', 1, 'afterTurnId', NULL, 'leaseOwnerId', $5::text,
+      'leaseToken', $6::text, 'leaseExpiresAt', clock_timestamp() + INTERVAL '60 seconds'), clock_timestamp())
     ON CONFLICT ("idempotencyKey") DO NOTHING RETURNING "payload"`, [randomUUID(), CURSOR_TOPIC, CURSOR_AGGREGATE, CURSOR_KEY, ownerId, token])
   if (inserted.rows[0]) return { afterTurnId: null, ownerId, token }
   const existing = (await client.query<Row>(`SELECT "topic", "aggregateId", "idempotencyKey", "payload" FROM "agent_outbox"
@@ -95,18 +95,18 @@ async function claimCursor(client: Queryable, ownerId: string, token: string): P
   const expires = parsed.leaseExpiresAt === null ? null : new Date(String(parsed.leaseExpiresAt))
   if (expires && Number.isFinite(expires.getTime()) && expires > checkedAt) return "busy"
   const changed = await client.query(`UPDATE "agent_outbox" SET "payload" = jsonb_build_object('protocolVersion', 1, 'afterTurnId', $1::text,
-    'leaseOwnerId', $2, 'leaseToken', $3, 'leaseExpiresAt', clock_timestamp() + INTERVAL '60 seconds'), "publishedAt" = clock_timestamp(), "lastError" = NULL
-    WHERE "idempotencyKey" = $4 AND "topic" = $5 AND "aggregateId" = $6
+    'leaseOwnerId', $2::text, 'leaseToken', $3::text, 'leaseExpiresAt', clock_timestamp() + INTERVAL '60 seconds'), "publishedAt" = clock_timestamp(), "lastError" = NULL
+    WHERE "idempotencyKey" = $4::text AND "topic" = $5::text AND "aggregateId" = $6::text
       AND ("payload"->>'leaseExpiresAt' IS NULL OR ("payload"->>'leaseExpiresAt')::timestamptz <= clock_timestamp())`,
   [previous.afterTurnId, ownerId, token, CURSOR_KEY, CURSOR_TOPIC, CURSOR_AGGREGATE])
   return changed.rowCount === 1 ? { afterTurnId: previous.afterTurnId, ownerId, token } : null
 }
 async function writeCursor(client: Queryable, held: Cursor, afterTurnId: string | null, release = false): Promise<boolean> {
   const value = await client.query(`UPDATE "agent_outbox" SET "payload" = jsonb_build_object('protocolVersion', 1, 'afterTurnId', $1::text,
-    'leaseOwnerId', CASE WHEN $7 THEN NULL ELSE $2 END, 'leaseToken', CASE WHEN $7 THEN NULL ELSE $3 END,
-    'leaseExpiresAt', CASE WHEN $7 THEN NULL ELSE clock_timestamp() + INTERVAL '60 seconds' END), "publishedAt" = clock_timestamp()
-    WHERE "idempotencyKey" = $4 AND "topic" = $5 AND "aggregateId" = $6
-      AND "payload"->>'leaseOwnerId' = $2 AND "payload"->>'leaseToken' = $3
+    'leaseOwnerId', CASE WHEN $7::boolean THEN NULL ELSE $2::text END, 'leaseToken', CASE WHEN $7::boolean THEN NULL ELSE $3::text END,
+    'leaseExpiresAt', CASE WHEN $7::boolean THEN NULL ELSE clock_timestamp() + INTERVAL '60 seconds' END), "publishedAt" = clock_timestamp()
+    WHERE "idempotencyKey" = $4::text AND "topic" = $5::text AND "aggregateId" = $6::text
+      AND "payload"->>'leaseOwnerId' = $2::text AND "payload"->>'leaseToken' = $3::text
       AND ("payload"->>'leaseExpiresAt')::timestamptz > clock_timestamp()`,
   [afterTurnId, held.ownerId, held.token, CURSOR_KEY, CURSOR_TOPIC, CURSOR_AGGREGATE, release])
   return value.rowCount === 1

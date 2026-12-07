@@ -137,6 +137,25 @@ describe("root-budget-wait-resolver-scheduler", () => {
     expect(f.state.queries.filter(query => query.sql.startsWith('SELECT turn."userId"')).map(query => query.values[0])).toEqual([null, "turn-a", "turn-b", null])
   })
 
+  it("casts every lease value passed into variadic JSON builders to its PostgreSQL type", async () => {
+    const f = fixture()
+    await reconcileRootBudgetWaits(f.pool, options())
+    await reconcileRootBudgetWaits(f.pool, options())
+
+    const statements = f.state.queries.filter(query => query.sql.includes("jsonb_build_object"))
+    expect(statements).toHaveLength(5)
+    expect(statements[0]?.sql).toContain("'leaseOwnerId', $5::text")
+    expect(statements[0]?.sql).toContain("'leaseToken', $6::text")
+    expect(statements[1]?.sql).toContain("CASE WHEN $7::boolean THEN NULL ELSE $2::text END")
+    expect(statements[1]?.sql).toContain("CASE WHEN $7::boolean THEN NULL ELSE $3::text END")
+    expect(statements[2]?.sql).toContain("'leaseOwnerId', $5::text")
+    expect(statements[2]?.sql).toContain("'leaseToken', $6::text")
+    expect(statements[3]?.sql).toContain("'leaseOwnerId', $2::text")
+    expect(statements[3]?.sql).toContain("'leaseToken', $3::text")
+    expect(statements[4]?.sql).toContain("CASE WHEN $7::boolean THEN NULL ELSE $2::text END")
+    expect(statements[4]?.sql).toContain("CASE WHEN $7::boolean THEN NULL ELSE $3::text END")
+  })
+
   it("sets tenant scope only from the DB-discovered owner and advances past one failed wait", async () => {
     const f = fixture({ candidates: [candidate("turn-a"), candidate("turn-b")], waits: { "turn-a": ["wait-a"], "turn-b": ["wait-b"] } })
     const resolvedUsers: string[] = []
