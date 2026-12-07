@@ -289,7 +289,9 @@ describePg("Root terminal native verification receipts on disposable PostgreSQL"
       await client.query("ROLLBACK TO SAVEPOINT native_receipt_wrong_marker_task")
 
       await client.query("SAVEPOINT native_receipt_wrong_parent")
-      await client.query(`UPDATE "sub_agent_tasks" SET "parentTaskId" = $2 WHERE "id" = $1`, [controlTaskId, `foreign-${ids.root}`])
+      const wrongParent = await client.query(`UPDATE "sub_agent_tasks" SET "parentTaskId" = $2 WHERE "id" = $1 RETURNING "id"`,
+        [controlTaskId, sourceTaskId])
+      expect(wrongParent.rowCount).toBe(1)
       await rejectedProjection(client)
       await client.query("ROLLBACK TO SAVEPOINT native_receipt_wrong_parent")
 
