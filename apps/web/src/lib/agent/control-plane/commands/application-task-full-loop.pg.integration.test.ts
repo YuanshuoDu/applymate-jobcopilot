@@ -221,6 +221,13 @@ const describeWithServices = enabled ? describe : describe.skip
 
 const MULTIPART_RUNTIME_OBSERVATION_PREFIX = "REVIEWED_MULTIPART_RUNTIME_OBSERVATION "
 const MULTIPART_RUNTIME_OBSERVATION_LIMIT = 5
+const REVIEW_ISSUANCE_DIAGNOSTIC_PREFIX = "reviewed_application_review_issuance_"
+const REVIEW_ISSUANCE_DIAGNOSTIC_STAGES = new Set([
+  "preflight", "begin", "tenant_context", "source_fence", "session_lock", "session_admission", "turn_lock", "root_lock",
+  "prior_approval", "rejected_task", "rejected_replay", "artifact_context", "application_task", "selected_artifact",
+  "approval_hashes", "stored_approval", "approval_replay", "binding_conflict", "approval_issue", "approval_receipt",
+  "binding_write", "commit",
+])
 
 type Child = ChildProcess & {
   readonly lines: string[]
@@ -232,6 +239,11 @@ type Child = ChildProcess & {
 function captureMultipartRuntimeObservationLine(target: string[], line: string): void {
   if (target.length < MULTIPART_RUNTIME_OBSERVATION_LIMIT
     && line.startsWith(MULTIPART_RUNTIME_OBSERVATION_PREFIX)) target.push(line)
+}
+function reviewIssuanceFailureStage(lines: readonly string[], markerOffset: number): string {
+  const marker = lines.filter(line => line.startsWith(REVIEW_ISSUANCE_DIAGNOSTIC_PREFIX)).slice(markerOffset).at(-1)
+  const stage = marker?.match(/^reviewed_application_review_issuance_(?:denied|exception)=([a-z_]+)$/)?.[1]
+  return stage && REVIEW_ISSUANCE_DIAGNOSTIC_STAGES.has(stage) ? stage : "unavailable"
 }
 type FixtureStats = {
   submitCount: number
@@ -2609,9 +2621,8 @@ async function readReviewedSourceProof(scenario: ReviewedScenario) {
 }
 
 async function issueReviewedWait(scenario: ReviewedScenario, label: string) {
-  const issuanceMarkerPrefix = "reviewed_application_review_issuance_"
   const diagnosticWorker = worker
-  const priorIssuanceMarkerCount = diagnosticWorker?.lines.filter(line => line.startsWith(issuanceMarkerPrefix)).length ?? 0
+  const priorIssuanceMarkerCount = diagnosticWorker?.lines.filter(line => line.startsWith(REVIEW_ISSUANCE_DIAGNOSTIC_PREFIX)).length ?? 0
   const { POST: review } = await import("@/app/api/agent/sessions/[id]/reviewed-application-review/route")
   const { userId, sessionId, jobId, sourceTurnId, token } = scenario
   const response = await review(apiRequest(`/api/agent/sessions/${sessionId}/reviewed-application-review`, token, "POST", {
@@ -2624,9 +2635,7 @@ async function issueReviewedWait(scenario: ReviewedScenario, label: string) {
   const approval = await pollReviewed("reviewed_application_wait_timeout", async () => {
     const turn = await testDb.agentTurn.findFirst({ where: { id: reviewTurnId, sessionId, userId }, select: { status: true, error: true, leaseOwnerId: true } })
     if (turn?.status === "failed") {
-      const marker = diagnosticWorker?.lines.filter(line => line.startsWith(issuanceMarkerPrefix)).slice(priorIssuanceMarkerCount).at(-1)
-      const stage = marker && /^(?:reviewed_application_review_issuance_(?:denied|exception)=)(?:preflight|begin|tenant_context|source_fence|session_lock|session_admission|turn_lock|root_lock|prior_approval|rejected_task|rejected_replay|artifact_context|application_task|selected_artifact|approval_hashes|stored_approval|approval_replay|binding_conflict|approval_issue|approval_receipt|binding_write|commit)$/.test(marker)
-        ? marker.slice(marker.indexOf("=") + 1) : "unavailable"
+      const stage = reviewIssuanceFailureStage(diagnosticWorker?.lines ?? [], priorIssuanceMarkerCount)
       console.info(`reviewed_application_review_issuer_failure_stage=${stage}`)
       throw new Error(`reviewed_application_review_failed: ${diagnosticMachineErrorCode(turn.error) ?? "unknown"}`)
     }
@@ -3591,6 +3600,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     if (!turnQueue) throw new Error("reviewed_turn_queue_unavailable")
     const reviewedWorker = worker, reviewedStdin = reviewedWorker?.stdin
     if (!reviewedWorker || !reviewedStdin) throw new Error("reviewed_worker_command_unavailable")
+    const issuanceMarkerOffset = reviewedWorker.lines.filter(line => line.startsWith(REVIEW_ISSUANCE_DIAGNOSTIC_PREFIX)).length
     cleanup?.(async () => {
       if (exited(reviewedWorker)) return
       reviewedStdin.write("stop-reviewed-wakeups\n")
@@ -3672,6 +3682,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         turnErrorCode: diagnosticMachineErrorCode(review.error) ?? "none", rootRows: roots.length,
         rootStatus: root ? multipartDiagnosticState(root.status, ["queued", "running", "retrying", "waiting", "waiting_for_user", "completed", "failed", "interrupted", "cancelled", "closed"]) : "unavailable",
         rootFailureReasonCode: root ? diagnosticMachineErrorCode(root.failureReason) ?? "none" : "none",
+        reviewIssuanceFailureStage: reviewIssuanceFailureStage(reviewedWorker.lines, issuanceMarkerOffset),
         rootAttemptCount: root?.attemptCount ?? 0, rootLeaseActive: Boolean(root?.leaseOwner || root?.leaseExpiresAt), failedEventCount,
         steps: steps.map(step => ({ ordinal: step.ordinal, attempt: step.attempt,
           status: multipartDiagnosticState(step.status, ["queued", "running", "streaming", "waiting_for_tool", "completed", "failed", "interrupted", "cancelled"]),
