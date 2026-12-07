@@ -58,6 +58,8 @@ const multipartCandidate = { userId: `${ids.user}-multipart`, resumeId: `${ids.r
 const preIntentCandidate = { userId: `${ids.user}-pre-intent`, resumeId: `${ids.resume}-pre-intent`, email: `p${candidateEmail}` }
 const completedFillOrders = ["stop-first", "grant-first"] as const
 type CompletedFillOrder = typeof completedFillOrders[number]
+type CompletedFillOriginalBoundary = "witness" | "turn_wait" | "root" | "filler" | "browser_baseline"
+  | "routes" | "approval_receipt" | "approval_park" | "pre_intent_before" | "terminal" | "pre_intent_after" | "entry_state"
 type ReviewedSourceLabel = "positive" | "denied" | "multipart" | "pre-intent" | CompletedFillOrder
 const completedFillCandidates = {
   "stop-first": { userId: `${ids.user}-stop-first`, resumeId: `${ids.resume}-stop-first`, email: `s${candidateEmail}` },
@@ -2642,13 +2644,15 @@ async function readMultipartWakeDiagnostic(scope: MultipartWakeScope, runtimeWor
   const { userId, sessionId, jobId, applicationTaskId, fillTurnId, rootTaskId, approvalId, priorLeaseVersion } = scope
   const turnScope = { sessionId, turnId: fillTurnId }
   const waitItemId = "agent-wait:approval:" + approvalId
-  const [session, approval, turn] = await Promise.all([
+  const [session, approval, turn, applicationTask] = await Promise.all([
     testDb.agentSession.findFirst({ where: { id: sessionId, userId, source: "application_full_loop" }, select: { status: true } }),
     testDb.agentApproval.findFirst({ where: {
       id: approvalId, userId, sessionId, jobId, taskId: applicationTaskId, turnId: fillTurnId, type: "submit_application",
       turn: { id: fillTurnId, userId, sessionId, rootTaskId },
     }, select: { status: true, toolCallId: true } }),
     testDb.agentTurn.findFirst({ where: { id: fillTurnId, userId, sessionId, rootTaskId }, select: { status: true, error: true } }),
+    testDb.applicationTask.findFirst({ where: { id: applicationTaskId, userId, sessionId, jobId, fillTurnId,
+      fillTurnSessionId: sessionId, fillTurnUserId: userId }, select: { status: true, checkpoint: true, workerTaskId: true } }),
   ])
   if (!session || !approval || !turn) return MULTIPART_WAKE_UNAVAILABLE
 
@@ -2717,6 +2721,15 @@ async function readMultipartWakeDiagnostic(scope: MultipartWakeScope, runtimeWor
     session: {
       status: multipartDiagnosticState(session.status, ["running", "waiting_for_user", "paused", "completed", "failed", "aborted", "archived"]),
       pauseRequested: pauseEvent?.type === "session.pause_requested",
+    },
+    applicationTask: {
+      state: applicationTask ? "exact" : "missing",
+      status: multipartDiagnosticState(applicationTask?.status,
+        ["waiting_for_authorization", "waiting_for_user", "filling", "submitted", "failed", "cancelled"]),
+      checkpoint: multipartDiagnosticState(applicationTask?.checkpoint,
+        ["form_filled", "review_requested", "submission_authorized", "browser_active", "submission_request_started",
+          "submission_uncertain", "submission_verified", "submission_cancelled", "user_takeover"]),
+      workerTaskBound: Boolean(applicationTask?.workerTaskId?.trim()),
     },
     turn: {
       status: checkpoint.turn.status ?? "missing",
@@ -4572,8 +4585,9 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       const terminalWait = reviewedTurnWaitFailure(error)
       const checkpoint = await reviewedWakeupCheckpoint(userId, sessionId, fillTurnId, "agent-wait:approval:" + approvalId)
         .catch(() => ({ snapshotAvailable: false }))
+      const wakeDiagnostic = await captureMultipartWakeDiagnostic(wakeScope, undefined, submitWorker)
       process.stderr.write(`REVIEWED_MULTIPART_TURN_TIMEOUT ${JSON.stringify({ captureStatus, outcome: nativeBound ? "submitted" : "manual",
-        checkpoint: safeReviewedWakeupCheckpoint({ ...checkpoint, terminalWait }) })}\n`)
+        checkpoint: safeReviewedWakeupCheckpoint({ ...checkpoint, terminalWait }), wakeDiagnostic })}\n`)
       throw new Error(terminalWait === "timeout" ? "reviewed_multipart_turn_timeout"
         : terminalWait === "worker_exited" ? "reviewed_multipart_turn_worker_exited" : "reviewed_multipart_turn_unavailable")
     }
@@ -4582,15 +4596,29 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       : "REVIEWED_MULTIPART_HOST_FAIL_CLOSED_ZERO_PRIVATE_REQUESTS\n")
   }, 300_000)
 
-  async function completeReviewedOriginalFill(order: CompletedFillOrder, queue: InstanceType<typeof Queue>) {
+  async function completeReviewedOriginalFill(order: CompletedFillOrder, queue: InstanceType<typeof Queue>, runtimeWorker: Child,
+    reportBoundary: (boundary: CompletedFillOriginalBoundary) => void) {
+    let diagnosticScope: MultipartWakeScope | undefined
+    const rethrowWithDiagnostic = async (error: unknown): Promise<never> => {
+      if (diagnosticScope) {
+        const diagnostic = await captureMultipartWakeDiagnostic(diagnosticScope, undefined, runtimeWorker)
+        try { process.stderr.write(`COMPLETED_FILL_ORIGINAL_DIAGNOSTIC ${JSON.stringify(diagnostic)}\n`) } catch { /* Preserve the original failure. */ }
+      }
+      throw error
+    }
+    reportBoundary("witness")
     const fill = await witnessReviewedFill(order)
     const { userId, sessionId, jobId, applicationTaskId, fillTurnId, approvalId, fillerTaskId, fillerAttemptCount } = fill
+    reportBoundary("turn_wait")
     const pending = await pollReviewed("completed_fill_fixture_original_wait_missing", () => testDb.agentTurn.findFirst({
       where: { id: fillTurnId, userId, sessionId, status: "waiting_for_approval", leaseOwnerId: null, leaseExpiresAt: null },
       select: { rootTaskId: true, finalResponse: true, leaseVersion: true },
     }), 30_000)
     const rootTaskId = pending.rootTaskId
     if (!rootTaskId || pending.finalResponse !== null) throw new Error("completed_fill_fixture_original_root_missing")
+    diagnosticScope = { userId, sessionId, jobId, applicationTaskId, fillTurnId, rootTaskId, approvalId,
+      priorLeaseVersion: pending.leaseVersion }
+    reportBoundary("filler")
     const before = await pollReviewed("completed_fill_fixture_original_filler_missing", async () => {
       const snapshot = await readReviewedFillHistory({ sessionId, turnId: fillTurnId })
       if (snapshot.fillers[0]?.status !== "completed") return null
@@ -4603,13 +4631,16 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       }
       return snapshot
     }, 30_000)
+    reportBoundary("browser_baseline")
     const browserBefore = await requestFixtureStats()
+    reportBoundary("routes")
     const [autoApply, { GET }, { POST }] = await Promise.all([
       import("@/lib/auto-apply"),
       import("@/app/api/agent/sessions/[id]/approvals/[approvalId]/route"),
       import("@/app/api/agent/sessions/[id]/actions/route"),
     ])
     const token = await signedBearer(userId), prefix = "/api/agent/sessions/" + sessionId
+    reportBoundary("approval_receipt")
     const receipt = await GET(apiRequest(prefix + "/approvals/" + approvalId, token, "GET"), {
       params: Promise.resolve({ id: sessionId, approvalId }),
     })
@@ -4632,6 +4663,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     const priorPrivateDispatch = process.env.APPLYMATE_COMPLETED_FILL_PRIVATE_DISPATCH
     process.env.APPLYMATE_COMPLETED_FILL_PRIVATE_DISPATCH = "true"
     try {
+      reportBoundary("approval_park")
       approvalRequest = POST(apiRequest(prefix + "/actions", token, "POST", {
         type: "approval_response", approvalId, decision: "approved", receiptNonce: nonce,
       }), { params: Promise.resolve({ id: sessionId }) }).then(
@@ -4642,9 +4674,14 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         if (status !== undefined) throw new Error("completed_fill_fixture_submit_entry_missing")
         return parkedCalls > 0 ? true : null
       }, 30_000)
-      await assertReviewedPreIntent(fill, browserBefore)
+      reportBoundary("pre_intent_before")
+      await assertReviewedPreIntent(fill, browserBefore).catch(rethrowWithDiagnostic)
+      reportBoundary("terminal")
       const originalFill = await assertReviewedPreIntentTerminal(fill, rootTaskId, pending.leaseVersion, before)
-      await assertReviewedPreIntent(fill, browserBefore)
+        .catch(rethrowWithDiagnostic)
+      reportBoundary("pre_intent_after")
+      await assertReviewedPreIntent(fill, browserBefore).catch(rethrowWithDiagnostic)
+      reportBoundary("entry_state")
       if (parkedCalls !== 1 || status !== undefined || !await queue.isPaused()) {
         throw new Error("completed_fill_fixture_submit_entry_unverified")
       }
@@ -4792,7 +4829,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       worker = selected = spawnFixture("reviewed-completed-fill-worker", order)
       const stagedWorker = selected
       await waitCompletedFillMarker(stagedWorker, "WORKER_READY", 90_000)
-      const { fill, originalFill, token } = await completeReviewedOriginalFill(order, ordinaryQueue)
+      const { fill, originalFill, token } = await completeReviewedOriginalFill(order, ordinaryQueue, stagedWorker,
+        boundary => { stage = "original_fill_" + boundary })
       const { userId, jobId, sessionId, applicationTaskId, fillTurnId, approvalId, sourceTurnId } = fill
 
       stage = "published_delivery"
