@@ -103,7 +103,6 @@ export const ModelResponseSchema = Type.Object({
   text: Type.Optional(Type.String()),
   toolCalls: Type.Array(ModelToolCallSchema),
   usage: Type.Union([ModelUsageSchema, Type.Null()]),
-  usageObservation: Type.Optional(ModelUsageObservationSchema),
   continuationCursor: Type.Union([NonEmptyTextSchema, Type.Null()]),
 }, { $id: 'agent.model.response', additionalProperties: false })
 

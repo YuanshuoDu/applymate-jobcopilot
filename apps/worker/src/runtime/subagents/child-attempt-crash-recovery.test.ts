@@ -135,6 +135,29 @@ describe("child attempt crash recovery evidence decision", () => {
     expect(analyze(webStartRejectedEvidence())).toEqual({ outcome: "retry_candidate", reason: "exact_pre_provider" })
   })
 
+  it("rejects a consistently matching Root identity before retry evidence is considered", () => {
+    const rootIdentity = { ...scope, taskId: scope.rootTaskId }
+    const value = capabilityAbsentEvidence()
+    value.identity = rootIdentity
+    setField(value, "checkpoints", { identity: rootIdentity })
+
+    const result = analyze(value, rootIdentity)
+    expect(result).toMatchObject({ outcome: "hold", reason: "evidence_unavailable", retainBudgetHold: true })
+    expect(result).not.toHaveProperty("resultDigest")
+  })
+
+  it("rejects a consistently matching Root identity before terminal evidence is considered", () => {
+    const rootIdentity = { ...scope, taskId: scope.rootTaskId }
+    const value = terminalEvidence()
+    value.identity = rootIdentity
+    setField(value, "checkpoints", { identity: rootIdentity })
+    value.finishReadbacks = [readback({ identity: rootIdentity })]
+
+    const result = analyze(value, rootIdentity)
+    expect(result).toMatchObject({ outcome: "hold", reason: "evidence_unavailable", retainBudgetHold: true })
+    expect(result).not.toHaveProperty("resultDigest")
+  })
+
   it("never turns caller-constructible retry candidates into an executable decision", () => {
     expect(decideChildAttemptCrashRecovery(scope, capabilityAbsentEvidence()))
       .toMatchObject({ outcome: "hold", reason: "evidence_unavailable", retainBudgetHold: true })

@@ -46,17 +46,29 @@ describe('provider-neutral model protocol', () => {
       outputTokens: { kind: 'known', value: 5 },
       cost: { kind: 'unknown', reason: 'provider_omitted' },
     })).toBe(true)
-    expect(validate(ModelResponseSchema, {
+  })
+
+  it('keeps observations outside the public response and rejects duplicate usage representations', () => {
+    const legacyResponse = {
       schemaVersion: 'agent-harness.v2', provider: request.provider, model: request.model,
-      finishReason: 'stop', text: 'done', toolCalls: [], usage: null,
-      usageObservation: {
-        schemaVersion: MODEL_USAGE_OBSERVATION_SCHEMA_VERSION,
-        inputTokens: { kind: 'known', value: 10 },
-        outputTokens: { kind: 'known', value: 5 },
-        cost: { kind: 'unknown', reason: 'provider_omitted' },
-      },
-      continuationCursor: null,
-    })).toBe(true)
+      finishReason: 'stop', text: 'done', toolCalls: [],
+      usage: { inputTokens: 10, outputTokens: 5, estimatedCostUsd: 0.1 }, continuationCursor: null,
+    }
+    const partialObservation = {
+      schemaVersion: MODEL_USAGE_OBSERVATION_SCHEMA_VERSION,
+      inputTokens: { kind: 'known', value: 10 },
+      outputTokens: { kind: 'known', value: 5 },
+      cost: { kind: 'unknown', reason: 'provider_omitted' },
+    }
+    const conflictingObservation = {
+      schemaVersion: MODEL_USAGE_OBSERVATION_SCHEMA_VERSION,
+      inputTokens: { kind: 'known', value: 11 },
+      outputTokens: { kind: 'known', value: 5 },
+      cost: { kind: 'known', value: 0.1, source: 'adapter_estimate' },
+    }
+    expect(validate(ModelResponseSchema, legacyResponse)).toBe(true)
+    expect(validate(ModelResponseSchema, { ...legacyResponse, usageObservation: partialObservation })).toBe(false)
+    expect(validate(ModelResponseSchema, { ...legacyResponse, usageObservation: conflictingObservation })).toBe(false)
   })
 
   it.each([

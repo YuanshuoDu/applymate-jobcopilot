@@ -48,6 +48,13 @@ describe("child attempt recovery sequence", () => {
     expect(result).toMatchObject({ valid: true, retryCandidate: true, providerMayHaveStarted: false, accountingHoldRequired: false })
   })
 
+  it("rejects a consistently matching Root identity at the direct sequence boundary", () => {
+    const rootIdentity = { ...identity, taskId: identity.rootTaskId }
+    const value = { ...proof(["checkpoint_pre_provider", "provider_capability_absent"], rootIdentity), identity: rootIdentity }
+    const result = classifyChildAttemptCrashRecoverySequence(value, expectation({ identity: rootIdentity }))
+    expect(result).toMatchObject({ valid: false, retryCandidate: false, accountingHoldRequired: true })
+  })
+
   it.each(["unknown", "conflict", "mixed"] as const)("rejects zero-count model evidence in %s state", state => {
     const result = classifyChildAttemptCrashRecoverySequence(proof(["checkpoint_pre_provider", "provider_capability_absent"]), expectation({
       model: { started: 0, completed: 0, failed: 0, effects: 0, state },
