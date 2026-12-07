@@ -409,7 +409,8 @@ const PARKED_SETTLED_APPLY_WEB_PHASES = new Set(["queue_preflight", "receiver_ar
   "worker_start_command", "worker_armed_wait", "post_arm_queue_preflight", "worker_count_check", "complete"])
 const PARKED_SETTLED_APPLY_WORKER_PHASES = new Set(["worker_start_command", "worker_exact_intent", "worker_queue_preflight",
   "worker_guarded_setup", "worker_registration", "worker_last_readiness", "worker_armed_marker", "worker_role_validation",
-  "worker_runtime_modules", "worker_queue_setup", "worker_private_runtime_prepare", "worker_wake_observer",
+  "worker_runtime_modules", "worker_queue_setup", "worker_apply_worker_close", "worker_apply_results_pool",
+  "worker_queue_idle_check", "worker_private_runtime_prepare", "worker_wake_observer",
   "worker_resume_observer", "worker_private_runtime_start", "worker_ready_marker"])
 const PARKED_SETTLED_SHUTDOWN_STAGE_PREFIX = "PARKED_SETTLED_SHUTDOWN_STAGE "
 const PARKED_SETTLED_SHUTDOWN_STAGES = new Set(["shutdown_command", "apply_worker_close", "apply_run", "private_runtime_close",
@@ -2906,6 +2907,11 @@ describe("Parked settled Apply arming diagnostic", () => {
     expect(parkedSettledApplyArmingDiagnostic("receiver_arm_wait", [
       `${PARKED_SETTLED_APPLY_PHASE_PREFIX}worker_exact_intent`,
     ])).toEqual({ webPhase: "receiver_arm_wait", workerPhase: "worker_exact_intent" })
+    for (const phase of ["worker_apply_worker_close", "worker_apply_results_pool", "worker_queue_idle_check"]) {
+      expect(parkedSettledApplyArmingDiagnostic("worker_start_command", [
+        `${PARKED_SETTLED_APPLY_PHASE_PREFIX}${phase}`,
+      ])).toEqual({ webPhase: "worker_start_command", workerPhase: phase })
+    }
     expect(parkedSettledApplyArmingDiagnostic("private detail", [])).toEqual({
       webPhase: "unclassified", workerPhase: "not_observed",
     })
