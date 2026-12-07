@@ -16589,7 +16589,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
           causationId: string | null
           idempotencyKey: string | null; sequence: string; payload: unknown
         }>(`SELECT event."id", event."type", event."actor", event."itemId", event."taskId", event."correlationId",
-            event."idempotencyKey", event."sequence"::text AS "sequence", event."payload"
+            event."causationId", event."idempotencyKey", event."sequence"::text AS "sequence", event."payload"
           FROM "agent_events" AS event JOIN "agent_sessions" AS session
             ON session."id"=event."sessionId" AND session."userId"=$1
           WHERE event."sessionId"=$2 AND event."turnId"=$3 AND event."taskId"=$4
