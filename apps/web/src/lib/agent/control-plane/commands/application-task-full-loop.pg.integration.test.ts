@@ -584,6 +584,11 @@ function parseParkedSettledApplyWorkerPhase(line: unknown): string | null {
   const phase = line.slice(PARKED_SETTLED_APPLY_PHASE_PREFIX.length)
   return PARKED_SETTLED_APPLY_WORKER_PHASES.has(phase) ? phase : null
 }
+function parkedSettledWorkerPhase(lines: readonly string[] | undefined): string {
+  const markers = (lines ?? []).filter(line => line.startsWith(PARKED_SETTLED_APPLY_PHASE_PREFIX))
+  return markers.length === 0 ? "not_observed" : markers.length > 1 ? "ambiguous"
+    : parseParkedSettledApplyWorkerPhase(markers[0]) ?? "invalid"
+}
 function sanitizeParkedSettledApplyWorkerLine(line: string): string {
   if (line.startsWith(PARKED_SETTLED_SHUTDOWN_RESOURCES_PREFIX)) {
     const sample = parseParkedSettledShutdownResources(line)
@@ -654,12 +659,18 @@ function isParkedSettledWorkerMarker(line: string): boolean {
     && (PARKED_SETTLED_RELEASE_STATES.has(line.slice(PARKED_SETTLED_RELEASE_PREFIX.length)) || line === `${PARKED_SETTLED_RELEASE_PREFIX}invalid`)
 }
 function parkedSettledApplyArmingDiagnostic(webPhase: unknown, lines: readonly string[] | undefined) {
-  const markers = (lines ?? []).filter(line => line.startsWith(PARKED_SETTLED_APPLY_PHASE_PREFIX))
-  const workerPhase = markers.length === 0 ? "not_observed" : markers.length > 1 ? "ambiguous"
-    : parseParkedSettledApplyWorkerPhase(markers[0]) ?? "invalid"
   return {
     webPhase: typeof webPhase === "string" && PARKED_SETTLED_APPLY_WEB_PHASES.has(webPhase) ? webPhase : "unclassified",
-    workerPhase,
+    workerPhase: parkedSettledWorkerPhase(lines),
+  }
+}
+function parkedSettledPrivateRuntimeDiagnostic(child: Child | undefined) {
+  return {
+    workerPhase: parkedSettledWorkerPhase(child?.lines),
+    child: !child ? "missing" : child.signalCode !== null ? "signaled"
+      : child.exitCode === null ? "running" : child.exitCode === 0 ? "clean" : "nonzero",
+    stdoutMarkers: smallCount(child?.lines.length ?? 0),
+    stderrMarkers: smallCount(child?.errors.length ?? 0),
   }
 }
 const PARKED_SETTLED_WAKE_DIAGNOSTIC_PREFIX = "PARKED_SETTLED_WAKE_DIAGNOSTIC "
@@ -2847,6 +2858,20 @@ describe("Parked settled Apply arming diagnostic", () => {
       `${PARKED_SETTLED_APPLY_PHASE_PREFIX}worker_registration`,
       `${PARKED_SETTLED_APPLY_PHASE_PREFIX}worker_last_readiness`,
     ])).toEqual({ webPhase: "worker_start_command", workerPhase: "ambiguous" })
+  })
+
+  it("projects a failed private-runtime startup without output details", () => {
+    expect(parkedSettledPrivateRuntimeDiagnostic({ lines: [`${PARKED_SETTLED_APPLY_PHASE_PREFIX}worker_start_command`],
+      errors: [], exitCode: 1, signalCode: null } as Child)).toEqual({
+      workerPhase: "worker_start_command", child: "nonzero", stdoutMarkers: "one", stderrMarkers: "zero",
+    })
+    expect(parkedSettledPrivateRuntimeDiagnostic({ lines: [`${PARKED_SETTLED_APPLY_PHASE_PREFIX}private detail`],
+      errors: ["private error"], exitCode: null, signalCode: null } as unknown as Child)).toEqual({
+      workerPhase: "invalid", child: "running", stdoutMarkers: "one", stderrMarkers: "one",
+    })
+    expect(parkedSettledPrivateRuntimeDiagnostic(undefined)).toEqual({
+      workerPhase: "not_observed", child: "missing", stdoutMarkers: "zero", stderrMarkers: "zero",
+    })
   })
 
   it("collects only known capture and release outcomes and replaces arbitrary marker text", () => {
@@ -9340,6 +9365,10 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       }
       console.log("PARKED_SETTLED_FINAL_ACK_VERIFIED")
     } catch (error: unknown) {
+      if (stage === "private_runtime") {
+        try { console.error("PARKED_SETTLED_PRIVATE_RUNTIME_DIAGNOSTIC "
+          + JSON.stringify(parkedSettledPrivateRuntimeDiagnostic(worker))) } catch {}
+      }
       if (stage === "protected_apply_arming") {
         try {
           console.error("PARKED_SETTLED_APPLY_ARMING_DIAGNOSTIC "
