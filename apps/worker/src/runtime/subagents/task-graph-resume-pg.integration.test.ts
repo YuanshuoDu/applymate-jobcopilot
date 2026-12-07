@@ -16586,6 +16586,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
           .filter((id): id is string => typeof id === "string")
         const seedEvents = await pool!.query<{
           id: string; type: string; actor: string; itemId: string | null; taskId: string | null; correlationId: string
+          causationId: string | null
           idempotencyKey: string | null; sequence: string; payload: unknown
         }>(`SELECT event."id", event."type", event."actor", event."itemId", event."taskId", event."correlationId",
             event."idempotencyKey", event."sequence"::text AS "sequence", event."payload"
