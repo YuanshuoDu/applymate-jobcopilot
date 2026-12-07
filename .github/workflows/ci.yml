@@ -613,24 +613,52 @@ jobs:
             echo 'child_attempt_journal_guard_failed' >&2
             exit 1
           fi
-          if ! pnpm --filter @jobcopilot/worker exec vitest run --no-file-parallelism \
+          TEST_STATUS=0
+          pnpm --filter @jobcopilot/worker exec vitest run --no-file-parallelism \
             src/runtime/subagents/child-attempt-crash-recovery-journal.pg.integration.test.ts \
-            --reporter=json --outputFile.json="$RESULT_PATH" > /dev/null 2>&1; then
-            echo 'child_attempt_journal_tests_failed' >&2
-            exit 1
-          fi
-          node - "$RESULT_PATH" <<'NODE'
+            --reporter=json --outputFile.json="$RESULT_PATH" > /dev/null 2>&1 || TEST_STATUS=$?
+          node - "$RESULT_PATH" "$TEST_STATUS" <<'NODE'
           try {
             const { readFileSync } = require("node:fs")
             const path = require("node:path")
             const report = JSON.parse(readFileSync(process.argv[2], "utf8"))
+            const testStatus = Number(process.argv[3])
             const suites = report.testResults
             const expected = path.resolve(process.env.GITHUB_WORKSPACE, "apps/worker/src/runtime/subagents/child-attempt-crash-recovery-journal.pg.integration.test.ts")
-            if (report.success !== true || report.numTotalTests !== 3 || report.numPassedTests !== 3
-              || report.numFailedTests !== 0 || report.numPendingTests !== 0 || !Array.isArray(suites) || suites.length !== 1
-              || suites[0].name !== expected || suites[0].status !== "passed" || !Array.isArray(suites[0].assertionResults)
-              || suites[0].assertionResults.length !== 3 || suites[0].assertionResults.some(test => test.status !== "passed")) throw new Error()
-            console.log("child_attempt_journal_acl_passed_3")
+            const testLabels = new Map([
+              ["keeps default ACL grants and inherited candidate permissions off both tables", "acl"],
+              ["rejects new and updated self-root rows while retaining historical rows and delete fences", "self_root"],
+              ["has no foreign-key cascade from mutable task history", "history_fk"],
+            ])
+            const category = message => {
+              if (/23514|check constraint/i.test(message)) return "check_constraint"
+              if (/23503|foreign key/i.test(message)) return "foreign_key"
+              if (/42501|permission denied/i.test(message)) return "permission"
+              if (/42P01|42704|does not exist/i.test(message)) return "missing_object"
+              if (/ECONNREFUSED|ETIMEDOUT|timeout|connection/i.test(message)) return "connection"
+              if (/AssertionError|expected|to equal|to be/i.test(message)) return "assertion_mismatch"
+              return "other"
+            }
+            const tests = suites.length === 1 && Array.isArray(suites[0].assertionResults) ? suites[0].assertionResults : []
+            const valid = testStatus === 0 && report.success === true && report.numTotalTests === 3 && report.numPassedTests === 3
+              && report.numFailedTests === 0 && report.numPendingTests === 0 && suites.length === 1
+              && suites[0].name === expected && suites[0].status === "passed" && tests.length === 3
+              && tests.every(test => test.status === "passed")
+            if (!valid) {
+              for (const test of tests.filter(result => result.status !== "passed")) {
+                const label = testLabels.get(test.title) ?? "unknown_case"
+                const failure = Array.isArray(test.failureMessages) ? test.failureMessages.join(" ") : ""
+                console.error(`child_attempt_journal_case_failed:${label}:${test.status === "skipped" ? "not_passed" : category(failure)}`)
+              }
+              for (const suite of suites) {
+                const failure = [suite.message, ...(Array.isArray(suite.failureMessages) ? suite.failureMessages : [])].filter(Boolean).join(" ")
+                if (failure) console.error(`child_attempt_journal_suite_failed:${category(failure)}`)
+              }
+              console.error("child_attempt_journal_report_failed:counts_or_status")
+              process.exitCode = 1
+            } else {
+              console.log("child_attempt_journal_acl_passed_3")
+            }
           } catch {
             console.error("child_attempt_journal_report_failed")
             process.exitCode = 1
