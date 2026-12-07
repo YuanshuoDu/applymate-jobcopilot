@@ -154,21 +154,16 @@ BEGIN
 EXCEPTION WHEN OTHERS THEN
   IF v_diagnostics THEN
     GET STACKED DIAGNOSTICS v_sqlstate = RETURNED_SQLSTATE;
-    IF v_sqlstate = '42501' THEN
-      PERFORM set_config('app.reviewed_fill_handoff_registration_stage', 'sql_permission', true);
-    ELSIF v_sqlstate = '42703' THEN
-      PERFORM set_config('app.reviewed_fill_handoff_registration_stage', 'sql_missing_column', true);
-    ELSIF v_sqlstate = '42P01' THEN
-      PERFORM set_config('app.reviewed_fill_handoff_registration_stage', 'sql_missing_table', true);
-    ELSIF v_sqlstate = '42883' THEN
-      PERFORM set_config('app.reviewed_fill_handoff_registration_stage', 'sql_missing_function', true);
-    ELSIF v_sqlstate LIKE '23%' THEN
-      PERFORM set_config('app.reviewed_fill_handoff_registration_stage', 'sql_constraint', true);
-    ELSIF v_sqlstate LIKE '42%' THEN
-      PERFORM set_config('app.reviewed_fill_handoff_registration_stage', 'sql_name_or_syntax', true);
-    ELSE
-      PERFORM set_config('app.reviewed_fill_handoff_registration_stage', 'sql_other', true);
-    END IF;
+    PERFORM set_config('app.reviewed_fill_handoff_registration_stage', CASE
+      WHEN v_sqlstate = '42501' THEN 'sql_permission' WHEN v_sqlstate = '42703' THEN 'sql_missing_column'
+      WHEN v_sqlstate = '42P01' THEN 'sql_missing_table' WHEN v_sqlstate = '42883' THEN 'sql_missing_function'
+      WHEN v_sqlstate LIKE '23%' THEN 'sql_constraint' WHEN v_sqlstate LIKE '42%' THEN 'sql_name_or_syntax'
+      WHEN v_sqlstate LIKE 'P0%' THEN 'sql_plpgsql_exception' WHEN v_sqlstate LIKE '22%' THEN 'sql_data_exception'
+      WHEN v_sqlstate LIKE '25%' THEN 'sql_transaction_state' WHEN v_sqlstate LIKE '28%' THEN 'sql_authorization'
+      WHEN v_sqlstate LIKE '40%' THEN 'sql_transaction_rollback' WHEN v_sqlstate LIKE '53%' THEN 'sql_resource_error'
+      WHEN v_sqlstate LIKE '55%' THEN 'sql_object_state' WHEN v_sqlstate LIKE '57%' THEN 'sql_operator_intervention'
+      WHEN v_sqlstate LIKE '58%' THEN 'sql_system_error' WHEN v_sqlstate LIKE '0A%' THEN 'sql_feature_not_supported'
+      WHEN v_sqlstate LIKE 'XX%' THEN 'sql_internal_error' ELSE 'sql_other' END, true);
   END IF;
   RETURN false;
 END; $$;

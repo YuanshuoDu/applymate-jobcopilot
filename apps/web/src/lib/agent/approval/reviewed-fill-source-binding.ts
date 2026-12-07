@@ -22,6 +22,12 @@ type SourceBindingDiagnostic = "binding_event_written" | "handoff_outbox_written
   | "owner_registration_rejected_sql_missing_column" | "owner_registration_rejected_sql_missing_table"
   | "owner_registration_rejected_sql_missing_function" | "owner_registration_rejected_sql_constraint"
   | "owner_registration_rejected_sql_name_or_syntax" | "owner_registration_rejected_sql_other"
+  | "owner_registration_rejected_sql_plpgsql_exception" | "owner_registration_rejected_sql_data_exception"
+  | "owner_registration_rejected_sql_transaction_state" | "owner_registration_rejected_sql_authorization"
+  | "owner_registration_rejected_sql_transaction_rollback" | "owner_registration_rejected_sql_resource_error"
+  | "owner_registration_rejected_sql_object_state" | "owner_registration_rejected_sql_operator_intervention"
+  | "owner_registration_rejected_sql_system_error" | "owner_registration_rejected_sql_feature_not_supported"
+  | "owner_registration_rejected_sql_internal_error"
 
 function diagnoseSourceBinding(category: SourceBindingDiagnostic): void {
   if (process.env.NODE_ENV === "test" && process.env.AGENT_REVIEWED_APPROVAL_DIAGNOSTICS === "1") {
@@ -195,7 +201,9 @@ export async function appendReviewedFillSourceBindingInTransaction(
         const categories = new Set(["tenant_context", "active_user", "outbox_payload_read", "outbox_payload_shape",
           "identity_shape", "approval_id", "outbox_rebind", "approval", "task", "binding_event", "owner_row",
           "sql_permission", "sql_missing_column", "sql_missing_table", "sql_missing_function", "sql_constraint",
-          "sql_name_or_syntax", "sql_other"])
+          "sql_name_or_syntax", "sql_other", "sql_plpgsql_exception", "sql_data_exception", "sql_transaction_state",
+          "sql_authorization", "sql_transaction_rollback", "sql_resource_error", "sql_object_state",
+          "sql_operator_intervention", "sql_system_error", "sql_feature_not_supported", "sql_internal_error"])
         const category = registered[0]?.stage
         if (typeof category === "string" && categories.has(category)) {
           diagnoseSourceBinding(`owner_registration_rejected_${category}` as SourceBindingDiagnostic)
