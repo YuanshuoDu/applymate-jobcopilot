@@ -4259,7 +4259,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     return { steps, fillers, executionStarts }
   }
 
-  async function emitPreIntentTerminalDiagnostic(fill: ReviewedFillWitness, turn: { status: string; error: unknown; rootTaskId: string | null }) {
+  async function emitPreIntentTerminalDiagnostic(fill: ReviewedFillWitness, turn: { status: string; error: unknown; rootTaskId: string | null },
+    runtimeObservationLines: readonly string[] | undefined) {
     try {
       const { userId, sessionId, fillTurnId } = fill, rootTaskId = turn.rootTaskId
       const [roots, steps, checkpoint] = await Promise.all([
@@ -4284,14 +4285,14 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         lastStep: step ? multipartDiagnosticState(step.status, ["queued", "streaming", "running", "waiting_for_tool", "waiting_for_approval",
           "waiting_for_user", "completed", "failed", "interrupted", "cancelled"]) : "missing",
         stepErrorCode: diagnosticMachineErrorCode(step?.errorCode) ?? "none", modelStarted,
-        runtimeObservation: multipartRuntimeObservationProjection(preIntentWorker?.runtimeObservationLines),
+        runtimeObservation: multipartRuntimeObservationProjection(runtimeObservationLines),
         checkpoint: safeReviewedWakeupCheckpoint(checkpoint),
       })}\n`)
     } catch { process.stderr.write('REVIEWED_PRE_INTENT_TERMINAL_FAILURE {"diagnostic":"unavailable"}\n') }
   }
 
   async function assertReviewedPreIntentTerminal(fill: ReviewedFillWitness, rootTaskId: string, pendingLeaseVersion: number,
-    before: Awaited<ReturnType<typeof readReviewedFillHistory>>) {
+    before: Awaited<ReturnType<typeof readReviewedFillHistory>>, runtimeObservationLines: readonly string[] | undefined) {
     const { userId, sessionId, jobId, applicationTaskId, fillTurnId, approvalId, artifactHash } = fill
     const scope = { sessionId, turnId: fillTurnId }, waitItemId = "agent-wait:approval:" + approvalId
     const turn = await reviewedTurnTerminal(userId, sessionId, fillTurnId).catch(async (error: unknown) => {
@@ -4301,7 +4302,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         .catch(() => ({ snapshotAvailable: false }))
       throw new Error("reviewed_pre_intent_terminal_timeout; safe checkpoint=" + JSON.stringify({ ...checkpoint, terminalWait }))
     })
-    if (turn.status !== "completed") await emitPreIntentTerminalDiagnostic(fill, turn)
+    if (turn.status !== "completed") await emitPreIntentTerminalDiagnostic(fill, turn, runtimeObservationLines)
     expect(turn.status === "completed", "original Fill terminal status").toBe(true)
     expect(turn.rootTaskId === rootTaskId, "original Fill Root").toBe(true)
     expect(turn.leaseVersion).toBeGreaterThan(pendingLeaseVersion)
@@ -4541,7 +4542,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         return parkedCalls > 0 ? true : null
       }, 30_000)
       await assertReviewedPreIntent(fill, browserBefore)
-      await assertReviewedPreIntentTerminal(fill, rootTaskId, pending.leaseVersion, before)
+      await assertReviewedPreIntentTerminal(fill, rootTaskId, pending.leaseVersion, before, preIntentWorker?.runtimeObservationLines)
       await assertReviewedPreIntent(fill, browserBefore)
       expect(parkedCalls).toBe(1)
       expect(approvalStatus).toBeUndefined()
@@ -4895,7 +4896,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       reportBoundary("pre_intent_before")
       await assertReviewedPreIntent(fill, browserBefore).catch(rethrowWithDiagnostic)
       reportBoundary("terminal")
-      const originalFill = await assertReviewedPreIntentTerminal(fill, rootTaskId, pending.leaseVersion, before)
+      const originalFill = await assertReviewedPreIntentTerminal(fill, rootTaskId, pending.leaseVersion, before, worker?.runtimeObservationLines)
         .catch(rethrowWithDiagnostic)
       reportBoundary("pre_intent_after")
       await assertReviewedPreIntent(fill, browserBefore).catch(rethrowWithDiagnostic)
