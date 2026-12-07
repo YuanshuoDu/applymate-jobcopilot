@@ -1024,13 +1024,25 @@ describeWithPostgres("provider-unknown recovery before Root rebind on disposable
         inputTokens: 17, outputTokens: 5, cost: 0.003 })
       expect(resumed.rows[1]).toMatchObject({ ordinal: 1, status: "streaming" })
       phase = "completion_event_readback"
-      const evidence = await pool.query<{ type: string; count: string }>(`SELECT "type", COUNT(*)::text AS "count" FROM "agent_events"
+      const evidence = await pool.query<{ type: string; count: string; canonicalCount: string; mirrorCount: string }>(`SELECT "type", COUNT(*)::text AS "count",
+          COUNT(*) FILTER (WHERE ("type"='tool_call.started' AND "idempotencyKey"=('turn:' || $2 || ':event:tool-started:' || $4))
+            OR ("type"='tool_call.completed' AND "idempotencyKey"=('turn:' || $2 || ':event:tool-finished:' || $4)))::text AS "canonicalCount",
+          COUNT(*) FILTER (WHERE ("type"='tool_call.started' AND left("idempotencyKey", length('turn:' || $3 || ':tool-lifecycle:' || $4 || ':started:'))
+              = 'turn:' || $3 || ':tool-lifecycle:' || $4 || ':started:')
+            OR ("type"='tool_call.completed' AND left("idempotencyKey", length('turn:' || $3 || ':tool-lifecycle:' || $4 || ':completed:'))
+              = 'turn:' || $3 || ':tool-lifecycle:' || $4 || ':completed:'))::text AS "mirrorCount"
+        FROM "agent_events"
         WHERE "sessionId"=$1 AND "turnId"=$2 AND "taskId"=$3
           AND "type" IN ('model.started', 'model.completed', 'model.usage', 'tool_call.started', 'tool_call.completed', 'tool_call.failed', 'step.completed', 'agent.plan.provider_result_unknown_receipt')
-        GROUP BY "type" ORDER BY "type"`, [sessionId, started.turnId, persisted.rootTaskId])
+        GROUP BY "type" ORDER BY "type"`, [sessionId, started.turnId, persisted.rootTaskId, "completed-discovery-list"])
       const counts = Object.fromEntries(evidence.rows.map(row => [row.type, row.count]))
       expect(counts).toMatchObject({ "model.started": "2", "model.completed": "1", "model.usage": "1",
-        "tool_call.started": "1", "tool_call.completed": "1", "step.completed": "1" })
+        "tool_call.started": "2", "tool_call.completed": "2", "step.completed": "1" })
+      expect(Object.fromEntries(evidence.rows.filter(row => row.type === "tool_call.started" || row.type === "tool_call.completed")
+        .map(row => [row.type, { count: row.count, canonicalCount: row.canonicalCount, mirrorCount: row.mirrorCount }]))).toEqual({
+        "tool_call.started": { count: "2", canonicalCount: "1", mirrorCount: "1" },
+        "tool_call.completed": { count: "2", canonicalCount: "1", mirrorCount: "1" },
+      })
       expect(counts["tool_call.failed"]).toBeUndefined()
       expect(counts["agent.plan.provider_result_unknown_receipt"]).toBeUndefined()
       phase = "step_close_readback"
