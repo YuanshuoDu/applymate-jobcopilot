@@ -84,6 +84,7 @@ const TURN_ENGINE_ERROR_CODES = [
 const SAFE_DIAGNOSTIC_ERROR_CODES = new Set([
   ...TURN_ENGINE_ERROR_CODES,
   "turn_execution_failed",
+  "provider_unavailable",
   "reviewed_application_review_denied",
   "model_execution_failed",
   "application_fill_state_invalid",
@@ -191,6 +192,55 @@ function safeReviewedWakeupCheckpoint(value: unknown): Record<string, unknown> {
   }
 }
 
+function reviewedSourceTurnFailureProjection(input: {
+  waitError: unknown
+  checkpoint: Record<string, unknown>
+  turn: { status?: unknown; error?: unknown } | null
+  root: { status?: unknown; failureReason?: unknown } | null
+  step: { status?: unknown; errorCode?: unknown } | null
+  modelStarted: boolean
+}) {
+  const statuses = ["queued", "in_progress", "waiting_for_dependency", "waiting_for_approval", "waiting_for_user",
+    "interrupted", "cancelled", "failed", "completed"]
+  const stepStatuses = ["queued", "streaming", "running", "waiting_for_tool", "waiting_for_approval", "waiting_for_user",
+    "completed", "failed", "interrupted", "cancelled"]
+  const rootStatuses = ["queued", "running", "retrying", "waiting", "waiting_for_user", "completed", "failed",
+    "interrupted", "cancelled", "closed"]
+  return {
+    waitFailure: reviewedTurnWaitFailure(input.waitError),
+    checkpoint: safeReviewedWakeupCheckpoint({ ...input.checkpoint, terminalWait: reviewedTurnWaitFailure(input.waitError) }),
+    turnStatus: input.turn ? multipartDiagnosticState(input.turn.status, statuses) : "missing",
+    turnErrorCode: diagnosticMachineErrorCode(input.turn?.error) ?? "none",
+    rootStatus: input.root ? multipartDiagnosticState(input.root.status, rootStatuses) : "missing",
+    rootFailureReasonCode: diagnosticMachineErrorCode(input.root?.failureReason) ?? "none",
+    lastStep: input.step ? multipartDiagnosticState(input.step.status, stepStatuses) : "missing",
+    stepErrorCode: diagnosticMachineErrorCode(input.step?.errorCode) ?? "none",
+    modelStarted: input.modelStarted,
+  }
+}
+
+async function emitReviewedSourceTurnFailure(userId: string, sessionId: string, turnId: string, waitError: unknown): Promise<void> {
+  try {
+    const checkpoint = await reviewedWakeupCheckpoint(userId, sessionId, turnId, `source-turn-diagnostic:${turnId}`)
+    const turn = await testDb.agentTurn.findFirst({ where: { userId, sessionId, id: turnId },
+      select: { rootTaskId: true, status: true, error: true } })
+    const rootTaskId = turn?.rootTaskId
+    const [roots, steps] = await Promise.all([
+      rootTaskId ? testDb.subAgentTask.findMany({ where: { id: rootTaskId, rootTaskId, parentTaskId: null, sessionId, turnId,
+        role: "orchestrator", taskType: "root", turn: { is: { id: turnId, sessionId, userId } } }, take: 2,
+        select: { status: true, failureReason: true } }) : Promise.resolve([]),
+      rootTaskId ? testDb.agentStep.findMany({ where: { sessionId, turnId, taskId: rootTaskId }, orderBy: { ordinal: "desc" }, take: 1,
+        select: { id: true, status: true, errorCode: true } }) : Promise.resolve([]),
+    ])
+    const root = roots.length === 1 ? roots[0]! : null
+    const step = steps[0] ?? null
+    const modelStarted = Boolean(root && step && await testDb.agentEvent.count({ where: { sessionId, turnId, taskId: rootTaskId!,
+      itemId: step.id, type: "model.started", actor: "orchestrator" } }))
+    const projection = reviewedSourceTurnFailureProjection({ waitError, checkpoint, turn, root, step, modelStarted })
+    process.stderr.write(`REVIEWED_SOURCE_TURN_BOUNDARY ${JSON.stringify(projection)}\n`)
+  } catch { process.stderr.write("REVIEWED_SOURCE_TURN_BOUNDARY unavailable\n") }
+}
+
 function reviewedPreIntentCheckpointEvidence(error: unknown): string | null {
   const prefix = "reviewed_pre_intent_terminal_timeout; safe checkpoint="
   if (!(error instanceof Error) || !error.message.startsWith(prefix)) return null
@@ -215,6 +265,27 @@ describe("completed Fill integration failure categories", () => {
     expect(reviewedTurnWaitFailure(new Error("reviewed_turn_terminal_timeout"))).toBe("timeout")
     expect(reviewedTurnWaitFailure(new Error("reviewed_turn_terminal_timeout: worker_exited"))).toBe("worker_exited")
     expect(reviewedTurnWaitFailure(new Error("reviewed_turn_terminal_timeout; private detail"))).toBe("other")
+  })
+
+  it("keeps exact source-turn recovery evidence closed and redacts identities and raw errors", () => {
+    const projection = reviewedSourceTurnFailureProjection({
+      waitError: new Error("reviewed_turn_terminal_timeout: worker_exited"),
+      checkpoint: { snapshotAvailable: true, turn: { status: "queued", revision: 3, leaseVersion: 4, leased: false, leaseLive: false },
+        wait: null, wakeup: { eventCount: 0, eventAvailability: "missing", outboxAvailability: "missing", outbox: null },
+        dispatch: { attemptCount: 1, published: true, lastError: null },
+        queue: { paused: false, generation: 1, exactJob: true, state: "active", failureCategory: null, attemptsStarted: 1, attemptsMade: 0 } },
+      turn: { status: "queued", error: "private turn error", rootTaskId: "private-turn" },
+      root: { status: "running", failureReason: "private root reason" },
+      step: { status: "interrupted", errorCode: "provider_unavailable", id: "private-step" },
+      modelStarted: true,
+    })
+    expect(projection).toMatchObject({ waitFailure: "worker_exited", turnStatus: "queued", turnErrorCode: "present",
+      rootStatus: "running", rootFailureReasonCode: "present", lastStep: "interrupted", stepErrorCode: "provider_unavailable",
+      modelStarted: true, checkpoint: { queue: { exactJob: true, state: "active", attemptsStarted: 1 } } })
+    const serialized = JSON.stringify(projection)
+    for (const privateValue of ["private-turn", "private-step", "private turn error", "private root reason"]) {
+      expect(serialized).not.toContain(privateValue)
+    }
   })
 
   it("retains only one exact multipart capture status", () => {
@@ -2486,6 +2557,9 @@ function multipartRuntimeObservationProjection(lines: readonly string[] | undefi
   if (records.length > 4) return { state: "ambiguous" as const }
   const phases = ["state_loader", "fill_preparation_loader", "canonical_execute"], outcomes = ["threw", "returned_failure"]
   const categories = ["unknown", "application_fill_binding_invalid", "application_fill_state_invalid",
+    "model_execution_failed", "provider_unavailable", "runtime_abort_error", "runtime_timeout_error", "runtime_type_error",
+    "runtime_range_error", "runtime_reference_error", "runtime_syntax_error", "runtime_connection_error",
+    "runtime_redis_retry_error", "runtime_redis_reply_error", "runtime_error",
     ...TURN_ENGINE_ERROR_CODES,
     "application_fill_material_unavailable", "turn_not_owned", "turn_goal_missing", "turn_intent_invalid",
     "selected_job_preparation_invalid", "scheduled_automation_context_invalid", "cognitive_agenda_receipt_invalid",
@@ -2507,6 +2581,18 @@ function multipartRuntimeObservationProjection(lines: readonly string[] | undefi
 }
 
 describe("multipart runtime observation projection", () => {
+  it.each(["model_execution_failed", "provider_unavailable", "runtime_abort_error", "runtime_timeout_error", "runtime_type_error",
+    "runtime_range_error", "runtime_reference_error", "runtime_syntax_error", "runtime_connection_error",
+    "runtime_redis_retry_error", "runtime_redis_reply_error", "runtime_error"])(
+    "accepts only closed runtime category %s",
+    category => {
+      const line = MULTIPART_RUNTIME_OBSERVATION_PREFIX + JSON.stringify({ phase: "canonical_execute", outcome: "threw", category })
+      expect(multipartRuntimeObservationProjection([line])).toEqual({
+        state: "observed", observations: [{ phase: "canonical_execute", outcome: "threw", category }],
+      })
+    },
+  )
+
   it.each(TURN_ENGINE_ERROR_CODES)("accepts only closed TurnEngineError code %s", code => {
     const line = MULTIPART_RUNTIME_OBSERVATION_PREFIX + JSON.stringify({
       phase: "canonical_execute", outcome: "threw", category: code,
@@ -2823,7 +2909,12 @@ async function startReviewedSource(label: ReviewedSourceLabel, reportBoundary?: 
   const sourceTurnId = jsonString(await jsonResponse(response), "turnId")
   if (!sourceTurnId) throw new Error("reviewed_source_turn_missing")
   reportBoundary?.("source_turn")
-  const turn = await reviewedTurnTerminal(userId, scope.sessionId, sourceTurnId)
+  let turn: Awaited<ReturnType<typeof reviewedTurnTerminal>>
+  try { turn = await reviewedTurnTerminal(userId, scope.sessionId, sourceTurnId) }
+  catch (error) {
+    try { await emitReviewedSourceTurnFailure(userId, scope.sessionId, sourceTurnId, error) } catch { /* Preserve the source wait failure. */ }
+    throw error
+  }
   if (turn.status !== "completed") throw new Error(`reviewed_source_turn_failed: ${diagnosticMachineErrorCode(turn.error) ?? "unknown"}`)
   expect(turn).toMatchObject({ source: "user", executionMode: "canonical_task_graph", input: { selectedJobPreparation: { jobId: scope.jobId } } })
   reportBoundary?.("source_root")

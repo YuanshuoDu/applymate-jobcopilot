@@ -23,6 +23,42 @@ const createObservation = async (emit: (line: string) => void) =>
 
 describe("multipart runtime failure observation", () => {
   it.each([
+    ["AbortError", "runtime_abort_error"], ["TimeoutError", "runtime_timeout_error"],
+    ["TypeError", "runtime_type_error"], ["RangeError", "runtime_range_error"],
+    ["ReferenceError", "runtime_reference_error"], ["SyntaxError", "runtime_syntax_error"],
+    ["ConnectionError", "runtime_connection_error"], ["MaxRetriesPerRequestError", "runtime_redis_retry_error"],
+    ["ReplyError", "runtime_redis_reply_error"], ["Error", "runtime_error"],
+  ] as const)("projects only the closed runtime error name %s", async (name, category) => {
+    const emit = vi.fn(), failure = Object.assign(new Error("private error body and identity"), { name })
+    const observe = await createObservation(emit)
+    const runtime = await observe.wrapRuntimeFactory(async () => ({ execute: async () => { throw failure } }), sourceState, sourceState)("pool", {})
+    expect(observe.arm(scope)).toBe(true)
+    await expect(runtime.execute({ lease })).rejects.toBe(failure)
+    expect(emit).toHaveBeenCalledWith(expect.stringContaining(`"category":"${category}"`))
+    expect(JSON.stringify(emit.mock.calls)).not.toContain(failure.message)
+  })
+
+  it("keeps unknown error class names private", async () => {
+    const emit = vi.fn(), failure = Object.assign(new Error("private body"), { name: "PrivateSensitiveError" })
+    const observe = await createObservation(emit)
+    const runtime = await observe.wrapRuntimeFactory(async () => ({ execute: async () => { throw failure } }), sourceState, sourceState)("pool", {})
+    expect(observe.arm(scope)).toBe(true)
+    await expect(runtime.execute({ lease })).rejects.toBe(failure)
+    expect(emit).toHaveBeenCalledWith(expect.stringContaining('"category":"unknown"'))
+    expect(JSON.stringify(emit.mock.calls)).not.toContain("PrivateSensitiveError")
+  })
+
+  it("projects the closed provider-unavailable code without its message", async () => {
+    const emit = vi.fn(), failure = Object.assign(new Error("private provider detail"), { code: "provider_unavailable" })
+    const observe = await createObservation(emit)
+    const runtime = await observe.wrapRuntimeFactory(async () => ({ execute: async () => { throw failure } }), sourceState, sourceState)("pool", {})
+    expect(observe.arm(scope)).toBe(true)
+    await expect(runtime.execute({ lease })).rejects.toBe(failure)
+    expect(emit).toHaveBeenCalledWith(expect.stringContaining('"category":"provider_unavailable"'))
+    expect(JSON.stringify(emit.mock.calls)).not.toContain(failure.message)
+  })
+
+  it.each([
     "final_unverified", "step_limit", "model_incomplete", "persistence_conflict", "invalid_output", "budget_exhausted",
     "no_progress", "evidence_missing", "evidence_conflict", "business_precondition_failed", "discovery_memory_overflow",
   ])("projects only the closed canonical error code %s", async code => {

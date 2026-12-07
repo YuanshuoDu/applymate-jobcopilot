@@ -5,6 +5,7 @@ const TURN_ENGINE_ERROR_CODES = new Set([
   "no_progress", "evidence_missing", "evidence_conflict", "business_precondition_failed", "discovery_memory_overflow",
 ])
 const CATEGORIES = new Map([
+  ["model_execution_failed", "model_execution_failed"], ["provider_unavailable", "provider_unavailable"],
   ["application_fill_binding_invalid", "application_fill_binding_invalid"],
   ["application_fill_state_invalid", "application_fill_state_invalid"],
   ["application_fill_material_unavailable", "application_fill_material_unavailable"],
@@ -22,6 +23,13 @@ const CATEGORIES = new Map([
   ["discovery_memory_overflow", "discovery_memory_overflow"],
   ["persistence_conflict", "persistence_conflict"],
 ])
+const ERROR_NAMES = new Map([
+  ["AbortError", "runtime_abort_error"], ["TimeoutError", "runtime_timeout_error"],
+  ["TypeError", "runtime_type_error"], ["RangeError", "runtime_range_error"],
+  ["ReferenceError", "runtime_reference_error"], ["SyntaxError", "runtime_syntax_error"],
+  ["ConnectionError", "runtime_connection_error"], ["MaxRetriesPerRequestError", "runtime_redis_retry_error"],
+  ["ReplyError", "runtime_redis_reply_error"], ["Error", "runtime_error"],
+])
 const SQLSTATES = new Map([
   ["23503", "database_foreign_key_conflict"], ["23505", "database_unique_conflict"],
   ["40001", "database_serialization_failure"], ["40P01", "database_deadlock"],
@@ -34,7 +42,9 @@ function categoryOf(value) {
   if (typeof code === "string" && CATEGORIES.has(code)) return CATEGORIES.get(code)
   const message = value instanceof Error ? value.message : typeof value === "string" ? value : undefined
   if (typeof message === "string" && TURN_ENGINE_ERROR_CODES.has(message)) return "unknown"
-  return CATEGORIES.get(message) ?? "unknown"
+  const known = CATEGORIES.get(message)
+  if (known) return known
+  return value instanceof Error ? ERROR_NAMES.get(value.name) ?? "unknown" : "unknown"
 }
 
 function exactScope(value, expectedUserId) {
