@@ -3615,7 +3615,8 @@ describe("Parked settled synthetic request diagnostic", () => {
       captureDetail: "bound", startAcknowledged: true, receiptObserving: true },
       dispatch: { publication: "published", attempts: "positive", error: "terminal:attempt_already_claimed_or_terminal" },
       queueJob: "active", lifecycle: {
-        applicationTask: { status: "submitted", checkpoint: "submission_verified", workerTaskIdMatches: true, errorCode: "not_applicable" },
+        applicationTask: { status: "submitted", checkpoint: "submission_verified", workerTaskIdMatches: true,
+          errorCode: "not_applicable", uncertaintyCause: "not_applicable" },
         job: { status: "applied", workflowState: "submitted" },
         approval: { status: "consumed", consumed: true, identityMatches: true },
         attempt: { count: "one", state: "submitted", identityMatches: true },
