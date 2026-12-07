@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 
-import { createReviewedFillOwnerLookupProof, createTenantContextProof } from "./tenant-context-proof"
+import { createReviewedFillOwnerLookupProof, createTenantContextProof, reviewedFillOwnerLookupProofConfigured } from "./tenant-context-proof"
 
 const identity = {
   backendPid: 4312,
@@ -19,6 +19,16 @@ describe("tenant context proof", () => {
     await expect(createTenantContextProof("owner-a", 1, identity)).resolves.toBeNull()
     vi.stubEnv("RLS_TENANT_CONTEXT_SIGNING_KEY", "00")
     await expect(createTenantContextProof("owner-a", 1, identity)).resolves.toBeNull()
+  })
+
+  it("preflights the private owner-lookup signing configuration without exposing it", () => {
+    vi.stubEnv("RLS_TENANT_CONTEXT_KEY_ID", "run-key")
+    vi.stubEnv("RLS_TENANT_CONTEXT_SIGNING_KEY", "")
+    expect(reviewedFillOwnerLookupProofConfigured()).toBe(false)
+    vi.stubEnv("RLS_TENANT_CONTEXT_SIGNING_KEY", "ab".repeat(32))
+    expect(reviewedFillOwnerLookupProofConfigured()).toBe(true)
+    vi.stubEnv("RLS_TENANT_CONTEXT_KEY_ID", "not safe")
+    expect(reviewedFillOwnerLookupProofConfigured()).toBe(false)
   })
 
   it("signs a closed assertion bound to the exact database transaction identity", async () => {

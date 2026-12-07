@@ -203,7 +203,7 @@ describe('requireAuth', () => {
 
   it('runs authenticated route work under the exact verified tenant', async () => {
     const order: string[] = []
-    mocks.jwtVerify.mockResolvedValue({ payload: { sub: 'extension-user' } })
+    mocks.jwtVerify.mockResolvedValue({ payload: { sub: 'extension-user', authVersion: 4 } })
     mocks.userFindUnique.mockResolvedValue({ accountStatus: 'active', authVersion: 4, updatedAt })
     mocks.markTenantContextAuthenticated.mockImplementation((userId: string, version: number) => {
       order.push(`authenticated:${userId}:${version}`)
@@ -240,6 +240,24 @@ describe('requireAuth', () => {
 
     const response = await requireAuthWithTenantContext(new Request('http://localhost/api/jobs', {
       headers: { Authorization: 'Bearer expired-extension-token' },
+    }) as never, handler)
+
+    expect(response.status).toBe(401)
+    expect(handler).not.toHaveBeenCalled()
+    expect(mocks.runWithTenantContext).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    { label: 'missing', payload: { sub: 'extension-user' } },
+    { label: 'stale', payload: { sub: 'extension-user', authVersion: 3 } },
+  ])('rejects extension tokens with $label authVersion before route work', async ({ payload }) => {
+    mocks.jwtVerify.mockResolvedValue({ payload })
+    mocks.userFindUnique.mockResolvedValue({ accountStatus: 'active', authVersion: 4, updatedAt })
+    const { requireAuthWithTenantContext } = await import('./api-helpers')
+    const handler = vi.fn(async () => Response.json({ reached: true }))
+
+    const response = await requireAuthWithTenantContext(new Request('http://localhost/api/jobs', {
+      headers: { Authorization: 'Bearer extension-token' },
     }) as never, handler)
 
     expect(response.status).toBe(401)

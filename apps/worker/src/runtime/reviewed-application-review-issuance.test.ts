@@ -151,6 +151,21 @@ function persistDecision(decision: "approved" | "rejected", decidedAt = new Date
 }
 
 describe("issueOrReplayReviewedApplicationReview", () => {
+  it("emits only a closed preflight diagnostic in explicit test mode", async () => {
+    vi.stubEnv("NODE_ENV", "test")
+    vi.stubEnv("AGENT_REVIEWED_APPLICATION_REVIEW_ISSUANCE_DIAGNOSTICS", "1")
+    const output = vi.spyOn(console, "info").mockImplementation(() => undefined)
+    const f = input({ intent: { kind: "invalid" } })
+    try {
+      await expect(issueOrReplayReviewedApplicationReview(f)).resolves.toEqual({ status: "denied" })
+      expect(f.pool.connect).not.toHaveBeenCalled()
+      expect(output).toHaveBeenCalledExactlyOnceWith("reviewed_application_review_issuance_denied=preflight")
+    } finally {
+      output.mockRestore()
+      vi.unstubAllEnvs()
+    }
+  })
+
   it("preserves the typed pause denial immediately after locking the Session", async () => {
     mocks.state.paused = true
     await expect(issueOrReplayReviewedApplicationReview(input())).rejects.toBeInstanceOf(SessionPauseRequestedError)

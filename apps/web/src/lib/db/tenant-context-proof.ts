@@ -15,6 +15,8 @@ export type TenantDatabaseIdentity = Readonly<{
 
 export type SignedTenantContextProof = Readonly<{ payload: string; signature: string }>
 
+type ReviewedFillOwnerLookupSigningConfiguration = Readonly<{ keyId: string; keyHex: string; subtle: SubtleCrypto }>
+
 function privateEnvironment(name: string): string {
   const runtime = globalThis as typeof globalThis & { process?: { env?: Record<string, string | undefined> } }
   return runtime.process?.env?.[name] ?? ""
@@ -82,12 +84,11 @@ export async function createReviewedFillOwnerLookupProof(
   identity: TenantDatabaseIdentity,
   issuedAtMs = Date.now(),
 ): Promise<SignedTenantContextProof | null> {
-  const keyId = privateEnvironment("RLS_TENANT_CONTEXT_KEY_ID")
-  const keyHex = privateEnvironment("RLS_TENANT_CONTEXT_SIGNING_KEY")
-  const subtle = globalThis.crypto?.subtle
+  const signing = reviewedFillOwnerLookupSigningConfiguration()
   if (!OUTBOX_ID_PATTERN.test(outboxId) || !validDatabaseIdentity(identity)
-    || identity.activeRole !== "applymate_candidate" || !KEY_ID_PATTERN.test(keyId) || !/^[a-f0-9]{64}$/.test(keyHex)
-    || !Number.isSafeInteger(issuedAtMs) || issuedAtMs < 0 || !subtle || typeof globalThis.crypto.getRandomValues !== "function") return null
+    || identity.activeRole !== "applymate_candidate" || !signing
+    || !Number.isSafeInteger(issuedAtMs) || issuedAtMs < 0) return null
+  const { keyId, keyHex, subtle } = signing
   const nonceBytes = globalThis.crypto.getRandomValues(new Uint8Array(16))
   const nonce = Array.from(nonceBytes, byte => byte.toString(16).padStart(2, "0")).join("")
   const expiresAtMs = issuedAtMs + PROOF_TTL_MS
@@ -103,4 +104,17 @@ export async function createReviewedFillOwnerLookupProof(
   } catch {
     return null
   }
+}
+
+/** A non-secret preflight so owner lookup can fail before opening a database transaction. */
+export function reviewedFillOwnerLookupProofConfigured(): boolean {
+  return reviewedFillOwnerLookupSigningConfiguration() !== null
+}
+
+function reviewedFillOwnerLookupSigningConfiguration(): ReviewedFillOwnerLookupSigningConfiguration | null {
+  const keyId = privateEnvironment("RLS_TENANT_CONTEXT_KEY_ID")
+  const keyHex = privateEnvironment("RLS_TENANT_CONTEXT_SIGNING_KEY")
+  const subtle = globalThis.crypto?.subtle
+  return KEY_ID_PATTERN.test(keyId) && /^[a-f0-9]{64}$/.test(keyHex) && subtle
+    && typeof globalThis.crypto.getRandomValues === "function" ? { keyId, keyHex, subtle } : null
 }

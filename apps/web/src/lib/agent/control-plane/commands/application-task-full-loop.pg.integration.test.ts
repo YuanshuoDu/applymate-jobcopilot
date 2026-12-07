@@ -1098,6 +1098,7 @@ function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "revi
     REDIS_URL: redisUrl!, AGENT_TURN_REDIS_TEST_URL: redisUrl!,
     AGENT_RUNTIME_PG_TEST_DISPOSABLE: "true", AGENT_RUNTIME_PG_TEST_REQUIRED: "true",
     AGENT_TURN_REDIS_TEST_DISPOSABLE: "true", RUN_AGENT_TURN_REDIS_INTEGRATION: "1",
+    AGENT_REVIEWED_APPLICATION_REVIEW_ISSUANCE_DIAGNOSTICS: mode === "worker" ? "1" : "0",
     CLOAK_PROXY_URL: "http://127.0.0.1:9443", APPLICATION_TASK_FULL_LOOP_SOCKET_PATH: socketPath,
     APPLICATION_TASK_FULL_LOOP_REVIEWED_FILL_SOCKET_PATH: reviewedBridgeSocket,
     APPLICATION_TASK_FULL_LOOP_STAGE_OBSERVER_TEST: mode === "worker" ? "true" : "false",
@@ -2608,6 +2609,9 @@ async function readReviewedSourceProof(scenario: ReviewedScenario) {
 }
 
 async function issueReviewedWait(scenario: ReviewedScenario, label: string) {
+  const issuanceMarkerPrefix = "reviewed_application_review_issuance_"
+  const diagnosticWorker = worker
+  const priorIssuanceMarkerCount = diagnosticWorker?.lines.filter(line => line.startsWith(issuanceMarkerPrefix)).length ?? 0
   const { POST: review } = await import("@/app/api/agent/sessions/[id]/reviewed-application-review/route")
   const { userId, sessionId, jobId, sourceTurnId, token } = scenario
   const response = await review(apiRequest(`/api/agent/sessions/${sessionId}/reviewed-application-review`, token, "POST", {
@@ -2619,7 +2623,13 @@ async function issueReviewedWait(scenario: ReviewedScenario, label: string) {
   const approvalId = `reviewed-application-review:${reviewTurnId}`, waitItemId = `agent-wait:approval:${approvalId}`
   const approval = await pollReviewed("reviewed_application_wait_timeout", async () => {
     const turn = await testDb.agentTurn.findFirst({ where: { id: reviewTurnId, sessionId, userId }, select: { status: true, error: true, leaseOwnerId: true } })
-    if (turn?.status === "failed") throw new Error(`reviewed_application_review_failed: ${diagnosticMachineErrorCode(turn.error) ?? "unknown"}`)
+    if (turn?.status === "failed") {
+      const marker = diagnosticWorker?.lines.filter(line => line.startsWith(issuanceMarkerPrefix)).slice(priorIssuanceMarkerCount).at(-1)
+      const stage = marker && /^(?:reviewed_application_review_issuance_(?:denied|exception)=)(?:preflight|begin|tenant_context|source_fence|session_lock|session_admission|turn_lock|root_lock|prior_approval|rejected_task|rejected_replay|artifact_context|application_task|selected_artifact|approval_hashes|stored_approval|approval_replay|binding_conflict|approval_issue|approval_receipt|binding_write|commit)$/.test(marker)
+        ? marker.slice(marker.indexOf("=") + 1) : "unavailable"
+      console.info(`reviewed_application_review_issuer_failure_stage=${stage}`)
+      throw new Error(`reviewed_application_review_failed: ${diagnosticMachineErrorCode(turn.error) ?? "unknown"}`)
+    }
     return turn?.status === "waiting_for_approval" && turn.leaseOwnerId === null ? testDb.agentApproval.findUnique({ where: { id: approvalId } }) : null
   })
   expect(approval).toMatchObject({ userId, sessionId, jobId, turnId: reviewTurnId, type: "review_application", status: "pending" })

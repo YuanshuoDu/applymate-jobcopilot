@@ -2,7 +2,7 @@ import type { PrismaClient } from "@prisma/client"
 import {
   parseReviewedFillHandoffOutboxRow, REVIEWED_FILL_HANDOFF_TOPIC, type ReviewedFillHandoffOutboxRow,
 } from "@jobcopilot/shared"
-import { createReviewedFillOwnerLookupProof, type TenantDatabaseIdentity } from "@/lib/db/tenant-context-proof"
+import { createReviewedFillOwnerLookupProof, reviewedFillOwnerLookupProofConfigured, type TenantDatabaseIdentity } from "@/lib/db/tenant-context-proof"
 
 export type ReviewedFillHandoffStatus = "queued" | "duplicate" | "deferred" | "terminal"
 export type ReviewedFillDelivery = { row: ReviewedFillHandoffOutboxRow; published: boolean }
@@ -21,7 +21,8 @@ export async function resolveReviewedFillHandoffOwner(
   db: OwnerResolverClient, outboxId: string,
 ): Promise<{ userId: string; authVersion: number } | null> {
   if (!/^[A-Za-z0-9_-]{1,256}$/.test(outboxId)
-    || process.env.RLS_CANDIDATE_ROLE?.trim() !== "applymate_candidate") return null
+    || process.env.RLS_CANDIDATE_ROLE?.trim() !== "applymate_candidate"
+    || !reviewedFillOwnerLookupProofConfigured()) return null
   try {
     return await db.$transaction(async tx => {
       await tx.$executeRawUnsafe('SET LOCAL ROLE "applymate_candidate"')
