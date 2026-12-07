@@ -8015,7 +8015,18 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       if (!constraintHash) throw new Error("reviewed_submit_constraint_hash_missing")
       submitWorkerCommands.write("start-reviewed-wakeups\n")
       await waitLine(worker, "REVIEWED_WAKEUP_CONSUMER_READY")
-      await waitLine(worker, "REVIEWED_MULTIPART_FINAL_HELD", 120_000)
+      try {
+        await waitLine(worker, "REVIEWED_MULTIPART_FINAL_HELD", 120_000)
+      } catch (error) {
+        try {
+          const diagnostic = await captureActiveMultipartTerminalDiagnostic({
+            userId, sessionId, turnId: fillTurnId, rootTaskId: parkedFillRootId,
+            nativeBound: false, workerLines: worker?.lines ?? [], receiverLines: site?.lines ?? [],
+          })
+          console.error("REVIEWED_MULTIPART_FINAL_HOLD_DIAGNOSTIC " + JSON.stringify(diagnostic))
+        } catch { /* The stage observation cannot change the protected outcome. */ }
+        throw error
+      }
       const receiverCommands = site?.stdin
       if (!site || !receiverCommands || exited(site)) throw new Error("reviewed_multipart_receiver_unavailable")
       receiverCommands.write("arm-reviewed-multipart-receiver\n")
@@ -8944,7 +8955,26 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       const verifyRunnableQueueEmpty = async () => {
         const jobs = await queueOperationBeforeDeadline(queue,
           () => queue.getJobs([...RUNNABLE_SYNTHETIC_APPLY_STATES], 0, 0), Date.now() + 10_000)
-        if (jobs.length !== 0) throw new Error("parked_settled_queue_conflict")
+        if (jobs.length !== 0) {
+          try {
+            const sample = await queueOperationBeforeDeadline(queue,
+              () => queue.getJobs([...RUNNABLE_SYNTHETIC_APPLY_STATES], 0, 2), Date.now() + 2_500)
+            const entries = await Promise.all(sample.map(async job => {
+              const state = await job.getState().catch(() => "unknown")
+              return {
+                state: (RUNNABLE_SYNTHETIC_APPLY_STATES as readonly string[]).includes(state) ? state : "other",
+                userMatches: jsonString(job.data, "userId") === userId,
+                sessionMatches: jsonString(job.data, "sessionId") === sessionId,
+                applicationTaskMatches: jsonString(job.data, "applicationTaskId") === applicationTaskId,
+                fillTurnMatches: jsonString(job.data, "fillTurnId") === fillTurnId,
+              }
+            }))
+            console.error("PARKED_SETTLED_QUEUE_CONFLICT_DIAGNOSTIC " + JSON.stringify({
+              sampledCount: entries.length, sampleMayBeTruncated: entries.length === 3, entries,
+            }))
+          } catch { console.error("PARKED_SETTLED_QUEUE_CONFLICT_DIAGNOSTIC unavailable") }
+          throw new Error("parked_settled_queue_conflict")
+        }
       }
       await verifyRunnableQueueEmpty()
       console.log("PARKED_SETTLED_ORIGINAL_DEPENDENCY_CLOSED")
