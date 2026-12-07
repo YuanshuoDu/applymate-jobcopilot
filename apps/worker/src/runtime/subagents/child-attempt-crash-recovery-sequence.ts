@@ -44,6 +44,7 @@ function exact(value: Row, keys: readonly string[]): boolean {
 function sameIdentity(value: unknown, expected: object): boolean {
   const actual = record(value), target = record(expected)
   if (!actual || !target || !exact(actual, IDENTITY_KEYS) || !exact(target, IDENTITY_KEYS)) return false
+  if (actual.taskId === actual.rootTaskId || target.taskId === target.rootTaskId) return false
   return ["userId", "sessionId", "turnId", "rootTaskId", "taskId", "leaseOwnerId", "stepId"].every(key => typeof actual[key] === "string" && actual[key] === target[key])
     && ["taskAttempt", "stepAttempt", "turnLeaseVersion"].every(key => Number.isSafeInteger(actual[key]) && Number(actual[key]) >= (key === "turnLeaseVersion" ? 0 : 1) && actual[key] === target[key])
 }

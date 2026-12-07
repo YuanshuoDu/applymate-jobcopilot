@@ -60,7 +60,7 @@ function identity(value: unknown): Identity | null {
   const item = row(value)
   const keys = ["userId", "sessionId", "turnId", "rootTaskId", "taskId", "taskAttempt", "leaseOwnerId", "stepId", "stepAttempt", "turnLeaseVersion"] as const
   if (!item || !exact(item, keys) || !["userId", "sessionId", "turnId", "rootTaskId", "taskId", "leaseOwnerId", "stepId"].every(key => id(item[key]))
-    || !positive(item.taskAttempt) || !positive(item.stepAttempt) || !nonNegative(item.turnLeaseVersion)) return null
+    || item.taskId === item.rootTaskId || !positive(item.taskAttempt) || !positive(item.stepAttempt) || !nonNegative(item.turnLeaseVersion)) return null
   return item as unknown as Identity
 }
 
