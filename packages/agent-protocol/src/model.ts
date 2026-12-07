@@ -53,6 +53,33 @@ export const ModelUsageSchema = Type.Object({
   estimatedCostUsd: Type.Number({ minimum: 0 }),
 }, { additionalProperties: false })
 
+const ModelUsageUnknownReasonSchema = Type.Union([
+  Type.Literal('provider_omitted'),
+  Type.Literal('usage_not_reported'),
+  Type.Literal('settlement_unobserved'),
+])
+
+const ModelUsageMetricSchema = Type.Union([
+  Type.Object({ kind: Type.Literal('known'), value: Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER }) }, { additionalProperties: false }),
+  Type.Object({ kind: Type.Literal('unknown'), reason: ModelUsageUnknownReasonSchema }, { additionalProperties: false }),
+])
+
+export const MODEL_USAGE_OBSERVATION_SCHEMA_VERSION = 'agent-harness.v2.model-usage-observation.v1' as const
+
+export const ModelUsageObservationSchema = Type.Object({
+  schemaVersion: Type.Literal(MODEL_USAGE_OBSERVATION_SCHEMA_VERSION),
+  inputTokens: ModelUsageMetricSchema,
+  outputTokens: ModelUsageMetricSchema,
+  cost: Type.Union([
+    Type.Object({
+      kind: Type.Literal('known'),
+      value: Type.Number({ minimum: 0, maximum: Number.MAX_VALUE }),
+      source: Type.Literal('adapter_estimate'),
+    }, { additionalProperties: false }),
+    Type.Object({ kind: Type.Literal('unknown'), reason: ModelUsageUnknownReasonSchema }, { additionalProperties: false }),
+  ]),
+}, { additionalProperties: false })
+
 export const ModelRequestSchema = Type.Object({
   schemaVersion: SchemaVersionSchema,
   provider: IdSchema,
@@ -87,5 +114,6 @@ export type ModelMessage = Static<typeof ModelMessageSchema>
 export type ModelCapabilities = Static<typeof ModelCapabilitiesSchema>
 export type ModelToolCall = Static<typeof ModelToolCallSchema>
 export type ModelUsage = Static<typeof ModelUsageSchema>
+export type ModelUsageObservation = Static<typeof ModelUsageObservationSchema>
 export type ModelRequest = Static<typeof ModelRequestSchema>
 export type ModelResponse = Static<typeof ModelResponseSchema>

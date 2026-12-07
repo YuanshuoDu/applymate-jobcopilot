@@ -13,6 +13,7 @@ import type { HarnessModelRuntime } from "./harness-model.js"
 import { defaultAuthorization, modelWithUsage as createModelWithUsage, type UsageAuthorization, type UsageAuthorizer } from "./canonical-turn-runtime-model.js"
 import { createHarnessModelRuntime, type HarnessFetch } from "./harness-model.js"
 import type { TurnLease } from "./turns/lease.js"
+import { runModelStep } from "./turns/turn-engine-model.js"
 
 const lease: TurnLease = {
   turnId: "turn-1",
@@ -401,6 +402,31 @@ describe("canonical turn runtime usage model", () => {
     expect(settlements.get("anthropic")).toHaveBeenCalledWith(expect.objectContaining({
       status: "success", inputTokens: 3, outputTokens: 4, estimatedCostUsd: expect.any(Number),
     }))
+  })
+
+  it("keeps the production v0 root result and settlement on the legacy usage stream", async () => {
+    const fetcher: HarnessFetch = vi.fn(async () => fittingFallbackResponse())
+    const harness = createHarnessModelRuntime({
+      primary: { provider: "anthropic", model: "claude-sonnet-5", apiKey: "fixture-key" },
+      allowEnvironmentFallbacks: false,
+      fetch: fetcher,
+    })
+    const settlement = vi.fn()
+    const wrapped = modelWithUsage(harness, lease, async () => ({ start: async () => null, settle: settlement }))
+
+    const result = await runModelStep(wrapped, request())
+
+    if (!result.usage) throw new Error("legacy root usage was dropped")
+    const reportedCost = result.usage.estimatedCostUsd
+    expect(result).toMatchObject({ text: "Fitting fallback", finishReason: "stop", usage: {
+      inputTokens: 3, outputTokens: 4, estimatedCostUsd: expect.any(Number),
+    } })
+    expect(reportedCost).toBeGreaterThan(0)
+    expect(settlement).toHaveBeenCalledOnce()
+    expect(settlement).toHaveBeenCalledWith({
+      status: "success", inputTokens: 3, outputTokens: 4, estimatedCostUsd: reportedCost,
+    })
+    expect(fetcher).toHaveBeenCalledOnce()
   })
 
   it("settles failed-route usage before rerouting and keeps its buffered output private", async () => {
