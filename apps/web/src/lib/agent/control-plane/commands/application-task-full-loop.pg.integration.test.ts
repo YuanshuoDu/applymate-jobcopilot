@@ -139,6 +139,14 @@ function diagnosticSubmissionErrorCode(value: unknown): string {
   return "present"
 }
 
+function diagnosticSubmissionUncertaintyCause(value: unknown): string {
+  if (value === null || value === undefined) return "none"
+  if (typeof value !== "string") return "present"
+  const marker = " Original error: "
+  const separator = value.indexOf(marker)
+  return separator < 0 ? "generic_uncertainty" : diagnosticSubmissionErrorCode(value.slice(separator + marker.length))
+}
+
 const SAFE_SUBMIT_OUTBOX_ERROR_CATEGORIES = [
   "queue_delivery_or_ack_failed",
   "terminal:invalid_intent_payload",
@@ -1320,6 +1328,12 @@ function spawnParkedSettledCommandParser(): Child {
   return child
 }
 
+function spawnPausedStdinShutdownProbe(): Child {
+  const code = "process.stdout.write('PROBE_READY\\n'); process.stdin.setEncoding('utf8'); "
+    + "process.stdin.on('data', () => { process.stdin.pause(); process.stdout.write('PROBE_SHUTDOWN_PAUSED\\n') })"
+  return spawn(process.execPath, ["-e", code], { stdio: ["pipe", "pipe", "pipe"] }) as Child
+}
+
 function waitChildOutput(child: Child, expected: string, timeoutMs: number): Promise<string> {
   return new Promise((resolveOutput, rejectOutput) => {
     let output = ""
@@ -1354,6 +1368,25 @@ describe("fixture process join semantics", () => {
       expect(exited(child)).toBe(false)
       await expect(stopFixture(child, { closeInput: true, requireGraceful: true, timeoutMs: 5_000,
         onOutcome: outcome => outcomes.push(outcome) })).resolves.toBeUndefined()
+      expect(outcomes).toEqual(["graceful"])
+      expect(child.exitCode).toBe(0)
+      expect(child.signalCode).toBeNull()
+    } finally {
+      if (!exited(child)) { child.kill("SIGKILL"); await waitExit(child, 1_000) }
+    }
+  })
+
+  it("joins after a shutdown handler pauses stdin when the parent ends the input", async () => {
+    const child = spawnPausedStdinShutdownProbe(), output: string[] = [], outcomes: FixtureJoinOutcome[] = []
+    child.stdout?.setEncoding("utf8")
+    child.stdout?.on("data", chunk => output.push(String(chunk)))
+    try {
+      await expect(waitChildOutput(child, "PROBE_READY", 5_000)).resolves.toContain("PROBE_READY")
+      const paused = waitChildOutput(child, "PROBE_SHUTDOWN_PAUSED", 5_000)
+      await expect(stopFixture(child, { closeInput: true, requireGraceful: true, timeoutMs: 5_000,
+        onOutcome: outcome => outcomes.push(outcome) })).resolves.toBeUndefined()
+      await expect(paused).resolves.toContain("PROBE_SHUTDOWN_PAUSED")
+      expect(output.join("")).toContain("PROBE_SHUTDOWN_PAUSED")
       expect(outcomes).toEqual(["graceful"])
       expect(child.exitCode).toBe(0)
       expect(child.signalCode).toBeNull()
@@ -2824,7 +2857,7 @@ type ParkedSettledSyntheticDiagnostic = Readonly<{
   dispatch: Readonly<{ publication: string; attempts: string; error: string }>
   queueJob: string
   lifecycle: Readonly<{
-    applicationTask: Readonly<{ status: string; checkpoint: string; workerTaskIdMatches: boolean | null; errorCode: string }>
+    applicationTask: Readonly<{ status: string; checkpoint: string; workerTaskIdMatches: boolean | null; errorCode: string; uncertaintyCause: string }>
     job: Readonly<{ status: string; workflowState: string }>
     approval: Readonly<{ status: string; consumed: boolean | null; identityMatches: boolean | null }>
     attempt: Readonly<{ count: string; state: string; identityMatches: boolean | null }>
@@ -2915,6 +2948,9 @@ function projectParkedSettledLifecycle(
       : taskIdentity === false ? "mismatch" : taskRows.state,
     checkpoint: taskIdentity === true ? diagnosticState(taskRows.row?.checkpoint, PARKED_SETTLED_TASK_CHECKPOINTS, "none")
       : taskIdentity === false ? "mismatch" : taskRows.state,
+    uncertaintyCause: taskIdentity === true && taskRows.row?.status === "waiting_for_user"
+      && taskRows.row?.checkpoint === "submission_uncertain" ? diagnosticSubmissionUncertaintyCause(taskRows.row.error)
+      : taskIdentity === false ? "mismatch" : taskRows.state === "one" ? "not_applicable" : taskRows.state,
     workerTaskIdMatches: taskIdentity === true
       ? typeof taskRows.row?.workerTaskId === "string" ? taskRows.row.workerTaskId === scope.workerTaskId
         : taskRows.row?.workerTaskId === null ? false : null
@@ -3705,6 +3741,28 @@ describe("Parked settled synthetic request diagnostic", () => {
     expect(project([])).toBe("missing")
     expect(project([{ ...task, checkpoint: "worker_failed" }])).toBe("not_applicable")
     expect(project([{ ...task, status: "filling" }])).toBe("not_applicable")
+  })
+
+  it("projects only a safe uncertainty cause for the exact claimed submit", () => {
+    const task = { id: scope.applicationTaskId, userId: scope.userId, jobId: scope.jobId, sessionId: scope.sessionId,
+      fillTurnId: scope.fillTurnId, fillTurnSessionId: scope.sessionId, fillTurnUserId: scope.userId,
+      workerTaskId: scope.workerTaskId, status: "waiting_for_user", checkpoint: "submission_uncertain" }
+    const project = (error: unknown) => projectParkedSettledSyntheticDiagnostic({ scope, queueResumeReturned: true,
+      receiverLines: [], workerLines: [], readback: readback(emptyDatabase({
+        applicationTask: available([{ ...task, error }]),
+      }), null) }).lifecycle.applicationTask.uncertaintyCause
+    expect(project(null)).toBe("none")
+    expect(project("The existing uncertainty message")).toBe("generic_uncertainty")
+    expect(project("The existing uncertainty message Original error: submission_scope_mismatch"))
+      .toBe("submission_scope_mismatch")
+    const privateDiagnostic = projectParkedSettledSyntheticDiagnostic({ scope, queueResumeReturned: true, receiverLines: [], workerLines: [],
+      readback: readback(emptyDatabase({ applicationTask: available([{ ...task,
+        error: "The existing uncertainty message Original error: private provider detail" }]) }), null) })
+    expect(privateDiagnostic.lifecycle.applicationTask.uncertaintyCause).toBe("present")
+    expect(JSON.stringify(privateDiagnostic)).not.toContain("private provider detail")
+    expect(projectParkedSettledSyntheticDiagnostic({ scope, queueResumeReturned: true, receiverLines: [], workerLines: [],
+      readback: readback(emptyDatabase({ applicationTask: available([{ ...task, status: "filling", error: "private error" }]) }), null),
+    }).lifecycle.applicationTask.uncertaintyCause).toBe("not_applicable")
   })
 
   it("reports only bounded transport markers without inferring their scope", () => {
@@ -7929,7 +7987,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       expect(receiptNonce.length).toBeGreaterThan(20)
       const fillWorker = worker
       if (!fillWorker) throw new Error("reviewed_fill_worker_unavailable_before_submit")
-      await stopFixture(fillWorker, { requireGraceful: true })
+      await stopFixture(fillWorker, { closeInput: true, requireGraceful: true })
       expect(fillWorker.exitCode).toBe(0)
       expect(await testDb.agentTurn.findFirstOrThrow({ where: { id: fillTurnId, userId, sessionId },
         select: { status: true, leaseOwnerId: true, leaseStartedAt: true, leaseExpiresAt: true } }))
