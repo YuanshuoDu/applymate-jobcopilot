@@ -123,6 +123,25 @@ function diagnosticMachineErrorCode(value: unknown): string | null {
   return typeof value === "string" && SAFE_DIAGNOSTIC_ERROR_CODES.has(value) ? value : "present"
 }
 
+const SAFE_WAKE_DIAGNOSTIC_ERROR_CODES = new Set([
+  "processing_error", "schema_invalid_payload", "outbox_scope_mismatch", "event_lineage_mismatch",
+  "item_lineage_mismatch", "tool_lineage_mismatch", "turn_revision_conflict", "wait_scope_mismatch",
+])
+
+function diagnosticWakeErrorCode(value: unknown): string {
+  if (value === null || value === undefined) return "none"
+  return typeof value === "string" && SAFE_WAKE_DIAGNOSTIC_ERROR_CODES.has(value) ? value : "present"
+}
+
+describe("multipart wake error projection", () => {
+  it("exposes only the bounded durable wake failure codes", () => {
+    expect(diagnosticWakeErrorCode("processing_error")).toBe("processing_error")
+    expect(diagnosticWakeErrorCode("wait_scope_mismatch")).toBe("wait_scope_mismatch")
+    expect(diagnosticWakeErrorCode(null)).toBe("none")
+    expect(diagnosticWakeErrorCode("private transport prose")).toBe("present")
+  })
+})
+
 const SAFE_SUBMISSION_ERROR_CODES = new Set([
   "browser_412", "browser_failed", "browser_manual", "idempotency_conflict", "idempotency_replay", "invalid_input",
   "invalid_state", "not_found", "provider_error", "provider_invalid_response", "reviewed_submission_adapter_unavailable",
@@ -5454,7 +5473,7 @@ async function readMultipartWakeDiagnostic(scope: MultipartWakeScope, runtimeWor
     wake: {
       recorded: Boolean(wake),
       outbox: !wakeOutbox ? "missing" : wakeOutbox.published ? "published" : wakeOutbox.lastError ? "errored" : "pending",
-      errorCode: diagnosticMachineErrorCode(wakeOutbox?.lastError) ?? "none",
+      errorCode: diagnosticWakeErrorCode(wakeOutbox?.lastError),
     },
     requeuedByApproval: Boolean(resumed),
     dispatch: !resumed ? "not_requeued" : !checkpoint.dispatch ? "missing" : checkpoint.dispatch.published ? "published" : "pending",
