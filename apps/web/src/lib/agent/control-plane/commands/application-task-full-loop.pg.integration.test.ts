@@ -8281,6 +8281,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       const parkedFillRoot = await testDb.subAgentTask.findFirstOrThrow({ where: { id: parkedFillRootId, rootTaskId: parkedFillRootId,
         sessionId, turnId: fillTurnId, parentTaskId: null, role: "orchestrator", taskType: "root", session: { userId } } })
       expect(parkedFillRoot).toMatchObject({ status: "waiting", leaseOwner: null, leaseExpiresAt: null })
+      const wakeScope: MultipartWakeScope = { userId, sessionId, jobId, applicationTaskId, fillTurnId, rootTaskId: parkedFillRootId,
+        approvalId: submit.id, priorLeaseVersion: parkedFillTurn.leaseVersion }
       const after = await pollReviewed("reviewed_letter_exact_browser_readback_missing", async () => {
         const stats = await requestFixtureStats()
         return stats.reviewedMaterialExactCount > before.reviewedMaterialExactCount ? stats : null
@@ -8330,11 +8332,14 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         await waitLine(worker, "REVIEWED_MULTIPART_FINAL_HELD", 120_000)
       } catch (error) {
         try {
-          const diagnostic = await captureActiveMultipartTerminalDiagnostic({
-            userId, sessionId, turnId: fillTurnId, rootTaskId: parkedFillRootId, jobId, applicationTaskId, approvalId: submit.id,
-            nativeBound: false, workerLines: worker?.lines ?? [], receiverLines: site?.lines ?? [],
-          })
+          const [diagnostic, wake] = await Promise.all([
+            captureActiveMultipartTerminalDiagnostic({ userId, sessionId, turnId: fillTurnId, rootTaskId: parkedFillRootId,
+              jobId, applicationTaskId, approvalId: submit.id, nativeBound: false,
+              workerLines: worker?.lines ?? [], receiverLines: site?.lines ?? [] }),
+            captureMultipartWakeDiagnostic(wakeScope, undefined, worker),
+          ])
           console.error("REVIEWED_MULTIPART_FINAL_HOLD_DIAGNOSTIC " + JSON.stringify(diagnostic))
+          console.error("REVIEWED_MULTIPART_FINAL_WAKE_DIAGNOSTIC " + JSON.stringify(wake))
         } catch { /* The stage observation cannot change the protected outcome. */ }
         throw error
       }
