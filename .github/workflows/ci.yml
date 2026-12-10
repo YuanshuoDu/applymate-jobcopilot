@@ -1595,6 +1595,7 @@ jobs:
             "rolls back an over-budget initial two-child TaskGraph plan without durable side effects",
             "rejects a strict legacy child create when no validated TaskGraph anchor exists",
             "rejects malformed Root wait manifests and cross-Turn root references in PostgreSQL",
+            "reuses only the exact Root Step ID and keeps start and agenda event IDs distinct",
           ])
           const suites = Array.isArray(report?.testResults) ? report.testResults : []
           const assertions = suites.length === 1 && basename(suites[0]?.name ?? "") === "root-child-shared-step-budget.pg.integration.test.ts"
@@ -1603,12 +1604,12 @@ jobs:
           const titles = assertions.map(test => test?.title)
           const passed = assertions.length === expected.size && titles.every(title => expected.has(title))
             && new Set(titles).size === expected.size && assertions.every(test => test?.status === "passed")
-          if (report?.success !== true || !passed || report.numPassedTests !== 4
+          if (report?.success !== true || !passed || report.numPassedTests !== 5
             || report.numFailedTests !== 0 || report.numPendingTests !== 0) {
             console.error("Shared Root child Step budget PostgreSQL witnesses did not all execute and pass without skips.")
             process.exit(1)
           }
-          console.log("Verified all four shared Root child Step budget PostgreSQL witnesses passed without skips.")
+          console.log("Verified all five shared Root child Step budget PostgreSQL witnesses passed without skips.")
           NODE
       - name: Verify production Root budget Wait races and scheduler discovery on disposable PostgreSQL
         env:
