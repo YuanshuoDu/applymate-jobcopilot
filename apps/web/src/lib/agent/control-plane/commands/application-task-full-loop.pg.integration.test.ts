@@ -162,7 +162,7 @@ function safeReviewedWakeupCheckpoint(value: unknown): Record<string, unknown> {
   const count = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= 100_000 ? value : null
   const turn = jsonRecord(checkpoint.turn), wait = jsonRecord(checkpoint.wait)
   const wakeup = jsonRecord(checkpoint.wakeup), dispatch = jsonRecord(checkpoint.dispatch), queue = jsonRecord(checkpoint.queue)
-  const outbox = jsonRecord(wakeup?.outbox)
+  const outbox = jsonRecord(wakeup?.outbox), turnDlq = jsonRecord(checkpoint.turnDlq)
   const processorOutcome = jsonRecord(queue?.processorOutcome)
   return {
     snapshotAvailable: true,
@@ -184,6 +184,10 @@ function safeReviewedWakeupCheckpoint(value: unknown): Record<string, unknown> {
       lastError: category(dispatch.lastError, ["schema_invalid_payload", "outbox_scope_mismatch", "event_lineage_mismatch",
         "item_lineage_mismatch", "tool_lineage_mismatch", "turn_revision_conflict", "wait_scope_mismatch",
         "processing_error", "turn_dispatch_lineage_mismatch", "queue_add_failed"]) } : null,
+    turnDlq: turnDlq ? { state: category(turnDlq.state, ["missing", "ambiguous", "invalid", "exact"]),
+      reasonCode: category(turnDlq.reasonCode, ["schema_invalid_payload", "max_retries_exhausted"]),
+      errorCode: category(turnDlq.errorCode, ["invalid_payload", "turn_execution_error", "cognitive_agenda_resume_fence_invalid",
+        "lease_not_available", "lease_lost"]), attemptsMade: count(turnDlq.attemptsMade) } : null,
     queue: queue ? { paused: typeof queue.paused === "boolean" ? queue.paused : null, generation: count(queue.generation),
       exactJob: typeof queue.exactJob === "boolean" ? queue.exactJob : null,
       state: category(queue.state, [...ALL_QUEUE_STATES, "identity_mismatch", "missing"]),
@@ -311,6 +315,8 @@ describe("completed Fill integration failure categories", () => {
       wakeup: { eventCount: 1, nextRevision: 6, eventAvailability: "redacted", outboxAvailability: "missing",
         outbox: { attemptCount: 2, published: false, lastError: "processing_error", payload: "discarded-detail" } },
       dispatch: { attemptCount: 0, published: false, lastError: "queue_add_failed", payload: "discarded-detail" },
+      turnDlq: { state: "exact", reasonCode: "max_retries_exhausted", errorCode: "turn_execution_error", attemptsMade: 5,
+        payload: "discarded-detail" },
       queue: { paused: false, generation: 0, exactJob: true, state: "failed", failureCategory: "lease_not_available",
         attemptsStarted: 1, attemptsMade: 1, jobId: "discarded-detail",
         processorOutcome: { state: "exact", status: "dead_lettered", reasonCode: "max_retries_exhausted", private: "discarded-detail" } } })
@@ -319,6 +325,7 @@ describe("completed Fill integration failure categories", () => {
       wakeup: { eventCount: 1, nextRevision: 6, eventAvailability: "redacted", outboxAvailability: "missing",
         outbox: { attemptCount: 2, published: false, lastError: "processing_error" } },
       dispatch: { attemptCount: 0, published: false, lastError: "queue_add_failed" },
+      turnDlq: { state: "exact", reasonCode: "max_retries_exhausted", errorCode: "turn_execution_error", attemptsMade: 5 },
       queue: { paused: false, generation: 0, exactJob: true, state: "failed", failureCategory: "lease_not_available",
         attemptsStarted: 1, attemptsMade: 1,
         processorOutcome: { state: "exact", status: "dead_lettered", reasonCode: "max_retries_exhausted", reason: null } } })
@@ -2435,7 +2442,7 @@ describe("ApplicationTask exact wakeup job diagnostic", () => {
 
 async function reviewedWakeupCheckpoint(userId: string, sessionId: string, turnId: string, waitItemId: string) {
   const outboxSelect = { payload: true, attemptCount: true, publishedAt: true, lastError: true } as const
-  const [turn, wait, wakeEvents, dispatch] = await Promise.all([
+  const [turn, wait, wakeEvents, dispatch, turnDlqRows] = await Promise.all([
     testDb.agentTurn.findFirst({ where: { userId, sessionId, id: turnId },
       select: { status: true, revision: true, leaseVersion: true, leaseOwnerId: true, leaseExpiresAt: true } }),
     testDb.agentItem.findFirst({ where: { sessionId, turnId, id: waitItemId, type: "approval_request" },
@@ -2444,6 +2451,8 @@ async function reviewedWakeupCheckpoint(userId: string, sessionId: string, turnI
       take: 2, select: { id: true, payload: true } }),
     testDb.agentOutbox.findFirst({ where: { aggregateId: sessionId, topic: "agent.turn.dispatch",
       idempotencyKey: `turn-dispatch:${turnId}` }, select: outboxSelect }),
+    testDb.agentOutbox.findMany({ where: { aggregateId: turnId, topic: "agent.turn.dlq" }, take: 2,
+      select: { aggregateId: true, topic: true, idempotencyKey: true, payload: true } }),
   ])
   if (!turn) return { snapshotAvailable: false }
   const wakeEvent = wakeEvents.length === 1 ? wakeEvents[0] : undefined
@@ -2475,6 +2484,8 @@ async function reviewedWakeupCheckpoint(userId: string, sessionId: string, turnI
     turnQueue?.isPaused(),
   ])
   const payload = jsonRecord(dispatch?.payload), jobPayload = jsonRecord(job?.data)
+  const turnDlq = multipartTurnDlqProjection(turnDlqRows, { turnId, sessionId,
+    ownerId: typeof payload?.ownerId === "string" ? payload.ownerId : "" })
   const exactJob = job !== undefined && job.id === jobId && job.name === "turn"
     && payload?.turnId === turnId && payload.sessionId === sessionId && typeof payload.ownerId === "string" && payload.ownerId.trim() !== ""
     && jobPayload?.turnId === turnId && jobPayload.sessionId === sessionId && jobPayload.ownerId === payload.ownerId
@@ -2491,6 +2502,7 @@ async function reviewedWakeupCheckpoint(userId: string, sessionId: string, turnI
       eventAvailability: availability(wakeEvent?.payload),
       outboxAvailability: availability(jsonRecord(wake?.payload)?.payload), outbox: summarize(wake) },
     dispatch: dispatchSummary,
+    turnDlq,
     queue: { paused: queuePaused ?? null, generation, exactJob,
       state: queueState, failureCategory: exactJob && queueState === "failed" ? reviewedWakeupJobFailure(job.failedReason) : null,
       attemptsStarted: exactJob ? count(job.attemptsStarted) : null, attemptsMade: exactJob ? count(job.attemptsMade) : null,
