@@ -4522,6 +4522,10 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       }), 30_000)
       const { rootTaskId } = pending
       if (!rootTaskId || pending.finalResponse !== null) throw new Error("reviewed_pre_intent_original_fill_missing")
+      const observationScope = JSON.stringify({ userId, sessionId, fillTurnId, applicationTaskId, rootTaskId, approvalId })
+      if (!reviewedWorker.stdin) throw new Error("reviewed_pre_intent_worker_command_unavailable")
+      reviewedWorker.stdin.write(`arm-reviewed-multipart-runtime-observation ${observationScope}\n`)
+      await waitLine(reviewedWorker, "REVIEWED_MULTIPART_RUNTIME_OBSERVATION_ARMED")
       const before = await pollReviewed("reviewed_pre_intent_filler_completion_missing", async () => {
         const snapshot = await readReviewedFillHistory({ sessionId, turnId: fillTurnId })
         return snapshot.fillers[0]?.status === "completed" ? snapshot : null

@@ -321,7 +321,7 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, 
   })
   let bootstrap
   const multipartGate = reviewedSubmit ? reviewedMultipartFinalGate(userId, say) : undefined,
-    observer = createMultipartRuntimeObserver(reviewedSubmit, userId, say, createCanonicalTurnRuntime,
+    observer = createMultipartRuntimeObserver(reviewedSubmit || reviewedPreIntent, userId, say, createCanonicalTurnRuntime,
       loadCanonicalTurnState, loadApplicationFillPreparation)
   await withCloakContext(userId, async page => {
     const response = await page.goto("https://boards.greenhouse.io/example/jobs/1")
