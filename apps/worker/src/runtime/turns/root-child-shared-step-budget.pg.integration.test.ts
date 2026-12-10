@@ -9,6 +9,7 @@ import { TASK_GRAPH_TEMPLATES } from "../subagents/task-graph-template-definitio
 import { taskGraphItemId } from "../subagents/task-graph-snapshot.js"
 import { defaultSubagentPolicy, type PgSubagentPool, type SubagentPolicy } from "../subagents/types.js"
 import type { TaskGraphScheduleInput } from "../subagents/task-graph-command-port.js"
+import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION } from "../planning/task-graph-verification.js"
 import { createPgTurnEngineStore } from "./turn-engine-store.js"
 import { TurnEngine } from "./turn-engine.js"
 import { cognitiveAgendaReceiptIdempotencyKey } from "./cognitive-agenda-receipt.js"
@@ -29,6 +30,11 @@ const FIXTURE_MODEL_PROFILE = {
   provider: "fixture", model: "fixture-model", nativeTools: true, structuredOutput: true, streaming: true, continuationCursor: false,
   supportsParallelTools: false, supportsStreamingToolArgs: true, supportsReasoningSummary: true, supportsResponseContinuation: false,
   supportsProviderConversation: false, supportsBackgroundResponse: false, maxContextTokens: null, maxOutputTokens: null, costClass: "low" as const,
+}
+const TYPED_SCOUT_VERIFICATION: NonNullable<TaskGraphScheduleInput["proposal"]["nodes"][number]["verification"]> = {
+  schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION,
+  role: "scout",
+  criteria: [{ id: "candidate-count", check: { kind: "candidate_count_gte", minimum: 1 } }],
 }
 
 function rootStepFixtureIdFactory(turnId: string, rootStepId: string): (scoped: string) => string {
@@ -135,8 +141,8 @@ describePg("shared Root and child Step budget on disposable PostgreSQL", () => {
       expect(await hasProductionAgenda(fixture!)).toBe(true)
       const before = await sideEffectSnapshot(fixture!)
       const receipt = await fixture!.commandPort.appendAndSchedule(planInput(fixture!, [
-        { key: "planned-scout-a", templateId: "scout", goal: "Search for current roles A", successCriteria: ["Persist relevant results"], dependsOn: [] },
-        { key: "planned-scout-b", templateId: "scout", goal: "Search for current roles B", successCriteria: ["Persist relevant results"], dependsOn: [] },
+        { key: "planned-scout-a", templateId: "scout", goal: "Search for current roles A", successCriteria: ["Persist relevant results"], dependsOn: [], verification: TYPED_SCOUT_VERIFICATION },
+        { key: "planned-scout-b", templateId: "scout", goal: "Search for current roles B", successCriteria: ["Persist relevant results"], dependsOn: [], verification: TYPED_SCOUT_VERIFICATION },
       ]))
 
       expect(receipt).toMatchObject({ status: "accepted", revision: 1, nodes: [
@@ -161,8 +167,8 @@ describePg("shared Root and child Step budget on disposable PostgreSQL", () => {
       expect(await hasProductionAgenda(fixture!)).toBe(true)
       const before = await sideEffectSnapshot(fixture!)
       await expect(fixture!.commandPort.appendAndSchedule(planInput(fixture!, [
-        { key: "planned-scout-a", templateId: "scout", goal: "Search for current roles A", successCriteria: ["Persist relevant results"], dependsOn: [] },
-        { key: "planned-scout-b", templateId: "scout", goal: "Search for current roles B", successCriteria: ["Persist relevant results"], dependsOn: [] },
+        { key: "planned-scout-a", templateId: "scout", goal: "Search for current roles A", successCriteria: ["Persist relevant results"], dependsOn: [], verification: TYPED_SCOUT_VERIFICATION },
+        { key: "planned-scout-b", templateId: "scout", goal: "Search for current roles B", successCriteria: ["Persist relevant results"], dependsOn: [], verification: TYPED_SCOUT_VERIFICATION },
       ]))).rejects.toMatchObject({ code: "budget_exhausted", metric: "steps", limit: 4, used: 1, attempted: 5 })
 
       expect(await sideEffectSnapshot(fixture!)).toEqual(before)
