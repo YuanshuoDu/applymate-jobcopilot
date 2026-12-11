@@ -160,7 +160,13 @@ describePg("Root budget Wait production transactions on disposable PostgreSQL", 
 
     const before = await productionBudget(pool!, fixture)
     expect(before.usedSteps + before.childFirstSteps + before.rootContinuations + 2).toBeLessThanOrEqual(before.stepLimit)
-    for (let ordinal = 0; ordinal < 3; ordinal++) {
+    // Step ordinals are unique across this Turn, including the Root's persisted Steps.
+    const latestStep = await pool!.query<{ ordinal: number | string }>(`SELECT COALESCE(MAX("ordinal"), -1) AS "ordinal"
+      FROM "agent_steps" WHERE "sessionId" = $1 AND "turnId" = $2`, [fixture.sessionId, fixture.turnId])
+    const lastOrdinal = Number(latestStep.rows[0]?.ordinal)
+    if (!Number.isSafeInteger(lastOrdinal) || lastOrdinal < 2) throw new Error("Budget fixture Root Step ordinals are unavailable")
+    for (let offset = 1; offset <= 3; offset++) {
+      const ordinal = lastOrdinal + offset
       await pool!.query(`INSERT INTO "agent_steps"
         ("id", "sessionId", "turnId", "taskId", "ordinal", "attempt", "status", "inputThroughSequence", "consumedInputIds", "modelProfileSnapshot", "startedAt", "completedAt")
         VALUES ($1, $2, $3, $4, $5, 1, 'completed', 0, '[]'::jsonb, $6::jsonb, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
