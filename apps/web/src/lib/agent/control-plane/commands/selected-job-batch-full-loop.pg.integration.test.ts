@@ -139,6 +139,128 @@ function plain(value: unknown): Record<string, unknown> | null {
   } catch { return null }
 }
 
+type PersistedRootToolItem = Readonly<{
+  id: string; stepId: string | null; taskId: string | null; type: string; status: string; content: unknown;
+}>
+type ExpectedPlanNode = Readonly<{ key: string; templateId: string; dependsOn: readonly string[] }>
+
+async function readOwnedRootToolItems(turnId: string, rootTaskId: string): Promise<PersistedRootToolItem[]> {
+  const [session, turn, root] = await Promise.all([
+    db.agentSession.findFirst({ where: { id: sessionId, userId }, select: { id: true, userId: true } }),
+    db.agentTurn.findFirst({ where: { id: turnId, sessionId, userId }, select: { id: true, rootTaskId: true } }),
+    db.subAgentTask.findFirst({ where: { id: rootTaskId, sessionId, turnId, rootTaskId, parentTaskId: null },
+      select: { id: true, role: true, taskType: true } }),
+  ])
+  expect(session !== null && session.id === sessionId && session.userId === userId).toBe(true)
+  expect(turn !== null && turn.id === turnId && turn.rootTaskId === rootTaskId).toBe(true)
+  expect(root !== null && root.id === rootTaskId && root.role === "orchestrator" && root.taskType === "root").toBe(true)
+  if (!session || !turn || !root) throw new Error("Selected Job batch plan owner scope was unavailable")
+  return db.agentItem.findMany({ where: { sessionId, turnId, taskId: rootTaskId, type: { in: ["tool_call", "tool_result"] } },
+    select: { id: true, stepId: true, taskId: true, type: true, status: true, content: true } })
+}
+
+function expectPlanCallIds(items: readonly PersistedRootToolItem[], expectedIds: readonly string[]): void {
+  const calls = items.filter(item => item.type === "tool_call").map(item => ({ item, content: plain(item.content) }))
+    .filter(value => value.content?.toolName === "agent.plan")
+  expect(calls).toHaveLength(expectedIds.length)
+  const callIds = calls.map(value => value.content?.toolCallId)
+  expect(callIds.every(id => typeof id === "string" && id.length > 0)).toBe(true)
+  const presentIds = callIds.filter((id): id is string => typeof id === "string")
+  expect(new Set(presentIds).size).toBe(presentIds.length)
+  for (const expectedId of expectedIds) expect(presentIds).toContain(expectedId)
+}
+
+function uniquePlanCallAndResult(items: readonly PersistedRootToolItem[], rootTaskId: string, toolCallId: string) {
+  const calls = items.filter(item => item.type === "tool_call").map(item => ({ item, content: plain(item.content) }))
+    .filter(value => value.content?.toolName === "agent.plan" && value.content.toolCallId === toolCallId)
+  expect(calls).toHaveLength(1)
+  if (calls.length !== 1 || !calls[0]?.content) throw new Error("Selected Job batch plan call identity was not unique")
+  const results = items.filter(item => item.type === "tool_result").map(item => ({ item, content: plain(item.content) }))
+    .filter(value => value.content?.toolCallId === toolCallId)
+  expect(results).toHaveLength(1)
+  if (results.length !== 1 || !results[0]?.content) throw new Error("Selected Job batch plan result identity was not unique")
+  const call = calls[0], result = results[0]
+  expect(call.item.taskId === rootTaskId).toBe(true)
+  expect(result.item.taskId === rootTaskId).toBe(true)
+  expect(typeof call.item.stepId).toBe("string")
+  expect(result.item.stepId === call.item.stepId).toBe(true)
+  expect(call.content.toolCallId === toolCallId).toBe(true)
+  expect(call.content.status).toBe(call.item.status)
+  expect(result.content.toolCallId === toolCallId).toBe(true)
+  return { call: call.content, callItem: call.item, result: result.content, resultItem: result.item }
+}
+
+function expectPlanProposal(call: Record<string, unknown>, expectedRevision: number, expectedNodes: readonly ExpectedPlanNode[]) {
+  const input = plain(call.input)
+  expect(input?.expectedRevision).toBe(expectedRevision)
+  const rawNodes = input?.nodes
+  expect(Array.isArray(rawNodes)).toBe(true)
+  if (!Array.isArray(rawNodes)) throw new Error("Selected Job batch plan input nodes were unavailable")
+  expect(rawNodes).toHaveLength(expectedNodes.length)
+  const nodes = rawNodes.map(plain)
+  expect(nodes.every(node => node !== null)).toBe(true)
+  if (nodes.some(node => node === null)) throw new Error("Selected Job batch plan input node was invalid")
+  expect(nodes.map(node => ({ key: node!.key, templateId: node!.templateId, dependsOn: node!.dependsOn }))).toEqual(expectedNodes)
+  return input
+}
+
+function expectRejectedPlanReceipt(pair: ReturnType<typeof uniquePlanCallAndResult>): void {
+  expect(pair.call.status).toBe("failed")
+  expect(pair.call.errorCode).toBe("selected_job_batch_plan_invalid")
+  expect(pair.resultItem.status).toBe("failed")
+  expect(pair.result.errorCode).toBe("selected_job_batch_plan_invalid")
+  expect(plain(pair.result.output)).toMatchObject({ code: "selected_job_batch_plan_invalid" })
+}
+
+function expectAcceptedPlanReceipt(
+  pair: ReturnType<typeof uniquePlanCallAndResult>,
+  expectedKeys: readonly string[],
+  expectedReadyKeys: readonly string[],
+  expectedRevision: number,
+  graphNodes: readonly Record<string, unknown>[],
+): Record<string, unknown> {
+  expect(pair.call.status).toBe("completed")
+  expect(pair.call.errorCode).toBeNull()
+  expect(pair.resultItem.status).toBe("completed")
+  expect(pair.result.errorCode).toBeNull()
+  const output = plain(pair.result.output)
+  expect(output?.status).toBe("accepted")
+  expect(output?.revision).toBe(expectedRevision)
+  const rawNodes = output?.nodes
+  expect(Array.isArray(rawNodes)).toBe(true)
+  if (!Array.isArray(rawNodes)) throw new Error("Selected Job batch plan receipt nodes were unavailable")
+  expect(rawNodes).toHaveLength(expectedKeys.length)
+  const nodes = rawNodes.map(plain)
+  expect(nodes.every(node => node !== null)).toBe(true)
+  if (nodes.some(node => node === null)) throw new Error("Selected Job batch plan receipt node was invalid")
+  const receiptNodes = nodes as Record<string, unknown>[]
+  const receiptKeys = receiptNodes.map(node => node.key)
+  expect(receiptKeys.every(key => typeof key === "string")).toBe(true)
+  expect(new Set(receiptKeys).size).toBe(receiptKeys.length)
+  for (const key of expectedKeys) expect(receiptKeys).toContain(key)
+  const taskIds = receiptNodes.map(node => node.taskId)
+  expect(taskIds.every(id => typeof id === "string" && id.length > 0)).toBe(true)
+  expect(new Set(taskIds).size).toBe(taskIds.length)
+  for (const node of receiptNodes) {
+    const graphMatches = graphNodes.filter(graphNode => graphNode.key === node.key)
+    expect(graphMatches).toHaveLength(1)
+    expect(node.taskId === graphMatches[0]?.taskId).toBe(true)
+    const expectedStatus = expectedReadyKeys.includes(String(node.key)) ? "queued" : "waiting"
+    expect(node.status).toBe(expectedStatus)
+  }
+  const readyTaskIds = output?.readyTaskIds
+  expect(Array.isArray(readyTaskIds)).toBe(true)
+  if (!Array.isArray(readyTaskIds)) throw new Error("Selected Job batch plan ready task IDs were unavailable")
+  expect(readyTaskIds).toHaveLength(expectedReadyKeys.length)
+  expect(readyTaskIds.every(id => typeof id === "string")).toBe(true)
+  expect(new Set(readyTaskIds).size).toBe(readyTaskIds.length)
+  const expectedReadyTaskIds = expectedReadyKeys.map(key => receiptNodes.find(node => node.key === key)?.taskId)
+  expect(expectedReadyTaskIds.every(id => typeof id === "string")).toBe(true)
+  for (const taskId of expectedReadyTaskIds) expect(readyTaskIds.includes(taskId)).toBe(true)
+  if (!output) throw new Error("Selected Job batch plan receipt was unavailable")
+  return output
+}
+
 const DIAGNOSTIC_STATUSES = ["queued", "in_progress", "waiting_for_user", "waiting_for_approval", "running", "retrying", "waiting", "streaming", "started", "completed", "failed", "interrupted", "cancelled", "closed"] as const
 const DIAGNOSTIC_ROLES = ["orchestrator", "writer", "reviewer", "scout", "analyst", "prepare", "auditor"] as const
 const DIAGNOSTIC_SUMMARY_ROLES = ["orchestrator", "writer", "reviewer", "other"] as const
@@ -385,40 +507,38 @@ describeWithServices("selected-job batch production full-loop", () => {
     expect(atBarrier.binding?.selectedJobIds).toEqual(selectedJobIds)
     expect(atBarrier.binding?.source).toEqual({ sessionId, sourceTurnId, rootTaskId: sourceRootId, graphItemId: sourceGraphId, graphRevision: 1 })
     expect(atBarrier.turn?.rootTaskId).toBeTruthy()
-
-    const events = await db.agentItem.findMany({ where: { sessionId, turnId, type: { in: ["tool_call", "tool_result"] } },
-      select: { type: true, content: true } })
-    const calls = events.filter(item => item.type === "tool_call").map(item => plain(item.content)).filter((item): item is Record<string, unknown> => item !== null)
-    const results = new Map(events.filter(item => item.type === "tool_result").map(item => plain(item.content))
-      .filter((item): item is Record<string, unknown> => item !== null).map(item => [String(item.toolCallId), item]))
-    const batchPlanCalls = calls.filter(call => call.toolName === "agent.plan")
-    const rejectedPlan = batchPlanCalls.find(call => call.status === "failed" && call.errorCode === "selected_job_batch_plan_invalid")
-    expect(rejectedPlan).toBeDefined()
-    const rejectedInput = plain(rejectedPlan?.input)
-    const rejectedNodes = Array.isArray(rejectedInput?.nodes) ? rejectedInput.nodes.map(plain).filter((node): node is Record<string, unknown> => node !== null) : []
     const slot1 = selectedJobBatchTemplatesForSlot(SELECTED_JOB_BATCH_SLOT_IDS[0])!
     const slot2 = selectedJobBatchTemplatesForSlot(SELECTED_JOB_BATCH_SLOT_IDS[1])!
-    const crossedDependency = [slot1, slot2].some((reviewerSlot, index) => {
-      const otherWriterSlot = index === 0 ? slot2 : slot1
-      const reviewerNode = rejectedNodes.find(node => node.templateId === reviewerSlot.reviewerTemplateId)
-      const otherWriter = rejectedNodes.find(node => node.templateId === otherWriterSlot.writerTemplateId)
-      return typeof otherWriter?.key === "string" && Array.isArray(reviewerNode?.dependsOn)
-        && reviewerNode.dependsOn.length === 1 && reviewerNode.dependsOn[0] === otherWriter.key
-    })
-    expect(crossedDependency).toBe(true)
-    const acceptedBatchPlans = batchPlanCalls.filter(call => call.status === "completed" && call.errorCode === null
-      && plain(results.get(String(call.toolCallId))?.output)?.status === "accepted")
-    expect(batchPlanCalls).toHaveLength(2)
-    expect(acceptedBatchPlans).toHaveLength(1)
-    const acceptedPlanOutput = plain(results.get(String(acceptedBatchPlans[0]?.toolCallId))?.output)
-    const admissionRevision = acceptedPlanOutput?.revision
+    const crossSlotPlanNodes: ExpectedPlanNode[] = [
+      { key: "writer-slot-1", templateId: slot1.writerTemplateId, dependsOn: [] },
+      { key: "writer-slot-2", templateId: slot2.writerTemplateId, dependsOn: [] },
+      { key: "reviewer-slot-1", templateId: slot1.reviewerTemplateId, dependsOn: ["writer-slot-2"] },
+      { key: "reviewer-slot-2", templateId: slot2.reviewerTemplateId, dependsOn: ["writer-slot-1"] },
+    ]
+    const initialPlanNodes: ExpectedPlanNode[] = [
+      { key: "writer-slot-1", templateId: slot1.writerTemplateId, dependsOn: [] },
+      { key: "writer-slot-2", templateId: slot2.writerTemplateId, dependsOn: [] },
+      { key: "reviewer-slot-1", templateId: slot1.reviewerTemplateId, dependsOn: ["writer-slot-1"] },
+      { key: "reviewer-slot-2", templateId: slot2.reviewerTemplateId, dependsOn: ["writer-slot-2"] },
+    ]
+    const batchRootTaskId = atBarrier.turn?.rootTaskId
+    if (typeof batchRootTaskId !== "string") throw new Error("Selected Job batch Turn has no canonical Root")
+    const barrierPlanItems = await readOwnedRootToolItems(turnId, batchRootTaskId)
+    expectPlanCallIds(barrierPlanItems, ["batch-plan-cross-slot", "batch-plan-valid"])
+    const crossSlotPlan = uniquePlanCallAndResult(barrierPlanItems, batchRootTaskId, "batch-plan-cross-slot")
+    expectRejectedPlanReceipt(crossSlotPlan)
+    expectPlanProposal(crossSlotPlan.call, 0, crossSlotPlanNodes)
+    const initialPlan = uniquePlanCallAndResult(barrierPlanItems, batchRootTaskId, "batch-plan-valid")
+    expectPlanProposal(initialPlan.call, 0, initialPlanNodes)
+    const acceptedPlanOutput = plain(initialPlan.result.output)
     expect(acceptedPlanOutput?.status).toBe("accepted")
+    const admissionRevision = acceptedPlanOutput?.revision
     if (typeof admissionRevision !== "number" || !Number.isSafeInteger(admissionRevision)) {
       throw new Error("Accepted batch plan did not return an integer revision")
     }
     expect(admissionRevision).toBe(1)
 
-    const graph = await db.agentItem.findFirst({ where: { sessionId, turnId, taskId: atBarrier.turn?.rootTaskId, type: "task_graph" },
+    const graph = await db.agentItem.findFirst({ where: { sessionId, turnId, taskId: batchRootTaskId, type: "task_graph" },
       select: { id: true, revision: true, content: true } })
     const graphContent = plain(graph?.content), nodes = Array.isArray(graphContent?.nodes)
       ? graphContent.nodes.map(plain).filter((node): node is Record<string, unknown> => node !== null) : []
@@ -428,6 +548,8 @@ describeWithServices("selected-job batch production full-loop", () => {
     }
     expect(barrierRevision).toBeGreaterThanOrEqual(admissionRevision)
     expect(nodes).toHaveLength(4)
+    expectAcceptedPlanReceipt(initialPlan, initialPlanNodes.map(node => node.key), ["writer-slot-1", "writer-slot-2"],
+      admissionRevision, nodes)
     for (let index = 0; index < jobIds.length; index++) {
       const templates = selectedJobBatchTemplatesForSlot(SELECTED_JOB_BATCH_SLOT_IDS[index]!)!
       const writer = nodes.find(node => node.templateId === templates.writerTemplateId)
@@ -457,6 +579,7 @@ describeWithServices("selected-job batch production full-loop", () => {
     const rootTaskId = terminal.rootTaskId
     expect(rootTaskId).toBeTruthy()
     if (!rootTaskId) throw new Error("Completed batch Turn has no canonical Root")
+    expect(rootTaskId === batchRootTaskId).toBe(true)
     const childRows = await db.subAgentTask.findMany({ where: { sessionId, turnId, rootTaskId, parentTaskId: rootTaskId },
       select: { id: true, role: true, status: true, context: true, result: true } })
     expect(childRows).toHaveLength(6)
@@ -508,17 +631,32 @@ describeWithServices("selected-job batch production full-loop", () => {
     expect(plain(plain(correctionWriter?.context)?.selectedJobPreparation)?.jobId).toBe(jobIds[0])
     expect(plain(plain(correctionReviewer?.context)?.selectedJobPreparation)?.jobId).toBe(jobIds[0])
 
-    const completedPlanItems = await db.agentItem.findMany({ where: { sessionId, turnId, type: "tool_call" }, select: { content: true } })
-    const planCalls = completedPlanItems.map(item => plain(item.content)).filter((item): item is Record<string, unknown> => item !== null)
-      .filter(item => item.toolName === "agent.plan")
-    expect(planCalls).toHaveLength(3)
-    expect(planCalls[2]?.status).toBe("completed")
-    const correctionPlanInput = plain(planCalls[2]?.input)
-    const correctionPlanNodes = Array.isArray(correctionPlanInput?.nodes)
-      ? correctionPlanInput.nodes.map(plain).filter((node): node is Record<string, unknown> => node !== null) : []
-    expect(correctionPlanNodes.map(node => node.key)).toEqual(["writer-correction-slot-1", "reviewer-correction-slot-1"])
-    expect(correctionPlanNodes[0]?.templateId).toBe(selectedJobBatchTemplatesForSlot(SELECTED_JOB_BATCH_SLOT_IDS[0]!)?.writerTemplateId)
-    expect(correctionPlanNodes[1]?.templateId).toBe(selectedJobBatchTemplatesForSlot(SELECTED_JOB_BATCH_SLOT_IDS[0]!)?.reviewerTemplateId)
+    const terminalPlanItems = await readOwnedRootToolItems(turnId, rootTaskId)
+    expectPlanCallIds(terminalPlanItems, ["batch-plan-cross-slot", "batch-plan-valid", "batch-plan-correction-slot-1"])
+    const terminalRejectedPlan = uniquePlanCallAndResult(terminalPlanItems, rootTaskId, "batch-plan-cross-slot")
+    expectRejectedPlanReceipt(terminalRejectedPlan)
+    expectPlanProposal(terminalRejectedPlan.call, 0, crossSlotPlanNodes)
+    const terminalInitialPlan = uniquePlanCallAndResult(terminalPlanItems, rootTaskId, "batch-plan-valid")
+    expectPlanProposal(terminalInitialPlan.call, 0, initialPlanNodes)
+    expectAcceptedPlanReceipt(terminalInitialPlan, initialPlanNodes.map(node => node.key),
+      ["writer-slot-1", "writer-slot-2"], admissionRevision, terminalNodes)
+    const correctionPlan = uniquePlanCallAndResult(terminalPlanItems, rootTaskId, "batch-plan-correction-slot-1")
+    const correctionPlanTemplates = selectedJobBatchTemplatesForSlot(SELECTED_JOB_BATCH_SLOT_IDS[0]!)!
+    const correctionPlanInput = plain(correctionPlan.call.input)
+    const correctionExpectedRevision = correctionPlanInput?.expectedRevision
+    if (typeof correctionExpectedRevision !== "number" || !Number.isSafeInteger(correctionExpectedRevision)) {
+      throw new Error("Correction plan did not identify its expected graph revision")
+    }
+    expectPlanProposal(correctionPlan.call, correctionExpectedRevision, [
+      { key: "writer-correction-slot-1", templateId: correctionPlanTemplates.writerTemplateId, dependsOn: ["reviewer-slot-1"] },
+      { key: "reviewer-correction-slot-1", templateId: correctionPlanTemplates.reviewerTemplateId, dependsOn: ["writer-correction-slot-1"] },
+    ])
+    const correctionPlanRevision = correctionExpectedRevision + 1
+    const correctionPlanOutput = expectAcceptedPlanReceipt(correctionPlan,
+      ["writer-correction-slot-1", "reviewer-correction-slot-1"], ["writer-correction-slot-1"], correctionPlanRevision, terminalNodes)
+    expect(correctionPlanOutput.revision).toBe(correctionPlanRevision)
+    expect(correctionPlanRevision).toBeGreaterThan(admissionRevision)
+    expect(terminalRevision).toBeGreaterThanOrEqual(correctionPlanRevision)
 
     const versions = await db.agentArtifactVersion.findMany({ where: { userId, sessionId, jobId: { in: selectedJobIds }, artifactType: "cover_letter" },
       select: { id: true, artifactId: true, version: true, jobId: true, contentHash: true, sourceDigest: true, previousHash: true, taskId: true } })
