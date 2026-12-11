@@ -2,7 +2,7 @@ import { randomBytes, randomUUID } from "node:crypto"
 import { readFile } from "node:fs/promises"
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
 import { Pool, type PoolClient } from "pg"
-import { assertDurableWaitCreatePools } from "./durable-wait-create-config.js"
+import { assertDurableWaitCreatePools, DurableWaitCreateConfigError } from "./durable-wait-create-config.js"
 import { createPgDurableWaitCreateCapability, DurableWaitCreateCapabilityError } from "./durable-wait-create-capability.js"
 import { signDurableWaitCreateProof, type DurableWaitCreateProofContext } from "./durable-wait-create-proof.js"
 import type { TurnLease } from "../turns/lease.js"
@@ -26,6 +26,7 @@ const ids = { user: `wait-user-${suffix}`, session: `wait-session-${suffix}`, tu
 const roles = { worker: `wait_worker_${suffix}`, candidate: `wait_candidate_${suffix}`, capability: `wait_cap_${suffix}` }
 const key = randomBytes(32)
 let admin: Pool | undefined, worker: Pool | undefined, candidate: Pool | undefined, capability: Pool | undefined
+let ddlSql: string | undefined
 let fixtureCreated = false
 const lease: TurnLease = { userId: ids.user, sessionId: ids.session, turnId: ids.turn, ownerId: `wait-owner-${suffix}`,
   leaseVersion: 4, leaseStartedAt: new Date(Date.now() - 10_000), leaseExpiresAt: new Date(Date.now() + 300_000) }
@@ -61,12 +62,49 @@ async function denied(client: PoolClient, query: string, values: readonly unknow
   try { await client.query(query, [...values]); return false }
   catch (error: unknown) { return !!error && typeof error === "object" && "code" in error && error.code === "42501" }
 }
+type OwnerEscalationEvidence = Readonly<{ keyRead: boolean; scopeForged: boolean; waitInserted: boolean }>
+const noOwnerEscalation: OwnerEscalationEvidence = { keyRead: false, scopeForged: false, waitInserted: false }
+async function attemptOwnerEscalation(pool: Pool): Promise<OwnerEscalationEvidence> {
+  const client = await pool.connect()
+  let transactionOpen = false
+  try {
+    await client.query("BEGIN")
+    transactionOpen = true
+    await client.query("SET ROLE applymate_durable_wait_create_owner")
+    await client.query("SELECT set_config('app.user_id',$1,true)", [ids.user])
+    const keyRead = await client.query<{ keyRead: boolean }>(`SELECT EXISTS (SELECT 1 FROM public.agent_durable_wait_create_key_v1
+      WHERE "keyId"='durable-wait-create-v1' AND "keyMaterial"=$1) AS "keyRead"`, [key])
+    const identity = await client.query<{ backendPid: number; transactionId: string }>(
+      "SELECT pg_backend_pid() AS \"backendPid\", pg_current_xact_id()::text AS \"transactionId\"")
+    const row = identity.rows[0]
+    if (!row) throw new Error("wait_test_owner_scope_identity_unavailable")
+    await client.query(`INSERT INTO public.agent_durable_wait_create_nonce_v1
+      ("nonce","backendPid","transactionId","userId","sessionId","turnId","rootTaskId","parentTaskId","stepId","targetTaskIds","expiresAt")
+      VALUES ($1,$2,$3::xid8,$4,$5,$6,$7,$8,$9,$10::jsonb,CURRENT_TIMESTAMP + INTERVAL '1 minute')`,
+    [randomUUID(), row.backendPid, row.transactionId, ids.user, ids.session, ids.turn, ids.root, ids.root, ids.step, JSON.stringify([ids.target])])
+    const scope = await client.query<{ scope: unknown }>("SELECT public.agent_durable_wait_create_scope_v1() AS scope")
+    const forgedWait = await client.query(`INSERT INTO public.agent_wait_conditions
+      ("id","userId","sessionId","turnId","parentTaskId","stepId","idempotencyKey","targetTaskIds","mode","status",
+       "deadlineAt","matchedTaskIds","result","createdAt","updatedAt")
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,'all','waiting',CURRENT_TIMESTAMP + INTERVAL '2 minutes','[]'::jsonb,
+        jsonb_build_object('request',jsonb_build_object('targetTaskIds',$8::jsonb,'mode','all','timeoutMs',120000)),CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
+      RETURNING "id"`, [`wait-owner-forged-${suffix}`, ids.user, ids.session, ids.turn, ids.root, ids.step,
+      `owner-forged-${suffix}`, JSON.stringify([ids.target])])
+    return { keyRead: keyRead.rows[0]?.keyRead === true,
+      scopeForged: scope.rows[0]?.scope !== null && scope.rows[0]?.scope !== undefined, waitInserted: forgedWait.rows.length === 1 }
+  } catch (error: unknown) {
+    if (error && typeof error === "object" && "code" in error && error.code === "42501") return noOwnerEscalation
+    throw error
+  } finally {
+    try { if (transactionOpen) await client.query("ROLLBACK") } finally { client.release() }
+  }
+}
 
 describePg("durable Wait create capability on the migrated PostgreSQL schema", () => {
   beforeAll(async () => {
     admin = new Pool({ connectionString: databaseUrl, max: 4 })
-    const ddl = await readFile(new URL("../../../../../apps/web/prisma/rls/durable-wait-create-capability.sql", import.meta.url), "utf8")
-    await admin.query(ddl)
+    ddlSql = await readFile(new URL("../../../../../apps/web/prisma/rls/durable-wait-create-capability.sql", import.meta.url), "utf8")
+    await admin.query(ddlSql)
     await admin.query(`DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname='applymate_candidate')
       THEN CREATE ROLE applymate_candidate NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS; END IF; END $$`)
     await admin.query(`INSERT INTO public.agent_durable_wait_create_key_v1 ("keyId","keyMaterial","notBefore","notAfter")
@@ -180,6 +218,42 @@ describePg("durable Wait create capability on the migrated PostgreSQL schema", (
     } finally { crossTransaction.release() }
   }, 20_000)
 
+  it("fails closed when a login can SET ROLE to the owner, including an indirect SET-only path", async () => {
+    await admin!.query(`GRANT applymate_durable_wait_create_owner TO ${sqlIdentifier(roles.worker)} WITH INHERIT FALSE, SET TRUE`)
+    try {
+      expect(await attemptOwnerEscalation(worker!)).toEqual({ keyRead: true, scopeForged: false, waitInserted: true })
+      await expect(assertDurableWaitCreatePools({ workerPool: worker!, capabilityPool: capability! }))
+        .rejects.toBeInstanceOf(DurableWaitCreateConfigError)
+      const migrationProbe = new Pool({ connectionString: databaseUrl, max: 1 })
+      try { await expect(migrationProbe.query(ddlSql!)).rejects.toThrow() } finally { await migrationProbe.end() }
+    } finally { await admin!.query(`REVOKE applymate_durable_wait_create_owner FROM ${sqlIdentifier(roles.worker)}`) }
+    expect(await attemptOwnerEscalation(worker!)).toEqual(noOwnerEscalation)
+    await assertDurableWaitCreatePools({ workerPool: worker!, capabilityPool: capability! })
+
+    await admin!.query(`GRANT applymate_durable_wait_create_owner TO applymate_durable_wait_create WITH INHERIT FALSE, SET TRUE`)
+    try {
+      expect(await attemptOwnerEscalation(capability!)).toEqual({ keyRead: true, scopeForged: true, waitInserted: true })
+      await expect(assertDurableWaitCreatePools({ workerPool: worker!, capabilityPool: capability! }))
+        .rejects.toBeInstanceOf(DurableWaitCreateConfigError)
+    } finally { await admin!.query(`REVOKE applymate_durable_wait_create_owner FROM applymate_durable_wait_create`) }
+
+    await admin!.query(`GRANT applymate_candidate TO applymate_durable_wait_create WITH INHERIT FALSE, SET TRUE`)
+    await admin!.query(`GRANT applymate_durable_wait_create_owner TO applymate_candidate WITH INHERIT FALSE, SET TRUE`)
+    try {
+      expect(await attemptOwnerEscalation(candidate!)).toEqual({ keyRead: true, scopeForged: false, waitInserted: true })
+      expect(await attemptOwnerEscalation(capability!)).toEqual({ keyRead: true, scopeForged: true, waitInserted: true })
+      await expect(assertDurableWaitCreatePools({ workerPool: worker!, capabilityPool: capability! }))
+        .rejects.toBeInstanceOf(DurableWaitCreateConfigError)
+    } finally {
+      await admin!.query(`REVOKE applymate_durable_wait_create_owner FROM applymate_candidate`)
+      await admin!.query(`REVOKE applymate_candidate FROM applymate_durable_wait_create`)
+    }
+    expect(await attemptOwnerEscalation(worker!)).toEqual(noOwnerEscalation)
+    expect(await attemptOwnerEscalation(candidate!)).toEqual(noOwnerEscalation)
+    expect(await attemptOwnerEscalation(capability!)).toEqual(noOwnerEscalation)
+    await assertDurableWaitCreatePools({ workerPool: worker!, capabilityPool: capability! })
+  }, 15_000)
+
   it("keeps creation private from candidate and ordinary Worker logins and denies direct table access", async () => {
     const mainFunction = "SELECT * FROM public.agent_durable_wait_create_v1('{}','0000000000000000000000000000000000000000000000000000000000000000')"
     for (const pool of [worker!, candidate!]) {
@@ -195,6 +269,9 @@ describePg("durable Wait create capability on the migrated PostgreSQL schema", (
       const scope = await candidateClient.query<{ scope: unknown }>(`SELECT public.agent_durable_wait_create_scope_v1() AS scope`)
       expect(scope.rows[0]?.scope === null).toBe(true)
     } finally { candidateClient.release() }
+    for (const pool of [worker!, candidate!, capability!]) {
+      expect(await attemptOwnerEscalation(pool)).toEqual(noOwnerEscalation)
+    }
   }, 10_000)
 
   afterAll(async () => {

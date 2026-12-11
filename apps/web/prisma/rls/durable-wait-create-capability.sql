@@ -7,6 +7,12 @@ DO $$ BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'applymate_durable_wait_create') THEN
     EXECUTE 'CREATE ROLE applymate_durable_wait_create NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS';
   END IF;
+  -- NOINHERIT on the owner does not stop a member from using SET ROLE.
+  IF EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members AS membership
+      JOIN pg_catalog.pg_roles AS owner_role ON owner_role.oid = membership.roleid
+      WHERE owner_role.rolname = 'applymate_durable_wait_create_owner') THEN
+    RAISE EXCEPTION 'durable Wait create owner role must have no members';
+  END IF;
 END $$;
 ALTER ROLE applymate_durable_wait_create_owner NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS;
 ALTER ROLE applymate_durable_wait_create NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS;

@@ -47,7 +47,7 @@ describe("durable Wait create runtime configuration", () => {
     ["cap login is elevated", { capability: { ...capability, elevated: true } }],
     ["cap login has inherited table rights", { capability: { ...capability, directTableAccess: true } }],
     ["cap login can create in public", { capability: { ...capability, capabilitySchemaCreate: true } }],
-    ["definer role can bypass row scope", { capability: { ...capability, definerRoleSafe: false } }],
+    ["definer role has a direct or indirect SET ROLE member", { capability: { ...capability, definerRoleSafe: false } }],
     ["capability role can login", { capability: { ...capability, capabilityRoleSafe: false } }],
     ["capability role is inherited", { capability: { ...capability, directCapabilityMember: false } }],
     ["function or RLS setup is missing", { capability: { ...capability, tablesReady: false } }],

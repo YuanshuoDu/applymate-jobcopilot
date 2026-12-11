@@ -54,6 +54,9 @@ async function identity(pool: Pool): Promise<Identity> {
       COALESCE(has_schema_privilege(current_user, 'public', 'CREATE'), true) AS "capabilitySchemaCreate",
       EXISTS (SELECT 1 FROM pg_catalog.pg_roles AS owner WHERE owner.rolname = 'applymate_durable_wait_create_owner'
         AND NOT owner.rolcanlogin AND NOT owner.rolsuper AND NOT owner.rolbypassrls AND NOT owner.rolcreaterole AND NOT owner.rolcreatedb
+        AND NOT pg_catalog.pg_has_role(session_user, owner.oid, 'SET')
+        -- No incoming membership means no login can reach this owner through a SET chain.
+        AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members AS membership WHERE membership.roleid = owner.oid)
         AND NOT has_schema_privilege(owner.rolname, 'public', 'CREATE') AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_class AS relation
           JOIN pg_catalog.pg_namespace AS namespace ON namespace.oid = relation.relnamespace WHERE namespace.nspname = 'public'
           AND relation.relname = ANY($2::text[]) AND relation.relowner = owner.oid)) AS "definerRoleSafe",
