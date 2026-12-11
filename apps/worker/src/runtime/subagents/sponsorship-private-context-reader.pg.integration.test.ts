@@ -1283,8 +1283,10 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
           JOIN "agent_events" AS event ON event."id" = outbox."payload"->>'eventId'
           WHERE outbox."aggregateId" = $1 AND event."turnId" = $2 AND event."taskId" IN ($3, $4)`
         , [value.sessionId, value.turnId, root.id, review.taskId])
-        expect(JSON.stringify({ events: reviewPublicRows.rows, outbox: reviewPublicOutbox.rows, result: reviewerRow.result }))
-          .not.toContain("PRIVATE-SPONSORSHIP-REVIEW-CANARY")
+        const reviewPublicProjection = JSON.stringify({ events: reviewPublicRows.rows,
+          outbox: reviewPublicOutbox.rows, result: reviewerRow.result })
+        expect(reviewPublicProjection).not.toContain("PRIVATE-SPONSORSHIP-REVIEW-CANARY")
+        if (scenario.startsWith("exact-")) expect(reviewPublicProjection).not.toContain(privateReviewDescription)
 
         const auditorResolver = await reconcileDurableWaits(db, { ownerId: `p3-sponsorship-review-resolver-${value.suffix}`, now: new Date() })
         expect(auditorResolver.resolved).toBe(1)
@@ -1382,6 +1384,7 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
     const publicTimeline = JSON.stringify(publicRows.rows)
     const waitSourceCanary = mode === "any" ? "PRIVATE-SPONSORSHIP-REVIEW-CANARY" : SOURCE_CANARY
     expect(publicTimeline).not.toContain(waitSourceCanary)
+    if (scenario.startsWith("exact-")) expect(publicTimeline).not.toContain(privateReviewDescription)
     expect(publicTimeline).not.toContain("sourceContext")
     expect(publicTimeline).not.toContain("untrusted_saved_job_listing")
     const waitEvents = await db.query<{ type: string; payload: unknown }>(`SELECT "type", "payload" FROM "agent_events"
@@ -1390,10 +1393,12 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
     [value.sessionId, value.turnId, root.id, waitRows.rows[0]?.id])
     const publicEvents = JSON.stringify(waitEvents.rows)
     expect(publicEvents).not.toContain(waitSourceCanary)
+    if (scenario.startsWith("exact-")) expect(publicEvents).not.toContain(privateReviewDescription)
     expect(publicEvents).not.toContain("sourceContext")
     expect(publicEvents).not.toContain("untrusted_saved_job_listing")
     const publicWaitLifecycle = lifecycleSink.events.filter(event => event.item.type === "tool_result" && event.item.toolCallId === rootCallId)
     expect(JSON.stringify(publicWaitLifecycle)).not.toContain(waitSourceCanary)
+    if (scenario.startsWith("exact-")) expect(JSON.stringify(publicWaitLifecycle)).not.toContain(privateReviewDescription)
     expect(JSON.stringify(publicWaitLifecycle)).not.toContain("sourceContext")
   })
 })
