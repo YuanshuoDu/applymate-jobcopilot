@@ -74,8 +74,8 @@ async function seed(owner: "one" | "two" | "z", status: "waiting" | "ready" = "w
     VALUES ($1, $2, $3, $4, $4, $5, 1, 'scout', 'job_discovery',
       CASE WHEN $6 = 'ready' THEN 'completed' ELSE 'queued' END, 'restricted root wait discovery target',
       '[]'::jsonb, '[]'::jsonb, '[]'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb,
-      CASE WHEN $6 = 'ready' THEN 1 ELSE 0 END, 2, NULL, NULL, CASE WHEN $6 = 'ready' THEN $7 ELSE NULL END,
-      CASE WHEN $6 = 'ready' THEN $7 ELSE NULL END, $8::jsonb, $7)`,
+      CASE WHEN $6 = 'ready' THEN 1 ELSE 0 END, 2, NULL, NULL, CASE WHEN $6 = 'ready' THEN $7::timestamp(3) ELSE NULL END,
+      CASE WHEN $6 = 'ready' THEN $7::timestamp(3) ELSE NULL END, $8::jsonb, $7::timestamp(3))`,
   [value.targetTaskId, value.sessionId, value.turnId, value.rootTaskId, `/${value.rootTaskId}/${value.targetTaskId}`, status, now,
     JSON.stringify(status === "ready" ? { schemaVersion: ROLE_RESULT_SCHEMA, role: "scout", status: "completed", candidates: [], evidence: [],
       summary: "Fixture child completed." } : null)])
@@ -121,7 +121,8 @@ async function seed(owner: "one" | "two" | "z", status: "waiting" | "ready" = "w
     "idempotencyKey", "protocolVersion", "anchorKind", "anchorReceiptEventId", "anchorStepId", "anchorStepOrdinal", "anchorRevision",
     "targetTaskIds", "matchedTaskIds", "status", "errorCode", "deadlineAt", "result", "createdAt", "updatedAt", "resolvedAt")
     VALUES ($1, $2, $3, $4, $5, $6, $7, 1, 'task_graph', $8, $9, 0, 1, $10::jsonb, $11::jsonb, $12, NULL,
-      $13, $14::jsonb, $15, $15, CASE WHEN $12 = 'ready' THEN $15 ELSE NULL END)`,
+      $13::timestamp(3), $14::jsonb, $15::timestamp(3), $15::timestamp(3),
+      CASE WHEN $12 = 'ready' THEN $15::timestamp(3) ELSE NULL END)`,
   [waitId, value.userId, value.sessionId, value.turnId, value.rootTaskId, value.stepId, waitId, receiptEvent.id, anchorStep,
     JSON.stringify([value.targetTaskId]), JSON.stringify(status === "ready" ? [value.targetTaskId] : []), status, deadlineAt,
     JSON.stringify(waitResult), now])
