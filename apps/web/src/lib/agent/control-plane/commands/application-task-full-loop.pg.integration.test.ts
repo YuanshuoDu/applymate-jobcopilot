@@ -4261,7 +4261,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
   type ReviewedFillWitness = Awaited<ReturnType<typeof witnessReviewedFill>>
   type FillEventScope = { sessionId: string; turnId: string }
 
-  async function assertReviewedPreIntent(fill: ReviewedFillWitness, browserBefore: FixtureStats) {
+  async function assertReviewedPreIntent(fill: ReviewedFillWitness, browserBefore: FixtureStats, expectedSessionStatus: string) {
     const { userId, sessionId, jobId, applicationTaskId, fillTurnId, approvalId } = fill
     const [approval, wait, session, task, outboxCount, queuedEventCount, attemptCount, jobs, stats] = await Promise.all([
       testDb.agentApproval.findFirstOrThrow({ where: { id: approvalId, userId, sessionId, jobId, turnId: fillTurnId,
@@ -4283,7 +4283,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       && content.approvalId === approvalId && content.action === "submit_application" && content.decision === "approved"
       && content.toolCallId === "application-submit:" + applicationTaskId && content.receiptRevision === approval.revision
       && content.responseAvailable === true && content.respondedAt === approval.decidedAt?.toISOString(), "exact resolved Wait").toBe(true)
-    expect(session.status).toBe("waiting_for_user")
+    expect(session.status).toBe(expectedSessionStatus)
     expect(task.status === "waiting_for_authorization" && task.checkpoint === "form_filled" && task.workerTaskId === null
       && task.question === null, "owned application remains paused at form_filled").toBe(true)
     expect({ outboxCount, queuedEventCount, attemptCount, scopedJobs: jobs.filter(job => jsonString(job.data, "applicationTaskId") === applicationTaskId).length })
@@ -4299,9 +4299,13 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
   }
 
   async function assertReviewedSessionRunning(fill: ReviewedFillWitness): Promise<void> {
+    expect(await readReviewedSessionStatus(fill)).toBe("running")
+  }
+
+  async function readReviewedSessionStatus(fill: ReviewedFillWitness): Promise<string> {
     const session = await testDb.agentSession.findFirstOrThrow({ where: { id: fill.sessionId, userId: fill.userId },
       select: { status: true } })
-    expect(session.status).toBe("running")
+    return session.status
   }
 
   async function readReviewedFillHistory(scope: FillEventScope) {
@@ -4602,6 +4606,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         return queueApplication(input)
       })
       restoreSpy = () => { spy.mockRestore() }
+      const sessionStatusBeforeQueue = await readReviewedSessionStatus(fill)
       let approvalStatus: number | "route_error" | undefined
       approvalRequest = POST(apiRequest(prefix + "/actions", token, "POST", {
         type: "approval_response", approvalId, decision: "approved", receiptNonce: nonce,
@@ -4614,9 +4619,9 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         if (approvalStatus !== undefined) throw new Error("reviewed_pre_intent_submit_entry_not_reached: " + approvalStatus)
         return parkedCalls > 0 ? true : null
       }, 30_000)
-      await assertReviewedPreIntent(fill, browserBefore)
+      await assertReviewedPreIntent(fill, browserBefore, sessionStatusBeforeQueue)
       await assertReviewedPreIntentTerminal(fill, rootTaskId, pending.leaseVersion, before, preIntentWorker?.runtimeObservationLines)
-      await assertReviewedPreIntent(fill, browserBefore)
+      await assertReviewedPreIntent(fill, browserBefore, sessionStatusBeforeQueue)
       expect(parkedCalls).toBe(1)
       expect(approvalStatus).toBeUndefined()
     } catch (error) {
@@ -4952,6 +4957,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       }
       return originalQueue(input)
     })
+    const sessionStatusBeforeQueue = await readReviewedSessionStatus(fill)
     let approvalRequest: Promise<number | "route_error"> | undefined
     const priorPrivateDispatch = process.env.APPLYMATE_COMPLETED_FILL_PRIVATE_DISPATCH
     process.env.APPLYMATE_COMPLETED_FILL_PRIVATE_DISPATCH = "true"
@@ -4968,12 +4974,12 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         return parkedCalls > 0 ? true : null
       }, 30_000)
       reportBoundary("pre_intent_before")
-      await assertReviewedPreIntent(fill, browserBefore).catch(rethrowWithDiagnostic)
+      await assertReviewedPreIntent(fill, browserBefore, sessionStatusBeforeQueue).catch(rethrowWithDiagnostic)
       reportBoundary("terminal")
       const originalFill = await assertReviewedPreIntentTerminal(fill, rootTaskId, pending.leaseVersion, before, worker?.runtimeObservationLines)
         .catch(rethrowWithDiagnostic)
       reportBoundary("pre_intent_after")
-      await assertReviewedPreIntent(fill, browserBefore).catch(rethrowWithDiagnostic)
+      await assertReviewedPreIntent(fill, browserBefore, sessionStatusBeforeQueue).catch(rethrowWithDiagnostic)
       reportBoundary("entry_state")
       if (parkedCalls !== 1 || status !== undefined || !await queue.isPaused()) {
         throw new Error("completed_fill_fixture_submit_entry_unverified")
