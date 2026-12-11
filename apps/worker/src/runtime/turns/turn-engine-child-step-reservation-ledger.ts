@@ -1,16 +1,15 @@
 import { randomUUID } from "node:crypto"
 import type pg from "pg"
-import { TASK_GRAPH_TEMPLATES } from "../subagents/task-graph-template-definitions.js"
 import { parseTaskGraphSnapshot, taskGraphItemId, type StoredTaskGraphNode } from "../subagents/task-graph-snapshot.js"
 import { taskGraphProposalKey } from "../subagents/task-graph-receipt-keys.js"
-import { validateTaskGraphVerificationContract } from "../planning/task-graph-verification-contract.js"
+import { CHILD_STEP_RESERVATION_LIMIT, CHILD_STEP_RESERVATION_POLICY, childStepReservationActionProfile,
+  childStepReservationProofProfile } from "./turn-engine-child-step-reservation-policy.js"
+import type { ChildStepReservationPolicy } from "./turn-engine-child-step-reservation-policy.js"
+export { CHILD_STEP_RESERVATION_LIMIT, CHILD_STEP_RESERVATION_POLICY, taskGraphChildStepReservationPolicy } from "./turn-engine-child-step-reservation-policy.js"
+export type { ChildStepReservationPolicy } from "./turn-engine-child-step-reservation-policy.js"
 type Queryable = Pick<pg.PoolClient, "query">
 type Row = Record<string, unknown>
 export type ChildStepScope = Readonly<{ userId: string; sessionId: string; turnId: string; rootTaskId: string }>
-export const CHILD_STEP_RESERVATION_POLICY = "task_graph_scout_jobs_search_v1" as const
-export type ChildStepReservationPolicy = typeof CHILD_STEP_RESERVATION_POLICY
-export const CHILD_STEP_RESERVATION_LIMIT = 2
-const SCOUT_ACTIONS = TASK_GRAPH_TEMPLATES.scout.allowedActions
 const MAX_PG_BIGINT = 9_223_372_036_854_775_807n
 export type InitialChildStepReservationBinding = Readonly<{ taskId: string; nodeKey: string; policy: ChildStepReservationPolicy }>
 export type ChildStepReservationProjection = Readonly<{
@@ -31,38 +30,28 @@ function parsePgSequence(value: unknown): bigint | null {
   return parsed <= MAX_PG_BIGINT ? parsed : null
 }
 function strings(value: unknown): string[] | null { const parsed = obj({ value })?.value; return Array.isArray(parsed) && parsed.every(item => typeof item === "string") ? parsed as string[] : null }
-function exactActions(value: unknown): boolean { const actual = strings(value); return !!actual && actual.length === SCOUT_ACTIONS.length && [...actual].sort().join("\0") === [...SCOUT_ACTIONS].sort().join("\0") }
 function directScoutSearch(role: unknown, taskType: unknown, actions: unknown): boolean { const parsed = strings(actions); return role === "scout" && taskType === "job_discovery" && !!parsed?.includes("jobs.search") }
 export function childStepReservationRequired(role: unknown, taskType: unknown, _actions: unknown): boolean { /* Changed direct Scout contracts fail closed instead of downgrading. */ return role === "scout" && taskType === "job_discovery" }
-export function taskGraphChildStepReservationPolicy(templateId: string, template: { role: string; taskType: string; allowedActions: readonly string[] },
-  proof?: Pick<StoredTaskGraphNode, "verificationDisposition" | "verification" | "registeredScoutEnvelope">): ChildStepReservationPolicy | null {
-  const envelope = proof?.registeredScoutEnvelope
-  return templateId === "scout" && template.role === "scout" && template.taskType === "job_discovery" && exactActions(template.allowedActions)
-    && proof?.verificationDisposition === "typed" && validateTaskGraphVerificationContract(proof?.verification, "scout").ok
-    && proof?.verification?.role === "scout" && (proof.verification?.criteria.length ?? 0) > 0
-    && envelope?.role === TASK_GRAPH_TEMPLATES.scout.role && envelope.taskType === TASK_GRAPH_TEMPLATES.scout.taskType && envelope.expectedOutputSchema.schemaVersion === TASK_GRAPH_TEMPLATES.scout.expectedOutputSchema.schemaVersion
-    && envelope.expectedOutputSchema.role === TASK_GRAPH_TEMPLATES.scout.role && exactActions(envelope.allowedActions)
-    ? CHILD_STEP_RESERVATION_POLICY : null
-}
-function validReceipt(row: Row, scope: ChildStepScope, bindings: readonly InitialChildStepReservationBinding[], complete = false): boolean {
+function validReceipt(row: Row, scope: ChildStepScope, bindings: readonly InitialChildStepReservationBinding[], complete = false): readonly StoredTaskGraphNode[] | null {
   const payload = obj(row.receiptPayload), receipt = obj(payload?.receipt), item = obj(payload?.item)
-  if (!payload || !receipt || !item || row.eventType !== "item.started" || row.eventActor !== "orchestrator" || row.eventTaskId !== scope.rootTaskId) return false
+  if (!payload || !receipt || !item || row.eventType !== "item.started" || row.eventActor !== "orchestrator" || row.eventTaskId !== scope.rootTaskId) return null
   if (row.eventItemId !== taskGraphItemId(scope.rootTaskId) || row.graphItemId !== item.id || row.graphItemId !== taskGraphItemId(scope.rootTaskId)
     || Number(row.graphRevision) !== 1 || Number(item.revision) !== Number(row.graphRevision) || row.eventCausationId !== row.planStepId
     || row.eventKey !== taskGraphProposalKey(scope.rootTaskId, 0) || row.eventId !== row.receiptEventId || String(row.eventSequence) !== String(row.receiptSequence)
     || payload.kind !== "proposal" || payload.fingerprint !== row.planFingerprint || Number(payload.revision) !== 1
-    || receipt.status !== "accepted" || Number(receipt.revision) !== 1) return false
-  let graph; try { graph = parseTaskGraphSnapshot(item.content) } catch { return false }
-  const parsedReceiptNodes = (Array.isArray(receipt.nodes) ? receipt.nodes : []).map(obj); if (!graph.nodes.length || parsedReceiptNodes.length !== graph.nodes.length) return false
+    || receipt.status !== "accepted" || Number(receipt.revision) !== 1) return null
+  let graph; try { graph = parseTaskGraphSnapshot(item.content) } catch { return null }
+  const parsedReceiptNodes = (Array.isArray(receipt.nodes) ? receipt.nodes : []).map(obj); if (!graph.nodes.length || parsedReceiptNodes.length !== graph.nodes.length) return null
   for (const node of graph.nodes) {
     const matches = parsedReceiptNodes.filter(receiptNode => receiptNode?.key === node.key && receiptNode.taskId === node.taskId)
-    if (matches.length !== 1 || !["queued", "waiting"].includes(String(matches[0]?.status))) return false
+    if (matches.length !== 1 || !["queued", "waiting"].includes(String(matches[0]?.status))) return null
   }
-  return (!complete || graph.nodes.filter(node => node.templateId === "scout").length === bindings.length) && bindings.every(binding => {
+  if (complete && graph.nodes.filter(node => node.templateId === "scout").length !== bindings.length) return null
+  const validBindings = bindings.every(binding => {
     const node = graph.nodes.find(candidate => candidate.templateId === "scout" && candidate.key === binding.nodeKey && candidate.taskId === binding.taskId)
-    return binding.policy === CHILD_STEP_RESERVATION_POLICY && !!node
-      && taskGraphChildStepReservationPolicy(node.templateId, TASK_GRAPH_TEMPLATES.scout, node) === CHILD_STEP_RESERVATION_POLICY
+    return binding.policy === CHILD_STEP_RESERVATION_POLICY && !!node && childStepReservationProofProfile(node) !== null
   })
+  return validBindings ? graph.nodes : null
 }
 /** Inserts the first attempt only after the accepted initial plan event and both outboxes exist in this transaction. */
 export async function recordInitialChildStepReservations(client: Queryable, scope: ChildStepScope, event: { id: string; sequence: string },
@@ -89,9 +78,10 @@ export async function recordInitialChildStepReservations(client: Queryable, scop
       AND turn."rootTaskId" = $4`,
   [scope.userId, scope.sessionId, scope.turnId, scope.rootTaskId, event.id, sequence.toString(), stepId, taskGraphItemId(scope.rootTaskId), taskGraphProposalKey(scope.rootTaskId, 0)])
   const proof = found.rows[0]
+  const graphNodes = proof ? validReceipt({ ...proof, receiptEventId: event.id, receiptSequence: event.sequence, planFingerprint: fingerprint }, scope, bindings, true) : null
   if (found.rows.length !== 1 || !proof || proof.eventSequence !== sequence.toString() || proof.stepTaskId !== scope.rootTaskId
     || Number(proof.stepAttempt) !== 1 || count(proof.receiptCount) !== 1 || count(proof.eventOutboxCount) !== 1
-    || !validReceipt({ ...proof, receiptEventId: event.id, receiptSequence: event.sequence, planFingerprint: fingerprint }, scope, bindings, true)) invalid()
+    || !graphNodes) invalid()
   const seen = new Set<string>()
   const validated: InitialChildStepReservationBinding[] = []
   for (const binding of bindings) {
@@ -105,9 +95,11 @@ export async function recordInitialChildStepReservations(client: Queryable, scop
         AND task."parentTaskId" = $5 AND turn."rootTaskId" = $4`,
     [binding.taskId, scope.sessionId, scope.turnId, scope.rootTaskId, scope.rootTaskId, scope.userId])
     const taskRow = task.rows[0]
+    const graphNode = graphNodes.find(node => node.key === binding.nodeKey && node.taskId === binding.taskId)
+    const proofProfile = graphNode ? childStepReservationProofProfile(graphNode) : null
     if (task.rows.length !== 1 || !taskRow || !["queued", "waiting"].includes(String(taskRow.status))
       || Number(taskRow.attemptCount) !== 0 || !directScoutSearch(taskRow.role, taskRow.taskType, taskRow.allowedActions)
-      || !exactActions(taskRow.allowedActions)) invalid()
+      || proofProfile === null || childStepReservationActionProfile(taskRow.allowedActions) !== proofProfile) invalid()
     const dispatch = await client.query<Row>(`SELECT "id", "payload" FROM "agent_outbox" WHERE "topic" = 'agent.subagent.dispatch'
       AND "aggregateId" = $1 AND "idempotencyKey" = $2`, [scope.sessionId, `subagent-dispatch:${binding.taskId}`])
     const dispatchPayload = obj(dispatch.rows[0]?.payload)
@@ -153,12 +145,15 @@ export async function readChildStepReservationProjection(client: Queryable, scop
   const taskIds = new Set<string>(), byTask = new Map<string, Row[]>(); let reservedSteps = 0, currentRemaining = 0, currentPolicy: ChildStepReservationPolicy | null = null
   for (const row of result.rows) {
     const taskId = String(row.taskId), attempt = count(String(row.attempt)), physical = count(row.physicalSteps)
+    const graphNodes = validReceipt(row, scope, [{ taskId, nodeKey: String(row.nodeKey), policy: CHILD_STEP_RESERVATION_POLICY }])
+    const graphNode = graphNodes?.find(node => node.key === row.nodeKey && node.taskId === taskId)
+    const proofProfile = graphNode ? childStepReservationProofProfile(graphNode) : null
     if (!taskId || taskIds.has(`${taskId}:${attempt}`) || row.state !== "reserved" && row.state !== "terminal" && row.state !== "held"
       || Number(row.policyVersion) !== 1 || row.policy !== CHILD_STEP_RESERVATION_POLICY || Number(row.reservedSteps) !== CHILD_STEP_RESERVATION_LIMIT
       || attempt < 1 || physical > CHILD_STEP_RESERVATION_LIMIT
-      || row.parentTaskId !== scope.rootTaskId || !directScoutSearch(row.role, row.taskType, row.allowedActions) || !exactActions(row.allowedActions)
+      || row.parentTaskId !== scope.rootTaskId || !directScoutSearch(row.role, row.taskType, row.allowedActions)
+      || proofProfile === null || childStepReservationActionProfile(row.allowedActions) !== proofProfile
       || row.eventId !== row.receiptEventId || row.stepId !== row.planStepId || row.stepTaskId !== scope.rootTaskId || Number(row.stepAttempt) !== 1
-      || !validReceipt(row, scope, [{ taskId, nodeKey: String(row.nodeKey), policy: CHILD_STEP_RESERVATION_POLICY }])
       || Number(row.graphRevision) !== 1 || !/^[0-9a-f]{64}$/.test(String(row.planFingerprint))) invalid()
     taskIds.add(`${taskId}:${attempt}`); const records = byTask.get(taskId) ?? []; records.push(row); byTask.set(taskId, records)
     const status = String(row.taskStatus), taskAttempt = count(String(row.taskAttempt)), claimed = row.claimedAt != null
@@ -221,7 +216,7 @@ export async function markChildStepAttemptClaimed(client: Queryable, scope: Chil
   const value = row.rows[0]!
   if (row.rows.length !== 1 || value.state !== "reserved" || Number(value.attemptCount) !== attempt
     || value.status !== "running" || value.rootTaskId !== scope.rootTaskId || value.parentTaskId !== scope.rootTaskId
-    || !directScoutSearch(value.role, value.taskType, value.allowedActions) || !exactActions(value.allowedActions)
+    || !directScoutSearch(value.role, value.taskType, value.allowedActions) || childStepReservationActionProfile(value.allowedActions) === null
     || (value.claimedAt != null) !== resumeSameAttempt) invalid()
   if (resumeSameAttempt) return true
   const updated = await client.query(`UPDATE "agent_child_step_reservations" SET "claimedAt" = clock_timestamp()

@@ -4,6 +4,7 @@ import { TASK_GRAPH_TEMPLATES } from "../subagents/task-graph-template-definitio
 import { TASK_GRAPH_SNAPSHOT_VERSION, parseTaskGraphSnapshot, taskGraphItemId, taskGraphProposalKey } from "../subagents/task-graph-snapshot.js"
 import { ROLE_RESULT_SCHEMA } from "../subagents/role-results.js"
 import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION } from "../planning/task-graph-verification-contract.js"
+import { templatesForInteractiveScoutDelegation } from "../subagents/nested-scout-profile.js"
 import {
   CHILD_STEP_RESERVATION_LIMIT, CHILD_STEP_RESERVATION_POLICY, childStepReservationRequired,
   finishChildStepAttempt, holdExpiredChildStepAttempt, markChildStepAttemptClaimed, recordInitialChildStepReservations,
@@ -14,6 +15,7 @@ type Queryable = Pick<pg.PoolClient, "query">
 const scope = { userId: "user-1", sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1" }
 const task = { rootTaskId: scope.rootTaskId, parentTaskId: scope.rootTaskId, role: "scout", taskType: "job_discovery",
   allowedActions: [...TASK_GRAPH_TEMPLATES.scout.allowedActions] }
+const interactiveScout = templatesForInteractiveScoutDelegation(TASK_GRAPH_TEMPLATES, TASK_GRAPH_TEMPLATES)!.scout!
 function client(results: readonly Record<string, unknown>[]) {
   let index = 0
   const query = vi.fn(async (_sql: string, _values?: readonly unknown[]) => results[index++] ?? { rows: [], rowCount: 0 })
@@ -30,7 +32,8 @@ function initialReceiptContent(overrides: { verification?: unknown; disposition?
   if (overrides.disposition === "legacy") { delete node.verificationDisposition; delete node.verification; delete node.registeredScoutEnvelope }
   return { schemaVersion: TASK_GRAPH_SNAPSHOT_VERSION, nodes: [node] }
 }
-function initialReceiptClient(content: unknown, taskIds = ["child-1"], receiptNodes?: readonly Record<string, unknown>[], badDispatchTaskId?: string) {
+function initialReceiptClient(content: unknown, taskIds = ["child-1"], receiptNodes?: readonly Record<string, unknown>[], badDispatchTaskId?: string,
+  allowedActions: readonly string[] = TASK_GRAPH_TEMPLATES.scout.allowedActions) {
   const eventId = "plan-receipt", stepId = "plan-step", itemId = taskGraphItemId(scope.rootTaskId), fingerprint = "a".repeat(64)
   const graphNodes = (content as { nodes?: readonly Record<string, unknown>[] }).nodes ?? []
   const results: Record<string, unknown>[] = [
@@ -42,7 +45,7 @@ function initialReceiptClient(content: unknown, taskIds = ["child-1"], receiptNo
   ]
   for (const taskId of taskIds) {
     results.push({ rows: [{ id: taskId, status: "queued", attemptCount: 0, role: "scout", taskType: "job_discovery",
-      allowedActions: [...TASK_GRAPH_TEMPLATES.scout.allowedActions], parentTaskId: scope.rootTaskId, rootTaskId: scope.rootTaskId, turnId: scope.turnId }], rowCount: 1 })
+      allowedActions: [...allowedActions], parentTaskId: scope.rootTaskId, rootTaskId: scope.rootTaskId, turnId: scope.turnId }], rowCount: 1 })
     results.push({ rows: [{ id: `dispatch-${taskId}`, payload: { taskId: badDispatchTaskId === taskId ? "foreign-task" : taskId, sessionId: scope.sessionId, rootTaskId: scope.rootTaskId } }], rowCount: 1 })
   }
   for (const _taskId of taskIds) results.push({ rows: [], rowCount: 1 })
@@ -80,6 +83,23 @@ describe("durable child attempt reservations", () => {
     expect(f.query.mock.calls[0]?.[0]).toContain(`event."sequence" = $6::bigint`)
     expect(f.query.mock.calls[0]?.[1]?.[5]).toBe("1")
     expect(f.query.mock.calls[3]?.[0]).toContain('INSERT INTO "agent_child_step_reservations"')
+  })
+
+  it("records the exact server-generated interactive Scout profile and rejects a task/receipt profile mismatch", async () => {
+    const envelope = { role: "scout", taskType: interactiveScout.taskType,
+      expectedOutputSchema: { schemaVersion: ROLE_RESULT_SCHEMA, role: "scout" }, allowedActions: [...interactiveScout.allowedActions] }
+    const content = initialReceiptContent({ envelope })
+    const matching = initialReceiptClient(content, ["child-1"], undefined, undefined, interactiveScout.allowedActions)
+    await expect(recordInitialChildStepReservations(matching.queryable, scope, { id: "plan-receipt", sequence: "1" }, "plan-step", "a".repeat(64), [
+      { taskId: "child-1", nodeKey: "scout-node", policy: CHILD_STEP_RESERVATION_POLICY },
+    ])).resolves.toBeUndefined()
+    expect(matching.query.mock.calls.at(-1)?.[0]).toContain('INSERT INTO "agent_child_step_reservations"')
+
+    const mismatched = initialReceiptClient(content)
+    await expect(recordInitialChildStepReservations(mismatched.queryable, scope, { id: "plan-receipt", sequence: "1" }, "plan-step", "a".repeat(64), [
+      { taskId: "child-1", nodeKey: "scout-node", policy: CHILD_STEP_RESERVATION_POLICY },
+    ])).rejects.toThrow("root_child_step_reservation_history_invalid")
+    expect(mismatched.query.mock.calls.some(([sql]) => String(sql).includes('INSERT INTO "agent_child_step_reservations"'))).toBe(false)
   })
 
   it.each(["0", "01", "9223372036854775808", "18446744073709551615"])("rejects unsafe receipt event sequence %s before the proof query", async sequence => {
