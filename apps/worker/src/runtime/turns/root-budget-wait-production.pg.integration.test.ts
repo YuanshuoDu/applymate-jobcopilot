@@ -128,7 +128,14 @@ describePg("Root budget Wait production transactions on disposable PostgreSQL", 
       await expect(resolve).resolves.toMatchObject({ waitId: fixture.waitId, status: "ready", dispatched: false })
       expect(await readWaitStatus(pool!, fixture)).toBe("ready")
       expect(await turnDispatchCount(pool!, fixture)).toBe(0)
-      expect((await reconcilePendingSessionControls(pool!)).reconciled).toBe(1)
+      const agendaEventId = await readRootAgendaEventId(pool!, fixture)
+      const modelStartedEventId = await appendPauseModelEvent(pool!, fixture, "model.started", agendaEventId)
+      expect(await reconcilePendingSessionControls(pool!)).toMatchObject({ scanned: 1, reconciled: 1, failed: 0 })
+      expect(await readSessionStatus(pool!, fixture.sessionId)).toBe("pausing")
+      expect(await pauseBlockedCallCount(pool!, fixture)).toBe(1)
+
+      await appendPauseModelEvent(pool!, fixture, "model.completed", modelStartedEventId)
+      expect(await reconcilePendingSessionControls(pool!)).toMatchObject({ scanned: 1, reconciled: 1, failed: 0 })
       expect(await readSessionStatus(pool!, fixture.sessionId)).toBe("paused")
 
       const resumeRevision = await readTurnRevision(pool!, fixture.turnId)
@@ -600,6 +607,56 @@ async function finishChild(database: Pool, value: Fixture): Promise<void> {
     taskGraphLifecycleKey(value.rootTaskId, ROOT_BUDGET_WAIT_CHILD_NODE_KEY, claimed.attemptCount, "task.failed"),
     ROOT_BUDGET_WAIT_CHILD_NODE_KEY])
   expect(receipt.rows[0]?.count).toBe(1)
+}
+
+async function readRootAgendaEventId(database: Pool, value: Fixture): Promise<string> {
+  const agendaKey = cognitiveAgendaReceiptIdempotencyKey(value.rootStepId)
+  if (!agendaKey) throw new Error("Root budget fixture has no agenda event key")
+  const rows = await database.query<{ id: string }>(`SELECT "id" FROM "agent_events" WHERE "sessionId" = $1 AND "turnId" = $2
+    AND "taskId" = $3 AND "correlationId" = $4 AND "type" = $5 AND "idempotencyKey" = $6`,
+  [value.sessionId, value.turnId, value.rootTaskId, value.rootStepId, COGNITIVE_AGENDA_EVENT_TYPE, `turn:${value.turnId}:event:${agendaKey}`])
+  if (rows.rows.length !== 1) throw new Error("Root budget fixture agenda event was not exact")
+  return rows.rows[0]!.id
+}
+
+async function appendPauseModelEvent(database: Pool, value: Fixture, type: "model.started" | "model.completed", causationId: string): Promise<string> {
+  const eventKind = type === "model.started" ? "model-started" : "model-completed"
+  const idempotencyKey = `turn:${value.turnId}:event:${eventKind}:${value.rootStepId}`
+  const eventId = idempotencyKey
+  const payload = type === "model.started"
+    ? { taskId: value.rootTaskId, provider: PROFILE.provider, model: PROFILE.model }
+    : { taskId: value.rootTaskId, provider: PROFILE.provider, model: PROFILE.model, toolCallCount: 0 }
+  const client = await database.connect()
+  try {
+    await client.query("BEGIN")
+    const updated = await client.query<{ eventSequence: string | bigint }>(`UPDATE "agent_sessions" SET "eventSequence" = "eventSequence" + 1
+      WHERE "id" = $1 AND "userId" = $2 RETURNING "eventSequence"`, [value.sessionId, value.userId])
+    const eventSequence = updated.rows[0]?.eventSequence
+    if (eventSequence === undefined) throw new Error("Root budget fixture session sequence was unavailable")
+    const sequence = String(eventSequence)
+    const event = { eventId, sessionId: value.sessionId, turnId: value.turnId, taskId: value.rootTaskId, itemId: null,
+      sequence, type, actor: "orchestrator", correlationId: value.rootStepId, causationId, idempotencyKey, payload }
+    await client.query(`INSERT INTO "agent_events" ("id", "sessionId", "turnId", "itemId", "taskId", "sequence", "type", "actor", "correlationId", "causationId", "idempotencyKey", "payload")
+      VALUES ($1, $2, $3, NULL, $4, $5, $6, 'orchestrator', $7, $8, $9, $10::jsonb)`,
+    [eventId, value.sessionId, value.turnId, value.rootTaskId, sequence, type, value.rootStepId, causationId, idempotencyKey, JSON.stringify(payload)])
+    await client.query(`INSERT INTO "agent_outbox" ("id", "topic", "aggregateId", "idempotencyKey", "payload")
+      VALUES ($1, 'agent.events', $2, $3, $4::jsonb)`,
+    [`agent-outbox-${eventId}`, value.sessionId, `agent-event:${eventId}`, JSON.stringify(event)])
+    await client.query("COMMIT")
+    return eventId
+  } catch (error: unknown) {
+    await client.query("ROLLBACK").catch(() => undefined)
+    throw error
+  } finally {
+    client.release()
+  }
+}
+
+async function pauseBlockedCallCount(database: Pool, value: Fixture): Promise<number> {
+  const rows = await database.query<{ count: number }>(`SELECT COUNT(*)::int AS "count" FROM "agent_events"
+    WHERE "sessionId" = $1 AND "turnId" = $2 AND "type" = 'session.pause_blocked'
+      AND "payload"->'blockers' ? 'started_external_call'`, [value.sessionId, value.turnId])
+  return rows.rows[0]?.count ?? 0
 }
 
 async function bindCandidate(database: Pool, value: Fixture, lease: TurnLease,
