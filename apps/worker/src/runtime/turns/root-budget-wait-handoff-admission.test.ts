@@ -8,10 +8,10 @@ const priorStep = { id: stepId, sessionId: owner.sessionId, turnId: owner.turnId
   ordinal: 3, attempt: 1, status: "completed" }
 const lifecycle = () => [
   { id: "event-rejected", ...owner, type: "final.rejected", taskId: owner.rootTaskId, correlationId: stepId, itemId: null,
-    idempotencyKey: `final-rejected:${stepId}`, sequence: "40", payload: { code: "business_precondition_failed",
+    idempotencyKey: `turn:${owner.turnId}:event:final-rejected:${stepId}`, sequence: "40", payload: { code: "business_precondition_failed",
       blocker: "child_tasks_pending", taskId: owner.rootTaskId, rootBudgetWaitHandoff: rootChildPendingBudgetWaitHandoff(stepId) } },
   { id: "event-completed", ...owner, type: "step.completed", taskId: owner.rootTaskId, correlationId: stepId, itemId: null,
-    idempotencyKey: `step-completed:${stepId}`, sequence: "41", payload: { stepId, status: "completed", taskId: owner.rootTaskId } },
+    idempotencyKey: `turn:${owner.turnId}:event:step-completed:${stepId}`, sequence: "41", payload: { stepId, status: "completed", taskId: owner.rootTaskId } },
 ]
 function client(stepRows: readonly Record<string, unknown>[], eventRows: readonly Record<string, unknown>[]) {
   const calls: Array<{ sql: string; values: readonly unknown[] }> = []
@@ -45,7 +45,7 @@ describe("Root budget Wait handoff admission", () => {
   it("treats ordinary completed Steps and absent prior Steps as legacy admission", async () => {
     await expect(readRootChildPendingBudgetWaitHandoff(client([], []) as never, owner as never, 4)).resolves.toBe(false)
     const completedOnly = [{ id: "event-completed", ...owner, type: "step.completed", taskId: owner.rootTaskId, correlationId: stepId,
-      itemId: null, idempotencyKey: `step-completed:${stepId}`, sequence: "41", payload: { stepId, status: "completed", taskId: owner.rootTaskId } }]
+      itemId: null, idempotencyKey: `turn:${owner.turnId}:event:step-completed:${stepId}`, sequence: "41", payload: { stepId, status: "completed", taskId: owner.rootTaskId } }]
     await expect(readRootChildPendingBudgetWaitHandoff(client([priorStep], completedOnly) as never, owner as never, 4)).resolves.toBe(false)
   })
 })

@@ -37,10 +37,10 @@ describe("Root budget wait protocol", () => {
     const step = { id: stepId, sessionId: scope.sessionId, turnId: scope.turnId, taskId: scope.rootTaskId, ordinal: 1, attempt: 1, status: "completed" }
     const events = [
       { id: "event-rejected", ...scope, type: "final.rejected", taskId: "root-1", correlationId: stepId, itemId: null,
-        idempotencyKey: `final-rejected:${stepId}`, sequence: "40", payload: { code: "business_precondition_failed",
+        idempotencyKey: `turn:${scope.turnId}:event:final-rejected:${stepId}`, sequence: "40", payload: { code: "business_precondition_failed",
           blocker: "child_tasks_pending", taskId: "root-1", rootBudgetWaitHandoff: rootChildPendingBudgetWaitHandoff(stepId) } },
       { id: "event-completed", ...scope, type: "step.completed", taskId: "root-1", correlationId: stepId, itemId: null,
-        idempotencyKey: `step-completed:${stepId}`, sequence: "41", payload: { stepId, status: "completed", taskId: "root-1" } },
+        idempotencyKey: `turn:${scope.turnId}:event:step-completed:${stepId}`, sequence: "41", payload: { stepId, status: "completed", taskId: "root-1" } },
     ]
     expect(parseRootChildPendingBudgetWaitHandoffEvidence(step, events, scope, stepId)).toBe("valid")
     expect(parseRootChildPendingBudgetWaitHandoffEvidence(step, [], scope, stepId)).toBe("absent")
@@ -48,6 +48,11 @@ describe("Root budget wait protocol", () => {
     expect(parseRootChildPendingBudgetWaitHandoffEvidence(step, [...events, events[0]], scope, stepId)).toBeNull()
     expect(parseRootChildPendingBudgetWaitHandoffEvidence(step, [events[1], { ...events[0], sequence: "42" }], scope, stepId)).toBeNull()
     expect(parseRootChildPendingBudgetWaitHandoffEvidence(step, [...events, { ...events[0], id: "duplicate", idempotencyKey: "wrong-key" }], scope, stepId)).toBeNull()
+    expect(parseRootChildPendingBudgetWaitHandoffEvidence(step, events.map(event => ({ ...event,
+      idempotencyKey: event.idempotencyKey.replace(`turn:${scope.turnId}:`, "turn:foreign-turn:") })), scope, stepId)).toBeNull()
+    expect(parseRootChildPendingBudgetWaitHandoffEvidence(step, [
+      { ...events[0], idempotencyKey: `turn:${scope.turnId}:event:final-rejected:${stepId}:unexpected` }, events[1],
+    ], scope, stepId)).toBeNull()
     expect(parseRootChildPendingBudgetWaitHandoffEvidence(step, [
       { ...events[0], id: "wrong-blocker", idempotencyKey: "wrong-key", payload: { code: "business_precondition_failed", blocker: "other" } },
       ...events,

@@ -147,11 +147,11 @@ export function parseRootChildPendingBudgetWaitHandoffEvidence(stepValue: unknow
   if (events.length !== 2 || rejected.length !== 1 || completed.length !== 1 || step.status !== "completed"
     || !parseRootChildPendingBudgetWaitHandoff(rejection.rootBudgetWaitHandoff, expectedStepId)
     || rejection.taskId !== scope.rootTaskId || reject.taskId !== scope.rootTaskId || reject.correlationId !== expectedStepId || reject.itemId !== null
-    || reject.idempotencyKey !== `final-rejected:${expectedStepId}` || rejectPayload?.code !== "business_precondition_failed"
+    || reject.idempotencyKey !== `turn:${scope.turnId}:event:final-rejected:${expectedStepId}` || rejectPayload?.code !== "business_precondition_failed"
     || rejectPayload.blocker !== "child_tasks_pending" || rejectSequence === null || finishSequence === null || rejectSequence >= finishSequence
     || !finishPayload || finishPayload.stepId !== expectedStepId || finishPayload.taskId !== scope.rootTaskId || finishPayload.status !== "completed"
     || finish.taskId !== scope.rootTaskId || finish.correlationId !== expectedStepId || finish.itemId !== null || finish.id === reject.id
-    || finish.idempotencyKey !== `step-completed:${expectedStepId}`) return null
+    || finish.idempotencyKey !== `turn:${scope.turnId}:event:step-completed:${expectedStepId}`) return null
   return "valid"
 }
 

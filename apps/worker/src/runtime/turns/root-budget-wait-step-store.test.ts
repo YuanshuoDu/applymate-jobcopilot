@@ -224,10 +224,10 @@ describe("root budget wait Step creation", () => {
     mocks.handoffStep.mockReturnValue([{ id: stepId, taskId: owner.rootTaskId, attempt: 1, status: "completed" }])
     mocks.handoffEvents.mockReturnValue([
       { id: "rejected", type: "final.rejected", taskId: owner.rootTaskId, correlationId: stepId, itemId: null,
-        idempotencyKey: `final-rejected:${stepId}`, sequence: "40", payload: { code: "business_precondition_failed",
+        idempotencyKey: `turn:${owner.turnId}:event:final-rejected:${stepId}`, sequence: "40", payload: { code: "business_precondition_failed",
           blocker: "child_tasks_pending", taskId: owner.rootTaskId, rootBudgetWaitHandoff: rootChildPendingBudgetWaitHandoff(stepId) } },
       { id: "completed", type: "step.completed", taskId: owner.rootTaskId, correlationId: stepId, itemId: null,
-        idempotencyKey: `step-completed:${stepId}`, sequence: "41", payload: { stepId, status: "completed", taskId: owner.rootTaskId } },
+        idempotencyKey: `turn:${owner.turnId}:event:step-completed:${stepId}`, sequence: "41", payload: { stepId, status: "completed", taskId: owner.rootTaskId } },
     ])
 
     await expect(startRootStepOrWait(db.pool as never, input())).resolves.toMatchObject({ kind: "waiting", step: { ordinal: 4 } })
@@ -243,7 +243,7 @@ describe("root budget wait Step creation", () => {
     mocks.handoffStep.mockReturnValue([{ id: stepId, taskId: owner.rootTaskId, attempt: 1, status: "completed" }])
     mocks.handoffEvents.mockReturnValue([{
       id: "rejected", type: "final.rejected", taskId: owner.rootTaskId, correlationId: stepId, itemId: null,
-      idempotencyKey: `final-rejected:${stepId}`, sequence: "40", payload: { code: "business_precondition_failed",
+      idempotencyKey: `turn:${owner.turnId}:event:final-rejected:${stepId}`, sequence: "40", payload: { code: "business_precondition_failed",
         blocker: "child_tasks_pending", taskId: owner.rootTaskId, rootBudgetWaitHandoff: rootChildPendingBudgetWaitHandoff(stepId) },
     }])
 
@@ -262,10 +262,10 @@ describe("root budget wait Step creation", () => {
     mocks.handoffStep.mockReturnValue([{ id: stepId, taskId: owner.rootTaskId, attempt: 1, status: "completed" }])
     mocks.handoffEvents.mockReturnValue([
       { id: "rejected", type: "final.rejected", taskId: owner.rootTaskId, correlationId: stepId, itemId: null,
-        idempotencyKey: `final-rejected:${stepId}`, sequence: "40", payload: { code: "business_precondition_failed",
+        idempotencyKey: `turn:${owner.turnId}:event:final-rejected:${stepId}`, sequence: "40", payload: { code: "business_precondition_failed",
           blocker: "child_tasks_pending", taskId: owner.rootTaskId, rootBudgetWaitHandoff: rootChildPendingBudgetWaitHandoff(stepId) } },
       { id: "completed", type: "step.completed", taskId: owner.rootTaskId, correlationId: stepId, itemId: null,
-        idempotencyKey: `step-completed:${stepId}`, sequence: "41", payload: { stepId, status: "completed", taskId: owner.rootTaskId } },
+        idempotencyKey: `turn:${owner.turnId}:event:step-completed:${stepId}`, sequence: "41", payload: { stepId, status: "completed", taskId: owner.rootTaskId } },
     ])
     mocks.readReservations.mockResolvedValue({ rootRemaining: 3, rootContinuations: 2, continuationAnchor: anchor })
 
@@ -275,10 +275,10 @@ describe("root budget wait Step creation", () => {
 
     mocks.handoffEvents.mockReturnValue([
       { id: "rejected", type: "final.rejected", taskId: owner.rootTaskId, correlationId: stepId, itemId: null,
-        idempotencyKey: `final-rejected:${stepId}`, sequence: "41", payload: { code: "business_precondition_failed",
+        idempotencyKey: `turn:${owner.turnId}:event:final-rejected:${stepId}`, sequence: "41", payload: { code: "business_precondition_failed",
           blocker: "child_tasks_pending", taskId: owner.rootTaskId, rootBudgetWaitHandoff: rootChildPendingBudgetWaitHandoff(stepId) } },
       { id: "completed", type: "step.completed", taskId: owner.rootTaskId, correlationId: stepId, itemId: null,
-        idempotencyKey: `step-completed:${stepId}`, sequence: "40", payload: { stepId, status: "completed", taskId: owner.rootTaskId } },
+        idempotencyKey: `turn:${owner.turnId}:event:step-completed:${stepId}`, sequence: "40", payload: { stepId, status: "completed", taskId: owner.rootTaskId } },
     ])
     await expect(startRootStepOrWait(db.pool as never, input())).rejects.toThrow("root_budget_wait_handoff_lifecycle_invalid")
   })
@@ -289,10 +289,10 @@ describe("root budget wait Step creation", () => {
     mocks.handoffStep.mockReturnValue([{ id: stepId, taskId: owner.rootTaskId, attempt: 1, status: "completed" }])
     mocks.handoffEvents.mockReturnValue([
       { id: "rejected", type: "final.rejected", taskId: owner.rootTaskId, correlationId: stepId, itemId: null,
-        idempotencyKey: `final-rejected:${stepId}`, sequence: "40", payload: { code: "business_precondition_failed",
+        idempotencyKey: `turn:${owner.turnId}:event:final-rejected:${stepId}`, sequence: "40", payload: { code: "business_precondition_failed",
           blocker: "child_tasks_pending", taskId: owner.rootTaskId, rootBudgetWaitHandoff: rootChildPendingBudgetWaitHandoff(stepId) } },
       { id: "completed", type: "step.completed", taskId: owner.rootTaskId, correlationId: stepId, itemId: null,
-        idempotencyKey: `step-completed:${stepId}`, sequence: "41", payload: { stepId, status: "completed", taskId: owner.rootTaskId } },
+        idempotencyKey: `turn:${owner.turnId}:event:step-completed:${stepId}`, sequence: "41", payload: { stepId, status: "completed", taskId: owner.rootTaskId } },
     ])
     mocks.readReservations.mockResolvedValue({ rootRemaining: 2, rootContinuations: 2, continuationAnchor: anchor })
 
