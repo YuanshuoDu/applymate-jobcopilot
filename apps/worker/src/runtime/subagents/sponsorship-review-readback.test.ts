@@ -45,7 +45,8 @@ function resultFor(source: ReturnType<typeof setup>["source"], packet: NativeVer
 
 describe("private sponsorship review readback", () => {
   it("accepts one exact saved-description segment only when one criterion passes and the other explicitly does not", () => {
-    const { source, packet, control } = setup()
+    const description = "For this Backend Engineer role in Ireland, work visa sponsorship is available."
+    const { source, packet, control } = setup(description)
     const citationRef = packet.evidence[0]!.referenceId
     const observation = resultFor(source, packet, control, [
       { disposition: "passed", reasonCode: "meets_criterion", evidenceReferenceIds: [citationRef] },
@@ -54,6 +55,9 @@ describe("private sponsorship review readback", () => {
     expect(observation).toMatchObject({ status: "explicit", claim: { polarity: "available", countryCode: "IE" },
       citation: { field: "description", quote: expect.stringContaining("Ireland") },
       reviewProof: { disposition: "passed", bindingDigest: source.binding.bindingDigest } })
+    if (observation?.status !== "explicit") throw new Error("expected explicit observation")
+    expect(observation.citation).toEqual({ field: "description", startByte: 0,
+      endByte: Buffer.byteLength(description, "utf8"), quote: description })
     expect(source.sourceContext.sourceUrl).toBe("https://jobs.example.test/role")
     expect(canonicalNativeVerificationJson(observation)).not.toMatch(/secret|token=private|#fragment/u)
     expect(canonicalNativeVerificationJson(observation)).not.toContain("controlTaskId")
@@ -70,6 +74,17 @@ describe("private sponsorship review readback", () => {
     expect(observation).toMatchObject({ status: "explicit", claim: { polarity: "unavailable", countryCode: "IE" } })
   })
 
+  it("keeps the role and country together across a company Inc. abbreviation", () => {
+    const description = "For this Backend Engineer role at Example Inc. in Ireland, work visa sponsorship is available."
+    const { source, packet, control } = setup(description)
+    const ref = packet.evidence[0]!.referenceId
+    const observation = resultFor(source, packet, control, [
+      { disposition: "passed", reasonCode: "meets_criterion", evidenceReferenceIds: [ref] },
+      { disposition: "failed", reasonCode: "does_not_meet_criterion", evidenceReferenceIds: [] },
+    ])
+    expect(observation).toMatchObject({ status: "explicit", claim: { polarity: "available", countryCode: "IE" } })
+  })
+
   it.each([
     ["neutral sponsorship reference", "For this Backend Engineer role in Ireland, see our work visa sponsorship information."],
     ["conditional availability", "For this Backend Engineer role in Ireland, work visa sponsorship is available only to eligible candidates."],
@@ -79,6 +94,10 @@ describe("private sponsorship review readback", () => {
     ["question wording", "For this Backend Engineer role in Ireland, work visa sponsorship is available?"],
     ["incomplete statement", "For this Backend Engineer role in Ireland, work visa sponsorship is available"],
     ["company-level statement", "Work visa sponsorship is available at our company. This Backend Engineer role is based in Ireland."],
+    ["ellipsis before qualifier", "For this Backend Engineer role in Ireland, work visa sponsorship is available... only if the applicant already has the right to work."],
+    ["e.g. before qualifier", "For this Backend Engineer role in Ireland, work visa sponsorship is available, e.g. only if the applicant already has the right to work."],
+    ["Inc. before ellipsis qualifier", "For this Backend Engineer role at Example Inc. in Ireland, work visa sponsorship is available... only if the applicant already has the right to work."],
+    ["repeated terminal punctuation", "For this Backend Engineer role in Ireland, work visa sponsorship is available!!!"],
   ])("keeps %s inconclusive despite a passing available criterion", (_label, description) => {
     const { source, packet, control } = setup(description)
     const ref = packet.evidence[0]!.referenceId
@@ -99,8 +118,39 @@ describe("private sponsorship review readback", () => {
       return segment.quote.includes(statement) && !segment.quote.includes("unless")
     })!
     const segment = JSON.parse(selected.summary) as { endByte: number; quote: string }
+    const qualifierSegment = packet.evidence.find(item => (JSON.parse(item.summary) as { quote: string }).quote.includes("unless"))!
+    expect((JSON.parse(qualifierSegment.summary) as { startByte: number }).startByte).toBeGreaterThanOrEqual(900)
     expect(segment.endByte).toBe(900)
     expect(segment.quote.endsWith(statement)).toBe(true)
+    const observation = resultFor(source, packet, control, [
+      { disposition: "passed", reasonCode: "meets_criterion", evidenceReferenceIds: [selected.referenceId] },
+      { disposition: "failed", reasonCode: "does_not_meet_criterion", evidenceReferenceIds: [] },
+    ])
+    expect(observation).toMatchObject({ status: "inconclusive", reason: "interpretation_unverified" })
+  })
+
+  it("keeps a later cross-segment negation in the full listing inconclusive", () => {
+    const statement = "For this Backend Engineer role in Ireland, work visa sponsorship is available."
+    const prefix = "x".repeat(900 - Buffer.byteLength(statement, "utf8") - 40) + ". "
+    const description = prefix + statement + " ".repeat(40) + "This does not apply to applicants without existing work authorization."
+    const { source, packet, control } = setup(description)
+    const selected = packet.evidence.find(item => (JSON.parse(item.summary) as { quote: string }).quote.includes(statement))!
+    const negationSegment = packet.evidence.find(item => (JSON.parse(item.summary) as { quote: string }).quote.includes("does not apply"))!
+    expect((JSON.parse(negationSegment.summary) as { startByte: number }).startByte).toBeGreaterThanOrEqual(900)
+    const observation = resultFor(source, packet, control, [
+      { disposition: "passed", reasonCode: "meets_criterion", evidenceReferenceIds: [selected.referenceId] },
+      { disposition: "failed", reasonCode: "does_not_meet_criterion", evidenceReferenceIds: [] },
+    ])
+    expect(observation).toMatchObject({ status: "inconclusive", reason: "interpretation_unverified" })
+  })
+
+  it("keeps a distant full-description qualifier inconclusive", () => {
+    const statement = "For this Backend Engineer role in Ireland, work visa sponsorship is available."
+    const description = statement + " Additional listing detail. ".repeat(45)
+      + "Only applicants who already have the right to work are eligible."
+    expect(Buffer.byteLength(description, "utf8")).toBeGreaterThan(900)
+    const { source, packet, control } = setup(description)
+    const selected = packet.evidence.find(item => (JSON.parse(item.summary) as { quote: string }).quote.includes(statement))!
     const observation = resultFor(source, packet, control, [
       { disposition: "passed", reasonCode: "meets_criterion", evidenceReferenceIds: [selected.referenceId] },
       { disposition: "failed", reasonCode: "does_not_meet_criterion", evidenceReferenceIds: [] },
@@ -115,7 +165,8 @@ describe("private sponsorship review readback", () => {
     const { source, packet, control } = setup(description)
     const selected = packet.evidence.find(item => (JSON.parse(item.summary) as { quote: string }).quote.includes(available))!
     expect((JSON.parse(selected.summary) as { startByte: number }).startByte).toBeLessThan(900)
-    expect(packet.evidence.some(item => (JSON.parse(item.summary) as { quote: string }).quote.includes(unavailable))).toBe(true)
+    const contradictionSegment = packet.evidence.find(item => (JSON.parse(item.summary) as { quote: string }).quote.includes(unavailable))!
+    expect((JSON.parse(contradictionSegment.summary) as { startByte: number }).startByte).toBeGreaterThanOrEqual(900)
     const observation = resultFor(source, packet, control, [
       { disposition: "passed", reasonCode: "meets_criterion", evidenceReferenceIds: [selected.referenceId] },
       { disposition: "failed", reasonCode: "does_not_meet_criterion", evidenceReferenceIds: [] },

@@ -45,9 +45,22 @@ const HAS_SPONSORSHIP_MENTION = /\bsponsorships?\b/iu
 const AVAILABLE_SPONSORSHIP = /\b(?:work\s+)?visa\s+sponsorship\s+(?:(?:is|are)\s+)?available\b/giu
 const UNAVAILABLE_SPONSORSHIP = /\b(?:work\s+)?visa\s+sponsorship\s+(?:(?:is|are)\s+)?(?:not\s+available|unavailable)\b/giu
 const QUALIFIER_OR_CONTRADICTION = /\b(?:if|unless|except|only|provided|subject\s+to|depending|contingent|conditional|may|might|could|would|typically|generally|case[- ]by[- ]case|eligible|where\s+applicable|based\s+on|when|however|although|but|whereas|otherwise|requires?|required|not|no|never|cannot|can(?:not|'t|’t)|unable|refus(?:e|al)|deny|denied|depends?)\b/iu
+const REVIEW_ABBREVIATIONS = /\b(?:e\.g\.|i\.e\.|inc\.|ltd\.|co\.|corp\.|llc\.|plc\.|dr\.|mr\.|mrs\.|ms\.|prof\.|sr\.|jr\.|st\.|vs\.|etc\.|(?:[A-Z]\.){2,})/giu
+
+function abbreviationPeriods(value: string): ReadonlySet<number> {
+  const periods = new Set<number>()
+  for (const match of value.matchAll(REVIEW_ABBREVIATIONS)) {
+    const start = match.index ?? 0
+    for (let offset = 0; offset < match[0].length; offset++) {
+      if (match[0][offset] === ".") periods.add(start + offset)
+    }
+  }
+  return periods
+}
 
 function sentenceSpans(value: string): readonly SentenceSpan[] {
   const spans: SentenceSpan[] = []
+  const abbreviations = abbreviationPeriods(value)
   let start = 0
   const append = (end: number) => {
     let first = start
@@ -60,9 +73,20 @@ function sentenceSpans(value: string): readonly SentenceSpan[] {
     }
   }
   for (let index = 0; index < value.length; index++) {
-    if (!/[.!?\r\n]/u.test(value[index]!)) continue
-    append(index + 1)
-    start = index + 1
+    const character = value[index]!
+    if (character === "\r" || character === "\n") {
+      append(index + 1)
+      start = index + 1
+      continue
+    }
+    if (!/[.!?…]/u.test(character)) continue
+    if (character === "." && (abbreviations.has(index)
+      || /[\p{L}\p{N}]/u.test(value[index - 1] ?? "") && /[\p{L}\p{N}]/u.test(value[index + 1] ?? ""))) continue
+    let end = index + 1
+    while (end < value.length && /[.!?…]/u.test(value[end]!)) end++
+    append(end)
+    start = end
+    index = end - 1
   }
   append(value.length)
   return spans
@@ -75,9 +99,11 @@ function hasQualifierOrContradiction(value: string, polarity: "available" | "una
     : normalized
   return QUALIFIER_OR_CONTRADICTION.test(checked)
     || /\bfor\s+(?:applicants?|candidates?|employees?|citizens?|residents?|nationals?|non[- ]?EU|EU\s+citizens?)\b/iu.test(checked)
+    || /\b(?:e\.g|i\.e)\./iu.test(checked)
+    || /(?:\.{2,}|(?:\.\s*){2,}|…|[!?]{2,})/u.test(checked)
 }
 
-/** Requires one complete, unqualified visa-sponsorship statement in the current listing. */
+/** Requires a complete citation and scans the whole listing so chunk or punctuation boundaries cannot hide caveats. */
 function citationSupportsSponsorshipClaim(input: Readonly<{
   description: string; segment: CitationSegment; role: string; countryCode: string; polarity: "available" | "unavailable"
 }>): boolean {
@@ -91,7 +117,7 @@ function citationSupportsSponsorshipClaim(input: Readonly<{
   const claimIndex = sentences.findIndex(sentence => HAS_SPONSORSHIP_MENTION.test(sentence.quote))
   if (claimIndex < 0 || sentences.filter(sentence => HAS_SPONSORSHIP_MENTION.test(sentence.quote)).length !== 1) return false
   const claim = sentences[claimIndex]!
-  if (!claim.quote.endsWith(".") || segment.startByte > claim.startByte || segment.endByte < claim.endByte
+  if (claim.quote.match(/[.!?…]+$/u)?.[0] !== "." || segment.startByte > claim.startByte || segment.endByte < claim.endByte
     || !sponsorshipQuoteMatchesTargetScope(claim.quote, role, countryCode)) return false
 
   const availableCount = [...claim.quote.matchAll(AVAILABLE_SPONSORSHIP)].length
@@ -99,8 +125,7 @@ function citationSupportsSponsorshipClaim(input: Readonly<{
   if (availableCount + unavailableCount !== 1
     || (polarity === "available" ? availableCount !== 1 : unavailableCount !== 1)) return false
 
-  const nearby = [sentences[claimIndex - 1], claim, sentences[claimIndex + 1]].filter((value): value is SentenceSpan => value !== undefined)
-  return !nearby.some(sentence => hasQualifierOrContradiction(sentence.quote, polarity))
+  return !hasQualifierOrContradiction(description, polarity)
 }
 
 /** Maps only exact Reviewer verdict/citation identities; all uncertainty stays inconclusive. */
