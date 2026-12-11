@@ -234,6 +234,11 @@ function reviewedSourceTurnFailureProjection(input: {
   }
 }
 
+async function hasPersistedModelStartEvent(input: { sessionId: string; turnId: string; rootTaskId: string; stepId: string }): Promise<boolean> {
+  return (await testDb.agentEvent.count({ where: { sessionId: input.sessionId, turnId: input.turnId, taskId: input.rootTaskId,
+    correlationId: input.stepId, itemId: null, type: "model.started", actor: "orchestrator" } })) > 0
+}
+
 async function emitReviewedSourceTurnFailure(userId: string, sessionId: string, turnId: string, waitError: unknown,
   terminalTurn = false): Promise<void> {
   try {
@@ -250,8 +255,8 @@ async function emitReviewedSourceTurnFailure(userId: string, sessionId: string, 
     ])
     const root = roots.length === 1 ? roots[0]! : null
     const step = steps[0] ?? null
-    const modelStarted = Boolean(root && step && await testDb.agentEvent.count({ where: { sessionId, turnId, taskId: rootTaskId!,
-      itemId: step.id, type: "model.started", actor: "orchestrator" } }))
+    const modelStarted = Boolean(root && step && await hasPersistedModelStartEvent({ sessionId, turnId,
+      rootTaskId: rootTaskId!, stepId: step.id }))
     const projection = reviewedSourceTurnFailureProjection({ waitError, terminalTurn, checkpoint, turn, root, step, modelStarted })
     process.stderr.write(`REVIEWED_SOURCE_TURN_BOUNDARY ${JSON.stringify(projection)}\n`)
   } catch { process.stderr.write("REVIEWED_SOURCE_TURN_BOUNDARY unavailable\n") }
@@ -3012,6 +3017,10 @@ async function startReviewedSource(label: ReviewedSourceLabel, reportBoundary?: 
   expect(turn).toMatchObject({ source: "user", executionMode: "canonical_task_graph", input: { selectedJobPreparation: { jobId: scope.jobId } } })
   reportBoundary?.("source_root")
   if (!turn.rootTaskId) throw new Error("reviewed_source_root_missing")
+  const completedStep = await testDb.agentStep.findFirst({ where: { sessionId: scope.sessionId, turnId: sourceTurnId,
+    taskId: turn.rootTaskId, status: "completed", errorCode: null }, orderBy: { ordinal: "desc" }, select: { id: true } })
+  if (!completedStep || !await hasPersistedModelStartEvent({ sessionId: scope.sessionId, turnId: sourceTurnId,
+    rootTaskId: turn.rootTaskId, stepId: completedStep.id })) throw new Error("reviewed_source_model_start_readback_missing")
   return { ...scope, resumeId, token, sourceTurnId, sourceRootId: turn.rootTaskId }
 }
 
