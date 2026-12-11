@@ -610,7 +610,7 @@ async function assertAcceptedScoutPlanReceipt(pool: Pool, ids: FixtureIds, rootT
     [node.taskId, ids.userId, ids.sessionId, ids.turnId, rootTaskId])
   expect(persisted.rows).toHaveLength(1)
   expect(persisted.rows[0]).toMatchObject({ status: "queued", attemptCount: 0, role: "scout", taskType: "job_discovery",
-    allowedActions: [...TASK_GRAPH_TEMPLATES.scout.allowedActions], parentTaskId: rootTaskId, rootTaskId, attempt: 1, policyVersion: 1,
+    allowedActions: [...interactiveScoutTemplate.allowedActions], parentTaskId: rootTaskId, rootTaskId, attempt: 1, policyVersion: 1,
     policy: CHILD_STEP_RESERVATION_POLICY, reservedSteps: 2, state: "reserved", receiptEventId: event.id,
     receiptSequence: event.sequence, graphItemId: itemId, graphRevision: 1, nodeKey: node.key, planStepId: event.causationId,
     planFingerprint: payload?.fingerprint, dispatchOutboxCount: "1" })
