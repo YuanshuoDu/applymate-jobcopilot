@@ -17,7 +17,8 @@ const lease: TurnLease = Object.freeze({ ...payload, userId: "user-1", leaseVers
   leaseStartedAt: approvedAt, leaseExpiresAt: new Date(approvedAt.getTime() + leaseMs) })
 const pool = { connect: vi.fn() } as unknown as LeasePool
 const currentJobId = turnJobId(payload.turnId, 17)
-const claim = (jobId = currentJobId, admission = protectedApprovedFillTerminalAdmission) => claimCanonicalTurnQueueLease({
+const claim = (jobId = currentJobId,
+  admission: typeof protectedApprovedFillTerminalAdmission | undefined = protectedApprovedFillTerminalAdmission) => claimCanonicalTurnQueueLease({
   pool, payload, jobId, leaseMs, now: vi.fn().mockReturnValueOnce(startedAt).mockReturnValue(approvedAt),
   approvedFillTerminalAdmission: admission,
 })

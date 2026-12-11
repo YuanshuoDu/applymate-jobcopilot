@@ -19,7 +19,7 @@ export function getApprovedFillTerminalClaim(lease: TurnLease): CanonicalApprove
   return claims.get(lease)
 }
 
-/** Claims a derived waiting Session's queued Fill only after proving its approved wake. */
+/** Claims a queued Fill only after proving its exact approved wake. */
 export async function claimApprovedFillTerminalLease(input: Readonly<{
   pool: LeasePool; payload: TurnJobPayload; now: Date; leaseMs: number; dispatchGeneration?: number
 }>): Promise<TurnLease | null> {

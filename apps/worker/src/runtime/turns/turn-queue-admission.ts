@@ -18,7 +18,7 @@ function dispatchGeneration(turnId: string, jobId: string | undefined): number |
   return Number.isSafeInteger(generation) && generation >= 0 && turnJobId(turnId, generation) === jobId ? generation : undefined
 }
 
-/** A canonical queue caller may try completion-only admission after ordinary ownership is denied. */
+/** A guarded canonical queue caller may claim an exact approved Fill before ordinary execution. */
 export async function claimCanonicalTurnQueueLease(input: Readonly<{
   pool: LeasePool
   payload: TurnJobPayload
