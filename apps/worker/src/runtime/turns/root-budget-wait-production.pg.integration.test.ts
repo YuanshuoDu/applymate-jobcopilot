@@ -7,7 +7,7 @@ import { Pool, type PoolClient } from "pg"
 import type { RepositoryJsonValue, TenantScope } from "@jobcopilot/agent-protocol"
 import type { ModelAdapter, ModelCapabilityProfile } from "@jobcopilot/agent-model"
 import { executionOwnerFence, type TurnExecutionOwnerFence } from "../execution-owner.js"
-import { createPgContextOwnerFence, StepContextBuilder } from "../context/step-context-builder.js"
+import { createPgContextOwnerFence, StepContextBuilder, type StepContext } from "../context/step-context-builder.js"
 import { createPgInputClaimStore } from "../context/input-claim-store.js"
 import { defaultSubagentPolicy, type PgSubagentPool, type SubagentPolicy } from "../subagents/types.js"
 import { PgSubagentTaskStore } from "../subagents/pg-store.js"
@@ -29,6 +29,10 @@ import { validateTaskGraphVerificationContract } from "../planning/task-graph-ve
 import { reconcilePendingSessionControls } from "../session-control/pause-recovery.js"
 import { claimTurnLease, releaseTurnLease, type TurnJobPayload, type TurnLease } from "./lease.js"
 import { createPgTurnEngineStore } from "./turn-engine-store.js"
+import { runAdmittedModelStep } from "./admitted-model-step.js"
+import { replayRootBudgetCandidateStart } from "./turn-execution-root-budget-wait.js"
+import { TurnExecutionEventWriter } from "./turn-execution-events.js"
+import type { TurnExecutionOptions, TurnExecutionStore } from "./turn-execution-types.js"
 import { buildModelRequest } from "./turn-engine-messages.js"
 import { toRepositoryJson } from "./turn-engine-types.js"
 import { ROOT_CHILD_STEP_BUDGET_ENABLED_ENV, readRootStepReservations } from "./turn-engine-root-step-reservations.js"
@@ -89,6 +93,10 @@ type Fixture = {
   siblingTaskId?: string; siblingOwnerId?: string
   policy: SubagentPolicy; taskStore: PgSubagentTaskStore
 }
+type BoundRootBudgetCandidate = Readonly<{
+  binding: Awaited<ReturnType<NonNullable<ReturnType<typeof createPgTurnEngineStore>["bindRootBudgetWakeCandidate"]>>>
+  context: StepContext
+}>
 type SessionRowBarrier = { client: PoolClient; pid: number; released: boolean }
 
 function disposableDatabaseUrl(): string | null {
@@ -319,7 +327,7 @@ describePg("Root budget Wait production transactions on disposable PostgreSQL", 
         inputThroughSequence: 0n, modelProfileSnapshot: persistedModelProfileSnapshot })
       expect(firstCandidate).toMatchObject({ kind: "candidate", binding: "unbound", waitId: fixture.waitId })
       const firstBinding = await bindCandidate(pool!, fixture, resumedLease, owner, firstCandidate)
-      expect(firstBinding.kind).toBe("bound")
+      expect(firstBinding.binding.kind).toBe("bound")
       const firstStepStartedEventId = await persistCandidateStartedEvent(store, fixture, owner, firstCandidate)
       expect(await countEvent(pool!, fixture, firstCandidate.step.id, "model.started")).toBe(0)
 
@@ -339,11 +347,61 @@ describePg("Root budget Wait production transactions on disposable PostgreSQL", 
         step: { id: firstCandidate.step.id, ordinal: firstCandidate.step.ordinal } })
       expect(replayCandidate.stepStartedEventId).toBe(firstStepStartedEventId)
       const replayBinding = await bindCandidate(pool!, fixture, restartedLease, restartedOwner, replayCandidate)
-      expect(replayBinding.kind).toBe("bound_replay")
-      expect(replayBinding.contextDigest).toBe(firstBinding.contextDigest)
+      expect(replayBinding.binding.kind).toBe("bound_replay")
+      expect(replayBinding.binding.contextDigest).toBe(firstBinding.binding.contextDigest)
       expect(await candidateBindingCount(pool!, fixture)).toBe(1)
       expect(await countEvent(pool!, fixture, firstCandidate.step.id, "model.started")).toBe(0)
       expect(await turnDispatchCount(pool!, fixture)).toBe(1)
+
+      expect(await activeRootStreamingStepCount(pool!, fixture, restartedLease, replayCandidate.step.id)).toBe(1)
+      const activeWriter = rootEventWriter(restartedOwner, store)
+      await replayRootBudgetCandidateStart(activeWriter, replayCandidate.step, fixture.rootTaskId,
+        replayCandidate.stepStartedCausationId)
+      const replayedStepStarted = await readSingleEvent(pool!, fixture, replayCandidate.step.id, "step.started")
+      expect(replayedStepStarted.id).toBe(firstStepStartedEventId)
+      expect(replayedStepStarted.causationId).toBe(replayCandidate.stepStartedCausationId)
+      const activeAgenda = buildCognitiveAgendaStepReceipt({ scope: { sessionId: fixture.sessionId, turnId: fixture.turnId,
+        taskId: fixture.rootTaskId, stepId: replayCandidate.step.id }, rootTaskId: fixture.rootTaskId,
+        context: replayBinding.context, agenda: buildCognitiveActionAgenda(replayBinding.context),
+        inputThroughSequence: replayBinding.context.inputThroughSequence, consumedInputIds: replayBinding.context.consumedInputIds })
+      const activeAgendaKey = cognitiveAgendaReceiptIdempotencyKey(replayCandidate.step.id)
+      if (!activeAgenda || !activeAgendaKey) throw new Error("Root budget replay could not build the canonical agenda")
+      const activeAgendaEventId = await activeWriter.append(COGNITIVE_AGENDA_EVENT_TYPE, replayCandidate.step.id, null,
+        activeAgenda, activeAgendaKey)
+      let releaseModelCall!: () => void
+      let reportModelStarted!: () => void
+      const modelCallGate = new Promise<void>(resolve => { releaseModelCall = resolve })
+      const modelStarted = new Promise<void>(resolve => { reportModelStarted = resolve })
+      const modelExecution = runAdmittedModelStep({ writer: activeWriter, stepId: replayCandidate.step.id,
+        taskId: fixture.rootTaskId, provider: PROFILE.provider, model: PROFILE.model,
+        invoke: async () => { reportModelStarted(); await modelCallGate; return { toolCalls: [] } } })
+      try {
+        await Promise.race([modelStarted, modelExecution.then(() => { throw new Error("Active model call completed before the pause witness") })])
+        expect(await countEvent(pool!, fixture, replayCandidate.step.id, "model.started")).toBe(1)
+        expect((await readSingleEvent(pool!, fixture, replayCandidate.step.id, "model.started")).causationId).toBe(activeAgendaEventId)
+        expect(await unmatchedModelCallCount(pool!, fixture, replayCandidate.step.id)).toBe(1)
+        const blockedCallsBefore = await pauseBlockedCallCount(pool!, fixture)
+        const activePauseRevision = await readTurnRevision(pool!, fixture.turnId)
+        await expect(web.controls.control({ sessionId: fixture.sessionId, userId: fixture.userId,
+          clientMessageId: `pause-active-model-${fixture.suffix}`, action: "pause", expectedTurnId: fixture.turnId,
+          expectedRevision: activePauseRevision })).resolves.toMatchObject({ status: "pausing", disposition: "requested" })
+        await expect(reconcilePendingSessionControls(pool!)).resolves.toMatchObject({ scanned: 1, reconciled: 1, failed: 0 })
+        expect(await readSessionStatus(pool!, fixture.sessionId)).toBe("pausing")
+        expect(await pauseBlockedCallCount(pool!, fixture)).toBe(blockedCallsBefore + 1)
+        expect(await latestPauseBlockerFlags(pool!, fixture)).toEqual({ call: true, streamingStep: true })
+        expect(await activeRootStreamingStepCount(pool!, fixture, restartedLease, replayCandidate.step.id)).toBe(1)
+
+        releaseModelCall()
+        await expect(modelExecution).resolves.toMatchObject({ toolCalls: [] })
+        expect(await countEvent(pool!, fixture, replayCandidate.step.id, "model.completed")).toBe(1)
+        expect(await unmatchedModelCallCount(pool!, fixture, replayCandidate.step.id)).toBe(0)
+        await expect(reconcilePendingSessionControls(pool!)).resolves.toMatchObject({ scanned: 1, reconciled: 1, failed: 0 })
+        expect(await readSessionStatus(pool!, fixture.sessionId)).toBe("pausing")
+        expect(await latestPauseBlockerFlags(pool!, fixture)).toEqual({ call: false, streamingStep: true })
+      } finally {
+        releaseModelCall()
+        await modelExecution.catch(() => undefined)
+      }
     } finally {
       if (barrier && !barrierReleased) await releaseSessionRow(barrier)
       await Promise.allSettled(pending)
@@ -896,7 +954,7 @@ async function pauseBlockedCallCount(database: Pool, value: Fixture): Promise<nu
 
 async function bindCandidate(database: Pool, value: Fixture, lease: TurnLease,
   owner: TurnExecutionOwnerFence, candidate: Awaited<ReturnType<NonNullable<ReturnType<typeof createPgTurnEngineStore>["startRootBudgetWakeCandidate"]>>>):
-  Promise<Awaited<ReturnType<NonNullable<ReturnType<typeof createPgTurnEngineStore>["bindRootBudgetWakeCandidate"]>>>> {
+  Promise<BoundRootBudgetCandidate> {
   const input = rootBudgetWaitContextInputFromOutcome(candidate.projection.outcome)
   if (!input || input.waitId !== value.waitId) throw new Error("Root budget fixture candidate has no strict outcome projection")
   const scope: TenantScope = { userId: value.userId }
@@ -909,7 +967,8 @@ async function bindCandidate(database: Pool, value: Fixture, lease: TurnLease,
   const request = buildModelRequest({ context, model, tools: [], sessionId: value.sessionId, turnId: value.turnId,
     stepId: candidate.step.id, userId: value.userId, taskId: value.rootTaskId, rootTaskId: value.rootTaskId,
     signal: new AbortController().signal })
-  return createPgTurnEngineStore(database).bindRootBudgetWakeCandidate!({ owner, waitId: value.waitId, context, preparedRequest: request })
+  const binding = await createPgTurnEngineStore(database).bindRootBudgetWakeCandidate!({ owner, waitId: value.waitId, context, preparedRequest: request })
+  return { binding, context }
 }
 
 async function persistCandidateStartedEvent(store: ReturnType<typeof createPgTurnEngineStore>, value: Fixture,
@@ -957,6 +1016,56 @@ async function countEvent(database: Pool, value: Fixture, stepId: string, type: 
     WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" = $3 AND "correlationId" = $4 AND "type" = $5`,
   [value.sessionId, value.turnId, value.rootTaskId, stepId, type])
   return result.rows[0]?.count ?? 0
+}
+async function readSingleEvent(database: Pool, value: Fixture, stepId: string, type: string): Promise<{ id: string; causationId: string | null }> {
+  const result = await database.query<{ id: string; causationId: string | null }>(`SELECT "id", "causationId" FROM "agent_events"
+    WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" = $3 AND "correlationId" = $4 AND "type" = $5`,
+  [value.sessionId, value.turnId, value.rootTaskId, stepId, type])
+  if (result.rows.length !== 1) throw new Error("Root budget fixture event was not exact")
+  return result.rows[0]!
+}
+function rootEventWriter(owner: TurnExecutionOwnerFence, store: ReturnType<typeof createPgTurnEngineStore>): TurnExecutionEventWriter {
+  // This is the same identity-to-owner mapping used by TurnEngine.bindStore, narrowed to the writer's append call.
+  const executionStore: Pick<TurnExecutionStore, "appendEvent"> = {
+    appendEvent: input => {
+      const { identity, ...event } = input
+      return store.appendEvent({ ...event, owner: identity })
+    },
+  }
+  return new TurnExecutionEventWriter({ identity: owner, store: executionStore } as unknown as TurnExecutionOptions)
+}
+async function activeRootStreamingStepCount(database: Pool, value: Fixture, lease: TurnLease, stepId: string): Promise<number> {
+  const result = await database.query<{ count: number }>(`SELECT COUNT(*)::int AS "count" FROM "agent_turns" AS turn
+    JOIN "agent_sessions" AS session ON session."id" = turn."sessionId" AND session."userId" = turn."userId"
+    JOIN "sub_agent_tasks" AS task ON task."id" = turn."rootTaskId" AND task."sessionId" = turn."sessionId" AND task."turnId" = turn."id"
+    JOIN "agent_steps" AS step ON step."sessionId" = turn."sessionId" AND step."turnId" = turn."id" AND step."taskId" = task."id"
+    WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3 AND turn."status" = 'in_progress'
+      AND turn."leaseOwnerId" = $4 AND turn."leaseVersion" = $5 AND turn."leaseExpiresAt" > $6
+      AND session."status" IN ('running', 'pausing') AND task."id" = $7 AND task."rootTaskId" = task."id"
+      AND task."parentTaskId" IS NULL AND task."role" = 'orchestrator' AND task."taskType" = 'root'
+      AND task."status" = 'running' AND task."leaseOwner" = $4 AND task."leaseExpiresAt" > $6 AND task."attemptCount" = 1
+      AND task."interruptRequestedAt" IS NULL AND step."id" = $8 AND step."status" = 'streaming'
+      AND step."attempt" = 1`,
+  [value.turnId, value.sessionId, value.userId, lease.ownerId, lease.leaseVersion, new Date(), value.rootTaskId, stepId])
+  return result.rows[0]?.count ?? 0
+}
+async function unmatchedModelCallCount(database: Pool, value: Fixture, stepId: string): Promise<number> {
+  const result = await database.query<{ count: number }>(`SELECT COUNT(*)::int AS "count" FROM "agent_events" AS started
+    WHERE started."sessionId" = $1 AND started."turnId" = $2 AND started."taskId" = $3
+      AND started."correlationId" = $4 AND started."type" = 'model.started' AND started."actor" = 'orchestrator'
+      AND NOT EXISTS (SELECT 1 FROM "agent_events" AS finished WHERE finished."sessionId" = started."sessionId"
+        AND finished."turnId" = started."turnId" AND finished."taskId" = started."taskId"
+        AND finished."correlationId" = started."correlationId" AND finished."type" IN ('model.completed', 'model.failed'))`,
+  [value.sessionId, value.turnId, value.rootTaskId, stepId])
+  return result.rows[0]?.count ?? 0
+}
+async function latestPauseBlockerFlags(database: Pool, value: Fixture): Promise<{ call: boolean; streamingStep: boolean } | null> {
+  const result = await database.query<{ call: boolean; streamingStep: boolean }>(`SELECT
+    COALESCE("payload"->'blockers' ? 'started_external_call', false) AS "call",
+    COALESCE("payload"->'blockers' ? 'streaming_step', false) AS "streamingStep"
+    FROM "agent_events" WHERE "sessionId" = $1 AND "turnId" = $2 AND "type" = 'session.pause_blocked'
+    ORDER BY "sequence" DESC LIMIT 1`, [value.sessionId, value.turnId])
+  return result.rows[0] ?? null
 }
 async function readTurnRevision(database: Pool, turnId: string): Promise<number> {
   const result = await database.query<{ revision: number }>(`SELECT "revision" FROM "agent_turns" WHERE "id" = $1`, [turnId])
