@@ -56,6 +56,17 @@ describe("application submission route acknowledgement", () => {
     expect(page.listenerCount("close")).toBe(0);
   });
 
+  it("classifies unlisted Chromium failures without exposing their text", () => {
+    vi.stubEnv("APPLICATION_TASK_FULL_LOOP_STAGE_OBSERVER_TEST", "true");
+    const page = new EventEmitter();
+    const target = { failure: () => ({ errorText: "net::ERR_FAILED" }) } as unknown as Request;
+    const observe = vi.fn();
+    observeSubmissionRequestFailure(page as unknown as Page, target, observe);
+    page.emit("requestfailed", target);
+    expect(observe).toHaveBeenCalledExactlyOnceWith("request_failed_network");
+    expect(JSON.stringify(observe.mock.calls)).not.toContain("ERR_FAILED");
+  });
+
   it("does not register request diagnostics when the guarded observer is disabled", () => {
     vi.stubEnv("APPLICATION_TASK_FULL_LOOP_STAGE_OBSERVER_TEST", "false");
     const page = new EventEmitter();

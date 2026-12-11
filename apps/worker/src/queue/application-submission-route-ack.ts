@@ -5,7 +5,8 @@ export type ApplicationSubmissionRouteStage =
   | "start_fence_ready" | "start_fence_stopped" | "start_fence_inactive" | "start_fence_uncertain" | "start_fence_threw"
   | "continuation_started" | "continuation_acknowledged" | "continuation_uncertain" | "fence_released"
   | "request_failed_aborted" | "request_failed_connection_refused" | "request_failed_connection_reset"
-  | "request_failed_name_resolution" | "request_failed_proxy" | "request_failed_tls" | "request_failed_blocked" | "request_failed_other";
+  | "request_failed_name_resolution" | "request_failed_proxy" | "request_failed_tls" | "request_failed_blocked"
+  | "request_failed_network" | "request_failed_unknown" | "request_failed_other";
 
 const ROUTE_CONTINUATION_ACK_TIMEOUT_MS = 8_000;
 const MAX_STAGE_OBSERVATIONS = 8;
@@ -44,19 +45,17 @@ export function observeSubmissionRequestFailure(
 }
 
 function requestFailureStage(errorText: string | null | undefined): ApplicationSubmissionRouteStage {
-  switch (errorText) {
-    case "net::ERR_ABORTED": return "request_failed_aborted";
-    case "net::ERR_CONNECTION_REFUSED": return "request_failed_connection_refused";
-    case "net::ERR_CONNECTION_RESET": return "request_failed_connection_reset";
-    case "net::ERR_NAME_NOT_RESOLVED": return "request_failed_name_resolution";
-    case "net::ERR_PROXY_CONNECTION_FAILED":
-    case "net::ERR_TUNNEL_CONNECTION_FAILED": return "request_failed_proxy";
-    case "net::ERR_CERT_AUTHORITY_INVALID":
-    case "net::ERR_CERT_COMMON_NAME_INVALID": return "request_failed_tls";
-    case "net::ERR_BLOCKED_BY_CLIENT":
-    case "net::ERR_BLOCKED_BY_RESPONSE": return "request_failed_blocked";
-    default: return "request_failed_other";
-  }
+  if (!errorText) return "request_failed_unknown";
+  if (errorText === "net::ERR_ABORTED") return "request_failed_aborted";
+  if (errorText === "net::ERR_CONNECTION_REFUSED") return "request_failed_connection_refused";
+  if (errorText === "net::ERR_CONNECTION_RESET") return "request_failed_connection_reset";
+  if (errorText.startsWith("net::ERR_NAME") || errorText.startsWith("net::ERR_DNS")) return "request_failed_name_resolution";
+  if (errorText.startsWith("net::ERR_PROXY") || errorText.startsWith("net::ERR_TUNNEL")) return "request_failed_proxy";
+  if (errorText.startsWith("net::ERR_CERT") || errorText.startsWith("net::ERR_SSL")) return "request_failed_tls";
+  if (errorText.startsWith("net::ERR_BLOCKED")) return "request_failed_blocked";
+  if (errorText.startsWith("net::ERR_CONNECTION")) return "request_failed_connection_reset";
+  if (errorText.startsWith("net::ERR_")) return "request_failed_network";
+  return "request_failed_other";
 }
 
 export async function waitForSubmissionAcknowledgement<T>(start: (signal: AbortSignal) => Promise<T>, stop: AbortSignal): Promise<T> {
