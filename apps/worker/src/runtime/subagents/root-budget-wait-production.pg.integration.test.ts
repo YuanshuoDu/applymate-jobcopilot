@@ -161,7 +161,7 @@ async function candidateConnection(work: (client: PoolClient) => Promise<void>):
   finally { await client.query("RESET ROLE"); client.release() }
 }
 
-const candidateResolverTables = ["agent_sessions", "agent_turns", "agent_steps", "agent_items", "sub_agent_tasks"] as const
+const candidateResolverTables = ["agent_sessions", "agent_turns", "agent_steps", "agent_items", "agent_events", "agent_outbox", "sub_agent_tasks"] as const
 const workspaceRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../../../../../")
 
 function exactSourceStatement(source: string, pattern: RegExp, label: string): string {
@@ -173,6 +173,8 @@ function exactSourceStatement(source: string, pattern: RegExp, label: string): s
 function candidateResolverFixtureStatements(): string[] {
   const roleGrants = readFileSync(resolve(workspaceRoot, "apps/web/prisma/rls/role-grants.sql"), "utf8")
   const enableRls = readFileSync(resolve(workspaceRoot, "apps/web/prisma/rls/enable.sql"), "utf8")
+  const waitMigration = readFileSync(resolve(workspaceRoot,
+    "apps/web/prisma/migrations/20261207120000_agent_root_budget_waits/migration.sql"), "utf8")
   const broadAgentGrant = exactSourceStatement(roleGrants,
     /^GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE[\s\S]*?^TO applymate_candidate;$/gm, "candidate agent table grant")
   for (const table of candidateResolverTables) {
@@ -183,6 +185,9 @@ function candidateResolverFixtureStatements(): string[] {
     ["agent_turns", "candidate_agent_turn_isolation", ["\"userId\" = app_current_user_id()", "EXISTS (SELECT 1 FROM \"agent_sessions\""]],
     ["agent_steps", "candidate_agent_step_isolation", ["EXISTS (SELECT 1 FROM \"agent_sessions\""]],
     ["agent_items", "candidate_agent_item_isolation", ["EXISTS (SELECT 1 FROM \"agent_sessions\"", "session.\"userId\" = app_current_user_id()"]],
+    ["agent_events", "candidate_agent_event_isolation", ["EXISTS (SELECT 1 FROM \"agent_sessions\"", "session.\"userId\" = app_current_user_id()"]],
+    ["agent_outbox", "candidate_agent_outbox_isolation", ["EXISTS (SELECT 1 FROM \"agent_sessions\"", "session.\"id\" = \"aggregateId\"",
+      "session.\"userId\" = app_current_user_id()"]],
     ["sub_agent_tasks", "candidate_sub_agent_task_isolation", ["EXISTS (SELECT 1 FROM \"agent_sessions\""]],
   ] as const
   const privileges = /^GRANT ([A-Z, ]+) ON TABLE/m.exec(broadAgentGrant)?.[1]
@@ -192,6 +197,9 @@ function candidateResolverFixtureStatements(): string[] {
     exactSourceStatement(roleGrants, /^GRANT EXECUTE ON FUNCTION app_current_user_id\(\) TO applymate_candidate;$/gm,
       "candidate owner-function grant"),
     `GRANT ${privileges} ON TABLE ${candidateResolverTables.map(table => `"${table}"`).join(", ")} TO applymate_candidate;`,
+    exactSourceStatement(waitMigration,
+      /^[ \t]*GRANT SELECT, INSERT ON TABLE "agent_root_budget_wait_bindings" TO applymate_candidate;$/gm,
+      "candidate Wait binding select/insert grant"),
   ]
   for (const [table, policy, expectedFragments] of policies) {
     statements.push(exactSourceStatement(enableRls, new RegExp(
@@ -204,8 +212,35 @@ function candidateResolverFixtureStatements(): string[] {
     }
     statements.push(policyStatement)
   }
+  statements.push(exactSourceStatement(waitMigration,
+    /^ALTER TABLE "agent_root_budget_wait_bindings" ENABLE ROW LEVEL SECURITY;$/gm,
+    "candidate Wait binding RLS enable statement"))
+  statements.push(`DROP POLICY IF EXISTS "agent_root_budget_wait_bindings_user_isolation" ON "agent_root_budget_wait_bindings";`)
+  const bindingPolicy = exactSourceStatement(waitMigration,
+    /^CREATE POLICY "agent_root_budget_wait_bindings_user_isolation"[\s\S]*?;$/gm,
+    "candidate Wait binding owner-isolation policy")
+  if (!bindingPolicy.includes("\"userId\" = NULLIF(current_setting('app.user_id', true), '')")
+    || /\bOR\s+TRUE\b/i.test(bindingPolicy)) {
+    throw new Error("Reviewed Wait binding candidate policy does not preserve owner scoping")
+  }
+  statements.push(bindingPolicy)
   return statements
 }
+
+describe("Root Wait candidate resolver fixture SQL", () => {
+  it("reuses the exact scoped grants and RLS for every resolver table", () => {
+    const statements = candidateResolverFixtureStatements()
+    expect(statements).toContain(`GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE ${candidateResolverTables.map(table => `"${table}"`).join(", ")} TO applymate_candidate;`)
+    expect(statements.some(statement => statement.trim()
+      === `GRANT SELECT, INSERT ON TABLE "agent_root_budget_wait_bindings" TO applymate_candidate;`)).toBe(true)
+    for (const table of ["agent_events", "agent_outbox", "agent_root_budget_wait_bindings"]) {
+      expect(statements).toContain(`ALTER TABLE "${table}" ENABLE ROW LEVEL SECURITY;`)
+    }
+    expect(statements.some(statement => statement.includes("candidate_agent_event_isolation"))).toBe(true)
+    expect(statements.some(statement => statement.includes("candidate_agent_outbox_isolation"))).toBe(true)
+    expect(statements.some(statement => statement.includes("agent_root_budget_wait_bindings_user_isolation"))).toBe(true)
+  })
+})
 
 function waitAclRestoreStatements(): string[] {
   const baseMigration = readFileSync(resolve(workspaceRoot,
@@ -508,8 +543,9 @@ describePg("restricted Root Wait discovery on disposable PostgreSQL", () => {
       WITH CHECK ("userId" = NULLIF(current_setting('app.user_id', true), ''))`)
     const claim = "root_wait_discovery.claim_page(integer)"
     await pool!.query(`ALTER FUNCTION ${claim} SET search_path = public, pg_catalog`)
-    expect(await discovery.verify()).toBe(false)
-    await pool!.query(`ALTER FUNCTION ${claim} RESET search_path`)
+    try { expect(await discovery.verify()).toBe(false) }
+    // The verifier requires the original function-local proconfig; RESET would erase it.
+    finally { await pool!.query(`ALTER FUNCTION ${claim} SET search_path = pg_catalog`) }
 
     const renewDefinition = await pool!.query<{ definition: string }>(`SELECT pg_catalog.pg_get_functiondef(
       'root_wait_discovery.renew_page(uuid)'::regprocedure) AS definition`)
