@@ -37,6 +37,72 @@ function utf8Prefix(value: string, maxBytes: number): string {
   return excerpt
 }
 
+type CitationSegment = Readonly<{ startByte: number; endByte: number; quote: string }>
+type SentenceSpan = CitationSegment
+
+const SPONSOR_OR_SPONSORSHIP_MENTION = /\bsponsor(?:s|ed|ing)?\b|\bsponsorships?\b/giu
+const HAS_SPONSORSHIP_MENTION = /\bsponsorships?\b/iu
+const AVAILABLE_SPONSORSHIP = /\b(?:work\s+)?visa\s+sponsorship\s+(?:(?:is|are)\s+)?available\b/giu
+const UNAVAILABLE_SPONSORSHIP = /\b(?:work\s+)?visa\s+sponsorship\s+(?:(?:is|are)\s+)?(?:not\s+available|unavailable)\b/giu
+const QUALIFIER_OR_CONTRADICTION = /\b(?:if|unless|except|only|provided|subject\s+to|depending|contingent|conditional|may|might|could|would|typically|generally|case[- ]by[- ]case|eligible|where\s+applicable|based\s+on|when|however|although|but|whereas|otherwise|requires?|required|not|no|never|cannot|can(?:not|'t|’t)|unable|refus(?:e|al)|deny|denied|depends?)\b/iu
+
+function sentenceSpans(value: string): readonly SentenceSpan[] {
+  const spans: SentenceSpan[] = []
+  let start = 0
+  const append = (end: number) => {
+    let first = start
+    while (first < end && /\s/u.test(value[first]!)) first++
+    while (end > first && /\s/u.test(value[end - 1]!)) end--
+    if (first < end) {
+      const startByte = Buffer.byteLength(value.slice(0, first), "utf8")
+      const quote = value.slice(first, end)
+      spans.push({ startByte, endByte: startByte + Buffer.byteLength(quote, "utf8"), quote })
+    }
+  }
+  for (let index = 0; index < value.length; index++) {
+    if (!/[.!?\r\n]/u.test(value[index]!)) continue
+    append(index + 1)
+    start = index + 1
+  }
+  append(value.length)
+  return spans
+}
+
+function hasQualifierOrContradiction(value: string, polarity: "available" | "unavailable"): boolean {
+  const normalized = value.normalize("NFKC")
+  const checked = polarity === "unavailable"
+    ? normalized.replace(/\b(?:work\s+)?visa\s+sponsorship\s+(?:(?:is|are)\s+)?not\s+available\b/giu, "visa sponsorship unavailable")
+    : normalized
+  return QUALIFIER_OR_CONTRADICTION.test(checked)
+    || /\bfor\s+(?:applicants?|candidates?|employees?|citizens?|residents?|nationals?|non[- ]?EU|EU\s+citizens?)\b/iu.test(checked)
+}
+
+/** Requires one complete, unqualified visa-sponsorship statement in the current listing. */
+function citationSupportsSponsorshipClaim(input: Readonly<{
+  description: string; segment: CitationSegment; role: string; countryCode: string; polarity: "available" | "unavailable"
+}>): boolean {
+  const { description, segment, role, countryCode, polarity } = input
+  const sourceBytes = Buffer.from(description, "utf8")
+  if (segment.startByte < 0 || segment.endByte > sourceBytes.byteLength || segment.endByte <= segment.startByte
+    || sourceBytes.subarray(segment.startByte, segment.endByte).toString("utf8") !== segment.quote
+    || [...description.matchAll(SPONSOR_OR_SPONSORSHIP_MENTION)].length !== 1) return false
+
+  const sentences = sentenceSpans(description)
+  const claimIndex = sentences.findIndex(sentence => HAS_SPONSORSHIP_MENTION.test(sentence.quote))
+  if (claimIndex < 0 || sentences.filter(sentence => HAS_SPONSORSHIP_MENTION.test(sentence.quote)).length !== 1) return false
+  const claim = sentences[claimIndex]!
+  if (!claim.quote.endsWith(".") || segment.startByte > claim.startByte || segment.endByte < claim.endByte
+    || !sponsorshipQuoteMatchesTargetScope(claim.quote, role, countryCode)) return false
+
+  const availableCount = [...claim.quote.matchAll(AVAILABLE_SPONSORSHIP)].length
+  const unavailableCount = [...claim.quote.matchAll(UNAVAILABLE_SPONSORSHIP)].length
+  if (availableCount + unavailableCount !== 1
+    || (polarity === "available" ? availableCount !== 1 : unavailableCount !== 1)) return false
+
+  const nearby = [sentences[claimIndex - 1], claim, sentences[claimIndex + 1]].filter((value): value is SentenceSpan => value !== undefined)
+  return !nearby.some(sentence => hasQualifierOrContradiction(sentence.quote, polarity))
+}
+
 /** Maps only exact Reviewer verdict/citation identities; all uncertainty stays inconclusive. */
 export function readSponsorshipReviewObservation(input: Readonly<{
   taskId: string; status: string; attemptCount: number; failureReason: string | null; interruptRequestedAt: unknown
@@ -86,7 +152,8 @@ export function readSponsorshipReviewObservation(input: Readonly<{
   }
   const binding: SponsorshipObservationBinding = source.binding
   if (!claim || !segment || !evidence || evidence.kind !== "saved_job_listing_description_segment"
-    || !sponsorshipQuoteMatchesTargetScope(segment.quote, source.sourceContext.role, claim.countryCode)) {
+    || !citationSupportsSponsorshipClaim({ description: source.sourceContext.description, segment,
+      role: source.sourceContext.role, countryCode: claim.countryCode, polarity: claim.polarity })) {
     const sourceContext: SponsorshipObservationSourceContext = { ...sourceContextBase,
       descriptionExcerpt: utf8Prefix(source.sourceContext.description, MAX_ROOT_DESCRIPTION_EXCERPT_BYTES), descriptionExcerptStartByte: 0 }
     const raw = { schemaVersion: SPONSORSHIP_OBSERVATION_SCHEMA, status: "inconclusive", reason: "interpretation_unverified",

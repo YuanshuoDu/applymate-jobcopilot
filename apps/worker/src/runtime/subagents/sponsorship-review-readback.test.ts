@@ -59,11 +59,75 @@ describe("private sponsorship review readback", () => {
     expect(canonicalNativeVerificationJson(observation)).not.toContain("controlTaskId")
   })
 
+  it("accepts an explicit unavailable statement only for the matching negative Reviewer criterion", () => {
+    const description = "For this Backend Engineer role in Ireland, work visa sponsorship is not available."
+    const { source, packet, control } = setup(description)
+    const ref = packet.evidence[0]!.referenceId
+    const observation = resultFor(source, packet, control, [
+      { disposition: "failed", reasonCode: "does_not_meet_criterion", evidenceReferenceIds: [] },
+      { disposition: "passed", reasonCode: "meets_criterion", evidenceReferenceIds: [ref] },
+    ])
+    expect(observation).toMatchObject({ status: "explicit", claim: { polarity: "unavailable", countryCode: "IE" } })
+  })
+
+  it.each([
+    ["neutral sponsorship reference", "For this Backend Engineer role in Ireland, see our work visa sponsorship information."],
+    ["conditional availability", "For this Backend Engineer role in Ireland, work visa sponsorship is available only to eligible candidates."],
+    ["cannot sponsor wording", "We cannot sponsor this Backend Engineer role in Ireland."],
+    ["not able to sponsor wording", "The company is not able to sponsor this Backend Engineer role in Ireland."],
+    ["only if wording", "For this Backend Engineer role in Ireland, work visa sponsorship is available only if the applicant already has the right to work."],
+    ["question wording", "For this Backend Engineer role in Ireland, work visa sponsorship is available?"],
+    ["incomplete statement", "For this Backend Engineer role in Ireland, work visa sponsorship is available"],
+    ["company-level statement", "Work visa sponsorship is available at our company. This Backend Engineer role is based in Ireland."],
+  ])("keeps %s inconclusive despite a passing available criterion", (_label, description) => {
+    const { source, packet, control } = setup(description)
+    const ref = packet.evidence[0]!.referenceId
+    const observation = resultFor(source, packet, control, [
+      { disposition: "passed", reasonCode: "meets_criterion", evidenceReferenceIds: [ref] },
+      { disposition: "failed", reasonCode: "does_not_meet_criterion", evidenceReferenceIds: [] },
+    ])
+    expect(observation).toMatchObject({ status: "inconclusive", reason: "interpretation_unverified" })
+  })
+
+  it("keeps a qualifier that begins across a citation segment boundary inconclusive", () => {
+    const statement = "For this Backend Engineer role in Ireland, work visa sponsorship is available"
+    const prefix = "x".repeat(900 - Buffer.byteLength(statement, "utf8") - 2) + ". "
+    const description = prefix + statement + " unless the applicant already has the right to work."
+    const { source, packet, control } = setup(description)
+    const selected = packet.evidence.find(item => {
+      const segment = JSON.parse(item.summary) as { quote: string }
+      return segment.quote.includes(statement) && !segment.quote.includes("unless")
+    })!
+    const segment = JSON.parse(selected.summary) as { endByte: number; quote: string }
+    expect(segment.endByte).toBe(900)
+    expect(segment.quote.endsWith(statement)).toBe(true)
+    const observation = resultFor(source, packet, control, [
+      { disposition: "passed", reasonCode: "meets_criterion", evidenceReferenceIds: [selected.referenceId] },
+      { disposition: "failed", reasonCode: "does_not_meet_criterion", evidenceReferenceIds: [] },
+    ])
+    expect(observation).toMatchObject({ status: "inconclusive", reason: "interpretation_unverified" })
+  })
+
+  it("keeps contradictory sponsorship statements in separate segments inconclusive", () => {
+    const available = "For this Backend Engineer role in Ireland, work visa sponsorship is available."
+    const unavailable = "For this Backend Engineer role in Ireland, work visa sponsorship is not available."
+    const description = "x".repeat(800) + ". " + available + " ".repeat(30) + unavailable
+    const { source, packet, control } = setup(description)
+    const selected = packet.evidence.find(item => (JSON.parse(item.summary) as { quote: string }).quote.includes(available))!
+    expect((JSON.parse(selected.summary) as { startByte: number }).startByte).toBeLessThan(900)
+    expect(packet.evidence.some(item => (JSON.parse(item.summary) as { quote: string }).quote.includes(unavailable))).toBe(true)
+    const observation = resultFor(source, packet, control, [
+      { disposition: "passed", reasonCode: "meets_criterion", evidenceReferenceIds: [selected.referenceId] },
+      { disposition: "failed", reasonCode: "does_not_meet_criterion", evidenceReferenceIds: [] },
+    ])
+    expect(observation).toMatchObject({ status: "inconclusive", reason: "interpretation_unverified" })
+  })
+
   it("keeps an 8 KiB reviewed listing private while projecting only its verified bounded segment", () => {
-    const description = `For this Backend Engineer role in Ireland, work visa sponsorship is available. PRIVATE-SPONSORSHIP-REVIEW-CANARY. ${"Additional listing details. ".repeat(285)}`
+    const description = `For this Backend Engineer role in Ireland, work visa sponsorship is available. PRIVATE-REVIEW-CANARY. ${"Additional listing details. ".repeat(285)}`
     expect(Buffer.byteLength(description, "utf8")).toBeGreaterThan(1024)
     const { source, packet, control } = setup(description)
-    const selected = packet.evidence.find(item => item.summary.includes("PRIVATE-SPONSORSHIP-REVIEW-CANARY"))!
+    const selected = packet.evidence.find(item => item.summary.includes("PRIVATE-REVIEW-CANARY"))!
     const segment = JSON.parse(selected.summary) as { startByte: number; endByte: number; quote: string }
     const observation = resultFor(source, packet, control, [
       { disposition: "passed", reasonCode: "meets_criterion", evidenceReferenceIds: [selected.referenceId] },
@@ -75,12 +139,12 @@ describe("private sponsorship review readback", () => {
     expect(observation.sourceContext.descriptionExcerpt).toBe(segment.quote)
     expect(observation.sourceContext.descriptionExcerptStartByte).toBe(segment.startByte)
     expect(Buffer.byteLength(observation.sourceContext.descriptionExcerpt, "utf8")).toBeLessThanOrEqual(900)
-    expect(observation.sourceContext.descriptionExcerpt).toContain("PRIVATE-SPONSORSHIP-REVIEW-CANARY")
+    expect(observation.sourceContext.descriptionExcerpt).toContain("PRIVATE-REVIEW-CANARY")
     expect(JSON.stringify(observation)).not.toContain(description)
   })
 
   it("keeps a late verified UTF-8 citation as a bounded source-offset excerpt", () => {
-    const description = `${"€".repeat(900)}${"x".repeat(1800)} For this Backend Engineer role in Ireland, work visa sponsorship is available.`
+    const description = `${"€".repeat(900)}${"x".repeat(1800)}. For this Backend Engineer role in Ireland, work visa sponsorship is available.`
     const { source, packet, control } = setup(description)
     const selected = packet.evidence.at(-1)!
     const segment = JSON.parse(selected.summary) as { startByte: number; endByte: number; quote: string }
