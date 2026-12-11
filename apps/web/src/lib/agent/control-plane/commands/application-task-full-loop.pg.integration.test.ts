@@ -7829,7 +7829,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       testDb.agentEvent.count({ where: { sessionId, turnId: fillTurnId, type: { in: ["turn.resumed", "turn.completed", "turn.failed"] } } }),
     ])
     const root = roots[0], filler = fillers[0], rootResult = jsonRecord(root?.result), waitId = rootResult?.waitId
-    if (!turn || turn.status !== "waiting_for_approval" || turn.rootTaskId !== rootTaskId || turn.leaseOwnerId !== null
+    if (!turn || turn.status !== "queued" || turn.rootTaskId !== rootTaskId || turn.leaseOwnerId !== null
       || turn.leaseStartedAt !== null || turn.leaseExpiresAt !== null || turn.completedAt !== null
       || roots.length !== 1 || root?.status !== "waiting" || root.attemptCount !== 1 || root.leaseOwner !== null
       || root.leaseExpiresAt !== null || root.completedAt !== null || rootResult?.status !== "waiting_for_dependency"
@@ -7954,15 +7954,18 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       if (parkedDisposition !== "approved_resume") throw new Error("reviewed_post_intent_disposition_not_approved_resume")
       const checkpointBefore = await reviewedWakeupCheckpoint(userId, sessionId, fillTurnId, waitItemId)
       const { turn: heldTurn, wakeup: heldWake, dispatch: heldDispatch, queue: heldTurnJob } = checkpointBefore
-      if (heldTurn?.status !== "waiting_for_approval" || heldTurn.leaseVersion !== pending.leaseVersion || heldTurn.leased
-        || heldWake?.eventCount !== 1 || heldWake.nextRevision !== heldTurn.revision
-        || heldWake.outbox?.published !== false || heldWake.outbox.attemptCount !== 0 || heldWake.outbox.lastError !== null
+      if (heldTurn?.status !== "queued" || heldTurn.leaseVersion !== pending.leaseVersion || heldTurn.leased
+        || heldWake?.eventCount !== 1 || heldWake.nextRevision === null || heldWake.nextRevision + 1 !== heldTurn.revision
+        || heldWake.outbox?.published !== true || heldWake.outbox.attemptCount !== 1 || heldWake.outbox.lastError !== null
         || heldDispatch?.published !== true || heldDispatch.lastError !== null || heldTurnJob?.paused !== true
-        || heldTurnJob.exactJob !== true || heldTurnJob.state !== "completed") {
+        || heldTurnJob.exactJob !== true || heldTurnJob.state !== "waiting"
+        || heldTurnJob.attemptsStarted !== 0 || heldTurnJob.attemptsMade !== 0) {
         throw new Error("reviewed_post_intent_wake_not_held")
       }
       const heldSnapshot = await readPostIntentParkedSnapshot(fill, rootTaskId)
-      if (!isDeepStrictEqual(heldSnapshot.history, before)) throw new Error("reviewed_post_intent_history_changed")
+      if (!isDeepStrictEqual(heldSnapshot.history, before) || heldSnapshot.terminalEvents !== 1) {
+        throw new Error("reviewed_post_intent_history_changed")
+      }
       const observationEndsAt = Date.now() + 30_000
       while (Date.now() < observationEndsAt) {
         await delay(Math.min(1_000, observationEndsAt - Date.now()))
@@ -8415,6 +8418,19 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       await stopFixture(previousWorker)
       expect(previousWorker.exitCode).toBe(0)
     }
+    const previousSite = site, previousSiteStats = await requestFixtureStats()
+    if (!previousSite || !siteReady || exited(previousSite) || previousSiteStats.reviewedReceiverRequestCount !== 1
+      || previousSiteStats.reviewedReceiverAcceptedCount !== 1 || previousSiteStats.reviewedReceiverReceiptCount !== 1) {
+      throw new Error("reviewed_multipart_spent_receiver_unconfirmed")
+    }
+    siteReady = false
+    await stopFixture(previousSite, { requireGraceful: true })
+    if (previousSite.exitCode !== 0 || previousSite.signalCode !== null) throw new Error("reviewed_multipart_receiver_join_unconfirmed")
+    site = spawnFixture("site")
+    await waitLine(site, "FIXTURE_READY")
+    if (exited(site)) throw new Error("reviewed_multipart_receiver_replacement_exited")
+    siteReady = true
+    reviewedBrowserContained = false
     if (!reviewedBrowserContained) await witnessBrowserContainment()
     worker = spawnFixture("worker", "pre-intent", undefined, undefined, activeRecoveryCandidate.userId)
     await waitLine(worker, "WORKER_READY", 90_000)
