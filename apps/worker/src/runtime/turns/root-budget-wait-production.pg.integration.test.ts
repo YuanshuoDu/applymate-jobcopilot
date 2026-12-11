@@ -343,6 +343,8 @@ async function releaseSessionRow(barrier: SessionRowBarrier): Promise<void> {
 }
 
 type ResolverDiagnostic = { state: "pending" | "resolved" | "rejected"; errorCode: "none" | "wait_invalid" | "wait_scope_error" | "other" }
+type RowLockActivity = { pid: number; applicationName: string; state: string | null; waitType: string | null; waitEvent: string | null; query: string }
+type RowLockRecord = { pid: number; lockType: string; mode: string; granted: boolean; sessionRelation: boolean }
 
 function safeResolverErrorCode(error: unknown): ResolverDiagnostic["errorCode"] {
   if (!error || typeof error !== "object" || !("code" in error)) return "other"
@@ -369,6 +371,8 @@ async function waitForRowLockWaiter(database: Pool, applicationName: string, blo
   let observedWaitType = "none"
   let blockerCount = 0
   let blockersMatch = false
+  let observedWaiterPid: number | null = null
+  let observedBlockerPids: number[] = []
   while (Date.now() < deadline) {
     const result = await database.query<{ pid: number; waitType: string | null; blockers: number[] }>(`SELECT activity.pid,
       activity.wait_event_type AS "waitType", pg_blocking_pids(activity.pid) AS "blockers"
@@ -378,13 +382,98 @@ async function waitForRowLockWaiter(database: Pool, applicationName: string, blo
     const waiter = result.rows[0]
     const blockers = Array.isArray(waiter?.blockers) ? waiter.blockers.map(Number) : []
     observed = Boolean(waiter)
+    observedWaiterPid = waiter ? Number(waiter.pid) : null
+    observedBlockerPids = blockers
     observedWaitType = waiter?.waitType === "Lock" ? "lock" : waiter?.waitType ? "other" : "none"
     blockerCount = blockers.length
     blockersMatch = blockingPids.every(pid => blockers.includes(pid))
     if (observedWaitType === "lock" && blockersMatch) return Number(waiter!.pid)
     await new Promise(resolve => setTimeout(resolve, 10))
   }
-  throw new Error(`Root budget fixture timed out waiting for the expected Session row-lock queue; observed=${observed}; waitType=${observedWaitType}; blockerCount=${blockerCount}; expectedBlockerCount=${blockingPids.length}; blockersMatch=${blockersMatch}; resolver=${resolver?.state ?? "untracked"}; resolverError=${resolver?.errorCode ?? "none"}`)
+  const queue = await readRowLockQueueDiagnostic(database, { applicationName, expectedBlockerPids: blockingPids,
+    waiterPid: observedWaiterPid, actualBlockerPids: observedBlockerPids }).catch(() => null)
+  throw new Error(`Root budget fixture timed out waiting for the expected Session row-lock queue; observed=${observed}; waitType=${observedWaitType}; blockerCount=${blockerCount}; expectedBlockerCount=${blockingPids.length}; blockersMatch=${blockersMatch}; resolver=${resolver?.state ?? "untracked"}; resolverError=${resolver?.errorCode ?? "none"}; queue=${JSON.stringify(queue ?? "unavailable")}`)
+}
+
+async function readRowLockQueueDiagnostic(database: Pool, input: { applicationName: string; expectedBlockerPids: readonly number[];
+  waiterPid: number | null; actualBlockerPids: readonly number[] }): Promise<Record<string, unknown>> {
+  const expected = new Set(input.expectedBlockerPids)
+  const pids = [...new Set([...input.expectedBlockerPids, ...input.actualBlockerPids, ...(input.waiterPid ? [input.waiterPid] : [])])]
+  if (!pids.length) return { status: "no_observed_connections" }
+  const [activityResult, lockResult] = await Promise.all([
+    database.query<RowLockActivity>(`SELECT pid, application_name AS "applicationName", state,
+      wait_event_type AS "waitType", wait_event AS "waitEvent", query
+      FROM pg_stat_activity WHERE pid = ANY($1::int[])`, [pids]),
+    database.query<RowLockRecord>(`SELECT pid, locktype AS "lockType", mode, granted,
+      relation = to_regclass('"agent_sessions"') AS "sessionRelation"
+      FROM pg_locks WHERE pid = ANY($1::int[])`, [pids]),
+  ])
+  const activities = new Map(activityResult.rows.map(row => [Number(row.pid), row]))
+  const locks = lockResult.rows
+  const waiter = input.waiterPid === null ? undefined : activities.get(input.waiterPid)
+  const expectedBarrierPid = input.expectedBlockerPids[0]
+  const expectedBarrier = expectedBarrierPid === undefined ? undefined : activities.get(expectedBarrierPid)
+  const fixturePrefix = input.applicationName.match(/^(rbw-[^-]+-)/)?.[1]
+  const role = (pid: number): string => {
+    if (expected.has(pid)) return "expected_barrier"
+    const app = activities.get(pid)?.applicationName ?? ""
+    if (app === input.applicationName) return "observed_waiter"
+    if (fixturePrefix && app.startsWith(fixturePrefix)) {
+      const purpose = app.slice(fixturePrefix.length)
+      const knownPurposes: Record<string, string> = {
+        pause: "pause_control", "pause-resolver": "pause_resolver", stop: "stop_control",
+        "stop-resolver": "stop_resolver", "late-stop": "late_stop_control", "first-resolver": "first_resolver",
+      }
+      return knownPurposes[purpose] ?? "same_fixture_other"
+    }
+    return app ? "other_application" : "unnamed_connection"
+  }
+  const state = (value: string | null | undefined): string => value === "active" ? "active"
+    : value === "idle" ? "idle" : value?.startsWith("idle in transaction") ? "idle_in_transaction"
+      : value ? "other" : "missing"
+  const waitEvent = (value: string | null | undefined): string => value === "transactionid" || value === "tuple" || value === "relation"
+    ? value : value ? "other" : "none"
+  const lockType = (value: string): string => value === "transactionid" || value === "tuple" || value === "relation" || value === "virtualxid"
+    ? value : "other"
+  const lockMode = (value: string): string => value === "AccessShareLock" || value === "RowShareLock" || value === "RowExclusiveLock"
+    || value === "ShareUpdateExclusiveLock" || value === "ShareLock" || value === "ShareRowExclusiveLock"
+    || value === "ExclusiveLock" || value === "AccessExclusiveLock" ? value : "other"
+  const queryScope = (value: string | null | undefined): string => {
+    if (!value) return "missing"
+    if (value.toLowerCase().includes("agent_sessions") && /for\s+update/i.test(value)) return "session_for_update"
+    if (value.toLowerCase().includes("agent_sessions")) return "session_query"
+    if (value.toLowerCase().includes("agent_outbox")) return "outbox_query"
+    return "other"
+  }
+  const waiterLocks = input.waiterPid === null ? [] : locks.filter(lock => Number(lock.pid) === input.waiterPid)
+  const barrierLocks = expectedBarrierPid === undefined ? [] : locks.filter(lock => Number(lock.pid) === expectedBarrierPid)
+  const blockerRoles = [...new Set(input.actualBlockerPids.map(role))].sort()
+  const blockerDiagnostics = input.actualBlockerPids.slice(0, 8).map(pid => {
+    const activity = activities.get(pid)
+    const blockerLocks = locks.filter(lock => Number(lock.pid) === pid)
+    return {
+      role: role(pid), state: state(activity?.state), waitType: activity?.waitType === "Lock" ? "lock" : activity?.waitType ? "other" : "none",
+      waitEvent: waitEvent(activity?.waitEvent), queryScope: queryScope(activity?.query),
+      heldLockTypes: [...new Set(blockerLocks.filter(lock => lock.granted).map(lock => lockType(lock.lockType)))].sort(),
+      heldLockModes: [...new Set(blockerLocks.filter(lock => lock.granted).map(lock => lockMode(lock.mode)))].sort(),
+      heldSessionRelationLock: blockerLocks.some(lock => lock.sessionRelation && lock.granted),
+      heldTransactionIdLock: blockerLocks.some(lock => lock.lockType === "transactionid" && lock.granted),
+    }
+  })
+  return {
+    waiterIdentity: waiter && waiter.applicationName === input.applicationName ? "exact_application" : waiter ? "other_application" : "missing",
+    waiterState: state(waiter?.state), waiterWaitType: waiter?.waitType === "Lock" ? "lock" : waiter?.waitType ? "other" : "none",
+    waiterWaitEvent: waitEvent(waiter?.waitEvent),
+    waiterQueryScope: queryScope(waiter?.query),
+    waiterUnresolvedLockTypes: [...new Set(waiterLocks.filter(lock => !lock.granted).map(lock => lockType(lock.lockType)))].sort(),
+    waiterUnresolvedLockModes: [...new Set(waiterLocks.filter(lock => !lock.granted).map(lock => lockMode(lock.mode)))].sort(),
+    waiterSessionRelationLock: waiterLocks.some(lock => lock.sessionRelation && lock.granted),
+    blockerRoles, blockerDiagnostics, blockerDiagnosticsTruncated: input.actualBlockerPids.length > blockerDiagnostics.length,
+    expectedBarrierPresent: Boolean(expectedBarrier), expectedBarrierState: state(expectedBarrier?.state),
+    expectedBarrierSessionRelationLock: barrierLocks.some(lock => lock.sessionRelation && lock.granted),
+    expectedBarrierTransactionIdLock: barrierLocks.some(lock => lock.lockType === "transactionid" && lock.granted),
+    actualBlockerCount: input.actualBlockerPids.length,
+  }
 }
 
 async function createWaitFixture(database: Pool): Promise<Fixture> {
