@@ -112,10 +112,9 @@ describePg("Root Wait binding lock capability on disposable PostgreSQL", () => {
       await expect(readRootContinuationLedger(reader as never, { owner, anchor: { ...fixture.anchor,
         receiptEventId: `wrong-${fixture.anchor.receiptEventId}` }, activeTaskRows: 0, totalTaskRows: 1 }))
         .rejects.toThrow("root_step_budget_history_invalid")
-      const wrongOwner = await readRootContinuationLedger(reader as never, { owner: { ...owner, userId: `foreign-${fixture.userId}` },
-        anchor: fixture.anchor, activeTaskRows: 1, totalTaskRows: 1 })
-      expect(wrongOwner).toMatchObject({ remaining: 2, phase: "wait_and_wake" })
-      expect(wrongOwner).not.toHaveProperty("waitId")
+      await expect(readRootContinuationLedger(reader as never, { owner: { ...owner, userId: `foreign-${fixture.userId}` },
+        anchor: fixture.anchor, activeTaskRows: 0, totalTaskRows: 1 }))
+        .rejects.toThrow("root_step_budget_history_invalid")
       await expect(readRootContinuationLedger(reader as never, { owner, anchor: fixture.anchor, activeTaskRows: 0, totalTaskRows: 1 }))
         .resolves.toMatchObject({ remaining: 0, phase: "wake_candidate", waitId: fixture.waitId, stepId: fixture.candidateStepId })
       expect(await candidateBindingCount(pool!, fixture)).toBe(0)
@@ -415,9 +414,6 @@ async function seedDurableFixture(database: Pool): Promise<DurableFixture> {
     if (!childLease || childLease.status !== "running" || !Number.isSafeInteger(childLease.attemptCount)) {
       throw new Error("Root Wait fixture could not claim the TaskGraph child")
     }
-    expect(await taskStore.finish({ taskId: childTaskId, sessionId, ownerId: childOwnerId,
-      attemptCount: childLease.attemptCount, status: "failed", failureReason: "task_graph_verification_unverified",
-      retryDisposition: "terminal", now: new Date() })).toBe("failed")
 
     const receipt = await database.query<{ id: string }>(`SELECT "id" FROM public.agent_events WHERE "sessionId" = $1
       AND "turnId" = $2 AND "taskId" = $3 AND "idempotencyKey" = $4`,
@@ -449,6 +445,31 @@ async function seedDurableFixture(database: Pool): Promise<DurableFixture> {
       lease: initialLease, waitId: wait.waitId, now: new Date(),
     })
     if (handoff.status !== "suspended") throw new Error("Root Wait fixture handoff did not suspend the exact Turn")
+
+    const activeChild = await taskStore.get(childTaskId, sessionId)
+    const suspendedWait = await database.query<{ status: string; targetTaskIds: unknown; suspendedAt: Date | null }>(
+      `SELECT "status", "targetTaskIds", "suspendedAt" FROM public.agent_root_budget_waits
+        WHERE "id" = $1 AND "userId" = $2 AND "sessionId" = $3 AND "turnId" = $4 AND "rootTaskId" = $5`,
+    [wait.waitId, userId, sessionId, turnId, rootTaskId])
+    const targetIds = suspendedWait.rows[0]?.targetTaskIds
+    if (!activeChild || activeChild.status !== "running" || activeChild.leaseOwner !== childOwnerId
+      || suspendedWait.rows.length !== 1 || suspendedWait.rows[0]?.status !== "waiting"
+      || !(suspendedWait.rows[0]?.suspendedAt instanceof Date) || !Array.isArray(targetIds)
+      || targetIds.length !== 1 || targetIds[0] !== childTaskId) {
+      throw new Error("Root Wait fixture did not suspend with its exact child still active")
+    }
+    expect(await taskStore.finish({ taskId: childTaskId, sessionId, ownerId: childOwnerId,
+      attemptCount: childLease.attemptCount, status: "failed", failureReason: "task_graph_verification_unverified",
+      retryDisposition: "terminal", now: new Date() })).toBe("failed")
+    const terminalChild = await database.query<{ status: string; completedAt: Date | null; leaseOwner: string | null }>(
+      `SELECT "status", "completedAt", "leaseOwner" FROM public.sub_agent_tasks
+        WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "rootTaskId" = $4`,
+    [childTaskId, sessionId, turnId, rootTaskId])
+    if (terminalChild.rows.length !== 1 || terminalChild.rows[0]?.status !== "failed"
+      || !(terminalChild.rows[0]?.completedAt instanceof Date) || terminalChild.rows[0]?.leaseOwner !== null) {
+      throw new Error("Root Wait fixture did not terminalize the exact child after suspension")
+    }
+
     const resolution = await resolveRootBudgetWait({ pool: database, userId, sessionId, waitId: wait.waitId, now: new Date() })
     expect(resolution).toMatchObject({ status: "ready", dispatched: true })
 
