@@ -58,9 +58,12 @@ type RootHistoryDiagnosticBudget = { count: number }
 const rootHistoryDiagnosticBudget: RootHistoryDiagnosticBudget = { count: 0 }
 type RootHistoryCaseLabel = "typed_contract_filter" | "readiness_fence" | "cross_session_window" | "scheduled_window" | "suite_cleanup"
 type RootHistoryCaseStage = "seed" | "projection" | "index" | "fallback" | "cleanup"
+  | "fallback_pool_connect" | "fallback_transaction" | "fallback_fence" | "fallback_readiness"
+  | "fallback_candidate_page" | "fallback_graph_load" | "fallback_commit" | "fallback_other"
 type RootHistoryCaseEvent = "start" | "pass" | "failure"
 type RootHistoryCaseReporter = (event: RootHistoryCaseEvent, caseLabel: RootHistoryCaseLabel, stage: RootHistoryCaseStage) => void
-const MAX_ROOT_HISTORY_CASE_EVENTS = 64
+// Reserve at most 16 entries for one start/terminal pair per fixed fallback query phase.
+const MAX_ROOT_HISTORY_CASE_EVENTS = 80
 let rootHistoryCaseEventCount = 0
 
 function writeRootHistoryCaseEvent(event: RootHistoryCaseEvent, caseLabel: RootHistoryCaseLabel, stage: RootHistoryCaseStage): void {
@@ -168,6 +171,55 @@ function observeQueries(pool: PgPool, afterQuery: (sql: string, values?: readonl
         const result = await originalQuery(sql, values ? [...values] : undefined)
         await afterQuery(sql, values, result.rows)
         return result
+      }
+      return new Proxy(client, {
+        get(target, property) {
+          if (property === "query") return query
+          const value = Reflect.get(target, property, target)
+          return typeof value === "function" ? value.bind(target) : value
+        },
+      })
+    },
+  }
+}
+
+function fallbackQueryStage(sql: string): Extract<RootHistoryCaseStage, `fallback_${string}`> {
+  const statement = sql.trimStart()
+  if (/^COMMIT\b/i.test(statement)) return "fallback_commit"
+  if (/^(BEGIN|ROLLBACK)\b/i.test(statement)) return "fallback_transaction"
+  if (sql.includes("WITH terminal_window AS MATERIALIZED")) return "fallback_candidate_page"
+  if (sql.includes('"agent_objective_history_index_readiness"')) return "fallback_readiness"
+  if (sql.includes('FROM "agent_items"')) return "fallback_graph_load"
+  if (sql.includes('FROM "agent_sessions"') && !sql.includes('FROM "agent_events"')) return "fallback_fence"
+  return "fallback_other"
+}
+
+function observeTypedContractFallbackQueries(pool: PgPool): Pick<PgPool, "connect"> {
+  const reportedStages = new Set<Extract<RootHistoryCaseStage, `fallback_${string}`>>()
+  const observeIfSlow = async <T>(stage: Extract<RootHistoryCaseStage, `fallback_${string}`>, run: () => Promise<T>): Promise<T> => {
+    let reported = false
+    const timer = setTimeout(() => {
+      if (reportedStages.has(stage)) return
+      reportedStages.add(stage)
+      reported = true
+      writeRootHistoryCaseEvent("start", "typed_contract_filter", stage)
+    }, 250)
+    try {
+      const value = await run()
+      if (reported) writeRootHistoryCaseEvent("pass", "typed_contract_filter", stage)
+      return value
+    } catch (error: unknown) {
+      if (reported) writeRootHistoryCaseEvent("failure", "typed_contract_filter", stage)
+      throw error
+    } finally { clearTimeout(timer) }
+  }
+  return {
+    connect: async () => {
+      const client: PoolClient = await observeIfSlow("fallback_pool_connect", () => pool.connect())
+      const originalQuery = client.query.bind(client)
+      const query = async (sql: string, values?: readonly unknown[]) => {
+        const stage = fallbackQueryStage(sql)
+        return observeIfSlow(stage, () => originalQuery(sql, values ? [...values] : undefined))
       }
       return new Proxy(client, {
         get(target, property) {
@@ -1753,7 +1805,8 @@ describePg("direct Root-task history PostgreSQL source validation", () => {
       expect(indexed.map(item => item.sourceTurnId)).toEqual([exactRecent.turnId, exactOld.turnId])
 
       const fallback = await observeRootHistoryCaseStage("typed_contract_filter", "fallback", () =>
-        createPgDirectRootTaskHistoryStore(pool!).load({ ...input, objectiveHistoryIndexEnabled: false }))
+        createPgDirectRootTaskHistoryStore(observeTypedContractFallbackQueries(pool!))
+          .load({ ...input, objectiveHistoryIndexEnabled: false }))
       expect(fallback.map(item => item.sourceTurnId)).toEqual([exactRecent.turnId, exactOld.turnId])
       expect(fallback.some(item => changed.some(source => source.turnId === item.sourceTurnId))).toBe(false)
     } finally {
