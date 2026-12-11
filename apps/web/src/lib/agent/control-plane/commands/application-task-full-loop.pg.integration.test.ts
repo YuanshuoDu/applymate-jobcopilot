@@ -4632,18 +4632,28 @@ function multipartRuntimeObservationProjection(lines: readonly string[] | undefi
   const categories = ["unknown", "application_fill_binding_invalid", "application_fill_state_invalid",
     "application_fill_material_unavailable", "turn_not_owned", "turn_goal_missing", "turn_intent_invalid",
     "selected_job_preparation_invalid", "scheduled_automation_context_invalid", "cognitive_agenda_receipt_invalid",
-    "cognitive_agenda_resume_fence_invalid", "lease_not_available", "lease_lost", "persistence_conflict",
+    "cognitive_agenda_resume_fence_invalid", "turn_execution_failed", "lease_not_available", "lease_lost", "persistence_conflict",
     "database_foreign_key_conflict", "database_unique_conflict", "database_serialization_failure", "database_deadlock",
     "database_lock_unavailable", "database_query_cancelled"]
-  const observations: Array<{ phase: string; outcome: string; category: string }> = []
+  const fillPreparations = ["not_observed", "resume_only", "available", "unavailable", "other"]
+  const startSteps = ["not_called", "entered", "returned", "threw", "unavailable"]
+  const observations: Array<{ phase: string; outcome: string; category: string; fillPreparation?: string; startStep?: string; startStepCategory?: string }> = []
   for (const line of records) {
     try {
       const row = jsonRecord(JSON.parse(line.slice(MULTIPART_RUNTIME_OBSERVATION_PREFIX.length)))
-      if (!row || Object.keys(row).sort().join(",") !== ["category", "outcome", "phase"].join(",")
+      const keys = row ? Object.keys(row).sort().join(",") : ""
+      const baseShape = keys === ["category", "outcome", "phase"].join(",")
+      const stagedShape = keys === ["category", "fillPreparation", "outcome", "phase", "startStep", "startStepCategory"].join(",")
+      if (!row || (!baseShape && !stagedShape) || stagedShape && row.phase !== "canonical_execute"
         || typeof row.phase !== "string" || !phases.includes(row.phase)
         || typeof row.outcome !== "string" || !outcomes.includes(row.outcome)
-        || typeof row.category !== "string" || !categories.includes(row.category)) return { state: "invalid" as const }
-      observations.push({ phase: row.phase, outcome: row.outcome, category: row.category })
+        || typeof row.category !== "string" || !categories.includes(row.category)
+        || stagedShape && (typeof row.fillPreparation !== "string" || !fillPreparations.includes(row.fillPreparation)
+          || typeof row.startStep !== "string" || !startSteps.includes(row.startStep)
+          || typeof row.startStepCategory !== "string" || !(row.startStepCategory === "none" || categories.includes(row.startStepCategory)))) return { state: "invalid" as const }
+      observations.push({ phase: row.phase, outcome: row.outcome, category: row.category,
+        ...(stagedShape ? { fillPreparation: row.fillPreparation as string, startStep: row.startStep as string,
+          startStepCategory: row.startStepCategory as string } : {}) })
     } catch { return { state: "invalid" as const } }
   }
   return { state: "observed" as const, observations }
@@ -4677,6 +4687,20 @@ describe("multipart runtime observation projection", () => {
     expect(multipartRuntimeObservationProjection(observations)).toEqual({
       state: "observed", observations: [{ phase: "canonical_execute", outcome: "threw", category: "unknown" }],
     })
+  })
+
+  it("accepts only the closed active pre-Step stage observation", () => {
+    const staged = multipartRuntimeObservationProjection([`REVIEWED_MULTIPART_RUNTIME_OBSERVATION ${JSON.stringify({
+      phase: "canonical_execute", outcome: "returned_failure", category: "turn_execution_failed",
+      fillPreparation: "resume_only", startStep: "not_called", startStepCategory: "none",
+    })}`])
+    expect(staged).toEqual({ state: "observed", observations: [{ phase: "canonical_execute", outcome: "returned_failure",
+      category: "turn_execution_failed", fillPreparation: "resume_only", startStep: "not_called", startStepCategory: "none" }] })
+    const invalid = multipartRuntimeObservationProjection([`REVIEWED_MULTIPART_RUNTIME_OBSERVATION ${JSON.stringify({
+      phase: "canonical_execute", outcome: "returned_failure", category: "turn_execution_failed",
+      fillPreparation: "resume_only", startStep: "not_called", startStepCategory: "none", rootTaskId: "private-id",
+    })}`])
+    expect(invalid).toEqual({ state: "invalid" })
   })
 
   it("bounds captured diagnostics and keeps excess records ambiguous", () => {
