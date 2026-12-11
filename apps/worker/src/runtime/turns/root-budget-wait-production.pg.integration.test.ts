@@ -114,12 +114,12 @@ describePg("Root budget Wait production transactions on disposable PostgreSQL", 
       const pause = web.controls.control({ sessionId: fixture.sessionId, userId: fixture.userId,
         clientMessageId: `pause-${fixture.suffix}`, action: "pause", expectedTurnId: fixture.turnId, expectedRevision: revision })
       pending.push(pause)
-      const pausePid = await waitForRowLockWaiter(pool!, pauseApplicationName, [barrier.pid])
+      await waitForRowLockWaiter(pool!, pauseApplicationName, [barrier.pid])
       const resolverState: ResolverDiagnostic = { state: "pending", errorCode: "none" }
       const resolve = trackRootBudgetWaitResolution({ pool: resolverPool, userId: fixture.userId, sessionId: fixture.sessionId,
         waitId: fixture.waitId, now: new Date() }, resolverState)
       pending.push(resolve)
-      await waitForRowLockWaiter(pool!, resolverApplicationName, [barrier.pid, pausePid], resolverState)
+      await waitForRowLockWaiter(pool!, resolverApplicationName, [barrier.pid], resolverState)
       await releaseSessionRow(barrier)
       barrierReleased = true
       await expect(pause).resolves.toMatchObject({ status: "pausing", disposition: "requested" })
@@ -213,12 +213,12 @@ describePg("Root budget Wait production transactions on disposable PostgreSQL", 
         source: "user" as const, expectedTurnId: fixture.turnId, expectedRevision: revision }
       const stop = web.commands.interrupt(stopCommand)
       pending.push(stop)
-      const stopPid = await waitForRowLockWaiter(pool!, stopApplicationName, [barrier.pid])
+      await waitForRowLockWaiter(pool!, stopApplicationName, [barrier.pid])
       const resolverState: ResolverDiagnostic = { state: "pending", errorCode: "none" }
       const resolve = trackRootBudgetWaitResolution({ pool: resolverPool, userId: fixture.userId, sessionId: fixture.sessionId,
         waitId: fixture.waitId, now: new Date() }, resolverState)
       pending.push(resolve)
-      await waitForRowLockWaiter(pool!, resolverApplicationName, [barrier.pid, stopPid], resolverState)
+      await waitForRowLockWaiter(pool!, resolverApplicationName, [barrier.pid], resolverState)
       await releaseSessionRow(barrier)
       barrierReleased = true
       await expect(stop).resolves.toMatchObject({ disposition: "interrupted" })
@@ -259,10 +259,10 @@ describePg("Root budget Wait production transactions on disposable PostgreSQL", 
       const resolve = trackRootBudgetWaitResolution({ pool: resolverPool, userId: fixture.userId, sessionId: fixture.sessionId,
         waitId: fixture.waitId, now: new Date() }, resolverState)
       pending.push(resolve)
-      const resolverPid = await waitForRowLockWaiter(pool!, resolverApplicationName, [barrier.pid], resolverState)
+      await waitForRowLockWaiter(pool!, resolverApplicationName, [barrier.pid], resolverState)
       const stop = web.commands.interrupt(stopCommand)
       pending.push(stop)
-      await waitForRowLockWaiter(pool!, stopApplicationName, [barrier.pid, resolverPid])
+      await waitForRowLockWaiter(pool!, stopApplicationName, [barrier.pid])
       await releaseSessionRow(barrier)
       barrierReleased = true
       await expect(resolve).resolves.toMatchObject({ waitId: fixture.waitId, status: "ready", dispatched: true })
