@@ -15,6 +15,7 @@ type Row = Record<string, unknown>
 type Options = Readonly<{
   turnInput?: unknown
   turnSource?: string
+  turnExecutionMode?: string
   rootGoal?: string
   rootCriteria?: readonly string[]
   stepAttempt?: number
@@ -53,7 +54,7 @@ function fixture(options: Options = {}) {
       }] }
       if (sql.includes('SELECT "id", "sessionId", "userId", "rootTaskId", "status", "source", "input"')) return { rows: [{
         id: "turn-current", sessionId: "session-1", userId: "user-1", rootTaskId: "root-current", status: "in_progress",
-        source: options.turnSource ?? "user",
+        source: options.turnSource ?? "user", executionMode: options.turnExecutionMode,
         input: options.turnInput ?? { goal: " Plan a role " },
       }] }
       if (sql.includes("event.\"type\" = 'turn.started'")) return { rows: options.startRows ?? [start()] }
@@ -184,6 +185,21 @@ describe("root task history current fence", () => {
       .toBe(JSON.stringify(["user", "interactive_discovery_shortlist", 1]))
     expect(rootTaskHistoryOrigin("user", { intent: { kind: "unknown", version: 1 }, input: { goal: "x" } })).toBeUndefined()
     expect(rootTaskHistoryOrigin("user", { intent: supported, input: { goal: "x", intent: { kind: "unknown", version: 1 } } })).toBeUndefined()
+  })
+
+  it("derives the explicit Objective origin and index key from the locked canonical Turn", async () => {
+    const turnInput = { goal: "Plan a role", intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT }
+    const test = fixture({ turnInput, turnExecutionMode: "canonical_task_graph" })
+    const fenced = await readRootTaskHistoryFence(test.client, { ...test.input,
+      crossSessionRootTaskHistoryEnabled: true, explicitObjectiveHistoryEnabled: true, objectiveHistoryIndexEnabled: true })
+    expect(fenced).toMatchObject({ currentStartWitness: { eventId: "start-marker", xid8: "50" },
+      currentOrigin: '["user","objective_task_graph_execution",1]', objectiveHistoryIndexCanonicalOriginDigest: expect.any(String) })
+    expect(test.queries.find(sql => sql.includes('SELECT "id", "sessionId", "userId", "rootTaskId"'))).toContain('"executionMode"')
+    const legacy = fixture({ turnInput, turnExecutionMode: "legacy" })
+    await expect(readRootTaskHistoryFence(legacy.client, { ...legacy.input, crossSessionRootTaskHistoryEnabled: true, explicitObjectiveHistoryEnabled: true }))
+      .resolves.not.toHaveProperty("currentOrigin")
+    await expect(readRootTaskHistoryFence(test.client, { ...test.input, crossSessionRootTaskHistoryEnabled: true }))
+      .resolves.not.toHaveProperty("currentOrigin")
   })
 
   it("derives a separate footprint target origin only for explicit user objective intent v1", async () => {

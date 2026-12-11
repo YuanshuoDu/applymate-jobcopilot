@@ -606,6 +606,7 @@ function graphClient(nodes: unknown[], tasks: Array<Record<string, unknown>>, re
     onQuery?.(sql, params)
     if (sql.includes('task."parentTaskId" IS NULL') && sql.includes('FOR UPDATE OF task')) return { rows: [{ attemptCount: 1 }], rowCount: 1 }
     if (sql.includes('expectedOutputSchema') && sql.includes("sponsorship_source")) return { rows: [], rowCount: 0 }
+    if (sql.includes('AS "eligible", plan.*')) return { rows: [{ eligible: false, id: null }], rowCount: 1 }
     if (sql.includes('FROM "agent_items" AS item')) return { rows: [{ id: "graph-item", revision, content,
       ...(turnInput === undefined ? {} : { turnSource: "user", turnExecutionMode: "canonical_task_graph" }) }], rowCount: 1 }
     if (sql.includes('FROM "sub_agent_tasks" AS task')) return { rows: tasks.map(task => ({ taskType: "scout", ...task })), rowCount: tasks.length }
@@ -1033,6 +1034,7 @@ describe("TaskGraph terminal verification gate", () => {
     const clientFor = (nodes: unknown[], revision: number) => {
       const content = { schemaVersion: TASK_GRAPH_SNAPSHOT_VERSION, nodes }
       return { query: vi.fn(async (sql: string, params?: unknown[]) => {
+        if (sql.includes('AS "eligible", plan.*')) return { rows: [{ eligible: false, id: null }], rowCount: 1 }
         if (sql.includes('FROM "agent_items" AS item')) return { rows: [{ id: "graph-item", revision, content }], rowCount: 1 }
         if (sql.includes('expectedOutputSchema') && sql.includes("sponsorship_source")) return { rows: [], rowCount: 0 }
         if (sql.includes('FROM "sub_agent_tasks" AS task')) {
@@ -1285,7 +1287,7 @@ describe("TaskGraph terminal verification gate", () => {
     expect(decision.feedback).toContain("issue=finding_count_shortfall required=2 observed=1 criterionId=finding-count")
     expect(decision.feedback.length).toBeLessThanOrEqual(512)
     expect(decision.feedback).not.toContain("job-overlap")
-    const turnRead = reads.find(read => read.sql.includes('turn."input"'))
+    const turnRead = reads.find(read => read.sql.includes('SELECT turn."input"'))
     expect(turnRead?.sql).toContain('turn."rootTaskId" = $4')
     expect(turnRead?.sql).toContain('turn."leaseOwnerId" = $5 AND turn."leaseVersion" = $6')
     expect(turnRead?.params).toEqual(["turn-1", "session-1", "user-1", "root-1", "worker-1", 1])

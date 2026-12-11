@@ -10,7 +10,14 @@ import { acquireSourceMaterialFence as acquireWorkerSourceMaterialFence } from "
 import { updateJobForSubmission } from "./submission-guard.js"
 import type { ApplicationSubmitIdentity } from "../queue/application-submit-fence.js"
 import { createAgentArtifactRepository, type AgentArtifactBaseInsert } from "./agent-artifact-repo.js"
+import { artifactTaskFenceIsCurrent, withArtifactTransaction } from "./agent-artifact-repo-helpers.js"
 import { persistLegacyApplicationTaskOutcome, writeLegacyFillErrorOutcome } from "./legacy-application-task-outcome.js"
+import { createPgInterruptPersistence } from "../runtime/interrupt/persistence.js"
+import type { PersistedInterruptRequest } from "../runtime/interrupt/types.js"
+import { hashArtifactContent } from "../runtime/subagents/artifact-adapters.js"
+import { resolveObjectiveTailorCoverLetterBase } from "../runtime/subagents/objective-tailor-writer-source.js"
+import type { SubagentLease } from "../runtime/subagents/types.js"
+import { PgArtifactToolStore } from "../runtime/tools/artifact-store-pg.js"
 
 type PrismaRawClient = {
   $queryRaw<T = unknown>(strings: TemplateStringsArray, ...values: unknown[]): Promise<T>
@@ -131,6 +138,7 @@ async function rollbackAndReleaseWorkerClient(client: PoolClient, transactionOpe
 type ArtifactWriterGate = {
   readonly writerPid: ReturnType<typeof deferred<number>>
   readonly artifactInsertReached: ReturnType<typeof deferred<void>>
+  artifactInsertAttempts: number
   readonly commitReached: ReturnType<typeof deferred<void>>
   readonly releaseCommit: ReturnType<typeof deferred<void>>
   readonly rollbackReached: ReturnType<typeof deferred<void>>
@@ -144,6 +152,7 @@ function createArtifactWriterGate(options: { failCommit: boolean; holdRollback: 
   return {
     writerPid: deferred<number>(),
     artifactInsertReached: deferred<void>(),
+    artifactInsertAttempts: 0,
     commitReached: deferred<void>(),
     releaseCommit: deferred<void>(),
     rollbackReached: deferred<void>(),
@@ -190,8 +199,10 @@ function withArtifactWriterGate(basePool: Pool, gate: ArtifactWriterGate): Pool 
             gate.rollbackReached.resolve(undefined)
             await gate.releaseRollback.promise
           }
+          const insertsArtifact = sql.startsWith('INSERT INTO "AGENT_ARTIFACT"')
+          if (insertsArtifact) gate.artifactInsertAttempts += 1
           const result = await query(...args)
-          if (sql.startsWith('INSERT INTO "AGENT_ARTIFACT"')) gate.artifactInsertReached.resolve(undefined)
+          if (insertsArtifact) gate.artifactInsertReached.resolve(undefined)
           return result
         },
         release,
@@ -213,6 +224,55 @@ function sourceArtifactBase(userId: string, jobId: string, artifactId: string): 
     provenanceRefs: [],
     evidenceRefs: [],
   }
+}
+
+function objectiveWriterStopFixture() {
+  const suffix = randomUUID()
+  const rootTaskId = `base-stop-root-${suffix}`
+  const jobId = `base-stop-job-${suffix}`
+  const ownerId = `base-stop-worker-${suffix}`
+  const lease = {
+    id: `base-stop-writer-${suffix}`, userId: `base-stop-user-${suffix}`, sessionId: `base-stop-session-${suffix}`,
+    turnId: `base-stop-turn-${suffix}`, rootTaskId, parentTaskId: rootTaskId, ownerId, leaseOwner: ownerId,
+    role: "writer", taskType: "cover_letter_draft", status: "running", path: "/root/writer", depth: 1,
+    goal: "Fixture Writer", constraints: {}, successCriteria: [], allowedActions: ["cover_letter.draft"],
+    context: { selectedJobPreparation: { jobId } }, expectedOutputSchema: {}, budgetSnapshot: {}, toolPolicySnapshot: {},
+    result: null, failureReason: null, attemptCount: 1, maxAttempts: 1,
+    leaseExpiresAt: new Date(Date.now() + 10 * 60_000), interruptRequestedAt: null, signal: new AbortController().signal,
+  } satisfies SubagentLease
+  const stopTarget = { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, requestId: `base-stop-${suffix}` }
+  const fence = { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId, parentTaskId: rootTaskId,
+    taskId: lease.id, leaseOwner: ownerId, attemptCount: lease.attemptCount }
+  return { jobId, lease, stopTarget, fence }
+}
+
+async function seedObjectiveWriterStopFixture(database: Pool, fixture: ReturnType<typeof objectiveWriterStopFixture>): Promise<void> {
+  const { jobId, lease } = fixture
+  const { userId, sessionId, turnId, rootTaskId } = lease
+  await database.query(`INSERT INTO "User" ("id", "email", "updatedAt") VALUES ($1, $2, CURRENT_TIMESTAMP)`,
+    [userId, `${userId}@example.invalid`])
+  await database.query(`INSERT INTO "Job" ("id", "userId", "company", "role", "status", "updatedAt")
+    VALUES ($1, $2, 'Fixture Company', 'Engineer', 'saved', CURRENT_TIMESTAMP)`, [jobId, userId])
+  await database.query(`INSERT INTO "agent_sessions" ("id", "userId", "goal", "status", "source", "updatedAt")
+    VALUES ($1, $2, 'Fixture Objective', 'running', 'test', CURRENT_TIMESTAMP)`, [sessionId, userId])
+  await database.query(`INSERT INTO "agent_turns" ("id", "sessionId", "userId", "status", "source", "executionMode", "input",
+    "modelProfileSnapshot", "toolPolicySnapshot", "budgetSnapshot", "updatedAt")
+    VALUES ($1, $2, $3, 'in_progress', 'user', 'canonical_task_graph', '{}'::jsonb,
+      '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, CURRENT_TIMESTAMP)`, [turnId, sessionId, userId])
+  const columns = `("id", "sessionId", "turnId", "rootTaskId", "parentTaskId", "path", "depth", "role", "taskType", "status", "goal",
+    "constraints", "successCriteria", "allowedActions", "context", "expectedOutputSchema", "modelProfileSnapshot", "toolPolicySnapshot",
+    "budgetSnapshot", "attemptCount", "maxAttempts", "leaseOwner", "leaseExpiresAt", "updatedAt")`
+  await database.query(`INSERT INTO "sub_agent_tasks" ${columns} VALUES
+    ($1, $2, $3, NULL, NULL, '/root', 0, 'orchestrator', 'root', 'running', 'Fixture Root',
+      '{}'::jsonb, '[]'::jsonb, '[]'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, 1, 1, $4, $5, CURRENT_TIMESTAMP)`,
+    [rootTaskId, sessionId, turnId, lease.ownerId, lease.leaseExpiresAt])
+  await database.query(`UPDATE "sub_agent_tasks" SET "rootTaskId" = $1 WHERE "id" = $1`, [rootTaskId])
+  await database.query(`UPDATE "agent_turns" SET "rootTaskId" = $1 WHERE "id" = $2`, [rootTaskId, turnId])
+  await database.query(`INSERT INTO "sub_agent_tasks" ${columns} VALUES
+    ($1, $2, $3, $4, $4, '/root/writer', 1, 'writer', 'cover_letter_draft', 'running', 'Fixture Writer',
+      '{}'::jsonb, '[]'::jsonb, '["cover_letter.draft"]'::jsonb, $5::jsonb, '{}'::jsonb,
+      '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, 1, 1, $6, $7, CURRENT_TIMESTAMP)`,
+    [lease.id, sessionId, turnId, rootTaskId, JSON.stringify(lease.context), lease.ownerId, lease.leaseExpiresAt])
 }
 
 function startWebFenceWaiter(userId: string) {
@@ -674,6 +734,106 @@ describeWithPostgres("Web Prisma and Worker pg source material fence", () => {
       expect(persisted.rows).toEqual([{ id: artifactId }])
     } finally {
       await cleanupArtifactWriterCase(gate, writerOperation, webWaiter?.transaction, artifactId, userId)
+    }
+  }, TEST_TIMEOUT_MS)
+
+  it.each(["Stop first", "Writer first"] as const)("serializes the Objective Writer base with %s", async order => {
+    const database = pool!
+    const fixture = objectiveWriterStopFixture()
+    const { jobId, lease, fence, stopTarget } = fixture
+    const artifactId = `cover-letter-base:${hashArtifactContent({ userId: lease.userId, jobId }).slice(7)}`
+    const gate = createArtifactWriterGate({ failCommit: false, holdRollback: false })
+    const lookupReached = deferred<void>(), releaseLookup = deferred<void>()
+    const store = new PgArtifactToolStore(database)
+    let writerOperation: ReturnType<typeof resolveObjectiveTailorCoverLetterBase> | undefined
+    let stopOperation: Promise<PersistedInterruptRequest> | undefined
+    const readArtifacts = () => withTimeout(database.query(
+      `SELECT "id", "artifactType", "lifecycle", "version", "content", "hash" FROM "agent_artifact"
+        WHERE "userId" = $1 AND "jobId" = $2`, [lease.userId, jobId]), "Objective base readback timed out")
+    const readTurn = () => withTimeout(database.query(
+      `SELECT "status", "rootTaskId" FROM "agent_turns" WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3`,
+      [lease.turnId, lease.sessionId, lease.userId]), "Stopped Turn readback timed out")
+    try {
+      await seedObjectiveWriterStopFixture(database, fixture)
+      const live = await withTimeout(withArtifactTransaction(database, lease.userId,
+        client => artifactTaskFenceIsCurrent(client, fence, jobId)), "Initial Writer lease check timed out")
+      expect(live).toBe(true)
+      writerOperation = resolveObjectiveTailorCoverLetterBase(withArtifactWriterGate(database, gate), {
+        async listForUser(userId, selectedJobId) {
+          const bases = await store.listForUser(userId, selectedJobId)
+          expect(bases).toEqual([])
+          if (order === "Stop first") {
+            lookupReached.resolve(undefined)
+            await releaseLookup.promise
+          }
+          return bases
+        },
+      }, lease, jobId)
+      void writerOperation.catch(() => undefined)
+
+      if (order === "Stop first") {
+        await withTimeout(lookupReached.promise, "Writer did not finish its base lookup")
+        stopOperation = createPgInterruptPersistence(database).persist(stopTarget)
+        const stopped = await withTimeout(stopOperation, "Stop did not commit before the Writer recheck")
+        expect(stopped.disposition).toBe("accepted")
+        expect((await readTurn()).rows).toEqual([{ status: "interrupted", rootTaskId: lease.rootTaskId }])
+        gate.releaseCommit.resolve(undefined)
+        releaseLookup.resolve(undefined)
+        await expect(withTimeout(writerOperation, "Writer did not recheck after Stop")).rejects.toMatchObject({
+          name: "SubagentLeaseError", code: "lost", message: "objective_tailor_base_task_fenced",
+        })
+        expect(lease.signal.aborted).toBe(false)
+        expect(gate.artifactInsertAttempts).toBe(0)
+        expect((await readArtifacts()).rows).toEqual([])
+      } else {
+        const writerPid = await withTimeout(gate.writerPid.promise, "Writer did not begin its transaction")
+        await withTimeout(gate.artifactInsertReached.promise, "Writer did not execute the real base insert")
+        await withTimeout(gate.commitReached.promise, "Writer did not reach its commit barrier")
+
+        const stopPid = deferred<number>()
+        stopOperation = createPgInterruptPersistence({
+          async connect() {
+            const client = await database.connect()
+            try {
+              stopPid.resolve(await workerBackendPid(client))
+              return client
+            } catch (error: unknown) {
+              client.release()
+              throw error
+            }
+          },
+        }).persist(stopTarget)
+        void stopOperation.catch(() => undefined)
+        const stopper = await withTimeout(stopPid.promise, "Stop did not obtain its PostgreSQL connection")
+        await waitForBlocker(stopper, writerPid)
+        expect((await readArtifacts()).rows).toEqual([])
+        expect((await readTurn()).rows).toEqual([{ status: "in_progress", rootTaskId: lease.rootTaskId }])
+
+        gate.releaseCommit.resolve(undefined)
+        const written = await withTimeout(writerOperation, "Writer did not commit its base")
+        const stopped = await withTimeout(stopOperation, "Stop did not commit after the base")
+        expect(stopped.disposition).toBe("accepted")
+        const content = { kind: "cover_letter_base", jobId }, hash = hashArtifactContent(content)
+        expect(written).toEqual({ artifactId, baseHash: hash })
+        expect(gate.artifactInsertAttempts).toBe(1)
+        expect((await readArtifacts()).rows).toEqual([{ id: artifactId, artifactType: "cover_letter", lifecycle: "base",
+          version: 1, content, hash }])
+        expect((await readTurn()).rows).toEqual([{ status: "interrupted", rootTaskId: lease.rootTaskId }])
+      }
+    } finally {
+      releaseLookup.resolve(undefined)
+      gate.releaseCommit.resolve(undefined)
+      gate.releaseRollback.resolve(undefined)
+      if (!await settleOperations(writerOperation, stopOperation)) {
+        gate.forceReleaseWriterClient?.(new Error("Objective base/Stop cleanup timed out"))
+        if (!await settleOperations(writerOperation, stopOperation)) throw new Error("Objective base/Stop operations did not settle")
+      }
+      await withTimeout(database.query('DELETE FROM "agent_artifact" WHERE "userId" = $1 AND "jobId" = $2',
+        [lease.userId, jobId]), "Objective base cleanup timed out", CLEANUP_TIMEOUT_MS)
+      await withTimeout(database.query('DELETE FROM "agent_outbox" WHERE "aggregateId" = $1', [lease.sessionId]),
+        "Objective Stop outbox cleanup timed out", CLEANUP_TIMEOUT_MS)
+      await withTimeout(database.query('DELETE FROM "User" WHERE "id" = $1', [lease.userId]),
+        "Objective Writer fixture cleanup timed out", CLEANUP_TIMEOUT_MS)
     }
   }, TEST_TIMEOUT_MS)
 

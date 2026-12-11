@@ -1,16 +1,55 @@
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { useApi } from '@/lib/hooks'
 
-const supervisorApi = vi.hoisted(() => ({ calls: [] as string[], responses: new Map<string, unknown>() }))
-vi.mock('@/lib/hooks', () => ({ useApi: (url: string) => {
+type ReadOptions = Parameters<typeof useApi>[1]
+type HookState = { slots: unknown[]; next: number; effect?: React.EffectCallback }
+
+const supervisorApi = vi.hoisted(() => ({
+  calls: [] as string[], responses: new Map<string, unknown>(), options: new Map<string, ReadOptions>(),
+  hook: null as HookState | null,
+}))
+vi.mock('@/lib/hooks', () => ({ useApi: (url: string, options: ReadOptions) => {
   supervisorApi.calls.push(url)
+  supervisorApi.options.set(url, options)
   return supervisorApi.responses.get(url) ?? { data: null, loading: false, error: null, refetch: () => undefined }
 } }))
 vi.mock('next-auth/react', () => ({ useSession: () => ({ data: null, status: 'unauthenticated' }) }))
 
+// Exercise the real read hook without a browser dependency in the node suite.
+// The component rendering below still uses real React and its usual fixture reads.
+vi.mock('react', async importOriginal => {
+  const react = await importOriginal<typeof import('react')>()
+  return {
+    ...react,
+    useState(initial: unknown) {
+      const hook = supervisorApi.hook
+      if (!hook) return react.useState(initial)
+      const index = hook.next++
+      if (!(index in hook.slots)) hook.slots[index] = typeof initial === 'function' ? initial() : initial
+      return [hook.slots[index], (value: unknown) => { hook.slots[index] = value }]
+    },
+    useRef(initial: unknown) {
+      const hook = supervisorApi.hook
+      if (!hook) return react.useRef(initial)
+      const index = hook.next++
+      if (!(index in hook.slots)) hook.slots[index] = { current: initial }
+      return hook.slots[index]
+    },
+    useCallback<T extends (...args: never[]) => unknown>(callback: T, dependencies: React.DependencyList) {
+      return supervisorApi.hook ? callback : react.useCallback(callback, dependencies)
+    },
+    useEffect(effect: React.EffectCallback, dependencies?: React.DependencyList) {
+      if (supervisorApi.hook) supervisorApi.hook.effect = effect
+      else react.useEffect(effect, dependencies)
+    },
+  }
+})
+
 import { translate } from '@/lib/i18n'
 import { AgentSupervisorPanel, EvidenceSummary, projectSelectedEvidence, selectedWorkerForNode } from './AgentSupervisorPanel'
+import { ChildWorkerAttachView, type ChildWorkerTask } from './ChildWorkerAttachView'
 import { projectSelectedTaskInterrupt } from './task-tree-projection'
 import { TaskInterruptControl } from './TaskTreePanel'
 import type { AgentTimelineSnapshot } from './use-agent-timeline'
@@ -38,6 +77,123 @@ function pendingApprovalTimeline(): AgentTimelineSnapshot {
     approvalLedger: selectApprovalLedgerProjection(reduceApprovalLedger(createApprovalLedgerState('session-1'), requested)),
     connection: 'connected', restoring: false, error: null }
 }
+
+function deferredResponse() {
+  let resolve!: (response: Response) => void
+  const promise = new Promise<Response>(accept => { resolve = accept })
+  return { promise, resolve }
+}
+
+function renderSupervisor(sessionId: string, lifecycleRevision = 0) {
+  return renderToStaticMarkup(<AgentSupervisorPanel sessionId={sessionId} timeline={{
+    ...pendingApprovalTimeline(), sessionId, lifecycleRevision,
+    approvalLedger: selectApprovalLedgerProjection(createApprovalLedgerState(sessionId)),
+  }} />)
+}
+
+async function mountTaskList(sessionId: string) {
+  const url = `/api/agent/sessions/${sessionId}/tasks?limit=100`
+  renderSupervisor(sessionId)
+  expect(supervisorApi.calls).toContain(url)
+  const options = supervisorApi.options.get(url)
+  const hooks = await vi.importActual<typeof import('@/lib/hooks')>('@/lib/hooks')
+  const state: HookState = { slots: [], next: 0 }
+  const read = () => {
+    state.next = 0
+    supervisorApi.hook = state
+    try { return hooks.useApi<{ tasks: ChildWorkerTask[] }>(url, options) }
+    finally { supervisorApi.hook = null }
+  }
+  const api = read()
+  const cleanup = state.effect?.()
+  return { url, api, read, cleanup: () => { if (cleanup) cleanup() } }
+}
+
+function scoutTask(status: 'running' | 'failed', sessionId = 'session-1'): ChildWorkerTask {
+  return { id: 'scout-1', sessionId, turnId: 'objective', rootTaskId: 'root-objective', parentTaskId: 'root-objective',
+    role: 'scout', taskType: 'job_discovery', status, goal: 'Find candidate roles', attemptCount: 1, hasResult: false,
+    failureReason: status === 'failed' ? 'task_graph_child_deadline_exceeded' : null }
+}
+
+describe('AgentSupervisorPanel task-list requests', () => {
+  const cleanups: (() => void)[] = []
+  beforeEach(() => {
+    supervisorApi.calls = []
+    supervisorApi.responses.clear()
+    supervisorApi.options.clear()
+  })
+  afterEach(() => {
+    cleanups.splice(0).forEach(cleanup => cleanup())
+    vi.unstubAllGlobals()
+  })
+
+  it('keeps the confirmed deadline and disabled follow-up after the older running read returns', async () => {
+    const older = deferredResponse(), terminal = deferredResponse()
+    const running = scoutTask('running'), failed = scoutTask('failed')
+    const fetchTasks = vi.fn()
+      .mockResolvedValueOnce(Response.json({ tasks: [running] }))
+      .mockReturnValueOnce(older.promise)
+      .mockReturnValueOnce(terminal.promise)
+    vi.stubGlobal('fetch', fetchTasks)
+    const taskList = await mountTaskList('session-1')
+    cleanups.push(taskList.cleanup)
+    await vi.waitFor(() => expect(taskList.read().data?.tasks).toEqual([running]))
+    const outstanding = taskList.api.refetch()
+    const reconnected = taskList.api.refetch()
+    terminal.resolve(Response.json({ tasks: [failed] }))
+    await reconnected
+
+    const assertFailure = () => {
+      const readback = taskList.read()
+      expect(readback).toMatchObject({ data: { tasks: [failed] }, loading: false, error: null })
+      supervisorApi.responses.set(taskList.url, readback)
+      expect(renderSupervisor('session-1', 2)).toContain('The task reached its time limit.')
+      const task = readback.data!.tasks[0]
+      const worker = renderToStaticMarkup(<ChildWorkerAttachView sessionId="session-1" task={task} items={[]} onClose={vi.fn()} onConflict={vi.fn()} />)
+      expect(worker).toContain('The task reached its time limit.')
+      expect(worker).toMatch(/<textarea[^>]+disabled=""/)
+    }
+    assertFailure()
+    older.resolve(Response.json({ tasks: [running] }))
+    await outstanding
+    assertFailure()
+    expect(fetchTasks.mock.calls.map(([url, options]) => [url, options.cache])).toEqual(Array(3).fill([taskList.url, 'no-store']))
+  })
+
+  it('drops a pending read when its panel unmounts and preserves current loading, error and empty states', async () => {
+    const outdated = deferredResponse(), current = deferredResponse(), empty = deferredResponse()
+    const previous = scoutTask('failed')
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce(Response.json({ tasks: [previous] }))
+      .mockReturnValueOnce(outdated.promise)
+      .mockReturnValueOnce(current.promise)
+      .mockReturnValueOnce(empty.promise))
+    const old = await mountTaskList('session-1')
+    await vi.waitFor(() => expect(old.read().data?.tasks).toEqual([previous]))
+    const ongoing = old.api.refetch()
+    old.cleanup()
+    const taskList = await mountTaskList('session-2')
+    cleanups.push(taskList.cleanup)
+
+    const display = () => {
+      supervisorApi.responses.set(taskList.url, taskList.read())
+      return renderSupervisor('session-2')
+    }
+    expect(display()).toContain(t('agent.loadingTasks'))
+    outdated.resolve(Response.json({ tasks: [scoutTask('running')] }))
+    await ongoing
+    expect(old.read().data?.tasks).toEqual([previous])
+    expect(taskList.read()).toMatchObject({ data: null, loading: true, error: null })
+    current.resolve(Response.json({ error: 'Could not load tasks' }, { status: 503 }))
+    await vi.waitFor(() => expect(taskList.read()).toMatchObject({ loading: false, error: 'Could not load tasks' }))
+    expect(display()).toContain(t('agent.supervisorUnavailable'))
+    const reload = taskList.api.refetch()
+    empty.resolve(Response.json({ tasks: [] }))
+    await reload
+    expect(taskList.read()).toMatchObject({ data: { tasks: [] }, loading: false, error: null })
+    expect(display()).toContain(t('agent.noTaskRecords'))
+  })
+})
 
 describe('AgentSupervisorPanel selected evidence', () => {
   beforeEach(() => { supervisorApi.calls = []; supervisorApi.responses.clear() })
@@ -86,6 +242,25 @@ describe('AgentSupervisorPanel selected evidence', () => {
     } satisfies AgentTimelineSnapshot
 
     expect(renderToStaticMarkup(<AgentSupervisorPanel sessionId={null} timeline={timeline} />)).toBe('')
+  })
+
+  it('restores the exact waiting Root details from the authenticated current Turn and task rows', () => {
+    const activeTurn = { id: 'turn-waiting', sessionId: 'session-1', source: 'user', goal: 'Find current roles',
+      status: 'waiting_for_dependency', revision: 6, activeStepId: null, finalItemId: null, createdAt: '2026-10-27T11:58:00.000Z', updatedAt: '2026-10-27T11:58:00.000Z', completedAt: null }
+    supervisorApi.responses.set('/api/agent/sessions/session-1/turns?limit=100', { data: {
+      turns: [activeTurn], projection: { activeTurnId: activeTurn.id, activeTurn: { id: activeTurn.id, status: activeTurn.status, revision: activeTurn.revision } },
+    }, loading: false, error: null, refetch: vi.fn() })
+    supervisorApi.responses.set('/api/agent/sessions/session-1/tasks?limit=100', { data: { tasks: [
+      { id: 'root-waiting', sessionId: 'session-1', turnId: activeTurn.id, rootTaskId: 'root-waiting', parentTaskId: null,
+        role: 'orchestrator', taskType: 'root', status: 'waiting', goal: 'Find current roles', hasResult: false, updatedAt: '2026-10-27T11:59:00.000Z' },
+      { id: 'child-waiting', sessionId: 'session-1', turnId: activeTurn.id, rootTaskId: 'root-waiting', parentTaskId: 'root-waiting',
+        role: 'scout', taskType: 'job_discovery', status: 'waiting', goal: 'Find roles', hasResult: false },
+    ] }, loading: false, error: null, refetch: vi.fn() })
+
+    const html = renderToStaticMarkup(<AgentSupervisorPanel sessionId="session-1" timeline={pendingApprovalTimeline()} />)
+    expect(html).toContain('aria-current="true"')
+    expect(html).toContain('Find current roles')
+    expect(html).toContain('data-agent-task-wait-details="true"')
   })
 
   it('passes the scoped current Turn projection to question lookup without adding it to the tree', () => {

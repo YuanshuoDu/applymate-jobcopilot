@@ -1,7 +1,6 @@
 import type { TimelineItem } from './timeline-reducer'
 import type { TaskTreeNode } from './types'
 import { projectTaskWorkerFailure } from './child-worker-failure'
-
 export interface SupervisorTurnSummary {
   readonly id: string
   readonly sessionId: string
@@ -10,6 +9,7 @@ export interface SupervisorTurnSummary {
   readonly selectedJobId?: string
   readonly selectedJobBatchPreparation?: true
   readonly status: string
+  readonly modelSettingsRecovery?: 'settings_changed' | 'settings_unconfirmed'
   readonly revision: number
   readonly activeStepId: string | null
   readonly finalItemId: string | null
@@ -17,7 +17,6 @@ export interface SupervisorTurnSummary {
   readonly updatedAt: string
   readonly completedAt: string | null
 }
-
 export interface SupervisorTaskSummary {
   readonly id: string
   readonly sessionId: string
