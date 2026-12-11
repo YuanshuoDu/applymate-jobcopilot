@@ -3,12 +3,12 @@ import type { PoolClient } from "pg"
 import { readSettledApprovedFillDependencyPark, readReviewedFillDependencyResult, type ReviewedFillDependencyIdentity } from "../../queue/settled-approved-fill-dependency-park.js"
 import { TerminalWakeupError } from "../wait-settlement.js"
 import { readReviewedFillMarker, withWakeupTransaction, type SettledFillWakeHint } from "./settled-fill-hold.js"
+import { matchesResumedApprovalOwner, type ResumedApprovalOwner } from "./resumed-reviewed-fill-approval.js"
 import { AGENT_TURN_WAKEUP_TOPIC, exactWakeKeys, isExactWakeEnvelope, isReviewedSubmitWakeCandidate, readWakeCursor, readWakeRecord,
   reviewedSubmitCandidateTaskId, sameWakeRowRecord, validWakeId, wakeSequenceBefore, type AgentTurnWakeupPayload,
   type WakeCursor, type WakeupResult } from "./types.js"
 
-type Client = Pick<PoolClient, "query">
-type Pool = Readonly<{ connect: () => Promise<PoolClient> }>
+type Client = Pick<PoolClient, "query">; type Pool = Readonly<{ connect: () => Promise<PoolClient> }>
 type Row = Record<string, unknown>; type WakeSweep = Readonly<{ through: WakeCursor; after?: WakeCursor }>
 const genericCursor = new WeakMap<object, WakeSweep>()
 const MAX_GENERIC_WAKEUP_PAGES = 16
@@ -20,7 +20,6 @@ export const DEFAULT_WAKEUP_BATCH_SIZE = 10, DEFAULT_WAKEUP_POLL_MS = 1_000
 export type WakeupRowOutcome = "published" | "deferred" | "protected_deferred" | "retry" | "skipped"
 export type ReviewedFillWakeIdentity = Pick<ReviewedFillDependencyIdentity, "userId" | "sessionId" | "fillTurnId" | "rootTaskId" | "applicationTaskId" | "approvalId"> & Readonly<{ itemId: string; toolCallId: string }>
 export type ReviewedFillWakeDisposition = "ordinary" | "parked" | "handoff_pending" | "blocked"
-
 export function isExactReviewedSubmitWakeCandidate(payload: AgentTurnWakeupPayload): boolean {
   const taskId = reviewedSubmitCandidateTaskId(payload)
   return isReviewedSubmitWakeCandidate(payload) && !!taskId && payload.waitId === `application-fill:${taskId}:${payload.turnId}`
@@ -97,7 +96,7 @@ export async function observeProtectedReviewedSubmitWake(
 }
 /** Distinguishes an ordinary approval Root from a dependency park under its existing owner fences. */
 export async function readReviewedFillWakeDisposition(
-  client: Client, identity: ReviewedFillWakeIdentity, wake?: AgentTurnWakeupPayload,
+  client: Client, identity: ReviewedFillWakeIdentity, wake?: AgentTurnWakeupPayload, resumed?: ResumedApprovalOwner,
 ): Promise<ReviewedFillWakeDisposition> {
   if (!validIdentity(identity)) return "blocked"
   await client.query("SELECT set_config($1,$2,true)", ["app.user_id", identity.userId])
@@ -105,7 +104,8 @@ export async function readReviewedFillWakeDisposition(
       root."role",root."taskType",root."depth",root."attemptCount",root."status",root."result",root."leaseOwner",
       root."leaseExpiresAt",root."interruptRequestedAt",root."completedAt",root."closedAt",root."nextAttemptAt",root."failureReason",
       turn."source" AS "turnSource",turn."executionMode" AS "turnExecutionMode",turn."input" AS "turnInput",
-      turn."status" AS "turnStatus",turn."revision" AS "turnRevision"
+      turn."status" AS "turnStatus",turn."revision" AS "turnRevision",turn."leaseOwnerId" AS "turnLeaseOwnerId",
+      turn."leaseVersion" AS "turnLeaseVersion",turn."leaseStartedAt" AS "turnLeaseStartedAt",turn."leaseExpiresAt" AS "turnLeaseExpiresAt"
     FROM "sub_agent_tasks" AS root
     JOIN "agent_sessions" AS session ON session."id"=root."sessionId"
     JOIN "agent_turns" AS turn ON turn."id"=root."turnId" AND turn."sessionId"=root."sessionId" AND turn."userId"=session."userId"
@@ -133,14 +133,14 @@ export async function readReviewedFillWakeDisposition(
       && wake.sessionId === identity.sessionId && wake.turnId === identity.fillTurnId && wake.waitId === identity.approvalId && wake.nextTurnRevision === root.turnRevision
       && root.status === "waiting" && root.leaseOwner === null && root.leaseExpiresAt === null
       && root.turnStatus === "waiting_for_approval" && root.turnSource === "user" && root.turnExecutionMode === "canonical_task_graph"
+    const resumedApproval = resumed && matchesResumedApprovalOwner(root, identity, resumed)
     return proof && proof.stepCount === dependency.stepCount && proof.toolCallCount === dependency.toolCallCount
-      ? currentApproval ? "ordinary" : "parked" : "blocked"
+      ? currentApproval || resumedApproval ? "ordinary" : "parked" : "blocked"
   }
   if (root.status !== "running" && root.status !== "waiting_for_user") return "blocked"
   if (authorizedTask(task)) return root.result === null || ordinaryApprovalResult(root.result, identity.approvalId) ? "ordinary" : "blocked"
   return await exactPendingHandoff(client, identity, root, task, wake) ? "handoff_pending" : "blocked"
 }
-
 function validIdentity(value: ReviewedFillWakeIdentity): boolean {
   return [value.userId, value.sessionId, value.fillTurnId, value.rootTaskId, value.applicationTaskId,
     value.approvalId, value.itemId, value.toolCallId].every(validWakeId)

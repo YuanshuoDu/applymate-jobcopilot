@@ -136,6 +136,26 @@ describe("reviewed Fill wake disposition", () => {
     expect(control.calls).toHaveLength(8)
   })
 
+  it("re-admits a settled dependency only for the exact acknowledged wake under the current Turn and Root lease", async () => {
+    const lease = { userId: identity.userId, sessionId: identity.sessionId, turnId: identity.fillTurnId, ownerId: "worker",
+      leaseVersion: 4, leaseStartedAt: new Date("2026-01-01T00:00:00Z"), leaseExpiresAt: new Date("2026-01-01T00:01:00Z") }
+    const resumedRoot = { ...root, status: "running", result: dependency, leaseOwner: lease.ownerId,
+      leaseExpiresAt: lease.leaseExpiresAt, turnStatus: "in_progress", turnRevision: 7,
+      turnLeaseOwnerId: lease.ownerId, turnLeaseVersion: lease.leaseVersion,
+      turnLeaseStartedAt: lease.leaseStartedAt, turnLeaseExpiresAt: lease.leaseExpiresAt }
+    const resumed = { lease, approvalRevision: 3, turnRevision: 7 }
+    await expect(readReviewedFillWakeDisposition(ownedClient(resumedRoot).client, identity, undefined, resumed)).resolves.toBe("ordinary")
+
+    const changedRootLease = { ...resumedRoot, leaseOwner: "other-worker" }
+    await expect(readReviewedFillWakeDisposition(ownedClient(changedRootLease).client, identity, undefined, resumed)).resolves.toBe("parked")
+    const changedTurnLease = { ...resumedRoot, turnLeaseVersion: lease.leaseVersion + 1 }
+    await expect(readReviewedFillWakeDisposition(ownedClient(changedTurnLease).client, identity, undefined, resumed)).resolves.toBe("parked")
+    const staleRevision = { ...resumedRoot, turnRevision: 6 }
+    await expect(readReviewedFillWakeDisposition(ownedClient(staleRevision).client, identity, undefined, resumed)).resolves.toBe("parked")
+    const waitingTurn = { ...resumedRoot, turnStatus: "waiting_for_approval" }
+    await expect(readReviewedFillWakeDisposition(ownedClient(waitingTurn).client, identity, undefined, resumed)).resolves.toBe("parked")
+  })
+
   it("keeps ordinary approval handling for an active Root without a dependency park", async () => {
     const wake: AgentTurnWakeupPayload = { eventId: "wake_event", sessionId: identity.sessionId, turnId: identity.fillTurnId,
       itemId: identity.itemId, waitKind: "approval", waitId: identity.approvalId, toolCallId: identity.toolCallId,

@@ -2,14 +2,15 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest"
 import type { PersistedToolCallRecovery } from "./turns/turn-engine-types.js"
 import type { CanonicalApprovedApplicationSubmitResumeProof } from "./canonical-approved-application-submit-resume-proof.js"
 
-const { readProof, readQuestion, readDisposition } = vi.hoisted(() => ({
-  readProof: vi.fn(), readQuestion: vi.fn(), readDisposition: vi.fn(),
+const { readProof, readQuestion, readDisposition, hasExactWake } = vi.hoisted(() => ({
+  readProof: vi.fn(), readQuestion: vi.fn(), readDisposition: vi.fn(), hasExactWake: vi.fn(),
 }))
 vi.mock("./canonical-approved-application-submit-resume-proof.js", () => ({
   readCanonicalApprovedApplicationSubmitResumeProof: readProof,
 }))
 vi.mock("./turns/turn-question-store-recovery.js", () => ({ readPendingQuestion: readQuestion }))
 vi.mock("./wakeup/reviewed-fill-wake-disposition.js", () => ({ readReviewedFillWakeDisposition: readDisposition }))
+vi.mock("./wakeup/application-fill-terminal-only-receipt.js", () => ({ hasExactApprovedFillWake: hasExactWake }))
 
 import {
   APPLICATION_FILL_RESUME_ONLY, APPROVED_FILL_RESUME_MODEL_GUIDANCE, APPROVED_FILL_RESUME_MODEL_GUIDANCE_ID,
@@ -56,6 +57,7 @@ beforeEach(() => {
   readProof.mockReset().mockResolvedValue(proof)
   readQuestion.mockReset().mockResolvedValue({ status: "none" })
   readDisposition.mockReset().mockResolvedValue("ordinary")
+  hasExactWake.mockReset().mockResolvedValue(false)
 })
 
 describe("active approved Fill resume admission", () => {
@@ -93,6 +95,34 @@ describe("active approved Fill resume admission", () => {
       toolCallId: "application-submit:application-1",
     })
     expect(test.client.release).toHaveBeenCalledOnce()
+  })
+
+  it("re-admits only the exact persisted approval wake after a settled dependency resumes", async () => {
+    readDisposition.mockResolvedValueOnce("parked").mockResolvedValueOnce("ordinary")
+    hasExactWake.mockResolvedValue(true)
+    const test = stopClient()
+    await expect(readApplicationFillResumeAdmission({ pool: test.pool, lease, rootTaskId, now }))
+      .resolves.toBe(APPLICATION_FILL_RESUME_ONLY)
+    expect(hasExactWake).toHaveBeenCalledWith(test.client, lease, proof)
+    expect(readDisposition).toHaveBeenNthCalledWith(2, test.client, expect.objectContaining({
+      userId: proof.userId, sessionId: proof.sessionId, fillTurnId: proof.turnId, rootTaskId: proof.rootTaskId,
+      applicationTaskId: proof.applicationTaskId, approvalId: proof.approvalId,
+    }), undefined, { lease, approvalRevision: proof.approvalRevision, turnRevision: proof.turnRevision })
+    expect(test.query.mock.calls.map(([sql]) => sql)).toContain("COMMIT")
+    expect(test.query.mock.calls.some(([sql]) => sql.startsWith("UPDATE ") || sql.startsWith("INSERT "))).toBe(false)
+  })
+
+  it.each([
+    ["wake has not resumed", false, "parked"],
+    ["settled dependency proof is absent", false, "blocked"],
+    ["active lease no longer matches", true, "parked"],
+  ])("does not re-admit a parked approval when %s", async (_label, exactWake, secondDisposition) => {
+    readDisposition.mockResolvedValueOnce("parked").mockResolvedValueOnce(secondDisposition)
+    hasExactWake.mockResolvedValue(exactWake)
+    const test = stopClient()
+    await expect(readApplicationFillResumeAdmission({ pool: test.pool, lease, rootTaskId, now })).resolves.toBeNull()
+    expect(readDisposition).toHaveBeenCalledTimes(exactWake ? 2 : 1)
+    expect(test.query.mock.calls.map(([sql]) => sql)).toContain("COMMIT")
   })
 
   it.each(["parked", "handoff_pending", "blocked"] as const)("refuses a %s Fill Root before model admission", async disposition => {
