@@ -236,6 +236,10 @@ async function waitForTurnCompletion(timeoutMs = workerTwoRuntimeTimeoutMs) {
 
 async function workerTwo() {
   let modelCalls = 0
+  if (process.env.AGENT_ROOT_BUDGET_WAIT_RESUME_TEST_DIAGNOSTICS !== "1") {
+    throw new Error("root_budget_wait_resume_diagnostics_disabled")
+  }
+  say("ROOT_WAIT_RESUME_DIAGNOSTICS_ACTIVE")
   await startFixtureRuntime(`root-budget-worker-two-${process.pid}`, {
     taskGraphPlanningEnabled: true, childExecutionEnabled: true, coordinationEnabled: true, consumeWaitOutcomes: true, canonicalAutomationEnabled: false,
   }, {

@@ -1,7 +1,8 @@
 import type pg from "pg"
 import { OBJECTIVE_LOCATION_STEER_ACCEPTED_EVENT_TYPE, OBJECTIVE_LOCATION_STEER_SCHEMA_VERSION } from "@jobcopilot/agent-protocol"
 import { redactSensitiveText } from "@jobcopilot/shared"
-import { validatesCanonicalRootBudgetWaitAgendaResume, type CanonicalRootBudgetWaitResumeFailureStage } from "./canonical-root-budget-wait-agenda-resume.js"
+import { reportCanonicalRootBudgetWaitResumeGateStage, validatesCanonicalRootBudgetWaitAgendaResume,
+  type CanonicalRootBudgetWaitResumeFailureStage } from "./canonical-root-budget-wait-agenda-resume.js"
 
 import {
   COGNITIVE_AGENDA_EVENT_TYPE, COGNITIVE_AGENDA_RECEIPT_V2_SCHEMA_VERSION, cognitiveAgendaReceiptIdempotencyKey,
@@ -202,7 +203,11 @@ export async function validateCanonicalAgendaResumeFence(input: Readonly<{
   rootBudgetWaitResume?: Readonly<{ lease: TurnLease; now: Date }>
 }>): Promise<"current" | "historical"> {
   const { receipt, steps, events, ordinaryObjective: scope } = input
-  if (!receipt?.resumeFence || matchesFence(receipt, steps.at(-1))) return "current"
+  if (!receipt?.resumeFence || matchesFence(receipt, steps.at(-1))) {
+    reportCanonicalRootBudgetWaitResumeGateStage("current_fence")
+    return "current"
+  }
+  reportCanonicalRootBudgetWaitResumeGateStage("fence_validation_entered")
 
   // Child Steps share the Turn's physical ordinal sequence. Only the scoped Root rows establish adjacency.
   const previous = steps.at(-2), latest = steps.at(-1)
@@ -214,17 +219,25 @@ export async function validateCanonicalAgendaResumeFence(input: Readonly<{
       && steps.filter(step => step.ordinal === priorStep.ordinal || step.ordinal === successor.ordinal).length === 2) {
       const closed = closedStepSequence(events, scope, priorStep)
       if (closed !== null && await hasPreModelSuccessor(input.client, scope, priorStep, successor, closed)
-        && await hasExactConsumedSteer(input.client, scope, priorStep, successor)) return "historical"
+        && await hasExactConsumedSteer(input.client, scope, priorStep, successor)) {
+        reportCanonicalRootBudgetWaitResumeGateStage("steer_resume_accepted")
+        return "historical"
+      }
     }
   }
   if (scope && input.rootBudgetWaitResume) {
     const rootSteps = steps.filter(step => step.taskId === scope.rootTaskId)
     const rootPrevious = parseStep(rootSteps.at(-2) ?? {}, scope.rootTaskId)
+    if (rootSteps.length < 2) reportCanonicalRootBudgetWaitResumeGateStage("root_step_pair_missing")
+    else if (!rootPrevious) reportCanonicalRootBudgetWaitResumeGateStage("prior_root_step_invalid")
     const rootClose = rootPrevious && closedStepSequence(events, scope, rootPrevious)
+    if (rootPrevious && rootClose === null) reportCanonicalRootBudgetWaitResumeGateStage("prior_close_missing")
+    if (rootClose !== null && rootClose !== undefined) reportCanonicalRootBudgetWaitResumeGateStage("proof_started")
     if (rootClose !== null && rootClose !== undefined && await validatesCanonicalRootBudgetWaitAgendaResume({
       client: input.client, lease: input.rootBudgetWaitResume.lease, now: input.rootBudgetWaitResume.now,
       scope, receipt, steps, previousCompletedSequence: rootClose.toString(),
       onFailure: (stage: CanonicalRootBudgetWaitResumeFailureStage) => {
+        reportCanonicalRootBudgetWaitResumeGateStage("proof_rejected")
         if (process.env.AGENT_ROOT_BUDGET_WAIT_RESUME_TEST_DIAGNOSTICS === "1") {
           try {
             process.stderr.write(`ROOT_WAIT_RESUME_PROOF_STAGE ${stage}\n`)
@@ -233,7 +246,12 @@ export async function validateCanonicalAgendaResumeFence(input: Readonly<{
           }
         }
       },
-    })) return "historical"
+    })) {
+      reportCanonicalRootBudgetWaitResumeGateStage("proof_accepted")
+      return "historical"
+    }
+  } else {
+    reportCanonicalRootBudgetWaitResumeGateStage(scope ? "resume_capability_missing" : "ordinary_scope_missing")
   }
   throw new Error("cognitive_agenda_resume_fence_invalid")
 }

@@ -217,12 +217,24 @@ const SAFE_ROOT_BUDGET_WAIT_RESUME_STAGES = new Set([
   "wait_row", "wait_anchor", "wait_outcome", "reservation_after", "handoff_events", "completed_sequence",
   "prior_step_start", "prior_agenda", "wait_step_start", "wait_step_outbox", "resume_event",
 ])
+const SAFE_ROOT_BUDGET_WAIT_RESUME_GATE_STAGES = new Set([
+  "fence_validation_entered", "current_fence", "steer_resume_accepted", "ordinary_scope_missing",
+  "resume_capability_missing", "root_step_pair_missing", "prior_root_step_invalid", "prior_close_missing",
+  "proof_started", "proof_accepted", "proof_rejected",
+])
 
 function safeRootBudgetWaitResumeFailureStage(errors: readonly string[]): string {
   const marker = errors.find(line => line.startsWith("ROOT_WAIT_RESUME_PROOF_STAGE "))
   if (!marker) return "none"
   const stage = /^ROOT_WAIT_RESUME_PROOF_STAGE ([a-z_]+)$/.exec(marker)?.[1]
   return stage && SAFE_ROOT_BUDGET_WAIT_RESUME_STAGES.has(stage) ? stage : "unavailable"
+}
+
+function safeRootBudgetWaitResumeGateStage(errors: readonly string[]): string {
+  const marker = errors.filter(line => line.startsWith("ROOT_WAIT_RESUME_GATE_STAGE ")).at(-1)
+  if (!marker) return "none"
+  const stage = /^ROOT_WAIT_RESUME_GATE_STAGE ([a-z_]+)$/.exec(marker)?.[1]
+  return stage && SAFE_ROOT_BUDGET_WAIT_RESUME_GATE_STAGES.has(stage) ? stage : "unavailable"
 }
 
 function safeFixtureProgress(output: readonly string[]): string {
@@ -250,7 +262,8 @@ function safeFixturePhase(progress: string): string {
 }
 
 function safeFixtureErrorCategory(errors: readonly string[]): string {
-  const first = errors.find(line => !line.startsWith("ROOT_WAIT_RESUME_PROOF_STAGE "))
+  const first = errors.find(line => !line.startsWith("ROOT_WAIT_RESUME_PROOF_STAGE ")
+    && !line.startsWith("ROOT_WAIT_RESUME_GATE_STAGE "))
   if (!first) return "none"
   if (first.startsWith("bootstrap_close: ") || first.startsWith("redis_close: ")) return "cleanup"
   return FIXTURE_ERROR_CATEGORIES.get(first) ?? "other"
@@ -259,6 +272,7 @@ function safeFixtureErrorCategory(errors: readonly string[]): string {
 function fixtureFailureDiagnostic(child: FixtureDiagnosticSource): string {
   const stages = safeFixtureProgress(child.output)
   return `phase=${safeFixturePhase(stages)}; stages=${stages}; category=${safeFixtureErrorCategory(child.errors)}`
+    + `; resumeGateStage=${safeRootBudgetWaitResumeGateStage(child.errors)}`
     + `; resumeProofStage=${safeRootBudgetWaitResumeFailureStage(child.errors)}; stderrLines=${child.errors.length}`
 }
 
@@ -901,9 +915,11 @@ describe("Root budget disposable queue pause ownership", () => {
     const rootBudgetPlanFailureCategory = await loadRootPlanFailureCategory()
     const diagnostic = fixtureFailureDiagnostic({
       output: ["WORKER_READY one", "ROOT_PLAN_MODEL_REQUEST 1", "COMMAND_ACCEPTED {\"turnId\":\"private-id\"}"],
-      errors: ["ROOT_WAIT_RESUME_PROOF_STAGE wait_anchor", "canonical_root_budget_wait_resolver_unavailable", "private stderr"],
+      errors: ["ROOT_WAIT_RESUME_GATE_STAGE fence_validation_entered", "ROOT_WAIT_RESUME_GATE_STAGE proof_started",
+        "ROOT_WAIT_RESUME_GATE_STAGE proof_rejected", "ROOT_WAIT_RESUME_PROOF_STAGE wait_anchor",
+        "canonical_root_budget_wait_resolver_unavailable", "private stderr"],
     })
-    expect(diagnostic).toBe("phase=root_plan; stages=worker_ready_one>root_plan_model_request_1; category=wait_resolver; resumeProofStage=wait_anchor; stderrLines=3")
+    expect(diagnostic).toBe("phase=root_plan; stages=worker_ready_one>root_plan_model_request_1; category=wait_resolver; resumeGateStage=proof_rejected; resumeProofStage=wait_anchor; stderrLines=6")
     expect(diagnostic).not.toContain("private-id")
     expect(diagnostic).not.toContain("private stderr")
     expect(rootBudgetPlanFailureCategory(new Error("root_child_step_reservation_history_invalid"))).toBe("reservation_history")
@@ -917,9 +933,11 @@ describe("Root budget disposable queue pause ownership", () => {
 
   it("maps unknown process errors and output to bounded placeholders", () => {
     expect(fixtureFailureDiagnostic({ output: ["raw output with an ID"], errors: ["raw error text"] }))
-      .toBe("phase=bootstrap; stages=none; category=other; resumeProofStage=none; stderrLines=1")
+      .toBe("phase=bootstrap; stages=none; category=other; resumeGateStage=none; resumeProofStage=none; stderrLines=1")
     expect(fixtureFailureDiagnostic({ output: ["WORKER_READY one"], errors: [] }))
-      .toBe("phase=turn_queue_dispatch; stages=worker_ready_one; category=none; resumeProofStage=none; stderrLines=0")
+      .toBe("phase=turn_queue_dispatch; stages=worker_ready_one; category=none; resumeGateStage=none; resumeProofStage=none; stderrLines=0")
+    expect(fixtureFailureDiagnostic({ output: [], errors: ["ROOT_WAIT_RESUME_GATE_STAGE proof_accepted"] }))
+      .toBe("phase=bootstrap; stages=none; category=none; resumeGateStage=proof_accepted; resumeProofStage=none; stderrLines=1")
     expect(safeWorkerOneWaitFailureCategory(new Error("Timed out at ROOT_WAIT_PERSISTED; private cause"))).toBe("timeout")
     expect(safeWorkerOneWaitFailureCategory(new Error("Fixture exited before ROOT_WAIT_PERSISTED; private cause"))).toBe("worker_exit")
     expect(safeWorkerOneWaitFailureCategory(new Error("private error"))).toBe("other")
@@ -1498,6 +1516,7 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
       const workerTwo = startFixtureProcess("worker-two", ids)
       workerTwoFailureSource = workerTwo
       await waitForLine(workerTwo, "WORKER_READY two", 25_000)
+      expect(workerTwo.output).toContain("ROOT_WAIT_RESUME_DIAGNOSTICS_ACTIVE")
       await waitForLine(workerTwo, "CHILD_MODEL_REQUEST 2", workerTwoCompletionTimeoutMs)
       await waitForLine(workerTwo, "CHILD_SEARCH_RESULT_BOUND", workerTwoCompletionTimeoutMs)
       await waitForLine(workerTwo, "ROOT_WAIT_CONTEXT_VERIFIED", workerTwoContextTimeoutMs)

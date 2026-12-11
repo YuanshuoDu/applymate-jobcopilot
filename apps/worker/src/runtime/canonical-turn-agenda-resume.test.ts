@@ -10,6 +10,7 @@ import type { TurnLease } from "./turns/lease.js"
 
 const rootWaitProof = vi.hoisted(() => ({ validate: vi.fn() }))
 vi.mock("./canonical-root-budget-wait-agenda-resume.js", () => ({
+  reportCanonicalRootBudgetWaitResumeGateStage: vi.fn(),
   validatesCanonicalRootBudgetWaitAgendaResume: rootWaitProof.validate,
 }))
 

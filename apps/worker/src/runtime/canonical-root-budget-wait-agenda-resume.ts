@@ -23,6 +23,15 @@ export type CanonicalRootBudgetWaitResumeFailureStage =
   | "root_task" | "root_steps" | "wait_row" | "wait_anchor" | "wait_outcome" | "reservation_after"
   | "handoff_events" | "completed_sequence" | "prior_step_start" | "prior_agenda" | "wait_step_start"
   | "wait_step_outbox" | "resume_event"
+export type CanonicalRootBudgetWaitResumeGateStage =
+  | "fence_validation_entered" | "current_fence" | "steer_resume_accepted" | "ordinary_scope_missing"
+  | "resume_capability_missing" | "root_step_pair_missing" | "prior_root_step_invalid" | "prior_close_missing"
+  | "proof_started" | "proof_accepted" | "proof_rejected"
+export function reportCanonicalRootBudgetWaitResumeGateStage(stage: CanonicalRootBudgetWaitResumeGateStage): void {
+  if (process.env.AGENT_ROOT_BUDGET_WAIT_RESUME_TEST_DIAGNOSTICS !== "1") return
+  try { process.stderr.write(`ROOT_WAIT_RESUME_GATE_STAGE ${stage}\n`) }
+  catch { /* Test diagnostics must not change the proof's fail-closed behavior. */ }
+}
 function reject(input: Readonly<{ onFailure?: (stage: CanonicalRootBudgetWaitResumeFailureStage) => void }>,
   stage: CanonicalRootBudgetWaitResumeFailureStage): false {
   input.onFailure?.(stage)
