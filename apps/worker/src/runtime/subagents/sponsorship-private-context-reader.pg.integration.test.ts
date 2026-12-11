@@ -426,7 +426,9 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
       if (scenario !== "canary" || index !== 0) {
         const inlineOutput = output as { job?: { id?: string; description?: string | null } | null }
         expect(inlineOutput.job?.id).toBe(value.jobIds[index])
-        expect(typeof inlineOutput.job?.description === "string" && inlineOutput.job.description.includes(SOURCE_CANARY)).toBe(true)
+        const expectedDescription = index === 0 && scenario.startsWith("exact-")
+          ? privateReviewDescription : `${SOURCE_CANARY} listing-${index + 1}`
+        expect(inlineOutput.job?.description).toBe(expectedDescription)
       }
       await assertPersistedJobSourceProof({ pool: db, value, rootTaskId: root.id, child, stepId: step.id,
         jobId: value.jobIds[index]!, receipt: persistedReceipt })
