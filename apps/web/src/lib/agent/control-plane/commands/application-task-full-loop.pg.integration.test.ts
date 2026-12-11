@@ -4404,6 +4404,10 @@ function parkedWakeReadStage(sql: string): ParkedWakeReadStage {
   return "unclassified"
 }
 
+function readPostIntentDate(value: unknown): Date | null {
+  return value instanceof Date && Number.isFinite(value.getTime()) ? value : null
+}
+
 async function provePostIntentParkedWake(client: PostIntentPgClient, scope: PostIntentParkedScope,
   modules: PostIntentWakeModules, observeReadStage = false): Promise<"parked" | "approved_resume" | "resumed_queued" | "ordinary" | "blocked" | "handoff_pending" | "unknown" | `blocked_after_${ParkedWakeReadStage}`> {
   try {
@@ -4452,7 +4456,7 @@ async function provePostIntentParkedWake(client: PostIntentPgClient, scope: Post
       && (phase === "pending" ? payload.nextTurnRevision === turn.revision
         : phase === "resumed" && payload.nextTurnRevision + 1 === turn.revision)
     const exactWakePublication = phase === "pending" ? wake?.publishedAt === null && wake.attemptCount === 0
-      : phase === "resumed" && readDate(wake?.publishedAt) !== null && wake.attemptCount === 1
+      : phase === "resumed" && readPostIntentDate(wake?.publishedAt) !== null && wake.attemptCount === 1
     if (wakes.rows.length !== 1 || !wake || !phase || !exactWakePublication || wake.lastError !== null
       || approvals.rows.length !== 1 || approval?.itemStatus !== "completed" || approval.itemRevision !== 1
       || approval.itemMatches !== true || approval.approvalStatus !== "approved" || approval.consumedAt !== null || !payload
@@ -4492,7 +4496,7 @@ async function provePostIntentParkedWake(client: PostIntentPgClient, scope: Post
           dispatch."payload",dispatch."publishedAt",dispatch."attemptCount",dispatch."lastError"
         FROM "agent_outbox" AS dispatch WHERE dispatch."aggregateId"=$1 AND dispatch."topic"='agent.turn.dispatch'
           AND dispatch."idempotencyKey"=$2 LIMIT 2`, [scope.sessionId, `turn-dispatch:${scope.fillTurnId}`])
-      const row = dispatches.rows[0], dispatch = jsonRecord(row?.payload), publishedAt = readDate(row?.publishedAt)
+      const row = dispatches.rows[0], dispatch = jsonRecord(row?.payload), publishedAt = readPostIntentDate(row?.publishedAt)
       const exactPayload = !!dispatch && Object.keys(dispatch).sort().join(",") === "ownerId,sessionId,turnId"
         && dispatch.turnId === scope.fillTurnId && dispatch.sessionId === scope.sessionId
         && dispatch.ownerId === `wakeup:${payload.eventId}`
@@ -4568,7 +4572,7 @@ describe("post-intent parked wake proof", () => {
     })
     const client: PostIntentPgClient = { query, release: () => undefined }
     const modules: PostIntentWakeModules = { parseWakeup: vi.fn(() => payload), isExactWakeEnvelope: vi.fn(() => true),
-      validWakeId: vi.fn((value: unknown): value is string => typeof value === "string" && value.length > 0 && value.length <= 256
+      validWakeId: (value: unknown): value is string => typeof value === "string" && value.length > 0 && value.length <= 256
         && value.trim() === value && !/[\u0000-\u001f\u007f]/.test(value)),
       assertWakeupEvent: vi.fn(async () => undefined), readReviewedFillWakeDisposition: vi.fn(async () => disposition),
       canResumeApprovedDependencyWake: vi.fn(async () => true),
@@ -8076,9 +8080,10 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       let checkpointBefore = await reviewedWakeupCheckpoint(userId, sessionId, fillTurnId, waitItemId)
       type HeldWakeState = "pending" | "dispatch_pending" | "published"
       const readHeldWakeState = (checkpoint: typeof checkpointBefore): HeldWakeState | null => {
-        const { turn, wakeup, dispatch, queue: turnJob } = checkpoint
+        if (!checkpoint.snapshotAvailable) return null
+        const { turn, wait, wakeup, dispatch, queue: turnJob } = checkpoint
         if (!turn || !wakeup || !dispatch || !turnJob || turn.leaseVersion !== pending.leaseVersion || turn.leased
-          || wakeup.eventCount !== 1 || wakeup.wait?.status !== "completed" || wakeup.wait.decision !== "approved"
+          || wakeup.eventCount !== 1 || wait?.status !== "completed" || wait.decision !== "approved"
           || wakeup.outbox?.lastError !== null || dispatch.lastError !== null
           || turnJob.paused !== true || turnJob.failureCategory !== null) return null
         if (turn.status === "waiting_for_approval" && wakeup.nextRevision === turn.revision
@@ -8100,8 +8105,10 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       const canAdvanceHeldState = (from: HeldWakeState, to: HeldWakeState | null): to is HeldWakeState =>
         from === "pending" ? to === "dispatch_pending" || to === "published"
           : from === "dispatch_pending" && to === "published"
-      let heldWakeState = readHeldWakeState(checkpointBefore)
-      if (!heldWakeState) throw new Error("reviewed_post_intent_wake_not_held")
+      const initialHeldWakeState = readHeldWakeState(checkpointBefore)
+      if (!initialHeldWakeState) throw new Error("reviewed_post_intent_wake_not_held")
+      let heldWakeState: HeldWakeState = initialHeldWakeState
+      const currentHeldWakeState = (): HeldWakeState => heldWakeState
       const readHeldSnapshot = async () => {
         for (let attempt = 0; attempt < 3; attempt++) {
           const snapshot = await readPostIntentParkedSnapshot(fill!, rootTaskId)
@@ -8178,7 +8185,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           throw new Error("reviewed_post_intent_parked_snapshot_changed")
         }
       }
-      if (heldWakeState === "dispatch_pending") throw new Error("reviewed_post_intent_dispatch_not_published")
+      if (currentHeldWakeState() === "dispatch_pending") throw new Error("reviewed_post_intent_dispatch_not_published")
       const parkDeadline = Date.now() + 10_000
       const [parked, session, delivery, applyParked, turnParked] = await Promise.all([
         readReviewedPostIntentAuthorization(fill),
