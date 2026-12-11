@@ -173,7 +173,7 @@ class IntegrationPg {
     this.calls.push(sql)
     const trimmed = sql.trim()
     if (/^(BEGIN|COMMIT|ROLLBACK)$/.test(trimmed) || sql.includes("set_config")) return { rows: [], rowCount: 0 }
-    if (sql.includes("has_function_privilege")) return { rows: [{ enabled: false }], rowCount: 1 }
+    if (sql.includes("has_function_privilege")) return { rows: [{ installed: false, enabled: false }], rowCount: 1 }
     if (sql.includes('SELECT clock_timestamp() AS "checkedAt"')) return { rows: [{ checkedAt: NOW }], rowCount: 1 }
     if (sql.includes('MIN(COALESCE(wait."nextReconcileAt", wait."suspendedAt"))')) {
       // This end-to-end fixture contains only the root task's wait; nested child waits are exercised separately.

@@ -607,7 +607,7 @@ async function assertRestrictedTurnDispatchLogin(): Promise<void> {
   if (!connectionString) throw new Error("turn_dispatch_worker_login_unavailable")
   type ProbeClient = {
     connect(): Promise<void>
-    query(sql: string): Promise<{ rows: Array<Record<string, unknown>>; fields: Array<{ name: string }> }>
+    query(sql: string, values?: readonly unknown[]): Promise<{ rows: Array<Record<string, unknown>>; fields: Array<{ name: string }> }>
     end(): Promise<void>
   }
   const { Client } = workerRequire("pg") as { Client: new (options: { connectionString: string }) => ProbeClient }

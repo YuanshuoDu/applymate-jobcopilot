@@ -24,6 +24,7 @@ function fakePool(rows: unknown[] = [row], sessionStatus = "running", sessionUse
   const client = {
     query: vi.fn(async (sql: string, params?: unknown[]) => {
       calls.push([sql, params])
+      if (sql.includes("has_function_privilege")) return { rows: [{ installed: false, enabled: false }], rowCount: 1 }
       if (sql.includes("pg_current_xact_id")) return { rows: [{ xid8: "42" }], rowCount: 1 }
       if (sql.includes('SELECT session."userId"')) {
         return ["missing", "aborted", "archived"].includes(sessionStatus) ? { rows: [], rowCount: 0 } : { rows: [{ userId: sessionUserId }], rowCount: 1 }
@@ -175,6 +176,7 @@ describe("database Turn lease", () => {
     let claimed = false
     const clients = Array.from({ length: 100 }, () => ({
       query: vi.fn(async (sql: string) => {
+        if (sql.includes("has_function_privilege")) return { rows: [{ installed: false, enabled: false }], rowCount: 1 }
         if (sql.includes('UPDATE "agent_turns"')) {
           if (claimed) return { rows: [], rowCount: 0 }
           claimed = true
