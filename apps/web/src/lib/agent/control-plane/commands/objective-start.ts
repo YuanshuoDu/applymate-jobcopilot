@@ -4,6 +4,7 @@ import { InputContentPartSchema, OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, validate
 import { invalidCommand, isUniqueViolation, objectiveStartStateConflict, retryActiveConflict } from "./errors"
 import { lockOwnedSessionForObjectiveReplacement } from "./session-control"
 import { lockObjectiveStartAttempt, lookupAttemptForStart, objectiveStartRequestHash, recordAcceptedObjectiveStart } from "./objective-start-attempt-ledger"
+import { persistObjectiveStartDispatchAuthority } from "./turn-dispatch-authority"
 import {
   acceptInputFacts,
   createRootTurn,
@@ -95,6 +96,7 @@ async function startOnce(command: ObjectiveStartCommand, db: PrismaClient): Prom
     const turn = await createRootTurn(
       tx, command, command.content, command.objective, undefined, OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, command.verificationRequirements,
     )
+    await persistObjectiveStartDispatchAuthority(tx, { userId: command.userId, sessionId: command.sessionId, turnId: turn.id })
     const facts = await acceptInputFacts(tx, command, command.content, turn, "follow_up", "started", true)
     await recordAcceptedObjectiveStart(tx, command, requestHash, { sessionId: command.sessionId, ...facts })
     return { ...facts, disposition: "started" }

@@ -67,7 +67,11 @@ describe("start-objective command API", () => {
 
     expect(response.status).toBe(202)
     expect(response.headers.get("X-Account-Scope")).toBeNull()
+    const responseWithoutAuthority = response.clone()
     await expect(response.json()).resolves.toMatchObject({ turnId: "turn_1", disposition: "started" })
+    const responseBody = await responseWithoutAuthority.json()
+    expect(responseBody).not.toHaveProperty("webOwnerAuthority")
+    expect(responseBody).not.toHaveProperty("signature")
     expect(mocks.start).toHaveBeenCalledWith({
       sessionId: "session_1", userId: "user_1", clientMessageId: "start_1", source: "user",
       objective: "Find Dublin roles", content: context,
@@ -171,6 +175,8 @@ describe("start-objective command API", () => {
       [body({ delivery: "steer" }), "start_1"],
       [body({ criteria: ["must pass"] }), "start_1"],
       [body({ expectedTurnId: "turn_1" }), "start_1"],
+      [body({ webOwnerAuthority: "caller-token" }), "start_1"],
+      [body({ signature: "caller-signature" }), "start_1"],
       [body(), "different"],
     ] as const) {
       const { POST } = await import("./route")
@@ -193,6 +199,15 @@ describe("start-objective command API", () => {
     const conflict = await POST(request(body()) as never, params)
     expect(conflict.status).toBe(409)
     await expect(conflict.json()).resolves.toMatchObject({ error: { code: "objective_start_state_conflict", details: { status: "paused" } } })
+  })
+
+  it("maps missing Web signing configuration to a closed 503 without returning authority material", async () => {
+    const { POST } = await import("./route")
+    const { TurnDispatchAuthorityUnavailableError } = await import("@/lib/agent/control-plane/commands/turn-dispatch-authority")
+    mocks.start.mockRejectedValueOnce(new TurnDispatchAuthorityUnavailableError())
+    const response = await POST(request(body()) as never, params)
+    expect(response.status).toBe(503)
+    await expect(response.json()).resolves.toEqual({ error: "Objective dispatch authority is unavailable" })
   })
 
   it("rejects foreign attachments and unauthenticated calls without admission", async () => {

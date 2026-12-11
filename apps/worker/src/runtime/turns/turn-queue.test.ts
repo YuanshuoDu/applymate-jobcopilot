@@ -32,6 +32,22 @@ function compactSql(sql: string): string { return sql.replace(/\s+/g, " ").repla
 function containsSql(sql: string, fragment: string): boolean { return compactSql(sql).includes(compactSql(fragment)) }
 
 describe("Turn queue worker polling", () => {
+  it("refuses required authority mode at startup without a Worker public key set", () => {
+    const priorRequired = process.env.AGENT_TURN_OWNER_AUTHORITY_REQUIRED
+    const priorPublicKeys = process.env.AGENT_TURN_OWNER_AUTHORITY_PUBLIC_KEYS
+    try {
+      process.env.AGENT_TURN_OWNER_AUTHORITY_REQUIRED = "true"
+      delete process.env.AGENT_TURN_OWNER_AUTHORITY_PUBLIC_KEYS
+      expect(() => createTurnQueue({ pool: {} as never, execute: vi.fn() })).toThrow()
+      expect(bullMqMocks.workerConstructor).not.toHaveBeenCalled()
+    } finally {
+      if (priorRequired === undefined) delete process.env.AGENT_TURN_OWNER_AUTHORITY_REQUIRED
+      else process.env.AGENT_TURN_OWNER_AUTHORITY_REQUIRED = priorRequired
+      if (priorPublicKeys === undefined) delete process.env.AGENT_TURN_OWNER_AUTHORITY_PUBLIC_KEYS
+      else process.env.AGENT_TURN_OWNER_AUTHORITY_PUBLIC_KEYS = priorPublicKeys
+    }
+  })
+
   it("uses the canonical Turn fallback while preserving a valid explicit override", async () => {
     const priorStalledInterval = process.env.BULLMQ_STALLED_INTERVAL_MS
     const priorDrainDelay = process.env.BULLMQ_DRAIN_DELAY_SECONDS

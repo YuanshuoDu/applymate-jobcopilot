@@ -4,6 +4,7 @@ import { ObjectiveStartCommandService } from "@/lib/agent/control-plane/commands
 import { db } from "@/lib/db"
 import { err, isErrorResponse, ok, requireAuth } from "@/lib/api-helpers"
 import { taskRecoveryAccountScope } from "@/lib/agent/control-plane/commands/objective-start-attempt-read-model"
+import { TurnDispatchAuthorityUnavailableError } from "@/lib/agent/control-plane/commands/turn-dispatch-authority"
 
 import {
   commandErrorResponse,
@@ -56,6 +57,9 @@ export async function POST(request: NextRequest, context: RouteContext) {
     })
     return respond(ok(result, 202))
   } catch (error: unknown) {
+    if (error instanceof TurnDispatchAuthorityUnavailableError) {
+      return respond(err("Objective dispatch authority is unavailable", 503))
+    }
     return respond(commandErrorResponse(error))
   }
 }

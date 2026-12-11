@@ -2,19 +2,7 @@ import { Queue, Worker, type Job } from "bullmq"
 
 import { redisConnection } from "../../redis.js"
 import { workerPollingOptions } from "../../queue/worker-polling-options.js"
-import {
-  claimTurnLease,
-  expireTurnLease,
-  parseTurnJobPayload,
-  releaseTurnLease,
-  TurnLeaseError,
-  TURN_LEASE_WINDOW_MS,
-  renewTurnLease,
-  type LeasePool,
-  type LeaseReleaseStatus,
-  type TurnJobPayload,
-  type TurnLease,
-} from "./lease.js"
+import { expireTurnLease, parseTurnJobPayload, releaseTurnLease, TurnLeaseError, TURN_LEASE_WINDOW_MS, renewTurnLease, type LeasePool, type LeaseReleaseStatus, type TurnJobPayload, type TurnLease } from "./lease.js"
 import { TurnHeartbeat } from "./heartbeat.js"
 import {
   classifyTurnFailure,
@@ -34,6 +22,8 @@ import { interruptPollInterval, safePersistedInterrupt, startInterruptProbe, TUR
 import { attachTurnDispatchStateProbe } from "./recovery-scanner-common.js"
 import { assertCanonicalAutomationMode, releaseCommittedQuestionSteeringRefresh } from "./turn-queue-state-refresh.js"
 import type { TerminalLocatorOptIn } from "./turn-engine-terminal-history.js"
+import { turnDispatchAuthorityVerifierFromEnv } from "./turn-dispatch-authority.js"
+import { claimAuthorizedTurnJob } from "./turn-queue-authorized-claim.js"
 
 export { TURN_INTERRUPT_POLL_INTERVAL_MS } from "./turn-interrupt-probe.js"
 
@@ -114,12 +104,18 @@ export async function runTurnJob(
     await recordTurnDlq(options.pool, job.data, job.attemptsMade + 1, "schema_invalid_payload", error)
     return { status: "dead_lettered", reasonCode: "schema_invalid_payload" }
   }
-  if (options.requireCanonicalAutomationMode) await assertCanonicalAutomationMode(options.pool, payload)
   const pollIntervalMs = interruptPollInterval(options.interruptPollMs)
 
   let lease: TurnLease
   try {
-    lease = await claimTurnLease(options.pool, payload, options.now?.() ?? new Date(), options.leaseMs ?? TURN_LEASE_WINDOW_MS)
+    const verifier = turnDispatchAuthorityVerifierFromEnv(process.env)
+    const claim = await claimAuthorizedTurnJob({
+      pool: options.pool, payload, attemptsMade: job.attemptsMade, now: options.now ?? (() => new Date()),
+      leaseMs: options.leaseMs ?? TURN_LEASE_WINDOW_MS, verifier,
+      beforeClaim: options.requireCanonicalAutomationMode ? () => assertCanonicalAutomationMode(options.pool, payload) : undefined,
+    })
+    if ("status" in claim) return claim
+    lease = claim
   } catch (error: unknown) {
     if (error instanceof TurnLeaseError && error.code === "lease_not_available") {
       return { status: "skipped", reasonCode: error.code }
@@ -224,6 +220,7 @@ type TurnQueueOptions = Omit<RunTurnJobOptions, "active" | "now" | "requireCanon
 }
 
 export function createTurnQueue(options: TurnQueueOptions): { queue: TurnQueueLike; worker: Worker<TurnJobPayload>; active: TurnExecutionRegistry; close: () => Promise<void> } {
+  turnDispatchAuthorityVerifierFromEnv(process.env)
   const queue = attachTurnDispatchStateProbe(options.queue ?? new Queue<TurnJobPayload>(TURN_QUEUE_NAME, { connection: redisConnection, skipVersionCheck: true }))
   const active = new TurnExecutionRegistry()
   const worker = new Worker<TurnJobPayload>(

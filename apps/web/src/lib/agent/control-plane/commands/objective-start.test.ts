@@ -1,3 +1,5 @@
+import { generateKeyPairSync } from "node:crypto"
+
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import type { PrismaClient } from "@prisma/client"
 import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, schemaVersion } from "@jobcopilot/agent-protocol"
@@ -254,6 +256,53 @@ describe("ObjectiveStartCommandService validation", () => {
       expect(tx.agentTurn.create.mock.calls[0]?.[0]?.data.input).toEqual(persistedInput)
     } finally {
       acceptInputFacts.mockRestore()
+    }
+  })
+
+  it("persists one signed grant with a new Turn and reuses the same outbox grant on idempotent replay", async () => {
+    const pair = generateKeyPairSync("ed25519")
+    const privatePem = pair.privateKey.export({ type: "pkcs8", format: "pem" }).toString()
+    vi.stubEnv("AGENT_TURN_OWNER_AUTHORITY_REQUIRED", "true")
+    vi.stubEnv("AGENT_TURN_OWNER_AUTHORITY_KEY_ID", "web-ed25519-test")
+    vi.stubEnv("AGENT_TURN_OWNER_AUTHORITY_PRIVATE_KEY", privatePem)
+    const turnInput = { intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, goal: "Find Dublin roles" }
+    const outboxState: { payload: Record<string, unknown> | null } = { payload: null }
+    const tx = {
+      $queryRaw: vi.fn().mockResolvedValue([{ id: "session_1", status: "running" }]),
+      agentInput: { findFirst: vi.fn().mockResolvedValue(null) },
+      agentTurn: { findFirst: vi.fn().mockResolvedValueOnce(null).mockResolvedValueOnce({
+        id: "turn_1", sessionId: "session_1", userId: "user_1", source: "user",
+        executionMode: "canonical_task_graph", input: turnInput,
+      }) },
+      agentOutbox: { updateMany: vi.fn(async (args: { data: { payload: Record<string, unknown> } }) => {
+        outboxState.payload = args.data.payload
+        return { count: 1 }
+      }) },
+    }
+    const db = { $transaction: (work: (value: unknown) => Promise<unknown>) => work(tx) } as unknown as PrismaClient
+    const createRootTurn = vi.spyOn(transaction, "createRootTurn").mockResolvedValue({
+      id: "turn_1", source: "user", status: "queued", revision: 0,
+    })
+    const acceptInputFacts = vi.spyOn(transaction, "acceptInputFacts").mockResolvedValue({
+      inputId: "input_1", turnId: "turn_1", sequence: "1",
+    })
+    const service = new ObjectiveStartCommandService(db)
+
+    try {
+      const original = await service.start(command("Find Dublin roles"))
+      const firstGrant = outboxState.payload?.webOwnerAuthority
+      const replay = await service.start(command("Find Dublin roles"))
+      expect(original.turnId).toBe("turn_1")
+      expect(replay).toMatchObject({ turnId: "turn_1", disposition: "duplicate", originalDisposition: "started" })
+      expect(createRootTurn).toHaveBeenCalledOnce()
+      expect(tx.agentOutbox.updateMany).toHaveBeenCalledOnce()
+      expect(typeof firstGrant).toBe("string")
+      expect(outboxState.payload?.webOwnerAuthority).toBe(firstGrant)
+      expect(acceptInputFacts).toHaveBeenCalledOnce()
+    } finally {
+      createRootTurn.mockRestore()
+      acceptInputFacts.mockRestore()
+      vi.unstubAllEnvs()
     }
   })
 })
