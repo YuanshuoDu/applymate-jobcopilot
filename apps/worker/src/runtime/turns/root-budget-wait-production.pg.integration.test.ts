@@ -469,7 +469,7 @@ async function finishChild(database: Pool, value: Fixture): Promise<void> {
       AND "idempotencyKey" = $4 AND "payload"->>'kind' = 'lifecycle'
       AND "payload"->'event'->>'type' = 'task.failed'
       AND "payload"->'event'->>'nodeKey' = $5`,
-  [value.sessionId, value.turnId, value.rootTaskId,
+  [value.sessionId, value.turnId, value.childTaskId,
     taskGraphLifecycleKey(value.rootTaskId, ROOT_BUDGET_WAIT_CHILD_NODE_KEY, claimed.attemptCount, "task.failed"),
     ROOT_BUDGET_WAIT_CHILD_NODE_KEY])
   expect(receipt.rows[0]?.count).toBe(1)
