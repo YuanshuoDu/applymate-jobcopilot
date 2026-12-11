@@ -227,21 +227,6 @@ function candidateResolverFixtureStatements(): string[] {
   return statements
 }
 
-describe("Root Wait candidate resolver fixture SQL", () => {
-  it("reuses the exact scoped grants and RLS for every resolver table", () => {
-    const statements = candidateResolverFixtureStatements()
-    expect(statements).toContain(`GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE ${candidateResolverTables.map(table => `"${table}"`).join(", ")} TO applymate_candidate;`)
-    expect(statements.some(statement => statement.trim()
-      === `GRANT SELECT, INSERT ON TABLE "agent_root_budget_wait_bindings" TO applymate_candidate;`)).toBe(true)
-    for (const table of ["agent_events", "agent_outbox", "agent_root_budget_wait_bindings"]) {
-      expect(statements).toContain(`ALTER TABLE "${table}" ENABLE ROW LEVEL SECURITY;`)
-    }
-    expect(statements.some(statement => statement.includes("candidate_agent_event_isolation"))).toBe(true)
-    expect(statements.some(statement => statement.includes("candidate_agent_outbox_isolation"))).toBe(true)
-    expect(statements.some(statement => statement.includes("agent_root_budget_wait_bindings_user_isolation"))).toBe(true)
-  })
-})
-
 function waitAclRestoreStatements(): string[] {
   const baseMigration = readFileSync(resolve(workspaceRoot,
     "apps/web/prisma/migrations/20261207120000_agent_root_budget_waits/migration.sql"), "utf8")
@@ -662,6 +647,16 @@ describePg("restricted Root Wait discovery on disposable PostgreSQL", () => {
   })
 
   it("keeps Session-to-Wait resolution, scanner acknowledgement, and Wait deletion deadlock-free", async () => {
+    const resolverStatements = candidateResolverFixtureStatements()
+    expect(resolverStatements).toContain(`GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE ${candidateResolverTables.map(table => `"${table}"`).join(", ")} TO applymate_candidate;`)
+    expect(resolverStatements.some(statement => statement.trim()
+      === `GRANT SELECT, INSERT ON TABLE "agent_root_budget_wait_bindings" TO applymate_candidate;`)).toBe(true)
+    for (const table of ["agent_events", "agent_outbox", "agent_root_budget_wait_bindings"]) {
+      expect(resolverStatements).toContain(`ALTER TABLE "${table}" ENABLE ROW LEVEL SECURITY;`)
+    }
+    expect(resolverStatements.some(statement => statement.includes("candidate_agent_event_isolation"))).toBe(true)
+    expect(resolverStatements.some(statement => statement.includes("candidate_agent_outbox_isolation"))).toBe(true)
+    expect(resolverStatements.some(statement => statement.includes("agent_root_budget_wait_bindings_user_isolation"))).toBe(true)
     const fixture = await seed("one")
     let enterMapping!: () => void, releaseMapping!: () => void, resolverPid = 0, deleted = false
     const atMapping = new Promise<void>(resolve => { enterMapping = resolve })
