@@ -202,6 +202,21 @@ describe("final sponsorship verification projection", () => {
     expect(review).not.toHaveBeenCalled()
   })
 
+  it("keeps a future Scout attempt unavailable instead of treating it as historical", async () => {
+    const currentScout = scout("scout-current", 1, ["job-a"])
+    const controls = [sponsorshipControl("review-future-scout", target("job-a", "scout-current", 2, 1, "a"))]
+    const { client } = verificationClient()
+    vi.spyOn(nativeVerificationRequests, "readNativeVerificationControlTasks").mockResolvedValue(controls)
+    const review = vi.spyOn(sponsorshipReviewReader, "readCurrentSponsorshipReviewWithClient").mockResolvedValue(
+      explicitReview("job-a") as never)
+
+    const result = await readFinalSponsorshipVerification(input(client, [currentScout], new Set([currentScout.id]), 1))
+
+    expect(result?.statuses).toEqual(["unavailable"])
+    expect(result?.proofDigests).toHaveLength(1)
+    expect(review).not.toHaveBeenCalled()
+  })
+
   it("verifies all Jobs but displays only eight labels while binding the ninth proof", async () => {
     const scouts = Array.from({ length: 9 }, (_, index) => scout(`scout-${index + 1}`, 1, [`job-${String(index + 1).padStart(2, "0")}`]))
     const controls = scouts.map((task, index) => sponsorshipControl(`review-${index + 1}`,

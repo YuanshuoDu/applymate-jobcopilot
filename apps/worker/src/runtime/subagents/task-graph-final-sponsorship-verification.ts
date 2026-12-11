@@ -6,6 +6,7 @@ import { resolveRootTaskSponsorshipTargetCountry } from "../context/root-task-ob
 import { validateRoleResult } from "./role-results.js"
 import { isCurrentSponsorshipCandidate, isSafeSponsorshipJobLabel,
   projectCurrentCandidateSponsorshipJobLabelWithClient } from "./task-graph-final-sponsorship-label.js"
+import { filterProvenStaleSponsorshipControls } from "./task-graph-final-sponsorship-control-current.js"
 import type { TaskGraphReadScope } from "./task-graph-command-port.js"
 import type { LoadedGraph } from "./task-graph-pg-state.js"
 import type { TaskGraphFinalSummary } from "./task-graph-final-summary.js"
@@ -52,7 +53,7 @@ export async function readFinalSponsorshipVerification(input: FinalSponsorshipVe
   if (turn.rows.length !== 1) return undefined
   const country = resolveRootTaskSponsorshipTargetCountry(row(turn.rows[0])?.input)
   const byJob = new Map<string, SponsorshipControl[]>()
-  for (const item of controls.filter(control => !isProvenStaleSponsorshipControl(control, input))) {
+  for (const item of filterProvenStaleSponsorshipControls(controls, input)) {
     const target = item.control.target
     if (target.kind !== "sponsorship_source") continue
     const list = byJob.get(target.jobId) ?? []
@@ -220,18 +221,6 @@ function currentScouts(loaded: LoadedGraph, applicableTaskIds: ReadonlySet<strin
     } catch { /* A current invalid Scout is unavailable to the private proof. */ }
   }
   return result
-}
-
-function isProvenStaleSponsorshipControl(control: SponsorshipControl, input: FinalSponsorshipVerificationInput): boolean {
-  const target = control.control.target
-  if (target.kind !== "sponsorship_source") return false
-  if (target.rootAttemptCount < input.rootAttemptCount) return true
-  const node = input.loaded.snapshot?.nodes.find(candidate => candidate.taskId === target.scoutTaskId)
-  const task = input.loaded.tasks.get(target.scoutTaskId)
-  if (!node || node.taskId !== target.scoutTaskId || node.templateId !== "scout" || !task || task.id !== target.scoutTaskId
-    || task.role !== "scout" || task.taskType !== "job_discovery") return false
-  if (!input.applicableTaskIds.has(target.scoutTaskId)) return true
-  return Number.isSafeInteger(task.attemptCount) && Number(task.attemptCount) > target.scoutAttempt
 }
 
 async function readSponsorshipControls(client: Queryable, scope: TaskGraphReadScope): Promise<SponsorshipControl[]> {
