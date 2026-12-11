@@ -766,6 +766,7 @@ describeWithServices("scheduled automation TaskGraph continuation on disposable 
 
     const rootBeforeSettlement = await pool!.query<{ status: string }>(`SELECT "status" FROM "sub_agent_tasks" WHERE "id" = $1`, [value.rootTaskId])
     expect(rootBeforeSettlement.rows[0]?.status).toBe("running")
+    // The active Root keeps the answered wake deferred without an attempt.
     await expect(drainAgentWakeups(pool!, 10)).resolves.toBe(0)
     const deferred = await pool!.query<{ publishedAt: Date | null; attemptCount: number; lastError: string | null }>(
       `SELECT "publishedAt", "attemptCount", "lastError" FROM "agent_outbox" WHERE "id" = $1`, [`scheduled-wakeup-${wakeupEventId}`])
@@ -790,8 +791,19 @@ describeWithServices("scheduled automation TaskGraph continuation on disposable 
       `SELECT "status", "revision", "leaseOwnerId", "leaseExpiresAt" FROM "agent_turns" WHERE "id" = $1`, [value.turnId])
     expect(settledTurn.rows[0]).toEqual({ status: "waiting_for_user", revision: 2, leaseOwnerId: null, leaseExpiresAt: null })
 
+    // Finish the fixed-through scan that already advanced past this deferred wake.
+    await expect(drainAgentWakeups(pool!, 10)).resolves.toBe(0)
+    const deferredAfterSweep = await pool!.query<{ publishedAt: Date | null; attemptCount: number; lastError: string | null }>(
+      `SELECT "publishedAt", "attemptCount", "lastError" FROM "agent_outbox" WHERE "id" = $1`, [`scheduled-wakeup-${wakeupEventId}`])
+    expect(deferredAfterSweep.rows[0]).toMatchObject({ publishedAt: null, attemptCount: 0, lastError: null })
+
+    // A fresh bounded sweep revisits the still-pending row after root settlement.
     await expect(drainAgentWakeups(pool!, 10)).resolves.toBe(1)
     await expect(drainAgentWakeups(pool!, 10)).resolves.toBe(0)
+    const resumedWake = await pool!.query<{ publishedAt: Date | null; attemptCount: number; lastError: string | null }>(
+      `SELECT "publishedAt", "attemptCount", "lastError" FROM "agent_outbox" WHERE "id" = $1`, [`scheduled-wakeup-${wakeupEventId}`])
+    expect(resumedWake.rows[0]).toMatchObject({ attemptCount: 1, lastError: null })
+    expect(resumedWake.rows[0]?.publishedAt).not.toBeNull()
     const resumed = await pool!.query<{ status: string; revision: number; leaseOwnerId: string | null }>(
       `SELECT "status", "revision", "leaseOwnerId" FROM "agent_turns" WHERE "id" = $1`, [value.turnId])
     expect(resumed.rows[0]).toEqual({ status: "queued", revision: 3, leaseOwnerId: null })
