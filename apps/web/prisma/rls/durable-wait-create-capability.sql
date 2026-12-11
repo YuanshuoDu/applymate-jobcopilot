@@ -28,8 +28,10 @@ CREATE TABLE IF NOT EXISTS public.agent_durable_wait_create_nonce_v1 (
   nonce uuid PRIMARY KEY, "backendPid" integer NOT NULL, "transactionId" xid8 NOT NULL,
   "userId" text NOT NULL, "sessionId" text NOT NULL, "turnId" text NOT NULL, "rootTaskId" text NOT NULL,
   "parentTaskId" text NOT NULL, "stepId" text NOT NULL, "targetTaskIds" jsonb NOT NULL,
+  "gateTaskId" text, "requestAttemptCount" bigint,
   "expiresAt" timestamptz NOT NULL
 );
+ALTER TABLE public.agent_durable_wait_create_nonce_v1 ADD COLUMN IF NOT EXISTS "gateTaskId" text, ADD COLUMN IF NOT EXISTS "requestAttemptCount" bigint;
 CREATE UNIQUE INDEX IF NOT EXISTS agent_durable_wait_create_nonce_tx_v1_idx
   ON public.agent_durable_wait_create_nonce_v1 ("backendPid", "transactionId");
 ALTER TABLE public.agent_durable_wait_create_key_v1 OWNER TO applymate_durable_wait_create_owner;
@@ -38,8 +40,9 @@ REVOKE ALL ON public.agent_durable_wait_create_key_v1, public.agent_durable_wait
 
 CREATE OR REPLACE FUNCTION public.agent_durable_wait_create_scope_v1() RETURNS jsonb
 LANGUAGE sql VOLATILE SECURITY DEFINER SET search_path = pg_catalog AS $$
-  SELECT jsonb_build_object('userId', nonce."userId", 'sessionId', nonce."sessionId", 'turnId', nonce."turnId",
-    'rootTaskId', nonce."rootTaskId", 'parentTaskId', nonce."parentTaskId", 'stepId', nonce."stepId", 'targetTaskIds', nonce."targetTaskIds")
+  SELECT jsonb_build_object('userId', nonce."userId", 'sessionId', nonce."sessionId", 'turnId', nonce."turnId", 'rootTaskId', nonce."rootTaskId",
+    'parentTaskId', nonce."parentTaskId", 'stepId', nonce."stepId", 'targetTaskIds', nonce."targetTaskIds',
+    'gateTaskId', nonce."gateTaskId", 'requestAttemptCount', nonce."requestAttemptCount")
   FROM public.agent_durable_wait_create_nonce_v1 AS nonce
   WHERE pg_catalog.pg_has_role(session_user, 'applymate_durable_wait_create', 'member')
     AND nonce."backendPid" = pg_catalog.pg_backend_pid() AND nonce."transactionId" = pg_catalog.pg_current_xact_id()
@@ -51,7 +54,6 @@ ALTER FUNCTION public.agent_durable_wait_create_scope_v1() OWNER TO applymate_du
 REVOKE ALL ON FUNCTION public.agent_durable_wait_create_scope_v1() FROM PUBLIC;
 -- RLS calls this metadata-only helper; non-capability logins receive NULL and no row access.
 GRANT EXECUTE ON FUNCTION public.agent_durable_wait_create_scope_v1() TO PUBLIC;
-
 -- Restrictive policies apply even inside SECURITY DEFINER functions because
 -- session_user remains the capability login. The signed nonce scopes each row.
 DO $$ BEGIN
@@ -102,7 +104,6 @@ CREATE POLICY durable_wait_create_wait_scope_v1 ON public.agent_wait_conditions 
   ("userId" = public.agent_durable_wait_create_scope_v1()->>'userId' AND "sessionId" = public.agent_durable_wait_create_scope_v1()->>'sessionId'
     AND "turnId" = public.agent_durable_wait_create_scope_v1()->>'turnId' AND "parentTaskId" = public.agent_durable_wait_create_scope_v1()->>'parentTaskId'
     AND "stepId" = public.agent_durable_wait_create_scope_v1()->>'stepId'));
-
 CREATE OR REPLACE FUNCTION public.agent_durable_wait_create_v1(p_body text, p_signature text)
 RETURNS TABLE("id" text, "status" text, "deadlineAt" timestamp(3), "matchedTaskIds" jsonb)
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
@@ -123,12 +124,13 @@ BEGIN
   lease := proof->'lease'; request := proof->'request';
   IF lease - ARRAY['userId','sessionId','turnId','ownerId','leaseVersion','leaseStartedAt','leaseExpiresAt']::text[] <> '{}'::jsonb
     OR request - ARRAY['userId','sessionId','turnId','rootTaskId','parentTaskId','stepId','targetTaskIds','mode','timeoutMs','idempotencyKey','gate']::text[] <> '{}'::jsonb
-    OR (SELECT count(*) FROM jsonb_object_keys(lease)) <> 7 OR (SELECT count(*) FROM jsonb_object_keys(request)) <> 11 OR request->'gate' IS DISTINCT FROM 'null'::jsonb
+    OR (SELECT count(*) FROM jsonb_object_keys(lease)) <> 7 OR (SELECT count(*) FROM jsonb_object_keys(request)) <> 11
     OR jsonb_typeof(request->'targetTaskIds') <> 'array' OR jsonb_array_length(request->'targetTaskIds') NOT BETWEEN 1 AND 8
     OR EXISTS (SELECT 1 FROM jsonb_array_elements(request->'targetTaskIds') AS item(value) WHERE jsonb_typeof(item.value) <> 'string')
     OR (SELECT count(DISTINCT item.value) FROM jsonb_array_elements_text(request->'targetTaskIds') AS item(value)) <> jsonb_array_length(request->'targetTaskIds')
     OR request->>'mode' NOT IN ('all','any') OR (request->>'timeoutMs') !~ '^[0-9]+$'
     OR (request->>'timeoutMs')::bigint NOT BETWEEN 1 AND 86400000 THEN RETURN; END IF;
+  IF request->'gate' IS DISTINCT FROM 'null'::jsonb AND NOT public.agent_durable_wait_create_scheduled_gate_request_valid_v1(request) THEN RETURN; END IF;
   FOR item IN SELECT value FROM (VALUES (lease->>'userId'),(lease->>'sessionId'),(lease->>'turnId'),(lease->>'ownerId'),
       (request->>'userId'),(request->>'sessionId'),(request->>'turnId'),(request->>'rootTaskId'),(request->>'parentTaskId'),
       (request->>'stepId'),(request->>'idempotencyKey')) AS ids(value)
@@ -149,20 +151,19 @@ BEGIN
   IF difference <> 0 THEN RETURN; END IF;
   IF NULLIF(pg_catalog.current_setting('app.user_id', true), '') IS NOT NULL
     AND pg_catalog.current_setting('app.user_id', true) IS DISTINCT FROM lease->>'userId' THEN RETURN; END IF;
-
   nonce_id := (proof->>'nonce')::uuid;
   PERFORM pg_catalog.set_config('app.user_id', lease->>'userId', true);
   WITH expired AS (SELECT nonce FROM public.agent_durable_wait_create_nonce_v1 WHERE "expiresAt" < clock_timestamp()
       ORDER BY "expiresAt" LIMIT 100 FOR UPDATE SKIP LOCKED)
     DELETE FROM public.agent_durable_wait_create_nonce_v1 AS nonce USING expired WHERE nonce.nonce = expired.nonce;
   INSERT INTO public.agent_durable_wait_create_nonce_v1 (nonce, "backendPid", "transactionId", "userId", "sessionId", "turnId",
-    "rootTaskId", "parentTaskId", "stepId", "targetTaskIds", "expiresAt")
+    "rootTaskId", "parentTaskId", "stepId", "targetTaskIds", "gateTaskId", "requestAttemptCount", "expiresAt")
   VALUES (nonce_id, pg_catalog.pg_backend_pid(), pg_catalog.pg_current_xact_id(), lease->>'userId', lease->>'sessionId', lease->>'turnId',
-    request->>'rootTaskId', request->>'parentTaskId', request->>'stepId', request->'targetTaskIds', (proof->>'expiresAt')::timestamptz)
+    request->>'rootTaskId', request->>'parentTaskId', request->>'stepId', request->'targetTaskIds', request->'gate'->>'gateTaskId',
+    (request->'gate'->>'requestAttemptCount')::bigint, (proof->>'expiresAt')::timestamptz)
   ON CONFLICT DO NOTHING;
   GET DIAGNOSTICS found_count = ROW_COUNT;
   IF found_count <> 1 THEN RETURN; END IF;
-
   PERFORM 1 FROM public.agent_sessions AS session WHERE session."id" = request->>'sessionId' AND session."userId" = lease->>'userId'
     AND session."status" NOT IN ('aborted','archived') FOR UPDATE;
   IF NOT FOUND THEN RAISE EXCEPTION 'durable_wait_create_scope_invalid' USING ERRCODE = '42501'; END IF;
@@ -180,10 +181,15 @@ BEGIN
     OR turn_row."status" NOT IN ('queued','in_progress','waiting_for_dependency','waiting_for_approval','waiting_for_user')
     OR turn_row."rootTaskId" IS NOT NULL AND turn_row."rootTaskId" <> request->>'rootTaskId' THEN
     RAISE EXCEPTION 'durable_wait_create_lease_invalid' USING ERRCODE = '42501'; END IF;
-  PERFORM 1 FROM public.agent_steps AS step WHERE step."id" = request->>'stepId' AND step."turnId" = lease->>'turnId'
-    AND step."sessionId" = lease->>'sessionId' AND (step."taskId" = request->>'parentTaskId'
-      OR request->>'parentTaskId' = request->>'rootTaskId' AND step."taskId" IS NULL) FOR SHARE;
-  IF NOT FOUND THEN RAISE EXCEPTION 'durable_wait_create_scope_invalid' USING ERRCODE = '42501'; END IF;
+  IF request->'gate' IS DISTINCT FROM 'null'::jsonb THEN
+    IF NOT public.agent_durable_wait_create_scheduled_gate_step_v1(request->>'stepId', request->>'rootTaskId') THEN
+      RAISE EXCEPTION 'durable_wait_create_scope_invalid' USING ERRCODE = '42501'; END IF;
+  ELSE
+    PERFORM 1 FROM public.agent_steps AS step WHERE step."id" = request->>'stepId' AND step."turnId" = lease->>'turnId'
+      AND step."sessionId" = lease->>'sessionId' AND (step."taskId" = request->>'parentTaskId'
+        OR request->>'parentTaskId' = request->>'rootTaskId' AND step."taskId" IS NULL) FOR SHARE;
+    IF NOT FOUND THEN RAISE EXCEPTION 'durable_wait_create_scope_invalid' USING ERRCODE = '42501'; END IF;
+  END IF;
   SELECT array_agg(target_id ORDER BY target_id) INTO target_ids FROM jsonb_array_elements_text(request->'targetTaskIds') AS targets(target_id);
   IF request->>'parentTaskId' = ANY(target_ids) THEN RAISE EXCEPTION 'durable_wait_create_scope_invalid' USING ERRCODE = '42501'; END IF;
   PERFORM 1 FROM public.sub_agent_tasks AS task WHERE task."id" = ANY(target_ids) AND task."sessionId" = lease->>'sessionId'
@@ -193,7 +199,6 @@ BEGIN
   IF target_count <> cardinality(target_ids) THEN RAISE EXCEPTION 'durable_wait_create_scope_invalid' USING ERRCODE = '42501'; END IF;
   IF turn_row."status" NOT IN ('in_progress','waiting_for_dependency','waiting_for_approval','waiting_for_user')
     OR parent_row."status" NOT IN ('queued','running','retrying','waiting','waiting_for_user') THEN RETURN; END IF;
-
   SELECT wait."id", wait."status", wait."deadlineAt", wait."matchedTaskIds", wait."result", wait."userId", wait."sessionId", wait."turnId", wait."stepId", wait."targetTaskIds", wait."mode"
     INTO existing_row FROM public.agent_wait_conditions AS wait WHERE wait."parentTaskId" = request->>'parentTaskId'
       AND wait."idempotencyKey" = request->>'idempotencyKey' FOR UPDATE;
@@ -201,27 +206,30 @@ BEGIN
     IF existing_row."userId" <> lease->>'userId' OR existing_row."sessionId" <> lease->>'sessionId' OR existing_row."turnId" <> lease->>'turnId'
       OR existing_row."stepId" <> request->>'stepId' OR existing_row."targetTaskIds" <> to_jsonb(target_ids)
       OR existing_row."mode" <> request->>'mode' OR existing_row."result"->'request' IS DISTINCT FROM jsonb_build_object(
-        'targetTaskIds',to_jsonb(target_ids),'mode',request->>'mode','timeoutMs',(request->>'timeoutMs')::integer) THEN RETURN; END IF;
+        'targetTaskIds',to_jsonb(target_ids),'mode',request->>'mode','timeoutMs',(request->>'timeoutMs')::integer) ||
+        CASE WHEN request->'gate' = 'null'::jsonb THEN '{}'::jsonb ELSE jsonb_build_object('scheduledGate',request->'gate') END THEN RETURN; END IF;
     RETURN QUERY SELECT existing_row."id", existing_row."status", existing_row."deadlineAt", existing_row."matchedTaskIds"; RETURN;
   END IF;
   created_at := date_trunc('milliseconds', clock_timestamp() AT TIME ZONE 'UTC');
   deadline_at := created_at + ((request->>'timeoutMs')::integer * interval '1 millisecond');
-  SELECT COALESCE(jsonb_agg(task."id" ORDER BY task."id"), '[]'::jsonb) INTO matched_ids FROM public.sub_agent_tasks AS task
+  SELECT CASE WHEN request->'gate' IS DISTINCT FROM 'null'::jsonb THEN '[]'::jsonb
+      ELSE COALESCE(jsonb_agg(task."id" ORDER BY task."id"), '[]'::jsonb) END INTO matched_ids FROM public.sub_agent_tasks AS task
     WHERE task."id" = ANY(target_ids) AND task."status" IN ('completed','failed','interrupted','cancelled','closed','passed','skipped');
-  wait_status := CASE WHEN request->>'mode' = 'any' AND jsonb_array_length(matched_ids) > 0 THEN 'ready'
+  wait_status := CASE WHEN request->'gate' IS DISTINCT FROM 'null'::jsonb THEN 'waiting'
+    WHEN request->>'mode' = 'any' AND jsonb_array_length(matched_ids) > 0 THEN 'ready'
     WHEN request->>'mode' = 'all' AND jsonb_array_length(matched_ids) = cardinality(target_ids) THEN 'ready' ELSE 'waiting' END;
   wait_id := 'wait-' || gen_random_uuid()::text;
   INSERT INTO public.agent_wait_conditions ("id","userId","sessionId","turnId","parentTaskId","stepId","idempotencyKey",
     "targetTaskIds","mode","status","deadlineAt","matchedTaskIds","result","createdAt","updatedAt")
   VALUES (wait_id,lease->>'userId',lease->>'sessionId',lease->>'turnId',request->>'parentTaskId',request->>'stepId',request->>'idempotencyKey',
     to_jsonb(target_ids),request->>'mode',wait_status,deadline_at,matched_ids,jsonb_build_object('request',jsonb_build_object(
-      'targetTaskIds',to_jsonb(target_ids),'mode',request->>'mode','timeoutMs',(request->>'timeoutMs')::integer)),created_at,created_at)
+      'targetTaskIds',to_jsonb(target_ids),'mode',request->>'mode','timeoutMs',(request->>'timeoutMs')::integer) ||
+      CASE WHEN request->'gate' = 'null'::jsonb THEN '{}'::jsonb ELSE jsonb_build_object('scheduledGate',request->'gate') END),created_at,created_at)
   ON CONFLICT ("parentTaskId","idempotencyKey") DO NOTHING;
   GET DIAGNOSTICS found_count = ROW_COUNT;
   IF found_count <> 1 THEN RETURN; END IF;
   RETURN QUERY SELECT wait_id, wait_status, deadline_at, matched_ids;
 END $$;
-
 ALTER FUNCTION public.agent_durable_wait_create_v1(text,text) OWNER TO applymate_durable_wait_create_owner;
 REVOKE CREATE ON SCHEMA public FROM applymate_durable_wait_create_owner;
 GRANT SELECT ON public.agent_sessions, public.agent_turns, public.agent_steps, public.sub_agent_tasks, public.agent_wait_conditions

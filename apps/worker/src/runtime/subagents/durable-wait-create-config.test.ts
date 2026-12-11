@@ -6,12 +6,12 @@ type Identity = {
   databaseName: string; databaseOid: string; serverAddress: string | null; serverPort: number | null; postmasterStartedAt: string
   login: string; sessionLogin: string; elevated: boolean; functionInstalled: boolean; canExecute: boolean; capabilityMember: boolean
   directCapabilityMember: boolean; capabilityAdmin: boolean; capabilityRoleSafe: boolean; tablesReady: boolean; directTableAccess: boolean
-  capabilitySchemaCreate: boolean; definerRoleSafe: boolean
+  capabilitySchemaCreate: boolean; definerRoleSafe: boolean; gateReadReady: boolean
 }
 const base: Identity = { databaseName: "test", databaseOid: "123", serverAddress: "127.0.0.1", serverPort: 55439,
   postmasterStartedAt: "2026-12-11T00:00:00Z", login: "worker_login", sessionLogin: "worker_login", elevated: false,
   functionInstalled: true, canExecute: false, capabilityMember: false, directCapabilityMember: false, capabilityAdmin: false,
-  capabilityRoleSafe: true, tablesReady: true, directTableAccess: false, capabilitySchemaCreate: false, definerRoleSafe: true }
+  capabilityRoleSafe: true, tablesReady: true, directTableAccess: false, capabilitySchemaCreate: false, definerRoleSafe: true, gateReadReady: true }
 function pool(row: Identity): Pick<pg.Pool, "connect"> {
   const client = { query: vi.fn(async () => ({ rows: [row] })), release: vi.fn() }
   return { connect: vi.fn(async () => client) } as unknown as Pick<pg.Pool, "connect">
@@ -46,8 +46,9 @@ describe("durable Wait create runtime configuration", () => {
     ["worker can call capability", { worker: { ...base, canExecute: true } }],
     ["cap login is elevated", { capability: { ...capability, elevated: true } }],
     ["cap login has inherited table rights", { capability: { ...capability, directTableAccess: true } }],
-    ["cap login can create in public", { capability: { ...capability, capabilitySchemaCreate: true } }],
+    ["cap login can create in a capability schema", { capability: { ...capability, capabilitySchemaCreate: true } }],
     ["definer role has a direct or indirect SET ROLE member", { capability: { ...capability, definerRoleSafe: false } }],
+    ["Scheduled Gate read views or functions are unavailable", { capability: { ...capability, gateReadReady: false } }],
     ["capability role can login", { capability: { ...capability, capabilityRoleSafe: false } }],
     ["capability role is inherited", { capability: { ...capability, directCapabilityMember: false } }],
     ["function or RLS setup is missing", { capability: { ...capability, tablesReady: false } }],

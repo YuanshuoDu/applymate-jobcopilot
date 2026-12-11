@@ -61,16 +61,30 @@ function validation(targetRows: Row[], existing?: Row, parentRow = parent()): Re
 function inserted(row: Row): Response { return { rows: [row] } }
 
 describe("durable PostgreSQL wait port", () => {
-  it("fails closed for Scheduled Gate creation when the restricted capability cannot preserve its matcher", async () => {
-    const ordinary = fixture([]), restricted = { connect: vi.fn() }
+  it("passes the private Scheduled Gate matcher through the restricted capability transaction", async () => {
+    gateMatcher.disposition = "pending"
+    gateMatcher.calls = []
     const input: DurableWaitScheduledGateInvocation = { userId: "user-a", sessionId: "session-a", turnId: "turn-a", stepId: "step-a",
       taskId: "root-a", rootTaskId: "root-a", timeoutMs: 10_000, idempotencyKey: "gate-key", gateTaskId: "gate-a", requestAttemptCount: 0 }
     const lease = { userId: input.userId, sessionId: input.sessionId, turnId: input.turnId, ownerId: "owner-a", leaseVersion: 1,
       leaseStartedAt: now, leaseExpiresAt: new Date(now.getTime() + 60_000) }
+    const calls: string[] = [], client = { release: vi.fn(), query: vi.fn(async (sql: string) => {
+      calls.push(sql)
+      if (["BEGIN ISOLATION LEVEL REPEATABLE READ", "COMMIT", "ROLLBACK"].includes(sql) || sql.startsWith("SET LOCAL search_path")) return { rows: [] }
+      if (sql.includes("pg_current_xact_id")) return { rows: [{ databaseName: "test", backendPid: 12, transactionId: "9123" }] }
+      if (sql.includes("agent_durable_wait_create_v1")) return { rows: [{ id: "wait-a", status: "waiting",
+        deadlineAt: new Date(now.getTime() + input.timeoutMs), matchedTaskIds: [] }] }
+      throw new Error("unexpected_query")
+    }) }
+    const restricted = { connect: vi.fn(async () => client) }, ordinary = fixture([])
     const port = createPgDurableWaitPort(ordinary.pool as never, { pool: restricted as never, lease, key: new Uint8Array(32) })
-    await expect(port.waitScheduledGate(input)).rejects.toMatchObject({ code: "wait_scope_error" })
-    expect(restricted.connect).not.toHaveBeenCalled()
+    await expect(port.waitScheduledGate(input)).resolves.toMatchObject({ status: "waiting", waitId: "wait-a" })
+    expect(restricted.connect).toHaveBeenCalledOnce()
     expect(ordinary.pool.connect).not.toHaveBeenCalled()
+    expect(gateMatcher.calls).toEqual([{ userId: input.userId, sessionId: input.sessionId, turnId: input.turnId, rootTaskId: input.rootTaskId,
+      stepId: input.stepId, gateTaskId: input.gateTaskId, requestAttemptCount: input.requestAttemptCount }])
+    expect(calls[0]).toBe("BEGIN ISOLATION LEVEL REPEATABLE READ")
+    expect(calls[calls.length - 1]).toBe("COMMIT")
   })
 
   it("registers the server-only Gate matcher with its derived target and persists its private replay marker", async () => {

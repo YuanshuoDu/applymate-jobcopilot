@@ -99,8 +99,7 @@ export function createPgDurableWaitPort(pool: Pool, createCapability?: DurableWa
   const controlReader = createPgDurableWaitControlReader(pool, (row, input) => durableWaitReplayMatches(row, input, input.targetTaskIds))
   async function wait(input: DurableWaitInvocation, gateMatcher?: ScheduledGateWaitMatcher): Promise<DurableWaitResult> {
     if (protectedWait) {
-      if (gateMatcher) throw new DurableWaitStoreError("wait_scope_error", "Scheduled Gate creation is unavailable through this capability")
-      return protectedWait(input)
+      return protectedWait(input, gateMatcher)
     }
     const normalized = validateInput(input)
     return transaction(pool, input.userId, async client => {

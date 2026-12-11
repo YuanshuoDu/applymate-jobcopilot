@@ -26,7 +26,7 @@ const ids = { user: `wait-user-${suffix}`, session: `wait-session-${suffix}`, tu
 const roles = { worker: `wait_worker_${suffix}`, candidate: `wait_candidate_${suffix}`, capability: `wait_cap_${suffix}` }
 const key = randomBytes(32)
 let admin: Pool | undefined, worker: Pool | undefined, candidate: Pool | undefined, capability: Pool | undefined
-let ddlSql: string | undefined
+let ddlSql: string | undefined, gateReadSql: string | undefined
 let fixtureCreated = false
 const lease: TurnLease = { userId: ids.user, sessionId: ids.session, turnId: ids.turn, ownerId: `wait-owner-${suffix}`,
   leaseVersion: 4, leaseStartedAt: new Date(Date.now() - 10_000), leaseExpiresAt: new Date(Date.now() + 300_000) }
@@ -104,7 +104,9 @@ describePg("durable Wait create capability on the migrated PostgreSQL schema", (
   beforeAll(async () => {
     admin = new Pool({ connectionString: databaseUrl, max: 4 })
     ddlSql = await readFile(new URL("../../../../../apps/web/prisma/rls/durable-wait-create-capability.sql", import.meta.url), "utf8")
+    gateReadSql = await readFile(new URL("../../../../../apps/web/prisma/rls/durable-wait-create-scheduled-gate-read.sql", import.meta.url), "utf8")
     await admin.query(ddlSql)
+    await admin.query(gateReadSql)
     await admin.query(`DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname='applymate_candidate')
       THEN CREATE ROLE applymate_candidate NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS; END IF; END $$`)
     await admin.query(`INSERT INTO public.agent_durable_wait_create_key_v1 ("keyId","keyMaterial","notBefore","notAfter")
@@ -218,6 +220,24 @@ describePg("durable Wait create capability on the migrated PostgreSQL schema", (
     } finally { crossTransaction.release() }
   }, 20_000)
 
+  it("rejects a Gate create unless the exact root Step is the active first attempt", async () => {
+    const create = createPgDurableWaitCreateCapability({ pool: capability!, lease, key })
+    const gate = { gateTaskId: ids.target, requestAttemptCount: 0 }
+    const gateRequest: DurableWaitInvocation = { ...request, targetTaskIds: [ids.target], mode: "any",
+      idempotencyKey: `${request.idempotencyKey}-gate-step` }
+    await admin!.query(`UPDATE "agent_steps" SET "status"='completed' WHERE "id"=$1`, [ids.step])
+    try { await expect(create(gateRequest, gate)).rejects.toBeInstanceOf(DurableWaitCreateCapabilityError) }
+    finally { await admin!.query(`UPDATE "agent_steps" SET "status"='streaming' WHERE "id"=$1`, [ids.step]) }
+    await admin!.query(`UPDATE "agent_steps" SET "attempt"=2 WHERE "id"=$1`, [ids.step])
+    try { await expect(create({ ...gateRequest, idempotencyKey: `${gateRequest.idempotencyKey}-attempt` }, gate))
+      .rejects.toBeInstanceOf(DurableWaitCreateCapabilityError) }
+    finally { await admin!.query(`UPDATE "agent_steps" SET "attempt"=1 WHERE "id"=$1`, [ids.step]) }
+    const untouched = await admin!.query<{ count: number }>(`SELECT count(*)::int AS count FROM "agent_wait_conditions"
+      WHERE "sessionId"=$1 AND "turnId"=$2 AND "parentTaskId"=$3 AND "idempotencyKey" LIKE $4`,
+    [ids.session, ids.turn, ids.root, `${gateRequest.idempotencyKey}%`])
+    expect(untouched.rows[0]?.count === 0).toBe(true)
+  }, 15_000)
+
   it("fails closed when a login can SET ROLE to the owner, including an indirect SET-only path", async () => {
     await admin!.query(`GRANT applymate_durable_wait_create_owner TO ${sqlIdentifier(roles.worker)} WITH INHERIT FALSE, SET TRUE`)
     try {
@@ -264,11 +284,28 @@ describePg("durable Wait create capability on the migrated PostgreSQL schema", (
         expect(await denied(client, `INSERT INTO public.agent_wait_conditions ("id") VALUES ('blocked')`)).toBe(true)
       } finally { client.release() }
     }
+    const sourceTables = ["agent_executions", "agent_items", "agent_events", "agent_outbox", "agent_tool_result_references",
+      "agent_artifact_version", "agent_artifact"]
+    const sourceClient = await capability!.connect()
+    try {
+      for (const table of sourceTables) expect(await denied(sourceClient, `SELECT * FROM public."${table}" LIMIT 1`)).toBe(true)
+      expect(await denied(sourceClient, `CREATE TABLE applymate_durable_wait_create_read_v1.blocked_shadow (id integer)`)).toBe(true)
+    }
+    finally { sourceClient.release() }
+    await admin!.query(`GRANT CREATE ON SCHEMA applymate_durable_wait_create_read_v1 TO ${sqlIdentifier(roles.worker)}`)
+    try { await expect(assertDurableWaitCreatePools({ workerPool: worker!, capabilityPool: capability! })).rejects.toBeInstanceOf(DurableWaitCreateConfigError) }
+    finally { await admin!.query(`REVOKE CREATE ON SCHEMA applymate_durable_wait_create_read_v1 FROM ${sqlIdentifier(roles.worker)}`) }
     const candidateClient = await candidate!.connect()
     try {
       const scope = await candidateClient.query<{ scope: unknown }>(`SELECT public.agent_durable_wait_create_scope_v1() AS scope`)
       expect(scope.rows[0]?.scope === null).toBe(true)
     } finally { candidateClient.release() }
+    const capabilityClient = await capability!.connect()
+    try {
+      const empty = await capabilityClient.query<{ count: number }>(`SELECT count(*)::int AS count
+        FROM applymate_durable_wait_create_read_v1.agent_events`)
+      expect(empty.rows[0]?.count === 0).toBe(true)
+    } finally { capabilityClient.release() }
     for (const pool of [worker!, candidate!, capability!]) {
       expect(await attemptOwnerEscalation(pool)).toEqual(noOwnerEscalation)
     }
