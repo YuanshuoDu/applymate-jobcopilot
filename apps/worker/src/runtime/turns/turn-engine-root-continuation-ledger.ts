@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto"
 import type pg from "pg"
 import type { RootStepReservations } from "./turn-engine-root-step-reservations.js"
-import { hasExactRootBudgetWaitBinding, outcomeFromRootBudgetWaitRow, validateRootBudgetWaitAnchor,
-  type RootBudgetWaitRow } from "../subagents/root-budget-wait-db.js"
+import { hasExactRootBudgetWaitBinding, lockRootBudgetWaitScope, outcomeFromRootBudgetWaitRow, validateRootBudgetWaitAnchor,
+  rootBudgetWaitText, type RootBudgetWaitRow } from "../subagents/root-budget-wait-db.js"
 import { parseRootBudgetWaitTargetTaskIds, rootBudgetWaitCandidateStepId } from "../subagents/root-budget-wait-protocol.js"
 import { readRootAllTerminalResultProjection, type RootAllTerminalResultProjection } from "./turn-engine-root-terminal-result-projection.js"
 
@@ -88,35 +88,45 @@ export async function readRootContinuationLedger(client: QueryClient, input: Inp
     return terminalEvaluation(client, input, anchor)
   }
   if (!exactAnchor(row, anchor)) return invalid()
-  const wait = row as RootBudgetWaitRow, targetIds = parseRootBudgetWaitTargetTaskIds(row.targetTaskIds)
-  const waitOrdinal = safeOrdinal(row.waitStepOrdinal), candidateId = usableId(row.id) ? rootBudgetWaitCandidateStepId(row.id) : null
-  if (row.protocolVersion !== 1 || !usableId(row.id) || row.idempotencyKey !== row.id || !targetIds || !candidateId
-    || row.stepId !== row.waitStepId || row.waitStepTaskId !== owner.rootTaskId || Number(row.waitStepAttempt) !== 1
-    || waitOrdinal === null || waitOrdinal <= anchor.stepOrdinal || !await validateRootBudgetWaitAnchor(client, wait)) return invalid()
-  if (row.status !== "waiting") outcomeFromRootBudgetWaitRow(wait)
-  if (row.status === "interrupted" || row.status === "closed") {
-    if (row.consumedAt != null) return invalid()
-    return { remaining: 0, phase: "stopped", waitId: String(row.id) }
+  if (!usableId(row.id)) return invalid()
+  let wait: RootBudgetWaitRow
+  try {
+    wait = (await lockRootBudgetWaitScope(client, { userId: owner.userId, sessionId: owner.sessionId, waitId: row.id })).wait
+  } catch { return invalid() }
+  if (wait.id !== row.id || wait.userId !== owner.userId || wait.sessionId !== owner.sessionId || wait.turnId !== owner.turnId
+    || wait.rootTaskId !== owner.rootTaskId || !exactAnchor(wait, anchor)) return invalid()
+  const targetIds = parseRootBudgetWaitTargetTaskIds(wait.targetTaskIds), candidateId = rootBudgetWaitCandidateStepId(wait.id)
+  if (wait.protocolVersion !== 1 || wait.idempotencyKey !== wait.id || !targetIds || !candidateId
+    || !rootBudgetWaitText(wait.stepId) || !await validateRootBudgetWaitAnchor(client, wait)) return invalid()
+  const waitStepRows = await client.query<Row>(`SELECT "id", "taskId", "attempt", "ordinal", "status" FROM "agent_steps"
+    WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 FOR SHARE`, [wait.stepId, owner.sessionId, owner.turnId])
+  const waitStep = waitStepRows.rows[0], waitOrdinal = waitStepRows.rows.length === 1 ? safeOrdinal(waitStep?.ordinal) : null
+  if (!waitStep || waitStep.id !== wait.stepId || waitStep.taskId !== owner.rootTaskId || Number(waitStep.attempt) !== 1
+    || waitOrdinal === null || waitOrdinal <= anchor.stepOrdinal) return invalid()
+  if (wait.status !== "waiting") outcomeFromRootBudgetWaitRow(wait)
+  if (wait.status === "interrupted" || wait.status === "closed") {
+    if (wait.consumedAt != null) return invalid()
+    return { remaining: 0, phase: "stopped", waitId: wait.id }
   }
-  if (!["waiting", "ready", "timed_out", "scope_conflict"].includes(String(row.status))) return invalid()
+  if (!["waiting", "ready", "timed_out", "scope_conflict"].includes(String(wait.status))) return invalid()
   const candidateRows = await client.query<Row>(`SELECT "id", "taskId", "attempt", "ordinal", "status" FROM "agent_steps"
     WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3`, [candidateId, owner.sessionId, owner.turnId])
   if (candidateRows.rows.length > 1) return invalid()
   const bindingRows = await client.query<Row>(`SELECT "waitId" FROM "agent_root_budget_wait_bindings"
     WHERE "waitId" = $1 AND "userId" = $2 AND "sessionId" = $3 AND "turnId" = $4 AND "rootTaskId" = $5`,
-  [row.id, owner.userId, owner.sessionId, owner.turnId, owner.rootTaskId])
+  [wait.id, owner.userId, owner.sessionId, owner.turnId, owner.rootTaskId])
   if (bindingRows.rows.length > 1) return invalid()
   const candidate = candidateRows.rows[0]
   if (!candidate) {
-    if (bindingRows.rows.length || row.consumedAt != null) return invalid()
-    return row.status === "waiting" ? { remaining: 1, phase: "wait_pending", waitId: String(row.id) }
-      : { remaining: 1, phase: "wake_pending", waitId: String(row.id) }
+    if (bindingRows.rows.length || wait.consumedAt != null) return invalid()
+    return wait.status === "waiting" ? { remaining: 1, phase: "wait_pending", waitId: wait.id }
+      : { remaining: 1, phase: "wake_pending", waitId: wait.id }
   }
   const ordinal = safeOrdinal(candidate.ordinal), bound = bindingRows.rows.length === 1
   if (candidate.id !== candidateId || candidate.taskId !== owner.rootTaskId || Number(candidate.attempt) !== 1 || ordinal === null
-    || ordinal <= waitOrdinal || bound !== (row.consumedAt != null)) return invalid()
+    || ordinal <= waitOrdinal || bound !== (wait.consumedAt != null)) return invalid()
   if (bound) {
     if (!await hasExactRootBudgetWaitBinding(client, wait)) return invalid()
-  } else if (row.status === "waiting" || candidate.status !== "queued") return invalid()
-  return { remaining: 0, phase: "wake_candidate", waitId: String(row.id), stepId: candidateId }
+  } else if (wait.status === "waiting" || candidate.status !== "queued") return invalid()
+  return { remaining: 0, phase: "wake_candidate", waitId: wait.id, stepId: candidateId }
 }

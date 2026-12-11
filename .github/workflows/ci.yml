@@ -76,6 +76,14 @@ jobs:
       - uses: actions/setup-node@v4
         with: { node-version: 20, cache: pnpm }
       - run: pnpm install --frozen-lockfile
+      - name: Prepare disposable Root Wait roles before migrations
+        env:
+          CI: "true"
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          AGENT_RUNTIME_PG_TEST_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          AGENT_RUNTIME_PG_TEST_DISPOSABLE: "true"
+          AGENT_RUNTIME_PG_TEST_REQUIRED: "true"
+        run: pnpm --filter @jobcopilot/worker exec node ../../.github/scripts/prepare-root-budget-wait-db-roles.mjs
       - name: Apply existing migrations to the disposable PostgreSQL service
         env:
           DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
@@ -177,6 +185,14 @@ jobs:
         with: { node-version: 20, cache: pnpm }
       - name: Install dependencies before the isolated run
         run: pnpm install --frozen-lockfile
+      - name: Prepare disposable Root Wait roles before migrations
+        env:
+          CI: "true"
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          AGENT_RUNTIME_PG_TEST_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          AGENT_RUNTIME_PG_TEST_DISPOSABLE: "true"
+          AGENT_RUNTIME_PG_TEST_REQUIRED: "true"
+        run: pnpm --filter @jobcopilot/worker exec node ../../.github/scripts/prepare-root-budget-wait-db-roles.mjs
       - name: Apply migrations to the disposable PostgreSQL service
         env:
           DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
@@ -558,39 +574,9 @@ jobs:
       - &prepare-agent-runtime-candidate-role
         name: Prepare candidate and Root Wait locker roles before migrations
         env:
+          CI: "true"
           DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
-        run: |
-          test "$DATABASE_URL" = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci"
-          pnpm --filter @jobcopilot/worker exec node - <<'NODE'
-          const { readFileSync } = require("node:fs")
-          const { Client } = require("pg")
-          const { resolve } = require("node:path")
-          const grants = readFileSync(resolve(process.env.GITHUB_WORKSPACE, "apps/web/prisma/rls/role-grants.sql"), "utf8")
-          const roleBlock = grants.match(/DO \$\$[\s\S]*?CREATE ROLE applymate_candidate[\s\S]*?END \$\$;/)?.[0]
-          const lockerSection = grants.slice(grants.indexOf("-- Separate non-login owner for the Root Wait binding lock function."))
-          const bindingLockerBlock = lockerSection.match(/DO \$\$[\s\S]*?END \$\$;/)?.[0]
-          const membership = grants.match(/^GRANT applymate_candidate TO CURRENT_USER;$/m)?.[0]
-          const schemaUsage = grants.match(/^GRANT USAGE ON SCHEMA public TO applymate_candidate;$/m)?.[0]
-          if (!roleBlock || !bindingLockerBlock || !membership || !schemaUsage) throw new Error("Could not find the candidate and Root Wait locker role setup in role-grants.sql")
-          async function main() {
-            const client = new Client({ connectionString: process.env.DATABASE_URL })
-            await client.connect()
-            try {
-              await client.query("BEGIN")
-              await client.query(roleBlock)
-              await client.query(membership)
-              await client.query(schemaUsage)
-              await client.query(bindingLockerBlock)
-              await client.query("COMMIT")
-            } catch (error) {
-              await client.query("ROLLBACK").catch(() => undefined)
-              throw error
-            } finally {
-              await client.end()
-            }
-          }
-          main().catch(error => { console.error(error); process.exitCode = 1 })
-          NODE
+        run: pnpm --filter @jobcopilot/worker exec node ../../.github/scripts/prepare-root-budget-wait-db-roles.mjs
       - &apply-agent-runtime-migrations
         name: Apply existing migrations to the disposable PostgreSQL service
         env:
@@ -802,6 +788,12 @@ jobs:
           }
           main().catch(error => { console.error(error); process.exitCode = 1 })
           NODE
+      - name: Prepare disposable Root Wait roles before the isolated migration
+        env:
+          CI: "true"
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_wait_rls_ci
+          WAIT_RLS_ADMIN_URL: postgresql://postgres:postgres@127.0.0.1:5432/postgres
+        run: pnpm --filter @jobcopilot/worker exec node ../../.github/scripts/prepare-root-budget-wait-db-roles.mjs
       - name: Migrate the isolated task wait RLS database
         env:
           DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_wait_rls_ci
@@ -1512,11 +1504,44 @@ jobs:
           test "$RUN_AGENT_TURN_REDIS_INTEGRATION" = "1"
           test "$REDIS_URL" = "$AGENT_TURN_REDIS_TEST_URL"
 
+          BINDING_RESULT_PATH="$RUNNER_TEMP/root-budget-wait-binding-lock-vitest.json"
+          test ! -e "$BINDING_RESULT_PATH"
           RESULT_PATH="$RUNNER_TEMP/root-budget-wait-process-restart-vitest.json"
           test ! -e "$RESULT_PATH"
           pnpm --filter @jobcopilot/worker exec vitest run --no-file-parallelism \
             src/runtime/turns/root-budget-wait-binding-lock.pg.integration.test.ts \
-            --reporter=default
+            --reporter=default --reporter=json --outputFile.json="$BINDING_RESULT_PATH"
+          node - "$BINDING_RESULT_PATH" <<'NODE'
+          const { readFileSync } = require("node:fs")
+          const { basename } = require("node:path")
+          let report
+          try {
+            report = JSON.parse(readFileSync(process.argv[2], "utf8"))
+          } catch {
+            console.error("Root budget Wait binding-lock Vitest report was missing or unreadable.")
+            process.exit(1)
+          }
+          const expected = new Set([
+            "serializes the Reader-first path before the unique binding INSERT",
+            "serializes the Writer-first insert and consumes only after the parent Wait lock",
+            "holds the definer FOR SHARE lock through commit and rejects cross-tenant scope",
+            "keeps binding writes out of candidate roles and detects inherited login grants",
+          ])
+          const suites = Array.isArray(report?.testResults) ? report.testResults : []
+          const assertions = suites.length === 1 && basename(suites[0]?.name ?? "")
+            === "root-budget-wait-binding-lock.pg.integration.test.ts"
+            && suites[0]?.status === "passed" && Array.isArray(suites[0]?.assertionResults)
+            ? suites[0].assertionResults : []
+          const titles = assertions.map(test => test?.title)
+          const passed = assertions.length === expected.size && titles.every(title => expected.has(title))
+            && new Set(titles).size === expected.size && assertions.every(test => test?.status === "passed")
+          if (report?.success !== true || !passed || report.numPassedTests !== expected.size
+            || report.numFailedTests !== 0 || report.numPendingTests !== 0) {
+            console.error("Root budget Wait binding-lock witnesses did not all execute and pass without skips.")
+            process.exit(1)
+          }
+          console.log("Verified all four Root budget Wait binding-lock witnesses passed without skips.")
+          NODE
           pnpm --filter @jobcopilot/worker exec vitest run --no-file-parallelism \
             src/runtime/turns/root-budget-wait-process-restart.pg.integration.test.ts \
             --reporter=default --reporter=json --outputFile.json="$RESULT_PATH"
@@ -1764,6 +1789,10 @@ jobs:
           test "$CUSTOM_AGENT_ROLE_PG_TEST_URL" = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_custom_agent_role_ci"
           test "$CUSTOM_AGENT_ROLE_PG_TEST_DISPOSABLE" = "true"
           test "$CUSTOM_AGENT_ROLE_PG_TEST_REQUIRED" = "true"
+      - name: Prepare disposable Root Wait roles before migrations
+        env:
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_custom_agent_role_ci
+        run: pnpm --filter @jobcopilot/worker exec node ../../.github/scripts/prepare-root-budget-wait-db-roles.mjs
       - name: Apply all migrations to the fresh disposable PostgreSQL database
         env:
           DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_custom_agent_role_ci

@@ -7,7 +7,8 @@ import { rootBudgetWaitCandidateStepId, rootBudgetWaitOutcomeDigest, ROOT_BUDGET
 
 const DATABASE_NAME = "applymate_agent_brain_ci"
 const LOCKER = "applymate_root_budget_wait_binding_locker"
-const FUNCTION = "agent_internal.lock_agent_root_budget_wait_binding(text,text,text,text,text,text)"
+const FUNCTION_NAME = "agent_internal.lock_agent_root_budget_wait_binding"
+const FUNCTION_SIGNATURE = `${FUNCTION_NAME}(text,text,text,text,text,text)`
 type Fixture = { userId: string; sessionId: string; turnId: string; rootTaskId: string; waitId: string; waitStepId: string;
   candidateStepId: string; result: Record<string, unknown>; outcomeDigest: string }
 
@@ -28,11 +29,31 @@ function disposableDatabaseUrl(): string | null {
 
 const databaseUrl = disposableDatabaseUrl(), describePg = databaseUrl ? describe : describe.skip
 let pool: Pool | undefined
+let restrictedPool: Pool | undefined
+const restrictedLogin = `root_wait_probe_login_${randomUUID().replaceAll("-", "")}`
+const restrictedPassword = randomUUID()
 const fixtureUsers: string[] = []
 
 describePg("Root Wait binding lock capability on disposable PostgreSQL", () => {
-  beforeAll(() => { pool = new Pool({ connectionString: databaseUrl!, max: 8 }) })
-  afterAll(async () => { await pool?.end() })
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: databaseUrl!, max: 8 })
+    // The full deployment role-grants file is intentionally not run by this migration lane.
+    // Mirror only the existing read/row-lock privileges needed by the Root Wait runtime path.
+    await pool.query(`GRANT SELECT, UPDATE ON TABLE public.agent_sessions, public.agent_turns, public.sub_agent_tasks TO applymate_candidate`)
+    await pool.query(`GRANT SELECT ON TABLE public.agent_steps, public.agent_items, public.agent_events TO applymate_candidate`)
+    await pool.query(`CREATE ROLE ${ident(restrictedLogin)} LOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS PASSWORD '${restrictedPassword}'`)
+    await pool.query(`GRANT applymate_candidate TO ${ident(restrictedLogin)}`)
+    const loginUrl = new URL(databaseUrl!)
+    loginUrl.username = restrictedLogin
+    loginUrl.password = restrictedPassword
+    restrictedPool = new Pool({ connectionString: loginUrl.toString(), max: 4 })
+  })
+  afterAll(async () => {
+    await restrictedPool?.end()
+    await pool?.query(`REVOKE applymate_candidate FROM ${ident(restrictedLogin)}`).catch(() => undefined)
+    await pool?.query(`DROP ROLE IF EXISTS ${ident(restrictedLogin)}`).catch(() => undefined)
+    await pool?.end()
+  })
   afterEach(async () => {
     for (const userId of fixtureUsers.splice(0)) await pool!.query('DELETE FROM "User" WHERE "id" = $1', [userId])
   })
@@ -41,7 +62,7 @@ describePg("Root Wait binding lock capability on disposable PostgreSQL", () => {
     const fixture = await seedFixture(pool!)
     fixtureUsers.push(fixture.userId)
     const writerName = `rw-writer-${randomUUID().slice(0, 8)}`
-    const reader = await candidateTransaction(pool!, fixture, `rw-reader-${randomUUID().slice(0, 8)}`)
+    const reader = await candidateTransaction(restrictedPool!, fixture, `rw-reader-${randomUUID().slice(0, 8)}`)
     const readerPid = await pid(reader)
     let writer: PoolClient | undefined
     let writerPromise: Promise<number> | undefined
@@ -49,7 +70,7 @@ describePg("Root Wait binding lock capability on disposable PostgreSQL", () => {
       const locked = await lockScope(reader, fixture)
       await expect(hasExactRootBudgetWaitBinding(reader as never, locked.wait)).resolves.toBe(false)
       writerPromise = (async () => {
-        writer = await candidateTransaction(pool!, fixture, writerName)
+        writer = await candidateTransaction(restrictedPool!, fixture, writerName)
         await lockScope(writer, fixture)
         const inserted = await insertBinding(writer, fixture)
         await consumeWait(writer, fixture)
@@ -59,9 +80,9 @@ describePg("Root Wait binding lock capability on disposable PostgreSQL", () => {
       await waitForLockWait(pool!, writerName, readerPid)
       await reader.query("COMMIT")
       expect(await writerPromise).toBe(1)
-      const verify = await candidateTransaction(pool!, fixture, `rw-check-${randomUUID().slice(0, 8)}`)
+      const verify = await candidateTransaction(restrictedPool!, fixture, `rw-check-${randomUUID().slice(0, 8)}`)
       try { await expect(hasExactRootBudgetWaitBinding(verify as never, (await lockScope(verify, fixture)).wait)).resolves.toBe(true) }
-      finally { await verify.query("ROLLBACK"); verify.release() }
+      finally { try { await verify.query("ROLLBACK") } finally { verify.release() } }
     } finally {
       if (reader) { await reader.query("ROLLBACK").catch(() => undefined); reader.release() }
       if (writer) { await writer.query("ROLLBACK").catch(() => undefined); writer.release() }
@@ -72,7 +93,7 @@ describePg("Root Wait binding lock capability on disposable PostgreSQL", () => {
   it("serializes the Writer-first insert and consumes only after the parent Wait lock", async () => {
     const fixture = await seedFixture(pool!)
     fixtureUsers.push(fixture.userId)
-    const writer = await candidateTransaction(pool!, fixture, `rw-writer-${randomUUID().slice(0, 8)}`)
+    const writer = await candidateTransaction(restrictedPool!, fixture, `rw-writer-${randomUUID().slice(0, 8)}`)
     const writerPid = await pid(writer)
     const readerName = `rw-reader-${randomUUID().slice(0, 8)}`
     let reader: PoolClient | undefined
@@ -82,7 +103,7 @@ describePg("Root Wait binding lock capability on disposable PostgreSQL", () => {
       expect(await insertBinding(writer, fixture)).toBe(1)
       await consumeWait(writer, fixture)
       readerPromise = (async () => {
-        reader = await candidateTransaction(pool!, fixture, readerName)
+        reader = await candidateTransaction(restrictedPool!, fixture, readerName)
         const locked = await lockScope(reader, fixture)
         return hasExactRootBudgetWaitBinding(reader as never, locked.wait)
       })()
@@ -108,17 +129,17 @@ describePg("Root Wait binding lock capability on disposable PostgreSQL", () => {
     try { await secondSeed.query("BEGIN"); await insertBinding(secondSeed, second); await consumeWait(secondSeed, second); await secondSeed.query("COMMIT") }
     finally { await secondSeed.query("ROLLBACK").catch(() => undefined); secondSeed.release() }
 
-    const reader = await candidateTransaction(pool!, first, `rw-share-${randomUUID().slice(0, 8)}`)
+    const reader = await candidateTransaction(restrictedPool!, first, `rw-share-${randomUUID().slice(0, 8)}`)
     const readerPid = await pid(reader)
     let updater: PoolClient | undefined
     let updatePromise: Promise<number> | undefined
     try {
       const locked = await lockScope(reader, first)
       await expect(hasExactRootBudgetWaitBinding(reader as never, locked.wait)).resolves.toBe(true)
-      const crossTenant = await reader.query(`SELECT * FROM ${FUNCTION}($1, $2, $3, $4, $5, $6)`,
+      const crossTenant = await reader.query(`SELECT * FROM ${FUNCTION_NAME}($1, $2, $3, $4, $5, $6)`,
         [second.waitId, second.userId, second.sessionId, second.turnId, second.rootTaskId, second.candidateStepId])
       expect(crossTenant.rows).toHaveLength(0)
-      const mismatch = await reader.query(`SELECT * FROM ${FUNCTION}($1, $2, $3, $4, $5, $6)`,
+      const mismatch = await reader.query(`SELECT * FROM ${FUNCTION_NAME}($1, $2, $3, $4, $5, $6)`,
         [first.waitId, first.userId, first.sessionId, first.turnId, second.rootTaskId, first.candidateStepId])
       expect(mismatch.rows).toHaveLength(0)
 
@@ -134,7 +155,7 @@ describePg("Root Wait binding lock capability on disposable PostgreSQL", () => {
         await updater.query("COMMIT")
         return result.rowCount ?? 0
       })()
-      await waitForLockWait(pool!, updaterName, readerPid)
+      await waitForBindingLockWait(pool!, updaterName, readerPid)
       await reader.query("COMMIT")
       await expect(updatePromise).resolves.toBe(1)
     } finally {
@@ -162,6 +183,11 @@ describePg("Root Wait binding lock capability on disposable PostgreSQL", () => {
         (SELECT COUNT(*)::int FROM pg_auth_members AS membership WHERE membership.roleid = locker.oid OR membership.member = locker.oid) AS locker_memberships,
         pg_has_role('applymate_candidate', locker.oid, 'MEMBER') AS candidate_can_set_locker,
         has_function_privilege('applymate_candidate', ${quoteFunction()}, 'EXECUTE') AS candidate_can_execute,
+        (SELECT relrowsecurity FROM pg_class WHERE oid = 'public.agent_root_budget_waits'::regclass) AS waits_rls_enabled,
+        (SELECT relrowsecurity FROM pg_class WHERE oid = 'public.agent_root_budget_wait_bindings'::regclass) AS bindings_rls_enabled,
+        NOT EXISTS (SELECT 1 FROM pg_class WHERE relowner = locker.oid AND oid IN (
+          'public.agent_root_budget_waits'::regclass, 'public.agent_root_budget_wait_bindings'::regclass,
+          'public.agent_sessions'::regclass, 'public.agent_turns'::regclass, 'public.sub_agent_tasks'::regclass)) AS locker_not_rls_table_owner,
         EXISTS (SELECT 1 FROM pg_proc AS function JOIN pg_namespace AS schema ON schema.oid = function.pronamespace
           WHERE function.oid = ${quoteFunction()} AND function.proowner = locker.oid AND function.prosecdef
             AND function.proconfig @> ARRAY['search_path=pg_catalog'] AND schema.nspname = 'agent_internal') AS function_is_hardened,
@@ -172,9 +198,10 @@ describePg("Root Wait binding lock capability on disposable PostgreSQL", () => {
     expect(roleState.rows).toEqual([{ rolcanlogin: false, rolsuper: false, rolcreatedb: false, rolcreaterole: false,
       rolinherit: false, rolbypassrls: false, candidate_update: false, candidate_column_update: false, candidate_delete: false,
       locker_table_update: false, locker_delete: false, locker_context_update: true, locker_memberships: 0,
-      candidate_can_set_locker: false, candidate_can_execute: true, function_is_hardened: true, no_public_execute: true }])
+      candidate_can_set_locker: false, candidate_can_execute: true, waits_rls_enabled: true, bindings_rls_enabled: true,
+      locker_not_rls_table_owner: true, function_is_hardened: true, no_public_execute: true }])
 
-    const candidate = await candidateTransaction(pool!, fixture, `rw-denied-${randomUUID().slice(0, 8)}`)
+    const candidate = await candidateTransaction(restrictedPool!, fixture, `rw-denied-${randomUUID().slice(0, 8)}`)
     try {
       const statements = [
         [`UPDATE public.agent_root_budget_wait_bindings SET "contextDigest" = $2 WHERE "waitId" = $1`, [fixture.waitId, "b".repeat(64)]],
@@ -186,47 +213,87 @@ describePg("Root Wait binding lock capability on disposable PostgreSQL", () => {
         await expect(candidate.query(statements[index]![0], [...statements[index]![1]])).rejects.toMatchObject({ code: "42501" })
         await candidate.query(`ROLLBACK TO SAVEPOINT denied_${index}`)
       }
-    } finally { await candidate.query("ROLLBACK"); candidate.release() }
+    } finally { try { await candidate.query("ROLLBACK").catch(() => undefined) } finally { candidate.release() } }
 
     const suffix = randomUUID().replaceAll("-", "")
-    const login = `root_wait_probe_login_${suffix}`, inheritedWriter = `root_wait_probe_writer_${suffix}`
+    const inheritedWriter = `root_wait_probe_writer_${suffix}`
     const untrusted = `root_wait_probe_untrusted_${suffix}`
+    const untrustedPassword = randomUUID()
     try {
-      await pool!.query(`CREATE ROLE ${ident(login)} LOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS`)
-      await pool!.query(`GRANT applymate_candidate TO ${ident(login)}`)
       await pool!.query(`CREATE ROLE ${ident(inheritedWriter)} NOLOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS`)
       await pool!.query(`GRANT UPDATE ("contextDigest") ON TABLE public.agent_root_budget_wait_bindings TO ${ident(inheritedWriter)}`)
-      await pool!.query(`CREATE ROLE ${ident(untrusted)} NOLOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS`)
+      await pool!.query(`CREATE ROLE ${ident(untrusted)} LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS PASSWORD '${untrustedPassword}'`)
+      await pool!.query(`GRANT USAGE ON SCHEMA agent_internal TO ${ident(untrusted)}`)
+      expect((await pool!.query(`SELECT has_schema_privilege($1, 'agent_internal', 'USAGE') AS schema_usage,
+        has_function_privilege($1, ${quoteFunction()}, 'EXECUTE') AS function_execute,
+        pg_has_role($1, 'applymate_candidate', 'MEMBER') AS candidate_member`, [untrusted])).rows[0])
+        .toEqual({ schema_usage: true, function_execute: false, candidate_member: false })
       const scanner = await pool!.connect()
       try {
         await expect(postgresRootBudgetWaitScanCapability.verify(scanner as never)).resolves.toBe(true)
-        await pool!.query(`GRANT ${ident(inheritedWriter)} TO ${ident(login)}`)
+        await pool!.query(`GRANT ${ident(inheritedWriter)} TO ${ident(restrictedLogin)}`)
         await expect(postgresRootBudgetWaitScanCapability.verify(scanner as never)).resolves.toBe(false)
-        await pool!.query(`REVOKE ${ident(inheritedWriter)} FROM ${ident(login)}`)
+        await pool!.query(`REVOKE ${ident(inheritedWriter)} FROM ${ident(restrictedLogin)}`)
         await expect(postgresRootBudgetWaitScanCapability.verify(scanner as never)).resolves.toBe(true)
         expect((await pool!.query(`SELECT has_table_privilege($1, 'public.agent_root_budget_wait_bindings', 'UPDATE') AS update,
           has_any_column_privilege($1, 'public.agent_root_budget_wait_bindings', 'UPDATE') AS column_update,
           has_table_privilege($1, 'public.agent_root_budget_wait_bindings', 'DELETE') AS delete,
           pg_has_role($1, $2, 'MEMBER') AS candidate_member,
-          pg_has_role($1, $3, 'MEMBER') AS locker_member`, [login, "applymate_candidate", LOCKER])).rows[0])
+          pg_has_role($1, $3, 'MEMBER') AS locker_member`, [restrictedLogin, "applymate_candidate", LOCKER])).rows[0])
           .toEqual({ update: false, column_update: false, delete: false, candidate_member: true, locker_member: false })
-        await scanner.query("BEGIN")
-        await scanner.query(`SET LOCAL ROLE ${ident(untrusted)}`)
-        await expect(scanner.query(`SELECT * FROM ${FUNCTION}($1, $2, $3, $4, $5, $6)`,
+      } finally { scanner.release() }
+
+      const reader = await restrictedPool!.connect()
+      let transactionOpen = false
+      try {
+        await reader.query("BEGIN")
+        transactionOpen = true
+        await reader.query("SET LOCAL ROLE applymate_candidate")
+        await reader.query("SELECT set_config('app.user_id', $1, true)", [fixture.userId])
+        const identity = await reader.query<{ session_user: string; current_user: string }>(
+          "SELECT session_user, current_user")
+        expect(identity.rows).toEqual([{ session_user: restrictedLogin, current_user: "applymate_candidate" }])
+        const positive = await reader.query(`SELECT * FROM ${FUNCTION_NAME}($1, $2, $3, $4, $5, $6)`,
+          [fixture.waitId, fixture.userId, fixture.sessionId, fixture.turnId, fixture.rootTaskId, fixture.candidateStepId])
+        expect(positive.rows).toHaveLength(1)
+        const mismatch = await reader.query(`SELECT * FROM ${FUNCTION_NAME}($1, $2, $3, $4, $5, $6)`,
+          [fixture.waitId, fixture.userId, fixture.sessionId, fixture.turnId, "foreign-root", fixture.candidateStepId])
+        expect(mismatch.rows).toHaveLength(0)
+      } finally {
+        if (transactionOpen) await reader.query("ROLLBACK").catch(() => undefined)
+        reader.release()
+      }
+
+      const untrustedUrl = new URL(databaseUrl!)
+      untrustedUrl.username = untrusted
+      untrustedUrl.password = untrustedPassword
+      const untrustedPool = new Pool({ connectionString: untrustedUrl.toString(), max: 1 })
+      let denied: PoolClient | undefined
+      let deniedTransactionOpen = false
+      try {
+        denied = await untrustedPool.connect()
+        const identity = await denied.query<{ session_user: string; current_user: string }>("SELECT session_user, current_user")
+        expect(identity.rows).toEqual([{ session_user: untrusted, current_user: untrusted }])
+        await denied.query("BEGIN")
+        deniedTransactionOpen = true
+        await expect(denied.query(`SELECT * FROM ${FUNCTION_NAME}($1, $2, $3, $4, $5, $6)`,
           [fixture.waitId, fixture.userId, fixture.sessionId, fixture.turnId, fixture.rootTaskId, fixture.candidateStepId]))
           .rejects.toMatchObject({ code: "42501" })
-        await scanner.query("ROLLBACK")
-      } finally { scanner.release() }
+      } finally {
+        if (denied && deniedTransactionOpen) await denied.query("ROLLBACK").catch(() => undefined)
+        denied?.release()
+        await untrustedPool.end()
+      }
     } finally {
-      await pool!.query(`REVOKE ${ident(inheritedWriter)} FROM ${ident(login)}`).catch(() => undefined)
-      await pool!.query(`REVOKE applymate_candidate FROM ${ident(login)}`).catch(() => undefined)
+      await pool!.query(`REVOKE ${ident(inheritedWriter)} FROM ${ident(restrictedLogin)}`).catch(() => undefined)
+      await pool!.query(`REVOKE USAGE ON SCHEMA agent_internal FROM ${ident(untrusted)}`).catch(() => undefined)
       await pool!.query(`REVOKE UPDATE ("contextDigest") ON TABLE public.agent_root_budget_wait_bindings FROM ${ident(inheritedWriter)}`).catch(() => undefined)
-      await pool!.query(`DROP ROLE IF EXISTS ${ident(login)}, ${ident(inheritedWriter)}, ${ident(untrusted)}`).catch(() => undefined)
+      await pool!.query(`DROP ROLE IF EXISTS ${ident(inheritedWriter)}, ${ident(untrusted)}`).catch(() => undefined)
     }
   })
 })
 
-function quoteFunction(): string { return `'${FUNCTION}'::regprocedure` }
+function quoteFunction(): string { return `'${FUNCTION_SIGNATURE}'::regprocedure` }
 function ident(value: string): string {
   if (!/^[a-z][a-z0-9_]{0,62}$/.test(value)) throw new Error("invalid test role name")
   return `"${value}"`
@@ -281,8 +348,16 @@ async function candidateTransaction(database: Pool, fixture: Fixture, name: stri
     await client.query("BEGIN ISOLATION LEVEL READ COMMITTED")
     await client.query("SET LOCAL ROLE applymate_candidate")
     await client.query("SELECT set_config('app.user_id', $1, true), set_config('application_name', $2, false)", [fixture.userId, name])
+    const identity = await client.query<{ session_user: string; current_user: string }>("SELECT session_user, current_user")
+    if (identity.rows[0]?.session_user !== restrictedLogin || identity.rows[0]?.current_user !== "applymate_candidate") {
+      throw new Error("Root Wait lock fixture did not use the restricted Worker login")
+    }
     return client
-  } catch (error) { client.release(); throw error }
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => undefined)
+    client.release()
+    throw error
+  }
 }
 
 async function lockScope(client: PoolClient, fixture: Fixture) {
@@ -321,4 +396,18 @@ async function waitForLockWait(database: Pool, name: string, blockerPid: number)
     await new Promise(resolve => setTimeout(resolve, 15))
   }
   throw new Error("Root Wait binding barrier did not observe the expected row-lock wait")
+}
+
+async function waitForBindingLockWait(database: Pool, name: string, blockerPid: number): Promise<void> {
+  const deadline = Date.now() + 7_000
+  while (Date.now() < deadline) {
+    const result = await database.query<{ state: string; wait_event_type: string | null; blockers: number[]; query: string }>(`SELECT state,
+      wait_event_type, pg_blocking_pids(pid) AS blockers, query FROM pg_stat_activity WHERE application_name = $1`, [name])
+    const activity = result.rows[0]
+    if (activity?.state === "active" && activity.wait_event_type === "Lock" && activity.blockers.includes(blockerPid)
+      && /UPDATE\s+public\.agent_root_budget_wait_bindings/i.test(activity.query)
+      && /WHERE\s+"waitId"\s*=\s*\$1/i.test(activity.query)) return
+    await new Promise(resolve => setTimeout(resolve, 15))
+  }
+  throw new Error("Root Wait definer binding lock was not held against the exact binding update")
 }
