@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto"
 import { Prisma, PrismaClient } from "@prisma/client"
-import { afterAll, beforeAll, describe, expect, it } from "vitest"
+import { afterEach, beforeEach, describe, expect, it } from "vitest"
 
 import {
   findRootOutputReservation,
@@ -33,16 +33,22 @@ function disposableUrl(): string | null {
 
 const databaseUrl = disposableUrl()
 const describePg = databaseUrl ? describe : describe.skip
-const suffix = randomUUID().replaceAll("-", "")
-const schema = `root_usage_${suffix}`
-const runtimeRole = `root_usage_runtime_${suffix}`
-const ids = {
-  user: `root-usage-user-${suffix}`, otherUser: `root-usage-other-${suffix}`,
-  session: `root-usage-session-${suffix}`, turn: `root-usage-turn-${suffix}`, root: `root-usage-root-${suffix}`,
-  tasks: [0, 1, 2, 3, 4, 5, 6, 7].map(index => `root-usage-child-${index}-${suffix}`),
-  steps: [0, 1, 2, 3, 4, 5, 6, 7].map(index => `root-usage-step-${index}-${suffix}`),
+function newFixtureIdentity() {
+  const suffix = randomUUID().replaceAll("-", "")
+  const taskIndices = [0, 1, 2, 3, 4, 5, 6, 7, 8]
+  return {
+    schema: `root_usage_${suffix}`,
+    runtimeRole: `root_usage_runtime_${suffix}`,
+    ids: {
+      user: `root-usage-user-${suffix}`, otherUser: `root-usage-other-${suffix}`,
+      session: `root-usage-session-${suffix}`, turn: `root-usage-turn-${suffix}`, root: `root-usage-root-${suffix}`,
+      tasks: taskIndices.map(index => `root-usage-child-${index}-${suffix}`),
+      steps: taskIndices.map(index => `root-usage-step-${index}-${suffix}`),
+    },
+    operationIds: taskIndices.map(() => randomUUID()),
+  }
 }
-const operationIds = ids.tasks.map(() => randomUUID())
+let { schema, runtimeRole, ids, operationIds } = newFixtureIdentity()
 let admin: PrismaClient | undefined
 let runtime: PrismaClient | undefined
 let roleCreated = false
@@ -70,19 +76,28 @@ function owner(taskIndex: number) {
   return { kind: "task" as const, taskId: ids.tasks[taskIndex]!, rootTaskId: ids.root, ownerId: `worker-${taskIndex}`, attemptCount: 1 }
 }
 
-async function admit(taskIndex: number, operationId = operationIds[taskIndex]!) {
+async function admit(taskIndex: number, operationId = operationIds[taskIndex]!, outputBudgetClassificationVersion?: 1) {
   return runtimeTransaction(ids.user, async tx => {
     const locked = await lockRootUsageAdmissionScope(tx, scope(taskIndex), owner(taskIndex))
     const admitted = await reserveRootOutputTokens(tx, locked, {
       operationId, attemptId: `attempt-${taskIndex}`, provider: "minimax", model: "MiniMax-M3", requestedOutputTokens: 80,
-      startProtocolVersion: 1,
+      startProtocolVersion: 1, ...(outputBudgetClassificationVersion === 1 ? { outputBudgetClassificationVersion: 1 as const } : {}),
     })
     return { ...admitted, operationId }
   })
 }
 
 describePg("Root output-token reservations on disposable PostgreSQL", () => {
-  beforeAll(async () => {
+  beforeEach(async () => {
+    // Each scenario gets its own ledger, including any started or settled charges.
+    const fixture = newFixtureIdentity()
+    schema = fixture.schema
+    runtimeRole = fixture.runtimeRole
+    ids = fixture.ids
+    operationIds = fixture.operationIds
+    roleCreated = false
+    schemaCreated = false
+    runtime = undefined
     admin = new PrismaClient({ datasources: { db: { url: databaseUrl! } } })
     await admin.$executeRawUnsafe(`CREATE SCHEMA "${schema}"`)
     schemaCreated = true
@@ -148,7 +163,7 @@ describePg("Root output-token reservations on disposable PostgreSQL", () => {
       VALUES (${ids.root}, ${ids.session}, ${ids.turn}, ${ids.root}, NULL, ${`/${ids.root}`}, 0, 'orchestrator', 'root', 'running', '{"limits":{"maxOutputTokens":100}}'::jsonb, 1, 1, 'root-worker', CURRENT_TIMESTAMP + INTERVAL '10 minutes')`
     await runtime.$executeRaw`UPDATE "agent_turns" SET "rootTaskId" = ${ids.root} WHERE "id" = ${ids.turn}`
     for (let index = 0; index < ids.tasks.length; index++) {
-      const parentIndex = index < 2 ? null : index < 5 ? 0 : 1
+      const parentIndex = index < 3 ? null : index < 6 ? 0 : 1
       const parentTaskId = parentIndex === null ? ids.root : ids.tasks[parentIndex]!
       const depth = parentIndex === null ? 1 : 2
       const path = parentIndex === null
@@ -161,7 +176,7 @@ describePg("Root output-token reservations on disposable PostgreSQL", () => {
     }
   })
 
-  afterAll(async () => {
+  afterEach(async () => {
     await runtime?.$disconnect()
     if (admin && schemaCreated) await admin.$executeRawUnsafe(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`)
     if (admin && roleCreated) {
@@ -169,6 +184,54 @@ describePg("Root output-token reservations on disposable PostgreSQL", () => {
       await admin.$executeRawUnsafe(`DROP ROLE IF EXISTS "${runtimeRole}"`)
     }
     await admin?.$disconnect()
+  })
+
+  it("serializes sibling reservations and retains a started unknown-usage hold under tenant RLS", async () => {
+    const results = await Promise.all([admit(0), admit(1, operationIds[1], 1)])
+    expect(results.map(value => value.maxOutputTokens).sort((a, b) => Number(a) - Number(b))).toEqual([20, 80])
+
+    const admitted = results.find(value => value.maxOutputTokens === 80)!
+    const row = await runtimeTransaction(ids.user, tx => findRootOutputReservation(tx, admitted.operationId, ids.user))
+    expect(row).not.toBeNull()
+    await runtimeTransaction(ids.user, async tx => {
+      await lockRootUsageReservationScope(tx, row!)
+      await startRootOutputReservation(tx, row!)
+    })
+    await runtimeTransaction(ids.user, async tx => {
+      await lockRootUsageReservationScope(tx, row!)
+      await settleRootOutputReservation(tx, row!, { status: "error", outputTokens: null, errorCode: "provider_error" })
+    })
+
+    await expect(admit(2)).rejects.toMatchObject({ code: "output_budget_exhausted", status: 429 })
+    await expect(admit(2, operationIds[2], 1)).rejects.toMatchObject({ code: "output_budget_exhausted", status: 429,
+      outputBudgetDisposition: "active_reservation_hold" })
+    const persisted = await runtimeTransaction(ids.user, tx => findRootOutputReservation(tx, admitted.operationId, ids.user))
+    expect(persisted).toMatchObject({ status: "started", actualOutputTokens: null, outcomeStatus: "error" })
+    const reservations = await runtimeTransaction(ids.user, tx => tx.$queryRaw<Array<{ count: bigint }>>(Prisma.sql`
+      SELECT COUNT(*)::bigint AS "count" FROM "agent_root_usage_reservations"
+      WHERE "userId" = ${ids.user} AND "sessionId" = ${ids.session} AND "turnId" = ${ids.turn} AND "rootTaskId" = ${ids.root}`))
+    expect(reservations[0]?.count).toBe(BigInt(2))
+    await expect(runtimeTransaction(ids.otherUser, tx => findRootOutputReservation(tx, admitted.operationId, ids.otherUser))).resolves.toBeNull()
+    await expect(runtimeTransaction(ids.otherUser, tx => lockRootUsageAdmissionScope(tx, {
+      ...scope(0), userId: ids.otherUser,
+    }, owner(0)))).rejects.toMatchObject({ code: "usage_fence_rejected" })
+
+    const otherAdmitted = results.find(value => value.operationId !== admitted.operationId)!
+    const otherRow = await runtimeTransaction(ids.user, tx => findRootOutputReservation(tx, otherAdmitted.operationId, ids.user))
+    expect(otherRow).not.toBeNull()
+    await runtimeTransaction(ids.user, async tx => {
+      await lockRootUsageReservationScope(tx, row!)
+      await settleRootOutputReservation(tx, row!, { status: "error", outputTokens: 80, errorCode: "provider_error" })
+      await lockRootUsageReservationScope(tx, otherRow!)
+      await startRootOutputReservation(tx, otherRow!)
+      await settleRootOutputReservation(tx, otherRow!, { status: "success", outputTokens: 20, errorCode: null })
+    })
+    await expect(admit(2, operationIds[2], 1)).rejects.toMatchObject({ code: "output_budget_exhausted", status: 429,
+      outputBudgetDisposition: "settled_exhausted" })
+    const finalReservations = await runtimeTransaction(ids.user, tx => tx.$queryRaw<Array<{ count: bigint }>>(Prisma.sql`
+      SELECT COUNT(*)::bigint AS "count" FROM "agent_root_usage_reservations"
+      WHERE "userId" = ${ids.user} AND "sessionId" = ${ids.session} AND "turnId" = ${ids.turn} AND "rootTaskId" = ${ids.root}`))
+    expect(finalReservations[0]?.count).toBe(BigInt(2))
   })
 
   it("serializes depth-2 Scout reservations and rejects unknown usage and stale owners under tenant RLS", async () => {
@@ -184,19 +247,19 @@ describePg("Root output-token reservations on disposable PostgreSQL", () => {
       JOIN "sub_agent_tasks" parent ON parent."id" = child."parentTaskId" AND parent."sessionId" = child."sessionId"
       JOIN "sub_agent_tasks" root ON root."id" = parent."parentTaskId" AND root."sessionId" = parent."sessionId"
       JOIN "agent_sessions" owner_session ON owner_session."id" = root."sessionId" AND owner_session."userId" = ${ids.user}
-      WHERE child."id" IN (${Prisma.join(ids.tasks.slice(2))})
+      WHERE child."id" IN (${Prisma.join(ids.tasks.slice(3))})
         AND child."rootTaskId" = ${ids.root} AND parent."rootTaskId" = ${ids.root} AND root."id" = ${ids.root}
         AND child."sessionId" = ${ids.session} AND parent."sessionId" = ${ids.session} AND root."sessionId" = ${ids.session}
         AND child."turnId" = ${ids.turn} AND parent."turnId" = ${ids.turn} AND root."turnId" = ${ids.turn}
       ORDER BY child."id"`))
     expect(chain).toHaveLength(6)
-    expect(chain.map(row => row.id).sort()).toEqual(ids.tasks.slice(2).sort())
+    expect(chain.map(row => row.id).sort()).toEqual(ids.tasks.slice(3).sort())
     expect(chain.every(row => row.depth === 2 && row.role === "scout" && row.taskType === "job_discovery"
       && row.parentDepth === 1 && row.parentRole === "scout" && row.grandparentTaskId === ids.root
       && row.rootDepth === 0 && row.rootRole === "orchestrator" && row.rootTaskType === "root"
       && row.rootParentTaskId === null && row.graphUserId === ids.user)).toBe(true)
 
-    const results = await Promise.all([admit(2), admit(5)])
+    const results = await Promise.all([admit(3), admit(6)])
     expect(results.map(value => value.maxOutputTokens).sort((a, b) => Number(a) - Number(b))).toEqual([20, 80])
 
     const admitted = results.find(value => value.maxOutputTokens === 80)!
@@ -211,27 +274,27 @@ describePg("Root output-token reservations on disposable PostgreSQL", () => {
       await settleRootOutputReservation(tx, row!, { status: "error", outputTokens: null, errorCode: "provider_error" })
     })
 
-    await expect(admit(4)).rejects.toMatchObject({ code: "output_budget_exhausted" })
+    await expect(admit(5)).rejects.toMatchObject({ code: "output_budget_exhausted" })
     const persisted = await runtimeTransaction(ids.user, tx => findRootOutputReservation(tx, admitted.operationId, ids.user))
     expect(persisted).toMatchObject({ status: "started", actualOutputTokens: null, outcomeStatus: "error" })
     await expect(runtimeTransaction(ids.otherUser, tx => findRootOutputReservation(tx, admitted.operationId, ids.otherUser))).resolves.toBeNull()
     await expect(runtimeTransaction(ids.otherUser, tx => lockRootUsageAdmissionScope(tx, {
-      ...scope(2), userId: ids.otherUser,
-    }, owner(2)))).rejects.toMatchObject({ code: "usage_fence_rejected" })
+      ...scope(3), userId: ids.otherUser,
+    }, owner(3)))).rejects.toMatchObject({ code: "usage_fence_rejected" })
 
-    await runtime!.$executeRaw`UPDATE "sub_agent_tasks" SET "attemptCount" = 2 WHERE "id" = ${ids.tasks[6]} AND "sessionId" = ${ids.session}`
-    await runtime!.$executeRaw`UPDATE "agent_steps" SET "attempt" = 2 WHERE "id" = ${ids.steps[6]} AND "sessionId" = ${ids.session}`
-    await expect(admit(6)).rejects.toMatchObject({ code: "usage_fence_rejected" })
-    await expect(runtimeTransaction(ids.user, tx => lockRootUsageAdmissionScope(tx, scope(6), {
-      ...owner(6), attemptCount: 2,
-    }))).resolves.toMatchObject({ taskId: ids.tasks[6], attempt: 2 })
-
-    await runtime!.$executeRaw`UPDATE "sub_agent_tasks" SET "leaseOwner" = 'worker-7-current' WHERE "id" = ${ids.tasks[7]} AND "sessionId" = ${ids.session}`
+    await runtime!.$executeRaw`UPDATE "sub_agent_tasks" SET "attemptCount" = 2 WHERE "id" = ${ids.tasks[7]} AND "sessionId" = ${ids.session}`
+    await runtime!.$executeRaw`UPDATE "agent_steps" SET "attempt" = 2 WHERE "id" = ${ids.steps[7]} AND "sessionId" = ${ids.session}`
     await expect(admit(7)).rejects.toMatchObject({ code: "usage_fence_rejected" })
     await expect(runtimeTransaction(ids.user, tx => lockRootUsageAdmissionScope(tx, scope(7), {
-      ...owner(7), ownerId: "worker-7-current",
-    }))).resolves.toMatchObject({ taskId: ids.tasks[7], attempt: 1 })
-    for (const index of [6, 7]) {
+      ...owner(7), attemptCount: 2,
+    }))).resolves.toMatchObject({ taskId: ids.tasks[7], attempt: 2 })
+
+    await runtime!.$executeRaw`UPDATE "sub_agent_tasks" SET "leaseOwner" = 'worker-8-current' WHERE "id" = ${ids.tasks[8]} AND "sessionId" = ${ids.session}`
+    await expect(admit(8)).rejects.toMatchObject({ code: "usage_fence_rejected" })
+    await expect(runtimeTransaction(ids.user, tx => lockRootUsageAdmissionScope(tx, scope(8), {
+      ...owner(8), ownerId: "worker-8-current",
+    }))).resolves.toMatchObject({ taskId: ids.tasks[8], attempt: 1 })
+    for (const index of [7, 8]) {
       await expect(runtimeTransaction(ids.user, tx => findRootOutputReservation(tx, operationIds[index]!, ids.user))).resolves.toBeNull()
     }
   })

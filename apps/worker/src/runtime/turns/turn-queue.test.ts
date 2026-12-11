@@ -1,9 +1,17 @@
 import { describe, expect, it, vi } from "vitest"
 
 const bullMqMocks = vi.hoisted(() => ({ queueConstructor: vi.fn(), workerConstructor: vi.fn(), processor: undefined as undefined | ((job: { data: unknown; attemptsMade: number }) => Promise<unknown>) }))
+const leaseReleaseObservation = vi.hoisted(() => ({ calls: [] as unknown[][], override: undefined as ((args: unknown[]) => Promise<boolean>) | undefined }))
 vi.mock("bullmq", async importOriginal => {
   const actual = await importOriginal<typeof import("bullmq")>()
   return { ...actual, Queue: bullMqMocks.queueConstructor, Worker: bullMqMocks.workerConstructor }
+})
+vi.mock("./lease.js", async importOriginal => {
+  const actual = await importOriginal<typeof import("./lease.js")>()
+  return { ...actual, releaseTurnLease: (...args: Parameters<typeof actual.releaseTurnLease>) => {
+    leaseReleaseObservation.calls.push(args)
+    return leaseReleaseObservation.override ? leaseReleaseObservation.override(args) : actual.releaseTurnLease(...args)
+  } }
 })
 vi.mock("ioredis", () => ({ Redis: vi.fn().mockImplementation(() => ({ disconnect: vi.fn() })) }))
 
@@ -12,6 +20,8 @@ import type { TurnLease } from "./lease.js"
 import { RootAbortControllerRegistry } from "../interrupt/registry.js"
 import { COGNITIVE_AGENDA_RESUME_FENCE_INVALID } from "./dlq.js"
 import { SessionPauseRequestedError } from "../session-gate.js"
+import { TurnQuestionSteeringRefreshCommittedError } from "./turn-question-contract.js"
+import { TurnStateRefreshRetryError } from "./turn-execution-question.js"
 
 const lease: TurnLease = {
   turnId: "turn_1", sessionId: "session_1", ownerId: "owner_1", userId: "user_1", leaseVersion: 1,
@@ -113,6 +123,47 @@ function waitingPool() {
 }
 
 describe("Turn queue processor", () => {
+  it("forwards the private capability only to terminal lease releases", async () => {
+    const capability = Object.freeze({ persistTerminalLocator: true, maintainEligibleDirectory: true } as const)
+    leaseReleaseObservation.calls.length = 0
+    leaseReleaseObservation.override = async () => true
+    try {
+      await expect(runTurnJob(
+        { data: { turnId: "turn_1", sessionId: "session_1", ownerId: "owner_1" }, attemptsMade: 0 },
+        { pool: pool().pool as never, execute: vi.fn().mockResolvedValue({ status: "failed" }), terminalLocatorOptions: capability },
+      )).resolves.toMatchObject({ status: "failed" })
+      expect(leaseReleaseObservation.calls.at(-1)?.[2]).toBe("failed")
+      expect(leaseReleaseObservation.calls.at(-1)?.[4]).toBe(capability)
+
+      leaseReleaseObservation.calls.length = 0
+      await expect(runTurnJob(
+        { data: { turnId: "turn_1", sessionId: "session_1", ownerId: "owner_1" }, attemptsMade: 0 },
+        { pool: pool().pool as never, execute: vi.fn().mockResolvedValue({ status: "interrupted" }), terminalLocatorOptions: capability },
+      )).resolves.toMatchObject({ status: "interrupted" })
+      expect(leaseReleaseObservation.calls.at(-1)?.[2]).toBe("interrupted")
+      expect(leaseReleaseObservation.calls.at(-1)?.[4]).toBe(capability)
+
+      leaseReleaseObservation.calls.length = 0
+      const waitHandoff = vi.fn(async () => undefined)
+      await expect(runTurnJob(
+        { data: { turnId: "turn_1", sessionId: "session_1", ownerId: "owner_1" }, attemptsMade: 0 },
+        { pool: pool().pool as never, execute: vi.fn().mockResolvedValue({ status: "waiting_for_dependency", waitId: "wait-1" }), waitHandoff, terminalLocatorOptions: capability },
+      )).resolves.toMatchObject({ status: "waiting_for_dependency" })
+      expect(waitHandoff).toHaveBeenCalledOnce()
+      expect(leaseReleaseObservation.calls).toHaveLength(0)
+
+      await expect(runTurnJob(
+        { data: { turnId: "turn_1", sessionId: "session_1", ownerId: "owner_1" }, attemptsMade: 0 },
+        { pool: pool().pool as never, execute: vi.fn(async () => { throw new Error("retry-test") }), terminalLocatorOptions: capability },
+      )).rejects.toThrow("retry-test")
+      expect(leaseReleaseObservation.calls.at(-1)?.[2]).toBe("queued")
+      expect(leaseReleaseObservation.calls.at(-1)?.[4]).toBeUndefined()
+    } finally {
+      leaseReleaseObservation.override = undefined
+      leaseReleaseObservation.calls.length = 0
+    }
+  })
+
   it("scopes dispatch claim bookkeeping by session and turn key", async () => {
     const query = vi.fn().mockResolvedValue({ rows: [], rowCount: 1 })
     const fakePool = { connect: vi.fn().mockResolvedValue({ query, release: vi.fn() }) }
@@ -218,7 +269,7 @@ describe("Turn queue processor", () => {
     const release = fake.queries.find(([sql]) => containsSql(sql, 'SET "status" = $5'))
     expect(release?.[1]?.[4]).toBe("failed")
     expect(fake.queries.some(([sql, params]) => containsSql(sql, 'SET "status" = $5') && params?.[4] === "queued")).toBe(false)
-    expect(fake.calls.some(sql => sql.includes("agent.turn.dlq"))).toBe(false)
+    expect(fake.queries.some(([sql, params]) => sql.includes('INSERT INTO "agent_outbox"') && params?.[1] === "agent.turn.dlq")).toBe(false)
   })
 
   it("requeues a pause-fenced execution without consuming a queue retry or writing a dead letter", async () => {
@@ -231,8 +282,39 @@ describe("Turn queue processor", () => {
     )
 
     expect(result).toEqual({ status: "requeued", reasonCode: "session_pause_requested" })
-    expect(fake.calls.some(sql => sql.includes("agent.turn.dlq"))).toBe(false)
+    expect(fake.queries.some(([sql, params]) => sql.includes('INSERT INTO "agent_outbox"') && params?.[1] === "agent.turn.dlq")).toBe(false)
     expect(fake.calls.some(sql => containsSql(sql, 'SET "status" = \'queued\''))).toBe(true)
+  })
+
+  it("durably requeues a committed steering refresh on the exhausted Bull attempt", async () => {
+    const fake = pool()
+    const refreshCommitted = new TurnQuestionSteeringRefreshCommittedError()
+    const execute = vi.fn(async () => { throw refreshCommitted })
+
+    const result = await runTurnJob(
+      { data: { turnId: "turn_1", sessionId: "session_1", ownerId: "owner_1" }, attemptsMade: 4 },
+      { pool: fake.pool, execute },
+    )
+
+    expect(result).toEqual({ status: "requeued", reasonCode: "question_steering_refresh_committed" })
+    expect(execute).toHaveBeenCalledOnce()
+    expect(fake.calls.some(sql => sql.includes("agent.turn.dlq"))).toBe(false)
+    const release = fake.queries.find(([sql]) => containsSql(sql, 'SET "status" = $5'))
+    expect(release?.[1]?.[4]).toBe("queued")
+    expect(containsSql(release?.[0] ?? "", 'WHERE "id" = $1 AND "sessionId" = $2 AND "leaseOwnerId" = $3 AND "leaseVersion" = $4'))
+      .toBe(true)
+    expect(release?.[0]).toMatch(/"userId"\s*=\s*\$7\s+AND\s+"leaseExpiresAt"\s*>\s*\$6/)
+  })
+
+  it("does not exempt unrelated state refresh retries from the exhausted-attempt DLQ", async () => {
+    const fake = pool()
+    const result = await runTurnJob(
+      { data: { turnId: "turn_1", sessionId: "session_1", ownerId: "owner_1" }, attemptsMade: 4 },
+      { pool: fake.pool, execute: vi.fn(async () => { throw new TurnStateRefreshRetryError() }) },
+    )
+    expect(result).toEqual({ status: "dead_lettered", reasonCode: "max_retries_exhausted" })
+    expect(fake.queries.some(([sql, params]) => sql.includes('INSERT INTO "agent_outbox"') && params?.[1] === "agent.turn.dlq")).toBe(true)
+    expect(fake.queries.some(([sql, params]) => containsSql(sql, 'SET "status" = $5') && params?.[4] === "queued")).toBe(false)
   })
 
   it("releases the turn after canonical runtime persists a user wait", async () => {
