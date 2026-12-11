@@ -369,11 +369,13 @@ describe("Agent wakeup consumer", () => {
   })
 
   it.each([
-    { lane: "ordinary approval", active: true, authorized: true, consumed: false, outcome: "resumed" },
-    { lane: "settled dependency with current approval but no submission outcome", active: false, authorized: true, consumed: true, outcome: "deferred" },
-    { lane: "unproven dependency", active: false, authorized: true, consumed: false, outcome: "blocked" },
-    { lane: "dependency before submit intent", active: false, authorized: false, consumed: true, outcome: "blocked" },
-  ])("separates the same approved submit wake at the original Root for $lane", async ({ active, authorized, consumed, outcome }) => {
+    { lane: "ordinary approval", active: true, authorized: true, consumed: false, outcome: "resumed", fence: undefined },
+    { lane: "settled dependency with exact current approval", active: false, authorized: true, consumed: true, outcome: "resumed", fence: undefined },
+    { lane: "settled dependency with pending Stop", active: false, authorized: true, consumed: true, outcome: "deferred", fence: "Stop" },
+    { lane: "settled dependency with active Pause", active: false, authorized: true, consumed: true, outcome: "deferred", fence: "active Pause" },
+    { lane: "unproven dependency", active: false, authorized: true, consumed: false, outcome: "blocked", fence: undefined },
+    { lane: "dependency before submit intent", active: false, authorized: false, consumed: true, outcome: "blocked", fence: undefined },
+  ])("separates the same approved submit wake at the original Root for $lane", async ({ active, authorized, consumed, outcome, fence }) => {
     const { deferProtectedReviewedSubmitWake } = await vi.importActual<typeof import("./reviewed-fill-wake-disposition.js")>(
       "./reviewed-fill-wake-disposition.js",
     )
@@ -397,11 +399,26 @@ describe("Agent wakeup consumer", () => {
     const fake = fakePool({ payload, turn, item: { status: "completed", content: {
       waitKind: "approval", approvalId: wake.waitId, toolCallId: wake.toolCallId,
     } }, readReviewedFillRows(sql, params) {
+      if (sql.includes('AS "allowed"')) {
+        expect(params).toEqual([sessionId, turnId, identity.userId, `agent-task-graph-stop:${sessionId}:${turnId}`])
+        if (fence === "Stop") {
+          expect(sql).toContain("turn.interrupted")
+          expect(sql).toContain("turn.interrupt.requested")
+          expect(sql).toContain("agent_outbox")
+        }
+        if (fence === "active Pause") {
+          expect(sql).toContain("session.pause_requested")
+          expect(sql).toContain("session.resume_requested")
+          expect(sql).toContain('resumed."sequence">pause."sequence"')
+        }
+        return [{ allowed: !fence }]
+      }
       if (sql.includes('FROM "sub_agent_tasks" AS root')) {
         expect(params).toEqual([identity.rootTaskId, sessionId, turnId, identity.userId])
         return [{ ...cleared, id: identity.rootTaskId, sessionId, turnId, rootTaskId: identity.rootTaskId, parentTaskId: null,
           role: "orchestrator", taskType: "root", attemptCount: 1, depth: 0, completedAt: null,
           turnSource: "user", turnExecutionMode: "canonical_task_graph", turnStatus: turn.status, turnRevision: turn.revision,
+          turnLeaseOwnerId: null, turnLeaseStartedAt: null, turnLeaseExpiresAt: null,
           status: rootTaskStatusFromTurnResult(engineResult), result: { ...engineResult, finalItemId: null } }]
       }
       if (sql.includes('SELECT "id","userId","jobId","sessionId","fillTurnId","fillTurnSessionId","fillTurnUserId"')

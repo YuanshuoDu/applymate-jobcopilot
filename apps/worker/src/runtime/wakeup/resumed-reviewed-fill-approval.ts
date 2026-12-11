@@ -1,8 +1,42 @@
+import type { PoolClient } from "pg"
 import type { TurnLease } from "../turns/lease.js"
-import { validWakeId } from "./types.js"
+import { validWakeId, type AgentTurnWakeupPayload } from "./types.js"
 
 export type ResumedApprovalOwner = Readonly<{ lease: TurnLease; approvalRevision: number; turnRevision: number }>
 type Identity = Readonly<{ userId: string; sessionId: string; fillTurnId: string }>
+type PendingWakeIdentity = Identity & Readonly<{ approvalId: string; itemId: string; toolCallId: string }>
+type Client = Pick<PoolClient, "query">
+
+/** Reads the current Stop/Pause fence inside the caller's owner-locked transaction. */
+export async function canResumeApprovedDependencyWake(client: Client, identity: Identity): Promise<boolean> {
+  const result = await client.query<{ allowed: boolean }>(
+    `SELECT current_setting('app.user_id',true)=$3
+      AND NOT EXISTS (SELECT 1 FROM "agent_events" WHERE "sessionId"=$1 AND "turnId"=$2
+        AND "type" IN ('turn.interrupted','turn.interrupt.requested'))
+      AND NOT EXISTS (SELECT 1 FROM "agent_outbox" WHERE "idempotencyKey"=$4)
+      AND NOT EXISTS (SELECT 1 FROM "agent_events" AS pause WHERE pause."sessionId"=$1 AND pause."turnId"=$2
+        AND pause."type"='session.pause_requested' AND NOT EXISTS (SELECT 1 FROM "agent_events" AS resumed
+          WHERE resumed."sessionId"=$1 AND resumed."turnId"=$2 AND resumed."type"='session.resume_requested'
+            AND resumed."sequence">pause."sequence")) AS "allowed"`,
+    [identity.sessionId, identity.fillTurnId, identity.userId,
+      `agent-task-graph-stop:${identity.sessionId}:${identity.fillTurnId}`],
+  )
+  return result.rows.length === 1 && result.rows[0]?.allowed === true
+}
+
+/** Checks a locked projection; the caller must prove the persisted approval and dependency receipt. */
+export function matchesPendingApprovedDependencyWake(
+  root: Readonly<Record<string, unknown>>, identity: PendingWakeIdentity, wake: AgentTurnWakeupPayload | undefined,
+): boolean {
+  return !!wake && validWakeId(wake.eventId) && wake.status === "approved" && wake.waitKind === "approval"
+    && wake.sessionId === identity.sessionId && wake.turnId === identity.fillTurnId && wake.itemId === identity.itemId
+    && wake.waitId === identity.approvalId && wake.toolCallId === identity.toolCallId
+    && Number.isSafeInteger(wake.nextTurnRevision) && root.status === "waiting"
+    && root.leaseOwner === null && root.leaseExpiresAt === null
+    && root.turnStatus === "waiting_for_approval" && root.turnSource === "user"
+    && root.turnExecutionMode === "canonical_task_graph" && root.turnRevision === wake.nextTurnRevision
+    && root.turnLeaseOwnerId === null && root.turnLeaseStartedAt === null && root.turnLeaseExpiresAt === null
+}
 
 /** Matches an already resumed approval against the caller's current owner lease. */
 export function matchesResumedApprovalOwner(

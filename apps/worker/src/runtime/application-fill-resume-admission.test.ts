@@ -97,12 +97,12 @@ describe("active approved Fill resume admission", () => {
     expect(test.client.release).toHaveBeenCalledOnce()
   })
 
-  it("keeps a still-held application parked after the exact approval wake resumes", async () => {
-    readDisposition.mockResolvedValueOnce("parked").mockResolvedValueOnce("parked")
+  it("admits the exact settled dependency after its approval wake is durably resumed", async () => {
+    readDisposition.mockResolvedValueOnce("parked").mockResolvedValueOnce("ordinary")
     hasExactWake.mockResolvedValue(true)
     const test = stopClient()
     await expect(readApplicationFillResumeAdmission({ pool: test.pool, lease, rootTaskId, now }))
-      .resolves.toBeNull()
+      .resolves.toBe(APPLICATION_FILL_RESUME_ONLY)
     expect(hasExactWake).toHaveBeenCalledWith(test.client, lease, proof)
     expect(readDisposition).toHaveBeenNthCalledWith(2, test.client, expect.objectContaining({
       userId: proof.userId, sessionId: proof.sessionId, fillTurnId: proof.turnId, rootTaskId: proof.rootTaskId,

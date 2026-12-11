@@ -3,7 +3,7 @@ import type { PoolClient } from "pg"
 import { readSettledApprovedFillDependencyPark, readReviewedFillDependencyResult, type ReviewedFillDependencyIdentity } from "../../queue/settled-approved-fill-dependency-park.js"
 import { TerminalWakeupError } from "../wait-settlement.js"
 import { readReviewedFillMarker, withWakeupTransaction, type SettledFillWakeHint } from "./settled-fill-hold.js"
-import type { ResumedApprovalOwner } from "./resumed-reviewed-fill-approval.js"
+import { canResumeApprovedDependencyWake, matchesPendingApprovedDependencyWake, matchesResumedApprovalOwner, type ResumedApprovalOwner } from "./resumed-reviewed-fill-approval.js"
 import { AGENT_TURN_WAKEUP_TOPIC, exactWakeKeys, isExactWakeEnvelope, isReviewedSubmitWakeCandidate, readWakeCursor, readWakeRecord,
   reviewedSubmitCandidateTaskId, sameWakeRowRecord, validWakeId, wakeSequenceBefore, type AgentTurnWakeupPayload,
   type WakeCursor, type WakeupResult } from "./types.js"
@@ -19,7 +19,7 @@ const HANDOFF_FIELDS = ["schemaVersion","userId","sessionId","fillTurnId","appli
 export const DEFAULT_WAKEUP_BATCH_SIZE = 10, DEFAULT_WAKEUP_POLL_MS = 1_000
 export type WakeupRowOutcome = "published" | "deferred" | "protected_deferred" | "retry" | "skipped"
 export type ReviewedFillWakeIdentity = Pick<ReviewedFillDependencyIdentity, "userId" | "sessionId" | "fillTurnId" | "rootTaskId" | "applicationTaskId" | "approvalId"> & Readonly<{ itemId: string; toolCallId: string }>
-export type ReviewedFillWakeDisposition = "ordinary" | "parked" | "handoff_pending" | "blocked"
+export type ReviewedFillWakeDisposition = "ordinary" | "approved_resume" | "parked" | "handoff_pending" | "blocked"
 export function isExactReviewedSubmitWakeCandidate(payload: AgentTurnWakeupPayload): boolean {
   const taskId = reviewedSubmitCandidateTaskId(payload)
   return isReviewedSubmitWakeCandidate(payload) && !!taskId && payload.waitId === `application-fill:${taskId}:${payload.turnId}`
@@ -96,7 +96,7 @@ export async function observeProtectedReviewedSubmitWake(
 }
 /** Distinguishes an ordinary approval Root from a dependency park under its existing owner fences. */
 export async function readReviewedFillWakeDisposition(
-  client: Client, identity: ReviewedFillWakeIdentity, wake?: AgentTurnWakeupPayload, _resumed?: ResumedApprovalOwner,
+  client: Client, identity: ReviewedFillWakeIdentity, wake?: AgentTurnWakeupPayload, resumed?: ResumedApprovalOwner,
 ): Promise<ReviewedFillWakeDisposition> {
   if (!validIdentity(identity)) return "blocked"
   await client.query("SELECT set_config($1,$2,true)", ["app.user_id", identity.userId])
@@ -130,7 +130,11 @@ export async function readReviewedFillWakeDisposition(
     if (!dependency || !authorizedTask(task) || (root.status !== "waiting" && root.status !== "running")) return "blocked"
     const proof = await readSettledApprovedFillDependencyPark(client, { ...identity, jobId: String(task.jobId) }, root.result)
     // A settled child Wait proves dependency identity only, not a submitted application outcome.
-    return proof && proof.stepCount === dependency.stepCount && proof.toolCallCount === dependency.toolCallCount ? "parked" : "blocked"
+    if (!proof || proof.stepCount !== dependency.stepCount || proof.toolCallCount !== dependency.toolCallCount) return "blocked"
+    if (resumed) return (await canResumeApprovedDependencyWake(client, identity)
+      && matchesResumedApprovalOwner(root, identity, resumed)) ? "ordinary" : "blocked"
+    if (!matchesPendingApprovedDependencyWake(root, identity, wake)) return "parked"
+    return await canResumeApprovedDependencyWake(client, identity) ? "approved_resume" : "parked"
   }
   if (root.status !== "running" && root.status !== "waiting_for_user") return "blocked"
   if (authorizedTask(task)) return root.result === null || ordinaryApprovalResult(root.result, identity.approvalId) ? "ordinary" : "blocked"
