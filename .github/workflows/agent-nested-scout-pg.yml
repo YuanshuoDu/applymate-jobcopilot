@@ -65,6 +65,14 @@ jobs:
           test "$AGENT_TURN_REDIS_TEST_DISPOSABLE" = "true"
           test "$AGENT_TURN_REDIS_TEST_URL" = "redis://127.0.0.1:6379/15"
           test "$REDIS_URL" = "$AGENT_TURN_REDIS_TEST_URL"
+      - name: Prepare the candidate role before fresh-schema migrations
+        env:
+          CI: "true"
+          DATABASE_URL: postgresql://nested_fixture:nested_fixture_only@127.0.0.1:5432/applymate_nested_delegation_ci
+          AGENT_RUNTIME_PG_TEST_URL: postgresql://nested_fixture:nested_fixture_only@127.0.0.1:5432/applymate_nested_delegation_ci
+          AGENT_RUNTIME_PG_TEST_DISPOSABLE: "true"
+          AGENT_RUNTIME_PG_TEST_REQUIRED: "true"
+        run: pnpm --filter @jobcopilot/worker exec node "$GITHUB_WORKSPACE/.github/scripts/prepare-root-wait-candidate-role-preflight.mjs"
       - name: Apply existing migrations
         run: pnpm --filter @jobcopilot/web exec prisma migrate deploy --schema prisma/schema.prisma
       - name: Generate Prisma client

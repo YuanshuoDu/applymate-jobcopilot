@@ -5,6 +5,7 @@ import { failRootBudgetWait, hasExactRootBudgetWaitBinding, lockRootBudgetWaitSc
   outcomeFromRootBudgetWaitRow, rootBudgetWaitDate, validateRootBudgetWaitAnchor,
   withRootBudgetWaitTransaction, type RootBudgetWaitPool, type RootBudgetWaitRow } from "./root-budget-wait-db.js"
 import { completeRootBudgetWaitStep, resumeRootBudgetWaitTurn } from "./root-budget-wait-handoff.js"
+import { rootBudgetWaitDiscoveryCandidateMatches, type RootBudgetWaitDiscoveredCandidate } from "./root-budget-wait-discovery-candidate.js"
 
 type Queryable = Pick<pg.PoolClient, "query">
 type DbRow = Record<string, unknown>
@@ -105,10 +106,19 @@ export function planRootBudgetWaitResolution(input: { priorStatus: "closed" | "i
 
 export type RootBudgetWaitResolution = Readonly<{ waitId: string; status: RootBudgetWaitStatus; outcome: RootBudgetWaitOutcome | null; dispatched: boolean }>
 /** Resolves only a persisted server wait; no model tool-call item or user-visible free text is created. */
-export async function resolveRootBudgetWait(input: { pool: RootBudgetWaitPool; userId: string; sessionId: string; waitId: string; now: Date }): Promise<RootBudgetWaitResolution> {
+export async function resolveRootBudgetWait(input: { pool: RootBudgetWaitPool; userId: string; sessionId: string; waitId: string; now: Date;
+  expectedCandidate?: RootBudgetWaitDiscoveredCandidate }): Promise<RootBudgetWaitResolution> {
   if (![input.userId, input.sessionId, input.waitId].every(text) || !(input.now instanceof Date) || !Number.isFinite(input.now.getTime())) failRootBudgetWait("wait_invalid")
   return withRootBudgetWaitTransaction(input.pool, input.userId, async client => {
     const { session, turn, root, wait } = await lockRootBudgetWaitScope(client, input)
+    if (input.expectedCandidate) {
+      // Read the immutable insert generation only after Session → Turn → Root → Wait locks.
+      const identity = await client.query<{ discoverySequence: unknown }>(`SELECT discovery_sequence::text AS "discoverySequence"
+        FROM root_wait_discovery.wait_sequences WHERE wait_id = $1 AND user_id = $2`, [wait.id, wait.userId])
+      const discoverySequence = identity.rows.length === 1 ? identity.rows[0]?.discoverySequence : null
+      if (typeof discoverySequence !== "string"
+        || !rootBudgetWaitDiscoveryCandidateMatches(input.expectedCandidate, { ...wait, discoverySequence })) failRootBudgetWait("wait_invalid")
+    }
     const targets = parseRootBudgetWaitTargetTaskIds(wait.targetTaskIds), matched = targets && parseRootBudgetWaitMatchedTaskIds(wait.matchedTaskIds, targets)
     if (!targets || !matched) failRootBudgetWait()
     if (wait.status !== "waiting") {

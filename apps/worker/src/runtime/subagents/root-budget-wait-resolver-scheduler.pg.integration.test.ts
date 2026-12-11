@@ -1,10 +1,13 @@
 import { randomUUID } from "node:crypto"
 
-import { Pool, type PoolClient } from "pg"
+import { Pool } from "pg"
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
 
 import type { RootBudgetWaitPool } from "./root-budget-wait-db.js"
-import { postgresRootBudgetWaitScanCapability, reconcileRootBudgetWaits } from "./root-budget-wait-resolver-scheduler.js"
+import { resolveRootBudgetWait } from "./root-budget-wait-resolver.js"
+import { reconcileRootBudgetWaits } from "./root-budget-wait-resolver-scheduler.js"
+import type { RootBudgetWaitDiscovery } from "./root-budget-wait-discovery-capability.js"
+import type { RootBudgetWaitDiscoveredCandidate, RootBudgetWaitDiscoveryPage } from "./root-budget-wait-discovery-candidate.js"
 
 const DATABASE = "applymate_agent_brain_ci"
 function disposableUrl(): string | null {
@@ -63,53 +66,15 @@ async function seed(owner: "one" | "two", status: Seed["status"]): Promise<Seed>
   return { ...value, status }
 }
 
-const SCANNER_READ_TABLES = ["agent_sessions", "agent_turns", "sub_agent_tasks", "agent_steps", "agent_root_budget_waits",
-  "agent_root_budget_wait_bindings", "agent_items", "agent_events", "agent_outbox"]
-const SCANNER_LOCK_TABLES = SCANNER_READ_TABLES
-function ident(value: string): string { return `"${value.replaceAll('"', '""')}"` }
-function rolePool(database: Pool, roleName: string): { pool: RootBudgetWaitPool; waitForRelease(): Promise<void> } {
-  let releasePromise: Promise<void> = Promise.resolve()
-  const scoped: RootBudgetWaitPool = { async connect(): Promise<PoolClient> {
-    const client = await database.connect()
-    await client.query(`SET ROLE ${ident(roleName)}`)
-    const release = client.release.bind(client)
-    client.release = error => {
-      releasePromise = client.query("RESET ROLE").then(() => release(error), resetError => {
-        release(resetError instanceof Error ? resetError : new Error("Temporary scanner role reset failed"))
-        throw resetError
-      })
-    }
-    return client
-  } }
-  return { pool: scoped, waitForRelease: () => releasePromise }
+const token = "123e4567-e89b-42d3-a456-426614174000"
+function discovered(value: Seed): RootBudgetWaitDiscoveredCandidate {
+  return { delivery: "fresh", protocolVersion: 1, waitId: value.waitId, discoverySequence: "1", userId: value.userId, sessionId: value.sessionId, turnId: value.turnId,
+    rootTaskId: value.rootTaskId, stepId: value.waitStepId }
 }
-async function grantScannerRole(database: Pool, roleName: string, completeWaitUpdates: boolean): Promise<void> {
-  const role = ident(roleName), tables = (values: readonly string[]) => values.map(ident).join(", ")
-  await database.query(`GRANT ${role} TO CURRENT_USER`)
-  await database.query(`GRANT USAGE ON SCHEMA public TO ${role}`)
-  await database.query(`GRANT SELECT ON TABLE ${tables(SCANNER_READ_TABLES)} TO ${role}`)
-  await database.query(`GRANT UPDATE ON TABLE ${tables(SCANNER_LOCK_TABLES.filter(table => table !== "agent_root_budget_waits"))} TO ${role}`)
-  if (completeWaitUpdates) {
-    await database.query(`GRANT UPDATE ON TABLE "agent_root_budget_waits" TO ${role}`)
-  } else {
-    await database.query(`GRANT UPDATE ("status", "matchedTaskIds", "errorCode", "resolvedAt", "updatedAt", "suspendedAt") ON TABLE "agent_root_budget_waits" TO ${role}`)
-  }
-  await database.query(`GRANT INSERT ON TABLE "agent_events", "agent_outbox" TO ${role}`)
-  await database.query(`GRANT EXECUTE ON FUNCTION public.agent_root_budget_wait_string_array_valid(JSONB, INTEGER, INTEGER) TO ${role}`)
-  await database.query(`GRANT EXECUTE ON FUNCTION public.agent_root_budget_wait_matched_ids_valid(JSONB, JSONB) TO ${role}`)
-  await database.query(`GRANT EXECUTE ON FUNCTION public.agent_root_budget_wait_consumed_input_ids_valid(JSONB) TO ${role}`)
-}
-async function withRole<T>(database: Pool, roleName: string, work: (client: PoolClient) => Promise<T>): Promise<T> {
-  const client = await database.connect()
-  try { await client.query(`SET ROLE ${ident(roleName)}`); return await work(client) }
-  finally { await client.query("RESET ROLE"); client.release() }
-}
-async function cleanupRoles(database: Pool, roleNames: readonly string[]): Promise<void> {
-  for (const roleName of [...roleNames].reverse()) {
-    const role = ident(roleName)
-    await database.query(`DROP OWNED BY ${role}`)
-    await database.query(`DROP ROLE IF EXISTS ${role}`)
-  }
+function discovery(candidates: readonly RootBudgetWaitDiscoveredCandidate[]): RootBudgetWaitDiscovery {
+  const page: RootBudgetWaitDiscoveryPage = { status: "claimed", capacityLimited: false, leaseToken: token, candidates }
+  return { verify: async () => true, claimPage: async () => page, renewPage: async () => true,
+    completeCandidate: async () => true, deferCandidate: async () => true, acknowledgePage: async () => true }
 }
 
 describePg("root budget wait resolver scheduler on disposable PostgreSQL", () => {
@@ -119,44 +84,28 @@ describePg("root budget wait resolver scheduler on disposable PostgreSQL", () =>
     await pool?.end()
   })
 
-  it("discovers cross-session Wait scopes and replays ready-before-handoff rows after cursor wrap without claiming dispatch", async () => {
+  it("passes one exact candidate per owner through the normal resolver seam without claiming dispatch", async () => {
     const first = await seed("one", "ready")
     seeds.push(first)
     const second = await seed("two", "waiting")
     seeds.push(second)
-    const seen: Array<{ userId: string; sessionId: string; waitId: string }> = []
+    const seen: Array<{ candidate: RootBudgetWaitDiscoveredCandidate; userId: string; sessionId: string; waitId: string }> = []
+    const fakePage = discovery([discovered(first), discovered(second)])
     const run = () => reconcileRootBudgetWaits(pool as unknown as RootBudgetWaitPool, { enabled: true, batchSize: 100,
-      capability: postgresRootBudgetWaitScanCapability, resolve: async input => {
-        seen.push({ userId: input.userId, sessionId: input.sessionId, waitId: input.waitId })
+      discovery: fakePage, resolve: async input => {
+        seen.push({ candidate: input.expectedCandidate!, userId: input.userId, sessionId: input.sessionId, waitId: input.waitId })
         return { waitId: input.waitId, status: input.waitId === first.waitId ? "ready" : "waiting", outcome: null, dispatched: false }
       } })
     const firstReport = await run()
     expect(firstReport.status).toBe("scanned")
-    expect(seen).toEqual(expect.arrayContaining([
-      { userId: first.userId, sessionId: first.sessionId, waitId: first.waitId },
-      { userId: second.userId, sessionId: second.sessionId, waitId: second.waitId },
-    ]))
-    const firstCounts = new Map([first, second].map(value => [value.waitId, seen.filter(row => row.waitId === value.waitId).length]))
-    expect(firstCounts.get(first.waitId)).toBeGreaterThan(0)
-    expect(firstCounts.get(second.waitId)).toBeGreaterThan(0)
+    expect(seen).toEqual([
+      { candidate: discovered(first), userId: first.userId, sessionId: first.sessionId, waitId: first.waitId },
+      { candidate: discovered(second), userId: second.userId, sessionId: second.sessionId, waitId: second.waitId },
+    ])
     expect(firstReport.dispatched).toBe(0)
-
-    const candidateCount = await pool!.query<{ count: string }>(`SELECT COUNT(*)::text AS "count" FROM "agent_turns" AS turn
-      JOIN LATERAL (SELECT "id", "taskId", "attempt", "status" FROM "agent_steps" WHERE "turnId" = turn."id"
-        AND "sessionId" = turn."sessionId" AND "taskId" = turn."rootTaskId" ORDER BY "ordinal" DESC LIMIT 1) AS step ON true
-      WHERE turn."rootTaskId" IS NOT NULL AND step."attempt" = 1 AND step."status" = 'waiting_for_dependency'`)
-    const pages = Math.ceil(Number(candidateCount.rows[0]?.count ?? 0) / 100) + 2
-    for (let index = 0; index < pages && [first, second].some(value => seen.filter(row => row.waitId === value.waitId).length < 2); index += 1) await run()
-    for (const fixture of [first, second]) expect(seen.filter(row => row.waitId === fixture.waitId).length).toBeGreaterThanOrEqual(2)
-    const cursors = await pool!.query<{ payload: Record<string, unknown> }>(`SELECT "payload" FROM "agent_outbox"
-      WHERE "topic" = 'agent.root-budget-wait.scan-cursor' AND "idempotencyKey" = 'root-budget-wait-scan-cursor:v1'`)
-    expect(cursors.rows).toHaveLength(1)
-    expect(Object.keys(cursors.rows[0]!.payload).sort()).toEqual(["afterTurnId", "leaseExpiresAt", "leaseOwnerId", "leaseToken", "protocolVersion"])
-    expect(JSON.stringify(cursors.rows[0]!.payload)).not.toContain(first.userId)
-    expect(JSON.stringify(cursors.rows[0]!.payload)).not.toContain(second.userId)
   })
 
-  it("rejects the NOLOGIN NOBYPASSRLS candidate role before attempting global discovery", async () => {
+  it("keeps RLS tenant visibility and rejects a mismatched database candidate despite a forged GUC", async () => {
     const first = await seed("one", "ready")
     seeds.push(first)
     const second = await seed("two", "waiting")
@@ -165,11 +114,6 @@ describePg("root budget wait resolver scheduler on disposable PostgreSQL", () =>
       FROM pg_roles WHERE "rolname" = 'applymate_candidate'`)
     expect(role.rows).toEqual([{ superuser: false, bypassRls: false }])
     const candidatePool = new Pool({ connectionString: url!, max: 1 })
-    const scopedPool = { async connect() {
-      const client = await candidatePool.connect()
-      await client.query("SET ROLE applymate_candidate")
-      return { query: client.query.bind(client), release: () => { void client.query("RESET ROLE").finally(() => client.release()) } }
-    } } as unknown as RootBudgetWaitPool
     try {
       const probe = await candidatePool.connect()
       let transactionOpen = false
@@ -190,55 +134,27 @@ describePg("root budget wait resolver scheduler on disposable PostgreSQL", () =>
         expect(visibleWaits.rows).toEqual([{ id: first.waitId, userId: first.userId }])
         await probe.query("ROLLBACK")
         transactionOpen = false
-        expect(await postgresRootBudgetWaitScanCapability.verify(probe)).toBe(false)
       } finally {
         if (transactionOpen) await probe.query("ROLLBACK").catch(() => undefined)
         await probe.query("RESET ROLE")
         probe.release()
       }
-      const result = await reconcileRootBudgetWaits(scopedPool, { enabled: true, capability: postgresRootBudgetWaitScanCapability })
-      expect(result).toMatchObject({ status: "unavailable", scanned: 0 })
+      const forgedPool = { async connect() {
+        const client = await candidatePool.connect()
+        await client.query("SET ROLE applymate_candidate")
+        await client.query("SELECT set_config('app.user_id', $1, false)", [second.userId])
+        return client
+      } } as unknown as RootBudgetWaitPool
+      await expect(resolveRootBudgetWait({ pool: forgedPool, userId: first.userId, sessionId: first.sessionId, waitId: first.waitId,
+        expectedCandidate: { ...discovered(first), userId: second.userId }, now: new Date() })).rejects.toMatchObject({ code: "wait_invalid" })
+      const state = await pool!.query<{ status: string }>(`SELECT "status" FROM "agent_root_budget_waits" WHERE "id" = $1`, [first.waitId])
+      expect(state.rows).toEqual([{ status: "ready" }])
     } finally { await candidatePool.end() }
   })
 
-  it("rejects a globally trusted scanner missing a resolver write column and accepts complete grants", async () => {
-    const suffix = randomUUID().replaceAll("-", "")
-    const partialRole = `rbw_scan_${suffix}_partial`, completeRole = `rbw_scan_${suffix}_complete`
-    const roles: string[] = []
-    try {
-      const scanFixture = await seed("one", "waiting")
-      seeds.push(scanFixture)
-      await pool!.query(`CREATE ROLE ${ident(partialRole)} NOLOGIN BYPASSRLS`)
-      roles.push(partialRole)
-      await grantScannerRole(pool!, partialRole, false)
-      const partialIdentity = await withRole(pool!, partialRole, async client => (await client.query(`SELECT
-        has_table_privilege(current_user, 'public.agent_turns', 'SELECT') AS "globalSelect",
-        has_column_privilege(current_user, 'public.agent_root_budget_waits', 'result', 'UPDATE') AS "waitResultUpdate",
-        (SELECT rolbypassrls FROM pg_roles WHERE rolname = current_user) AS "bypassRls",
-        row_security_active('public.agent_turns'::regclass) AS "globalRlsActive"`)).rows[0])
-      expect(partialIdentity).toEqual({ globalSelect: true, waitResultUpdate: false, bypassRls: true, globalRlsActive: false })
-      await withRole(pool!, partialRole, async client => expect(await postgresRootBudgetWaitScanCapability.verify(client)).toBe(false))
-      const partialScopedPool = rolePool(pool!, partialRole)
-      let partialReport: Awaited<ReturnType<typeof reconcileRootBudgetWaits>> | undefined
-      try {
-        partialReport = await reconcileRootBudgetWaits(partialScopedPool.pool, { enabled: true,
-          capability: postgresRootBudgetWaitScanCapability })
-      } finally { await partialScopedPool.waitForRelease() }
-      expect(partialReport).toMatchObject({ status: "unavailable", scanned: 0, resolved: 0, dispatched: 0 })
-
-      await pool!.query(`CREATE ROLE ${ident(completeRole)} NOLOGIN BYPASSRLS`)
-      roles.push(completeRole)
-      await grantScannerRole(pool!, completeRole, true)
-      await withRole(pool!, completeRole, async client => expect(await postgresRootBudgetWaitScanCapability.verify(client)).toBe(true))
-      const completeScopedPool = rolePool(pool!, completeRole)
-      let completeReport: Awaited<ReturnType<typeof reconcileRootBudgetWaits>> | undefined
-      try {
-        completeReport = await reconcileRootBudgetWaits(completeScopedPool.pool, { enabled: true, batchSize: 1,
-          capability: postgresRootBudgetWaitScanCapability, resolve: async input => ({
-            waitId: input.waitId, status: "waiting", outcome: null, dispatched: false,
-          }) })
-      } finally { await completeScopedPool.waitForRelease() }
-      expect(completeReport).toMatchObject({ status: "scanned", scanned: 1, failed: 0, dispatched: 0 })
-    } finally { await cleanupRoles(pool!, roles) }
+  it("keeps the legacy global scan path closed when no private discovery capability is supplied", async () => {
+    const resolve = async () => { throw new Error("must not resolve without trusted discovery") }
+    const result = await reconcileRootBudgetWaits(pool as unknown as RootBudgetWaitPool, { enabled: true, resolve: resolve as never })
+    expect(result).toMatchObject({ status: "unavailable", scanned: 0, resolved: 0, dispatched: 0 })
   })
 })

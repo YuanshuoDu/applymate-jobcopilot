@@ -41,6 +41,8 @@ jobs:
       - uses: actions/setup-node@v4
         with: { node-version: 20, cache: pnpm }
       - run: pnpm install --frozen-lockfile
+      - name: Test the disposable candidate-role migration preflight
+        run: node --test .github/scripts/prepare-root-wait-candidate-role-preflight.test.mjs .github/scripts/verify-root-wait-discovery-report.test.mjs
       - name: Run workspace tests
         # The full Playwright suite runs with Chromium in e2e.yml.
         run: pnpm --filter web exec prisma generate && pnpm test
@@ -76,6 +78,14 @@ jobs:
       - uses: actions/setup-node@v4
         with: { node-version: 20, cache: pnpm }
       - run: pnpm install --frozen-lockfile
+      - name: Prepare the candidate role before fresh-schema migrations
+        env:
+          CI: "true"
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          AGENT_RUNTIME_PG_TEST_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          AGENT_RUNTIME_PG_TEST_DISPOSABLE: "true"
+          AGENT_RUNTIME_PG_TEST_REQUIRED: "true"
+        run: pnpm --filter @jobcopilot/worker exec node "$GITHUB_WORKSPACE/.github/scripts/prepare-root-wait-candidate-role-preflight.mjs"
       - name: Apply existing migrations to the disposable PostgreSQL service
         env:
           DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
@@ -177,6 +187,14 @@ jobs:
         with: { node-version: 20, cache: pnpm }
       - name: Install dependencies before the isolated run
         run: pnpm install --frozen-lockfile
+      - name: Prepare the candidate role before fresh-schema migrations
+        env:
+          CI: "true"
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          AGENT_RUNTIME_PG_TEST_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          AGENT_RUNTIME_PG_TEST_DISPOSABLE: "true"
+          AGENT_RUNTIME_PG_TEST_REQUIRED: "true"
+        run: pnpm --filter @jobcopilot/worker exec node "$GITHUB_WORKSPACE/.github/scripts/prepare-root-wait-candidate-role-preflight.mjs"
       - name: Apply migrations to the disposable PostgreSQL service
         env:
           DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
@@ -556,38 +574,14 @@ jobs:
         with: { node-version: 20, cache: pnpm }
       - run: pnpm install --frozen-lockfile
       - &prepare-agent-runtime-candidate-role
-        name: Prepare the candidate role before the token-ledger migration
+        name: Prepare the candidate role before fresh-schema migrations
         env:
+          CI: "true"
           DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
-        run: |
-          test "$DATABASE_URL" = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci"
-          pnpm --filter @jobcopilot/worker exec node - <<'NODE'
-          const { readFileSync } = require("node:fs")
-          const { Client } = require("pg")
-          const { resolve } = require("node:path")
-          const grants = readFileSync(resolve(process.env.GITHUB_WORKSPACE, "apps/web/prisma/rls/role-grants.sql"), "utf8")
-          const roleBlock = grants.match(/DO \$\$[\s\S]*?CREATE ROLE applymate_candidate[\s\S]*?END \$\$;/)?.[0]
-          const membership = grants.match(/^GRANT applymate_candidate TO CURRENT_USER;$/m)?.[0]
-          const schemaUsage = grants.match(/^GRANT USAGE ON SCHEMA public TO applymate_candidate;$/m)?.[0]
-          if (!roleBlock || !membership || !schemaUsage) throw new Error("Could not find the minimal candidate role setup in role-grants.sql")
-          async function main() {
-            const client = new Client({ connectionString: process.env.DATABASE_URL })
-            await client.connect()
-            try {
-              await client.query("BEGIN")
-              await client.query(roleBlock)
-              await client.query(membership)
-              await client.query(schemaUsage)
-              await client.query("COMMIT")
-            } catch (error) {
-              await client.query("ROLLBACK").catch(() => undefined)
-              throw error
-            } finally {
-              await client.end()
-            }
-          }
-          main().catch(error => { console.error(error); process.exitCode = 1 })
-          NODE
+          AGENT_RUNTIME_PG_TEST_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          AGENT_RUNTIME_PG_TEST_DISPOSABLE: "true"
+          AGENT_RUNTIME_PG_TEST_REQUIRED: "true"
+        run: pnpm --filter @jobcopilot/worker exec node "$GITHUB_WORKSPACE/.github/scripts/prepare-root-wait-candidate-role-preflight.mjs"
       - &apply-agent-runtime-migrations
         name: Apply existing migrations to the disposable PostgreSQL service
         env:
@@ -799,6 +793,12 @@ jobs:
           }
           main().catch(error => { console.error(error); process.exitCode = 1 })
           NODE
+      - name: Prepare the candidate role before task wait RLS migrations
+        env:
+          CI: "true"
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_wait_rls_ci
+          WAIT_RLS_ADMIN_URL: postgresql://postgres:postgres@127.0.0.1:5432/postgres
+        run: pnpm --filter @jobcopilot/worker exec node "$GITHUB_WORKSPACE/.github/scripts/prepare-root-wait-candidate-role-preflight.mjs"
       - name: Migrate the isolated task wait RLS database
         env:
           DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_wait_rls_ci
@@ -1588,6 +1588,20 @@ jobs:
           }
           console.log("Verified all six Root budget process restart witnesses passed without skips.")
           NODE
+      - name: Verify restricted Root Wait discovery roles and leases on disposable PostgreSQL
+        run: |
+          set -euo pipefail
+          test "$CI" = "true"
+          test "$DATABASE_URL" = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci"
+          test "$AGENT_RUNTIME_PG_TEST_URL" = "$DATABASE_URL"
+          test "$AGENT_RUNTIME_PG_TEST_DISPOSABLE" = "true"
+          test "$AGENT_RUNTIME_PG_TEST_REQUIRED" = "true"
+          RESULT_PATH="$RUNNER_TEMP/root-wait-discovery-vitest.json"
+          test ! -e "$RESULT_PATH"
+          pnpm --filter @jobcopilot/worker exec vitest run --no-file-parallelism \
+            src/runtime/subagents/root-budget-wait-production.pg.integration.test.ts \
+            --reporter=default --reporter=json --outputFile.json="$RESULT_PATH"
+          node .github/scripts/verify-root-wait-discovery-report.mjs "$RESULT_PATH"
   agent-native-v3-restart:
     name: Native v3 Objective history restart on disposable PostgreSQL and Redis
     runs-on: ubuntu-24.04
@@ -1698,9 +1712,9 @@ jobs:
               "resolver wins the Session row-lock queue and duplicate resolution creates no second dispatch",
             ])],
             ["root-budget-wait-resolver-scheduler.pg.integration.test.ts", new Set([
-              "discovers cross-session Wait scopes and replays ready-before-handoff rows after cursor wrap without claiming dispatch",
-              "rejects the NOLOGIN NOBYPASSRLS candidate role before attempting global discovery",
-              "rejects a globally trusted scanner missing a resolver write column and accepts complete grants",
+              "passes one exact candidate per owner through the normal resolver seam without claiming dispatch",
+              "keeps RLS tenant visibility and rejects a mismatched database candidate despite a forged GUC",
+              "keeps the legacy global scan path closed when no private discovery capability is supplied",
             ])],
           ])
           const suites = Array.isArray(report?.testResults) ? report.testResults : []
@@ -1808,6 +1822,14 @@ jobs:
           test "$CUSTOM_AGENT_ROLE_PG_TEST_URL" = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_custom_agent_role_ci"
           test "$CUSTOM_AGENT_ROLE_PG_TEST_DISPOSABLE" = "true"
           test "$CUSTOM_AGENT_ROLE_PG_TEST_REQUIRED" = "true"
+      - name: Prepare the candidate role before fresh-schema migrations
+        env:
+          CI: "true"
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_custom_agent_role_ci
+          CUSTOM_AGENT_ROLE_PG_TEST_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_custom_agent_role_ci
+          CUSTOM_AGENT_ROLE_PG_TEST_DISPOSABLE: "true"
+          CUSTOM_AGENT_ROLE_PG_TEST_REQUIRED: "true"
+        run: pnpm --filter @jobcopilot/worker exec node "$GITHUB_WORKSPACE/.github/scripts/prepare-root-wait-candidate-role-preflight.mjs"
       - name: Apply all migrations to the fresh disposable PostgreSQL database
         env:
           DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_custom_agent_role_ci

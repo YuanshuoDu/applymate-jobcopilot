@@ -12,7 +12,9 @@ import { createCoordinationTools } from "../runtime/tools/coordination-tools.js"
 import { createCanonicalPolicy } from "../runtime/policy/canonical-policy.js"
 import { createPgDurableWaitPort } from "../runtime/subagents/durable-wait-store.js"
 import { reconcileDurableWaits, startDurableWaitResolver } from "../runtime/subagents/durable-wait-resolver.js"
-import { postgresRootBudgetWaitScanCapability, startRootBudgetWaitResolver, type RootBudgetWaitScanReport } from "../runtime/subagents/root-budget-wait-resolver-scheduler.js"
+import { startRootBudgetWaitResolver, type RootBudgetWaitScanReport } from "../runtime/subagents/root-budget-wait-resolver-scheduler.js"
+import { ROOT_BUDGET_WAIT_DISCOVERY_ENABLED_ENV } from "../runtime/subagents/root-budget-wait-discovery-pool.js"
+import type { RootBudgetWaitDiscovery } from "../runtime/subagents/root-budget-wait-discovery-capability.js"
 import { ROOT_CHILD_STEP_BUDGET_ENABLED_ENV } from "../runtime/turns/turn-engine-root-step-reservations.js"
 import type { createSubagentQueue } from "./subagent-queue.js"
 import { runTurnJob, type createTurnQueue, type TurnExecutor } from "../runtime/turns/turn-queue.js"
@@ -602,6 +604,7 @@ describe("private owner-history bootstrap registration", () => {
 describe("production Worker bootstrap", () => {
   it("keeps Root budget wait scanning and its new-table access off by default", async () => {
     vi.stubEnv(ROOT_CHILD_STEP_BUDGET_ENABLED_ENV, "false")
+    vi.stubEnv(ROOT_BUDGET_WAIT_DISCOVERY_ENABLED_ENV, "false")
     const pool = { connect: vi.fn() }, resolverFactory = vi.fn()
     const bootstrap = await createProductionWorkerBootstrap({
       pool, runtime: runtime([]),
@@ -615,13 +618,33 @@ describe("production Worker bootstrap", () => {
     await bootstrap.close()
   })
 
+  it("fails closed when Root shared-step budget is enabled without the dedicated scanner opt-in", async () => {
+    vi.stubEnv(ROOT_CHILD_STEP_BUDGET_ENABLED_ENV, "true")
+    vi.stubEnv(ROOT_BUDGET_WAIT_DISCOVERY_ENABLED_ENV, "false")
+    const events: string[] = [], discoveryFactory = vi.fn()
+    const turnQueueFactory = vi.fn()
+    await expect(createProductionWorkerBootstrap({
+      pool: { connect: vi.fn() }, runtime: runtime(events), turnQueueFactory: turnQueueFactory as never,
+      turnRecoveryFactory: vi.fn(() => ({ close: vi.fn(async () => undefined) })) as never,
+      rootBudgetWaitDiscoveryFactory: discoveryFactory as never,
+    })).rejects.toThrow("canonical_root_budget_wait_discovery_disabled")
+    expect(discoveryFactory).not.toHaveBeenCalled()
+    expect(turnQueueFactory).not.toHaveBeenCalled()
+    expect(events).toEqual(["runtime.close"])
+  })
+
   it("starts the scanner with the verified PostgreSQL capability, logs only fixed safe fields, and drains it", async () => {
     vi.stubEnv(ROOT_CHILD_STEP_BUDGET_ENABLED_ENV, "true")
+    vi.stubEnv(ROOT_BUDGET_WAIT_DISCOVERY_ENABLED_ENV, "true")
     const events: string[] = [], warning = vi.spyOn(console, "warn").mockImplementation(() => undefined)
     const result: RootBudgetWaitScanReport = { status: "unavailable", errorCode: "root_budget_wait_scan_unavailable",
       scanned: 0, resolved: 0, dispatched: 0, failed: 0 }
     const scheduler = { runNow: vi.fn(async () => { events.push("resolver.run"); return result }),
       close: vi.fn(async () => { events.push("resolver.close") }) }
+    const discovery: RootBudgetWaitDiscovery = { verify: vi.fn(async () => false), claimPage: vi.fn(async () => null),
+      renewPage: vi.fn(async () => false), completeCandidate: vi.fn(async () => false), deferCandidate: vi.fn(async () => false),
+      acknowledgePage: vi.fn(async () => false) }
+    const discoveryRuntime = { discovery, close: vi.fn(async () => { events.push("discovery.close") }) }
     let schedulerOptions: Parameters<typeof startRootBudgetWaitResolver>[1] | undefined
     const resolverFactory = vi.fn((_pool: Parameters<typeof startRootBudgetWaitResolver>[0], options: Parameters<typeof startRootBudgetWaitResolver>[1]) => {
       schedulerOptions = options
@@ -631,40 +654,49 @@ describe("production Worker bootstrap", () => {
     const bootstrap = await createProductionWorkerBootstrap({
       pool: { connect: vi.fn() }, runtime: runtime(events), turnQueueFactory,
       turnRecoveryFactory: vi.fn(() => ({ close: vi.fn(async () => undefined) })) as never,
+      rootBudgetWaitDiscoveryFactory: vi.fn(() => discoveryRuntime) as never,
       rootBudgetWaitResolverFactory: resolverFactory,
     }).catch(error => error)
 
     expect(bootstrap).toBeInstanceOf(Error)
     expect((bootstrap as Error).message).toBe("canonical_root_budget_wait_resolver_unavailable")
     expect(resolverFactory).toHaveBeenCalledOnce()
-    expect(schedulerOptions).toMatchObject({ enabled: true, capability: postgresRootBudgetWaitScanCapability })
+    expect(schedulerOptions).toMatchObject({ enabled: true, discovery })
     expect(schedulerOptions?.onReport).toEqual(expect.any(Function))
     schedulerOptions?.onReport?.({ ...result, turnId: "private-turn", userId: "private-user" } as RootBudgetWaitScanReport)
     expect(JSON.stringify(warning.mock.calls)).not.toContain("private-turn")
     expect(JSON.stringify(warning.mock.calls)).not.toContain("private-user")
-    expect(events).toEqual(["resolver.run", "resolver.close", "runtime.close"])
+    expect(events).toEqual(["resolver.run", "resolver.close", "discovery.close", "runtime.close"])
     expect(scheduler.close).toHaveBeenCalledOnce()
+    expect(discoveryRuntime.close).toHaveBeenCalledOnce()
     expect(turnQueueFactory).not.toHaveBeenCalled()
     warning.mockRestore()
   })
 
   it("closes a running Root budget wait scanner during normal Worker shutdown", async () => {
     vi.stubEnv(ROOT_CHILD_STEP_BUDGET_ENABLED_ENV, "true")
+    vi.stubEnv(ROOT_BUDGET_WAIT_DISCOVERY_ENABLED_ENV, "true")
     const events: string[] = [], scheduler = {
       runNow: vi.fn(async () => ({ status: "scanned" as const, errorCode: null, scanned: 0, resolved: 0, dispatched: 0, failed: 0 })),
       close: vi.fn(async () => { events.push("resolver.close") }),
     }
+    const discovery: RootBudgetWaitDiscovery = { verify: vi.fn(async () => true), claimPage: vi.fn(async () => null),
+      renewPage: vi.fn(async () => false), completeCandidate: vi.fn(async () => false), deferCandidate: vi.fn(async () => false),
+      acknowledgePage: vi.fn(async () => false) }
+    const discoveryRuntime = { discovery, close: vi.fn(async () => { events.push("discovery.close") }) }
     const resolverFactory = vi.fn(() => scheduler) as unknown as Parameters<typeof createProductionWorkerBootstrap>[0]["rootBudgetWaitResolverFactory"]
     const bootstrap = await createProductionWorkerBootstrap({
       pool: { connect: vi.fn() }, runtime: runtime(events),
       turnQueueFactory: vi.fn(() => ({ queue: { add: vi.fn() }, worker: {}, active: { size: 0, values: () => [] }, close: vi.fn() })) as never,
       turnRecoveryFactory: vi.fn(() => ({ close: vi.fn(async () => { events.push("turn.recovery.close") }) })) as never,
+      rootBudgetWaitDiscoveryFactory: vi.fn(() => discoveryRuntime) as never,
       rootBudgetWaitResolverFactory: resolverFactory,
     })
 
     await bootstrap.close()
-    expect(events).toEqual(["resolver.close", "turn.recovery.close", "manager.shutdown", "runtime.close"])
+    expect(events).toEqual(["resolver.close", "discovery.close", "turn.recovery.close", "manager.shutdown", "runtime.close"])
     expect(scheduler.close).toHaveBeenCalledOnce()
+    expect(discoveryRuntime.close).toHaveBeenCalledOnce()
   })
 
   it("drains the durable Turn dispatch through the bootstrap-owned queue and remains idempotent", async () => {
