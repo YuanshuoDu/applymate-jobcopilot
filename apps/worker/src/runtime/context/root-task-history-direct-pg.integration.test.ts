@@ -1988,10 +1988,11 @@ describePg("direct Root-task history PostgreSQL source validation", () => {
     await observeRootHistoryCaseStage("scheduled_window", "seed", async () => {
       await insertSource(manualSource)
       await insertSource(legacyAutomationSource)
-      await updateCurrentTurn("automation", { goal: objective, successCriteria: criteria, automationRunMode: "manual" })
     })
     await observeRootHistoryCaseStage("scheduled_window", "projection", () =>
       projectSources([manualSource, legacyAutomationSource]))
+    await observeRootHistoryCaseStage("scheduled_window", "seed", () =>
+      updateCurrentTurn("automation", { goal: objective, successCriteria: criteria, automationRunMode: "manual" }))
     try {
       const legacyHistory = await observeRootHistoryCaseStage("scheduled_window", "fallback", () =>
         createPgDirectRootTaskHistoryStore(pool!).load({
