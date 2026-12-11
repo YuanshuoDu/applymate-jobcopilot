@@ -3,9 +3,10 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest"
 import { Pool as PgPool, type PoolClient } from "pg"
 
 import type { LeasePool, TurnJobPayload } from "./lease.js"
-import { claimTurnLease } from "./lease.js"
+import { claimTurnLease, claimTurnLeaseForDispatch, TurnLeaseError } from "./lease.js"
+import { dispatchPendingTurnOutbox, reclaimExpiredTurns } from "./recovery-scanner.js"
 import { ensureQueuedTurnDispatches } from "./recovery-scanner-queue-repair.js"
-import { TURN_DISPATCH_TOPIC, turnDispatchKey, type TurnDispatchQueue } from "./recovery-scanner-common.js"
+import { TURN_DISPATCH_TOPIC, turnDispatchKey, turnJobId, type TurnDispatchQueue } from "./recovery-scanner-common.js"
 import { persistTurnDispatch } from "./recovery-scanner-storage.js"
 
 function disposableTestUrl(): string | null {
@@ -204,6 +205,94 @@ describeWithPostgres("Turn dispatch and claim lock order on disposable PostgreSQ
       unexpectedFailures: [],
     })
   }, 60_000)
+
+  it("fences scanner-reclaimed lease claims to the published outbox generation", async () => {
+    const sessionId = `generation-session-${randomUUID()}`
+    const turnId = `generation-turn-${randomUUID()}`
+    const userId = `generation-user-${randomUUID()}`
+    const oldPayload: TurnJobPayload = { turnId, sessionId, ownerId: "worker-old" }
+    const nextPayload: TurnJobPayload = { turnId, sessionId, ownerId: "worker-current" }
+    await pool.query(`INSERT INTO "${schema}"."agent_sessions" ("id", "userId", "status") VALUES ($1, $2, 'running')`, [sessionId, userId])
+    await pool.query(`INSERT INTO "${schema}"."agent_turns" ("id", "sessionId", "userId", "source", "executionMode") VALUES ($1, $2, $3, 'user', NULL)`, [turnId, sessionId, userId])
+    const scoped = scopedPool(`generation_${randomUUID().slice(0, 8)}`)
+
+    await persistTurnDispatch(scoped, oldPayload)
+    await expect(claimTurnLeaseForDispatch(scoped, oldPayload, 1)).rejects.toMatchObject({ code: "lease_not_available" })
+    const stillPending = await readGenerationState(turnId)
+    expect(stillPending).toMatchObject({ status: "queued", leaseOwnerId: null, attemptCount: 0, publishedAt: null })
+
+    const first = await claimTurnLeaseForDispatch(scoped, oldPayload, 0)
+    expect(first).toMatchObject({ turnId, sessionId, ownerId: oldPayload.ownerId, leaseVersion: 1 })
+    const firstPublished = await readGenerationState(turnId)
+    expect(firstPublished).toMatchObject({ status: "in_progress", leaseOwnerId: oldPayload.ownerId, attemptCount: 1 })
+    expect(firstPublished.publishedAt).not.toBeNull()
+
+    await pool.query(`UPDATE "${schema}"."agent_turns" SET "leaseExpiresAt" = $3
+      WHERE "id" = $1 AND "sessionId" = $2 AND "leaseOwnerId" = $4`,
+    [turnId, sessionId, new Date(Date.now() - 1_000), oldPayload.ownerId])
+    await expect(reclaimExpiredTurns(scoped, new Date(), 1)).resolves.toEqual([
+      { turnId, sessionId, previousLeaseVersion: 1 },
+    ])
+    await persistTurnDispatch(scoped, nextPayload, true)
+    await expect(claimTurnLeaseForDispatch(scoped, oldPayload, 0)).rejects.toBeInstanceOf(TurnLeaseError)
+    await expect(claimTurnLeaseForDispatch(scoped, nextPayload, 1)).rejects.toMatchObject({ code: "lease_not_available" })
+    expect(await readGenerationState(turnId)).toMatchObject({ status: "queued", leaseOwnerId: null, attemptCount: 2, publishedAt: null })
+
+    let publishObservedPending = false
+    const publishedJobs: Array<{ name: string; payload: TurnJobPayload; options: { jobId?: string; attempts?: number } | undefined }> = []
+    const queue: TurnDispatchQueue = {
+      add: async (name, payload, options) => {
+        publishedJobs.push({ name, payload, options })
+        const duringAdd = await readGenerationState(turnId)
+        publishObservedPending = duringAdd.attemptCount === 2 && duringAdd.publishedAt === null
+      },
+    }
+    await expect(dispatchPendingTurnOutbox(scoped, queue)).resolves.toBe(1)
+    expect(publishedJobs).toEqual([{
+      name: "turn", payload: nextPayload, options: { jobId: turnJobId(turnId, 2), attempts: 5 },
+    }])
+    expect(publishObservedPending).toBe(true)
+    expect(await readGenerationState(turnId)).toMatchObject({ status: "queued", leaseOwnerId: null, attemptCount: 3 })
+    expect((await readGenerationState(turnId)).publishedAt).not.toBeNull()
+
+    await expect(claimTurnLeaseForDispatch(scoped, oldPayload, 0)).rejects.toMatchObject({ code: "lease_not_available" })
+    await expect(claimTurnLeaseForDispatch(scoped, nextPayload, 1)).rejects.toMatchObject({ code: "lease_not_available" })
+    expect(await readGenerationState(turnId)).toMatchObject({ status: "queued", leaseOwnerId: null, attemptCount: 3 })
+
+    const duplicateClaims = await Promise.allSettled([
+      claimTurnLeaseForDispatch(scoped, nextPayload, 2),
+      claimTurnLeaseForDispatch(scoped, nextPayload, 2),
+    ])
+    const winners = duplicateClaims.filter((result): result is PromiseFulfilledResult<Awaited<ReturnType<typeof claimTurnLeaseForDispatch>>> => result.status === "fulfilled")
+    const losers = duplicateClaims.filter(result => result.status === "rejected")
+    expect(winners).toHaveLength(1)
+    expect(losers).toHaveLength(1)
+    expect(losers[0]).toMatchObject({ status: "rejected", reason: { code: "lease_not_available" } })
+    const current = winners[0]!.value
+    expect(current).toMatchObject({ ownerId: nextPayload.ownerId, leaseVersion: 2 })
+    const published = await readGenerationState(turnId)
+    expect(published).toMatchObject({ status: "in_progress", leaseOwnerId: nextPayload.ownerId, attemptCount: 3 })
+    expect(published.publishedAt).not.toBeNull()
+
+    await pool.query(`UPDATE "${schema}"."agent_turns" SET "status" = 'queued', "leaseOwnerId" = NULL,
+      "leaseStartedAt" = NULL, "leaseExpiresAt" = NULL WHERE "id" = $1 AND "sessionId" = $2`, [turnId, sessionId])
+    const publishedRetry = await claimTurnLeaseForDispatch(scoped, nextPayload, 2)
+    expect(publishedRetry).toMatchObject({ ownerId: nextPayload.ownerId, leaseVersion: 3 })
+    expect(await readGenerationState(turnId)).toMatchObject({ attemptCount: 3, publishedAt: published.publishedAt })
+
+    async function readGenerationState(id: string) {
+      const result = await pool.query<{ status: string; leaseOwnerId: string | null; attemptCount: number; publishedAt: string | null }>(
+        `SELECT turn."status", turn."leaseOwnerId", dispatch."attemptCount", dispatch."publishedAt"::text AS "publishedAt"
+         FROM "${schema}"."agent_turns" AS turn
+         JOIN "${schema}"."agent_outbox" AS dispatch ON dispatch."aggregateId" = turn."sessionId"
+           AND dispatch."topic" = $2 AND dispatch."idempotencyKey" = $3
+         WHERE turn."id" = $1`,
+        [id, TURN_DISPATCH_TOPIC, turnDispatchKey(id)],
+      )
+      if (result.rows.length !== 1) throw new Error("generation_witness_row_missing")
+      return result.rows[0]!
+    }
+  }, 20_000)
 
   it("re-arms a published queued Turn behind the Session-first dispatch lock without taking the Turn lock first", async () => {
     const sessionId = `repair-session-${randomUUID()}`

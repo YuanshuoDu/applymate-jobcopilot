@@ -6,7 +6,6 @@ vi.mock("ioredis", () => ({ Redis: vi.fn().mockImplementation(() => ({ disconnec
 vi.mock("../session-control/pause-recovery.js", () => ({ reconcilePendingSessionControls: sessionControlRecovery.run }))
 
 import { dispatchPendingTurnOutbox, persistTurnDispatch, reclaimExpiredTurns, repairLegacyTurnDispatchAggregates, recoverTurnQueue, turnJobId } from "./recovery-scanner.js"
-import { markTurnDispatchClaimed } from "./turn-queue.js"
 
 function record(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null
@@ -278,7 +277,7 @@ describe("Turn recovery scanner", () => {
             rows: [{ id: "dispatch_1", payload: { turnId: "turn:1", sessionId: "session_1", ownerId: "owner_1" }, attemptCount: state.attemptCount }], rowCount: 1,
           }
         }
-        if (sql.includes('SET "publishedAt" = CURRENT_TIMESTAMP') && !sql.includes('WHERE "id" = $1 AND "publishedAt" IS NULL')) {
+        if (sql.includes('SET "publishedAt" = CURRENT_TIMESTAMP')) {
           if (!state.published) {
             state.published = true
             state.attemptCount += 1
@@ -306,7 +305,6 @@ describe("Turn recovery scanner", () => {
     }
 
     await dispatchPendingTurnOutbox(fakePool, queue)
-    await markTurnDispatchClaimed(fakePool, { turnId: "turn:1", sessionId: "session_1", ownerId: "owner_1" })
     await persistTurnDispatch(fakePool, { turnId: "turn:1", sessionId: "session_1", ownerId: "owner_1" }, true)
     await dispatchPendingTurnOutbox(fakePool, queue)
     await dispatchPendingTurnOutbox(fakePool, queue)
