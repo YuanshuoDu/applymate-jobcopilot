@@ -4607,9 +4607,15 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       })
       restoreSpy = () => { spy.mockRestore() }
       let approvalStatus: number | "route_error" | undefined
+      let approvalProjectionPending: "true" | "false" | "unavailable" = "unavailable"
       approvalRequest = POST(apiRequest(prefix + "/actions", token, "POST", {
         type: "approval_response", approvalId, decision: "approved", receiptNonce: nonce,
-      }), { params: Promise.resolve({ id: sessionId }) }).then(response => response.status, () => "route_error" as const).then(status => {
+      }), { params: Promise.resolve({ id: sessionId }) }).then(async response => {
+        const body = jsonRecord(await response.clone().json().catch(() => null))
+        approvalProjectionPending = body?.projectionPending === true ? "true"
+          : body?.projectionPending === false ? "false" : "unavailable"
+        return response.status
+      }, () => "route_error" as const).then(status => {
         approvalStatus = status
         return status
       })
@@ -4672,7 +4678,15 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           cleanupStage = "approval_release"
           throw new Error("reviewed_pre_intent_submit_release_unconfirmed")
         }
-        if (status === 200 && fill) await assertReviewedSessionRunning(fill)
+        if (status === 200 && fill) {
+          const currentStatus = await readReviewedSessionStatus(fill)
+          if (currentStatus !== "running") {
+            const statusClass = ["waiting_for_user", "completed", "failed", "cancelled", "aborted", "archived", "paused", "pausing", "resuming"].includes(currentStatus)
+              ? currentStatus : "other"
+            cleanupStage = "post_queue_session_" + statusClass + "_projection_pending_" + approvalProjectionPending
+            throw new Error("reviewed_session_after_queue_unverified")
+          }
+        }
         if (shutdownFailure) throw new Error("reviewed_pre_intent_quiescence_unconfirmed")
         cleanupStage = "dequeue"
         if (!wasPaused) await queueOperationBeforeDeadline(queue, () => queue.resume(), Date.now() + 20_000)
