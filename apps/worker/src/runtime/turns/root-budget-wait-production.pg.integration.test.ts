@@ -218,19 +218,21 @@ describePg("Root budget Wait production transactions on disposable PostgreSQL", 
 
       const resumedLease = await claimTurnLease(pool!, { turnId: fixture.turnId, sessionId: fixture.sessionId,
         ownerId: `root-budget-wait:${fixture.waitId}` })
+      const persistedModelProfileSnapshot = await readTurnModelProfileSnapshot(pool!, fixture)
+      expect(persistedModelProfileSnapshot).toEqual(MODEL_SNAPSHOT)
       const roots = createPgRootTaskStore(pool! as unknown as PgSubagentPool)
       const root = await roots.ensure({ lease: resumedLease, goal: "Exercise a production Root budget Wait",
-        allowedActions: ["agent.plan", "jobs.search"], modelProfileSnapshot: MODEL_SNAPSHOT,
+        allowedActions: ["agent.plan", "jobs.search"], modelProfileSnapshot: persistedModelProfileSnapshot,
         toolPolicySnapshot: {}, budgetSnapshot: BUDGET_SNAPSHOT })
       expect(root.id).toBe(fixture.rootTaskId)
       const owner = turnOwner(root.id, resumedLease)
       const store = createPgTurnEngineStore(pool!)
       const intent = { owner, stepId: `turn:${fixture.turnId}:step:2`, ordinal: 2, attempt: 1 as const,
-        inputThroughSequence: 0n, consumedInputIds: [] as string[], modelProfileSnapshot: MODEL_SNAPSHOT,
+        inputThroughSequence: 0n, consumedInputIds: [] as string[], modelProfileSnapshot: persistedModelProfileSnapshot,
         now: new Date(), causationId: null }
       await expect(store.startRootStepOrWait!(intent)).resolves.toMatchObject({ kind: "wake_candidate_required", waitId: fixture.waitId })
       const firstCandidate = await store.startRootBudgetWakeCandidate!({ owner, waitId: fixture.waitId,
-        inputThroughSequence: 0n, modelProfileSnapshot: MODEL_SNAPSHOT })
+        inputThroughSequence: 0n, modelProfileSnapshot: persistedModelProfileSnapshot })
       expect(firstCandidate).toMatchObject({ kind: "candidate", binding: "unbound", waitId: fixture.waitId })
       const firstBinding = await bindCandidate(pool!, fixture, resumedLease, owner, firstCandidate)
       expect(firstBinding.kind).toBe("bound")
@@ -242,13 +244,13 @@ describePg("Root budget Wait production transactions on disposable PostgreSQL", 
       const restartedLease = await claimTurnLease(pool!, { turnId: fixture.turnId, sessionId: fixture.sessionId,
         ownerId: `root-budget-wait:${fixture.waitId}` })
       await roots.ensure({ lease: restartedLease, goal: "Exercise a production Root budget Wait",
-        allowedActions: ["agent.plan", "jobs.search"], modelProfileSnapshot: MODEL_SNAPSHOT,
+        allowedActions: ["agent.plan", "jobs.search"], modelProfileSnapshot: persistedModelProfileSnapshot,
         toolPolicySnapshot: {}, budgetSnapshot: BUDGET_SNAPSHOT })
       const restartedOwner = turnOwner(fixture.rootTaskId, restartedLease)
       const replayIntent = { ...intent, owner: restartedOwner, now: new Date() }
       await expect(store.startRootStepOrWait!(replayIntent)).resolves.toMatchObject({ kind: "candidate_replay_required", waitId: fixture.waitId })
       const replayCandidate = await store.startRootBudgetWakeCandidate!({ owner: restartedOwner, waitId: fixture.waitId,
-        inputThroughSequence: 0n, modelProfileSnapshot: MODEL_SNAPSHOT })
+        inputThroughSequence: 0n, modelProfileSnapshot: persistedModelProfileSnapshot })
       expect(replayCandidate).toMatchObject({ kind: "candidate", binding: "bound_replay", waitId: fixture.waitId,
         step: { id: firstCandidate.step.id, ordinal: firstCandidate.step.ordinal } })
       expect(replayCandidate.stepStartedEventId).toBe(firstStepStartedEventId)
@@ -399,6 +401,15 @@ async function readTurnDispatchRows(database: Pool, value: Fixture): Promise<Tur
     "publishedAt", "attemptCount", "lastError" FROM "agent_outbox"
     WHERE "aggregateId" = $1 AND "topic" = $2 AND "idempotencyKey" = $3`,
   [value.sessionId, TURN_DISPATCH_TOPIC, `turn-dispatch:${value.turnId}`])).rows
+}
+
+async function readTurnModelProfileSnapshot(database: Pool, value: Fixture): Promise<RepositoryJsonValue> {
+  const result = await database.query<{ modelProfileSnapshot: RepositoryJsonValue }>(`SELECT "modelProfileSnapshot"
+    FROM "agent_turns" WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3`,
+  [value.turnId, value.sessionId, value.userId])
+  const snapshot = result.rows[0]?.modelProfileSnapshot
+  if (result.rows.length !== 1 || snapshot == null) throw new Error("Root budget Wait fixture could not read the exact persisted model profile")
+  return snapshot
 }
 
 async function readEligiblePendingTurnDispatches(database: Pool): Promise<Array<{ id: string; aggregateId: string; payload: unknown }>> {
