@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto"
 import type pg from "pg"
 import { MAX_DIRECT_TARGETS } from "../subagents/root-budget-wait-protocol.js"
 import type { ExecutionOwnerFence } from "../execution-owner.js"
@@ -22,6 +23,30 @@ export type RootChildReservations = Readonly<{
   count: number; current: boolean; currentAttemptReservedSteps: number; currentAttemptPolicy: string | null
   activeRows: number; totalRows: number; waitableTargetRoots: number
 }>
+/** Copies only an exact terminal failed proof after the locked claim advanced the task lease. */
+export async function reserveChildStepAttemptForClaim(client: QueryClient,
+  scope: Readonly<{ userId: string; sessionId: string; turnId: string; rootTaskId: string }>, taskId: string,
+  previousAttempt: number, nextAttempt: number, ownerId: string): Promise<void> {
+  if (!Number.isSafeInteger(previousAttempt) || previousAttempt < 1 || nextAttempt !== previousAttempt + 1) throw new Error("root_child_step_reservation_history_invalid")
+  const result = await client.query(`INSERT INTO "agent_child_step_reservations"
+    ("id", "userId", "sessionId", "turnId", "rootTaskId", "taskId", "attempt", "policyVersion", "policy", "reservedSteps",
+     "state", "receiptEventId", "receiptSequence", "graphItemId", "graphRevision", "nodeKey", "planStepId", "planFingerprint")
+    SELECT $7, prior."userId", prior."sessionId", prior."turnId", prior."rootTaskId", prior."taskId", $8, prior."policyVersion", prior."policy", prior."reservedSteps",
+      'reserved', prior."receiptEventId", prior."receiptSequence", prior."graphItemId", prior."graphRevision", prior."nodeKey", prior."planStepId", prior."planFingerprint"
+    FROM "agent_child_step_reservations" AS prior JOIN "sub_agent_tasks" AS task
+      ON task."id" = prior."taskId" AND task."sessionId" = prior."sessionId" AND task."turnId" = prior."turnId"
+    WHERE prior."userId" = $1 AND prior."sessionId" = $2 AND prior."turnId" = $3 AND prior."rootTaskId" = $4
+      AND prior."taskId" = $5 AND prior."attempt" = $6 AND prior."state" = 'terminal' AND prior."terminalStatus" = 'failed'
+      AND prior."claimedAt" IS NOT NULL AND prior."terminalAt" IS NOT NULL
+      AND task."rootTaskId" = $4 AND task."parentTaskId" = $4 AND task."status" = 'running'
+      AND task."attemptCount" = $8 AND task."leaseOwner" = $9 AND task."role" = 'scout' AND task."taskType" = 'job_discovery'
+      AND task."leaseExpiresAt" > clock_timestamp() AND (task."absoluteDeadlineAt" IS NULL OR task."absoluteDeadlineAt" > clock_timestamp())
+      AND NOT EXISTS (SELECT 1 FROM "agent_child_step_reservations" AS next WHERE next."taskId" = $5 AND next."attempt" = $8
+        AND next."userId" = $1 AND next."sessionId" = $2 AND next."turnId" = $3 AND next."rootTaskId" = $4)
+    ON CONFLICT DO NOTHING`, [scope.userId, scope.sessionId, scope.turnId, scope.rootTaskId, taskId, previousAttempt,
+    `child-step-reservation-${randomUUID()}`, nextAttempt, ownerId])
+  if (result.rowCount !== 1) throw new Error("root_child_step_reservation_history_invalid")
+}
 const CHILD_STEP_RESERVATION_ENABLED = "AGENT_ROOT_CHILD_SHARED_STEP_BUDGET_ENABLED"
 
 /** Projects active child first-step reservations and exact waitable direct-child subtrees under the owner session fence. */

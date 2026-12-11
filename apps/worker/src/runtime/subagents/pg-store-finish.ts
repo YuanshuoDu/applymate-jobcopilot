@@ -155,7 +155,7 @@ export async function finishSubagentTask(pool: PgSubagentPool, input: FinishSuba
         }
         await finishChildStepAttempt(client, { userId: sessionRow.userId, sessionId: input.sessionId,
           turnId: String(row.turnId), rootTaskId: String(row.rootTaskId) }, input.taskId, input.attemptCount,
-          interrupted ? "interrupted" : retry ? input.status : status, retry ? input.attemptCount + 1 : undefined)
+          interrupted ? "interrupted" : retry ? input.status : status)
       }
       const updated = await client.query(`UPDATE "sub_agent_tasks" SET "status" = $3, "result" = $4::jsonb,
         "failureReason" = $5, "leaseOwner" = NULL, "leaseExpiresAt" = NULL,

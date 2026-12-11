@@ -126,6 +126,7 @@ export async function readChildStepReservationProjection(client: Queryable, scop
       step."id" AS "stepId", step."taskId" AS "stepTaskId", step."attempt" AS "stepAttempt",
       task."parentTaskId", task."role", task."taskType", task."allowedActions", task."attemptCount" AS "taskAttempt",
       task."status" AS "taskStatus", task."completedAt", task."leaseOwner", task."leaseExpiresAt",
+      task."maxAttempts" AS "taskMaxAttempts",
       (SELECT COUNT(*)::text FROM "agent_steps" AS physical WHERE physical."sessionId" = reservation."sessionId"
         AND physical."turnId" = reservation."turnId" AND physical."taskId" = reservation."taskId"
         AND physical."attempt" = reservation."attempt") AS "physicalSteps"
@@ -173,7 +174,10 @@ export async function readChildStepReservationProjection(client: Queryable, scop
     const active = rows.filter(row => row.state !== "terminal")
     if (active.length > 1 || active.length === 1 && Number(active[0]?.attempt) < Number(taskRow.taskAttempt)) invalid()
     const taskStatus = String(taskRow.taskStatus), taskAttempt = count(String(taskRow.taskAttempt))
-    if (active.length === 0 && !["completed", "failed", "interrupted", "cancelled", "closed"].includes(taskStatus)) invalid()
+    const retryQueued = taskStatus === "queued" && taskAttempt === Number(taskRow.attempt) && taskRow.state === "terminal"
+      && taskRow.terminalStatus === "failed" && taskRow.completedAt == null && taskRow.leaseOwner == null && taskRow.leaseExpiresAt == null
+      && taskAttempt < count(String(taskRow.taskMaxAttempts))
+    if (active.length === 0 && !retryQueued && !["completed", "failed", "interrupted", "cancelled", "closed"].includes(taskStatus)) invalid()
     if (active.length === 1) {
       const current = active[0]!, currentAttempt = Number(current.attempt), claimed = current.claimedAt != null
       if (current.state === "held") {
@@ -220,24 +224,13 @@ export async function markChildStepAttemptClaimed(client: Queryable, scope: Chil
   return true
 }
 export async function finishChildStepAttempt(client: Queryable, scope: ChildStepScope, taskId: string, attempt: number,
-  status: string, retryAttempt?: number): Promise<void> {
+  status: string): Promise<void> {
   if (!["completed", "failed", "interrupted", "cancelled", "closed"].includes(status)) invalid()
   const updated = await client.query(`UPDATE "agent_child_step_reservations" SET "state" = 'terminal', "terminalAt" = clock_timestamp(), "terminalStatus" = $7
     WHERE "userId" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "rootTaskId" = $4
       AND "taskId" = $5 AND "attempt" = $6 AND "state" = 'reserved' AND "claimedAt" IS NOT NULL`,
   [scope.userId, scope.sessionId, scope.turnId, scope.rootTaskId, taskId, attempt, status])
   if (updated.rowCount !== 1) invalid()
-  if (retryAttempt === undefined) return
-  if (retryAttempt !== attempt + 1) invalid()
-  const next = await client.query(`INSERT INTO "agent_child_step_reservations"
-      ("id", "userId", "sessionId", "turnId", "rootTaskId", "taskId", "attempt", "policyVersion", "policy", "reservedSteps",
-       "state", "receiptEventId", "receiptSequence", "graphItemId", "graphRevision", "nodeKey", "planStepId", "planFingerprint")
-    SELECT $7, "userId", "sessionId", "turnId", "rootTaskId", "taskId", $8, "policyVersion", "policy", "reservedSteps",
-      'reserved', "receiptEventId", "receiptSequence", "graphItemId", "graphRevision", "nodeKey", "planStepId", "planFingerprint"
-    FROM "agent_child_step_reservations" WHERE "userId" = $1 AND "sessionId" = $2 AND "turnId" = $3
-      AND "rootTaskId" = $4 AND "taskId" = $5 AND "attempt" = $6 AND "state" = 'terminal'`,
-  [scope.userId, scope.sessionId, scope.turnId, scope.rootTaskId, taskId, attempt, `child-step-reservation-${randomUUID()}`, retryAttempt])
-  if (next.rowCount !== 1) invalid()
 }
 export async function holdExpiredChildStepAttempt(client: Queryable, scope: ChildStepScope, taskId: string, attempt: number): Promise<void> {
   const updated = await client.query(`UPDATE "agent_child_step_reservations" SET "state" = 'held', "heldAt" = clock_timestamp(), "heldReason" = 'lease_expired'

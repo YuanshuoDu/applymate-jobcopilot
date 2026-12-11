@@ -176,6 +176,47 @@ describePg("shared Root and child Step budget on disposable PostgreSQL", () => {
     } finally { execution.release(); await execution.done }
   })
 
+  it("creates a retry reservation only when one exact concurrent claim advances the attempt", async () => {
+    await deleteFixture(fixture!)
+    fixture = await seedFixture(pool!, 6)
+    const execution = await runRootUntilModel(fixture!)
+    try {
+      const receipt = await fixture!.commandPort.appendAndSchedule(planInput(fixture!))
+      expect(receipt.readyTaskIds).toHaveLength(1)
+      const taskId = receipt.readyTaskIds[0]!
+      const first = await fixture!.store.claim({ taskId, sessionId: fixture!.sessionId, ownerId: `retry-first-${fixture!.userId}`,
+        policy: fixture!.policy, now: new Date() })
+      expect(first).toMatchObject({ attemptCount: 1, status: "running" })
+      const ownerId = first?.leaseOwner
+      if (!ownerId) throw new Error("First Scout attempt did not retain its exact lease owner")
+      await expect(fixture!.store.finish({ taskId, sessionId: fixture!.sessionId, ownerId, attemptCount: 1, status: "failed",
+        result: { status: "failed", errorCode: "fixture_retry" }, retryDisposition: "retryable", now: new Date() })).resolves.toBe("retrying")
+
+      const beforeClaim = await pool!.query<{ attempt: number; state: string; terminalStatus: string | null }>(`SELECT "attempt", "state", "terminalStatus"
+        FROM "agent_child_step_reservations" WHERE "userId" = $1 AND "sessionId" = $2 AND "turnId" = $3
+          AND "rootTaskId" = $4 AND "taskId" = $5 ORDER BY "attempt"`,
+      [fixture!.userId, fixture!.sessionId, fixture!.turnId, fixture!.rootTaskId, taskId])
+      expect(beforeClaim.rows).toEqual([{ attempt: 1, state: "terminal", terminalStatus: "failed" }])
+      await expect(fixture!.store.finish({ taskId, sessionId: fixture!.sessionId, ownerId, attemptCount: 1, status: "failed",
+        result: { status: "failed", errorCode: "late_fixture_retry" }, retryDisposition: "retryable", now: new Date() })).resolves.toBeNull()
+
+      await pool!.query(`UPDATE "sub_agent_tasks" SET "nextAttemptAt" = clock_timestamp() - INTERVAL '1 millisecond'
+        WHERE "id" = $1 AND "sessionId" = $2 AND "status" = 'queued' AND "attemptCount" = 1`, [taskId, fixture!.sessionId])
+      const claims = await Promise.all(["retry-a", "retry-b"].map(owner => fixture!.store.claim({ taskId, sessionId: fixture!.sessionId,
+        ownerId: `${owner}-${fixture!.userId}`, policy: fixture!.policy, now: new Date() })))
+      expect(claims.filter(Boolean)).toHaveLength(1)
+      expect(claims.find(Boolean)).toMatchObject({ attemptCount: 2, status: "running" })
+      const afterClaim = await pool!.query<{ attempt: number; state: string; claimedAt: Date | null; terminalStatus: string | null }>(`SELECT "attempt", "state", "claimedAt", "terminalStatus"
+        FROM "agent_child_step_reservations" WHERE "userId" = $1 AND "sessionId" = $2 AND "turnId" = $3
+          AND "rootTaskId" = $4 AND "taskId" = $5 ORDER BY "attempt"`,
+      [fixture!.userId, fixture!.sessionId, fixture!.turnId, fixture!.rootTaskId, taskId])
+      expect(afterClaim.rows).toHaveLength(2)
+      expect(afterClaim.rows[0]).toMatchObject({ attempt: 1, state: "terminal", terminalStatus: "failed" })
+      expect(afterClaim.rows[1]).toMatchObject({ attempt: 2, state: "reserved", terminalStatus: null })
+      expect(afterClaim.rows[1]?.claimedAt).toBeInstanceOf(Date)
+    } finally { execution.release(); await execution.done }
+  })
+
   it("rejects a strict legacy child create when no validated TaskGraph anchor exists", async () => {
     const before = await sideEffectSnapshot(fixture!)
     await expect(createDirectChildren(fixture!, 1)).rejects.toThrow("root_step_budget_task_graph_authority_required")

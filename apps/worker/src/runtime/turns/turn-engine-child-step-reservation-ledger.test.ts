@@ -178,16 +178,38 @@ describe("durable child attempt reservations", () => {
     expect(f.query).toHaveBeenCalledTimes(1)
   })
 
-  it("requires a terminal result before release and reserves a full fresh retry attempt", async () => {
+  it("accepts a failed queued retry without reserving the future attempt early", async () => {
+    const itemId = taskGraphItemId(scope.rootTaskId), fingerprint = "a".repeat(64), content = initialReceiptContent()
+    const row = {
+      userId: scope.userId, sessionId: scope.sessionId, turnId: scope.turnId, rootTaskId: scope.rootTaskId, taskId: "child-1",
+      attempt: "1", policyVersion: 1, policy: CHILD_STEP_RESERVATION_POLICY, reservedSteps: CHILD_STEP_RESERVATION_LIMIT,
+      state: "terminal", claimedAt: new Date(), terminalAt: new Date(), terminalStatus: "failed", heldAt: null, heldReason: null,
+      nodeKey: "scout-node", receiptEventId: "plan-receipt", receiptSequence: "1", graphItemId: itemId, graphRevision: 1,
+      planStepId: "plan-step", planFingerprint: fingerprint, eventId: "plan-receipt", eventSequence: "1", eventType: "item.started",
+      eventActor: "orchestrator", eventItemId: itemId, eventTaskId: scope.rootTaskId, eventCausationId: "plan-step",
+      eventKey: taskGraphProposalKey(scope.rootTaskId, 0), receiptPayload: { kind: "proposal", fingerprint, revision: 1,
+        item: { id: itemId, revision: 1, content }, receipt: { status: "accepted", revision: 1,
+          nodes: [{ key: "scout-node", taskId: "child-1", status: "queued" }] } },
+      stepId: "plan-step", stepTaskId: scope.rootTaskId, stepAttempt: 1, parentTaskId: scope.rootTaskId,
+      role: "scout", taskType: "job_discovery", allowedActions: [...TASK_GRAPH_TEMPLATES.scout.allowedActions],
+      taskAttempt: "1", taskMaxAttempts: "3", taskStatus: "queued", completedAt: null, leaseOwner: null, leaseExpiresAt: null, physicalSteps: "1",
+    }
+    const f = client([{ rows: [row], rowCount: 1 }, { rows: [], rowCount: 0 }])
+    await expect(readChildStepReservationProjection(f.queryable, scope)).resolves.toMatchObject({
+      reservedSteps: 0, currentAttemptReservedSteps: 0, currentAttemptPolicy: null, ledgerTaskIds: ["child-1"],
+    })
+  })
+
+  it("requires a terminal result before release and never inserts a future attempt on finish", async () => {
     const empty = client([])
     await expect(finishChildStepAttempt(empty.queryable, scope, "child-1", 1, "running"))
       .rejects.toThrow("root_child_step_reservation_history_invalid")
     expect(empty.query).not.toHaveBeenCalled()
 
-    const retry = client([{ rows: [], rowCount: 1 }, { rows: [], rowCount: 1 }])
-    await expect(finishChildStepAttempt(retry.queryable, scope, "child-1", 1, "failed", 2)).resolves.toBeUndefined()
-    expect(retry.query).toHaveBeenCalledTimes(2)
-    expect(retry.query.mock.calls[1]?.[1]).toContain(2)
+    const retry = client([{ rows: [], rowCount: 1 }])
+    await expect(finishChildStepAttempt(retry.queryable, scope, "child-1", 1, "failed")).resolves.toBeUndefined()
+    expect(retry.query).toHaveBeenCalledTimes(1)
+    expect(retry.query.mock.calls.some(([sql]) => String(sql).includes('INSERT INTO "agent_child_step_reservations"'))).toBe(false)
   })
 
   it("holds an expired claimed attempt instead of refunding its unused Steps", async () => {

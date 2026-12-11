@@ -6,6 +6,7 @@ import { parsePersistedTaskGraphNativeReceipt } from "../subagents/task-graph-na
 import { taskGraphItemId } from "../subagents/task-graph-receipt-keys.js"
 import { readRootContinuationLedger, type RootContinuationLedger } from "./turn-engine-root-continuation-ledger.js"
 import { readRootChildReservations } from "./turn-engine-root-child-reservations.js"
+import { CHILD_STEP_RESERVATION_LIMIT } from "./turn-engine-child-step-reservation-ledger.js"
 import type { RootAllTerminalResultProjection } from "./turn-engine-root-terminal-result-projection.js"
 import { pendingRootTaskGraphPlanBudget, type PendingRootTaskGraphPlanBudgetAuthority } from "./root-task-graph-pending-plan-budget.js"
 
@@ -17,19 +18,10 @@ export const ROOT_CHILD_STEP_BUDGET_ENABLED_ENV = "AGENT_ROOT_CHILD_SHARED_STEP_
 const MAX_BIGINT = 9_223_372_036_854_775_807n
 
 export type RootStepReservations = Readonly<{
-  stepLimit: number
-  usedSteps: number
-  childFirstSteps: number
-  rootWaitableTargetRoots: number
-  currentChildFirstStep: boolean
-  currentChildAttemptReservedSteps?: number
-  currentChildAttemptPolicy?: string
-  rootContinuations: number
-  rootContinuationPhase: RootContinuationLedger["phase"]
-  rootContinuationWaitId?: string
-  rootContinuationStepId?: string
-  rootTerminalResults?: RootAllTerminalResultProjection
-  rootRemaining: number
+  stepLimit: number; usedSteps: number; childFirstSteps: number; rootWaitableTargetRoots: number; currentChildFirstStep: boolean
+  currentChildAttemptReservedSteps?: number; currentChildAttemptPolicy?: string; rootContinuations: number
+  rootContinuationPhase: RootContinuationLedger["phase"]; rootContinuationWaitId?: string; rootContinuationStepId?: string
+  rootTerminalResults?: RootAllTerminalResultProjection; rootRemaining: number
   continuationAnchor?: Readonly<{ kind: "task_graph" | "native_command"; receiptEventId: string; stepId: string; stepOrdinal: number; revision: number | null }>
 }>
 
@@ -241,4 +233,11 @@ export async function readRootStepReservations(client: QueryClient, owner: Owner
     ...(continuations.terminalResults ? { rootTerminalResults: continuations.terminalResults } : {}),
     rootRemaining: Math.max(0, budget.limit - usedSteps - childFirstSteps),
     ...(continuations.anchor ? { continuationAnchor: continuations.anchor } : {}) }
+}
+
+/** Includes the complete new attempt and Root wait/wake credits in one locked Turn snapshot. */
+export async function childRetryClaimHasCapacity(client: QueryClient,
+  owner: Readonly<{ userId: string; sessionId: string; turnId: string; rootTaskId: string }>): Promise<boolean> {
+  const budget = await readRootStepReservations(client, { ...owner, kind: "turn", taskId: owner.rootTaskId })
+  return budget.usedSteps + budget.childFirstSteps + budget.rootContinuations + CHILD_STEP_RESERVATION_LIMIT <= budget.stepLimit
 }

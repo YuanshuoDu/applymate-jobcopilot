@@ -9,7 +9,8 @@ import { SCHEDULED_AUDIT_ROLE, SCHEDULED_AUDIT_TASK_TYPE } from "./scheduled-aud
 import { hasScheduledGateResumeAcknowledgement } from "./scheduled-gate-resume-admission.js"
 import { TASK_GRAPH_CHILD_RUNNING_SEGMENT_MS } from "./task-graph-child-deadline.js"
 import { childStepReservationRequired, markChildStepAttemptClaimed } from "../turns/turn-engine-child-step-reservation-ledger.js"
-import { rootChildSharedStepBudgetEnabled } from "../turns/turn-engine-root-step-reservations.js"
+import { childRetryClaimHasCapacity, rootChildSharedStepBudgetEnabled } from "../turns/turn-engine-root-step-reservations.js"
+import { reserveChildStepAttemptForClaim } from "../turns/turn-engine-root-child-reservations.js"
 
 type ClaimInput = { taskId: string; sessionId: string; ownerId: string; rootTaskId?: string; policy: SubagentPolicy; now: Date; dispatchIdentity?: SubagentDispatchIdentity }
 export async function leaseTimeAfterLock(client: Queryable, input: { taskId: string; sessionId: string; ownerId: string; attemptCount: number }): Promise<Date | null> {
@@ -19,12 +20,10 @@ export async function leaseTimeAfterLock(client: Queryable, input: { taskId: str
   const checkedAt = (await client.query<{ checkedAt: Date }>(`SELECT clock_timestamp() AS "checkedAt"`)).rows[0]?.checkedAt, deadline = lease.rows[0]?.absoluteDeadlineAt
   return lease.rows[0]?.leaseExpiresAt && checkedAt && lease.rows[0].leaseExpiresAt > checkedAt && (!deadline || deadline > checkedAt) ? checkedAt : null
 }
-
 export async function taskGraphDeadlineLive(client: Queryable, taskId: string, sessionId: string): Promise<boolean> {
   const result = await client.query(`SELECT 1 FROM "sub_agent_tasks" WHERE "id" = $1 AND "sessionId" = $2 AND ("absoluteDeadlineAt" IS NULL OR "absoluteDeadlineAt" > clock_timestamp()) FOR UPDATE`, [taskId, sessionId])
   return result.rowCount === 1
 }
-
 const CHILD_WAIT_CURRENT_ROW_SQL = `(SELECT currentWait."id" FROM "agent_wait_conditions" AS currentWait
   JOIN "agent_steps" AS currentWaitStep ON currentWaitStep."id" = currentWait."stepId"
     AND currentWaitStep."sessionId" = currentWait."sessionId" AND currentWaitStep."turnId" = currentWait."turnId"
@@ -205,6 +204,8 @@ export async function claimSubagentTask(pool: PgSubagentPool, input: ClaimInput,
       || typeof waitDispatchGeneration !== "number" || !Number.isSafeInteger(waitDispatchGeneration) || waitDispatchGeneration < 0)) {
       throw new Error("child_wait_resume_identity_invalid")
     }
+    const eligibleScout = rootChildSharedStepBudgetEnabled() && taskRow.parentTaskId === rootTaskId && childStepReservationRequired(taskRow.role, taskRow.taskType, taskRow.allowedActions)
+    if (eligibleScout && taskAttemptCount > 0 && typeof waitRowId !== "string" && !await childRetryClaimHasCapacity(client, { userId, sessionId: input.sessionId, turnId, rootTaskId })) return null
     const graphTransitionInput: Parameters<typeof prepareGraphTransition>[1] = {
       taskId: input.taskId, sessionId: input.sessionId, type: "task.started",
     }
@@ -238,11 +239,10 @@ export async function claimSubagentTask(pool: PgSubagentPool, input: ClaimInput,
     [input.taskId, input.sessionId, input.ownerId, leaseMs, turnId, rootTaskId, userId,
       currentDispatchIdentity, scheduledGateResume, scheduledAudit])
     if (updated.rowCount !== 1) return null
-    if (rootChildSharedStepBudgetEnabled() && taskRow.parentTaskId === rootTaskId
-      && childStepReservationRequired(taskRow.role, taskRow.taskType, taskRow.allowedActions)) {
-      const resumedAttempt = typeof waitRowId === "string"
-      if (!await markChildStepAttemptClaimed(client, { userId, sessionId: input.sessionId, turnId, rootTaskId },
-        input.taskId, resumedAttempt ? taskAttemptCount : taskAttemptCount + 1, resumedAttempt)) throw new Error("root_child_step_reservation_missing")
+    if (eligibleScout) {
+      const resumedAttempt = typeof waitRowId === "string", attempt = resumedAttempt ? taskAttemptCount : taskAttemptCount + 1
+      if (!resumedAttempt && taskAttemptCount > 0) await reserveChildStepAttemptForClaim(client, { userId, sessionId: input.sessionId, turnId, rootTaskId }, input.taskId, taskAttemptCount, attempt, input.ownerId)
+      if (!await markChildStepAttemptClaimed(client, { userId, sessionId: input.sessionId, turnId, rootTaskId }, input.taskId, attempt, resumedAttempt)) throw new Error("root_child_step_reservation_missing")
     }
     if (graph) await persistGraphTransition(client, graph, input.now)
     return readSubagentTask(client, input.taskId, input.sessionId)
