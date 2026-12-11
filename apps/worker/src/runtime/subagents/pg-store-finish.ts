@@ -15,6 +15,7 @@ import { hasActiveSubagentDescendants } from "./pg-store-descendant-completion.j
 import { interruptMatchingInSession } from "./pg-store-subtree-interrupt.js"
 import { CHILD_STEP_RESERVATION_LIMIT, childStepReservationRequired, finishChildStepAttempt } from "../turns/turn-engine-child-step-reservation-ledger.js"
 import { readRootStepReservations, rootChildSharedStepBudgetEnabled } from "../turns/turn-engine-root-step-reservations.js"
+import { TASK_GRAPH_SHARED_STEP_BUDGET_FAILURE_REASON } from "../planning/task-graph-transition-rules.js"
 
 export type FinishSubagentTaskInput = Readonly<{
   taskId: string
@@ -90,7 +91,7 @@ export async function finishSubagentTask(pool: PgSubagentPool, input: FinishSuba
       let result = input.result
       let failureReason = input.failureReason
       if (eligibleChild && input.status === "failed" && !retry && !interrupted && input.retryDisposition !== "terminal"
-        && Number(row.attemptCount) < Number(row.maxAttempts)) failureReason = "Child retry exceeded the shared Step budget."
+        && Number(row.attemptCount) < Number(row.maxAttempts)) failureReason = TASK_GRAPH_SHARED_STEP_BUDGET_FAILURE_REASON
       const durableWaitFinish = input.status === "waiting" && row.parentTaskId !== null && row.parentTaskId !== undefined
       let finish: Awaited<ReturnType<typeof prepareTaskGraphFinish>> | undefined
       if (!durableWaitFinish) finish = await prepareTaskGraphFinish(client, {

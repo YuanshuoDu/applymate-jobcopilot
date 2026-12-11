@@ -5,11 +5,13 @@ import { failRootBudgetWait, hasExactRootBudgetWaitBinding, lockRootBudgetWaitSc
   outcomeFromRootBudgetWaitRow, rootBudgetWaitDate, validateRootBudgetWaitAnchor,
   withRootBudgetWaitTransaction, type RootBudgetWaitPool, type RootBudgetWaitRow } from "./root-budget-wait-db.js"
 import { completeRootBudgetWaitStep, resumeRootBudgetWaitTurn } from "./root-budget-wait-handoff.js"
+import { TASK_GRAPH_SHARED_STEP_BUDGET_FAILURE_REASON } from "../planning/task-graph-transition-rules.js"
 
 type Queryable = Pick<pg.PoolClient, "query">
 type DbRow = Record<string, unknown>
 export type RootBudgetWaitTaskTreeRow = { id: string; parentTaskId: string | null; rootTaskId: string; turnId: string; sessionId: string;
-  status: RootBudgetWaitTaskStatus; role: string; branchId: string; depth: number; cycle: boolean; storedDepth: number; completedAt: unknown; absoluteDeadlineAt: unknown }
+  status: RootBudgetWaitTaskStatus; role: string; taskType: string; failureReason: string | null; branchId: string; depth: number; cycle: boolean;
+  storedDepth: number; completedAt: unknown; absoluteDeadlineAt: unknown }
 type TargetTree = { tasks: RootBudgetWaitOutcome["tasks"]; drift: boolean; allCompleteByDeadline: boolean; earliestTaskDeadline: Date | null;
   invalidCompletionTime: boolean; latestTerminalAt: Date | null }
 const TERMINAL = new Set(["completed", "failed", "interrupted", "cancelled", "closed"])
@@ -22,9 +24,12 @@ export function summarizeRootBudgetWaitTrees(wait: Pick<RootBudgetWaitRow, "id" 
   if (rows.length > 100_000) failRootBudgetWait()
   const parsed: RootBudgetWaitTaskTreeRow[] = rows.map(row => ({ id: String(row.id), parentTaskId: row.parentTaskId == null ? null : String(row.parentTaskId),
     rootTaskId: String(row.rootTaskId), turnId: String(row.turnId), sessionId: String(row.sessionId), status: String(row.status) as RootBudgetWaitTaskStatus,
-    role: String(row.role), branchId: String(row.branchId), depth: Number(row.depth), storedDepth: Number(row.storedDepth), cycle: row.cycle === true,
+    role: String(row.role), taskType: String(row.taskType), failureReason: typeof row.failureReason === "string" ? row.failureReason : null,
+    branchId: String(row.branchId), depth: Number(row.depth), storedDepth: Number(row.storedDepth), cycle: row.cycle === true,
     completedAt: row.completedAt, absoluteDeadlineAt: row.absoluteDeadlineAt }))
   if (parsed.some((row, index) => !text(row.id) || row.rootTaskId !== wait.rootTaskId || row.turnId !== wait.turnId || row.sessionId !== wait.sessionId
+    || !Object.hasOwn(rows[index]!, "taskType") || typeof rows[index]!.taskType !== "string"
+    || !Object.hasOwn(rows[index]!, "failureReason") || rows[index]!.failureReason != null && typeof rows[index]!.failureReason !== "string"
     || !Object.hasOwn(rows[index]!, "absoluteDeadlineAt") || row.absoluteDeadlineAt != null && !rootBudgetWaitDate(row.absoluteDeadlineAt)
     || !TASK_STATUSES.has(row.status) || row.cycle || !Number.isSafeInteger(row.depth) || row.depth < 0 || row.storedDepth !== row.depth + 1)
     || new Set(parsed.map(row => row.id)).size !== parsed.length) failRootBudgetWait()
@@ -36,8 +41,10 @@ export function summarizeRootBudgetWaitTrees(wait: Pick<RootBudgetWaitRow, "id" 
   const drift = waitable.some(id => !targets.includes(id))
   const tasks = targets.map(id => {
     const row = direct.get(id)!, pendingDescendantCount = pending.get(id) ?? 0
+    const failureCode = row.status === "failed" && row.role === "scout" && row.taskType === "job_discovery"
+      && row.failureReason === TASK_GRAPH_SHARED_STEP_BUDGET_FAILURE_REASON ? "budget_exhausted" as const : null
     return { taskId: id, status: row.status, role: row.role, subtreeComplete: TERMINAL.has(row.status) && pendingDescendantCount === 0,
-      pendingDescendantCount, resultSummary: null, failureReason: null }
+      pendingDescendantCount, resultSummary: null, failureReason: null, ...(failureCode ? { failureCode } : {}) }
   })
   if (!parseRootBudgetWaitOutcome({ protocol: ROOT_BUDGET_WAIT_PROTOCOL_V1, waitId: wait.id, status: "closed", errorCode: null,
     deadlineAt: new Date(0).toISOString(), targetTaskIds: targets, matchedTaskIds: tasks.filter(task => task.subtreeComplete).map(task => task.taskId), tasks })) failRootBudgetWait()
@@ -61,14 +68,14 @@ export function summarizeRootBudgetWaitTrees(wait: Pick<RootBudgetWaitRow, "id" 
 
 async function targetTrees(client: Queryable, wait: RootBudgetWaitRow, targets: readonly string[]): Promise<TargetTree> {
   const query = `WITH RECURSIVE tree AS (
-      SELECT task."id", task."parentTaskId", task."rootTaskId", task."turnId", task."sessionId", task."status", task."role", task."depth" AS "storedDepth", task."completedAt", task."absoluteDeadlineAt",
+      SELECT task."id", task."parentTaskId", task."rootTaskId", task."turnId", task."sessionId", task."status", task."role", task."taskType", task."failureReason", task."depth" AS "storedDepth", task."completedAt", task."absoluteDeadlineAt",
         task."id" AS "branchId", 0 AS "depth", ARRAY[task."id"]::text[] AS "visited", false AS "cycle"
       FROM "sub_agent_tasks" AS task WHERE task."parentTaskId" = $1
       UNION ALL
-      SELECT child."id", child."parentTaskId", child."rootTaskId", child."turnId", child."sessionId", child."status", child."role", child."depth", child."completedAt", child."absoluteDeadlineAt",
+      SELECT child."id", child."parentTaskId", child."rootTaskId", child."turnId", child."sessionId", child."status", child."role", child."taskType", child."failureReason", child."depth", child."completedAt", child."absoluteDeadlineAt",
         parent."branchId", parent."depth" + 1, parent."visited" || child."id", child."id" = ANY(parent."visited")
       FROM "sub_agent_tasks" AS child JOIN tree AS parent ON child."parentTaskId" = parent."id" WHERE NOT parent."cycle"
-    ) SELECT "id", "parentTaskId", "rootTaskId", "turnId", "sessionId", "status", "role", "branchId", "depth", "storedDepth", "cycle", "completedAt", "absoluteDeadlineAt"
+    ) SELECT "id", "parentTaskId", "rootTaskId", "turnId", "sessionId", "status", "role", "taskType", "failureReason", "branchId", "depth", "storedDepth", "cycle", "completedAt", "absoluteDeadlineAt"
       FROM tree ORDER BY "branchId", "depth", "id" LIMIT 10001`
   const first = await client.query<DbRow>(query, [wait.rootTaskId])
   if (first.rows.length > 10_000) failRootBudgetWait()

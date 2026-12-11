@@ -49,6 +49,16 @@ describe("Root budget wait protocol", () => {
     expect(parseRootBudgetWaitOutcome(outcome({ tasks: [task("child-a", { pendingDescendantCount: 1 }), task("child-b")] }))).toBeNull()
   })
 
+  it("preserves the fixed budget failure code while accepting legacy v1 rows without it", () => {
+    const budget = outcome({ tasks: [task("child-a", { status: "failed", role: "scout", failureReason: "private failure",
+      failureCode: "budget_exhausted" }), task("child-b")] })
+    expect(parseRootBudgetWaitOutcome(budget)?.tasks[0]).toMatchObject({ status: "failed", role: "scout", failureCode: "budget_exhausted" })
+    expect(parseRootBudgetWaitOutcome(outcome())?.tasks[0]).not.toHaveProperty("failureCode")
+    expect(parseRootBudgetWaitOutcome({ ...budget, tasks: [task("child-a", { status: "failed", role: "analyst", failureCode: "budget_exhausted" }), task("child-b")] })).toBeNull()
+    expect(parseRootBudgetWaitOutcome({ ...budget, tasks: [task("child-a", { status: "running", role: "scout", failureCode: "budget_exhausted" }), task("child-b")] })).toBeNull()
+    expect(parseRootBudgetWaitOutcome({ ...budget, tasks: [task("child-a", { status: "failed", role: "scout", failureCode: "provider_error" }), task("child-b")] })).toBeNull()
+  })
+
   it("keeps timeout, interruption, close and scope conflict explicit", () => {
     const pending = task("child-b", { status: "running", subtreeComplete: false })
     expect(parseRootBudgetWaitOutcome(outcome({ status: "timed_out", matchedTaskIds: ["child-a"], tasks: [task("child-a"), pending] }))?.status).toBe("timed_out")
@@ -69,10 +79,12 @@ describe("Root budget wait protocol", () => {
   })
 
   it("drops persisted free text from the inert projection and exposes no tool identity", () => {
-    const persisted = outcome({ tasks: [task("child-a", { resultSummary: "api_key=SECRET_VALUE" }), task("child-b", { failureReason: "email@example.com" })] })
+    const persisted = outcome({ tasks: [task("child-a", { resultSummary: "api_key=SECRET_VALUE", status: "failed", role: "scout", failureCode: "budget_exhausted" }),
+      task("child-b", { failureReason: "email@example.com" })] })
     const projected = projectRootBudgetWaitOutcome(persisted)
     expect(projected).toMatchObject({ id: "root-budget-wait:wait-1", kind: "root_budget_wait_outcome" })
     expect(projected?.outcome.tasks.map(item => [item.resultSummary, item.failureReason])).toEqual([[null, null], [null, null]])
+    expect(projected?.outcome.tasks[0]).toHaveProperty("failureCode", "budget_exhausted")
     expect(projected).not.toHaveProperty("toolCallId")
     expect(projected).not.toHaveProperty("toolName")
   })

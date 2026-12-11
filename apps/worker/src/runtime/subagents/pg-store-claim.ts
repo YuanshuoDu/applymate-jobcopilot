@@ -9,8 +9,9 @@ import { SCHEDULED_AUDIT_ROLE, SCHEDULED_AUDIT_TASK_TYPE } from "./scheduled-aud
 import { hasScheduledGateResumeAcknowledgement } from "./scheduled-gate-resume-admission.js"
 import { TASK_GRAPH_CHILD_RUNNING_SEGMENT_MS } from "./task-graph-child-deadline.js"
 import { childStepReservationRequired, markChildStepAttemptClaimed } from "../turns/turn-engine-child-step-reservation-ledger.js"
-import { childRetryClaimHasCapacity, rootChildSharedStepBudgetEnabled } from "../turns/turn-engine-root-step-reservations.js"
+import { rootChildSharedStepBudgetEnabled } from "../turns/turn-engine-root-step-reservations.js"
 import { reserveChildStepAttemptForClaim } from "../turns/turn-engine-root-child-reservations.js"
+import { admitQueuedChildRetryOrFail } from "./pg-store-claim-budget-exhaustion.js"
 
 type ClaimInput = { taskId: string; sessionId: string; ownerId: string; rootTaskId?: string; policy: SubagentPolicy; now: Date; dispatchIdentity?: SubagentDispatchIdentity }
 export async function leaseTimeAfterLock(client: Queryable, input: { taskId: string; sessionId: string; ownerId: string; attemptCount: number }): Promise<Date | null> {
@@ -21,8 +22,7 @@ export async function leaseTimeAfterLock(client: Queryable, input: { taskId: str
   return lease.rows[0]?.leaseExpiresAt && checkedAt && lease.rows[0].leaseExpiresAt > checkedAt && (!deadline || deadline > checkedAt) ? checkedAt : null
 }
 export async function taskGraphDeadlineLive(client: Queryable, taskId: string, sessionId: string): Promise<boolean> {
-  const result = await client.query(`SELECT 1 FROM "sub_agent_tasks" WHERE "id" = $1 AND "sessionId" = $2 AND ("absoluteDeadlineAt" IS NULL OR "absoluteDeadlineAt" > clock_timestamp()) FOR UPDATE`, [taskId, sessionId])
-  return result.rowCount === 1
+  return (await client.query(`SELECT 1 FROM "sub_agent_tasks" WHERE "id" = $1 AND "sessionId" = $2 AND ("absoluteDeadlineAt" IS NULL OR "absoluteDeadlineAt" > clock_timestamp()) FOR UPDATE`, [taskId, sessionId])).rowCount === 1
 }
 const CHILD_WAIT_CURRENT_ROW_SQL = `(SELECT currentWait."id" FROM "agent_wait_conditions" AS currentWait
   JOIN "agent_steps" AS currentWaitStep ON currentWaitStep."id" = currentWait."stepId"
@@ -92,7 +92,6 @@ export async function matchesPublishedSubagentDispatch(pool: PgSubagentPool, inp
       && currentPayload.rootTaskId === input.payload.rootTaskId && currentPayload.ownerId === input.payload.ownerId
   })
 }
-
 export async function heartbeatSubagentTask(pool: PgSubagentPool, input: {
   taskId: string; sessionId: string; ownerId: string; attemptCount: number; now: Date
 }, leaseMs: number): Promise<"renewed" | "interrupted" | "lost"> {
@@ -205,7 +204,8 @@ export async function claimSubagentTask(pool: PgSubagentPool, input: ClaimInput,
       throw new Error("child_wait_resume_identity_invalid")
     }
     const eligibleScout = rootChildSharedStepBudgetEnabled() && taskRow.parentTaskId === rootTaskId && childStepReservationRequired(taskRow.role, taskRow.taskType, taskRow.allowedActions)
-    if (eligibleScout && taskAttemptCount > 0 && typeof waitRowId !== "string" && !await childRetryClaimHasCapacity(client, { userId, sessionId: input.sessionId, turnId, rootTaskId })) return null
+    if (eligibleScout && taskAttemptCount > 0 && taskAttemptCount < Number(taskRow.maxAttempts) && typeof waitRowId !== "string"
+      && !await admitQueuedChildRetryOrFail(client, { userId, sessionId: input.sessionId, turnId, rootTaskId, taskId: input.taskId, attemptCount: taskAttemptCount, now: input.now })) return null
     const graphTransitionInput: Parameters<typeof prepareGraphTransition>[1] = {
       taskId: input.taskId, sessionId: input.sessionId, type: "task.started",
     }

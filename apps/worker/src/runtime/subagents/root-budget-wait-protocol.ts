@@ -17,6 +17,7 @@ export type RootBudgetWaitAnchor = Readonly<{
 }>
 export type RootBudgetWaitTaskStatus = "queued" | "running" | "retrying" | "waiting" | "waiting_for_user"
   | "completed" | "failed" | "interrupted" | "cancelled" | "closed"
+export type RootBudgetWaitTaskFailureCode = "budget_exhausted"
 export type RootBudgetWaitOutcome = Readonly<{
   protocol: typeof ROOT_BUDGET_WAIT_PROTOCOL_V1
   waitId: string
@@ -33,6 +34,7 @@ export type RootBudgetWaitOutcome = Readonly<{
     pendingDescendantCount: number
     resultSummary: string | null
     failureReason: string | null
+    failureCode?: RootBudgetWaitTaskFailureCode | null
   }>[]
 }>
 export type RootBudgetWaitProjection = Readonly<{
@@ -129,17 +131,23 @@ export function parseRootBudgetWaitOutcome(value: unknown): RootBudgetWaitOutcom
   const tasks: RootBudgetWaitOutcome["tasks"][number][] = []
   for (let index = 0; index < candidate.tasks.length; index += 1) {
     const task = row(candidate.tasks[index])
-    if (!task || !exact(task, ["taskId", "status", "role", "subtreeComplete", "pendingDescendantCount", "resultSummary", "failureReason"])
+    const hasFailureCode = task !== null && Object.hasOwn(task, "failureCode")
+    if (!task || !exact(task, hasFailureCode
+      ? ["taskId", "status", "role", "subtreeComplete", "pendingDescendantCount", "resultSummary", "failureReason", "failureCode"]
+      : ["taskId", "status", "role", "subtreeComplete", "pendingDescendantCount", "resultSummary", "failureReason"])
       || task.taskId !== targetTaskIds[index] || typeof task.status !== "string" || !TASK_STATUSES.has(task.status as RootBudgetWaitTaskStatus)
       || typeof task.role !== "string" || !ROLE.test(task.role) || typeof task.subtreeComplete !== "boolean"
       || !Number.isSafeInteger(task.pendingDescendantCount) || Number(task.pendingDescendantCount) < 0
       || Number(task.pendingDescendantCount) > MAX_PENDING_DESCENDANTS || !boundedText(task.resultSummary, MAX_SUMMARY_BYTES)
-      || !boundedText(task.failureReason, MAX_FAILURE_BYTES)) return null
+      || !boundedText(task.failureReason, MAX_FAILURE_BYTES)
+      || hasFailureCode && task.failureCode !== null && task.failureCode !== "budget_exhausted") return null
     const taskStatus = task.status as RootBudgetWaitTaskStatus
     if (task.subtreeComplete && (!TERMINAL_TASK_STATUSES.has(taskStatus) || task.pendingDescendantCount !== 0)) return null
+    if (task.failureCode === "budget_exhausted" && (taskStatus !== "failed" || task.role !== "scout")) return null
     tasks.push({ taskId: task.taskId as string, status: taskStatus, role: task.role as string,
       subtreeComplete: task.subtreeComplete, pendingDescendantCount: Number(task.pendingDescendantCount),
-      resultSummary: task.resultSummary as string | null, failureReason: task.failureReason as string | null })
+      resultSummary: task.resultSummary as string | null, failureReason: task.failureReason as string | null,
+      ...(hasFailureCode ? { failureCode: task.failureCode as RootBudgetWaitTaskFailureCode | null } : {}) })
   }
   const completeIds = tasks.filter(task => task.subtreeComplete).map(task => task.taskId)
   if (status === "scope_conflict") {
