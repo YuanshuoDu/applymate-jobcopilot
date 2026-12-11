@@ -259,9 +259,10 @@ async function seedFixture(pool: Pool, maxSteps = 128): Promise<Fixture> {
      "constraints", "successCriteria", "allowedActions", "context", "expectedOutputSchema", "modelProfileSnapshot", "toolPolicySnapshot",
      "budgetSnapshot", "attemptCount", "maxAttempts", "leaseOwner", "leaseExpiresAt", "updatedAt")
     VALUES ($1, $2, $3, NULL, NULL, '/root', 0, 'orchestrator', 'root', 'running', 'shared Root child budget acceptance',
-      '[]'::jsonb, '[]'::jsonb, '["agent.plan", "jobs.search"]'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb,
+      '[]'::jsonb, '[]'::jsonb, $7::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb,
       $4::jsonb, 1, 2, $5, $6, CURRENT_TIMESTAMP) RETURNING "leaseExpiresAt"`,
-  [rootTaskId, sessionId, turnId, JSON.stringify(budgetSnapshot), turnOwner, durableLease.leaseExpiresAt])
+  [rootTaskId, sessionId, turnId, JSON.stringify(budgetSnapshot), turnOwner, durableLease.leaseExpiresAt,
+    JSON.stringify(["agent.plan", ...TASK_GRAPH_TEMPLATES.scout.allowedActions])])
   if (insertedRoot.rows.length !== 1 || !(insertedRoot.rows[0]?.leaseExpiresAt instanceof Date)
     || insertedRoot.rows[0].leaseExpiresAt.getTime() !== durableLease.leaseExpiresAt.getTime()) {
     throw new Error("root budget fixture Turn and Root leases do not share one epoch")
