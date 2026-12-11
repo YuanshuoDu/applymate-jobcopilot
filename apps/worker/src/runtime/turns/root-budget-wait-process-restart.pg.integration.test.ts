@@ -13,6 +13,7 @@ import { CHILD_STEP_RESERVATION_POLICY, taskGraphChildStepReservationPolicy } fr
 import { redactJobReadOutput } from "../tools/job-read-output-redaction.js"
 import { ROOT_CHILD_STEP_BUDGET_ENABLED_ENV, readRootStepReservations } from "./turn-engine-root-step-reservations.js"
 import { rootBudgetWaitCandidateStepId } from "../subagents/root-budget-wait-protocol.js"
+import { turnJobId } from "./recovery-scanner-common.js"
 
 const DATABASE_NAME = "applymate_agent_brain_ci"
 const fixturePath = fileURLToPath(new URL("../../queue/root-budget-wait-process-restart.fixture.mjs", import.meta.url))
@@ -284,6 +285,7 @@ const SAFE_VERIFICATION_REASONS = new Set([
 type TerminalStepSummary = { taskId: string; status: string; errorCode: string | null; count: number }
 type TerminalEventSummary = { taskId: string; type: string; count: number }
 type SafeTurnFailureRow = Readonly<{ failureFamily: string; count: number }>
+type SafeTurnDlqRow = Readonly<{ reasonCategory: string; errorCategory: string; count: number }>
 type WorkerTwoWaitSnapshot = Readonly<{
   turnStatus: unknown; turnError: unknown; turnLeaseCleared: unknown; rootStatus: unknown; rootFailure: unknown;
   rootLeaseCleared: unknown; rootLeaseMatchesTurn: unknown; childStatus: unknown; childFailure: unknown;
@@ -334,6 +336,42 @@ function safeRootWaitStatus(value: unknown, distinctCount: unknown): string {
 }
 
 function safeBoolean(value: unknown): string { return value === true ? "yes" : value === false ? "no" : "unknown" }
+
+const SAFE_TURN_JOB_STATES = new Set(["completed", "failed", "delayed", "active", "prioritized", "waiting", "waiting-children", "paused", "unknown"])
+const SAFE_TURN_JOB_FAILURES = new Map([
+  ["turn_execution_error", "execution"], ["lease_not_available", "lease_not_available"], ["lease_lost", "lease"],
+  ["cognitive_agenda_resume_fence_invalid", "resume_fence"], ["schema_invalid_payload", "payload_invalid"],
+])
+const SAFE_TURN_DLQ_REASONS = new Set(["schema", "max_retries", "execution", "lease", "resume_fence", "other"])
+const SAFE_TURN_DLQ_ERRORS = new Set(["execution", "lease_not_available", "lease", "resume_fence", "payload_invalid", "other"])
+
+function safeTurnJobFailure(value: unknown): string {
+  if (value == null || value === "") return "none"
+  return typeof value === "string" ? SAFE_TURN_JOB_FAILURES.get(value) ?? "other" : "other"
+}
+
+function projectSafeTurnJobSnapshot(input: Readonly<{
+  outboxAttempts: unknown; generation: unknown; state: unknown; attemptsMade: unknown; maxAttempts: unknown;
+  processed: unknown; finished: unknown; jobIdMatches: unknown; payloadMatches: unknown; failure: unknown;
+  turnStatus: unknown; leaseVersion: unknown
+}>): string {
+  const state = typeof input.state === "string" && SAFE_TURN_JOB_STATES.has(input.state) ? input.state : "unknown"
+  return `bull=outbox:${safeOptionalTerminalCount(input.outboxAttempts)}/generation:${safeOptionalTerminalCount(input.generation)}`
+    + `/${state}/attempts:${safeOptionalTerminalCount(input.attemptsMade)}of${safeOptionalTerminalCount(input.maxAttempts)}`
+    + `/processed:${safeBoolean(input.processed)}/finished:${safeBoolean(input.finished)}`
+    + `/jobId:${safeBoolean(input.jobIdMatches)}/payload:${safeBoolean(input.payloadMatches)}/failure:${safeTurnJobFailure(input.failure)}`
+    + `/turn:${safeTerminalStatus(input.turnStatus)}/leaseVersion:${safeTerminalCount(input.leaseVersion)}`
+}
+
+function projectSafeTurnDlqSummary(rows: readonly SafeTurnDlqRow[]): string {
+  if (rows.length === 0) return "dlq=none"
+  if (rows.length > 8) return "dlq=many"
+  return `dlq=${[...rows].map(row => {
+    const reason = SAFE_TURN_DLQ_REASONS.has(row.reasonCategory) ? row.reasonCategory : "other"
+    const error = SAFE_TURN_DLQ_ERRORS.has(row.errorCategory) ? row.errorCategory : "other"
+    return `${reason}/${error}:${safeTerminalCount(row.count)}`
+  }).sort().join(",")}`
+}
 
 function safeTaskStepSummary(taskId: string, rows: readonly TerminalStepSummary[]): string {
   const entries = rows.filter(row => row.taskId === taskId)
@@ -627,6 +665,68 @@ async function safeWorkerTwoTerminalSnapshot(ids: FixtureIds): Promise<string> {
   }
 }
 
+async function safeTurnQueueGenerationSnapshot(ids: FixtureIds): Promise<string> {
+  if (!pool || !turnQueue || !ids.turnId || !ids.sessionId || !ids.userId || !ids.rootTaskId || !ids.waitId) return "bull=unavailable"
+  try {
+    const expectedOwner = `root-budget-wait:${ids.waitId}`
+    const dispatch = await pool.query<{ attempts: number; ownerId: string | null; published: boolean; turnStatus: string; leaseVersion: number }>(
+      `SELECT dispatch."attemptCount" AS "attempts", dispatch."payload"->>'ownerId' AS "ownerId",
+          dispatch."publishedAt" IS NOT NULL AS "published", turn."status" AS "turnStatus", turn."leaseVersion"
+       FROM "agent_outbox" AS dispatch
+       JOIN "agent_turns" AS turn ON turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3
+         AND turn."rootTaskId" = $5
+       JOIN "agent_sessions" AS session ON session."id" = turn."sessionId" AND session."userId" = turn."userId"
+       WHERE dispatch."topic" = 'agent.turn.dispatch' AND dispatch."aggregateId" = $2
+         AND dispatch."idempotencyKey" = $4 AND dispatch."payload"->>'turnId' = $1
+         AND dispatch."payload"->>'sessionId' = $2 AND dispatch."payload"->>'ownerId' = $6
+       LIMIT 2`,
+      [ids.turnId, ids.sessionId, ids.userId, `turn-dispatch:${ids.turnId}`, ids.rootTaskId, expectedOwner])
+    if (dispatch.rows.length !== 1) return `bull=dispatch_${dispatch.rows.length === 0 ? "missing" : "ambiguous"}`
+    const row = dispatch.rows[0]!
+    if (row.published !== true || !Number.isSafeInteger(row.attempts) || row.attempts < 1 || row.ownerId !== expectedOwner) {
+      return "bull=dispatch_mismatch"
+    }
+    const generation = Math.max(0, row.attempts - 1)
+    const expectedJobId = turnJobId(ids.turnId, generation)
+    const job = await turnQueue.getJob(expectedJobId)
+    if (!job) return projectSafeTurnJobSnapshot({ outboxAttempts: row.attempts, generation, state: "unknown",
+      attemptsMade: null, maxAttempts: null, processed: null, finished: null, jobIdMatches: false,
+      payloadMatches: false, failure: null, turnStatus: row.turnStatus, leaseVersion: row.leaseVersion })
+    const payload = jsonRecord(job.data)
+    const state = await job.getState().catch(() => "unknown")
+    return projectSafeTurnJobSnapshot({ outboxAttempts: row.attempts, generation, state,
+      attemptsMade: job.attemptsMade, maxAttempts: job.opts.attempts,
+      processed: job.processedOn != null, finished: job.finishedOn != null,
+      jobIdMatches: job.id === expectedJobId,
+      payloadMatches: payload?.turnId === ids.turnId && payload?.sessionId === ids.sessionId && payload?.ownerId === expectedOwner,
+      failure: job.failedReason, turnStatus: row.turnStatus, leaseVersion: row.leaseVersion })
+  } catch { return "bull=unavailable" }
+}
+
+async function safeTurnDeadLetterSnapshot(ids: FixtureIds): Promise<string> {
+  if (!pool || !ids.turnId || !ids.sessionId || !ids.waitId) return "dlq=unavailable"
+  try {
+    const result = await pool.query<SafeTurnDlqRow>(
+      `SELECT CASE payload->>'reason_code'
+          WHEN 'schema_invalid_payload' THEN 'schema' WHEN 'max_retries_exhausted' THEN 'max_retries'
+          WHEN 'execution_failed' THEN 'execution' WHEN 'lease_lost' THEN 'lease'
+          WHEN 'cognitive_agenda_resume_fence_invalid' THEN 'resume_fence' ELSE 'other' END AS "reasonCategory",
+        CASE payload->>'error_code'
+          WHEN 'turn_execution_error' THEN 'execution' WHEN 'lease_not_available' THEN 'lease_not_available'
+          WHEN 'lease_lost' THEN 'lease' WHEN 'cognitive_agenda_resume_fence_invalid' THEN 'resume_fence'
+          WHEN 'invalid_payload' THEN 'payload_invalid' ELSE 'other' END AS "errorCategory",
+        COUNT(*)::int AS "count"
+       FROM "agent_outbox"
+       WHERE "topic" = 'agent.turn.dlq' AND "aggregateId" = $1
+         AND "payload"->>'turnId' = $1 AND "payload"->>'sessionId' = $2
+         AND "payload"->>'ownerId' = $3
+       GROUP BY "reasonCategory", "errorCategory"
+       ORDER BY "reasonCategory", "errorCategory" LIMIT 9`,
+      [ids.turnId, ids.sessionId, `root-budget-wait:${ids.waitId}`])
+    return projectSafeTurnDlqSummary(result.rows)
+  } catch { return "dlq=unavailable" }
+}
+
 async function safeWorkerOneWaitSnapshot(ids: FixtureIds): Promise<string> {
   if (!pool || !ids.turnId || !ids.rootTaskId || !ids.childTaskId) return "worker_one_snapshot=unavailable"
   let client: PoolClient | undefined
@@ -867,6 +967,17 @@ describe("Root budget disposable queue pause ownership", () => {
       + ";waitStep=completed/none;candidate=1/running/none;binding=0/0;resume=1/1;turnFailed=1/1/completion_gate:1,other:1;dispatch=1/1/1/1"
       + ";rootSteps=completed:2/none,waiting_for_dependency:1/none;childSteps=completed:2/none;rootEvents=modelStarted:2;childEvents=modelCompleted:2")
     expect(workerTwoSnapshot).not.toContain("private")
+    expect(projectSafeTurnJobSnapshot({ outboxAttempts: 3, generation: 2, state: "completed", attemptsMade: 4,
+      maxAttempts: 5, processed: true, finished: true, jobIdMatches: true, payloadMatches: true,
+      failure: "turn_execution_error", turnStatus: "failed", leaseVersion: 2 }))
+      .toBe("bull=outbox:3/generation:2/completed/attempts:4of5/processed:yes/finished:yes/jobId:yes/payload:yes/failure:execution/turn:failed/leaseVersion:2")
+    const dlqSnapshot = projectSafeTurnDlqSummary([{ reasonCategory: "max_retries", errorCategory: "execution", count: 1 },
+      { reasonCategory: "private reason", errorCategory: "private error", count: 1 }])
+    expect(dlqSnapshot).toBe("dlq=max_retries/execution:1,other/other:1")
+    expect(dlqSnapshot).not.toContain("private")
+    expect(projectSafeTurnJobSnapshot({ outboxAttempts: "raw", generation: -1, state: "private", attemptsMade: Number.NaN,
+      maxAttempts: "secret", processed: "raw", finished: false, jobIdMatches: true, payloadMatches: false,
+      failure: "private reason", turnStatus: "private", leaseVersion: -1 })).not.toContain("private")
     expect(waitSnapshot).not.toContain("private")
     expect(projectSafeWorkerOneWaitSnapshot({ turnStatus: "private", turnError: "private", turnLeaseCleared: "private",
       rootStatus: "private", rootFailure: "private", childStatus: "private", childFailure: "private", waitStatus: "private",
@@ -1478,7 +1589,10 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
       } else if (workerTwoFailureSource && workerTwoFailureSource.exitCode !== null
         && safeFixtureErrorCategory(workerTwoFailureSource.errors) === "turn_terminal"
         && !workerTwoFailureSource.output.includes("ROOT_WAIT_CONTEXT_VERIFIED")) {
-        testFailure = new Error(`${fixtureFailureDiagnostic(workerTwoFailureSource)}; ${await safeWorkerTwoTerminalSnapshot(ids)}`)
+        const [turnSnapshot, bullSnapshot, deadLetterSnapshot] = await Promise.all([
+          safeWorkerTwoTerminalSnapshot(ids), safeTurnQueueGenerationSnapshot(ids), safeTurnDeadLetterSnapshot(ids),
+        ])
+        testFailure = new Error(`${fixtureFailureDiagnostic(workerTwoFailureSource)}; ${turnSnapshot}; ${bullSnapshot}; ${deadLetterSnapshot}`)
       } else testFailure = error
       hasTestFailure = true
     }
