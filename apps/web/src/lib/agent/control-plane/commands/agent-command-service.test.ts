@@ -67,10 +67,12 @@ function makeDb(options: {
       rawQueries.push(query)
       const strings = (query as { strings?: readonly string[] }).strings ?? []
       const sql = strings.join(" ")
+      if (sql.includes("pg_advisory_xact_lock")) return [{ lock_acquired: "" }]
+      if (sql.includes('FROM "agent_root_history_eligible_source_generations"')) return []
       if (sql.includes('FROM "agent_sessions"')) {
         const openFence = sql.includes('"status" NOT IN')
         const available = sessionExists && sessionOwnerId === ownerId && (!openFence || !["aborted", "archived"].includes(sessionStatus))
-        return available ? [{ id: "session_1", status: sessionStatus }] : []
+        return available ? [{ id: "session_1", userId: sessionOwnerId, status: sessionStatus, source: options.sessionSource ?? "user" }] : []
       }
       if (sql.includes('SELECT "input", "rootTaskId" FROM "agent_turns"')) {
         return [{ input: options.activeInput ?? {}, rootTaskId: options.steeringRootTaskId ?? null }]
