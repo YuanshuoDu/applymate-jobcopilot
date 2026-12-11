@@ -4468,12 +4468,12 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
 
   async function clearReviewedPreIntentWork(
     queue: InstanceType<typeof Queue>, scope: (typeof reviewedScopes)[number], fill: ReviewedFillWitness | undefined,
-  ): Promise<void> {
+  ): Promise<string> {
     const turns = turnQueue, subagents = subagentQueue
     if (!turns || !subagents) throw new Error("reviewed_pre_intent_queue_unavailable")
     const { userId, jobId, sessionId } = scope
     const [session, task, turnRows, childRows, outboxes, attempts] = await Promise.all([
-      testDb.agentSession.findUnique({ where: { id: sessionId }, select: { userId: true, source: true } }),
+      testDb.agentSession.findUnique({ where: { id: sessionId }, select: { userId: true, source: true, status: true } }),
       testDb.applicationTask.findFirst({ where: scope, select: { id: true, workerTaskId: true, fillTurnId: true } }),
       testDb.agentTurn.findMany({ where: { userId, sessionId }, select: { id: true } }),
       testDb.subAgentTask.findMany({ where: { sessionId, session: { userId } }, select: { id: true } }),
@@ -4531,6 +4531,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         throw new Error("reviewed_pre_intent_cleanup_outbox_changed")
       }
     })
+    return session?.status ?? "missing"
   }
 
   it("completes the original reviewed Fill before creating its approved submit intent", async () => {
@@ -4661,7 +4662,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           || (fill && (!scope || scope.userId !== fill.userId || scope.sessionId !== fill.sessionId || scope.jobId !== fill.jobId))) {
           throw new Error("reviewed_pre_intent_cleanup_scope_invalid")
         }
-        if (scope) await clearReviewedPreIntentWork(queue, scope, fill)
+        const cleanedSessionStatus = scope ? await clearReviewedPreIntentWork(queue, scope, fill) : undefined
         cleanupStage = "submission_requests"
         const stats = await requestFixtureStats()
         const requestFailure = !submissionBaseline ? "baseline_missing"
@@ -4680,7 +4681,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         }
         if (status === 200 && fill) {
           cleanupStage = "post_queue_session_read"
-          const currentStatus = await readReviewedSessionStatus(fill)
+          const currentStatus = cleanedSessionStatus ?? await readReviewedSessionStatus(fill)
           if (currentStatus !== "running") {
             const statusClass = ["waiting_for_user", "completed", "failed", "cancelled", "aborted", "archived", "paused", "pausing", "resuming", "missing"].includes(currentStatus)
               ? currentStatus : "other"
