@@ -718,7 +718,7 @@ describePg("restricted Root Wait discovery on disposable PostgreSQL", () => {
   it("rotates fair pages, serializes scanner claims, reclaims expired leases, and rejects stale tokens", async () => {
     type FairPagePhase = "seed" | "initial_reset" | "eligible_count" | "fair_claim" | "fair_complete" | "fair_ack"
       | "concurrency_reset" | "holder_connect" | "holder_begin" | "holder_claim" | "contender_start" | "observe_lock"
-      | "holder_commit" | "contender_result" | "holder_complete" | "holder_ack" | "holder_cleanup"
+      | "holder_commit" | "contender_result" | "holder_release" | "holder_complete" | "holder_ack" | "holder_cleanup"
       | "abandoned_claim" | "stale_ack" | "expire_lease" | "read_constraint" | "drop_constraint"
       | "write_malformed_cursor" | "verify_malformed_cursor" | "restore_constraint" | "reclaimed_claim"
       | "reclaimed_complete" | "reclaimed_ack" | "invalid_limit" | "invalid_page_limit" | "invalid_sql_limit"
@@ -800,6 +800,12 @@ describePg("restricted Root Wait discovery on disposable PostgreSQL", () => {
     const holder = await scannerPool!.connect()
     let contender: Promise<Awaited<ReturnType<typeof secondScanner.claimPage>>> | undefined
     let holderToken: string | null = null
+    let holderReleased = false
+    const releaseHolder = () => {
+      if (holderReleased) return
+      holderReleased = true
+      holder.release()
+    }
     try {
       phase = "holder_begin"
       await holder.query("BEGIN")
@@ -824,6 +830,9 @@ describePg("restricted Root Wait discovery on disposable PostgreSQL", () => {
       await holder.query("COMMIT")
       phase = "contender_result"
       expect(await contender).toMatchObject({ status: "busy" })
+      phase = "holder_release"
+      releaseHolder()
+      expect(scannerPool!.idleCount).toBe(1)
       phase = "holder_complete"
       for (const fixture of [first, second]) expect(await discovery.completeCandidate(holderToken!, {
         delivery: "fresh", protocolVersion: 1, waitId: fixture.waitId, discoverySequence: fixture.discoverySequence,
@@ -833,8 +842,10 @@ describePg("restricted Root Wait discovery on disposable PostgreSQL", () => {
       expect(await discovery.acknowledgePage(holderToken!)).toBe(true)
     } finally {
       phase = "holder_cleanup"
-      await holder.query("ROLLBACK").catch(() => undefined)
-      holder.release()
+      if (!holderReleased) {
+        await holder.query("ROLLBACK").catch(() => undefined)
+        releaseHolder()
+      }
       await contender?.catch(() => null)
     }
 
