@@ -208,6 +208,7 @@ function safeReviewedWakeupCheckpoint(value: unknown): Record<string, unknown> {
 
 type ReviewedSourceModelOutcome = "missing" | "started_only" | "completed" | "failed" | "ambiguous"
 type ReviewedSourceToolReceipt = "missing" | "invalid" | "plan" | "wait" | "other"
+type ReviewedSourceToolResult = "missing" | "duplicate" | "malformed" | "ambiguous" | "error" | "plan_receipt" | "other"
 
 function reviewedSourceTurnFailureProjection(input: {
   waitError: unknown
@@ -220,6 +221,8 @@ function reviewedSourceTurnFailureProjection(input: {
   modelOutcome?: ReviewedSourceModelOutcome
   modelFailureErrorCode?: string | null
   lastToolReceipt?: ReviewedSourceToolReceipt
+  lastToolResult?: ReviewedSourceToolResult
+  lastToolResultErrorCode?: string | null
 }) {
   const statuses = ["queued", "in_progress", "waiting_for_dependency", "waiting_for_approval", "waiting_for_user",
     "interrupted", "cancelled", "failed", "completed"]
@@ -241,6 +244,8 @@ function reviewedSourceTurnFailureProjection(input: {
     modelOutcome: input.modelOutcome ?? (input.modelStarted ? "started_only" : "missing"),
     modelFailureErrorCode: input.modelFailureErrorCode ?? "none",
     lastToolReceipt: input.lastToolReceipt ?? "missing",
+    lastToolResult: input.lastToolResult ?? "missing",
+    lastToolResultErrorCode: diagnosticMachineErrorCode(input.lastToolResultErrorCode) ?? "none",
   }
 }
 
@@ -264,17 +269,47 @@ async function readReviewedSourceModelOutcome(input: { sessionId: string; turnId
     failureSequence: failed.length === 1 ? failed[0]!.sequence : null }
 }
 
-async function readLastReviewedSourceToolReceipt(input: { sessionId: string; turnId: string; rootTaskId: string; beforeSequence: bigint | null }): Promise<ReviewedSourceToolReceipt> {
-  if (input.beforeSequence === null) return "invalid"
+async function readLastReviewedSourceToolReceipt(input: { sessionId: string; turnId: string; rootTaskId: string; beforeSequence: bigint | null }): Promise<{
+  receipt: ReviewedSourceToolReceipt; result: ReviewedSourceToolResult; resultErrorCode: string | null
+}> {
+  if (input.beforeSequence === null) return { receipt: "invalid", result: "missing", resultErrorCode: null }
   const event = await testDb.agentEvent.findFirst({ where: { sessionId: input.sessionId, turnId: input.turnId, taskId: input.rootTaskId,
     type: "tool_call.completed", actor: "orchestrator", sequence: { lt: input.beforeSequence } }, orderBy: { sequence: "desc" },
     select: { correlationId: true, itemId: true, idempotencyKey: true, payload: true } })
-  if (!event) return "missing"
+  if (!event) return { receipt: "missing", result: "missing", resultErrorCode: null }
   const payload = jsonRecord(event.payload)
   if (typeof event.correlationId !== "string" || !event.itemId
     || event.idempotencyKey !== `turn:${input.turnId}:event:tool-finished:${event.correlationId}`
-    || payload?.toolCallId !== event.correlationId || payload.taskId !== input.rootTaskId || payload.status !== "completed") return "invalid"
-  return payload.toolName === "agent.plan" ? "plan" : payload.toolName === "agent.wait" ? "wait" : "other"
+    || payload?.toolCallId !== event.correlationId || payload.taskId !== input.rootTaskId || payload.status !== "completed") {
+    return { receipt: "invalid", result: "missing", resultErrorCode: null }
+  }
+  const toolName: ReviewedSourceToolReceipt = payload.toolName === "agent.plan" ? "plan" : payload.toolName === "agent.wait" ? "wait" : "other"
+  const callItem = await testDb.agentItem.findFirst({ where: { id: event.itemId, sessionId: input.sessionId, turnId: input.turnId,
+    taskId: input.rootTaskId, type: "tool_call" }, select: { stepId: true, status: true, content: true } })
+  const callContent = jsonRecord(callItem?.content)
+  if (!callItem || !callItem.stepId || callItem.status !== "completed" || callContent?.toolCallId !== event.correlationId
+    || callContent.toolName !== payload.toolName) return { receipt: toolName, result: "malformed", resultErrorCode: null }
+  const resultRows = await testDb.agentItem.findMany({ where: { sessionId: input.sessionId, turnId: input.turnId, taskId: input.rootTaskId,
+    stepId: callItem.stepId, type: "tool_result" }, orderBy: [{ createdAt: "asc" }, { id: "asc" }], select: { status: true, content: true }, take: 17 })
+  if (resultRows.length === 17) return { receipt: toolName, result: "ambiguous", resultErrorCode: null }
+  const matchingResults = resultRows.filter(row => jsonRecord(row.content)?.toolCallId === event.correlationId)
+  if (matchingResults.length > 1) return { receipt: toolName, result: "duplicate", resultErrorCode: null }
+  const resultItem = matchingResults[0]
+  const result = jsonRecord(resultItem?.content)
+  if (!resultItem || !result) return { receipt: toolName, result: "missing", resultErrorCode: null }
+  if (resultItem.status !== "completed" || Object.keys(result).length !== 3 || !["toolCallId", "output", "errorCode"].every(key => Object.hasOwn(result, key))) {
+    return { receipt: toolName, result: "malformed", resultErrorCode: "none" }
+  }
+  const resultErrorCode = diagnosticMachineErrorCode(result.errorCode) ?? "none"
+  if (result.errorCode !== null) return { receipt: toolName, result: "error", resultErrorCode }
+  if (toolName === "plan") {
+    const output = jsonRecord(result.output)
+    const validPlan = output && Object.keys(output).length === 4 && ["status", "revision", "nodes", "readyTaskIds"].every(key => Object.hasOwn(output, key))
+      && (output.status === "accepted" || output.status === "duplicate") && typeof output.revision === "number" && output.revision >= 1
+      && Array.isArray(output.nodes) && Array.isArray(output.readyTaskIds)
+    return { receipt: toolName, result: validPlan ? "plan_receipt" : "other", resultErrorCode }
+  }
+  return { receipt: toolName, result: "other", resultErrorCode }
 }
 
 async function emitReviewedSourceTurnFailure(userId: string, sessionId: string, turnId: string, waitError: unknown,
@@ -295,10 +330,11 @@ async function emitReviewedSourceTurnFailure(userId: string, sessionId: string, 
     const step = steps[0] ?? null
     const model = root && step ? await readReviewedSourceModelOutcome({ sessionId, turnId, rootTaskId: rootTaskId!, stepId: step.id })
       : { state: "missing" as const, started: false, failureErrorCode: null, failureSequence: null }
-    const lastToolReceipt = root ? await readLastReviewedSourceToolReceipt({ sessionId, turnId, rootTaskId: rootTaskId!,
-      beforeSequence: model.failureSequence }) : "missing"
+    const tool = root ? await readLastReviewedSourceToolReceipt({ sessionId, turnId, rootTaskId: rootTaskId!,
+      beforeSequence: model.failureSequence }) : { receipt: "missing" as const, result: "missing" as const, resultErrorCode: null }
     const projection = reviewedSourceTurnFailureProjection({ waitError, terminalTurn, checkpoint, turn, root, step,
-      modelStarted: model.started, modelOutcome: model.state, modelFailureErrorCode: model.failureErrorCode, lastToolReceipt })
+      modelStarted: model.started, modelOutcome: model.state, modelFailureErrorCode: model.failureErrorCode,
+      lastToolReceipt: tool.receipt, lastToolResult: tool.result, lastToolResultErrorCode: tool.resultErrorCode })
     process.stderr.write(`REVIEWED_SOURCE_TURN_BOUNDARY ${JSON.stringify(projection)}\n`)
   } catch { process.stderr.write("REVIEWED_SOURCE_TURN_BOUNDARY unavailable\n") }
 }
@@ -346,6 +382,16 @@ describe("completed Fill integration failure categories", () => {
       modelStarted: false, modelOutcome: "missing", modelFailureErrorCode: "none", lastToolReceipt: "missing",
       checkpoint: { snapshotAvailable: false } })
     expect(JSON.stringify(projection)).not.toMatch(/private error|private-root|private reason|private-step/)
+  })
+
+  it("projects only the closed source tool-result category and error code", () => {
+    const projection = reviewedSourceTurnFailureProjection({
+      waitError: new Error("private wait detail"), checkpoint: { snapshotAvailable: false }, turn: null, root: null, step: null,
+      modelStarted: true, modelOutcome: "failed", lastToolReceipt: "plan", lastToolResult: "error",
+      lastToolResultErrorCode: "private result detail",
+    })
+    expect(projection).toMatchObject({ lastToolReceipt: "plan", lastToolResult: "error", lastToolResultErrorCode: "present" })
+    expect(JSON.stringify(projection)).not.toContain("private result detail")
   })
 
   it("keeps exact source-turn recovery evidence closed and redacts identities and raw errors", () => {
