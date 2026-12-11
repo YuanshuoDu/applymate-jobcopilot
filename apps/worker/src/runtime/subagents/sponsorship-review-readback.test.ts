@@ -74,7 +74,7 @@ describe("private sponsorship review readback", () => {
     expect(observation).toMatchObject({ status: "explicit", claim: { polarity: "unavailable", countryCode: "IE" } })
   })
 
-  it("keeps the role and country together across a company Inc. abbreviation", () => {
+  it("keeps an Inc. phrase outside the closed role-country claim inconclusive", () => {
     const description = "For this Backend Engineer role at Example Inc. in Ireland, work visa sponsorship is available."
     const { source, packet, control } = setup(description)
     const ref = packet.evidence[0]!.referenceId
@@ -82,7 +82,7 @@ describe("private sponsorship review readback", () => {
       { disposition: "passed", reasonCode: "meets_criterion", evidenceReferenceIds: [ref] },
       { disposition: "failed", reasonCode: "does_not_meet_criterion", evidenceReferenceIds: [] },
     ])
-    expect(observation).toMatchObject({ status: "explicit", claim: { polarity: "available", countryCode: "IE" } })
+    expect(observation).toMatchObject({ status: "inconclusive", reason: "interpretation_unverified" })
   })
 
   it.each([
@@ -98,6 +98,16 @@ describe("private sponsorship review readback", () => {
     ["e.g. before qualifier", "For this Backend Engineer role in Ireland, work visa sponsorship is available, e.g. only if the applicant already has the right to work."],
     ["Inc. before ellipsis qualifier", "For this Backend Engineer role at Example Inc. in Ireland, work visa sponsorship is available... only if the applicant already has the right to work."],
     ["repeated terminal punctuation", "For this Backend Engineer role in Ireland, work visa sponsorship is available!!!"],
+    ["later correction", "For this Backend Engineer role in Ireland, work visa sponsorship is available. That statement is incorrect."],
+    ["later correction synonym", "For this Backend Engineer role in Ireland, work visa sponsorship is available. The statement is inaccurate."],
+    ["later not-correct correction", "For this Backend Engineer role in Ireland, work visa sponsorship is available. That statement is not correct."],
+    ["later false claim", "For this Backend Engineer role in Ireland, work visa sponsorship is available. That is not true."],
+    ["same-sentence applicant permit condition", "For this Backend Engineer role in Ireland, work visa sponsorship is available to candidates who already hold an Irish employment permit."],
+    ["same-sentence applicant work-right condition", "For this Backend Engineer role in Ireland, work visa sponsorship is available to candidates who already have the right to work."],
+    ["later applicant permit condition", "For this Backend Engineer role in Ireland, work visa sponsorship is available. It is only available to candidates who already hold an Irish employment permit."],
+    ["later applicant condition", "For this Backend Engineer role in Ireland, work visa sponsorship is available. It is available to applicants who already possess an Irish employment permit."],
+    ["provided condition", "For this Backend Engineer role in Ireland, work visa sponsorship is available, provided the applicant already holds a permit."],
+    ["when condition", "For this Backend Engineer role in Ireland, work visa sponsorship is available when the applicant has an employment permit."],
   ])("keeps %s inconclusive despite a passing available criterion", (_label, description) => {
     const { source, packet, control } = setup(description)
     const ref = packet.evidence[0]!.referenceId
@@ -174,11 +184,12 @@ describe("private sponsorship review readback", () => {
     expect(observation).toMatchObject({ status: "inconclusive", reason: "interpretation_unverified" })
   })
 
-  it("keeps an 8 KiB reviewed listing private while projecting only its verified bounded segment", () => {
-    const description = `For this Backend Engineer role in Ireland, work visa sponsorship is available. PRIVATE-REVIEW-CANARY. ${"Additional listing details. ".repeat(285)}`
+  it("keeps an 8 KiB reviewed listing private while projecting its bounded segment with the sponsorship privacy canary", () => {
+    const description = `For this Backend Engineer role in Ireland, work visa sponsorship is available. PRIVATE-SPONSORSHIP-REVIEW-CANARY. ${"Additional listing details. ".repeat(285)}`
     expect(Buffer.byteLength(description, "utf8")).toBeGreaterThan(1024)
+    expect(Buffer.byteLength(description, "utf8")).toBeLessThanOrEqual(8 * 1024)
     const { source, packet, control } = setup(description)
-    const selected = packet.evidence.find(item => item.summary.includes("PRIVATE-REVIEW-CANARY"))!
+    const selected = packet.evidence.find(item => item.summary.includes("PRIVATE-SPONSORSHIP-REVIEW-CANARY"))!
     const segment = JSON.parse(selected.summary) as { startByte: number; endByte: number; quote: string }
     const observation = resultFor(source, packet, control, [
       { disposition: "passed", reasonCode: "meets_criterion", evidenceReferenceIds: [selected.referenceId] },
@@ -190,7 +201,7 @@ describe("private sponsorship review readback", () => {
     expect(observation.sourceContext.descriptionExcerpt).toBe(segment.quote)
     expect(observation.sourceContext.descriptionExcerptStartByte).toBe(segment.startByte)
     expect(Buffer.byteLength(observation.sourceContext.descriptionExcerpt, "utf8")).toBeLessThanOrEqual(900)
-    expect(observation.sourceContext.descriptionExcerpt).toContain("PRIVATE-REVIEW-CANARY")
+    expect(observation.sourceContext.descriptionExcerpt).toContain("PRIVATE-SPONSORSHIP-REVIEW-CANARY")
     expect(JSON.stringify(observation)).not.toContain(description)
   })
 

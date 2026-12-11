@@ -6,7 +6,7 @@ import {
 } from "./sponsorship-observation-contract.js"
 import { canonicalNativeVerificationJson, digestNativeVerificationValue, type NativeVerificationControl, type NativeVerificationPacket } from "./native-verification-contract.js"
 import { parseNativeVerificationReport } from "./native-verification-report.js"
-import { sponsorshipQuoteMatchesTargetScope, type SponsorshipReviewPacket } from "./sponsorship-review-packet.js"
+import { sponsorshipCountryName, sponsorshipQuoteMatchesTargetScope, type SponsorshipReviewPacket } from "./sponsorship-review-packet.js"
 
 type Row = Record<string, unknown>
 const MAX_PRIVATE_PROOF_BYTES = 32 * 1024
@@ -40,12 +40,11 @@ function utf8Prefix(value: string, maxBytes: number): string {
 type CitationSegment = Readonly<{ startByte: number; endByte: number; quote: string }>
 type SentenceSpan = CitationSegment
 
-const SPONSOR_OR_SPONSORSHIP_MENTION = /\bsponsor(?:s|ed|ing)?\b|\bsponsorships?\b/giu
-const HAS_SPONSORSHIP_MENTION = /\bsponsorships?\b/iu
-const AVAILABLE_SPONSORSHIP = /\b(?:work\s+)?visa\s+sponsorship\s+(?:(?:is|are)\s+)?available\b/giu
-const UNAVAILABLE_SPONSORSHIP = /\b(?:work\s+)?visa\s+sponsorship\s+(?:(?:is|are)\s+)?(?:not\s+available|unavailable)\b/giu
 const QUALIFIER_OR_CONTRADICTION = /\b(?:if|unless|except|only|provided|subject\s+to|depending|contingent|conditional|may|might|could|would|typically|generally|case[- ]by[- ]case|eligible|where\s+applicable|based\s+on|when|however|although|but|whereas|otherwise|requires?|required|not|no|never|cannot|can(?:not|'t|’t)|unable|refus(?:e|al)|deny|denied|depends?)\b/iu
+const EXPLICIT_SPONSORSHIP_STATUS = /\b(?:work\s+)?visa\s+sponsorship\s+(?:(?:is|are)\s+)?(?:available|unavailable|not\s+available)\b/giu
 const REVIEW_ABBREVIATIONS = /\b(?:e\.g\.|i\.e\.|inc\.|ltd\.|co\.|corp\.|llc\.|plc\.|dr\.|mr\.|mrs\.|ms\.|prof\.|sr\.|jr\.|st\.|vs\.|etc\.|(?:[A-Z]\.){2,})/giu
+const SOURCE_CONTEXT_RISK = /\b(?:if|unless|except|only|provided|subject\s+to|depending|contingent|conditional|may|might|could|would|typically|generally|case[- ]by[- ]case|eligible|where\s+applicable|based\s+on|when|however|although|but|whereas|otherwise|requires?|required|must|need(?:s)?|not|no|never|cannot|can(?:not|'t|’t)|unable|refus(?:e|al)|deny|denied|depends?|incorrect|inaccurate|false|wrong|untrue|misleading|contradict(?:s|ed|ion|ory)?|correction|clarification|supersed(?:e|ed)|disregard|ignore|not\s+correct|not\s+accurate|not\s+true|does\s+not\s+apply|doesn't\s+apply|not\s+applicable)\b/iu
+const APPLICANT_RESTRICTION = /\b(?:to\s+(?:applicants?|candidates?|employees?)\s+who|already\s+(?:hold|have|possess)|(?:employment|work|residence|visa)\s+permits?|permit\s+holders?|right\s+to\s+work|work\s+authori[sz]ation|citizens?|residents?|nationals?|visa\s+holders?)\b/iu
 
 function abbreviationPeriods(value: string): ReadonlySet<number> {
   const periods = new Set<number>()
@@ -103,29 +102,57 @@ function hasQualifierOrContradiction(value: string, polarity: "available" | "una
     || /(?:\.{2,}|(?:\.\s*){2,}|…|[!?]{2,})/u.test(checked)
 }
 
-/** Requires a complete citation and scans the whole listing so chunk or punctuation boundaries cannot hide caveats. */
-function citationSupportsSponsorshipClaim(input: Readonly<{
+function normalizedStatement(value: string): string {
+  return value.normalize("NFKC").replace(/\s+/gu, " ").trim().toLocaleLowerCase("en")
+}
+
+function safeRolePhrase(role: string): boolean {
+  return !/[.!?;:\r\n]/u.test(role)
+    && !/\b(?:sponsor(?:s|ed|ing)?|sponsorships?|available|unavailable|if|unless|only|provided|eligible|permit|authori[sz]ation|right\s+to\s+work)\b/iu.test(role)
+}
+
+function exactSourceSegment(description: string, segment: CitationSegment): boolean {
+  const bytes = Buffer.from(description, "utf8")
+  return Number.isSafeInteger(segment.startByte) && Number.isSafeInteger(segment.endByte)
+    && segment.startByte >= 0 && segment.endByte > segment.startByte && segment.endByte <= bytes.length
+    && bytes.subarray(segment.startByte, segment.endByte).toString("utf8") === segment.quote
+}
+
+function sponsorshipStatementTemplates(role: string, countryCode: string, polarity: "available" | "unavailable"): string[] {
+  const countryName = sponsorshipCountryName(countryCode)
+  if (!countryName || !safeRolePhrase(role)) return []
+  const countries = countryCode === "GE"
+    ? ["Georgia (country)", "Georgia (the country)", "Georgia, the country", "the country of Georgia", "Republic of Georgia"]
+    : [countryName]
+  const verdicts = polarity === "available" ? ["available"] : ["not available", "unavailable"]
+  return countries.flatMap(country => verdicts.map(verdict =>
+    `For this ${role} role in ${country}, work visa sponsorship is ${verdict}.`))
+}
+
+/** Exact sentence syntax carries the claim; known context risks and the full Reviewer proof still gate it. */
+function verifiedSponsorshipClaimSpan(input: Readonly<{
   description: string; segment: CitationSegment; role: string; countryCode: string; polarity: "available" | "unavailable"
-}>): boolean {
+}>): SentenceSpan | undefined {
   const { description, segment, role, countryCode, polarity } = input
-  const sourceBytes = Buffer.from(description, "utf8")
-  if (segment.startByte < 0 || segment.endByte > sourceBytes.byteLength || segment.endByte <= segment.startByte
-    || sourceBytes.subarray(segment.startByte, segment.endByte).toString("utf8") !== segment.quote
-    || [...description.matchAll(SPONSOR_OR_SPONSORSHIP_MENTION)].length !== 1) return false
+  if (!exactSourceSegment(description, segment)) return undefined
 
-  const sentences = sentenceSpans(description)
-  const claimIndex = sentences.findIndex(sentence => HAS_SPONSORSHIP_MENTION.test(sentence.quote))
-  if (claimIndex < 0 || sentences.filter(sentence => HAS_SPONSORSHIP_MENTION.test(sentence.quote)).length !== 1) return false
-  const claim = sentences[claimIndex]!
+  const templates = sponsorshipStatementTemplates(role, countryCode, polarity)
+  if (templates.length === 0) return undefined
+  const normalizedTemplates = templates.map(normalizedStatement)
+  const claimSentences = sentenceSpans(description).filter(sentence => normalizedTemplates.includes(normalizedStatement(sentence.quote)))
+  if (claimSentences.length !== 1) return undefined
+  const claim = claimSentences[0]!
   if (claim.quote.match(/[.!?…]+$/u)?.[0] !== "." || segment.startByte > claim.startByte || segment.endByte < claim.endByte
-    || !sponsorshipQuoteMatchesTargetScope(claim.quote, role, countryCode)) return false
+    || !sponsorshipQuoteMatchesTargetScope(claim.quote, role, countryCode)) return undefined
 
-  const availableCount = [...claim.quote.matchAll(AVAILABLE_SPONSORSHIP)].length
-  const unavailableCount = [...claim.quote.matchAll(UNAVAILABLE_SPONSORSHIP)].length
-  if (availableCount + unavailableCount !== 1
-    || (polarity === "available" ? availableCount !== 1 : unavailableCount !== 1)) return false
-
-  return !hasQualifierOrContradiction(description, polarity)
+  const claimStart = description.indexOf(claim.quote)
+  if (claimStart < 0 || description.lastIndexOf(claim.quote) !== claimStart) return undefined
+  const outsideClaim = description.slice(0, claimStart) + description.slice(claimStart + claim.quote.length)
+  if ([...outsideClaim.matchAll(EXPLICIT_SPONSORSHIP_STATUS)].length > 0
+    || hasQualifierOrContradiction(outsideClaim, polarity)
+    || SOURCE_CONTEXT_RISK.test(outsideClaim) || APPLICANT_RESTRICTION.test(outsideClaim)
+    || /\b(?:e\.g|i\.e)\./iu.test(outsideClaim)) return undefined
+  return claim
 }
 
 /** Maps only exact Reviewer verdict/citation identities; all uncertainty stays inconclusive. */
@@ -176,11 +203,17 @@ export function readSponsorshipReviewObservation(input: Readonly<{
     role: source.sourceContext.role, location: source.sourceContext.location,
   }
   const binding: SponsorshipObservationBinding = source.binding
+  const verifiedClaim = claim && segment && evidence?.kind === "saved_job_listing_description_segment"
+    ? verifiedSponsorshipClaimSpan({ description: source.sourceContext.description, segment,
+      role: source.sourceContext.role, countryCode: claim.countryCode, polarity: claim.polarity })
+    : undefined
   if (!claim || !segment || !evidence || evidence.kind !== "saved_job_listing_description_segment"
-    || !citationSupportsSponsorshipClaim({ description: source.sourceContext.description, segment,
-      role: source.sourceContext.role, countryCode: claim.countryCode, polarity: claim.polarity })) {
+    || !verifiedClaim) {
+    const untrustedSegment = segment && evidence?.kind === "saved_job_listing_description_segment"
+      && exactSourceSegment(source.sourceContext.description, segment) ? segment : undefined
     const sourceContext: SponsorshipObservationSourceContext = { ...sourceContextBase,
-      descriptionExcerpt: utf8Prefix(source.sourceContext.description, MAX_ROOT_DESCRIPTION_EXCERPT_BYTES), descriptionExcerptStartByte: 0 }
+      descriptionExcerpt: untrustedSegment?.quote ?? utf8Prefix(source.sourceContext.description, MAX_ROOT_DESCRIPTION_EXCERPT_BYTES),
+      descriptionExcerptStartByte: untrustedSegment?.startByte ?? 0 }
     const raw = { schemaVersion: SPONSORSHIP_OBSERVATION_SCHEMA, status: "inconclusive", reason: "interpretation_unverified",
       binding, sourceContext }
     return parseSponsorshipObservation(raw, { binding, sourceContext, sourceFields: { description: source.sourceContext.description } })
