@@ -42,7 +42,8 @@ export type FinalSponsorshipVerificationInput = Readonly<{
 export async function readFinalSponsorshipVerification(input: FinalSponsorshipVerificationInput): Promise<FinalSponsorshipVerification | undefined> {
   if (!Number.isSafeInteger(input.graphRevision) || input.graphRevision < 1 || !Number.isSafeInteger(input.rootAttemptCount) || input.rootAttemptCount < 1) return undefined
   const scouts = currentScouts(input.loaded, input.applicableTaskIds)
-  const controls = await readSponsorshipControls(input.client, input.scope)
+  const controls = (await readNativeVerificationControlTasks(input.client, input.scope))
+    .filter(item => item.control.target.kind === "sponsorship_source")
   if (controls.length === 0) return undefined
   const turn = await input.client.query(`SELECT turn."input" FROM "agent_turns" AS turn
     JOIN "agent_sessions" AS session ON session."id" = turn."sessionId"
@@ -221,11 +222,6 @@ function currentScouts(loaded: LoadedGraph, applicableTaskIds: ReadonlySet<strin
     } catch { /* A current invalid Scout is unavailable to the private proof. */ }
   }
   return result
-}
-
-async function readSponsorshipControls(client: Queryable, scope: TaskGraphReadScope): Promise<SponsorshipControl[]> {
-  const controls = await readNativeVerificationControlTasks(client, scope)
-  return controls.filter(item => item.control.target.kind === "sponsorship_source")
 }
 
 function privateProofDigest(input: FinalSponsorshipVerificationInput, jobId: string, items: readonly SponsorshipControl[],
