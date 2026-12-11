@@ -54,6 +54,81 @@ type Fixture = Readonly<{ userId: string; sessionId: string; turnId: string; own
   unlistedJobId: string; foreignUserId: string; foreignJobId: string; suffix: string }>
 type WaitMode = "all" | "any"
 type Scenario = WaitMode | "exact-available" | "exact-unavailable"
+type FinalProofSourceMode = "exact" | "canary"
+
+const SPONSORSHIP_SOURCE_STATEMENTS = {
+  available: ["For this Backend Engineer role in Ireland, work visa sponsorship is available."],
+  unavailable: [
+    "For this Backend Engineer role in Ireland, work visa sponsorship is not available.",
+    "For this Backend Engineer role in Ireland, work visa sponsorship is unavailable.",
+  ],
+} as const
+
+// The deterministic Reviewer selects its known sentence; production readback still validates full-description bytes.
+function sponsorshipSourceQuoteMatches(quote: string, polarity: "available" | "unavailable"): boolean {
+  return SPONSORSHIP_SOURCE_STATEMENTS[polarity].some(statement => quote.includes(statement))
+}
+
+function finalProofSourceDescription(polarity: "available" | "unavailable", mode: FinalProofSourceMode): string {
+  const statement = SPONSORSHIP_SOURCE_STATEMENTS[polarity][0]!
+  return mode === "canary" ? `${statement} PRIVATE-SPONSORSHIP-FINAL-CANARY.` : statement
+}
+
+type SponsorshipAuditorFailureDiagnostic = "task_receipt_unavailable"
+  | `${"failed" | "retrying" | "other_status"}:${"fixture_packet" | "fixture_source_segment"
+    | "verification_execution" | "verification_report" | "other_reason" | "reason_missing"}`
+
+function sponsorshipAuditorFailureDiagnostic(status: string, failureReason: string | null): SponsorshipAuditorFailureDiagnostic {
+  const reason = failureReason === "fixture_sponsorship_packet_unavailable" ? "fixture_packet"
+    : failureReason === "fixture_sponsorship_source_segment_unavailable" ? "fixture_source_segment"
+      : failureReason === "native_verification_execution_failed" ? "verification_execution"
+        : failureReason === "native_verification_report_invalid" ? "verification_report"
+          : failureReason === null ? "reason_missing" : "other_reason"
+  const statusCategory = status === "failed" ? "failed" : status === "retrying" || status === "queued" ? "retrying" : "other_status"
+  return `${statusCategory}:${reason}` as SponsorshipAuditorFailureDiagnostic
+}
+
+async function readSponsorshipAuditorFailureDiagnostic(pool: Pool, input: Readonly<{
+  taskId: string; userId: string; sessionId: string; turnId: string; rootTaskId: string
+}>): Promise<SponsorshipAuditorFailureDiagnostic> {
+  const result = await pool.query<{ status: string; failureReason: string | null }>(`SELECT task."status", task."failureReason"
+    FROM "sub_agent_tasks" AS task
+    JOIN "sub_agent_tasks" AS root ON root."id" = task."rootTaskId" AND root."sessionId" = task."sessionId"
+      AND root."turnId" = task."turnId" AND root."rootTaskId" = root."id"
+    JOIN "agent_turns" AS turn ON turn."id" = task."turnId" AND turn."sessionId" = task."sessionId"
+      AND turn."rootTaskId" = task."rootTaskId"
+    JOIN "agent_sessions" AS session ON session."id" = task."sessionId" AND session."userId" = turn."userId"
+    WHERE task."id" = $1 AND task."sessionId" = $2 AND task."turnId" = $3 AND task."rootTaskId" = $4
+      AND task."parentTaskId" = $4 AND task."role" = 'auditor' AND task."taskType" = 'native_verification'
+      AND turn."userId" = $5`, [input.taskId, input.sessionId, input.turnId, input.rootTaskId, input.userId])
+  const row = result.rows[0]
+  return result.rows.length === 1 && row
+    ? sponsorshipAuditorFailureDiagnostic(row.status, row.failureReason)
+    : "task_receipt_unavailable"
+}
+
+describe("sponsorship PG fixture helpers", () => {
+  it("selects closed Reviewer source statements for both unavailable forms", () => {
+    const available = SPONSORSHIP_SOURCE_STATEMENTS.available[0]!
+    const notAvailable = SPONSORSHIP_SOURCE_STATEMENTS.unavailable[0]!
+    const unavailable = SPONSORSHIP_SOURCE_STATEMENTS.unavailable[1]!
+    expect(sponsorshipSourceQuoteMatches(available, "available")).toBe(true)
+    expect(sponsorshipSourceQuoteMatches(notAvailable, "unavailable")).toBe(true)
+    expect(sponsorshipSourceQuoteMatches(unavailable, "unavailable")).toBe(true)
+    expect(sponsorshipSourceQuoteMatches(notAvailable, "available")).toBe(false)
+    expect(sponsorshipSourceQuoteMatches("For this Data Engineer role in Ireland, work visa sponsorship is available.", "available")).toBe(false)
+    expect(sponsorshipSourceQuoteMatches("For this Backend Engineer role in the UK, work visa sponsorship is available.", "available")).toBe(false)
+  })
+
+  it("keeps durable Reviewer failure diagnostics inside fixed categories", () => {
+    expect(sponsorshipAuditorFailureDiagnostic("failed", "fixture_sponsorship_source_segment_unavailable"))
+      .toBe("failed:fixture_source_segment")
+    expect(sponsorshipAuditorFailureDiagnostic("retrying", "fixture_sponsorship_packet_unavailable"))
+      .toBe("retrying:fixture_packet")
+    expect(sponsorshipAuditorFailureDiagnostic("failed", "PRIVATE_SOURCE_DETAIL")).toBe("failed:other_reason")
+    expect(sponsorshipAuditorFailureDiagnostic("failed", null)).toBe("failed:reason_missing")
+  })
+})
 
 function dedicatedDisposableUrl(): string | null {
   const value = process.env.AGENT_RUNTIME_PG_TEST_URL
@@ -112,16 +187,16 @@ async function seed(pool: Pool, value: Fixture): Promise<void> {
   }
 }
 
-async function seedFinalProof(pool: Pool, value: Fixture): Promise<void> {
+async function seedFinalProof(pool: Pool, value: Fixture, mode: FinalProofSourceMode): Promise<void> {
   await seed(pool, value)
   await pool.query(`UPDATE "agent_turns" SET "input" = $2::jsonb WHERE "id" = $1`, [value.turnId, JSON.stringify({
     goal: "Check saved job sponsorship evidence", intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT,
     sponsorshipTargetCountry: { schemaVersion: OBJECTIVE_SPONSORSHIP_TARGET_COUNTRY_SCHEMA_VERSION, countryCode: "IE" },
   })])
   await pool.query(`UPDATE "Job" SET "location" = 'Ireland', "description" = $3 WHERE "id" = $1 AND "userId" = $2`,
-    [value.jobIds[0], value.userId, "For this Backend Engineer role in Ireland, work visa sponsorship is available. PRIVATE-SPONSORSHIP-FINAL-CANARY."])
+    [value.jobIds[0], value.userId, finalProofSourceDescription("available", mode)])
   await pool.query(`UPDATE "Job" SET "location" = 'Ireland', "description" = $3 WHERE "id" = $1 AND "userId" = $2`,
-    [value.jobIds[1], value.userId, "For this Backend Engineer role in Ireland, work visa sponsorship is not available. PRIVATE-SPONSORSHIP-FINAL-CANARY."])
+    [value.jobIds[1], value.userId, finalProofSourceDescription("unavailable", mode)])
   await pool.query(`INSERT INTO "User" ("id", "email", "updatedAt") VALUES ($1, $2, CURRENT_TIMESTAMP)`,
     [value.foreignUserId, `${value.foreignUserId}@example.invalid`])
   await pool.query(`INSERT INTO "Job" ("id", "userId", "company", "role", "location", "status", "url", "description", "source", "workflowState", "updatedAt")
@@ -367,8 +442,10 @@ async function finishScout(input: {
   expect(saved.rows[0]?.result).toMatchObject({ finalItemId: finalItem.id, finalText: finalResponse.response })
 }
 
-async function executeSponsorshipAuditor(pool: Pool, input: Readonly<{ taskId: string; sessionId: string; rootTaskId: string; polarity?: "available" | "unavailable" }>): Promise<{
-  outcome: { status: string }; requests: HarnessModelRequest[]
+async function executeSponsorshipAuditor(pool: Pool, input: Readonly<{
+  taskId: string; userId: string; sessionId: string; turnId: string; rootTaskId: string; polarity?: "available" | "unavailable"
+}>): Promise<{
+  outcome: { status: string }; requests: HarnessModelRequest[]; failureDiagnostic?: SponsorshipAuditorFailureDiagnostic
 }> {
   const [{ createProductionChildExecutor }, { runSubagentQueueJob }] = await Promise.all([
     import("./production-child-runtime.js"), import("../../queue/subagent-pause-dispatch.js"),
@@ -390,13 +467,12 @@ async function executeSponsorshipAuditor(pool: Pool, input: Readonly<{ taskId: s
       if (!control || !packet || task.id !== input.taskId || packet.target.kind !== "sponsorship_source") {
         throw new Error("fixture_sponsorship_packet_unavailable")
       }
-      const sourcePhrase = input.polarity === "unavailable" ? "sponsorship is unavailable" : "sponsorship is available"
+      const polarity = input.polarity ?? "available"
       const sourceEvidence = packet.evidence.find(item => {
         if (item.kind !== "saved_job_listing_description_segment") return false
         try {
           const summary = JSON.parse(item.summary) as { quote?: unknown }
-          return typeof summary.quote === "string" && summary.quote.includes("Backend Engineer")
-            && summary.quote.includes("Ireland") && summary.quote.includes(sourcePhrase)
+          return typeof summary.quote === "string" && sponsorshipSourceQuoteMatches(summary.quote, polarity)
         } catch { return false }
       })
       if (!sourceEvidence || packet.criteria.length !== 2) throw new Error("fixture_sponsorship_source_segment_unavailable")
@@ -430,7 +506,9 @@ async function executeSponsorshipAuditor(pool: Pool, input: Readonly<{ taskId: s
       taskId: input.taskId, sessionId: input.sessionId, rootTaskId: input.rootTaskId,
       ownerId: `p3-sponsorship-auditor-${randomUUID()}`,
     })
-    return { outcome, requests }
+    const failureDiagnostic = outcome.status === "completed" ? undefined
+      : await readSponsorshipAuditorFailureDiagnostic(pool, input)
+    return { outcome, requests, ...(failureDiagnostic ? { failureDiagnostic } : {}) }
   } finally { await manager.shutdown() }
 }
 
@@ -454,11 +532,12 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
 
   afterAll(async () => { await pool?.end() })
 
-  it("revalidates exact sponsorship evidence from final candidate through terminal commit", async () => {
+  it.each(["exact", "canary"] as const)(
+  "revalidates exact sponsorship evidence from final candidate through terminal commit (%s source)", async (sourceMode) => {
     const db = pool
     if (!db) throw new Error("Disposable PostgreSQL fixture was not initialized")
     const value = fixture()
-    await seedFinalProof(db, value)
+    await seedFinalProof(db, value, sourceMode)
     const turnLease = await claimTurnLease(db, { turnId: value.turnId, sessionId: value.sessionId, ownerId: value.ownerId }, new Date(), 300_000)
     const rootStore = createPgRootTaskStore(db)
     const root = await rootStore.ensure({ lease: turnLease, goal: "Check saved job sponsorship evidence",
@@ -716,11 +795,16 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
     }
     const runAuditor = async (taskId: string, polarity: "available" | "unavailable", key: string) => {
       await suspendOnTask(taskId, `auditor-${key}`)
-      const executed = await executeSponsorshipAuditor(db, { taskId, sessionId: value.sessionId, rootTaskId: root.id, polarity })
-      expect(executed.outcome.status).toBe("completed")
+      const executed = await executeSponsorshipAuditor(db, { taskId, userId: value.userId, sessionId: value.sessionId,
+        turnId: value.turnId, rootTaskId: root.id, polarity })
+      if (executed.outcome.status !== "completed") {
+        throw new Error(`fixture_sponsorship_auditor_not_completed:${executed.failureDiagnostic ?? "diagnostic_unavailable"}`)
+      }
       expect(executed.requests).toHaveLength(1)
       expect(executed.requests[0]?.tools).toEqual([])
-      expect(JSON.stringify(executed.requests[0]?.messages)).toContain("PRIVATE-SPONSORSHIP-FINAL-CANARY")
+      const reviewerPrompt = JSON.stringify(executed.requests[0]?.messages)
+      if (sourceMode === "canary") expect(reviewerPrompt).toContain("PRIVATE-SPONSORSHIP-FINAL-CANARY")
+      else expect(reviewerPrompt).not.toContain("PRIVATE-SPONSORSHIP-FINAL-CANARY")
       await resumeAfterWait(`auditor-${key}`)
     }
 
@@ -738,7 +822,7 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
       const terminalIdentity = executionOwnerFence({ kind: "turn", taskId: root.id, lease: currentRootLease })
       if (terminalIdentity.kind !== "turn") throw new Error("Fixture terminal owner was not a root Turn")
       const candidateTransactions: string[] = []
-      type ExpectedStatus = "supported" | "not_supported" | "not_checked"
+      type ExpectedStatus = "supported" | "not_supported" | "inconclusive" | "not_checked"
       type ExpectedSponsorshipProjection = Readonly<{
         statusSet: readonly ExpectedStatus[]
         rows: readonly Readonly<{ jobLabel: string; status: ExpectedStatus }>[]
@@ -769,10 +853,10 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
         } finally { client.release() }
       }
       const twoJobProjection: ExpectedSponsorshipProjection = {
-        statusSet: ["supported", "not_supported"],
+        statusSet: sourceMode === "exact" ? ["supported", "not_supported"] : ["inconclusive"],
         rows: [
-          { jobLabel: "Fixture Employer 1 — Backend Engineer — Ireland", status: "supported" },
-          { jobLabel: "Fixture Employer 2 — Backend Engineer — Ireland", status: "not_supported" },
+          { jobLabel: "Fixture Employer 1 — Backend Engineer — Ireland", status: sourceMode === "exact" ? "supported" : "inconclusive" },
+          { jobLabel: "Fixture Employer 2 — Backend Engineer — Ireland", status: sourceMode === "exact" ? "not_supported" : "inconclusive" },
         ],
       }
       const inspectCurrentGraph = async () => {
@@ -857,7 +941,7 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
       await db.query(`UPDATE "Job" SET "description" = 'Source changed after candidate capture.' WHERE "id" = $1 AND "userId" = $2`, [value.jobIds[0], value.userId])
       await rejectStaleCandidateCommit(sourceCandidate)
       await db.query(`UPDATE "Job" SET "description" = $3 WHERE "id" = $1 AND "userId" = $2`, [value.jobIds[0], value.userId,
-        "For this Backend Engineer role in Ireland, work visa sponsorship is available. PRIVATE-SPONSORSHIP-FINAL-CANARY."])
+        finalProofSourceDescription("available", sourceMode)])
 
       const labelCandidate = await captureCandidate(twoJobProjection)
       await db.query(`UPDATE "Job" SET "company" = 'Changed Employer' WHERE "id" = $1 AND "userId" = $2`, [value.jobIds[0], value.userId])
@@ -913,16 +997,14 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
         WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "taskId" = $4 AND "type" = 'task_graph'`,
       [graphItemId, value.sessionId, value.turnId, root.id])
       expect(currentGraphRevision.rows).toHaveLength(1)
-      const terminalBinding = await captureCandidate({
-        statusSet: ["supported", "not_supported", "not_checked"],
-        rows: [
-          ...twoJobProjection.rows,
-          { jobLabel: "Unlisted Employer — Backend Engineer — Ireland", status: "not_checked" },
-        ],
-      })
+      const terminalProjection: ExpectedSponsorshipProjection = {
+        statusSet: [...new Set([...twoJobProjection.statusSet, "not_checked" as const])],
+        rows: [...twoJobProjection.rows, { jobLabel: "Unlisted Employer — Backend Engineer — Ireland", status: "not_checked" }],
+      }
+      const terminalBinding = await captureCandidate(terminalProjection)
       expect(terminalBinding.graphRevision).toBe(Number(currentGraphRevision.rows[0]?.revision))
       const finalStatuses = readFinalSponsorshipStatuses(terminalBinding.summary)
-      expect(finalStatuses && new Set(finalStatuses)).toEqual(new Set(["supported", "not_supported", "not_checked"]))
+      expect(finalStatuses && new Set(finalStatuses)).toEqual(new Set(terminalProjection.statusSet))
       const unlistedRow = readFinalSponsorshipRows(terminalBinding.summary)?.find(row => row.label.includes("Unlisted Employer"))
       expect(unlistedRow).toMatchObject({ status: "not_checked" })
       expect(unlistedRow?.label).toMatch(/^Job \d+ — Unlisted Employer — Backend Engineer — Ireland$/)
@@ -931,8 +1013,12 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
       await rejectStaleCandidateCommit(graphCandidate)
 
       const finalText = buildGroundedTaskGraphFinalResponse(terminalBinding)
-      expect(finalText).toContain("supported")
-      expect(finalText).toContain("not supported")
+      if (sourceMode === "exact") {
+        expect(finalText).toContain("supported")
+        expect(finalText).toContain("not supported")
+      } else {
+        expect(finalText).toContain("inconclusive")
+      }
       expect(finalText).toContain("Unlisted Employer")
       expect(finalText).toContain("not checked")
       expect(finalText).not.toContain(value.jobIds[0])
@@ -1224,9 +1310,11 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
         expect(auditorHandoff).toMatchObject({ handoff: "suspended", waitStatus: "waiting" })
 
         const reviewerPolarity = scenario === "exact-unavailable" ? "unavailable" : "available"
-        const executed = await executeSponsorshipAuditor(db, { taskId: review.taskId, sessionId: value.sessionId,
-          rootTaskId: root.id, polarity: reviewerPolarity })
-        expect(executed.outcome.status).toBe("completed")
+        const executed = await executeSponsorshipAuditor(db, { taskId: review.taskId, userId: value.userId,
+          sessionId: value.sessionId, turnId: value.turnId, rootTaskId: root.id, polarity: reviewerPolarity })
+        if (executed.outcome.status !== "completed") {
+          throw new Error(`fixture_sponsorship_auditor_not_completed:${executed.failureDiagnostic ?? "diagnostic_unavailable"}`)
+        }
         expect(executed.requests).toHaveLength(1)
         expect(executed.requests[0]?.tools).toEqual([])
         expect(JSON.stringify(executed.requests[0]?.messages)).toContain(scenario === "any"
