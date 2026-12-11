@@ -94,7 +94,8 @@ async function startOnce(command: ObjectiveStartCommand, db: PrismaClient): Prom
     if (active) throw retryActiveConflict(active.id)
 
     const turn = await createRootTurn(
-      tx, command, command.content, command.objective, undefined, OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, command.verificationRequirements, undefined, command.sponsorshipTargetCountry,
+      tx, command, command.content, command.objective, undefined, OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, command.verificationRequirements, undefined,
+      { ...(command.sponsorshipTargetCountry ? { sponsorshipTargetCountry: command.sponsorshipTargetCountry } : {}) },
     )
     const facts = await acceptInputFacts(tx, command, command.content, turn, "follow_up", "started", true)
     await recordAcceptedObjectiveStart(tx, command, requestHash, { sessionId: command.sessionId, ...facts })

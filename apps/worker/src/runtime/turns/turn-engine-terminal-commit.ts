@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto"
 import type pg from "pg"
-import type { RepositoryJsonValue } from "@jobcopilot/agent-protocol"
+import { parseRootOutputTokenBudget, ROOT_OUTPUT_TOKEN_BUDGET_ENV } from "@jobcopilot/shared/root-output-token-budget"
 import type { ExecutionOwnerFence, TurnExecutionOwnerFence } from "../execution-owner.js"
 import { assertSessionTerminalAdmission, revokeSessionTerminalAdmissionsForClient, type SessionTerminalAdmission } from "../session-gate.js"
 import { matchesAgentOutboxIdentity, type AgentOutboxIdentity } from "../outbox-identity.js"
 import { toRepositoryJson, type AtomicTurnCompletionInput, type AtomicTurnCompletionResult, type TurnEngineEvent, type TurnEngineEventInput } from "./turn-engine-types.js"
+import { terminalEvents, terminalObjectiveShortlistEvent } from "./turn-engine-terminal-events.js"
 import type { TurnEngineCompletionGateResult } from "./turn-execution-types.js"
 import { steeringReconciliationRecoveryError, TASK_GRAPH_VERIFICATION_BLOCKER } from "./turn-execution-completion-gate.js"
 import { tagTaskGraphRepairRecovery, TASK_GRAPH_RECOVERY_REVISION } from "./completion-recovery-context.js"
@@ -12,8 +13,8 @@ import { STEERING_RECONCILIATION_BLOCKER, STEERING_RECONCILIATION_FEEDBACK } fro
 import { assertTerminalPlanningRootHasNoUnresolvedSteering } from "../subagents/pg-store-create.js"
 import { updateRootObjectiveHistoryProjection } from "../context/objective-history-projection.js"
 import { STEERING_MARKER_EVENT_TYPE, parseSteeringMarkerPayload, type SteeringMarkerPayload } from "../context/steering-marker.js"
-import { acquireRootTaskHistoryChronologyLock, appendRootTaskHistoryChronologyWitness, readRootTaskHistoryChronologyWitness } from "../context/root-task-history-chronology-witness.js"
-
+import { acquireRootTaskHistoryChronologyLock } from "../context/root-task-history-chronology-witness.js"
+import { persistSuccessfulRootTerminalHistory, prepareSuccessfulRootTerminalMaintenance, type TerminalLocatorOptIn } from "./turn-engine-terminal-history.js"
 type Pool = Pick<pg.Pool, "connect">
 type Client = pg.PoolClient
 type Row = Record<string, unknown>
@@ -28,11 +29,9 @@ export async function projectRootTerminalEvent(client: Pick<pg.PoolClient, "quer
   if (!await updateRootObjectiveHistoryProjection(client, { userId: owner.userId, sessionId: owner.sessionId, turnId: owner.turnId, rootTaskId: owner.rootTaskId }, { terminalEventId: eventId })) throw conflict(`terminal objective history ${eventId}`)
 }
 export function conflict(resource: string): Error { return Object.assign(new Error(`TurnEngine persistence conflict: ${resource}`), { name: "TurnEnginePersistenceConflict" }) }
-
 function record(value: unknown): Row {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Row : {}
 }
-
 function discoveryIntent(turnInput: unknown): { kind: "interactive_discovery_shortlist"; version: 1 } | undefined {
   const envelope = record(turnInput)
   const nested = record(envelope.input)
@@ -42,7 +41,8 @@ function discoveryIntent(turnInput: unknown): { kind: "interactive_discovery_sho
   return { kind: "interactive_discovery_shortlist", version: 1 }
 }
 
-async function promoteFollowUp(client: Client, owner: TurnExecutionOwnerFence, source: unknown, turnInput: unknown, row: Row, now: Date): Promise<void> {
+async function promoteFollowUp(client: Client, owner: TurnExecutionOwnerFence, source: unknown, turnInput: unknown, row: Row,
+  budgetSnapshot: ReturnType<typeof parseRootOutputTokenBudget>, now: Date): Promise<void> {
   const content = row.content
   const clientMessageId = row.clientMessageId
   if (!Array.isArray(content) || typeof clientMessageId !== "string" || !clientMessageId.trim() || typeof source !== "string" || !source.trim()) throw conflict("follow-up root input")
@@ -55,8 +55,8 @@ async function promoteFollowUp(client: Client, owner: TurnExecutionOwnerFence, s
   const intent = discoveryIntent(turnInput)
   const root = { goal: text || "Process the provided content", content, clientMessageId, ...(intent ? { intent } : {}) }
   await client.query(`INSERT INTO "agent_turns" ("id", "sessionId", "userId", "status", "source", "input", "modelProfileSnapshot", "toolPolicySnapshot", "budgetSnapshot", "updatedAt")
-    VALUES ($1, $2, $3, 'queued', $4, $5::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, $6)`,
-  [successorId, owner.sessionId, owner.userId, source, json(root), now])
+    VALUES ($1, $2, $3, 'queued', $4, $5::jsonb, '{}'::jsonb, '{}'::jsonb, $6::jsonb, $7)`,
+  [successorId, owner.sessionId, owner.userId, source, json(root), json(budgetSnapshot), now])
   const moved = await client.query(`UPDATE "agent_inputs" SET "targetTurnId" = $1
     WHERE "id" = $2 AND "sessionId" = $3 AND "userId" = $4 AND "targetTurnId" IS NOT DISTINCT FROM $5
       AND "delivery" = 'follow_up' AND "status" IN ('accepted', 'queued') AND "consumedByStepId" IS NULL AND "consumedAt" IS NULL AND "cancelledAt" IS NULL`,
@@ -125,27 +125,13 @@ async function appendEvent(client: Client, input: TurnEngineEventInput): Promise
   return event
 }
 
-function events(input: TerminalInput, startedBy: string): TurnEngineEventInput[] {
-  const prefix = `turn:${input.owner.turnId}:event:`
-  const finalCompletedKey = `final-completed:${input.finalItemId}:1`
-  const completedPayload: RepositoryJsonValue = { itemId: input.finalItemId, status: "completed", content: input.finalContent }
-  const entries = [
-    { suffix: `item-started:${input.finalItemId}`, type: "item.started", itemId: input.finalItemId, correlationId: input.stepId, causationId: startedBy, payload: { itemId: input.finalItemId, type: "agent_message", phase: "final_answer" } },
-    { suffix: finalCompletedKey, type: "item.completed", itemId: input.finalItemId, correlationId: input.finalItemId, causationId: null, payload: completedPayload },
-    { suffix: "turn-completed", type: "turn.completed", itemId: input.finalItemId, correlationId: input.stepId, causationId: null, payload: { turnId: input.owner.turnId, taskId: input.owner.taskId, finalItemId: input.finalItemId, usage: input.usage } },
-  ]
-  return entries.map((entry, index) => ({
-    owner: input.owner, id: `${prefix}${entry.suffix}`, itemId: entry.itemId, type: entry.type,
-    correlationId: entry.correlationId, causationId: index === 0 ? entry.causationId : null,
-    idempotencyKey: `${prefix}${entry.suffix}`, payload: toRepositoryJson(entry.payload),
-  }))
-}
-export async function commitTurnTerminal(pool: Pool, input: TerminalInput, finalizationGuard?: TurnEngineTerminalGuard): Promise<AtomicTurnCompletionResult> {
+export async function commitTurnTerminal(pool: Pool, input: TerminalInput, finalizationGuard?: TurnEngineTerminalGuard, locatorOptions?: TerminalLocatorOptIn): Promise<AtomicTurnCompletionResult> {
   if (input.owner.kind !== "turn") throw conflict(`child final response ${input.owner.taskId}`)
   const owner = input.owner
   if (owner.taskId !== owner.rootTaskId) throw conflict(`root task ${owner.taskId}`)
   return transaction(pool, owner.userId, async client => {
     const chronologyLock = await acquireRootTaskHistoryChronologyLock(client, owner.userId)
+    const terminalMaintenance = await prepareSuccessfulRootTerminalMaintenance(client, owner, chronologyLock, locatorOptions, true)
     const session = await client.query<Row>(`SELECT "id" FROM "agent_sessions" WHERE "id" = $1 AND "userId" = $2 AND "status" NOT IN ('aborted', 'archived') FOR UPDATE`, [owner.sessionId, owner.userId])
     if (!session.rows[0]) throw conflict(`session ${owner.sessionId}`)
     const turn = await client.query<Row>(`SELECT turn."id", turn."status", turn."finalResponse", turn."source", turn."executionMode", turn."input" FROM "agent_turns" AS turn
@@ -186,6 +172,9 @@ export async function commitTurnTerminal(pool: Pool, input: TerminalInput, final
       WHERE "sessionId" = $1 AND "userId" = $2 AND "targetTurnId" IS NOT NULL AND "delivery" = 'follow_up'
         AND "status" IN ('accepted', 'queued') AND "consumedByStepId" IS NULL AND "consumedAt" IS NULL AND "cancelledAt" IS NULL
       ORDER BY "acceptedSequence" ASC, "id" ASC LIMIT 1 FOR UPDATE`, [owner.sessionId, owner.userId])).rows[0]
+    const pendingFollowUpBudget = pendingFollowUp
+      ? parseRootOutputTokenBudget(process.env[ROOT_OUTPUT_TOKEN_BUDGET_ENV])
+      : undefined
     const prior = await client.query<Row>(`SELECT "id" FROM "agent_events" WHERE "sessionId" = $1 AND "turnId" = $2 AND "idempotencyKey" = $3 FOR UPDATE`,
       [owner.sessionId, owner.turnId, `turn:${owner.turnId}:event:step-completed:${input.stepId}`])
     if (!prior.rows[0]) throw conflict(`completed step event ${input.stepId}`)
@@ -217,9 +206,9 @@ export async function commitTurnTerminal(pool: Pool, input: TerminalInput, final
       if (!row || row.sessionId !== owner.sessionId || row.turnId !== owner.turnId || row.stepId !== input.stepId || row.taskId !== owner.taskId
         || row.type !== "agent_message" || row.status !== "completed" || row.phase !== "final_answer" || Number(row.revision) !== 1 || !sameJson(row.content, content)) throw conflict(`final item ${input.finalItemId} identity`)
     }
-    const terminalEvents = events(input, String(prior.rows[0].id)); let previous: string | null = null
+    const eventsToSave = terminalEvents(input, String(prior.rows[0].id)); let previous: string | null = null
     const saved: TurnEngineEvent[] = []
-    for (const entry of terminalEvents) {
+    for (const entry of eventsToSave) {
       const event = await appendEvent(client, { ...entry, causationId: previous ?? entry.causationId })
       previous = event.id; saved.push(event)
     }
@@ -236,15 +225,16 @@ export async function commitTurnTerminal(pool: Pool, input: TerminalInput, final
           AND "leaseOwnerId" = $10 AND "leaseVersion" = $11 AND "leaseExpiresAt" > ${finalizationGuard ? "clock_timestamp()" : "$5"}`,
       [input.response, input.usage.inputTokens, input.usage.outputTokens, input.usage.estimatedCostUsd, input.now, owner.turnId, owner.sessionId, owner.userId, owner.taskId, owner.ownerId, owner.leaseVersion])
       if (updatedTurn.rowCount !== 1) throw conflict(`turn ${owner.turnId} completion`)
-      if (pendingFollowUp) await promoteFollowUp(client, owner, turnRow.source, turnRow.input, pendingFollowUp, input.now)
+      if (pendingFollowUp && pendingFollowUpBudget) {
+        await promoteFollowUp(client, owner, turnRow.source, turnRow.input, pendingFollowUp, pendingFollowUpBudget, input.now)
+      }
     }
-    const terminalEvent = saved[saved.length - 1]
-    if (!terminalEvent || terminalEvent.type !== "turn.completed" || !(await updateRootObjectiveHistoryProjection(client,
-      { userId: owner.userId, sessionId: owner.sessionId, turnId: owner.turnId, rootTaskId: owner.rootTaskId }, { terminalEventId: terminalEvent.id }))) throw conflict(`terminal objective history ${owner.turnId}`)
-    const chronologyInput = { userId: owner.userId, sessionId: owner.sessionId, turnId: owner.turnId,
-      rootTaskId: owner.rootTaskId, boundary: "root_terminal" as const, boundaryEventId: terminalEvent.id }
-    if (committed) await readRootTaskHistoryChronologyWitness(client, chronologyInput)
-    else await appendRootTaskHistoryChronologyWitness(client, chronologyInput, chronologyLock)
+    const terminalEvent = saved.at(-1)
+    if (!await persistSuccessfulRootTerminalHistory(client, owner, terminalEvent, chronologyLock, committed, locatorOptions, terminalMaintenance)) throw conflict(`terminal objective history ${owner.turnId}`)
+    if (!committed && finalizationGuard && terminalEvent) {
+      const shortlist = await terminalObjectiveShortlistEvent(client, input, turnRow, terminalEvent.id)
+      if (shortlist && (await appendEvent(client, shortlist)).id !== shortlist.id) throw conflict("Objective shortlist event identity")
+    }
     return { status: "completed", finalItemId: input.finalItemId, events: saved }
   }, Boolean(finalizationGuard))
 }

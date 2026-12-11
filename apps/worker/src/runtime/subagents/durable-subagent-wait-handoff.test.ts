@@ -192,6 +192,18 @@ describe("handoffDurableSubagentWait", () => {
     await expect(recoverExpiredDurableSubagentWaitWithGraph(fake.client as never, { lease: expiredLease, now }))
       .resolves.toMatchObject({ waitId, handoff: "queued", waitStatus: "timed_out" })
 
+    const dispatches = fake.calls.filter(call => call.sql.startsWith('INSERT INTO "agent_outbox"'))
+    expect(dispatches).toHaveLength(1)
+    expect(dispatches[0]?.params).toEqual([expect.any(String), lease.sessionId, "subagent-dispatch:parent-1", expect.any(String)])
+    expect(dispatches[0]?.sql.replace(/\s+/g, " ")).toBe([
+      'INSERT INTO "agent_outbox" ("id", "topic", "aggregateId", "idempotencyKey", "payload")',
+      "SELECT $1, 'agent.subagent.dispatch', $2, $3, $4::jsonb",
+      `WHERE EXISTS (SELECT 1 FROM "agent_sessions" AS session WHERE session."id" = $2 AND session."status" NOT IN ('aborted', 'archived'))`,
+      'ON CONFLICT ("idempotencyKey") DO UPDATE SET "payload" = EXCLUDED."payload", "publishedAt" = NULL, "lastError" = NULL',
+      `WHERE "agent_outbox"."topic" = 'agent.subagent.dispatch' AND "agent_outbox"."aggregateId" = EXCLUDED."aggregateId"`,
+      'RETURNING "idempotencyKey"',
+    ].join(" "))
+
     expect(graphMocks.prepare).toHaveBeenNthCalledWith(1, fake.client, expect.objectContaining({
       type: "task.waiting", attemptCount: lease.attemptCount, waitRowId: waitId,
     }))

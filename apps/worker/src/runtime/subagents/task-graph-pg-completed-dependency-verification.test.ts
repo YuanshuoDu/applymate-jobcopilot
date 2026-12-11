@@ -135,9 +135,11 @@ describe("verifyCompletedScoutDependencies", () => {
     const projection: TaskGraphVerificationEvidenceProjection = { schemaVersion: TASK_GRAPH_VERIFICATION_EVIDENCE_SCHEMA_VERSION, role: "scout", candidates: [{ jobId: "job-1", evidenceIds: ["job-evidence"] }], evidenceIds: ["job-evidence"] }
     const report: TaskGraphVerificationReport = { verifierVersion: "agent-harness.v2.task-graph-verifier.v1", status: "passed", reasonCode: "criteria_met", criteria: [{ criterionId: "candidates", status: "passed", reasonCode: "criteria_met" }], evidenceDigest: "a".repeat(64), resultDigest: "b".repeat(64) }
     const evaluation: TaskGraphVerificationEvaluation = { status: "passed", reasonCode: "criteria_met", criteria: [{ criterionId: "candidates", status: "passed", reasonCode: "criteria_met" }] }
-    vi.mocked(verification.verifyCompletedTaskGraphNodeEvidence).mockResolvedValue({ verified: true, report, evaluation, projection, structuredResult: value.task.result })
+    const verified = { verified: true, report, evaluation, projection, structuredResult: value.task.result }
+    vi.mocked(verification.verifyCompletedTaskGraphNodeEvidence).mockResolvedValue(verified)
+    const client = { query } as unknown as Pick<pg.PoolClient, "query">
     expect(() => parseTaskGraphSnapshot(value.snapshot)).not.toThrow()
-    const proof = await verifyCompletedScoutDependencies({ query } as unknown as Pick<pg.PoolClient, "query">, scope, value.snapshot, value.analyst)
+    const proof = await verifyCompletedScoutDependencies(client, scope, value.snapshot, value.analyst)
     expect(taskGraphVerificationDependencyNodeKeys(value.analyst.verification!)).toEqual(["scout"])
     expect(validateTaskGraphVerificationDependencySelectors(value.snapshot.nodes)).toBe(true)
     expect(parseStoredTaskGraphVerificationReport(value.task.result && (value.task.result as Record<string, unknown>).taskGraphVerificationReport, ["candidates"], [])).toBeDefined()
@@ -147,6 +149,50 @@ describe("verifyCompletedScoutDependencies", () => {
     expect(proof?.bindings).toEqual([expect.objectContaining({ nodeKey: "scout", taskId: "scout-task", attemptCount: 2, nodeDigest: expect.stringMatching(/^[a-f0-9]{64}$/), reportDigest: expect.stringMatching(/^[a-f0-9]{64}$/) })])
     expect(verification.verifyCompletedTaskGraphNodeEvidence).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ scope: { ...scope, taskId: "scout-task", attemptCount: 2 } }))
     expect(query).toHaveBeenCalledTimes(1)
+    expect(proof).not.toHaveProperty("scoutLocationCandidatesByNodeKey")
+
+    const expectedLocationBinding = proof!.bindings[0]!
+    const candidates = [{ jobId: "job-1", evidenceIds: ["job-evidence"], observedLocation: "dublin", locationEvidenceStatus: "verified" }] as const
+    vi.mocked(verification.verifyCompletedTaskGraphNodeEvidence).mockResolvedValueOnce({ ...verified, scoutLocationCandidates: candidates })
+    const optIn = await verifyCompletedScoutDependencies(client, scope, value.snapshot, value.analyst, { expectedLocationBinding })
+    expect(verification.verifyCompletedTaskGraphNodeEvidence).toHaveBeenLastCalledWith(client, expect.objectContaining({
+      scope: { ...scope, taskId: "scout-task", attemptCount: 2 }, includeScoutLocationCandidates: true,
+    }))
+    expect(optIn).toEqual({ ...proof, scoutLocationCandidatesByNodeKey: new Map([["scout", candidates]]) })
+    expect(JSON.stringify(optIn?.bindings)).toBe(JSON.stringify(proof?.bindings))
+    expect(JSON.stringify(optIn?.projections.get("scout"))).toBe(JSON.stringify(proof?.projections.get("scout")))
+  })
+
+  it("withholds the requested location view for changed durable reports, bindings or candidate identities", async () => {
+    const value = graph()
+    const client = { query: vi.fn(async () => ({ rows: [value.task], rowCount: 1 })) } as unknown as Pick<pg.PoolClient, "query">
+    const projection: TaskGraphVerificationEvidenceProjection = { schemaVersion: TASK_GRAPH_VERIFICATION_EVIDENCE_SCHEMA_VERSION, role: "scout",
+      candidates: [{ jobId: "job-1", evidenceIds: ["job-evidence"] }], evidenceIds: ["job-evidence"] }
+    const criteria = [{ criterionId: "candidates", status: "passed", reasonCode: "criteria_met" }] as const
+    const evaluation = { status: "passed", reasonCode: "criteria_met", criteria } as const
+    const report: TaskGraphVerificationReport = { ...evaluation, verifierVersion: "agent-harness.v2.task-graph-verifier.v1",
+      evidenceDigest: "a".repeat(64), resultDigest: "b".repeat(64) }
+    const candidate = { jobId: "job-1", evidenceIds: ["job-evidence"], observedLocation: "dublin", locationEvidenceStatus: "verified" } as const
+    const verified = { verified: true, report, evaluation, projection, scoutLocationCandidates: [candidate] }
+    vi.mocked(verification.verifyCompletedTaskGraphNodeEvidence).mockResolvedValue(verified)
+    const baseline = await verifyCompletedScoutDependencies(client, scope, value.snapshot, value.analyst)
+    const binding = baseline!.bindings[0]!
+    const read = (expectedLocationBinding = binding) => verifyCompletedScoutDependencies(client, scope, value.snapshot, value.analyst, { expectedLocationBinding })
+
+    for (const mismatch of [{ nodeKey: "other-scout" }, { taskId: "other-task" }, { attemptCount: 1 },
+      { nodeDigest: "c".repeat(64) }, { resultDigest: "c".repeat(64) }, { evidenceDigest: "c".repeat(64) }, { reportDigest: "c".repeat(64) }]) {
+      await expect(read({ ...binding, ...mismatch })).resolves.toBeNull()
+    }
+
+    for (const mismatch of [{ report: { ...report, evidenceDigest: "c".repeat(64) } },
+      { scoutLocationCandidates: undefined }, { scoutLocationCandidates: [] },
+      { scoutLocationCandidates: [{ ...candidate, jobId: "other-job" }] },
+      { scoutLocationCandidates: [{ ...candidate, evidenceIds: ["other-evidence"] }] },
+      { scoutLocationCandidates: [candidate, candidate] }]) {
+      vi.mocked(verification.verifyCompletedTaskGraphNodeEvidence).mockResolvedValueOnce({ ...verified, ...mismatch })
+      await expect(read()).resolves.toBeNull()
+    }
+    await expect(read()).resolves.toMatchObject({ scoutLocationCandidatesByNodeKey: new Map([["scout", [candidate]]]) })
   })
 
   it.each([
