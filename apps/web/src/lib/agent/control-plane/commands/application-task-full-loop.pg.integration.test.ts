@@ -7989,6 +7989,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     let baseline: FixtureStats | undefined
     let failure: string | undefined
     let parkedDisposition: Awaited<ReturnType<typeof readPostIntentParkedWake>> | "not_checked" = "not_checked"
+    let parkedSubstage = "not_entered"
+    let parkedSnapshotFacts: { turnStatus: string; terminalEvents: number; historyMatches: boolean } | null = null
     let stage = "worker_start"
     try {
       await queueOperationBeforeDeadline(queue, () => queue.pause(), Date.now() + 10_000)
@@ -8074,9 +8076,11 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       } finally { await queueOperationBeforeDeadline(queue, () => queue.pause(), Date.now() + 10_000) }
 
       stage = "parked"
+      parkedSubstage = "consumer_ready"
       if (exited(postIntentWorker) || !postIntentWorker.lines.includes("REVIEWED_WAKEUP_CONSUMER_READY")) {
         throw new Error("reviewed_post_intent_consumer_unavailable")
       }
+      parkedSubstage = "checkpoint_read"
       let checkpointBefore = await reviewedWakeupCheckpoint(userId, sessionId, fillTurnId, waitItemId)
       type HeldWakeState = "pending" | "dispatch_pending" | "published"
       const readHeldWakeState = (checkpoint: typeof checkpointBefore): HeldWakeState | null => {
@@ -8109,9 +8113,12 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       if (!initialHeldWakeState) throw new Error("reviewed_post_intent_wake_not_held")
       let heldWakeState: HeldWakeState = initialHeldWakeState
       const currentHeldWakeState = (): HeldWakeState => heldWakeState
+      parkedSubstage = "initial_snapshot"
       const readHeldSnapshot = async () => {
         for (let attempt = 0; attempt < 3; attempt++) {
           const snapshot = await readPostIntentParkedSnapshot(fill!, rootTaskId)
+          parkedSnapshotFacts = { turnStatus: snapshot.turn.status, terminalEvents: snapshot.terminalEvents,
+            historyMatches: isDeepStrictEqual(snapshot.history, before) }
           const expectedStatus = heldWakeState === "pending" ? "waiting_for_approval" : "queued"
           const expectedEvents = heldWakeState === "pending" ? 1 : 2
           if (snapshot.turn.status === expectedStatus && isDeepStrictEqual(snapshot.history, before)
@@ -8133,6 +8140,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       }
       let heldSnapshot = await readHeldSnapshot()
       const alignWakeProof = async () => {
+        parkedSubstage = "wake_proof"
         for (let attempt = 0; attempt < 3; attempt++) {
           parkedDisposition = await readPostIntentParkedWake(originalWakeScope!)
           if (dispositionMatchesState(heldWakeState!, parkedDisposition)) return
@@ -8148,6 +8156,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         throw new Error("reviewed_post_intent_disposition_not_aligned")
       }
       await alignWakeProof()
+      parkedSubstage = "observe_held_state"
       const observationEndsAt = Date.now() + 30_000
       while (Date.now() < observationEndsAt) {
         await delay(Math.min(1_000, observationEndsAt - Date.now()))
@@ -8165,6 +8174,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         }
       }
       if (heldWakeState === "dispatch_pending") {
+        parkedSubstage = "await_dispatch_publication"
         const checkpoint = await reviewedWakeupCheckpoint(userId, sessionId, fillTurnId, waitItemId)
         const nextState = readHeldWakeState(checkpoint)
         if (nextState !== "published") throw new Error("reviewed_post_intent_dispatch_not_published")
@@ -8172,7 +8182,9 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         heldWakeState = nextState
         heldSnapshot = await readHeldSnapshot()
       }
+      parkedSubstage = "final_wake_proof"
       await alignWakeProof()
+      parkedSubstage = "final_snapshot"
       const stateBeforeFinalSnapshot = heldWakeState
       const finalHeldSnapshot = await readHeldSnapshot()
       if (!isDeepStrictEqual(stableParkedSnapshot(finalHeldSnapshot), stableParkedSnapshot(heldSnapshot))) {
@@ -8186,6 +8198,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         }
       }
       if (currentHeldWakeState() === "dispatch_pending") throw new Error("reviewed_post_intent_dispatch_not_published")
+      parkedSubstage = "final_parked_checks"
       const parkDeadline = Date.now() + 10_000
       const [parked, session, delivery, applyParked, turnParked] = await Promise.all([
         readReviewedPostIntentAuthorization(fill),
@@ -8213,7 +8226,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       await assertReviewedPostIntentNoSubmission(baseline)
     } catch {
       failure = "reviewed_post_intent_" + stage + "_failed"
-      if (stage === "parked") failure += "; disposition=" + parkedDisposition
+      if (stage === "parked") failure += "; substage=" + parkedSubstage + "; disposition=" + parkedDisposition
+      if (stage === "parked" && parkedSnapshotFacts) failure += "; snapshot=" + JSON.stringify(parkedSnapshotFacts)
       if (originalWakeScope && (stage === "parked" || stage === "terminal")) {
         const { userId, sessionId, fillTurnId, approvalId } = originalWakeScope
         const [safeCheckpoint, originalWakeLane] = await Promise.all([
