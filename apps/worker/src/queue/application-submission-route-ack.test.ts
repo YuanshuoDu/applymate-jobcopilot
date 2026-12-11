@@ -1,6 +1,8 @@
+import { EventEmitter } from "node:events";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { Page, Request } from "playwright-core";
 import {
-  isReviewedSubmissionStartAck, observeApplicationSubmissionRouteStage, waitForSubmissionAcknowledgement,
+  isReviewedSubmissionStartAck, observeApplicationSubmissionRouteStage, observeSubmissionRequestFailure, waitForSubmissionAcknowledgement,
 } from "./application-submission-route-ack.js";
 
 afterEach(() => {
@@ -37,5 +39,29 @@ describe("application submission route acknowledgement", () => {
     expect(isReviewedSubmissionStartAck({ status: "started", attemptToken: token }, token)).toBe(true);
     expect(isReviewedSubmissionStartAck({ status: "started", attemptToken: token, extra: true }, token)).toBe(false);
     expect(isReviewedSubmissionStartAck({ status: "started", attemptToken: "other" }, token)).toBe(false);
+  });
+
+  it("observes only the exact request failure and reduces it to a fixed category", () => {
+    vi.stubEnv("APPLICATION_TASK_FULL_LOOP_STAGE_OBSERVER_TEST", "true");
+    const page = new EventEmitter();
+    const target = { failure: () => ({ errorText: "net::ERR_CONNECTION_REFUSED" }) } as unknown as Request;
+    const other = { failure: () => ({ errorText: "secret detail" }) } as unknown as Request;
+    const observe = vi.fn();
+    observeSubmissionRequestFailure(page as unknown as Page, target, observe);
+    page.emit("requestfailed", other);
+    expect(observe).not.toHaveBeenCalled();
+    page.emit("requestfailed", target);
+    expect(observe).toHaveBeenCalledExactlyOnceWith("request_failed_connection_refused");
+    expect(page.listenerCount("requestfailed")).toBe(0);
+    expect(page.listenerCount("close")).toBe(0);
+  });
+
+  it("does not register request diagnostics when the guarded observer is disabled", () => {
+    vi.stubEnv("APPLICATION_TASK_FULL_LOOP_STAGE_OBSERVER_TEST", "false");
+    const page = new EventEmitter();
+    const target = { failure: () => ({ errorText: "net::ERR_ABORTED" }) } as unknown as Request;
+    observeSubmissionRequestFailure(page as unknown as Page, target, vi.fn());
+    expect(page.listenerCount("requestfailed")).toBe(0);
+    expect(page.listenerCount("close")).toBe(0);
   });
 });

@@ -8,7 +8,7 @@ import { acquireApplicationSubmissionStartFence } from "../runtime/interrupt/app
 import { matchesSubmissionRequest, type SubmissionRequestIntent } from "../flows/submission-intent.js";
 import type { ApplyJobRunContext } from "./apply-job-runner.js";
 import {
-  isReviewedSubmissionStartAck, observeApplicationSubmissionRouteStage, waitForSubmissionAcknowledgement,
+  isReviewedSubmissionStartAck, observeApplicationSubmissionRouteStage, observeSubmissionRequestFailure, waitForSubmissionAcknowledgement,
   type ReviewedSubmissionStartAck,
 } from "./application-submission-route-ack.js";
 /** Acknowledge only dispatch of this exact paused request through the protected single hop. */
@@ -169,6 +169,7 @@ export function createApplicationSubmissionRouteHandler(
           await lifecycle!.releaseSubmissionFence(false);
           return;
         }
+        observeSubmissionRequestFailure(requestPage, request);
         continuationAttempted = true;
         observeApplicationSubmissionRouteStage("continuation_started");
         const stop = state.stopController.signal;
