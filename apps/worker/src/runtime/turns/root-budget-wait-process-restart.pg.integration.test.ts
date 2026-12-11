@@ -30,7 +30,7 @@ const processRestartIntegrationTimeoutMs = 600_000
 
 type WorkerChild = ChildProcess & { output: string[]; errors: string[] }
 type FixtureIds = { suffix: string; userId: string; sessionId: string; jobId: string; turnId?: string; waitId?: string; rootTaskId?: string; childTaskId?: string }
-type WaitSnapshot = { waitId: string; waitStepId: string; rootTaskId: string; childTaskId: string }
+type WaitSnapshot = { waitId: string; waitStepId: string; rootTaskId: string; childTaskId: string; executionMode: null }
 type TestPausableQueue = { isPaused(): Promise<boolean>; pause(): Promise<unknown>; resume(): Promise<unknown> }
 type PauseOwnership = { mayBePausedByTest: boolean }
 type FixtureDiagnosticSource = Pick<WorkerChild, "output" | "errors">
@@ -1175,10 +1175,10 @@ async function stopOwnedProcess(child: WorkerChild): Promise<void> {
 async function waitForPersistedWait(ids: FixtureIds, timeoutMs: number): Promise<WaitSnapshot> {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
-    const state = await pool!.query<{ waitId: string; waitStepId: string; waitStatus: string; suspendedAt: Date | null;
+    const state = await pool!.query<{ waitId: string; waitStepId: string; waitStatus: string; suspendedAt: Date | null; executionMode: string | null;
       targetTaskIds: unknown; turnStatus: string; leaseOwnerId: string | null; rootTaskId: string;
       stepStatus: string; childTaskId: string | null; childStatus: string | null }>(`SELECT wait."id" AS "waitId", wait."stepId" AS "waitStepId",
-        wait."status" AS "waitStatus", wait."suspendedAt", wait."targetTaskIds", turn."status" AS "turnStatus",
+        wait."status" AS "waitStatus", wait."suspendedAt", wait."targetTaskIds", turn."status" AS "turnStatus", turn."executionMode",
         turn."leaseOwnerId", turn."rootTaskId", step."status" AS "stepStatus", child."id" AS "childTaskId",
         child."status" AS "childStatus"
       FROM "agent_root_budget_waits" AS wait
@@ -1191,11 +1191,11 @@ async function waitForPersistedWait(ids: FixtureIds, timeoutMs: number): Promise
     [ids.turnId, ids.userId, ids.sessionId])
     const row = state.rows[0]
     if (state.rows.length === 1 && row?.waitStatus === "waiting" && row.suspendedAt instanceof Date
-      && row.turnStatus === "waiting_for_dependency" && row.leaseOwnerId === null
+      && row.turnStatus === "waiting_for_dependency" && row.leaseOwnerId === null && row.executionMode === null
       && row.stepStatus === "waiting_for_dependency" && row.childTaskId && row.childStatus === "queued") {
       const targetIds = Array.isArray(row.targetTaskIds) ? row.targetTaskIds : []
       if (targetIds.length === 1 && targetIds[0] === row.childTaskId) {
-        return { waitId: row.waitId, waitStepId: row.waitStepId, rootTaskId: row.rootTaskId, childTaskId: row.childTaskId }
+        return { waitId: row.waitId, waitStepId: row.waitStepId, rootTaskId: row.rootTaskId, childTaskId: row.childTaskId, executionMode: null }
       }
     }
     await new Promise(resolve => setTimeout(resolve, 25))
@@ -1465,6 +1465,7 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
       workerOneWaitRequested = true
       await waitForLine(workerOne, "ROOT_WAIT_PERSISTED", workerOneWaitTimeoutMs)
       const wait = await waitForPersistedWait(ids, 10_000)
+      expect(wait.executionMode).toBeNull()
       ids.waitId = wait.waitId
       ids.rootTaskId = wait.rootTaskId
       ids.childTaskId = wait.childTaskId

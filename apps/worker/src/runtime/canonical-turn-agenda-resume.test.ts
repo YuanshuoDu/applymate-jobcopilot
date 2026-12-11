@@ -11,6 +11,7 @@ import type { TurnLease } from "./turns/lease.js"
 const rootWaitProof = vi.hoisted(() => ({ validate: vi.fn() }))
 vi.mock("./canonical-root-budget-wait-agenda-resume.js", () => ({
   reportCanonicalRootBudgetWaitResumeGateStage: vi.fn(),
+  reportCanonicalRootBudgetWaitResumeFailure: vi.fn(),
   validatesCanonicalRootBudgetWaitAgendaResume: rootWaitProof.validate,
 }))
 
@@ -47,7 +48,7 @@ const consumed = { id: "steer-14", userId: scope.userId, sessionId: scope.sessio
 
 type Row = Record<string, unknown>
 function fixture(options: { steps?: readonly Row[]; events?: readonly Row[]; startedRows?: readonly Row[]; inputs?: readonly Row[];
-  ordinary?: boolean; rootWaitResume?: boolean } = {}) {
+  ordinary?: boolean; rootBudgetWaitScope?: boolean; rootWaitResume?: boolean } = {}) {
   const queries = vi.fn(async (sql: string, _values?: readonly unknown[]) => {
     if (sql.includes('AS started')) return { rows: options.startedRows ?? [started] }
     if (sql.includes('AS "acceptedUserMessage"')) return { rows: options.inputs ?? [consumed] }
@@ -58,6 +59,7 @@ function fixture(options: { steps?: readonly Row[]; events?: readonly Row[]; sta
     validate: () => validateCanonicalAgendaResumeFence({ client: { query: queries } as unknown as Pick<pg.PoolClient, "query">,
       receipt: readCanonicalAgendaReceipt(events, lease, scope.rootTaskId), steps: options.steps ?? [prior, successor], events,
       ordinaryObjective: options.ordinary === false ? undefined : scope,
+      rootBudgetWaitScope: options.rootBudgetWaitScope === true || options.rootBudgetWaitScope === undefined && options.ordinary !== false ? scope : undefined,
       rootBudgetWaitResume: options.rootWaitResume ? { lease, now: new Date(30_000) } : undefined }),
   }
 }
@@ -105,6 +107,19 @@ describe("canonical agenda resume fencing", () => {
 
     await expect(fixture({ steps: [prior, waitStep] }).validate()).rejects.toThrow("cognitive_agenda_resume_fence_invalid")
     expect(rootWaitProof.validate).toHaveBeenCalledTimes(1)
+  })
+
+  it("uses a generic root Wait scope without granting ordinary steer recovery", async () => {
+    const waitStep = { ...prior, id: "wait-step", ordinal: prior.ordinal + 1, status: "waiting_for_dependency" }
+    const genericWait = fixture({ steps: [prior, waitStep], ordinary: false, rootBudgetWaitScope: true, rootWaitResume: true })
+    rootWaitProof.validate.mockResolvedValueOnce(true)
+    await expect(genericWait.validate()).resolves.toBe("historical")
+    expect(rootWaitProof.validate).toHaveBeenCalledWith(expect.objectContaining({ lease, scope, steps: [prior, waitStep] }))
+    expect(genericWait.queries).not.toHaveBeenCalled()
+
+    const genericSteer = fixture({ ordinary: false, rootBudgetWaitScope: true })
+    await expect(genericSteer.validate()).rejects.toThrow("cognitive_agenda_resume_fence_invalid")
+    expect(genericSteer.queries).not.toHaveBeenCalled()
   })
 
   it.each([

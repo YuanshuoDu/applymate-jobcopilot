@@ -1,4 +1,5 @@
 import type pg from "pg"
+import { IdSchema, InputContentPartSchema, validate } from "@jobcopilot/agent-protocol"
 import type { CognitiveAgendaReceipt } from "./turns/cognitive-agenda-receipt.js"
 import { COGNITIVE_AGENDA_RECEIPT_V2_SCHEMA_VERSION } from "./turns/cognitive-agenda-receipt.js"
 import type { TurnLease } from "./turns/lease.js"
@@ -32,19 +33,44 @@ export function reportCanonicalRootBudgetWaitResumeGateStage(stage: CanonicalRoo
   try { process.stderr.write(`ROOT_WAIT_RESUME_GATE_STAGE ${stage}\n`) }
   catch { /* Test diagnostics must not change the proof's fail-closed behavior. */ }
 }
+export function reportCanonicalRootBudgetWaitResumeFailure(stage: CanonicalRootBudgetWaitResumeFailureStage): void {
+  reportCanonicalRootBudgetWaitResumeGateStage("proof_rejected")
+  if (process.env.AGENT_ROOT_BUDGET_WAIT_RESUME_TEST_DIAGNOSTICS !== "1") return
+  try { process.stderr.write(`ROOT_WAIT_RESUME_PROOF_STAGE ${stage}\n`) }
+  catch { /* Test diagnostics must not change the proof's fail-closed behavior. */ }
+}
 function reject(input: Readonly<{ onFailure?: (stage: CanonicalRootBudgetWaitResumeFailureStage) => void }>,
   stage: CanonicalRootBudgetWaitResumeFailureStage): false {
   input.onFailure?.(stage)
   return false
 }
 export function canonicalRootBudgetWaitResumeCapability(input: Readonly<{
-  ordinaryObjective: boolean; consumeWaitOutcomes: boolean; featureEnabled: boolean; lease: TurnLease; now: Date
+  eligibleRootScope: boolean; consumeWaitOutcomes: boolean; featureEnabled: boolean; lease: TurnLease; now: Date
 }>): Readonly<{ lease: TurnLease; now: Date }> | undefined {
-  return input.ordinaryObjective && input.consumeWaitOutcomes && input.featureEnabled ? { lease: input.lease, now: input.now } : undefined
+  return input.eligibleRootScope && input.consumeWaitOutcomes && input.featureEnabled ? { lease: input.lease, now: input.now } : undefined
 }
 function object(value: unknown): Row | null {
   const parsed = typeof value === "string" ? (() => { try { return JSON.parse(value) as unknown } catch { return undefined } })() : value
   return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Row : null
+}
+export function isCanonicalGenericRootBudgetWaitUserEnvelope(input: Readonly<{
+  source: unknown; executionMode: unknown; turnInput: unknown
+}>): boolean {
+  if (input.source !== "user" || (input.executionMode !== null && input.executionMode !== "canonical_task_graph")) return false
+  const raw = input.turnInput
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false
+  const envelope = raw as Row, keys = Object.keys(envelope)
+  if (keys.length !== 3 || !["goal", "content", "clientMessageId"].every(key => Object.hasOwn(envelope, key))) return false
+  const content = envelope.content
+  if (!Array.isArray(content) || content.length < 1 || content.length > 32
+    || !content.every(part => validate(InputContentPartSchema, part))) return false
+  if (content.filter(part => object(part)?.type === "attachment_ref").length > 8) return false
+  const textGoal = content.flatMap(part => {
+    const value = object(part)
+    return value?.type === "text" && typeof value.text === "string" ? [value.text] : []
+  }).join("\n").trim()
+  const expectedGoal = textGoal || "Process the provided content"
+  return envelope.goal === expectedGoal && validate(IdSchema, envelope.clientMessageId)
 }
 function sequence(value: unknown): bigint | null {
   const raw = typeof value === "bigint" ? value.toString() : String(value ?? "")

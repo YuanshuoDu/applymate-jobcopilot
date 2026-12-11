@@ -16,7 +16,7 @@ vi.mock("./turns/root-budget-wait-event-fence.js", () => ({
 vi.mock("./turns/root-budget-wait-agenda-event-fence.js", () => ({ readRootBudgetWakeAgendaEvent: mocks.agenda }))
 vi.mock("./turns/turn-engine-root-step-reservations.js", () => ({ readRootStepReservations: mocks.reservations }))
 
-import { canonicalRootBudgetWaitResumeCapability, validatesCanonicalRootBudgetWaitAgendaResume } from "./canonical-root-budget-wait-agenda-resume.js"
+import { canonicalRootBudgetWaitResumeCapability, isCanonicalGenericRootBudgetWaitUserEnvelope, validatesCanonicalRootBudgetWaitAgendaResume } from "./canonical-root-budget-wait-agenda-resume.js"
 import { COGNITIVE_AGENDA_RECEIPT_V2_SCHEMA_VERSION } from "./turns/cognitive-agenda-receipt.js"
 import { rootBudgetWaitIdentity, ROOT_CHILD_PENDING_BUDGET_WAIT_HANDOFF_V1 } from "./subagents/root-budget-wait-protocol.js"
 import type { TurnLease } from "./turns/lease.js"
@@ -107,12 +107,51 @@ describe("canonical Root budget Wait agenda resume", () => {
     mocks.outbox.mockReset().mockResolvedValue(undefined)
   })
 
-  it("keeps the exception unavailable when the budget feature, Wait consumption, or ordinary objective scope is absent", () => {
-    const base = { ordinaryObjective: true, consumeWaitOutcomes: true, featureEnabled: true, lease, now }
+  it("keeps the exception unavailable without the feature, Wait consumption, or eligible Root scope", () => {
+    const base = { eligibleRootScope: true, consumeWaitOutcomes: true, featureEnabled: true, lease, now }
     expect(canonicalRootBudgetWaitResumeCapability(base)).toEqual({ lease, now })
     expect(canonicalRootBudgetWaitResumeCapability({ ...base, featureEnabled: false })).toBeUndefined()
     expect(canonicalRootBudgetWaitResumeCapability({ ...base, consumeWaitOutcomes: false })).toBeUndefined()
-    expect(canonicalRootBudgetWaitResumeCapability({ ...base, ordinaryObjective: false })).toBeUndefined()
+    expect(canonicalRootBudgetWaitResumeCapability({ ...base, eligibleRootScope: false })).toBeUndefined()
+  })
+
+  it("recognizes only the closed generic user envelope in unpinned or canonical mode", () => {
+    const message = { goal: "Find roles\nSummarize them", content: [{ type: "text", text: "Find roles" }, { type: "text", text: "Summarize them" }], clientMessageId: "message-1" }
+    expect(isCanonicalGenericRootBudgetWaitUserEnvelope({ source: "user", executionMode: null, turnInput: message })).toBe(true)
+    expect(isCanonicalGenericRootBudgetWaitUserEnvelope({ source: "user", executionMode: "canonical_task_graph", turnInput: message })).toBe(true)
+    const attachmentOnly = { goal: "Process the provided content", content: [{ type: "attachment_ref", attachmentId: "attachment-1", mediaType: "application/pdf" }], clientMessageId: "message-2" }
+    expect(isCanonicalGenericRootBudgetWaitUserEnvelope({ source: "user", executionMode: null, turnInput: attachmentOnly })).toBe(true)
+  })
+
+  it.each([
+    { source: "automation", executionMode: null },
+    { source: "user", executionMode: "legacy_pipeline_adapter" },
+    { source: "user", executionMode: "unknown" },
+    { source: "user", executionMode: undefined },
+  ])("rejects non-user and non-canonical modes", profile => {
+    const turnInput = { goal: "Find roles", content: [{ type: "text", text: "Find roles" }], clientMessageId: "message-1" }
+    expect(isCanonicalGenericRootBudgetWaitUserEnvelope({ ...profile, turnInput })).toBe(false)
+  })
+
+  it.each([
+    { intent: { kind: "objective_task_graph_execution", version: 1 } },
+    { selectedJobPreparation: { jobId: "job-1" } },
+    { extra: true },
+  ])("rejects intent-bearing and extended envelopes", patch => {
+    const turnInput = { goal: "Find roles", content: [{ type: "text", text: "Find roles" }], clientMessageId: "message-1", ...patch }
+    expect(isCanonicalGenericRootBudgetWaitUserEnvelope({ source: "user", executionMode: null, turnInput })).toBe(false)
+  })
+
+  it.each([
+    { goal: "Wrong goal", content: [{ type: "text", text: "Find roles" }], clientMessageId: "message-1" },
+    { goal: "Find roles", content: [{ type: "text", text: "Find roles", extra: true }], clientMessageId: "message-1" },
+    { goal: "Find roles", content: [{ type: "unknown" }], clientMessageId: "message-1" },
+    { goal: "Find roles", content: [], clientMessageId: "message-1" },
+    { goal: "Find roles", content: Array.from({ length: 33 }, () => ({ type: "text", text: "x" })), clientMessageId: "message-1" },
+    { goal: "Process the provided content", content: Array.from({ length: 9 }, (_, index) => ({ type: "attachment_ref", attachmentId: `attachment-${index}`, mediaType: "application/pdf" })), clientMessageId: "message-1" },
+    { goal: "Find roles", content: [{ type: "text", text: "Find roles" }], clientMessageId: "" },
+  ])("rejects malformed, oversized, or mismatched generic envelopes", turnInput => {
+    expect(isCanonicalGenericRootBudgetWaitUserEnvelope({ source: "user", executionMode: null, turnInput })).toBe(false)
   })
 
   it("accepts the exact completed agenda, ready Wait, reserved wake slot and current scanner lease", async () => {

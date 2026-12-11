@@ -13,7 +13,7 @@ import { restoreCanonicalSteeringMarkers, priorConversation, type SteeringMarker
 import { STEERING_MARKER_EVENT_TYPE } from "./context/steering-marker.js"
 import { COGNITIVE_AGENDA_EVENT_TYPE, type CognitiveAgendaReceipt } from "./turns/cognitive-agenda-receipt.js"
 import { readCanonicalAgendaReceipt, validateCanonicalAgendaResumeFence } from "./canonical-turn-agenda-resume.js"
-import { canonicalRootBudgetWaitResumeCapability } from "./canonical-root-budget-wait-agenda-resume.js"
+import { canonicalRootBudgetWaitResumeCapability, isCanonicalGenericRootBudgetWaitUserEnvelope } from "./canonical-root-budget-wait-agenda-resume.js"
 import { hydrateNativeVerificationHistoricalAdvisories } from "./subagents/native-verification-historical-advisory.js"
 import { recoverCanonicalTurnQuestionContext } from "./turns/turn-question-runtime-support.js"
 import { buildCanonicalTurnResumeState } from "./canonical-turn-wait-resume-accounting.js"
@@ -215,10 +215,15 @@ export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lea
       && Object.keys(persistedInput).every(key => ORDINARY_OBJECTIVE_INPUT_KEYS.has(key))
       && persistedIntent.kind === OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.kind && validate(TurnIntentSchema, persistedIntent)
       ? { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId } : undefined
+    const genericRootScope = isCanonicalGenericRootBudgetWaitUserEnvelope({ source, executionMode: turn.executionMode, turnInput: persistedInput }) && rootTaskId
+      ? { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId } : undefined
+    const rootBudgetWaitCandidate = ordinaryObjective ?? genericRootScope
+    const rootBudgetWaitResume = canonicalRootBudgetWaitResumeCapability({ eligibleRootScope: rootBudgetWaitCandidate !== undefined,
+      consumeWaitOutcomes: options.consumeWaitOutcomes === true, featureEnabled: rootChildSharedStepBudgetEnabled(), lease, now })
+    const rootBudgetWaitScope = rootBudgetWaitResume ? rootBudgetWaitCandidate : undefined
     const agendaScope = await validateCanonicalAgendaResumeFence({ client, receipt: restoredAgenda,
       steps: stepsResult.rows, events: eventsResult.rows, ordinaryObjective,
-      rootBudgetWaitResume: canonicalRootBudgetWaitResumeCapability({ ordinaryObjective: ordinaryObjective !== undefined,
-        consumeWaitOutcomes: options.consumeWaitOutcomes === true, featureEnabled: rootChildSharedStepBudgetEnabled(), lease, now }) })
+      rootBudgetWaitScope, rootBudgetWaitResume })
     const intent = turnIntent(turn.input), result = {
       scope, goal, turnInput: turn.input, ...(source ? { source } : {}), ...(runMode ? { automationRunMode: runMode } : {}), modelProfileSnapshot: json(turn.modelProfileSnapshot), toolPolicySnapshot: turn.toolPolicySnapshot ?? {}, budgetSnapshot: turn.budgetSnapshot ?? {},
       ...(intent ? { intent } : {}),
