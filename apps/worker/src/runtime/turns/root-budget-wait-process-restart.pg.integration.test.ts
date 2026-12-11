@@ -1188,6 +1188,7 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
       expect(await pool!.query(`SELECT 1 FROM "agent_root_budget_wait_bindings" WHERE "waitId" = $1`, [wait.waitId])).toMatchObject({ rowCount: 0 })
       expect(workerOne.output.filter(line => line.startsWith("ROOT_PLAN_MODEL_REQUEST "))).toEqual([
         "ROOT_PLAN_MODEL_REQUEST 1",
+        "ROOT_PLAN_MODEL_REQUEST 2",
       ])
 
       if (!workerOne.pid) throw new Error("Worker one did not expose its owned child PID")
