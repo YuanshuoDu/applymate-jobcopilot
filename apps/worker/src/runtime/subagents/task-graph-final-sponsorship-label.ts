@@ -35,8 +35,11 @@ export async function readOwnedSponsorshipJobLabelWithClient(client: Queryable, 
 export function numberedSponsorshipJobLabel(ordinal: number, label: string | null): string | null {
   if (!Number.isSafeInteger(ordinal) || ordinal < 1 || ordinal > 8
     || label !== null && !isSafeSponsorshipJobLabel(label)) return null
+  const prefix = `Job ${ordinal} — `
   const suffix = label ?? "job identity unavailable"
-  return `Job ${ordinal} — ${suffix}`
+  const bounded = truncateUtf8WithEllipsis(suffix, MAX_LABEL_BYTES - utf8ByteLength(prefix))
+  const result = `${prefix}${bounded}`
+  return isSafeSponsorshipJobLabel(result) ? result : null
 }
 
 export function isCurrentSponsorshipCandidate(scout: Readonly<{
@@ -85,6 +88,12 @@ function truncateUtf8(value: string, maximumBytes: number): string {
     bytes += size
   }
   return result.trim()
+}
+
+function truncateUtf8WithEllipsis(value: string, maximumBytes: number): string {
+  if (utf8ByteLength(value) <= maximumBytes) return value
+  const marker = "..."
+  return `${truncateUtf8(value, maximumBytes - utf8ByteLength(marker)).trimEnd()}${marker}`
 }
 
 function utf8ByteLength(value: string): number {

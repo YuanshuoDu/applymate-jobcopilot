@@ -47,6 +47,31 @@ describe("terminal sponsorship job label", () => {
     expect(numberedSponsorshipJobLabel(9, null)).toBeNull()
   })
 
+  it("budgets the full numbered label and truncates only on UTF-8 boundaries", () => {
+    const bytes = (value: string) => new TextEncoder().encode(value).byteLength
+    const exactSuffix = `${Array.from({ length: 94 }, (_, index) => index % 2 ? "B" : "A").join(" ")}...`
+    const exact = numberedSponsorshipJobLabel(1, exactSuffix)
+    expect(exact).toBe(`Job 1 — ${exactSuffix}`)
+    expect(bytes(exact!)).toBe(200)
+
+    const overflowingSuffix = Array.from({ length: 99 }, (_, index) => index % 2 ? "R" : "C").join(" ")
+    const bounded = numberedSponsorshipJobLabel(1, overflowingSuffix)
+    expect(bytes(bounded!)).toBe(200)
+    const expectedTruncated = `${Array.from({ length: 94 }, (_, index) => index % 2 ? "R" : "C").join(" ")}...`
+    expect(bounded).toBe(`Job 1 — ${expectedTruncated}`)
+    expect(isSafeSponsorshipJobLabel(bounded)).toBe(true)
+
+    const twoByte = numberedSponsorshipJobLabel(8, "é".repeat(98))
+    expect(bytes(twoByte!)).toBe(199)
+    expect(twoByte).toBe(`Job 8 — ${"é".repeat(93)}...`)
+    expect(isSafeSponsorshipJobLabel(twoByte)).toBe(true)
+
+    const threeByte = numberedSponsorshipJobLabel(8, "中".repeat(66))
+    expect(bytes(threeByte!)).toBe(199)
+    expect(threeByte).toBe(`Job 8 — ${"中".repeat(62)}...`)
+    expect(isSafeSponsorshipJobLabel(threeByte)).toBe(true)
+  })
+
   it("does not query or display a Job for a wrong candidate or stale Scout attempt", async () => {
     const scout = { taskId: "scout-1", attempt: 2, jobs: new Set(["job-1"]) }
     const query = vi.fn(async () => ({ rows: [{ company: "Secret employer", role: "Engineer", location: null }] }))

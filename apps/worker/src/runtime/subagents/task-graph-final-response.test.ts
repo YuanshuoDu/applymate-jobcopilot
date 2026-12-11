@@ -5,6 +5,7 @@ import { reduceTaskGraphFinalSummary, type TaskGraphFinalSummary, type TaskGraph
 import type { TaskGraphFinalSummaryBinding } from "./task-graph-final-summary-binding.js"
 import type { SelectedJobBatchFinalOutcome } from "./selected-job-batch-final-outcome.js"
 import { withFinalSponsorshipStatuses } from "./task-graph-final-sponsorship-verification.js"
+import { numberedSponsorshipJobLabel } from "./task-graph-final-sponsorship-label.js"
 
 const digest = (value: string) => `sha256:${value.repeat(64)}`
 const artifactRef: ArtifactVersionReference = { artifactId: "private-cover-letter-1", version: 2, contentHash: digest("a"), sourceDigest: digest("b") }
@@ -133,6 +134,20 @@ describe("grounded TaskGraph final response", () => {
     expect(response).toContain("Job 3 — job identity unavailable: unavailable")
     expect(response).not.toContain("sha256:")
     expect(response).not.toContain("private-")
+  })
+
+  it("keeps eight maximum UTF-8 sponsorship labels within the whole final response budget", () => {
+    const maxSafeSuffix = `${Array.from({ length: 94 }, (_, index) => index % 2 ? "B" : "A").join(" ")}...`
+    const labels = Array.from({ length: 8 }, (_, index) => numberedSponsorshipJobLabel(index + 1, maxSafeSuffix)!)
+    expect(labels.every(label => new TextEncoder().encode(label).byteLength === 200)).toBe(true)
+    const summary = withFinalSponsorshipStatuses(structuredSummary(), {
+      statuses: Array.from({ length: 8 }, () => "unavailable" as const), labels,
+      proofDigests: Array.from({ length: 8 }, (_, index) => `sha256:${String(index + 1).repeat(64)}`),
+    })
+    const response = buildGroundedTaskGraphFinalResponse(binding(summary))
+
+    expect(new TextEncoder().encode(response).byteLength).toBeLessThanOrEqual(4_096)
+    for (const label of labels) expect(response).toContain(`${label}: unavailable`)
   })
 
   it("renders only exact private batch proof as bounded per-Job review outcomes", () => {
@@ -296,6 +311,26 @@ describe("grounded TaskGraph final response", () => {
     expect(appendTaskGraphFollowUpSuggestions("x".repeat(4_096), [
       { kind: "inspect_task_result", taskId: "private-task", role: "scout", taskStatus: "failed", resultState: "missing" },
     ])).toBe("x".repeat(4_096))
+  })
+
+  it("budgets final UTF-8 bytes exactly at 4096 and omits advice when it would overflow", () => {
+    const bytes = (value: string) => new TextEncoder().encode(value).byteLength
+    const advice = { kind: "inspect_task_result", taskId: "private-task", role: "scout", taskStatus: "failed", resultState: "missing" } as const
+    const adviceLine = "Inspect the reported Search task outcome."
+    const insertion = `\n\nSuggested next steps (optional):\n${adviceLine}`
+    const prefixBudget = 4_096 - bytes(insertion)
+    const utf8String = (byteLength: number) => `${"é".repeat(Math.floor(byteLength / 2))}${byteLength % 2 ? "a" : ""}`
+    const exactPrefix = utf8String(prefixBudget)
+    const exact = appendTaskGraphFollowUpSuggestions(exactPrefix, [advice])
+    expect(bytes(exactPrefix)).toBe(prefixBudget)
+    expect(bytes(exact)).toBe(4_096)
+    expect(exact).toContain(adviceLine)
+
+    const oneByteShort = utf8String(prefixBudget + 1)
+    const bounded = appendTaskGraphFollowUpSuggestions(oneByteShort, [advice])
+    expect(bytes(oneByteShort)).toBe(prefixBudget + 1)
+    expect(bounded).toBe(oneByteShort)
+    expect(bytes(bounded)).toBeLessThan(4_096)
   })
 
   it("renders parallel Scout advice once and retains distinct review and material actions", () => {
