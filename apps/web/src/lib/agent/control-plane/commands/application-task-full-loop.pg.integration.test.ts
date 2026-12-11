@@ -1320,6 +1320,17 @@ async function waitLine(child: Child, expected: string, timeoutMs = 30_000): Pro
   throw new Error(`Fixture line ${expected} missing; child=${JSON.stringify(childSummary(child))}`)
 }
 
+async function waitLineAfter(child: Child, expected: string, startLineCount: number, timeoutMs = 30_000): Promise<string> {
+  const until = Date.now() + timeoutMs
+  while (Date.now() < until) {
+    const line = child.lines.slice(startLineCount).find(value => value === expected || value.startsWith(`${expected} `))
+    if (line) return line
+    if (exited(child)) throw new Error(`Fixture exited before ${expected}; child=${JSON.stringify(childSummary(child))}`)
+    await delay(25)
+  }
+  throw new Error(`Fixture line ${expected} missing; child=${JSON.stringify(childSummary(child))}`)
+}
+
 async function waitExit(child: Child, timeoutMs: number): Promise<boolean> {
   if (exited(child)) return true
   return new Promise(resolveExit => {
@@ -4390,7 +4401,7 @@ function parkedWakeReadStage(sql: string): ParkedWakeReadStage {
 }
 
 async function provePostIntentParkedWake(client: PostIntentPgClient, scope: PostIntentParkedScope,
-  modules: PostIntentWakeModules, observeReadStage = false): Promise<"parked" | "ordinary" | "blocked" | "handoff_pending" | "unknown" | `blocked_after_${ParkedWakeReadStage}`> {
+  modules: PostIntentWakeModules, observeReadStage = false): Promise<"parked" | "approved_resume" | "ordinary" | "blocked" | "handoff_pending" | "unknown" | `blocked_after_${ParkedWakeReadStage}`> {
   try {
     await client.query("BEGIN")
     await client.query("SET LOCAL statement_timeout = '2000ms'")
@@ -4447,6 +4458,7 @@ async function provePostIntentParkedWake(client: PostIntentPgClient, scope: Post
     } } : client
     const disposition = await modules.readReviewedFillWakeDisposition(observedClient, identity, payload)
     if (observeReadStage && disposition === "blocked") return `blocked_after_${lastReadStage}`
+    if (disposition === "approved_resume") return disposition
     if (disposition !== "parked") return disposition === "ordinary" || disposition === "blocked" || disposition === "handoff_pending"
       ? disposition : "unknown"
     const deferred = await modules.deferProtectedReviewedSubmitWake(client, payload, scope.userId, scope.rootTaskId)
@@ -4525,6 +4537,19 @@ describe("post-intent parked wake proof", () => {
     const { client, modules } = fixture(status)
     expect(await provePostIntentParkedWake(client, scope, modules)).toBe(status === "unexpected" ? "unknown" : status)
     expect(modules.deferProtectedReviewedSubmitWake).not.toHaveBeenCalled()
+  })
+  it("keeps the exact approved dependency wake as a resumable disposition", async () => {
+    const { client, modules } = fixture("approved_resume")
+    expect(await provePostIntentParkedWake(client, scope, modules)).toBe("approved_resume")
+    expect(modules.readReviewedFillWakeDisposition).toHaveBeenCalledTimes(1)
+    expect(modules.deferProtectedReviewedSubmitWake).not.toHaveBeenCalled()
+  })
+  it("ignores matching fixture markers from before the command", async () => {
+    const child = { lines: ["REVIEWED_MULTIPART_RECEIVER_ACCEPTED old"], errors: [], runtimeObservationLines: [],
+      exitCode: null, signalCode: null } as unknown as Child
+    const observed = waitLineAfter(child, "REVIEWED_MULTIPART_RECEIVER_ACCEPTED", 1, 1_000)
+    child.lines.push("REVIEWED_MULTIPART_RECEIVER_ACCEPTED current")
+    await expect(observed).resolves.toBe("REVIEWED_MULTIPART_RECEIVER_ACCEPTED current")
   })
   it("reports only a closed last-read stage for a blocked Worker disposition", async () => {
     const { client, modules } = fixture("blocked")
@@ -7632,7 +7657,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       expect(completionStats.requests).toEqual(browserBefore.requests)
       expect({ submitCount: completionStats.submitCount, reviewedSubmitCount: completionStats.reviewedSubmitCount,
         receiverRequests: completionStats.reviewedReceiverRequestCount, blockedRequests: completionStats.blocked.length })
-        .toEqual({ submitCount: browserBefore.submitCount, reviewedSubmitCount: 0, receiverRequests: 0, blockedRequests: 0 })
+        .toEqual({ submitCount: browserBefore.submitCount, reviewedSubmitCount: browserBefore.reviewedSubmitCount,
+          receiverRequests: browserBefore.reviewedReceiverRequestCount, blockedRequests: browserBefore.blocked.length })
       expect(await queue.isPaused() && await queue.getWorkersCount() === 0, "Apply stays paused and dormant").toBe(true)
       expect(parkedCalls).toBe(1)
       expect(approvalStatus).toBeUndefined()
@@ -7925,7 +7951,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         throw new Error("reviewed_post_intent_consumer_unavailable")
       }
       parkedDisposition = await readPostIntentParkedWake(originalWakeScope)
-      if (parkedDisposition !== "parked") throw new Error("reviewed_post_intent_disposition_not_parked")
+      if (parkedDisposition !== "approved_resume") throw new Error("reviewed_post_intent_disposition_not_approved_resume")
       const checkpointBefore = await reviewedWakeupCheckpoint(userId, sessionId, fillTurnId, waitItemId)
       const { turn: heldTurn, wakeup: heldWake, dispatch: heldDispatch, queue: heldTurnJob } = checkpointBefore
       if (heldTurn?.status !== "waiting_for_approval" || heldTurn.leaseVersion !== pending.leaseVersion || heldTurn.leased
@@ -7945,7 +7971,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         if (!isDeepStrictEqual(checkpoint, checkpointBefore)) throw new Error("reviewed_post_intent_wake_changed")
       }
       parkedDisposition = await readPostIntentParkedWake(originalWakeScope)
-      if (parkedDisposition !== "parked") throw new Error("reviewed_post_intent_disposition_changed")
+      if (parkedDisposition !== "approved_resume") throw new Error("reviewed_post_intent_disposition_changed")
       if (!isDeepStrictEqual(await readPostIntentParkedSnapshot(fill, rootTaskId), heldSnapshot)) {
         throw new Error("reviewed_post_intent_parked_snapshot_changed")
       }
@@ -8607,13 +8633,15 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       }
       const receiverCommands = site?.stdin
       if (!site || !receiverCommands || exited(site)) throw new Error("reviewed_multipart_receiver_unavailable")
+      const receiverArmLineCount = site.lines.length
       receiverCommands.write("arm-reviewed-multipart-receiver\n")
-      await waitLine(site, "REVIEWED_MULTIPART_RECEIVER_ARMED")
+      await waitLineAfter(site, "REVIEWED_MULTIPART_RECEIVER_ARMED", receiverArmLineCount)
+      const receiverAcceptedLineCount = site.lines.length
       submitWorkerCommands.write("start-reviewed-multipart-apply\n")
       const capture = await waitLine(worker, "REVIEWED_MULTIPART_CAPTURE", 60_000)
       expect(capture).toBe("REVIEWED_MULTIPART_CAPTURE bound")
       expect(worker.lines).toContain("REVIEWED_MULTIPART_TRANSPORT_SELECTION selected")
-      await Promise.all([waitLine(site, "REVIEWED_MULTIPART_RECEIVER_ACCEPTED"),
+      await Promise.all([waitLineAfter(site, "REVIEWED_MULTIPART_RECEIVER_ACCEPTED", receiverAcceptedLineCount),
         waitLine(worker, "REVIEWED_MULTIPART_START_ACKNOWLEDGED"), waitLine(worker, "REVIEWED_MULTIPART_RECEIPT_OBSERVING")])
       expect(await requestFixtureStats()).toMatchObject({ reviewedReceiverRequestCount: before.reviewedReceiverRequestCount + 1,
         reviewedReceiverAcceptedCount: before.reviewedReceiverAcceptedCount + 1, reviewedReceiverReceiptCount: before.reviewedReceiverReceiptCount })
