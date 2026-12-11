@@ -7,7 +7,7 @@ import { Pool, type PoolClient } from "pg"
 import type { RepositoryJsonValue, TenantScope } from "@jobcopilot/agent-protocol"
 import type { ModelAdapter, ModelCapabilityProfile } from "@jobcopilot/agent-model"
 import { executionOwnerFence, type TurnExecutionOwnerFence } from "../execution-owner.js"
-import { createPgContextOwnerFence, StepContextBuilder } from "../context/step-context-builder.js"
+import { createPgContextOwnerFence, StepContextBuilder, type StepContext } from "../context/step-context-builder.js"
 import { createPgInputClaimStore } from "../context/input-claim-store.js"
 import { defaultSubagentPolicy, type PgSubagentPool, type SubagentPolicy } from "../subagents/types.js"
 import { PgSubagentTaskStore } from "../subagents/pg-store.js"
@@ -28,6 +28,7 @@ import { reconcilePendingSessionControls } from "../session-control/pause-recove
 import { claimTurnLease, releaseTurnLease, type TurnJobPayload, type TurnLease } from "./lease.js"
 import { createPgTurnEngineStore } from "./turn-engine-store.js"
 import { runAdmittedModelStep } from "./admitted-model-step.js"
+import { replayRootBudgetCandidateStart } from "./turn-execution-root-budget-wait.js"
 import { TurnExecutionEventWriter } from "./turn-execution-events.js"
 import type { TurnExecutionOptions, TurnExecutionStore } from "./turn-execution-types.js"
 import { buildModelRequest } from "./turn-engine-messages.js"
@@ -66,6 +67,10 @@ type Fixture = {
   rootStepId: string; childTaskId: string; childOwnerId: string; waitId: string
   policy: SubagentPolicy; taskStore: PgSubagentTaskStore
 }
+type BoundRootBudgetCandidate = Readonly<{
+  binding: Awaited<ReturnType<NonNullable<ReturnType<typeof createPgTurnEngineStore>["bindRootBudgetWakeCandidate"]>>>
+  context: StepContext
+}>
 type SessionRowBarrier = { client: PoolClient; pid: number; released: boolean }
 
 function disposableDatabaseUrl(): string | null {
@@ -238,7 +243,7 @@ describePg("Root budget Wait production transactions on disposable PostgreSQL", 
         inputThroughSequence: 0n, modelProfileSnapshot: persistedModelProfileSnapshot })
       expect(firstCandidate).toMatchObject({ kind: "candidate", binding: "unbound", waitId: fixture.waitId })
       const firstBinding = await bindCandidate(pool!, fixture, resumedLease, owner, firstCandidate)
-      expect(firstBinding.kind).toBe("bound")
+      expect(firstBinding.binding.kind).toBe("bound")
       const firstStepStartedEventId = await persistCandidateStartedEvent(store, fixture, owner, firstCandidate)
       expect(await countEvent(pool!, fixture, firstCandidate.step.id, "model.started")).toBe(0)
 
@@ -258,17 +263,27 @@ describePg("Root budget Wait production transactions on disposable PostgreSQL", 
         step: { id: firstCandidate.step.id, ordinal: firstCandidate.step.ordinal } })
       expect(replayCandidate.stepStartedEventId).toBe(firstStepStartedEventId)
       const replayBinding = await bindCandidate(pool!, fixture, restartedLease, restartedOwner, replayCandidate)
-      expect(replayBinding.kind).toBe("bound_replay")
-      expect(replayBinding.contextDigest).toBe(firstBinding.contextDigest)
+      expect(replayBinding.binding.kind).toBe("bound_replay")
+      expect(replayBinding.binding.contextDigest).toBe(firstBinding.binding.contextDigest)
       expect(await candidateBindingCount(pool!, fixture)).toBe(1)
       expect(await countEvent(pool!, fixture, firstCandidate.step.id, "model.started")).toBe(0)
       expect(await turnDispatchCount(pool!, fixture)).toBe(1)
 
       expect(await activeRootStreamingStepCount(pool!, fixture, restartedLease, replayCandidate.step.id)).toBe(1)
-      const replayStepStartedEventId = replayCandidate.stepStartedEventId
-      if (!replayStepStartedEventId) throw new Error("Root budget replay candidate has no exact Step start event")
       const activeWriter = rootEventWriter(restartedOwner, store)
-      activeWriter.seedCausationId(replayStepStartedEventId)
+      await replayRootBudgetCandidateStart(activeWriter, replayCandidate.step, fixture.rootTaskId,
+        replayCandidate.stepStartedCausationId)
+      const replayedStepStarted = await readSingleEvent(pool!, fixture, replayCandidate.step.id, "step.started")
+      expect(replayedStepStarted.id).toBe(firstStepStartedEventId)
+      expect(replayedStepStarted.causationId).toBe(replayCandidate.stepStartedCausationId)
+      const activeAgenda = buildCognitiveAgendaStepReceipt({ scope: { sessionId: fixture.sessionId, turnId: fixture.turnId,
+        taskId: fixture.rootTaskId, stepId: replayCandidate.step.id }, rootTaskId: fixture.rootTaskId,
+        context: replayBinding.context, agenda: buildCognitiveActionAgenda(replayBinding.context),
+        inputThroughSequence: replayBinding.context.inputThroughSequence, consumedInputIds: replayBinding.context.consumedInputIds })
+      const activeAgendaKey = cognitiveAgendaReceiptIdempotencyKey(replayCandidate.step.id)
+      if (!activeAgenda || !activeAgendaKey) throw new Error("Root budget replay could not build the canonical agenda")
+      const activeAgendaEventId = await activeWriter.append(COGNITIVE_AGENDA_EVENT_TYPE, replayCandidate.step.id, null,
+        activeAgenda, activeAgendaKey)
       let releaseModelCall!: () => void
       let reportModelStarted!: () => void
       const modelCallGate = new Promise<void>(resolve => { releaseModelCall = resolve })
@@ -279,6 +294,7 @@ describePg("Root budget Wait production transactions on disposable PostgreSQL", 
       try {
         await Promise.race([modelStarted, modelExecution.then(() => { throw new Error("Active model call completed before the pause witness") })])
         expect(await countEvent(pool!, fixture, replayCandidate.step.id, "model.started")).toBe(1)
+        expect((await readSingleEvent(pool!, fixture, replayCandidate.step.id, "model.started")).causationId).toBe(activeAgendaEventId)
         expect(await unmatchedModelCallCount(pool!, fixture, replayCandidate.step.id)).toBe(1)
         const blockedCallsBefore = await pauseBlockedCallCount(pool!, fixture)
         const activePauseRevision = await readTurnRevision(pool!, fixture.turnId)
@@ -817,7 +833,7 @@ async function pauseBlockedCallCount(database: Pool, value: Fixture): Promise<nu
 
 async function bindCandidate(database: Pool, value: Fixture, lease: TurnLease,
   owner: TurnExecutionOwnerFence, candidate: Awaited<ReturnType<NonNullable<ReturnType<typeof createPgTurnEngineStore>["startRootBudgetWakeCandidate"]>>>):
-  Promise<Awaited<ReturnType<NonNullable<ReturnType<typeof createPgTurnEngineStore>["bindRootBudgetWakeCandidate"]>>>> {
+  Promise<BoundRootBudgetCandidate> {
   const input = rootBudgetWaitContextInputFromOutcome(candidate.projection.outcome)
   if (!input || input.waitId !== value.waitId) throw new Error("Root budget fixture candidate has no strict outcome projection")
   const scope: TenantScope = { userId: value.userId }
@@ -830,7 +846,8 @@ async function bindCandidate(database: Pool, value: Fixture, lease: TurnLease,
   const request = buildModelRequest({ context, model, tools: [], sessionId: value.sessionId, turnId: value.turnId,
     stepId: candidate.step.id, userId: value.userId, taskId: value.rootTaskId, rootTaskId: value.rootTaskId,
     signal: new AbortController().signal })
-  return createPgTurnEngineStore(database).bindRootBudgetWakeCandidate!({ owner, waitId: value.waitId, context, preparedRequest: request })
+  const binding = await createPgTurnEngineStore(database).bindRootBudgetWakeCandidate!({ owner, waitId: value.waitId, context, preparedRequest: request })
+  return { binding, context }
 }
 
 async function persistCandidateStartedEvent(store: ReturnType<typeof createPgTurnEngineStore>, value: Fixture,
@@ -864,6 +881,13 @@ async function countEvent(database: Pool, value: Fixture, stepId: string, type: 
     WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" = $3 AND "correlationId" = $4 AND "type" = $5`,
   [value.sessionId, value.turnId, value.rootTaskId, stepId, type])
   return result.rows[0]?.count ?? 0
+}
+async function readSingleEvent(database: Pool, value: Fixture, stepId: string, type: string): Promise<{ id: string; causationId: string | null }> {
+  const result = await database.query<{ id: string; causationId: string | null }>(`SELECT "id", "causationId" FROM "agent_events"
+    WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" = $3 AND "correlationId" = $4 AND "type" = $5`,
+  [value.sessionId, value.turnId, value.rootTaskId, stepId, type])
+  if (result.rows.length !== 1) throw new Error("Root budget fixture event was not exact")
+  return result.rows[0]!
 }
 function rootEventWriter(owner: TurnExecutionOwnerFence, store: ReturnType<typeof createPgTurnEngineStore>): TurnExecutionEventWriter {
   // This is the same identity-to-owner mapping used by TurnEngine.bindStore, narrowed to the writer's append call.
