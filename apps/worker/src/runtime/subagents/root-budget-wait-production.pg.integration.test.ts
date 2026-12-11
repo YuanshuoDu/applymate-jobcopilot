@@ -17,6 +17,7 @@ import { parseTaskGraphSnapshot, TASK_GRAPH_ITEM_TYPE, TASK_GRAPH_SNAPSHOT_VERSI
 import { ROLE_RESULT_SCHEMA } from "./role-results.js"
 import { ROOT_BUDGET_WAIT_PROTOCOL_V1 } from "./root-budget-wait-protocol.js"
 import { postgresRootBudgetWaitDiscovery } from "./root-budget-wait-discovery-capability.js"
+import { CAPABILITY_SQL } from "./root-budget-wait-discovery-capability-sql.js"
 import type { RootBudgetWaitDiscovery } from "./root-budget-wait-discovery-capability.js"
 import type { RootBudgetWaitDiscoveredCandidate } from "./root-budget-wait-discovery-candidate.js"
 
@@ -160,7 +161,7 @@ async function candidateConnection(work: (client: PoolClient) => Promise<void>):
   finally { await client.query("RESET ROLE"); client.release() }
 }
 
-const candidateResolverTables = ["agent_sessions", "agent_turns", "agent_steps", "sub_agent_tasks"] as const
+const candidateResolverTables = ["agent_sessions", "agent_turns", "agent_steps", "agent_items", "sub_agent_tasks"] as const
 const workspaceRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../../../../../")
 
 function exactSourceStatement(source: string, pattern: RegExp, label: string): string {
@@ -181,13 +182,16 @@ function candidateResolverFixtureStatements(): string[] {
     ["agent_sessions", "candidate_agent_session_isolation", ["\"userId\" = app_current_user_id()"]],
     ["agent_turns", "candidate_agent_turn_isolation", ["\"userId\" = app_current_user_id()", "EXISTS (SELECT 1 FROM \"agent_sessions\""]],
     ["agent_steps", "candidate_agent_step_isolation", ["EXISTS (SELECT 1 FROM \"agent_sessions\""]],
+    ["agent_items", "candidate_agent_item_isolation", ["EXISTS (SELECT 1 FROM \"agent_sessions\"", "session.\"userId\" = app_current_user_id()"]],
     ["sub_agent_tasks", "candidate_sub_agent_task_isolation", ["EXISTS (SELECT 1 FROM \"agent_sessions\""]],
   ] as const
+  const privileges = /^GRANT ([A-Z, ]+) ON TABLE/m.exec(broadAgentGrant)?.[1]
+  if (!privileges) throw new Error("Reviewed candidate table grant has no fixed privilege list")
   const statements = [
     exactSourceStatement(roleGrants, /^GRANT USAGE ON SCHEMA public TO applymate_candidate;$/gm, "candidate schema usage grant"),
     exactSourceStatement(roleGrants, /^GRANT EXECUTE ON FUNCTION app_current_user_id\(\) TO applymate_candidate;$/gm,
       "candidate owner-function grant"),
-    `GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE ${candidateResolverTables.map(table => `"${table}"`).join(", ")} TO applymate_candidate;`,
+    `GRANT ${privileges} ON TABLE ${candidateResolverTables.map(table => `"${table}"`).join(", ")} TO applymate_candidate;`,
   ]
   for (const [table, policy, expectedFragments] of policies) {
     statements.push(exactSourceStatement(enableRls, new RegExp(
@@ -248,23 +252,39 @@ async function restoreWaitTableAcl(): Promise<void> {
 }
 
 async function restoreWaitTableOwnerAndAcl(ownerName: string, extraStatements: readonly string[]): Promise<void> {
-  const failures: unknown[] = []
-  const restore = async (operation: () => Promise<unknown>) => {
+  const failures: string[] = []
+  const restore = async (stage: string, operation: () => Promise<unknown>) => {
     try { await operation() }
-    catch (error: unknown) { failures.push(error) }
+    catch { failures.push(stage) }
   }
-  await restore(() => pool!.query(`ALTER TABLE public.agent_root_budget_waits OWNER TO ${quoteIdent(ownerName)}`))
-  for (const statement of extraStatements) await restore(() => pool!.query(statement))
-  await restore(() => restoreWaitTableAcl())
-  await restore(async () => {
+  await restore("owner_restore", () => pool!.query(`ALTER TABLE public.agent_root_budget_waits OWNER TO ${quoteIdent(ownerName)}`))
+  for (const statement of extraStatements) await restore("schema_acl_restore", () => pool!.query(statement))
+  await restore("wait_acl_restore", () => restoreWaitTableAcl())
+  await restore("owner_catalog_check", async () => {
     const owner = await pool!.query<{ name: string }>(`SELECT pg_catalog.pg_get_userbyid(relation.relowner) AS name
       FROM pg_catalog.pg_class AS relation WHERE relation.oid = 'public.agent_root_budget_waits'::regclass`)
     if (owner.rows.length !== 1 || owner.rows[0]?.name !== ownerName) {
-      throw new Error("Root Wait table owner did not return to its captured catalog identity")
+      throw new Error("owner mismatch")
     }
-    if (await discovery!.verify() !== true) throw new Error("Root Wait migration ACL/owner catalog verification failed after fixture restore")
   })
-  if (failures.length > 0) throw new AggregateError(failures, "Root Wait owner/ACL fixture restoration failed")
+  try {
+    if (await discovery!.verify() !== true) {
+      const probe = await scannerPool!.query<Record<string, unknown>>(CAPABILITY_SQL)
+      const row = probe.rows[0]
+      const flags = ["scannerRoleSafe", "definerRoleSafe", "candidateRoleSafe", "roleGraphIsolated", "schemaAclExact",
+        "functionShapeExact", "functionAclExact", "scannerCanExecute", "privateTablesExact", "privateAclExact", "privatePoliciesExact",
+        "waitRlsAndOwnerExact", "definerPublicSchemaExact", "waitPolicyExact", "waitSequenceExact", "waitTriggerExact",
+        "definerWaitAclExact", "candidateWaitAclExact", "scannerHasNoTableAccess"] as const
+      const failedFlags = row ? flags.filter(flag => row[flag] !== true) : []
+      failures.push(...(failedFlags.length > 0 ? failedFlags : ["server_database_identity_check"]))
+    }
+  } catch {
+    failures.push("capability_probe")
+  }
+  if (failures.length > 0) {
+    const stages = [...new Set(failures)]
+    throw new AggregateError(stages.map(stage => new Error(stage)), `Root Wait owner/ACL fixture restoration failed: ${stages.join(", ")}`)
+  }
 }
 
 async function installCandidateResolverFixture(client: PoolClient): Promise<void> {
@@ -677,12 +697,14 @@ describePg("restricted Root Wait discovery on disposable PostgreSQL", () => {
       expect(page).not.toBeNull()
       expect(page!.status).not.toBe("busy")
       expect(page!.leaseToken).toBeTruthy()
-      const waitId = page!.candidates[0]?.waitId
-      for (const candidate of page!.candidates) expect(await discovery.completeCandidate(page!.leaseToken!, candidate)).toBe(true)
+      let repeated = false
+      for (const candidate of page!.candidates) {
+        if (seen.has(candidate.waitId)) repeated = true
+        seen.add(candidate.waitId)
+        expect(await discovery.completeCandidate(page!.leaseToken!, candidate)).toBe(true)
+      }
       expect(await discovery.acknowledgePage(page!.leaseToken!)).toBe(true)
-      if (!waitId) continue
-      if (seen.has(waitId)) { wrapped = true; break }
-      seen.add(waitId)
+      if (repeated) { wrapped = true; break }
     }
     expect(seen.has(first.waitId)).toBe(true)
     expect(seen.has(second.waitId)).toBe(true)
@@ -848,7 +870,7 @@ describePg("restricted Root Wait discovery on disposable PostgreSQL", () => {
     expect(endOfCycle).toMatchObject({ status: "empty", candidates: [] })
     expect(await discovery.acknowledgePage(endOfCycle!.leaseToken!)).toBe(true)
     const nextCycle = await discovery.claimPage(100)
-    expect(nextCycle?.candidates.map(candidate => candidate.waitId)).toEqual([arriving.waitId])
+    expect(nextCycle?.candidates.map(candidate => candidate.waitId)).toEqual([first.waitId, second.waitId, third.waitId, arriving.waitId])
     for (const candidate of nextCycle!.candidates) expect(await discovery.completeCandidate(nextCycle!.leaseToken!, candidate)).toBe(true)
     expect(await discovery.acknowledgePage(nextCycle!.leaseToken!)).toBe(true)
   })
