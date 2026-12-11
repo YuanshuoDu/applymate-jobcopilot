@@ -113,16 +113,16 @@ describe("reviewed Fill wake disposition", () => {
     ]))
   })
 
-  it("keeps a settled dependency Root parked even when its exact approval is current", async () => {
+  it("resumes only the exact current approval wake after a settled dependency park", async () => {
     const parkedRoot = { ...root, status: "waiting", result: dependency }
     const wake: AgentTurnWakeupPayload = { eventId: "wake_event", sessionId: identity.sessionId, turnId: identity.fillTurnId,
       itemId: identity.itemId, waitKind: "approval", waitId: identity.approvalId, toolCallId: identity.toolCallId,
       status: "approved", nextTurnRevision: 9 }
     const client = ownedClient(parkedRoot).client
 
-    await expect(readReviewedFillWakeDisposition(client, identity, wake)).resolves.toBe("parked")
+    await expect(readReviewedFillWakeDisposition(client, identity, wake)).resolves.toBe("ordinary")
     await expect(deferProtectedReviewedSubmitWake(client, wake, identity.userId, identity.rootTaskId))
-      .resolves.toMatchObject({ status: "deferred" })
+      .resolves.toBeNull()
     await expect(readReviewedFillWakeDisposition(client, identity, { ...wake, nextTurnRevision: 10 })).resolves.toBe("parked")
     await expect(readReviewedFillWakeDisposition(client, identity, { ...wake, sessionId: "foreign_session" })).resolves.toBe("parked")
     await expect(readReviewedFillWakeDisposition(ownedClient({ ...parkedRoot, turnSource: "automation" }).client, identity, wake))
@@ -131,7 +131,9 @@ describe("reviewed Fill wake disposition", () => {
       .resolves.toBe("parked")
     await expect(readReviewedFillWakeDisposition(ownedClient({ ...parkedRoot, turnStatus: "waiting_for_user" }).client, identity, wake))
       .resolves.toBe("parked")
-    expect(control.calls).toHaveLength(7)
+    await expect(readReviewedFillWakeDisposition(ownedClient({ ...parkedRoot, status: "running", leaseOwner: "worker",
+      leaseExpiresAt: new Date("2099-01-01T00:00:00Z") }).client, identity, wake)).resolves.toBe("parked")
+    expect(control.calls).toHaveLength(8)
   })
 
   it("keeps ordinary approval handling for an active Root without a dependency park", async () => {
