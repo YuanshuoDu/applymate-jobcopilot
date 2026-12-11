@@ -112,6 +112,35 @@ describe("active approved Fill resume admission", () => {
     expect(test.query.mock.calls.some(([sql]) => sql.startsWith("UPDATE ") || sql.startsWith("INSERT "))).toBe(false)
   })
 
+  it("requires the exact persisted approval-resolve, wake, and resume event chain", async () => {
+    const { hasExactApprovedFillWake } = await vi.importActual<typeof import("./wakeup/application-fill-terminal-only-receipt.js")>(
+      "./wakeup/application-fill-terminal-only-receipt.js")
+    const resolvedKey = "agent-wait-command:decision-1:approved"
+    const wait = { waitKind: "approval", waitId: proof.approvalId, itemId: proof.waitItemId, turnId: proof.turnId,
+      toolCallId: "application-submit:" + proof.applicationTaskId, status: "approved" }
+    const approved = { ...wait, nextTurnRevision: proof.approvalRevision + 2, answerAvailable: false }
+    const chain = [
+      { id: "resolved-1", sessionId: proof.sessionId, turnId: proof.turnId, itemId: proof.waitItemId, taskId: proof.applicationTaskId,
+        sequence: "1", type: "approval.resolved", actor: "user", correlationId: proof.approvalId, causationId: proof.waitItemId,
+        idempotencyKey: resolvedKey, payload: approved },
+      { id: "wake-1", sessionId: proof.sessionId, turnId: proof.turnId, itemId: proof.waitItemId, taskId: null,
+        sequence: "2", type: "turn.wakeup", actor: "user", correlationId: proof.turnId, causationId: "resolved-1",
+        idempotencyKey: resolvedKey + ":wakeup", payload: approved },
+      { id: "resumed-1", sessionId: proof.sessionId, turnId: proof.turnId, itemId: proof.waitItemId, taskId: null,
+        sequence: "3", type: "turn.resumed", actor: "system", correlationId: proof.turnId, causationId: "wake-1",
+        idempotencyKey: "agent-wakeup:wake-1:resumed", payload: { ...wait, resumedFromEventId: "wake-1" } },
+    ]
+    const query = vi.fn(async () => ({ rows: chain }))
+    const client = { query } as unknown as Parameters<typeof hasExactApprovedFillWake>[0]
+    await expect(hasExactApprovedFillWake(client, lease, proof)).resolves.toBe(true)
+    query.mockResolvedValueOnce({ rows: chain.slice(0, 2) })
+    await expect(hasExactApprovedFillWake(client, lease, proof)).resolves.toBe(false)
+    query.mockResolvedValueOnce({ rows: [chain[0], { ...chain[1], causationId: "other-decision" }, chain[2]] })
+    await expect(hasExactApprovedFillWake(client, lease, proof)).resolves.toBe(false)
+    query.mockResolvedValueOnce({ rows: [chain[0], { ...chain[1]!, sequence: "3" }, { ...chain[2]!, sequence: "2" }] })
+    await expect(hasExactApprovedFillWake(client, lease, proof)).resolves.toBe(false)
+  })
+
   it.each([
     ["wake has not resumed", false, "parked"],
     ["settled dependency proof is absent", false, "blocked"],
