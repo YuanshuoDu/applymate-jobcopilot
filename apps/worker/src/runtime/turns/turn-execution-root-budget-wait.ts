@@ -2,7 +2,7 @@ import type { RepositoryJsonValue } from "@jobcopilot/agent-protocol"
 import { rootChildSharedStepBudgetEnabled } from "./turn-engine-root-step-reservations.js"
 import type { TurnExecutionOptions } from "./turn-execution-options.js"
 import type { TurnExecutionEventWriter } from "./turn-execution-events.js"
-import type { TurnEngineStep } from "./turn-engine-types.js"
+import { TurnEngineError, type TurnEngineStep } from "./turn-engine-types.js"
 import type { RootBudgetWakeCandidate } from "./root-budget-wait-wake-store.js"
 import type { RootStepOrWaitResult } from "./root-budget-wait-step-store.js"
 import type { RootAllTerminalResultProjection } from "./turn-engine-root-terminal-result-projection.js"
@@ -52,7 +52,26 @@ export async function startRootBudgetLoopStep(options: TurnExecutionOptions, wri
     if (error instanceof Error && error.message === "root_budget_wait_all_terminal_evidence_unavailable") {
       return { kind: "blocked", errorCode: "root_budget_wait_all_terminal_evidence_unavailable" }
     }
+    if (error instanceof Error && error.message === "root_budget_wait_child_pending") {
+      throw new TurnEngineError("business_precondition_failed", "child_tasks_pending")
+    }
     throw error
+  }
+  if (result.kind === "terminal_recheck_required") {
+    let rechecked: RootTerminalEvaluationStartResult
+    try { rechecked = await options.store.startRootTerminalEvaluation({ identity: owner, inputThroughSequence: input.inputThroughSequence,
+      consumedInputIds: input.consumedInputIds, modelProfileSnapshot: input.modelProfileSnapshot, now: input.now, causationId: writer.currentCausationId() }) }
+    catch (error: unknown) {
+      if (error instanceof Error && error.message === "root_budget_terminal_projection_unavailable") {
+        return { kind: "blocked", errorCode: "root_budget_wait_all_terminal_evidence_unavailable" }
+      }
+      throw error
+    }
+    if (rechecked.kind !== "started") throw new TurnEngineError("business_precondition_failed", "child_tasks_pending")
+    if (!rechecked.startedCausationId.trim()) throw new Error("root_budget_terminal_step_cause_invalid")
+    writer.seedCausationId(rechecked.startedCausationId)
+    await replayStepStarted(writer, owner.taskId, rechecked.step)
+    return { ...rechecked, kind: "terminal_evaluation" }
   }
   if (result.kind === "waiting") {
     if (!result.stepStartedCausationId.trim()) throw new Error("root_budget_wait_step_cause_invalid")

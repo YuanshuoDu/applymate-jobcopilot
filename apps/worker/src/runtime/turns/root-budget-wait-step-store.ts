@@ -1,12 +1,11 @@
-import { createHash } from "node:crypto"
 import type { RepositoryJsonValue } from "@jobcopilot/agent-protocol"
 import type pg from "pg"
 import type { TurnExecutionOwnerFence } from "../execution-owner.js"
 import { assertSessionWorkAdmission } from "../session-gate.js"
 import { expireTaskGraphChild } from "../subagents/pg-store-task-graph-deadline-terminal.js"
 import { readAndLockRootBudgetWaitTree, type RootBudgetWaitTaskRow } from "../subagents/root-budget-wait-consumer-tree.js"
-import { parseRootBudgetWaitAnchor, parseRootBudgetWaitTargetTaskIds, ROOT_BUDGET_WAIT_PROTOCOL_V1,
-  TIMEOUT_MS, rootBudgetWaitCandidateStepId, type RootBudgetWaitAnchor } from "../subagents/root-budget-wait-protocol.js"
+import { parseRootBudgetWaitAnchor, parseRootBudgetWaitTargetTaskIds, TIMEOUT_MS, rootBudgetWaitCandidateStepId,
+  rootBudgetWaitIdentity, type RootBudgetWaitAnchor } from "../subagents/root-budget-wait-protocol.js"
 import { bindRootBudgetWaitConsumerLease, withRootBudgetWaitConsumerTransaction } from "../subagents/root-budget-wait-consumer.js"
 import { validateRootBudgetWaitAnchor, type RootBudgetWaitPool, type RootBudgetWaitRow } from "../subagents/root-budget-wait-db.js"
 import { enforceRootReservedStepAndUsageBudgets, enforceRootStepAndUsageBudgets } from "./turn-engine-root-budget.js"
@@ -14,6 +13,7 @@ import { readRootStepReservations, rootChildSharedStepBudgetEnabled } from "./tu
 import { appendTurnEngineEventBatch } from "./turn-engine-event-batch.js"
 import { assertRootBudgetWaitCause, readRootBudgetWaitStepStartedCause } from "./root-budget-wait-event-fence.js"
 import { replayRequiredRootBudgetWakeCandidate } from "./root-budget-wait-candidate-replay.js"
+import { readRootChildPendingBudgetWaitHandoff } from "./root-budget-wait-handoff-admission.js"
 import type { TurnEngineStep } from "./turn-engine-types.js"
 type Row = Record<string, unknown>
 export type RootBudgetWaitLockedTurn = { turn: Row; now: Date }
@@ -22,6 +22,7 @@ type StepInput = Readonly<{ owner: TurnExecutionOwnerFence; stepId: string; ordi
 export type RootStepOrWaitResult = Readonly<{ kind: "started"; step: TurnEngineStep; remainingTurnSteps?: number }>
   | Readonly<{ kind: "waiting"; step: TurnEngineStep; waitId: string; stepStartedCausationId: string; stepStartedEventId: string }>
   | Readonly<{ kind: "wake_candidate_required" | "candidate_replay_required"; waitId: string }>
+  | Readonly<{ kind: "terminal_recheck_required" }>
 const TERMINAL = new Set(["completed", "failed", "interrupted", "cancelled", "closed"])
 const ACTIVE = new Set(["queued", "running", "retrying", "waiting", "waiting_for_user"])
 const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/
@@ -164,11 +165,6 @@ async function readTargetScope(client: pg.PoolClient, owner: TurnExecutionOwnerF
   }
   return { rows, targets }
 }
-
-function waitIdentity(owner: TurnExecutionOwnerFence, stepId: string, anchor: RootBudgetWaitAnchor): string {
-  return `root-budget-wait:${createHash("sha256").update(`${owner.rootTaskId}\0${stepId}\0${anchor.receiptEventId}`, "utf8").digest("hex")}`
-}
-
 export async function startRootStepOrWait(pool: RootBudgetWaitPool, input: StepInput): Promise<RootStepOrWaitResult> {
   validateInput(input)
   const { owner } = input
@@ -193,20 +189,24 @@ export async function startRootStepOrWait(pool: RootBudgetWaitPool, input: StepI
     const max = await client.query<{ ordinal: number | string }>(`SELECT COALESCE(MAX("ordinal"), -1) + 1 AS "ordinal" FROM "agent_steps" WHERE "sessionId" = $1 AND "turnId" = $2`,
       [owner.sessionId, owner.turnId])
     if (Number(max.rows[0]?.ordinal) !== input.ordinal) fail("root_budget_wait_step_ordinal_conflict")
+    const pendingHandoff = rootChildSharedStepBudgetEnabled() && await readRootChildPendingBudgetWaitHandoff(client, owner, input.ordinal)
     let remainingTurnSteps: number | undefined
     let waitId: string | null = null, anchor: RootBudgetWaitAnchor | null = null, targets: string[] = [], deadlines = new Map<string, Date | null>()
     if (rootChildSharedStepBudgetEnabled()) {
       const reservation = await readRootStepReservations(client, owner)
+      const unreservedSlack = reservation.rootRemaining - reservation.rootContinuations
+      if (unreservedSlack < 0) fail("root_budget_wait_continuation_missing")
+      if (pendingHandoff && unreservedSlack > 0) fail("root_budget_wait_child_pending")
       const scoped = await readTargetScope(client, owner, locked.lease, locked.now)
       targets = scoped.targets.ids
-      const unreservedSlack = reservation.rootRemaining - reservation.rootContinuations
-      if (unreservedSlack < 0) fail("root_budget_wait_continuation_missing"); if (targets.length === 0 && unreservedSlack === 0) fail("root_budget_wait_all_terminal_evidence_unavailable")
+      if (pendingHandoff && targets.length === 0) return { kind: "terminal_recheck_required" }
+      if (targets.length === 0 && unreservedSlack === 0) fail("root_budget_wait_all_terminal_evidence_unavailable")
       if (targets.length && unreservedSlack === 0) {
         anchor = reservation.continuationAnchor ?? null
         if (!anchor) fail("root_budget_wait_anchor_missing")
         if (reservation.rootContinuations !== 2) fail("root_budget_wait_continuation_missing")
         deadlines = await taskDeadlines(client, owner, scoped.rows, targets)
-        waitId = waitIdentity(owner, input.stepId, anchor!)
+        waitId = rootBudgetWaitIdentity(owner.rootTaskId, input.stepId, anchor!.receiptEventId)
       }
     }
     remainingTurnSteps = waitId ? await enforceRootReservedStepAndUsageBudgets(client, owner, { kind: "wait" }) : await enforceRootStepAndUsageBudgets(client, owner)

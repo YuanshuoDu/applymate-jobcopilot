@@ -516,6 +516,8 @@ function addSteeringInput(root: Fixture, alreadyConsumed = false): void {
 }
 
 describe("owner-agnostic turn execution loop", () => {
+  afterEach(() => vi.unstubAllEnvs())
+
   it("blocks recovered replay and model calls on discovery overflow after closing the persisted Step", async () => {
     const root = fixture(identity("turn", "root-1"))
     const execute = vi.fn(root.options.executeTool)
@@ -3216,6 +3218,55 @@ describe("owner-agnostic turn execution loop", () => {
     expect(gate).toHaveBeenCalledWith(expect.objectContaining({ rootTaskId: "root-1", stepId: expect.any(String), signal: expect.any(Object) }))
     expect(root.events.some(event => event.type === "final.rejected")).toBe(true)
     expect(root.events.some(event => event.type === "turn.completed")).toBe(false)
+  })
+
+  it("finishes the exact enabled Root denial and enters server Wait without another model call", async () => {
+    vi.stubEnv(ROOT_CHILD_STEP_BUDGET_ENABLED_ENV, "true")
+    const gate = vi.fn(async () => ({ ok: false as const, blocker: "child_tasks_pending", feedback: "Child work is still running" }))
+    const root = fixture(identity("turn", "root-1"), undefined, citationSnapshot().toolObservations, gate)
+    let admissionCount = 0
+    const admissions = vi.fn(async (input: Parameters<NonNullable<typeof root.options.store.startRootStepOrWait>>[0]) => {
+      admissionCount += 1
+      if (admissionCount < 3) return { kind: "started" as const, step: { id: input.stepId, ordinal: input.ordinal } }
+      return { kind: "waiting" as const, step: { id: input.stepId, ordinal: input.ordinal }, waitId: "wait-1",
+        stepStartedCausationId: "wait-cause", stepStartedEventId: "wait-started" }
+    })
+    root.options = { ...root.options, store: { ...root.options.store, startRootStepOrWait: admissions } }
+
+    const result = await runTurnExecutionLoop(root.options)
+    const rejection = root.events.find(event => event.type === "final.rejected"
+      && (event.payload as { blocker?: string } | undefined)?.blocker === "child_tasks_pending")
+    const handoff = (rejection?.payload as { rootBudgetWaitHandoff?: { stepId?: string } } | undefined)?.rootBudgetWaitHandoff
+    const completionIndex = root.events.findIndex(event => event.type === "step.completed"
+      && (event.payload as { stepId?: string } | undefined)?.stepId === handoff?.stepId)
+
+    expect(result).toMatchObject({ status: "waiting_for_dependency", waitId: "wait-1" })
+    expect(root.requests).toHaveLength(2)
+    expect(admissions).toHaveBeenCalledTimes(3)
+    expect(gate).toHaveBeenCalledTimes(1)
+    expect(handoff).toMatchObject({ protocol: "agent.root-child-pending-budget-wait-handoff.v1", stepId: expect.any(String) })
+    expect(completionIndex).toBeGreaterThan(root.events.indexOf(rejection!))
+    expect(root.events.some(event => event.type === "turn.failed" || event.type === "turn.completed")).toBe(false)
+  })
+
+  it("does not run another model Step when the exact child-pending handoff has slack", async () => {
+    vi.stubEnv(ROOT_CHILD_STEP_BUDGET_ENABLED_ENV, "true")
+    const gate = vi.fn(async () => ({ ok: false as const, blocker: "child_tasks_pending", feedback: "Child work is still running" }))
+    const root = fixture(identity("turn", "root-1"), undefined, citationSnapshot().toolObservations, gate)
+    let admissionCount = 0
+    const admissions = vi.fn(async (input: Parameters<NonNullable<typeof root.options.store.startRootStepOrWait>>[0]) => {
+      admissionCount += 1
+      if (admissionCount < 3) return { kind: "started" as const, step: { id: input.stepId, ordinal: input.ordinal } }
+      throw new Error("root_budget_wait_child_pending")
+    })
+    root.options = { ...root.options, store: { ...root.options.store, startRootStepOrWait: admissions } }
+
+    await expect(runTurnExecutionLoop(root.options)).resolves.toMatchObject({
+      status: "failed", errorCode: "business_precondition_failed",
+    })
+    expect(root.requests).toHaveLength(2)
+    expect(admissions).toHaveBeenCalledTimes(3)
+    expect(root.events.some(event => event.type === "final.rejected")).toBe(true)
   })
 
   it("keeps one server-validated Post-Gate instruction through list and refresh, then retires it after an accepted plan", async () => {

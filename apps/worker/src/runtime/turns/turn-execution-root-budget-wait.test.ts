@@ -21,4 +21,58 @@ describe("Root budget loop Step seam", () => {
     await expect(startRootBudgetLoopStep(options as never, { currentCausationId: () => null } as never, {} as never))
       .rejects.toThrow("root_budget_terminal_store_unavailable")
   })
+
+  it("performs one terminal-evidence recheck when the child finishes before Wait admission", async () => {
+    vi.stubEnv(ROOT_CHILD_STEP_BUDGET_ENABLED_ENV, "true")
+    let childTerminal = false, releaseAdmission!: () => void, admissionReached!: () => void
+    const admissionBarrier = new Promise<void>(resolve => { releaseAdmission = resolve })
+    const admissionEntered = new Promise<void>(resolve => { admissionReached = resolve })
+    const startRootTerminalEvaluation = vi.fn(async () => childTerminal
+      ? { kind: "started" as const, step: { id: "root-terminal:step:2", ordinal: 2 }, projection: {},
+        startedEventId: "terminal-start-event", startedCausationId: "terminal-cause", remainingTurnSteps: 1 }
+      : { kind: "not_applicable" as const })
+    const startRootStepOrWait = vi.fn(async () => {
+      admissionReached()
+      await admissionBarrier
+      return { kind: "terminal_recheck_required" as const }
+    })
+    const options = { identity: { kind: "turn", taskId: "root-1", rootTaskId: "root-1" },
+      store: { startRootTerminalEvaluation, startRootStepOrWait } }
+    const writer = { currentCausationId: () => "cause-before-terminal", seedCausationId: vi.fn(), append: vi.fn() }
+
+    const admission = startRootBudgetLoopStep(options as never, writer as never, {} as never)
+    await admissionEntered
+    expect(startRootTerminalEvaluation).toHaveBeenCalledOnce()
+    childTerminal = true
+    releaseAdmission()
+    await expect(admission).resolves.toMatchObject({
+      kind: "terminal_evaluation", step: { id: "root-terminal:step:2", ordinal: 2 }, startedCausationId: "terminal-cause",
+    })
+    expect(startRootTerminalEvaluation).toHaveBeenCalledTimes(2)
+    expect(startRootStepOrWait).toHaveBeenCalledOnce()
+    expect(writer.seedCausationId).toHaveBeenCalledOnce()
+    expect(writer.append).toHaveBeenCalledOnce()
+  })
+
+  it("keeps child-pending failure when the bounded terminal recheck finds no eligible evaluation", async () => {
+    vi.stubEnv(ROOT_CHILD_STEP_BUDGET_ENABLED_ENV, "true")
+    const startRootTerminalEvaluation = vi.fn(async () => ({ kind: "not_applicable" as const }))
+    const startRootStepOrWait = vi.fn(async () => ({ kind: "terminal_recheck_required" as const }))
+    const options = { identity: { kind: "turn", taskId: "root-1", rootTaskId: "root-1" },
+      store: { startRootTerminalEvaluation, startRootStepOrWait } }
+
+    await expect(startRootBudgetLoopStep(options as never, { currentCausationId: () => null } as never, {} as never))
+      .rejects.toMatchObject({ code: "business_precondition_failed", message: "child_tasks_pending" })
+    expect(startRootTerminalEvaluation).toHaveBeenCalledTimes(2)
+  })
+
+  it("maps a non-full-budget handoff back to the existing child-pending failure", async () => {
+    vi.stubEnv(ROOT_CHILD_STEP_BUDGET_ENABLED_ENV, "true")
+    const options = { identity: { kind: "turn", taskId: "root-1", rootTaskId: "root-1" },
+      store: { startRootTerminalEvaluation: vi.fn(async () => ({ kind: "not_applicable" as const })),
+        startRootStepOrWait: vi.fn(async () => { throw new Error("root_budget_wait_child_pending") }) } }
+
+    await expect(startRootBudgetLoopStep(options as never, { currentCausationId: () => null } as never, {} as never))
+      .rejects.toMatchObject({ code: "business_precondition_failed", message: "child_tasks_pending" })
+  })
 })

@@ -193,7 +193,10 @@ describePg("Root budget Wait production transactions on disposable PostgreSQL", 
     const event = await pool!.query<{ count: number; reason: string | null }>(`SELECT COUNT(*)::int AS "count",
         MAX(event."payload"->'event'->>'failureReason') AS "reason"
       FROM "agent_events" AS event WHERE event."sessionId" = $1 AND event."turnId" = $2
-        AND event."taskId" = $3 AND event."type" = 'task.failed'`, [fixture.sessionId, fixture.turnId, fixture.childTaskId])
+        AND event."taskId" = $3 AND event."type" = 'item.delta' AND event."idempotencyKey" = $4
+        AND event."payload"->>'kind' = 'lifecycle' AND event."payload"->'event'->>'type' = 'task.failed'
+        AND event."payload"->'event'->>'nodeKey' = $5`, [fixture.sessionId, fixture.turnId, fixture.childTaskId,
+      taskGraphLifecycleKey(fixture.rootTaskId, ROOT_BUDGET_WAIT_CHILD_NODE_KEY, 1, "task.failed"), ROOT_BUDGET_WAIT_CHILD_NODE_KEY])
     expect(event.rows).toEqual([{ count: 1, reason: TASK_GRAPH_SHARED_STEP_BUDGET_FAILURE_REASON }])
     const attempts = await pool!.query<{ attempt: number; state: string; terminalStatus: string | null }>(`SELECT "attempt", "state", "terminalStatus"
       FROM "agent_child_step_reservations" WHERE "sessionId" = $1 AND "turnId" = $2 AND "rootTaskId" = $3 AND "taskId" = $4 ORDER BY "attempt"`,
