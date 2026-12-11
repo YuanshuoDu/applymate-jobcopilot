@@ -121,9 +121,13 @@ export async function readExpiredTurnDispatchStatus(input: {
   }
   if (!dispatch || dispatch.idempotencyKey !== `turn-dispatch:${input.turn.id}`
     || dispatch.topic !== "agent.turn.dispatch" || dispatch.aggregateId !== input.sessionId) return null
-  const token = record(dispatch.payload)?.webOwnerAuthority
+  const payload = record(dispatch.payload)
+  if (!payload || payload.turnId !== input.turn.id || payload.sessionId !== input.sessionId
+    || payload.ownerId !== `web:${input.turn.id}`) return null
+  const token = payload.webOwnerAuthority
   const claims = verifyGrant(token, keys)
-  if (!claims || claims.expiresAtMs > nowMs) return null
+  if (!claims || claims.expiresAtMs > nowMs || claims.turnId !== payload.turnId
+    || claims.sessionId !== payload.sessionId || claims.ownerId !== payload.ownerId) return null
   try {
     if (!scopeMatches(claims, input)) return null
   } catch {

@@ -41,10 +41,15 @@ function token(claimOverrides: Record<string, unknown> = {}, options: { keyId?: 
   return `${bytes.toString("base64url")}.${signature.toString("base64url")}`
 }
 
-function outbox(grant: unknown, overrides: Record<string, unknown> = {}) {
+function outbox(
+  grant: unknown,
+  overrides: Record<string, unknown> = {},
+  payloadOverrides: Record<string, unknown> = {},
+) {
   return {
     idempotencyKey: `turn-dispatch:${turn.id}`, topic: "agent.turn.dispatch", aggregateId: turn.sessionId,
-    payload: { webOwnerAuthority: grant }, ...overrides,
+    payload: { turnId: turn.id, sessionId: turn.sessionId, ownerId: `web:${turn.id}`, webOwnerAuthority: grant, ...payloadOverrides },
+    ...overrides,
   }
 }
 
@@ -103,6 +108,18 @@ describe("readExpiredTurnDispatchStatus", () => {
     ["wrong signed source contract", token({ schemaVersion: "unknown" })],
   ])("fails closed for %s", async (_label, grant) => {
     const { result } = read({ row: outbox(grant) })
+    await expect(result).resolves.toBeNull()
+  })
+
+  it.each([
+    ["missing payload Turn ID", { turnId: undefined }],
+    ["wrong payload Turn ID", { turnId: "turn_2" }],
+    ["missing payload Session ID", { sessionId: undefined }],
+    ["wrong payload Session ID", { sessionId: "session_2" }],
+    ["missing payload owner ID", { ownerId: undefined }],
+    ["wrong payload owner ID", { ownerId: "web:other" }],
+  ])("fails closed for %s", async (_label, payload) => {
+    const { result } = read({ row: outbox(token(), {}, payload) })
     await expect(result).resolves.toBeNull()
   })
 
