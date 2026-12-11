@@ -4542,6 +4542,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     const firstScope = reviewedScopes.length
     let fill: ReviewedFillWitness | undefined
     let approvalRequest: Promise<number | "route_error"> | undefined
+    let approvalProjectionPending: "true" | "false" | "unavailable" = "unavailable"
     let preIntentWorker: Child | undefined
     let submissionBaseline: FixtureStats | undefined
     let release = () => {}
@@ -4607,7 +4608,6 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       })
       restoreSpy = () => { spy.mockRestore() }
       let approvalStatus: number | "route_error" | undefined
-      let approvalProjectionPending: "true" | "false" | "unavailable" = "unavailable"
       approvalRequest = POST(apiRequest(prefix + "/actions", token, "POST", {
         type: "approval_response", approvalId, decision: "approved", receiptNonce: nonce,
       }), { params: Promise.resolve({ id: sessionId }) }).then(async response => {
