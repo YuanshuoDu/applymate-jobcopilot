@@ -1041,16 +1041,24 @@ describePg("restricted Root Wait discovery on disposable PostgreSQL", () => {
         attempt_count, created_at, next_attempt_at, last_deferred_page_id)
       VALUES ($1, $2, $3, $4, $5, $6, $7, 1, 'resolver_uncertain', 1, clock_timestamp(), clock_timestamp(), pg_catalog.gen_random_uuid())`,
     [fixture.waitId, fixture.discoverySequence, fixture.userId, fixture.sessionId, fixture.turnId, fixture.rootTaskId, fixture.stepId])
-    const page = await discovery.claimPage(2)
-    expect(page?.candidates.map(candidate => [candidate.delivery, candidate.discoverySequence])).toEqual([
-      ["retry", fixture.discoverySequence], ["fresh", currentSequence.toString()],
-    ])
+    const observedPages: Array<Awaited<ReturnType<RootBudgetWaitDiscovery["claimPage"]>>> = []
+    const observedDiscovery: RootBudgetWaitDiscovery = { ...discovery,
+      claimPage: async limit => {
+        const page = await discovery.claimPage(limit)
+        observedPages.push(page)
+        return page
+      },
+    }
     const scopedResolverPool = new Pool({ connectionString: url!, max: 1,
       options: `-c role=applymate_candidate -c app.user_id=${fixture.userId}` })
     try {
       const resolve: typeof resolveRootBudgetWait = input => resolveRootBudgetWait({ ...input, pool: scopedResolverPool })
       const result = await reconcileRootBudgetWaits(pool as unknown as RootBudgetWaitPool,
-        { enabled: true, batchSize: 2, discovery, resolve })
+        { enabled: true, batchSize: 2, discovery: observedDiscovery, resolve })
+      expect(observedPages).toHaveLength(1)
+      expect(observedPages[0]?.candidates.map(candidate => [candidate.delivery, candidate.discoverySequence])).toEqual([
+        ["retry", fixture.discoverySequence], ["fresh", currentSequence.toString()],
+      ])
       expect(result).toMatchObject({ status: "scanned", scanned: 2, failed: 1 })
     } finally { await scopedResolverPool.end() }
     const retry = await pool!.query(`SELECT wait_id, discovery_sequence::text FROM root_wait_discovery.retry_queue`)
