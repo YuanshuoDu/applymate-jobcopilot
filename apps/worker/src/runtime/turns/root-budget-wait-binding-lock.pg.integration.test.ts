@@ -1,9 +1,27 @@
 import { randomUUID } from "node:crypto"
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest"
 import { Pool, type PoolClient } from "pg"
-import { hasExactRootBudgetWaitBinding, lockRootBudgetWaitScope } from "../subagents/root-budget-wait-db.js"
-import { postgresRootBudgetWaitScanCapability } from "../subagents/root-budget-wait-scan-capability.js"
+import type { RepositoryJsonValue } from "@jobcopilot/agent-protocol"
+import type { ModelAdapter, ModelCapabilityProfile } from "@jobcopilot/agent-model"
+import { executionOwnerFence, type TurnExecutionOwnerFence } from "../execution-owner.js"
+import { defaultSubagentPolicy, type PgSubagentPool, type SubagentPolicy } from "../subagents/types.js"
+import { PgSubagentTaskStore } from "../subagents/pg-store.js"
+import { createPgRootTaskStore } from "../subagents/root-task-store.js"
+import { createRootBudgetWaitHandoff } from "../subagents/root-budget-wait-handoff.js"
+import type { RootBudgetWaitPool } from "../subagents/root-budget-wait-db.js"
+import { rootBudgetWaitContextBlock, rootBudgetWaitContextInputFromOutcome } from "../subagents/root-budget-wait-model-request.js"
 import { rootBudgetWaitCandidateStepId, rootBudgetWaitOutcomeDigest, ROOT_BUDGET_WAIT_PROTOCOL_V1 } from "../subagents/root-budget-wait-protocol.js"
+import { resolveRootBudgetWait } from "../subagents/root-budget-wait-resolver.js"
+import { createPgTaskGraphCommandPort } from "../subagents/pg-task-graph-command-port.js"
+import { TASK_GRAPH_TEMPLATES } from "../subagents/task-graph-template-definitions.js"
+import { taskGraphProposalKey } from "../subagents/task-graph-receipt-keys.js"
+import { ROOT_CHILD_STEP_BUDGET_ENABLED_ENV } from "./turn-engine-root-step-reservations.js"
+import type { StepContext } from "../context/step-context-builder.js"
+import { buildModelRequest } from "./turn-engine-messages.js"
+import { claimTurnLease, type TurnLease } from "./lease.js"
+import { createPgTurnEngineStore } from "./turn-engine-store.js"
+import { readRootContinuationLedger } from "./turn-engine-root-continuation-ledger.js"
+import { postgresRootBudgetWaitScanCapability } from "../subagents/root-budget-wait-scan-capability.js"
 
 const DATABASE_NAME = "applymate_agent_brain_ci"
 const LOCKER = "applymate_root_budget_wait_binding_locker"
@@ -11,6 +29,21 @@ const FUNCTION_NAME = "agent_internal.lock_agent_root_budget_wait_binding"
 const FUNCTION_SIGNATURE = `${FUNCTION_NAME}(text,text,text,text,text,text)`
 type Fixture = { userId: string; sessionId: string; turnId: string; rootTaskId: string; waitId: string; waitStepId: string;
   candidateStepId: string; result: Record<string, unknown>; outcomeDigest: string }
+type WaitScope = Pick<Fixture, "userId" | "sessionId" | "turnId" | "rootTaskId" | "waitId" | "candidateStepId">
+type DurableFixture = Readonly<{
+  userId: string; sessionId: string; turnId: string; rootTaskId: string; waitId: string; waitStepId: string
+  candidateStepId: string
+  anchor: Readonly<{ kind: "task_graph"; receiptEventId: string; stepId: string; stepOrdinal: number; revision: number }>
+  bindingInput: { owner: TurnExecutionOwnerFence; waitId: string; context: StepContext; preparedRequest: ReturnType<typeof buildModelRequest> }
+}>
+const PROFILE: ModelCapabilityProfile = {
+  provider: "fixture", model: "fixture-model", nativeTools: false, structuredOutput: false, streaming: true,
+  continuationCursor: false, supportsParallelTools: false, supportsStreamingToolArgs: false,
+  supportsReasoningSummary: false, supportsResponseContinuation: false, supportsProviderConversation: false,
+  supportsBackgroundResponse: false, maxContextTokens: null, maxOutputTokens: 512, costClass: "unknown",
+}
+const MODEL_SNAPSHOT: RepositoryJsonValue = { provider: PROFILE.provider, model: PROFILE.model }
+const BUDGET_SNAPSHOT: RepositoryJsonValue = { limits: { maxSteps: 4 } }
 
 function disposableDatabaseUrl(): string | null {
   const required = process.env.AGENT_RUNTIME_PG_TEST_REQUIRED === "true", value = process.env.AGENT_RUNTIME_PG_TEST_URL
@@ -33,14 +66,20 @@ let restrictedPool: Pool | undefined
 const restrictedLogin = `root_wait_probe_login_${randomUUID().replaceAll("-", "")}`
 const restrictedPassword = randomUUID()
 const fixtureUsers: string[] = []
+const priorBudgetFlag = process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV]
 
 describePg("Root Wait binding lock capability on disposable PostgreSQL", () => {
   beforeAll(async () => {
+    process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV] = "true"
     pool = new Pool({ connectionString: databaseUrl!, max: 8 })
     // The full deployment role-grants file is intentionally not run by this migration lane.
     // Mirror only the existing read/row-lock privileges needed by the Root Wait runtime path.
     await pool.query(`GRANT SELECT, UPDATE ON TABLE public.agent_sessions, public.agent_turns, public.sub_agent_tasks TO applymate_candidate`)
-    await pool.query(`GRANT SELECT ON TABLE public.agent_steps, public.agent_items, public.agent_events TO applymate_candidate`)
+    // These are the narrow subset of the existing runtime role-grants needed by
+    // the production binding writer: update the candidate/wait Steps and read
+    // its durable input fence, graph receipt, and TaskGraph tree.
+    await pool.query(`GRANT SELECT, UPDATE ON TABLE public.agent_steps TO applymate_candidate`)
+    await pool.query(`GRANT SELECT ON TABLE public.agent_items, public.agent_events, public.agent_inputs TO applymate_candidate`)
     await pool.query(`CREATE ROLE ${ident(restrictedLogin)} LOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS PASSWORD '${restrictedPassword}'`)
     await pool.query(`GRANT applymate_candidate TO ${ident(restrictedLogin)}`)
     const loginUrl = new URL(databaseUrl!)
@@ -53,78 +92,93 @@ describePg("Root Wait binding lock capability on disposable PostgreSQL", () => {
     await pool?.query(`REVOKE applymate_candidate FROM ${ident(restrictedLogin)}`).catch(() => undefined)
     await pool?.query(`DROP ROLE IF EXISTS ${ident(restrictedLogin)}`).catch(() => undefined)
     await pool?.end()
+    if (priorBudgetFlag === undefined) delete process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV]
+    else process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV] = priorBudgetFlag
   })
   afterEach(async () => {
     for (const userId of fixtureUsers.splice(0)) await pool!.query('DELETE FROM "User" WHERE "id" = $1', [userId])
   })
 
   it("serializes the Reader-first path before the unique binding INSERT", async () => {
-    const fixture = await seedFixture(pool!)
+    const fixture = await seedDurableFixture(pool!)
     fixtureUsers.push(fixture.userId)
     const writerName = `rw-writer-${randomUUID().slice(0, 8)}`
     const reader = await candidateTransaction(restrictedPool!, fixture, `rw-reader-${randomUUID().slice(0, 8)}`)
     const readerPid = await pid(reader)
-    let writer: PoolClient | undefined
-    let writerPromise: Promise<number> | undefined
+    const writerPool = restrictedNamedPool(writerName)
+    let writerPromise: Promise<unknown> | undefined
     try {
-      const locked = await lockScope(reader, fixture)
-      await expect(hasExactRootBudgetWaitBinding(reader as never, locked.wait)).resolves.toBe(false)
-      writerPromise = (async () => {
-        writer = await candidateTransaction(restrictedPool!, fixture, writerName)
-        await lockScope(writer, fixture)
-        const inserted = await insertBinding(writer, fixture)
-        await consumeWait(writer, fixture)
-        await writer.query("COMMIT")
-        return inserted
-      })()
+      const owner = { userId: fixture.userId, sessionId: fixture.sessionId, turnId: fixture.turnId, rootTaskId: fixture.rootTaskId }
+      await expect(readRootContinuationLedger(reader as never, { owner, anchor: { ...fixture.anchor,
+        receiptEventId: `wrong-${fixture.anchor.receiptEventId}` }, activeTaskRows: 0, totalTaskRows: 1 }))
+        .rejects.toThrow("root_step_budget_history_invalid")
+      const wrongOwner = await readRootContinuationLedger(reader as never, { owner: { ...owner, userId: `foreign-${fixture.userId}` },
+        anchor: fixture.anchor, activeTaskRows: 1, totalTaskRows: 1 })
+      expect(wrongOwner).toMatchObject({ remaining: 2, phase: "wait_and_wake" })
+      expect(wrongOwner).not.toHaveProperty("waitId")
+      await expect(readRootContinuationLedger(reader as never, { owner, anchor: fixture.anchor, activeTaskRows: 0, totalTaskRows: 1 }))
+        .resolves.toMatchObject({ remaining: 0, phase: "wake_candidate", waitId: fixture.waitId, stepId: fixture.candidateStepId })
+      expect(await candidateBindingCount(pool!, fixture)).toBe(0)
+      writerPromise = createPgTurnEngineStore(writerPool).bindRootBudgetWakeCandidate!(fixture.bindingInput)
       await waitForLockWait(pool!, writerName, readerPid)
       await reader.query("COMMIT")
-      expect(await writerPromise).toBe(1)
+      await expect(writerPromise).resolves.toMatchObject({ kind: "bound", waitId: fixture.waitId,
+        step: { id: fixture.candidateStepId } })
       const verify = await candidateTransaction(restrictedPool!, fixture, `rw-check-${randomUUID().slice(0, 8)}`)
-      try { await expect(hasExactRootBudgetWaitBinding(verify as never, (await lockScope(verify, fixture)).wait)).resolves.toBe(true) }
+      try { await expect(readRootContinuationLedger(verify as never, { owner, anchor: fixture.anchor, activeTaskRows: 0, totalTaskRows: 1 }))
+        .resolves.toMatchObject({ remaining: 0, phase: "wake_candidate", waitId: fixture.waitId, stepId: fixture.candidateStepId }) }
       finally { try { await verify.query("ROLLBACK") } finally { verify.release() } }
     } finally {
       if (reader) { await reader.query("ROLLBACK").catch(() => undefined); reader.release() }
-      if (writer) { await writer.query("ROLLBACK").catch(() => undefined); writer.release() }
       await writerPromise?.catch(() => undefined)
+      await writerPool.end()
     }
   })
 
   it("serializes the Writer-first insert and consumes only after the parent Wait lock", async () => {
-    const fixture = await seedFixture(pool!)
+    const fixture = await seedDurableFixture(pool!)
     fixtureUsers.push(fixture.userId)
-    const writer = await candidateTransaction(restrictedPool!, fixture, `rw-writer-${randomUUID().slice(0, 8)}`)
-    const writerPid = await pid(writer)
+    const writerName = `rw-writer-${randomUUID().slice(0, 8)}`
     const readerName = `rw-reader-${randomUUID().slice(0, 8)}`
+    const writerPool = restrictedNamedPool(writerName)
+    const barrier = await holdSessionRow(pool!, fixture)
+    const writerPromise = createPgTurnEngineStore(writerPool).bindRootBudgetWakeCandidate!(fixture.bindingInput)
     let reader: PoolClient | undefined
-    let readerPromise: Promise<boolean> | undefined
+    let readerPromise: Promise<unknown> | undefined
+    let barrierReleased = false
     try {
-      await lockScope(writer, fixture)
-      expect(await insertBinding(writer, fixture)).toBe(1)
-      await consumeWait(writer, fixture)
+      const writerPid = await waitForLockWait(pool!, writerName, barrier.pid)
       readerPromise = (async () => {
         reader = await candidateTransaction(restrictedPool!, fixture, readerName)
-        const locked = await lockScope(reader, fixture)
-        return hasExactRootBudgetWaitBinding(reader as never, locked.wait)
+        return readRootContinuationLedger(reader as never, {
+          owner: { userId: fixture.userId, sessionId: fixture.sessionId, turnId: fixture.turnId, rootTaskId: fixture.rootTaskId },
+          anchor: fixture.anchor, activeTaskRows: 0, totalTaskRows: 1,
+        })
       })()
-      await waitForLockWait(pool!, readerName, writerPid)
-      await writer.query("COMMIT")
-      await expect(readerPromise).resolves.toBe(true)
+      await waitForLockWait(pool!, readerName, [barrier.pid, writerPid])
+      await releaseSessionRow(barrier)
+      barrierReleased = true
+      await expect(writerPromise).resolves.toMatchObject({ kind: "bound", waitId: fixture.waitId,
+        step: { id: fixture.candidateStepId } })
+      await expect(readerPromise).resolves.toMatchObject({ remaining: 0, phase: "wake_candidate", waitId: fixture.waitId,
+        stepId: fixture.candidateStepId })
       await reader!.query("ROLLBACK")
     } finally {
-      await writer.query("ROLLBACK").catch(() => undefined)
-      writer.release()
-      if (reader) { await reader.query("ROLLBACK").catch(() => undefined); reader.release() }
+      if (!barrierReleased) await releaseSessionRow(barrier)
+      await writerPromise.catch(() => undefined)
       await readerPromise?.catch(() => undefined)
+      if (reader) { await reader.query("ROLLBACK").catch(() => undefined); reader.release() }
+      await writerPool.end()
     }
   })
 
   it("holds the definer FOR SHARE lock through commit and rejects cross-tenant scope", async () => {
-    const first = await seedFixture(pool!), second = await seedFixture(pool!)
+    const first = await seedDurableFixture(pool!), second = await seedFixture(pool!)
     fixtureUsers.push(first.userId, second.userId)
-    const seed = await pool!.connect()
-    try { await seed.query("BEGIN"); await insertBinding(seed, first); await consumeWait(seed, first); await seed.query("COMMIT") }
-    finally { await seed.query("ROLLBACK").catch(() => undefined); seed.release() }
+    const writerPool = restrictedNamedPool(`rw-bind-${randomUUID().slice(0, 8)}`)
+    try { await expect(createPgTurnEngineStore(writerPool).bindRootBudgetWakeCandidate!(first.bindingInput))
+      .resolves.toMatchObject({ kind: "bound", waitId: first.waitId }) }
+    finally { await writerPool.end() }
     const secondSeed = await pool!.connect()
     try { await secondSeed.query("BEGIN"); await insertBinding(secondSeed, second); await consumeWait(secondSeed, second); await secondSeed.query("COMMIT") }
     finally { await secondSeed.query("ROLLBACK").catch(() => undefined); secondSeed.release() }
@@ -134,8 +188,11 @@ describePg("Root Wait binding lock capability on disposable PostgreSQL", () => {
     let updater: PoolClient | undefined
     let updatePromise: Promise<number> | undefined
     try {
-      const locked = await lockScope(reader, first)
-      await expect(hasExactRootBudgetWaitBinding(reader as never, locked.wait)).resolves.toBe(true)
+      await expect(readRootContinuationLedger(reader as never, {
+        owner: { userId: first.userId, sessionId: first.sessionId, turnId: first.turnId, rootTaskId: first.rootTaskId },
+        anchor: first.anchor, activeTaskRows: 0, totalTaskRows: 1,
+      })).resolves.toMatchObject({ remaining: 0, phase: "wake_candidate", waitId: first.waitId,
+        stepId: first.candidateStepId })
       const crossTenant = await reader.query(`SELECT * FROM ${FUNCTION_NAME}($1, $2, $3, $4, $5, $6)`,
         [second.waitId, second.userId, second.sessionId, second.turnId, second.rootTaskId, second.candidateStepId])
       expect(crossTenant.rows).toHaveLength(0)
@@ -299,6 +356,133 @@ function ident(value: string): string {
   return `"${value}"`
 }
 
+function restrictedNamedPool(applicationName: string): Pool {
+  const loginUrl = new URL(databaseUrl!)
+  loginUrl.username = restrictedLogin
+  loginUrl.password = restrictedPassword
+  return new Pool({ connectionString: loginUrl.toString(), application_name: applicationName, max: 1 })
+}
+
+function turnOwner(rootTaskId: string, lease: TurnLease): TurnExecutionOwnerFence {
+  const owner = executionOwnerFence({ kind: "turn", taskId: rootTaskId, lease })
+  if (owner.kind !== "turn") throw new Error("Root Wait fixture requires a Root Turn owner fence")
+  return owner
+}
+
+async function seedDurableFixture(database: Pool): Promise<DurableFixture> {
+  const suffix = randomUUID(), userId = `root-wait-ledger-user-${suffix}`, sessionId = `root-wait-ledger-session-${suffix}`
+  const turnId = `root-wait-ledger-turn-${suffix}`, rootTaskId = `root-${turnId}`
+  const rootStepId = `turn:${turnId}:step:0`, waitStepId = `turn:${turnId}:step:1`, childOwnerId = `root-wait-ledger-child-${suffix}`
+  const policy = { ...defaultSubagentPolicy(), maxConcurrency: 8, maxFanOut: 8 }
+  const taskStore = new PgSubagentTaskStore(database as unknown as PgSubagentPool)
+  try {
+    await database.query(`INSERT INTO public."User" ("id", "email", "updatedAt") VALUES ($1, $2, CURRENT_TIMESTAMP)`,
+      [userId, `${userId}@example.invalid`])
+    await database.query(`INSERT INTO public.agent_sessions ("id", "userId", "goal", "status", "source", "updatedAt")
+      VALUES ($1, $2, 'Root Wait binding ledger acceptance', 'running', 'test', CURRENT_TIMESTAMP)`, [sessionId, userId])
+    await database.query(`INSERT INTO public.agent_turns
+      ("id", "sessionId", "userId", "status", "source", "input", "modelProfileSnapshot", "toolPolicySnapshot", "budgetSnapshot", "updatedAt")
+      VALUES ($1, $2, $3, 'queued', 'user', $4::jsonb, $5::jsonb, '{}'::jsonb, $6::jsonb, CURRENT_TIMESTAMP)`,
+    [turnId, sessionId, userId, JSON.stringify({ goal: "Exercise the Root Wait binding reader and writer" }), JSON.stringify(MODEL_SNAPSHOT), JSON.stringify(BUDGET_SNAPSHOT)])
+
+    const initialLease = await claimTurnLease(database, { turnId, sessionId, ownerId: `root-wait-ledger-initial-${suffix}` })
+    const roots = createPgRootTaskStore(database as unknown as PgSubagentPool)
+    const root = await roots.ensure({ lease: initialLease, goal: "Exercise a production Root Wait binding",
+      allowedActions: ["agent.plan", "jobs.search"], modelProfileSnapshot: MODEL_SNAPSHOT,
+      toolPolicySnapshot: {}, budgetSnapshot: BUDGET_SNAPSHOT })
+    if (root.id !== rootTaskId) throw new Error("Root Wait fixture did not create its exact Root task")
+    const owner = turnOwner(root.id, initialLease), store = createPgTurnEngineStore(database)
+    const started = await store.startStep({ owner, stepId: rootStepId, ordinal: 0, attempt: 1,
+      inputThroughSequence: 0n, consumedInputIds: [], modelProfileSnapshot: MODEL_SNAPSHOT, now: new Date() })
+    await store.appendEvent({ owner, id: `turn:${turnId}:event:step-started:${rootStepId}`, itemId: null,
+      type: "step.started", correlationId: rootStepId, causationId: null,
+      idempotencyKey: `turn:${turnId}:event:step-started:${rootStepId}`,
+      payload: { stepId: rootStepId, ordinal: started.ordinal, taskId: rootTaskId } })
+    const plan = await createPgTaskGraphCommandPort(database as unknown as PgSubagentPool).appendAndSchedule({
+      scope: { userId, sessionId, turnId, rootTaskId, parentTaskId: rootTaskId, stepId: rootStepId,
+        turnLeaseOwner: initialLease.ownerId, turnLeaseVersion: initialLease.leaseVersion,
+        parentLeaseOwner: initialLease.ownerId, parentAttemptCount: 1 },
+      proposal: { expectedRevision: 0, nodes: [{ key: "wait-target", templateId: "scout",
+        goal: "Create one exact durable wait target", successCriteria: ["Keep the TaskGraph receipt durable"], dependsOn: [] }] },
+      templates: TASK_GRAPH_TEMPLATES,
+    })
+    expect(plan.status).toBe("accepted")
+    const children = await database.query<{ id: string }>(`SELECT "id" FROM public.sub_agent_tasks
+      WHERE "sessionId" = $1 AND "turnId" = $2 AND "rootTaskId" = $3 AND "parentTaskId" = $3`, [sessionId, turnId, rootTaskId])
+    if (children.rows.length !== 1) throw new Error("Root Wait fixture did not persist one TaskGraph child")
+    const childTaskId = children.rows[0]!.id
+    const childLease = await taskStore.claim({ taskId: childTaskId, sessionId, ownerId: childOwnerId, policy, now: new Date() })
+    if (!childLease || childLease.status !== "running" || !Number.isSafeInteger(childLease.attemptCount)) {
+      throw new Error("Root Wait fixture could not claim the TaskGraph child")
+    }
+    expect(await taskStore.finish({ taskId: childTaskId, sessionId, ownerId: childOwnerId,
+      attemptCount: childLease.attemptCount, status: "failed", failureReason: "task_graph_verification_unverified",
+      retryDisposition: "terminal", now: new Date() })).toBe("failed")
+
+    const receipt = await database.query<{ id: string }>(`SELECT "id" FROM public.agent_events WHERE "sessionId" = $1
+      AND "turnId" = $2 AND "taskId" = $3 AND "idempotencyKey" = $4`,
+    [sessionId, turnId, rootTaskId, taskGraphProposalKey(rootTaskId, 0)])
+    if (receipt.rows.length !== 1) throw new Error("Root Wait fixture could not read the committed TaskGraph receipt")
+    await store.updateStep({ owner, stepId: rootStepId, status: "completed", finishReason: null, errorCode: null,
+      inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0, now: new Date() })
+    const stepCompleted = await store.appendEvent({ owner, id: `turn:${turnId}:event:step-completed:${rootStepId}`, itemId: null,
+      type: "step.completed", correlationId: rootStepId, causationId: receipt.rows[0]!.id,
+      idempotencyKey: `turn:${turnId}:event:step-completed:${rootStepId}`,
+      payload: { stepId: rootStepId, status: "completed", taskId: rootTaskId, toolCallCount: 1 } })
+    const wait = await store.startRootStepOrWait!({ owner, stepId: waitStepId, ordinal: 1, attempt: 1,
+      inputThroughSequence: 0n, consumedInputIds: [], modelProfileSnapshot: MODEL_SNAPSHOT,
+      now: new Date(), causationId: stepCompleted.id })
+    if (wait.kind !== "waiting") throw new Error("Root Wait fixture did not persist its production Wait")
+    const persistedAnchor = await database.query<{ anchorKind: string; receiptEventId: string; stepId: string; stepOrdinal: number; revision: number | null }>(
+      `SELECT "anchorKind", "anchorReceiptEventId" AS "receiptEventId", "anchorStepId" AS "stepId",
+          "anchorStepOrdinal" AS "stepOrdinal", "anchorRevision" AS "revision"
+        FROM public.agent_root_budget_waits WHERE "id" = $1 AND "userId" = $2 AND "sessionId" = $3`, [wait.waitId, userId, sessionId])
+    const anchorRow = persistedAnchor.rows[0]
+    if (persistedAnchor.rows.length !== 1 || !anchorRow || anchorRow.anchorKind !== "task_graph"
+      || anchorRow.receiptEventId !== receipt.rows[0]!.id || anchorRow.stepId !== rootStepId
+      || Number(anchorRow.stepOrdinal) !== 0 || Number(anchorRow.revision) !== 1) {
+      throw new Error("Root Wait fixture did not persist the exact TaskGraph receipt anchor")
+    }
+    await roots.finish({ lease: initialLease, rootTaskId, result: { status: "waiting_for_dependency", stepCount: 2,
+      toolCallCount: 1, waitId: wait.waitId, waitKind: "root_budget" }, now: new Date() })
+    const handoff = await createRootBudgetWaitHandoff(database as unknown as RootBudgetWaitPool)({
+      lease: initialLease, waitId: wait.waitId, now: new Date(),
+    })
+    if (handoff.status !== "suspended") throw new Error("Root Wait fixture handoff did not suspend the exact Turn")
+    const resolution = await resolveRootBudgetWait({ pool: database, userId, sessionId, waitId: wait.waitId, now: new Date() })
+    expect(resolution).toMatchObject({ status: "ready", dispatched: true })
+
+    const lease = await claimTurnLease(database, { turnId, sessionId, ownerId: `root-wait-ledger-resume-${suffix}` })
+    const resumedRoot = await roots.ensure({ lease, goal: "Exercise a production Root Wait binding",
+      allowedActions: ["agent.plan", "jobs.search"], modelProfileSnapshot: MODEL_SNAPSHOT,
+      toolPolicySnapshot: {}, budgetSnapshot: BUDGET_SNAPSHOT })
+    if (resumedRoot.id !== rootTaskId) throw new Error("Root Wait fixture resumed a different Root task")
+    const resumedOwner = turnOwner(rootTaskId, lease)
+    const candidate = await store.startRootBudgetWakeCandidate!({ owner: resumedOwner, waitId: wait.waitId,
+      inputThroughSequence: 0n, modelProfileSnapshot: MODEL_SNAPSHOT })
+    if (candidate.kind !== "candidate" || candidate.binding !== "unbound" || candidate.step.id !== rootBudgetWaitCandidateStepId(wait.waitId)) {
+      throw new Error("Root Wait fixture did not create the exact unbound wake candidate")
+    }
+    const contextInput = rootBudgetWaitContextInputFromOutcome(candidate.projection.outcome)
+    const block = contextInput && rootBudgetWaitContextBlock(contextInput)
+    if (!contextInput || contextInput.waitId !== wait.waitId || !block) throw new Error("Root Wait fixture could not bind its strict outcome context")
+    const context: StepContext = { schemaVersion: "agent-harness.v2", sessionId, turnId, stepId: candidate.step.id,
+      inputThroughSequence: 0n, consumedInputIds: [], blocks: [block], canonicalJson: "{}" }
+    const model = { profile: PROFILE } as unknown as ModelAdapter
+    const preparedRequest = buildModelRequest({ context, model, tools: [], sessionId, turnId, stepId: candidate.step.id,
+      userId, taskId: rootTaskId, rootTaskId, signal: new AbortController().signal })
+    const anchor = { kind: "task_graph" as const, receiptEventId: anchorRow.receiptEventId,
+      stepId: anchorRow.stepId, stepOrdinal: Number(anchorRow.stepOrdinal), revision: Number(anchorRow.revision) }
+    return { userId, sessionId, turnId, rootTaskId, waitId: wait.waitId, waitStepId, candidateStepId: candidate.step.id,
+      anchor,
+      bindingInput: { owner: resumedOwner, waitId: wait.waitId, context, preparedRequest } }
+  } catch (error: unknown) {
+    await database.query(`DELETE FROM public.agent_outbox WHERE "aggregateId" = $1`, [sessionId]).catch(() => undefined)
+    await database.query(`DELETE FROM public."User" WHERE "id" = $1`, [userId]).catch(() => undefined)
+    throw error
+  }
+}
+
 async function seedFixture(database: Pool): Promise<Fixture> {
   const suffix = randomUUID(), userId = `root-wait-lock-user-${suffix}`, sessionId = `root-wait-lock-session-${suffix}`
   const turnId = `root-wait-lock-turn-${suffix}`, rootTaskId = `root-${turnId}`, waitId = `wait-${suffix}`
@@ -342,7 +526,7 @@ async function seedFixture(database: Pool): Promise<Fixture> {
   return fixture
 }
 
-async function candidateTransaction(database: Pool, fixture: Fixture, name: string): Promise<PoolClient> {
+async function candidateTransaction(database: Pool, fixture: WaitScope, name: string): Promise<PoolClient> {
   const client = await database.connect()
   try {
     await client.query("BEGIN ISOLATION LEVEL READ COMMITTED")
@@ -358,10 +542,6 @@ async function candidateTransaction(database: Pool, fixture: Fixture, name: stri
     client.release()
     throw error
   }
-}
-
-async function lockScope(client: PoolClient, fixture: Fixture) {
-  return lockRootBudgetWaitScope(client as never, { userId: fixture.userId, sessionId: fixture.sessionId, waitId: fixture.waitId })
 }
 
 async function insertBinding(client: Pick<PoolClient, "query">, fixture: Fixture): Promise<number> {
@@ -381,21 +561,55 @@ async function consumeWait(client: Pick<PoolClient, "query">, fixture: Fixture):
   if (result.rowCount !== 1) throw new Error("Root Wait fixture did not consume the exact Wait")
 }
 
+async function candidateBindingCount(database: Pool, value: WaitScope): Promise<number> {
+  const result = await database.query<{ count: number }>(`SELECT COUNT(*)::int AS "count" FROM public.agent_root_budget_wait_bindings
+    WHERE "userId" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "rootTaskId" = $4 AND "waitId" = $5`,
+  [value.userId, value.sessionId, value.turnId, value.rootTaskId, value.waitId])
+  return result.rows[0]?.count ?? 0
+}
+
 async function pid(client: PoolClient): Promise<number> {
   const result = await client.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")
   return result.rows[0]!.pid
 }
 
-async function waitForLockWait(database: Pool, name: string, blockerPid: number): Promise<void> {
+async function waitForLockWait(database: Pool, name: string, blockerPids: number | readonly number[]): Promise<number> {
+  const expectedBlockers = typeof blockerPids === "number" ? [blockerPids] : blockerPids
   const deadline = Date.now() + 7_000
   while (Date.now() < deadline) {
-    const result = await database.query<{ wait_event_type: string | null; blockers: number[] }>(`SELECT wait_event_type, pg_blocking_pids(pid) AS blockers
-      FROM pg_stat_activity WHERE application_name = $1`, [name])
+    const result = await database.query<{ pid: number; usename: string; state: string; wait_event_type: string | null; blockers: number[]; query: string }>(`SELECT pid, usename, state,
+      wait_event_type, pg_blocking_pids(pid) AS blockers, query FROM pg_stat_activity WHERE application_name = $1`, [name])
     const activity = result.rows[0]
-    if (activity?.wait_event_type === "Lock" && activity.blockers.includes(blockerPid)) return
+    const blockers = Array.isArray(activity?.blockers) ? activity.blockers.map(Number) : []
+    if (activity?.usename === restrictedLogin && activity.state === "active" && activity.wait_event_type === "Lock"
+      && expectedBlockers.every(pid => blockers.includes(pid))
+      && /agent_sessions/i.test(activity.query) && /FOR UPDATE/i.test(activity.query)) return Number(activity.pid)
     await new Promise(resolve => setTimeout(resolve, 15))
   }
-  throw new Error("Root Wait binding barrier did not observe the expected row-lock wait")
+  throw new Error("Root Wait binding barrier did not observe the expected production Session lock queue")
+}
+
+async function holdSessionRow(database: Pool, fixture: WaitScope): Promise<{ client: PoolClient; pid: number; released: boolean }> {
+  const client = await database.connect()
+  try {
+    await client.query("BEGIN")
+    const locked = await client.query(`SELECT "id" FROM public.agent_sessions WHERE "id" = $1 AND "userId" = $2 FOR UPDATE`,
+      [fixture.sessionId, fixture.userId])
+    const pid = Number((await client.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0]?.pid)
+    if (locked.rowCount !== 1 || !Number.isSafeInteger(pid) || pid < 1) throw new Error("Root Wait Session barrier could not lock its exact owner row")
+    return { client, pid, released: false }
+  } catch (error: unknown) {
+    await client.query("ROLLBACK").catch(() => undefined)
+    client.release()
+    throw error
+  }
+}
+
+async function releaseSessionRow(barrier: { client: PoolClient; released: boolean }): Promise<void> {
+  if (barrier.released) return
+  barrier.released = true
+  try { await barrier.client.query("COMMIT") }
+  finally { barrier.client.release() }
 }
 
 async function waitForBindingLockWait(database: Pool, name: string, blockerPid: number): Promise<void> {
