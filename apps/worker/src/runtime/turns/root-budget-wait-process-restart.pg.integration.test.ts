@@ -39,17 +39,24 @@ function jsonRecord(value: unknown): JsonRecord | null {
 type PlanReceiptDiagnosticCounts = Readonly<{
   planCalls: number; completedCalls: number; failedCalls: number; acceptedResults: number; failedResults: number;
   reservationHistoryRejections: number; revisionRejections: number; proposalEvents: number; acceptedProposalEvents: number;
-  proposalStartEvents: number; proposalDeltaEvents: number
+  proposalStartEvents: number; proposalDeltaEvents: number; planFailureCategory: string | null
 }>
 
 function safePlanReceiptDiagnostic(counts: PlanReceiptDiagnosticCounts): string {
   const values = Object.values(counts)
-  if (!values.every(value => Number.isSafeInteger(value) && value >= 0)) return "plan_diagnostic=unavailable"
+  if (!values.filter((value): value is number => typeof value === "number").every(value => Number.isSafeInteger(value) && value >= 0)) {
+    return "plan_diagnostic=unavailable"
+  }
+  const categories = new Set(["schedule_failed", "continuation_budget", "scout_envelope", "objective_requirements",
+    "revision", "graph_capacity", "template_policy", "policy_denied", "tool_schema", "execution_failed",
+    "reservation_history", "root_budget_history", "other", "none"])
+  const failureCategory = counts.planFailureCategory && categories.has(counts.planFailureCategory)
+    ? counts.planFailureCategory : "unavailable"
   return `plan_calls=${counts.planCalls};completed_calls=${counts.completedCalls};failed_calls=${counts.failedCalls}`
     + `;accepted_results=${counts.acceptedResults};failed_results=${counts.failedResults}`
     + `;reservation_history_rejections=${counts.reservationHistoryRejections};revision_rejections=${counts.revisionRejections}`
     + `;proposal_events=${counts.proposalEvents};accepted_proposals=${counts.acceptedProposalEvents}`
-    + `;proposal_started=${counts.proposalStartEvents};proposal_delta=${counts.proposalDeltaEvents}`
+    + `;proposal_started=${counts.proposalStartEvents};proposal_delta=${counts.proposalDeltaEvents};failure_category=${failureCategory}`
 }
 
 async function readPlanReceiptDiagnostic(pool: Pool, ids: FixtureIds, rootTaskId: string, itemId: string, proposalKey: string): Promise<string> {
@@ -118,7 +125,30 @@ async function readPlanReceiptDiagnostic(pool: Pool, ids: FixtureIds, rootTaskId
     (SELECT COUNT(*)::int FROM "agent_events" AS event JOIN "agent_sessions" AS session ON session."id" = event."sessionId" AND session."userId" = $3
       JOIN "agent_turns" AS turn ON turn."id" = event."turnId" AND turn."sessionId" = event."sessionId" AND turn."userId" = $3
         AND turn."rootTaskId" = $4 WHERE event."sessionId" = $1 AND event."turnId" = $2 AND event."taskId" = $4
-          AND event."itemId" = $5 AND event."idempotencyKey" = $6 AND event."type" = 'item.delta') AS "proposalDeltaEvents"`,
+          AND event."itemId" = $5 AND event."idempotencyKey" = $6 AND event."type" = 'item.delta') AS "proposalDeltaEvents",
+    COALESCE((SELECT CASE result."content"->>'errorCode'
+      WHEN 'task_graph_schedule_failed' THEN 'schedule_failed'
+      WHEN 'task_graph_continuation_budget_required' THEN 'continuation_budget'
+      WHEN 'task_graph_registered_scout_envelope_invalid' THEN 'scout_envelope'
+      WHEN 'task_graph_objective_requirements_invalid' THEN 'objective_requirements'
+      WHEN 'revision_mismatch' THEN 'revision'
+      WHEN 'node_limit' THEN 'graph_capacity'
+      WHEN 'task_graph_template_policy_rejected' THEN 'template_policy'
+      WHEN 'policy_denied' THEN 'policy_denied'
+      WHEN 'invalid_input' THEN 'tool_schema'
+      WHEN 'tool_execution_failed' THEN 'execution_failed'
+      WHEN 'root_child_step_reservation_history_invalid' THEN 'reservation_history'
+      WHEN 'root_step_budget_history_invalid' THEN 'root_budget_history'
+      ELSE 'other' END
+      FROM "agent_items" AS call JOIN "agent_items" AS result
+        ON result."sessionId" = call."sessionId" AND result."turnId" = call."turnId" AND result."taskId" = call."taskId"
+          AND result."stepId" = call."stepId" AND result."type" = 'tool_result' AND result."status" = 'completed'
+          AND result."content"->>'toolCallId' = call."content"->>'toolCallId'
+      JOIN "agent_sessions" AS session ON session."id" = call."sessionId" AND session."userId" = $3
+      JOIN "agent_turns" AS turn ON turn."id" = call."turnId" AND turn."sessionId" = call."sessionId" AND turn."userId" = $3
+        AND turn."rootTaskId" = $4 WHERE call."sessionId" = $1 AND call."turnId" = $2 AND call."taskId" = $4
+          AND call."type" = 'tool_call' AND call."content"->>'toolName' = 'agent.plan'
+      ORDER BY call."createdAt" DESC LIMIT 1), 'none') AS "planFailureCategory"`,
     [ids.sessionId, ids.turnId, ids.userId, rootTaskId, itemId, proposalKey])
   const counts = result.rows[0]
   return counts ? safePlanReceiptDiagnostic(counts) : "plan_diagnostic=unavailable"
