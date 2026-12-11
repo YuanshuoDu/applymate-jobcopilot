@@ -4658,9 +4658,16 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         if (scope) await clearReviewedPreIntentWork(queue, scope, fill)
         cleanupStage = "submission_requests"
         const stats = await requestFixtureStats()
-        if (!submissionBaseline || stats.submitCount !== submissionBaseline.submitCount || stats.reviewedSubmitCount !== 0
-          || stats.reviewedReceiverRequestCount !== 0 || stats.deniedBrowserWriteCount !== submissionBaseline.deniedBrowserWriteCount
-          || stats.blocked.length !== 0) throw new Error("reviewed_pre_intent_submit_request_unverified")
+        const requestFailure = !submissionBaseline ? "baseline_missing"
+          : stats.submitCount !== submissionBaseline.submitCount ? "submit_count_changed"
+          : stats.reviewedSubmitCount !== 0 ? "reviewed_submit_count_nonzero"
+          : stats.reviewedReceiverRequestCount !== 0 ? "receiver_request_count_nonzero"
+          : stats.deniedBrowserWriteCount !== submissionBaseline.deniedBrowserWriteCount ? "denied_write_count_changed"
+          : stats.blocked.length !== 0 ? "blocked_request_present" : null
+        if (requestFailure) {
+          cleanupStage = "submission_requests_" + requestFailure
+          throw new Error("reviewed_pre_intent_submit_request_unverified")
+        }
         if (status !== undefined && status !== 200) {
           cleanupStage = "approval_release"
           throw new Error("reviewed_pre_intent_submit_release_unconfirmed")
