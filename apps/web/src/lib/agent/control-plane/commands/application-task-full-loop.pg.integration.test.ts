@@ -4642,7 +4642,8 @@ function multipartRuntimeObservationProjection(lines: readonly string[] | undefi
     "active_reviewed_fill_origin_prior_wait_shape_invalid", "active_reviewed_fill_origin_prior_wait_status_invalid",
     "active_reviewed_fill_origin_prior_wait_final_item_invalid", "active_reviewed_fill_origin_prior_wait_counts_invalid",
     "active_reviewed_fill_origin_prior_wait_application_invalid", "active_reviewed_fill_origin_prior_wait_id_missing_invalid",
-    "active_reviewed_fill_origin_prior_wait_id_mismatch_invalid", "active_reviewed_fill_origin_lease_window_invalid",
+    "active_reviewed_fill_origin_prior_wait_id_mismatch_invalid", "active_reviewed_fill_origin_prior_wait_dependency_invalid",
+    "active_reviewed_fill_origin_lease_window_invalid",
     "active_reviewed_fill_origin_existing_record_invalid", "active_reviewed_fill_origin_insert_invalid",
     "active_reviewed_fill_origin_readback_invalid"]
   const fillPreparations = ["not_observed", "resume_only", "available", "unavailable", "other"]
@@ -4719,10 +4720,10 @@ describe("multipart runtime observation projection", () => {
     }] })
     const detailedOrigin = multipartRuntimeObservationProjection([MULTIPART_RUNTIME_OBSERVATION_PREFIX + JSON.stringify({
       phase: "canonical_execute", outcome: "returned_failure", category: "turn_execution_failed",
-      fillPreparation: "resume_only", startStep: "threw", startStepCategory: "active_reviewed_fill_origin_root_scope_invalid",
+      fillPreparation: "resume_only", startStep: "threw", startStepCategory: "active_reviewed_fill_origin_prior_wait_dependency_invalid",
     })])
     expect(detailedOrigin).toMatchObject({ state: "observed", observations: [{
-      startStep: "threw", startStepCategory: "active_reviewed_fill_origin_root_scope_invalid",
+      startStep: "threw", startStepCategory: "active_reviewed_fill_origin_prior_wait_dependency_invalid",
     }] })
     const unknownStepCategory = multipartRuntimeObservationProjection([MULTIPART_RUNTIME_OBSERVATION_PREFIX + JSON.stringify({
       phase: "canonical_execute", outcome: "returned_failure", category: "turn_execution_failed",

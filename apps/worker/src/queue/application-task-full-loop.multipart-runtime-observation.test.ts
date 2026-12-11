@@ -236,7 +236,7 @@ describe("multipart runtime failure observation", () => {
     const emit = vi.fn(), failure = Object.assign(new Error("private identity and database facts"),
       { name: "TurnEnginePersistenceConflict" })
     Object.defineProperty(failure, "activeReviewedFillStepOriginDiagnostic", {
-      value: "active_reviewed_fill_origin_prior_wait_id_missing_invalid", enumerable: false,
+      value: "active_reviewed_fill_origin_prior_wait_dependency_invalid", enumerable: false,
     })
     const owner = { kind: "turn", userId: scope.userId, sessionId: scope.sessionId, turnId: scope.fillTurnId,
       taskId: scope.rootTaskId, rootTaskId: scope.rootTaskId }
@@ -253,7 +253,7 @@ describe("multipart runtime failure observation", () => {
     await runtime.execute({ lease })
     expect(emit).toHaveBeenCalledWith(expect.stringContaining(JSON.stringify({
       phase: "canonical_execute", outcome: "returned_failure", category: "turn_execution_failed",
-      fillPreparation: "resume_only", startStep: "threw", startStepCategory: "active_reviewed_fill_origin_prior_wait_id_missing_invalid",
+      fillPreparation: "resume_only", startStep: "threw", startStepCategory: "active_reviewed_fill_origin_prior_wait_dependency_invalid",
     })))
     expect(JSON.stringify(emit.mock.calls)).not.toContain("private identity and database facts")
   })

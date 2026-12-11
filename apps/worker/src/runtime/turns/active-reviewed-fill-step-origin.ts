@@ -2,6 +2,7 @@ import { createHash } from "node:crypto"
 import type { PoolClient } from "pg"
 import { reviewedApplicationFillSelector } from "../reviewed-application-fill-binding.js"
 import type { TurnExecutionOwnerFence } from "../execution-owner.js"
+import { readSettledApprovedFillDependencyPark } from "../../queue/settled-approved-fill-dependency-park.js"
 
 export const ACTIVE_REVIEWED_FILL_STEP_ORIGIN_SCHEMA = "agent-harness.v2.active-reviewed-fill-step-origin.v1" as const
 export const ACTIVE_REVIEWED_FILL_STEP_ORIGIN_TOPIC = "agent.reviewed-fill.active-step-origin.v1" as const
@@ -12,7 +13,8 @@ type Client = Pick<PoolClient, "query">
 type Row = Record<string, unknown>
 type OriginDiagnosticStage = "input_scope" | "turn_scope" | "root_scope" | "root_lease"
   | "application_scope" | "prior_wait_shape" | "prior_wait_status" | "prior_wait_final_item" | "prior_wait_counts"
-  | "prior_wait_application" | "prior_wait_id_missing" | "prior_wait_id_mismatch" | "lease_window" | "existing_record" | "insert" | "readback"
+  | "prior_wait_application" | "prior_wait_id_missing" | "prior_wait_id_mismatch" | "prior_wait_dependency"
+  | "lease_window" | "existing_record" | "insert" | "readback"
 
 export type ActiveReviewedFillStepOrigin = Readonly<{
   schemaVersion: typeof ACTIVE_REVIEWED_FILL_STEP_ORIGIN_SCHEMA
@@ -51,7 +53,7 @@ export async function retainActiveReviewedFillStepOriginWithClient(
     FROM "application_tasks" WHERE "fillTurnId"=$1 AND "fillTurnSessionId"=$2 AND "fillTurnUserId"=$3
       AND "userId"=$3 AND "sessionId"=$2 LIMIT 2`, [owner.turnId, owner.sessionId, owner.userId])
   if (apps.rows.length !== 1 || !validApplication(apps.rows[0], owner)) throw unconfirmed("application_scope")
-  const priorWaitFailure = priorWaitFailureStage(root.result, owner, apps.rows[0]?.id)
+  const priorWaitFailure = await priorWaitFailureStage(client, root.result, owner, apps.rows[0])
   if (priorWaitFailure) throw unconfirmed(priorWaitFailure)
   const dbClock = await client.query<{ now: unknown }>(`SELECT clock_timestamp() AS "now"`)
   const recordedAt = iso(dbClock.rows[0]?.now), turnStarted = iso(root.turnLeaseStartedAt)
@@ -133,13 +135,24 @@ function validApplication(row: Row | undefined, owner: TurnExecutionOwnerFence):
   return !!row && validId(row.id) && validId(row.jobId) && row.userId === owner.userId && row.sessionId === owner.sessionId
     && row.fillTurnId === owner.turnId && row.fillTurnSessionId === owner.sessionId && row.fillTurnUserId === owner.userId
 }
-function priorWaitFailureStage(value: unknown, owner: TurnExecutionOwnerFence, applicationTaskId: unknown): OriginDiagnosticStage | null {
+async function priorWaitFailureStage(client: Client, value: unknown, owner: TurnExecutionOwnerFence,
+  application: Row | undefined): Promise<OriginDiagnosticStage | null> {
   if (value === null) return null
   const result = record(value)
-  if (!result || Object.keys(result).sort().join("\0") !== ["finalItemId", "status", "stepCount", "toolCallCount", "waitId"].sort().join("\0")) return "prior_wait_shape"
+  if (!result) return "prior_wait_shape"
+  if (result.status === "waiting_for_dependency") {
+    const applicationTaskId = application?.id, jobId = application?.jobId
+    if (!validId(applicationTaskId) || !validId(jobId)) return "prior_wait_application"
+    const dependency = await readSettledApprovedFillDependencyPark(client, { userId: owner.userId, sessionId: owner.sessionId,
+      fillTurnId: owner.turnId, rootTaskId: owner.rootTaskId, applicationTaskId, jobId,
+      approvalId: `application-fill:${applicationTaskId}:${owner.turnId}` }, value)
+    return dependency ? null : "prior_wait_dependency"
+  }
+  if (Object.keys(result).sort().join("\0") !== ["finalItemId", "status", "stepCount", "toolCallCount", "waitId"].sort().join("\0")) return "prior_wait_shape"
   if (result.status !== "waiting_for_approval") return "prior_wait_status"
   if (result.finalItemId !== null) return "prior_wait_final_item"
   if (!nonnegative(result.stepCount) || !nonnegative(result.toolCallCount)) return "prior_wait_counts"
+  const applicationTaskId = application?.id
   if (!validId(applicationTaskId)) return "prior_wait_application"
   if (result.waitId === null) return "prior_wait_id_missing"
   return result.waitId === `application-fill:${applicationTaskId}:${owner.turnId}` ? null : "prior_wait_id_mismatch"

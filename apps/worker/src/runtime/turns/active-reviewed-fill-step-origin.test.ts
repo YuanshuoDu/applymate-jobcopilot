@@ -1,6 +1,7 @@
 import type { PoolClient } from "pg"
 import { describe, expect, it, vi } from "vitest"
 import type { TurnExecutionOwnerFence } from "../execution-owner.js"
+import { reviewedFillDependencyWaitReceipt } from "../../queue/settled-approved-fill-dependency-park.js"
 import {
   ACTIVE_REVIEWED_FILL_STEP_ORIGIN_SCHEMA,
   ACTIVE_REVIEWED_FILL_STEP_ORIGIN_TOPIC,
@@ -33,10 +34,23 @@ const root = {
 }
 const application = { id: "application-1", userId: owner.userId, sessionId: owner.sessionId, jobId: "job-1",
   fillTurnId: owner.turnId, fillTurnSessionId: owner.sessionId, fillTurnUserId: owner.userId }
+const dependencyWaitId = "wait-dc89ff18-13a3-4ba7-8970-8935b7f9d24a"
+const dependencyIdentity = { userId: owner.userId, sessionId: owner.sessionId, fillTurnId: owner.turnId, rootTaskId: owner.rootTaskId,
+  applicationTaskId: application.id, jobId: application.jobId, approvalId: `application-fill:${application.id}:${owner.turnId}` }
+const dependencyProof = { waitId: dependencyWaitId, stepCount: 2, toolCallCount: 2, fillerTaskId: "filler-1",
+  fillerAttemptCount: 1, waitStepId: "wait-step", waitToolCallId: "wait-call" }
+const dependencyResult = { status: "waiting_for_dependency", waitId: dependencyWaitId, stepCount: 2, toolCallCount: 2, finalItemId: null }
+const dependencyConsumedAt = new Date("2030-01-01T00:00:20.000Z")
+const dependencyReceipt = { ...reviewedFillDependencyWaitReceipt(dependencyIdentity, dependencyProof, dependencyConsumedAt), createdAt: dependencyConsumedAt }
+const dependencyWait = { id: dependencyWaitId, userId: owner.userId, sessionId: owner.sessionId, consumedAt: dependencyConsumedAt }
+const dependencyFiller = { id: dependencyProof.fillerTaskId, attemptCount: dependencyProof.fillerAttemptCount, status: "completed",
+  taskType: "application_fill_for_review", leaseOwner: null, leaseExpiresAt: null, interruptRequestedAt: null,
+  completedAt: dependencyConsumedAt, closedAt: null, nextAttemptAt: null, failureReason: null }
 const write = { owner, turn, stepId: "step-1", stepOrdinal: 0, stepAttempt: 1, inputThroughSequence: 4n }
 
 function client(overrides: {
   rootRows?: unknown[]; appRows?: unknown[]; dbClock?: unknown; outboxRows?: unknown[]; insertAck?: boolean
+  dependencyReceipts?: unknown[]; dependencyWaitRows?: unknown[]; dependencyFillerRows?: unknown[]
 } = {}) {
   const calls: Array<{ sql: string; values?: unknown[] }> = []
   let stored: unknown[] = overrides.outboxRows ?? []
@@ -44,6 +58,9 @@ function client(overrides: {
     calls.push({ sql, values })
     if (sql.includes('FROM "sub_agent_tasks" root JOIN "agent_turns"')) return { rows: overrides.rootRows ?? [root], rowCount: (overrides.rootRows ?? [root]).length }
     if (sql.includes('FROM "application_tasks"')) return { rows: overrides.appRows ?? [application], rowCount: (overrides.appRows ?? [application]).length }
+    if (sql.includes('FROM "application_task_events"')) return { rows: overrides.dependencyReceipts ?? [], rowCount: (overrides.dependencyReceipts ?? []).length }
+    if (sql.includes('FROM "agent_wait_conditions"')) return { rows: overrides.dependencyWaitRows ?? [], rowCount: (overrides.dependencyWaitRows ?? []).length }
+    if (sql.includes('FROM "sub_agent_tasks" AS filler')) return { rows: overrides.dependencyFillerRows ?? [], rowCount: (overrides.dependencyFillerRows ?? []).length }
     if (sql.includes("clock_timestamp()")) return { rows: [{ now: overrides.dbClock ?? now }], rowCount: 1 }
     if (sql.startsWith('SELECT "id","topic","aggregateId","idempotencyKey","payload"')) return { rows: stored, rowCount: stored.length }
     if (sql.startsWith('INSERT INTO "agent_outbox"')) {
@@ -112,6 +129,27 @@ describe("active reviewed Fill Step origin", () => {
     expect(foreign.calls.some(call => call.sql.startsWith('INSERT INTO "agent_outbox"'))).toBe(false)
   })
 
+  it("admits a dependency result only after the exact approved Fill Wait is consumed and settled", async () => {
+    const settled = client({ rootRows: [{ ...root, result: dependencyResult }], dependencyReceipts: [dependencyReceipt],
+      dependencyWaitRows: [dependencyWait], dependencyFillerRows: [dependencyFiller] })
+    await expect(retainActiveReviewedFillStepOriginWithClient({ client: settled.client, ...write, mode: "created" }))
+      .resolves.toMatchObject({ origin: { rootAttemptCount: 1, stepId: write.stepId } })
+    expect(settled.calls.some(call => call.sql.includes('FROM "application_task_events"'))).toBe(true)
+    expect(settled.calls.some(call => call.sql.includes('FROM "agent_wait_conditions"'))).toBe(true)
+    expect(settled.calls.some(call => call.sql.includes('FROM "sub_agent_tasks" AS filler'))).toBe(true)
+
+    const unconsumed = client({ rootRows: [{ ...root, result: dependencyResult }], dependencyReceipts: [dependencyReceipt],
+      dependencyWaitRows: [{ ...dependencyWait, consumedAt: null }], dependencyFillerRows: [dependencyFiller] })
+    let error: unknown
+    try { await retainActiveReviewedFillStepOriginWithClient({ client: unconsumed.client, ...write, mode: "created" }) } catch (caught) { error = caught }
+    expect(error).toMatchObject({ name: "TurnEnginePersistenceConflict", message: "active_reviewed_fill_step_origin_unconfirmed" })
+    const diagnostic = error && typeof error === "object"
+      ? Object.getOwnPropertyDescriptor(error, "activeReviewedFillStepOriginDiagnostic") : undefined
+    expect(diagnostic)
+      .toMatchObject({ value: "active_reviewed_fill_origin_prior_wait_dependency_invalid", enumerable: false })
+    expect(unconsumed.calls.some(call => call.sql.startsWith('INSERT INTO "agent_outbox"'))).toBe(false)
+  })
+
   it("does not write when expiry passes while owner locks are acquired", async () => {
     const fake = client({ dbClock: new Date("2030-01-01T00:01:01.000Z") })
     await expect(retainActiveReviewedFillStepOriginWithClient({ client: fake.client, ...write, mode: "created" }))
@@ -130,7 +168,7 @@ describe("active reviewed Fill Step origin", () => {
     const invalid = [
       ["prior_wait_id_mismatch", { ...priorWait, waitId: "dependency-wait" }],
       ["prior_wait_id_missing", { ...priorWait, waitId: null }],
-      ["prior_wait_status", { ...priorWait, status: "waiting_for_dependency" }],
+      ["prior_wait_dependency", { ...priorWait, status: "waiting_for_dependency" }],
       ["prior_wait_shape", { ...priorWait, structuredResult: { arbitrary: true } }],
       ["prior_wait_counts", { ...priorWait, stepCount: -1 }],
       ["prior_wait_final_item", { ...priorWait, finalItemId: "unexpected" }],

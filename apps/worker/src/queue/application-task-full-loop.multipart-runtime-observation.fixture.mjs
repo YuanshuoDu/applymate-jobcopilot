@@ -23,6 +23,7 @@ const STEP_START_ORIGIN_DIAGNOSTICS = new Set([
   "active_reviewed_fill_origin_prior_wait_status_invalid", "active_reviewed_fill_origin_prior_wait_final_item_invalid",
   "active_reviewed_fill_origin_prior_wait_counts_invalid", "active_reviewed_fill_origin_prior_wait_application_invalid",
   "active_reviewed_fill_origin_prior_wait_id_missing_invalid", "active_reviewed_fill_origin_prior_wait_id_mismatch_invalid",
+  "active_reviewed_fill_origin_prior_wait_dependency_invalid",
   "active_reviewed_fill_origin_lease_window_invalid", "active_reviewed_fill_origin_existing_record_invalid",
   "active_reviewed_fill_origin_insert_invalid", "active_reviewed_fill_origin_readback_invalid",
 ])
