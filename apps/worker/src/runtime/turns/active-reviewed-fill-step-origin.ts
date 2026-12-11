@@ -11,7 +11,8 @@ const KEYS = ["schemaVersion", "userId", "sessionId", "turnId", "rootTaskId", "t
 type Client = Pick<PoolClient, "query">
 type Row = Record<string, unknown>
 type OriginDiagnosticStage = "input_scope" | "turn_scope" | "root_scope" | "root_lease"
-  | "application_scope" | "prior_wait" | "lease_window" | "existing_record" | "insert" | "readback"
+  | "application_scope" | "prior_wait_shape" | "prior_wait_status" | "prior_wait_final_item" | "prior_wait_counts"
+  | "prior_wait_application" | "prior_wait_id_missing" | "prior_wait_id_mismatch" | "lease_window" | "existing_record" | "insert" | "readback"
 
 export type ActiveReviewedFillStepOrigin = Readonly<{
   schemaVersion: typeof ACTIVE_REVIEWED_FILL_STEP_ORIGIN_SCHEMA
@@ -50,7 +51,8 @@ export async function retainActiveReviewedFillStepOriginWithClient(
     FROM "application_tasks" WHERE "fillTurnId"=$1 AND "fillTurnSessionId"=$2 AND "fillTurnUserId"=$3
       AND "userId"=$3 AND "sessionId"=$2 LIMIT 2`, [owner.turnId, owner.sessionId, owner.userId])
   if (apps.rows.length !== 1 || !validApplication(apps.rows[0], owner)) throw unconfirmed("application_scope")
-  if (!validPriorWaitResult(root.result, owner, apps.rows[0]?.id)) throw unconfirmed("prior_wait")
+  const priorWaitFailure = priorWaitFailureStage(root.result, owner, apps.rows[0]?.id)
+  if (priorWaitFailure) throw unconfirmed(priorWaitFailure)
   const dbClock = await client.query<{ now: unknown }>(`SELECT clock_timestamp() AS "now"`)
   const recordedAt = iso(dbClock.rows[0]?.now), turnStarted = iso(root.turnLeaseStartedAt)
   const turnExpires = iso(root.turnLeaseExpiresAt), rootExpires = iso(root.rootLeaseExpiresAt)
@@ -131,13 +133,16 @@ function validApplication(row: Row | undefined, owner: TurnExecutionOwnerFence):
   return !!row && validId(row.id) && validId(row.jobId) && row.userId === owner.userId && row.sessionId === owner.sessionId
     && row.fillTurnId === owner.turnId && row.fillTurnSessionId === owner.sessionId && row.fillTurnUserId === owner.userId
 }
-function validPriorWaitResult(value: unknown, owner: TurnExecutionOwnerFence, applicationTaskId: unknown): boolean {
-  if (value === null) return true
+function priorWaitFailureStage(value: unknown, owner: TurnExecutionOwnerFence, applicationTaskId: unknown): OriginDiagnosticStage | null {
+  if (value === null) return null
   const result = record(value)
-  return !!result && Object.keys(result).sort().join("\0") === ["finalItemId", "status", "stepCount", "toolCallCount", "waitId"].sort().join("\0")
-    && result.status === "waiting_for_approval" && result.finalItemId === null
-    && nonnegative(result.stepCount) && nonnegative(result.toolCallCount) && validId(applicationTaskId)
-    && result.waitId === `application-fill:${applicationTaskId}:${owner.turnId}`
+  if (!result || Object.keys(result).sort().join("\0") !== ["finalItemId", "status", "stepCount", "toolCallCount", "waitId"].sort().join("\0")) return "prior_wait_shape"
+  if (result.status !== "waiting_for_approval") return "prior_wait_status"
+  if (result.finalItemId !== null) return "prior_wait_final_item"
+  if (!nonnegative(result.stepCount) || !nonnegative(result.toolCallCount)) return "prior_wait_counts"
+  if (!validId(applicationTaskId)) return "prior_wait_application"
+  if (result.waitId === null) return "prior_wait_id_missing"
+  return result.waitId === `application-fill:${applicationTaskId}:${owner.turnId}` ? null : "prior_wait_id_mismatch"
 }
 function makeOrigin(owner: TurnExecutionOwnerFence, _turn: LockedReviewedFillTurn, root: Row, step: ActiveReviewedFillStepOriginWrite,
   recordedAt: string): ActiveReviewedFillStepOrigin {

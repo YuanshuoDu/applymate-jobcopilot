@@ -127,15 +127,23 @@ describe("active reviewed Fill Step origin", () => {
     await expect(retainActiveReviewedFillStepOriginWithClient({ client: resumed.client, ...write, mode: "created" }))
       .resolves.toMatchObject({ origin: { rootAttemptCount: 1 } })
 
-    for (const result of [
-      { ...priorWait, waitId: "dependency-wait" },
-      { ...priorWait, status: "waiting_for_dependency" },
-      { ...priorWait, structuredResult: { arbitrary: true } },
-      { ...priorWait, stepCount: -1 },
-    ]) {
+    const invalid = [
+      ["prior_wait_id_mismatch", { ...priorWait, waitId: "dependency-wait" }],
+      ["prior_wait_id_missing", { ...priorWait, waitId: null }],
+      ["prior_wait_status", { ...priorWait, status: "waiting_for_dependency" }],
+      ["prior_wait_shape", { ...priorWait, structuredResult: { arbitrary: true } }],
+      ["prior_wait_counts", { ...priorWait, stepCount: -1 }],
+      ["prior_wait_final_item", { ...priorWait, finalItemId: "unexpected" }],
+    ] as const
+    for (const [stage, result] of invalid) {
       const rejected = client({ rootRows: [{ ...root, result }] })
-      await expect(retainActiveReviewedFillStepOriginWithClient({ client: rejected.client, ...write, mode: "created" }))
-        .rejects.toThrow("active_reviewed_fill_step_origin_unconfirmed")
+      let error: unknown
+      try { await retainActiveReviewedFillStepOriginWithClient({ client: rejected.client, ...write, mode: "created" }) } catch (caught) { error = caught }
+      expect(error).toMatchObject({ name: "TurnEnginePersistenceConflict", message: "active_reviewed_fill_step_origin_unconfirmed" })
+      const diagnostic = error && typeof error === "object"
+        ? Object.getOwnPropertyDescriptor(error, "activeReviewedFillStepOriginDiagnostic") : undefined
+      expect(diagnostic)
+        .toMatchObject({ value: `active_reviewed_fill_origin_${stage}_invalid`, enumerable: false })
       expect(rejected.calls.some(call => call.sql.startsWith('INSERT INTO "agent_outbox"'))).toBe(false)
     }
   })
