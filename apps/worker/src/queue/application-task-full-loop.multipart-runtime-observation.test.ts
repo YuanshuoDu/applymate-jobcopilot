@@ -232,6 +232,32 @@ describe("multipart runtime failure observation", () => {
     expect(JSON.stringify(emit.mock.calls)).not.toContain("private")
   })
 
+  it("projects only an allowlisted non-enumerable Step-origin diagnostic", async () => {
+    const emit = vi.fn(), failure = Object.assign(new Error("private identity and database facts"),
+      { name: "TurnEnginePersistenceConflict" })
+    Object.defineProperty(failure, "activeReviewedFillStepOriginDiagnostic", {
+      value: "active_reviewed_fill_origin_root_scope_invalid", enumerable: false,
+    })
+    const owner = { kind: "turn", userId: scope.userId, sessionId: scope.sessionId, turnId: scope.fillTurnId,
+      taskId: scope.rootTaskId, rootTaskId: scope.rootTaskId }
+    const observe = await createObservation(emit)
+    const runtime = await observe.wrapRuntimeFactory(async (_pool: unknown, options: ObservationRuntimeOptions) => ({
+      execute: async () => {
+        await options.applicationFillPreparationLoader("pool", lease)
+        try { await options.turnEngineStoreFactory?.().startStep?.({ owner }) } catch { /* Runtime owns the failure. */ }
+        return { status: "failed", summary: "turn_execution_failed" }
+      },
+    }), sourceState, async () => ({ resumeOnly: true }))(
+      "pool", { turnEngineStoreFactory: () => ({ startStep: async () => { throw failure } }) })
+    expect(observe.arm(scope)).toBe(true)
+    await runtime.execute({ lease })
+    expect(emit).toHaveBeenCalledWith(expect.stringContaining(JSON.stringify({
+      phase: "canonical_execute", outcome: "returned_failure", category: "turn_execution_failed",
+      fillPreparation: "resume_only", startStep: "threw", startStepCategory: "active_reviewed_fill_origin_root_scope_invalid",
+    })))
+    expect(JSON.stringify(emit.mock.calls)).not.toContain("private identity and database facts")
+  })
+
   it("distinguishes a failure before Fill admission or startStep", async () => {
     const emit = vi.fn(), storeFactory = vi.fn(() => ({ startStep: vi.fn() }))
     const observe = await createObservation(emit)

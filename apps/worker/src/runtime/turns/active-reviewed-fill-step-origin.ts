@@ -10,6 +10,8 @@ const KEYS = ["schemaVersion", "userId", "sessionId", "turnId", "rootTaskId", "t
   "stepId", "stepOrdinal", "stepAttempt", "inputThroughSequence", "recordedAt"].sort()
 type Client = Pick<PoolClient, "query">
 type Row = Record<string, unknown>
+type OriginDiagnosticStage = "input_scope" | "turn_scope" | "root_scope" | "root_lease"
+  | "application_scope" | "prior_wait" | "lease_window" | "existing_record" | "insert" | "readback"
 
 export type ActiveReviewedFillStepOrigin = Readonly<{
   schemaVersion: typeof ACTIVE_REVIEWED_FILL_STEP_ORIGIN_SCHEMA
@@ -42,33 +44,32 @@ export async function retainActiveReviewedFillStepOriginWithClient(
   const selector = reviewedApplicationFillSelector(turn.input)
   if (selector.kind === "absent") return null
   if (selector.kind !== "selected" || selector.sourceTurnId === owner.turnId || owner.kind !== "turn"
-    || owner.taskId !== owner.rootTaskId || !validStepInput(input)) throw unconfirmed()
+    || owner.taskId !== owner.rootTaskId || !validStepInput(input)) throw unconfirmed("input_scope")
   const root = await readLockedRoot(client, owner, turn)
-  if (!root) throw unconfirmed()
   const apps = await client.query<Row>(`SELECT "id","userId","sessionId","jobId","fillTurnId","fillTurnSessionId","fillTurnUserId"
     FROM "application_tasks" WHERE "fillTurnId"=$1 AND "fillTurnSessionId"=$2 AND "fillTurnUserId"=$3
       AND "userId"=$3 AND "sessionId"=$2 LIMIT 2`, [owner.turnId, owner.sessionId, owner.userId])
-  if (apps.rows.length !== 1 || !validApplication(apps.rows[0], owner)
-    || !validPriorWaitResult(root.result, owner, apps.rows[0]?.id)) throw unconfirmed()
+  if (apps.rows.length !== 1 || !validApplication(apps.rows[0], owner)) throw unconfirmed("application_scope")
+  if (!validPriorWaitResult(root.result, owner, apps.rows[0]?.id)) throw unconfirmed("prior_wait")
   const dbClock = await client.query<{ now: unknown }>(`SELECT clock_timestamp() AS "now"`)
   const recordedAt = iso(dbClock.rows[0]?.now), turnStarted = iso(root.turnLeaseStartedAt)
   const turnExpires = iso(root.turnLeaseExpiresAt), rootExpires = iso(root.rootLeaseExpiresAt)
   const deadline = root.absoluteDeadlineAt === null ? null : iso(root.absoluteDeadlineAt)
   if (!recordedAt || !turnStarted || !turnExpires || !rootExpires || (root.absoluteDeadlineAt !== null && !deadline)
     || new Date(turnStarted) > new Date(recordedAt) || new Date(turnExpires) <= new Date(recordedAt)
-    || new Date(rootExpires) <= new Date(recordedAt) || (deadline !== null && new Date(deadline) <= new Date(recordedAt))) throw unconfirmed()
+    || new Date(rootExpires) <= new Date(recordedAt) || (deadline !== null && new Date(deadline) <= new Date(recordedAt))) throw unconfirmed("lease_window")
   const origin = makeOrigin(owner, turn, root, input, recordedAt)
   const identity = originIdentity(owner.turnId, input.stepId)
   if (input.mode === "created") {
     const prior = await readRows(client, identity.idempotencyKey)
-    if (prior.length !== 0) throw unconfirmed()
+    if (prior.length !== 0) throw unconfirmed("existing_record")
     const inserted = await client.query<{ id: string }>(`INSERT INTO "agent_outbox" ("id","topic","aggregateId","idempotencyKey","payload")
       VALUES ($1,$2,$3,$4,$5::jsonb) ON CONFLICT ("idempotencyKey") DO NOTHING RETURNING "id"`,
     [identity.id, ACTIVE_REVIEWED_FILL_STEP_ORIGIN_TOPIC, owner.sessionId, identity.idempotencyKey, JSON.stringify(origin)])
-    if (inserted.rowCount !== 1 || inserted.rows.length !== 1 || inserted.rows[0]?.id !== identity.id) throw unconfirmed()
+    if (inserted.rowCount !== 1 || inserted.rows.length !== 1 || inserted.rows[0]?.id !== identity.id) throw unconfirmed("insert")
   }
   const saved = await readActiveReviewedFillStepOriginWithClient(client, { ...scope(owner, input.stepId) })
-  if (!saved || !sameCurrentOrigin(saved.origin, origin)) throw unconfirmed()
+  if (!saved || !sameCurrentOrigin(saved.origin, origin)) throw unconfirmed("readback")
   return saved
 }
 
@@ -95,11 +96,11 @@ async function readRows(client: Client, key: string): Promise<Row[]> {
   return result.rows
 }
 
-async function readLockedRoot(client: Client, owner: TurnExecutionOwnerFence, turn: LockedReviewedFillTurn): Promise<Row | null> {
+async function readLockedRoot(client: Client, owner: TurnExecutionOwnerFence, turn: LockedReviewedFillTurn): Promise<Row> {
   if (turn.id !== owner.turnId || turn.sessionId !== owner.sessionId || turn.userId !== owner.userId || turn.source !== "user"
     || turn.executionMode !== "canonical_task_graph" || turn.rootTaskId !== owner.rootTaskId || turn.status !== "in_progress"
     || turn.completedAt != null || turn.error != null || turn.leaseOwnerId !== owner.ownerId || turn.leaseVersion !== owner.leaseVersion
-    || !nonnegative(turn.revision) || !validId(owner.rootTaskId)) return null
+    || !nonnegative(turn.revision) || !validId(owner.rootTaskId)) throw unconfirmed("turn_scope")
   const turns = await client.query<Row>(`SELECT root."id",root."status",root."role",root."taskType",root."depth",root."parentTaskId",
       root."attemptCount",root."leaseOwner",root."leaseExpiresAt",root."absoluteDeadlineAt",root."interruptRequestedAt",
       root."failureReason",root."completedAt",root."closedAt",root."nextAttemptAt",root."result",
@@ -118,11 +119,11 @@ async function readLockedRoot(client: Client, owner: TurnExecutionOwnerFence, tu
   if (turns.rows.length !== 1 || !row || row.id !== owner.rootTaskId || row.role !== "orchestrator" || row.taskType !== "root"
     || row.depth !== 0 || row.parentTaskId !== null || row.status !== "running" || row.attemptCount !== 1
     || row.leaseOwner !== owner.ownerId || row.interruptRequestedAt != null || row.failureReason != null || row.completedAt != null
-    || row.closedAt != null || row.nextAttemptAt != null) return null
+    || row.closedAt != null || row.nextAttemptAt != null) throw unconfirmed("root_scope")
   const turnStarted = iso(turn.leaseStartedAt), rootTurnStarted = iso(row.leaseStartedAt)
   const turnExpires = iso(turn.leaseExpiresAt), rootExpires = iso(row.turnLeaseExpiresAt), rootLeaseExpires = iso(row.leaseExpiresAt)
   if (!turnStarted || !turnExpires || turnStarted !== rootTurnStarted || turnExpires !== rootExpires || turnExpires !== rootLeaseExpires
-    || turn.leaseExpiresAt === null || (row.absoluteDeadlineAt !== null && !iso(row.absoluteDeadlineAt))) return null
+    || turn.leaseExpiresAt === null || (row.absoluteDeadlineAt !== null && !iso(row.absoluteDeadlineAt))) throw unconfirmed("root_lease")
   return { ...row, turnLeaseStartedAt: turnStarted, turnLeaseExpiresAt: turnExpires, rootLeaseExpiresAt: rootLeaseExpires }
 }
 
@@ -192,4 +193,9 @@ const MAX_SEQUENCE = 9_223_372_036_854_775_807n
 function sequence(value: unknown): value is string { return typeof value === "string" && /^(0|[1-9]\d{0,18})$/.test(value) && BigInt(value) <= MAX_SEQUENCE }
 function iso(value: unknown): string | null { const date = value instanceof Date ? value : typeof value === "string" ? new Date(value) : null; return date && Number.isFinite(date.getTime()) ? date.toISOString() : null }
 function validIso(value: unknown): value is string { return typeof value === "string" && iso(value) === value }
-function unconfirmed(): Error { const error = new Error("active_reviewed_fill_step_origin_unconfirmed"); error.name = "TurnEnginePersistenceConflict"; return error }
+function unconfirmed(stage: OriginDiagnosticStage): Error {
+  const error = new Error("active_reviewed_fill_step_origin_unconfirmed")
+  error.name = "TurnEnginePersistenceConflict"
+  Object.defineProperty(error, "activeReviewedFillStepOriginDiagnostic", { value: `active_reviewed_fill_origin_${stage}_invalid` })
+  return error
+}

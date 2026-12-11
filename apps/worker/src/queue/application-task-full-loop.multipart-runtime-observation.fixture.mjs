@@ -16,6 +16,13 @@ const CATEGORIES = new Map([
 const STEP_START_CATEGORIES = new Map([[
   "active_reviewed_fill_step_origin_unconfirmed", "active_reviewed_fill_step_origin_unconfirmed",
 ]])
+const STEP_START_ORIGIN_DIAGNOSTICS = new Set([
+  "active_reviewed_fill_origin_input_scope_invalid", "active_reviewed_fill_origin_turn_scope_invalid",
+  "active_reviewed_fill_origin_root_scope_invalid", "active_reviewed_fill_origin_root_lease_invalid",
+  "active_reviewed_fill_origin_application_scope_invalid", "active_reviewed_fill_origin_prior_wait_invalid",
+  "active_reviewed_fill_origin_lease_window_invalid", "active_reviewed_fill_origin_existing_record_invalid",
+  "active_reviewed_fill_origin_insert_invalid", "active_reviewed_fill_origin_readback_invalid",
+])
 const SQLSTATES = new Map([
   ["23503", "database_foreign_key_conflict"], ["23505", "database_unique_conflict"],
   ["40001", "database_serialization_failure"], ["40P01", "database_deadlock"],
@@ -28,6 +35,10 @@ function categoryOf(value, stepStart = false) {
   if (typeof code === "string" && CATEGORIES.has(code)) return CATEGORIES.get(code)
   const message = value instanceof Error ? value.message : typeof value === "string" ? value : undefined
   if (stepStart && value instanceof Error && value.name === "TurnEnginePersistenceConflict") {
+    const diagnostic = Object.getOwnPropertyDescriptor(value, "activeReviewedFillStepOriginDiagnostic")
+    if (diagnostic && !diagnostic.enumerable && "value" in diagnostic && typeof diagnostic.value === "string") {
+      if (STEP_START_ORIGIN_DIAGNOSTICS.has(diagnostic.value)) return diagnostic.value
+    }
     return STEP_START_CATEGORIES.get(message) ?? "persistence_conflict"
   }
   return CATEGORIES.get(message) ?? "unknown"

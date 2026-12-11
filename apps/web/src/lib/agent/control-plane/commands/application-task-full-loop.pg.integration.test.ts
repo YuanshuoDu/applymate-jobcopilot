@@ -4635,7 +4635,13 @@ function multipartRuntimeObservationProjection(lines: readonly string[] | undefi
     "cognitive_agenda_resume_fence_invalid", "turn_execution_failed", "lease_not_available", "lease_lost", "persistence_conflict",
     "database_foreign_key_conflict", "database_unique_conflict", "database_serialization_failure", "database_deadlock",
     "database_lock_unavailable", "database_query_cancelled"]
-  const stepStartCategories = [...categories, "active_reviewed_fill_step_origin_unconfirmed"]
+  const stepStartCategories = [...categories, "active_reviewed_fill_step_origin_unconfirmed",
+    "active_reviewed_fill_origin_input_scope_invalid", "active_reviewed_fill_origin_turn_scope_invalid",
+    "active_reviewed_fill_origin_root_scope_invalid", "active_reviewed_fill_origin_root_lease_invalid",
+    "active_reviewed_fill_origin_application_scope_invalid",
+    "active_reviewed_fill_origin_prior_wait_invalid", "active_reviewed_fill_origin_lease_window_invalid",
+    "active_reviewed_fill_origin_existing_record_invalid", "active_reviewed_fill_origin_insert_invalid",
+    "active_reviewed_fill_origin_readback_invalid"]
   const fillPreparations = ["not_observed", "resume_only", "available", "unavailable", "other"]
   const startSteps = ["not_called", "entered", "returned", "threw", "unavailable"]
   const observations: Array<{ phase: string; outcome: string; category: string; fillPreparation?: string; startStep?: string; startStepCategory?: string }> = []
@@ -4707,6 +4713,13 @@ describe("multipart runtime observation projection", () => {
     expect(multipartRuntimeObservationProjection(emitted)).toEqual({ state: "observed", observations: [{
       phase: "canonical_execute", outcome: "returned_failure", category: "turn_execution_failed",
       fillPreparation: "resume_only", startStep: "threw", startStepCategory: "active_reviewed_fill_step_origin_unconfirmed",
+    }] })
+    const detailedOrigin = multipartRuntimeObservationProjection([MULTIPART_RUNTIME_OBSERVATION_PREFIX + JSON.stringify({
+      phase: "canonical_execute", outcome: "returned_failure", category: "turn_execution_failed",
+      fillPreparation: "resume_only", startStep: "threw", startStepCategory: "active_reviewed_fill_origin_root_scope_invalid",
+    })])
+    expect(detailedOrigin).toMatchObject({ state: "observed", observations: [{
+      startStep: "threw", startStepCategory: "active_reviewed_fill_origin_root_scope_invalid",
     }] })
     const unknownStepCategory = multipartRuntimeObservationProjection([MULTIPART_RUNTIME_OBSERVATION_PREFIX + JSON.stringify({
       phase: "canonical_execute", outcome: "returned_failure", category: "turn_execution_failed",

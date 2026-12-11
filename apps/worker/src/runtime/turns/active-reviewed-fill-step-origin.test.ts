@@ -166,6 +166,19 @@ describe("active reviewed Fill Step origin", () => {
     expect(fake.calls.some(call => call.sql.startsWith('INSERT INTO "agent_outbox"'))).toBe(false)
   })
 
+  it("keeps the rejection unchanged while attaching only a fixed non-enumerable stage", async () => {
+    const fake = client({ rootRows: [] })
+    let caught: unknown
+    try { await retainActiveReviewedFillStepOriginWithClient({ client: fake.client, ...write, mode: "created" }) }
+    catch (error) { caught = error }
+    expect(caught).toMatchObject({ name: "TurnEnginePersistenceConflict", message: "active_reviewed_fill_step_origin_unconfirmed" })
+    if (!(caught instanceof Error)) throw new Error("expected persistence conflict")
+    const diagnostic = Object.getOwnPropertyDescriptor(caught, "activeReviewedFillStepOriginDiagnostic")
+    expect(diagnostic).toMatchObject({ value: "active_reviewed_fill_origin_root_scope_invalid", enumerable: false })
+    expect(JSON.stringify(caught)).not.toContain("activeReviewedFillStepOriginDiagnostic")
+    expect(fake.calls.some(call => call.sql.startsWith('INSERT INTO "agent_outbox"'))).toBe(false)
+  })
+
   it("rejects malformed or absent reviewed source and refuses a conflicting preexisting origin", async () => {
     const absent = client()
     await expect(retainActiveReviewedFillStepOriginWithClient({ client: absent.client, ...write,
