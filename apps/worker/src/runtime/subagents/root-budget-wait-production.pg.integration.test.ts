@@ -248,7 +248,9 @@ describePg("restricted Root Wait discovery on disposable PostgreSQL", () => {
   })
 
   it("denies non-scanner function execution and rejects a GUC-only owner mismatch in tenant revalidation", async () => {
-    const first = await seed("one"), second = await seed("two")
+    const first = await seed("one"), second = await seed("two"), positive = await seed("z", "ready")
+    await pool!.query(`UPDATE public.agent_root_budget_waits SET "status" = 'waiting', "matchedTaskIds" = '[]'::jsonb,
+      "errorCode" = NULL, "result" = NULL, "resolvedAt" = NULL WHERE "id" = $1`, [positive.waitId])
     await candidateConnection(async client => {
       await expect(client.query("SELECT * FROM root_wait_discovery.claim_page(1)")).rejects.toMatchObject({ code: "42501" })
       await expect(client.query("SELECT * FROM root_wait_discovery.complete_candidate(NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)"))
@@ -266,6 +268,30 @@ describePg("restricted Root Wait discovery on disposable PostgreSQL", () => {
         await client.query("ROLLBACK").catch(() => undefined)
         throw error
       }
+    })
+
+    const positivePool: RootBudgetWaitPool = { async connect() {
+      const client = await candidatePool!.connect()
+      await client.query("SET ROLE applymate_candidate")
+      await client.query("SELECT set_config('app.user_id', $1, false)", [positive.userId])
+      return client
+    } }
+    const positiveCandidate: RootBudgetWaitDiscoveredCandidate = { delivery: "fresh", protocolVersion: 1,
+      waitId: positive.waitId, discoverySequence: positive.discoverySequence, userId: positive.userId, sessionId: positive.sessionId,
+      turnId: positive.turnId, rootTaskId: positive.rootTaskId, stepId: positive.stepId }
+    await expect(resolveRootBudgetWait({ pool: positivePool, userId: positive.userId, sessionId: positive.sessionId,
+      waitId: positive.waitId, expectedCandidate: positiveCandidate, now: new Date() })).resolves.toMatchObject({ status: "ready", dispatched: false })
+    const resolved = await pool!.query<{ status: string; matchedTaskIds: unknown }>(`SELECT "status", "matchedTaskIds"
+      FROM public.agent_root_budget_waits WHERE "id" = $1`, [positive.waitId])
+    expect(resolved.rows).toEqual([{ status: "ready", matchedTaskIds: [positive.targetTaskId] }])
+
+    await candidateConnection(async client => {
+      await client.query("SELECT set_config('app.user_id', $1, false)", [positive.userId])
+      await expect(client.query(`UPDATE public.agent_root_budget_waits SET "protocolVersion" = 2 WHERE "id" = $1`, [positive.waitId]))
+        .rejects.toMatchObject({ code: "42501" })
+      const crossTenant = await client.query(`UPDATE public.agent_root_budget_waits SET "suspendedAt" = clock_timestamp()
+        WHERE "id" = $1 RETURNING "id"`, [first.waitId])
+      expect(crossTenant.rows).toEqual([])
     })
 
     const scopedPool: RootBudgetWaitPool = { async connect() {
@@ -331,6 +357,10 @@ describePg("restricted Root Wait discovery on disposable PostgreSQL", () => {
   })
 
   it("fails closed on candidate policy/ACL, function, trigger, and Wait-table ownership drift", async () => {
+    const fixture = await seed("one"), foreign = await seed("two")
+    const restoreUserIsolationPolicy = () => pool!.query(`ALTER POLICY agent_root_budget_waits_user_isolation
+      ON public.agent_root_budget_waits USING ("userId" = NULLIF(current_setting('app.user_id', true), ''))
+      WITH CHECK ("userId" = NULLIF(current_setting('app.user_id', true), ''))`)
     const claim = "root_wait_discovery.claim_page(integer)"
     await pool!.query(`ALTER FUNCTION ${claim} SET search_path = public, pg_catalog`)
     expect(await discovery.verify()).toBe(false)
@@ -352,6 +382,44 @@ describePg("restricted Root Wait discovery on disposable PostgreSQL", () => {
     await pool!.query(`ALTER POLICY agent_root_budget_wait_discovery_select ON public.agent_root_budget_waits TO PUBLIC`)
     expect(await discovery.verify()).toBe(false)
     await pool!.query(`ALTER POLICY agent_root_budget_wait_discovery_select ON public.agent_root_budget_waits TO ${quoteIdent(DEFINER_ROLE)}`)
+
+    await candidateConnection(async client => {
+      await client.query("BEGIN")
+      try {
+        await client.query("SELECT set_config('app.user_id', '', true)")
+        const rows = await client.query(`SELECT "id" FROM public.agent_root_budget_waits WHERE "id" = $1`, [fixture.waitId])
+        expect(rows.rows).toEqual([])
+        await client.query("ROLLBACK")
+      } catch (error: unknown) {
+        await client.query("ROLLBACK").catch(() => undefined)
+        throw error
+      }
+    })
+
+    await pool!.query(`ALTER POLICY agent_root_budget_waits_user_isolation ON public.agent_root_budget_waits
+      USING (("userId" = NULLIF(current_setting('app.user_id', true), '')) OR TRUE)
+      WITH CHECK ("userId" = NULLIF(current_setting('app.user_id', true), ''))`)
+    try {
+      expect(await discovery.verify()).toBe(false)
+      await candidateConnection(async client => {
+        await client.query("BEGIN")
+        try {
+          await client.query("SELECT set_config('app.user_id', $1, true)", [fixture.userId])
+          const visible = await client.query<{ id: string }>(`SELECT "id" FROM public.agent_root_budget_waits
+            WHERE "id" = ANY($1::text[]) ORDER BY "id"`, [[fixture.waitId, foreign.waitId]])
+          expect(visible.rows.map(row => row.id)).toEqual([fixture.waitId, foreign.waitId].sort())
+          await client.query("ROLLBACK")
+        } catch (error: unknown) {
+          await client.query("ROLLBACK").catch(() => undefined)
+          throw error
+        }
+      })
+    } finally { await restoreUserIsolationPolicy() }
+
+    await pool!.query(`ALTER POLICY agent_root_budget_waits_user_isolation ON public.agent_root_budget_waits
+      USING ("userId" = current_setting('app.user_id', true)) WITH CHECK ("userId" = current_setting('app.user_id', true))`)
+    try { expect(await discovery.verify()).toBe(false) }
+    finally { await restoreUserIsolationPolicy() }
 
     await pool!.query(`CREATE POLICY root_wait_discovery_candidate_permissive ON public.agent_root_budget_waits
       FOR SELECT TO applymate_candidate USING (TRUE)`)

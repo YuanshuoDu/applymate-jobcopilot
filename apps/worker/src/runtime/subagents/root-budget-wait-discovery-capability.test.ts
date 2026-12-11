@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest"
 
+import { CAPABILITY_SQL } from "./root-budget-wait-discovery-capability-sql.js"
 import { postgresRootBudgetWaitDiscovery } from "./root-budget-wait-discovery-capability.js"
 
 const token = "123e4567-e89b-42d3-a456-426614174000"
@@ -39,6 +40,12 @@ function pools(options: { scanner?: Record<string, unknown>; candidate?: Record<
 }
 
 describe("Root budget Wait restricted discovery capability", () => {
+  it("keeps the catalog capability SQL syntactically complete", () => {
+    expect(CAPABILITY_SQL).not.toMatch(/\bAS\s+column\b/i)
+    expect(CAPABILITY_SQL).toContain("SELECT relation.oid, relation.relowner, relation.relrowsecurity, relation.relacl, relation.relkind")
+    expect(CAPABILITY_SQL).toContain("has_any_column_privilege((SELECT oid FROM scanner), relation.oid, 'REFERENCES')))\n")
+  })
+
   it("validates the actual private login, role graph, exact ACL, RLS policy, and same database server", async () => {
     const f = pools(), discovery = postgresRootBudgetWaitDiscovery(f.scanner as never, f.candidate as never)
     await expect(discovery.verify()).resolves.toBe(true)

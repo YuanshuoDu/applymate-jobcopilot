@@ -5,7 +5,7 @@ export const CAPABILITY_SQL = `WITH scanner AS (
   ), candidate AS (
     SELECT role.oid FROM pg_catalog.pg_roles AS role WHERE role.rolname = 'applymate_candidate'
   ), wait_relation AS (
-    SELECT relation.oid, relation.relowner, relation.relrowsecurity
+    SELECT relation.oid, relation.relowner, relation.relrowsecurity, relation.relacl, relation.relkind
     FROM pg_catalog.pg_class AS relation WHERE relation.oid = 'public.agent_root_budget_waits'::regclass
   ), discovery_schema AS (
     SELECT schema.oid, schema.nspowner, schema.nspacl
@@ -87,8 +87,8 @@ export const CAPABILITY_SQL = `WITH scanner AS (
           AND pg_catalog.pg_get_expr(policy.polwithcheck, policy.polrelid) = 'true')
         OR (relation.relname = 'wait_sequences' AND policy.polname = 'root_wait_discovery_wait_sequence_candidate_read'
           AND policy.polcmd = 'r' AND policy.polroles = ARRAY[(SELECT oid FROM candidate)]::oid[]
-          AND pg_catalog.regexp_replace(pg_catalog.pg_get_expr(policy.polqual, policy.polrelid), '[[:space:]()]', '', 'g')
-            = 'user_id=NULLIF(current_setting(''app.user_id''::text,true),''''::text)'
+          AND pg_catalog.regexp_replace(pg_catalog.pg_get_expr(policy.polqual, policy.polrelid), '[[:space:]]', '', 'g')
+            = '(user_id=NULLIF(current_setting(''app.user_id''::text,true),''''::text))'
           AND policy.polwithcheck IS NULL)))
       FROM pg_catalog.pg_policy AS policy JOIN discovery_schema AS schema ON schema.oid = (SELECT oid FROM discovery_schema)
       JOIN pg_catalog.pg_class AS relation ON relation.oid = policy.polrelid AND relation.relnamespace = schema.oid
@@ -107,10 +107,10 @@ export const CAPABILITY_SQL = `WITH scanner AS (
           AND pg_catalog.pg_get_expr(policy.polqual, policy.polrelid) = 'true' AND policy.polwithcheck IS NULL)
         OR (policy.polname = 'agent_root_budget_waits_user_isolation' AND policy.polcmd = '*'
           AND policy.polroles = ARRAY[0::oid]
-          AND pg_catalog.regexp_replace(pg_catalog.pg_get_expr(policy.polqual, policy.polrelid), '[[:space:]()]', '', 'g') =
-            '"userId"=NULLIF(current_setting(''app.user_id''::text,true),''''::text)'
-          AND pg_catalog.regexp_replace(pg_catalog.pg_get_expr(policy.polwithcheck, policy.polrelid), '[[:space:]()]', '', 'g') =
-            '"userId"=NULLIF(current_setting(''app.user_id''::text,true),''''::text)')))
+          AND pg_catalog.regexp_replace(pg_catalog.pg_get_expr(policy.polqual, policy.polrelid), '[[:space:]]', '', 'g') =
+            '("userId"=NULLIF(current_setting(''app.user_id''::text,true),''''::text))'
+          AND pg_catalog.regexp_replace(pg_catalog.pg_get_expr(policy.polwithcheck, policy.polrelid), '[[:space:]]', '', 'g') =
+            '("userId"=NULLIF(current_setting(''app.user_id''::text,true),''''::text))')))
       AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_policy AS extra
         WHERE extra.polrelid = (SELECT oid FROM wait_relation)
           AND NOT ((extra.polname = 'agent_root_budget_wait_discovery_select' AND extra.polcmd = 'r'
@@ -118,10 +118,10 @@ export const CAPABILITY_SQL = `WITH scanner AS (
             AND pg_catalog.pg_get_expr(extra.polqual, extra.polrelid) = 'true' AND extra.polwithcheck IS NULL)
           OR (extra.polname = 'agent_root_budget_waits_user_isolation' AND extra.polcmd = '*'
             AND extra.polpermissive AND extra.polroles = ARRAY[0::oid]
-            AND pg_catalog.regexp_replace(pg_catalog.pg_get_expr(extra.polqual, extra.polrelid), '[[:space:]()]', '', 'g') =
-              '"userId"=NULLIF(current_setting(''app.user_id''::text,true),''''::text)'
-            AND pg_catalog.regexp_replace(pg_catalog.pg_get_expr(extra.polwithcheck, extra.polrelid), '[[:space:]()]', '', 'g') =
-              '"userId"=NULLIF(current_setting(''app.user_id''::text,true),''''::text)')))
+            AND pg_catalog.regexp_replace(pg_catalog.pg_get_expr(extra.polqual, extra.polrelid), '[[:space:]]', '', 'g') =
+              '("userId"=NULLIF(current_setting(''app.user_id''::text,true),''''::text))'
+            AND pg_catalog.regexp_replace(pg_catalog.pg_get_expr(extra.polwithcheck, extra.polrelid), '[[:space:]]', '', 'g') =
+              '("userId"=NULLIF(current_setting(''app.user_id''::text,true),''''::text))')))
       FROM pg_catalog.pg_policy AS policy JOIN wait_relation AS relation ON relation.oid = policy.polrelid) AS "waitPolicyExact",
     (SELECT relation.relowner = (SELECT oid FROM definer) AND relation.relkind = 'S'
       AND (SELECT count(*) = 1 FROM pg_catalog.pg_class AS only_sequence
@@ -145,11 +145,11 @@ export const CAPABILITY_SQL = `WITH scanner AS (
       FROM pg_catalog.pg_trigger AS trigger JOIN wait_relation AS relation ON relation.oid = trigger.tgrelid
       WHERE NOT trigger.tgisinternal) AS "waitTriggerExact",
     NOT has_table_privilege((SELECT oid FROM definer), 'public.agent_root_budget_waits'::regclass, 'SELECT')
-      AND (SELECT count(*) = 10 AND pg_catalog.bool_and(column.attname = ANY(ARRAY['id', 'userId', 'sessionId', 'turnId', 'rootTaskId',
+      AND (SELECT count(*) = 10 AND pg_catalog.bool_and(attribute_info.attname = ANY(ARRAY['id', 'userId', 'sessionId', 'turnId', 'rootTaskId',
         'stepId', 'status', 'suspendedAt', 'consumedAt', 'protocolVersion']::name[]))
-        FROM pg_catalog.pg_attribute AS column WHERE column.attrelid = 'public.agent_root_budget_waits'::regclass
-          AND column.attnum > 0 AND NOT column.attisdropped
-          AND has_column_privilege((SELECT oid FROM definer), column.attrelid, column.attname, 'SELECT'))
+        FROM pg_catalog.pg_attribute AS attribute_info WHERE attribute_info.attrelid = 'public.agent_root_budget_waits'::regclass
+          AND attribute_info.attnum > 0 AND NOT attribute_info.attisdropped
+          AND has_column_privilege((SELECT oid FROM definer), attribute_info.attrelid, attribute_info.attname, 'SELECT'))
       AND NOT has_table_privilege((SELECT oid FROM definer), 'public.agent_root_budget_waits'::regclass, 'UPDATE')
       AND NOT has_table_privilege((SELECT oid FROM definer), 'public.agent_root_budget_waits'::regclass, 'INSERT')
       AND NOT has_table_privilege((SELECT oid FROM definer), 'public.agent_root_budget_waits'::regclass, 'DELETE')
@@ -169,13 +169,14 @@ export const CAPABILITY_SQL = `WITH scanner AS (
       AND NOT EXISTS (SELECT 1 FROM pg_catalog.aclexplode(COALESCE(relation.relacl, pg_catalog.acldefault('r', relation.relowner))) AS acl
         WHERE acl.grantee NOT IN (relation.relowner, (SELECT oid FROM candidate))
           OR (acl.grantee = (SELECT oid FROM candidate) AND (acl.privilege_type NOT IN ('SELECT', 'INSERT') OR acl.is_grantable)))
-      AND (SELECT count(*) = 8 AND pg_catalog.bool_and(column.attname = ANY(ARRAY['matchedTaskIds', 'status', 'errorCode', 'result',
+      AND (SELECT count(*) = 8 AND pg_catalog.bool_and(attribute_info.attname = ANY(ARRAY['matchedTaskIds', 'status', 'errorCode', 'result',
         'updatedAt', 'resolvedAt', 'suspendedAt', 'consumedAt']::name[]))
-        FROM pg_catalog.pg_attribute AS column WHERE column.attrelid = relation.oid AND column.attnum > 0 AND NOT column.attisdropped
-          AND has_column_privilege((SELECT oid FROM candidate), column.attrelid, column.attname, 'UPDATE'))
-      AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute AS column
-        CROSS JOIN LATERAL pg_catalog.aclexplode(column.attacl) AS acl
-        WHERE column.attrelid = relation.oid AND (acl.grantee NOT IN (relation.relowner, (SELECT oid FROM definer), (SELECT oid FROM candidate))
+        FROM pg_catalog.pg_attribute AS attribute_info WHERE attribute_info.attrelid = relation.oid
+          AND attribute_info.attnum > 0 AND NOT attribute_info.attisdropped
+          AND has_column_privilege((SELECT oid FROM candidate), attribute_info.attrelid, attribute_info.attname, 'UPDATE'))
+      AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute AS attribute_info
+        CROSS JOIN LATERAL pg_catalog.aclexplode(attribute_info.attacl) AS acl
+        WHERE attribute_info.attrelid = relation.oid AND (acl.grantee NOT IN (relation.relowner, (SELECT oid FROM definer), (SELECT oid FROM candidate))
           OR (acl.grantee = (SELECT oid FROM definer) AND (acl.privilege_type <> 'SELECT' OR acl.is_grantable))
           OR (acl.grantee = (SELECT oid FROM candidate) AND (acl.privilege_type <> 'UPDATE' OR acl.is_grantable))))
       FROM wait_relation AS relation) AS "candidateWaitAclExact",
@@ -207,7 +208,7 @@ export const CAPABILITY_SQL = `WITH scanner AS (
             OR has_any_column_privilege((SELECT oid FROM scanner), relation.oid, 'SELECT')
             OR has_any_column_privilege((SELECT oid FROM scanner), relation.oid, 'INSERT')
             OR has_any_column_privilege((SELECT oid FROM scanner), relation.oid, 'UPDATE')
-            OR has_any_column_privilege((SELECT oid FROM scanner), relation.oid, 'REFERENCES'))
+            OR has_any_column_privilege((SELECT oid FROM scanner), relation.oid, 'REFERENCES')))
       AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_proc AS function
         JOIN pg_catalog.pg_namespace AS schema ON schema.oid = function.pronamespace
         WHERE schema.nspname NOT IN ('pg_catalog', 'information_schema') AND function.prosecdef
