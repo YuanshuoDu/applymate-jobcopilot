@@ -110,6 +110,15 @@ type ScheduledPrepareDiagnostic = {
   readSnapshot?: () => Promise<Record<string, unknown>>
 }
 let activeScheduledPrepareDiagnostic: ScheduledPrepareDiagnostic | undefined
+type ScheduledPrepareChildModules = {
+  childRuntime: typeof import("./production-child-runtime.js")
+  childStore: typeof import("./pg-store.js")
+  childManager: typeof import("./manager.js")
+  childRunner: typeof import("../../queue/subagent-pause-dispatch.js")
+  childQueue: typeof import("../../queue/subagent-queue.js")
+  dispatchIdentity: typeof import("./dispatch-identity.js")
+}
+let scheduledPrepareChildModules: ScheduledPrepareChildModules | undefined
 
 afterEach(async () => {
   const diagnostic = activeScheduledPrepareDiagnostic
@@ -293,7 +302,16 @@ describeWithServices("scheduled automation TaskGraph continuation on disposable 
     const prismaUrl = new URL(databaseUrl!)
     prismaUrl.searchParams.set("application_name", prismaApplicationName)
     process.env.DATABASE_URL = prismaUrl.toString()
-  })
+    // Load the overlapping Worker module graph once outside each 5s scenario; parallel Vite imports can stall.
+    scheduledPrepareChildModules = {
+      childRuntime: await import("./production-child-runtime.js"),
+      childStore: await import("./pg-store.js"),
+      childManager: await import("./manager.js"),
+      childRunner: await import("../../queue/subagent-pause-dispatch.js"),
+      childQueue: await import("../../queue/subagent-queue.js"),
+      dispatchIdentity: await import("./dispatch-identity.js"),
+    }
+  }, 30_000)
 
   it("loads the Web route through the Worker Vitest alias", async () => {
     const route = await vi.importActual<{ POST(request: Request): Promise<Response> }>(scheduledPipelineRoutePath)
@@ -1558,10 +1576,8 @@ describeWithServices("scheduled automation TaskGraph continuation on disposable 
         .rejects.toMatchObject({ code: "scheduled_prepare_graph_mismatch" })
 
       markPhase("prepare_child_runtime_setup")
-      const [childRuntime, childStore, childManager, childRunner, childQueue, dispatchIdentity] = await Promise.all([
-        import("./production-child-runtime.js"), import("./pg-store.js"), import("./manager.js"),
-        import("../../queue/subagent-pause-dispatch.js"), import("../../queue/subagent-queue.js"), import("./dispatch-identity.js"),
-      ])
+      if (!scheduledPrepareChildModules) throw new Error("Scheduled Prepare worker modules were not initialized")
+      const { childRuntime, childStore, childManager, childRunner, childQueue, dispatchIdentity } = scheduledPrepareChildModules
       const profile: ModelAdapter["profile"] = {
         provider: "fixture", model: "scheduled-prepare-integration", nativeTools: true, structuredOutput: true, streaming: true,
         continuationCursor: false, supportsParallelTools: false, supportsStreamingToolArgs: false, supportsReasoningSummary: false,
