@@ -4635,6 +4635,7 @@ function multipartRuntimeObservationProjection(lines: readonly string[] | undefi
     "cognitive_agenda_resume_fence_invalid", "turn_execution_failed", "lease_not_available", "lease_lost", "persistence_conflict",
     "database_foreign_key_conflict", "database_unique_conflict", "database_serialization_failure", "database_deadlock",
     "database_lock_unavailable", "database_query_cancelled"]
+  const stepStartCategories = [...categories, "active_reviewed_fill_step_origin_unconfirmed"]
   const fillPreparations = ["not_observed", "resume_only", "available", "unavailable", "other"]
   const startSteps = ["not_called", "entered", "returned", "threw", "unavailable"]
   const observations: Array<{ phase: string; outcome: string; category: string; fillPreparation?: string; startStep?: string; startStepCategory?: string }> = []
@@ -4650,7 +4651,8 @@ function multipartRuntimeObservationProjection(lines: readonly string[] | undefi
         || typeof row.category !== "string" || !categories.includes(row.category)
         || stagedShape && (typeof row.fillPreparation !== "string" || !fillPreparations.includes(row.fillPreparation)
           || typeof row.startStep !== "string" || !startSteps.includes(row.startStep)
-          || typeof row.startStepCategory !== "string" || !(row.startStepCategory === "none" || categories.includes(row.startStepCategory)))) return { state: "invalid" as const }
+          || typeof row.startStepCategory !== "string" || !(row.startStepCategory === "none"
+            || row.startStep === "threw" && stepStartCategories.includes(row.startStepCategory)))) return { state: "invalid" as const }
       observations.push({ phase: row.phase, outcome: row.outcome, category: row.category,
         ...(stagedShape ? { fillPreparation: row.fillPreparation as string, startStep: row.startStep as string,
           startStepCategory: row.startStepCategory as string } : {}) })
@@ -4696,6 +4698,26 @@ describe("multipart runtime observation projection", () => {
     })}`])
     expect(staged).toEqual({ state: "observed", observations: [{ phase: "canonical_execute", outcome: "returned_failure",
       category: "turn_execution_failed", fillPreparation: "resume_only", startStep: "not_called", startStepCategory: "none" }] })
+    const emitted: string[] = []
+    const originFailure = MULTIPART_RUNTIME_OBSERVATION_PREFIX + JSON.stringify({
+      phase: "canonical_execute", outcome: "returned_failure", category: "turn_execution_failed",
+      fillPreparation: "resume_only", startStep: "threw", startStepCategory: "active_reviewed_fill_step_origin_unconfirmed",
+    })
+    captureMultipartRuntimeObservationLine(emitted, originFailure)
+    expect(multipartRuntimeObservationProjection(emitted)).toEqual({ state: "observed", observations: [{
+      phase: "canonical_execute", outcome: "returned_failure", category: "turn_execution_failed",
+      fillPreparation: "resume_only", startStep: "threw", startStepCategory: "active_reviewed_fill_step_origin_unconfirmed",
+    }] })
+    const unknownStepCategory = multipartRuntimeObservationProjection([MULTIPART_RUNTIME_OBSERVATION_PREFIX + JSON.stringify({
+      phase: "canonical_execute", outcome: "returned_failure", category: "turn_execution_failed",
+      fillPreparation: "resume_only", startStep: "threw", startStepCategory: "private failure details",
+    })])
+    expect(unknownStepCategory).toEqual({ state: "invalid" })
+    const misplacedCategory = multipartRuntimeObservationProjection([MULTIPART_RUNTIME_OBSERVATION_PREFIX + JSON.stringify({
+      phase: "canonical_execute", outcome: "returned_failure", category: "active_reviewed_fill_step_origin_unconfirmed",
+      fillPreparation: "resume_only", startStep: "threw", startStepCategory: "none",
+    })])
+    expect(misplacedCategory).toEqual({ state: "invalid" })
     const invalid = multipartRuntimeObservationProjection([`REVIEWED_MULTIPART_RUNTIME_OBSERVATION ${JSON.stringify({
       phase: "canonical_execute", outcome: "returned_failure", category: "turn_execution_failed",
       fillPreparation: "resume_only", startStep: "not_called", startStepCategory: "none", rootTaskId: "private-id",

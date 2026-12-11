@@ -12,20 +12,24 @@ const CATEGORIES = new Map([
   ["turn_execution_failed", "turn_execution_failed"],
   ["lease_not_available", "lease_not_available"], ["lease_lost", "lease_lost"],
   ["persistence_conflict", "persistence_conflict"],
-  ["active_reviewed_fill_step_origin_unconfirmed", "active_reviewed_fill_step_origin_unconfirmed"],
 ])
+const STEP_START_CATEGORIES = new Map([[
+  "active_reviewed_fill_step_origin_unconfirmed", "active_reviewed_fill_step_origin_unconfirmed",
+]])
 const SQLSTATES = new Map([
   ["23503", "database_foreign_key_conflict"], ["23505", "database_unique_conflict"],
   ["40001", "database_serialization_failure"], ["40P01", "database_deadlock"],
   ["55P03", "database_lock_unavailable"], ["57014", "database_query_cancelled"],
 ])
 
-function categoryOf(value) {
+function categoryOf(value, stepStart = false) {
   const code = value && typeof value === "object" ? value.code : undefined
   if (typeof code === "string" && SQLSTATES.has(code)) return SQLSTATES.get(code)
   if (typeof code === "string" && CATEGORIES.has(code)) return CATEGORIES.get(code)
   const message = value instanceof Error ? value.message : typeof value === "string" ? value : undefined
-  if (value instanceof Error && value.name === "TurnEnginePersistenceConflict") return CATEGORIES.get(message) ?? "persistence_conflict"
+  if (stepStart && value instanceof Error && value.name === "TurnEnginePersistenceConflict") {
+    return STEP_START_CATEGORIES.get(message) ?? "persistence_conflict"
+  }
   return CATEGORIES.get(message) ?? "unknown"
 }
 
@@ -95,7 +99,7 @@ export function createMultipartRuntimeObservation({ expectedUserId, emit }) {
             if (exact) startStep = "returned"
             return result
           } catch (error) {
-            if (exact) { startStep = "threw"; startStepCategory = categoryOf(error) }
+            if (exact) { startStep = "threw"; startStepCategory = categoryOf(error, true) }
             throw error
           }
         }
