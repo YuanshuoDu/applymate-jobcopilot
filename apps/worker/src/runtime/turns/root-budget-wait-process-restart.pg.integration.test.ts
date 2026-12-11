@@ -285,13 +285,14 @@ type TerminalStepSummary = { taskId: string; status: string; errorCode: string |
 type TerminalEventSummary = { taskId: string; type: string; count: number }
 type RootWaitBudgetProjection = Pick<Awaited<ReturnType<typeof readRootStepReservations>>,
   "stepLimit" | "usedSteps" | "childFirstSteps" | "rootContinuations" | "rootRemaining" | "rootWaitableTargetRoots">
-type FinalRejectedDiagnosticRow = Readonly<{ code: unknown; blocker: unknown; count: unknown }>
+type RootStepOrdinalDiagnosticRow = Readonly<{ ordinal: unknown; status: unknown; errorCode: unknown; count: unknown }>
+type FinalRejectedDiagnosticRow = Readonly<{ ordinal: unknown; code: unknown; blocker: unknown; count: unknown }>
 type WorkerOneWaitDiagnostic = Readonly<{
   turnStatus: unknown; turnError: unknown; turnLeaseCleared: unknown; rootStatus: unknown; rootFailure: unknown;
   childStatus: unknown; childFailure: unknown; waitStatus: unknown; waitStatusCount: unknown;
   waitRows: unknown; waitingRows: unknown; suspendedRows: unknown; waitStepRows: unknown; missingWaitStepRows: unknown;
   rootTaskId: string; childTaskId: string; rootSteps: readonly TerminalStepSummary[]; rootEvents: readonly TerminalEventSummary[];
-  rootSecondStepRows: number; rootSecondStepStatus: unknown; rootSecondStepErrorCode: unknown;
+  rootStepOrdinals: readonly RootStepOrdinalDiagnosticRow[];
   finalRejectedRows: readonly FinalRejectedDiagnosticRow[]; budget: RootWaitBudgetProjection | null;
 }>
 
@@ -354,6 +355,28 @@ function safeExactRootStepSummary(rows: number, status: unknown, errorCode: unkn
   return `${safeTerminalStatus(status)}/${safeTerminalFailureFamily(errorCode)}`
 }
 
+function safeRootStepOrdinal(value: unknown): string {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= 1_000 ? String(value) : "other"
+}
+
+function safeRootStepOrdinalSummary(rows: readonly RootStepOrdinalDiagnosticRow[]): string {
+  if (rows.length === 0) return "none"
+  if (rows.length > 8) return "many"
+  return [...rows].sort((a, b) => {
+    const left = typeof a.ordinal === "number" && Number.isSafeInteger(a.ordinal) ? a.ordinal : Number.MAX_SAFE_INTEGER
+    const right = typeof b.ordinal === "number" && Number.isSafeInteger(b.ordinal) ? b.ordinal : Number.MAX_SAFE_INTEGER
+    return left - right
+  }).map(row => `${safeRootStepOrdinal(row.ordinal)}:${safeTerminalStatus(row.status)}`
+    + `/${safeTerminalFailureFamily(row.errorCode)}:${safeTerminalCount(row.count)}`).join(",")
+}
+
+function safeRootStepOrdinalStatus(rows: readonly RootStepOrdinalDiagnosticRow[], ordinal: number): string {
+  const matched = rows.filter(row => row.ordinal === ordinal)
+  if (matched.length === 0) return "none"
+  if (matched.length !== 1) return "many"
+  return `${safeTerminalStatus(matched[0]!.status)}/${safeTerminalFailureFamily(matched[0]!.errorCode)}`
+}
+
 function safeFinalRejectedSummary(rows: readonly FinalRejectedDiagnosticRow[]): string {
   if (rows.length === 0) return "0/none/none"
   const total = rows.reduce((sum, row) => {
@@ -366,6 +389,13 @@ function safeFinalRejectedSummary(rows: readonly FinalRejectedDiagnosticRow[]): 
   const code = overflow || codes.size !== 1 ? "mixed" : [...codes][0]!
   const blocker = overflow || blockers.size !== 1 ? "mixed" : [...blockers][0]!
   return `${safeTerminalCount(total)}/${code}/${blocker}`
+}
+
+function safeFinalRejectedOrdinalSummary(rows: readonly FinalRejectedDiagnosticRow[]): string {
+  if (rows.length === 0) return "none"
+  if (rows.length > 8) return "many"
+  return rows.map(row => `${safeRootStepOrdinal(row.ordinal)}:${safeTerminalCount(row.count)}`
+    + `/${safeFinalRejectionCode(row.code)}/${safeFinalRejectionBlocker(row.blocker)}`).join(",")
 }
 
 function safeVerificationSummary(value: unknown): string {
@@ -416,8 +446,10 @@ function projectSafeWorkerOneWaitSnapshot(input: WorkerOneWaitDiagnostic): strin
     + `;wait:${safeRootWaitStatus(input.waitStatus, input.waitStatusCount)}`
     + `/${safeTerminalCount(input.waitRows)}/${safeTerminalCount(input.waitingRows)}/${safeTerminalCount(input.suspendedRows)}`
     + `/${safeTerminalCount(input.waitStepRows)}/${safeTerminalCount(input.missingWaitStepRows)}`
-    + `;rootStep1=${safeExactRootStepSummary(input.rootSecondStepRows, input.rootSecondStepStatus, input.rootSecondStepErrorCode)}`
+    + `;rootStep1=${safeRootStepOrdinalStatus(input.rootStepOrdinals, 1)}`
+    + `;rootStepOrdinals=${safeRootStepOrdinalSummary(input.rootStepOrdinals)}`
     + `;finalRejected=${safeFinalRejectedSummary(input.finalRejectedRows)}`
+    + `;finalRejectedOrdinals=${safeFinalRejectedOrdinalSummary(input.finalRejectedRows)}`
     + `;rootSteps=${safeTaskStepSummary(input.rootTaskId, input.rootSteps)}`
     + `;rootEvents=${safeTaskEventSummary(input.rootTaskId, input.rootEvents)};budget=${budget}`
 }
@@ -510,24 +542,27 @@ async function safeWorkerOneWaitSnapshot(ids: FixtureIds): Promise<string> {
       FROM "agent_events" WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" = $3
         AND "type" IN ('step.started', 'step.completed', 'model.started', 'model.completed', 'model.failed', 'model.usage')
       GROUP BY "taskId", "type" ORDER BY "type"`, [ids.sessionId, ids.turnId, ids.rootTaskId])
-    const rootSecondStep = await client.query<{ status: string; errorCode: string | null }>(`SELECT step."status", step."errorCode"
+    const rootStepOrdinals = await client.query<RootStepOrdinalDiagnosticRow>(`SELECT step."ordinal", step."status", step."errorCode", COUNT(*)::int AS "count"
       FROM "agent_steps" AS step
-      JOIN "agent_sessions" AS session ON session."id" = step."sessionId" AND session."userId" = $5
-      JOIN "agent_turns" AS turn ON turn."id" = step."turnId" AND turn."sessionId" = step."sessionId" AND turn."userId" = $5
+      JOIN "agent_sessions" AS session ON session."id" = step."sessionId" AND session."userId" = $3
+      JOIN "agent_turns" AS turn ON turn."id" = step."turnId" AND turn."sessionId" = step."sessionId" AND turn."userId" = $3
         AND turn."rootTaskId" = $4
-      WHERE step."id" = $1 AND step."sessionId" = $2 AND step."turnId" = $3 AND step."taskId" = $4`,
-    [`turn:${ids.turnId}:step:1`, ids.sessionId, ids.turnId, ids.rootTaskId, ids.userId])
-    const finalRejected = await client.query<FinalRejectedDiagnosticRow>(`SELECT event."payload"->>'code' AS "code",
+      WHERE step."sessionId" = $1 AND step."turnId" = $2 AND step."taskId" = $4
+      GROUP BY step."ordinal", step."status", step."errorCode" ORDER BY step."ordinal", step."status", step."errorCode" LIMIT 8`,
+    [ids.sessionId, ids.turnId, ids.userId, ids.rootTaskId])
+    const finalRejected = await client.query<FinalRejectedDiagnosticRow>(`SELECT step."ordinal", event."payload"->>'code' AS "code",
         event."payload"->>'blocker' AS "blocker", COUNT(*)::int AS "count"
       FROM "agent_events" AS event
       JOIN "agent_sessions" AS session ON session."id" = event."sessionId" AND session."userId" = $3
       JOIN "agent_turns" AS turn ON turn."id" = event."turnId" AND turn."sessionId" = event."sessionId"
         AND turn."userId" = $3 AND turn."rootTaskId" = $4
+      LEFT JOIN "agent_steps" AS step ON step."id" = event."correlationId" AND step."sessionId" = event."sessionId"
+        AND step."turnId" = event."turnId" AND step."taskId" = event."taskId"
       WHERE event."sessionId" = $1 AND event."turnId" = $2 AND event."taskId" = $4
-        AND event."type" = 'final.rejected' AND event."actor" = 'orchestrator' AND event."correlationId" = $5
-      GROUP BY event."payload"->>'code', event."payload"->>'blocker'
-      ORDER BY event."payload"->>'code', event."payload"->>'blocker' LIMIT 8`,
-    [ids.sessionId, ids.turnId, ids.userId, ids.rootTaskId, `turn:${ids.turnId}:step:1`])
+        AND event."type" = 'final.rejected' AND event."actor" = 'orchestrator'
+      GROUP BY step."ordinal", event."payload"->>'code', event."payload"->>'blocker'
+      ORDER BY step."ordinal" NULLS FIRST, event."payload"->>'code', event."payload"->>'blocker' LIMIT 8`,
+    [ids.sessionId, ids.turnId, ids.userId, ids.rootTaskId])
     let budget: RootWaitBudgetProjection | null = null
     try {
       budget = await readRootStepReservations(client, { kind: "turn", userId: ids.userId, sessionId: ids.sessionId,
@@ -535,8 +570,7 @@ async function safeWorkerOneWaitSnapshot(ids: FixtureIds): Promise<string> {
     } catch { /* Keep the bounded Wait/task snapshot even when the ledger itself is unreadable. */ }
     const snapshot = projectSafeWorkerOneWaitSnapshot({ ...state.rows[0]!, rootTaskId: ids.rootTaskId,
       childTaskId: ids.childTaskId, rootSteps: rootSteps.rows, rootEvents: rootEvents.rows,
-      rootSecondStepRows: rootSecondStep.rows.length, rootSecondStepStatus: rootSecondStep.rows[0]?.status,
-      rootSecondStepErrorCode: rootSecondStep.rows[0]?.errorCode, finalRejectedRows: finalRejected.rows, budget })
+      rootStepOrdinals: rootStepOrdinals.rows, finalRejectedRows: finalRejected.rows, budget })
     await client.query("COMMIT")
     return snapshot
   } catch {
@@ -645,9 +679,9 @@ describe("Root budget disposable queue pause ownership", () => {
     expect(safeExactRootStepSummary(1, "failed", "business_precondition_failed")).toBe("failed/completion_gate")
     expect(safeExactRootStepSummary(1, "failed", "private-error")).toBe("failed/other")
     expect(safeFinalRejectedSummary([])).toBe("0/none/none")
-    expect(safeFinalRejectedSummary([{ code: "business_precondition_failed", blocker: "child_tasks_pending", count: 1 }]))
+    expect(safeFinalRejectedSummary([{ ordinal: 1, code: "business_precondition_failed", blocker: "child_tasks_pending", count: 1 }]))
       .toBe("1/business_precondition_failed/child_tasks_pending")
-    expect(safeFinalRejectedSummary([{ code: "private-code", blocker: "private-blocker", count: 1 }]))
+    expect(safeFinalRejectedSummary([{ ordinal: "private", code: "private-code", blocker: "private-blocker", count: 1 }]))
       .toBe("1/other/other")
     const snapshot = projectSafeTerminalSnapshot({ turnStatus: "failed", turnError: "private error text",
       rootStatus: "waiting", rootFailure: null, childStatus: "running",
@@ -667,22 +701,28 @@ describe("Root budget disposable queue pause ownership", () => {
       waitStepRows: 1, missingWaitStepRows: 0, rootTaskId: "private-root-id", childTaskId: "private-child-id",
       rootSteps: [{ taskId: "private-root-id", status: "failed", errorCode: "private-step-error", count: 1 }],
       rootEvents: [{ taskId: "private-root-id", type: "model.started", count: 1 }],
-      rootSecondStepRows: 1, rootSecondStepStatus: "completed", rootSecondStepErrorCode: null,
-      finalRejectedRows: [{ code: "business_precondition_failed", blocker: "child_tasks_pending", count: 1 }],
+      rootStepOrdinals: [
+        { ordinal: 0, status: "completed", errorCode: null, count: 1 },
+        { ordinal: 1, status: "failed", errorCode: "business_precondition_failed", count: 1 },
+      ],
+      finalRejectedRows: [{ ordinal: 1, code: "business_precondition_failed", blocker: "child_tasks_pending", count: 1 }],
       budget: { stepLimit: 6, usedSteps: 2, childFirstSteps: 2, rootContinuations: 2,
         rootRemaining: 2, rootWaitableTargetRoots: 1 } })
     expect(waitSnapshot).toBe("worker_one_snapshot=turn:failed/other/leaseCleared:no;root:running/none;child:queued/none"
-      + ";wait:waiting/1/1/0/1/0;rootStep1=completed/none;finalRejected=1/business_precondition_failed/child_tasks_pending"
+      + ";wait:waiting/1/1/0/1/0;rootStep1=failed/completion_gate"
+      + ";rootStepOrdinals=0:completed/none:1,1:failed/completion_gate:1"
+      + ";finalRejected=1/business_precondition_failed/child_tasks_pending;finalRejectedOrdinals=1:1/business_precondition_failed/child_tasks_pending"
       + ";rootSteps=failed:1/other;rootEvents=modelStarted:1;budget=6/2/2/2/2/1")
     expect(waitSnapshot).not.toContain("private")
     expect(projectSafeWorkerOneWaitSnapshot({ turnStatus: "private", turnError: "private", turnLeaseCleared: "private",
       rootStatus: "private", rootFailure: "private", childStatus: "private", childFailure: "private", waitStatus: "private",
       waitStatusCount: 3, waitRows: -1, waitingRows: 1.1, suspendedRows: Number.NaN, waitStepRows: "raw",
       missingWaitStepRows: 0, rootTaskId: "private", childTaskId: "private", rootSteps: [], rootEvents: [],
-      rootSecondStepRows: Number.NaN, rootSecondStepStatus: "private", rootSecondStepErrorCode: "private",
-      finalRejectedRows: [{ code: "private", blocker: "private", count: -1 }], budget: null }))
+      rootStepOrdinals: [{ ordinal: "private", status: "private", errorCode: "private", count: -1 }],
+      finalRejectedRows: [{ ordinal: "private", code: "private", blocker: "private", count: -1 }], budget: null }))
       .toBe("worker_one_snapshot=turn:other/other/leaseCleared:unknown;root:other/other;child:other/other"
-        + ";wait:mixed/many/many/many/many/0;rootStep1=many;finalRejected=many/other/other;rootSteps=none;rootEvents=none;budget=unavailable")
+        + ";wait:mixed/many/many/many/many/0;rootStep1=none;rootStepOrdinals=other:other/other:many"
+        + ";finalRejected=many/other/other;finalRejectedOrdinals=other:many/other/other;rootSteps=none;rootEvents=none;budget=unavailable")
   })
 })
 
