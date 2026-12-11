@@ -1186,19 +1186,23 @@ async function runReviewedCompletedFillStopOrder(order: "stop-first" | "grant-fi
     const submitPayload = submitPayloadRecord as unknown as ApplyTaskSubmitPayload
     const genericIntent = createSubmitIntent(submitPayload)
     if (!matchesCompletedFillPrivateIntent(privateOutbox, genericIntent)) throw new Error("completed_fill_private_intent_unmatched")
-    const identity = {
-      applicationTaskId: jsonString(privatePayload, "applicationTaskId"), userId: jsonString(privatePayload, "userId"),
-      jobId: jsonString(privatePayload, "jobId"), sessionId: jsonString(privatePayload, "sessionId"),
-      fillTurnId: jsonString(privatePayload, "fillTurnId"), receiptId: jsonString(privatePayload, "receiptId"),
-      constraintHash: jsonString(privatePayload, "constraintHash"), workerTaskId: jsonString(privatePayload, "workerTaskId"),
-    }
-    if (!identity.applicationTaskId || !identity.userId || !identity.jobId || !identity.sessionId || !identity.fillTurnId
-      || !identity.receiptId || !identity.constraintHash || !identity.workerTaskId
-      || identity.applicationTaskId !== review.applicationTaskId || identity.userId !== scenario.userId
-      || identity.jobId !== scenario.jobId || identity.sessionId !== scenario.sessionId || identity.fillTurnId !== fillTurnId
-      || identity.receiptId !== submit.id || privateOutbox.publishedAt !== null || privateOutbox.attemptCount !== 0
+    const intentApplicationTaskId = jsonString(privatePayload, "applicationTaskId")
+    const intentUserId = jsonString(privatePayload, "userId")
+    const intentJobId = jsonString(privatePayload, "jobId")
+    const intentSessionId = jsonString(privatePayload, "sessionId")
+    const intentFillTurnId = jsonString(privatePayload, "fillTurnId")
+    const intentReceiptId = jsonString(privatePayload, "receiptId")
+    const intentConstraintHash = jsonString(privatePayload, "constraintHash")
+    const intentWorkerTaskId = jsonString(privatePayload, "workerTaskId")
+    if (!intentApplicationTaskId || !intentUserId || !intentJobId || !intentSessionId || !intentFillTurnId
+      || !intentReceiptId || !intentConstraintHash || !intentWorkerTaskId
+      || intentApplicationTaskId !== review.applicationTaskId || intentUserId !== scenario.userId
+      || intentJobId !== scenario.jobId || intentSessionId !== scenario.sessionId || intentFillTurnId !== fillTurnId
+      || intentReceiptId !== submit.id || privateOutbox.publishedAt !== null || privateOutbox.attemptCount !== 0
       || privateOutbox.lastError !== null) throw new Error("completed_fill_private_outbox_scope_unavailable")
-    const intent = { ...identity, submitPayload }
+    const intent = { applicationTaskId: intentApplicationTaskId, userId: intentUserId, jobId: intentJobId,
+      sessionId: intentSessionId, fillTurnId: intentFillTurnId, receiptId: intentReceiptId,
+      constraintHash: intentConstraintHash, workerTaskId: intentWorkerTaskId, submitPayload }
     if (await completedFillQueue.isPaused() !== true) throw new Error("completed_fill_private_queue_not_held")
     const queuedBeforePublish = await completedFillQueue.getJobs(["waiting", "active", "delayed", "paused", "waiting-children", "prioritized"], 0, -1)
     if (queuedBeforePublish.length !== 0) throw new Error("completed_fill_private_queue_not_empty_for_scope")
