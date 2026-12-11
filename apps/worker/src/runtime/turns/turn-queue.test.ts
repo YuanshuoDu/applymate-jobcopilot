@@ -1,3 +1,15 @@
+import { generateKeyPairSync, sign } from "node:crypto"
+
+import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT } from "@jobcopilot/agent-protocol"
+import {
+  AGENT_TURN_DISPATCH_AUTHORITY_AUDIENCE,
+  AGENT_TURN_DISPATCH_AUTHORITY_ISSUER,
+  AGENT_TURN_DISPATCH_AUTHORITY_MAX_TTL_MS,
+  AGENT_TURN_DISPATCH_AUTHORITY_SCHEMA,
+  agentTurnDispatchInputDigest,
+  canonicalJson,
+  parseAgentTurnDispatchAuthority,
+} from "@jobcopilot/shared"
 import { describe, expect, it, vi } from "vitest"
 
 const bullMqMocks = vi.hoisted(() => ({ queueConstructor: vi.fn(), workerConstructor: vi.fn(), processor: undefined as undefined | ((job: { data: unknown; attemptsMade: number }) => Promise<unknown>) }))
@@ -26,6 +38,52 @@ import { TurnStateRefreshRetryError } from "./turn-execution-question.js"
 const lease: TurnLease = {
   turnId: "turn_1", sessionId: "session_1", ownerId: "owner_1", userId: "user_1", leaseVersion: 1,
   leaseStartedAt: new Date("2026-09-01T00:00:00.000Z"), leaseExpiresAt: new Date("2026-09-01T00:01:00.000Z"),
+}
+const authorityTestNow = new Date("2026-09-01T00:00:00.000Z")
+const authorityKeyPair = generateKeyPairSync("ed25519")
+const authorityPublicKeyPem = authorityKeyPair.publicKey.export({ type: "spki", format: "pem" }).toString()
+const authorityInput = { intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, goal: "Objective" }
+
+function signedAuthority(keyId: string): string {
+  const claims = parseAgentTurnDispatchAuthority({
+    schemaVersion: AGENT_TURN_DISPATCH_AUTHORITY_SCHEMA,
+    issuer: AGENT_TURN_DISPATCH_AUTHORITY_ISSUER,
+    audience: AGENT_TURN_DISPATCH_AUTHORITY_AUDIENCE,
+    keyId,
+    userId: "user_1",
+    sessionId: "session_1",
+    turnId: "turn_1",
+    ownerId: "web:turn_1",
+    inputDigest: agentTurnDispatchInputDigest(authorityInput),
+    nonce: "A".repeat(43),
+    issuedAtMs: authorityTestNow.getTime(),
+    expiresAtMs: authorityTestNow.getTime() + AGENT_TURN_DISPATCH_AUTHORITY_MAX_TTL_MS,
+  })
+  if (!claims) throw new Error("test_authority_claims_invalid")
+  const bytes = Buffer.from(canonicalJson(claims), "utf8")
+  return `${bytes.toString("base64url")}.${sign(null, bytes, authorityKeyPair.privateKey).toString("base64url")}`
+}
+
+function corruptAuthoritySignature(token: string): string {
+  const [claims, encodedSignature] = token.split(".")
+  if (!claims || !encodedSignature) throw new Error("test_authority_token_invalid")
+  const signature = Buffer.from(encodedSignature, "base64url")
+  signature[0] = signature[0]! ^ 1
+  return `${claims}.${signature.toString("base64url")}`
+}
+
+async function withRequiredAuthorityMode<T>(work: () => Promise<T>): Promise<T> {
+  const priorRequired = process.env.AGENT_TURN_OWNER_AUTHORITY_REQUIRED
+  const priorPublicKeys = process.env.AGENT_TURN_OWNER_AUTHORITY_PUBLIC_KEYS
+  process.env.AGENT_TURN_OWNER_AUTHORITY_REQUIRED = "true"
+  process.env.AGENT_TURN_OWNER_AUTHORITY_PUBLIC_KEYS = JSON.stringify({ "web-test-key": authorityPublicKeyPem })
+  try { return await work() }
+  finally {
+    if (priorRequired === undefined) delete process.env.AGENT_TURN_OWNER_AUTHORITY_REQUIRED
+    else process.env.AGENT_TURN_OWNER_AUTHORITY_REQUIRED = priorRequired
+    if (priorPublicKeys === undefined) delete process.env.AGENT_TURN_OWNER_AUTHORITY_PUBLIC_KEYS
+    else process.env.AGENT_TURN_OWNER_AUTHORITY_PUBLIC_KEYS = priorPublicKeys
+  }
 }
 
 function compactSql(sql: string): string { return sql.replace(/\s+/g, " ").replace(/\s*=\s*/g, "=").trim() }
@@ -139,6 +197,28 @@ function waitingPool() {
 }
 
 describe("Turn queue processor", () => {
+  it.each([
+    ["bad Ed25519 signature", () => corruptAuthoritySignature(signedAuthority("web-test-key"))],
+    ["unknown key ID", () => signedAuthority("unconfigured-key")],
+  ] as const)("rejects %s through Worker admission before identity read, claim, or execution", async (_case, makeToken) => {
+    const fake = pool()
+    const execute = vi.fn()
+    const token = makeToken()
+    const result = await withRequiredAuthorityMode(() => runTurnJob({
+      data: { turnId: "turn_1", sessionId: "session_1", ownerId: "web:turn_1", webOwnerAuthority: token },
+      attemptsMade: 0,
+    }, { pool: fake.pool as never, execute, now: () => authorityTestNow }))
+
+    expect(result).toEqual({ status: "dead_lettered", reasonCode: "schema_invalid_payload" })
+    expect(fake.queries.some(([sql]) => sql.includes('SELECT turn."id" AS "turnId"'))).toBe(false)
+    expect(fake.queries.some(([sql]) => sql.includes('UPDATE "agent_turns"'))).toBe(false)
+    expect(execute).not.toHaveBeenCalled()
+    const dlq = fake.queries.find(([sql, params]) => sql.includes('INSERT INTO "agent_outbox"') && params?.[1] === "agent.turn.dlq")
+    expect(dlq).toBeDefined()
+    expect(JSON.stringify(dlq?.[1])).not.toContain(token)
+    expect(JSON.stringify(dlq?.[1])).not.toContain("webOwnerAuthority")
+  })
+
   it("forwards the private capability only to terminal lease releases", async () => {
     const capability = Object.freeze({ persistTerminalLocator: true, maintainEligibleDirectory: true } as const)
     leaseReleaseObservation.calls.length = 0
