@@ -207,6 +207,7 @@ function safeReviewedWakeupCheckpoint(value: unknown): Record<string, unknown> {
 
 function reviewedSourceTurnFailureProjection(input: {
   waitError: unknown
+  terminalTurn?: boolean
   checkpoint: Record<string, unknown>
   turn: { status?: unknown; error?: unknown; rootTaskId?: unknown } | null
   root: { status?: unknown; failureReason?: unknown } | null
@@ -221,6 +222,7 @@ function reviewedSourceTurnFailureProjection(input: {
     "interrupted", "cancelled", "closed"]
   return {
     waitFailure: reviewedTurnWaitFailure(input.waitError),
+    terminalTurn: input.terminalTurn === true,
     checkpoint: safeReviewedWakeupCheckpoint({ ...input.checkpoint, terminalWait: reviewedTurnWaitFailure(input.waitError) }),
     turnStatus: input.turn ? multipartDiagnosticState(input.turn.status, statuses) : "missing",
     turnErrorCode: diagnosticMachineErrorCode(input.turn?.error) ?? "none",
@@ -232,7 +234,8 @@ function reviewedSourceTurnFailureProjection(input: {
   }
 }
 
-async function emitReviewedSourceTurnFailure(userId: string, sessionId: string, turnId: string, waitError: unknown): Promise<void> {
+async function emitReviewedSourceTurnFailure(userId: string, sessionId: string, turnId: string, waitError: unknown,
+  terminalTurn = false): Promise<void> {
   try {
     const checkpoint = await reviewedWakeupCheckpoint(userId, sessionId, turnId, `source-turn-diagnostic:${turnId}`)
     const turn = await testDb.agentTurn.findFirst({ where: { userId, sessionId, id: turnId },
@@ -249,7 +252,7 @@ async function emitReviewedSourceTurnFailure(userId: string, sessionId: string, 
     const step = steps[0] ?? null
     const modelStarted = Boolean(root && step && await testDb.agentEvent.count({ where: { sessionId, turnId, taskId: rootTaskId!,
       itemId: step.id, type: "model.started", actor: "orchestrator" } }))
-    const projection = reviewedSourceTurnFailureProjection({ waitError, checkpoint, turn, root, step, modelStarted })
+    const projection = reviewedSourceTurnFailureProjection({ waitError, terminalTurn, checkpoint, turn, root, step, modelStarted })
     process.stderr.write(`REVIEWED_SOURCE_TURN_BOUNDARY ${JSON.stringify(projection)}\n`)
   } catch { process.stderr.write("REVIEWED_SOURCE_TURN_BOUNDARY unavailable\n") }
 }
@@ -278,6 +281,19 @@ describe("completed Fill integration failure categories", () => {
     expect(reviewedTurnWaitFailure(new Error("reviewed_turn_terminal_timeout"))).toBe("timeout")
     expect(reviewedTurnWaitFailure(new Error("reviewed_turn_terminal_timeout: worker_exited"))).toBe("worker_exited")
     expect(reviewedTurnWaitFailure(new Error("reviewed_turn_terminal_timeout; private detail"))).toBe("other")
+  })
+
+  it("marks an already-terminal source Turn separately from wait failures", () => {
+    const projection = reviewedSourceTurnFailureProjection({
+      waitError: new Error("unrelated private error"), terminalTurn: true, checkpoint: { snapshotAvailable: false },
+      turn: { status: "failed", error: "private error", rootTaskId: "private-root" },
+      root: { status: "failed", failureReason: "private reason" },
+      step: { status: "failed", errorCode: "persistence_conflict", id: "private-step" }, modelStarted: false,
+    })
+    expect(projection).toMatchObject({ terminalTurn: true, turnStatus: "failed", turnErrorCode: "present",
+      rootStatus: "failed", rootFailureReasonCode: "present", lastStep: "failed", stepErrorCode: "persistence_conflict",
+      modelStarted: false, checkpoint: { snapshotAvailable: false } })
+    expect(JSON.stringify(projection)).not.toMatch(/private error|private-root|private reason|private-step/)
   })
 
   it("keeps exact source-turn recovery evidence closed and redacts identities and raw errors", () => {
@@ -2988,7 +3004,11 @@ async function startReviewedSource(label: ReviewedSourceLabel, reportBoundary?: 
     try { await emitReviewedSourceTurnFailure(userId, scope.sessionId, sourceTurnId, error) } catch { /* Preserve the source wait failure. */ }
     throw error
   }
-  if (turn.status !== "completed") throw new Error(`reviewed_source_turn_failed: ${diagnosticMachineErrorCode(turn.error) ?? "unknown"}`)
+  if (turn.status !== "completed") {
+    try { await emitReviewedSourceTurnFailure(userId, scope.sessionId, sourceTurnId,
+      new Error("reviewed_source_turn_already_terminal"), true) } catch { /* Preserve the source terminal result. */ }
+    throw new Error(`reviewed_source_turn_failed: ${diagnosticMachineErrorCode(turn.error) ?? "unknown"}`)
+  }
   expect(turn).toMatchObject({ source: "user", executionMode: "canonical_task_graph", input: { selectedJobPreparation: { jobId: scope.jobId } } })
   reportBoundary?.("source_root")
   if (!turn.rootTaskId) throw new Error("reviewed_source_root_missing")
@@ -4263,7 +4283,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       && content.approvalId === approvalId && content.action === "submit_application" && content.decision === "approved"
       && content.toolCallId === "application-submit:" + applicationTaskId && content.receiptRevision === approval.revision
       && content.responseAvailable === true && content.respondedAt === approval.decidedAt?.toISOString(), "exact resolved Wait").toBe(true)
-    expect(session.status).toBe("running")
+    expect(session.status).toBe("waiting_for_user")
     expect(task.status === "waiting_for_authorization" && task.checkpoint === "form_filled" && task.workerTaskId === null
       && task.question === null, "owned application remains paused at form_filled").toBe(true)
     expect({ outboxCount, queuedEventCount, attemptCount, scopedJobs: jobs.filter(job => jsonString(job.data, "applicationTaskId") === applicationTaskId).length })
@@ -4276,6 +4296,12 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       submitCount: browserBefore.submitCount, reviewedSubmitCount: 0, receiverRequests: 0, deniedBrowserWrites: browserBefore.deniedBrowserWriteCount,
       reviewedGets: browserBefore.reviewedGetCount, reviewedMaterialReads: browserBefore.reviewedMaterialExactCount, blockedRequests: 0,
     })
+  }
+
+  async function assertReviewedSessionRunning(fill: ReviewedFillWitness): Promise<void> {
+    const session = await testDb.agentSession.findFirstOrThrow({ where: { id: fill.sessionId, userId: fill.userId },
+      select: { status: true } })
+    expect(session.status).toBe("running")
   }
 
   async function readReviewedFillHistory(scope: FillEventScope) {
@@ -4635,6 +4661,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           cleanupStage = "approval_release"
           throw new Error("reviewed_pre_intent_submit_release_unconfirmed")
         }
+        if (status === 200 && fill) await assertReviewedSessionRunning(fill)
         if (shutdownFailure) throw new Error("reviewed_pre_intent_quiescence_unconfirmed")
         cleanupStage = "dequeue"
         if (!wasPaused) await queueOperationBeforeDeadline(queue, () => queue.resume(), Date.now() + 20_000)
@@ -4958,6 +4985,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       try {
         const response = approvalRequest && await beforeDeadline(() => approvalRequest!, Date.now() + 20_000)
         if (verified && response !== 200) throw new Error("completed_fill_fixture_submit_approval_unconfirmed")
+        if (verified) await assertReviewedSessionRunning(fill)
       } finally {
         if (priorPrivateDispatch === undefined) delete process.env.APPLYMATE_COMPLETED_FILL_PRIVATE_DISPATCH
         else process.env.APPLYMATE_COMPLETED_FILL_PRIVATE_DISPATCH = priorPrivateDispatch
