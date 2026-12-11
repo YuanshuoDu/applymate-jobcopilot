@@ -115,10 +115,11 @@ describePg("Root budget Wait production transactions on disposable PostgreSQL", 
         clientMessageId: `pause-${fixture.suffix}`, action: "pause", expectedTurnId: fixture.turnId, expectedRevision: revision })
       pending.push(pause)
       const pausePid = await waitForRowLockWaiter(pool!, pauseApplicationName, [barrier.pid])
-      const resolve = resolveRootBudgetWait({ pool: resolverPool, userId: fixture.userId, sessionId: fixture.sessionId,
-        waitId: fixture.waitId, now: new Date() })
+      const resolverState: ResolverDiagnostic = { state: "pending", errorCode: "none" }
+      const resolve = trackRootBudgetWaitResolution({ pool: resolverPool, userId: fixture.userId, sessionId: fixture.sessionId,
+        waitId: fixture.waitId, now: new Date() }, resolverState)
       pending.push(resolve)
-      await waitForRowLockWaiter(pool!, resolverApplicationName, [barrier.pid, pausePid])
+      await waitForRowLockWaiter(pool!, resolverApplicationName, [barrier.pid, pausePid], resolverState)
       await releaseSessionRow(barrier)
       barrierReleased = true
       await expect(pause).resolves.toMatchObject({ status: "pausing", disposition: "requested" })
@@ -213,10 +214,11 @@ describePg("Root budget Wait production transactions on disposable PostgreSQL", 
       const stop = web.commands.interrupt(stopCommand)
       pending.push(stop)
       const stopPid = await waitForRowLockWaiter(pool!, stopApplicationName, [barrier.pid])
-      const resolve = resolveRootBudgetWait({ pool: resolverPool, userId: fixture.userId, sessionId: fixture.sessionId,
-        waitId: fixture.waitId, now: new Date() })
+      const resolverState: ResolverDiagnostic = { state: "pending", errorCode: "none" }
+      const resolve = trackRootBudgetWaitResolution({ pool: resolverPool, userId: fixture.userId, sessionId: fixture.sessionId,
+        waitId: fixture.waitId, now: new Date() }, resolverState)
       pending.push(resolve)
-      await waitForRowLockWaiter(pool!, resolverApplicationName, [barrier.pid, stopPid])
+      await waitForRowLockWaiter(pool!, resolverApplicationName, [barrier.pid, stopPid], resolverState)
       await releaseSessionRow(barrier)
       barrierReleased = true
       await expect(stop).resolves.toMatchObject({ disposition: "interrupted" })
@@ -253,10 +255,11 @@ describePg("Root budget Wait production transactions on disposable PostgreSQL", 
       const revision = await readTurnRevision(pool!, fixture.turnId)
       const stopCommand = { sessionId: fixture.sessionId, userId: fixture.userId, clientMessageId: `late-stop-${fixture.suffix}`,
         source: "user" as const, expectedTurnId: fixture.turnId, expectedRevision: revision }
-      const resolve = resolveRootBudgetWait({ pool: resolverPool, userId: fixture.userId, sessionId: fixture.sessionId,
-        waitId: fixture.waitId, now: new Date() })
+      const resolverState: ResolverDiagnostic = { state: "pending", errorCode: "none" }
+      const resolve = trackRootBudgetWaitResolution({ pool: resolverPool, userId: fixture.userId, sessionId: fixture.sessionId,
+        waitId: fixture.waitId, now: new Date() }, resolverState)
       pending.push(resolve)
-      const resolverPid = await waitForRowLockWaiter(pool!, resolverApplicationName, [barrier.pid])
+      const resolverPid = await waitForRowLockWaiter(pool!, resolverApplicationName, [barrier.pid], resolverState)
       const stop = web.commands.interrupt(stopCommand)
       pending.push(stop)
       await waitForRowLockWaiter(pool!, stopApplicationName, [barrier.pid, resolverPid])
@@ -339,8 +342,33 @@ async function releaseSessionRow(barrier: SessionRowBarrier): Promise<void> {
   finally { barrier.client.release() }
 }
 
-async function waitForRowLockWaiter(database: Pool, applicationName: string, blockingPids: readonly number[]): Promise<number> {
+type ResolverDiagnostic = { state: "pending" | "resolved" | "rejected"; errorCode: "none" | "wait_invalid" | "wait_scope_error" | "other" }
+
+function safeResolverErrorCode(error: unknown): ResolverDiagnostic["errorCode"] {
+  if (!error || typeof error !== "object" || !("code" in error)) return "other"
+  return error.code === "wait_invalid" || error.code === "wait_scope_error" ? error.code : "other"
+}
+
+function trackRootBudgetWaitResolution(input: Parameters<typeof resolveRootBudgetWait>[0], diagnostic: ResolverDiagnostic) {
+  return resolveRootBudgetWait(input).then(
+    result => {
+      diagnostic.state = "resolved"
+      return result
+    },
+    error => {
+      diagnostic.state = "rejected"
+      diagnostic.errorCode = safeResolverErrorCode(error)
+      throw error
+    },
+  )
+}
+
+async function waitForRowLockWaiter(database: Pool, applicationName: string, blockingPids: readonly number[], resolver?: ResolverDiagnostic): Promise<number> {
   const deadline = Date.now() + 10_000
+  let observed = false
+  let observedWaitType = "none"
+  let blockerCount = 0
+  let blockersMatch = false
   while (Date.now() < deadline) {
     const result = await database.query<{ pid: number; waitType: string | null; blockers: number[] }>(`SELECT activity.pid,
       activity.wait_event_type AS "waitType", pg_blocking_pids(activity.pid) AS "blockers"
@@ -349,10 +377,14 @@ async function waitForRowLockWaiter(database: Pool, applicationName: string, blo
       ORDER BY activity.query_start DESC LIMIT 1`, [applicationName])
     const waiter = result.rows[0]
     const blockers = Array.isArray(waiter?.blockers) ? waiter.blockers.map(Number) : []
-    if (waiter?.waitType === "Lock" && blockingPids.every(pid => blockers.includes(pid))) return Number(waiter.pid)
+    observed = Boolean(waiter)
+    observedWaitType = waiter?.waitType === "Lock" ? "lock" : waiter?.waitType ? "other" : "none"
+    blockerCount = blockers.length
+    blockersMatch = blockingPids.every(pid => blockers.includes(pid))
+    if (observedWaitType === "lock" && blockersMatch) return Number(waiter!.pid)
     await new Promise(resolve => setTimeout(resolve, 10))
   }
-  throw new Error("Root budget fixture timed out waiting for the expected Session row-lock queue")
+  throw new Error(`Root budget fixture timed out waiting for the expected Session row-lock queue; observed=${observed}; waitType=${observedWaitType}; blockerCount=${blockerCount}; expectedBlockerCount=${blockingPids.length}; blockersMatch=${blockersMatch}; resolver=${resolver?.state ?? "untracked"}; resolverError=${resolver?.errorCode ?? "none"}`)
 }
 
 async function createWaitFixture(database: Pool): Promise<Fixture> {
