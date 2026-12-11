@@ -246,6 +246,13 @@ function fixtureFailureDiagnostic(child: FixtureDiagnosticSource): string {
   return `phase=${safeFixturePhase(stages)}; stages=${stages}; category=${safeFixtureErrorCategory(child.errors)}; stderrLines=${child.errors.length}`
 }
 
+function safeWorkerOneWaitFailureCategory(error: unknown): "timeout" | "worker_exit" | "other" {
+  if (!(error instanceof Error)) return "other"
+  if (error.message.startsWith("Timed out at ROOT_WAIT_PERSISTED;")) return "timeout"
+  if (error.message.startsWith("Fixture exited before ROOT_WAIT_PERSISTED;")) return "worker_exit"
+  return "other"
+}
+
 const SAFE_TERMINAL_STATUSES = new Set([
   "queued", "running", "waiting_for_dependency", "waiting_for_tool", "waiting_for_user",
   "waiting", "completed", "failed", "interrupted", "cancelled", "closed", "retrying", "suspended",
@@ -568,6 +575,10 @@ describe("Root budget disposable queue pause ownership", () => {
       .toBe("phase=bootstrap; stages=none; category=other; stderrLines=1")
     expect(fixtureFailureDiagnostic({ output: ["WORKER_READY one"], errors: [] }))
       .toBe("phase=turn_queue_dispatch; stages=worker_ready_one; category=none; stderrLines=0")
+    expect(safeWorkerOneWaitFailureCategory(new Error("Timed out at ROOT_WAIT_PERSISTED; private cause"))).toBe("timeout")
+    expect(safeWorkerOneWaitFailureCategory(new Error("Fixture exited before ROOT_WAIT_PERSISTED; private cause"))).toBe("worker_exit")
+    expect(safeWorkerOneWaitFailureCategory(new Error("private error"))).toBe("other")
+    expect(safeWorkerOneWaitFailureCategory("private error")).toBe("other")
     const snapshot = projectSafeTerminalSnapshot({ turnStatus: "failed", turnError: "private error text",
       rootStatus: "waiting", rootFailure: null, childStatus: "running",
       childFailure: "task_graph_verification_failed", childVerificationReport: {
@@ -1193,7 +1204,7 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
       if (workerOneWaitRequested && workerOneFailureSource
         && safeFixturePhase(safeFixtureProgress(workerOneFailureSource.output)) === "pre_wait_budget_check"
         && !workerOneFailureSource.output.includes("ROOT_WAIT_PERSISTED")) {
-        testFailure = new Error(`${fixtureFailureDiagnostic(workerOneFailureSource)}; ${await safeWorkerOneWaitSnapshot(ids)}`)
+        testFailure = new Error(`${fixtureFailureDiagnostic(workerOneFailureSource)}; waitFailure=${safeWorkerOneWaitFailureCategory(error)}; ${await safeWorkerOneWaitSnapshot(ids)}`)
       } else if (workerTwoFailureSource && workerTwoFailureSource.exitCode !== null
         && safeFixtureErrorCategory(workerTwoFailureSource.errors) === "turn_terminal"
         && !workerTwoFailureSource.output.includes("ROOT_WAIT_CONTEXT_VERIFIED")) {
