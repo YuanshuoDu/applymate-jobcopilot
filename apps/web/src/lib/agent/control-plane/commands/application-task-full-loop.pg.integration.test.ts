@@ -4573,7 +4573,7 @@ describe("post-intent parked wake proof", () => {
     const client: PostIntentPgClient = { query, release: () => undefined }
     const modules: PostIntentWakeModules = { parseWakeup: vi.fn(() => payload), isExactWakeEnvelope: vi.fn(() => true),
       validWakeId: (value: unknown): value is string => typeof value === "string" && value.length > 0 && value.length <= 256
-        && value.trim() === value && !/[\u0000-\u001f\u007f]/.test(value)),
+        && value.trim() === value && !/[\u0000-\u001f\u007f]/.test(value),
       assertWakeupEvent: vi.fn(async () => undefined), readReviewedFillWakeDisposition: vi.fn(async () => disposition),
       canResumeApprovedDependencyWake: vi.fn(async () => true),
       deferProtectedReviewedSubmitWake: vi.fn(async () => ({ status: "deferred" })) }
