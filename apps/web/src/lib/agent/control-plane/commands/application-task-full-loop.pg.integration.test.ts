@@ -4303,9 +4303,9 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
   }
 
   async function readReviewedSessionStatus(fill: ReviewedFillWitness): Promise<string> {
-    const session = await testDb.agentSession.findFirstOrThrow({ where: { id: fill.sessionId, userId: fill.userId },
+    const session = await testDb.agentSession.findFirst({ where: { id: fill.sessionId, userId: fill.userId },
       select: { status: true } })
-    return session.status
+    return session?.status ?? "missing"
   }
 
   async function readReviewedFillHistory(scope: FillEventScope) {
@@ -4682,7 +4682,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           cleanupStage = "post_queue_session_read"
           const currentStatus = await readReviewedSessionStatus(fill)
           if (currentStatus !== "running") {
-            const statusClass = ["waiting_for_user", "completed", "failed", "cancelled", "aborted", "archived", "paused", "pausing", "resuming"].includes(currentStatus)
+            const statusClass = ["waiting_for_user", "completed", "failed", "cancelled", "aborted", "archived", "paused", "pausing", "resuming", "missing"].includes(currentStatus)
               ? currentStatus : "other"
             cleanupStage = "post_queue_session_" + statusClass + "_projection_pending_" + approvalProjectionPending
             throw new Error("reviewed_session_after_queue_unverified")
