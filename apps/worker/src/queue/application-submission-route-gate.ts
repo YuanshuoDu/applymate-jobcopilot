@@ -7,9 +7,13 @@ import { UNCONFIRMED_SUBMISSION_MESSAGE } from "../db/submission-guard.js";
 import { acquireApplicationSubmissionStartFence } from "../runtime/interrupt/application-submission-probe.js";
 import { matchesSubmissionRequest, type SubmissionRequestIntent } from "../flows/submission-intent.js";
 import type { ApplyJobRunContext } from "./apply-job-runner.js";
-const ROUTE_CONTINUATION_ACK_TIMEOUT_MS = 8_000;
+import {
+  isReviewedSubmissionStartAck, observeApplicationSubmissionRouteStage, waitForSubmissionAcknowledgement,
+  type ReviewedSubmissionStartAck,
+} from "./application-submission-route-ack.js";
 /** Acknowledge only dispatch of this exact paused request through the protected single hop. */
-export type ReviewedSubmissionStartAck = Readonly<{ status: "started" | "not_started" | "uncertain"; attemptToken: string }>;
+export type { ReviewedSubmissionStartAck } from "./application-submission-route-ack.js";
+export { waitForSubmissionAcknowledgement };
 export type ReviewedSubmissionRelease = (request: Request, signal: AbortSignal) => Promise<ReviewedSubmissionStartAck>;
 export type SubmissionRequestProtection =
   | Readonly<{ kind: "ordinary" }>
@@ -116,6 +120,7 @@ export function createApplicationSubmissionRouteHandler(
     state.submissionFenceTimer = null;
     const work = (async () => {
       let continuationAttempted = false;
+      let startFenceAttempted = false;
       try {
         if (reviewed) {
           const verified = typeof reviewed.release === "function" && isNavigationRequest && await Promise.resolve()
@@ -133,7 +138,11 @@ export function createApplicationSubmissionRouteHandler(
           return;
         }
         state.submissionExecutionStartAttempted = true;
+        startFenceAttempted = true;
         const fence = await acquireApplicationSubmissionStartFence(getPool(), state.approvedTurnScope!);
+        observeApplicationSubmissionRouteStage(fence.state === "ready" ? "start_fence_ready"
+          : fence.state === "stopped" ? "start_fence_stopped"
+            : fence.state === "inactive" ? "start_fence_inactive" : "start_fence_uncertain");
         if (fence.state === "uncertain") {
           state.pendingSubmissionFence = fence;
           if (reviewed) state.submissionAcknowledgementUncertain = true;
@@ -161,20 +170,25 @@ export function createApplicationSubmissionRouteHandler(
           return;
         }
         continuationAttempted = true;
+        observeApplicationSubmissionRouteStage("continuation_started");
         const stop = state.stopController.signal;
         if (reviewed) {
           const outcome = await waitForSubmissionAcknowledgement(signal => reviewed.release(request, signal), stop);
-          if (!isStartAck(outcome, reviewed.attemptToken) || outcome.status !== "started") throw new Error("Reviewed request start was not acknowledged.");
+          if (!isReviewedSubmissionStartAck(outcome, reviewed.attemptToken) || outcome.status !== "started") throw new Error("Reviewed request start was not acknowledged.");
           state.submissionRequestStarted = true;
         } else {
           state.submissionRequestStarted = true;
           await waitForSubmissionAcknowledgement(() => route.continue(), stop);
         }
+        observeApplicationSubmissionRouteStage("continuation_acknowledged");
         await lifecycle!.releaseSubmissionFence(true);
+        observeApplicationSubmissionRouteStage("fence_released");
         reviewed?.afterFenceCommitted?.();
         // The browser route still must not send a second copy after the protected start.
         if (reviewed) await abort();
       } catch (error: unknown) {
+        if (continuationAttempted) observeApplicationSubmissionRouteStage("continuation_uncertain");
+        else if (startFenceAttempted) observeApplicationSubmissionRouteStage("start_fence_threw");
         state.submissionFenceUnavailable = true;
         if (continuationAttempted) {
           state.submissionAcknowledgementUncertain = true;
@@ -217,34 +231,4 @@ export function createApplicationSubmissionRouteHandler(
       if (state.submissionRouteState.work === work) state.submissionRouteState.work = null;
     }
   };
-}
-export async function waitForSubmissionAcknowledgement<T>(start: (signal: AbortSignal) => Promise<T>, stop: AbortSignal): Promise<T> {
-  const deadline = new AbortController();
-  const signal = AbortSignal.any([stop, deadline.signal]);
-  const timeout = setTimeout(() => deadline.abort(new Error("Submission route acknowledgement timed out.")), ROUTE_CONTINUATION_ACK_TIMEOUT_MS);
-  timeout.unref?.();
-  let onAbort: (() => void) | null = null;
-  try {
-    signal.throwIfAborted();
-    const interrupted = new Promise<never>((_, reject) => {
-      onAbort = () => reject(signal.reason instanceof Error ? signal.reason : new Error("Submission continuation was interrupted."));
-      signal.addEventListener("abort", onAbort, { once: true });
-    });
-    const acknowledged = await Promise.race([interrupted, Promise.resolve().then(() => {
-      signal.throwIfAborted();
-      return start(signal);
-    })]);
-    signal.throwIfAborted();
-    return acknowledged;
-  } finally {
-    clearTimeout(timeout);
-    if (onAbort) signal.removeEventListener("abort", onAbort);
-  }
-}
-function isStartAck(value: unknown, attemptToken: string): value is ReviewedSubmissionStartAck {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  const record = value as Record<string, unknown>;
-  return Object.keys(record).length === 2 && Object.hasOwn(record, "status") && Object.hasOwn(record, "attemptToken")
-    && typeof record.status === "string" && ["started", "not_started", "uncertain"].includes(record.status)
-    && attemptToken.length > 0 && attemptToken.length <= 64 && typeof record.attemptToken === "string" && record.attemptToken.length <= 64 && record.attemptToken === attemptToken;
 }

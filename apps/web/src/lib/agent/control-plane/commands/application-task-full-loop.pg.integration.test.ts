@@ -909,6 +909,18 @@ function fixtureStatsSummary(stats: FixtureStats) {
   }
 }
 
+const SUBMISSION_ROUTE_STAGE_PREFIX = "APPLICATION_SUBMISSION_ROUTE_STAGE ";
+const SUBMISSION_ROUTE_STAGES = new Set([
+  "start_fence_ready", "start_fence_stopped", "start_fence_inactive", "start_fence_uncertain", "start_fence_threw",
+  "continuation_started", "continuation_acknowledged", "continuation_uncertain", "fence_released",
+]);
+function submissionRouteStageDiagnostics(child: Child | undefined): string[] {
+  const stages = (child?.lines ?? []).filter(line => line.startsWith(SUBMISSION_ROUTE_STAGE_PREFIX))
+    .map(line => line.slice(SUBMISSION_ROUTE_STAGE_PREFIX.length));
+  if (stages.length > 8 || stages.some(stage => !SUBMISSION_ROUTE_STAGES.has(stage))) return ["invalid_or_ambiguous"];
+  return stages;
+}
+
 function applicationFillExecutorTraces(child: Child | undefined): Array<ApplicationFillExecutorTrace | { traceInvalid: true }> {
   const prefix = "APPLICATION_FILL_EXEC_TRACE "
   const traces: Array<ApplicationFillExecutorTrace | { traceInvalid: true }> = []
@@ -2310,6 +2322,7 @@ async function taskRuntimeDiagnostics(task: ApplicationTaskRow | null) {
     fixtureStats,
     applicationFillExecutorTraces: applicationFillExecutorTraces(worker),
     applicationFillStageTraces: applicationFillStageTraces(worker),
+    submissionRouteStages: submissionRouteStageDiagnostics(worker),
     workerExited: worker ? exited(worker) : null,
     workerLineCount: worker?.lines.length ?? 0, workerErrorCount: worker?.errors.length ?? 0,
   }
@@ -6328,6 +6341,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
             fixtureStats: await requestFixtureStats().then(fixtureStatsSummary).catch(() => ({ errorPresent: true })),
             applicationFillExecutorTraces: applicationFillExecutorTraces(worker),
             applicationFillStageTraces: applicationFillStageTraces(worker),
+            submissionRouteStages: submissionRouteStageDiagnostics(worker),
             workerExited: worker ? exited(worker) : null,
             worker: worker ? childSummary(worker) : null,
             site: site ? childSummary(site) : null,
