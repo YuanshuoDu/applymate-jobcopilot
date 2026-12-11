@@ -897,11 +897,18 @@ describePg("restricted Root Wait discovery on disposable PostgreSQL", () => {
 
     await pool!.query(`UPDATE root_wait_discovery.scan_state SET lease_expires_at = clock_timestamp() - INTERVAL '1 second' WHERE id`)
     const restarted = postgresRootBudgetWaitDiscovery(scannerPool!, candidatePool!)
-    const replay = await restarted.claimPage(100)
-    expect(replay?.status).toBe("claimed")
-    expect(replay?.candidates).toEqual(firstPage!.candidates)
+    let replayPage: Awaited<ReturnType<typeof restarted.claimPage>> | undefined
+    const observingRestarted: RootBudgetWaitDiscovery = {
+      ...restarted,
+      async claimPage(limit) {
+        replayPage = await restarted.claimPage(limit)
+        return replayPage
+      },
+    }
     const replayed = await reconcileRootBudgetWaits(pool as unknown as RootBudgetWaitPool,
-      { enabled: true, batchSize: 100, discovery: restarted, resolve: resolveAsCandidate })
+      { enabled: true, batchSize: 100, discovery: observingRestarted, resolve: resolveAsCandidate })
+    expect(replayPage?.status).toBe("claimed")
+    expect(replayPage?.candidates).toEqual(firstPage!.candidates)
     expect(replayed).toMatchObject({ status: "scanned", scanned: 3, resolved: 2, dispatched: 0, failed: 0 })
 
     const waits = await pool!.query<{ id: string; status: string; resultStatus: string; consumedAt: Date | null; suspendedAt: Date | null }>(

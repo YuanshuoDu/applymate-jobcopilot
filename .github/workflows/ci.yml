@@ -1547,7 +1547,7 @@ jobs:
           }
           console.log("Verified all six Root budget process restart witnesses passed without skips.")
           NODE
-      - name: Verify restricted Root Wait discovery roles and leases on disposable PostgreSQL
+      - name: Verify all 15 Root Wait discovery cases on disposable PostgreSQL
         run: |
           set -euo pipefail
           test "$CI" = "true"
