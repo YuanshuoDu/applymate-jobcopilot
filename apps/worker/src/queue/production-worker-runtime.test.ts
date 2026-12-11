@@ -1,5 +1,5 @@
 import type pg from "pg"
-import { describe, expect, it, vi } from "vitest"
+import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import type { CanonicalTurnRuntime } from "./production-bootstrap.js"
 import type { CanonicalTurnRuntimeOptions } from "../runtime/canonical-turn-runtime.js"
@@ -8,6 +8,13 @@ import {
   startProductionWorkerRuntime,
   type ProductionWorkerRuntimeDependencies,
 } from "./production-worker-runtime.js"
+
+const waitCreateConfig = vi.hoisted(() => ({ resolve: vi.fn(), createPool: vi.fn(), assertPools: vi.fn() }))
+vi.mock("../runtime/subagents/durable-wait-create-config.js", () => ({
+  resolveDurableWaitCreateConfig: waitCreateConfig.resolve,
+  createDurableWaitCreatePool: waitCreateConfig.createPool,
+  assertDurableWaitCreatePools: waitCreateConfig.assertPools,
+}))
 
 function dependencies() {
   const pool = {} as pg.Pool
@@ -65,6 +72,12 @@ function dependencies() {
 }
 
 describe("production Worker runtime composition", () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    waitCreateConfig.resolve.mockReturnValue(undefined)
+    waitCreateConfig.assertPools.mockImplementation(async () => undefined)
+  })
+
   it("passes canonical runtime inputs and registers enabled child and wait consumers before the run router", async () => {
     const flags: ProductionAgentFlags = {
       taskGraphPlanningEnabled: true,
@@ -172,6 +185,49 @@ describe("production Worker runtime composition", () => {
     await expect(started.close()).rejects.toBe(failure)
     expect(fixture.lifecycleOrder).toEqual(["handoff:start", "handoff:close", "bootstrap:close"])
     expect(fixture.handoffClose).toHaveBeenCalledOnce()
+  })
+
+  it("keeps the capability pool out of ordinary startup when config is absent", async () => {
+    const fixture = dependencies()
+    const started = await startProductionWorkerRuntime({ pool: fixture.pool, workerId: "worker", productionFlags: {
+      taskGraphPlanningEnabled: false, childExecutionEnabled: false, coordinationEnabled: false, consumeWaitOutcomes: false,
+      canonicalAutomationEnabled: false, turnBoundaryCompactionEnabled: false,
+    }, startAgentRunWorker: vi.fn() }, fixture.resolvedDependencies)
+    expect(waitCreateConfig.createPool).not.toHaveBeenCalled()
+    expect(fixture.resolvedDependencies.createCanonicalTurnRuntime.mock.calls[0]?.[1]).not.toHaveProperty("durableWaitCreateCapability")
+    await started.close()
+  })
+
+  it("validates and passes only the dedicated capability pool, then closes it after bootstrap", async () => {
+    const fixture = dependencies(), key = new Uint8Array(32).fill(7)
+    const capabilityPool = { connect: vi.fn(), end: vi.fn(async () => { fixture.lifecycleOrder.push("wait-capability:close") }) } as unknown as pg.Pool
+    waitCreateConfig.resolve.mockReturnValue({ databaseUrl: "postgresql://test:test@localhost/test", key })
+    waitCreateConfig.createPool.mockReturnValue(capabilityPool)
+    const started = await startProductionWorkerRuntime({ pool: fixture.pool, workerId: "worker", productionFlags: {
+      taskGraphPlanningEnabled: false, childExecutionEnabled: false, coordinationEnabled: false, consumeWaitOutcomes: false,
+      canonicalAutomationEnabled: false, turnBoundaryCompactionEnabled: false,
+    }, startAgentRunWorker: vi.fn() }, fixture.resolvedDependencies)
+    expect(waitCreateConfig.assertPools).toHaveBeenCalledWith({ workerPool: fixture.pool, capabilityPool })
+    expect(fixture.resolvedDependencies.createCanonicalTurnRuntime.mock.calls[0]?.[1]).toHaveProperty("durableWaitCreateCapability", { pool: capabilityPool, key })
+    await started.close()
+    expect(fixture.lifecycleOrder.slice(-3)).toEqual(["handoff:close", "bootstrap:close", "wait-capability:close"])
+    expect(capabilityPool.end).toHaveBeenCalledOnce()
+    expect([...key].every(byte => byte === 0)).toBe(true)
+  })
+
+  it("fails startup and closes the capability pool when role/database identity cannot be proved", async () => {
+    const fixture = dependencies(), key = new Uint8Array(32).fill(9)
+    const capabilityPool = { connect: vi.fn(), end: vi.fn(async () => undefined) } as unknown as pg.Pool
+    waitCreateConfig.resolve.mockReturnValue({ databaseUrl: "postgresql://test:test@localhost/test", key })
+    waitCreateConfig.createPool.mockReturnValue(capabilityPool)
+    waitCreateConfig.assertPools.mockRejectedValue(new Error("fixed identity failure"))
+    await expect(startProductionWorkerRuntime({ pool: fixture.pool, workerId: "worker", productionFlags: {
+      taskGraphPlanningEnabled: false, childExecutionEnabled: false, coordinationEnabled: false, consumeWaitOutcomes: false,
+      canonicalAutomationEnabled: false, turnBoundaryCompactionEnabled: false,
+    }, startAgentRunWorker: vi.fn() }, fixture.resolvedDependencies)).rejects.toThrow("fixed identity failure")
+    expect(fixture.startProductionAgentRuntime).not.toHaveBeenCalled()
+    expect(capabilityPool.end).toHaveBeenCalledOnce()
+    expect([...key].every(byte => byte === 0)).toBe(true)
   })
 
   it.each(["ready", "router"] as const)("closes started resources if %s fails", async stage => {

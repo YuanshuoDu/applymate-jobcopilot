@@ -4,9 +4,12 @@ import type pg from "pg"
 import type { DurableWaitControlReader, DurableWaitInvocation, DurableWaitPort, DurableWaitResult,
   DurableWaitScheduledGateInvocation, DurableWaitScheduledGatePort } from "../tools/coordination-types.js"
 import { createPgDurableWaitControlReader } from "./durable-wait-control-reader.js"
-import { matchScheduledGateWaitTarget, scheduledGateWaitReplayMatches, type ScheduledGateWaitMatcher } from "./scheduled-gate-wait-match.js"
+import { matchScheduledGateWaitTarget, type ScheduledGateWaitMatcher } from "./scheduled-gate-wait-match.js"
 import { suspendAndReleaseWait, type DurableWaitHandoffInput, type DurableWaitHandoffResult } from "./durable-wait-handoff.js"
 import { reconcileDurableWaits, type DurableWaitReconcileOptions, type DurableWaitReconcileReport } from "./durable-wait-resolver.js"
+import { durableWaitReplayMatches } from "./durable-wait-replay.js"
+import { createPgDurableWaitCreateCapability } from "./durable-wait-create-capability.js"
+import type { TurnLease } from "../turns/lease.js"
 
 const MAX_WAIT_MS = 24 * 60 * 60 * 1_000
 const MAX_TARGETS = 8
@@ -50,7 +53,6 @@ function date(value: unknown, name: string): Date {
   return parsed
 }
 function json(value: unknown): string { return JSON.stringify(value) }
-function sameIds(left: readonly string[], right: readonly string[]): boolean { return [...left].sort().join("\u0000") === [...right].sort().join("\u0000") }
 function result(row: Row): DurableWaitResult {
   return { waitId: String(row.id), status: String(row.status) as DurableWaitResult["status"], deadlineAt: date(row.deadlineAt, "deadlineAt").toISOString(), matchedTaskIds: ids(row.matchedTaskIds) }
 }
@@ -86,27 +88,20 @@ function ensureScope(row: Row | undefined, message: string): Row {
   return row
 }
 function active(value: unknown, allowed: readonly string[]): boolean { return allowed.includes(String(value)) }
-function durableWaitReplayMatches(
-  row: Row, input: DurableWaitInvocation, targetTaskIds: readonly string[], gateMatcher?: ScheduledGateWaitMatcher,
-): boolean {
-  const createdAt = date(row.createdAt, "createdAt")
-  const deadlineAt = date(row.deadlineAt, "deadlineAt")
-  const request = object(object(row.result).request)
-  const timeoutMs = typeof request.timeoutMs === "number" ? request.timeoutMs : deadlineAt.getTime() - createdAt.getTime()
-  const storedTargets = Array.isArray(request.targetTaskIds) ? request.targetTaskIds.filter((value): value is string => typeof value === "string") : ids(row.targetTaskIds)
-  const storedMode = typeof request.mode === "string" ? request.mode : String(row.mode)
-  return scheduledGateWaitReplayMatches(row.result, gateMatcher)
-    && String(row.userId) === input.userId && String(row.sessionId) === input.sessionId && String(row.turnId) === input.turnId
-    && String(row.stepId) === input.stepId && storedMode === input.mode && timeoutMs === input.timeoutMs && sameIds(storedTargets, targetTaskIds)
-}
 function waitReplay(row: Row, input: DurableWaitInvocation, normalized: ReturnType<typeof validateInput>, gateMatcher?: ScheduledGateWaitMatcher): DurableWaitResult {
   if (!durableWaitReplayMatches(row, input, normalized.targetTaskIds, gateMatcher)) throw new DurableWaitStoreError("wait_conflict", "Wait idempotency key has conflicting payload")
   return result(row)
 }
 
-export function createPgDurableWaitPort(pool: Pool): DurableWaitStore {
+export type DurableWaitCreateCapabilityOptions = Readonly<{ pool: Pool; lease: TurnLease; key: Uint8Array }>
+export function createPgDurableWaitPort(pool: Pool, createCapability?: DurableWaitCreateCapabilityOptions): DurableWaitStore {
+  const protectedWait = createCapability ? createPgDurableWaitCreateCapability(createCapability) : undefined
   const controlReader = createPgDurableWaitControlReader(pool, (row, input) => durableWaitReplayMatches(row, input, input.targetTaskIds))
   async function wait(input: DurableWaitInvocation, gateMatcher?: ScheduledGateWaitMatcher): Promise<DurableWaitResult> {
+    if (protectedWait) {
+      if (gateMatcher) throw new DurableWaitStoreError("wait_scope_error", "Scheduled Gate creation is unavailable through this capability")
+      return protectedWait(input)
+    }
     const normalized = validateInput(input)
     return transaction(pool, input.userId, async client => {
       const session = (await client.query<Row>(`SELECT session."id", session."userId", session."status"

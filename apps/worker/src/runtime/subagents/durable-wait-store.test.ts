@@ -61,6 +61,18 @@ function validation(targetRows: Row[], existing?: Row, parentRow = parent()): Re
 function inserted(row: Row): Response { return { rows: [row] } }
 
 describe("durable PostgreSQL wait port", () => {
+  it("fails closed for Scheduled Gate creation when the restricted capability cannot preserve its matcher", async () => {
+    const ordinary = fixture([]), restricted = { connect: vi.fn() }
+    const input: DurableWaitScheduledGateInvocation = { userId: "user-a", sessionId: "session-a", turnId: "turn-a", stepId: "step-a",
+      taskId: "root-a", rootTaskId: "root-a", timeoutMs: 10_000, idempotencyKey: "gate-key", gateTaskId: "gate-a", requestAttemptCount: 0 }
+    const lease = { userId: input.userId, sessionId: input.sessionId, turnId: input.turnId, ownerId: "owner-a", leaseVersion: 1,
+      leaseStartedAt: now, leaseExpiresAt: new Date(now.getTime() + 60_000) }
+    const port = createPgDurableWaitPort(ordinary.pool as never, { pool: restricted as never, lease, key: new Uint8Array(32) })
+    await expect(port.waitScheduledGate(input)).rejects.toMatchObject({ code: "wait_scope_error" })
+    expect(restricted.connect).not.toHaveBeenCalled()
+    expect(ordinary.pool.connect).not.toHaveBeenCalled()
+  })
+
   it("registers the server-only Gate matcher with its derived target and persists its private replay marker", async () => {
     vi.setSystemTime(now)
     gateMatcher.disposition = "pending"

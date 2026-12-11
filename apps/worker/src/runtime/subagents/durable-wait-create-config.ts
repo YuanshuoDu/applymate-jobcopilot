@@ -1,0 +1,91 @@
+import { Pool } from "pg"
+import type pg from "pg"
+
+const DATABASE_URL = "DURABLE_WAIT_CREATE_DATABASE_URL"
+const KEY_HEX = "DURABLE_WAIT_CREATE_HMAC_KEY_HEX"
+const CAPABILITY_ROLE = "applymate_durable_wait_create"
+const RLS_TABLES = ["agent_sessions", "agent_turns", "agent_steps", "sub_agent_tasks", "agent_wait_conditions"] as const
+const TABLES = [...RLS_TABLES, "agent_durable_wait_create_key_v1", "agent_durable_wait_create_nonce_v1"] as const
+
+export class DurableWaitCreateConfigError extends Error {
+  constructor() { super("Durable Wait creation capability configuration is invalid"); this.name = "DurableWaitCreateConfigError" }
+}
+export type DurableWaitCreateRuntimeConfig = Readonly<{ databaseUrl: string; key: Uint8Array }>
+type Identity = Readonly<{ databaseName: string; databaseOid: string; serverAddress: string | null; serverPort: number | null;
+  postmasterStartedAt: string; login: string; sessionLogin: string; elevated: boolean; functionInstalled: boolean; canExecute: boolean;
+  capabilityMember: boolean; directCapabilityMember: boolean; capabilityAdmin: boolean; capabilityRoleSafe: boolean; tablesReady: boolean;
+  directTableAccess: boolean; capabilitySchemaCreate: boolean; definerRoleSafe: boolean }>
+type Pool = Pick<pg.Pool, "connect">
+
+export function resolveDurableWaitCreateConfig(env: NodeJS.ProcessEnv = process.env): DurableWaitCreateRuntimeConfig | undefined {
+  const databaseUrl = env[DATABASE_URL], secret = env[KEY_HEX]
+  if (databaseUrl === undefined && secret === undefined) return undefined
+  try {
+    if (!databaseUrl || !secret || !/^[a-f0-9]{64}$/.test(secret)) throw new Error()
+    const url = new URL(databaseUrl)
+    if (!["postgres:", "postgresql:"].includes(url.protocol) || !url.hostname || !url.username || !url.password || url.pathname.length < 2) throw new Error()
+    return { databaseUrl, key: Buffer.from(secret, "hex") }
+  } catch { throw new DurableWaitCreateConfigError() }
+}
+
+export function createDurableWaitCreatePool(config: DurableWaitCreateRuntimeConfig): pg.Pool {
+  return new Pool({ connectionString: config.databaseUrl, max: 1, connectionTimeoutMillis: 2_000 })
+}
+
+async function identity(pool: Pool): Promise<Identity> {
+  const client = await pool.connect()
+  try {
+    const result = await client.query<Identity>(`SELECT current_database() AS "databaseName",
+      (SELECT oid::text FROM pg_catalog.pg_database WHERE datname = current_database()) AS "databaseOid",
+      inet_server_addr()::text AS "serverAddress", inet_server_port() AS "serverPort",
+      pg_postmaster_start_time()::text AS "postmasterStartedAt", current_user AS "login", session_user AS "sessionLogin",
+      COALESCE((SELECT rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb FROM pg_catalog.pg_roles WHERE rolname = current_user), true) AS elevated,
+      to_regprocedure('public.agent_durable_wait_create_v1(text,text)') IS NOT NULL AS "functionInstalled",
+      COALESCE(has_function_privilege(current_user, to_regprocedure('public.agent_durable_wait_create_v1(text,text)'), 'EXECUTE'), false) AS "canExecute",
+      COALESCE((SELECT pg_has_role(current_user, role.oid, 'member') FROM pg_catalog.pg_roles AS role WHERE role.rolname = $1), false) AS "capabilityMember",
+      EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members AS membership JOIN pg_catalog.pg_roles AS member ON member.oid = membership.member
+        JOIN pg_catalog.pg_roles AS capability ON capability.oid = membership.roleid
+        WHERE member.rolname = session_user AND capability.rolname = $1) AS "directCapabilityMember",
+      EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members AS membership JOIN pg_catalog.pg_roles AS member ON member.oid = membership.member
+        JOIN pg_catalog.pg_roles AS capability ON capability.oid = membership.roleid
+        WHERE member.rolname = session_user AND capability.rolname = $1 AND membership.admin_option) AS "capabilityAdmin",
+      EXISTS (SELECT 1 FROM pg_catalog.pg_roles AS role WHERE role.rolname = $1 AND NOT role.rolcanlogin AND NOT role.rolsuper
+        AND NOT role.rolbypassrls AND NOT role.rolcreaterole AND NOT role.rolcreatedb) AS "capabilityRoleSafe",
+      COALESCE(has_schema_privilege(current_user, 'public', 'CREATE'), true) AS "capabilitySchemaCreate",
+      EXISTS (SELECT 1 FROM pg_catalog.pg_roles AS owner WHERE owner.rolname = 'applymate_durable_wait_create_owner'
+        AND NOT owner.rolcanlogin AND NOT owner.rolsuper AND NOT owner.rolbypassrls AND NOT owner.rolcreaterole AND NOT owner.rolcreatedb
+        AND NOT has_schema_privilege(owner.rolname, 'public', 'CREATE') AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_class AS relation
+          JOIN pg_catalog.pg_namespace AS namespace ON namespace.oid = relation.relnamespace WHERE namespace.nspname = 'public'
+          AND relation.relname = ANY($2::text[]) AND relation.relowner = owner.oid)) AS "definerRoleSafe",
+      (SELECT count(*) = ${RLS_TABLES.length} FROM unnest($2::text[]) AS table_name
+        WHERE to_regclass('public.' || quote_ident(table_name)) IS NOT NULL
+          AND COALESCE((SELECT relrowsecurity FROM pg_catalog.pg_class WHERE oid = to_regclass('public.' || quote_ident(table_name))), false)) AS "tablesReady",
+      EXISTS (SELECT 1 FROM unnest($3::text[]) AS table_name WHERE to_regclass('public.' || quote_ident(table_name)) IS NOT NULL
+        AND (has_table_privilege(current_user, to_regclass('public.' || quote_ident(table_name)), 'SELECT')
+          OR has_table_privilege(current_user, to_regclass('public.' || quote_ident(table_name)), 'INSERT')
+          OR has_table_privilege(current_user, to_regclass('public.' || quote_ident(table_name)), 'UPDATE')
+          OR has_table_privilege(current_user, to_regclass('public.' || quote_ident(table_name)), 'DELETE'))) AS "directTableAccess"`,
+    [CAPABILITY_ROLE, [...RLS_TABLES], [...TABLES]])
+    if (result.rows.length !== 1) throw new DurableWaitCreateConfigError()
+    return result.rows[0]!
+  } catch { throw new DurableWaitCreateConfigError() } finally { client.release() }
+}
+
+function sameDatabase(left: Identity, right: Identity): boolean {
+  return left.databaseName === right.databaseName && left.databaseOid === right.databaseOid
+    && left.serverAddress === right.serverAddress && left.serverPort === right.serverPort
+    && left.postmasterStartedAt === right.postmasterStartedAt
+}
+
+/** Proves the opt-in pool is a separate, restricted login to this same PostgreSQL database. */
+export async function assertDurableWaitCreatePools(input: { workerPool: Pool; capabilityPool: Pool }): Promise<void> {
+  try {
+    const [worker, capability] = await Promise.all([identity(input.workerPool), identity(input.capabilityPool)])
+    const ok = sameDatabase(worker, capability) && worker.login !== capability.login && worker.sessionLogin === worker.login
+      && !worker.elevated && !worker.capabilityMember && !worker.canExecute && capability.sessionLogin === capability.login && !capability.elevated
+      && capability.capabilityMember && capability.directCapabilityMember && !capability.capabilityAdmin && capability.capabilityRoleSafe
+      && capability.functionInstalled && capability.canExecute && capability.tablesReady && !capability.directTableAccess
+      && !capability.capabilitySchemaCreate && capability.definerRoleSafe
+    if (!ok) throw new DurableWaitCreateConfigError()
+  } catch { throw new DurableWaitCreateConfigError() }
+}
