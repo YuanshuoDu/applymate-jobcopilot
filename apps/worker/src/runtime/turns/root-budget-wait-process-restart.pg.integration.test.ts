@@ -283,6 +283,20 @@ const SAFE_VERIFICATION_REASONS = new Set([
 
 type TerminalStepSummary = { taskId: string; status: string; errorCode: string | null; count: number }
 type TerminalEventSummary = { taskId: string; type: string; count: number }
+type SafeTurnFailureRow = Readonly<{ failureFamily: string; count: number }>
+type WorkerTwoWaitSnapshot = Readonly<{
+  turnStatus: unknown; turnError: unknown; turnLeaseCleared: unknown; rootStatus: unknown; rootFailure: unknown;
+  rootLeaseCleared: unknown; rootLeaseMatchesTurn: unknown; childStatus: unknown; childFailure: unknown;
+  childVerificationReport: unknown; waitStatus: unknown; waitStatusCount: unknown; waitErrorCode: unknown;
+  waitResolved: unknown; waitSuspended: unknown; waitConsumed: unknown; waitTargetCount: unknown; waitMatchedCount: unknown;
+  waitStepStatus: unknown; waitStepError: unknown; candidateRows: unknown; candidateStatus: unknown; candidateError: unknown;
+  bindingRows: unknown; bindingMatchesCandidate: unknown; resumedEvents: unknown; exactResumedEvents: unknown;
+  failedEvents: unknown; exactFailedEvents: unknown; dispatchRows: unknown; dispatchPublishedRows: unknown;
+  dispatchAttempts: unknown; dispatchOwnerRows: unknown; rootSteps: readonly TerminalStepSummary[];
+  childSteps: readonly TerminalStepSummary[]; rootEvents: readonly TerminalEventSummary[];
+  childEvents: readonly TerminalEventSummary[]; failedEventFamilies: readonly SafeTurnFailureRow[];
+  rootTaskId: string; childTaskId: string;
+}>
 type RootWaitBudgetProjection = Pick<Awaited<ReturnType<typeof readRootStepReservations>>,
   "stepLimit" | "usedSteps" | "childFirstSteps" | "rootContinuations" | "rootRemaining" | "rootWaitableTargetRoots">
 type RootStepOrdinalDiagnosticRow = Readonly<{ ordinal: unknown; status: unknown; errorCode: unknown; count: unknown }>
@@ -308,6 +322,8 @@ function safeTerminalFailureFamily(value: unknown): string {
 function safeTerminalCount(value: unknown): string {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= 1_000 ? String(value) : "many"
 }
+
+function safeOptionalTerminalCount(value: unknown): string { return value == null ? "none" : safeTerminalCount(value) }
 
 const SAFE_ROOT_WAIT_STATES = new Set(["waiting", "ready", "timed_out", "interrupted", "closed", "scope_conflict"])
 
@@ -433,6 +449,47 @@ function projectSafeTerminalSnapshot(input: {
     + `;childEvents=${safeTaskEventSummary(input.childTaskId, input.events)}`
 }
 
+function safeOptionalStatus(status: unknown, errorCode: unknown): string {
+  return status == null ? "none" : `${safeTerminalStatus(status)}/${safeTerminalFailureFamily(errorCode)}`
+}
+
+function safeTurnFailureSummary(rows: readonly SafeTurnFailureRow[]): string {
+  if (rows.length === 0) return "none"
+  if (rows.length > 8) return "many"
+  return [...rows].map(row => {
+    const family = typeof row.failureFamily === "string" && ["budget", "verification_unverified", "verification_failed",
+      "structured_result_invalid", "final_unverified", "evidence_missing", "evidence_conflict", "repair_target_unresolved",
+      "model", "persistence", "no_progress", "execution", "completion_gate", "output", "lease", "other"].includes(row.failureFamily)
+      ? row.failureFamily : "other"
+    return `${family}:${safeTerminalCount(row.count)}`
+  }).sort().join(",")
+}
+
+function projectSafeWorkerTwoWaitSnapshot(input: WorkerTwoWaitSnapshot): string {
+  return `terminal_snapshot=turn:${safeTerminalStatus(input.turnStatus)}/${safeTerminalFailureFamily(input.turnError)}`
+    + `/leaseCleared:${safeBoolean(input.turnLeaseCleared)};root:${safeTerminalStatus(input.rootStatus)}`
+    + `/${safeTerminalFailureFamily(input.rootFailure)}/leaseCleared:${safeBoolean(input.rootLeaseCleared)}`
+    + `/leaseMatchesTurn:${safeBoolean(input.rootLeaseMatchesTurn)}`
+    + `;child:${safeTerminalStatus(input.childStatus)}/${safeTerminalFailureFamily(input.childFailure)}`
+    + `;childVerification=${safeVerificationSummary(input.childVerificationReport)}`
+    + `;wait=${safeRootWaitStatus(input.waitStatus, input.waitStatusCount)}/${safeTerminalFailureFamily(input.waitErrorCode)}`
+    + `/resolved:${safeBoolean(input.waitResolved)}/suspended:${safeBoolean(input.waitSuspended)}`
+    + `/consumed:${safeBoolean(input.waitConsumed)}/targets:${safeTerminalCount(input.waitTargetCount)}`
+    + `/matched:${safeTerminalCount(input.waitMatchedCount)}`
+    + `;waitStep=${safeOptionalStatus(input.waitStepStatus, input.waitStepError)}`
+    + `;candidate=${safeTerminalCount(input.candidateRows)}/${safeOptionalStatus(input.candidateStatus, input.candidateError)}`
+    + `;binding=${safeTerminalCount(input.bindingRows)}/${safeTerminalCount(input.bindingMatchesCandidate)}`
+    + `;resume=${safeTerminalCount(input.resumedEvents)}/${safeTerminalCount(input.exactResumedEvents)}`
+    + `;turnFailed=${safeTerminalCount(input.failedEvents)}/${safeTerminalCount(input.exactFailedEvents)}`
+    + `/${safeTurnFailureSummary(input.failedEventFamilies)}`
+    + `;dispatch=${safeTerminalCount(input.dispatchRows)}/${safeTerminalCount(input.dispatchPublishedRows)}`
+    + `/${safeOptionalTerminalCount(input.dispatchAttempts)}/${safeTerminalCount(input.dispatchOwnerRows)}`
+    + `;rootSteps=${safeTaskStepSummary(input.rootTaskId, input.rootSteps)}`
+    + `;childSteps=${safeTaskStepSummary(input.childTaskId, input.childSteps)}`
+    + `;rootEvents=${safeTaskEventSummary(input.rootTaskId, input.rootEvents)}`
+    + `;childEvents=${safeTaskEventSummary(input.childTaskId, input.childEvents)}`
+}
+
 function projectSafeWorkerOneWaitSnapshot(input: WorkerOneWaitDiagnostic): string {
   const budget = input.budget
     ? `${safeTerminalCount(input.budget.stepLimit)}/${safeTerminalCount(input.budget.usedSteps)}`
@@ -455,23 +512,80 @@ function projectSafeWorkerOneWaitSnapshot(input: WorkerOneWaitDiagnostic): strin
 }
 
 async function safeWorkerTwoTerminalSnapshot(ids: FixtureIds): Promise<string> {
-  if (!pool || !ids.turnId || !ids.rootTaskId || !ids.childTaskId) return "terminal_snapshot=unavailable"
+  if (!pool || !ids.turnId || !ids.rootTaskId || !ids.childTaskId || !ids.waitId) return "terminal_snapshot=unavailable"
   let client: PoolClient | undefined
   try {
     client = await pool.connect()
     await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
-    const state = await client.query<{ turnStatus: string; turnError: string | null; rootStatus: string | null;
-      rootFailure: string | null; childStatus: string | null; childFailure: string | null; childVerificationReport: unknown }>(`SELECT turn."status" AS "turnStatus", turn."error" AS "turnError",
+    const candidateId = rootBudgetWaitCandidateStepId(ids.waitId)
+    const resumedKey = `root-budget-wait:${ids.waitId}:resumed`
+    const dispatchKey = `turn-dispatch:${ids.turnId}`
+    const dispatchOwner = `root-budget-wait:${ids.waitId}`
+    const state = await client.query<WorkerTwoWaitSnapshot>(`SELECT turn."status" AS "turnStatus", turn."error" AS "turnError",
+        turn."leaseOwnerId" IS NULL AS "turnLeaseCleared",
         root."status" AS "rootStatus", root."failureReason" AS "rootFailure",
+        root."leaseOwner" IS NULL AND root."leaseExpiresAt" IS NULL AS "rootLeaseCleared",
+        root."leaseOwner" IS NOT NULL AND root."leaseOwner" = turn."leaseOwnerId" AS "rootLeaseMatchesTurn",
         child."status" AS "childStatus", child."failureReason" AS "childFailure",
-        child."result"->'taskGraphVerificationReport' AS "childVerificationReport"
+        child."result"->'taskGraphVerificationReport' AS "childVerificationReport",
+        wait."status" AS "waitStatus", CASE WHEN wait."id" IS NULL THEN 0 ELSE 1 END::int AS "waitStatusCount",
+        wait."errorCode" AS "waitErrorCode", wait."resolvedAt" IS NOT NULL AS "waitResolved",
+        wait."suspendedAt" IS NOT NULL AS "waitSuspended", wait."consumedAt" IS NOT NULL AS "waitConsumed",
+        CASE WHEN jsonb_typeof(wait."targetTaskIds") = 'array' THEN jsonb_array_length(wait."targetTaskIds") ELSE NULL END::int AS "waitTargetCount",
+        CASE WHEN jsonb_typeof(wait."matchedTaskIds") = 'array' THEN jsonb_array_length(wait."matchedTaskIds") ELSE NULL END::int AS "waitMatchedCount",
+        waitStep."status" AS "waitStepStatus", waitStep."errorCode" AS "waitStepError",
+        (SELECT COUNT(*)::int FROM "agent_steps" AS candidate WHERE candidate."sessionId" = turn."sessionId"
+          AND candidate."turnId" = turn."id" AND candidate."taskId" = root."id" AND candidate."id" = $6) AS "candidateRows",
+        (SELECT candidate."status" FROM "agent_steps" AS candidate WHERE candidate."sessionId" = turn."sessionId"
+          AND candidate."turnId" = turn."id" AND candidate."taskId" = root."id" AND candidate."id" = $6 LIMIT 1) AS "candidateStatus",
+        (SELECT candidate."errorCode" FROM "agent_steps" AS candidate WHERE candidate."sessionId" = turn."sessionId"
+          AND candidate."turnId" = turn."id" AND candidate."taskId" = root."id" AND candidate."id" = $6 LIMIT 1) AS "candidateError",
+        (SELECT COUNT(*)::int FROM "agent_root_budget_wait_bindings" AS binding WHERE binding."userId" = turn."userId"
+          AND binding."sessionId" = turn."sessionId" AND binding."turnId" = turn."id" AND binding."rootTaskId" = root."id"
+          AND binding."waitId" = wait."id") AS "bindingRows",
+        (SELECT COUNT(*)::int FROM "agent_root_budget_wait_bindings" AS binding WHERE binding."userId" = turn."userId"
+          AND binding."sessionId" = turn."sessionId" AND binding."turnId" = turn."id" AND binding."rootTaskId" = root."id"
+          AND binding."waitId" = wait."id" AND binding."stepId" = $6) AS "bindingMatchesCandidate",
+        (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId" = turn."sessionId"
+          AND event."turnId" = turn."id" AND event."type" = 'turn.resumed') AS "resumedEvents",
+        (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId" = turn."sessionId"
+          AND event."turnId" = turn."id" AND event."type" = 'turn.resumed' AND event."itemId" IS NULL
+          AND event."taskId" IS NULL AND event."actor" = 'system' AND event."correlationId" = turn."id"
+          AND event."causationId" = wait."id" AND event."idempotencyKey" = $7
+          AND event."payload"->>'waitId' = wait."id" AND event."payload"->>'turnId' = turn."id"
+          AND event."payload"->>'status' = wait."status"
+          AND CASE WHEN wait."errorCode" IS NULL THEN event."payload"->'errorCode' = 'null'::jsonb
+            ELSE event."payload"->>'errorCode' = wait."errorCode" END
+          AND event."payload"->'matchedTaskIds' = wait."matchedTaskIds") AS "exactResumedEvents",
+        (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId" = turn."sessionId"
+          AND event."turnId" = turn."id" AND event."type" = 'turn.failed') AS "failedEvents",
+        (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId" = turn."sessionId"
+          AND event."turnId" = turn."id" AND event."type" = 'turn.failed' AND event."itemId" IS NOT NULL
+          AND event."taskId" = root."id" AND event."actor" = 'orchestrator' AND event."correlationId" = turn."id"
+          AND left(event."idempotencyKey", char_length('turn:' || turn."id" || ':event:turn-failed:'))
+            = 'turn:' || turn."id" || ':event:turn-failed:'
+          AND event."payload"->>'turnId' = turn."id" AND event."payload"->>'taskId' = root."id"
+          AND event."payload"->>'errorCode' IS NOT NULL
+          AND event."idempotencyKey" = 'turn:' || turn."id" || ':event:turn-failed:' || (event."payload"->>'errorCode')) AS "exactFailedEvents",
+        (SELECT COUNT(*)::int FROM "agent_outbox" AS outbox WHERE outbox."aggregateId" = turn."sessionId"
+          AND outbox."topic" = 'agent.turn.dispatch' AND outbox."idempotencyKey" = $8) AS "dispatchRows",
+        (SELECT COUNT(*)::int FROM "agent_outbox" AS outbox WHERE outbox."aggregateId" = turn."sessionId"
+          AND outbox."topic" = 'agent.turn.dispatch' AND outbox."idempotencyKey" = $8 AND outbox."publishedAt" IS NOT NULL) AS "dispatchPublishedRows",
+        (SELECT MAX(outbox."attemptCount")::int FROM "agent_outbox" AS outbox WHERE outbox."aggregateId" = turn."sessionId"
+          AND outbox."topic" = 'agent.turn.dispatch' AND outbox."idempotencyKey" = $8) AS "dispatchAttempts",
+        (SELECT COUNT(*)::int FROM "agent_outbox" AS outbox WHERE outbox."aggregateId" = turn."sessionId"
+          AND outbox."topic" = 'agent.turn.dispatch' AND outbox."idempotencyKey" = $8 AND outbox."payload"->>'ownerId' = $9) AS "dispatchOwnerRows"
       FROM "agent_turns" AS turn
       JOIN "sub_agent_tasks" AS root ON root."id" = turn."rootTaskId" AND root."sessionId" = turn."sessionId"
         AND root."turnId" = turn."id" AND root."parentTaskId" IS NULL
       LEFT JOIN "sub_agent_tasks" AS child ON child."id" = $4 AND child."sessionId" = turn."sessionId"
         AND child."turnId" = turn."id" AND child."rootTaskId" = root."id" AND child."parentTaskId" = root."id"
+      LEFT JOIN "agent_root_budget_waits" AS wait ON wait."id" = $10 AND wait."userId" = turn."userId"
+        AND wait."sessionId" = turn."sessionId" AND wait."turnId" = turn."id" AND wait."rootTaskId" = root."id"
+      LEFT JOIN "agent_steps" AS waitStep ON waitStep."id" = wait."stepId" AND waitStep."sessionId" = wait."sessionId"
+        AND waitStep."turnId" = wait."turnId" AND waitStep."taskId" = wait."rootTaskId"
       WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3 AND turn."rootTaskId" = $5`,
-    [ids.turnId, ids.sessionId, ids.userId, ids.childTaskId, ids.rootTaskId])
+    [ids.turnId, ids.sessionId, ids.userId, ids.childTaskId, ids.rootTaskId, candidateId, resumedKey, dispatchKey, dispatchOwner, ids.waitId])
     if (state.rows.length !== 1 || !state.rows[0]?.childStatus) {
       await client.query("ROLLBACK")
       return "terminal_snapshot=unavailable"
@@ -485,10 +599,26 @@ async function safeWorkerTwoTerminalSnapshot(ids: FixtureIds): Promise<string> {
         AND "type" IN ('step.started', 'step.completed', 'model.started', 'model.completed', 'model.failed', 'model.usage')
       GROUP BY "taskId", "type" ORDER BY "taskId", "type"`,
     [ids.sessionId, ids.turnId, ids.rootTaskId, ids.childTaskId])
-    const snapshot = projectSafeTerminalSnapshot({ ...state.rows[0], rootTaskId: ids.rootTaskId,
-      childTaskId: ids.childTaskId, steps: steps.rows, events: events.rows })
+    const failedEventFamilies = await client.query<SafeTurnFailureRow>(`SELECT CASE event."payload"->>'errorCode'
+        WHEN 'budget_exhausted' THEN 'budget' WHEN 'step_limit' THEN 'budget'
+        WHEN 'business_precondition_failed' THEN 'completion_gate' WHEN 'lease_lost' THEN 'lease'
+        WHEN 'root_budget_wait_turn_fenced' THEN 'lease' WHEN 'no_progress' THEN 'no_progress'
+        WHEN 'turn_execution_failed' THEN 'execution' WHEN 'persistence_conflict' THEN 'persistence'
+        WHEN 'model_incomplete' THEN 'model' WHEN 'provider_result_unknown' THEN 'model'
+        ELSE 'other' END AS "failureFamily", COUNT(*)::int AS "count"
+      FROM "agent_events" AS event JOIN "agent_sessions" AS session
+        ON session."id" = event."sessionId" AND session."userId" = $3
+      JOIN "agent_turns" AS turn ON turn."id" = event."turnId" AND turn."sessionId" = event."sessionId"
+        AND turn."userId" = $3 AND turn."rootTaskId" = $4
+      WHERE event."sessionId" = $1 AND event."turnId" = $2 AND event."type" = 'turn.failed'
+        AND event."actor" = 'orchestrator' GROUP BY "failureFamily" ORDER BY "failureFamily" LIMIT 8`,
+    [ids.sessionId, ids.turnId, ids.userId, ids.rootTaskId])
+    const waitSnapshot = projectSafeWorkerTwoWaitSnapshot({ ...state.rows[0]!, rootSteps: steps.rows.filter(row => row.taskId === ids.rootTaskId),
+      childSteps: steps.rows.filter(row => row.taskId === ids.childTaskId), rootEvents: events.rows.filter(row => row.taskId === ids.rootTaskId),
+      childEvents: events.rows.filter(row => row.taskId === ids.childTaskId), failedEventFamilies: failedEventFamilies.rows,
+      rootTaskId: ids.rootTaskId, childTaskId: ids.childTaskId })
     await client.query("COMMIT")
-    return snapshot
+    return waitSnapshot
   } catch {
     try { await client?.query("ROLLBACK") } catch { /* Diagnostic read failure stays unavailable. */ }
     return "terminal_snapshot=unavailable"
@@ -713,6 +843,30 @@ describe("Root budget disposable queue pause ownership", () => {
       + ";rootStepOrdinals=0:completed/none:1,1:failed/completion_gate:1"
       + ";finalRejected=1/business_precondition_failed/child_tasks_pending;finalRejectedOrdinals=1:1/business_precondition_failed/child_tasks_pending"
       + ";rootSteps=failed:1/other;rootEvents=modelStarted:1;budget=6/2/2/2/2/1")
+    const workerTwoSnapshot = projectSafeWorkerTwoWaitSnapshot({
+      turnStatus: "failed", turnError: "private turn text", turnLeaseCleared: true,
+      rootStatus: "waiting", rootFailure: null, rootLeaseCleared: true, rootLeaseMatchesTurn: false,
+      childStatus: "completed", childFailure: null, childVerificationReport: {
+        status: "passed", reasonCode: "criteria_met", criteria: [{ status: "passed" }],
+      }, waitStatus: "ready", waitStatusCount: 1, waitErrorCode: "private wait code", waitResolved: true,
+      waitSuspended: true, waitConsumed: false, waitTargetCount: 1, waitMatchedCount: 1,
+      waitStepStatus: "completed", waitStepError: null, candidateRows: 1, candidateStatus: "running", candidateError: null,
+      bindingRows: 0, bindingMatchesCandidate: 0, resumedEvents: 1, exactResumedEvents: 1,
+      failedEvents: 1, exactFailedEvents: 1, dispatchRows: 1, dispatchPublishedRows: 1,
+      dispatchAttempts: 1, dispatchOwnerRows: 1,
+      rootSteps: [{ taskId: "root", status: "completed", errorCode: null, count: 2 },
+        { taskId: "root", status: "waiting_for_dependency", errorCode: null, count: 1 }],
+      childSteps: [{ taskId: "child", status: "completed", errorCode: null, count: 2 }],
+      rootEvents: [{ taskId: "root", type: "model.started", count: 2 }],
+      childEvents: [{ taskId: "child", type: "model.completed", count: 2 }],
+      failedEventFamilies: [{ failureFamily: "completion_gate", count: 1 }, { failureFamily: "private family", count: 1 }],
+      rootTaskId: "root", childTaskId: "child",
+    })
+    expect(workerTwoSnapshot).toBe("terminal_snapshot=turn:failed/other/leaseCleared:yes;root:waiting/none/leaseCleared:yes/leaseMatchesTurn:no"
+      + ";child:completed/none;childVerification=passed/criteria_met:1p0f0u;wait=ready/other/resolved:yes/suspended:yes/consumed:no/targets:1/matched:1"
+      + ";waitStep=completed/none;candidate=1/running/none;binding=0/0;resume=1/1;turnFailed=1/1/completion_gate:1,other:1;dispatch=1/1/1/1"
+      + ";rootSteps=completed:2/none,waiting_for_dependency:1/none;childSteps=completed:2/none;rootEvents=modelStarted:2;childEvents=modelCompleted:2")
+    expect(workerTwoSnapshot).not.toContain("private")
     expect(waitSnapshot).not.toContain("private")
     expect(projectSafeWorkerOneWaitSnapshot({ turnStatus: "private", turnError: "private", turnLeaseCleared: "private",
       rootStatus: "private", rootFailure: "private", childStatus: "private", childFailure: "private", waitStatus: "private",
