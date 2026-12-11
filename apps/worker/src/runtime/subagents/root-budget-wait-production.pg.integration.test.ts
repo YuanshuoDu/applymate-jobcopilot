@@ -716,14 +716,64 @@ describePg("restricted Root Wait discovery on disposable PostgreSQL", () => {
   })
 
   it("rotates fair pages, serializes scanner claims, reclaims expired leases, and rejects stale tokens", async () => {
+    type FairPagePhase = "seed" | "initial_reset" | "eligible_count" | "fair_claim" | "fair_complete" | "fair_ack"
+      | "concurrency_reset" | "holder_connect" | "holder_begin" | "holder_claim" | "contender_start" | "observe_lock"
+      | "holder_commit" | "contender_result" | "holder_complete" | "holder_ack" | "holder_cleanup"
+      | "abandoned_claim" | "stale_ack" | "expire_lease" | "read_constraint" | "drop_constraint"
+      | "write_malformed_cursor" | "verify_malformed_cursor" | "restore_constraint" | "reclaimed_claim"
+      | "reclaimed_complete" | "reclaimed_ack" | "invalid_limit" | "invalid_page_limit" | "invalid_sql_limit"
+    let phase: FairPagePhase = "seed"
+    let diagnosticPromise: Promise<void> | undefined
+    const phaseTimer = setTimeout(() => {
+      const observedPhase = phase
+      const pools = {
+        fixture: { total: pool?.totalCount ?? 0, idle: pool?.idleCount ?? 0, waiting: pool?.waitingCount ?? 0 },
+        scannerPrimary: { total: scannerPool?.totalCount ?? 0, idle: scannerPool?.idleCount ?? 0, waiting: scannerPool?.waitingCount ?? 0 },
+        scannerSecondary: { total: secondScannerPool?.totalCount ?? 0, idle: secondScannerPool?.idleCount ?? 0, waiting: secondScannerPool?.waitingCount ?? 0 },
+        candidate: { total: candidatePool?.totalCount ?? 0, idle: candidatePool?.idleCount ?? 0, waiting: candidatePool?.waitingCount ?? 0 },
+      }
+      const report = async () => {
+        let activity: Record<string, unknown> = { status: "pool_busy" }
+        if (pool && pool.idleCount > 0 && pool.waitingCount === 0) {
+          let client: PoolClient | undefined
+          try {
+            client = await pool.connect()
+            await client.query("BEGIN READ ONLY")
+            await client.query("SET LOCAL statement_timeout = '750ms'")
+            const result = await client.query<{ fixtureIdleTransaction: number; fixtureLockWait: number; primaryIdleTransaction: number;
+              primaryLockWait: number; secondaryIdleTransaction: number; secondaryLockWait: number }>(`SELECT
+              count(*) FILTER (WHERE application_name = 'root_wait_discovery_fixture' AND state = 'idle in transaction')::integer AS "fixtureIdleTransaction",
+              count(*) FILTER (WHERE application_name = 'root_wait_discovery_fixture' AND wait_event_type = 'Lock')::integer AS "fixtureLockWait",
+              count(*) FILTER (WHERE application_name = 'root_wait_discovery_scanner_primary' AND state = 'idle in transaction')::integer AS "primaryIdleTransaction",
+              count(*) FILTER (WHERE application_name = 'root_wait_discovery_scanner_primary' AND wait_event_type = 'Lock')::integer AS "primaryLockWait",
+              count(*) FILTER (WHERE application_name = 'root_wait_discovery_scanner_secondary' AND state = 'idle in transaction')::integer AS "secondaryIdleTransaction",
+              count(*) FILTER (WHERE application_name = 'root_wait_discovery_scanner_secondary' AND wait_event_type = 'Lock')::integer AS "secondaryLockWait"
+              FROM pg_catalog.pg_stat_activity WHERE application_name IN ('root_wait_discovery_fixture',
+                'root_wait_discovery_scanner_primary', 'root_wait_discovery_scanner_secondary')`)
+            activity = { status: "observed", ...result.rows[0] }
+            await client.query("ROLLBACK")
+          } catch {
+            await client?.query("ROLLBACK").catch(() => undefined)
+            activity = { status: "unavailable" }
+          } finally { client?.release() }
+        }
+        console.error("ROOT_WAIT_FAIR_PAGE_DIAGNOSTIC", JSON.stringify({ phase: observedPhase, pools, activity }))
+      }
+      diagnosticPromise = report()
+    }, 3500)
+    try {
+    phase = "seed"
     const first = await seed("one"), second = await seed("two")
+    phase = "initial_reset"
     await resetCursor()
+    phase = "eligible_count"
     const eligible = await pool!.query<{ count: string }>(`SELECT count(*)::text AS count FROM public.agent_root_budget_waits
       WHERE "consumedAt" IS NULL AND "suspendedAt" IS NULL AND "status" IN ('waiting','ready','timed_out','interrupted','closed','scope_conflict')`)
     const maximum = Number(eligible.rows[0]?.count ?? 0) + 3
     const seen = new Set<string>()
     let wrapped = false
     for (let index = 0; index < maximum; index += 1) {
+      phase = "fair_claim"
       const page = await discovery.claimPage(2)
       expect(page).not.toBeNull()
       expect(page!.status).not.toBe("busy")
@@ -732,8 +782,10 @@ describePg("restricted Root Wait discovery on disposable PostgreSQL", () => {
       for (const candidate of page!.candidates) {
         if (seen.has(candidate.waitId)) repeated = true
         seen.add(candidate.waitId)
+        phase = "fair_complete"
         expect(await discovery.completeCandidate(page!.leaseToken!, candidate)).toBe(true)
       }
+      phase = "fair_ack"
       expect(await discovery.acknowledgePage(page!.leaseToken!)).toBe(true)
       if (repeated) { wrapped = true; break }
     }
@@ -741,19 +793,25 @@ describePg("restricted Root Wait discovery on disposable PostgreSQL", () => {
     expect(seen.has(second.waitId)).toBe(true)
     expect(wrapped).toBe(true)
 
+    phase = "concurrency_reset"
     await resetCursor()
     const secondScanner = postgresRootBudgetWaitDiscovery(secondScannerPool!, candidatePool!)
+    phase = "holder_connect"
     const holder = await scannerPool!.connect()
     let contender: Promise<Awaited<ReturnType<typeof secondScanner.claimPage>>> | undefined
     let holderToken: string | null = null
     try {
+      phase = "holder_begin"
       await holder.query("BEGIN")
       const holderPid = Number((await holder.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0]?.pid)
+      phase = "holder_claim"
       const held = await holder.query<{ status: string; leaseToken: string }>("SELECT * FROM root_wait_discovery.claim_page($1::integer)", [2])
       expect(held.rows[0]?.status).toBe("claimed")
       holderToken = held.rows[0]?.leaseToken ?? null
       expect(holderToken).toBeTruthy()
+      phase = "contender_start"
       contender = secondScanner.claimPage(2)
+      phase = "observe_lock"
       await vi.waitFor(async () => {
         const waiting = await pool!.query<{ pid: number; blockers: number[] }>(`SELECT activity.pid, pg_catalog.pg_blocking_pids(activity.pid) AS blockers
           FROM pg_catalog.pg_stat_activity AS activity WHERE activity.application_name = 'root_wait_discovery_scanner_secondary'
@@ -762,23 +820,30 @@ describePg("restricted Root Wait discovery on disposable PostgreSQL", () => {
         expect(waiting.rows[0]?.pid).not.toBe(holderPid)
         expect(waiting.rows[0]?.blockers).toContain(holderPid)
       }, { timeout: 5000, interval: 20 })
+      phase = "holder_commit"
       await holder.query("COMMIT")
+      phase = "contender_result"
       expect(await contender).toMatchObject({ status: "busy" })
+      phase = "holder_complete"
       for (const fixture of [first, second]) expect(await discovery.completeCandidate(holderToken!, {
         delivery: "fresh", protocolVersion: 1, waitId: fixture.waitId, discoverySequence: fixture.discoverySequence,
         userId: fixture.userId, sessionId: fixture.sessionId, turnId: fixture.turnId, rootTaskId: fixture.rootTaskId, stepId: fixture.stepId,
       })).toBe(true)
+      phase = "holder_ack"
       expect(await discovery.acknowledgePage(holderToken!)).toBe(true)
     } finally {
+      phase = "holder_cleanup"
       await holder.query("ROLLBACK").catch(() => undefined)
       holder.release()
       await contender?.catch(() => null)
     }
 
     await resetCursor()
+    phase = "abandoned_claim"
     const abandoned = await discovery.claimPage(2)
     expect(abandoned?.status).toBe("claimed")
     const abandonedToken = abandoned!.leaseToken!
+    phase = "stale_ack"
     expect(await discovery.acknowledgePage(abandonedToken)).toBe(false)
     const firstCandidate = abandoned!.candidates[0]!
     expect(await discovery.completeCandidate(abandonedToken, { ...firstCandidate, userId: "forged-owner" })).toBe(false)
@@ -786,37 +851,53 @@ describePg("restricted Root Wait discovery on disposable PostgreSQL", () => {
     const before = await pool!.query(`SELECT after_sequence, cycle_max_sequence FROM root_wait_discovery.scan_state WHERE id`)
     expect(await discovery.acknowledgePage("123e4567-e89b-42d3-a456-426614174000")).toBe(false)
     expect(await pool!.query(`SELECT after_sequence, cycle_max_sequence FROM root_wait_discovery.scan_state WHERE id`)).toEqual(before)
+    phase = "expire_lease"
     await pool!.query(`UPDATE root_wait_discovery.scan_state SET lease_expires_at = clock_timestamp() - INTERVAL '1 second' WHERE id`)
     expect(await discovery.renewPage(abandonedToken)).toBe(false)
+    phase = "read_constraint"
     const malformedConstraint = await pool!.query<{ definition: string }>(`SELECT pg_catalog.pg_get_constraintdef(oid) AS definition
       FROM pg_catalog.pg_constraint WHERE conrelid = 'root_wait_discovery.scan_state'::regclass
         AND conname = 'root_wait_discovery_cursor_cycle_check'`)
     expect(malformedConstraint.rows).toHaveLength(1)
+    phase = "drop_constraint"
     await pool!.query(`ALTER TABLE root_wait_discovery.scan_state DROP CONSTRAINT root_wait_discovery_cursor_cycle_check`)
     try {
+      phase = "write_malformed_cursor"
       await pool!.query(`UPDATE root_wait_discovery.scan_state SET after_sequence = 2, cycle_max_sequence = 1 WHERE id`)
       const malformedBefore = await pool!.query(`SELECT after_sequence, cycle_max_sequence FROM root_wait_discovery.scan_state WHERE id`)
+      phase = "verify_malformed_cursor"
       expect(await discovery.claimPage(2)).toBeNull()
       expect(await pool!.query(`SELECT after_sequence, cycle_max_sequence FROM root_wait_discovery.scan_state WHERE id`)).toEqual(malformedBefore)
     } finally {
+      phase = "restore_constraint"
       await pool!.query(`UPDATE root_wait_discovery.scan_state SET after_sequence = NULL, cycle_max_sequence = NULL WHERE id`)
       await pool!.query(`ALTER TABLE root_wait_discovery.scan_state ADD CONSTRAINT root_wait_discovery_cursor_cycle_check ${malformedConstraint.rows[0]!.definition}`)
     }
 
     const restarted = postgresRootBudgetWaitDiscovery(scannerPool!, candidatePool!)
+    phase = "reclaimed_claim"
     const reclaimed = await restarted.claimPage(2)
     expect(reclaimed?.status).toBe("claimed")
     expect(reclaimed?.candidates).toEqual(abandoned?.candidates)
+    phase = "reclaimed_complete"
     for (const candidate of reclaimed!.candidates) expect(await restarted.completeCandidate(reclaimed!.leaseToken!, candidate)).toBe(true)
     expect(await restarted.acknowledgePage(abandonedToken)).toBe(false)
+    phase = "reclaimed_ack"
     expect(await restarted.acknowledgePage(reclaimed!.leaseToken!)).toBe(true)
     expect(await restarted.acknowledgePage(reclaimed!.leaseToken!)).toBe(false)
 
+    phase = "invalid_limit"
     expect(await discovery.claimPage(101)).toBeNull()
+    phase = "invalid_page_limit"
     expect(await discovery.claimPage(1)).toBeNull()
+    phase = "invalid_sql_limit"
     const scanner = await scannerPool!.connect()
     try { await expect(scanner.query(`SELECT * FROM root_wait_discovery.claim_page($1::integer)`, [0])).rejects.toMatchObject({ code: "22023" }) }
     finally { scanner.release() }
+    } finally {
+      clearTimeout(phaseTimer)
+      await diagnosticPromise
+    }
   })
 
   it("durably defers a poison candidate before cursor acknowledgement and removes only a later successful retry", async () => {
