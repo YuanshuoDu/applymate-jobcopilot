@@ -17,6 +17,7 @@ import { rootBudgetWaitCandidateStepId } from "../subagents/root-budget-wait-pro
 import { resolveRootBudgetWait } from "../subagents/root-budget-wait-resolver.js"
 import { createPgTaskGraphCommandPort } from "../subagents/pg-task-graph-command-port.js"
 import { TASK_GRAPH_TEMPLATES } from "../subagents/task-graph-template-definitions.js"
+import { parseTaskGraphSnapshot } from "../subagents/task-graph-snapshot.js"
 import { taskGraphLifecycleKey, taskGraphProposalKey } from "../subagents/task-graph-receipt-keys.js"
 import { buildCognitiveAgendaStepReceipt } from "./cognitive-agenda-progress-delta.js"
 import { buildCognitiveActionAgenda } from "./cognitive-action-agenda.js"
@@ -28,6 +29,7 @@ import { createPgTurnEngineStore } from "./turn-engine-store.js"
 import { buildModelRequest } from "./turn-engine-messages.js"
 import { toRepositoryJson } from "./turn-engine-types.js"
 import { ROOT_CHILD_STEP_BUDGET_ENABLED_ENV, readRootStepReservations } from "./turn-engine-root-step-reservations.js"
+import { CHILD_STEP_RESERVATION_POLICY, taskGraphChildStepReservationPolicy } from "./turn-engine-child-step-reservation-ledger.js"
 import { TASK_GRAPH_SHARED_STEP_BUDGET_FAILURE_REASON } from "../planning/task-graph-transition-rules.js"
 
 const DATABASE_NAME = "applymate_agent_brain_ci"
@@ -41,6 +43,11 @@ const PROFILE: ModelCapabilityProfile = {
 const MODEL_SNAPSHOT: RepositoryJsonValue = { provider: PROFILE.provider, model: PROFILE.model }
 const BUDGET_SNAPSHOT: RepositoryJsonValue = { limits: { maxSteps: 4 } }
 const ROOT_BUDGET_WAIT_CHILD_NODE_KEY = "wait-target"
+const SCOUT_VERIFICATION = {
+  schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION,
+  role: "scout",
+  criteria: [{ id: "candidate-count", check: { kind: "candidate_count_gte", minimum: 1 } }],
+} as const
 const webRequire = createRequire(new URL("../../../../web/package.json", import.meta.url))
 const previousBudgetFlag = process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV]
 
@@ -596,9 +603,7 @@ async function createWaitFixture(database: Pool, options: { maxSteps?: number; i
     await turnStore.appendEvent({ owner, id: agendaEventKey, itemId: null, type: COGNITIVE_AGENDA_EVENT_TYPE,
       correlationId: rootStepId, causationId: stepStarted.id, idempotencyKey: agendaEventKey, payload: toRepositoryJson(agendaReceipt) })
     const scoutNode = { key: ROOT_BUDGET_WAIT_CHILD_NODE_KEY, templateId: "scout", goal: "Search for current roles",
-      successCriteria: ["Persist relevant results"], dependsOn: [],
-      verification: { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "scout" as const,
-        criteria: [{ id: "candidate-count", check: { kind: "candidate_count_gte" as const, minimum: 1 } }] } }
+      successCriteria: ["Persist relevant results"], dependsOn: [], verification: SCOUT_VERIFICATION }
     const plan = await createPgTaskGraphCommandPort(database as unknown as PgSubagentPool).appendAndSchedule({
       scope: { userId, sessionId, turnId, rootTaskId, parentTaskId: rootTaskId, stepId: rootStepId,
         turnLeaseOwner: lease.ownerId, turnLeaseVersion: lease.leaseVersion,
@@ -631,10 +636,17 @@ async function createWaitFixture(database: Pool, options: { maxSteps?: number; i
       if (!analyst || analyst.status !== "running") throw new Error("Root budget fixture could not claim the unreserved Analyst child")
     }
 
-    const planEvent = await database.query<{ id: string }>(`SELECT "id" FROM "agent_events" WHERE "sessionId" = $1
+    const planEvent = await database.query<{ id: string; content: unknown }>(`SELECT "id", "payload"->'item'->'content' AS "content"
+      FROM "agent_events" WHERE "sessionId" = $1
       AND "turnId" = $2 AND "taskId" = $3 AND "idempotencyKey" = $4`,
     [sessionId, turnId, rootTaskId, taskGraphProposalKey(rootTaskId, 0)])
-    if (planEvent.rows.length !== 1) throw new Error("Root budget fixture could not read the committed TaskGraph plan receipt")
+    if (planEvent.rows.length !== 1 || !planEvent.rows[0]?.content) throw new Error("Root budget fixture could not read the committed TaskGraph plan receipt")
+    const persistedPlan = parseTaskGraphSnapshot(planEvent.rows[0].content)
+    const persistedScout = persistedPlan.nodes.find(node => node.key === "wait-target")
+    if (!persistedScout || persistedScout.verificationDisposition !== "typed"
+      || taskGraphChildStepReservationPolicy(persistedScout.templateId, TASK_GRAPH_TEMPLATES.scout, persistedScout) !== CHILD_STEP_RESERVATION_POLICY) {
+      throw new Error("Root budget fixture did not persist its registered typed Scout contract")
+    }
     await turnStore.updateStep({ owner, stepId: rootStepId, status: "completed", finishReason: null, errorCode: null,
       inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0, now: new Date() })
     const completed = await turnStore.appendEvent({ owner, id: `turn:${turnId}:event:step-completed:${rootStepId}`, itemId: null,
