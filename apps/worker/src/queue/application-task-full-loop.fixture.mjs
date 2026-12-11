@@ -307,7 +307,7 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, 
     queue: { ...queue, completedFillQueue: completedFillDispatchQueue }, pool: completedFillWorkerPoolResource?.pool,
     environment: completedEnvironment, report: say,
   })
-  const approvedFillTerminalAdmission = reviewedPreIntent || reviewedCompletedFill
+  const approvedFillTerminalAdmission = reviewedPreIntent || reviewedCompletedFill || reviewedSubmit
     ? (await import("../runtime/turns/turn-queue-admission.ts")).protectedApprovedFillTerminalAdmission : undefined
   const flags = { ...resolveProductionAgentFlags(), taskGraphPlanningEnabled: true, childExecutionEnabled: true,
     coordinationEnabled: true, consumeWaitOutcomes: true, canonicalAutomationEnabled: false, turnBoundaryCompactionEnabled: false }

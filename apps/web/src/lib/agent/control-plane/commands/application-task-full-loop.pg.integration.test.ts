@@ -4253,7 +4253,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       && content.approvalId === approvalId && content.action === "submit_application" && content.decision === "approved"
       && content.toolCallId === "application-submit:" + applicationTaskId && content.receiptRevision === approval.revision
       && content.responseAvailable === true && content.respondedAt === approval.decidedAt?.toISOString(), "exact resolved Wait").toBe(true)
-    expect(session.status).toBe("waiting_for_user")
+    expect(session.status).toBe("running")
     expect(task.status === "waiting_for_authorization" && task.checkpoint === "form_filled" && task.workerTaskId === null
       && task.question === null, "owned application remains paused at form_filled").toBe(true)
     expect({ outboxCount, queuedEventCount, attemptCount, scopedJobs: jobs.filter(job => jsonString(job.data, "applicationTaskId") === applicationTaskId).length })
