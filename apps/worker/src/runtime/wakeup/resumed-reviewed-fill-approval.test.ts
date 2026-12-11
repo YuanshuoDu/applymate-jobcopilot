@@ -16,6 +16,10 @@ describe("resumed reviewed Fill approval owner", () => {
     expect(matchesResumedApprovalOwner(root, identity, resumed)).toBe(true)
   })
 
+  it("matches the exact Turn lease while a resumed dependency Root awaits its normal rebind", () => {
+    expect(matchesResumedApprovalOwner({ ...root, status: "waiting", leaseOwner: null, leaseExpiresAt: null }, identity, resumed)).toBe(true)
+  })
+
   it.each([
     ["foreign owner", { ...root, leaseOwner: "other" }],
     ["different lease generation", { ...root, turnLeaseVersion: lease.leaseVersion + 1 }],
@@ -24,6 +28,8 @@ describe("resumed reviewed Fill approval owner", () => {
     ["inactive Turn", { ...root, turnStatus: "waiting_for_approval" }],
     ["noncanonical Turn", { ...root, turnExecutionMode: "legacy" }],
     ["stale revision", { ...root, turnRevision: resumed.approvalRevision + 3 }],
+    ["waiting-for-user Root", { ...root, status: "waiting_for_user", leaseOwner: null, leaseExpiresAt: null }],
+    ["waiting Root with a stale lease", { ...root, status: "waiting", leaseOwner: "other", leaseExpiresAt: null }],
   ])("rejects %s", (_label, actual) => {
     expect(matchesResumedApprovalOwner(actual, identity, resumed)).toBe(false)
   })

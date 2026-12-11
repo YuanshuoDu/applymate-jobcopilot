@@ -146,6 +146,16 @@ describe("reviewed Fill wake disposition", () => {
     const resumed = { lease, approvalRevision: 3, turnRevision: 7 }
     await expect(readReviewedFillWakeDisposition(ownedClient(resumedRoot).client, identity, undefined, resumed)).resolves.toBe("ordinary")
 
+    const beforeRootRebind = { ...resumedRoot, status: "waiting", leaseOwner: null, leaseExpiresAt: null }
+    await expect(readReviewedFillWakeDisposition(ownedClient(beforeRootRebind).client, identity, undefined, resumed))
+      .resolves.toBe("ordinary")
+    const staleWaitingRootLease = { ...beforeRootRebind, leaseOwner: "old-worker" }
+    await expect(readReviewedFillWakeDisposition(ownedClient(staleWaitingRootLease).client, identity, undefined, resumed))
+      .resolves.toBe("blocked")
+    const waitingForUserRoot = { ...beforeRootRebind, status: "waiting_for_user" }
+    await expect(readReviewedFillWakeDisposition(ownedClient(waitingForUserRoot).client, identity, undefined, resumed))
+      .resolves.toBe("blocked")
+
     const changedRootLease = { ...resumedRoot, leaseOwner: "other-worker" }
     await expect(readReviewedFillWakeDisposition(ownedClient(changedRootLease).client, identity, undefined, resumed)).resolves.toBe("parked")
     const changedTurnLease = { ...resumedRoot, turnLeaseVersion: lease.leaseVersion + 1 }
