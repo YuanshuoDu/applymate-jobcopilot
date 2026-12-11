@@ -7,6 +7,7 @@ import {
   readRootTaskHistoryObjectiveSnapshotPayload, rootTaskHistoryObjectiveSnapshotKey,
 } from "./root-task-history-objective-snapshot-codec.js"
 import type { RootTaskHistoryFence } from "./root-task-history-fence.js"
+import type { RootTaskHistoryNodeLesson } from "./root-task-history-lesson-schema.js"
 import type { RootTaskHistorySessionAuthorization } from "./root-task-history-session-memory.js"
 
 const auth: RootTaskHistorySessionAuthorization = { eventId: "agent-root-task-history-auth", sessionId: "session-current", userId: "user-1",
@@ -15,6 +16,15 @@ const fence: RootTaskHistoryFence = { currentStartSequence: 3n, currentStartWitn
   objectiveDigest: "a".repeat(64), currentOrigin: JSON.stringify(["user", "none"]) }
 const identityInput = { lease: { userId: "user-1", sessionId: "session-current" }, authorization: auth, fence,
   acceptedInputRevision: 0n, steerEvidence: { kind: "no_accepted_steer" as const } }
+const explicitObjectiveInput = { ...identityInput, fence: { ...fence,
+  currentOrigin: '["user","objective_task_graph_execution",1]' } }
+const passedAnalystLesson = {
+  ordinalScope: "source_graph_local", advisoryOnly: true, notCurrentEvidence: true, nodeOrdinal: 1, criterionFailures: [],
+  passedCriteria: [
+    { criterionOrdinal: 1, status: "passed", check: { role: "analyst", kind: "finding_count_gte", minimum: 1 } },
+    { criterionOrdinal: 2, status: "passed", check: { role: "analyst", kind: "evidence_count_gte", minimum: 1 } },
+  ],
+} as const satisfies RootTaskHistoryNodeLesson
 
 function outcome(turn: string, root: string, xid8: string, nodes = 1): ValidatedRootTaskHistoryOutcome {
   const taskGraph = { revision: 4, nodes: Array.from({ length: nodes }, (_, index) => ({
@@ -24,6 +34,15 @@ function outcome(turn: string, root: string, xid8: string, nodes = 1): Validated
   return { sourceTurnId: turn, sourceRootTaskId: root, terminalSequence: 20n, terminalXid8: xid8,
     terminalWitnessEventId: `witness-${turn}`, sourceSessionDiffers: true,
     taskGraph: taskGraph as unknown as ValidatedRootTaskHistoryOutcome["taskGraph"] }
+}
+
+function analystSnapshot(lesson: RootTaskHistoryNodeLesson = passedAnalystLesson, status: "completed" | "failed" = "completed") {
+  const identity = createRootTaskHistoryObjectiveSnapshotIdentity(explicitObjectiveInput)!
+  const source = outcome("prior-turn", "prior-root", "19")
+  const taskGraph = { ...source.taskGraph, nodes: source.taskGraph.nodes.map(node => ({ ...node, templateId: "analyst", status })) }
+  const payload = createRootTaskHistoryObjectiveSnapshotPayload(identity, [{ ...source, taskGraph, nodeLessons: [lesson] }])
+  expect(payload).not.toBeNull()
+  return { identity, payload }
 }
 
 describe("root task history objective snapshot codec", () => {
@@ -74,6 +93,72 @@ describe("root task history objective snapshot codec", () => {
     expect(createRootTaskHistoryObjectiveSnapshotIdentity({ ...identityInput, fence: {
       ...fence, currentOrigin: JSON.stringify(["user", "other_intent", 1]),
     } })).toBeNull()
+  })
+
+  it("round-trips an explicit Objective v2 snapshot under only its original identity", () => {
+    const explicit = createRootTaskHistoryObjectiveSnapshotIdentity(explicitObjectiveInput)!
+    expect(explicit).toMatchObject({ schemaVersion: "agent-harness.v2.root-task-history-objective-snapshot.v2",
+      intentKind: "objective_task_graph_execution", intentVersion: 1 })
+    const legacy = createRootTaskHistoryObjectiveSnapshotIdentity(identityInput)!
+    expect(rootTaskHistoryObjectiveSnapshotKey(explicit)).not.toBe(rootTaskHistoryObjectiveSnapshotKey(legacy))
+    const payload = createRootTaskHistoryObjectiveSnapshotPayload(explicit, [outcome("prior-turn", "prior-root", "19")])
+    expect(readRootTaskHistoryObjectiveSnapshotPayload(payload, explicit)).toMatchObject([{ sourceTurnId: "prior-turn", terminalXid8: "19" }])
+    expect(readRootTaskHistoryObjectiveSnapshotPayload(payload, legacy)).toBeNull()
+    expect(readRootTaskHistoryObjectiveSnapshotPayload(payload, { ...explicit, userId: "foreign" })).toBeNull()
+    expect(createRootTaskHistoryObjectiveSnapshotIdentity({ ...identityInput, fence: { ...fence,
+      currentOrigin: '["automation","objective_task_graph_execution",1]' } })).toBeNull()
+  })
+
+  it("reads a valid Analyst lesson straight from the encoder", () => {
+    const { identity, payload } = analystSnapshot()
+    expect(readRootTaskHistoryObjectiveSnapshotPayload(payload, identity)).toMatchObject([
+      { sourceTurnId: "prior-turn", terminalXid8: "19", nodeLessons: [passedAnalystLesson] },
+    ])
+  })
+
+  it("reads the same Analyst lesson after JSONB-style ordering of nested object keys", () => {
+    const { identity, payload } = analystSnapshot()
+    const encoded = JSON.stringify(payload)
+    const reordered: unknown = JSON.parse(encoded, (_key, value: unknown) => {
+      if (!value || typeof value !== "object" || Array.isArray(value)) return value
+      return Object.fromEntries(Object.entries(value).sort(([left], [right]) =>
+        Buffer.byteLength(left) - Buffer.byteLength(right) || Buffer.compare(Buffer.from(left), Buffer.from(right))))
+    })
+    expect(JSON.stringify(reordered)).not.toBe(encoded)
+    expect(readRootTaskHistoryObjectiveSnapshotPayload(reordered, identity)).toMatchObject([{ nodeLessons: [passedAnalystLesson] }])
+    expect(readRootTaskHistoryObjectiveSnapshotPayload(reordered, { ...identity, acceptedInputRevision: "1" })).toBeNull()
+  })
+
+  it("rejects changed safety flags, missing or extra keys, out-of-order criteria, and mismatched roles", () => {
+    const { identity, payload } = analystSnapshot()
+    const [finding, evidence] = passedAnalystLesson.passedCriteria
+    const { notCurrentEvidence: _notCurrentEvidence, ...missingFlag } = passedAnalystLesson
+    const invalidLessons = [
+      { ...passedAnalystLesson, advisoryOnly: false },
+      missingFlag,
+      { ...passedAnalystLesson, passedCriteria: [{ ...finding, proofRef: "private" }, evidence] },
+      { ...passedAnalystLesson, passedCriteria: [evidence, finding] },
+      { ...passedAnalystLesson, passedCriteria: [{ ...finding, check: { ...finding.check, role: "scout" } }, evidence] },
+    ]
+    for (const lesson of invalidLessons) {
+      const saved = JSON.parse(JSON.stringify(payload)) as { outcomes: { nodeLessons: unknown[] }[] }
+      saved.outcomes[0]!.nodeLessons[0] = lesson
+      expect(readRootTaskHistoryObjectiveSnapshotPayload(saved, identity)).toBeNull()
+    }
+  })
+
+  it("still rejects a failure descriptor that only the same-session lesson may retain", () => {
+    const failedLesson: RootTaskHistoryNodeLesson = {
+      ordinalScope: "source_graph_local", advisoryOnly: true, notCurrentEvidence: true, nodeOrdinal: 1,
+      criterionFailures: [{ criterionOrdinal: 1, status: "failed", reasonCode: "criterion_not_met" }],
+    }
+    const { identity, payload } = analystSnapshot(failedLesson, "failed")
+    expect(readRootTaskHistoryObjectiveSnapshotPayload(payload, identity)).toMatchObject([{ nodeLessons: [failedLesson] }])
+    const saved = JSON.parse(JSON.stringify(payload)) as { outcomes: { nodeLessons: unknown[] }[] }
+    saved.outcomes[0]!.nodeLessons[0] = { ...failedLesson, criterionFailures: [{
+      ...failedLesson.criterionFailures[0], check: passedAnalystLesson.passedCriteria[0].check,
+    }] }
+    expect(readRootTaskHistoryObjectiveSnapshotPayload(saved, identity)).toBeNull()
   })
 
   it("stores only ordered minimal prior-session projections and strips raw graph and Scout query data", () => {

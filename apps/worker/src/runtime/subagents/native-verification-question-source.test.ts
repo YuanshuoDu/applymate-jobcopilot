@@ -2,9 +2,14 @@ import { describe, expect, it, vi } from "vitest"
 import type pg from "pg"
 
 import { questionId, questionItemId } from "../turns/turn-question-store-guards.js"
-import { TURN_QUESTION_INTENT_SCHEMA } from "../turns/turn-question-contract.js"
+import { OBJECTIVE_ANALYST_LOCATION_PURPOSE, OBJECTIVE_ANALYST_LOCATION_QUESTION, parseTurnQuestionArguments,
+  TURN_QUESTION_INTENT_SCHEMA } from "../turns/turn-question-contract.js"
+import { readObjectiveLocationQuestionProof } from "../turns/turn-question-objective-location-choice.js"
+import { issueNativeQuestionControlReceipt } from "../turns/native-question-attestation.js"
 import { canonicalNativeVerificationJson, type NativeVerificationEvidence } from "./native-verification-contract.js"
 import { readNativeVerificationQuestionSource, type NativeVerificationQuestionIdentity } from "./native-verification-question-source.js"
+
+vi.mock("../turns/turn-question-objective-location-choice.js", () => ({ readObjectiveLocationQuestionProof: vi.fn() }))
 
 type Row = Record<string, unknown>
 const identity: NativeVerificationQuestionIdentity = {
@@ -81,6 +86,38 @@ function clientFor(source: ReturnType<typeof answeredSource>, options: { queryEr
 }
 
 describe("native verification question source", () => {
+  it("uses the verified structured Question and preserves the user-statement evidence shape", async () => {
+    const source = answeredSource(), stepId = String(source.step.id), toolCallId = "history-call", callItemId = String(source.call.id)
+    const resultItemId = String(source.result.id), waitId = questionId(identity, stepId, toolCallId), questionItemId = String(source.item.id)
+    const input = { purpose: OBJECTIVE_ANALYST_LOCATION_PURPOSE }
+    const intent = parseTurnQuestionArguments(input)!
+    const attestation = issueNativeQuestionControlReceipt({
+      identity: { ...identity, taskId: identity.rootTaskId, stepId }, toolCallId, toolName: "agent.ask_user", toolVersion: "1",
+      actorRole: "orchestrator", capabilities: ["canManageChildren"], requestInput: input, effectiveInput: input, toolOutput: intent,
+    })!.attestation
+    source.call.userId = identity.userId
+    source.call.content = { ...(source.call.content as Row), input }
+    source.result.content = { toolCallId, output: { question: "[REDACTED]", choices: [] }, errorCode: null, nativeQuestionAttestation: attestation }
+    const choices = [{ label: "cork", value: "issued-cork" }, { label: "dublin", value: "issued-dublin" }]
+    const content = { ...(source.item.content as Row), question: OBJECTIVE_ANALYST_LOCATION_QUESTION, options: choices,
+      answer: "issued-dublin", answeredAt: "2026-12-01T10:00:00.000Z" }
+    source.item.content = content
+    const f = clientFor(source)
+    const wait = { stepId, toolCallId, waitId, questionItemId }
+    const proof = { eventId: "private-event", selectedLocation: "dublin", options: choices,
+      receipt: { ...identity, ...wait, callItemId, resultItemId, schemaVersion: "agent-harness.v2.objective-location-question.v1" as const,
+        rootAttemptCount: 1, graphRevisionAtAsk: 2, inputThroughSequence: "8", criterionId: "where",
+        objectiveScopeDigest: "private-objective-digest", confirmedLocationSteerSequence: null, locations: ["cork", "dublin"] } }
+    vi.mocked(readObjectiveLocationQuestionProof).mockResolvedValueOnce(null).mockResolvedValueOnce(proof)
+    await expect(readNativeVerificationQuestionSource(f.client, identity, 16)).resolves.toBeNull()
+    const result = await readNativeVerificationQuestionSource(f.client, identity, 16)
+    expect(readObjectiveLocationQuestionProof).toHaveBeenLastCalledWith(f.client, identity, wait, { callItemId, resultItemId, intent }, content)
+    expect(result).toHaveLength(1)
+    expect(JSON.parse(result![0]!.summary)).toEqual({ kind: "user_self_attestation", stage: "user_input",
+      question: OBJECTIVE_ANALYST_LOCATION_QUESTION, options: choices, answer: "issued-dublin" })
+    expect(JSON.stringify(result)).not.toMatch(/private-event|private-objective-digest|rootAttemptCount/)
+  })
+
   it("rederives one complete root answer with the whole original UTF-8 bytes", async () => {
     const source = answeredSource(), fixture = clientFor(source)
     const evidence = await readNativeVerificationQuestionSource(fixture.client, identity, 16)
