@@ -113,18 +113,19 @@ describe("reviewed Fill wake disposition", () => {
     ]))
   })
 
-  it("resumes only the exact current approval wake after a settled dependency park", async () => {
+  it("keeps a held application dependency park deferred even for its exact approval wake", async () => {
     const parkedRoot = { ...root, status: "waiting", result: dependency }
     const wake: AgentTurnWakeupPayload = { eventId: "wake_event", sessionId: identity.sessionId, turnId: identity.fillTurnId,
       itemId: identity.itemId, waitKind: "approval", waitId: identity.approvalId, toolCallId: identity.toolCallId,
       status: "approved", nextTurnRevision: 9 }
-    const client = ownedClient(parkedRoot).client
+    const held = ownedClient(parkedRoot)
+    expect(task).toMatchObject({ status: "filling", checkpoint: "submission_authorized" })
 
-    await expect(readReviewedFillWakeDisposition(client, identity, wake)).resolves.toBe("ordinary")
-    await expect(deferProtectedReviewedSubmitWake(client, wake, identity.userId, identity.rootTaskId))
-      .resolves.toBeNull()
-    await expect(readReviewedFillWakeDisposition(client, identity, { ...wake, nextTurnRevision: 10 })).resolves.toBe("parked")
-    await expect(readReviewedFillWakeDisposition(client, identity, { ...wake, sessionId: "foreign_session" })).resolves.toBe("parked")
+    await expect(readReviewedFillWakeDisposition(held.client, identity, wake)).resolves.toBe("parked")
+    await expect(deferProtectedReviewedSubmitWake(held.client, wake, identity.userId, identity.rootTaskId))
+      .resolves.toMatchObject({ status: "deferred" })
+    await expect(readReviewedFillWakeDisposition(held.client, identity, { ...wake, nextTurnRevision: 10 })).resolves.toBe("parked")
+    await expect(readReviewedFillWakeDisposition(held.client, identity, { ...wake, sessionId: "foreign_session" })).resolves.toBe("parked")
     await expect(readReviewedFillWakeDisposition(ownedClient({ ...parkedRoot, turnSource: "automation" }).client, identity, wake))
       .resolves.toBe("parked")
     await expect(readReviewedFillWakeDisposition(ownedClient({ ...parkedRoot, turnExecutionMode: "legacy" }).client, identity, wake))
@@ -136,7 +137,7 @@ describe("reviewed Fill wake disposition", () => {
     expect(control.calls).toHaveLength(8)
   })
 
-  it("re-admits a settled dependency only for the exact acknowledged wake under the current Turn and Root lease", async () => {
+  it("does not re-admit a settled dependency from a resumed approval lease", async () => {
     const lease = { userId: identity.userId, sessionId: identity.sessionId, turnId: identity.fillTurnId, ownerId: "worker",
       leaseVersion: 4, leaseStartedAt: new Date("2026-01-01T00:00:00Z"), leaseExpiresAt: new Date("2026-01-01T00:01:00Z") }
     const resumedRoot = { ...root, status: "running", result: dependency, leaseOwner: lease.ownerId,
@@ -144,11 +145,11 @@ describe("reviewed Fill wake disposition", () => {
       turnLeaseOwnerId: lease.ownerId, turnLeaseVersion: lease.leaseVersion,
       turnLeaseStartedAt: lease.leaseStartedAt, turnLeaseExpiresAt: lease.leaseExpiresAt }
     const resumed = { lease, approvalRevision: 3, turnRevision: 7 }
-    await expect(readReviewedFillWakeDisposition(ownedClient(resumedRoot).client, identity, undefined, resumed)).resolves.toBe("ordinary")
+    await expect(readReviewedFillWakeDisposition(ownedClient(resumedRoot).client, identity, undefined, resumed)).resolves.toBe("parked")
 
     const beforeRootRebind = { ...resumedRoot, status: "waiting", leaseOwner: null, leaseExpiresAt: null }
     await expect(readReviewedFillWakeDisposition(ownedClient(beforeRootRebind).client, identity, undefined, resumed))
-      .resolves.toBe("ordinary")
+      .resolves.toBe("parked")
     const staleWaitingRootLease = { ...beforeRootRebind, leaseOwner: "old-worker" }
     await expect(readReviewedFillWakeDisposition(ownedClient(staleWaitingRootLease).client, identity, undefined, resumed))
       .resolves.toBe("blocked")

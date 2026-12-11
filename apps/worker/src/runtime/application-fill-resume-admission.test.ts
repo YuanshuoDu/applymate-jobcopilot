@@ -97,12 +97,12 @@ describe("active approved Fill resume admission", () => {
     expect(test.client.release).toHaveBeenCalledOnce()
   })
 
-  it("re-admits only the exact persisted approval wake after a settled dependency resumes", async () => {
-    readDisposition.mockResolvedValueOnce("parked").mockResolvedValueOnce("ordinary")
+  it("keeps a still-held application parked after the exact approval wake resumes", async () => {
+    readDisposition.mockResolvedValueOnce("parked").mockResolvedValueOnce("parked")
     hasExactWake.mockResolvedValue(true)
     const test = stopClient()
     await expect(readApplicationFillResumeAdmission({ pool: test.pool, lease, rootTaskId, now }))
-      .resolves.toBe(APPLICATION_FILL_RESUME_ONLY)
+      .resolves.toBeNull()
     expect(hasExactWake).toHaveBeenCalledWith(test.client, lease, proof)
     expect(readDisposition).toHaveBeenNthCalledWith(2, test.client, expect.objectContaining({
       userId: proof.userId, sessionId: proof.sessionId, fillTurnId: proof.turnId, rootTaskId: proof.rootTaskId,
@@ -152,6 +152,7 @@ describe("active approved Fill resume admission", () => {
     await expect(readApplicationFillResumeAdmission({ pool: test.pool, lease, rootTaskId, now })).resolves.toBeNull()
     expect(readDisposition).toHaveBeenCalledTimes(exactWake ? 2 : 1)
     expect(test.query.mock.calls.map(([sql]) => sql)).toContain("COMMIT")
+    expect(test.query.mock.calls.some(([sql]) => sql.startsWith("UPDATE ") || sql.startsWith("INSERT INTO"))).toBe(false)
   })
 
   it.each(["parked", "handoff_pending", "blocked"] as const)("refuses a %s Fill Root before model admission", async disposition => {

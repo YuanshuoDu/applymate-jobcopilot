@@ -370,7 +370,7 @@ describe("Agent wakeup consumer", () => {
 
   it.each([
     { lane: "ordinary approval", active: true, authorized: true, consumed: false, outcome: "resumed" },
-    { lane: "settled dependency with current approval", active: false, authorized: true, consumed: true, outcome: "resumed" },
+    { lane: "settled dependency with current approval but no submission outcome", active: false, authorized: true, consumed: true, outcome: "deferred" },
     { lane: "unproven dependency", active: false, authorized: true, consumed: false, outcome: "blocked" },
     { lane: "dependency before submit intent", active: false, authorized: false, consumed: true, outcome: "blocked" },
   ])("separates the same approved submit wake at the original Root for $lane", async ({ active, authorized, consumed, outcome }) => {

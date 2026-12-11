@@ -3,7 +3,7 @@ import type { PoolClient } from "pg"
 import { readSettledApprovedFillDependencyPark, readReviewedFillDependencyResult, type ReviewedFillDependencyIdentity } from "../../queue/settled-approved-fill-dependency-park.js"
 import { TerminalWakeupError } from "../wait-settlement.js"
 import { readReviewedFillMarker, withWakeupTransaction, type SettledFillWakeHint } from "./settled-fill-hold.js"
-import { matchesResumedApprovalOwner, type ResumedApprovalOwner } from "./resumed-reviewed-fill-approval.js"
+import type { ResumedApprovalOwner } from "./resumed-reviewed-fill-approval.js"
 import { AGENT_TURN_WAKEUP_TOPIC, exactWakeKeys, isExactWakeEnvelope, isReviewedSubmitWakeCandidate, readWakeCursor, readWakeRecord,
   reviewedSubmitCandidateTaskId, sameWakeRowRecord, validWakeId, wakeSequenceBefore, type AgentTurnWakeupPayload,
   type WakeCursor, type WakeupResult } from "./types.js"
@@ -96,7 +96,7 @@ export async function observeProtectedReviewedSubmitWake(
 }
 /** Distinguishes an ordinary approval Root from a dependency park under its existing owner fences. */
 export async function readReviewedFillWakeDisposition(
-  client: Client, identity: ReviewedFillWakeIdentity, wake?: AgentTurnWakeupPayload, resumed?: ResumedApprovalOwner,
+  client: Client, identity: ReviewedFillWakeIdentity, wake?: AgentTurnWakeupPayload, _resumed?: ResumedApprovalOwner,
 ): Promise<ReviewedFillWakeDisposition> {
   if (!validIdentity(identity)) return "blocked"
   await client.query("SELECT set_config($1,$2,true)", ["app.user_id", identity.userId])
@@ -129,13 +129,8 @@ export async function readReviewedFillWakeDisposition(
   if (dependency || resultStatus === "waiting_for_dependency" || root.status === "waiting") {
     if (!dependency || !authorizedTask(task) || (root.status !== "waiting" && root.status !== "running")) return "blocked"
     const proof = await readSettledApprovedFillDependencyPark(client, { ...identity, jobId: String(task.jobId) }, root.result)
-    const currentApproval = !!wake && isExactReviewedSubmitWakeCandidate(wake) && validWakeId(wake.eventId)
-      && wake.sessionId === identity.sessionId && wake.turnId === identity.fillTurnId && wake.waitId === identity.approvalId && wake.nextTurnRevision === root.turnRevision
-      && root.status === "waiting" && root.leaseOwner === null && root.leaseExpiresAt === null
-      && root.turnStatus === "waiting_for_approval" && root.turnSource === "user" && root.turnExecutionMode === "canonical_task_graph"
-    const resumedApproval = resumed && matchesResumedApprovalOwner(root, identity, resumed)
-    return proof && proof.stepCount === dependency.stepCount && proof.toolCallCount === dependency.toolCallCount
-      ? currentApproval || resumedApproval ? "ordinary" : "parked" : "blocked"
+    // A settled child Wait proves dependency identity only, not a submitted application outcome.
+    return proof && proof.stepCount === dependency.stepCount && proof.toolCallCount === dependency.toolCallCount ? "parked" : "blocked"
   }
   if (root.status !== "running" && root.status !== "waiting_for_user") return "blocked"
   if (authorizedTask(task)) return root.result === null || ordinaryApprovalResult(root.result, identity.approvalId) ? "ordinary" : "blocked"

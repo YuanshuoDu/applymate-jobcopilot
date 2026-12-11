@@ -1,7 +1,7 @@
 import type { PoolClient } from "pg"
 import { describe, expect, it, vi } from "vitest"
 import type { TurnExecutionOwnerFence } from "../execution-owner.js"
-import { reviewedFillDependencyWaitReceipt } from "../../queue/settled-approved-fill-dependency-park.js"
+import { readSettledApprovedFillDependencyPark, reviewedFillDependencyWaitReceipt } from "../../queue/settled-approved-fill-dependency-park.js"
 import {
   ACTIVE_REVIEWED_FILL_STEP_ORIGIN_SCHEMA,
   ACTIVE_REVIEWED_FILL_STEP_ORIGIN_TOPIC,
@@ -33,7 +33,8 @@ const root = {
   leaseStartedAt: start, turnLeaseExpiresAt: expiry,
 }
 const application = { id: "application-1", userId: owner.userId, sessionId: owner.sessionId, jobId: "job-1",
-  fillTurnId: owner.turnId, fillTurnSessionId: owner.sessionId, fillTurnUserId: owner.userId }
+  fillTurnId: owner.turnId, fillTurnSessionId: owner.sessionId, fillTurnUserId: owner.userId,
+  status: "filling", checkpoint: "submission_authorized" }
 const dependencyWaitId = "wait-dc89ff18-13a3-4ba7-8970-8935b7f9d24a"
 const dependencyIdentity = { userId: owner.userId, sessionId: owner.sessionId, fillTurnId: owner.turnId, rootTaskId: owner.rootTaskId,
   applicationTaskId: application.id, jobId: application.jobId, approvalId: `application-fill:${application.id}:${owner.turnId}` }
@@ -129,25 +130,21 @@ describe("active reviewed Fill Step origin", () => {
     expect(foreign.calls.some(call => call.sql.startsWith('INSERT INTO "agent_outbox"'))).toBe(false)
   })
 
-  it("admits a dependency result only after the exact approved Fill Wait is consumed and settled", async () => {
+  it("does not treat a valid consumed child Wait as a submitted application outcome", async () => {
     const settled = client({ rootRows: [{ ...root, result: dependencyResult }], dependencyReceipts: [dependencyReceipt],
       dependencyWaitRows: [dependencyWait], dependencyFillerRows: [dependencyFiller] })
-    await expect(retainActiveReviewedFillStepOriginWithClient({ client: settled.client, ...write, mode: "created" }))
-      .resolves.toMatchObject({ origin: { rootAttemptCount: 1, stepId: write.stepId } })
-    expect(settled.calls.some(call => call.sql.includes('FROM "application_task_events"'))).toBe(true)
-    expect(settled.calls.some(call => call.sql.includes('FROM "agent_wait_conditions"'))).toBe(true)
-    expect(settled.calls.some(call => call.sql.includes('FROM "sub_agent_tasks" AS filler'))).toBe(true)
-
-    const unconsumed = client({ rootRows: [{ ...root, result: dependencyResult }], dependencyReceipts: [dependencyReceipt],
-      dependencyWaitRows: [{ ...dependencyWait, consumedAt: null }], dependencyFillerRows: [dependencyFiller] })
+    await expect(readSettledApprovedFillDependencyPark(settled.client, dependencyIdentity, dependencyResult))
+      .resolves.toMatchObject({ waitId: dependencyWaitId, fillerTaskId: "filler-1" })
+    const proofReads = settled.calls.length
     let error: unknown
-    try { await retainActiveReviewedFillStepOriginWithClient({ client: unconsumed.client, ...write, mode: "created" }) } catch (caught) { error = caught }
+    try { await retainActiveReviewedFillStepOriginWithClient({ client: settled.client, ...write, mode: "created" }) } catch (caught) { error = caught }
     expect(error).toMatchObject({ name: "TurnEnginePersistenceConflict", message: "active_reviewed_fill_step_origin_unconfirmed" })
     const diagnostic = error && typeof error === "object"
       ? Object.getOwnPropertyDescriptor(error, "activeReviewedFillStepOriginDiagnostic") : undefined
-    expect(diagnostic)
-      .toMatchObject({ value: "active_reviewed_fill_origin_prior_wait_dependency_invalid", enumerable: false })
-    expect(unconsumed.calls.some(call => call.sql.startsWith('INSERT INTO "agent_outbox"'))).toBe(false)
+    expect(diagnostic).toMatchObject({ value: "active_reviewed_fill_origin_prior_wait_dependency_invalid", enumerable: false })
+    expect(settled.calls.slice(proofReads).some(call => call.sql.includes('FROM "application_task_events"'))).toBe(false)
+    expect(settled.calls.slice(proofReads).some(call => call.sql.startsWith('INSERT INTO "agent_outbox"'))).toBe(false)
+    expect(settled.calls.some(call => call.sql.includes('FROM "application_task_events"'))).toBe(true)
   })
 
   it("does not write when expiry passes while owner locks are acquired", async () => {
