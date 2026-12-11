@@ -53,6 +53,7 @@ const MODEL = { provider: "fixture", model: "fixture-model" }
 type Fixture = Readonly<{ userId: string; sessionId: string; turnId: string; ownerId: string; jobIds: readonly [string, string];
   unlistedJobId: string; foreignUserId: string; foreignJobId: string; suffix: string }>
 type WaitMode = "all" | "any"
+type Scenario = WaitMode | "exact-available" | "exact-unavailable"
 
 function dedicatedDisposableUrl(): string | null {
   const value = process.env.AGENT_RUNTIME_PG_TEST_URL
@@ -389,7 +390,7 @@ async function executeSponsorshipAuditor(pool: Pool, input: Readonly<{ taskId: s
       if (!control || !packet || task.id !== input.taskId || packet.target.kind !== "sponsorship_source") {
         throw new Error("fixture_sponsorship_packet_unavailable")
       }
-      const sourcePhrase = input.polarity === "unavailable" ? "sponsorship is not available" : "sponsorship is available"
+      const sourcePhrase = input.polarity === "unavailable" ? "sponsorship is unavailable" : "sponsorship is available"
       const sourceEvidence = packet.evidence.find(item => {
         if (item.kind !== "saved_job_listing_description_segment") return false
         try {
@@ -965,12 +966,20 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
     } finally { await manager.shutdown() }
   }, 120_000)
 
-  it.each(["all", "any"] as const)("rebinds a consumed async %s wait to current same-owner source and keeps excerpts out of public events", async mode => {
+  it.each(["all", "any", "exact-available", "exact-unavailable"] as const)(
+    "rebinds a consumed async %s wait to current same-owner source and keeps excerpts out of public events", async (scenario: Scenario) => {
     const db = pool
     if (!db) throw new Error("Disposable PostgreSQL fixture was not initialized")
     const value = fixture()
-    const privateReviewDescription = `For this Backend Engineer role in Ireland, work visa sponsorship is available. PRIVATE-SPONSORSHIP-REVIEW-CANARY. ${"Additional listing details. ".repeat(285)}`
-    expect(Buffer.byteLength(privateReviewDescription, "utf8")).toBeLessThanOrEqual(8 * 1024)
+    const mode: WaitMode = scenario === "all" ? "all" : "any"
+    const privateReviewDescription = scenario === "any"
+      ? `For this Backend Engineer role in Ireland, work visa sponsorship is available. PRIVATE-SPONSORSHIP-REVIEW-CANARY. ${"Additional listing details. ".repeat(285)}`
+      : scenario === "exact-available"
+        ? "For this Backend Engineer role in Ireland, work visa sponsorship is available."
+        : scenario === "exact-unavailable"
+          ? "For this Backend Engineer role in Ireland, work visa sponsorship is unavailable."
+          : ""
+    if (scenario === "any") expect(Buffer.byteLength(privateReviewDescription, "utf8")).toBeLessThanOrEqual(8 * 1024)
     await seed(db, value)
     if (mode === "any") {
       await db.query(`UPDATE "agent_turns" SET "input" = $2::jsonb WHERE "id" = $1`, [value.turnId, JSON.stringify({
@@ -1030,7 +1039,9 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
       if (mode !== "any" || index !== 0) {
         const inlineOutput = output as { job?: { id?: string; description?: string | null } | null }
         expect(inlineOutput.job?.id).toBe(value.jobIds[index])
-        expect(typeof inlineOutput.job?.description === "string" && inlineOutput.job.description.includes(SOURCE_CANARY)).toBe(true)
+        const expectedDescription = index === 0 && scenario.startsWith("exact-")
+          ? privateReviewDescription : `${SOURCE_CANARY} listing-${index + 1}`
+        expect(inlineOutput.job?.description).toBe(expectedDescription)
       }
       await assertPersistedJobSourceProof({ pool: db, value, rootTaskId: root.id, child, stepId: step.id,
         jobId: value.jobIds[index]!, receipt: persistedReceipt })
@@ -1161,7 +1172,8 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
     const expectedCount = mode === "all" ? 2 : 1
     expect(context).toHaveLength(expectedCount)
     expect(context?.map(entry => entry.jobId).sort()).toEqual(mode === "all" ? [...value.jobIds].sort() : [value.jobIds[0]])
-    const expectedSourceCanary = mode === "any" ? "PRIVATE-SPONSORSHIP-REVIEW-CANARY" : SOURCE_CANARY
+    const expectedSourceCanary = scenario === "any" ? "PRIVATE-SPONSORSHIP-REVIEW-CANARY"
+      : mode === "all" ? SOURCE_CANARY : privateReviewDescription
     for (const entry of context ?? []) {
       const observation = entry.observation
       if (observation.status !== "inconclusive") throw new Error("Fixture source observation was not inconclusive")
@@ -1211,11 +1223,14 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
         const auditorHandoff = await durable.suspendAndRelease({ lease: currentRootLease, waitId: auditorWait.waitId, now: new Date() })
         expect(auditorHandoff).toMatchObject({ handoff: "suspended", waitStatus: "waiting" })
 
-        const executed = await executeSponsorshipAuditor(db, { taskId: review.taskId, sessionId: value.sessionId, rootTaskId: root.id })
+        const reviewerPolarity = scenario === "exact-unavailable" ? "unavailable" : "available"
+        const executed = await executeSponsorshipAuditor(db, { taskId: review.taskId, sessionId: value.sessionId,
+          rootTaskId: root.id, polarity: reviewerPolarity })
         expect(executed.outcome.status).toBe("completed")
         expect(executed.requests).toHaveLength(1)
         expect(executed.requests[0]?.tools).toEqual([])
-        expect(JSON.stringify(executed.requests[0]?.messages)).toContain("PRIVATE-SPONSORSHIP-REVIEW-CANARY")
+        expect(JSON.stringify(executed.requests[0]?.messages)).toContain(scenario === "any"
+          ? "PRIVATE-SPONSORSHIP-REVIEW-CANARY" : privateReviewDescription)
         const auditorStepRows = await db.query<{ ordinal: number; attempt: number }>(`SELECT "ordinal", "attempt" FROM "agent_steps"
           WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" = $3`, [value.sessionId, value.turnId, review.taskId])
         expect(auditorStepRows.rows).toHaveLength(1)
@@ -1234,21 +1249,32 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
           result: { status: "completed", toolCallCount: 0 } })
         const reviewerControl = parseNativeVerificationControl(reviewerRow.expectedOutputSchema)
         const reviewerPacket = reviewerControl ? parseNativeVerificationPacket(reviewerRow.context, reviewerControl) : null
+        const citedStatusPhrase = `sponsorship is ${reviewerPolarity}`
         const citedSource = reviewerPacket?.evidence.find(item => {
           if (item.kind !== "saved_job_listing_description_segment") return false
           try {
             const summary = JSON.parse(item.summary) as { quote?: unknown }
             return typeof summary.quote === "string" && summary.quote.includes("Backend Engineer")
-              && summary.quote.includes("Ireland") && summary.quote.includes("sponsorship is available")
+              && summary.quote.includes("Ireland") && summary.quote.includes(citedStatusPhrase)
           } catch { return false }
         })
         expect(citedSource?.referenceId).toMatch(/^sponsorship-citation:[a-f0-9]{32}$/)
+        const citedSegment = JSON.parse(citedSource!.summary) as { startByte: number; endByte: number; quote: string }
+        expect(Buffer.from(privateReviewDescription, "utf8").subarray(citedSegment.startByte, citedSegment.endByte)
+          .toString("utf8")).toBe(citedSegment.quote)
+        if (scenario === "any") expect(citedSegment.quote).toContain("PRIVATE-SPONSORSHIP-REVIEW-CANARY")
+        else expect(citedSegment).toEqual({ sourceRef: "saved_job_listing.description", startByte: 0,
+          endByte: Buffer.byteLength(privateReviewDescription, "utf8"), quote: privateReviewDescription })
         const qualityGate = reviewerRow.qualityGateResult as { disposition?: unknown; criteria?: unknown }
         expect(qualityGate.disposition).toBe("failed")
-        expect(qualityGate.criteria).toEqual([
+        expect(qualityGate.criteria).toEqual(reviewerPolarity === "available" ? [
           { criterionId: "criterion-1", disposition: "passed", reasonCode: "meets_criterion",
             evidenceReferenceIds: [citedSource!.referenceId] },
           { criterionId: "criterion-2", disposition: "failed", reasonCode: "does_not_meet_criterion", evidenceReferenceIds: [] },
+        ] : [
+          { criterionId: "criterion-1", disposition: "failed", reasonCode: "does_not_meet_criterion", evidenceReferenceIds: [] },
+          { criterionId: "criterion-2", disposition: "passed", reasonCode: "meets_criterion",
+            evidenceReferenceIds: [citedSource!.referenceId] },
         ])
         const reviewPublicRows = await db.query<{ type: string; payload: unknown }>(`SELECT "type", "payload" FROM "agent_events"
           WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" IN ($3, $4)`
@@ -1289,19 +1315,29 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
           console.error(`sponsorship-private-context-reader diagnostic stages: ${reviewReadStages.slice(0, 16).join(",")}`)
         }
         expect(reviewContext).toHaveLength(1)
-        expect(reviewContext?.[0]).toMatchObject({ jobId: value.jobIds[0], observation: {
-          status: "explicit", claim: { kind: "work_visa_sponsorship", polarity: "available", countryCode: "IE" },
-          citation: { sourceRef: "saved_job_listing.description", quote: expect.stringContaining("Backend Engineer") },
-          sourceContext: { sourceUrl: "https://jobs.example.test/role-1", trustBoundary: "untrusted_saved_job_listing",
-            descriptionExcerpt: expect.stringContaining("PRIVATE-SPONSORSHIP-REVIEW-CANARY") },
-        } })
-        const currentSource = reviewContext?.[0]?.observation.status === "explicit"
-          ? reviewContext[0].observation.sourceContext.descriptionExcerpt : ""
+        expect(reviewContext?.[0]?.jobId).toBe(value.jobIds[0])
+        const reviewedObservation = reviewContext?.[0]?.observation
+        if (!reviewedObservation || !("sourceContext" in reviewedObservation)) throw new Error("Review readback lacks source context")
+        expect(reviewedObservation.sourceContext).toMatchObject({ sourceUrl: "https://jobs.example.test/role-1",
+          trustBoundary: "untrusted_saved_job_listing" })
+        const currentSource = reviewedObservation.sourceContext.descriptionExcerpt
         expect(Buffer.byteLength(currentSource, "utf8")).toBeLessThanOrEqual(1024)
-        expect(currentSource.length).toBeLessThan(privateReviewDescription.length)
-        expect(currentSource).toContain("PRIVATE-SPONSORSHIP-REVIEW-CANARY")
-        const oldCitation = reviewContext?.[0]?.observation.status === "explicit" ? reviewContext[0].observation.citation.quote : ""
-        expect(oldCitation).toContain("PRIVATE-SPONSORSHIP-REVIEW-CANARY")
+        if (scenario === "any") {
+          if (reviewedObservation.status !== "inconclusive") throw new Error("Multi-sentence canary listing must remain inconclusive")
+          expect(reviewedObservation.reason).toBe("interpretation_unverified")
+          expect("citation" in reviewedObservation).toBe(false)
+          expect(currentSource).toContain("PRIVATE-SPONSORSHIP-REVIEW-CANARY")
+          expect(currentSource.length).toBeLessThan(privateReviewDescription.length)
+        } else {
+          if (reviewedObservation.status !== "explicit") throw new Error("Exact single-sentence listing must be explicit")
+          expect(reviewedObservation.claim).toMatchObject({ kind: "work_visa_sponsorship",
+            polarity: reviewerPolarity, countryCode: "IE" })
+          expect(reviewedObservation.citation).toEqual({ sourceRef: "saved_job_listing.description", quote: privateReviewDescription })
+          expect(reviewedObservation.sourceContext.descriptionExcerpt).toBe(privateReviewDescription)
+          expect(reviewedObservation.sourceContext.descriptionExcerptStartByte).toBe(0)
+        }
+        const oldPrivateExcerpt = currentSource
+        expect(currentSource.length).toBeGreaterThan(0)
         await db.query(`UPDATE "Job" SET "description" = 'Listing changed after the sponsorship review completed.', "updatedAt" = CURRENT_TIMESTAMP
           WHERE "id" = $1 AND "userId" = $2`, [value.jobIds[0], value.userId])
         const afterReviewDrift = await readPrivateSponsorshipContext(db, { userId: value.userId, sessionId: value.sessionId,
@@ -1312,7 +1348,7 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
         const postDriftCitations = (afterReviewDrift ?? []).flatMap(entry => entry.observation.status === "explicit"
           ? [entry.observation.citation.quote] : [])
         expect(postDriftCitations).toEqual([])
-        expect(JSON.stringify(afterReviewDrift ?? [])).not.toContain(oldCitation)
+        expect(JSON.stringify(afterReviewDrift ?? [])).not.toContain(oldPrivateExcerpt)
       } finally { await reviewManager.shutdown() }
     }
 

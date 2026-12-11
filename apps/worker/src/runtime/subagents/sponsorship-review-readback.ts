@@ -6,7 +6,7 @@ import {
 } from "./sponsorship-observation-contract.js"
 import { canonicalNativeVerificationJson, digestNativeVerificationValue, type NativeVerificationControl, type NativeVerificationPacket } from "./native-verification-contract.js"
 import { parseNativeVerificationReport } from "./native-verification-report.js"
-import { sponsorshipQuoteMatchesTargetScope, type SponsorshipReviewPacket } from "./sponsorship-review-packet.js"
+import { sponsorshipCountryName, sponsorshipQuoteMatchesTargetScope, type SponsorshipReviewPacket } from "./sponsorship-review-packet.js"
 
 type Row = Record<string, unknown>
 const MAX_PRIVATE_PROOF_BYTES = 32 * 1024
@@ -35,6 +35,49 @@ function utf8Prefix(value: string, maxBytes: number): string {
     bytes += size
   }
   return excerpt
+}
+
+type CitationSegment = Readonly<{ startByte: number; endByte: number; quote: string }>
+
+/** The only normalization is NFKC, whitespace collapse/trim, then English-locale lowercase. */
+function normalizedStatement(value: string): string {
+  return value.normalize("NFKC").replace(/\s+/gu, " ").trim().toLocaleLowerCase("en")
+}
+
+function safeRolePhrase(role: string): boolean {
+  return !/[.!?;:\r\n]/u.test(role)
+    && !/\b(?:sponsor(?:s|ed|ing)?|sponsorships?|available|unavailable|if|unless|only|provided|eligible|permit|authori[sz]ation|right\s+to\s+work)\b/iu.test(role)
+}
+
+function exactSourceSegment(description: string, segment: CitationSegment): boolean {
+  const bytes = Buffer.from(description, "utf8")
+  return Number.isSafeInteger(segment.startByte) && Number.isSafeInteger(segment.endByte)
+    && segment.startByte >= 0 && segment.endByte > segment.startByte && segment.endByte <= bytes.length
+    && bytes.subarray(segment.startByte, segment.endByte).toString("utf8") === segment.quote
+}
+
+function sponsorshipStatementTemplates(role: string, countryCode: string, polarity: "available" | "unavailable"): string[] {
+  const countryName = sponsorshipCountryName(countryCode)
+  if (!countryName || !safeRolePhrase(role)) return []
+  const countries = countryCode === "GE"
+    ? ["Georgia (country)", "Georgia (the country)", "Georgia, the country", "the country of Georgia", "Republic of Georgia"]
+    : [countryName]
+  const verdicts = polarity === "available" ? ["available"] : ["not available", "unavailable"]
+  return countries.flatMap(country => verdicts.map(verdict =>
+    `For this ${role} role in ${country}, work visa sponsorship is ${verdict}.`))
+}
+
+/** An explicit statement requires the complete source to normalize to one closed claim. */
+function verifiesWholeDescriptionClaim(input: Readonly<{
+  description: string; segment: CitationSegment; role: string; countryCode: string; polarity: "available" | "unavailable"
+}>): boolean {
+  const { description, segment, role, countryCode, polarity } = input
+  const sourceBytes = Buffer.byteLength(description, "utf8")
+  if (!exactSourceSegment(description, segment) || segment.startByte !== 0 || segment.endByte !== sourceBytes
+    || segment.quote !== description) return false
+  const templates = sponsorshipStatementTemplates(role, countryCode, polarity)
+  return templates.some(template => normalizedStatement(description) === normalizedStatement(template))
+    && sponsorshipQuoteMatchesTargetScope(description, role, countryCode)
 }
 
 /** Maps only exact Reviewer verdict/citation identities; all uncertainty stays inconclusive. */
@@ -85,10 +128,17 @@ export function readSponsorshipReviewObservation(input: Readonly<{
     role: source.sourceContext.role, location: source.sourceContext.location,
   }
   const binding: SponsorshipObservationBinding = source.binding
+  const verifiedFullDescription = claim && segment && evidence?.kind === "saved_job_listing_description_segment"
+    ? verifiesWholeDescriptionClaim({ description: source.sourceContext.description, segment,
+      role: source.sourceContext.role, countryCode: claim.countryCode, polarity: claim.polarity })
+    : false
   if (!claim || !segment || !evidence || evidence.kind !== "saved_job_listing_description_segment"
-    || !sponsorshipQuoteMatchesTargetScope(segment.quote, source.sourceContext.role, claim.countryCode)) {
+    || !verifiedFullDescription) {
+    const untrustedSegment = segment && evidence?.kind === "saved_job_listing_description_segment"
+      && exactSourceSegment(source.sourceContext.description, segment) ? segment : undefined
     const sourceContext: SponsorshipObservationSourceContext = { ...sourceContextBase,
-      descriptionExcerpt: utf8Prefix(source.sourceContext.description, MAX_ROOT_DESCRIPTION_EXCERPT_BYTES), descriptionExcerptStartByte: 0 }
+      descriptionExcerpt: untrustedSegment?.quote ?? utf8Prefix(source.sourceContext.description, MAX_ROOT_DESCRIPTION_EXCERPT_BYTES),
+      descriptionExcerptStartByte: untrustedSegment?.startByte ?? 0 }
     const raw = { schemaVersion: SPONSORSHIP_OBSERVATION_SCHEMA, status: "inconclusive", reason: "interpretation_unverified",
       binding, sourceContext }
     return parseSponsorshipObservation(raw, { binding, sourceContext, sourceFields: { description: source.sourceContext.description } })
