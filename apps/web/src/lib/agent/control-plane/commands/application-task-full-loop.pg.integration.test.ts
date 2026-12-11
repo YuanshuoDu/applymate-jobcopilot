@@ -913,13 +913,28 @@ const SUBMISSION_ROUTE_STAGE_PREFIX = "APPLICATION_SUBMISSION_ROUTE_STAGE ";
 const SUBMISSION_ROUTE_STAGES = new Set([
   "start_fence_ready", "start_fence_stopped", "start_fence_inactive", "start_fence_uncertain", "start_fence_threw",
   "continuation_started", "continuation_acknowledged", "continuation_uncertain", "fence_released",
+  "request_failed_aborted", "request_failed_connection_refused", "request_failed_connection_reset",
+  "request_failed_name_resolution", "request_failed_proxy", "request_failed_tls", "request_failed_blocked", "request_failed_other",
 ]);
-function submissionRouteStageDiagnostics(child: Child | undefined): string[] {
+function submissionRouteStageDiagnostics(child: Pick<Child, "lines"> | undefined): string[] {
   const stages = (child?.lines ?? []).filter(line => line.startsWith(SUBMISSION_ROUTE_STAGE_PREFIX))
     .map(line => line.slice(SUBMISSION_ROUTE_STAGE_PREFIX.length));
   if (stages.length > 8 || stages.some(stage => !SUBMISSION_ROUTE_STAGES.has(stage))) return ["invalid_or_ambiguous"];
   return stages;
 }
+
+describe("submission route stage diagnostics", () => {
+  it("keeps new transport-failure categories while rejecting unknown or oversized observations", () => {
+    expect(submissionRouteStageDiagnostics({ lines: [
+      `${SUBMISSION_ROUTE_STAGE_PREFIX}start_fence_ready`,
+      `${SUBMISSION_ROUTE_STAGE_PREFIX}request_failed_connection_refused`,
+    ] })).toEqual(["start_fence_ready", "request_failed_connection_refused"]);
+    expect(submissionRouteStageDiagnostics({ lines: [`${SUBMISSION_ROUTE_STAGE_PREFIX}unrecognized`] }))
+      .toEqual(["invalid_or_ambiguous"]);
+    expect(submissionRouteStageDiagnostics({ lines: Array.from({ length: 9 }, () => `${SUBMISSION_ROUTE_STAGE_PREFIX}continuation_started`) }))
+      .toEqual(["invalid_or_ambiguous"]);
+  });
+});
 
 function applicationFillExecutorTraces(child: Child | undefined): Array<ApplicationFillExecutorTrace | { traceInvalid: true }> {
   const prefix = "APPLICATION_FILL_EXEC_TRACE "
