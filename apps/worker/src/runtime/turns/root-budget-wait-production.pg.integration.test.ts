@@ -18,10 +18,14 @@ import { resolveRootBudgetWait } from "../subagents/root-budget-wait-resolver.js
 import { createPgTaskGraphCommandPort } from "../subagents/pg-task-graph-command-port.js"
 import { TASK_GRAPH_TEMPLATES } from "../subagents/task-graph-template-definitions.js"
 import { taskGraphProposalKey } from "../subagents/task-graph-receipt-keys.js"
+import { buildCognitiveAgendaStepReceipt } from "./cognitive-agenda-progress-delta.js"
+import { buildCognitiveActionAgenda } from "./cognitive-action-agenda.js"
+import { COGNITIVE_AGENDA_EVENT_TYPE, cognitiveAgendaReceiptIdempotencyKey } from "./cognitive-agenda-receipt.js"
 import { reconcilePendingSessionControls } from "../session-control/pause-recovery.js"
 import { claimTurnLease, releaseTurnLease, type TurnLease } from "./lease.js"
 import { createPgTurnEngineStore } from "./turn-engine-store.js"
 import { buildModelRequest } from "./turn-engine-messages.js"
+import { toRepositoryJson } from "./turn-engine-types.js"
 import { ROOT_CHILD_STEP_BUDGET_ENABLED_ENV } from "./turn-engine-root-step-reservations.js"
 
 const DATABASE_NAME = "applymate_agent_brain_ci"
@@ -370,17 +374,31 @@ async function createWaitFixture(database: Pool): Promise<Fixture> {
     const lease = await claimTurnLease(database, { turnId, sessionId, ownerId: `root-budget-initial-${suffix}` })
     const roots = createPgRootTaskStore(database as unknown as PgSubagentPool)
     const root = await roots.ensure({ lease, goal: "Exercise a production Root budget Wait",
-      allowedActions: ["agent.plan", "jobs.search"], modelProfileSnapshot: MODEL_SNAPSHOT,
+      allowedActions: ["agent.plan", ...TASK_GRAPH_TEMPLATES.scout.allowedActions], modelProfileSnapshot: MODEL_SNAPSHOT,
       toolPolicySnapshot: {}, budgetSnapshot: BUDGET_SNAPSHOT })
     if (root.id !== rootTaskId) throw new Error("Root budget fixture could not create the expected Root task")
     const owner = turnOwner(root.id, lease)
     const turnStore = createPgTurnEngineStore(database)
     const started = await turnStore.startStep({ owner, stepId: rootStepId, ordinal: 0, attempt: 1,
       inputThroughSequence: 0n, consumedInputIds: [], modelProfileSnapshot: MODEL_SNAPSHOT, now: new Date() })
-    await turnStore.appendEvent({ owner, id: `turn:${turnId}:event:step-started:${rootStepId}`, itemId: null,
+    const stepStarted = await turnStore.appendEvent({ owner, id: `turn:${turnId}:event:step-started:${rootStepId}`, itemId: null,
       type: "step.started", correlationId: rootStepId, causationId: null,
       idempotencyKey: `turn:${turnId}:event:step-started:${rootStepId}`,
       payload: { stepId: rootStepId, ordinal: started.ordinal, taskId: root.id } })
+    const context = await new StepContextBuilder(createPgInputClaimStore(database, { userId }), createPgContextOwnerFence(database)).build({
+      scope: { userId }, sessionId, turnId, stepId: rootStepId, taskId: rootTaskId,
+      snapshot: { system: [], profile: [], goal: { id: turnId, content: { goal: "Exercise a production Root budget Wait" } },
+        steerHistory: [], businessRefs: [], toolObservations: [], taskGraphRevision: 0 },
+      lease: { ownerId: lease.ownerId, leaseVersion: lease.leaseVersion, now: new Date() },
+    })
+    const agenda = buildCognitiveActionAgenda(context)
+    const agendaReceipt = buildCognitiveAgendaStepReceipt({ scope: { sessionId, turnId, taskId: rootTaskId, stepId: rootStepId },
+      rootTaskId, context, agenda, inputThroughSequence: context.inputThroughSequence, consumedInputIds: context.consumedInputIds })
+    const agendaKey = cognitiveAgendaReceiptIdempotencyKey(rootStepId)
+    if (!agendaReceipt || !agendaKey) throw new Error("Root budget fixture could not build the canonical initial agenda")
+    const agendaEventKey = `turn:${turnId}:event:${agendaKey}`
+    await turnStore.appendEvent({ owner, id: agendaEventKey, itemId: null, type: COGNITIVE_AGENDA_EVENT_TYPE,
+      correlationId: rootStepId, causationId: stepStarted.id, idempotencyKey: agendaEventKey, payload: toRepositoryJson(agendaReceipt) })
     const plan = await createPgTaskGraphCommandPort(database as unknown as PgSubagentPool).appendAndSchedule({
       scope: { userId, sessionId, turnId, rootTaskId, parentTaskId: rootTaskId, stepId: rootStepId,
         turnLeaseOwner: lease.ownerId, turnLeaseVersion: lease.leaseVersion,

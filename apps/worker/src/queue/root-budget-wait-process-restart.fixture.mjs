@@ -137,10 +137,10 @@ async function workerOne() {
           if (modelCalls === 1) {
             const names = request.tools.flatMap(tool => typeof tool?.name === "string" ? [tool.name] : [])
             if (!names.includes("agent.plan")) throw new Error("root_budget_plan_tool_unavailable")
-            yield {
-              type: "tool_call_completed", callId, name: "agent.plan",
+            yield { type: "tool_call_completed", callId, name: "agent.plan",
               arguments: { expectedRevision: 0, nodes: [{ key: "restart-child", templateId: "scout",
-                goal: "Produce a deterministic child result", successCriteria: ["Persist the child result"], dependsOn: [] }] },
+                goal: "Produce a deterministic child result", successCriteria: ["Persist the child result"], dependsOn: [],
+                verification: { schemaVersion: "agent-harness.v2.task-graph-verification.v1", role: "scout", criteria: [{ id: "candidate-count", check: { kind: "candidate_count_gte", minimum: 1 } }] } }] },
             }
             yield { type: "completed", finishReason: "tool_calls" }
             return
