@@ -4679,6 +4679,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           throw new Error("reviewed_pre_intent_submit_release_unconfirmed")
         }
         if (status === 200 && fill) {
+          cleanupStage = "post_queue_session_read"
           const currentStatus = await readReviewedSessionStatus(fill)
           if (currentStatus !== "running") {
             const statusClass = ["waiting_for_user", "completed", "failed", "cancelled", "aborted", "archived", "paused", "pausing", "resuming"].includes(currentStatus)
@@ -4686,6 +4687,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
             cleanupStage = "post_queue_session_" + statusClass + "_projection_pending_" + approvalProjectionPending
             throw new Error("reviewed_session_after_queue_unverified")
           }
+          cleanupStage = "submission_requests_verified"
         }
         if (shutdownFailure) throw new Error("reviewed_pre_intent_quiescence_unconfirmed")
         cleanupStage = "dequeue"
