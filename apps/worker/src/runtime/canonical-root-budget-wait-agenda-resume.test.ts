@@ -140,6 +140,13 @@ describe("canonical Root budget Wait agenda resume", () => {
     await expect(validatesCanonicalRootBudgetWaitAgendaResume(input(client(options)).request)).resolves.toBe(false)
   })
 
+  it("reports only a fixed failure stage for a rejected lease proof", async () => {
+    const stages: string[] = []
+    await expect(validatesCanonicalRootBudgetWaitAgendaResume({ ...input(client({ turnOwner: "old-owner" })).request,
+      onFailure: stage => { stages.push(stage) } })).resolves.toBe(false)
+    expect(stages).toEqual(["turn_lease"])
+  })
+
   it("fails closed when the durable Wait wake credit is absent or not unique", async () => {
     mocks.reservations.mockResolvedValueOnce({ ...reservation, rootContinuationPhase: "none" })
     await expect(validatesCanonicalRootBudgetWaitAgendaResume(input().request)).resolves.toBe(false)

@@ -19,6 +19,7 @@ import { parseTurnJobPayload } from "./lease.js"
 const DATABASE_NAME = "applymate_agent_brain_ci"
 const fixturePath = fileURLToPath(new URL("../../queue/root-budget-wait-process-restart.fixture.mjs", import.meta.url))
 const workerCwd = fileURLToPath(new URL("../../..", import.meta.url))
+const ROOT_BUDGET_WAIT_RESUME_TEST_DIAGNOSTICS_ENV = "AGENT_ROOT_BUDGET_WAIT_RESUME_TEST_DIAGNOSTICS"
 const childTimeoutMs = 8_000
 const workerOneWaitTimeoutMs = 70_000
 const workerTwoCompletionTimeoutMs = 150_000
@@ -211,6 +212,18 @@ const FIXTURE_ERROR_CATEGORIES = new Map<string, string>([
   ["root_budget_fixture_close_failed", "cleanup"],
   ["root_budget_fixture_redis_close_failed", "cleanup"],
 ])
+const SAFE_ROOT_BUDGET_WAIT_RESUME_STAGES = new Set([
+  "input", "prior_step", "owner_fence", "reservation_before", "wait_identity", "turn_lease", "root_task", "root_steps",
+  "wait_row", "wait_anchor", "wait_outcome", "reservation_after", "handoff_events", "completed_sequence",
+  "prior_step_start", "prior_agenda", "wait_step_start", "wait_step_outbox", "resume_event",
+])
+
+function safeRootBudgetWaitResumeFailureStage(errors: readonly string[]): string {
+  const marker = errors.find(line => line.startsWith("ROOT_WAIT_RESUME_PROOF_STAGE "))
+  if (!marker) return "none"
+  const stage = /^ROOT_WAIT_RESUME_PROOF_STAGE ([a-z_]+)$/.exec(marker)?.[1]
+  return stage && SAFE_ROOT_BUDGET_WAIT_RESUME_STAGES.has(stage) ? stage : "unavailable"
+}
 
 function safeFixtureProgress(output: readonly string[]): string {
   const stages: string[] = []
@@ -237,7 +250,7 @@ function safeFixturePhase(progress: string): string {
 }
 
 function safeFixtureErrorCategory(errors: readonly string[]): string {
-  const first = errors[0]
+  const first = errors.find(line => !line.startsWith("ROOT_WAIT_RESUME_PROOF_STAGE "))
   if (!first) return "none"
   if (first.startsWith("bootstrap_close: ") || first.startsWith("redis_close: ")) return "cleanup"
   return FIXTURE_ERROR_CATEGORIES.get(first) ?? "other"
@@ -245,7 +258,8 @@ function safeFixtureErrorCategory(errors: readonly string[]): string {
 
 function fixtureFailureDiagnostic(child: FixtureDiagnosticSource): string {
   const stages = safeFixtureProgress(child.output)
-  return `phase=${safeFixturePhase(stages)}; stages=${stages}; category=${safeFixtureErrorCategory(child.errors)}; stderrLines=${child.errors.length}`
+  return `phase=${safeFixturePhase(stages)}; stages=${stages}; category=${safeFixtureErrorCategory(child.errors)}`
+    + `; resumeProofStage=${safeRootBudgetWaitResumeFailureStage(child.errors)}; stderrLines=${child.errors.length}`
 }
 
 function safeWorkerOneWaitFailureCategory(error: unknown): "timeout" | "worker_exit" | "other" {
@@ -887,9 +901,9 @@ describe("Root budget disposable queue pause ownership", () => {
     const rootBudgetPlanFailureCategory = await loadRootPlanFailureCategory()
     const diagnostic = fixtureFailureDiagnostic({
       output: ["WORKER_READY one", "ROOT_PLAN_MODEL_REQUEST 1", "COMMAND_ACCEPTED {\"turnId\":\"private-id\"}"],
-      errors: ["canonical_root_budget_wait_resolver_unavailable", "private stderr"],
+      errors: ["ROOT_WAIT_RESUME_PROOF_STAGE wait_anchor", "canonical_root_budget_wait_resolver_unavailable", "private stderr"],
     })
-    expect(diagnostic).toBe("phase=root_plan; stages=worker_ready_one>root_plan_model_request_1; category=wait_resolver; stderrLines=2")
+    expect(diagnostic).toBe("phase=root_plan; stages=worker_ready_one>root_plan_model_request_1; category=wait_resolver; resumeProofStage=wait_anchor; stderrLines=3")
     expect(diagnostic).not.toContain("private-id")
     expect(diagnostic).not.toContain("private stderr")
     expect(rootBudgetPlanFailureCategory(new Error("root_child_step_reservation_history_invalid"))).toBe("reservation_history")
@@ -903,9 +917,9 @@ describe("Root budget disposable queue pause ownership", () => {
 
   it("maps unknown process errors and output to bounded placeholders", () => {
     expect(fixtureFailureDiagnostic({ output: ["raw output with an ID"], errors: ["raw error text"] }))
-      .toBe("phase=bootstrap; stages=none; category=other; stderrLines=1")
+      .toBe("phase=bootstrap; stages=none; category=other; resumeProofStage=none; stderrLines=1")
     expect(fixtureFailureDiagnostic({ output: ["WORKER_READY one"], errors: [] }))
-      .toBe("phase=turn_queue_dispatch; stages=worker_ready_one; category=none; stderrLines=0")
+      .toBe("phase=turn_queue_dispatch; stages=worker_ready_one; category=none; resumeProofStage=none; stderrLines=0")
     expect(safeWorkerOneWaitFailureCategory(new Error("Timed out at ROOT_WAIT_PERSISTED; private cause"))).toBe("timeout")
     expect(safeWorkerOneWaitFailureCategory(new Error("Fixture exited before ROOT_WAIT_PERSISTED; private cause"))).toBe("worker_exit")
     expect(safeWorkerOneWaitFailureCategory(new Error("private error"))).toBe("other")
@@ -1074,7 +1088,7 @@ function startFixtureProcess(mode: "accept-message" | "worker-one" | "worker-two
     cwd: workerCwd,
     env: { ...process.env, CI: "true", DATABASE_URL: databaseUrl!, REDIS_URL: redisUrl!,
       AGENT_RUNTIME_PG_TEST_URL: databaseUrl!, AGENT_TURN_REDIS_TEST_URL: redisUrl!,
-      [ROOT_CHILD_STEP_BUDGET_ENABLED_ENV]: "true" },
+      [ROOT_CHILD_STEP_BUDGET_ENABLED_ENV]: "true", [ROOT_BUDGET_WAIT_RESUME_TEST_DIAGNOSTICS_ENV]: "1" },
     stdio: ["pipe", "pipe", "pipe"],
   }) as WorkerChild
   child.output = []

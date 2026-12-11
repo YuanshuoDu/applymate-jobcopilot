@@ -1,7 +1,7 @@
 import type pg from "pg"
 import { OBJECTIVE_LOCATION_STEER_ACCEPTED_EVENT_TYPE, OBJECTIVE_LOCATION_STEER_SCHEMA_VERSION } from "@jobcopilot/agent-protocol"
 import { redactSensitiveText } from "@jobcopilot/shared"
-import { validatesCanonicalRootBudgetWaitAgendaResume } from "./canonical-root-budget-wait-agenda-resume.js"
+import { validatesCanonicalRootBudgetWaitAgendaResume, type CanonicalRootBudgetWaitResumeFailureStage } from "./canonical-root-budget-wait-agenda-resume.js"
 
 import {
   COGNITIVE_AGENDA_EVENT_TYPE, COGNITIVE_AGENDA_RECEIPT_V2_SCHEMA_VERSION, cognitiveAgendaReceiptIdempotencyKey,
@@ -224,6 +224,15 @@ export async function validateCanonicalAgendaResumeFence(input: Readonly<{
     if (rootClose !== null && rootClose !== undefined && await validatesCanonicalRootBudgetWaitAgendaResume({
       client: input.client, lease: input.rootBudgetWaitResume.lease, now: input.rootBudgetWaitResume.now,
       scope, receipt, steps, previousCompletedSequence: rootClose.toString(),
+      onFailure: (stage: CanonicalRootBudgetWaitResumeFailureStage) => {
+        if (process.env.AGENT_ROOT_BUDGET_WAIT_RESUME_TEST_DIAGNOSTICS === "1") {
+          try {
+            process.stderr.write(`ROOT_WAIT_RESUME_PROOF_STAGE ${stage}\n`)
+          } catch {
+            // Test diagnostics must not change the proof's fail-closed behavior.
+          }
+        }
+      },
     })) return "historical"
   }
   throw new Error("cognitive_agenda_resume_fence_invalid")

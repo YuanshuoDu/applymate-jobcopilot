@@ -18,7 +18,16 @@ type Step = Readonly<Row & { id: string; taskId: string | null; ordinal: number;
 type Client = Pick<pg.PoolClient, "query">
 const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/
 const text = (value: unknown): value is string => typeof value === "string" && ID.test(value)
-function fail(): never { throw new Error("cognitive_agenda_resume_fence_invalid") }
+export type CanonicalRootBudgetWaitResumeFailureStage =
+  | "input" | "prior_step" | "owner_fence" | "reservation_before" | "wait_identity" | "turn_lease"
+  | "root_task" | "root_steps" | "wait_row" | "wait_anchor" | "wait_outcome" | "reservation_after"
+  | "handoff_events" | "completed_sequence" | "prior_step_start" | "prior_agenda" | "wait_step_start"
+  | "wait_step_outbox" | "resume_event"
+function reject(input: Readonly<{ onFailure?: (stage: CanonicalRootBudgetWaitResumeFailureStage) => void }>,
+  stage: CanonicalRootBudgetWaitResumeFailureStage): false {
+  input.onFailure?.(stage)
+  return false
+}
 export function canonicalRootBudgetWaitResumeCapability(input: Readonly<{
   ordinaryObjective: boolean; consumeWaitOutcomes: boolean; featureEnabled: boolean; lease: TurnLease; now: Date
 }>): Readonly<{ lease: TurnLease; now: Date }> | undefined {
@@ -85,26 +94,26 @@ async function assertStepStartedOutbox(client: Client, owner: TurnExecutionOwner
 /** Proves the only supported completed-Step → server Root Wait → resumed-Turn agenda exception. */
 export async function validatesCanonicalRootBudgetWaitAgendaResume(input: Readonly<{
   client: Client; lease: TurnLease; scope: Scope; receipt: CognitiveAgendaReceipt | undefined; steps: readonly Row[];
-  previousCompletedSequence: string; now: Date
+  previousCompletedSequence: string; now: Date; onFailure?: (stage: CanonicalRootBudgetWaitResumeFailureStage) => void
 }>): Promise<boolean> {
   const rootSteps = input.steps.filter((step): step is Step => step.taskId === input.scope.rootTaskId)
   const previous = rootSteps.at(-2), waitStep = rootSteps.at(-1), receipt = input.receipt
   if (input.lease.userId !== input.scope.userId || input.lease.sessionId !== input.scope.sessionId || input.lease.turnId !== input.scope.turnId
     || !Number.isSafeInteger(input.lease.leaseVersion) || input.lease.leaseVersion < 1 || !date(input.now)
-    || !previous || !waitStep || !receipt?.resumeFence || receipt.schemaVersion !== COGNITIVE_AGENDA_RECEIPT_V2_SCHEMA_VERSION
-    || previous.status !== "completed" || previous.errorCode !== null || waitStep.status !== "waiting_for_dependency"
+    || !previous || !waitStep || !receipt?.resumeFence || receipt.schemaVersion !== COGNITIVE_AGENDA_RECEIPT_V2_SCHEMA_VERSION) return reject(input, "input")
+  if (previous.status !== "completed" || previous.errorCode !== null || waitStep.status !== "waiting_for_dependency"
     || waitStep.errorCode !== null || Number(previous.attempt) !== 1 || Number(waitStep.attempt) !== 1
-    || Number(waitStep.ordinal) !== Number(previous.ordinal) + 1 || !sameFence(receipt, previous)) return false
+    || Number(waitStep.ordinal) !== Number(previous.ordinal) + 1 || !sameFence(receipt, previous)) return reject(input, "prior_step")
   const owner = executionOwnerFence({ kind: "turn", taskId: input.scope.rootTaskId, lease: input.lease })
-  if (owner.kind !== "turn" || owner.taskId !== input.scope.rootTaskId || owner.rootTaskId !== input.scope.rootTaskId) return false
+  if (owner.kind !== "turn" || owner.taskId !== input.scope.rootTaskId || owner.rootTaskId !== input.scope.rootTaskId) return reject(input, "owner_fence")
   await assertSessionWorkAdmission(input.client as pg.PoolClient, input.scope)
   const before = await readRootStepReservations(input.client, owner)
   const anchor = before.continuationAnchor
   if (!anchor || anchor.kind !== "task_graph" || before.rootContinuationPhase !== "wake_pending" || before.rootContinuations !== 1
     || !before.rootContinuationWaitId || before.rootContinuationStepId !== undefined
-    || before.usedSteps + before.childFirstSteps + before.rootContinuations > before.stepLimit) return false
+    || before.usedSteps + before.childFirstSteps + before.rootContinuations > before.stepLimit) return reject(input, "reservation_before")
   const expectedWaitId = rootBudgetWaitIdentity(input.scope.rootTaskId, waitStep.id, anchor.receiptEventId)
-  if (before.rootContinuationWaitId !== expectedWaitId) return false
+  if (before.rootContinuationWaitId !== expectedWaitId) return reject(input, "wait_identity")
 
   const turnRows = await input.client.query<Row>(`SELECT "id", "userId", "sessionId", "rootTaskId", "status", "leaseOwnerId", "leaseVersion", "leaseStartedAt", "leaseExpiresAt"
     FROM "agent_turns" WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3 AND "rootTaskId" = $4 FOR UPDATE`,
@@ -115,7 +124,7 @@ export async function validatesCanonicalRootBudgetWaitAgendaResume(input: Readon
     || turn.rootTaskId !== input.scope.rootTaskId || turn.status !== "in_progress" || turn.leaseOwnerId !== input.lease.ownerId
     || Number(turn.leaseVersion) !== input.lease.leaseVersion || !expiresAt || !startedAt || !expectedExpiresAt || !expectedStartedAt
     || expiresAt.getTime() < expectedExpiresAt.getTime() || startedAt.getTime() !== expectedStartedAt.getTime()
-    || startedAt > input.now || expiresAt <= input.now) return false
+    || startedAt > input.now || expiresAt <= input.now) return reject(input, "turn_lease")
   const rootRows = await input.client.query<Row>(`SELECT "id", "sessionId", "turnId", "rootTaskId", "parentTaskId", "role", "taskType", "status",
       "leaseOwner", "leaseExpiresAt", "attemptCount", "interruptRequestedAt", "completedAt", "closedAt", "failureReason", "nextAttemptAt"
     FROM "sub_agent_tasks" WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "rootTaskId" = $1
@@ -125,7 +134,7 @@ export async function validatesCanonicalRootBudgetWaitAgendaResume(input: Readon
   if (rootRows.rows.length !== 1 || !root || root.id !== input.scope.rootTaskId || root.sessionId !== input.scope.sessionId || root.turnId !== input.scope.turnId
     || root.rootTaskId !== input.scope.rootTaskId || root.parentTaskId !== null || root.role !== "orchestrator" || root.taskType !== "root"
     || root.status !== "waiting" || root.leaseOwner != null || root.leaseExpiresAt != null || root.interruptRequestedAt != null
-    || root.completedAt != null || root.closedAt != null || root.failureReason != null || root.nextAttemptAt != null) return false
+    || root.completedAt != null || root.closedAt != null || root.failureReason != null || root.nextAttemptAt != null) return reject(input, "root_task")
   const waitRows = await input.client.query<RootBudgetWaitRow>(`SELECT * FROM "agent_root_budget_waits"
     WHERE "id" = $1 AND "userId" = $2 AND "sessionId" = $3 AND "turnId" = $4 AND "rootTaskId" = $5 FOR SHARE`,
   [expectedWaitId, input.scope.userId, input.scope.sessionId, input.scope.turnId, input.scope.rootTaskId])
@@ -136,31 +145,31 @@ export async function validatesCanonicalRootBudgetWaitAgendaResume(input: Readon
       "inputThroughSequence", "consumedInputIds"
     FROM "agent_steps" WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" = $3 AND "id" = ANY($4::text[])
     ORDER BY "ordinal", "attempt" FOR SHARE`, [input.scope.sessionId, input.scope.turnId, input.scope.rootTaskId, [previous.id, waitStep.id]])
-  if (stepRows.rows.length !== 2) return false
+  if (stepRows.rows.length !== 2) return reject(input, "root_steps")
   const [previousRow, waitRow] = stepRows.rows
   if (!previousRow || !waitRow || previousRow.id !== previous.id || waitRow.id !== waitStep.id
     || previousRow.status !== "completed" || previousRow.errorCode !== null || Number(previousRow.attempt) !== 1
     || !date(previousRow.completedAt) || waitRow.status !== "waiting_for_dependency" || waitRow.errorCode !== null || waitRow.completedAt != null
     || !date(waitRow.startedAt) || waitRow.finishReason != null || waitRow.providerResponseId != null || waitRow.providerConversationId != null
     || Number(waitRow.inputTokens) !== 0 || Number(waitRow.outputTokens) !== 0 || Number(waitRow.estimatedCostUsd) !== 0
-    || Number(waitRow.attempt) !== 1 || Number(waitRow.ordinal) !== Number(previousRow.ordinal) + 1 || !sameFence(receipt, previousRow)) return false
+    || Number(waitRow.attempt) !== 1 || Number(waitRow.ordinal) !== Number(previousRow.ordinal) + 1 || !sameFence(receipt, previousRow)) return reject(input, "root_steps")
 
   if (waitRows.rows.length !== 1 || !wait || wait.id !== expectedWaitId || wait.userId !== input.scope.userId || wait.sessionId !== input.scope.sessionId
     || wait.turnId !== input.scope.turnId || wait.rootTaskId !== input.scope.rootTaskId || wait.stepId !== waitRow.id
     || wait.idempotencyKey !== wait.id || Number(wait.protocolVersion) !== 1 || wait.status !== "ready" || wait.errorCode != null
-    || wait.consumedAt != null || !date(wait.suspendedAt) || !date(wait.resolvedAt)) return false
+    || wait.consumedAt != null || !date(wait.suspendedAt) || !date(wait.resolvedAt)) return reject(input, "wait_row")
   const waitAnchor = parseRootBudgetWaitAnchor({ kind: wait.anchorKind, receiptEventId: wait.anchorReceiptEventId,
     stepId: wait.anchorStepId, stepOrdinal: Number(wait.anchorStepOrdinal), revision: wait.anchorRevision == null ? null : Number(wait.anchorRevision) })
-  if (!waitAnchor || !sameAnchor(waitAnchor, anchor) || !await validateRootBudgetWaitAnchor(input.client, wait)) return false
+  if (!waitAnchor || !sameAnchor(waitAnchor, anchor) || !await validateRootBudgetWaitAnchor(input.client, wait)) return reject(input, "wait_anchor")
   await assertLatestRootBudgetWait(input.client, wait)
   const outcome = outcomeFromRootBudgetWaitRow(wait)
-  if (outcome.status !== "ready" || outcome.errorCode !== null) return false
+  if (outcome.status !== "ready" || outcome.errorCode !== null) return reject(input, "wait_outcome")
 
   const after = await readRootStepReservations(input.client, owner)
   if (!sameReservations(before, after) || after.rootContinuationPhase !== "wake_pending" || after.rootContinuationWaitId !== expectedWaitId
     || after.rootContinuations !== 1 || after.rootContinuationStepId !== undefined || !after.continuationAnchor
     || !sameAnchor(after.continuationAnchor, anchor)
-    || after.usedSteps + after.childFirstSteps + after.rootContinuations > after.stepLimit) return false
+    || after.usedSteps + after.childFirstSteps + after.rootContinuations > after.stepLimit) return reject(input, "reservation_after")
 
   const candidates = await input.client.query<Row>(`SELECT event."id", session."userId", event."sessionId", event."turnId", event."taskId", event."itemId",
       event."sequence", event."type", event."actor", event."correlationId", event."causationId", event."idempotencyKey", event."payload"
@@ -172,27 +181,27 @@ export async function validatesCanonicalRootBudgetWaitAgendaResume(input: Readon
     input.scope.userId, previousRow.id, `turn:${input.scope.turnId}:event:final-rejected:${previousRow.id}`,
     `turn:${input.scope.turnId}:event:step-completed:${previousRow.id}`])
   if (parseRootChildPendingBudgetWaitHandoffEvidence(previousRow, candidates.rows,
-    { sessionId: input.scope.sessionId, turnId: input.scope.turnId, rootTaskId: input.scope.rootTaskId }, previousRow.id) !== "valid") return false
+    { sessionId: input.scope.sessionId, turnId: input.scope.turnId, rootTaskId: input.scope.rootTaskId }, previousRow.id) !== "valid") return reject(input, "handoff_events")
   const completed = candidates.rows.find(event => event.type === "step.completed")
   const rejected = candidates.rows.find(event => event.type === "final.rejected")
   if (!completed || !rejected || !ownedRootLifecycleEvent(completed, input.scope, previousRow.id, "step.completed")
-    || !ownedRootLifecycleEvent(rejected, input.scope, previousRow.id, "final.rejected")) return false
+    || !ownedRootLifecycleEvent(rejected, input.scope, previousRow.id, "final.rejected")) return reject(input, "handoff_events")
   await assertRootBudgetWaitEventOutbox(input.client, owner, rejected)
   await assertRootBudgetWaitEventOutbox(input.client, owner, completed)
   const completeSequence = sequence(completed.sequence)
-  if (!completeSequence || completeSequence.toString() !== sequence(input.previousCompletedSequence)?.toString()) return false
+  if (!completeSequence || completeSequence.toString() !== sequence(input.previousCompletedSequence)?.toString()) return reject(input, "completed_sequence")
   const priorStarted = await readRootBudgetWaitStepStartedCause(input.client, owner, { stepId: previousRow.id, ordinal: Number(previousRow.ordinal) })
-  if (!priorStarted || !await assertStepStartedOutbox(input.client, owner, previousRow.id, priorStarted)) return false
+  if (!priorStarted || !await assertStepStartedOutbox(input.client, owner, previousRow.id, priorStarted)) return reject(input, "prior_step_start")
   const agenda = await readRootBudgetWakeAgendaEvent(input.client, owner, { stepId: previousRow.id,
     stepStartedEventId: priorStarted.eventId, stepStartedSequence: priorStarted.sequence })
   const agendaSequence = sequence(agenda.sequence)
-  if (!agendaSequence || agendaSequence >= completeSequence) return false
+  if (!text(agenda.eventId) || !agendaSequence || agendaSequence >= completeSequence) return reject(input, "prior_agenda")
   const waitStart = await readRootBudgetWaitStepStartedCause(input.client, owner, { stepId: waitRow.id, ordinal: Number(waitRow.ordinal) })
   const waitStartSequence = sequence(waitStart?.sequence)
-  if (!completeSequence || !waitStart || !waitStartSequence || waitStart.causationId !== completed.id || waitStartSequence <= completeSequence) return false
-  if (!await assertStepStartedOutbox(input.client, owner, waitRow.id, waitStart)) return false
+  if (!completeSequence || !waitStart || !waitStartSequence || waitStart.causationId !== completed.id || waitStartSequence <= completeSequence) return reject(input, "wait_step_start")
+  if (!await assertStepStartedOutbox(input.client, owner, waitRow.id, waitStart)) return reject(input, "wait_step_outbox")
   const resumed = await readRootBudgetWaitResumeEventReceipt(input.client, owner, expectedWaitId)
   const resumeSequence = sequence(resumed.sequence)
-  if (!resumeSequence || resumeSequence <= waitStartSequence) return false
+  if (!resumeSequence || resumeSequence <= waitStartSequence) return reject(input, "resume_event")
   return true
 }
