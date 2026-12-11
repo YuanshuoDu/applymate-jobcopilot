@@ -63,6 +63,20 @@ describe("private sponsorship review readback", () => {
     expect(canonicalNativeVerificationJson(observation)).not.toContain("controlTaskId")
   })
 
+  it("normalizes only documented whitespace, Unicode, and case in the whole closed claim", () => {
+    const description = "  FOR THIS Backend Engineer role in Ireland，\twork visa sponsorship is available．  \n"
+    const { source, packet, control } = setup(description)
+    const ref = packet.evidence[0]!.referenceId
+    const observation = resultFor(source, packet, control, [
+      { disposition: "passed", reasonCode: "meets_criterion", evidenceReferenceIds: [ref] },
+      { disposition: "failed", reasonCode: "does_not_meet_criterion", evidenceReferenceIds: [] },
+    ])
+    expect(observation?.status).toBe("explicit")
+    if (observation?.status !== "explicit") throw new Error("expected explicit observation")
+    expect(observation.citation).toEqual({ field: "description", startByte: 0,
+      endByte: Buffer.byteLength(description, "utf8"), quote: description })
+  })
+
   it("accepts an explicit unavailable statement only for the matching negative Reviewer criterion", () => {
     const description = "For this Backend Engineer role in Ireland, work visa sponsorship is not available."
     const { source, packet, control } = setup(description)
@@ -102,10 +116,13 @@ describe("private sponsorship review readback", () => {
     ["later correction synonym", "For this Backend Engineer role in Ireland, work visa sponsorship is available. The statement is inaccurate."],
     ["later not-correct correction", "For this Backend Engineer role in Ireland, work visa sponsorship is available. That statement is not correct."],
     ["later false claim", "For this Backend Engineer role in Ireland, work visa sponsorship is available. That is not true."],
+    ["later employer negation", "For this Backend Engineer role in Ireland, work visa sponsorship is available. We don't sponsor this role."],
+    ["later lie correction", "For this Backend Engineer role in Ireland, work visa sponsorship is available. That statement is a lie."],
     ["same-sentence applicant permit condition", "For this Backend Engineer role in Ireland, work visa sponsorship is available to candidates who already hold an Irish employment permit."],
     ["same-sentence applicant work-right condition", "For this Backend Engineer role in Ireland, work visa sponsorship is available to candidates who already have the right to work."],
     ["later applicant permit condition", "For this Backend Engineer role in Ireland, work visa sponsorship is available. It is only available to candidates who already hold an Irish employment permit."],
     ["later applicant condition", "For this Backend Engineer role in Ireland, work visa sponsorship is available. It is available to applicants who already possess an Irish employment permit."],
+    ["otherwise neutral second sentence", "For this Backend Engineer role in Ireland, work visa sponsorship is available. The office is in Dublin."],
     ["provided condition", "For this Backend Engineer role in Ireland, work visa sponsorship is available, provided the applicant already holds a permit."],
     ["when condition", "For this Backend Engineer role in Ireland, work visa sponsorship is available when the applicant has an employment permit."],
   ])("keeps %s inconclusive despite a passing available criterion", (_label, description) => {
@@ -196,8 +213,9 @@ describe("private sponsorship review readback", () => {
       { disposition: "failed", reasonCode: "does_not_meet_criterion", evidenceReferenceIds: [] },
     ])
 
-    expect(observation?.status).toBe("explicit")
-    if (observation?.status !== "explicit") throw new Error("expected explicit observation")
+    expect(observation).toMatchObject({ status: "inconclusive", reason: "interpretation_unverified" })
+    if (observation?.status !== "inconclusive") throw new Error("expected inconclusive observation")
+    expect("citation" in observation).toBe(false)
     expect(observation.sourceContext.descriptionExcerpt).toBe(segment.quote)
     expect(observation.sourceContext.descriptionExcerptStartByte).toBe(segment.startByte)
     expect(Buffer.byteLength(observation.sourceContext.descriptionExcerpt, "utf8")).toBeLessThanOrEqual(900)
@@ -205,7 +223,7 @@ describe("private sponsorship review readback", () => {
     expect(JSON.stringify(observation)).not.toContain(description)
   })
 
-  it("keeps a late verified UTF-8 citation as a bounded source-offset excerpt", () => {
+  it("keeps a late UTF-8 citation as a bounded inconclusive source-offset excerpt", () => {
     const description = `${"€".repeat(900)}${"x".repeat(1800)}. For this Backend Engineer role in Ireland, work visa sponsorship is available.`
     const { source, packet, control } = setup(description)
     const selected = packet.evidence.at(-1)!
@@ -215,13 +233,12 @@ describe("private sponsorship review readback", () => {
       { disposition: "failed", reasonCode: "does_not_meet_criterion", evidenceReferenceIds: [] },
     ])
 
-    expect(observation?.status).toBe("explicit")
-    if (observation?.status !== "explicit") throw new Error("expected explicit observation")
+    expect(observation?.status).toBe("inconclusive")
+    if (observation?.status !== "inconclusive") throw new Error("expected inconclusive observation")
+    expect("citation" in observation).toBe(false)
     expect(segment.startByte).toBeGreaterThan(1024)
     expect(Buffer.byteLength(segment.quote, "utf8")).toBeLessThanOrEqual(900)
     expect(observation.sourceContext).toMatchObject({ descriptionExcerpt: segment.quote, descriptionExcerptStartByte: segment.startByte })
-    expect(observation.citation).toEqual({ field: "description", startByte: segment.startByte,
-      endByte: segment.endByte, quote: segment.quote })
     expect(Buffer.byteLength(observation.sourceContext.descriptionExcerpt, "utf8")).toBeLessThanOrEqual(1024)
   })
 

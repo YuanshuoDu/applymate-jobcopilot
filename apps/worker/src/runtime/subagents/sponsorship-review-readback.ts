@@ -38,70 +38,8 @@ function utf8Prefix(value: string, maxBytes: number): string {
 }
 
 type CitationSegment = Readonly<{ startByte: number; endByte: number; quote: string }>
-type SentenceSpan = CitationSegment
 
-const QUALIFIER_OR_CONTRADICTION = /\b(?:if|unless|except|only|provided|subject\s+to|depending|contingent|conditional|may|might|could|would|typically|generally|case[- ]by[- ]case|eligible|where\s+applicable|based\s+on|when|however|although|but|whereas|otherwise|requires?|required|not|no|never|cannot|can(?:not|'t|’t)|unable|refus(?:e|al)|deny|denied|depends?)\b/iu
-const EXPLICIT_SPONSORSHIP_STATUS = /\b(?:work\s+)?visa\s+sponsorship\s+(?:(?:is|are)\s+)?(?:available|unavailable|not\s+available)\b/giu
-const REVIEW_ABBREVIATIONS = /\b(?:e\.g\.|i\.e\.|inc\.|ltd\.|co\.|corp\.|llc\.|plc\.|dr\.|mr\.|mrs\.|ms\.|prof\.|sr\.|jr\.|st\.|vs\.|etc\.|(?:[A-Z]\.){2,})/giu
-const SOURCE_CONTEXT_RISK = /\b(?:if|unless|except|only|provided|subject\s+to|depending|contingent|conditional|may|might|could|would|typically|generally|case[- ]by[- ]case|eligible|where\s+applicable|based\s+on|when|however|although|but|whereas|otherwise|requires?|required|must|need(?:s)?|not|no|never|cannot|can(?:not|'t|’t)|unable|refus(?:e|al)|deny|denied|depends?|incorrect|inaccurate|false|wrong|untrue|misleading|contradict(?:s|ed|ion|ory)?|correction|clarification|supersed(?:e|ed)|disregard|ignore|not\s+correct|not\s+accurate|not\s+true|does\s+not\s+apply|doesn't\s+apply|not\s+applicable)\b/iu
-const APPLICANT_RESTRICTION = /\b(?:to\s+(?:applicants?|candidates?|employees?)\s+who|already\s+(?:hold|have|possess)|(?:employment|work|residence|visa)\s+permits?|permit\s+holders?|right\s+to\s+work|work\s+authori[sz]ation|citizens?|residents?|nationals?|visa\s+holders?)\b/iu
-
-function abbreviationPeriods(value: string): ReadonlySet<number> {
-  const periods = new Set<number>()
-  for (const match of value.matchAll(REVIEW_ABBREVIATIONS)) {
-    const start = match.index ?? 0
-    for (let offset = 0; offset < match[0].length; offset++) {
-      if (match[0][offset] === ".") periods.add(start + offset)
-    }
-  }
-  return periods
-}
-
-function sentenceSpans(value: string): readonly SentenceSpan[] {
-  const spans: SentenceSpan[] = []
-  const abbreviations = abbreviationPeriods(value)
-  let start = 0
-  const append = (end: number) => {
-    let first = start
-    while (first < end && /\s/u.test(value[first]!)) first++
-    while (end > first && /\s/u.test(value[end - 1]!)) end--
-    if (first < end) {
-      const startByte = Buffer.byteLength(value.slice(0, first), "utf8")
-      const quote = value.slice(first, end)
-      spans.push({ startByte, endByte: startByte + Buffer.byteLength(quote, "utf8"), quote })
-    }
-  }
-  for (let index = 0; index < value.length; index++) {
-    const character = value[index]!
-    if (character === "\r" || character === "\n") {
-      append(index + 1)
-      start = index + 1
-      continue
-    }
-    if (!/[.!?…]/u.test(character)) continue
-    if (character === "." && (abbreviations.has(index)
-      || /[\p{L}\p{N}]/u.test(value[index - 1] ?? "") && /[\p{L}\p{N}]/u.test(value[index + 1] ?? ""))) continue
-    let end = index + 1
-    while (end < value.length && /[.!?…]/u.test(value[end]!)) end++
-    append(end)
-    start = end
-    index = end - 1
-  }
-  append(value.length)
-  return spans
-}
-
-function hasQualifierOrContradiction(value: string, polarity: "available" | "unavailable"): boolean {
-  const normalized = value.normalize("NFKC")
-  const checked = polarity === "unavailable"
-    ? normalized.replace(/\b(?:work\s+)?visa\s+sponsorship\s+(?:(?:is|are)\s+)?not\s+available\b/giu, "visa sponsorship unavailable")
-    : normalized
-  return QUALIFIER_OR_CONTRADICTION.test(checked)
-    || /\bfor\s+(?:applicants?|candidates?|employees?|citizens?|residents?|nationals?|non[- ]?EU|EU\s+citizens?)\b/iu.test(checked)
-    || /\b(?:e\.g|i\.e)\./iu.test(checked)
-    || /(?:\.{2,}|(?:\.\s*){2,}|…|[!?]{2,})/u.test(checked)
-}
-
+/** The only normalization is NFKC, whitespace collapse/trim, then English-locale lowercase. */
 function normalizedStatement(value: string): string {
   return value.normalize("NFKC").replace(/\s+/gu, " ").trim().toLocaleLowerCase("en")
 }
@@ -129,30 +67,17 @@ function sponsorshipStatementTemplates(role: string, countryCode: string, polari
     `For this ${role} role in ${country}, work visa sponsorship is ${verdict}.`))
 }
 
-/** Exact sentence syntax carries the claim; known context risks and the full Reviewer proof still gate it. */
-function verifiedSponsorshipClaimSpan(input: Readonly<{
+/** An explicit statement requires the complete source to normalize to one closed claim. */
+function verifiesWholeDescriptionClaim(input: Readonly<{
   description: string; segment: CitationSegment; role: string; countryCode: string; polarity: "available" | "unavailable"
-}>): SentenceSpan | undefined {
+}>): boolean {
   const { description, segment, role, countryCode, polarity } = input
-  if (!exactSourceSegment(description, segment)) return undefined
-
+  const sourceBytes = Buffer.byteLength(description, "utf8")
+  if (!exactSourceSegment(description, segment) || segment.startByte !== 0 || segment.endByte !== sourceBytes
+    || segment.quote !== description) return false
   const templates = sponsorshipStatementTemplates(role, countryCode, polarity)
-  if (templates.length === 0) return undefined
-  const normalizedTemplates = templates.map(normalizedStatement)
-  const claimSentences = sentenceSpans(description).filter(sentence => normalizedTemplates.includes(normalizedStatement(sentence.quote)))
-  if (claimSentences.length !== 1) return undefined
-  const claim = claimSentences[0]!
-  if (claim.quote.match(/[.!?…]+$/u)?.[0] !== "." || segment.startByte > claim.startByte || segment.endByte < claim.endByte
-    || !sponsorshipQuoteMatchesTargetScope(claim.quote, role, countryCode)) return undefined
-
-  const claimStart = description.indexOf(claim.quote)
-  if (claimStart < 0 || description.lastIndexOf(claim.quote) !== claimStart) return undefined
-  const outsideClaim = description.slice(0, claimStart) + description.slice(claimStart + claim.quote.length)
-  if ([...outsideClaim.matchAll(EXPLICIT_SPONSORSHIP_STATUS)].length > 0
-    || hasQualifierOrContradiction(outsideClaim, polarity)
-    || SOURCE_CONTEXT_RISK.test(outsideClaim) || APPLICANT_RESTRICTION.test(outsideClaim)
-    || /\b(?:e\.g|i\.e)\./iu.test(outsideClaim)) return undefined
-  return claim
+  return templates.some(template => normalizedStatement(description) === normalizedStatement(template))
+    && sponsorshipQuoteMatchesTargetScope(description, role, countryCode)
 }
 
 /** Maps only exact Reviewer verdict/citation identities; all uncertainty stays inconclusive. */
@@ -203,12 +128,12 @@ export function readSponsorshipReviewObservation(input: Readonly<{
     role: source.sourceContext.role, location: source.sourceContext.location,
   }
   const binding: SponsorshipObservationBinding = source.binding
-  const verifiedClaim = claim && segment && evidence?.kind === "saved_job_listing_description_segment"
-    ? verifiedSponsorshipClaimSpan({ description: source.sourceContext.description, segment,
+  const verifiedFullDescription = claim && segment && evidence?.kind === "saved_job_listing_description_segment"
+    ? verifiesWholeDescriptionClaim({ description: source.sourceContext.description, segment,
       role: source.sourceContext.role, countryCode: claim.countryCode, polarity: claim.polarity })
-    : undefined
+    : false
   if (!claim || !segment || !evidence || evidence.kind !== "saved_job_listing_description_segment"
-    || !verifiedClaim) {
+    || !verifiedFullDescription) {
     const untrustedSegment = segment && evidence?.kind === "saved_job_listing_description_segment"
       && exactSourceSegment(source.sourceContext.description, segment) ? segment : undefined
     const sourceContext: SponsorshipObservationSourceContext = { ...sourceContextBase,
