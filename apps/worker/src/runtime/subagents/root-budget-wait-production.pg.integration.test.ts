@@ -1,4 +1,6 @@
-import { randomUUID } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
+
+import { AGENT_STREAM_SCHEMA_VERSION } from "@jobcopilot/agent-protocol"
 
 import { Pool, type PoolClient } from "pg"
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest"
@@ -6,6 +8,11 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 import { resolveRootBudgetWait } from "./root-budget-wait-resolver.js"
 import { reconcileRootBudgetWaits } from "./root-budget-wait-resolver-scheduler.js"
 import type { RootBudgetWaitPool } from "./root-budget-wait-db.js"
+import { appendTaskGraphReceiptWithIdentity, writeTaskGraphSnapshot } from "./task-graph-pg-events.js"
+import { parseTaskGraphSnapshot, TASK_GRAPH_ITEM_TYPE, TASK_GRAPH_SNAPSHOT_VERSION, taskGraphFingerprint,
+  taskGraphItemId, taskGraphProposalKey } from "./task-graph-snapshot.js"
+import { ROLE_RESULT_SCHEMA } from "./role-results.js"
+import { ROOT_BUDGET_WAIT_PROTOCOL_V1 } from "./root-budget-wait-protocol.js"
 import { postgresRootBudgetWaitDiscovery } from "./root-budget-wait-discovery-capability.js"
 import type { RootBudgetWaitDiscovery } from "./root-budget-wait-discovery-capability.js"
 import type { RootBudgetWaitDiscoveredCandidate } from "./root-budget-wait-discovery-candidate.js"
@@ -31,57 +38,97 @@ const url = disposableUrl(), describePg = url ? describe : describe.skip
 let pool: Pool | undefined, scannerPool: Pool | undefined, secondScannerPool: Pool | undefined, candidatePool: Pool | undefined
 let discovery: RootBudgetWaitDiscovery
 let scannerPassword: string | undefined
-const seeds: Seed[] = []
+const seedScopes: Array<Pick<Seed, "userId" | "sessionId">> = []
 const quoteIdent = (value: string) => `"${value.replaceAll('"', '""')}"`
 
 async function seed(owner: "one" | "two" | "z", status: "waiting" | "ready" = "waiting", waitIdOverride?: string): Promise<Seed> {
-  const suffix = randomUUID(), prefix = `!root-budget-discovery-${owner}-${suffix}`
+  const suffix = randomUUID(), prefix = `root-budget-discovery-${owner}-${suffix}`
+  const now = new Date(), deadlineAt = new Date(now.getTime() + 5 * 60_000)
   const value = { userId: `discovery-user-${suffix}`, sessionId: `${prefix}-session`, turnId: `${prefix}-turn`,
-    rootTaskId: `${prefix}-root`, targetTaskId: `${prefix}-target`, stepId: `${prefix}-wait-step`, waitId: waitIdOverride ?? `${prefix}-wait` }
+    rootTaskId: `${prefix}-root`, targetTaskId: `${prefix}-target`, stepId: `${prefix}-wait-step` }
   await pool!.query(`INSERT INTO "User" ("id", "email", "updatedAt") VALUES ($1, $2, clock_timestamp())`,
     [value.userId, `${value.userId}@example.invalid`])
+  seedScopes.push({ userId: value.userId, sessionId: value.sessionId })
   await pool!.query(`INSERT INTO "agent_sessions" ("id", "userId", "goal", "status", "source", "updatedAt")
     VALUES ($1, $2, 'restricted root wait discovery witness', 'running', 'test', clock_timestamp())`, [value.sessionId, value.userId])
+  const workerOwner = `${prefix}-worker`
   await pool!.query(`INSERT INTO "agent_turns" ("id", "sessionId", "userId", "status", "source", "input", "modelProfileSnapshot",
-    "toolPolicySnapshot", "budgetSnapshot", "updatedAt") VALUES ($1, $2, $3, 'waiting_for_dependency', 'system', '{}'::jsonb,
-    '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, clock_timestamp())`, [value.turnId, value.sessionId, value.userId])
+    "toolPolicySnapshot", "budgetSnapshot", "leaseOwnerId", "leaseVersion", "leaseStartedAt", "leaseExpiresAt", "updatedAt")
+    VALUES ($1, $2, $3, 'in_progress', 'system', '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, $4, 1,
+      clock_timestamp(), clock_timestamp() + INTERVAL '1 hour', clock_timestamp())`, [value.turnId, value.sessionId, value.userId, workerOwner])
   await pool!.query(`INSERT INTO "sub_agent_tasks" ("id", "sessionId", "turnId", "rootTaskId", "parentTaskId", "path", "depth",
     "role", "taskType", "status", "goal", "constraints", "successCriteria", "allowedActions", "context", "expectedOutputSchema",
-    "modelProfileSnapshot", "toolPolicySnapshot", "budgetSnapshot", "attemptCount", "maxAttempts", "updatedAt")
-    VALUES ($1, $2, $3, NULL, NULL, '/' || $1, 0, 'orchestrator', 'root', 'waiting', 'restricted root wait discovery witness',
-      '[]'::jsonb, '[]'::jsonb, '[]'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, 1, 2, clock_timestamp())`,
-  [value.rootTaskId, value.sessionId, value.turnId])
+    "modelProfileSnapshot", "toolPolicySnapshot", "budgetSnapshot", "attemptCount", "maxAttempts", "leaseOwner", "leaseExpiresAt",
+    "leaseSegmentStartedAt", "startedAt", "updatedAt")
+    VALUES ($1, $2, $3, NULL, NULL, '/' || $1, 0, 'orchestrator', 'root', 'running', 'restricted root wait discovery witness',
+      '[]'::jsonb, '[]'::jsonb, '[]'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb,
+      1, 2, $4, clock_timestamp() + INTERVAL '1 hour', clock_timestamp(), clock_timestamp(), clock_timestamp())`,
+  [value.rootTaskId, value.sessionId, value.turnId, workerOwner])
   await pool!.query(`UPDATE "sub_agent_tasks" SET "rootTaskId" = "id" WHERE "id" = $1`, [value.rootTaskId])
   await pool!.query(`UPDATE "agent_turns" SET "rootTaskId" = $2 WHERE "id" = $1 AND "sessionId" = $3`,
     [value.turnId, value.rootTaskId, value.sessionId])
   await pool!.query(`INSERT INTO "sub_agent_tasks" ("id", "sessionId", "turnId", "rootTaskId", "parentTaskId", "path", "depth",
     "role", "taskType", "status", "goal", "constraints", "successCriteria", "allowedActions", "context", "expectedOutputSchema",
     "modelProfileSnapshot", "toolPolicySnapshot", "budgetSnapshot", "attemptCount", "maxAttempts", "leaseOwner", "leaseExpiresAt",
-    "completedAt", "updatedAt")
+    "startedAt", "completedAt", "result", "updatedAt")
     VALUES ($1, $2, $3, $4, $4, $5, 1, 'scout', 'job_discovery',
       CASE WHEN $6 = 'ready' THEN 'completed' ELSE 'queued' END, 'restricted root wait discovery target',
       '[]'::jsonb, '[]'::jsonb, '[]'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb,
-      CASE WHEN $6 = 'ready' THEN 1 ELSE 0 END, 2, NULL, NULL,
-      CASE WHEN $6 = 'ready' THEN clock_timestamp() ELSE NULL END, clock_timestamp())`,
-  [value.targetTaskId, value.sessionId, value.turnId, value.rootTaskId, `/${value.rootTaskId}/${value.targetTaskId}`, status])
+      CASE WHEN $6 = 'ready' THEN 1 ELSE 0 END, 2, NULL, NULL, CASE WHEN $6 = 'ready' THEN $7 ELSE NULL END,
+      CASE WHEN $6 = 'ready' THEN $7 ELSE NULL END, $8::jsonb, $7)`,
+  [value.targetTaskId, value.sessionId, value.turnId, value.rootTaskId, `/${value.rootTaskId}/${value.targetTaskId}`, status, now,
+    JSON.stringify(status === "ready" ? { schemaVersion: ROLE_RESULT_SCHEMA, role: "scout", status: "completed", candidates: [], evidence: [],
+      summary: "Fixture child completed." } : null)])
   const anchorStep = `${prefix}-anchor-step`
   await pool!.query(`INSERT INTO "agent_steps" ("id", "sessionId", "turnId", "taskId", "ordinal", "attempt", "status",
     "inputThroughSequence", "consumedInputIds", "modelProfileSnapshot") VALUES ($1, $2, $3, $4, 0, 1, 'completed', 0, '[]'::jsonb, '{}'::jsonb),
     ($5, $2, $3, $4, 1, 1, 'waiting_for_dependency', 0, '[]'::jsonb, '{}'::jsonb)`,
   [anchorStep, value.sessionId, value.turnId, value.rootTaskId, value.stepId])
+  const graphScope = { userId: value.userId, sessionId: value.sessionId, turnId: value.turnId,
+    rootTaskId: value.rootTaskId, parentTaskId: value.rootTaskId, stepId: anchorStep }
+  const snapshot = parseTaskGraphSnapshot({ schemaVersion: TASK_GRAPH_SNAPSHOT_VERSION, nodes: [{ key: "target", templateId: "scout",
+    goal: "Discover jobs for the Root Wait fixture", successCriteria: ["Persist relevant results"], dependsOn: [], depth: 1, taskId: value.targetTaskId }] })
+  const graphItemId = taskGraphItemId(value.rootTaskId)
+  const proposal = { expectedRevision: 0, nodes: [{ key: "target", templateId: "scout", goal: "Discover jobs for the Root Wait fixture",
+    successCriteria: ["Persist relevant results"], dependsOn: [] }] }
+  const itemReceipt = { schemaVersion: AGENT_STREAM_SCHEMA_VERSION, id: graphItemId, sessionId: value.sessionId, turnId: value.turnId,
+    stepId: anchorStep, taskId: value.rootTaskId, type: TASK_GRAPH_ITEM_TYPE, status: "streaming", phase: null, revision: 1,
+    content: snapshot, startedAt: now.toISOString(), completedAt: null, createdAt: now.toISOString(), updatedAt: now.toISOString() }
+  const receiptEvent = await (async () => {
+    const client = await pool!.connect()
+    try {
+      await client.query("BEGIN")
+      const item = await writeTaskGraphSnapshot(client, graphScope, snapshot, 0, now)
+      if (item.itemId !== graphItemId || item.revision !== 1) throw new Error("Root Wait fixture TaskGraph item was not persisted")
+      const event = await appendTaskGraphReceiptWithIdentity(client, { scope: graphScope, itemId: graphItemId, taskId: value.rootTaskId,
+        type: "item.started", idempotencyKey: taskGraphProposalKey(value.rootTaskId, 0), causationId: anchorStep, outbox: true,
+        payload: { kind: "proposal", fingerprint: taskGraphFingerprint(proposal), revision: 1,
+          receipt: { status: "accepted", revision: 1, nodes: [{ key: "target", taskId: value.targetTaskId, status: "queued" }],
+            readyTaskIds: [value.targetTaskId] }, item: itemReceipt } })
+      await client.query("COMMIT")
+      return event
+    } catch (error: unknown) {
+      await client.query("ROLLBACK").catch(() => undefined)
+      throw error
+    } finally { client.release() }
+  })()
+  const waitId = waitIdOverride ?? `root-budget-wait:${createHash("sha256").update(`${value.rootTaskId}\0${value.stepId}\0${receiptEvent.id}`, "utf8").digest("hex")}`
+  const waitResult = status === "ready" ? { protocol: ROOT_BUDGET_WAIT_PROTOCOL_V1, waitId, status, errorCode: null,
+    deadlineAt: deadlineAt.toISOString(), targetTaskIds: [value.targetTaskId], matchedTaskIds: [value.targetTaskId],
+    tasks: [{ taskId: value.targetTaskId, status: "completed", role: "scout", subtreeComplete: true, pendingDescendantCount: 0,
+      resultSummary: null, failureReason: null }] } : null
   await pool!.query(`INSERT INTO "agent_root_budget_waits" ("id", "userId", "sessionId", "turnId", "rootTaskId", "stepId",
     "idempotencyKey", "protocolVersion", "anchorKind", "anchorReceiptEventId", "anchorStepId", "anchorStepOrdinal", "anchorRevision",
-    "targetTaskIds", "matchedTaskIds", "status", "deadlineAt", "result", "createdAt", "updatedAt", "resolvedAt")
-    VALUES ($1, $2, $3, $4, $5, $6, $7, 1, 'native_command', $8, $9, 0, NULL, $10::jsonb, $11::jsonb, $12,
-      clock_timestamp() + INTERVAL '5 minutes', $13::jsonb, clock_timestamp(), clock_timestamp(),
-      CASE WHEN $12 = 'waiting' THEN NULL ELSE clock_timestamp() END)`,
-  [value.waitId, value.userId, value.sessionId, value.turnId, value.rootTaskId, value.stepId, `${value.rootTaskId}:wait`, `${prefix}-receipt`,
-    anchorStep, JSON.stringify([value.targetTaskId]), JSON.stringify(status === "ready" ? [value.targetTaskId] : []), status, JSON.stringify({ status })])
+    "targetTaskIds", "matchedTaskIds", "status", "errorCode", "deadlineAt", "result", "createdAt", "updatedAt", "resolvedAt")
+    VALUES ($1, $2, $3, $4, $5, $6, $7, 1, 'task_graph', $8, $9, 0, 1, $10::jsonb, $11::jsonb, $12, NULL,
+      $13, $14::jsonb, $15, $15, CASE WHEN $12 = 'ready' THEN $15 ELSE NULL END)`,
+  [waitId, value.userId, value.sessionId, value.turnId, value.rootTaskId, value.stepId, waitId, receiptEvent.id, anchorStep,
+    JSON.stringify([value.targetTaskId]), JSON.stringify(status === "ready" ? [value.targetTaskId] : []), status, deadlineAt,
+    JSON.stringify(waitResult), now])
   const identity = await pool!.query<{ discoverySequence: string }>(`SELECT discovery_sequence::text AS "discoverySequence"
-    FROM root_wait_discovery.wait_sequences WHERE wait_id = $1`, [value.waitId])
+    FROM root_wait_discovery.wait_sequences WHERE wait_id = $1`, [waitId])
   if (identity.rows.length !== 1 || typeof identity.rows[0]?.discoverySequence !== "string") throw new Error("Wait sequence fixture missing")
-  const fixture = { ...value, discoverySequence: identity.rows[0].discoverySequence }
-  seeds.push(fixture)
+  const fixture = { ...value, waitId, discoverySequence: identity.rows[0].discoverySequence }
   return fixture
 }
 
@@ -95,8 +142,11 @@ async function resetCursor(): Promise<void> {
 }
 
 async function clearFixtureRows(): Promise<void> {
-  for (const fixture of seeds) await pool!.query(`DELETE FROM "User" WHERE "id" = $1`, [fixture.userId])
-  seeds.length = 0
+  for (const fixture of seedScopes) {
+    await pool!.query(`DELETE FROM "agent_outbox" WHERE "aggregateId" = $1`, [fixture.sessionId])
+    await pool!.query(`DELETE FROM "User" WHERE "id" = $1`, [fixture.userId])
+  }
+  seedScopes.length = 0
   await resetCursor()
 }
 
@@ -135,7 +185,10 @@ describePg("restricted Root Wait discovery on disposable PostgreSQL", () => {
       pending_sequence = NULL, pending_cycle_max_sequence = NULL, pending_page_id = NULL,
       pending_capacity_limited = FALSE,
       lease_token = NULL, lease_expires_at = NULL WHERE id`).catch(() => undefined)
-    for (const fixture of seeds) await pool?.query(`DELETE FROM "User" WHERE "id" = $1`, [fixture.userId]).catch(() => undefined)
+    for (const fixture of seedScopes) {
+      await pool?.query(`DELETE FROM "agent_outbox" WHERE "aggregateId" = $1`, [fixture.sessionId]).catch(() => undefined)
+      await pool?.query(`DELETE FROM "User" WHERE "id" = $1`, [fixture.userId]).catch(() => undefined)
+    }
     await scannerPool?.end()
     await secondScannerPool?.end()
     await candidatePool?.end()
@@ -568,7 +621,7 @@ describePg("restricted Root Wait discovery on disposable PostgreSQL", () => {
       token = page.rows[0]?.leaseToken ?? null
       expect(token).toBeTruthy()
 
-      arrivingPromise = seed("z", "waiting", `!000-late-${randomUUID()}`)
+      arrivingPromise = seed("z", "waiting", `000-late-${randomUUID()}`)
       await vi.waitFor(async () => {
         const waiting = await pool!.query<{ pid: number; blockers: number[] }>(`SELECT activity.pid, pg_catalog.pg_blocking_pids(activity.pid) AS blockers
           FROM pg_catalog.pg_stat_activity AS activity WHERE activity.application_name = 'root_wait_discovery_fixture'
