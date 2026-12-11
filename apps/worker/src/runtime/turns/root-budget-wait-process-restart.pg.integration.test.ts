@@ -36,6 +36,94 @@ function jsonRecord(value: unknown): JsonRecord | null {
   return value && typeof value === "object" && !Array.isArray(value) ? value as JsonRecord : null
 }
 
+type PlanReceiptDiagnosticCounts = Readonly<{
+  planCalls: number; completedCalls: number; failedCalls: number; acceptedResults: number; failedResults: number;
+  reservationHistoryRejections: number; revisionRejections: number; proposalEvents: number; acceptedProposalEvents: number;
+  proposalStartEvents: number; proposalDeltaEvents: number
+}>
+
+function safePlanReceiptDiagnostic(counts: PlanReceiptDiagnosticCounts): string {
+  const values = Object.values(counts)
+  if (!values.every(value => Number.isSafeInteger(value) && value >= 0)) return "plan_diagnostic=unavailable"
+  return `plan_calls=${counts.planCalls};completed_calls=${counts.completedCalls};failed_calls=${counts.failedCalls}`
+    + `;accepted_results=${counts.acceptedResults};failed_results=${counts.failedResults}`
+    + `;reservation_history_rejections=${counts.reservationHistoryRejections};revision_rejections=${counts.revisionRejections}`
+    + `;proposal_events=${counts.proposalEvents};accepted_proposals=${counts.acceptedProposalEvents}`
+    + `;proposal_started=${counts.proposalStartEvents};proposal_delta=${counts.proposalDeltaEvents}`
+}
+
+async function readPlanReceiptDiagnostic(pool: Pool, ids: FixtureIds, rootTaskId: string, itemId: string, proposalKey: string): Promise<string> {
+  const result = await pool.query<PlanReceiptDiagnosticCounts>(`SELECT
+    (SELECT COUNT(*)::int FROM "agent_items" AS call JOIN "agent_sessions" AS session ON session."id" = call."sessionId" AND session."userId" = $3
+      JOIN "agent_turns" AS turn ON turn."id" = call."turnId" AND turn."sessionId" = call."sessionId" AND turn."userId" = $3
+        AND turn."rootTaskId" = $4 WHERE call."sessionId" = $1 AND call."turnId" = $2 AND call."taskId" = $4
+          AND call."type" = 'tool_call' AND call."content"->>'toolName' = 'agent.plan') AS "planCalls",
+    (SELECT COUNT(*)::int FROM "agent_items" AS call JOIN "agent_sessions" AS session ON session."id" = call."sessionId" AND session."userId" = $3
+      JOIN "agent_turns" AS turn ON turn."id" = call."turnId" AND turn."sessionId" = call."sessionId" AND turn."userId" = $3
+        AND turn."rootTaskId" = $4 WHERE call."sessionId" = $1 AND call."turnId" = $2 AND call."taskId" = $4
+          AND call."type" = 'tool_call' AND call."content"->>'toolName' = 'agent.plan' AND call."content"->>'status' = 'completed') AS "completedCalls",
+    (SELECT COUNT(*)::int FROM "agent_items" AS call JOIN "agent_sessions" AS session ON session."id" = call."sessionId" AND session."userId" = $3
+      JOIN "agent_turns" AS turn ON turn."id" = call."turnId" AND turn."sessionId" = call."sessionId" AND turn."userId" = $3
+        AND turn."rootTaskId" = $4 WHERE call."sessionId" = $1 AND call."turnId" = $2 AND call."taskId" = $4
+          AND call."type" = 'tool_call' AND call."content"->>'toolName' = 'agent.plan' AND call."content"->>'status' = 'failed') AS "failedCalls",
+    (SELECT COUNT(DISTINCT call."id")::int FROM "agent_items" AS call JOIN "agent_items" AS result
+      ON result."sessionId" = call."sessionId" AND result."turnId" = call."turnId" AND result."taskId" = call."taskId"
+        AND result."stepId" = call."stepId" AND result."type" = 'tool_result' AND result."status" = 'completed'
+        AND result."content"->>'toolCallId' = call."content"->>'toolCallId'
+      JOIN "agent_sessions" AS session ON session."id" = call."sessionId" AND session."userId" = $3
+      JOIN "agent_turns" AS turn ON turn."id" = call."turnId" AND turn."sessionId" = call."sessionId" AND turn."userId" = $3
+        AND turn."rootTaskId" = $4 WHERE call."sessionId" = $1 AND call."turnId" = $2 AND call."taskId" = $4
+          AND call."type" = 'tool_call' AND call."content"->>'toolName' = 'agent.plan'
+          AND result."content"->'output'->>'status' = 'accepted' AND result."content"->'errorCode' = 'null'::jsonb) AS "acceptedResults",
+    (SELECT COUNT(DISTINCT call."id")::int FROM "agent_items" AS call JOIN "agent_items" AS result
+      ON result."sessionId" = call."sessionId" AND result."turnId" = call."turnId" AND result."taskId" = call."taskId"
+        AND result."stepId" = call."stepId" AND result."type" = 'tool_result' AND result."status" = 'completed'
+        AND result."content"->>'toolCallId' = call."content"->>'toolCallId'
+      JOIN "agent_sessions" AS session ON session."id" = call."sessionId" AND session."userId" = $3
+      JOIN "agent_turns" AS turn ON turn."id" = call."turnId" AND turn."sessionId" = call."sessionId" AND turn."userId" = $3
+        AND turn."rootTaskId" = $4 WHERE call."sessionId" = $1 AND call."turnId" = $2 AND call."taskId" = $4
+          AND call."type" = 'tool_call' AND call."content"->>'toolName' = 'agent.plan'
+          AND result."content"->'errorCode' IS DISTINCT FROM 'null'::jsonb) AS "failedResults",
+    (SELECT COUNT(DISTINCT call."id")::int FROM "agent_items" AS call JOIN "agent_items" AS result
+      ON result."sessionId" = call."sessionId" AND result."turnId" = call."turnId" AND result."taskId" = call."taskId"
+        AND result."stepId" = call."stepId" AND result."type" = 'tool_result' AND result."status" = 'completed'
+        AND result."content"->>'toolCallId' = call."content"->>'toolCallId'
+      JOIN "agent_sessions" AS session ON session."id" = call."sessionId" AND session."userId" = $3
+      JOIN "agent_turns" AS turn ON turn."id" = call."turnId" AND turn."sessionId" = call."sessionId" AND turn."userId" = $3
+        AND turn."rootTaskId" = $4 WHERE call."sessionId" = $1 AND call."turnId" = $2 AND call."taskId" = $4
+          AND call."type" = 'tool_call' AND call."content"->>'toolName' = 'agent.plan'
+          AND result."content"->>'errorCode' = 'root_child_step_reservation_history_invalid') AS "reservationHistoryRejections",
+    (SELECT COUNT(DISTINCT call."id")::int FROM "agent_items" AS call JOIN "agent_items" AS result
+      ON result."sessionId" = call."sessionId" AND result."turnId" = call."turnId" AND result."taskId" = call."taskId"
+        AND result."stepId" = call."stepId" AND result."type" = 'tool_result' AND result."status" = 'completed'
+        AND result."content"->>'toolCallId' = call."content"->>'toolCallId'
+      JOIN "agent_sessions" AS session ON session."id" = call."sessionId" AND session."userId" = $3
+      JOIN "agent_turns" AS turn ON turn."id" = call."turnId" AND turn."sessionId" = call."sessionId" AND turn."userId" = $3
+        AND turn."rootTaskId" = $4 WHERE call."sessionId" = $1 AND call."turnId" = $2 AND call."taskId" = $4
+          AND call."type" = 'tool_call' AND call."content"->>'toolName' = 'agent.plan'
+          AND result."content"->>'errorCode' IN ('revision_mismatch', 'task_graph_revision_mismatch')) AS "revisionRejections",
+    (SELECT COUNT(*)::int FROM "agent_events" AS event JOIN "agent_sessions" AS session ON session."id" = event."sessionId" AND session."userId" = $3
+      JOIN "agent_turns" AS turn ON turn."id" = event."turnId" AND turn."sessionId" = event."sessionId" AND turn."userId" = $3
+        AND turn."rootTaskId" = $4 WHERE event."sessionId" = $1 AND event."turnId" = $2 AND event."taskId" = $4
+          AND event."itemId" = $5 AND event."idempotencyKey" = $6 AND event."payload"->>'kind' = 'proposal') AS "proposalEvents",
+    (SELECT COUNT(*)::int FROM "agent_events" AS event JOIN "agent_sessions" AS session ON session."id" = event."sessionId" AND session."userId" = $3
+      JOIN "agent_turns" AS turn ON turn."id" = event."turnId" AND turn."sessionId" = event."sessionId" AND turn."userId" = $3
+        AND turn."rootTaskId" = $4 WHERE event."sessionId" = $1 AND event."turnId" = $2 AND event."taskId" = $4
+          AND event."itemId" = $5 AND event."idempotencyKey" = $6 AND event."payload"->>'kind' = 'proposal'
+          AND event."payload"->'receipt'->>'status' = 'accepted') AS "acceptedProposalEvents",
+    (SELECT COUNT(*)::int FROM "agent_events" AS event JOIN "agent_sessions" AS session ON session."id" = event."sessionId" AND session."userId" = $3
+      JOIN "agent_turns" AS turn ON turn."id" = event."turnId" AND turn."sessionId" = event."sessionId" AND turn."userId" = $3
+        AND turn."rootTaskId" = $4 WHERE event."sessionId" = $1 AND event."turnId" = $2 AND event."taskId" = $4
+          AND event."itemId" = $5 AND event."idempotencyKey" = $6 AND event."type" = 'item.started') AS "proposalStartEvents",
+    (SELECT COUNT(*)::int FROM "agent_events" AS event JOIN "agent_sessions" AS session ON session."id" = event."sessionId" AND session."userId" = $3
+      JOIN "agent_turns" AS turn ON turn."id" = event."turnId" AND turn."sessionId" = event."sessionId" AND turn."userId" = $3
+        AND turn."rootTaskId" = $4 WHERE event."sessionId" = $1 AND event."turnId" = $2 AND event."taskId" = $4
+          AND event."itemId" = $5 AND event."idempotencyKey" = $6 AND event."type" = 'item.delta') AS "proposalDeltaEvents"`,
+    [ids.sessionId, ids.turnId, ids.userId, rootTaskId, itemId, proposalKey])
+  const counts = result.rows[0]
+  return counts ? safePlanReceiptDiagnostic(counts) : "plan_diagnostic=unavailable"
+}
+
 describe("Root budget disposable search fixture redaction", () => {
   it("preserves a bare UUIDv4 Job ID in the production jobs.search redactor", () => {
     const id = randomUUID()
@@ -375,7 +463,9 @@ async function assertAcceptedScoutPlanReceipt(pool: Pool, ids: FixtureIds, rootT
         AND event."payload"->>'kind' = 'proposal' AND event."payload"->'receipt'->>'status' = 'accepted'
         AND event."payload"->'receipt'->>'revision' = '1'`,
     [ids.sessionId, ids.turnId, ids.userId, rootTaskId, itemId, proposalKey, TASK_GRAPH_ITEM_TYPE])
-  expect(events.rows).toHaveLength(1)
+  if (events.rows.length !== 1) {
+    throw new Error(`root_budget_plan_receipt_unavailable; ${await readPlanReceiptDiagnostic(pool, ids, rootTaskId, itemId, proposalKey)}`)
+  }
   const event = events.rows[0]!
   expect(event.eventOutboxCount).toBe("1")
   expect(event.type).toBe("item.started")
