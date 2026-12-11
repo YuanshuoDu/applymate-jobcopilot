@@ -205,6 +205,8 @@ function safeReviewedWakeupCheckpoint(value: unknown): Record<string, unknown> {
   }
 }
 
+type ReviewedSourceModelOutcome = "missing" | "started_only" | "completed" | "failed" | "ambiguous"
+
 function reviewedSourceTurnFailureProjection(input: {
   waitError: unknown
   terminalTurn?: boolean
@@ -213,6 +215,8 @@ function reviewedSourceTurnFailureProjection(input: {
   root: { status?: unknown; failureReason?: unknown } | null
   step: { id?: unknown; status?: unknown; errorCode?: unknown } | null
   modelStarted: boolean
+  modelOutcome?: ReviewedSourceModelOutcome
+  modelFailureErrorCode?: string | null
 }) {
   const statuses = ["queued", "in_progress", "waiting_for_dependency", "waiting_for_approval", "waiting_for_user",
     "interrupted", "cancelled", "failed", "completed"]
@@ -231,12 +235,28 @@ function reviewedSourceTurnFailureProjection(input: {
     lastStep: input.step ? multipartDiagnosticState(input.step.status, stepStatuses) : "missing",
     stepErrorCode: diagnosticMachineErrorCode(input.step?.errorCode) ?? "none",
     modelStarted: input.modelStarted,
+    modelOutcome: input.modelOutcome ?? (input.modelStarted ? "started_only" : "missing"),
+    modelFailureErrorCode: input.modelFailureErrorCode ?? "none",
   }
 }
 
-async function hasPersistedModelStartEvent(input: { sessionId: string; turnId: string; rootTaskId: string; stepId: string }): Promise<boolean> {
-  return (await testDb.agentEvent.count({ where: { sessionId: input.sessionId, turnId: input.turnId, taskId: input.rootTaskId,
-    correlationId: input.stepId, itemId: null, type: "model.started", actor: "orchestrator" } })) > 0
+async function readReviewedSourceModelOutcome(input: { sessionId: string; turnId: string; rootTaskId: string; stepId: string }): Promise<{
+  state: ReviewedSourceModelOutcome; started: boolean; failureErrorCode: string | null
+}> {
+  const events = await testDb.agentEvent.findMany({ where: { sessionId: input.sessionId, turnId: input.turnId, taskId: input.rootTaskId,
+    correlationId: input.stepId, itemId: null, type: { in: ["model.started", "model.completed", "model.failed"] }, actor: "orchestrator" },
+    select: { type: true, payload: true }, take: 4 })
+  const started = events.filter(event => event.type === "model.started").length
+  const completed = events.filter(event => event.type === "model.completed").length
+  const failed = events.filter(event => event.type === "model.failed")
+  const duplicateType = new Set(events.map(event => event.type)).size !== events.length
+  const state: ReviewedSourceModelOutcome = events.length === 0 ? "missing"
+    : events.length > 3 || duplicateType || started !== 1 || completed + failed.length > 1 ? "ambiguous"
+      : completed === 1 ? "completed" : failed.length === 1 ? "failed" : "started_only"
+  const failedPayload = failed[0]?.payload
+  const rawFailureCode = failedPayload && typeof failedPayload === "object" && !Array.isArray(failedPayload) && "errorCode" in failedPayload
+    ? failedPayload.errorCode : null
+  return { state, started: started > 0, failureErrorCode: failed.length === 1 ? diagnosticMachineErrorCode(rawFailureCode) : null }
 }
 
 async function emitReviewedSourceTurnFailure(userId: string, sessionId: string, turnId: string, waitError: unknown,
@@ -255,9 +275,10 @@ async function emitReviewedSourceTurnFailure(userId: string, sessionId: string, 
     ])
     const root = roots.length === 1 ? roots[0]! : null
     const step = steps[0] ?? null
-    const modelStarted = Boolean(root && step && await hasPersistedModelStartEvent({ sessionId, turnId,
-      rootTaskId: rootTaskId!, stepId: step.id }))
-    const projection = reviewedSourceTurnFailureProjection({ waitError, terminalTurn, checkpoint, turn, root, step, modelStarted })
+    const model = root && step ? await readReviewedSourceModelOutcome({ sessionId, turnId, rootTaskId: rootTaskId!, stepId: step.id })
+      : { state: "missing" as const, started: false, failureErrorCode: null }
+    const projection = reviewedSourceTurnFailureProjection({ waitError, terminalTurn, checkpoint, turn, root, step,
+      modelStarted: model.started, modelOutcome: model.state, modelFailureErrorCode: model.failureErrorCode })
     process.stderr.write(`REVIEWED_SOURCE_TURN_BOUNDARY ${JSON.stringify(projection)}\n`)
   } catch { process.stderr.write("REVIEWED_SOURCE_TURN_BOUNDARY unavailable\n") }
 }
@@ -294,10 +315,11 @@ describe("completed Fill integration failure categories", () => {
       turn: { status: "failed", error: "private error", rootTaskId: "private-root" },
       root: { status: "failed", failureReason: "private reason" },
       step: { status: "failed", errorCode: "persistence_conflict", id: "private-step" }, modelStarted: false,
+      modelOutcome: "missing",
     })
     expect(projection).toMatchObject({ terminalTurn: true, turnStatus: "failed", turnErrorCode: "present",
       rootStatus: "failed", rootFailureReasonCode: "present", lastStep: "failed", stepErrorCode: "persistence_conflict",
-      modelStarted: false, checkpoint: { snapshotAvailable: false } })
+      modelStarted: false, modelOutcome: "missing", modelFailureErrorCode: "none", checkpoint: { snapshotAvailable: false } })
     expect(JSON.stringify(projection)).not.toMatch(/private error|private-root|private reason|private-step/)
   })
 
@@ -311,11 +333,12 @@ describe("completed Fill integration failure categories", () => {
       turn: { status: "queued", error: "private turn error", rootTaskId: "private-turn" },
       root: { status: "running", failureReason: "private root reason" },
       step: { status: "interrupted", errorCode: "provider_unavailable", id: "private-step" },
-      modelStarted: true,
+      modelStarted: true, modelOutcome: "failed", modelFailureErrorCode: "provider_unavailable",
     })
     expect(projection).toMatchObject({ waitFailure: "worker_exited", turnStatus: "queued", turnErrorCode: "present",
       rootStatus: "running", rootFailureReasonCode: "present", lastStep: "interrupted", stepErrorCode: "provider_unavailable",
-      modelStarted: true, checkpoint: { queue: { exactJob: true, state: "active", attemptsStarted: 1 } } })
+      modelStarted: true, modelOutcome: "failed", modelFailureErrorCode: "provider_unavailable",
+      checkpoint: { queue: { exactJob: true, state: "active", attemptsStarted: 1 } } })
     const serialized = JSON.stringify(projection)
     for (const privateValue of ["private-turn", "private-step", "private turn error", "private root reason"]) {
       expect(serialized).not.toContain(privateValue)
@@ -3019,8 +3042,9 @@ async function startReviewedSource(label: ReviewedSourceLabel, reportBoundary?: 
   if (!turn.rootTaskId) throw new Error("reviewed_source_root_missing")
   const completedStep = await testDb.agentStep.findFirst({ where: { sessionId: scope.sessionId, turnId: sourceTurnId,
     taskId: turn.rootTaskId, status: "completed", errorCode: null }, orderBy: { ordinal: "desc" }, select: { id: true } })
-  if (!completedStep || !await hasPersistedModelStartEvent({ sessionId: scope.sessionId, turnId: sourceTurnId,
-    rootTaskId: turn.rootTaskId, stepId: completedStep.id })) throw new Error("reviewed_source_model_start_readback_missing")
+  const model = completedStep ? await readReviewedSourceModelOutcome({ sessionId: scope.sessionId, turnId: sourceTurnId,
+    rootTaskId: turn.rootTaskId, stepId: completedStep.id }) : null
+  if (!model || model.state !== "completed" || !model.started) throw new Error("reviewed_source_model_start_readback_missing")
   return { ...scope, resumeId, token, sourceTurnId, sourceRootId: turn.rootTaskId }
 }
 
