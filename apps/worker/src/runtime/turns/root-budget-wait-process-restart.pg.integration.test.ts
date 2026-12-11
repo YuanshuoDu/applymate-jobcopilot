@@ -248,13 +248,15 @@ function fixtureFailureDiagnostic(child: FixtureDiagnosticSource): string {
 
 const SAFE_TERMINAL_STATUSES = new Set([
   "queued", "running", "waiting_for_dependency", "waiting_for_tool", "waiting_for_user",
-  "completed", "failed", "interrupted", "cancelled", "closed", "retrying", "suspended",
+  "waiting", "completed", "failed", "interrupted", "cancelled", "closed", "retrying", "suspended",
 ])
 const SAFE_TERMINAL_FAILURE_FAMILIES = new Map<string, string>([
   ["budget_exhausted", "budget"], ["step_limit", "budget"], ["root_step_budget_history_invalid", "budget"],
   ["turn_budget_limit_invalid", "budget"], ["turn_budget_usage_invalid", "budget"],
-  ["task_graph_verification_unverified", "verification"], ["final_unverified", "verification"],
-  ["evidence_missing", "verification"], ["evidence_conflict", "verification"],
+  ["task_graph_verification_unverified", "verification_unverified"], ["task_graph_verification_failed", "verification_failed"],
+  ["invalid_structured_result", "structured_result_invalid"], ["final_unverified", "final_unverified"],
+  ["evidence_missing", "evidence_missing"], ["evidence_conflict", "evidence_conflict"],
+  ["task_graph_repair_target_unresolved", "repair_target_unresolved"],
   ["model_incomplete", "model"], ["output_budget_exhausted", "model"], ["provider_result_unknown", "model"],
   ["persistence_conflict", "persistence"], ["no_progress", "no_progress"],
   ["turn_execution_failed", "execution"], ["lease_lost", "lease"], ["root_budget_wait_turn_fenced", "lease"],
@@ -263,6 +265,12 @@ const SAFE_TERMINAL_EVENT_NAMES = new Map<string, string>([
   ["step.started", "stepStarted"], ["step.completed", "stepCompleted"],
   ["model.started", "modelStarted"], ["model.completed", "modelCompleted"],
   ["model.failed", "modelFailed"], ["model.usage", "modelUsage"],
+])
+const SAFE_VERIFICATION_STATUSES = new Set(["passed", "failed", "unverified"])
+const SAFE_VERIFICATION_REASONS = new Set([
+  "criteria_met", "criterion_not_met", "reported_score_below_minimum", "contract_invalid", "projection_invalid",
+  "role_mismatch", "canonical_evidence_missing", "canonical_evidence_invalid", "canonical_evidence_ambiguous",
+  "result_invalid", "result_ambiguous", "result_evidence_unbound", "repair_target_unresolved",
 ])
 
 type TerminalStepSummary = { taskId: string; status: string; errorCode: string | null; count: number }
@@ -314,14 +322,35 @@ function safeTaskEventSummary(taskId: string, rows: readonly TerminalEventSummar
     })].sort().join(",") || "none"
 }
 
+function safeVerificationSummary(value: unknown): string {
+  try {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return "unavailable"
+    const report = value as Record<string, unknown>
+    const status = typeof report.status === "string" && SAFE_VERIFICATION_STATUSES.has(report.status) ? report.status : "other"
+    const reason = typeof report.reasonCode === "string" && SAFE_VERIFICATION_REASONS.has(report.reasonCode) ? report.reasonCode : "other"
+    if (!Array.isArray(report.criteria) || report.criteria.length > 8) return `${status}/${reason}:criteria_unavailable`
+    const counts = { passed: 0, failed: 0, unverified: 0 }
+    for (const criterion of report.criteria) {
+      if (!criterion || typeof criterion !== "object" || Array.isArray(criterion)) return `${status}/${reason}:criteria_invalid`
+      const criterionStatus = (criterion as Record<string, unknown>).status
+      if (criterionStatus !== "passed" && criterionStatus !== "failed" && criterionStatus !== "unverified") {
+        return `${status}/${reason}:criteria_invalid`
+      }
+      counts[criterionStatus] += 1
+    }
+    return `${status}/${reason}:${counts.passed}p${counts.failed}f${counts.unverified}u`
+  } catch { return "unavailable" }
+}
+
 function projectSafeTerminalSnapshot(input: {
   turnStatus: unknown; turnError: unknown; rootStatus: unknown; rootFailure: unknown;
-  childStatus: unknown; childFailure: unknown; rootTaskId: string; childTaskId: string;
+  childStatus: unknown; childFailure: unknown; childVerificationReport: unknown; rootTaskId: string; childTaskId: string;
   steps: readonly TerminalStepSummary[]; events: readonly TerminalEventSummary[]
 }): string {
   return `terminal_snapshot=turn:${safeTerminalStatus(input.turnStatus)}/${safeTerminalFailureFamily(input.turnError)}`
     + `;root:${safeTerminalStatus(input.rootStatus)}/${safeTerminalFailureFamily(input.rootFailure)}`
     + `;child:${safeTerminalStatus(input.childStatus)}/${safeTerminalFailureFamily(input.childFailure)}`
+    + `;childVerification=${safeVerificationSummary(input.childVerificationReport)}`
     + `;rootSteps=${safeTaskStepSummary(input.rootTaskId, input.steps)}`
     + `;childSteps=${safeTaskStepSummary(input.childTaskId, input.steps)}`
     + `;rootEvents=${safeTaskEventSummary(input.rootTaskId, input.events)}`
@@ -352,9 +381,10 @@ async function safeWorkerTwoTerminalSnapshot(ids: FixtureIds): Promise<string> {
     client = await pool.connect()
     await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
     const state = await client.query<{ turnStatus: string; turnError: string | null; rootStatus: string | null;
-      rootFailure: string | null; childStatus: string | null; childFailure: string | null }>(`SELECT turn."status" AS "turnStatus", turn."error" AS "turnError",
+      rootFailure: string | null; childStatus: string | null; childFailure: string | null; childVerificationReport: unknown }>(`SELECT turn."status" AS "turnStatus", turn."error" AS "turnError",
         root."status" AS "rootStatus", root."failureReason" AS "rootFailure",
-        child."status" AS "childStatus", child."failureReason" AS "childFailure"
+        child."status" AS "childStatus", child."failureReason" AS "childFailure",
+        child."result"->'taskGraphVerificationReport' AS "childVerificationReport"
       FROM "agent_turns" AS turn
       JOIN "sub_agent_tasks" AS root ON root."id" = turn."rootTaskId" AND root."sessionId" = turn."sessionId"
         AND root."turnId" = turn."id" AND root."parentTaskId" IS NULL
@@ -539,13 +569,16 @@ describe("Root budget disposable queue pause ownership", () => {
     expect(fixtureFailureDiagnostic({ output: ["WORKER_READY one"], errors: [] }))
       .toBe("phase=turn_queue_dispatch; stages=worker_ready_one; category=none; stderrLines=0")
     const snapshot = projectSafeTerminalSnapshot({ turnStatus: "failed", turnError: "private error text",
-      rootStatus: "failed", rootFailure: "task_graph_verification_unverified", childStatus: "running",
-      childFailure: "private child detail", rootTaskId: "private-root-id", childTaskId: "private-child-id",
+      rootStatus: "waiting", rootFailure: null, childStatus: "running",
+      childFailure: "task_graph_verification_failed", childVerificationReport: {
+        status: "failed", reasonCode: "criterion_not_met",
+        criteria: [{ criterionId: "private-criterion", status: "failed", reasonCode: "criterion_not_met" }],
+      }, rootTaskId: "private-root-id", childTaskId: "private-child-id",
       steps: [{ taskId: "private-child-id", status: "failed", errorCode: "private-step-error", count: 1 }],
       events: [{ taskId: "private-child-id", type: "model.started", count: 1 },
         { taskId: "private-child-id", type: "private.event", count: 1 }],
     })
-    expect(snapshot).toBe("terminal_snapshot=turn:failed/other;root:failed/verification;child:running/other;rootSteps=none;childSteps=failed:1/other;rootEvents=none;childEvents=modelStarted:1")
+    expect(snapshot).toBe("terminal_snapshot=turn:failed/other;root:waiting/none;child:running/verification_failed;childVerification=failed/criterion_not_met:0p1f0u;rootSteps=none;childSteps=failed:1/other;rootEvents=none;childEvents=modelStarted:1")
     expect(snapshot).not.toContain("private")
     const waitSnapshot = projectSafeWorkerOneWaitSnapshot({ turnStatus: "failed", turnError: "private turn error",
       turnLeaseCleared: false, rootStatus: "running", rootFailure: null, childStatus: "queued", childFailure: null,
