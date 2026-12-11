@@ -7,7 +7,7 @@ import { TASK_GRAPH_TEMPLATES } from "../runtime/subagents/task-graph-template-d
 import { postgresRootBudgetWaitScanCapability, startRootBudgetWaitResolver } from "../runtime/subagents/root-budget-wait-resolver-scheduler.ts"
 import { startProductionAgentRuntime as startProductionAgentRuntimeHelper } from "./production-bootstrap.ts"
 import { startProductionWorkerRuntime } from "./production-worker-runtime.ts"
-import { assertRootWaitContext, createProcessFixtureIO, fixtureModelAdapter } from "./root-budget-wait-process-restart.fixture-support.mjs"
+import { assertRootWaitContext, createProcessFixtureIO, createRootBudgetWaitChildFixture, fixtureModelAdapter } from "./root-budget-wait-process-restart.fixture-support.mjs"
 
 const [, , mode, rawIds] = process.argv
 const ids = JSON.parse(rawIds)
@@ -31,21 +31,11 @@ async function startFixtureRuntime(workerId, productionFlags, runtimeOptions, bo
   }, {
     createOptionalProductionChildExecutor({ enabled, ...childOptions }) {
       if (!enabled) return undefined
+      const childFixture = createRootBudgetWaitChildFixture(ids, say)
       return createProductionChildExecutor({
         ...childOptions,
         authorizeUsage,
-        modelRuntimeFactory: () => fixtureModelAdapter("root-budget-child-fixture-model", async function* () {
-          say("CHILD_MODEL_REQUEST 1")
-          yield { type: "text_delta", text: JSON.stringify({
-            schemaVersion: "agent-harness.v2.subagent.result",
-            role: "scout",
-            status: "completed",
-            candidates: [],
-            evidence: [],
-            summary: "Deterministic empty scout result.",
-          }) }
-          yield { type: "completed", finishReason: "stop" }
-        }),
+        ...childFixture,
       })
     },
     createCanonicalTurnRuntime(runtimePool, productionOptions) {

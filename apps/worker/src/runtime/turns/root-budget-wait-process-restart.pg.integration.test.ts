@@ -479,7 +479,9 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
       await waitForLine(workerTwo, "ROOT_WAIT_CONTEXT_VERIFIED", workerTwoContextTimeoutMs)
       await waitForLine(workerTwo, "ROOT_TURN_COMPLETED", workerTwoTerminalTimeoutMs)
 
-      expect(workerTwo.output.filter(line => line.startsWith("CHILD_MODEL_REQUEST "))).toEqual(["CHILD_MODEL_REQUEST 1"])
+      expect(workerTwo.output.filter(line => line.startsWith("CHILD_MODEL_REQUEST "))).toEqual([
+        "CHILD_MODEL_REQUEST 1", "CHILD_MODEL_REQUEST 2",
+      ])
       expect(workerTwo.output.filter(line => line.startsWith("ROOT_EVALUATION_MODEL_REQUEST "))).toEqual(["ROOT_EVALUATION_MODEL_REQUEST 1"])
       const final = await pool!.query<{ turnStatus: string; rootStatus: string; childStatus: string; childAttemptCount: number;
         waitStatus: string; consumedAt: Date | null; waitStepStatus: string; candidateStatus: string | null }>(`SELECT turn."status" AS "turnStatus",

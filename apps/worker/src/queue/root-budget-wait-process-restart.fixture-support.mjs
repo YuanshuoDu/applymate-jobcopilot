@@ -68,3 +68,69 @@ export function assertRootWaitContext(request, waitId) {
     throw new Error("root_budget_wait_context_identity_or_status_invalid")
   }
 }
+
+export function createRootBudgetWaitChildFixture(ids, say) {
+  const jobId = `c${"a".repeat(24)}`
+  const url = "https://jobs.example.invalid/root-budget-wait"
+  const evidenceId = `root-budget-evidence-${jobId}`
+  let modelRequests = 0
+  const jobDiscoveryClient = {
+    async discover(request) {
+      if (request.userId !== ids.userId || request.sessionId !== ids.sessionId
+        || request.turnId !== ids.turnId || request.rootTaskId !== ids.rootTaskId || request.role !== "scout") {
+        throw new Error("root_budget_child_fixture_discovery_scope_mismatch")
+      }
+      return {
+        jobs: [{ id: jobId, title: "Software Engineer", company: "Fixture Company", location: "Dublin", url,
+          description: "Synthetic role", fullDescription: "Synthetic role description", salary: null, logo: null,
+          source: "fixture", evidenceRefs: [evidenceId] }],
+        evidence: [{ evidenceId, jobId, kind: "source", source: "fixture", url, summary: "Synthetic discovery evidence" }],
+        nextCursor: null,
+        usage: { ledgerKey: `fixture-${request.toolCallId}`, toolName: "jobs.discover", toolVersion: "1",
+          toolCallId: request.toolCallId, sessionId: request.sessionId, turnId: request.turnId, stepId: request.stepId,
+          requests: 1, jobsProcessed: 1, jobsSucceeded: 1, jobsFailed: 0, providerFailures: 0,
+          aiCalls: 0, providers: ["fixture"], estimatedCostUsd: 0, durationMs: 1 },
+      }
+    },
+  }
+  function hasDiscoveryReceipt(request) {
+    const toolNames = new Map()
+    for (const message of request.messages ?? []) {
+      for (const part of Array.isArray(message.content) ? message.content : []) {
+        if (part?.type === "tool_use" && typeof part.id === "string" && typeof part.name === "string") {
+          toolNames.set(part.id, part.name)
+        }
+      }
+    }
+    for (const message of request.messages ?? []) {
+      if (message.role !== "tool") continue
+      for (const part of Array.isArray(message.content) ? message.content : []) {
+        if (part?.type !== "tool_result" || part.isError || toolNames.get(part.toolUseId) !== "jobs.discover") continue
+        try {
+          const output = JSON.parse(part.content)
+          if (Array.isArray(output?.jobs) && output.jobs.some(job => job?.id === jobId && job?.source === "fixture" && job?.url === url)) return true
+        } catch { continue }
+      }
+    }
+    return false
+  }
+  const modelRuntimeFactory = () => fixtureModelAdapter("root-budget-child-fixture-model", async function* (request) {
+    modelRequests += 1
+    say(`CHILD_MODEL_REQUEST ${modelRequests}`)
+    if (modelRequests === 1) {
+      if (!request.tools.some(tool => tool?.name === "jobs.discover")) throw new Error("root_budget_child_fixture_discovery_tool_missing")
+      yield { type: "tool_call_completed", callId: `root-budget-discover:${ids.turnId}`, name: "jobs.discover",
+        arguments: { targetRoles: ["Software Engineer"], targetLocations: ["Dublin"], source: "fixture", pageSize: 1 } }
+      yield { type: "completed", finishReason: "tool_calls" }
+      return
+    }
+    if (modelRequests !== 2 || !hasDiscoveryReceipt(request)) throw new Error("root_budget_child_fixture_result_unverified")
+    const evidence = `read:job:${jobId}`
+    yield { type: "text_delta", text: JSON.stringify({ schemaVersion: "agent-harness.v2.subagent.result", role: "scout",
+      status: "completed", candidates: [{ jobId, source: "fixture", url, evidenceIds: [evidence] }],
+      evidence: [{ id: evidence, kind: "job", ref: jobId, source: "fixture" }],
+      summary: "A synthetic candidate is grounded in the canonical discovery result." }) }
+    yield { type: "completed", finishReason: "stop" }
+  })
+  return { jobDiscoveryClient, modelRuntimeFactory }
+}
