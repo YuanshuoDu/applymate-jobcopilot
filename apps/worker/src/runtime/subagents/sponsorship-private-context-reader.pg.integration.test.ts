@@ -1122,7 +1122,7 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
       const output = await invokeTool({ identity, store: engine, router: runtime.router, actorRole: "subagent", capabilities: [], stepId: step.id,
         onResultItemPersisted: receipt => { persistedReceipt = receipt },
         call: { id: `p3-sponsorship-private-jobs-get-${value.suffix}-${index}`, name: "jobs.get", arguments: { jobId: value.jobIds[index] } } }) as unknown
-      if (mode !== "any" || index !== 0) {
+      if (scenario.startsWith("exact-") || mode !== "any" || index !== 0) {
         const inlineOutput = output as { job?: { id?: string; description?: string | null } | null }
         expect(inlineOutput.job?.id).toBe(value.jobIds[index])
         const expectedDescription = index === 0 && scenario.startsWith("exact-")
@@ -1131,7 +1131,7 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
       }
       await assertPersistedJobSourceProof({ pool: db, value, rootTaskId: root.id, child, stepId: step.id,
         jobId: value.jobIds[index]!, receipt: persistedReceipt })
-      if (mode === "any" && index === 0) {
+      if (scenario === "any" && index === 0) {
         const receipt = persistedReceipt
         if (!receipt) throw new Error("Fixture jobs.get did not persist its result item identity")
         const storedResultRows = await db.query<{ status: string; revision: number; content: unknown }>(`SELECT "status", "revision", "content"
