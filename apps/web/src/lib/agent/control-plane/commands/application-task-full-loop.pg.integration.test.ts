@@ -7813,7 +7813,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     }
   }
 
-  async function readPostIntentParkedSnapshot(fill: ReviewedFillWitness, rootTaskId: string) {
+  async function readPostIntentParkedSnapshot(fill: ReviewedFillWitness, rootTaskId: string,
+    expectedTurnStatus: "waiting_for_approval" | "queued") {
     const { userId, sessionId, fillTurnId, fillerTaskId, fillerAttemptCount, applicationTaskId } = fill
     const [turn, roots, fillers, receipts, dispatches, history, terminalEvents] = await Promise.all([
       testDb.agentTurn.findFirst({ where: { id: fillTurnId, sessionId, userId }, select: { status: true, rootTaskId: true,
@@ -7831,7 +7832,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       testDb.agentEvent.count({ where: { sessionId, turnId: fillTurnId, type: { in: ["turn.resumed", "turn.completed", "turn.failed"] } } }),
     ])
     const root = roots[0], filler = fillers[0], rootResult = jsonRecord(root?.result), waitId = rootResult?.waitId
-    if (!turn || turn.status !== "waiting_for_approval" || turn.rootTaskId !== rootTaskId || turn.leaseOwnerId !== null
+    if (!turn || turn.status !== expectedTurnStatus || turn.rootTaskId !== rootTaskId || turn.leaseOwnerId !== null
       || turn.leaseStartedAt !== null || turn.leaseExpiresAt !== null || turn.completedAt !== null
       || roots.length !== 1 || root?.status !== "waiting" || root.attemptCount !== 1 || root.leaseOwner !== null
       || root.leaseExpiresAt !== null || root.completedAt !== null || rootResult?.status !== "waiting_for_dependency"
@@ -7954,28 +7955,53 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       }
       parkedDisposition = await readPostIntentParkedWake(originalWakeScope)
       if (parkedDisposition !== "approved_resume") throw new Error("reviewed_post_intent_disposition_not_approved_resume")
-      const checkpointBefore = await reviewedWakeupCheckpoint(userId, sessionId, fillTurnId, waitItemId)
-      const { turn: heldTurn, wakeup: heldWake, dispatch: heldDispatch, queue: heldTurnJob } = checkpointBefore
-      if (heldTurn?.status !== "waiting_for_approval" || heldTurn.leaseVersion !== pending.leaseVersion || heldTurn.leased
-        || heldWake?.eventCount !== 1 || heldWake.nextRevision !== heldTurn.revision
-        || heldWake.outbox?.published !== false || heldWake.outbox.attemptCount !== 0 || heldWake.outbox.lastError !== null
-        || heldDispatch?.published !== true || heldDispatch.lastError !== null || heldTurnJob?.paused !== true
-        || heldTurnJob.exactJob !== true || heldTurnJob.state !== "completed"
-        || heldTurnJob.attemptsStarted !== 1 || heldTurnJob.attemptsMade !== 1) {
-        throw new Error("reviewed_post_intent_wake_not_held")
+      let checkpointBefore = await reviewedWakeupCheckpoint(userId, sessionId, fillTurnId, waitItemId)
+      type HeldWakeState = "pending" | "published"
+      const readHeldWakeState = (checkpoint: typeof checkpointBefore): HeldWakeState | null => {
+        const { turn, wakeup, dispatch, queue: turnJob } = checkpoint
+        if (!turn || !wakeup || !dispatch || !turnJob || turn.leaseVersion !== pending.leaseVersion || turn.leased
+          || wakeup.eventCount !== 1 || wakeup.wait?.status !== "completed" || wakeup.wait.decision !== "approved"
+          || wakeup.outbox?.lastError !== null || dispatch.published !== true || dispatch.lastError !== null
+          || turnJob.paused !== true || turnJob.exactJob !== true || turnJob.failureCategory !== null) return null
+        if (turn.status === "waiting_for_approval" && wakeup.nextRevision === turn.revision
+          && wakeup.outbox.published === false && wakeup.outbox.attemptCount === 0
+          && turnJob.state === "completed" && turnJob.attemptsStarted === 1 && turnJob.attemptsMade === 1) return "pending"
+        if (turn.status === "queued" && wakeup.nextRevision !== null && wakeup.nextRevision + 1 === turn.revision
+          && wakeup.outbox.published === true && wakeup.outbox.attemptCount === 1
+          && (turnJob.state === "waiting" || turnJob.state === "paused")
+          && turnJob.attemptsStarted === 0 && turnJob.attemptsMade === 0) return "published"
+        return null
       }
-      const heldSnapshot = await readPostIntentParkedSnapshot(fill, rootTaskId)
-      if (!isDeepStrictEqual(heldSnapshot.history, before)) throw new Error("reviewed_post_intent_history_changed")
+      let heldWakeState = readHeldWakeState(checkpointBefore)
+      if (!heldWakeState) throw new Error("reviewed_post_intent_wake_not_held")
+      let heldSnapshot = await readPostIntentParkedSnapshot(fill, rootTaskId,
+        heldWakeState === "pending" ? "waiting_for_approval" : "queued")
+      if (!isDeepStrictEqual(heldSnapshot.history, before)
+        || heldSnapshot.terminalEvents !== (heldWakeState === "pending" ? 1 : 2)) {
+        throw new Error("reviewed_post_intent_history_changed")
+      }
       const observationEndsAt = Date.now() + 30_000
       while (Date.now() < observationEndsAt) {
         await delay(Math.min(1_000, observationEndsAt - Date.now()))
         if (exited(postIntentWorker)) throw new Error("reviewed_post_intent_consumer_exited")
         const checkpoint = await reviewedWakeupCheckpoint(userId, sessionId, fillTurnId, waitItemId)
-        if (!isDeepStrictEqual(checkpoint, checkpointBefore)) throw new Error("reviewed_post_intent_wake_changed")
+        if (!isDeepStrictEqual(checkpoint, checkpointBefore)) {
+          if (heldWakeState !== "pending" || readHeldWakeState(checkpoint) !== "published") {
+            throw new Error("reviewed_post_intent_wake_changed")
+          }
+          checkpointBefore = checkpoint
+          heldWakeState = "published"
+          heldSnapshot = await readPostIntentParkedSnapshot(fill, rootTaskId, "queued")
+          if (!isDeepStrictEqual(heldSnapshot.history, before) || heldSnapshot.terminalEvents !== 2) {
+            throw new Error("reviewed_post_intent_history_changed")
+          }
+          continue
+        }
       }
       parkedDisposition = await readPostIntentParkedWake(originalWakeScope)
       if (parkedDisposition !== "approved_resume") throw new Error("reviewed_post_intent_disposition_changed")
-      if (!isDeepStrictEqual(await readPostIntentParkedSnapshot(fill, rootTaskId), heldSnapshot)) {
+      if (!isDeepStrictEqual(await readPostIntentParkedSnapshot(fill, rootTaskId,
+        heldWakeState === "pending" ? "waiting_for_approval" : "queued"), heldSnapshot)) {
         throw new Error("reviewed_post_intent_parked_snapshot_changed")
       }
       const parkDeadline = Date.now() + 10_000
