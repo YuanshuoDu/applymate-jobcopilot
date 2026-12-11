@@ -1,7 +1,8 @@
 import { NextResponse } from "next/server"
 
 import { db } from "@/lib/db"
-import { receiveReviewedFillHandoff, ReviewedFillHandoffNotFoundError } from "@/lib/agent/approval/reviewed-fill-handoff-receiver"
+import { isTenantContextAuthenticated, markTenantContextAuthenticated, runWithTenantContext, tenantRlsEnabled } from "@/lib/db/tenant-store"
+import { receiveReviewedFillHandoff, resolveReviewedFillHandoffOwner, ReviewedFillHandoffNotFoundError } from "@/lib/agent/approval/reviewed-fill-handoff-receiver"
 import { startReviewedApplicationFillForReview } from "@/lib/agent/control-plane/commands/application-fill-command"
 
 const MAX_REQUEST_BYTES = 1024
@@ -41,7 +42,19 @@ export async function POST(request: Request): Promise<NextResponse> {
   const outboxId = await readOutboxId(request)
   if (!outboxId) return NextResponse.json({ error: "Invalid handoff request" }, { status: 400 })
   try {
-    const status = await receiveReviewedFillHandoff(db, outboxId, delivery => startReviewedApplicationFillForReview(db, delivery))
+    const dispatch = () => receiveReviewedFillHandoff(db, outboxId, delivery => startReviewedApplicationFillForReview(db, delivery))
+    const status = tenantRlsEnabled()
+      ? await (async () => {
+        const owner = await resolveReviewedFillHandoffOwner(db, outboxId)
+        if (!owner) return null
+        return runWithTenantContext(owner.userId, async () => {
+          markTenantContextAuthenticated(owner.userId, owner.authVersion)
+          if (!isTenantContextAuthenticated(owner.userId)) return null
+          return dispatch()
+        })
+      })()
+      : await dispatch()
+    if (status === null) return NextResponse.json({ error: "Handoff unavailable" }, { status: 503 })
     if (STATUSES.some(candidate => candidate === status)) return NextResponse.json({ status })
   } catch (error: unknown) {
     if (error instanceof ReviewedFillHandoffNotFoundError) return NextResponse.json({ error: "Handoff not found" }, { status: 404 })

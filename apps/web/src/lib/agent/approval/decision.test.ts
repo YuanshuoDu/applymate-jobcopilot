@@ -110,7 +110,7 @@ describe("Web pending approval freshness", () => {
     expect(fake.raw.agentOutbox.create).toHaveBeenCalledWith({ data: expect.objectContaining({
       topic: "agent.reviewed-fill.dispatch", aggregateId: "session_1", idempotencyKey: "agent-reviewed-fill:approval_1",
       payload: expect.objectContaining({ schemaVersion: "agent-harness.v2.reviewed-fill-handoff.v1", predecessorTurnId: "turn_1" }),
-    }) })
+    }), select: { id: true } })
     expect(fake.raw.agentApproval.updateMany.mock.invocationCallOrder[0]).toBeLessThan(fake.raw.applicationTaskEvent.create.mock.invocationCallOrder[0])
     expect(fake.raw.applicationTaskEvent.create.mock.invocationCallOrder[0]).toBeLessThan(fake.raw.agentOutbox.create.mock.invocationCallOrder[0])
   })

@@ -81,28 +81,10 @@ export async function recordTurnDlq(
   reasonCode: TurnFailureReasonCode,
   error: unknown,
 ): Promise<void> {
-  const identity = payloadIdentity(payload)
-  const event: TurnDlqEvent = {
-    ...identity,
-    attemptsMade,
-    reason_code: reasonCode,
-    error_code: errorCode(error),
-  }
   const client = await pool.connect()
   try {
     await client.query("BEGIN")
-    await client.query(
-      `INSERT INTO "agent_outbox" ("id", "topic", "aggregateId", "idempotencyKey", "payload")
-       VALUES ($1, $2, $3, $4, $5::jsonb)
-       ON CONFLICT ("idempotencyKey") DO NOTHING`,
-      [
-        randomUUID(),
-        TURN_DLQ_TOPIC,
-        identity.turnId ?? "unknown-turn",
-        `turn-dlq:${identity.turnId ?? "unknown"}:${attemptsMade}:${reasonCode}`,
-        JSON.stringify(event),
-      ],
-    )
+    await recordTurnDlqInTransaction(client, payload, attemptsMade, reasonCode, error)
     await client.query("COMMIT")
   } catch (failure: unknown) {
     await client.query("ROLLBACK").catch(() => undefined)
@@ -110,4 +92,35 @@ export async function recordTurnDlq(
   } finally {
     client.release()
   }
+}
+
+/** Use only when the caller already holds the exact owner-scoped transaction. */
+export async function recordTurnDlqInTransaction(
+  client: Pick<pg.PoolClient, "query">,
+  payload: unknown,
+  attemptsMade: number,
+  reasonCode: TurnFailureReasonCode,
+  error: unknown,
+  aggregateSessionId?: string,
+): Promise<void> {
+  const identity = payloadIdentity(payload)
+  const event: TurnDlqEvent = {
+    ...identity,
+    ...(aggregateSessionId ? { sessionId: aggregateSessionId } : {}),
+    attemptsMade,
+    reason_code: reasonCode,
+    error_code: errorCode(error),
+  }
+  await client.query(
+    `INSERT INTO "agent_outbox" ("id", "topic", "aggregateId", "idempotencyKey", "payload")
+     VALUES ($1, $2, $3, $4, $5::jsonb)
+     ON CONFLICT ("idempotencyKey") DO NOTHING`,
+    [
+      randomUUID(),
+      TURN_DLQ_TOPIC,
+      aggregateSessionId ?? identity.turnId ?? "unknown-turn",
+      `turn-dlq:${identity.turnId ?? "unknown"}:${attemptsMade}:${reasonCode}`,
+      JSON.stringify(event),
+    ],
+  )
 }

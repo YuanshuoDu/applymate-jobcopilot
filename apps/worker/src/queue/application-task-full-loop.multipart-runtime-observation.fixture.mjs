@@ -1,6 +1,11 @@
 const OBSERVATION_PREFIX = "REVIEWED_MULTIPART_RUNTIME_OBSERVATION "
 const SCOPE_FIELDS = ["userId", "sessionId", "fillTurnId", "applicationTaskId", "rootTaskId", "approvalId"]
+const TURN_ENGINE_ERROR_CODES = new Set([
+  "final_unverified", "step_limit", "model_incomplete", "persistence_conflict", "invalid_output", "budget_exhausted",
+  "no_progress", "evidence_missing", "evidence_conflict", "business_precondition_failed", "discovery_memory_overflow",
+])
 const CATEGORIES = new Map([
+  ["model_execution_failed", "model_execution_failed"], ["provider_unavailable", "provider_unavailable"],
   ["application_fill_binding_invalid", "application_fill_binding_invalid"],
   ["application_fill_state_invalid", "application_fill_state_invalid"],
   ["application_fill_material_unavailable", "application_fill_material_unavailable"],
@@ -10,7 +15,21 @@ const CATEGORIES = new Map([
   ["cognitive_agenda_receipt_invalid", "cognitive_agenda_receipt_invalid"],
   ["cognitive_agenda_resume_fence_invalid", "cognitive_agenda_resume_fence_invalid"],
   ["lease_not_available", "lease_not_available"], ["lease_lost", "lease_lost"],
+  ["session_pause_requested", "session_pause_requested"],
+  ["final_unverified", "final_unverified"], ["step_limit", "step_limit"],
+  ["model_incomplete", "model_incomplete"], ["invalid_output", "invalid_output"],
+  ["budget_exhausted", "budget_exhausted"], ["no_progress", "no_progress"],
+  ["evidence_missing", "evidence_missing"], ["evidence_conflict", "evidence_conflict"],
+  ["business_precondition_failed", "business_precondition_failed"],
+  ["discovery_memory_overflow", "discovery_memory_overflow"],
   ["persistence_conflict", "persistence_conflict"],
+])
+const ERROR_NAMES = new Map([
+  ["AbortError", "runtime_abort_error"], ["TimeoutError", "runtime_timeout_error"],
+  ["TypeError", "runtime_type_error"], ["RangeError", "runtime_range_error"],
+  ["ReferenceError", "runtime_reference_error"], ["SyntaxError", "runtime_syntax_error"],
+  ["ConnectionError", "runtime_connection_error"], ["MaxRetriesPerRequestError", "runtime_redis_retry_error"],
+  ["ReplyError", "runtime_redis_reply_error"], ["Error", "runtime_error"],
 ])
 const SQLSTATES = new Map([
   ["23503", "database_foreign_key_conflict"], ["23505", "database_unique_conflict"],
@@ -23,7 +42,10 @@ function categoryOf(value) {
   if (typeof code === "string" && SQLSTATES.has(code)) return SQLSTATES.get(code)
   if (typeof code === "string" && CATEGORIES.has(code)) return CATEGORIES.get(code)
   const message = value instanceof Error ? value.message : typeof value === "string" ? value : undefined
-  return CATEGORIES.get(message) ?? "unknown"
+  if (typeof message === "string" && TURN_ENGINE_ERROR_CODES.has(message)) return "unknown"
+  const known = CATEGORIES.get(message)
+  if (known) return known
+  return value instanceof Error ? ERROR_NAMES.get(value.name) ?? "unknown" : "unknown"
 }
 
 function exactScope(value, expectedUserId) {
@@ -63,7 +85,7 @@ export function createMultipartRuntimeObservation({ expectedUserId, emit }) {
     return { ...runtime, execute: async input => {
       try {
         const result = await runtime.execute(input)
-        if (result?.status === "failed") report(input?.lease, "canonical_execute", "returned_failure", result.summary)
+        if (result?.status === "failed") report(input?.lease, "canonical_execute", "returned_failure", { code: result.errorCode })
         return result
       } catch (error) { report(input?.lease, "canonical_execute", "threw", error); throw error }
     } }

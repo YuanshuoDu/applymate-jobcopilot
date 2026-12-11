@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 const mocks = vi.hoisted(() => {
+  let tenantContextActive = false
   class MockAgentCommandError extends Error {
     code: string
     status: number
@@ -13,7 +14,14 @@ const mocks = vi.hoisted(() => {
       this.details = details
     }
   }
-  return { requireAuth: vi.fn(), message: vi.fn(), resumeFindMany: vi.fn(), sessionFindFirst: vi.fn(), jobFindFirst: vi.fn(), err: vi.fn(), MockAgentCommandError }
+  return {
+    requireAuth: vi.fn(), message: vi.fn(), resumeFindMany: vi.fn(), sessionFindFirst: vi.fn(), jobFindFirst: vi.fn(),
+    err: vi.fn(),
+    runWithTenantContext: vi.fn(async (_userId: string, callback: () => unknown) => {
+      tenantContextActive = true
+      try { return await callback() } finally { tenantContextActive = false }
+    }), isTenantContextActive: () => tenantContextActive, MockAgentCommandError,
+  }
 })
 
 vi.mock("@/lib/api-helpers", () => ({
@@ -30,6 +38,8 @@ vi.mock("@/lib/db", () => ({
     job: { findFirst: mocks.jobFindFirst },
   },
 }))
+
+vi.mock("@/lib/db/tenant-store", () => ({ runWithTenantContext: mocks.runWithTenantContext }))
 
 vi.mock("@/lib/agent/control-plane/commands", () => ({
   AgentCommandError: mocks.MockAgentCommandError,
@@ -56,6 +66,7 @@ describe("agent message command API", () => {
     mocks.resumeFindMany.mockReset()
     mocks.sessionFindFirst.mockReset()
     mocks.jobFindFirst.mockReset()
+    mocks.runWithTenantContext.mockClear()
     mocks.err.mockReset()
     mocks.requireAuth.mockResolvedValue({ userId: "user_1" })
     mocks.resumeFindMany.mockResolvedValue([])
@@ -98,6 +109,35 @@ describe("agent message command API", () => {
       sessionId: "session_1", userId: "user_1", selectedJobPreparation: { jobId: "job_1" },
       content: [{ type: "text", text: "Prepare a cover letter draft for the selected job." }],
     }))
+  })
+
+  it("runs attachment, session, job, and command checks inside verified tenant context", async () => {
+    mocks.resumeFindMany.mockImplementationOnce(async () => {
+      expect(mocks.isTenantContextActive()).toBe(true)
+      return [{ id: "resume_1" }]
+    })
+    mocks.sessionFindFirst.mockImplementationOnce(async () => {
+      expect(mocks.isTenantContextActive()).toBe(true)
+      return { id: "session_1" }
+    })
+    mocks.jobFindFirst.mockImplementationOnce(async () => {
+      expect(mocks.isTenantContextActive()).toBe(true)
+      return { id: "job_1" }
+    })
+    mocks.message.mockImplementationOnce(async () => {
+      expect(mocks.isTenantContextActive()).toBe(true)
+      return { inputId: "input_1", turnId: "turn_1", disposition: "started", sequence: "1" }
+    })
+    const { POST } = await import("./route")
+    const response = await POST(request({
+      clientMessageId: "prepare_tenant_scope",
+      delivery: "follow_up",
+      selectedJobPreparation: { jobId: "job_1" },
+      content: [{ type: "attachment_ref", attachmentId: "resume_1", mediaType: "application/pdf" }, { type: "text", text: "Prepare the selected job." }],
+    }) as never, params)
+
+    expect(response.status).toBe(202)
+    expect(mocks.runWithTenantContext).toHaveBeenCalledWith("user_1", expect.any(Function))
   })
 
   it("rejects a job outside the authenticated user's scope without starting a Turn", async () => {
@@ -181,6 +221,7 @@ describe("agent message command API", () => {
     const response = await POST(request({ clientMessageId: "client_auth", content: [{ type: "text", text: "Find jobs" }] }) as never, params)
 
     expect(response.status).toBe(401)
+    expect(mocks.runWithTenantContext).not.toHaveBeenCalled()
     expect(mocks.message).not.toHaveBeenCalled()
   })
 })

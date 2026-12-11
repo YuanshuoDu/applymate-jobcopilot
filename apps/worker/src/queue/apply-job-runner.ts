@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
 import type { ApplyTaskPayload } from "@jobcopilot/shared";
 import type { Job } from "bullmq";
+import type { Pool } from "pg";
 import { getPool } from "../db/apply-results.js";
+import type { CompletedFillLedgerIdentity } from "../db/application-completed-fill-execution-ledger.js";
 import { loadTaskContext, type TaskContext } from "../db/load-task-context.js";
 import { hasReviewedSubmissionEvidence, readReviewedApplicationSubmitSelection } from "../db/reviewed-application-submit-material.js";
 import { claimApplicationTask, finishApplicationTask, isUserActive, type ApplicationSubmissionStartScope } from "../db/application-task-state.js";
@@ -81,6 +83,8 @@ export type ApplyJobRunContext = {
   startedAt: number;
   taskContext: TaskContext | null;
   lifecycle: ApplyJobLifecycle | null;
+  completedFillPool?: Pool;
+  completedFillLedger?: CompletedFillLedgerIdentity;
   isQueuePaused(): Promise<boolean>;
   state: ApplyJobRunState;
 };

@@ -59,15 +59,15 @@ function makeFixture(options: FixtureOptions = {}) {
       }
       if (sql.startsWith("SELECT set_config(")) return result([])
       if (sql.includes('FROM "agent_outbox"') && sql.includes('WHERE "topic" = $1')) {
-        const matches = values[0] === topic && (sql.includes('"publishedAt" IS NOT NULL')
+        const matches = values[0] === topic && state.outbox.topic === values[0] && (sql.includes('"publishedAt" IS NOT NULL')
           ? state.outbox.publishedAt !== null && !state.outbox.lastError?.startsWith("terminal:")
           : state.outbox.publishedAt === null && !state.outbox.lastError?.startsWith("terminal:"))
           && (values[2] === null || state.outbox.id > String(values[2]))
-        return result(matches ? [{ id: state.outbox.id, topic, aggregateId: state.outbox.aggregateId,
+        return result(matches ? [{ id: state.outbox.id, topic: state.outbox.topic, aggregateId: state.outbox.aggregateId,
           idempotencyKey: state.outbox.idempotencyKey, payload: state.outbox.payload }] : [])
       }
       if (sql.includes('FROM "agent_outbox"') && sql.includes('WHERE "id" = $1')) {
-        const matches = values[0] === state.outbox.id && values[1] === topic && (sql.includes('"publishedAt" IS NOT NULL')
+        const matches = values[0] === state.outbox.id && values[1] === topic && state.outbox.topic === values[1] && (sql.includes('"publishedAt" IS NOT NULL')
           ? state.outbox.publishedAt !== null
           : state.outbox.publishedAt === null && !state.outbox.lastError?.startsWith("terminal:"))
         return result(matches ? [{ id: state.outbox.id, topic, aggregateId: state.outbox.aggregateId,
@@ -158,6 +158,17 @@ describe("application submit outbox publisher", () => {
     const pageQuery = fixture.client.query.mock.calls.find(([statement, values]) =>
       statement.includes('FROM "agent_outbox"') && statement.includes('WHERE "topic" = $1') && values?.[2] === null)
     expect(pageQuery?.[0]).toContain("$3::text IS NULL OR \"id\" > $3::text")
+  })
+
+  it("never selects a private completed-Fill source row", async () => {
+    const fixture = makeFixture()
+    fixture.state.outbox.topic = "application.completed-fill.dispatch.v1"
+
+    await expect(drainApplicationSubmitOutbox(fixture.pool, fixture.queue as never)).resolves.toBe(0)
+    expect(fixture.queue.add).not.toHaveBeenCalled()
+    const pageRead = fixture.client.query.mock.calls.find(([statement]) =>
+      statement.includes('FROM "agent_outbox"') && statement.includes('WHERE "topic" = $1'))
+    expect(pageRead?.[1]?.[0]).toBe(APPLICATION_SUBMIT_OUTBOX_TOPIC)
   })
 
   it("recovers Redis-accepted delivery after the database acknowledgement fails", async () => {

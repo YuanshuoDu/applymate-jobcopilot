@@ -10,6 +10,7 @@ export const REVIEW_BINDING_EVENT = "reviewed_application_review_issued"
 const REVIEW_BINDING_BODY = "Reviewed application approval binding recorded."
 type Queryable = Pick<PoolClient, "query">
 type Row = Record<string, unknown>
+type ReviewReplayFailureStage = "receipt" | "status" | "dates" | "binding" | "scope" | "events" | "wait"
 
 export type ReviewReceiptScope = Readonly<{
   action: "review_application"; toolCallId: string; resourceHash: string; materialHash: string; answersHash: string
@@ -95,10 +96,10 @@ export async function readReviewedApplicationReviewReplay(client: Queryable, inp
     || !isApprovalHash(row.scopeHash) || !isApprovalHash(row.nonceHash) || row.consumedAt !== null
     || !sameJson(row.payload, { applicationTaskId: input.applicationTaskId, jobId: input.intent.jobId })
     || !sameJson(row.impact, { externalSubmission: false, jobId: input.intent.jobId })
-    || row.title !== input.title || row.body !== input.body) return null
+    || row.title !== input.title || row.body !== input.body) return denyReviewReplay("receipt")
   const status = row.status
-  if (status !== "pending" && status !== "approved" && status !== "rejected") return null
-  if (status === "pending" ? row.decidedAt !== null || expiresAt <= input.now : !decidedAt || decidedAt >= expiresAt) return null
+  if (status !== "pending" && status !== "approved" && status !== "rejected") return denyReviewReplay("status")
+  if (status === "pending" ? row.decidedAt !== null || expiresAt <= input.now : !decidedAt || decidedAt >= expiresAt) return denyReviewReplay("dates")
   const savedBinding = await readReviewedApplicationReviewBinding(client, input.applicationTaskId, input.lease.turnId, input.approvalId)
   const receiptScope = scopeInput(input.lease, input.intent, input.toolCallId, input.hashes, Number(revision), expiresAt)
   const expected: ReviewedApplicationReviewBinding = {
@@ -108,10 +109,10 @@ export async function readReviewedApplicationReviewReplay(client: Queryable, inp
     receiptScope: { action: "review_application", toolCallId: input.toolCallId, ...input.hashes,
       revision: Number(revision), expiresAt: expiresAt.toISOString() },
   }
-  if (!savedBinding || !sameJson(savedBinding, expected)
-    || row.scopeHash !== await hashApprovalScope(protocolScope(receiptScope, String(row.nonceHash)))) return null
-  if (!await validReviewEvents(client, input.lease, input.applicationTaskId, row)
-    || !await validReviewWait(client, input.lease, row, status, decidedAt, input.title, input.body)) return null
+  if (!savedBinding || !sameJson(savedBinding, expected)) return denyReviewReplay("binding")
+  if (row.scopeHash !== await hashApprovalScope(protocolScope(receiptScope, String(row.nonceHash)))) return denyReviewReplay("scope")
+  if (!await validReviewEvents(client, input.lease, input.applicationTaskId, row)) return denyReviewReplay("events")
+  if (!await validReviewWait(client, input.lease, row, status, decidedAt, input.title, input.body)) return denyReviewReplay("wait")
   return { status: status === "pending" ? "waiting" : status, approvalId: input.approvalId,
     waitItemId: `agent-wait:approval:${input.approvalId}` }
 }
@@ -165,7 +166,7 @@ async function validReviewEvents(client: Queryable, lease: TurnLease, taskId: st
   const started = await readAuditEvent(client, lease, "item.started", `agent-wait:${waitId}:started`)
   const startEvent = record(started[0]), startPayload = record(startEvent?.payload)
   return started.length === 1 && Boolean(startEvent && startPayload && exactKeys(startPayload, "approvalId,itemId,toolCallId,waitKind")
-    && startEvent.sessionId === lease.sessionId && startEvent.turnId === lease.turnId && startEvent.taskId === taskId
+    && startEvent.sessionId === lease.sessionId && startEvent.turnId === lease.turnId && startEvent.taskId === null
     && startEvent.itemId === waitId && startEvent.type === "item.started" && startEvent.actor === "orchestrator"
     && startEvent.correlationId === waitId && startEvent.idempotencyKey === `agent-wait:${waitId}:started`
     && startPayload.approvalId === approval.id && startPayload.itemId === waitId
@@ -203,6 +204,12 @@ function safeReadyTask(row: Row, input: { userId: string; sessionId: string; job
     && row.status === "waiting_for_user" && row.checkpoint === "materials_ready" && row.workerTaskId === null
     && row.fillTurnId === null && row.fillTurnSessionId === null && row.fillTurnUserId === null
     && row.startedAt === null && row.completedAt === null
+}
+function denyReviewReplay(stage: ReviewReplayFailureStage): null {
+  if (process.env.NODE_ENV === "test" && process.env.AGENT_REVIEWED_APPLICATION_REVIEW_ISSUANCE_DIAGNOSTICS === "1") {
+    console.info(`reviewed_application_review_replay_denied=${stage}`)
+  }
+  return null
 }
 async function parseBinding(value: unknown): Promise<ReviewedApplicationReviewBinding | null> {
   const row = record(value)

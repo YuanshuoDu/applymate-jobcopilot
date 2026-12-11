@@ -10,6 +10,7 @@ import { acquireApplicationSubmissionStartFence, isApplicationSubmissionStopped 
 import { runApplyBrowserStrategy, runApplySubmitStrategy, runCompletedFillSubmitStrategy, type ReviewedSubmissionReceipt } from "./apply-browser-strategy.js";
 import type { CompletedFillBrowserOptions } from "./application-completed-fill-browser.js";
 import { persistApplyJobOutcome } from "./apply-job-outcomes.js";
+import { evaluateUnattendedApplyControl } from "./unattended-apply-control.js";
 import type { ApplyJobRunContext } from "./apply-job-runner.js";
 import type { ReviewedSubmissionRelease } from "./application-submission-route-gate.js";
 import {
@@ -109,6 +110,10 @@ describe("reviewed private transport handoff", () => {
       context.state.approvedTurnScope = scope;
       context.state.submissionClaimed = true;
       context.taskContext!.resumeTempPath = "/tmp/bound-resume.pdf";
+      const privateClient = { query: vi.fn().mockResolvedValue({ rows: [] }), release: vi.fn() };
+      const privatePool = { connect: vi.fn().mockResolvedValue(privateClient) } as unknown as NonNullable<ApplyJobRunContext["completedFillPool"]>;
+      context.completedFillPool = privatePool;
+      context.completedFillLedger = Object.freeze({}) as NonNullable<ApplyJobRunContext["completedFillLedger"]>;
       context.payload = {
         ...scope, receiptId: scope.approvalId, operation: "submit", applyUrl, resumePath: "db:resume", personaId: "persona",
       };
@@ -118,7 +123,7 @@ describe("reviewed private transport handoff", () => {
       const options: CompletedFillBrowserOptions = {
         scope, completedFillBinding: createCompletedFillSubmitReservationBinding(scope), prepareTransport, afterArmed: vi.fn(),
       };
-      return { ...current, options, prepareTransport };
+      return { ...current, options, prepareTransport, privatePool, scope };
     }
 
     beforeEach(() => {
@@ -132,7 +137,7 @@ describe("reviewed private transport handoff", () => {
     });
 
     it("forwards the exact private binding without performing ordinary outcome writes or fallback", async () => {
-      const { context, options, page, prepareTransport } = completedFixture();
+      const { context, options, page, prepareTransport, privatePool, scope } = completedFixture();
       await expect(runCompletedFillBrowserSession(context, options)).resolves.toEqual({ state: "stopped" });
       expect(page.goto).toHaveBeenCalledOnce();
       expect(prepareTransport).toHaveBeenCalledExactlyOnceWith(page, form.intent, expect.stringMatching(/^[a-f0-9-]{36}$/));
@@ -143,11 +148,14 @@ describe("reviewed private transport handoff", () => {
       expect(runApplySubmitStrategy).not.toHaveBeenCalled();
       expect(runApplyBrowserStrategy).not.toHaveBeenCalled();
       expect(persistApplyJobOutcome).not.toHaveBeenCalled();
+      expect(evaluateUnattendedApplyControl).toHaveBeenCalledWith(privatePool, applyUrl, "owner");
+      expect(applicationTaskStillActive).toHaveBeenCalledWith(privatePool, "task", "owner", "job", "submit", context.submissionIdentity);
+      expect(getPool).not.toHaveBeenCalled();
       await expect(runCompletedFillBrowserSession(context, options)).resolves.toEqual(unverified);
       expect(withCloakContext).toHaveBeenCalledOnce();
     });
 
-    it.each(["unbranded", "foreign", "worker-execution", "scope-mismatch", "not-claimed", "resume-unavailable"] as const)(
+    it.each(["unbranded", "foreign", "worker-execution", "scope-mismatch", "not-claimed", "resume-unavailable", "private-pool-missing", "private-ledger-missing"] as const)(
       "fails before navigation with %s handoff", async mismatch => {
         const { context, options, prepareTransport } = completedFixture();
         let selection = options;
@@ -159,6 +167,8 @@ describe("reviewed private transport handoff", () => {
         if (mismatch === "scope-mismatch") selection = { ...options, scope: { ...options.scope, workerTaskId: "another-job" } };
         if (mismatch === "not-claimed") context.state.submissionClaimed = false;
         if (mismatch === "resume-unavailable") context.taskContext!.resumeTempPath = undefined;
+        if (mismatch === "private-pool-missing") context.completedFillPool = undefined;
+        if (mismatch === "private-ledger-missing") context.completedFillLedger = undefined;
         await expect(runCompletedFillBrowserSession(context, selection)).resolves.toEqual(unverified);
         expect(withCloakContext).not.toHaveBeenCalled();
         expect(readReviewedApplicationSubmitSelection).not.toHaveBeenCalled();

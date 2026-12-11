@@ -7,7 +7,7 @@ import type { SubmitOutboxIntent } from "./application-submit-outbox-terminal-re
 // @ts-expect-error The fixture-only ESM module is loaded directly by Vitest.
 import { createGuardedCompletedFillFixtureWorker } from "./application-task-full-loop.completed-fill-worker.fixture.mjs"
 // @ts-expect-error The fixture-only ESM module is loaded directly by Vitest.
-import { REVIEWED_MULTIPART_URL } from "./application-task-full-loop.reviewed-submit-transport.mjs"
+import { REVIEWED_COMPLETED_FILL_URL } from "./application-task-full-loop.reviewed-submit-transport.mjs"
 
 const mocks = vi.hoisted(() => {
   const dedicatedWorker = { run: vi.fn(), resume: vi.fn(), close: vi.fn(), on: vi.fn() }
@@ -51,10 +51,14 @@ vi.mock("./application-completed-fill-admission.js", async original => {
 
 const owner = "full-loop-user-synthetic-staged"
 const database = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci"
+const ordinaryDatabase = "postgresql://applymate_full_loop_worker:fixture-only@127.0.0.1:5432/applymate_agent_brain_ci"
+const privateDatabase = "postgresql://applymate_full_loop_completed_worker:fixture-only@127.0.0.1:5432/applymate_agent_brain_ci"
 const redis = "redis://127.0.0.1:6379/15"
 const env = {
   CI: "true", AGENT_RUNTIME_PG_TEST_DISPOSABLE: "true", AGENT_RUNTIME_PG_TEST_REQUIRED: "true",
-  AGENT_RUNTIME_PG_TEST_URL: database, DATABASE_URL: database,
+  AGENT_RUNTIME_PG_TEST_URL: database, DATABASE_URL: ordinaryDatabase,
+  COMPLETED_FILL_ORDINARY_WORKER_DATABASE_URL: ordinaryDatabase, RLS_RUNTIME_MODE: "on", RLS_CANDIDATE_ROLE: "applymate_candidate",
+  COMPLETED_FILL_PRIVATE_WORKER_DATABASE_URL: privateDatabase, ENABLE_COMPLETED_FILL_PRIVATE_WORKER: "1",
   AGENT_TURN_REDIS_TEST_DISPOSABLE: "true", RUN_AGENT_TURN_REDIS_INTEGRATION: "1",
   AGENT_TURN_REDIS_TEST_URL: redis, REDIS_URL: redis,
   APPLICATION_TASK_FULL_LOOP_EGRESS_ISOLATED: "true", CLOAK_PROXY_URL: "http://127.0.0.1:9443",
@@ -71,12 +75,12 @@ function makeTarget() {
   const digest = createHash("sha256").update(JSON.stringify([identity.applicationTaskId, identity.fillTurnId, identity.receiptId])).digest("hex")
   return {
     ...identity, workerTaskId: `apply-submit-${digest}`,
-    submitPayload: { ...identity, operation: "submit", applyUrl: REVIEWED_MULTIPART_URL, personaId: "server-side", resumePath: "" },
+    submitPayload: { ...identity, operation: "submit", applyUrl: REVIEWED_COMPLETED_FILL_URL, personaId: "server-side", resumePath: "" },
   } satisfies SubmitOutboxIntent
 }
 
 type LiveState = "waiting" | "paused" | "active" | "delayed" | "prioritized" | "waiting-children"
-const pausedOnly: Record<LiveState, number> = { waiting: 0, paused: 1, active: 0, delayed: 0, prioritized: 0, "waiting-children": 0 }
+const waitingOnly: Record<LiveState, number> = { waiting: 1, paused: 0, active: 0, delayed: 0, prioritized: 0, "waiting-children": 0 }
 
 function fixture() {
   const target = makeTarget()
@@ -85,10 +89,16 @@ function fixture() {
   const connection = { options: { host: "127.0.0.1", port: 6379, db: "15" } }
   const job = { id: target.workerTaskId, data: { ...target.submitPayload }, name: "apply", getState: vi.fn(async () => "waiting") }
   const getLock = vi.fn<() => Promise<string | null>>().mockResolvedValue(null)
+  const completedFillQueue = {
+    name: "apply-completed-fill-v1", opts: { connection, prefix: "bull", skipVersionCheck: true },
+    isPaused: vi.fn(async () => false), getJob: vi.fn<() => Promise<typeof job | undefined>>().mockResolvedValue(job),
+    getJobCounts: vi.fn(async () => ({ ...waitingOnly })), toKey: vi.fn((key: string) => "bull:apply-completed-fill-v1:" + key),
+    client: Promise.resolve({ get: getLock }), getWorkersCount: vi.fn(async () => 1), pause: vi.fn(), resume: vi.fn(),
+  }
   const applyQueue = {
     name: "apply-tasks", opts: { connection, prefix: "bull", skipVersionCheck: true },
-    isPaused: vi.fn(async () => true), getJob: vi.fn<() => Promise<typeof job | undefined>>().mockResolvedValue(job),
-    getJobCounts: vi.fn(async () => ({ ...pausedOnly })), toKey: vi.fn((key: string) => "bull:apply-tasks:" + key),
+    isPaused: vi.fn(async () => true), getJob: vi.fn<() => Promise<typeof job | undefined>>().mockResolvedValue(undefined),
+    getJobCounts: vi.fn(async () => ({ ...waitingOnly })), toKey: vi.fn((key: string) => "bull:apply-tasks:" + key),
     client: Promise.resolve({ get: getLock }), pause: vi.fn(), resume: vi.fn(), on: vi.fn(),
   }
   const ordinaryWorker = {
@@ -96,9 +106,9 @@ function fixture() {
     isRunning: vi.fn(() => false), closed: false, closing: undefined as Promise<void> | undefined,
     run: vi.fn(), close: vi.fn(), pause: vi.fn(), resume: vi.fn(), on: vi.fn(),
   }
-  const queue = { QUEUE_NAME: "apply-tasks", connection, applyQueue, applyWorker: ordinaryWorker }
-  const build = () => createGuardedCompletedFillFixtureWorker({ queue, bindVerifiedAttempt })
-  return { target, onReady, bindVerifiedAttempt, connection, job, getLock, applyQueue, ordinaryWorker, queue, build }
+  const queue = { QUEUE_NAME: "apply-tasks", connection, applyQueue, applyWorker: ordinaryWorker, completedFillQueue }
+  const build = () => createGuardedCompletedFillFixtureWorker({ queue, pool: mocks.pool, bindVerifiedAttempt })
+  return { target, onReady, bindVerifiedAttempt, connection, job, getLock, completedFillQueue, applyQueue, ordinaryWorker, queue, build }
 }
 
 const prefix = "application_task_full_loop_completed_fill_worker_"
@@ -120,30 +130,28 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllEnvs())
 
 describe("guarded completed Fill fixture Worker", () => {
-  it.each(["waiting", "paused"] as const)("constructs a stopped canonical Worker for the only exact %s job", async state => {
+  it("constructs a stopped canonical Worker for the only exact waiting private job", async () => {
     const test = fixture()
-    if (state === "waiting") test.applyQueue.getJobCounts.mockResolvedValue({ ...pausedOnly, waiting: 1, paused: 0 })
-    if (state === "paused") { test.ordinaryWorker.closing = Promise.resolve(); test.ordinaryWorker.closed = true }
-    test.job.getState.mockResolvedValue(state)
     await expect(test.build()).resolves.toBe(mocks.dedicatedWorker)
     expect(test.bindVerifiedAttempt).toHaveBeenCalledOnce()
-    expect(test.applyQueue.getJob).toHaveBeenCalledExactlyOnceWith(test.target.workerTaskId)
-    expect(test.applyQueue.getJobCounts).toHaveBeenCalledExactlyOnceWith("waiting", "paused", "active", "delayed", "prioritized", "waiting-children")
-    expect(test.getLock).toHaveBeenCalledExactlyOnceWith(`bull:apply-tasks:${test.target.workerTaskId}:lock`)
+    expect(test.completedFillQueue.getJob).toHaveBeenCalledExactlyOnceWith(test.target.workerTaskId)
+    expect(test.completedFillQueue.getJobCounts).toHaveBeenCalledExactlyOnceWith("waiting", "paused", "active", "delayed", "prioritized", "waiting-children")
+    expect(test.getLock).toHaveBeenCalledExactlyOnceWith(`bull:apply-completed-fill-v1:${test.target.workerTaskId}:lock`)
     const selected = mocks.admit.mock.calls[0]?.[0]
-    expect(selected).toEqual({ target: test.target, onReady: test.onReady })
+    expect(selected).toEqual({ target: test.target, pool: mocks.pool, onReady: test.onReady })
     expect(selected.target).not.toBe(test.target)
     expect(Object.isFrozen(selected.target)).toBe(true)
     expect(Object.isFrozen(selected.target.submitPayload)).toBe(true)
     expect(createApplyJobProcessor).toHaveBeenCalledExactlyOnceWith({
       completedFillAdmission: mocks.admit.mock.results[0]?.value, isQueuePaused: expect.any(Function),
     })
-    expect(mocks.worker).toHaveBeenCalledExactlyOnceWith("apply-tasks", mocks.processor.mock.results[0]?.value, {
+    expect(mocks.worker).toHaveBeenCalledExactlyOnceWith("apply-completed-fill-v1", mocks.processor.mock.results[0]?.value, {
       ...test.ordinaryWorker.opts, connection: test.connection, autorun: false, concurrency: 1,
     })
     expect(mocks.worker.mock.calls[0]?.[2].connection).toBe(test.connection)
     expect(test.ordinaryWorker.opts).toMatchObject({ autorun: true, concurrency: 7 })
-    for (const action of [test.applyQueue.pause, test.applyQueue.resume, test.applyQueue.on, test.ordinaryWorker.run, test.ordinaryWorker.close,
+    for (const action of [test.applyQueue.pause, test.applyQueue.resume, test.applyQueue.on, test.completedFillQueue.pause,
+      test.completedFillQueue.resume, test.ordinaryWorker.run, test.ordinaryWorker.close,
       test.ordinaryWorker.pause, test.ordinaryWorker.resume, test.ordinaryWorker.on, mocks.dedicatedWorker.run, mocks.dedicatedWorker.resume,
       mocks.dedicatedWorker.close, mocks.dedicatedWorker.on, test.onReady, mocks.getPool, mocks.browser,
       mocks.ordinaryFailure]) expect(action).not.toHaveBeenCalled()
@@ -153,6 +161,7 @@ describe("guarded completed Fill fixture Worker", () => {
     const test = fixture()
     await test.build()
     const processor = mocks.worker.mock.calls.at(-1)?.[1] as (job: Job<ApplyTaskPayload>, token?: string) => Promise<void>
+    test.completedFillQueue.isPaused.mockResolvedValue(true)
     const delivery = test.job as unknown as Job<ApplyTaskPayload>
     const denied = { name: "UnrecoverableError", message: "completed_fill_admission_unavailable" }
     await expect(processor({ ...delivery, id: "another-delivery" } as Job<ApplyTaskPayload>, "fixture-lock")).rejects.toMatchObject(denied)
@@ -163,7 +172,7 @@ describe("guarded completed Fill fixture Worker", () => {
     expect(test.onReady).not.toHaveBeenCalled()
 
     // The future fixture owner controls the run phase. This only changes the mocked state.
-    test.applyQueue.isPaused.mockResolvedValue(false)
+    test.completedFillQueue.isPaused.mockResolvedValue(false)
     test.target.submitPayload.resumePath = "/different-resume"
     await expect(processor(delivery, "fixture-lock")).resolves.toBeUndefined()
     expect(test.onReady).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
@@ -176,11 +185,14 @@ describe("guarded completed Fill fixture Worker", () => {
     expect(mocks.browser).not.toHaveBeenCalled()
     expect(mocks.ordinaryFailure).not.toHaveBeenCalled()
     expect(test.applyQueue.resume).not.toHaveBeenCalled()
+    expect(test.completedFillQueue.resume).not.toHaveBeenCalled()
     expect(mocks.dedicatedWorker.run).not.toHaveBeenCalled()
   })
 
   it.each([
     ["CI", undefined], ["AGENT_RUNTIME_PG_TEST_DISPOSABLE", "false"], ["DATABASE_URL", "postgresql://unexpected.invalid/db"],
+    ["ENABLE_COMPLETED_FILL_PRIVATE_WORKER", undefined], ["COMPLETED_FILL_PRIVATE_WORKER_DATABASE_URL", ordinaryDatabase],
+    ["RLS_RUNTIME_MODE", "off"], ["RLS_CANDIDATE_ROLE", "other_role"],
     ["AGENT_RUNTIME_PG_TEST_URL", undefined], ["AGENT_TURN_REDIS_TEST_DISPOSABLE", undefined], ["REDIS_URL", "redis://127.0.0.1:6379/0"],
     ["AGENT_TURN_REDIS_TEST_URL", "redis://some-host.invalid:6379/15"], ["RUN_AGENT_TURN_REDIS_INTEGRATION", undefined],
     ["APPLICATION_TASK_FULL_LOOP_EGRESS_ISOLATED", "false"], ["CLOAK_PROXY_URL", "http://127.0.0.1:9444"],
@@ -213,7 +225,7 @@ describe("guarded completed Fill fixture Worker", () => {
       if (fault === "separate connection") test.ordinaryWorker.opts.connection = { ...test.connection }
       if (fault === "running worker") test.ordinaryWorker.isRunning.mockReturnValue(true)
       if (fault === "worker still closing") test.ordinaryWorker.closing = Promise.resolve()
-      if (fault === "resumed queue") test.applyQueue.isPaused.mockResolvedValue(false)
+    if (fault === "resumed queue") test.applyQueue.isPaused.mockResolvedValue(false)
       if (fault === "late resume") test.applyQueue.isPaused.mockResolvedValueOnce(true).mockResolvedValueOnce(false)
       if (fault === "late running worker") test.applyQueue.isPaused
         .mockResolvedValueOnce(true).mockImplementationOnce(async () => { test.ordinaryWorker.isRunning.mockReturnValue(true); return true })
@@ -235,25 +247,27 @@ describe("guarded completed Fill fixture Worker", () => {
       if (fault === "extra payload key") Object.assign(test.target.submitPayload, { completedFillAdmission: true })
       if (fault === "missing handler") test.bindVerifiedAttempt.mockResolvedValueOnce({ target: test.target, onReady: undefined as never })
       await expect(test.build()).rejects.toThrow(bindingError)
-      expect(test.applyQueue.getJob).not.toHaveBeenCalled()
+      expect(test.completedFillQueue.getJob).not.toHaveBeenCalled()
       expect(mocks.worker).not.toHaveBeenCalled()
   })
 
-  it.each(["absent", "different id", "wrong name", "changed envelope", "extra field", "active", "orphaned lock", "foreign pending",
+  it.each(["absent", "different id", "wrong name", "changed envelope", "extra field", "active", "paused state", "orphaned lock", "private paused", "foreign pending",
     "foreign active", "foreign delayed", "foreign prioritized", "foreign dependent"] as const)("refuses queue evidence with %s", async fault => {
       const test = fixture()
-      if (fault === "absent") test.applyQueue.getJob.mockResolvedValueOnce(undefined)
+      if (fault === "absent") test.completedFillQueue.getJob.mockResolvedValueOnce(undefined)
       if (fault === "different id") test.job.id = "different-delivery"
       if (fault === "wrong name") test.job.name = "other-job"
       if (fault === "changed envelope") test.job.data.personaId = "other-persona"
       if (fault === "extra field") Object.assign(test.job.data, { completedFillAdmission: true })
       if (fault === "active") test.job.getState.mockResolvedValue("active")
+      if (fault === "paused state") test.job.getState.mockResolvedValue("paused")
+      if (fault === "private paused") test.completedFillQueue.isPaused.mockResolvedValue(true)
       if (fault === "orphaned lock") test.getLock.mockResolvedValue("foreign-lock")
-      if (fault === "foreign pending") test.applyQueue.getJobCounts.mockResolvedValueOnce({ ...pausedOnly, waiting: 1 })
-      if (fault === "foreign active") test.applyQueue.getJobCounts.mockResolvedValueOnce({ ...pausedOnly, active: 1 })
-      if (fault === "foreign delayed") test.applyQueue.getJobCounts.mockResolvedValueOnce({ ...pausedOnly, delayed: 1 })
-      if (fault === "foreign prioritized") test.applyQueue.getJobCounts.mockResolvedValueOnce({ ...pausedOnly, prioritized: 1 })
-      if (fault === "foreign dependent") test.applyQueue.getJobCounts.mockResolvedValueOnce({ ...pausedOnly, "waiting-children": 1 })
+      if (fault === "foreign pending") test.completedFillQueue.getJobCounts.mockResolvedValueOnce({ ...waitingOnly, waiting: 2 })
+      if (fault === "foreign active") test.completedFillQueue.getJobCounts.mockResolvedValueOnce({ ...waitingOnly, active: 1 })
+      if (fault === "foreign delayed") test.completedFillQueue.getJobCounts.mockResolvedValueOnce({ ...waitingOnly, delayed: 1 })
+      if (fault === "foreign prioritized") test.completedFillQueue.getJobCounts.mockResolvedValueOnce({ ...waitingOnly, prioritized: 1 })
+      if (fault === "foreign dependent") test.completedFillQueue.getJobCounts.mockResolvedValueOnce({ ...waitingOnly, "waiting-children": 1 })
       await expect(test.build()).rejects.toThrow(queueError)
       expect(mocks.worker).not.toHaveBeenCalled()
       expect(test.onReady).not.toHaveBeenCalled()
@@ -266,7 +280,7 @@ describe("guarded completed Fill fixture Worker", () => {
       return { target: test.target, onReady: test.onReady }
     })
     await expect(test.build()).rejects.toThrow(serviceError)
-    expect(test.applyQueue.getJob).not.toHaveBeenCalled()
+    expect(test.completedFillQueue.getJob).not.toHaveBeenCalled()
     expect(mocks.worker).not.toHaveBeenCalled()
   })
 
@@ -275,7 +289,7 @@ describe("guarded completed Fill fixture Worker", () => {
       const test = fixture()
       const internal = new Error("private fixture data")
       if (fault === "binder") test.bindVerifiedAttempt.mockRejectedValueOnce(internal)
-      if (fault === "read") test.applyQueue.getJob.mockRejectedValueOnce(internal)
+      if (fault === "read") test.completedFillQueue.getJob.mockRejectedValueOnce(internal)
       if (fault === "constructor") mocks.worker.mockImplementationOnce(function RejectedWorker() { throw internal })
       const reported: unknown = await test.build().catch((caught: unknown) => caught)
       expect(reported).toMatchObject({ name: "Error", message: error })

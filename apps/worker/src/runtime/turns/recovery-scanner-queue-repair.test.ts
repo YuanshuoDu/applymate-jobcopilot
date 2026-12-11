@@ -5,28 +5,49 @@ import { dispatchPendingTurnOutbox } from "./recovery-scanner-delivery.js"
 import { ensureQueuedTurnDispatches } from "./recovery-scanner-queue-repair.js"
 import { attachTurnDispatchStateProbe, turnJobId, type TurnDispatchQueue } from "./recovery-scanner-common.js"
 
-type DispatchState = { id: string; attemptCount: number; publishedAt: string | null; payload: unknown }
+type DispatchState = { id: string; topic: string; attemptCount: number; publishedAt: string | null; payload: unknown }
 
 function fixture(initial: DispatchState | null = {
-  id: "dispatch_1", attemptCount: 3, publishedAt: "2026-09-24 01:00:00.123456+00", payload: {},
+  id: "dispatch_1", topic: "agent.turn.dispatch", attemptCount: 3, publishedAt: "2026-09-24 01:00:00.123456+00", payload: {},
 }, turn: { source?: string; executionMode?: string | null } = {}) {
   const state: { dispatch: DispatchState | null } = { dispatch: initial }
   const client = {
     query: vi.fn(async (sql: string, params?: unknown[]) => {
-      if (sql.includes('SELECT dispatch."id", dispatch."aggregateId"') && sql.includes('FROM "agent_outbox" AS dispatch')) {
+      if (sql.includes("has_function_privilege")) return { rows: [{ enabled: false }], rowCount: 1 }
+      if (sql.includes('ORDER BY dispatch."createdAt" ASC')) {
         const dispatch = state.dispatch
-        return dispatch && dispatch.publishedAt === null
-          ? { rows: [{ ...dispatch, aggregateId: "session_1" }], rowCount: 1 }
+        return dispatch && sql.includes('SELECT dispatch."id", dispatch."aggregateId", session."userId"')
+          && params?.[0] === "agent.turn.dispatch"
+          && dispatch.topic === params?.[0] && Number(params?.[1]) >= 1 && dispatch.publishedAt === null
+          ? { rows: [{ id: dispatch.id, aggregateId: "session_1", userId: "user_1" }], rowCount: 1 }
+          : { rows: [], rowCount: 0 }
+      }
+      if (sql.includes('SELECT dispatch."id", dispatch."aggregateId", dispatch."payload", dispatch."attemptCount", session."userId"')
+        && sql.includes('FROM "agent_outbox" AS dispatch')) {
+        const dispatch = state.dispatch
+        const matches = dispatch && dispatch.id === params?.[0] && params?.[1] === "session_1"
+          && params?.[2] === "agent.turn.dispatch" && params?.[3] === "user_1" && dispatch.publishedAt === null
+        return matches
+          ? { rows: [{ ...dispatch, aggregateId: "session_1", userId: "user_1" }], rowCount: 1 }
           : { rows: [], rowCount: 0 }
       }
       if (sql.includes('SELECT dispatch."id" FROM "agent_outbox" AS dispatch')) {
         const dispatch = state.dispatch
-        return dispatch && dispatch.publishedAt === null ? { rows: [{ id: dispatch.id }], rowCount: 1 } : { rows: [], rowCount: 0 }
+        const matches = dispatch && dispatch.id === params?.[0] && params?.[1] === "session_1"
+          && params?.[2] === "agent.turn.dispatch" && dispatch.publishedAt === null
+        return matches ? { rows: [{ id: dispatch.id }], rowCount: 1 } : { rows: [], rowCount: 0 }
       }
       if (sql.includes('SELECT turn."id"') && sql.includes('FROM "agent_turns" AS turn') && sql.includes("FOR UPDATE OF turn, turnSession")) {
         return { rows: [{ id: "turn_1" }], rowCount: 1 }
       }
-      if (sql.includes('SELECT session."id" FROM "agent_sessions" AS session')) return { rows: [{ id: "session_1" }], rowCount: 1 }
+      if (sql.includes('SELECT session."id" FROM "agent_sessions" AS session')) {
+        const matches = params?.[0] === "session_1" && params?.[1] === "user_1"
+        return matches ? { rows: [{ id: "session_1" }], rowCount: 1 } : { rows: [], rowCount: 0 }
+      }
+      if (sql.includes('SELECT "id" FROM "agent_sessions"') && sql.includes("FOR UPDATE")) {
+        const matches = params?.[0] === "session_1" && params?.[1] === "user_1"
+        return matches ? { rows: [{ id: "session_1" }], rowCount: 1 } : { rows: [], rowCount: 0 }
+      }
       if (sql.includes('LEFT JOIN "agent_outbox" AS dispatch')) {
         const dispatch = state.dispatch
         const modeAllowsRecovery = turn.source !== "automation" || turn.executionMode === "canonical_task_graph"
@@ -44,7 +65,9 @@ function fixture(initial: DispatchState | null = {
       }
       if (sql.includes('INSERT INTO "agent_outbox"')) {
         if (!state.dispatch) {
-          state.dispatch = { id: String(params?.[0]), attemptCount: 0, publishedAt: null, payload: params?.[4] }
+          state.dispatch = {
+            id: String(params?.[0]), topic: String(params?.[1]), attemptCount: 0, publishedAt: null, payload: params?.[4],
+          }
           return { rows: [], rowCount: 1 }
         }
         return { rows: [], rowCount: 0 }
@@ -65,9 +88,11 @@ function fixture(initial: DispatchState | null = {
         }
         return { rows: [], rowCount: 0 }
       }
-      if (sql.includes('SET "publishedAt" = CURRENT_TIMESTAMP') && sql.includes('WHERE "id" = $1 AND "publishedAt" IS NULL')) {
+      if (sql.includes('SET "publishedAt" = CURRENT_TIMESTAMP')
+        && sql.includes('WHERE "id" = $1 AND "aggregateId" = $2 AND "topic" = $3 AND "publishedAt" IS NULL')) {
         const dispatch = state.dispatch
-        if (dispatch && dispatch.id === params?.[0] && dispatch.publishedAt === null) {
+        if (dispatch && dispatch.id === params?.[0] && params?.[1] === "session_1"
+          && params?.[2] === "agent.turn.dispatch" && dispatch.publishedAt === null) {
           state.dispatch = { ...dispatch, attemptCount: dispatch.attemptCount + 1, publishedAt: "2026-09-24 01:01:00.000000+00" }
           return { rows: [], rowCount: 1 }
         }

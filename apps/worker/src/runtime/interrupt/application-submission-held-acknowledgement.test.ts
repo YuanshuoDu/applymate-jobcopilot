@@ -41,7 +41,7 @@ async function fixture() {
     if (sql === "BEGIN") calls.push("begin")
     if (sql === "COMMIT") { calls.push("commit"); await onCommit() }
     if (sql === "ROLLBACK") { calls.push("rollback"); await onRollback() }
-    return { rows: [], rowCount: 1 }
+    return { command: sql === "BEGIN" || sql === "COMMIT" || sql === "ROLLBACK" ? sql : "SELECT 1", rows: [], rowCount: 1 }
   })
   const release = vi.fn((_discard?: boolean) => { calls.push("release") })
   const client = { query, release } as unknown as PoolClient

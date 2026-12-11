@@ -8,12 +8,13 @@ import { REVIEWED_COVER_LETTER } from "./application-task-full-loop.fixture-supp
 const HOST = "boards.greenhouse.io"
 export const REVIEWED_MULTIPART_PATH = "/example-reviewed-native/jobs/1"
 export const REVIEWED_MULTIPART_URL = "https://" + HOST + REVIEWED_MULTIPART_PATH
+export const REVIEWED_COMPLETED_FILL_PATH = "/example-reviewed-submit/jobs/1"
+export const REVIEWED_COMPLETED_FILL_URL = "https://" + HOST + REVIEWED_COMPLETED_FILL_PATH
 const ATTEMPT = "x-applymate-fixture-attempt"
 const MAX_BODY_BYTES = 5 * 1024 * 1024 + 256 * 1024
 const MAX_RECEIPT_BYTES = 1024
 const NATIVE_HEADERS = new Set(["content-type", "content-length", "content-encoding"])
 const RECEIVER_HEADERS = new Set([...NATIVE_HEADERS, "host", ATTEMPT, "transfer-encoding"])
-
 const reviewedPostHeaders = (capture, attemptToken) => ({
   ...capture.headers, host: HOST, "content-length": String(capture.body.length), [ATTEMPT]: attemptToken,
 })
@@ -32,7 +33,6 @@ function selectedHeaders(entries, wanted) {
   }
   return values
 }
-
 async function nativeAttachment(body, contentType) {
   try {
     const form = await new Response(body, { headers: { "content-type": contentType } }).formData()
@@ -46,7 +46,6 @@ async function nativeAttachment(body, contentType) {
     return bytes.subarray(0, 5).toString("ascii") === "%PDF-" ? { name: file.name, bytes, firstName: firstNames[0] } : null
   } catch { return null }
 }
-
 async function readBounded(stream, limit) {
   const chunks = []
   let length = 0
@@ -57,7 +56,6 @@ async function readBounded(stream, limit) {
   }
   return Buffer.concat(chunks, length)
 }
-
 export function createReviewedSubmitReceiver(certificates, report) {
   let armed = false, spent = false, pending = null
   let reviewedReceiverRequestCount = 0, reviewedReceiverAcceptedCount = 0, reviewedReceiverReceiptCount = 0
@@ -67,7 +65,8 @@ export function createReviewedSubmitReceiver(certificates, report) {
   }
   const receive = async (incoming, outgoing) => {
     reviewedReceiverRequestCount += 1
-    if (!armed || spent || incoming.method !== "POST" || incoming.url !== REVIEWED_MULTIPART_PATH) return deny(incoming, outgoing)
+    if (!armed || spent || incoming.method !== "POST"
+      || ![REVIEWED_MULTIPART_PATH, REVIEWED_COMPLETED_FILL_PATH].includes(incoming.url)) return deny(incoming, outgoing)
     const entries = []
     for (let i = 0; i < incoming.rawHeaders.length; i += 2) {
       entries.push({ name: incoming.rawHeaders[i], value: incoming.rawHeaders[i + 1] })
@@ -126,7 +125,6 @@ export async function createReviewedFixtureQueueWorker(queue, reviewedTransport)
   })
   return worker
 }
-
 async function captureMultipart(request, approvedAttachment, fileName, expectedFirstName) {
   const raw = request.postDataBuffer()
   if (!Buffer.isBuffer(raw) || !raw.length || raw.length > MAX_BODY_BYTES) return { status: "attachment_unavailable" }
@@ -146,14 +144,14 @@ async function captureMultipart(request, approvedAttachment, fileName, expectedF
     bodySha256: hash(body), resumeSha256: hash(approvedAttachment) }
 }
 
-function startProtectedPost(socketPath, ca, capture, attemptToken, signal) {
+function startProtectedPost(socketPath, ca, capture, attemptToken, path, signal) {
   let resolveStarted, resolveResponse
   const started = new Promise(resolve => { resolveStarted = resolve })
   const response = new Promise(resolve => { resolveResponse = resolve })
   let authorized = false, flushed = false
   const acknowledge = () => { if (authorized && flushed) resolveStarted("started") }
   const request = httpsRequest({
-    socketPath, path: REVIEWED_MULTIPART_PATH, method: "POST", hostname: HOST, servername: HOST, ca,
+    socketPath, path, method: "POST", hostname: HOST, servername: HOST, ca,
     rejectUnauthorized: true, agent: false, signal,
     headers: reviewedPostHeaders(capture, attemptToken),
   }, incoming => {
@@ -174,9 +172,11 @@ function startProtectedPost(socketPath, ca, capture, attemptToken, signal) {
 
 export function provisionReviewedSubmitTransport({ socketPath, ca, resumePath, expectedFirstName, report, nativeResume }) {
   return async (page, intent, attemptToken) => {
-    if (intent.method !== "POST" || intent.url !== REVIEWED_MULTIPART_URL || page.url() !== REVIEWED_MULTIPART_URL
+    const path = intent.url === REVIEWED_MULTIPART_URL ? REVIEWED_MULTIPART_PATH
+      : intent.url === REVIEWED_COMPLETED_FILL_URL ? REVIEWED_COMPLETED_FILL_PATH : null
+    if (intent.method !== "POST" || !path || page.url() !== intent.url
       || !exactToken(attemptToken) || !resumePath || !expectedFirstName) return null
-    const prepared = await prepareFixtureApprovedResume({ page, intent, expectedUrl: REVIEWED_MULTIPART_URL,
+    const prepared = await prepareFixtureApprovedResume({ page, intent, expectedUrl: intent.url,
       resumePath, maxBytes: MAX_BODY_BYTES, nativeResume })
     if (!prepared) return null
     const { approvedAttachment, placeApprovedResume } = prepared
@@ -201,7 +201,7 @@ export function provisionReviewedSubmitTransport({ socketPath, ca, resumePath, e
         if (!observed || observed.request !== request) return { status: "not_started", attemptToken }
         const capture = await observed.proof
         if (capture.status !== "bound" || signal.aborted) return { status: "not_started", attemptToken }
-        flight = { ...startProtectedPost(socketPath, ca, capture, attemptToken, signal), capture }
+        flight = { ...startProtectedPost(socketPath, ca, capture, attemptToken, path, signal), capture }
         const status = await flight.started
         started = status === "started"
         if (started) report("REVIEWED_MULTIPART_START_ACKNOWLEDGED")
@@ -214,7 +214,7 @@ export function provisionReviewedSubmitTransport({ socketPath, ca, resumePath, e
         used = true
         page.off("request", inspect)
         return createStage8Transport({
-          socketPath, ca, host: HOST, path: REVIEWED_MULTIPART_PATH, attemptToken, proof: observed.proof,
+          socketPath, ca, host: HOST, path, attemptToken, proof: observed.proof,
           headers: capture => reviewedPostHeaders(capture, attemptToken),
           onStarted(sent) {
             report("REVIEWED_MULTIPART_START_ACKNOWLEDGED")

@@ -73,6 +73,16 @@ describe("application-fill preparation", () => {
     expect(test.client.release).toHaveBeenCalledOnce()
   })
 
+  it("withholds the Fill capability after the exact approved submission intent is persisted", async () => {
+    const test = fixture([{ ...boundTask, checkpoint: "submission_authorized" }])
+
+    await expect(loadApplicationFillPreparation(test.pool, test.lease)).resolves.toBeUndefined()
+    expect(test.calls.some(call => call.sql.includes('FROM "application_tasks"'))).toBe(false)
+    expect(test.calls.some(call => call.sql === "COMMIT")).toBe(true)
+    expect(test.calls.some(call => call.sql === "ROLLBACK")).toBe(false)
+    expect(test.client.release).toHaveBeenCalledOnce()
+  })
+
   it("rejects a browser-active fill whose persisted turn binding does not match the live lease", async () => {
     const test = fixture([{ ...boundTask, checkpoint: "browser_active", fillTurnSessionId: "different-session" }])
 

@@ -24,6 +24,7 @@ function fakePool(rows: unknown[] = [row], sessionStatus = "running", sessionUse
   const client = {
     query: vi.fn(async (sql: string, params?: unknown[]) => {
       calls.push([sql, params])
+      if (sql.includes("has_function_privilege")) return { rows: [{ installed: false, enabled: false }], rowCount: 1 }
       if (sql.includes("pg_current_xact_id")) return { rows: [{ xid8: "42" }], rowCount: 1 }
       if (sql.includes('SELECT session."userId"')) {
         return ["missing", "aborted", "archived"].includes(sessionStatus) ? { rows: [], rowCount: 0 } : { rows: [{ userId: sessionUserId }], rowCount: 1 }
@@ -110,6 +111,9 @@ describe("database Turn lease", () => {
     expect(fake.calls.find(([sql]) => sql.includes('SELECT session."userId"'))?.[0]).toContain("FOR UPDATE")
     expect(fake.calls.find(([sql]) => sql.includes('UPDATE "agent_turns"'))?.[0]).toContain('session."status" NOT IN (\'aborted\', \'archived\')')
     expect(fake.calls[0][0]).toBe("BEGIN")
+    const privateContextIndex = fake.calls.findIndex(([sql]) => sql.includes("has_function_privilege"))
+    expect(privateContextIndex).toBeGreaterThan(0)
+    expect(privateContextIndex).toBeLessThan(fake.calls.findIndex(([sql]) => sql.includes('SELECT session."userId"')))
     expect(fake.calls.findIndex(([sql]) => sql.includes('SELECT session."userId"'))).toBeLessThan(fake.calls.findIndex(([sql]) => sql.includes('UPDATE "agent_turns"')))
   })
 
@@ -172,6 +176,7 @@ describe("database Turn lease", () => {
     let claimed = false
     const clients = Array.from({ length: 100 }, () => ({
       query: vi.fn(async (sql: string) => {
+        if (sql.includes("has_function_privilege")) return { rows: [{ installed: false, enabled: false }], rowCount: 1 }
         if (sql.includes('UPDATE "agent_turns"')) {
           if (claimed) return { rows: [], rowCount: 0 }
           claimed = true
