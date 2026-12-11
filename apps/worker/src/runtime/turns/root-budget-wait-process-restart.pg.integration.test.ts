@@ -5,7 +5,7 @@ import { Queue } from "bullmq"
 import { Redis } from "ioredis"
 import { Pool } from "pg"
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
-import { ROOT_CHILD_STEP_BUDGET_ENABLED_ENV } from "./turn-engine-root-step-reservations.js"
+import { ROOT_CHILD_STEP_BUDGET_ENABLED_ENV, readRootStepReservations } from "./turn-engine-root-step-reservations.js"
 import { rootBudgetWaitCandidateStepId } from "../subagents/root-budget-wait-protocol.js"
 
 const DATABASE_NAME = "applymate_agent_brain_ci"
@@ -28,6 +28,7 @@ type FixtureDiagnosticSource = Pick<WorkerChild, "output" | "errors">
 
 const FIXTURE_PROGRESS_MARKERS = new Map<string, string>([
   ["WORKER_READY one", "worker_ready_one"], ["WORKER_READY two", "worker_ready_two"],
+  ["ROOT_PRE_WAIT_MODEL_BARRIER", "root_pre_wait_model_barrier"],
   ["ROOT_WAIT_PERSISTED", "root_wait_persisted"], ["ROOT_WAIT_CONTEXT_VERIFIED", "root_wait_context_verified"],
   ["ROOT_TURN_COMPLETED", "root_turn_completed"],
 ])
@@ -35,6 +36,8 @@ const FIXTURE_ERROR_CATEGORIES = new Map<string, string>([
   ["canonical_root_budget_wait_resolver_unavailable", "wait_resolver"],
   ["root_budget_process_fixture_flag_missing", "configuration"],
   ["root_budget_command_acceptance_requires_disposable_postgres", "configuration"],
+  ["root_budget_search_tool_unavailable", "fixture_model"],
+  ["root_budget_child_unexpected_model_request", "fixture_model"],
   ["root_budget_wait_process_fixture_timeout", "wait_persistence"],
   ["root_budget_worker_one_unexpected_model_request", "fixture_model"],
   ["root_budget_worker_two_duplicate_model_request", "fixture_model"],
@@ -64,6 +67,7 @@ function safeFixturePhase(progress: string): string {
   if (progress.includes("root_turn_completed")) return "completed"
   if (progress.includes("root_wait_context_verified")) return "post_restart_evaluation"
   if (progress.includes("root_wait_persisted")) return "parked_wait"
+  if (progress.includes("root_pre_wait_model_barrier")) return "pre_wait_budget_check"
   if (progress.includes("child_model_request_")) return "child_execution"
   if (progress.includes("root_plan_model_request_2")) return "post_plan_wait"
   if (progress.includes("root_plan_model_request_1")) return "root_plan"
@@ -424,7 +428,7 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
       const boundedTurn = await pool!.query(`UPDATE "agent_turns" SET "budgetSnapshot" = $4::jsonb
         WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3 AND "status" = 'queued'
           AND "leaseOwnerId" IS NULL AND "rootTaskId" IS NULL RETURNING "id"`,
-      [ids.turnId, ids.sessionId, ids.userId, JSON.stringify({ limits: { maxSteps: 4 } })])
+      [ids.turnId, ids.sessionId, ids.userId, JSON.stringify({ limits: { maxSteps: 6 } })])
       expect(boundedTurn.rowCount).toBe(1)
 
       const turns = await pool!.query<{ id: string; rootTaskId: string | null }>(`SELECT "id", "rootTaskId" FROM "agent_turns"
@@ -436,6 +440,24 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
       expect(await subagentQueue!.isPaused()).toBe(true)
       const workerOne = startFixtureProcess("worker-one", ids)
       await waitForLine(workerOne, "WORKER_READY one", 20_000)
+      await waitForLine(workerOne, "ROOT_PRE_WAIT_MODEL_BARRIER", workerOneWaitTimeoutMs)
+      const root = await pool!.query<{ rootTaskId: string | null }>(`SELECT "rootTaskId" FROM "agent_turns"
+        WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3`, [ids.turnId, ids.sessionId, ids.userId])
+      expect(root.rows).toHaveLength(1)
+      expect(root.rows[0]?.rootTaskId).toBeTruthy()
+      const preWaitClient = await pool!.connect()
+      let preWaitBudget: Awaited<ReturnType<typeof readRootStepReservations>> | undefined
+      try {
+        await preWaitClient.query("BEGIN ISOLATION LEVEL READ COMMITTED")
+        preWaitBudget = await readRootStepReservations(preWaitClient, { kind: "turn", userId: ids.userId, sessionId: ids.sessionId,
+          turnId: ids.turnId!, taskId: root.rows[0]!.rootTaskId!, rootTaskId: root.rows[0]!.rootTaskId! })
+        await preWaitClient.query("COMMIT")
+      } catch (error) {
+        await preWaitClient.query("ROLLBACK")
+        throw error
+      } finally { preWaitClient.release() }
+      expect(preWaitBudget).toMatchObject({ stepLimit: 6, usedSteps: 2, childFirstSteps: 2, rootContinuations: 2 })
+      workerOne.stdin?.write("continue-root\n")
       await waitForLine(workerOne, "ROOT_WAIT_PERSISTED", workerOneWaitTimeoutMs)
       const wait = await waitForPersistedWait(ids, 10_000)
       ids.waitId = wait.waitId
@@ -448,6 +470,18 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
         FROM "sub_agent_tasks" WHERE "sessionId" = $1 AND "turnId" = $2 AND "rootTaskId" = $3 AND "parentTaskId" = $3`,
       [ids.sessionId, ids.turnId, wait.rootTaskId])
       expect(plannedChildren.rows).toEqual([{ id: wait.childTaskId, role: "scout", taskType: "job_discovery", status: "queued", attemptCount: 0 }])
+      const reservationClient = await pool!.connect()
+      let budget: Awaited<ReturnType<typeof readRootStepReservations>> | undefined
+      try {
+        await reservationClient.query("BEGIN ISOLATION LEVEL READ COMMITTED")
+        budget = await readRootStepReservations(reservationClient, { kind: "turn", userId: ids.userId, sessionId: ids.sessionId,
+          turnId: ids.turnId!, taskId: wait.rootTaskId, rootTaskId: wait.rootTaskId })
+        await reservationClient.query("COMMIT")
+      } catch (error) {
+        await reservationClient.query("ROLLBACK")
+        throw error
+      } finally { reservationClient.release() }
+      expect(budget).toMatchObject({ stepLimit: 6, usedSteps: 3, childFirstSteps: 2, rootContinuations: 1 })
       await waitForQueueJob(subagentQueue!, subagentJobId!(wait.childTaskId), 15_000)
       const planDispatch = await subagentQueue!.getJob(subagentJobId!(wait.childTaskId))
       expect(planDispatch).toBeDefined()
@@ -475,11 +509,11 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
       expect(await subagentQueue!.isPaused()).toBe(false)
       const workerTwo = startFixtureProcess("worker-two", ids)
       await waitForLine(workerTwo, "WORKER_READY two", 25_000)
-      await waitForLine(workerTwo, "CHILD_MODEL_REQUEST 1", workerTwoCompletionTimeoutMs)
+      await waitForLine(workerTwo, "CHILD_MODEL_REQUEST 2", workerTwoCompletionTimeoutMs)
       await waitForLine(workerTwo, "ROOT_WAIT_CONTEXT_VERIFIED", workerTwoContextTimeoutMs)
       await waitForLine(workerTwo, "ROOT_TURN_COMPLETED", workerTwoTerminalTimeoutMs)
 
-      expect(workerTwo.output.filter(line => line.startsWith("CHILD_MODEL_REQUEST "))).toEqual(["CHILD_MODEL_REQUEST 1"])
+      expect(workerTwo.output.filter(line => line.startsWith("CHILD_MODEL_REQUEST "))).toEqual(["CHILD_MODEL_REQUEST 1", "CHILD_MODEL_REQUEST 2"])
       expect(workerTwo.output.filter(line => line.startsWith("ROOT_EVALUATION_MODEL_REQUEST "))).toEqual(["ROOT_EVALUATION_MODEL_REQUEST 1"])
       const final = await pool!.query<{ turnStatus: string; rootStatus: string; childStatus: string; childAttemptCount: number;
         waitStatus: string; consumedAt: Date | null; waitStepStatus: string; candidateStatus: string | null }>(`SELECT turn."status" AS "turnStatus",
@@ -497,6 +531,45 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
       expect(final.rows[0]).toMatchObject({ turnStatus: "completed", rootStatus: "completed", childStatus: "completed",
         childAttemptCount: 1, waitStatus: "ready", waitStepStatus: "completed", candidateStatus: "completed" })
       expect(final.rows[0]?.consumedAt).toBeInstanceOf(Date)
+
+      const childExecution = await pool!.query<{ childSteps: number; stepStarts: number; modelStarts: number; modelCompletions: number;
+        searchCalls: number; completedSearchResults: number; searchResultJobCount: number; reservationRows: number;
+        reservationState: string; reservationStatus: string | null }>(`SELECT
+          (SELECT COUNT(*)::int FROM "agent_steps" AS step WHERE step."sessionId" = $1 AND step."turnId" = $2 AND step."taskId" = $3) AS "childSteps",
+          (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId" = $1 AND event."turnId" = $2
+            AND event."taskId" = $3 AND event."type" = 'step.started') AS "stepStarts",
+          (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId" = $1 AND event."turnId" = $2
+            AND event."taskId" = $3 AND event."type" = 'model.started') AS "modelStarts",
+          (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId" = $1 AND event."turnId" = $2
+            AND event."taskId" = $3 AND event."type" = 'model.completed') AS "modelCompletions",
+          (SELECT COUNT(*)::int FROM "agent_items" AS call WHERE call."sessionId" = $1 AND call."turnId" = $2
+            AND call."taskId" = $3 AND call."type" = 'tool_call' AND call."status" = 'completed'
+            AND call."content"->>'toolName' = 'jobs.search') AS "searchCalls",
+          (SELECT COUNT(*)::int FROM "agent_items" AS call JOIN "agent_items" AS result
+            ON result."sessionId" = call."sessionId" AND result."turnId" = call."turnId" AND result."taskId" = call."taskId"
+              AND result."type" = 'tool_result' AND result."status" = 'completed'
+              AND result."content"->>'toolCallId' = call."content"->>'toolCallId'
+            WHERE call."sessionId" = $1 AND call."turnId" = $2 AND call."taskId" = $3 AND call."type" = 'tool_call'
+              AND call."content"->>'toolName' = 'jobs.search' AND result."content"->>'errorCode' IS NULL) AS "completedSearchResults",
+          (SELECT MAX(jsonb_array_length(result."content"->'output'->'jobs'))::int FROM "agent_items" AS call
+            JOIN "agent_items" AS result ON result."sessionId" = call."sessionId" AND result."turnId" = call."turnId"
+              AND result."taskId" = call."taskId" AND result."type" = 'tool_result'
+              AND result."content"->>'toolCallId' = call."content"->>'toolCallId'
+            WHERE call."sessionId" = $1 AND call."turnId" = $2 AND call."taskId" = $3 AND call."type" = 'tool_call'
+              AND call."content"->>'toolName' = 'jobs.search' AND jsonb_typeof(result."content"->'output'->'jobs') = 'array') AS "searchResultJobCount",
+          (SELECT COUNT(*)::int FROM "agent_child_step_reservations" AS reservation
+            WHERE reservation."userId" = $4 AND reservation."sessionId" = $1 AND reservation."turnId" = $2
+              AND reservation."rootTaskId" = $5 AND reservation."taskId" = $3 AND reservation."attempt" = 1
+              AND reservation."policyVersion" = 1 AND reservation."policy" = 'task_graph_scout_jobs_search_v1'
+              AND reservation."reservedSteps" = 2 AND reservation."state" = 'terminal') AS "reservationRows",
+          (SELECT "state" FROM "agent_child_step_reservations" WHERE "userId" = $4 AND "sessionId" = $1 AND "turnId" = $2
+            AND "rootTaskId" = $5 AND "taskId" = $3 AND "attempt" = 1) AS "reservationState",
+          (SELECT "terminalStatus" FROM "agent_child_step_reservations" WHERE "userId" = $4 AND "sessionId" = $1 AND "turnId" = $2
+            AND "rootTaskId" = $5 AND "taskId" = $3 AND "attempt" = 1) AS "reservationStatus"`,
+      [ids.sessionId, ids.turnId, wait.childTaskId, ids.userId, wait.rootTaskId])
+      expect(childExecution.rows).toEqual([{ childSteps: 2, stepStarts: 2, modelStarts: 2, modelCompletions: 2,
+        searchCalls: 1, completedSearchResults: 1, searchResultJobCount: 0, reservationRows: 1,
+        reservationState: "terminal", reservationStatus: "completed" }])
 
       const binding = await pool!.query<{ waitId: string; stepId: string; inputThroughSequence: string; outcomeDigest: string; contextDigest: string }>(`SELECT "waitId", "stepId",
         "inputThroughSequence", "outcomeDigest", "contextDigest" FROM "agent_root_budget_wait_bindings"

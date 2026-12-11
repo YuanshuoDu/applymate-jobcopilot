@@ -135,7 +135,7 @@ describePg("shared Root and child Step budget on disposable PostgreSQL", () => {
 
   it("commits an initial two-child TaskGraph plan with exact shared Step reservations", async () => {
     await deleteFixture(fixture!)
-    fixture = await seedFixture(pool!, 5)
+    fixture = await seedFixture(pool!, 7)
     const execution = await runRootUntilModel(fixture!)
     try {
       expect(await hasProductionAgenda(fixture!)).toBe(true)
@@ -161,7 +161,7 @@ describePg("shared Root and child Step budget on disposable PostgreSQL", () => {
 
   it("rolls back an over-budget initial two-child TaskGraph plan without durable side effects", async () => {
     await deleteFixture(fixture!)
-    fixture = await seedFixture(pool!, 4)
+    fixture = await seedFixture(pool!, 6)
     const execution = await runRootUntilModel(fixture!)
     try {
       expect(await hasProductionAgenda(fixture!)).toBe(true)
@@ -169,7 +169,7 @@ describePg("shared Root and child Step budget on disposable PostgreSQL", () => {
       await expect(fixture!.commandPort.appendAndSchedule(planInput(fixture!, [
         { key: "planned-scout-a", templateId: "scout", goal: "Search for current roles A", successCriteria: ["Persist relevant results"], dependsOn: [], verification: TYPED_SCOUT_VERIFICATION },
         { key: "planned-scout-b", templateId: "scout", goal: "Search for current roles B", successCriteria: ["Persist relevant results"], dependsOn: [], verification: TYPED_SCOUT_VERIFICATION },
-      ]))).rejects.toMatchObject({ code: "budget_exhausted", metric: "steps", limit: 4, used: 1, attempted: 5 })
+      ]))).rejects.toMatchObject({ code: "budget_exhausted", metric: "steps", limit: 6, used: 1, attempted: 7 })
 
       expect(await sideEffectSnapshot(fixture!)).toEqual(before)
       expect(await waitableDirectSubtreeCount(fixture!)).toBe(0)

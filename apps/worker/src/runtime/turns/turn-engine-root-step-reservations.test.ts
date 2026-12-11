@@ -38,6 +38,8 @@ function client(options: {
     if (sql.includes('AS "invalidRows"') && sql.includes('FROM "agent_steps"')) return { rows: [{ invalidRows: options.invalidSteps ?? "0" }] }
     if (sql.includes('AS "invalidRows"') && sql.includes('FROM "sub_agent_tasks"')) return { rows: [{ invalidRows: options.invalidTasks ?? "0" }] }
     if (sql.includes('AS "usedSteps"')) return { rows: [{ usedSteps: options.usedSteps ?? "2" }] }
+    if (sql.includes('FROM "agent_child_step_reservations" AS reservation')) return { rows: [] }
+    if (sql.includes('NOT EXISTS (SELECT 1 FROM "agent_child_step_reservations"')) return { rows: [] }
     if (sql.includes('AS "reservations"')) return { rows: [{ reservations: options.childReservations ?? "0",
       currentTaskRows: options.currentTaskRows ?? "0", currentReservation: options.currentReservation ?? "0",
       invalidStatusRows: "0", invalidAttemptRows: "0", invalidParentRows: "0", invalidPausedRows: "0",
@@ -90,6 +92,15 @@ function nativeEvent(sequence: string, revision = 1, previousNodes: readonly Rec
 }
 
 describe("shared Root and child Step reservation projection", () => {
+  it("keeps the default-off path from reading the new child-attempt ledger", async () => {
+    vi.stubEnv(ROOT_CHILD_STEP_BUDGET_ENABLED_ENV, "false")
+    try {
+      const db = client()
+      await expect(readRootStepReservations(db as never, rootOwner)).resolves.toMatchObject({ childFirstSteps: 0 })
+      expect(db.query.mock.calls.some(([sql]) => String(sql).includes('"agent_child_step_reservations"'))).toBe(false)
+    } finally { vi.unstubAllEnvs() }
+  })
+
   it("keeps exact family usage separate from root-local ordinal and defaults only an absent limit", async () => {
     const db = client({ budgetSnapshot: {}, usedSteps: "3" })
     const result = await readRootStepReservations(db as never, rootOwner)

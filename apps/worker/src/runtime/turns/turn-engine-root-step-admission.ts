@@ -81,10 +81,11 @@ export async function enforceRootReservedStepAndUsageBudgetsWithDependencies(
 
 export async function enforceRootChildStepCreationBudget(
   client: QueryClient, owner: RootStepBudgetOwner, reserveRootContinuations: 0 | 2 = 0, additionalWaitableTargets: 0 | 1 = 0,
-  pendingPlanAuthority?: PendingRootTaskGraphPlanBudgetAuthority,
+  pendingPlanAuthority?: PendingRootTaskGraphPlanBudgetAuthority, additionalChildSteps: 1 | 2 = 1,
 ): Promise<void> {
   if (reserveRootContinuations !== 0 && reserveRootContinuations !== 2) throw new Error("root_step_budget_continuation_reserve_invalid")
   if (additionalWaitableTargets !== 0 && additionalWaitableTargets !== 1) throw new Error("root_budget_wait_target_delta_invalid")
+  if (additionalChildSteps !== 1 && additionalChildSteps !== 2) throw new Error("root_child_step_reservation_invalid")
   if (!rootChildSharedStepBudgetEnabled()) return
   const reservations = await readRootStepReservations(client, owner, pendingPlanAuthority), limit = reservations.stepLimit, used = reservations.usedSteps
   if (reservations.rootWaitableTargetRoots + (pendingPlanAuthority ? 0 : additionalWaitableTargets) > MAX_DIRECT_TARGETS) {
@@ -92,6 +93,6 @@ export async function enforceRootChildStepCreationBudget(
   }
   const rootContinuations = Math.max(reservations.rootContinuations, reserveRootContinuations)
   const unreservedSlack = limit - used - reservations.childFirstSteps - rootContinuations
-  const attempted = limit - unreservedSlack + 1
+  const attempted = limit - unreservedSlack + additionalChildSteps
   if (attempted > limit) throw new BudgetExceededError("steps", limit, attempted, used)
 }

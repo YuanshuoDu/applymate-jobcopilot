@@ -8,21 +8,20 @@ import { SCHEDULED_GATE_ROLE, SCHEDULED_GATE_TASK_TYPE } from "./scheduled-gate-
 import { SCHEDULED_AUDIT_ROLE, SCHEDULED_AUDIT_TASK_TYPE } from "./scheduled-audit-contract.js"
 import { hasScheduledGateResumeAcknowledgement } from "./scheduled-gate-resume-admission.js"
 import { TASK_GRAPH_CHILD_RUNNING_SEGMENT_MS } from "./task-graph-child-deadline.js"
+import { childStepReservationRequired, markChildStepAttemptClaimed } from "../turns/turn-engine-child-step-reservation-ledger.js"
+import { rootChildSharedStepBudgetEnabled } from "../turns/turn-engine-root-step-reservations.js"
 
 type ClaimInput = { taskId: string; sessionId: string; ownerId: string; rootTaskId?: string; policy: SubagentPolicy; now: Date; dispatchIdentity?: SubagentDispatchIdentity }
 export async function leaseTimeAfterLock(client: Queryable, input: { taskId: string; sessionId: string; ownerId: string; attemptCount: number }): Promise<Date | null> {
   const lease = await client.query<{ leaseExpiresAt: Date; absoluteDeadlineAt?: Date | null }>(`SELECT "leaseExpiresAt", "absoluteDeadlineAt" FROM "sub_agent_tasks"
     WHERE "id" = $1 AND "sessionId" = $2 AND "leaseOwner" = $3 AND "attemptCount" = $4 AND "status" = 'running' FOR UPDATE`,
   [input.taskId, input.sessionId, input.ownerId, input.attemptCount])
-  const checkedAt = (await client.query<{ checkedAt: Date }>(`SELECT clock_timestamp() AS "checkedAt"`)).rows[0]?.checkedAt
-  const deadline = lease.rows[0]?.absoluteDeadlineAt
-  return lease.rows[0]?.leaseExpiresAt && checkedAt && lease.rows[0].leaseExpiresAt > checkedAt
-    && (!deadline || deadline > checkedAt) ? checkedAt : null
+  const checkedAt = (await client.query<{ checkedAt: Date }>(`SELECT clock_timestamp() AS "checkedAt"`)).rows[0]?.checkedAt, deadline = lease.rows[0]?.absoluteDeadlineAt
+  return lease.rows[0]?.leaseExpiresAt && checkedAt && lease.rows[0].leaseExpiresAt > checkedAt && (!deadline || deadline > checkedAt) ? checkedAt : null
 }
 
 export async function taskGraphDeadlineLive(client: Queryable, taskId: string, sessionId: string): Promise<boolean> {
-  const result = await client.query(`SELECT 1 FROM "sub_agent_tasks" WHERE "id" = $1 AND "sessionId" = $2
-    AND ("absoluteDeadlineAt" IS NULL OR "absoluteDeadlineAt" > clock_timestamp()) FOR UPDATE`, [taskId, sessionId])
+  const result = await client.query(`SELECT 1 FROM "sub_agent_tasks" WHERE "id" = $1 AND "sessionId" = $2 AND ("absoluteDeadlineAt" IS NULL OR "absoluteDeadlineAt" > clock_timestamp()) FOR UPDATE`, [taskId, sessionId])
   return result.rowCount === 1
 }
 
@@ -140,7 +139,6 @@ export async function claimSubagentTask(pool: PgSubagentPool, input: ClaimInput,
     if (!sessionRow || ["aborted", "archived"].includes(String(sessionRow.status))) return null
     const userId = String(sessionRow.userId)
     await client.query(`SELECT set_config('app.user_id', $1, true)`, [userId])
-
     const binding = await client.query(`SELECT "turnId", "rootTaskId" FROM "sub_agent_tasks" WHERE "id" = $1 AND "sessionId" = $2`, [input.taskId, input.sessionId])
     const turnId = binding.rows[0]?.turnId
     const rootTaskId = binding.rows[0]?.rootTaskId
@@ -151,21 +149,17 @@ export async function claimSubagentTask(pool: PgSubagentPool, input: ClaimInput,
       if (error instanceof SubagentTurnUnavailableError) return null
       throw error
     }
-
     await assertSessionWorkAdmission(client, { userId, sessionId: input.sessionId, turnId })
-
     const root = await client.query(`SELECT "id", "turnId", "status", "attemptCount", "interruptRequestedAt" FROM "sub_agent_tasks"
       WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 FOR UPDATE`, [rootTaskId, input.sessionId, turnId])
     const rootRow = root.rows[0] as Record<string, unknown> | undefined
     if (!rootRow || rootRow.interruptRequestedAt != null || ["completed", "failed", "interrupted", "cancelled", "closed"].includes(String(rootRow.status))) return null
-
-    const task = await client.query(`SELECT "id", "turnId", "rootTaskId", "status", "interruptRequestedAt", "role", "taskType", "attemptCount", "maxAttempts" FROM "sub_agent_tasks"
+    const task = await client.query(`SELECT "id", "turnId", "rootTaskId", "parentTaskId", "status", "interruptRequestedAt", "role", "taskType", "allowedActions", "attemptCount", "maxAttempts" FROM "sub_agent_tasks"
       WHERE "id" = $1 AND "sessionId" = $2 FOR UPDATE`, [input.taskId, input.sessionId])
     const taskRow = task.rows[0] as Record<string, unknown> | undefined
     if (!taskRow || taskRow.turnId !== turnId || taskRow.rootTaskId !== rootTaskId
       || taskRow.status !== "queued" || taskRow.interruptRequestedAt != null) return null
     const scheduledAudit = taskRow.role === SCHEDULED_AUDIT_ROLE && taskRow.taskType === SCHEDULED_AUDIT_TASK_TYPE
-
     const dispatch = await client.query<{ id: string; payload: unknown; lastError: string | null; attemptCount: unknown; publishedAt: unknown }>(`SELECT dispatch."id", dispatch."payload", dispatch."lastError", dispatch."attemptCount", dispatch."publishedAt"
       FROM "agent_outbox" AS dispatch WHERE dispatch."topic" = 'agent.subagent.dispatch'
         AND dispatch."aggregateId" = $1 AND dispatch."idempotencyKey" = 'subagent-dispatch:' || $2 FOR UPDATE`, [input.sessionId, input.taskId])
@@ -244,6 +238,12 @@ export async function claimSubagentTask(pool: PgSubagentPool, input: ClaimInput,
     [input.taskId, input.sessionId, input.ownerId, leaseMs, turnId, rootTaskId, userId,
       currentDispatchIdentity, scheduledGateResume, scheduledAudit])
     if (updated.rowCount !== 1) return null
+    if (rootChildSharedStepBudgetEnabled() && taskRow.parentTaskId === rootTaskId
+      && childStepReservationRequired(taskRow.role, taskRow.taskType, taskRow.allowedActions)) {
+      const resumedAttempt = typeof waitRowId === "string"
+      if (!await markChildStepAttemptClaimed(client, { userId, sessionId: input.sessionId, turnId, rootTaskId },
+        input.taskId, resumedAttempt ? taskAttemptCount : taskAttemptCount + 1, resumedAttempt)) throw new Error("root_child_step_reservation_missing")
+    }
     if (graph) await persistGraphTransition(client, graph, input.now)
     return readSubagentTask(client, input.taskId, input.sessionId)
   })

@@ -11,7 +11,7 @@ import { pendingRootTaskGraphPlanBudget, type PendingRootTaskGraphPlanBudgetAuth
 
 type QueryClient = Pick<pg.PoolClient, "query">
 type Row = Record<string, unknown>
-type Owner = Pick<ExecutionOwnerFence, "kind" | "userId" | "sessionId" | "turnId" | "taskId" | "rootTaskId">
+type Owner = Pick<ExecutionOwnerFence, "kind" | "userId" | "sessionId" | "turnId" | "taskId" | "rootTaskId"> & { attemptCount?: number }
 
 export const ROOT_CHILD_STEP_BUDGET_ENABLED_ENV = "AGENT_ROOT_CHILD_SHARED_STEP_BUDGET_ENABLED"
 const MAX_BIGINT = 9_223_372_036_854_775_807n
@@ -22,6 +22,8 @@ export type RootStepReservations = Readonly<{
   childFirstSteps: number
   rootWaitableTargetRoots: number
   currentChildFirstStep: boolean
+  currentChildAttemptReservedSteps?: number
+  currentChildAttemptPolicy?: string
   rootContinuations: number
   rootContinuationPhase: RootContinuationLedger["phase"]
   rootContinuationWaitId?: string
@@ -223,17 +225,20 @@ export async function readRootStepReservations(client: QueryClient, owner: Owner
   const budget = await rootBudget(client, owner, rootTaskId)
   await assertFamilyRows(client, owner, rootTaskId)
   const usedSteps = await familyStepCount(client, owner, rootTaskId)
-  const children = await readRootChildReservations(client, owner, rootTaskId)
+  const children = await readRootChildReservations(client, owner, rootTaskId, pendingPlanAuthority !== undefined)
   const pending = pendingPlanAuthority ? await pendingRootTaskGraphPlanBudget(client, pendingPlanAuthority, {
     userId: owner.userId, sessionId: owner.sessionId, turnId: owner.turnId, rootTaskId,
   }) : undefined
   const continuations = await rootContinuations(client, owner, rootTaskId, children, pending !== undefined)
-  return { stepLimit: budget.limit, usedSteps, childFirstSteps: pending?.childFirstSteps ?? children.count,
+  const childFirstSteps = pending?.childFirstSteps ?? children.count
+  return { stepLimit: budget.limit, usedSteps, childFirstSteps,
     rootWaitableTargetRoots: pending?.waitableTargetRoots ?? children.waitableTargetRoots, currentChildFirstStep: children.current,
+    ...(children.currentAttemptPolicy ? { currentChildAttemptReservedSteps: children.currentAttemptReservedSteps,
+      currentChildAttemptPolicy: children.currentAttemptPolicy } : {}),
     rootContinuations: continuations.remaining, rootContinuationPhase: continuations.phase,
     ...(continuations.waitId ? { rootContinuationWaitId: continuations.waitId } : {}),
     ...(continuations.stepId ? { rootContinuationStepId: continuations.stepId } : {}),
     ...(continuations.terminalResults ? { rootTerminalResults: continuations.terminalResults } : {}),
-    rootRemaining: Math.max(0, budget.limit - usedSteps - children.count),
+    rootRemaining: Math.max(0, budget.limit - usedSteps - childFirstSteps),
     ...(continuations.anchor ? { continuationAnchor: continuations.anchor } : {}) }
 }

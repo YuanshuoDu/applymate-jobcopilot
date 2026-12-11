@@ -1,6 +1,7 @@
 import type pg from "pg"
 import { canonicalTaskGraphJson, parseTaskGraphSnapshot, taskGraphItemId, taskGraphProposalKey, type StoredTaskGraphNode, type TaskGraphSnapshot } from "../subagents/task-graph-snapshot.js"
 import { assertSessionWorkAdmission } from "../session-gate.js"
+import { CHILD_STEP_RESERVATION_POLICY, taskGraphChildStepReservationPolicy, type ChildStepReservationPolicy, type InitialChildStepReservationBinding } from "./turn-engine-child-step-reservation-ledger.js"
 
 type Queryable = Pick<pg.PoolClient, "query">
 type Row = Record<string, unknown>
@@ -10,6 +11,7 @@ export type PendingRootTaskGraphPlanExecution = Readonly<{
 }>
 export type PendingRootTaskGraphPlanNode = Readonly<{
   key: string; role: string; taskType: string; status: "queued" | "waiting"; snapshotNode: Omit<StoredTaskGraphNode, "taskId">
+  stepPolicy?: ChildStepReservationPolicy
 }>
 type PlanContext = {
   client: Queryable; xid: string; owner: Owner; execution: PendingRootTaskGraphPlanExecution; fingerprint: string; nodes: ReadonlyMap<string, PendingRootTaskGraphPlanNode>
@@ -88,7 +90,6 @@ async function noPriorPlanOrChildren(client: Queryable, owner: Owner, execution:
   if (item.rows.length || events.rows.length || children.rows.length) invalid()
 }
 
-/** Issued only by the validated initial TaskGraph planner while it owns this transaction. */
 export async function beginPendingRootTaskGraphPlanBudget(
   client: Queryable,
   input: Readonly<{ owner: Owner; execution: PendingRootTaskGraphPlanExecution; expectedRevision: number; fingerprint: string; nodes: readonly PendingRootTaskGraphPlanNode[] }>,
@@ -115,31 +116,31 @@ export async function beginPendingRootTaskGraphPlanBudget(
   return authority
 }
 
-/** Validates and reserves one exact direct-child node before its INSERT. */
-export async function authorizePendingRootTaskGraphPlanChild(
-  client: Queryable, authority: PendingRootTaskGraphPlanBudgetAuthority,
-  input: Owner & Omit<PendingRootTaskGraphPlanNode, "snapshotNode"> & Readonly<{ goal: string }>,
-): Promise<void> {
+export async function authorizePendingRootTaskGraphPlanChild(client: Queryable, authority: PendingRootTaskGraphPlanBudgetAuthority,
+  input: Owner & Omit<PendingRootTaskGraphPlanNode, "snapshotNode"> & Readonly<{ goal: string; allowedActions: readonly string[] }>,
+): Promise<ChildStepReservationPolicy | null> {
   const context = await currentContext(client, authority, input)
   const expected = context.nodes.get(input.key)
   if (context.receiptClaimed || !expected || context.pendingNodeKey || context.created.has(input.key)
     || expected.role !== input.role || expected.taskType !== input.taskType || expected.snapshotNode.goal !== input.goal || expected.status !== input.status) {
     revoke(authority, context); invalid()
   }
+  const actualPolicy = taskGraphChildStepReservationPolicy(expected.snapshotNode.templateId, { role: input.role, taskType: input.taskType, allowedActions: input.allowedActions })
+  if (actualPolicy !== (expected.stepPolicy ?? null)
+    || input.role === "scout" && input.taskType === "job_discovery" && input.allowedActions.includes("jobs.search")
+      && actualPolicy !== CHILD_STEP_RESERVATION_POLICY) { revoke(authority, context); invalid() }
   context.pendingNodeKey = input.key
+  return expected.stepPolicy ?? null
 }
 
-/** Registers the persisted child row after the create helper's INSERT succeeds. */
-export async function recordPendingRootTaskGraphPlanChild(
-  client: Queryable, authority: PendingRootTaskGraphPlanBudgetAuthority, key: string, taskId: string,
-): Promise<void> {
+export async function recordPendingRootTaskGraphPlanChild(client: Queryable, authority: PendingRootTaskGraphPlanBudgetAuthority, key: string, taskId: string): Promise<void> {
   const context = contexts.get(authority)
   if (!context || !context.active || context.client !== client || context.pendingNodeKey !== key || !clean(taskId)
     || context.receiptClaimed || context.created.has(key) || [...context.created.values()].includes(taskId)
     || await transactionId(client) !== context.xid) { revoke(authority, context); invalid() }
   const expected = context.nodes.get(key)
   const result = await client.query(`SELECT task."id", task."sessionId", task."turnId", task."rootTaskId", task."parentTaskId",
-      task."role", task."taskType", task."goal", task."status"
+      task."role", task."taskType", task."goal", task."status", task."allowedActions"
     FROM "sub_agent_tasks" AS task
     JOIN "agent_sessions" AS session ON session."id" = task."sessionId" AND session."userId" = $5
     JOIN "agent_turns" AS turn ON turn."id" = task."turnId" AND turn."sessionId" = task."sessionId" AND turn."userId" = $5
@@ -148,14 +149,14 @@ export async function recordPendingRootTaskGraphPlanChild(
       AND turn."rootTaskId" = $4 AND task."status" = 'queued'`,
   [taskId, context.owner.sessionId, context.owner.turnId, context.owner.rootTaskId, context.owner.userId,
     expected?.role, expected?.taskType, expected?.snapshotNode.goal])
-  if (result.rows.length !== 1 || row(result.rows[0])?.id !== taskId) { revoke(authority, context); invalid() }
+  const created = row(result.rows[0])
+  if (result.rows.length !== 1 || created?.id !== taskId || taskGraphChildStepReservationPolicy(expected?.snapshotNode.templateId ?? "", {
+    role: String(created?.role), taskType: String(created?.taskType), allowedActions: Array.isArray(created?.allowedActions) ? created.allowedActions as string[] : [],
+  }) !== (expected?.stepPolicy ?? null)) { revoke(authority, context); invalid() }
   context.created.set(key, taskId); context.pendingNodeKey = null
 }
 
-/** Revalidates the exact pending child set before applying temporary initial-plan reservations. */
-export async function pendingRootTaskGraphPlanBudget(
-  client: Queryable, authority: PendingRootTaskGraphPlanBudgetAuthority, owner: Owner,
-): Promise<Readonly<{ childFirstSteps: number; waitableTargetRoots: number }>> {
+export async function pendingRootTaskGraphPlanBudget(client: Queryable, authority: PendingRootTaskGraphPlanBudgetAuthority, owner: Owner): Promise<Readonly<{ childFirstSteps: number; waitableTargetRoots: number }>> {
   const context = await currentContext(client, authority, owner)
   if (context.pendingNodeKey ? context.created.size + 1 > context.nodes.size : context.created.size !== context.nodes.size) {
     revoke(authority, context); invalid()
@@ -180,13 +181,21 @@ export async function pendingRootTaskGraphPlanBudget(
       AND "payload"->>'kind' IN ('proposal', 'native_command')`,
   [owner.sessionId, owner.turnId, taskGraphItemId(owner.rootTaskId), owner.rootTaskId])
   if (item.rows.length || events.rows.length) { revoke(authority, context); invalid() }
-  return { childFirstSteps: context.pendingNodeKey ? context.nodes.size - 1 : context.nodes.size,
+  const pendingSteps = [...context.nodes.values()].reduce((sum, node) => sum + (node.stepPolicy ? 2 : 1), 0)
+    - (context.pendingNodeKey ? (context.nodes.get(context.pendingNodeKey)?.stepPolicy ? 2 : 1) : 0)
+  return { childFirstSteps: pendingSteps,
     waitableTargetRoots: context.nodes.size }
 }
 
-/** The receipt writer must consume the exact fully created initial plan; all failures revoke it. */
-export async function assertPendingRootTaskGraphPlanReceipt(
-  client: Queryable, authority: PendingRootTaskGraphPlanBudgetAuthority,
+export async function pendingRootTaskGraphChildStepBindings(client: Queryable, authority: PendingRootTaskGraphPlanBudgetAuthority, owner: Owner): Promise<readonly InitialChildStepReservationBinding[]> {
+  const context = await currentContext(client, authority, owner)
+  if (!context.receiptClaimed || context.created.size !== context.nodes.size || context.pendingNodeKey) invalid()
+  return [...context.nodes.values()].filter(node => node.stepPolicy).map(node => ({
+    taskId: context.created.get(node.key)!, nodeKey: node.key, policy: node.stepPolicy!,
+  }))
+}
+
+export async function assertPendingRootTaskGraphPlanReceipt(client: Queryable, authority: PendingRootTaskGraphPlanBudgetAuthority,
   input: Readonly<{ owner: Owner; parentTaskId: string; stepId: string; idempotencyKey: string; expectedRevision: number; fingerprint: string; stateRevision: number; snapshot: TaskGraphSnapshot;
     receipt: Readonly<{ status: "accepted" | "duplicate"; revision: number; nodes: readonly { key: string; taskId: string; status: "queued" | "waiting" }[]; readyTaskIds: readonly string[] }> }>,
 ): Promise<void> {

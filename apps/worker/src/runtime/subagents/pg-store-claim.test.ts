@@ -6,6 +6,7 @@ import { PAUSE_DEFERRED_MARKER, normalizeSubagentPolicy, type SubagentJobPayload
 import { parseSubagentDispatchJobId, SUBAGENT_DISPATCH_IDENTITY_MISMATCH, subagentDispatchJobId } from "./dispatch-identity.js"
 import { hasScheduledGateResumeAcknowledgement } from "./scheduled-gate-resume-admission.js"
 import { SCHEDULED_AUDIT_ROLE, SCHEDULED_AUDIT_TASK_TYPE } from "./scheduled-audit-contract.js"
+import { TASK_GRAPH_TEMPLATES } from "./task-graph-template-definitions.js"
 
 const graphMocks = vi.hoisted(() => ({ prepare: vi.fn(), persist: vi.fn() }))
 vi.mock("./scheduled-gate-resume-admission.js", () => ({ hasScheduledGateResumeAcknowledgement: vi.fn() }))
@@ -20,7 +21,7 @@ const input = {
 }
 
 type DeferredFence = { lastError: string | null; payload?: unknown; publishedAt?: unknown; attemptCount?: unknown }
-function poolFixture(options: { pause?: boolean; rootInterrupted?: boolean; turnUnavailable?: boolean; childWaitResumable?: boolean; currentWaitId?: string; historicalWaitIds?: readonly string[]; resumableWaitRows?: readonly string[]; gateResumeStep?: boolean; taskAttemptCount?: number; maxAttempts?: number; role?: string; taskType?: string; failureReason?: string | null; outbox?: DeferredFence; graphDeadlineAt?: Date | null; expiredGraphChild?: boolean } = {}) {
+function poolFixture(options: { pause?: boolean; rootInterrupted?: boolean; turnUnavailable?: boolean; childWaitResumable?: boolean; currentWaitId?: string; historicalWaitIds?: readonly string[]; resumableWaitRows?: readonly string[]; gateResumeStep?: boolean; taskAttemptCount?: number; maxAttempts?: number; role?: string; taskType?: string; allowedActions?: readonly string[]; failureReason?: string | null; outbox?: DeferredFence; graphDeadlineAt?: Date | null; expiredGraphChild?: boolean } = {}) {
   const calls: string[] = []
   const parameters: Array<unknown[] | undefined> = []
   const outbox = options.outbox ? { id: "dispatch-1", ...options.outbox, payload: options.outbox.payload ?? { taskId: "child-1", sessionId: "session-1", rootTaskId: "root-1", ownerId: "worker-1" } } : null
@@ -28,7 +29,7 @@ function poolFixture(options: { pause?: boolean; rootInterrupted?: boolean; turn
   const taskType = options.taskType ?? (options.gateResumeStep ? "scheduled_taskgraph_gate" : "test")
   const task = { id: "child-1", userId: "user-1", sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1", parentTaskId: "root-1",
     path: "/root-1/child-1", depth: 1, role, taskType, status: "running", goal: "inspect", constraints: [],
-    successCriteria: [], allowedActions: [], context: {}, expectedOutputSchema: {}, attemptCount: options.taskAttemptCount ?? 1, maxAttempts: options.maxAttempts ?? 3,
+    successCriteria: [], allowedActions: options.allowedActions ?? [], context: {}, expectedOutputSchema: {}, attemptCount: options.taskAttemptCount ?? 1, maxAttempts: options.maxAttempts ?? 3,
     leaseOwner: "worker-1", leaseExpiresAt: new Date("2026-10-06T10:01:00Z"), startedAt: null,
     absoluteDeadlineAt: options.graphDeadlineAt ?? null, leaseSegmentStartedAt: null,
     interruptRequestedAt: null, failureReason: options.failureReason ?? null }
@@ -48,8 +49,8 @@ function poolFixture(options: { pause?: boolean; rootInterrupted?: boolean; turn
         ? { rows: [], rowCount: 0 }
         : { rows: [{ id: "turn-1" }], rowCount: 1 }
       if (sql.includes('SELECT "id", "turnId", "status", "attemptCount", "interruptRequestedAt"')) return { rows: [{ id: "root-1", turnId: "turn-1", status: "running", attemptCount: 1, interruptRequestedAt: options.rootInterrupted ? new Date() : null }], rowCount: 1 }
-      if (sql.includes('SELECT "id", "turnId", "rootTaskId", "status", "interruptRequestedAt"')) return { rows: [{ id: "child-1", turnId: "turn-1", rootTaskId: "root-1", parentTaskId: "root-1", status: "queued", interruptRequestedAt: null,
-        role, taskType,
+      if (sql.includes('SELECT "id", "turnId", "rootTaskId", "parentTaskId"')) return { rows: [{ id: "child-1", turnId: "turn-1", rootTaskId: "root-1", parentTaskId: "root-1", status: "queued", interruptRequestedAt: null,
+        role, taskType, allowedActions: options.allowedActions ?? [],
         attemptCount: options.taskAttemptCount ?? 1, maxAttempts: options.maxAttempts ?? 3 }], rowCount: 1 }
       if (sql.includes('SELECT session."id" FROM "agent_sessions"')) return options.pause ? { rows: [], rowCount: 0 } : { rows: [{ id: "session-1" }], rowCount: 1 }
       if (sql.includes('FROM "agent_outbox" AS dispatch') && sql.includes("FOR UPDATE")) return outbox ? { rows: [outbox], rowCount: 1 } : { rows: [], rowCount: 0 }
@@ -99,7 +100,7 @@ describe("atomic child claim pause fence", () => {
     const turn = at('FROM "agent_turns"')
     const admission = at('SELECT session."id" FROM "agent_sessions"')
     const root = at('SELECT "id", "turnId", "status", "attemptCount", "interruptRequestedAt" FROM "sub_agent_tasks"')
-    const child = at('SELECT "id", "turnId", "rootTaskId", "status", "interruptRequestedAt", "role", "taskType"')
+    const child = at('SELECT "id", "turnId", "rootTaskId", "parentTaskId", "status", "interruptRequestedAt", "role", "taskType"')
     const update = fake.calls.findIndex(sql => sql.startsWith('UPDATE "sub_agent_tasks"'))
     expect(session).toBeLessThan(turn)
     expect(turn).toBeLessThan(admission)
@@ -135,6 +136,25 @@ describe("atomic child claim pause fence", () => {
     expect(fake.calls.at(-1)).toBe("ROLLBACK")
   })
 
+  it("keeps a non-Scout claim on the existing path when shared Step reservations are enabled", async () => {
+    vi.stubEnv("AGENT_ROOT_CHILD_SHARED_STEP_BUDGET_ENABLED", "true")
+    try {
+      const fake = poolFixture()
+      await expect(claimSubagentTask(fake.pool, input, 60_000)).resolves.toMatchObject({ id: "child-1", attemptCount: 1 })
+      expect(fake.calls.some(sql => sql.includes('"agent_child_step_reservations"'))).toBe(false)
+    } finally { vi.unstubAllEnvs() }
+  })
+
+  it("rolls back a direct Scout claim when its exact attempt reservation is missing", async () => {
+    vi.stubEnv("AGENT_ROOT_CHILD_SHARED_STEP_BUDGET_ENABLED", "true")
+    try {
+      const fake = poolFixture({ role: "scout", taskType: "job_discovery", allowedActions: TASK_GRAPH_TEMPLATES.scout.allowedActions })
+      await expect(claimSubagentTask(fake.pool, input, 60_000)).rejects.toThrow("root_child_step_reservation_missing")
+      expect(fake.calls.some(sql => sql.startsWith('UPDATE "sub_agent_tasks"'))).toBe(true)
+      expect(fake.calls.at(-1)).toBe("ROLLBACK")
+    } finally { vi.unstubAllEnvs() }
+  })
+
   it("returns the existing non-admission result for an unavailable Turn before claim writes", async () => {
     const fake = poolFixture({ turnUnavailable: true })
     await expect(claimSubagentTask(fake.pool, input, 60_000)).resolves.toBeNull()
@@ -154,7 +174,7 @@ describe("atomic child claim pause fence", () => {
     const fake = poolFixture({ outbox: { lastError: PAUSE_DEFERRED_MARKER, payload } })
     await expect(claimSubagentTask(fake.pool, input, 60_000)).resolves.toBeNull()
     expect(fake.calls.some(sql => sql.startsWith('UPDATE "sub_agent_tasks"'))).toBe(false)
-    const task = fake.calls.findIndex(sql => sql.includes('SELECT "id", "turnId", "rootTaskId", "status", "interruptRequestedAt"'))
+    const task = fake.calls.findIndex(sql => sql.includes('SELECT "id", "turnId", "rootTaskId", "parentTaskId"'))
     const fence = fake.calls.findIndex(sql => sql.includes('FROM "agent_outbox" AS dispatch'))
     expect(fence).toBeGreaterThan(task)
     expect(fake.calls.at(-1)).toBe("COMMIT")

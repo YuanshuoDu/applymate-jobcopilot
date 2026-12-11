@@ -24,6 +24,7 @@ let bootstrap
 function sleep(ms) { return new Promise(resolve => setTimeout(resolve, ms)) }
 async function startFixtureRuntime(workerId, productionFlags, runtimeOptions, bootstrapOptions) {
   if (process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV] !== "true") throw new Error("root_budget_process_fixture_flag_missing")
+  let childModelCalls = 0
   bootstrap = await startProductionWorkerRuntime({
     pool, workerId, productionFlags,
     onBootstrapReady(ready) { bootstrap = ready },
@@ -34,8 +35,18 @@ async function startFixtureRuntime(workerId, productionFlags, runtimeOptions, bo
       return createProductionChildExecutor({
         ...childOptions,
         authorizeUsage,
-        modelRuntimeFactory: () => fixtureModelAdapter("root-budget-child-fixture-model", async function* () {
-          say("CHILD_MODEL_REQUEST 1")
+        modelRuntimeFactory: () => fixtureModelAdapter("root-budget-child-fixture-model", async function* (request) {
+          childModelCalls += 1
+          say(`CHILD_MODEL_REQUEST ${childModelCalls}`)
+          if (childModelCalls === 1) {
+            const names = request.tools.flatMap(tool => typeof tool?.name === "string" ? [tool.name] : [])
+            if (!names.includes("jobs.search")) throw new Error("root_budget_search_tool_unavailable")
+            yield { type: "tool_call_completed", callId: `root-budget-search:${ids.suffix}`, name: "jobs.search",
+              arguments: { target: "RootBudgetFixture", location: "Dublin", limit: 1 } }
+            yield { type: "completed", finishReason: "tool_calls" }
+            return
+          }
+          if (childModelCalls !== 2) throw new Error("root_budget_child_unexpected_model_request")
           yield { type: "text_delta", text: JSON.stringify({
             schemaVersion: "agent-harness.v2.subagent.result",
             role: "scout",
@@ -133,7 +144,7 @@ async function workerOne() {
         adapter: fixtureModelAdapter("root-budget-worker-one-model", async function* (request) {
           modelCalls += 1
           say(`ROOT_PLAN_MODEL_REQUEST ${modelCalls}`)
-          if (modelCalls > 1) throw new Error("root_budget_worker_one_unexpected_model_request")
+          if (modelCalls > 2) throw new Error("root_budget_worker_one_unexpected_model_request")
           if (modelCalls === 1) {
             const names = request.tools.flatMap(tool => typeof tool?.name === "string" ? [tool.name] : [])
             if (!names.includes("agent.plan")) throw new Error("root_budget_plan_tool_unavailable")
@@ -145,6 +156,11 @@ async function workerOne() {
             yield { type: "completed", finishReason: "tool_calls" }
             return
           }
+          if (modelCalls !== 2) throw new Error("root_budget_worker_one_unexpected_model_request")
+          say("ROOT_PRE_WAIT_MODEL_BARRIER")
+          await waitForCommand("continue-root")
+          yield { type: "text_delta", text: "The child plan is durably accepted." }
+          yield { type: "completed", finishReason: "stop" }
         }),
         registry: {}, candidates: [],
       }
