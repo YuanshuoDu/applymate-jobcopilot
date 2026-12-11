@@ -1,4 +1,7 @@
 import { createHash, randomUUID } from "node:crypto"
+import { readFileSync } from "node:fs"
+import { dirname, resolve } from "node:path"
+import { fileURLToPath } from "node:url"
 
 import { AGENT_STREAM_SCHEMA_VERSION } from "@jobcopilot/agent-protocol"
 
@@ -185,11 +188,132 @@ async function resolveAsCandidate(input: Parameters<typeof resolveRootBudgetWait
   finally { await scopedPool.end() }
 }
 
+const candidateResolverTables = ["agent_sessions", "agent_turns", "agent_steps", "sub_agent_tasks"] as const
+const workspaceRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../../../../../")
+
+function exactSourceStatement(source: string, pattern: RegExp, label: string): string {
+  const matches = [...source.matchAll(pattern)].map(match => match[0])
+  if (matches.length !== 1) throw new Error(`Expected exactly one reviewed ${label}; found ${matches.length}`)
+  return matches[0]!
+}
+
+function candidateResolverFixtureStatements(): string[] {
+  const roleGrants = readFileSync(resolve(workspaceRoot, "apps/web/prisma/rls/role-grants.sql"), "utf8")
+  const enableRls = readFileSync(resolve(workspaceRoot, "apps/web/prisma/rls/enable.sql"), "utf8")
+  const broadAgentGrant = exactSourceStatement(roleGrants,
+    /^GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE[\s\S]*?^TO applymate_candidate;$/gm, "candidate agent table grant")
+  for (const table of candidateResolverTables) {
+    if (!broadAgentGrant.includes(`"${table}"`)) throw new Error(`Reviewed candidate grant omits ${table}`)
+  }
+  const policies = [
+    ["agent_sessions", "candidate_agent_session_isolation", ["\"userId\" = app_current_user_id()"]],
+    ["agent_turns", "candidate_agent_turn_isolation", ["\"userId\" = app_current_user_id()", "EXISTS (SELECT 1 FROM \"agent_sessions\""]],
+    ["agent_steps", "candidate_agent_step_isolation", ["EXISTS (SELECT 1 FROM \"agent_sessions\""]],
+    ["sub_agent_tasks", "candidate_sub_agent_task_isolation", ["EXISTS (SELECT 1 FROM \"agent_sessions\""]],
+  ] as const
+  const statements = [
+    exactSourceStatement(roleGrants, /^GRANT USAGE ON SCHEMA public TO applymate_candidate;$/gm, "candidate schema usage grant"),
+    exactSourceStatement(roleGrants, /^GRANT EXECUTE ON FUNCTION app_current_user_id\(\) TO applymate_candidate;$/gm,
+      "candidate owner-function grant"),
+    `GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE ${candidateResolverTables.map(table => `"${table}"`).join(", ")} TO applymate_candidate;`,
+  ]
+  for (const [table, policy, expectedFragments] of policies) {
+    statements.push(exactSourceStatement(enableRls, new RegExp(
+      `^ALTER TABLE "${table}" ENABLE ROW LEVEL SECURITY;$`, "gm"), `${table} RLS enable statement`))
+    const policyStatement = exactSourceStatement(enableRls, new RegExp(
+      `^DROP POLICY IF EXISTS ${policy} ON "${table}";\\r?\\nCREATE POLICY ${policy} ON "${table}"[\\s\\S]*?;`, "gm"),
+    `${table} owner-isolation policy`)
+    if (expectedFragments.some(fragment => !policyStatement.includes(fragment)) || /\bOR\s+TRUE\b/i.test(policyStatement)) {
+      throw new Error(`Reviewed ${table} candidate policy does not preserve owner scoping`)
+    }
+    statements.push(policyStatement)
+  }
+  return statements
+}
+
+function waitAclRestoreStatements(): string[] {
+  const baseMigration = readFileSync(resolve(workspaceRoot,
+    "apps/web/prisma/migrations/20261207120000_agent_root_budget_waits/migration.sql"), "utf8")
+  const discoveryMigration = readFileSync(resolve(workspaceRoot,
+    "apps/web/prisma/migrations/20261207190000_agent_root_budget_wait_discovery/migration.sql"), "utf8")
+  const retryMigration = readFileSync(resolve(workspaceRoot,
+    "apps/web/prisma/migrations/20261207200000_agent_root_budget_wait_discovery_retries/migration.sql"), "utf8")
+  return [
+    exactSourceStatement(baseMigration,
+      /^\s*REVOKE UPDATE, DELETE ON TABLE "agent_root_budget_waits" FROM applymate_candidate;$/gm,
+      "candidate Wait table-wide write revoke"),
+    exactSourceStatement(baseMigration,
+      /^\s*GRANT SELECT, INSERT ON TABLE "agent_root_budget_waits" TO applymate_candidate;$/gm,
+      "candidate Wait select/insert grant"),
+    exactSourceStatement(baseMigration,
+      /^\s*GRANT UPDATE \("matchedTaskIds", "status", "errorCode", "result", "updatedAt", "resolvedAt", "suspendedAt", "consumedAt"\)\s+ON TABLE "agent_root_budget_waits" TO applymate_candidate;$/gm,
+      "candidate Wait update-column grant"),
+    exactSourceStatement(discoveryMigration,
+      /^GRANT SELECT \("id", "userId", "sessionId", "turnId", "rootTaskId", "stepId", "status", "suspendedAt", "consumedAt"\)\s+ON public\.agent_root_budget_waits TO applymate_root_wait_discovery_owner;$/gm,
+      "discovery definer Wait identity-column grant"),
+    exactSourceStatement(retryMigration,
+      /^GRANT SELECT \("protocolVersion"\) ON public\.agent_root_budget_waits TO applymate_root_wait_discovery_owner;$/gm,
+      "discovery definer Wait protocol-column grant"),
+    exactSourceStatement(retryMigration,
+      /^REVOKE TRIGGER ON public\.agent_root_budget_waits FROM applymate_root_wait_discovery_owner;$/gm,
+      "discovery definer Wait trigger revoke"),
+  ]
+}
+
+async function restoreWaitTableAcl(): Promise<void> {
+  const client = await pool!.connect()
+  let transactionStarted = false
+  try {
+    await client.query("BEGIN")
+    transactionStarted = true
+    for (const statement of waitAclRestoreStatements()) await client.query(statement)
+    await client.query("COMMIT")
+    transactionStarted = false
+  } catch (error: unknown) {
+    if (transactionStarted) await client.query("ROLLBACK").catch(() => undefined)
+    throw error
+  } finally { client.release() }
+}
+
+async function restoreWaitTableOwnerAndAcl(ownerName: string, extraStatements: readonly string[]): Promise<void> {
+  const failures: unknown[] = []
+  const restore = async (operation: () => Promise<unknown>) => {
+    try { await operation() }
+    catch (error: unknown) { failures.push(error) }
+  }
+  await restore(() => pool!.query(`ALTER TABLE public.agent_root_budget_waits OWNER TO ${quoteIdent(ownerName)}`))
+  for (const statement of extraStatements) await restore(() => pool!.query(statement))
+  await restore(() => restoreWaitTableAcl())
+  await restore(async () => {
+    const owner = await pool!.query<{ name: string }>(`SELECT pg_catalog.pg_get_userbyid(relation.relowner) AS name
+      FROM pg_catalog.pg_class AS relation WHERE relation.oid = 'public.agent_root_budget_waits'::regclass`)
+    if (owner.rows.length !== 1 || owner.rows[0]?.name !== ownerName) {
+      throw new Error("Root Wait table owner did not return to its captured catalog identity")
+    }
+    if (await discovery!.verify() !== true) throw new Error("Root Wait migration ACL/owner catalog verification failed after fixture restore")
+  })
+  if (failures.length > 0) throw new AggregateError(failures, "Root Wait owner/ACL fixture restoration failed")
+}
+
+async function installCandidateResolverFixture(client: PoolClient): Promise<void> {
+  await client.query("BEGIN")
+  try {
+    for (const statement of candidateResolverFixtureStatements()) await client.query(statement)
+    await client.query("COMMIT")
+  } catch (error: unknown) {
+    await client.query("ROLLBACK").catch(() => undefined)
+    throw error
+  }
+}
+
 describePg("restricted Root Wait discovery on disposable PostgreSQL", () => {
   beforeAll(async () => {
     const fixtureUrl = new URL(url!)
     fixtureUrl.searchParams.set("application_name", "root_wait_discovery_fixture")
     pool = new Pool({ connectionString: fixtureUrl.toString(), max: 5 })
+    const authorizationClient = await pool.connect()
+    try { await installCandidateResolverFixture(authorizationClient) }
+    finally { authorizationClient.release() }
     scannerPassword = randomUUID().replaceAll("-", "") + randomUUID().replaceAll("-", "")
     await pool.query(`ALTER ROLE ${quoteIdent(SCANNER_ROLE)} PASSWORD '${scannerPassword}'`)
     const scannerUrl = new URL(url!)
@@ -493,16 +617,18 @@ describePg("restricted Root Wait discovery on disposable PostgreSQL", () => {
       await pool!.query(`ALTER TABLE public.agent_root_budget_waits OWNER TO ${quoteIdent(DEFINER_ROLE)}`)
       expect(await discovery.verify()).toBe(false)
     } finally {
-      await pool!.query(`ALTER TABLE public.agent_root_budget_waits OWNER TO ${quoteIdent(owner.rows[0]!.name)}`)
-      await pool!.query(`REVOKE CREATE ON SCHEMA public FROM ${quoteIdent(DEFINER_ROLE)}`)
+      await restoreWaitTableOwnerAndAcl(owner.rows[0]!.name, [
+        `REVOKE CREATE ON SCHEMA public FROM ${quoteIdent(DEFINER_ROLE)}`,
+      ])
     }
     await pool!.query(`GRANT CREATE ON SCHEMA public TO applymate_candidate`)
     try {
       await pool!.query(`ALTER TABLE public.agent_root_budget_waits OWNER TO applymate_candidate`)
       expect(await discovery.verify()).toBe(false)
     } finally {
-      await pool!.query(`ALTER TABLE public.agent_root_budget_waits OWNER TO ${quoteIdent(owner.rows[0]!.name)}`)
-      if (candidateCreate.rows[0]?.granted !== true) await pool!.query(`REVOKE CREATE ON SCHEMA public FROM applymate_candidate`)
+      await restoreWaitTableOwnerAndAcl(owner.rows[0]!.name, candidateCreate.rows[0]?.granted === true ? [] : [
+        "REVOKE CREATE ON SCHEMA public FROM applymate_candidate",
+      ])
     }
     expect(await discovery.verify()).toBe(true)
   })
