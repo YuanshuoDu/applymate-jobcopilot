@@ -1317,6 +1317,7 @@ jobs:
           test "$AGENT_RUNTIME_PG_TEST_REQUIRED" = "true"
           pnpm --filter @jobcopilot/worker exec vitest run --no-file-parallelism src/runtime/subagents/task-graph-writer-review-feedback.pg.integration.test.ts
       - name: Verify scheduled automation TaskGraph continuation on disposable PostgreSQL
+        id: scheduled_automation_prepare
         env:
           CI: "true"
           AGENT_RUNTIME_PG_TEST_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
@@ -1338,6 +1339,46 @@ jobs:
           pnpm --filter @jobcopilot/worker exec vitest run --no-file-parallelism \
             src/runtime/subagents/scheduled-automation-pipeline-pg.integration.test.ts \
             src/runtime/subagents/scheduled-audit-task-graph-pg.integration.test.ts
+      - name: Diagnose scheduled Prepare when an earlier PG witness fails
+        if: ${{ !cancelled() && failure() && steps.worker_integration_build.outcome == 'success' && steps.scheduled_automation_prepare.outcome == 'skipped' }}
+        env:
+          CI: "true"
+          AGENT_RUNTIME_PG_TEST_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          AGENT_RUNTIME_PG_TEST_DISPOSABLE: "true"
+          AGENT_RUNTIME_PG_TEST_REQUIRED: "true"
+          RUN_AGENT_TURN_REDIS_INTEGRATION: "1"
+          AGENT_TURN_REDIS_TEST_DISPOSABLE: "true"
+          AGENT_TURN_REDIS_TEST_URL: redis://127.0.0.1:6379/15
+          REDIS_URL: redis://127.0.0.1:6379/15
+        run: |
+          test "$CI" = "true"
+          test "$AGENT_RUNTIME_PG_TEST_URL" = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci"
+          test "$AGENT_RUNTIME_PG_TEST_DISPOSABLE" = "true"
+          test "$AGENT_RUNTIME_PG_TEST_REQUIRED" = "true"
+          test "$RUN_AGENT_TURN_REDIS_INTEGRATION" = "1"
+          test "$AGENT_TURN_REDIS_TEST_DISPOSABLE" = "true"
+          test "$AGENT_TURN_REDIS_TEST_URL" = "redis://127.0.0.1:6379/15"
+          test "$REDIS_URL" = "$AGENT_TURN_REDIS_TEST_URL"
+          pnpm --filter @jobcopilot/worker exec vitest run --no-file-parallelism \
+            src/runtime/subagents/scheduled-automation-pipeline-pg.integration.test.ts \
+            --testNamePattern="preserves Prepare invariants in the real PostgreSQL/Redis worker path" \
+            --reporter=json --outputFile.json="$RUNNER_TEMP/scheduled-prepare-fallback.json"
+          node <<'NODE'
+          const fs = require('node:fs')
+          const report = JSON.parse(fs.readFileSync(`${process.env.RUNNER_TEMP}/scheduled-prepare-fallback.json`, 'utf8'))
+          const marker = 'preserves Prepare invariants in the real PostgreSQL/Redis worker path'
+          const expected = ['eligible job', 'zero eligible jobs', 'Prepare cancellation']
+          const results = (report.testResults ?? []).flatMap(file => file.assertionResults ?? [])
+            .filter(test => typeof test.fullName === 'string' && test.fullName.includes(marker))
+          const exact = expected.map(label => results.filter(test => test.fullName.endsWith(`('${label}')`)))
+          if (report.numFailedTests !== 0 || results.length !== expected.length
+            || exact.some(matches => matches.length !== 1 || matches[0].status !== 'passed')) {
+            console.error('SCHEDULED_PREPARE_FALLBACK_TARGET_GATE_FAILED')
+            process.exitCode = 1
+          } else {
+            console.log('SCHEDULED_PREPARE_FALLBACK_TARGET_GATE_PASSED')
+          }
+          NODE
       - name: Verify scheduled Gate questions across real Worker restarts on disposable PostgreSQL and Redis
         env:
           CI: "true"

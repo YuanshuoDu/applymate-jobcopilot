@@ -87,6 +87,7 @@ const SCHEDULED_PREPARE_DIAGNOSTIC_PHASES = [
   "fixture_setup", "analyze_evidence", "continuation_queue", "continuation_worker_first_attempt",
   "continuation_worker_restart", "prepare_choice_admission", "prepare_choice_wait", "prepare_turn_resume",
   "prepare_task_admission", "prepare_wait_resumed", "prepare_scheduled_append", "prepare_schedule_receipt",
+  "prepare_current_graph_read", "prepare_schedule_command", "prepare_dependency_wait", "prepare_ready_verification",
   "prepare_task_binding", "prepare_graph_binding", "prepare_binding_receipt", "prepare_choice_readback",
   "prepare_dispatch_outbox", "prepare_negative_replay", "prepare_child_runtime_setup",
   "prepare_queue_dispatch", "prepare_worker_start", "prepare_model_tool_call",
@@ -1463,9 +1464,28 @@ describeWithServices("scheduled automation TaskGraph continuation on disposable 
       const restartedCommand = createPgTaskGraphCommandPort(pool as unknown as PgSubagentPool)
       const appendRestartedPrepare = restartedCommand.appendScheduledPrepare
       if (!appendRestartedPrepare) throw new Error("Restarted PG command port omitted scheduled Prepare")
+      const diagnosticCommandPort = {
+        ...restartedCommand,
+        async readCurrent(...args: Parameters<typeof restartedCommand.readCurrent>) {
+          markPhase("prepare_current_graph_read")
+          return restartedCommand.readCurrent(...args)
+        },
+        async appendScheduledPrepare(...args: Parameters<typeof appendRestartedPrepare>) {
+          markPhase("prepare_schedule_command")
+          return appendRestartedPrepare(...args)
+        },
+      }
+      const diagnosticWaitPort = {
+        ...durableWait,
+        async wait(...args: Parameters<typeof durableWait.wait>) {
+          markPhase("prepare_dependency_wait")
+          return durableWait.wait(...args)
+        },
+      }
       const restartedContinuation = createScheduledAutomationPrepareContinuation({
-        commandPort: restartedCommand, waitPort: durableWait,
+        commandPort: diagnosticCommandPort, waitPort: diagnosticWaitPort,
         async verifyReadyPrepare({ scope: verifyScope, prepareTaskId: verifyTaskId }) {
+          markPhase("prepare_ready_verification")
           const graph = await loadTaskGraph(pool!, verifyScope, false)
           const current = currentTaskGraph(graph)
           const task = graph.tasks.get(verifyTaskId)
