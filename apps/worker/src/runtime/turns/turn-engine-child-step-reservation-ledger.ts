@@ -11,6 +11,7 @@ export const CHILD_STEP_RESERVATION_POLICY = "task_graph_scout_jobs_search_v1" a
 export type ChildStepReservationPolicy = typeof CHILD_STEP_RESERVATION_POLICY
 export const CHILD_STEP_RESERVATION_LIMIT = 2
 const SCOUT_ACTIONS = TASK_GRAPH_TEMPLATES.scout.allowedActions
+const MAX_PG_BIGINT = 9_223_372_036_854_775_807n
 export type InitialChildStepReservationBinding = Readonly<{ taskId: string; nodeKey: string; policy: ChildStepReservationPolicy }>
 export type ChildStepReservationProjection = Readonly<{
   reservedSteps: number
@@ -23,6 +24,11 @@ function obj(value: unknown): Row | null { const parsed = typeof value === "stri
 function count(value: unknown): number {
   const parsed = typeof value === "string" && /^(0|[1-9][0-9]{0,18})$/.test(value) ? Number(value) : Number.NaN
   if (!Number.isSafeInteger(parsed) || parsed < 0) return invalid(); return parsed
+}
+function parsePgSequence(value: unknown): bigint | null {
+  if (typeof value !== "string" || !/^[1-9][0-9]{0,18}$/.test(value)) return null
+  const parsed = BigInt(value)
+  return parsed <= MAX_PG_BIGINT ? parsed : null
 }
 function strings(value: unknown): string[] | null { const parsed = obj({ value })?.value; return Array.isArray(parsed) && parsed.every(item => typeof item === "string") ? parsed as string[] : null }
 function exactActions(value: unknown): boolean { const actual = strings(value); return !!actual && actual.length === SCOUT_ACTIONS.length && [...actual].sort().join("\0") === [...SCOUT_ACTIONS].sort().join("\0") }
@@ -61,7 +67,8 @@ function validReceipt(row: Row, scope: ChildStepScope, bindings: readonly Initia
 /** Inserts the first attempt only after the accepted initial plan event and both outboxes exist in this transaction. */
 export async function recordInitialChildStepReservations(client: Queryable, scope: ChildStepScope, event: { id: string; sequence: string },
   stepId: string, fingerprint: string, bindings: readonly InitialChildStepReservationBinding[]): Promise<void> {
-  if (!/^[0-9a-f]{64}$/.test(fingerprint) || !event.id || !/^[1-9][0-9]{0,18}$/.test(event.sequence) || !stepId) invalid()
+  const sequence = parsePgSequence(event.sequence)
+  if (!/^[0-9a-f]{64}$/.test(fingerprint) || !event.id || sequence === null || !stepId) invalid()
   const found = await client.query<Row>(`SELECT event."id" AS "eventId", event."sequence"::text AS "eventSequence", event."type" AS "eventType",
       event."actor" AS "eventActor", event."itemId" AS "eventItemId", event."taskId" AS "eventTaskId",
       event."causationId" AS "eventCausationId", event."idempotencyKey" AS "eventKey", event."payload" AS "receiptPayload",
@@ -78,10 +85,11 @@ export async function recordInitialChildStepReservations(client: Queryable, scop
       AND graphItem."taskId" = $4 AND graphItem."type" = 'task_graph' AND graphItem."revision" = 1
       AND graphItem."stepId" = $7 AND graphItem."content" = event."payload"->'item'->'content'
     JOIN "agent_steps" AS step ON step."id" = $7 AND step."sessionId" = event."sessionId" AND step."turnId" = event."turnId"
-    WHERE event."id" = $5 AND event."sessionId" = $2 AND event."turnId" = $3 AND turn."rootTaskId" = $4`,
-  [scope.userId, scope.sessionId, scope.turnId, scope.rootTaskId, event.id, event.sequence, stepId, taskGraphItemId(scope.rootTaskId), taskGraphProposalKey(scope.rootTaskId, 0)])
+    WHERE event."id" = $5 AND event."sequence" = $6::bigint AND event."sessionId" = $2 AND event."turnId" = $3
+      AND turn."rootTaskId" = $4`,
+  [scope.userId, scope.sessionId, scope.turnId, scope.rootTaskId, event.id, sequence.toString(), stepId, taskGraphItemId(scope.rootTaskId), taskGraphProposalKey(scope.rootTaskId, 0)])
   const proof = found.rows[0]
-  if (found.rows.length !== 1 || !proof || proof.eventSequence !== event.sequence || proof.stepTaskId !== scope.rootTaskId
+  if (found.rows.length !== 1 || !proof || proof.eventSequence !== sequence.toString() || proof.stepTaskId !== scope.rootTaskId
     || Number(proof.stepAttempt) !== 1 || count(proof.receiptCount) !== 1 || count(proof.eventOutboxCount) !== 1
     || !validReceipt({ ...proof, receiptEventId: event.id, receiptSequence: event.sequence, planFingerprint: fingerprint }, scope, bindings, true)) invalid()
   const seen = new Set<string>()

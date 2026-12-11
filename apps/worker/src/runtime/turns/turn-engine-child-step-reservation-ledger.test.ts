@@ -77,7 +77,27 @@ describe("durable child attempt reservations", () => {
       [{ taskId: "child-1", nodeKey: "scout-node", policy: CHILD_STEP_RESERVATION_POLICY }])).resolves.toBeUndefined()
     expect(f.query).toHaveBeenCalledTimes(4)
     expect(f.query.mock.calls[0]?.[0]).toContain(`graphItem."content" = event."payload"->'item'->'content'`)
+    expect(f.query.mock.calls[0]?.[0]).toContain(`event."sequence" = $6::bigint`)
+    expect(f.query.mock.calls[0]?.[1]?.[5]).toBe("1")
     expect(f.query.mock.calls[3]?.[0]).toContain('INSERT INTO "agent_child_step_reservations"')
+  })
+
+  it.each(["0", "01", "9223372036854775808", "18446744073709551615"])("rejects unsafe receipt event sequence %s before the proof query", async sequence => {
+    const f = initialReceiptClient(initialReceiptContent())
+    await expect(recordInitialChildStepReservations(f.queryable, scope, { id: "plan-receipt", sequence }, "plan-step", "a".repeat(64), [
+      { taskId: "child-1", nodeKey: "scout-node", policy: CHILD_STEP_RESERVATION_POLICY },
+    ])).rejects.toThrow("root_child_step_reservation_history_invalid")
+    expect(f.query).not.toHaveBeenCalled()
+  })
+
+  it("rejects a valid bigint sequence that differs from the durable plan event", async () => {
+    const f = initialReceiptClient(initialReceiptContent())
+    await expect(recordInitialChildStepReservations(f.queryable, scope, { id: "plan-receipt", sequence: "2" }, "plan-step", "a".repeat(64), [
+      { taskId: "child-1", nodeKey: "scout-node", policy: CHILD_STEP_RESERVATION_POLICY },
+    ])).rejects.toThrow("root_child_step_reservation_history_invalid")
+    expect(f.query.mock.calls[0]?.[0]).toContain(`event."sequence" = $6::bigint`)
+    expect(f.query.mock.calls[0]?.[1]?.[5]).toBe("2")
+    expect(f.query.mock.calls.some(([sql]) => String(sql).includes('INSERT INTO "agent_child_step_reservations"'))).toBe(false)
   })
 
   it.each([

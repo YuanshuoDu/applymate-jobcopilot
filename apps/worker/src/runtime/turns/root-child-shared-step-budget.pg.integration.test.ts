@@ -509,7 +509,8 @@ async function createDirectChildren(value: Fixture, count: number): Promise<stri
 }
 
 function planInput(value: Fixture, nodes: TaskGraphScheduleInput["proposal"]["nodes"] = [
-  { key: "planned-scout", templateId: "scout", goal: "Search for current roles", successCriteria: ["Persist relevant results"], dependsOn: [] },
+  { key: "planned-scout", templateId: "scout", goal: "Search for current roles", successCriteria: ["Persist relevant results"], dependsOn: [],
+    verification: TYPED_SCOUT_VERIFICATION },
 ]): TaskGraphScheduleInput {
   return {
     scope: {

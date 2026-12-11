@@ -5,6 +5,10 @@ import { Queue } from "bullmq"
 import { Redis } from "ioredis"
 import { Pool } from "pg"
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
+import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, validateTaskGraphVerificationContract } from "../planning/task-graph-verification.js"
+import { TASK_GRAPH_TEMPLATES } from "../subagents/task-graph-template-definitions.js"
+import { TASK_GRAPH_ITEM_TYPE, parseTaskGraphSnapshot, taskGraphItemId, taskGraphProposalKey } from "../subagents/task-graph-snapshot.js"
+import { CHILD_STEP_RESERVATION_POLICY, taskGraphChildStepReservationPolicy } from "./turn-engine-child-step-reservation-ledger.js"
 import { redactJobReadOutput } from "../tools/job-read-output-redaction.js"
 import { ROOT_CHILD_STEP_BUDGET_ENABLED_ENV, readRootStepReservations } from "./turn-engine-root-step-reservations.js"
 import { rootBudgetWaitCandidateStepId } from "../subagents/root-budget-wait-protocol.js"
@@ -26,6 +30,11 @@ type WaitSnapshot = { waitId: string; waitStepId: string; rootTaskId: string; ch
 type TestPausableQueue = { isPaused(): Promise<boolean>; pause(): Promise<unknown>; resume(): Promise<unknown> }
 type PauseOwnership = { mayBePausedByTest: boolean }
 type FixtureDiagnosticSource = Pick<WorkerChild, "output" | "errors">
+type JsonRecord = Record<string, unknown>
+
+function jsonRecord(value: unknown): JsonRecord | null {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as JsonRecord : null
+}
 
 describe("Root budget disposable search fixture redaction", () => {
   it("preserves a bare UUIDv4 Job ID in the production jobs.search redactor", () => {
@@ -342,6 +351,119 @@ async function waitForPersistedWait(ids: FixtureIds, timeoutMs: number): Promise
   throw new Error("Timed out waiting for the durable Root Wait, parked Step, and queued child")
 }
 
+async function assertAcceptedScoutPlanReceipt(pool: Pool, ids: FixtureIds, rootTaskId: string): Promise<void> {
+  const itemId = taskGraphItemId(rootTaskId)
+  const proposalKey = taskGraphProposalKey(rootTaskId, 0)
+  if (!proposalKey) throw new Error("Root budget fixture plan idempotency key unavailable")
+  const events = await pool.query<{ id: string; sequence: string; type: string; actor: string; itemId: string;
+    taskId: string; causationId: string | null; idempotencyKey: string | null; payload: unknown; eventOutboxCount: string }>(
+    `SELECT event."id", event."sequence"::text AS "sequence", event."type", event."actor", event."itemId",
+        event."taskId", event."causationId", event."idempotencyKey", event."payload",
+        (SELECT COUNT(*)::text FROM "agent_outbox" AS outbox WHERE outbox."topic" = 'agent.session.event'
+          AND outbox."aggregateId" = event."sessionId" AND outbox."idempotencyKey" = 'agent-event:' || event."id") AS "eventOutboxCount"
+      FROM "agent_events" AS event
+      JOIN "agent_sessions" AS session ON session."id" = event."sessionId" AND session."userId" = $3
+      JOIN "agent_turns" AS turn ON turn."id" = event."turnId" AND turn."sessionId" = event."sessionId"
+        AND turn."userId" = $3 AND turn."rootTaskId" = $4
+      JOIN "agent_items" AS item ON item."id" = event."itemId" AND item."sessionId" = event."sessionId"
+        AND item."turnId" = event."turnId" AND item."taskId" = $4 AND item."type" = $7 AND item."revision" = 1
+        AND item."stepId" = event."causationId" AND item."content" = event."payload"->'item'->'content'
+      JOIN "agent_steps" AS step ON step."id" = event."causationId" AND step."sessionId" = event."sessionId"
+        AND step."turnId" = event."turnId" AND step."taskId" = $4 AND step."attempt" = 1
+      WHERE event."sessionId" = $1 AND event."turnId" = $2 AND event."itemId" = $5 AND event."taskId" = $4
+        AND event."idempotencyKey" = $6 AND event."type" = 'item.started' AND event."actor" = 'orchestrator'
+        AND event."payload"->>'kind' = 'proposal' AND event."payload"->'receipt'->>'status' = 'accepted'
+        AND event."payload"->'receipt'->>'revision' = '1'`,
+    [ids.sessionId, ids.turnId, ids.userId, rootTaskId, itemId, proposalKey, TASK_GRAPH_ITEM_TYPE])
+  expect(events.rows).toHaveLength(1)
+  const event = events.rows[0]!
+  expect(event.eventOutboxCount).toBe("1")
+  expect(event.type).toBe("item.started")
+  expect(event.actor).toBe("orchestrator")
+  expect(event.itemId).toBe(itemId)
+  expect(event.taskId).toBe(rootTaskId)
+  expect(event.idempotencyKey).toBe(proposalKey)
+  expect(event.causationId).toBeTruthy()
+
+  const toolReceipts = await pool.query<{ callId: string; callContent: unknown; resultContent: unknown }>(
+    `SELECT call."id" AS "callId", call."content" AS "callContent", result."content" AS "resultContent"
+      FROM "agent_items" AS call
+      JOIN "agent_items" AS result ON result."sessionId" = call."sessionId" AND result."turnId" = call."turnId"
+        AND result."taskId" = call."taskId" AND result."stepId" = call."stepId" AND result."type" = 'tool_result'
+        AND result."status" = 'completed' AND result."content"->>'toolCallId' = call."content"->>'toolCallId'
+      WHERE call."sessionId" = $1 AND call."turnId" = $2 AND call."taskId" = $3 AND call."stepId" = $4
+        AND call."type" = 'tool_call' AND call."status" = 'completed'
+        AND call."content"->>'toolName' = 'agent.plan' AND call."content"->>'toolVersion' = '1'
+        AND call."content"->>'status' = 'completed' AND call."content"->'errorCode' = 'null'::jsonb
+        AND result."content"->'errorCode' = 'null'::jsonb
+        AND result."content"->'output'->>'status' = 'accepted' AND result."content"->'output'->>'revision' = '1'`,
+    [ids.sessionId, ids.turnId, rootTaskId, event.causationId])
+  expect(toolReceipts.rows).toHaveLength(1)
+  const callContent = jsonRecord(toolReceipts.rows[0]?.callContent)
+  const resultContent = jsonRecord(toolReceipts.rows[0]?.resultContent)
+  const toolOutput = jsonRecord(resultContent?.output)
+  expect(callContent?.toolCallId).toBeTruthy()
+  expect(toolOutput).toMatchObject({ status: "accepted", revision: 1 })
+  const toolNodes = Array.isArray(toolOutput?.nodes) ? toolOutput.nodes : []
+  expect(toolNodes).toHaveLength(1)
+  const toolNode = jsonRecord(toolNodes[0])
+  expect(toolNode).toMatchObject({ key: "restart-child", status: "queued" })
+  expect(typeof toolNode?.taskId).toBe("string")
+  expect(toolOutput?.readyTaskIds).toEqual([toolNode?.taskId])
+
+  const payload = jsonRecord(event.payload)
+  const item = jsonRecord(payload?.item)
+  const receipt = jsonRecord(payload?.receipt)
+  expect(payload).toMatchObject({ kind: "proposal", revision: 1 })
+  expect(payload?.fingerprint).toMatch(/^[0-9a-f]{64}$/)
+  expect(item).toMatchObject({ id: itemId, sessionId: ids.sessionId, turnId: ids.turnId, taskId: rootTaskId,
+    type: TASK_GRAPH_ITEM_TYPE, revision: 1, stepId: event.causationId })
+  expect(receipt).toMatchObject({ status: "accepted", revision: 1 })
+
+  const graph = parseTaskGraphSnapshot(item?.content)
+  expect(graph.nodes).toHaveLength(1)
+  const node = graph.nodes[0]!
+  expect(node.taskId).toBe(toolNode?.taskId)
+  expect(node).toMatchObject({ key: "restart-child", templateId: "scout", goal: "Produce a deterministic child result",
+    verificationDisposition: "typed" })
+  expect(node.verification?.schemaVersion).toBe(TASK_GRAPH_VERIFICATION_SCHEMA_VERSION)
+  expect(validateTaskGraphVerificationContract(node.verification, "scout").ok).toBe(true)
+  expect(taskGraphChildStepReservationPolicy(node.templateId, TASK_GRAPH_TEMPLATES.scout, node)).toBe(CHILD_STEP_RESERVATION_POLICY)
+  expect(node.registeredScoutEnvelope).toMatchObject({ role: TASK_GRAPH_TEMPLATES.scout.role,
+    taskType: TASK_GRAPH_TEMPLATES.scout.taskType, expectedOutputSchema: TASK_GRAPH_TEMPLATES.scout.expectedOutputSchema,
+    allowedActions: [...TASK_GRAPH_TEMPLATES.scout.allowedActions] })
+  expect(receipt?.nodes).toMatchObject([{ key: node.key, taskId: node.taskId, status: "queued" }])
+  expect(receipt?.readyTaskIds).toEqual([node.taskId])
+
+  const persisted = await pool.query<{ status: string; attemptCount: number; role: string; taskType: string; allowedActions: unknown;
+    parentTaskId: string; rootTaskId: string; attempt: number; policyVersion: number; policy: string; reservedSteps: number;
+    state: string; receiptEventId: string; receiptSequence: string; graphItemId: string; graphRevision: number;
+    nodeKey: string; planStepId: string; planFingerprint: string; dispatchOutboxCount: string }>(
+    `SELECT task."status", task."attemptCount", task."role", task."taskType", task."allowedActions",
+        task."parentTaskId", task."rootTaskId", reservation."attempt", reservation."policyVersion", reservation."policy",
+        reservation."reservedSteps", reservation."state", reservation."receiptEventId", reservation."receiptSequence"::text AS "receiptSequence",
+        reservation."graphItemId", reservation."graphRevision", reservation."nodeKey", reservation."planStepId", reservation."planFingerprint",
+        (SELECT COUNT(*)::text FROM "agent_outbox" AS outbox WHERE outbox."topic" = 'agent.subagent.dispatch'
+          AND outbox."aggregateId" = task."sessionId" AND outbox."idempotencyKey" = 'subagent-dispatch:' || task."id"
+          AND outbox."payload"->>'taskId' = task."id" AND outbox."payload"->>'rootTaskId' = task."rootTaskId") AS "dispatchOutboxCount"
+      FROM "sub_agent_tasks" AS task
+      JOIN "agent_sessions" AS session ON session."id" = task."sessionId" AND session."userId" = $2
+      JOIN "agent_turns" AS turn ON turn."id" = task."turnId" AND turn."sessionId" = task."sessionId"
+        AND turn."userId" = $2 AND turn."rootTaskId" = $5
+      JOIN "agent_child_step_reservations" AS reservation ON reservation."taskId" = task."id"
+        AND reservation."userId" = session."userId" AND reservation."sessionId" = task."sessionId"
+        AND reservation."turnId" = task."turnId" AND reservation."rootTaskId" = task."rootTaskId"
+      WHERE task."id" = $1 AND task."sessionId" = $3 AND task."turnId" = $4
+        AND task."parentTaskId" = $5 AND task."rootTaskId" = $5 AND reservation."userId" = $2 AND reservation."attempt" = 1`,
+    [node.taskId, ids.userId, ids.sessionId, ids.turnId, rootTaskId])
+  expect(persisted.rows).toHaveLength(1)
+  expect(persisted.rows[0]).toMatchObject({ status: "queued", attemptCount: 0, role: "scout", taskType: "job_discovery",
+    allowedActions: [...TASK_GRAPH_TEMPLATES.scout.allowedActions], parentTaskId: rootTaskId, rootTaskId, attempt: 1, policyVersion: 1,
+    policy: CHILD_STEP_RESERVATION_POLICY, reservedSteps: 2, state: "reserved", receiptEventId: event.id,
+    receiptSequence: event.sequence, graphItemId: itemId, graphRevision: 1, nodeKey: node.key, planStepId: event.causationId,
+    planFingerprint: payload?.fingerprint, dispatchOutboxCount: "1" })
+}
+
 async function removeFixtureQueueJobs(queue: Queue<Record<string, unknown>>, ids: FixtureIds): Promise<void> {
   if (!ids.turnId) return
   const jobs = await queue.getJobs(["waiting", "active", "delayed", "paused", "failed", "completed"], 0, 1_000)
@@ -460,6 +582,7 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
         WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3`, [ids.turnId, ids.sessionId, ids.userId])
       expect(root.rows).toHaveLength(1)
       expect(root.rows[0]?.rootTaskId).toBeTruthy()
+      await assertAcceptedScoutPlanReceipt(pool!, ids, root.rows[0]!.rootTaskId!)
       const preWaitClient = await pool!.connect()
       let preWaitBudget: Awaited<ReturnType<typeof readRootStepReservations>> | undefined
       try {
