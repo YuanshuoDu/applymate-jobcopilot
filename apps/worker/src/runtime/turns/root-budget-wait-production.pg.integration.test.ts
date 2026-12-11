@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto"
 import { createRequire } from "node:module"
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest"
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest"
+import { Queue } from "bullmq"
+import { Redis } from "ioredis"
 import { Pool, type PoolClient } from "pg"
 import type { RepositoryJsonValue, TenantScope } from "@jobcopilot/agent-protocol"
 import type { ModelAdapter, ModelCapabilityProfile } from "@jobcopilot/agent-model"
@@ -23,13 +25,16 @@ import { buildCognitiveActionAgenda } from "./cognitive-action-agenda.js"
 import { COGNITIVE_AGENDA_EVENT_TYPE, cognitiveAgendaReceiptIdempotencyKey } from "./cognitive-agenda-receipt.js"
 import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION } from "../planning/task-graph-verification-contract.js"
 import { reconcilePendingSessionControls } from "../session-control/pause-recovery.js"
-import { claimTurnLease, releaseTurnLease, type TurnLease } from "./lease.js"
+import { claimTurnLease, releaseTurnLease, type TurnJobPayload, type TurnLease } from "./lease.js"
 import { createPgTurnEngineStore } from "./turn-engine-store.js"
 import { buildModelRequest } from "./turn-engine-messages.js"
 import { toRepositoryJson } from "./turn-engine-types.js"
 import { ROOT_CHILD_STEP_BUDGET_ENABLED_ENV } from "./turn-engine-root-step-reservations.js"
+import { dispatchPendingTurnOutbox, TURN_DISPATCH_TOPIC, turnJobId } from "./recovery-scanner.js"
+import { RUNNABLE_SESSION } from "../session-gate.js"
 
 const DATABASE_NAME = "applymate_agent_brain_ci"
+const RUN_REDIS_INTEGRATION = process.env.RUN_AGENT_TURN_REDIS_INTEGRATION === "1"
 // Invoke the production resolver transaction directly; this does not exercise bootstrap scanner wiring.
 const PROFILE: ModelCapabilityProfile = {
   provider: "fixture", model: "fixture-model", nativeTools: false, structuredOutput: false, streaming: true,
@@ -74,8 +79,26 @@ function disposableDatabaseUrl(): string | null {
   return value
 }
 
+function dedicatedRedisUrl(): string | null {
+  if (!RUN_REDIS_INTEGRATION) return null
+  if (process.env.AGENT_TURN_REDIS_TEST_DISPOSABLE !== "true") {
+    throw new Error("Root budget Wait dispatch acceptance requires an explicitly disposable Redis service")
+  }
+  const value = process.env.AGENT_TURN_REDIS_TEST_URL
+  if (!value) throw new Error("AGENT_TURN_REDIS_TEST_URL is required when the Redis integration gate is enabled")
+  const url = new URL(value)
+  if (url.protocol !== "redis:" || !["127.0.0.1", "localhost", "::1"].includes(url.hostname)
+    || url.port !== "6379" || url.pathname !== "/15" || url.username !== "" || url.password !== ""
+    || url.search !== "" || url.hash !== "") {
+    throw new Error("Root budget Wait dispatch acceptance accepts only a disposable loopback Redis DB 15 URL")
+  }
+  return value
+}
+
 const databaseUrl = disposableDatabaseUrl()
+const redisUrl = dedicatedRedisUrl()
 const describePg = databaseUrl ? describe : describe.skip
+const itWithRedis = redisUrl ? it : it.skip
 let pool: Pool | undefined
 let fixture: Fixture | undefined
 
@@ -98,7 +121,7 @@ describePg("Root budget Wait production transactions on disposable PostgreSQL", 
     fixture = undefined
   })
 
-  it("pause wins the Session row-lock queue, defers dispatch, and duplicate resume dispatches once", async () => {
+  itWithRedis("pause wins the Session row-lock queue, defers dispatch, and duplicate resume dispatches once", async () => {
     fixture = await createWaitFixture(pool!)
     await finishChild(pool!, fixture)
     const pauseApplicationName = namedApplication(fixture.suffix, "pause")
@@ -107,6 +130,10 @@ describePg("Root budget Wait production transactions on disposable PostgreSQL", 
     const resolverPool = createNamedPool(databaseUrl!, resolverApplicationName)
     let barrier: SessionRowBarrier | undefined
     let barrierReleased = false
+    let dispatchRedis: Redis | undefined
+    let dispatchQueue: Queue<TurnJobPayload> | undefined
+    let dispatchJobId: string | undefined
+    let turnQueueMocked = false
     const pending: Promise<unknown>[] = []
     try {
       barrier = await holdSessionRow(pool!, fixture)
@@ -155,6 +182,40 @@ describePg("Root budget Wait production transactions on disposable PostgreSQL", 
       expect(postResumeRepeat).toMatchObject({ waitId: fixture.waitId, status: "ready", dispatched: false })
       expect(await turnDispatchCount(pool!, fixture)).toBe(1)
 
+      const dispatchRows = await readTurnDispatchRows(pool!, fixture)
+      expect(dispatchRows).toHaveLength(1)
+      const dispatchRow = dispatchRows[0]!
+      expect(dispatchRow).toMatchObject({ topic: TURN_DISPATCH_TOPIC, aggregateId: fixture.sessionId,
+        idempotencyKey: `turn-dispatch:${fixture.turnId}`, attemptCount: 0, publishedAt: null, lastError: null,
+        payload: { turnId: fixture.turnId, sessionId: fixture.sessionId, ownerId: `root-budget-wait:${fixture.waitId}` } })
+      const eligibleRows = await readEligiblePendingTurnDispatches(pool!)
+      expect(eligibleRows).toEqual([{ id: dispatchRow.id, aggregateId: fixture.sessionId,
+        payload: { turnId: fixture.turnId, sessionId: fixture.sessionId, ownerId: `root-budget-wait:${fixture.waitId}` } }])
+
+      dispatchRedis = await connectDisposableRedis(redisUrl!)
+      vi.doMock("../../redis.js", () => ({ redisConnection: dispatchRedis!, redisCommandConnection: dispatchRedis!,
+        closeSharedRedisConnections: async () => undefined }))
+      turnQueueMocked = true
+      const { TURN_QUEUE_NAME } = await import("./turn-queue.js")
+      dispatchQueue = new Queue<TurnJobPayload>(TURN_QUEUE_NAME, { connection: dispatchRedis, skipVersionCheck: true })
+      await dispatchQueue.waitUntilReady()
+      dispatchJobId = turnJobId(fixture.turnId, 0)
+      expect(await dispatchQueue.getJob(dispatchJobId)).toBeUndefined()
+      await expect(dispatchPendingTurnOutbox(pool!, dispatchQueue, 1)).resolves.toBe(1)
+
+      const publishedRows = await readTurnDispatchRows(pool!, fixture)
+      expect(publishedRows).toHaveLength(1)
+      expect(publishedRows[0]).toMatchObject({ id: dispatchRow.id, topic: TURN_DISPATCH_TOPIC, aggregateId: fixture.sessionId,
+        idempotencyKey: `turn-dispatch:${fixture.turnId}`, attemptCount: 1, publishedAt: expect.any(Date), lastError: null,
+        payload: { turnId: fixture.turnId, sessionId: fixture.sessionId, ownerId: `root-budget-wait:${fixture.waitId}` } })
+      const publishedJob = await dispatchQueue.getJob(dispatchJobId)
+      expect(publishedJob).toBeDefined()
+      expect(publishedJob?.name).toBe("turn")
+      expect(publishedJob?.data).toEqual({ turnId: fixture.turnId, sessionId: fixture.sessionId,
+        ownerId: `root-budget-wait:${fixture.waitId}` })
+      expect(publishedJob?.opts.attempts).toBe(5)
+      await expect(publishedJob?.getState()).resolves.toBe("waiting")
+
       const resumedLease = await claimTurnLease(pool!, { turnId: fixture.turnId, sessionId: fixture.sessionId,
         ownerId: `root-budget-wait:${fixture.waitId}` })
       const roots = createPgRootTaskStore(pool! as unknown as PgSubagentPool)
@@ -200,6 +261,12 @@ describePg("Root budget Wait production transactions on disposable PostgreSQL", 
     } finally {
       if (barrier && !barrierReleased) await releaseSessionRow(barrier)
       await Promise.allSettled(pending)
+      if (dispatchQueue && dispatchJobId) {
+        await dispatchQueue.getJob(dispatchJobId).then(job => job?.remove()).catch(() => undefined)
+      }
+      await dispatchQueue?.close().catch(() => undefined)
+      if (turnQueueMocked) vi.doUnmock("../../redis.js")
+      if (dispatchRedis && dispatchRedis.status !== "end") await dispatchRedis.quit().catch(() => dispatchRedis?.disconnect())
       await resolverPool.end()
       await web.prisma.$disconnect()
     }
@@ -320,6 +387,42 @@ async function createWebServices(connectionString: string, applicationName: stri
     }
   } catch (error: unknown) {
     await prisma.$disconnect()
+    throw error
+  }
+}
+
+type TurnDispatchRow = { id: string; topic: string; aggregateId: string; idempotencyKey: string; payload: unknown;
+  publishedAt: Date | null; attemptCount: number; lastError: string | null }
+
+async function readTurnDispatchRows(database: Pool, value: Fixture): Promise<TurnDispatchRow[]> {
+  return (await database.query<TurnDispatchRow>(`SELECT "id", "topic", "aggregateId", "idempotencyKey", "payload",
+    "publishedAt", "attemptCount", "lastError" FROM "agent_outbox"
+    WHERE "aggregateId" = $1 AND "topic" = $2 AND "idempotencyKey" = $3`,
+  [value.sessionId, TURN_DISPATCH_TOPIC, `turn-dispatch:${value.turnId}`])).rows
+}
+
+async function readEligiblePendingTurnDispatches(database: Pool): Promise<Array<{ id: string; aggregateId: string; payload: unknown }>> {
+  return (await database.query<{ id: string; aggregateId: string; payload: unknown }>(`SELECT dispatch."id", dispatch."aggregateId", dispatch."payload"
+    FROM "agent_outbox" AS dispatch JOIN "agent_sessions" AS session
+      ON session."id" = dispatch."aggregateId" AND ${RUNNABLE_SESSION}
+    WHERE dispatch."topic" = $1 AND dispatch."publishedAt" IS NULL
+      AND NOT EXISTS (SELECT 1 FROM "agent_turns" AS heldTurn JOIN "agent_sessions" AS heldSession
+        ON heldSession."id" = heldTurn."sessionId" AND heldSession."userId" = heldTurn."userId"
+        WHERE heldTurn."id" = dispatch."payload"->>'turnId' AND heldTurn."sessionId" = dispatch."payload"->>'sessionId'
+          AND heldSession."id" = dispatch."aggregateId" AND heldTurn."source" = 'automation'
+          AND (heldTurn."executionMode" IS NULL OR heldTurn."executionMode" = 'legacy_pipeline_adapter'))
+    ORDER BY dispatch."createdAt" ASC, dispatch."id" ASC LIMIT 2`, [TURN_DISPATCH_TOPIC])).rows
+}
+
+async function connectDisposableRedis(url: string): Promise<Redis> {
+  const redis = new Redis(url, { lazyConnect: true, maxRetriesPerRequest: null, enableReadyCheck: false,
+    connectTimeout: 2_000, retryStrategy: attempt => attempt > 3 ? null : 100 })
+  try {
+    await redis.connect()
+    await redis.ping()
+    return redis
+  } catch (error: unknown) {
+    redis.disconnect()
     throw error
   }
 }
