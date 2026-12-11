@@ -11,6 +11,8 @@ import { taskGraphItemId } from "./task-graph-snapshot.js"
 import { createScheduledGatePrepareFixture } from "./scheduled-gate-prepare-pg-runner.fixture.js"
 import { createScheduledGateChildExecutor } from "./scheduled-gate-child-runtime.js"
 import { scheduledGateCandidateSetDigest, SCHEDULED_GATE_OUTPUT_SCHEMA, SCHEDULED_GATE_ROLE, SCHEDULED_GATE_TASK_TYPE } from "./scheduled-gate-contract.js"
+import { scheduledGateRegistrationReceiptKey } from "./scheduled-gate-registration-receipt.js"
+import { scheduledTaskGraphContinuationKey } from "./scheduled-pipeline-handoff.js"
 import { PgSubagentTaskStore } from "./pg-store.js"
 import { policyFromTask } from "./manager-task-scope.js"
 import type { SubagentLease } from "./types.js"
@@ -316,24 +318,46 @@ describePg("durable Wait create capability on the migrated PostgreSQL schema", (
       await insertForeignGateTarget({ userId: fixture.ids.userId, sessionId: foreignSessionId, turnId: foreignTurnId,
         rootTaskId: foreignSessionRootId, gateTaskId: foreignSessionGateId, createSession: true })
       const graphItemId = taskGraphItemId(fixture.ids.rootTaskId)
-      const registration = await admin!.query<{ id: string }>(`SELECT "id" FROM "agent_events" WHERE "sessionId"=$1 AND "turnId"=$2
+      const registration = await admin!.query<{ id: string; payload: unknown; correlationId: string }>(`SELECT "id", "payload", "correlationId" FROM "agent_events" WHERE "sessionId"=$1 AND "turnId"=$2
         AND "type"='agent.plan.scheduled_gate_binding' AND "payload"->>'gateTaskId'=$3`, [fixture.ids.sessionId, fixture.ids.turnId, gateTaskId])
       const graphEvent = await admin!.query<{ id: string }>(`SELECT "id" FROM "agent_events" WHERE "sessionId"=$1 AND "turnId"=$2
         AND "itemId"=$3 AND "taskId"=$4 AND "type"='task_graph.lifecycle' ORDER BY "sequence" LIMIT 1`,
       [fixture.ids.sessionId, fixture.ids.turnId, graphItemId, fixture.ids.rootTaskId])
       if (registration.rows.length !== 1 || graphEvent.rows.length !== 1) throw new Error("wait_gate_fixture_root_event_missing")
-      const orphanEventId = randomUUID(), foreignRootEventId = randomUUID(), foreignSessionEventId = randomUUID()
+      const orphanEventId = randomUUID(), foreignRootEventId = randomUUID(), foreignRootRegistrationEventId = randomUUID()
+      const wrongRootForScopedGateEventId = randomUUID(), foreignSessionEventId = randomUUID()
       const sequence = await admin!.query<{ value: string }>(`SELECT COALESCE(MAX("sequence"),0)::bigint+1 AS value FROM "agent_events" WHERE "turnId"=$1`,
         [fixture.ids.turnId])
       const nextSequence = BigInt(sequence.rows[0]?.value ?? "0")
       const payload = JSON.stringify({ kind: "proposal", content: {} })
       const insertEvent = async (id: string, sessionId: string, turnId: string, itemId: string | null, taskId: string | null,
-        eventSequence: string, type = "item.delta", actor = "assistant", eventPayload = payload) => admin!.query(`INSERT INTO "agent_events"
+        eventSequence: string, type = "item.delta", actor = "assistant", eventPayload = payload,
+        eventCorrelationId = `wait-gate-probe-${id}`, eventIdempotencyKey = `wait-gate-probe:${id}`) => admin!.query(`INSERT INTO "agent_events"
         ("id","sessionId","turnId","itemId","taskId","sequence","type","actor","correlationId","causationId","idempotencyKey","payload")
         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,NULL,$10,$11::jsonb)`,
-      [id, sessionId, turnId, itemId, taskId, eventSequence, type, actor, `wait-gate-probe-${id}`, `wait-gate-probe:${id}`, eventPayload])
+      [id, sessionId, turnId, itemId, taskId, eventSequence, type, actor, eventCorrelationId, eventIdempotencyKey, eventPayload])
       await insertEvent(orphanEventId, fixture.ids.sessionId, fixture.ids.turnId, graphItemId, `wait-orphan-task-${suffix}`, String(nextSequence))
       await insertEvent(foreignRootEventId, fixture.ids.sessionId, fixture.ids.turnId, graphItemId, foreignRootGateId, String(nextSequence + 1n))
+      const binding = registration.rows[0]?.payload
+      if (!binding || typeof binding !== "object" || Array.isArray(binding)) throw new Error("wait_gate_fixture_binding_invalid")
+      const bindingRecord = binding as Record<string, unknown>, bindingOwner = bindingRecord.owner
+      if (typeof bindingRecord.continuationKey !== "string" || !bindingOwner || typeof bindingOwner !== "object" || Array.isArray(bindingOwner)) {
+        throw new Error("wait_gate_fixture_binding_invalid")
+      }
+      const foreignRootOwner = { ...fixture.owner, rootTaskId: foreignRootId, rootAttemptCount: 1 }
+      const foreignRootContinuationKey = scheduledTaskGraphContinuationKey(foreignRootOwner, fixture.attestation,
+        fixture.executionOwner.executionId, fixture.executionOwner.executionAttemptCount)
+      const foreignOwnerReceipt = { ...(bindingOwner as Record<string, unknown>), rootTaskId: foreignRootId, rootAttemptCount: 1 }
+      const foreignRootBinding = JSON.stringify({ ...bindingRecord, continuationKey: foreignRootContinuationKey,
+        gateTaskId: foreignRootGateId, owner: foreignOwnerReceipt })
+      await insertEvent(foreignRootRegistrationEventId, fixture.ids.sessionId, fixture.ids.turnId, null, null,
+        String(nextSequence + 2n), "agent.plan.scheduled_gate_binding", "system", foreignRootBinding,
+        registration.rows[0]!.correlationId, scheduledGateRegistrationReceiptKey(foreignRootContinuationKey, foreignRootGateId))
+      const wrongRootForScopedGate = JSON.stringify({ ...bindingRecord, continuationKey: foreignRootContinuationKey,
+        owner: foreignOwnerReceipt })
+      await insertEvent(wrongRootForScopedGateEventId, fixture.ids.sessionId, fixture.ids.turnId, null, null,
+        String(nextSequence + 3n), "agent.plan.scheduled_gate_binding", "system", wrongRootForScopedGate,
+        registration.rows[0]!.correlationId, scheduledGateRegistrationReceiptKey(foreignRootContinuationKey, gateTaskId))
       await insertEvent(foreignSessionEventId, foreignSessionId, foreignTurnId, null, null, "1", "agent.plan.scheduled_gate_binding", "system",
         JSON.stringify({ schemaVersion: "agent-harness.v2.scheduled-taskgraph-gate-binding.v1", gateTaskId: foreignSessionGateId,
           owner: { userId: fixture.ids.userId, sessionId: foreignSessionId, turnId: foreignTurnId, rootTaskId: foreignSessionRootId } }))
@@ -352,13 +376,18 @@ describePg("durable Wait create capability on the migrated PostgreSQL schema", (
         if (!await invoke(viewClient, proof)) throw new Error("wait_gate_view_scope_not_created")
         await viewClient.query("SET LOCAL search_path TO applymate_durable_wait_create_read_v1, public, pg_temp")
         const rows = await viewClient.query<{ id: string }>(`SELECT "id" FROM applymate_durable_wait_create_read_v1.agent_events
-          WHERE "id"=ANY($1::text[])`, [[registration.rows[0]!.id, graphEvent.rows[0]!.id, orphanEventId, foreignRootEventId, foreignSessionEventId]])
+          WHERE "id"=ANY($1::text[])`, [[registration.rows[0]!.id, graphEvent.rows[0]!.id, orphanEventId, foreignRootEventId,
+          foreignRootRegistrationEventId, wrongRootForScopedGateEventId, foreignSessionEventId]])
         visible = new Set(rows.rows.map(row => row.id))
         await viewClient.query("ROLLBACK")
         viewOpen = false
       } finally { try { if (viewOpen) await viewClient.query("ROLLBACK") } finally { viewClient.release() } }
+      const removedNegativeBindings = await admin!.query(`DELETE FROM "agent_events" WHERE "id"=ANY($1::text[])`,
+        [[foreignRootRegistrationEventId, wrongRootForScopedGateEventId]])
+      if (removedNegativeBindings.rowCount !== 2) throw new Error("wait_gate_fixture_negative_binding_cleanup_failed")
       expect(visible.has(registration.rows[0]!.id) && visible.has(graphEvent.rows[0]!.id)).toBe(true)
-      expect(!visible.has(orphanEventId) && !visible.has(foreignRootEventId) && !visible.has(foreignSessionEventId)).toBe(true)
+      expect(!visible.has(orphanEventId) && !visible.has(foreignRootEventId) && !visible.has(foreignRootRegistrationEventId)
+        && !visible.has(wrongRootForScopedGateEventId) && !visible.has(foreignSessionEventId)).toBe(true)
 
       const create = createPgDurableWaitCreateCapability({ pool: capability!, lease: fixture.turnLease, key })
       const pending = await create(gateRequest, gate)
