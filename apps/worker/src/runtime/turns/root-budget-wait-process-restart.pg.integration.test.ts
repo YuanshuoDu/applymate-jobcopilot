@@ -5,6 +5,7 @@ import { Queue } from "bullmq"
 import { Redis } from "ioredis"
 import { Pool } from "pg"
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
+import { redactJobReadOutput } from "../tools/job-read-output-redaction.js"
 import { ROOT_CHILD_STEP_BUDGET_ENABLED_ENV, readRootStepReservations } from "./turn-engine-root-step-reservations.js"
 import { rootBudgetWaitCandidateStepId } from "../subagents/root-budget-wait-protocol.js"
 
@@ -25,6 +26,15 @@ type WaitSnapshot = { waitId: string; waitStepId: string; rootTaskId: string; ch
 type TestPausableQueue = { isPaused(): Promise<boolean>; pause(): Promise<unknown>; resume(): Promise<unknown> }
 type PauseOwnership = { mayBePausedByTest: boolean }
 type FixtureDiagnosticSource = Pick<WorkerChild, "output" | "errors">
+
+describe("Root budget disposable search fixture redaction", () => {
+  it("preserves a bare UUIDv4 Job ID in the production jobs.search redactor", () => {
+    const id = randomUUID()
+    const safe = redactJobReadOutput("jobs.search", { jobs: [{ id, source: "manual", url: null }], page: 1, hasMore: false })
+    expect(safe).not.toBe("[REDACTED]")
+    expect(safe).toMatchObject({ jobs: [{ id }] })
+  })
+})
 
 const FIXTURE_PROGRESS_MARKERS = new Map<string, string>([
   ["WORKER_READY one", "worker_ready_one"], ["WORKER_READY two", "worker_ready_two"],
@@ -405,7 +415,7 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
   it("restarts at a durable Root Wait, runs the real child lifecycle, binds one candidate, and dispatches once", async () => {
     const suffix = randomUUID()
     fixtureIds = { suffix, userId: `root-budget-restart-user-${suffix}`, sessionId: `root-budget-restart-session-${suffix}`,
-      jobId: `root-budget-restart-job-${suffix}` }
+      jobId: randomUUID() }
     const ids = fixtureIds
     let testFailure: unknown
     let hasTestFailure = false
