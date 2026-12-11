@@ -568,11 +568,12 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
       expect(acceptance.duplicate).toMatchObject({ turnId: acceptance.accepted.turnId, disposition: "duplicate" })
       ids.turnId = acceptance.accepted.turnId
 
-      // Configure only the accepted, still-queued disposable Turn before its first Worker claim.
+      // This witness needs five physical Steps: Root plan + Wait, two child Steps (search then consume its receipt), and Root wake/evaluation.
+      // Keep the accepted, still-queued disposable Turn bounded to that exact workload before its first Worker claim.
       const boundedTurn = await pool!.query(`UPDATE "agent_turns" SET "budgetSnapshot" = $4::jsonb
         WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3 AND "status" = 'queued'
           AND "leaseOwnerId" IS NULL AND "rootTaskId" IS NULL RETURNING "id"`,
-      [ids.turnId, ids.sessionId, ids.userId, JSON.stringify({ limits: { maxSteps: 4 } })])
+      [ids.turnId, ids.sessionId, ids.userId, JSON.stringify({ limits: { maxSteps: 5 } })])
       expect(boundedTurn.rowCount).toBe(1)
 
       const turns = await pool!.query<{ id: string; rootTaskId: string | null }>(`SELECT "id", "rootTaskId" FROM "agent_turns"
@@ -648,6 +649,13 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
       expect(final.rows[0]).toMatchObject({ turnStatus: "completed", rootStatus: "completed", childStatus: "completed",
         childAttemptCount: 1, waitStatus: "ready", waitStepStatus: "completed", candidateStatus: "completed" })
       expect(final.rows[0]?.consumedAt).toBeInstanceOf(Date)
+      const stepBudget = await pool!.query<{ maxSteps: number; stepCount: number }>(`SELECT
+          (turn."budgetSnapshot" #>> '{limits,maxSteps}')::int AS "maxSteps", COUNT(step."id")::int AS "stepCount"
+        FROM "agent_turns" AS turn
+        JOIN "agent_steps" AS step ON step."turnId" = turn."id"
+        WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3
+        GROUP BY turn."budgetSnapshot"`, [ids.turnId, ids.sessionId, ids.userId])
+      expect(stepBudget.rows).toEqual([{ maxSteps: 5, stepCount: 5 }])
 
       const binding = await pool!.query<{ waitId: string; stepId: string; inputThroughSequence: string; outcomeDigest: string; contextDigest: string }>(`SELECT "waitId", "stepId",
         "inputThroughSequence", "outcomeDigest", "contextDigest" FROM "agent_root_budget_wait_bindings"
