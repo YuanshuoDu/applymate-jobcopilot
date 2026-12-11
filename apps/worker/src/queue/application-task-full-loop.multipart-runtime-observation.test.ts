@@ -189,13 +189,13 @@ describe("multipart runtime failure observation", () => {
 
   it("reports only Fill admission and exact Root startStep stages", async () => {
     const emit = vi.fn(), failure = Object.assign(new Error("private step details"), { code: "persistence_conflict" })
-    const identity = { kind: "turn", userId: scope.userId, sessionId: scope.sessionId, turnId: scope.fillTurnId,
+    const owner = { kind: "turn", userId: scope.userId, sessionId: scope.sessionId, turnId: scope.fillTurnId,
       taskId: scope.rootTaskId, rootTaskId: scope.rootTaskId }
     const observe = await createObservation(emit)
     const createRuntime = async (_pool: unknown, options: ObservationRuntimeOptions) => ({
       execute: async () => {
         await options.applicationFillPreparationLoader("pool", lease)
-        try { await options.turnEngineStoreFactory?.().startStep?.({ identity }) } catch { /* Runtime owns the failure. */ }
+        try { await options.turnEngineStoreFactory?.().startStep?.({ owner }) } catch { /* Runtime owns the failure. */ }
         return { status: "failed", summary: "turn_execution_failed" }
       },
     })

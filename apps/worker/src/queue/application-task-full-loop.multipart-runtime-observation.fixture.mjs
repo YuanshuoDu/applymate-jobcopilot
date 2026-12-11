@@ -83,7 +83,7 @@ export function createMultipartRuntimeObservation({ expectedUserId, emit }) {
         const method = Reflect.get(targetStore, property, receiver)
         if (property !== "startStep" || typeof method !== "function") return method
         return async input => {
-          const owner = input?.identity
+          const owner = input?.owner
           const exact = target && owner?.kind === "turn" && owner.userId === target.userId
             && owner.sessionId === target.sessionId && owner.turnId === target.fillTurnId
             && owner.taskId === target.rootTaskId && owner.rootTaskId === target.rootTaskId
