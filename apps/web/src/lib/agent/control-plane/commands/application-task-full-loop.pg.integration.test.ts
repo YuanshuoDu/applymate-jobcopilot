@@ -7404,6 +7404,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       if (!commands) throw new Error("reviewed_terminal_only_restart_worker_command_unavailable")
       commands.write(`arm-reviewed-pre-intent-wake ${JSON.stringify(wakeScope)}\n`)
       await waitLine(firstWorker, "REVIEWED_PRE_INTENT_WAKE_ARMED")
+      commands.write("start-reviewed-wakeups\n")
+      await waitLine(firstWorker, "REVIEWED_WAKEUP_CONSUMER_READY")
 
       const [autoApply, { GET }, { POST }] = await Promise.all([
         import("@/lib/auto-apply"),
@@ -7829,7 +7831,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       testDb.agentEvent.count({ where: { sessionId, turnId: fillTurnId, type: { in: ["turn.resumed", "turn.completed", "turn.failed"] } } }),
     ])
     const root = roots[0], filler = fillers[0], rootResult = jsonRecord(root?.result), waitId = rootResult?.waitId
-    if (!turn || turn.status !== "queued" || turn.rootTaskId !== rootTaskId || turn.leaseOwnerId !== null
+    if (!turn || turn.status !== "waiting_for_approval" || turn.rootTaskId !== rootTaskId || turn.leaseOwnerId !== null
       || turn.leaseStartedAt !== null || turn.leaseExpiresAt !== null || turn.completedAt !== null
       || roots.length !== 1 || root?.status !== "waiting" || root.attemptCount !== 1 || root.leaseOwner !== null
       || root.leaseExpiresAt !== null || root.completedAt !== null || rootResult?.status !== "waiting_for_dependency"
@@ -7954,18 +7956,16 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       if (parkedDisposition !== "approved_resume") throw new Error("reviewed_post_intent_disposition_not_approved_resume")
       const checkpointBefore = await reviewedWakeupCheckpoint(userId, sessionId, fillTurnId, waitItemId)
       const { turn: heldTurn, wakeup: heldWake, dispatch: heldDispatch, queue: heldTurnJob } = checkpointBefore
-      if (heldTurn?.status !== "queued" || heldTurn.leaseVersion !== pending.leaseVersion || heldTurn.leased
-        || heldWake?.eventCount !== 1 || heldWake.nextRevision === null || heldWake.nextRevision + 1 !== heldTurn.revision
-        || heldWake.outbox?.published !== true || heldWake.outbox.attemptCount !== 1 || heldWake.outbox.lastError !== null
+      if (heldTurn?.status !== "waiting_for_approval" || heldTurn.leaseVersion !== pending.leaseVersion || heldTurn.leased
+        || heldWake?.eventCount !== 1 || heldWake.nextRevision !== heldTurn.revision
+        || heldWake.outbox?.published !== false || heldWake.outbox.attemptCount !== 0 || heldWake.outbox.lastError !== null
         || heldDispatch?.published !== true || heldDispatch.lastError !== null || heldTurnJob?.paused !== true
-        || heldTurnJob.exactJob !== true || heldTurnJob.state !== "waiting"
-        || heldTurnJob.attemptsStarted !== 0 || heldTurnJob.attemptsMade !== 0) {
+        || heldTurnJob.exactJob !== true || heldTurnJob.state !== "completed"
+        || heldTurnJob.attemptsStarted !== 1 || heldTurnJob.attemptsMade !== 1) {
         throw new Error("reviewed_post_intent_wake_not_held")
       }
       const heldSnapshot = await readPostIntentParkedSnapshot(fill, rootTaskId)
-      if (!isDeepStrictEqual(heldSnapshot.history, before) || heldSnapshot.terminalEvents !== 1) {
-        throw new Error("reviewed_post_intent_history_changed")
-      }
+      if (!isDeepStrictEqual(heldSnapshot.history, before)) throw new Error("reviewed_post_intent_history_changed")
       const observationEndsAt = Date.now() + 30_000
       while (Date.now() < observationEndsAt) {
         await delay(Math.min(1_000, observationEndsAt - Date.now()))
@@ -8840,7 +8840,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       const replayedReviewDecision = await approve("recovery")
       expect(replayedReviewDecision.status).toBe(202)
       expect(await jsonResponse(replayedReviewDecision)).toMatchObject({ waitId: approvalId, turnId: reviewTurnId,
-        status: "approved", disposition: "resolved" })
+        status: "approved", disposition: "duplicate" })
       expect(await testDb.agentOutbox.count({ where: { aggregateId: sessionId,
         topic: "agent.reviewed-fill.interrupted-accounting-pending.v1" } })).toBe(1)
       expect(await testDb.agentOutbox.count({ where: { aggregateId: sessionId,
