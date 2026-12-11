@@ -86,6 +86,7 @@ const SAFE_DIAGNOSTIC_ERROR_CODES = new Set([
   "turn_execution_failed",
   "provider_unavailable",
   "reviewed_application_review_denied",
+  "reviewed_source_tool_receipt_invalid",
   "model_execution_failed",
   "application_fill_state_invalid",
   "application_fill_binding_invalid",
@@ -291,6 +292,10 @@ function reviewedPreIntentCheckpointEvidence(error: unknown): string | null {
 }
 
 describe("completed Fill integration failure categories", () => {
+  it("keeps the fixed reviewed-source tool receipt failure category", () => {
+    expect(diagnosticMachineErrorCode("reviewed_source_tool_receipt_invalid")).toBe("reviewed_source_tool_receipt_invalid")
+  })
+
   it("retains only allowlisted machine failures", () => {
     expect(safeCompletedFillFailureCategory(new Error("reviewed_fill_failed:application_fill_state_invalid")))
       .toBe("application_fill_state_invalid")
