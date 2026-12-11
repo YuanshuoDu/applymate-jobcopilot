@@ -174,20 +174,24 @@ function uniquePlanCallAndResult(items: readonly PersistedRootToolItem[], rootTa
   const calls = items.filter(item => item.type === "tool_call").map(item => ({ item, content: plain(item.content) }))
     .filter(value => value.content?.toolName === "agent.plan" && value.content.toolCallId === toolCallId)
   expect(calls).toHaveLength(1)
-  if (calls.length !== 1 || !calls[0]?.content) throw new Error("Selected Job batch plan call identity was not unique")
+  const callEntry = calls[0]
+  if (calls.length !== 1 || !callEntry?.content) throw new Error("Selected Job batch plan call identity was not unique")
   const results = items.filter(item => item.type === "tool_result").map(item => ({ item, content: plain(item.content) }))
     .filter(value => value.content?.toolCallId === toolCallId)
   expect(results).toHaveLength(1)
-  if (results.length !== 1 || !results[0]?.content) throw new Error("Selected Job batch plan result identity was not unique")
-  const call = calls[0], result = results[0]
-  expect(call.item.taskId === rootTaskId).toBe(true)
-  expect(result.item.taskId === rootTaskId).toBe(true)
-  expect(typeof call.item.stepId).toBe("string")
-  expect(result.item.stepId === call.item.stepId).toBe(true)
-  expect(call.content.toolCallId === toolCallId).toBe(true)
-  expect(call.content.status).toBe(call.item.status)
-  expect(result.content.toolCallId === toolCallId).toBe(true)
-  return { call: call.content, callItem: call.item, result: result.content, resultItem: result.item }
+  const resultEntry = results[0]
+  if (results.length !== 1 || !resultEntry?.content) throw new Error("Selected Job batch plan result identity was not unique")
+  const call = callEntry.content, result = resultEntry.content
+  expect(callEntry.item.taskId === rootTaskId).toBe(true)
+  expect(resultEntry.item.taskId === rootTaskId).toBe(true)
+  expect(typeof callEntry.item.stepId).toBe("string")
+  expect(resultEntry.item.stepId === callEntry.item.stepId).toBe(true)
+  // Item status closes persistence; tool-call content status records execution outcome.
+  expect(callEntry.item.status).toBe("completed")
+  expect(resultEntry.item.status).toBe("completed")
+  expect(call.toolCallId === toolCallId).toBe(true)
+  expect(result.toolCallId === toolCallId).toBe(true)
+  return { call, callItem: callEntry.item, result, resultItem: resultEntry.item }
 }
 
 function expectPlanProposal(call: Record<string, unknown>, expectedRevision: number, expectedNodes: readonly ExpectedPlanNode[]) {
@@ -207,7 +211,7 @@ function expectPlanProposal(call: Record<string, unknown>, expectedRevision: num
 function expectRejectedPlanReceipt(pair: ReturnType<typeof uniquePlanCallAndResult>): void {
   expect(pair.call.status).toBe("failed")
   expect(pair.call.errorCode).toBe("selected_job_batch_plan_invalid")
-  expect(pair.resultItem.status).toBe("failed")
+  expect(pair.resultItem.status).toBe("completed")
   expect(pair.result.errorCode).toBe("selected_job_batch_plan_invalid")
   expect(plain(pair.result.output)).toMatchObject({ code: "selected_job_batch_plan_invalid" })
 }
