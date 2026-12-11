@@ -452,7 +452,17 @@ describe("Agent wakeup consumer", () => {
     expect(fake.turn).toMatchObject({ status: resumed ? "queued" : "waiting_for_approval" })
     expect(fake.dispatchRows()).toHaveLength(Number(resumed))
     expect(hasWrite(fake.calls)).toBe(resumed)
-    if (outcome === "deferred") expect(fake.rows.get("outbox_1")?.publishedAt).toBeNull()
+    if (outcome === "deferred") {
+      expect(fake.rows.get("outbox_1")?.publishedAt).toBeNull()
+      const sessionLock = fake.calls.findIndex(([sql]) => sql.includes('FROM "agent_sessions"')
+        && sql.includes('WHERE "id" = $1 FOR UPDATE'))
+      const turnLock = fake.calls.findIndex(([sql]) => sql.includes('FROM "agent_turns" AS turn')
+        && sql.includes("FOR UPDATE"))
+      const stopPauseFence = fake.calls.findIndex(([sql]) => sql.includes('AS "allowed"'))
+      expect(sessionLock).toBeGreaterThanOrEqual(0)
+      expect(turnLock).toBeGreaterThan(sessionLock)
+      expect(stopPauseFence).toBeGreaterThan(turnLock)
+    }
   })
 
   it("defers an exact parked submit without writing and paginates to an ordinary later wake", async () => {
