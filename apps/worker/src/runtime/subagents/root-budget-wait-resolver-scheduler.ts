@@ -1,13 +1,15 @@
 import { resolveRootBudgetWait } from "./root-budget-wait-resolver.js"
-import type { RootBudgetWaitPool } from "./root-budget-wait-db.js"
-import type { RootBudgetWaitDiscovery } from "./root-budget-wait-discovery-capability.js"
+import { RootBudgetWaitError, type RootBudgetWaitPool } from "./root-budget-wait-db.js"
+import type { RootBudgetWaitDiscovery, RootBudgetWaitDiscoveryFailure } from "./root-budget-wait-discovery-capability.js"
 const DEFAULT_BATCH = 25
 const MAX_BATCH = 100
 const DEFAULT_INTERVAL_MS = 5_000
 const MAX_INTERVAL_MS = 60_000
 export type RootBudgetWaitScanReport = Readonly<{
   status: "disabled" | "unavailable" | "busy" | "scanned"
-  errorCode: "root_budget_wait_scan_unavailable" | "root_budget_wait_scan_busy" | "root_budget_wait_scan_candidate_failed" | null
+  errorCode: "root_budget_wait_scan_unavailable" | "root_budget_wait_scan_busy" | "root_budget_wait_scan_candidate_failed"
+    | "root_budget_wait_scan_retry_handoff_unavailable" | "root_budget_wait_scan_retry_capacity_exhausted"
+    | "root_budget_wait_scan_unsupported_protocol" | null
   scanned: number
   resolved: number
   dispatched: number
@@ -34,7 +36,7 @@ const report = (status: RootBudgetWaitScanReport["status"], scanned = 0, resolve
 
 function optionsValid(options: RootBudgetWaitScanOptions): { batchSize: number; now: Date } {
   const batchSize = options.batchSize ?? DEFAULT_BATCH, now = options.now ?? new Date()
-  if (!Number.isSafeInteger(batchSize) || batchSize < 1 || batchSize > MAX_BATCH || !(now instanceof Date) || !Number.isFinite(now.getTime())) {
+  if (!Number.isSafeInteger(batchSize) || batchSize < 2 || batchSize > MAX_BATCH || !(now instanceof Date) || !Number.isFinite(now.getTime())) {
     throw new RangeError("Root budget wait scan options are invalid")
   }
   return { batchSize, now }
@@ -45,7 +47,7 @@ async function reconcile(pool: RootBudgetWaitPool, options: RootBudgetWaitScanOp
   const discovery = options.discovery
   if (!discovery) return report("unavailable")
   const { batchSize, now } = optionsValid(options)
-  let scanned = 0, resolved = 0, dispatched = 0, failed = 0
+  let scanned = 0, resolved = 0, dispatched = 0, failed = 0, unsupportedProtocol = false
   try {
     if (!await discovery.verify()) return report("unavailable")
     const page = await discovery.claimPage(batchSize)
@@ -57,14 +59,42 @@ async function reconcile(pool: RootBudgetWaitPool, options: RootBudgetWaitScanOp
     for (const candidate of page.candidates) {
       if (!await discovery.renewPage(token)) return report("busy", scanned, resolved, dispatched, failed)
       scanned += 1
+      if (candidate.protocolVersion !== 1) {
+        failed += 1
+        unsupportedProtocol = true
+        if (!await discovery.deferCandidate(token, candidate, "unsupported_protocol")) {
+          return report("unavailable", scanned, resolved, dispatched, failed, "root_budget_wait_scan_retry_handoff_unavailable")
+        }
+        continue
+      }
+      let result: Awaited<ReturnType<typeof resolve>>
       try {
-        const result = await resolve({ pool, userId: candidate.userId, sessionId: candidate.sessionId, waitId: candidate.waitId,
+        result = await resolve({ pool, userId: candidate.userId, sessionId: candidate.sessionId, waitId: candidate.waitId,
           now, expectedCandidate: candidate })
-        if (result.status !== "waiting") resolved += 1
-        if (result.dispatched) dispatched += 1
-      } catch { failed += 1 }
+      } catch (error: unknown) {
+        failed += 1
+        if (error instanceof RootBudgetWaitError && error.code === "wait_invalid") {
+          if (!await discovery.completeCandidate(token, candidate)) {
+            return report("unavailable", scanned, resolved, dispatched, failed, "root_budget_wait_scan_retry_handoff_unavailable")
+          }
+        } else {
+          const category: RootBudgetWaitDiscoveryFailure = error instanceof RootBudgetWaitError ? "resolver_error" : "resolver_uncertain"
+          if (!await discovery.deferCandidate(token, candidate, category)) {
+            return report("unavailable", scanned, resolved, dispatched, failed, "root_budget_wait_scan_retry_handoff_unavailable")
+          }
+        }
+        continue
+      }
+      if (result.status !== "waiting") resolved += 1
+      if (result.dispatched) dispatched += 1
+      if (!await discovery.completeCandidate(token, candidate)) {
+        return report("unavailable", scanned, resolved, dispatched, failed + 1, "root_budget_wait_scan_retry_handoff_unavailable")
+      }
     }
     if (!await discovery.acknowledgePage(token)) return report("unavailable", scanned, resolved, dispatched, failed + 1)
+    if (unsupportedProtocol) return report("scanned", scanned, resolved, dispatched, failed, "root_budget_wait_scan_unsupported_protocol")
+    if (page.capacityLimited) return report("scanned", scanned, resolved, dispatched, failed,
+      "root_budget_wait_scan_retry_capacity_exhausted")
     return report("scanned", scanned, resolved, dispatched, failed)
   } catch { return report("unavailable", scanned, resolved, dispatched, failed) }
 }

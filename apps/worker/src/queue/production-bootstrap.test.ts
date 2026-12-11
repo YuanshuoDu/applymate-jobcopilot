@@ -642,7 +642,8 @@ describe("production Worker bootstrap", () => {
     const scheduler = { runNow: vi.fn(async () => { events.push("resolver.run"); return result }),
       close: vi.fn(async () => { events.push("resolver.close") }) }
     const discovery: RootBudgetWaitDiscovery = { verify: vi.fn(async () => false), claimPage: vi.fn(async () => null),
-      renewPage: vi.fn(async () => false), acknowledgePage: vi.fn(async () => false) }
+      renewPage: vi.fn(async () => false), completeCandidate: vi.fn(async () => false), deferCandidate: vi.fn(async () => false),
+      acknowledgePage: vi.fn(async () => false) }
     const discoveryRuntime = { discovery, close: vi.fn(async () => { events.push("discovery.close") }) }
     let schedulerOptions: Parameters<typeof startRootBudgetWaitResolver>[1] | undefined
     const resolverFactory = vi.fn((_pool: Parameters<typeof startRootBudgetWaitResolver>[0], options: Parameters<typeof startRootBudgetWaitResolver>[1]) => {
@@ -680,7 +681,8 @@ describe("production Worker bootstrap", () => {
       close: vi.fn(async () => { events.push("resolver.close") }),
     }
     const discovery: RootBudgetWaitDiscovery = { verify: vi.fn(async () => true), claimPage: vi.fn(async () => null),
-      renewPage: vi.fn(async () => false), acknowledgePage: vi.fn(async () => false) }
+      renewPage: vi.fn(async () => false), completeCandidate: vi.fn(async () => false), deferCandidate: vi.fn(async () => false),
+      acknowledgePage: vi.fn(async () => false) }
     const discoveryRuntime = { discovery, close: vi.fn(async () => { events.push("discovery.close") }) }
     const resolverFactory = vi.fn(() => scheduler) as unknown as Parameters<typeof createProductionWorkerBootstrap>[0]["rootBudgetWaitResolverFactory"]
     const bootstrap = await createProductionWorkerBootstrap({

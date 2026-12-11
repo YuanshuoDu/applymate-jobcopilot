@@ -1574,6 +1574,12 @@ jobs:
             "rejects unsafe role attributes, membership paths, and direct table grants",
             "fails closed on function, policy, and Wait-table ownership drift",
             "rotates fair pages, serializes scanner claims, reclaims expired leases, and rejects stale tokens",
+            "durably defers a poison candidate before cursor acknowledgement and removes only a later successful retry",
+            "keeps new arrivals outside the frozen high-water cycle until the next bounded rotation",
+            "replays a durably deferred page after an uncertain handoff acknowledgement and cleans up on success",
+            "retains an unknown protocol in the durable retry queue without calling the v1 resolver",
+            "reports retry-capacity pressure without leaving an unacknowledgeable fresh page",
+            "reserves capacity for all fresh identities in a persisted lease across scanner reclaim",
           ])
           const suites = Array.isArray(report?.testResults) ? report.testResults : []
           const assertions = suites.length === 1 && basename(suites[0]?.name ?? "")
@@ -1588,7 +1594,7 @@ jobs:
             console.error("Restricted Root Wait discovery witnesses did not all execute and pass without skips.")
             process.exit(1)
           }
-          console.log("Verified all five restricted Root Wait discovery witnesses passed without skips.")
+          console.log("Verified all eleven restricted Root Wait discovery witnesses passed without skips.")
           NODE
   agent-native-v3-restart:
     name: Native v3 Objective history restart on disposable PostgreSQL and Redis

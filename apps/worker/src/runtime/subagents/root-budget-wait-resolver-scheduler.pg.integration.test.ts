@@ -67,12 +67,13 @@ async function seed(owner: "one" | "two", status: Seed["status"]): Promise<Seed>
 
 const token = "123e4567-e89b-42d3-a456-426614174000"
 function discovered(value: Seed): RootBudgetWaitDiscoveredCandidate {
-  return { waitId: value.waitId, userId: value.userId, sessionId: value.sessionId, turnId: value.turnId,
+  return { delivery: "fresh", protocolVersion: 1, waitId: value.waitId, userId: value.userId, sessionId: value.sessionId, turnId: value.turnId,
     rootTaskId: value.rootTaskId, stepId: value.waitStepId }
 }
 function discovery(candidates: readonly RootBudgetWaitDiscoveredCandidate[]): RootBudgetWaitDiscovery {
-  const page: RootBudgetWaitDiscoveryPage = { status: "claimed", leaseToken: token, candidates }
-  return { verify: async () => true, claimPage: async () => page, renewPage: async () => true, acknowledgePage: async () => true }
+  const page: RootBudgetWaitDiscoveryPage = { status: "claimed", capacityLimited: false, leaseToken: token, candidates }
+  return { verify: async () => true, claimPage: async () => page, renewPage: async () => true,
+    completeCandidate: async () => true, deferCandidate: async () => true, acknowledgePage: async () => true }
 }
 
 describePg("root budget wait resolver scheduler on disposable PostgreSQL", () => {
