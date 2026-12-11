@@ -21,6 +21,7 @@ import { taskGraphProposalKey } from "../subagents/task-graph-receipt-keys.js"
 import { buildCognitiveAgendaStepReceipt } from "./cognitive-agenda-progress-delta.js"
 import { buildCognitiveActionAgenda } from "./cognitive-action-agenda.js"
 import { COGNITIVE_AGENDA_EVENT_TYPE, cognitiveAgendaReceiptIdempotencyKey } from "./cognitive-agenda-receipt.js"
+import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION } from "../planning/task-graph-verification-contract.js"
 import { reconcilePendingSessionControls } from "../session-control/pause-recovery.js"
 import { claimTurnLease, releaseTurnLease, type TurnLease } from "./lease.js"
 import { createPgTurnEngineStore } from "./turn-engine-store.js"
@@ -404,7 +405,9 @@ async function createWaitFixture(database: Pool): Promise<Fixture> {
         turnLeaseOwner: lease.ownerId, turnLeaseVersion: lease.leaseVersion,
         parentLeaseOwner: lease.ownerId, parentAttemptCount: 1 },
       proposal: { expectedRevision: 0, nodes: [{ key: "wait-target", templateId: "scout",
-        goal: "Search for current roles", successCriteria: ["Persist relevant results"], dependsOn: [] }] },
+        goal: "Search for current roles", successCriteria: ["Persist relevant results"], dependsOn: [],
+        verification: { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "scout" as const,
+          criteria: [{ id: "candidate-count", check: { kind: "candidate_count_gte" as const, minimum: 1 } }] } }] },
       templates: TASK_GRAPH_TEMPLATES,
     })
     expect(plan.status).toBe("accepted")

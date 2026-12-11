@@ -133,7 +133,7 @@ async function workerOne() {
         adapter: fixtureModelAdapter("root-budget-worker-one-model", async function* (request) {
           modelCalls += 1
           say(`ROOT_PLAN_MODEL_REQUEST ${modelCalls}`)
-          if (modelCalls > 2) throw new Error("root_budget_worker_one_unexpected_model_request")
+          if (modelCalls > 1) throw new Error("root_budget_worker_one_unexpected_model_request")
           if (modelCalls === 1) {
             const names = request.tools.flatMap(tool => typeof tool?.name === "string" ? [tool.name] : [])
             if (!names.includes("agent.plan")) throw new Error("root_budget_plan_tool_unavailable")
@@ -145,9 +145,6 @@ async function workerOne() {
             yield { type: "completed", finishReason: "tool_calls" }
             return
           }
-          if (modelCalls !== 2) throw new Error("root_budget_worker_one_unexpected_model_request")
-          yield { type: "text_delta", text: "The child plan is durably accepted." }
-          yield { type: "completed", finishReason: "stop" }
         }),
         registry: {}, candidates: [],
       }
