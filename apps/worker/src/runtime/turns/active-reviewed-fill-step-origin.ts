@@ -2,6 +2,10 @@ import { createHash } from "node:crypto"
 import type { PoolClient } from "pg"
 import { reviewedApplicationFillSelector } from "../reviewed-application-fill-binding.js"
 import type { TurnExecutionOwnerFence } from "../execution-owner.js"
+import { readCanonicalApprovedApplicationSubmitResumeProof } from "../canonical-approved-application-submit-resume-proof.js"
+import { hasExactApprovedFillWake } from "../wakeup/application-fill-terminal-only-receipt.js"
+import { readReviewedFillWakeDisposition } from "../wakeup/reviewed-fill-wake-disposition.js"
+import type { TurnLease } from "./lease.js"
 
 export const ACTIVE_REVIEWED_FILL_STEP_ORIGIN_SCHEMA = "agent-harness.v2.active-reviewed-fill-step-origin.v1" as const
 export const ACTIVE_REVIEWED_FILL_STEP_ORIGIN_TOPIC = "agent.reviewed-fill.active-step-origin.v1" as const
@@ -53,7 +57,10 @@ export async function retainActiveReviewedFillStepOriginWithClient(
       AND "userId"=$3 AND "sessionId"=$2 LIMIT 2`, [owner.turnId, owner.sessionId, owner.userId])
   if (apps.rows.length !== 1 || !validApplication(apps.rows[0], owner)) throw unconfirmed("application_scope")
   const priorWaitFailure = priorWaitFailureStage(root.result, owner, apps.rows[0]?.id)
-  if (priorWaitFailure) throw unconfirmed(priorWaitFailure)
+  if (priorWaitFailure && (priorWaitFailure !== "prior_wait_dependency"
+    || !await exactResumedDependencyApproval(client, owner, turn, apps.rows[0], await databaseNow(client)))) {
+    throw unconfirmed(priorWaitFailure)
+  }
   const dbClock = await client.query<{ now: unknown }>(`SELECT clock_timestamp() AS "now"`)
   const recordedAt = iso(dbClock.rows[0]?.now), turnStarted = iso(root.turnLeaseStartedAt)
   const turnExpires = iso(root.turnLeaseExpiresAt), rootExpires = iso(root.rootLeaseExpiresAt)
@@ -91,6 +98,36 @@ export async function readActiveReviewedFillStepOriginWithClient(
     || origin.userId !== requested.userId || origin.sessionId !== requested.sessionId || origin.turnId !== requested.turnId
     || origin.rootTaskId !== requested.rootTaskId || origin.stepId !== requested.stepId) return null
   return Object.freeze({ outboxId: identity.id, idempotencyKey: identity.idempotencyKey, origin })
+}
+
+async function exactResumedDependencyApproval(client: Client, owner: TurnExecutionOwnerFence, turn: LockedReviewedFillTurn,
+  application: Row | undefined, now: Date | null): Promise<boolean> {
+  if (!now || !application || !validId(application.id) || !validId(application.jobId)) return false
+  const startedAt = iso(turn.leaseStartedAt), expiresAt = iso(turn.leaseExpiresAt), ownerExpiresAt = iso(owner.leaseExpiresAt)
+  if (!startedAt || !expiresAt || expiresAt !== ownerExpiresAt || turn.leaseOwnerId !== owner.ownerId
+    || turn.leaseVersion !== owner.leaseVersion) return false
+  const lease: TurnLease = { userId: owner.userId, sessionId: owner.sessionId, turnId: owner.turnId,
+    ownerId: owner.ownerId, leaseVersion: owner.leaseVersion, leaseStartedAt: new Date(startedAt), leaseExpiresAt: new Date(expiresAt) }
+  const proof = await readCanonicalApprovedApplicationSubmitResumeProof(client, { lease, rootTaskId: owner.rootTaskId, now })
+  const approvalId = `application-fill:${application.id}:${owner.turnId}`
+  if (!proof || proof.userId !== owner.userId || proof.sessionId !== owner.sessionId || proof.turnId !== owner.turnId
+    || proof.rootTaskId !== owner.rootTaskId || proof.turnOwnerId !== owner.ownerId || proof.turnLeaseVersion !== owner.leaseVersion
+    || proof.turnRevision !== Number(turn.revision) || proof.applicationTaskId !== application.id || proof.jobId !== application.jobId
+    || proof.approvalId !== approvalId || proof.waitItemId !== `agent-wait:approval:${approvalId}`
+    || proof.state !== "submission_authorized" || !validId(proof.workerTaskId) || !validId(proof.outboxId)) return false
+  if (!await hasExactApprovedFillWake(client, lease, proof)) return false
+  return await readReviewedFillWakeDisposition(client, {
+    userId: proof.userId, sessionId: proof.sessionId, fillTurnId: proof.turnId, rootTaskId: proof.rootTaskId,
+    applicationTaskId: proof.applicationTaskId, approvalId: proof.approvalId, itemId: proof.waitItemId,
+    toolCallId: `application-submit:${proof.applicationTaskId}`,
+  }, undefined, { lease, approvalRevision: proof.approvalRevision, turnRevision: proof.turnRevision }) === "ordinary"
+}
+
+async function databaseNow(client: Client): Promise<Date | null> {
+  const result = await client.query<{ now: unknown }>(`SELECT clock_timestamp() AS "now"`)
+  const value = result.rows[0]?.now
+  const parsed = value instanceof Date ? value : typeof value === "string" ? new Date(value) : null
+  return parsed instanceof Date && Number.isFinite(parsed.getTime()) ? parsed : null
 }
 
 async function readRows(client: Client, key: string): Promise<Row[]> {
