@@ -1685,6 +1685,7 @@ jobs:
           }
           const expected = new Map([
             ["root-budget-wait-production.pg.integration.test.ts", new Set([
+              "fails a retry whose exact fresh reservation no longer fits and wakes Root with the durable budget reason",
               "pause wins the Session row-lock queue, defers dispatch, and duplicate resume dispatches once",
               "Stop wins the Session row-lock queue and prevents resolver dispatch",
               "resolver wins the Session row-lock queue and duplicate resolution creates no second dispatch",
@@ -1714,11 +1715,11 @@ jobs:
             passed += assertions.length
           }
           if (report?.success !== true || !valid || seen.size !== expected.size
-            || report.numPassedTests !== 6 || report.numFailedTests !== 0 || report.numPendingTests !== 0) {
+            || report.numPassedTests !== 7 || report.numFailedTests !== 0 || report.numPendingTests !== 0) {
             console.error("Root budget Wait PostgreSQL witnesses did not all execute and pass without skips.")
             process.exit(1)
           }
-          console.log("Verified all six Root budget Wait PostgreSQL witness cases passed without skips.")
+          console.log("Verified all seven Root budget Wait PostgreSQL witness cases passed without skips.")
           NODE
       - name: Verify the exact native v3 Objective history restart
         env: *objective-snapshot-test-env
