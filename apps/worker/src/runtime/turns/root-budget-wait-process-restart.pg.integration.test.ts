@@ -7,6 +7,7 @@ import { Pool } from "pg"
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
 import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, validateTaskGraphVerificationContract } from "../planning/task-graph-verification.js"
 import { TASK_GRAPH_TEMPLATES } from "../subagents/task-graph-template-definitions.js"
+import { templatesForInteractiveScoutDelegation } from "../subagents/nested-scout-profile.js"
 import { TASK_GRAPH_ITEM_TYPE, parseTaskGraphSnapshot, taskGraphItemId, taskGraphProposalKey } from "../subagents/task-graph-snapshot.js"
 import { CHILD_STEP_RESERVATION_POLICY, taskGraphChildStepReservationPolicy } from "./turn-engine-child-step-reservation-ledger.js"
 import { redactJobReadOutput } from "../tools/job-read-output-redaction.js"
@@ -572,15 +573,17 @@ async function assertAcceptedScoutPlanReceipt(pool: Pool, ids: FixtureIds, rootT
   const graph = parseTaskGraphSnapshot(item?.content)
   expect(graph.nodes).toHaveLength(1)
   const node = graph.nodes[0]!
+  const interactiveScoutTemplate = templatesForInteractiveScoutDelegation(TASK_GRAPH_TEMPLATES, TASK_GRAPH_TEMPLATES)?.scout
+  if (!interactiveScoutTemplate?.expectedOutputSchema) throw new Error("Root budget fixture interactive Scout template was unavailable")
   expect(node.taskId).toBe(toolNode?.taskId)
   expect(node).toMatchObject({ key: "restart-child", templateId: "scout", goal: "Produce a deterministic child result",
     verificationDisposition: "typed" })
   expect(node.verification?.schemaVersion).toBe(TASK_GRAPH_VERIFICATION_SCHEMA_VERSION)
   expect(validateTaskGraphVerificationContract(node.verification, "scout").ok).toBe(true)
-  expect(taskGraphChildStepReservationPolicy(node.templateId, TASK_GRAPH_TEMPLATES.scout, node)).toBe(CHILD_STEP_RESERVATION_POLICY)
-  expect(node.registeredScoutEnvelope).toMatchObject({ role: TASK_GRAPH_TEMPLATES.scout.role,
-    taskType: TASK_GRAPH_TEMPLATES.scout.taskType, expectedOutputSchema: TASK_GRAPH_TEMPLATES.scout.expectedOutputSchema,
-    allowedActions: [...TASK_GRAPH_TEMPLATES.scout.allowedActions] })
+  expect(taskGraphChildStepReservationPolicy(node.templateId, interactiveScoutTemplate, node)).toBe(CHILD_STEP_RESERVATION_POLICY)
+  expect(node.registeredScoutEnvelope).toMatchObject({ role: interactiveScoutTemplate.role,
+    taskType: interactiveScoutTemplate.taskType, expectedOutputSchema: interactiveScoutTemplate.expectedOutputSchema,
+    allowedActions: [...interactiveScoutTemplate.allowedActions] })
   expect(receipt?.nodes).toMatchObject([{ key: node.key, taskId: node.taskId, status: "queued" }])
   expect(receipt?.readyTaskIds).toEqual([node.taskId])
 

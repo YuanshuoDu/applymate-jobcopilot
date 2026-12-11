@@ -25,6 +25,7 @@ import { buildCognitiveAgendaStepReceipt } from "./cognitive-agenda-progress-del
 import { buildCognitiveActionAgenda } from "./cognitive-action-agenda.js"
 import { COGNITIVE_AGENDA_EVENT_TYPE, cognitiveAgendaReceiptIdempotencyKey } from "./cognitive-agenda-receipt.js"
 import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION } from "../planning/task-graph-verification-contract.js"
+import { validateTaskGraphVerificationContract } from "../planning/task-graph-verification.js"
 import { reconcilePendingSessionControls } from "../session-control/pause-recovery.js"
 import { claimTurnLease, releaseTurnLease, type TurnJobPayload, type TurnLease } from "./lease.js"
 import { createPgTurnEngineStore } from "./turn-engine-store.js"
@@ -53,8 +54,25 @@ const SCOUT_VERIFICATION = {
   role: "scout",
   criteria: [{ id: "candidate-count", check: { kind: "candidate_count_gte", minimum: 1 } }],
 } as const
+const ANALYST_VERIFICATION = {
+  schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION,
+  role: "analyst",
+  criteria: [{ id: "finding-count", check: { kind: "finding_count_gte", minimum: 1 } }],
+} as const
 const webRequire = createRequire(new URL("../../../../web/package.json", import.meta.url))
 const previousBudgetFlag = process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV]
+
+function withRootChildStepBudgetEnabled(test: () => Promise<void>): () => Promise<void> {
+  return async () => {
+    const previous = process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV]
+    process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV] = "true"
+    try { await test() }
+    finally {
+      if (previous === undefined) delete process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV]
+      else process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV] = previous
+    }
+  }
+}
 
 type DisposablePrisma = { $disconnect(): Promise<void> }
 type SessionControlService = Readonly<{ control(command: {
@@ -113,7 +131,7 @@ let fixture: Fixture | undefined
 
 describePg("Root budget Wait production transactions on disposable PostgreSQL", () => {
   beforeAll(async () => {
-    process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV] = "true"
+    delete process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV]
     pool = new Pool({ connectionString: databaseUrl!, max: 6 })
   })
 
@@ -130,7 +148,7 @@ describePg("Root budget Wait production transactions on disposable PostgreSQL", 
     fixture = undefined
   })
 
-  it("fails a retry whose exact fresh reservation no longer fits and wakes Root with the durable budget reason", async () => {
+  it("fails a retry whose exact fresh reservation no longer fits and wakes Root with the durable budget reason", withRootChildStepBudgetEnabled(async () => {
     fixture = await createWaitFixture(pool!, { maxSteps: 7, includeAnalyst: true })
     const scout = await fixture.taskStore.get(fixture.childTaskId, fixture.sessionId)
     if (!scout || scout.status !== "running" || !fixture.siblingTaskId || !fixture.siblingOwnerId) throw new Error("Retry witness child leases are incomplete")
@@ -191,7 +209,7 @@ describePg("Root budget Wait production transactions on disposable PostgreSQL", 
         outcome: { tasks: expect.arrayContaining([expect.objectContaining({ taskId: fixture.childTaskId, failureCode: "budget_exhausted" })]) } })
     expect(await readWaitStatus(pool!, fixture)).toBe("ready")
     expect(await turnDispatchCount(pool!, fixture)).toBe(1)
-  }, 30_000)
+  }), 30_000)
 
   itWithRedis("pause wins the Session row-lock queue, defers dispatch, and duplicate resume dispatches once", async () => {
     fixture = await createWaitFixture(pool!)
@@ -731,7 +749,8 @@ async function createWaitFixture(database: Pool, options: { maxSteps?: number; i
         parentLeaseOwner: lease.ownerId, parentAttemptCount: 1 },
       proposal: { expectedRevision: 0, nodes: options.includeAnalyst ? [
         scoutNode,
-        { key: "budget-slack", templateId: "analyst", goal: "Use an unreserved child Step", successCriteria: ["Persist a bounded result"], dependsOn: [] },
+        { key: "budget-slack", templateId: "analyst", goal: "Use an unreserved child Step", successCriteria: ["Persist a bounded result"],
+          dependsOn: [], verification: ANALYST_VERIFICATION },
       ] : [scoutNode] },
       templates: TASK_GRAPH_TEMPLATES,
     })
@@ -767,6 +786,13 @@ async function createWaitFixture(database: Pool, options: { maxSteps?: number; i
     if (!persistedScout || persistedScout.verificationDisposition !== "typed"
       || taskGraphChildStepReservationPolicy(persistedScout.templateId, TASK_GRAPH_TEMPLATES.scout, persistedScout) !== CHILD_STEP_RESERVATION_POLICY) {
       throw new Error("Root budget fixture did not persist its registered typed Scout contract")
+    }
+    if (options.includeAnalyst) {
+      const persistedAnalyst = persistedPlan.nodes.find(node => node.key === "budget-slack")
+      if (!persistedAnalyst || persistedAnalyst.verificationDisposition !== "typed"
+        || !validateTaskGraphVerificationContract(persistedAnalyst.verification, "analyst").ok) {
+        throw new Error("Root budget fixture did not persist its registered typed Analyst contract")
+      }
     }
     await turnStore.updateStep({ owner, stepId: rootStepId, status: "completed", finishReason: null, errorCode: null,
       inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0, now: new Date() })
