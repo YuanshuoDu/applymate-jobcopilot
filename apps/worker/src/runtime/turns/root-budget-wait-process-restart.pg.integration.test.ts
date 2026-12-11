@@ -14,6 +14,7 @@ import { redactJobReadOutput } from "../tools/job-read-output-redaction.js"
 import { ROOT_CHILD_STEP_BUDGET_ENABLED_ENV, readRootStepReservations } from "./turn-engine-root-step-reservations.js"
 import { rootBudgetWaitCandidateStepId } from "../subagents/root-budget-wait-protocol.js"
 import { turnJobId } from "./recovery-scanner-common.js"
+import { parseTurnJobPayload } from "./lease.js"
 
 const DATABASE_NAME = "applymate_agent_brain_ci"
 const fixturePath = fileURLToPath(new URL("../../queue/root-budget-wait-process-restart.fixture.mjs", import.meta.url))
@@ -348,6 +349,11 @@ const SAFE_TURN_DLQ_ERRORS = new Set(["execution", "lease_not_available", "lease
 function safeTurnJobFailure(value: unknown): string {
   if (value == null || value === "") return "none"
   return typeof value === "string" ? SAFE_TURN_JOB_FAILURES.get(value) ?? "other" : "other"
+}
+
+function exactTurnJobPayloadMatches(value: unknown, expected: Readonly<{ turnId: string; sessionId: string; ownerId: string }>): boolean {
+  const parsed = parseTurnJobPayload(value)
+  return parsed !== null && parsed.turnId === expected.turnId && parsed.sessionId === expected.sessionId && parsed.ownerId === expected.ownerId
 }
 
 function projectSafeTurnJobSnapshot(input: Readonly<{
@@ -698,7 +704,7 @@ async function safeTurnQueueGenerationSnapshot(ids: FixtureIds): Promise<string>
       attemptsMade: job.attemptsMade, maxAttempts: job.opts.attempts,
       processed: job.processedOn != null, finished: job.finishedOn != null,
       jobIdMatches: job.id === expectedJobId,
-      payloadMatches: payload?.turnId === ids.turnId && payload?.sessionId === ids.sessionId && payload?.ownerId === expectedOwner,
+      payloadMatches: exactTurnJobPayloadMatches(payload, { turnId: ids.turnId, sessionId: ids.sessionId, ownerId: expectedOwner }),
       failure: job.failedReason, turnStatus: row.turnStatus, leaseVersion: row.leaseVersion })
   } catch { return "bull=unavailable" }
 }
@@ -975,6 +981,11 @@ describe("Root budget disposable queue pause ownership", () => {
       { reasonCategory: "private reason", errorCategory: "private error", count: 1 }])
     expect(dlqSnapshot).toBe("dlq=max_retries/execution:1,other/other:1")
     expect(dlqSnapshot).not.toContain("private")
+    const expectedPayload = { turnId: "private-turn", sessionId: "private-session", ownerId: "private-owner" }
+    expect(exactTurnJobPayloadMatches(expectedPayload, expectedPayload)).toBe(true)
+    expect(exactTurnJobPayloadMatches({ ...expectedPayload, unexpected: "private" }, expectedPayload)).toBe(false)
+    expect(exactTurnJobPayloadMatches({ ...expectedPayload, turnId: "foreign-turn" }, expectedPayload)).toBe(false)
+    expect(exactTurnJobPayloadMatches([expectedPayload], expectedPayload)).toBe(false)
     expect(projectSafeTurnJobSnapshot({ outboxAttempts: "raw", generation: -1, state: "private", attemptsMade: Number.NaN,
       maxAttempts: "secret", processed: "raw", finished: false, jobIdMatches: true, payloadMatches: false,
       failure: "private reason", turnStatus: "private", leaseVersion: -1 })).not.toContain("private")
