@@ -1,6 +1,7 @@
 import type pg from "pg"
 import { OBJECTIVE_LOCATION_STEER_ACCEPTED_EVENT_TYPE, OBJECTIVE_LOCATION_STEER_SCHEMA_VERSION } from "@jobcopilot/agent-protocol"
 import { redactSensitiveText } from "@jobcopilot/shared"
+import { validatesCanonicalRootBudgetWaitAgendaResume } from "./canonical-root-budget-wait-agenda-resume.js"
 
 import {
   COGNITIVE_AGENDA_EVENT_TYPE, COGNITIVE_AGENDA_RECEIPT_V2_SCHEMA_VERSION, cognitiveAgendaReceiptIdempotencyKey,
@@ -198,6 +199,7 @@ export async function validateCanonicalAgendaResumeFence(input: Readonly<{
   steps: readonly Row[]
   events: readonly Row[]
   ordinaryObjective: Scope | undefined
+  rootBudgetWaitResume?: Readonly<{ lease: TurnLease; now: Date }>
 }>): Promise<"current" | "historical"> {
   const { receipt, steps, events, ordinaryObjective: scope } = input
   if (!receipt?.resumeFence || matchesFence(receipt, steps.at(-1))) return "current"
@@ -214,6 +216,15 @@ export async function validateCanonicalAgendaResumeFence(input: Readonly<{
       if (closed !== null && await hasPreModelSuccessor(input.client, scope, priorStep, successor, closed)
         && await hasExactConsumedSteer(input.client, scope, priorStep, successor)) return "historical"
     }
+  }
+  if (scope && input.rootBudgetWaitResume) {
+    const rootSteps = steps.filter(step => step.taskId === scope.rootTaskId)
+    const rootPrevious = parseStep(rootSteps.at(-2) ?? {}, scope.rootTaskId)
+    const rootClose = rootPrevious && closedStepSequence(events, scope, rootPrevious)
+    if (rootClose !== null && rootClose !== undefined && await validatesCanonicalRootBudgetWaitAgendaResume({
+      client: input.client, lease: input.rootBudgetWaitResume.lease, now: input.rootBudgetWaitResume.now,
+      scope, receipt, steps, previousCompletedSequence: rootClose.toString(),
+    })) return "historical"
   }
   throw new Error("cognitive_agenda_resume_fence_invalid")
 }
