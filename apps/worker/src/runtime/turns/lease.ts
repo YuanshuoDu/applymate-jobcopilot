@@ -1,7 +1,7 @@
 import type pg from "pg"
 
 import { RUNNABLE_SESSION, assertSessionWorkAdmission, isSessionPauseRequestedError } from "../session-gate.js"
-import { ClaimSessionUnavailable, lockClaimSession } from "./lease-claim-session.js"
+import { ClaimSessionUnavailable, establishPrivateDispatchClaimContext, lockClaimSession } from "./lease-claim-session.js"
 import { LeaseUnavailable, transaction, withOpenLease } from "./lease-transaction.js"
 export { releaseTurnLease } from "./lease-release.js"
 
@@ -59,11 +59,13 @@ export async function claimTurnLease(
   if (!parseTurnJobPayload(payload)) throw new TypeError("Invalid Turn lease payload")
   try {
     return await transaction(pool, null, async (client) => {
+      const privateDispatchContext = await establishPrivateDispatchClaimContext(client, payload)
       const userId = await lockClaimSession(client, payload)
-      if (userId) {
+      if (privateDispatchContext && !userId) throw new ClaimSessionUnavailable()
+      if (userId && !privateDispatchContext) {
         await client.query("SELECT set_config('app.user_id', $1, true)", [userId])
-        await assertSessionWorkAdmission(client, { userId, sessionId: payload.sessionId, turnId: payload.turnId })
       }
+      if (userId) await assertSessionWorkAdmission(client, { userId, sessionId: payload.sessionId, turnId: payload.turnId })
       const result = await client.query<LeaseRow>(
       `UPDATE "agent_turns"
        SET "status" = 'in_progress',

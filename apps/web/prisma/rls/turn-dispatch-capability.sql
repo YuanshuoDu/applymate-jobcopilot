@@ -26,11 +26,11 @@ END; $$;
 REVOKE ALL ON TABLE public."agent_outbox", public."agent_sessions", public."agent_turns"
   FROM applymate_turn_dispatch_capability, applymate_turn_dispatch_reader_owner;
 GRANT USAGE ON SCHEMA public TO applymate_turn_dispatch_capability, applymate_turn_dispatch_reader_owner;
-GRANT SELECT ("id", "aggregateId", "topic", "payload", "publishedAt", "createdAt")
+GRANT SELECT ("id", "aggregateId", "topic", "idempotencyKey", "payload", "publishedAt", "createdAt")
   ON TABLE public."agent_outbox" TO applymate_turn_dispatch_reader_owner;
 GRANT SELECT ("id", "userId", "status")
   ON TABLE public."agent_sessions" TO applymate_turn_dispatch_reader_owner;
-GRANT SELECT ("id", "sessionId", "userId", "source", "executionMode")
+GRANT SELECT ("id", "sessionId", "userId", "status", "source", "executionMode")
   ON TABLE public."agent_turns" TO applymate_turn_dispatch_reader_owner;
 
 CREATE OR REPLACE FUNCTION public.agent_turn_dispatch_private_source_page_v1(p_limit integer)
@@ -61,15 +61,57 @@ LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog AS $$
   LIMIT p_limit
 $$;
 
+CREATE OR REPLACE FUNCTION public.agent_turn_dispatch_set_claim_context_v1(p_turn_id text, p_session_id text, p_owner_id text)
+RETURNS boolean
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+DECLARE dispatch_count integer; dispatch_user_id text;
+BEGIN
+  IF p_turn_id IS NULL OR p_session_id IS NULL OR p_owner_id IS NULL
+    OR p_turn_id = '' OR p_session_id = '' OR p_owner_id = ''
+    OR octet_length(p_turn_id) > 512 OR octet_length(p_session_id) > 512 OR octet_length(p_owner_id) > 512
+    OR NULLIF(current_setting('app.user_id', true), '') IS NOT NULL THEN
+    RETURN false;
+  END IF;
+
+  SELECT count(*)::integer, min(session."userId")
+    INTO dispatch_count, dispatch_user_id
+  FROM public."agent_outbox" AS dispatch
+  JOIN public."agent_sessions" AS session
+    ON session."id" = dispatch."aggregateId"
+   AND session."status" NOT IN ('aborted', 'archived')
+  JOIN public."agent_turns" AS turn
+    ON turn."id" = p_turn_id
+   AND turn."sessionId" = session."id"
+   AND turn."userId" = session."userId"
+   AND turn."status" = 'queued'
+  WHERE dispatch."topic" = 'agent.turn.dispatch'
+    AND dispatch."aggregateId" = p_session_id
+    AND dispatch."idempotencyKey" = 'turn-dispatch:' || p_turn_id
+    AND dispatch."payload" = jsonb_build_object('turnId', p_turn_id, 'sessionId', p_session_id, 'ownerId', p_owner_id);
+
+  IF dispatch_count <> 1 OR dispatch_user_id IS NULL THEN
+    RETURN false;
+  END IF;
+
+  PERFORM pg_catalog.set_config('app.user_id', dispatch_user_id, true);
+  RETURN true;
+END;
+$$;
+
 REVOKE ALL ON FUNCTION public.agent_turn_dispatch_private_source_page_v1(integer) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.agent_turn_dispatch_set_claim_context_v1(text, text, text) FROM PUBLIC;
 DO $$ BEGIN
   IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'applymate_candidate') THEN
     REVOKE ALL ON FUNCTION public.agent_turn_dispatch_private_source_page_v1(integer) FROM applymate_candidate;
+    REVOKE ALL ON FUNCTION public.agent_turn_dispatch_set_claim_context_v1(text, text, text) FROM applymate_candidate;
   END IF;
 END; $$;
 GRANT CREATE ON SCHEMA public TO applymate_turn_dispatch_reader_owner;
 ALTER FUNCTION public.agent_turn_dispatch_private_source_page_v1(integer) OWNER TO applymate_turn_dispatch_reader_owner;
+ALTER FUNCTION public.agent_turn_dispatch_set_claim_context_v1(text, text, text) OWNER TO applymate_turn_dispatch_reader_owner;
 REVOKE CREATE ON SCHEMA public FROM applymate_turn_dispatch_reader_owner;
 GRANT EXECUTE ON FUNCTION public.agent_turn_dispatch_private_source_page_v1(integer)
+  TO applymate_turn_dispatch_capability;
+GRANT EXECUTE ON FUNCTION public.agent_turn_dispatch_set_claim_context_v1(text, text, text)
   TO applymate_turn_dispatch_capability;
 COMMIT;

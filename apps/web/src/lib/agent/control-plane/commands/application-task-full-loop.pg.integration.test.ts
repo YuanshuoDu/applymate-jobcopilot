@@ -616,14 +616,24 @@ async function assertRestrictedTurnDispatchLogin(): Promise<void> {
   try {
     await client.connect()
     connected = true
-    const identity = await client.query("SELECT current_user, session_user, current_database(), pg_catalog.has_function_privilege(current_user, 'public.agent_turn_dispatch_private_source_page_v1(integer)', 'EXECUTE') AS can_dispatch")
+    const identity = await client.query(`SELECT current_user, session_user, current_database(),
+      pg_catalog.has_function_privilege(current_user, 'public.agent_turn_dispatch_private_source_page_v1(integer)', 'EXECUTE') AS can_dispatch,
+      pg_catalog.has_function_privilege(current_user, 'public.agent_turn_dispatch_set_claim_context_v1(text,text,text)', 'EXECUTE') AS can_set_claim_context`)
     const row = identity.rows[0]
     if (!row || identity.rows.length !== 1 || row.current_user !== "applymate_full_loop_worker"
       || row.session_user !== "applymate_full_loop_worker" || row.current_database !== "applymate_agent_brain_ci"
-      || row.can_dispatch !== true) throw new Error("turn_dispatch_worker_login_identity_invalid")
+      || row.can_dispatch !== true || row.can_set_claim_context !== true) throw new Error("turn_dispatch_worker_login_identity_invalid")
     const page = await client.query("SELECT * FROM public.agent_turn_dispatch_private_source_page_v1(50)")
     if (page.fields.map(field => field.name).join(",") !== "id,aggregateId,userId" || page.rows.length > 50) {
       throw new Error("turn_dispatch_worker_login_projection_invalid")
+    }
+    await client.query("BEGIN")
+    const missing = randomUUID()
+    const unproved = await client.query(`SELECT public.agent_turn_dispatch_set_claim_context_v1($1, $2, $3) AS authorized,
+      current_setting('app.user_id', true) AS user_id`, [missing, missing, missing])
+    await client.query("ROLLBACK")
+    if (unproved.rows.length !== 1 || unproved.rows[0]?.authorized !== false || unproved.rows[0]?.user_id != null) {
+      throw new Error("turn_dispatch_worker_unproved_context_not_denied")
     }
   } finally {
     if (connected) await client.end()

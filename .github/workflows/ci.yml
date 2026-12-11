@@ -226,6 +226,9 @@ jobs:
                   pg_catalog.has_function_privilege('applymate_full_loop_worker', 'public.agent_turn_dispatch_private_source_page_v1(integer)', 'EXECUTE') AS worker_execute,
                   pg_catalog.has_function_privilege('applymate_full_loop_web', 'public.agent_turn_dispatch_private_source_page_v1(integer)', 'EXECUTE') AS web_execute,
                   pg_catalog.has_function_privilege('applymate_candidate', 'public.agent_turn_dispatch_private_source_page_v1(integer)', 'EXECUTE') AS candidate_execute,
+                  pg_catalog.has_function_privilege('applymate_full_loop_worker', 'public.agent_turn_dispatch_set_claim_context_v1(text,text,text)', 'EXECUTE') AS worker_context_execute,
+                  pg_catalog.has_function_privilege('applymate_full_loop_web', 'public.agent_turn_dispatch_set_claim_context_v1(text,text,text)', 'EXECUTE') AS web_context_execute,
+                  pg_catalog.has_function_privilege('applymate_candidate', 'public.agent_turn_dispatch_set_claim_context_v1(text,text,text)', 'EXECUTE') AS candidate_context_execute,
                   pg_catalog.pg_has_role('applymate_full_loop_worker', 'applymate_turn_dispatch_capability', 'MEMBER') AS worker_member,
                   pg_catalog.pg_has_role('applymate_full_loop_web', 'applymate_turn_dispatch_capability', 'MEMBER') AS web_member,
                   pg_catalog.has_any_column_privilege('applymate_turn_dispatch_capability', 'public.agent_outbox', 'SELECT') AS capability_column_select,
@@ -239,6 +242,7 @@ jobs:
                   owner_role.rolsuper AS owner_superuser,
                   owner_role.rolbypassrls AS owner_bypass_rls,
                   function_row.proowner = owner_role.oid AS function_owner_matches,
+                  claim_function_row.proowner = owner_role.oid AS claim_function_owner_matches,
                   EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members WHERE roleid = owner_role.oid OR member = owner_role.oid) AS owner_has_membership,
                   (SELECT bool_or(pg_catalog.has_table_privilege(owner_role.oid, relation_name, privilege_name))
                    FROM unnest(ARRAY['public.agent_outbox', 'public.agent_sessions', 'public.agent_turns']) AS relation_names(relation_name)
@@ -246,6 +250,8 @@ jobs:
                   (SELECT bool_or(pg_catalog.has_any_column_privilege(owner_role.oid, relation_name, privilege_name))
                    FROM unnest(ARRAY['public.agent_outbox', 'public.agent_sessions', 'public.agent_turns']) AS relation_names(relation_name)
                    CROSS JOIN unnest(ARRAY['INSERT', 'UPDATE', 'REFERENCES']) AS privileges(privilege_name)) AS owner_column_write_privileges,
+                  pg_catalog.has_column_privilege(owner_role.oid, 'public.agent_outbox', 'idempotencyKey', 'SELECT') AS owner_outbox_idempotency_key,
+                  pg_catalog.has_column_privilege(owner_role.oid, 'public.agent_turns', 'status', 'SELECT') AS owner_turn_status,
                   pg_catalog.has_any_column_privilege(owner_role.oid, 'public.agent_outbox', 'SELECT') AS owner_outbox_columns,
                   pg_catalog.has_any_column_privilege(owner_role.oid, 'public.agent_sessions', 'SELECT') AS owner_session_columns,
                   pg_catalog.has_any_column_privilege(owner_role.oid, 'public.agent_turns', 'SELECT') AS owner_turn_columns,
@@ -253,15 +259,19 @@ jobs:
                 FROM pg_catalog.pg_roles AS owner_role
                 JOIN pg_catalog.pg_proc AS function_row
                   ON function_row.oid = pg_catalog.to_regprocedure('public.agent_turn_dispatch_private_source_page_v1(integer)')
+                JOIN pg_catalog.pg_proc AS claim_function_row
+                  ON claim_function_row.oid = pg_catalog.to_regprocedure('public.agent_turn_dispatch_set_claim_context_v1(text,text,text)')
                 WHERE owner_role.rolname = 'applymate_turn_dispatch_reader_owner'
               `)
               const dispatchAcl = turnDispatchAcl.rows[0]
               if (!dispatchAcl?.worker_execute || dispatchAcl.web_execute || dispatchAcl.candidate_execute
                 || !dispatchAcl.worker_member || dispatchAcl.web_member || dispatchAcl.capability_column_select
+                || !dispatchAcl.worker_context_execute || dispatchAcl.web_context_execute || dispatchAcl.candidate_context_execute
                 || dispatchAcl.capability_table_privileges || dispatchAcl.capability_column_privileges
                 || dispatchAcl.owner_login || dispatchAcl.owner_superuser || !dispatchAcl.owner_bypass_rls
-                || !dispatchAcl.function_owner_matches || dispatchAcl.owner_has_membership
+                || !dispatchAcl.function_owner_matches || !dispatchAcl.claim_function_owner_matches || dispatchAcl.owner_has_membership
                 || dispatchAcl.owner_table_privileges || dispatchAcl.owner_column_write_privileges
+                || !dispatchAcl.owner_outbox_idempotency_key || !dispatchAcl.owner_turn_status
                 || !dispatchAcl.owner_outbox_columns || !dispatchAcl.owner_session_columns || !dispatchAcl.owner_turn_columns) {
                 throw new Error("TURN_DISPATCH_CAPABILITY_ACL_FAILED")
               }
@@ -270,6 +280,14 @@ jobs:
               if (dispatchPage.fields.map(field => field.name).join(",") !== "id,aggregateId,userId") {
                 throw new Error("TURN_DISPATCH_PAGE_SHAPE_FAILED")
               }
+              await client.query("BEGIN")
+              const missing = randomBytes(16).toString("hex")
+              const unmatched = await client.query(`SELECT public.agent_turn_dispatch_set_claim_context_v1($1, $2, $3) AS authorized,
+                current_setting('app.user_id', true) AS user_id`, [missing, missing, missing])
+              await client.query("ROLLBACK")
+              if (unmatched.rows.length !== 1 || unmatched.rows[0]?.authorized !== false || unmatched.rows[0]?.user_id != null) {
+                throw new Error("TURN_DISPATCH_CLAIM_CONTEXT_UNMATCHED_NOT_DENIED")
+              }
               await client.query("RESET ROLE")
               await client.query("SET ROLE applymate_full_loop_web")
               let webDispatchDenied = false
@@ -277,6 +295,12 @@ jobs:
               catch (error) { webDispatchDenied = error?.code === "42501" }
               await client.query("RESET ROLE")
               if (!webDispatchDenied) throw new Error("TURN_DISPATCH_WEB_CALL_NOT_DENIED")
+              await client.query("SET ROLE applymate_full_loop_web")
+              let webClaimContextDenied = false
+              try { await client.query("SELECT public.agent_turn_dispatch_set_claim_context_v1('missing-turn', 'missing-session', 'missing-owner')") }
+              catch (error) { webClaimContextDenied = error?.code === "42501" }
+              await client.query("RESET ROLE")
+              if (!webClaimContextDenied) throw new Error("TURN_DISPATCH_WEB_CLAIM_CONTEXT_NOT_DENIED")
               stage = "ledger"
               await client.query(sql("completed-fill-execution-ledger.sql"))
               stage = "dispatch"

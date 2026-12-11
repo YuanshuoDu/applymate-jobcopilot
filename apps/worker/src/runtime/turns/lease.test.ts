@@ -110,6 +110,9 @@ describe("database Turn lease", () => {
     expect(fake.calls.find(([sql]) => sql.includes('SELECT session."userId"'))?.[0]).toContain("FOR UPDATE")
     expect(fake.calls.find(([sql]) => sql.includes('UPDATE "agent_turns"'))?.[0]).toContain('session."status" NOT IN (\'aborted\', \'archived\')')
     expect(fake.calls[0][0]).toBe("BEGIN")
+    const privateContextIndex = fake.calls.findIndex(([sql]) => sql.includes("has_function_privilege"))
+    expect(privateContextIndex).toBeGreaterThan(0)
+    expect(privateContextIndex).toBeLessThan(fake.calls.findIndex(([sql]) => sql.includes('SELECT session."userId"')))
     expect(fake.calls.findIndex(([sql]) => sql.includes('SELECT session."userId"'))).toBeLessThan(fake.calls.findIndex(([sql]) => sql.includes('UPDATE "agent_turns"')))
   })
 
