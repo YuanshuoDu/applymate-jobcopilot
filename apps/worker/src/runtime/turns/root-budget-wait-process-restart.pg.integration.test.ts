@@ -267,6 +267,15 @@ const SAFE_TERMINAL_EVENT_NAMES = new Map<string, string>([
 
 type TerminalStepSummary = { taskId: string; status: string; errorCode: string | null; count: number }
 type TerminalEventSummary = { taskId: string; type: string; count: number }
+type RootWaitBudgetProjection = Pick<Awaited<ReturnType<typeof readRootStepReservations>>,
+  "stepLimit" | "usedSteps" | "childFirstSteps" | "rootContinuations" | "rootRemaining" | "rootWaitableTargetRoots">
+type WorkerOneWaitDiagnostic = Readonly<{
+  turnStatus: unknown; turnError: unknown; turnLeaseCleared: unknown; rootStatus: unknown; rootFailure: unknown;
+  childStatus: unknown; childFailure: unknown; waitStatus: unknown; waitStatusCount: unknown;
+  waitRows: unknown; waitingRows: unknown; suspendedRows: unknown; waitStepRows: unknown; missingWaitStepRows: unknown;
+  rootTaskId: string; childTaskId: string; rootSteps: readonly TerminalStepSummary[]; rootEvents: readonly TerminalEventSummary[];
+  budget: RootWaitBudgetProjection | null;
+}>
 
 function safeTerminalStatus(value: unknown): string {
   return typeof value === "string" && SAFE_TERMINAL_STATUSES.has(value) ? value : "other"
@@ -280,6 +289,16 @@ function safeTerminalFailureFamily(value: unknown): string {
 function safeTerminalCount(value: unknown): string {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= 1_000 ? String(value) : "many"
 }
+
+const SAFE_ROOT_WAIT_STATES = new Set(["waiting", "ready", "timed_out", "interrupted", "closed", "scope_conflict"])
+
+function safeRootWaitStatus(value: unknown, distinctCount: unknown): string {
+  if (distinctCount === 0) return "none"
+  if (distinctCount !== 1) return "mixed"
+  return typeof value === "string" && SAFE_ROOT_WAIT_STATES.has(value) ? value : "other"
+}
+
+function safeBoolean(value: unknown): string { return value === true ? "yes" : value === false ? "no" : "unknown" }
 
 function safeTaskStepSummary(taskId: string, rows: readonly TerminalStepSummary[]): string {
   const entries = rows.filter(row => row.taskId === taskId)
@@ -307,6 +326,23 @@ function projectSafeTerminalSnapshot(input: {
     + `;childSteps=${safeTaskStepSummary(input.childTaskId, input.steps)}`
     + `;rootEvents=${safeTaskEventSummary(input.rootTaskId, input.events)}`
     + `;childEvents=${safeTaskEventSummary(input.childTaskId, input.events)}`
+}
+
+function projectSafeWorkerOneWaitSnapshot(input: WorkerOneWaitDiagnostic): string {
+  const budget = input.budget
+    ? `${safeTerminalCount(input.budget.stepLimit)}/${safeTerminalCount(input.budget.usedSteps)}`
+      + `/${safeTerminalCount(input.budget.childFirstSteps)}/${safeTerminalCount(input.budget.rootContinuations)}`
+      + `/${safeTerminalCount(input.budget.rootRemaining)}/${safeTerminalCount(input.budget.rootWaitableTargetRoots)}`
+    : "unavailable"
+  return `worker_one_snapshot=turn:${safeTerminalStatus(input.turnStatus)}/${safeTerminalFailureFamily(input.turnError)}`
+    + `/leaseCleared:${safeBoolean(input.turnLeaseCleared)}`
+    + `;root:${safeTerminalStatus(input.rootStatus)}/${safeTerminalFailureFamily(input.rootFailure)}`
+    + `;child:${safeTerminalStatus(input.childStatus)}/${safeTerminalFailureFamily(input.childFailure)}`
+    + `;wait:${safeRootWaitStatus(input.waitStatus, input.waitStatusCount)}`
+    + `/${safeTerminalCount(input.waitRows)}/${safeTerminalCount(input.waitingRows)}/${safeTerminalCount(input.suspendedRows)}`
+    + `/${safeTerminalCount(input.waitStepRows)}/${safeTerminalCount(input.missingWaitStepRows)}`
+    + `;rootSteps=${safeTaskStepSummary(input.rootTaskId, input.rootSteps)}`
+    + `;rootEvents=${safeTaskEventSummary(input.rootTaskId, input.rootEvents)};budget=${budget}`
 }
 
 async function safeWorkerTwoTerminalSnapshot(ids: FixtureIds): Promise<string> {
@@ -349,6 +385,66 @@ async function safeWorkerTwoTerminalSnapshot(ids: FixtureIds): Promise<string> {
   } finally {
     client?.release()
   }
+}
+
+async function safeWorkerOneWaitSnapshot(ids: FixtureIds): Promise<string> {
+  if (!pool || !ids.turnId || !ids.rootTaskId || !ids.childTaskId) return "worker_one_snapshot=unavailable"
+  let client: PoolClient | undefined
+  try {
+    client = await pool.connect()
+    await client.query("BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY")
+    const state = await client.query<{
+      turnStatus: string; turnError: string | null; turnLeaseCleared: boolean; rootStatus: string; rootFailure: string | null;
+      childStatus: string; childFailure: string | null; waitStatus: string | null; waitStatusCount: number; waitRows: number;
+      waitingRows: number; suspendedRows: number; waitStepRows: number; missingWaitStepRows: number
+    }>(`SELECT turn."status" AS "turnStatus", turn."error" AS "turnError", turn."leaseOwnerId" IS NULL AS "turnLeaseCleared",
+        root."status" AS "rootStatus", root."failureReason" AS "rootFailure",
+        child."status" AS "childStatus", child."failureReason" AS "childFailure",
+        MIN(wait."status") AS "waitStatus", COUNT(DISTINCT wait."status")::int AS "waitStatusCount",
+        COUNT(wait."id")::int AS "waitRows",
+        COUNT(wait."id") FILTER (WHERE wait."status" = 'waiting')::int AS "waitingRows",
+        COUNT(wait."id") FILTER (WHERE wait."suspendedAt" IS NOT NULL)::int AS "suspendedRows",
+        COUNT(wait."id") FILTER (WHERE waitStep."status" = 'waiting_for_dependency')::int AS "waitStepRows",
+        COUNT(wait."id") FILTER (WHERE wait."id" IS NOT NULL AND waitStep."id" IS NULL)::int AS "missingWaitStepRows"
+      FROM "agent_turns" AS turn
+      JOIN "agent_sessions" AS session ON session."id" = turn."sessionId" AND session."userId" = $3
+      JOIN "sub_agent_tasks" AS root ON root."id" = turn."rootTaskId" AND root."sessionId" = turn."sessionId"
+        AND root."turnId" = turn."id" AND root."parentTaskId" IS NULL
+      JOIN "sub_agent_tasks" AS child ON child."id" = $4 AND child."sessionId" = turn."sessionId"
+        AND child."turnId" = turn."id" AND child."rootTaskId" = root."id" AND child."parentTaskId" = root."id"
+      LEFT JOIN "agent_root_budget_waits" AS wait ON wait."userId" = turn."userId" AND wait."sessionId" = turn."sessionId"
+        AND wait."turnId" = turn."id" AND wait."rootTaskId" = root."id"
+      LEFT JOIN "agent_steps" AS waitStep ON waitStep."id" = wait."stepId" AND waitStep."sessionId" = wait."sessionId"
+        AND waitStep."turnId" = wait."turnId" AND waitStep."taskId" = root."id"
+      WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3 AND turn."rootTaskId" = $5
+      GROUP BY turn."status", turn."error", turn."leaseOwnerId" IS NULL, root."status", root."failureReason",
+        child."status", child."failureReason"`,
+    [ids.turnId, ids.sessionId, ids.userId, ids.childTaskId, ids.rootTaskId])
+    if (state.rows.length !== 1) {
+      await client.query("ROLLBACK")
+      return "worker_one_snapshot=unavailable"
+    }
+    const rootSteps = await client.query<TerminalStepSummary>(`SELECT "taskId", "status", "errorCode", COUNT(*)::int AS "count"
+      FROM "agent_steps" WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" = $3
+      GROUP BY "taskId", "status", "errorCode" ORDER BY "status", "errorCode" LIMIT 16`,
+    [ids.sessionId, ids.turnId, ids.rootTaskId])
+    const rootEvents = await client.query<TerminalEventSummary>(`SELECT "taskId", "type", COUNT(*)::int AS "count"
+      FROM "agent_events" WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" = $3
+        AND "type" IN ('step.started', 'step.completed', 'model.started', 'model.completed', 'model.failed', 'model.usage')
+      GROUP BY "taskId", "type" ORDER BY "type"`, [ids.sessionId, ids.turnId, ids.rootTaskId])
+    let budget: RootWaitBudgetProjection | null = null
+    try {
+      budget = await readRootStepReservations(client, { kind: "turn", userId: ids.userId, sessionId: ids.sessionId,
+        turnId: ids.turnId, taskId: ids.rootTaskId, rootTaskId: ids.rootTaskId })
+    } catch { /* Keep the bounded Wait/task snapshot even when the ledger itself is unreadable. */ }
+    const snapshot = projectSafeWorkerOneWaitSnapshot({ ...state.rows[0]!, rootTaskId: ids.rootTaskId,
+      childTaskId: ids.childTaskId, rootSteps: rootSteps.rows, rootEvents: rootEvents.rows, budget })
+    await client.query("COMMIT")
+    return snapshot
+  } catch {
+    try { await client?.query("ROLLBACK") } catch { /* Diagnostic read failure stays unavailable. */ }
+    return "worker_one_snapshot=unavailable"
+  } finally { client?.release() }
 }
 
 async function pauseExclusiveTestQueue(queue: TestPausableQueue, ownership: PauseOwnership): Promise<void> {
@@ -451,6 +547,23 @@ describe("Root budget disposable queue pause ownership", () => {
     })
     expect(snapshot).toBe("terminal_snapshot=turn:failed/other;root:failed/verification;child:running/other;rootSteps=none;childSteps=failed:1/other;rootEvents=none;childEvents=modelStarted:1")
     expect(snapshot).not.toContain("private")
+    const waitSnapshot = projectSafeWorkerOneWaitSnapshot({ turnStatus: "failed", turnError: "private turn error",
+      turnLeaseCleared: false, rootStatus: "running", rootFailure: null, childStatus: "queued", childFailure: null,
+      waitStatus: "waiting", waitStatusCount: 1, waitRows: 1, waitingRows: 1, suspendedRows: 0,
+      waitStepRows: 1, missingWaitStepRows: 0, rootTaskId: "private-root-id", childTaskId: "private-child-id",
+      rootSteps: [{ taskId: "private-root-id", status: "failed", errorCode: "private-step-error", count: 1 }],
+      rootEvents: [{ taskId: "private-root-id", type: "model.started", count: 1 }],
+      budget: { stepLimit: 6, usedSteps: 2, childFirstSteps: 2, rootContinuations: 2,
+        rootRemaining: 2, rootWaitableTargetRoots: 1 } })
+    expect(waitSnapshot).toBe("worker_one_snapshot=turn:failed/other/leaseCleared:no;root:running/none;child:queued/none"
+      + ";wait:waiting/1/1/0/1/0;rootSteps=failed:1/other;rootEvents=modelStarted:1;budget=6/2/2/2/2/1")
+    expect(waitSnapshot).not.toContain("private")
+    expect(projectSafeWorkerOneWaitSnapshot({ turnStatus: "private", turnError: "private", turnLeaseCleared: "private",
+      rootStatus: "private", rootFailure: "private", childStatus: "private", childFailure: "private", waitStatus: "private",
+      waitStatusCount: 3, waitRows: -1, waitingRows: 1.1, suspendedRows: Number.NaN, waitStepRows: "raw",
+      missingWaitStepRows: 0, rootTaskId: "private", childTaskId: "private", rootSteps: [], rootEvents: [], budget: null }))
+      .toBe("worker_one_snapshot=turn:other/other/leaseCleared:unknown;root:other/other;child:other/other"
+        + ";wait:mixed/many/many/many/many/0;rootSteps=none;rootEvents=none;budget=unavailable")
   })
 })
 
@@ -623,7 +736,7 @@ async function waitForPersistedWait(ids: FixtureIds, timeoutMs: number): Promise
   throw new Error("Timed out waiting for the durable Root Wait, parked Step, and queued child")
 }
 
-async function assertAcceptedScoutPlanReceipt(pool: Pool, ids: FixtureIds, rootTaskId: string, workerOutput: readonly string[] = []): Promise<void> {
+async function assertAcceptedScoutPlanReceipt(pool: Pool, ids: FixtureIds, rootTaskId: string, workerOutput: readonly string[] = []): Promise<string> {
   const itemId = taskGraphItemId(rootTaskId)
   const proposalKey = taskGraphProposalKey(rootTaskId, 0)
   if (!proposalKey) throw new Error("Root budget fixture plan idempotency key unavailable")
@@ -704,6 +817,7 @@ async function assertAcceptedScoutPlanReceipt(pool: Pool, ids: FixtureIds, rootT
   expect(node.taskId).toBe(toolNode?.taskId)
   expect(node).toMatchObject({ key: "restart-child", templateId: "scout", goal: "Produce a deterministic child result",
     verificationDisposition: "typed" })
+  if (typeof node.taskId !== "string") throw new Error("root_budget_plan_child_identity_invalid")
   expect(node.verification?.schemaVersion).toBe(TASK_GRAPH_VERIFICATION_SCHEMA_VERSION)
   expect(validateTaskGraphVerificationContract(node.verification, "scout").ok).toBe(true)
   expect(taskGraphChildStepReservationPolicy(node.templateId, interactiveScoutTemplate, node)).toBe(CHILD_STEP_RESERVATION_POLICY)
@@ -740,6 +854,7 @@ async function assertAcceptedScoutPlanReceipt(pool: Pool, ids: FixtureIds, rootT
     policy: CHILD_STEP_RESERVATION_POLICY, reservedSteps: 2, state: "reserved", receiptEventId: event.id,
     receiptSequence: event.sequence, graphItemId: itemId, graphRevision: 1, nodeKey: node.key, planStepId: event.causationId,
     planFingerprint: payload?.fingerprint, dispatchOutboxCount: "1" })
+  return node.taskId
 }
 
 async function removeFixtureQueueJobs(queue: Queue<Record<string, unknown>>, ids: FixtureIds): Promise<void> {
@@ -819,6 +934,8 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
     const ids = fixtureIds
     let testFailure: unknown
     let hasTestFailure = false
+    let workerOneWaitRequested = false
+    let workerOneFailureSource: WorkerChild | undefined
     let workerTwoFailureSource: WorkerChild | undefined
     try {
       await pool!.query(`INSERT INTO "User" ("id", "email", "updatedAt") VALUES ($1, $2, CURRENT_TIMESTAMP)`,
@@ -855,13 +972,16 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
       await pauseExclusiveTestQueue(subagentQueue!, queuePauseOwnership)
       expect(await subagentQueue!.isPaused()).toBe(true)
       const workerOne = startFixtureProcess("worker-one", ids)
+      workerOneFailureSource = workerOne
       await waitForLine(workerOne, "WORKER_READY one", 20_000)
       await waitForLine(workerOne, "ROOT_PRE_WAIT_MODEL_BARRIER", workerOneWaitTimeoutMs)
       const root = await pool!.query<{ rootTaskId: string | null }>(`SELECT "rootTaskId" FROM "agent_turns"
         WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3`, [ids.turnId, ids.sessionId, ids.userId])
       expect(root.rows).toHaveLength(1)
       expect(root.rows[0]?.rootTaskId).toBeTruthy()
-      await assertAcceptedScoutPlanReceipt(pool!, ids, root.rows[0]!.rootTaskId!, workerOne.output)
+      const rootTaskId = root.rows[0]!.rootTaskId!
+      ids.rootTaskId = rootTaskId
+      ids.childTaskId = await assertAcceptedScoutPlanReceipt(pool!, ids, rootTaskId, workerOne.output)
       const preWaitClient = await pool!.connect()
       let preWaitBudget: Awaited<ReturnType<typeof readRootStepReservations>> | undefined
       try {
@@ -875,6 +995,7 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
       } finally { preWaitClient.release() }
       expect(preWaitBudget).toMatchObject({ stepLimit: 6, usedSteps: 2, childFirstSteps: 2, rootContinuations: 2 })
       workerOne.stdin?.write("continue-root\n")
+      workerOneWaitRequested = true
       await waitForLine(workerOne, "ROOT_WAIT_PERSISTED", workerOneWaitTimeoutMs)
       const wait = await waitForPersistedWait(ids, 10_000)
       ids.waitId = wait.waitId
@@ -1036,7 +1157,11 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
       await waitForExit(workerTwo, "Worker two graceful shutdown", 20_000)
       expect(workerTwo.exitCode).toBe(0)
     } catch (error) {
-      if (workerTwoFailureSource && workerTwoFailureSource.exitCode !== null
+      if (workerOneWaitRequested && workerOneFailureSource
+        && safeFixturePhase(safeFixtureProgress(workerOneFailureSource.output)) === "pre_wait_budget_check"
+        && !workerOneFailureSource.output.includes("ROOT_WAIT_PERSISTED")) {
+        testFailure = new Error(`${fixtureFailureDiagnostic(workerOneFailureSource)}; ${await safeWorkerOneWaitSnapshot(ids)}`)
+      } else if (workerTwoFailureSource && workerTwoFailureSource.exitCode !== null
         && safeFixtureErrorCategory(workerTwoFailureSource.errors) === "turn_terminal"
         && !workerTwoFailureSource.output.includes("ROOT_WAIT_CONTEXT_VERIFIED")) {
         testFailure = new Error(`${fixtureFailureDiagnostic(workerTwoFailureSource)}; ${await safeWorkerTwoTerminalSnapshot(ids)}`)

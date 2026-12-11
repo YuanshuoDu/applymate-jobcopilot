@@ -781,7 +781,8 @@ async function createWaitFixture(database: Pool, options: { maxSteps?: number; i
       type: "step.started", correlationId: rootStepId, causationId: null,
       idempotencyKey: `turn:${turnId}:event:step-started:${rootStepId}`,
       payload: { stepId: rootStepId, ordinal: started.ordinal, taskId: root.id } })
-    const context = await new StepContextBuilder(createPgInputClaimStore(database, { userId }), createPgContextOwnerFence(database)).build({
+    const contextBuilder = new StepContextBuilder(createPgInputClaimStore(database, { userId }), createPgContextOwnerFence(database))
+    const context = await contextBuilder.build({
       scope: { userId }, sessionId, turnId, stepId: rootStepId, taskId: rootTaskId,
       snapshot: { system: [], profile: [], goal: { id: turnId, content: { goal: "Exercise a production Root budget Wait" } },
         steerHistory: [], businessRefs: [], toolObservations: [], taskGraphRevision: 0 },
@@ -854,21 +855,55 @@ async function createWaitFixture(database: Pool, options: { maxSteps?: number; i
       type: "step.completed", correlationId: rootStepId, causationId: planEvent.rows[0]!.id,
       idempotencyKey: `turn:${turnId}:event:step-completed:${rootStepId}`,
       payload: { stepId: rootStepId, status: "completed", taskId: rootTaskId, toolCallCount: 1 } })
-    const wait = await turnStore.startRootStepOrWait!({ owner, stepId: `turn:${turnId}:step:1`, ordinal: 1, attempt: 1,
+    const continuationStepId = `turn:${turnId}:step:1`
+    const continuationAdmission = await turnStore.startRootStepOrWait!({ owner, stepId: continuationStepId, ordinal: 1, attempt: 1,
+      inputThroughSequence: 0n, consumedInputIds: [], modelProfileSnapshot: MODEL_SNAPSHOT, now: new Date(), causationId: completed.id })
+    if (continuationAdmission.kind !== "started") throw new Error("Root budget fixture did not admit its available continuation Step")
+    const continuationStarted = continuationAdmission.step
+    expect(continuationStarted).toMatchObject({ id: continuationStepId, ordinal: 1 })
+    const continuationWriter = rootEventWriter(owner, turnStore)
+    continuationWriter.seedCausationId(completed.id)
+    await continuationWriter.append("step.started", continuationStepId, null,
+      { stepId: continuationStepId, ordinal: 1, taskId: rootTaskId }, `step-started:${continuationStepId}`)
+    const continuationContext = await contextBuilder.build({ scope: { userId }, sessionId, turnId, stepId: continuationStepId,
+      taskId: rootTaskId, snapshot: { system: [], profile: [], goal: { id: turnId,
+        content: { goal: "Exercise a production Root budget Wait" } }, steerHistory: [], businessRefs: [], toolObservations: [], taskGraphRevision: 1 },
+      lease: { ownerId: lease.ownerId, leaseVersion: lease.leaseVersion, now: new Date() } })
+    const continuationAgenda = buildCognitiveActionAgenda(continuationContext)
+    const continuationAgendaReceipt = buildCognitiveAgendaStepReceipt({
+      scope: { sessionId, turnId, taskId: rootTaskId, stepId: continuationStepId }, rootTaskId,
+      context: continuationContext, agenda: continuationAgenda,
+      inputThroughSequence: continuationContext.inputThroughSequence, consumedInputIds: continuationContext.consumedInputIds,
+    })
+    const continuationAgendaKey = cognitiveAgendaReceiptIdempotencyKey(continuationStepId)
+    if (!continuationAgendaReceipt || !continuationAgendaKey) throw new Error("Root budget fixture could not build the post-plan agenda")
+    await continuationWriter.append(COGNITIVE_AGENDA_EVENT_TYPE, continuationStepId, null,
+      continuationAgendaReceipt, continuationAgendaKey)
+    await runAdmittedModelStep({ writer: continuationWriter, stepId: continuationStepId, taskId: rootTaskId,
+      provider: PROFILE.provider, model: PROFILE.model, invoke: async () => ({ toolCalls: [] }) })
+    await turnStore.updateStep({ owner, stepId: continuationStepId, status: "completed", finishReason: null, errorCode: null,
+      inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0, now: new Date() })
+    const continuationCompleted = await continuationWriter.append("step.completed", continuationStepId, null,
+      { stepId: continuationStepId, status: "completed", taskId: rootTaskId, toolCallCount: 0 }, `step-completed:${continuationStepId}`)
+    const expectedChildFirstSteps = 2 + (options.includeAnalyst ? 1 : 0)
+    const preWaitBudget = await productionBudget(database, created)
+    expect(preWaitBudget).toMatchObject({ stepLimit: maxSteps, usedSteps: 2, childFirstSteps: expectedChildFirstSteps,
+      rootContinuations: 2, rootRemaining: 2, rootWaitableTargetRoots: 1 + (options.includeAnalyst ? 1 : 0) })
+    expect(preWaitBudget.usedSteps + preWaitBudget.childFirstSteps + preWaitBudget.rootContinuations).toBe(maxSteps)
+    const wait = await turnStore.startRootStepOrWait!({ owner, stepId: `turn:${turnId}:step:2`, ordinal: 2, attempt: 1,
       inputThroughSequence: 0n, consumedInputIds: [], modelProfileSnapshot: MODEL_SNAPSHOT,
-      now: new Date(), causationId: completed.id })
+      now: new Date(), causationId: continuationCompleted })
     if (wait.kind !== "waiting") throw new Error("Root budget fixture did not enter the durable dependency Wait")
     created.waitId = wait.waitId
-    await roots.finish({ lease, rootTaskId, result: { status: "waiting_for_dependency", stepCount: 2,
+    await roots.finish({ lease, rootTaskId, result: { status: "waiting_for_dependency", stepCount: 3,
       toolCallCount: 1, waitId: wait.waitId, waitKind: "root_budget" }, now: new Date() })
     const handoff = await createRootBudgetWaitHandoff(database as unknown as RootBudgetWaitPool)({
       lease, waitId: wait.waitId, now: new Date(),
     })
     if (handoff.status !== "suspended") throw new Error("Root budget fixture did not commit the Wait handoff")
     const reservations = await productionBudget(database, created)
-    const expectedChildFirstSteps = 2 + (options.includeAnalyst ? 1 : 0)
-    expect(reservations).toMatchObject({ stepLimit: maxSteps, usedSteps: 2,
-      childFirstSteps: expectedChildFirstSteps, rootContinuations: 1 })
+    expect(reservations).toMatchObject({ stepLimit: maxSteps, usedSteps: 3, childFirstSteps: expectedChildFirstSteps,
+      rootContinuations: 1, rootRemaining: 1 })
     expect(reservations.usedSteps + reservations.childFirstSteps + reservations.rootContinuations).toBeLessThanOrEqual(maxSteps)
     return created
   } catch (error: unknown) {
