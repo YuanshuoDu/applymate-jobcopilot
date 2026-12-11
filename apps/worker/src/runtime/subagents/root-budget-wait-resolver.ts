@@ -111,7 +111,14 @@ export async function resolveRootBudgetWait(input: { pool: RootBudgetWaitPool; u
   if (![input.userId, input.sessionId, input.waitId].every(text) || !(input.now instanceof Date) || !Number.isFinite(input.now.getTime())) failRootBudgetWait("wait_invalid")
   return withRootBudgetWaitTransaction(input.pool, input.userId, async client => {
     const { session, turn, root, wait } = await lockRootBudgetWaitScope(client, input)
-    if (input.expectedCandidate && !rootBudgetWaitDiscoveryCandidateMatches(input.expectedCandidate, wait)) failRootBudgetWait("wait_invalid")
+    if (input.expectedCandidate) {
+      // Read the immutable insert generation only after Session → Turn → Root → Wait locks.
+      const identity = await client.query<{ discoverySequence: unknown }>(`SELECT discovery_sequence::text AS "discoverySequence"
+        FROM root_wait_discovery.wait_sequences WHERE wait_id = $1 AND user_id = $2`, [wait.id, wait.userId])
+      const discoverySequence = identity.rows.length === 1 ? identity.rows[0]?.discoverySequence : null
+      if (typeof discoverySequence !== "string"
+        || !rootBudgetWaitDiscoveryCandidateMatches(input.expectedCandidate, { ...wait, discoverySequence })) failRootBudgetWait("wait_invalid")
+    }
     const targets = parseRootBudgetWaitTargetTaskIds(wait.targetTaskIds), matched = targets && parseRootBudgetWaitMatchedTaskIds(wait.matchedTaskIds, targets)
     if (!targets || !matched) failRootBudgetWait()
     if (wait.status !== "waiting") {

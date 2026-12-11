@@ -26,18 +26,18 @@ function disposableUrl(): string | null {
   }
   return value
 }
-type Seed = Readonly<{ userId: string; sessionId: string; turnId: string; rootTaskId: string; stepId: string; waitId: string }>
+type Seed = Readonly<{ userId: string; sessionId: string; turnId: string; rootTaskId: string; stepId: string; waitId: string; discoverySequence: string }>
 const url = disposableUrl(), describePg = url ? describe : describe.skip
-let pool: Pool | undefined, scannerPool: Pool | undefined, candidatePool: Pool | undefined
+let pool: Pool | undefined, scannerPool: Pool | undefined, secondScannerPool: Pool | undefined, candidatePool: Pool | undefined
 let discovery: RootBudgetWaitDiscovery
 let scannerPassword: string | undefined
 const seeds: Seed[] = []
 const quoteIdent = (value: string) => `"${value.replaceAll('"', '""')}"`
 
-async function seed(owner: "one" | "two" | "z", status: "waiting" | "ready" = "waiting"): Promise<Seed> {
+async function seed(owner: "one" | "two" | "z", status: "waiting" | "ready" = "waiting", waitIdOverride?: string): Promise<Seed> {
   const suffix = randomUUID(), prefix = `!root-budget-discovery-${owner}-${suffix}`
   const value = { userId: `discovery-user-${suffix}`, sessionId: `${prefix}-session`, turnId: `${prefix}-turn`,
-    rootTaskId: `${prefix}-root`, stepId: `${prefix}-wait-step`, waitId: `${prefix}-wait` }
+    rootTaskId: `${prefix}-root`, stepId: `${prefix}-wait-step`, waitId: waitIdOverride ?? `${prefix}-wait` }
   await pool!.query(`INSERT INTO "User" ("id", "email", "updatedAt") VALUES ($1, $2, clock_timestamp())`,
     [value.userId, `${value.userId}@example.invalid`])
   await pool!.query(`INSERT INTO "agent_sessions" ("id", "userId", "goal", "status", "source", "updatedAt")
@@ -67,16 +67,19 @@ async function seed(owner: "one" | "two" | "z", status: "waiting" | "ready" = "w
       CASE WHEN $12 = 'waiting' THEN NULL ELSE clock_timestamp() END)`,
   [value.waitId, value.userId, value.sessionId, value.turnId, value.rootTaskId, value.stepId, `${value.rootTaskId}:wait`, `${prefix}-receipt`,
     anchorStep, JSON.stringify([targetId]), JSON.stringify(status === "ready" ? [targetId] : []), status, JSON.stringify({ status })])
-  seeds.push(value)
-  return value
+  const identity = await pool!.query<{ discoverySequence: string }>(`SELECT discovery_sequence::text AS "discoverySequence"
+    FROM root_wait_discovery.wait_sequences WHERE wait_id = $1`, [value.waitId])
+  if (identity.rows.length !== 1 || typeof identity.rows[0]?.discoverySequence !== "string") throw new Error("Wait sequence fixture missing")
+  const fixture = { ...value, discoverySequence: identity.rows[0].discoverySequence }
+  seeds.push(fixture)
+  return fixture
 }
 
 async function resetCursor(): Promise<void> {
   await pool!.query("DELETE FROM root_wait_discovery.pending_candidates")
   await pool!.query("DELETE FROM root_wait_discovery.retry_queue")
-  await pool!.query(`UPDATE root_wait_discovery.scan_state SET after_turn_id = NULL, after_wait_id = NULL,
-    cycle_max_turn_id = NULL, cycle_max_wait_id = NULL, pending_turn_id = NULL, pending_wait_id = NULL,
-    pending_cycle_max_turn_id = NULL, pending_cycle_max_wait_id = NULL, pending_page_id = NULL,
+  await pool!.query(`UPDATE root_wait_discovery.scan_state SET after_sequence = NULL, cycle_max_sequence = NULL,
+    pending_sequence = NULL, pending_cycle_max_sequence = NULL, pending_page_id = NULL,
     pending_capacity_limited = FALSE,
     lease_token = NULL, lease_expires_at = NULL WHERE id`)
 }
@@ -95,13 +98,19 @@ async function candidateConnection(work: (client: PoolClient) => Promise<void>):
 
 describePg("restricted Root Wait discovery on disposable PostgreSQL", () => {
   beforeAll(async () => {
-    pool = new Pool({ connectionString: url!, max: 5 })
+    const fixtureUrl = new URL(url!)
+    fixtureUrl.searchParams.set("application_name", "root_wait_discovery_fixture")
+    pool = new Pool({ connectionString: fixtureUrl.toString(), max: 5 })
     scannerPassword = randomUUID().replaceAll("-", "") + randomUUID().replaceAll("-", "")
     await pool.query(`ALTER ROLE ${quoteIdent(SCANNER_ROLE)} PASSWORD '${scannerPassword}'`)
     const scannerUrl = new URL(url!)
     scannerUrl.username = SCANNER_ROLE
     scannerUrl.password = scannerPassword
+    scannerUrl.searchParams.set("application_name", "root_wait_discovery_scanner_primary")
     scannerPool = new Pool({ connectionString: scannerUrl.toString(), max: 1 })
+    const secondScannerUrl = new URL(scannerUrl)
+    secondScannerUrl.searchParams.set("application_name", "root_wait_discovery_scanner_secondary")
+    secondScannerPool = new Pool({ connectionString: secondScannerUrl.toString(), max: 1 })
     candidatePool = new Pool({ connectionString: url!, max: 2 })
     discovery = postgresRootBudgetWaitDiscovery(scannerPool, candidatePool)
     expect(await discovery.verify()).toBe(true)
@@ -112,13 +121,13 @@ describePg("restricted Root Wait discovery on disposable PostgreSQL", () => {
   afterAll(async () => {
     await pool?.query("DELETE FROM root_wait_discovery.pending_candidates").catch(() => undefined)
     await pool?.query("DELETE FROM root_wait_discovery.retry_queue").catch(() => undefined)
-    await pool?.query(`UPDATE root_wait_discovery.scan_state SET after_turn_id = NULL, after_wait_id = NULL,
-      cycle_max_turn_id = NULL, cycle_max_wait_id = NULL, pending_turn_id = NULL, pending_wait_id = NULL,
-      pending_cycle_max_turn_id = NULL, pending_cycle_max_wait_id = NULL, pending_page_id = NULL,
+    await pool?.query(`UPDATE root_wait_discovery.scan_state SET after_sequence = NULL, cycle_max_sequence = NULL,
+      pending_sequence = NULL, pending_cycle_max_sequence = NULL, pending_page_id = NULL,
       pending_capacity_limited = FALSE,
       lease_token = NULL, lease_expires_at = NULL WHERE id`).catch(() => undefined)
     for (const fixture of seeds) await pool?.query(`DELETE FROM "User" WHERE "id" = $1`, [fixture.userId]).catch(() => undefined)
     await scannerPool?.end()
+    await secondScannerPool?.end()
     await candidatePool?.end()
     await pool?.query(`ALTER ROLE ${quoteIdent(SCANNER_ROLE)} WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS PASSWORD NULL`).catch(() => undefined)
     await pool?.end()
@@ -135,7 +144,22 @@ describePg("restricted Root Wait discovery on disposable PostgreSQL", () => {
       await expect(scanner.query(`SELECT protocol_version FROM root_wait_discovery.scan_state`)).rejects.toMatchObject({ code: "42501" })
       await expect(scanner.query(`SELECT wait_id FROM root_wait_discovery.pending_candidates`)).rejects.toMatchObject({ code: "42501" })
       await expect(scanner.query(`SELECT wait_id FROM root_wait_discovery.retry_queue`)).rejects.toMatchObject({ code: "42501" })
+      await expect(scanner.query(`SELECT wait_id FROM root_wait_discovery.wait_sequences`)).rejects.toMatchObject({ code: "42501" })
     } finally { scanner.release() }
+
+    await candidateConnection(async client => {
+      await client.query("BEGIN")
+      try {
+        await client.query("SELECT set_config('app.user_id', $1, true)", [first.userId])
+        const mapping = await client.query(`SELECT wait_id, user_id FROM root_wait_discovery.wait_sequences
+          WHERE wait_id = ANY($1::text[]) ORDER BY wait_id`, [[first.waitId, second.waitId]])
+        expect(mapping.rows).toEqual([{ wait_id: first.waitId, user_id: first.userId }])
+      } finally { await client.query("ROLLBACK") }
+      await expect(client.query(`UPDATE root_wait_discovery.wait_sequences SET user_id = $1 WHERE wait_id = $2`,
+        [first.userId, second.waitId])).rejects.toMatchObject({ code: "42501" })
+      await expect(client.query(`INSERT INTO root_wait_discovery.wait_sequences (wait_id, user_id, discovery_sequence)
+        VALUES ($1, $2, 9223372036854775807)`, [second.waitId, first.userId])).rejects.toMatchObject({ code: "42501" })
+    })
 
     const eligible = await pool!.query<{ count: string }>(`SELECT count(*)::text AS count FROM public.agent_root_budget_waits
       WHERE "consumedAt" IS NULL AND "suspendedAt" IS NULL AND "status" IN ('waiting','ready','timed_out','interrupted','closed','scope_conflict')`)
@@ -148,15 +172,15 @@ describePg("restricted Root Wait discovery on disposable PostgreSQL", () => {
       expect(page!.leaseToken).toMatch(/^[0-9a-f-]{36}$/i)
       expect(page!.candidates.length).toBeLessThanOrEqual(100)
       for (const value of page!.candidates) {
-        expect(Object.keys(value).sort()).toEqual(["delivery", "protocolVersion", "rootTaskId", "sessionId", "stepId", "turnId", "userId", "waitId"])
+        expect(Object.keys(value).sort()).toEqual(["delivery", "discoverySequence", "protocolVersion", "rootTaskId", "sessionId", "stepId", "turnId", "userId", "waitId"])
         seen.set(value.waitId, value)
         expect(await discovery.completeCandidate(page!.leaseToken!, value)).toBe(true)
       }
       expect(await discovery.acknowledgePage(page!.leaseToken!)).toBe(true)
     }
-    expect(seen.get(first.waitId)).toEqual({ delivery: "fresh", protocolVersion: 1, waitId: first.waitId, userId: first.userId,
+    expect(seen.get(first.waitId)).toEqual({ delivery: "fresh", discoverySequence: first.discoverySequence, protocolVersion: 1, waitId: first.waitId, userId: first.userId,
       sessionId: first.sessionId, turnId: first.turnId, rootTaskId: first.rootTaskId, stepId: first.stepId })
-    expect(seen.get(second.waitId)).toEqual({ delivery: "fresh", protocolVersion: 1, waitId: second.waitId, userId: second.userId,
+    expect(seen.get(second.waitId)).toEqual({ delivery: "fresh", discoverySequence: second.discoverySequence, protocolVersion: 1, waitId: second.waitId, userId: second.userId,
       sessionId: second.sessionId, turnId: second.turnId, rootTaskId: second.rootTaskId, stepId: second.stepId })
   })
 
@@ -164,9 +188,9 @@ describePg("restricted Root Wait discovery on disposable PostgreSQL", () => {
     const first = await seed("one"), second = await seed("two")
     await candidateConnection(async client => {
       await expect(client.query("SELECT * FROM root_wait_discovery.claim_page(1)")).rejects.toMatchObject({ code: "42501" })
-      await expect(client.query("SELECT * FROM root_wait_discovery.complete_candidate(NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)"))
+      await expect(client.query("SELECT * FROM root_wait_discovery.complete_candidate(NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)"))
         .rejects.toMatchObject({ code: "42501" })
-      await expect(client.query("SELECT * FROM root_wait_discovery.defer_candidate(NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)"))
+      await expect(client.query("SELECT * FROM root_wait_discovery.defer_candidate(NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)"))
         .rejects.toMatchObject({ code: "42501" })
       await client.query("BEGIN")
       try {
@@ -187,7 +211,7 @@ describePg("restricted Root Wait discovery on disposable PostgreSQL", () => {
       await client.query("SELECT set_config('app.user_id', $1, false)", [second.userId])
       return client
     } }
-    const mismatched = { delivery: "fresh" as const, protocolVersion: 1, waitId: first.waitId, userId: second.userId,
+    const mismatched = { delivery: "fresh" as const, discoverySequence: first.discoverySequence, protocolVersion: 1, waitId: first.waitId, userId: second.userId,
       sessionId: first.sessionId, turnId: first.turnId, rootTaskId: first.rootTaskId, stepId: first.stepId }
     for (let attempt = 0; attempt < 2; attempt += 1) {
       await expect(resolveRootBudgetWait({ pool: scopedPool, userId: first.userId, sessionId: first.sessionId, waitId: first.waitId,
@@ -207,6 +231,10 @@ describePg("restricted Root Wait discovery on disposable PostgreSQL", () => {
       expect(await discovery.verify()).toBe(false)
       await pool!.query(`ALTER ROLE ${quoteIdent(SCANNER_ROLE)} NOBYPASSRLS`)
 
+      await pool!.query(`ALTER ROLE applymate_candidate LOGIN`)
+      expect(await discovery.verify()).toBe(false)
+      await pool!.query(`ALTER ROLE applymate_candidate NOLOGIN`)
+
       await pool!.query(`GRANT ${quoteIdent(bridge)} TO ${quoteIdent(SCANNER_ROLE)} WITH ADMIN OPTION`)
       expect(await discovery.verify()).toBe(false)
       await pool!.query(`REVOKE ${quoteIdent(bridge)} FROM ${quoteIdent(SCANNER_ROLE)}`)
@@ -217,9 +245,17 @@ describePg("restricted Root Wait discovery on disposable PostgreSQL", () => {
       await pool!.query(`REVOKE ${quoteIdent(leaf)} FROM ${quoteIdent(bridge)}`)
       await pool!.query(`REVOKE ${quoteIdent(bridge)} FROM ${quoteIdent(SCANNER_ROLE)}`)
 
+      await pool!.query(`GRANT ${quoteIdent(bridge)} TO applymate_candidate`)
+      expect(await discovery.verify()).toBe(false)
+      await pool!.query(`REVOKE ${quoteIdent(bridge)} FROM applymate_candidate`)
+
       await pool!.query(`GRANT SELECT ON public.agent_root_budget_waits TO ${quoteIdent(SCANNER_ROLE)}`)
       expect(await discovery.verify()).toBe(false)
       await pool!.query(`REVOKE SELECT ON public.agent_root_budget_waits FROM ${quoteIdent(SCANNER_ROLE)}`)
+
+      await pool!.query(`GRANT CREATE ON SCHEMA public TO ${quoteIdent(SCANNER_ROLE)}`)
+      expect(await discovery.verify()).toBe(false)
+      await pool!.query(`REVOKE CREATE ON SCHEMA public FROM ${quoteIdent(SCANNER_ROLE)}`)
       expect(await discovery.verify()).toBe(true)
     } finally {
       await pool!.query(`REVOKE ${quoteIdent(bridge)} FROM ${quoteIdent(SCANNER_ROLE)}`).catch(() => undefined)
@@ -231,11 +267,20 @@ describePg("restricted Root Wait discovery on disposable PostgreSQL", () => {
     }
   })
 
-  it("fails closed on function, policy, and Wait-table ownership drift", async () => {
+  it("fails closed on candidate policy/ACL, function, trigger, and Wait-table ownership drift", async () => {
     const claim = "root_wait_discovery.claim_page(integer)"
     await pool!.query(`ALTER FUNCTION ${claim} SET search_path = public, pg_catalog`)
     expect(await discovery.verify()).toBe(false)
     await pool!.query(`ALTER FUNCTION ${claim} RESET search_path`)
+
+    const renewDefinition = await pool!.query<{ definition: string }>(`SELECT pg_catalog.pg_get_functiondef(
+      'root_wait_discovery.renew_page(uuid)'::regprocedure) AS definition`)
+    await pool!.query(`CREATE OR REPLACE FUNCTION root_wait_discovery.renew_page(p_token UUID) RETURNS BOOLEAN
+      LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $function$
+      BEGIN EXECUTE 'SELECT 1'; RETURN FALSE; END;
+      $function$`)
+    try { expect(await discovery.verify()).toBe(false) }
+    finally { await pool!.query(renewDefinition.rows[0]!.definition) }
 
     await pool!.query(`REVOKE EXECUTE ON FUNCTION ${claim} FROM ${quoteIdent(SCANNER_ROLE)}`)
     expect(await discovery.verify()).toBe(false)
@@ -245,8 +290,44 @@ describePg("restricted Root Wait discovery on disposable PostgreSQL", () => {
     expect(await discovery.verify()).toBe(false)
     await pool!.query(`ALTER POLICY agent_root_budget_wait_discovery_select ON public.agent_root_budget_waits TO ${quoteIdent(DEFINER_ROLE)}`)
 
+    await pool!.query(`CREATE POLICY root_wait_discovery_candidate_permissive ON public.agent_root_budget_waits
+      FOR SELECT TO applymate_candidate USING (TRUE)`)
+    try { expect(await discovery.verify()).toBe(false) }
+    finally { await pool!.query(`DROP POLICY root_wait_discovery_candidate_permissive ON public.agent_root_budget_waits`) }
+
+    const unexpectedReader = `root_wait_policy_reader_${randomUUID().replaceAll("-", "")}`
+    const unexpectedPolicy = `root_wait_discovery_unexpected_${randomUUID().replaceAll("-", "")}`
+    await pool!.query(`CREATE ROLE ${quoteIdent(unexpectedReader)} NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS`)
+    try {
+      await pool!.query(`GRANT SELECT ON public.agent_root_budget_waits TO ${quoteIdent(unexpectedReader)}`)
+      await pool!.query(`CREATE POLICY ${quoteIdent(unexpectedPolicy)} ON public.agent_root_budget_waits
+      FOR SELECT TO ${quoteIdent(unexpectedReader)} USING (TRUE)`)
+      expect(await discovery.verify()).toBe(false)
+    }
+    finally {
+      await pool!.query(`DROP POLICY IF EXISTS ${quoteIdent(unexpectedPolicy)} ON public.agent_root_budget_waits`)
+      await pool!.query(`REVOKE SELECT ON public.agent_root_budget_waits FROM ${quoteIdent(unexpectedReader)}`)
+      await pool!.query(`DROP ROLE IF EXISTS ${quoteIdent(unexpectedReader)}`)
+    }
+
+    await pool!.query(`GRANT UPDATE ("id") ON public.agent_root_budget_waits TO applymate_candidate`)
+    try { expect(await discovery.verify()).toBe(false) }
+    finally { await pool!.query(`REVOKE UPDATE ("id") ON public.agent_root_budget_waits FROM applymate_candidate`) }
+
+    await pool!.query(`ALTER TABLE public.agent_root_budget_waits DISABLE TRIGGER root_wait_discovery_wait_sequence`)
+    try { expect(await discovery.verify()).toBe(false) }
+    finally { await pool!.query(`ALTER TABLE public.agent_root_budget_waits ENABLE TRIGGER root_wait_discovery_wait_sequence`) }
+
+    await pool!.query(`ALTER SEQUENCE root_wait_discovery.wait_discovery_sequence CACHE 2`)
+    try { expect(await discovery.verify()).toBe(false) }
+    finally { await pool!.query(`ALTER SEQUENCE root_wait_discovery.wait_discovery_sequence CACHE 1`) }
+
     const owner = await pool!.query<{ name: string }>(`SELECT pg_catalog.pg_get_userbyid(relowner) AS name
       FROM pg_catalog.pg_class WHERE oid = 'public.agent_root_budget_waits'::regclass`)
+    const candidateCreate = await pool!.query<{ granted: boolean }>(`SELECT EXISTS (
+      SELECT 1 FROM pg_catalog.aclexplode(COALESCE(schema.nspacl, pg_catalog.acldefault('n', schema.nspowner))) AS acl
+      WHERE acl.grantee = 'applymate_candidate'::regrole AND acl.privilege_type = 'CREATE') AS granted
+      FROM pg_catalog.pg_namespace AS schema WHERE schema.nspname = 'public'`)
     await pool!.query(`GRANT CREATE ON SCHEMA public TO ${quoteIdent(DEFINER_ROLE)}`)
     try {
       await pool!.query(`ALTER TABLE public.agent_root_budget_waits OWNER TO ${quoteIdent(DEFINER_ROLE)}`)
@@ -255,7 +336,74 @@ describePg("restricted Root Wait discovery on disposable PostgreSQL", () => {
       await pool!.query(`ALTER TABLE public.agent_root_budget_waits OWNER TO ${quoteIdent(owner.rows[0]!.name)}`)
       await pool!.query(`REVOKE CREATE ON SCHEMA public FROM ${quoteIdent(DEFINER_ROLE)}`)
     }
+    await pool!.query(`GRANT CREATE ON SCHEMA public TO applymate_candidate`)
+    try {
+      await pool!.query(`ALTER TABLE public.agent_root_budget_waits OWNER TO applymate_candidate`)
+      expect(await discovery.verify()).toBe(false)
+    } finally {
+      await pool!.query(`ALTER TABLE public.agent_root_budget_waits OWNER TO ${quoteIdent(owner.rows[0]!.name)}`)
+      if (candidateCreate.rows[0]?.granted !== true) await pool!.query(`REVOKE CREATE ON SCHEMA public FROM applymate_candidate`)
+    }
     expect(await discovery.verify()).toBe(true)
+  })
+
+  it("keeps Session-to-Wait resolution, scanner acknowledgement, and Wait deletion deadlock-free", async () => {
+    const fixture = await seed("one")
+    let enterMapping!: () => void, releaseMapping!: () => void, resolverPid = 0, deleted = false
+    const atMapping = new Promise<void>(resolve => { enterMapping = resolve })
+    const mappingBarrier = new Promise<void>(resolve => { releaseMapping = resolve })
+    const lockOrderPool = {
+      async connect() {
+        const client = await candidatePool!.connect()
+        await client.query("SET ROLE applymate_candidate")
+        await client.query("SELECT set_config('app.user_id', $1, false)", [fixture.userId])
+        resolverPid = Number((await client.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0]?.pid)
+        return {
+          async query(sql: string, values?: unknown[]) {
+            if (sql.includes("FROM root_wait_discovery.wait_sequences")) { enterMapping(); await mappingBarrier }
+            return client.query(sql, values as never)
+          },
+          release: () => client.release(),
+        }
+      },
+    } as unknown as RootBudgetWaitPool
+    const expectedCandidate: RootBudgetWaitDiscoveredCandidate = { delivery: "fresh", protocolVersion: 1,
+      waitId: fixture.waitId, discoverySequence: fixture.discoverySequence, userId: fixture.userId, sessionId: fixture.sessionId,
+      turnId: fixture.turnId, rootTaskId: fixture.rootTaskId, stepId: fixture.stepId }
+    const resolution = resolveRootBudgetWait({ pool: lockOrderPool, userId: fixture.userId, sessionId: fixture.sessionId,
+      waitId: fixture.waitId, expectedCandidate, now: new Date() })
+    let deletion: Promise<unknown> | undefined
+    try {
+      await vi.waitFor(async () => expect(resolverPid).toBeGreaterThan(0), { timeout: 5000, interval: 20 })
+      await atMapping
+      deletion = pool!.query(`DELETE FROM public.agent_root_budget_waits WHERE "id" = $1 AND "userId" = $2`,
+        [fixture.waitId, fixture.userId]).then(result => { deleted = result.rowCount === 1; return result })
+      await vi.waitFor(async () => {
+        const waiting = await pool!.query<{ pid: number; blockers: number[] }>(`SELECT activity.pid, pg_catalog.pg_blocking_pids(activity.pid) AS blockers
+          FROM pg_catalog.pg_stat_activity AS activity WHERE activity.application_name = 'root_wait_discovery_fixture'
+            AND activity.state = 'active' AND activity.wait_event_type = 'Lock'
+            AND activity.query ILIKE '%DELETE FROM public.agent_root_budget_waits%'`)
+        expect(waiting.rows).toHaveLength(1)
+        expect(waiting.rows[0]?.blockers).toContain(resolverPid)
+      }, { timeout: 5000, interval: 20 })
+
+      const page = await discovery.claimPage(2)
+      expect(page?.candidates).toHaveLength(1)
+      expect(page?.candidates[0]).toMatchObject({ waitId: fixture.waitId, discoverySequence: fixture.discoverySequence })
+      expect(await discovery.completeCandidate(page!.leaseToken!, page!.candidates[0]!)).toBe(true)
+      expect(await discovery.acknowledgePage(page!.leaseToken!)).toBe(true)
+      expect(deleted).toBe(false)
+      releaseMapping()
+      await expect(resolution).resolves.toMatchObject({ status: "waiting" })
+      await deletion
+      expect(deleted).toBe(true)
+      const remaining = await pool!.query(`SELECT count(*)::text AS count FROM root_wait_discovery.wait_sequences WHERE wait_id = $1`, [fixture.waitId])
+      expect(remaining.rows).toEqual([{ count: "0" }])
+    } finally {
+      releaseMapping()
+      await resolution.catch(() => undefined)
+      await deletion?.catch(() => undefined)
+    }
   })
 
   it("rotates fair pages, serializes scanner claims, reclaims expired leases, and rejects stale tokens", async () => {
@@ -283,12 +431,38 @@ describePg("restricted Root Wait discovery on disposable PostgreSQL", () => {
     expect(wrapped).toBe(true)
 
     await resetCursor()
-    const secondScanner = postgresRootBudgetWaitDiscovery(scannerPool!, candidatePool!)
-    const simultaneous = await Promise.all([discovery.claimPage(2), secondScanner.claimPage(2)])
-    expect(simultaneous.map(page => page?.status).sort()).toEqual(["busy", "claimed"])
-    const winner = simultaneous.find(page => page?.status === "claimed")!
-    for (const candidate of winner.candidates) expect(await discovery.completeCandidate(winner.leaseToken!, candidate)).toBe(true)
-    expect(await discovery.acknowledgePage(winner.leaseToken!)).toBe(true)
+    const secondScanner = postgresRootBudgetWaitDiscovery(secondScannerPool!, candidatePool!)
+    const holder = await scannerPool!.connect()
+    let contender: Promise<Awaited<ReturnType<typeof secondScanner.claimPage>>> | undefined
+    let holderToken: string | null = null
+    try {
+      await holder.query("BEGIN")
+      const holderPid = Number((await holder.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0]?.pid)
+      const held = await holder.query<{ status: string; leaseToken: string }>("SELECT * FROM root_wait_discovery.claim_page($1::integer)", [2])
+      expect(held.rows[0]?.status).toBe("claimed")
+      holderToken = held.rows[0]?.leaseToken ?? null
+      expect(holderToken).toBeTruthy()
+      contender = secondScanner.claimPage(2)
+      await vi.waitFor(async () => {
+        const waiting = await pool!.query<{ pid: number; blockers: number[] }>(`SELECT activity.pid, pg_catalog.pg_blocking_pids(activity.pid) AS blockers
+          FROM pg_catalog.pg_stat_activity AS activity WHERE activity.application_name = 'root_wait_discovery_scanner_secondary'
+            AND activity.state = 'active' AND activity.wait_event_type = 'Lock'`)
+        expect(waiting.rows).toHaveLength(1)
+        expect(waiting.rows[0]?.pid).not.toBe(holderPid)
+        expect(waiting.rows[0]?.blockers).toContain(holderPid)
+      }, { timeout: 5000, interval: 20 })
+      await holder.query("COMMIT")
+      expect(await contender).toMatchObject({ status: "busy" })
+      for (const fixture of [first, second]) expect(await discovery.completeCandidate(holderToken!, {
+        delivery: "fresh", protocolVersion: 1, waitId: fixture.waitId, discoverySequence: fixture.discoverySequence,
+        userId: fixture.userId, sessionId: fixture.sessionId, turnId: fixture.turnId, rootTaskId: fixture.rootTaskId, stepId: fixture.stepId,
+      })).toBe(true)
+      expect(await discovery.acknowledgePage(holderToken!)).toBe(true)
+    } finally {
+      await holder.query("ROLLBACK").catch(() => undefined)
+      holder.release()
+      await contender?.catch(() => null)
+    }
 
     await resetCursor()
     const abandoned = await discovery.claimPage(2)
@@ -298,26 +472,24 @@ describePg("restricted Root Wait discovery on disposable PostgreSQL", () => {
     const firstCandidate = abandoned!.candidates[0]!
     expect(await discovery.completeCandidate(abandonedToken, { ...firstCandidate, userId: "forged-owner" })).toBe(false)
     expect(await discovery.acknowledgePage(abandonedToken)).toBe(false)
-    const before = await pool!.query(`SELECT after_turn_id, after_wait_id FROM root_wait_discovery.scan_state WHERE id`)
+    const before = await pool!.query(`SELECT after_sequence, cycle_max_sequence FROM root_wait_discovery.scan_state WHERE id`)
     expect(await discovery.acknowledgePage("123e4567-e89b-42d3-a456-426614174000")).toBe(false)
-    expect(await pool!.query(`SELECT after_turn_id, after_wait_id FROM root_wait_discovery.scan_state WHERE id`)).toEqual(before)
+    expect(await pool!.query(`SELECT after_sequence, cycle_max_sequence FROM root_wait_discovery.scan_state WHERE id`)).toEqual(before)
     await pool!.query(`UPDATE root_wait_discovery.scan_state SET lease_expires_at = clock_timestamp() - INTERVAL '1 second' WHERE id`)
     expect(await discovery.renewPage(abandonedToken)).toBe(false)
     const malformedConstraint = await pool!.query<{ definition: string }>(`SELECT pg_catalog.pg_get_constraintdef(oid) AS definition
       FROM pg_catalog.pg_constraint WHERE conrelid = 'root_wait_discovery.scan_state'::regclass
-        AND conname = 'root_wait_discovery_cursor_pair_check'`)
+        AND conname = 'root_wait_discovery_cursor_cycle_check'`)
     expect(malformedConstraint.rows).toHaveLength(1)
-    await pool!.query(`ALTER TABLE root_wait_discovery.scan_state DROP CONSTRAINT root_wait_discovery_cursor_pair_check`)
+    await pool!.query(`ALTER TABLE root_wait_discovery.scan_state DROP CONSTRAINT root_wait_discovery_cursor_cycle_check`)
     try {
-      await pool!.query(`UPDATE root_wait_discovery.scan_state SET after_turn_id = 'forged-turn', after_wait_id = NULL,
-        cycle_max_turn_id = 'forged-turn', cycle_max_wait_id = 'forged-wait' WHERE id`)
-      const malformedBefore = await pool!.query(`SELECT after_turn_id, after_wait_id FROM root_wait_discovery.scan_state WHERE id`)
+      await pool!.query(`UPDATE root_wait_discovery.scan_state SET after_sequence = 2, cycle_max_sequence = 1 WHERE id`)
+      const malformedBefore = await pool!.query(`SELECT after_sequence, cycle_max_sequence FROM root_wait_discovery.scan_state WHERE id`)
       expect(await discovery.claimPage(2)).toBeNull()
-      expect(await pool!.query(`SELECT after_turn_id, after_wait_id FROM root_wait_discovery.scan_state WHERE id`)).toEqual(malformedBefore)
+      expect(await pool!.query(`SELECT after_sequence, cycle_max_sequence FROM root_wait_discovery.scan_state WHERE id`)).toEqual(malformedBefore)
     } finally {
-      await pool!.query(`UPDATE root_wait_discovery.scan_state SET after_turn_id = NULL, after_wait_id = NULL,
-        cycle_max_turn_id = NULL, cycle_max_wait_id = NULL WHERE id`)
-      await pool!.query(`ALTER TABLE root_wait_discovery.scan_state ADD CONSTRAINT root_wait_discovery_cursor_pair_check ${malformedConstraint.rows[0]!.definition}`)
+      await pool!.query(`UPDATE root_wait_discovery.scan_state SET after_sequence = NULL, cycle_max_sequence = NULL WHERE id`)
+      await pool!.query(`ALTER TABLE root_wait_discovery.scan_state ADD CONSTRAINT root_wait_discovery_cursor_cycle_check ${malformedConstraint.rows[0]!.definition}`)
     }
 
     const restarted = postgresRootBudgetWaitDiscovery(scannerPool!, candidatePool!)
@@ -349,14 +521,14 @@ describePg("restricted Root Wait discovery on disposable PostgreSQL", () => {
     const firstRun = await run()
     expect(firstRun).toMatchObject({ status: "scanned", scanned: 2, failed: 1 })
     expect(attempts.slice(0, 2)).toEqual([first.waitId, second.waitId])
-    const deferred = await pool!.query<{ wait_id: string; user_id: string; protocol_version: number; failure_category: string;
+    const deferred = await pool!.query<{ wait_id: string; discovery_sequence: string; user_id: string; protocol_version: number; failure_category: string;
       attempt_count: number; last_deferred_page_id: string }>(`SELECT wait_id, user_id, protocol_version, failure_category,
-      attempt_count, last_deferred_page_id FROM root_wait_discovery.retry_queue`)
-    expect(deferred.rows).toEqual([{ wait_id: first.waitId, user_id: first.userId, protocol_version: 1,
+      discovery_sequence::text, attempt_count, last_deferred_page_id FROM root_wait_discovery.retry_queue`)
+    expect(deferred.rows).toEqual([{ wait_id: first.waitId, discovery_sequence: first.discoverySequence, user_id: first.userId, protocol_version: 1,
       failure_category: "resolver_uncertain", attempt_count: 1, last_deferred_page_id: expect.any(String) }])
-    const cursor = await pool!.query<{ after_turn_id: string; after_wait_id: string; pending_page_id: string | null }>(
-      `SELECT after_turn_id, after_wait_id, pending_page_id FROM root_wait_discovery.scan_state WHERE id`)
-    expect(cursor.rows).toEqual([{ after_turn_id: second.turnId, after_wait_id: second.waitId, pending_page_id: null }])
+    const cursor = await pool!.query<{ after_sequence: string; pending_page_id: string | null }>(
+      `SELECT after_sequence::text, pending_page_id FROM root_wait_discovery.scan_state WHERE id`)
+    expect(cursor.rows).toEqual([{ after_sequence: second.discoverySequence, pending_page_id: null }])
 
     await pool!.query(`DELETE FROM public.agent_root_budget_waits WHERE "id" = $1 AND "userId" = $2`, [first.waitId, first.userId])
     await pool!.query(`UPDATE root_wait_discovery.retry_queue SET next_attempt_at = clock_timestamp() - INTERVAL '1 second'`)
@@ -372,21 +544,117 @@ describePg("restricted Root Wait discovery on disposable PostgreSQL", () => {
     expect(cleaned.rows).toEqual([])
   })
 
-  it("keeps new arrivals outside the frozen high-water cycle until the next bounded rotation", async () => {
-    const first = await seed("one"), second = await seed("two")
-    const page = await discovery.claimPage(100)
-    expect(page?.candidates.map(candidate => candidate.waitId)).toEqual([first.waitId, second.waitId])
-    const arriving = await seed("z")
-    for (const candidate of page!.candidates) expect(await discovery.completeCandidate(page!.leaseToken!, candidate)).toBe(true)
-    expect(await discovery.acknowledgePage(page!.leaseToken!)).toBe(true)
+  it("keeps low-key arrivals outside the frozen sequence cycle until the next rotation", async () => {
+    const first = await seed("one"), second = await seed("two"), third = await seed("z")
+    const holder = await scannerPool!.connect()
+    let arrivingPromise: Promise<Seed> | undefined
+    let token: string | null = null
+    try {
+      await holder.query("BEGIN")
+      const holderPid = Number((await holder.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0]?.pid)
+      const page = await holder.query<{ status: string; leaseToken: string }>("SELECT * FROM root_wait_discovery.claim_page($1::integer)", [2])
+      expect(page.rows).toHaveLength(2)
+      expect(page.rows.map(row => row.status)).toEqual(["claimed", "claimed"])
+      token = page.rows[0]?.leaseToken ?? null
+      expect(token).toBeTruthy()
 
-    const endOfCycle = await discovery.claimPage(100)
+      arrivingPromise = seed("z", "waiting", `!000-late-${randomUUID()}`)
+      await vi.waitFor(async () => {
+        const waiting = await pool!.query<{ pid: number; blockers: number[] }>(`SELECT activity.pid, pg_catalog.pg_blocking_pids(activity.pid) AS blockers
+          FROM pg_catalog.pg_stat_activity AS activity WHERE activity.application_name = 'root_wait_discovery_fixture'
+            AND activity.state = 'active' AND activity.wait_event_type = 'Lock'
+            AND activity.query ILIKE '%INSERT INTO "agent_root_budget_waits"%'`)
+        expect(waiting.rows).toHaveLength(1)
+        expect(waiting.rows[0]?.pid).not.toBe(holderPid)
+        expect(waiting.rows[0]?.blockers).toContain(holderPid)
+      }, { timeout: 5000, interval: 20 })
+      await holder.query("COMMIT")
+    } finally {
+      await holder.query("ROLLBACK").catch(() => undefined)
+      holder.release()
+    }
+    const arriving = await arrivingPromise!
+    expect(arriving.waitId < first.waitId).toBe(true)
+    expect(BigInt(arriving.discoverySequence)).toBeGreaterThan(BigInt(third.discoverySequence))
+    for (const fixture of [first, second]) expect(await discovery.completeCandidate(token!, {
+      delivery: "fresh", protocolVersion: 1, waitId: fixture.waitId, discoverySequence: fixture.discoverySequence,
+      userId: fixture.userId, sessionId: fixture.sessionId, turnId: fixture.turnId, rootTaskId: fixture.rootTaskId, stepId: fixture.stepId,
+    })).toBe(true)
+    expect(await discovery.acknowledgePage(token!)).toBe(true)
+
+    const lastFrozenMember = await discovery.claimPage(2)
+    expect(lastFrozenMember?.candidates.map(candidate => candidate.waitId)).toEqual([third.waitId])
+    for (const candidate of lastFrozenMember!.candidates) expect(await discovery.completeCandidate(lastFrozenMember!.leaseToken!, candidate)).toBe(true)
+    expect(await discovery.acknowledgePage(lastFrozenMember!.leaseToken!)).toBe(true)
+    const endOfCycle = await discovery.claimPage(2)
     expect(endOfCycle).toMatchObject({ status: "empty", candidates: [] })
     expect(await discovery.acknowledgePage(endOfCycle!.leaseToken!)).toBe(true)
     const nextCycle = await discovery.claimPage(100)
-    expect(nextCycle?.candidates.map(candidate => candidate.waitId)).toContain(arriving.waitId)
+    expect(nextCycle?.candidates.map(candidate => candidate.waitId)).toEqual([arriving.waitId])
     for (const candidate of nextCycle!.candidates) expect(await discovery.completeCandidate(nextCycle!.leaseToken!, candidate)).toBe(true)
     expect(await discovery.acknowledgePage(nextCycle!.leaseToken!)).toBe(true)
+  })
+
+  it("keeps delete rollback and recreated Wait retries bound to non-reused sequences", async () => {
+    const fixture = await seed("one"), originalSequence = BigInt(fixture.discoverySequence)
+    const probe = await pool!.connect()
+    let rolledBackSequence = originalSequence
+    try {
+      await probe.query("BEGIN")
+      await probe.query(`CREATE TEMP TABLE root_wait_sequence_snapshot ON COMMIT DROP AS
+        SELECT * FROM public.agent_root_budget_waits WHERE "id" = $1`, [fixture.waitId])
+      await probe.query(`DELETE FROM public.agent_root_budget_waits WHERE "id" = $1`, [fixture.waitId])
+      expect((await probe.query(`SELECT count(*)::text AS count FROM root_wait_discovery.wait_sequences WHERE wait_id = $1`,
+        [fixture.waitId])).rows).toEqual([{ count: "0" }])
+      await probe.query(`INSERT INTO public.agent_root_budget_waits SELECT * FROM root_wait_sequence_snapshot`)
+      const tentative = await probe.query<{ discoverySequence: string }>(`SELECT discovery_sequence::text AS "discoverySequence"
+        FROM root_wait_discovery.wait_sequences WHERE wait_id = $1`, [fixture.waitId])
+      rolledBackSequence = BigInt(tentative.rows[0]!.discoverySequence)
+      expect(rolledBackSequence).toBeGreaterThan(originalSequence)
+      await probe.query("ROLLBACK")
+    } finally { await probe.query("ROLLBACK").catch(() => undefined); probe.release() }
+    const restored = await pool!.query<{ discoverySequence: string }>(`SELECT discovery_sequence::text AS "discoverySequence"
+      FROM root_wait_discovery.wait_sequences WHERE wait_id = $1`, [fixture.waitId])
+    expect(restored.rows).toEqual([{ discoverySequence: fixture.discoverySequence }])
+
+    const recreate = await pool!.connect()
+    try {
+      await recreate.query("BEGIN")
+      await recreate.query(`CREATE TEMP TABLE root_wait_sequence_snapshot ON COMMIT DROP AS
+        SELECT * FROM public.agent_root_budget_waits WHERE "id" = $1`, [fixture.waitId])
+      await recreate.query(`DELETE FROM public.agent_root_budget_waits WHERE "id" = $1`, [fixture.waitId])
+      await recreate.query(`INSERT INTO public.agent_root_budget_waits SELECT * FROM root_wait_sequence_snapshot`)
+      await recreate.query("COMMIT")
+    } finally { await recreate.query("ROLLBACK").catch(() => undefined); recreate.release() }
+    const current = await pool!.query<{ discoverySequence: string }>(`SELECT discovery_sequence::text AS "discoverySequence"
+      FROM root_wait_discovery.wait_sequences WHERE wait_id = $1`, [fixture.waitId])
+    expect(current.rows).toHaveLength(1)
+    const currentSequence = BigInt(current.rows[0]!.discoverySequence)
+    expect(currentSequence).toBeGreaterThan(rolledBackSequence)
+
+    await resetCursor()
+    await pool!.query(`INSERT INTO root_wait_discovery.retry_queue
+      (wait_id, discovery_sequence, user_id, session_id, turn_id, root_task_id, step_id, protocol_version, failure_category,
+        attempt_count, created_at, next_attempt_at, last_deferred_page_id)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, 1, 'resolver_uncertain', 1, clock_timestamp(), clock_timestamp(), pg_catalog.gen_random_uuid())`,
+    [fixture.waitId, fixture.discoverySequence, fixture.userId, fixture.sessionId, fixture.turnId, fixture.rootTaskId, fixture.stepId])
+    const page = await discovery.claimPage(2)
+    expect(page?.candidates.map(candidate => [candidate.delivery, candidate.discoverySequence])).toEqual([
+      ["retry", fixture.discoverySequence], ["fresh", currentSequence.toString()],
+    ])
+    const scopedResolverPool = new Pool({ connectionString: url!, max: 1,
+      options: `-c role=applymate_candidate -c app.user_id=${fixture.userId}` })
+    try {
+      const resolve: typeof resolveRootBudgetWait = input => resolveRootBudgetWait({ ...input, pool: scopedResolverPool })
+      const result = await reconcileRootBudgetWaits(pool as unknown as RootBudgetWaitPool,
+        { enabled: true, batchSize: 2, discovery, resolve })
+      expect(result).toMatchObject({ status: "scanned", scanned: 2, failed: 1 })
+    } finally { await scopedResolverPool.end() }
+    const retry = await pool!.query(`SELECT wait_id, discovery_sequence::text FROM root_wait_discovery.retry_queue`)
+    expect(retry.rows).toEqual([])
+    const liveMapping = await pool!.query<{ discoverySequence: string }>(`SELECT discovery_sequence::text AS "discoverySequence"
+      FROM root_wait_discovery.wait_sequences WHERE wait_id = $1`, [fixture.waitId])
+    expect(liveMapping.rows).toEqual([{ discoverySequence: currentSequence.toString() }])
   })
 
   it("replays a durably deferred page after an uncertain handoff acknowledgement and cleans up on success", async () => {
@@ -461,9 +729,9 @@ describePg("restricted Root Wait discovery on disposable PostgreSQL", () => {
   it("reports retry-capacity pressure without leaving an unacknowledgeable fresh page", async () => {
     const fixture = await seed("one")
     await pool!.query(`INSERT INTO root_wait_discovery.retry_queue
-      (wait_id, user_id, session_id, turn_id, root_task_id, step_id, protocol_version, failure_category, attempt_count,
+      (wait_id, discovery_sequence, user_id, session_id, turn_id, root_task_id, step_id, protocol_version, failure_category, attempt_count,
         created_at, next_attempt_at, last_deferred_page_id)
-      SELECT 'capacity-' || value, 'synthetic-user', 'synthetic-session', 'synthetic-turn-' || value, 'synthetic-root',
+      SELECT 'capacity-' || value, value::bigint, 'synthetic-user', 'synthetic-session', 'synthetic-turn-' || value, 'synthetic-root',
         'synthetic-step-' || value, 1, 'resolver_error', 1, clock_timestamp(), clock_timestamp(), pg_catalog.gen_random_uuid()
       FROM generate_series(1, 10000) AS value`)
     const resolve = async ({ waitId }: { waitId: string }) => {
@@ -473,9 +741,9 @@ describePg("restricted Root Wait discovery on disposable PostgreSQL", () => {
     const result = await reconcileRootBudgetWaits(pool as unknown as RootBudgetWaitPool,
       { enabled: true, batchSize: 2, discovery, resolve: resolve as never })
     expect(result).toMatchObject({ status: "scanned", errorCode: "root_budget_wait_scan_retry_capacity_exhausted", scanned: 1, failed: 1 })
-    const state = await pool!.query<{ after_turn_id: string | null; pending_page_id: string | null }>(
-      `SELECT after_turn_id, pending_page_id FROM root_wait_discovery.scan_state WHERE id`)
-    expect(state.rows).toEqual([{ after_turn_id: null, pending_page_id: null }])
+    const state = await pool!.query<{ after_sequence: string | null; pending_page_id: string | null }>(
+      `SELECT after_sequence::text, pending_page_id FROM root_wait_discovery.scan_state WHERE id`)
+    expect(state.rows).toEqual([{ after_sequence: null, pending_page_id: null }])
     const pending = await pool!.query<{ wait_id: string }>(`SELECT wait_id FROM root_wait_discovery.pending_candidates
       WHERE wait_id = $1`, [fixture.waitId])
     expect(pending.rows).toEqual([])
@@ -493,9 +761,9 @@ describePg("restricted Root Wait discovery on disposable PostgreSQL", () => {
   it("reserves capacity for all fresh identities in a persisted lease across scanner reclaim", async () => {
     const fixtures = [await seed("one"), await seed("two"), await seed("z")]
     await pool!.query(`INSERT INTO root_wait_discovery.retry_queue
-      (wait_id, user_id, session_id, turn_id, root_task_id, step_id, protocol_version, failure_category, attempt_count,
+      (wait_id, discovery_sequence, user_id, session_id, turn_id, root_task_id, step_id, protocol_version, failure_category, attempt_count,
         created_at, next_attempt_at, last_deferred_page_id)
-      SELECT 'reserved-capacity-' || value, 'synthetic-user', 'synthetic-session', 'synthetic-turn-' || value, 'synthetic-root',
+      SELECT 'reserved-capacity-' || value, value::bigint, 'synthetic-user', 'synthetic-session', 'synthetic-turn-' || value, 'synthetic-root',
         'synthetic-step-' || value, 1, 'resolver_error', 1, clock_timestamp() - INTERVAL '1 day', clock_timestamp(), pg_catalog.gen_random_uuid()
       FROM generate_series(1, 9999) AS value`)
 

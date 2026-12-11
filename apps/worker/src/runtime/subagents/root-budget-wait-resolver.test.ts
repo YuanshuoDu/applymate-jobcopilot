@@ -11,10 +11,10 @@ function task(id: string, parentTaskId: string | null, status: string, depth: nu
 
 describe("root budget wait tree resolution", () => {
   it("revalidates every discovered identity field against the locked Wait row", () => {
-    const candidate = { delivery: "fresh" as const, protocolVersion: 1, waitId: "wait-1", userId: "user-1", sessionId: wait.sessionId, turnId: wait.turnId,
+    const candidate = { delivery: "fresh" as const, protocolVersion: 1, waitId: "wait-1", discoverySequence: "17", userId: "user-1", sessionId: wait.sessionId, turnId: wait.turnId,
       rootTaskId: wait.rootTaskId, stepId: "step-1" }
     const row = { id: candidate.waitId, protocolVersion: candidate.protocolVersion, userId: candidate.userId, sessionId: candidate.sessionId, turnId: candidate.turnId,
-      rootTaskId: candidate.rootTaskId, stepId: candidate.stepId }
+      discoverySequence: candidate.discoverySequence, rootTaskId: candidate.rootTaskId, stepId: candidate.stepId }
     expect(rootBudgetWaitDiscoveryCandidateMatches(candidate, row)).toBe(true)
     for (const key of Object.keys(row) as Array<keyof typeof row>) {
       expect(rootBudgetWaitDiscoveryCandidateMatches(candidate, { ...row, [key]: `${row[key]}-foreign` })).toBe(false)

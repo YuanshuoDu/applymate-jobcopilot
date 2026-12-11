@@ -5,9 +5,10 @@ import { postgresRootBudgetWaitDiscovery } from "./root-budget-wait-discovery-ca
 const token = "123e4567-e89b-42d3-a456-426614174000"
 const identity = { database: "agent_test", databaseOid: "16384", serverAddress: "127.0.0.1", serverPort: 5432, serverVersion: "160006" }
 const safe = { sessionUser: "applymate_root_wait_discovery_login", currentUser: "applymate_root_wait_discovery_login",
-  ...identity, capabilityValid: true, scannerRoleSafe: true, definerRoleSafe: true, roleGraphIsolated: true, schemaAclExact: true,
-  functionShapeExact: true, functionCountExact: true, functionAclExact: true, scannerCanExecute: true, waitRlsAndOwnerExact: true,
-  definerPublicSchemaExact: true, waitPolicyExact: true, definerWaitAclExact: true, privateTablesExact: true,
+  ...identity, scannerRoleSafe: true, definerRoleSafe: true, candidateRoleSafe: true, roleGraphIsolated: true, schemaAclExact: true,
+  functionShapeExact: true, functionAclExact: true, scannerCanExecute: true, waitRlsAndOwnerExact: true,
+  definerPublicSchemaExact: true, waitPolicyExact: true, waitSequenceExact: true, waitTriggerExact: true,
+  definerWaitAclExact: true, candidateWaitAclExact: true, privateTablesExact: true,
   privateAclExact: true, privatePoliciesExact: true, scannerHasNoTableAccess: true }
 const ok = (rows: Record<string, unknown>[]) => ({ rows, rowCount: rows.length })
 
@@ -22,7 +23,7 @@ function pools(options: { scanner?: Record<string, unknown>; candidate?: Record<
           if (options.queryError) throw new Error("private query detail")
           if (sql.startsWith("SELECT current_database() AS \"database\"")) return ok([name === "scanner" ? row : options.candidate ?? identity])
           if (sql.startsWith("SELECT * FROM root_wait_discovery.claim_page")) return ok([{
-            status: "claimed", capacityLimited: false, leaseToken: token, delivery: "fresh", protocolVersion: 1, waitId: "wait-a", userId: "user-a",
+            status: "claimed", capacityLimited: false, leaseToken: token, delivery: "fresh", protocolVersion: 1, waitId: "wait-a", discoverySequence: "1", userId: "user-a",
             sessionId: "session-a", turnId: "turn-a", rootTaskId: "root-a", stepId: "step-a",
           }])
           if (sql.startsWith("SELECT root_wait_discovery.renew_page") || sql.startsWith("SELECT root_wait_discovery.ack_page")
@@ -45,7 +46,8 @@ describe("Root budget Wait restricted discovery capability", () => {
     const sql = f.calls.find(call => call.pool === "scanner")!.sql
     for (const required of ["session_user", "current_user", "pg_auth_members", "rolbypassrls", "rolinherit", "prosecdef",
       "search_path=pg_catalog", "aclexplode", "agent_root_budget_wait_discovery_select", "pg_get_expr",
-      "agent_root_budget_waits", "scan_state", "has_any_column_privilege"]) expect(sql).toContain(required)
+      "agent_root_budget_waits", "agent_root_budget_waits_user_isolation", "applymate_candidate", "wait_sequences",
+      "assign_wait_discovery_sequence", "candidateWaitAclExact", "has_any_column_privilege"]) expect(sql).toContain(required)
     expect(sql).toContain("pending_candidates")
     expect(sql).toContain("retry_queue")
     expect(sql).toContain('"definerPublicSchemaExact"')
@@ -53,6 +55,7 @@ describe("Root budget Wait restricted discovery capability", () => {
 
   it("rejects unsafe role/ACL state, SET ROLE identity, or a different database server", async () => {
     for (const patch of [{ currentUser: "applymate_candidate" }, { sessionUser: "postgres" }, { roleGraphIsolated: false },
+      { candidateRoleSafe: false }, { candidateWaitAclExact: false }, { waitSequenceExact: false }, { waitTriggerExact: false },
       { definerRoleSafe: false }, { schemaAclExact: false }, { functionAclExact: false }, { waitPolicyExact: false },
       { definerWaitAclExact: false }, { privateTablesExact: false }, { privateAclExact: false }, { privatePoliciesExact: false },
       { scannerHasNoTableAccess: false }]) {
@@ -71,7 +74,7 @@ describe("Root budget Wait restricted discovery capability", () => {
     await expect(discovery.claimPage(1)).resolves.toBeNull()
     await expect(discovery.claimPage(101)).resolves.toBeNull()
     await expect(discovery.renewPage("forged-token")).resolves.toBe(false)
-    const candidate = { delivery: "fresh" as const, protocolVersion: 1 as const, waitId: "wait-a", userId: "user-a",
+    const candidate = { delivery: "fresh" as const, protocolVersion: 1 as const, waitId: "wait-a", discoverySequence: "1", userId: "user-a",
       sessionId: "session-a", turnId: "turn-a", rootTaskId: "root-a", stepId: "step-a" }
     await expect(discovery.completeCandidate(token, candidate)).resolves.toBe(true)
     await expect(discovery.deferCandidate(token, candidate, "unsupported_protocol")).resolves.toBe(true)

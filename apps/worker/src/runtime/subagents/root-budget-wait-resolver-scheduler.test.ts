@@ -7,7 +7,7 @@ import { reconcileRootBudgetWaits, startRootBudgetWaitResolver } from "./root-bu
 
 const token = "123e4567-e89b-42d3-a456-426614174000"
 const candidate = (waitId: string, userId: string, overrides: Partial<RootBudgetWaitDiscoveredCandidate> = {}): RootBudgetWaitDiscoveredCandidate => ({
-  delivery: "fresh", protocolVersion: 1, waitId, userId, sessionId: "session-" + userId, turnId: "turn-" + waitId,
+  delivery: "fresh", protocolVersion: 1, waitId, discoverySequence: "1", userId, sessionId: "session-" + userId, turnId: "turn-" + waitId,
   rootTaskId: "root-" + waitId, stepId: "step-" + waitId, ...overrides,
 })
 const page = (candidates: readonly RootBudgetWaitDiscoveredCandidate[]): RootBudgetWaitDiscoveryPage =>
