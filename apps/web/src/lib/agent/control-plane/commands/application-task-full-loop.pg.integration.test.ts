@@ -4448,6 +4448,9 @@ async function provePostIntentParkedWake(client: PostIntentPgClient, scope: Post
     const wake = wakes.rows[0], approval = approvals.rows[0], payload = modules.parseWakeup(wake?.payload)
     const phase = turn.status === "waiting_for_approval" && turn.revision === payload?.nextTurnRevision ? "pending"
       : turn.status === "queued" && turn.revision === (payload?.nextTurnRevision ?? -2) + 1 ? "resumed" : null
+    const exactRevision = !!payload && Number.isSafeInteger(payload.nextTurnRevision) && Number.isSafeInteger(turn.revision)
+      && (phase === "pending" ? payload.nextTurnRevision === turn.revision
+        : phase === "resumed" && payload.nextTurnRevision + 1 === turn.revision)
     const exactWakePublication = phase === "pending" ? wake?.publishedAt === null && wake.attemptCount === 0
       : phase === "resumed" && readDate(wake?.publishedAt) !== null && wake.attemptCount === 1
     if (wakes.rows.length !== 1 || !wake || !phase || !exactWakePublication || wake.lastError !== null
@@ -4455,7 +4458,7 @@ async function provePostIntentParkedWake(client: PostIntentPgClient, scope: Post
       || approval.itemMatches !== true || approval.approvalStatus !== "approved" || approval.consumedAt !== null || !payload
       || payload.eventId !== wake.eventId || payload.sessionId !== scope.sessionId || payload.turnId !== scope.fillTurnId
       || payload.itemId !== itemId || payload.waitKind !== "approval" || payload.waitId !== scope.approvalId
-      || payload.toolCallId !== toolCallId || payload.status !== "approved" || payload.nextTurnRevision !== turn.revision
+      || payload.toolCallId !== toolCallId || payload.status !== "approved" || !exactRevision
       || !modules.isExactWakeEnvelope(wake.payload, payload)) return "blocked"
     await modules.assertWakeupEvent(client, payload)
     const identity = { userId: scope.userId, sessionId: scope.sessionId, fillTurnId: scope.fillTurnId,
@@ -4538,10 +4541,12 @@ describe("post-intent parked wake proof", () => {
     itemId: "agent-wait:approval:" + scope.approvalId, waitKind: "approval", waitId: scope.approvalId,
     toolCallId: "application-submit:task", status: "approved", nextTurnRevision: 4 }
   function fixture(disposition = "parked", wakeOverride: Record<string, unknown> = {}, duplicateWake = false,
-    resumed = false, dispatchRows?: Record<string, unknown>[], resumeEventOverride: Record<string, unknown> = {}) {
+    resumed = false, dispatchRows?: Record<string, unknown>[], resumeEventOverride: Record<string, unknown> = {},
+    turnRevisionOverride?: number) {
     const query = vi.fn(async (sql: string, _values?: readonly unknown[]) => {
       if (sql.includes('FROM "agent_sessions"')) return { rows: [{ id: scope.sessionId }] }
-      if (sql.includes('FROM "agent_turns"')) return { rows: [{ status: resumed ? "queued" : "waiting_for_approval", revision: resumed ? 5 : 4,
+      if (sql.includes('FROM "agent_turns"')) return { rows: [{ status: resumed ? "queued" : "waiting_for_approval",
+        revision: turnRevisionOverride ?? (resumed ? 5 : 4),
         rootTaskId: scope.rootTaskId, leaseVersion: 1, leaseOwnerId: null, leaseStartedAt: null, leaseExpiresAt: null,
         source: "user", executionMode: "canonical_task_graph" }] }
       if (sql.includes('FROM "agent_events"') && sql.includes("'turn.resumed'")) return { rows: resumed ? [{ id: "resume_event_1",
@@ -4638,6 +4643,10 @@ describe("post-intent parked wake proof", () => {
   })
   it("rejects a resumed Turn with a missing dispatch row", async () => {
     const { client, modules } = fixture("parked", {}, false, true, [])
+    expect(await provePostIntentParkedWake(client, scope, modules)).toBe("blocked")
+  })
+  it("rejects a resumed Turn whose revision advanced by more than one", async () => {
+    const { client, modules } = fixture("parked", {}, false, true, undefined, {}, 6)
     expect(await provePostIntentParkedWake(client, scope, modules)).toBe("blocked")
   })
   it("rejects a resumed Turn with duplicate dispatch rows", async () => {
