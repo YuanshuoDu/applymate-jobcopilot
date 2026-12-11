@@ -17,8 +17,10 @@ const lease: TurnLease = Object.freeze({ ...payload, userId: "user-1", leaseVers
   leaseStartedAt: approvedAt, leaseExpiresAt: new Date(approvedAt.getTime() + leaseMs) })
 const pool = { connect: vi.fn() } as unknown as LeasePool
 const currentJobId = turnJobId(payload.turnId, 17)
-const claim = (jobId = currentJobId) => claimCanonicalTurnQueueLease({ pool, payload, jobId, leaseMs,
-  now: vi.fn().mockReturnValueOnce(startedAt).mockReturnValue(approvedAt), approvedFillTerminalAdmission: protectedApprovedFillTerminalAdmission })
+const claim = (jobId = currentJobId, admission = protectedApprovedFillTerminalAdmission) => claimCanonicalTurnQueueLease({
+  pool, payload, jobId, leaseMs, now: vi.fn().mockReturnValueOnce(startedAt).mockReturnValue(approvedAt),
+  approvedFillTerminalAdmission: admission,
+})
 
 beforeEach(() => {
   claimOrdinary.mockReset().mockRejectedValue(new TurnLeaseError("lease_not_available", "fixture lease unavailable"))
@@ -26,18 +28,26 @@ beforeEach(() => {
 })
 
 describe("canonical Turn queue admission", () => {
-  it("preserves the ordinary lease and does not consult the approved fallback", async () => {
+  it("keeps default-off ordinary admission unchanged", async () => {
     claimOrdinary.mockResolvedValueOnce(lease)
-    await expect(claim("ordinary-job")).resolves.toBe(lease)
+    await expect(claim("ordinary-job", undefined)).resolves.toBe(lease)
     expect(claimOrdinary).toHaveBeenCalledWith(pool, payload, startedAt, leaseMs)
     expect(claimApproved).not.toHaveBeenCalled()
   })
 
-  it.each([0, 17])("passes exact generation %i to the durable checker and retains the returned lease object", async generation => {
+  it.each([0, 17])("claims the exact generation %i before ordinary execution", async generation => {
     await expect(claim(turnJobId(payload.turnId, generation))).resolves.toBe(lease)
-    expect(claimOrdinary).toHaveBeenCalledWith(pool, payload, startedAt, leaseMs)
-    expect(claimApproved).toHaveBeenCalledExactlyOnceWith({ pool, payload, now: approvedAt, leaseMs, dispatchGeneration: generation })
-    expect(claimOrdinary.mock.invocationCallOrder[0]).toBeLessThan(claimApproved.mock.invocationCallOrder[0]!)
+    expect(claimOrdinary).not.toHaveBeenCalled()
+    expect(claimApproved).toHaveBeenCalledExactlyOnceWith({ pool, payload, now: startedAt, leaseMs, dispatchGeneration: generation })
+  })
+
+  it("falls through to ordinary execution only when the exact private proof is unavailable", async () => {
+    claimApproved.mockResolvedValueOnce(null)
+    claimOrdinary.mockResolvedValueOnce(lease)
+    await expect(claim()).resolves.toBe(lease)
+    expect(claimApproved).toHaveBeenCalledOnce()
+    expect(claimOrdinary).toHaveBeenCalledOnce()
+    expect(claimApproved.mock.invocationCallOrder[0]).toBeLessThan(claimOrdinary.mock.invocationCallOrder[0]!)
   })
 
   it.each([
@@ -52,9 +62,10 @@ describe("canonical Turn queue admission", () => {
     expect(claimApproved).not.toHaveBeenCalled()
   })
 
-  it("requires a job ID when falling back to completion-only admission", async () => {
+  it("requires an exact job ID before private admission but keeps ordinary claiming", async () => {
     await expect(claimCanonicalTurnQueueLease({ pool, payload, jobId: undefined, now: () => startedAt, leaseMs,
       approvedFillTerminalAdmission: protectedApprovedFillTerminalAdmission })).resolves.toBeNull()
+    expect(claimOrdinary).toHaveBeenCalledOnce()
     expect(claimApproved).not.toHaveBeenCalled()
   })
 
@@ -65,18 +76,20 @@ describe("canonical Turn queue admission", () => {
     expect(claimApproved).not.toHaveBeenCalled()
   })
 
-  it("honors a denied database proof without any additional claim", async () => {
+  it("honors a denied database proof and lets ordinary admission decide its own path", async () => {
     claimApproved.mockResolvedValueOnce(null)
     await expect(claim()).resolves.toBeNull()
     expect(claimOrdinary).toHaveBeenCalledOnce()
     expect(claimApproved).toHaveBeenCalledOnce()
+    expect(claimApproved.mock.invocationCallOrder[0]).toBeLessThan(claimOrdinary.mock.invocationCallOrder[0]!)
   })
 
   it.each([new Error("lease store failed"), new TurnLeaseError("lease_lost", "existing lease lost")])(
     "propagates ordinary errors outside the exact unavailability case (%j)", async error => {
+      claimApproved.mockResolvedValueOnce(null)
       claimOrdinary.mockRejectedValueOnce(error)
       await expect(claim()).rejects.toBe(error)
-      expect(claimApproved).not.toHaveBeenCalled()
+      expect(claimApproved).toHaveBeenCalledOnce()
     },
   )
 
@@ -85,5 +98,6 @@ describe("canonical Turn queue admission", () => {
     claimApproved.mockRejectedValueOnce(error)
     await expect(claim()).rejects.toBe(error)
     expect(claimApproved).toHaveBeenCalledOnce()
+    expect(claimOrdinary).not.toHaveBeenCalled()
   })
 })

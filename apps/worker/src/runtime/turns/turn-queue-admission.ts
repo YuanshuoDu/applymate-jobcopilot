@@ -28,16 +28,20 @@ export async function claimCanonicalTurnQueueLease(input: Readonly<{
   approvedFillTerminalAdmission?: ApprovedFillTerminalAdmission
 }>): Promise<TurnLease | null> {
   const { pool, payload, jobId, now, leaseMs } = input
+  if (input.approvedFillTerminalAdmission === protectedApprovedFillTerminalAdmission) {
+    const generation = dispatchGeneration(payload.turnId, jobId)
+    if (generation !== undefined) {
+      const terminalLease = await claimApprovedFillTerminalLease({ pool, payload, now: now(), leaseMs, dispatchGeneration: generation })
+      if (terminalLease) return terminalLease
+    }
+  }
+
   try {
     return await claimTurnLease(pool, payload, now(), leaseMs)
   } catch (error: unknown) {
     if (!(error instanceof TurnLeaseError) || error.code !== "lease_not_available") throw error
   }
-
-  if (input.approvedFillTerminalAdmission !== protectedApprovedFillTerminalAdmission) return null
-  const generation = dispatchGeneration(payload.turnId, jobId)
-  if (generation === undefined) return null
-  return claimApprovedFillTerminalLease({ pool, payload, now: now(), leaseMs, dispatchGeneration: generation })
+  return null
 }
 
 export async function markTurnDispatchClaimed(pool: LeasePool, payload: TurnJobPayload): Promise<void> {
