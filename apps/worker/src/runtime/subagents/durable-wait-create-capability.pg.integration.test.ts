@@ -4,9 +4,16 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest"
 import { Pool, type PoolClient } from "pg"
 import { assertDurableWaitCreatePools, DurableWaitCreateConfigError } from "./durable-wait-create-config.js"
 import { createPgDurableWaitCreateCapability, DurableWaitCreateCapabilityError } from "./durable-wait-create-capability.js"
-import { signDurableWaitCreateProof, type DurableWaitCreateProofContext } from "./durable-wait-create-proof.js"
+import { signDurableWaitCreateProof, type DurableWaitCreateGate, type DurableWaitCreateProofContext } from "./durable-wait-create-proof.js"
 import type { TurnLease } from "../turns/lease.js"
 import type { DurableWaitInvocation } from "../tools/coordination-types.js"
+import { taskGraphItemId } from "./task-graph-snapshot.js"
+import { createScheduledGatePrepareFixture } from "./scheduled-gate-prepare-pg-runner.fixture.js"
+import { createScheduledGateChildExecutor } from "./scheduled-gate-child-runtime.js"
+import { scheduledGateCandidateSetDigest, SCHEDULED_GATE_OUTPUT_SCHEMA, SCHEDULED_GATE_ROLE, SCHEDULED_GATE_TASK_TYPE } from "./scheduled-gate-contract.js"
+import { PgSubagentTaskStore } from "./pg-store.js"
+import { policyFromTask } from "./manager-task-scope.js"
+import type { SubagentLease } from "./types.js"
 
 const CI_URL = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci"
 const LOCAL_URL = "postgresql://postgres:postgres@127.0.0.1:55439/durable_wait_schema_20261211"
@@ -28,6 +35,7 @@ const key = randomBytes(32)
 let admin: Pool | undefined, worker: Pool | undefined, candidate: Pool | undefined, capability: Pool | undefined
 let ddlSql: string | undefined, gateReadSql: string | undefined
 let fixtureCreated = false
+const scheduledRedisUrl = "redis://127.0.0.1:6379/15"
 const lease: TurnLease = { userId: ids.user, sessionId: ids.session, turnId: ids.turn, ownerId: `wait-owner-${suffix}`,
   leaseVersion: 4, leaseStartedAt: new Date(Date.now() - 10_000), leaseExpiresAt: new Date(Date.now() + 300_000) }
 const request: DurableWaitInvocation = { userId: ids.user, sessionId: ids.session, turnId: ids.turn, rootTaskId: ids.root,
@@ -46,13 +54,13 @@ function loginUrl(user: string, password: string): string {
   url.username = user; url.password = password
   return url.toString()
 }
-async function sign(client: PoolClient, input: DurableWaitInvocation, activeLease: TurnLease, now = new Date()) {
+async function sign(client: PoolClient, input: DurableWaitInvocation, activeLease: TurnLease, now = new Date(), gate?: DurableWaitCreateGate) {
   const result = await client.query<{ databaseName: string; backendPid: number; transactionId: string }>(
     "SELECT current_database() AS \"databaseName\", pg_backend_pid() AS \"backendPid\", pg_current_xact_id()::text AS \"transactionId\"")
   const row = result.rows[0]
   if (!row) throw new Error("wait_test_context_unavailable")
   return signDurableWaitCreateProof({ request: input, lease: activeLease, key,
-    context: { ...row, now } satisfies DurableWaitCreateProofContext })
+    context: { ...row, now } satisfies DurableWaitCreateProofContext, ...(gate ? { gate } : {}) })
 }
 async function invoke(client: PoolClient, proof: { body: string; signature: string }): Promise<boolean> {
   const result = await client.query(`SELECT * FROM public.agent_durable_wait_create_v1($1,$2)`, [proof.body, proof.signature])
@@ -61,6 +69,53 @@ async function invoke(client: PoolClient, proof: { body: string; signature: stri
 async function denied(client: PoolClient, query: string, values: readonly unknown[] = []): Promise<boolean> {
   try { await client.query(query, [...values]); return false }
   catch (error: unknown) { return !!error && typeof error === "object" && "code" in error && error.code === "42501" }
+}
+function leaseFor(task: NonNullable<Awaited<ReturnType<PgSubagentTaskStore["claim"]>>>, ownerId: string): SubagentLease {
+  if (!(task.leaseExpiresAt instanceof Date)) throw new Error("wait_gate_lease_expiry_missing")
+  return { ...task, ownerId, leaseExpiresAt: task.leaseExpiresAt, signal: new AbortController().signal }
+}
+function restoreEnv(name: string, value: string | undefined): void { if (value === undefined) delete process.env[name]; else process.env[name] = value }
+async function deleteUserFixture(userId: string): Promise<void> {
+  const sessions = await admin!.query<{ id: string }>(`SELECT "id" FROM "agent_sessions" WHERE "userId"=$1`, [userId])
+  if (sessions.rows.length) await admin!.query(`DELETE FROM "agent_outbox" WHERE "aggregateId"=ANY($1::text[])`, [sessions.rows.map(row => row.id)])
+  await admin!.query(`DELETE FROM "User" WHERE "id"=$1`, [userId])
+}
+async function findGateTask(sessionId: string, turnId: string, rootTaskId: string): Promise<string> {
+  const rows = await admin!.query<{ id: string }>(`SELECT "id" FROM "sub_agent_tasks" WHERE "sessionId"=$1 AND "turnId"=$2
+    AND "rootTaskId"=$3 AND "parentTaskId"=$3 AND "taskType"=$4`, [sessionId, turnId, rootTaskId, SCHEDULED_GATE_TASK_TYPE])
+  if (rows.rows.length !== 1) throw new Error("wait_gate_fixture_target_missing")
+  return rows.rows[0]!.id
+}
+async function insertCurrentRootStep(input: { sessionId: string; turnId: string; rootTaskId: string; stepId: string }): Promise<void> {
+  await admin!.query(`WITH next AS (SELECT COALESCE(MAX("ordinal"),-1)+1 AS ordinal FROM "agent_steps" WHERE "turnId"=$2)
+    INSERT INTO "agent_steps" ("id","sessionId","turnId","taskId","ordinal","attempt","status","inputThroughSequence",
+      "consumedInputIds","modelProfileSnapshot") SELECT $1,$3,$2,$4,next.ordinal,1,'streaming',0,'[]'::jsonb,'{}'::jsonb FROM next`,
+  [input.stepId, input.turnId, input.sessionId, input.rootTaskId])
+}
+async function insertForeignGateTarget(input: { userId: string; sessionId: string; turnId: string; rootTaskId: string; gateTaskId: string;
+  createSession: boolean }): Promise<void> {
+  if (input.createSession) {
+    await admin!.query(`INSERT INTO "agent_sessions" ("id","userId","goal","status","source","updatedAt")
+      VALUES ($1,$2,'Foreign session control','running','user',CURRENT_TIMESTAMP)`, [input.sessionId, input.userId])
+    await admin!.query(`INSERT INTO "agent_turns" ("id","sessionId","userId","status","source","input","modelProfileSnapshot",
+      "toolPolicySnapshot","budgetSnapshot","rootTaskId","leaseOwnerId","leaseExpiresAt","leaseStartedAt","leaseVersion","updatedAt")
+      VALUES ($1,$2,$3,'in_progress','user','{}'::jsonb,'{}'::jsonb,'{}'::jsonb,'{}'::jsonb,NULL,$4,$5,CURRENT_TIMESTAMP,1,CURRENT_TIMESTAMP)`,
+    [input.turnId, input.sessionId, input.userId, `foreign-owner-${suffix}`, new Date(Date.now() + 300_000)])
+  }
+  await admin!.query(`INSERT INTO "sub_agent_tasks" ("id","sessionId","turnId","rootTaskId","parentTaskId","path","depth","role","taskType",
+    "status","goal","constraints","successCriteria","allowedActions","context","expectedOutputSchema","modelProfileSnapshot","toolPolicySnapshot",
+    "budgetSnapshot","attemptCount","maxAttempts","leaseOwner","leaseExpiresAt","updatedAt")
+    VALUES ($1,$2,$3,NULL,NULL,$4,0,'orchestrator','root','running','foreign root','[]'::jsonb,'[]'::jsonb,'[]'::jsonb,'{}'::jsonb,
+      '{}'::jsonb,'{}'::jsonb,'{}'::jsonb,'{}'::jsonb,1,2,$5,$6,CURRENT_TIMESTAMP)`,
+  [input.rootTaskId, input.sessionId, input.turnId, `/foreign-${suffix}`, `foreign-root-owner-${suffix}`, new Date(Date.now() + 300_000)])
+  await admin!.query(`UPDATE "sub_agent_tasks" SET "rootTaskId"="id" WHERE "id"=$1`, [input.rootTaskId])
+  if (input.createSession) await admin!.query(`UPDATE "agent_turns" SET "rootTaskId"=$2 WHERE "id"=$1`, [input.turnId, input.rootTaskId])
+  await admin!.query(`INSERT INTO "sub_agent_tasks" ("id","sessionId","turnId","rootTaskId","parentTaskId","path","depth","role","taskType",
+    "status","goal","constraints","successCriteria","allowedActions","context","expectedOutputSchema","modelProfileSnapshot","toolPolicySnapshot",
+    "budgetSnapshot","attemptCount","maxAttempts","updatedAt") VALUES ($1,$2,$3,$4,$4,$5,1,$6,$7,'queued','foreign Gate target',
+    '[]'::jsonb,'[]'::jsonb,'[]'::jsonb,'{}'::jsonb,$8::jsonb,'{}'::jsonb,'{}'::jsonb,'{}'::jsonb,0,3,CURRENT_TIMESTAMP)`,
+  [input.gateTaskId, input.sessionId, input.turnId, input.rootTaskId, `/foreign-${suffix}/gate`, SCHEDULED_GATE_ROLE,
+    SCHEDULED_GATE_TASK_TYPE, JSON.stringify(SCHEDULED_GATE_OUTPUT_SCHEMA)])
 }
 type OwnerEscalationEvidence = Readonly<{ keyRead: boolean; scopeForged: boolean; waitInserted: boolean }>
 const noOwnerEscalation: OwnerEscalationEvidence = { keyRead: false, scopeForged: false, waitInserted: false }
@@ -237,6 +292,125 @@ describePg("durable Wait create capability on the migrated PostgreSQL schema", (
     [ids.session, ids.turn, ids.root, `${gateRequest.idempotencyKey}%`])
     expect(untouched.rows[0]?.count === 0).toBe(true)
   }, 15_000)
+
+  it("matches and promotes the real Scheduled Gate only from root-scoped events", async () => {
+    const savedEnv = new Map(["DATABASE_URL", "AGENT_WEB_URL", "AGENT_WORKER_SECRET", "REDIS_URL",
+      "AGENT_TURN_REDIS_TEST_URL", "AGENT_TURN_REDIS_TEST_DISPOSABLE", "RUN_AGENT_TURN_REDIS_INTEGRATION"]
+      .map(name => [name, process.env[name]] as const))
+    for (const [name, value] of Object.entries({ DATABASE_URL: databaseUrl!, AGENT_WEB_URL: "http://wait-gate-fixture.invalid",
+      AGENT_WORKER_SECRET: "wait-gate-fixture-secret", REDIS_URL: scheduledRedisUrl, AGENT_TURN_REDIS_TEST_URL: scheduledRedisUrl,
+      AGENT_TURN_REDIS_TEST_DISPOSABLE: "true", RUN_AGENT_TURN_REDIS_INTEGRATION: "1" })) process.env[name] = value
+    let fixtureUserId: string | undefined
+    try {
+      const fixture = await createScheduledGatePrepareFixture(admin!, scheduledRedisUrl, { jobCount: 1 })
+      fixtureUserId = fixture.ids.userId
+      const gateTaskId = await findGateTask(fixture.ids.sessionId, fixture.ids.turnId, fixture.ids.rootTaskId)
+      const stepId = `wait-gate-step-${suffix}`
+      await insertCurrentRootStep({ sessionId: fixture.ids.sessionId, turnId: fixture.ids.turnId,
+        rootTaskId: fixture.ids.rootTaskId, stepId })
+      const foreignRootId = `wait-foreign-root-${suffix}`, foreignRootGateId = `wait-foreign-root-gate-${suffix}`
+      const foreignSessionId = `wait-foreign-session-${suffix}`, foreignTurnId = `wait-foreign-turn-${suffix}`
+      const foreignSessionRootId = `wait-foreign-session-root-${suffix}`, foreignSessionGateId = `wait-foreign-session-gate-${suffix}`
+      await insertForeignGateTarget({ userId: fixture.ids.userId, sessionId: fixture.ids.sessionId, turnId: fixture.ids.turnId,
+        rootTaskId: foreignRootId, gateTaskId: foreignRootGateId, createSession: false })
+      await insertForeignGateTarget({ userId: fixture.ids.userId, sessionId: foreignSessionId, turnId: foreignTurnId,
+        rootTaskId: foreignSessionRootId, gateTaskId: foreignSessionGateId, createSession: true })
+      const graphItemId = taskGraphItemId(fixture.ids.rootTaskId)
+      const registration = await admin!.query<{ id: string }>(`SELECT "id" FROM "agent_events" WHERE "sessionId"=$1 AND "turnId"=$2
+        AND "type"='agent.plan.scheduled_gate_binding' AND "payload"->>'gateTaskId'=$3`, [fixture.ids.sessionId, fixture.ids.turnId, gateTaskId])
+      const graphEvent = await admin!.query<{ id: string }>(`SELECT "id" FROM "agent_events" WHERE "sessionId"=$1 AND "turnId"=$2
+        AND "itemId"=$3 AND "taskId"=$4 AND "type"='task_graph.lifecycle' ORDER BY "sequence" LIMIT 1`,
+      [fixture.ids.sessionId, fixture.ids.turnId, graphItemId, fixture.ids.rootTaskId])
+      if (registration.rows.length !== 1 || graphEvent.rows.length !== 1) throw new Error("wait_gate_fixture_root_event_missing")
+      const orphanEventId = randomUUID(), foreignRootEventId = randomUUID(), foreignSessionEventId = randomUUID()
+      const sequence = await admin!.query<{ value: string }>(`SELECT COALESCE(MAX("sequence"),0)::bigint+1 AS value FROM "agent_events" WHERE "turnId"=$1`,
+        [fixture.ids.turnId])
+      const nextSequence = BigInt(sequence.rows[0]?.value ?? "0")
+      const payload = JSON.stringify({ kind: "proposal", content: {} })
+      const insertEvent = async (id: string, sessionId: string, turnId: string, itemId: string | null, taskId: string | null,
+        eventSequence: string, type = "item.delta", actor = "assistant", eventPayload = payload) => admin!.query(`INSERT INTO "agent_events"
+        ("id","sessionId","turnId","itemId","taskId","sequence","type","actor","correlationId","causationId","idempotencyKey","payload")
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,NULL,$10,$11::jsonb)`,
+      [id, sessionId, turnId, itemId, taskId, eventSequence, type, actor, `wait-gate-probe-${id}`, `wait-gate-probe:${id}`, eventPayload])
+      await insertEvent(orphanEventId, fixture.ids.sessionId, fixture.ids.turnId, graphItemId, `wait-orphan-task-${suffix}`, String(nextSequence))
+      await insertEvent(foreignRootEventId, fixture.ids.sessionId, fixture.ids.turnId, graphItemId, foreignRootGateId, String(nextSequence + 1n))
+      await insertEvent(foreignSessionEventId, foreignSessionId, foreignTurnId, null, null, "1", "agent.plan.scheduled_gate_binding", "system",
+        JSON.stringify({ schemaVersion: "agent-harness.v2.scheduled-taskgraph-gate-binding.v1", gateTaskId: foreignSessionGateId,
+          owner: { userId: fixture.ids.userId, sessionId: foreignSessionId, turnId: foreignTurnId, rootTaskId: foreignSessionRootId } }))
+
+      const gate = { gateTaskId, requestAttemptCount: 0 }
+      const gateRequest: DurableWaitInvocation = { userId: fixture.ids.userId, sessionId: fixture.ids.sessionId,
+        turnId: fixture.ids.turnId, rootTaskId: fixture.ids.rootTaskId, taskId: fixture.ids.rootTaskId, stepId,
+        targetTaskIds: [gateTaskId], mode: "any", timeoutMs: 120_000, idempotencyKey: `wait-gate-real-${suffix}` }
+      const viewClient = await capability!.connect()
+      let viewOpen = false
+      let visible = new Set<string>()
+      try {
+        await viewClient.query("BEGIN")
+        viewOpen = true
+        const proof = await sign(viewClient, { ...gateRequest, idempotencyKey: `${gateRequest.idempotencyKey}-view` }, fixture.turnLease, new Date(), gate)
+        if (!await invoke(viewClient, proof)) throw new Error("wait_gate_view_scope_not_created")
+        await viewClient.query("SET LOCAL search_path TO applymate_durable_wait_create_read_v1, public, pg_temp")
+        const rows = await viewClient.query<{ id: string }>(`SELECT "id" FROM applymate_durable_wait_create_read_v1.agent_events
+          WHERE "id"=ANY($1::text[])`, [[registration.rows[0]!.id, graphEvent.rows[0]!.id, orphanEventId, foreignRootEventId, foreignSessionEventId]])
+        visible = new Set(rows.rows.map(row => row.id))
+        await viewClient.query("ROLLBACK")
+        viewOpen = false
+      } finally { try { if (viewOpen) await viewClient.query("ROLLBACK") } finally { viewClient.release() } }
+      expect(visible.has(registration.rows[0]!.id) && visible.has(graphEvent.rows[0]!.id)).toBe(true)
+      expect(!visible.has(orphanEventId) && !visible.has(foreignRootEventId) && !visible.has(foreignSessionEventId)).toBe(true)
+
+      const create = createPgDurableWaitCreateCapability({ pool: capability!, lease: fixture.turnLease, key })
+      const pending = await create(gateRequest, gate)
+      expect(pending.status === "waiting" && pending.matchedTaskIds.length === 0).toBe(true)
+      const pendingRows = await admin!.query<{ status: string; matchedTaskIds: string[] }>(`SELECT "status", "matchedTaskIds"
+        FROM "agent_wait_conditions" WHERE "idempotencyKey"=$1`, [gateRequest.idempotencyKey])
+      expect(pendingRows.rows).toEqual([{ status: "waiting", matchedTaskIds: [] }])
+      const taskStore = new PgSubagentTaskStore(admin as never), gateTask = await taskStore.get(gateTaskId, fixture.ids.sessionId)
+      if (!gateTask) throw new Error("wait_gate_task_missing")
+      const ownerId = `wait-gate-child-${suffix}`
+      const claimed = await taskStore.claim({ taskId: gateTaskId, sessionId: fixture.ids.sessionId, ownerId,
+        policy: policyFromTask(gateTask), now: new Date() })
+      if (!claimed) throw new Error("wait_gate_child_claim_missing")
+      const preparedJobId = fixture.preparedJobIds[0]
+      if (!preparedJobId) throw new Error("wait_gate_prepared_job_missing")
+      const question = { status: "question_required", kind: "weak_cover_letter", jobIds: [preparedJobId],
+        candidateSetDigest: scheduledGateCandidateSetDigest("weak_cover_letter", [preparedJobId]),
+        allowedChoiceIds: ["continue", "review", "skip"] }
+      const executor = createScheduledGateChildExecutor({ pool: admin as never,
+        fetcher: async () => new Response(JSON.stringify(question), { status: 200, headers: { "content-type": "application/json" } }) })
+      const result = await executor({ lease: leaseFor(claimed, ownerId), continuation: undefined })
+      expect(result.status === "waiting_for_user" && result.result !== undefined).toBe(true)
+      const finished = await taskStore.finish({ taskId: claimed.id, sessionId: claimed.sessionId, ownerId,
+        attemptCount: claimed.attemptCount, status: result.status, result: result.result, now: new Date() })
+      expect(finished === "waiting_for_user").toBe(true)
+      const promoted = await create(gateRequest, gate)
+      expect(promoted.status === "ready" && promoted.matchedTaskIds.length === 1 && promoted.matchedTaskIds[0] === gateTaskId).toBe(true)
+      const readyRows = await admin!.query<{ status: string; matchedTaskIds: string[] }>(`SELECT "status", "matchedTaskIds"
+        FROM "agent_wait_conditions" WHERE "idempotencyKey"=$1`, [gateRequest.idempotencyKey])
+      expect(readyRows.rows).toEqual([{ status: "ready", matchedTaskIds: [gateTaskId] }])
+
+      const negatives = [
+        { target: foreignRootGateId, idem: `${gateRequest.idempotencyKey}-foreign-root`, sessionId: fixture.ids.sessionId,
+          turnId: fixture.ids.turnId, gate: { gateTaskId: foreignRootGateId, requestAttemptCount: 0 } },
+        { target: foreignSessionGateId, idem: `${gateRequest.idempotencyKey}-foreign-session`, sessionId: fixture.ids.sessionId,
+          turnId: fixture.ids.turnId, gate: { gateTaskId: foreignSessionGateId, requestAttemptCount: 0 } },
+        { target: gateTaskId, idem: `${gateRequest.idempotencyKey}-stale-attempt`, sessionId: fixture.ids.sessionId,
+          turnId: fixture.ids.turnId, gate: { gateTaskId, requestAttemptCount: 1 } },
+      ] as const
+      for (const negative of negatives) {
+        const rejected = create({ ...gateRequest, sessionId: negative.sessionId, turnId: negative.turnId,
+          targetTaskIds: [negative.target], idempotencyKey: negative.idem }, negative.gate)
+        await expect(rejected).rejects.toBeInstanceOf(DurableWaitCreateCapabilityError)
+      }
+      const rejectedWaits = await admin!.query<{ count: number }>(`SELECT count(*)::int AS count FROM "agent_wait_conditions"
+        WHERE "idempotencyKey"=ANY($1::text[])`, [negatives.map(value => value.idem)])
+      expect(rejectedWaits.rows[0]?.count === 0).toBe(true)
+    } finally {
+      if (fixtureUserId) await deleteUserFixture(fixtureUserId)
+      for (const [name, value] of savedEnv) restoreEnv(name, value)
+    }
+  }, 120_000)
 
   it("fails closed when a login can SET ROLE to the owner, including an indirect SET-only path", async () => {
     await admin!.query(`GRANT applymate_durable_wait_create_owner TO ${sqlIdentifier(roles.worker)} WITH INHERIT FALSE, SET TRUE`)

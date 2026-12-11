@@ -112,7 +112,21 @@ CREATE OR REPLACE VIEW applymate_durable_wait_create_read_v1.agent_events WITH (
   FROM public.agent_events AS event CROSS JOIN applymate_durable_wait_create_read_v1.scope_v1 AS authorized_scope
   WHERE event."sessionId" = authorized_scope.scope->>'sessionId' AND event."turnId" = authorized_scope.scope->>'turnId'
     AND EXISTS (SELECT 1 FROM applymate_durable_wait_create_read_v1.agent_sessions AS session WHERE session."id" = event."sessionId")
-    AND EXISTS (SELECT 1 FROM applymate_durable_wait_create_read_v1.agent_turns AS turn WHERE turn."id" = event."turnId");
+    AND EXISTS (SELECT 1 FROM applymate_durable_wait_create_read_v1.agent_turns AS turn WHERE turn."id" = event."turnId")
+    AND ((event."itemId" = 'task-graph-' || encode(public.digest(convert_to(authorized_scope.scope->>'rootTaskId', 'UTF8'), 'sha256'), 'hex')
+      AND event."type" IN ('task_graph.lifecycle', 'item.started', 'item.delta')
+      AND EXISTS (SELECT 1 FROM applymate_durable_wait_create_read_v1.agent_items AS item WHERE item."id" = event."itemId"
+        AND item."sessionId" = event."sessionId" AND item."turnId" = event."turnId"
+        AND item."taskId" = authorized_scope.scope->>'rootTaskId' AND item."type" = 'task_graph')
+      AND (event."taskId" = authorized_scope.scope->>'rootTaskId' OR EXISTS (
+        SELECT 1 FROM applymate_durable_wait_create_read_v1.sub_agent_tasks AS task WHERE task."id" = event."taskId")))
+      OR (event."type" = 'agent.plan.scheduled_gate_binding' AND event."itemId" IS NULL AND event."taskId" IS NULL
+        AND event."actor" = 'system' AND event."payload"->>'schemaVersion' = 'agent-harness.v2.scheduled-taskgraph-gate-binding.v1'
+        AND event."payload"->>'gateTaskId' = authorized_scope.scope->>'gateTaskId'
+        AND event."payload"->'owner'->>'userId' = authorized_scope.scope->>'userId'
+        AND event."payload"->'owner'->>'sessionId' = authorized_scope.scope->>'sessionId'
+        AND event."payload"->'owner'->>'turnId' = authorized_scope.scope->>'turnId'
+        AND event."payload"->'owner'->>'rootTaskId' = authorized_scope.scope->>'rootTaskId'));
 ALTER VIEW applymate_durable_wait_create_read_v1.agent_events OWNER TO applymate_durable_wait_create_owner;
 CREATE OR REPLACE VIEW applymate_durable_wait_create_read_v1.agent_outbox WITH (security_barrier = true) AS
   SELECT outbox."idempotencyKey", jsonb_build_object('eventId', outbox."payload"->>'eventId') AS "payload"
