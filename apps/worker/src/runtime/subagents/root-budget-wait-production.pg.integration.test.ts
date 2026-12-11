@@ -77,8 +77,8 @@ async function seed(owner: "one" | "two" | "z", status: "waiting" | "ready" = "w
       CASE WHEN $6 = 'ready' THEN 1 ELSE 0 END, 2, NULL, NULL, CASE WHEN $6 = 'ready' THEN $7::timestamp(3) ELSE NULL END,
       CASE WHEN $6 = 'ready' THEN $7::timestamp(3) ELSE NULL END, $8::jsonb, $7::timestamp(3))`,
   [value.targetTaskId, value.sessionId, value.turnId, value.rootTaskId, `/${value.rootTaskId}/${value.targetTaskId}`, status, now,
-    JSON.stringify(status === "ready" ? { schemaVersion: ROLE_RESULT_SCHEMA, role: "scout", status: "completed", candidates: [], evidence: [],
-      summary: "Fixture child completed." } : null)])
+    status === "ready" ? JSON.stringify({ schemaVersion: ROLE_RESULT_SCHEMA, role: "scout", status: "completed", candidates: [], evidence: [],
+      summary: "Fixture child completed." }) : null])
   const anchorStep = `${prefix}-anchor-step`
   await pool!.query(`INSERT INTO "agent_steps" ("id", "sessionId", "turnId", "taskId", "ordinal", "attempt", "status",
     "inputThroughSequence", "consumedInputIds", "modelProfileSnapshot") VALUES ($1, $2, $3, $4, 0, 1, 'completed', 0, '[]'::jsonb, '{}'::jsonb),
@@ -125,7 +125,7 @@ async function seed(owner: "one" | "two" | "z", status: "waiting" | "ready" = "w
       CASE WHEN $12 = 'ready' THEN $15::timestamp(3) ELSE NULL END)`,
   [waitId, value.userId, value.sessionId, value.turnId, value.rootTaskId, value.stepId, waitId, receiptEvent.id, anchorStep,
     JSON.stringify([value.targetTaskId]), JSON.stringify(status === "ready" ? [value.targetTaskId] : []), status, deadlineAt,
-    JSON.stringify(waitResult), now])
+    waitResult === null ? null : JSON.stringify(waitResult), now])
   const identity = await pool!.query<{ discoverySequence: string }>(`SELECT discovery_sequence::text AS "discoverySequence"
     FROM root_wait_discovery.wait_sequences WHERE wait_id = $1`, [waitId])
   if (identity.rows.length !== 1 || typeof identity.rows[0]?.discoverySequence !== "string") throw new Error("Wait sequence fixture missing")
