@@ -1,6 +1,6 @@
 import type { TaskGraphFinalSummary, TaskGraphSummaryCount } from "./task-graph-final-summary.js"
 import { TASK_GRAPH_LIMITS } from "../planning/task-graph.js"
-import { formatFinalSponsorshipStatuses, readFinalSponsorshipStatuses } from "./task-graph-final-sponsorship-verification.js"
+import { formatFinalSponsorshipStatuses, readFinalSponsorshipOmittedCount, readFinalSponsorshipStatuses } from "./task-graph-final-sponsorship-verification.js"
 
 const MAX_SUMMARY_CHARS = 1_000
 const MAX_SUMMARY_BYTES = 1_000
@@ -37,7 +37,7 @@ export function formatTaskGraphFinalSummary(summary: TaskGraphFinalSummary): str
   const prepareBreakdown = prepareOutcomeBreakdown(summary?.prepareResults, record?.prepareJobs)
   const preparedSummary = prepareBreakdown ? appendPrepareBreakdown(countSummary, prepareBreakdown) : countSummary
   const sponsorship = sponsorshipStatusSummary(summary?.sponsorshipObservations)
-  const finalSponsorship = formatFinalSponsorshipStatuses(readFinalSponsorshipStatuses(summary))
+  const finalSponsorship = formatFinalSponsorshipStatuses(readFinalSponsorshipStatuses(summary), readFinalSponsorshipOmittedCount(summary))
   const baseSummary = [sponsorship, finalSponsorship].filter((value): value is string => !!value)
     .reduce((current, value) => appendWithinLimit(current, ` ${value}`), preparedSummary)
   return appendTaskOutcomes(baseSummary, summary?.taskOutcomes, counts)

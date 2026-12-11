@@ -75,10 +75,22 @@ describe("TaskGraph final-summary formatter", () => {
       statuses: ["supported", "not_supported", "unavailable"],
       labels: ["Job 1 — Acme — Engineer", "Job 2 — Beta — Engineer", "Job 3 — job identity unavailable"],
       proofDigests: [`sha256:${"a".repeat(64)}`, `sha256:${"b".repeat(64)}`, `sha256:${"f".repeat(64)}`],
+      omittedCount: 0,
     }))
     expect(formatted).toContain("Sponsorship review status: supported 1, not supported 1, inconclusive 0, not checked 0, unavailable 1. Listing text only; not employer policy or eligibility.")
     expect(formatted).not.toContain("sha256:")
     expect(formatted).not.toContain("PRIVATE")
+  })
+
+  it("reports that omitted sponsorship jobs have no displayed status", () => {
+    const labels = Array.from({ length: 8 }, (_, index) => `Job ${index + 1} — Acme — Engineer`)
+    const formatted = formatTaskGraphFinalSummary(withFinalSponsorshipStatuses(summary(), {
+      statuses: Array.from({ length: 8 }, () => "unavailable" as const), labels,
+      proofDigests: Array.from({ length: 9 }, (_, index) => `sha256:${String(index + 1).repeat(64)}`), omittedCount: 1,
+    }))
+
+    expect(formatted).toContain("Per-job display is limited to 8 rows; 1 additional job has no displayed status.")
+    expect(formatted).not.toContain("Job 9")
   })
 
   it("counts observed Prepare status records across tasks without claiming unique jobs", () => {

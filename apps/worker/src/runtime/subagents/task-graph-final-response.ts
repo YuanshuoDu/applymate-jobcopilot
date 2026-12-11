@@ -5,8 +5,8 @@ import { readFinalExecutionFailureOutcomes } from "./task-graph-final-failure-ou
 import { reduceTaskGraphFollowUpSuggestions, type TaskGraphFollowUpSuggestion } from "./task-graph-follow-up-suggestions.js"
 import { renderSelectedJobBatchFinalOutcome } from "./selected-job-batch-final-outcome.js"
 import { renderTaskGraphFinalOutcomeLines } from "./task-graph-final-response-outcomes.js"
-import { formatFinalSponsorshipRows, formatFinalSponsorshipStatuses, readFinalSponsorshipRows,
-  readFinalSponsorshipStatuses } from "./task-graph-final-sponsorship-verification.js"
+import { formatFinalSponsorshipRows, formatFinalSponsorshipStatuses, readFinalSponsorshipOmittedCount,
+  readFinalSponsorshipRows, readFinalSponsorshipStatuses } from "./task-graph-final-sponsorship-verification.js"
 
 const MAX_RESPONSE_BYTES = 4_096
 const MAX_ARTIFACT_ROWS = TASK_GRAPH_LIMITS.maxPersistedNodes * 102
@@ -31,7 +31,7 @@ export function buildGroundedTaskGraphFinalResponse(binding: TaskGraphFinalSumma
   lines.push(...renderSelectedJobBatchFinalOutcome(binding))
   const sponsorship = sponsorshipStatusLine(summary.sponsorshipObservations)
   if (sponsorship) lines.push(sponsorship)
-  const finalSponsorship = formatFinalSponsorshipStatuses(readFinalSponsorshipStatuses(summary))
+  const finalSponsorship = formatFinalSponsorshipStatuses(readFinalSponsorshipStatuses(summary), readFinalSponsorshipOmittedCount(summary))
   if (finalSponsorship) {
     lines.push(finalSponsorship)
     lines.push(...formatFinalSponsorshipRows(readFinalSponsorshipRows(summary)))

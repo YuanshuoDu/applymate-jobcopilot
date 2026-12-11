@@ -127,6 +127,7 @@ describe("grounded TaskGraph final response", () => {
       statuses: ["supported", "not_supported", "unavailable"],
       labels: ["Job 1 — Acme — Senior Engineer", "Job 2 — Beta — Staff Developer", "Job 3 — job identity unavailable"],
       proofDigests: [`sha256:${"a".repeat(64)}`, `sha256:${"b".repeat(64)}`, `sha256:${"c".repeat(64)}`],
+      omittedCount: 0,
     })))
     expect(response).toContain("Sponsorship review status: supported 1, not supported 1, inconclusive 0, not checked 0, unavailable 1. Listing text only; not employer policy or eligibility.")
     expect(response).toContain("Job 1 — Acme — Senior Engineer: supported")
@@ -136,6 +137,19 @@ describe("grounded TaskGraph final response", () => {
     expect(response).not.toContain("private-")
   })
 
+  it("states that jobs beyond the eight displayed rows have no displayed status", () => {
+    const labels = Array.from({ length: 8 }, (_, index) => `Job ${index + 1} — Acme — Engineer`)
+    const summary = withFinalSponsorshipStatuses(structuredSummary(), {
+      statuses: Array.from({ length: 8 }, () => "supported" as const), labels,
+      proofDigests: Array.from({ length: 9 }, (_, index) => `sha256:${String(index + 1).repeat(64)}`), omittedCount: 1,
+    })
+    const response = buildGroundedTaskGraphFinalResponse(binding(summary))
+
+    expect(response).toContain("Per-job display is limited to 8 rows; 1 additional job has no displayed status.")
+    expect(response).not.toContain("Job 9")
+    expect(response).not.toContain("sha256:")
+  })
+
   it("keeps eight maximum UTF-8 sponsorship labels within the whole final response budget", () => {
     const maxSafeSuffix = `${Array.from({ length: 94 }, (_, index) => index % 2 ? "B" : "A").join(" ")}...`
     const labels = Array.from({ length: 8 }, (_, index) => numberedSponsorshipJobLabel(index + 1, maxSafeSuffix)!)
@@ -143,6 +157,7 @@ describe("grounded TaskGraph final response", () => {
     const summary = withFinalSponsorshipStatuses(structuredSummary(), {
       statuses: Array.from({ length: 8 }, () => "unavailable" as const), labels,
       proofDigests: Array.from({ length: 8 }, (_, index) => `sha256:${String(index + 1).repeat(64)}`),
+      omittedCount: 0,
     })
     const response = buildGroundedTaskGraphFinalResponse(binding(summary))
 

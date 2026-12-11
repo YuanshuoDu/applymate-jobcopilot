@@ -15,15 +15,18 @@ export type FinalSponsorshipVerification = Readonly<{
   statuses: readonly FinalSponsorshipStatus[]
   labels: readonly string[]
   proofDigests: readonly string[]
+  omittedCount: number
 }>
 
 export type FinalSponsorshipDisplayRow = Readonly<{ label: string; status: FinalSponsorshipStatus }>
 const FINAL_SPONSORSHIP_ROWS = Symbol("task_graph_final_sponsorship_rows")
-type SummaryWithFinalSponsorship = TaskGraphFinalSummary & Readonly<{ [FINAL_SPONSORSHIP_ROWS]?: readonly FinalSponsorshipDisplayRow[] }>
+const FINAL_SPONSORSHIP_OMITTED_COUNT = Symbol("task_graph_final_sponsorship_omitted_count")
+type SummaryWithFinalSponsorship = TaskGraphFinalSummary & Readonly<{ [FINAL_SPONSORSHIP_ROWS]?: readonly FinalSponsorshipDisplayRow[]; [FINAL_SPONSORSHIP_OMITTED_COUNT]?: number }>
 type Queryable = Pick<pg.PoolClient, "query">
 type Row = Record<string, unknown>
 type CurrentScout = Readonly<{ taskId: string; attempt: number; jobs: ReadonlySet<string>; resultDigest: string }>
 type SponsorshipControl = NativeVerificationControlTask
+const MAX_DISPLAYED_SPONSORSHIP_JOBS = 8
 
 export type FinalSponsorshipVerificationInput = Readonly<{
   client: Queryable
@@ -49,7 +52,7 @@ export async function readFinalSponsorshipVerification(input: FinalSponsorshipVe
   if (turn.rows.length !== 1) return undefined
   const country = resolveRootTaskSponsorshipTargetCountry(row(turn.rows[0])?.input)
   const byJob = new Map<string, SponsorshipControl[]>()
-  for (const item of controls) {
+  for (const item of controls.filter(control => !isProvenStaleSponsorshipControl(control, input))) {
     const target = item.control.target
     if (target.kind !== "sponsorship_source") continue
     const list = byJob.get(target.jobId) ?? []
@@ -62,10 +65,11 @@ export async function readFinalSponsorshipVerification(input: FinalSponsorshipVe
   }
   const statuses: FinalSponsorshipStatus[] = [], labels: string[] = [], proofDigests: string[] = []
   const jobIds = new Set([...byJob.keys(), ...candidatesByJob.keys()])
-  const orderedJobs = [...jobIds].sort((left, right) => left.localeCompare(right))
+  const orderedJobs = [...jobIds].sort(compareText)
+  const displayCount = Math.min(orderedJobs.length, MAX_DISPLAYED_SPONSORSHIP_JOBS)
   for (const [index, jobId] of orderedJobs.entries()) {
     const items = byJob.get(jobId) ?? []
-    const candidateSources = (candidatesByJob.get(jobId) ?? []).sort((left, right) => left.taskId.localeCompare(right.taskId))
+    const candidateSources = (candidatesByJob.get(jobId) ?? []).sort((left, right) => compareText(left.taskId, right.taskId))
     const item = items.length === 1 ? items[0] : undefined
     const target = item?.control.target
     const sourceTarget = target?.kind === "sponsorship_source" ? target : undefined
@@ -94,22 +98,26 @@ export async function readFinalSponsorshipVerification(input: FinalSponsorshipVe
         }
       } catch { status = "unavailable" }
     }
-    const labelProjection = await projectCurrentCandidateSponsorshipJobLabelWithClient(input.client, {
-      ordinal: index + 1, userId: input.scope.userId, jobId, scout,
-      target: labelTarget,
-      protectedIds: [input.scope.userId, input.scope.sessionId, input.scope.turnId, input.scope.rootTaskId,
-        jobId, ...items.flatMap(control => control.control.target.kind === "sponsorship_source"
-          ? [control.taskId, control.control.target.scoutTaskId] : [control.taskId]), ...candidateSources.map(source => source.taskId)],
-    })
-    const label = labelProjection.label
-    if (!label || !isSafeSponsorshipJobLabel(label)) throw new Error("task_graph_final_sponsorship_label_invalid")
-    if (!labelProjection.available) { status = "unavailable"; reviewDigest = null }
-    statuses.push(status)
-    labels.push(label)
+    let label: string | null = null
+    if (index < displayCount) {
+      const labelProjection = await projectCurrentCandidateSponsorshipJobLabelWithClient(input.client, {
+        ordinal: index + 1, userId: input.scope.userId, jobId, scout,
+        target: labelTarget,
+        protectedIds: [input.scope.userId, input.scope.sessionId, input.scope.turnId, input.scope.rootTaskId,
+          jobId, ...items.flatMap(control => control.control.target.kind === "sponsorship_source"
+            ? [control.taskId, control.control.target.scoutTaskId] : [control.taskId]), ...candidateSources.map(source => source.taskId)],
+      })
+      label = labelProjection.label
+      if (!label || !isSafeSponsorshipJobLabel(label)) throw new Error("task_graph_final_sponsorship_label_invalid")
+      if (!labelProjection.available) { status = "unavailable"; reviewDigest = null }
+      statuses.push(status)
+      labels.push(label)
+    }
     proofDigests.push(privateProofDigest(input, jobId, items, candidateSources,
       country.status === "valid" ? country.sponsorshipTargetCountry.countryCode : null, status, reviewDigest, label))
   }
-  return { statuses: Object.freeze(statuses), labels: Object.freeze(labels), proofDigests: Object.freeze(proofDigests) }
+  return { statuses: Object.freeze(statuses), labels: Object.freeze(labels), proofDigests: Object.freeze(proofDigests),
+    omittedCount: Math.max(0, orderedJobs.length - displayCount) }
 }
 
 export async function hasFinalSponsorshipControls(client: Queryable, scope: TaskGraphReadScope): Promise<boolean> {
@@ -129,8 +137,10 @@ export async function hasFinalSponsorshipControls(client: Queryable, scope: Task
 export function withFinalSponsorshipStatuses(summary: TaskGraphFinalSummary, verification?: FinalSponsorshipVerification): TaskGraphFinalSummary {
   if (!verification) return summary
   if (!dense(verification.statuses) || !dense(verification.labels) || !dense(verification.proofDigests)
-    || verification.statuses.length === 0 || verification.statuses.length > 8
+    || !Number.isSafeInteger(verification.omittedCount) || verification.omittedCount < 0
+    || verification.statuses.length !== Math.min(verification.proofDigests.length, MAX_DISPLAYED_SPONSORSHIP_JOBS)
     || verification.labels.length !== verification.statuses.length || verification.proofDigests.length !== verification.statuses.length
+      + verification.omittedCount
     || verification.statuses.some(status => !isFinalSponsorshipStatus(status))
     || verification.labels.some(label => !isSafeSponsorshipJobLabel(label))
     || verification.proofDigests.some(digest => typeof digest !== "string" || !/^sha256:[a-f0-9]{64}$/.test(digest))) {
@@ -139,6 +149,7 @@ export function withFinalSponsorshipStatuses(summary: TaskGraphFinalSummary, ver
   const next = { ...summary } as SummaryWithFinalSponsorship
   const rows = verification.statuses.map((status, index) => Object.freeze({ label: verification.labels[index] ?? "", status }))
   Object.defineProperty(next, FINAL_SPONSORSHIP_ROWS, { value: Object.freeze(rows), enumerable: false })
+  Object.defineProperty(next, FINAL_SPONSORSHIP_OMITTED_COUNT, { value: verification.omittedCount, enumerable: false })
   return next
 }
 
@@ -160,19 +171,33 @@ export function readFinalSponsorshipRows(summary: TaskGraphFinalSummary): readon
   return Object.freeze(rows)
 }
 
-export function formatFinalSponsorshipStatuses(value: readonly FinalSponsorshipStatus[] | null | undefined): string | null {
+export function readFinalSponsorshipOmittedCount(summary: TaskGraphFinalSummary): number | null | undefined {
+  const value = (summary as SummaryWithFinalSponsorship)?.[FINAL_SPONSORSHIP_OMITTED_COUNT]
+  if (value === undefined) return undefined
+  return Number.isSafeInteger(value) && value >= 0 ? value : null
+}
+
+export function formatFinalSponsorshipStatuses(value: readonly FinalSponsorshipStatus[] | null | undefined,
+  omittedCount: number | null | undefined = 0): string | null {
   if (value === undefined) return null
   if (!value) return "Sponsorship review status unavailable (summary details are inconsistent)."
+  if (omittedCount === null || omittedCount !== undefined && (!Number.isSafeInteger(omittedCount) || omittedCount < 0)) {
+    return "Sponsorship review status unavailable (summary details are inconsistent)."
+  }
+  if (omittedCount && value.length !== MAX_DISPLAYED_SPONSORSHIP_JOBS) return "Sponsorship review status unavailable (summary details are inconsistent)."
+  if (value.length === 0 && omittedCount === 0) return null
+  if (value.length > MAX_DISPLAYED_SPONSORSHIP_JOBS) return "Sponsorship review status unavailable (summary details are inconsistent)."
   const counts = { supported: 0, not_supported: 0, inconclusive: 0, not_checked: 0, unavailable: 0 }
   for (const status of value) counts[status] += 1
-  return `Sponsorship review status: supported ${counts.supported}, not supported ${counts.not_supported}, inconclusive ${counts.inconclusive}, not checked ${counts.not_checked}, unavailable ${counts.unavailable}. Listing text only; not employer policy or eligibility.`
+  const omission = omittedCount ? ` Per-job display is limited to ${MAX_DISPLAYED_SPONSORSHIP_JOBS} rows; ${omittedCount} additional ${omittedCount === 1 ? "job has" : "jobs have"} no displayed status.` : ""
+  return `Sponsorship review status: supported ${counts.supported}, not supported ${counts.not_supported}, inconclusive ${counts.inconclusive}, not checked ${counts.not_checked}, unavailable ${counts.unavailable}. Listing text only; not employer policy or eligibility.${omission}`
 }
 
 export function formatFinalSponsorshipRows(value: readonly FinalSponsorshipDisplayRow[] | null | undefined): readonly string[] {
   if (value === undefined) return []
   if (!value) return ["Per-job sponsorship review status unavailable (summary details are inconsistent)."]
   if (value.length === 0) return []
-  if (value.length > 8 || !dense(value) || value.some(item => !item || typeof item !== "object"
+  if (value.length > MAX_DISPLAYED_SPONSORSHIP_JOBS || !dense(value) || value.some(item => !item || typeof item !== "object"
     || Object.keys(item).sort().join(",") !== "label,status"
     || !isSafeSponsorshipJobLabel(item.label) || !isFinalSponsorshipStatus(item.status))) {
     return ["Per-job sponsorship review status unavailable (summary details are inconsistent)."]
@@ -197,19 +222,33 @@ function currentScouts(loaded: LoadedGraph, applicableTaskIds: ReadonlySet<strin
   return result
 }
 
+function isProvenStaleSponsorshipControl(control: SponsorshipControl, input: FinalSponsorshipVerificationInput): boolean {
+  const target = control.control.target
+  if (target.kind !== "sponsorship_source") return false
+  if (target.rootAttemptCount < input.rootAttemptCount) return true
+  const node = input.loaded.snapshot?.nodes.find(candidate => candidate.taskId === target.scoutTaskId)
+  const task = input.loaded.tasks.get(target.scoutTaskId)
+  if (!node || node.taskId !== target.scoutTaskId || node.templateId !== "scout" || !task || task.id !== target.scoutTaskId
+    || task.role !== "scout" || task.taskType !== "job_discovery") return false
+  if (!input.applicableTaskIds.has(target.scoutTaskId)) return true
+  return Number.isSafeInteger(task.attemptCount) && Number(task.attemptCount) > target.scoutAttempt
+}
+
 async function readSponsorshipControls(client: Queryable, scope: TaskGraphReadScope): Promise<SponsorshipControl[]> {
   const controls = await readNativeVerificationControlTasks(client, scope)
   return controls.filter(item => item.control.target.kind === "sponsorship_source")
 }
 
 function privateProofDigest(input: FinalSponsorshipVerificationInput, jobId: string, items: readonly SponsorshipControl[],
-  candidates: readonly CurrentScout[], countryCode: string | null, status: FinalSponsorshipStatus, reviewDigest: string | null, label: string): string {
+  candidates: readonly CurrentScout[], countryCode: string | null, status: FinalSponsorshipStatus, reviewDigest: string | null, label: string | null): string {
   return `sha256:${digestNativeVerificationValue({ schemaVersion: "agent-harness.v2.final-sponsorship-verification.v3",
     graphRevision: input.graphRevision, owner: input.scope, rootAttemptCount: input.rootAttemptCount, jobId, countryCode,
     status, reviewDigest, label, reviewers: items.map(item => ({ taskId: item.taskId, attempt: item.attemptCount, target: item.control.target }))
-      .sort((left, right) => left.taskId.localeCompare(right.taskId)),
+      .sort((left, right) => compareText(left.taskId, right.taskId)),
     candidates: candidates.map(source => ({ taskId: source.taskId, attempt: source.attempt, resultDigest: source.resultDigest })) })}`
 }
+
+function compareText(left: string, right: string): number { return left < right ? -1 : left > right ? 1 : 0 }
 
 function row(value: unknown): Row | undefined {
   const parsed = typeof value === "string" ? (() => { try { return JSON.parse(value) as unknown } catch { return undefined } })() : value
