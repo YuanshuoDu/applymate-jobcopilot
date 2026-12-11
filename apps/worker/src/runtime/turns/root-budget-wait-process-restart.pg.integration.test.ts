@@ -395,6 +395,18 @@ let closeSharedRedisConnections: (() => Promise<void>) | undefined
 let originalDatabaseUrl: string | undefined
 let originalRedisUrl: string | undefined
 
+function withRootChildStepBudgetEnabled(test: () => Promise<void>): () => Promise<void> {
+  return async () => {
+    const previous = process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV]
+    process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV] = "true"
+    try { await test() }
+    finally {
+      if (previous === undefined) delete process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV]
+      else process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV] = previous
+    }
+  }
+}
+
 function startFixtureProcess(mode: "accept-message" | "worker-one" | "worker-two", ids: FixtureIds): WorkerChild {
   const child = spawn(process.execPath, ["--import", "tsx", fixturePath, mode, JSON.stringify(ids)], {
     cwd: workerCwd,
@@ -686,7 +698,7 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
     }
   })
 
-  it("restarts at a durable Root Wait, runs the real child lifecycle, binds one candidate, and dispatches once", async () => {
+  it("restarts at a durable Root Wait, runs the real child lifecycle, binds one candidate, and dispatches once", withRootChildStepBudgetEnabled(async () => {
     const suffix = randomUUID()
     fixtureIds = { suffix, userId: `root-budget-restart-user-${suffix}`, sessionId: `root-budget-restart-session-${suffix}`,
       jobId: randomUUID() }
@@ -915,5 +927,5 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
       else { testFailure = cleanupError; hasTestFailure = true }
     }
     if (hasTestFailure) throw testFailure
-  }, processRestartIntegrationTimeoutMs)
+  }), processRestartIntegrationTimeoutMs)
 })

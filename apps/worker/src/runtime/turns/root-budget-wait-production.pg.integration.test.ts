@@ -60,7 +60,6 @@ const ANALYST_VERIFICATION = {
   criteria: [{ id: "finding-count", check: { kind: "finding_count_gte", minimum: 1 } }],
 } as const
 const webRequire = createRequire(new URL("../../../../web/package.json", import.meta.url))
-const previousBudgetFlag = process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV]
 
 function withRootChildStepBudgetEnabled(test: () => Promise<void>): () => Promise<void> {
   return async () => {
@@ -131,15 +130,10 @@ let fixture: Fixture | undefined
 
 describePg("Root budget Wait production transactions on disposable PostgreSQL", () => {
   beforeAll(async () => {
-    delete process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV]
     pool = new Pool({ connectionString: databaseUrl!, max: 6 })
   })
 
-  afterAll(async () => {
-    await pool?.end()
-    if (previousBudgetFlag === undefined) delete process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV]
-    else process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV] = previousBudgetFlag
-  })
+  afterAll(async () => { await pool?.end() })
 
   afterEach(async () => {
     if (!fixture || !pool) return
@@ -211,8 +205,8 @@ describePg("Root budget Wait production transactions on disposable PostgreSQL", 
     expect(await turnDispatchCount(pool!, fixture)).toBe(1)
   }), 30_000)
 
-  itWithRedis("pause wins the Session row-lock queue, defers dispatch, and duplicate resume dispatches once", async () => {
-    fixture = await createWaitFixture(pool!)
+  itWithRedis("pause wins the Session row-lock queue, defers dispatch, and duplicate resume dispatches once", withRootChildStepBudgetEnabled(async () => {
+    fixture = await createWaitFixture(pool!, { maxSteps: 6 })
     await finishChild(pool!, fixture)
     const pauseApplicationName = namedApplication(fixture.suffix, "pause")
     const resolverApplicationName = namedApplication(fixture.suffix, "pause-resolver")
@@ -362,10 +356,10 @@ describePg("Root budget Wait production transactions on disposable PostgreSQL", 
       await resolverPool.end()
       await web.prisma.$disconnect()
     }
-  }, 30_000)
+  }), 30_000)
 
-  it("Stop wins the Session row-lock queue and prevents resolver dispatch", async () => {
-    fixture = await createWaitFixture(pool!)
+  it("Stop wins the Session row-lock queue and prevents resolver dispatch", withRootChildStepBudgetEnabled(async () => {
+    fixture = await createWaitFixture(pool!, { maxSteps: 6 })
     await finishChild(pool!, fixture)
     const stopApplicationName = namedApplication(fixture.suffix, "stop")
     const resolverApplicationName = namedApplication(fixture.suffix, "stop-resolver")
@@ -408,10 +402,10 @@ describePg("Root budget Wait production transactions on disposable PostgreSQL", 
       await resolverPool.end()
       await web.prisma.$disconnect()
     }
-  }, 30_000)
+  }), 30_000)
 
-  it("resolver wins the Session row-lock queue and duplicate resolution creates no second dispatch", async () => {
-    fixture = await createWaitFixture(pool!)
+  it("resolver wins the Session row-lock queue and duplicate resolution creates no second dispatch", withRootChildStepBudgetEnabled(async () => {
+    fixture = await createWaitFixture(pool!, { maxSteps: 6 })
     await finishChild(pool!, fixture)
     const stopApplicationName = namedApplication(fixture.suffix, "late-stop")
     const resolverApplicationName = namedApplication(fixture.suffix, "first-resolver")
@@ -453,7 +447,7 @@ describePg("Root budget Wait production transactions on disposable PostgreSQL", 
       await resolverPool.end()
       await web.prisma.$disconnect()
     }
-  }, 30_000)
+  }), 30_000)
 })
 
 async function createWebServices(connectionString: string, applicationName: string): Promise<WebServices> {
@@ -715,8 +709,10 @@ async function createWaitFixture(database: Pool, options: { maxSteps?: number; i
 
     const lease = await claimTurnLease(database, { turnId, sessionId, ownerId: `root-budget-initial-${suffix}` })
     const roots = createPgRootTaskStore(database as unknown as PgSubagentPool)
+    const plannedTemplates = [TASK_GRAPH_TEMPLATES.scout, ...(options.includeAnalyst ? [TASK_GRAPH_TEMPLATES.analyst] : [])]
+    const rootActions = [...new Set(["agent.plan", ...plannedTemplates.flatMap(template => template.allowedActions)])]
     const root = await roots.ensure({ lease, goal: "Exercise a production Root budget Wait",
-      allowedActions: ["agent.plan", ...TASK_GRAPH_TEMPLATES.scout.allowedActions], modelProfileSnapshot: MODEL_SNAPSHOT,
+      allowedActions: rootActions, modelProfileSnapshot: MODEL_SNAPSHOT,
       toolPolicySnapshot: {}, budgetSnapshot })
     if (root.id !== rootTaskId) throw new Error("Root budget fixture could not create the expected Root task")
     const owner = turnOwner(root.id, lease)
@@ -811,6 +807,11 @@ async function createWaitFixture(database: Pool, options: { maxSteps?: number; i
       lease, waitId: wait.waitId, now: new Date(),
     })
     if (handoff.status !== "suspended") throw new Error("Root budget fixture did not commit the Wait handoff")
+    const reservations = await productionBudget(database, created)
+    const expectedChildFirstSteps = 2 + (options.includeAnalyst ? 1 : 0)
+    expect(reservations).toMatchObject({ stepLimit: maxSteps, usedSteps: 2,
+      childFirstSteps: expectedChildFirstSteps, rootContinuations: 1 })
+    expect(reservations.usedSteps + reservations.childFirstSteps + reservations.rootContinuations).toBeLessThanOrEqual(maxSteps)
     return created
   } catch (error: unknown) {
     await database.query(`DELETE FROM "agent_outbox" WHERE "aggregateId" = $1`, [sessionId]).catch(() => undefined)
