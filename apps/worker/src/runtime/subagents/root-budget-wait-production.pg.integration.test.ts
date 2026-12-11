@@ -26,7 +26,7 @@ function disposableUrl(): string | null {
   }
   return value
 }
-type Seed = Readonly<{ userId: string; sessionId: string; turnId: string; rootTaskId: string; stepId: string; waitId: string; discoverySequence: string }>
+type Seed = Readonly<{ userId: string; sessionId: string; turnId: string; rootTaskId: string; targetTaskId: string; stepId: string; waitId: string; discoverySequence: string }>
 const url = disposableUrl(), describePg = url ? describe : describe.skip
 let pool: Pool | undefined, scannerPool: Pool | undefined, secondScannerPool: Pool | undefined, candidatePool: Pool | undefined
 let discovery: RootBudgetWaitDiscovery
@@ -37,7 +37,7 @@ const quoteIdent = (value: string) => `"${value.replaceAll('"', '""')}"`
 async function seed(owner: "one" | "two" | "z", status: "waiting" | "ready" = "waiting", waitIdOverride?: string): Promise<Seed> {
   const suffix = randomUUID(), prefix = `!root-budget-discovery-${owner}-${suffix}`
   const value = { userId: `discovery-user-${suffix}`, sessionId: `${prefix}-session`, turnId: `${prefix}-turn`,
-    rootTaskId: `${prefix}-root`, stepId: `${prefix}-wait-step`, waitId: waitIdOverride ?? `${prefix}-wait` }
+    rootTaskId: `${prefix}-root`, targetTaskId: `${prefix}-target`, stepId: `${prefix}-wait-step`, waitId: waitIdOverride ?? `${prefix}-wait` }
   await pool!.query(`INSERT INTO "User" ("id", "email", "updatedAt") VALUES ($1, $2, clock_timestamp())`,
     [value.userId, `${value.userId}@example.invalid`])
   await pool!.query(`INSERT INTO "agent_sessions" ("id", "userId", "goal", "status", "source", "updatedAt")
@@ -48,13 +48,23 @@ async function seed(owner: "one" | "two" | "z", status: "waiting" | "ready" = "w
   await pool!.query(`INSERT INTO "sub_agent_tasks" ("id", "sessionId", "turnId", "rootTaskId", "parentTaskId", "path", "depth",
     "role", "taskType", "status", "goal", "constraints", "successCriteria", "allowedActions", "context", "expectedOutputSchema",
     "modelProfileSnapshot", "toolPolicySnapshot", "budgetSnapshot", "attemptCount", "maxAttempts", "updatedAt")
-    VALUES ($1, $2, $3, NULL, NULL, '/root', 0, 'orchestrator', 'root', 'waiting', 'restricted root wait discovery witness',
+    VALUES ($1, $2, $3, NULL, NULL, '/' || $1, 0, 'orchestrator', 'root', 'waiting', 'restricted root wait discovery witness',
       '[]'::jsonb, '[]'::jsonb, '[]'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, 1, 2, clock_timestamp())`,
   [value.rootTaskId, value.sessionId, value.turnId])
   await pool!.query(`UPDATE "sub_agent_tasks" SET "rootTaskId" = "id" WHERE "id" = $1`, [value.rootTaskId])
   await pool!.query(`UPDATE "agent_turns" SET "rootTaskId" = $2 WHERE "id" = $1 AND "sessionId" = $3`,
     [value.turnId, value.rootTaskId, value.sessionId])
-  const anchorStep = `${prefix}-anchor-step`, targetId = `${prefix}-target`
+  await pool!.query(`INSERT INTO "sub_agent_tasks" ("id", "sessionId", "turnId", "rootTaskId", "parentTaskId", "path", "depth",
+    "role", "taskType", "status", "goal", "constraints", "successCriteria", "allowedActions", "context", "expectedOutputSchema",
+    "modelProfileSnapshot", "toolPolicySnapshot", "budgetSnapshot", "attemptCount", "maxAttempts", "leaseOwner", "leaseExpiresAt",
+    "completedAt", "updatedAt")
+    VALUES ($1, $2, $3, $4, $4, $5, 1, 'scout', 'job_discovery',
+      CASE WHEN $6 = 'ready' THEN 'completed' ELSE 'queued' END, 'restricted root wait discovery target',
+      '[]'::jsonb, '[]'::jsonb, '[]'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb,
+      CASE WHEN $6 = 'ready' THEN 1 ELSE 0 END, 2, NULL, NULL,
+      CASE WHEN $6 = 'ready' THEN clock_timestamp() ELSE NULL END, clock_timestamp())`,
+  [value.targetTaskId, value.sessionId, value.turnId, value.rootTaskId, `/${value.rootTaskId}/${value.targetTaskId}`, status])
+  const anchorStep = `${prefix}-anchor-step`
   await pool!.query(`INSERT INTO "agent_steps" ("id", "sessionId", "turnId", "taskId", "ordinal", "attempt", "status",
     "inputThroughSequence", "consumedInputIds", "modelProfileSnapshot") VALUES ($1, $2, $3, $4, 0, 1, 'completed', 0, '[]'::jsonb, '{}'::jsonb),
     ($5, $2, $3, $4, 1, 1, 'waiting_for_dependency', 0, '[]'::jsonb, '{}'::jsonb)`,
@@ -66,7 +76,7 @@ async function seed(owner: "one" | "two" | "z", status: "waiting" | "ready" = "w
       clock_timestamp() + INTERVAL '5 minutes', $13::jsonb, clock_timestamp(), clock_timestamp(),
       CASE WHEN $12 = 'waiting' THEN NULL ELSE clock_timestamp() END)`,
   [value.waitId, value.userId, value.sessionId, value.turnId, value.rootTaskId, value.stepId, `${value.rootTaskId}:wait`, `${prefix}-receipt`,
-    anchorStep, JSON.stringify([targetId]), JSON.stringify(status === "ready" ? [targetId] : []), status, JSON.stringify({ status })])
+    anchorStep, JSON.stringify([value.targetTaskId]), JSON.stringify(status === "ready" ? [value.targetTaskId] : []), status, JSON.stringify({ status })])
   const identity = await pool!.query<{ discoverySequence: string }>(`SELECT discovery_sequence::text AS "discoverySequence"
     FROM root_wait_discovery.wait_sequences WHERE wait_id = $1`, [value.waitId])
   if (identity.rows.length !== 1 || typeof identity.rows[0]?.discoverySequence !== "string") throw new Error("Wait sequence fixture missing")

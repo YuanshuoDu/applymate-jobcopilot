@@ -1597,7 +1597,7 @@ jobs:
             console.error("Restricted Root Wait discovery witnesses did not all execute and pass without skips.")
             process.exit(1)
           }
-          console.log("Verified all eleven restricted Root Wait discovery witnesses passed without skips.")
+          console.log("Verified all thirteen restricted Root Wait discovery witnesses passed without skips.")
           NODE
   agent-native-v3-restart:
     name: Native v3 Objective history restart on disposable PostgreSQL and Redis
