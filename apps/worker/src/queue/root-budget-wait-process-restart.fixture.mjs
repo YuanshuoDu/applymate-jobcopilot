@@ -8,7 +8,7 @@ import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, validateTaskGraphVerificationCo
 import { postgresRootBudgetWaitScanCapability, startRootBudgetWaitResolver } from "../runtime/subagents/root-budget-wait-resolver-scheduler.ts"
 import { startProductionAgentRuntime as startProductionAgentRuntimeHelper } from "./production-bootstrap.ts"
 import { startProductionWorkerRuntime } from "./production-worker-runtime.ts"
-import { assertRootWaitContext, createProcessFixtureIO, fixtureModelAdapter } from "./root-budget-wait-process-restart.fixture-support.mjs"
+import { assertRootWaitContext, createProcessFixtureIO, fixtureModelAdapter, rootBudgetPlanFailureCategory } from "./root-budget-wait-process-restart.fixture-support.mjs"
 
 const [, , mode, rawIds] = process.argv
 const ids = JSON.parse(rawIds)
@@ -108,6 +108,24 @@ async function startFixtureRuntime(workerId, productionFlags, runtimeOptions, bo
   })
 }
 
+function createDiagnosedTaskGraphCommandPort() {
+  const port = createPgTaskGraphCommandPort(pool)
+  const schedule = port.appendAndScheduleWithReconciliation
+  if (typeof schedule !== "function") return port
+  return new Proxy(port, {
+    get(target, property, receiver) {
+      if (property !== "appendAndScheduleWithReconciliation") return Reflect.get(target, property, receiver)
+      return async (...args) => {
+        try { return await schedule.apply(target, args) }
+        catch (error) {
+          say(`ROOT_PLAN_SCHEDULE_FAILURE ${rootBudgetPlanFailureCategory(error)}`)
+          throw error
+        }
+      }
+    },
+  })
+}
+
 async function acceptMessage() {
   const databaseUrl = process.env.AGENT_RUNTIME_PG_TEST_URL
   if (!databaseUrl) throw new Error("root_budget_command_acceptance_requires_disposable_postgres")
@@ -188,7 +206,7 @@ async function workerOne() {
         registry: {}, candidates: [],
       }
     },
-    taskGraphCommandPort: createPgTaskGraphCommandPort(pool),
+    taskGraphCommandPort: createDiagnosedTaskGraphCommandPort(),
     taskGraphTemplates: TASK_GRAPH_TEMPLATES,
   }, {
     ownerId: `root-budget-worker-one-${process.pid}`, turnRecoveryIntervalMs: 10,

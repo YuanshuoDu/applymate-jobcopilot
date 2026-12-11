@@ -36,6 +36,25 @@ function jsonRecord(value: unknown): JsonRecord | null {
   return value && typeof value === "object" && !Array.isArray(value) ? value as JsonRecord : null
 }
 
+async function loadRootPlanFailureCategory(): Promise<(error: unknown) => string> {
+  const supportPath = fileURLToPath(new URL("../../queue/root-budget-wait-process-restart.fixture-support.mjs", import.meta.url))
+  const support = jsonRecord(await import(supportPath))
+  const classify = support?.rootBudgetPlanFailureCategory
+  if (typeof classify !== "function") throw new Error("root_budget_plan_failure_classifier_unavailable")
+  return classify as (error: unknown) => string
+}
+
+const ROOT_PLAN_FAILURE_CATEGORIES = new Set(["scout_contract", "scout_envelope", "reservation_history", "root_budget_history",
+  "continuation_budget", "template_policy", "dependency_verification", "event_outbox", "session_sequence",
+  "graph_item_revision", "database_failure", "other"])
+
+function safeRootPlanFailureCategory(lines: readonly string[]): string {
+  const marker = lines.find(line => line.startsWith("ROOT_PLAN_SCHEDULE_FAILURE "))
+  if (!marker) return "none"
+  const match = /^ROOT_PLAN_SCHEDULE_FAILURE ([a-z_]+)$/.exec(marker)
+  return match && ROOT_PLAN_FAILURE_CATEGORIES.has(match[1]!) ? match[1]! : "unavailable"
+}
+
 type PlanReceiptDiagnosticCounts = Readonly<{
   planCalls: number; completedCalls: number; failedCalls: number; acceptedResults: number; failedResults: number;
   reservationHistoryRejections: number; revisionRejections: number; proposalEvents: number; acceptedProposalEvents: number;
@@ -294,7 +313,8 @@ describe("Root budget disposable queue pause ownership", () => {
     expect(combined.cause).toBe(primary)
   })
 
-  it("projects only fixed process progress and error categories", () => {
+  it("projects only fixed process progress and error categories", async () => {
+    const rootBudgetPlanFailureCategory = await loadRootPlanFailureCategory()
     const diagnostic = fixtureFailureDiagnostic({
       output: ["WORKER_READY one", "ROOT_PLAN_MODEL_REQUEST 1", "COMMAND_ACCEPTED {\"turnId\":\"private-id\"}"],
       errors: ["canonical_root_budget_wait_resolver_unavailable", "private stderr"],
@@ -302,6 +322,13 @@ describe("Root budget disposable queue pause ownership", () => {
     expect(diagnostic).toBe("phase=root_plan; stages=worker_ready_one>root_plan_model_request_1; category=wait_resolver; stderrLines=2")
     expect(diagnostic).not.toContain("private-id")
     expect(diagnostic).not.toContain("private stderr")
+    expect(rootBudgetPlanFailureCategory(new Error("root_child_step_reservation_history_invalid"))).toBe("reservation_history")
+    expect(rootBudgetPlanFailureCategory(Object.assign(new Error("private message"), { code: "task_graph_continuation_budget_required" })))
+      .toBe("continuation_budget")
+    expect(rootBudgetPlanFailureCategory(Object.assign(new Error("private message"), { code: "23505" }))).toBe("database_failure")
+    expect(rootBudgetPlanFailureCategory(new Error("private raw error"))).toBe("other")
+    expect(safeRootPlanFailureCategory(["ROOT_PLAN_SCHEDULE_FAILURE reservation_history", "private output id"])).toBe("reservation_history")
+    expect(safeRootPlanFailureCategory(["ROOT_PLAN_SCHEDULE_FAILURE private-id"])).toBe("unavailable")
   })
 
   it("maps unknown process errors and output to bounded placeholders", () => {
@@ -469,7 +496,7 @@ async function waitForPersistedWait(ids: FixtureIds, timeoutMs: number): Promise
   throw new Error("Timed out waiting for the durable Root Wait, parked Step, and queued child")
 }
 
-async function assertAcceptedScoutPlanReceipt(pool: Pool, ids: FixtureIds, rootTaskId: string): Promise<void> {
+async function assertAcceptedScoutPlanReceipt(pool: Pool, ids: FixtureIds, rootTaskId: string, workerOutput: readonly string[] = []): Promise<void> {
   const itemId = taskGraphItemId(rootTaskId)
   const proposalKey = taskGraphProposalKey(rootTaskId, 0)
   if (!proposalKey) throw new Error("Root budget fixture plan idempotency key unavailable")
@@ -494,7 +521,9 @@ async function assertAcceptedScoutPlanReceipt(pool: Pool, ids: FixtureIds, rootT
         AND event."payload"->'receipt'->>'revision' = '1'`,
     [ids.sessionId, ids.turnId, ids.userId, rootTaskId, itemId, proposalKey, TASK_GRAPH_ITEM_TYPE])
   if (events.rows.length !== 1) {
-    throw new Error(`root_budget_plan_receipt_unavailable; ${await readPlanReceiptDiagnostic(pool, ids, rootTaskId, itemId, proposalKey)}`)
+    const commandFailure = safeRootPlanFailureCategory(workerOutput)
+    const category = commandFailure === "none" ? "" : `;command_failure_category=${commandFailure}`
+    throw new Error(`root_budget_plan_receipt_unavailable${category}; ${await readPlanReceiptDiagnostic(pool, ids, rootTaskId, itemId, proposalKey)}`)
   }
   const event = events.rows[0]!
   expect(event.eventOutboxCount).toBe("1")
@@ -702,7 +731,7 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
         WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3`, [ids.turnId, ids.sessionId, ids.userId])
       expect(root.rows).toHaveLength(1)
       expect(root.rows[0]?.rootTaskId).toBeTruthy()
-      await assertAcceptedScoutPlanReceipt(pool!, ids, root.rows[0]!.rootTaskId!)
+      await assertAcceptedScoutPlanReceipt(pool!, ids, root.rows[0]!.rootTaskId!, workerOne.output)
       const preWaitClient = await pool!.connect()
       let preWaitBudget: Awaited<ReturnType<typeof readRootStepReservations>> | undefined
       try {

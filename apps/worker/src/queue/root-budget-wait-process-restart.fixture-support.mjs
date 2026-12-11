@@ -9,6 +9,33 @@ export function fixtureModelAdapter(id, stream) {
   return { id, profile: PROFILE, stream }
 }
 
+const ROOT_PLAN_ERROR_CATEGORIES = new Map([
+  ["root_child_step_reservation_contract_unsupported", "scout_contract"],
+  ["task_graph_registered_scout_envelope_invalid", "scout_envelope"],
+  ["root_child_step_reservation_history_invalid", "reservation_history"],
+  ["root_step_budget_history_invalid", "root_budget_history"],
+  ["task_graph_continuation_budget_required", "continuation_budget"],
+  ["task_graph_template_policy_rejected", "template_policy"],
+  ["task_graph_dependency_unverified", "dependency_verification"],
+  ["task_graph_event_outbox_conflict", "event_outbox"],
+  ["task_graph_session_sequence_unavailable", "session_sequence"],
+  ["task_graph_item_revision_conflict", "graph_item_revision"],
+])
+
+export function rootBudgetPlanFailureCategory(error) {
+  try {
+    if (!error || typeof error !== "object") return "other"
+    const ownString = key => {
+      const descriptor = Object.getOwnPropertyDescriptor(error, key)
+      return descriptor && "value" in descriptor && typeof descriptor.value === "string" ? descriptor.value : null
+    }
+    const code = ownString("code")
+    const message = ownString("message")
+    return ROOT_PLAN_ERROR_CATEGORIES.get(code) ?? ROOT_PLAN_ERROR_CATEGORIES.get(message)
+      ?? (typeof code === "string" && /^[0-9A-Z]{5}$/.test(code) ? "database_failure" : "other")
+  } catch { return "other" }
+}
+
 export function createProcessFixtureIO() {
   let buffer = ""
   const queued = []
