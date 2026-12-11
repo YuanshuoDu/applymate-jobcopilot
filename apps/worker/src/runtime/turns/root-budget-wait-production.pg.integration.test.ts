@@ -17,7 +17,7 @@ import { rootBudgetWaitCandidateStepId } from "../subagents/root-budget-wait-pro
 import { resolveRootBudgetWait } from "../subagents/root-budget-wait-resolver.js"
 import { createPgTaskGraphCommandPort } from "../subagents/pg-task-graph-command-port.js"
 import { TASK_GRAPH_TEMPLATES } from "../subagents/task-graph-template-definitions.js"
-import { taskGraphProposalKey } from "../subagents/task-graph-receipt-keys.js"
+import { taskGraphLifecycleKey, taskGraphProposalKey } from "../subagents/task-graph-receipt-keys.js"
 import { buildCognitiveAgendaStepReceipt } from "./cognitive-agenda-progress-delta.js"
 import { buildCognitiveActionAgenda } from "./cognitive-action-agenda.js"
 import { COGNITIVE_AGENDA_EVENT_TYPE, cognitiveAgendaReceiptIdempotencyKey } from "./cognitive-agenda-receipt.js"
@@ -39,6 +39,7 @@ const PROFILE: ModelCapabilityProfile = {
 }
 const MODEL_SNAPSHOT: RepositoryJsonValue = { provider: PROFILE.provider, model: PROFILE.model }
 const BUDGET_SNAPSHOT: RepositoryJsonValue = { limits: { maxSteps: 4 } }
+const ROOT_BUDGET_WAIT_CHILD_NODE_KEY = "wait-target"
 const webRequire = createRequire(new URL("../../../../web/package.json", import.meta.url))
 const previousBudgetFlag = process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV]
 
@@ -404,7 +405,7 @@ async function createWaitFixture(database: Pool): Promise<Fixture> {
       scope: { userId, sessionId, turnId, rootTaskId, parentTaskId: rootTaskId, stepId: rootStepId,
         turnLeaseOwner: lease.ownerId, turnLeaseVersion: lease.leaseVersion,
         parentLeaseOwner: lease.ownerId, parentAttemptCount: 1 },
-      proposal: { expectedRevision: 0, nodes: [{ key: "wait-target", templateId: "scout",
+      proposal: { expectedRevision: 0, nodes: [{ key: ROOT_BUDGET_WAIT_CHILD_NODE_KEY, templateId: "scout",
         goal: "Search for current roles", successCriteria: ["Persist relevant results"], dependsOn: [],
         verification: { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "scout" as const,
           criteria: [{ id: "candidate-count", check: { kind: "candidate_count_gte" as const, minimum: 1 } }] } }] },
@@ -464,8 +465,13 @@ async function finishChild(database: Pool, value: Fixture): Promise<void> {
   [value.childTaskId, value.sessionId, value.turnId, value.rootTaskId])
   expect(terminal.rows).toEqual([{ status: "failed", completedAt: expect.any(Date), leaseOwner: null }])
   const receipt = await database.query<{ count: number }>(`SELECT COUNT(*)::int AS "count" FROM "agent_events"
-    WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" = $3 AND "type" = 'task.failed'`,
-  [value.sessionId, value.turnId, value.childTaskId])
+    WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" = $3 AND "type" = 'item.delta'
+      AND "idempotencyKey" = $4 AND "payload"->>'kind' = 'lifecycle'
+      AND "payload"->'event'->>'type' = 'task.failed'
+      AND "payload"->'event'->>'nodeKey' = $5`,
+  [value.sessionId, value.turnId, value.rootTaskId,
+    taskGraphLifecycleKey(value.rootTaskId, ROOT_BUDGET_WAIT_CHILD_NODE_KEY, claimed.attemptCount, "task.failed"),
+    ROOT_BUDGET_WAIT_CHILD_NODE_KEY])
   expect(receipt.rows[0]?.count).toBe(1)
 }
 
