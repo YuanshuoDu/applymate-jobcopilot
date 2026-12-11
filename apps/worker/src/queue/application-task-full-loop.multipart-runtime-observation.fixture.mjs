@@ -12,6 +12,7 @@ const CATEGORIES = new Map([
   ["turn_execution_failed", "turn_execution_failed"],
   ["lease_not_available", "lease_not_available"], ["lease_lost", "lease_lost"],
   ["persistence_conflict", "persistence_conflict"],
+  ["active_reviewed_fill_step_origin_unconfirmed", "active_reviewed_fill_step_origin_unconfirmed"],
 ])
 const SQLSTATES = new Map([
   ["23503", "database_foreign_key_conflict"], ["23505", "database_unique_conflict"],
@@ -24,6 +25,7 @@ function categoryOf(value) {
   if (typeof code === "string" && SQLSTATES.has(code)) return SQLSTATES.get(code)
   if (typeof code === "string" && CATEGORIES.has(code)) return CATEGORIES.get(code)
   const message = value instanceof Error ? value.message : typeof value === "string" ? value : undefined
+  if (value instanceof Error && value.name === "TurnEnginePersistenceConflict") return CATEGORIES.get(message) ?? "persistence_conflict"
   return CATEGORIES.get(message) ?? "unknown"
 }
 

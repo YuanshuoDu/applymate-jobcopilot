@@ -209,6 +209,29 @@ describe("multipart runtime failure observation", () => {
     expect(JSON.stringify(emit.mock.calls)).not.toContain("private step details")
   })
 
+  it("projects the fixed reviewed Fill origin rejection without exposing error text", async () => {
+    const emit = vi.fn(), failure = Object.assign(new Error("active_reviewed_fill_step_origin_unconfirmed"),
+      { name: "TurnEnginePersistenceConflict" })
+    const owner = { kind: "turn", userId: scope.userId, sessionId: scope.sessionId, turnId: scope.fillTurnId,
+      taskId: scope.rootTaskId, rootTaskId: scope.rootTaskId }
+    const observe = await createObservation(emit)
+    const createRuntime = async (_pool: unknown, options: ObservationRuntimeOptions) => ({
+      execute: async () => {
+        await options.applicationFillPreparationLoader("pool", lease)
+        try { await options.turnEngineStoreFactory?.().startStep?.({ owner }) } catch { /* Runtime owns the failure. */ }
+        return { status: "failed", summary: "turn_execution_failed" }
+      },
+    })
+    const runtime = await observe.wrapRuntimeFactory(createRuntime, sourceState, async () => ({ resumeOnly: true }))(
+      "pool", { turnEngineStoreFactory: () => ({ startStep: async () => { throw failure } }) })
+    expect(observe.arm(scope)).toBe(true)
+    await expect(runtime.execute({ lease })).resolves.toEqual({ status: "failed", summary: "turn_execution_failed" })
+    expect(emit).toHaveBeenCalledWith(expect.stringContaining(JSON.stringify({ phase: "canonical_execute", outcome: "returned_failure",
+      category: "turn_execution_failed", fillPreparation: "resume_only", startStep: "threw",
+      startStepCategory: "active_reviewed_fill_step_origin_unconfirmed" })))
+    expect(JSON.stringify(emit.mock.calls)).not.toContain("private")
+  })
+
   it("distinguishes a failure before Fill admission or startStep", async () => {
     const emit = vi.fn(), storeFactory = vi.fn(() => ({ startStep: vi.fn() }))
     const observe = await createObservation(emit)
