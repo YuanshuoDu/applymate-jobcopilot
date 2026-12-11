@@ -234,12 +234,15 @@ function waitAclRestoreStatements(): string[] {
 
 async function restoreWaitTableAcl(): Promise<void> {
   const client = await pool!.connect()
-  await client.query("BEGIN")
+  let transactionStarted = false
   try {
+    await client.query("BEGIN")
+    transactionStarted = true
     for (const statement of waitAclRestoreStatements()) await client.query(statement)
     await client.query("COMMIT")
+    transactionStarted = false
   } catch (error: unknown) {
-    await client.query("ROLLBACK").catch(() => undefined)
+    if (transactionStarted) await client.query("ROLLBACK").catch(() => undefined)
     throw error
   } finally { client.release() }
 }
