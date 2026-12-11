@@ -20,6 +20,7 @@ import { startSelectedJobBatch } from './selected-job-batch-command'
 import type { ChildWorkerTask } from './ChildWorkerAttachView'
 import { includeCurrentApprovalTurn, includeCurrentQuestionTurn } from './question-turn-lookup'
 import { SelectedTaskDetailsPanel } from './SelectedTaskDetailsPanel'
+import { ExpiredDispatchAuthorityNotice } from './ExpiredDispatchAuthorityNotice'
 import { useCurrentRootWaitTarget } from './current-root-wait-target'
 import { useAgentWaitTargetNavigation } from './agent-wait-target-navigation'
 import { useSupervisorHistoryPagination } from './use-supervisor-history-pagination'
@@ -164,6 +165,7 @@ function SessionSupervisorPanel({ sessionId, timeline }: { readonly sessionId: s
       </div>
       {loading && <p aria-live="polite" style={messageStyle}>{t('agent.loadingTasks')}</p>}
       {error && <p role="alert" style={{ ...messageStyle, color: 'var(--c-danger)' }}>{t('agent.supervisorUnavailable')}</p>}
+      <ExpiredDispatchAuthorityNotice sessionId={sessionId} response={turnsQuery.data} />
       <AgentApprovalLedgerCard ledger={timeline.approvalLedger} sessionId={sessionId} turns={approvalTurns} onAccepted={refetchSupervisorRecords} selectionKey={selection.manualSelectedId ?? ''} />
       <AgentQuestionInputCard sessionId={sessionId} items={timeline.items} turns={questionTurns} onAccepted={refetchSupervisorRecords} selectionKey={selection.manualSelectedId ?? ''} />
       <SelectedJobPreparationCard sessionId={sessionId} restoredJobId={restoredSelectedJobId} onAccepted={handlePreparationAccepted} />

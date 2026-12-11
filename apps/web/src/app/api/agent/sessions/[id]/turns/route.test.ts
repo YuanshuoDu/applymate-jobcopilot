@@ -1,13 +1,18 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { generateKeyPairSync, sign } from "node:crypto"
 import {
-  OBJECTIVE_LOCATION_STEER_ACCEPTED_EVENT_TYPE, OBJECTIVE_LOCATION_STEER_SCHEMA_VERSION,
+  OBJECTIVE_LOCATION_STEER_ACCEPTED_EVENT_TYPE, OBJECTIVE_LOCATION_STEER_SCHEMA_VERSION, OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT,
   SELECTED_JOB_BATCH_PREPARATION_INTENT, VERIFIED_SHORTLIST_SELECTION_SCHEMA, formatObjectiveLocationSteerMessage,
 } from "@jobcopilot/agent-protocol"
+import {
+  AGENT_TURN_DISPATCH_AUTHORITY_AUDIENCE, AGENT_TURN_DISPATCH_AUTHORITY_ISSUER, AGENT_TURN_DISPATCH_AUTHORITY_SCHEMA,
+  agentTurnDispatchInputDigest, canonicalJson,
+} from "@jobcopilot/shared"
 import { GET } from "./route"
 
 const mocks = vi.hoisted(() => ({
   requireAuth: vi.fn(), sessionFindFirst: vi.fn(), turnFindMany: vi.fn(), turnFindFirst: vi.fn(), dbTurnFindFirst: vi.fn(), inputCount: vi.fn(),
-  transaction: vi.fn(), queryRaw: vi.fn(), locationScope: vi.fn(), rootFindMany: vi.fn(), realLocationScope: vi.fn(),
+  transaction: vi.fn(), queryRaw: vi.fn(), locationScope: vi.fn(), rootFindMany: vi.fn(), realLocationScope: vi.fn(), outboxFindUnique: vi.fn(),
 }))
 
 vi.mock("@/lib/api-helpers", () => ({
@@ -84,9 +89,11 @@ describe("agent turns query API", () => {
     mocks.transaction.mockReset().mockImplementation((callback: (tx: unknown) => unknown) => callback({
       $queryRaw: mocks.queryRaw,
       agentTurn: { findMany: mocks.turnFindMany, findFirst: mocks.turnFindFirst },
+      agentOutbox: { findUnique: mocks.outboxFindUnique },
       subAgentTask: { findMany: mocks.rootFindMany },
     }))
     mocks.rootFindMany.mockReset().mockResolvedValue([])
+    mocks.outboxFindUnique.mockReset().mockResolvedValue(null)
     mocks.queryRaw.mockReset().mockResolvedValue([])
     mocks.locationScope.mockReset().mockResolvedValue(null)
     mocks.requireAuth.mockResolvedValue({ userId: "user_1" })
@@ -115,6 +122,52 @@ describe("agent turns query API", () => {
       select: expect.objectContaining({ input: true, executionMode: true, rootTaskId: true }),
     }))
     expect(mocks.inputCount).toHaveBeenCalledWith({ where: { sessionId: "session_1", userId: "user_1", status: "accepted", delivery: "follow_up" } })
+  })
+
+  it("projects only the fixed notice for the exact signed expired current Objective grant", async () => {
+    const nowMs = Date.parse("2026-12-11T00:00:00.000Z")
+    const input = { goal: "Find roles", content: [{ type: "text", text: "PRIVATE_CONTEXT" }], intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT }
+    const keys = generateKeyPairSync("ed25519")
+    const claims = {
+      schemaVersion: AGENT_TURN_DISPATCH_AUTHORITY_SCHEMA,
+      issuer: AGENT_TURN_DISPATCH_AUTHORITY_ISSUER,
+      audience: AGENT_TURN_DISPATCH_AUTHORITY_AUDIENCE,
+      keyId: "status-test-key", userId: "user_1", sessionId: "session_1", turnId: "turn_2", ownerId: "web:turn_2",
+      inputDigest: agentTurnDispatchInputDigest(input), nonce: Buffer.alloc(32, 4).toString("base64url"),
+      issuedAtMs: nowMs - 20_000, expiresAtMs: nowMs - 1,
+    }
+    const bytes = Buffer.from(canonicalJson(claims), "utf8")
+    const token = `${bytes.toString("base64url")}.${sign(null, bytes, keys.privateKey).toString("base64url")}`
+    const publicKeys = JSON.stringify({ "status-test-key": keys.publicKey.export({ type: "spki", format: "pem" }).toString() })
+    vi.stubEnv("AGENT_TURN_OWNER_AUTHORITY_STATUS_ENABLED", "true")
+    vi.stubEnv("AGENT_TURN_OWNER_AUTHORITY_PUBLIC_KEYS", publicKeys)
+    mocks.turnFindFirst.mockResolvedValueOnce({
+      ...turn("turn_2", 2, "queued"), userId: "user_1", executionMode: "canonical_task_graph", input, completedAt: null,
+    })
+    mocks.outboxFindUnique.mockResolvedValueOnce({
+      idempotencyKey: "turn-dispatch:turn_2", topic: "agent.turn.dispatch", aggregateId: "session_1",
+      payload: { turnId: "turn_2", sessionId: "session_1", ownerId: "web:turn_2", webOwnerAuthority: token },
+    })
+
+    const body = await (await GET(request() as never, params)).json()
+    expect(body.projection.activeTurn).toMatchObject({
+      id: "turn_2", sessionId: "session_1", status: "queued", dispatchAuthorityStatus: "expired_outcome_unconfirmed",
+    })
+    expect(mocks.outboxFindUnique).toHaveBeenCalledWith({
+      where: { idempotencyKey: "turn-dispatch:turn_2" },
+      select: { idempotencyKey: true, topic: true, aggregateId: true, payload: true },
+    })
+    expect(JSON.stringify(body)).not.toContain(token)
+    expect(JSON.stringify(body)).not.toContain("webOwnerAuthority")
+    expect(JSON.stringify(body)).not.toContain("PRIVATE_CONTEXT")
+  })
+
+  it("leaves the old response unchanged when the read-only status flag is disabled", async () => {
+    mocks.turnFindFirst.mockResolvedValueOnce({ ...turn("turn_2", 2, "queued"), userId: "user_1", executionMode: "canonical_task_graph" })
+    const body = await (await GET(request() as never, params)).json()
+    expect(body.projection.activeTurn).toMatchObject({ id: "turn_2", status: "queued" })
+    expect(body.projection.activeTurn).not.toHaveProperty("dispatchAuthorityStatus")
+    expect(mocks.outboxFindUnique).not.toHaveBeenCalled()
   })
 
   it("reprojects both exact recovery reasons on a fresh GET using one bounded Root query per page", async () => {
