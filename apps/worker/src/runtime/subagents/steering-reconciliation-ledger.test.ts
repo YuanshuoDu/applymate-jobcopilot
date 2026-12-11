@@ -5,7 +5,7 @@ import type pg from "pg"
 import { buildCognitiveActionAgenda } from "../turns/cognitive-action-agenda.js"
 import { buildCognitiveAgendaReceipt } from "../turns/cognitive-agenda-receipt.js"
 import type { StepContext } from "../context/step-context-builder.js"
-import type { TaskGraphExecutionScope } from "./task-graph-command-port.js"
+import { TaskGraphCommandError, type TaskGraphExecutionScope } from "./task-graph-command-port.js"
 import { steeringReconciliationIdempotencyKey } from "./steering-reconciliation-contract.js"
 import type { TaskGraphBranchReplacement } from "../planning/task-graph-branch-replacement.js"
 import { taskGraphItemId, taskGraphLifecycleKey } from "./task-graph-snapshot.js"
@@ -48,7 +48,8 @@ function accepted(row: ReturnType<typeof input>) {
     acceptedEventSequence: row.acceptedSequence,
     acceptedPayload: { inputId: row.id, clientMessageId: redactSensitiveText(row.clientMessageId), delivery: row.delivery, source: "user", disposition } }
 }
-function clientFixture(options: { pending?: boolean; unconsumed?: boolean; decision?: "keep" | "revise"; replaceUnstartedNodeKey?: string; replaceBranch?: TaskGraphBranchReplacement } = {}) {
+function clientFixture(options: { pending?: boolean; unconsumed?: boolean; decision?: "keep" | "revise"; turnLeaseValid?: boolean;
+  replaceUnstartedNodeKey?: string; replaceBranch?: TaskGraphBranchReplacement } = {}) {
   const original = input("original-input", "1", "consumed", "origin-step")
   original.clientMessageId = "root-client-message"
   original.delivery = "follow_up"
@@ -78,7 +79,7 @@ function clientFixture(options: { pending?: boolean; unconsumed?: boolean; decis
     if (sql.includes('FOR UPDATE') && sql.includes('FROM "agent_sessions"')) return { rows: [{ id: scope.sessionId }], rowCount: 1 }
     if (sql.includes('FROM "agent_turns"') && sql.includes("FOR UPDATE")) return { rows: [{ id: scope.turnId }], rowCount: 1 }
     if (sql.includes('FROM "sub_agent_tasks" AS task')) return { rows: [{ id: scope.rootTaskId }], rowCount: 1 }
-    if (sql.includes("WITH wall_clock")) return { rows: [{ turnLeaseValid: true, parentLeaseValid: true }], rowCount: 1 }
+    if (sql.includes("WITH wall_clock")) return { rows: [{ turnLeaseValid: options.turnLeaseValid ?? true, parentLeaseValid: true }], rowCount: 1 }
     if (sql.includes('SELECT turn."input"')) return { rows: [{ input: { goal: "Find jobs", clientMessageId: "root-client-message" } }], rowCount: 1 }
     if (sql.includes('FROM "agent_inputs"') && sql.includes('"clientMessageId" = $4')) return { rows: [original], rowCount: 1 }
     if (sql.includes('FROM "agent_inputs"') && sql.includes('ORDER BY "acceptedSequence", "id"')) {
@@ -214,6 +215,43 @@ describe("durable steering reconciliation ledger", () => {
     expect(prepared).toMatchObject({ decision: "keep", expectedRevision: 1, resultingRevision: 1, steerInputIds: ["steer-1"] })
     const unconsumed = clientFixture({ unconsumed: true })
     await expect(prepareSteeringReconciliation(unconsumed.client, operation())).rejects.toThrow("steering_reconciliation_unconsumed_input")
+  })
+
+  it("exposes the owned revision advance for a valid revise without writing a receipt", async () => {
+    const fixture = clientFixture({ decision: "revise" })
+    fixture.setGraphRevision(2)
+    const result = prepareSteeringReconciliation(fixture.client, operation("revise"))
+    await expect(result).rejects.toBeInstanceOf(TaskGraphCommandError)
+    await expect(result).rejects.toMatchObject({ code: "revision_mismatch", currentRevision: 2 })
+    expect(fixture.events).toEqual([])
+    expect(fixture.calls.some(({ sql }) => /^\s*(INSERT|UPDATE|DELETE)\b/i.test(sql))).toBe(false)
+  })
+
+  it.each([
+    { decision: "keep", currentRevision: 2, unconsumed: false },
+    { decision: "revise", currentRevision: 0, unconsumed: false },
+    { decision: "revise", currentRevision: 2, unconsumed: true },
+  ] as const)("keeps other revision conflicts generic for $decision at $currentRevision (unconsumed=$unconsumed)", async ({ decision, currentRevision, unconsumed }) => {
+    const fixture = clientFixture({ decision, unconsumed })
+    fixture.setGraphRevision(currentRevision)
+    const result = prepareSteeringReconciliation(fixture.client, operation(decision))
+    await expect(result).rejects.toThrow("steering_reconciliation_revision_conflict")
+    await expect(result).rejects.not.toBeInstanceOf(TaskGraphCommandError)
+    expect(fixture.events).toEqual([])
+  })
+
+  it("retains the original errors for invalid graph state, an unconsumed input, and a lost lease", async () => {
+    const invalid = clientFixture({ decision: "revise" })
+    invalid.setGraphRevision(Number.MAX_SAFE_INTEGER + 1)
+    await expect(prepareSteeringReconciliation(invalid.client, operation("revise"))).rejects.toThrow("steering_reconciliation_graph_invalid")
+    const unconsumed = clientFixture({ decision: "revise", unconsumed: true })
+    await expect(prepareSteeringReconciliation(unconsumed.client, operation("revise"))).rejects.toThrow("steering_reconciliation_unconsumed_input")
+    const expired = clientFixture({ decision: "revise", turnLeaseValid: false })
+    expired.setGraphRevision(2)
+    await expect(prepareSteeringReconciliation(expired.client, operation("revise"))).rejects.toThrow("task_graph_turn_fenced")
+    expect(invalid.events).toEqual([])
+    expect(unconsumed.events).toEqual([])
+    expect(expired.events).toEqual([])
   })
 
   it("requires the actual graph revision after CAS and writes one private, itemless, no-outbox receipt", async () => {

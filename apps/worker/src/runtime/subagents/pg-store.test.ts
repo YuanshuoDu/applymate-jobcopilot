@@ -279,6 +279,7 @@ function fakeGraphFinishPool(options: {
   const fake = fakePool((sql, params) => {
     const taskId = String(params?.[0] ?? childId)
     if (sql.includes('FROM "agent_sessions"') && sql.includes("FOR UPDATE")) return { rows: [{ id: "session-1", userId: "user-1", status: "running" }], rowCount: 1 }
+    if (sql.includes('AS "eligible", plan.*')) return { rows: [{ ...proposalRow, eligible: false }], rowCount: 1 }
     if (options.pendingMailbox && sql.includes('FROM "agent_mailbox_messages" AS message') && sql.includes("FOR UPDATE OF message")) return { rows: [{ id: "message-late" }], rowCount: 1 }
     if (sql.startsWith("SELECT task.*, session.")) return { rows: [taskRow({
       id: childId, userId: "user-1", sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1", parentTaskId: "root-1",

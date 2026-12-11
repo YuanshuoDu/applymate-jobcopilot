@@ -1,5 +1,5 @@
 export type ChildWorkerFailure = "deadline_exceeded" | "verification_failed" | "verification_unverified"
-  | "dependency_unavailable_or_incompatible" | "recovery_unavailable"
+  | "dependency_unavailable_or_incompatible" | "recovery_unavailable" | "shared_output_budget_insufficient"
 
 export interface TaskWorkerFailureProjection {
   readonly taskId: string
@@ -24,12 +24,17 @@ const FAILURE_TEXT: Readonly<Record<ChildWorkerFailure, Readonly<{ en: string; z
   verification_unverified: { en: "The task result could not be verified.", zh: "无法验证子任务结果。" },
   dependency_unavailable_or_incompatible: { en: "A required dependency was unavailable or incompatible.", zh: "必需的依赖项不可用或不兼容。" },
   recovery_unavailable: { en: "The task's saved state could not be recovered.", zh: "无法恢复子任务的已保存状态。" },
+  shared_output_budget_insufficient: {
+    en: "The child task stopped because there was not enough shared output budget for its next model call.",
+    zh: "共享输出预算的可用额度不足，子任务无法继续调用模型。",
+  },
 }
 
 /** Accept only exact canonical reasons on failed child tasks. */
 export function projectChildWorkerFailure(status: string, reason: unknown): ChildWorkerFailure | undefined {
   if (status !== "failed") return undefined
   switch (reason) {
+    case "output_budget_exhausted": return "shared_output_budget_insufficient"
     case "task_graph_child_deadline_exceeded": return "deadline_exceeded"
     case "task_graph_verification_failed": return "verification_failed"
     case "task_graph_verification_unverified": return "verification_unverified"
