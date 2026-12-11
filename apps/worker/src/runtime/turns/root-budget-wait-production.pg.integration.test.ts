@@ -114,12 +114,14 @@ describePg("Root budget Wait production transactions on disposable PostgreSQL", 
       const pause = web.controls.control({ sessionId: fixture.sessionId, userId: fixture.userId,
         clientMessageId: `pause-${fixture.suffix}`, action: "pause", expectedTurnId: fixture.turnId, expectedRevision: revision })
       pending.push(pause)
-      await waitForRowLockWaiter(pool!, pauseApplicationName, [barrier.pid])
+      const pauseWaiterPid = await waitForRowLockWaiter(pool!, pauseApplicationName, [barrier.pid])
       const resolverState: ResolverDiagnostic = { state: "pending", errorCode: "none" }
       const resolve = trackRootBudgetWaitResolution({ pool: resolverPool, userId: fixture.userId, sessionId: fixture.sessionId,
         waitId: fixture.waitId, now: new Date() }, resolverState)
       pending.push(resolve)
-      await waitForRowLockWaiter(pool!, resolverApplicationName, [barrier.pid], resolverState)
+      // PostgreSQL queues the later same-row request behind the earlier waiter; keep that chain anchored on the barrier.
+      await waitForRowLockWaiter(pool!, resolverApplicationName, [pauseWaiterPid], resolverState)
+      expect((await waitForRowLockWaiter(pool!, pauseApplicationName, [barrier.pid])) === pauseWaiterPid).toBe(true)
       await releaseSessionRow(barrier)
       barrierReleased = true
       await expect(pause).resolves.toMatchObject({ status: "pausing", disposition: "requested" })
@@ -213,12 +215,14 @@ describePg("Root budget Wait production transactions on disposable PostgreSQL", 
         source: "user" as const, expectedTurnId: fixture.turnId, expectedRevision: revision }
       const stop = web.commands.interrupt(stopCommand)
       pending.push(stop)
-      await waitForRowLockWaiter(pool!, stopApplicationName, [barrier.pid])
+      const stopWaiterPid = await waitForRowLockWaiter(pool!, stopApplicationName, [barrier.pid])
       const resolverState: ResolverDiagnostic = { state: "pending", errorCode: "none" }
       const resolve = trackRootBudgetWaitResolution({ pool: resolverPool, userId: fixture.userId, sessionId: fixture.sessionId,
         waitId: fixture.waitId, now: new Date() }, resolverState)
       pending.push(resolve)
-      await waitForRowLockWaiter(pool!, resolverApplicationName, [barrier.pid], resolverState)
+      // The resolver must follow Stop in the database queue, and Stop must remain blocked by the held Session row.
+      await waitForRowLockWaiter(pool!, resolverApplicationName, [stopWaiterPid], resolverState)
+      expect((await waitForRowLockWaiter(pool!, stopApplicationName, [barrier.pid])) === stopWaiterPid).toBe(true)
       await releaseSessionRow(barrier)
       barrierReleased = true
       await expect(stop).resolves.toMatchObject({ disposition: "interrupted" })
@@ -259,10 +263,12 @@ describePg("Root budget Wait production transactions on disposable PostgreSQL", 
       const resolve = trackRootBudgetWaitResolution({ pool: resolverPool, userId: fixture.userId, sessionId: fixture.sessionId,
         waitId: fixture.waitId, now: new Date() }, resolverState)
       pending.push(resolve)
-      await waitForRowLockWaiter(pool!, resolverApplicationName, [barrier.pid], resolverState)
+      const resolverWaiterPid = await waitForRowLockWaiter(pool!, resolverApplicationName, [barrier.pid], resolverState)
       const stop = web.commands.interrupt(stopCommand)
       pending.push(stop)
-      await waitForRowLockWaiter(pool!, stopApplicationName, [barrier.pid])
+      // The late Stop must remain behind the resolver while that resolver is still blocked by the barrier.
+      await waitForRowLockWaiter(pool!, stopApplicationName, [resolverWaiterPid])
+      expect((await waitForRowLockWaiter(pool!, resolverApplicationName, [barrier.pid], resolverState)) === resolverWaiterPid).toBe(true)
       await releaseSessionRow(barrier)
       barrierReleased = true
       await expect(resolve).resolves.toMatchObject({ waitId: fixture.waitId, status: "ready", dispatched: true })
