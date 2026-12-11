@@ -18,7 +18,7 @@ const fingerprint = "a".repeat(64)
 const scoutVerification = { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "scout",
   criteria: [{ id: "candidate-count", check: { kind: "candidate_count_gte", minimum: 1 } }] } as const
 const registeredScoutEnvelope = { role: "scout", taskType: "job_discovery",
-  expectedOutputSchema: { schemaVersion: ROLE_RESULT_SCHEMA, role: "scout" }, allowedActions: ["jobs.search"] } as const
+  expectedOutputSchema: { schemaVersion: ROLE_RESULT_SCHEMA, role: "scout" }, allowedActions: [...TASK_GRAPH_TEMPLATES.scout.allowedActions] } as const
 const nodes: readonly PendingRootTaskGraphPlanNode[] = [
   { key: "prepare-a", role: "scout", taskType: "job_discovery", status: "queued", snapshotNode: {
     key: "prepare-a", templateId: "scout", goal: "Prepare A", successCriteria: ["Ready"], dependsOn: [], depth: 1,

@@ -4,6 +4,7 @@ import { ROOT_CHILD_STEP_BUDGET_ENABLED_ENV } from "../runtime/turns/turn-engine
 import { createProductionChildExecutor } from "../runtime/subagents/production-child-runtime.ts"
 import { createPgTaskGraphCommandPort } from "../runtime/subagents/pg-task-graph-command-port.ts"
 import { TASK_GRAPH_TEMPLATES } from "../runtime/subagents/task-graph-template-definitions.ts"
+import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, validateTaskGraphVerificationContract } from "../runtime/planning/task-graph-verification.ts"
 import { postgresRootBudgetWaitScanCapability, startRootBudgetWaitResolver } from "../runtime/subagents/root-budget-wait-resolver-scheduler.ts"
 import { startProductionAgentRuntime as startProductionAgentRuntimeHelper } from "./production-bootstrap.ts"
 import { startProductionWorkerRuntime } from "./production-worker-runtime.ts"
@@ -16,12 +17,32 @@ const workerTwoRuntimeTimeoutMs = 360_000
 const noOpProjection = { start: async () => undefined, finish: async () => undefined }
 const io = createProcessFixtureIO()
 const { say, waitForCommand } = io
+const scoutVerification = { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "scout",
+  criteria: [{ id: "candidate-count", check: { kind: "candidate_count_gte", minimum: 1 } }] }
+if (!validateTaskGraphVerificationContract(scoutVerification, "scout").ok) throw new Error("root_budget_scout_verification_invalid")
 const authorizeUsage = async () => ({
   outputReservationRequired: false, maxOutputTokens: null,
   release() {}, settle() {}, settleUnknown() {},
 })
 let bootstrap
 function sleep(ms) { return new Promise(resolve => setTimeout(resolve, ms)) }
+function verifiedScoutCandidate(request) {
+  const parts = request.messages.flatMap(message => Array.isArray(message.content) ? message.content : [])
+  const use = parts.find(part => part?.type === "tool_use" && part.name === "jobs.search")
+  const result = use && parts.find(part => part?.type === "tool_result" && part.toolUseId === use.id)
+  if (!result || typeof result.content !== "string") throw new Error("root_budget_search_observation_missing")
+  let output
+  try { output = JSON.parse(result.content) } catch { throw new Error("root_budget_search_observation_invalid") }
+  const job = Array.isArray(output?.jobs) && output.jobs.length === 1 ? output.jobs[0] : null
+  if (!job || typeof job.id !== "string" || typeof job.source !== "string" || !(job.url === null || typeof job.url === "string")) {
+    throw new Error("root_budget_search_observation_invalid")
+  }
+  const evidenceId = `read:job:${job.id}`
+  return {
+    candidate: { jobId: job.id, source: job.source, url: job.url, evidenceIds: [evidenceId] },
+    evidence: { id: evidenceId, kind: "job", ref: job.id, source: job.source },
+  }
+}
 async function startFixtureRuntime(workerId, productionFlags, runtimeOptions, bootstrapOptions) {
   if (process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV] !== "true") throw new Error("root_budget_process_fixture_flag_missing")
   let childModelCalls = 0
@@ -47,13 +68,15 @@ async function startFixtureRuntime(workerId, productionFlags, runtimeOptions, bo
             return
           }
           if (childModelCalls !== 2) throw new Error("root_budget_child_unexpected_model_request")
+          const observed = verifiedScoutCandidate(request)
+          say("CHILD_SEARCH_RESULT_BOUND")
           yield { type: "text_delta", text: JSON.stringify({
             schemaVersion: "agent-harness.v2.subagent.result",
             role: "scout",
             status: "completed",
-            candidates: [],
-            evidence: [],
-            summary: "Deterministic empty scout result.",
+            candidates: [observed.candidate],
+            evidence: [observed.evidence],
+            summary: "Deterministic Scout result grounded in the saved jobs.search observation.",
           }) }
           yield { type: "completed", finishReason: "stop" }
         }),
@@ -151,7 +174,7 @@ async function workerOne() {
             yield { type: "tool_call_completed", callId, name: "agent.plan",
               arguments: { expectedRevision: 0, nodes: [{ key: "restart-child", templateId: "scout",
                 goal: "Produce a deterministic child result", successCriteria: ["Persist the child result"], dependsOn: [],
-                verification: { schemaVersion: "agent-harness.v2.task-graph-verification.v1", role: "scout", criteria: [{ id: "candidate-count", check: { kind: "candidate_count_gte", minimum: 1 } }] } }] },
+                verification: scoutVerification }] },
             }
             yield { type: "completed", finishReason: "tool_calls" }
             return

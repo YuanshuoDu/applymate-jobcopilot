@@ -1,9 +1,12 @@
 import { describe, expect, it, vi } from "vitest"
 import type pg from "pg"
 import { TASK_GRAPH_TEMPLATES } from "../subagents/task-graph-template-definitions.js"
+import { TASK_GRAPH_SNAPSHOT_VERSION, parseTaskGraphSnapshot, taskGraphItemId, taskGraphProposalKey } from "../subagents/task-graph-snapshot.js"
+import { ROLE_RESULT_SCHEMA } from "../subagents/role-results.js"
+import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION } from "../planning/task-graph-verification-contract.js"
 import {
   CHILD_STEP_RESERVATION_LIMIT, CHILD_STEP_RESERVATION_POLICY, childStepReservationRequired,
-  finishChildStepAttempt, holdExpiredChildStepAttempt, markChildStepAttemptClaimed,
+  finishChildStepAttempt, holdExpiredChildStepAttempt, markChildStepAttemptClaimed, recordInitialChildStepReservations,
   readChildStepReservationProjection, taskGraphChildStepReservationPolicy,
 } from "./turn-engine-child-step-reservation-ledger.js"
 
@@ -16,6 +19,35 @@ function client(results: readonly Record<string, unknown>[]) {
   const query = vi.fn(async (_sql: string, _values?: readonly unknown[]) => results[index++] ?? { rows: [], rowCount: 0 })
   return { queryable: { query } as unknown as Queryable, query }
 }
+function initialReceiptContent(overrides: { verification?: unknown; disposition?: string; envelope?: unknown } = {}) {
+  const node: Record<string, unknown> = {
+    key: "scout-node", taskId: "child-1", templateId: "scout", goal: "Find a job", successCriteria: ["Return a verified candidate"], dependsOn: [], depth: 1,
+    verificationDisposition: overrides.disposition ?? "typed",
+    verification: Object.hasOwn(overrides, "verification") ? overrides.verification : { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "scout", criteria: [{ id: "candidate-count", check: { kind: "candidate_count_gte", minimum: 1 } }] },
+    registeredScoutEnvelope: Object.hasOwn(overrides, "envelope") ? overrides.envelope : { role: "scout", taskType: TASK_GRAPH_TEMPLATES.scout.taskType,
+      expectedOutputSchema: { schemaVersion: ROLE_RESULT_SCHEMA, role: "scout" }, allowedActions: [...TASK_GRAPH_TEMPLATES.scout.allowedActions] },
+  }
+  if (overrides.disposition === "legacy") { delete node.verificationDisposition; delete node.verification; delete node.registeredScoutEnvelope }
+  return { schemaVersion: TASK_GRAPH_SNAPSHOT_VERSION, nodes: [node] }
+}
+function initialReceiptClient(content: unknown, taskIds = ["child-1"], receiptNodes?: readonly Record<string, unknown>[], badDispatchTaskId?: string) {
+  const eventId = "plan-receipt", stepId = "plan-step", itemId = taskGraphItemId(scope.rootTaskId), fingerprint = "a".repeat(64)
+  const graphNodes = (content as { nodes?: readonly Record<string, unknown>[] }).nodes ?? []
+  const results: Record<string, unknown>[] = [
+    { rows: [{ eventId, eventSequence: "1", eventType: "item.started", eventActor: "orchestrator", eventItemId: itemId,
+      eventTaskId: scope.rootTaskId, eventCausationId: stepId, eventKey: taskGraphProposalKey(scope.rootTaskId, 0),
+      receiptPayload: { kind: "proposal", fingerprint, revision: 1, item: { id: itemId, revision: 1, content },
+        receipt: { status: "accepted", revision: 1, nodes: receiptNodes ?? graphNodes.map(node => ({ key: node.key, taskId: node.taskId, status: "queued" })) } },
+      graphItemId: itemId, graphRevision: 1, planStepId: stepId, stepTaskId: scope.rootTaskId, stepAttempt: 1, receiptCount: "1", eventOutboxCount: "1" }], rowCount: 1 },
+  ]
+  for (const taskId of taskIds) {
+    results.push({ rows: [{ id: taskId, status: "queued", attemptCount: 0, role: "scout", taskType: "job_discovery",
+      allowedActions: [...TASK_GRAPH_TEMPLATES.scout.allowedActions], parentTaskId: scope.rootTaskId, rootTaskId: scope.rootTaskId, turnId: scope.turnId }], rowCount: 1 })
+    results.push({ rows: [{ id: `dispatch-${taskId}`, payload: { taskId: badDispatchTaskId === taskId ? "foreign-task" : taskId, sessionId: scope.sessionId, rootTaskId: scope.rootTaskId } }], rowCount: 1 })
+  }
+  for (const _taskId of taskIds) results.push({ rows: [], rowCount: 1 })
+  return client(results)
+}
 
 describe("TaskGraph child Step reservation policy", () => {
   it("requires the direct Scout contract even when its action list is missing or changed", () => {
@@ -26,13 +58,103 @@ describe("TaskGraph child Step reservation policy", () => {
   })
 
   it("issues only the versioned policy for the exact server Scout template", () => {
-    expect(taskGraphChildStepReservationPolicy("scout", TASK_GRAPH_TEMPLATES.scout)).toBe(CHILD_STEP_RESERVATION_POLICY)
-    expect(taskGraphChildStepReservationPolicy("scout", { ...TASK_GRAPH_TEMPLATES.scout, allowedActions: ["jobs.search", "jobs.get"] })).toBeNull()
+    const verifiedNode = parseTaskGraphSnapshot(initialReceiptContent()).nodes[0]!
+    expect(taskGraphChildStepReservationPolicy("scout", TASK_GRAPH_TEMPLATES.scout, verifiedNode)).toBe(CHILD_STEP_RESERVATION_POLICY)
+    expect(taskGraphChildStepReservationPolicy("scout", TASK_GRAPH_TEMPLATES.scout)).toBeNull()
+    expect(taskGraphChildStepReservationPolicy("scout", { ...TASK_GRAPH_TEMPLATES.scout, allowedActions: ["jobs.search", "jobs.get"] }, verifiedNode)).toBeNull()
+    const legacyNode = parseTaskGraphSnapshot(initialReceiptContent({ disposition: "legacy" })).nodes[0]!
+    expect(taskGraphChildStepReservationPolicy("scout", TASK_GRAPH_TEMPLATES.scout, legacyNode)).toBeNull()
     expect(CHILD_STEP_RESERVATION_LIMIT).toBe(2)
   })
 })
 
 describe("durable child attempt reservations", () => {
+  it("records the initial reservation only from a persisted typed Scout contract and registered server envelope", async () => {
+    const content = initialReceiptContent()
+    expect(parseTaskGraphSnapshot(content).nodes[0]?.verificationDisposition).toBe("typed")
+    const f = initialReceiptClient(content)
+    await expect(recordInitialChildStepReservations(f.queryable, scope, { id: "plan-receipt", sequence: "1" }, "plan-step", "a".repeat(64),
+      [{ taskId: "child-1", nodeKey: "scout-node", policy: CHILD_STEP_RESERVATION_POLICY }])).resolves.toBeUndefined()
+    expect(f.query).toHaveBeenCalledTimes(4)
+    expect(f.query.mock.calls[0]?.[0]).toContain(`graphItem."content" = event."payload"->'item'->'content'`)
+    expect(f.query.mock.calls[3]?.[0]).toContain('INSERT INTO "agent_child_step_reservations"')
+  })
+
+  it.each([
+    ["legacy unverified", initialReceiptContent({ disposition: "legacy" })],
+    ["missing typed verification", initialReceiptContent({ verification: undefined, disposition: "typed" })],
+    ["invalid verification", initialReceiptContent({ verification: { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "analyst", criteria: [] } })],
+    ["mixed registered envelope", initialReceiptContent({ envelope: { role: "scout", taskType: "job_analysis",
+      expectedOutputSchema: { schemaVersion: ROLE_RESULT_SCHEMA, role: "scout" }, allowedActions: [...TASK_GRAPH_TEMPLATES.scout.allowedActions] } })],
+    ["unsupported old verification version", initialReceiptContent({ verification: { schemaVersion: "agent-harness.v2.task-graph-verification.v0",
+      role: "scout", criteria: [{ id: "candidate-count", check: { kind: "candidate_count_gte", minimum: 1 } }] } })],
+  ])("rejects %s before creating a reservation", async (_label, content) => {
+    const f = initialReceiptClient(content)
+    await expect(recordInitialChildStepReservations(f.queryable, scope, { id: "plan-receipt", sequence: "1" }, "plan-step", "a".repeat(64),
+      [{ taskId: "child-1", nodeKey: "scout-node", policy: CHILD_STEP_RESERVATION_POLICY }]))
+      .rejects.toThrow("root_child_step_reservation_history_invalid")
+    expect(f.query).toHaveBeenCalledTimes(1)
+    expect(f.query.mock.calls.some(([sql]) => String(sql).includes('INSERT INTO "agent_child_step_reservations"'))).toBe(false)
+  })
+
+  it("validates an empty binding set and refuses to omit a Scout reservation", async () => {
+    const scout = initialReceiptClient(initialReceiptContent())
+    await expect(recordInitialChildStepReservations(scout.queryable, scope, { id: "plan-receipt", sequence: "1" }, "plan-step", "a".repeat(64), []))
+      .rejects.toThrow("root_child_step_reservation_history_invalid")
+    expect(scout.query).toHaveBeenCalledTimes(1)
+
+    const analyst = initialReceiptContent({ disposition: "legacy" })
+    const node = (analyst.nodes as Record<string, unknown>[])[0]!
+    node.templateId = "analyst"
+    const validNoScout = initialReceiptClient(analyst)
+    await expect(recordInitialChildStepReservations(validNoScout.queryable, scope, { id: "plan-receipt", sequence: "1" }, "plan-step", "a".repeat(64), []))
+      .resolves.toBeUndefined()
+    expect(validNoScout.query).toHaveBeenCalledTimes(1)
+
+    const malformedContent = { ...analyst, schemaVersion: "agent-harness.v1.task-graph" }
+    const malformed = initialReceiptClient(malformedContent)
+    await expect(recordInitialChildStepReservations(malformed.queryable, scope, { id: "plan-receipt", sequence: "1" }, "plan-step", "a".repeat(64), []))
+      .rejects.toThrow("root_child_step_reservation_history_invalid")
+    expect(malformed.query).toHaveBeenCalledTimes(1)
+  })
+
+  it("preflights every mixed binding before inserting any reservation", async () => {
+    const f = initialReceiptClient(initialReceiptContent(), ["child-1", "child-2"])
+    await expect(recordInitialChildStepReservations(f.queryable, scope, { id: "plan-receipt", sequence: "1" }, "plan-step", "a".repeat(64), [
+      { taskId: "child-1", nodeKey: "scout-node", policy: CHILD_STEP_RESERVATION_POLICY },
+      { taskId: "child-2", nodeKey: "foreign-node", policy: CHILD_STEP_RESERVATION_POLICY },
+    ])).rejects.toThrow("root_child_step_reservation_history_invalid")
+    expect(f.query).toHaveBeenCalledTimes(1)
+    expect(f.query.mock.calls.some(([sql]) => String(sql).includes('INSERT INTO "agent_child_step_reservations"'))).toBe(false)
+  })
+
+  it("rejects an invalid later dispatch before inserting the earlier valid reservation", async () => {
+    const first = (initialReceiptContent().nodes as Record<string, unknown>[])[0]!
+    const second = { ...first, key: "scout-node-2", taskId: "child-2" }
+    const content = { schemaVersion: TASK_GRAPH_SNAPSHOT_VERSION, nodes: [first, second] }
+    const f = initialReceiptClient(content, ["child-1", "child-2"], undefined, "child-2")
+    await expect(recordInitialChildStepReservations(f.queryable, scope, { id: "plan-receipt", sequence: "1" }, "plan-step", "a".repeat(64), [
+      { taskId: "child-1", nodeKey: "scout-node", policy: CHILD_STEP_RESERVATION_POLICY },
+      { taskId: "child-2", nodeKey: "scout-node-2", policy: CHILD_STEP_RESERVATION_POLICY },
+    ])).rejects.toThrow("root_child_step_reservation_history_invalid")
+    expect(f.query).toHaveBeenCalledTimes(5)
+    expect(f.query.mock.calls.some(([sql]) => String(sql).includes('INSERT INTO "agent_child_step_reservations"'))).toBe(false)
+  })
+
+  it.each([
+    ["missing node", []],
+    ["duplicate node", [{ key: "scout-node", taskId: "child-1", status: "queued" }, { key: "scout-node", taskId: "child-1", status: "queued" }]],
+    ["wrong node status", [{ key: "scout-node", taskId: "child-1", status: "completed" }]],
+  ])("rejects an empty binding receipt with %s persisted mapping", async (_label, receiptNodes) => {
+    const content = initialReceiptContent({ disposition: "legacy" })
+    ;(content.nodes as Record<string, unknown>[])[0]!.templateId = "analyst"
+    const f = initialReceiptClient(content, ["child-1"], receiptNodes)
+    await expect(recordInitialChildStepReservations(f.queryable, scope, { id: "plan-receipt", sequence: "1" }, "plan-step", "a".repeat(64), []))
+      .rejects.toThrow("root_child_step_reservation_history_invalid")
+    expect(f.query).toHaveBeenCalledTimes(1)
+    expect(f.query.mock.calls.some(([sql]) => String(sql).includes('INSERT INTO "agent_child_step_reservations"'))).toBe(false)
+  })
+
   it("claims a fresh reservation only for the exact running attempt", async () => {
     const f = client([
       { rows: [{ state: "reserved", claimedAt: null, attemptCount: 1, status: "running", ...task }], rowCount: 1 },

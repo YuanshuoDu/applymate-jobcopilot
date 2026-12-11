@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto"
 import type pg from "pg"
 import { TASK_GRAPH_TEMPLATES } from "../subagents/task-graph-template-definitions.js"
-import { parseTaskGraphSnapshot, taskGraphItemId } from "../subagents/task-graph-snapshot.js"
+import { parseTaskGraphSnapshot, taskGraphItemId, type StoredTaskGraphNode } from "../subagents/task-graph-snapshot.js"
 import { taskGraphProposalKey } from "../subagents/task-graph-receipt-keys.js"
-
+import { validateTaskGraphVerificationContract } from "../planning/task-graph-verification-contract.js"
 type Queryable = Pick<pg.PoolClient, "query">
 type Row = Record<string, unknown>
 export type ChildStepScope = Readonly<{ userId: string; sessionId: string; turnId: string; rootTaskId: string }>
@@ -18,58 +18,55 @@ export type ChildStepReservationProjection = Readonly<{
   currentAttemptPolicy: ChildStepReservationPolicy | null
   ledgerTaskIds: readonly string[]
 }>
-
 function invalid(): never { throw new Error("root_child_step_reservation_history_invalid") }
-function obj(value: unknown): Row | null {
-  const parsed = typeof value === "string" ? (() => { try { return JSON.parse(value) as unknown } catch { return null } })() : value
-  return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Row : null
-}
+function obj(value: unknown): Row | null { const parsed = typeof value === "string" ? (() => { try { return JSON.parse(value) as unknown } catch { return null } })() : value; return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Row : null }
 function count(value: unknown): number {
   const parsed = typeof value === "string" && /^(0|[1-9][0-9]{0,18})$/.test(value) ? Number(value) : Number.NaN
-  if (!Number.isSafeInteger(parsed) || parsed < 0) return invalid()
-  return parsed
+  if (!Number.isSafeInteger(parsed) || parsed < 0) return invalid(); return parsed
 }
-function strings(value: unknown): string[] | null {
-  const parsed = obj({ value })?.value
-  if (!Array.isArray(parsed) || parsed.some(item => typeof item !== "string")) return null
-  return parsed as string[]
-}
+function strings(value: unknown): string[] | null { const parsed = obj({ value })?.value; return Array.isArray(parsed) && parsed.every(item => typeof item === "string") ? parsed as string[] : null }
 function exactActions(value: unknown): boolean { const actual = strings(value); return !!actual && actual.length === SCOUT_ACTIONS.length && [...actual].sort().join("\0") === [...SCOUT_ACTIONS].sort().join("\0") }
 function directScoutSearch(role: unknown, taskType: unknown, actions: unknown): boolean { const parsed = strings(actions); return role === "scout" && taskType === "job_discovery" && !!parsed?.includes("jobs.search") }
-export function childStepReservationRequired(role: unknown, taskType: unknown, _actions: unknown): boolean {
-  // Changed direct Scout contracts must fail closed instead of downgrading.
-  return role === "scout" && taskType === "job_discovery"
+export function childStepReservationRequired(role: unknown, taskType: unknown, _actions: unknown): boolean { /* Changed direct Scout contracts fail closed instead of downgrading. */ return role === "scout" && taskType === "job_discovery" }
+export function taskGraphChildStepReservationPolicy(templateId: string, template: { role: string; taskType: string; allowedActions: readonly string[] },
+  proof?: Pick<StoredTaskGraphNode, "verificationDisposition" | "verification" | "registeredScoutEnvelope">): ChildStepReservationPolicy | null {
+  const envelope = proof?.registeredScoutEnvelope
+  return templateId === "scout" && template.role === "scout" && template.taskType === "job_discovery" && exactActions(template.allowedActions)
+    && proof?.verificationDisposition === "typed" && validateTaskGraphVerificationContract(proof?.verification, "scout").ok
+    && proof?.verification?.role === "scout" && (proof.verification?.criteria.length ?? 0) > 0
+    && envelope?.role === TASK_GRAPH_TEMPLATES.scout.role && envelope.taskType === TASK_GRAPH_TEMPLATES.scout.taskType && envelope.expectedOutputSchema.schemaVersion === TASK_GRAPH_TEMPLATES.scout.expectedOutputSchema.schemaVersion
+    && envelope.expectedOutputSchema.role === TASK_GRAPH_TEMPLATES.scout.role && exactActions(envelope.allowedActions)
+    ? CHILD_STEP_RESERVATION_POLICY : null
 }
-export function taskGraphChildStepReservationPolicy(templateId: string, template: { role: string; taskType: string; allowedActions: readonly string[] }): ChildStepReservationPolicy | null {
-  return templateId === "scout" && template.role === "scout" && template.taskType === "job_discovery" && exactActions(template.allowedActions) ? CHILD_STEP_RESERVATION_POLICY : null
-}
-
-function validReceipt(row: Row, scope: ChildStepScope): boolean {
+function validReceipt(row: Row, scope: ChildStepScope, bindings: readonly InitialChildStepReservationBinding[], complete = false): boolean {
   const payload = obj(row.receiptPayload), receipt = obj(payload?.receipt), item = obj(payload?.item)
-  if (!payload || !receipt || !item || row.eventType !== "item.started" || row.eventActor !== "orchestrator" || row.eventTaskId !== scope.rootTaskId
-    || row.eventItemId !== taskGraphItemId(scope.rootTaskId) || row.eventCausationId !== row.planStepId
-    || row.eventKey !== taskGraphProposalKey(scope.rootTaskId, 0) || row.eventId !== row.receiptEventId
-    || String(row.eventSequence) !== String(row.receiptSequence) || payload?.kind !== "proposal"
-    || payload.fingerprint !== row.planFingerprint || Number(payload.revision) !== 1
-    || receipt?.status !== "accepted" || Number(receipt.revision) !== 1 || item?.id !== row.graphItemId
-    || Number(item.revision) !== 1 || row.graphRevision !== 1) return false
-  let graph
-  try { graph = parseTaskGraphSnapshot(item.content) } catch { return false }
-  const node = graph.nodes.find(candidate => candidate.key === row.nodeKey && candidate.taskId === row.taskId)
-  const receiptNodes = Array.isArray(receipt.nodes) ? receipt.nodes : []
-  const receiptNode = receiptNodes.map(obj).find(candidate => candidate !== null && candidate.key === row.nodeKey && candidate.taskId === row.taskId)
-  return node?.templateId === "scout" && (receiptNode?.status === "queued" || receiptNode?.status === "waiting")
+  if (!payload || !receipt || !item || row.eventType !== "item.started" || row.eventActor !== "orchestrator" || row.eventTaskId !== scope.rootTaskId) return false
+  if (row.eventItemId !== taskGraphItemId(scope.rootTaskId) || row.graphItemId !== item.id || row.graphItemId !== taskGraphItemId(scope.rootTaskId)
+    || Number(row.graphRevision) !== 1 || Number(item.revision) !== Number(row.graphRevision) || row.eventCausationId !== row.planStepId
+    || row.eventKey !== taskGraphProposalKey(scope.rootTaskId, 0) || row.eventId !== row.receiptEventId || String(row.eventSequence) !== String(row.receiptSequence)
+    || payload.kind !== "proposal" || payload.fingerprint !== row.planFingerprint || Number(payload.revision) !== 1
+    || receipt.status !== "accepted" || Number(receipt.revision) !== 1) return false
+  let graph; try { graph = parseTaskGraphSnapshot(item.content) } catch { return false }
+  const parsedReceiptNodes = (Array.isArray(receipt.nodes) ? receipt.nodes : []).map(obj); if (!graph.nodes.length || parsedReceiptNodes.length !== graph.nodes.length) return false
+  for (const node of graph.nodes) {
+    const matches = parsedReceiptNodes.filter(receiptNode => receiptNode?.key === node.key && receiptNode.taskId === node.taskId)
+    if (matches.length !== 1 || !["queued", "waiting"].includes(String(matches[0]?.status))) return false
+  }
+  return (!complete || graph.nodes.filter(node => node.templateId === "scout").length === bindings.length) && bindings.every(binding => {
+    const node = graph.nodes.find(candidate => candidate.templateId === "scout" && candidate.key === binding.nodeKey && candidate.taskId === binding.taskId)
+    return binding.policy === CHILD_STEP_RESERVATION_POLICY && !!node
+      && taskGraphChildStepReservationPolicy(node.templateId, TASK_GRAPH_TEMPLATES.scout, node) === CHILD_STEP_RESERVATION_POLICY
+  })
 }
-
 /** Inserts the first attempt only after the accepted initial plan event and both outboxes exist in this transaction. */
 export async function recordInitialChildStepReservations(client: Queryable, scope: ChildStepScope, event: { id: string; sequence: string },
   stepId: string, fingerprint: string, bindings: readonly InitialChildStepReservationBinding[]): Promise<void> {
-  if (!bindings.length) return
   if (!/^[0-9a-f]{64}$/.test(fingerprint) || !event.id || !/^[1-9][0-9]{0,18}$/.test(event.sequence) || !stepId) invalid()
   const found = await client.query<Row>(`SELECT event."id" AS "eventId", event."sequence"::text AS "eventSequence", event."type" AS "eventType",
       event."actor" AS "eventActor", event."itemId" AS "eventItemId", event."taskId" AS "eventTaskId",
       event."causationId" AS "eventCausationId", event."idempotencyKey" AS "eventKey", event."payload" AS "receiptPayload",
-      step."id" AS "stepId", step."taskId" AS "stepTaskId", step."attempt" AS "stepAttempt",
+      graphItem."id" AS "graphItemId", graphItem."revision" AS "graphRevision",
+      step."id" AS "planStepId", step."taskId" AS "stepTaskId", step."attempt" AS "stepAttempt",
       (SELECT COUNT(*)::text FROM "agent_events" AS duplicate
         WHERE duplicate."sessionId" = $2 AND duplicate."turnId" = $3 AND duplicate."itemId" = $8
           AND duplicate."taskId" = $4 AND duplicate."idempotencyKey" = $9) AS "receiptCount",
@@ -77,15 +74,18 @@ export async function recordInitialChildStepReservations(client: Queryable, scop
         AND outbox."aggregateId" = $2 AND outbox."idempotencyKey" = 'agent-event:' || event."id") AS "eventOutboxCount"
     FROM "agent_events" AS event JOIN "agent_sessions" AS session ON session."id" = event."sessionId" AND session."userId" = $1
     JOIN "agent_turns" AS turn ON turn."id" = event."turnId" AND turn."sessionId" = event."sessionId" AND turn."userId" = $1
+    JOIN "agent_items" AS graphItem ON graphItem."id" = $8 AND graphItem."sessionId" = event."sessionId" AND graphItem."turnId" = event."turnId"
+      AND graphItem."taskId" = $4 AND graphItem."type" = 'task_graph' AND graphItem."revision" = 1
+      AND graphItem."stepId" = $7 AND graphItem."content" = event."payload"->'item'->'content'
     JOIN "agent_steps" AS step ON step."id" = $7 AND step."sessionId" = event."sessionId" AND step."turnId" = event."turnId"
     WHERE event."id" = $5 AND event."sessionId" = $2 AND event."turnId" = $3 AND turn."rootTaskId" = $4`,
   [scope.userId, scope.sessionId, scope.turnId, scope.rootTaskId, event.id, event.sequence, stepId, taskGraphItemId(scope.rootTaskId), taskGraphProposalKey(scope.rootTaskId, 0)])
   const proof = found.rows[0]
   if (found.rows.length !== 1 || !proof || proof.eventSequence !== event.sequence || proof.stepTaskId !== scope.rootTaskId
     || Number(proof.stepAttempt) !== 1 || count(proof.receiptCount) !== 1 || count(proof.eventOutboxCount) !== 1
-    || !validReceipt({ ...proof, receiptEventId: event.id, receiptSequence: event.sequence, graphItemId: taskGraphItemId(scope.rootTaskId),
-      graphRevision: 1, planStepId: stepId, planFingerprint: fingerprint }, scope)) invalid()
+    || !validReceipt({ ...proof, receiptEventId: event.id, receiptSequence: event.sequence, planFingerprint: fingerprint }, scope, bindings, true)) invalid()
   const seen = new Set<string>()
+  const validated: InitialChildStepReservationBinding[] = []
   for (const binding of bindings) {
     if (!binding.taskId || !binding.nodeKey || binding.policy !== CHILD_STEP_RESERVATION_POLICY || seen.has(binding.taskId)) invalid()
     seen.add(binding.taskId)
@@ -99,14 +99,15 @@ export async function recordInitialChildStepReservations(client: Queryable, scop
     const taskRow = task.rows[0]
     if (task.rows.length !== 1 || !taskRow || !["queued", "waiting"].includes(String(taskRow.status))
       || Number(taskRow.attemptCount) !== 0 || !directScoutSearch(taskRow.role, taskRow.taskType, taskRow.allowedActions)
-      || !exactActions(taskRow.allowedActions) || !validReceipt({ ...proof, receiptEventId: event.id, receiptSequence: event.sequence,
-        graphItemId: taskGraphItemId(scope.rootTaskId), graphRevision: 1, planStepId: stepId, planFingerprint: fingerprint,
-        taskId: binding.taskId, nodeKey: binding.nodeKey }, scope)) invalid()
+      || !exactActions(taskRow.allowedActions)) invalid()
     const dispatch = await client.query<Row>(`SELECT "id", "payload" FROM "agent_outbox" WHERE "topic" = 'agent.subagent.dispatch'
       AND "aggregateId" = $1 AND "idempotencyKey" = $2`, [scope.sessionId, `subagent-dispatch:${binding.taskId}`])
     const dispatchPayload = obj(dispatch.rows[0]?.payload)
     if (dispatch.rows.length !== 1 || dispatchPayload?.taskId !== binding.taskId || dispatchPayload.sessionId !== scope.sessionId
       || dispatchPayload.rootTaskId !== scope.rootTaskId) invalid()
+    validated.push(binding)
+  }
+  for (const binding of validated) {
     const inserted = await client.query(`INSERT INTO "agent_child_step_reservations"
       ("id", "userId", "sessionId", "turnId", "rootTaskId", "taskId", "attempt", "policyVersion", "policy", "reservedSteps",
        "state", "receiptEventId", "receiptSequence", "graphItemId", "graphRevision", "nodeKey", "planStepId", "planFingerprint")
@@ -116,7 +117,6 @@ export async function recordInitialChildStepReservations(client: Queryable, scop
     if (inserted.rowCount !== 1) invalid()
   }
 }
-
 /** Reads only transaction-bound receipt rows; exact Step counts consume credits without refunds or replay writes. */
 export async function readChildStepReservationProjection(client: Queryable, scope: ChildStepScope, currentTaskId?: string,
   currentAttempt?: number): Promise<ChildStepReservationProjection> {
@@ -149,7 +149,8 @@ export async function readChildStepReservationProjection(client: Queryable, scop
       || attempt < 1 || physical > CHILD_STEP_RESERVATION_LIMIT
       || row.parentTaskId !== scope.rootTaskId || !directScoutSearch(row.role, row.taskType, row.allowedActions) || !exactActions(row.allowedActions)
       || row.eventId !== row.receiptEventId || row.stepId !== row.planStepId || row.stepTaskId !== scope.rootTaskId || Number(row.stepAttempt) !== 1
-      || !validReceipt(row, scope) || Number(row.graphRevision) !== 1 || !/^[0-9a-f]{64}$/.test(String(row.planFingerprint))) invalid()
+      || !validReceipt(row, scope, [{ taskId, nodeKey: String(row.nodeKey), policy: CHILD_STEP_RESERVATION_POLICY }])
+      || Number(row.graphRevision) !== 1 || !/^[0-9a-f]{64}$/.test(String(row.planFingerprint))) invalid()
     taskIds.add(`${taskId}:${attempt}`); const records = byTask.get(taskId) ?? []; records.push(row); byTask.set(taskId, records)
     const status = String(row.taskStatus), taskAttempt = count(String(row.taskAttempt)), claimed = row.claimedAt != null
     const remaining = Math.max(0, CHILD_STEP_RESERVATION_LIMIT - physical)
@@ -195,7 +196,6 @@ export async function readChildStepReservationProjection(client: Queryable, scop
   if (missing.rows.length) invalid()
   return { reservedSteps, currentAttemptReservedSteps: currentRemaining, currentAttemptPolicy: currentPolicy, ledgerTaskIds: [...byTask.keys()] }
 }
-
 export async function markChildStepAttemptClaimed(client: Queryable, scope: ChildStepScope, taskId: string, attempt: number,
   resumeSameAttempt: boolean): Promise<boolean> {
   const row = await client.query<Row>(`SELECT reservation."state", reservation."claimedAt", task."attemptCount", task."status",
@@ -219,7 +219,6 @@ export async function markChildStepAttemptClaimed(client: Queryable, scope: Chil
   if (updated.rowCount !== 1) invalid()
   return true
 }
-
 export async function finishChildStepAttempt(client: Queryable, scope: ChildStepScope, taskId: string, attempt: number,
   status: string, retryAttempt?: number): Promise<void> {
   if (!["completed", "failed", "interrupted", "cancelled", "closed"].includes(status)) invalid()
@@ -240,7 +239,6 @@ export async function finishChildStepAttempt(client: Queryable, scope: ChildStep
   [scope.userId, scope.sessionId, scope.turnId, scope.rootTaskId, taskId, attempt, `child-step-reservation-${randomUUID()}`, retryAttempt])
   if (next.rowCount !== 1) invalid()
 }
-
 export async function holdExpiredChildStepAttempt(client: Queryable, scope: ChildStepScope, taskId: string, attempt: number): Promise<void> {
   const updated = await client.query(`UPDATE "agent_child_step_reservations" SET "state" = 'held', "heldAt" = clock_timestamp(), "heldReason" = 'lease_expired'
     WHERE "userId" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "rootTaskId" = $4

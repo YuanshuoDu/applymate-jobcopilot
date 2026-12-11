@@ -20,7 +20,7 @@ const workerTwoTerminalTimeoutMs = 90_000
 const processRestartIntegrationTimeoutMs = 600_000
 
 type WorkerChild = ChildProcess & { output: string[]; errors: string[] }
-type FixtureIds = { suffix: string; userId: string; sessionId: string; turnId?: string; waitId?: string; rootTaskId?: string; childTaskId?: string }
+type FixtureIds = { suffix: string; userId: string; sessionId: string; jobId: string; turnId?: string; waitId?: string; rootTaskId?: string; childTaskId?: string }
 type WaitSnapshot = { waitId: string; waitStepId: string; rootTaskId: string; childTaskId: string }
 type TestPausableQueue = { isPaused(): Promise<boolean>; pause(): Promise<unknown>; resume(): Promise<unknown> }
 type PauseOwnership = { mayBePausedByTest: boolean }
@@ -29,6 +29,7 @@ type FixtureDiagnosticSource = Pick<WorkerChild, "output" | "errors">
 const FIXTURE_PROGRESS_MARKERS = new Map<string, string>([
   ["WORKER_READY one", "worker_ready_one"], ["WORKER_READY two", "worker_ready_two"],
   ["ROOT_PRE_WAIT_MODEL_BARRIER", "root_pre_wait_model_barrier"],
+  ["CHILD_SEARCH_RESULT_BOUND", "child_search_result_bound"],
   ["ROOT_WAIT_PERSISTED", "root_wait_persisted"], ["ROOT_WAIT_CONTEXT_VERIFIED", "root_wait_context_verified"],
   ["ROOT_TURN_COMPLETED", "root_turn_completed"],
 ])
@@ -403,13 +404,17 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
 
   it("restarts at a durable Root Wait, runs the real child lifecycle, binds one candidate, and dispatches once", async () => {
     const suffix = randomUUID()
-    fixtureIds = { suffix, userId: `root-budget-restart-user-${suffix}`, sessionId: `root-budget-restart-session-${suffix}` }
+    fixtureIds = { suffix, userId: `root-budget-restart-user-${suffix}`, sessionId: `root-budget-restart-session-${suffix}`,
+      jobId: `root-budget-restart-job-${suffix}` }
     const ids = fixtureIds
     let testFailure: unknown
     let hasTestFailure = false
     try {
       await pool!.query(`INSERT INTO "User" ("id", "email", "updatedAt") VALUES ($1, $2, CURRENT_TIMESTAMP)`,
         [ids.userId, `${ids.userId}@example.invalid`])
+      await pool!.query(`INSERT INTO "Job" ("id", "userId", "company", "role", "location", "status", "url", "source", "updatedAt")
+        VALUES ($1, $2, 'RootBudgetFixture', 'Software Engineer', 'Dublin', 'saved', $3, 'manual', CURRENT_TIMESTAMP)`,
+      [ids.jobId, ids.userId, `https://example.invalid/jobs/${ids.suffix}`])
       await pool!.query(`INSERT INTO "agent_sessions" ("id", "userId", "goal", "status", "source", "updatedAt")
         VALUES ($1, $2, 'Recover a Root Wait after Worker restart', 'running', 'test', CURRENT_TIMESTAMP)`, [ids.sessionId, ids.userId])
 
@@ -510,6 +515,7 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
       const workerTwo = startFixtureProcess("worker-two", ids)
       await waitForLine(workerTwo, "WORKER_READY two", 25_000)
       await waitForLine(workerTwo, "CHILD_MODEL_REQUEST 2", workerTwoCompletionTimeoutMs)
+      await waitForLine(workerTwo, "CHILD_SEARCH_RESULT_BOUND", workerTwoCompletionTimeoutMs)
       await waitForLine(workerTwo, "ROOT_WAIT_CONTEXT_VERIFIED", workerTwoContextTimeoutMs)
       await waitForLine(workerTwo, "ROOT_TURN_COMPLETED", workerTwoTerminalTimeoutMs)
 
@@ -533,7 +539,8 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
       expect(final.rows[0]?.consumedAt).toBeInstanceOf(Date)
 
       const childExecution = await pool!.query<{ childSteps: number; stepStarts: number; modelStarts: number; modelCompletions: number;
-        searchCalls: number; completedSearchResults: number; searchResultJobCount: number; reservationRows: number;
+        searchCalls: number; completedSearchResults: number; searchResultJobCount: number; searchResultJobId: string | null;
+        verificationStatus: string | null; verificationCriterionStatus: string | null; reservationRows: number;
         reservationState: string; reservationStatus: string | null }>(`SELECT
           (SELECT COUNT(*)::int FROM "agent_steps" AS step WHERE step."sessionId" = $1 AND step."turnId" = $2 AND step."taskId" = $3) AS "childSteps",
           (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId" = $1 AND event."turnId" = $2
@@ -557,6 +564,16 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
               AND result."content"->>'toolCallId' = call."content"->>'toolCallId'
             WHERE call."sessionId" = $1 AND call."turnId" = $2 AND call."taskId" = $3 AND call."type" = 'tool_call'
               AND call."content"->>'toolName' = 'jobs.search' AND jsonb_typeof(result."content"->'output'->'jobs') = 'array') AS "searchResultJobCount",
+          (SELECT MAX(result."content"->'output'->'jobs'->0->>'id') FROM "agent_items" AS call
+            JOIN "agent_items" AS result ON result."sessionId" = call."sessionId" AND result."turnId" = call."turnId"
+              AND result."taskId" = call."taskId" AND result."type" = 'tool_result'
+              AND result."content"->>'toolCallId' = call."content"->>'toolCallId'
+            WHERE call."sessionId" = $1 AND call."turnId" = $2 AND call."taskId" = $3 AND call."type" = 'tool_call'
+              AND call."content"->>'toolName' = 'jobs.search' AND jsonb_typeof(result."content"->'output'->'jobs') = 'array') AS "searchResultJobId",
+          (SELECT task."result"->'taskGraphVerificationReport'->>'status' FROM "sub_agent_tasks" AS task
+            WHERE task."id" = $3 AND task."sessionId" = $1 AND task."turnId" = $2) AS "verificationStatus",
+          (SELECT task."result"->'taskGraphVerificationReport'->'criteria'->0->>'status' FROM "sub_agent_tasks" AS task
+            WHERE task."id" = $3 AND task."sessionId" = $1 AND task."turnId" = $2) AS "verificationCriterionStatus",
           (SELECT COUNT(*)::int FROM "agent_child_step_reservations" AS reservation
             WHERE reservation."userId" = $4 AND reservation."sessionId" = $1 AND reservation."turnId" = $2
               AND reservation."rootTaskId" = $5 AND reservation."taskId" = $3 AND reservation."attempt" = 1
@@ -568,7 +585,8 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
             AND "rootTaskId" = $5 AND "taskId" = $3 AND "attempt" = 1) AS "reservationStatus"`,
       [ids.sessionId, ids.turnId, wait.childTaskId, ids.userId, wait.rootTaskId])
       expect(childExecution.rows).toEqual([{ childSteps: 2, stepStarts: 2, modelStarts: 2, modelCompletions: 2,
-        searchCalls: 1, completedSearchResults: 1, searchResultJobCount: 0, reservationRows: 1,
+        searchCalls: 1, completedSearchResults: 1, searchResultJobCount: 1, searchResultJobId: ids.jobId,
+        verificationStatus: "passed", verificationCriterionStatus: "passed", reservationRows: 1,
         reservationState: "terminal", reservationStatus: "completed" }])
 
       const binding = await pool!.query<{ waitId: string; stepId: string; inputThroughSequence: string; outcomeDigest: string; contextDigest: string }>(`SELECT "waitId", "stepId",

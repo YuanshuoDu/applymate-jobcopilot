@@ -125,7 +125,8 @@ export async function authorizePendingRootTaskGraphPlanChild(client: Queryable, 
     || expected.role !== input.role || expected.taskType !== input.taskType || expected.snapshotNode.goal !== input.goal || expected.status !== input.status) {
     revoke(authority, context); invalid()
   }
-  const actualPolicy = taskGraphChildStepReservationPolicy(expected.snapshotNode.templateId, { role: input.role, taskType: input.taskType, allowedActions: input.allowedActions })
+  const actualPolicy = taskGraphChildStepReservationPolicy(expected.snapshotNode.templateId,
+    { role: input.role, taskType: input.taskType, allowedActions: input.allowedActions }, expected.snapshotNode)
   if (actualPolicy !== (expected.stepPolicy ?? null)
     || input.role === "scout" && input.taskType === "job_discovery" && input.allowedActions.includes("jobs.search")
       && actualPolicy !== CHILD_STEP_RESERVATION_POLICY) { revoke(authority, context); invalid() }
@@ -152,7 +153,7 @@ export async function recordPendingRootTaskGraphPlanChild(client: Queryable, aut
   const created = row(result.rows[0])
   if (result.rows.length !== 1 || created?.id !== taskId || taskGraphChildStepReservationPolicy(expected?.snapshotNode.templateId ?? "", {
     role: String(created?.role), taskType: String(created?.taskType), allowedActions: Array.isArray(created?.allowedActions) ? created.allowedActions as string[] : [],
-  }) !== (expected?.stepPolicy ?? null)) { revoke(authority, context); invalid() }
+  }, expected?.snapshotNode) !== (expected?.stepPolicy ?? null)) { revoke(authority, context); invalid() }
   context.created.set(key, taskId); context.pendingNodeKey = null
 }
 

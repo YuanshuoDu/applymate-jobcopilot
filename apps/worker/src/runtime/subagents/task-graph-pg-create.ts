@@ -161,7 +161,7 @@ export async function createGraphTasks(client: Queryable, input: TaskGraphSchedu
       execution: { stepId: input.scope.stepId!, turnLeaseOwner: input.scope.turnLeaseOwner, turnLeaseVersion: input.scope.turnLeaseVersion, parentLeaseOwner: input.scope.parentLeaseOwner, parentAttemptCount: input.scope.parentAttemptCount },
       expectedRevision: 0, fingerprint: pendingPlanFingerprint!, nodes: pendingPlanSnapshot.nodes.map(node => {
         const { taskId: _taskId, ...snapshotNode } = node
-        const template = input.templates[node.templateId]!, stepPolicy = taskGraphChildStepReservationPolicy(node.templateId, template)
+        const template = input.templates[node.templateId]!, stepPolicy = taskGraphChildStepReservationPolicy(node.templateId, template, node)
         if (template.role === "scout" && template.taskType === "job_discovery" && template.allowedActions.includes("jobs.search")
           && stepPolicy !== CHILD_STEP_RESERVATION_POLICY) {
           throw new Error("root_child_step_reservation_contract_unsupported")
