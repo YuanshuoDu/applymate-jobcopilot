@@ -93,11 +93,6 @@ type Fixture = {
   siblingTaskId?: string; siblingOwnerId?: string
   policy: SubagentPolicy; taskStore: PgSubagentTaskStore
 }
-type RetryClaimIdentityRow = Readonly<{
-  sessionMatches: unknown; turnMatches: unknown; rootMatches: unknown; childMatches: unknown; ownerClear: unknown
-  waitIdRows: unknown; waitScopeRows: unknown; waitRootLinked: unknown; waitStatus: unknown
-  childStatus: unknown; attemptCount: unknown; reservationRows: unknown
-}>
 type BoundRootBudgetCandidate = Readonly<{
   binding: Awaited<ReturnType<NonNullable<ReturnType<typeof createPgTurnEngineStore>["bindRootBudgetWakeCandidate"]>>>
   context: StepContext
@@ -156,10 +151,6 @@ describePg("Root budget Wait production transactions on disposable PostgreSQL", 
   })
 
   it("fails a retry whose exact fresh reservation no longer fits and wakes Root with the durable budget reason", withRootChildStepBudgetEnabled(async () => {
-    expect(safeRetryClaimErrorCategory(Object.assign(new Error("private database detail"), {
-      code: "23503", constraint: "agent_root_budget_waits_root_task_turn_session_fkey", table: "agent_root_budget_waits",
-    }))).toBe("db=foreign_key;constraint=root_wait_root_scope;table=root_budget_waits")
-    expect(safeRetryClaimErrorCategory(new Error("private database detail"))).not.toContain("private")
     fixture = await createWaitFixture(pool!, { maxSteps: 7, includeAnalyst: true })
     const scout = await fixture.taskStore.get(fixture.childTaskId, fixture.sessionId)
     if (!scout || scout.status !== "running" || !fixture.siblingTaskId || !fixture.siblingOwnerId) throw new Error("Retry witness child leases are incomplete")
@@ -193,16 +184,8 @@ describePg("Root budget Wait production transactions on disposable PostgreSQL", 
     await pool!.query(`UPDATE "sub_agent_tasks" SET "nextAttemptAt" = clock_timestamp() - INTERVAL '1 millisecond'
       WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "rootTaskId" = $4
         AND "status" = 'queued' AND "attemptCount" = 1`, [fixture.childTaskId, fixture.sessionId, fixture.turnId, fixture.rootTaskId])
-    const retryClaim = { taskId: fixture.childTaskId, sessionId: fixture.sessionId,
-      ownerId: `${fixture.childOwnerId}-retry`, policy: fixture.policy, now: new Date() }
-    const claimIdentityBefore = await safeRetryClaimIdentity(pool!, fixture)
-    let claimResult: Awaited<ReturnType<typeof fixture.taskStore.claim>>
-    try { claimResult = await fixture.taskStore.claim(retryClaim) }
-    catch (error: unknown) {
-      const claimIdentityAfter = await safeRetryClaimIdentity(pool!, fixture)
-      throw new Error(`root_budget_retry_claim_failure; ${safeRetryClaimErrorCategory(error)}; before=${claimIdentityBefore}; after=${claimIdentityAfter}`)
-    }
-    expect(claimResult).toBeNull()
+    await expect(fixture.taskStore.claim({ taskId: fixture.childTaskId, sessionId: fixture.sessionId,
+      ownerId: `${fixture.childOwnerId}-retry`, policy: fixture.policy, now: new Date() })).resolves.toBeNull()
     const failed = await pool!.query<{ status: string; failureReason: string | null; completedAt: Date | null }>(`SELECT "status", "failureReason", "completedAt"
       FROM "sub_agent_tasks" WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "rootTaskId" = $4`,
     [fixture.childTaskId, fixture.sessionId, fixture.turnId, fixture.rootTaskId])
@@ -1135,67 +1118,6 @@ async function readWaitStatus(database: Pool, value: Fixture): Promise<string> {
     WHERE "id" = $1 AND "userId" = $2 AND "sessionId" = $3 AND "turnId" = $4 AND "rootTaskId" = $5`,
   [value.waitId, value.userId, value.sessionId, value.turnId, value.rootTaskId])
   return result.rows[0]?.status ?? "missing"
-}
-function safeClaimBoolean(value: unknown): string { return value === true ? "yes" : value === false ? "no" : "unknown" }
-function safeClaimCount(value: unknown): string {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= 100 ? String(value) : "many"
-}
-function safeClaimStatus(value: unknown): string {
-  return typeof value === "string" && ["queued", "running", "waiting", "completed", "failed", "cancelled", "interrupted"].includes(value)
-    ? value : "other"
-}
-function safeRetryClaimErrorCategory(error: unknown): string {
-  if (!error || typeof error !== "object") return "db=unknown;constraint=other;table=other"
-  const record = error as Record<string, unknown>
-  const code = record.code
-  const dbCode = code === "23503" ? "foreign_key" : code === "23505" ? "unique"
-    : code === "23514" ? "check" : code === "40001" ? "serialization"
-      : code === "40P01" ? "deadlock" : code === "55P03" ? "lock_unavailable"
-        : code === "57014" ? "query_cancelled" : "other"
-  const constraint = record.constraint === "agent_root_budget_waits_root_task_turn_session_fkey" ? "root_wait_root_scope" : "other"
-  const table = record.table === "agent_root_budget_waits" ? "root_budget_waits"
-    : record.table === "sub_agent_tasks" ? "sub_agent_tasks" : "other"
-  return `db=${dbCode};constraint=${constraint};table=${table}`
-}
-async function safeRetryClaimIdentity(database: Pool, value: Fixture): Promise<string> {
-  try {
-    const result = await database.query<RetryClaimIdentityRow>(`SELECT
-      EXISTS (SELECT 1 FROM "agent_sessions" AS session WHERE session."id" = $1 AND session."userId" = $2) AS "sessionMatches",
-      EXISTS (SELECT 1 FROM "agent_turns" AS turn WHERE turn."id" = $3 AND turn."sessionId" = $1
-        AND turn."userId" = $2 AND turn."rootTaskId" = $4) AS "turnMatches",
-      EXISTS (SELECT 1 FROM "sub_agent_tasks" AS root WHERE root."id" = $4 AND root."sessionId" = $1
-        AND root."turnId" = $3 AND root."rootTaskId" = $4 AND root."parentTaskId" IS NULL) AS "rootMatches",
-      EXISTS (SELECT 1 FROM "sub_agent_tasks" AS child WHERE child."id" = $5 AND child."sessionId" = $1
-        AND child."turnId" = $3 AND child."rootTaskId" = $4 AND child."parentTaskId" = $4
-        AND child."role" = 'scout' AND child."taskType" = 'job_discovery') AS "childMatches",
-      EXISTS (SELECT 1 FROM "sub_agent_tasks" AS child WHERE child."id" = $5 AND child."sessionId" = $1
-        AND child."turnId" = $3 AND child."rootTaskId" = $4 AND child."leaseOwner" IS NULL
-        AND child."leaseExpiresAt" IS NULL) AS "ownerClear",
-      (SELECT COUNT(*)::int FROM "agent_root_budget_waits" AS wait WHERE wait."id" = $6) AS "waitIdRows",
-      (SELECT COUNT(*)::int FROM "agent_root_budget_waits" AS wait WHERE wait."id" = $6 AND wait."userId" = $2
-        AND wait."sessionId" = $1 AND wait."turnId" = $3 AND wait."rootTaskId" = $4) AS "waitScopeRows",
-      EXISTS (SELECT 1 FROM "agent_root_budget_waits" AS wait JOIN "sub_agent_tasks" AS root
-        ON root."id" = wait."rootTaskId" AND root."sessionId" = wait."sessionId" AND root."turnId" = wait."turnId"
-        WHERE wait."id" = $6 AND wait."userId" = $2 AND wait."sessionId" = $1 AND wait."turnId" = $3
-          AND wait."rootTaskId" = $4 AND root."id" = $4 AND root."parentTaskId" IS NULL) AS "waitRootLinked",
-      (SELECT wait."status" FROM "agent_root_budget_waits" AS wait WHERE wait."id" = $6 AND wait."userId" = $2
-        AND wait."sessionId" = $1 AND wait."turnId" = $3 AND wait."rootTaskId" = $4 LIMIT 1) AS "waitStatus",
-      (SELECT child."status" FROM "sub_agent_tasks" AS child WHERE child."id" = $5 AND child."sessionId" = $1
-        AND child."turnId" = $3 AND child."rootTaskId" = $4 LIMIT 1) AS "childStatus",
-      (SELECT child."attemptCount" FROM "sub_agent_tasks" AS child WHERE child."id" = $5 AND child."sessionId" = $1
-        AND child."turnId" = $3 AND child."rootTaskId" = $4 LIMIT 1) AS "attemptCount",
-      (SELECT COUNT(*)::int FROM "agent_child_step_reservations" AS reservation WHERE reservation."sessionId" = $1
-        AND reservation."turnId" = $3 AND reservation."rootTaskId" = $4 AND reservation."taskId" = $5) AS "reservationRows"`,
-    [value.sessionId, value.userId, value.turnId, value.rootTaskId, value.childTaskId, value.waitId])
-    const row = result.rows[0]
-    if (!row) return "unavailable"
-    return `sessionOwner=${safeClaimBoolean(row.sessionMatches)};turnRoot=${safeClaimBoolean(row.turnMatches)}`
-      + `;root=${safeClaimBoolean(row.rootMatches)};child=${safeClaimBoolean(row.childMatches)}`
-      + `;ownerClear=${safeClaimBoolean(row.ownerClear)};waitIdRows=${safeClaimCount(row.waitIdRows)}`
-      + `;waitScopeRows=${safeClaimCount(row.waitScopeRows)};waitRootLinked=${safeClaimBoolean(row.waitRootLinked)}`
-      + `;wait=${safeClaimStatus(row.waitStatus)};child=${safeClaimStatus(row.childStatus)}/${safeClaimCount(row.attemptCount)}`
-      + `;reservations=${safeClaimCount(row.reservationRows)}`
-  } catch { return "unavailable" }
 }
 async function readTurnStatus(database: Pool, turnId: string): Promise<string> {
   const result = await database.query<{ status: string }>(`SELECT "status" FROM "agent_turns" WHERE "id" = $1`, [turnId])

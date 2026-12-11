@@ -23,7 +23,7 @@ export async function admitQueuedChildRetryOrFail(client: Queryable, input: Chil
   })
   if (!graph || "blocked" in graph) throw new Error("child_retry_budget_graph_transition_unavailable")
   const failed = await client.query(`UPDATE "sub_agent_tasks" AS task SET "status" = 'failed',
-      "failureReason" = $8, "nextAttemptAt" = NULL, "completedAt" = $9, "updatedAt" = $9
+      "failureReason" = $7, "nextAttemptAt" = NULL, "completedAt" = $8, "updatedAt" = $8
     WHERE task."id" = $1 AND task."sessionId" = $2 AND task."turnId" = $3 AND task."rootTaskId" = $4
       AND task."parentTaskId" = $4 AND task."role" = 'scout' AND task."taskType" = 'job_discovery'
       AND task."status" = 'queued' AND task."attemptCount" = $5 AND task."maxAttempts" > $5

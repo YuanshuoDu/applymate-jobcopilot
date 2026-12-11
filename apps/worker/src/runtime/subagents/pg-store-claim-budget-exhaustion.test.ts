@@ -55,6 +55,10 @@ describe("budget rejected child retry terminalization", () => {
     expect(sql).toContain('task."status" = \'queued\' AND task."attemptCount" = $5 AND task."maxAttempts" > $5')
     expect(sql).toContain('task."leaseOwner" IS NULL AND task."leaseExpiresAt" IS NULL')
     expect(sql).toContain('AND turn."userId" = $6 AND turn."rootTaskId" = $4')
+    expect(sql).toContain('"failureReason" = $7')
+    expect(sql).toContain('"completedAt" = $8, "updatedAt" = $8')
+    const placeholders = [...new Set([...sql.matchAll(/\$(\d+)/g)].map(match => Number(match[1])))].sort((a, b) => a - b)
+    expect(placeholders).toEqual(Array.from({ length: params?.length ?? 0 }, (_, index) => index + 1))
     expect(params).toEqual([input.taskId, input.sessionId, input.turnId, input.rootTaskId, input.attemptCount,
       input.userId, TASK_GRAPH_SHARED_STEP_BUDGET_FAILURE_REASON, input.now])
     expect(lifecycle.deleteDispatch).toHaveBeenCalledWith(fake.client, input.sessionId, input.taskId)
