@@ -328,6 +328,10 @@ describeWithPostgres("Turn dispatch and claim lock order on disposable PostgreSQ
   }, 20_000)
 
   it("re-arms a published queued Turn behind the Session-first dispatch lock without taking the Turn lock first", async () => {
+    const quarantinedSessionId = `repair-quarantine-session-${randomUUID()}`
+    const quarantinedTurnId = `repair-quarantine-turn-${randomUUID()}`
+    const quarantinedDispatchId = `repair-quarantine-dispatch-${randomUUID()}`
+    const quarantinedUserId = `repair-quarantine-user-${randomUUID()}`
     const sessionId = `repair-session-${randomUUID()}`
     const turnId = `repair-turn-${randomUUID()}`
     const userId = `repair-user-${randomUUID()}`
@@ -335,6 +339,27 @@ describeWithPostgres("Turn dispatch and claim lock order on disposable PostgreSQ
     const payload: TurnJobPayload = { turnId, sessionId, ownerId: "recovery" }
     const repairApp = `${appPrefix}_repair`
     const dispatchApp = `${appPrefix}_persist`
+    const quarantinedPayload: TurnJobPayload = {
+      turnId: quarantinedTurnId, sessionId: quarantinedSessionId, ownerId: "quarantined-owner",
+    }
+    await pool.query(`INSERT INTO "${schema}"."agent_sessions" ("id", "userId", "status") VALUES ($1, $2, 'running')`, [quarantinedSessionId, quarantinedUserId])
+    await pool.query(`INSERT INTO "${schema}"."agent_turns" ("id", "sessionId", "userId", "source", "executionMode", "createdAt")
+      VALUES ($1, $2, $3, 'user', NULL, now() - interval '1 minute')`, [quarantinedTurnId, quarantinedSessionId, quarantinedUserId])
+    await pool.query(
+      `INSERT INTO "${schema}"."agent_outbox" ("id", "topic", "aggregateId", "idempotencyKey", "payload", "publishedAt", "lastError", "attemptCount")
+       VALUES ($1, $2, $3, $4, $5::jsonb, now(), $6, 1)`,
+      [quarantinedDispatchId, TURN_DISPATCH_TOPIC, quarantinedSessionId, turnDispatchKey(quarantinedTurnId), JSON.stringify(quarantinedPayload), TURN_DISPATCH_LINEAGE_ERROR],
+    )
+    const quarantinedBefore = await pool.query<{
+      id: string; topic: string; aggregateId: string; idempotencyKey: string; payload: string
+      publishedAt: string; lastError: string; attemptCount: number; createdAt: string
+    }>(
+      `SELECT "id", "topic", "aggregateId", "idempotencyKey", "payload"::text AS "payload",
+              "publishedAt"::text AS "publishedAt", "lastError", "attemptCount", "createdAt"::text AS "createdAt"
+       FROM "${schema}"."agent_outbox" WHERE "id" = $1`,
+      [quarantinedDispatchId],
+    )
+    expect(quarantinedBefore.rows).toHaveLength(1)
     await pool.query(`INSERT INTO "${schema}"."agent_sessions" ("id", "userId", "status") VALUES ($1, $2, 'running')`, [sessionId, userId])
     await pool.query(`INSERT INTO "${schema}"."agent_turns" ("id", "sessionId", "userId", "source", "executionMode", "status") VALUES ($1, $2, $3, 'user', NULL, 'queued')`, [turnId, sessionId, userId])
     await pool.query(
@@ -345,9 +370,11 @@ describeWithPostgres("Turn dispatch and claim lock order on disposable PostgreSQ
 
     const repairProbeStarted = deferred()
     const continueRepair = deferred()
+    const probedJobIds: string[] = []
     const queue: TurnDispatchQueue = {
       add: async () => undefined,
-      getJobState: async () => {
+      getJobState: async jobId => {
+        probedJobIds.push(jobId)
         repairProbeStarted.resolve()
         await continueRepair.promise
         return "unknown"
@@ -387,10 +414,21 @@ describeWithPostgres("Turn dispatch and claim lock order on disposable PostgreSQ
     if (!dispatchPromise) throw new Error("Dispatch did not start")
     await expect(dispatchPromise).resolves.toBeUndefined()
     await expect(repairPromise).resolves.toBe(1)
+    expect(probedJobIds).toEqual([turnJobId(turnId, 2)])
     const repaired = await pool.query<{ attemptCount: number; publishedAt: string | null }>(
       `SELECT "attemptCount", "publishedAt"::text AS "publishedAt" FROM "${schema}"."agent_outbox" WHERE "id" = $1`,
       [dispatchId],
     )
     expect(repaired.rows[0]).toMatchObject({ attemptCount: 4, publishedAt: null })
+    const quarantinedAfter = await pool.query<{
+      id: string; topic: string; aggregateId: string; idempotencyKey: string; payload: string
+      publishedAt: string; lastError: string; attemptCount: number; createdAt: string
+    }>(
+      `SELECT "id", "topic", "aggregateId", "idempotencyKey", "payload"::text AS "payload",
+              "publishedAt"::text AS "publishedAt", "lastError", "attemptCount", "createdAt"::text AS "createdAt"
+       FROM "${schema}"."agent_outbox" WHERE "id" = $1`,
+      [quarantinedDispatchId],
+    )
+    expect(quarantinedAfter.rows).toEqual(quarantinedBefore.rows)
   }, 15_000)
 })

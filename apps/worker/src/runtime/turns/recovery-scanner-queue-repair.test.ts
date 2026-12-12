@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest"
 import type { LeasePool } from "./lease.js"
 import { dispatchPendingTurnOutbox } from "./recovery-scanner-delivery.js"
 import { ensureQueuedTurnDispatches } from "./recovery-scanner-queue-repair.js"
-import { attachTurnDispatchStateProbe, turnJobId, type TurnDispatchQueue } from "./recovery-scanner-common.js"
+import { TURN_DISPATCH_LINEAGE_ERROR, attachTurnDispatchStateProbe, turnJobId, type TurnDispatchQueue } from "./recovery-scanner-common.js"
 
 type DispatchState = {
   id: string
@@ -68,6 +68,7 @@ function fixture(initial: DispatchState | null = {
         const matchesSnapshot = dispatch !== null && dispatch.id === params?.[1]
           && dispatch.attemptCount === params?.[5]
           && dispatch.publishedAt === params?.[6]
+          && dispatch.lastError === null
         if (dispatch && matchesSnapshot) {
           state.dispatch = {
             ...dispatch,
@@ -209,6 +210,31 @@ describe("queued Turn dispatch repair", () => {
     expect(fake.client.query.mock.calls.some(([sql]) => String(sql).includes('UPDATE "agent_outbox" AS dispatch'))).toBe(false)
     expect(fake.state.dispatch).toMatchObject({ attemptCount: 3, publishedAt: "2026-09-24 01:00:00.123456+00" })
   })
+
+  it.each([TURN_DISPATCH_LINEAGE_ERROR, "unrecognized_dispatch_error"] as const)(
+    "does not re-arm a published row quarantined after the queue-state probe with %s",
+    async lastError => {
+      const fake = fixture()
+      const queue: TurnDispatchQueue = {
+        add: vi.fn(),
+        getJobState: vi.fn(async () => {
+          if (fake.state.dispatch) fake.state.dispatch = { ...fake.state.dispatch, lastError }
+          return "unknown" as const
+        }),
+      }
+
+      await expect(ensureQueuedTurnDispatches(fake.pool, queue, "recovery_race", 50)).resolves.toBe(0)
+
+      expect(queue.getJobState).toHaveBeenCalledWith(turnKey("turn_1", 2))
+      expect(fake.state.dispatch).toMatchObject({
+        attemptCount: 3,
+        publishedAt: "2026-09-24 01:00:00.123456+00",
+        lastError,
+      })
+      const update = fake.client.query.mock.calls.find(([sql]) => String(sql).includes('UPDATE "agent_outbox" AS dispatch'))
+      expect(update?.[0]).toContain('dispatch."lastError" IS NULL')
+    },
+  )
 
   it("does not re-arm a published row when queue state cannot be inspected", async () => {
     const fake = fixture()
