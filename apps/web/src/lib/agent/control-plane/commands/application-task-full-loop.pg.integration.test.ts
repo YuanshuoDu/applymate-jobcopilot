@@ -981,7 +981,7 @@ const SUBMISSION_ROUTE_STAGES = new Set([
   "continuation_started", "continuation_acknowledged", "continuation_uncertain", "fence_released",
   "request_failed_aborted", "request_failed_connection_refused", "request_failed_connection_reset",
   "request_failed_name_resolution", "request_failed_proxy", "request_failed_tls", "request_failed_blocked",
-  "request_failed_network", "request_failed_unknown", "request_failed_other",
+  "request_failed_generic", "request_failed_network", "request_failed_unknown", "request_failed_other",
 ]);
 function submissionRouteStageDiagnostics(child: Pick<Child, "lines"> | undefined): string[] {
   const stages = (child?.lines ?? []).filter(line => line.startsWith(SUBMISSION_ROUTE_STAGE_PREFIX))
@@ -994,8 +994,9 @@ describe("submission route stage diagnostics", () => {
   it("keeps new transport-failure categories while rejecting unknown or oversized observations", () => {
     expect(submissionRouteStageDiagnostics({ lines: [
       `${SUBMISSION_ROUTE_STAGE_PREFIX}start_fence_ready`,
+      `${SUBMISSION_ROUTE_STAGE_PREFIX}request_failed_generic`,
       `${SUBMISSION_ROUTE_STAGE_PREFIX}request_failed_connection_refused`,
-    ] })).toEqual(["start_fence_ready", "request_failed_connection_refused"]);
+    ] })).toEqual(["start_fence_ready", "request_failed_generic", "request_failed_connection_refused"]);
     expect(submissionRouteStageDiagnostics({ lines: [`${SUBMISSION_ROUTE_STAGE_PREFIX}unrecognized`] }))
       .toEqual(["invalid_or_ambiguous"]);
     expect(submissionRouteStageDiagnostics({ lines: Array.from({ length: 9 }, () => `${SUBMISSION_ROUTE_STAGE_PREFIX}continuation_started`) }))

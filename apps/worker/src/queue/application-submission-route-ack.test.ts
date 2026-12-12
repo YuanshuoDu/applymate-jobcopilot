@@ -56,15 +56,23 @@ describe("application submission route acknowledgement", () => {
     expect(page.listenerCount("close")).toBe(0);
   });
 
-  it("classifies unlisted Chromium failures without exposing their text", () => {
+  it("distinguishes Chromium's generic failure from other unlisted network errors", () => {
     vi.stubEnv("APPLICATION_TASK_FULL_LOOP_STAGE_OBSERVER_TEST", "true");
     const page = new EventEmitter();
     const target = { failure: () => ({ errorText: "net::ERR_FAILED" }) } as unknown as Request;
     const observe = vi.fn();
     observeSubmissionRequestFailure(page as unknown as Page, target, observe);
     page.emit("requestfailed", target);
-    expect(observe).toHaveBeenCalledExactlyOnceWith("request_failed_network");
+    expect(observe).toHaveBeenCalledExactlyOnceWith("request_failed_generic");
     expect(JSON.stringify(observe.mock.calls)).not.toContain("ERR_FAILED");
+
+    const unknownPage = new EventEmitter();
+    const unknown = { failure: () => ({ errorText: "net::ERR_UNLISTED_TEST" }) } as unknown as Request;
+    const observeUnknown = vi.fn();
+    observeSubmissionRequestFailure(unknownPage as unknown as Page, unknown, observeUnknown);
+    unknownPage.emit("requestfailed", unknown);
+    expect(observeUnknown).toHaveBeenCalledExactlyOnceWith("request_failed_network");
+    expect(JSON.stringify(observeUnknown.mock.calls)).not.toContain("UNLISTED_TEST");
   });
 
   it("does not register request diagnostics when the guarded observer is disabled", () => {
