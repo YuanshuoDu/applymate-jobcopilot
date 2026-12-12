@@ -1,5 +1,6 @@
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
+import { SessionProvider } from 'next-auth/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const api = vi.hoisted(() => ({
@@ -178,9 +179,14 @@ describe('AgentSupervisorPlanView', () => {
     const identity = { sessionId: 'session-1', turnId: 'turn-current', graphItemId: 'graph-tailor', rootTaskId: 'root-tailor', revision: 27 }
     const url = buildObjectiveTailorProgressUrl(identity)
     api.responses.set(url, { data: objectiveTailorProgress(identity), loading: false, error: null, refetch: () => undefined })
-    const html = renderToStaticMarkup(view(undefined, undefined, visibleItems, tasks, turns, {
-      activeTurnId: 'turn-current', activeTurn: { id: 'turn-current', status: 'in_progress' },
-    }))
+    const html = renderToStaticMarkup(<SessionProvider session={{
+      user: { id: 'user-1', name: 'Fixture User', email: 'fixture@example.invalid', image: null, plan: 'free' },
+      expires: '2099-01-01T00:00:00.000Z',
+    }}>
+      {view(undefined, undefined, visibleItems, tasks, turns, {
+        activeTurnId: 'turn-current', activeTurn: { id: 'turn-current', status: 'in_progress' },
+      })}
+    </SessionProvider>)
 
     expect(html).toContain('Objective tailoring progress')
     expect(html).toContain('Scout 1: Completed')
