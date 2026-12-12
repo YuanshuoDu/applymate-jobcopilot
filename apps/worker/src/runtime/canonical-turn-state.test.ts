@@ -66,11 +66,15 @@ function agendaEvent(sequence = "20", patch: Record<string, unknown> = {}, fence
   return { id: `agenda-${sequence}`, type: COGNITIVE_AGENDA_EVENT_TYPE, actor: "system", userId: "user-1", sessionId: "session-1", turnId: "turn-1", taskId: null, sequence, payload: { ...value, ...patch } }
 }
 
-function pool(rows: { turn?: Record<string, unknown>; liveTurnRows?: Record<string, unknown>[]; steps?: Record<string, unknown>[]; items?: Record<string, unknown>[]; questionItems?: Record<string, unknown>[]; inputs?: Record<string, unknown>[]; events?: Record<string, unknown>[]; questionEvents?: Record<string, unknown>[]; planningEvents?: Record<string, unknown>[]; snapshots?: Record<string, unknown>[]; nativeRoots?: Record<string, unknown>[]; candidateRootRows?: Record<string, unknown>[]; historyTurns?: Record<string, unknown>[]; nativeControls?: Record<string, unknown>[]; steerGuard?: unknown; priorTurns?: Record<string, unknown>[]; priorQuestions?: Record<string, unknown>[]; priorCalls?: Record<string, unknown>[]; priorSteps?: Record<string, unknown>[]; priorQuestionEvents?: Record<string, unknown>[] }) {
+function pool(rows: { turn?: Record<string, unknown>; liveTurnRows?: Record<string, unknown>[]; liveTurnChecks?: readonly Record<string, unknown>[][]; steps?: Record<string, unknown>[]; items?: Record<string, unknown>[]; questionItems?: Record<string, unknown>[]; inputs?: Record<string, unknown>[]; events?: Record<string, unknown>[]; questionEvents?: Record<string, unknown>[]; planningEvents?: Record<string, unknown>[]; snapshots?: Record<string, unknown>[]; nativeRoots?: Record<string, unknown>[]; candidateRootRows?: Record<string, unknown>[]; historyTurns?: Record<string, unknown>[]; nativeControls?: Record<string, unknown>[]; steerGuard?: unknown; priorTurns?: Record<string, unknown>[]; priorQuestions?: Record<string, unknown>[]; priorCalls?: Record<string, unknown>[]; priorSteps?: Record<string, unknown>[]; priorQuestionEvents?: Record<string, unknown>[] }) {
+  let liveTurnCheckIndex = 0
   const client = { query: vi.fn(async (sql: string, values?: readonly unknown[]) => {
     if (sql.includes('SELECT EXISTS') && sql.includes('FROM "agent_inputs"')) return { rows: [{ hasSteer: Object.hasOwn(rows, "steerGuard") ? rows.steerGuard : false }], rowCount: 1 }
     if (sql.includes('FROM "sub_agent_tasks" AS candidate_root')) return { rows: rows.candidateRootRows ?? [], rowCount: rows.candidateRootRows?.length ?? 0 }
-    if (sql.includes('AS "leaseLive"') && sql.includes('FROM "agent_turns"')) return { rows: rows.liveTurnRows ?? [{ id: "turn-1", leaseLive: true }], rowCount: (rows.liveTurnRows ?? [{ id: "turn-1" }]).length }
+    if (sql.includes('AS "leaseLive"') && sql.includes('FROM "agent_turns"')) {
+      const liveRows = rows.liveTurnChecks?.[liveTurnCheckIndex++] ?? rows.liveTurnRows ?? [{ id: "turn-1", leaseLive: true }]
+      return { rows: liveRows, rowCount: liveRows.length }
+    }
     if (sql.includes('FROM "sub_agent_tasks" AS root')) return { rows: rows.nativeRoots ?? [], rowCount: rows.nativeRoots?.length ?? 0 }
     if (sql.includes('FROM "agent_turns" AS turn') && sql.includes('JOIN "sub_agent_tasks" AS root')) return { rows: rows.historyTurns ?? [], rowCount: rows.historyTurns?.length ?? 0 }
     if (sql.includes('FROM "sub_agent_tasks" AS task')) return { rows: rows.nativeControls ?? [], rowCount: rows.nativeControls?.length ?? 0 }
@@ -180,17 +184,23 @@ function nativeHistoryControl(goal = "Find jobs", requirement = "Use verified jo
 }
 
 describe("loadCanonicalTurnState", () => {
-  it("rechecks the Turn lease at statement time after acquiring its row lock", async () => {
-    const fake = pool({ turn: { input: { goal: "Continue" }, rootTaskId: null, contextSnapshotId: null,
+  it("rechecks the Turn lease at statement time after acquiring its row lock only when Wait outcomes may be consumed", async () => {
+    const expired = pool({ turn: { input: { goal: "Continue" }, rootTaskId: null, contextSnapshotId: null,
       modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: {} }, liveTurnRows: [{ id: "turn-1", leaseLive: false }] })
-    await expect(loadCanonicalTurnState(fake, lease)).rejects.toThrow("turn_not_owned")
-    const calls = fake.client.query.mock.calls.map(([sql]) => String(sql))
+    await expect(loadCanonicalTurnState(expired, lease, new Date("2026-09-09T12:00:00.000Z"), { consumeWaitOutcomes: true }))
+      .rejects.toThrow("turn_not_owned")
+    const calls = expired.client.query.mock.calls.map(([sql]) => String(sql))
     const lock = calls.findIndex(sql => sql.includes('FROM "agent_turns"') && sql.includes("FOR UPDATE"))
     const live = calls.findIndex(sql => sql.includes('AS "leaseLive"') && sql.includes('FROM "agent_turns"'))
     expect(lock).toBeGreaterThanOrEqual(0)
     expect(live).toBeGreaterThan(lock)
     expect(calls[live]).toContain("clock_timestamp()")
     expect(calls.some(sql => sql.includes('FROM "agent_steps" WHERE "turnId"'))).toBe(false)
+
+    const readOnly = pool({ turn: { input: { goal: "Continue" }, rootTaskId: null, contextSnapshotId: null,
+      modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: {} }, liveTurnRows: [{ id: "turn-1", leaseLive: false }] })
+    await loadCanonicalTurnState(readOnly, lease)
+    expect(readOnly.client.query.mock.calls.some(([sql]) => String(sql).includes('AS "leaseLive"'))).toBe(false)
   })
 
   it("locks the exact candidate Root after Session and Turn but before consuming generic Waits", async () => {
@@ -207,12 +217,20 @@ describe("loadCanonicalTurnState", () => {
       const turn = calls.findIndex(sql => sql.includes('FROM "agent_turns"') && sql.includes("FOR UPDATE"))
       const steps = calls.findIndex(sql => sql.includes('FROM "agent_steps" WHERE "turnId"'))
       const root = calls.findIndex(sql => sql.includes('FROM "sub_agent_tasks" AS candidate_root'))
+      const liveChecks = calls.flatMap((sql, index) => sql.includes('AS "leaseLive"') && sql.includes('FROM "agent_turns"') ? [index] : [])
       const wait = calls.findIndex(sql => sql.includes('FROM "agent_wait_conditions"'))
       expect(session).toBeGreaterThanOrEqual(0)
+      expect(turn).toBeGreaterThanOrEqual(0)
       expect(turn).toBeGreaterThan(session)
+      expect(liveChecks).toHaveLength(2)
+      expect(liveChecks[0]).toBeGreaterThan(turn)
+      expect(liveChecks[0]).toBeLessThan(steps)
       expect(steps).toBeGreaterThan(turn)
       expect(root).toBeGreaterThan(steps)
-      expect(wait).toBeGreaterThan(root)
+      expect(liveChecks[1]).toBeGreaterThan(root)
+      expect(calls[liveChecks[1]]).toContain('"leaseStartedAt" = $7')
+      expect(calls[liveChecks[1]]).toContain("clock_timestamp()")
+      expect(wait).toBeGreaterThan(liveChecks[1]!)
       expect(calls[root]).toContain("FOR UPDATE OF candidate_root")
     } finally {
       if (previousFlag === undefined) delete process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV]
@@ -234,7 +252,36 @@ describe("loadCanonicalTurnState", () => {
       const ordinary = pool({ ...args, steps: [{ id: "root-step:ordinary", taskId: "root-1", ordinal: 3, attempt: 1, status: "queued" }] })
       await loadCanonicalTurnState(ordinary, lease, new Date("2026-09-09T12:00:00.000Z"), { consumeWaitOutcomes: true })
       expect(ordinary.client.query.mock.calls.some(([sql]) => String(sql).includes('FROM "sub_agent_tasks" AS candidate_root'))).toBe(false)
+      expect(ordinary.client.query.mock.calls.some(([sql]) => String(sql).includes('AS "leaseLive"'))).toBe(true)
       expect(ordinary.client.query.mock.calls.some(([sql]) => String(sql).includes('FROM "agent_wait_conditions"'))).toBe(true)
+    } finally {
+      if (previousFlag === undefined) delete process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV]
+      else process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV] = previousFlag
+    }
+  })
+
+  it("rejects an expired candidate Turn after the locked Root check and before Wait consumption", async () => {
+    const previousFlag = process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV]
+    process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV] = "true"
+    try {
+      const expiredAfterRootLock = pool({ turn: { input: { goal: "Continue" }, rootTaskId: "root-1", contextSnapshotId: null,
+        modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: {} },
+        steps: [{ id: "root-budget-wake:candidate", taskId: "root-1", ordinal: 3, attempt: 1, status: "queued" }],
+        candidateRootRows: [{ id: "root-1" }],
+        liveTurnChecks: [[{ id: "turn-1", leaseLive: true }], [{ id: "turn-1", leaseLive: false }]] })
+      await expect(loadCanonicalTurnState(expiredAfterRootLock, lease, new Date("2026-09-09T12:00:00.000Z"), { consumeWaitOutcomes: true }))
+        .rejects.toThrow("root_budget_wait_candidate_root_invalid")
+      const calls = expiredAfterRootLock.client.query.mock.calls.map(([sql]) => String(sql))
+      const turn = calls.findIndex(sql => sql.includes('FROM "agent_turns"') && sql.includes("FOR UPDATE"))
+      const root = calls.findIndex(sql => sql.includes('FROM "sub_agent_tasks" AS candidate_root'))
+      const liveChecks = calls.flatMap((sql, index) => sql.includes('AS "leaseLive"') && sql.includes('FROM "agent_turns"') ? [index] : [])
+      expect(turn).toBeGreaterThanOrEqual(0)
+      expect(liveChecks).toHaveLength(2)
+      expect(liveChecks[0]).toBeGreaterThan(turn)
+      expect(liveChecks[1]).toBeGreaterThan(root)
+      expect(calls[liveChecks[1]]).toContain('"leaseStartedAt" = $7')
+      expect(calls.some(sql => sql.includes('FROM "agent_wait_conditions"'))).toBe(false)
+      expect(calls.some(sql => sql.startsWith('UPDATE "sub_agent_tasks"'))).toBe(false)
     } finally {
       if (previousFlag === undefined) delete process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV]
       else process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV] = previousFlag

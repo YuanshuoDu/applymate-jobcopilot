@@ -109,7 +109,7 @@ export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lea
     )
     const turn = turnResult.rows[0]
     if (!turn) throw new Error("turn_not_owned")
-    if (!await isCanonicalTurnLeaseLiveAfterLock({ client, lease, now })) throw new Error("turn_not_owned")
+    if (options.consumeWaitOutcomes && !await isCanonicalTurnLeaseLiveAfterLock({ client, lease, now })) throw new Error("turn_not_owned")
     const persistedInput = object(turn.input)
     if (Object.hasOwn(persistedInput, "verifiedShortlistSelection")) {
       const intent = object(persistedInput.intent)

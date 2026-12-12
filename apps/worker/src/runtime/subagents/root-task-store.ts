@@ -108,9 +108,10 @@ export function createPgRootTaskStore(pool: PgSubagentPool): RootTaskStore {
                "failureReason" = NULL, "completedAt" = NULL, "updatedAt" = $3,
                "allowedActions" = $4::jsonb
              WHERE "id" = $5 AND "sessionId" = $6 AND "turnId" = $7 AND "rootTaskId" = $5
-               AND "status" IN ('queued', 'retrying', 'waiting', 'waiting_for_user', 'running')`,
+               AND "status" IN ('queued', 'retrying', 'waiting', 'waiting_for_user', 'running') AND $2::timestamptz > clock_timestamp()`,
             [lease.ownerId, currentTurnExpiry, now, json(input.allowedActions, [], "allowed_actions"), existingId, lease.sessionId, lease.turnId],
           )
+          if (rebound.rowCount !== 1 && !await lockAndReadCurrentRootTaskTurnLease({ client, lease, now })) throw new Error("root_turn_not_owned")
           if (rebound.rowCount !== 1) throw new Error("root_task_terminal")
           const current = await client.query<Row>(SELECT_ROOT, [existingId, lease.sessionId, lease.turnId])
           if (!current.rows[0]) throw new Error("root_task_missing")

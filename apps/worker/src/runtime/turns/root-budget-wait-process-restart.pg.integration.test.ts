@@ -1013,7 +1013,7 @@ describe("Root budget disposable queue pause ownership", () => {
     expect(fixtureFailureDiagnostic({ output: ["WORKER_READY one"], errors: [] }))
       .toBe("phase=turn_queue_dispatch; stages=worker_ready_one; category=none; resumeGateStage=none; resumeProofStage=none; stderrLines=0")
     expect(fixtureFailureDiagnostic({ output: [], errors: ["ROOT_WAIT_RESUME_GATE_STAGE proof_accepted"] }))
-      .toBe("phase=bootstrap; stages=none; category=none; resumeGateStage=proof_accepted; resumeProofStage=none; stderrLines=1")
+      .toBe("phase=bootstrap; stages=none; category=none; resumeGateStage=proof_accepted; resumeProofStage=none; stderrLines=1; resumeGateStages=proof_accepted")
     expect(safeWorkerOneWaitFailureCategory(new Error("Timed out at ROOT_WAIT_PERSISTED; private cause"))).toBe("timeout")
     expect(safeWorkerOneWaitFailureCategory(new Error("Fixture exited before ROOT_WAIT_PERSISTED; private cause"))).toBe("worker_exit")
     expect(safeWorkerOneWaitFailureCategory(new Error("private error"))).toBe("other")
@@ -1520,16 +1520,16 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
       await pool!.query(`INSERT INTO "agent_sessions" ("id", "userId", "goal", "status", "source", "updatedAt")
         VALUES ($1, $2, $3, 'running', 'test', CURRENT_TIMESTAMP)`, [sessionId, userId, goal])
       await pool!.query(`INSERT INTO "agent_turns" ("id", "sessionId", "userId", "status", "source", "input", "rootTaskId",
-          "modelProfileSnapshot", "toolPolicySnapshot", "budgetSnapshot", "executionMode", "leaseOwnerId", "leaseVersion", "leaseStartedAt", "leaseExpiresAt")
+          "modelProfileSnapshot", "toolPolicySnapshot", "budgetSnapshot", "executionMode", "leaseOwnerId", "leaseVersion", "leaseStartedAt", "leaseExpiresAt", "updatedAt")
         VALUES ($1, $2, $3, 'in_progress', 'user', jsonb_build_object('goal', $8::text), $4,
-          '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, 'canonical_task_graph', $5, 1, $6, $7)`,
+          '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, 'canonical_task_graph', $5, 1, $6, $7, CURRENT_TIMESTAMP)`,
       [turnId, sessionId, userId, rootTaskId, ownerId, claimNow, expiry, goal])
-      await pool!.query(`INSERT INTO "sub_agent_tasks" ("id", "userId", "sessionId", "turnId", "rootTaskId", "parentTaskId", "path", "depth",
+      await pool!.query(`INSERT INTO "sub_agent_tasks" ("id", "sessionId", "turnId", "rootTaskId", "parentTaskId", "path", "depth",
           "role", "taskType", "status", "goal", "constraints", "successCriteria", "allowedActions", "context", "expectedOutputSchema",
           "attemptCount", "maxAttempts", "leaseOwner", "leaseExpiresAt", "startedAt", "updatedAt")
-        VALUES ($1, $2, $3, $4, $1, NULL, $5, 0, 'orchestrator', 'root', 'running', $6, '[]'::jsonb, '[]'::jsonb,
-          '[]'::jsonb, '{}'::jsonb, '{}'::jsonb, 1, 1, 'previous-owner', $7, $8, CURRENT_TIMESTAMP)`,
-      [rootTaskId, userId, sessionId, turnId, `/${rootTaskId}`, goal, priorRootExpiry, claimNow])
+        VALUES ($1, $2, $3, $1, NULL, $4, 0, 'orchestrator', 'root', 'running', $5, '[]'::jsonb, '[]'::jsonb,
+          '[]'::jsonb, '{}'::jsonb, '{}'::jsonb, 1, 1, 'previous-owner', $6, $7, CURRENT_TIMESTAMP)`,
+      [rootTaskId, sessionId, turnId, `/${rootTaskId}`, goal, priorRootExpiry, claimNow])
 
       await lockClient.query("BEGIN")
       lockOpen = true
@@ -1701,8 +1701,9 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
         WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3`,
       [ids.turnId, ids.sessionId, ids.userId, wait.waitId, candidateId])
       expect(oldLease.rows).toHaveLength(1)
-      expect(oldLease.rows[0]).toMatchObject({ status: "in_progress", leaseOwnerId: `root-budget-worker-two-${workerTwo.pid}`,
-        rootStatus: "running", rootOwner: `root-budget-worker-two-${workerTwo.pid}`, candidateStatus: "queued", waitStatus: "ready", consumedAt: null })
+      const waitDispatchOwner = `root-budget-wait:${wait.waitId}`
+      expect(oldLease.rows[0]).toMatchObject({ status: "in_progress", leaseOwnerId: waitDispatchOwner,
+        rootStatus: "running", rootOwner: waitDispatchOwner, candidateStatus: "queued", waitStatus: "ready", consumedAt: null })
       expect(oldLease.rows[0]?.rootExpiresAt).toEqual(oldLease.rows[0]?.leaseExpiresAt)
 
       if (!workerTwo.pid) throw new Error("Worker two did not expose its owned child PID")
@@ -1717,6 +1718,9 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
       })
       workerTwoFailureSource = workerThree
       await waitForLine(workerThree, "WORKER_READY three", 25_000)
+      if (!workerThree.pid) throw new Error("Worker three did not expose its recovery PID")
+      const recoveryOwner = `root-budget-worker-three-${workerThree.pid}`
+      expect(recoveryOwner).not.toBe(waitDispatchOwner)
       expect(workerThree.output).toContain("ROOT_WAIT_RESUME_DIAGNOSTICS_ACTIVE three")
       await waitForLine(workerThree, "ROOT_WAIT_CANDIDATE_STATE_READY", 100_000)
       await waitForErrorLine(workerThree, "ROOT_WAIT_RESUME_GATE_STAGE proof_accepted", 5_000)
@@ -1742,8 +1746,8 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
         WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3`,
       [ids.turnId, ids.sessionId, ids.userId, wait.waitId, candidateId])
       expect(rebound.rows).toHaveLength(1)
-      expect(rebound.rows[0]).toMatchObject({ status: "in_progress", leaseOwnerId: `root-budget-worker-three-${workerThree.pid}`,
-        rootStatus: "running", rootOwner: `root-budget-worker-three-${workerThree.pid}`, waitStatus: "ready", consumedAt: null,
+      expect(rebound.rows[0]).toMatchObject({ status: "in_progress", leaseOwnerId: recoveryOwner,
+        rootStatus: "running", rootOwner: recoveryOwner, waitStatus: "ready", consumedAt: null,
         candidateStatus: "queued", candidateAttempt: 1, bindingCount: 0, candidateEffectCount: 0 })
       expect(rebound.rows[0]?.leaseVersion).toBeGreaterThan(oldLease.rows[0]!.leaseVersion)
       expect(oldLease.rows[0]!.rootExpiresAt.getTime()).toBeLessThanOrEqual(rebound.rows[0]!.leaseStartedAt.getTime())
@@ -1862,7 +1866,7 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
       const dispatch = await pool!.query<{ count: number; ownerId: string | null }>(`SELECT COUNT(*)::int AS "count", MAX("payload"->>'ownerId') AS "ownerId"
         FROM "agent_outbox" WHERE "aggregateId" = $1 AND "topic" = 'agent.turn.dispatch' AND "idempotencyKey" = $2`,
       [ids.sessionId, `turn-dispatch:${ids.turnId}`])
-      expect(dispatch.rows).toEqual([{ count: 1, ownerId: `root-budget-wait:${wait.waitId}` }])
+      expect(dispatch.rows).toEqual([{ count: 1, ownerId: waitDispatchOwner }])
       const childDispatch = await pool!.query<{ count: number }>(`SELECT COUNT(*)::int AS "count" FROM "agent_outbox"
         WHERE "aggregateId" = $1 AND "topic" = 'agent.subagent.dispatch' AND "idempotencyKey" = $2`,
       [ids.sessionId, `subagent-dispatch:${wait.childTaskId}`])

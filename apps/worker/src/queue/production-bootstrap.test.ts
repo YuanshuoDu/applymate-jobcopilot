@@ -307,6 +307,21 @@ function durableCompositionPool(input: {
           state.turn.leaseExpiresAt !== null && state.turn.leaseExpiresAt.getTime() > queryNow.getTime()
         return response<T>(owned ? [{ ...turnRow(), input: { goal: "Read fixture state" }, contextSnapshotId: null, modelProfileSnapshot: {}, toolPolicySnapshot: { role: "orchestrator", capabilities: ["read", "coordination"] }, budgetSnapshot: { limits: { maxSteps: 5 } } }] : [], owned ? 1 : 0)
       }
+      if (sql.includes('AS "leaseLive"') && sql.includes('FROM "agent_turns"')) {
+        expect(sql).toContain('"id" = $1 AND "sessionId" = $2 AND "userId" = $3')
+        expect(sql).toContain('"leaseOwnerId" = $4')
+        expect(sql).toContain('"leaseVersion" = $5')
+        expect(sql).toContain('"leaseStartedAt" = $7')
+        expect(sql).toContain('GREATEST($6::timestamptz, clock_timestamp())')
+        expect(params.slice(0, 5)).toEqual([state.turn.id, state.turn.sessionId, state.turn.userId, state.turn.leaseOwnerId, state.turn.leaseVersion])
+        expect(params).toHaveLength(7)
+        expect(params[5]).toBeInstanceOf(Date)
+        expect(params[6]).toEqual(state.turn.leaseStartedAt)
+        const queryNow = params[5] instanceof Date ? params[5] : new Date(String(params[5]))
+        const live = state.turn.status === "in_progress" && state.turn.leaseExpiresAt !== null
+          && state.turn.leaseExpiresAt.getTime() > queryNow.getTime()
+        return response<T>(live ? [{ id: state.turn.id, leaseLive: true }] : [], live ? 1 : 0)
+      }
       if (sql.includes('SELECT session."id", session."userId", session."status"')) {
         return response<T>(state.session.status === "running" ? [{ ...state.session }] : [], state.session.status === "running" ? 1 : 0)
       }
