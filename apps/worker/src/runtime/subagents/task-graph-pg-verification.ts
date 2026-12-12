@@ -1,15 +1,18 @@
 import type pg from "pg"
 import { createHash } from "node:crypto"
 import { evaluateTaskGraphVerification, evaluateTaskGraphVerificationWithExactEmptyScoutResult, evaluateTaskGraphVerificationWithReverifiedEmptyAnalyst, evaluateTaskGraphVerificationWithVerifiedEmptyDiscovery, taskGraphVerificationDependencyNodeKeys, taskGraphVerificationRole, TASK_GRAPH_VERIFICATION_EVIDENCE_SCHEMA_VERSION, TASK_GRAPH_VERIFICATION_EVIDENCE_V2_SCHEMA_VERSION, type TaskGraphVerificationContract, type TaskGraphVerificationEvaluation, type TaskGraphVerificationEvidenceProjection, type TaskGraphVerificationReasonCode } from "../planning/task-graph-verification.js"
+import type { TaskGraphVerificationCandidateProjectionV2 } from "../planning/task-graph-verification-cross-node.js"
 import { parseTaskGraphSnapshot, canonicalTaskGraphJson, type StoredTaskGraphNode, type TaskGraphSnapshot } from "./task-graph-snapshot.js"
 import { createObservedEvidenceIndex, hydrateObservedEvidence, parseAndBindStructuredResult } from "./child-evidence.js"
 import { observedJobLocationProjection } from "./child-observed-job-facts.js"
 import { loadTaskGraphVerificationReceipts } from "./task-graph-pg-verification-receipts.js"
 import { taskGraphEvidenceDigest, type TaskGraphVerificationScope } from "./task-graph-pg-verification-receipt-validation.js"
+import { taskGraphJobDescriptionConflict, taskGraphJobDescriptionDependencyNodeKeys, taskGraphJobDescriptionWitnesses, type TaskGraphJobDescriptionWitnesses } from "./task-graph-job-description-proof.js"
 import { TASK_GRAPH_EMPTY_ANALYST_VERIFIER_VERSION, TASK_GRAPH_VERIFIER_VERSION, type TaskGraphVerificationDependencyBinding, type TaskGraphVerificationReport } from "./task-graph-verification-report.js"
 import { validateRoleResult, type AnalystResult } from "./role-results.js"
 import { completedZeroDiscoveryDigest, emptyAnalystCoverageDigest, hasNoCurrentAttemptTaskGraphToolReceipts } from "./task-graph-empty-analyst-proof.js"
 import { objectiveEmptySearchCriterionIds } from "./task-graph-pg-empty-search-shortfall.js"
+import { loadVerifiedPriorScoutDiscoveryReceipts } from "./task-graph-pg-verified-scout-history.js"
 export { TASK_GRAPH_VERIFIER_VERSION } from "./task-graph-verification-report.js"
 export type { TaskGraphVerificationScope } from "./task-graph-pg-verification-receipt-validation.js"
 type Queryable = Pick<pg.PoolClient, "query">
@@ -22,23 +25,36 @@ type VerifyTaskGraphInput = Readonly<{
   structuredResult: unknown
   dependencies?: ReadonlyMap<string, TaskGraphVerificationEvidenceProjection>
   dependencyBindings?: readonly TaskGraphVerificationDependencyBinding[]
+  scoutJobDescriptionWitnesses?: ReadonlyMap<string, TaskGraphJobDescriptionWitnesses>
   graphRevision?: number
   includeObservedLocation?: boolean
 }>
-export type TaskGraphPgVerificationResult = Readonly<{ verified: boolean; report: TaskGraphVerificationReport; evaluation: TaskGraphVerificationEvaluation; projection?: TaskGraphVerificationEvidenceProjection; structuredResult?: unknown; persistDependencyBindings?: boolean }>
+export type TaskGraphPgVerificationResult = Readonly<{
+  verified: boolean
+  report: TaskGraphVerificationReport
+  evaluation: TaskGraphVerificationEvaluation
+  projection?: TaskGraphVerificationEvidenceProjection
+  structuredResult?: unknown
+  jobDescriptionWitnesses?: TaskGraphJobDescriptionWitnesses
+  persistDependencyBindings?: boolean
+  scoutLocationCandidates?: readonly TaskGraphVerificationCandidateProjectionV2[]
+}>
 /** Load canonical call/result receipts in one caller-owned transaction and evaluate the immutable node contract. */
 export async function verifyTaskGraphNodeEvidence(client: Queryable, input: VerifyTaskGraphInput): Promise<TaskGraphPgVerificationResult> {
   return verifyTaskGraphEvidenceForStatus(client, input, "running")
 }
 /** Server-only completed-source path; ordinary child verification remains running-only. */
-export async function verifyCompletedTaskGraphNodeEvidence(client: Queryable, input: VerifyTaskGraphInput): Promise<TaskGraphPgVerificationResult> {
-  return verifyTaskGraphEvidenceForStatus(client, input, "completed")
+export async function verifyCompletedTaskGraphNodeEvidence(client: Queryable,
+  input: VerifyTaskGraphInput & { readonly includeScoutLocationCandidates?: true }): Promise<TaskGraphPgVerificationResult> {
+  return verifyTaskGraphEvidenceForStatus(client, input, "completed", input.includeScoutLocationCandidates === true)
 }
 /** Rebuilds provenance for a failed typed task; callers must match its persisted failure report before using the projection. */
 export async function reverifyFailedTaskGraphNodeEvidence(client: Queryable, input: VerifyTaskGraphInput): Promise<TaskGraphPgVerificationResult> {
   return verifyTaskGraphEvidenceForStatus(client, input, "failed")
 }
-async function verifyTaskGraphEvidenceForStatus(client: Queryable, input: VerifyTaskGraphInput, expectedStatus: "running" | "completed" | "failed"): Promise<TaskGraphPgVerificationResult> {
+async function verifyTaskGraphEvidenceForStatus(client: Queryable, input: VerifyTaskGraphInput,
+  expectedStatus: "running" | "completed" | "failed", includeScoutLocationCandidates = false,
+): Promise<TaskGraphPgVerificationResult> {
   let parsedSnapshot: TaskGraphSnapshot
   try { parsedSnapshot = parseTaskGraphSnapshot(input.snapshot) } catch { return unavailable(undefined, "contract_invalid") }
   const storedNode = parsedSnapshot.nodes.find(node => node.taskId === input.scope.taskId)
@@ -48,7 +64,7 @@ async function verifyTaskGraphEvidenceForStatus(client: Queryable, input: Verify
   if (storedNode.verificationDisposition !== "typed" || !contract || !role || contract.role !== role) return unavailable(contract, "contract_invalid")
   const requiresObservedLocation = role === "scout" && (input.includeObservedLocation === true || contract.criteria.some(item => item.check.kind === "candidate_location_in"))
   if (!validScope(input.scope)) return unavailable(contract, "canonical_evidence_invalid")
-  const taskRows = await client.query(`SELECT task."id", task."sessionId", task."turnId", task."rootTaskId", task."parentTaskId", turn."rootTaskId" AS "turnRootTaskId", task."attemptCount", task."status", task."role", task."failureReason", task."result", session."userId" AS "userId", turn."source" AS "turnSource", turn."executionMode" AS "turnExecutionMode", turn."input" AS "turnInput" FROM "sub_agent_tasks" AS task JOIN "agent_sessions" AS session ON session."id" = task."sessionId" JOIN "agent_turns" AS turn ON turn."id" = task."turnId" AND turn."sessionId" = task."sessionId" WHERE task."id" = $1 AND task."sessionId" = $2 AND task."turnId" = $3 AND task."rootTaskId" = $4 AND turn."rootTaskId" = $4 AND task."parentTaskId" = $5 AND session."userId" = $6 AND turn."userId" = $6`,
+  const taskRows = await client.query(`SELECT task."id", task."sessionId", task."turnId", task."rootTaskId", task."parentTaskId", turn."rootTaskId" AS "turnRootTaskId", task."attemptCount", task."status", task."role", task."taskType", task."context", task."allowedActions", task."failureReason", task."result", session."userId" AS "userId", turn."source" AS "turnSource", turn."executionMode" AS "turnExecutionMode", turn."input" AS "turnInput" FROM "sub_agent_tasks" AS task JOIN "agent_sessions" AS session ON session."id" = task."sessionId" JOIN "agent_turns" AS turn ON turn."id" = task."turnId" AND turn."sessionId" = task."sessionId" WHERE task."id" = $1 AND task."sessionId" = $2 AND task."turnId" = $3 AND task."rootTaskId" = $4 AND turn."rootTaskId" = $4 AND task."parentTaskId" = $5 AND session."userId" = $6 AND turn."userId" = $6`,
   [input.scope.taskId, input.scope.sessionId, input.scope.turnId, input.scope.rootTaskId, input.scope.parentTaskId, input.scope.userId])
   const task = taskRows.rows[0] as Row | undefined
   if (!task || task.status !== expectedStatus || task.role !== role || task.turnRootTaskId !== input.scope.rootTaskId || Number(task.attemptCount) !== input.scope.attemptCount
@@ -82,7 +98,12 @@ async function verifyTaskGraphEvidenceForStatus(client: Queryable, input: Verify
       const evidenceDigest = sha256(canonicalJson({ schemaVersion: "agent-harness.v2.task-graph.empty-analyst-receipt.v1", scope: input.scope, scoutDigest: digest, resultDigest, items: [], events: [] }))
       return { verified: evaluation.status === "passed", report: report(evaluation, evidenceDigest, resultDigest), evaluation, projection, structuredResult: emptyAnalyst }
     }
-    const receipts = await loadTaskGraphVerificationReceipts(client, input.scope)
+    const priorScoutReceipts = role === "scout" && hasNonemptyScoutCandidates(input.structuredResult)
+      ? await loadVerifiedPriorScoutDiscoveryReceipts(client, input.scope, storedNode, {
+        role: task.role, taskType: task.taskType, context: task.context, allowedActions: task.allowedActions,
+      })
+      : undefined
+    const receipts = priorScoutReceipts ?? await loadTaskGraphVerificationReceipts(client, input.scope)
     const index = createObservedEvidenceIndex()
     hydrateObservedEvidence(index, receipts.evidenceObservations)
     if (index.conflicts.size > 0) return unavailable(contract, "canonical_evidence_ambiguous")
@@ -91,6 +112,9 @@ async function verifyTaskGraphEvidenceForStatus(client: Queryable, input: Verify
     if (!raw || Buffer.byteLength(raw, "utf8") > MAX_ROLE_RESULT_BYTES) return unavailable(contract, "result_invalid")
     const bound = parseAndBindStructuredResult(raw, role, index)
     if (!bound || bound.status !== "completed") return unavailable(contract, index.entries.size === 0 ? "canonical_evidence_missing" : "result_invalid")
+    const jobDescriptionWitnesses = bound.role === "scout"
+      ? taskGraphJobDescriptionWitnesses(receipts, bound.candidates.map(candidate => candidate.jobId), "scout")
+      : bound.role === "analyst" ? taskGraphJobDescriptionWitnesses(receipts, bound.findings.map(finding => finding.jobId), "analyst") : undefined
     let verifiedEmptyDiscoveryDigest: string | undefined
     let projection: TaskGraphVerificationEvidenceProjection
     if (index.entries.size === 0 && role === "scout" && bound.role === "scout" && bound.candidates.length === 0) {
@@ -105,7 +129,7 @@ async function verifyTaskGraphEvidenceForStatus(client: Queryable, input: Verify
           && objectiveCriterionIds.every(id => evaluation.criteria.some(item => item.criterionId === id && item.status === "failed"))) {
           const resultDigest = taskGraphResultDigest(bound)
           const digest = taskGraphEvidenceDigest(receipts.items, receipts.outcomes, [], resultDigest, receipts.replayReceipts)
-          return { verified: false, report: report(evaluation, digest, resultDigest), evaluation, projection, structuredResult: bound }
+          return { verified: false, report: report(evaluation, digest, resultDigest), evaluation, projection, structuredResult: bound, jobDescriptionWitnesses }
         }
       }
       if (!persistedEmptyScoutResult(task.result, input.structuredResult)) return unavailable(contract, "canonical_evidence_missing")
@@ -129,13 +153,25 @@ async function verifyTaskGraphEvidenceForStatus(client: Queryable, input: Verify
           : { schemaVersion: TASK_GRAPH_VERIFICATION_EVIDENCE_SCHEMA_VERSION, role: "scout", candidates: bound.role === "scout" ? bound.candidates.map(({ jobId, evidenceIds }) => ({ jobId, evidenceIds })) : [], evidenceIds: [...index.entries.values()].map(item => item.id) }
         : { schemaVersion: TASK_GRAPH_VERIFICATION_EVIDENCE_SCHEMA_VERSION, role: "analyst", findings: bound.role === "analyst" ? bound.findings.map(({ jobId, score, evidenceIds }) => ({ jobId, score, evidenceIds })) : [], evidenceIds: [...index.entries.values()].map(item => item.id) }
     }
+    if (role === "analyst" && bound.role === "analyst"
+      && taskGraphJobDescriptionDependencyNodeKeys(contract).length > 0
+      && input.scoutJobDescriptionWitnesses
+      && taskGraphJobDescriptionConflict({ analyst: bound, dependencies: input.dependencies ?? new Map(),
+        requiredScoutNodeKeys: taskGraphJobDescriptionDependencyNodeKeys(contract),
+        scoutWitnesses: input.scoutJobDescriptionWitnesses, analystWitnesses: jobDescriptionWitnesses ?? new Map() })) {
+      return unavailable(contract, "canonical_evidence_ambiguous")
+    }
     const evaluation = verifiedEmptyDiscoveryDigest
       ? evaluateTaskGraphVerificationWithVerifiedEmptyDiscovery(contract, projection, input.dependencies, verifiedEmptyDiscoveryDigest)
       : evaluateTaskGraphVerification(contract, projection, input.dependencies)
     const resultDigest = taskGraphResultDigest(bound)
     const digestEvidenceIds = verifiedEmptyDiscoveryDigest ? [...projection.evidenceIds, `read:source:jobs.discover:${verifiedEmptyDiscoveryDigest}`] : projection.evidenceIds
     const digest = taskGraphEvidenceDigest(receipts.items, receipts.outcomes, digestEvidenceIds, resultDigest, receipts.replayReceipts)
-    return { verified: evaluation.status === "passed", report: report(evaluation, digest, resultDigest), evaluation, projection, structuredResult: bound }
+    const scoutLocationCandidates = includeScoutLocationCandidates && projection.role === "scout" && evaluation.status === "passed"
+      ? projection.candidates.map(({ jobId, evidenceIds }) => ({ jobId, evidenceIds, ...observedJobLocationProjection(index.jobFacts, jobId) }))
+      : undefined
+    return { verified: evaluation.status === "passed", report: report(evaluation, digest, resultDigest), evaluation, projection, structuredResult: bound, jobDescriptionWitnesses,
+      ...(scoutLocationCandidates ? { scoutLocationCandidates } : {}) }
   } catch (error) {
     const reason = error instanceof Error && /ambiguous|duplicate|conflict|replay_uncertain/.test(error.message)
       ? "canonical_evidence_ambiguous" : "canonical_evidence_invalid"
@@ -145,6 +181,10 @@ async function verifyTaskGraphEvidenceForStatus(client: Queryable, input: Verify
 
 function persistedEmptyScoutResult(envelopeValue: unknown, resultValue: unknown): unknown | undefined {
   try { const envelope = record(envelopeValue), parsed = validateRoleResult(resultValue, "scout"); return envelope?.status === "completed" && canonicalJson(envelope.structuredResult) === canonicalJson(resultValue) && parsed.status === "completed" && parsed.candidates.length === 0 && parsed.evidence.length === 0 ? parsed : undefined } catch { return undefined }
+}
+function hasNonemptyScoutCandidates(value: unknown): boolean {
+  const result = record(value)
+  return result?.role === "scout" && Array.isArray(result.candidates) && result.candidates.length > 0
 }
 function persistedStructuredResultMatches(envelopeValue: unknown, resultValue: unknown): boolean {
   const envelope = record(envelopeValue)

@@ -11,6 +11,8 @@ export type { TurnQuestionScheduledChoiceBinding, TurnQuestionScheduledChoiceCon
   TurnQuestionScheduledChoiceReadInput, TurnQuestionScheduledChoiceRecovery, TurnScheduledPrepareChoice } from "./turn-question-scheduled-evidence.js"
 
 export const TURN_QUESTION_INTENT_SCHEMA = "agent-harness.v2.ask-user-intent.v1" as const
+export const OBJECTIVE_ANALYST_LOCATION_PURPOSE = "objective_analyst_location" as const
+export const OBJECTIVE_ANALYST_LOCATION_QUESTION = "Which location should the Analyst focus on?"
 export const TURN_QUESTION_MAX_CHOICES = 6
 export const TURN_QUESTION_MAX_TEXT_BYTES = 2_000
 export const TURN_QUESTION_MAX_CHOICE_BYTES = 200
@@ -21,6 +23,7 @@ export type TurnQuestionIntentEnvelope = {
   readonly stage: "user_input"
   readonly question: string
   readonly options: readonly TurnQuestionChoice[]
+  readonly purpose?: typeof OBJECTIVE_ANALYST_LOCATION_PURPOSE
 }
 export type TurnQuestionStore = {
   stageQuestionUsage(input: TurnQuestionUsageInput): Promise<void>
@@ -68,6 +71,22 @@ export class TurnQuestionStoreError extends Error {
   }
 }
 
+export class TurnQuestionSteeringRefreshRequiredError extends Error {
+  readonly code = "steering_changed_before_question_wait"
+  constructor() {
+    super("Accepted steering changed after the question model context was built")
+    this.name = "TurnQuestionSteeringRefreshRequiredError"
+  }
+}
+
+export class TurnQuestionSteeringRefreshCommittedError extends Error {
+  readonly code = "steering_changed_before_question_wait"
+  constructor() {
+    super("Accepted steering was preserved; reload the Turn before replanning")
+    this.name = "TurnQuestionSteeringRefreshCommittedError"
+  }
+}
+
 export type TurnQuestionRecovery =
   | { readonly status: "none" }
   | { readonly status: "replayable"; readonly stepId: string; readonly toolCallId: string; readonly callItemId: string; readonly intent: TurnQuestionIntentEnvelope }
@@ -103,9 +122,19 @@ function choices(value: unknown): TurnQuestionChoice[] | null {
   }
   return result
 }
-/** Normalize only the model-facing question and optional choice list. */
+function objectiveLocationIntent(): TurnQuestionIntentEnvelope {
+  return { schemaVersion: TURN_QUESTION_INTENT_SCHEMA, kind: "user_question", stage: "user_input",
+    question: OBJECTIVE_ANALYST_LOCATION_QUESTION, options: [], purpose: OBJECTIVE_ANALYST_LOCATION_PURPOSE }
+}
+
+/** Normalize either an ordinary question or a request for server-owned Objective choices. */
 export function parseTurnQuestionArguments(value: unknown): TurnQuestionIntentEnvelope | null {
   const row = record(value)
+  if (row && Object.hasOwn(row, "purpose")) {
+    const purpose = Object.getOwnPropertyDescriptor(row, "purpose")
+    return Reflect.ownKeys(row).length === 1 && purpose?.enumerable && purpose.value === OBJECTIVE_ANALYST_LOCATION_PURPOSE
+      ? objectiveLocationIntent() : null
+  }
   if (!row || !(exactKeys(row, ["question", "choices"]) || exactKeys(row, ["question"])) || typeof row.question !== "string") return null
   const question = row.question.trim(), options = choices(row.choices)
   if (!boundedText(question, TURN_QUESTION_MAX_TEXT_BYTES) || !options) return null
@@ -121,6 +150,18 @@ export function isTurnQuestionUsage(value: unknown): value is TurnUsage | null {
 /** Strict parser for the durable, server-generated ask_user tool-result receipt. */
 export function parseTurnQuestionIntentEnvelope(value: unknown): TurnQuestionIntentEnvelope | null {
   const row = record(value)
+  if (row && Object.hasOwn(row, "purpose")) {
+    const expected = objectiveLocationIntent()
+    const fields = Object.getOwnPropertyDescriptors(row)
+    if (Reflect.ownKeys(row).length !== Object.keys(expected).length) return null
+    for (const [key, expectedValue] of Object.entries(expected)) {
+      const field = fields[key]
+      if (!field?.enumerable || !("value" in field)) return null
+      if (key === "options" ? !Array.isArray(field.value) || Reflect.ownKeys(field.value).length !== 1 || field.value.length !== 0
+        : field.value !== expectedValue) return null
+    }
+    return expected
+  }
   if (!row || !exactKeys(row, ["schemaVersion", "kind", "stage", "question", "options"])) return null
   if (row.schemaVersion !== TURN_QUESTION_INTENT_SCHEMA || row.kind !== "user_question" || row.stage !== "user_input"
     || !boundedText(row.question, TURN_QUESTION_MAX_TEXT_BYTES) || !Array.isArray(row.options)

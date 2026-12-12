@@ -1,15 +1,17 @@
 import { createHash } from "node:crypto"
 import type pg from "pg"
+import { ROOT_TASK_HISTORY_CHRONOLOGY_LOCK_NAMESPACE } from "@jobcopilot/shared"
 import type { RepositoryJsonValue } from "@jobcopilot/agent-protocol"
 import { matchesAgentOutboxIdentity, type AgentOutboxIdentity, type AgentOutboxPayload } from "../outbox-identity.js"
 import { TurnEngineError, toRepositoryJson } from "../turns/turn-engine-output.js"
+import { sealRootTerminalChronologyLocator } from "./root-task-history-chronology-locator.js"
 
 export const ROOT_TASK_HISTORY_CHRONOLOGY_WITNESS_EVENT_TYPE = "agent.plan.root_task_history_chronology_witness"
-const WITNESS_SCHEMA = "agent-harness.v2.root-task-history-chronology-witness.v1"
-const LOCK_NAMESPACE = "applymate:root-task-history-chronology:"
+export const ROOT_TASK_HISTORY_CHRONOLOGY_WITNESS_SCHEMA_VERSION = "agent-harness.v2.root-task-history-chronology-witness.v1"
 const SAFE_ERROR = "Root task history chronology could not be verified; start a new Turn."
 const MAX_XID8 = (1n << 64n) - 1n
 const TRANSACTION_LOCK = Symbol("root-task-history-chronology-lock")
+const TERMINAL_LOCATOR_RECEIPT = Symbol("root-task-history-terminal-locator-receipt")
 
 export type RootTaskHistoryChronologyBoundary = "turn_start" | "root_terminal"
 export type RootTaskHistoryChronologyOwner = Readonly<{ userId: string; sessionId: string; turnId: string; rootTaskId: string }>
@@ -18,6 +20,15 @@ export type RootTaskHistoryChronologyLock = Readonly<{ userId: string; xid8: str
 export type RootTaskHistoryChronologyWitnessInput = RootTaskHistoryChronologyOwner & Readonly<{
   boundary: RootTaskHistoryChronologyBoundary
   boundaryEventId: string
+}>
+
+export type RootTerminalChronologyScope = RootTaskHistoryChronologyOwner & Readonly<{
+  status: "completed" | "failed" | "interrupted"
+}>
+export type VerifiedRootTerminalChronologyReceipt = RootTerminalChronologyScope & Readonly<{
+  [TERMINAL_LOCATOR_RECEIPT]: true
+  terminalEventId: string
+  witness: RootTaskHistoryChronologyWitness
 }>
 
 type Row = Record<string, unknown>
@@ -131,7 +142,7 @@ function validWitness(row: EventRow, parent: EventRow, input: RootTaskHistoryChr
     || row.actor !== "orchestrator" || row.itemId !== null || row.correlationId !== input.rootTaskId
     || row.causationId !== parent.id || row.idempotencyKey !== key(input) || !sequence(row.sequence)
     || !value || Object.keys(value).sort().join(",") !== "boundary,boundaryEventId,schemaVersion,xid8"
-    || value.schemaVersion !== WITNESS_SCHEMA || value.boundary !== input.boundary
+    || value.schemaVersion !== ROOT_TASK_HISTORY_CHRONOLOGY_WITNESS_SCHEMA_VERSION || value.boundary !== input.boundary
     || value.boundaryEventId !== parent.id || parseRootTaskHistoryChronologyXid8(xid8) === undefined) return undefined
   return xid8 as string
 }
@@ -139,35 +150,64 @@ function validWitness(row: EventRow, parent: EventRow, input: RootTaskHistoryChr
 /** Acquires the lock and captures this transaction's full xid8 before any row lock or write. */
 export async function acquireRootTaskHistoryChronologyLock(client: Queryable, userId: string): Promise<RootTaskHistoryChronologyLock> {
   if (!text(userId)) throw conflict()
-  await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1::text || $2::text, 0))`, [LOCK_NAMESPACE, userId])
+  await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1::text || $2::text, 0))`, [ROOT_TASK_HISTORY_CHRONOLOGY_LOCK_NAMESPACE, userId])
   const result = await client.query<{ xid8: string }>(`SELECT pg_current_xact_id()::text AS "xid8"`)
   const xid8 = result.rows[0]?.xid8
   if (result.rows.length !== 1 || parseRootTaskHistoryChronologyXid8(xid8) === undefined) throw conflict()
   return Object.freeze({ userId, xid8, [TRANSACTION_LOCK]: true as const })
 }
 
-/** Appends a private witness after a new parent boundary was written in this same transaction. */
+export async function assertRootTaskHistoryChronologyTransaction(client: Queryable, userId: string, lock: RootTaskHistoryChronologyLock): Promise<void> {
+  if (!lock || lock[TRANSACTION_LOCK] !== true || lock.userId !== userId || parseRootTaskHistoryChronologyXid8(lock.xid8) === undefined) throw conflict()
+  const current = await client.query<{ xid8: string }>(`SELECT pg_current_xact_id()::text AS "xid8"`)
+  if (current.rows.length !== 1 || current.rows[0]?.xid8 !== lock.xid8) throw conflict()
+}
+
+export async function readVerifiedRootTerminalChronologyReceipt(client: Queryable, scope: RootTerminalChronologyScope,
+  terminalEventId: string): Promise<VerifiedRootTerminalChronologyReceipt | undefined> {
+  const witness = await readRootTaskHistoryChronologyWitness(client,
+    { ...scope, boundary: "root_terminal", boundaryEventId: terminalEventId }, `turn.${scope.status}`)
+  return witness && { ...scope, [TERMINAL_LOCATOR_RECEIPT]: true, terminalEventId, witness }
+}
+
+async function sealTerminalLocator(client: Queryable, input: RootTaskHistoryChronologyWitnessInput, parent: EventRow,
+  newlyAppended?: RootTaskHistoryChronologyWitness): Promise<RootTaskHistoryChronologyWitness> {
+  const status = parent.type === "turn.completed" ? "completed" : parent.type === "turn.failed" ? "failed"
+    : parent.type === "turn.interrupted" ? "interrupted" : undefined
+  const receipt = status && await readVerifiedRootTerminalChronologyReceipt(client, { ...input, status }, parent.id)
+  if (!receipt) throw conflict()
+  const { witness } = receipt
+  if ((newlyAppended && (witness.eventId !== newlyAppended.eventId || witness.xid8 !== newlyAppended.xid8))
+    || await sealRootTerminalChronologyLocator(client, receipt, newlyAppended !== undefined) === "conflict") throw conflict()
+  return witness
+}
+
+/** Appends a private witness within the caller's chronology-locked transaction. */
 export async function appendRootTaskHistoryChronologyWitness(
   client: Queryable, input: RootTaskHistoryChronologyWitnessInput, lock: RootTaskHistoryChronologyLock,
+  options?: Readonly<{ persistTerminalLocator: true }>,
 ): Promise<RootTaskHistoryChronologyWitness> {
   if (!validOwner(input) || !lock || lock[TRANSACTION_LOCK] !== true || lock.userId !== input.userId
     || parseRootTaskHistoryChronologyXid8(lock.xid8) === undefined) throw conflict()
   const parent = await readParent(client, input)
-  const current = await client.query<{ xid8: string }>(`SELECT pg_current_xact_id()::text AS "xid8"`)
-  if (current.rows.length !== 1 || current.rows[0]?.xid8 !== lock.xid8) throw conflict()
+  await assertRootTaskHistoryChronologyTransaction(client, input.userId, lock)
   const xid8 = lock.xid8
   const witnessKey = key(input), eventId = idempotencyId(witnessKey)
+  const writeLocator = options?.persistTerminalLocator === true && input.boundary === "root_terminal"
   const prior = await client.query<EventRow>(`SELECT "id","sessionId","turnId","taskId","sequence","type","actor","itemId",
     "correlationId","causationId","idempotencyKey","payload" FROM "agent_events" WHERE "idempotencyKey"=$1 OR "id"=$2 FOR UPDATE`,
   [witnessKey, eventId])
-  if (prior.rows.length) throw conflict()
+  if (prior.rows.length) {
+    if (writeLocator) return sealTerminalLocator(client, input, parent)
+    throw conflict()
+  }
   await assertNoOrphanOutbox(client, eventId)
   const next = await client.query<{ eventSequence: string | number | bigint }>(`UPDATE "agent_sessions"
     SET "eventSequence"="eventSequence"+1 WHERE "id"=$1 AND "userId"=$2 RETURNING "eventSequence"`,
   [input.sessionId, input.userId])
   const eventSequence = sequence(next.rows[0]?.eventSequence)
   if (!eventSequence) throw conflict()
-  const payload: RepositoryJsonValue = { schemaVersion: WITNESS_SCHEMA, boundary: input.boundary,
+  const payload: RepositoryJsonValue = { schemaVersion: ROOT_TASK_HISTORY_CHRONOLOGY_WITNESS_SCHEMA_VERSION, boundary: input.boundary,
     boundaryEventId: parent.id, xid8 }
   await client.query(`INSERT INTO "agent_events" ("id","sessionId","turnId","itemId","taskId","sequence","type","actor",
     "correlationId","causationId","idempotencyKey","payload") VALUES ($1,$2,$3,NULL,$4,$5,$6,'orchestrator',$4,$7,$8,$9::jsonb)`,
@@ -177,6 +217,7 @@ export async function appendRootTaskHistoryChronologyWitness(
     sequence: eventSequence, type: ROOT_TASK_HISTORY_CHRONOLOGY_WITNESS_EVENT_TYPE, actor: "orchestrator", itemId: null,
     correlationId: input.rootTaskId, causationId: parent.id, idempotencyKey: witnessKey, payload }
   await verifyOutbox(client, await appendOutbox(client, event, payload))
+  if (writeLocator) return sealTerminalLocator(client, input, parent, { eventId, xid8 })
   return { eventId, xid8 }
 }
 async function appendOutbox(client: Queryable, row: EventRow, payload: RepositoryJsonValue): Promise<AgentOutboxIdentity> {
@@ -189,9 +230,11 @@ async function appendOutbox(client: Queryable, row: EventRow, payload: Repositor
 /** Reads only a fully owner-bound witness; a missing legacy witness stays missing. */
 export async function readRootTaskHistoryChronologyWitness(
   client: Queryable, input: RootTaskHistoryChronologyWitnessInput,
+  expectedTerminalType?: `turn.${RootTerminalChronologyScope["status"]}`,
 ): Promise<RootTaskHistoryChronologyWitness | undefined> {
   if (!validOwner(input)) throw conflict()
   const parent = await readParent(client, input), witnessId = idempotencyId(key(input))
+  if (expectedTerminalType && parent.type !== expectedTerminalType) throw conflict()
   const result = await client.query<EventRow>(`SELECT "id","sessionId","turnId","taskId","sequence","type","actor","itemId",
     "correlationId","causationId","idempotencyKey","payload" FROM "agent_events"
     WHERE "idempotencyKey"=$1 OR "id"=$2 FOR SHARE`, [key(input), witnessId])

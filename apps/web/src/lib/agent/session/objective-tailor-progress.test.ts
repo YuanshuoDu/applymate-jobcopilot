@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { PrismaClient } from '@prisma/client'
 import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT } from '@jobcopilot/agent-protocol'
-import { OBJECTIVE_TAILOR_EXECUTION_BUDGET_PROFILE } from '@/lib/agent/control-plane/commands/objective-tailor-execution-budget'
+import { OBJECTIVE_TAILOR_EXECUTION_BUDGET_PROFILE, selectObjectiveTailorExecutionBudgetSnapshot } from '@/lib/agent/control-plane/commands/objective-tailor-execution-budget'
 import { canonicalTaskGraphItemId } from './final-task-graph-source-detail'
 import { readObjectiveTailorProgress } from './objective-tailor-progress'
 
@@ -17,7 +17,7 @@ function node(key: string, taskId: string, templateId: string, dependsOn: string
 }
 
 function fixture(options: { correction?: boolean; reviewerResult?: unknown; foreignChild?: boolean; writerStatus?: string;
-  correctionWriterStatus?: string; correctionReviewerStatus?: string } = {}) {
+  correctionWriterStatus?: string; correctionReviewerStatus?: string; budgetSnapshot?: unknown } = {}) {
   const nodes = [node('scout', 'scout_task', 'scout', [], true), node('analyst', 'analyst_task', 'analyst', ['scout'], true),
     node('writer', 'writer_task', 'cover_letter_writer', ['analyst']), node('reviewer', 'reviewer_task', 'cover_letter_reviewer', ['writer'])]
   const slot: Record<string, unknown> = { slotId: 'tailor-1', sourceAnalystNodeKey: 'analyst', writerNodeKey: 'writer', reviewerNodeKey: 'reviewer' }
@@ -45,7 +45,8 @@ function fixture(options: { correction?: boolean; reviewerResult?: unknown; fore
     agentSession: { findFirst: vi.fn().mockResolvedValue({ id: 'session_1', userId: 'user_1' }) },
     agentTurn: { findFirst: vi.fn().mockResolvedValue({ ...identities, id: 'turn_1', sessionId: 'session_1', userId: 'user_1',
       source: 'user', executionMode: 'canonical_task_graph', status: 'in_progress', input: { intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT },
-      budgetSnapshot: { limits: { maxSteps: 96 }, objectiveTailorProfile: OBJECTIVE_TAILOR_EXECUTION_BUDGET_PROFILE } }) },
+      budgetSnapshot: Object.hasOwn(options, 'budgetSnapshot') ? options.budgetSnapshot
+        : { limits: { maxSteps: 96 }, objectiveTailorProfile: OBJECTIVE_TAILOR_EXECUTION_BUDGET_PROFILE } }) },
     agentItem: { findFirst: vi.fn().mockResolvedValue({ id: graphItemId, sessionId: 'session_1', turnId: 'turn_1', taskId: 'root_1',
       type: 'task_graph', revision: 4, content }) },
     subAgentTask: { findMany: vi.fn().mockResolvedValue(tasks) },
@@ -76,6 +77,42 @@ describe('Objective Tailor progress read model', () => {
       slots: [{ ordinal: 1, phase: 'awaiting_draft' }] })
     const serialized = JSON.stringify(progress)
     expect(serialized).not.toMatch(/scout_task|analyst_task|writer_task|PRIVATE|artifact_1|sha256/)
+  })
+
+  it('accepts the exact producer snapshot with a bounded model output limit', async () => {
+    const budgetSnapshot = selectObjectiveTailorExecutionBudgetSnapshot({ featureFlag: '1', source: 'user',
+      intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, hasSelectedJobBinding: false }, { limits: { maxOutputTokens: 4096 } })
+    expect(budgetSnapshot).toEqual({ limits: { maxSteps: 96, maxOutputTokens: 4096 },
+      objectiveTailorProfile: OBJECTIVE_TAILOR_EXECUTION_BUDGET_PROFILE })
+    const { database } = fixture({ budgetSnapshot })
+    await expect(readObjectiveTailorProgress(database, { ...identities, graphItemId }))
+      .resolves.toMatchObject({ identity: { turnId: 'turn_1', revision: 4 } })
+  })
+
+  it.each([
+    ['string', '4096'], ['null', null], ['negative', -1], ['fraction', 1.5], ['above maximum', 2_147_483_648],
+  ])('rejects a %s model output limit', async (_label, maxOutputTokens) => {
+    const { database, tx } = fixture({ budgetSnapshot: { limits: { maxSteps: 96, maxOutputTokens },
+      objectiveTailorProfile: OBJECTIVE_TAILOR_EXECUTION_BUDGET_PROFILE } })
+    await expect(readObjectiveTailorProgress(database, { ...identities, graphItemId })).resolves.toBeNull()
+    expect(tx.agentItem.findFirst).not.toHaveBeenCalled()
+  })
+
+  it('rejects additional budget fields and accepts the zero and maximum producer limits', async () => {
+    const eligible = { featureFlag: '1', source: 'user' as const, intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT,
+      hasSelectedJobBinding: false }
+    for (const maxOutputTokens of [0, 2_147_483_647]) {
+      const { database } = fixture({ budgetSnapshot: selectObjectiveTailorExecutionBudgetSnapshot(eligible,
+        { limits: { maxOutputTokens } }) })
+      await expect(readObjectiveTailorProgress(database, { ...identities, graphItemId })).resolves.not.toBeNull()
+    }
+    for (const budgetSnapshot of [
+      { limits: { maxSteps: 96, maxOutputTokens: 12, extra: true }, objectiveTailorProfile: OBJECTIVE_TAILOR_EXECUTION_BUDGET_PROFILE },
+      { limits: { maxSteps: 96, maxOutputTokens: 12 }, objectiveTailorProfile: OBJECTIVE_TAILOR_EXECUTION_BUDGET_PROFILE, extra: true },
+    ]) {
+      const { database } = fixture({ budgetSnapshot })
+      await expect(readObjectiveTailorProgress(database, { ...identities, graphItemId })).resolves.toBeNull()
+    }
   })
 
   it('shows revision and correction phases only from a completed needs_revision Reviewer result', async () => {

@@ -18,8 +18,8 @@ import type { ObjectiveTailorWaveCandidateCatalog } from "./subagents/objective-
 import type { TaskGraphReadScope } from "./subagents/task-graph-command-port.js"
 import type { StepContextSnapshot } from "./context/step-context-builder.js"
 import {
-  projectRootTaskGoalCriteria, rootTaskVerificationRequirementsObservation,
-  ROOT_TASK_VERIFICATION_REQUIREMENTS_OBSERVATION_ID, type RootTaskGoalObjective,
+  projectRootTaskGoalCriteria, rootTaskVerificationRequirementsObservation, rootTaskSponsorshipTargetCountryObservation,
+  ROOT_TASK_VERIFICATION_REQUIREMENTS_OBSERVATION_ID, ROOT_TASK_SPONSORSHIP_TARGET_COUNTRY_OBSERVATION_ID, type RootTaskGoalObjective,
 } from "./context/root-task-goal-criteria-context.js"
 import { resolveRootTaskVerificationRequirements } from "./context/root-task-objective.js"
 import { taskGraphObjectiveProgressObservation, TASK_GRAPH_OBJECTIVE_PROGRESS_OBSERVATION_ID } from "./context/task-graph-objective-progress.js"
@@ -35,6 +35,7 @@ import { loadOrCreateDiscoveryPersonaSnapshot } from "./context/discovery-person
 import { discoveryPersonaContextBlocks } from "./context/discovery-persona-context-blocks.js"
 import { TurnEngineError } from "./turns/turn-engine-output.js"
 import { TurnLeaseError } from "./turns/lease.js"
+import { TurnStateRefreshRetryError } from "./turns/turn-execution-question.js"
 
 type ContextBuilder = TurnEngineOptions["contextBuilder"]
 type BaseBuilder = Pick<ContextBuilder, "build"> & {
@@ -66,6 +67,7 @@ type Input = Readonly<{
   /** Explicit adapter for callers that still supply compaction-captured records. Production uses the direct source reader. */
   selectedJobHistoryReader?: SelectedJobHistoryReader
   rootTaskHistoryDirectReader?: DirectRootTaskHistoryReader
+  certifiedObjectiveSnapshot?: boolean | "certified-explicit"
   crossSessionRootTaskHistoryEnabled?: boolean
   objectiveHistoryIndexEnabled?: boolean
   currentRootBudgetReader?: (owner: ExecutionOwnerFence) => Promise<CurrentRootBudgetObservation>
@@ -118,8 +120,15 @@ export function createCanonicalTurnContextBuilder(input: Input): ContextBuilder 
   const directHistoryReader = input.selectedJobMode
     ? input.selectedJobDirectHistoryReader ?? (input.selectedJobHistoryReader ? undefined : createPgDirectSelectedJobHistoryStore(input.pool))
     : undefined
+  const mode = input.certifiedObjectiveSnapshot
+  const explicit = mode === "certified-explicit"
+  if (explicit && (input.baseBuilder || input.rootTaskHistoryDirectReader))
+    throw new TypeError("certified_history_requires_native_runtime_and_cross_session_history")
+  const certified = (mode === true || explicit) && input.crossSessionRootTaskHistoryEnabled === true && !input.baseBuilder
   const rootTaskHistoryReader = input.planningEnabled && !input.selectedJobMode
-    ? input.rootTaskHistoryDirectReader ?? createPgDirectRootTaskHistoryStore(input.pool)
+    ? input.rootTaskHistoryDirectReader ?? (certified
+      ? createPgDirectRootTaskHistoryStore(input.pool, { certifiedObjectiveSnapshot: mode })
+      : createPgDirectRootTaskHistoryStore(input.pool))
     : undefined
   return {
     objectiveProgressGoalRevision: () => input.rootTaskObjective
@@ -160,14 +169,18 @@ export function createCanonicalTurnContextBuilder(input: Input): ContextBuilder 
       const rootTaskGoalCriteria = input.planningEnabled && !input.selectedJobMode && input.rootTaskObjective
         ? projectRootTaskGoalCriteria(input.turnInput, input.rootTaskObjective) : undefined
       const objectiveRequirements = resolveRootTaskVerificationRequirements(input.turnInput)
+      const sponsorshipTargetCountry = input.planningEnabled && !input.selectedJobMode && input.rootTaskObjective
+        ? rootTaskSponsorshipTargetCountryObservation(input.turnInput) : undefined
       let verificationRequirements = input.planningEnabled || input.selectedJobMode
         ? rootTaskVerificationRequirementsObservation(input.turnInput) : undefined
       if (!input.planningEnabled && !input.selectedJobMode && objectiveRequirements.status === "invalid") {
         verificationRequirements = rootTaskVerificationRequirementsObservation(input.turnInput)
       }
       const toolObservations = snapshot.toolObservations.filter(observation => observation.id !== ROOT_TASK_VERIFICATION_REQUIREMENTS_OBSERVATION_ID
+        && observation.id !== ROOT_TASK_SPONSORSHIP_TARGET_COUNTRY_OBSERVATION_ID
         && observation.id !== TASK_GRAPH_OBJECTIVE_PROGRESS_OBSERVATION_ID)
       if (verificationRequirements) toolObservations.push(verificationRequirements)
+      if (sponsorshipTargetCountry) toolObservations.push(sponsorshipTargetCountry)
       const objectiveProgress = taskGraphObjectiveProgressObservation({
         resolution: objectiveRequirements, observations: toolObservations,
         taskGraphRevision: snapshot.taskGraphRevision, rootTaskId: input.rootTaskId,
@@ -189,6 +202,7 @@ export function createCanonicalTurnContextBuilder(input: Input): ContextBuilder 
           }
         } catch (error: unknown) {
           if (error instanceof TurnLeaseError || error instanceof TurnEngineError) throw error
+          throw new TurnStateRefreshRetryError()
         }
       }
       let built: import("./context/step-context-builder.js").StepContext

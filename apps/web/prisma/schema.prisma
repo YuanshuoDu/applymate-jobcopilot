@@ -136,6 +136,7 @@ model User {
   adminReauthGrants           AdminReauthGrant[]
   supportCases                SupportCase[]                @relation("SupportRequester")
   agentToolResultReferences   AgentToolResultReference[]
+  agentToolSourceProofs       AgentToolSourceProof[]
   agentNativeSemanticRejections AgentNativeSemanticRejection[] @relation("AgentNativeSemanticRejectionUser")
   agentWaitConditions         AgentWaitCondition[]
   agentTreeBudgetReservations AgentTreeBudgetReservation[]
@@ -292,6 +293,7 @@ model Job {
   coverLetters         CoverLetter[]
   gmailMessages        GmailMessage[]
   savedRecommendations GmailRecommendation[] @relation("SavedGmailRecommendations")
+  agentToolSourceProofs AgentToolSourceProof[]
 
   @@index([userId, status])
   @@index([userId, createdAt(sort: Desc)])
@@ -1960,6 +1962,7 @@ model AgentSession {
   items              AgentItem[]
   events             AgentEvent[]
   toolResultReferences AgentToolResultReference[]
+  toolSourceProofs     AgentToolSourceProof[]
   artifactVersions     AgentArtifactVersion[]
   waitConditions     AgentWaitCondition[]
   treeBudgetReservations AgentTreeBudgetReservation[]
@@ -2008,6 +2011,9 @@ model AgentTurn {
   objectiveIndexSemanticsVersion Int?
   terminalEventSequence          BigInt?
   terminalEventAt                DateTime?
+  terminalEventId                String? @ignore
+  terminalWitnessEventId         String? @ignore
+  terminalWitnessXid8            Unsupported("xid8")?
   leaseOwnerId         String?
   leaseExpiresAt       DateTime?
   leaseStartedAt       DateTime?
@@ -2026,6 +2032,7 @@ model AgentTurn {
   subAgentTasks   SubAgentTask[]
   mailboxMessages AgentMailboxMessage[]
   toolResultReferences AgentToolResultReference[] @relation("AgentToolResultReferenceTurn")
+  toolSourceProofs AgentToolSourceProof[]
   waitConditions AgentWaitCondition[] @relation("AgentWaitConditionTurn")
   treeBudgetReservations AgentTreeBudgetReservation[] @relation("AgentTreeBudgetReservationTurn")
   rootUsageReservations AgentRootUsageReservation[] @relation("AgentRootUsageReservationTurn")
@@ -2085,6 +2092,7 @@ model AgentStep {
   consumedInputs AgentInput[] @relation("AgentStepConsumedInputs")
   items          AgentItem[]
   toolResultReferences AgentToolResultReference[] @relation("AgentToolResultReferenceStep")
+  toolSourceProofs AgentToolSourceProof[]
   waitConditions AgentWaitCondition[] @relation("AgentWaitConditionStep")
   treeBudgetReservations AgentTreeBudgetReservation[]
   rootUsageReservations AgentRootUsageReservation[]
@@ -2198,6 +2206,7 @@ model AgentItem {
   turn    AgentTurn    @relation(fields: [turnId], references: [id], onDelete: Cascade)
   step    AgentStep?   @relation(fields: [stepId], references: [id], onDelete: SetNull)
   events  AgentEvent[]
+  sourceProofs AgentToolSourceProof[] @relation("AgentToolSourceProofResultItem")
 
   @@index([turnId, stepId, createdAt])
   @@index([sessionId, type, createdAt])
@@ -2297,6 +2306,8 @@ model SubAgentTask {
   mailboxHydrationCheckpointsAsRoot AgentMailboxHydrationCheckpoint[] @relation("AgentMailboxHydrationRootTask")
   mailboxHydrationCheckpointsAsTask AgentMailboxHydrationCheckpoint[] @relation("AgentMailboxHydrationTask")
   toolResultReferences     AgentToolResultReference[] @relation("AgentToolResultReferenceTask")
+  sourceProofsAsRoot       AgentToolSourceProof[] @relation("AgentToolSourceProofRoot")
+  sourceProofsAsTask       AgentToolSourceProof[] @relation("AgentToolSourceProofTask")
   waitConditions           AgentWaitCondition[] @relation("AgentWaitConditionParentTask")
   treeBudgetReservationsAsRoot AgentTreeBudgetReservation[] @relation("AgentTreeBudgetReservationRootTask")
   treeBudgetReservationsAsTask AgentTreeBudgetReservation[] @relation("AgentTreeBudgetReservationTask")
@@ -2471,6 +2482,41 @@ model AgentMailboxHydrationCheckpoint {
   @@index([sessionId, taskId, attempt, createdAt], map: "agent_mb_hydration_session_task_attempt_created_idx")
   @@index([sessionId, rootTaskId, taskId, attempt, stepId, createdAt], map: "agent_mb_hydration_lineage_created_idx")
   @@map("agent_mailbox_hydration_checkpoints")
+}
+
+// Exact source identity for a succeeded Scout jobs.get result. The Worker
+// hashes raw listing material before redaction and writes only its digest.
+model AgentToolSourceProof {
+  id                  String   @id @default(cuid())
+  userId              String
+  sessionId           String
+  turnId              String
+  rootTaskId          String
+  taskId              String
+  attemptCount        Int
+  stepId              String
+  toolCallId          String
+  resultItemId        String
+  resultItemRevision  Int
+  jobId               String
+  proofSchemaVersion  String   @db.VarChar(96)
+  materialDigest      String   @db.VarChar(64)
+  createdAt           DateTime @default(now())
+
+  user       User        @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  session    AgentSession @relation(fields: [sessionId, userId], references: [id, userId], onDelete: Cascade, onUpdate: NoAction)
+  turn       AgentTurn   @relation(fields: [turnId, sessionId, userId], references: [id, sessionId, userId], onDelete: Cascade, onUpdate: NoAction)
+  rootTask   SubAgentTask @relation("AgentToolSourceProofRoot", fields: [rootTaskId, sessionId], references: [id, sessionId], onDelete: Cascade, onUpdate: NoAction)
+  task       SubAgentTask @relation("AgentToolSourceProofTask", fields: [taskId, sessionId], references: [id, sessionId], onDelete: Cascade, onUpdate: NoAction)
+  step       AgentStep  @relation(fields: [stepId, turnId, sessionId], references: [id, turnId, sessionId], onDelete: Cascade, onUpdate: NoAction)
+  resultItem AgentItem  @relation("AgentToolSourceProofResultItem", fields: [resultItemId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  job        Job        @relation(fields: [jobId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@unique([stepId, toolCallId], map: "agent_tool_source_proofs_stepId_toolCallId_key")
+  @@unique([resultItemId, resultItemRevision], map: "agent_tool_source_proofs_resultItemId_revision_key")
+  @@index([userId, sessionId, turnId, rootTaskId, taskId, attemptCount], map: "agent_tool_source_proofs_scope_idx")
+  @@index([jobId], map: "agent_tool_source_proofs_jobId_idx")
+  @@map("agent_tool_source_proofs")
 }
 
 // Private, redacted tool output retained across worker restarts. The Worker

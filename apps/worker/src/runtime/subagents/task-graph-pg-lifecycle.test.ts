@@ -34,6 +34,12 @@ function proposalEventRow(payload: unknown) {
   }
 }
 
+function ownedLegacyLocationPlan(proposal: ReturnType<typeof proposalEventRow>) {
+  const event = { ...proposal, eligible: false, id: "legacy-proposal", sequence: "1",
+    actor: "orchestrator", correlationId: "turn-1", causationId: null }
+  return { rows: [event], rowCount: 1 }
+}
+
 function lifecycleEventRow(event: Record<string, unknown>, revision: number, snapshot: unknown) {
   const itemId = taskGraphItemId("root-1")
   return {
@@ -60,6 +66,7 @@ function fakeGraphClient(status: string, options: { proposalPayloads?: unknown[]
   const client = {
     query: vi.fn(async (sql: string, params?: unknown[]) => {
       if (sql.includes('SELECT task."turnId"')) return { rows: [{ turnId: "turn-1", rootTaskId: "root-1", parentTaskId: "root-1", userId: "user-1" }], rowCount: 1 }
+      if (sql.includes('AS "eligible", plan.*')) return ownedLegacyLocationPlan(proposalRows[0]!)
       if (sql.includes("event.\"payload\"->>'kind' IN ('proposal', 'native_command')")) return { rows: proposalRows, rowCount: proposalRows.length }
       if (sql.includes('SELECT event."type", event."itemId"')) {
         const rows = [...proposalRows, ...(options.lifecycleEvents ?? [])]
@@ -484,6 +491,7 @@ describe("reconcileGraphDependents", () => {
     let sequence = 0
     const query = vi.fn(async (sql: string, values?: unknown[]) => {
       if (sql.includes('SELECT task."turnId"')) return { rows: [{ turnId: scope.turnId, rootTaskId: scope.rootTaskId, parentTaskId: scope.parentTaskId, attemptCount: 0, userId: scope.userId }], rowCount: 1 }
+      if (sql.includes('AS "eligible", plan.*')) return ownedLegacyLocationPlan(proposalRow)
       if (sql.includes("event.\"payload\"->>'kind' IN ('proposal', 'native_command')")) return { rows: [proposalRow], rowCount: 1 }
       if (sql.includes('SELECT item."id"')) return { rows: [{ id: itemId, revision, content: snapshot, createdAt: new Date("2026-09-01T00:00:00.000Z") }], rowCount: 1 }
       if (sql.includes('SELECT task."id", task."status"')) {

@@ -1,7 +1,9 @@
-import { Prisma } from "@prisma/client"
+import { Prisma, type PrismaClient } from "@prisma/client"
+import { hashApprovalNonce } from "@jobcopilot/agent-protocol"
 
 import { ACTIVE_TURN_STATUSES } from "../control-plane/commands/transaction"
 import { ApprovalStoreError, type ApprovalDecision } from "./types"
+import { waitItemId } from "../broker/item-ids"
 
 type Tx = Prisma.TransactionClient
 
@@ -11,6 +13,8 @@ export interface PendingApprovalDecisionInput {
   sessionId: string
   decision: ApprovalDecision
   now: Date
+  receiptFence?: { type: "submit_application"; scopeHash: string; nonceHash: string }
+  rejectSubmitApproval?: boolean
 }
 
 export interface ResolvedApprovalRow {
@@ -97,18 +101,56 @@ export async function resolvePendingApprovalInTransaction(
 ): Promise<ResolvedApprovalRow> {
   const row = await tx.agentApproval.findFirst({
     where: { id: input.id, userId: input.userId, sessionId: input.sessionId },
-    select: { id: true, sessionId: true, taskId: true, userId: true, turnId: true, toolCallId: true, type: true, status: true, scopeHash: true, revision: true, expiresAt: true },
+    select: { id: true, sessionId: true, taskId: true, userId: true, turnId: true, toolCallId: true, type: true, status: true, scopeHash: true, nonceHash: true, revision: true, expiresAt: true },
   })
   if (!row) throw new ApprovalStoreError("approval_not_found", "Approval receipt was not found")
+  if (input.rejectSubmitApproval && input.decision === "approved" && row.type === "submit_application") {
+    throw new ApprovalStoreError("approval_scope_mismatch", "Submission approval must use the application action route")
+  }
+  if (input.receiptFence && (row.type !== input.receiptFence.type || row.scopeHash !== input.receiptFence.scopeHash || row.nonceHash !== input.receiptFence.nonceHash)) {
+    throw new ApprovalStoreError("approval_scope_mismatch", "Approval receipt changed before its decision")
+  }
   const turnId = row.turnId
   if (typeof turnId !== "string" || turnId.length === 0) throw new ApprovalStoreError("approval_integrity_error", "Legacy approval records cannot become scoped receipts")
   if (row.status !== "pending") throw new ApprovalStoreError(row.status === "consumed" ? "approval_already_consumed" : "approval_not_approved", "Approval receipt is no longer pending")
   if (row.expiresAt && row.expiresAt <= input.now) throw new ApprovalStoreError("approval_expired", "Approval receipt has expired")
   await assertApprovalFreshnessInTransaction(tx, { id: row.id, sessionId: row.sessionId, turnId, userId: input.userId })
   const updated = await tx.agentApproval.updateMany({
-    where: { id: input.id, userId: input.userId, sessionId: input.sessionId, status: "pending", turnId, revision: row.revision },
+    where: { id: input.id, userId: input.userId, sessionId: input.sessionId, status: "pending", turnId, revision: row.revision,
+      ...(input.receiptFence ? { type: input.receiptFence.type, scopeHash: input.receiptFence.scopeHash, nonceHash: input.receiptFence.nonceHash } : {}) },
     data: { status: input.decision, decidedAt: input.now },
   })
   if (updated.count !== 1) throw new ApprovalStoreError("approval_not_approved", "Approval receipt resolution raced with another decision")
   return { ...row, turnId }
+}
+
+export async function verifyWorkbenchSubmitReplay(db: PrismaClient, input: { approvalId: string; userId: string; sessionId: string; turnId: string; expectedRevision: number; nonce: string }): Promise<boolean> {
+  const row = await db.agentApproval.findFirst({
+    where: { id: input.approvalId, userId: input.userId, sessionId: input.sessionId, turnId: input.turnId, type: "submit_application", status: { in: ["approved", "consumed"] } },
+    select: { id: true, userId: true, sessionId: true, taskId: true, turnId: true, toolCallId: true, jobId: true, type: true, status: true, title: true, body: true, payload: true, scopeHash: true, nonceHash: true, revision: true, expiresAt: true },
+  })
+  const source = jsonRecord(row?.payload)
+  const taskId = source.applicationTaskId
+  const jobId = source.jobId
+  if (!row || row.userId !== input.userId || row.sessionId !== input.sessionId || row.turnId !== input.turnId
+    || !["approved", "consumed"].includes(row.status) || row.type !== "submit_application"
+    || row.nonceHash !== await hashApprovalNonce(input.nonce) || !row.scopeHash || !row.toolCallId || !row.jobId
+    || !row.taskId || row.taskId !== taskId || row.jobId !== jobId || !row.expiresAt) return false
+  const itemId = waitItemId("approval", input.approvalId)
+  const [item, event] = await Promise.all([
+    db.agentItem.findFirst({ where: { id: itemId, sessionId: input.sessionId, turnId: input.turnId, type: "approval_request", status: "completed", revision: 1 }, select: { content: true } }),
+    db.agentEvent.findFirst({ where: { sessionId: input.sessionId, turnId: input.turnId, itemId, taskId: row.taskId, type: "approval.resolved", actor: "user", correlationId: input.approvalId, causationId: itemId, idempotencyKey: `agent-wait-command:legacy-approval:${input.approvalId}:approved` }, select: { payload: true } }),
+  ])
+  const content = jsonRecord(item?.content)
+  const receipt = jsonRecord(event?.payload)
+  return content.waitKind === "approval" && content.approvalId === row.id && content.toolCallId === row.toolCallId
+    && content.action === row.type && content.title === row.title && content.body === row.body && content.decision === "approved" && content.responseAvailable === true
+    && content.scopeHash === row.scopeHash && content.receiptRevision === row.revision && content.expiresAt === row.expiresAt.toISOString()
+    && receipt.waitKind === "approval" && receipt.waitId === row.id && receipt.itemId === itemId && receipt.turnId === input.turnId
+    && receipt.toolCallId === row.toolCallId && receipt.status === "approved" && receipt.answerAvailable === false
+    && receipt.nextTurnRevision === input.expectedRevision + 1
+}
+
+function jsonRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {}
 }
