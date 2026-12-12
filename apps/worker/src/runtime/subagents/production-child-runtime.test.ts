@@ -9,17 +9,20 @@ import type { SubagentLease } from "./types.js"
 import type { TreeBudgetReservationStore } from "./tree-budget-types.js"
 import type { TurnEngineStore } from "../turns/turn-engine-types.js"
 import type { PublicToolDefinition } from "../tools/types.js"
-import type { ChildToolRuntime } from "./child-executor.js"
+import type { ChildExecutorOptions, ChildToolRuntime } from "./child-executor.js"
 import type { ChildAttemptResume } from "./child-resume.js"
 import type { DurableWaitResume } from "./child-resume-observations.js"
 import { createJobDiscoveryClient, type JobDiscoveryRequest } from "../tools/job-discovery-client.js"
-import { InMemoryArtifactToolStore } from "../tools/artifact-tools.js"
+import { InMemoryArtifactToolStore, type ArtifactToolDraftInput } from "../tools/artifact-tools.js"
 import { hashArtifactContent } from "./artifact-adapters.js"
 import { ROLE_RESULT_SCHEMA } from "./role-results.js"
 import { loadSelectedJobArtifactContext, readSelectedJobSourceDigestWithClient } from "./selected-job-artifact-context.js"
+import { makeScheduledDraftCandidateWitnessV2 } from "./scheduled-draft-candidate-witness.js"
+import { scheduledDraftJobMaterialDigest } from "./scheduled-draft-job-material.js"
 import { materializeTaskGraphDependencyContext } from "./task-graph-dependency-context.js"
 import { buildInteractiveDiscoveryShortlist, requireCurrentOwnerJobs } from "../interactive-discovery-persistence.js"
 import { restoreToolCallState } from "../turns/persisted-tool-call-state.js"
+import { buildChildResumeObservations } from "./child-resume-observations.js"
 import type { ChildMailboxReader } from "./child-context.js"
 import { TASK_GRAPH_SNAPSHOT_VERSION, taskGraphItemId } from "./task-graph-snapshot.js"
 import type { GraphIdentityScope } from "./task-graph-pg-state.js"
@@ -28,8 +31,10 @@ import { SCHEDULED_AUDIT_OUTPUT_SCHEMA, SCHEDULED_AUDIT_ROLE, SCHEDULED_AUDIT_TA
 import { SCHEDULED_POST_GATE_AUDIT_OUTPUT_SCHEMA, SCHEDULED_POST_GATE_AUDIT_ROLE, SCHEDULED_POST_GATE_AUDIT_TASK_TYPE,
   SCHEDULED_POST_GATE_EXECUTE_OUTPUT_SCHEMA, SCHEDULED_POST_GATE_EXECUTE_ROLE, SCHEDULED_POST_GATE_EXECUTE_TASK_TYPE } from "./scheduled-post-gate-contract.js"
 import { NESTED_SCOUT_PROFILE_MARKER } from "./nested-scout-profile.js"
+import { makeObjectiveTailorCandidateSelection, bindObjectiveTailorCandidateWitness } from "./objective-tailor-witness.js"
+import { objectiveTailorNodeKeysForCandidate } from "./objective-task-graph-child-authority.js"
 
-const artifactStoreMock = vi.hoisted(() => ({ current: null as unknown, sourceDigestReader: null as unknown }))
+const artifactStoreMock = vi.hoisted(() => ({ current: null as unknown, sourceDigestReader: null as unknown, draftMaterialAssertion: null as unknown }))
 const applicationFillExecutorMock = vi.hoisted(() => ({
   execute: vi.fn(async (_input: { pool: unknown; lease: unknown }) => ({
     status: "completed" as const, result: { status: "filled_for_user_review" },
@@ -39,6 +44,7 @@ const scheduledGateRuntimeMock = vi.hoisted(() => ({ factory: vi.fn() }))
 const scheduledAuditRuntimeMock = vi.hoisted(() => ({ factory: vi.fn() }))
 const scheduledPostGateRuntimeMock = vi.hoisted(() => ({ factory: vi.fn() }))
 const selectedJobSourceCanary = "APPLYMATE_TRANSIENT_SELECTED_JOB_CANARY"
+const scheduledWriterJobId = "c123456789012345678901234"
 vi.mock("./application-fill-for-review.js", () => ({ executeApplicationFillForReview: applicationFillExecutorMock.execute }))
 vi.mock("./scheduled-gate-child-runtime.js", async importOriginal => ({
   ...await importOriginal<typeof import("./scheduled-gate-child-runtime.js")>(),
@@ -61,6 +67,14 @@ vi.mock("../tools/artifact-tools.js", async importOriginal => {
       return artifactStoreMock.current as import("../tools/artifact-tools.js").ArtifactToolStore
     },
   }
+})
+vi.mock("../tools/artifact-store-pg.js", async importOriginal => {
+  const actual = await importOriginal<typeof import("../tools/artifact-store-pg.js")>()
+  function fixtureStore(...args: unknown[]) {
+    artifactStoreMock.draftMaterialAssertion = args[2]
+    return artifactStoreMock.current
+  }
+  return { ...actual, PgArtifactToolStore: fixtureStore as unknown as typeof actual.PgArtifactToolStore }
 })
 
 afterEach(() => {
@@ -87,6 +101,15 @@ function lease(): SubagentLease {
     result: null, failureReason: null, attemptCount: 1, maxAttempts: 3, leaseOwner: "worker-1",
     leaseExpiresAt: new Date("2026-09-09T12:00:00.000Z"), interruptRequestedAt: null, budgetSnapshot: { subagentPolicy: { maxAttempts: 3 } }, toolPolicySnapshot: {}, ownerId: "worker-1", signal: new AbortController().signal,
   }
+}
+
+function ordinaryAnalystLocationProbe() {
+  const query = vi.fn(async (sql: string) => {
+    if (sql === "BEGIN" || sql === "COMMIT" || sql.startsWith("SELECT set_config")) return { rows: [] }
+    if (sql.includes('AS "objective"')) return { rows: [{ objective: false }] }
+    throw new Error("Ordinary Analyst queried private location proof")
+  })
+  return { query, release: vi.fn() }
 }
 
 function store(): TurnEngineStore {
@@ -171,6 +194,8 @@ type PersistedWriterReviewGraphFixture = Readonly<{
   readonly reviewerResult: unknown
   readonly writerTemplateId?: string
   readonly writerExpectedOutputSchema?: unknown
+  readonly writerAttemptCount?: number
+  readonly writerLeaseOwner?: string
 }>
 
 function persistedWriterReviewGraph(fixture: PersistedWriterReviewGraphFixture) {
@@ -213,7 +238,8 @@ function persistedWriterReviewGraph(fixture: PersistedWriterReviewGraphFixture) 
     ],
     writerLease: {
       id: fixture.writerTaskId, sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1", parentTaskId: "root-1",
-      userId: "user-1", status: "running", role: "writer", leaseOwner: "worker-1", attemptCount: 1,
+      userId: "user-1", status: "running", role: "writer", leaseOwner: fixture.writerLeaseOwner ?? "worker-1",
+      attemptCount: fixture.writerAttemptCount ?? 1,
       interruptRequestedAt: null,
     },
   }
@@ -263,7 +289,7 @@ function selectedJobPool(persistedWriterReview?: PersistedWriterReviewGraphFixtu
     release: vi.fn(),
   } : undefined
   return {
-    query, graphQueries, transactionQueries, tenantScopeUserIds,
+    job, query, graphQueries, transactionQueries, tenantScopeUserIds,
     ...(client ? { connect: async () => client } : {}),
   }
 }
@@ -281,12 +307,19 @@ function legacyInitialWriterPool() {
       graphQueries.push(sql)
       if (/^BEGIN(?:\s|$)/.test(sql) || sql === "COMMIT" || sql === "ROLLBACK") { transactionQueries.push(sql); return { rows: [] } }
       if (sql.includes("set_config('app.user_id', $1, true)")) { transactionQueries.push(sql); tenantScopeUserIds.push(values[0]); return { rows: [] } }
+      if (sql.includes("WITH live AS MATERIALIZED")) return { rows: [] }
       if (sql.includes('FROM "agent_items" AS item') || sql.includes('FROM "agent_events" AS event')) return { rows: [] }
       throw new Error(`unexpected legacy Writer graph query: ${sql}`)
     }),
     release: vi.fn(),
   }
   return { ...base, connect: async () => client, graphQueries, transactionQueries, tenantScopeUserIds }
+}
+
+function scheduledInitialWriterPool(writerTaskId: string) {
+  const pool = initialWriterPool(writerTaskId)
+  pool.job.id = scheduledWriterJobId
+  return pool
 }
 
 const emptyMailboxReader: ChildMailboxReader = { listPendingMessages: async () => [] }
@@ -301,6 +334,29 @@ function jobTask(role: "writer" | "reviewer", context: unknown = { selectedJobPr
     context, expectedOutputSchema: { schemaVersion: ROLE_RESULT_SCHEMA, role },
     toolPolicySnapshot: {},
   }
+}
+
+function scheduledDraftCandidateWitness(jobMaterialDigest: string, jobId = "job-1") {
+  const digest = "a".repeat(64)
+  return makeScheduledDraftCandidateWitnessV2({
+    graphRevision: 3, graphDigest: digest, stableStatusDigest: digest, newlyProposedNodeKeys: [],
+    candidate: { jobId, score: 8 }, sourceAnalystKeys: ["analyst-1"],
+    analysts: [{ nodeKey: "analyst-1", taskId: "analyst-task", attemptCount: 1, resultDigest: digest,
+      evidenceDigest: digest, reportDigest: digest, scouts: [{ nodeKey: "scout-1", taskId: "scout-task", attemptCount: 1,
+        nodeDigest: digest, resultDigest: digest, evidenceDigest: digest, reportDigest: digest }] }],
+    jobMaterialDigest,
+  })
+}
+
+function objectiveTailorChildContext() {
+  const jobId = "f47ac10b-58cc-4372-a567-0e02b2c3d479", scope = taskScope()
+  const selection = makeObjectiveTailorCandidateSelection({ scope, sourceGraphRevision: 1,
+    sourceGraphDigest: "a".repeat(64), sourceStatusDigest: "b".repeat(64), analystProofDigest: "c".repeat(64),
+    candidate: { jobId, score: 8.5, materialDigest: `sha256:${"d".repeat(64)}` }, sourceAnalystKeys: ["analyst-1"] })!
+  const witness = bindObjectiveTailorCandidateWitness(selection, {
+    ...objectiveTailorNodeKeysForCandidate(selection.candidateRef)!, admittedRevision: 2,
+  })!
+  return { jobId, context: { objectiveTailorCandidateMode: true, selectedJobPreparation: { jobId }, objectiveTailorCandidateWitness: witness } }
 }
 
 function privateDraftPolicySnapshot(outcome: "deny" | "require_approval" | "require_user_input") {
@@ -346,15 +402,19 @@ function selectedJobExecutor(input: {
   readonly artifactStore: InMemoryArtifactToolStore
   readonly persistence: ReturnType<typeof recordingStore>
   readonly model: ModelAdapter
-  readonly pool?: ReturnType<typeof selectedJobPool>
+  readonly pool?: Pick<ReturnType<typeof selectedJobPool>, "query">
   readonly mailboxReader?: ChildMailboxReader
+  readonly resumeLoader?: (lease: SubagentLease) => Promise<ChildAttemptResume | undefined>
+  readonly modelRuntimeFactory?: ChildExecutorOptions["modelRuntimeFactory"]
 }) {
   artifactStoreMock.current = input.artifactStore
+  artifactStoreMock.draftMaterialAssertion = null
   const pool = input.pool ?? selectedJobPool()
   const executor = createOptionalProductionChildExecutor({
     enabled: true, pool: pool as never, turnStore: input.persistence.engineStore, treeBudget: budget(),
-    authorizeUsage: async () => ({ outputReservationRequired: false, maxOutputTokens: null, settle: async () => undefined, settleUnknown: async () => undefined }), modelRuntimeFactory: () => input.model,
-    resumeLoader: async () => undefined,
+    authorizeUsage: async () => ({ outputReservationRequired: false, maxOutputTokens: null, settle: async () => undefined, settleUnknown: async () => undefined }),
+    modelRuntimeFactory: input.modelRuntimeFactory ?? (() => input.model),
+    resumeLoader: input.resumeLoader ?? (async () => undefined),
     ...(input.mailboxReader ? { mailboxReader: input.mailboxReader } : {}),
   })
   if (!executor) throw new Error("production selected-job child executor was not created")
@@ -537,35 +597,44 @@ describe("production child runtime", () => {
         return { id: row.id }
       }),
     }
+    let nextMaterializerTransactionId = 1000
     const databaseFixture = {
       job: jobDelegate,
-      $transaction: async <T>(callback: (transaction: Record<string, unknown>) => Promise<T>): Promise<T> => callback({
-        job: jobDelegate,
-        $executeRaw: async () => 1,
-        $executeRawUnsafe: async () => 1,
-        $queryRaw: async <R>(query: { sql: string }): Promise<R> => {
-          const sql = query.sql
-          if (sql.includes('FROM "agent_sessions"')) return [{ id: "session-1", status: "running" }] as R
-          if (sql.includes('FROM "agent_turns"')) return [{
-            id: "turn-1", sessionId: "session-1", userId: ownerUserId, rootTaskId: "root-1", status: "in_progress",
-            source: "automation", input: turnInput,
-          }] as R
-          if (sql.includes('FROM "agent_steps"')) return [{ id: "scout-step" }] as R
-          if (sql.includes("clock_timestamp()")) return [{ status: "running", interruptRequestedAt: null, closedAt: null,
-            leaseOwner: "worker-1", attemptCount: 1, live: true }] as R
-          if (sql.includes('FROM "sub_agent_tasks"') && sql.includes("'scout'")) return [{
-            id: "scout-task", sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1", parentTaskId: "root-1",
-            role: "scout", taskType: "job_discovery", status: "running", interruptRequestedAt: null, closedAt: null,
-            leaseOwner: "worker-1", attemptCount: 1, allowedActions: ["jobs.discover"],
-          }] as R
-          if (sql.includes('FROM "sub_agent_tasks"')) return [{
-            id: "root-1", sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1", parentTaskId: null,
-            role: "orchestrator", taskType: "root", status: "running", interruptRequestedAt: null, closedAt: null,
-            leaseOwner: null, attemptCount: 1, allowedActions: ["agent.plan"],
-          }] as R
-          throw new Error(`unexpected materializer fixture query: ${sql}`)
-        },
-      }),
+      $transaction: async <T>(callback: (transaction: Record<string, unknown>) => Promise<T>): Promise<T> => {
+        const transactionId = String(nextMaterializerTransactionId++)
+        return callback({
+          job: jobDelegate,
+          $executeRaw: async () => 1,
+          $executeRawUnsafe: async () => 1,
+          $queryRaw: async <R>(query: unknown): Promise<R> => {
+            const sql = Array.isArray(query)
+              ? query.map((part: unknown) => typeof part === "string" ? part : "").join("?")
+              : typeof query === "object" && query !== null && "sql" in query && typeof query.sql === "string"
+                ? query.sql
+                : ""
+            if (sql.includes("pg_current_xact_id()::text AS transaction_id")) return [{ transaction_id: transactionId }] as R
+            if (sql.includes('FROM "agent_sessions"')) return [{ id: "session-1", status: "running" }] as R
+            if (sql.includes('FROM "agent_turns"')) return [{
+              id: "turn-1", sessionId: "session-1", userId: ownerUserId, rootTaskId: "root-1", status: "in_progress",
+              source: "automation", input: turnInput,
+            }] as R
+            if (sql.includes('FROM "agent_steps"')) return [{ id: "scout-step" }] as R
+            if (sql.includes("clock_timestamp()")) return [{ status: "running", interruptRequestedAt: null, closedAt: null,
+              leaseOwner: "worker-1", attemptCount: 1, live: true }] as R
+            if (sql.includes('FROM "sub_agent_tasks"') && sql.includes("'scout'")) return [{
+              id: "scout-task", sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1", parentTaskId: "root-1",
+              role: "scout", taskType: "job_discovery", status: "running", interruptRequestedAt: null, closedAt: null,
+              leaseOwner: "worker-1", attemptCount: 1, allowedActions: ["jobs.discover"],
+            }] as R
+            if (sql.includes('FROM "sub_agent_tasks"')) return [{
+              id: "root-1", sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1", parentTaskId: null,
+              role: "orchestrator", taskType: "root", status: "running", interruptRequestedAt: null, closedAt: null,
+              leaseOwner: null, attemptCount: 1, allowedActions: ["agent.plan"],
+            }] as R
+            throw new Error(`unexpected materializer fixture query: ${sql}`)
+          },
+        })
+      },
       agentSession: { findFirst: vi.fn(async () => ({ id: "session-1" })) },
       agentTurn: { findFirst: vi.fn(async () => ({
         id: "turn-1", sessionId: "session-1", userId: ownerUserId, rootTaskId: "root-1",
@@ -813,14 +882,16 @@ describe("production child runtime", () => {
       allowedActions: ["jobs.search", "jobs.get", "persona.retrieve", "resume.get_base"],
       context: analystContext, expectedOutputSchema: { schemaVersion: ROLE_RESULT_SCHEMA, role: "analyst" },
     }
+    const analystLocationProbe = ordinaryAnalystLocationProbe()
     const analystExecutor = createOptionalProductionChildExecutor({
-      enabled: true, pool: poolFixture as never, turnStore: turnPersistence.engineStore, treeBudget: budget(),
+      enabled: true, pool: { ...poolFixture, connect: async () => analystLocationProbe } as never, turnStore: turnPersistence.engineStore, treeBudget: budget(),
       authorizeUsage: async () => ({ outputReservationRequired: false, maxOutputTokens: null, settle: async () => undefined, settleUnknown: async () => undefined }), modelRuntimeFactory: () => analystModel,
       mailboxReader: emptyMailboxReader, resumeLoader: async () => undefined,
     })
     if (!analystExecutor) throw new Error("Analyst child executor was not created")
 
     const analystExecution = await analystExecutor({ lease: analystLease })
+    expect(analystLocationProbe.query).toHaveBeenCalledTimes(4)
     expect(analystExecution).toMatchObject({ status: "completed" })
     const analystChildResult = completedResult(analystExecution.result)
     const analystResult = completedResult(analystChildResult.structuredResult)
@@ -898,6 +969,28 @@ describe("production child runtime", () => {
     expect(await requireCurrentOwnerJobs(poolFixture as never, "foreign-user", shortlist)).toMatchObject({ status: "failed", items: [], failures: ["evidence_unverified"] })
     expect(ownerGateCalls).toEqual([[ownerUserId, [jobId]], ["foreign-user", [jobId]]])
   }, 30_000)
+
+  it("fences Objective Analyst model guidance before invoking a custom runtime", async () => {
+    const child = { ...lease(), taskType: "job_analysis" }
+    const query = vi.fn().mockResolvedValueOnce({ rows: [] }).mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [{ objective: true, rootTaskId: child.rootTaskId }] }).mockResolvedValue({ rows: [] })
+    const client = { query, release: vi.fn() }, pool = { connect: vi.fn(async () => client) }
+    const modelFactory = vi.fn(() => { throw new Error("Fenced child must not start a model") })
+    const toolFactory = vi.fn(() => { throw new Error("Fenced child must not start tools") })
+    const executor = createProductionChildExecutor({
+      pool: pool as never, turnStore: store(), treeBudget: budget(), modelRuntimeFactory: modelFactory, toolRuntimeFactory: toolFactory,
+    })
+
+    await expect(executor({ lease: child })).resolves.toEqual({
+      status: "failed", failureReason: "task_graph_analyst_location_binding_invalid", retryDisposition: "terminal",
+    })
+    expect(query).toHaveBeenNthCalledWith(4,
+      expect.stringContaining('FROM "agent_sessions" WHERE "id" = $1 AND "userId" = $2 FOR SHARE'), [child.sessionId, child.userId])
+    expect(query).toHaveBeenLastCalledWith("ROLLBACK")
+    expect(modelFactory).not.toHaveBeenCalled()
+    expect(toolFactory).not.toHaveBeenCalled()
+    expect(client.release).toHaveBeenCalledOnce()
+  })
 
   it("keeps child construction behind the explicit flag", () => {
     expect(childExecutionEnabled("0")).toBe(false)
@@ -1371,7 +1464,8 @@ describe("production child runtime", () => {
   })
 
   it("pins selected evidence reads to the server job, base resume, and cover-letter persona scope", async () => {
-    const selectedPool = selectedJobPool()
+    const selectedLocationProbe = ordinaryAnalystLocationProbe()
+    const selectedPool = { ...selectedJobPool(), connect: async () => selectedLocationProbe }
     const requests: HarnessModelRequest[] = []
     const calls = [
       { name: "jobs.get", arguments: { jobId: "attacker-job" } },
@@ -1397,7 +1491,7 @@ describe("production child runtime", () => {
     }
     const persistence = recordingStore()
     const executor = selectedJobExecutor({
-      artifactStore: new InMemoryArtifactToolStore(), persistence, model, pool: selectedPool,
+      artifactStore: new InMemoryArtifactToolStore(), persistence, model, pool: selectedPool, mailboxReader: emptyMailboxReader,
     })
     const analyst = {
       ...lease(), id: "selected-analyst", role: "analyst", taskType: "job_analysis",
@@ -1475,6 +1569,111 @@ describe("production child runtime", () => {
     expect(emittedTool(requests[0]!, "cover_letter.draft")).toBe(true)
     expect(emittedTool(requests[0]!, "artifact.version.read")).toBe(false)
     assertNoExternalTools(requests[0]!)
+  })
+
+  it("does not start an Objective Reviewer when its current source binding is unavailable", async () => {
+    const { jobId, context: baseContext } = objectiveTailorChildContext()
+    const context = { ...baseContext, taskGraphDependencyResults: { schemaVersion: "agent-harness.v2.task-graph.dependency-evidence", items: [
+      { role: "writer", taskStatus: "completed", result: {
+        schemaVersion: "agent-harness.v2.task-graph.result-projection", trust: "untrusted", availability: "available",
+        role: "writer", status: "completed", artifactRef: { artifactId: "artifact-1", version: 1,
+          contentHash: `sha256:${"e".repeat(64)}`, sourceDigest: `sha256:${"f".repeat(64)}` },
+      } },
+    ] } }
+    const pool = legacyInitialWriterPool()
+    pool.job.id = jobId
+    const artifacts = new InMemoryArtifactToolStore(), reviewSpy = vi.spyOn(artifacts, "saveReview")
+    const persistence = recordingStore()
+    const model: ModelAdapter = { id: "fixture-model", profile, async *stream() {
+      throw new Error("model must not start without current Objective source")
+    } }
+    const modelRuntimeFactory = vi.fn(() => model)
+    const executor = selectedJobExecutor({ artifactStore: artifacts, persistence, model, pool, modelRuntimeFactory })
+
+    const result = await executor({ lease: { ...jobTask("reviewer", context), id: "objective-tailor-reviewer" } })
+
+    expect(result).toMatchObject({ status: "failed", failureReason: "writer_review_receipt_unavailable" })
+    expect(modelRuntimeFactory).not.toHaveBeenCalled()
+    expect(reviewSpy).not.toHaveBeenCalled()
+    expect(persistence.writes).toEqual([])
+    expect(pool.transactionQueries).toContain("ROLLBACK")
+  })
+
+  it("admits a scheduled V2 Writer when its loaded Job matches the persisted material witness", async () => {
+    const body = "A scheduled cover-letter draft from the witnessed current Job source."
+    const pool = scheduledInitialWriterPool("scheduled-v2-writer")
+    const selected = await loadSelectedJobArtifactContext(pool as never, "user-1", scheduledWriterJobId)
+    const jobSource = selected.transientSources.find(source => source.sourceRef === `job:${scheduledWriterJobId}`)
+    const materialDigest = scheduledDraftJobMaterialDigest(jobSource?.content)
+    if (!materialDigest) throw new Error("fixture selected Job material was not digestible")
+    const preparation = selected.preparation
+    const baseArtifactId = `cover-letter-base:${hashArtifactContent({ userId: "user-1", jobId: scheduledWriterJobId }).slice(7)}`
+    const baseHash = hashArtifactContent({ kind: "cover_letter_base", jobId: scheduledWriterJobId })
+    const artifactRef = {
+      artifactId: `cover-letter:${hashArtifactContent({ userId: "user-1", jobId: scheduledWriterJobId }).slice(7)}`,
+      version: 1, contentHash: hashArtifactContent(body), sourceDigest: preparation.sourceDigest,
+    }
+    const requests: HarnessModelRequest[] = []
+    const model: ModelAdapter = {
+      id: "fixture-model", profile,
+      async *stream(request) {
+        requests.push(request)
+        if (requests.length === 1) {
+          yield { type: "tool_call_completed", callId: "scheduled-draft", name: "cover_letter.draft", arguments: {
+            baseArtifactId, baseHash, content: body, constraints: { maxWords: 160 },
+          } }
+          yield { type: "completed", finishReason: "tool_calls" }
+          return
+        }
+        yield { type: "text_delta", text: JSON.stringify({ schemaVersion: ROLE_RESULT_SCHEMA, role: "writer", status: "completed", artifactRef }) }
+        yield { type: "completed", finishReason: "stop" }
+      },
+    }
+    const artifacts = new InMemoryArtifactToolStore(), draftSpy = vi.spyOn(artifacts, "writeDraft")
+    const executor = selectedJobExecutor({ artifactStore: artifacts, persistence: recordingStore(), model, pool, mailboxReader: emptyMailboxReader })
+    const context = {
+      selectedJobPreparation: { jobId: scheduledWriterJobId }, scheduledDraftCandidateMode: true,
+      scheduledDraftCandidateWitness: scheduledDraftCandidateWitness(materialDigest, scheduledWriterJobId),
+      taskGraphDependencyResults: { schemaVersion: "agent-harness.v2.task-graph.dependency-evidence", items: [] },
+    }
+
+    await expect(executor({ lease: { ...jobTask("writer", context), id: "scheduled-v2-writer" } })).resolves.toMatchObject({ status: "completed" })
+    expect(requests).toHaveLength(2)
+    expect(draftSpy).toHaveBeenCalledOnce()
+    expect(artifactStoreMock.draftMaterialAssertion).toBeTypeOf("function")
+  })
+
+  it("denies scheduled V2 material drift before resolving a base, writing a draft, or invoking the model", async () => {
+    const pool = scheduledInitialWriterPool("scheduled-v2-drifted-writer")
+    const selected = await loadSelectedJobArtifactContext(pool as never, "user-1", scheduledWriterJobId)
+    const jobSource = selected.transientSources.find(source => source.sourceRef === `job:${scheduledWriterJobId}`)
+    const materialDigest = scheduledDraftJobMaterialDigest(jobSource?.content)
+    if (!materialDigest) throw new Error("fixture selected Job material was not digestible")
+    pool.job.description = "The current Job changed after candidate admission."
+    const requests: HarnessModelRequest[] = []
+    const model: ModelAdapter = {
+      id: "fixture-model", profile,
+      async *stream(request) {
+        requests.push(request)
+        yield { type: "text_delta", text: "unexpected Writer invocation" }
+        yield { type: "completed", finishReason: "stop" }
+      },
+    }
+    const artifacts = new InMemoryArtifactToolStore()
+    const baseSpy = vi.spyOn(artifacts, "registerBase"), draftSpy = vi.spyOn(artifacts, "writeDraft")
+    const executor = selectedJobExecutor({ artifactStore: artifacts, persistence: recordingStore(), model, pool, mailboxReader: emptyMailboxReader })
+    const context = {
+      selectedJobPreparation: { jobId: scheduledWriterJobId }, scheduledDraftCandidateMode: true,
+      scheduledDraftCandidateWitness: scheduledDraftCandidateWitness(materialDigest, scheduledWriterJobId),
+      taskGraphDependencyResults: { schemaVersion: "agent-harness.v2.task-graph.dependency-evidence", items: [] },
+    }
+
+    await expect(executor({ lease: { ...jobTask("writer", context), id: "scheduled-v2-drifted-writer" } })).resolves.toMatchObject({
+      status: "failed", failureReason: "selected_job_sources_unavailable", retryDisposition: "terminal",
+    })
+    expect(requests).toHaveLength(0)
+    expect(baseSpy).not.toHaveBeenCalled()
+    expect(draftSpy).not.toHaveBeenCalled()
   })
 
   it("does not treat graph-derived non-Reviewer context as legacy when the graph item is absent", async () => {
@@ -2007,6 +2206,138 @@ describe("production child runtime", () => {
     expect(forgedRequests).toHaveLength(0)
     expect(revisionReviewReadSpy).not.toHaveBeenCalled()
     expect(draftSpy).not.toHaveBeenCalled()
+  })
+
+  it("resumes a correction Writer from its exact earlier draft receipt and immediate artifact successor", async () => {
+    const selected = await selectedJobSourceDigest()
+    const preparation = selected.preparation
+    const artifacts = new InMemoryArtifactToolStore()
+    const base = artifacts.registerBase({
+      id: `cover-letter-base:${hashArtifactContent({ userId: "user-1", jobId: "job-1" }).slice(7)}`,
+      type: "cover_letter", jobId: "job-1", userId: "user-1", content: { text: "Base cover-letter material" },
+    })
+    const initialFence = {
+      taskId: "writer-initial", userId: "user-1", sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1",
+      parentTaskId: "root-1", leaseOwner: "worker-1", attemptCount: 1,
+    }
+    const initialScope = { ...preparation, userId: "user-1", sessionId: "session-1", taskId: initialFence.taskId,
+      toolCallId: "initial-draft-call", taskFence: initialFence }
+    const initialInput: ArtifactToolDraftInput = { baseArtifactId: base.id, baseHash: base.hash,
+      content: "Initial draft with an unclear opening.", constraints: { maxWords: 160 } }
+    const initialVersion = await artifacts.writeDraft(initialScope, { ...initialInput,
+      requestHash: hashArtifactContent({ callId: initialScope.toolCallId, input: initialInput }) })
+    const predecessorRef = { artifactId: initialVersion.artifactId, version: initialVersion.version,
+      contentHash: initialVersion.contentHash, sourceDigest: initialVersion.sourceDigest }
+    const finding = {
+      id: "opening_clarity", code: "content_clarity", severity: "warning" as const,
+      message: "Clarify the opening without adding unsupported claims.", artifactHash: predecessorRef.contentHash,
+      evidence: [{ artifactHash: predecessorRef.contentHash, path: "$.text", summary: "The opening does not identify the strongest experience." }],
+    }
+    const reviewHash = hashArtifactContent({ artifactRef: predecessorRef, currentSourceDigest: preparation.sourceDigest,
+      status: "needs_revision", findings: [finding], evidenceRefs: preparation.evidenceRefs })
+    const reviewerFence = { ...initialFence, taskId: "reviewer-task" }
+    const storedReview = await artifacts.saveReview({
+      userId: "user-1", sessionId: "session-1", jobId: "job-1", artifactId: predecessorRef.artifactId,
+      version: predecessorRef.version, contentHash: predecessorRef.contentHash, sourceDigest: preparation.sourceDigest,
+      currentSourceDigest: preparation.sourceDigest, status: "needs_revision", findings: [finding], evidenceRefs: [...preparation.evidenceRefs],
+      taskId: reviewerFence.taskId, toolCallId: "review-call", requestHash: hashArtifactContent({ predecessorRef, finding }), reviewHash,
+      taskFence: reviewerFence,
+    })
+    const reviewerStructuredResult = { schemaVersion: ROLE_RESULT_SCHEMA, role: "reviewer", status: "completed",
+      artifactRef: predecessorRef, reviewStatus: "needs_revision", reviewHash }
+    const reviewerResult = { status: "completed", stepCount: 3, toolCallCount: 2, finalItemId: null,
+      finalText: JSON.stringify(reviewerStructuredResult), structuredResult: reviewerStructuredResult }
+    const scope = taskScope()
+    const revisionContext = materializeTaskGraphDependencyContext({ selectedJobPreparation: { jobId: "job-1" } }, scope, ["reviewer"], [{
+      ...scope, key: "reviewer", taskId: reviewerFence.taskId, status: "completed", role: "reviewer",
+      expectedOutputSchema: { schemaVersion: ROLE_RESULT_SCHEMA, role: "reviewer" }, result: reviewerResult,
+    }])
+    const correctionWriterId = "writer-correction"
+    const correctionLease = {
+      ...jobTask("writer", revisionContext), id: correctionWriterId, ownerId: "worker-2", leaseOwner: "worker-2", attemptCount: 2,
+      leaseExpiresAt: new Date("2099-01-01T00:00:00Z"),
+    }
+    const correctionCallId = "correction-draft-call"
+    const correctionInput: ArtifactToolDraftInput = {
+      baseArtifactId: base.id, baseHash: base.hash, content: "Corrected opening with the strongest relevant experience.",
+      constraints: { maxWords: 160 }, expectedPreviousVersion: predecessorRef.version, expectedPreviousHash: predecessorRef.contentHash,
+    }
+    const correctionScope = { ...preparation, userId: "user-1", sessionId: "session-1", taskId: correctionWriterId,
+      toolCallId: correctionCallId, taskFence: { ...initialFence, taskId: correctionWriterId } }
+    const successor = await artifacts.writeDraft(correctionScope, { ...correctionInput,
+      requestHash: hashArtifactContent({ callId: correctionCallId, input: correctionInput }) })
+    const successorRef = { artifactId: successor.artifactId, version: successor.version,
+      contentHash: successor.contentHash, sourceDigest: successor.sourceDigest }
+    const persistedInput = {
+      baseArtifactId: correctionInput.baseArtifactId, baseHash: correctionInput.baseHash,
+    }
+    const stepId = `task:${correctionWriterId}:step:0:attempt:1`
+    const resumeRows = [
+      { id: "correction-call-item", revision: 1, stepId, attempt: 1, ordinal: 0, sessionId: "session-1", turnId: "turn-1",
+        rootTaskId: "root-1", taskId: correctionWriterId, type: "tool_call", status: "completed",
+        content: { toolCallId: correctionCallId, toolName: "cover_letter.draft", input: persistedInput } },
+      { id: "correction-result-item", revision: 1, stepId, attempt: 1, ordinal: 0, sessionId: "session-1", turnId: "turn-1",
+        rootTaskId: "root-1", taskId: correctionWriterId, type: "tool_result", status: "completed",
+        content: { toolCallId: correctionCallId, output: { artifactRef: successorRef }, errorCode: null } },
+    ]
+    const restored = buildChildResumeObservations(resumeRows, correctionLease)
+    const ordinaryReviewRead = artifacts.readRevisionReview.bind(artifacts)
+    const reviewRead = vi.spyOn(artifacts, "readRevisionReview").mockImplementation(async (readScope, revision) => {
+      const prior = await ordinaryReviewRead(readScope, revision)
+      if (prior) return prior
+      const currentHead = await artifacts.read(readScope.userId, predecessorRef.artifactId)
+      const persistedSuccessor = await artifacts.readVersion(readScope, successorRef)
+      const receipt = restored.childToolReplayReceipts.find(candidate => candidate.toolCallId === correctionCallId)
+      const boundReceipt = receipt?.userId === correctionLease.userId && receipt.sessionId === correctionLease.sessionId
+        && receipt.turnId === correctionLease.turnId && receipt.rootTaskId === correctionLease.rootTaskId
+        && receipt.taskId === correctionWriterId && receipt.attempt === 1 && receipt.toolName === "cover_letter.draft"
+        && receipt.result.status === "completed" && receipt.result.errorCode === null
+        && JSON.stringify(receipt.input) === JSON.stringify(persistedInput)
+        && JSON.stringify(receipt.result.output) === JSON.stringify({ artifactRef: successorRef })
+      if (!boundReceipt || !persistedSuccessor || !currentHead || revision.dependencyTaskId !== reviewerFence.taskId
+        || revision.reviewHash !== reviewHash || revision.currentSourceDigest !== preparation.sourceDigest
+        || persistedSuccessor.version !== predecessorRef.version + 1 || persistedSuccessor.previousHash !== predecessorRef.contentHash
+        || persistedSuccessor.taskId !== correctionWriterId || persistedSuccessor.toolCallId !== correctionCallId
+        || persistedSuccessor.sourceDigest !== preparation.sourceDigest || currentHead.version !== successorRef.version
+        || currentHead.hash !== successorRef.contentHash) return null
+      return artifacts.findReview(readScope, revision.artifactRef)
+    })
+    const draftWrite = vi.spyOn(artifacts, "writeDraft")
+    const requests: HarnessModelRequest[] = []
+    const model: ModelAdapter = {
+      id: "fixture-model", profile,
+      async *stream(request) {
+        requests.push(request)
+        yield { type: "text_delta", text: JSON.stringify({ schemaVersion: ROLE_RESULT_SCHEMA, role: "writer", status: "completed", artifactRef: successorRef }) }
+        yield { type: "completed", finishReason: "stop" }
+      },
+    }
+    const pool = selectedJobPool({ writerTaskId: correctionWriterId, reviewerTaskId: reviewerFence.taskId,
+      writerDependsOnReviewer: true, reviewerResult, writerAttemptCount: 2, writerLeaseOwner: "worker-2" })
+    const persistence = recordingStore()
+    const executor = selectedJobExecutor({ artifactStore: artifacts, persistence, model, pool, mailboxReader: emptyMailboxReader,
+      resumeLoader: async lease => lease.attemptCount === 2 ? {
+        resume: { nextOrdinal: 1, stepCount: 1, toolCallCount: 1, inputThroughSequence: 2n, consumedInputIds: [],
+          usage: { inputTokens: 10, outputTokens: 5, estimatedCostUsd: 0 } },
+        observations: restored.observations, childToolReplayReceipts: restored.childToolReplayReceipts,
+      } : undefined })
+
+    const result = await executor({ lease: correctionLease })
+
+    expect(reviewRead).toHaveBeenCalledOnce()
+    await expect(reviewRead.mock.results[0]?.value).resolves.toMatchObject({ id: storedReview.id, status: "needs_revision" })
+    expect(result).toMatchObject({ status: "completed", result: { structuredResult: { artifactRef: successorRef } } })
+    expect(requests).toHaveLength(1)
+    const restoredContext = stringsDeep(requests[0]!).join("\n")
+    expect(restoredContext).toContain(successorRef.artifactId)
+    expect(restoredContext).toContain(successorRef.contentHash)
+    expect(restoredContext).toContain('"version":2')
+    expect(restoredContext).not.toContain(correctionInput.content)
+    expect(restoredContext).toContain(finding.message)
+    expect(JSON.stringify(persistence.writes)).not.toContain(finding.message)
+    expect(draftWrite).not.toHaveBeenCalled()
+    expect(await artifacts.readVersion(correctionScope, successorRef)).toMatchObject({ id: successor.id, version: 2,
+      previousHash: predecessorRef.contentHash, taskId: correctionWriterId, toolCallId: correctionCallId })
   })
 
   it("fails closed when an omitted dependency hides a persisted direct Reviewer edge", async () => {

@@ -19,7 +19,7 @@ export type GraphEventScope = GraphIdentityScope & Readonly<{ stepId?: string }>
 export type GraphScope = TaskGraphReadScope & Readonly<{ stepId?: string }>
 export type GraphParent = Record<string, unknown>
 export type GraphItem = Readonly<{ id: string; revision: number; content: unknown; createdAt: unknown }>
-export type GraphTaskRow = Readonly<{ id: string; status: SubagentTaskStatus; role: string; taskType?: string; expectedOutputSchema?: unknown; allowedActions?: unknown; contextIsObject?: boolean; contextIsEmpty?: boolean; contextIsCanonicalNestedScoutProfile?: boolean; hasPrivateSelectionContext?: boolean; attemptCount?: number; failureReason: string | null; result: unknown }>
+export type GraphTaskRow = Readonly<{ id: string; status: SubagentTaskStatus; role: string; taskType?: string; expectedOutputSchema?: unknown; allowedActions?: unknown; contextIsObject?: boolean; contextIsEmpty?: boolean; contextIsCanonicalNestedScoutProfile?: boolean; hasPrivateSelectionContext?: boolean; attemptCount?: number; failureReason: string | null; result: unknown; absoluteDeadlineAt?: unknown; deadlineObservedAt?: unknown }>
 export type LoadedGraph = Readonly<{
   rootTaskId: string
   snapshot: TaskGraphSnapshot | null
@@ -31,7 +31,11 @@ export type LoadedGraph = Readonly<{
   sourceInputRelationByNodeKey?: ReadonlyMap<string, TaskGraphInputRelation>
   currentInputCheckpoint?: TaskGraphSourceCheckpoint | null
 }>
-export type TaskGraphSourceOptions = TaskGraphSourceLoadOptions & Readonly<{ includeSourceProvenance?: boolean }>
+export type TaskGraphSourceOptions = TaskGraphSourceLoadOptions & Readonly<{
+  includeSourceProvenance?: boolean; includeActiveChildDeadlines?: boolean
+}>
+/** Pre-model Objective agenda proof only; the normal Root rebind still follows this read. */
+type GraphScopeLockOptions = Readonly<{ allowExpiredPriorRootLease?: boolean }>
 export { currentTaskGraph } from "./task-graph-pg-current-node.js"
 type Queryable = Pick<pg.PoolClient, "query">
 function nonEmpty(value: unknown): value is string { return typeof value === "string" && value.trim().length > 0 }
@@ -47,8 +51,14 @@ function validateScope(scope: GraphScope): void {
     || (scope.stepId !== undefined && !nonEmpty(scope.stepId))) throw new Error("task_graph_scope_invalid")
 }
 /** Locks the tenant, Turn and parent in the same order used by TaskGraph writes. */
-export async function lockTaskGraphScope(client: Queryable, scope: GraphScope, requireWorkAdmission = false): Promise<GraphParent> {
+export async function lockTaskGraphScope(client: Queryable, scope: GraphScope, requireWorkAdmission = false,
+  options: GraphScopeLockOptions = {}): Promise<GraphParent> {
   validateScope(scope)
+  const allowExpiredPriorRootLease = options.allowExpiredPriorRootLease === true
+  if (allowExpiredPriorRootLease && (!requireWorkAdmission || scope.parentTaskId !== scope.rootTaskId
+    || scope.parentAttemptCount !== 1 || !scope.stepId || scope.parentLeaseOwner !== scope.turnLeaseOwner)) {
+    throw new Error("task_graph_scope_invalid")
+  }
   const session = await client.query(`SELECT "id" FROM "agent_sessions"
     WHERE "id" = $1 AND "userId" = $2 AND "status" NOT IN ('aborted', 'archived') FOR UPDATE`, [scope.sessionId, scope.userId])
   if (!session.rows[0]) throw new Error("task_graph_session_fenced")
@@ -62,9 +72,11 @@ export async function lockTaskGraphScope(client: Queryable, scope: GraphScope, r
     JOIN "agent_sessions" AS session ON session."id" = task."sessionId"
     WHERE task."id" = $1 AND task."sessionId" = $2 AND task."turnId" = $3
       AND task."rootTaskId" = $4 AND session."userId" = $5 AND task."status" = 'running'
-      AND task."leaseOwner" = $6 AND task."attemptCount" = $7
+      AND (task."leaseOwner" = $6 OR ($8::boolean AND task."leaseOwner" IS NOT NULL
+        AND task."leaseOwner" <> $6 AND task."leaseExpiresAt" <= clock_timestamp())) AND task."attemptCount" = $7
       AND task."interruptRequestedAt" IS NULL FOR UPDATE OF task`,
-  [scope.parentTaskId, scope.sessionId, scope.turnId, scope.rootTaskId, scope.userId, scope.parentLeaseOwner, scope.parentAttemptCount])
+  [scope.parentTaskId, scope.sessionId, scope.turnId, scope.rootTaskId, scope.userId, scope.parentLeaseOwner, scope.parentAttemptCount,
+    allowExpiredPriorRootLease])
   if (!parent.rows[0]) throw new Error("task_graph_parent_fenced")
   if (scope.stepId !== undefined) {
     const step = await client.query(`SELECT "id" FROM "agent_steps"
@@ -78,7 +90,8 @@ export async function lockTaskGraphScope(client: Queryable, scope: GraphScope, r
   // fixed at the transaction start time.
   const leases = await client.query(`WITH wall_clock AS MATERIALIZED (SELECT clock_timestamp() AS "at")
     SELECT turn."leaseExpiresAt" > wall_clock."at" AS "turnLeaseValid",
-      task."leaseExpiresAt" > wall_clock."at" AS "parentLeaseValid"
+      ((task."leaseOwner" = $8 AND task."leaseExpiresAt" > wall_clock."at")
+        OR ($10::boolean AND task."leaseOwner" IS NOT NULL AND task."leaseExpiresAt" <= wall_clock."at")) AS "parentLeaseValid"
     FROM wall_clock
     JOIN "agent_turns" AS turn ON turn."id" = $1 AND turn."sessionId" = $2
       AND turn."userId" = $3 AND turn."rootTaskId" = $4
@@ -86,9 +99,10 @@ export async function lockTaskGraphScope(client: Queryable, scope: GraphScope, r
     JOIN "sub_agent_tasks" AS task ON task."id" = $7 AND task."sessionId" = $2
       AND task."turnId" = $1 AND task."rootTaskId" = $4
     WHERE turn."leaseOwnerId" = $5 AND turn."leaseVersion" = $6 AND turn."status" = 'in_progress'
-      AND task."status" = 'running' AND task."leaseOwner" = $8 AND task."attemptCount" = $9
+      AND task."status" = 'running' AND (task."leaseOwner" = $8 OR $10::boolean) AND task."attemptCount" = $9
       AND task."interruptRequestedAt" IS NULL`,
-  [scope.turnId, scope.sessionId, scope.userId, scope.rootTaskId, scope.turnLeaseOwner, scope.turnLeaseVersion, scope.parentTaskId, scope.parentLeaseOwner, scope.parentAttemptCount])
+  [scope.turnId, scope.sessionId, scope.userId, scope.rootTaskId, scope.turnLeaseOwner, scope.turnLeaseVersion, scope.parentTaskId,
+    scope.parentLeaseOwner, scope.parentAttemptCount, allowExpiredPriorRootLease])
   const leaseState = leases.rows[0] as Record<string, unknown> | undefined
   if (!leaseState || leaseState.turnLeaseValid !== true) throw new Error("task_graph_turn_fenced")
   if (leaseState.parentLeaseValid !== true) throw new Error("task_graph_parent_fenced")
@@ -113,12 +127,15 @@ export async function loadTaskGraph(client: Queryable, scope: GraphIdentityScope
   const revision = Number(stored.revision)
   if (!Number.isSafeInteger(revision) || revision < 1) throw new Error("task_graph_revision_invalid")
   const ids = snapshot.nodes.map(node => node.taskId)
+  const deadlineColumns = options.includeActiveChildDeadlines ? `,
+      to_char(((to_jsonb(task)->>'absoluteDeadlineAt')::timestamptz) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS') || 'Z' AS "absoluteDeadlineAtUtc",
+      to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS') || 'Z' AS "deadlineObservedAtUtc"` : ""
   const taskRows = await client.query(`SELECT task."id", task."status", task."role", task."taskType", task."expectedOutputSchema", task."allowedActions",
       COALESCE(jsonb_typeof(task."context") = 'object', false) AS "contextIsObject",
       COALESCE(task."context" = '{}'::jsonb, false) AS "contextIsEmpty",
       COALESCE(task."context" = jsonb_build_object('nestedScoutProfile', $7::text), false) AS "contextIsCanonicalNestedScoutProfile",
       COALESCE(jsonb_typeof(task."context") = 'object' AND task."context" ?| ARRAY['selectedJobPreparation', 'coverLetterBase', 'writerReviewFeedback']::text[], false) AS "hasPrivateSelectionContext",
-      task."attemptCount", task."failureReason", task."result"
+      task."attemptCount", task."failureReason", task."result"${deadlineColumns}
     FROM "sub_agent_tasks" AS task JOIN "agent_sessions" AS session ON session."id" = task."sessionId"
     WHERE task."id" = ANY($1::text[]) AND task."sessionId" = $2 AND task."turnId" = $3
       AND task."rootTaskId" = $4 AND task."parentTaskId" = $5 AND session."userId" = $6`,
@@ -136,6 +153,7 @@ export async function loadTaskGraph(client: Queryable, scope: GraphIdentityScope
       hasPrivateSelectionContext: typeof row.hasPrivateSelectionContext === "boolean" ? row.hasPrivateSelectionContext : undefined,
       attemptCount: Number(row.attemptCount),
       failureReason: nonEmpty(row.failureReason) ? String(row.failureReason) : null, result: row.result ?? null,
+      ...(options.includeActiveChildDeadlines && Object.hasOwn(row, "absoluteDeadlineAtUtc") ? { absoluteDeadlineAt: row.absoluteDeadlineAtUtc, deadlineObservedAt: row.deadlineObservedAtUtc } : {}),
     }]
   }))
   const events = await client.query(`SELECT event."type", event."itemId", event."taskId", event."idempotencyKey", event."payload",

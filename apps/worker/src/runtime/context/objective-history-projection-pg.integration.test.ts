@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto"
+import { readFile } from "node:fs/promises"
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
 import { Pool, type PoolClient } from "pg"
 import { rootTaskHistoryObjectiveDigest, rootTaskHistoryOrigin } from "./root-task-history-fence.js"
@@ -125,6 +126,80 @@ describePg("objective history projection on disposable PostgreSQL", () => {
     if (!pool) return
     await pool.query(`DELETE FROM "User" WHERE "id" = $1`, [userId]).catch(() => undefined)
     await pool.end()
+  })
+
+  it("adds the chronology locator without changing existing Turns or readiness", async () => {
+    const migrations = new URL("../../../../web/prisma/migrations/", import.meta.url)
+    const [existingMigration, locatorMigration] = await Promise.all([
+      readFile(new URL("20261013120000_objective_history_index/migration.sql", migrations), "utf8"),
+      readFile(new URL("20261201120000_root_history_chronology_locator/migration.sql", migrations), "utf8"),
+    ])
+    const client = await pool!.connect()
+    const schema = `"history_locator_${suffix.replaceAll("-", "")}"`
+    let createdSchema = false
+    try {
+      await client.query(`CREATE SCHEMA ${schema}`)
+      createdSchema = true
+      await client.query(`SET search_path TO ${schema}, pg_catalog`)
+      await client.query(`CREATE TABLE "agent_turns" (
+        "id" TEXT PRIMARY KEY, "sessionId" TEXT NOT NULL, "userId" TEXT NOT NULL, "input" JSONB NOT NULL
+      )`)
+      await client.query(existingMigration)
+      const insertLegacyTurn = (id: string) => client.query(`INSERT INTO "agent_turns" ("id", "sessionId", "userId", "input")
+        VALUES ($1, $2, $3, $4::jsonb)`, [id, identities.objective!.sessionId, userId, JSON.stringify(turnInput)])
+      await insertLegacyTurn("existing")
+      await client.query(`UPDATE "agent_turns" SET "objectiveDigest" = $1, "canonicalOriginDigest" = $2,
+        "objectiveIndexSemanticsVersion" = $3, "terminalEventSequence" = 9, "terminalEventAt" = $4 WHERE "id" = 'existing'`,
+      ["a".repeat(64), "b".repeat(64), OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION, terminalAt])
+      await client.query(`INSERT INTO "agent_objective_history_index_readiness" ("indexName", "semanticsVersion", "isReady")
+        VALUES ('agent_turns_objective_history', $1, TRUE)`, [OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION])
+      const legacyTurn = () => client.query(`SELECT "input", "objectiveDigest", "canonicalOriginDigest",
+        "objectiveIndexSemanticsVersion", "terminalEventSequence", "terminalEventAt" FROM "agent_turns" WHERE "id" = 'existing'`)
+      const legacyReadiness = () => client.query(`SELECT * FROM "agent_objective_history_index_readiness"
+        WHERE "indexName" = 'agent_turns_objective_history' ORDER BY "semanticsVersion"`)
+      const beforeTurn = (await legacyTurn()).rows
+      const beforeReadiness = (await legacyReadiness()).rows
+
+      await client.query(locatorMigration)
+
+      expect((await legacyTurn()).rows).toEqual(beforeTurn)
+      expect((await legacyReadiness()).rows).toEqual(beforeReadiness)
+      const readiness = await client.query(`SELECT "semanticsVersion", "isReady" FROM "agent_objective_history_index_readiness"
+        WHERE "indexName" = 'agent_turns_root_history_chronology_locator'`)
+      expect(readiness.rows).toEqual([{ semanticsVersion: 1, isReady: false }])
+      await insertLegacyTurn("new-legacy")
+      const nullLocators = await client.query(`SELECT "id", "terminalEventId", "terminalWitnessEventId", "terminalWitnessXid8"::text
+        FROM "agent_turns" ORDER BY "id"`)
+      expect(nullLocators.rows).toEqual(["existing", "new-legacy"].map(id => ({
+        id, terminalEventId: null, terminalWitnessEventId: null, terminalWitnessXid8: null,
+      })))
+
+      const eventId = "terminal-event", witnessId = "terminal-witness", xid8 = "18446744073709551615"
+      const writeLocator = (values: readonly (string | null)[]) => client.query(`UPDATE "agent_turns"
+        SET "terminalEventId" = $1, "terminalWitnessEventId" = $2, "terminalWitnessXid8" = $3::xid8
+        WHERE "id" = 'new-legacy' RETURNING "terminalEventId", "terminalWitnessEventId", "terminalWitnessXid8"::text,
+          pg_typeof("terminalWitnessXid8")::text AS "xidType"`, [...values])
+      for (const partial of [
+        [eventId, null, null], [null, witnessId, null], [null, null, xid8],
+        [eventId, witnessId, null], [eventId, null, xid8], [null, witnessId, xid8],
+      ]) {
+        await expect(writeLocator(partial)).rejects.toMatchObject({
+          code: "23514", constraint: "agent_turns_terminal_chronology_locator_all_or_none",
+        })
+      }
+      const sealed = await writeLocator([eventId, witnessId, xid8])
+      expect(sealed.rows).toEqual([{
+        terminalEventId: eventId, terminalWitnessEventId: witnessId, terminalWitnessXid8: xid8, xidType: "xid8",
+      }])
+    } finally {
+      try {
+        if (createdSchema) {
+          await client.query("ROLLBACK") // A failed migration can leave its explicit transaction open.
+          await client.query("RESET search_path")
+          await client.query(`DROP SCHEMA ${schema} CASCADE`)
+        }
+      } finally { client.release() }
+    }
   })
 
   it("writes same-session and versioned cross-session keys from persisted Root/Turn linkage and rolls back atomically", async () => {

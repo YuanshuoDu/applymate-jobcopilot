@@ -5,7 +5,8 @@ import { parseTaskGraphSnapshot, projectPlanLedger, projectTaskGraphVerification
 import { db } from "@/lib/db"
 import { runWithTenantContext } from "@/lib/db/tenant-store"
 import { isErrorResponse, ok, requireAuth } from "@/lib/api-helpers"
-import { decoratePlanLedgerRepairTargets } from "@/lib/task-graph-repair-display"
+import { decoratePlanLedgerRepairTargets, WORKBENCH_TASK_GRAPH_READ_OPTIONS } from "@/lib/task-graph-repair-display"
+import { readFailedBranchReplacementDisplay, type FailedBranchReplacementDisplay } from "@/lib/task-graph-failed-branch-display"
 
 import {
   afterCursor,
@@ -107,8 +108,8 @@ function sameIds(left: readonly string[], right: readonly string[]): boolean {
   return leftSet.size === left.length && leftSet.size === right.length && right.every((id) => leftSet.has(id))
 }
 
-function persistedGraphTaskIds(graph: PersistedTaskGraph): string[] | null {
-  const snapshot = parseTaskGraphSnapshot(graph.content)
+function persistedGraphTaskIds(graph: PersistedTaskGraph, workbench?: typeof WORKBENCH_TASK_GRAPH_READ_OPTIONS): string[] | null {
+  const snapshot = parseTaskGraphSnapshot(graph.content, workbench)
   if (!snapshot || snapshot.nodes.length === 0 || snapshot.nodes.length > MAX_TASK_GRAPH_NODES || !graph.taskId || !graph.turnId
     || graph.id.length < 1 || graph.id.length > MAX_TASK_ID_LENGTH || graph.id.trim() !== graph.id
     || graph.turnId.length > MAX_TASK_ID_LENGTH || graph.turnId.trim() !== graph.turnId
@@ -157,10 +158,8 @@ async function getTaskList(request: NextRequest, context: RouteContext, userId: 
         where: { id: identity.graphItemId, sessionId, type: "task_graph" },
         select: { id: true, sessionId: true, turnId: true, taskId: true, revision: true, content: true },
       })
-      const graphTaskIds = graph ? persistedGraphTaskIds(graph) : null
       if (!graph || graph.id !== identity.graphItemId || graph.sessionId !== sessionId
-        || graph.turnId !== identity.turnId || graph.taskId !== identity.rootTaskId
-        || graph.revision !== identity.revision || !graphTaskIds || !sameIds(taskIds, graphTaskIds)) {
+        || graph.turnId !== identity.turnId || graph.taskId !== identity.rootTaskId || graph.revision !== identity.revision) {
         return ok({ tasks: [], planLedger: null, page: { hasMore: false, nextCursor: null } })
       }
     } else if (graphLookup?.kind === "legacy") {
@@ -178,8 +177,9 @@ async function getTaskList(request: NextRequest, context: RouteContext, userId: 
     }
 
     if (graph) {
-      const graphTaskIds = persistedGraphTaskIds(graph)
-      if (!graphTaskIds || !graph.turnId || !graph.taskId) {
+      const workbench = graphLookup?.kind === "identified" ? WORKBENCH_TASK_GRAPH_READ_OPTIONS : undefined
+      const graphTaskIds = persistedGraphTaskIds(graph, workbench)
+      if (!graphTaskIds || !sameIds(taskIds, graphTaskIds) || !graph.turnId || !graph.taskId) {
         return ok({ tasks: [], planLedger: null, page: { hasMore: false, nextCursor: null } })
       }
       const rows = await db.subAgentTask.findMany({
@@ -191,24 +191,37 @@ async function getTaskList(request: NextRequest, context: RouteContext, userId: 
       const scopedRows = (rows as TaskQueryRow[]).filter((row) => row.sessionId === sessionId && row.turnId === graph.turnId
         && row.rootTaskId === graph.taskId && graphTaskIds.includes(row.id))
       const tasks = scopedRows.map(taskDto)
-      const projection = projectPlanLedger({ sessionId, revision: graph.revision, rootTaskId: graph.taskId, graph: graph.content, tasks })
+      const projection = projectPlanLedger({ sessionId, revision: graph.revision, rootTaskId: graph.taskId, graph: graph.content, tasks }, workbench)
       const identity = { sessionId, graphItemId: graph.id, turnId: graph.turnId, rootTaskId: graph.taskId, revision: graph.revision }
       const verificationSummary = projection ? projectTaskGraphVerificationSummary({ sessionId, turnId: graph.turnId, rootTaskId: graph.taskId,
         revision: graph.revision, graph: graph.content, tasks: scopedRows,
         digestCanonicalJson: (canonicalJson) => createHash("sha256").update(canonicalJson).digest("hex") }, projection,
-      { displayVersion: requestedSummaryVersion ?? 1 }) : null
-      const displayProjection = projection ? decoratePlanLedgerRepairTargets(projection, graph.content, graph.taskId) : null
+      { displayVersion: requestedSummaryVersion ?? 1, workbench }) : null
+      const displayProjection = projection ? decoratePlanLedgerRepairTargets(projection, graph.content, graph.taskId, workbench) : null
+      let failedBranchReplacement: FailedBranchReplacementDisplay | null = null
+      if (graphLookup?.kind === "identified" && displayProjection) {
+        failedBranchReplacement = await readFailedBranchReplacementDisplay({
+          scope: { userId, sessionId: graph.sessionId, turnId: graph.turnId, rootTaskId: graph.taskId, revision: graph.revision },
+          graph: graph.content })
+      }
       const planLedger = displayProjection ? {
         identity,
         projection: displayProjection,
         ...(verificationSummary ? { verificationSummary } : {}),
+        ...(failedBranchReplacement ? { failedBranchReplacement } : {}),
       } : null
       const rootTask = scopedRows.find((row) => row.id === graph!.taskId && row.sessionId === sessionId
         && row.turnId === graph!.turnId && row.rootTaskId === graph!.taskId && row.parentTaskId === null
         && row.role === "orchestrator" && row.taskType === "root")
-      const shortlist = rootTask && TERMINAL_TASK_STATUSES.has(rootTask.status)
+      let shortlist = rootTask && TERMINAL_TASK_STATUSES.has(rootTask.status)
         ? projectInteractiveDiscoveryShortlist(rootTask.result)
         : null
+      if (!shortlist && rootTask?.status === "completed" && graphLookup?.kind === "identified" && graph.id.startsWith("task-graph-")) {
+        const { readCompletedObjectiveShortlist } = await import("@/lib/agent/session/objective-verified-shortlist-source")
+        shortlist = await db.$transaction(tx => readCompletedObjectiveShortlist(tx, userId, {
+          sessionId, sourceTurnId: identity.turnId, rootTaskId: identity.rootTaskId, graphItemId: identity.graphItemId, graphRevision: identity.revision,
+        }))
+      }
       return ok({ tasks, planLedger, ...(shortlist ? { discoveryShortlist: { identity, result: shortlist } } : {}), page: { hasMore: false, nextCursor: null } })
     }
 

@@ -4,7 +4,6 @@ import { loadWorkerAiConfig, type AiConfig } from "@jobcopilot/shared/llm"
 import { createWorkerUsageAuthorizer } from "../../queue/ai-usage-bridge.js"
 import type { SubagentExecutor } from "../../queue/subagent-queue.js"
 import { createWorkerToolRuntime } from "../tools/index.js"
-import { createArtifactToolStore } from "../tools/artifact-tools.js"
 import { createPgTurnEngineStore } from "../turns/turn-engine-store.js"
 import type { TurnExecutionStore } from "../turns/turn-execution-types.js"
 import type { TurnEngineStore } from "../turns/turn-engine-types.js"
@@ -15,7 +14,9 @@ import type { TreeBudgetReservationStore } from "./tree-budget-types.js"
 import { createChildExecutor, type ChildExecutorOptions, type ChildToolRuntime } from "./child-executor.js"
 import { commitDurableSubagentWaitResume } from "./durable-subagent-wait-resume.js"
 import { createProductionChildResumeLoaders } from "./production-child-resume-loaders.js"
-import { loadSelectedJobArtifactContext, readSelectedJobSourceDigestWithClient, resolveCoverLetterBase } from "./selected-job-artifact-context.js"
+import { readSelectedJobSourceDigestWithClient, resolveCoverLetterBase } from "./selected-job-artifact-context.js"
+import { createArtifactToolStoreForChild } from "./scheduled-draft-writer-source.js"
+import { loadChildSelectedJobSource } from "./child-selected-job-context.js"
 import { assertPersistedWriterReviewDependency, createTaskGraphWriterReviewFeedbackFrame, TaskGraphWriterReviewFeedbackError, writerReviewDependencyFromTaskContext, type TaskGraphWriterReviewDependency, type TaskGraphWriterReviewFeedbackFrame } from "./task-graph-writer-review-feedback.js"
 import { PgCoordinationStore } from "../mailbox/store.js"
 import type { ExecutionOwner, ExecutionOwnerFence } from "../execution-owner.js"
@@ -35,6 +36,7 @@ import { SCHEDULED_GATE_TASK_TYPE } from "./scheduled-gate-contract.js"
 import { createScheduledAuditChildExecutor, isScheduledAuditCandidate } from "./scheduled-audit-child-runtime.js"
 import { createScheduledPostGateChildExecutor, isScheduledPostGateCandidate } from "./scheduled-post-gate-child-runtime.js"
 import { createEmptyAnalystCandidateAuthorizer } from "./task-graph-empty-analyst-candidate.js"
+import { createObjectiveAnalystLocationModelContextLoader } from "./objective-analyst-location-model-context.js"
 import { nestedScoutProfileForTask } from "./nested-scout-profile.js"
 import { createNestedScoutTools } from "./nested-scout-tools.js"
 import { createNestedScoutFinalWait } from "./nested-scout-final-wait.js"
@@ -54,7 +56,6 @@ export type ProductionChildRuntimeOptions = {
   readonly jobDiscoveryClient?: JobDiscoveryClient
   readonly applicationFillStageObserver?: Parameters<typeof import("./application-fill-for-review.js").executeApplicationFillForReview>[0]["stageObserver"]
 }
-
 function record(value: unknown): Record<string, unknown> { return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {} }
 type WriterReviewRevision = Readonly<{
   context: ArtifactToolRevisionContext
@@ -110,7 +111,6 @@ function withoutIdentity<T extends { identity: ExecutionOwnerFence }>(input: T):
   const { identity: _identity, ...rest } = input
   return rest
 }
-
 async function defaultTools(pool: pg.Pool, store: TurnEngineStore, task: SubagentTaskRecord, lease: SubagentLease, owner: ExecutionOwnerFence, discoveryClient?: JobDiscoveryClient, prepareOptions?: ScheduledPrepareRuntimeOptions, subagentManager?: ProductionChildRuntimeOptions["subagentManager"]): Promise<ChildToolRuntime> {
   const executionOwner: ExecutionOwner = { kind: "task", lease }
   const selectedJobRole = task.role === "scout" || task.role === "analyst" || task.role === "writer" || task.role === "reviewer"
@@ -124,12 +124,11 @@ async function defaultTools(pool: pg.Pool, store: TurnEngineStore, task: Subagen
     }
     await assertPersistedWriterReviewDependency(pool, task, lease, writerReviewDependency)
   }
-  const selectedJobArtifactContext = selectedJob
-    ? await loadSelectedJobArtifactContext(pool, task.userId, selectedJob)
-    : undefined
+  const selectedJobSource = await loadChildSelectedJobSource(pool, lease, selectedJob)
+  const selectedJobArtifactContext = selectedJobSource?.context
   const selectedJobPreparation = selectedJobArtifactContext?.preparation
   const artifacts = selectedJobPreparation && (task.role === "writer" || task.role === "reviewer")
-    ? createArtifactToolStore(pool, readSelectedJobSourceDigestWithClient)
+    ? createArtifactToolStoreForChild(pool, readSelectedJobSourceDigestWithClient, selectedJobSource)
     : undefined
   let writerReviewRevision: WriterReviewRevision | undefined
   if (writerReviewDependency) {
@@ -154,7 +153,8 @@ async function defaultTools(pool: pg.Pool, store: TurnEngineStore, task: Subagen
     }
   }
   const coverLetterBase = task.role === "writer" && selectedJobPreparation && artifacts
-    ? await resolveCoverLetterBase(artifacts, task.userId, selectedJobPreparation.jobId)
+    ? await (selectedJobSource?.resolveCoverLetterBase?.(artifacts)
+      ?? resolveCoverLetterBase(artifacts, task.userId, selectedJobPreparation.jobId))
     : undefined
   const serverContext = selectedJobPreparation ? {
     selectedJobPreparation,
@@ -230,6 +230,7 @@ export function createProductionChildExecutor(options: ProductionChildRuntimeOpt
       genericExecutor = createChildExecutor({
         store: bindStore(engineStore), treeBudget, authorizeUsage,
         authorizeEmptyAnalystCandidate: createEmptyAnalystCandidateAuthorizer(options.pool),
+        loadObjectiveAnalystLocationModelContext: createObjectiveAnalystLocationModelContextLoader(options.pool),
         modelRuntimeFactory: options.modelRuntimeFactory,
         toolRuntimeFactory: options.toolRuntimeFactory ?? (({ task, lease: childLease, owner }) => defaultTools(options.pool, engineStore, task, childLease, owner, options.jobDiscoveryClient, {
           authorizeUsage, treeBudget, modelRuntimeFactory: options.modelRuntimeFactory,

@@ -1,5 +1,6 @@
 import { parsePersistedTaskGraphNode, validTaskGraphResultEnvelopeKeys } from "./plan-ledger-task-graph-metadata.js"
 import { projectTaskEvidencePreview, type TaskGraphSnapshotNode } from "./plan-ledger.js"
+import type { WorkbenchTaskGraphReadOptions } from "./plan-ledger-workbench-location-check.js"
 
 type RawNode = Record<string, unknown>
 type LineageInput = Readonly<{
@@ -15,6 +16,7 @@ type LineageInput = Readonly<{
   rows: ReadonlyMap<string, RawNode>
   rootTaskId: string
   digestCanonicalJson?: (canonicalJson: string) => string | null
+  workbench?: WorkbenchTaskGraphReadOptions
 }>
 
 const VERIFIER_VERSION = "agent-harness.v2.task-graph-verifier.v1"
@@ -35,12 +37,12 @@ export function hasCurrentTaskGraphVerificationLineage(input: LineageInput): boo
 }
 
 function validDependencyBindings(input: LineageInput): boolean {
-  return currentBindings(input.report, input.expected, input.node, input.graphNodes, input.taskIds, input.rows, input.digestCanonicalJson)
+  return currentBindings(input.report, input.expected, input.node, input.graphNodes, input.taskIds, input.rows, input.digestCanonicalJson, input.workbench)
 }
 
 function currentBindings(reportValue: RawNode, expected: readonly (RawNode | null)[], node: TaskGraphSnapshotNode,
   graphNodes: readonly (RawNode | null)[], taskIds: readonly string[], rows: ReadonlyMap<string, RawNode>,
-  digestCanonicalJson?: (canonicalJson: string) => string | null): boolean {
+  digestCanonicalJson?: (canonicalJson: string) => string | null, workbench?: WorkbenchTaskGraphReadOptions): boolean {
   const keys = expected.flatMap(item => {
     const check = item && record(item.check)
     return (check?.kind === "findings_from_scout_dependency" || check?.kind === "findings_cover_scout_candidates_gte")
@@ -55,7 +57,7 @@ function currentBindings(reportValue: RawNode, expected: readonly (RawNode | nul
   return bindings.every((rawBinding, index) => {
     const key = unique[index], binding = record(rawBinding), rawDependency = graphNodes.find(candidate => candidate?.key === key)
     if (!key || !binding || !rawDependency) return false
-    const dependency = parsePersistedTaskGraphNode(rawDependency), row = dependency && rows.get(dependency.taskId)
+    const dependency = parsePersistedTaskGraphNode(rawDependency, workbench), row = dependency && rows.get(dependency.taskId)
     const contract = record(rawDependency.verification), criteria = contract && criteriaOf(contract.criteria)
     const result = row && parseJsonRecord(row.result), report = result && record(result.taskGraphVerificationReport)
     const reportCriteria = report && criteriaOf(report.criteria)
@@ -127,7 +129,7 @@ function validRepairRelation(input: LineageInput): boolean {
   const currentIndex = input.graphNodes.findIndex(candidate => candidate?.key === input.node.key)
   const targetIndex = input.graphNodes.findIndex(candidate => candidate?.key === relation.nodeKey)
   const rawTarget = targetIndex >= 0 ? input.graphNodes[targetIndex] : null
-  const target = rawTarget && parsePersistedTaskGraphNode(rawTarget), targetContract = rawTarget && record(rawTarget.verification)
+  const target = rawTarget && parsePersistedTaskGraphNode(rawTarget, input.workbench), targetContract = rawTarget && record(rawTarget.verification)
   const targetRow = target && input.rows.get(target.taskId), targetCriteria = targetContract && criteriaOf(targetContract.criteria)
   const repairCriteria = criteriaOf(contract.criteria)
   const targetResult = targetRow && parseJsonRecord(targetRow.result), targetReport = targetResult && record(targetResult.taskGraphVerificationReport)
@@ -139,12 +141,12 @@ function validRepairRelation(input: LineageInput): boolean {
     || (targetReport.status !== "failed" && targetReport.status !== "unverified")
     || targetRow.failureReason !== `task_graph_verification_${targetReport.status}`
     || !coherentReport(targetReport, targetCriteria, targetReportCriteria, targetRow.status, targetResult.status)
-    || !currentBindings(targetReport, targetCriteria, target, input.graphNodes, input.taskIds, input.rows, input.digestCanonicalJson)) return false
+    || !currentBindings(targetReport, targetCriteria, target, input.graphNodes, input.taskIds, input.rows, input.digestCanonicalJson, input.workbench)) return false
   if (new Set(relationIds).size !== relationIds.length || repairCriteria.length !== relationIds.length
     || !relationIds.every(id => typeof id === "string" && targetCriteria.some(item => item?.id === id
       && targetReportCriteria.some((reported, index) => targetCriteria[index]?.id === id && (reported?.status === "failed" || reported?.status === "unverified"))))
     || !repairCriteria.every(item => Boolean(item && relationIds.includes(item.id)
-      && sameCheck(item.check, targetCriteria.find(targetItem => targetItem?.id === item.id)?.check)))) return false
+      && sameCheck(item.check, targetCriteria.find(targetItem => targetItem?.id === item.id)?.check, input.workbench)))) return false
   if ((input.report.status === "passed") !== hasReceipt) return false
   return !hasReceipt || validReceipt(input.result.taskGraphRepairReceipt, relation, input.report, input.node, input.rootTaskId)
 }
@@ -197,10 +199,16 @@ function validResultEnvelope(result: RawNode): boolean {
     && (result.finalItemId === null || id(result.finalItemId))
 }
 function criteriaOf(value: unknown): Array<RawNode | null> | null { return Array.isArray(value) ? value.map(record) : null }
-function sameCheck(left: unknown, right: unknown): boolean {
+function sameCheck(left: unknown, right: unknown, workbench?: WorkbenchTaskGraphReadOptions): boolean {
   const a = record(left), b = record(right)
-  return Boolean(a && b && exact(a, Reflect.ownKeys(b).filter((key): key is string => typeof key === "string").sort().join(","))
-    && Object.keys(a).length === Object.keys(b).length && Object.keys(a).every(key => a[key] === b[key]))
+  if (!a || !b || !exact(a, Reflect.ownKeys(b).filter((key): key is string => typeof key === "string").sort().join(","))
+    || Object.keys(a).length !== Object.keys(b).length) return false
+  if (workbench && a.kind === "candidate_location_in" && b.kind === "candidate_location_in") {
+    const locations = a.locations, targetLocations = b.locations
+    return Array.isArray(locations) && Array.isArray(targetLocations) && locations.length === targetLocations.length
+      && locations.every((location, index) => location === targetLocations[index])
+  }
+  return Object.keys(a).every(key => a[key] === b[key])
 }
 function parseJsonRecord(value: unknown): RawNode | null {
   try { return record(typeof value === "string" ? JSON.parse(value) as unknown : value) } catch { return null }

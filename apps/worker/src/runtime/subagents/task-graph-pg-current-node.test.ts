@@ -1,3 +1,4 @@
+import { Buffer } from "node:buffer"
 import { describe, expect, it } from "vitest"
 import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION } from "../planning/task-graph-verification.js"
 import { ROLE_RESULT_SCHEMA } from "./role-results.js"
@@ -60,7 +61,7 @@ const recovery = {
 } as const
 const validScoutResultWithSidecars: Record<string, unknown> = {
   ...canonicalScoutEnvelope, taskGraphVerificationReport: report,
-  discoveryAttempt: attemptSidecar(), discoveryRecovery: recovery,
+  discoveryAttempt: attemptSidecar(),
 }
 
 type FixtureOptions = Partial<{
@@ -74,7 +75,6 @@ type FixtureOptions = Partial<{
   hasPrivateSelectionContext: boolean
   registeredScoutEnvelope: unknown
   includeAttempt: boolean
-  includeRecovery: boolean
   discoveryAttempt: unknown
   discoveryRecovery: unknown
   result: unknown
@@ -87,12 +87,11 @@ function attemptSidecar(attemptCount = 1) {
 function completedScoutResult(options: FixtureOptions = {}): unknown {
   if (Object.hasOwn(options, "result")) return options.result
   const attempt = Object.hasOwn(options, "discoveryAttempt") ? options.discoveryAttempt : attemptSidecar(options.attemptCount)
-  const recoverySidecar = Object.hasOwn(options, "discoveryRecovery") ? options.discoveryRecovery : recovery
   return {
     ...canonicalScoutEnvelope,
     taskGraphVerificationReport: report,
     ...(options.includeAttempt === false ? {} : { discoveryAttempt: attempt }),
-    ...(options.includeRecovery === false ? {} : { discoveryRecovery: recoverySidecar }),
+    ...(Object.hasOwn(options, "discoveryRecovery") ? { discoveryRecovery: options.discoveryRecovery } : {}),
   }
 }
 
@@ -165,7 +164,7 @@ function loadedRepair(options: RepairFixtureOptions = {}): LoadedGraph {
   return { rootTaskId: "root-1", snapshot, item: { id: "task_graph:root-1", revision: 2, content: snapshot, createdAt: new Date(0) }, state, tasks }
 }
 
-function loadedAnalyst(): LoadedGraph {
+function loadedAnalyst(resultOverride?: unknown): LoadedGraph {
   const result = { schemaVersion: ROLE_RESULT_SCHEMA, role: "analyst", status: "completed", findings: [], evidence: [], summary: "No findings" }
   const envelope = { finalItemId: "final-analyst", finalText: JSON.stringify(result), status: "completed", stepCount: 1, structuredResult: result, toolCallCount: 1,
     taskGraphVerificationReport: { ...report, criteria: [{ criterionId: "finding-count", status: "passed", reasonCode: "criteria_met" }] } }
@@ -178,7 +177,7 @@ function loadedAnalyst(): LoadedGraph {
     attemptCount: 1, failureReason: null, result: envelope }
   const state = taskGraphState(snapshot, 2, new Map([[task.id, { status: task.status, failureReason: task.failureReason }]]), [])
   return { rootTaskId: "root-1", snapshot, item: { id: "task_graph:root-1", revision: 2, content: snapshot, createdAt: new Date(0) },
-    state, tasks: new Map([[task.id, task]]) }
+    state, tasks: new Map([[task.id, resultOverride === undefined ? task : { ...task, result: resultOverride }]]) }
 }
 
 describe("current TaskGraph query footprint projection", () => {
@@ -212,18 +211,11 @@ describe("current TaskGraph query footprint projection", () => {
     expect(node).not.toHaveProperty("discoveryQueryFootprint")
   })
 
-  it("validates recovery metadata independently and strips only its exact current-attempt shape", () => {
+  it("does not project completed recovery metadata without a persisted producer", () => {
     const withoutAttempt = currentTaskGraph(loaded({ includeAttempt: false })).nodes[0]!
     expect(withoutAttempt.resultProjection).toEqual(projectTaskGraphResult("scout", "completed", canonicalScoutEnvelope))
     expect(withoutAttempt).not.toHaveProperty("discoveryAttemptHealth")
-
-    for (const invalid of [
-      { ...recovery, attemptCount: 2 },
-      { ...recovery, jobIds: ["not-a-canonical-job-id"] },
-      { ...recovery, unexpected: "extra" },
-    ]) {
-      expect(currentTaskGraph(loaded({ discoveryRecovery: invalid })).nodes[0]?.resultProjection?.availability).toBe("unavailable")
-    }
+    expect(currentTaskGraph(loaded({ discoveryRecovery: recovery })).nodes[0]?.resultProjection?.availability).toBe("unavailable")
   })
 
   it("keeps malformed, conflicting, out-of-scope and unknown discovery metadata unavailable", () => {
@@ -292,6 +284,7 @@ describe("current TaskGraph query footprint projection", () => {
       loadedRepair({ includeAttempt: true, discoveryAttempt: { ...attemptSidecar(2), health: { ...health, unknown: true } } }),
       loadedRepair({ includeAttempt: true, discoveryAttempt: { ...attemptSidecar(2), queryFootprint: { ...footprint, unknown: true } } }),
       loadedRepair({ includeAttempt: true, includeRecovery: true }),
+      loadedRepair({ includeAttempt: true, includeRecovery: true, discoveryRecovery: { ...recovery, attemptCount: 2 } }),
       loadedRepair({ includeAttempt: true, includeRecovery: true, discoveryRecovery: { ...recovery, unknown: true } }),
       loadedRepair({ includeAttempt: true, extraResult: { unknownMetadata: true } }),
       loadedRepair({ includeAttempt: true, taskRole: "analyst" }),
@@ -334,11 +327,42 @@ describe("current TaskGraph query footprint projection", () => {
       .toThrow("task_graph_snapshot_repair_invalid")
   })
 
-  it("preserves the source envelope byte bound while removing verified metadata", () => {
-    const serialized = JSON.stringify(validScoutResultWithSidecars)
-    const oversized = `${serialized.slice(0, 1)}${" ".repeat(TASK_GRAPH_RESULT_SOURCE_BYTE_LIMIT)}${serialized.slice(1)}`
-    const node = currentTaskGraph(loaded({ result: oversized })).nodes[0]!
-    expect(node.resultProjection?.availability).toBe("unavailable")
+  it("keeps the canonical envelope byte bound after removing a verified report", () => {
+    const analystResult = { schemaVersion: ROLE_RESULT_SCHEMA, role: "analyst", status: "completed", findings: [], evidence: [], summary: "No findings" }
+    const canonicalBase = { finalItemId: "final-analyst", finalText: "", status: "completed", stepCount: 1,
+      structuredResult: analystResult, toolCallCount: 1 }
+    const finalText = "x".repeat(TASK_GRAPH_RESULT_SOURCE_BYTE_LIMIT - Buffer.byteLength(JSON.stringify(canonicalBase), "utf8") - 8)
+    const canonicalEnvelope = { ...canonicalBase, finalText }
+    const reportWithAnalystCriterion = { ...report, criteria: [{ criterionId: "finding-count", status: "passed", reasonCode: "criteria_met" }] }
+    const storedEnvelope = { ...canonicalEnvelope, taskGraphVerificationReport: reportWithAnalystCriterion }
+
+    expect(Buffer.byteLength(JSON.stringify(canonicalEnvelope), "utf8")).toBe(TASK_GRAPH_RESULT_SOURCE_BYTE_LIMIT - 8)
+    expect(Buffer.byteLength(JSON.stringify(storedEnvelope), "utf8")).toBeGreaterThan(TASK_GRAPH_RESULT_SOURCE_BYTE_LIMIT)
+    expect(currentTaskGraph(loadedAnalyst(storedEnvelope)).nodes[0]?.resultProjection)
+      .toEqual(projectTaskGraphResult("analyst", "completed", canonicalEnvelope))
+
+    const oversizedCanonical = { ...canonicalEnvelope, finalText: `${finalText}${"x".repeat(16)}` }
+    const oversizedStored = { ...oversizedCanonical, taskGraphVerificationReport: reportWithAnalystCriterion }
+    expect(currentTaskGraph(loadedAnalyst(oversizedStored)).nodes[0]?.resultProjection?.availability).toBe("unavailable")
+  })
+
+  it("keeps the canonical repaired envelope boundary after validating all repair sidecars", () => {
+    const canonicalBase = { ...canonicalScoutEnvelope, finalText: "" }
+    const finalText = "x".repeat(TASK_GRAPH_RESULT_SOURCE_BYTE_LIMIT - Buffer.byteLength(JSON.stringify(canonicalBase), "utf8") - 8)
+    const canonicalEnvelope = { ...canonicalBase, finalText }
+    expect(Buffer.byteLength(JSON.stringify(canonicalEnvelope), "utf8")).toBe(TASK_GRAPH_RESULT_SOURCE_BYTE_LIMIT - 8)
+
+    const fixture = loadedRepair({ includeAttempt: true, extraResult: { finalText } })
+    const stored = fixture.tasks.get("repair-task")?.result
+    expect(Buffer.byteLength(JSON.stringify(stored), "utf8")).toBeGreaterThan(TASK_GRAPH_RESULT_SOURCE_BYTE_LIMIT)
+    expect(currentTaskGraph(fixture).nodes[1]?.resultProjection)
+      .toEqual(projectTaskGraphResult("scout", "completed", canonicalEnvelope))
+
+    const oversizedFinalText = `${finalText}${"x".repeat(16)}`
+    const oversizedCanonical = { ...canonicalBase, finalText: oversizedFinalText }
+    expect(Buffer.byteLength(JSON.stringify(oversizedCanonical), "utf8")).toBeGreaterThan(TASK_GRAPH_RESULT_SOURCE_BYTE_LIMIT)
+    expect(currentTaskGraph(loadedRepair({ includeAttempt: true, extraResult: { finalText: oversizedFinalText } }))
+      .nodes[1]?.resultProjection?.availability).toBe("unavailable")
   })
 
   it("keeps malformed verification sidecars on the existing fail-closed path", () => {
@@ -358,5 +382,53 @@ describe("current TaskGraph query footprint projection", () => {
       structuredResult: { schemaVersion: ROLE_RESULT_SCHEMA, role: "analyst", status: "completed", findings: [], evidence: [], summary: "No findings" },
       toolCallCount: 1,
     }))
+  })
+})
+
+describe("current TaskGraph active child deadline advisory", () => {
+  function withDeadline(status: string, deadlineAt: unknown, observedAt: unknown = "2026-11-23T12:00:00.000Z") {
+    const base = loaded({ turn: "ordinary" }), task = base.tasks.get("child-1")!
+    const liveTask = { ...task, status: status as typeof task.status, result: status === "completed" ? task.result : null, absoluteDeadlineAt: deadlineAt, deadlineObservedAt: observedAt }
+    const state = taskGraphState(base.snapshot!, 2, new Map([["child-1", { status: liveTask.status, failureReason: null }]]), [])
+    return currentTaskGraph({ ...base, state, tasks: new Map([["child-1", liveTask]]) })
+  }
+
+  it("projects only a future deadline for an active child outside the existing node shape", () => {
+    const projected = withDeadline("running", "2026-11-23T12:30:00.000Z")
+    expect(projected.activeChildDeadlines).toEqual({ revision: 2, observedAt: "2026-11-23T12:00:00.000Z",
+      entries: [{ nodeKey: "scout", deadlineAt: "2026-11-23T12:30:00.000Z" }] })
+    expect(projected.nodes[0]).not.toHaveProperty("absoluteDeadlineAt")
+    expect(JSON.stringify(projected.activeChildDeadlines)).not.toContain("child-1")
+  })
+
+  it("keeps deadline entries in persisted graph node order independent of task row order", () => {
+    const base = loaded({ turn: "ordinary" }), template = base.snapshot!.nodes[0]!
+    const snapshot = { ...base.snapshot!, nodes: ["first", "second", "third"].map((key, index) => ({
+      ...template, key, taskId: `child-${index + 1}`,
+    })) }
+    const task = (id: string) => ({ ...base.tasks.get("child-1")!, id, status: "running" as const, result: null,
+      absoluteDeadlineAt: "2026-11-23T12:30:00.000Z", deadlineObservedAt: "2026-11-23T12:00:00.000Z" })
+    const tasks = new Map([["child-3", task("child-3")], ["child-1", task("child-1")], ["child-2", task("child-2")]])
+    const state = taskGraphState(snapshot, 2, new Map([...tasks].map(([id, row]) => [id, { status: row.status, failureReason: null }])), [])
+    const projected = currentTaskGraph({ ...base, snapshot, state, tasks })
+    expect(projected.activeChildDeadlines?.entries.map(entry => entry.nodeKey)).toEqual(["first", "second", "third"])
+  })
+
+  it.each(["queued", "running", "retrying", "waiting", "waiting_for_user"])("accepts only active status %s", status => {
+    expect(withDeadline(status, "2026-11-23T12:30:00.000Z").activeChildDeadlines?.entries).toHaveLength(1)
+  })
+
+  it.each([
+    ["completed", "2026-11-23T12:30:00.000Z", "2026-11-23T12:00:00.000Z"],
+    ["running", "2026-11-23T11:59:59.999Z", "2026-11-23T12:00:00.000Z"],
+    ["running", "not-a-date", "2026-11-23T12:00:00.000Z"],
+    ["running", "2026-11-23T12:30:00.000Z", "not-a-date"],
+    ["running", null, "2026-11-23T12:00:00.000Z"],
+  ])("omits terminal, expired, malformed or absent deadline %s", (status, deadlineAt, observedAt) => {
+    expect(withDeadline(status, deadlineAt, observedAt).activeChildDeadlines).toBeUndefined()
+  })
+
+  it("remains compatible with an older graph fixture that has no deadline columns", () => {
+    expect(currentTaskGraph(loaded({ turn: "ordinary" })).activeChildDeadlines).toBeUndefined()
   })
 })

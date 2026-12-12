@@ -14,6 +14,7 @@ const SIDE_EFFECT_TYPES = /receipt|lease|reservation|pending/i
 const NON_INHERITABLE_PRIVATE_EVENTS = new Set([
   "agent.plan.discovery_persona_snapshot",
   "agent.plan.discovery_persona_overflow",
+  "agent.plan.objective_location_question",
   "agent.plan.root_task_history_session_authorization",
   "agent.plan.root_task_history_memory_snapshot",
   "agent.plan.root_task_history_chronology_witness",

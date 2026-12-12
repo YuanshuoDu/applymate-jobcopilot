@@ -1,6 +1,6 @@
 import type { TimelineItem } from './timeline-reducer'
 import type { TaskTreeNode } from './types'
-
+import { projectTaskWorkerFailure } from './child-worker-failure'
 export interface SupervisorTurnSummary {
   readonly id: string
   readonly sessionId: string
@@ -9,6 +9,8 @@ export interface SupervisorTurnSummary {
   readonly selectedJobId?: string
   readonly selectedJobBatchPreparation?: true
   readonly status: string
+  readonly modelSettingsRecovery?: 'settings_changed' | 'settings_unconfirmed'
+  readonly providerResultUnknown?: true
   readonly revision: number
   readonly activeStepId: string | null
   readonly finalItemId: string | null
@@ -16,7 +18,6 @@ export interface SupervisorTurnSummary {
   readonly updatedAt: string
   readonly completedAt: string | null
 }
-
 export interface SupervisorTaskSummary {
   readonly id: string
   readonly sessionId: string
@@ -38,25 +39,27 @@ export interface SupervisorTaskSummary {
   readonly createdAt?: string
   readonly updatedAt?: string
 }
-
 export interface SupervisorTreeInput {
   readonly turns: readonly SupervisorTurnSummary[]
   readonly items: readonly TimelineItem[]
   readonly tasks?: readonly SupervisorTaskSummary[]
+  readonly expectedSessionId?: string
   readonly labels?: SupervisorTreeLabels
 }
-
 export interface SupervisorTreeLabels {
   readonly task: string
   readonly step: string
   readonly tool: string
 }
-
 const DEFAULT_LABELS: SupervisorTreeLabels = { task: 'Task', step: 'Step', tool: 'Tool' }
 const ACTIVE_TASK_STATUSES = new Set(['queued', 'running', 'retrying', 'waiting', 'waiting_for_user'])
 const ACTIVE_TURN_STATUSES = new Set(['queued', 'in_progress', 'waiting_for_dependency', 'waiting_for_approval', 'waiting_for_user'])
 export type TaskInterruptStatus = 'accepted' | 'interrupted' | 'failed'
 
+export function hasUnknownProviderResult(turn: SupervisorTurnSummary | null, sessionId: string): boolean {
+  return Boolean(turn && turn.sessionId === sessionId && turn.status === 'failed' && turn.completedAt
+    && turn.providerResultUnknown === true)
+}
 /** Projects interruption status from task rows and durable timeline events. */
 export function taskInterruptStatus(task: SupervisorTaskSummary, items: readonly TimelineItem[]): TaskInterruptStatus | null {
   if (task.status === 'interrupted') return 'interrupted'
@@ -66,13 +69,11 @@ export function taskInterruptStatus(task: SupervisorTaskSummary, items: readonly
   const type = record(event?.content).eventType
   return type === 'task.interrupt.accepted' ? 'accepted' : type === 'task.interrupt.failed' ? 'failed' : null
 }
-
 export function taskIsInterruptible(task: SupervisorTaskSummary, turn: SupervisorTurnSummary | undefined, status: TaskInterruptStatus | null): boolean {
   return Boolean(turn && task.rootTaskId && task.id !== task.rootTaskId && task.parentTaskId
     && ACTIVE_TASK_STATUSES.has(task.status) && ACTIVE_TURN_STATUSES.has(turn.status)
     && status !== 'accepted' && status !== 'interrupted')
 }
-
 export function projectSelectedTaskInterrupt(tasks: readonly SupervisorTaskSummary[], turns: readonly SupervisorTurnSummary[], selectedNode: TaskTreeNode | undefined, items: readonly TimelineItem[]) {
   const task = selectedNode?.kind === 'task' ? tasks.find(candidate => `task:${candidate.id}` === selectedNode.id) : undefined
   if (!task) return null
@@ -81,13 +82,13 @@ export function projectSelectedTaskInterrupt(tasks: readonly SupervisorTaskSumma
 }
 
 /** Projects authoritative turns plus timeline evidence into a read-only tree. */
-export function projectSupervisorTree({ turns, items, tasks = [], labels = DEFAULT_LABELS }: SupervisorTreeInput): TaskTreeNode[] {
+export function projectSupervisorTree({ turns, items, tasks = [], expectedSessionId, labels = DEFAULT_LABELS }: SupervisorTreeInput): TaskTreeNode[] {
   const itemsByTurn = groupBy(items, item => item.turnId)
   const tasksByTurn = groupBy(tasks, task => task.turnId ?? '')
   const turnNodes = [...turns].sort(compareCreated).map(turn => {
     const turnItems = itemsByTurn.get(turn.id) ?? []
     const children = projectEvidence(turnItems, turn.activeStepId, turn.status, labels)
-    const taskChildren = projectTaskTree(tasksByTurn.get(turn.id) ?? [], labels, turnItems)
+    const taskChildren = projectTaskTree(tasksByTurn.get(turn.id) ?? [], labels, turnItems, turn.sessionId)
     return {
       id: `turn:${turn.id}`,
       kind: 'turn' as const,
@@ -106,7 +107,7 @@ export function projectSupervisorTree({ turns, items, tasks = [], labels = DEFAU
       itemId: latestItem(orphanItems)?.id, children: projectEvidence(orphanItems, null, 'unknown', labels),
     })
   }
-  return [...turnNodes, ...projectTaskTree(orphanTasks, labels, orphanItems)]
+  return [...turnNodes, ...projectTaskTree(orphanTasks, labels, orphanItems, expectedSessionId)]
 }
 
 function projectEvidence(items: readonly TimelineItem[], activeStepId: string | null, turnStatus: string, labels: SupervisorTreeLabels): TaskTreeNode[] {
@@ -149,21 +150,26 @@ function projectTools(items: readonly TimelineItem[], fallbackLabel: string): Ta
   })
 }
 
-function projectTask(task: SupervisorTaskSummary, fallbackLabel: string, items: readonly TimelineItem[]): TaskTreeNode {
+function projectTask(task: SupervisorTaskSummary, fallbackLabel: string, items: readonly TimelineItem[], expectedSessionId?: string): TaskTreeNode {
   const evidence = latestItem(items.filter(item => item.taskId === task.id))
+  const failure = projectTaskWorkerFailure({
+    taskId: task.id, sessionId: task.sessionId, expectedSessionId, rootTaskId: task.rootTaskId,
+    parentTaskId: task.parentTaskId, role: task.role, taskType: task.taskType,
+    status: task.status, reason: task.failureReason,
+  })
   return {
     id: `task:${task.id}`,
     kind: 'task',
     label: displayGoal(task.goal) || task.role || task.taskType || fallbackLabel,
     status: task.status,
     itemId: evidence?.id,
-    detail: task.failureReason ?? undefined,
+    ...failure,
     resultAvailable: task.hasResult || evidence?.type === 'tool_result',
   }
 }
 
-function projectTaskTree(tasks: readonly SupervisorTaskSummary[], labels: SupervisorTreeLabels, items: readonly TimelineItem[]): TaskTreeNode[] {
-  const nodes = new Map(tasks.map(task => [task.id, projectTask(task, labels.task, items)]))
+function projectTaskTree(tasks: readonly SupervisorTaskSummary[], labels: SupervisorTreeLabels, items: readonly TimelineItem[], expectedSessionId?: string): TaskTreeNode[] {
+  const nodes = new Map(tasks.map(task => [task.id, projectTask(task, labels.task, items, expectedSessionId)]))
   const children = new Map<string, TaskTreeNode[]>()
   const roots: TaskTreeNode[] = []
   for (const task of tasks) {

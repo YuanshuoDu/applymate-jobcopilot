@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest"
+import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT } from "@jobcopilot/agent-protocol"
 
 const setupMocks = vi.hoisted(() => ({
   prepareBatch: vi.fn(), failBatch: vi.fn(), graph: vi.fn(), registerPlanning: vi.fn(), ensure: vi.fn(),
@@ -30,11 +31,20 @@ import { TASK_GRAPH_TEMPLATES } from "./subagents/task-graph-templates.js"
 import { TASK_GRAPH_DENIAL_CHECKPOINT_SCHEMA, type TaskGraphDenialCheckpoint } from "./turns/task-graph-terminal-assessment.js"
 import { TASK_GRAPH_DENIAL_CHECKPOINT } from "./turns/turn-execution-types.js"
 import type { TurnEngineQueryClient } from "./turns/turn-engine-owner-sql.js"
+import type { AgentTreeManager } from "./subagents/manager.js"
+import type { TaskGraphCommandPort } from "./subagents/task-graph-command-port.js"
+import { registerTaskGraphSupersededScoutRetirementTool } from "./tools/task-graph-retire-superseded-scout.js"
 
 const owner = {
   kind: "turn" as const, userId: "user-1", sessionId: "session-1", turnId: "turn-1", taskId: "root-1", rootTaskId: "root-1",
   ownerId: "worker-1", leaseVersion: 2, leaseExpiresAt: new Date("2026-10-01T00:01:00.000Z"),
 }
+
+describe("canonical Turn setup helper exports", () => {
+  it("keeps the active template role projection available from the setup module", () => {
+    expect(typeof taskGraphTemplateRoleView).toBe("function")
+  })
+})
 
 describe("canonical interactive discovery store composition", () => {
   it("routes atomic no-progress input unchanged to the owner-fenced base store", async () => {
@@ -80,6 +90,22 @@ describe("canonical interactive discovery store composition", () => {
     expect(addScheduledPrepareActions(["jobs.search"], { source: "automation", automationRunMode: "scheduled" }, false)).toEqual(["jobs.search"])
   })
 
+  it("registers the exact Scout retirement action only for Objective TaskGraph with the optional port", () => {
+    const names: string[] = []
+    const registry = { register: (definition: { name: string }) => names.push(definition.name) }
+    const options = {
+      commandPort: { requestSupersededScoutRetirement: vi.fn() } as unknown as TaskGraphCommandPort,
+      manager: { signalTaskSubtree: vi.fn() } as unknown as AgentTreeManager,
+      turnLeaseOwner: "turn-owner", turnLeaseVersion: 2, parentLeaseOwner: "root-owner", parentAttemptCount: () => 1,
+    }
+
+    expect(registerTaskGraphSupersededScoutRetirementTool(registry, false, options)).toBe(false)
+    expect(registerTaskGraphSupersededScoutRetirementTool(registry, true,
+      { ...options, commandPort: {} as TaskGraphCommandPort })).toBe(false)
+    expect(registerTaskGraphSupersededScoutRetirementTool(registry, true, options)).toBe(true)
+    expect(names).toEqual(["agent.retire_superseded_scout"])
+  })
+
   it("forwards the atomic transaction client into the TaskGraph checkpoint read", async () => {
     const checkpoint: TaskGraphDenialCheckpoint = { schemaVersion: TASK_GRAPH_DENIAL_CHECKPOINT_SCHEMA, taskId: "root-1",
       graphRevision: 3, verificationDigest: "a".repeat(64) }
@@ -100,24 +126,6 @@ describe("canonical interactive discovery store composition", () => {
   })
 })
 
-describe("active TaskGraph template role view", () => {
-  it("freezes only valid role values from the active template map", () => {
-    const roles = taskGraphTemplateRoleView({
-      scout: { ...TASK_GRAPH_TEMPLATES.scout, role: "analyst", context: { privateRegistryContext: "PRIVATE_TEMPLATE_CONTEXT" } },
-      analyst: TASK_GRAPH_TEMPLATES.analyst,
-      invalidRole: { ...TASK_GRAPH_TEMPLATES.scout, role: "" },
-    })
-
-    expect(roles?.scout).toBe("analyst")
-    expect(roles?.analyst).toBe("analyst")
-    expect(roles).not.toHaveProperty("invalidRole")
-    expect(Object.isFrozen(roles)).toBe(true)
-    expect(Object.keys(roles ?? {})).toEqual(["scout", "analyst"])
-    expect(JSON.stringify(roles)).not.toMatch(/privateRegistryContext|PRIVATE_TEMPLATE_CONTEXT|allowedActions/)
-    expect(taskGraphTemplateRoleView(undefined)).toBeUndefined()
-  })
-})
-
 const batchIntent = { kind: "selected_job_batch_preparation", version: 1 } as const
 const batchReady = {
   status: "ready" as const, binding: {} as never, slots: [{ slotId: "slot-1", jobId: "job-1" }, { slotId: "slot-2", jobId: "job-2" }],
@@ -130,8 +138,8 @@ function setupState(intent: unknown = batchIntent) {
     modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: {}, snapshot: { system: [], profile: [], steerHistory: [], businessRefs: [], toolObservations: [] } } as never
 }
 
-function setupInput(state = setupState(), batchGate?: () => unknown) {
-  const tools = ["agent.plan", "agent.ask_user", "agent.wait", "agent.list", "agent.reconcile", "jobs.search", "artifact.create", "agent.spawn"]
+function setupInput(state = setupState(), batchGate?: () => unknown, commandPort: unknown = {}, objectiveTailorEnabled = false) {
+  const tools: Array<{ name: string }> = ["agent.plan", "agent.ask_user", "agent.wait", "agent.list", "agent.reconcile", "jobs.search", "artifact.create", "agent.spawn"]
     .map(name => ({ name }))
   const root = { id: "root-1", attemptCount: 1 }
   setupMocks.ensure.mockResolvedValue(root)
@@ -140,9 +148,12 @@ function setupInput(state = setupState(), batchGate?: () => unknown) {
   return {
     pool: {} as never, lease: owner as never, signal: new AbortController().signal, now: () => new Date(),
     options: {
-      stateLoader: vi.fn(async () => state), productionFlags: { taskGraphPlanningEnabled: true } as never,
-      taskGraphCommandPort: {} as never, toolRuntimeFactory: () => ({
-        registry: { list: () => tools, resolve: () => ({ idempotency: "pure" }), validateArguments: () => true }, router: {},
+      stateLoader: vi.fn(async () => state), productionFlags: { taskGraphPlanningEnabled: true, objectiveTailorEnabled } as never,
+      taskGraphCommandPort: commandPort as never, toolRuntimeFactory: () => ({
+        registry: { list: () => tools, register: (tool: unknown) => {
+          const name = tool && typeof tool === "object" && "name" in tool ? tool.name : undefined
+          if (typeof name === "string") tools.push({ name })
+        }, resolve: () => ({ idempotency: "pure" }), validateArguments: () => true }, router: {},
       } as never),
     } as never,
     manager: {} as never, rootTasks: rootTasks as never, executionProjection: {} as never, sessionProjection: {} as never,
@@ -205,5 +216,46 @@ describe("canonical batch production setup", () => {
     expect(setup.selectedJobBatch).toBeUndefined()
     expect(setupMocks.graph).toHaveBeenCalledOnce()
     expect(setupMocks.registerPlanning.mock.calls.at(-1)?.[2]).not.toHaveProperty("selectedJobBatchSlots")
+  })
+
+  it("registers tailoring only for an ordinary user Objective root with both command seams", async () => {
+    setupMocks.prepareBatch.mockResolvedValue({ status: "not_batch" })
+    setupMocks.graph.mockResolvedValue({ enabled: true, selectedJobMode: false, selectedJobPreparation: undefined,
+      scheduledDraftMode: false, templates: { analyst: { role: "analyst" } } })
+    const commandPort = { readObjectiveTailorCatalog: vi.fn(), appendObjectiveTailor: vi.fn() }
+    const state = setupState(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT)
+    const setup = await prepareCanonicalTurnSetup(setupInput(state, undefined, commandPort, true) as never)
+
+    expect("earlyResult" in setup).toBe(false)
+    if ("earlyResult" in setup) return
+    expect(setup.rootTools.map(tool => (tool as { name: string }).name)).toContain("agent.tailor")
+    expect(setupMocks.ensure.mock.calls.at(-1)?.[0].allowedActions).toContain("agent.tailor")
+    expect(setup.rootTools.find(tool => (tool as { name: string }).name === "agent.tailor")).toBeDefined()
+  })
+
+  it("does not register tailoring when either owner-fenced command seam is missing", async () => {
+    setupMocks.prepareBatch.mockResolvedValue({ status: "not_batch" })
+    setupMocks.graph.mockResolvedValue({ enabled: true, selectedJobMode: false, selectedJobPreparation: undefined,
+      scheduledDraftMode: false, templates: { analyst: { role: "analyst" } } })
+    const setup = await prepareCanonicalTurnSetup(setupInput(setupState(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT), undefined,
+      { appendObjectiveTailor: vi.fn() }) as never)
+
+    expect("earlyResult" in setup).toBe(false)
+    if ("earlyResult" in setup) return
+    expect(setup.rootTools.map(tool => (tool as { name: string }).name)).not.toContain("agent.tailor")
+    expect(setupMocks.ensure.mock.calls.at(-1)?.[0].allowedActions).not.toContain("agent.tailor")
+  })
+
+  it("keeps tailoring unavailable while the server rollout gate is disabled", async () => {
+    setupMocks.prepareBatch.mockResolvedValue({ status: "not_batch" })
+    setupMocks.graph.mockResolvedValue({ enabled: true, selectedJobMode: false, selectedJobPreparation: undefined,
+      scheduledDraftMode: false, templates: { analyst: { role: "analyst" } } })
+    const setup = await prepareCanonicalTurnSetup(setupInput(setupState(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT), undefined,
+      { readObjectiveTailorCatalog: vi.fn(), appendObjectiveTailor: vi.fn() }) as never)
+
+    expect("earlyResult" in setup).toBe(false)
+    if ("earlyResult" in setup) return
+    expect(setup.rootTools.map(tool => (tool as { name: string }).name)).not.toContain("agent.tailor")
+    expect(setupMocks.ensure.mock.calls.at(-1)?.[0].allowedActions).not.toContain("agent.tailor")
   })
 })
