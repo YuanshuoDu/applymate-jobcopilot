@@ -11,6 +11,9 @@ import { completeNativeSemanticRejectionStepWithClient } from "./native-semantic
 import { nativeSemanticSchemaConflict, readNativeSemanticRejectionsWithClient } from "./native-semantic-rejection-ledger.js"
 import { commitTurnNoProgress } from "./turn-engine-no-progress-terminalization.js"
 import { appendTurnEngineEventBatch } from "./turn-engine-event-batch.js"
+import type { ObjectiveHistoryBuildIntentMode } from "./objective-history-owner-build-intent.js"
+import { updateItemWithJobSourceProofWithClient } from "../tools/job-source-proof-repo.js"
+import type { TerminalLocatorOptIn } from "./turn-engine-terminal-history.js"
 function json(value: RepositoryJsonValue): string { return JSON.stringify(value) }
 function sameJson(left: unknown, right: unknown): boolean { return JSON.stringify(toRepositoryJson(left)) === JSON.stringify(toRepositoryJson(right)) }
 function ownedTurn(owner: ExecutionOwnerFence, base: number, turnIdParameter: number, sessionParameter: number, allowWaiting = false): { sql: string; values: unknown[] } {
@@ -21,7 +24,15 @@ function ownedTurn(owner: ExecutionOwnerFence, base: number, turnIdParameter: nu
     values: [...fence.values],
   }
 }
-export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: TurnEngineTerminalGuard): TurnEngineStore {
+export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: TurnEngineTerminalGuard,
+  options: { readonly enableJobSourceProofWrites?: boolean; readonly terminalLocatorOptions?: Extract<TerminalLocatorOptIn, { readonly maintainEligibleDirectory: true }>;
+    readonly objectiveHistoryBuildIntent?: ObjectiveHistoryBuildIntentMode } = {}): TurnEngineStore {
+  const enableJobSourceProofWrites = options.enableJobSourceProofWrites ?? process.env.AGENT_SCOUT_JOB_SOURCE_PROOF_WRITES_ENABLED === "true"
+  const buildIntent = options.objectiveHistoryBuildIntent, locator = options.terminalLocatorOptions
+  const objectiveHistoryBuildIntent = buildIntent === true && locator?.persistTerminalLocator === true
+    && locator.maintainEligibleDirectory === true && locator.maintainExplicitObjectiveDirectory !== true ? buildIntent
+    : buildIntent === "explicit-v3" && locator?.persistTerminalLocator === true
+      && locator.maintainEligibleDirectory === true && locator.maintainExplicitObjectiveDirectory === true ? buildIntent : undefined
   return attachTurnQuestionStore({
     async resolveNativeSemanticProgressMode(input) {
       try { return await tenantTransaction(pool, input.owner.userId, client => resolveNativeSemanticProgressModeWithClient(client, input)) }
@@ -162,24 +173,36 @@ export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: Tu
         await assertCurrentItemLineage(client, input.owner, input.itemId)
         const guard = ownedTurn(input.owner, 12, 9, 8, true)
         const stepAttempt = input.owner.kind === "task" ? 'owner_task."attemptCount"' : "1"
-        const result = await client.query<{ id: string; revision: number }>(`UPDATE "agent_items" AS item SET "status" = $1, "phase" = $2, "content" = $3::jsonb,
+        const updateResultItem = async (): Promise<TurnEngineItem> => {
+          const result = await client.query<{ id: string; revision: number }>(`UPDATE "agent_items" AS item SET "status" = $1, "phase" = $2, "content" = $3::jsonb,
           "revision" = item."revision" + 1, "startedAt" = $4, "completedAt" = $5, "updatedAt" = $6 ${guard.sql}
           AND item."id" = $7 AND item."sessionId" = $8 AND item."turnId" = $9 AND item."taskId" = $10
           AND item."revision" = $11 AND turn."id" = item."turnId" AND turn."sessionId" = item."sessionId"
           AND (item."stepId" IS NULL OR EXISTS (SELECT 1 FROM "agent_steps" AS owner_step
             WHERE owner_step."id" = item."stepId" AND owner_step."turnId" = item."turnId" AND owner_step."sessionId" = item."sessionId"
               AND owner_step."taskId" = item."taskId" AND owner_step."attempt" = ${stepAttempt}))
-          RETURNING item."id", item."revision"`, [input.status, input.phase, json(input.content), input.startedAt, input.completedAt, input.now, input.itemId, input.owner.sessionId, input.owner.turnId, input.owner.taskId, input.expectedRevision, ...guard.values])
-        if (!result.rows[0]) throw conflict(`item ${input.itemId} revision ${input.expectedRevision}`)
-        return result.rows[0]
+            RETURNING item."id", item."revision"`, [input.status, input.phase, json(input.content), input.startedAt, input.completedAt, input.now, input.itemId, input.owner.sessionId, input.owner.turnId, input.owner.taskId, input.expectedRevision, ...guard.values])
+          if (!result.rows[0]) throw conflict(`item ${input.itemId} revision ${input.expectedRevision}`)
+          return result.rows[0]
+        }
+        if (enableJobSourceProofWrites && input.jobSourceProof) {
+          if (input.status !== "completed" || input.phase !== null || input.completedAt === null) throw conflict(`item ${input.itemId} source proof state`)
+          return updateItemWithJobSourceProofWithClient(client, {
+            owner: input.owner, proof: input.jobSourceProof, resultItemId: input.itemId,
+            expectedRevision: input.expectedRevision, now: input.now,
+          }, updateResultItem)
+        }
+        return updateResultItem()
       })
     },
-    async appendEvent(input): Promise<{ id: string }> { return (await appendTurnEngineEventBatch(pool, [input]))[0]! },
+    async appendEvent(input): Promise<{ id: string }> {
+      return (await appendTurnEngineEventBatch(pool, [input], undefined, objectiveHistoryBuildIntent))[0]!
+    },
     async appendEvents(inputs): Promise<readonly { id: string }[]> { return appendTurnEngineEventBatch(pool, inputs) },
     async recordFinalResponse(input) {
       if (input.owner.kind !== "turn") throw conflict(`child final response ${input.owner.taskId}`)
-      if (input.terminal) return commitTurnTerminal(pool, { ...input.terminal, owner: input.owner, response: input.response, now: input.now }, terminalGuard)
-      if (input.noProgress) return commitTurnNoProgress(pool, input.owner, input.response, input.now, input.noProgress, appendTurnEngineEventBatch)
+      if (input.terminal) return commitTurnTerminal(pool, { ...input.terminal, owner: input.owner, response: input.response, now: input.now }, terminalGuard, options.terminalLocatorOptions)
+      if (input.noProgress) return commitTurnNoProgress(pool, input.owner, input.response, input.now, input.noProgress, appendTurnEngineEventBatch, options.terminalLocatorOptions)
       return tenantTransaction(pool, input.owner.userId, async (client: QueryClient) => {
         if (!await lockOpenSession(client, input.owner)) throw conflict(`turn ${input.owner.turnId}`)
         const guard = ownerFenceSql(input.owner, 5, true)

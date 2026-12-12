@@ -225,10 +225,33 @@ function safeFailureCategory(error) {
   if (error instanceof Error && error.name === "AssertionError") return "task_graph_failure"
   return "other"
 }
+function safeScoutRestartModelFailureCategory(error, checkingArchivedScoutWait) {
+  const category = safeFailureCategory(error)
+  if (category !== "other" || !(error instanceof Error)) return category
+  switch (error.message) {
+    case "p3_discovery_restored_scout_not_completed": return "restored_scout_incomplete"
+    case "p3_durable_wait_result_missing": return checkingArchivedScoutWait ? "archived_scout_wait_missing" : "archived_analyst_wait_missing"
+    case "p3_discovery_replan_tool_missing": return "analyst_plan_tool_missing"
+    case "p3_plan_receipt_missing":
+    case "p3_plan_task_ids_missing":
+    case "p3_discovery_analyst_plan_task_mismatch": return "analyst_plan_receipt_invalid"
+    case "p3_discovery_analyst_wait_tool_missing": return "analyst_wait_tool_missing"
+    case "p3_discovery_analyst_task_missing":
+    case "p3_discovery_analyst_wait_receipt_invalid": return "analyst_wait_receipt_invalid"
+    case "p3_typed_verification_report_not_restored:finding-count": return "analyst_verification_invalid"
+    case "p3_discovery_final_graph_incomplete": return "final_graph_incomplete"
+    default: return "other"
+  }
+}
 function assertSafeFailureCategoryProjection() {
   const known = safeFailureCategory(new Error("p3_persisted_plan_ledger_projection_invalid"))
   const unknown = safeFailureCategory(new Error("p3_persisted_plan_ledger_projection_invalid:private-detail"))
-  if (known !== "plan_ledger_projection_invalid" || unknown !== "other") {
+  const sharedWaitError = new Error("p3_durable_wait_result_missing")
+  if (known !== "plan_ledger_projection_invalid" || unknown !== "other"
+    || safeScoutRestartModelFailureCategory(sharedWaitError, true) !== "archived_scout_wait_missing"
+    || safeScoutRestartModelFailureCategory(sharedWaitError, false) !== "archived_analyst_wait_missing"
+    || safeScoutRestartModelFailureCategory(new Error("p3_durable_wait_result_missing:private-detail"), true) !== "other"
+    || safeFailureCategory(sharedWaitError) !== "other") {
     throw new Error("p3_failure_category_projection_self_test_failed")
   }
 }
@@ -1616,10 +1639,12 @@ async function startDiscoveryRuntime(workerOwnerId, resume) {
     ...(stateLoader ? { stateLoader } : {}),
     modelRuntimeFactory() {
       let modelRounds = 0
+      let checkingArchivedScoutWait = false
       const adapter = {
         id: resume ? "p3-process-restart-discovery-resume-model" : "p3-process-restart-discovery-plan-model", profile: modelProfile(),
         async *stream(request) {
           modelRounds++
+          checkingArchivedScoutWait = false
           const graph = graphFromRequest(request), nodes = Array.isArray(graph?.nodes) ? graph.nodes.map(record) : []
           if (!resume && modelRounds === 1) {
             if (!request.tools.some(tool => record(tool)?.name === "agent.plan")) throw new Error("p3_discovery_initial_plan_tool_missing")
@@ -1641,8 +1666,10 @@ async function startDiscoveryRuntime(workerOwnerId, resume) {
             throw new Error("p3_discovery_restored_scout_not_completed")
           }
           if (!analyst) {
+            checkingArchivedScoutWait = true
             waitOutcomeFromRequest(request, outcome => outcome.status === "ready"
               && outcome.tasks.some(task => record(task)?.taskId === scout.taskId && record(task)?.status === "completed"))
+            checkingArchivedScoutWait = false
             if (!request.tools.some(tool => record(tool)?.name === "agent.plan")) throw new Error("p3_discovery_replan_tool_missing")
             yield toolCall(discoveryAnalystPlanCallId, "agent.plan", { expectedRevision: graph.revision, nodes: [
               node("analyst", "analyst", discoveryAnalystGoal, ["Return an evidence-bound score"], ["scout"]),
@@ -1690,7 +1717,8 @@ async function startDiscoveryRuntime(workerOwnerId, resume) {
       }
       return {
         adapter: captureModelStreamFailure(adapter, error => {
-          if (resume) say("P3_DISCOVERY_PARENT_MODEL_FAILURE " + safeFailureCategory(error))
+          if (resume) say("P3_DISCOVERY_PARENT_MODEL_FAILURE " + (ids.scoutHistoryWitness === true
+            ? safeScoutRestartModelFailureCategory(error, checkingArchivedScoutWait) : safeFailureCategory(error)))
         }),
         registry: {}, candidates: [],
       }
@@ -2845,6 +2873,17 @@ async function runDiscoverySecondWorker() {
   const historySupport = historyModule ? historyModule.createScoutHistoryRestartSupport({
     candidateJobId: ids.jobId, paddingJobId: ids.paddingJobId,
   }) : undefined
+  const resumeLoaderModule = historySupport ? await import("./production-child-resume-loaders.ts") : undefined
+  const defaultResumeLoader = resumeLoaderModule?.createProductionChildResumeLoaders(pool).resumeLoader
+  const resumeLoader = historySupport ? async lease => {
+    const isHistoryScoutAttempt = lease.role === "scout" && lease.goal === discoveryScoutGoal && lease.attemptCount === 2
+      && lease.sessionId === ids.sessionId && lease.turnId === ids.turnId
+    if (!isHistoryScoutAttempt) return defaultResumeLoader?.(lease)
+    const observed = resumeLoaderModule.createProductionChildResumeLoaders(pool, diagnostic => {
+      say("P3_DISCOVERY_SCOUT_RESUME_FAILURE " + JSON.stringify(diagnostic))
+    })
+    return observed.resumeLoader?.(lease)
+  } : undefined
   const historyTurnStoreModule = historySupport ? await import("../turns/turn-engine-store.ts") : undefined
   const historyTurnStore = historyTurnStoreModule?.createPgTurnEngineStore(pool)
   const finalReadBatchEmitted = new Map()
@@ -2869,6 +2908,7 @@ async function runDiscoverySecondWorker() {
   } : undefined
   const executeChild = createProductionChildExecutor({
     pool, authorizeUsage: async () => noReservationUsageAuthorization(),
+    ...(resumeLoader ? { resumeLoader } : {}),
     ...(turnStore ? { turnStore } : {}),
     ...(historySupport ? { jobDiscoveryClient: historySupport.client } : {}),
     modelRuntimeFactory({ task }) {

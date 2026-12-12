@@ -2,6 +2,7 @@ import type pg from "pg"
 
 import type { CanonicalTurnRuntimeOptions } from "../runtime/canonical-turn-runtime.js"
 import type { ProductionAgentFlags } from "../runtime/production-agent-flags.js"
+import type { RootTaskHistoryEligibleOwnerBuildDispatcherOptions } from "./root-task-history-eligible-owner-build-dispatcher.js"
 import type { ProductionChildRuntimeOptions } from "../runtime/subagents/production-child-runtime.js"
 import type { SubagentExecutor } from "./subagent-queue.js"
 import type {
@@ -33,8 +34,46 @@ export type ProductionWorkerRuntimeInput = {
   readonly pool: pg.Pool
   readonly workerId: string
   readonly productionFlags: ProductionAgentFlags
+  readonly rootTaskHistoryOwnerBuild?: true | RootTaskHistoryEligibleOwnerBuildDispatcherOptions
   readonly onBootstrapReady?: ProductionAgentRuntimeStartupOptions["onBootstrapReady"]
   readonly startAgentRunWorker: ProductionAgentRuntimeStartupOptions["startAgentRunWorker"]
+}
+
+type RootTaskHistoryOwnerBuildSelection = Readonly<{
+  bootstrapOption: ProductionWorkerRuntimeInput["rootTaskHistoryOwnerBuild"]
+  nativeExplicitHistoryBuild: boolean
+}>
+
+async function captureRootTaskHistoryOwnerBuild(input: ProductionWorkerRuntimeInput): Promise<RootTaskHistoryOwnerBuildSelection> {
+  const option = input.rootTaskHistoryOwnerBuild
+  if (option === undefined || option === true) return { bootstrapOption: option, nativeExplicitHistoryBuild: false }
+  let prototype: object | null
+  try { prototype = Object.getPrototypeOf(option) } catch { throw new TypeError("owner_history_nomination_resource_invalid") }
+  if (prototype !== Object.prototype && prototype !== null) throw new TypeError("owner_history_nomination_resource_invalid")
+  const keys = Reflect.ownKeys(option)
+  const mode = Object.getOwnPropertyDescriptor(option, "mode")
+  const expectedKeys = mode ? ["nominationPool", "mode"] : ["nominationPool"]
+  if (keys.length !== expectedKeys.length || keys.some(key => typeof key !== "string" || !expectedKeys.includes(key))) {
+    throw new TypeError("owner_history_nomination_resource_invalid")
+  }
+  const nominationPool = Object.getOwnPropertyDescriptor(option, "nominationPool")
+  if (!nominationPool?.enumerable || !Object.hasOwn(nominationPool, "value")) {
+    throw new TypeError("owner_history_nomination_resource_invalid")
+  }
+  const candidate = nominationPool.value
+  if (!candidate || typeof candidate !== "object" || typeof (candidate as { connect?: unknown }).connect !== "function"
+    || candidate === input.pool) throw new TypeError("owner_history_nomination_resource_invalid")
+  if (!mode) return { bootstrapOption: Object.freeze({ nominationPool: candidate }) as RootTaskHistoryEligibleOwnerBuildDispatcherOptions,
+    nativeExplicitHistoryBuild: false }
+  const { ROOT_TASK_HISTORY_OWNER_BUILD_EXPLICIT_MODE } = await import("./root-task-history-eligible-owner-build-job.js")
+  if (!mode.enumerable || !Object.hasOwn(mode, "value") || mode.value !== ROOT_TASK_HISTORY_OWNER_BUILD_EXPLICIT_MODE) {
+    throw new TypeError("owner_history_nomination_resource_invalid")
+  }
+  if (input.productionFlags.crossSessionRootTaskHistoryEnabled !== true) {
+    throw new TypeError("root_task_history_owner_build_v3_requires_cross_session_history")
+  }
+  return { bootstrapOption: Object.freeze({ nominationPool: candidate, mode: ROOT_TASK_HISTORY_OWNER_BUILD_EXPLICIT_MODE }),
+    nativeExplicitHistoryBuild: true }
 }
 
 /** Assemble the production runtime and bootstrap registrations shared by Worker startup and its composition fixtures. */
@@ -43,6 +82,8 @@ export async function startProductionWorkerRuntime(
   dependencies: ProductionWorkerRuntimeDependencies,
 ): Promise<ProductionWorkerBootstrap> {
   const { pool, productionFlags } = input
+  const ownerBuild = await captureRootTaskHistoryOwnerBuild(input)
+  const nativeExplicitHistoryBuild = ownerBuild.nativeExplicitHistoryBuild
   const waitResolver = productionFlags.consumeWaitOutcomes ? {} : undefined
   let childExecutor: SubagentExecutor | undefined
 
@@ -55,6 +96,10 @@ export async function startProductionWorkerRuntime(
         productionFlags,
         executionProjection: dependencies.createCanonicalExecutionProjection(pool),
         sessionProjection: dependencies.createCanonicalSessionProjection(pool),
+        ...(nativeExplicitHistoryBuild ? {
+          privateTerminalHistoryMaintenance: "certified-explicit",
+          privateObjectiveHistoryBuildIntent: "explicit-v3",
+        } : {}),
       })
       childExecutor = dependencies.createOptionalProductionChildExecutor({
         enabled: productionFlags.childExecutionEnabled,
@@ -66,6 +111,7 @@ export async function startProductionWorkerRuntime(
     bootstrapOptions: () => ({
       ...(childExecutor ? { subagents: { execute: childExecutor } } : {}),
       ...(waitResolver ? { waitResolver } : {}),
+      ...(ownerBuild.bootstrapOption !== undefined ? { rootTaskHistoryOwnerBuild: ownerBuild.bootstrapOption } : {}),
     }),
     onBootstrapReady: input.onBootstrapReady,
     startAgentRunWorker: input.startAgentRunWorker,

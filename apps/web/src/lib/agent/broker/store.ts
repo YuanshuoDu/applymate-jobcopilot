@@ -3,7 +3,7 @@ import { Prisma, PrismaClient } from "@prisma/client"
 import { appendAgentEventWithOutboxInTransaction } from "../session/fact-store"
 import { projectQuestionWaitInTransaction } from "./item-projector"
 import { waitItemId } from "./item-ids"
-import { resolvePendingApprovalInTransaction } from "../approval/decision"
+import { resolvePendingApprovalInTransaction, type PendingApprovalDecisionInput } from "../approval/decision"
 import { ApprovalStoreError } from "../approval/types"
 import {
   AgentWaitError,
@@ -182,7 +182,7 @@ export async function createQuestionWait(db: PrismaClient, input: QuestionWaitIn
   })
 }
 
-export async function decideApproval(db: PrismaClient, input: ApprovalDecisionInput): Promise<WaitCommandResult> {
+export async function decideApproval(db: PrismaClient, input: ApprovalDecisionInput, options?: { receiptFence?: NonNullable<PendingApprovalDecisionInput["receiptFence"]>; rejectSubmitApproval?: true }): Promise<WaitCommandResult> {
   return db.$transaction(async (tx) => {
     await lockSession(tx, input.sessionId, input.userId)
     const duplicate = await duplicateResult(tx, commandKey(input.clientMessageId))
@@ -195,6 +195,8 @@ export async function decideApproval(db: PrismaClient, input: ApprovalDecisionIn
     try {
       approval = await resolvePendingApprovalInTransaction(tx, {
         id: input.waitId, userId: input.userId, sessionId: input.sessionId, decision: input.decision, now,
+        ...(options?.receiptFence ? { receiptFence: options.receiptFence } : {}),
+        ...(options?.rejectSubmitApproval ? { rejectSubmitApproval: true } : {}),
       })
     } catch (error) {
       if (error instanceof ApprovalStoreError) {
