@@ -5,6 +5,7 @@ import { parseTaskGraphSnapshot } from "@jobcopilot/agent-protocol"
 import { parseTaskGraphFailedBranchReconciliationReceipt, TASK_GRAPH_FAILED_BRANCH_RECONCILIATION_SCHEMA_VERSION }
   from "@jobcopilot/agent-protocol/task-graph-failed-branch-reconciliation"
 import { db } from "@/lib/db"
+import { readWorkbenchTaskGraphSnapshot, WORKBENCH_TASK_GRAPH_READ_OPTIONS } from "@/lib/task-graph-workbench-snapshot"
 
 const EVENT_TYPE = "agent.plan.reconciliation"
 const codecs = {
@@ -51,7 +52,8 @@ function validScope(scope: DisplayScope): boolean {
     && Number.isSafeInteger(scope.revision) && scope.revision >= 1
 }
 
-function project(events: readonly unknown[], scope: DisplayScope, graph: unknown): FailedBranchReplacementDisplay | null {
+function project(events: readonly unknown[], scope: DisplayScope, graph: unknown,
+  workbench?: typeof WORKBENCH_TASK_GRAPH_READ_OPTIONS): FailedBranchReplacementDisplay | null {
   try {
     if (!validScope(scope) || events.length !== 1) return null
     const event = validEvent(events[0], scope)
@@ -72,7 +74,7 @@ function project(events: readonly unknown[], scope: DisplayScope, graph: unknown
       relation.planEvent.id,
     ])
     if (relatedEventIds.has(event.id)) return null
-    const snapshot = parseTaskGraphSnapshot(graph)
+    const snapshot = parseTaskGraphSnapshot(graph, workbench)
     if (!snapshot || snapshot.nodes.length < 1) return null
     const sourceKeys = new Set(relation.sources.map(source => source.source.nodeKey))
     const sourceTaskIds = new Set(relation.sources.map(source => source.source.taskId))
@@ -98,9 +100,14 @@ function project(events: readonly unknown[], scope: DisplayScope, graph: unknown
 export async function readFailedBranchReplacementDisplay(input: Readonly<{
   scope: DisplayScope
   graph: unknown
+  workbench?: typeof WORKBENCH_TASK_GRAPH_READ_OPTIONS
 }>): Promise<FailedBranchReplacementDisplay | null> {
   try {
-    if (!validScope(input.scope) || !parseTaskGraphSnapshot(input.graph)) return null
+    if (!validScope(input.scope)) return null
+    const graph = input.workbench
+      ? readWorkbenchTaskGraphSnapshot(input.graph)?.content
+      : input.graph
+    if (!parseTaskGraphSnapshot(graph, input.workbench)) return null
     const { scope } = input
     const events = await db.agentEvent.findMany({
       where: {
@@ -115,7 +122,7 @@ export async function readFailedBranchReplacementDisplay(input: Readonly<{
         type: true, actor: true, correlationId: true, causationId: true, idempotencyKey: true, payload: true },
       take: 2,
     })
-    return project(events, scope, input.graph)
+    return project(events, scope, graph, input.workbench)
   } catch {
     return null
   }
