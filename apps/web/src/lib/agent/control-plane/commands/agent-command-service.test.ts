@@ -1249,7 +1249,11 @@ describe("AgentCommandService", () => {
     expect(fake.state.active?.input).toMatchObject({ goal: "Retry discovery", content, intent })
   })
 
-  it.each(["user", "automation"] as const)("preserves the selected sponsorship country and exact budget snapshot for a %s retry", async (source) => {
+  it.each([
+    { name: "user retry of user predecessor", commandSource: "user", predecessorSource: "user" },
+    { name: "automation retry of automation predecessor", commandSource: "automation", predecessorSource: "automation" },
+    { name: "automation retry of user predecessor", commandSource: "automation", predecessorSource: "user" },
+  ] as const)("preserves the selected sponsorship country and exact budget snapshot for $name", async ({ commandSource, predecessorSource }) => {
     const sponsorshipTargetCountry = {
       schemaVersion: "agent-harness.v2.objective-sponsorship-target-country.v1",
       countryCode: "IE",
@@ -1262,12 +1266,14 @@ describe("AgentCommandService", () => {
     }
     const predecessorBudget = { limits: { maxOutputTokens: 32, maxSteps: 7 }, executionPolicy: { source: "server" } }
     const fake = makeDb({ retryTarget: {
-      ...retryTarget("failed", input, source, "canonical_task_graph"), budgetSnapshot: predecessorBudget,
+      ...retryTarget("failed", input, predecessorSource, "canonical_task_graph"), budgetSnapshot: predecessorBudget,
     } })
 
-    await new AgentCommandService(fake.db).retry(retryCommand("retry_objective_country", 4, source))
+    await new AgentCommandService(fake.db).retry(retryCommand("retry_objective_country", 4, commandSource))
 
     expect(fake.state.active).toMatchObject({
+      userId: "user_1",
+      sessionId: "session_1",
       input: {
         goal: "Find eligible roles",
         intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT,

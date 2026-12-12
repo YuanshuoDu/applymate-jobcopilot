@@ -27,6 +27,7 @@ const source = readFileSync(new URL('./AgentUnifiedStreamComposer.tsx', import.m
 const streamSource = readFileSync(new URL('./AgentUnifiedStream.tsx', import.meta.url), 'utf8')
 const formSource = readFileSync(new URL('./AgentObjectiveContextForm.tsx', import.meta.url), 'utf8')
 const taskModeSource = readFileSync(new URL('./agent-composer-task-mode.ts', import.meta.url), 'utf8')
+const countrySource = readFileSync(new URL('./AgentTaskSponsorshipCountry.tsx', import.meta.url), 'utf8')
 
 const emptyFormState: AgentObjectiveContextFormState = {
   objective: '', context: '', sponsorshipTargetCountryCode: '', open: false, pending: false, accepted: false, error: null,
@@ -131,7 +132,7 @@ describe('Agent unified stream composer', () => {
     expect(isObjectiveDraftPending(failed)).toBe(true)
 
     expect(source).toContain('const objectiveContextEntryAvailable = canShowObjectiveContextEntry(Boolean(resumeSessionId), timelineRestoring, Boolean(turnComposer), liveBlocks.length, waitingForAnswer)')
-    expect(source).toContain('<AgentObjectiveContextForm')
+    expect(source).toContain('<AgentObjectiveContextEntry')
     expect(source).toContain('available={objectiveContextEntryAvailable}')
     expect(formSource).toContain('if (!available) return null')
     expect(formSource.indexOf('useReducer(objectiveContextFormReducer')).toBeLessThan(formSource.indexOf('if (!available) return null'))
@@ -156,6 +157,18 @@ describe('Agent unified stream composer', () => {
   it('passes selected Session Turn readiness into the Task availability gate', () => {
     expect(source).toContain("turnStateReadiness: resumeSessionId ? turnComposer?.turnStateReadiness ?? 'loading' : 'ready'")
     expect(source).toContain('resolveComposerTaskAvailability({')
+  })
+
+  it('scopes the Task country control to ready recovery, available Task mode, and the selected Session', () => {
+    expect(source).toContain('snapshot: taskRecovery.snapshot')
+    expect(source).toContain('selectedSessionId: resumeSessionId ?? null')
+    expect(source).toContain("composerMode === 'task' && taskAvailability.kind === 'available' && taskRecovery.canStartTask")
+    expect(source).toContain('{taskCountry.enabled && <AgentTaskSponsorshipCountry')
+    expect(source).toContain('sponsorshipTargetCountryCode: taskCountry.countryCode || undefined')
+    expect(source).toContain('onTaskCountryReset: taskCountry.clear')
+    expect(countrySource).toContain('input.snapshot.kind === \'ready\' ? input.snapshot.accountScope : null')
+    expect(countrySource).not.toContain('localStorage')
+    expect(countrySource).not.toContain('data-account-scope')
   })
 
   it('rejects attachment changes while the accepted task switches Sessions', () => {
@@ -208,8 +221,9 @@ describe('Agent unified stream composer', () => {
     const unlockFrameAt = taskModeSource.indexOf('window.requestAnimationFrame(release)')
     expect(commitGuardAt).toBeGreaterThanOrEqual(0)
     expect(unlockFrameAt).toBeGreaterThan(commitGuardAt)
-    const waitAt = source.indexOf('waitForObjectiveSessionSwitch()', source.indexOf('onAccepted={(sessionId, objective)'))
-    const recordAt = source.indexOf("onSessionRecorded(sessionId, objective, 'Task · Accepted')")
+    expect(source).toContain('waitForSessionSwitch={waitForObjectiveSessionSwitch}')
+    const waitAt = formSource.indexOf('waitForSessionSwitch()')
+    const recordAt = formSource.indexOf("onSessionRecorded(sessionId, objective, 'Task · Accepted')")
     expect(waitAt).toBeGreaterThanOrEqual(0)
     expect(recordAt).toBeGreaterThan(waitAt)
   })
@@ -223,17 +237,17 @@ describe('Agent unified stream composer', () => {
 
   it('offers objective and background only for a fresh composer without touching ordinary context', () => {
     expect(source).toContain('canShowObjectiveContextEntry(Boolean(resumeSessionId), timelineRestoring, Boolean(turnComposer), liveBlocks.length, waitingForAnswer)')
-    expect(source).toContain('<AgentObjectiveContextForm')
+    expect(source).toContain('<AgentObjectiveContextEntry')
     expect(source).toContain('startLockRef={sessionStartLockRef}')
     expect(source).toContain('turnComposer.send(outgoing)')
     expect(source).toContain('attachmentComposerContext(attachedFiles)')
-    const formStart = source.indexOf('<AgentObjectiveContextForm')
+    const formStart = source.indexOf('<AgentObjectiveContextEntry')
     const composerStart = source.indexOf('<AgentComposer', formStart)
     expect(source.slice(formStart, composerStart)).not.toContain('setAttachedFiles')
   })
 
   it('keeps the legacy objective entry while routing explicit Task submissions through durable recovery', () => {
-    expect(source).toContain('<AgentObjectiveContextForm')
+    expect(source).toContain('<AgentObjectiveContextEntry')
     expect(source).toContain('useAgentTaskRecovery({')
     expect(source).toContain('startRecoverableTask: taskRecovery.startTask')
     expect(source).toContain('consumeAcceptedAttempt: taskRecovery.consumeAccepted')

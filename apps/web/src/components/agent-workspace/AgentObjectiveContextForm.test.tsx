@@ -11,6 +11,7 @@ import {
 } from './AgentObjectiveContextForm'
 
 const source = readFileSync(new URL('./AgentObjectiveContextForm.tsx', import.meta.url), 'utf8')
+const countrySource = readFileSync(new URL('./AgentTaskSponsorshipCountry.tsx', import.meta.url), 'utf8')
 
 const emptyState: AgentObjectiveContextFormState = {
   objective: '', context: '', allowedLocationsDraft: '', sponsorshipTargetCountryCode: '', open: false, pending: false, accepted: false, error: null,
@@ -88,9 +89,11 @@ describe('AgentObjectiveContextForm', () => {
   it('keeps the copy and interaction boundary explicit', () => {
     expect(source).toContain('The objective defines what must be complete. Background is reference material for the task.')
     expect(source).toContain('Allowed job locations (optional)')
-    expect(source).toContain('Sponsorship target country (optional)')
-    expect(source).toContain('No target country selected')
-    expect(source).toContain('ISO_3166_1_ALPHA_2_CODES.map')
+    expect(source).toContain('<AgentTaskSponsorshipCountry')
+    expect(countrySource).toContain('Sponsorship target country (optional)')
+    expect(countrySource).toContain('The country you select applies to this task only.')
+    expect(countrySource).toContain('No target country selected')
+    expect(countrySource).toContain('ISO_3166_1_ALPHA_2_CODES.map')
     expect(source).toContain('one location per line')
     expect(source).toContain('Dublin does not match Dublin, Ireland. Aliases are not inferred.')
     expect(source).toContain('Text is sent unchanged.')
