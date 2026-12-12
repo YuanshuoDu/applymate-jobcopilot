@@ -20,7 +20,7 @@ import { hydrateNativeVerificationHistoricalAdvisories } from "./subagents/nativ
 import { recoverCanonicalTurnQuestionContext } from "./turns/turn-question-runtime-support.js"
 import { buildCanonicalTurnResumeState } from "./canonical-turn-wait-resume-accounting.js"
 import { applyCompletionRecovery, FINAL_EVIDENCE_RECOVERY_FEEDBACK } from "./turns/completion-recovery-context.js"
-import { restoreTaskGraphDenialProgress, TASK_GRAPH_DENIAL_CHECKPOINT_EVENT_TYPE } from "./turns/task-graph-denial-resume.js"
+import { restoreTaskGraphDenialState, TASK_GRAPH_DENIAL_CHECKPOINT_EVENT_TYPE } from "./turns/task-graph-denial-resume.js"
 import { recoverInteractiveDiscoveryCompletedToolBatch, safeInteractiveDiscoveryRecoveryReporter, type InteractiveDiscoveryRecoveryStage } from "./turns/interactive-discovery-completed-tool-batch-recovery.js"
 export type CanonicalTurnState = {
   readonly scope: TenantScope
@@ -103,18 +103,19 @@ export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lea
     const turn = turnResult.rows[0]
     if (!turn) throw new Error("turn_not_owned")
     const persistedInput = object(turn.input)
+    const persistedIntent = object(persistedInput.intent), resultInputKind = providerResultUnknownTurnInputKind(turn.input, turn.source, turn.executionMode, turn.rootTaskId)
     if (Object.hasOwn(persistedInput, "verifiedShortlistSelection")) {
       const intent = object(persistedInput.intent)
       if (!validate(TurnIntentSchema, intent) || intent.kind !== SELECTED_JOB_BATCH_PREPARATION_INTENT.kind || intent.version !== SELECTED_JOB_BATCH_PREPARATION_INTENT.version) throw new Error("turn_intent_invalid")
     }
     const consumedWaits = options.consumeWaitOutcomes ? await consumeDurableWaitOutcomes({ client, lease, turn, now }) : []
     const stepsResult = await client.query<Row>(
-      `SELECT "id", "taskId", "ordinal", "attempt", "status", "finishReason", "errorCode", "completedAt", "inputThroughSequence", "consumedInputIds", "providerResponseId", "providerConversationId", "modelProfileSnapshot", "inputTokens", "outputTokens", "estimatedCostUsd"
+      `SELECT "id", "taskId", "ordinal", "attempt", "status", "finishReason", "errorCode"${resultInputKind === "interactive_discovery" ? ', "completedAt", "providerResponseId", "providerConversationId", "modelProfileSnapshot"' : ''}, "inputThroughSequence", "consumedInputIds", "inputTokens", "outputTokens", "estimatedCostUsd"
        FROM "agent_steps" WHERE "turnId" = $1 AND "sessionId" = $2 AND ("taskId" IS NULL OR "taskId" = $3)
        ORDER BY "ordinal" ASC, "attempt" ASC`, [lease.turnId, lease.sessionId, turn.rootTaskId],
     )
     const itemsResult = await client.query<Row>(
-      `SELECT "id", "stepId", "taskId", "type", "status", "phase", "revision", "content" FROM "agent_items" WHERE "turnId" = $1 AND "sessionId" = $2
+      `SELECT "id", "stepId", "taskId", "type", "status"${resultInputKind === "interactive_discovery" ? ', "phase"' : ''}, "revision", "content" FROM "agent_items" WHERE "turnId" = $1 AND "sessionId" = $2
        AND ("taskId" IS NULL OR "taskId" = $3) AND "type" IN ('tool_call', 'tool_result') ORDER BY "createdAt" ASC, "id" ASC`, [lease.turnId, lease.sessionId, turn.rootTaskId],
     )
     const eventsResult = await client.query<Row>(
@@ -123,7 +124,7 @@ export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lea
        JOIN "agent_sessions" AS event_session ON event_session."id" = event."sessionId" AND event_session."userId" = $4
        JOIN "agent_turns" AS event_turn ON event_turn."id" = event."turnId" AND event_turn."sessionId" = event."sessionId" AND event_turn."userId" = $4 LEFT JOIN "agent_items" AS event_item ON event_item."id" = event."itemId" AND event_item."sessionId" = event."sessionId" AND event_item."turnId" = event."turnId" AND event_item."taskId" = $3
        WHERE event."turnId" = $1 AND event."sessionId" = $2 AND (event."taskId" IS NULL OR event."taskId" = $3)
-         AND event."type" IN ('step.started', 'model.started', 'model.completed', 'model.usage', 'model.failed', 'tool_call.started', 'tool_call.completed', 'tool_call.failed', 'step.completed', 'final.rejected', 'item.started', 'item.delta', 'item.completed', '${STEERING_MARKER_EVENT_TYPE}', '${COGNITIVE_AGENDA_EVENT_TYPE}', '${TASK_GRAPH_DENIAL_CHECKPOINT_EVENT_TYPE}')
+         AND event."type" IN (${resultInputKind === "interactive_discovery" ? "'step.started', " : ""}'model.started', 'model.completed', 'model.usage', ${resultInputKind === "interactive_discovery" ? "'model.failed', " : ""}'tool_call.started', 'tool_call.completed', 'tool_call.failed', 'step.completed', 'final.rejected', 'item.started', 'item.delta', 'item.completed', '${STEERING_MARKER_EVENT_TYPE}', '${COGNITIVE_AGENDA_EVENT_TYPE}', '${TASK_GRAPH_DENIAL_CHECKPOINT_EVENT_TYPE}')
        ORDER BY event."sequence" ASC`, [lease.turnId, lease.sessionId, turn.rootTaskId, lease.userId],
     )
     const priorInputs = await client.query<Row>(
@@ -186,24 +187,24 @@ export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lea
       lease, rootTaskId, steps: stepsResult.rows, items: itemsResult.rows, events: eventsResult.rows, observations: snapshot.toolObservations, snapshot,
       reader: options.durableWaitControlReader, now,
     }) : undefined
-    const persistedIntent = object(persistedInput.intent), resultInputKind = providerResultUnknownTurnInputKind(turn.input, source, turn.executionMode, rootTaskId), candidate = stepsResult.rows.at(-1), completedBatchCandidate = resultInputKind === "interactive_discovery" && !!rootTaskId && candidate?.status === "streaming" && !!restoredAgenda
+    const candidate = stepsResult.rows.at(-1), completedBatchCandidate = resultInputKind === "interactive_discovery" && !!rootTaskId && candidate?.status === "streaming" && !!restoredAgenda
     reportRecoveryStage(resultInputKind === "interactive_discovery" ? completedBatchCandidate ? "candidate_eligible" : "candidate_ineligible" : "turn_input_ineligible"); const completedBatch = completedBatchCandidate && candidate && rootTaskId && restoredAgenda
       ? await recoverInteractiveDiscoveryCompletedToolBatch({ client, pool, lease, turn, rootTaskId, step: candidate, steps: stepsResult.rows, items: itemsResult.rows,
         events: eventsResult.rows, agenda: restoredAgenda, now, reportStage: reportRecoveryStage }) : null
-    const last = stepsResult.rows[stepsResult.rows.length - 1]
-    const taskGraphDenialProgress = rootTaskId ? restoreTaskGraphDenialProgress({ steps: stepsResult.rows, items: itemsResult.rows,
-      events: eventsResult.rows, scope: { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId } }) : undefined
+    const last = stepsResult.rows[stepsResult.rows.length - 1], ordinaryObjective = resultInputKind === "ordinary_objective" && rootTaskId
+      ? { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId } : undefined
+    const denial = rootTaskId ? restoreTaskGraphDenialState({ steps: stepsResult.rows, items: itemsResult.rows, events: eventsResult.rows,
+      scope: { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId },
+    }, ordinaryObjective !== undefined) : undefined
     const ordinalResult = await client.query<Row>(
       `SELECT MAX("ordinal") AS "maxOrdinal" FROM "agent_steps" WHERE "turnId" = $1 AND "sessionId" = $2`, [lease.turnId, lease.sessionId],
     )
     const maxOrdinal = ordinalResult.rows[0]?.maxOrdinal === null || ordinalResult.rows[0]?.maxOrdinal === undefined ? null : Number(ordinalResult.rows[0].maxOrdinal)
     const baseResume = buildCanonicalTurnResumeState({ last, maxOrdinal, steps: stepsResult.rows,
       persistedToolCallCount: itemsResult.rows.filter(item => item.type === "tool_call").length, items: itemsResult.rows, events: eventsResult.rows,
-      scope: { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId: rootTaskId ?? "" }, recoveredWaitControl, taskGraphDenialProgress })
-    const ordinaryEnvelope = resultInputKind === "ordinary_objective"
-    const objectiveScope = rootTaskId ? { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId } : undefined
-    const ordinaryObjective = ordinaryEnvelope ? objectiveScope : undefined
-    const committedAgendaResumeScope = resultInputKind ? objectiveScope : undefined
+      scope: { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId: rootTaskId ?? "" }, recoveredWaitControl,
+      taskGraphDenialProgress: denial?.progress })
+    const objectiveScope = rootTaskId ? { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId } : undefined, committedAgendaResumeScope = resultInputKind ? objectiveScope : undefined
     const retiredSuccessor = ordinaryObjective ? await prepareRetiredStartedSuccessorCandidate({ client,
       owner: executionOwnerFence({ kind: "turn", taskId: ordinaryObjective.rootTaskId, lease }), ordinaryObjective, proofHint,
       steps: stepsResult.rows, events: eventsResult.rows, receipt: restoredAgenda, nextOrdinal: baseResume?.nextOrdinal }) : null
@@ -222,10 +223,11 @@ export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lea
     if (retirementNomination && (!ordinaryObjective || !baseResume || !proofHint || typeof last?.id !== "string")) throw new Error("retired_agenda_resume_fence_invalid")
     const retired = retirementNomination ? await prepareRetiredAgendaResume(client, { ...ordinaryObjective!, ownerId: lease.ownerId, leaseVersion: lease.leaseVersion }, last!.id as string, baseResume!.nextOrdinal) : null
     if (retirementNomination && (!retired || !restoredAgenda) || retiredSuccessor && (retired || !restoredAgenda)) throw new Error("retired_agenda_resume_fence_invalid")
-    const resume = baseResume && restoredAgenda ? { ...baseResume, cognitiveAgendaReceipt: restoredAgenda, ...(staged ? { preAgendaStep: staged.proof } : {}), ...(retired ? { retiredAgendaStep: retired.proof } : {}), ...(retiredSuccessor ? { retiredAgendaStep: retiredSuccessor.proof } : {}) } : baseResume
+    const resume = baseResume && { ...baseResume, ...(restoredAgenda ? { cognitiveAgendaReceipt: restoredAgenda, ...(staged ? { preAgendaStep: staged.proof } : {}), ...(retired ? { retiredAgendaStep: retired.proof } : {}), ...(retiredSuccessor ? { retiredAgendaStep: retiredSuccessor.proof } : {}) } : {}),
+      ...(denial?.recovery ? { taskGraphRepairRecovery: denial.recovery } : {}) }
     if (resume?.finalEvidenceRecoveryUsed) snapshot = applyCompletionRecovery(snapshot, "resume", FINAL_EVIDENCE_RECOVERY_FEEDBACK)
     const intent = turnIntent(turn.input), result = {
-      scope, goal, turnInput: turn.input, ...(source ? { source } : {}), ...(ordinaryEnvelope ? { ordinaryObjectiveContextBinding: true as const } : {}),
+      scope, goal, turnInput: turn.input, ...(source ? { source } : {}), ...(resultInputKind === "ordinary_objective" ? { ordinaryObjectiveContextBinding: true as const } : {}),
       ...(resultInputKind ? { providerResultUnknownContextBinding: true as const } : {}), ...(runMode ? { automationRunMode: runMode } : {}),
       modelProfileSnapshot: json(turn.modelProfileSnapshot), toolPolicySnapshot: turn.toolPolicySnapshot ?? {}, budgetSnapshot: turn.budgetSnapshot ?? {}, executionMode: typeof turn.executionMode === "string" ? turn.executionMode : null,
       ...(intent ? { intent } : {}),
@@ -239,9 +241,7 @@ export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lea
     if ((staged || retired || retiredSuccessor || completedBatch) && commitResult.command !== "COMMIT") throw new Error("committed_agenda_commit_unconfirmed")
     discard = false
     committed = true; reportRecoveryStage("state_loaded")
-    staged?.afterCommit()
-    retired?.afterCommit()
-    retiredSuccessor?.afterCommit()
+    staged?.afterCommit(); retired?.afterCommit(); retiredSuccessor?.afterCommit()
     return result
   } catch (error: unknown) {
     reportRecoveryStage("state_load_failed"); if (!committed) await client.query("ROLLBACK").catch(() => undefined)
