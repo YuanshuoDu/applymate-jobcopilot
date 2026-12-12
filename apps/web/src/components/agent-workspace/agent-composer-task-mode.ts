@@ -133,7 +133,9 @@ export interface SubmitComposerTaskOptions {
   readonly isBusy: boolean
   readonly selectedSessionId: string | null
   readonly selectedSessionRef: MutableRefObject<string | null>
-  readonly startRecoverableTask: (objective: string, target: ComposerTaskTarget) => Promise<RecoverableComposerTaskOutcome>
+  readonly startRecoverableTask: (objective: string, target: ComposerTaskTarget, sponsorshipTargetCountryCode?: string) => Promise<RecoverableComposerTaskOutcome>
+  readonly sponsorshipTargetCountryCode?: string
+  readonly onTaskCountryReset?: () => void
   readonly consumeAcceptedAttempt: (outcome: Extract<RecoverableComposerTaskOutcome, { kind: 'accepted' }>) => Promise<void>
   readonly startLockRef: MutableRefObject<boolean>
   readonly setTaskStartBusy: (busy: boolean) => void
@@ -173,7 +175,11 @@ export async function submitComposerTask(options: SubmitComposerTaskOptions): Pr
   const selectedSessionAtStart = options.selectedSessionId
   try {
     const objective = options.objectiveDraft.trim()
-    const outcome = await options.startRecoverableTask(objective, target)
+    const outcome = options.sponsorshipTargetCountryCode === undefined
+      ? await options.startRecoverableTask(objective, target)
+      : await options.startRecoverableTask(objective, target, options.sponsorshipTargetCountryCode)
+    if (outcome.kind === 'accepted' || outcome.kind === 'recovery'
+      || outcome.kind === 'unavailable' && outcome.attemptKey) options.onTaskCountryReset?.()
     if (options.selectedSessionRef.current !== selectedSessionAtStart) {
       window.dispatchEvent(new Event('applymate:sessions-changed'))
       if (outcome.kind === 'accepted' || outcome.kind === 'recovery' && outcome.state.kind === 'accepted') {

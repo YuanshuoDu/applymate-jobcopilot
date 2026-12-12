@@ -1,14 +1,15 @@
 import { randomUUID } from "node:crypto"
 import { Prisma } from "@prisma/client"
 import type { InputContentPart, TurnSource, VerifiedShortlistSelectionBinding } from "@jobcopilot/agent-protocol"
+import type { ObjectiveSponsorshipTargetCountry } from "@jobcopilot/shared"
 import { appendAgentEventWithOutboxInTransaction } from "../../session/fact-store"
 import { readRootOutputTokenBudgetSnapshot } from "../root-output-token-budget"
 import { activeTurnChanged, sessionNotFound } from "./errors"
 import { rootTurnExecutionData } from "./root-turn-execution-mode"
+import { bindRootTurnInput } from "./objective-turn-country-binding"
 import type { CommandDisposition, CommandIdentity, InterruptDisposition, ObjectiveVerificationRequirements, SelectedJobPreparationScope, ServerAgentTurnIntent } from "./types"
 
-export { fallbackDisposition, findExistingCommand } from "./existing-command"
-export type { ExistingCommand } from "./existing-command"
+export { fallbackDisposition, findExistingCommand, type ExistingCommand } from "./existing-command"
 
 export const ACTIVE_TURN_STATUSES = [
   "queued",
@@ -51,7 +52,6 @@ export interface RootTurnCreationOptions {
 function json(value: unknown): Prisma.InputJsonValue {
   return value as Prisma.InputJsonValue
 }
-
 export function commandEventKey(clientMessageId: string): string {
   return `agent-command:${clientMessageId}`
 }
@@ -87,30 +87,30 @@ export async function findActiveTurn(
     select: { id: true, source: true, status: true, revision: true, input: true },
   })
 }
-
 function actorFor(source: TurnSource): "user" | "system" { return source === "user" ? "user" : "system" }
-
 export async function createRootTurn(
   tx: CommandTransaction,
-  command: CommandIdentity,
+  command: CommandIdentity & { targetTurnId?: string },
   content: InputContentPart[],
   explicitGoal?: string,
   selectedJobPreparation?: SelectedJobPreparationScope,
   intent?: ServerAgentTurnIntent,
   verificationRequirements?: ObjectiveVerificationRequirements | null, verifiedShortlistSelection?: VerifiedShortlistSelectionBinding,
+  sponsorshipTargetCountry?: ObjectiveSponsorshipTargetCountry,
   options: RootTurnCreationOptions = {},
 ): Promise<ActiveTurn> {
   const goal = explicitGoal ?? (content.filter((part) => part.type === "text").map((part) => part.text).join("\n").trim() || "Process the provided content")
-  const { input, ...mode } = rootTurnExecutionData(command, {
-    goal, content, selectedJobPreparation, intent, verificationRequirements, verifiedShortlistSelection,
-    pinValidatedSingleJob: options.pinValidatedSingleJob === true,
-  })
+  const execution = rootTurnExecutionData(command, { goal, content, selectedJobPreparation, intent,
+    verificationRequirements, verifiedShortlistSelection, pinValidatedSingleJob: options.pinValidatedSingleJob === true })
+  const binding = await bindRootTurnInput(tx, { command, content, explicitGoal, selectedJobPreparation, intent,
+    verificationRequirements, verifiedShortlistSelection, sponsorshipTargetCountry })
+  const input = { ...execution.input, ...binding.input }, executionMode = execution.executionMode ?? binding.executionMode
   const turn = await tx.agentTurn.create({
     data: {
       id: randomUUID(),
       sessionId: command.sessionId,
       userId: command.userId,
-      ...mode,
+      ...(executionMode ? { executionMode } : {}),
       status: "queued",
       source: command.source,
       input: json(input),

@@ -10,9 +10,8 @@ import { acceptRetriedInput } from "./retry-lineage"
 import { requirePersistedRootBudgetSnapshot } from "../root-output-token-budget"
 import { assertSteeringCapacity } from "./steering-capacity"
 import {
-  acceptInputFacts, assertExpectedTurn, createRootTurn, findActiveTurn,
-  findExistingCommand, lockOpenSession, fallbackDisposition,
-  type CommandTransaction,
+  acceptInputFacts, assertExpectedTurn, createRootTurn, fallbackDisposition,
+  findActiveTurn, findExistingCommand, lockOpenSession, type CommandTransaction,
 } from "./transaction"
 import { lockOwnedSessionForObjectiveReplacement } from "./session-control"
 import type {
@@ -167,7 +166,7 @@ export class AgentCommandService {
 
       if (!active) {
         const turn = await createRootTurn(tx, command, command.content, undefined, command.selectedJobPreparation,
-          undefined, undefined, undefined, { pinValidatedSingleJob: true })
+          undefined, undefined, undefined, undefined, { pinValidatedSingleJob: true })
         return acceptInputFacts(tx, command, command.content, turn, command.delivery, "started", true)
           .then((facts) => ({ ...facts, disposition: "started" as const }))
       }
@@ -242,7 +241,7 @@ export class AgentCommandService {
 
       const retryBudgetSnapshot = requirePersistedRootBudgetSnapshot(target.budgetSnapshot)
       const created = await createRootTurn(tx, command, persisted.content, persisted.goal, persisted.selectedJobPreparation,
-        persisted.intent, persisted.verificationRequirements, undefined, { budgetSnapshot: retryBudgetSnapshot })
+        persisted.intent, persisted.verificationRequirements, undefined, persisted.sponsorshipTargetCountry, { budgetSnapshot: retryBudgetSnapshot })
       return acceptRetriedInput(tx, command, target, persisted, () => acceptInputFacts(tx, command, persisted.content, created, "follow_up", "started", true))
     })
   }
