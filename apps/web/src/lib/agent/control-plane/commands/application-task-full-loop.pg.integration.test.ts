@@ -5716,7 +5716,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
               return { applicationTaskId: proof.durable.task.id, fillTurnId: proof.durable.fillTurnId,
                 applicationStatus: proof.durable.task.status, checkpoint: proof.durable.task.checkpoint,
                 fillTurnStatus: proof.durable.turn.status, jobStatus: proof.durable.job.status,
-                jobWorkflowState: proof.durable.job.workflowState, fillAttemptOrdinal: fillers[0].attemptCount,
+                jobWorkflowState: proof.durable.job.workflowState, expectedFillAttemptCount: recorded.attemptCount,
+                fillAttemptOrdinal: fillers[0].attemptCount,
                 fillBrowserStartCount: 1 as const,
                 submitAttemptCount, resultReceiptCount: proof.durable.result.count,
                 executionSettlementCount: proof.durable.execution.settledCount }
@@ -5774,6 +5775,15 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       expect(completedReportSlots).toHaveLength(8)
       expect(completedReportSlots.every(slot => slot && Object.keys(slot).sort().join(",") ===
         "applicationStatus,job,ordinal,retirementReason,reviewStatus,reviewTurnId,submissionEvidence,tailoringStatus")).toBe(true)
+      for (const { ordinal, jobId } of candidates) {
+        const slot = completedReportSlots[ordinal - 1]
+        const ownedJob = ownedJobLabelById.get(jobId)
+        if (!slot || !ownedJob) throw new Error("Objective completed report omitted an owned Job slot")
+        expect(slot.ordinal).toBe(ordinal)
+        expect(jsonRecord(slot.job)).toEqual({ company: ownedJob.company, role: ownedJob.role })
+        const proof = completedProofByOrdinal.get(ordinal)
+        if (proof) expect(proof.durable.job.id).toBe(ownedJob.id)
+      }
       for (const ordinal of currentOrdinals) {
         const proof = completedProofByOrdinal.get(ordinal), slot = completedReportSlots[ordinal - 1]
         if (!proof || !slot) throw new Error("Objective completed report omitted a submitted slot")
