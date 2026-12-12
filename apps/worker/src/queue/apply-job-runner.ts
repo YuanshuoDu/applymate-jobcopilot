@@ -237,10 +237,10 @@ export function createApplyJobProcessor(
 
       const browserExecution = runApplyBrowserSession(context, reviewed ? reviewedTransport?.(reviewed, context.taskContext) : undefined);
       state.activeBrowserExecution = browserExecution;
-      await Promise.race([
-        browserExecution,
-        new Promise<never>((_, reject) => setTimeout(() => reject(new Error("Apply timeout: exceeded 5 minutes")), APPLY_TIMEOUT_MS)),
-      ]);
+      let applyTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
+      await Promise.race([browserExecution, new Promise<never>((_, reject) => applyTimeoutTimer = setTimeout(
+        () => reject(new Error("Apply timeout: exceeded 5 minutes")), APPLY_TIMEOUT_MS))])
+        .finally(() => { if (applyTimeoutTimer) clearTimeout(applyTimeoutTimer); });
     } catch (error: unknown) {
       if (await handleApplyJobFailure(context, error)) throw error;
     } finally {

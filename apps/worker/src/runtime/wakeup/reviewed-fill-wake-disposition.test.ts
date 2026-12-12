@@ -14,6 +14,7 @@ vi.mock("../../queue/settled-approved-fill-dependency-park.js", async () => {
 })
 
 import { createGenericWakeupPager, deferProtectedReviewedSubmitWake, observeProtectedReviewedSubmitWake, readReviewedFillWakeDisposition } from "./reviewed-fill-wake-disposition.js"
+import type { AgentTurnWakeupPayload } from "./types.js"
 
 const identity = { userId: "owner", sessionId: "session", fillTurnId: "fill", rootTaskId: "root",
   applicationTaskId: "application", approvalId: "application-fill:application:fill",
@@ -24,7 +25,8 @@ const root: Record<string, unknown> = { id: "root", sessionId: "session", turnId
   role: "orchestrator", taskType: "root", depth: 0, attemptCount: 1, status: "waiting_for_user", result: null,
   leaseOwner: null, leaseExpiresAt: null, interruptRequestedAt: null, completedAt: null, closedAt: null,
   nextAttemptAt: null, failureReason: null, turnSource: "user", turnExecutionMode: "canonical_task_graph",
-  turnInput: {}, turnStatus: "waiting_for_approval", turnRevision: 9 }
+  turnInput: {}, turnStatus: "waiting_for_approval", turnRevision: 9, turnLeaseOwnerId: null,
+  turnLeaseStartedAt: null, turnLeaseExpiresAt: null }
 const task: Record<string, unknown> = { id: "application", userId: "owner", jobId: "job", sessionId: "session", fillTurnId: "fill",
   fillTurnSessionId: "session", fillTurnUserId: "owner", status: "filling", checkpoint: "submission_authorized",
   workerTaskId: "submit-worker" }
@@ -35,6 +37,7 @@ const originalRunningRoot = {
 function ownedClient(rootRow: Record<string, unknown> = root, taskRow: Record<string, unknown> = task) {
   const query = vi.fn(async (sql: string) => {
     if (sql.includes("set_config")) return { rows: [{ set_config: "owner" }], rowCount: 1 }
+    if (sql.includes('AS "allowed"')) return { rows: [{ allowed: rootRow.stopOrPausePending !== true }], rowCount: 1 }
     if (sql.includes('FROM "sub_agent_tasks" AS root')) return { rows: [rootRow], rowCount: 1 }
     if (sql.includes('FROM "application_tasks"')) return { rows: [taskRow], rowCount: 1 }
     throw new Error("unexpected disposition query")
@@ -112,11 +115,91 @@ describe("reviewed Fill wake disposition", () => {
     ]))
   })
 
+  it("resumes only the exact current approval wake from a settled dependency park", async () => {
+    const parkedRoot = { ...root, status: "waiting", result: dependency }
+    const wake: AgentTurnWakeupPayload = { eventId: "wake_event", sessionId: identity.sessionId, turnId: identity.fillTurnId,
+      itemId: identity.itemId, waitKind: "approval", waitId: identity.approvalId, toolCallId: identity.toolCallId,
+      status: "approved", nextTurnRevision: 9 }
+    const held = ownedClient(parkedRoot)
+    expect(task).toMatchObject({ status: "filling", checkpoint: "submission_authorized" })
+
+    await expect(readReviewedFillWakeDisposition(held.client, identity, wake)).resolves.toBe("approved_resume")
+    await expect(deferProtectedReviewedSubmitWake(held.client, wake, identity.userId, identity.rootTaskId))
+      .resolves.toBeNull()
+    await expect(readReviewedFillWakeDisposition(held.client, identity, { ...wake, nextTurnRevision: 10 })).resolves.toBe("parked")
+    await expect(readReviewedFillWakeDisposition(held.client, identity, { ...wake, sessionId: "foreign_session" })).resolves.toBe("parked")
+    await expect(readReviewedFillWakeDisposition(ownedClient({ ...parkedRoot, turnSource: "automation" }).client, identity, wake))
+      .resolves.toBe("parked")
+    await expect(readReviewedFillWakeDisposition(ownedClient({ ...parkedRoot, turnExecutionMode: "legacy" }).client, identity, wake))
+      .resolves.toBe("parked")
+    await expect(readReviewedFillWakeDisposition(ownedClient({ ...parkedRoot, turnStatus: "waiting_for_user" }).client, identity, wake))
+      .resolves.toBe("parked")
+    await expect(readReviewedFillWakeDisposition(ownedClient({ ...parkedRoot, status: "running", leaseOwner: "worker",
+      leaseExpiresAt: new Date("2099-01-01T00:00:00Z") }).client, identity, wake)).resolves.toBe("parked")
+    expect(control.calls).toHaveLength(8)
+  })
+
+  it.each(["Stop", "active Pause"])("keeps the approved dependency wake deferred when %s is persisted", async fence => {
+    const wake: AgentTurnWakeupPayload = { eventId: "wake_event", sessionId: identity.sessionId, turnId: identity.fillTurnId,
+      itemId: identity.itemId, waitKind: "approval", waitId: identity.approvalId, toolCallId: identity.toolCallId,
+      status: "approved", nextTurnRevision: 9 }
+    const held = ownedClient({ ...root, status: "waiting", result: dependency, stopOrPausePending: true })
+    await expect(readReviewedFillWakeDisposition(held.client, identity, wake)).resolves.toBe("parked")
+    await expect(deferProtectedReviewedSubmitWake(held.client, wake, identity.userId, identity.rootTaskId))
+      .resolves.toMatchObject({ status: "deferred" })
+    const fenceRead = held.query.mock.calls.find(([sql]) => sql.includes('AS "allowed"'))?.[0]
+    expect(fenceRead).toContain("turn.interrupted")
+    expect(fenceRead).toContain("turn.interrupt.requested")
+    expect(fenceRead).toContain("session.pause_requested")
+    expect(fenceRead).toContain("session.resume_requested")
+  })
+
+  it("re-admits only the exact settled dependency for the current resumed approval lease", async () => {
+    const lease = { userId: identity.userId, sessionId: identity.sessionId, turnId: identity.fillTurnId, ownerId: "worker",
+      leaseVersion: 4, leaseStartedAt: new Date("2026-01-01T00:00:00Z"), leaseExpiresAt: new Date("2026-01-01T00:01:00Z") }
+    const resumedRoot = { ...root, status: "running", result: dependency, leaseOwner: lease.ownerId,
+      leaseExpiresAt: lease.leaseExpiresAt, turnStatus: "in_progress", turnRevision: 7,
+      turnLeaseOwnerId: lease.ownerId, turnLeaseVersion: lease.leaseVersion,
+      turnLeaseStartedAt: lease.leaseStartedAt, turnLeaseExpiresAt: lease.leaseExpiresAt }
+    const resumed = { lease, approvalRevision: 3, turnRevision: 7 }
+    await expect(readReviewedFillWakeDisposition(ownedClient(resumedRoot).client, identity, undefined, resumed)).resolves.toBe("ordinary")
+    await expect(readReviewedFillWakeDisposition(ownedClient({ ...resumedRoot, stopOrPausePending: true }).client,
+      identity, undefined, resumed)).resolves.toBe("blocked")
+
+    const beforeRootRebind = { ...resumedRoot, status: "waiting", leaseOwner: null, leaseExpiresAt: null }
+    await expect(readReviewedFillWakeDisposition(ownedClient(beforeRootRebind).client, identity, undefined, resumed))
+      .resolves.toBe("ordinary")
+    const staleWaitingRootLease = { ...beforeRootRebind, leaseOwner: "old-worker" }
+    await expect(readReviewedFillWakeDisposition(ownedClient(staleWaitingRootLease).client, identity, undefined, resumed))
+      .resolves.toBe("blocked")
+    const waitingForUserRoot = { ...beforeRootRebind, status: "waiting_for_user" }
+    await expect(readReviewedFillWakeDisposition(ownedClient(waitingForUserRoot).client, identity, undefined, resumed))
+      .resolves.toBe("blocked")
+
+    const changedRootLease = { ...resumedRoot, leaseOwner: "other-worker" }
+    await expect(readReviewedFillWakeDisposition(ownedClient(changedRootLease).client, identity, undefined, resumed)).resolves.toBe("blocked")
+    const changedTurnLease = { ...resumedRoot, turnLeaseVersion: lease.leaseVersion + 1 }
+    await expect(readReviewedFillWakeDisposition(ownedClient(changedTurnLease).client, identity, undefined, resumed)).resolves.toBe("blocked")
+    const staleRevision = { ...resumedRoot, turnRevision: 6 }
+    await expect(readReviewedFillWakeDisposition(ownedClient(staleRevision).client, identity, undefined, resumed)).resolves.toBe("blocked")
+    const waitingTurn = { ...resumedRoot, turnStatus: "waiting_for_approval" }
+    await expect(readReviewedFillWakeDisposition(ownedClient(waitingTurn).client, identity, undefined, resumed)).resolves.toBe("blocked")
+  })
+
+  it("keeps ordinary approval handling for an active Root without a dependency park", async () => {
+    const wake: AgentTurnWakeupPayload = { eventId: "wake_event", sessionId: identity.sessionId, turnId: identity.fillTurnId,
+      itemId: identity.itemId, waitKind: "approval", waitId: identity.approvalId, toolCallId: identity.toolCallId,
+      status: "approved", nextTurnRevision: 9 }
+    const activeRoot = { ...root, status: "running", result: null, leaseOwner: "worker", leaseExpiresAt: new Date() }
+    await expect(readReviewedFillWakeDisposition(ownedClient(activeRoot).client, identity, wake)).resolves.toBe("ordinary")
+    expect(control.calls).toEqual([])
+  })
+
   it("defers only an exact parked submit candidate", async () => {
     const payload = { eventId: "wake-event", sessionId: "session", turnId: "fill", itemId: identity.itemId,
       waitKind: "approval" as const, waitId: identity.approvalId, toolCallId: identity.toolCallId,
       status: "approved" as const, nextTurnRevision: 9 }
-    await expect(observeProtectedReviewedSubmitWake(ownedClient({ ...root, status: "waiting", result: dependency }).client,
+    await expect(observeProtectedReviewedSubmitWake(ownedClient({ ...root, status: "waiting", result: dependency, turnRevision: 10 }).client,
       payload, "owner", "root")).resolves.toMatchObject({ status: "deferred" })
     await expect(observeProtectedReviewedSubmitWake(ownedClient().client, payload, "owner", "root")).resolves.toBeNull()
     await expect(observeProtectedReviewedSubmitWake(ownedClient().client, { ...payload, waitId: "ordinary" }, "owner", "root"))

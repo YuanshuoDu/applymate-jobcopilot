@@ -273,6 +273,7 @@ function fakePool(options: FakeOptions = {}) {
         const row = dispatchRows.find(candidate => candidate.idempotencyKey === String(params?.[0]))
         return row ? { rows: [{ aggregateId: row.aggregateId, topic: row.topic ?? "agent.turn.dispatch" }], rowCount: 1 } : { rows: [], rowCount: 0 }
       }
+      if (sql.includes('active_app."fillTurnId"=turn."id"')) return { rows: [], rowCount: 0 }
       if (sql.includes('SELECT turn."id"') && sql.includes('FROM "agent_turns"')) return { rows: turn ? [{ id: currentWakeup.turnId }] : [], rowCount: turn ? 1 : 0 }
       if (sql.includes('SELECT turn."userId"')) {
         const selected = params?.[0] === options.queuedTurnId
@@ -343,6 +344,7 @@ function fakePool(options: FakeOptions = {}) {
   return {
     pool, client, calls, outboxUpdates, rows, dispatchRows: () => dispatchRows, execution,
     get turn() { return turn }, setLiveLease(hasLiveLease: boolean) { if (turn) turn = { ...turn, hasLiveLease } },
+    setSessionLockUnavailable(unavailable: boolean) { options.sessionLockUnavailable = unavailable },
   }
 }
 
@@ -367,11 +369,13 @@ describe("Agent wakeup consumer", () => {
   })
 
   it.each([
-    { lane: "ordinary approval", active: true, authorized: true, consumed: false, outcome: "resumed" },
-    { lane: "settled dependency", active: false, authorized: true, consumed: true, outcome: "deferred" },
-    { lane: "unproven dependency", active: false, authorized: true, consumed: false, outcome: "blocked" },
-    { lane: "dependency before submit intent", active: false, authorized: false, consumed: true, outcome: "blocked" },
-  ])("separates the same approved submit wake at the original Root for $lane", async ({ active, authorized, consumed, outcome }) => {
+    { lane: "ordinary approval", active: true, authorized: true, consumed: false, outcome: "resumed", fence: undefined },
+    { lane: "settled dependency with exact current approval", active: false, authorized: true, consumed: true, outcome: "resumed", fence: undefined },
+    { lane: "settled dependency with pending Stop", active: false, authorized: true, consumed: true, outcome: "deferred", fence: "Stop" },
+    { lane: "settled dependency with active Pause", active: false, authorized: true, consumed: true, outcome: "deferred", fence: "active Pause" },
+    { lane: "unproven dependency", active: false, authorized: true, consumed: false, outcome: "blocked", fence: undefined },
+    { lane: "dependency before submit intent", active: false, authorized: false, consumed: true, outcome: "blocked", fence: undefined },
+  ])("separates the same approved submit wake at the original Root for $lane", async ({ active, authorized, consumed, outcome, fence }) => {
     const { deferProtectedReviewedSubmitWake } = await vi.importActual<typeof import("./reviewed-fill-wake-disposition.js")>(
       "./reviewed-fill-wake-disposition.js",
     )
@@ -395,20 +399,37 @@ describe("Agent wakeup consumer", () => {
     const fake = fakePool({ payload, turn, item: { status: "completed", content: {
       waitKind: "approval", approvalId: wake.waitId, toolCallId: wake.toolCallId,
     } }, readReviewedFillRows(sql, params) {
+      if (sql.includes('AS "allowed"')) {
+        expect(params).toEqual([sessionId, turnId, identity.userId, `agent-task-graph-stop:${sessionId}:${turnId}`])
+        if (fence === "Stop") {
+          expect(sql).toContain("turn.interrupted")
+          expect(sql).toContain("turn.interrupt.requested")
+          expect(sql).toContain("agent_outbox")
+        }
+        if (fence === "active Pause") {
+          expect(sql).toContain("session.pause_requested")
+          expect(sql).toContain("session.resume_requested")
+          expect(sql).toContain('resumed."sequence">pause."sequence"')
+        }
+        return [{ allowed: !fence }]
+      }
       if (sql.includes('FROM "sub_agent_tasks" AS root')) {
         expect(params).toEqual([identity.rootTaskId, sessionId, turnId, identity.userId])
         return [{ ...cleared, id: identity.rootTaskId, sessionId, turnId, rootTaskId: identity.rootTaskId, parentTaskId: null,
           role: "orchestrator", taskType: "root", attemptCount: 1, depth: 0, completedAt: null,
+          turnSource: "user", turnExecutionMode: "canonical_task_graph", turnStatus: turn.status, turnRevision: turn.revision,
+          turnLeaseOwnerId: null, turnLeaseStartedAt: null, turnLeaseExpiresAt: null,
           status: rootTaskStatusFromTurnResult(engineResult), result: { ...engineResult, finalItemId: null } }]
       }
-      if (sql.includes('FROM "application_tasks"')) {
+      if (sql.includes('SELECT "id","userId","jobId","sessionId","fillTurnId","fillTurnSessionId","fillTurnUserId"')
+        && sql.includes('FROM "application_tasks"')) {
         expect(params).toEqual([identity.applicationTaskId, identity.userId, sessionId, turnId])
         return [{ id: identity.applicationTaskId, userId: identity.userId, sessionId, jobId: identity.jobId, fillTurnId: turnId,
           fillTurnSessionId: sessionId, fillTurnUserId: identity.userId,
           status: authorized ? "filling" : "waiting_for_authorization", checkpoint: authorized ? "submission_authorized" : "form_filled",
           workerTaskId: authorized ? "submission_1" : null }]
       }
-      if (sql.includes('FROM "application_task_events"')) {
+      if (sql.includes('SELECT "id","type","actor","body","data","createdAt" FROM "application_task_events"')) {
         expect(params).toEqual([identity.applicationTaskId, receipt.type, receipt.id, turnId, waitId])
         return [{ ...receipt, createdAt: stamp }]
       }
@@ -423,14 +444,25 @@ describe("Agent wakeup consumer", () => {
       }
     } })
     const resumed = outcome === "resumed"
-    await expect(drainAgentWakeups(fake.pool, 1)).resolves.toBe(outcome === "deferred" ? 0 : 1)
-    expect(fake.turn).toMatchObject({ status: resumed ? "queued" : "waiting_for_approval" })
-    expect(fake.dispatchRows()).toHaveLength(Number(resumed))
-    expect(hasWrite(fake.calls)).toBe(resumed)
+    const processed = await drainAgentWakeups(fake.pool, 1)
     expect(fake.outboxUpdates).toEqual(outcome === "deferred" ? [] : [
       { id: "outbox_1", lastError: resumed ? null : "wait_scope_mismatch" },
     ])
-    if (outcome === "deferred") expect(fake.rows.get("outbox_1")?.publishedAt).toBeNull()
+    expect(processed).toBe(outcome === "deferred" ? 0 : 1)
+    expect(fake.turn).toMatchObject({ status: resumed ? "queued" : "waiting_for_approval" })
+    expect(fake.dispatchRows()).toHaveLength(Number(resumed))
+    expect(hasWrite(fake.calls)).toBe(resumed)
+    if (outcome === "deferred") {
+      expect(fake.rows.get("outbox_1")?.publishedAt).toBeNull()
+      const sessionLock = fake.calls.findIndex(([sql]) => sql.includes('FROM "agent_sessions"')
+        && sql.includes('WHERE "id" = $1 FOR UPDATE'))
+      const turnLock = fake.calls.findIndex(([sql]) => sql.includes('FROM "agent_turns" AS turn')
+        && sql.includes("FOR UPDATE"))
+      const stopPauseFence = fake.calls.findIndex(([sql]) => sql.includes('AS "allowed"'))
+      expect(sessionLock).toBeGreaterThanOrEqual(0)
+      expect(turnLock).toBeGreaterThan(sessionLock)
+      expect(stopPauseFence).toBeGreaterThan(turnLock)
+    }
   })
 
   it("defers an exact parked submit without writing and paginates to an ordinary later wake", async () => {
@@ -457,27 +489,32 @@ describe("Agent wakeup consumer", () => {
     expect(wakeDisposition.defer).toHaveBeenCalledOnce()
   })
 
-  it("retries a reviewed wake on Session lock contention without blocking a later outbox row", async () => {
+  it("defers a reviewed wake on Session lock contention and resumes it after the lock clears", async () => {
     const approvalId = "application-fill:application_1:fill_turn"
     const reviewed: AgentTurnWakeupPayload = { eventId: "reviewed_contention", sessionId: "session_1", turnId: "fill_turn",
       itemId: `agent-wait:approval:${approvalId}`, waitKind: "approval", waitId: approvalId,
       toolCallId: "application-submit:application_1", status: "approved", nextTurnRevision: 9 }
-    const later: AgentTurnWakeupPayload = { ...wakeup, eventId: "later_ordinary", turnId: "queued_turn" }
     const fake = fakePool({ payload: reviewed,
-      rows: [
-        { id: "reviewed_outbox", aggregateId: reviewed.sessionId, payload: wakeupEnvelope(reviewed), createdAt: new Date("2026-12-01T10:00:00Z") },
-        { id: "later_outbox", aggregateId: "session_1", payload: wakeupEnvelope(later), createdAt: new Date("2026-12-01T10:00:01Z") },
-      ], queuedTurnId: "queued_turn", sessionLockUnavailable: true })
+      rows: [{ id: "reviewed_outbox", aggregateId: reviewed.sessionId, payload: wakeupEnvelope(reviewed) }],
+      item: { status: "completed", taskId: null, content: { waitKind: "approval", approvalId, toolCallId: reviewed.toolCallId } },
+      sessionLockUnavailable: true })
 
-    await expect(drainAgentWakeups(fake.pool, 1)).resolves.toBe(1)
+    await expect(drainAgentWakeups(fake.pool, 1)).resolves.toBe(0)
     expect(fake.rows.get("reviewed_outbox")?.publishedAt).toBeNull()
-    expect(fake.rows.get("later_outbox")?.publishedAt).not.toBeNull()
-    expect(fake.outboxUpdates).toEqual([
-      { id: "reviewed_outbox", lastError: "processing_error" }, { id: "later_outbox", lastError: null },
-    ])
+    expect(fake.outboxUpdates).toEqual([])
     expect(fake.dispatchRows()).toHaveLength(0)
     expect(fake.calls.some(([sql]) => sql.includes("FOR UPDATE NOWAIT"))).toBe(true)
+    expect(fake.calls.some(([sql]) => sql === "ROLLBACK")).toBe(true)
     expect(fake.calls.some(([sql]) => sql.includes('UPDATE "agent_turns"'))).toBe(false)
+
+    fake.setSessionLockUnavailable(false)
+    await expect(drainAgentWakeups(fake.pool, 1)).resolves.toBe(0)
+    expect(fake.rows.get("reviewed_outbox")?.publishedAt).toBeNull()
+    expect(fake.outboxUpdates).toEqual([])
+    await expect(drainAgentWakeups(fake.pool, 1)).resolves.toBe(1)
+    expect(fake.rows.get("reviewed_outbox")?.publishedAt).not.toBeNull()
+    expect(fake.outboxUpdates).toEqual([{ id: "reviewed_outbox", lastError: null }])
+    expect(fake.dispatchRows()).toHaveLength(1)
   })
 
   it.each(["queued", "in_progress"] as const)("keeps an exact parked duplicate %s wake pending", async status => {
@@ -619,10 +656,12 @@ describe("Agent wakeup consumer", () => {
     expect(fake.dispatchRows()).toHaveLength(0)
 
     fake.setLiveLease(false)
-    await expect(drainAgentWakeups(fake.pool, 2)).resolves.toBe(2)
+    await expect(drainAgentWakeups(fake.pool, 2)).resolves.toBe(1)
+    expect(fake.rows.get("scheduled_answer_1")?.publishedAt).toBeNull()
+    await expect(drainAgentWakeups(fake.pool, 2)).resolves.toBe(1)
     expect(fake.outboxUpdates).toEqual([
-      { id: "scheduled_answer_1", lastError: null },
       { id: "scheduled_answer_2", lastError: null },
+      { id: "scheduled_answer_1", lastError: null },
     ])
     expect(fake.calls.filter(([sql]) => sql.includes('UPDATE "agent_turns"') && sql.includes("SET \"status\" = 'queued'")).length).toBe(1)
     expect(fake.dispatchRows()).toHaveLength(1)
@@ -871,6 +910,62 @@ describe("Agent wakeup consumer", () => {
       { id: "outbox_1", lastError: "processing_error" },
       { id: "outbox_1", lastError: null },
     ])
+  })
+
+  it("advances past a live scheduled wake so an earlier processing failure can retry", async () => {
+    const retry = { ...wakeup, eventId: "retry_target", turnId: "queued_turn" }
+    const deferred = { ...wakeup, eventId: "scheduled_later" }
+    const fake = fakePool({ payload: retry, failEventOnce: true, turn: {
+      userId: "user_1", status: "waiting_for_user", revision: 6, source: "automation",
+      executionMode: "canonical_task_graph", input: { automationRunMode: "scheduled" },
+      rootTaskId: "root_1", hasLiveLease: true,
+    }, item: {
+      status: "completed", taskId: null,
+      content: { waitKind: "question", questionId: retry.waitId, toolCallId: retry.toolCallId,
+        answer: "continue", answerAvailable: true },
+    }, rows: [
+      { id: "retry_target", aggregateId: "session_1", payload: wakeupEnvelope(retry), createdAt: "2026-12-01 10:00:00.000" },
+      { id: "scheduled_later", aggregateId: "session_1", payload: wakeupEnvelope(deferred), createdAt: "2026-12-01 10:00:01.000" },
+    ], queuedTurnId: "queued_turn" })
+
+    await expect(drainAgentWakeups(fake.pool, 1)).resolves.toBe(0)
+    expect(fake.outboxUpdates).toEqual([{ id: "retry_target", lastError: "processing_error" }])
+    await expect(drainAgentWakeups(fake.pool, 1)).resolves.toBe(0)
+    fake.setLiveLease(false)
+    await expect(drainAgentWakeups(fake.pool, 1)).resolves.toBe(2)
+
+    expect(fake.outboxUpdates).toEqual([
+      { id: "retry_target", lastError: "processing_error" },
+      { id: "retry_target", lastError: null },
+      { id: "scheduled_later", lastError: null },
+    ])
+    expect(fake.rows.get("retry_target")?.publishedAt).not.toBeNull()
+    expect(fake.rows.get("scheduled_later")?.publishedAt).not.toBeNull()
+    expect(fake.dispatchRows()).toHaveLength(1)
+  })
+
+  it("continues a bounded sweep past a deferred Session but leaves its later wakes pending", async () => {
+    const deferred: AgentTurnWakeupPayload = { ...wakeup, eventId: "live_scheduled", turnId: "scheduled_turn" }
+    const sameSession: AgentTurnWakeupPayload = { ...wakeup, eventId: "same_session_later", turnId: "later_turn" }
+    const otherSession: AgentTurnWakeupPayload = { ...wakeup, eventId: "other_session_later", sessionId: "session_2", turnId: "queued_turn" }
+    const fake = fakePool({ payload: deferred, turn: { userId: "user_1", status: "waiting_for_user", revision: 6,
+      source: "automation", executionMode: "canonical_task_graph", input: { automationRunMode: "scheduled" },
+      rootTaskId: "scheduled_root", hasLiveLease: true }, item: { status: "completed", taskId: null,
+      content: { waitKind: "question", questionId: deferred.waitId, toolCallId: deferred.toolCallId,
+        answer: "continue", answerAvailable: true } }, queuedTurnId: otherSession.turnId, rows: [
+      { id: "deferred_outbox", aggregateId: "session_1", payload: wakeupEnvelope(deferred), createdAt: "2026-12-01 10:00:00.000" },
+      { id: "same_session_outbox", aggregateId: "session_1", payload: wakeupEnvelope(sameSession), createdAt: "2026-12-01 10:00:01.000" },
+      { id: "other_session_outbox", aggregateId: "session_2", payload: wakeupEnvelope(otherSession), createdAt: "2026-12-01 10:00:02.000" },
+    ] })
+
+    await expect(drainAgentWakeups(fake.pool, 3)).resolves.toBe(1)
+
+    expect(fake.rows.get("deferred_outbox")?.publishedAt).toBeNull()
+    expect(fake.rows.get("same_session_outbox")?.publishedAt).toBeNull()
+    expect(fake.rows.get("other_session_outbox")?.publishedAt).not.toBeNull()
+    expect(fake.outboxUpdates).toEqual([{ id: "other_session_outbox", lastError: null }])
+    expect(fake.turn).toMatchObject({ status: "waiting_for_user", hasLiveLease: true })
+    expect(fake.dispatchRows()).toHaveLength(0)
   })
 
   it("holds only the nominated settled Fill wake and continues to an ordinary question", async () => {

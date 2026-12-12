@@ -141,6 +141,7 @@ async function fixture(options: { phase?: "prequeue" | "queued"; stop?: boolean;
     }
     if (sql.includes('SELECT "id","userId","status" FROM "agent_sessions"') && sql.includes("FOR UPDATE"))
       return { rows: [{ id: SESSION, userId: options.ownerMismatch ? "foreign_user" : USER, status: "running" }], rowCount: 1 }
+    if (sql.includes('active_app."fillTurnId"=turn."id"')) return { rows: [], rowCount: 0 }
     if (sql.includes("FROM \"agent_turns\" AS turn")) return { rows: [turn], rowCount: 1 }
     if (sql.includes('FROM "sub_agent_tasks" AS root')) return { rows: [root], rowCount: 1 }
     if (sql.includes('FROM "sub_agent_tasks" AS filler')) return { rows: [filler], rowCount: 1 }

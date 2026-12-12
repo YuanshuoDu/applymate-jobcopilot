@@ -16255,7 +16255,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         )
         const failureKind = workerThree.output.some(line => line.startsWith(SCOUT_HISTORY_RESUME_FAILURE_PREFIX))
           ? "resume_loader_rejected" : processLineWaitFailureKind(error, "P3_DISCOVERY_SCOUT_HISTORY_RESUMED ")
-        throw new Error(`Resumed Scout history wait failed (${failureKind}); safe checkpoint=${JSON.stringify(checkpoint)}`)
+        const resumeLoaderFailure = scoutHistoryResumeFailureDiagnostics(workerThree.output)
+        throw new Error(`Resumed Scout history wait failed (${failureKind}); safe checkpoint=${JSON.stringify({ ...checkpoint, resumeLoaderFailure })}`)
       }
       const resumed = record(JSON.parse(resumedLine.slice("P3_DISCOVERY_SCOUT_HISTORY_RESUMED ".length)))
       expect(resumed).toMatchObject({ attempt: 2, compactContext: true, rawHistoryAbsent: true })
@@ -16391,7 +16392,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       cleanupFailure = cleanupProblems.length ? cleanupProblems.join("; ") : undefined
     }
     if (cleanupFailure) throw new Error("Scout discovery history fixture cleanup failed: " + cleanupFailure)
-  }, 300_000)
+  // Bounded waits can use 575s and normal recovery cleanup another 210s; retain 115s for setup and scheduling.
+  }, 900_000)
 
   it("keeps pre-steer Scout evidence out of the current final summary after a real replan", async () => {
     const value = replanApplicabilityOwner

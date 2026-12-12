@@ -249,7 +249,7 @@ function durableCompositionPool(input: {
       }
       if (statement === "COMMIT" || statement === "ROLLBACK") {
         state.chronologyTransaction = null
-        return response<T>([], 1)
+        return { ...response<T>([], 1), command: statement }
       }
       if (sql.includes("set_config")) return response<T>([], 1)
       if (statement === "SELECT pg_advisory_xact_lock(hashtextextended($1::text || $2::text, 0))") {
@@ -454,13 +454,30 @@ function durableCompositionPool(input: {
         return response<T>([], 1)
       }
 
-      if (sql.includes('SELECT TRUE AS "privateCompletion" FROM "agent_outbox" WHERE "idempotencyKey" IN ($1, $2) LIMIT 1')) {
+      if (sql.includes('AS "privateCompletion"') && sql.includes('AS "activeReviewedFillReclaim"')
+        && sql.includes('AS "capturedReviewedFillGeneration"')) {
         const turnId = state.turn.id
         if (params[0] !== `reviewed-fill-terminal-only:${turnId}`
-          || params[1] !== `reviewed-fill-terminal-only-recovery:${turnId}`) {
+          || params[1] !== `reviewed-fill-terminal-only-recovery:${turnId}`
+          || params[2] !== `active-reviewed-fill-reclaim:v1:${turnId}:`
+          || params[3] !== turnId || params[4] !== state.turn.sessionId || params[5] !== state.turn.userId) {
           throw new Error("Unexpected private completion scope in durable composition fixture")
         }
-        return response<T>([])
+        return response<T>([{
+          privateCompletion: state.outbox.some(item => [params[0], params[1]].includes(item.idempotencyKey)),
+          activeReviewedFillReclaim: state.outbox.some(item => String(item.idempotencyKey).startsWith(String(params[2]))),
+          capturedReviewedFillGeneration: false,
+        }])
+      }
+      if (sql.includes('AS reclaim') && sql.includes('AS captured') && sql.includes('AS linked')) {
+        const turnId = state.turn.id
+        const dispatch = state.outbox.find(item => item.topic === "agent.turn.dispatch" && item.publishedAt == null)
+        if (params.length !== 6 || params[0] !== `active-reviewed-fill-reclaim:v1:${turnId}:`
+          || params[1] !== turnId || params[2] !== state.turn.sessionId || params[3] !== state.turn.userId
+          || !dispatch || params[4] !== dispatch.id || params[5] !== dispatch.idempotencyKey) {
+          throw new Error("Unexpected active-dispatch marker scope in durable composition fixture")
+        }
+        return response<T>([{ reclaim: false, captured: false, linked: false }])
       }
       if (sql.includes('SELECT "id", "topic", "aggregateId", "idempotencyKey", "payload" FROM "agent_outbox"')) {
         return response<T>(state.outbox.filter(item => String(item.idempotencyKey) === String(params[0])))
@@ -504,9 +521,9 @@ describe("production Worker bootstrap", () => {
     let published = false
     const calls: string[] = []
     const client = {
-      query: vi.fn(async (sql: string) => {
+      query: vi.fn(async (sql: string, params?: unknown[]) => {
         calls.push(sql)
-        if (sql === "BEGIN" || sql === "COMMIT" || sql === "ROLLBACK") return { rows: [], rowCount: 1 }
+        if (sql === "BEGIN" || sql === "COMMIT" || sql === "ROLLBACK") return { command: sql, rows: [], rowCount: 1 }
         if (sql.includes("WITH candidates AS") || sql.includes("WITH stale")) return { rows: [], rowCount: 0 }
         if (sql.includes('FROM "agent_turns" AS turn') && sql.includes('LEFT JOIN "agent_outbox" AS dispatch')) return { rows: [], rowCount: 0 }
         if (sql.includes('SELECT dispatch."id", dispatch."aggregateId", dispatch."payload", dispatch."attemptCount"')) {
@@ -514,7 +531,16 @@ describe("production Worker bootstrap", () => {
         }
         if (sql.includes('SELECT session."id" FROM "agent_sessions"')) return { rows: [{ id: payload.sessionId }], rowCount: 1 }
         if (sql.includes('SELECT dispatch."id" FROM "agent_outbox"')) return published ? { rows: [], rowCount: 0 } : { rows: [{ id: "dispatch_1" }], rowCount: 1 }
-        if (sql.includes('SELECT turn."id"') && sql.includes("turnSession")) return { rows: [{ id: payload.turnId }], rowCount: 1 }
+        if (sql.includes('AS reclaim') && sql.includes('AS captured') && sql.includes('AS linked')) {
+          expect(params).toEqual([`active-reviewed-fill-reclaim:v1:${payload.turnId}:`, payload.turnId,
+            payload.sessionId, "user_dispatch", "dispatch_1", `turn-dispatch:${payload.turnId}`])
+          return { rows: [{ reclaim: false, captured: false, linked: false }], rowCount: 1 }
+        }
+        if (sql.includes('SELECT turn."id"') && sql.includes("turnSession")) return { rows: [{
+          id: payload.turnId, sessionId: payload.sessionId, userId: "user_dispatch", rootTaskId: "root_dispatch",
+          status: "queued", source: "user", executionMode: "canonical_task_graph", leaseOwnerId: null,
+          leaseStartedAt: null, leaseExpiresAt: null, leaseVersion: 1, revision: 1, completedAt: null, error: null,
+        }], rowCount: 1 }
         if (sql.includes('UPDATE "agent_outbox"') && sql.includes('"publishedAt" = CURRENT_TIMESTAMP')) {
           published = true
           return { rows: [{ id: "dispatch_1" }], rowCount: 1 }

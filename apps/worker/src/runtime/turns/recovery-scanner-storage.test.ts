@@ -6,6 +6,7 @@ import { hashApprovalNonce, hashApprovalScope } from "@jobcopilot/agent-protocol
 
 import type { LeasePool, TurnJobPayload } from "./lease.js"
 import { persistTurnDispatch, persistTurnDispatchInTransaction, reclaimExpiredTurns } from "./recovery-scanner-storage.js"
+import * as activeReviewedFillReclaim from "./active-reviewed-fill-reclaim-receipt.js"
 
 function fakePool(handler: (sql: string, params?: unknown[]) => { rows?: unknown[]; rowCount?: number }) {
   const calls: Array<[string, unknown[]?]> = []
@@ -90,7 +91,9 @@ function gatePool(rows: Record<string, unknown>[], checkpoint = "gate", nextStag
 
 describe("recovery scanner persistence helpers", () => {
   it("locks an open session and verifies Turn lineage before persisting a reset dispatch", async () => {
-    const fake = fakePool(sql => sql.startsWith('SELECT "id","topic"') && sql.includes('"idempotencyKey"=$1')
+    const fake = fakePool(sql => sql.includes('active_app."fillTurnId"=turn."id"')
+      ? { rows: [], rowCount: 0 }
+      : sql.startsWith('SELECT "id","topic"') && sql.includes('"idempotencyKey"=$1')
       ? { rows: [] } : { rows: [{ id: "turn-1" }], rowCount: 1 })
     await persistTurnDispatch(fake.pool, payload, true)
 
@@ -102,6 +105,7 @@ describe("recovery scanner persistence helpers", () => {
     expect(sessionLock).toBeGreaterThan(0)
     expect(turnLineage).toBeGreaterThan(sessionLock)
     expect(dispatchWrite).toBeGreaterThan(turnLineage)
+    expect(sql.some(text => text.includes('active_app."fillTurnId"=turn."id"'))).toBe(true)
     expect(fake.calls[dispatchWrite]?.[1]).toEqual(expect.arrayContaining(["session-1", "turn-dispatch:turn-1"]))
     expect(sql.at(-1)).toBe("COMMIT")
   })
@@ -156,6 +160,29 @@ describe("recovery scanner persistence helpers", () => {
     expect(stale).toContain('"revision" = turn."revision" + 1')
     expect(stale).toContain('generation."type"=\'reviewed_fill_submit_generation_captured\'')
     expect(fake.calls.some(([sql]) => sql.includes('SELECT app."id" AS "applicationTaskId"'))).toBe(false)
+  })
+
+  it("rolls back an active-generation reclaim when its exact proof writer refuses", async () => {
+    const now = new Date("2030-01-01T00:02:05.000Z")
+    const candidate = {
+      id: "turn-active", userId: "user-1", sessionId: "session-1", sessionUserId: "user-1", sessionStatus: "running",
+      rootTaskId: "root-1", source: "user", executionMode: "canonical_task_graph", leaseOwnerId: "worker-1",
+      leaseVersion: 4, leaseStartedAt: new Date("2030-01-01T00:00:00.000Z"), leaseExpiresAt: new Date("2030-01-01T00:01:00.000Z"),
+      revision: 7, queuedLeaseVersion: 5, queuedRevision: 8, hasReviewedGenerationCandidate: true,
+    }
+    const fake = fakePool(sql => sql.includes('SELECT turn."id" AS "turnId"')
+      ? { rows: [] }
+      : sql.includes("WITH stale") ? { rows: [candidate] } : {})
+    const refusal = vi.spyOn(activeReviewedFillReclaim, "recordActiveReviewedFillReclaimReceipt").mockResolvedValue(false)
+    try {
+      await expect(reclaimExpiredTurns(fake.pool, now, 1)).rejects.toThrow("active_reviewed_fill_reclaim_proof_unavailable")
+    } finally {
+      refusal.mockRestore()
+    }
+    expect(fake.calls.filter(([sql]) => sql === "COMMIT")).toHaveLength(1)
+    expect(fake.calls.filter(([sql]) => sql === "ROLLBACK")).toHaveLength(1)
+    expect(fake.calls.some(([sql]) => sql.includes('WHERE turn."id" = stale."id"'))).toBe(true)
+    expect(fake.calls.some(([sql]) => sql.startsWith('INSERT INTO "agent_outbox"'))).toBe(false)
   })
 
   it("rolls back an eligible active reviewed reclaim when its first-link record is not persisted", async () => {
