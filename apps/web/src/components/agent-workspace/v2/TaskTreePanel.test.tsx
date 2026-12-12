@@ -29,6 +29,19 @@ describe("TaskTreePanel", () => {
     expect(html).not.toContain(translate("en", "agent.plan"))
   })
 
+  it("shows retrying work separately from queued tasks", () => {
+    const renderStatus = (status: string) => renderToStaticMarkup(<TaskTreePanel
+      nodes={[{ id: "task-status", kind: "task", label: "Scout", status }]} onSelect={vi.fn()}
+    />)
+    const retrying = renderStatus("retrying")
+    const queued = renderStatus("queued")
+
+    expect(retrying).toContain("Retrying")
+    expect(retrying).not.toContain(translate("en", "agent.queuedTasks"))
+    expect(queued).toContain(translate("en", "agent.queuedTasks"))
+    expect(queued).not.toContain("Retrying")
+  })
+
   it("renders a fixed localized child failure instead of an internal reason code", () => {
     const html = renderToStaticMarkup(<TaskTreePanel nodes={[{
       id: "task:child-1", kind: "task", label: "Scout", status: "failed", childFailure: "verification_unverified",

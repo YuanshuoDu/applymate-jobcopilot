@@ -101,6 +101,17 @@ function currentRootWaitTarget(row: TurnWithRootQueryRow | null) {
   return { turn: turnDto(row), rootTaskId }
 }
 
+function currentRunningRootTarget(row: TurnWithRootQueryRow | null) {
+  const rootTaskId = row?.rootTaskId
+  if (row?.status !== "in_progress" || row.source !== "user" || row.executionMode !== "canonical_task_graph"
+    || typeof rootTaskId !== "string" || rootTaskId.length < 1 || rootTaskId.length > MAX_ROOT_TASK_ID_LENGTH
+    || rootTaskId.trim() !== rootTaskId || /[\u0000-\u001f\u007f]/.test(rootTaskId) || row.completedAt !== null
+    || !hasObjectiveTaskGraphIntent(row.input)) return undefined
+  const input = row.input && typeof row.input === "object" && !Array.isArray(row.input) ? row.input as Record<string, unknown> : null
+  if (typeof input?.goal !== "string" || !input.goal.trim()) return undefined
+  return { turn: turnDto(row), rootTaskId }
+}
+
 function terminalFailureRootId(row: TurnWithRootQueryRow): string | null {
   return row.status === "failed" && row.completedAt ? row.rootTaskId : null
 }
@@ -184,6 +195,7 @@ export async function GET(request: NextRequest, context: RouteContext) {
   ])
   const activeProjection = activeTurnProjection(snapshot.activeRow, snapshot.locationScope)
   const currentRootWait = currentRootWaitTarget(snapshot.activeRow)
+  const currentRunningRoot = currentRunningRootTarget(snapshot.activeRow)
   return ok({
     schemaVersion,
     turns: snapshot.turns,
@@ -192,6 +204,7 @@ export async function GET(request: NextRequest, context: RouteContext) {
       activeTurnId: activeProjection?.id ?? null,
       activeTurn: activeProjection,
       ...(currentRootWait ? { currentRootWaitTarget: currentRootWait } : {}),
+      ...(currentRunningRoot ? { currentRunningRootTarget: currentRunningRoot } : {}),
       queuedInputCount,
     },
   })

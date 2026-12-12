@@ -2,6 +2,7 @@
 import React, { useEffect, useRef, useState } from "react"
 import { useI18n, type Lang } from "@/lib/i18n"
 import { taskAttemptLabel } from "./task-tree-attempt-copy"
+import { taskGraphPlanLabel } from "@/lib/task-graph-plan-labels"
 import { childWorkerFailureText } from "./child-worker-failure"
 import type { TimelineItem } from "./timeline-reducer"
 import type { TaskTreeNode } from "./types"
@@ -21,7 +22,6 @@ export interface TaskInterruptControlProps {
   readonly statusVersion?: string | null
   readonly onAccepted: () => void
 }
-
 export function projectTaskInterruptView(eligible: boolean, status: TaskInterruptControlProps["status"], acceptedAtVersion: string | null | undefined, statusVersion: string | null, requestErrorVersion?: string | null) {
   const localAccepted = acceptedAtVersion !== undefined && acceptedAtVersion === statusVersion
   const visibleStatus = status === "interrupted" ? status : localAccepted ? "accepted" : status
@@ -186,7 +186,6 @@ export function handleTaskInterruptDialogKeydown(
     first.focus()
   }
 }
-
 export function keepTaskInterruptDialogFocus(dialog: HTMLElement, target: EventTarget | null, initialFocus: HTMLElement | null): void {
   if (!dialog.contains(target as Node | null)) initialFocus?.focus()
 }
@@ -194,6 +193,7 @@ export function restoreTaskInterruptFocus(trigger: HTMLElement | null, fallback:
   const target = trigger?.isConnected ? trigger : fallback?.isConnected ? fallback : null
   target?.focus()
 }
+
 function renderNodes(nodes: readonly TaskTreeNode[], depth: number, selectedId: string | undefined, onSelect: (node: TaskTreeNode) => void, t: (key: string) => string, lang: Lang): React.ReactNode {
   if (depth >= 5) return null
   return nodes.map(node => (
@@ -209,7 +209,7 @@ function renderNodes(nodes: readonly TaskTreeNode[], depth: number, selectedId: 
         <span style={{ color: "var(--primary)", fontSize: 11, fontWeight: 700 }}>{kindLabel(node.kind, t)}</span>
         <span style={{ flex: 1, textAlign: "left" }}>{node.label}</span>
         {node.taskMeta && <span style={{ color: "var(--text-muted)", fontSize: 10 }}>{node.taskMeta.role} · {taskAttemptLabel(lang)} {node.taskMeta.attemptCount}</span>}
-        <span style={{ color: "var(--text-muted)", fontSize: 11 }}>{statusLabel(node.status, t)}</span>
+        <span style={{ color: "var(--text-muted)", fontSize: 11 }}>{statusLabel(node.status, t, lang)}</span>
       </button>
       {node.resultAvailable && <span style={{ marginLeft: depth * 16 + 8, color: "var(--text-muted)", fontSize: 10 }}>{t('agent.toolResult')}</span>}
       {(node.childFailure || node.detail) && <span style={{ marginLeft: depth * 16 + 8, color: "var(--c-danger)", fontSize: 10, overflowWrap: "anywhere" }}>{node.childFailure ? childWorkerFailureText(node.childFailure, lang) : node.detail}</span>}
@@ -231,15 +231,15 @@ const nodeStyle: React.CSSProperties = { display: "flex", alignItems: "center", 
 const actionStyle: React.CSSProperties = { border: "1px solid var(--border)", borderRadius: 6, padding: "6px 8px", background: "var(--bg)", color: "var(--primary)", cursor: "pointer", font: "inherit", fontSize: 11 }
 const confirmationStyle: React.CSSProperties = { display: "grid", gap: 8, padding: 10, border: "1px solid var(--border)", borderRadius: 8, background: "var(--bg-secondary)" }
 const interruptStatusStyle: React.CSSProperties = { margin: 0, color: "var(--text-muted)", fontSize: 11, lineHeight: 1.45 }
-
 function kindLabel(kind: TaskTreeNode["kind"], t: (key: string) => string): string {
   if (kind === "turn") return t("agent.turn")
   if (kind === "step") return t("agent.step")
   if (kind === "tool") return t("agent.toolActor")
   return t("agent.tasks")
 }
-function statusLabel(status: string, t: (key: string) => string): string {
-  if (status === "queued" || status === "retrying") return t("agent.queuedTasks")
+function statusLabel(status: string, t: (key: string) => string, lang: Lang): string {
+  if (status === "retrying") return taskGraphPlanLabel(lang, "agent.taskGraph.status.retrying")
+  if (status === "queued") return t("agent.queuedTasks")
   if (status === "running" || status === "in_progress" || status === "started" || status === "streaming") return t("agent.running")
   if (status.startsWith("waiting")) return t("agent.waiting")
   if (status === "completed" || status === "passed") return t("agent.done")
