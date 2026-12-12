@@ -633,6 +633,84 @@ jobs:
         env:
           NODE_OPTIONS: --max-old-space-size=4096
         run: pnpm turbo build --filter=@jobcopilot/worker
+      - name: Verify committed Objective agenda recovery on disposable PostgreSQL
+        env:
+          CI: "true"
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          AGENT_RUNTIME_PG_TEST_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          AGENT_RUNTIME_PG_TEST_DISPOSABLE: "true"
+          AGENT_RUNTIME_PG_TEST_REQUIRED: "true"
+          RESULT_PATH: ${{ runner.temp }}/committed-agenda-recovery-vitest.json
+        shell: bash
+        run: |
+          set -euo pipefail
+          readonly EXPECTED_PG_URL=postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          test "$CI" = "true"
+          test "$DATABASE_URL" = "$EXPECTED_PG_URL"
+          test "$AGENT_RUNTIME_PG_TEST_URL" = "$EXPECTED_PG_URL"
+          test "$AGENT_RUNTIME_PG_TEST_DISPOSABLE" = "true"
+          test "$AGENT_RUNTIME_PG_TEST_REQUIRED" = "true"
+          test ! -e "$RESULT_PATH"
+          pnpm --filter @jobcopilot/worker exec vitest run --no-file-parallelism \
+            src/runtime/turns/turn-committed-agenda-resume.pg.integration.test.ts \
+            --reporter=default --reporter=json --outputFile.json="$RESULT_PATH"
+          node - "$RESULT_PATH" <<'NODE'
+          const { readFileSync } = require("node:fs")
+          const { basename } = require("node:path")
+          const report = JSON.parse(readFileSync(process.argv[2], "utf8"))
+          const suite = report?.testResults?.[0]
+          const tests = Array.isArray(suite?.assertionResults) ? suite.assertionResults : []
+          const expected = [
+            "keeps the original Step fenced against steer",
+            "keeps the original Step fenced against model_started",
+            "rejects an older streaming Root in the real historical successor query",
+          ]
+          if (report?.success !== true || report.testResults?.length !== 1 || suite?.status !== "passed"
+            || basename(suite.name ?? "") !== "turn-committed-agenda-resume.pg.integration.test.ts"
+            || report.numPassedTests !== 3 || report.numFailedTests !== 0 || report.numPendingTests !== 0
+            || tests.length !== 3 || expected.some(title => tests.filter(test => test?.title === title && test?.status === "passed").length !== 1)) {
+            console.error("Committed Objective agenda recovery did not execute and pass all three required cases.")
+            process.exit(1)
+          }
+          console.log("Verified all three committed Objective agenda recovery cases passed.")
+          NODE
+      - name: Verify unknown provider result terminalization after a real Worker restart
+        env:
+          CI: "true"
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          AGENT_RUNTIME_PG_TEST_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          AGENT_RUNTIME_PG_TEST_DISPOSABLE: "true"
+          AGENT_RUNTIME_PG_TEST_REQUIRED: "true"
+          RESULT_PATH: ${{ runner.temp }}/provider-result-unknown-vitest.json
+        shell: bash
+        run: |
+          set -euo pipefail
+          readonly EXPECTED_PG_URL=postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          test "$CI" = "true"
+          test "$DATABASE_URL" = "$EXPECTED_PG_URL"
+          test "$AGENT_RUNTIME_PG_TEST_URL" = "$EXPECTED_PG_URL"
+          test "$AGENT_RUNTIME_PG_TEST_DISPOSABLE" = "true"
+          test "$AGENT_RUNTIME_PG_TEST_REQUIRED" = "true"
+          test ! -e "$RESULT_PATH"
+          pnpm --filter @jobcopilot/worker exec vitest run --no-file-parallelism \
+            src/runtime/turns/turn-provider-result-unknown.pg.integration.test.ts \
+            --reporter=default --reporter=json --outputFile.json="$RESULT_PATH"
+          node - "$RESULT_PATH" <<'NODE'
+          const { readFileSync } = require("node:fs")
+          const { basename } = require("node:path")
+          const report = JSON.parse(readFileSync(process.argv[2], "utf8"))
+          const suite = report?.testResults?.[0]
+          const tests = Array.isArray(suite?.assertionResults) ? suite.assertionResults : []
+          const expected = "recovers an unknown result after Worker exit and lost COMMIT ACK without overriding a stale owner or user Stop"
+          if (report?.success !== true || report.testResults?.length !== 1 || suite?.status !== "passed"
+            || basename(suite.name ?? "") !== "turn-provider-result-unknown.pg.integration.test.ts"
+            || report.numPassedTests !== 1 || report.numFailedTests !== 0 || report.numPendingTests !== 0
+            || tests.length !== 1 || tests.filter(test => test?.title === expected && test?.status === "passed").length !== 1) {
+            console.error("Provider-result unknown restart acceptance did not execute and pass exactly the named case.")
+            process.exit(1)
+          }
+          console.log("Verified the exact provider-result unknown restart case passed.")
+          NODE
       - name: Verify digest-verified Scout history after a real child Worker restart
         env:
           CI: "true"
@@ -1374,6 +1452,7 @@ jobs:
           test "$AGENT_RUNTIME_PG_TEST_REQUIRED" = "true"
           pnpm --filter @jobcopilot/worker exec vitest run src/runtime/subagents/interactive-discovery-stop-pg.integration.test.ts
       - name: Verify TaskGraph proposal, dependency promotion, and parent resume on disposable PostgreSQL/Redis
+        id: task_graph_resume_broad
         env:
           AGENT_TURN_REDIS_TEST_URL: redis://127.0.0.1:6379/15
           AGENT_TURN_REDIS_TEST_DISPOSABLE: "true"
@@ -1381,6 +1460,73 @@ jobs:
           AGENT_PLAN_LEDGER_TRACE_ARTIFACT_PATH: ${{ runner.temp }}/task-graph-plan-ledger.json
           AGENT_INTERACTIVE_DISCOVERY_TRACE_ARTIFACT_PATH: ${{ runner.temp }}/interactive-discovery-trace.json
         run: pnpm --filter @jobcopilot/worker exec vitest run --testNamePattern '^(?!.*restores digest-verified Scout discovery history after the real child Worker restarts).*$' src/runtime/subagents/task-graph-resume-pg.integration.test.ts
+      - name: Verify ObjectiveStart pre-model restart if the broad TaskGraph suite did not pass
+        if: ${{ always() && !cancelled() && steps.worker_integration_build.outcome == 'success' && (steps.task_graph_resume_broad.outcome == 'skipped' || steps.task_graph_resume_broad.outcome == 'failure') }}
+        env:
+          CI: "true"
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          AGENT_RUNTIME_PG_TEST_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          AGENT_RUNTIME_PG_TEST_DISPOSABLE: "true"
+          AGENT_RUNTIME_PG_TEST_REQUIRED: "true"
+          AGENT_TURN_REDIS_TEST_URL: redis://127.0.0.1:6379/15
+          AGENT_TURN_REDIS_TEST_DISPOSABLE: "true"
+          REDIS_URL: redis://127.0.0.1:6379/15
+          RESULT_PATH: ${{ runner.temp }}/objective-pre-model-restart-vitest.json
+        shell: bash
+        run: |
+          set -euo pipefail
+          readonly EXPECTED_PG_URL=postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          readonly EXPECTED_REDIS_URL=redis://127.0.0.1:6379/15
+          test "$CI" = "true"
+          test "$DATABASE_URL" = "$EXPECTED_PG_URL"
+          test "$AGENT_RUNTIME_PG_TEST_URL" = "$EXPECTED_PG_URL"
+          test "$AGENT_RUNTIME_PG_TEST_DISPOSABLE" = "true"
+          test "$AGENT_RUNTIME_PG_TEST_REQUIRED" = "true"
+          test "$AGENT_TURN_REDIS_TEST_URL" = "$EXPECTED_REDIS_URL"
+          test "$AGENT_TURN_REDIS_TEST_DISPOSABLE" = "true"
+          test "$REDIS_URL" = "$EXPECTED_REDIS_URL"
+          test ! -e "$RESULT_PATH"
+          TEST_PATTERN='recovers the same pre-model Step after a real ObjectiveStart Worker restart$'
+          pnpm --filter @jobcopilot/worker exec vitest run --no-file-parallelism \
+            src/runtime/subagents/task-graph-resume-pg.integration.test.ts \
+            --testNamePattern="$TEST_PATTERN" --reporter=default --reporter=json --outputFile.json="$RESULT_PATH"
+          node - "$RESULT_PATH" <<'NODE'
+          const { readFileSync } = require("node:fs")
+          const { basename } = require("node:path")
+          const expected = "recovers the same pre-model Step after a real ObjectiveStart Worker restart"
+          const exactObjectiveStartPassed = report => {
+            const suites = Array.isArray(report?.testResults) ? report.testResults : []
+            const suite = suites[0]
+            const tests = Array.isArray(suite?.assertionResults) ? suite.assertionResults : []
+            const selected = tests.filter(test => test?.title === expected)
+            const executed = tests.filter(test => test?.status === "passed" || test?.status === "failed")
+            return report?.success === true && suites.length === 1 && suite?.status === "passed"
+              && basename(suite.name ?? "") === "task-graph-resume-pg.integration.test.ts"
+              && report.numPassedTests === 1 && report.numFailedTests === 0
+              && selected.length === 1 && selected[0]?.status === "passed" && executed.length === 1
+          }
+          const suiteName = "apps/worker/src/runtime/subagents/task-graph-resume-pg.integration.test.ts"
+          const reportFor = assertionResults => ({ success: true, numPassedTests: assertionResults.filter(test => test.status === "passed").length,
+            numFailedTests: assertionResults.filter(test => test.status === "failed").length,
+            testResults: [{ status: "passed", name: suiteName, assertionResults }] })
+          const guardChecks = [
+            [true, reportFor([{ title: expected, status: "passed" }, { title: "filtered case", status: "pending" }])],
+            [false, reportFor([{ title: "different case", status: "passed" }])],
+            [false, reportFor([{ title: expected, status: "pending" }])],
+            [false, reportFor([{ title: expected, status: "passed" }, { title: expected, status: "passed" }])],
+            [false, reportFor([{ title: expected, status: "passed" }, { title: "extra executed case", status: "passed" }])],
+          ]
+          if (guardChecks.some(([accepted, report]) => exactObjectiveStartPassed(report) !== accepted)) {
+            console.error("ObjectiveStart pre-model restart report guard self-check failed.")
+            process.exit(1)
+          }
+          const report = JSON.parse(readFileSync(process.argv[2], "utf8"))
+          if (!exactObjectiveStartPassed(report)) {
+            console.error("ObjectiveStart pre-model restart acceptance did not execute and pass exactly the named case.")
+            process.exit(1)
+          }
+          console.log("Verified the exact ObjectiveStart pre-model restart case passed.")
+          NODE
       - name: Install Chromium for the persisted Plan Ledger browser fixture
         run: pnpm exec playwright install --with-deps chromium
       - name: Verify the Workbench consumes the persisted Worker Plan Ledger trace

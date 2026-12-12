@@ -20,7 +20,7 @@ import { lockLinkedRootTerminalGraph } from "../context/root-task-history-chrono
 import { acquireRootTaskHistoryChronologyLock, appendRootTaskHistoryChronologyWitness, readRootTaskHistoryChronologyWitness } from "../context/root-task-history-chronology-witness.js"
 import { insertRootTaskHistoryEligibleCandidate } from "../context/root-task-history-eligible-window-insert.js"
 import { prepareSuccessfulRootTerminalMaintenance, type TerminalLocatorOptIn } from "./turn-engine-terminal-history.js"
-
+import { ProviderResultUnknownTerminalError } from "./turn-provider-result-unknown-terminal.js"
 export { isTaskGraphTerminalDenial, matchedTaskGraphDenialCheckpoint, withTaskGraphDenialCheckpoint } from "./turn-engine-no-progress-terminal-contract.js"
 
 const json = (value: unknown) => JSON.stringify(toRepositoryJson(value))
@@ -192,13 +192,13 @@ export async function handleTurnExecutionStepError(input: Readonly<{
     `step-${status === "interrupted" ? "interrupted" : "failed"}:${step.id}`).catch(() => undefined)
   throw error
 }
-
 export async function terminalizeTurnExecutionError(input: Readonly<{
   error: unknown; options: TurnExecutionOptions; writer: TurnExecutionEventWriter; signal: AbortSignal
   lastStep: TurnEngineStep | null; stepOpen: boolean; stepCount: number; toolCallCount: number; usage: TurnUsage
   now: () => Date; inputThroughSequence: bigint; consumedInputIds: readonly string[]
 }>): Promise<TurnEngineResult> {
   const { error, options, writer, signal, now } = input
+  if (error instanceof ProviderResultUnknownTerminalError) throw error
   if (isPreparedQuestionRetryError(error) || isTurnStateRefreshRetryError(error)) throw error
   if (signalWasInterrupted(signal)) {
     const code = turnErrorCode(error)
