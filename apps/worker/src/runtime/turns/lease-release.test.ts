@@ -40,7 +40,7 @@ const emptyLocator = { terminalEventId: null, terminalWitnessEventId: null, term
 function fixture(input: { rootRow?: Record<string, unknown>; parent?: typeof terminal | typeof interrupted;
   graph?: typeof graph; locator?: Record<keyof typeof emptyLocator, string | null>; turnUpdateRows?: number;
   noProgressReceipt?: boolean; preReadMissing?: boolean; preReadRootTaskId?: string | null;
-  returnedRootTaskId?: string | null } = {}) {
+  returnedRootTaskId?: string | null; providerUnknown?: boolean; unknownStepCount?: number; unknownReceiptOwnerId?: string } = {}) {
   const calls: Array<{ sql: string; values?: unknown[] }> = []
   const parent = input.parent ?? terminal
   const { id, ...parentFields } = parent
@@ -48,6 +48,9 @@ function fixture(input: { rootRow?: Record<string, unknown>; parent?: typeof ter
     idempotencyKey: `agent-event:${id}`, payload: { eventId: id, ...parentFields } }
   const events = new Map<string, Record<string, unknown>>([[parent.idempotencyKey, parent]])
   const outboxes = new Map<string, Record<string, unknown>>([[terminalOutbox.idempotencyKey, terminalOutbox]])
+  if (input.providerUnknown) {
+    for (const event of [providerUnknownStepEvent, providerUnknownStartEvent, providerUnknownReceiptEvent]) events.set(event.idempotencyKey, event)
+  }
   const client = { query: vi.fn(async (sql: string, values?: unknown[]) => {
     calls.push({ sql, values })
     if (["BEGIN", "COMMIT", "ROLLBACK"].includes(sql) || sql.includes("set_config") || sql.includes("pg_advisory_xact_lock")) return { rows: [], rowCount: 1 }
@@ -64,6 +67,25 @@ function fixture(input: { rootRow?: Record<string, unknown>; parent?: typeof ter
       return { rows: [input.locator] }
     }
     if (sql.includes('FROM "agent_sessions"')) return { rows: [{ id: lease.sessionId }], rowCount: 1 }
+    if (sql.startsWith('SELECT "rootTaskId","leaseVersion"')) return { rows: input.providerUnknown ? [{ rootTaskId: rootId,
+      leaseVersion: lease.leaseVersion, status: "failed", leaseOwnerId: null, leaseExpiresAt: null, completedAt: now,
+      error: "provider_result_unknown", finalResponse: null }] : [] }
+    if (sql.startsWith('SELECT "id","rootTaskId","parentTaskId"') && sql.includes('"result"')) return { rows: input.providerUnknown ? [{
+      ...(input.rootRow ?? root), result: { status: "failed", errorCode: "provider_result_unknown" },
+    }] : [] }
+    if (sql.startsWith('SELECT "id","status","errorCode","attempt","completedAt"')) {
+      const step = { id: providerUnknownStepId, status: "failed", errorCode: "provider_result_unknown", attempt: 1, completedAt: now }
+      return { rows: input.providerUnknown ? Array.from({ length: input.unknownStepCount ?? 1 }, () => step) : [] }
+    }
+    if (sql.includes("\"type\"='model.started'") && sql.includes('FROM "agent_events"')) {
+      return { rows: input.providerUnknown ? [{ id: providerUnknownStartEvent.id }] : [] }
+    }
+    if (sql.includes('"idempotencyKey"=$7') && sql.includes('FROM "agent_events"')) {
+      return { rows: input.providerUnknown ? [providerUnknownStepEvent, parent, {
+        ...providerUnknownReceiptEvent,
+        payload: { ...providerUnknownReceiptEvent.payload, terminalOwnerId: input.unknownReceiptOwnerId ?? lease.ownerId },
+      }] : [] }
+    }
     if (sql.startsWith('SELECT turn."id"') && sql.includes('JOIN "agent_steps" AS step')) {
       return { rows: input.noProgressReceipt ? [{ id: lease.turnId }] : [], rowCount: input.noProgressReceipt ? 1 : 0 }
     }
@@ -116,6 +138,25 @@ function fixture(input: { rootRow?: Record<string, unknown>; parent?: typeof ter
 const interrupted = { ...terminal, id: "interrupted-event", type: "turn.interrupted", itemId: null,
   idempotencyKey: `turn:${lease.turnId}:event:turn-interrupted`,
   payload: { turnId: lease.turnId, taskId: rootId, errorCode: "provider_error" } }
+const providerUnknownStepId = "step-unknown"
+const providerUnknownStartEvent = { id: "model-start-unknown", sessionId: lease.sessionId, turnId: lease.turnId, taskId: rootId,
+  type: "model.started", actor: "orchestrator", itemId: null, correlationId: providerUnknownStepId, causationId: "agenda-unknown",
+  idempotencyKey: `turn:${lease.turnId}:event:model-started:${providerUnknownStepId}`,
+  payload: { taskId: rootId, model: "model", provider: "provider" } }
+const providerUnknownStepEvent = { id: "step-failed-unknown", sessionId: lease.sessionId, turnId: lease.turnId, taskId: rootId,
+  type: "step.completed", actor: "orchestrator", itemId: null, correlationId: providerUnknownStepId,
+  causationId: providerUnknownStartEvent.id, idempotencyKey: `turn:${lease.turnId}:event:step-failed:${providerUnknownStepId}`,
+  payload: { stepId: providerUnknownStepId, taskId: rootId, status: "failed", errorCode: "provider_result_unknown" } }
+const providerUnknownReceiptEvent = { id: "receipt-unknown", sessionId: lease.sessionId, turnId: lease.turnId, taskId: rootId,
+  type: "agent.plan.provider_result_unknown_receipt", actor: "orchestrator", itemId: null, correlationId: providerUnknownStepId,
+  causationId: null, idempotencyKey: `turn:${lease.turnId}:event:provider-result-unknown:${providerUnknownStepId}`,
+  payload: { schemaVersion: "agent-harness.v2.provider-result-unknown.v1", userId: lease.userId, sessionId: lease.sessionId,
+    turnId: lease.turnId, rootTaskId: rootId, stepId: providerUnknownStepId, terminalOwnerId: lease.ownerId,
+    terminalLeaseVersion: lease.leaseVersion, agendaEventId: "agenda-unknown", contextDigest: "a".repeat(64),
+    modelStartedEventId: providerUnknownStartEvent.id, modelFailedEventId: null, usage: "unknown" } }
+const providerUnknownTurnEvent = { ...terminal, id: "turn-failed-unknown", itemId: null,
+  idempotencyKey: `turn:${lease.turnId}:event:turn-failed:provider_result_unknown`,
+  payload: { turnId: lease.turnId, taskId: rootId, errorCode: "provider_result_unknown" } }
 
 describe("terminal Turn lease chronology", () => {
   it("takes the chronology lock before Session and Turn writes, then records the verified root failure receipt", async () => {
@@ -301,6 +342,33 @@ describe("terminal Turn lease chronology", () => {
     expect(replay.calls.some(call => call.sql.includes('INSERT INTO "agent_events"')
       || call.sql.includes('INSERT INTO "agent_outbox"'))).toBe(false)
     expect(replay.calls.at(-1)?.sql).toBe("COMMIT")
+  })
+
+  it("acknowledges only the exact committed provider-unknown terminal receipt", async () => {
+    const rootRow = { ...root, failureReason: "provider_result_unknown" }
+    const fake = fixture({ providerUnknown: true, parent: providerUnknownTurnEvent, rootRow, turnUpdateRows: 0 })
+    const client = await fake.pool.connect()
+    await client.query("BEGIN")
+    const lock = await acquireRootTaskHistoryChronologyLock(client, lease.userId)
+    await appendRootTaskHistoryChronologyWitness(client, { userId: lease.userId, sessionId: lease.sessionId,
+      turnId: lease.turnId, rootTaskId: rootId, boundary: "root_terminal", boundaryEventId: providerUnknownTurnEvent.id }, lock)
+    await client.query("COMMIT")
+    fake.calls.length = 0
+
+    await expect(releaseTurnLease(fake.pool, lease, "failed", now)).resolves.toBe(true)
+    expect(fake.calls.some(call => call.sql.includes('UPDATE "agent_turns"'))).toBe(true)
+    expect(fake.calls.some(call => call.sql.includes('INSERT INTO "agent_events"'))).toBe(false)
+    expect(fake.calls.at(-1)?.sql).toBe("COMMIT")
+  })
+
+  it.each([
+    ["duplicate failed Steps", { unknownStepCount: 2 }],
+    ["foreign terminal owner", { unknownReceiptOwnerId: "another-owner" }],
+  ] as const)("does not replay the provider-unknown lease for %s", async (_label, overrides) => {
+    const rootRow = { ...root, failureReason: "provider_result_unknown" }
+    const fake = fixture({ providerUnknown: true, parent: providerUnknownTurnEvent, rootRow, turnUpdateRows: 0, ...overrides })
+    await expect(releaseTurnLease(fake.pool, lease, "failed", now)).resolves.toBe(false)
+    expect(fake.calls.at(-1)?.sql).toBe("ROLLBACK")
   })
 
   it.each(["failed", "interrupted"] as const)("settles the admitted v3 fence before a %s release commits without a fresh witness", async status => {

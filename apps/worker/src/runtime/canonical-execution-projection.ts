@@ -1,6 +1,7 @@
 import type pg from "pg"
 
 import type { TurnEngineResult } from "./turns/turn-engine-types.js"
+import type { CanonicalSessionProjection } from "./canonical-session-projection.js"
 
 type ProjectionPool = Pick<pg.Pool, "connect">
 type ProjectionClient = Pick<pg.PoolClient, "query" | "release">
@@ -15,6 +16,17 @@ export type CanonicalExecutionIdentity = {
 export type CanonicalExecutionProjection = {
   start(input: CanonicalExecutionIdentity): Promise<void>
   finish(input: CanonicalExecutionIdentity & { readonly result: { readonly status: TurnEngineResult["status"]; readonly errorCode?: string | null } }): Promise<void>
+}
+
+export async function finishCanonicalTurnProjections(
+  execution: Pick<CanonicalExecutionProjection, "finish"> | undefined,
+  session: Pick<CanonicalSessionProjection, "finish"> | undefined,
+  identity: CanonicalExecutionIdentity,
+  result: { readonly status: TurnEngineResult["status"]; readonly errorCode?: string | null },
+): Promise<void> {
+  const input = { ...identity, result }
+  await execution?.finish(input)
+  await session?.finish(input)
 }
 
 function identity(value: string, name: string): string {
