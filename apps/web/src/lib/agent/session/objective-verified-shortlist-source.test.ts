@@ -3,7 +3,7 @@ import { OBJECTIVE_VERIFIED_SHORTLIST_SCHEMA, TASK_GRAPH_SCHEMA_VERSION } from "
 import { hashContent } from "@jobcopilot/shared"
 
 import { canonicalTaskGraphItemId } from "./final-task-graph-source-detail"
-import { readCompletedObjectiveShortlist } from "./objective-verified-shortlist-source"
+import { readCompletedObjectiveShortlist, readCompletedObjectiveShortlistForWorkbench } from "./objective-verified-shortlist-source"
 
 const userId = "owner-1", sessionId = "session-1", sourceTurnId = "turn-1", rootTaskId = "root-1"
 const source = { sessionId, sourceTurnId, rootTaskId, graphItemId: canonicalTaskGraphItemId(rootTaskId), graphRevision: 7 }
@@ -18,8 +18,9 @@ const evidence = graphContent.nodes.map(node => ({
 }))
 const rows = evidence.map(task => ({ ...task, sessionId, turnId: sourceTurnId, rootTaskId, parentTaskId: rootTaskId,
 }))
-const jobs = ["job-1", "job-2"].map(id => ({
-  id, company: "Synthetic employer", role: "Engineer", location: "Dublin", url: null, source: null,
+const jobs = ["job-1", "job-2"].map((id, index) => ({
+  id, company: index === 0 ? "Aster Labs" : "Beacon Labs", role: index === 0 ? "Systems Engineer" : "Data Analyst",
+  location: index === 0 ? "Dublin" : null, url: null, source: null,
   salary: null, description: "PRIVATE_JOB_SOURCE", keywords: null,
 }))
 const row = { terminalEventId, finalItemId, finalContent, graphContent, payload: {
@@ -53,6 +54,41 @@ describe("Web completed Objective shortlist source", () => {
     expect(f.job.findMany.mock.calls[0]?.[0].where).toEqual({ userId, id: { in: ["job-1", "job-2"] } })
   })
 
+  it("projects only Job labels from the same material-verified rows, in shortlist order", async () => {
+    const f = fixture()
+    f.job.findMany.mockResolvedValueOnce([...jobs].reverse())
+    await expect(readCompletedObjectiveShortlistForWorkbench(f.client, userId, source)).resolves.toEqual({
+      result: { schemaVersion: 1, status: "completed", failures: [], items: [
+        { jobId: "job-1", score: 9, evidenceIds: ["read:job:job-1"] },
+        { jobId: "job-2", score: 8, evidenceIds: ["read:job:job-2"] },
+      ] },
+      jobLabels: [
+        { jobId: "job-1", role: "Systems Engineer", company: "Aster Labs", location: "Dublin" },
+        { jobId: "job-2", role: "Data Analyst", company: "Beacon Labs" },
+      ],
+    })
+    expect(f.job.findMany).toHaveBeenCalledExactlyOnceWith({
+      where: { userId, id: { in: ["job-1", "job-2"] } },
+      select: { id: true, company: true, role: true, location: true, url: true, source: true,
+        salary: true, description: true, keywords: true },
+    })
+  })
+
+  it("keeps the existing verified options when a material-verified label contains unsafe text", async () => {
+    const f = fixture()
+    const [first, second] = jobs
+    const unsafe = { ...first, company: "contact@example.invalid" }
+    f.job.findMany.mockResolvedValue([unsafe, second])
+    f.$queryRaw.mockResolvedValue([{ ...row, payload: { ...row.payload, candidates: [
+      { ...row.payload.candidates[0], materialDigest: hashContent(unsafe) }, row.payload.candidates[1],
+    ] } }])
+
+    const view = await readCompletedObjectiveShortlistForWorkbench(f.client, userId, source)
+    const selection = await readCompletedObjectiveShortlist(f.client, userId, source)
+    expect(selection?.items.map(item => item.jobId)).toEqual(["job-1", "job-2"])
+    expect(view).toEqual({ result: selection })
+  })
+
   it("can recheck an attested location-aware source without changing the Workbench parser", async () => {
     const f = fixture()
     const pinned = { ...graphContent, rootSuccessCriteria: ["Review local matches"], nodes: [
@@ -83,5 +119,8 @@ describe("Web completed Objective shortlist source", () => {
     await expect(readCompletedObjectiveShortlist(f.client, userId, source)).resolves.toBeNull()
     f.job.findMany.mockResolvedValueOnce([jobs[0], { ...jobs[1], description: "changed" }])
     await expect(readCompletedObjectiveShortlist(f.client, userId, source)).resolves.toBeNull()
+    f.job.findMany.mockResolvedValueOnce([jobs[0], { ...jobs[1], location: "Cork" }])
+    await expect(readCompletedObjectiveShortlistForWorkbench(f.client, userId, source)).resolves.toBeNull()
+    await expect(readCompletedObjectiveShortlistForWorkbench(f.client, "other-owner", source)).resolves.toBeNull()
   })
 })
