@@ -55,15 +55,16 @@ export function redactStreamEventPayload(eventType: string, payload: unknown, id
   if (isPrivateNativeVerificationEventType(eventType)) return {}
   const finalContent = projectCompletedFinalContent(eventType, payload, identity)
   if (finalContent) return finalContent
+  const markedFallback = hasObjectiveTailorMarker(payload) ? rejectedObjectiveTailorProjection(payload, identity) : null
   const redacted = stripObjectiveTailorFinalOutcomes(redactStreamValue(payload))
-  if (eventType === 'turn.completed') return projectCompletedTurnIdentity(payload, redacted, identity)
-  if (eventType !== 'item.started' && eventType !== 'item.delta') return redacted
+  if (eventType === 'turn.completed') return markedFallback ?? projectCompletedTurnIdentity(payload, redacted, identity)
+  if (eventType !== 'item.started' && eventType !== 'item.delta') return markedFallback ?? redacted
 
   const graphEvent = taskGraphSnapshotFromEvent(eventType, payload, identity)
-  if (!graphEvent || !isRecord(redacted) || !isRecord(redacted.item)) return redacted
+  if (!graphEvent || !isRecord(redacted) || !isRecord(redacted.item)) return markedFallback ?? redacted
   const item = graphEvent.item
   if ('hint' in graphEvent) {
-    if (!isGeneratedRootTaskId(item.taskId, item.turnId) && redactSensitiveText(item.taskId as string) !== item.taskId) return redacted
+    if (!isGeneratedRootTaskId(item.taskId, item.turnId) && redactSensitiveText(item.taskId as string) !== item.taskId) return markedFallback ?? redacted
     return { kind: graphEvent.kind, revision: graphEvent.revision, item: { ...redacted.item, id: identity.itemId, sessionId: identity.sessionId, turnId: identity.turnId,
       ...(isGeneratedRootTaskId(item.taskId, item.turnId) ? { taskId: item.taskId } : {}),
       content: { objectiveTailorProgressHint: graphEvent.hint } } }
@@ -73,7 +74,7 @@ export function redactStreamEventPayload(eventType: string, payload: unknown, id
     && snapshot.nodes.every(node => SUBAGENT_TASK_ID.test(node.taskId))
   // Noncanonical IDs may still be shown only when the ordinary redactor leaves them unchanged.
   if (!generatedTaskIds && [item.taskId, ...snapshot.nodes.map(node => node.taskId)]
-    .some(taskId => typeof taskId !== 'string' || redactSensitiveText(taskId) !== taskId)) return redacted
+    .some(taskId => typeof taskId !== 'string' || redactSensitiveText(taskId) !== taskId)) return markedFallback ?? redacted
 
   return {
     ...redacted,
@@ -86,6 +87,29 @@ export function redactStreamEventPayload(eventType: string, payload: unknown, id
       content: redactTaskGraphSnapshot(snapshot, generatedTaskIds),
     },
   }
+}
+
+function hasObjectiveTailorMarker(payload: unknown): boolean {
+  if (!isRecord(payload)) return false
+  const item = ownDataValue(payload, 'item')
+  if (!isRecord(item)) return false
+  const content = ownDataValue(item, 'content')
+  try { return isRecord(content) && Object.hasOwn(content, 'objectiveTailor') } catch { return false }
+}
+
+function rejectedObjectiveTailorProjection(payload: unknown, identity: StreamItemIdentity): Record<string, unknown> {
+  const source = isRecord(payload) ? payload : undefined
+  const rawItem = source && ownDataValue(source, 'item')
+  const itemSource = isRecord(rawItem) ? rawItem : undefined
+  const item: Record<string, unknown> = { schemaVersion: AGENT_STREAM_SCHEMA_VERSION, type: 'task_graph', content: {} }
+  for (const [key, value] of Object.entries({ id: identity.itemId, sessionId: identity.sessionId, turnId: identity.turnId })) {
+    if (isSafeTerminalIdentity(value)) item[key] = value
+  }
+  const revision = source && ownDataValue(source, 'revision')
+  const validRevision = Number.isSafeInteger(revision) && Number(revision) >= 0
+  if (validRevision && itemSource && ownDataValue(itemSource, 'revision') === revision) item.revision = Number(revision)
+  const kind = source && ownDataValue(source, 'kind')
+  return { ...(kind === 'proposal' || kind === 'lifecycle' ? { kind } : {}), ...(validRevision ? { revision: Number(revision) } : {}), item }
 }
 
 function projectCompletedTurnIdentity(payload: unknown, redacted: unknown, identity: StreamItemIdentity): unknown {

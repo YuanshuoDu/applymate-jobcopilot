@@ -36,6 +36,40 @@ describe('objective tailor progress snapshot', () => {
     expect(JSON.stringify(parsed)).not.toMatch(/goal|successCriteria|verification|jobId|artifact|digest/)
   })
 
+  it('accepts typed Scout and Analyst repair relations and Worker-preserved surrounding whitespace', () => {
+    const snapshot = markedSnapshot()
+    const scout = snapshot.nodes[0]!, analyst = snapshot.nodes[1]!
+    const repairedScout = { ...scout, key: 'scout-repair', taskId: 'task-scout-repair', goal: '  Source work  ',
+      successCriteria: ['  Return typed evidence  '], repairOf: { graphRootTaskId: 'root-source', nodeKey: scout.key,
+        taskId: scout.taskId, criterionIds: ['candidate-count'] } }
+    const repairedAnalyst = { ...analyst, key: 'analyst-repair', taskId: 'task-analyst-repair', goal: ' Source work ',
+      successCriteria: [' Return typed evidence '], repairOf: { graphRootTaskId: 'root-source', nodeKey: analyst.key,
+        taskId: analyst.taskId, criterionIds: ['finding-count'] } }
+    const marked = { ...snapshot, rootSuccessCriteria: ['  Keep the source prefix  '],
+      nodes: [scout, analyst, repairedScout, repairedAnalyst, ...snapshot.nodes.slice(2)],
+      objectiveTailor: { ...snapshot.objectiveTailor, sourceNodeCount: 4 } }
+    const parsed = parseObjectiveTailorProgressSnapshot(marked)
+    expect(parsed?.marker.sourceNodeCount).toBe(4)
+    expect(parsed?.nodes).toHaveLength(6)
+    expect(JSON.stringify(parsed)).not.toMatch(/repairOf|root-source|candidate-count|finding-count|Source work/)
+  })
+
+  it.each([
+    ['extra repair field', { graphRootTaskId: 'root', nodeKey: 'scout-0', taskId: 'task-scout-0', criterionIds: ['candidate-count'], privateProof: 'secret' }],
+    ['empty criteria', { graphRootTaskId: 'root', nodeKey: 'scout-0', taskId: 'task-scout-0', criterionIds: [] }],
+  ])('rejects a typed repair relation with %s', (_case, repairOf) => {
+    const snapshot = markedSnapshot()
+    const nodes = snapshot.nodes.map((node, index) => index === 0 ? { ...node, repairOf } : node)
+    expect(parseObjectiveTailorProgressSnapshot({ ...snapshot, nodes })).toBeUndefined()
+  })
+
+  it('rejects repair relations on non-Scout/Analyst templates', () => {
+    const snapshot = markedSnapshot()
+    const relation = { graphRootTaskId: 'root', nodeKey: 'analyst-1', taskId: 'task-analyst-1', criterionIds: ['finding-count'] }
+    const nodes = snapshot.nodes.map((node, index) => index === 2 ? { ...node, repairOf: relation } : node)
+    expect(parseObjectiveTailorProgressSnapshot({ ...snapshot, nodes })).toBeUndefined()
+  })
+
   it('rejects malformed, oversized, ambiguous, or extended persisted snapshots', () => {
     const snapshot = markedSnapshot()
     expect(parseObjectiveTailorProgressSnapshot({ ...snapshot, privateProof: 'secret' })).toBeUndefined()
