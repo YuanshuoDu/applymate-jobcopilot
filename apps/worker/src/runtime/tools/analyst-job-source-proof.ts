@@ -1,4 +1,5 @@
-import type { ExecutionOwner } from "../execution-owner.js"
+import type { ExecutionOwner, ExecutionOwnerFence } from "../execution-owner.js"
+import { turnEngineOwnerConflict, type TurnEngineQueryClient, type TurnEngineRow } from "../turns/turn-engine-owner-sql.js"
 import { resolveProductionAgentFlags } from "../production-agent-flags.js"
 import { ANALYST_JOB_SOURCE_PROOF_SCHEMA, analystJobSourceMaterialDigest, type ScoutJobSourceProofCall } from "./job-source-proof.js"
 import {
@@ -32,6 +33,83 @@ function wavesEnabled(): boolean {
 }
 
 export function objectiveTailorWavesSourceProofWritesEnabled(): boolean { return wavesEnabled() }
+
+/** Detects a successful jobs.get result that must carry the private Analyst proof. */
+export async function requiresObjectiveAnalystJobSourceProofWithClient(
+  client: TurnEngineQueryClient, owner: ExecutionOwnerFence, resultItemId: string, analystProofPresent = false,
+): Promise<boolean> {
+  if (owner.kind !== "task") return false
+  const result = await client.query<TurnEngineRow>(`SELECT turn."source", turn."executionMode", turn."input", turn."budgetSnapshot",
+    task."role", task."taskType", task."expectedOutputSchema", root_task."parentTaskId", root_task."role" AS "rootRole",
+    root_task."taskType" AS "rootTaskType", root_task."rootTaskId" AS "rootTaskRootId", root_task."status" AS "rootStatus",
+    result_item."type" AS "resultType", result_item."content" AS "resultContent", call_item."content" AS "callContent"
+    FROM "agent_turns" AS turn
+    JOIN "sub_agent_tasks" AS task ON task."id" = $5 AND task."sessionId" = turn."sessionId"
+      AND task."turnId" = turn."id" AND task."rootTaskId" = $4
+    LEFT JOIN "sub_agent_tasks" AS root_task ON root_task."id" = $4 AND root_task."sessionId" = turn."sessionId"
+      AND root_task."turnId" = turn."id" AND root_task."rootTaskId" = root_task."id"
+    JOIN "agent_items" AS result_item ON result_item."id" = $6 AND result_item."sessionId" = turn."sessionId"
+      AND result_item."turnId" = turn."id" AND result_item."taskId" = task."id"
+    LEFT JOIN "agent_items" AS call_item ON result_item."type" = 'tool_result' AND call_item."sessionId" = result_item."sessionId"
+      AND call_item."turnId" = result_item."turnId" AND call_item."taskId" = result_item."taskId"
+      AND call_item."stepId" = result_item."stepId" AND call_item."type" = 'tool_call'
+      AND call_item."content"->>'toolCallId' = result_item."content"->>'toolCallId'
+    WHERE turn."id" = $3 AND turn."sessionId" = $2 AND turn."userId" = $1 AND turn."rootTaskId" = $4
+      AND (task."role" = 'analyst' OR task."taskType" = 'job_analysis' OR task."expectedOutputSchema"->>'role' = 'analyst' OR $7::boolean)
+    LIMIT 2`, [owner.userId, owner.sessionId, owner.turnId, owner.rootTaskId, owner.taskId, resultItemId, analystProofPresent])
+  if (result.rows.length === 0) {
+    if (analystProofPresent) throw turnEngineOwnerConflict("Analyst Job source proof scope")
+    return false
+  }
+  const row = result.rows[0]!, taskSchemaRecord = plainRecord(row.expectedOutputSchema)
+  const analystTask = row.role === "analyst" || row.taskType === "job_analysis" || taskSchemaRecord?.role === "analyst"
+  const budget = plainRecord(row.budgetSnapshot)
+  const profileMarked = Boolean(budget && Object.hasOwn(budget, "objectiveTailorProfile"))
+  if (result.rows.length > 1) {
+    const failedResult = result.rows.every(candidate => {
+      const content = exactRecord(candidate.resultContent, ["toolCallId", "output", "errorCode"])
+      return content && typeof content.errorCode === "string" && content.errorCode.length > 0
+    })
+    const unrelatedCalls = result.rows.every(candidate => {
+      const call = exactRecord(candidate.callContent, ["toolCallId", "toolName", "toolVersion", "status", "errorCode", "input"])
+      return call && call.toolName !== "jobs.get"
+    })
+    if (failedResult || unrelatedCalls) return false
+    if (profileMarked && (analystTask || analystProofPresent)) throw turnEngineOwnerConflict("Analyst Job source proof call ambiguity")
+    return false
+  }
+  if (row.resultType !== "tool_result" || (!analystTask && !analystProofPresent) || !profileMarked) return false
+  const resultContent = exactRecord(row.resultContent, ["toolCallId", "output", "errorCode"])
+  if (!resultContent || !validId(resultContent.toolCallId)) throw turnEngineOwnerConflict("Analyst Job source proof result")
+  if (typeof resultContent.errorCode === "string" && resultContent.errorCode.length > 0) return false
+  if (resultContent.errorCode !== null) throw turnEngineOwnerConflict("Analyst Job source proof result")
+  const callContent = exactRecord(row.callContent, ["toolCallId", "toolName", "toolVersion", "status", "errorCode", "input"])
+  if (!callContent || callContent.toolCallId !== resultContent.toolCallId) throw turnEngineOwnerConflict("Analyst Job source proof call")
+  if (callContent.toolName !== "jobs.get") return false
+  const profile = exactRecord(budget, ["limits", "objectiveTailorProfile"])
+  const limits = profile && (exactRecord(profile.limits, ["maxSteps"]) ?? exactRecord(profile.limits, ["maxSteps", "maxOutputTokens"]))
+  const validTokens = limits && (!Object.hasOwn(limits, "maxOutputTokens") || typeof limits.maxOutputTokens === "number"
+    && Number.isSafeInteger(limits.maxOutputTokens) && limits.maxOutputTokens >= 0 && limits.maxOutputTokens <= 2_147_483_647)
+  if (!profile || profile.objectiveTailorProfile !== "agent-harness.v2.objective-tailor-execution-budget.v1"
+    || limits?.maxSteps !== 96 || !validTokens) throw turnEngineOwnerConflict("Analyst Job source proof profile")
+  const intent = plainRecord(row.input)?.intent
+  const intentRecord = exactRecord(intent, ["kind", "version"])
+  if (row.source !== "user" || row.executionMode !== "canonical_task_graph"
+    || intentRecord?.kind !== "objective_task_graph_execution" || intentRecord.version !== 1
+    || row.parentTaskId !== null || row.rootRole !== "orchestrator" || row.rootTaskType !== "root"
+    || row.rootTaskRootId !== owner.rootTaskId || ["completed", "failed", "interrupted", "cancelled", "closed"].includes(String(row.rootStatus))) {
+    throw turnEngineOwnerConflict("Analyst Job source proof Objective scope")
+  }
+  if (!analystTask) throw turnEngineOwnerConflict("Analyst Job source proof task")
+  const closedTaskSchema = exactRecord(row.expectedOutputSchema, ["schemaVersion", "role"])
+  if (callContent.toolVersion !== "1" || callContent.status !== "completed" || callContent.errorCode !== null
+    || !isCanonicalJobId(exactRecord(callContent.input, ["jobId"])?.jobId)
+    || row.role !== "analyst" || row.taskType !== "job_analysis"
+    || closedTaskSchema?.schemaVersion !== "agent-harness.v2.subagent.result" || closedTaskSchema.role !== "analyst") {
+    throw turnEngineOwnerConflict("Analyst Job source proof task")
+  }
+  return true
+}
 
 function plainRecord(value: unknown): Record<string, unknown> | null {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return null
