@@ -433,6 +433,26 @@ describe("agent query DTO redaction", () => {
     for (const row of denied) expect(turnDto(row)).not.toHaveProperty("selectedJobBatchPreparation")
   })
 
+  it("projects only a server-verified unknown result marker on a completed failed Turn", () => {
+    const row = {
+      id: "turn_unknown", sessionId: "session_1", source: "user", status: "failed", revision: 3,
+      input: { goal: "Objective" }, steps: [], items: [], createdAt: date, updatedAt: date, completedAt: date,
+      providerResultUnknown: true,
+    }
+    const dto = turnDto(row)
+    expect(dto.providerResultUnknown).toBe(true)
+    expect(dto).not.toHaveProperty("errorCode")
+    expect(dto).not.toHaveProperty("failureReason")
+
+    for (const invalid of [
+      { ...row, status: "in_progress" },
+      { ...row, status: "completed" },
+      { ...row, completedAt: null },
+      { ...row, providerResultUnknown: false },
+      { ...row, providerResultUnknown: "true" as unknown as boolean },
+    ]) expect(turnDto(invalid)).not.toHaveProperty("providerResultUnknown")
+  })
+
   it("does not expose turn input, task result, or tool arguments", () => {
     expect(turnDto({
       id: "turn_1", sessionId: "session_1", source: "user", status: "completed", revision: 2,
