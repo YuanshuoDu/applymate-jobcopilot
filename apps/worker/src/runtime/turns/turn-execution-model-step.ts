@@ -1,6 +1,7 @@
 import type { HarnessModelRequest } from "@jobcopilot/agent-model"
 import type { BudgetReservation } from "../budget.js"
 import type { StepContext, StepContextSnapshot } from "../context/step-context-builder.js"
+import { canRefreshRootSettings, rememberConfirmedRootSettingsFailure } from "../root-model-settings-refresh.js"
 
 import { runAdmittedModelStep } from "./admitted-model-step.js"
 import { settleAndPersistModelUsage } from "./turn-execution-budget-overrun.js"
@@ -44,14 +45,25 @@ export async function runTurnExecutionModelStep(input: {
   const identity = input.options.identity
   const classifyRootPlanSchemaRejection = input.classifyRootPlanSchemaRejection
     && identity.kind === "turn" && identity.taskId === identity.rootTaskId
-  const output = await runAdmittedModelStep({ writer: input.writer, stepId: input.stepId, taskId: identity.taskId,
+  let modelFailureConfirmed = false
+  const writer: Pick<TurnExecutionEventWriter, "append"> = canRefreshRootSettings(input.options.model) ? {
+    async append(...args) {
+      const id = await input.writer.append(...args)
+      if (args[0] === "model.failed" && args[1] === input.stepId && typeof id === "string" && id.trim()) modelFailureConfirmed = true
+      return id
+    },
+  } : input.writer
+  const output = await runAdmittedModelStep({ writer, stepId: input.stepId, taskId: identity.taskId,
     provider: input.request.provider, model: input.request.model, invoke: async () => {
       const result = await runModelStep(input.options.model, input.request, input.options.validateToolArguments, { classifyRootPlanSchemaRejection })
       if (classifyRootPlanSchemaRejection && result.planSchemaRejection === "invalid_arguments"
         && result.finishReason === "tool_calls" && result.toolCalls.length === 0) await persistPlanSchemaRejectionUsageCheckpoint(input, identity, result)
       return result
     },
-    onStartDenied: () => input.reservation.settle({ inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 }) })
+    onStartDenied: () => input.reservation.settle({ inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 }) }).catch((error: unknown) => {
+    if (modelFailureConfirmed) rememberConfirmedRootSettingsFailure(error, input)
+    throw error
+  })
   await settleAndPersistModelUsage({ reservation: input.reservation, output, stepId: input.stepId,
     taskId: input.options.identity.taskId, writer: input.writer, onUsageAccepted: () => input.onUsageAccepted(output) })
   return output

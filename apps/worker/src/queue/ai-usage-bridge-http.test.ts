@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vitest"
 import { carryTrustedWorkerBudgetDenial, createWorkerUsageAuthorizer, isTrustedWorkerBudgetDenial, UsageBridgeError } from "./ai-usage-bridge.js"
 
+import { matchesRejectedRootSettingsAuthorize, postWorkerUsageRequest } from "./ai-usage-bridge-http.js"
+
 const input = {
   userId: "user-1", sessionId: "session-1", turnId: "turn-1", stepId: "step-1", leaseOwnerId: "worker-1", leaseVersion: 2,
   featureKey: "agent", provider: "minimax", model: "MiniMax-M3",
@@ -60,5 +62,46 @@ describe("Worker usage bridge budget-denial provenance", () => {
     const unrelated = { code: "output_budget_exhausted" }
     expect(carryTrustedWorkerBudgetDenial(providerError, unrelated)).toBe(unrelated)
     expect(isTrustedWorkerBudgetDenial(unrelated)).toBe(false)
+  })
+})
+
+describe("Root settings conflict provenance", () => {
+  const request = { ...input, featureKey: "autoApply", attemptId: "route-1", modelSettingsVersion: "739" }
+
+  it("binds a true authorize 409 to its exact Step, lease, route and settings version", async () => {
+    const code = "model_settings_version_conflict"
+    const fetch = vi.fn().mockResolvedValue(response({ error: code, code }, 409))
+    const authorize = createWorkerUsageAuthorizer({ endpointUrl: "https://applymate.example/usage", secret: "fixture", fetch })
+    const error = await capture(authorize(request))
+
+    expect(matchesRejectedRootSettingsAuthorize(error, request)).toBe(true)
+    expect(matchesRejectedRootSettingsAuthorize(error, { ...request, leaseVersion: request.leaseVersion + 1 })).toBe(false)
+    expect(matchesRejectedRootSettingsAuthorize(error, { ...request, stepId: "other-step" })).toBe(false)
+    expect(matchesRejectedRootSettingsAuthorize(error, { ...request, modelSettingsVersion: "740" })).toBe(false)
+    expect(matchesRejectedRootSettingsAuthorize(error, { ...request, provider: "anthropic" })).toBe(false)
+    expect(matchesRejectedRootSettingsAuthorize(new UsageBridgeError("model_settings_version_conflict"), request)).toBe(false)
+    expect(fetch).toHaveBeenCalledOnce()
+  })
+
+  it.each([
+    { operation: "start", status: 409, code: "model_settings_version_conflict" },
+    { operation: "authorize", status: 403, code: "model_settings_version_conflict" },
+    { operation: "authorize", status: 409, code: "usage_model_settings_unconfirmed" },
+    { operation: "authorize", status: 409, code: "unknown_ignore" },
+  ])("cannot establish recovery from $operation/$status/$code", async ({ operation, status, code }) => {
+    const fetch = vi.fn().mockResolvedValue(response({ error: code, code }, status))
+    const error = await capture(postWorkerUsageRequest("https://applymate.example/usage", "fixture", {
+      operation, input: { ...request, startProtocolVersion: 1 },
+    }, fetch, 1000))
+    expect(matchesRejectedRootSettingsAuthorize(error, request)).toBe(false)
+  })
+
+  it("keeps an ambiguous 409 with grant data outside the recovery contract", async () => {
+    const code = "model_settings_version_conflict"
+    const fetch = vi.fn().mockResolvedValue(response({ error: code, code, operationId: "unexpected-grant" }, 409))
+    const authorize = createWorkerUsageAuthorizer({ endpointUrl: "https://applymate.example/usage", secret: "fixture", fetch })
+    const error = await capture(authorize(request))
+    expect(error).toMatchObject({ code })
+    expect(matchesRejectedRootSettingsAuthorize(error, request)).toBe(false)
   })
 })
