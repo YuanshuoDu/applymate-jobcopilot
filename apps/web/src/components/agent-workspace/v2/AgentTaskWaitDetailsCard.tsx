@@ -1,12 +1,13 @@
 'use client'
 
-import React from 'react'
+import React, { useLayoutEffect, useRef, useState } from 'react'
 
 import { useI18n } from '@/lib/i18n'
 
 import type { ChildWorkerTask } from './ChildWorkerAttachView'
 import { agentWaitCopy } from './agent-wait-copy'
 import { useAgentTaskWait, type AgentTaskWaitState } from './use-agent-task-wait'
+import type { WaitTargetOpenResult } from './agent-wait-target-navigation'
 import type { AgentTaskWaitDto } from '@/app/api/agent/sessions/[id]/tasks/[taskId]/waits/wait-projection'
 
 export interface AgentTaskWaitDetailsCardProps {
@@ -14,34 +15,62 @@ export interface AgentTaskWaitDetailsCardProps {
   readonly parent: ChildWorkerTask
   readonly lifecycleRevision: number
   readonly selectedTaskId?: string
-  readonly taskNodeIds: ReadonlySet<string>
-  readonly onSelectTarget: (taskId: string) => void
+  readonly onSelectTarget: (parent: ChildWorkerTask, taskId: string, targetIds: readonly string[]) => Promise<WaitTargetOpenResult>
+  readonly onWaitScopeChange: (parent: ChildWorkerTask, targetIds: readonly string[], stateKey: string) => void
 }
 
 const ACTIVE_PARENT_STATUSES = new Set(['queued', 'running', 'retrying', 'waiting', 'waiting_for_user'])
 
 export function isEligibleWaitParent(task: ChildWorkerTask): boolean {
-  return Boolean(task.rootTaskId && task.parentTaskId && task.id !== task.rootTaskId && ACTIVE_PARENT_STATUSES.has(task.status))
+  if (!task.rootTaskId) return false
+  if (task.id === task.rootTaskId) {
+    return task.status === 'waiting' && task.parentTaskId === null && task.role === 'orchestrator' && task.taskType === 'root'
+  }
+  return Boolean(task.parentTaskId && ACTIVE_PARENT_STATUSES.has(task.status))
 }
 
 export function AgentTaskWaitDetailsCard(props: AgentTaskWaitDetailsCardProps) {
+  const [openingTargetId, setOpeningTargetId] = useState<string | null>(null)
+  const [targetUnavailable, setTargetUnavailable] = useState(false)
+  const request = useRef(0)
   const query = useAgentTaskWait({
     sessionId: props.sessionId,
     parentTaskId: props.parent.id,
     lifecycleRevision: props.lifecycleRevision,
     enabled: isEligibleWaitParent(props.parent),
   })
+  const targetIds = query.wait?.targets.map(target => target.taskId) ?? []
+  const scopeKey = JSON.stringify([query.wait?.mode, query.wait?.status, query.wait?.deadlineAt, query.wait?.parentDeadlineAt, targetIds])
+  useLayoutEffect(() => {
+    request.current += 1
+    setOpeningTargetId(null)
+    setTargetUnavailable(false)
+    props.onWaitScopeChange(props.parent, targetIds, scopeKey)
+  }, [props.lifecycleRevision, props.onWaitScopeChange, props.parent, scopeKey])
+  const selectTarget = async (taskId: string): Promise<WaitTargetOpenResult> => {
+    if (openingTargetId) return 'stale'
+    const current = ++request.current
+    setOpeningTargetId(taskId)
+    setTargetUnavailable(false)
+    const result = await props.onSelectTarget(props.parent, taskId, targetIds)
+    if (request.current === current) {
+      setOpeningTargetId(null)
+      setTargetUnavailable(result === 'unavailable')
+    }
+    return result
+  }
   return <AgentTaskWaitDetailsContent
-    state={query} selectedTaskId={props.selectedTaskId} taskNodeIds={props.taskNodeIds}
-    onSelectTarget={props.onSelectTarget}
+    state={query} selectedTaskId={props.selectedTaskId} openingTargetId={openingTargetId}
+    targetUnavailable={targetUnavailable} onSelectTarget={selectTarget}
   />
 }
 
-export function AgentTaskWaitDetailsContent({ state, selectedTaskId, taskNodeIds, onSelectTarget }: {
+export function AgentTaskWaitDetailsContent({ state, selectedTaskId, openingTargetId, targetUnavailable, onSelectTarget }: {
   readonly state: AgentTaskWaitState
   readonly selectedTaskId?: string
-  readonly taskNodeIds: ReadonlySet<string>
-  readonly onSelectTarget: (taskId: string) => void
+  readonly openingTargetId?: string | null
+  readonly targetUnavailable?: boolean
+  readonly onSelectTarget: (taskId: string) => Promise<WaitTargetOpenResult> | void
 }) {
   const { lang } = useI18n()
   const copy = agentWaitCopy(lang)
@@ -53,22 +82,23 @@ export function AgentTaskWaitDetailsContent({ state, selectedTaskId, taskNodeIds
       {state.phase === 'empty' && <p role="status" style={messageStyle}>{copy.empty}</p>}
       {state.phase === 'unavailable' && <p role="status" style={messageStyle}>{copy.unavailable}</p>}
       {state.phase === 'error' && <p role="status" style={messageStyle}>{copy.error}</p>}
+      {targetUnavailable && <p role="status" style={messageStyle}>{copy.unavailable}</p>}
       {state.wait && <WaitProjectionView
         wait={state.wait} due={state.due} copy={copy} lang={lang} selectedTaskId={selectedTaskId}
-        taskNodeIds={taskNodeIds} onSelectTarget={onSelectTarget}
+        openingTargetId={openingTargetId} onSelectTarget={onSelectTarget}
       />}
     </section>
   )
 }
 
-function WaitProjectionView({ wait, due, copy, lang, selectedTaskId, taskNodeIds, onSelectTarget }: {
+function WaitProjectionView({ wait, due, copy, lang, selectedTaskId, openingTargetId, onSelectTarget }: {
   readonly wait: AgentTaskWaitDto
   readonly due: AgentTaskWaitState['due']
   readonly copy: ReturnType<typeof agentWaitCopy>
   readonly lang: string
   readonly selectedTaskId?: string
-  readonly taskNodeIds: ReadonlySet<string>
-  readonly onSelectTarget: (taskId: string) => void
+  readonly openingTargetId?: string | null
+  readonly onSelectTarget: (taskId: string) => Promise<WaitTargetOpenResult> | void
 }) {
   const deadline = new Intl.DateTimeFormat(lang, { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(wait.deadlineAt))
   return (
@@ -94,10 +124,10 @@ function WaitProjectionView({ wait, due, copy, lang, selectedTaskId, taskNodeIds
                 {target.matched ? copy.matched : copy.notMatched}
               </span>
             </div>
-            {taskNodeIds.has(target.taskId) && <button
-              type="button" aria-label={copy.selectTarget(label)} aria-pressed={selected}
-              onClick={() => onSelectTarget(target.taskId)} style={selectStyle}
-            >{selected ? copy.selected : copy.selectTarget(label)}</button>}
+            <button type="button" aria-label={copy.selectTarget(label)} aria-pressed={selected}
+              disabled={Boolean(openingTargetId)} onClick={() => void onSelectTarget(target.taskId)} style={selectStyle}>
+              {openingTargetId === target.taskId ? copy.loading : selected ? copy.selected : copy.selectTarget(label)}
+            </button>
           </li>
         })}
       </ul>

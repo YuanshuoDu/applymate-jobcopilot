@@ -55,6 +55,19 @@ describe("root task history source paging", () => {
     ]) expect(validateRootTaskHistoryFootprintCandidate(candidate, footprintInput, footprintFence)).toBeUndefined()
   })
 
+  it("requires the actual mode, closed intent and same owner when hydrating an explicit Objective", () => {
+    const fence = { ...footprintFence, currentOrigin: '["user","objective_task_graph_execution",1]',
+      currentStartWitness: { eventId: "current-history-start", xid8: "10" } }
+    const row = { ...objectiveFootprintCandidate(), turnExecutionMode: "canonical_task_graph" }
+    expect(validateRootTaskHistoryCandidate(row, footprintInput, fence)).toMatchObject({ sessionId: "source-session", terminalXid8: "8" })
+    for (const drift of [
+      { turnExecutionMode: "legacy" }, { turnExecutionMode: undefined }, { sourceSessionUserId: "foreign" },
+      { userId: "foreign" }, { turnSource: "automation" }, { input: { ...targetInput, verifiedShortlistSelection: {} } },
+      { input: { ...targetInput, input: { intent: { kind: "interactive_discovery_shortlist", version: 1 } } } },
+    ]) expect(validateRootTaskHistoryCandidate({ ...row, ...drift }, footprintInput, fence)).toBeUndefined()
+    expect(validateRootTaskHistoryCandidate(row, footprintInput, { ...fence, currentOrigin: '["user","none"]' })).toBeUndefined()
+  })
+
   it("strips the independently carried watermark metadata before candidate validation", () => {
     const rows = [{
       turnId: "turn-1", isPageWatermark: false, pageRawRowCount: 1, pageSentinelCount: 1, pageServerEncoding: "UTF8",

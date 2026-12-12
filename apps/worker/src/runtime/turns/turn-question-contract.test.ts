@@ -2,6 +2,7 @@ import { createHash } from "node:crypto"
 import { describe, expect, it } from "vitest"
 
 import { buildTurnQuestionScheduledChoiceBinding, buildTurnQuestionScheduledChoiceBindingFromAnalyzeEvidence, createTurnScheduledPrepareChoiceContent,
+  OBJECTIVE_ANALYST_LOCATION_PURPOSE, OBJECTIVE_ANALYST_LOCATION_QUESTION,
   parseTurnQuestionArguments, parseTurnQuestionIntentEnvelope, scheduledAnalyzeCheckpointEvidence,
   parseTurnQuestionScheduledChoiceBinding, parseTurnScheduledPrepareChoiceItem, scheduledPrepareChoiceWaitId,
   turnScheduledPrepareChoiceWaitId, TURN_QUESTION_INTENT_SCHEMA } from "./turn-question-contract.js"
@@ -22,6 +23,18 @@ function reverseObjectKeysDeep(value: unknown): unknown {
 }
 
 describe("native user question contract", () => {
+  it("allows only the fixed, empty structured intent to be attested", () => {
+    const request = { purpose: OBJECTIVE_ANALYST_LOCATION_PURPOSE }
+    const intent = parseTurnQuestionArguments(request)!
+    expect(intent).toEqual({ schemaVersion: "agent-harness.v2.ask-user-intent.v1", kind: "user_question", stage: "user_input",
+      question: OBJECTIVE_ANALYST_LOCATION_QUESTION, options: [], purpose: request.purpose })
+    expect(parseTurnQuestionIntentEnvelope(intent)).toEqual(intent)
+    expect(parseTurnQuestionIntentEnvelope({ ...intent, options: [{ label: "Dublin", value: "dublin" }] })).toBeNull()
+    expect(parseTurnQuestionIntentEnvelope({ ...intent, question: "Pick another location" })).toBeNull()
+    expect(parseTurnQuestionIntentEnvelope({ ...intent, rootAttemptCount: 1 })).toBeNull()
+    expect(parseTurnQuestionArguments({ ...request, choices: undefined })).toBeNull()
+    expect(parseTurnQuestionArguments(Object.defineProperty({}, "purpose", { value: request.purpose }))).toBeNull()
+  })
   it("normalizes one question and maps choices into canonical options", () => {
     expect(parseTurnQuestionArguments({ question: "  Which location?  ", choices: [{ label: " Berlin ", value: " de-ber " }] })).toEqual({
       schemaVersion: TURN_QUESTION_INTENT_SCHEMA, kind: "user_question", stage: "user_input",
