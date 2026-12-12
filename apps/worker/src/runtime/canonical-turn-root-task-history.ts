@@ -10,6 +10,7 @@ import { readRootTaskHistoryLocationAnswerEvidence } from "./context/root-task-h
 import { RETRY_SOURCE_STEERING_OBSERVATION_ID, readRetrySourceSteeringObservation } from "./context/retry-source-steering.js"
 import { readRootTaskHistoryFence, validateRootTaskHistoryFenceInput } from "./context/root-task-history-fence.js"
 import { EXPLICIT_OBJECTIVE_HISTORY_ORIGIN } from "./context/root-task-history-origin.js"
+import { revalidateRootTaskHistoryCertifiedReplay } from "./context/root-task-history-certified-replay.js"
 import { TurnEngineError } from "./turns/turn-engine-output.js"
 import { ROOT_TASK_HISTORY_CERTIFIED_READER_VERSION,
   type RootTaskHistoryCertifiedObjectiveReader } from "./context/root-task-history-certified-candidates.js"
@@ -149,10 +150,17 @@ export async function buildCanonicalRootTaskHistoryContext(input: Readonly<{
             return (await input.reader.loadWithClient!(sameClient as pg.PoolClient, crossRequest))
               .filter(outcome => outcome.sourceSessionDiffers === true)
           } })
-        if (memory && (!prepared || memory.outcomes.length)) {
+        let crossSessionOutcomes = memory?.outcomes ?? []
+        if (memory?.reused && crossSessionOutcomes.length && certified?.explicitObjective === true && chronology
+          && fence.currentOrigin === EXPLICIT_OBJECTIVE_HISTORY_ORIGIN) {
+          crossSessionOutcomes = await hasCurrentHistoryConsent(transactionClient, authorization.userId, authorization.consentVersion)
+            ? await revalidateRootTaskHistoryCertifiedReplay(transactionClient, crossRequest, fence, chronology, crossSessionOutcomes)
+            : []
+        }
+        if (memory && (!prepared || crossSessionOutcomes.length)) {
           const orderedLocal = prepared ? await prepared.ordered(fence) : sameSessionOutcomes
           if (orderedLocal) built = await replaceBuiltHistory(built, appendCanonicalRootTaskHistoryOutcomes({ snapshot: sameSessionSnapshot,
-            sameSessionOutcomes: orderedLocal, crossSessionOutcomes: memory.outcomes, crossSessionRootTaskHistoryEnabled: true,
+            sameSessionOutcomes: orderedLocal, crossSessionOutcomes, crossSessionRootTaskHistoryEnabled: true,
             retainCertifiedPassedLesson: certified?.explicitObjective === true && Boolean(chronology)
               && fence.currentOrigin === EXPLICIT_OBJECTIVE_HISTORY_ORIGIN }))
         }

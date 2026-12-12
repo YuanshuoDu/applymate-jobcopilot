@@ -18,6 +18,8 @@ import { formatTaskGraphFinalSummary } from "../subagents/task-graph-final-summa
 import { taskGraphItemId, taskGraphState, TASK_GRAPH_SNAPSHOT_VERSION, type TaskGraphSnapshot } from "../subagents/task-graph-snapshot.js"
 import type { GraphTaskRow, LoadedGraph } from "../subagents/task-graph-pg-state.js"
 
+const { buildObjectiveShortlistMock } = vi.hoisted(() => ({ buildObjectiveShortlistMock: vi.fn() }))
+vi.mock("../subagents/objective-verified-shortlist-proof.js", () => ({ buildCompletedObjectiveShortlist: buildObjectiveShortlistMock }))
 const { terminalSteeringReadMock } = vi.hoisted(() => ({ terminalSteeringReadMock: vi.fn() }))
 const { updateRootObjectiveHistoryProjectionMock } = vi.hoisted(() => ({ updateRootObjectiveHistoryProjectionMock: vi.fn(async () => true) }))
 const { eligibleCandidateWriteMock } = vi.hoisted(() => ({ eligibleCandidateWriteMock: vi.fn() }))
@@ -57,6 +59,7 @@ beforeEach(() => {
   eligibleCandidateWriteMock.mockReset().mockResolvedValue({ status: "inserted" })
   terminalMaintenanceRunMock.mockReset().mockResolvedValue({ status: "invalidated", reason: "source_incompatible", generation: "2" })
   terminalMaintenancePrepareMock.mockReset().mockResolvedValue({ status: "prepared", maintain: () => terminalMaintenanceRunMock() })
+  buildObjectiveShortlistMock.mockReset().mockResolvedValue(null)
   terminalSteeringReadMock.mockReset().mockResolvedValue({ unresolvedInputs: [] })
 })
 afterEach(() => vi.unstubAllEnvs())
@@ -270,6 +273,75 @@ function makePool(pending: readonly Row[] = [], currentTurnInput?: unknown, opti
 }
 
 describe("atomic Turn terminal commit", () => {
+  it("appends the private Objective receipt after the terminal chain and emits it once across replay", async () => {
+    const fake = makePool([], { intent: { kind: "objective_task_graph_execution", version: 1 } }, { executionMode: "canonical_task_graph" })
+    const terminalId = "turn:" + owner.turnId + ":event:turn-completed"
+    const privateId = "turn:" + owner.turnId + ":event:objective-verified-shortlist"
+    buildObjectiveShortlistMock.mockImplementationOnce(async client => {
+      expect(client).toBe(fake.client)
+      expect(fake.state.root.status).toBe("completed")
+      expect(fake.calls.some(call => call.sql.includes('FROM "agent_steps" AS step'))).toBe(true)
+      return { authority: { source: { graphItemId: taskGraphItemId(owner.taskId) } }, proof: "fixture" }
+    })
+    const guard = vi.fn(async () => ({ ok: true as const }))
+    const first = await commitTurnTerminal(fake.pool, input, guard)
+    const replay = await commitTurnTerminal(fake.pool, input, guard)
+    expect(replay).toEqual(first)
+    expect(first.events.map(event => event.type)).toEqual(["item.started", "item.completed", "turn.completed"])
+    expect(fake.events.get(privateId)).toMatchObject({ type: "agent.plan.objective_verified_shortlist", causationId: terminalId, itemId: input.finalItemId })
+    expect(fake.outboxes.get("agent-event:" + privateId)).toBeDefined()
+    expect(buildObjectiveShortlistMock).toHaveBeenCalledOnce()
+  })
+
+  it("rolls back terminal completion when the private Objective proof cannot be read", async () => {
+    const fake = makePool([], { intent: { kind: "objective_task_graph_execution", version: 1 } }, { executionMode: "canonical_task_graph" })
+    const failure = new Error("fixture proof query failure")
+    buildObjectiveShortlistMock.mockRejectedValueOnce(failure)
+    await expect(commitTurnTerminal(fake.pool, input, async () => ({ ok: true }))).rejects.toBe(failure)
+    expect(fake.calls.some(call => call.sql === "ROLLBACK")).toBe(true)
+    expect(fake.calls.some(call => call.sql === "COMMIT")).toBe(false)
+  })
+
+  it("commits the exact shortlist and v3 maintenance once in the same terminal transaction", async () => {
+    const fake = makePool([], { intent: { kind: "objective_task_graph_execution", version: 1 } },
+      { executionMode: "canonical_task_graph", linkedGraph: true, locatorColumns: true })
+    terminalMaintenanceRunMock.mockReset().mockResolvedValueOnce({ status: "maintained", projection: "exact" })
+      .mockResolvedValueOnce({ status: "invalidated", reason: "coverage_unavailable", generation: "12" })
+    buildObjectiveShortlistMock.mockImplementationOnce(async client => {
+      expect(client).toBe(fake.client)
+      expect(fake.state.root.status).toBe("completed")
+      expect(fake.state.turn.terminalWitnessXid8).toBe(terminalXid8)
+      expect([...fake.events.values()].some(event => event.type === ROOT_TASK_HISTORY_CHRONOLOGY_WITNESS_EVENT_TYPE)).toBe(true)
+      return { authority: { source: { graphItemId: terminalGraphId } }, proof: "fixture" }
+    })
+    const guard = vi.fn(async () => ({ ok: true as const }))
+    const first = await commitTurnTerminal(fake.pool, input, guard, explicitBuildOptIn)
+    expect(await commitTurnTerminal(fake.pool, input, guard, explicitBuildOptIn)).toEqual(first)
+    const privateId = `turn:${owner.turnId}:event:objective-verified-shortlist`
+    expect(fake.events.get(privateId)).toMatchObject({ type: "agent.plan.objective_verified_shortlist",
+      causationId: `turn:${owner.turnId}:event:turn-completed`, itemId: input.finalItemId })
+    expect(fake.outboxes.get(`agent-event:${privateId}`)).toBeDefined()
+    expect(terminalMaintenanceRunMock).toHaveBeenCalledTimes(2)
+    expect(terminalBuildRefreshStageMock).toHaveBeenCalledOnce()
+    expect(buildObjectiveShortlistMock).toHaveBeenCalledOnce()
+    expect(terminalMaintenanceRunMock.mock.invocationCallOrder[1]!).toBeLessThan(terminalBuildRefreshStageMock.mock.invocationCallOrder[0]!)
+    expect(terminalBuildRefreshStageMock.mock.invocationCallOrder[0]!).toBeLessThan(buildObjectiveShortlistMock.mock.invocationCallOrder[0]!)
+    expect(fake.calls.filter(call => call.sql === "COMMIT")).toHaveLength(2)
+  })
+
+  it.each(["maintenance", "shortlist"] as const)("rolls back both terminal effects when %s fails", async failurePoint => {
+    const fake = makePool([], { intent: { kind: "objective_task_graph_execution", version: 1 } },
+      { executionMode: "canonical_task_graph", linkedGraph: true, locatorColumns: true })
+    const failure = new Error(`fixture ${failurePoint} failed`)
+    if (failurePoint === "maintenance") terminalMaintenanceRunMock.mockRejectedValueOnce(failure)
+    else buildObjectiveShortlistMock.mockRejectedValueOnce(failure)
+    await expect(commitTurnTerminal(fake.pool, input, async () => ({ ok: true }), explicitBuildOptIn)).rejects.toBe(failure)
+    expect(fake.calls.some(call => call.sql === "ROLLBACK")).toBe(true)
+    expect(fake.calls.some(call => call.sql === "COMMIT")).toBe(false)
+    if (failurePoint === "maintenance") expect(buildObjectiveShortlistMock).not.toHaveBeenCalled()
+    else expect(terminalBuildRefreshStageMock).toHaveBeenCalledOnce()
+  })
+
   it("projects and verifies a completion receipt without locator columns on default write and opted-in replay", async () => {
     const fake = makePool([], undefined, { linkedGraph: true })
     await commitTurnTerminal(fake.pool, input)

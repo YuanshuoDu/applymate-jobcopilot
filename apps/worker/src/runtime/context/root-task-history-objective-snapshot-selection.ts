@@ -1,9 +1,8 @@
 import { Buffer } from "node:buffer"
 import type { RepositoryJsonValue } from "@jobcopilot/agent-protocol"
 import type { TaskGraphCurrentState } from "../subagents/task-graph-command-port.js"
-import type { RootTaskHistorySafeNode } from "./root-task-history-candidate-codec.js"
 import type { RootTaskHistoryNodeLesson } from "./root-task-history-lesson-schema.js"
-import { projectRootTaskHistory, type ValidatedRootTaskHistoryOutcome } from "./root-task-history.js"
+import { rootTaskHistoryEmitsPassedCheck, type ValidatedRootTaskHistoryOutcome } from "./root-task-history.js"
 
 export const ROOT_TASK_HISTORY_OBJECTIVE_SNAPSHOT_LIMITS = { bytes: 8 * 1024, turns: 2, nodes: 8 } as const
 const { bytes: MAX_BYTES, turns: MAX_TURNS, nodes: MAX_NODES } = ROOT_TASK_HISTORY_OBJECTIVE_SNAPSHOT_LIMITS
@@ -27,7 +26,6 @@ type MutableOutcome = Omit<RootTaskHistoryStoredOutcome, "taskGraph" | "sourceNo
 }
 type Encode = (outcomes: readonly RootTaskHistoryStoredOutcome[]) => RepositoryJsonValue
 type Replay = (payload: RepositoryJsonValue) => readonly RootTaskHistoryStoredOutcome[] | null
-type ProjectedTurn = Readonly<{ nodes: readonly RootTaskHistorySafeNode[] }>
 
 function withinNodeBudget(ordered: readonly RootTaskHistoryStoredOutcome[]): RootTaskHistoryStoredOutcome[] {
   const selected: RootTaskHistoryStoredOutcome[] = []
@@ -78,20 +76,6 @@ export function materializeRootTaskHistoryObjectiveSnapshot(
     sourceNodeOrdinals: [...value.sourceNodeOrdinals], ...(value.nodeLessons ? { nodeLessons: value.nodeLessons.map(item => item ?? undefined) } : {}) }))
 }
 
-function projectTurns(outcomes: readonly RootTaskHistoryStoredOutcome[]): readonly ProjectedTurn[] | undefined {
-  // The trusted history projector wraps its typed turns in a generic context block.
-  const projection = projectRootTaskHistory(materializeRootTaskHistoryObjectiveSnapshot(outcomes), true)
-  return (projection?.content as Readonly<{ turns: readonly ProjectedTurn[] }> | undefined)?.turns
-}
-
-function hasPassedCheck(turn: ProjectedTurn, outcome: RootTaskHistoryStoredOutcome): boolean {
-  return turn.nodes.some(({ lesson }) => lesson?.passedCriteria?.some(({ check }) => {
-    if (check.kind !== "findings_from_scout_dependency" && check.kind !== "findings_cover_scout_candidates_gte") return true
-    const dependency = outcome.taskGraph.nodes[outcome.sourceNodeOrdinals.indexOf(check.dependencyNodeOrdinal)]
-    return dependency?.templateId === "scout" && dependency.status === "completed"
-  }))
-}
-
 /** A certified explicit capture can replace only the second, terminal-only outcome. */
 export function encodeRootTaskHistoryObjectiveSnapshotSelection(
   ordered: readonly RootTaskHistoryStoredOutcome[], encode: Encode, replayForPassedLessonRetention?: Replay,
@@ -102,8 +86,7 @@ export function encodeRootTaskHistoryObjectiveSnapshotSelection(
 
   const prior = replay(baseline)
   if (prior?.length !== MAX_TURNS || prior[1]!.nodeLessons?.some(Boolean)) return baseline
-  const projected = projectTurns(prior)
-  if (projected?.length !== MAX_TURNS || hasPassedCheck(projected[0]!, prior[0]!)) return baseline
+  if (rootTaskHistoryEmitsPassedCheck(materializeRootTaskHistoryObjectiveSnapshot(prior), prior[0]!)) return baseline
 
   for (const older of ordered.slice(MAX_TURNS)) {
     if (!older.nodeLessons?.some(lesson => lesson?.passedCriteria?.length)) continue
@@ -111,8 +94,7 @@ export function encodeRootTaskHistoryObjectiveSnapshotSelection(
     if (alternative === null) continue
     const retained = replay(alternative)
     if (retained?.length !== MAX_TURNS || JSON.stringify(retained[0]) !== JSON.stringify(prior[0])) continue
-    const turns = projectTurns(retained)
-    if (turns?.length === MAX_TURNS && hasPassedCheck(turns[1]!, retained[1]!)) return alternative
+    if (rootTaskHistoryEmitsPassedCheck(materializeRootTaskHistoryObjectiveSnapshot(retained), retained[1]!)) return alternative
   }
   return baseline
 }

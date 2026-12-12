@@ -20,6 +20,7 @@ import type { TurnLease } from "../turns/lease.js"
 
 const DATABASE_NAME = "applymate_agent_brain_ci"
 const SOURCE_SEQUENCE_STRIDE = 6
+const ROOT_HISTORY_FIXTURE_SEED_BATCH_SIZE = 2
 const CURRENT_START_SEQUENCE = 10_000
 const FIXTURE_EVENT_SEQUENCE = 20_000
 const SCHEDULED_FIXTURE_EVENT_SEQUENCE = 30_000
@@ -892,12 +893,30 @@ async function insertSource(source: Source, options: Readonly<{ batchBoundaryEve
     startCreatedAt, terminalCreatedAt, ...options })
 }
 
-async function projectSources(sources: readonly Source[]): Promise<void> {
+async function insertSourcesInBoundedBatches(
+  sources: readonly Source[], options: Readonly<{ batchBoundaryEvents?: true }> = {},
+): Promise<void> {
+  for (let offset = 0; offset < sources.length; offset += ROOT_HISTORY_FIXTURE_SEED_BATCH_SIZE) {
+    const batch = sources.slice(offset, offset + ROOT_HISTORY_FIXTURE_SEED_BATCH_SIZE)
+    const settled = await Promise.allSettled(batch.map(source => insertSource(source, options)))
+    for (const result of settled) {
+      if (result.status === "rejected") throw result.reason
+    }
+  }
+}
+
+async function projectSources(
+  sources: readonly Source[], options: Readonly<{ reuseTenantScope?: true }> = {},
+): Promise<void> {
   const client = await pool!.connect()
   try {
     await client.query("BEGIN")
+    let scopedUserId: string | undefined
     for (const source of sources) {
-      await client.query("SELECT set_config($1,$2,true)", ["app.user_id", source.userId])
+      if (!options.reuseTenantScope || scopedUserId !== source.userId) {
+        await client.query("SELECT set_config($1,$2,true)", ["app.user_id", source.userId])
+        scopedUserId = source.userId
+      }
       const identity = { userId: source.userId, sessionId: source.sessionId, turnId: source.turnId, rootTaskId: source.rootTaskId }
       const objectiveProjected = await updateRootObjectiveHistoryProjection(client, identity)
       if (!objectiveProjected) throw new Error(`Objective-history projection failed for ${source.turnId}`)
@@ -1635,7 +1654,7 @@ describePg("direct Root-task history PostgreSQL source validation", () => {
     })
   })
 
-  it("filters changed typed contracts before the indexed limit and keeps fallback recall bounded", async () => {
+  it("filters changed typed contracts before the indexed limit and keeps fallback recall bounded", async ({ onTestFailed }) => {
     const requirements = (candidateMinimum: number, reverse = false) => {
       const rows = [
         { id: "candidate-count", check: { kind: "candidate_count_gte", minimum: candidateMinimum } },
@@ -1656,22 +1675,64 @@ describePg("direct Root-task history PostgreSQL source validation", () => {
     const sources = [exactOld, ...changed, exactRecent]
     const originalInput = { goal: objective, successCriteria: criteria }
 
-    await updateCurrentTurn("user", currentInput)
+    expect(sources).toHaveLength(67)
+    const fixturePool = pool!
+    let phase = "update_current"
+    let checkouts = 0, releases = 0
+    const acquired = () => { checkouts++ }
+    const released = () => { releases++ }
+    fixturePool.on("acquire", acquired)
+    fixturePool.on("release", released)
+    let reported = false
+    const report = () => {
+      if (reported) return
+      reported = true
+      process.stderr.write(`[root-history-pg] typed_contract phase=${phase} checkouts=${checkouts} releases=${releases} pool_total=${fixturePool.totalCount} pool_idle=${fixturePool.idleCount} pool_waiting=${fixturePool.waitingCount}\n`)
+    }
+    onTestFailed(report)
     try {
-      for (const source of sources) await insertSource(source, { batchBoundaryEvents: true })
-      await projectSources(sources)
-      const input: DirectRootTaskHistoryLoadInput = { lease, rootTaskId: currentRootTaskId,
-        rootAttemptCount: 2, stepId: currentStepId, now: new Date(), objectiveHistoryIndexEnabled: true }
+      await updateCurrentTurn("user", currentInput)
+      try {
+        phase = "seed_sources"
+        await insertSourcesInBoundedBatches(sources, { batchBoundaryEvents: true })
+        phase = "project_sources"
+        await projectSources(sources, { reuseTenantScope: true })
+        const input: DirectRootTaskHistoryLoadInput = { lease, rootTaskId: currentRootTaskId,
+          rootAttemptCount: 2, stepId: currentStepId, now: new Date(), objectiveHistoryIndexEnabled: true }
 
-      const indexed = await withObjectiveHistoryIndexReady(() => createPgDirectRootTaskHistoryStore(pool!).load(input))
-      expect(indexed.map(item => item.sourceTurnId)).toEqual([exactRecent.turnId, exactOld.turnId])
+        phase = "enable_index"
+        const indexed = await withObjectiveHistoryIndexReady(async () => {
+          phase = "indexed_load"
+          try { return await createPgDirectRootTaskHistoryStore(fixturePool).load(input) }
+          catch (error) { report(); throw error }
+          finally { phase = "reset_index" }
+        })
+        phase = "indexed_assertions"
+        expect(indexed.map(item => item.sourceTurnId)).toEqual([exactRecent.turnId, exactOld.turnId])
 
-      const fallback = await createPgDirectRootTaskHistoryStore(pool!).load({ ...input, objectiveHistoryIndexEnabled: false })
-      expect(fallback.map(item => item.sourceTurnId)).toEqual([exactRecent.turnId, exactOld.turnId])
-      expect(fallback.some(item => changed.some(source => source.turnId === item.sourceTurnId))).toBe(false)
+        phase = "fallback_load"
+        const fallback = await createPgDirectRootTaskHistoryStore(pool!).load({ ...input, objectiveHistoryIndexEnabled: false })
+        phase = "fallback_assertions"
+        expect(fallback.map(item => item.sourceTurnId)).toEqual([exactRecent.turnId, exactOld.turnId])
+        expect(fallback.some(item => changed.some(source => source.turnId === item.sourceTurnId))).toBe(false)
+      } catch (error) {
+        report()
+        throw error
+      } finally {
+        phase = "restore_current"
+        try { await updateCurrentTurn("user", originalInput) }
+        catch (error) { report(); throw error }
+        finally {
+          phase = "delete_sources"
+          await deleteSourceFixtures(sources)
+        }
+      }
+    } catch (error) {
+      report()
+      throw error
     } finally {
-      try { await updateCurrentTurn("user", originalInput) }
-      finally { await deleteSourceFixtures(sources) }
+      fixturePool.off("acquire", acquired)
+      fixturePool.off("release", released)
     }
   })
 
@@ -1813,9 +1874,10 @@ describePg("direct Root-task history PostgreSQL source validation", () => {
     const mismatchedCriteria = [...mismatchedRoles, ...mismatchedLocations, ...mismatchedMinScores]
     const sources = [...malformedSameSession, ...mismatchedCriteria, hugeExponentMalformed,
       matchingSameSession, numericBoundaryMatch, matchingCrossSession]
+    expect(sources).toHaveLength(264)
     await insertSession(scheduledSessionId, userId, SCHEDULED_FIXTURE_EVENT_SEQUENCE)
     await pool!.query(`UPDATE "agent_sessions" SET "eventSequence" = $2 WHERE "id" = $1`, [otherSessionId, SCHEDULED_FIXTURE_EVENT_SEQUENCE])
-    for (const source of sources) await insertSource(source)
+    await insertSourcesInBoundedBatches(sources)
     const hugeExponentInput = JSON.stringify(hugeExponentMalformed.input).replace('"minScore":70', '"minScore":1e10000')
     const preciseBoundaryInput = JSON.stringify(numericBoundaryMatch.input)
       .replace('"minScore":100', '"minScore":100.00000000000000000000000001')

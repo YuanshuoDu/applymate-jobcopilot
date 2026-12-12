@@ -50,6 +50,8 @@ export {
   sameVerifiedShortlistSelectionBinding,
 } from './verified-shortlist-selection.js'
 export type { VerifiedShortlistSelectionBinding, VerifiedShortlistSourceIdentity } from './verified-shortlist-selection.js'
+export { OBJECTIVE_VERIFIED_SHORTLIST_EVENT_TYPE, OBJECTIVE_VERIFIED_SHORTLIST_SCHEMA, parseObjectiveVerifiedShortlistReceipt } from './objective-verified-shortlist.js'
+export type { ObjectiveVerifiedShortlistAuthority, ObjectiveVerifiedShortlistReceipt } from './objective-verified-shortlist.js'
 export { parseSelectedJobBatchGraph } from './selected-job-batch-graph.js'
 export type { SelectedJobBatchGraphNode, SelectedJobBatchGraphPair, SelectedJobBatchGraphSlot } from './selected-job-batch-graph.js'
 export {

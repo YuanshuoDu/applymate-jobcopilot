@@ -9,6 +9,9 @@ import {
 } from "./verified-shortlist-selection"
 import { canonicalTaskGraphItemId } from "@/lib/agent/session/final-task-graph-source-detail"
 
+const { readObjectiveMock } = vi.hoisted(() => ({ readObjectiveMock: vi.fn() }))
+vi.mock("@/lib/agent/session/objective-verified-shortlist-source", () => ({ readCompletedObjectiveShortlist: readObjectiveMock }))
+
 const owner = { id: "session-1", userId: "user-1" }
 const source = { sessionId: owner.id, sourceTurnId: "turn-1", rootTaskId: "root-1", graphItemId: canonicalTaskGraphItemId("root-1"), graphRevision: 4 }
 const selected = ["job-1", "job-2"]
@@ -44,6 +47,26 @@ function fixture(options: {
 }
 
 describe("verified shortlist selection admission", () => {
+  it("accepts only the requested owned completed Objective subset in source rank order", async () => {
+    const prior = { ...turn, executionMode: "canonical_task_graph", input: { intent: { kind: "objective_task_graph_execution", version: 1 } } }
+    const test = fixture({ turn: prior })
+    readObjectiveMock.mockResolvedValueOnce(shortlist)
+    await expect(verifyVerifiedShortlistSelection(test.tx, owner, source, ["job-2", "job-1"])).resolves.toEqual({
+      schemaVersion: VERIFIED_SHORTLIST_SELECTION_SCHEMA, source, selectedJobIds: selected,
+    })
+    expect(readObjectiveMock).toHaveBeenCalledWith(test.tx, owner.userId, source)
+    expect(test.subAgentTask.findFirst).not.toHaveBeenCalled()
+  })
+
+  it("denies unavailable or out-of-receipt Objective selection without falling through to discovery", async () => {
+    const test = fixture({ turn: { ...turn, executionMode: "canonical_task_graph", input: { intent: { kind: "objective_task_graph_execution", version: 1 } } } })
+    readObjectiveMock.mockResolvedValueOnce(null)
+    await expect(verifyVerifiedShortlistSelection(test.tx, owner, source, selected)).resolves.toBeNull()
+    readObjectiveMock.mockResolvedValueOnce(shortlist)
+    await expect(verifyVerifiedShortlistSelection(test.tx, owner, source, ["job-1", "outside-job"])).resolves.toBeNull()
+    expect(test.subAgentTask.findFirst).not.toHaveBeenCalled()
+  })
+
   it("binds an explicit subset in source ranking order and reads only owner-scoped evidence", async () => {
     const test = fixture()
     const binding = await verifyVerifiedShortlistSelection(test.tx, owner, source, ["job-2", "job-1"])

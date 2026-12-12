@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { projectSelectedTaskInterrupt, projectSupervisorTree, taskInterruptStatus, taskIsInterruptible, type SupervisorTaskSummary, type SupervisorTurnSummary } from './task-tree-projection'
+import { hasUnknownProviderResult, projectSelectedTaskInterrupt, projectSupervisorTree, taskInterruptStatus, taskIsInterruptible, type SupervisorTaskSummary, type SupervisorTurnSummary } from './task-tree-projection'
 import type { TimelineItem } from './timeline-reducer'
 import type { TaskTreeNode } from './types'
 
@@ -20,6 +20,18 @@ const task = (id: string, overrides: Partial<SupervisorTaskSummary> = {}): Super
 })
 
 describe('projectSupervisorTree', () => {
+  it('accepts unknown result recovery only for the exact failed Turn in its Session', () => {
+    const unknown = turn({ status: 'failed', providerResultUnknown: true })
+    expect(hasUnknownProviderResult(unknown, 'session-1')).toBe(true)
+    expect(hasUnknownProviderResult(unknown, 'session-2')).toBe(false)
+    for (const invalid of [
+      turn({ providerResultUnknown: true }),
+      turn({ status: 'completed', providerResultUnknown: true }),
+      turn({ status: 'failed', completedAt: null, providerResultUnknown: true }),
+      turn({ status: 'failed', providerResultUnknown: false as never }),
+    ]) expect(hasUnknownProviderResult(invalid, 'session-1')).toBe(false)
+  })
+
   it('enables interruption only for active non-root children and projects durable outcomes', () => {
     const selected = task('child-1', { rootTaskId: 'root-1', parentTaskId: 'root-1', status: 'running' })
     const activeTurn = turn({ status: 'in_progress' })

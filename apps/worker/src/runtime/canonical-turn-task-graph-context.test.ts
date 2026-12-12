@@ -7,6 +7,7 @@ import type { TaskGraphCommandPort } from "./subagents/task-graph-command-port.j
 import type { TaskGraphCurrentNode, TaskGraphCurrentState, TaskGraphVerificationReport } from "./subagents/task-graph-command-port.js"
 import { TASK_GRAPH_RESULT_PROJECTION_SCHEMA } from "./subagents/task-graph-command-port.js"
 import { taskGraphResultProjectionBytes, taskGraphResultProjectionItems } from "./canonical-turn-task-graph-node-projection.js"
+import { attachAnalystCoverageCandidate, recordConfirmedAnalystCoverage } from "./context/task-graph-analyst-coverage-context.js"
 import { StepContextBuilder, type StepContextSnapshot } from "./context/step-context-builder.js"
 import type { InputClaimStore, InputClaimTransaction } from "./context/input-claim-store.js"
 import { buildModelRequest } from "./turns/turn-engine-messages.js"
@@ -1241,5 +1242,41 @@ describe("TaskGraph turn observation", () => {
     expect(observation.nodes.map(item => item.key)).toEqual(nodes.map(item => item.key))
     expect(observation.nodes.slice(0, 8).every(item => item.resultProjection.availability === "available")).toBe(true)
     expect(observation.nodes[8]?.resultProjection.availability).toBe("unavailable")
+  })
+})
+
+describe("current graph private Analyst coverage proof", () => {
+  it("carries the candidate only from the actual current graph and keeps its document identity out of context", async () => {
+    const scope = {
+      userId: "user-1", sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1", parentTaskId: "root-1",
+      turnLeaseOwner: "lease-1", turnLeaseVersion: 1, parentLeaseOwner: "lease-1", parentAttemptCount: 1,
+    }
+    const current = { ...state }
+    const groups = [{ scoutNodePosition: 1, actualCount: 0, requiredCount: 1 }]
+    attachAnalystCoverageCandidate(current, {
+      binding: { scope, graphItemId: "private-current-graph", revision: current.revision, taskIds: ["a", "analyst", "b"] },
+      observed: { stepId: "step-1", graphDigest: "f".repeat(64), checkpoint: { inputThroughSequence: 0n, consumedInputIds: [] }, taskEvidence: [] },
+      verifyWithClient: async () => groups,
+    })
+    const hint = "task-graph-analyst-coverage-shortfall"
+    const store = emptyInputStore()
+    const builder = new StepContextBuilder({
+      ...store, withTransaction: work => store.withTransaction(transaction => work({
+        ...transaction, claimInputs: async (input, candidate) => {
+          const claimed = await transaction.claimInputs(input)
+          if (candidate) recordConfirmedAnalystCoverage(claimed, candidate, groups)
+          return claimed
+        },
+      })),
+    })
+    const build = (value: StepContextSnapshot) => builder.build({ scope,
+      sessionId: scope.sessionId, turnId: scope.turnId, taskId: scope.rootTaskId, stepId: "step-1", snapshot: value })
+    const merged = mergeTaskGraphCurrentObservation(snapshot(), current)
+    expect(JSON.stringify(merged)).not.toContain(hint)
+    expect((await build(merged)).blocks.find(block => block.id === "observation:" + hint)?.content)
+      .toEqual({ kind: "task_graph_analyst_coverage_shortfall", groups: [{ scoutNodePosition: 1, actualCount: 0, requiredCount: 1 }] })
+    expect((await build(mergeTaskGraphCurrentObservation(merged, { ...current }))).blocks.some(block => block.id === "observation:" + hint))
+      .toBe(false)
+    expect(JSON.stringify(merged)).not.toContain("private-current-graph")
   })
 })
