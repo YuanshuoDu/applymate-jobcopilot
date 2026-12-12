@@ -1774,6 +1774,74 @@ jobs:
           }
           console.log("Verified the exact native v3 Objective history restart passed.")
           NODE
+  root-terminal-native-verification-postgres:
+    name: Root terminal native verification projection on disposable PostgreSQL and Redis
+    runs-on: ubuntu-24.04
+    # This job owns fresh service containers and has no dependency on other acceptance jobs.
+    services: *agent-runtime-services
+    env:
+      AGENT_RUNTIME_PG_TEST_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+      AGENT_RUNTIME_PG_TEST_DISPOSABLE: "true"
+      AGENT_RUNTIME_PG_TEST_REQUIRED: "true"
+      AGENT_TURN_REDIS_TEST_URL: redis://127.0.0.1:6379/15
+      AGENT_TURN_REDIS_TEST_DISPOSABLE: "true"
+      REDIS_URL: redis://127.0.0.1:6379/15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 20, cache: pnpm }
+      - run: pnpm install --frozen-lockfile
+      - *prepare-agent-runtime-candidate-role
+      - *apply-agent-runtime-migrations
+      - *generate-agent-runtime-prisma
+      - *build-agent-runtime-worker
+      - name: Verify native verification projection on isolated disposable services
+        env:
+          CI: "true"
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          AGENT_RUNTIME_PG_TEST_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          AGENT_RUNTIME_PG_TEST_DISPOSABLE: "true"
+          AGENT_RUNTIME_PG_TEST_REQUIRED: "true"
+          AGENT_TURN_REDIS_TEST_URL: redis://127.0.0.1:6379/15
+          AGENT_TURN_REDIS_TEST_DISPOSABLE: "true"
+          REDIS_URL: redis://127.0.0.1:6379/15
+        run: |
+          set -euo pipefail
+          test "$CI" = "true"
+          test "$DATABASE_URL" = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci"
+          test "$AGENT_RUNTIME_PG_TEST_URL" = "$DATABASE_URL"
+          test "$AGENT_RUNTIME_PG_TEST_DISPOSABLE" = "true"
+          test "$AGENT_RUNTIME_PG_TEST_REQUIRED" = "true"
+          test "$AGENT_TURN_REDIS_TEST_URL" = "redis://127.0.0.1:6379/15"
+          test "$AGENT_TURN_REDIS_TEST_DISPOSABLE" = "true"
+          test "$REDIS_URL" = "$AGENT_TURN_REDIS_TEST_URL"
+          RESULT_PATH="$RUNNER_TEMP/root-terminal-native-verification-vitest.json"
+          test ! -e "$RESULT_PATH"
+          pnpm --filter @jobcopilot/worker exec vitest run --no-file-parallelism \
+            src/runtime/turns/root-terminal-native-verification-projection.pg.integration.test.ts \
+            --reporter=default --reporter=json --outputFile.json="$RESULT_PATH"
+          node - "$RESULT_PATH" <<'NODE'
+          const { readFileSync } = require("node:fs")
+          const { basename } = require("node:path")
+          let report
+          try { report = JSON.parse(readFileSync(process.argv[2], "utf8")) }
+          catch {
+            console.error("Root terminal native verification PostgreSQL report was missing or unreadable.")
+            process.exit(1)
+          }
+          const suites = Array.isArray(report?.testResults) ? report.testResults : []
+          const assertions = suites.length === 1 && basename(suites[0]?.name ?? "") === "root-terminal-native-verification-projection.pg.integration.test.ts"
+            && suites[0]?.status === "passed" && Array.isArray(suites[0]?.assertionResults) ? suites[0].assertionResults : []
+          const passed = assertions.length === 1 && assertions[0]?.status === "passed"
+            && assertions[0]?.title === "replays one real issuance, completes via the production worker, and projects only its bounded proof"
+          if (report?.success !== true || !passed || report.numPassedTests !== 1
+            || report.numFailedTests !== 0 || report.numPendingTests !== 0) {
+            console.error("Root terminal native verification PostgreSQL witness did not execute and pass without skips.")
+            process.exit(1)
+          }
+          console.log("Verified the Root terminal native verification PostgreSQL witness passed without skips.")
+          NODE
   custom-agent-role-migration-postgres:
     name: CustomAgentRole migration PostgreSQL integration
     runs-on: ubuntu-latest
