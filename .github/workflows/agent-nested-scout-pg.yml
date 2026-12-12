@@ -85,6 +85,7 @@ jobs:
             src/runtime/subagents/parent-finish-descendants-pg.integration.test.ts \
             src/runtime/subagents/nested-scout-deadline-pg.integration.test.ts \
             src/runtime/subagents/nested-scout-creation-authority-pg.integration.test.ts \
+            src/runtime/subagents/root-output-budget-worker-http-pg.integration.test.ts \
             --reporter=default --reporter=json --outputFile.json="$REPORT_PATH"
       - name: Require exact passing PostgreSQL case set
         if: always()
@@ -118,14 +119,17 @@ jobs:
               'rejects unregistered and privilege-escalation nested Scout attempts while allowing a persisted profile Scout to create fenced read-scoped children',
               'enforces the shared Root maxToolCalls cap across competing nested Scout child leases',
             ]],
+            ['/src/runtime/subagents/root-output-budget-worker-http-pg.integration.test.ts', [
+              'denies a first-level Scout over HTTP while its Root holds all output tokens',
+            ]],
           ])
           const files = report.testResults
           const cases = files?.flatMap(file => file.assertionResults ?? []) ?? []
-          if (!report.success || report.numTotalTests !== 14 || report.numPassedTests !== 14 ||
+          if (!report.success || report.numTotalTests !== 15 || report.numPassedTests !== 15 ||
               report.numFailedTests !== 0 || report.numPendingTests !== 0 || report.numTodoTests !== 0 ||
-              files?.length !== expected.size || cases.length !== 14 ||
+              files?.length !== expected.size || cases.length !== 15 ||
               cases.some(test => test.status !== 'passed')) {
-            throw new Error('Expected all fourteen PostgreSQL cases to pass with no failed, skipped, pending or todo tests')
+            throw new Error('Expected all fifteen PostgreSQL cases to pass with no failed, skipped, pending or todo tests')
           }
           for (const result of files) {
             const name = result.name.replaceAll('\\', '/')
@@ -133,7 +137,7 @@ jobs:
             const actual = result.assertionResults?.map(test => test.title).sort()
             const wanted = expected.get(suffix)?.slice().sort()
             if (!wanted || JSON.stringify(actual) !== JSON.stringify(wanted)) {
-              throw new Error('PostgreSQL report did not match the exact four-file case catalog')
+              throw new Error('PostgreSQL report did not match the exact five-file case catalog')
             }
           }
           if ([...expected.keys()].some(path => !files.some(result => result.name.replaceAll('\\', '/').endsWith(path)))) {

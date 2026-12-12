@@ -155,14 +155,14 @@ function parseRunningTurn(value: Record<string, unknown>, sessionId: string): Su
 function parseRunningRootTask(target: CurrentRunningRootTarget, value: unknown): ChildWorkerTask | null {
   if (!isRecord(value) || value.id !== target.rootTaskId || value.sessionId !== target.turn.sessionId || value.turnId !== target.turn.id
     || value.rootTaskId !== target.rootTaskId || value.parentTaskId !== null || value.role !== 'orchestrator'
-    || value.taskType !== 'root' || value.status !== 'running' || value.hasResult !== false
+    || value.taskType !== 'root' || value.status !== 'running' || typeof value.hasResult !== 'boolean'
     || typeof value.goal !== 'string' || !value.goal.trim() || value.goal.length > 4096 || value.goal.trim() !== value.goal
     || !canonicalTime(value.createdAt) || !canonicalTime(value.updatedAt) || time(value.updatedAt) < time(value.createdAt)) return null
   const attemptCount = value.attemptCount
   if (attemptCount !== undefined && attemptCount !== null
     && (typeof attemptCount !== 'number' || !Number.isSafeInteger(attemptCount) || attemptCount < 1)) return null
   return { id: target.rootTaskId, sessionId: target.turn.sessionId, turnId: target.turn.id, rootTaskId: target.rootTaskId,
-    parentTaskId: null, role: 'orchestrator', taskType: 'root', status: 'running', goal: value.goal, hasResult: false,
+    parentTaskId: null, role: 'orchestrator', taskType: 'root', status: 'running', goal: value.goal, hasResult: value.hasResult,
     createdAt: value.createdAt, updatedAt: value.updatedAt, ...(attemptCount !== undefined ? { attemptCount } : {}) }
 }
 
