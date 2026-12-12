@@ -1,12 +1,12 @@
 import { createHash } from 'node:crypto'
 import {
   finalTaskGraphArtifactProofInput,
-  parseTaskGraphSnapshot,
   parseFinalTaskGraphArtifactRef,
   SELECTED_JOB_BATCH_TEMPLATE_CATALOG,
   type FinalTaskGraphArtifactRef,
+  type TaskGraphSnapshot,
 } from '@jobcopilot/agent-protocol'
-import { WORKBENCH_TASK_GRAPH_READ_OPTIONS } from '@/lib/task-graph-repair-display'
+import { readWorkbenchTaskGraphSnapshot } from '@/lib/task-graph-workbench-snapshot'
 
 import type { FinalTaskGraphSource } from './final-task-graph-source-manifest'
 
@@ -25,7 +25,7 @@ export function finalTaskGraphSourceArtifactCandidate(input: {
   readonly sourceKey: string
   readonly graphRevision: number
   readonly graph: unknown
-  readonly snapshot?: NonNullable<ReturnType<typeof parseTaskGraphSnapshot>>
+  readonly snapshot?: TaskGraphSnapshot
   readonly sessionId: string
   readonly turnId: string
   readonly rootTaskId: string
@@ -127,7 +127,7 @@ function taskMap(value: readonly unknown[], sessionId: string, turnId: string, r
 
 function parseGraph(value: unknown): { revision: number; nodes: readonly { key: string; taskId: string; templateId: string; dependsOn: readonly string[] }[] } | null {
   const graph = record(value), content = graph && record(graph.content)
-  const snapshot = content && parseTaskGraphSnapshot(content, WORKBENCH_TASK_GRAPH_READ_OPTIONS)
+  const snapshot = content && readWorkbenchTaskGraphSnapshot(content)?.snapshot
   if (!graph || !Number.isSafeInteger(graph.revision) || !snapshot || snapshot.nodes.length < 1 || snapshot.nodes.length > 11) return null
   return { revision: Number(graph.revision), nodes: snapshot.nodes }
 }

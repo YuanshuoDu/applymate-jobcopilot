@@ -1,10 +1,10 @@
-import { parseTaskGraphSnapshot, type FinalTaskGraphArtifactRef } from '@jobcopilot/agent-protocol'
+import type { FinalTaskGraphArtifactRef } from '@jobcopilot/agent-protocol'
 import { NextRequest } from 'next/server'
 
 import { isErrorResponse, ok, requireAuth } from '@/lib/api-helpers'
 import { db } from '@/lib/db'
 import { runWithTenantContext } from '@/lib/db/tenant-store'
-import { WORKBENCH_TASK_GRAPH_READ_OPTIONS } from '@/lib/task-graph-repair-display'
+import { readWorkbenchTaskGraphSnapshot } from '@/lib/task-graph-workbench-snapshot'
 import {
   canonicalTaskGraphItemId,
   isCanonicalTaskGraphSourceManifest,
@@ -66,7 +66,7 @@ async function resolveSource(userId: string, sessionId: string, finalItemId: str
   }) as unknown[]
   if (graphRows.length !== 1) return unavailable()
   const graph = record(graphRows[0])
-  const snapshot = graph ? parseTaskGraphSnapshot(graph.content, WORKBENCH_TASK_GRAPH_READ_OPTIONS) : null
+  const snapshot = readWorkbenchTaskGraphSnapshot(graph?.content)?.snapshot
   if (!snapshot || snapshot.nodes.length < 1 || snapshot.nodes.length > MAX_TASK_GRAPH_NODES) return unavailable()
   const taskIds = [turn.rootTaskId, ...snapshot.nodes.map(node => node.taskId)]
   if (new Set(taskIds).size !== taskIds.length) return unavailable()

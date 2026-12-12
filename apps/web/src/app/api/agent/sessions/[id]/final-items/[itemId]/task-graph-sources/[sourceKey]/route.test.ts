@@ -1,10 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createHash } from 'node:crypto'
 import { finalTaskGraphArtifactProofInput } from '@jobcopilot/agent-protocol'
-import { canonicalJson } from '@jobcopilot/shared'
+import { canonicalJson, hashContent } from '@jobcopilot/shared'
 import { parseFinalTaskGraphSourceDetailResponse } from '@/components/agent-workspace/v2/FinalTaskGraphSources'
 
-import { canonicalTaskGraphItemId, canonicalTaskGraphSourceKey } from '@/lib/agent/session/final-task-graph-source-detail'
+import { finalTaskGraphSourceArtifactCandidate, verifiedFinalTaskGraphSourceArtifactRef } from '@/lib/agent/session/final-task-graph-source-artifact'
+import { canonicalTaskGraphItemId, canonicalTaskGraphSourceKey, projectFinalTaskGraphSourceDetail } from '@/lib/agent/session/final-task-graph-source-detail'
+import { TASK_GRAPH_SOURCES_SCHEMA_VERSION_V4, type FinalTaskGraphSource } from '@/lib/agent/session/final-task-graph-source-manifest'
 
 const mocks = vi.hoisted(() => {
   const tenant = { userId: null as string | null }
@@ -90,13 +92,60 @@ function locationSourceFixture() {
       result: { ...analystResult, taskGraphVerificationReport: { ...analystResult.taskGraphVerificationReport,
         dependencyBindings: [dependencyBinding] } } },
   ] as const
-  return { finalItem, graph, taskRows, sources }
+  return { finalItem, graph, taskRows, sources, terminalResult }
 }
 
 function useLocationSources(fixture: ReturnType<typeof locationSourceFixture>) {
   mocks.finalItemFindFirst.mockResolvedValue(fixture.finalItem)
   mocks.graphFindMany.mockResolvedValue([fixture.graph])
   mocks.taskFindMany.mockResolvedValue(fixture.taskRows)
+}
+
+function pinnedLocationSourceFixture() {
+  const base = locationSourceFixture()
+  const [scout, analyst] = base.graph.content.nodes
+  const [rootTask, scoutTask, analystTask] = base.taskRows
+  const previousVerificationSchema = 'agent-harness.v2.task-graph-verification.v1'
+  const oldScout = { ...scout, key: 'old-scout', taskId: 'old_scout_task', goal: 'Find roles for the earlier request',
+    verification: { schemaVersion: previousVerificationSchema, role: 'scout',
+      criteria: [{ id: 'candidate-count', check: { kind: 'candidate_count_gte', minimum: 1 } }] } }
+  const oldAnalyst = { ...analyst, key: 'old-analyst', taskId: 'old_analyst_task', goal: 'Assess earlier roles', dependsOn: [oldScout.key],
+    verification: { schemaVersion: previousVerificationSchema, role: 'analyst',
+      criteria: [{ id: 'finding-count', check: { kind: 'finding_count_gte', minimum: 1 } }] } }
+  const writer = { key: 'draft', templateId: 'cover_letter_writer', goal: 'Draft a cover letter', successCriteria: ['Write a draft'],
+    dependsOn: [analyst.key], depth: 3, taskId: 'writer_task', verificationDisposition: 'specialized' }
+  const reviewer = { key: 'review', templateId: 'cover_letter_reviewer', goal: 'Review the cover letter', successCriteria: ['Review the draft'],
+    dependsOn: [writer.key], depth: 4, taskId: 'reviewer_task', verificationDisposition: 'specialized' }
+  const rootSuccessCriteria = ['Private pinned Root goal', 'Private additional criterion']
+  const graph = { ...base.graph, content: { ...base.graph.content, nodes: [oldScout, oldAnalyst, scout, analyst, writer, reviewer], rootSuccessCriteria } }
+  const jobId = 'job_1'
+  const artifactRef = { artifactId: 'artifact_1', version: 3, contentHash: 'sha256:' + 'a'.repeat(64), sourceDigest: 'sha256:' + 'b'.repeat(64) }
+  const sources = (['scout', 'analyst', 'writer', 'reviewer'] as const).map((role, index): FinalTaskGraphSource => {
+    const nodeIndex = index + 2
+    const sourceKey = canonicalTaskGraphSourceKey(itemId, graph.revision, nodeIndex)
+    const preimage = role === 'writer' || role === 'reviewer' ? finalTaskGraphArtifactProofInput(sourceKey, artifactRef) : null
+    return { role, nodeIndex, sourceKey, taskStatus: 'completed', resultState: 'valid', roleResultStatus: 'completed',
+      ...(preimage ? { artifactVersionProof: 'avp_' + createHash('sha256').update(preimage, 'utf8').digest('hex') } : {}) }
+  })
+  const finalItem = { ...base.finalItem, content: { taskGraphSources: { schemaVersion: TASK_GRAPH_SOURCES_SCHEMA_VERSION_V4,
+    graphRevision: graph.revision, historicalNodeIndices: [0, 1], retiredNodeIndices: [], sources } } }
+  const materialTask = (node: typeof writer | typeof reviewer, role: 'writer' | 'reviewer') => ({
+    ...rootTask, id: node.taskId, parentTaskId: rootTaskId, role, goal: node.goal,
+    taskType: role === 'writer' ? 'cover_letter_draft' : 'cover_letter_review',
+    context: { selectedJobPreparation: { jobId } },
+    result: { status: 'completed', structuredResult: { schemaVersion: 'agent-harness.v2.subagent.result', role, status: 'completed', artifactRef,
+      ...(role === 'reviewer' ? { reviewStatus: 'passed', reviewHash: 'sha256:' + 'c'.repeat(64) } : {}) } },
+  })
+  const taskRows = [rootTask,
+    { ...scoutTask, id: oldScout.taskId, goal: oldScout.goal, result: base.terminalResult('scout', ['candidate-count']) },
+    { ...analystTask, id: oldAnalyst.taskId, goal: oldAnalyst.goal, result: base.terminalResult('analyst', ['finding-count']) },
+    scoutTask, analystTask, materialTask(writer, 'writer'), materialTask(reviewer, 'reviewer'),
+  ]
+  const owner = { userId: 'user_1', sessionId }
+  const detailInput = { ...owner, finalItemId: itemId, session: { ...owner, id: sessionId },
+    turn: { ...owner, id: turnId, status: 'completed', rootTaskId }, finalItem, graphRows: [graph], taskRows }
+  const versionRow = { ...artifactRef, ...owner, jobId, taskId: writer.taskId, artifactType: 'cover_letter' }
+  return { graph, finalItem, taskRows, scoutSource: sources[0]!, reviewerSource: sources[3]!, owner, detailInput, artifactRef, versionRow }
 }
 
 describe('final TaskGraph source detail API', () => {
@@ -187,6 +236,93 @@ describe('final TaskGraph source detail API', () => {
         { kind: 'findings_from_scout_dependency', status: 'passed' }],
     } })
   })
+
+  it.each(['pinned', 'unpinned'] as const)('reads the %s graph with retained history in the GET, detail and artifact fallback', async shape => {
+    const fixture = pinnedLocationSourceFixture()
+    const { rootSuccessCriteria, ...plainContent } = fixture.graph.content
+    const graph = shape === 'pinned' ? fixture.graph : { ...fixture.graph, content: plainContent }
+    const graphBytes = JSON.stringify(graph.content)
+    const graphDigest = hashContent(graph.content)
+    mocks.finalItemFindFirst.mockResolvedValue(fixture.finalItem)
+    mocks.graphFindMany.mockResolvedValue([graph])
+    mocks.taskFindMany.mockResolvedValue(fixture.taskRows)
+    mocks.artifactVersionFindMany.mockResolvedValue([fixture.versionRow])
+    const { GET } = await import('./route')
+    const fetchSource = (sourceKey: string) => GET(request(sourceKey) as never,
+      { params: Promise.resolve({ id: sessionId, itemId, sourceKey }) })
+
+    const scout = await fetchSource(fixture.scoutSource.sourceKey)
+    expect(scout.status).toBe(200)
+    expect(scout.headers.get('Cache-Control')).toBe('private, no-store')
+    const scoutBody = await scout.json()
+    const scoutDetail = projectFinalTaskGraphSourceDetail({ ...fixture.detailInput, graphRows: [graph], sourceKey: fixture.scoutSource.sourceKey })
+    expect(scoutDetail).toEqual({ goal: 'Find roles', role: 'scout', taskStatus: 'completed', resultState: 'valid',
+      roleResultStatus: 'completed', verificationSummaryVersion: 2, verification: {
+        status: 'passed', totalCount: 1, passedCount: 1, failedCount: 0, unverifiedCount: 0,
+        checks: [{ kind: 'candidate_location_in', status: 'passed' }],
+      } })
+    expect(parseFinalTaskGraphSourceDetailResponse(scoutBody)).toEqual(scoutDetail)
+    expect(mocks.taskFindMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: { sessionId, turnId, rootTaskId, id: { in: [rootTaskId, ...graph.content.nodes.map(node => node.taskId)] } }, take: 8,
+    }))
+    expect(mocks.artifactVersionFindMany).not.toHaveBeenCalled()
+
+    const reviewer = await fetchSource(fixture.reviewerSource.sourceKey)
+    expect(reviewer.status).toBe(200)
+    expect(reviewer.headers.get('Cache-Control')).toBe('private, no-store')
+    const reviewerBody = await reviewer.json()
+    expect(parseFinalTaskGraphSourceDetailResponse(reviewerBody)).toEqual({ goal: 'Review the cover letter', role: 'reviewer',
+      taskStatus: 'completed', resultState: 'valid', roleResultStatus: 'completed', verification: { status: 'unavailable' }, artifactRef: fixture.artifactRef })
+    expect(mocks.artifactVersionFindMany).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ where: fixture.versionRow, take: 2 }))
+
+    const candidate = finalTaskGraphSourceArtifactCandidate({ source: fixture.reviewerSource, sourceKey: fixture.reviewerSource.sourceKey,
+      graphRevision: graph.revision, graph, sessionId, turnId, rootTaskId, taskRows: fixture.taskRows })
+    expect(candidate).toEqual({ artifactRef: fixture.artifactRef, jobId: fixture.versionRow.jobId, artifactTaskId: fixture.versionRow.taskId })
+    expect(verifiedFinalTaskGraphSourceArtifactRef(candidate!, [fixture.versionRow], fixture.owner)).toEqual(fixture.artifactRef)
+    const serialized = JSON.stringify([scoutBody, reviewerBody])
+    for (const privateValue of ['rootSuccessCriteria', ...rootSuccessCriteria, ...graph.content.nodes.map(node => node.taskId),
+      'dublin', 'candidate-location', 'artifactVersionProof', 'private-job', 'private-evidence', rootTaskId]) {
+      expect(serialized).not.toContain(privateValue)
+    }
+    expect(JSON.stringify(graph.content)).toBe(graphBytes)
+    expect(hashContent(graph.content)).toBe(graphDigest)
+  })
+
+  it.each(['foreign owner', 'stale revision', 'ambiguous graph', 'invalid pin', 'unpublished artifact', 'tampered commitment'] as const)(
+    'rejects the pinned source with %s', async issue => {
+      const fixture = pinnedLocationSourceFixture()
+      const sourceKey = fixture.reviewerSource.sourceKey
+      mocks.finalItemFindFirst.mockResolvedValue(fixture.finalItem)
+      mocks.graphFindMany.mockResolvedValue([fixture.graph])
+      mocks.taskFindMany.mockResolvedValue(fixture.taskRows)
+      mocks.artifactVersionFindMany.mockResolvedValue([fixture.versionRow])
+      if (issue === 'foreign owner') mocks.sessionFindFirst.mockResolvedValueOnce(null)
+      if (issue === 'stale revision') mocks.graphFindMany.mockResolvedValueOnce([{ ...fixture.graph, revision: 3 }])
+      if (issue === 'ambiguous graph') mocks.graphFindMany.mockResolvedValueOnce([fixture.graph, fixture.graph])
+      if (issue === 'invalid pin') {
+        const invalidGraph = { ...fixture.graph, content: { ...fixture.graph.content, rootSuccessCriteria: [' Untrimmed criterion'] } }
+        mocks.graphFindMany.mockResolvedValueOnce([invalidGraph])
+        expect(projectFinalTaskGraphSourceDetail({ ...fixture.detailInput, graphRows: [invalidGraph], sourceKey })).toBeNull()
+        expect(finalTaskGraphSourceArtifactCandidate({ source: fixture.reviewerSource, sourceKey, graphRevision: invalidGraph.revision,
+          graph: invalidGraph, sessionId, turnId, rootTaskId, taskRows: fixture.taskRows })).toBeNull()
+      }
+      if (issue === 'unpublished artifact') mocks.artifactVersionFindMany.mockResolvedValueOnce([])
+      if (issue === 'tampered commitment') {
+        const manifest = fixture.finalItem.content.taskGraphSources
+        const sources = manifest.sources.map(source => source.sourceKey === sourceKey
+          ? { ...source, artifactVersionProof: 'avp_' + 'f'.repeat(64) } : source)
+        mocks.finalItemFindFirst.mockResolvedValueOnce({ ...fixture.finalItem, content: { taskGraphSources: { ...manifest, sources } } })
+      }
+      const { GET } = await import('./route')
+      const response = await GET(request(sourceKey) as never, { params: Promise.resolve({ id: sessionId, itemId, sourceKey }) })
+      expect(response.status).toBe(404)
+      expect(await response.json()).toMatchObject({ error: { code: 'task_graph_source_unavailable' } })
+      if (issue === 'foreign owner' || issue === 'ambiguous graph' || issue === 'invalid pin') expect(mocks.taskFindMany).not.toHaveBeenCalled()
+      if (issue === 'unpublished artifact') expect(mocks.artifactVersionFindMany).toHaveBeenCalledOnce()
+      else expect(mocks.artifactVersionFindMany).not.toHaveBeenCalled()
+      if (issue === 'tampered commitment') expect(mocks.taskFindMany).toHaveBeenCalledOnce()
+    },
+  )
 
   it('passes the allowed location failure reason from the current report to the detail decoder', async () => {
     const fixture = locationSourceFixture()
