@@ -114,12 +114,12 @@ export function useAgentTaskRecovery(options: Options) {
         : [...previous.attempts, { attemptKey, state }] }
       : previous)
   }, [])
-  const startTask = useCallback(async (objective: string, target: ComposerTaskTarget): Promise<RecoverableComposerTaskOutcome> => {
+  const startTask = useCallback(async (objective: string, target: ComposerTaskTarget, sponsorshipTargetCountryCode?: string): Promise<RecoverableComposerTaskOutcome> => {
     const token = gate.beginStart()
     const expectedAccountScope = snapshotRef.current.kind === 'ready' ? snapshotRef.current.accountScope : ''
     if (!expectedAccountScope) return { kind: 'unavailable', state: { kind: 'unavailable', reason: 'error' } }
     const outcome = await startRecoverableComposerTask({
-      target, objective, store: storeRef.current, controller, fetcher, expectedAccountScope,
+      target, objective, sponsorshipTargetCountryCode, store: storeRef.current, controller, fetcher, expectedAccountScope,
       isCurrent: () => gate.isStartCurrent(token),
     })
     if (outcome.kind === 'stale') return outcome
