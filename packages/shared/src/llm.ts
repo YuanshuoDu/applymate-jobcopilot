@@ -17,6 +17,7 @@ import {
 
 export { APPLYMATE_BACKING, closeSharedPool, loadWorkerAgentAiRoute, loadWorkerAiConfig, resolveWorkerAiConfig };
 export type { AiConfig, Provider, WorkerAgentAiRoute };
+export { parseWorkerRouteSettingsVersion, requireMatchingWorkerRouteSettingsVersion, WorkerRouteSettingsVersionConflict } from "./llm-worker-route-settings-version.js";
 export { bindModelProfileSnapshot, bindRootModelProfileSnapshot, usesScheduledPrepareModel } from "./llm-worker-model-snapshot.js";
 
 type UsageRuntime = "web" | "worker" | "admin" | "unknown";

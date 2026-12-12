@@ -14,6 +14,8 @@ vi.mock("@jobcopilot/shared/llm", async importOriginal => ({
 import { admitAiUsage, admitAiUsageInTransaction, admitWorkerAiUsage, settleAiUsage, settleAiUsageInTransaction, startAiUsage, startAiUsageInTransaction,
   type UsageAdmissionInput, type UsageBrokerDatabase, type UsageBrokerQuery, type UsageStartInput } from "./usage-broker"
 import { normalizeUsageOwner } from "./usage-owner-fence"
+// Preload the Worker-only module so its first cold import does not land inside a timed assertion.
+import "./usage-model-admission"
 
 const input: UsageAdmissionInput = {
   userId: "user-1", sessionId: "session-1", turnId: "turn-1", stepId: "step-1", leaseOwnerId: "worker-1", leaseVersion: 4,
@@ -507,7 +509,8 @@ describe("Worker route admission under the usage fence", () => {
   const agentRoute = { provider: "anthropic", model: "current-agent-model", credentialSource: "user" }
   const autoApplyRoute = { provider: "minimax", model: "autoapply-model", credentialSource: "platform" }
   const turnRequest: UsageAdmissionInput = {
-    ...input, startProtocolVersion: 1, featureKey: "autoApply", provider: "anthropic", model: "pinned-root-model", credentialSource: "platform",
+    ...input, startProtocolVersion: 1, featureKey: "autoApply", provider: "anthropic", model: "pinned-root-model",
+    modelSettingsVersion: "739", credentialSource: "platform",
   }
   const { leaseOwnerId: _leaseOwnerId, leaseVersion: _leaseVersion, ...childCommon } = turnRequest
   const childRequest = {
@@ -531,7 +534,7 @@ describe("Worker route admission under the usage fence", () => {
 
   beforeEach(() => {
     mocked.getEffectiveEntitlements.mockReset().mockResolvedValue({ limits: { ai_credits: 2 } })
-    mocked.loadAgentRoute.mockReset().mockResolvedValue({ source: "agent", config: agentRoute })
+    mocked.loadAgentRoute.mockReset().mockResolvedValue({ source: "agent", config: agentRoute, settingsVersion: "739" })
     mocked.loadAutoApplyRoute.mockReset().mockResolvedValue(autoApplyRoute)
   })
 
@@ -545,12 +548,14 @@ describe("Worker route admission under the usage fence", () => {
       return []
     }, false, request, true, rootBudget, { turn })
     const transaction = vi.spyOn(db, "$transaction")
-    await expect(admitWorkerAiUsage(db, request)).resolves.toMatchObject({ operationId: startInput(request).operationId })
+    await expect(admitWorkerAiUsage(db, request)).resolves.toMatchObject({
+      operationId: startInput(request).operationId, modelSettingsVersion: "739",
+    })
     expect(transaction).toHaveBeenCalledOnce()
     expectSingleReservation(statements, "agent_turns")
     const insert = tx.$queryRaw.mock.calls.find(([raw]) => sqlText(raw).includes("INSERT INTO ai_usage_events"))?.[0]
     expect(insert).toMatchObject({ values: expect.arrayContaining(["user", request.model, "autoApply"]) })
-    expect(mocked.loadAgentRoute).toHaveBeenCalledExactlyOnceWith(request.userId)
+    expect(mocked.loadAgentRoute).toHaveBeenCalledExactlyOnceWith(request.userId, { expectedVersion: "739" })
     expect(mocked.loadAutoApplyRoute).not.toHaveBeenCalled()
   })
 
@@ -564,12 +569,14 @@ describe("Worker route admission under the usage fence", () => {
       return []
     }, false, request, true, rootBudget, { turn, child: { ...storedChild, attemptCount } })
     const transaction = vi.spyOn(db, "$transaction")
-    await expect(admitWorkerAiUsage(db, request)).resolves.toMatchObject({ operationId: startInput(request).operationId })
+    await expect(admitWorkerAiUsage(db, request)).resolves.toMatchObject({
+      operationId: startInput(request).operationId, modelSettingsVersion: "739",
+    })
     expect(transaction).toHaveBeenCalledOnce()
     expectSingleReservation(statements, "sub_agent_tasks")
     const insert = tx.$queryRaw.mock.calls.find(([raw]) => sqlText(raw).includes("INSERT INTO ai_usage_events"))?.[0]
     expect(insert).toMatchObject({ values: expect.arrayContaining(["user", request.model, "autoApply"]) })
-    expect(mocked.loadAgentRoute).toHaveBeenCalledExactlyOnceWith(request.userId)
+    expect(mocked.loadAgentRoute).toHaveBeenCalledExactlyOnceWith(request.userId, { expectedVersion: "739" })
     expect(mocked.loadAutoApplyRoute).not.toHaveBeenCalled()
   })
 
@@ -584,6 +591,57 @@ describe("Worker route admission under the usage fence", () => {
     expect(mocked.loadAgentRoute).not.toHaveBeenCalled()
     expect(mocked.loadAutoApplyRoute).not.toHaveBeenCalled()
     expect(tx.$queryRaw.mock.calls.some(([raw]) => /INSERT|UPDATE/.test(sqlText(raw).replace("FOR UPDATE", "")))).toBe(false)
+  })
+
+  it.each([
+    { model: agentRoute.model, credentialSource: "platform" },
+    { model: "replacement-model", credentialSource: "user" },
+  ])("denies a settings change before reserving usage, then accepts the independently reloaded route", async change => {
+    const request = { ...turnRequest, model: agentRoute.model, credentialSource: "user" as const }
+    mocked.loadAgentRoute.mockResolvedValue({ source: "agent", config: { ...agentRoute, ...change }, settingsVersion: "740" })
+    const { db, statements, tx } = database(async raw => {
+      const sql = sqlText(raw)
+      if (sql.includes("INSERT INTO ai_usage_events")) return [{ id: "inserted" }]
+      if (sql.includes("UPDATE ai_budgets SET used")) return [{ used: 1 }]
+      return []
+    }, false, request, true, rootBudget, { turn: { modelProfileSnapshot: {} } })
+    await expect(admitWorkerAiUsage(db, request)).rejects.toMatchObject({ code: "model_settings_version_conflict", status: 409 })
+    expect(statements.some(sql => /INSERT|UPDATE/.test(sql.replace("FOR UPDATE", "")))).toBe(false)
+    const current = { ...request, model: change.model, modelSettingsVersion: "740" }
+    await expect(admitWorkerAiUsage(db, current)).resolves.toMatchObject({
+      operationId: startInput(current).operationId, modelSettingsVersion: "740",
+    })
+    const effects = tx.$queryRaw.mock.calls.map(([raw]) => raw).filter(raw => sqlText(raw).includes("INSERT INTO ai_usage_events"))
+    expect(effects).toHaveLength(1)
+    expect(effects[0]).toMatchObject({ values: expect.arrayContaining([change.credentialSource, change.model]) })
+  })
+
+  it.each([undefined, "739"])("rejects older explicit selections after fallback at the same model with proof %s", async modelSettingsVersion => {
+    const request = { ...turnRequest, modelSettingsVersion, model: agentRoute.model }
+    mocked.loadAgentRoute.mockResolvedValue({
+      source: "legacy", config: { ...agentRoute, credentialSource: "platform" }, settingsVersion: "740",
+    })
+    const { db, statements } = database(async raw => {
+      const sql = sqlText(raw)
+      if (sql.includes("INSERT INTO ai_usage_events")) return [{ id: "inserted" }]
+      if (sql.includes("UPDATE ai_budgets SET used")) return [{ used: 1 }]
+      return []
+    }, false, request, true, rootBudget, { turn: { modelProfileSnapshot: {} } })
+    await expect(admitWorkerAiUsage(db, request)).rejects.toMatchObject({ code: "model_settings_version_conflict", status: 409 })
+    expect(statements.some(sql => /INSERT|UPDATE/.test(sql.replace("FOR UPDATE", "")))).toBe(false)
+    await expect(admitWorkerAiUsage(db, { ...request, modelSettingsVersion: "740" }))
+      .resolves.toMatchObject({ modelSettingsVersion: "740" })
+  })
+
+  it("keeps the existing start grant after a later settings change", async () => {
+    const { modelSettingsVersion: _authorizationOnly, ...request } = turnRequest
+    const authorized = startInput({ ...request, credentialSource: "user" })
+    const { db } = startDatabase(authorized)
+    mocked.loadAgentRoute.mockRejectedValue(new Error("settings changed after authorization"))
+    await expect(startAiUsage(db, authorized)).resolves.toEqual({
+      startProtocolVersion: 1, outputReservationRequired: false, maxOutputTokens: null,
+    })
+    expect(mocked.loadAgentRoute).not.toHaveBeenCalled()
   })
 
   it("denies missing locked model metadata before loading configuration or reserving usage", async () => {
@@ -602,7 +660,7 @@ describe("Worker route admission under the usage fence", () => {
     const request = { ...turnRequest, provider, model }
     const { db, tx } = database(async () => [], false, request, true, rootBudget, { turn: { modelProfileSnapshot: snapshot } })
     await expect(admitWorkerAiUsage(db, request)).rejects.toMatchObject({ code: "model_not_authorized", status: 403 })
-    expect(mocked.loadAgentRoute).toHaveBeenCalledExactlyOnceWith(request.userId)
+    expect(mocked.loadAgentRoute).toHaveBeenCalledExactlyOnceWith(request.userId, { expectedVersion: "739" })
     expect(tx.$queryRaw.mock.calls.some(([raw]) => /INSERT|UPDATE/.test(sqlText(raw).replace("FOR UPDATE", "")))).toBe(false)
   })
 })

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto"
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
+import { bindModelUsageSettingsVersion } from "../model-usage-settings-version.js"
 import { Pool as PgPool, type PoolClient } from "pg"
 import { Type } from "@sinclair/typebox"
 import type { HarnessModelRequest, ModelAdapter } from "@jobcopilot/agent-model"
@@ -937,8 +938,10 @@ describeWithPostgres("PostgreSQL subagent claim and attempt fencing (P1 acceptan
     usageRouteMocks.database = createPgUsageDatabase(executionPool)
     usageRouteMocks.resolveAiAccess.mockResolvedValue("allowed")
     usageRouteMocks.getEffectiveEntitlements.mockResolvedValue({ limits: { ai_credits: 10 } })
+    const fixtureSettingsVersion = "2460"
     usageRouteMocks.loadWorkerAgentAiRoute.mockResolvedValue({
-      source: "agent", config: { provider: "fixture", model: "fixture-model", credentialSource: "user" },
+      source: "agent", settingsVersion: fixtureSettingsVersion,
+      config: { provider: "fixture", model: "fixture-model", credentialSource: "user" },
     })
     vi.stubEnv("AGENT_WORKER_SECRET", "fixture-worker-secret")
     // @ts-expect-error The Worker Vitest alias resolves this allowlisted Web route at runtime.
@@ -1058,7 +1061,7 @@ describeWithPostgres("PostgreSQL subagent claim and attempt fencing (P1 acceptan
       turnStore: createPgTurnEngineStore(executionPool as never),
       treeBudget: createPgTreeBudgetReservationStore(executionPool as never),
       authorizeUsage,
-      modelRuntimeFactory: ({ task }) => ({
+      modelRuntimeFactory: ({ task }) => bindModelUsageSettingsVersion({
         id: `usage-fixture-model-${task.id}`, profile: modelProfile,
         async *stream(_request: HarnessModelRequest) {
           const calls = (modelCalls.get(task.id) ?? 0) + 1
@@ -1084,7 +1087,7 @@ describeWithPostgres("PostgreSQL subagent claim and attempt fencing (P1 acceptan
             yield { type: "completed", finishReason: "stop" }
           }
         },
-      }),
+      }, { settingsVersion: fixtureSettingsVersion }),
       toolRuntimeFactory: ({ task }) => ({
         definitions: [searchTool],
         router: { async execute(_context, request) {
@@ -1150,6 +1153,9 @@ describeWithPostgres("PostgreSQL subagent claim and attempt fencing (P1 acceptan
       const authorizeRequests = requests.filter(request => request.body.operation === "authorize")
       const startRequests = requests.filter(request => request.body.operation === "start")
       expect(authorizeRequests.filter(request => request.status === 200)).toHaveLength(4)
+      expect(authorizeRequests.every(request => request.body.input?.modelSettingsVersion === fixtureSettingsVersion)).toBe(true)
+      expect(requests.filter(request => request.body.operation !== "authorize")
+        .every(request => request.body.input?.modelSettingsVersion === undefined)).toBe(true)
       expect(startRequests).toHaveLength(captured.length)
       expect(startRequests.map(request => request.body.input?.operationId))
         .toEqual(expect.arrayContaining(captured.map(value => value.operationId)))

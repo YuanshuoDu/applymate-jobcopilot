@@ -3,6 +3,7 @@ import { hasSharedAiPrice } from "@jobcopilot/shared"
 import { resolveStartedOutput, settleWorkerUsage, type WorkerUsageAuthorization, type WorkerUsageAuthorizationInput, type WorkerUsageSettlementInput } from "../queue/ai-usage-bridge.js"
 import type { HarnessModelRuntime } from "./harness-model.js"
 import type { TurnLease } from "./turns/lease.js"
+import { modelUsageSettingsVersionInput, recoverModelSettingsVersionDenial } from "./model-usage-settings-version.js"
 
 export type UsageAuthorization = WorkerUsageAuthorization
 export type UsageAuthorizationInput = WorkerUsageAuthorizationInput
@@ -126,7 +127,7 @@ export function modelWithUsage(runtime: HarnessModelRuntime, lease: TurnLease, a
         attempt.authorizationPromise ??= Promise.resolve().then(() => authorize({
           userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, stepId: requestStepId(request),
           leaseOwnerId: lease.ownerId, leaseVersion: lease.leaseVersion, featureKey: "autoApply",
-          provider: route.provider, model: route.model, attemptId: "route-1",
+          provider: route.provider, model: route.model, attemptId: "route-1", ...modelUsageSettingsVersionInput(adapter),
           ...(requestedOutputTokens == null ? {} : { requestedOutputTokens }),
         })).then(value => { attempt!.authorization = value; return value })
         const value = await attempt.authorizationPromise
@@ -188,7 +189,7 @@ export function modelWithUsage(runtime: HarnessModelRuntime, lease: TurnLease, a
         if (active) await settle(active, { status: "success", inputTokens: active.inputTokens, outputTokens: active.outputTokens, estimatedCostUsd: active.estimatedCostUsd })
       } catch (error: unknown) {
         await finishAttempts(modelErrorCode(error))
-        throw error
+        throw await recoverModelSettingsVersionDenial(error, active?.authorizationPromise)
       } finally {
         await finishAttempts("model_stream_interrupted")
       }
@@ -197,7 +198,7 @@ export function modelWithUsage(runtime: HarnessModelRuntime, lease: TurnLease, a
       async complete(request: Parameters<NonNullable<ModelAdapter["complete"]>>[0]) {
         if (request.signal.aborted) throw request.signal.reason ?? Object.assign(new Error("model_cancelled"), { code: "model_cancelled" })
         const requestedOutputTokens = request.maxOutputTokens ?? adapter.profile.defaultMaxOutputTokens
-        const reservation = await authorize({ userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, stepId: requestStepId(request), leaseOwnerId: lease.ownerId, leaseVersion: lease.leaseVersion, featureKey: "autoApply", provider: adapter.profile.provider, model: adapter.profile.model, attemptId: "route-1", ...(requestedOutputTokens == null ? {} : { requestedOutputTokens }) })
+        const reservation = await authorize({ userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, stepId: requestStepId(request), leaseOwnerId: lease.ownerId, leaseVersion: lease.leaseVersion, featureKey: "autoApply", provider: adapter.profile.provider, model: adapter.profile.model, attemptId: "route-1", ...modelUsageSettingsVersionInput(adapter), ...(requestedOutputTokens == null ? {} : { requestedOutputTokens }) })
         if (request.signal.aborted) {
           if (reservation.release) await reservation.release()
           throw request.signal.reason ?? Object.assign(new Error("model_cancelled"), { code: "model_cancelled" })
