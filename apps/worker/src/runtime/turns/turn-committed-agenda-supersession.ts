@@ -4,9 +4,11 @@ import { canonicalJson } from "@jobcopilot/shared"
 import type { ExecutionOwnerFence } from "../execution-owner.js"
 import type { TurnEngineEventInput } from "./turn-engine-types.js"
 import { COGNITIVE_AGENDA_EVENT_TYPE, cognitiveAgendaReceiptIdempotencyKey } from "./cognitive-agenda-receipt.js"
-import { readInputBoundStepAgenda, type CommittedAgendaResume } from "./turn-committed-agenda-resume.js"
+import { readInputBoundStepAgenda, recheckCommittedAgenda, resolveCommittedAgendaRetirement, revokeCommittedAgendaProof,
+  type CommittedAgendaResume, type PreAgendaStepResume } from "./turn-committed-agenda-resume.js"
 import { SUPERSEDED_AGENDA_STEP_REASON, ownedPreAgendaRootEvent, parsePreAgendaStep, preAgendaSequence, readBoundAgendaSteer, readPreAgendaSuccessor,
   type BoundAgendaSteer, type PreAgendaScope, type PreAgendaStep } from "./turn-pre-agenda-resume.js"
+import { readCommittedAgendaWaitProof } from "./turn-committed-agenda-wait-proof.js"
 
 type Client = Pick<pg.PoolClient, "query">
 type Row = Record<string, unknown>
@@ -15,6 +17,16 @@ export type AgendaStepRetirement = Readonly<{ stepId: string; eventId: string; a
 export type AgendaSupersession = Readonly<{ step: PreAgendaStep; agenda: CommittedAgendaResume; steer: BoundAgendaSteer }>
 
 const committedRetirements = new WeakMap<Error, AgendaStepRetirement>()
+
+export async function noCommittedAgendaModelStart(client: Client, scope: PreAgendaScope, stepId: string): Promise<boolean> {
+  const rows = await client.query<Row>(`SELECT event."id" FROM "agent_events" AS event
+    JOIN "agent_sessions" AS session ON session."id" = event."sessionId" AND session."userId" = $3
+    WHERE event."sessionId" = $1 AND event."turnId" = $2 AND event."type" = 'model.started'
+      AND (event."correlationId" = $4 OR event."idempotencyKey" = $5 OR event."payload"->>'stepId' = $4
+        OR event."payload"->'payload'->>'stepId' = $4) LIMIT 2`,
+  [scope.sessionId, scope.turnId, scope.userId, stepId, `turn:${scope.turnId}:event:model-started:${stepId}`])
+  return rows.rows.length === 0
+}
 
 /** Call only when the Step close and its canonical event have committed. */
 export function committedAgendaRetirement(receipt: AgendaStepRetirement): Error {
@@ -33,12 +45,41 @@ export function supersededAgendaStep(row: Row | undefined): boolean {
 
 export function agendaSupersessionKey(stepId: string): string { return "step-agenda-superseded:" + stepId }
 
+/** No retirement authority escapes until the exact Step close and causal event both commit. */
+export async function commitAgendaRetirement(pool: Pick<pg.Pool, "connect">, owner: ExecutionOwnerFence, proof: PreAgendaStepResume,
+  append: (client: pg.PoolClient, input: TurnEngineEventInput) => Promise<{ id: string }>): Promise<Error | undefined> {
+  const client = await pool.connect(); let committed = false, commitAttempted = false, discard: Error | undefined
+  try {
+    await client.query("BEGIN")
+    await client.query("SELECT set_config($1, $2, true)", ["app.user_id", owner.userId])
+    const candidate = await resolveCommittedAgendaRetirement(client, proof, owner)
+    if (!candidate) { await client.query("ROLLBACK"); return undefined }
+    const receipt = await retireCommittedAgendaStep(client, { ...candidate, owner, append: input => append(client, input) })
+    commitAttempted = true
+    const result = await client.query("COMMIT")
+    if (result.command !== "COMMIT") throw new Error("agenda_supersession_commit_unconfirmed")
+    committed = true; revokeCommittedAgendaProof(proof)
+    return committedAgendaRetirement(receipt)
+  } catch (error: unknown) {
+    if (!committed) await client.query("ROLLBACK").catch(() => undefined)
+    if (commitAttempted && !committed) discard = new Error("agenda_supersession_commit_unconfirmed")
+    throw error
+  } finally { client.release(discard) }
+}
+
 /** The caller already holds the tenant Session, Turn, Root and exact Step locks. */
 export async function retireCommittedAgendaStep(client: Client, input: AgendaSupersession & {
   owner: ExecutionOwnerFence; append: AppendEvent
 }): Promise<AgendaStepRetirement> {
   const { owner, step, agenda, steer } = input
   if (owner.kind !== "turn" || owner.taskId !== owner.rootTaskId || steer.sequence <= step.cursor) throw new Error("agenda_supersession_fenced")
+  const scope = { userId: owner.userId, sessionId: owner.sessionId, turnId: owner.turnId, rootTaskId: owner.rootTaskId }
+  const currentAgenda = await recheckCommittedAgenda(client, scope, step, agenda)
+  const currentSteer = await readBoundAgendaSteer(client, scope, step.cursor)
+  const start = await readPreAgendaSuccessor(client, scope, undefined, step, 0n, agenda.eventId)
+  if (!currentAgenda || currentSteer === "none" || currentSteer === "conflict" || currentSteer.id !== steer.id
+    || currentSteer.eventId !== steer.eventId || currentSteer.itemId !== steer.itemId || currentSteer.sequence !== steer.sequence
+    || !start || start.eventId !== agenda.startEventId || start.sequence >= agenda.sequence) throw new Error("agenda_supersession_fenced")
   const retired = await client.query<Row>(`UPDATE "agent_steps" AS step
     SET "status" = 'interrupted', "errorCode" = $8, "completedAt" = clock_timestamp()
     WHERE step."id" = $1 AND step."sessionId" = $2 AND step."turnId" = $3 AND step."taskId" = $4
@@ -63,7 +104,7 @@ export async function retireCommittedAgendaStep(client: Client, input: AgendaSup
 }
 
 export type AgendaPredecessor = Readonly<{ agendaId: string; closeId: string; agendaSequence: bigint; closedSequence: bigint;
-  receipt: string; steer?: BoundAgendaSteer }>
+  receipt: string; steer?: BoundAgendaSteer; wait?: Readonly<{ id: string; receipt: string }> }>
 
 function agendaClosureRows(events: readonly Row[], scope: PreAgendaScope, stepId: string, type: string, key: string): Row[] {
   return events.filter(event => event.type === type && (event.correlationId === stepId
@@ -71,7 +112,8 @@ function agendaClosureRows(events: readonly Row[], scope: PreAgendaScope, stepId
     || event.idempotencyKey === `turn:${scope.turnId}:event:${key}`))
 }
 
-function completedAgenda(events: readonly Row[], scope: PreAgendaScope, step: PreAgendaStep): AgendaPredecessor | null {
+function completedAgenda(events: readonly Row[], scope: PreAgendaScope, step: PreAgendaStep,
+  expectedStatus: "completed" | "waiting_for_dependency" = "completed"): AgendaPredecessor | null {
   const agendaKey = cognitiveAgendaReceiptIdempotencyKey(step.id), closeKey = "step-completed:" + step.id
   if (!agendaKey) return null
   const agendas = agendaClosureRows(events, scope, step.id, COGNITIVE_AGENDA_EVENT_TYPE, agendaKey)
@@ -83,13 +125,22 @@ function completedAgenda(events: readonly Row[], scope: PreAgendaScope, step: Pr
   const body = close.payload as Row | null
   if (!body) return null
   const keys = Object.keys(body).sort().join(",")
-  if (body.stepId !== step.id || body.taskId !== scope.rootTaskId || body.status !== "completed"
-    || (keys !== "status,stepId,taskId" && !(keys === "status,stepId,taskId,toolCallCount"
-      && Number.isSafeInteger(body.toolCallCount) && Number(body.toolCallCount) >= 0))) return null
+  if (body.stepId !== step.id || body.taskId !== scope.rootTaskId || body.status !== expectedStatus
+    || (keys !== "status,stepId,taskId,toolCallCount" && !(expectedStatus === "completed" && keys === "status,stepId,taskId"))
+    || Object.hasOwn(body, "toolCallCount") && (!Number.isSafeInteger(body.toolCallCount) || Number(body.toolCallCount) < (expectedStatus === "completed" ? 0 : 1))) return null
   const agendaSequence = preAgendaSequence(agenda.sequence), closedSequence = preAgendaSequence(close.sequence)
   if (agendaSequence === null || closedSequence === null || closedSequence <= agendaSequence) return null
   const payload = (agenda.payload as { payload?: unknown } | null)?.payload ?? agenda.payload
   return { agendaId: agenda.id, closeId: close.id, agendaSequence, closedSequence, receipt: canonicalJson(payload) }
+}
+
+async function readCommittedAgendaWaitPredecessor(client: Client, scope: PreAgendaScope, step: PreAgendaStep) {
+  const result = await client.query<Row>(`SELECT "id", "userId", "sessionId", "turnId", "parentTaskId", "stepId", "idempotencyKey", "targetTaskIds", "mode",
+      "status", "createdAt", "deadlineAt", "matchedTaskIds", "result", "suspendedAt", "resolvedAt", "consumedAt"
+    FROM "agent_wait_conditions" WHERE "userId" = $1 AND "sessionId" = $2 AND "turnId" = $3
+      AND "parentTaskId" = $4 AND "stepId" = $5 ORDER BY "id" LIMIT 2 FOR SHARE`,
+  [scope.userId, scope.sessionId, scope.turnId, scope.rootTaskId, step.id])
+  return result.rows.length === 1 ? readCommittedAgendaWaitProof(result.rows[0]!, scope, step.id) : null
 }
 
 /** Validates the closed receipt and its exact user acceptance, pending or already claimed by the adjacent successor. */
@@ -118,6 +169,11 @@ async function readRetiredAgenda(
 export async function readAgendaPredecessor(client: Client, scope: PreAgendaScope, row: Row | undefined, previous: PreAgendaStep,
   events: readonly Row[], successor?: PreAgendaStep): Promise<AgendaPredecessor | null> {
   if (row?.status === "completed" && row.errorCode === null) return completedAgenda(events, scope, previous)
+  if (row?.status === "waiting_for_tool" && row.errorCode === null && row.finishReason === "tool_calls") {
+    const closure = completedAgenda(events, scope, previous, "waiting_for_dependency")
+    const wait = closure && await readCommittedAgendaWaitPredecessor(client, scope, previous)
+    return closure && wait ? { ...closure, wait } : null
+  }
   return supersededAgendaStep(row) ? readRetiredAgenda(client, scope, row, previous, events, successor) : null
 }
 
@@ -131,11 +187,11 @@ export async function readStoredAgendaPredecessor(client: Client, scope: PreAgen
   if (step.rows.length !== 1 || !found) return null
   const events = await client.query<Row>(`SELECT event."id", event."actor", event."sessionId", event."turnId", event."taskId", event."itemId",
     event."sequence", event."type", event."correlationId", event."causationId", event."idempotencyKey", event."payload", session."userId" FROM "agent_events" AS event
-    JOIN "agent_sessions" AS session ON session."id" = event."sessionId" AND session."userId" = $5
-    WHERE event."sessionId" = $1 AND event."turnId" = $2 AND (event."taskId" IS NULL OR event."taskId" = $3)
-      AND event."type" IN ('cognitive.agenda', 'step.completed') AND (event."correlationId" = $4
-        OR COALESCE(event."payload"->'payload', event."payload")->>'stepId' = $4 OR event."idempotencyKey" = ANY($6::text[]))
-    ORDER BY event."sequence" LIMIT 3`, [...coordinates, scope.userId, [
+    JOIN "agent_sessions" AS session ON session."id" = event."sessionId" AND session."userId" = $4
+    WHERE event."sessionId" = $1 AND event."turnId" = $2
+      AND event."type" IN ('cognitive.agenda', 'step.completed') AND (event."correlationId" = $3
+        OR event."payload"->>'stepId' = $3 OR event."payload"->'payload'->>'stepId' = $3 OR event."idempotencyKey" = ANY($5::text[]))
+    ORDER BY event."sequence" LIMIT 3`, [scope.sessionId, scope.turnId, stepId, scope.userId, [
       "turn:" + scope.turnId + ":event:" + cognitiveAgendaReceiptIdempotencyKey(stepId),
       "turn:" + scope.turnId + ":event:step-completed:" + stepId,
       "turn:" + scope.turnId + ":event:" + agendaSupersessionKey(stepId),

@@ -1,10 +1,16 @@
 import type pg from "pg"
 import { OBJECTIVE_LOCATION_STEER_ACCEPTED_EVENT_TYPE, OBJECTIVE_LOCATION_STEER_SCHEMA_VERSION } from "@jobcopilot/agent-protocol"
 import { canonicalJson, redactSensitiveText } from "@jobcopilot/shared"
+import type { ExecutionOwnerFence } from "../execution-owner.js"
 
 type Row = Record<string, unknown>
 export type PreAgendaScope = Readonly<{ userId: string; sessionId: string; turnId: string; rootTaskId: string }>
 export type PreAgendaStep = Readonly<{ id: string; ordinal: number; cursor: bigint; inputIds: readonly string[] }>
+export function exactPreAgendaOwner(scope: PreAgendaScope & { ownerId: string; leaseVersion: number }, owner: ExecutionOwnerFence): boolean {
+  return owner.kind === "turn" && owner.userId === scope.userId && owner.sessionId === scope.sessionId
+    && owner.turnId === scope.turnId && owner.rootTaskId === scope.rootTaskId && owner.taskId === scope.rootTaskId
+    && owner.ownerId === scope.ownerId && owner.leaseVersion === scope.leaseVersion
+}
 export const SUPERSEDED_AGENDA_STEP_REASON = "agenda_superseded_by_steer"
 type QueryClient = Pick<pg.PoolClient, "query">
 
@@ -71,10 +77,9 @@ export async function readPreAgendaSuccessor(client: QueryClient, scope: PreAgen
       AND NOT EXISTS (SELECT 1 FROM "agent_events" AS later
         WHERE later."sessionId" = $1 AND later."turnId" = $2 AND later."id" <> started."id"
         AND later."id" IS DISTINCT FROM $15::text AND later."id" IS DISTINCT FROM $16::text
-        AND (later."correlationId" = $4 OR later."payload"->>'stepId' = $4 OR
-          ($15::text IS NOT NULL AND (later."causationId" = started."id" OR later."causationId" = $15
-            OR (later."type" = 'model.started' AND later."idempotencyKey" = 'turn:' || $2 || ':event:model-started:' || $4)
-            OR later."payload"->'payload'->>'stepId' = $4)) OR
+        AND (later."correlationId" = $4 OR later."payload"->>'stepId' = $4 OR later."payload"->'payload'->>'stepId' = $4 OR
+          (later."type" = 'model.started' AND later."idempotencyKey" = 'turn:' || $2 || ':event:model-started:' || $4) OR
+          ($15::text IS NOT NULL AND (later."causationId" = started."id" OR later."causationId" = $15)) OR
           (later."sequence" > CASE WHEN $15::text IS NULL THEN $8 ELSE started."sequence" END
             AND ($17::bigint IS NULL OR later."sequence" < $17)
             AND (later."taskId" IS NULL OR later."taskId" = $3) AND
@@ -120,6 +125,12 @@ const INPUT_ACCEPTANCE = `
            input."consumedByStepId", input."consumedAt", input."cancelledAt", input."acceptedSequence", input."clientMessageId",
            accepted."id" AS "acceptedEventId", message."id" AS "acceptedItemId", accepted."payload" AS "acceptedPayload",
            (input."consumedAt" IS NOT NULL AND input."cancelledAt" IS NULL) AS "liveConsumption",
+           (SELECT source_step."ordinal" FROM "agent_steps" AS source_step
+             JOIN "agent_turns" AS source_turn ON source_turn."id" = source_step."turnId" AND source_turn."sessionId" = source_step."sessionId"
+               AND source_turn."userId" = input."userId" AND source_turn."rootTaskId" = source_step."taskId"
+             JOIN "agent_sessions" AS source_session ON source_session."id" = source_turn."sessionId" AND source_session."userId" = input."userId"
+             WHERE source_step."id" = input."consumedByStepId" AND source_step."sessionId" = input."sessionId"
+               AND source_step."turnId" = input."targetTurnId" LIMIT 1) AS "consumingRootStepOrdinal",
            EXISTS (SELECT 1 FROM "agent_turns" AS origin WHERE origin."id" = input."targetTurnId"
              AND origin."sessionId" = input."sessionId" AND origin."userId" = input."userId"
              AND origin."input"->>'clientMessageId' = input."clientMessageId"
@@ -162,11 +173,18 @@ export async function hasExactConsumedStepInputs(client: QueryClient, scope: Pre
   let cursor = previous?.cursor ?? 0n, hasInitialInput = false
   for (const [index, input] of result.rows.entries()) {
     const accepted = preAgendaSequence(input.acceptedSequence), payload = object(input.acceptedPayload)
-    const initial = !previous && index === 0 && input.delivery === "follow_up" && input.clientMessageId === firstClientMessageId
+    const originalFollowUp = firstClientMessageId !== undefined && input.delivery === "follow_up"
+      && input.clientMessageId === firstClientMessageId && payload.disposition === "started" && input.originalContentMatches === true
+    const initial = !previous && index === 0 && originalFollowUp
+    const consumingRootStepOrdinal = input.consumingRootStepOrdinal
+    const inherited = !!previous && index === 0 && originalFollowUp && typeof input.id === "string"
+      && previous.inputIds.includes(input.id) && accepted !== null && accepted <= previous.cursor
+      && typeof consumingRootStepOrdinal === "number" && Number.isSafeInteger(consumingRootStepOrdinal)
+      && consumingRootStepOrdinal >= 0 && consumingRootStepOrdinal <= previous.ordinal && consumingRootStepOrdinal < latest.ordinal
     if (input.id !== latest.inputIds[index] || !isOwnedAcceptedUserInput(input, scope)
-      || (!initial && input.delivery !== "steer") || input.status !== "consumed" || input.consumedByStepId !== latest.id
-      || input.liveConsumption !== true || accepted === null || accepted <= cursor
-      || (initial && (payload.disposition !== "started" || input.originalContentMatches !== true))) return false
+      || (!initial && !inherited && input.delivery !== "steer") || input.status !== "consumed" || input.liveConsumption !== true
+      || accepted === null || (!inherited && input.consumedByStepId !== latest.id) || (!inherited && accepted <= cursor)) return false
+    if (inherited) continue
     cursor = accepted
     hasInitialInput ||= initial
   }

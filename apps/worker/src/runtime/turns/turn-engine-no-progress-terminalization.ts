@@ -5,29 +5,26 @@ import type { ExecutionOwnerFence } from "../execution-owner.js"
 import { finalizeTurn, serializeFinalResponse } from "../finalizer.js"
 import { NoProgressError } from "../progress.js"
 import { signalWasInterrupted } from "../interrupt/registry.js"
-import { isSessionPauseRequestedError } from "../session-gate.js"
+import { assertSessionWorkAdmission, isSessionPauseRequestedError } from "../session-gate.js"
 import { cleanupFailedRootTaskGraph } from "../subagents/task-graph-pg-root-failure-cleanup.js"
-import { assertSessionWorkAdmission } from "../session-gate.js"
 import { conflict } from "./turn-engine-terminal-commit.js"
 import { lockTurnEngineOpenSession, lockTurnEngineOwnedTurn, turnEngineTenantTransaction, type TurnEnginePool, type TurnEngineQueryClient, type TurnEngineRow } from "./turn-engine-owner-sql.js"
 import { toRepositoryJson, TurnEngineError, type AtomicTurnNoProgressInput, type AtomicTurnNoProgressResult, type TurnEngineEventInput, type TurnEngineResult, type TurnEngineStep } from "./turn-engine-types.js"
 import { isPreparedQuestionRetryError, isTurnStateRefreshRetryError, PreparedQuestionRetryError, TurnStateRefreshRetryError } from "./turn-execution-question.js"
 import { canPersistFinalResponse, totalTurnUsage, turnErrorCode, updateExecutionStep } from "./turn-engine-helpers.js"
-import { executionId, type TurnExecutionOptions } from "./turn-execution-types.js"
+import { executionId, READ_TASK_GRAPH_DENIAL_CHECKPOINT, type TurnExecutionOptions } from "./turn-execution-types.js"
 import { publishFinalResponse, type TurnExecutionEventWriter } from "./turn-execution-events.js"
-import { READ_TASK_GRAPH_DENIAL_CHECKPOINT } from "./turn-execution-types.js"
 import { parseTaskGraphDenialCheckpoint } from "./task-graph-terminal-assessment.js"
-import { isTaskGraphTerminalDenial, matchedTaskGraphDenialCheckpoint, sameCheckpoint, terminalEntries, validDenial, withTaskGraphDenialCheckpoint } from "./turn-engine-no-progress-terminal-contract.js"
-import { acquireRootTaskHistoryChronologyLock, appendRootTaskHistoryChronologyWitness } from "../context/root-task-history-chronology-witness.js"
-
+import { isTaskGraphTerminalDenial, matchedTaskGraphDenialCheckpoint, sameCheckpoint, sameInputIds, terminalEntries, validDenial, withTaskGraphDenialCheckpoint } from "./turn-engine-no-progress-terminal-contract.js"
+import { lockLinkedRootTerminalGraph } from "../context/root-task-history-chronology-locator.js"
+import { acquireRootTaskHistoryChronologyLock, appendRootTaskHistoryChronologyWitness, readRootTaskHistoryChronologyWitness } from "../context/root-task-history-chronology-witness.js"
+import { insertRootTaskHistoryEligibleCandidate } from "../context/root-task-history-eligible-window-insert.js"
+import { prepareSuccessfulRootTerminalMaintenance, type TerminalLocatorOptIn } from "./turn-engine-terminal-history.js"
+import { ProviderResultUnknownTerminalError } from "./turn-provider-result-unknown-terminal.js"
 export { isTaskGraphTerminalDenial, matchedTaskGraphDenialCheckpoint, withTaskGraphDenialCheckpoint } from "./turn-engine-no-progress-terminal-contract.js"
 
 const json = (value: unknown) => JSON.stringify(toRepositoryJson(value))
 type AppendEvents = (pool: TurnEnginePool, inputs: readonly TurnEngineEventInput[], client: TurnEngineQueryClient) => Promise<readonly { id: string }[]>
-function sameInputIds(value: unknown, expected: readonly string[]): boolean {
-  return Array.isArray(value) && value.length === expected.length
-    && value.every((candidate: unknown, index: number) => candidate === expected[index])
-}
 export async function terminalizeNoProgressFailure(input: Readonly<{
   error: NoProgressError; options: TurnExecutionOptions; writer: TurnExecutionEventWriter; step: TurnEngineStep | null; stepOpen: boolean
   stepCount: number; toolCallCount: number; usage: import("../budget.js").TurnUsage; now: () => Date
@@ -60,6 +57,7 @@ export async function terminalizeNoProgressFailure(input: Readonly<{
   return { status: "failed", stepCount: input.stepCount, toolCallCount: input.toolCallCount, errorCode: "no_progress", finalItemId: terminal.finalItemId }
 }
 
+/** The private locator opt-in is for server callers on the migrated schema. */
 export async function commitTurnNoProgress(
   pool: TurnEnginePool,
   owner: ExecutionOwnerFence,
@@ -67,6 +65,7 @@ export async function commitTurnNoProgress(
   now: Date,
   denial: AtomicTurnNoProgressInput,
   appendEvents: AppendEvents,
+  locatorOptions?: TerminalLocatorOptIn,
 ): Promise<AtomicTurnNoProgressResult> {
   if (owner.kind !== "turn" || owner.taskId !== owner.rootTaskId) throw conflict("no-progress root identity")
   if (!validDenial(denial)) throw conflict("no-progress receipt identity")
@@ -78,6 +77,8 @@ export async function commitTurnNoProgress(
 
   return turnEngineTenantTransaction(pool, owner.userId, async client => {
     const chronologyLock = await acquireRootTaskHistoryChronologyLock(client, owner.userId)
+    const maintenance = locatorOptions?.maintainEligibleDirectory === true ? await prepareSuccessfulRootTerminalMaintenance(client,
+      { userId: owner.userId, sessionId: owner.sessionId, turnId: owner.turnId, rootTaskId: owner.rootTaskId }, chronologyLock, locatorOptions) : undefined
     if (!await lockTurnEngineOpenSession(client, owner) || !await lockTurnEngineOwnedTurn(client, owner)) throw conflict(`turn ${owner.turnId}`)
     await lockRootTask(client, owner)
     await assertSessionWorkAdmission(client, owner)
@@ -145,8 +146,13 @@ export async function commitTurnNoProgress(
       turnId: owner.turnId, rootTaskId: owner.taskId, parentTaskId: null, taskType: "root" }, { kind: "terminal-failed-turn-recovery" }, now)
     const terminalEvent = saved[entries.length - 1]
     if (!terminalEvent || entries[entries.length - 1]?.type !== "turn.failed") throw conflict(`no-progress root terminal event ${owner.turnId}`)
-    await appendRootTaskHistoryChronologyWitness(client, { userId: owner.userId, sessionId: owner.sessionId, turnId: owner.turnId,
-      rootTaskId: owner.rootTaskId, boundary: "root_terminal", boundaryEventId: terminalEvent.id }, chronologyLock)
+    const witnessInput = { userId: owner.userId, sessionId: owner.sessionId, turnId: owner.turnId,
+      rootTaskId: owner.rootTaskId, boundary: "root_terminal" as const, boundaryEventId: terminalEvent.id }
+    const graphLocked = locatorOptions?.persistTerminalLocator === true && await lockLinkedRootTerminalGraph(client, { ...witnessInput, status: "failed" })
+    const locator = graphLocked && !await readRootTaskHistoryChronologyWitness(client, witnessInput) ? locatorOptions : undefined
+    await appendRootTaskHistoryChronologyWitness(client, witnessInput, chronologyLock, locator)
+    if (locatorOptions?.persistEligibleCandidate === true && (await insertRootTaskHistoryEligibleCandidate(client, owner, chronologyLock)).status === "incompatible") throw conflict(`no-progress eligible candidate ${owner.turnId}`)
+    else if (maintenance?.status === "prepared") await maintenance.maintain()
     return { status: "no_progress", finalItemId: denial.finalItemId, events: entries.map((entry, index) => ({
       id: saved[index]!.id, type: entry.type, itemId: entry.itemId, correlationId: entry.correlationId,
       causationId: index ? saved[index - 1]!.id : String(start.rows[0]!.id), payload: toRepositoryJson(entry.payload),
@@ -186,13 +192,13 @@ export async function handleTurnExecutionStepError(input: Readonly<{
     `step-${status === "interrupted" ? "interrupted" : "failed"}:${step.id}`).catch(() => undefined)
   throw error
 }
-
 export async function terminalizeTurnExecutionError(input: Readonly<{
   error: unknown; options: TurnExecutionOptions; writer: TurnExecutionEventWriter; signal: AbortSignal
   lastStep: TurnEngineStep | null; stepOpen: boolean; stepCount: number; toolCallCount: number; usage: TurnUsage
   now: () => Date; inputThroughSequence: bigint; consumedInputIds: readonly string[]
 }>): Promise<TurnEngineResult> {
   const { error, options, writer, signal, now } = input
+  if (error instanceof ProviderResultUnknownTerminalError) throw error
   if (isPreparedQuestionRetryError(error) || isTurnStateRefreshRetryError(error)) throw error
   if (signalWasInterrupted(signal)) {
     const code = turnErrorCode(error)

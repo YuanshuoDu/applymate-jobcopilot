@@ -6,6 +6,10 @@ import { steeringMarkerIdempotencyKey, type SteeringMarkerPayload } from "../con
 import { SessionPauseRequestedError, SESSION_WORK_ADMISSION } from "../session-gate.js"
 import { TASK_GRAPH_DENIAL_CHECKPOINT_SCHEMA, type TaskGraphDenialCheckpoint } from "./task-graph-terminal-assessment.js"
 import { ROOT_TASK_HISTORY_CHRONOLOGY_WITNESS_EVENT_TYPE } from "../context/root-task-history-chronology-witness.js"
+import * as preAgenda from "./turn-committed-agenda-resume.js"
+import * as retiredAgenda from "./turn-retired-agenda-resume.js"
+import * as eventBatch from "./turn-engine-event-batch.js"
+import * as agendaContext from "./turn-agenda-context-binding.js"
 
 const { updateRootObjectiveHistoryProjectionMock, cleanupFailedRootTaskGraphMock } = vi.hoisted(() => ({
   updateRootObjectiveHistoryProjectionMock: vi.fn(async () => true), cleanupFailedRootTaskGraphMock: vi.fn(async () => undefined),
@@ -15,6 +19,32 @@ vi.mock("../subagents/task-graph-pg-root-failure-cleanup.js", () => ({ cleanupFa
 beforeEach(() => {
   updateRootObjectiveHistoryProjectionMock.mockReset().mockResolvedValue(true)
   cleanupFailedRootTaskGraphMock.mockReset().mockResolvedValue(undefined)
+})
+
+describe("canonical terminal history option wiring", () => {
+  it("passes one exact private option to completed and no-progress writers while defaulting off", async () => {
+    const terminalModule = await import("./turn-engine-terminal-commit.js")
+    const noProgressModule = await import("./turn-engine-no-progress-terminalization.js")
+    const terminalWriter = vi.spyOn(terminalModule, "commitTurnTerminal").mockResolvedValue({ status: "completed", finalItemId: "final-1", events: [] } as never)
+    const noProgressWriter = vi.spyOn(noProgressModule, "commitTurnNoProgress").mockResolvedValue({ status: "no_progress", finalItemId: "final-1", events: [] } as never)
+    const capability = Object.freeze({ persistTerminalLocator: true, maintainEligibleDirectory: true } as const)
+    const pool = { connect: vi.fn() } as unknown as Pick<pg.Pool, "connect">
+    const optedIn = createPgTurnEngineStore(pool, undefined, { terminalLocatorOptions: capability })
+    const defaultStore = createPgTurnEngineStore(pool)
+    try {
+      await optedIn.recordFinalResponse({ owner, response: "{}", now, terminal: {} as never })
+      await optedIn.recordFinalResponse({ owner, response: "{}", now, noProgress: {} as never })
+      expect(terminalWriter).toHaveBeenLastCalledWith(pool, expect.anything(), undefined, capability)
+      expect(noProgressWriter.mock.lastCall?.at(-1)).toBe(capability)
+      await defaultStore.recordFinalResponse({ owner, response: "{}", now, terminal: {} as never })
+      await defaultStore.recordFinalResponse({ owner, response: "{}", now, noProgress: {} as never })
+      expect(terminalWriter.mock.lastCall?.at(-1)).toBeUndefined()
+      expect(noProgressWriter.mock.lastCall?.at(-1)).toBeUndefined()
+    } finally {
+      terminalWriter.mockRestore()
+      noProgressWriter.mockRestore()
+    }
+  })
 })
 
 const lease = {
@@ -27,6 +57,14 @@ const owner = {
   taskId: "root-turn-1", rootTaskId: "root-turn-1", ownerId: lease.ownerId, leaseVersion: lease.leaseVersion,
   leaseExpiresAt: lease.leaseExpiresAt,
 }
+function boundModelStart(stepId: string) {
+  const event = { owner, id: "event", itemId: null, type: "model.started", correlationId: stepId, causationId: "agenda",
+    idempotencyKey: `turn:${owner.turnId}:event:model-started:${stepId}`, payload: { taskId: owner.rootTaskId, provider: "fixture", model: "fixture" } }
+  agendaContext.attachAgendaContextBinding(event, { userId: owner.userId, sessionId: owner.sessionId, turnId: owner.turnId, rootTaskId: owner.rootTaskId, stepId },
+    { schemaVersion: "agent-harness.v2", sessionId: owner.sessionId, turnId: owner.turnId, stepId, inputThroughSequence: 0n,
+      consumedInputIds: [], blocks: [], canonicalJson: "{}" })
+  return event
+}
 const childOwner = {
   kind: "task" as const, userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId,
   taskId: "child-1", rootTaskId: owner.taskId, ownerId: "child-worker", attemptCount: 2, leaseExpiresAt: lease.leaseExpiresAt,
@@ -35,6 +73,115 @@ const scheduledPrepareStepId = "scheduled-prepare-model:0123456789abcdef"
 const markerPayload = (stepId: string, changes: Partial<SteeringMarkerPayload> = {}): SteeringMarkerPayload => ({
   schemaVersion: "agent-harness.steering-marker.v1", kind: "observed", status: "observed", sessionId: owner.sessionId, turnId: owner.turnId, taskId: owner.taskId,
   stepId, inputId: "steer-1", idempotencyKey: steeringMarkerIdempotencyKey(owner.sessionId, owner.turnId, "steer-1"), obligationId: "plan-replan:plan-1:1", goalRevision: 1, planRevision: 1, acceptedSequence: "2", ...changes,
+})
+
+describe("pre-agenda Store transaction boundary", () => {
+  it.each(["COMMIT", "ROLLBACK", "unknown", "throw"] as const)("admits a retired successor only after %s", async tag => {
+    const proof = { stepId: "old-step", closeId: "close", nextOrdinal: 2 }
+    const admission = { afterCommit: vi.fn(), afterRollback: vi.fn(), uncertain: vi.fn() }
+    const guard = vi.spyOn(retiredAgenda, "admitRetiredAgendaSuccessor").mockResolvedValue(admission)
+    const append = vi.spyOn(eventBatch, "appendTurnEngineEventBatch").mockResolvedValue([{ id: "started" }])
+    const fixture = turnStartBudgetFixture({ budgetSnapshot: {} })
+    const original = fixture.client.query.getMockImplementation()!
+    fixture.client.query.mockImplementation(async (sql, values) => {
+      if (sql === "COMMIT") {
+        if (tag === "throw") throw new Error("lost commit acknowledgement")
+        return { rows: [], rowCount: 0, command: tag === "unknown" ? undefined : tag }
+      }
+      if (sql.includes('MAX("ordinal")')) return { rows: [{ ordinal: 2 }], rowCount: 1 }
+      return original(sql, values)
+    })
+    const request = { owner, stepId: "new-step", ordinal: 2, attempt: 1, inputThroughSequence: 4n,
+      consumedInputIds: [], modelProfileSnapshot: {}, now, retiredAgendaStep: proof }
+    try {
+      if (tag === "COMMIT") await expect(createPgTurnEngineStore(fixture.pool).startStep(request)).resolves.toEqual({ id: "new-step", ordinal: 2 })
+      else await expect(createPgTurnEngineStore(fixture.pool).startStep(request)).rejects.toThrow()
+      expect(guard).toHaveBeenCalledWith(fixture.client, proof, owner, request)
+      expect(append).toHaveBeenCalledWith(fixture.pool, [expect.objectContaining({ type: "step.started", correlationId: "new-step", causationId: "close" })], fixture.client)
+      expect(admission.afterCommit).toHaveBeenCalledTimes(tag === "COMMIT" ? 1 : 0)
+      expect(admission.afterRollback).toHaveBeenCalledTimes(tag === "ROLLBACK" ? 1 : 0)
+      expect(admission.uncertain).toHaveBeenCalledTimes(tag === "unknown" || tag === "throw" ? 1 : 0)
+      if (tag === "unknown" || tag === "throw") expect(fixture.client.release).toHaveBeenCalledWith(expect.any(Error))
+    } finally { guard.mockRestore(); append.mockRestore() }
+  })
+  it("reuses an exact already-committed successor without another Step or start event", async () => {
+    const successor = { stepId: "new-step", ordinal: 2, inputThroughSequence: 4n, consumedInputIds: ["steer"], startEventId: "started", priorConsumedInputIds: [], previousReceiptJson: "{}" }
+    const proof = { stepId: "old-step", closeId: "close", nextOrdinal: 3, successor }
+    const admission = { afterCommit: vi.fn(), afterRollback: vi.fn(), uncertain: vi.fn() }
+    const guard = vi.spyOn(retiredAgenda, "admitRetiredAgendaSuccessor").mockResolvedValue(admission)
+    const append = vi.spyOn(eventBatch, "appendTurnEngineEventBatch").mockResolvedValue([{ id: "started" }])
+    const fixture = turnStartBudgetFixture({ budgetSnapshot: {} }), original = fixture.client.query.getMockImplementation()!
+    fixture.client.query.mockImplementation(async (sql, values) => {
+      if (sql === "COMMIT") return { rows: [], rowCount: 0, command: "COMMIT" }
+      if (sql.includes('SELECT "id", "ordinal", "taskId"')) return { rows: [{ id: "new-step", ordinal: 2, taskId: owner.taskId,
+        attempt: 1, inputThroughSequence: "4", consumedInputIds: ["steer"], modelProfileSnapshot: {} }], rowCount: 1 }
+      return original(sql, values)
+    })
+    try {
+      await expect(createPgTurnEngineStore(fixture.pool).startStep({ owner, stepId: successor.stepId, ordinal: successor.ordinal,
+        attempt: 1, inputThroughSequence: 4n, consumedInputIds: ["steer"], modelProfileSnapshot: {}, now, retiredAgendaStep: proof }))
+        .resolves.toEqual({ id: "new-step", ordinal: 2 })
+      expect(admission.afterCommit).toHaveBeenCalledWith("started")
+      expect(append).not.toHaveBeenCalled()
+      expect(fixture.client.query.mock.calls.some(([sql]) => sql.includes('INSERT INTO "agent_steps"'))).toBe(false)
+    } finally { guard.mockRestore(); append.mockRestore() }
+  })
+  it.each(["COMMIT", "ROLLBACK", "unknown", "throw"] as const)("activates a rechecked Step only after %s", async tag => {
+    const afterCommit = vi.fn(), proof = { stepId: "replayed-step", ordinal: 4, attempt: 1, inputThroughSequence: 0n, consumedInputIds: [] } as never
+    const guard = vi.spyOn(preAgenda, "admitPreAgendaStep").mockResolvedValue({ afterCommit })
+    const client = { query: vi.fn(async (sql: string) => {
+      if (sql === "COMMIT") { if (tag === "throw") throw new Error("lost commit acknowledgement"); return { command: tag === "unknown" ? undefined : tag, rows: [] } }
+      if (sql.includes(SESSION_WORK_ADMISSION) || sql.includes('FROM "agent_sessions"') || sql.includes('SELECT turn."id"')) return { rows: [{ id: "owned" }] }
+      if (sql.includes('SELECT "id", "ordinal", "taskId"')) return { rows: [{ id: "replayed-step", ordinal: 4, taskId: owner.taskId, attempt: 1, inputThroughSequence: "0", consumedInputIds: [], modelProfileSnapshot: {} }] }
+      return { rows: [] }
+    }), release: vi.fn() }
+    const store = createPgTurnEngineStore({ connect: async () => client } as never)
+    const request = { owner, stepId: "replayed-step", ordinal: 4, attempt: 1, inputThroughSequence: 0n, consumedInputIds: [], modelProfileSnapshot: {}, now, preAgendaStep: proof }
+    try {
+      if (tag === "COMMIT") await expect(store.startStep(request)).resolves.toEqual({ id: "replayed-step", ordinal: 4 })
+      else await expect(store.startStep(request)).rejects.toThrow()
+      expect(afterCommit).toHaveBeenCalledTimes(tag === "COMMIT" ? 1 : 0)
+      if (tag !== "COMMIT") expect(client.release).toHaveBeenCalledWith(expect.any(Error))
+      expect(guard).toHaveBeenCalledWith(client, proof, owner, {})
+    } finally { guard.mockRestore() }
+  })
+
+  it.each(["COMMIT", "ROLLBACK", "throw"] as const)("returns model-start only after %s", async tag => {
+    const proof = {} as never, event = boundModelStart("step")
+    const guard = vi.spyOn(preAgenda, "admitCommittedAgendaModelStart").mockResolvedValue(undefined)
+    const contextGuard = vi.spyOn(agendaContext, "assertAgendaContextModelStart").mockResolvedValue(undefined)
+    const append = vi.spyOn(eventBatch, "appendTurnEngineEventBatch").mockResolvedValue([{ id: event.id }])
+    const client = { query: vi.fn(async (sql: string) => { if (sql === "COMMIT") { if (tag === "throw") throw new Error("lost commit acknowledgement"); return { command: tag, rows: [] } } return { rows: [] } }), release: vi.fn() }
+    const store = createPgTurnEngineStore({ connect: async () => client } as never)
+    try {
+      if (tag === "COMMIT") await expect(store.appendEvent(event, proof)).resolves.toEqual({ id: event.id })
+      else await expect(store.appendEvent(event, proof)).rejects.toThrow()
+      expect(guard).toHaveBeenCalledWith(client, proof, event)
+      expect(append).toHaveBeenCalledWith(expect.anything(), [event], client)
+      if (tag !== "COMMIT") expect(client.release).toHaveBeenCalledWith(expect.any(Error))
+    } finally { guard.mockRestore(); contextGuard.mockRestore(); append.mockRestore() }
+  })
+  it.each(["COMMIT", "ROLLBACK", "unknown", "throw"] as const)("confirms the retired successor model-start only after %s", async tag => {
+    const proof = { stepId: "old-step", closeId: "close", nextOrdinal: 3 }
+    const event = boundModelStart("new-step")
+    const admission = { afterCommit: vi.fn(), afterRollback: vi.fn(), uncertain: vi.fn() }
+    const guard = vi.spyOn(retiredAgenda, "admitRetiredAgendaModelStart").mockResolvedValue(admission)
+    const contextGuard = vi.spyOn(agendaContext, "assertAgendaContextModelStart").mockResolvedValue(undefined)
+    const append = vi.spyOn(eventBatch, "appendTurnEngineEventBatch").mockResolvedValue([{ id: event.id }])
+    const client = { query: vi.fn(async (sql: string) => {
+      if (sql === "COMMIT") { if (tag === "throw") throw new Error("lost commit acknowledgement"); return { command: tag === "unknown" ? undefined : tag, rows: [] } }
+      return { rows: [] }
+    }), release: vi.fn() }
+    try {
+      const promise = createPgTurnEngineStore({ connect: async () => client } as never).appendEvent(event, proof)
+      if (tag === "COMMIT") await expect(promise).resolves.toEqual({ id: event.id })
+      else await expect(promise).rejects.toThrow()
+      expect(admission.afterCommit).toHaveBeenCalledTimes(tag === "COMMIT" ? 1 : 0)
+      expect(admission.afterRollback).toHaveBeenCalledTimes(tag === "ROLLBACK" ? 1 : 0)
+      expect(admission.uncertain).toHaveBeenCalledTimes(tag === "unknown" || tag === "throw" ? 1 : 0)
+      if (tag === "unknown" || tag === "throw") expect(client.release).toHaveBeenCalledWith(expect.any(Error))
+    } finally { guard.mockRestore(); contextGuard.mockRestore(); append.mockRestore() }
+  })
 })
 function assertDenseBindings(calls: Array<{ sql: string; values?: readonly unknown[] }>) {
   for (const call of calls) {
@@ -124,20 +271,6 @@ function interruptedStepFixture(input: {
 }
 
 describe("PostgreSQL TurnEngine store", () => {
-  it("rolls back a committed-agenda model start without an actual one-use reopen proof", async () => {
-    const fixture = turnStartBudgetFixture({ budgetSnapshot: {} })
-    const store = createPgTurnEngineStore(fixture.pool)
-    await expect(store.appendEvent({
-      owner, id: "new-model-event", type: "model.started", itemId: null, correlationId: "step-b", causationId: "agenda-b",
-      idempotencyKey: "turn:turn-1:event:model-started:step-b", payload: { taskId: owner.taskId, provider: "fixture", model: "fixture" },
-    }, {
-      stepId: "step-b", ordinal: 1, attempt: 1, inputThroughSequence: 4n, consumedInputIds: ["steer-1"],
-      priorConsumedInputIds: ["root-input"], startEventId: "start-b",
-      committedAgenda: { eventId: "agenda-b", startEventId: "start-b", sequence: 5n, receiptJson: "{}" },
-    })).rejects.toMatchObject({ code: "persistence_conflict" })
-    expect(fixture.calls.map(call => call.sql)).toEqual(["BEGIN", "SELECT set_config($1, $2, true)", "ROLLBACK"])
-  })
-
   it("projects only the persisted root-owned terminal event and reuses its id on replay", async () => {
     const calls: Array<{ sql: string; values?: readonly unknown[] }> = []
     const events = new Map<string, Record<string, unknown>>()

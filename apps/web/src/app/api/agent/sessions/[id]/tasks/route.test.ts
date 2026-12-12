@@ -1,6 +1,11 @@
 import { Buffer } from "node:buffer"
 import { createHash } from "node:crypto"
 import { beforeEach, describe, expect, it, vi } from "vitest"
+import { AGENT_STREAM_SCHEMA_VERSION, parseTaskGraphSnapshot } from "@jobcopilot/agent-protocol"
+import { buildTaskGraphTaskLookupUrl, selectedTaskGraphIdentity } from "@/components/agent-workspace/v2/task-graph-plan-query"
+import { createTimelineState, selectTimelineItems, timelineReducer } from "@/components/agent-workspace/v2/timeline-reducer"
+import { redactStreamEventPayload, redactStreamValue } from "@/lib/agent/session/stream-redaction"
+import { redactTaskGraphTimelineContent } from "@/lib/task-graph-repair-display"
 import {
   TASK_GRAPH_FAILED_BRANCH_RECONCILIATION_SCHEMA_VERSION,
   TASK_GRAPH_FAILED_BRANCH_REPAIR_RELATION_SCHEMA_VERSION,
@@ -18,7 +23,7 @@ const mocks = vi.hoisted(() => {
       try { return await callback() } finally { tenantContext.userId = null }
     }),
     requireAuth: vi.fn(), sessionFindFirst: vi.fn(), taskFindMany: vi.fn(), graphFindFirst: vi.fn(), graphFindMany: vi.fn(),
-    agentEventFindMany: vi.fn(),
+    agentEventFindMany: vi.fn(), readObjective: vi.fn(),
   }
 })
 
@@ -31,8 +36,10 @@ vi.mock("@/lib/api-helpers", () => ({
 vi.mock("@/lib/db", () => ({ db: {
   agentSession: { findFirst: mocks.sessionFindFirst }, subAgentTask: { findMany: mocks.taskFindMany }, agentItem: { findFirst: mocks.graphFindFirst, findMany: mocks.graphFindMany },
   agentEvent: { findMany: mocks.agentEventFindMany },
+  $transaction: (callback: (tx: object) => unknown) => callback({}),
 } }))
 
+vi.mock("@/lib/agent/session/objective-verified-shortlist-source", () => ({ readCompletedObjectiveShortlist: mocks.readObjective }))
 vi.mock("@/lib/db/tenant-store", () => ({ runWithTenantContext: mocks.runWithTenantContext }))
 
 const params = { params: Promise.resolve({ id: "session_1" }) }
@@ -46,11 +53,74 @@ const receiptCodecs = {
   utf8ByteLength: (value: string) => Buffer.byteLength(value, "utf8"),
 }
 
+
+const locationPlanAt = "2026-08-31T00:00:00Z"
+const locationPlanScope = { id: "graph_1", sessionId: "session_1", turnId: "turn_1", taskId: "root-turn_1" }
+const scoutLocationCheck = { kind: "candidate_location_in", locations: ["cork", "dublin"] }
+
+function locationPlanItem(verificationVersion: 1 | 2, revision: number) {
+  const schemaVersion = `agent-harness.v2.task-graph-verification.v${verificationVersion}`
+  const current = verificationVersion === 2
+  const scoutId = current ? "subagent-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeea" : "subagent-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeec"
+  const analystId = current ? "subagent-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeeb" : "subagent-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeed"
+  // Worker taskGraphSnapshot output for a typed Scout and its dependent Analyst.
+  const content = { schemaVersion: "agent-harness.v2.task-graph", nodes: [{
+    key: "scout", taskId: scoutId, templateId: "scout", goal: "Find candidates", successCriteria: ["Return source evidence"],
+    dependsOn: [], depth: 1, verificationDisposition: "typed",
+    verification: { schemaVersion, role: "scout", criteria: [current
+      ? { id: "candidate-location", check: scoutLocationCheck }
+      : { id: "candidate-count", check: { kind: "candidate_count_gte", minimum: 1 } }] },
+  }, {
+    key: "analyst", taskId: analystId, templateId: "analyst", goal: "Analyze candidates", successCriteria: ["Return one finding"],
+    dependsOn: ["scout"], depth: 2, verificationDisposition: "typed",
+    verification: { schemaVersion, role: "analyst", criteria: [{ id: "finding-present", check: { kind: "finding_count_gte", minimum: 1 } }] },
+  }] }
+  return {
+    ...locationPlanScope, schemaVersion: AGENT_STREAM_SCHEMA_VERSION, stepId: "step-plan", type: "task_graph",
+    status: "streaming", phase: null, revision, content, startedAt: locationPlanAt, completedAt: null,
+    createdAt: locationPlanAt, updatedAt: locationPlanAt,
+  }
+}
+
+function publicLocationPlanDelta(item: ReturnType<typeof locationPlanItem>, sequence: number) {
+  const source = {
+    schemaVersion: AGENT_STREAM_SCHEMA_VERSION, id: `event-${sequence}`, type: "item.delta", actor: "worker",
+    sessionId: item.sessionId, turnId: item.turnId, itemId: item.id, taskId: item.content.nodes[0]!.taskId,
+    revision: item.revision, sequence: String(sequence),
+  }
+  const payload = { kind: "lifecycle", event: { type: "task.started", nodeKey: "scout" }, revision: item.revision, item }
+  return { ...source, payload: redactStreamEventPayload(source.type, payload, source) }
+}
+
+function refreshLocationPlanItem(item: ReturnType<typeof locationPlanItem>) {
+  return { ...item, content: redactTaskGraphTimelineContent(item.type, item.content, redactStreamValue) }
+}
+
+function locationPlanResult(role: "scout" | "analyst", criterionId: string) {
+  const evidence = [{ id: "private-evidence", kind: "job", ref: "private-job", source: "greenhouse" }]
+  const structuredResult = { schemaVersion: "agent-harness.v2.subagent.result", role, status: "completed", summary: "Private result",
+    ...(role === "scout" ? { candidates: [{ jobId: "private-job", source: "greenhouse", url: "https://jobs.example.invalid/role",
+      evidenceIds: ["private-evidence"] }] } : { findings: [{ jobId: "private-job", score: 8, evidenceIds: ["private-evidence"] }] }), evidence }
+  return { status: "completed", stepCount: 1, toolCallCount: 1, finalItemId: "private-final", finalText: "Private result",
+    structuredResult, taskGraphVerificationReport: {
+      verifierVersion: "agent-harness.v2.task-graph-verifier.v1", status: "passed", reasonCode: "criteria_met",
+      criteria: [{ criterionId, status: "passed", reasonCode: "criteria_met" }],
+      evidenceDigest: "a".repeat(64), resultDigest: "b".repeat(64),
+    } }
+}
+
+function currentPlanLookup(state: ReturnType<typeof createTimelineState>) {
+  const url = buildTaskGraphTaskLookupUrl(locationPlanScope.sessionId, selectTimelineItems(state), locationPlanScope.turnId)
+  if (!url) throw new Error("Expected an exact current plan lookup")
+  return new URL(url, "http://localhost").search
+}
+
 describe("agent task query API", () => {
   beforeEach(() => {
     vi.resetModules()
     mocks.requireAuth.mockReset(); mocks.sessionFindFirst.mockReset(); mocks.taskFindMany.mockReset(); mocks.graphFindFirst.mockReset(); mocks.graphFindMany.mockReset()
     mocks.agentEventFindMany.mockReset()
+    mocks.readObjective.mockReset().mockResolvedValue(null)
     mocks.runWithTenantContext.mockClear(); mocks.tenantContext.userId = null
     mocks.requireAuth.mockResolvedValue({ userId: "user_1" })
     mocks.sessionFindFirst.mockResolvedValue({ id: "session_1" })
@@ -179,6 +249,110 @@ describe("agent task query API", () => {
     for (const secret of ["child_1", "private-job", "private-evidence", "private-final", "private.example", "PRIVATE_MODEL_TEXT"]) {
       expect(serialized).not.toContain(secret)
     }
+  })
+
+  it("uses the same current location-aware plan in the public stream, refresh, and tenant-scoped task query", async () => {
+    const original = locationPlanItem(1, 5)
+    const replacement = locationPlanItem(2, 6)
+    const initial = createTimelineState(original.sessionId)
+    const before = timelineReducer(initial, { type: "hydrate", items: [refreshLocationPlanItem(original)] })
+    const originalQuery = currentPlanLookup(before)
+    expect(parseTaskGraphSnapshot(original.content)).not.toBeNull()
+    expect(parseTaskGraphSnapshot(replacement.content)).toBeNull()
+
+    // The replacement graph is also delivered by a Scout lifecycle event with the persisted revision.
+    const delta = publicLocationPlanDelta(replacement, 10)
+    const refreshedItem = refreshLocationPlanItem(replacement)
+    expect(delta.payload).toHaveProperty("item.content", refreshedItem.content)
+    expect(refreshedItem.content).toMatchObject({ nodes: [{ key: "scout" }, { key: "analyst", dependsOn: ["scout"] }] })
+    expect(JSON.stringify(delta.payload)).not.toMatch(/candidate_location_in|locations|dublin|verification/)
+    const live = timelineReducer(before, { type: "event", event: delta })
+    const replay = timelineReducer(live, { type: "event", event: publicLocationPlanDelta(original, 11) })
+    const refresh = timelineReducer(initial, { type: "hydrate", items: [refreshedItem] })
+    const identity = { sessionId: replacement.sessionId, turnId: replacement.turnId, rootTaskId: replacement.taskId,
+      graphItemId: replacement.id, revision: 6 }
+    expect(selectedTaskGraphIdentity(selectTimelineItems(live), replacement.sessionId, replacement.turnId)).toEqual(identity)
+    expect(currentPlanLookup(replay)).toBe(currentPlanLookup(refresh))
+
+    mocks.graphFindFirst.mockResolvedValue(replacement)
+    const { GET } = await import("./route")
+    const stale = await GET(request(originalQuery) as never, params)
+    expect(await stale.json()).toMatchObject({ tasks: [], planLedger: null })
+    expect(mocks.taskFindMany).not.toHaveBeenCalled()
+
+    const query = currentPlanLookup(refresh)
+    mocks.sessionFindFirst.mockResolvedValueOnce(null)
+    const foreign = await GET(request(query) as never, params)
+    expect(foreign.status).toBe(404)
+    expect(mocks.graphFindFirst).toHaveBeenCalledTimes(1)
+    expect(mocks.taskFindMany).not.toHaveBeenCalled()
+
+    const [scout, analyst] = replacement.content.nodes
+    const scope = { sessionId: identity.sessionId, turnId: identity.turnId, rootTaskId: identity.rootTaskId }
+    const task = { ...scope, parentTaskId: identity.rootTaskId, path: "0", confidence: null,
+      failureReason: null, result: null, createdAt: new Date(locationPlanAt), updatedAt: new Date(locationPlanAt) }
+    const scoutRow = { ...task, id: scout!.taskId, role: "scout", taskType: "job_discovery",
+      goal: scout!.goal, status: "completed", result: locationPlanResult("scout", "candidate-location") }
+    const analystRow = { ...task, id: analyst!.taskId, role: "analyst", taskType: "job_analysis",
+      goal: analyst!.goal, status: "completed", result: locationPlanResult("analyst", "finding-present") }
+    mocks.taskFindMany.mockResolvedValueOnce([scoutRow, analystRow])
+    const exact = await GET(request(query) as never, params)
+    const body = await exact.json()
+    expect(mocks.runWithTenantContext).toHaveBeenLastCalledWith("user_1", expect.any(Function))
+    expect(mocks.taskFindMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: { ...scope, id: { in: [identity.rootTaskId, scout!.taskId, analyst!.taskId] } },
+    }))
+    expect(body.planLedger).toMatchObject({ identity, projection: { revision: 6, nodes: [
+      { key: "scout", status: "completed" },
+      { key: "analyst", status: "completed", dependencies: [{ key: "scout", status: "completed" }] },
+    ] } })
+    const summary = body.planLedger.verificationSummary
+    expect(summary).toEqual({ schemaVersion: 2, nodes: [
+      { status: "passed", checks: [{ kind: "candidate_location_in", status: "passed" }], totalCount: 1, passedCount: 1, failedCount: 0, unverifiedCount: 0 },
+      { status: "passed", checks: [{ kind: "finding_count_gte", minimum: 1, status: "passed" }], totalCount: 1, passedCount: 1, failedCount: 0, unverifiedCount: 0 },
+    ] })
+    expect(JSON.stringify(summary)).not.toMatch(/candidate-location|locations|dublin|criterionId|taskId|Digest|private/)
+
+    mocks.taskFindMany.mockResolvedValueOnce([
+      { ...scoutRow, result: locationPlanResult("scout", "expired-criterion") },
+      { ...analystRow, result: null },
+    ])
+    const unproved = await GET(request(query) as never, params)
+    expect(await unproved.json()).toMatchObject({ planLedger: { identity, verificationSummary: {
+      schemaVersion: 2, nodes: [{ status: "unavailable" }, { status: "unavailable" }],
+    } } })
+
+    mocks.graphFindMany.mockResolvedValueOnce([replacement])
+    const legacy = new URLSearchParams(query)
+    for (const key of ["graphItemId", "graphTurnId", "rootTaskId"]) legacy.delete(key)
+    const legacyResponse = await GET(request(`?${legacy}`) as never, params)
+    expect(await legacyResponse.json()).toMatchObject({ tasks: [], planLedger: null })
+    expect(mocks.taskFindMany).toHaveBeenCalledTimes(2)
+  })
+
+  it.each([
+    { name: "noncanonical order", node: 0, check: { ...scoutLocationCheck, locations: ["dublin", "cork"] } },
+    { name: "unnormalized location", node: 0, check: { ...scoutLocationCheck, locations: ["Dublin"] } },
+    { name: "duplicate location", node: 0, check: { ...scoutLocationCheck, locations: ["dublin", "dublin"] } },
+    { name: "sparse locations", node: 0, check: { ...scoutLocationCheck, locations: new Array<string>(1) } },
+    { name: "over-limit locations", node: 0, check: { ...scoutLocationCheck, locations: ["界".repeat(43)] } },
+    { name: "private extra fields", node: 0, check: { ...scoutLocationCheck, internalEvidence: "private" } },
+    { name: "location on an Analyst", node: 1, check: scoutLocationCheck },
+  ])("rejects a v2 plan with $name on all three read surfaces", async ({ node, check }) => {
+    const replacement = locationPlanItem(2, 6)
+    replacement.content.nodes[node]!.verification.criteria = [{ id: "candidate-location", check }]
+    expect(refreshLocationPlanItem(replacement).content).toBeNull()
+    expect(publicLocationPlanDelta(replacement, 10).payload).toHaveProperty("item.content", "[REDACTED]")
+
+    mocks.graphFindFirst.mockResolvedValueOnce(replacement)
+    const ids = [locationPlanScope.taskId, ...replacement.content.nodes.map(item => item.taskId)]
+    const query = new URLSearchParams({ graphItemId: locationPlanScope.id, graphTurnId: locationPlanScope.turnId,
+      rootTaskId: locationPlanScope.taskId, graphRevision: "6" })
+    for (const id of ids) query.append("taskId", id)
+    const { GET } = await import("./route")
+    const response = await GET(request(`?${query}`) as never, params)
+    expect(await response.json()).toMatchObject({ tasks: [], planLedger: null })
+    expect(mocks.taskFindMany).not.toHaveBeenCalled()
   })
 
   it("adds only the current identified failed-branch display projection", async () => {
@@ -435,6 +609,40 @@ describe("agent task query API", () => {
     expect(mocks.taskFindMany).toHaveBeenCalledWith(expect.objectContaining({
       where: { sessionId: "session_1", turnId: "turn_repair", rootTaskId: "root_1", id: { in: ["root_1", "target_task", "repair_task"] } },
     }))
+  })
+
+
+  it("projects the completed Objective shortlist from the exact read under the authenticated tenant", async () => {
+    const graphId = "task-graph-" + createHash("sha256").update("root_objective").digest("hex")
+    const graph = {
+      id: graphId, sessionId: "session_1", turnId: "turn_objective", taskId: "root_objective", revision: 3,
+      content: { schemaVersion: "agent-harness.v2.task-graph", nodes: [
+        { key: "scout", templateId: "scout", goal: "Find", successCriteria: ["Verify"], dependsOn: [], depth: 1, taskId: "scout_objective" },
+      ] },
+    }
+    const root = { id: graph.taskId, sessionId: graph.sessionId, turnId: graph.turnId, rootTaskId: graph.taskId, parentTaskId: null,
+      role: "orchestrator", taskType: "root", status: "completed", path: "/", goal: "Find and assess", confidence: null,
+      failureReason: null, result: { status: "completed", finalItemId: "final_objective", private: "PRIVATE_PROOF" },
+      createdAt: new Date(0), updatedAt: new Date(0) }
+    const shortlist = { schemaVersion: 1, status: "completed", failures: [], items: [
+      { jobId: "job_1", score: 9, evidenceIds: ["read:job:job_1"] },
+      { jobId: "job_2", score: 8, evidenceIds: ["read:job:job_2"] },
+    ] }
+    mocks.graphFindFirst.mockResolvedValueOnce(graph)
+    mocks.taskFindMany.mockResolvedValueOnce([root])
+    mocks.readObjective.mockImplementationOnce(async () => {
+      expect(mocks.tenantContext.userId).toBe("user_1")
+      return shortlist
+    })
+    const { GET } = await import("./route")
+    const url = "?taskId=root_objective&taskId=scout_objective&graphItemId=" + graphId + "&graphTurnId=turn_objective&rootTaskId=root_objective&graphRevision=3"
+    const response = await GET(request(url) as never, params)
+    const data = await response.json()
+    expect(mocks.readObjective).toHaveBeenCalledWith({}, "user_1", {
+      sessionId: "session_1", sourceTurnId: "turn_objective", rootTaskId: "root_objective", graphItemId: graphId, graphRevision: 3,
+    })
+    expect(data.discoveryShortlist.result).toEqual(shortlist)
+    expect(JSON.stringify(data)).not.toContain("PRIVATE_PROOF")
   })
 
   it("projects only the durable owner-scoped discovery shortlist in completed, partial, and failed states", async () => {

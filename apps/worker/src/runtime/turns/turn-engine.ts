@@ -2,7 +2,9 @@ import { TurnLeaseError, type TurnLease } from "./lease.js"
 import { executionOwnerFence } from "../execution-owner.js"
 import { runTurnExecutionLoop } from "./turn-execution-loop.js"
 import type { TurnExecutionIdentity, TurnExecutionOptions, TurnExecutionStore } from "./turn-execution-types.js"
-import type { TurnEngineOptions, TurnEngineResult, TurnEngineStep } from "./turn-engine-types.js"
+import type { TurnEngineOptions, TurnEngineResult } from "./turn-engine-types.js"
+import { readCommittedAgendaRetirement } from "./turn-committed-agenda-supersession.js"
+import { carryAgendaContextBinding } from "./turn-agenda-context-binding.js"
 
 /** Root compatibility wrapper. The shared loop is deliberately lease-free. */
 export class TurnEngine {
@@ -17,7 +19,7 @@ export class TurnEngine {
       ...this.options,
       rootContextInputId: this.options.rootInputId,
       identity,
-      store: bindStore(this.options.store, this.options.resume?.preAgendaStep),
+      store: bindStore(this.options.store, this.options.resume?.preAgendaStep, this.options.resume?.retiredAgendaStep),
       contextBuilder: bindContextBuilder(this.options, identity),
       preflightDiscoveryPersonaMemory: this.options.preflightDiscoveryPersonaMemory ?? this.options.contextBuilder.preflightDiscoveryPersonaMemory,
       signalError: () => new TurnLeaseError("lease_lost", "Turn execution stopped after lease loss"),
@@ -26,12 +28,21 @@ export class TurnEngine {
   }
 }
 
-function bindStore(store: TurnEngineOptions["store"], proof: NonNullable<TurnEngineOptions["resume"]>["preAgendaStep"]): TurnExecutionStore {
-  let agendaAdmission: TurnEngineStep["agendaSuccessor" | "ordinaryAgenda"]
-  return {
+function bindStore(store: TurnEngineOptions["store"], proof: NonNullable<TurnEngineOptions["resume"]>["preAgendaStep"],
+  retiredProof: NonNullable<TurnEngineOptions["resume"]>["retiredAgendaStep"]): TurnExecutionStore {
+  let admissionState: "pending" | "in_flight" | "admitted" | "rejected" = proof ? "pending" : "admitted"
+  let retiredAdmissionState: "pending" | "in_flight" | "admitted" | "consumed" | "rejected" = retiredProof ? "pending" : "admitted"
+  let retiredStepId: string | undefined
+  const bound: TurnExecutionStore & { retirePreAgendaStep?: (input: { identity: TurnExecutionIdentity; proof: NonNullable<typeof proof> }) => Promise<Error | undefined> } = {
+    ...(store.retirePreAgendaStep ? { retirePreAgendaStep: async (input: { identity: TurnExecutionIdentity; proof: NonNullable<typeof proof> }) => {
+      const result = await store.retirePreAgendaStep!({ owner: input.identity, proof: input.proof })
+      const receipt = readCommittedAgendaRetirement(result)
+      if (proof && input.proof === proof && receipt?.stepId === proof.stepId && receipt.agendaEventId === proof.committedAgenda.eventId) admissionState = "admitted"
+      return result
+    } } : {}),
     startStep: async (input) => {
       const step = await store.startStep({ ...withoutIdentity(input), owner: input.identity })
-      agendaAdmission = step.agendaSuccessor ?? step.ordinaryAgenda
+      if (retiredProof && input.retiredAgendaStep === retiredProof) { retiredStepId = step.id; retiredAdmissionState = "admitted" }
       return step
     },
     updateStep: (input) => store.updateStep({ ...withoutIdentity(input), owner: input.identity }),
@@ -59,18 +70,55 @@ function bindStore(store: TurnEngineOptions["store"], proof: NonNullable<TurnEng
     } : undefined,
     createItem: (input) => store.createItem({ ...withoutIdentity(input), owner: input.identity }),
     updateItem: (input) => store.updateItem({ ...withoutIdentity(input), owner: input.identity }),
-    appendEvent: (input) => {
+    appendEvent: async (input) => {
       const event = { ...withoutIdentity(input), owner: input.identity }
-      if (input.type !== "model.started") return store.appendEvent(event)
-      if (agendaAdmission && input.correlationId === agendaAdmission.stepId) return store.appendEvent(event, agendaAdmission)
-      return proof?.committedAgenda && input.correlationId === proof.stepId ? store.appendEvent(event, proof) : store.appendEvent(event)
+      carryAgendaContextBinding(input, event)
+      if (input.type === "model.started" && retiredProof && (retiredAdmissionState === "pending" || input.correlationId === retiredStepId
+        || input.idempotencyKey === `turn:${input.identity.turnId}:event:model-started:${retiredStepId}`)) {
+        if (retiredAdmissionState !== "admitted") throw new Error("retired_agenda_model_admission_unavailable")
+        retiredAdmissionState = "in_flight"
+        try {
+          const result = await store.appendEvent(event, retiredProof)
+          retiredAdmissionState = "consumed"
+          return result
+        } catch (error: unknown) {
+          retiredAdmissionState = error instanceof Error && error.message === "retired_agenda_model_start_rolled_back" ? "admitted" : "rejected"
+          throw error
+        }
+      }
+      if (input.type === "model.started" && proof && admissionState === "admitted"
+        && (input.correlationId === proof.stepId || input.idempotencyKey === `turn:${input.identity.turnId}:event:model-started:${proof.stepId}`)) {
+        throw new Error("pre_agenda_model_admission_unavailable")
+      }
+      if (input.type === "model.started" && admissionState !== "admitted") {
+        if (admissionState !== "pending" || !proof) throw new Error("pre_agenda_model_admission_unavailable")
+        admissionState = "in_flight"
+        try {
+          const result = await store.appendEvent(event, proof)
+          admissionState = "admitted"
+          return result
+        } catch (error: unknown) {
+          admissionState = "rejected"
+          throw error
+        }
+      }
+      return store.appendEvent(event)
     },
-    appendEvents: store.appendEvents ? (inputs) => store.appendEvents!(inputs.map(input => ({ ...withoutIdentity(input), owner: input.identity }))) : undefined,
+    appendEvents: store.appendEvents ? (inputs) => store.appendEvents!(inputs.map(input => {
+      const event = { ...withoutIdentity(input), owner: input.identity }
+      carryAgendaContextBinding(input, event)
+      return event
+    })) : undefined,
+    recordProviderResultUnknown: store.recordProviderResultUnknown ? input => {
+      if (input.identity.kind !== "turn" || input.identity.taskId !== input.identity.rootTaskId) throw new TurnLeaseError("lease_lost", "Provider result recovery is root-only")
+      return store.recordProviderResultUnknown!({ ...withoutIdentity(input), owner: input.identity })
+    } : undefined,
     recordFinalResponse: store.recordFinalResponse ? (input) => {
       if (input.identity.kind !== "turn") throw new TurnLeaseError("lease_lost", "Child execution cannot persist a Turn final response")
       return store.recordFinalResponse!({ ...withoutIdentity(input), owner: input.identity })
     } : undefined,
   }
+  return bound
 }
 
 type BoundContextBuilder = TurnExecutionOptions["contextBuilder"] & {
@@ -89,7 +137,7 @@ function bindContextBuilder(options: TurnEngineOptions, identity: TurnExecutionI
       rootInputId,
       rootContextInputId,
       taskId,
-      ...(stepId === options.resume?.preAgendaStep?.stepId && !options.resume?.preAgendaStep?.pendingSuccessorSteer ? { mode: "retry" as const } : {}),
+      ...(stepId === options.resume?.preAgendaStep?.stepId || stepId === options.resume?.retiredAgendaStep?.successor?.stepId ? { mode: "retry" as const } : {}),
       lease: { ownerId: options.lease.ownerId, leaseVersion: options.lease.leaseVersion, now },
       now,
       steeringMarkerContext,

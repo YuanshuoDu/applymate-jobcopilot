@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest"
 import type pg from "pg"
 
-import { createCanonicalExecutionProjection } from "./canonical-execution-projection.js"
+import { createCanonicalExecutionProjection, finishCanonicalTurnProjections } from "./canonical-execution-projection.js"
 
 type Call = { readonly sql: string; readonly params?: readonly unknown[] }
 
@@ -24,6 +24,23 @@ function fakePool(options: { rowCount?: number | null; failOnUpdate?: boolean; s
 }
 
 const identity = { userId: "user-1", sessionId: "session-1", turnId: "turn-1" }
+
+describe("canonical terminal projection fanout", () => {
+  it("finishes both projections with the same exact owner and unknown result", async () => {
+    const execution = { finish: vi.fn(async () => undefined) }
+    const session = { finish: vi.fn(async () => undefined) }
+    const result = { status: "failed" as const, errorCode: "provider_result_unknown" }
+    await finishCanonicalTurnProjections(execution, session, identity, result)
+    expect(execution.finish).toHaveBeenCalledWith({ ...identity, result })
+    expect(session.finish).toHaveBeenCalledWith({ ...identity, result })
+  })
+
+  it("does not require an optional execution projection", async () => {
+    const session = { finish: vi.fn(async () => undefined) }
+    await finishCanonicalTurnProjections(undefined, session, identity, { status: "failed" })
+    expect(session.finish).toHaveBeenCalledOnce()
+  })
+})
 
 function update(fake: ReturnType<typeof fakePool>): Call {
   const call = fake.calls.find(item => item.sql.startsWith("UPDATE"))
