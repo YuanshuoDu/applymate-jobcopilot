@@ -1,5 +1,7 @@
 import { Pool } from "pg"
 import { createCanonicalTurnRuntime } from "../runtime/canonical-turn-runtime.ts"
+import { loadCanonicalTurnState } from "../runtime/canonical-turn-state.ts"
+import { createPgTurnEngineStore } from "../runtime/turns/turn-engine-store.ts"
 import { ROOT_CHILD_STEP_BUDGET_ENABLED_ENV } from "../runtime/turns/turn-engine-root-step-reservations.ts"
 import { createProductionChildExecutor } from "../runtime/subagents/production-child-runtime.ts"
 import { createPgTaskGraphCommandPort } from "../runtime/subagents/pg-task-graph-command-port.ts"
@@ -17,6 +19,75 @@ const workerTwoRuntimeTimeoutMs = 360_000
 const noOpProjection = { start: async () => undefined, finish: async () => undefined }
 const io = createProcessFixtureIO()
 const { say, waitForCommand } = io
+const resumeDiagnostics = mode === "worker-two" && process.env.AGENT_ROOT_BUDGET_WAIT_RESUME_TEST_DIAGNOSTICS === "1"
+const SAFE_RESUME_FAILURES = new Map([
+  ["root_budget_wait_all_terminal_evidence_unavailable", "all_terminal_evidence"], ["root_budget_wait_child_pending", "child_pending"],
+  ["root_budget_wait_continuation_missing", "continuation_missing"], ["root_budget_wait_anchor_missing", "anchor_missing"],
+  ["root_budget_wait_turn_fenced", "turn_fenced"], ["root_budget_wait_root_fenced", "root_fenced"],
+  ["root_budget_wait_lease_expired", "lease_expired"], ["root_budget_wait_outstanding_ambiguous", "wait_ambiguous"],
+  ["root_budget_wait_outstanding_invalid", "wait_invalid"], ["root_budget_wait_step_started_missing", "step_start_missing"],
+  ["root_budget_wait_candidate_input_invalid", "candidate_input"], ["root_budget_wait_candidate_identity_invalid", "candidate_identity"],
+  ["root_budget_wait_candidate_wait_invalid", "candidate_wait"], ["root_budget_wait_step_invalid", "candidate_step"],
+  ["root_budget_wait_candidate_consumed", "candidate_consumed"], ["root_budget_wait_candidate_ordinal_invalid", "candidate_ordinal"],
+  ["root_budget_wait_candidate_insert_conflict", "candidate_insert"], ["root_budget_wait_candidate_outcome_invalid", "candidate_outcome"],
+  ["root_budget_wait_candidate_started_cause_mismatch", "candidate_cause"], ["root_budget_wait_remaining_steps_invalid", "remaining_steps"],
+  ["root_budget_wait_context_invalid", "context_invalid"], ["root_budget_wait_binding_scope_invalid", "binding_scope"],
+  ["root_budget_wait_candidate_fence_invalid", "candidate_fence"], ["root_budget_wait_binding_outcome_invalid", "binding_outcome"],
+  ["root_budget_wait_context_mismatch", "context_mismatch"], ["root_budget_wait_binding_replay_mismatch", "binding_replay"],
+  ["root_budget_wait_binding_already_consumed", "binding_consumed"], ["root_budget_wait_binding_insert_conflict", "binding_insert"],
+  ["root_budget_wait_consume_conflict", "consume_conflict"], ["root_budget_wait_step_complete_conflict", "wait_step_complete"],
+  ["root_budget_wait_candidate_start_conflict", "candidate_start"], ["root_budget_wait_step_intent_invalid", "step_intent"],
+  ["root_budget_wait_session_fenced", "session_fenced"], ["root_budget_wait_step_corrupt", "step_corrupt"],
+  ["root_budget_wait_stopped", "wait_stopped"], ["root_budget_wait_deadline_scope_invalid", "deadline_scope"],
+  ["root_budget_wait_deadline_invalid", "deadline_invalid"], ["root_budget_wait_target_deadline_unresolved", "target_deadline"],
+  ["root_budget_wait_target_limit", "target_limit"], ["root_budget_wait_step_replay_conflict", "step_replay"],
+  ["root_budget_wait_step_ordinal_conflict", "step_ordinal"], ["root_budget_wait_cause_missing", "cause_missing"],
+  ["root_budget_wait_step_insert_conflict", "step_insert"], ["root_budget_wait_manifest_invalid", "manifest_invalid"],
+  ["root_budget_wait_insert_conflict", "wait_insert"], ["root_budget_terminal_projection_unavailable", "terminal_projection"],
+  ["root_budget_terminal_step_insert_conflict", "terminal_step_insert"], ["root_budget_terminal_step_start_write_failed", "terminal_step_start"],
+  ["root_budget_terminal_step_replay_mismatch", "terminal_step_replay"], ["root_budget_terminal_unknown_result", "terminal_unknown_result"],
+  ["root_budget_terminal_input_fence_invalid", "terminal_input_fence"],
+])
+function resumeStage(stage) { if (resumeDiagnostics) say(`ROOT_WAIT_POST_PROOF_STAGE ${stage}`) }
+function resumeFailure(error) {
+  if (!resumeDiagnostics) return
+  say(`ROOT_WAIT_POST_PROOF_FAILURE ${error instanceof Error ? SAFE_RESUME_FAILURES.get(error.message) ?? "other" : "other"}`)
+}
+function observedRootWaitStore(pool, terminalGuard, storeOptions, baseFactory) {
+  const store = baseFactory ? baseFactory(pool, terminalGuard, storeOptions) : createPgTurnEngineStore(pool, terminalGuard, storeOptions)
+  if (!resumeDiagnostics) return store
+  return {
+    ...store,
+    ...(typeof store.startRootTerminalEvaluation === "function" ? { async startRootTerminalEvaluation(input) {
+      resumeStage("terminal_evaluation_entered")
+      try {
+        const result = await store.startRootTerminalEvaluation(input)
+        resumeStage(result.kind === "started" ? "terminal_evaluation_returned_started" : "terminal_evaluation_returned_not_applicable")
+        return result
+      } catch (error) { resumeFailure(error); throw error }
+    } } : {}),
+    ...(typeof store.startRootStepOrWait === "function" ? { async startRootStepOrWait(input) {
+      resumeStage("root_step_or_wait_entered")
+      try {
+        const result = await store.startRootStepOrWait(input)
+        const kinds = new Set(["waiting", "wake_candidate_required", "candidate_replay_required", "terminal_recheck_required", "started"])
+        const kind = kinds.has(result.kind) ? result.kind : "other"
+        resumeStage(`root_step_or_wait_returned_${kind}`)
+        return result
+      } catch (error) { resumeFailure(error); throw error }
+    } } : {}),
+    ...(typeof store.startRootBudgetWakeCandidate === "function" ? { async startRootBudgetWakeCandidate(input) {
+      resumeStage("wake_candidate_entered")
+      try { const result = await store.startRootBudgetWakeCandidate(input); resumeStage("wake_candidate_returned"); return result }
+      catch (error) { resumeFailure(error); throw error }
+    } } : {}),
+    ...(typeof store.bindRootBudgetWakeCandidate === "function" ? { async bindRootBudgetWakeCandidate(input) {
+      resumeStage("wake_binding_entered")
+      try { const result = await store.bindRootBudgetWakeCandidate(input); resumeStage("wake_binding_returned"); return result }
+      catch (error) { resumeFailure(error); throw error }
+    } } : {}),
+  }
+}
 const scoutVerification = { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "scout",
   criteria: [{ id: "candidate-count", check: { kind: "candidate_count_gte", minimum: 1 } }] }
 if (!validateTaskGraphVerificationContract(scoutVerification, "scout").ok) throw new Error("root_budget_scout_verification_invalid")
@@ -83,7 +154,21 @@ async function startFixtureRuntime(workerId, productionFlags, runtimeOptions, bo
       })
     },
     createCanonicalTurnRuntime(runtimePool, productionOptions) {
-      return createCanonicalTurnRuntime(runtimePool, { ...runtimeOptions, ...productionOptions })
+      const merged = { ...runtimeOptions, ...productionOptions }
+      if (resumeDiagnostics) {
+        const baseStateLoader = merged.stateLoader ?? loadCanonicalTurnState
+        merged.stateLoader = async (targetPool, lease, now, options) => {
+          resumeStage("state_load_entered")
+          try { const state = await baseStateLoader(targetPool, lease, now, options); resumeStage("state_load_returned"); return state }
+          catch (error) { resumeFailure(error); throw error }
+        }
+        const baseStoreFactory = merged.turnEngineStoreFactory
+        merged.turnEngineStoreFactory = function (targetPool, terminalGuard, storeOptions) {
+          const factory = baseStoreFactory ? (...args) => baseStoreFactory.call(this, ...args) : undefined
+          return observedRootWaitStore(targetPool, terminalGuard, storeOptions, factory)
+        }
+      }
+      return createCanonicalTurnRuntime(runtimePool, merged)
     },
     createWorkerUsageAuthorizer() { return authorizeUsage },
     createCanonicalExecutionProjection() { return noOpProjection },
@@ -244,7 +329,8 @@ async function workerTwo() {
     taskGraphPlanningEnabled: true, childExecutionEnabled: true, coordinationEnabled: true, consumeWaitOutcomes: true, canonicalAutomationEnabled: false,
   }, {
     modelRuntimeFactory() {
-      return {
+      resumeStage("model_runtime_factory_entered")
+      const runtime = {
         adapter: fixtureModelAdapter("root-budget-worker-two-model", async function* (request) {
           modelCalls += 1
           say(`ROOT_EVALUATION_MODEL_REQUEST ${modelCalls}`)
@@ -256,6 +342,8 @@ async function workerTwo() {
         }),
         registry: {}, candidates: [],
       }
+      resumeStage("model_runtime_factory_returned")
+      return runtime
     },
     taskGraphCommandPort: createPgTaskGraphCommandPort(pool),
     taskGraphTemplates: TASK_GRAPH_TEMPLATES,

@@ -222,6 +222,24 @@ const SAFE_ROOT_BUDGET_WAIT_RESUME_GATE_STAGES = new Set([
   "resume_capability_missing", "root_step_pair_missing", "prior_root_step_invalid", "prior_close_missing",
   "proof_started", "proof_accepted", "proof_rejected",
 ])
+const SAFE_ROOT_WAIT_POST_PROOF_STAGES = new Set([
+  "state_load_entered", "state_load_returned", "model_runtime_factory_entered", "model_runtime_factory_returned",
+  "terminal_evaluation_entered", "terminal_evaluation_returned_started", "terminal_evaluation_returned_not_applicable",
+  "root_step_or_wait_entered", "root_step_or_wait_returned_waiting", "root_step_or_wait_returned_wake_candidate_required",
+  "root_step_or_wait_returned_candidate_replay_required", "root_step_or_wait_returned_terminal_recheck_required",
+  "root_step_or_wait_returned_started", "root_step_or_wait_returned_other", "wake_candidate_entered", "wake_candidate_returned",
+  "wake_binding_entered", "wake_binding_returned",
+])
+const SAFE_ROOT_WAIT_POST_PROOF_FAILURES = new Set([
+  "all_terminal_evidence", "child_pending", "continuation_missing", "anchor_missing", "turn_fenced", "root_fenced", "lease_expired",
+  "wait_ambiguous", "wait_invalid", "step_start_missing", "candidate_input", "candidate_identity", "candidate_wait", "candidate_step",
+  "candidate_consumed", "candidate_ordinal", "candidate_insert", "candidate_outcome", "candidate_cause", "remaining_steps",
+  "context_invalid", "binding_scope", "candidate_fence", "binding_outcome", "context_mismatch", "binding_replay", "binding_consumed",
+  "binding_insert", "consume_conflict", "wait_step_complete", "candidate_start", "step_intent", "session_fenced", "step_corrupt",
+  "wait_stopped", "deadline_scope", "deadline_invalid", "target_deadline", "target_limit", "step_replay", "step_ordinal", "cause_missing",
+  "step_insert", "manifest_invalid", "wait_insert", "terminal_projection", "terminal_step_insert", "terminal_step_start",
+  "terminal_step_replay", "terminal_unknown_result", "terminal_input_fence", "other",
+])
 
 function safeRootBudgetWaitResumeFailureStage(errors: readonly string[]): string {
   const marker = errors.find(line => line.startsWith("ROOT_WAIT_RESUME_PROOF_STAGE "))
@@ -248,6 +266,21 @@ function safeFixtureProgress(output: readonly string[]): string {
   return stages.slice(-8).join(">") || "none"
 }
 
+function safeRootWaitPostProofStages(output: readonly string[]): string {
+  const stages = output.flatMap(line => {
+    const marker = /^ROOT_WAIT_POST_PROOF_STAGE ([a-z_]+)$/.exec(line)
+    return marker ? [SAFE_ROOT_WAIT_POST_PROOF_STAGES.has(marker[1]!) ? marker[1]! : "unavailable"] : []
+  })
+  return stages.slice(-12).join(">") || "none"
+}
+
+function safeRootWaitPostProofFailure(output: readonly string[]): string {
+  const marker = output.filter(line => line.startsWith("ROOT_WAIT_POST_PROOF_FAILURE ")).at(-1)
+  if (!marker) return "none"
+  const category = /^ROOT_WAIT_POST_PROOF_FAILURE ([a-z_]+)$/.exec(marker)?.[1]
+  return category && SAFE_ROOT_WAIT_POST_PROOF_FAILURES.has(category) ? category : "unavailable"
+}
+
 function safeFixturePhase(progress: string): string {
   if (progress.includes("root_turn_completed")) return "completed"
   if (progress.includes("root_wait_context_verified")) return "post_restart_evaluation"
@@ -271,9 +304,12 @@ function safeFixtureErrorCategory(errors: readonly string[]): string {
 
 function fixtureFailureDiagnostic(child: FixtureDiagnosticSource): string {
   const stages = safeFixtureProgress(child.output)
-  return `phase=${safeFixturePhase(stages)}; stages=${stages}; category=${safeFixtureErrorCategory(child.errors)}`
+  const base = `phase=${safeFixturePhase(stages)}; stages=${stages}; category=${safeFixtureErrorCategory(child.errors)}`
     + `; resumeGateStage=${safeRootBudgetWaitResumeGateStage(child.errors)}`
     + `; resumeProofStage=${safeRootBudgetWaitResumeFailureStage(child.errors)}; stderrLines=${child.errors.length}`
+  const postProofStages = safeRootWaitPostProofStages(child.output), postProofFailure = safeRootWaitPostProofFailure(child.output)
+  return postProofStages === "none" && postProofFailure === "none" ? base
+    : `${base}; postProofStages=${postProofStages}; postProofFailure=${postProofFailure}`
 }
 
 function safeWorkerOneWaitFailureCategory(error: unknown): "timeout" | "worker_exit" | "other" {
@@ -922,6 +958,18 @@ describe("Root budget disposable queue pause ownership", () => {
     expect(diagnostic).toBe("phase=root_plan; stages=worker_ready_one>root_plan_model_request_1; category=wait_resolver; resumeGateStage=proof_rejected; resumeProofStage=wait_anchor; stderrLines=6")
     expect(diagnostic).not.toContain("private-id")
     expect(diagnostic).not.toContain("private stderr")
+    const postProof = fixtureFailureDiagnostic({
+      output: ["ROOT_WAIT_POST_PROOF_STAGE state_load_entered", "ROOT_WAIT_POST_PROOF_STAGE state_load_returned",
+        "ROOT_WAIT_POST_PROOF_STAGE root_step_or_wait_entered", "ROOT_WAIT_POST_PROOF_STAGE unknownstage",
+        "ROOT_WAIT_POST_PROOF_STAGE private-id", "ROOT_WAIT_POST_PROOF_FAILURE continuation_missing"],
+      errors: [],
+    })
+    expect(postProof).toContain("postProofStages=state_load_entered>state_load_returned>root_step_or_wait_entered>unavailable")
+    expect(postProof).toContain("postProofFailure=continuation_missing")
+    expect(postProof).not.toContain("private-id")
+    const unknownPostProofFailure = fixtureFailureDiagnostic({ output: ["ROOT_WAIT_POST_PROOF_FAILURE private-error-id"], errors: [] })
+    expect(unknownPostProofFailure).toContain("postProofFailure=unavailable")
+    expect(unknownPostProofFailure).not.toContain("private-error-id")
     expect(rootBudgetPlanFailureCategory(new Error("root_child_step_reservation_history_invalid"))).toBe("reservation_history")
     expect(rootBudgetPlanFailureCategory(Object.assign(new Error("private message"), { code: "task_graph_continuation_budget_required" })))
       .toBe("continuation_budget")
