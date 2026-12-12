@@ -34,6 +34,8 @@ const discoveryScoutGoal = "Find the owner-scoped fixture job"
 const discoveryAnalystGoal = "Score the restored owner-scoped fixture job"
 const discoveryPlanCallId = "p3-process-restart-discovery-plan"
 const discoveryWaitCallId = "p3-process-restart-discovery-wait-call"
+const discoveryRecoveryWaitCallId = "p3-process-restart-discovery-recovery-wait-call"
+const discoveryRecoveryWaitKey = "p3-process-restart-discovery-recovery-wait"
 const discoveryAnalystPlanCallId = "p3-process-restart-discovery-analyst-plan"
 const discoveryAnalystWaitCallId = "p3-process-restart-discovery-analyst-wait"
 const discoveryFinalMarker = "p3-process-restart-discovery-shortlist-ready"
@@ -58,6 +60,7 @@ const TURN_WORKER_ERROR_DIAGNOSTIC_CODES = new Set(["ECONNRESET", "ECONNREFUSED"
 const TURN_STATUS_ALLOWLIST = new Set(["queued", "in_progress", "waiting_for_dependency", "waiting_for_approval", "waiting_for_user", "completed", "interrupted", "failed", "cancelled"])
 const STEP_STATUS_ALLOWLIST = new Set(["completed", "failed", "interrupted", "waiting_for_tool", "waiting_for_approval", "waiting_for_user"])
 const ROOT_TASK_STATUS_ALLOWLIST = new Set(["queued", "running", "retrying", "waiting", "waiting_for_user", "completed", "failed", "interrupted", "cancelled", "closed"])
+const TASK_GRAPH_NODE_STATUS_ALLOWLIST = new Set(["queued", "running", "retrying", "waiting", "waiting_for_user", "completed", "failed", "interrupted", "cancelled", "closed"])
 const ITEM_LIFECYCLE_STATUS_ALLOWLIST = new Set(["started", "completed", "failed", "cancelled"])
 const TOOL_CALL_STATUS_ALLOWLIST = new Set(["started", "completed", "failed", "interrupted"])
 const WAIT_OUTPUT_STATUS_ALLOWLIST = new Set(["waiting", "ready", "timed_out"])
@@ -72,7 +75,8 @@ const STEP_ERROR_CLASS_BY_CODE = new Map([
 const RESTORED_GRAPH_GUARD_MARKERS = new Set([
   "snapshot_not_restored", "source_node_not_restored", "summary_node_not_restored", "other_node_not_restored",
   "wait_result_missing", "source_verification_not_restored", "summary_verification_not_restored",
-  "source_projection_missing", "other",
+  "source_projection_missing", "scout_not_completed", "replan_tool_missing", "analyst_plan_task_mismatch",
+  "analyst_wait_tool_missing", "analyst_task_missing", "analyst_wait_receipt_invalid", "final_graph_incomplete", "other",
 ])
 const resultMarker = "p3-process-restart-source-result", finalMarker = "p3-process-restart-parent-resumed-after-follow-up"
 const planCallId = "p3-process-restart-plan", waitCallId = "p3-process-restart-wait"
@@ -96,10 +100,11 @@ let archivedWaitChildProgress = 0
 let successiveSeattleSearchHeld = false
 const successiveHeldChildren = new Set()
 const successiveClaimedBeforeModel = new Set()
-let successiveRecoveryTrace
-let successiveRecoveryTraceEmitted = false
+let subagentRecoveryTrace
+let subagentRecoveryTraceEmitted = false
 const successiveChildLeases = new Map()
 let successiveRootLease = null
+let successiveRootProviderRequests = 0
 const queuedCommands = []
 const commandWaiters = new Map()
 process.stdin.setEncoding("utf8")
@@ -165,11 +170,14 @@ const SUCCESSIVE_WAIT_PROJECTION_DISPOSITIONS = new Set(["skipped", "repaired", 
 const SUCCESSIVE_DISPATCH_KEYS = ["present", "payloadValid", "task", "session", "root", "owner", "generation", "published"]
 function boundedRecoveryCount(value) { return Number.isSafeInteger(value) && value >= 0 ? Math.min(value, 10_000) : 0 }
 function recoveryTraceBoolean(value) { return typeof value === "boolean" ? value : null }
-function armSuccessiveRecoveryTrace() {
+function armSubagentRecoveryTrace() {
   const target = process.env.AGENT_RUNTIME_PG_TEST_RECOVERY_TRACE_TASK_ID
-  if (mode !== "resume-successive-replan" || process.env.NODE_ENV !== "test"
+  const supportedMode = mode === "resume-successive-replan"
+    || mode === "resume-discovery" && ids.scoutHistoryWitness === true
+  if (!supportedMode || process.env.NODE_ENV !== "test"
     || typeof target !== "string" || !target || target.length > 256) return
-  successiveRecoveryTrace = { scanCount: 0, candidateNotSeenScanCount: 0, candidateSeenScanCount: 0,
+  subagentRecoveryTrace = { scanCount: 0, candidateNotSeenScanCount: 0, candidateSeenScanCount: 0,
+    maxRecoveryPageCount: 0, maxFirstPageCandidateCount: 0, singleFullPageScanCount: 0, pagesTruncatedScanCount: 0,
     targetSeen: false, firstTargetSeenRejectionStage: null, waitProjectionDisposition: null,
     waitProjectionStage: null, childWaitResumable: null, waitRegistrationFound: null,
     waitRegistrationRejected: null, blockingExternalCall: null, dispatch: null, malformedTrace: false }
@@ -181,36 +189,60 @@ function armSuccessiveRecoveryTrace() {
       const source = record(JSON.parse(line.slice(SUCCESSIVE_RECOVERY_TRACE_PREFIX.length)))
       const stage = source && SUCCESSIVE_RECOVERY_STAGES.has(source.rejectionStage) ? source.rejectionStage : null
       const pages = source && Array.isArray(source.pages) ? source.pages : null
-      if (!source || !stage || !pages || pages.length > 16) { successiveRecoveryTrace.malformedTrace = true; return }
+      const pageCount = source && Number.isSafeInteger(source.pageCount) && source.pageCount >= 0
+        && source.pageCount <= 10_000 ? source.pageCount : null
+      const pageSummaries = pages?.map(record)
+      const malformedPage = pageSummaries?.some(page => {
+        if (!page || Object.keys(page).sort().join(",") !== "candidates,cursorUsed,page,targetSeen") return true
+        return !Number.isSafeInteger(page.page) || page.page < 1 || page.page > pageCount
+          || !Number.isSafeInteger(page.candidates) || page.candidates < 0 || page.candidates > 50
+          || typeof page.targetSeen !== "boolean" || typeof page.cursorUsed !== "boolean"
+      }) ?? true
+      if (!source || !stage || !pages || pages.length > 16 || pageCount === null
+        || typeof source.pagesTruncated !== "boolean"
+        || !pageSummaries || malformedPage) {
+        subagentRecoveryTrace.malformedTrace = true
+        return
+      }
       const targetSeen = pages.some(page => record(page)?.targetSeen === true)
-      successiveRecoveryTrace.scanCount = boundedRecoveryCount(successiveRecoveryTrace.scanCount + 1)
+      subagentRecoveryTrace.scanCount = boundedRecoveryCount(subagentRecoveryTrace.scanCount + 1)
+      subagentRecoveryTrace.maxRecoveryPageCount = Math.max(subagentRecoveryTrace.maxRecoveryPageCount, pageCount)
+      const firstPageCandidateCount = pageSummaries[0]?.candidates ?? 0
+      subagentRecoveryTrace.maxFirstPageCandidateCount = Math.max(subagentRecoveryTrace.maxFirstPageCandidateCount, firstPageCandidateCount)
+      if (pageCount === 1 && firstPageCandidateCount === 50) {
+        subagentRecoveryTrace.singleFullPageScanCount = boundedRecoveryCount(subagentRecoveryTrace.singleFullPageScanCount + 1)
+      }
+      if (source.pagesTruncated) {
+        subagentRecoveryTrace.pagesTruncatedScanCount = boundedRecoveryCount(subagentRecoveryTrace.pagesTruncatedScanCount + 1)
+      }
       if (targetSeen) {
-        successiveRecoveryTrace.targetSeen = true
-        successiveRecoveryTrace.candidateSeenScanCount = boundedRecoveryCount(successiveRecoveryTrace.candidateSeenScanCount + 1)
-        if (successiveRecoveryTrace.firstTargetSeenRejectionStage === null) {
-          successiveRecoveryTrace.firstTargetSeenRejectionStage = stage
-          successiveRecoveryTrace.waitProjectionDisposition = SUCCESSIVE_WAIT_PROJECTION_DISPOSITIONS.has(source.waitProjectionDisposition)
+        subagentRecoveryTrace.targetSeen = true
+        subagentRecoveryTrace.candidateSeenScanCount = boundedRecoveryCount(subagentRecoveryTrace.candidateSeenScanCount + 1)
+        if (subagentRecoveryTrace.firstTargetSeenRejectionStage === null) {
+          subagentRecoveryTrace.firstTargetSeenRejectionStage = stage
+          subagentRecoveryTrace.waitProjectionDisposition = SUCCESSIVE_WAIT_PROJECTION_DISPOSITIONS.has(source.waitProjectionDisposition)
             ? source.waitProjectionDisposition : "other"
-          successiveRecoveryTrace.waitProjectionStage = SUCCESSIVE_WAIT_PROJECTION_STAGES.has(source.waitProjectionStage)
+          subagentRecoveryTrace.waitProjectionStage = SUCCESSIVE_WAIT_PROJECTION_STAGES.has(source.waitProjectionStage)
             ? source.waitProjectionStage : source.waitProjectionStage === undefined ? null : "other"
-          successiveRecoveryTrace.childWaitResumable = recoveryTraceBoolean(source.childWaitResumable)
-          successiveRecoveryTrace.waitRegistrationFound = recoveryTraceBoolean(source.waitRegistrationFound)
-          successiveRecoveryTrace.waitRegistrationRejected = recoveryTraceBoolean(source.waitRegistrationRejected)
-          successiveRecoveryTrace.blockingExternalCall = recoveryTraceBoolean(source.blockingExternalCall)
+          subagentRecoveryTrace.childWaitResumable = recoveryTraceBoolean(source.childWaitResumable)
+          subagentRecoveryTrace.waitRegistrationFound = recoveryTraceBoolean(source.waitRegistrationFound)
+          subagentRecoveryTrace.waitRegistrationRejected = recoveryTraceBoolean(source.waitRegistrationRejected)
+          subagentRecoveryTrace.blockingExternalCall = recoveryTraceBoolean(source.blockingExternalCall)
           const dispatch = record(source.dispatch)
-          successiveRecoveryTrace.dispatch = dispatch ? Object.fromEntries(SUCCESSIVE_DISPATCH_KEYS.map(key =>
+          subagentRecoveryTrace.dispatch = dispatch ? Object.fromEntries(SUCCESSIVE_DISPATCH_KEYS.map(key =>
             [key, recoveryTraceBoolean(dispatch[key])])) : null
         }
       } else if (stage === "candidate_not_seen") {
-        successiveRecoveryTrace.candidateNotSeenScanCount = boundedRecoveryCount(successiveRecoveryTrace.candidateNotSeenScanCount + 1)
+        subagentRecoveryTrace.candidateNotSeenScanCount = boundedRecoveryCount(subagentRecoveryTrace.candidateNotSeenScanCount + 1)
       }
-    } catch { successiveRecoveryTrace.malformedTrace = true }
+    } catch { subagentRecoveryTrace.malformedTrace = true }
   }
 }
-function emitSuccessiveRecoveryTrace() {
-  if (!successiveRecoveryTrace || successiveRecoveryTraceEmitted) return
-  successiveRecoveryTraceEmitted = true
-  say("P3_SUCCESSIVE_REPLAN_RECOVERY_TRACE " + JSON.stringify(successiveRecoveryTrace))
+function emitSubagentRecoveryTrace() {
+  if (!subagentRecoveryTrace || subagentRecoveryTraceEmitted) return
+  subagentRecoveryTraceEmitted = true
+  const marker = mode === "resume-discovery" ? "P3_DISCOVERY_SCOUT_RECOVERY_TRACE " : "P3_SUCCESSIVE_REPLAN_RECOVERY_TRACE "
+  say(marker + JSON.stringify(subagentRecoveryTrace))
 }
 function noReservationUsageAuthorization() {
   return {
@@ -252,6 +284,13 @@ function restoredGraphGuardMarker(error) {
     marker = key === "source" ? "source_node_not_restored"
       : key === "summary" ? "summary_node_not_restored" : "other_node_not_restored"
   } else if (message === "p3_durable_wait_result_missing") marker = "wait_result_missing"
+  else if (message === "p3_discovery_restored_scout_not_completed") marker = "scout_not_completed"
+  else if (message === "p3_discovery_replan_tool_missing") marker = "replan_tool_missing"
+  else if (message === "p3_discovery_analyst_plan_task_mismatch") marker = "analyst_plan_task_mismatch"
+  else if (message === "p3_discovery_analyst_wait_tool_missing") marker = "analyst_wait_tool_missing"
+  else if (message === "p3_discovery_analyst_task_missing") marker = "analyst_task_missing"
+  else if (message === "p3_discovery_analyst_wait_receipt_invalid") marker = "analyst_wait_receipt_invalid"
+  else if (message === "p3_discovery_final_graph_incomplete") marker = "final_graph_incomplete"
   else if (message === "p3_typed_verification_report_not_restored:candidate-count") marker = "source_verification_not_restored"
   else if (message === "p3_typed_verification_report_not_restored:finding-count") marker = "summary_verification_not_restored"
   else if (message.startsWith("p3_restored_graph_source_projection_missing:")) marker = "source_projection_missing"
@@ -288,6 +327,89 @@ function safeScoutRestartModelFailureCategory(error, checkingArchivedScoutWait) 
     default: return "other"
   }
 }
+function hasScoutRestartScope() {
+  return ids.scoutHistoryWitness === true && ids.scoutTaskId !== ids.rootTaskId
+    && [ids.userId, ids.sessionId, ids.turnId, ids.rootTaskId, ids.scoutTaskId].every(value =>
+      typeof value === "string" && value.trim() === value && value.length > 0 && value.length <= 256)
+}
+function ownsScoutRestartRow(value) {
+  return hasScoutRestartScope() && value?.userId === ids.userId && value.sessionId === ids.sessionId
+    && value.turnId === ids.turnId && value.rootTaskId === ids.rootTaskId && value.parentTaskId === ids.rootTaskId
+    && value.id === ids.scoutTaskId && value.role === "scout"
+}
+function ownsScoutRestartRoot(request) {
+  const identity = request?.metadata
+  return hasScoutRestartScope() && identity?.userId === ids.userId && identity.sessionId === ids.sessionId
+    && identity.turnId === ids.turnId && identity.taskId === ids.rootTaskId
+}
+const scoutRestartStages = new Set()
+function scoutRestartCheckpoint(stage) {
+  if (scoutRestartStages.has(stage)) return
+  scoutRestartStages.add(stage)
+  try { say("P3_SCOUT_RESTART_CHECKPOINT " + stage) } catch { /* No effect on the fixture operation. */ }
+}
+const scoutRestartFailures = new Map([
+  ["p3_discovery_restored_scout_not_completed", "scout_projection_incomplete"],
+  ["p3_durable_wait_result_missing", "completed_wait_projection_missing"],
+  ["p3_discovery_replan_tool_missing", "replan_tool_missing"],
+  ["p3_plan_receipt_missing", "analyst_plan_receipt_missing"],
+  ["p3_plan_task_ids_missing", "analyst_plan_target_missing"],
+  ["p3_discovery_analyst_plan_task_mismatch", "analyst_plan_target_mismatch"],
+  ["p3_discovery_analyst_wait_tool_missing", "analyst_wait_tool_missing"],
+  ["p3_discovery_analyst_task_missing", "analyst_task_missing"],
+  ["p3_discovery_analyst_wait_receipt_invalid", "analyst_wait_receipt_invalid"],
+  ["p3_typed_verification_report_not_restored:finding-count", "analyst_verification_missing"],
+  ["p3_discovery_final_graph_incomplete", "final_graph_incomplete"],
+])
+function observeScoutRestartRootFailure(error, request) {
+  if (!ownsScoutRestartRoot(request)) return
+  const reason = error instanceof Error ? scoutRestartFailures.get(error.message) : undefined
+  scoutRestartCheckpoint("root_failure_" + (reason ?? "other"))
+}
+function scoutRestartWaitObservation(request, callId, taskId, role) {
+  const original = record(latestToolResult(request, callId))
+  if (!original) return "receipt_absent"
+  const exactTarget = values => Array.isArray(values) && values.length === 1 && values[0] === taskId
+  const waitId = original.waitId
+  if (typeof waitId !== "string" || !waitId || !exactTarget(original.taskIds)) return "scope_mismatch"
+  if (original.status === "ready" && exactTarget(original.matchedTaskIds)) return "inline_ready"
+  if (original.status !== "waiting" || !Array.isArray(original.matchedTaskIds) || original.matchedTaskIds.length !== 0) return "receipt_other"
+  const candidates = request.messages.flatMap(message => message?.content ?? []).filter(part =>
+    part?.type === "tool_result" && part.toolUseId === "wait:" + waitId)
+  if (candidates.length === 0) return "archive_absent"
+  if (candidates.length !== 1 || typeof candidates[0].content !== "string" || candidates[0].isError === true) return "scope_mismatch"
+  let outcome
+  try { outcome = record(JSON.parse(candidates[0].content)) } catch { return "scope_mismatch" }
+  if (outcome?.waitId !== waitId || !exactTarget(outcome.targetTaskIds)) return "scope_mismatch"
+  const task = Array.isArray(outcome.tasks) && outcome.tasks.length === 1 ? record(outcome.tasks[0]) : null
+  if (task?.taskId !== taskId || task.role !== role) return "scope_mismatch"
+  if (outcome.status === "timed_out" && Array.isArray(outcome.matchedTaskIds) && outcome.matchedTaskIds.length === 0) return "archive_timed_out"
+  if (outcome.status === "ready" && exactTarget(outcome.matchedTaskIds) && task.status === "completed") return "archive_ready"
+  return "archive_other"
+}
+let observedScoutClaimOwner
+function scoutRestartTaskStore() {
+  const store = new PgSubagentTaskStore(pool, 12_000)
+  if (!hasScoutRestartScope() || !record(ids.historyReference)) return store
+  const recover = store.recoverExpired.bind(store), finish = store.finish.bind(store)
+  store.recoverExpired = async input => {
+    const recovered = await recover(input)
+    if (recovered.some(task => ownsScoutRestartRow(task) && task.attemptCount === 1
+      && task.status === "queued" && task.leaseOwner === null && task.leaseExpiresAt === null)) {
+      scoutRestartCheckpoint("expired_scout_attempt_recovered")
+    }
+    return recovered
+  }
+  store.finish = async input => {
+    const status = await finish(input)
+    if (status === "completed" && input.taskId === ids.scoutTaskId && input.sessionId === ids.sessionId
+      && input.attemptCount === 2 && observedScoutClaimOwner && input.ownerId === observedScoutClaimOwner) {
+      scoutRestartCheckpoint("scout_attempt_two_completed")
+    }
+    return status
+  }
+  return store
+}
 function assertSafeFailureCategoryProjection() {
   const known = safeFailureCategory(new Error("p3_persisted_plan_ledger_projection_invalid"))
   const unknown = safeFailureCategory(new Error("p3_persisted_plan_ledger_projection_invalid:private-detail"))
@@ -308,7 +430,7 @@ function captureModelStreamFailure(model, onFailure) {
         try {
           for await (const event of model.stream(request)) yield event
         } catch (error) {
-          onFailure(error)
+          onFailure(error, request)
           throw error
         }
       })()
@@ -1038,6 +1160,189 @@ function waitOutcomeFromRequest(request, predicate) {
   const outcome = waitOutcomesFromRequest(request).find(predicate ?? (() => true))
   if (!outcome) throw new Error("p3_durable_wait_result_missing"); return outcome
 }
+function exactToolPair(request, callId) {
+  const uses = [], results = []
+  let position = 0
+  for (const message of request?.messages ?? []) for (const part of message?.content ?? []) {
+    if (message?.role === "assistant" && part?.type === "tool_use" && part.id === callId) uses.push({ part, position })
+    if (part?.type === "tool_result" && part.toolUseId === callId) results.push({ part, position })
+    position++
+  }
+  if (uses.length === 0 && results.length === 0) return { status: "absent" }
+  if (uses.length !== 1 || results.length !== 1 || results[0].position <= uses[0].position
+    || results[0].part.isError === true || typeof results[0].part.content !== "string") return { status: "invalid" }
+  try {
+    return { status: "paired", name: uses[0].part.name, input: uses[0].part.input,
+      output: record(JSON.parse(results[0].part.content)) }
+  } catch { return { status: "invalid" } }
+}
+function scoutRestartGraphMatches(request, graph, nodes, scout, analyst) {
+  if (!ownsScoutRestartRoot(request) || !graph || graph.revision !== (analyst ? 2 : 1)
+    || nodes.length !== (analyst ? 2 : 1) || scout?.key !== "scout" || scout.templateId !== "scout"
+    || scout.goal !== discoveryScoutGoal || !isDeepStrictEqual(scout.successCriteria, ["Read one owner-scoped job"])
+    || !isDeepStrictEqual(scout.dependsOn, []) || scout.taskId !== ids.scoutTaskId
+    || !["queued", "running", "retrying", "completed"].includes(scout.status)) return false
+  try {
+    if (plannedTaskIds(request, discoveryPlanCallId, 1)[0] !== scout.taskId) return false
+    if (!analyst) return true
+    const planCall = exactToolPair(request, discoveryAnalystPlanCallId)
+    const plan = record(planCall.output), input = record(planCall.input)
+    const planned = Array.isArray(plan?.nodes) ? record(plan.nodes[0]) : null
+    return planCall.status === "paired" && planCall.name === "agent.plan" && input?.expectedRevision === 1
+      && plan?.status === "accepted" && plan.revision === 2 && plan.nodes.length === 1
+      && planned?.key === "analyst" && planned.taskId === analyst.taskId
+      && analyst.key === "analyst" && analyst.templateId === "analyst" && analyst.goal === discoveryAnalystGoal
+      && analyst.taskId === plannedTaskIds(request, discoveryAnalystPlanCallId, 1)[0]
+      && isDeepStrictEqual(analyst.dependsOn, ["scout"])
+  } catch { return false }
+}
+function scoutRestartRecoveryWaitObservation(request, taskId, oldWaitId) {
+  const pair = exactToolPair(request, discoveryRecoveryWaitCallId)
+  if (pair.status === "absent") return "receipt_absent"
+  if (pair.status !== "paired" || pair.name !== "agent.wait"
+    || !isDeepStrictEqual(pair.input, waitArgs(discoveryRecoveryWaitKey, [taskId]))) return "scope_mismatch"
+  const output = record(pair.output)
+  const exactTask = task => task?.taskId === taskId && task.role === "scout" && task.status === "completed"
+  const exactIds = values => Array.isArray(values) && values.length === 1 && values[0] === taskId
+  if (!output || typeof output.waitId !== "string" || !output.waitId || output.waitId === oldWaitId
+    || !exactIds(output.taskIds)) return "scope_mismatch"
+  if (output.status === "ready" && exactIds(output.matchedTaskIds)
+    && Array.isArray(output.tasks) && output.tasks.length === 1 && exactTask(record(output.tasks[0]))) return "inline_ready"
+  if (output.status !== "waiting" || !Array.isArray(output.matchedTaskIds) || output.matchedTaskIds.length !== 0) return "receipt_other"
+  const archived = request.messages.flatMap(message => message?.content ?? []).filter(part =>
+    part?.type === "tool_result" && part.toolUseId === "wait:" + output.waitId)
+  if (archived.length !== 1 || archived[0].isError === true || typeof archived[0].content !== "string") return "scope_mismatch"
+  let outcome
+  try { outcome = record(JSON.parse(archived[0].content)) } catch { return "scope_mismatch" }
+  const tasks = Array.isArray(outcome?.tasks) ? outcome.tasks.map(record) : []
+  if (outcome?.waitId !== output.waitId || !exactIds(outcome.targetTaskIds) || tasks.length !== 1
+    || tasks[0]?.taskId !== taskId || tasks[0]?.role !== "scout") return "archive_other"
+  if (outcome.status === "timed_out" && Array.isArray(outcome.matchedTaskIds) && outcome.matchedTaskIds.length === 0) {
+    return "archive_timed_out"
+  }
+  if (!exactIds(outcome.matchedTaskIds) || !exactTask(tasks[0])) return "archive_other"
+  return outcome.status === "ready" ? "archive_ready" : "archive_other"
+}
+function usesScoutRestartTimeoutRecovery(observation) { return observation === "archive_timed_out" }
+function scoutRestartTimeoutRecoveryDisposition(request, graph, nodes, scout, analyst) {
+  if (!usesScoutRestartTimeoutRecovery(scoutRestartWaitObservation(request, discoveryWaitCallId, ids.scoutTaskId, "scout"))) {
+    throw new Error("p3_discovery_wait_recovery_scope_invalid")
+  }
+  const originalWait = exactToolPair(request, discoveryWaitCallId)
+  const originalOutput = record(originalWait.output), originalInput = record(originalWait.input)
+  if (originalWait.status !== "paired" || originalWait.name !== "agent.wait"
+    || !isDeepStrictEqual(originalInput, waitArgs("p3-process-restart-discovery-wait", [ids.scoutTaskId]))
+    || originalOutput?.status !== "waiting" || typeof originalOutput.waitId !== "string"
+    || !scoutRestartGraphMatches(request, graph, nodes, scout, analyst)) {
+    throw new Error("p3_discovery_wait_recovery_scope_invalid")
+  }
+  const recoveryWait = scoutRestartRecoveryWaitObservation(request, ids.scoutTaskId, originalOutput.waitId)
+  if (recoveryWait === "receipt_absent") {
+    if (analyst || !request.tools.some(tool => record(tool)?.name === "agent.wait")) {
+      throw new Error("p3_discovery_wait_recovery_scope_invalid")
+    }
+    return "request_wait"
+  }
+  if (!["inline_ready", "archive_ready"].includes(recoveryWait) || scout.status !== "completed") {
+    throw new Error("p3_discovery_wait_recovery_not_ready")
+  }
+  assertPassedVerificationReport(scout.verificationReport, "candidate-count")
+  return recoveryWait
+}
+function assertScoutRestartTimeoutRecoverySelfTest() {
+  const taskId = ids.scoutTaskId
+  const makeRequest = ({ ownerId = ids.userId, revision = 1, originalStatus = "timed_out" } = {}) => {
+    const scout = {
+      key: "scout", templateId: "scout", goal: discoveryScoutGoal,
+      successCriteria: ["Read one owner-scoped job"], dependsOn: [], taskId, status: "running",
+    }
+    const graph = { kind: "task_graph_current", revision, nodes: [scout] }
+    const waitInput = waitArgs("p3-process-restart-discovery-wait", [taskId])
+    const waitId = "p3-scout-timeout-self-test-old-wait"
+    const archive = {
+      waitId, status: originalStatus, targetTaskIds: [taskId],
+      matchedTaskIds: originalStatus === "ready" ? [taskId] : [],
+      tasks: [{ taskId, role: "scout", status: originalStatus === "ready" ? "completed" : "running" }],
+    }
+    return {
+      graph, scout,
+      request: {
+        metadata: { userId: ownerId, sessionId: ids.sessionId, turnId: ids.turnId, taskId: ids.rootTaskId },
+        tools: [{ name: "agent.wait" }],
+        messages: [
+          { role: "assistant", content: [{ type: "tool_use", id: discoveryPlanCallId, name: "agent.plan", input: { expectedRevision: 0 } }] },
+          { role: "assistant", content: [{ type: "tool_result", toolUseId: discoveryPlanCallId,
+            content: JSON.stringify({ status: "accepted", nodes: [{ taskId }] }) }] },
+          { role: "assistant", content: [{ type: "text", text: "{\"kind\":\"task_graph_current\"}\n" + JSON.stringify(graph) }] },
+          { role: "assistant", content: [{ type: "tool_use", id: discoveryWaitCallId, name: "agent.wait", input: waitInput }] },
+          { role: "assistant", content: [{ type: "tool_result", toolUseId: discoveryWaitCallId,
+            content: JSON.stringify({ status: "waiting", waitId, taskIds: [taskId], matchedTaskIds: [] }) }] },
+          { role: "assistant", content: [{ type: "tool_result", toolUseId: "wait:" + waitId, content: JSON.stringify(archive) }] },
+        ],
+      },
+    }
+  }
+  const expectError = (action, message) => {
+    try { action() } catch (error) {
+      if (error instanceof Error && error.message === message) return
+    }
+    throw new Error("p3_discovery_wait_recovery_self_test_failed")
+  }
+  const timedOut = makeRequest()
+  const graph = graphFromRequest(timedOut.request)
+  const nodes = graph?.nodes.map(record) ?? []
+  if (!usesScoutRestartTimeoutRecovery(scoutRestartWaitObservation(timedOut.request, discoveryWaitCallId, taskId, "scout"))
+    || scoutRestartTimeoutRecoveryDisposition(timedOut.request, graph, nodes, timedOut.scout, null) !== "request_wait") {
+    throw new Error("p3_discovery_wait_recovery_self_test_failed")
+  }
+  const originalReady = makeRequest({ originalStatus: "ready" })
+  if (usesScoutRestartTimeoutRecovery(scoutRestartWaitObservation(originalReady.request, discoveryWaitCallId, taskId, "scout"))) {
+    throw new Error("p3_discovery_wait_recovery_self_test_failed")
+  }
+  const foreignOwner = makeRequest({ ownerId: "p3-foreign-scout-timeout-owner" })
+  expectError(() => scoutRestartTimeoutRecoveryDisposition(foreignOwner.request,
+    graphFromRequest(foreignOwner.request), [foreignOwner.scout], foreignOwner.scout, null), "p3_discovery_wait_recovery_scope_invalid")
+  const staleRevision = makeRequest({ revision: 2 })
+  expectError(() => scoutRestartTimeoutRecoveryDisposition(staleRevision.request,
+    graphFromRequest(staleRevision.request), [staleRevision.scout], staleRevision.scout, null), "p3_discovery_wait_recovery_scope_invalid")
+  const secondTimeout = makeRequest()
+  const recoveryWaitId = "p3-scout-timeout-self-test-recovery-wait"
+  secondTimeout.request.messages.push(
+    { role: "assistant", content: [{ type: "tool_use", id: discoveryRecoveryWaitCallId, name: "agent.wait",
+      input: waitArgs(discoveryRecoveryWaitKey, [taskId]) }] },
+    { role: "assistant", content: [{ type: "tool_result", toolUseId: discoveryRecoveryWaitCallId,
+      content: JSON.stringify({ status: "waiting", waitId: recoveryWaitId, taskIds: [taskId], matchedTaskIds: [] }) }] },
+    { role: "assistant", content: [{ type: "tool_result", toolUseId: "wait:" + recoveryWaitId,
+      content: JSON.stringify({ waitId: recoveryWaitId, status: "timed_out", targetTaskIds: [taskId], matchedTaskIds: [],
+        tasks: [{ taskId, role: "scout", status: "running" }] }) }] },
+  )
+  if (scoutRestartRecoveryWaitObservation(secondTimeout.request, taskId, "p3-scout-timeout-self-test-old-wait") !== "archive_timed_out") {
+    throw new Error("p3_discovery_wait_recovery_self_test_failed")
+  }
+  expectError(() => scoutRestartTimeoutRecoveryDisposition(secondTimeout.request,
+    graphFromRequest(secondTimeout.request), [secondTimeout.scout], secondTimeout.scout, null), "p3_discovery_wait_recovery_not_ready")
+}
+
+function restoredWaitEvidenceFromRequest(request) {
+  return request.messages.flatMap(message => message.content).flatMap(part => {
+    if (part.type !== "tool_result" || typeof part.content !== "string") return []
+    let value
+    try { value = record(JSON.parse(part.content)) } catch { return [] }
+    const output = record(value?.output) ?? value
+    if (!output || typeof output.waitId !== "string") return []
+    const durable = typeof part.toolUseId === "string" && part.toolUseId.startsWith("wait:")
+    const targets = Array.isArray(output.targetTaskIds) ? output.targetTaskIds : output.taskIds
+    const tasks = Array.isArray(output.tasks) ? output.tasks.map(record).filter(Boolean) : []
+    return [{
+      source: durable ? "durable_wait_outcome" : "original_wait_receipt",
+      status: diagnosticEnum(output.status, WAIT_OUTPUT_STATUS_ALLOWLIST),
+      targetCount: Array.isArray(targets) ? Math.min(targets.length, 16) : null,
+      matchedCount: Array.isArray(output.matchedTaskIds) ? Math.min(output.matchedTaskIds.length, 16) : null,
+      taskCount: Array.isArray(output.tasks) ? Math.min(output.tasks.length, 16) : null,
+      completedTaskCount: tasks.filter(task => task?.status === "completed").length,
+    }]
+  }).slice(0, 4)
+}
 function assertPassedVerificationReport(value, criterionId) {
   const report = record(value), criteria = Array.isArray(report?.criteria) ? report.criteria.map(record) : []
   const criterion = criteria.find(item => item?.criterionId === criterionId)
@@ -1663,6 +1968,8 @@ async function startRuntime(workerOwnerId, resume, manager) {
 }
 async function startDiscoveryRuntime(workerOwnerId, resume) {
   let waitOutcomeCheckpointUsed = false
+  let modelStartBarrierUsed = false
+  let objectiveModelStreamCount = 0
   const stateLoader = resume && mode === "resume-discovery" && ids.checkpointAfterWaitConsume === true
     ? async (statePool, lease, now, loaderOptions) => {
       const state = await loadCanonicalTurnState(statePool, lease, now, loaderOptions)
@@ -1674,14 +1981,32 @@ async function startDiscoveryRuntime(workerOwnerId, resume) {
       return state
     }
     : undefined
+  const turnEngineStoreFactory = resume && mode === "resume-discovery" && ids.holdRootBeforeModelStart === true
+    ? (storePool, terminalGuard) => {
+      const store = createPgTurnEngineStore(storePool, terminalGuard)
+      return {
+        ...store,
+        async appendEvent(input, proof) {
+          if (!modelStartBarrierUsed && input?.type === "model.started" && input.owner?.kind === "turn"
+            && input.owner.turnId === ids.turnId) {
+            modelStartBarrierUsed = true
+            say("P3_DISCOVERY_ROOT_BEFORE_MODEL_START " + JSON.stringify({ modelStartedPersisted: false }))
+            await waitForCommand("continue-before-model-start")
+          }
+          return store.appendEvent(input, proof)
+        },
+      }
+    }
+    : undefined
   const historyManager = ids.scoutHistoryWitness === true
-    ? new (await import("./manager.ts")).AgentTreeManager(new PgSubagentTaskStore(pool, 12_000), { heartbeatMs: 2_000 })
+    ? new AgentTreeManager(scoutRestartTaskStore(), { heartbeatMs: 2_000 })
     : undefined
   return createCanonicalTurnRuntime(pool, {
     workerId: workerOwnerId, productionFlags: flags(), taskGraphCommandPort: createPgTaskGraphCommandPort(pool),
     taskGraphTemplates: TASK_GRAPH_TEMPLATES, authorizeUsage: async () => noReservationUsageAuthorization(),
     ...(historyManager ? { manager: historyManager } : {}),
     ...(stateLoader ? { stateLoader } : {}),
+    ...(turnEngineStoreFactory ? { turnEngineStoreFactory } : {}),
     modelRuntimeFactory() {
       let modelRounds = 0
       let checkingArchivedScoutWait = false
@@ -1689,6 +2014,10 @@ async function startDiscoveryRuntime(workerOwnerId, resume) {
         id: resume ? "p3-process-restart-discovery-resume-model" : "p3-process-restart-discovery-plan-model", profile: modelProfile(),
         async *stream(request) {
           modelRounds++
+          if (ids.objectiveStart === true) {
+            objectiveModelStreamCount++
+            say("P3_OBJECTIVE_ROOT_MODEL_STREAM " + JSON.stringify({ round: objectiveModelStreamCount, runtimeRound: modelRounds }))
+          }
           checkingArchivedScoutWait = false
           const graph = graphFromRequest(request), nodes = Array.isArray(graph?.nodes) ? graph.nodes.map(record) : []
           if (!resume && modelRounds === 1) {
@@ -1705,26 +2034,61 @@ async function startDiscoveryRuntime(workerOwnerId, resume) {
           }
           if (!resume) throw new Error("p3_unexpected_discovery_first_worker_model_round")
 
+          const observe = ownsScoutRestartRoot(request)
+          if (observe) scoutRestartCheckpoint("root_model_entered")
           const scout = nodes.find(item => item?.key === "scout")
           const analyst = nodes.find(item => item?.key === "analyst")
-          if (!scout || scout.status !== "completed" || typeof scout.taskId !== "string") {
+          const observeScout = observe && scout?.taskId === ids.scoutTaskId
+          const initialWaitObservation = observeScout
+            ? scoutRestartWaitObservation(request, discoveryWaitCallId, scout.taskId, "scout") : null
+          if (observeScout && usesScoutRestartTimeoutRecovery(initialWaitObservation)) {
+            const recoveryWait = scoutRestartTimeoutRecoveryDisposition(request, graph, nodes, scout, analyst)
+            if (recoveryWait === "request_wait") {
+              scoutRestartCheckpoint("root_scout_recovery_wait_requested")
+              yield toolCall(discoveryRecoveryWaitCallId, "agent.wait", waitArgs(discoveryRecoveryWaitKey, [scout.taskId]))
+              yield { type: "completed", finishReason: "tool_calls" }; return
+            }
+            scoutRestartCheckpoint("root_scout_recovery_wait_" + recoveryWait)
+          } else if (!scout || scout.status !== "completed" || typeof scout.taskId !== "string") {
+
+            say("P3_DISCOVERY_RESTORED_GRAPH_SHAPE " + JSON.stringify({
+              graphPresent: Boolean(graph), graphKindMatches: graph?.kind === "task_graph_current",
+              graphRevision: Number.isSafeInteger(graph?.revision) && graph.revision >= 0 ? graph.revision : null,
+              nodeCount: Math.min(nodes.length, 16), scoutNodeCount: nodes.filter(item => item?.key === "scout").length,
+              scoutStatus: diagnosticEnum(scout?.status, TASK_GRAPH_NODE_STATUS_ALLOWLIST),
+              scoutTaskIdPresent: typeof scout?.taskId === "string",
+              waitEvidence: restoredWaitEvidenceFromRequest(request),
+            }))
             throw new Error("p3_discovery_restored_scout_not_completed")
           }
+          if (observeScout) scoutRestartCheckpoint("root_scout_projection_completed")
           if (!analyst) {
-            checkingArchivedScoutWait = true
-            waitOutcomeFromRequest(request, outcome => outcome.status === "ready"
-              && outcome.tasks.some(task => record(task)?.taskId === scout.taskId && record(task)?.status === "completed"))
-            checkingArchivedScoutWait = false
+            if (observeScout) scoutRestartCheckpoint("scout_wait_" + initialWaitObservation)
+            if (!(observeScout && initialWaitObservation === "archive_timed_out")) {
+              checkingArchivedScoutWait = true
+              waitOutcomeFromRequest(request, outcome => outcome.status === "ready"
+                && outcome.tasks.some(task => record(task)?.taskId === scout.taskId && record(task)?.status === "completed"))
+              checkingArchivedScoutWait = false
+            }
             if (!request.tools.some(tool => record(tool)?.name === "agent.plan")) throw new Error("p3_discovery_replan_tool_missing")
+            if (observeScout) scoutRestartCheckpoint("root_analyst_replan_requested")
             yield toolCall(discoveryAnalystPlanCallId, "agent.plan", { expectedRevision: graph.revision, nodes: [
               node("analyst", "analyst", discoveryAnalystGoal, ["Return an evidence-bound score"], ["scout"]),
             ] })
             yield { type: "completed", finishReason: "tool_calls" }; return
           }
+          if (observeScout && typeof analyst.taskId === "string") {
+            const plan = record(latestToolResult(request, discoveryAnalystPlanCallId))
+            if (plan?.status === "accepted" && Array.isArray(plan.nodes) && plan.nodes.length === 1
+              && record(plan.nodes[0])?.taskId === analyst.taskId && Array.isArray(analyst.dependsOn)
+              && analyst.dependsOn.length === 1 && analyst.dependsOn[0] === "scout") scoutRestartCheckpoint("root_current_analyst_dependency")
+            scoutRestartCheckpoint("analyst_wait_" + scoutRestartWaitObservation(request, discoveryAnalystWaitCallId, analyst.taskId, "analyst"))
+          }
           if (analyst.status !== "completed") {
             const taskIds = plannedTaskIds(request, discoveryAnalystPlanCallId, 1)
             if (analyst.taskId !== taskIds[0]) throw new Error("p3_discovery_analyst_plan_task_mismatch")
             if (!request.tools.some(tool => record(tool)?.name === "agent.wait")) throw new Error("p3_discovery_analyst_wait_tool_missing")
+            if (observeScout) scoutRestartCheckpoint("root_analyst_wait_requested")
             yield toolCall(discoveryAnalystWaitCallId, "agent.wait", waitArgs("p3-process-restart-discovery-analyst-wait", taskIds))
             yield { type: "completed", finishReason: "tool_calls" }; return
           }
@@ -1761,9 +2125,13 @@ async function startDiscoveryRuntime(workerOwnerId, resume) {
         },
       }
       return {
-        adapter: captureModelStreamFailure(adapter, error => {
-          if (resume) say("P3_DISCOVERY_PARENT_MODEL_FAILURE " + (ids.scoutHistoryWitness === true
-            ? safeScoutRestartModelFailureCategory(error, checkingArchivedScoutWait) : safeFailureCategory(error)))
+        adapter: captureModelStreamFailure(adapter, (error, request) => {
+          if (resume) {
+            say("P3_DISCOVERY_PARENT_MODEL_FAILURE " + (ids.scoutHistoryWitness === true
+              ? safeScoutRestartModelFailureCategory(error, checkingArchivedScoutWait) : safeFailureCategory(error)))
+            say("P3_PARENT_MODEL_FAILURE_GUARD " + restoredGraphGuardMarker(error))
+          }
+          observeScoutRestartRootFailure(error, request)
         }),
         registry: {}, candidates: [],
       }
@@ -2003,7 +2371,7 @@ async function waitForSuccessiveDublinReclaim(rootTaskId, taskId, priorAttempt, 
       && row.interruptRequestedAt === null) return row
     await sleep(25)
   }
-  emitSuccessiveRecoveryTrace()
+  emitSubagentRecoveryTrace()
   throw new Error("p3_successive_replan_dublin_not_reclaimed")
 }
 function successiveBerlinResultVerified(row, expectedJobId) {
@@ -2275,6 +2643,11 @@ function startSuccessiveReplanRuntime(ownerId, resume, calls) {
       const synthetic = { adapter: {
         id: resume ? "p3-1248-successive-resume-model" : "p3-1248-successive-first-model", profile: modelProfile(),
         async *stream(request) {
+          successiveRootProviderRequests += 1
+          if (resume && ids.byokUsageRestart !== true) {
+            say("P3_SUCCESSIVE_REPLAN_PROVIDER_REPLAY " + JSON.stringify({ requestStarted: true }))
+            throw new Error("p3_successive_replan_unknown_provider_replay_forbidden")
+          }
           const facts = successiveRequestFacts(request), graph = facts.graph, nodes = facts.nodes
           const seattle = nodes.find(node => node?.key === successiveSeattleKey)
           const dublin = nodes.find(node => node?.key === successiveDublinKey)
@@ -2397,136 +2770,6 @@ function startSuccessiveReplanRuntime(ownerId, resume, calls) {
             }
             throw new Error("p3_successive_replan_first_worker_state_invalid")
           }
-          if (!berlinPlanIssued && !berlin) {
-            const prior = seattle && dublin ? await readSuccessiveRetirement(rootTaskId, successiveSeattleKey,
-              seattle.taskId, dublin.taskId, calls.retireSeattle) : null
-            const planCount = await countSuccessiveBerlinPlans(rootTaskId)
-            if (!seattle || !dublin || !facts.unresolvedSteeringCuePresent || !facts.berlinScopePresent || !prior
-              || planCount !== 0 || typeof graph?.revision !== "number"
-              || !request.tools.some(tool => record(tool)?.name === "agent.plan")) {
-              throw new Error("p3_successive_replan_resume_context_invalid")
-            }
-            say("P3_SUCCESSIVE_REPLAN_CONTEXT " + JSON.stringify({
-              unresolvedSteeringCuePresent: facts.unresolvedSteeringCuePresent,
-              berlinScopePresent: true, priorRetirementPresent: true, planToolAvailable: true,
-              rootLeaseMatchesProcess: await requireSuccessiveRootLeaseMatchesProcess(rootTaskId),
-            }))
-            berlinPlanIssued = true
-            yield toolCall(calls.berlinPlan, "agent.plan", { expectedRevision: graph.revision,
-              nodes: [successiveLocationNode(successiveBerlinKey, "Berlin")] })
-            yield { type: "completed", finishReason: "tool_calls" }; return
-          }
-          if (berlin && !dublinRetirementIssued) {
-            const plan = record(latestToolResult(request, calls.berlinPlan))
-            const berlinTaskId = acceptedNodeTaskId(request, calls.berlinPlan, successiveBerlinKey) ?? berlin.taskId
-            const planCount = await countSuccessiveBerlinPlans(rootTaskId)
-            if (plan?.status !== "accepted" || typeof plan.revision !== "number"
-              || typeof berlinTaskId !== "string" || berlinTaskId !== berlin.taskId || typeof dublin?.taskId !== "string"
-              || planCount !== 1 || typeof graph?.revision !== "number"
-              || !request.tools.some(tool => record(tool)?.name === "agent.retire_superseded_scout")) {
-              throw new Error("p3_successive_replan_berlin_plan_receipt_invalid")
-            }
-            if (!berlinRefreshIssued) {
-              say("P3_SUCCESSIVE_REPLAN_PLAN_ACCEPTED " + JSON.stringify({
-                accepted: true, berlinNodePresent: true, acceptedPlanCount: 1,
-                rootLeaseMatchesProcess: await requireSuccessiveRootLeaseMatchesProcess(rootTaskId),
-              }))
-              const dublinLease = await waitForSuccessiveDublinReclaim(rootTaskId, dublin?.taskId, ids.dublinAttemptBeforeRestart)
-              dublinReclaimAttempt = dublinLease.attemptCount
-              await waitForSuccessiveChildSearchHeld(dublin?.taskId)
-              const activeDublin = await successiveTaskRow(rootTaskId, dublin?.taskId)
-              const verifiedBerlin = await waitForSuccessiveBerlinVerified(rootTaskId, berlinTaskId, ids.berlinJobId)
-              if (!activeDublin || activeDublin.status !== "running" || activeDublin.role !== "scout"
-                || activeDublin.attemptCount !== dublinLease.attemptCount
-                || !observedSuccessiveLeaseMatches(rootTaskId, activeDublin)
-                || !(activeDublin.leaseExpiresAt instanceof Date) || activeDublin.leaseExpiresAt.getTime() <= Date.now()
-                || activeDublin.interruptRequestedAt !== null || !successiveBerlinResultVerified(verifiedBerlin, ids.berlinJobId)
-                || !request.tools.some(tool => record(tool)?.name === "agent.list")) {
-                throw new Error("p3_successive_replan_children_not_stable_for_refresh")
-              }
-              berlinRefreshIssued = true
-              yield toolCall(calls.berlinRefresh, "agent.list", { includeTerminal: true })
-              yield { type: "completed", finishReason: "tool_calls" }; return
-            }
-            const listing = record(latestToolResult(request, calls.berlinRefresh))
-            const listed = Array.isArray(listing?.tasks) ? listing.tasks.map(record) : []
-            const persistedRevision = await successiveGraphRevision(rootTaskId)
-            const activeDublin = await successiveTaskRow(rootTaskId, dublin?.taskId)
-            const verifiedBerlin = await successiveTaskRow(rootTaskId, berlinTaskId)
-            const dublinListed = listed.filter(task => task?.taskId === dublin?.taskId && task.status === "running").length === 1
-            const berlinListed = listed.filter(task => task?.taskId === berlinTaskId && task.status === "completed").length === 1
-            if (!listing || !dublinListed || !berlinListed || !activeDublin || activeDublin.status !== "running"
-              || !Number.isSafeInteger(dublinReclaimAttempt) || activeDublin.attemptCount !== dublinReclaimAttempt
-              || !observedSuccessiveLeaseMatches(rootTaskId, activeDublin)
-              || !(activeDublin.leaseExpiresAt instanceof Date) || activeDublin.leaseExpiresAt.getTime() <= Date.now()
-              || activeDublin.interruptRequestedAt !== null || !successiveBerlinResultVerified(verifiedBerlin, ids.berlinJobId)
-              || typeof graph.revision !== "number" || graph.revision !== persistedRevision || graph.revision <= plan.revision
-              || berlin.status !== "completed" || dublin.status !== "running") {
-              throw new Error("p3_successive_replan_berlin_refresh_invalid")
-            }
-            say("P3_SUCCESSIVE_REPLAN_BERLIN_REFRESHED " + JSON.stringify({ listResultPresent: true,
-              dublinSearchHeld: true, dublinRunning: true, berlinVerified: true,
-              graphRevisionMatches: true, graphRevisionAdvanced: true }))
-            dublinRetirementIssued = true
-            yield toolCall(calls.retireDublin, "agent.retire_superseded_scout", {
-              expectedRevision: graph.revision, taskId: dublin.taskId,
-            })
-            yield { type: "completed", finishReason: "tool_calls" }; return
-          }
-          if (dublinRetirementIssued && !finalWaitIssued) {
-            const retirement = record(latestToolResult(request, calls.retireDublin))
-            const dublinRow = await successiveTaskRow(rootTaskId, dublin?.taskId)
-            const expectedAttempt = dublinReclaimAttempt
-            const acceptedAttempt = Number.isSafeInteger(expectedAttempt)
-              && expectedAttempt > ids.dublinAttemptBeforeRestart
-              && retirement?.attempt === expectedAttempt && dublinRow?.attemptCount === expectedAttempt
-            const liveLeaseBound = !!acceptedAttempt && dublinRow?.status === "running"
-              && dublinRow.interruptRequestedAt instanceof Date && observedSuccessiveLeaseMatches(rootTaskId, dublinRow)
-              && dublinRow.leaseExpiresAt instanceof Date && dublinRow.leaseExpiresAt.getTime() > Date.now()
-            const retirementProof = acceptedAttempt && !liveLeaseBound
-              ? await readSuccessiveRetirement(rootTaskId, successiveDublinKey, dublin.taskId, berlin.taskId, calls.retireDublin)
-              : null
-            const workerAcknowledged = !!retirementProof && retirementProof.receipt.attempt === expectedAttempt
-              && retirementProof.task.attemptCount === expectedAttempt && retirementProof.task.status === "interrupted"
-              && retirementProof.task.interruptRequestedAt instanceof Date && retirementProof.task.leaseOwner === null
-              && retirementProof.task.leaseExpiresAt === null
-            if (retirement?.status !== "interrupt_requested" || retirement.taskId !== dublin?.taskId
-              || !dublinRow || dublinRow.role !== "scout" || !acceptedAttempt
-              || liveLeaseBound === workerAcknowledged
-              || !request.tools.some(tool => record(tool)?.name === "agent.wait")) {
-              throw new Error("p3_successive_replan_dublin_retirement_result_invalid")
-            }
-            say("P3_SUCCESSIVE_REPLAN_DUBLIN_INTERRUPT_REQUESTED " + JSON.stringify({ interruptRequestAccepted: true,
-              liveLeaseBound, workerAcknowledged,
-              rootLeaseMatchesProcess: await requireSuccessiveRootLeaseMatchesProcess(rootTaskId) }))
-            finalWaitIssued = true
-            yield toolCall(calls.finalWait, "agent.wait", successiveWaitArgs(calls.finalWaitKey, [dublin.taskId, berlin.taskId]))
-            yield { type: "completed", finishReason: "tool_calls" }; return
-          }
-          if (finalWaitIssued && !finalListIssued) {
-            const outcome = record(latestToolResult(request, calls.finalWait))
-            const tasks = Array.isArray(outcome?.tasks) ? outcome.tasks.map(record) : []
-            if (outcome?.status !== "ready" || !tasks.some(task => task?.taskId === dublin?.taskId && task.status === "interrupted")
-              || !tasks.some(task => task?.taskId === berlin?.taskId && task.status === "completed")
-              || !request.tools.some(tool => record(tool)?.name === "agent.list")) {
-              throw new Error("p3_successive_replan_final_wait_invalid")
-            }
-            finalListIssued = true
-            yield toolCall(calls.finalList, "agent.list", { includeTerminal: true })
-            yield { type: "completed", finishReason: "tool_calls" }; return
-          }
-          if (finalListIssued) {
-            const listing = record(latestToolResult(request, calls.finalList))
-            const tasks = Array.isArray(listing?.tasks) ? listing.tasks.map(record) : []
-            if (!tasks.some(task => task?.taskId === seattle?.taskId && task.status === "interrupted")
-              || !tasks.some(task => task?.taskId === dublin?.taskId && task.status === "interrupted")
-              || !tasks.some(task => task?.taskId === berlin?.taskId && task.status === "completed")) {
-              throw new Error("p3_successive_replan_final_list_invalid")
-            }
-            yield { type: "text_delta", text: JSON.stringify({ schemaVersion: "agent-harness.v2.final",
-              response: "The confirmed Berlin search is complete." }) }
-            yield { type: "completed", finishReason: "stop" }; return
-          }
           throw new Error("p3_successive_replan_resume_state_invalid")
         },
       }, registry: {}, candidates: [] }
@@ -2536,36 +2779,82 @@ function startSuccessiveReplanRuntime(ownerId, resume, calls) {
     },
   })
 }
-async function waitForSuccessiveTurnCompletion(rootTaskId, timeoutMs = 120_000) {
+async function waitForSuccessiveUnknownTerminal(rootTaskId, timeoutMs = 90_000) {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
-    const [{ rows: turns }, { rows: graphs }] = await Promise.all([
-      pool.query(`
-        SELECT turn."status" FROM "agent_turns" AS turn
-        JOIN "agent_sessions" AS session ON session."id" = turn."sessionId"
-        WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3
-          AND session."userId" = $3 AND turn."rootTaskId" = $4 LIMIT 2`,
-      [ids.turnId, ids.sessionId, ids.userId, rootTaskId]),
-      pool.query(`
-        SELECT graph."id" FROM "agent_items" AS graph
-        JOIN "agent_sessions" AS session ON session."id" = graph."sessionId"
-        JOIN "agent_turns" AS turn ON turn."id" = graph."turnId" AND turn."sessionId" = graph."sessionId"
-        WHERE graph."id" = $1 AND graph."taskId" = $2 AND graph."sessionId" = $3 AND graph."turnId" = $4
-          AND graph."type" = 'task_graph' AND session."userId" = $5 AND turn."userId" = $5
-          AND turn."rootTaskId" = $2 LIMIT 2`,
-      [taskGraphItemId(rootTaskId), rootTaskId, ids.sessionId, ids.turnId, ids.userId]),
-    ])
-    if (turns.length === 1 && graphs.length === 1 && turns[0]?.status === "completed") {
-      const marker = { turnCompleted: true }
-      say("P3_SUCCESSIVE_REPLAN_FINAL " + JSON.stringify(marker))
-      return
+    const { rows } = await pool.query(`
+      SELECT turn."status" AS "turnStatus", turn."error" AS "turnError", turn."leaseOwnerId" AS "turnOwner",
+        turn."leaseVersion", root."status" AS "rootStatus", root."failureReason" AS "rootError",
+        step."id" AS "stepId", step."status" AS "stepStatus", step."errorCode" AS "stepError",
+        (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+          AND event."turnId"=turn."id" AND event."taskId"=root."id" AND event."type"='model.started'
+          AND event."correlationId"=step."id") AS "modelStarts",
+        (SELECT event."id" FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+          AND event."turnId"=turn."id" AND event."taskId"=root."id" AND event."type"='model.started'
+          AND event."correlationId"=step."id" ORDER BY event."sequence" LIMIT 1) AS "modelStartedEventId",
+        (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+          AND event."turnId"=turn."id" AND event."taskId"=root."id" AND event."type"='model.completed'
+          AND event."correlationId"=step."id") AS "modelCompletions",
+        (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+          AND event."turnId"=turn."id" AND event."taskId"=root."id" AND event."type"='model.usage'
+          AND event."correlationId"=step."id") AS "modelUsageEvents",
+        (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+          AND event."turnId"=turn."id" AND event."taskId"=root."id" AND event."type"='model.failed'
+          AND event."correlationId"=step."id") AS "modelFailures",
+        (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+          AND event."turnId"=turn."id" AND event."taskId"=root."id"
+          AND event."type"='agent.plan.provider_result_unknown_receipt' AND event."correlationId"=step."id") AS "receiptCount",
+        (SELECT event."payload" FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+          AND event."turnId"=turn."id" AND event."taskId"=root."id"
+          AND event."type"='agent.plan.provider_result_unknown_receipt' AND event."correlationId"=step."id"
+          ORDER BY event."sequence" LIMIT 1) AS "receipt"
+      FROM "agent_turns" AS turn
+      JOIN "agent_sessions" AS session ON session."id"=turn."sessionId" AND session."userId"=$3
+      JOIN "sub_agent_tasks" AS root ON root."id"=turn."rootTaskId" AND root."sessionId"=turn."sessionId"
+        AND root."turnId"=turn."id" AND root."rootTaskId"=root."id" AND root."parentTaskId" IS NULL
+      JOIN LATERAL (SELECT "id", "status", "errorCode" FROM "agent_steps" WHERE "sessionId"=turn."sessionId"
+        AND "turnId"=turn."id" AND "taskId"=root."id" ORDER BY "ordinal" DESC, "attempt" DESC LIMIT 1) AS step ON true
+      WHERE turn."id"=$1 AND turn."sessionId"=$2 AND turn."userId"=$3 AND turn."rootTaskId"=root."id"
+      LIMIT 2`, [ids.turnId, ids.sessionId, ids.userId])
+    const row = rows.length === 1 ? rows[0] : null
+    if (row?.turnStatus === "failed") {
+      const receipt = record(row.receipt)
+      const lease = successiveRootLease
+      const berlinPlans = await countSuccessiveBerlinPlans(rootTaskId)
+      const evidence = {
+        turnFailed: row.turnStatus === "failed", turnErrorUnknown: row.turnError === "provider_result_unknown",
+        rootFailed: row.rootStatus === "failed", rootErrorUnknown: row.rootError === "provider_result_unknown",
+        stepFailed: row.stepStatus === "failed", stepErrorUnknown: row.stepError === "provider_result_unknown",
+        oneModelStart: row.modelStarts === 1, startEventPresent: typeof row.modelStartedEventId === "string",
+        noModelCompletion: row.modelCompletions === 0, noUsage: row.modelUsageEvents === 0, noModelFailure: row.modelFailures === 0,
+        oneReceipt: row.receiptCount === 1, replacementLeasePresent: !!lease,
+        receiptSchemaValid: receipt?.schemaVersion === "agent-harness.v2.provider-result-unknown.v1",
+        receiptUserMatches: receipt?.userId === ids.userId, receiptSessionMatches: receipt?.sessionId === ids.sessionId,
+        receiptTurnMatches: receipt?.turnId === ids.turnId, receiptRootMatches: receipt?.rootTaskId === rootTaskId,
+        receiptStepMatches: receipt?.stepId === row.stepId,
+        receiptOwnerMatchesLease: !!lease && receipt?.terminalOwnerId === lease.ownerId,
+        receiptLeaseMatches: !!lease && Number(receipt?.terminalLeaseVersion) === lease.leaseVersion,
+        agendaEventPresent: typeof receipt?.agendaEventId === "string" && receipt.agendaEventId.length > 0,
+        contextDigestValid: typeof receipt?.contextDigest === "string" && /^[a-f0-9]{64}$/.test(receipt.contextDigest),
+        receiptStartMatches: receipt?.modelStartedEventId === row.modelStartedEventId,
+        noFailureEventReference: receipt?.modelFailedEventId === null, usageUnknown: receipt?.usage === "unknown",
+        noProviderReplay: successiveRootProviderRequests === 0, noBerlinPlan: berlinPlans === 0,
+      }
+      if (Object.values(evidence).some(value => !value)) {
+        throw new Error("p3_successive_replan_unknown_terminal_invalid " + JSON.stringify(evidence))
+      }
+      return { terminalStatePersisted: true, exactStepReceipt: true, receiptMatchesReplacementLease: true,
+        modelStartHasNoResult: true, usageUnknown: true, noProviderReplay: true, noBerlinPlan: true }
+    }
+    if (row?.turnStatus === "completed") {
+      throw new Error("p3_successive_replan_completed_after_unknown_provider_cut")
     }
     await sleep(25)
   }
-  throw new Error("p3_successive_replan_turn_not_completed")
+  throw new Error("p3_successive_replan_unknown_terminal_not_committed")
 }
 async function runSuccessiveReplanWorker(resume) {
-  if (resume) armSuccessiveRecoveryTrace()
+  if (resume) armSubagentRecoveryTrace()
   const ownerId = "p3-process-restart-successive-worker-" + process.pid
   const calls = successiveWaitIds(ids)
   const runtime = await startSuccessiveReplanRuntime(ownerId, resume, calls)
@@ -2612,7 +2901,11 @@ async function runSuccessiveReplanWorker(resume) {
     subagents: { intervalMs: 10, async execute({ lease }) { return executeSuccessiveChild({ lease }, childExecutor) } },
   })
   const rootTaskId = await waitForSuccessiveRootId()
-  if (resume) await waitForSuccessiveTurnCompletion(rootTaskId)
+  if (resume) {
+    const marker = await waitForSuccessiveUnknownTerminal(rootTaskId)
+    say("P3_SUCCESSIVE_REPLAN_UNKNOWN_TERMINAL " + JSON.stringify({ ...marker,
+      providerRequests: successiveRootProviderRequests }))
+  }
   else {
     await waitForSuccessiveInitialWait(rootTaskId, calls)
     await waitForSuccessiveFirstRetirement(rootTaskId, calls)
@@ -3023,12 +3316,23 @@ async function runDiscoveryFirstWorker() {
   const subagentWorker = bootstrap.subagents?.queue?.worker
   if (typeof subagentWorker?.pause !== "function") throw new Error("p3_discovery_first_worker_subagent_pause_unavailable")
   await subagentWorker.pause()
-  const activated = await pool.query(`UPDATE "agent_turns" SET "status" = 'queued', "completedAt" = NULL,
-      "leaseOwnerId" = NULL, "leaseExpiresAt" = NULL, "leaseStartedAt" = NULL, "updatedAt" = CURRENT_TIMESTAMP
-    WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3 AND "status" = 'waiting_for_user'`, [ids.turnId, ids.sessionId, ids.userId])
-  if (activated.rowCount !== 1) throw new Error("p3_discovery_first_worker_fixture_turn_not_parked")
-  const { enqueueTurn } = await import("../turns/turn-queue.ts")
-  await enqueueTurn(pool, bootstrap.turns.queue, { turnId: ids.turnId, sessionId: ids.sessionId, ownerId })
+  if (ids.objectiveStart === true) {
+    const processOwners = [ownerId, "p3-process-restart-discovery-wait-resolver-" + process.pid]
+    const admitted = await pool.query(`SELECT "id" FROM "agent_turns" WHERE "id"=$1 AND "sessionId"=$2 AND "userId"=$3
+      AND "source"='user' AND "executionMode"='canonical_task_graph'
+      AND (("status"='queued' AND "leaseOwnerId" IS NULL)
+        OR ("status"='in_progress' AND "leaseOwnerId"=ANY($4::text[]))
+        OR ("status"='waiting_for_dependency' AND ("leaseOwnerId" IS NULL OR "leaseOwnerId"=ANY($4::text[]))))`,
+    [ids.turnId, ids.sessionId, ids.userId, processOwners])
+    if (admitted.rows.length !== 1) throw new Error("p3_discovery_objective_start_turn_not_admitted")
+  } else {
+    const activated = await pool.query(`UPDATE "agent_turns" SET "status" = 'queued', "completedAt" = NULL,
+        "leaseOwnerId" = NULL, "leaseExpiresAt" = NULL, "leaseStartedAt" = NULL, "updatedAt" = CURRENT_TIMESTAMP
+      WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3 AND "status" = 'waiting_for_user'`, [ids.turnId, ids.sessionId, ids.userId])
+    if (activated.rowCount !== 1) throw new Error("p3_discovery_first_worker_fixture_turn_not_parked")
+    const { enqueueTurn } = await import("../turns/turn-queue.ts")
+    await enqueueTurn(pool, bootstrap.turns.queue, { turnId: ids.turnId, sessionId: ids.sessionId, ownerId })
+  }
   await waitForDiscoveryParentSuspended(ownerId)
   await waitForStop()
 }
@@ -3196,9 +3500,19 @@ async function runDiscoverySecondWorker() {
     },
   })
   const { createProductionWorkerBootstrap } = await import("../../queue/production-bootstrap.ts")
+  if (ids.scoutHistoryWitness === true) {
+    armSubagentRecoveryTrace()
+    if (subagentRecoveryTrace) {
+      void waitForCommand("emit-discovery-scout-recovery-trace").then(emitSubagentRecoveryTrace)
+    }
+  }
   bootstrap = await createProductionWorkerBootstrap({ pool, runtime, ownerId, turnRecoveryIntervalMs: 10,
     waitResolver: { intervalMs: 10, ownerId: "p3-process-restart-discovery-wait-resolver-" + process.pid },
     subagents: { intervalMs: 10, async execute({ lease }) {
+      if (ownsScoutRestartRow(lease) && lease.attemptCount === 2 && record(ids.historyReference)) {
+        observedScoutClaimOwner = lease.ownerId
+        scoutRestartCheckpoint("scout_attempt_two_claimed")
+      }
       say("P3_DISCOVERY_CHILD_STARTED " + lease.id + " " + lease.role)
       const outcome = await executeChild({ lease })
       try { await processRestartVerifierDiagnostic(lease, outcome) }
@@ -3209,6 +3523,45 @@ async function runDiscoverySecondWorker() {
       say("P3_DISCOVERY_CHILD_SETTLED " + lease.id + " " + lease.role + " " + outcome.status)
       return outcome
     } } })
+  if (ids.observeScoutQueue === true) {
+    const taskId = ids.scoutTaskId, rootTaskId = ids.scoutRootTaskId
+    const originalGeneration = ids.scoutOriginalDispatchGeneration, retryGeneration = ids.scoutRetryDispatchGeneration
+    const childWorker = bootstrap.subagents?.queue?.worker
+    if (typeof taskId !== "string" || typeof rootTaskId !== "string"
+      || !Number.isSafeInteger(originalGeneration) || originalGeneration < 0
+      || !Number.isSafeInteger(retryGeneration) || retryGeneration !== originalGeneration + 1
+      || typeof childWorker?.on !== "function") {
+      say("P3_DISCOVERY_SCOUT_QUEUE_BINDING_UNAVAILABLE")
+    } else {
+      const observed = new Set()
+      const mark = event => {
+        if (["observer_bound", "active", "stalled", "completed", "failed", "worker_error"].includes(event)
+          && !observed.has(event)) {
+          observed.add(event)
+          say("P3_DISCOVERY_SCOUT_QUEUE_EVENT " + event)
+        }
+      }
+      const exactJobGeneration = job => {
+        const row = record(job), payload = parseSubagentJobPayload(row?.data)
+        const generation = typeof row?.id === "string" ? parseSubagentDispatchJobId(row.id, taskId)?.generation : undefined
+        if (payload?.taskId !== taskId || payload.sessionId !== ids.sessionId || payload.rootTaskId !== rootTaskId) return null
+        if (generation === originalGeneration) return "original"
+        if (generation === retryGeneration) return "retry"
+        return null
+      }
+      childWorker.on("active", job => { const generation = exactJobGeneration(job); if (generation) mark(generation + "_active") })
+      childWorker.on("completed", job => { const generation = exactJobGeneration(job); if (generation) mark(generation + "_completed") })
+      childWorker.on("failed", job => { const generation = exactJobGeneration(job); if (generation) mark(generation + "_failed") })
+      childWorker.on("stalled", jobId => {
+        if (typeof jobId !== "string") return
+        const generation = parseSubagentDispatchJobId(jobId, taskId)?.generation
+        if (generation === originalGeneration) mark("original_stalled")
+        if (generation === retryGeneration) mark("retry_stalled")
+      })
+      childWorker.on(errorMonitor, () => mark("worker_error"))
+      mark("observer_bound")
+    }
+  }
   const turnWorker = bootstrap.turns?.worker
   const workerLabel = ids.checkpointAfterWaitConsume === true ? "worker2" : "worker3"
   let turnWorkerDiagnosticCount = 0
@@ -3290,6 +3643,11 @@ try {
     say("P3_PRIVATE_FIXTURE_GUARD_OK")
     process.stdin.off("data", onStdinData); process.stdin.pause(); process.stdin.destroy()
   }
+  else if (mode === "scout-restart-timeout-self-test") {
+    assertScoutRestartTimeoutRecoverySelfTest()
+    say("P3_SCOUT_RESTART_TIMEOUT_SELF_TEST_OK")
+    process.stdin.off("data", onStdinData); process.stdin.pause(); process.stdin.destroy()
+  }
   else if (mode === "correction-writer-worker-one" || mode === "correction-writer-worker-two"
     || mode === "park-parent" || mode === "resume-parent" || mode === "park-discovery" || mode === "resume-discovery"
     || mode === "park-successive-replan" || mode === "resume-successive-replan"
@@ -3309,8 +3667,21 @@ try {
   }
   else throw new Error("p3_unknown_process_restart_mode")
 } catch (error) {
-  if (ids.byokUsageRestart === true) say("P3_BYOK_WORKER_FAILED")
-  else process.stderr.write((error instanceof Error ? error.stack ?? error.message : String(error)) + "\n")
+  if (ids.byokUsageRestart === true) {
+    say("P3_BYOK_WORKER_FAILED")
+  } else if (mode === "resume-discovery" && ids.objectiveStart === true) {
+    const source = record(error), cause = record(source?.cause)
+    const errorNames = new Set(["AssertionError", "CoordinationError", "Error", "TypeError", "RangeError",
+      "ReferenceError", "SyntaxError", "AggregateError", "PrismaClientKnownRequestError", "DatabaseError", "PostgresError"])
+    const errorName = value => errorNames.has(record(value)?.name) ? record(value).name : "other"
+    say("P3_OBJECTIVE_RESTART_FAILURE " + JSON.stringify({
+      failureCategory: safeFailureCategory(error), guardMarker: restoredGraphGuardMarker(error), errorName: errorName(error),
+      codePresent: typeof source?.code === "string", causeCategory: cause ? safeFailureCategory(cause) : "none",
+      causeName: cause ? errorName(cause) : "none", causeCodePresent: typeof cause?.code === "string",
+    }))
+  } else {
+    process.stderr.write((error instanceof Error ? error.stack ?? error.message : String(error)) + "\n")
+  }
   process.exitCode = 1
   process.stdin.off("data", onStdinData); process.stdin.pause(); process.stdin.destroy()
 } finally {
