@@ -13,6 +13,8 @@ import { commitTurnNoProgress } from "./turn-engine-no-progress-terminalization.
 import { appendTurnEngineEventBatch } from "./turn-engine-event-batch.js"
 import type { ObjectiveHistoryBuildIntentMode } from "./objective-history-owner-build-intent.js"
 import { updateItemWithJobSourceProofWithClient } from "../tools/job-source-proof-repo.js"
+import { objectiveTailorWavesSourceProofWritesEnabled } from "../tools/analyst-job-source-proof.js"
+import { ANALYST_JOB_SOURCE_PROOF_SCHEMA, SCOUT_JOB_SOURCE_PROOF_SCHEMA } from "../tools/job-source-proof.js"
 import type { TerminalLocatorOptIn } from "./turn-engine-terminal-history.js"
 function json(value: RepositoryJsonValue): string { return JSON.stringify(value) }
 function sameJson(left: unknown, right: unknown): boolean { return JSON.stringify(toRepositoryJson(left)) === JSON.stringify(toRepositoryJson(right)) }
@@ -185,7 +187,14 @@ export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: Tu
           if (!result.rows[0]) throw conflict(`item ${input.itemId} revision ${input.expectedRevision}`)
           return result.rows[0]
         }
-        if (enableJobSourceProofWrites && input.jobSourceProof) {
+        if (enableJobSourceProofWrites && input.jobSourceProof?.schemaVersion === SCOUT_JOB_SOURCE_PROOF_SCHEMA) {
+          if (input.status !== "completed" || input.phase !== null || input.completedAt === null) throw conflict(`item ${input.itemId} source proof state`)
+          return updateItemWithJobSourceProofWithClient(client, {
+            owner: input.owner, proof: input.jobSourceProof, resultItemId: input.itemId,
+            expectedRevision: input.expectedRevision, now: input.now,
+          }, updateResultItem)
+        }
+        if (input.jobSourceProof?.schemaVersion === ANALYST_JOB_SOURCE_PROOF_SCHEMA && objectiveTailorWavesSourceProofWritesEnabled()) {
           if (input.status !== "completed" || input.phase !== null || input.completedAt === null) throw conflict(`item ${input.itemId} source proof state`)
           return updateItemWithJobSourceProofWithClient(client, {
             owner: input.owner, proof: input.jobSourceProof, resultItemId: input.itemId,

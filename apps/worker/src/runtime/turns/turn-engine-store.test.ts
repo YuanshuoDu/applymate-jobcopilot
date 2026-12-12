@@ -6,6 +6,13 @@ import { steeringMarkerIdempotencyKey, type SteeringMarkerPayload } from "../con
 import { SessionPauseRequestedError, SESSION_WORK_ADMISSION } from "../session-gate.js"
 import { TASK_GRAPH_DENIAL_CHECKPOINT_SCHEMA, type TaskGraphDenialCheckpoint } from "./task-graph-terminal-assessment.js"
 import { ROOT_TASK_HISTORY_CHRONOLOGY_WITNESS_EVENT_TYPE } from "../context/root-task-history-chronology-witness.js"
+import * as productionFlags from "../production-agent-flags.js"
+import { ANALYST_JOB_SOURCE_PROOF_SCHEMA } from "../tools/job-source-proof.js"
+
+const objectiveWavesFlagAvailable = Object.prototype.hasOwnProperty.call(productionFlags.resolveProductionAgentFlags({
+  ENABLE_AGENT_TASK_GRAPH_PLANNING: "1", ENABLE_AGENT_CHILD_EXECUTION: "1", ENABLE_AGENT_WAIT_RESOLVER: "1",
+  ENABLE_AGENT_OBJECTIVE_TAILOR_WAVES: "1",
+}), "objectiveTailorWavesEnabled")
 
 const { updateRootObjectiveHistoryProjectionMock, cleanupFailedRootTaskGraphMock } = vi.hoisted(() => ({
   updateRootObjectiveHistoryProjectionMock: vi.fn(async () => true), cleanupFailedRootTaskGraphMock: vi.fn(async () => undefined),
@@ -1086,5 +1093,47 @@ describe("TurnEngine private Scout source proof writes", () => {
     await expect(f.store.updateItem(updateInput)).rejects.toMatchObject({ name: "TurnEnginePersistenceConflict" })
     expect(f.calls.some(call => call.sql.includes('INSERT INTO "agent_tool_source_proofs"'))).toBe(false)
     expect(f.calls.at(-1)?.sql).toBe("ROLLBACK")
+  })
+
+  it("keeps Analyst proof writes separate from the Scout write opt-in and requires the Objective waves flag", async () => {
+    const analystProof = { ...proof, schemaVersion: ANALYST_JOB_SOURCE_PROOF_SCHEMA }
+    const analystInput = { ...updateInput, jobSourceProof: analystProof }
+    const disabled = proofUpdateFixture({ enabled: true })
+    await expect(disabled.store.updateItem(analystInput)).resolves.toEqual({ id: updateInput.itemId, revision: 1 })
+    expect(disabled.calls.some(call => call.sql.includes("agent_tool_source_proofs"))).toBe(false)
+
+    const currentFlags = productionFlags.resolveProductionAgentFlags()
+    const wavesSpy = vi.spyOn(productionFlags, "resolveProductionAgentFlags")
+      .mockReturnValue({ ...currentFlags, objectiveTailorWavesEnabled: true } as unknown as ReturnType<typeof productionFlags.resolveProductionAgentFlags>)
+    try {
+      const enabled = proofUpdateFixture({ enabled: false })
+      await expect(enabled.store.updateItem(analystInput)).resolves.toEqual({ id: updateInput.itemId, revision: 1 })
+      const source = enabled.calls.find(call => call.sql.includes("SELECT step."))
+      const insert = enabled.calls.find(call => call.sql.includes('INSERT INTO "agent_tool_source_proofs"'))
+      expect(source?.sql).toContain("objective-tailor-execution-budget.v1")
+      expect(insert?.values).toContain(ANALYST_JOB_SOURCE_PROOF_SCHEMA)
+      expect(enabled.calls.at(-1)?.sql).toBe("COMMIT")
+    } finally { wavesSpy.mockRestore() }
+  })
+
+  it.skipIf(!objectiveWavesFlagAvailable)("uses the real server Objective waves environment gate, not Turn input", async () => {
+    const featureKeys = ["ENABLE_AGENT_TASK_GRAPH_PLANNING", "ENABLE_AGENT_CHILD_EXECUTION", "ENABLE_AGENT_WAIT_RESOLVER",
+      "ENABLE_AGENT_OBJECTIVE_TAILOR_WAVES"] as const
+    const previous = featureKeys.map(key => process.env[key])
+    featureKeys.forEach(key => { process.env[key] = "1" })
+    try {
+      const f = proofUpdateFixture({ enabled: false })
+      await expect(f.store.updateItem({ ...updateInput, jobSourceProof: { ...proof, schemaVersion: ANALYST_JOB_SOURCE_PROOF_SCHEMA } }))
+        .resolves.toEqual({ id: updateInput.itemId, revision: 1 })
+      expect(f.calls.find(call => call.sql.includes("SELECT step."))?.sql)
+        .toContain("objective_task_graph_execution")
+      expect(f.calls.some(call => call.sql.includes('INSERT INTO "agent_tool_source_proofs"'))).toBe(true)
+    } finally {
+      featureKeys.forEach((key, index) => {
+        const value = previous[index]
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      })
+    }
   })
 })
