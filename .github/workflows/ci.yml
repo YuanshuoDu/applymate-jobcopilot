@@ -1573,6 +1573,8 @@ jobs:
             "projects only fixed process progress and error categories",
             "maps unknown process errors and output to bounded placeholders",
             "round-trips model profile snapshots through PostgreSQL JSONB with key-order-independent equality",
+            "rechecks the locked Turn lease after a two-connection lock wait before expiry",
+            "rechecks the locked Turn lease after a two-connection lock wait after expiry",
             "restarts at a durable Root Wait, runs the real child lifecycle, binds one candidate, and dispatches once",
           ])
           const suites = Array.isArray(report?.testResults) ? report.testResults : []
@@ -1583,12 +1585,12 @@ jobs:
           const titles = assertions.map(test => test?.title)
           const passed = assertions.length === expected.size && titles.every(title => expected.has(title))
             && new Set(titles).size === expected.size && assertions.every(test => test?.status === "passed")
-          if (report?.success !== true || !passed || report.numPassedTests !== 8
+          if (report?.success !== true || !passed || report.numPassedTests !== 10
             || report.numFailedTests !== 0 || report.numPendingTests !== 0) {
             console.error("Root budget process restart witnesses did not all execute and pass without skips.")
             process.exit(1)
           }
-          console.log("Verified all eight Root budget process restart witnesses passed without skips.")
+          console.log("Verified all ten Root budget process restart witnesses passed without skips.")
           NODE
   agent-native-v3-restart:
     name: Native v3 Objective history restart on disposable PostgreSQL and Redis
