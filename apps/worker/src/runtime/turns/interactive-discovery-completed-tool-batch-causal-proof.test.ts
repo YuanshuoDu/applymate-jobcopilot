@@ -121,6 +121,9 @@ describe("interactive discovery completed-batch causal proof", () => {
     expect(eventSql).toContain('AS "toolCompletionPayload"')
     expect(eventSql).toContain('THEN jsonb_build_object(\'toolCallId\', event."payload"->\'toolCallId\'')
     expect(eventSql).toContain('event."payload" - ARRAY[\'toolCallId\',\'toolName\',\'status\',\'errorCode\',\'taskId\'] = \'{}\'::jsonb')
+    for (const key of ["toolCallId", "toolName", "status", "errorCode", "taskId"]) {
+      expect(eventSql).toContain(`event."payload" ? '${key}'`)
+    }
     expect(eventSql).toContain("CASE WHEN event_item.\"type\"='subagent_activity' AND jsonb_typeof(event.\"payload\")='object' THEN event.\"payload\" - ARRAY['type','operation','status']")
     expect(eventSql).not.toContain('event."payload" AS "payload"')
     expect(eventSql).not.toContain("AND event.\"payload\" - ARRAY")

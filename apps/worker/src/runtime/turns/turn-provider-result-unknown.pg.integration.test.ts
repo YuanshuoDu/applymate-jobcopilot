@@ -818,6 +818,7 @@ describeWithPostgres("provider-unknown recovery before Root rebind on disposable
       }
       const events = await readInteractiveDiscoveryStepCausalEvents(projectionClient, projectionScope, "projection-step")
       expect(events).toHaveLength(2)
+      expect(events?.map(event => event.type)).toEqual(["item.completed", "item.completed"])
       expect(events?.map(event => event.activityPayloadClosed)).toEqual([true, false])
       const loadedActivity = (id: string) => ({ id, stepId: "projection-step", taskId: projectionScope.rootTaskId,
         type: "subagent_activity", status: "completed", phase: "commentary", revision: 0,
@@ -833,6 +834,28 @@ describeWithPostgres("provider-unknown recovery before Root rebind on disposable
             AND event."taskId"=step."taskId" AND event."type" IN ('step.completed','model.completed')) AS "terminalEventCount"
         FROM "agent_steps" AS step WHERE step."id"='projection-step'`)
       expect(afterRejectedEvent.rows).toEqual([{ status: "streaming", terminalEventCount: "0" }])
+      const completionPayloads = [
+        { id: "completion-omitted-error", itemId: "completion-omitted-error-item", payload: `{"toolCallId":"projection-call-omitted","toolName":"jobs.search","status":"completed","taskId":"${projectionScope.rootTaskId}"}` },
+        { id: "completion-explicit-null-error", itemId: "completion-explicit-null-error-item", payload: `{"toolCallId":"projection-call-null","toolName":"jobs.search","status":"completed","errorCode":null,"taskId":"${projectionScope.rootTaskId}"}` },
+      ] as const
+      for (const completion of completionPayloads) {
+        await projectionClient.query(`INSERT INTO "agent_items" VALUES ($1, $2, $3, $4, $5, 'tool_call', 'completed',
+          NULL, 1, '{}'::jsonb, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
+        [completion.itemId, projectionScope.sessionId, projectionScope.turnId, "projection-step", projectionScope.rootTaskId])
+        await projectionClient.query(`INSERT INTO "agent_events" VALUES ($1, 'tool_call.completed', 'orchestrator', $2, $3, $4, $5,
+          $6, NULL, $7, $8, $9::jsonb)`, [completion.id, projectionScope.sessionId, projectionScope.turnId,
+          projectionScope.rootTaskId, completion.id === "completion-omitted-error" ? 6 : 7, "projection-step",
+          completion.itemId, `turn:${projectionScope.turnId}:event:tool-finished:${completion.id}`, completion.payload])
+      }
+      const completionEvents = await readInteractiveDiscoveryStepCausalEvents(projectionClient, projectionScope, "projection-step")
+      expect(completionEvents).toHaveLength(4)
+      expect(completionEvents?.filter(event => event.type === "tool_call.completed")).toHaveLength(2)
+      const omittedErrorCode = completionEvents?.find(event => event.id === "completion-omitted-error")
+      expect(omittedErrorCode).toMatchObject({ type: "tool_call.completed", eventItemType: "tool_call", toolCompletionPayloadClosed: false,
+        toolCompletionPayload: { errorCode: null } })
+      const explicitNullErrorCode = completionEvents?.find(event => event.id === "completion-explicit-null-error")
+      expect(explicitNullErrorCode).toMatchObject({ type: "tool_call.completed", eventItemType: "tool_call", toolCompletionPayloadClosed: true,
+        toolCompletionPayload: { errorCode: null } })
     } finally {
       await projectionClient.query("ROLLBACK")
       projectionClient.release()

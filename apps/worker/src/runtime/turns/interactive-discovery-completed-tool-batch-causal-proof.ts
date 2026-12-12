@@ -97,7 +97,9 @@ export async function readInteractiveDiscoveryStepCausalEvents(client: Client, s
           'status', event."payload"->'status', 'errorCode', event."payload"->'errorCode', 'taskId', event."payload"->'taskId') ELSE NULL::jsonb END
         ELSE NULL::jsonb END AS "toolCompletionPayload",
       CASE WHEN event."type"='tool_call.completed' THEN CASE WHEN jsonb_typeof(event."payload")='object'
-        THEN event."payload" - ARRAY['toolCallId','toolName','status','errorCode','taskId'] = '{}'::jsonb ELSE false END ELSE false END AS "toolCompletionPayloadClosed",
+        THEN event."payload" - ARRAY['toolCallId','toolName','status','errorCode','taskId'] = '{}'::jsonb
+          AND event."payload" ? 'toolCallId' AND event."payload" ? 'toolName' AND event."payload" ? 'status'
+          AND event."payload" ? 'errorCode' AND event."payload" ? 'taskId' ELSE false END ELSE false END AS "toolCompletionPayloadClosed",
       CASE WHEN event_item."type"='subagent_activity' THEN event."payload"->>'type' END AS "activityPayloadType",
       CASE WHEN event_item."type"='subagent_activity' THEN event."payload"->>'operation' END AS "activityPayloadOperation",
       CASE WHEN event_item."type"='subagent_activity' THEN event."payload"->>'status' END AS "activityPayloadStatus",
