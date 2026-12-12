@@ -145,35 +145,55 @@ describe("multipart wake error projection", () => {
 type PostIntentHeldWakeState = "pending" | "dispatch_pending" | "published"
 type PostIntentTurnEventCounts = Readonly<{ resumed: number; completed: number; failed: number }>
 
-function emptyPostIntentTurnEventCounts(counts: PostIntentTurnEventCounts): boolean {
-  return counts.resumed === 0 && counts.completed === 0 && counts.failed === 0
+function matchesPostIntentTurnEventBaseline(
+  waitSuspended: boolean,
+  dependencyResumeEvents: number,
+  counts: PostIntentTurnEventCounts,
+): boolean {
+  const expectedResumed = waitSuspended ? 1 : 0
+  return dependencyResumeEvents === expectedResumed && counts.resumed === expectedResumed
+    && counts.completed === 0 && counts.failed === 0
 }
 
 function matchesPostIntentTurnEventCounts(
   state: PostIntentHeldWakeState,
+  waitSuspended: boolean,
+  dependencyResumeEvents: number,
   baseline: PostIntentTurnEventCounts,
   current: PostIntentTurnEventCounts,
 ): boolean {
-  if (!emptyPostIntentTurnEventCounts(baseline)) return false
-  const expectedResumed = state === "pending" ? 0 : 1
-  return current.resumed === baseline.resumed + expectedResumed
+  if (!matchesPostIntentTurnEventBaseline(waitSuspended, dependencyResumeEvents, baseline)) return false
+  const expectedResumed = baseline.resumed + (state === "pending" ? 0 : 1)
+  return current.resumed === expectedResumed
     && current.completed === baseline.completed && current.failed === baseline.failed
 }
 
 describe("post-intent held Turn event counts", () => {
   const empty = { resumed: 0, completed: 0, failed: 0 }
 
-  it("keeps resume and terminal event counts distinct for the exact Turn", () => {
-    expect(matchesPostIntentTurnEventCounts("pending", empty, empty)).toBe(true)
-    expect(matchesPostIntentTurnEventCounts("pending", empty, { ...empty, resumed: 1 })).toBe(false)
-    expect(matchesPostIntentTurnEventCounts("pending", empty, { ...empty, completed: 1 })).toBe(false)
-    expect(matchesPostIntentTurnEventCounts("pending", empty, { ...empty, failed: 1 })).toBe(false)
-    expect(matchesPostIntentTurnEventCounts("dispatch_pending", empty, { ...empty, resumed: 1 })).toBe(true)
-    expect(matchesPostIntentTurnEventCounts("published", empty, { ...empty, resumed: 1 })).toBe(true)
-    expect(matchesPostIntentTurnEventCounts("published", empty, { ...empty, resumed: 2 })).toBe(false)
-    expect(matchesPostIntentTurnEventCounts("published", empty, { ...empty, completed: 1 })).toBe(false)
-    expect(matchesPostIntentTurnEventCounts("published", empty, { ...empty, failed: 1 })).toBe(false)
-    expect(matchesPostIntentTurnEventCounts("published", { ...empty, resumed: 1 }, { resumed: 2, completed: 0, failed: 0 })).toBe(false)
+  it("binds the prior dependency resume and counts only the exact approval resume", () => {
+    const dependencyResumed = { ...empty, resumed: 1 }
+    expect(matchesPostIntentTurnEventBaseline(false, 0, empty)).toBe(true)
+    expect(matchesPostIntentTurnEventBaseline(true, 1, dependencyResumed)).toBe(true)
+    expect(matchesPostIntentTurnEventBaseline(false, 0, dependencyResumed)).toBe(false)
+    expect(matchesPostIntentTurnEventBaseline(true, 1, empty)).toBe(false)
+    expect(matchesPostIntentTurnEventBaseline(true, 2, { ...empty, resumed: 2 })).toBe(false)
+    expect(matchesPostIntentTurnEventBaseline(false, 0, { ...empty, completed: 1 })).toBe(false)
+    expect(matchesPostIntentTurnEventBaseline(false, 0, { ...empty, failed: 1 })).toBe(false)
+    expect(matchesPostIntentTurnEventBaseline(true, 1, { ...empty, resumed: 2 })).toBe(false)
+    expect(matchesPostIntentTurnEventCounts("pending", false, 0, empty, empty)).toBe(true)
+    expect(matchesPostIntentTurnEventCounts("pending", true, 1, dependencyResumed, dependencyResumed)).toBe(true)
+    expect(matchesPostIntentTurnEventCounts("pending", true, 1, dependencyResumed,
+      { ...dependencyResumed, resumed: 2 })).toBe(false)
+    expect(matchesPostIntentTurnEventCounts("dispatch_pending", true, 1, dependencyResumed,
+      { ...dependencyResumed, resumed: 2 })).toBe(true)
+    expect(matchesPostIntentTurnEventCounts("published", true, 1, dependencyResumed,
+      { ...dependencyResumed, resumed: 2 })).toBe(true)
+    expect(matchesPostIntentTurnEventCounts("published", false, 0, empty, { ...empty, resumed: 1 })).toBe(true)
+    expect(matchesPostIntentTurnEventCounts("published", false, 0, empty, { ...empty, resumed: 2 })).toBe(false)
+    expect(matchesPostIntentTurnEventCounts("published", false, 0, empty, { ...empty, resumed: 1, completed: 1 })).toBe(false)
+    expect(matchesPostIntentTurnEventCounts("published", false, 0, empty, { ...empty, resumed: 1, failed: 1 })).toBe(false)
+    expect(matchesPostIntentTurnEventCounts("published", true, 1, dependencyResumed, { ...dependencyResumed, resumed: 1 })).toBe(false)
   })
 })
 
@@ -7974,7 +7994,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
 
   async function readPostIntentParkedSnapshot(fill: ReviewedFillWitness, rootTaskId: string) {
     const { userId, sessionId, fillTurnId, fillerTaskId, fillerAttemptCount, applicationTaskId } = fill
-    const [turn, roots, fillers, receipts, dispatches, history, turnEvents] = await Promise.all([
+    const [turn, roots, fillers, receipts, dispatches, history] = await Promise.all([
       testDb.agentTurn.findFirst({ where: { id: fillTurnId, sessionId, userId }, select: { status: true, rootTaskId: true,
         revision: true, leaseVersion: true, leaseOwnerId: true, leaseStartedAt: true, leaseExpiresAt: true, completedAt: true } }),
       testDb.subAgentTask.findMany({ where: { id: rootTaskId, rootTaskId, sessionId, turnId: fillTurnId, parentTaskId: null,
@@ -7987,7 +8007,6 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       testDb.agentOutbox.findMany({ where: { aggregateId: sessionId, topic: "agent.turn.dispatch",
         idempotencyKey: `turn-dispatch:${fillTurnId}` }, take: 2 }),
       readReviewedFillHistory({ sessionId, turnId: fillTurnId }),
-      readPostIntentTurnEventCounts(sessionId, fillTurnId),
     ])
     const root = roots[0], filler = fillers[0], rootResult = jsonRecord(root?.result), waitId = rootResult?.waitId
     if (!turn || (turn.status !== "waiting_for_approval" && turn.status !== "queued")
@@ -8001,21 +8020,33 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       throw new Error("reviewed_post_intent_parked_snapshot_invalid")
     }
     const wait = await testDb.agentWaitCondition.findFirst({ where: { id: waitId, userId, sessionId, turnId: fillTurnId,
-      parentTaskId: rootTaskId }, select: { id: true, status: true, targetTaskIds: true, matchedTaskIds: true,
+      parentTaskId: rootTaskId }, select: { id: true, status: true, targetTaskIds: true, matchedTaskIds: true, suspendedAt: true,
       consumedAt: true, result: true } })
     if (!wait || wait.status !== "ready" || !wait.consumedAt || !isDeepStrictEqual(wait.targetTaskIds, [fillerTaskId])
       || !isDeepStrictEqual(wait.matchedTaskIds, [fillerTaskId])) throw new Error("reviewed_post_intent_dependency_invalid")
-    return { turn, root, filler, wait, receipt: receipts[0], dispatch: dispatches[0], history, turnEvents }
-  }
-
-  async function readPostIntentTurnEventCounts(sessionId: string, turnId: string): Promise<PostIntentTurnEventCounts> {
-    const scope = { sessionId, turnId }
-    const [resumed, completed, failed] = await Promise.all([
-      testDb.agentEvent.count({ where: { ...scope, type: "turn.resumed" } }),
-      testDb.agentEvent.count({ where: { ...scope, type: "turn.completed" } }),
-      testDb.agentEvent.count({ where: { ...scope, type: "turn.failed" } }),
-    ])
-    return { resumed, completed, failed }
+    const [eventCounts] = await testDb.$queryRaw<{
+      resumed: number; completed: number; failed: number; dependencyResumeEvents: number; waitSuspended: boolean
+    }[]>`
+      SELECT COUNT(*) FILTER (WHERE event."type" = 'turn.resumed')::int AS "resumed",
+        COUNT(*) FILTER (WHERE event."type" = 'turn.completed')::int AS "completed",
+        COUNT(*) FILTER (WHERE event."type" = 'turn.failed')::int AS "failed",
+        COUNT(*) FILTER (WHERE event."type" = 'turn.resumed' AND event."actor" = 'system' AND event."itemId" IS NULL AND event."taskId" IS NULL
+          AND event."correlationId" = ${fillTurnId} AND event."causationId" = ${waitId}
+          AND event."idempotencyKey" = ${`agent-wait:${waitId}:resumed`}
+          AND event."payload"->>'waitId' = ${waitId} AND event."payload"->>'turnId' = ${fillTurnId}
+          AND event."payload"->>'status' = 'ready'
+          AND event."payload"->'matchedTaskIds' = jsonb_build_array(${fillerTaskId}::text))::int AS "dependencyResumeEvents",
+        EXISTS (SELECT 1 FROM "agent_wait_conditions" AS waitSnapshot
+          WHERE waitSnapshot."id" = ${waitId} AND waitSnapshot."userId" = ${userId}
+            AND waitSnapshot."sessionId" = ${sessionId} AND waitSnapshot."turnId" = ${fillTurnId}
+            AND waitSnapshot."parentTaskId" = ${rootTaskId} AND waitSnapshot."suspendedAt" IS NOT NULL) AS "waitSuspended"
+      FROM "agent_events" AS event WHERE event."sessionId" = ${sessionId} AND event."turnId" = ${fillTurnId}`
+    if (!eventCounts || ![eventCounts.resumed, eventCounts.completed, eventCounts.failed, eventCounts.dependencyResumeEvents].every(Number.isSafeInteger)
+      || typeof eventCounts.waitSuspended !== "boolean" || eventCounts.waitSuspended !== (wait.suspendedAt instanceof Date)) {
+      throw new Error("reviewed_post_intent_event_snapshot_unavailable")
+    }
+    return { turn, root, filler, wait, receipt: receipts[0], dispatch: dispatches[0], history,
+      turnEvents: eventCounts, dependencyResumeEvents: eventCounts.dependencyResumeEvents, waitSuspended: eventCounts.waitSuspended }
   }
 
   it("keeps the original reviewed Fill parked while its approved submit intent is held", async () => {
@@ -8035,7 +8066,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     let failure: string | undefined
     let parkedDisposition: Awaited<ReturnType<typeof readPostIntentParkedWake>> | "not_checked" = "not_checked"
     let parkedSubstage = "not_entered"
-    let parkedSnapshotFacts: { turnStatus: string; turnEvents: PostIntentTurnEventCounts; historyMatches: boolean } | null = null
+    let parkedSnapshotFacts: { turnStatus: string; waitSuspended: boolean; dependencyResumeEvents: number;
+      turnEvents: PostIntentTurnEventCounts; historyMatches: boolean } | null = null
     let stage = "worker_start"
     try {
       await queueOperationBeforeDeadline(queue, () => queue.pause(), Date.now() + 10_000)
@@ -8058,8 +8090,6 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       }), 30_000)
       const { rootTaskId } = pending
       if (!rootTaskId) throw new Error("reviewed_post_intent_original_root_missing")
-      const eventBaseline = await readPostIntentTurnEventCounts(sessionId, fillTurnId)
-      if (!emptyPostIntentTurnEventCounts(eventBaseline)) throw new Error("reviewed_post_intent_event_baseline_invalid")
       originalWakeScope = { userId, sessionId, jobId, applicationTaskId, fillTurnId, rootTaskId, approvalId,
         priorLeaseVersion: pending.leaseVersion }
       const before = await pollReviewed("reviewed_post_intent_original_filler_missing", async () => {
@@ -8073,6 +8103,18 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           && filler.interruptRequestedAt === null && filler.attemptCount === fillerAttemptCount && history.steps.length > 0
           && jsonRecord(filler.result)?.status === "filled_for_user_review" ? history : null
       }, 30_000)
+      parkedSubstage = "event_baseline"
+      stage = "parked"
+      const eventBaselineSnapshot = await readPostIntentParkedSnapshot(fill, rootTaskId)
+      const waitSuspended = eventBaselineSnapshot.waitSuspended
+      const dependencyResumeEvents = eventBaselineSnapshot.dependencyResumeEvents
+      const eventBaseline = eventBaselineSnapshot.turnEvents
+      parkedSnapshotFacts = { turnStatus: eventBaselineSnapshot.turn.status, waitSuspended, dependencyResumeEvents,
+        turnEvents: eventBaseline, historyMatches: isDeepStrictEqual(eventBaselineSnapshot.history, before) }
+      if (eventBaselineSnapshot.turn.status !== "waiting_for_approval" || !isDeepStrictEqual(eventBaselineSnapshot.history, before)
+        || !matchesPostIntentTurnEventBaseline(waitSuspended, dependencyResumeEvents, eventBaseline)) {
+        throw new Error("reviewed_post_intent_event_baseline_invalid")
+      }
 
       stage = "approval"
       const holdDeadline = Date.now() + 10_000
@@ -8163,11 +8205,14 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       const readHeldSnapshot = async () => {
         for (let attempt = 0; attempt < 3; attempt++) {
           const snapshot = await readPostIntentParkedSnapshot(fill!, rootTaskId)
-          parkedSnapshotFacts = { turnStatus: snapshot.turn.status, turnEvents: snapshot.turnEvents,
+          const currentWaitSuspended = snapshot.waitSuspended
+          parkedSnapshotFacts = { turnStatus: snapshot.turn.status, waitSuspended: currentWaitSuspended,
+            dependencyResumeEvents: snapshot.dependencyResumeEvents, turnEvents: snapshot.turnEvents,
             historyMatches: isDeepStrictEqual(snapshot.history, before) }
           const expectedStatus = heldWakeState === "pending" ? "waiting_for_approval" : "queued"
           if (snapshot.turn.status === expectedStatus && isDeepStrictEqual(snapshot.history, before)
-            && matchesPostIntentTurnEventCounts(heldWakeState, eventBaseline, snapshot.turnEvents)) return snapshot
+            && currentWaitSuspended === waitSuspended && snapshot.dependencyResumeEvents === dependencyResumeEvents
+            && matchesPostIntentTurnEventCounts(heldWakeState, waitSuspended, dependencyResumeEvents, eventBaseline, snapshot.turnEvents)) return snapshot
           const checkpoint = await reviewedWakeupCheckpoint(userId, sessionId, fillTurnId, waitItemId)
           const nextState = readHeldWakeState(checkpoint)
           if (!canAdvanceHeldState(heldWakeState, nextState)) {
@@ -8181,7 +8226,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       const stableParkedSnapshot = (snapshot: Awaited<ReturnType<typeof readPostIntentParkedSnapshot>>) => {
         const turn = Object.fromEntries(Object.entries(snapshot.turn).filter(([key]) => key !== "status" && key !== "revision"))
         return { turn, root: snapshot.root, filler: snapshot.filler, wait: snapshot.wait,
-          receipt: snapshot.receipt, history: snapshot.history, turnEvents: snapshot.turnEvents }
+          receipt: snapshot.receipt, history: snapshot.history, turnEvents: snapshot.turnEvents,
+          dependencyResumeEvents: snapshot.dependencyResumeEvents }
       }
       let heldSnapshot = await readHeldSnapshot()
       const alignWakeProof = async () => {
