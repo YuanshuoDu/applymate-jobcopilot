@@ -95,7 +95,7 @@ export function useCurrentRunningRootSelection(input: {
   const url = needsLookup && target ? currentRootWaitTaskLookupUrl(input.sessionId, target.rootTaskId) : null
   const fence = useRef(createCurrentRootWaitReadFence())
   const [lease, setLease] = useState<CurrentRootWaitReadLease | null>(null)
-  const [read, setRead] = useState<{ readonly lease: CurrentRootWaitReadLease; readonly task: ChildWorkerTask | null } | null>(null)
+  const [read, setRead] = useState<{ readonly lease: CurrentRootWaitReadLease; readonly body: unknown } | null>(null)
 
   useLayoutEffect(() => {
     const active = fence.current.activate(input.enabled ? requestKey : null)
@@ -105,21 +105,21 @@ export function useCurrentRunningRootSelection(input: {
   }, [input.enabled, requestKey])
 
   useEffect(() => {
-    if (!needsLookup || !target || !requestKey || !url || !lease || lease.key !== requestKey) return
+    if (!requestKey || !url || !lease || lease.key !== requestKey) return
     const controller = new AbortController()
     let current = true
     void fetch(url, { method: 'GET', credentials: 'same-origin', cache: 'no-store', signal: controller.signal,
       headers: { accept: 'application/json' } }).then(async response => {
       const body: unknown = await response.json().catch(() => null)
       if (current && fence.current.isCurrent(lease)) {
-        setRead({ lease, task: response.ok ? parseCurrentRunningRootTaskResponse(target, body) : null })
+        setRead({ lease, body: response.ok ? body : null })
       }
-    }).catch(() => { if (current && fence.current.isCurrent(lease)) setRead({ lease, task: null }) })
+    }).catch(() => { if (current && fence.current.isCurrent(lease)) setRead({ lease, body: null }) })
     return () => { current = false; controller.abort() }
-  }, [lease, needsLookup, requestKey, target, url])
+  }, [lease, requestKey, url])
 
-  const fetched = Boolean(lease && lease.key === requestKey && read?.lease.generation === lease.generation
-    && fence.current.isCurrent(lease)) ? read?.task ?? null : null
+  const fetched = target && lease && lease.key === requestKey && read?.lease.generation === lease.generation
+    && fence.current.isCurrent(lease) ? parseCurrentRunningRootTaskResponse(target, read?.body) : null
   const root = pageRows.length > 0 && !pageTask ? null : pageTask ?? fetched
   const observed = useMemo(() => {
     const rowWatermark = { ...turnObservation.watermark, rootTask: turnObservation.watermark.rootTask && { ...turnObservation.watermark.rootTask } }

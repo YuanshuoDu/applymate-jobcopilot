@@ -77,6 +77,20 @@ export function parsePausedRootTaskResponse(scope: RootReadScope, value: unknown
   }
 }
 
+export function shouldReadPausedRootTask(
+  scope: RootReadScope | null, listed: readonly ChildWorkerTask[], visible: ChildWorkerTask | null,
+): boolean {
+  if (!scope) return false
+  if (listed.length === 0) return true
+  if (listed.length !== 1 || visible) return false
+  const row = listed[0]
+  return row.id === scope.rootTaskId && row.rootTaskId === scope.rootTaskId
+    && row.sessionId === scope.sessionId && row.turnId === scope.turnId && row.parentTaskId === null
+    && row.role === 'orchestrator' && row.taskType === 'root'
+    && canonicalTime(row.updatedAt) && canonicalTime(scope.rootUpdatedAt)
+    && Date.parse(row.updatedAt) < Date.parse(scope.rootUpdatedAt)
+}
+
 export async function fetchPausedObjectiveRootTask(
   scope: RootReadScope, signal: AbortSignal, fetcher: typeof fetch = fetch,
 ): Promise<ChildWorkerTask | null> {
@@ -128,7 +142,8 @@ function usePausedRoot(input: Input) {
   const listed = scope ? tasks.filter(row => row.id === scope.rootTaskId || row.turnId === scope.turnId
     && (row.parentTaskId === null || row.id === row.rootTaskId)) : []
   const visible = scope ? parsePausedRootTaskResponse(scope, { tasks: listed }) : null
-  const requestKey = target && listed.length === 0
+  const shouldRead = shouldReadPausedRootTask(scope, listed, visible)
+  const requestKey = target && shouldRead
     ? JSON.stringify([currentRootWaitTargetRequestKey(target, lifecycleRevision), target.rootUpdatedAt])
     : null
   const fence = useRef(createCurrentRootWaitReadFence())
@@ -153,7 +168,7 @@ function usePausedRoot(input: Input) {
 
   const readTask = result && lease && result.lease === lease && lease.key === requestKey
     && fence.current.isCurrent(lease) ? result.task : null
-  return { target, task: listed.length ? visible : readTask }
+  return { target, task: requestKey ? readTask : visible }
 }
 
 function record(value: unknown): value is Record<string, unknown> {
