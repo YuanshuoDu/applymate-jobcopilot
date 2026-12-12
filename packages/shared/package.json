@@ -42,6 +42,10 @@
       "types": "./dist/agent-redaction.d.ts",
       "default": "./dist/agent-redaction.js"
     },
+    "./reviewed-fill-accounting-signature": {
+      "types": "./dist/reviewed-fill-accounting-signature.d.ts",
+      "default": "./dist/reviewed-fill-accounting-signature.js"
+    },
     "./pinned-outbound": {
       "types": "./dist/pinned-outbound.d.ts",
       "default": "./dist/pinned-outbound.js"
