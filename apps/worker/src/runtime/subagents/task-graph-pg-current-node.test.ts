@@ -1,3 +1,4 @@
+import { Buffer } from "node:buffer"
 import { describe, expect, it } from "vitest"
 import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION } from "../planning/task-graph-verification.js"
 import { ROLE_RESULT_SCHEMA } from "./role-results.js"
@@ -60,7 +61,7 @@ const recovery = {
 } as const
 const validScoutResultWithSidecars: Record<string, unknown> = {
   ...canonicalScoutEnvelope, taskGraphVerificationReport: report,
-  discoveryAttempt: attemptSidecar(), discoveryRecovery: recovery,
+  discoveryAttempt: attemptSidecar(),
 }
 
 type FixtureOptions = Partial<{
@@ -74,7 +75,6 @@ type FixtureOptions = Partial<{
   hasPrivateSelectionContext: boolean
   registeredScoutEnvelope: unknown
   includeAttempt: boolean
-  includeRecovery: boolean
   discoveryAttempt: unknown
   discoveryRecovery: unknown
   result: unknown
@@ -87,12 +87,11 @@ function attemptSidecar(attemptCount = 1) {
 function completedScoutResult(options: FixtureOptions = {}): unknown {
   if (Object.hasOwn(options, "result")) return options.result
   const attempt = Object.hasOwn(options, "discoveryAttempt") ? options.discoveryAttempt : attemptSidecar(options.attemptCount)
-  const recoverySidecar = Object.hasOwn(options, "discoveryRecovery") ? options.discoveryRecovery : recovery
   return {
     ...canonicalScoutEnvelope,
     taskGraphVerificationReport: report,
     ...(options.includeAttempt === false ? {} : { discoveryAttempt: attempt }),
-    ...(options.includeRecovery === false ? {} : { discoveryRecovery: recoverySidecar }),
+    ...(Object.hasOwn(options, "discoveryRecovery") ? { discoveryRecovery: options.discoveryRecovery } : {}),
   }
 }
 
@@ -140,7 +139,7 @@ function loadedRepair(): LoadedGraph {
   return { rootTaskId: "root-1", snapshot, item: { id: "task_graph:root-1", revision: 2, content: snapshot, createdAt: new Date(0) }, state, tasks }
 }
 
-function loadedAnalyst(): LoadedGraph {
+function loadedAnalyst(resultOverride?: unknown): LoadedGraph {
   const result = { schemaVersion: ROLE_RESULT_SCHEMA, role: "analyst", status: "completed", findings: [], evidence: [], summary: "No findings" }
   const envelope = { finalItemId: "final-analyst", finalText: JSON.stringify(result), status: "completed", stepCount: 1, structuredResult: result, toolCallCount: 1,
     taskGraphVerificationReport: { ...report, criteria: [{ criterionId: "finding-count", status: "passed", reasonCode: "criteria_met" }] } }
@@ -153,7 +152,7 @@ function loadedAnalyst(): LoadedGraph {
     attemptCount: 1, failureReason: null, result: envelope }
   const state = taskGraphState(snapshot, 2, new Map([[task.id, { status: task.status, failureReason: task.failureReason }]]), [])
   return { rootTaskId: "root-1", snapshot, item: { id: "task_graph:root-1", revision: 2, content: snapshot, createdAt: new Date(0) },
-    state, tasks: new Map([[task.id, task]]) }
+    state, tasks: new Map([[task.id, resultOverride === undefined ? task : { ...task, result: resultOverride }]]) }
 }
 
 describe("current TaskGraph query footprint projection", () => {
@@ -187,18 +186,11 @@ describe("current TaskGraph query footprint projection", () => {
     expect(node).not.toHaveProperty("discoveryQueryFootprint")
   })
 
-  it("validates recovery metadata independently and strips only its exact current-attempt shape", () => {
+  it("does not project completed recovery metadata without a persisted producer", () => {
     const withoutAttempt = currentTaskGraph(loaded({ includeAttempt: false })).nodes[0]!
     expect(withoutAttempt.resultProjection).toEqual(projectTaskGraphResult("scout", "completed", canonicalScoutEnvelope))
     expect(withoutAttempt).not.toHaveProperty("discoveryAttemptHealth")
-
-    for (const invalid of [
-      { ...recovery, attemptCount: 2 },
-      { ...recovery, jobIds: ["not-a-canonical-job-id"] },
-      { ...recovery, unexpected: "extra" },
-    ]) {
-      expect(currentTaskGraph(loaded({ discoveryRecovery: invalid })).nodes[0]?.resultProjection?.availability).toBe("unavailable")
-    }
+    expect(currentTaskGraph(loaded({ discoveryRecovery: recovery })).nodes[0]?.resultProjection?.availability).toBe("unavailable")
   })
 
   it("keeps malformed, conflicting, out-of-scope and unknown discovery metadata unavailable", () => {
@@ -243,11 +235,23 @@ describe("current TaskGraph query footprint projection", () => {
     expect(graph.nodes[1]?.resultProjection).toEqual(projectTaskGraphResult("scout", "completed", canonicalScoutEnvelope))
   })
 
-  it("preserves the source envelope byte bound while removing verified metadata", () => {
-    const serialized = JSON.stringify(validScoutResultWithSidecars)
-    const oversized = `${serialized.slice(0, 1)}${" ".repeat(TASK_GRAPH_RESULT_SOURCE_BYTE_LIMIT)}${serialized.slice(1)}`
-    const node = currentTaskGraph(loaded({ result: oversized })).nodes[0]!
-    expect(node.resultProjection?.availability).toBe("unavailable")
+  it("keeps the canonical envelope byte bound after removing a verified report", () => {
+    const analystResult = { schemaVersion: ROLE_RESULT_SCHEMA, role: "analyst", status: "completed", findings: [], evidence: [], summary: "No findings" }
+    const canonicalBase = { finalItemId: "final-analyst", finalText: "", status: "completed", stepCount: 1,
+      structuredResult: analystResult, toolCallCount: 1 }
+    const finalText = "x".repeat(TASK_GRAPH_RESULT_SOURCE_BYTE_LIMIT - Buffer.byteLength(JSON.stringify(canonicalBase), "utf8") - 8)
+    const canonicalEnvelope = { ...canonicalBase, finalText }
+    const reportWithAnalystCriterion = { ...report, criteria: [{ criterionId: "finding-count", status: "passed", reasonCode: "criteria_met" }] }
+    const storedEnvelope = { ...canonicalEnvelope, taskGraphVerificationReport: reportWithAnalystCriterion }
+
+    expect(Buffer.byteLength(JSON.stringify(canonicalEnvelope), "utf8")).toBe(TASK_GRAPH_RESULT_SOURCE_BYTE_LIMIT - 8)
+    expect(Buffer.byteLength(JSON.stringify(storedEnvelope), "utf8")).toBeGreaterThan(TASK_GRAPH_RESULT_SOURCE_BYTE_LIMIT)
+    expect(currentTaskGraph(loadedAnalyst(storedEnvelope)).nodes[0]?.resultProjection)
+      .toEqual(projectTaskGraphResult("analyst", "completed", canonicalEnvelope))
+
+    const oversizedCanonical = { ...canonicalEnvelope, finalText: `${finalText}${"x".repeat(16)}` }
+    const oversizedStored = { ...oversizedCanonical, taskGraphVerificationReport: reportWithAnalystCriterion }
+    expect(currentTaskGraph(loadedAnalyst(oversizedStored)).nodes[0]?.resultProjection?.availability).toBe("unavailable")
   })
 
   it("keeps malformed verification sidecars on the existing fail-closed path", () => {
@@ -272,7 +276,7 @@ describe("current TaskGraph query footprint projection", () => {
 
 describe("current TaskGraph active child deadline advisory", () => {
   function withDeadline(status: string, deadlineAt: unknown, observedAt: unknown = "2026-11-23T12:00:00.000Z") {
-    const base = loaded("ordinary"), task = base.tasks.get("child-1")!
+    const base = loaded({ turn: "ordinary" }), task = base.tasks.get("child-1")!
     const liveTask = { ...task, status: status as typeof task.status, result: status === "completed" ? task.result : null, absoluteDeadlineAt: deadlineAt, deadlineObservedAt: observedAt }
     const state = taskGraphState(base.snapshot!, 2, new Map([["child-1", { status: liveTask.status, failureReason: null }]]), [])
     return currentTaskGraph({ ...base, state, tasks: new Map([["child-1", liveTask]]) })
@@ -287,7 +291,7 @@ describe("current TaskGraph active child deadline advisory", () => {
   })
 
   it("keeps deadline entries in persisted graph node order independent of task row order", () => {
-    const base = loaded("ordinary"), template = base.snapshot!.nodes[0]!
+    const base = loaded({ turn: "ordinary" }), template = base.snapshot!.nodes[0]!
     const snapshot = { ...base.snapshot!, nodes: ["first", "second", "third"].map((key, index) => ({
       ...template, key, taskId: `child-${index + 1}`,
     })) }
@@ -314,6 +318,6 @@ describe("current TaskGraph active child deadline advisory", () => {
   })
 
   it("remains compatible with an older graph fixture that has no deadline columns", () => {
-    expect(currentTaskGraph(loaded("ordinary")).activeChildDeadlines).toBeUndefined()
+    expect(currentTaskGraph(loaded({ turn: "ordinary" })).activeChildDeadlines).toBeUndefined()
   })
 })
