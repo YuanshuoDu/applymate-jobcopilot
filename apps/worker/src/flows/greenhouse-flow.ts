@@ -139,7 +139,7 @@ export async function runGreenhouseFlow(
         if (!reviewedFormValidityObserved) {
           reviewedFormValidityObserved = true;
           const observation = observeReviewedGreenhouseFormValidity(reviewedField.locator);
-          if (observation) await observation;
+          if (observation) void observation;
         }
         return reviewed.onBeforeSubmit({ destination: intent, ...field, attachment: reviewedUpload.attachment });
       }

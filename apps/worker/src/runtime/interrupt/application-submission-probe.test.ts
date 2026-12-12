@@ -59,7 +59,7 @@ beforeEach(() => {
   appendFencedSubmitAudit.mockClear();
   recordReviewedStop.mockReset().mockResolvedValue(false);
 });
-afterEach(() => vi.useRealTimers());
+afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs(); vi.restoreAllMocks(); });
 
 describe("application submission Stop probe", () => {
   it("commits the marker under the exact fence, then holds a fresh fence through the request boundary", async () => {
@@ -187,6 +187,9 @@ describe("application submission Stop probe", () => {
   });
 
   it("commits the exact reviewed Stop witness before declining the held request", async () => {
+    vi.stubEnv("CI", "true");
+    vi.stubEnv("APPLICATION_TASK_FULL_LOOP_EGRESS_ISOLATED", "true");
+    const write = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
     const { pool, clients } = fakePool();
     readTurnState.mockResolvedValueOnce({ sessionStatus: "running", turnStatus: "in_progress", interrupted: false })
       .mockResolvedValueOnce({ sessionStatus: "running", turnStatus: "interrupted", interrupted: true });
@@ -199,9 +202,13 @@ describe("application submission Stop probe", () => {
     expect(recordReviewedStop).toHaveBeenCalledExactlyOnceWith(clients[1], scope, "source-turn-1");
     expect(clients[1]?.query).toHaveBeenLastCalledWith("COMMIT");
     expect(clients[1]?.release).toHaveBeenCalledOnce();
+    expect(write).toHaveBeenCalledExactlyOnceWith("REVIEWED_SUBMIT_STOP_PROBE durable_stop\n");
   });
 
   it.each(["ROLLBACK", "throw"] as const)("keeps a %s Stop commit uncertain and never grants the request", async command => {
+    vi.stubEnv("CI", "true");
+    vi.stubEnv("APPLICATION_TASK_FULL_LOOP_EGRESS_ISOLATED", "true");
+    const write = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
     const { pool, clients } = fakePool("in_progress", false, 1, false, command);
     readTurnState.mockResolvedValueOnce({ sessionStatus: "running", turnStatus: "in_progress", interrupted: false })
       .mockResolvedValueOnce({ sessionStatus: "running", turnStatus: "interrupted", interrupted: true });
@@ -213,9 +220,13 @@ describe("application submission Stop probe", () => {
     expect(fence.state).toBe("uncertain");
     expect(clients[1]?.query).toHaveBeenLastCalledWith("ROLLBACK");
     expect(clients[1]?.release).toHaveBeenCalledWith(true);
+    expect(write).not.toHaveBeenCalledWith("REVIEWED_SUBMIT_STOP_PROBE durable_stop\n");
   });
 
   it("does not persist a reviewed witness for an unproven Stop", async () => {
+    vi.stubEnv("CI", "true");
+    vi.stubEnv("APPLICATION_TASK_FULL_LOOP_EGRESS_ISOLATED", "true");
+    const write = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
     const { pool, clients } = fakePool();
     readTurnState.mockResolvedValueOnce({ sessionStatus: "running", turnStatus: "in_progress", interrupted: false })
       .mockResolvedValueOnce({ sessionStatus: "closed", turnStatus: "in_progress", interrupted: false });
@@ -226,6 +237,7 @@ describe("application submission Stop probe", () => {
     expect(fence.state).toBe("stopped");
     expect(recordReviewedStop).toHaveBeenCalledOnce();
     expect(clients[1]?.query).toHaveBeenLastCalledWith("ROLLBACK");
+    expect(write).toHaveBeenCalledExactlyOnceWith("REVIEWED_SUBMIT_STOP_PROBE conservative_abort\n");
   });
 
   it("keeps a failed Stop witness write uncertain without releasing the request", async () => {
