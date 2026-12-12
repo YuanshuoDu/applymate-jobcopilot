@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto"
 import type pg from "pg"
+import { ANALYST_JOB_SOURCE_PROOF_SCHEMA, analystJobSourceMaterialDigest } from "../tools/job-source-proof.js"
 import { isCanonicalJobId } from "../tools/job-read-output-redaction.js"
 import type { JobRecord } from "../tools/read-tools.js"
 import type { ScheduledDraftAnalystProof } from "./scheduled-draft-candidate-analyst-proof.js"
@@ -9,7 +10,6 @@ import type { TaskGraphSnapshot, StoredTaskGraphNode } from "./task-graph-snapsh
 import { canonicalTaskGraphJson } from "./task-graph-snapshot.js"
 import { createObjectiveTailorAnalystProofReader } from "./objective-tailor-candidate.js"
 
-const ANALYST_SOURCE_PROOF_SCHEMA = "agent-harness.v2.analyst-job-source-proof.v1"
 const SHA256 = /^[a-f0-9]{64}$/
 type Queryable = Pick<pg.PoolClient, "query">
 type Row = Record<string, unknown>
@@ -45,10 +45,10 @@ export async function readObjectiveTailorAnalystMaterialProof(
     if (!sourceProof) return undefined
     const job = await readCurrentJob(client, scope.userId, jobId, lockJob)
     if (!job) return undefined
-    const materialDigest = await analystMaterialDigest(job)
+    const materialDigest = analystJobSourceMaterialDigest(job)
     if (!materialDigest || materialDigest !== sourceProof.materialDigest) return undefined
     const analystProofDigest = sha256({
-      schemaVersion: ANALYST_SOURCE_PROOF_SCHEMA,
+      schemaVersion: ANALYST_JOB_SOURCE_PROOF_SCHEMA,
       analyst: proof.binding,
       sourceProof: { ...sourceProof, callItemId: call.id, callItemRevision: Number(call.revision) },
     })
@@ -120,7 +120,7 @@ function validProofRow(
     || row.rootTaskId !== scope.rootTaskId || row.taskId !== node.taskId || row.attemptCount !== proof.binding.attemptCount
     || row.stepId !== call.stepId || row.toolCallId !== record(call.content)?.toolCallId
     || row.resultItemId !== result.id || row.resultItemRevision !== result.revision || row.jobId !== jobId
-    || row.proofSchemaVersion !== ANALYST_SOURCE_PROOF_SCHEMA || typeof row.materialDigest !== "string" || !SHA256.test(row.materialDigest)) return undefined
+    || row.proofSchemaVersion !== ANALYST_JOB_SOURCE_PROOF_SCHEMA || typeof row.materialDigest !== "string" || !SHA256.test(row.materialDigest)) return undefined
   return row as unknown as ProofRow
 }
 
@@ -128,15 +128,6 @@ async function readCurrentJob(client: Queryable, userId: string, jobId: string, 
   const result = await client.query<JobRecord>(`SELECT "id", "company", "role", "location", "status", "score", "url", "source", "salary", "description", "keywords"
     FROM "Job" WHERE "id" = $1 AND "userId" = $2${lock ? " FOR SHARE" : ""}`, [jobId, userId])
   return result.rows.length === 1 && result.rows[0]?.id === jobId ? result.rows[0] : undefined
-}
-
-async function analystMaterialDigest(job: JobRecord): Promise<string | undefined> {
-  const moduleValue: unknown = await import("../tools/job-source-proof.js")
-  const module = record(moduleValue), schema = module?.ANALYST_JOB_SOURCE_PROOF_SCHEMA
-  const digest = module?.analystJobSourceMaterialDigest
-  if (schema !== ANALYST_SOURCE_PROOF_SCHEMA || typeof digest !== "function") return undefined
-  const value = (digest as (input: unknown) => unknown)(job)
-  return typeof value === "string" && SHA256.test(value) ? value : undefined
 }
 
 function exactRecord(value: unknown, keys: readonly string[]): Row | undefined {
