@@ -137,7 +137,7 @@ async function createFillTurn(
     if (!predecessor) throw new AgentCommandError("retry_target_invalid", "The bound application fill Turn is unavailable", 409)
     budgetSnapshot = requirePersistedRootBudgetSnapshot(predecessor.budgetSnapshot)
   }
-  const turn = await createRootTurn(tx, identity, CONTENT, undefined, undefined, undefined, undefined, undefined, { budgetSnapshot })
+  const turn = await createRootTurn(tx, identity, CONTENT, undefined, undefined, undefined, undefined, undefined, undefined, { budgetSnapshot })
   const accepted = await acceptInputFacts(tx, identity, CONTENT, turn, "follow_up", "started", true)
   const claim = await tx.applicationTask.updateMany({
     where: { id: applicationTaskId, userId: identity.userId, sessionId: identity.sessionId,

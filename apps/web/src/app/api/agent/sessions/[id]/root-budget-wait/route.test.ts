@@ -111,4 +111,34 @@ describe('GET /api/agent/sessions/[id]/root-budget-wait', () => {
     expect(foreign.status).toBe(404)
     expect(mocks.rawQuery).toHaveBeenCalledTimes(1)
   })
+
+  it('projects a resolved outcome only while the same owner session remains paused and parked', async () => {
+    mocks.sessionFindFirst.mockResolvedValueOnce({ id: 'session_1', status: 'paused' })
+    mocks.rawQuery.mockResolvedValueOnce([validRow({
+      sessionStatus: 'paused', status: 'ready', endedTargetCount: 2,
+      resolvedAt: new Date('2026-12-07T10:30:00.000Z'), readAt: new Date('2026-12-07T10:31:00.000Z'),
+    })])
+    const { GET } = await import('./route')
+    const paused = await GET(request, context)
+    expect(await paused.json()).toMatchObject({ rootBudgetWaitStatus: { status: 'ready', paused: true, endedTargetCount: 2 } })
+
+    mocks.sessionFindFirst.mockResolvedValueOnce({ id: 'session_1', status: 'running' })
+    mocks.rawQuery.mockResolvedValueOnce([validRow({
+      sessionStatus: 'running', status: 'ready', endedTargetCount: 2,
+      resolvedAt: new Date('2026-12-07T10:30:00.000Z'), readAt: new Date('2026-12-07T10:31:00.000Z'),
+    })])
+    const running = await GET(request, context)
+    expect(await running.json()).toEqual({ rootBudgetWaitStatus: null })
+  })
+
+  it('does not read retained or historical wait rows after the Root Turn is requeued', async () => {
+    mocks.turnFindMany.mockResolvedValueOnce([])
+    const { GET } = await import('./route')
+    const response = await GET(request, context)
+    expect(await response.json()).toEqual({ rootBudgetWaitStatus: null })
+    expect(mocks.turnFindMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: { sessionId: 'session_1', userId: 'user_1', status: 'waiting_for_dependency' }, take: 2,
+    }))
+    expect(mocks.rawQuery).not.toHaveBeenCalled()
+  })
 })

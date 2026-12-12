@@ -36,6 +36,7 @@ export function readRootBudgetWaitStatusProjection(value: unknown): RootBudgetWa
     || !Number.isSafeInteger(projection.targetCount) || (projection.targetCount as number) < 1
     || (projection.targetCount as number) > 64 || !Number.isSafeInteger(projection.endedTargetCount)
     || (projection.endedTargetCount as number) < 0 || (projection.endedTargetCount as number) > (projection.targetCount as number)) return null
+  if ((projection.status === 'ready' || projection.status === 'timed_out' || projection.status === 'scope_conflict') && !projection.paused) return null
   if (projection.status === 'ready' && projection.endedTargetCount !== projection.targetCount) return null
   return {
     status: projection.status as RootBudgetWaitStatus,

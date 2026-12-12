@@ -55,9 +55,9 @@ describe('readRootBudgetWaitStatus', () => {
   })
 
   it.each([
-    ['ready', { status: 'ready', endedTargetCount: 2, resolvedAt: new Date('2026-12-07T10:30:00.000Z'), readAt: new Date('2026-12-07T10:31:00.000Z') }, { status: 'ready', endedTargetCount: 2 }],
-    ['timed out', { status: 'timed_out', endedTargetCount: 1, resolvedAt: deadlineAt, readAt: new Date('2026-12-07T11:01:00.000Z') }, { status: 'timed_out', endedTargetCount: 1 }],
-    ['scope conflict', { status: 'scope_conflict', errorCode: 'root_budget_wait_scope_changed', endedTargetCount: 0, resolvedAt: readAt }, { status: 'scope_conflict' }],
+    ['ready', { status: 'ready', sessionStatus: 'paused', endedTargetCount: 2, resolvedAt: new Date('2026-12-07T10:30:00.000Z'), readAt: new Date('2026-12-07T10:31:00.000Z') }, { status: 'ready', paused: true, endedTargetCount: 2 }],
+    ['timed out', { status: 'timed_out', sessionStatus: 'paused', endedTargetCount: 1, resolvedAt: deadlineAt, readAt: new Date('2026-12-07T11:01:00.000Z') }, { status: 'timed_out', paused: true, endedTargetCount: 1 }],
+    ['scope conflict', { status: 'scope_conflict', sessionStatus: 'paused', errorCode: 'root_budget_wait_scope_changed', endedTargetCount: 0, resolvedAt: readAt }, { status: 'scope_conflict', paused: true }],
     ['interrupted', { status: 'interrupted', stepStatus: 'interrupted', resolvedAt: readAt }, { status: 'interrupted' }],
     ['closed', { status: 'closed', stepStatus: 'interrupted', resolvedAt: readAt }, { status: 'closed' }],
   ])('projects the bounded %s state without result details', async (_label, overrides, expected) => {
@@ -92,6 +92,9 @@ describe('readRootBudgetWaitStatus', () => {
     ['consumed wait', { consumedAt: readAt }],
     ['bad wait error code', { status: 'scope_conflict', errorCode: 'other', endedTargetCount: 0, resolvedAt: readAt }],
     ['not-ready target counts', { status: 'ready', endedTargetCount: 1, resolvedAt: readAt }],
+    ['ready outcome not retained by a paused session', { status: 'ready', endedTargetCount: 2, resolvedAt: readAt, sessionStatus: 'running' }],
+    ['timeout outcome not retained by a paused session', { status: 'timed_out', resolvedAt: deadlineAt, readAt: new Date('2026-12-07T11:01:00.000Z'), sessionStatus: 'running' }],
+    ['scope-conflict outcome not retained by a paused session', { status: 'scope_conflict', errorCode: 'root_budget_wait_scope_changed', endedTargetCount: 0, resolvedAt: readAt, sessionStatus: 'running' }],
   ])('hides %s evidence', async (_label, overrides) => {
     rawQuery.mockResolvedValueOnce([validRow(overrides)])
     await expect(readRootBudgetWaitStatus(reader, owner)).resolves.toBeNull()

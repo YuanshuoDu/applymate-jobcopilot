@@ -176,6 +176,7 @@ function projectRow(row: RootBudgetWaitStatusRow, owner: RootBudgetWaitStatusOwn
     || typeof row.status !== 'string' || !STATUSES.has(row.status as RootBudgetWaitStatus)) return null
 
   const status = row.status as RootBudgetWaitStatus
+  if ((status === 'ready' || status === 'timed_out' || status === 'scope_conflict') && row.sessionStatus !== 'paused') return null
   if (status === 'waiting' ? resolvedAt !== null || row.stepStatus !== 'waiting_for_dependency' || endedTargetCount === targetCount
     : resolvedAt === null || resolvedAt < suspendedAt || resolvedAt > readAt) return null
   if (status === 'interrupted' || status === 'closed') {

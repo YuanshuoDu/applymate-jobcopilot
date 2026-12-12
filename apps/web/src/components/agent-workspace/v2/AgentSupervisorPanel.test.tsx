@@ -10,12 +10,22 @@ const supervisorApi = vi.hoisted(() => ({
   calls: [] as string[], responses: new Map<string, unknown>(), options: new Map<string, ReadOptions>(),
   hook: null as HookState | null,
 }))
+const rootWaitRoute = vi.hoisted(() => ({
+  requireAuth: vi.fn(), transaction: vi.fn(), sessionFindFirst: vi.fn(), turnFindMany: vi.fn(), rawQuery: vi.fn(), tenant: vi.fn(),
+}))
 vi.mock('@/lib/hooks', () => ({ useApi: (url: string, options: ReadOptions) => {
   supervisorApi.calls.push(url)
   supervisorApi.options.set(url, options)
   return supervisorApi.responses.get(url) ?? { data: null, loading: false, error: null, refetch: () => undefined }
 } }))
 vi.mock('next-auth/react', () => ({ useSession: () => ({ data: null, status: 'unauthenticated' }) }))
+vi.mock('@/lib/api-helpers', () => ({
+  requireAuth: rootWaitRoute.requireAuth,
+  isErrorResponse: (value: unknown) => value instanceof Response,
+  ok: (data: unknown, status = 200) => Response.json(data, { status }),
+}))
+vi.mock('@/lib/db', () => ({ db: { $transaction: rootWaitRoute.transaction } }))
+vi.mock('@/lib/db/tenant-store', () => ({ runWithTenantContext: rootWaitRoute.tenant }))
 
 // Exercise the real read hook without a browser dependency in the node suite.
 // The component rendering below still uses real React and its usual fixture reads.
@@ -91,6 +101,48 @@ function renderSupervisor(sessionId: string, lifecycleRevision = 0) {
   }} />)
 }
 
+const rootWaitRouteTx = {
+  $queryRaw: rootWaitRoute.rawQuery,
+  agentSession: { findFirst: rootWaitRoute.sessionFindFirst },
+  agentTurn: { findMany: rootWaitRoute.turnFindMany },
+}
+
+function rootWaitRow(status: 'waiting' | 'ready' | 'timed_out', sessionStatus: 'running' | 'paused') {
+  const resolvedAt = status === 'waiting' ? null : new Date('2026-12-07T10:30:00.000Z')
+  return {
+    waitId: 'wait_private', userId: 'user_1', sessionId: 'session-1', turnId: 'turn-1', rootTaskId: 'root_private', stepId: 'step_private',
+    idempotencyKey: 'wait_private', protocolVersion: 1, anchorKind: 'task_graph', anchorReceiptEventId: 'event_private',
+    anchorStepId: 'anchor_private', anchorStepOrdinal: 1, anchorRevision: 2, status, errorCode: null,
+    deadlineAt: new Date('2026-12-07T11:00:00.000Z'), createdAt: new Date('2026-12-07T10:00:00.000Z'), resolvedAt,
+    suspendedAt: new Date('2026-12-07T10:05:00.000Z'), consumedAt: null, targetCount: 2,
+    endedTargetCount: status === 'ready' ? 2 : 1, targetIdsValid: true, matchedIdsValid: true, matchedSubset: true,
+    sessionIdJoined: 'session-1', sessionUserId: 'user_1', sessionStatus, turnIdJoined: 'turn-1', turnSessionId: 'session-1',
+    turnUserId: 'user_1', turnRootTaskId: 'root_private', turnStatus: 'waiting_for_dependency', turnLeaseOwnerId: null,
+    turnLeaseStartedAt: null, turnLeaseExpiresAt: null, rootId: 'root_private', rootSessionId: 'session-1', rootTurnId: 'turn-1',
+    rootRootTaskId: 'root_private', rootParentTaskId: null, rootRole: 'orchestrator', rootTaskType: 'root', rootStatus: 'waiting',
+    rootLeaseOwner: null, rootLeaseExpiresAt: null, rootInterruptRequestedAt: null, rootClosedAt: null,
+    stepIdJoined: 'step_private', stepSessionId: 'session-1', stepTurnId: 'turn-1', stepTaskId: 'root_private',
+    stepAttempt: 1, stepStatus: 'waiting_for_dependency', readAt: new Date('2026-12-07T10:31:00.000Z'),
+  }
+}
+
+async function loadRootWaitThroughRoute(input: { readonly sessionStatus: 'running' | 'paused'; readonly status: 'waiting' | 'ready' | 'timed_out'; readonly parked?: boolean }) {
+  vi.stubEnv('AGENT_ROOT_CHILD_SHARED_STEP_BUDGET_ENABLED', 'true')
+  rootWaitRoute.requireAuth.mockReset().mockResolvedValue({ userId: 'user_1' })
+  rootWaitRoute.sessionFindFirst.mockReset().mockResolvedValue({ id: 'session-1', status: input.sessionStatus })
+  rootWaitRoute.turnFindMany.mockReset().mockResolvedValue(input.parked === false ? [] : [{ id: 'turn-1', rootTaskId: 'root_private' }])
+  rootWaitRoute.rawQuery.mockReset().mockResolvedValue(input.parked === false ? [] : [rootWaitRow(input.status, input.sessionStatus)])
+  rootWaitRoute.tenant.mockReset().mockImplementation(async (_userId: string, callback: () => Promise<unknown>) => callback())
+  rootWaitRoute.transaction.mockReset().mockImplementation(async (callback: (client: typeof rootWaitRouteTx) => Promise<unknown>) => callback(rootWaitRouteTx))
+  const { GET } = await import('@/app/api/agent/sessions/[id]/root-budget-wait/route')
+  const response = await GET(new Request('http://localhost/api/agent/sessions/session-1/root-budget-wait') as never,
+    { params: Promise.resolve({ id: 'session-1' }) })
+  const body = await response.json() as { rootBudgetWaitStatus?: unknown }
+  const url = '/api/agent/sessions/session-1/root-budget-wait'
+  supervisorApi.responses.set(url, { data: body, loading: false, error: null, refetch: vi.fn() })
+  return { body, url }
+}
+
 async function mountTaskList(sessionId: string) {
   const url = `/api/agent/sessions/${sessionId}/tasks?limit=100`
   renderSupervisor(sessionId)
@@ -125,6 +177,7 @@ describe('AgentSupervisorPanel task-list requests', () => {
   afterEach(() => {
     cleanups.splice(0).forEach(cleanup => cleanup())
     vi.unstubAllGlobals()
+    vi.unstubAllEnvs()
   })
 
   it('keeps the confirmed deadline and disabled follow-up after the older running read returns', async () => {
@@ -160,25 +213,45 @@ describe('AgentSupervisorPanel task-list requests', () => {
     expect(fetchTasks.mock.calls.map(([url, options]) => [url, options.cache])).toEqual(Array(3).fill([taskList.url, 'no-store']))
   })
 
-  it('loads the owner-scoped Root wait projection and never presents ready as goal completion', () => {
-    const url = '/api/agent/sessions/session-1/root-budget-wait'
-    supervisorApi.responses.set(url, { data: { rootBudgetWaitStatus: {
-      status: 'ready', paused: false, deadlineAt: '2026-12-07T11:00:00.000Z', targetCount: 2, endedTargetCount: 2,
-    } }, loading: false, error: null, refetch: vi.fn() })
+  it('renders only the real owner-scoped paused ready projection without presenting goal completion', async () => {
+    const { body, url } = await loadRootWaitThroughRoute({ sessionStatus: 'paused', status: 'ready' })
+    expect(body).toEqual({ rootBudgetWaitStatus: {
+      status: 'ready', paused: true, deadlineAt: '2026-12-07T11:00:00.000Z', targetCount: 2, endedTargetCount: 2,
+    } })
+    expect(rootWaitRoute.sessionFindFirst).toHaveBeenCalledWith({
+      where: { id: 'session-1', userId: 'user_1' }, select: { id: true, status: true },
+    })
+    expect(rootWaitRoute.turnFindMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: { sessionId: 'session-1', userId: 'user_1', status: 'waiting_for_dependency' }, take: 2,
+    }))
+    expect(rootWaitRoute.transaction.mock.calls[0]?.[1]).toEqual({ isolationLevel: 'RepeatableRead' })
+    const query = rootWaitRoute.rawQuery.mock.calls[0]?.[0] as unknown as { sql?: string }
+    expect(query.sql).toContain('wait."userId" = ?')
+    expect(query.sql).toContain('wait."sessionId" = ?')
+    expect(query.sql).toContain('wait."turnId" = ?')
+    expect(query.sql).toContain('wait."rootTaskId" = ?')
     const html = renderSupervisor('session-1')
     expect(supervisorApi.calls).toContain(url)
     expect(supervisorApi.options.get(url)).toMatchObject({ enabled: true, cache: false, latestOnly: true })
     expect(html).toContain('Child work ended')
     expect(html).toContain('this does not mean your overall goal is complete')
-    expect(html).not.toContain('wait_1')
-    expect(html).not.toContain('root_1')
+    expect(html).not.toContain('wait_private')
+    expect(html).not.toContain('root_private')
+    expect(html).not.toContain('step_private')
   })
 
-  it('renders no Root wait card when the server has no current safe projection', () => {
-    const url = '/api/agent/sessions/session-1/root-budget-wait'
-    supervisorApi.responses.set(url, { data: { rootBudgetWaitStatus: null }, loading: false, error: null, refetch: vi.fn() })
+  it('hides resolved work while running and when a wake has requeued the Root Turn', async () => {
+    const retained = await loadRootWaitThroughRoute({ sessionStatus: 'running', status: 'ready' })
+    expect(retained.body).toEqual({ rootBudgetWaitStatus: null })
+    expect(rootWaitRoute.rawQuery).toHaveBeenCalledTimes(1)
+    const runningHtml = renderSupervisor('session-1')
+    expect(runningHtml).not.toContain('data-root-budget-wait-status')
+
+    const requeued = await loadRootWaitThroughRoute({ sessionStatus: 'running', status: 'ready', parked: false })
+    expect(requeued.body).toEqual({ rootBudgetWaitStatus: null })
+    expect(rootWaitRoute.turnFindMany).toHaveBeenCalledTimes(1)
+    expect(rootWaitRoute.rawQuery).not.toHaveBeenCalled()
     const html = renderSupervisor('session-1')
-    expect(supervisorApi.calls).toContain(url)
     expect(html).not.toContain('data-root-budget-wait-status')
   })
 
@@ -264,6 +337,34 @@ describe('AgentSupervisorPanel selected evidence', () => {
     } satisfies AgentTimelineSnapshot
 
     expect(renderToStaticMarkup(<AgentSupervisorPanel sessionId={null} timeline={timeline} />)).toBe('')
+  })
+
+  it('uses the exact paused Turn for the current plan and selects its verified listed Root', () => {
+    const sessionId = 'session-1', turnId = 'turn-paused', rootTaskId = 'root-paused'
+    const createdAt = '2026-10-27T11:58:00.000Z', updatedAt = '2026-10-27T12:06:00.000Z'
+    const graph = item({ id: 'graph-paused', taskId: rootTaskId, turnId, type: 'task_graph', revision: 4,
+      content: { schemaVersion: 'agent-harness.v2.task-graph', nodes: [{ key: 'scout', templateId: 'scout',
+        goal: 'Read original plan', successCriteria: ['Read one result'], dependsOn: [], depth: 1, taskId: 'paused-scout' }] } })
+    const wrongGraph = { ...graph, id: 'wrong-graph', taskId: 'other-root', revision: 5 }
+    const root = { id: rootTaskId, rootTaskId, sessionId, turnId, parentTaskId: null, role: 'orchestrator', taskType: 'root',
+      status: 'queued', goal: 'Original objective', hasResult: true, createdAt, updatedAt }
+    supervisorApi.responses.set('/api/agent/sessions/session-1/turns?limit=100', { data: { turns: [], projection: {
+      activeTurnId: turnId, activeTurn: { id: turnId, status: 'queued', revision: 7, goal: root.goal },
+      currentPausedRootTarget: { sessionId, turnId, rootTaskId, turnRevision: 7, createdAt, updatedAt, rootUpdatedAt: updatedAt },
+    } } })
+    supervisorApi.responses.set('/api/agent/sessions/session-1/tasks?limit=100', { data: { tasks: [root] } })
+    const timeline = { ...pendingApprovalTimeline(), items: [graph, wrongGraph] }
+
+    const html = renderToStaticMarkup(<AgentSupervisorPanel sessionId={sessionId} timeline={timeline} controlStatus="paused" />)
+    const exactPlanUrl = buildTaskGraphTaskLookupUrl(sessionId, [graph], turnId)
+    expect(exactPlanUrl).not.toBeNull()
+    expect(supervisorApi.calls).toContain(exactPlanUrl)
+    expect(supervisorApi.calls.some(url => url.includes('wrong-graph'))).toBe(false)
+    expect(html).toContain('aria-current="true"')
+    expect(html).toContain('Original objective')
+
+    const running = renderToStaticMarkup(<AgentSupervisorPanel sessionId={sessionId} timeline={timeline} controlStatus="resuming" />)
+    expect(running).not.toContain('aria-current="true"')
   })
 
   it('restores the exact waiting Root details from the authenticated current Turn and task rows', () => {

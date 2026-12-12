@@ -33,12 +33,18 @@ describe('AgentRootBudgetWaitStatusCard', () => {
   })
 
   it('keeps timeout and scope conflict visibly distinct from ready', () => {
-    const timeout = render({ ...projection, status: 'timed_out' })
-    const scopeConflict = render({ ...projection, status: 'scope_conflict' })
+    const timeout = render({ ...projection, status: 'timed_out', paused: true })
+    const scopeConflict = render({ ...projection, status: 'scope_conflict', paused: true })
     expect(timeout).toContain('Wait timed out')
     expect(timeout).toContain('timeout does not mean it completed')
     expect(scopeConflict).toContain('Task scope changed')
     expect(scopeConflict).toContain('reassess the plan')
+  })
+
+  it('hides ready, timeout, and scope outcomes unless the paused session retained the wait', () => {
+    for (const status of ['ready', 'timed_out', 'scope_conflict'] as const) {
+      expect(render({ ...projection, status, paused: false, endedTargetCount: status === 'ready' ? 3 : 1 })).toBe('')
+    }
   })
 
   it('does not present interrupted or closed waits as automatically continuing', () => {
@@ -71,7 +77,12 @@ describe('AgentRootBudgetWaitStatusCard', () => {
     const statuses = ['waiting', 'ready', 'timed_out', 'scope_conflict', 'interrupted', 'closed'] as const
     for (const lang of ['en', 'zh']) {
       for (const status of statuses) {
-        const valid = { ...projection, status, endedTargetCount: status === 'ready' ? 3 : 1 }
+        const valid = {
+          ...projection,
+          status,
+          paused: status === 'ready' || status === 'timed_out' || status === 'scope_conflict',
+          endedTargetCount: status === 'ready' ? 3 : 1,
+        }
         expect(render(valid, lang)).toContain('dateTime="2026-12-07T18:00:00.000Z"')
         expect(render({ ...valid, deadlineAt: null }, lang)).toBe('')
         const missingDeadline = {
