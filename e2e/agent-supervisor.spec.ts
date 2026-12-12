@@ -145,7 +145,7 @@ function event(sessionId: string, turnId: string, id: string, sequence: string, 
   }
 }
 
-async function installSupervisorFixture(page: Page, selectedJobEnabled = false, selectedJobTurnGateRegression = false, selectedJobPendingWriter = false, selectedJobHistoricalArtifact = false, waitDetailsEnabled = false, rootWaitRestoreEnabled = false, rootWaitTargetProjectionOnly = false, runningRootRestoreProjectionOnly = false) {
+async function installSupervisorFixture(page: Page, selectedJobEnabled = false, selectedJobTurnGateRegression = false, selectedJobPendingWriter = false, selectedJobHistoricalArtifact = false, waitDetailsEnabled = false, rootWaitRestoreEnabled = false, rootWaitTargetProjectionOnly = false, runningRootRestoreProjectionOnly = false, runningRootStalePageRow = false) {
   const fixture = {
     aStreamCount: 0,
     eventSequence: 0,
@@ -580,6 +580,10 @@ async function installSupervisorFixture(page: Page, selectedJobEnabled = false, 
         id: WAIT_TARGET_TASK, sessionId, turnId: TURN_A, rootTaskId: rootWait ? ROOT_WAIT_TASK : `task-${SESSION_A}`, parentTaskId: rootWait ? ROOT_WAIT_TASK : CHILD_TASK_A,
         role: 'analyst', taskType: 'research', status: 'queued', goal: 'Inspect the awaited child', hasResult: false,
       })
+      if (projectionOnlyRunningRoot && runningRootStalePageRow) {
+        const currentRoot = runningRootTask()
+        tasks.push({ ...currentRoot, updatedAt: new Date(Date.parse(currentRoot.updatedAt) - 1000).toISOString() })
+      }
       if (rootWaitTargetProjectionOnly && sessionId === SESSION_A) fixture.rootWaitPagedTaskIds.push(...tasks.map(task => String(task.id)))
       if (projectionOnlyRunningRoot) fixture.runningRootPagedTaskIds.push(...tasks.map(task => String(task.id)))
       if (sessionId === SESSION_A && selectedJobTurnGateRegression) {
@@ -1750,7 +1754,6 @@ test('restores a paused Objective Root and rejects its late lookup after Resume'
   const mutations: string[] = []
   const cursors: string[] = []
   const resumeCommands: unknown[] = []
-  const staleRootPageRows: Array<{ id: string; updatedAt: string }> = []
   let sessionStatus: 'paused' | 'resuming' = 'paused'
   let releaseRoot!: () => void
   let finishRoot!: () => void
@@ -1780,12 +1783,6 @@ test('restores a paused Objective Root and rejects its late lookup after Resume'
           turnRevision: queuedTurn.revision, createdAt: queuedTurn.createdAt, updatedAt: queuedTurn.updatedAt,
           rootUpdatedAt: queuedRoot.updatedAt } },
     })
-    if (url.pathname === sessionPath + '/tasks' && url.searchParams.get('limit') === '100') {
-      const staleRoot = { ...queuedRoot, status: 'running',
-        updatedAt: new Date(Date.parse(queuedRoot.updatedAt) - 1000).toISOString() }
-      staleRootPageRows.push({ id: String(staleRoot.id), updatedAt: staleRoot.updatedAt })
-      return json(route, { tasks: [staleRoot], page: { hasMore: false, nextCursor: null } })
-    }
     if (url.pathname + url.search !== rootLookup) return route.fallback()
     lookups.push(url.pathname + url.search)
     if (lookups.length !== 2) return json(route, { tasks: [queuedRoot] })
@@ -1808,9 +1805,7 @@ test('restores a paused Objective Root and rejects its late lookup after Resume'
     await expect(root).toHaveAttribute('aria-current', 'true', { timeout: 20_000 })
     await expect(plan).toHaveAttribute('data-agent-task-graph-revision', '6')
     expect(lookups).toEqual([rootLookup])
-    expect(staleRootPageRows.length).toBeGreaterThan(0)
-    expect(staleRootPageRows.every(row => row.id === RUNNING_ROOT_TASK
-      && Date.parse(row.updatedAt) < Date.parse(queuedRoot.updatedAt))).toBe(true)
+    expect(fixture.runningRootPagedTaskIds).not.toContain(RUNNING_ROOT_TASK)
     expect(fixture.runningRootGraphTaskLookups).toContainEqual(expect.objectContaining({
       method: 'GET', graphTurnId: RUNNING_ROOT_TURN, rootTaskId: RUNNING_ROOT_TASK, graphRevision: '6',
     }))
@@ -1825,7 +1820,6 @@ test('restores a paused Objective Root and rejects its late lookup after Resume'
     await page.reload()
     await showTaskDetails(page, isZh)
     await expect.poll(() => lookups.length).toBe(2)
-    expect(staleRootPageRows.length).toBeGreaterThan(1)
     await showConversation(page, isZh)
     const cancelledRoot = page.waitForEvent('requestfailed', { predicate: request => {
       const url = new URL(request.url())
@@ -1842,4 +1836,54 @@ test('restores a paused Objective Root and rejects its late lookup after Resume'
     expect(cursors).toEqual([])
     expect(fixture.waitParentIds).toEqual([])
   } finally { releaseRoot() }
+})
+
+test('refreshes a stale listed paused Root while preserving the paged history and other tasks', async ({ page }, testInfo) => {
+  const fixture = await installSupervisorFixture(page, false, false, false, false, false, false, false, true, true)
+  const isZh = testInfo.project.name.includes('zh')
+  const sessionPath = '/api/agent/sessions/' + SESSION_A
+  const rootLookup = sessionPath + '/tasks?taskId=' + encodeURIComponent(RUNNING_ROOT_TASK)
+  const queuedTurn = { ...runningRootTurn(), status: 'queued', activeStepId: null }
+  const queuedRoot = { ...runningRootTask(), status: 'queued' }
+  const historyTurn = turn(SESSION_A, OLDEST_HISTORY_TURN, 'completed', null)
+  const lookups: string[] = []
+
+  await page.route(url => url.pathname === sessionPath || url.pathname.startsWith(sessionPath + '/'), async route => {
+    const request = route.request()
+    const url = new URL(request.url())
+    if (request.method() !== 'GET') return route.fulfill({ status: 405 })
+    if (url.pathname === sessionPath) return json(route, { session: { id: SESSION_A, status: 'paused' } })
+    if (url.pathname === sessionPath + '/turns') return json(route, {
+      turns: [historyTurn], page: { hasMore: true, nextCursor: 'history-turns' },
+      projection: { activeTurnId: queuedTurn.id, activeTurn: { id: queuedTurn.id, status: queuedTurn.status,
+        revision: queuedTurn.revision, goal: queuedTurn.goal }, queuedInputCount: 0,
+        currentPausedRootTarget: { sessionId: SESSION_A, turnId: queuedTurn.id, rootTaskId: queuedRoot.id,
+          turnRevision: queuedTurn.revision, createdAt: queuedTurn.createdAt, updatedAt: queuedTurn.updatedAt,
+          rootUpdatedAt: queuedRoot.updatedAt } },
+    })
+    if (url.pathname + url.search === rootLookup) {
+      lookups.push(url.pathname + url.search)
+      return json(route, { tasks: [queuedRoot], page: { hasMore: false, nextCursor: null } })
+    }
+    return route.fallback()
+  })
+
+  await page.goto('/agent-preview?supervisor=1&locale=' + (isZh ? 'zh' : 'en') + '&sessionId=' + SESSION_A)
+  await showTaskDetails(page, isZh)
+  const root = page.locator('[data-task-node-id="task:' + RUNNING_ROOT_TASK + '"]')
+  const oldRoot = page.locator('[data-task-node-id="task:' + OLDEST_HISTORY_ROOT_TASK + '"]')
+  await expect(root).toHaveAttribute('aria-current', 'true', { timeout: 20_000 })
+  expect(fixture.runningRootPagedTaskIds).toContain(RUNNING_ROOT_TASK)
+  expect(fixture.runningRootPagedTaskIds).toContain(OLDEST_HISTORY_ROOT_TASK)
+  expect(fixture.runningRootPagedTaskIds).toContain(CHILD_TASK_A)
+  expect(lookups).toEqual([rootLookup])
+  expect(fixture.runningRootGraphTaskLookups).toContainEqual(expect.objectContaining({
+    method: 'GET', graphTurnId: RUNNING_ROOT_TURN, rootTaskId: RUNNING_ROOT_TASK, graphRevision: '6',
+  }))
+
+  await oldRoot.click()
+  await expect(oldRoot).toHaveAttribute('aria-current', 'true')
+  await page.getByRole('button', { name: isZh ? '返回当前计划' : 'Return to current plan' }).click()
+  await expect(root).toHaveAttribute('aria-current', 'true')
+  expect(lookups).toEqual([rootLookup])
 })
