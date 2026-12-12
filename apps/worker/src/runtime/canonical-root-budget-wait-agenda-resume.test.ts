@@ -18,7 +18,7 @@ vi.mock("./turns/turn-engine-root-step-reservations.js", () => ({ readRootStepRe
 
 import { canonicalRootBudgetWaitResumeCapability, isCanonicalGenericRootBudgetWaitUserEnvelope, validatesCanonicalRootBudgetWaitAgendaResume } from "./canonical-root-budget-wait-agenda-resume.js"
 import { COGNITIVE_AGENDA_RECEIPT_V2_SCHEMA_VERSION } from "./turns/cognitive-agenda-receipt.js"
-import { rootBudgetWaitIdentity, ROOT_CHILD_PENDING_BUDGET_WAIT_HANDOFF_V1 } from "./subagents/root-budget-wait-protocol.js"
+import { rootBudgetWaitCandidateStepId, rootBudgetWaitIdentity, ROOT_CHILD_PENDING_BUDGET_WAIT_HANDOFF_V1 } from "./subagents/root-budget-wait-protocol.js"
 import type { TurnLease } from "./turns/lease.js"
 
 const scope = { userId: "user", sessionId: "session", turnId: "turn", rootTaskId: "root" }
@@ -33,6 +33,12 @@ const waitStep = { id: "turn:turn:step:3", sessionId: scope.sessionId, turnId: s
   inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 }
 const anchor = { kind: "task_graph" as const, receiptEventId: "plan-event", stepId: "turn:turn:step:0", stepOrdinal: 0, revision: 1 }
 const waitId = rootBudgetWaitIdentity(scope.rootTaskId, waitStep.id, anchor.receiptEventId)
+const candidateId = rootBudgetWaitCandidateStepId(waitId)!
+const candidate = { id: candidateId, sessionId: scope.sessionId, turnId: scope.turnId, taskId: scope.rootTaskId, ordinal: 4, attempt: 1,
+  status: "queued", errorCode: null, inputThroughSequence: "10", consumedInputIds: [] }
+const candidateEvidence = { ...candidate, startedAt: null, completedAt: null, finishReason: null, providerResponseId: null,
+  providerConversationId: null, inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0, profileMatchesTurn: true, cursorWithinSession: true, unbound: true,
+  noEffects: true, latest: true, noCompetingRootStep: true }
 const receipt = { schemaVersion: COGNITIVE_AGENDA_RECEIPT_V2_SCHEMA_VERSION, stepId: previous.id,
   resumeFence: { inputThroughSequence: "10", consumedInputIds: [] } } as never
 const rejected = { id: "reject-event", ...scope, taskId: scope.rootTaskId, itemId: null, sequence: "20", type: "final.rejected",
@@ -61,21 +67,36 @@ const reservation = {
   rootContinuations: 1, rootContinuationPhase: "wake_pending", rootContinuationWaitId: waitId,
   rootContinuationStepId: undefined, rootRemaining: 1, continuationAnchor: anchor,
 }
+const candidateReservation = { ...reservation, usedSteps: 4, rootContinuations: 0, rootContinuationPhase: "wake_candidate",
+  rootContinuationStepId: candidateId, rootRemaining: 0 }
 
 function client(options: { events?: readonly Record<string, unknown>[]; turnOwner?: string; turnVersion?: number;
-  turnStartedAt?: Date; turnExpiresAt?: Date; rootStatus?: string } = {}) {
+  turnStartedAt?: Date; turnExpiresAt?: Date; rootStatus?: string; rootOwner?: string; rootExpiresAt?: Date; candidatePhase?: boolean;
+  candidateRows?: readonly Record<string, unknown>[]; waitConsumedAt?: Date | null; rebindRows?: readonly Record<string, unknown>[];
+  turnLeaseLive?: boolean; turnLeaseStates?: boolean[] } = {}) {
+  if (options.candidatePhase) mocks.reservations.mockReset().mockResolvedValue(candidateReservation)
   const calls: { sql: string; values: readonly unknown[] }[] = []
   const fake = { async query(sql: string, values: readonly unknown[] = []) {
     calls.push({ sql, values })
+    if (sql.startsWith('UPDATE "sub_agent_tasks"')) {
+      const rows = options.rebindRows ?? [{ id: scope.rootTaskId }]
+      return { rows, rowCount: rows.length }
+    }
+    if (sql.includes('"profileMatchesTurn"')) return { rows: options.candidateRows ?? [candidateEvidence], rowCount: (options.candidateRows ?? [candidateEvidence]).length }
+    if (sql.includes('AS "leaseLive"') && sql.includes('FROM "agent_turns"')) return {
+      rows: [{ id: scope.turnId, leaseLive: options.turnLeaseStates?.shift() ?? options.turnLeaseLive ?? true }], rowCount: 1,
+    }
     if (sql.includes('FROM "agent_turns"')) return { rows: [{ id: scope.turnId, userId: scope.userId, sessionId: scope.sessionId,
       rootTaskId: scope.rootTaskId, status: "in_progress", leaseOwnerId: options.turnOwner ?? lease.ownerId,
       leaseVersion: options.turnVersion ?? lease.leaseVersion, leaseStartedAt: options.turnStartedAt ?? lease.leaseStartedAt,
       leaseExpiresAt: options.turnExpiresAt ?? lease.leaseExpiresAt }], rowCount: 1 }
     if (sql.includes('FROM "sub_agent_tasks"')) return { rows: [{ id: scope.rootTaskId, sessionId: scope.sessionId, turnId: scope.turnId,
-      rootTaskId: scope.rootTaskId, parentTaskId: null, role: "orchestrator", taskType: "root", status: options.rootStatus ?? "waiting",
-      leaseOwner: null, leaseExpiresAt: null, attemptCount: 1, interruptRequestedAt: null, completedAt: null, closedAt: null,
+      rootTaskId: scope.rootTaskId, parentTaskId: null, role: "orchestrator", taskType: "root", status: options.rootStatus ?? (options.candidatePhase ? "running" : "waiting"),
+      leaseOwner: options.rootOwner ?? (options.candidatePhase ? lease.ownerId : null),
+      leaseExpiresAt: options.rootExpiresAt ?? (options.candidatePhase ? options.turnExpiresAt ?? lease.leaseExpiresAt : null),
+      attemptCount: 1, maxAttempts: 1, interruptRequestedAt: null, completedAt: null, closedAt: null,
       failureReason: null, nextAttemptAt: null }], rowCount: 1 }
-    if (sql.includes('FROM "agent_root_budget_waits"')) return { rows: [wait], rowCount: 1 }
+    if (sql.includes('FROM "agent_root_budget_waits"')) return { rows: [{ ...wait, consumedAt: options.waitConsumedAt ?? wait.consumedAt }], rowCount: 1 }
     if (sql.includes('FROM "agent_steps"')) return { rows: [previous, waitStep], rowCount: 2 }
     if (sql.includes('event."type" IN (\'final.rejected\'')) return { rows: options.events ?? [rejected, completed], rowCount: (options.events ?? [rejected, completed]).length }
     if (sql.includes('WHERE event."id" = $1')) {
@@ -87,8 +108,9 @@ function client(options: { events?: readonly Record<string, unknown>[]; turnOwne
   return { client: fake as unknown as Pick<pg.PoolClient, "query">, calls }
 }
 
-function input(db = client()) {
-  return { ...db, request: { client: db.client, lease, scope, receipt, steps: [previous, waitStep], previousCompletedSequence: completed.sequence, now } }
+function input(db = client(), candidatePhase = false) {
+  return { ...db, request: { client: db.client, lease, scope, receipt, steps: candidatePhase ? [previous, waitStep, candidate] : [previous, waitStep],
+    previousCompletedSequence: completed.sequence, now, candidatePhase } }
 }
 
 describe("canonical Root budget Wait agenda resume", () => {
@@ -164,6 +186,65 @@ describe("canonical Root budget Wait agenda resume", () => {
     expect(db.calls.find(call => call.sql.includes('FROM "agent_turns"'))?.sql).toContain("FOR UPDATE")
     expect(db.calls.find(call => call.sql.includes('FROM "sub_agent_tasks"'))?.sql).toContain("FOR UPDATE")
     expect(db.calls.some(call => call.sql.includes('event."correlationId" = $5 OR event."payload"->>\'stepId\' = $5'))).toBe(true)
+  })
+
+  it("revalidates completed→Wait provenance before admitting the exact queued candidate under the current Root lease", async () => {
+    const extendedExpiry = new Date("2026-01-01T00:02:00.000Z")
+    const db = input(client({ candidatePhase: true, turnExpiresAt: extendedExpiry,
+      rootExpiresAt: extendedExpiry }), true)
+    await expect(validatesCanonicalRootBudgetWaitAgendaResume(db.request)).resolves.toBe(true)
+    expect(mocks.resumed).toHaveBeenCalledWith(db.client, expect.objectContaining({ ownerId: lease.ownerId }), waitId)
+    expect(mocks.agenda).toHaveBeenCalledWith(db.client, expect.objectContaining({ ownerId: lease.ownerId }),
+      { stepId: previous.id, stepStartedEventId: previousStartedEvent.id, stepStartedSequence: previousStartedEvent.sequence })
+    expect(db.calls.find(call => call.sql.includes('FROM "sub_agent_tasks"'))?.sql).toContain("FOR UPDATE")
+    expect(db.calls.some(call => call.sql.startsWith('UPDATE "sub_agent_tasks"'))).toBe(false)
+    expect(db.calls.some(call => call.sql.includes('"profileMatchesTurn"'))).toBe(true)
+  })
+
+  it("rebinds an expired Root only after the full candidate proof while the new Turn is locked", async () => {
+    const db = input(client({ candidatePhase: true, rootOwner: "old-worker", rootExpiresAt: lease.leaseStartedAt }), true)
+    await expect(validatesCanonicalRootBudgetWaitAgendaResume(db.request)).resolves.toBe(true)
+    const turnLock = db.calls.findIndex(call => call.sql.includes('FROM "agent_turns"'))
+    const rootLock = db.calls.findIndex(call => call.sql.includes('FROM "sub_agent_tasks"'))
+    const waitLock = db.calls.findIndex(call => call.sql.includes('FROM "agent_root_budget_waits"'))
+    const candidateProof = db.calls.findIndex(call => call.sql.includes('"profileMatchesTurn"'))
+    const rebind = db.calls.findIndex(call => call.sql.startsWith('UPDATE "sub_agent_tasks"'))
+    expect(turnLock).toBeLessThan(rootLock)
+    expect(rootLock).toBeLessThan(waitLock)
+    expect(waitLock).toBeLessThan(candidateProof)
+    expect(candidateProof).toBeLessThan(rebind)
+    expect(db.calls[rebind]?.values).toEqual([scope.rootTaskId, scope.sessionId, scope.turnId, scope.userId,
+      lease.ownerId, lease.leaseVersion, lease.leaseStartedAt, lease.leaseExpiresAt, "old-worker", lease.leaseStartedAt])
+  })
+
+  it("rejects if the locked Turn lease expires while candidate evidence is being read", async () => {
+    const db = input(client({ candidatePhase: true, turnLeaseStates: [false] }), true)
+    await expect(validatesCanonicalRootBudgetWaitAgendaResume(db.request)).resolves.toBe(false)
+    expect(db.calls.some(call => call.sql.includes('FROM "agent_root_budget_waits"'))).toBe(true)
+    expect(db.calls.filter(call => call.sql.includes('AS "leaseLive"'))).toHaveLength(1)
+  })
+
+  it.each([
+    { rootStatus: "waiting" }, { rootOwner: "old-owner" }, { rootExpiresAt: now },
+    { turnExpiresAt: new Date("2026-01-01T00:02:00.000Z"), rootExpiresAt: new Date("2026-01-01T00:00:30.000Z") },
+    { turnExpiresAt: new Date("2026-01-01T00:02:00.000Z"), rootExpiresAt: new Date("2026-01-01T00:03:00.000Z") },
+    { waitConsumedAt: new Date("2026-01-01T00:00:01.000Z") },
+    { rootOwner: "old-owner", rootExpiresAt: lease.leaseStartedAt, rebindRows: [] },
+    { candidateRows: [{ ...candidateEvidence, profileMatchesTurn: false }] },
+    { candidateRows: [{ ...candidateEvidence, unbound: false }] },
+    { candidateRows: [{ ...candidateEvidence, noEffects: false }] },
+    { candidateRows: [{ ...candidateEvidence, latest: false }] },
+    { candidateRows: [{ ...candidateEvidence, noCompetingRootStep: false }] },
+    { candidateRows: [candidateEvidence, { ...candidateEvidence }] },
+  ])("rejects candidate recovery after Root lease, Wait, or candidate identity drift", async options => {
+    const db = input(client({ candidatePhase: true, ...options }), true)
+    await expect(validatesCanonicalRootBudgetWaitAgendaResume(db.request)).resolves.toBe(false)
+  })
+
+  it("keeps the initial Wait admission on the two-Step frame", async () => {
+    const db = input()
+    await expect(validatesCanonicalRootBudgetWaitAgendaResume(db.request)).resolves.toBe(true)
+    expect(db.calls.some(call => call.sql.includes('"profileMatchesTurn"'))).toBe(false)
   })
 
   it.each([

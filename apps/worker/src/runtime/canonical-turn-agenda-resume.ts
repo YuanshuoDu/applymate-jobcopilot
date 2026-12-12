@@ -3,7 +3,7 @@ import { OBJECTIVE_LOCATION_STEER_ACCEPTED_EVENT_TYPE, OBJECTIVE_LOCATION_STEER_
 import { redactSensitiveText } from "@jobcopilot/shared"
 import { reportCanonicalRootBudgetWaitResumeGateStage, reportCanonicalRootBudgetWaitResumeFailure,
   validatesCanonicalRootBudgetWaitAgendaResume } from "./canonical-root-budget-wait-agenda-resume.js"
-
+import { rootBudgetWaitAgendaResumeFrame } from "./canonical-root-budget-wait-candidate-proof.js"
 import {
   COGNITIVE_AGENDA_EVENT_TYPE, COGNITIVE_AGENDA_RECEIPT_V2_SCHEMA_VERSION, cognitiveAgendaReceiptIdempotencyKey,
   parseCognitiveAgendaReceipt, type CognitiveAgendaReceipt,
@@ -46,7 +46,6 @@ function matchesFence(receipt: CognitiveAgendaReceipt, step: Row | undefined): b
   return !!step && step.id === receipt.stepId && String(step.inputThroughSequence ?? "") === fence.inputThroughSequence
     && Array.isArray(step.consumedInputIds) && JSON.stringify(step.consumedInputIds) === JSON.stringify(fence.consumedInputIds)
 }
-
 function identifier(value: unknown): value is string {
   return typeof value === "string" && value.trim() === value && value.length > 0 && value.length <= 256
     && !/[\u0000-\u001f\u007f]/.test(value)
@@ -227,8 +226,10 @@ export async function validateCanonicalAgendaResumeFence(input: Readonly<{
     }
   }
   if (input.rootBudgetWaitScope && input.rootBudgetWaitResume) {
-    const rootSteps = steps.filter(step => step.taskId === input.rootBudgetWaitScope?.rootTaskId)
-    const rootPrevious = parseStep(rootSteps.at(-2) ?? {}, input.rootBudgetWaitScope.rootTaskId)
+    const rootSteps = steps.filter((step): step is Row & { id: string; taskId: string | null } =>
+      step.taskId === input.rootBudgetWaitScope?.rootTaskId && typeof step.id === "string")
+    const rootFrame = rootBudgetWaitAgendaResumeFrame(rootSteps), rootPrevious = parseStep(rootFrame.previous ?? {}, input.rootBudgetWaitScope.rootTaskId)
+    if (rootFrame.candidatePhase) reportCanonicalRootBudgetWaitResumeGateStage("candidate_phase_detected")
     if (rootSteps.length < 2) reportCanonicalRootBudgetWaitResumeGateStage("root_step_pair_missing")
     else if (!rootPrevious) reportCanonicalRootBudgetWaitResumeGateStage("prior_root_step_invalid")
     const rootClose = rootPrevious && closedStepSequence(events, input.rootBudgetWaitScope, rootPrevious)
@@ -236,7 +237,7 @@ export async function validateCanonicalAgendaResumeFence(input: Readonly<{
     if (rootClose !== null && rootClose !== undefined) reportCanonicalRootBudgetWaitResumeGateStage("proof_started")
     if (rootClose !== null && rootClose !== undefined && await validatesCanonicalRootBudgetWaitAgendaResume({
       client: input.client, lease: input.rootBudgetWaitResume.lease, now: input.rootBudgetWaitResume.now,
-      scope: input.rootBudgetWaitScope, receipt, steps, previousCompletedSequence: rootClose.toString(),
+      scope: input.rootBudgetWaitScope, receipt, steps, previousCompletedSequence: rootClose.toString(), candidatePhase: rootFrame.candidatePhase,
       onFailure: reportCanonicalRootBudgetWaitResumeFailure,
     })) {
       reportCanonicalRootBudgetWaitResumeGateStage("proof_accepted")

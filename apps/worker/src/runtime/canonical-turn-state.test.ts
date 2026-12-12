@@ -23,6 +23,7 @@ import { attachNativeVerificationReport, parseNativeVerificationModelReport } fr
 import { questionId, questionItemId } from "./turns/turn-question-store-guards.js"
 import { TURN_QUESTION_INTENT_SCHEMA } from "./turns/turn-question-contract.js"
 import { TURN_QUESTION_PLANNING_EVENT_TYPE, TURN_QUESTION_PLANNING_SCHEMA_VERSION, turnQuestionPlanningEventKey } from "./turns/turn-question-planning-contract.js"
+import { ROOT_CHILD_STEP_BUDGET_ENABLED_ENV } from "./turns/turn-engine-root-step-reservations.js"
 
 const lease = {
   turnId: "turn-1", sessionId: "session-1", ownerId: "worker-1", userId: "user-1", leaseVersion: 1,
@@ -65,9 +66,11 @@ function agendaEvent(sequence = "20", patch: Record<string, unknown> = {}, fence
   return { id: `agenda-${sequence}`, type: COGNITIVE_AGENDA_EVENT_TYPE, actor: "system", userId: "user-1", sessionId: "session-1", turnId: "turn-1", taskId: null, sequence, payload: { ...value, ...patch } }
 }
 
-function pool(rows: { turn?: Record<string, unknown>; steps?: Record<string, unknown>[]; items?: Record<string, unknown>[]; questionItems?: Record<string, unknown>[]; inputs?: Record<string, unknown>[]; events?: Record<string, unknown>[]; questionEvents?: Record<string, unknown>[]; planningEvents?: Record<string, unknown>[]; snapshots?: Record<string, unknown>[]; nativeRoots?: Record<string, unknown>[]; historyTurns?: Record<string, unknown>[]; nativeControls?: Record<string, unknown>[]; steerGuard?: unknown; priorTurns?: Record<string, unknown>[]; priorQuestions?: Record<string, unknown>[]; priorCalls?: Record<string, unknown>[]; priorSteps?: Record<string, unknown>[]; priorQuestionEvents?: Record<string, unknown>[] }) {
+function pool(rows: { turn?: Record<string, unknown>; liveTurnRows?: Record<string, unknown>[]; steps?: Record<string, unknown>[]; items?: Record<string, unknown>[]; questionItems?: Record<string, unknown>[]; inputs?: Record<string, unknown>[]; events?: Record<string, unknown>[]; questionEvents?: Record<string, unknown>[]; planningEvents?: Record<string, unknown>[]; snapshots?: Record<string, unknown>[]; nativeRoots?: Record<string, unknown>[]; candidateRootRows?: Record<string, unknown>[]; historyTurns?: Record<string, unknown>[]; nativeControls?: Record<string, unknown>[]; steerGuard?: unknown; priorTurns?: Record<string, unknown>[]; priorQuestions?: Record<string, unknown>[]; priorCalls?: Record<string, unknown>[]; priorSteps?: Record<string, unknown>[]; priorQuestionEvents?: Record<string, unknown>[] }) {
   const client = { query: vi.fn(async (sql: string, values?: readonly unknown[]) => {
     if (sql.includes('SELECT EXISTS') && sql.includes('FROM "agent_inputs"')) return { rows: [{ hasSteer: Object.hasOwn(rows, "steerGuard") ? rows.steerGuard : false }], rowCount: 1 }
+    if (sql.includes('FROM "sub_agent_tasks" AS candidate_root')) return { rows: rows.candidateRootRows ?? [], rowCount: rows.candidateRootRows?.length ?? 0 }
+    if (sql.includes('AS "leaseLive"') && sql.includes('FROM "agent_turns"')) return { rows: rows.liveTurnRows ?? [{ id: "turn-1", leaseLive: true }], rowCount: (rows.liveTurnRows ?? [{ id: "turn-1" }]).length }
     if (sql.includes('FROM "sub_agent_tasks" AS root')) return { rows: rows.nativeRoots ?? [], rowCount: rows.nativeRoots?.length ?? 0 }
     if (sql.includes('FROM "agent_turns" AS turn') && sql.includes('JOIN "sub_agent_tasks" AS root')) return { rows: rows.historyTurns ?? [], rowCount: rows.historyTurns?.length ?? 0 }
     if (sql.includes('FROM "sub_agent_tasks" AS task')) return { rows: rows.nativeControls ?? [], rowCount: rows.nativeControls?.length ?? 0 }
@@ -177,6 +180,67 @@ function nativeHistoryControl(goal = "Find jobs", requirement = "Use verified jo
 }
 
 describe("loadCanonicalTurnState", () => {
+  it("rechecks the Turn lease at statement time after acquiring its row lock", async () => {
+    const fake = pool({ turn: { input: { goal: "Continue" }, rootTaskId: null, contextSnapshotId: null,
+      modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: {} }, liveTurnRows: [{ id: "turn-1", leaseLive: false }] })
+    await expect(loadCanonicalTurnState(fake, lease)).rejects.toThrow("turn_not_owned")
+    const calls = fake.client.query.mock.calls.map(([sql]) => String(sql))
+    const lock = calls.findIndex(sql => sql.includes('FROM "agent_turns"') && sql.includes("FOR UPDATE"))
+    const live = calls.findIndex(sql => sql.includes('AS "leaseLive"') && sql.includes('FROM "agent_turns"'))
+    expect(lock).toBeGreaterThanOrEqual(0)
+    expect(live).toBeGreaterThan(lock)
+    expect(calls[live]).toContain("clock_timestamp()")
+    expect(calls.some(sql => sql.includes('FROM "agent_steps" WHERE "turnId"'))).toBe(false)
+  })
+
+  it("locks the exact candidate Root after Session and Turn but before consuming generic Waits", async () => {
+    const previousFlag = process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV]
+    process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV] = "true"
+    try {
+      const fake = pool({ turn: { input: { goal: "Continue" }, rootTaskId: "root-1", contextSnapshotId: null,
+        modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: {} },
+        steps: [{ id: "root-budget-wake:candidate", taskId: "root-1", ordinal: 3, attempt: 1, status: "queued" }],
+        candidateRootRows: [{ id: "root-1" }] })
+      await loadCanonicalTurnState(fake, lease, new Date("2026-09-09T12:00:00.000Z"), { consumeWaitOutcomes: true })
+      const calls = fake.client.query.mock.calls.map(([sql]) => String(sql))
+      const session = calls.findIndex(sql => sql.includes('FROM "agent_sessions"') && sql.includes("FOR SHARE"))
+      const turn = calls.findIndex(sql => sql.includes('FROM "agent_turns"') && sql.includes("FOR UPDATE"))
+      const steps = calls.findIndex(sql => sql.includes('FROM "agent_steps" WHERE "turnId"'))
+      const root = calls.findIndex(sql => sql.includes('FROM "sub_agent_tasks" AS candidate_root'))
+      const wait = calls.findIndex(sql => sql.includes('FROM "agent_wait_conditions"'))
+      expect(session).toBeGreaterThanOrEqual(0)
+      expect(turn).toBeGreaterThan(session)
+      expect(steps).toBeGreaterThan(turn)
+      expect(root).toBeGreaterThan(steps)
+      expect(wait).toBeGreaterThan(root)
+      expect(calls[root]).toContain("FOR UPDATE OF candidate_root")
+    } finally {
+      if (previousFlag === undefined) delete process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV]
+      else process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV] = previousFlag
+    }
+  })
+
+  it("rejects a foreign Root scope before generic Wait locks and leaves ordinary turns unchanged", async () => {
+    const previousFlag = process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV]
+    process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV] = "true"
+    try {
+      const args = { turn: { input: { goal: "Continue" }, rootTaskId: "root-1", contextSnapshotId: null,
+        modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: {} },
+        steps: [{ id: "root-budget-wake:candidate", taskId: "root-1", ordinal: 3, attempt: 1, status: "queued" }] }
+      const foreign = pool({ ...args, candidateRootRows: [] })
+      await expect(loadCanonicalTurnState(foreign, lease, new Date("2026-09-09T12:00:00.000Z"), { consumeWaitOutcomes: true }))
+        .rejects.toThrow("root_budget_wait_candidate_root_invalid")
+      expect(foreign.client.query.mock.calls.some(([sql]) => String(sql).includes('FROM "agent_wait_conditions"'))).toBe(false)
+      const ordinary = pool({ ...args, steps: [{ id: "root-step:ordinary", taskId: "root-1", ordinal: 3, attempt: 1, status: "queued" }] })
+      await loadCanonicalTurnState(ordinary, lease, new Date("2026-09-09T12:00:00.000Z"), { consumeWaitOutcomes: true })
+      expect(ordinary.client.query.mock.calls.some(([sql]) => String(sql).includes('FROM "sub_agent_tasks" AS candidate_root'))).toBe(false)
+      expect(ordinary.client.query.mock.calls.some(([sql]) => String(sql).includes('FROM "agent_wait_conditions"'))).toBe(true)
+    } finally {
+      if (previousFlag === undefined) delete process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV]
+      else process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV] = previousFlag
+    }
+  })
+
   it("restores the fenced Turn source and exact flat automation run mode", async () => {
     const scheduledSnapshotMarker = "PRIVATE_SCHEDULED_AUTOMATION_SNAPSHOT"
     const cases: Array<{ name: string; source: string; input: Record<string, unknown>; expectedMode?: "scheduled" | "manual" }> = [
@@ -1147,6 +1211,7 @@ describe("loadCanonicalTurnState", () => {
     const client = { query: vi.fn(async (sql: string, values?: readonly unknown[]) => {
       if (sql.includes('SELECT active_turn."createdAt"')) return { rows: [{ createdAt: new Date("2026-10-07T00:00:00.000Z") }], rowCount: 1 }
       if (sql.includes('SELECT prior."id"')) return { rows: [], rowCount: 0 }
+      if (sql.includes('AS "leaseLive"') && sql.includes('FROM "agent_turns"')) return { rows: [{ id: "turn-1", leaseLive: true }], rowCount: 1 }
       if (sql.includes('"input"') && sql.includes('FROM "agent_turns"')) return { rows: [{ id: "turn-1", sessionId: "session-1", userId: "user-1", status: "in_progress", leaseOwnerId: lease.ownerId, leaseVersion: lease.leaseVersion, leaseExpiresAt: lease.leaseExpiresAt, input: { goal: "Continue" }, rootTaskId: "root-1", contextSnapshotId: null, modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: {} }], rowCount: 1 }
       if (sql.includes('FROM "agent_wait_conditions"')) return { rows: [wait], rowCount: 1 }
       if (sql.includes('FROM "sub_agent_tasks"') && sql.includes("ANY($1::text[])")) return { rows: [{ id: "child-1", rootTaskId: "root-1", turnId: "turn-1", sessionId: "session-1", userId: "user-1", role: "worker", status: "completed", result: { summary: "done" }, failureReason: null }], rowCount: 1 }

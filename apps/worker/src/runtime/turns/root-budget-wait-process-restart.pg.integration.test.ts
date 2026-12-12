@@ -14,9 +14,10 @@ import { redactJobReadOutput } from "../tools/job-read-output-redaction.js"
 import { ROOT_CHILD_STEP_BUDGET_ENABLED_ENV, readRootStepReservations } from "./turn-engine-root-step-reservations.js"
 import { rootBudgetWaitCandidateStepId } from "../subagents/root-budget-wait-protocol.js"
 import { turnJobId } from "./recovery-scanner-common.js"
-import { parseTurnJobPayload } from "./lease.js"
+import { parseTurnJobPayload, renewTurnLease } from "./lease.js"
 import { sameRootBudgetWaitJsonSnapshot } from "./root-budget-wait-wake-store.js"
 import { toRepositoryJson } from "./turn-engine-types.js"
+import { createPgRootTaskStore } from "../subagents/root-task-store.js"
 
 const DATABASE_NAME = "applymate_agent_brain_ci"
 const fixturePath = fileURLToPath(new URL("../../queue/root-budget-wait-process-restart.fixture.mjs", import.meta.url))
@@ -216,12 +217,12 @@ const FIXTURE_ERROR_CATEGORIES = new Map<string, string>([
 ])
 const SAFE_ROOT_BUDGET_WAIT_RESUME_STAGES = new Set([
   "input", "prior_step", "owner_fence", "reservation_before", "wait_identity", "turn_lease", "root_task", "root_steps",
-  "wait_row", "wait_anchor", "wait_outcome", "reservation_after", "handoff_events", "completed_sequence",
+  "wait_row", "wait_anchor", "wait_outcome", "reservation_after", "handoff_events", "completed_sequence", "candidate_phase",
   "prior_step_start", "prior_agenda", "wait_step_start", "wait_step_outbox", "resume_event",
 ])
 const SAFE_ROOT_BUDGET_WAIT_RESUME_GATE_STAGES = new Set([
   "fence_validation_entered", "current_fence", "steer_resume_accepted", "ordinary_scope_missing",
-  "resume_capability_missing", "root_step_pair_missing", "prior_root_step_invalid", "prior_close_missing",
+  "resume_capability_missing", "root_step_pair_missing", "prior_root_step_invalid", "prior_close_missing", "candidate_phase_detected",
   "proof_started", "proof_accepted", "proof_rejected",
 ])
 const SAFE_ROOT_WAIT_POST_PROOF_STAGES = new Set([
@@ -256,6 +257,14 @@ function safeRootBudgetWaitResumeGateStage(errors: readonly string[]): string {
   if (!marker) return "none"
   const stage = /^ROOT_WAIT_RESUME_GATE_STAGE ([a-z_]+)$/.exec(marker)?.[1]
   return stage && SAFE_ROOT_BUDGET_WAIT_RESUME_GATE_STAGES.has(stage) ? stage : "unavailable"
+}
+
+function safeRootBudgetWaitResumeGateStages(errors: readonly string[]): string {
+  const stages = errors.flatMap(line => {
+    const marker = /^ROOT_WAIT_RESUME_GATE_STAGE ([a-z_]+)$/.exec(line)
+    return marker ? [SAFE_ROOT_BUDGET_WAIT_RESUME_GATE_STAGES.has(marker[1]!) ? marker[1]! : "unavailable"] : []
+  })
+  return stages.slice(-8).join(">") || "none"
 }
 
 function safeFixtureProgress(output: readonly string[]): string {
@@ -310,9 +319,10 @@ function fixtureFailureDiagnostic(child: FixtureDiagnosticSource): string {
   const base = `phase=${safeFixturePhase(stages)}; stages=${stages}; category=${safeFixtureErrorCategory(child.errors)}`
     + `; resumeGateStage=${safeRootBudgetWaitResumeGateStage(child.errors)}`
     + `; resumeProofStage=${safeRootBudgetWaitResumeFailureStage(child.errors)}; stderrLines=${child.errors.length}`
+  const resumeGateStages = safeRootBudgetWaitResumeGateStages(child.errors)
   const postProofStages = safeRootWaitPostProofStages(child.output), postProofFailure = safeRootWaitPostProofFailure(child.output)
-  return postProofStages === "none" && postProofFailure === "none" ? base
-    : `${base}; postProofStages=${postProofStages}; postProofFailure=${postProofFailure}`
+  return `${base}${resumeGateStages === "none" ? "" : `; resumeGateStages=${resumeGateStages}`}`
+    + (postProofStages === "none" && postProofFailure === "none" ? "" : `; postProofStages=${postProofStages}; postProofFailure=${postProofFailure}`)
 }
 
 function safeWorkerOneWaitFailureCategory(error: unknown): "timeout" | "worker_exit" | "other" {
@@ -958,7 +968,7 @@ describe("Root budget disposable queue pause ownership", () => {
         "ROOT_WAIT_RESUME_GATE_STAGE proof_rejected", "ROOT_WAIT_RESUME_PROOF_STAGE wait_anchor",
         "canonical_root_budget_wait_resolver_unavailable", "private stderr"],
     })
-    expect(diagnostic).toBe("phase=root_plan; stages=worker_ready_one>root_plan_model_request_1; category=wait_resolver; resumeGateStage=proof_rejected; resumeProofStage=wait_anchor; stderrLines=6")
+    expect(diagnostic).toBe("phase=root_plan; stages=worker_ready_one>root_plan_model_request_1; category=wait_resolver; resumeGateStage=proof_rejected; resumeProofStage=wait_anchor; stderrLines=6; resumeGateStages=fence_validation_entered>proof_started>proof_rejected")
     expect(diagnostic).not.toContain("private-id")
     expect(diagnostic).not.toContain("private stderr")
     const postProof = fixtureFailureDiagnostic({
@@ -987,6 +997,14 @@ describe("Root budget disposable queue pause ownership", () => {
     expect(rootBudgetPlanFailureCategory(new Error("private raw error"))).toBe("other")
     expect(safeRootPlanFailureCategory(["ROOT_PLAN_SCHEDULE_FAILURE reservation_history", "private output id"])).toBe("reservation_history")
     expect(safeRootPlanFailureCategory(["ROOT_PLAN_SCHEDULE_FAILURE private-id"])).toBe("unavailable")
+    const gateSequence = fixtureFailureDiagnostic({ output: [], errors: [
+      "ROOT_WAIT_RESUME_GATE_STAGE proof_started", "ROOT_WAIT_RESUME_GATE_STAGE candidate_phase_detected",
+      "ROOT_WAIT_RESUME_GATE_STAGE proof_started", "ROOT_WAIT_RESUME_GATE_STAGE proof_accepted",
+      ...Array.from({ length: 10 }, (_, index) => `ROOT_WAIT_RESUME_GATE_STAGE ${index % 2 ? "proof_started" : "candidate_phase_detected"}`),
+      "ROOT_WAIT_RESUME_GATE_STAGE private-identity",
+    ] })
+    expect(gateSequence).toContain("resumeGateStages=candidate_phase_detected>proof_started>candidate_phase_detected>proof_started>candidate_phase_detected>proof_started>candidate_phase_detected>proof_started")
+    expect(gateSequence).not.toContain("private-identity")
   })
 
   it("maps unknown process errors and output to bounded placeholders", () => {
@@ -1159,12 +1177,13 @@ function withRootChildStepBudgetEnabled(test: () => Promise<void>): () => Promis
   }
 }
 
-function startFixtureProcess(mode: "accept-message" | "worker-one" | "worker-two", ids: FixtureIds): WorkerChild {
+function startFixtureProcess(mode: "accept-message" | "worker-one" | "worker-two" | "worker-three", ids: FixtureIds,
+  extraEnv: Readonly<Record<string, string>> = {}): WorkerChild {
   const child = spawn(process.execPath, ["--import", "tsx", fixturePath, mode, JSON.stringify(ids)], {
     cwd: workerCwd,
     env: { ...process.env, CI: "true", DATABASE_URL: databaseUrl!, REDIS_URL: redisUrl!,
       AGENT_RUNTIME_PG_TEST_URL: databaseUrl!, AGENT_TURN_REDIS_TEST_URL: redisUrl!,
-      [ROOT_CHILD_STEP_BUDGET_ENABLED_ENV]: "true", [ROOT_BUDGET_WAIT_RESUME_TEST_DIAGNOSTICS_ENV]: "1" },
+      [ROOT_CHILD_STEP_BUDGET_ENABLED_ENV]: "true", [ROOT_BUDGET_WAIT_RESUME_TEST_DIAGNOSTICS_ENV]: "1", ...extraEnv },
     stdio: ["pipe", "pipe", "pipe"],
   }) as WorkerChild
   child.output = []
@@ -1200,6 +1219,16 @@ async function waitForLine(child: WorkerChild, prefix: string, timeoutMs: number
   throw new Error(`Timed out at ${prefix}; ${fixtureFailureDiagnostic(child)}`)
 }
 
+async function waitForErrorLine(child: WorkerChild, expected: string, timeoutMs: number): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (child.errors.includes(expected)) return
+    if (child.exitCode !== null || child.signalCode !== null) throw new Error(`Fixture exited before diagnostic stage; ${fixtureFailureDiagnostic(child)}`)
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
+  throw new Error(`Timed out waiting for fixed diagnostic stage; ${fixtureFailureDiagnostic(child)}`)
+}
+
 async function waitForQueueJob(queue: Queue<Record<string, unknown>>, jobId: string, timeoutMs: number): Promise<void> {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
@@ -1207,6 +1236,17 @@ async function waitForQueueJob(queue: Queue<Record<string, unknown>>, jobId: str
     await new Promise(resolve => setTimeout(resolve, 20))
   }
   throw new Error("Timed out waiting for the durable child dispatch job")
+}
+
+async function waitForTurnLockWait(applicationName: string, timeoutMs: number): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    const result = await pool!.query<{ waiting: boolean }>(`SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+      WHERE application_name = $1 AND state = 'active' AND wait_event_type = 'Lock') AS "waiting"`, [applicationName])
+    if (result.rows[0]?.waiting) return
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
+  throw new Error("Timed out waiting for the scoped Root ensure query to block on the held Turn lock")
 }
 
 function waitForExit(child: WorkerChild, stage: string, timeoutMs: number): Promise<void> {
@@ -1462,6 +1502,65 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
     expect(sameRootBudgetWaitJsonSnapshot(result.rows[0]?.snapshot, snapshot)).toBe(true)
   }, 10_000)
 
+  it.each([
+    { label: "before expiry", expiryMs: 10_000, crossesExpiry: false },
+    { label: "after expiry", expiryMs: 8_000, crossesExpiry: true },
+  ])("rechecks the locked Turn lease after a two-connection lock wait $label", async boundary => {
+    const suffix = randomUUID(), userId = `root-lease-lock-user-${suffix}`, sessionId = `root-lease-lock-session-${suffix}`
+    const turnId = `root-lease-lock-turn-${suffix}`, rootTaskId = `root-lease-lock-root-${suffix}`
+    const ownerId = `root-lease-lock-owner-${suffix}`, applicationName = `root-lease-lock-${suffix}`
+    const goal = "Check a lease after a blocked row lock", claimNow = new Date(), expiry = new Date(Date.now() + boundary.expiryMs)
+    const priorRootExpiry = new Date(claimNow.getTime() - 1_000)
+    const lockClient = await pool!.connect()
+    const contender = new Pool({ connectionString: databaseUrl!, max: 1, application_name: applicationName })
+    let lockOpen = false, pending: Promise<unknown> | undefined
+    try {
+      await pool!.query(`INSERT INTO "User" ("id", "email", "updatedAt") VALUES ($1, $2, CURRENT_TIMESTAMP)`,
+        [userId, `${userId}@example.invalid`])
+      await pool!.query(`INSERT INTO "agent_sessions" ("id", "userId", "goal", "status", "source", "updatedAt")
+        VALUES ($1, $2, $3, 'running', 'test', CURRENT_TIMESTAMP)`, [sessionId, userId, goal])
+      await pool!.query(`INSERT INTO "agent_turns" ("id", "sessionId", "userId", "status", "source", "input", "rootTaskId",
+          "modelProfileSnapshot", "toolPolicySnapshot", "budgetSnapshot", "executionMode", "leaseOwnerId", "leaseVersion", "leaseStartedAt", "leaseExpiresAt")
+        VALUES ($1, $2, $3, 'in_progress', 'user', jsonb_build_object('goal', $8::text), $4,
+          '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, 'canonical_task_graph', $5, 1, $6, $7)`,
+      [turnId, sessionId, userId, rootTaskId, ownerId, claimNow, expiry, goal])
+      await pool!.query(`INSERT INTO "sub_agent_tasks" ("id", "userId", "sessionId", "turnId", "rootTaskId", "parentTaskId", "path", "depth",
+          "role", "taskType", "status", "goal", "constraints", "successCriteria", "allowedActions", "context", "expectedOutputSchema",
+          "attemptCount", "maxAttempts", "leaseOwner", "leaseExpiresAt", "startedAt", "updatedAt")
+        VALUES ($1, $2, $3, $4, $1, NULL, $5, 0, 'orchestrator', 'root', 'running', $6, '[]'::jsonb, '[]'::jsonb,
+          '[]'::jsonb, '{}'::jsonb, '{}'::jsonb, 1, 1, 'previous-owner', $7, $8, CURRENT_TIMESTAMP)`,
+      [rootTaskId, userId, sessionId, turnId, `/${rootTaskId}`, goal, priorRootExpiry, claimNow])
+
+      await lockClient.query("BEGIN")
+      lockOpen = true
+      const held = await lockClient.query(`SELECT "id" FROM "agent_turns" WHERE "id" = $1 AND "sessionId" = $2 FOR UPDATE`, [turnId, sessionId])
+      expect(held.rowCount).toBe(1)
+      pending = createPgRootTaskStore(contender).ensure({
+        lease: { turnId, sessionId, userId, ownerId, leaseVersion: 1, leaseStartedAt: claimNow, leaseExpiresAt: expiry }, goal, now: claimNow,
+      })
+      await waitForTurnLockWait(applicationName, 5_000)
+      if (boundary.crossesExpiry) await new Promise(resolve => setTimeout(resolve, Math.max(0, expiry.getTime() + 100 - Date.now())))
+      else await new Promise(resolve => setTimeout(resolve, 100))
+      await lockClient.query("COMMIT")
+      lockOpen = false
+      if (boundary.crossesExpiry) await expect(pending).rejects.toThrow("root_turn_not_owned")
+      else await expect(pending).resolves.toBeDefined()
+      const saved = await pool!.query<{ status: string; leaseOwner: string | null; leaseExpiresAt: Date | null }>(`SELECT root."status", root."leaseOwner", root."leaseExpiresAt"
+        FROM "sub_agent_tasks" AS root WHERE root."id" = $1 AND root."sessionId" = $2 AND root."turnId" = $3`,
+      [rootTaskId, sessionId, turnId])
+      expect(saved.rows).toHaveLength(1)
+      if (boundary.crossesExpiry) expect(saved.rows[0]).toMatchObject({ status: "running", leaseOwner: "previous-owner", leaseExpiresAt: priorRootExpiry })
+      else expect(saved.rows[0]).toMatchObject({ status: "running", leaseOwner: ownerId, leaseExpiresAt: expiry })
+    } finally {
+      if (lockOpen) await lockClient.query("ROLLBACK").catch(() => undefined)
+      await pending?.catch(() => undefined)
+      lockClient.release()
+      await contender.end()
+      await pool!.query(`DELETE FROM "agent_outbox" WHERE "aggregateId" = $1`, [sessionId]).catch(() => undefined)
+      await pool!.query(`DELETE FROM "User" WHERE "id" = $1`, [userId]).catch(() => undefined)
+    }
+  }, 15_000)
+
   it("restarts at a durable Root Wait, runs the real child lifecycle, binds one candidate, and dispatches once", withRootChildStepBudgetEnabled(async () => {
     const suffix = randomUUID()
     fixtureIds = { suffix, userId: `root-budget-restart-user-${suffix}`, sessionId: `root-budget-restart-session-${suffix}`,
@@ -1582,19 +1681,97 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
 
       await resumeOwnedTestQueue(subagentQueue!, queuePauseOwnership)
       expect(await subagentQueue!.isPaused()).toBe(false)
-      const workerTwo = startFixtureProcess("worker-two", ids)
+      const workerTwo = startFixtureProcess("worker-two", ids, { ROOT_WAIT_CANDIDATE_RESTART_BARRIER: "1" })
       workerTwoFailureSource = workerTwo
       await waitForLine(workerTwo, "WORKER_READY two", 25_000)
-      expect(workerTwo.output).toContain("ROOT_WAIT_RESUME_DIAGNOSTICS_ACTIVE")
+      expect(workerTwo.output).toContain("ROOT_WAIT_RESUME_DIAGNOSTICS_ACTIVE two")
       await waitForLine(workerTwo, "CHILD_MODEL_REQUEST 2", workerTwoCompletionTimeoutMs)
       await waitForLine(workerTwo, "CHILD_SEARCH_RESULT_BOUND", workerTwoCompletionTimeoutMs)
-      await waitForLine(workerTwo, "ROOT_WAIT_CONTEXT_VERIFIED", workerTwoContextTimeoutMs)
-      await waitForLine(workerTwo, "ROOT_TURN_COMPLETED", workerTwoTerminalTimeoutMs)
+      await waitForLine(workerTwo, "ROOT_WAIT_CANDIDATE_CREATED", workerTwoTerminalTimeoutMs)
+
+      const oldLease = await pool!.query<{ status: string; leaseOwnerId: string; leaseVersion: number; leaseStartedAt: Date; leaseExpiresAt: Date;
+        rootStatus: string; rootOwner: string; rootExpiresAt: Date; candidateStatus: string; waitStatus: string; consumedAt: Date | null }>(`SELECT
+          turn."status", turn."leaseOwnerId", turn."leaseVersion", turn."leaseStartedAt", turn."leaseExpiresAt",
+          root."status" AS "rootStatus", root."leaseOwner" AS "rootOwner", root."leaseExpiresAt" AS "rootExpiresAt",
+          candidate."status" AS "candidateStatus", wait."status" AS "waitStatus", wait."consumedAt"
+        FROM "agent_turns" AS turn
+        JOIN "sub_agent_tasks" AS root ON root."id" = turn."rootTaskId" AND root."sessionId" = turn."sessionId" AND root."turnId" = turn."id"
+        JOIN "agent_root_budget_waits" AS wait ON wait."id" = $4 AND wait."turnId" = turn."id" AND wait."rootTaskId" = root."id"
+        JOIN "agent_steps" AS candidate ON candidate."id" = $5 AND candidate."taskId" = root."id" AND candidate."turnId" = turn."id"
+        WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3`,
+      [ids.turnId, ids.sessionId, ids.userId, wait.waitId, candidateId])
+      expect(oldLease.rows).toHaveLength(1)
+      expect(oldLease.rows[0]).toMatchObject({ status: "in_progress", leaseOwnerId: `root-budget-worker-two-${workerTwo.pid}`,
+        rootStatus: "running", rootOwner: `root-budget-worker-two-${workerTwo.pid}`, candidateStatus: "queued", waitStatus: "ready", consumedAt: null })
+      expect(oldLease.rows[0]?.rootExpiresAt).toEqual(oldLease.rows[0]?.leaseExpiresAt)
+
+      if (!workerTwo.pid) throw new Error("Worker two did not expose its owned child PID")
+      const workerTwoPid = workerTwo.pid
+      const workerTwoExit = waitForExit(workerTwo, "Worker two candidate SIGKILL boundary", childTimeoutMs)
+      expect(workerTwo.kill("SIGKILL")).toBe(true)
+      await workerTwoExit
+      expect({ pid: workerTwo.pid, signalCode: workerTwo.signalCode }).toEqual({ pid: workerTwoPid, signalCode: "SIGKILL" })
+
+      const workerThree = startFixtureProcess("worker-three", ids, {
+        ROOT_WAIT_CANDIDATE_RECOVERY_BARRIER: "1", ROOT_WAIT_CANDIDATE_ROOT_ENSURE_BARRIER: "1",
+      })
+      workerTwoFailureSource = workerThree
+      await waitForLine(workerThree, "WORKER_READY three", 25_000)
+      expect(workerThree.output).toContain("ROOT_WAIT_RESUME_DIAGNOSTICS_ACTIVE three")
+      await waitForLine(workerThree, "ROOT_WAIT_CANDIDATE_STATE_READY", 100_000)
+      await waitForErrorLine(workerThree, "ROOT_WAIT_RESUME_GATE_STAGE proof_accepted", 5_000)
+      const acceptedStages = workerThree.errors.filter(line => line.startsWith("ROOT_WAIT_RESUME_GATE_STAGE "))
+      expect(acceptedStages).toContain("ROOT_WAIT_RESUME_GATE_STAGE candidate_phase_detected")
+      expect(acceptedStages).toContain("ROOT_WAIT_RESUME_GATE_STAGE proof_started")
+      expect(acceptedStages).toContain("ROOT_WAIT_RESUME_GATE_STAGE proof_accepted")
+
+      const rebound = await pool!.query<{ status: string; leaseOwnerId: string; leaseVersion: number; leaseStartedAt: Date; leaseExpiresAt: Date;
+        rootStatus: string; rootOwner: string; rootExpiresAt: Date; waitStatus: string; consumedAt: Date | null; candidateStatus: string;
+        candidateAttempt: number; bindingCount: number; candidateEffectCount: number }>(`SELECT
+          turn."status", turn."leaseOwnerId", turn."leaseVersion", turn."leaseStartedAt", turn."leaseExpiresAt",
+          root."status" AS "rootStatus", root."leaseOwner" AS "rootOwner", root."leaseExpiresAt" AS "rootExpiresAt",
+          wait."status" AS "waitStatus", wait."consumedAt", candidate."status" AS "candidateStatus", candidate."attempt" AS "candidateAttempt",
+          (SELECT COUNT(*)::int FROM "agent_root_budget_wait_bindings" AS binding WHERE binding."waitId" = $4 OR binding."stepId" = $5) AS "bindingCount",
+          (SELECT COUNT(*)::int FROM "agent_items" AS item WHERE item."sessionId" = turn."sessionId" AND item."turnId" = turn."id" AND item."stepId" = $5)
+            + (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId" = turn."sessionId" AND event."turnId" = turn."id"
+              AND (event."correlationId" = $5 OR event."payload"->>'stepId' = $5)) AS "candidateEffectCount"
+        FROM "agent_turns" AS turn
+        JOIN "sub_agent_tasks" AS root ON root."id" = turn."rootTaskId" AND root."sessionId" = turn."sessionId" AND root."turnId" = turn."id"
+        JOIN "agent_root_budget_waits" AS wait ON wait."id" = $4 AND wait."turnId" = turn."id" AND wait."rootTaskId" = root."id"
+        JOIN "agent_steps" AS candidate ON candidate."id" = $5 AND candidate."taskId" = root."id" AND candidate."turnId" = turn."id"
+        WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3`,
+      [ids.turnId, ids.sessionId, ids.userId, wait.waitId, candidateId])
+      expect(rebound.rows).toHaveLength(1)
+      expect(rebound.rows[0]).toMatchObject({ status: "in_progress", leaseOwnerId: `root-budget-worker-three-${workerThree.pid}`,
+        rootStatus: "running", rootOwner: `root-budget-worker-three-${workerThree.pid}`, waitStatus: "ready", consumedAt: null,
+        candidateStatus: "queued", candidateAttempt: 1, bindingCount: 0, candidateEffectCount: 0 })
+      expect(rebound.rows[0]?.leaseVersion).toBeGreaterThan(oldLease.rows[0]!.leaseVersion)
+      expect(oldLease.rows[0]!.rootExpiresAt.getTime()).toBeLessThanOrEqual(rebound.rows[0]!.leaseStartedAt.getTime())
+      expect(rebound.rows[0]?.rootExpiresAt).toEqual(rebound.rows[0]?.leaseExpiresAt)
+      const reboundLease = rebound.rows[0]!
+      const renewed = await renewTurnLease(pool!, { turnId: ids.turnId!, sessionId: ids.sessionId, ownerId: reboundLease.leaseOwnerId,
+        userId: ids.userId, leaseVersion: reboundLease.leaseVersion, leaseStartedAt: reboundLease.leaseStartedAt,
+        leaseExpiresAt: reboundLease.leaseExpiresAt }, new Date(), 300_000)
+      expect(renewed).not.toBeNull()
+      expect(renewed!.leaseExpiresAt.getTime()).toBeGreaterThan(reboundLease.leaseExpiresAt.getTime())
+      workerThree.stdin?.write("continue-state\n")
+      await waitForLine(workerThree, "ROOT_WAIT_CANDIDATE_ROOT_ENSURED", workerTwoContextTimeoutMs)
+      const afterEnsure = await pool!.query<{ leaseExpiresAt: Date; rootExpiresAt: Date }>(`SELECT turn."leaseExpiresAt", root."leaseExpiresAt" AS "rootExpiresAt"
+        FROM "agent_turns" AS turn JOIN "sub_agent_tasks" AS root ON root."id" = turn."rootTaskId"
+          AND root."sessionId" = turn."sessionId" AND root."turnId" = turn."id"
+        WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3`, [ids.turnId, ids.sessionId, ids.userId])
+      expect(afterEnsure.rows).toHaveLength(1)
+      expect(afterEnsure.rows[0]?.rootExpiresAt).toEqual(afterEnsure.rows[0]?.leaseExpiresAt)
+      expect(afterEnsure.rows[0]!.leaseExpiresAt.getTime()).toBeGreaterThan(reboundLease.leaseExpiresAt.getTime())
+      workerThree.stdin?.write("continue-root-ensure\n")
+      await waitForLine(workerThree, "ROOT_WAIT_CONTEXT_VERIFIED", workerTwoContextTimeoutMs)
+      await waitForLine(workerThree, "ROOT_TURN_COMPLETED", workerTwoTerminalTimeoutMs)
 
       expect(workerTwo.output.filter(line => line.startsWith("CHILD_MODEL_REQUEST "))).toEqual([
         "CHILD_MODEL_REQUEST 1", "CHILD_MODEL_REQUEST 2",
       ])
-      expect(workerTwo.output.filter(line => line.startsWith("ROOT_EVALUATION_MODEL_REQUEST "))).toEqual(["ROOT_EVALUATION_MODEL_REQUEST 1"])
+      expect(workerTwo.output.filter(line => line.startsWith("ROOT_EVALUATION_MODEL_REQUEST "))).toEqual([])
+      expect(workerThree.output.filter(line => line.startsWith("ROOT_EVALUATION_MODEL_REQUEST "))).toEqual(["ROOT_EVALUATION_MODEL_REQUEST 1"])
       const final = await pool!.query<{ turnStatus: string; rootStatus: string; childStatus: string; childAttemptCount: number;
         waitStatus: string; consumedAt: Date | null; waitStepStatus: string; candidateStatus: string | null }>(`SELECT turn."status" AS "turnStatus",
           root."status" AS "rootStatus", child."status" AS "childStatus", child."attemptCount" AS "childAttemptCount",
@@ -1691,9 +1868,9 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
       [ids.sessionId, `subagent-dispatch:${wait.childTaskId}`])
       expect(childDispatch.rows[0]?.count).toBe(1)
 
-      workerTwo.stdin?.write("shutdown\n")
-      await waitForExit(workerTwo, "Worker two graceful shutdown", 20_000)
-      expect(workerTwo.exitCode).toBe(0)
+      workerThree.stdin?.write("shutdown\n")
+      await waitForExit(workerThree, "Worker three graceful shutdown", 20_000)
+      expect(workerThree.exitCode).toBe(0)
     } catch (error) {
       if (workerOneWaitRequested && workerOneFailureSource
         && safeFixturePhase(safeFixtureProgress(workerOneFailureSource.output)) === "pre_wait_budget_check"

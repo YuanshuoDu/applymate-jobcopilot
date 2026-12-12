@@ -11,6 +11,7 @@ import { checkTaskGraphTerminalVerification } from "../turns/turn-execution-comp
 import { assertPlanningRootCanFinish } from "./pg-store-create.js"
 import { updateRootObjectiveHistoryProjection } from "../context/objective-history-projection.js"
 import type { SessionTerminalAdmission } from "../session-gate.js"
+import { lockAndReadCurrentRootTaskTurnLease } from "./root-task-store-current-turn-lease.js"
 export type RootTaskReconciliation = RootTaskTerminalReconciliation
 export type RootTaskFinishMetadata = Readonly<{ interactiveDiscoveryShortlist: InteractiveDiscoveryShortlistProjection }>
 export type RootTaskStore = {
@@ -95,15 +96,10 @@ export function createPgRootTaskStore(pool: PgSubagentPool): RootTaskStore {
       return transaction(pool, lease.userId, async (client) => {
         const now = input.now ?? new Date()
         await lockOpenSession(client, lease)
-        const turn = await client.query<{ rootTaskId: string | null }>(
-          `SELECT "rootTaskId" FROM "agent_turns"
-           WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3
-             AND "leaseOwnerId" = $4 AND "leaseVersion" = $5 AND "leaseExpiresAt" > $6 AND "status" = 'in_progress'
-           FOR UPDATE`,
-          [lease.turnId, lease.sessionId, lease.userId, lease.ownerId, lease.leaseVersion, now],
-        )
-        if (!turn.rows[0]) throw new Error("root_turn_not_owned")
-        const existingId = turn.rows[0].rootTaskId
+        const turn = await lockAndReadCurrentRootTaskTurnLease({ client, lease, now })
+        if (!turn) throw new Error("root_turn_not_owned")
+        const currentTurnExpiry = turn.leaseExpiresAt
+        const existingId = turn.rootTaskId
         if (existingId) {
           const existing = await client.query<Row>(`${SELECT_ROOT} FOR UPDATE`, [existingId, lease.sessionId, lease.turnId])
           if (!existing.rows[0]) throw new Error("root_task_missing")
@@ -113,7 +109,7 @@ export function createPgRootTaskStore(pool: PgSubagentPool): RootTaskStore {
                "allowedActions" = $4::jsonb
              WHERE "id" = $5 AND "sessionId" = $6 AND "turnId" = $7 AND "rootTaskId" = $5
                AND "status" IN ('queued', 'retrying', 'waiting', 'waiting_for_user', 'running')`,
-            [lease.ownerId, lease.leaseExpiresAt, now, json(input.allowedActions, [], "allowed_actions"), existingId, lease.sessionId, lease.turnId],
+            [lease.ownerId, currentTurnExpiry, now, json(input.allowedActions, [], "allowed_actions"), existingId, lease.sessionId, lease.turnId],
           )
           if (rebound.rowCount !== 1) throw new Error("root_task_terminal")
           const current = await client.query<Row>(SELECT_ROOT, [existingId, lease.sessionId, lease.turnId])
@@ -129,7 +125,7 @@ export function createPgRootTaskStore(pool: PgSubagentPool): RootTaskStore {
             "attemptCount", "maxAttempts", "leaseOwner", "leaseExpiresAt", "startedAt", "updatedAt")
            VALUES ($1, $2, $3, $1, NULL, $4, 0, 'orchestrator', 'root', 'running', $5, '[]'::jsonb, '[]'::jsonb,
                    $6::jsonb, '{}'::jsonb, '{}'::jsonb, $7::jsonb, $8::jsonb, $9::jsonb, 1, 1, 1, $10, $11, $12, $12)`,
-          [id, lease.sessionId, lease.turnId, `/${id}`, input.goal, json(input.allowedActions, [], "allowed_actions"), json(input.modelProfileSnapshot, {}, "model_profile"), json(input.toolPolicySnapshot, {}, "tool_policy"), json(input.budgetSnapshot, {}, "budget"), lease.ownerId, lease.leaseExpiresAt, now],
+          [id, lease.sessionId, lease.turnId, `/${id}`, input.goal, json(input.allowedActions, [], "allowed_actions"), json(input.modelProfileSnapshot, {}, "model_profile"), json(input.toolPolicySnapshot, {}, "tool_policy"), json(input.budgetSnapshot, {}, "budget"), lease.ownerId, currentTurnExpiry, now],
         )
         const linked = await client.query(
           `UPDATE "agent_turns" SET "rootTaskId" = $1

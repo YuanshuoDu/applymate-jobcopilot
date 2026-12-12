@@ -3,6 +3,7 @@ import { createCanonicalTurnRuntime } from "../runtime/canonical-turn-runtime.ts
 import { loadCanonicalTurnState } from "../runtime/canonical-turn-state.ts"
 import { createPgTurnEngineStore } from "../runtime/turns/turn-engine-store.ts"
 import { ROOT_CHILD_STEP_BUDGET_ENABLED_ENV } from "../runtime/turns/turn-engine-root-step-reservations.ts"
+import { createPgRootTaskStore } from "../runtime/subagents/root-task-store.ts"
 import { createProductionChildExecutor } from "../runtime/subagents/production-child-runtime.ts"
 import { createPgTaskGraphCommandPort } from "../runtime/subagents/pg-task-graph-command-port.ts"
 import { TASK_GRAPH_TEMPLATES } from "../runtime/subagents/task-graph-template-definitions.ts"
@@ -19,7 +20,7 @@ const workerTwoRuntimeTimeoutMs = 360_000
 const noOpProjection = { start: async () => undefined, finish: async () => undefined }
 const io = createProcessFixtureIO()
 const { say, waitForCommand } = io
-const resumeDiagnostics = mode === "worker-two" && process.env.AGENT_ROOT_BUDGET_WAIT_RESUME_TEST_DIAGNOSTICS === "1"
+const resumeDiagnostics = ["worker-two", "worker-three"].includes(mode) && process.env.AGENT_ROOT_BUDGET_WAIT_RESUME_TEST_DIAGNOSTICS === "1"
 const SAFE_RESUME_FAILURES = new Map([
   ["root_budget_wait_all_terminal_evidence_unavailable", "all_terminal_evidence"], ["root_budget_wait_child_pending", "child_pending"],
   ["root_budget_wait_continuation_missing", "continuation_missing"], ["root_budget_wait_anchor_missing", "anchor_missing"],
@@ -82,8 +83,15 @@ function observedRootWaitStore(pool, terminalGuard, storeOptions, baseFactory) {
     } } : {}),
     ...(typeof store.startRootBudgetWakeCandidate === "function" ? { async startRootBudgetWakeCandidate(input) {
       resumeStage("wake_candidate_entered")
-      try { const result = await store.startRootBudgetWakeCandidate(input); resumeStage("wake_candidate_returned"); return result }
-      catch (error) { resumeFailure(error); throw error }
+      try {
+        const result = await store.startRootBudgetWakeCandidate(input)
+        resumeStage("wake_candidate_returned")
+        if (mode === "worker-two" && process.env.ROOT_WAIT_CANDIDATE_RESTART_BARRIER === "1") {
+          say("ROOT_WAIT_CANDIDATE_CREATED")
+          await waitForCommand("continue-candidate")
+        }
+        return result
+      } catch (error) { resumeFailure(error); throw error }
     } } : {}),
     ...(typeof store.bindRootBudgetWakeCandidate === "function" ? { async bindRootBudgetWakeCandidate(input) {
       resumeStage("wake_binding_entered")
@@ -163,13 +171,34 @@ async function startFixtureRuntime(workerId, productionFlags, runtimeOptions, bo
         const baseStateLoader = merged.stateLoader ?? loadCanonicalTurnState
         merged.stateLoader = async (targetPool, lease, now, options) => {
           resumeStage("state_load_entered")
-          try { const state = await baseStateLoader(targetPool, lease, now, options); resumeStage("state_load_returned"); return state }
-          catch (error) { resumeStage("state_load_failed"); resumeFailure(error); throw error }
+          try {
+            const state = await baseStateLoader(targetPool, lease, now, options)
+            resumeStage("state_load_returned")
+            if (mode === "worker-three" && process.env.ROOT_WAIT_CANDIDATE_RECOVERY_BARRIER === "1") {
+              say("ROOT_WAIT_CANDIDATE_STATE_READY")
+              await waitForCommand("continue-state")
+            }
+            return state
+          } catch (error) { resumeStage("state_load_failed"); resumeFailure(error); throw error }
         }
         const baseStoreFactory = merged.turnEngineStoreFactory
         merged.turnEngineStoreFactory = function (targetPool, terminalGuard, storeOptions) {
           const factory = baseStoreFactory ? (...args) => baseStoreFactory.call(this, ...args) : undefined
           return observedRootWaitStore(targetPool, terminalGuard, storeOptions, factory)
+        }
+        const baseRootTaskStore = merged.rootTaskStore ?? createPgRootTaskStore(runtimePool)
+        merged.rootTaskStore = {
+          ...baseRootTaskStore,
+          async ensure(input) {
+            try {
+              const root = await baseRootTaskStore.ensure(input)
+              if (mode === "worker-three" && process.env.ROOT_WAIT_CANDIDATE_ROOT_ENSURE_BARRIER === "1") {
+                say("ROOT_WAIT_CANDIDATE_ROOT_ENSURED")
+                await waitForCommand("continue-root-ensure")
+              }
+              return root
+            } catch (error) { resumeFailure(error); throw error }
+          },
         }
       }
       return createCanonicalTurnRuntime(runtimePool, merged)
@@ -323,19 +352,19 @@ async function waitForTurnCompletion(timeoutMs = workerTwoRuntimeTimeoutMs) {
   throw new Error("root_budget_worker_two_turn_completion_timeout")
 }
 
-async function workerTwo() {
+async function workerAfterWait(workerNumber) {
   let modelCalls = 0
   if (process.env.AGENT_ROOT_BUDGET_WAIT_RESUME_TEST_DIAGNOSTICS !== "1") {
     throw new Error("root_budget_wait_resume_diagnostics_disabled")
   }
-  say("ROOT_WAIT_RESUME_DIAGNOSTICS_ACTIVE")
-  await startFixtureRuntime(`root-budget-worker-two-${process.pid}`, {
+  say(`ROOT_WAIT_RESUME_DIAGNOSTICS_ACTIVE ${workerNumber}`)
+  await startFixtureRuntime(`root-budget-worker-${workerNumber}-${process.pid}`, {
     taskGraphPlanningEnabled: true, childExecutionEnabled: true, coordinationEnabled: true, consumeWaitOutcomes: true, canonicalAutomationEnabled: false,
   }, {
     modelRuntimeFactory() {
       resumeStage("model_runtime_factory_entered")
       const runtime = {
-        adapter: fixtureModelAdapter("root-budget-worker-two-model", async function* (request) {
+        adapter: fixtureModelAdapter(`root-budget-worker-${workerNumber}-model`, async function* (request) {
           modelCalls += 1
           say(`ROOT_EVALUATION_MODEL_REQUEST ${modelCalls}`)
           if (modelCalls !== 1) throw new Error("root_budget_worker_two_duplicate_model_request")
@@ -352,14 +381,14 @@ async function workerTwo() {
     taskGraphCommandPort: createPgTaskGraphCommandPort(pool),
     taskGraphTemplates: TASK_GRAPH_TEMPLATES,
   }, {
-    ownerId: `root-budget-worker-two-${process.pid}`, turnRecoveryIntervalMs: 10,
+    ownerId: `root-budget-worker-${workerNumber}-${process.pid}`, turnRecoveryIntervalMs: 10,
     waitResolver: { intervalMs: 10, ownerId: `root-budget-generic-wait-${process.pid}` },
     subagents: { intervalMs: 10 },
     rootBudgetWaitResolverFactory(pool, options) {
       return startRootBudgetWaitResolver(pool, { ...options, intervalMs: 10 })
     },
   })
-  say("WORKER_READY two")
+  say(`WORKER_READY ${workerNumber}`)
   await waitForTurnCompletion()
   await waitForCommand("shutdown")
 }
@@ -367,7 +396,8 @@ async function workerTwo() {
 async function run() {
   if (mode === "accept-message") return acceptMessage()
   if (mode === "worker-one") return workerOne()
-  if (mode === "worker-two") return workerTwo()
+  if (mode === "worker-two") return workerAfterWait("two")
+  if (mode === "worker-three") return workerAfterWait("three")
   throw new Error("unknown_root_budget_process_restart_mode")
 }
 
