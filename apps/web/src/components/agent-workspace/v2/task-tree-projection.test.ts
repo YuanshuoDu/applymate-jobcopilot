@@ -127,6 +127,10 @@ describe('projectSupervisorTree', () => {
     const nodes = projectSupervisorTree({ turns: [activeTurn], items: [], tasks: [root, child], expectedSessionId: 'session-1' })
     expect(nodes[0]?.children?.[0]).toMatchObject({ kind: 'task', children: [{ taskMeta: { role: 'scout', attemptCount: 2 } }] })
 
+    const mislabelledRoot = task('child-root-like', { rootTaskId: root.id, parentTaskId: root.id, role: 'orchestrator', taskType: 'root', attemptCount: 1 })
+    const withMislabelledRoot = projectSupervisorTree({ turns: [activeTurn], items: [], tasks: [root, mislabelledRoot], expectedSessionId: 'session-1' })
+    expect(withMislabelledRoot[0]?.children?.[0]?.children?.[0]).not.toHaveProperty('taskMeta')
+
     const historical = projectSupervisorTree({ turns: [turn()], items: [], tasks: [root, child], expectedSessionId: 'session-1' })
     expect(historical[0]?.children?.[0]?.children?.[0]).not.toHaveProperty('taskMeta')
   })

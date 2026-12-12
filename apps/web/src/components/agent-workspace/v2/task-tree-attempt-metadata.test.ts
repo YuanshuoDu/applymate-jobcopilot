@@ -30,6 +30,18 @@ describe('projectTaskAttemptMetadata', () => {
     expect(project()).toEqual({ role: 'scout', attemptCount: 2 })
   })
 
+  it('accepts a registered Worker role outside the discovery pair', () => {
+    const filler = child({ role: 'application_filler', taskType: 'application_fill_for_review' })
+    expect(project(filler, [root(), filler])).toEqual({ role: 'application_filler', attemptCount: 2 })
+  })
+
+  it.each([
+    ['orchestrator role', child({ id: 'child-root-role', role: 'orchestrator' })],
+    ['root task type', child({ id: 'child-root-type', taskType: 'root' })],
+  ])('rejects a root-like candidate in an active Turn: %s', (_name, candidate) => {
+    expect(project(candidate, [root(), candidate])).toBeNull()
+  })
+
   it('accepts a nested child only when every parent link reaches the exact Root', () => {
     const parent = child({ id: 'parent-1', parentTaskId: 'root-1', role: 'analyst', attemptCount: 1 })
     const nested = child({ parentTaskId: parent.id, role: 'reviewer', attemptCount: 3 })
@@ -41,6 +53,7 @@ describe('projectTaskAttemptMetadata', () => {
     ['Root row', root(), [root()]],
     ['missing role', child({ role: '' }), [root(), child({ role: '' })]],
     ['malformed role', child({ role: 'Scout worker' }), [root(), child({ role: 'Scout worker' })]],
+    ['unknown role slug', child({ role: 'custom_role' }), [root(), child({ role: 'custom_role' })]],
     ['missing attempt', child({ attemptCount: null }), [root(), child({ attemptCount: null })]],
     ['zero attempt', child({ attemptCount: 0 }), [root(), child({ attemptCount: 0 })]],
     ['negative attempt', child({ attemptCount: -1 }), [root(), child({ attemptCount: -1 })]],

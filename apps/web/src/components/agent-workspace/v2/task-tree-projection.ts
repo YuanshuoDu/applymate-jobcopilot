@@ -129,7 +129,6 @@ function projectEvidence(items: readonly TimelineItem[], activeStepId: string | 
   }))
   return [...steps, ...projectTools(turnItems, labels.tool)]
 }
-
 function projectTools(items: readonly TimelineItem[], fallbackLabel: string): TaskTreeNode[] {
   const groups = new Map<string, TimelineItem[]>()
   for (const item of items) {
@@ -150,7 +149,6 @@ function projectTools(items: readonly TimelineItem[], fallbackLabel: string): Ta
     }
   })
 }
-
 function projectTask(task: SupervisorTaskSummary, fallbackLabel: string, items: readonly TimelineItem[], expectedSessionId: string | undefined, taskMeta: TaskTreeNode['taskMeta']): TaskTreeNode {
   const evidence = latestItem(items.filter(item => item.taskId === task.id))
   const failure = projectTaskWorkerFailure({
@@ -197,7 +195,6 @@ function projectTaskTree(tasks: readonly SupervisorTaskSummary[], labels: Superv
   }
   return projected
 }
-
 function attachTaskChildren(node: TaskTreeNode, children: Map<string, TaskTreeNode[]>, path: Set<string>): TaskTreeNode {
   const taskId = node.id.startsWith('task:') ? node.id.slice(5) : ''
   const nested = (children.get(taskId) ?? []).filter(child => !path.has(child.id.slice(5)))
@@ -205,7 +202,6 @@ function attachTaskChildren(node: TaskTreeNode, children: Map<string, TaskTreeNo
     ? { ...node, children: nested.map(child => attachTaskChildren(child, children, new Set([...path, child.id.slice(5)]))) }
     : node
 }
-
 function displayGoal(value: string): string { return value.trim() }
 function stepLabel(items: readonly TimelineItem[], fallbackLabel: string): string {
   for (const item of items) {

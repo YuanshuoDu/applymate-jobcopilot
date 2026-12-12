@@ -7,6 +7,8 @@ export interface TaskTreeAttemptMetadata {
 
 export const ACTIVE_TURN_STATUSES: ReadonlySet<string> = new Set(['queued', 'in_progress', 'waiting_for_dependency', 'waiting_for_approval', 'waiting_for_user'])
 export const ACTIVE_TASK_STATUSES: ReadonlySet<string> = new Set(['queued', 'running', 'retrying', 'waiting', 'waiting_for_user'])
+// Keep this display-only allowlist aligned with Worker role-policy.ts; unknown roles stay hidden.
+const CANONICAL_TASK_ROLES: ReadonlySet<string> = new Set(['scout', 'analyst', 'prepare', 'writer', 'reviewer', 'auditor', 'executor', 'application_filler'])
 
 /** Projects durable task metadata only when the child is bound to the exact active tree. */
 export function projectTaskAttemptMetadata(
@@ -17,8 +19,8 @@ export function projectTaskAttemptMetadata(
 ): TaskTreeAttemptMetadata | null {
   if (!expectedSessionId || task.sessionId !== expectedSessionId || !safeId(task.id)
     || !safeId(task.turnId) || !safeId(task.rootTaskId) || !safeId(task.parentTaskId)
-    || task.id === task.rootTaskId || task.id === task.parentTaskId
-    || !/^[a-z][a-z0-9_]{0,39}$/.test(task.role)
+    || task.id === task.rootTaskId || task.id === task.parentTaskId || task.role === 'orchestrator' || task.taskType === 'root'
+    || !CANONICAL_TASK_ROLES.has(task.role)
     || !Number.isSafeInteger(task.attemptCount) || Number(task.attemptCount) < 1) return null
 
   const taskRows = tasks.filter(row => row.id === task.id)

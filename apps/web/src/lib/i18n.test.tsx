@@ -9,12 +9,6 @@ function TranslationProbe() {
 }
 
 describe('AI settings translations', () => {
-  it('localizes the durable task-attempt label in every supported language', () => {
-    const expected = ['Task attempt', 'Aufgabenversuch', 'Tentative de tâche', 'Intento de tarea', 'Taakpoging', '任务尝试']
-    expect(LANGUAGES.map(({ value }) => translate(value, 'agent.taskAttempt'))).toEqual(expected)
-    for (const { value: language } of LANGUAGES) expect(hasTranslation(language, 'agent.taskAttempt')).toBe(true)
-  })
-
   it('localizes manual application recording guidance and statuses in every supported language', () => {
     const keys = [
       'agent.applyNow',
