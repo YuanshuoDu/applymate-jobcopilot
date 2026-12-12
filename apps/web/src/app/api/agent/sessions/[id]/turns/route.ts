@@ -8,6 +8,7 @@ import { isErrorResponse, ok, requireAuth } from "@/lib/api-helpers"
 import { objectiveLocationVerificationEnabled } from "@/lib/agent/control-plane/commands/types"
 import { readActiveTurnLocationScope, type ActiveTurnLocationScopeProjection } from "@/lib/agent/session/active-turn-location-scope"
 import { readProviderResultUnknownTurnIds } from "../../provider-result-unknown-turn-proof"
+import { readPausedObjectiveRootProof } from "./paused-objective-root-proof"
 
 import {
   afterCursor,
@@ -101,9 +102,9 @@ function currentRootWaitTarget(row: TurnWithRootQueryRow | null) {
   return { turn: turnDto(row), rootTaskId }
 }
 
-function currentRunningRootTarget(row: TurnWithRootQueryRow | null) {
+function currentObjectiveRootTarget(row: TurnWithRootQueryRow | null, status: "in_progress" | "queued") {
   const rootTaskId = row?.rootTaskId
-  if (row?.status !== "in_progress" || row.source !== "user" || row.executionMode !== "canonical_task_graph"
+  if (row?.status !== status || row.source !== "user" || row.executionMode !== "canonical_task_graph"
     || typeof rootTaskId !== "string" || rootTaskId.length < 1 || rootTaskId.length > MAX_ROOT_TASK_ID_LENGTH
     || rootTaskId.trim() !== rootTaskId || /[\u0000-\u001f\u007f]/.test(rootTaskId) || row.completedAt !== null
     || !hasObjectiveTaskGraphIntent(row.input)) return undefined
@@ -189,13 +190,14 @@ export async function GET(request: NextRequest, context: RouteContext) {
       const locationScope = canProjectLocationScope ? await readActiveTurnLocationScope(tx, {
         userId: auth.userId, sessionId, turnId: activeRow.id, rootTaskId: activeRow.rootTaskId,
       }) : null
-      return { turns, page: result.page, activeRow, locationScope }
+      const pausedRoot = await readPausedObjectiveRootProof(tx, auth.userId, sessionId, activeRow)
+      return { turns, page: result.page, activeRow, locationScope, pausedRoot }
     }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead }),
     db.agentInput.count({ where: { sessionId, userId: auth.userId, status: "accepted", delivery: "follow_up" } }),
   ])
   const activeProjection = activeTurnProjection(snapshot.activeRow, snapshot.locationScope)
   const currentRootWait = currentRootWaitTarget(snapshot.activeRow)
-  const currentRunningRoot = currentRunningRootTarget(snapshot.activeRow)
+  const currentRunningRoot = currentObjectiveRootTarget(snapshot.activeRow, "in_progress")
   return ok({
     schemaVersion,
     turns: snapshot.turns,
@@ -205,6 +207,7 @@ export async function GET(request: NextRequest, context: RouteContext) {
       activeTurn: activeProjection,
       ...(currentRootWait ? { currentRootWaitTarget: currentRootWait } : {}),
       ...(currentRunningRoot ? { currentRunningRootTarget: currentRunningRoot } : {}),
+      ...(snapshot.pausedRoot ? { currentPausedRootTarget: snapshot.pausedRoot } : {}),
       queuedInputCount,
     },
   })
