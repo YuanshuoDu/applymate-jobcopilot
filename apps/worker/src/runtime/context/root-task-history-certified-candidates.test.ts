@@ -1,4 +1,25 @@
 import type pg from "pg"
+import { Buffer } from "node:buffer"
+import type { HarnessModelRequest, ModelAdapter } from "@jobcopilot/agent-model"
+import { evaluateTaskGraphObjectiveCoverage } from "../planning/task-graph-objective-coverage.js"
+import { appendTaskGraphProposal, createInitialTaskGraphState } from "../planning/task-graph.js"
+import {
+  evaluateTaskGraphVerification, TASK_GRAPH_VERIFICATION_EVIDENCE_SCHEMA_VERSION, TASK_GRAPH_VERIFICATION_SCHEMA_VERSION,
+  validateTaskGraphVerificationContract, type TaskGraphVerificationContract,
+} from "../planning/task-graph-verification.js"
+import type { TaskGraphCommandPort, TaskGraphCurrentNode } from "../subagents/task-graph-command-port.js"
+import { ROLE_RESULT_SCHEMA, validateRoleResult } from "../subagents/role-results.js"
+import { taskGraphResultDigest } from "../subagents/task-graph-pg-verification.js"
+import { TASK_GRAPH_VERIFIER_VERSION } from "../subagents/task-graph-verification-report.js"
+import { projectValidatedRoleResult } from "../subagents/task-graph-result-projection.js"
+import { createTaskGraphPlanningTool } from "../tools/planning-executors.js"
+import { buildModelRequest } from "../turns/turn-engine-messages.js"
+import { resolveRootTaskVerificationRequirements } from "./root-task-objective.js"
+import { deriveRootTaskHistoryPassedCriteria } from "./root-task-history-passed-criteria.js"
+import type { RootTaskHistoryNodeLesson } from "./root-task-history-lesson-schema.js"
+import type { LoadedRootTaskHistoryGraphProjection } from "./root-task-history-lesson-projection.js"
+import type { RootTaskHistorySafeNode } from "./root-task-history-candidate-codec.js"
+import { readRootTaskHistorySteerEvidence } from "./root-task-history-steer-evidence.js"
 import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT } from "@jobcopilot/agent-protocol"
 import { EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION, EXPLICIT_OBJECTIVE_HISTORY_ORIGIN } from "./root-task-history-origin.js"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
@@ -56,8 +77,11 @@ const explicitVersion = EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION
 const explicitCertificate = { ...certificate, semanticsVersion: explicitVersion }
 const scopeKey = rootTaskHistoryEligibleScopeKey({ semanticsVersion, canonicalOrigin: '["user","none"]',
   objectiveDigest: rootTaskHistoryObjectiveDigest(objective, objective)!, scheduledCriteria: null })
-const explicitScopeKey = rootTaskHistoryEligibleScopeKey({ semanticsVersion: explicitVersion, canonicalOrigin: EXPLICIT_OBJECTIVE_HISTORY_ORIGIN,
-  objectiveDigest: rootTaskHistoryObjectiveDigest(objective, objective)!, scheduledCriteria: null })
+function explicitHistoryScope(sourceInput = explicitInput) {
+  return rootTaskHistoryEligibleScopeKey({ semanticsVersion: explicitVersion, canonicalOrigin: EXPLICIT_OBJECTIVE_HISTORY_ORIGIN,
+    objectiveDigest: rootTaskHistoryObjectiveDigest(sourceInput, objective)!, scheduledCriteria: null })
+}
+const explicitScopeKey = explicitHistoryScope()
 
 function tuple(index: number, overrides: Partial<Tuple> = {}): Tuple {
   return { userId, sourceGeneration: certificate.sourceGeneration, sessionId: "prior-session",
@@ -93,9 +117,9 @@ function richRow(source: Tuple, sequence: string, extra: Row = {}): Row {
   }
 }
 
-function sameSessionPage(local: Tuple | undefined): readonly Row[] {
+function sameSessionPage(local: Tuple | undefined, turnInput?: typeof explicitInput): readonly Row[] {
   return [{
-    ...(local ? richRow(local, "30") : {}),
+    ...(local ? richRow(local, "30", turnInput ? { input: turnInput, turnExecutionMode: "canonical_task_graph" } : {}) : {}),
     isPageWatermark: !local, pageRawRowCount: local ? 1 : 0, pageSentinelCount: 1, pageServerEncoding: "UTF8",
     pageCursorSequence: local ? "30" : null, pageCursorTurnId: local?.turnId ?? null,
     pageCursorTerminalEventId: local?.terminalEventId ?? null, pageCursorXid8: null, pageCursorWitnessEventId: null,
@@ -106,6 +130,9 @@ type GraphRead = "missing-item" | "missing-snapshot" | "missing-state" | "eviden
 
 type Options = {
   explicit?: boolean
+  explicitSourceInput?: typeof explicitInput
+  graphProjection?: (turnId: string) => LoadedRootTaskHistoryGraphProjection
+  acceptedSteer?: boolean
   currentInput?: unknown
   executionMode?: string
   stamp?: (read: number) => { sourceGeneration: string; consentVersion: number; userId?: string } | undefined
@@ -128,8 +155,10 @@ type Options = {
 function fixture(options: Options = {}) {
   const first = tuple(0)
   const tuples = options.tuples ?? [first]
+  const sourceInput = options.explicitSourceInput ?? explicitInput
   const windowCertificate = options.explicit ? explicitCertificate : certificate
-  const windowScope = options.explicit ? explicitScopeKey : scopeKey
+  const windowScope = options.explicit ? explicitHistoryScope(sourceInput) : scopeKey
+  const steer = options.acceptedSteer ? scopedSteerReceipt() : undefined
   const calls: { sql: string; args: readonly unknown[] }[] = []
   const trace: string[] = []
   const events: Row[] = [], outboxes: Row[] = []
@@ -147,7 +176,7 @@ function fixture(options: Options = {}) {
   }
   const project = (tuple: Tuple, index: number) => {
     const row = richRow(tuple, "9007199254740993", options.explicit
-      ? { input: explicitInput, turnExecutionMode: "canonical_task_graph" } : {})
+      ? { input: sourceInput, turnExecutionMode: "canonical_task_graph" } : {})
     return options.projection ? options.projection(row, index) : [row]
   }
   const reply = (rows: readonly Row[], command = "SELECT") => ({ rows, rowCount: rows.length, command })
@@ -229,7 +258,11 @@ function fixture(options: Options = {}) {
       return reply([{ inputThroughSequence: checkpoint.toString(), consumedInputIds: [] }])
     }
     if (sql.startsWith('UPDATE "agent_steps"')) { checkpoint = BigInt(String(args[0])); return { ...reply([], "UPDATE"), rowCount: 1 } }
-    if (sql.includes('FROM "agent_inputs"') || sql.includes('AS "acceptedEventId"') || sql.includes('outbox."idempotencyKey" AS "outboxIdempotencyKey"')) {
+    if (sql.includes('FROM "agent_inputs"') && sql.includes("LIMIT 65 FOR SHARE")) {
+      return reply(steer ? [steer.input] : [])
+    }
+    if (sql.includes('AS "acceptedEventId"')) return reply(steer ? [steer.event] : [])
+    if (sql.includes('FROM "agent_inputs"') || sql.includes('outbox."idempotencyKey" AS "outboxIdempotencyKey"')) {
       return reply([])
     }
     if (sql.startsWith('SELECT "id" FROM "agent_turns"')) return reply([{ id: currentTurn }])
@@ -243,7 +276,7 @@ function fixture(options: Options = {}) {
     }
     if (sql.startsWith('SELECT "id", "sessionId", "userId", "rootTaskId", "status", "source", "input"')) {
       return reply([{ id: currentTurn, userId, rootTaskId: input.rootTaskId, sessionId: currentSession,
-        status: "in_progress", source: "user", input: options.currentInput ?? (options.explicit ? explicitInput : objective),
+        status: "in_progress", source: "user", input: options.currentInput ?? (options.explicit ? sourceInput : objective),
         executionMode: options.executionMode ?? (options.explicit ? "canonical_task_graph" : undefined) }])
     }
     if (sql.includes('AS "startEventCount"') && sql.startsWith('SELECT event."id"')) {
@@ -266,7 +299,7 @@ function fixture(options: Options = {}) {
     }
     if (sql.includes("page_meta") && !sql.includes('event."sessionId" <> $1')) {
       trace.push("same-session")
-      return reply(sameSessionPage(options.local))
+      return reply(sameSessionPage(options.local, options.explicitSourceInput))
     }
     if (sql.includes("page_meta") && sql.includes('event."sessionId" <> $1')) {
       trace.push("legacy-directory")
@@ -311,6 +344,7 @@ function fixture(options: Options = {}) {
   mocks.graphProjection.mockImplementation(loaded => {
     const cross = loaded.item.sessionId !== currentSession
     if (cross && options.crossGraph === "unprojectable") return undefined
+    if (options.graphProjection) return options.graphProjection(loaded.item.turnId)
     return {
       taskGraph: { revision: 1, nodes: [{ key: "historical-node", templateId: "scout", goal: "Retained synthetic goal",
         successCriteria: [], dependsOn: [], taskId: loaded.item.turnId, status: cross ? "completed" : "failed", readiness: "terminal" }] },
@@ -490,7 +524,8 @@ describe("certified root history candidate materialization", () => {
 const local = tuple(200, { sessionId: currentSession, xid8: "200" })
 function history(context: StepContext) {
   return context.blocks.find(block => block.id === "observation:root-task-history")?.content as {
-    historical?: true; turns: Array<{ nodes: Array<{ status: string }> }>
+    historical?: true; advisoryOnly: true; notCurrentEvidence: true
+    turns: Array<{ nodes: RootTaskHistorySafeNode[] }>
   } | undefined
 }
 
@@ -818,5 +853,382 @@ describe("canonical context with a private certified Objective reader", () => {
     expect(history(await db.build())?.historical).toBe(true)
     expect(objectiveEvents(db)).toEqual([saved])
     expect(db.trace).toEqual(["same-session", "local-graph"])
+  })
+})
+
+
+const currentFinding = { id: "current-finding", check: { kind: "finding_count_gte", minimum: 1 } } as const
+const historicalEvidenceCount = { id: "independent-reads", check: { kind: "evidence_count_gte", minimum: 2 } } as const
+
+function verifiedObjectiveInput(minimum = 1) {
+  return { ...explicitInput, verificationRequirements: {
+    schemaVersion: "agent-harness.v2.objective-requirements.v1",
+    requirements: [{ ...currentFinding, check: { ...currentFinding.check, minimum } }],
+  } }
+}
+
+function scopedSteerReceipt() {
+  const id = "accepted-steer", clientMessageId = "steer-message", itemId = "steer-item", sequence = "11"
+  const content = [{ type: "text", text: "Narrow the search to Dublin roles" }]
+  const disposition = "steered", source = "user", delivery = "steer"
+  const now = input.now
+  return {
+    input: { id, userId, sessionId: currentSession, targetTurnId: currentTurn, clientMessageId, delivery, status: "consumed",
+      content, acceptedSequence: sequence, consumedByStepId: "earlier-step", consumedAt: now, cancelledAt: null, createdAt: now },
+    event: {
+      acceptedEventId: "exact-steer-event", acceptedEventSessionId: currentSession, acceptedEventTurnId: currentTurn,
+      acceptedEventItemId: itemId, acceptedTaskId: null, acceptedEventSequence: sequence, acceptedType: "input.accepted",
+      acceptedActor: "user", acceptedCorrelationId: currentTurn, acceptedEventCausationId: null,
+      acceptedEventIdempotencyKey: "input.accepted:accepted-steer",
+      acceptedPayload: { inputId: id, clientMessageId, delivery, disposition, source }, acceptedEventCreatedAt: now,
+      acceptedItemId: itemId, acceptedItemSessionId: currentSession, acceptedItemTurnId: currentTurn, acceptedItemStepId: null,
+      acceptedItemTaskId: null, acceptedItemType: "user_message", acceptedItemStatus: "completed",
+      acceptedItemContent: { clientMessageId, disposition, parts: content, source }, acceptedItemCreatedAt: now, acceptedItemUpdatedAt: now,
+    },
+  }
+}
+
+function analystContract(criteria: TaskGraphVerificationContract["criteria"]): TaskGraphVerificationContract {
+  const parsed = validateTaskGraphVerificationContract({ schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "analyst", criteria }, "analyst")
+  if (!parsed.ok) throw new Error("invalid test contract")
+  return parsed.contract
+}
+function analystEvidence(tag: string, independentRead: boolean) {
+  const jobId = `job-${tag}`
+  const evidenceIds = [`read:job:${jobId}`, ...(independentRead ? [`read:persona:evidence-${tag}`] : [])]
+  return {
+    schemaVersion: TASK_GRAPH_VERIFICATION_EVIDENCE_SCHEMA_VERSION, role: "analyst" as const,
+    findings: [{ jobId, score: 7, evidenceIds }], evidenceIds,
+  }
+}
+function evidenceCheckFromRequest(request: HarnessModelRequest) {
+  for (const part of request.messages.flatMap(message => message.content)) {
+    if (part.type !== "text" || !part.text.startsWith("[harness context layer=tool_observation ")) continue
+    const value = JSON.parse(part.text.slice(part.text.indexOf("\n") + 1)) as {
+      kind: string; historical: boolean; advisoryOnly: boolean; notCurrentEvidence: boolean
+      turns: { nodes: { lesson?: RootTaskHistoryNodeLesson }[] }[]
+    }
+    if (value.kind !== "root_task_history" || !value.historical || !value.advisoryOnly || value.notCurrentEvidence !== true) continue
+    const criteria = value.turns.flatMap(turn => turn.nodes.flatMap(node => node.lesson?.passedCriteria ?? []))
+    const verified = criteria.find(({ check }) => check.role === "analyst" && check.kind === "evidence_count_gte")
+    if (verified?.check.kind === "evidence_count_gte") return { kind: verified.check.kind, minimum: verified.check.minimum } as const
+  }
+  return undefined
+}
+
+async function planFromRealBuilder(context: StepContext) {
+  const { sessionId, turnId, userId } = input.lease, { stepId, rootTaskId } = input
+  const scope = { userId }
+  const templates = { analyst: { role: "analyst", taskType: "job_analysis", allowedActions: ["jobs.read"] } } as const
+  const requirements = resolveRootTaskVerificationRequirements(verifiedObjectiveInput())
+  expect(requirements.status).toBe("valid")
+  let plannedContract: TaskGraphVerificationContract | undefined
+  const port: TaskGraphCommandPort = {
+    async readCurrent() { throw new Error("unexpected plan read") },
+    async appendAndSchedule() { throw new Error("unexpected legacy append") },
+    async appendAndScheduleWithReconciliation(input) {
+      expect(input.scope).toMatchObject({ userId, sessionId, turnId, rootTaskId })
+      const planned = appendTaskGraphProposal(createInitialTaskGraphState(), input.proposal, {
+        registeredTemplateIds: new Set(Object.keys(templates)), maxNodes: 8, maxDepth: 3,
+      })
+      if (!planned.ok) throw new Error(planned.error.message)
+      expect(evaluateTaskGraphObjectiveCoverage(requirements, planned.addedNodes, templates, rootTaskId).status).toBe("covered")
+      const node = planned.addedNodes[0]!
+      plannedContract = node.verification
+      const taskId = "fresh-current-analyst"
+      return { status: "accepted", revision: planned.state.revision, nodes: [{ key: node.key, taskId, status: "queued" }], readyTaskIds: [taskId] }
+    },
+  }
+  const tool = createTaskGraphPlanningTool({
+    commandPort: port, templates, verificationRequirements: requirements, turnLeaseOwner: ownerId, turnLeaseVersion: 1,
+    parentLeaseOwner: ownerId, parentAttemptCount: () => 1,
+  })
+  const model: ModelAdapter = {
+    id: "objective-history-fixture",
+    profile: {
+      provider: "fixture", model: "fixture-model", nativeTools: true, structuredOutput: false, streaming: true, continuationCursor: false,
+      supportsParallelTools: false, supportsStreamingToolArgs: false, supportsReasoningSummary: false,
+      supportsResponseContinuation: false, supportsProviderConversation: false, supportsBackgroundResponse: false,
+      maxContextTokens: null, maxOutputTokens: null, costClass: "low",
+    },
+    async *stream(request) {
+      const historicalCheck = evidenceCheckFromRequest(request)
+      const criteria = historicalCheck ? [currentFinding, { id: historicalEvidenceCount.id, check: historicalCheck }] : [currentFinding]
+      yield { type: "tool_call_completed", name: tool.name, callId: "fixture-plan-call", arguments: { expectedRevision: 0, nodes: [{
+        key: "fresh-analyst", templateId: "analyst", goal: objective.goal, successCriteria: objective.successCriteria,
+        dependsOn: [], verification: analystContract(criteria),
+      }] } }
+    },
+  }
+  const signal = new AbortController().signal
+  const request = buildModelRequest({ context, model, tools: [{ name: tool.name, inputSchema: tool.inputSchema }],
+    sessionId, turnId, stepId, userId, taskId: rootTaskId, rootTaskId, signal })
+  expect(JSON.stringify(request.messages)).not.toContain("old-private-source")
+  for await (const event of model.stream(request)) {
+    if (event.type !== "tool_call_completed" || event.name !== "agent.plan") throw new Error("expected an Analyst proposal")
+    const scheduled = await tool.execute({ scope, sessionId, turnId, stepId, toolCallId: event.callId, taskId: rootTaskId, rootTaskId,
+      signal, remainingTurnSteps: 3, capabilities: ["canManageChildren"], reportProgress: async () => {} }, event.arguments)
+    expect(scheduled).toMatchObject({ status: "accepted", readyTaskIds: ["fresh-current-analyst"] })
+  }
+  if (!plannedContract) throw new Error("no verified plan")
+  return { plannedContract, request }
+}
+
+
+type HistoryNode = Pick<TaskGraphCurrentNode, "templateId" | "status" | "resultProjection">
+
+function historyGraph(nodes: readonly HistoryNode[], nodeLessons?: readonly (RootTaskHistoryNodeLesson | undefined)[]): LoadedRootTaskHistoryGraphProjection {
+  return { taskGraph: { revision: 1, nodes: nodes.map((node, index) => ({
+    ...node, key: `node-${index}`, taskId: `task-${index}`, goal: "Historical work",
+    successCriteria: [], dependsOn: [], readiness: "terminal", resultSummary: null, failureReason: null,
+  })) }, sourceNodeOrdinals: nodes.map((_, index) => index + 1),
+    ...(nodeLessons ? { nodeLessons } : {}) }
+}
+
+function scoutProjection(count: number, dependencyCandidates?: readonly { jobId: string; evidenceIds: string[] }[]) {
+  const candidates = Array.from({ length: count }, (_, index) => ({
+    jobId: `prior-private-scout-${index}`, evidenceIds: [`prior-scout-evidence-${index}`], ...dependencyCandidates?.[index],
+    source: "greenhouse", url: "https://local-fixture.invalid/prior-job",
+  }))
+  return projectValidatedRoleResult(validateRoleResult({
+    schemaVersion: ROLE_RESULT_SCHEMA, role: "scout", status: "completed", candidates,
+    evidence: candidates.map(candidate => ({ id: candidate.evidenceIds[0], kind: "job", ref: candidate.jobId, source: "fixture" })),
+    summary: "Private historical Scout output",
+  }, "scout"))
+}
+
+function verifiedPriorGraph(withScoutDependency: boolean) {
+  const findings = Array.from({ length: 6 }, (_, index) => ({ jobId: `old-private-source-${index}`, score: 7,
+    evidenceIds: [`read:job:old-private-source-${index}`] }))
+  const evidenceIds = findings.flatMap(finding => finding.evidenceIds)
+  const dependency = { id: "in-scout", check: { kind: "findings_from_scout_dependency", dependencyNodeKey: "node-0" } } as const
+  const criterion = withScoutDependency ? dependency : historicalEvidenceCount
+  const candidates = findings.map(({ jobId, evidenceIds }) => ({ jobId, evidenceIds }))
+  const dependencies = withScoutDependency ? new Map([["node-0", {
+    schemaVersion: TASK_GRAPH_VERIFICATION_EVIDENCE_SCHEMA_VERSION, role: "scout" as const, candidates, evidenceIds,
+  }]]) : undefined
+  const evaluation = evaluateTaskGraphVerification(analystContract([criterion]), {
+    schemaVersion: TASK_GRAPH_VERIFICATION_EVIDENCE_SCHEMA_VERSION, role: "analyst", findings, evidenceIds,
+  }, dependencies)
+  expect(evaluation.status).toBe("passed")
+  const structuredResult = { schemaVersion: ROLE_RESULT_SCHEMA, role: "analyst", status: "completed", findings,
+    evidence: findings.map(finding => ({ id: finding.evidenceIds[0], kind: "job", ref: finding.jobId, source: "fixture" })),
+    summary: "Private historical Analyst output" }
+  const validated = validateRoleResult(structuredResult, "analyst")
+  const report = { verifierVersion: TASK_GRAPH_VERIFIER_VERSION, ...evaluation, evidenceDigest: "a".repeat(64),
+    resultDigest: taskGraphResultDigest(validated) }
+  const proofInput = { role: "analyst", templateId: "analyst", taskRole: "analyst", verificationRole: "analyst",
+    verificationDisposition: "typed", status: "completed", failureReason: null, attemptCount: 1,
+    isRepair: false, isNative: false, criterionIds: [criterion.id], currentReport: report, persistedReport: report,
+    structuredResult, checkDescriptors: [withScoutDependency
+      ? { role: "analyst", kind: dependency.check.kind, dependencyNodeOrdinal: 1 } as const
+      : { role: "analyst", ...historicalEvidenceCount.check } as const] }
+  const passedCriteria = deriveRootTaskHistoryPassedCriteria(proofInput)
+  expect(passedCriteria).toHaveLength(1)
+  expect(deriveRootTaskHistoryPassedCriteria({ ...proofInput, persistedReport: { ...report, resultDigest: "f".repeat(64) } })).toBeUndefined()
+  const scoutNode = { templateId: "scout", status: "completed" } as const
+  return historyGraph([
+    { ...scoutNode, resultProjection: withScoutDependency ? scoutProjection(candidates.length, candidates) : scoutProjection(5) },
+    { templateId: "analyst", status: "completed", resultProjection: projectValidatedRoleResult(validated) },
+    { ...scoutNode, resultProjection: scoutProjection(0) },
+    scoutNode,
+    { ...scoutNode, resultProjection: scoutProjection(1) },
+  ], [undefined, { ordinalScope: "source_graph_local", advisoryOnly: true, notCurrentEvidence: true,
+    nodeOrdinal: 2, criterionFailures: [], passedCriteria }, undefined, undefined, undefined])
+}
+
+
+const mixedLocal = tuple(200, { sessionId: currentSession, xid8: "301" })
+const priorLessonEnvelope = { ordinalScope: "source_graph_local", advisoryOnly: true, notCurrentEvidence: true } as const
+type MixedHistoryOptions = Options & {
+  local?: Tuple; localNodes?: number; localFailure?: boolean; older?: "failed-check" | "passed-repair"; verified?: boolean; withScoutDependency?: boolean
+}
+
+function mixedHistory(options: MixedHistoryOptions = {}) {
+  const { local = mixedLocal, localNodes = 1, localFailure = false, older, verified = true, withScoutDependency = false, ...fixtureOptions } = options
+  const tuples = [tuple(0, { sessionId: "prior-latest" }), tuple(1, { sessionId: "prior-next" }),
+    tuple(2, { sessionId: "prior-verified" })]
+  return fixture({
+    explicit: true, explicitSourceInput: verifiedObjectiveInput(), tuples, local,
+    graphProjection(turnId) {
+      if (turnId === local.turnId) {
+        const nodes = Array.from({ length: localNodes }, () => ({ templateId: "cover_letter_writer", status: "failed" as const }))
+        const localLesson: RootTaskHistoryNodeLesson = { ordinalScope: "source_graph_local", advisoryOnly: true,
+          notCurrentEvidence: true, nodeOrdinal: 1,
+          criterionFailures: [{ criterionOrdinal: 1, status: "failed", reasonCode: "criterion_not_met" }] }
+        return historyGraph(nodes, localFailure ? [localLesson, ...nodes.slice(1).map((_, index) => ({
+          ...localLesson, nodeOrdinal: index + 2,
+        }))] : undefined)
+      }
+      if (turnId === "turn-2" && verified) return verifiedPriorGraph(withScoutDependency)
+      if (turnId !== "turn-0") return historyGraph([{ templateId: "analyst", status: "failed" }])
+      if (older) {
+        const failed: RootTaskHistoryNodeLesson = { ...priorLessonEnvelope, nodeOrdinal: 1,
+          criterionFailures: [{ criterionOrdinal: 1, status: "failed", reasonCode: "criterion_not_met" }] }
+        const node = { templateId: "analyst", status: "failed" } as const
+        return older === "failed-check" ? historyGraph([node], [failed])
+          : historyGraph([node, { ...node, status: "completed" }], [failed, {
+            ...priorLessonEnvelope, nodeOrdinal: 2, criterionFailures: [],
+            successfulRepairs: [{ targetNodeOrdinal: 1, targetCriterionOrdinals: [1], status: "passed" }],
+          }])
+      }
+      return historyGraph(Array.from({ length: 4 }, () => ({ templateId: "scout", status: "interrupted" })))
+    },
+    ...fixtureOptions,
+  })
+}
+
+function reopenedHistory(db: ReturnType<typeof fixture>, options: MixedHistoryOptions = {}) {
+  const reopened = mixedHistory({ ...options, stamp: () => undefined, cert: () => undefined })
+  reopened.events.push(...structuredClone(db.events))
+  reopened.outboxes.push(...structuredClone(db.outboxes))
+  return reopened
+}
+
+function expectSavedLesson(db: ReturnType<typeof fixture>, allSourceNodes = false) {
+  const [base] = objectiveEvents(db)
+  expect(objectiveEvents(db)).toHaveLength(1)
+  expect(base?.idempotencyKey).toMatch(/:v2$/)
+  expect(base?.payload).toMatchObject({ userId, sessionId: currentSession, consentVersion: 4,
+    canonicalOrigin: EXPLICIT_OBJECTIVE_HISTORY_ORIGIN, outcomes: [
+      { sourceTurnId: "turn-0", terminalXid8: "300" },
+      { sourceTurnId: "turn-2", terminalXid8: "298", sourceNodeOrdinals: allSourceNodes ? [1, 2, 3, 4, 5] : [1, 2, 3, 4], nodeLessons: [
+        null, { nodeOrdinal: 2, passedCriteria: [
+          { criterionOrdinal: 1, status: "passed", check: { role: "analyst", ...historicalEvidenceCount.check } },
+        ] }, null, null, ...(allSourceNodes ? [null] : []),
+      ] },
+    ] })
+  expect(Buffer.byteLength(JSON.stringify(base!.payload), "utf8")).toBeLessThanOrEqual(8 * 1024)
+  expect(db.outboxes).toContainEqual(expect.objectContaining({
+    topic: "agent.events", aggregateId: currentSession, idempotencyKey: `agent-event:${base!.id}`,
+  }))
+}
+
+describe("certified memory in the final explicit Objective request", () => {
+  const mode = "certified-explicit"
+
+  it("uses the retained lesson alongside the newest same-Session outcome on capture and reconnect", async () => {
+    const db = mixedHistory()
+    const cold = await db.build(mode)
+    expectSavedLesson(db)
+    const visible = history(cold)!
+    expect(visible).toMatchObject({ advisoryOnly: true, notCurrentEvidence: true, historical: true })
+    expect(visible.turns).toHaveLength(2)
+    expect(visible.turns[0]?.nodes).toEqual([{ taskKind: "writer", status: "failed" }])
+    const olderNodes = visible.turns[1]!.nodes
+    expect(olderNodes.map(({ taskKind, status }) => [taskKind, status])).toEqual([
+      ["analyst", "completed"], ["scout", "completed"], ["scout", "completed"], ["scout", "completed"],
+    ])
+    expect(olderNodes[0]?.lesson).toMatchObject({ ...priorLessonEnvelope, nodeOrdinal: 2, passedCriteria: [
+      { criterionOrdinal: 1, status: "passed", check: { role: "analyst", ...historicalEvidenceCount.check } },
+    ] })
+    const savedEvents = structuredClone(db.events), savedOutboxes = structuredClone(db.outboxes)
+    db.trace.length = 0
+    expect((await db.build(mode)).canonicalJson).toBe(cold.canonicalJson)
+    expect(db.trace).toEqual(["same-session", "local-graph"])
+    expect(db.events).toEqual(savedEvents)
+    expect(db.outboxes).toEqual(savedOutboxes)
+
+    const reopened = reopenedHistory(db)
+    const replay = await reopened.build(mode)
+    expect(replay.canonicalJson).toBe(cold.canonicalJson)
+    expect(reopened.trace).toEqual(["same-session", "local-graph"])
+    expect(reopened.events).toEqual(db.events)
+    expect(reopened.outboxes).toEqual(db.outboxes)
+
+    const { plannedContract, request } = await planFromRealBuilder(replay)
+    expect(JSON.stringify(request.messages)).not.toContain("prior-private-scout")
+    expect(plannedContract.criteria).toEqual([currentFinding, historicalEvidenceCount])
+    expect(evaluateTaskGraphVerification(plannedContract, analystEvidence("current", false)).status).toBe("failed")
+    expect(evaluateTaskGraphVerification(plannedContract, analystEvidence("current", true)).status).toBe("passed")
+    expect(evaluateTaskGraphVerification(plannedContract, { ...analystEvidence("current", true), findings: [] }).status).toBe("failed")
+  })
+
+  it("keeps a newer same-Session failure after replaying the immutable retained snapshot", async () => {
+    const captured = mixedHistory()
+    await captured.build(mode)
+    expectSavedLesson(captured)
+
+    const newerLocal = { ...mixedLocal, turnId: "turn-201", rootTaskId: "root-201", terminalEventId: "terminal-201",
+      witnessEventId: "witness-201", xid8: "302" }
+    const updated = reopenedHistory(captured, { local: newerLocal, localFailure: true })
+    const context = await updated.build(mode)
+    const turns = history(context)?.turns
+    expect(turns?.[0]?.nodes[0]?.lesson?.criterionFailures)
+      .toEqual([{ criterionOrdinal: 1, status: "failed", reasonCode: "criterion_not_met" }])
+    expect(turns?.flatMap(turn => turn.nodes).some(node => node.lesson?.passedCriteria?.length)).toBe(false)
+    expect(updated.events).toEqual(captured.events)
+    expect(updated.outboxes).toEqual(captured.outboxes)
+
+    const { plannedContract } = await planFromRealBuilder(context)
+    expect(plannedContract.criteria).toEqual([currentFinding])
+  })
+
+  it.each(["failed-check", "passed-repair"] as const)("preserves an earlier retained %s", async older => {
+    const db = mixedHistory({ older })
+    const context = await db.build(mode)
+    expectSavedLesson(db, true)
+    const turns = history(context)?.turns
+    expect(turns?.flatMap(turn => turn.nodes).every(node => !node.lesson?.passedCriteria)).toBe(true)
+    const kept = turns?.[1]?.nodes
+    expect(kept?.find(node => node.lesson?.nodeOrdinal === 1)?.lesson?.criterionFailures)
+      .toEqual([{ criterionOrdinal: 1, status: "failed", reasonCode: "criterion_not_met" }])
+    if (older === "passed-repair") expect(kept?.find(node => node.lesson?.nodeOrdinal === 2)?.lesson?.successfulRepairs).toEqual([
+      { targetNodeOrdinal: 1, targetCriterionOrdinals: [1], status: "passed" },
+    ])
+  })
+
+  it("keeps the existing selection when the eight-node cap cuts the lesson's required Scout", async () => {
+    const db = mixedHistory({ localNodes: 7, withScoutDependency: true })
+    const context = await db.build(mode)
+    expect(objectiveEvents(db)[0]?.payload).toMatchObject({ outcomes: [
+      { sourceTurnId: "turn-0" },
+      { sourceTurnId: "turn-2", nodeLessons: expect.arrayContaining([expect.objectContaining({ passedCriteria: [
+        { criterionOrdinal: 1, status: "passed", check: { role: "analyst", kind: "findings_from_scout_dependency", dependencyNodeOrdinal: 1 } },
+      ] })]) },
+    ] })
+    const visible = history(context)!
+    expect(visible.turns.map(turn => turn.nodes.length)).toEqual([7, 1])
+    expect(visible.turns[1]?.nodes).toEqual([{ taskKind: "scout", status: "interrupted" }])
+    expect(visible.turns.flatMap(turn => turn.nodes).some(node => node.lesson?.passedCriteria?.length)).toBe(false)
+    expect(Buffer.byteLength(JSON.stringify({ id: "root-task-history", content: visible }), "utf8")).toBeLessThanOrEqual(8 * 1024)
+  })
+
+  it("preserves ordinary mixed recency when the snapshot has no independently verified passed check", async () => {
+    const db = mixedHistory({ verified: false })
+    const context = await db.build(mode)
+    expect(objectiveEvents(db)[0]?.payload).toMatchObject({ outcomes: [
+      { sourceTurnId: "turn-0" }, { sourceTurnId: "turn-1" },
+    ] })
+    expect(history(context)?.turns.map(turn => turn.nodes[0]?.status)).toEqual(["failed", "interrupted"])
+    const { plannedContract } = await planFromRealBuilder(context)
+    expect(plannedContract.criteria).toEqual([currentFinding])
+  })
+
+  it("keeps a cold opted-out owner on same-Session history", async () => {
+    const db = mixedHistory()
+    db.consent.agentTaskHistoryMemoryEnabled = false
+    const context = await db.build(mode)
+    expect(history(context)?.turns.map(turn => turn.nodes[0]?.status)).toEqual(["failed"])
+    expect(history(context)?.historical).toBeUndefined()
+    expect(objectiveEvents(db)).toEqual([])
+    expect(db.trace).not.toContain("cross-graph")
+  })
+
+  it("keeps saved history out of the request after a real accepted-input scope narrowing", async () => {
+    const original = mixedHistory()
+    await original.build(mode)
+    expectSavedLesson(original)
+    const narrowed = reopenedHistory(original, { acceptedSteer: true })
+    await expect(readRootTaskHistorySteerEvidence(narrowed.client, { userId }, {
+      sessionId: currentSession, turnId: currentTurn, stepId: input.stepId,
+      lease: { ownerId, leaseVersion: input.lease.leaseVersion, now: input.now },
+    })).resolves.toEqual({ kind: "accepted_steer" })
+    const context = await narrowed.build(mode)
+    expect(history(context)?.historical).toBeUndefined()
+    expect(history(context)?.turns.map(turn => turn.nodes[0]?.status)).toEqual(["failed"])
+    expect(narrowed.trace).not.toContain("cross-graph")
+    expect(narrowed.events).toEqual(original.events)
+    expect(narrowed.outboxes).toEqual(original.outboxes)
   })
 })
