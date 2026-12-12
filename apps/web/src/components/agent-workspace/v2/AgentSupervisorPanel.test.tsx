@@ -245,6 +245,34 @@ describe('AgentSupervisorPanel selected evidence', () => {
     expect(renderToStaticMarkup(<AgentSupervisorPanel sessionId={null} timeline={timeline} />)).toBe('')
   })
 
+  it('uses the exact paused Turn for the current plan and selects its verified listed Root', () => {
+    const sessionId = 'session-1', turnId = 'turn-paused', rootTaskId = 'root-paused'
+    const createdAt = '2026-10-27T11:58:00.000Z', updatedAt = '2026-10-27T12:06:00.000Z'
+    const graph = item({ id: 'graph-paused', taskId: rootTaskId, turnId, type: 'task_graph', revision: 4,
+      content: { schemaVersion: 'agent-harness.v2.task-graph', nodes: [{ key: 'scout', templateId: 'scout',
+        goal: 'Read original plan', successCriteria: ['Read one result'], dependsOn: [], depth: 1, taskId: 'paused-scout' }] } })
+    const wrongGraph = { ...graph, id: 'wrong-graph', taskId: 'other-root', revision: 5 }
+    const root = { id: rootTaskId, rootTaskId, sessionId, turnId, parentTaskId: null, role: 'orchestrator', taskType: 'root',
+      status: 'queued', goal: 'Original objective', hasResult: true, createdAt, updatedAt }
+    supervisorApi.responses.set('/api/agent/sessions/session-1/turns?limit=100', { data: { turns: [], projection: {
+      activeTurnId: turnId, activeTurn: { id: turnId, status: 'queued', revision: 7, goal: root.goal },
+      currentPausedRootTarget: { sessionId, turnId, rootTaskId, turnRevision: 7, createdAt, updatedAt, rootUpdatedAt: updatedAt },
+    } } })
+    supervisorApi.responses.set('/api/agent/sessions/session-1/tasks?limit=100', { data: { tasks: [root] } })
+    const timeline = { ...pendingApprovalTimeline(), items: [graph, wrongGraph] }
+
+    const html = renderToStaticMarkup(<AgentSupervisorPanel sessionId={sessionId} timeline={timeline} controlStatus="paused" />)
+    const exactPlanUrl = buildTaskGraphTaskLookupUrl(sessionId, [graph], turnId)
+    expect(exactPlanUrl).not.toBeNull()
+    expect(supervisorApi.calls).toContain(exactPlanUrl)
+    expect(supervisorApi.calls.some(url => url.includes('wrong-graph'))).toBe(false)
+    expect(html).toContain('aria-current="true"')
+    expect(html).toContain('Original objective')
+
+    const running = renderToStaticMarkup(<AgentSupervisorPanel sessionId={sessionId} timeline={timeline} controlStatus="resuming" />)
+    expect(running).not.toContain('aria-current="true"')
+  })
+
   it('restores the exact waiting Root details from the authenticated current Turn and task rows', () => {
     const activeTurn = { id: 'turn-waiting', sessionId: 'session-1', source: 'user', goal: 'Find current roles',
       status: 'waiting_for_dependency', revision: 6, activeStepId: null, finalItemId: null, createdAt: '2026-10-27T11:58:00.000Z', updatedAt: '2026-10-27T11:58:00.000Z', completedAt: null }
@@ -445,6 +473,53 @@ describe('AgentSupervisorPanel selected evidence', () => {
     response.data.planLedger = { identity }
     renderToStaticMarkup(<AgentSupervisorPanel sessionId="session-1" timeline={timeline} />)
     expect(reviewSource).toHaveBeenLastCalledWith(expect.objectContaining({ graphTasks: response.data.tasks }))
+    reviewSource.mockRestore()
+  })
+
+  it('does not use a stale preparation response while a different paused Root is selected', () => {
+    const reviewSource = vi.spyOn(reviewedAction, 'reviewedApplicationSourceTurnId')
+    const sessionId = 'session-1', preparationTurnId = 'turn-preparation', pausedTurnId = 'turn-paused'
+    const createdAt = '2026-10-27T11:58:00.000Z', updatedAt = '2026-10-27T12:06:00.000Z'
+    const preparationGraph = item({ id: 'graph-preparation', taskId: 'root-preparation', turnId: preparationTurnId,
+      type: 'task_graph', revision: 2, content: { schemaVersion: 'agent-harness.v2.task-graph', nodes: [
+        { key: 'writer', templateId: 'writer', goal: 'Prepare a cover letter', successCriteria: ['Save the draft'], dependsOn: [], depth: 1, taskId: 'writer-preparation' },
+      ] } })
+    const preparationRequest = item({ id: 'request-preparation', turnId: preparationTurnId, taskId: null,
+      type: 'user_message', content: { parts: [{ type: 'text', text: SELECTED_JOB_PREPARATION_MESSAGE_TEXT }] }, sequence: '42' })
+    const pausedGraph = item({ id: 'graph-paused', taskId: 'root-paused', turnId: pausedTurnId, type: 'task_graph', revision: 7,
+      content: { schemaVersion: 'agent-harness.v2.task-graph', nodes: [
+        { key: 'scout', templateId: 'scout', goal: 'Continue the Objective', successCriteria: ['Read one result'], dependsOn: [], depth: 1, taskId: 'scout-paused' },
+      ] } })
+    const preparationTurn = { id: preparationTurnId, sessionId, source: 'user', status: 'completed', revision: 3,
+      goal: 'Prepare a draft', activeStepId: null, finalItemId: 'final-preparation', selectedJobId: 'job-1',
+      selectedJobBatchPreparation: false, reviewedApplicationSource: true, createdAt, updatedAt, completedAt: updatedAt }
+    const pausedRoot = { id: 'root-paused', rootTaskId: 'root-paused', sessionId, turnId: pausedTurnId, parentTaskId: null,
+      role: 'orchestrator', taskType: 'root', status: 'queued', goal: 'Continue the Objective', hasResult: false,
+      createdAt, updatedAt }
+    const timeline = { ...pendingApprovalTimeline(), items: [preparationGraph, preparationRequest, pausedGraph] }
+    supervisorApi.responses.set('/api/agent/sessions/session-1/turns?limit=100', { data: { turns: [preparationTurn], projection: {
+      activeTurnId: pausedTurnId, activeTurn: { id: pausedTurnId, sessionId, status: 'queued', revision: 7, goal: pausedRoot.goal },
+      currentPausedRootTarget: { sessionId, turnId: pausedTurnId, rootTaskId: pausedRoot.id, turnRevision: 7,
+        createdAt, updatedAt, rootUpdatedAt: updatedAt },
+    } } })
+    supervisorApi.responses.set('/api/agent/sessions/session-1/tasks?limit=100', { data: { tasks: [pausedRoot] } })
+    const pausedUrl = buildTaskGraphTaskLookupUrl(sessionId, timeline.items, pausedTurnId)!
+    const artifactRef = { artifactId: 'draft-preparation', version: 2, contentHash: `sha256:${'a'.repeat(64)}`, sourceDigest: `sha256:${'b'.repeat(64)}` }
+    const staleTasks = [
+      { id: 'root-preparation', sessionId, turnId: preparationTurnId, rootTaskId: 'root-preparation', parentTaskId: null,
+        role: 'orchestrator', taskType: 'root', status: 'passed', goal: 'Prepare a draft', hasResult: false },
+      { id: 'writer-preparation', sessionId, turnId: preparationTurnId, rootTaskId: 'root-preparation', role: 'writer',
+        taskType: 'cover_letter_draft', status: 'completed', goal: 'Current draft', hasResult: true, artifactRef },
+    ]
+    supervisorApi.responses.set(pausedUrl, { data: { tasks: staleTasks, planLedger: { identity: {
+      sessionId, graphItemId: preparationGraph.id, turnId: preparationTurnId, rootTaskId: 'root-preparation', revision: 2,
+    } } } })
+
+    renderToStaticMarkup(<AgentSupervisorPanel sessionId={sessionId} timeline={timeline} controlStatus="paused" />)
+
+    expect(supervisorApi.calls).toContain(pausedUrl)
+    expect(supervisorApi.options.get(pausedUrl)).toMatchObject({ cache: false, latestOnly: true })
+    expect(reviewSource).toHaveBeenLastCalledWith(expect.objectContaining({ sourceTurnId: null, graphTasks: staleTasks }))
     reviewSource.mockRestore()
   })
 
