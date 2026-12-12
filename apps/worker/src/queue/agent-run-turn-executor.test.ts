@@ -84,6 +84,16 @@ describe("runCanonicalAgentTurn", () => {
     )
   })
 
+  it("fails the unsupported legacy queue handoff instead of acknowledging a generationless Turn", async () => {
+    mocks.runTurnJob.mockResolvedValueOnce({ status: "skipped", reasonCode: "dispatch_generation_invalid" })
+
+    await expect(runCanonicalAgentTurn({
+      data: { userId: "user-1", sessionId: "session-1", turnId: "turn-1", executionId: "execution-1" }, attemptsMade: 0,
+    }, {} as never)).rejects.toThrow("legacy_agent_turn_dispatch_generation_required")
+
+    expect(mocks.pinnedFetch).not.toHaveBeenCalled()
+  })
+
   it.each(["userId", "sessionId", "turnId", "executionId"])("keeps server-owned %s when tool input forges it", async key => {
     await executePipelineCall({ mode: "start", [key]: "attacker-chosen" })
 

@@ -181,5 +181,8 @@ export async function runCanonicalAgentTurn(
       return result
     } },
   )
+  if (result.status === "skipped" && result.reasonCode === "dispatch_generation_invalid") {
+    throw new Error("legacy_agent_turn_dispatch_generation_required")
+  }
   return result
 }

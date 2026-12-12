@@ -461,8 +461,17 @@ function durableCompositionPool(input: {
       if (sql.includes('SELECT "id", "topic", "aggregateId", "idempotencyKey", "payload" FROM "agent_outbox"')) {
         return response<T>(state.outbox.filter(item => String(item.idempotencyKey) === String(params[0])))
       }
-      if (sql.includes('SELECT dispatch."id", dispatch."aggregateId", dispatch."payload", dispatch."attemptCount"') && sql.includes('FROM "agent_outbox" AS dispatch')) {
-        return response<T>(state.outbox.filter(item => String(item.topic) === String(params[0]) && item.publishedAt == null).map(item => ({ id: item.id, aggregateId: item.aggregateId, payload: item.payload, attemptCount: item.attemptCount })))
+      if (sql.includes('FROM "agent_outbox" AS dispatch') && sql.includes('dispatch."payload" = $4::jsonb') && sql.includes("FOR UPDATE")) {
+        return response<T>(state.outbox.filter(item => String(item.topic) === String(params[0])
+          && String(item.idempotencyKey) === String(params[1]) && String(item.aggregateId) === String(params[2])
+          && JSON.stringify(item.payload) === String(params[3])))
+      }
+      if (sql.includes('FROM "agent_outbox" AS dispatch') && sql.includes('WHERE dispatch."id" = $1 FOR UPDATE')) {
+        return response<T>(state.outbox.filter(item => String(item.id) === String(params[0])))
+      }
+      if (sql.includes('SELECT dispatch."id", dispatch."aggregateId", dispatch."topic", dispatch."idempotencyKey"')
+        && sql.includes('WHERE dispatch."topic" = $1')) {
+        return response<T>(state.outbox.filter(item => String(item.topic) === String(params[0]) && item.publishedAt == null))
       }
       if (sql.includes('SELECT dispatch."id" FROM "agent_outbox" AS dispatch')) {
         return response<T>(state.outbox.filter(item => String(item.id) === String(params[0]) && String(item.aggregateId) === String(params[1]) && String(item.topic) === String(params[2]) && item.publishedAt == null).map(item => ({ id: item.id })))
@@ -479,7 +488,7 @@ function durableCompositionPool(input: {
         const payload = JSON.parse(String(params[payloadIndex])) as DurableCompositionRow
         const existingIndex = state.outbox.findIndex(item => String(item.idempotencyKey) === idempotencyKey)
         if (existingIndex >= 0) {
-          if (topic === "agent.turn.dispatch") state.outbox[existingIndex] = { ...state.outbox[existingIndex], payload, publishedAt: null, attemptCount: Number(state.outbox[existingIndex]?.attemptCount ?? 0) + 1 }
+          if (topic === "agent.turn.dispatch" && sql.includes('SET "payload" = EXCLUDED."payload"')) state.outbox[existingIndex] = { ...state.outbox[existingIndex], payload, publishedAt: null, attemptCount: Number(state.outbox[existingIndex]?.attemptCount ?? 0) + 1 }
           return response<T>([], sql.includes("DO UPDATE") ? 1 : 0)
         }
         state.outbox.push({ id: String(params[0]), topic, aggregateId, idempotencyKey, payload, publishedAt: null, attemptCount: 0 })
@@ -607,11 +616,18 @@ describe("production Worker bootstrap", () => {
         if (sql === "BEGIN" || sql === "COMMIT" || sql === "ROLLBACK") return { rows: [], rowCount: 1 }
         if (sql.includes("WITH candidates AS") || sql.includes("WITH stale")) return { rows: [], rowCount: 0 }
         if (sql.includes('FROM "agent_turns" AS turn') && sql.includes('LEFT JOIN "agent_outbox" AS dispatch')) return { rows: [], rowCount: 0 }
-        if (sql.includes('SELECT dispatch."id", dispatch."aggregateId", dispatch."payload", dispatch."attemptCount"')) {
-          return published ? { rows: [], rowCount: 0 } : { rows: [{ id: "dispatch_1", aggregateId: payload.sessionId, payload, attemptCount: 4 }], rowCount: 1 }
+        if (sql.includes('SELECT dispatch."id", dispatch."aggregateId", dispatch."topic", dispatch."idempotencyKey"')
+          && sql.includes('WHERE dispatch."topic" = $1')) {
+          const row = { id: "dispatch_1", aggregateId: payload.sessionId, topic: "agent.turn.dispatch",
+            idempotencyKey: `turn-dispatch:${payload.turnId}`, payload, attemptCount: 4, publishedAt: null }
+          return published ? { rows: [], rowCount: 0 } : { rows: [row], rowCount: 1 }
         }
         if (sql.includes('SELECT session."id" FROM "agent_sessions"')) return { rows: [{ id: payload.sessionId }], rowCount: 1 }
-        if (sql.includes('SELECT dispatch."id" FROM "agent_outbox"')) return published ? { rows: [], rowCount: 0 } : { rows: [{ id: "dispatch_1" }], rowCount: 1 }
+        if (sql.includes('FROM "agent_outbox" AS dispatch') && sql.includes('WHERE dispatch."id" = $1 FOR UPDATE')) {
+          const row = { id: "dispatch_1", aggregateId: payload.sessionId, topic: "agent.turn.dispatch",
+            idempotencyKey: `turn-dispatch:${payload.turnId}`, payload, attemptCount: 4, publishedAt: null }
+          return published ? { rows: [], rowCount: 0 } : { rows: [row], rowCount: 1 }
+        }
         if (sql.includes('SELECT turn."id"') && sql.includes("turnSession")) return { rows: [{ id: payload.turnId }], rowCount: 1 }
         if (sql.includes('UPDATE "agent_outbox"') && sql.includes('"publishedAt" = CURRENT_TIMESTAMP')) {
           published = true
@@ -1132,7 +1148,7 @@ describe("production Worker bootstrap", () => {
         const result = await execute!({ lease: input.lease, signal: input.signal })
         return result.status === "waiting_for_dependency" && durableFixture.state.wait ? { ...result, waitId: String(durableFixture.state.wait.id) } : result
       }
-      const waiting = await runTurnJob({ data: { turnId: "turn_fixture", sessionId: "session_fixture", ownerId: "worker_fixture" }, attemptsMade: 0 }, { pool: durableFixture.pool as never, execute: parentExecutor, waitHandoff: waitHandoff!, now: () => now, heartbeatMs: 60_000 })
+      const waiting = await runTurnJob({ id: turnJobId("turn_fixture", 0), data: { turnId: "turn_fixture", sessionId: "session_fixture", ownerId: "worker_fixture" }, attemptsMade: 0 }, { pool: durableFixture.pool as never, execute: parentExecutor, waitHandoff: waitHandoff!, now: () => now, heartbeatMs: 60_000 })
       expect(waiting).toMatchObject({ status: "waiting_for_dependency" })
       expect(waitCalls).toBe(1)
       expect(durableFixture.state.wait).toMatchObject({ status: "waiting", targetTaskIds: [childA.id, childB.id] })
@@ -1228,7 +1244,9 @@ describe("production Worker bootstrap", () => {
         expect(durableFixture.state.outbox.find(item => item.topic === "agent.turn.dispatch")).toMatchObject({ publishedAt: expect.any(Date) })
 
         const recovered = recoveredJobs[0]!
-        const resumed = await runTurnJob({ data: recovered.data, attemptsMade: 0 }, { pool: durableFixture.pool as never, execute: resumedExecute!, now: () => recoveryNow, heartbeatMs: 60_000 })
+        const resumedJobId = recovered.options?.jobId
+        if (!resumedJobId) throw new Error("recovered Turn dispatch generation missing")
+        const resumed = await runTurnJob({ id: resumedJobId, data: recovered.data, attemptsMade: 0 }, { pool: durableFixture.pool as never, execute: resumedExecute!, now: () => recoveryNow, heartbeatMs: 60_000 })
         expect(resumed).toMatchObject({ status: "completed" })
         expect(durableFixture.state.wait?.consumedAt).toEqual(recoveryNow)
         expect(durableFixture.state.calls.filter(sql => sql.includes('SET "result" = jsonb_set'))).toHaveLength(1)
