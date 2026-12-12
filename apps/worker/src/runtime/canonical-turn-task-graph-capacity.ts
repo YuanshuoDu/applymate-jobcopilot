@@ -24,14 +24,23 @@ export function withTaskGraphCurrentPlanningObservation<T extends Record<string,
   maxChars: number,
 ): PlanningObservation<T> {
   const counts = projectTaskGraphPlanningCounts(planningFacts, revision)
-  const withCounts = withTaskGraphPlanningCounts(base, counts, maxChars)
   const capacity = projectCurrentCapacity(nodes)
+  // Preserve legacy bytes when all facts fit, while prioritizing capacity when clipped.
+  const withCounts = withTaskGraphPlanningCounts(base, counts, maxChars)
   let withCapacity: Record<string, unknown> = withCounts
   if (capacity) {
     try {
-      const candidate = { ...withCounts, nodeCapacity: capacity }
-      const serialized = JSON.stringify(candidate)
-      if (serialized && serialized.length <= maxChars) withCapacity = candidate
+      const legacyOrderCandidate = { ...withCounts, nodeCapacity: capacity }
+      const legacyOrderSerialized = JSON.stringify(legacyOrderCandidate)
+      if (legacyOrderSerialized && legacyOrderSerialized.length <= maxChars) {
+        withCapacity = legacyOrderCandidate
+      } else {
+        const capacityFirstCandidate = { ...base, nodeCapacity: capacity }
+        const capacityFirstSerialized = JSON.stringify(capacityFirstCandidate)
+        if (capacityFirstSerialized && capacityFirstSerialized.length <= maxChars) {
+          withCapacity = capacityFirstCandidate
+        }
+      }
     } catch { /* Capacity is optional; keep the already-projected observation. */ }
   }
   const overlap = projectTaskGraphPlanningScoutOverlap(planningFacts, revision, nodes)
