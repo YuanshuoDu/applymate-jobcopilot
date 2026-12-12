@@ -21,7 +21,6 @@ import { lockLinkedRootTerminalGraph } from "../context/root-task-history-chrono
 import { acquireRootTaskHistoryChronologyLock, appendRootTaskHistoryChronologyWitness, readRootTaskHistoryChronologyWitness } from "../context/root-task-history-chronology-witness.js"
 import { insertRootTaskHistoryEligibleCandidate } from "../context/root-task-history-eligible-window-insert.js"
 import { prepareSuccessfulRootTerminalMaintenance, type TerminalLocatorOptIn } from "./turn-engine-terminal-history.js"
-
 export { isTaskGraphTerminalDenial, matchedTaskGraphDenialCheckpoint, withTaskGraphDenialCheckpoint } from "./turn-engine-no-progress-terminal-contract.js"
 
 const json = (value: unknown) => JSON.stringify(toRepositoryJson(value))
@@ -97,7 +96,6 @@ export async function commitTurnNoProgress(
       AND "acceptedSequence">$4 FOR UPDATE`,
     [owner.sessionId, owner.userId, owner.turnId, denial.inputThroughSequence.toString()])
     if (pending.rows.length > 0) return { status: "input_changed" }
-
     const current = parseTaskGraphDenialCheckpoint(await readCheckpoint(client), owner.rootTaskId)
     if (!sameCheckpoint(checkpoint, current)) return { status: "input_changed" }
     const terminal = projectNoProgressScoutResponse(taskGraphScoutPartialProgress(current), fallback)

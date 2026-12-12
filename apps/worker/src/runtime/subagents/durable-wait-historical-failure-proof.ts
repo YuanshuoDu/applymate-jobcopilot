@@ -1,20 +1,18 @@
 import type pg from "pg"
 import { AGENT_STREAM_SCHEMA_VERSION } from "@jobcopilot/agent-protocol"
-import { parseDiscoveryAttemptSidecar } from "./child-discovery-attempt.js"
 import { TASK_GRAPH_CHILD_DEADLINE_FAILURE_REASON } from "./task-graph-child-deadline.js"
-import { parseDiscoveryRecovery } from "./task-graph-discovery-recovery-contract.js"
+import { isOrdinaryBudgetScoutNode, isSharedOutputBudgetDeniedScoutResult, SCOUT_SHARED_OUTPUT_BUDGET_DENIAL } from "./scout-shared-output-budget-denial.js"
 import { isTaskGraphOperationalNoResultEnvelope } from "./task-graph-pg-operational-failure-evidence.js"
 import { parseTaskGraphVerificationReport, taskGraphVerificationReportMatchesStatus, type TaskGraphVerificationReport } from "./task-graph-command-port.js"
 import type { GraphIdentityScope } from "./task-graph-pg-state.js"
 import { canonicalTaskGraphJson, parseTaskGraphEvent, parseTaskGraphSnapshot, taskGraphItemId, taskGraphLifecycleKey, type StoredTaskGraphNode } from "./task-graph-snapshot.js"
+export { isOrdinaryBudgetScoutNode, isSharedOutputBudgetDeniedScoutResult, SCOUT_SHARED_OUTPUT_BUDGET_DENIAL } from "./scout-shared-output-budget-denial.js"
 
 type Client = Pick<pg.PoolClient, "query">
 type Row = Record<string, unknown>
 type HistoricalFailureTask = Readonly<Record<string, unknown>>
 type Input = Readonly<{ scope: GraphIdentityScope; task: HistoricalFailureTask; archivedReport: unknown }>
 export type ConsumedTaskGraphFailureReport = Readonly<{ criterionIds: readonly string[]; report: TaskGraphVerificationReport }>
-
-export const SCOUT_SHARED_OUTPUT_BUDGET_DENIAL = "output_budget_exhausted"
 
 export function filterReplayedFailureReason(archived: unknown, authoritative: unknown): unknown {
   const budgetDenial = SCOUT_SHARED_OUTPUT_BUDGET_DENIAL
@@ -25,17 +23,8 @@ export function filterReplayedFailureReason(archived: unknown, authoritative: un
 const HISTORICAL_FAILURE_REASONS = new Set([
   "child_resume_unavailable", "child_resume_evidence_unavailable", TASK_GRAPH_CHILD_DEADLINE_FAILURE_REASON,
 ])
-const FAILED_SCOUT_RESULT_FIELDS = ["status", "stepCount", "toolCallCount", "finalItemId", "discoveryAttempt", "discoveryRecovery"]
 const EVENT_LIMIT = 2
 const MAX_SEQUENCE = 9_223_372_036_854_775_807n
-
-export function isOrdinaryBudgetScoutNode(node: StoredTaskGraphNode): boolean {
-  const registered = node.registeredScoutEnvelope
-  return node.templateId === "scout" && node.verificationDisposition === "typed" && node.verification?.role === "scout"
-    && !node.repairOf && !node.nativeDelegation
-    && registered?.role === "scout" && registered.taskType === "job_discovery"
-    && registered.allowedActions.includes("jobs.discover") && !registered.allowedActions.includes("scout.delegate")
-}
 
 function object(value: unknown): Row | null {
   const parsed = typeof value === "string" ? (() => { try { return JSON.parse(value) as unknown } catch { return null } })() : value
@@ -49,18 +38,6 @@ function object(value: unknown): Row | null {
 function exact(value: Row | null, keys: readonly string[]): value is Row {
   return value !== null && Reflect.ownKeys(value).length === keys.length
     && Reflect.ownKeys(value).every(key => typeof key === "string" && keys.includes(key))
-}
-
-/** Match the server's failed ChildExecutor envelope before or after adding its graph report. */
-export function isSharedOutputBudgetDeniedScoutResult(value: unknown, attemptCount: number, stored: boolean): boolean {
-  const row = object(value)
-  if (!row || row.status !== "failed" || !Number.isSafeInteger(row.stepCount) || Number(row.stepCount) < 0
-    || !Number.isSafeInteger(row.toolCallCount) || Number(row.toolCallCount) < 0
-    || row.finalItemId !== null && (typeof row.finalItemId !== "string" || !row.finalItemId.trim())
-    || Object.hasOwn(row, "taskGraphVerificationReport") !== stored
-    || Object.keys(row).some(key => key !== "taskGraphVerificationReport" && !FAILED_SCOUT_RESULT_FIELDS.includes(key))) return false
-  return (!Object.hasOwn(row, "discoveryAttempt") || parseDiscoveryAttemptSidecar(row.discoveryAttempt, attemptCount) !== null)
-    && (!Object.hasOwn(row, "discoveryRecovery") || parseDiscoveryRecovery(row.discoveryRecovery)?.attemptCount === attemptCount)
 }
 
 function same(left: unknown, right: unknown): boolean {

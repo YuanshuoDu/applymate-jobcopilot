@@ -30,8 +30,12 @@ import { ToolExecutionError, type RuntimeToolDefinition, type ToolExecutionConte
 import { createAskUserTool } from "../tools/ask-user.js"
 import { createTaskGraphPlanningTool } from "../tools/planning-executors.js"
 import type { TaskGraphCommandPort, TaskGraphCurrentState, TaskGraphScheduleReceipt } from "../subagents/task-graph-command-port.js"
-import { TASK_GRAPH_VERIFIER_VERSION } from "../subagents/task-graph-pg-verification.js"
+import { TASK_GRAPH_VERIFIER_VERSION, taskGraphResultDigest } from "../subagents/task-graph-pg-verification.js"
 import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION } from "../planning/task-graph-verification.js"
+import { ROLE_RESULT_SCHEMA } from "../subagents/role-results.js"
+import { SCOUT_SHARED_OUTPUT_BUDGET_DENIAL } from "../subagents/scout-shared-output-budget-denial.js"
+import { TASK_GRAPH_SNAPSHOT_VERSION, type StoredTaskGraphNode } from "../subagents/task-graph-snapshot.js"
+import type { GraphTaskRow, LoadedGraph } from "../subagents/task-graph-pg-state.js"
 import { createUsageAwareModelAdapter } from "./usage-aware-model.js"
 import type { HarnessRequestAdmissionDiagnostic } from "../harness-model-admission.js"
 import type { WorkerUsageAuthorization, WorkerUsageAuthorizationInput, WorkerUsageSettlementInput } from "../../queue/ai-usage-bridge.js"
@@ -49,7 +53,8 @@ import type { HydrationScope } from "../context/steering-reconciliation-context.
 import { STEERING_RECONCILIATION_BLOCKER, STEERING_RECONCILIATION_FEEDBACK } from "../subagents/steering-reconciliation-contract.js"
 import { steeringReconciliationRecoveryError } from "./turn-execution-completion-gate.js"
 import { applyCompletionRecovery, FINAL_EVIDENCE_RECOVERY_FEEDBACK, tagTaskGraphRepairRecovery, TASK_GRAPH_RECOVERY_REVISION } from "./completion-recovery-context.js"
-import { TASK_GRAPH_DENIAL_CHECKPOINT_SCHEMA, type TaskGraphDenialCheckpoint } from "./task-graph-terminal-assessment.js"
+import { TASK_GRAPH_DENIAL_CHECKPOINT_SCHEMA, buildTaskGraphDenialCheckpoint, gateReport, projectVerifiedCompletedTaskIds,
+  taskGraphDenialCheckpointFromDecision, type TaskGraphDenialCheckpoint } from "./task-graph-terminal-assessment.js"
 import { TurnStateRefreshRetryError } from "./turn-execution-question.js"
 import { TURN_SCHEDULED_GATE_CHOICE_SCHEMA, turnScheduledGateChoiceWaitId } from "./turn-question-gate-choice-contract.js"
 import { SCHEDULED_PIPELINE_RECOVERY_STEP_PROFILE_KEY, scheduledPipelineRecoveryStepMarker,
@@ -75,6 +80,67 @@ function checkpointedTaskGraphDenial(checkpoint: TaskGraphDenialCheckpoint) {
   const denial = { ok: false as const, blocker: "task_graph_verification_unverified", feedback: `${taskGraphFeedbackLead} issue=verification_report nodeOrdinal=1 criterionOrdinal=1 status=unverified reasonCode=canonical_evidence_missing repair=missing` }
   Object.defineProperty(denial, TASK_GRAPH_DENIAL_CHECKPOINT, { value: checkpoint })
   return denial
+}
+const mixedScoutRootTaskId = "root-1"
+const mixedScoutCriteria = [{ id: "criterion-a", check: { kind: "candidate_count_gte" as const, minimum: 1 } }]
+const mixedScoutRegistration = {
+  role: "scout", taskType: "job_discovery", expectedOutputSchema: { schemaVersion: ROLE_RESULT_SCHEMA, role: "scout" },
+  allowedActions: ["jobs.discover"],
+} as const satisfies NonNullable<StoredTaskGraphNode["registeredScoutEnvelope"]>
+function mixedScoutTaskGraph(input: Readonly<{ revision?: number; attempt?: number; malformed?: boolean }> = {}): LoadedGraph {
+  const node = (key: string, taskId: string, registered = false): StoredTaskGraphNode => ({
+    key, taskId, templateId: "scout", goal: "Find current evidence", successCriteria: ["Find a current candidate"],
+    dependsOn: [], depth: 1, verificationDisposition: "typed",
+    verification: { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "scout", criteria: mixedScoutCriteria },
+    ...(registered ? { registeredScoutEnvelope: mixedScoutRegistration } : {}),
+  })
+  const verifiedNode = node("verified-scout", "task-verified-scout")
+  const deniedNode = node("budget-scout", "task-budget-scout", true)
+  const siblingResult = {
+    schemaVersion: ROLE_RESULT_SCHEMA, role: "scout", status: "completed",
+    candidates: [{ jobId: "job-1", source: "fixture", url: null, evidenceIds: ["read:job:job-1"] }],
+    evidence: [{ id: "read:job:job-1", kind: "job", ref: "job-1", source: "fixture" }], summary: "Verified search results",
+  }
+  const siblingReport = {
+    verifierVersion: TASK_GRAPH_VERIFIER_VERSION, status: "passed", reasonCode: "criteria_met",
+    criteria: [{ criterionId: "criterion-a", status: "passed", reasonCode: "criteria_met" }],
+    evidenceDigest: "a".repeat(64), resultDigest: taskGraphResultDigest(siblingResult),
+  }
+  const deniedReport = {
+    verifierVersion: TASK_GRAPH_VERIFIER_VERSION, status: "unverified", reasonCode: "result_invalid",
+    criteria: [{ criterionId: "criterion-a", status: "unverified", reasonCode: "result_invalid" }], evidenceDigest: null, resultDigest: null,
+  }
+  const failedResult = {
+    status: "failed", stepCount: input.malformed ? -1 : 1, toolCallCount: 0, finalItemId: null,
+    taskGraphVerificationReport: deniedReport,
+  }
+  const tasks = new Map<string, GraphTaskRow>([
+    [verifiedNode.taskId, { id: verifiedNode.taskId, status: "completed", role: "scout", taskType: "job_discovery", failureReason: null,
+      result: { structuredResult: siblingResult, taskGraphVerificationReport: siblingReport } }],
+    [deniedNode.taskId, { id: deniedNode.taskId, status: "failed", role: "scout", taskType: "job_discovery", attemptCount: input.attempt ?? 2,
+      failureReason: SCOUT_SHARED_OUTPUT_BUDGET_DENIAL, result: failedResult }],
+  ])
+  return {
+    rootTaskId: mixedScoutRootTaskId,
+    snapshot: { schemaVersion: TASK_GRAPH_SNAPSHOT_VERSION, nodes: [verifiedNode, deniedNode] },
+    item: { id: "task-graph:root-1", revision: input.revision ?? 7, content: {}, createdAt: new Date(1) }, state: null, tasks,
+  }
+}
+function verifiedMixedScoutTaskIds(graph: LoadedGraph): ReadonlySet<string> {
+  const reports = new Map<string, { status: "passed" | "failed" | "unverified" }>()
+  for (const node of graph.snapshot?.nodes ?? []) {
+    const task = graph.tasks.get(node.taskId)
+    const report = task && gateReport(node, task.result, task.role)
+    if (report) reports.set(node.taskId, report)
+  }
+  return projectVerifiedCompletedTaskIds(reports, graph.tasks)
+}
+function assessedMixedScoutDenial(graph: LoadedGraph) {
+  const checkpoint = buildTaskGraphDenialCheckpoint(graph, mixedScoutRootTaskId)
+  const decision = checkpoint ? checkpointedTaskGraphDenial(checkpoint) : {
+    ok: false as const, blocker: "task_graph_verification_unverified", feedback: taskGraphFeedbackLead,
+  }
+  return { decision, checkpoint: taskGraphDenialCheckpointFromDecision(decision, mixedScoutRootTaskId) }
 }
 const nativeSemanticFailure: NativeVerificationFeedback = {
   controlTaskId: "private-control-id", targetTaskId: "private-target-id", disposition: "failed",
@@ -508,6 +574,51 @@ function addSteeringInput(root: Fixture, alreadyConsumed = false): void {
       },
     },
   }
+}
+
+type MixedScoutGuardMutation = "stable" | "attempt" | "revision" | "malformed"
+async function runMixedScoutGuard(mutation: MixedScoutGuardMutation) {
+  const root = fixture(identity("turn", mixedScoutRootTaskId))
+  addSteeringInput(root)
+  root.options = { ...root.options, snapshot: { ...root.options.snapshot, businessRefs: [{ id: "job-1", kind: "job", ownerId: "user-1" }] } }
+  let graph = mixedScoutTaskGraph()
+  let contextBuilds = 0
+  const baseBuilder = root.options.contextBuilder
+  const contextBuilder: TurnExecutionOptions["contextBuilder"] = { build: async request => {
+      contextBuilds += 1
+      if (contextBuilds === 2) {
+        graph = mutation === "attempt" ? mixedScoutTaskGraph({ attempt: 3 })
+          : mutation === "revision" ? mixedScoutTaskGraph({ revision: 8 })
+            : mutation === "malformed" ? mixedScoutTaskGraph({ malformed: true }) : graph
+      }
+      const built = await baseBuilder.build(request)
+      return { ...built, taskGraphRevision: graph.item?.revision ?? 0, inputThroughSequence: 1n, consumedInputIds: ["steer-1"] }
+    } }
+  root.options = { ...root.options, contextBuilder }
+  const assessedCheckpoints: Array<TaskGraphDenialCheckpoint | null> = []
+  const verifiedSiblings: string[][] = []
+  const completionGate: NonNullable<TurnExecutionOptions["completionGate"]> = vi.fn(async () => {
+    const assessment = assessedMixedScoutDenial(graph)
+    assessedCheckpoints.push(assessment.checkpoint)
+    verifiedSiblings.push([...verifiedMixedScoutTaskIds(graph)])
+    return assessment.decision
+  })
+  const readVerifiedSiblings: string[][] = []
+  const read = vi.fn(async () => {
+    readVerifiedSiblings.push([...verifiedMixedScoutTaskIds(graph)])
+    return buildTaskGraphDenialCheckpoint(graph, mixedScoutRootTaskId)
+  })
+  Object.defineProperty(completionGate, READ_TASK_GRAPH_DENIAL_CHECKPOINT, { value: read })
+  const baseModel = root.options.model
+  root.options = { ...root.options, completionGate, budget: { maxSteps: 3 }, maxSteps: 3,
+    model: { ...baseModel, async *stream(request: HarnessModelRequest): AsyncGenerator<ModelStreamEvent> {
+      root.requests.push(request)
+      yield { type: "text_delta", text: `Candidate wording ${root.requests.length} still lacks the required proof.` }
+      yield { type: "completed", finishReason: "stop" }
+    } },
+  }
+  const result = await runTurnExecutionLoop(root.options)
+  return { root, result, completionGate, read, assessedCheckpoints, verifiedSiblings, readVerifiedSiblings }
 }
 
 describe("owner-agnostic turn execution loop", () => {
@@ -3565,6 +3676,40 @@ describe("owner-agnostic turn execution loop", () => {
     expect(read).toHaveBeenCalledOnce()
     expect(new Set(root.events.filter(event => event.type === "final.rejected").map(event => event.id)).size).toBe(2)
     expect(root.events.find(event => event.type === "turn.no_progress")?.payload).toMatchObject({ reasonCode: "repeated_signature", signature: "task_graph_terminal_denial" })
+  })
+
+  it("feeds the mixed verified/budget-denied Scout assessment into the unchanged repeat guard", async () => {
+    const { root, result, completionGate, read, assessedCheckpoints, verifiedSiblings, readVerifiedSiblings } = await runMixedScoutGuard("stable")
+
+    expect(assessedCheckpoints).toHaveLength(2)
+    expect(assessedCheckpoints[0]).toMatchObject({ schemaVersion: TASK_GRAPH_DENIAL_CHECKPOINT_SCHEMA, taskId: mixedScoutRootTaskId, graphRevision: 7 })
+    expect(assessedCheckpoints[1]).toEqual(assessedCheckpoints[0])
+    expect(verifiedSiblings).toEqual([["task-verified-scout"], ["task-verified-scout"]])
+    expect(verifiedSiblings[0]).toContain("task-verified-scout")
+    expect(completionGate).toHaveBeenCalledTimes(2)
+    expect(result).toMatchObject({ status: "failed", errorCode: "no_progress", stepCount: 3 })
+    expect(root.requests).toHaveLength(2)
+    expect(read).toHaveBeenCalledOnce()
+    expect(readVerifiedSiblings).toEqual([["task-verified-scout"]])
+    expect(root.events.find(event => event.type === "turn.no_progress")?.payload)
+      .toMatchObject({ reasonCode: "repeated_signature", signature: "task_graph_terminal_denial" })
+    expect(root.events.some(event => event.type === "turn.completed")).toBe(false)
+  })
+
+  it.each(["attempt", "revision", "malformed"] as const)("does not count the mixed Scout checkpoint as repeated after %s", async mutation => {
+    const { root, result, read, assessedCheckpoints, verifiedSiblings } = await runMixedScoutGuard(mutation)
+
+    expect(assessedCheckpoints).toHaveLength(3)
+    expect(verifiedSiblings).toEqual([
+      ["task-verified-scout"], ["task-verified-scout"], ["task-verified-scout"],
+    ])
+    if (mutation === "attempt") expect(assessedCheckpoints[1]).not.toEqual(assessedCheckpoints[0])
+    if (mutation === "revision") expect(assessedCheckpoints[1]?.graphRevision).toBe(8)
+    if (mutation === "malformed") expect(assessedCheckpoints.slice(1)).toEqual([null, null])
+    expect(result).toMatchObject({ status: "failed", errorCode: "budget_exhausted", stepCount: 3 })
+    expect(root.requests).toHaveLength(3)
+    expect(read).not.toHaveBeenCalled()
+    expect(root.events.some(event => event.type === "turn.no_progress")).toBe(false)
   })
 
   it("lets a steer accepted after the fresh denial check win before atomic no-progress writes", async () => {

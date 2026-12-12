@@ -146,7 +146,9 @@ function isOrdinaryScoutTask(node: StoredTaskGraphNode, task: GraphTaskRow): boo
 
 function budgetDeniedScoutAttempt(node: StoredTaskGraphNode, task: GraphTaskRow, report: GateReport): number | null {
   const attempt = task.attemptCount
-  if (task.failureReason !== SCOUT_SHARED_OUTPUT_BUDGET_DENIAL || task.status !== "failed" || !isOrdinaryScoutTask(node, task)
+  if (task.failureReason !== SCOUT_SHARED_OUTPUT_BUDGET_DENIAL || task.status !== "failed"
+    || task.role !== "scout" || task.taskType !== "job_discovery" || !isOrdinaryBudgetScoutNode(node)
+    || task.contextIsCanonicalNestedScoutProfile || task.hasPrivateSelectionContext
     || typeof attempt !== "number" || !Number.isSafeInteger(attempt) || attempt < 1
     || report.status !== "unverified" || report.reasonCode !== "result_invalid"
     || report.digest !== null || report.resultDigest !== null) return null

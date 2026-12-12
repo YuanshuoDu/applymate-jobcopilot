@@ -251,6 +251,7 @@ describe("TaskGraph terminal assessment checkpoint", () => {
     const reports = new Map(graph.snapshot!.nodes.map(node => {
       const task = graph.tasks.get(node.taskId)!
       const assessment = gateReport(node, task.result, task.role)
+      expect(assessment).not.toBeNull()
       return [node.taskId, assessment!] as const
     }))
     expect(projectVerifiedCompletedTaskIds(reports, graph.tasks)).toEqual(new Set(["task-verified-scout"]))

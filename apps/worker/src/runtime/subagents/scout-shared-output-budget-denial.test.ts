@@ -45,6 +45,7 @@ describe("shared Scout output budget denial contract", () => {
     expect(isOrdinaryBudgetScoutNode(node({ registeredScoutEnvelope: { role: "analyst", taskType: "job_discovery", allowedActions: ["jobs.discover"] } }))).toBe(false)
     expect(isOrdinaryBudgetScoutNode(node({ registeredScoutEnvelope: { role: "scout", taskType: "job_analysis", allowedActions: ["jobs.discover"] } }))).toBe(false)
     expect(isOrdinaryBudgetScoutNode(node({ registeredScoutEnvelope: { role: "scout", taskType: "job_discovery", allowedActions: ["jobs.discover", "scout.delegate"] } }))).toBe(false)
+    expect(isOrdinaryBudgetScoutNode(node({ registeredScoutEnvelope: { role: "scout", taskType: "job_discovery", allowedActions: ["scout.delegate"] } }))).toBe(false)
   })
 
   it("preserves the exact before and after graph-report envelopes", () => {
