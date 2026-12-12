@@ -1,4 +1,5 @@
 import type pg from "pg"
+import { createHash } from "node:crypto"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, SELECTED_JOB_BATCH_PREPARATION_INTENT, type TenantScope } from "@jobcopilot/agent-protocol"
 import type { ModelAdapter } from "@jobcopilot/agent-model"
@@ -41,6 +42,13 @@ import type { TurnLease } from "./turns/lease.js"
 import type { RootTaskHistorySessionAuthorization, RootTaskHistorySessionAuthorizationInput } from "./context/root-task-history-session-memory.js"
 import { rootTaskHistoryObjectiveDigest, type RootTaskHistoryFence } from "./context/root-task-history-fence.js"
 import type { RootTaskHistorySteerEvidence } from "./context/root-task-history-steer-evidence.js"
+import { EXPLICIT_OBJECTIVE_HISTORY_ORIGIN, EXPLICIT_OBJECTIVE_TURN_FILTER_VALUES } from "./context/root-task-history-origin.js"
+import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION } from "./context/objective-history-projection.js"
+import {
+  ROOT_TASK_HISTORY_CHRONOLOGY_WITNESS_EVENT_TYPE, ROOT_TASK_HISTORY_CHRONOLOGY_WITNESS_SCHEMA_VERSION,
+} from "./context/root-task-history-chronology-witness.js"
+import { taskGraphItemId } from "./subagents/task-graph-receipt-keys.js"
+import { ROOT_TASK_HISTORY_CERTIFIED_READER_VERSION } from "./context/root-task-history-certified-candidates.js"
 import { ROOT_TASK_HISTORY_SEARCH_FOOTPRINT_OBSERVATION_ID, type RootTaskHistorySearchFootprintContext } from "./context/root-task-history-search-footprint-context.js"
 
 type RootHistoryAuthorizedWork = (client: pg.PoolClient, authorization: RootTaskHistorySessionAuthorization,
@@ -49,7 +57,8 @@ type RootHistoryAuthorizedWork = (client: pg.PoolClient, authorization: RootTask
 const discoveryPersona = vi.hoisted(() => ({ load: vi.fn() }))
 const retrySteering = vi.hoisted(() => ({ read: vi.fn() }))
 const rootHistoryHarness = vi.hoisted(() => ({
-  createTransaction: vi.fn(), authorize: vi.fn(), readSteer: vi.fn(), readFence: vi.fn(), snapshot: vi.fn(), searchSnapshot: vi.fn(),
+  createTransaction: vi.fn(), authorize: vi.fn(), readSteer: vi.fn(), readFence: vi.fn(), readLocationAnswer: vi.fn(),
+  snapshot: vi.fn(), searchSnapshot: vi.fn(),
   inputTransaction: undefined as unknown, consentEnabled: true, searchFootprintReadAllowed: false, steerEvidence: { kind: "unsafe" } as unknown,
   fence: undefined as unknown, snapshotResult: undefined as unknown, searchSnapshotResult: undefined as unknown,
   loadSnapshot: false, loadSearchSnapshot: false, loadedOutcomes: [] as unknown[], loadedSearchFootprints: undefined as unknown,
@@ -59,7 +68,8 @@ vi.mock("./context/input-claim-store.js", async () => ({
   ...(await vi.importActual<typeof import("./context/input-claim-store.js")>("./context/input-claim-store.js")),
   createPgInputClaimTransaction: rootHistoryHarness.createTransaction,
 }))
-vi.mock("./context/root-task-history-session-memory.js", () => ({
+vi.mock("./context/root-task-history-session-memory.js", async () => ({
+  ...(await vi.importActual<typeof import("./context/root-task-history-session-memory.js")>("./context/root-task-history-session-memory.js")),
   withRootTaskHistorySessionAuthorization: rootHistoryHarness.authorize,
 }))
 vi.mock("./context/retry-source-steering.js", () => ({
@@ -67,6 +77,9 @@ vi.mock("./context/retry-source-steering.js", () => ({
   readRetrySourceSteeringObservation: retrySteering.read,
 }))
 vi.mock("./context/root-task-history-steer-evidence.js", () => ({ readRootTaskHistorySteerEvidence: rootHistoryHarness.readSteer }))
+vi.mock("./context/root-task-history-location-answer-evidence.js", () => ({
+  readRootTaskHistoryLocationAnswerEvidence: rootHistoryHarness.readLocationAnswer,
+}))
 vi.mock("./context/root-task-history-fence.js", async () => ({
   ...(await vi.importActual<typeof import("./context/root-task-history-fence.js")>("./context/root-task-history-fence.js")),
   readRootTaskHistoryFence: rootHistoryHarness.readFence,
@@ -104,6 +117,7 @@ beforeEach(() => {
   })
   rootHistoryHarness.readSteer.mockImplementation(async () => rootHistoryHarness.steerEvidence as RootTaskHistorySteerEvidence)
   rootHistoryHarness.readFence.mockImplementation(async () => rootHistoryHarness.fence as RootTaskHistoryFence | undefined)
+  rootHistoryHarness.readLocationAnswer.mockResolvedValue("no_location_answer")
   rootHistoryHarness.snapshot.mockImplementation(async (...args: unknown[]) => {
     const [input] = args as [{ client: pg.PoolClient; loadOutcomes(client: pg.PoolClient): Promise<readonly ValidatedRootTaskHistoryOutcome[]> }]
     if (rootHistoryHarness.loadSnapshot) rootHistoryHarness.loadedOutcomes = [...await input.loadOutcomes(input.client)]
@@ -132,10 +146,12 @@ function store(calls: unknown[]): InputClaimStore {
   return { scope, withTransaction: work => work(transaction(calls)) }
 }
 
-function checkedOutPool() {
+function checkedOutPool(respond?: (sql: string, values: readonly unknown[]) => {
+  command?: string; rows: readonly unknown[]; rowCount?: number
+} | undefined) {
   const calls: { sql: string; values?: readonly unknown[] }[] = []
   const client = { query: vi.fn(async (sql: string, values?: readonly unknown[]) => {
-    calls.push({ sql, values }); return { rows: [], rowCount: 1 }
+    calls.push({ sql, values }); return respond?.(sql, values ?? []) ?? { rows: [], rowCount: 1 }
   }), release: vi.fn() } as unknown as pg.PoolClient
   return { pool: { connect: vi.fn(async () => client) } as unknown as Pick<pg.Pool, "connect">, client, calls }
 }
@@ -143,6 +159,87 @@ function checkedOutPool() {
 const lease: TurnLease = {
   userId: "user-a", sessionId: "session-a", turnId: "turn-a", ownerId: "worker-a", leaseVersion: 3,
   leaseStartedAt: now, leaseExpiresAt: new Date(now.getTime() + 60_000),
+}
+
+function retainedLocationHistorySource(turnInput: { goal: string }) {
+  const identity = { sessionId: "old-multi-city-session", turnId: "old-multi-city-turn", taskId: "old-multi-city-root" }
+  const { sessionId, turnId, taskId } = identity
+  const userId = scope.userId, status = "failed", terminalSequence = 10n, terminalWitnessXid8 = "10"
+  const rootScope = [sessionId, userId, turnId, taskId]
+  const turnScope = [turnId, sessionId, userId, taskId]
+  const scopeInput = { input: turnInput, goal: turnInput.goal, successCriteria: [] }
+  const objectiveDigest = rootTaskHistoryObjectiveDigest(turnInput, scopeInput)!
+  const terminalEventId = `turn:${turnId}:event:turn-failed:no_progress`
+  const terminal = { ...identity, id: terminalEventId, sequence: terminalSequence.toString(), type: "turn.failed",
+    actor: "orchestrator", itemId: null, correlationId: turnId, causationId: null, idempotencyKey: terminalEventId,
+    payload: { turnId, taskId, finalItemId: null, errorCode: "no_progress" } }
+  const key = `root-task-history-chronology-witness:root_terminal:${terminalEventId}:v1`
+  const terminalWitnessEventId = `agent-root-task-history-chronology-${createHash("sha256").update(key).digest("hex")}`
+  const witness = { ...identity, id: terminalWitnessEventId, sequence: (terminalSequence + 1n).toString(),
+    type: ROOT_TASK_HISTORY_CHRONOLOGY_WITNESS_EVENT_TYPE, actor: "orchestrator", itemId: null, correlationId: taskId,
+    causationId: terminalEventId, idempotencyKey: key, payload: { schemaVersion: ROOT_TASK_HISTORY_CHRONOLOGY_WITNESS_SCHEMA_VERSION,
+      boundary: "root_terminal", boundaryEventId: terminalEventId, xid8: terminalWitnessXid8 } }
+  const locator = { terminalEventId, terminalWitnessEventId, terminalWitnessXid8 }
+  const lifecycle = { ...identity, turnStatus: status, rootStatus: status,
+    startTurnId: turnId, startTaskId: taskId, startItemId: null, startSequence: "1", startType: "turn.started",
+    startActor: "orchestrator", startCorrelationId: turnId, startIdempotencyKey: `turn:${turnId}:event:turn-started`,
+    startPayload: { taskId, rootTaskId: taskId }, startCount: "1", startEventCount: "1",
+    terminalTurnId: turnId, terminalTaskId: taskId, terminalItemId: terminal.itemId, terminalSequence: terminal.sequence,
+    terminalActor: terminal.actor, terminalType: terminal.type, terminalCorrelationId: terminal.correlationId,
+    terminalIdempotencyKey: terminal.idempotencyKey, terminalPayload: terminal.payload, terminalAt: now,
+    terminalCount: "1", terminalEventCount: "1" }
+  const projection = { ...scopeInput, ...lifecycle, ...locator, userId, rootTaskId: taskId, turnSource: "user", taskStatus: status,
+    turnExecutionMode: "canonical_task_graph", sourceSessionUserId: userId, sourceSessionStatus: "completed", taskRootTaskId: taskId,
+    taskTurnId: turnId, parentTaskId: null, taskRole: "orchestrator", taskType: "root", terminalWitnessCount: "1",
+    candidatePresent: true, boundTerminalEventId: terminalEventId, boundWitnessEventId: terminalWitnessEventId,
+    boundXid8: terminalWitnessXid8, boundWitnessCount: "1" }
+
+  const lookup = [turnId, taskId, userId, lease.sessionId, terminalWitnessEventId, terminalWitnessXid8]
+  return {
+    objectiveDigest, terminalSequence, terminalXid8: terminalWitnessXid8, terminalWitnessEventId, sourceTurnId: turnId, sourceRootTaskId: taskId, lookup,
+    query(sql: string, values: readonly unknown[]) {
+      const match = (expected: readonly unknown[], row: Record<string, unknown>) => {
+        expect(values).toEqual(expected)
+        return { rows: [row], rowCount: 1, command: "SELECT" }
+      }
+      if (sql.includes('AS "retainedSourceSessionId"')) return match(lookup,
+        { retainedSourceSessionId: sessionId, retainedTerminalEventId: terminalEventId })
+      if (sql.startsWith('SELECT "id", "userId", "status"')) return match([sessionId, userId], { id: sessionId, userId, status: "completed" })
+      if (sql.startsWith('SELECT turn."input", turn."source", turn."status"')) return match(rootScope, {
+        ...scopeInput, source: "user", status, executionMode: "canonical_task_graph", objectiveDigest,
+        objectiveIndexSemanticsVersion: OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION, serverEncoding: "UTF8",
+      })
+      if (sql.startsWith('SELECT turn."terminalEventId", turn."terminalWitnessEventId"')) {
+        return match([...turnScope, status, taskGraphItemId(taskId)], locator)
+      }
+      if (sql.startsWith('SELECT event."id" AS "terminalEventId", witness."id" AS "witnessEventId"')) {
+        return match([...rootScope, null, OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION, objectiveDigest, ...EXPLICIT_OBJECTIVE_TURN_FILTER_VALUES],
+          { terminalEventId, witnessEventId: terminalWitnessEventId, xid8: terminalWitnessXid8 })
+      }
+      if (sql.startsWith('SELECT turn."status" AS "turnStatus", root."status" AS "rootStatus"')) {
+        return match([...turnScope, terminalEventId], lifecycle)
+      }
+      if (sql.includes('FROM "agent_events"') && values[0] === terminalEventId) return match([terminalEventId, sessionId, turnId, taskId], terminal)
+      if (sql.includes('FROM "agent_events"') && values[0] === key) return match([key, terminalWitnessEventId], witness)
+      if (sql.includes('FROM "agent_outbox"')) {
+        const event = [terminal, witness].find(({ id }) => values[0] === `agent-event:${id}`)
+        if (event) {
+          const { id, ...payload } = event
+          return match([`agent-event:${id}`, `agent-outbox-${id}`], { id: `agent-outbox-${id}`, topic: "agent.events",
+            aggregateId: sessionId, idempotencyKey: `agent-event:${id}`, payload: { eventId: id, ...payload } })
+        }
+      }
+      if (sql.includes('AS "boundTerminalEventId"')) {
+        return match([sessionId, userId, lease.turnId, turnId, taskId, terminalEventId, terminalWitnessEventId, terminalWitnessXid8], projection)
+      }
+      if (sql.startsWith("WITH owned_terminal AS")) {
+        expect(values.slice(0, 8)).toEqual([...rootScope, terminalEventId, terminalWitnessEventId, terminalWitnessXid8, terminal.sequence])
+        return { rows: [{ sessionId, userId, turnId, rootTaskId: taskId, expected: null, stepId: null, toolCallId: null, locationSteers: [] }],
+          rowCount: 1, command: "SELECT" }
+      }
+      return undefined
+    },
+  }
 }
 
 const HISTORY_ROOT_ID = "PRIVATE_HISTORY_ROOT_ID"
@@ -998,6 +1095,145 @@ describe("canonical Turn context builder", () => {
     expect(database.calls.at(-1)?.sql).toBe("COMMIT")
     expect(database.client.release).toHaveBeenCalledOnce()
     expect(baseBuilder.buildInTransaction).toHaveBeenCalledOnce()
+  })
+
+  it.each([
+    { stored: false, evidence: "location_answer_resumed" },
+    { stored: true, evidence: "location_answer_resumed" },
+    { stored: true, evidence: "unavailable" },
+  ])("excludes cross-session history on the first resumed request (stored=$stored, evidence=$evidence)", async ({ stored, evidence }) => {
+    const { withRootTaskHistoryObjectiveSnapshot } = await vi.importActual<typeof import("./context/root-task-history-objective-snapshot.js")>(
+      "./context/root-task-history-objective-snapshot.js",
+    )
+    rootHistoryHarness.snapshot.mockImplementation(withRootTaskHistoryObjectiveSnapshot)
+    const turnInput = { goal: "Discover and analyze jobs in Berlin and Dublin", intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT,
+      verificationRequirements: { schemaVersion: "agent-harness.v2.objective-requirements.v2",
+        requirements: [{ id: "where", check: { kind: "candidate_location_in", locations: ["Berlin", "Dublin"] } }] } }
+    const source = retainedLocationHistorySource(turnInput)
+    const replaySavepoint = "root_task_history_certified_replay_source"
+    const snapshotEvents = new Map<unknown, Record<string, unknown>>(), outboxRows = new Map<unknown, Record<string, unknown>>()
+    const database = checkedOutPool((sql, values) => {
+      if (sql.startsWith("BEGIN")) return { command: "BEGIN", rows: [] }
+      if (sql === "COMMIT") return { command: "COMMIT", rows: [] }
+      if (sql === `SAVEPOINT ${replaySavepoint}`) return { command: "SAVEPOINT", rows: [] }
+      if (sql === `RELEASE SAVEPOINT ${replaySavepoint}`) return { command: "RELEASE", rows: [] }
+      if (sql === "ROLLBACK" || sql === `ROLLBACK TO SAVEPOINT ${replaySavepoint}`) return { command: "ROLLBACK", rows: [] }
+      const sourceRead = source.query(sql, values)
+      if (sourceRead) return sourceRead
+      if (sql.includes("pg_current_xact_id")) return { rows: [{ xid8: "25" }] }
+      if (sql.includes('FROM "User"')) return { rows: [{ id: scope.userId }], rowCount: 1 }
+      if (sql.includes('AS "rootId"')) return { rows: [{ id: lease.turnId, rootId: "location-root" }] }
+      const [id, sessionId, turnId, taskId, sequence, type, idempotencyKey, payload] = values
+      if (sql.includes('SET "eventSequence"')) return { rows: [{ eventSequence: "21" }] }
+      if (sql.includes('INSERT INTO "agent_events"')) {
+        snapshotEvents.set(idempotencyKey, { id, sessionId, turnId, taskId, sequence, type, actor: "orchestrator", itemId: null,
+          correlationId: taskId, causationId: null, idempotencyKey, payload: JSON.parse(String(payload)) })
+        return { rows: [] }
+      }
+      if (sql.includes('INSERT INTO "agent_outbox"')) {
+        const [id, topic, aggregateId, key, payload] = values
+        outboxRows.set(key, { id, topic, aggregateId, idempotencyKey: key, payload: JSON.parse(String(payload)) })
+        return { rows: [] }
+      }
+      if (sql.includes('FROM "agent_events"')) return { rows: snapshotEvents.has(id) ? [snapshotEvents.get(id)!] : [] }
+      if (sql.includes('FROM "agent_outbox"')) return { rows: outboxRows.has(id) ? [outboxRows.get(id)!] : [] }
+      return undefined
+    })
+    const lessonBase = { ordinalScope: "source_graph_local", advisoryOnly: true, notCurrentEvidence: true, nodeOrdinal: 1 } as const
+    const crossSession: ValidatedRootTaskHistoryOutcome = {
+      sourceTurnId: source.sourceTurnId, sourceRootTaskId: source.sourceRootTaskId, sourceSessionDiffers: true,
+      terminalSequence: source.terminalSequence, terminalXid8: source.terminalXid8, terminalWitnessEventId: source.terminalWitnessEventId,
+      sourceNodeOrdinals: [1],
+      taskGraph: { revision: 3, nodes: [{ templateId: "analyst", status: "completed" }] } as unknown as TaskGraphCurrentState,
+      nodeLessons: [{ ...lessonBase, criterionFailures: [], passedCriteria: [
+        { criterionOrdinal: 1, status: "passed", check: { role: "analyst", kind: "finding_count_gte", minimum: 3 } },
+      ] }],
+    }
+    const sameSession: ValidatedRootTaskHistoryOutcome = {
+      ...crossSession, sourceTurnId: "same-session-turn", sourceRootTaskId: "same-session-root", sourceSessionDiffers: false,
+      terminalSequence: 11n, terminalXid8: "11", terminalWitnessEventId: "local-witness",
+      taskGraph: { revision: 2, nodes: [{ templateId: "analyst", status: "failed" }] } as unknown as TaskGraphCurrentState,
+      nodeLessons: [{ ...lessonBase, criterionFailures: [{ criterionOrdinal: 1, status: "failed", reasonCode: "criterion_not_met",
+        check: { role: "analyst", kind: "finding_count_gte", minimum: 2 } }] }],
+    }
+    const footprint = { roles: ["Backend Engineer"], locations: ["Dublin"], atsSources: ["lever"] }
+    rootHistoryHarness.searchFootprintReadAllowed = true
+    rootHistoryHarness.searchSnapshotResult = { searchFootprints: footprint, reused: false }
+    rootHistoryHarness.loadSearchSnapshot = true
+    rootHistoryHarness.steerEvidence = { kind: "no_accepted_steer" }
+    rootHistoryHarness.inputTransaction = { ...transaction([]), getCheckpoint: async () => ({ inputThroughSequence: 8n, consumedInputIds: [] }) }
+    rootHistoryHarness.fence = { currentStartSequence: 20n, currentStartWitness: { eventId: "current-start", xid8: "20" },
+      objectiveDigest: source.objectiveDigest, currentOrigin: EXPLICIT_OBJECTIVE_HISTORY_ORIGIN,
+      searchFootprintOrigin: EXPLICIT_OBJECTIVE_HISTORY_ORIGIN, searchFootprintStartWitness: { eventId: "current-start", xid8: "20" } }
+    const loadCrossSession = vi.fn(async () => [crossSession])
+    const reader: DirectRootTaskHistoryReader = { load: vi.fn(async () => []), loadWithClient: vi.fn(async () => [sameSession]),
+      certifiedObjective: { version: ROOT_TASK_HISTORY_CERTIFIED_READER_VERSION, explicitObjective: true, prepare: async () => ({
+        outcomes: [sameSession], ordered: async () => [sameSession], load: loadCrossSession,
+      }) }, loadSearchFootprintsWithClient: vi.fn(async () => footprint) }
+    const currentJobIds = ["current-dublin-job", "current-berlin-job"]
+    const model = { profile: { provider: "fixture", model: "fixture", nativeTools: true, structuredOutput: false,
+      streaming: true, continuationCursor: false } } as unknown as ModelAdapter
+    async function modelContext(stepId: string, answer?: string) {
+      // Creating a fresh builder keeps the previous snapshot solely in the durable event/outbox fixture.
+      const builder = createCanonicalTurnContextBuilder({ pool: database.pool, store: store([]), baseBuilder: new StepContextBuilder(store([])),
+        scope, lease, rootTaskId: "location-root", rootAttemptCount: 1, selectedJobMode: false, planningEnabled: true,
+        crossSessionRootTaskHistoryEnabled: true, rootTaskHistoryDirectReader: reader, turnInput,
+        currentRootBudgetReader: async () => unavailableBudget })
+      const snapshot = mergeTaskGraphCurrentObservation({
+        system: [], profile: [], businessRefs: [], toolObservations: [],
+        steerHistory: answer ? [
+          { id: "saved-question", content: { role: "assistant", type: "question", question: "Which verified location should the Analyst use?" } },
+          { id: "saved-answer", content: { role: "user", type: "answer", text: answer } },
+        ] : [],
+      }, { revision: 3, nodes: [{ key: "scout", taskId: "current-scout", templateId: "scout", goal: "Discover current candidates",
+        successCriteria: ["Verify current candidates"], dependsOn: [], status: "completed", readiness: "terminal", resultSummary: null,
+        resultProjection: { schemaVersion: TASK_GRAPH_RESULT_PROJECTION_SCHEMA, trust: "untrusted", availability: "available",
+          role: "scout", status: "completed", candidateCount: 2, evidenceCount: 2,
+          candidates: currentJobIds.map(jobId => ({ jobId, source: "lever" as const, evidenceKinds: ["job" as const] })) }, failureReason: null }] })
+      const context = await builder.build({ scope, sessionId: lease.sessionId, turnId: lease.turnId, stepId, snapshot, now,
+        lease: { ownerId: lease.ownerId, leaseVersion: lease.leaseVersion, now } })
+      const request = buildModelRequest({ context, model, tools: [{ name: "agent.plan", version: "1" }], sessionId: lease.sessionId,
+        turnId: lease.turnId, stepId, userId: scope.userId, taskId: "location-root", signal: new AbortController().signal })
+      return { context, text: request.messages.flatMap(message => message.content).flatMap(part => part.type === "text" ? part.text : []).join("\n") }
+    }
+    if (stored) {
+      const first = await modelContext("before-answer")
+      expect(first.text).toContain('"kind":"finding_count_gte","minimum":3')
+      const ordinary = await modelContext("after-ordinary-answer", "Plain answer mentioning Dublin")
+      expect(ordinary.text).toContain('"kind":"finding_count_gte","minimum":3')
+      expect(ordinary.context.inputThroughSequence).toBe(first.context.inputThroughSequence)
+      expect(database.calls.find(({ sql }) => sql.includes('AS "retainedSourceSessionId"'))?.values).toEqual(source.lookup)
+      expect(database.calls.filter(({ sql }) => sql.includes(replaySavepoint)).map(({ sql }) => sql))
+        .toEqual([`SAVEPOINT ${replaySavepoint}`, `RELEASE SAVEPOINT ${replaySavepoint}`])
+      expect(loadCrossSession).toHaveBeenCalledOnce()
+      expect(snapshotEvents.size).toBe(1)
+      expect(outboxRows.size).toBe(1)
+    }
+    const storedBefore = JSON.stringify([...snapshotEvents]), outboxBefore = JSON.stringify([...outboxRows])
+    rootHistoryHarness.snapshot.mockClear()
+    rootHistoryHarness.readLocationAnswer.mockClear().mockResolvedValue(evidence)
+    loadCrossSession.mockClear()
+    database.calls.length = 0
+
+    const resumed = await modelContext("resumed-step", "Use the selected option: Dublin")
+    expect(resumed.context.inputThroughSequence).toBe(8n)
+    expect(resumed.text).not.toContain('"minimum":3')
+    expect(resumed.text).toContain('"minimum":2')
+    expect(resumed.text).toContain("Which verified location should the Analyst use?")
+    expect(resumed.text).toContain("Use the selected option: Dublin")
+    for (const id of currentJobIds) expect(resumed.text).toContain(id)
+    expect(resumed.text).toContain("root_task_history_search_footprint")
+    expect(resumed.text).toContain("Backend Engineer")
+    expect(rootHistoryHarness.readLocationAnswer).toHaveBeenCalledExactlyOnceWith(database.client, {
+      lease, rootTaskId: "location-root", rootAttemptCount: 1, stepId: "resumed-step", now,
+    })
+    expect(rootHistoryHarness.readLocationAnswer.mock.invocationCallOrder[0]).toBeGreaterThan(rootHistoryHarness.readFence.mock.invocationCallOrder.at(-1)!)
+    expect(rootHistoryHarness.snapshot).not.toHaveBeenCalled()
+    expect(loadCrossSession).not.toHaveBeenCalled()
+    expect(database.calls.some(({ sql }) => /FROM "agent_events"|FROM "agent_outbox"|INSERT INTO/u.test(sql))).toBe(false)
+    expect(JSON.stringify([...snapshotEvents])).toBe(storedBefore)
+    expect(JSON.stringify([...outboxRows])).toBe(outboxBefore)
+    expect(database.calls.at(-1)?.sql).toBe("COMMIT")
   })
 
   it("injects only the separate searchFootprints channel when its authorization is on and Task History is off", async () => {

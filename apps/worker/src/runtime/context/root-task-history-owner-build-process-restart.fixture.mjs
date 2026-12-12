@@ -135,8 +135,12 @@ function modelFactory(input, control, reads) {
         else yield { type: "tool_call_completed", callId: "owner-build-list", name: "agent.list", arguments: {} }
       } else {
         if (probe && !planReplayed) {
+          const replayMatches = () => control.phase() === "replay" && !reads.replay
+            && (input.mode === "native-v3-b"
+              ? reads.deletedSourceRechecked && historyFrames(request).length === 0 && !JSON.stringify(request.messages).includes("OWNER_BUILD_SOURCE_PRIVATE")
+              : historyProjection(request) === original)
           try {
-            if (control.phase() !== "replay" || reads.replay || historyProjection(request) !== original) throw new Error("replay_changed")
+            if (!replayMatches()) throw new Error("replay_changed")
             if (probePlan) {
               const acceptedPlan = toolOutput(request, "owner-build-plan")
               if (!ownerBuildProbePlanAccepted(acceptedPlan)) throw new Error("plan_receipt_invalid")
@@ -144,7 +148,7 @@ function modelFactory(input, control, reads) {
               probeNodeKey = acceptedPlan.nodes[0].key
               marker("OWNER_BUILD_PLAN_ACCEPTED")
               if (!await control.awaitPlanReplay()) throw new Error("owner_build_fixture_shutdown")
-              if (control.phase() !== "replay" || reads.replay || historyProjection(request) !== original) throw new Error("replay_changed")
+              if (!replayMatches()) throw new Error("replay_changed")
             }
           } catch { marker("OWNER_BUILD_REPLAY_FAILED"); throw new Error("owner_build_replay_failed") }
           planReplayed = true
@@ -216,7 +220,7 @@ async function run(input) {
   const pool = new Pool({ connectionString: pgUrl, application_name: "owner-build-witness-" + process.pid,
     max: 8, connectionTimeoutMillis: 5_000 })
   const control = ownerBuildFixtureControls(marker, input.mode === "native-v3-a", input.mode === "native-v3-b", input.mode === "native-v3-b")
-  const reads = observeOwnerBuildQueries(pool, input.sourceSessionId, control.phase, isNativeV3Witness(input))
+  const reads = observeOwnerBuildQueries(pool, input, control.phase)
   let bootstrap, nominationPool
   try {
     nominationPool = await startRuntime(pool, input, control, reads, value => { bootstrap = value })
