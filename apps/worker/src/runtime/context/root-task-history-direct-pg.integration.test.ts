@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto"
 import { Buffer } from "node:buffer"
+import { performance } from "node:perf_hooks"
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
 import { Pool as PgPool, type PoolClient } from "pg"
 import { parseTaskGraphSnapshot, TASK_GRAPH_SNAPSHOT_VERSION, taskGraphItemId } from "../subagents/task-graph-snapshot.js"
@@ -20,6 +21,7 @@ import type { TurnLease } from "../turns/lease.js"
 
 const DATABASE_NAME = "applymate_agent_brain_ci"
 const SOURCE_SEQUENCE_STRIDE = 6
+const ROOT_HISTORY_FIXTURE_SEED_BATCH_SIZE = 2
 const CURRENT_START_SEQUENCE = 10_000
 const FIXTURE_EVENT_SEQUENCE = 20_000
 const SCHEDULED_FIXTURE_EVENT_SEQUENCE = 30_000
@@ -50,16 +52,31 @@ type RootHistoryDiagnosticFailure = "lock_timeout" | "statement_cancelled" | "cl
 type RootHistoryDiagnosticLeaseReporter = (cancel: (() => void) | undefined) => void
 const ROOT_HISTORY_DIAGNOSTIC_ABORT = new Error("root_history_diagnostic_client_discarded")
 const MAX_ROOT_HISTORY_DIAGNOSTIC_EVENTS = 64
-let rootHistoryDiagnosticEventCount = 0
+// Reserve timeout, wrapped-load completion, and each of the three bounded failure sites.
+const ROOT_HISTORY_DIAGNOSTIC_TERMINAL_RESERVE = 5
+type RootHistoryDiagnosticEvent = "start" | "pass" | "near_timeout" | "failure"
+type RootHistoryDiagnosticBudget = { count: number }
+const rootHistoryDiagnosticBudget: RootHistoryDiagnosticBudget = { count: 0 }
+
+function reserveRootHistoryDiagnosticEvent(
+  budget: RootHistoryDiagnosticBudget,
+  event: RootHistoryDiagnosticEvent,
+  stage: RootHistoryDiagnosticStage,
+): boolean {
+  const terminal = event === "near_timeout" || event === "failure" || (event === "pass" && stage === "wrapped_store_load")
+  const limit = terminal ? MAX_ROOT_HISTORY_DIAGNOSTIC_EVENTS
+    : MAX_ROOT_HISTORY_DIAGNOSTIC_EVENTS - ROOT_HISTORY_DIAGNOSTIC_TERMINAL_RESERVE
+  if (budget.count >= limit) return false
+  budget.count += 1
+  return true
+}
 
 function writeRootHistoryDiagnostic(
-  event: "start" | "pass" | "near_timeout" | "failure",
+  event: RootHistoryDiagnosticEvent,
   stage: RootHistoryDiagnosticStage,
   failure?: RootHistoryDiagnosticFailure,
 ): void {
-  if (rootHistoryDiagnosticEventCount >= MAX_ROOT_HISTORY_DIAGNOSTIC_EVENTS
-    && event !== "near_timeout" && event !== "failure") return
-  if (rootHistoryDiagnosticEventCount < MAX_ROOT_HISTORY_DIAGNOSTIC_EVENTS) rootHistoryDiagnosticEventCount += 1
+  if (!reserveRootHistoryDiagnosticEvent(rootHistoryDiagnosticBudget, event, stage)) return
   const kind = failure ? ` kind=${failure}` : ""
   process.stderr.write(`[root-history-pg] ${event} stage=${stage}${kind}\n`)
 }
@@ -93,15 +110,37 @@ function withTimeout<T>(promise: Promise<T>, message: string): Promise<T> {
   ]).finally(() => { if (timeout) clearTimeout(timeout) })
 }
 
-function observeQueries(pool: PgPool, afterQuery: (sql: string, values?: readonly unknown[], rows?: readonly unknown[]) => Promise<void>): Pick<PgPool, "connect"> {
+type QueryObserverEvent = "start" | "complete" | "rejected"
+type QueryObserverHooks = Readonly<{
+  connection?: (event: QueryObserverEvent) => void
+  query?: (event: QueryObserverEvent, sql: string) => void
+}>
+
+function observeQueries(pool: PgPool, afterQuery: (sql: string, values?: readonly unknown[], rows?: readonly unknown[]) => Promise<void>,
+  hooks?: QueryObserverHooks): Pick<PgPool, "connect"> {
   return {
     connect: async () => {
-      const client = await pool.connect()
+      hooks?.connection?.("start")
+      let client: PoolClient
+      try {
+        client = await pool.connect()
+        hooks?.connection?.("complete")
+      } catch (error: unknown) {
+        hooks?.connection?.("rejected")
+        throw error
+      }
       const originalQuery = client.query.bind(client)
       const query = async (sql: string, values?: readonly unknown[]) => {
-        const result = await originalQuery(sql, values ? [...values] : undefined)
-        await afterQuery(sql, values, result.rows)
-        return result
+        hooks?.query?.("start", sql)
+        try {
+          const result = await originalQuery(sql, values ? [...values] : undefined)
+          await afterQuery(sql, values, result.rows)
+          hooks?.query?.("complete", sql)
+          return result
+        } catch (error: unknown) {
+          hooks?.query?.("rejected", sql)
+          throw error
+        }
       }
       return new Proxy(client, {
         get(target, property) {
@@ -112,6 +151,28 @@ function observeQueries(pool: PgPool, afterQuery: (sql: string, values?: readonl
       })
     },
   }
+}
+
+type TypedContractPhase = "update_current" | "seed_sources" | "project_sources" | "enable_index"
+  | "indexed_load" | "reset_index" | "indexed_assertions" | "fallback_load" | "fallback_assertions"
+  | "restore_current" | "delete_sources" | "complete"
+type TypedContractQueryKind = "transaction" | "tenant_scope" | "readiness" | "fence" | "candidate_page"
+  | "graph" | "replacement_history" | "other"
+const TYPED_CONTRACT_PHASES: readonly TypedContractPhase[] = ["update_current", "seed_sources", "project_sources",
+  "enable_index", "indexed_load", "reset_index", "indexed_assertions", "fallback_load", "fallback_assertions",
+  "restore_current", "delete_sources"]
+const MAX_TYPED_CONTRACT_QUERY_EVENTS = 64
+
+function typedContractQueryKind(sql: string): TypedContractQueryKind {
+  const normalized = sql.toLowerCase()
+  if (normalized.includes("with terminal_window as materialized")) return "candidate_page"
+  if (normalized.includes('"agent_objective_history_index_readiness"')) return "readiness"
+  if (normalized.includes("steering_reconciliation")) return "replacement_history"
+  if (normalized.includes('"agent_items"') && normalized.includes("task_graph")) return "graph"
+  if (/^\s*(begin|commit|rollback)\b/.test(normalized)) return "transaction"
+  if (normalized.includes("set_config")) return "tenant_scope"
+  if (normalized.includes("for update") || normalized.includes("for share")) return "fence"
+  return "other"
 }
 
 function queryLevelDuplicateWitnessSql(sql: string, witnessIdParameter: number, fixtureScopeParameter: number): string {
@@ -589,23 +650,51 @@ type EventReceipt = Readonly<{
   itemId: string | null; type: string; correlationId: string; causationId: string | null; idempotencyKey: string; payload: unknown
 }>
 
-async function insertEventOutbox(client: PoolClient, event: EventReceipt): Promise<void> {
+const BOUNDARY_EVENT_INSERT = `INSERT INTO "agent_events" ("id","sessionId","turnId","itemId","taskId","sequence","type","actor",
+  "correlationId","causationId","idempotencyKey","payload","createdAt")`
+const EVENT_OUTBOX_INSERT = `INSERT INTO "agent_outbox" ("id","topic","aggregateId","idempotencyKey","payload")`
+
+function eventOutboxValues(event: EventReceipt) {
   const payload = { eventId: event.id, sessionId: event.sessionId, turnId: event.turnId, taskId: event.taskId,
     itemId: event.itemId, sequence: String(event.sequence), type: event.type, actor: "orchestrator",
     correlationId: event.correlationId, causationId: event.causationId, idempotencyKey: event.idempotencyKey, payload: event.payload }
-  await client.query(`INSERT INTO "agent_outbox" ("id","topic","aggregateId","idempotencyKey","payload")
-    VALUES ($1,'agent.events',$2,$3,$4::jsonb)`,
-  [`agent-outbox-${event.id}`, event.sessionId, `agent-event:${event.id}`, JSON.stringify(payload)])
+  return [`agent-outbox-${event.id}`, event.sessionId, `agent-event:${event.id}`, JSON.stringify(payload)]
+}
+
+async function insertEventOutbox(client: PoolClient, event: EventReceipt): Promise<void> {
+  await client.query(`${EVENT_OUTBOX_INSERT} VALUES ($1,'agent.events',$2,$3,$4::jsonb)`, eventOutboxValues(event))
+}
+
+function boundaryEventValues(event: EventReceipt, createdAt: Date) {
+  return [event.id, event.sessionId, event.turnId, event.itemId, event.taskId, event.sequence, event.type, event.correlationId,
+    event.causationId, event.idempotencyKey, JSON.stringify(event.payload), createdAt]
 }
 
 async function insertBoundaryEvent(client: PoolClient, event: EventReceipt, createdAt: Date): Promise<void> {
-  await client.query(`INSERT INTO "agent_events" ("id","sessionId","turnId","itemId","taskId","sequence","type","actor",
-    "correlationId","causationId","idempotencyKey","payload","createdAt")
-    VALUES ($1,$2,$3,$4,$5,$6,$7,'orchestrator',$8,$9,$10,$11::jsonb,$12)`,
-  [event.id, event.sessionId, event.turnId, event.itemId, event.taskId, event.sequence, event.type, event.correlationId,
-    event.causationId, event.idempotencyKey, JSON.stringify(event.payload), createdAt])
+  await client.query(`${BOUNDARY_EVENT_INSERT} VALUES ($1,$2,$3,$4,$5,$6,$7,'orchestrator',$8,$9,$10,$11::jsonb,$12)`,
+    boundaryEventValues(event, createdAt))
   await insertEventOutbox(client, event)
   capturedFixtureEventIds?.push(event.id)
+}
+
+async function insertBoundaryEventBatch(
+  client: PoolClient, events: readonly Readonly<{ event: EventReceipt; createdAt: Date }>[],
+): Promise<void> {
+  const eventValues = events.map(({ event, createdAt }) => boundaryEventValues(event, createdAt))
+  const eventRows = eventValues.map((values, index) => {
+    const offset = values.length * index
+    return `($${offset + 1},$${offset + 2},$${offset + 3},$${offset + 4},$${offset + 5},$${offset + 6},$${offset + 7},'orchestrator',
+      $${offset + 8},$${offset + 9},$${offset + 10},$${offset + 11}::jsonb,$${offset + 12})`
+  })
+  const inserted = await client.query(`${BOUNDARY_EVENT_INSERT} VALUES ${eventRows.join(",\n")}`, eventValues.flat())
+  const outboxValues = events.map(({ event }) => eventOutboxValues(event))
+  const outboxRows = outboxValues.map((values, index) => {
+    const offset = values.length * index
+    return `($${offset + 1},'agent.events',$${offset + 2},$${offset + 3},$${offset + 4}::jsonb)`
+  })
+  const enqueued = await client.query(`${EVENT_OUTBOX_INSERT} VALUES ${outboxRows.join(",\n")}`, outboxValues.flat())
+  if (inserted.rowCount !== events.length || enqueued.rowCount !== events.length) throw new Error("Root history fixture boundary batch was incomplete")
+  capturedFixtureEventIds?.push(...events.map(({ event }) => event.id))
 }
 
 async function insertCurrentStartBoundary(input: Readonly<{
@@ -688,6 +777,7 @@ async function insertSourceBoundaryEvents(input: Readonly<{
   terminalCausationId: string | null; stepReceipts: readonly EventReceipt[]; completedReceipts: readonly EventReceipt[]
   writeTerminalWitness: boolean
   startCreatedAt: Date; terminalCreatedAt: Date
+  batchBoundaryEvents?: true
 }>): Promise<void> {
   const { source } = input, client = await pool!.connect()
   try {
@@ -703,10 +793,14 @@ async function insertSourceBoundaryEvents(input: Readonly<{
       turnId: source.turnId, taskId: source.rootTaskId, sequence: input.terminalSequence, itemId: input.terminalItemId,
       type: input.terminalType, correlationId: input.correlationId, causationId: input.terminalCausationId,
       idempotencyKey: input.terminalKey, payload: input.terminalPayload }
-    await insertBoundaryEvent(client, start, input.startCreatedAt)
-    for (const receipt of input.stepReceipts) await insertBoundaryEvent(client, receipt, input.startCreatedAt)
-    for (const receipt of input.completedReceipts) await insertBoundaryEvent(client, receipt, input.terminalCreatedAt)
-    await insertBoundaryEvent(client, terminal, input.terminalCreatedAt)
+    const events = [
+      { event: start, createdAt: input.startCreatedAt },
+      ...input.stepReceipts.map(event => ({ event, createdAt: input.startCreatedAt })),
+      ...input.completedReceipts.map(event => ({ event, createdAt: input.terminalCreatedAt })),
+      { event: terminal, createdAt: input.terminalCreatedAt },
+    ]
+    if (input.batchBoundaryEvents) await insertBoundaryEventBatch(client, events)
+    else for (const { event, createdAt } of events) await insertBoundaryEvent(client, event, createdAt)
     const startWitness = await appendRootTaskHistoryChronologyWitness(client, { userId: source.userId, sessionId: source.sessionId,
       turnId: source.turnId, rootTaskId: source.rootTaskId, boundary: "turn_start", boundaryEventId: start.id }, lock)
     capturedFixtureEventIds?.push(startWitness.eventId)
@@ -723,7 +817,7 @@ async function insertSourceBoundaryEvents(input: Readonly<{
   } finally { client.release() }
 }
 
-async function insertSource(source: Source): Promise<void> {
+async function insertSource(source: Source, options: Readonly<{ batchBoundaryEvents?: true }> = {}): Promise<void> {
   const status = source.status ?? "completed"
   const rootStatus = source.rootStatus ?? status
   const terminalCreatedAt = source.terminalCreatedAt ?? new Date("2026-01-01T00:00:00.000Z")
@@ -841,15 +935,33 @@ async function insertSource(source: Source): Promise<void> {
       && (source.correlationTargetId === undefined || source.correlationTargetId === sourceStepId))
   await insertSourceBoundaryEvents({ source, startSequence, terminalSequence, terminalItemId,
     terminalType, correlationId, terminalKey, terminalPayload, terminalCausationId, stepReceipts, completedReceipts, writeTerminalWitness,
-    startCreatedAt, terminalCreatedAt })
+    startCreatedAt, terminalCreatedAt, ...options })
 }
 
-async function projectSources(sources: readonly Source[]): Promise<void> {
+async function insertSourcesInBoundedBatches(
+  sources: readonly Source[], options: Readonly<{ batchBoundaryEvents?: true }> = {},
+): Promise<void> {
+  for (let offset = 0; offset < sources.length; offset += ROOT_HISTORY_FIXTURE_SEED_BATCH_SIZE) {
+    const batch = sources.slice(offset, offset + ROOT_HISTORY_FIXTURE_SEED_BATCH_SIZE)
+    const settled = await Promise.allSettled(batch.map(source => insertSource(source, options)))
+    for (const result of settled) {
+      if (result.status === "rejected") throw result.reason
+    }
+  }
+}
+
+async function projectSources(
+  sources: readonly Source[], options: Readonly<{ reuseTenantScope?: true }> = {},
+): Promise<void> {
   const client = await pool!.connect()
   try {
     await client.query("BEGIN")
+    let scopedUserId: string | undefined
     for (const source of sources) {
-      await client.query("SELECT set_config($1,$2,true)", ["app.user_id", source.userId])
+      if (!options.reuseTenantScope || scopedUserId !== source.userId) {
+        await client.query("SELECT set_config($1,$2,true)", ["app.user_id", source.userId])
+        scopedUserId = source.userId
+      }
       const identity = { userId: source.userId, sessionId: source.sessionId, turnId: source.turnId, rootTaskId: source.rootTaskId }
       const objectiveProjected = await updateRootObjectiveHistoryProjection(client, identity)
       if (!objectiveProjected) throw new Error(`Objective-history projection failed for ${source.turnId}`)
@@ -1254,6 +1366,19 @@ describePg("direct Root-task history PostgreSQL source validation", () => {
   }, 60_000)
 
   it("keeps full cross-session witness multiplicity across keyset pages without weakening table constraints", async () => {
+    const budget = { count: 0 }
+    for (let index = 0; index < MAX_ROOT_HISTORY_DIAGNOSTIC_EVENTS; index += 1) {
+      reserveRootHistoryDiagnosticEvent(budget, "start", "wrapped_other_query")
+    }
+    expect(budget.count).toBe(MAX_ROOT_HISTORY_DIAGNOSTIC_EVENTS - ROOT_HISTORY_DIAGNOSTIC_TERMINAL_RESERVE)
+    expect(reserveRootHistoryDiagnosticEvent(budget, "pass", "wrapped_store_load")).toBe(true)
+    expect(reserveRootHistoryDiagnosticEvent(budget, "near_timeout", "wrapped_other_query")).toBe(true)
+    for (let index = 0; index < 3; index += 1) {
+      expect(reserveRootHistoryDiagnosticEvent(budget, "failure", "wrapped_other_query")).toBe(true)
+    }
+    expect(budget.count).toBe(MAX_ROOT_HISTORY_DIAGNOSTIC_EVENTS)
+    expect(reserveRootHistoryDiagnosticEvent(budget, "failure", "wrapped_other_query")).toBe(false)
+
     const input: DirectRootTaskHistoryLoadInput = { lease, rootTaskId: currentRootTaskId,
       rootAttemptCount: 2, stepId: currentStepId, now: new Date(), crossSessionRootTaskHistoryEnabled: true }
     expect(duplicateWitnessFixtureScope).toEqual([
@@ -1574,7 +1699,7 @@ describePg("direct Root-task history PostgreSQL source validation", () => {
     })
   })
 
-  it("filters changed typed contracts before the indexed limit and keeps fallback recall bounded", async () => {
+  it("filters changed typed contracts before the indexed limit and keeps fallback recall bounded", async ({ onTestFailed }) => {
     const requirements = (candidateMinimum: number, reverse = false) => {
       const rows = [
         { id: "candidate-count", check: { kind: "candidate_count_gte", minimum: candidateMinimum } },
@@ -1595,23 +1720,141 @@ describePg("direct Root-task history PostgreSQL source validation", () => {
     const sources = [exactOld, ...changed, exactRecent]
     const originalInput = { goal: objective, successCriteria: criteria }
 
-    await updateCurrentTurn("user", currentInput)
-    try {
-      for (const source of sources) await insertSource(source)
-      await projectSources(sources)
-      const input: DirectRootTaskHistoryLoadInput = { lease, rootTaskId: currentRootTaskId,
-        rootAttemptCount: 2, stepId: currentStepId, now: new Date(), objectiveHistoryIndexEnabled: true }
-
-      const indexed = await withObjectiveHistoryIndexReady(() => createPgDirectRootTaskHistoryStore(pool!).load(input))
-      expect(indexed.map(item => item.sourceTurnId)).toEqual([exactRecent.turnId, exactOld.turnId])
-
-      const fallback = await createPgDirectRootTaskHistoryStore(pool!).load({ ...input, objectiveHistoryIndexEnabled: false })
-      expect(fallback.map(item => item.sourceTurnId)).toEqual([exactRecent.turnId, exactOld.turnId])
-      expect(fallback.some(item => changed.some(source => source.turnId === item.sourceTurnId))).toBe(false)
-    } finally {
-      try { await updateCurrentTurn("user", originalInput) }
-      finally { await deleteSourceFixtures(sources) }
+    expect(sources).toHaveLength(67)
+    const fixturePool = pool!
+    let phase: TypedContractPhase = "update_current"
+    let phaseStartedAt = performance.now()
+    const phaseDurations = new Map<TypedContractPhase, number>()
+    const enterPhase = (next: TypedContractPhase) => {
+      const now = performance.now()
+      phaseDurations.set(phase, (phaseDurations.get(phase) ?? 0) + now - phaseStartedAt)
+      phase = next
+      phaseStartedAt = now
     }
+    const elapsedFor = (value: TypedContractPhase, now = performance.now()) =>
+      (phaseDurations.get(value) ?? 0) + (phase === value ? now - phaseStartedAt : 0)
+    const millis = (value: number) => Math.max(0, Math.round(value))
+    const preparationMs = () => millis(elapsedFor("update_current") + elapsedFor("seed_sources") + elapsedFor("project_sources"))
+    const indexMs = () => millis(elapsedFor("enable_index") + elapsedFor("indexed_load")
+      + elapsedFor("reset_index") + elapsedFor("indexed_assertions"))
+    const fallbackMs = () => millis(elapsedFor("fallback_load") + elapsedFor("fallback_assertions"))
+    const cleanupMs = () => millis(elapsedFor("restore_current") + elapsedFor("delete_sources"))
+    let checkouts = 0, releases = 0
+    const acquired = () => { checkouts++ }
+    const released = () => { releases++ }
+    fixturePool.on("acquire", acquired)
+    fixturePool.on("release", released)
+    let querySequence = 0, queryCompleted = 0, queryRejected = 0, omittedQueryEvents = 0
+    let activeQuery: Readonly<{ sequence: number; kind: TypedContractQueryKind; startedAt: number }> | undefined
+    let lastCompletedQuery: Readonly<{ sequence: number; kind: TypedContractQueryKind }> | undefined
+    const queryEvents: string[] = []
+    const recordQueryEvent = (value: string) => {
+      if (queryEvents.length < MAX_TYPED_CONTRACT_QUERY_EVENTS) queryEvents.push(value)
+      else omittedQueryEvents++
+    }
+    let connectionsStarted = 0, connectionsCompleted = 0, connectionsRejected = 0
+    let activeConnectionStartedAt: number | undefined
+    const observeConnection = (event: QueryObserverEvent) => {
+      if (event === "start") {
+        connectionsStarted++
+        activeConnectionStartedAt = performance.now()
+      } else {
+        if (event === "complete") connectionsCompleted++
+        else connectionsRejected++
+        activeConnectionStartedAt = undefined
+      }
+    }
+    const observeFallbackQuery = (event: QueryObserverEvent, sql: string) => {
+      if (event === "start") {
+        const sequence = ++querySequence, kind = typedContractQueryKind(sql)
+        activeQuery = { sequence, kind, startedAt: performance.now() }
+        recordQueryEvent("q" + sequence + ":start:" + kind)
+        return
+      }
+      const current = activeQuery
+      if (!current) return
+      if (event === "complete") {
+        queryCompleted++
+        lastCompletedQuery = { sequence: current.sequence, kind: current.kind }
+        recordQueryEvent("q" + current.sequence + ":complete:" + current.kind + ":" + millis(performance.now() - current.startedAt))
+      } else {
+        queryRejected++
+        recordQueryEvent("q" + current.sequence + ":rejected:" + current.kind + ":" + millis(performance.now() - current.startedAt))
+      }
+      activeQuery = undefined
+    }
+    let reported = false
+    const report = (outcome: "failed" | "complete" = "failed") => {
+      if (reported) return
+      reported = true
+      const now = performance.now()
+      const phases = TYPED_CONTRACT_PHASES.map(value => value + ":" + millis(elapsedFor(value, now))).join(",")
+      const currentQuery = activeQuery
+        ? activeQuery.sequence + ":" + activeQuery.kind + ":" + millis(now - activeQuery.startedAt) : "none"
+      const lastQuery = lastCompletedQuery ? lastCompletedQuery.sequence + ":" + lastCompletedQuery.kind : "none"
+      const connection = activeConnectionStartedAt === undefined ? "idle" : "active:" + millis(now - activeConnectionStartedAt)
+      process.stderr.write("[root-history-pg] typed_contract outcome=" + outcome + " phase=" + phase
+        + " phase_elapsed_ms=" + millis(elapsedFor(phase, now))
+        + " prepare_ms=" + preparationMs() + " index_ms=" + indexMs()
+        + " fallback_ms=" + fallbackMs() + " cleanup_ms=" + cleanupMs()
+        + " phases_ms=" + phases + " connections=" + connectionsStarted + "/" + connectionsCompleted + "/"
+        + connectionsRejected + ":" + connection + " queries=" + querySequence + "/" + queryCompleted + "/" + queryRejected
+        + " active_query=" + currentQuery + " last_query=" + lastQuery
+        + " query_events=" + (queryEvents.join(",") || "none") + " query_events_omitted=" + omittedQueryEvents
+        + " checkouts=" + checkouts + " releases=" + releases + " pool_total=" + fixturePool.totalCount
+        + " pool_idle=" + fixturePool.idleCount + " pool_waiting=" + fixturePool.waitingCount + "\n")
+    }
+    onTestFailed(() => report("failed"))
+    try {
+      await updateCurrentTurn("user", currentInput)
+      try {
+        enterPhase("seed_sources")
+        await insertSourcesInBoundedBatches(sources, { batchBoundaryEvents: true })
+        enterPhase("project_sources")
+        await projectSources(sources, { reuseTenantScope: true })
+        const input: DirectRootTaskHistoryLoadInput = { lease, rootTaskId: currentRootTaskId,
+          rootAttemptCount: 2, stepId: currentStepId, now: new Date(), objectiveHistoryIndexEnabled: true }
+
+        enterPhase("enable_index")
+        const indexed = await withObjectiveHistoryIndexReady(async () => {
+          enterPhase("indexed_load")
+          try { return await createPgDirectRootTaskHistoryStore(fixturePool).load(input) }
+          catch (error) { report("failed"); throw error }
+          finally { enterPhase("reset_index") }
+        })
+        enterPhase("indexed_assertions")
+        expect(indexed.map(item => item.sourceTurnId)).toEqual([exactRecent.turnId, exactOld.turnId])
+
+        enterPhase("fallback_load")
+        const observedFallbackPool = observeQueries(fixturePool, async () => undefined, {
+          connection: observeConnection,
+          query: observeFallbackQuery,
+        })
+        const fallback = await createPgDirectRootTaskHistoryStore(observedFallbackPool).load({ ...input, objectiveHistoryIndexEnabled: false })
+        enterPhase("fallback_assertions")
+        expect(fallback.map(item => item.sourceTurnId)).toEqual([exactRecent.turnId, exactOld.turnId])
+        expect(fallback.some(item => changed.some(source => source.turnId === item.sourceTurnId))).toBe(false)
+      } catch (error) {
+        report("failed")
+        throw error
+      } finally {
+        enterPhase("restore_current")
+        try { await updateCurrentTurn("user", originalInput) }
+        catch (error) { report("failed"); throw error }
+        finally {
+          enterPhase("delete_sources")
+          await deleteSourceFixtures(sources)
+        }
+      }
+    } catch (error) {
+      report("failed")
+      throw error
+    } finally {
+      fixturePool.off("acquire", acquired)
+      fixturePool.off("release", released)
+    }
+    enterPhase("complete")
+    report("complete")
   })
 
   it("holds readiness through indexed candidate selection while an explicit reset is attempted", async () => {
@@ -1752,9 +1995,10 @@ describePg("direct Root-task history PostgreSQL source validation", () => {
     const mismatchedCriteria = [...mismatchedRoles, ...mismatchedLocations, ...mismatchedMinScores]
     const sources = [...malformedSameSession, ...mismatchedCriteria, hugeExponentMalformed,
       matchingSameSession, numericBoundaryMatch, matchingCrossSession]
+    expect(sources).toHaveLength(264)
     await insertSession(scheduledSessionId, userId, SCHEDULED_FIXTURE_EVENT_SEQUENCE)
     await pool!.query(`UPDATE "agent_sessions" SET "eventSequence" = $2 WHERE "id" = $1`, [otherSessionId, SCHEDULED_FIXTURE_EVENT_SEQUENCE])
-    for (const source of sources) await insertSource(source)
+    await insertSourcesInBoundedBatches(sources)
     const hugeExponentInput = JSON.stringify(hugeExponentMalformed.input).replace('"minScore":70', '"minScore":1e10000')
     const preciseBoundaryInput = JSON.stringify(numericBoundaryMatch.input)
       .replace('"minScore":100', '"minScore":100.00000000000000000000000001')

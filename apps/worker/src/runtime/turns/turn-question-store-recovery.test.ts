@@ -2,7 +2,12 @@ import { describe, expect, it, vi } from "vitest"
 
 import type { TurnExecutionOwnerFence } from "../execution-owner.js"
 import { issueNativeQuestionControlReceipt } from "./native-question-attestation.js"
-import { recoverIncompleteQuestionCall } from "./turn-question-store-recovery.js"
+import { OBJECTIVE_ANALYST_LOCATION_PURPOSE, OBJECTIVE_ANALYST_LOCATION_QUESTION, parseTurnQuestionArguments } from "./turn-question-contract.js"
+import { readTurnQuestionPlanningWait } from "./turn-question-planning-history.js"
+import { questionId, questionItemId, type TurnQuestionQueryClient } from "./turn-question-store-guards.js"
+import { readPendingQuestion, recoverIncompleteQuestionCall } from "./turn-question-store-recovery.js"
+
+vi.mock("./turn-question-planning-history.js", () => ({ readTurnQuestionPlanningWait: vi.fn() }))
 
 const owner: TurnExecutionOwnerFence = {
   kind: "turn", userId: "user-1", sessionId: "session-1", turnId: "turn-1", taskId: "root-1", rootTaskId: "root-1",
@@ -47,6 +52,45 @@ function recoveryFixture(resultContent: unknown) {
 }
 
 describe("native question store recovery", () => {
+  it("requires the verified issuance on the answered structured question after reclaim", async () => {
+    const stepId = "step-1", toolCallId = "call-1", waitId = questionId(owner, stepId, toolCallId)
+    const itemId = questionItemId(waitId)
+    const callInput = { purpose: OBJECTIVE_ANALYST_LOCATION_PURPOSE }
+    const attestation = issueNativeQuestionControlReceipt({
+      identity: { ...owner, stepId }, toolCallId, toolName: "agent.ask_user", toolVersion: "1",
+      actorRole: "orchestrator", capabilities: ["canManageChildren"], requestInput: callInput, effectiveInput: callInput,
+      toolOutput: parseTurnQuestionArguments(callInput),
+    })!.attestation
+    const step = { id: stepId, taskId: owner.taskId, attempt: 1, status: "waiting_for_user", finishReason: "tool_calls",
+      inputTokens: 12, outputTokens: 3, estimatedCostUsd: 0.001 }
+    const query = vi.fn(async (sql: string) => {
+      if (sql.includes('FROM "agent_items" AS callItem')) return { rows: [{
+        stepId, callItemId: "call-item", callStatus: "completed", callContent: { toolCallId, toolName: "agent.ask_user",
+          toolVersion: "1", status: "completed", errorCode: null, input: callInput },
+        resultItemId: "result-item", resultStatus: "completed", resultCount: 1, resultContent: { toolCallId, errorCode: null,
+          output: { question: "[REDACTED]", choices: [] }, nativeQuestionAttestation: attestation },
+      }] }
+      if (sql.includes('FROM "agent_items"')) return { rows: [{ id: itemId, stepId, taskId: owner.taskId, type: "question", status: "completed",
+        content: { waitKind: "question", questionId: waitId, toolCallId, stage: "user_input", question: OBJECTIVE_ANALYST_LOCATION_QUESTION,
+          options: [{ label: "berlin", value: "issued-berlin" }, { label: "dublin", value: "issued-dublin" }],
+          answer: "issued-dublin", answerAvailable: true, answeredAt: "2026-09-01T00:00:10.000Z" },
+      }] }
+      if (sql.includes('FROM "agent_steps"')) return { rows: [step] }
+      throw new Error("unexpected_question_recovery_query")
+    })
+    const reclaimed = { ...owner, ownerId: "lease-2", leaseVersion: 3 }
+    const client = { query } as unknown as TurnQuestionQueryClient
+    const recover = () => readPendingQuestion(client, reclaimed, "in_progress", new Date("2026-09-01T00:00:12Z"))
+    vi.mocked(readTurnQuestionPlanningWait).mockResolvedValueOnce({
+      observedPlanRevision: 2, graphRevisionAtAsk: 2, pendingSteerCount: 0, unconsumedSteerCount: 0, inputThroughSequence: "3",
+    }).mockResolvedValueOnce(null)
+    await expect(recover()).resolves.toEqual({ status: "answered", stepId, toolCallId, waitId, itemId, turnId: owner.turnId })
+    expect(readTurnQuestionPlanningWait).toHaveBeenLastCalledWith(client,
+      { userId: owner.userId, sessionId: owner.sessionId, turnId: owner.turnId, rootTaskId: owner.rootTaskId },
+      { stepId, toolCallId, waitId, questionItemId: itemId })
+    await expect(recover()).rejects.toMatchObject({ code: "question_conflict" })
+  })
+
   it("recovers a started redacted result only with its exact private server attestation", async () => {
     const intent = { schemaVersion: "agent-harness.v2.ask-user-intent.v1", kind: "user_question", stage: "user_input",
       question: "Where should the search focus?", options: [{ label: "Dublin", value: "dublin" }] }

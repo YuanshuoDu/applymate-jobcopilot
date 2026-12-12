@@ -1,12 +1,13 @@
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { formAnswerDraftKey, needsApplicationFillRetryPolling, RetryApplicationFillButton, SessionFocusPanel, startApplicationFillRetryPolling } from './SessionFocusPanel'
+import { formAnswerDraftKey, needsApplicationFillRetryPolling, RetryApplicationFillButton, SessionFocusPanel, startApplicationFillRetryPolling, useApplicationOutcomeReconnect } from './SessionFocusPanel'
 import type { AgentSessionDetail } from './session-view-model'
+import type { TimelineConnection } from './v2/timeline-reducer'
 
 const mocks = vi.hoisted(() => ({ useApi: vi.fn(), formQuestionFields: vi.fn() }))
 vi.mock('@/lib/hooks', () => ({ useApi: mocks.useApi }))
-vi.mock('@/lib/i18n', () => ({ useI18n: () => ({ t: (key: string) => key }) }))
+vi.mock('@/lib/i18n', () => ({ useI18n: () => ({ t: (key: string) => key, lang: 'en' }) }))
 vi.mock('@/lib/agent/application-task-input', () => ({ formQuestionFields: mocks.formQuestionFields }))
 
 type ApplicationTask = {
@@ -15,6 +16,7 @@ type ApplicationTask = {
   checkpoint: string | null
   error: string | null
   question: unknown
+  submissionEvidence?: unknown
   job: { company: string; role: string }
 }
 
@@ -63,6 +65,110 @@ describe('SessionFocusPanel application fill retry', () => {
     vi.advanceTimersByTime(20_000)
     expect(refresh).toHaveBeenCalledTimes(2)
     stopDisabled()
+  })
+
+  it('refreshes only the connected session detail after losing a prior connection', () => {
+    const events = new EventTarget()
+    vi.stubGlobal('window', events)
+    const pendingEffects: React.EffectCallback[] = []
+    vi.spyOn(React, 'useEffect').mockImplementation(effect => { pendingEffects.push(effect) })
+    const previous: React.RefObject<{ sessionId: string | null; phase: TimelineConnection }> = {
+      current: { sessionId: null, phase: 'idle' },
+    }
+    vi.spyOn(React, 'useRef').mockReturnValue(previous)
+    const refreshA = vi.fn(), refreshB = vi.fn()
+    mocks.useApi.mockImplementation((url: string) => ({
+      data: null, loading: false, error: null, refetch: url.endsWith('/session_a') ? refreshA : refreshB,
+    }))
+    renderToStaticMarkup(<><SessionFocusPanel sessionId="session_a" /><SessionFocusPanel sessionId="session_b" /></>)
+    const cleanups = pendingEffects.splice(0).map(effect => effect())
+    function TimelineConnectionFixture({ sessionId, connection }: { sessionId: string | null; connection: TimelineConnection }) {
+      useApplicationOutcomeReconnect(sessionId, connection)
+      return null
+    }
+    const signal = (sessionId: string | null, connection: TimelineConnection) => {
+      renderToStaticMarkup(<TimelineConnectionFixture sessionId={sessionId} connection={connection} />)
+      for (const effect of pendingEffects.splice(0)) effect()
+    }
+    try {
+      signal('session_a', 'idle')
+      signal('session_a', 'reconnecting')
+      signal('session_a', 'connected')
+      expect(refreshA).not.toHaveBeenCalled()
+      expect(refreshB).not.toHaveBeenCalled()
+
+      signal('session_a', 'reconnecting')
+      signal('session_a', 'connected')
+      signal('session_a', 'connected')
+      expect(refreshA).toHaveBeenCalledOnce()
+      expect(refreshB).not.toHaveBeenCalled()
+
+      signal('session_a', 'reconnecting')
+      signal(null, 'idle')
+      signal('session_b', 'reconnecting')
+      signal('session_b', 'connected')
+      expect(refreshA).toHaveBeenCalledOnce()
+      expect(refreshB).not.toHaveBeenCalled()
+    } finally { cleanups.forEach(cleanup => { if (cleanup) cleanup() }) }
+  })
+
+  it.each([
+    ['submitted', 'submission_verified', false],
+    ['waiting_for_user', 'submission_uncertain', true],
+    ['waiting_for_user', 'user_takeover', false],
+  ] as const)('uses the exact current detail to display %s/%s and its recovery eligibility', (status, checkpoint, recovery) => {
+    installSession([task(status, checkpoint)])
+    const html = renderToStaticMarkup(<SessionFocusPanel sessionId="session_1" />)
+    expect(mocks.useApi).toHaveBeenCalledWith('/api/agent/sessions/session_1', { cache: false, latestOnly: true })
+    if (checkpoint === 'submission_verified') {
+      expect(html).not.toContain(checkpoint)
+      expect(html).toContain('Unknown')
+    } else expect(html).toContain(checkpoint)
+    expect(html.includes('data-submission-recovery="true"')).toBe(recovery)
+  })
+
+  it('ignores a mismatched session detail even when it contains a recoverable application', () => {
+    installSession([task('waiting_for_user', 'submission_uncertain')], undefined, false, { id: 'old_session' })
+    const html = renderToStaticMarkup(<SessionFocusPanel sessionId="session_1" />)
+    expect(html).not.toContain('submission_uncertain')
+    expect(html).not.toContain('data-submission-recovery')
+  })
+
+  it('displays the scoped submission evidence beside its own application only', () => {
+    installSession([{ ...task('submitted', 'submission_verified'), submissionEvidence: {
+      visible: true, availability: 'available', workerReport: 'submitted', localRecord: 'recorded', employerReceipt: 'unverified',
+    } }, { ...task('waiting_for_user', 'submission_uncertain'), id: 'other', job: { company: 'Other', role: 'Designer' },
+      submissionEvidence: { visible: true, availability: 'unknown', workerReport: 'unknown', localRecord: 'unknown', employerReceipt: 'unverified' } }])
+    const html = renderToStaticMarkup(<SessionFocusPanel sessionId="session_1" />)
+    expect(html).toContain('System recorded a submission')
+    expect(html).toContain('Not verified')
+    expect(html).toContain('Unknown')
+    expect(html).toContain('Confirm and start fresh fill for review')
+    expect(html.indexOf('System recorded a submission')).toBeLessThan(html.indexOf('Other'))
+    expect(html).not.toContain('submission_verified')
+  })
+
+  it.each([
+    undefined,
+    { visible: false, availability: 'unknown', workerReport: 'unknown', localRecord: 'unknown', employerReceipt: 'unverified' },
+    { visible: true, availability: 'unknown', workerReport: 'unknown', localRecord: 'unknown', employerReceipt: 'unverified' },
+    { visible: true, availability: 'unavailable', workerReport: 'unknown', localRecord: 'unknown', employerReceipt: 'unverified' },
+    { visible: true, availability: 'available', workerReport: 'submitted', localRecord: 'recorded', employerReceipt: 'confirmed' },
+  ])('does not present a raw submitted claim as confirmed with incomplete evidence', submissionEvidence => {
+    installSession([{ ...task('submitted', 'submission_verified'), submissionEvidence }])
+    const html = renderToStaticMarkup(<SessionFocusPanel sessionId="session_1" />)
+    expect(html).toContain('Unknown')
+    expect(html).not.toContain('submission_verified')
+    expect(html).not.toContain('submitted')
+    expect(html).not.toContain('System recorded a submission')
+  })
+
+  it('keeps an unrelated status when the old checkpoint claims submission', () => {
+    installSession([task('failed', 'submission_verified')])
+    const html = renderToStaticMarkup(<SessionFocusPanel sessionId="session_1" />)
+    expect(html).toContain('failed')
+    expect(html).not.toContain('submission_verified')
+    expect(html).toContain('Unknown')
   })
 
   it.each([
