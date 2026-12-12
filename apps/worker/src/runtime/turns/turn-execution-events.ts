@@ -1,6 +1,5 @@
 import type { RepositoryJsonValue } from "@jobcopilot/agent-protocol"
 import { randomUUID } from "node:crypto"
-
 import { signalWasInterrupted } from "../interrupt/registry.js"
 import type { FinalResponse } from "../finalizer.js"
 import { toRepositoryJson, type JobSourceProofCompletion, type TurnEngineItemPhase, type TurnEngineItemStatus, type TurnEngineItemType } from "./turn-engine-types.js"
@@ -12,30 +11,33 @@ import { isSessionPauseRequestedError } from "../session-gate.js"
 import { projectWaitCallCompletionPayload } from "./turn-execution-wait-event-projection.js"
 import { DEPENDENCY_WAIT_BATCH_REJECTION_ITEM_KEY, DEPENDENCY_WAIT_BATCH_REJECTION_MARKER } from "./dependency-wait-batch-rejection.js"
 import { consumeScoutJobSourceProof } from "../tools/job-source-proof.js"
+import { createAgendaContextEventBinder } from "./turn-agenda-context-binding.js"
 
 type BatchAppendEntryBase = { correlationId: string; itemId: string | null; payload: unknown; key: string }
 export type BatchAppendEntry = (BatchAppendEntryBase & { type: typeof STEERING_MARKER_EVENT_TYPE; actor?: "system" })
   | (BatchAppendEntryBase & { type: string; actor?: never })
-
 export type PersistedToolExecutionReceipt = Readonly<{ toolCallId: string; toolName: string; input: RepositoryJsonValue
   callItem: Readonly<{ id: string; revision: number }>; resultItem: Readonly<{ id: string; revision: number }>
   result: Readonly<{ status: TurnEngineToolResult["status"]; output: RepositoryJsonValue; errorCode: string | null }> }>
-
 export class TurnExecutionEventWriter {
   private causationId: string | null = null
   private readonly key: string
+  private readonly contextBinder: ReturnType<typeof createAgendaContextEventBinder>
 
-  constructor(private readonly options: TurnExecutionOptions) { this.key = executionKey(options.identity) }
+  constructor(private readonly options: TurnExecutionOptions) { this.key = executionKey(options.identity); this.contextBinder = createAgendaContextEventBinder(options.identity) }
 
   seedCausationId(id: string): void { if (!id.trim()) throw new Error("event_causation_id_invalid"); this.causationId = id }
+  bindAgendaStepContext(context: Parameters<ReturnType<typeof createAgendaContextEventBinder>["bind"]>[0], enabled: boolean): void { this.contextBinder.bind(context, enabled) }
 
   async append(type: string, correlationId: string, itemId: string | null, payload: unknown, key: string): Promise<string> {
     const id = this.id(`event:${key}`)
     const causationId = this.causationId
     const mappedType = this.options.lifecycle?.mapEventType?.(type) ?? ownerEventType(this.options.identity.kind, type)
     const safePayload = type === "item.completed" ? projectWaitCallCompletionPayload(payload, itemId) : toRepositoryJson(payload)
-    const event = await this.options.store.appendEvent({ identity: this.options.identity, id, itemId, type: mappedType, correlationId, causationId,
-      idempotencyKey: `${this.key}:event:${key}`, payload: safePayload })
+    const input = { identity: this.options.identity, id, itemId, type: mappedType, correlationId, causationId,
+      idempotencyKey: `${this.key}:event:${key}`, payload: safePayload }
+    this.contextBinder.attach(input, mappedType)
+    const event = await this.options.store.appendEvent(input)
     this.causationId = event.id
     await this.notify({ id: event.id, type: mappedType, itemId, correlationId, causationId, payload: safePayload })
     return event.id
@@ -65,7 +67,6 @@ export class TurnExecutionEventWriter {
     }
     return ids
   }
-
   async startItem(input: { id: string; stepId: string | null; type: TurnEngineItemType; phase: TurnEngineItemPhase; content: unknown; now: Date }): Promise<ExecutionItemHandle> {
     const item = await this.options.store.createItem({ identity: this.options.identity, itemId: input.id, stepId: input.stepId, type: input.type, status: "started", phase: input.phase, content: toRepositoryJson(input.content), now: input.now })
     await this.append("item.started", input.stepId ?? this.options.identity.turnId, item.id, { itemId: item.id, type: input.type, phase: input.phase }, `item-started:${item.id}`)
