@@ -3,8 +3,14 @@ import { handoffDurableSubagentWaitWithGraph } from "./durable-subagent-wait-han
 import { taskGraphItemId, taskGraphProposalKey } from "./task-graph-snapshot.js"
 
 type Row = Record<string, unknown>
+type QueryKind = "select" | "insert" | "update" | "delete" | "other"
 type StoredEvent = { type: string; itemId: string; taskId: string; idempotencyKey: string; payload: Row }
 type Result<T> = { rows: T[]; rowCount: number }
+
+function queryKind(sql: string): QueryKind {
+  const operation = /^(SELECT|INSERT|UPDATE|DELETE)\b/i.exec(sql.trimStart())?.[1]?.toLowerCase()
+  return operation === "select" || operation === "insert" || operation === "update" || operation === "delete" ? operation : "other"
+}
 
 const now = new Date("2026-12-12T12:00:00.000Z")
 const leaseExpiresAt = new Date("2026-12-12T12:05:00.000Z")
@@ -66,7 +72,7 @@ class FaithfulHandoffPg {
     queueCasMissingPredicates: [] as string[][],
     queueCasBindingsMatch: [] as boolean[],
     handoffOrder: [] as string[],
-    unhandledQueries: [] as string[],
+    unhandledQueryKinds: [] as QueryKind[],
   }
 
   state: FixtureState = {
@@ -91,7 +97,7 @@ class FaithfulHandoffPg {
       && sql.includes('turn."status" AS "turnStatus"')) {
       return result([this.parentTaskRow()])
     }
-    if (sql.includes('FROM "agent_wait_conditions" AS wait JOIN "agent_steps" AS step')
+    if (sql.startsWith('SELECT wait."id"') && sql.includes('FROM "agent_wait_conditions" AS wait JOIN "agent_steps" AS step')
       && sql.includes('wait."consumedAt" IS NULL')) {
       return result([this.waitRow()])
     }
@@ -228,7 +234,7 @@ class FaithfulHandoffPg {
       })
       return result([], 1)
     }
-    this.observations.unhandledQueries.push(sql.replace(/\s+/g, " ").trim().slice(0, 180))
+    this.observations.unhandledQueryKinds.push(queryKind(sql))
     throw new Error("unhandled_repro_query")
   }
 
@@ -279,7 +285,7 @@ describe("immediate durable wait TaskGraph transition", () => {
       "graph-read:running", `wait-status:${waitStatus}`, "task-status:waiting", "graph-event:task.waiting",
       "graph-read:waiting", "task-status:queued", "dispatch", "graph-event:task.queued",
     ])
-    expect(db.observations.unhandledQueries).toEqual([])
+    expect(db.observations.unhandledQueryKinds).toEqual([])
     expect(db.state).toMatchObject({
       taskStatus: "queued", taskLeaseOwner: null, taskLeaseExpiry: null,
       waitStatus, waitSuspended: true, graphRevision: 3, outboxWrites: 3,
