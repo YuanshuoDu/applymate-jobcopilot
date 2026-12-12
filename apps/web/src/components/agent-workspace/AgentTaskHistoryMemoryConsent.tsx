@@ -1,6 +1,6 @@
 'use client'
 
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { useI18n } from '@/lib/i18n'
 
 const ENDPOINT = '/api/me/agent-task-history-memory'
@@ -15,7 +15,9 @@ type Copy = {
   revocation: string
   loading: string
   loadFailed: string
-  saveFailed: string
+  saveUnconfirmed: string
+  readBackConfirmed: string
+  readBackDifferent: string
   conflict: string
   versionExhausted: string
   saved: string
@@ -28,7 +30,9 @@ const EN: Copy = {
   revocation: 'This setting is off by default. Turning it off stops new Sessions from receiving memory permission. A Session that already pinned a choice keeps it; information already sent to an AI provider cannot be recalled.',
   loading: 'Loading your saved choice…',
   loadFailed: 'Could not load your saved choice. The control stays disabled and your saved setting is unchanged. Refresh and try again.',
-  saveFailed: 'Could not save this choice. Your saved setting was not changed.',
+  saveUnconfirmed: 'Could not confirm the saved choice. Refresh before changing it again.',
+  readBackConfirmed: 'The current saved choice has been confirmed.',
+  readBackDifferent: 'The server saved a different choice. Review the setting shown.',
   conflict: 'This choice changed in another tab. The latest saved choice is shown; review it before changing it again.',
   versionExhausted: 'This setting can no longer be changed. The latest saved choice is shown.',
   saved: 'Your choice has been saved.',
@@ -41,7 +45,9 @@ const ZH: Copy = {
   revocation: '此设置默认关闭。关闭后新会话不会获得使用记忆的许可；已固定选择的会话会保留该选择，已发送给 AI 服务商的信息无法撤回。',
   loading: '正在读取已保存的选择…',
   loadFailed: '无法读取已保存的选择。控件已禁用，已保存的设置不会更改。请刷新后重试。',
-  saveFailed: '无法保存此选择，已保存的设置未更改。',
+  saveUnconfirmed: '无法确认保存结果。请刷新后再更改。',
+  readBackConfirmed: '已确认服务器当前保存的选择。',
+  readBackDifferent: '服务器保存的是另一项选择，请确认当前显示的设置。',
   conflict: '此选择已在另一个标签页中更改。现已显示最新保存的选择；如需更改，请先确认后再操作。',
   versionExhausted: '此设置已无法继续更改。现已显示最新保存的选择。',
   saved: '选择已保存。',
@@ -53,8 +59,9 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 export function parseAgentTaskHistoryMemoryConsent(value: unknown): ConsentSnapshot | null {
   if (!isRecord(value) || typeof value.enabled !== 'boolean') return null
-  if (!Number.isSafeInteger(value.version) || (value.version as number) < 0) return null
-  return { enabled: value.enabled, version: value.version as number }
+  if (typeof value.version !== 'number' || !Number.isSafeInteger(value.version)
+    || value.version < 0 || value.version > MAX_CONSENT_VERSION) return null
+  return { enabled: value.enabled, version: value.version }
 }
 
 type SaveResponse =
@@ -80,68 +87,89 @@ function canChangeConsent(consent: ConsentSnapshot | null): consent is ConsentSn
   return consent !== null && consent.version < MAX_CONSENT_VERSION
 }
 
+const saveFeedback = { saved: 'saved', conflict: 'conflict', 'version-exhausted': 'versionExhausted' } as const
+type Feedback = typeof saveFeedback[keyof typeof saveFeedback] | 'loadFailed' | 'saveUnconfirmed' | 'readBackConfirmed' | 'readBackDifferent'
+type Phase = 'loading' | 'ready' | 'saving' | 'unavailable'
+
+async function readSavedConsent(): Promise<ConsentSnapshot> {
+  const response = await fetch(ENDPOINT, { cache: 'no-store' })
+  const current = parseAgentTaskHistoryMemoryConsent(await response.json().catch(() => null))
+  if (response.status !== 200 || !current) throw new Error('invalid consent read')
+  return current
+}
+
+async function saveConsent(enabled: boolean, version: number): Promise<SaveResponse> {
+  const response = await fetch(ENDPOINT, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(agentTaskHistoryMemoryConsentRequestBody(enabled, version)),
+  })
+  const result = parseAgentTaskHistoryMemorySaveResponse(response.status, await response.json().catch(() => null))
+  if (result.kind === 'invalid' || result.consent.version <= version) return { kind: 'invalid' }
+  if (result.kind === 'saved' && (result.consent.enabled !== enabled || result.consent.version !== version + 1)) return { kind: 'invalid' }
+  if (result.kind === 'version-exhausted' && result.consent.version !== MAX_CONSENT_VERSION) return { kind: 'invalid' }
+  return result
+}
+
 export function AgentTaskHistoryMemoryConsent() {
   const { lang } = useI18n()
   const copy = lang === 'zh' ? ZH : EN
   const [consent, setConsent] = useState<ConsentSnapshot | null>(null)
-  const [loading, setLoading] = useState(true)
-  const [saving, setSaving] = useState(false)
-  const [error, setError] = useState<string | null>(null)
-  const [notice, setNotice] = useState<string | null>(null)
+  const [phase, setPhase] = useState<Phase>('loading')
+  const [feedback, setFeedback] = useState<Feedback | null>(null)
+  const active = useRef<{ writableVersion: number | null } | null>(null)
 
   useEffect(() => {
-    let cancelled = false
-    async function load() {
-      try {
-        const response = await fetch(ENDPOINT, { cache: 'no-store' })
-        const payload: unknown = await response.json().catch(() => null)
-        if (!response.ok) throw new Error('load failed')
-        const savedChoice = parseAgentTaskHistoryMemoryConsent(payload)
-        if (!savedChoice) throw new Error('invalid response')
-        if (!cancelled) setConsent(savedChoice)
-      } catch {
-        if (!cancelled) setError(copy.loadFailed)
-      } finally {
-        if (!cancelled) setLoading(false)
-      }
-    }
-    void load()
-    return () => { cancelled = true }
-  }, [copy])
+    const scope = { writableVersion: null as number | null }
+    active.current = scope
+    setPhase('loading')
+    setFeedback(null)
+    void readSavedConsent().then(current => {
+      if (active.current !== scope) return
+      scope.writableVersion = current.version
+      setConsent(current)
+      setPhase('ready')
+    }).catch(() => {
+      if (active.current !== scope) return
+      setFeedback('loadFailed')
+      setPhase('unavailable')
+    })
+    return () => { active.current = null }
+  }, [])
 
   async function saveChoice(enabled: boolean) {
-    if (!canChangeConsent(consent) || saving) return
-    setSaving(true)
-    setError(null)
-    setNotice(null)
-    try {
-      const response = await fetch(ENDPOINT, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(agentTaskHistoryMemoryConsentRequestBody(enabled, consent.version)),
-      })
-      const payload: unknown = await response.json().catch(() => null)
-      const result = parseAgentTaskHistoryMemorySaveResponse(response.status, payload)
-      if (result.kind === 'invalid') throw new Error('save failed')
+    const scope = active.current
+    if (!scope || !canChangeConsent(consent) || scope.writableVersion !== consent.version) return
+    scope.writableVersion = null
+    setPhase('saving')
+    setFeedback(null)
+
+    const result = await saveConsent(enabled, consent.version).catch((): SaveResponse => ({ kind: 'invalid' }))
+    if (active.current !== scope) return
+    if (result.kind !== 'invalid') {
+      scope.writableVersion = result.consent.version
       setConsent(result.consent)
-      if (result.kind === 'conflict') {
-        setNotice(copy.conflict)
-        return
-      }
-      if (result.kind === 'version-exhausted') {
-        setError(copy.versionExhausted)
-        return
-      }
-      if (!response.ok) throw new Error('save failed')
-      setNotice(copy.saved)
-    } catch {
-      setError(copy.saveFailed)
-    } finally {
-      setSaving(false)
+      setFeedback(saveFeedback[result.kind])
+      setPhase('ready')
+      return
     }
+
+    const current = await readSavedConsent().catch(() => null)
+    if (active.current !== scope) return
+    if (!current || current.version <= consent.version) {
+      setFeedback('saveUnconfirmed')
+      setPhase('unavailable')
+      return
+    }
+    scope.writableVersion = current.version
+    setConsent(current)
+    setFeedback(current.enabled === enabled ? 'readBackConfirmed' : 'readBackDifferent')
+    setPhase('ready')
   }
 
-  const canChange = canChangeConsent(consent) && !loading && !saving
+  const canChange = phase === 'ready' && canChangeConsent(consent)
+  const message = phase === 'loading' ? copy.loading : feedback ? copy[feedback] : null
+  const error = feedback === 'loadFailed' || feedback === 'saveUnconfirmed' || feedback === 'versionExhausted'
 
   return (
     <section aria-label={copy.title} style={{ margin: '0 10px 10px', padding: 10, border: '1px solid var(--border)', borderRadius: 8, background: 'var(--bg)' }}>
@@ -162,9 +190,9 @@ export function AgentTaskHistoryMemoryConsent() {
       <p style={{ margin: '7px 0 0', fontSize: 10, lineHeight: 1.45, color: 'var(--text-muted)' }}>{copy.description}</p>
       <p style={{ margin: '6px 0 0', fontSize: 10, lineHeight: 1.45, color: 'var(--text-muted)' }}>{copy.permission}</p>
       <p style={{ margin: '6px 0 0', fontSize: 10, lineHeight: 1.45, color: 'var(--text-muted)' }}>{copy.revocation}</p>
-      {(loading || error || notice) && (
+      {message && (
         <div aria-live="polite" role={error ? 'alert' : 'status'} style={{ marginTop: 6, fontSize: 10, lineHeight: 1.4, color: error ? 'var(--c-danger)' : 'var(--text-muted)' }}>
-          {loading ? copy.loading : error ?? notice}
+          {message}
         </div>
       )}
     </section>

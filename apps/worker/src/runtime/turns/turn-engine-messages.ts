@@ -8,6 +8,7 @@ import { buildRootHistoryPlanningInstruction } from "./root-history-planning-gui
 import { buildTaskGraphRecoveryInstruction } from "./task-graph-recovery-guidance.js"
 import { buildTaskGraphExecutionFailureInstruction } from "./task-graph-execution-failure-guidance.js"
 import { buildTaskGraphObjectiveProgressInstruction } from "./task-graph-objective-progress-guidance.js"
+import { buildTaskGraphObjectiveFailureInstruction } from "./task-graph-objective-failure-guidance.js"
 import { buildTurnEngineSteeringGuidance } from "./turn-engine-steering-guidance.js"
 
 const SAFE_TOOL_NAME = /^[a-z][a-z0-9_.-]{0,63}$/i
@@ -170,12 +171,16 @@ function discoveryQueryFootprintInstruction(context: StepContext, isCurrentRootS
 function messagesForRequest(context: StepContext, tools: readonly unknown[], freshSteering: boolean | undefined, rootTaskId: string, agenda?: CognitiveAgendaContext, isCurrentRootStep = false): ModelMessage[] {
   const messages = contextToModelMessages(context)
   if (agenda) messages.push(cognitiveAgendaDataMessage(agenda))
+  const recoveryInstruction = buildTaskGraphRecoveryInstruction(context, tools, rootTaskId)
+  const failureGuidance = freshSteering || context.hasUnresolvedConsumedSteer === true ? null
+    : buildTaskGraphObjectiveFailureInstruction(context, tools, rootTaskId, isCurrentRootStep, recoveryInstruction !== null)
   const instructions = [buildTurnEngineSteeringGuidance(context, tools, freshSteering, isCurrentRootStep),
     agenda ? cognitiveAgendaInstruction() : null,
     taskGraphReviewConflictInstruction(context, tools, isCurrentRootStep),
     discoveryQueryFootprintInstruction(context, isCurrentRootStep),
     buildTaskGraphObjectiveProgressInstruction(context, tools, isCurrentRootStep),
-    buildTaskGraphRecoveryInstruction(context, tools, rootTaskId),
+    failureGuidance,
+    recoveryInstruction,
     buildTaskGraphExecutionFailureInstruction(context, tools),
     buildRootHistoryPlanningInstruction(context, tools), clarificationInstruction(context, tools),
     toolFailureInstruction(context)]

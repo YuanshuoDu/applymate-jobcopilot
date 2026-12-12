@@ -28,6 +28,9 @@ type ClientOptions = {
   failFence?: "session" | "turn" | "parent" | "step"
   sessionLockWait?: () => Promise<void>
   expireDuringSessionLockWait?: "turn" | "parent"
+  rootLeaseOwner?: string | null
+  rootLeaseExpired?: boolean
+  rootInterrupted?: boolean
 }
 
 const empty: QueryResult = { rows: [], rowCount: 0 }
@@ -153,17 +156,29 @@ function fakeClient(options: ClientOptions = {}) {
       if (sql.startsWith('SELECT "id" FROM "agent_turns"')) {
         return options.failFence === "turn" ? empty : { rows: [{ id: identity.turnId }], rowCount: 1 }
       }
+      if (sql.startsWith('SELECT session."id" FROM "agent_sessions"')) return { rows: [{ id: identity.sessionId }], rowCount: 1 }
       if (sql.startsWith('SELECT task.*, session."userId" AS "userId"')) {
-        return options.failFence === "parent" ? empty : { rows: [{ id: identity.parentTaskId }], rowCount: 1 }
+        const owner = options.rootLeaseOwner === undefined ? scope.parentLeaseOwner : options.rootLeaseOwner
+        const expected = values[5]
+        const expiredPrior = values[7] === true && owner !== null && owner !== expected && options.rootLeaseExpired === true
+        return options.failFence === "parent" || options.rootInterrupted === true
+          || (owner !== expected && !expiredPrior)
+          ? empty : { rows: [{ id: identity.parentTaskId }], rowCount: 1 }
       }
       if (sql.startsWith('SELECT "id" FROM "agent_steps"')) {
         return options.failFence === "step" ? empty : { rows: [{ id: scope.stepId }], rowCount: 1 }
       }
       if (sql.startsWith("WITH wall_clock AS MATERIALIZED")) {
+        const owner = options.rootLeaseOwner === undefined ? scope.parentLeaseOwner : options.rootLeaseOwner
+        const expected = values[7]
+        const expired = options.rootLeaseExpired === true
+          || (wallClockAfterSessionLockWait && options.expireDuringSessionLockWait === "parent")
+        const ownerHasValidLease = owner === expected && !expired
+        const expiredPriorLeaseIsAllowed = values[9] === true && owner !== null && expired
         return {
           rows: [{
             turnLeaseValid: !(wallClockAfterSessionLockWait && options.expireDuringSessionLockWait === "turn"),
-            parentLeaseValid: !(wallClockAfterSessionLockWait && options.expireDuringSessionLockWait === "parent"),
+            parentLeaseValid: ownerHasValidLease || expiredPriorLeaseIsAllowed,
           }],
           rowCount: 1,
         }
@@ -175,6 +190,7 @@ function fakeClient(options: ClientOptions = {}) {
       if (sql.startsWith('SELECT task."id", task."status"')) {
         return { rows: options.taskRows ?? [validTaskRow()], rowCount: (options.taskRows ?? [validTaskRow()]).length }
       }
+      if (sql.includes('AS "eligible", plan.*')) return { rows: [{ eligible: false, id: null }], rowCount: 1 }
       if (sql.startsWith('SELECT event."type", event."itemId", event."taskId", event."idempotencyKey", event."payload"')) {
         const rows = options.events ?? []
         return { rows, rowCount: rows.length }
@@ -572,17 +588,18 @@ describe("TaskGraph PostgreSQL state loading", () => {
     expect(turn?.values).toEqual(["turn-1", "session-1", "user-1", "root-1", "turn-owner", 3])
     const parent = fake.calls.find(call => call.sql.startsWith('SELECT task.*, session."userId" AS "userId"'))
     expect(parent?.sql).toContain('task."rootTaskId" = $4 AND session."userId" = $5')
-    expect(parent?.sql).toContain('task."leaseOwner" = $6 AND task."attemptCount" = $7')
-    expect(parent?.sql).not.toContain('task."leaseExpiresAt"')
-    expect(parent?.values).toEqual(["root-1", "session-1", "turn-1", "root-1", "user-1", "parent-owner", 2])
+    expect(parent?.sql).toContain('task."leaseOwner" = $6 OR ($8::boolean AND task."leaseOwner" IS NOT NULL')
+    expect(parent?.sql).toContain('task."leaseExpiresAt" <= clock_timestamp()')
+    expect(parent?.sql).toContain('task."interruptRequestedAt" IS NULL')
+    expect(parent?.values).toEqual(["root-1", "session-1", "turn-1", "root-1", "user-1", "parent-owner", 2, false])
     const step = fake.calls.find(call => call.sql.startsWith('SELECT "id" FROM "agent_steps"'))
     expect(step?.values).toEqual(["step-1", "turn-1", "session-1", "root-1"])
     const leases = fake.calls.find(call => call.sql.startsWith("WITH wall_clock AS MATERIALIZED"))
     expect(leases?.sql).toContain("clock_timestamp()")
     expect(leases?.sql).not.toContain("CURRENT_TIMESTAMP")
     expect(leases?.sql).toContain('turn."leaseOwnerId" = $5 AND turn."leaseVersion" = $6')
-    expect(leases?.sql).toContain('task."leaseOwner" = $8 AND task."attemptCount" = $9')
-    expect(leases?.values).toEqual(["turn-1", "session-1", "user-1", "root-1", "turn-owner", 3, "root-1", "parent-owner", 2])
+    expect(leases?.sql).toContain('task."leaseOwner" = $8 OR $10::boolean')
+    expect(leases?.values).toEqual(["turn-1", "session-1", "user-1", "root-1", "turn-owner", 3, "root-1", "parent-owner", 2, false])
     expect(fake.calls.indexOf(leases!)).toBeGreaterThan(fake.calls.indexOf(step!))
 
     const item = fake.calls.find(call => call.sql.startsWith('SELECT item."id"'))
@@ -881,5 +898,44 @@ describe("TaskGraph PostgreSQL state loading", () => {
     const fake = fakeClient()
     await expect(lockTaskGraphScope(fake.client, { ...scope, parentTaskId: "child-1" })).rejects.toThrow("task_graph_scope_invalid")
     expect(fake.calls).toHaveLength(0)
+  })
+
+  it("allows only an expired prior Root lease while proving a committed pre-model Objective Step", async () => {
+    const resumeScope = { ...scope, parentLeaseOwner: scope.turnLeaseOwner, parentAttemptCount: 1 }
+    const expired = fakeClient({ rootLeaseOwner: "previous-worker", rootLeaseExpired: true })
+    await expect(lockTaskGraphScope(expired.client, resumeScope, true, { allowExpiredPriorRootLease: true })).resolves.toMatchObject({ id: "root-1" })
+    const parent = expired.calls.find(call => call.sql.startsWith('SELECT task.*, session."userId" AS "userId"'))
+    expect(parent?.values).toEqual(["root-1", "session-1", "turn-1", "root-1", "user-1", "turn-owner", 1, true])
+    const lease = expired.calls.find(call => call.sql.startsWith("WITH wall_clock AS MATERIALIZED"))
+    expect(lease?.sql).toContain('task."leaseOwner" IS NOT NULL AND task."leaseExpiresAt" <= wall_clock."at"')
+    expect(lease?.values.at(-1)).toBe(true)
+    expect(expired.calls.some(call => call.sql.startsWith('SELECT session."id" FROM "agent_sessions"'))).toBe(true)
+
+    const strict = fakeClient({ rootLeaseOwner: "previous-worker", rootLeaseExpired: true })
+    await expect(lockTaskGraphScope(strict.client, resumeScope, true)).rejects.toThrow("task_graph_parent_fenced")
+    const sameOwnerExpired = fakeClient({ rootLeaseOwner: "turn-owner", rootLeaseExpired: true })
+    await expect(lockTaskGraphScope(sameOwnerExpired.client, resumeScope, true, { allowExpiredPriorRootLease: true }))
+      .resolves.toMatchObject({ id: "root-1" })
+    const sameOwnerStrict = fakeClient({ rootLeaseOwner: "turn-owner", rootLeaseExpired: true })
+    await expect(lockTaskGraphScope(sameOwnerStrict.client, resumeScope, true)).rejects.toThrow("task_graph_parent_fenced")
+    const active = fakeClient({ rootLeaseOwner: "previous-worker", rootLeaseExpired: false })
+    await expect(lockTaskGraphScope(active.client, resumeScope, true, { allowExpiredPriorRootLease: true }))
+      .rejects.toThrow("task_graph_parent_fenced")
+    expect(active.calls.some(call => call.sql.startsWith("WITH wall_clock AS MATERIALIZED"))).toBe(false)
+    const interrupted = fakeClient({ rootLeaseOwner: "previous-worker", rootLeaseExpired: true, rootInterrupted: true })
+    await expect(lockTaskGraphScope(interrupted.client, resumeScope, true, { allowExpiredPriorRootLease: true }))
+      .rejects.toThrow("task_graph_parent_fenced")
+    for (const invalid of [
+      { ...resumeScope, parentAttemptCount: 2 }, { ...resumeScope, parentLeaseOwner: "another-owner" },
+    ]) {
+      const rejected = fakeClient({ rootLeaseOwner: "previous-worker", rootLeaseExpired: true })
+      await expect(lockTaskGraphScope(rejected.client, invalid, true, { allowExpiredPriorRootLease: true }))
+        .rejects.toThrow("task_graph_scope_invalid")
+      expect(rejected.calls).toHaveLength(0)
+    }
+    const nonWork = fakeClient({ rootLeaseOwner: "previous-worker", rootLeaseExpired: true })
+    await expect(lockTaskGraphScope(nonWork.client, resumeScope, false, { allowExpiredPriorRootLease: true }))
+      .rejects.toThrow("task_graph_scope_invalid")
+    expect(nonWork.calls).toHaveLength(0)
   })
 })

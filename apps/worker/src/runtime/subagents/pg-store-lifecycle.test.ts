@@ -5,11 +5,13 @@ import { interruptSubtree, interruptTree, interruptTurn, prepareTaskGraphFinish,
 import * as taskGraphLifecycle from "./task-graph-pg-lifecycle.js"
 import * as taskGraphState from "./task-graph-pg-state.js"
 import * as taskGraphVerification from "./task-graph-pg-verification.js"
+import * as scoutDependencies from "./task-graph-pg-completed-dependency-verification.js"
+import * as locationBinding from "./task-graph-analyst-location-binding.js"
 import * as scheduledPrepareVerification from "./scheduled-prepare-task-graph-verification.js"
 import * as scheduledGateVerification from "./pg-scheduled-task-graph-gate-verification.js"
 import type { PgSubagentPool } from "./types.js"
 import { TASK_GRAPH_ITEM_TYPE, TASK_GRAPH_SNAPSHOT_VERSION, taskGraphItemId, taskGraphLifecycleKey, taskGraphProposalKey } from "./task-graph-snapshot.js"
-import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION } from "../planning/task-graph-verification.js"
+import { evaluateTaskGraphVerification, TASK_GRAPH_VERIFICATION_EVIDENCE_SCHEMA_VERSION, TASK_GRAPH_VERIFICATION_SCHEMA_VERSION } from "../planning/task-graph-verification.js"
 import { TASK_GRAPH_TEMPLATES } from "./task-graph-template-definitions.js"
 import { parseTaskGraphVerificationReport, taskGraphVerificationReportMatchesStatus } from "./task-graph-command-port.js"
 import { parseScheduledAuditTaskEnvelope, SCHEDULED_AUDIT_ROLE, SCHEDULED_AUDIT_TASK_TYPE, SCHEDULED_AUDIT_TEMPLATE_ID } from "./scheduled-audit-contract.js"
@@ -611,6 +613,77 @@ describe("subagent PostgreSQL lifecycle helpers", () => {
       expect(result.result).toBeNull()
       expect(prepare).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ type: "task.retrying" }))
     } finally { prepare.mockRestore() }
+  })
+
+  it.each([
+    ["selected city", "selected-job", "bound", "completed", undefined],
+    ["other city", "other-job", "bound", "failed", "task_graph_verification_failed"],
+    ["missing required authority", "selected-job", "invalid", "failed", "task_graph_verification_unverified"],
+    ["stale graph", "selected-job", "bound", "failed", "task_graph_verification_unverified"],
+    ["ordinary Analyst", "other-job", "absent", "completed", undefined],
+  ] as const)("finishes a membership-valid %s with the correct location outcome", async (label, jobId, kind, status, failureReason) => {
+    const seed = typedFailureGraph("analyst")
+    const analyst = { ...seed.node, dependsOn: ["scout"], depth: 2, verification: {
+      schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "analyst" as const,
+      criteria: [{ id: "membership", check: { kind: "findings_from_scout_dependency" as const, dependencyNodeKey: "scout" } },
+        { id: "findings", check: { kind: "finding_count_gte" as const, minimum: 1 } }],
+    } }
+    const scout = { ...typedFailureGraph("scout").node, taskId: "scout-task", depth: 1 }
+    const graph = { ...seed.graph, snapshot: { schemaVersion: TASK_GRAPH_SNAPSHOT_VERSION, nodes: [scout, analyst] } }
+    const staleGraph = label === "stale graph"
+    const loaded = { item: { id: graph.itemId, revision: graph.expectedRevision - Number(staleGraph) }, snapshot: graph.snapshot,
+      state: { revision: graph.expectedRevision } }
+    const scoutBinding = { nodeKey: "scout", taskId: "scout-task", attemptCount: 1, nodeDigest: "a".repeat(64),
+      resultDigest: "b".repeat(64), evidenceDigest: "c".repeat(64), reportDigest: "d".repeat(64) }
+    const candidates = ["selected-job", "other-job"].map(id => ({ jobId: id, evidenceIds: [`read:job:${id}`] }))
+    const sourceProjection = { schemaVersion: TASK_GRAPH_VERIFICATION_EVIDENCE_SCHEMA_VERSION, role: "scout" as const,
+      candidates, evidenceIds: candidates.flatMap(candidate => candidate.evidenceIds) }
+    const proof: scoutDependencies.TaskGraphCompletedDependencyProof = { bindings: [scoutBinding], projections: new Map([["scout", sourceProjection]]),
+      jobDescriptionWitnesses: new Map(), scoutLocationCandidatesByNodeKey: new Map([["scout", candidates.map(candidate => ({
+        ...candidate, locationEvidenceStatus: "verified" as const, observedLocation: candidate.jobId === "selected-job" ? "dublin" : "berlin",
+      }))]]) }
+    const findings = [{ jobId, score: 8, evidenceIds: [`read:job:${jobId}`] }]
+    const projection = { schemaVersion: TASK_GRAPH_VERIFICATION_EVIDENCE_SCHEMA_VERSION, role: "analyst" as const,
+      findings, evidenceIds: findings[0]!.evidenceIds }
+    const structuredResult = { schemaVersion: "agent-harness.v2.subagent.result", role: "analyst", status: "completed",
+      findings, evidence: [{ id: `read:job:${jobId}`, kind: "job", ref: jobId, source: "jobs.get" }], summary: "Analysis" }
+    const evaluation = evaluateTaskGraphVerification(analyst.verification, projection, proof.projections)
+    expect(evaluation.status).toBe("passed")
+    const report = { verifierVersion: taskGraphVerification.TASK_GRAPH_VERIFIER_VERSION, ...evaluation,
+      evidenceDigest: "e".repeat(64), resultDigest: taskGraphVerification.taskGraphResultDigest(structuredResult) }
+    const prepare = vi.spyOn(taskGraphLifecycle, "prepareGraphTransition").mockResolvedValue(graph as never)
+    const readGraph = vi.spyOn(taskGraphState, "loadTaskGraph").mockResolvedValue(loaded as never)
+    const readBinding = vi.spyOn(locationBinding, "readObjectiveAnalystLocationPlanBinding").mockResolvedValue(kind === "bound"
+      ? { kind, binding: { answer: { selectedLocation: "dublin" }, scout: scoutBinding } as locationBinding.ObjectiveAnalystLocationBinding }
+      : { kind })
+    const readScout = vi.spyOn(scoutDependencies, "verifyCompletedScoutDependencies").mockResolvedValue(proof)
+    const verify = vi.spyOn(taskGraphVerification, "verifyTaskGraphNodeEvidence").mockResolvedValue({
+      report, evaluation, verified: true, projection, structuredResult,
+    })
+    try {
+      const client = { query: vi.fn() } as never
+      const result = await prepareTaskGraphFinish(client, { taskId: analyst.taskId, sessionId: graph.scope.sessionId,
+        attemptCount: 2, status: "completed", retry: false, result: { status: "completed", structuredResult },
+        taskRole: "analyst", taskType: "job_analysis" })
+      expect(result.status).toBe(status)
+      expect(result.failureReason).toBe(failureReason)
+      expect(readGraph).toHaveBeenCalledWith(client, graph.scope, true)
+      if (staleGraph) {
+        expect(readBinding).not.toHaveBeenCalled()
+        expect(readScout).not.toHaveBeenCalled()
+      } else {
+        expect(readBinding).toHaveBeenCalledWith(client, graph.scope, loaded, analyst)
+        expect(readScout).toHaveBeenCalledWith(client, graph.scope, graph.snapshot, analyst,
+          ...(kind === "bound" ? [{ expectedLocationBinding: scoutBinding }] : []))
+      }
+      const persisted = (result.result as Record<string, unknown>).taskGraphVerificationReport
+      expect(JSON.stringify(persisted)).not.toMatch(/dublin|berlin|selectedLocation|scoutLocationCandidatesByNodeKey/)
+      expect(parseTaskGraphVerificationReport(persisted, ["membership", "findings"])).toMatchObject({
+        status: status === "completed" ? "passed" : failureReason === "task_graph_verification_unverified" ? "unverified" : "failed",
+      })
+      if (failureReason) expect(prepare).toHaveBeenLastCalledWith(client, expect.objectContaining({ type: "task.failed", failureReason }))
+      else expect(persisted).toEqual({ ...report, dependencyBindings: [scoutBinding] })
+    } finally { prepare.mockRestore(); readGraph.mockRestore(); readBinding.mockRestore(); readScout.mockRestore(); verify.mockRestore() }
   })
 
   it("preserves JSON-text finalText when persisting a completed typed TaskGraph result", async () => {
