@@ -1,8 +1,12 @@
+import { OBJECTIVE_VERIFIED_SHORTLIST_EVENT_TYPE } from "@jobcopilot/agent-protocol"
+
 import { isPrivateNativeVerificationEventType } from "./stream-redaction"
 
 const PRIVATE_EVENT_TYPES = new Set([
+  OBJECTIVE_VERIFIED_SHORTLIST_EVENT_TYPE,
   "agent.plan.reconciliation",
   "agent.plan.clarification",
+  "agent.plan.objective_location_question",
   "agent.plan.denial_checkpoint",
   "agent.plan.scheduled_prepare_binding",
   "agent.plan.discovery_persona_snapshot",

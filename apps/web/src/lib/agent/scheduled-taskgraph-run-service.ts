@@ -15,8 +15,8 @@ import { gateDecisionsFromOutput, parseGateDecisions, restoreGateOutput, schedul
   scheduledTaskGraphPipelineStageOrder as stageOrder, type ScheduledTaskGraphGateDecisions } from "./scheduled-taskgraph-gate-choice-evidence"
 import type { PipelineCtx } from "./pipeline-context"
 import type { PipelineCheckpointState } from "./types"
-import { assertScheduledTaskGraphAnalyzeCheckpointSourcesCurrent, scheduledSourceChangeTaskClaims }
-  from "./scheduled-taskgraph-source-change-task-cleanup"
+import { assertScheduledTaskGraphAnalyzeCheckpointSourcesCurrent, isSafeEmptyScheduledAnalyzeCheckpoint,
+  scheduledSourceChangeTaskClaims } from "./scheduled-taskgraph-source-change-task-cleanup"
 import { isAnalyzeSourceChangedError } from "./stages/analyze-model-input"
 
 export { isScheduledPrepareChoiceWaitId, validateScheduledPrepareWaitIdentity }
@@ -202,7 +202,7 @@ export async function runScheduledTaskGraphAnalyzeOnly(input: ScheduledTaskGraph
         try { await assertScheduledTaskGraphAnalyzeCheckpointSourcesCurrent(tx, input.context, checkpoint) }
         catch (error) {
           if (isAnalyzeSourceChangedError(error)
-            && !sourceChangeClaimsMatchCurrentCandidates(error, checkpoint, owner.userId, input.ownedJobs)) {
+            && !sourceChangeClaimsMatchCurrentCandidates(error, checkpoint, owner, continuationKey, claimToken, input.ownedJobs)) {
             throw new AgentExecutionCancelledError()
           }
           throw error
@@ -219,13 +219,16 @@ export async function runScheduledTaskGraphAnalyzeOnly(input: ScheduledTaskGraph
 function record(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null
 }
-function sourceChangeClaimsMatchCurrentCandidates(error: unknown, state: unknown, userId: string, jobs: readonly Job[]): boolean {
+function sourceChangeClaimsMatchCurrentCandidates(error: unknown, state: unknown, owner: ScheduledTaskGraphPipelineOwner,
+  continuationKey: string, claimToken: string, jobs: readonly Job[]): boolean {
   const claims = scheduledSourceChangeTaskClaims(error, state), candidates = new Set<string>()
-  if (!claims?.length) return false
+  if (claims === null) return false
   for (const job of jobs) {
-    if (job.userId !== userId || !validId(job.id) || candidates.has(job.id)) return false
+    if (job.userId !== owner.userId || !validId(job.id) || candidates.has(job.id)) return false
     candidates.add(job.id)
   }
+  if (claims.length === 0) return candidates.size === 0 && isSafeEmptyScheduledAnalyzeCheckpoint(state)
+    && scheduledTaskGraphClaimMatches(state, continuationKey, owner, claimToken)
   return claims.every(claim => candidates.has(claim.jobId))
 }
 function validId(value: unknown): value is string {

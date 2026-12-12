@@ -6,6 +6,7 @@ const mocks = vi.hoisted(() => ({
   requireAuth: vi.fn(),
   sessionFindFirst: vi.fn(),
   sessionUpdate: vi.fn(),
+  sessionUpdateMany: vi.fn(),
   approvalFindFirst: vi.fn(),
   approvalUpdateMany: vi.fn(),
   approvalCreate: vi.fn(),
@@ -15,6 +16,8 @@ const mocks = vi.hoisted(() => ({
   transaction: vi.fn(),
   queryRaw: vi.fn(),
   resolveLegacyApproval: vi.fn(),
+  resolveWorkbenchApprovalAtRevision: vi.fn(),
+  verifyWorkbenchSubmitReplay: vi.fn(),
   validateLegacyReceipt: vi.fn(),
   validatePendingApprovalReceipt: vi.fn(),
   consumeLegacyReceipt: vi.fn(),
@@ -52,7 +55,7 @@ vi.mock("@/lib/api-helpers", () => ({
 vi.mock("@/lib/db", () => ({
   db: {
     $transaction: mocks.transaction,
-    agentSession: { findFirst: mocks.sessionFindFirst, update: mocks.sessionUpdate },
+    agentSession: { findFirst: mocks.sessionFindFirst, update: mocks.sessionUpdate, updateMany: mocks.sessionUpdateMany },
     agentApproval: { findFirst: mocks.approvalFindFirst, updateMany: mocks.approvalUpdateMany, create: mocks.approvalCreate },
     agentTurn: { update: mocks.agentTurnUpdate, findFirst: mocks.agentTurnFindFirst, updateMany: mocks.agentTurnUpdateMany },
     agentAutomation: {
@@ -91,7 +94,12 @@ vi.mock("@/lib/agent/approval/legacy-receipt", () => ({
   consumeLegacyReceipt: mocks.consumeLegacyReceipt,
   issueLegacyReceipt: mocks.issueLegacyReceipt,
   resolveLegacyApproval: mocks.resolveLegacyApproval,
+  resolveWorkbenchApprovalAtRevision: mocks.resolveWorkbenchApprovalAtRevision,
   validateLegacyReceipt: mocks.validateLegacyReceipt,
+}))
+vi.mock("@/lib/agent/approval/decision", async importOriginal => ({
+  ...(await importOriginal<typeof import("@/lib/agent/approval/decision")>()),
+  verifyWorkbenchSubmitReplay: mocks.verifyWorkbenchSubmitReplay,
 }))
 vi.mock("@/lib/agent/approval/store", () => ({
   validatePendingApprovalReceipt: mocks.validatePendingApprovalReceipt,
@@ -154,6 +162,7 @@ describe("agent session actions API", () => {
     mocks.requireAuth.mockReset()
     mocks.sessionFindFirst.mockReset()
     mocks.sessionUpdate.mockReset()
+    mocks.sessionUpdateMany.mockReset().mockResolvedValue({ count: 1 })
     mocks.approvalFindFirst.mockReset()
     mocks.approvalUpdateMany.mockReset()
     mocks.approvalCreate.mockReset()
@@ -163,6 +172,8 @@ describe("agent session actions API", () => {
     mocks.transaction.mockReset()
     mocks.queryRaw.mockReset()
     mocks.resolveLegacyApproval.mockReset()
+    mocks.resolveWorkbenchApprovalAtRevision.mockReset()
+    mocks.verifyWorkbenchSubmitReplay.mockReset().mockResolvedValue(false)
     mocks.validateLegacyReceipt.mockReset()
     mocks.validatePendingApprovalReceipt.mockReset().mockResolvedValue({})
     mocks.consumeLegacyReceipt.mockReset()
@@ -212,6 +223,7 @@ describe("agent session actions API", () => {
     mocks.approvalCreate.mockResolvedValue({ id: 'approval_review', type: 'confirm_tailored_resume', title: 'Confirm tailored resume', body: 'Review it', impact: {}, payload: {}, status: 'pending' })
     mocks.agentTurnUpdate.mockResolvedValue({})
     mocks.resolveLegacyApproval.mockResolvedValue(undefined)
+    mocks.resolveWorkbenchApprovalAtRevision.mockResolvedValue(canonicalResolution("approved"))
     mocks.validateLegacyReceipt.mockResolvedValue({})
     mocks.consumeLegacyReceipt.mockResolvedValue({ approvalId: "approval_1", reservationId: null, consumedAt: new Date() })
     mocks.issueLegacyReceipt.mockResolvedValue({
@@ -568,7 +580,7 @@ describe("agent session actions API", () => {
     expect(mocks.transcriptCreate).toHaveBeenCalledWith(expect.objectContaining({
       data: expect.objectContaining({ type: "application_queued", title: "Submission queued" }),
     }))
-    expect(mocks.sessionUpdate).toHaveBeenCalledWith({ where: { id: "session_1" }, data: { status: "running", completedAt: null } })
+    expect(mocks.sessionUpdateMany).toHaveBeenCalledWith({ where: { id: "session_1", userId: "user_1", status: { notIn: ["aborted", "archived"] } }, data: { status: "running", completedAt: null } })
     expect(mocks.consumeLegacyReceipt).not.toHaveBeenCalled()
   })
 
@@ -637,7 +649,7 @@ describe("agent session actions API", () => {
       mocks.transcriptCreate.mockRejectedValueOnce(new Error("transcript store unavailable"))
     } else {
       mocks.transcriptCreate.mockResolvedValueOnce(queuedEvent)
-      mocks.sessionUpdate.mockRejectedValueOnce(new Error("session store unavailable"))
+      mocks.sessionUpdateMany.mockRejectedValueOnce(new Error("session store unavailable"))
     }
 
     const res = await callPost(postRequest({
@@ -1031,5 +1043,94 @@ describe("agent session actions API", () => {
 
     expect(res.status).toBe(404)
     expect(mocks.transcriptCreate).not.toHaveBeenCalled()
+  })
+
+  it("routes the exact Workbench submit approval through nonce-fenced queue dispatch", async () => {
+    const approval = approvalRecord({ type: "submit_application", taskId: "task_1", scopeHash: "scope_hash", nonceHash: "nonce_hash",
+      payload: { applicationTaskId: "task_1", jobId: "job_1" } })
+    mocks.approvalFindFirst.mockResolvedValueOnce(approval)
+    mocks.jobFindFirst.mockResolvedValueOnce({ url: "https://jobs.example/apply" })
+    mocks.queueAutonomousApplication.mockResolvedValueOnce({ taskId: "submit_task_1" })
+
+    const res = await callPost(postRequest({ type: "approval_response", approvalId: "approval_1", decision: "approved", receiptNonce: "nonce_1", expectedTurnId: "turn_1", expectedRevision: 7 }) as never, ctx)
+
+    expect(res.status).toBe(200)
+    await expect(res.json()).resolves.toMatchObject({ queued: true, taskId: "submit_task_1", duplicate: false })
+    expect(mocks.resolveWorkbenchApprovalAtRevision).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+      approval, userId: "user_1", sessionId: "session_1", expectedTurnId: "turn_1", expectedRevision: 7, decision: "approved", nonce: "nonce_1",
+    }))
+    expect(mocks.resolveLegacyApproval).not.toHaveBeenCalled()
+    expect(mocks.sessionUpdateMany).toHaveBeenCalledWith({
+      where: { id: "session_1", userId: "user_1", status: { notIn: ["aborted", "archived"] } },
+      data: { status: "running", completedAt: null },
+    })
+    expect(mocks.queueAutonomousApplication).toHaveBeenCalledWith(expect.objectContaining({
+      approvalId: "approval_1", receiptNonce: "nonce_1", applicationTaskId: "task_1", sessionId: "session_1",
+    }))
+  })
+
+  it("keeps an aborted session closed after the submit was durably queued", async () => {
+    mocks.approvalFindFirst.mockResolvedValueOnce(approvalRecord({ type: "submit_application", taskId: "task_1", scopeHash: "scope_hash", nonceHash: "nonce_hash",
+      payload: { applicationTaskId: "task_1", jobId: "job_1" } }))
+    mocks.jobFindFirst.mockResolvedValueOnce({ url: "https://jobs.example/apply" })
+    mocks.queueAutonomousApplication.mockResolvedValueOnce({ taskId: "submit_task_1" })
+    mocks.sessionUpdateMany.mockResolvedValueOnce({ count: 0 })
+
+    const res = await callPost(postRequest({ type: "approval_response", approvalId: "approval_1", decision: "approved", receiptNonce: "nonce_1", expectedTurnId: "turn_1", expectedRevision: 7 }) as never, ctx)
+
+    expect(res.status).toBe(200)
+    await expect(res.json()).resolves.toMatchObject({ queued: true, taskId: "submit_task_1" })
+    expect(mocks.sessionUpdateMany).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ userId: "user_1", status: { notIn: ["aborted", "archived"] } }) }))
+  })
+
+  it("does not report a generic Broker duplicate as queued submission success", async () => {
+    mocks.approvalFindFirst.mockResolvedValueOnce(approvalRecord({ type: "submit_application", turnId: "turn_1", scopeHash: "scope_hash", nonceHash: "nonce_hash" }))
+    mocks.resolveWorkbenchApprovalAtRevision.mockResolvedValueOnce(canonicalResolution("approved", "duplicate"))
+
+    const res = await callPost(postRequest({ type: "approval_response", approvalId: "approval_1", decision: "approved", receiptNonce: "nonce_1", expectedTurnId: "turn_1", expectedRevision: 7 }) as never, ctx)
+
+    expect(res.status).toBe(202)
+    await expect(res.json()).resolves.toMatchObject({ disposition: "approved", duplicate: true })
+    expect(mocks.queueAutonomousApplication).not.toHaveBeenCalled()
+  })
+
+  it("rejects a stale Workbench Turn selection before deciding or queueing", async () => {
+    mocks.approvalFindFirst.mockResolvedValueOnce(approvalRecord({ type: "submit_application", turnId: "turn_1" }))
+
+    const res = await callPost(postRequest({ type: "approval_response", approvalId: "approval_1", decision: "approved", receiptNonce: "nonce_1", expectedTurnId: "turn_old", expectedRevision: 7 }) as never, ctx)
+
+    expect(res.status).toBe(409)
+    expect(mocks.resolveWorkbenchApprovalAtRevision).not.toHaveBeenCalled()
+    expect(mocks.queueAutonomousApplication).not.toHaveBeenCalled()
+  })
+
+  it("replays only a witnessed submit decision with its original nonce", async () => {
+    const nonceHash = await hashApprovalNonce("nonce_1")
+    mocks.approvalFindFirst.mockReset()
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({ payload: { applicationTaskId: "task_1", jobId: "job_1" }, nonceHash })
+    mocks.verifyWorkbenchSubmitReplay.mockResolvedValueOnce(true)
+    mocks.queueAutonomousApplication.mockResolvedValueOnce({ taskId: "submit_task_1" })
+
+    const res = await callPost(postRequest({ type: "approval_response", approvalId: "approval_1", decision: "approved", receiptNonce: "nonce_1", expectedTurnId: "turn_1", expectedRevision: 7 }) as never, ctx)
+
+    expect(res.status).toBe(200)
+    await expect(res.json()).resolves.toMatchObject({ queued: true, taskId: "submit_task_1", duplicate: true })
+    expect(mocks.verifyWorkbenchSubmitReplay).toHaveBeenCalledWith(expect.anything(), {
+      sessionId: "session_1", userId: "user_1", approvalId: "approval_1", nonce: "nonce_1", turnId: "turn_1", expectedRevision: 7,
+    })
+    expect(mocks.queueAutonomousApplication).toHaveBeenCalledWith(expect.objectContaining({ approvalId: "approval_1", receiptNonce: "nonce_1", replayOnly: true }))
+    expect(mocks.resolveWorkbenchApprovalAtRevision).not.toHaveBeenCalled()
+  })
+
+  it("does not use a pending-approval replay fallback when the durable command witness is absent", async () => {
+    mocks.approvalFindFirst.mockResolvedValueOnce(null)
+    mocks.verifyWorkbenchSubmitReplay.mockResolvedValueOnce(false)
+
+    const res = await callPost(postRequest({ type: "approval_response", approvalId: "approval_1", decision: "approved", receiptNonce: "nonce_1", expectedTurnId: "turn_1", expectedRevision: 7 }) as never, ctx)
+
+    expect(res.status).toBe(409)
+    expect(mocks.approvalFindFirst).toHaveBeenCalledTimes(1)
+    expect(mocks.queueAutonomousApplication).not.toHaveBeenCalled()
   })
 })
