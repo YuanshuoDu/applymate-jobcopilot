@@ -864,8 +864,11 @@ describe("agent.plan tool executor", () => {
     expect(tool.description).toContain("After two failed repairs, only a consumed newer user steer/follow_up or newly verified relevant dependency evidence permits another attempt")
     expect(tool.description).toContain("renaming or rewording is not progress, and a retry is not verification success")
     expect(tool.description).toContain("If agent.plan returns task_graph_repair_retry_exhausted, do not repeat that proposal")
-    expect(tool.description).toContain("zero-based in that exact rejected call's nodes and each repairOf.criterionIds")
-    expect(tool.description).toContain("nothing from that call was applied")
+    expect(tool.description).toContain("nodeIndex points into that exact rejected call's nodes and criterionIndexes point into that node's repairOf.criterionIds")
+    expect(tool.description).toContain("Both are zero-based")
+    expect(tool.description).toContain("Nothing from that call was applied")
+    expect(tool.description).toContain("diagnostic only and grant no approval, proof, or scheduling authority")
+    expect(tool.description).toContain("refresh the current graph and evidence")
     expect(tool.description).toContain("An unlisted item is neither approved nor proved runnable")
   })
 
