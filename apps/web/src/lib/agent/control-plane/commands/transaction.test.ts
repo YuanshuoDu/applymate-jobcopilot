@@ -1,10 +1,12 @@
-import { describe, expect, it, vi } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, SELECTED_JOB_BATCH_PREPARATION_INTENT, VERIFIED_SHORTLIST_SELECTION_SCHEMA } from "@jobcopilot/agent-protocol"
 
 import { acceptInputFacts, assertExpectedTurn, commandEventKey, createRootTurn, fallbackDisposition, lockOpenSession, type CommandTransaction } from "./transaction"
 import { activeTurnChanged } from "./errors"
 
 describe("Agent command transaction helpers", () => {
+  afterEach(() => vi.unstubAllEnvs())
+
   it("uses stable command event keys and original delivery for fallback idempotency", () => {
     expect(commandEventKey("client-1")).toBe("agent-command:client-1")
     expect(fallbackDisposition({ id: "input", targetTurnId: "turn", delivery: "follow_up", acceptedSequence: BigInt(1) }, "follow_up")).toBe("queued_follow_up")
@@ -82,6 +84,24 @@ describe("Agent command transaction helpers", () => {
     expect(outboxData.aggregateId).not.toBe("turn_1")
   })
 
+  it("persists only the server-owned Root budget snapshot on a new command Turn", async () => {
+    vi.stubEnv("AGENT_ROOT_MAX_OUTPUT_TOKENS", "128")
+    const agentTurn = { create: vi.fn().mockResolvedValue({ id: "turn_budget" }) }
+    const agentOutbox = { create: vi.fn().mockResolvedValue({}) }
+    const command = { sessionId: "session_1", userId: "owner_1", clientMessageId: "client_budget", source: "user" as const }
+
+    await createRootTurn(
+      { agentTurn, agentOutbox } as unknown as CommandTransaction,
+      command,
+      [{ type: "text", text: "Requested maxOutputTokens=5" }],
+    )
+
+    expect(agentTurn.create.mock.calls[0]?.[0]?.data).toMatchObject({
+      userId: "owner_1", sessionId: "session_1", budgetSnapshot: { limits: { maxOutputTokens: 128 } },
+    })
+    expect(agentTurn.create.mock.calls[0]?.[0]?.data).not.toHaveProperty("input.budgetSnapshot")
+  })
+
   it("persists a server-owned intent only when the caller explicitly supplies one", async () => {
     const agentTurn = { create: vi.fn().mockResolvedValue({ id: "turn_intent" }) }
     const agentOutbox = { create: vi.fn().mockResolvedValue({}) }
@@ -116,6 +136,82 @@ describe("Agent command transaction helpers", () => {
       aggregateId: command.sessionId,
       idempotencyKey: "turn-dispatch:turn_objective",
     }))
+  })
+
+  it("rejects an automation country injection without a persisted retry predecessor", async () => {
+    const sponsorshipTargetCountry = {
+      schemaVersion: "agent-harness.v2.objective-sponsorship-target-country.v1",
+      countryCode: "IE",
+    } as const
+    const agentTurn = { create: vi.fn() }
+    const agentOutbox = { create: vi.fn() }
+    const tx = { agentTurn, agentOutbox } as unknown as CommandTransaction
+    const command = { sessionId: "session_1", userId: "user_1", clientMessageId: "client_automation_country", source: "automation" as const }
+
+    await expect(createRootTurn(tx, command, [{ type: "text", text: "Find eligible roles" }], "Find eligible roles", undefined,
+      OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, undefined, undefined, sponsorshipTargetCountry))
+      .rejects.toThrow("objective_sponsorship_target_country_turn_binding_invalid")
+
+    expect(agentTurn.create).not.toHaveBeenCalled()
+    expect(agentOutbox.create).not.toHaveBeenCalled()
+  })
+
+  it("rejects an automation retry country when the exact owner-scoped predecessor is missing", async () => {
+    const sponsorshipTargetCountry = {
+      schemaVersion: "agent-harness.v2.objective-sponsorship-target-country.v1",
+      countryCode: "IE",
+    } as const
+    const findFirst = vi.fn().mockResolvedValue(null)
+    const agentTurn = { findFirst, create: vi.fn() }
+    const agentOutbox = { create: vi.fn() }
+    const tx = { agentTurn, agentOutbox } as unknown as CommandTransaction
+    const command = {
+      sessionId: "session_1", userId: "user_1", clientMessageId: "client_automation_country_missing",
+      source: "automation" as const, targetTurnId: "turn_predecessor",
+    }
+
+    await expect(createRootTurn(tx, command, [{ type: "text", text: "Find eligible roles" }], "Find eligible roles", undefined,
+      OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, undefined, undefined, sponsorshipTargetCountry))
+      .rejects.toThrow("objective_sponsorship_target_country_turn_binding_invalid")
+
+    expect(findFirst).toHaveBeenCalledWith({
+      where: { id: "turn_predecessor", sessionId: "session_1", userId: "user_1" },
+      select: { input: true },
+    })
+    expect(agentTurn.create).not.toHaveBeenCalled()
+    expect(agentOutbox.create).not.toHaveBeenCalled()
+  })
+
+  it("rejects an automation retry country that differs from its owner-scoped predecessor input", async () => {
+    const sponsorshipTargetCountry = {
+      schemaVersion: "agent-harness.v2.objective-sponsorship-target-country.v1",
+      countryCode: "IE",
+    } as const
+    const predecessorInput = {
+      goal: "Find eligible roles",
+      content: [{ type: "text", text: "Find eligible roles" }],
+      intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT,
+      sponsorshipTargetCountry: { ...sponsorshipTargetCountry, countryCode: "US" },
+    }
+    const findFirst = vi.fn().mockResolvedValue({ input: predecessorInput })
+    const agentTurn = { findFirst, create: vi.fn() }
+    const agentOutbox = { create: vi.fn() }
+    const tx = { agentTurn, agentOutbox } as unknown as CommandTransaction
+    const command = {
+      sessionId: "session_1", userId: "user_1", clientMessageId: "client_automation_country_mismatch",
+      source: "automation" as const, targetTurnId: "turn_predecessor",
+    }
+
+    await expect(createRootTurn(tx, command, [{ type: "text", text: "Find eligible roles" }], "Find eligible roles", undefined,
+      OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, undefined, undefined, sponsorshipTargetCountry))
+      .rejects.toThrow("objective_sponsorship_target_country_turn_binding_invalid")
+
+    expect(findFirst).toHaveBeenCalledWith({
+      where: { id: "turn_predecessor", sessionId: "session_1", userId: "user_1" },
+      select: { input: true },
+    })
+    expect(agentTurn.create).not.toHaveBeenCalled()
+    expect(agentOutbox.create).not.toHaveBeenCalled()
   })
 
   it("marks only the exact user batch intent and verified binding as canonical", async () => {

@@ -10,6 +10,9 @@ describe("Root output-budget failure copy", () => {
   ] as const)("explains %s without suggesting an automatic replay", (code, english, chinese) => {
     expect(rootOutputBudgetFailureText(code, "en")).toContain(english)
     expect(rootOutputBudgetFailureText(code, "zh")).toContain(chinese)
+    expect(rootOutputBudgetFailureText(code, "en")).toContain("This model attempt stopped")
+    expect(rootOutputBudgetFailureText(code, "en")).not.toContain("This Turn stopped before model output")
+    expect(rootOutputBudgetFailureText(code, "zh")).toContain("本次模型尝试")
     expect(rootOutputBudgetFailureText(code, "en")).toMatch(/not automatically replayed|No automatic retry/)
   })
 

@@ -2,7 +2,7 @@ import { Buffer } from "node:buffer"
 import { describe, expect, it } from "vitest"
 import { digestNativeVerificationValue } from "../subagents/native-verification-contract.js"
 import {
-  resolveRootTaskObjective, resolveRootTaskVerificationRequirements, rootTaskObjectiveDigest,
+  resolveRootTaskObjective, resolveRootTaskSponsorshipTargetCountry, resolveRootTaskVerificationRequirements, rootTaskObjectiveDigest,
 } from "./root-task-objective.js"
 
 const objectiveRequirements = (minimum = 3) => ({
@@ -273,4 +273,8 @@ describe("canonical Turn verification requirements", () => {
       goal, criteria: ["Keep prose intent"], criteriaValid: true, turnGoalConflict: false,
     })
   })
+  it("preserves the sponsorship country resolver export", () => {
+    expect(resolveRootTaskSponsorshipTargetCountry({ goal: "Find roles" })).toEqual({ status: "absent" })
+  })
+
 })

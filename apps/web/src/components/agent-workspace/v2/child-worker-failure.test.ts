@@ -1,7 +1,41 @@
 import { describe, expect, it } from "vitest"
-import { childWorkerFailureText, projectChildWorkerFailure } from "./child-worker-failure"
+import { childWorkerFailureText, projectChildWorkerFailure, projectTaskWorkerFailure } from "./child-worker-failure"
+
+const failedScout = {
+  taskId: "scout-1",
+  sessionId: "session-1",
+  expectedSessionId: "session-1",
+  rootTaskId: "root-1",
+  parentTaskId: "root-1",
+  role: "scout",
+  taskType: "scout.read",
+  status: "failed",
+  reason: "output_budget_exhausted",
+}
 
 describe("child worker failure projection", () => {
+  it("explains an exact shared-output budget denial in both child views", () => {
+    const failure = projectChildWorkerFailure(failedScout.status, failedScout.reason)
+    expect(failure).toBe("shared_output_budget_insufficient")
+    expect(projectTaskWorkerFailure(failedScout)).toEqual({ childFailure: failure })
+    expect(childWorkerFailureText("shared_output_budget_insufficient", "en"))
+      .toBe("The child task stopped because there was not enough shared output budget for its next model call.")
+    expect(childWorkerFailureText("shared_output_budget_insufficient", "zh"))
+      .toBe("共享输出预算的可用额度不足，子任务无法继续调用模型。")
+  })
+
+  it("keeps the existing fallback for unscoped, non-failed, and decorated budget reasons", () => {
+    expect(projectTaskWorkerFailure({ ...failedScout, expectedSessionId: "other-session" })).toEqual({})
+    for (const status of ["queued", "running", "retrying", "completed", "interrupted"]) {
+      expect(projectChildWorkerFailure(status, failedScout.reason)).toBeUndefined()
+      expect(projectTaskWorkerFailure({ ...failedScout, status })).toEqual({})
+    }
+    for (const reason of [" output_budget_exhausted", "output_budget_exhausted:private", "budget_exhausted"]) {
+      expect(projectChildWorkerFailure(failedScout.status, reason)).toBeUndefined()
+      expect(projectTaskWorkerFailure({ ...failedScout, reason })).toEqual({})
+    }
+  })
+
   it("maps only exact failed deadline and verification reasons", () => {
     expect(projectChildWorkerFailure("failed", "task_graph_child_deadline_exceeded")).toBe("deadline_exceeded")
     expect(projectChildWorkerFailure("failed", "task_graph_verification_failed")).toBe("verification_failed")

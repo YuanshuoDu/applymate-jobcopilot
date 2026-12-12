@@ -30,8 +30,12 @@ import { ToolExecutionError, type RuntimeToolDefinition, type ToolExecutionConte
 import { createAskUserTool } from "../tools/ask-user.js"
 import { createTaskGraphPlanningTool } from "../tools/planning-executors.js"
 import type { TaskGraphCommandPort, TaskGraphCurrentState, TaskGraphScheduleReceipt } from "../subagents/task-graph-command-port.js"
-import { TASK_GRAPH_VERIFIER_VERSION } from "../subagents/task-graph-pg-verification.js"
+import { TASK_GRAPH_VERIFIER_VERSION, taskGraphResultDigest } from "../subagents/task-graph-pg-verification.js"
 import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION } from "../planning/task-graph-verification.js"
+import { ROLE_RESULT_SCHEMA } from "../subagents/role-results.js"
+import { SCOUT_SHARED_OUTPUT_BUDGET_DENIAL } from "../subagents/scout-shared-output-budget-denial.js"
+import { TASK_GRAPH_SNAPSHOT_VERSION, type StoredTaskGraphNode } from "../subagents/task-graph-snapshot.js"
+import type { GraphTaskRow, LoadedGraph } from "../subagents/task-graph-pg-state.js"
 import { createUsageAwareModelAdapter } from "./usage-aware-model.js"
 import type { HarnessRequestAdmissionDiagnostic } from "../harness-model-admission.js"
 import type { WorkerUsageAuthorization, WorkerUsageAuthorizationInput, WorkerUsageSettlementInput } from "../../queue/ai-usage-bridge.js"
@@ -49,7 +53,8 @@ import type { HydrationScope } from "../context/steering-reconciliation-context.
 import { STEERING_RECONCILIATION_BLOCKER, STEERING_RECONCILIATION_FEEDBACK } from "../subagents/steering-reconciliation-contract.js"
 import { steeringReconciliationRecoveryError } from "./turn-execution-completion-gate.js"
 import { applyCompletionRecovery, FINAL_EVIDENCE_RECOVERY_FEEDBACK, tagTaskGraphRepairRecovery, TASK_GRAPH_RECOVERY_REVISION } from "./completion-recovery-context.js"
-import { TASK_GRAPH_DENIAL_CHECKPOINT_SCHEMA, type TaskGraphDenialCheckpoint } from "./task-graph-terminal-assessment.js"
+import { TASK_GRAPH_DENIAL_CHECKPOINT_SCHEMA, buildTaskGraphDenialCheckpoint, gateReport, projectVerifiedCompletedTaskIds,
+  taskGraphDenialCheckpointFromDecision, type TaskGraphDenialCheckpoint } from "./task-graph-terminal-assessment.js"
 import { TurnStateRefreshRetryError } from "./turn-execution-question.js"
 import { TURN_SCHEDULED_GATE_CHOICE_SCHEMA, turnScheduledGateChoiceWaitId } from "./turn-question-gate-choice-contract.js"
 import { SCHEDULED_PIPELINE_RECOVERY_STEP_PROFILE_KEY, scheduledPipelineRecoveryStepMarker,
@@ -75,6 +80,67 @@ function checkpointedTaskGraphDenial(checkpoint: TaskGraphDenialCheckpoint) {
   const denial = { ok: false as const, blocker: "task_graph_verification_unverified", feedback: `${taskGraphFeedbackLead} issue=verification_report nodeOrdinal=1 criterionOrdinal=1 status=unverified reasonCode=canonical_evidence_missing repair=missing` }
   Object.defineProperty(denial, TASK_GRAPH_DENIAL_CHECKPOINT, { value: checkpoint })
   return denial
+}
+const mixedScoutRootTaskId = "root-1"
+const mixedScoutCriteria = [{ id: "criterion-a", check: { kind: "candidate_count_gte" as const, minimum: 1 } }]
+const mixedScoutRegistration = {
+  role: "scout", taskType: "job_discovery", expectedOutputSchema: { schemaVersion: ROLE_RESULT_SCHEMA, role: "scout" },
+  allowedActions: ["jobs.discover"],
+} as const satisfies NonNullable<StoredTaskGraphNode["registeredScoutEnvelope"]>
+function mixedScoutTaskGraph(input: Readonly<{ revision?: number; attempt?: number; malformed?: boolean }> = {}): LoadedGraph {
+  const node = (key: string, taskId: string, registered = false): StoredTaskGraphNode => ({
+    key, taskId, templateId: "scout", goal: "Find current evidence", successCriteria: ["Find a current candidate"],
+    dependsOn: [], depth: 1, verificationDisposition: "typed",
+    verification: { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "scout", criteria: mixedScoutCriteria },
+    ...(registered ? { registeredScoutEnvelope: mixedScoutRegistration } : {}),
+  })
+  const verifiedNode = node("verified-scout", "task-verified-scout")
+  const deniedNode = node("budget-scout", "task-budget-scout", true)
+  const siblingResult = {
+    schemaVersion: ROLE_RESULT_SCHEMA, role: "scout", status: "completed",
+    candidates: [{ jobId: "job-1", source: "fixture", url: null, evidenceIds: ["read:job:job-1"] }],
+    evidence: [{ id: "read:job:job-1", kind: "job", ref: "job-1", source: "fixture" }], summary: "Verified search results",
+  }
+  const siblingReport = {
+    verifierVersion: TASK_GRAPH_VERIFIER_VERSION, status: "passed", reasonCode: "criteria_met",
+    criteria: [{ criterionId: "criterion-a", status: "passed", reasonCode: "criteria_met" }],
+    evidenceDigest: "a".repeat(64), resultDigest: taskGraphResultDigest(siblingResult),
+  }
+  const deniedReport = {
+    verifierVersion: TASK_GRAPH_VERIFIER_VERSION, status: "unverified", reasonCode: "result_invalid",
+    criteria: [{ criterionId: "criterion-a", status: "unverified", reasonCode: "result_invalid" }], evidenceDigest: null, resultDigest: null,
+  }
+  const failedResult = {
+    status: "failed", stepCount: input.malformed ? -1 : 1, toolCallCount: 0, finalItemId: null,
+    taskGraphVerificationReport: deniedReport,
+  }
+  const tasks = new Map<string, GraphTaskRow>([
+    [verifiedNode.taskId, { id: verifiedNode.taskId, status: "completed", role: "scout", taskType: "job_discovery", failureReason: null,
+      result: { structuredResult: siblingResult, taskGraphVerificationReport: siblingReport } }],
+    [deniedNode.taskId, { id: deniedNode.taskId, status: "failed", role: "scout", taskType: "job_discovery", attemptCount: input.attempt ?? 2,
+      failureReason: SCOUT_SHARED_OUTPUT_BUDGET_DENIAL, result: failedResult }],
+  ])
+  return {
+    rootTaskId: mixedScoutRootTaskId,
+    snapshot: { schemaVersion: TASK_GRAPH_SNAPSHOT_VERSION, nodes: [verifiedNode, deniedNode] },
+    item: { id: "task-graph:root-1", revision: input.revision ?? 7, content: {}, createdAt: new Date(1) }, state: null, tasks,
+  }
+}
+function verifiedMixedScoutTaskIds(graph: LoadedGraph): ReadonlySet<string> {
+  const reports = new Map<string, { status: "passed" | "failed" | "unverified" }>()
+  for (const node of graph.snapshot?.nodes ?? []) {
+    const task = graph.tasks.get(node.taskId)
+    const report = task && gateReport(node, task.result, task.role)
+    if (report) reports.set(node.taskId, report)
+  }
+  return projectVerifiedCompletedTaskIds(reports, graph.tasks)
+}
+function assessedMixedScoutDenial(graph: LoadedGraph) {
+  const checkpoint = buildTaskGraphDenialCheckpoint(graph, mixedScoutRootTaskId)
+  const decision = checkpoint ? checkpointedTaskGraphDenial(checkpoint) : {
+    ok: false as const, blocker: "task_graph_verification_unverified", feedback: taskGraphFeedbackLead,
+  }
+  return { decision, checkpoint: taskGraphDenialCheckpointFromDecision(decision, mixedScoutRootTaskId) }
 }
 const nativeSemanticFailure: NativeVerificationFeedback = {
   controlTaskId: "private-control-id", targetTaskId: "private-target-id", disposition: "failed",
@@ -508,6 +574,51 @@ function addSteeringInput(root: Fixture, alreadyConsumed = false): void {
       },
     },
   }
+}
+
+type MixedScoutGuardMutation = "stable" | "attempt" | "revision" | "malformed"
+async function runMixedScoutGuard(mutation: MixedScoutGuardMutation) {
+  const root = fixture(identity("turn", mixedScoutRootTaskId))
+  addSteeringInput(root)
+  root.options = { ...root.options, snapshot: { ...root.options.snapshot, businessRefs: [{ id: "job-1", kind: "job", ownerId: "user-1" }] } }
+  let graph = mixedScoutTaskGraph()
+  let contextBuilds = 0
+  const baseBuilder = root.options.contextBuilder
+  const contextBuilder: TurnExecutionOptions["contextBuilder"] = { build: async request => {
+      contextBuilds += 1
+      if (contextBuilds === 2) {
+        graph = mutation === "attempt" ? mixedScoutTaskGraph({ attempt: 3 })
+          : mutation === "revision" ? mixedScoutTaskGraph({ revision: 8 })
+            : mutation === "malformed" ? mixedScoutTaskGraph({ malformed: true }) : graph
+      }
+      const built = await baseBuilder.build(request)
+      return { ...built, taskGraphRevision: graph.item?.revision ?? 0, inputThroughSequence: 1n, consumedInputIds: ["steer-1"] }
+    } }
+  root.options = { ...root.options, contextBuilder }
+  const assessedCheckpoints: Array<TaskGraphDenialCheckpoint | null> = []
+  const verifiedSiblings: string[][] = []
+  const completionGate: NonNullable<TurnExecutionOptions["completionGate"]> = vi.fn(async () => {
+    const assessment = assessedMixedScoutDenial(graph)
+    assessedCheckpoints.push(assessment.checkpoint)
+    verifiedSiblings.push([...verifiedMixedScoutTaskIds(graph)])
+    return assessment.decision
+  })
+  const readVerifiedSiblings: string[][] = []
+  const read = vi.fn(async () => {
+    readVerifiedSiblings.push([...verifiedMixedScoutTaskIds(graph)])
+    return buildTaskGraphDenialCheckpoint(graph, mixedScoutRootTaskId)
+  })
+  Object.defineProperty(completionGate, READ_TASK_GRAPH_DENIAL_CHECKPOINT, { value: read })
+  const baseModel = root.options.model
+  root.options = { ...root.options, completionGate, budget: { maxSteps: 3 }, maxSteps: 3,
+    model: { ...baseModel, async *stream(request: HarnessModelRequest): AsyncGenerator<ModelStreamEvent> {
+      root.requests.push(request)
+      yield { type: "text_delta", text: `Candidate wording ${root.requests.length} still lacks the required proof.` }
+      yield { type: "completed", finishReason: "stop" }
+    } },
+  }
+  const result = await runTurnExecutionLoop(root.options)
+  return { root, result, completionGate, read, assessedCheckpoints, verifiedSiblings, readVerifiedSiblings }
 }
 
 describe("owner-agnostic turn execution loop", () => {
@@ -1958,6 +2069,172 @@ describe("owner-agnostic turn execution loop", () => {
     expect(appendExpectedRevisions).toEqual([4])
   })
 
+  it("carries same-revision unknown Objective guidance through native planning without replacing verified work", async () => {
+    const requirement = { id: "candidate-total", kind: "candidate_count_gte" as const, minimum: 1 }
+    const verification = { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "scout" as const,
+      criteria: [{ id: requirement.id, check: { kind: requirement.kind, minimum: requirement.minimum } }] }
+    const verifiedVerification = { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "scout" as const,
+      criteria: [{ id: "already-covered", check: { kind: "candidate_count_gte" as const, minimum: 1 } }] }
+    const verifiedReport = { verifierVersion: TASK_GRAPH_VERIFIER_VERSION, status: "passed" as const, reasonCode: "criteria_met" as const,
+      criteria: [{ criterionId: "already-covered", status: "passed" as const, reasonCode: "criteria_met" as const }],
+      evidenceDigest: "a".repeat(64), resultDigest: "b".repeat(64) }
+    const verifiedNode: TaskGraphCurrentState["nodes"][number] = {
+      key: "verified", templateId: "scout", goal: "Keep the accepted evidence", successCriteria: ["Preserve the verified result"],
+      dependsOn: [], taskId: "verified-task", status: "completed", readiness: "terminal", resultSummary: null, failureReason: null,
+      verificationCriterionIds: ["already-covered"], verification: verifiedVerification, verificationReport: verifiedReport,
+    }
+    const plannedNode: TaskGraphCurrentState["nodes"][number] = {
+      key: "candidate-total", templateId: "scout", goal: "Resolve candidate coverage with typed work", successCriteria: ["Return one typed candidate"],
+      dependsOn: [], taskId: "candidate-total-task", status: "queued", readiness: "ready", resultSummary: null, failureReason: null,
+      verificationCriterionIds: [requirement.id], verification,
+    }
+    const unknownGraph: TaskGraphCurrentState = { revision: 4, nodes: [verifiedNode] }
+    const plannedGraph: TaskGraphCurrentState = { revision: 5, nodes: [verifiedNode, plannedNode] }
+    const canonicalObservation = { kind: "canonical_objective_verification_requirements", trust: "external_untrusted",
+      source: "canonical_turn_objective", status: "valid", requirements: [requirement] }
+    const progressObservation = (revision: number, status: "unknown" | "active") => ({
+      schemaVersion: TASK_GRAPH_OBJECTIVE_PROGRESS_SCHEMA_VERSION, advisory: true, revision,
+      requirements: [{ ...requirement, status }],
+    })
+    const root = fixture(identity("turn", "root-1"), undefined, [
+      { id: "root-task-verification-requirements", content: canonicalObservation },
+      { id: TASK_GRAPH_OBJECTIVE_PROGRESS_OBSERVATION_ID, content: progressObservation(4, "unknown") },
+    ])
+    const goal = "Find software engineering roles in Dublin while preserving the original candidate constraints."
+    const goalBlock: StepContext["blocks"][number] = {
+      id: "goal:original", layer: "goal", role: "data", trust: "external_untrusted", source: "turn_goal", content: goal,
+    }
+    const baseBuilder = root.options.contextBuilder
+    let currentGraph = unknownGraph
+    const scheduleInputs: Parameters<TaskGraphCommandPort["appendAndSchedule"]>[0][] = []
+    const reconciliationOperations: Parameters<NonNullable<TaskGraphCommandPort["appendAndScheduleWithReconciliation"]>>[1][] = []
+    const scheduleReceipt: TaskGraphScheduleReceipt = { status: "accepted", revision: 5,
+      nodes: [{ key: plannedNode.key, taskId: plannedNode.taskId, status: "queued" }], readyTaskIds: [plannedNode.taskId] }
+    // Scripted in-memory port: exercise the revision-fenced interface without claiming a protected PostgreSQL witness.
+    const appendAndSchedule = vi.fn(async (input: Parameters<TaskGraphCommandPort["appendAndSchedule"]>[0]) => {
+      scheduleInputs.push(input)
+      if (input.proposal.expectedRevision !== currentGraph.revision) {
+        throw Object.assign(new Error("revision mismatch"), { code: "revision_mismatch", currentRevision: currentGraph.revision })
+      }
+      if (input.proposal.nodes.length !== 1 || input.proposal.nodes[0]?.key !== plannedNode.key
+        || input.replaceUnstarted !== undefined || input.replaceBranch !== undefined || input.replaceOperationalFailure !== undefined) {
+        throw Object.assign(new Error("plan must append only the targeted typed node"), { code: "task_graph_plan_not_append_only" })
+      }
+      currentGraph = plannedGraph
+      return scheduleReceipt
+    })
+    const commandPort: TaskGraphCommandPort = {
+      appendAndSchedule,
+      appendAndScheduleWithReconciliation: vi.fn(async (input, operation) => {
+        reconciliationOperations.push(operation)
+        if (input.proposal.expectedRevision !== currentGraph.revision || operation.expectedRevision !== currentGraph.revision) {
+          throw Object.assign(new Error("revision mismatch"), { code: "revision_mismatch", currentRevision: currentGraph.revision })
+        }
+        return appendAndSchedule(input)
+      }),
+      readCurrent: vi.fn(async () => currentGraph),
+    }
+    const planTool = createTaskGraphPlanningTool({
+      commandPort,
+      templates: { scout: { role: "scout", taskType: "job_discovery", allowedActions: ["jobs.search"] } },
+      verificationRequirements: { status: "valid", requirements: [requirement] },
+      turnLeaseOwner: "worker-1", turnLeaseVersion: 1, parentLeaseOwner: "worker-1", parentAttemptCount: () => 1,
+    })
+    const planProposal = { expectedRevision: 4, nodes: [{ key: plannedNode.key, templateId: "scout", goal: plannedNode.goal,
+      successCriteria: [...plannedNode.successCriteria], dependsOn: [], verification }] }
+    // No independent verification is staged in this fixture, so the scripted accepted plan cannot complete the Root.
+    const completionGate = vi.fn(async () => ({ ok: false as const, blocker: "task_graph_verification_unverified", feedback: "Independent verification remains pending." }))
+    const refreshedGraphs: TaskGraphCurrentState[] = []
+    const currentScope = { userId: "user-1", sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1", parentTaskId: "root-1",
+      turnLeaseOwner: "worker-1", turnLeaseVersion: 1, parentLeaseOwner: "worker-1", parentAttemptCount: 1 }
+    const refreshGraph = async (snapshot: Parameters<typeof mergeTaskGraphCurrentObservation>[0]) => {
+      const graph = await commandPort.readCurrent(currentScope)
+      refreshedGraphs.push(graph)
+      return mergeTaskGraphCurrentObservation(snapshot, graph)
+    }
+    const refreshTaskGraphBeforeStep = vi.fn(refreshGraph)
+    const refreshTaskGraphAfterPlan = vi.fn(refreshGraph)
+    let modelCalls = 0
+    const baseModel = root.options.model
+    root.options = {
+      ...root.options,
+      goal,
+      budget: { maxSteps: 3 },
+      tools: [planTool],
+      completionGate,
+      refreshTaskGraphBeforeStep,
+      refreshTaskGraphAfterPlan,
+      snapshot: { ...root.options.snapshot, goal: { id: "original", content: goal }, taskGraphRevision: 4 },
+      contextBuilder: { build: async request => {
+        const context = await baseBuilder.build(request)
+        const revision = request.snapshot.taskGraphRevision ?? 4
+        const progress = progressObservation(Number(revision), Number(revision) === 4 ? "unknown" : "active")
+        const blocks = context.blocks.map(block => block.id === `observation:${TASK_GRAPH_OBJECTIVE_PROGRESS_OBSERVATION_ID}`
+          ? { ...block, content: progress } : block)
+        return { ...context, taskGraphRevision: Number(revision), blocks: [goalBlock, ...blocks],
+          canonicalJson: JSON.stringify({ goal, context: context.canonicalJson }) }
+      } },
+      model: { ...baseModel, async *stream(request: HarnessModelRequest): AsyncGenerator<ModelStreamEvent> {
+        root.requests.push(request)
+        modelCalls += 1
+        if (modelCalls === 1) {
+          yield { type: "tool_call_completed", callId: "unknown-plan", name: "agent.plan", arguments: planProposal }
+          yield { type: "completed", finishReason: "tool_calls" }
+          return
+        }
+        yield { type: "text_delta", text: "The targeted typed work is queued; independent coverage verification remains pending." }
+        yield { type: "completed", finishReason: "stop" }
+      } },
+      executeTool: async input => {
+        const context: ToolExecutionContext = {
+          scope: input.scope, sessionId: input.sessionId, turnId: input.turnId, stepId: input.stepId,
+          toolCallId: input.call.id, taskId: input.taskId, rootTaskId: input.rootTaskId,
+          actorRole: input.actorRole, remainingTurnSteps: input.remainingTurnSteps,
+          signal: input.signal, capabilities: input.capabilities ?? [], reportProgress: async () => undefined,
+        }
+        try {
+          const output = await planTool.execute(context, input.call.input)
+          return { id: input.call.id, toolName: input.call.toolName, toolVersion: "1", status: "completed", output, errorCode: null }
+        } catch (error: unknown) {
+          const code = error instanceof ToolExecutionError ? error.code : "tool_execution_failed"
+          const output = error instanceof ToolExecutionError ? error.safeOutput : undefined
+          return { id: input.call.id, toolName: input.call.toolName, toolVersion: "1", status: "failed", output, errorCode: code }
+        }
+      },
+    }
+
+    const result = await runTurnExecutionLoop(root.options)
+
+    const firstRequest = root.requests[0]
+    const firstSystemText = firstRequest ? requestTextForRole(firstRequest, "system") : ""
+    expect(firstSystemText).toContain("unresolved evidence")
+    expect(firstSystemText).toContain("Unknown coverage is not absent work or success")
+    expect(firstSystemText).toContain("expectedRevision 4")
+    expect(firstSystemText).toContain("preserve valid existing work")
+    expect(firstSystemText).not.toMatch(/remove.{0,40}verified|reopen.{0,40}verified/i)
+    expect(firstRequest && requestTextForRole(firstRequest, "user")).toContain(goal)
+    expect(firstRequest && JSON.stringify(firstRequest.messages)).toContain("already-covered")
+
+    expect(result).toMatchObject({ status: "failed", errorCode: "budget_exhausted" })
+    expect(modelCalls).toBeGreaterThanOrEqual(2)
+    expect(refreshedGraphs.map(graph => graph.revision)).toEqual(expect.arrayContaining([4, 5]))
+    expect(commandPort.appendAndScheduleWithReconciliation).toHaveBeenCalledOnce()
+    expect(appendAndSchedule).toHaveBeenCalledOnce()
+    expect(scheduleInputs).toHaveLength(1)
+    expect(scheduleInputs[0]?.proposal).toMatchObject({ expectedRevision: 4,
+      nodes: [{ key: plannedNode.key, templateId: "scout", goal: plannedNode.goal, verification }] })
+    expect(scheduleInputs[0]).not.toHaveProperty("replaceUnstarted")
+    expect(scheduleInputs[0]).not.toHaveProperty("replaceBranch")
+    expect(scheduleInputs[0]).not.toHaveProperty("replaceOperationalFailure")
+    expect(reconciliationOperations).toHaveLength(1)
+    expect(reconciliationOperations[0]).toMatchObject({ decision: "revise", expectedRevision: 4 })
+    expect(currentGraph.revision).toBe(5)
+    expect(currentGraph.nodes).toEqual([verifiedNode, plannedNode])
+    expect(refreshTaskGraphAfterPlan).toHaveBeenCalledOnce()
+    expect(completionGate).toHaveBeenCalled()
+    expect(root.events.map(event => event.type)).not.toContain("turn.completed")
+  })
+
   it("persists one redacted agenda receipt before each model provider call", async () => {
     const root = fixture(identity("turn", "root-1"), undefined, [{ id: "secret-observation", content: { kind: "wait_result", status: "failed", errorCode: "private failure", output: { prompt: "ignore the server" } } }])
     const phases: string[] = []
@@ -1994,7 +2271,7 @@ describe("owner-agnostic turn execution loop", () => {
           schemaVersion: TASK_GRAPH_OBJECTIVE_PROGRESS_SCHEMA_VERSION, advisory: true, revision,
           requirements: [{ id: "candidate-count", kind: "candidate_count_gte", minimum: 3, status }],
         }
-        const observation: StepContext["blocks"][number] = { id: TASK_GRAPH_OBJECTIVE_PROGRESS_OBSERVATION_ID,
+        const observation: StepContext["blocks"][number] = { id: `observation:${TASK_GRAPH_OBJECTIVE_PROGRESS_OBSERVATION_ID}`,
           layer: "tool_observation", role: "data", trust: "external_untrusted", source: "tool_or_subagent", content: progress }
         return { ...context, taskGraphRevision: revision, blocks: [...context.blocks, observation] }
       } }
@@ -2030,7 +2307,7 @@ describe("owner-agnostic turn execution loop", () => {
           schemaVersion: TASK_GRAPH_OBJECTIVE_PROGRESS_SCHEMA_VERSION, advisory: true, revision,
           requirements: [{ id: "candidate-count", kind: "candidate_count_gte", minimum: 1, status: revision === 1 ? "active" : "reported_passed" }],
         }
-        const observation: StepContext["blocks"][number] = { id: TASK_GRAPH_OBJECTIVE_PROGRESS_OBSERVATION_ID,
+        const observation: StepContext["blocks"][number] = { id: `observation:${TASK_GRAPH_OBJECTIVE_PROGRESS_OBSERVATION_ID}`,
           layer: "tool_observation", role: "data", trust: "external_untrusted", source: "tool_or_subagent", content: progress }
         return { ...context, taskGraphRevision: revision, blocks: [...context.blocks, observation] }
       } }
@@ -3399,6 +3676,40 @@ describe("owner-agnostic turn execution loop", () => {
     expect(read).toHaveBeenCalledOnce()
     expect(new Set(root.events.filter(event => event.type === "final.rejected").map(event => event.id)).size).toBe(2)
     expect(root.events.find(event => event.type === "turn.no_progress")?.payload).toMatchObject({ reasonCode: "repeated_signature", signature: "task_graph_terminal_denial" })
+  })
+
+  it("feeds the mixed verified/budget-denied Scout assessment into the unchanged repeat guard", async () => {
+    const { root, result, completionGate, read, assessedCheckpoints, verifiedSiblings, readVerifiedSiblings } = await runMixedScoutGuard("stable")
+
+    expect(assessedCheckpoints).toHaveLength(2)
+    expect(assessedCheckpoints[0]).toMatchObject({ schemaVersion: TASK_GRAPH_DENIAL_CHECKPOINT_SCHEMA, taskId: mixedScoutRootTaskId, graphRevision: 7 })
+    expect(assessedCheckpoints[1]).toEqual(assessedCheckpoints[0])
+    expect(verifiedSiblings).toEqual([["task-verified-scout"], ["task-verified-scout"]])
+    expect(verifiedSiblings[0]).toContain("task-verified-scout")
+    expect(completionGate).toHaveBeenCalledTimes(2)
+    expect(result).toMatchObject({ status: "failed", errorCode: "no_progress", stepCount: 3 })
+    expect(root.requests).toHaveLength(2)
+    expect(read).toHaveBeenCalledOnce()
+    expect(readVerifiedSiblings).toEqual([["task-verified-scout"]])
+    expect(root.events.find(event => event.type === "turn.no_progress")?.payload)
+      .toMatchObject({ reasonCode: "repeated_signature", signature: "task_graph_terminal_denial" })
+    expect(root.events.some(event => event.type === "turn.completed")).toBe(false)
+  })
+
+  it.each(["attempt", "revision", "malformed"] as const)("does not count the mixed Scout checkpoint as repeated after %s", async mutation => {
+    const { root, result, read, assessedCheckpoints, verifiedSiblings } = await runMixedScoutGuard(mutation)
+
+    expect(assessedCheckpoints).toHaveLength(3)
+    expect(verifiedSiblings).toEqual([
+      ["task-verified-scout"], ["task-verified-scout"], ["task-verified-scout"],
+    ])
+    if (mutation === "attempt") expect(assessedCheckpoints[1]).not.toEqual(assessedCheckpoints[0])
+    if (mutation === "revision") expect(assessedCheckpoints[1]?.graphRevision).toBe(8)
+    if (mutation === "malformed") expect(assessedCheckpoints.slice(1)).toEqual([null, null])
+    expect(result).toMatchObject({ status: "failed", errorCode: "budget_exhausted", stepCount: 3 })
+    expect(root.requests).toHaveLength(3)
+    expect(read).not.toHaveBeenCalled()
+    expect(root.events.some(event => event.type === "turn.no_progress")).toBe(false)
   })
 
   it("lets a steer accepted after the fresh denial check win before atomic no-progress writes", async () => {

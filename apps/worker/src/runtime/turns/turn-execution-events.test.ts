@@ -8,6 +8,7 @@ import { executeToolWithItems, persistChildWaitClaimRecovery, TurnExecutionEvent
 import { persistRecoveredToolCall } from "./turn-execution-tool-recovery.js"
 import type { TurnExecutionIdentity, TurnExecutionOptions, TurnExecutionStore } from "./turn-execution-types.js"
 import type { ToolCallRecovery } from "./turn-engine-types.js"
+import type { ExecutionOwner } from "../execution-owner.js"
 import type { ChildWaitClaimRecovery } from "../subagents/child-durable-wait-replay.js"
 import { restoreToolCallState } from "./persisted-tool-call-state.js"
 import { findToolObservation, stableJson } from "./turn-engine-replay.js"
@@ -19,6 +20,8 @@ import { ToolRegistry } from "../tools/registry.js"
 import { InMemoryToolResultReferenceStore } from "../tools/redaction.js"
 import { ToolRouter } from "../tools/router.js"
 import { ToolExecutionError } from "../tools/types.js"
+import { createReadOnlyTools, type ReadToolDataSource } from "../tools/read-tools.js"
+import { jobSourceMaterialDigest } from "../tools/job-source-proof.js"
 
 function identity(kind: "turn", taskId: string): Extract<TurnExecutionIdentity, { kind: "turn" }>
 function identity(kind: "task", taskId: string): Extract<TurnExecutionIdentity, { kind: "task" }>
@@ -44,6 +47,78 @@ function options(owner: TurnExecutionIdentity, events: Array<{ id: string; type:
 }
 
 describe("TurnExecutionEventWriter", () => {
+  it("persists a private Scout jobs.get proof only with the exact completed result item", async () => {
+    const jobId = "c123456789012345678901234"
+    const job = { id: jobId, company: "Example", role: "Engineer", location: "Dublin", status: "saved", score: 5,
+      url: "https://jobs.example/1", source: "greenhouse", salary: null, description: "Contact recruiter@example.com",
+      keywords: "typescript" }
+    const source: ReadToolDataSource = {
+      searchJobs: async () => ({ jobs: [], page: 1, hasMore: false }), getJob: async () => job,
+      retrievePersona: async () => ({ facts: [] }), getBaseResume: async () => ({ resume: null }),
+      getApplicationState: async () => ({ job: null, task: null, approvals: [] }),
+    }
+    const definition = createReadOnlyTools(source).find(tool => tool.name === "jobs.get")
+    if (!definition) throw new Error("canonical jobs.get definition missing")
+    const lifecycleSink = new InMemoryToolLifecycleSink()
+    const scoutOwner = { kind: "task", lease: { id: "scout-1", userId: "user-1", sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1",
+      role: "scout", taskType: "job_discovery", status: "running", interruptRequestedAt: null, leaseOwner: "worker-1", ownerId: "worker-1",
+      attemptCount: 1, signal: new AbortController().signal } } as unknown as ExecutionOwner
+    const router = new ToolRouter(new ToolRegistry([definition]), new ToolLifecycle({ sink: lifecycleSink, resolveOwner: () => scoutOwner }))
+    const events: Array<{ id: string; type: string; itemId: string | null; identity: TurnExecutionIdentity }> = []
+    const base = options(identity("task", "scout-1"), events)
+    const persisted: Array<{ itemId: string; status: string; content: unknown; proof: unknown }> = []
+    const executionOptions: TurnExecutionOptions = {
+      ...base, actorRole: "subagent", executeTool: createToolRouterExecutor(router),
+      store: { ...base.store, updateItem: async input => {
+        persisted.push({ itemId: input.itemId, status: input.status, content: input.content, proof: input.jobSourceProof })
+        return { id: input.itemId, revision: input.expectedRevision + 1 }
+      } },
+    }
+
+    const result = await executeToolWithItems(executionOptions, new TurnExecutionEventWriter(executionOptions), { id: "step-1", ordinal: 0 },
+      { id: "scout-source-call", name: "jobs.get", arguments: { jobId } }, () => new Date())
+
+    expect(result.status).toBe("completed")
+    expect(result.output).toMatchObject({ job: { id: jobId, description: "Contact [REDACTED_EMAIL]" } })
+    const resultUpdate = persisted.find(update => update.status === "completed" && update.itemId.includes("tool-result"))
+    expect(resultUpdate?.proof).toEqual({ schemaVersion: "agent-harness.v2.scout-job-source-proof.v1", jobId,
+      materialDigest: jobSourceMaterialDigest(job), callItemId: expect.any(String), callItemRevision: 1 })
+    expect(JSON.stringify(persisted.map(update => update.content))).not.toContain("materialDigest")
+    expect(JSON.stringify(lifecycleSink.events)).not.toContain("materialDigest")
+  })
+
+  it.each([
+    ["non-Scout", "orchestrator", false],
+    ["aborted", "subagent", true],
+  ] as const)("does not persist a source proof for a %s execution", async (_label, actorRole, abort) => {
+    const jobId = "c123456789012345678901234"
+    const job = { id: jobId, company: "Example", role: "Engineer", location: "Dublin", status: "saved", score: 5,
+      url: "https://jobs.example/1", source: "greenhouse", salary: null, description: "Engineer", keywords: "typescript" }
+    const source: ReadToolDataSource = {
+      searchJobs: async () => ({ jobs: [], page: 1, hasMore: false }), getJob: async () => job,
+      retrievePersona: async () => ({ facts: [] }), getBaseResume: async () => ({ resume: null }),
+      getApplicationState: async () => ({ job: null, task: null, approvals: [] }),
+    }
+    const definition = createReadOnlyTools(source).find(tool => tool.name === "jobs.get")
+    if (!definition) throw new Error("canonical jobs.get definition missing")
+    const router = new ToolRouter(new ToolRegistry([definition]), new ToolLifecycle({ sink: new InMemoryToolLifecycleSink() }))
+    const events: Array<{ id: string; type: string; itemId: string | null; identity: TurnExecutionIdentity }> = []
+    const base = options(identity("task", "scout-1"), events)
+    const proofs: unknown[] = []
+    const controller = new AbortController()
+    if (abort) controller.abort()
+    const executionOptions: TurnExecutionOptions = {
+      ...base, actorRole, signal: controller.signal, executeTool: createToolRouterExecutor(router),
+      store: { ...base.store, updateItem: async input => {
+        if (input.jobSourceProof) proofs.push(input.jobSourceProof)
+        return { id: input.itemId, revision: input.expectedRevision + 1 }
+      } },
+    }
+    await executeToolWithItems(executionOptions, new TurnExecutionEventWriter(executionOptions), { id: "step-1", ordinal: 0 },
+      { id: `scout-source-${_label}`, name: "jobs.get", arguments: { jobId } }, () => new Date())
+    expect(proofs).toEqual([])
+  })
+
   it("closes a tool item whose started event is denied by the pause fence without executing it", async () => {
     const events: Array<{ id: string; type: string; itemId: string | null; identity: TurnExecutionIdentity }> = []
     const base = options(identity("turn", "root-1"), events)

@@ -1,6 +1,7 @@
 import type pg from "pg"
 import { createHash } from "node:crypto"
 import { evaluateTaskGraphVerification, evaluateTaskGraphVerificationWithExactEmptyScoutResult, evaluateTaskGraphVerificationWithReverifiedEmptyAnalyst, evaluateTaskGraphVerificationWithVerifiedEmptyDiscovery, taskGraphVerificationDependencyNodeKeys, taskGraphVerificationRole, TASK_GRAPH_VERIFICATION_EVIDENCE_SCHEMA_VERSION, TASK_GRAPH_VERIFICATION_EVIDENCE_V2_SCHEMA_VERSION, type TaskGraphVerificationContract, type TaskGraphVerificationEvaluation, type TaskGraphVerificationEvidenceProjection, type TaskGraphVerificationReasonCode } from "../planning/task-graph-verification.js"
+import type { TaskGraphVerificationCandidateProjectionV2 } from "../planning/task-graph-verification-cross-node.js"
 import { parseTaskGraphSnapshot, canonicalTaskGraphJson, type StoredTaskGraphNode, type TaskGraphSnapshot } from "./task-graph-snapshot.js"
 import { createObservedEvidenceIndex, hydrateObservedEvidence, parseAndBindStructuredResult } from "./child-evidence.js"
 import { observedJobLocationProjection } from "./child-observed-job-facts.js"
@@ -28,20 +29,32 @@ type VerifyTaskGraphInput = Readonly<{
   graphRevision?: number
   includeObservedLocation?: boolean
 }>
-export type TaskGraphPgVerificationResult = Readonly<{ verified: boolean; report: TaskGraphVerificationReport; evaluation: TaskGraphVerificationEvaluation; projection?: TaskGraphVerificationEvidenceProjection; structuredResult?: unknown; jobDescriptionWitnesses?: TaskGraphJobDescriptionWitnesses; persistDependencyBindings?: boolean }>
+export type TaskGraphPgVerificationResult = Readonly<{
+  verified: boolean
+  report: TaskGraphVerificationReport
+  evaluation: TaskGraphVerificationEvaluation
+  projection?: TaskGraphVerificationEvidenceProjection
+  structuredResult?: unknown
+  jobDescriptionWitnesses?: TaskGraphJobDescriptionWitnesses
+  persistDependencyBindings?: boolean
+  scoutLocationCandidates?: readonly TaskGraphVerificationCandidateProjectionV2[]
+}>
 /** Load canonical call/result receipts in one caller-owned transaction and evaluate the immutable node contract. */
 export async function verifyTaskGraphNodeEvidence(client: Queryable, input: VerifyTaskGraphInput): Promise<TaskGraphPgVerificationResult> {
   return verifyTaskGraphEvidenceForStatus(client, input, "running")
 }
 /** Server-only completed-source path; ordinary child verification remains running-only. */
-export async function verifyCompletedTaskGraphNodeEvidence(client: Queryable, input: VerifyTaskGraphInput): Promise<TaskGraphPgVerificationResult> {
-  return verifyTaskGraphEvidenceForStatus(client, input, "completed")
+export async function verifyCompletedTaskGraphNodeEvidence(client: Queryable,
+  input: VerifyTaskGraphInput & { readonly includeScoutLocationCandidates?: true }): Promise<TaskGraphPgVerificationResult> {
+  return verifyTaskGraphEvidenceForStatus(client, input, "completed", input.includeScoutLocationCandidates === true)
 }
 /** Rebuilds provenance for a failed typed task; callers must match its persisted failure report before using the projection. */
 export async function reverifyFailedTaskGraphNodeEvidence(client: Queryable, input: VerifyTaskGraphInput): Promise<TaskGraphPgVerificationResult> {
   return verifyTaskGraphEvidenceForStatus(client, input, "failed")
 }
-async function verifyTaskGraphEvidenceForStatus(client: Queryable, input: VerifyTaskGraphInput, expectedStatus: "running" | "completed" | "failed"): Promise<TaskGraphPgVerificationResult> {
+async function verifyTaskGraphEvidenceForStatus(client: Queryable, input: VerifyTaskGraphInput,
+  expectedStatus: "running" | "completed" | "failed", includeScoutLocationCandidates = false,
+): Promise<TaskGraphPgVerificationResult> {
   let parsedSnapshot: TaskGraphSnapshot
   try { parsedSnapshot = parseTaskGraphSnapshot(input.snapshot) } catch { return unavailable(undefined, "contract_invalid") }
   const storedNode = parsedSnapshot.nodes.find(node => node.taskId === input.scope.taskId)
@@ -154,7 +167,11 @@ async function verifyTaskGraphEvidenceForStatus(client: Queryable, input: Verify
     const resultDigest = taskGraphResultDigest(bound)
     const digestEvidenceIds = verifiedEmptyDiscoveryDigest ? [...projection.evidenceIds, `read:source:jobs.discover:${verifiedEmptyDiscoveryDigest}`] : projection.evidenceIds
     const digest = taskGraphEvidenceDigest(receipts.items, receipts.outcomes, digestEvidenceIds, resultDigest, receipts.replayReceipts)
-    return { verified: evaluation.status === "passed", report: report(evaluation, digest, resultDigest), evaluation, projection, structuredResult: bound, jobDescriptionWitnesses }
+    const scoutLocationCandidates = includeScoutLocationCandidates && projection.role === "scout" && evaluation.status === "passed"
+      ? projection.candidates.map(({ jobId, evidenceIds }) => ({ jobId, evidenceIds, ...observedJobLocationProjection(index.jobFacts, jobId) }))
+      : undefined
+    return { verified: evaluation.status === "passed", report: report(evaluation, digest, resultDigest), evaluation, projection, structuredResult: bound, jobDescriptionWitnesses,
+      ...(scoutLocationCandidates ? { scoutLocationCandidates } : {}) }
   } catch (error) {
     const reason = error instanceof Error && /ambiguous|duplicate|conflict|replay_uncertain/.test(error.message)
       ? "canonical_evidence_ambiguous" : "canonical_evidence_invalid"

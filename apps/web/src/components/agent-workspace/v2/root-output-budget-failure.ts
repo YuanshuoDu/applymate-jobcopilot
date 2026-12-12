@@ -1,15 +1,15 @@
 const ROOT_OUTPUT_BUDGET_FAILURES = {
   root_output_budget_configured_zero_limit: {
-    en: "This Turn stopped before model output because its configured output limit is zero. No automatic retry was made.",
-    zh: "本轮在请求模型输出前停止：当前配置的输出额度为零。本轮没有自动重试。",
+    en: "This model attempt stopped before producing output because its configured output limit is zero. No automatic retry was made.",
+    zh: "本次模型尝试在生成输出前停止：当前配置的输出额度为零。未自动重试。",
   },
   root_output_budget_settled_exhausted: {
-    en: "This Turn stopped before model output because settled usage leaves no output allowance for this Root Turn. No automatic retry was made.",
-    zh: "本轮在请求模型输出前停止：已结算用量已耗尽本 Root Turn 的输出额度。本轮没有自动重试。",
+    en: "This model attempt stopped before producing output because settled usage leaves no output allowance for this Root Turn. No automatic retry was made.",
+    zh: "本次模型尝试在生成输出前停止：已结算用量已耗尽本 Root Turn 的输出额度。未自动重试。",
   },
   root_output_budget_active_reservation_hold: {
-    en: "This Turn stopped before model output because an existing usage reservation holds the remaining allowance. It was not automatically replayed. Check the reservation status before starting another attempt.",
-    zh: "本轮在请求模型输出前停止：现有用量预留占用了剩余额度。本轮没有自动重放；再次尝试前请先核对预留状态。",
+    en: "This model attempt stopped before producing output because an existing usage reservation holds the remaining allowance. It was not automatically replayed. Check the reservation status before starting another attempt.",
+    zh: "本次模型尝试在生成输出前停止：现有用量预留占用了剩余额度。未自动重放；再次尝试前请先核对预留状态。",
   },
 } as const
 

@@ -3,9 +3,17 @@ import { ToolRegistry } from "./registry.js"
 import type { ToolExecutionContext } from "./types.js"
 import { createTaskGraphPlanningTool, registerTaskGraphPlanningTool } from "./planning-executors.js"
 import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION } from "../planning/task-graph-verification.js"
-import type { TaskGraphCommandPort, TaskGraphScheduleReceipt, TaskGraphTaskTemplate } from "../subagents/task-graph-command-port.js"
+import { TaskGraphCommandError, type TaskGraphCommandPort, type TaskGraphCurrentState, type TaskGraphScheduleReceipt, type TaskGraphTaskTemplate } from "../subagents/task-graph-command-port.js"
 import { createSelectedJobBatchTemplateRegistry, type SelectedJobBatchSlot } from "../subagents/selected-job-batch-plan.js"
 import { resolveRootTaskVerificationRequirements } from "../context/root-task-objective.js"
+import type { HarnessModelRequest, ModelAdapter } from "@jobcopilot/agent-model"
+import { mergeTaskGraphCurrentObservation } from "../canonical-turn-task-graph-context.js"
+import { createCanonicalPolicy } from "../policy/canonical-policy.js"
+import { TASK_GRAPH_VERIFIER_VERSION } from "../subagents/task-graph-verification-report.js"
+import { runTurnExecutionLoop } from "../turns/turn-execution-loop.js"
+import { toRepositoryJson } from "../turns/turn-engine-types.js"
+import { InMemoryToolLifecycleSink, ToolLifecycle } from "./lifecycle.js"
+import { ToolRouter } from "./router.js"
 
 const proposal = {
   expectedRevision: 0,
@@ -876,6 +884,105 @@ describe("agent.plan tool executor", () => {
     expect(commandPort.appendAndSchedule).toHaveBeenCalledTimes(1)
   })
 
+  it("uses the refreshed graph and agenda on the next Root Step after a stale plan", async () => {
+    const { tool, commandPort } = setup()
+    const retained: TaskGraphCurrentState["nodes"][number] = {
+      key: "verified-sibling", taskId: "verified-task", templateId: "scout", goal: "Keep the verified sibling",
+      dependsOn: [], successCriteria: ["Return a verified candidate"], status: "completed", readiness: "terminal",
+      failureReason: null, resultSummary: null, verification: proposal.nodes[0].verification, verificationCriterionIds: ["candidate-count"],
+      verificationReport: { verifierVersion: TASK_GRAPH_VERIFIER_VERSION, status: "passed", reasonCode: "criteria_met",
+        criteria: [{ criterionId: "candidate-count", status: "passed", reasonCode: "criteria_met" }],
+        evidenceDigest: "a".repeat(64), resultDigest: "b".repeat(64) },
+    }
+    const queued: TaskGraphCurrentState["nodes"][number] = {
+      key: "another-scout", taskId: "another-task", templateId: "scout", goal: "Inspect another source",
+      dependsOn: [], successCriteria: ["Inspect one source"], status: "queued", readiness: "ready", failureReason: null, resultSummary: null,
+    }
+    let graph: TaskGraphCurrentState = { revision: 1, nodes: [retained, queued] }
+    const stale = { ...proposal, expectedRevision: 1 }
+    const freshNode = { ...proposal.nodes[0], key: "remaining-research", goal: "Cover the remaining eligible scope" }
+    const fresh = { expectedRevision: 3, nodes: [freshNode] }
+    const accepted = { ...receipt, revision: 4, nodes: [{ key: freshNode.key, taskId: "remaining-task", status: "queued" as const }],
+      readyTaskIds: ["remaining-task"] }
+    const append = vi.mocked(commandPort.appendAndScheduleWithReconciliation!)
+    append.mockImplementationOnce(async () => {
+      graph = { revision: 3, nodes: [retained, { ...queued, status: "running", readiness: "active" }] }
+      throw new TaskGraphCommandError("revision_mismatch", "steering_reconciliation_revision_conflict", 2)
+    }).mockImplementationOnce(async () => {
+      graph = { revision: 4, nodes: [...graph.nodes, { ...queued, key: freshNode.key, taskId: "remaining-task", goal: freshNode.goal }] }
+      return accepted
+    })
+    vi.mocked(commandPort.readCurrent).mockImplementation(async () => graph)
+    const router = new ToolRouter(new ToolRegistry([tool]), new ToolLifecycle({ sink: new InMemoryToolLifecycleSink() }),
+      createCanonicalPolicy(undefined, true, true))
+    const runtime = context()
+    const readScope = { userId: runtime.scope.userId, sessionId: runtime.sessionId, turnId: runtime.turnId,
+      rootTaskId: "runtime-root", parentTaskId: "runtime-root", turnLeaseOwner: "server-worker", turnLeaseVersion: 9,
+      parentLeaseOwner: "server-worker", parentAttemptCount: 1 }
+    const requests: HarnessModelRequest[] = []
+    const model: ModelAdapter = {
+      id: "fixture-plan", profile: { provider: "fixture", model: "fixture-plan", nativeTools: true, structuredOutput: true, streaming: true,
+        continuationCursor: false, supportsParallelTools: false, supportsStreamingToolArgs: true, supportsReasoningSummary: false,
+        supportsResponseContinuation: false, supportsProviderConversation: false, supportsBackgroundResponse: false,
+        maxContextTokens: null, maxOutputTokens: null, costClass: "low" },
+      async *stream(request) {
+        requests.push(request)
+        if (requests.length <= 2) {
+          yield { type: "tool_call_completed", callId: requests.length === 1 ? "stale-plan" : "fresh-plan",
+            name: "agent.plan", arguments: requests.length === 1 ? stale : fresh }
+          yield { type: "completed", finishReason: "tool_calls" }
+        } else {
+          yield { type: "text_delta", text: "The next Scout is queued. Verification is still pending." }
+          yield { type: "completed", finishReason: "stop" }
+        }
+      },
+    }
+    const result = await runTurnExecutionLoop({
+      identity: { kind: "turn", userId: readScope.userId, sessionId: readScope.sessionId, turnId: readScope.turnId,
+        taskId: readScope.rootTaskId, rootTaskId: readScope.rootTaskId, ownerId: "server-worker", leaseVersion: 9,
+        leaseExpiresAt: new Date("2099-01-01T00:00:00Z") },
+      scope: runtime.scope, goal: "Find verified candidates", actorRole: "orchestrator", capabilities: ["coordination", "canManageChildren"],
+      snapshot: { system: [], profile: [], steerHistory: [], businessRefs: [], toolObservations: [] },
+      budget: { maxSteps: 4 }, model, tools: [tool], validateToolArguments: () => true,
+      executeTool: ({ call, ...scope }) => router.execute(scope, call),
+      refreshTaskGraphBeforeStep: async snapshot => mergeTaskGraphCurrentObservation(snapshot, await commandPort.readCurrent(readScope)),
+      contextBuilder: { build: async ({ identity, stepId, snapshot }) => ({
+        schemaVersion: "agent-harness.v2", sessionId: identity.sessionId, turnId: identity.turnId, stepId,
+        inputThroughSequence: 0n, consumedInputIds: [], canonicalJson: "{}",
+        taskGraphRevision: snapshot.taskGraphRevision,
+        blocks: snapshot.toolObservations.map(({ id, content }) => ({
+          id: `observation:${id}`, layer: "tool_observation", role: "data", trust: "external_untrusted", source: "tool_or_subagent",
+          content: toRepositoryJson(content),
+        })),
+      }) },
+      store: {
+        startStep: async ({ stepId, ordinal }) => ({ id: stepId, ordinal }), updateStep: async () => undefined,
+        createItem: async ({ itemId }) => ({ id: itemId, revision: 0 }),
+        updateItem: async ({ itemId, expectedRevision }) => ({ id: itemId, revision: expectedRevision + 1 }),
+        appendEvent: async ({ id }) => ({ id }),
+      },
+      completionGate: async () => ({ ok: false, blocker: "task_graph_verification_unverified", feedback: "Verification is still pending." }),
+    })
+    expect(result.status).toBe("failed")
+    const next = requests[1]!
+    expect(next, `Root ended with ${result.errorCode}`).toBeDefined()
+    const content = next.messages.flatMap(message => message.content)
+    expect(content).toContainEqual({ type: "tool_result", toolUseId: "stale-plan",
+      content: '{"code":"revision_mismatch","currentRevision":2}', isError: true })
+    const visibleText = content.flatMap(block => block.type === "text" ? [block.text] : [])
+    const currentGraph = visibleText.find(value => value.includes('"kind":"task_graph_current"'))
+    expect(currentGraph).toContain('"revision":3')
+    expect(currentGraph).toContain('"key":"verified-sibling"')
+    expect(currentGraph).toContain('"status":"passed"')
+    expect(visibleText.join("\n")).toContain('"planRevision":3')
+    expect(next.tools).toContainEqual(expect.objectContaining({ name: "agent.plan",
+      description: expect.stringContaining("Take expectedRevision from that refreshed graph") }))
+    expect(append.mock.calls.map(([input, operation]) => [input.proposal, operation.callId])).toEqual([[stale, "stale-plan"], [fresh, "fresh-plan"]])
+    expect(requests[0]?.metadata.stepId).not.toBe(requests[1]?.metadata.stepId)
+    expect(graph.nodes[0]).toEqual(retained)
+    expect(graph.nodes.map(node => node.key)).toEqual(["verified-sibling", "another-scout", "remaining-research"])
+  })
+
   it("exposes only a bounded current revision when the durable append is stale", async () => {
     const { tool, commandPort } = setup()
     vi.mocked(commandPort.appendAndSchedule).mockRejectedValue(Object.assign(new Error("stale"), {
@@ -885,5 +992,14 @@ describe("agent.plan tool executor", () => {
     await expect(tool.execute(context(), proposal)).rejects.toMatchObject({
       code: "revision_mismatch", safeOutput: { code: "revision_mismatch", currentRevision: 4 },
     })
+  })
+
+  it("omits unbounded revisions and keeps distinct ledger failures generic", async () => {
+    const { tool, commandPort } = setup()
+    vi.mocked(commandPort.appendAndScheduleWithReconciliation!)
+      .mockRejectedValueOnce(new TaskGraphCommandError("revision_mismatch", "unsafe", Number.MAX_SAFE_INTEGER + 1))
+      .mockRejectedValueOnce(new Error("steering_reconciliation_unconsumed_input"))
+    await expect(tool.execute(context(), proposal)).rejects.toMatchObject({ safeOutput: { code: "revision_mismatch" } })
+    await expect(tool.execute(context(), proposal)).rejects.toMatchObject({ safeOutput: { code: "task_graph_schedule_failed" } })
   })
 })

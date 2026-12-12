@@ -6,7 +6,7 @@ import { taskGraphItemId, taskGraphLifecycleKey, taskGraphProposalKey } from "..
 import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION_V2 } from "../planning/task-graph-verification.js"
 import { readTaskGraphRetiredScouts } from "./task-graph-retirement-completion.js"
 
-const harness = vi.hoisted(() => ({ snapshot: null as unknown, confirmed: null as unknown, ackKey: "", steerCalls: [] as unknown[][] }))
+const harness = vi.hoisted(() => ({ snapshot: null as unknown, confirmed: null as unknown, ackKey: "", batchCalls: [] as unknown[][] }))
 vi.mock("../subagents/task-graph-pending-scout-scope.js", () => ({ isOrdinaryRegisteredScout: (_node: unknown, task: unknown) =>
   !!task && typeof task === "object" && (task as { failureReason?: unknown }).failureReason === null }))
 vi.mock("../subagents/task-graph-snapshot.js", async importOriginal => {
@@ -16,22 +16,23 @@ vi.mock("../subagents/task-graph-snapshot.js", async importOriginal => {
 vi.mock("../subagents/task-graph-pg-event-validation.js", async importOriginal => {
   const actual = await importOriginal<typeof import("../subagents/task-graph-pg-event-validation.js")>()
   return { ...actual, parsePersistedTaskGraphReceipt: (_type: unknown, payload: unknown) => {
-    const event = payload && typeof payload === "object" ? (payload as { event?: { idempotencyKey?: unknown } }).event : undefined
+    const event = payload && typeof payload === "object"
+      ? (payload as { event?: { idempotencyKey?: unknown; nodeKey?: unknown } }).event : undefined
     return event?.idempotencyKey === harness.ackKey
-      ? { type: "task.interrupted", nodeKey: "old-scout", idempotencyKey: harness.ackKey } : null
+      ? { type: "task.interrupted", nodeKey: event.nodeKey, idempotencyKey: harness.ackKey } : null
   } }
 })
-vi.mock("../subagents/task-graph-confirmed-location-steer.js", async importOriginal => {
-  const actual = await importOriginal<typeof import("../subagents/task-graph-confirmed-location-steer.js")>()
-  return { ...actual, readTaskGraphConfirmedLocationSteerAtSequence: async (...args: unknown[]) => {
-    harness.steerCalls.push(args)
+vi.mock("../subagents/task-graph-confirmed-location-batch.js", () => ({
+  readTaskGraphConfirmedLocationBatchForReceipt: async (...args: unknown[]) => {
+    harness.batchCalls.push(args)
     return harness.confirmed
-  } }
-})
+  },
+}))
 
 const scope = { userId: "user", sessionId: "session", turnId: "turn", rootTaskId: "root", parentTaskId: "root" }
 const graphId = taskGraphItemId(scope.rootTaskId), planKey = taskGraphProposalKey(scope.rootTaskId, 4)
-const acceptedSteer = { kind: "confirmed", locations: ["dublin"], acceptedInputSequence: 10n, acceptedInputId: "accepted-input" }
+const acceptedSteer = { kind: "confirmed", locations: ["dublin"], acceptedInputSequence: 10n, acceptedInputId: "accepted-input",
+  acceptedInputIds: ["accepted-input"], acceptedInputSequences: [10n] }
 const receiptKey = taskGraphScoutRetirementIdempotencyKeyFromIdentity({ scope: { ...scope, stepId: "action-step" },
   expectedRevision: 8, taskId: "old-task", callId: "retire-call" })!
 const ackKey = taskGraphLifecycleKey(scope.rootTaskId, "old-scout", 2, "task.interrupted")
@@ -52,18 +53,19 @@ const newNode = { key: "new-scout", taskId: "new-task", templateId: "scout", goa
   dependsOn: [], depth: 1, verificationDisposition: "typed", verification: locations("dublin") }
 const snapshot = { schemaVersion: "agent-harness.v2.task-graph", nodes: [oldNode, newNode] }
 
-function loaded(): LoadedGraph {
+function loaded(replacementStatus: string = "completed", replacementFailure: string | null = null): LoadedGraph {
   return { rootTaskId: "root", discoveryTurnEligibility: "ordinary", item: { id: graphId, revision: 8, content: {}, createdAt: new Date(0) },
     snapshot, state: { revision: 8 }, tasks: new Map([
       ["old-task", { id: "old-task", role: "scout", taskType: "job_discovery", status: "interrupted", failureReason: "Subagent task subtree was interrupted", attemptCount: 2, result: null }],
-      ["new-task", { id: "new-task", role: "scout", taskType: "job_discovery", status: "completed", failureReason: null, attemptCount: 1, result: {} }],
+      ["new-task", { id: "new-task", role: "scout", taskType: "job_discovery", status: replacementStatus,
+        failureReason: replacementFailure, attemptCount: 1, result: {} }],
     ]), sourceInputCheckpointByNodeKey: new Map([
       ["old-scout", { inputThroughSequence: 9n }], ["new-scout", { inputThroughSequence: 10n }],
     ]) } as unknown as LoadedGraph
 }
 const reconciliation = { unresolvedInputs: [], currentRevision: 8, lastReconciledInputThroughSequence: 10n } as never
 
-function client(callTaskId = "old-task") {
+function client(callTaskId = "old-task", ackMode: "valid" | "missing" | "wrong" = "valid") {
   const planEvent = { id: "plan-event", sequence: "11", type: "item.delta", actor: "orchestrator", itemId: graphId,
     taskId: "root", correlationId: "turn", causationId: "revise-step", idempotencyKey: planKey, hasOutbox: true,
     payload: { kind: "proposal", fingerprint: "a".repeat(64), revision: 5, content: snapshot,
@@ -90,7 +92,11 @@ function client(callTaskId = "old-task") {
     if (sql.includes('FROM "sub_agent_tasks"')) return { rows: [{ id: "old-task", status: "interrupted", role: "scout",
       taskType: "job_discovery", attemptCount: 2, interruptRequestedAt: new Date(receipt.interruptRequestedAt), leaseOwner: null,
       leaseExpiresAt: null, hasChild: false }] }
-    if (sql.includes('event."idempotencyKey" = $5')) return { rows: [ackEvent] }
+    if (sql.includes('event."idempotencyKey" = $5')) {
+      if (ackMode === "missing") return { rows: [] }
+      const payload = ackMode === "wrong" ? { ...ackPayload, event: { ...ackPayload.event, nodeKey: "other-scout" } } : ackPayload
+      return { rows: [{ ...ackEvent, payload }] }
+    }
     if (sql.includes('ANY($1::text[])')) return { rows: [
       { id: "action-step", ordinal: 9, attempt: 1, status: "failed", taskId: "root" },
       { id: "revise-step", ordinal: 6, attempt: 1, status: "interrupted", taskId: "root" },
@@ -104,7 +110,7 @@ function client(callTaskId = "old-task") {
   return { query }
 }
 
-afterEach(() => { harness.snapshot = null; harness.confirmed = null; harness.ackKey = ""; harness.steerCalls = [] })
+afterEach(() => { harness.snapshot = null; harness.confirmed = null; harness.ackKey = ""; harness.batchCalls = [] })
 
 describe("task graph retirement completion read", () => {
   it("accepts the committed request and exact Worker ack without requiring a tool result", async () => {
@@ -115,12 +121,44 @@ describe("task graph retirement completion read", () => {
 
     const result = await readTaskGraphRetiredScouts(db as never, scope, loaded(), reconciliation)
     expect(db.query).toHaveBeenCalledTimes(7)
-    expect(harness.steerCalls[0]?.[1]).toEqual({ userId: "user", sessionId: "session", turnId: "turn", rootTaskId: "root" })
+    expect(harness.batchCalls[0]?.[0]).toMatchObject({ scope: { userId: "user", sessionId: "session", turnId: "turn", rootTaskId: "root" },
+      consumedThroughSequence: 10n, inputIds: ["accepted-input"], inputThroughSequence: 10n,
+      decisionStep: { id: "revise-step", ordinal: 6, attempt: 1 } })
     expect(result).toEqual(new Map([[
       "old-scout", { nodeKey: "old-scout", taskId: "old-task", attempt: 2, interruptRequestedAt: receipt.interruptRequestedAt,
         receiptEventId: "retirement-event", lifecycleEventId: "ack-event" },
     ]]))
     expect(db.query.mock.calls.some(([sql]) => String(sql).includes('item."type" = \'tool_result\''))).toBe(false)
+  })
+
+  it("revalidates the original batch when a later revise becomes the latest user revision", async () => {
+    harness.snapshot = snapshot
+    harness.confirmed = acceptedSteer
+    harness.ackKey = ackKey
+    const laterSteer = { unresolvedInputs: [], currentRevision: 8, lastReconciledInputThroughSequence: 20n,
+      latestUserRevision: { resultingRevision: 8, stepId: "later-revise-step", inputThroughSequence: 20n,
+        acceptedSteerInputs: [{ id: "later-input", acceptedSequence: 20n }], decisionStepOrdinal: 10, decisionStepAttempt: 1 } }
+
+    await expect(readTaskGraphRetiredScouts(client() as never, scope, loaded("interrupted", "Subagent task subtree was interrupted"),
+      laterSteer as never)).resolves.toEqual(new Map([[
+      "old-scout", { nodeKey: "old-scout", taskId: "old-task", attempt: 2, interruptRequestedAt: receipt.interruptRequestedAt,
+        receiptEventId: "retirement-event", lifecycleEventId: "ack-event" },
+    ]]))
+  })
+
+  it("does not prove a retirement when the verified batch differs from its original receipt", async () => {
+    harness.snapshot = snapshot
+    harness.confirmed = { ...acceptedSteer, acceptedInputIds: ["later-input"] }
+    harness.ackKey = ackKey
+    await expect(readTaskGraphRetiredScouts(client() as never, scope, loaded(), reconciliation)).resolves.toEqual(new Map())
+  })
+
+  it.each(["missing", "wrong"] as const)("does not prove retirement with a %s ack", async mode => {
+      harness.snapshot = snapshot
+      harness.confirmed = acceptedSteer
+      harness.ackKey = ackKey
+      await expect(readTaskGraphRetiredScouts(client("old-task", mode) as never, scope, loaded(), reconciliation))
+        .resolves.toEqual(new Map())
   })
 
   it("fails closed for malformed receipts and a call with a different target", async () => {

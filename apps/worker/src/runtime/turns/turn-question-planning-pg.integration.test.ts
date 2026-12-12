@@ -5,6 +5,7 @@ import type { ModelAdapter } from "@jobcopilot/agent-model"
 import { redactAgentEvent } from "@jobcopilot/shared"
 
 import { mergeCanonicalTurnQuestionContext } from "../canonical-turn-question-context.js"
+import { loadCanonicalTurnState } from "../canonical-turn-state.js"
 import { StepContextBuilder, type StepContext } from "../context/step-context-builder.js"
 import { createPgInputClaimStore } from "../context/input-claim-store.js"
 import { recoverAnsweredQuestionContext } from "../question-answer-recovery.js"
@@ -17,11 +18,25 @@ import { buildCognitiveActionAgenda } from "./cognitive-action-agenda.js"
 import { buildCognitiveAgendaReceipt, cognitiveAgendaReceiptIdempotencyKey } from "./cognitive-agenda-receipt.js"
 import { taskGraphItemId, TASK_GRAPH_SNAPSHOT_VERSION } from "../subagents/task-graph-snapshot.js"
 import { buildModelRequest } from "./turn-engine-messages.js"
-import { claimTurnLease } from "./lease.js"
+import { claimTurnLease, type TurnLease } from "./lease.js"
+import { TurnQuestionSteeringRefreshCommittedError } from "./turn-question-contract.js"
 import { createPgTurnQuestionStore } from "./turn-question-store.js"
 import { questionId, questionItemId, type TurnQuestionPool } from "./turn-question-store-guards.js"
 import type { TurnQuestionPlanningReadOwner, TurnQuestionPlanningWaitRef } from "./turn-question-planning-contract.js"
 import { readTurnQuestionPlanningHistory, readTurnQuestionPlanningWait } from "./turn-question-planning-history.js"
+import { createPgTurnEngineStore } from "./turn-engine-store.js"
+import { TurnExecutionEventWriter } from "./turn-execution-events.js"
+import { executeNativeQuestionTool } from "./turn-execution-question.js"
+import { createToolRouterExecutor } from "./turn-engine-helpers.js"
+import type { ModelStepResult } from "./turn-engine-model.js"
+import type { TurnExecutionIdentity, TurnExecutionStore } from "./turn-execution-types.js"
+import { createAskUserTool } from "../tools/ask-user.js"
+import { InMemoryToolLifecycleSink, ToolLifecycle } from "../tools/lifecycle.js"
+import { InMemoryToolResultReferenceStore } from "../tools/redaction.js"
+import { ToolRegistry } from "../tools/registry.js"
+import { ToolRouter } from "../tools/router.js"
+import { PolicyEngine } from "../policy/index.js"
+import type { RuntimeToolDefinition } from "../tools/types.js"
 
 const DATABASE_NAME = "applymate_agent_brain_ci"
 const PRIVATE_EVENT = "agent.plan.clarification"
@@ -52,6 +67,11 @@ const intent = {
   question: "Which region should I prioritize?",
   options: [{ label: "Berlin", value: "berlin" }],
 } as const
+const questionPolicy = new PolicyEngine({ snapshot: { version: "policy.v1", rules: [{
+  id: "question-planning-pg-test", roles: ["orchestrator"], tools: ["agent.ask_user"], toolVersions: ["1"],
+  risks: ["internal_write"], domains: ["coordination"], requiredCapabilities: ["canManageChildren"],
+  outcome: "allow", reasonCode: "question_planning_test", reason: "Allow the built-in root question in this fixture",
+}] } })
 const fixtures: Fixture[] = []
 let admin: Pool | undefined
 let writer: Pool | undefined
@@ -250,7 +270,7 @@ async function insertInput(client: PoolClient, fixture: Fixture, input: InputSee
     itemId, taskId: null, correlationId: fixture.turnId, idempotencyKey: `agent-command:${input.clientMessageId}`, payload: eventPayload })
 }
 
-async function seedFixture(pool: Pool, options: { name: string; planning?: boolean; pendingSteering?: boolean }): Promise<Fixture> {
+async function seedFixture(pool: Pool, options: { name: string; planning?: boolean; pendingSteering?: boolean; nativeQuestion?: boolean }): Promise<Fixture> {
   const suffix = randomUUID()
   const fixture: Fixture = {
     userId: `planning-user-${suffix}`, email: `planning-${suffix}@example.invalid`,
@@ -272,7 +292,7 @@ async function seedFixture(pool: Pool, options: { name: string; planning?: boole
     await client.query(`INSERT INTO "User" ("id", "email", "updatedAt") VALUES ($1, $2, CURRENT_TIMESTAMP)`, [fixture.userId, fixture.email])
     await client.query(`INSERT INTO "agent_sessions" ("id", "userId", "goal", "status", "source", "updatedAt")
       VALUES ($1, $2, $3, 'running', 'test', CURRENT_TIMESTAMP)`, [fixture.sessionId, fixture.userId, options.name])
-    const turnInput = { clientMessageId: fixture.originalClientMessageId }
+    const turnInput = { clientMessageId: fixture.originalClientMessageId, ...(options.nativeQuestion ? { goal: options.name } : {}) }
     await client.query(`INSERT INTO "agent_turns"
       ("id", "sessionId", "userId", "status", "source", "input", "modelProfileSnapshot", "toolPolicySnapshot", "budgetSnapshot",
        "rootTaskId", "leaseOwnerId", "leaseExpiresAt", "leaseStartedAt", "leaseVersion", "updatedAt")
@@ -332,12 +352,14 @@ async function seedFixture(pool: Pool, options: { name: string; planning?: boole
     fixture.agendaEventId = await insertEvent(client, { fixture, sequence: agendaSequence, type: "cognitive.agenda", actor: "orchestrator",
       itemId: null, taskId: fixture.rootTaskId, correlationId: fixture.stepId, idempotencyKey: agendaKey, payload: agendaReceipt })
     await client.query(`UPDATE "agent_sessions" SET "eventSequence" = $2 WHERE "id" = $1`, [fixture.sessionId, agendaSequence])
-    const callInput = { question: intent.question, choices: intent.options }
-    await client.query(`INSERT INTO "agent_items"
-      ("id", "sessionId", "turnId", "stepId", "taskId", "type", "status", "phase", "content", "startedAt", "updatedAt")
-      VALUES ($1, $2, $3, $4, $5, 'tool_call', 'started', 'commentary', $6::jsonb, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
-    [fixture.callItemId, fixture.sessionId, fixture.turnId, fixture.stepId, fixture.rootTaskId,
-      JSON.stringify({ toolCallId: fixture.callId, toolName: "agent.ask_user", toolVersion: "1", input: callInput })])
+    if (!options.nativeQuestion) {
+      const callInput = { question: intent.question, choices: intent.options }
+      await client.query(`INSERT INTO "agent_items"
+        ("id", "sessionId", "turnId", "stepId", "taskId", "type", "status", "phase", "content", "startedAt", "updatedAt")
+        VALUES ($1, $2, $3, $4, $5, 'tool_call', 'started', 'commentary', $6::jsonb, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
+      [fixture.callItemId, fixture.sessionId, fixture.turnId, fixture.stepId, fixture.rootTaskId,
+        JSON.stringify({ toolCallId: fixture.callId, toolName: "agent.ask_user", toolVersion: "1", input: callInput })])
+    }
     await client.query("COMMIT")
   } catch (error) {
     await client.query("ROLLBACK").catch(() => undefined)
@@ -367,6 +389,55 @@ async function stageAndCompleteQuestion(pool: TurnQuestionPool, fixture: Fixture
   } finally {
     client.release()
   }
+}
+
+function executionStore(pool: TurnQuestionPool): TurnExecutionStore {
+  const store = createPgTurnEngineStore(pool)
+  return {
+    startStep: input => store.startStep({ ...withoutIdentity(input), owner: input.identity }),
+    updateStep: input => store.updateStep({ ...withoutIdentity(input), owner: input.identity }),
+    stageQuestionUsage: input => {
+      if (input.identity.kind !== "turn") throw new Error("Native question fixture requires a root Turn identity")
+      return store.stageQuestionUsage!({ ...withoutIdentity(input), owner: input.identity })
+    },
+    createItem: input => store.createItem({ ...withoutIdentity(input), owner: input.identity }),
+    updateItem: input => store.updateItem({ ...withoutIdentity(input), owner: input.identity }),
+    appendEvent: input => store.appendEvent({ ...withoutIdentity(input), owner: input.identity }),
+  }
+}
+
+function withoutIdentity<T extends { identity: TurnExecutionIdentity }>(input: T): Omit<T, "identity"> {
+  const { identity: _identity, ...rest } = input
+  return rest
+}
+
+async function stageNativeQuestion(pool: TurnQuestionPool, fixture: Fixture): Promise<void> {
+  fixture.callItemId = `turn:${fixture.turnId}:item:tool-call:${fixture.callId}`
+  fixture.resultItemId = `turn:${fixture.turnId}:item:tool-result:${fixture.callId}`
+  const lifecycle = new ToolLifecycle({ sink: new InMemoryToolLifecycleSink(), references: new InMemoryToolResultReferenceStore() })
+  const router = new ToolRouter(new ToolRegistry([createAskUserTool() as RuntimeToolDefinition]), lifecycle, questionPolicy)
+  const output: ModelStepResult = {
+    text: "", reasoningSummary: "", finishReason: "tool_calls", provider: "fixture", model: "fixture", continuation: null,
+    usage: { inputTokens: 31, outputTokens: 9, estimatedCostUsd: 0.004 },
+    toolCalls: [{ id: fixture.callId, name: "agent.ask_user", arguments: { question: intent.question, choices: intent.options } }],
+  }
+  const options = {
+    identity: fixture.owner,
+    scope: { userId: fixture.userId },
+    goal: "Prepare a question for the next planning step",
+    snapshot: { system: [], profile: [], steerHistory: [], businessRefs: [], toolObservations: [] },
+    contextBuilder: { build: async () => { throw new Error("Not used by native question fixture") } },
+    store: executionStore(pool),
+    model: {} as ModelAdapter,
+    tools: [{ name: "agent.ask_user", version: "1" }],
+    executeTool: createToolRouterExecutor(router),
+    actorRole: "orchestrator" as const,
+    capabilities: ["canManageChildren"],
+    idFactory: (prefix: string) => prefix,
+  }
+  const writer = new TurnExecutionEventWriter(options)
+  await executeNativeQuestionTool(options, writer, { id: fixture.stepId, ordinal: 1 }, output.toolCalls[0]!, output,
+    () => new Date(), () => undefined)
 }
 
 function createQuestionStore(applicationName: string) {
@@ -529,7 +600,7 @@ describePg("planning clarification wait persistence on disposable PostgreSQL", (
     runtimeRoleCreated = true
     await admin.query(`GRANT USAGE ON SCHEMA public TO "${role}"`)
     await admin.query(`GRANT SELECT ON TABLE public."agent_sessions", public."agent_turns", public."sub_agent_tasks", public."agent_steps",
-      public."agent_items", public."agent_events", public."agent_outbox", public."agent_inputs" TO "${role}"`)
+      public."agent_items", public."agent_events", public."agent_outbox", public."agent_inputs", public."agent_context_snapshots" TO "${role}"`)
     await admin.query(`GRANT UPDATE ("eventSequence") ON "agent_sessions" TO "${role}"`)
     await admin.query(`GRANT UPDATE ("status", "revision", "completedAt", "updatedAt") ON "agent_turns" TO "${role}"`)
     await admin.query(`GRANT UPDATE ("attemptCount", "status", "leaseOwner", "leaseExpiresAt", "failureReason", "completedAt", "updatedAt", "allowedActions")
@@ -537,7 +608,8 @@ describePg("planning clarification wait persistence on disposable PostgreSQL", (
     await admin.query(`GRANT UPDATE ("objectiveDigest", "canonicalOriginDigest", "objectiveIndexSemanticsVersion")
       ON public."agent_turns" TO "${role}"`)
     await admin.query(`GRANT UPDATE ("status", "errorCode", "finishReason", "inputTokens", "outputTokens", "estimatedCostUsd", "completedAt", "inputThroughSequence", "consumedInputIds") ON "agent_steps" TO "${role}"`)
-    await admin.query(`GRANT UPDATE ("status", "content", "revision", "completedAt", "updatedAt") ON "agent_items" TO "${role}"`)
+    await admin.query(`GRANT INSERT ("id", "sessionId", "turnId", "taskId", "ordinal", "attempt", "status", "inputThroughSequence", "consumedInputIds", "modelProfileSnapshot", "startedAt") ON "agent_steps" TO "${role}"`)
+    await admin.query(`GRANT UPDATE ("status", "phase", "content", "revision", "startedAt", "completedAt", "updatedAt") ON "agent_items" TO "${role}"`)
     await admin.query(`GRANT UPDATE ("status", "consumedByStepId", "consumedAt") ON "agent_inputs" TO "${role}"`)
     await admin.query(`GRANT INSERT ("id", "sessionId", "turnId", "stepId", "taskId", "type", "status", "phase", "revision", "content", "startedAt", "completedAt", "updatedAt") ON "agent_items" TO "${role}"`)
     await admin.query(`GRANT INSERT ("id", "sessionId", "turnId", "itemId", "taskId", "sequence", "type", "actor", "correlationId", "causationId", "idempotencyKey", "payload") ON "agent_events" TO "${role}"`)
@@ -706,10 +778,10 @@ describePg("planning clarification wait persistence on disposable PostgreSQL", (
       eventSequence: before.rows[0]?.eventSequence, stepStatus: "streaming", questionCount: 0, eventCount: 0, outboxCount: 0, privateCount: 0 })
   })
 
-  it("serializes Session-locked accepted steering on either side of the wait capture", async () => {
-    const beforeFixture = await seedFixture(admin!, { name: "steer queued before wait" })
+  it("refreshes a stale question when steering wins, reloads canonically, and commits the wait when it wins", async () => {
+    const beforeFixture = await seedFixture(admin!, { name: "steer accepted after Step context", nativeQuestion: true })
     const beforePool = runtimePool(writer!, `clarification_wait_after_accept_${beforeFixture.turnId}`)
-    await stageAndCompleteQuestion(beforePool, beforeFixture)
+    await stageNativeQuestion(beforePool, beforeFixture)
     const beforeLock = await beginSessionBlocker(beforeFixture)
     const acceptFirstName = `clarify_accept_first_${beforeFixture.turnId.slice(-8)}`
     const waitAfterName = `clarify_wait_after_accept_${beforeFixture.turnId.slice(-8)}`
@@ -720,16 +792,84 @@ describePg("planning clarification wait persistence on disposable PostgreSQL", (
     try {
       acceptBefore = acceptSteer(beforeFixture, acceptFirstName, beforeSteerId)
       await waitForLockWait(acceptFirstName, beforeLock.pid)
-      waitAfterAccept = createPgTurnQuestionStore(runtimePool(writer!, waitAfterName))
-        .waitForQuestion({ owner: beforeFixture.owner, stepId: beforeFixture.stepId, toolCallId: beforeFixture.callId, now: new Date() })
+      waitAfterAccept = expect(createPgTurnQuestionStore(runtimePool(writer!, waitAfterName))
+        .waitForQuestion({ owner: beforeFixture.owner, stepId: beforeFixture.stepId, toolCallId: beforeFixture.callId, now: new Date() }))
+        .rejects.toBeInstanceOf(TurnQuestionSteeringRefreshCommittedError)
       await waitForLockWait(waitAfterName)
       await beforeLock.client.query("COMMIT")
       releasedBefore = true
       await Promise.all([acceptBefore, waitAfterAccept])
-      const beforeReceipt = await planningEvent(admin!, beforeFixture, questionId(beforeFixture.owner, beforeFixture.stepId, beforeFixture.callId))
-      expect(beforeReceipt.payload.pendingSteers).toEqual(expect.arrayContaining([
-        expect.objectContaining({ id: beforeSteerId, status: "accepted" }),
-      ]))
+      const refreshed = await admin!.query<{ turnStatus: string; stepStatus: string; stepErrorCode: string; inputTokens: number; outputTokens: number; estimatedCostMatches: boolean;
+        questionCount: number; planningCount: number; refreshEvents: number }>(`SELECT turn."status" AS "turnStatus", step."status" AS "stepStatus", step."errorCode" AS "stepErrorCode",
+        step."inputTokens", step."outputTokens", step."estimatedCostUsd" = $5::numeric AS "estimatedCostMatches",
+        (SELECT COUNT(*)::int FROM "agent_items" WHERE "sessionId" = turn."sessionId" AND "turnId" = turn."id" AND "type" = 'question') AS "questionCount",
+        (SELECT COUNT(*)::int FROM "agent_events" WHERE "sessionId" = turn."sessionId" AND "turnId" = turn."id" AND "type" = $2) AS "planningCount",
+        (SELECT COUNT(*)::int FROM "agent_events" WHERE "sessionId" = turn."sessionId" AND "turnId" = turn."id"
+          AND "idempotencyKey" LIKE $3) AS "refreshEvents"
+        FROM "agent_turns" AS turn JOIN "agent_steps" AS step ON step."sessionId" = turn."sessionId" AND step."turnId" = turn."id"
+        WHERE turn."id" = $1 AND step."id" = $4`, [beforeFixture.turnId, PRIVATE_EVENT,
+        `turn:${beforeFixture.turnId}:event:question-steering-refresh:%`, beforeFixture.stepId, "0.004"])
+      expect(refreshed.rows).toEqual([{ turnStatus: "in_progress", stepStatus: "failed", stepErrorCode: "steering_changed_before_question_wait",
+        inputTokens: 31, outputTokens: 9, estimatedCostMatches: true, questionCount: 0, planningCount: 0, refreshEvents: 4 }])
+      const invalidated = await admin!.query<{ type: string; status: string | null; errorCode: string | null; output: unknown }>(`SELECT item."type",
+        item."content"->>'status' AS "status", item."content"->>'errorCode' AS "errorCode", item."content"->'output' AS "output"
+        FROM "agent_items" AS item WHERE item."sessionId" = $1 AND item."turnId" = $2 AND item."stepId" = $3
+          AND item."type" IN ('tool_call', 'tool_result') ORDER BY item."type"`,
+      [beforeFixture.sessionId, beforeFixture.turnId, beforeFixture.stepId])
+      expect(invalidated.rows).toEqual([
+        { type: "tool_call", status: "failed", errorCode: "steering_changed_before_question_wait", output: null },
+        { type: "tool_result", status: null, errorCode: "steering_changed_before_question_wait", output: null },
+      ])
+      await expect(createPgTurnQuestionStore(beforePool).readPendingQuestion({ owner: beforeFixture.owner, now: new Date() })).resolves.toEqual({ status: "none" })
+      const input = await admin!.query<{ status: string; acceptedSequence: string }>(`SELECT "status", "acceptedSequence" FROM "agent_inputs" WHERE "id" = $1`, [beforeSteerId])
+      expect(input.rows).toHaveLength(1)
+      expect(input.rows[0]?.status).toBe("accepted")
+      expect(BigInt(input.rows[0]!.acceptedSequence)).toBeGreaterThan(beforeFixture.inputCursor)
+
+      const lease: TurnLease = {
+        turnId: beforeFixture.turnId, sessionId: beforeFixture.sessionId, userId: beforeFixture.userId,
+        ownerId: beforeFixture.owner.ownerId, leaseVersion: beforeFixture.owner.leaseVersion,
+        leaseStartedAt: new Date(Date.now() - 60_000), leaseExpiresAt: beforeFixture.owner.leaseExpiresAt,
+      }
+      const reloaded = await loadCanonicalTurnState(beforePool, lease)
+      expect(reloaded.pendingToolCalls ?? []).toEqual([])
+      const failedAsk = reloaded.snapshot.toolObservations.filter(observation => observation.id === `tool-result:${beforeFixture.callId}`)
+      expect(failedAsk).toHaveLength(1)
+      expect(failedAsk[0]?.content).toMatchObject({
+        toolName: "agent.ask_user", status: "failed", output: null, errorCode: "steering_changed_before_question_wait",
+      })
+      if (!reloaded.resume) throw new Error("Canonical refresh reload did not return a resumable checkpoint")
+      expect(reloaded.resume.inputThroughSequence).toBe(beforeFixture.inputCursor)
+      expect(reloaded.resume.consumedInputIds).toEqual([beforeFixture.originalInputId])
+
+      const nextStepId = `planning-next-step-${randomUUID()}`
+      const turnStore = createPgTurnEngineStore(beforePool)
+      const nextStep = await turnStore.startStep({ owner: beforeFixture.owner, stepId: nextStepId, ordinal: reloaded.resume.nextOrdinal,
+        attempt: 1, inputThroughSequence: reloaded.resume.inputThroughSequence,
+        consumedInputIds: reloaded.resume.consumedInputIds, modelProfileSnapshot: {}, now: new Date() })
+      expect(nextStep.ordinal).toBe(reloaded.resume.nextOrdinal)
+      const inputStore = createPgInputClaimStore(beforePool, { userId: beforeFixture.userId })
+      const builder = new StepContextBuilder(inputStore, undefined, () => new Date(), {
+        userId: beforeFixture.userId, sessionId: beforeFixture.sessionId, turnId: beforeFixture.turnId,
+        rootTaskId: beforeFixture.rootTaskId, parentTaskId: beforeFixture.rootTaskId,
+        turnLeaseOwner: lease.ownerId, turnLeaseVersion: lease.leaseVersion,
+        parentLeaseOwner: lease.ownerId, parentAttemptCount: 1,
+      })
+      const replan = await builder.build({ scope: { userId: beforeFixture.userId }, sessionId: beforeFixture.sessionId,
+        turnId: beforeFixture.turnId, stepId: nextStepId, snapshot: reloaded.snapshot,
+        rootInputId: beforeFixture.originalInputId, taskId: beforeFixture.rootTaskId, mode: "new",
+        lease: { ownerId: lease.ownerId, leaseVersion: lease.leaseVersion, now: new Date() } })
+      expect(replan.blocks).toEqual(expect.arrayContaining([expect.objectContaining({ layer: "pending_input", source: "user_input",
+        content: expect.objectContaining({ inputId: beforeSteerId, text: `Current instruction ${beforeSteerId}` }) })]))
+      expect(replan.consumedInputIds).toContain(beforeSteerId)
+      const consumed = await admin!.query<{ status: string; consumedByStepId: string | null; inputThroughSequence: string; consumedInputIds: string[] }>(
+        `SELECT input."status", input."consumedByStepId", step."inputThroughSequence", step."consumedInputIds"
+         FROM "agent_inputs" AS input CROSS JOIN "agent_steps" AS step
+         WHERE input."id" = $1 AND step."id" = $2`, [beforeSteerId, nextStepId])
+      expect(consumed.rows).toEqual([{
+        status: "consumed", consumedByStepId: nextStepId,
+        inputThroughSequence: input.rows[0]!.acceptedSequence, consumedInputIds: [beforeFixture.originalInputId, beforeSteerId],
+      }])
     } finally {
       if (!releasedBefore) await beforeLock.client.query("ROLLBACK").catch(() => undefined)
       if (acceptBefore || waitAfterAccept) await Promise.allSettled([...(acceptBefore ? [acceptBefore] : []), ...(waitAfterAccept ? [waitAfterAccept] : [])])

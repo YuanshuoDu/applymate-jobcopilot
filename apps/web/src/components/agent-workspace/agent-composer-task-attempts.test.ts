@@ -66,6 +66,30 @@ describe('AgentComposerTaskAttemptRegistry', () => {
     expect(fetcher).toHaveBeenCalledTimes(2)
   })
 
+  it('reuses the same country-bound identity after an unknown result and rejects a changed country', async () => {
+    const keys: Array<string | null> = []
+    let attempts = 0
+    const fetcher = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      keys.push(messageId(init))
+      if (attempts++ === 0) throw new Error('Network outcome unknown')
+      return accepted('session-a')
+    })
+    const registry = new AgentComposerTaskAttemptRegistry({ fetcher, makeClientMessageId: () => 'country-bound-key' })
+    const target: ComposerTaskAttemptTarget = { kind: 'selected-session', sessionId: 'session-a' }
+    const first = registry.get(target, 'Find roles', 'IE')
+
+    await expect(first.start('Find roles', '', 'session-a', 'IE')).rejects.toThrow('Network outcome unknown')
+    expect(() => registry.get(target, 'Find roles', 'US')).toThrow(ComposerTaskAttemptConflictError)
+    expect(fetcher).toHaveBeenCalledTimes(1)
+    const sameCountryRetry = registry.get(target, 'Find roles', 'IE')
+    await sameCountryRetry.start('Find roles', '', 'session-a', 'IE')
+
+    expect(keys).toEqual(['country-bound-key', 'country-bound-key'])
+    expect(() => registry.get(target, 'Find roles', 'US')).toThrow(ComposerTaskAttemptConflictError)
+    expect(() => registry.get(target, 'Find roles')).toThrow(ComposerTaskAttemptConflictError)
+    expect(fetcher).toHaveBeenCalledTimes(2)
+  })
+
   it('aliases a created new Session so an uncertain start can be retried after reopening it', async () => {
     const calls: Array<{ url: string; key: string | null }> = []
     let starts = 0
