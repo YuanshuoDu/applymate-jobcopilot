@@ -86,19 +86,46 @@ describe("current TaskGraph capacity projection", () => {
 
     const result = withTaskGraphCurrentPlanningObservation(base, facts, 4, nodes, maxChars)
     expect(JSON.stringify(result).length).toBeLessThanOrEqual(maxChars)
+    expect(JSON.stringify(result)).toBe(JSON.stringify({ ...base, nodeCapacity: capacityValue }))
     expect(result).toHaveProperty("nodeCapacity", capacityValue)
     expect(result).not.toHaveProperty("taskReportedCounts")
   })
 
-  it("retains capacity and counts when all projected facts fit", () => {
-    const nodes = [currentNode({ verificationCriterionIds: ["finding-count"] })]
+  it("preserves legacy serialized bytes when all projected facts fit", () => {
+    const nodes = [currentNode({ status: "completed", verificationCriterionIds: ["finding-count"] })]
     const base = { kind: "task_graph_current", revision: 4, nodes }
-    const facts = planningFacts()
+    const facts = {
+      ...planningFacts(),
+      scoutOverlap: {
+        coverage: "complete",
+        scouts: [{
+          key: "current", taskStatus: "completed", resultStatus: "completed", resultCoverage: "complete",
+          reportedCount: 8, sharedCount: 3,
+        }],
+      },
+    }
 
     const result = withTaskGraphCurrentPlanningObservation(base, facts, 4, nodes, 10_000)
 
-    expect(result).toHaveProperty("nodeCapacity")
-    expect(result).toHaveProperty("taskReportedCounts")
+    expect(JSON.stringify(result)).toBe(JSON.stringify({
+      ...base,
+      taskReportedCounts: {
+        discoveredJobs: { knownCount: 8, coverage: "complete" },
+        analyzedJobs: { knownCount: 6, coverage: "complete" },
+        prepareJobs: { knownCount: 9, coverage: "complete" },
+        artifactReferences: { knownCount: 7, coverage: "complete" },
+        reviewOutcomes: { knownCount: 10, coverage: "complete" },
+      },
+      nodeCapacity: {
+        nodeCount: 1, maxNodes: 8, remaining: 7, ordinaryRemaining: 6, reserveActive: true, repairRecorded: false,
+      },
+      taskReportedScoutOverlap: {
+        coverage: "complete",
+        scouts: [{
+          key: "current", taskStatus: "completed", resultCoverage: "complete", reportedCount: 8, sharedCount: 3,
+        }],
+      },
+    }))
     expect(JSON.stringify(result).length).toBeLessThanOrEqual(10_000)
   })
 
