@@ -71,7 +71,7 @@ async function identity(pool: PoolConnectionSource): Promise<Identity> {
         AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members AS membership WHERE membership.roleid = owner.oid)
         AND NOT has_schema_privilege(owner.rolname, 'public', 'CREATE') AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_class AS relation
           JOIN pg_catalog.pg_namespace AS namespace ON namespace.oid = relation.relnamespace WHERE namespace.nspname = 'public'
-          AND relation.relname = ANY($3::text[]) AND relation.relowner = owner.oid)) AS "definerRoleSafe",
+          AND relation.relname = ANY($2::text[]) AND relation.relowner = owner.oid)) AS "definerRoleSafe",
       EXISTS (SELECT 1 FROM pg_catalog.pg_roles AS owner JOIN pg_catalog.pg_namespace AS read_ns ON read_ns.nspowner = owner.oid
         WHERE owner.rolname = 'applymate_durable_wait_create_owner' AND read_ns.nspname = $4
           AND (SELECT count(*) = ${READ_VIEWS.length} FROM unnest($5::text[]) AS view_name(name)

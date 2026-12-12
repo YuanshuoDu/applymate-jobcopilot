@@ -1,6 +1,6 @@
 import type pg from "pg"
 import { describe, expect, it, vi } from "vitest"
-import { assertDurableWaitCreatePools, DurableWaitCreateConfigError, resolveDurableWaitCreateConfig } from "./durable-wait-create-config.js"
+import { assertDurableWaitCreatePools, DurableWaitCreateConfigError, inspectDurableWaitCreatePools, resolveDurableWaitCreateConfig } from "./durable-wait-create-config.js"
 
 type Identity = {
   databaseName: string; databaseOid: string; serverAddress: string | null; serverPort: number | null; postmasterStartedAt: string
@@ -12,8 +12,11 @@ const base: Identity = { databaseName: "test", databaseOid: "123", serverAddress
   postmasterStartedAt: "2026-12-11T00:00:00Z", login: "worker_login", sessionLogin: "worker_login", elevated: false,
   functionInstalled: true, canExecute: false, capabilityMember: false, directCapabilityMember: false, capabilityAdmin: false,
   capabilityRoleSafe: true, tablesReady: true, directTableAccess: false, capabilitySchemaCreate: false, definerRoleSafe: true, gateReadReady: true }
-function pool(row: Identity): Pick<pg.Pool, "connect"> {
-  const client = { query: vi.fn(async () => ({ rows: [row] })), release: vi.fn() }
+type IdentityQuery = Readonly<{ sql: string; values: readonly unknown[] }>
+function pool(row: Identity, capture?: (query: IdentityQuery) => void): Pick<pg.Pool, "connect"> {
+  const client = { query: vi.fn(async (sql: string, values: readonly unknown[] = []) => {
+    capture?.({ sql, values }); return { rows: [row] }
+  }), release: vi.fn() }
   return { connect: vi.fn(async () => client) } as unknown as Pick<pg.Pool, "connect">
 }
 const capability: Identity = { ...base, login: "wait_login", sessionLogin: "wait_login", canExecute: true,
@@ -39,6 +42,15 @@ describe("durable Wait create runtime configuration", () => {
   })
   it("requires distinct non-elevated logins on the same live database with no table grants", async () => {
     await expect(assertDurableWaitCreatePools({ workerPool: pool(base), capabilityPool: pool(capability) })).resolves.toBeUndefined()
+  })
+  it("checks definer ownership against protected app tables while allowing its private key and nonce tables", async () => {
+    const calls: IdentityQuery[] = []
+    const readiness = await inspectDurableWaitCreatePools({ workerPool: pool(base, query => calls.push(query)), capabilityPool: pool(capability) })
+    const query = calls[0]
+    expect(readiness.workerDefinerRoleSafe && readiness.capabilityDefinerRoleSafe).toBe(true)
+    expect(query?.sql).toContain('relation.relname = ANY($2::text[]) AND relation.relowner = owner.oid')
+    expect(query?.values[1]).toEqual(["agent_sessions", "agent_turns", "agent_steps", "sub_agent_tasks", "agent_wait_conditions"])
+    expect(query?.values[2]).toEqual(expect.arrayContaining(["agent_durable_wait_create_key_v1", "agent_durable_wait_create_nonce_v1"]))
   })
   it.each([
     ["different database", { capability: { ...capability, databaseOid: "other" } }],
