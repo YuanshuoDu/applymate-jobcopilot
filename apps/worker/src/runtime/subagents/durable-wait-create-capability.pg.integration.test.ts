@@ -39,7 +39,7 @@ const ids = { user: `wait-user-${suffix}`, session: `wait-session-${suffix}`, tu
 const roles = { worker: `wait_worker_${suffix}`, candidate: `wait_candidate_${suffix}`, capability: `wait_cap_${suffix}` }
 const key = randomBytes(32)
 let admin: Pool | undefined, worker: Pool | undefined, candidate: Pool | undefined, capability: Pool | undefined
-let ddlSql: string | undefined, gateReadSql: string | undefined, gateTransitionSql: string | undefined
+let rlsSql: string | undefined, ddlSql: string | undefined, gateReadSql: string | undefined, gateTransitionSql: string | undefined
 let fixtureCreated = false
 const scheduledRedisUrl = "redis://127.0.0.1:6379/15"
 const lease: TurnLease = { userId: ids.user, sessionId: ids.session, turnId: ids.turn, ownerId: `wait-owner-${suffix}`,
@@ -164,9 +164,20 @@ async function attemptOwnerEscalation(pool: Pool): Promise<OwnerEscalationEviden
 describePg("durable Wait create capability on the migrated PostgreSQL schema", () => {
   beforeAll(async () => {
     admin = new Pool({ connectionString: requiredDatabaseUrl(), max: 4 })
+    rlsSql = await readFile(new URL("../../../../../apps/web/prisma/rls/enable.sql", import.meta.url), "utf8")
     ddlSql = await readFile(new URL("../../../../../apps/web/prisma/rls/durable-wait-create-capability.sql", import.meta.url), "utf8")
     gateReadSql = await readFile(new URL("../../../../../apps/web/prisma/rls/durable-wait-create-scheduled-gate-read.sql", import.meta.url), "utf8")
     gateTransitionSql = await readFile(new URL("../../../../../apps/web/prisma/rls/durable-wait-create-scheduled-gate-transition.sql", import.meta.url), "utf8")
+    const rlsClient = await admin.connect()
+    try {
+      await rlsClient.query("BEGIN")
+      await rlsClient.query("SELECT set_config('app.applymate_enable_rls','on',true)")
+      await rlsClient.query(rlsSql)
+      await rlsClient.query("COMMIT")
+    } catch (error: unknown) {
+      await rlsClient.query("ROLLBACK").catch(() => undefined)
+      throw error
+    } finally { rlsClient.release() }
     await admin.query(ddlSql)
     await admin.query(gateReadSql)
     await admin.query(gateTransitionSql)
