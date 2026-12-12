@@ -146,6 +146,10 @@ describe("selected Job batch reviewed tool receipt", () => {
       selected.records.events.push({ ...row, sequence: String(sequenceOffset + index + 1),
         ...(index === 0 ? { causationId: priorEventId } : {}) })
     }
+    expect(new Set(selected.records.items.map(item => item.id)).size).toBe(4)
+    expect(new Set(selected.records.events.map(row => row.id)).size).toBe(12)
+    expect(new Set(selected.records.events.map(row => row.sequence)).size).toBe(12)
+    expect(new Set(selected.records.events.map(row => row.idempotencyKey)).size).toBe(12)
     await expect(readSelectedJobBatchToolReceipt(clientFor(selected.records).client, scope, selected.taskId,
       selected.toolCallId, "passed", ref)).resolves.toBe(true)
   })

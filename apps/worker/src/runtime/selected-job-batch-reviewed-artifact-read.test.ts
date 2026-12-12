@@ -134,9 +134,22 @@ async function fixture(corrected = false) {
         && (item.content as Record<string, unknown>).toolCallId === callId) }
     }
     if (sql.includes('FROM "agent_events"')) {
-      const keys = params[3] as string[]
-      return { rows: toolRecords.events.filter(event => event.sessionId === params[0] && event.turnId === params[1] && event.taskId === params[2]
-        && keys.includes(event.idempotencyKey)) }
+      if (sql.includes('"idempotencyKey"=ANY($4::text[])')) {
+        const keys = params[3] as string[]
+        return { rows: toolRecords.events.filter(event => event.sessionId === params[0] && event.turnId === params[1] && event.taskId === params[2]
+          && keys.includes(event.idempotencyKey)) }
+      }
+      const callId = params[3] as string, itemIds = params[4] as string[]
+      const lifecycleTypes = new Set(["tool_call.started", "tool_call.completed", "tool_call.failed", "item.started", "item.completed", "item.delta", "item.failed"])
+      const rows = toolRecords.events.filter(event => {
+        if (event.sessionId !== params[0] || event.turnId !== params[1] || event.taskId !== params[2] || !lifecycleTypes.has(event.type)) return false
+        const payload = event.payload as Record<string, unknown>, content = payload.content as Record<string, unknown> | undefined
+        return event.type.startsWith("tool_call.")
+          ? event.correlationId === callId || itemIds.includes(event.itemId ?? "") || payload.toolCallId === callId
+          : itemIds.includes(event.itemId ?? "") || itemIds.includes(String(payload.itemId ?? ""))
+            || payload.toolCallId === callId || content?.toolCallId === callId
+      })
+      return { rows: rows.slice(0, 7).map(event => ({ id: event.id })) }
     }
     throw new Error("unexpected query")
   })
@@ -150,7 +163,7 @@ describe("readSelectedJobBatchReviewedArtifactWithClient", () => {
     expect(result).toMatchObject({ ...scope, jobId: "job-1", writerTaskId: corrected ? "writer-1b" : "writer-1",
       reviewerTaskId: corrected ? "reviewer-1b" : "reviewer-1", ...(corrected ? ref2 : ref1) })
     expect(result).not.toHaveProperty("content")
-    expect(state.query.mock.calls.filter(([sql]) => typeof sql === "string" && sql.includes('FROM "agent_events"'))).toHaveLength(corrected ? 4 : 2)
+    expect(state.query.mock.calls.filter(([sql]) => typeof sql === "string" && sql.includes('FROM "agent_events"'))).toHaveLength(corrected ? 8 : 4)
     expect(await readSelectedJobBatchReviewedArtifactWithClient(state.client, scope)).toEqual(result)
   })
 
