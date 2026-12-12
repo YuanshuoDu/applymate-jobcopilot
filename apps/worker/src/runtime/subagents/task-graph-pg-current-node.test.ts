@@ -1,8 +1,15 @@
 import { Buffer } from "node:buffer"
 import { describe, expect, it } from "vitest"
+import { PolicyEngine } from "../policy/engine.js"
 import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION } from "../planning/task-graph-verification.js"
+import { createJobsDiscoverTool, type JobDiscoveryExecutionFence } from "../tools/job-discover-tool.js"
+import type { JobDiscoveryClient } from "../tools/job-discovery-client.js"
+import { InMemoryToolLifecycleSink, ToolLifecycle } from "../tools/lifecycle.js"
+import { ToolRegistry } from "../tools/registry.js"
+import { ToolRouter } from "../tools/router.js"
+import type { RuntimeToolDefinition } from "../tools/types.js"
 import { ROLE_RESULT_SCHEMA } from "./role-results.js"
-import { DISCOVERY_ATTEMPT_HEALTH_SCHEMA_VERSION } from "./child-discovery-attempt.js"
+import { createChildDiscoveryAttemptCollector, DISCOVERY_ATTEMPT_HEALTH_SCHEMA_VERSION } from "./child-discovery-attempt.js"
 import { DISCOVERY_QUERY_FOOTPRINT_SCHEMA_VERSION } from "./child-discovery-query-footprint.js"
 import { DISCOVERY_RECOVERY_SCHEMA_VERSION } from "./task-graph-discovery-recovery-contract.js"
 import { parseTaskGraphRepairReceipt, parseTaskGraphVerificationReport, TASK_GRAPH_REPAIR_RECEIPT_SCHEMA_VERSION } from "./task-graph-command-port.js"
@@ -262,8 +269,47 @@ describe("current TaskGraph query footprint projection", () => {
     expect(graph.nodes[1]).not.toHaveProperty("discoveryQueryFootprint")
   })
 
-  it("projects a repaired Scout with its exact current discovery attempt and repair receipt", () => {
-    const graph = currentTaskGraph(loadedRepair({ includeAttempt: true }))
+  it("projects a repaired Scout with the real current discovery attempt and repair receipt", async () => {
+    const fence = { taskId: "repair-task", rootTaskId: "root-1", sessionId: "session-1", turnId: "turn-1", attemptCount: 2 }
+    const collector = createChildDiscoveryAttemptCollector(fence)
+    const sink = new InMemoryToolLifecycleSink()
+    const lifecycle = new ToolLifecycle({ sink, onDiscoveryAttemptLifecycleEvent: event => collector.observeLifecycleEvent(event) })
+    const discoveryFence: JobDiscoveryExecutionFence = { userId: "user-1", ...fence, role: "scout", leaseOwner: "lease-1" }
+    const client: JobDiscoveryClient = {
+      discover: async request => ({
+        jobs: [{ id: candidateJobId, title: "Software Engineer", company: "Example", location: "Dublin", url: "https://example.test/jobs/1",
+          description: "Synthetic local fixture", fullDescription: "Synthetic local fixture", salary: null, logo: null,
+          source: "greenhouse", evidenceRefs: ["evidence-1"] }],
+        evidence: [{ evidenceId: "evidence-1", jobId: candidateJobId, kind: "source", source: "greenhouse",
+          url: "https://example.test/jobs/1", summary: "Synthetic local fixture" }],
+        nextCursor: null,
+        usage: { ledgerKey: "local-test-ledger", toolName: "jobs.discover", toolVersion: "1", toolCallId: request.toolCallId,
+          sessionId: request.sessionId, turnId: request.turnId, stepId: request.stepId, requests: 1, jobsProcessed: 1,
+          jobsSucceeded: 1, jobsFailed: 0, providerFailures: 0, aiCalls: 0, providers: ["greenhouse"], estimatedCostUsd: 0, durationMs: 1 },
+      }),
+    }
+    const tool = createJobsDiscoverTool({ client, fence: discoveryFence,
+      onEffectiveCriteria: (context, capture) => collector.observeEffectiveCriteria(context, capture) }) as RuntimeToolDefinition
+    const router = new ToolRouter(new ToolRegistry([tool]), lifecycle, new PolicyEngine({ snapshot: { version: "policy.v1", rules: [{
+      id: "test-discovery-write", roles: ["subagent"], tools: ["jobs.discover"], toolVersions: ["1"], risks: ["internal_write"],
+      domains: ["jobs"], requiredCapabilities: ["read"], outcome: "allow", reasonCode: "test_discovery_allowed", reason: "Synthetic local fixture",
+    }] } }))
+    const result = await router.execute({ scope: { userId: "user-1" }, sessionId: fence.sessionId, turnId: fence.turnId,
+      stepId: "repair-step", taskId: fence.taskId, rootTaskId: fence.rootTaskId, actorRole: "subagent", capabilities: ["read"],
+      signal: new AbortController().signal },
+    { id: "repair-discovery-call", toolName: "jobs.discover", toolVersion: "1",
+      input: { targetRoles: ["Software Engineer"], targetLocations: ["Dublin"], source: "greenhouse", pageSize: 10 } })
+    expect(result.status).toBe("completed")
+    expect(sink.events.map(event => event.phase)).toEqual(["started", "completed"])
+    const discoveryAttempt = collector.sidecar()
+    expect(discoveryAttempt).toMatchObject({ attemptCount: fence.attemptCount,
+      health: { attemptedCalls: 1, completedCalls: 1, candidateCount: 1 },
+      queryFootprint: { availability: "available", calls: [{
+        criteria: { targetRoles: ["Software Engineer"], targetLocations: ["Dublin"], source: "greenhouse", pageSize: 10, hasCursor: false },
+        outcome: "completed", requestCount: 1, observedCandidateCount: 1,
+      }] } })
+
+    const graph = currentTaskGraph(loadedRepair({ includeAttempt: true, discoveryAttempt }))
     const node = graph.nodes[1]!
 
     expect(node.resultProjection).toEqual(projectTaskGraphResult("scout", "completed", canonicalScoutEnvelope))
@@ -275,6 +321,7 @@ describe("current TaskGraph query footprint projection", () => {
     expect(graph.nodes.map(item => item.key)).toEqual(["target", "repair"])
     expect(node).not.toHaveProperty("discoveryAttemptHealth")
     expect(node).not.toHaveProperty("discoveryQueryFootprint")
+    expect(JSON.stringify(node.resultProjection)).not.toContain("discoveryAttempt")
   })
 
   it("keeps repaired results unavailable for stale or malformed attempts and any recovery sidecar", () => {

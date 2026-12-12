@@ -31141,8 +31141,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       repairNodeKey: "scout-repair", repairTaskId: repairTask, verifierVersion: TASK_GRAPH_VERIFIER_VERSION,
       evidenceDigest: repairReport?.evidenceDigest,
     })
-    const discoveryAttempt = record(repairResult?.discoveryAttempt)
-    expect(Boolean(discoveryAttempt) && discoveryAttempt?.attemptCount === persistedRepair.rows[0]?.attemptCount).toBe(true)
+    // This repair uses jobs.search, which does not emit a jobs.discover sidecar.
+    expect(repairResult).not.toHaveProperty("discoveryAttempt")
 
     const graphScope = { userId: value.userId, sessionId: value.sessionId, turnId: value.turnId,
       rootTaskId, parentTaskId: rootTaskId }
