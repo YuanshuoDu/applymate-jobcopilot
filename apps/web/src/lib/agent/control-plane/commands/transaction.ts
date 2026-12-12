@@ -1,15 +1,16 @@
 import { randomUUID } from "node:crypto"
 
 import { Prisma } from "@prisma/client"
-import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, SELECTED_JOB_BATCH_PREPARATION_INTENT, TurnIntentSchema, validate, type InputContentPart, type TurnSource, type VerifiedShortlistSelectionBinding } from "@jobcopilot/agent-protocol"
+import { TurnIntentSchema, validate, type InputContentPart, type TurnSource, type VerifiedShortlistSelectionBinding } from "@jobcopilot/agent-protocol"
+import type { ObjectiveSponsorshipTargetCountry } from "@jobcopilot/shared"
 
 import { appendAgentEventWithOutboxInTransaction } from "../../session/fact-store"
 import { readRootOutputTokenBudgetSnapshot } from "../root-output-token-budget"
 import { activeTurnChanged, sessionNotFound } from "./errors"
+import { bindRootTurnInput } from "./objective-turn-country-binding"
 import type { CommandDisposition, CommandIdentity, InterruptDisposition, ObjectiveVerificationRequirements, SelectedJobPreparationScope, ServerAgentTurnIntent } from "./types"
 
-export { fallbackDisposition, findExistingCommand } from "./existing-command"
-export type { ExistingCommand } from "./existing-command"
+export { fallbackDisposition, findExistingCommand, type ExistingCommand } from "./existing-command"
 
 export const ACTIVE_TURN_STATUSES = ["queued", "in_progress", "waiting_for_dependency", "waiting_for_approval", "waiting_for_user"] as const
 
@@ -85,35 +86,32 @@ function actorFor(source: TurnSource): "user" | "system" { return source === "us
 
 export async function createRootTurn(
   tx: CommandTransaction,
-  command: CommandIdentity,
+  command: CommandIdentity & { targetTurnId?: string },
   content: InputContentPart[],
   explicitGoal?: string,
   selectedJobPreparation?: SelectedJobPreparationScope,
   intent?: ServerAgentTurnIntent,
   verificationRequirements?: ObjectiveVerificationRequirements | null, verifiedShortlistSelection?: VerifiedShortlistSelectionBinding,
+  sponsorshipTargetCountry?: ObjectiveSponsorshipTargetCountry,
   options: RootTurnCreationOptions = {},
 ): Promise<ActiveTurn> {
-  const goal = explicitGoal ?? (content.filter((part) => part.type === "text").map((part) => part.text).join("\n").trim() || "Process the provided content")
-  const selectedJobBatch = command.source === "user" && intent?.kind === SELECTED_JOB_BATCH_PREPARATION_INTENT.kind && intent.version === SELECTED_JOB_BATCH_PREPARATION_INTENT.version && verifiedShortlistSelection !== undefined && selectedJobPreparation === undefined && verificationRequirements === undefined
-  const interactiveDiscovery = command.source === "user" && intent !== undefined && validate(TurnIntentSchema, intent) && intent.kind === "interactive_discovery_shortlist" && intent.version === 1
-  if ((intent?.kind === SELECTED_JOB_BATCH_PREPARATION_INTENT.kind || verifiedShortlistSelection !== undefined) && !selectedJobBatch) throw new Error("selected_job_batch_turn_binding_invalid")
+  const binding = await bindRootTurnInput(tx, {
+    command, content, explicitGoal, selectedJobPreparation, intent,
+    verificationRequirements, verifiedShortlistSelection, sponsorshipTargetCountry,
+  })
+  const interactiveDiscovery = command.source === "user" && intent !== undefined
+    && validate(TurnIntentSchema, intent)
+    && intent.kind === "interactive_discovery_shortlist" && intent.version === 1
+  const executionMode = binding.executionMode ?? (interactiveDiscovery ? "canonical_task_graph" as const : undefined)
   const turn = await tx.agentTurn.create({
     data: {
       id: randomUUID(),
       sessionId: command.sessionId,
       userId: command.userId,
-      ...(command.source === "user" && (selectedJobBatch || interactiveDiscovery || (intent?.kind === OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.kind && intent.version === OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.version)) ? { executionMode: "canonical_task_graph" as const } : {}),
+      ...(executionMode ? { executionMode } : {}),
       status: "queued",
       source: command.source,
-      input: json({
-        goal,
-        content,
-        clientMessageId: command.clientMessageId,
-        ...(selectedJobPreparation ? { selectedJobPreparation } : {}),
-        ...(intent ? { intent } : {}),
-        ...(selectedJobBatch ? { verifiedShortlistSelection } : {}),
-        ...(verificationRequirements !== undefined ? { verificationRequirements } : {}),
-      }),
+      input: json(binding.input),
       modelProfileSnapshot: json({}),
       toolPolicySnapshot: json({}),
       budgetSnapshot: json(options.budgetSnapshot ?? readRootOutputTokenBudgetSnapshot()),
