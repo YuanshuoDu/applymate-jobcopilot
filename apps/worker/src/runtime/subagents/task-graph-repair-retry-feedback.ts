@@ -1,5 +1,6 @@
 import { TASK_GRAPH_LIMITS, type TaskGraphProposal } from "../planning/task-graph.js"
 import { projectTaskGraphRepairDependentIndexes } from "./task-graph-repair-dependents.js"
+import { projectTaskGraphRepairIndependentWaves } from "./task-graph-repair-independent-waves.js"
 import { canonicalTaskGraphRepairRetryValue, consumeRepairRepetitionEvidence,
   type RepairRepetitionEvidence, type RepairRepetitionObserver } from "./task-graph-repair-repetition.js"
 
@@ -10,6 +11,7 @@ export type TaskGraphRepairRetryFeedback = Readonly<{
   repairBlocks?: readonly TaskGraphRepairRetryBlock[]
   deferredNodeIndexes?: readonly number[]
   nextAction?: "change_strategy"
+  independentNodeWaves?: readonly (readonly number[])[]
 }>
 type Snapshot = Readonly<{ proposal: TaskGraphProposal; canonical: string; criterionCounts: readonly (number | null)[] }>
 type Binding = Snapshot & Readonly<{ blocks: readonly TaskGraphRepairRetryBlock[]; repetitionEvidence?: RepairRepetitionEvidence }>
@@ -114,7 +116,7 @@ export function createTaskGraphRepairRetryError(
 
 /** Consumes only a helper-created denial whose proposal identity and full positional snapshot still match. */
 export function takeTaskGraphRepairRetryFeedback(
-  error: unknown, proposal: TaskGraphProposal, observe?: RepairRepetitionObserver,
+  error: unknown, proposal: TaskGraphProposal, observe?: RepairRepetitionObserver, allowIndependentWaves?: boolean,
 ): TaskGraphRepairRetryFeedback {
   const fallback: TaskGraphRepairRetryFeedback = { code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED }
   if (!error || (typeof error !== "object" && typeof error !== "function")) return fallback
@@ -126,9 +128,12 @@ export function takeTaskGraphRepairRetryFeedback(
   if (!current || current.canonical !== binding.canonical) return fallback
   const deferredNodeIndexes = projectTaskGraphRepairDependentIndexes(proposal, binding.blocks)
   if (!deferredNodeIndexes) return fallback
+  const independentNodeWaves = allowIndependentWaves === true
+    ? projectTaskGraphRepairIndependentWaves(proposal, binding.blocks, deferredNodeIndexes) : undefined
   let repeated = false
   try { repeated = Boolean(binding.repetitionEvidence && observe?.(binding.repetitionEvidence)) } catch { repeated = false }
   return Object.freeze({ code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED, repairBlocks: binding.blocks,
     ...(deferredNodeIndexes.length > 0 ? { deferredNodeIndexes } : {}),
+    ...(independentNodeWaves && independentNodeWaves.length > 0 ? { independentNodeWaves } : {}),
     ...(repeated ? { nextAction: "change_strategy" as const } : {}) })
 }

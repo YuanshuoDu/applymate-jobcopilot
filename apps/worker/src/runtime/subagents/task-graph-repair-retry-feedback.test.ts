@@ -14,7 +14,9 @@ function proposal(): TaskGraphProposal {
   return {
     expectedRevision: 7,
     nodes: [
-      { key: "independent", templateId: "scout", goal: "Other work", successCriteria: ["Find work"], dependsOn: [] },
+      { key: "independent", templateId: "scout", goal: "Other work", successCriteria: ["Find work"], dependsOn: [],
+        verification: { schemaVersion: "agent-harness.v2.task-graph-verification.v1", role: "scout",
+          criteria: [{ id: "count", check: { kind: "candidate_count_gte", minimum: 1 } }] } },
       { key: "repair", templateId: "scout", goal: "Retry one criterion", successCriteria: ["Find work"], dependsOn: [],
         repairOf: { graphRootTaskId: "root-1", nodeKey: "target", taskId: "target-task", criterionIds: ["first", "second"] },
         verification: { schemaVersion: "agent-harness.v2.task-graph-verification.v1", role: "scout",
@@ -56,23 +58,55 @@ describe("TaskGraph repair retry feedback binding", () => {
 
   it("falls back to code only for a cloned proposal or a changed positional snapshot", () => {
     const value = proposal(), error = createTaskGraphRepairRetryError(value, block)
-    expect(takeTaskGraphRepairRetryFeedback(error, { ...value })).toEqual({ code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED })
+    expect(takeTaskGraphRepairRetryFeedback(error, { ...value }, undefined, true)).toEqual({ code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED })
 
     const changed = proposal(), changedError = createTaskGraphRepairRetryError(changed, block)
     const repair = changed.nodes[1] as unknown as { repairOf: { criterionIds: string[] } }
     repair.repairOf.criterionIds[1] = "third"
-    expect(takeTaskGraphRepairRetryFeedback(changedError, changed)).toEqual({ code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED })
+    expect(takeTaskGraphRepairRetryFeedback(changedError, changed, undefined, true)).toEqual({ code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED })
   })
 
   it("adds only transitive in-batch dependents from the exact one-use proposal", () => {
     const value = proposal()
-    const nodes = [...value.nodes, { key: "downstream", templateId: "analyst", goal: "Use repair", successCriteria: ["Review"], dependsOn: ["repair"] }]
+    const nodes = [...value.nodes, { key: "downstream", templateId: "analyst", goal: "Use repair", successCriteria: ["Review"], dependsOn: ["repair"],
+      verification: { schemaVersion: "agent-harness.v2.task-graph-verification.v1", role: "analyst",
+        criteria: [{ id: "review", check: { kind: "finding_count_gte", minimum: 1 } }] } }]
     const exact = { expectedRevision: value.expectedRevision, nodes } as TaskGraphProposal
     const error = createTaskGraphRepairRetryError(exact, block)
     expect(takeTaskGraphRepairRetryFeedback(error, exact)).toEqual({
       code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED, repairBlocks: block, deferredNodeIndexes: [2],
     })
     expect(takeTaskGraphRepairRetryFeedback(error, exact)).toEqual({ code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED })
+
+    const withWaves = createTaskGraphRepairRetryError(exact, block)
+    expect(takeTaskGraphRepairRetryFeedback(withWaves, exact, undefined, true)).toEqual({
+      code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED, repairBlocks: block, deferredNodeIndexes: [2], independentNodeWaves: [[0]],
+    })
+  })
+
+  it("adds independent waves only after explicit opt-in and preserves existing feedback fields", () => {
+    const value = proposal(), optedIn = createTaskGraphRepairRetryError(value, block)
+    expect(takeTaskGraphRepairRetryFeedback(optedIn, value, undefined, true)).toEqual({
+      code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED, repairBlocks: block, independentNodeWaves: [[0]],
+    })
+    expect(takeTaskGraphRepairRetryFeedback(optedIn, value, undefined, true)).toEqual({ code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED })
+
+    const defaulted = createTaskGraphRepairRetryError(value, block)
+    expect(takeTaskGraphRepairRetryFeedback(defaulted, value)).toEqual({ code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED, repairBlocks: block })
+    const disabled = createTaskGraphRepairRetryError(value, block)
+    expect(takeTaskGraphRepairRetryFeedback(disabled, value, undefined, false)).toEqual({ code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED, repairBlocks: block })
+    const lookalike = createTaskGraphRepairRetryError(value, block)
+    expect(takeTaskGraphRepairRetryFeedback(lookalike, value, undefined, "true" as unknown as boolean))
+      .toEqual({ code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED, repairBlocks: block })
+  })
+
+  it("omits only the new wave hint when the candidate projection is malformed", () => {
+    const value = proposal()
+    const candidate = value.nodes[0] as unknown as { verification: unknown }
+    candidate.verification = { schemaVersion: "unknown", role: "scout", criteria: [] }
+    const error = createTaskGraphRepairRetryError(value, block)
+    expect(takeTaskGraphRepairRetryFeedback(error, value, undefined, true))
+      .toEqual({ code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED, repairBlocks: block })
   })
 
   it("falls back to code only if the graph projection is malformed", () => {
@@ -117,7 +151,7 @@ describe("TaskGraph repair retry feedback binding", () => {
 
   it("does not trust lookalike errors or proposals that cannot be snapshotted", () => {
     const fake = { code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED, repairBlocks: block }
-    expect(takeTaskGraphRepairRetryFeedback(fake, proposal())).toEqual({ code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED })
+    expect(takeTaskGraphRepairRetryFeedback(fake, proposal(), undefined, true)).toEqual({ code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED })
 
     const malformed = Object.defineProperty({}, "nodes", { enumerable: true, get: () => { throw new Error("must not run") } })
     Object.defineProperty(malformed, "expectedRevision", { enumerable: true, value: 7 })
