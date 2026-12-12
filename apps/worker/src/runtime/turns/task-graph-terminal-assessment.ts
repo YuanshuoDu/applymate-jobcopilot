@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto"
 import type { TaskGraphVerificationReasonCode } from "../planning/task-graph-verification.js"
+import { isOrdinaryBudgetScoutNode, isSharedOutputBudgetDeniedScoutResult, SCOUT_SHARED_OUTPUT_BUDGET_DENIAL } from "../subagents/scout-shared-output-budget-denial.js"
 import { TASK_GRAPH_VERIFIER_VERSION, taskGraphResultDigest } from "../subagents/task-graph-pg-verification.js"
 import type { GraphTaskRow, LoadedGraph } from "../subagents/task-graph-pg-state.js"
 import { parseTaskGraphRepairReceipt, parseTaskGraphVerificationReport } from "../subagents/task-graph-command-port.js"
@@ -119,7 +120,18 @@ function gateTaskStateMatches(task: GraphTaskRow, report: GateReport): boolean {
   return task.status === "failed" && task.failureReason === failureReason
 }
 
-/** Hashes only the current parsed graph/check/report/repair state; goal and candidate prose never enter the digest. */
+function budgetDeniedScoutAttempt(node: StoredTaskGraphNode, task: GraphTaskRow, report: GateReport): number | null {
+  const attempt = task.attemptCount
+  if (task.failureReason !== SCOUT_SHARED_OUTPUT_BUDGET_DENIAL || task.status !== "failed"
+    || task.role !== "scout" || task.taskType !== "job_discovery" || !isOrdinaryBudgetScoutNode(node)
+    || task.contextIsCanonicalNestedScoutProfile || task.hasPrivateSelectionContext
+    || typeof attempt !== "number" || !Number.isSafeInteger(attempt) || attempt < 1
+    || report.status !== "unverified" || report.reasonCode !== "result_invalid"
+    || report.digest !== null || report.resultDigest !== null) return null
+  return isSharedOutputBudgetDeniedScoutResult(task.result, attempt, true) ? attempt : null
+}
+
+/** Hashes current graph verification, repair, and closed Scout budget-denial state. */
 export function taskGraphTerminalVerificationDigest(loaded: LoadedGraph, rootTaskId: string): string | null {
   try {
     const revision = loaded.item?.revision
@@ -129,7 +141,9 @@ export function taskGraphTerminalVerificationDigest(loaded: LoadedGraph, rootTas
       const task = loaded.tasks.get(node.taskId), role = node.verification!.role
       if (!task || task.id !== node.taskId || task.role !== role || !safeText(task.status, 32) || !(task.failureReason === null || safeText(task.failureReason, 256))) throw new Error("task_graph_denial_state_invalid")
       const report = gateReport(node, task.result, task.role)
-      if (!report || !gateTaskStateMatches(task, report)) throw new Error("task_graph_denial_report_invalid")
+      if (!report) throw new Error("task_graph_denial_report_invalid")
+      const budgetAttempt = budgetDeniedScoutAttempt(node, task, report)
+      if (budgetAttempt === null && !gateTaskStateMatches(task, report)) throw new Error("task_graph_denial_report_invalid")
       const result = row(task.result), hasReceipt = Object.hasOwn(result, "taskGraphRepairReceipt")
       let receipt: Readonly<{ present: false } | { present: true; criterionIds: readonly string[]; evidenceDigest: string }> = { present: false }
       if (node.repairOf) {
@@ -142,16 +156,17 @@ export function taskGraphTerminalVerificationDigest(loaded: LoadedGraph, rootTas
           receipt = { present: true, criterionIds: criteria, evidenceDigest: report.digest }
         } else if (hasReceipt) throw new Error("task_graph_denial_receipt_invalid")
       } else if (hasReceipt) throw new Error("task_graph_denial_receipt_invalid")
-      const failureClass = task.failureReason === null ? "none"
-        : task.failureReason === `task_graph_verification_${report.status}` ? "verification_status"
-          : task.failureReason === "task_graph_repair_target_unresolved" ? "repair_target_unresolved" : "other"
+      const failureClass = budgetAttempt !== null ? SCOUT_SHARED_OUTPUT_BUDGET_DENIAL
+        : task.failureReason === null ? "none"
+          : task.failureReason === `task_graph_verification_${report.status}` ? "verification_status"
+            : task.failureReason === "task_graph_repair_target_unresolved" ? "repair_target_unresolved" : "other"
       return {
         key: node.key, taskId: node.taskId, templateId: node.templateId, role,
         dependsOn: [...node.dependsOn], criteria: node.verification!.criteria.map(item => ({ id: item.id, check: item.check })),
         registeredScoutEnvelope: node.registeredScoutEnvelope ?? null,
         repairOf: node.repairOf ? { graphRootTaskId: node.repairOf.graphRootTaskId, nodeKey: node.repairOf.nodeKey,
           taskId: node.repairOf.taskId, criterionIds: [...node.repairOf.criterionIds] } : null,
-        task: { status: task.status, failureClass },
+        task: { status: task.status, failureClass, ...(budgetAttempt !== null ? { attemptCount: budgetAttempt } : {}) },
         report: { status: report.status, reasonCode: report.reasonCode,
           criteria: report.criteria.map(item => ({ criterionId: item.criterionId, status: item.status, reasonCode: item.reasonCode })),
           evidenceDigest: report.digest, resultDigest: report.resultDigest },
