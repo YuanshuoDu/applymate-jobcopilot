@@ -57,7 +57,7 @@ CREATE POLICY durable_wait_create_step_scope_v1 ON public.agent_steps AS RESTRIC
         OR EXISTS (SELECT 1 FROM public.sub_agent_tasks AS task WHERE task."id" = agent_steps."taskId"
           AND task."sessionId" = agent_steps."sessionId" AND task."turnId" = agent_steps."turnId"
           AND (task."id" = public.agent_durable_wait_create_scope_v1()->>'rootTaskId'
-            OR task."rootTaskId" = public.agent_durable_wait_create_scope_v1()->>'rootTaskId'))))
+            OR task."rootTaskId" = public.agent_durable_wait_create_scope_v1()->>'rootTaskId')))))
   WITH CHECK (NOT pg_catalog.pg_has_role(session_user, 'applymate_durable_wait_create', 'member') OR
     ("id" = public.agent_durable_wait_create_scope_v1()->>'stepId' AND "sessionId" = public.agent_durable_wait_create_scope_v1()->>'sessionId'
       AND "turnId" = public.agent_durable_wait_create_scope_v1()->>'turnId'));
