@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto"
 
 import { Prisma } from "@prisma/client"
-import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, SELECTED_JOB_BATCH_PREPARATION_INTENT, type InputContentPart, type TurnSource, type VerifiedShortlistSelectionBinding } from "@jobcopilot/agent-protocol"
+import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, SELECTED_JOB_BATCH_PREPARATION_INTENT, TurnIntentSchema, validate, type InputContentPart, type TurnSource, type VerifiedShortlistSelectionBinding } from "@jobcopilot/agent-protocol"
 
 import { appendAgentEventWithOutboxInTransaction } from "../../session/fact-store"
 import { readRootOutputTokenBudgetSnapshot } from "../root-output-token-budget"
@@ -11,13 +11,7 @@ import type { CommandDisposition, CommandIdentity, InterruptDisposition, Objecti
 export { fallbackDisposition, findExistingCommand } from "./existing-command"
 export type { ExistingCommand } from "./existing-command"
 
-export const ACTIVE_TURN_STATUSES = [
-  "queued",
-  "in_progress",
-  "waiting_for_dependency",
-  "waiting_for_approval",
-  "waiting_for_user",
-] as const
+export const ACTIVE_TURN_STATUSES = ["queued", "in_progress", "waiting_for_dependency", "waiting_for_approval", "waiting_for_user"] as const
 
 /** Durable topic consumed by the Worker's canonical Turn queue. */
 export const TURN_DISPATCH_TOPIC = "agent.turn.dispatch"
@@ -101,14 +95,14 @@ export async function createRootTurn(
 ): Promise<ActiveTurn> {
   const goal = explicitGoal ?? (content.filter((part) => part.type === "text").map((part) => part.text).join("\n").trim() || "Process the provided content")
   const selectedJobBatch = command.source === "user" && intent?.kind === SELECTED_JOB_BATCH_PREPARATION_INTENT.kind && intent.version === SELECTED_JOB_BATCH_PREPARATION_INTENT.version && verifiedShortlistSelection !== undefined && selectedJobPreparation === undefined && verificationRequirements === undefined
+  const interactiveDiscovery = command.source === "user" && intent !== undefined && validate(TurnIntentSchema, intent) && intent.kind === "interactive_discovery_shortlist" && intent.version === 1
   if ((intent?.kind === SELECTED_JOB_BATCH_PREPARATION_INTENT.kind || verifiedShortlistSelection !== undefined) && !selectedJobBatch) throw new Error("selected_job_batch_turn_binding_invalid")
   const turn = await tx.agentTurn.create({
     data: {
       id: randomUUID(),
       sessionId: command.sessionId,
       userId: command.userId,
-      ...(command.source === "user" && (selectedJobBatch || (intent?.kind === OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.kind
-        && intent.version === OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.version)) ? { executionMode: "canonical_task_graph" as const } : {}),
+      ...(command.source === "user" && (selectedJobBatch || interactiveDiscovery || (intent?.kind === OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.kind && intent.version === OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.version)) ? { executionMode: "canonical_task_graph" as const } : {}),
       status: "queued",
       source: command.source,
       input: json({

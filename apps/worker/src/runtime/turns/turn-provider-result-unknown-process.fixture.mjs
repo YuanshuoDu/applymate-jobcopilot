@@ -2,10 +2,7 @@ const [, , mode, raw] = process.argv
 const input = JSON.parse(raw)
 const ackPhases = new Set()
 function ackPhase(name) {
-  if (mode === "recover-unknown-ack-lost" && !ackPhases.has(name)) {
-    ackPhases.add(name)
-    process.stdout.write(`${name}\n`)
-  }
+  if ((mode === "recover-unknown" || mode === "recover-unknown-ack-lost") && !ackPhases.has(name)) { ackPhases.add(name); process.stdout.write(`${name}\n`) }
 }
 function queryPhase(sql) {
   if (sql === "BEGIN") return "begin"
@@ -85,6 +82,9 @@ const { Pool } = await import("pg")
 const { createCanonicalTurnRuntime } = await import("../canonical-turn-runtime.ts")
 const { closeSharedRedisConnections } = await import("../../redis.js")
 const { runTurnJob } = await import("./turn-queue.ts")
+const { createPgTurnEngineStore } = await import("./turn-engine-store.ts")
+const { createCompletedToolRecoveryStateLoader, reportCompletedToolFailure, reportRestoredToolObservation } =
+  await import("./turn-provider-result-unknown-process.fixture-support.mjs")
 const pool = new Pool({ connectionString: process.env.AGENT_RUNTIME_PG_TEST_URL, max: 3 })
 let recoveryClient = null
 let runtime
@@ -172,12 +172,24 @@ function modelRuntime() {
     await new Promise(() => undefined)
   } }, registry: {}, candidates: [] }
 }
+function completedToolBatchModelRuntime() {
+  return { adapter: { id: "provider-result-unknown-fixture", profile, async *stream(request) {
+    if (mode === "start-completed-tools") {
+      yield { type: "text_delta", text: "Searching jobs." }
+      yield { type: "tool_call_completed", callId: "completed-discovery-list", name: "agent.list", arguments: { includeTerminal: false } }
+      yield { type: "usage", inputTokens: 17, outputTokens: 5, estimatedCostUsd: 0.003 }
+      yield { type: "completed", finishReason: "tool_calls" }
+      return
+    }
+    if (!reportRestoredToolObservation(mode, request.messages)) throw new Error("fixture_restored_tool_observation_missing")
+    await new Promise(() => undefined)
+  } }, registry: {}, candidates: [] }
+}
 
 try {
-  if (mode !== "start-unknown" && mode !== "recover-unknown" && mode !== "recover-unknown-ack-lost") throw new Error("fixture_mode_invalid")
-  const [{ createPgTaskGraphCommandPort }, { TASK_GRAPH_TEMPLATES }] = await Promise.all([
-    import("../subagents/pg-task-graph-command-port.ts"),
-    import("../subagents/task-graph-templates.ts"),
+  if (!["start-unknown", "recover-unknown", "recover-unknown-ack-lost", "start-completed-tools", "recover-completed-tools"].includes(mode)) throw new Error("fixture_mode_invalid")
+  const [{ createPgTaskGraphCommandPort }, { TASK_GRAPH_TEMPLATES }, { loadCanonicalTurnState }] = await Promise.all([
+    import("../subagents/pg-task-graph-command-port.ts"), import("../subagents/task-graph-templates.ts"), import("../canonical-turn-state.ts"),
   ])
   const productionFlags = {
     taskGraphPlanningEnabled: true,
@@ -192,16 +204,28 @@ try {
     productionFlags,
     taskGraphCommandPort: createPgTaskGraphCommandPort(pool),
     taskGraphTemplates: TASK_GRAPH_TEMPLATES,
+    stateLoader: createCompletedToolRecoveryStateLoader(mode, loadCanonicalTurnState),
     authorizeUsage: async () => ({
       outputReservationRequired: false,
       maxOutputTokens: null,
       settle: async () => undefined,
       settleUnknown: async () => undefined,
     }),
+    turnEngineStoreFactory: (currentPool, terminalGuard) => {
+      const base = createPgTurnEngineStore(currentPool, terminalGuard)
+      return { ...base, async updateStep(input) {
+        if (mode === "start-completed-tools" && input.status === "completed" && input.finishReason === "tool_calls") {
+          process.stdout.write("TOOL_BATCH_DURABLE_BEFORE_STEP_CLOSE\n")
+          await new Promise(() => undefined)
+        }
+        return base.updateStep(input)
+      } }
+    },
     modelRuntimeFactory: () => {
       modelFactoryCalls += 1
-      if (mode !== "start-unknown") throw new Error("fixture_recovery_must_not_call_model")
-      return modelRuntime()
+      if (mode === "start-unknown") return modelRuntime()
+      if (mode === "start-completed-tools" || mode === "recover-completed-tools") return completedToolBatchModelRuntime()
+      throw new Error("fixture_recovery_must_not_call_model")
     },
   })
   ackPhase("ACK_PHASE_RUNTIME_READY")
@@ -224,9 +248,12 @@ try {
 } catch (error) {
   const code = error && typeof error === "object" && "code" in error && typeof error.code === "string" ? error.code : "fixture_failed"
   ackPhase("ACK_PHASE_FIXTURE_CAUGHT")
-  if (mode === "recover-unknown-ack-lost" && code !== "provider_result_unknown_recovery_commit_unconfirmed") ackPhase(safeFailurePhase(error))
+  if ((mode === "recover-unknown" || mode === "recover-unknown-ack-lost")
+    && code !== "provider_result_unknown_recovery_commit_unconfirmed") ackPhase(safeFailurePhase(error))
   if (mode === "recover-unknown-ack-lost" && code === "provider_result_unknown_recovery_commit_unconfirmed") {
     process.stdout.write(`ACK_LOST_RESULT ${JSON.stringify({ errorCode: code, modelFactoryCalls })}\n`)
+  } else if (reportCompletedToolFailure(mode, error, modelFactoryCalls)) {
+    process.exitCode = 1
   } else {
     process.stdout.write(`FIXTURE_ERROR ${code}\n`)
     process.exitCode = 1

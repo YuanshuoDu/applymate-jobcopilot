@@ -149,11 +149,11 @@ export async function runTurnExecutionLoop(options: TurnExecutionOptions): Promi
         const agenda = await persistTurnExecutionAgenda({ identity: options.identity, stepId: step.id, ordinal, rootTaskId: options.identity.rootTaskId,
           context, agendaContext, freshSteering, acceptedInput, committed, retiredPrior, reusePreviousReceipt: reuse?.proof.previousReceipt,
           priorAgendaReceipt, objectiveProgressGoalRevision: (options.contextBuilder as ObjectiveProgressContextBuilder).objectiveProgressGoalRevision,
-          inputThroughSequence, consumedInputIds, contextBindingRequired: options.ordinaryObjectiveContextBinding === true || Boolean(reuse || retiredProof), writer })
+          inputThroughSequence, consumedInputIds, contextBindingRequired: options.ordinaryObjectiveContextBinding === true
+            || options.providerResultUnknownContextBinding === true || Boolean(reuse || retiredProof), writer })
         priorAgendaReceipt = agenda.receipt
         const { receipt, goalChanged, requestContext, agendaEventId, contextBindingRequired } = agenda
-        if (goalChanged) snapshot = retireScheduledPostGateRecovery(snapshot)
-        if (freshSteering) recoveredCandidate = undefined
+        if (goalChanged) snapshot = retireScheduledPostGateRecovery(snapshot); if (freshSteering) recoveredCandidate = undefined
         let answerEvidenceBindingMap: ReturnType<typeof prepareTurnExecutionModelRequest>["bindingMap"] = null
         let output: ModelStepResult
         if (recoveredCandidate !== undefined) {
