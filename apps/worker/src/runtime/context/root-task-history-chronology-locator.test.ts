@@ -1,7 +1,7 @@
 import type pg from "pg"
 import { describe, expect, it, vi } from "vitest"
 import { taskGraphItemId } from "../subagents/task-graph-receipt-keys.js"
-import { sealRootTerminalChronologyLocator } from "./root-task-history-chronology-locator.js"
+import { lockLinkedRootTerminalGraph, sealRootTerminalChronologyLocator } from "./root-task-history-chronology-locator.js"
 import type { VerifiedRootTerminalChronologyReceipt } from "./root-task-history-chronology-witness.js"
 
 const receipt = {
@@ -20,6 +20,20 @@ function database(rows: readonly Record<string, string | null>[], updated = 1) {
 }
 
 describe("private Root terminal chronology locator", () => {
+  it("locks only the exact linked graph using columns present before the locator migration", async () => {
+    const graphId = taskGraphItemId(receipt.rootTaskId)
+    const db = database([{ id: graphId }])
+    await expect(lockLinkedRootTerminalGraph(db.client, receipt)).resolves.toBe(true)
+    const [[select, scope]] = db.query.mock.calls
+    expect(scope).toEqual(["turn", "session", "owner", "root", "failed", graphId])
+    expect(select).toMatch(/^SELECT graph\."id"/)
+    expect(select).toContain('FOR UPDATE OF turn FOR SHARE OF session, root, graph')
+    expect(select).not.toMatch(/terminalEventId|terminalWitnessEventId|terminalWitnessXid8/)
+    for (const rows of [[], [{ id: "foreign" }], [{ id: graphId }, { id: graphId }]]) {
+      await expect(lockLinkedRootTerminalGraph(database(rows).client, receipt)).resolves.toBe(false)
+    }
+  })
+
   it("locks exact ownership, terminal states and graph linkage, then writes the native XID8 losslessly", async () => {
     const db = database([empty])
     await expect(sealRootTerminalChronologyLocator(db.client, receipt, true)).resolves.toBe("written")
