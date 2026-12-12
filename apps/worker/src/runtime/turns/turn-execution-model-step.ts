@@ -8,10 +8,10 @@ import { prepareTurnFinalAnswerEvidenceRequest } from "./turn-execution-evidence
 import { buildModelRequest } from "./turn-engine-messages.js"
 import { runModelStep, type ModelStepResult } from "./turn-engine-model.js"
 import type { TurnExecutionEventWriter } from "./turn-execution-events.js"
-import type { TurnExecutionOptions } from "./turn-execution-types.js"
+import { READ_TASK_GRAPH_DENIAL_CHECKPOINT, type TurnExecutionOptions } from "./turn-execution-types.js"
 
-export function prepareTurnExecutionModelRequest(input: {
-  readonly options: TurnExecutionOptions
+export async function prepareTurnExecutionModelRequest(input: {
+  readonly options: Pick<TurnExecutionOptions, "identity" | "model" | "tools" | "outputSchema" | "completionGate" | "resume">
   readonly context: StepContext
   readonly snapshot: StepContextSnapshot
   readonly stepId: string
@@ -19,13 +19,27 @@ export function prepareTurnExecutionModelRequest(input: {
   readonly continuation?: HarnessModelRequest["continuation"]
   readonly freshSteering: boolean
   readonly cognitiveAgendaReceipt: unknown
-}): { readonly request: HarnessModelRequest; readonly bindingMap: ReturnType<typeof prepareTurnFinalAnswerEvidenceRequest>["bindingMap"] } {
+  readonly recoveryOrdinal?: number
+}): Promise<{ readonly request: HarnessModelRequest; readonly bindingMap: ReturnType<typeof prepareTurnFinalAnswerEvidenceRequest>["bindingMap"] }> {
   const identity = input.options.identity
   let request = buildModelRequest({ context: input.context, model: input.options.model, tools: input.options.tools,
     sessionId: identity.sessionId, turnId: identity.turnId, stepId: input.stepId, taskId: identity.taskId, userId: identity.userId,
     signal: input.signal, continuation: input.continuation, freshSteering: input.freshSteering,
     outputSchema: input.options.outputSchema, cognitiveAgendaReceipt: input.cognitiveAgendaReceipt,
     rootTaskId: identity.kind === "turn" ? identity.rootTaskId : undefined })
+  const readCurrent = input.options.completionGate?.[READ_TASK_GRAPH_DENIAL_CHECKPOINT]
+  if (readCurrent && input.recoveryOrdinal !== undefined && !input.freshSteering) {
+    const guidance = await input.options.resume?.taskGraphRepairRecovery?.({
+      identity, context: input.context, stepId: input.stepId, ordinal: input.recoveryOrdinal,
+      signal: input.signal, tools: request.tools, readCurrent,
+    })
+    if (guidance) {
+      const messages = [...request.messages]
+      const firstNonSystem = messages.findIndex(message => message.role !== "system")
+      messages.splice(firstNonSystem < 0 ? messages.length : firstNonSystem, 0, guidance)
+      request = { ...request, messages }
+    }
+  }
   const prepared = prepareTurnFinalAnswerEvidenceRequest(request, input.snapshot, { userId: identity.userId,
     sessionId: identity.sessionId, turnId: identity.turnId, taskId: identity.taskId, stepId: input.stepId })
   return { request: prepared.request, bindingMap: prepared.bindingMap }
