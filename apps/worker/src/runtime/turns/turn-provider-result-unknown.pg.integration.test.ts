@@ -151,11 +151,11 @@ async function waitForExpiry(pool: Pool, turnId: string): Promise<void> {
   throw new Error("Turn lease did not expire")
 }
 
-describe("provider-unknown process fixture stdin reader", () => {
-  it.each([
+async function verifyStdinReaderLifecycle(): Promise<void> {
+  for (const { command, marker, exitCode } of [
     { command: "continue-unknown-recovery\n", marker: "STDIN_READER_ACCEPTED", exitCode: 0 },
     { command: "invalid-command\n", marker: "STDIN_READER_REJECTED", exitCode: 1 },
-  ])("closes the piped reader after $marker", async ({ command, marker, exitCode }) => {
+  ]) {
     const child = startProcess("stdin-reader-probe", {})
     let exitedNaturally = false
     try {
@@ -171,8 +171,8 @@ describe("provider-unknown process fixture stdin reader", () => {
         await waitForExit(child, 1_000, "stdin-reader-probe").catch(() => undefined)
       }
     }
-  }, 10_000)
-})
+  }
+}
 
 describeWithPostgres("provider-unknown recovery before Root rebind on disposable PostgreSQL", () => {
   let pool: Pool
@@ -180,6 +180,7 @@ describeWithPostgres("provider-unknown recovery before Root rebind on disposable
   afterAll(async () => { if (pool) await pool.end() })
 
   it("recovers an unknown result after Worker exit and lost COMMIT ACK without overriding a stale owner or user Stop", async () => {
+    await verifyStdinReaderLifecycle()
     const suffix = randomUUID(), userId = `unknown-provider-owner-${suffix}`, sessionId = `unknown-provider-session-${suffix}`
     const objective = "Verify recovery of an unresolved model result"
     const commands = await createStartCommand()
@@ -330,7 +331,7 @@ describeWithPostgres("provider-unknown recovery before Root rebind on disposable
           AND event."type"='agent.plan.provider_result_unknown_receipt' LIMIT 1) AS "receiptUsage"
         FROM "agent_turns" AS turn JOIN "sub_agent_tasks" AS root ON root."id"=turn."rootTaskId" AND root."turnId"=turn."id"
         JOIN "agent_steps" AS step ON step."sessionId"=turn."sessionId" AND step."turnId"=turn."id" AND step."taskId"=root."id"
-        WHERE turn."sessionId"=$1 AND turn."id"=$2 AND step."id"=$3`, [sessionId, started.turnId, originalStepId])
+        WHERE turn."sessionId"=$1 AND turn."id"=$2 AND step."id"=$3 AND step."ordinal"=0`, [sessionId, started.turnId, originalStepId])
       expect(terminal.rows).toEqual([{ turnStatus: "failed", turnError: "provider_result_unknown", rootStatus: "failed", rootError: "provider_result_unknown",
         stepId: originalStepId, stepStatus: "failed", stepError: "provider_result_unknown", starts: "1", matchingStarts: "1",
         usages: "0", receipts: "1", receiptUsage: "unknown" }])
