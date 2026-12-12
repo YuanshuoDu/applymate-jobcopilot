@@ -23,7 +23,7 @@ const environment = {
   CLOAK_PROXY_URL: "http://127.0.0.1:9443",
 }
 
-function proof(count = 2, fillAttemptOrdinal = 1) {
+function proof(count = 2, fillAttemptOrdinal = 1, expectedFillAttemptCount = fillAttemptOrdinal) {
   return {
     phase: "between_completed_applications",
     activeAttemptCount: 0,
@@ -36,6 +36,7 @@ function proof(count = 2, fillAttemptOrdinal = 1) {
       fillTurnStatus: "completed",
       jobStatus: "applied",
       jobWorkflowState: "submitted",
+      expectedFillAttemptCount,
       fillAttemptOrdinal,
       fillBrowserStartCount: 1,
       submitAttemptCount: 1,
@@ -114,10 +115,11 @@ describe("Objective wave test rate-limit window", () => {
     expect(redis.pexpire).toHaveBeenCalledWith(domainKey, 1_000)
   })
 
-  it("accepts a later positive filler attempt ordinal when exactly one browser start was sealed", async () => {
+  it("accepts a later positive Filler ordinal only when its exact browser-start attempt is bound", async () => {
     const redis = redisClient({ domainCount: "2", expireAfterReads: 1 })
-    await expect(expireObjectiveWaveRateLimitWindow(input(redis, { phaseProof: proof(1, 2) })))
+    await expect(expireObjectiveWaveRateLimitWindow(input(redis, { phaseProof: proof(1, 2, 2) })))
       .resolves.toMatchObject({ completedApplications: 1, expectedCounter: 2, expired: true })
+    expect(redis.pexpire).toHaveBeenCalledExactlyOnceWith(domainKey, 1_000)
   })
 
   it.each([
@@ -132,6 +134,32 @@ describe("Objective wave test rate-limit window", () => {
     expect(redis.get).not.toHaveBeenCalled()
   })
 
+  it("rejects a positive Filler ordinal that differs from its recorded browser-start attempt", async () => {
+    const redis = redisClient()
+    await expect(expireObjectiveWaveRateLimitWindow(input(redis, { phaseProof: proof(1, 2, 1) })))
+      .rejects.toThrow("objective_wave_rate_limit_phase_invalid: filler_attempt_mismatch")
+    expect(redis.get).not.toHaveBeenCalled()
+    expect(redis.pexpire).not.toHaveBeenCalled()
+  })
+
+  it.each([0, -1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1])(
+    "rejects malformed or unbound observed Filler ordinals before Redis access (%s)", async ordinal => {
+      const redis = redisClient()
+      await expect(expireObjectiveWaveRateLimitWindow(input(redis, { phaseProof: proof(1, ordinal, 1) })))
+        .rejects.toThrow("objective_wave_rate_limit_phase_invalid: filler_attempt_mismatch")
+      expect(redis.get).not.toHaveBeenCalled()
+      expect(redis.pexpire).not.toHaveBeenCalled()
+    },
+  )
+
+  it("rejects a nonpositive recorded browser-start attempt before Redis access", async () => {
+    const redis = redisClient()
+    await expect(expireObjectiveWaveRateLimitWindow(input(redis, { phaseProof: proof(1, 0, 0) })))
+      .rejects.toThrow("objective_wave_rate_limit_phase_invalid: expected_filler_attempt_invalid")
+    expect(redis.get).not.toHaveBeenCalled()
+    expect(redis.pexpire).not.toHaveBeenCalled()
+  })
+
   it("rejects a missing browser-start count instead of treating it as absent evidence", async () => {
     const application = proof(1).applications[0]!
     const { fillBrowserStartCount: _missing, ...withoutBrowserStartCount } = application
@@ -140,6 +168,26 @@ describe("Objective wave test rate-limit window", () => {
       ...proof(1), applications: [withoutBrowserStartCount],
     } }))).rejects.toThrow("objective_wave_rate_limit_phase_invalid")
     expect(redis.get).not.toHaveBeenCalled()
+  })
+
+  it("rejects a missing recorded browser-start attempt", async () => {
+    const { expectedFillAttemptCount: _missing, ...application } = proof(1).applications[0]!
+    const redis = redisClient()
+    await expect(expireObjectiveWaveRateLimitWindow(input(redis, { phaseProof: {
+      ...proof(1), applications: [application],
+    } }))).rejects.toThrow("objective_wave_rate_limit_phase_invalid")
+    expect(redis.get).not.toHaveBeenCalled()
+    expect(redis.pexpire).not.toHaveBeenCalled()
+  })
+
+  it("rejects a missing observed Filler ordinal", async () => {
+    const { fillAttemptOrdinal: _missing, ...application } = proof(1).applications[0]!
+    const redis = redisClient()
+    await expect(expireObjectiveWaveRateLimitWindow(input(redis, { phaseProof: {
+      ...proof(1), applications: [application],
+    } }))).rejects.toThrow("objective_wave_rate_limit_phase_invalid")
+    expect(redis.get).not.toHaveBeenCalled()
+    expect(redis.pexpire).not.toHaveBeenCalled()
   })
 
   it.each([
