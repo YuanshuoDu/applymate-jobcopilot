@@ -108,7 +108,7 @@ CREATE OR REPLACE FUNCTION public.agent_durable_wait_create_v1(p_body text, p_si
 RETURNS TABLE("id" text, "status" text, "deadlineAt" timestamp(3), "matchedTaskIds" jsonb)
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 DECLARE proof jsonb; lease jsonb; request jsonb; key_material bytea; expected bytea; supplied bytea; difference integer := 0;
-  target_ids text[]; target_count integer; found_count integer; parent_row record; turn_row record; existing_row record;
+  target_ids text[]; target_count integer; found_count integer; parent_row record; turn_row record; existing_row record; expected_request jsonb;
   nonce_id uuid; created_at timestamp(3); deadline_at timestamp(3); matched_ids jsonb; wait_status text; wait_id text; item text; idx integer;
 BEGIN
   IF p_body IS NULL OR octet_length(p_body) > 16000 OR p_signature IS NULL OR p_signature !~ '^[a-f0-9]{64}$'
@@ -202,12 +202,12 @@ BEGIN
   SELECT wait."id", wait."status", wait."deadlineAt", wait."matchedTaskIds", wait."result", wait."userId", wait."sessionId", wait."turnId", wait."stepId", wait."targetTaskIds", wait."mode"
     INTO existing_row FROM public.agent_wait_conditions AS wait WHERE wait."parentTaskId" = request->>'parentTaskId'
       AND wait."idempotencyKey" = request->>'idempotencyKey' FOR UPDATE;
+  expected_request := jsonb_build_object('targetTaskIds',to_jsonb(target_ids),'mode',request->>'mode','timeoutMs',(request->>'timeoutMs')::integer);
+  IF request->'gate' IS DISTINCT FROM 'null'::jsonb THEN expected_request := expected_request || jsonb_build_object('scheduledGate',request->'gate'); END IF;
   IF FOUND THEN
     IF existing_row."userId" <> lease->>'userId' OR existing_row."sessionId" <> lease->>'sessionId' OR existing_row."turnId" <> lease->>'turnId'
       OR existing_row."stepId" <> request->>'stepId' OR existing_row."targetTaskIds" <> to_jsonb(target_ids)
-      OR existing_row."mode" <> request->>'mode' OR existing_row."result"->'request' IS DISTINCT FROM jsonb_build_object(
-        'targetTaskIds',to_jsonb(target_ids),'mode',request->>'mode','timeoutMs',(request->>'timeoutMs')::integer) ||
-        CASE WHEN request->'gate' = 'null'::jsonb THEN '{}'::jsonb ELSE jsonb_build_object('scheduledGate',request->'gate') END THEN RETURN; END IF;
+      OR existing_row."mode" <> request->>'mode' OR existing_row."result"->'request' IS DISTINCT FROM expected_request THEN RETURN; END IF;
     RETURN QUERY SELECT existing_row."id", existing_row."status", existing_row."deadlineAt", existing_row."matchedTaskIds"; RETURN;
   END IF;
   created_at := date_trunc('milliseconds', clock_timestamp() AT TIME ZONE 'UTC');
@@ -222,9 +222,7 @@ BEGIN
   INSERT INTO public.agent_wait_conditions ("id","userId","sessionId","turnId","parentTaskId","stepId","idempotencyKey",
     "targetTaskIds","mode","status","deadlineAt","matchedTaskIds","result","createdAt","updatedAt")
   VALUES (wait_id,lease->>'userId',lease->>'sessionId',lease->>'turnId',request->>'parentTaskId',request->>'stepId',request->>'idempotencyKey',
-    to_jsonb(target_ids),request->>'mode',wait_status,deadline_at,matched_ids,jsonb_build_object('request',jsonb_build_object(
-      'targetTaskIds',to_jsonb(target_ids),'mode',request->>'mode','timeoutMs',(request->>'timeoutMs')::integer) ||
-      CASE WHEN request->'gate' = 'null'::jsonb THEN '{}'::jsonb ELSE jsonb_build_object('scheduledGate',request->'gate') END),created_at,created_at)
+    to_jsonb(target_ids),request->>'mode',wait_status,deadline_at,matched_ids,jsonb_build_object('request',expected_request),created_at,created_at)
   ON CONFLICT ("parentTaskId","idempotencyKey") DO NOTHING;
   GET DIAGNOSTICS found_count = ROW_COUNT;
   IF found_count <> 1 THEN RETURN; END IF;
