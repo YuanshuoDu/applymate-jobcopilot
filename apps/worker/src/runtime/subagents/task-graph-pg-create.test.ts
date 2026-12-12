@@ -1173,6 +1173,7 @@ describe("createGraphTasks", () => {
     const lifecycleSink = new InMemoryToolLifecycleSink()
     const router = new ToolRouter(new ToolRegistry([tool]), new ToolLifecycle({ sink: lifecycleSink }), createCanonicalPolicy(undefined, true, true))
     const routePlanningTool = createToolRouterExecutor(router)
+    let fixtureId = 0
     const owner = {
       kind: "turn" as const, userId: "user-1", sessionId: "session-1", turnId: "turn-1", taskId: "root-1", rootTaskId: "root-1",
       ownerId: "worker-1", leaseVersion: 1, leaseExpiresAt: new Date("2026-12-12T00:00:00.000Z"),
@@ -1201,11 +1202,11 @@ describe("createGraphTasks", () => {
       },
       model: {} as never,
       tools: [],
-      executeTool: input => routePlanningTool({ ...input, remainingTurnSteps: 2 }),
+      executeTool: (input: Parameters<typeof routePlanningTool>[0]) => routePlanningTool({ ...input, remainingTurnSteps: 2 }),
       actorRole: "orchestrator" as const,
       capabilities: ["coordination", "canManageChildren"],
       signal: new AbortController().signal,
-      idFactory: (prefix: string) => `${prefix}:repair-feedback-fixture`,
+      idFactory: (prefix: string) => `${prefix}:repair-feedback-fixture:${++fixtureId}`,
     } as unknown as TurnExecutionOptions
     const writer = new TurnExecutionEventWriter(options)
     const blockedInput = { expectedRevision: fixture.input.proposal.expectedRevision, nodes: fixture.input.proposal.nodes }
@@ -1250,6 +1251,8 @@ describe("createGraphTasks", () => {
     expect(reloadedObservation).toMatchObject({ toolCallId: deniedCall.id, toolName: "agent.plan", input: blockedInput,
       status: "failed", output: { code: "task_graph_repair_retry_exhausted", repairBlocks: [{ nodeIndex: 1, criterionIndexes: [0] }] },
       errorCode: "task_graph_repair_retry_exhausted" })
+    const deniedCallItemId = callItem!.id
+    const deniedResultItemId = resultItem!.id
     const reloadedContext: StepContext = {
       schemaVersion: "agent-harness.v2", sessionId: "session-1", turnId: "turn-1", stepId: "step-independent",
       inputThroughSequence: 0n, consumedInputIds: [], canonicalJson: "{}",
@@ -1282,6 +1285,9 @@ describe("createGraphTasks", () => {
     expect(createdStates[0]?.nodes.find(node => node.key === "target")?.status).toBe("failed")
     expect(createdStates[0]?.repairSatisfiedNodeKeys).not.toContain("target")
     expect(createdStates[0]?.nodes.filter(node => node.repairOf?.taskId === "target-1" && node.status === "failed")).toHaveLength(2)
+    expect(persisted.get(deniedCallItemId)?.content).toEqual(callContent)
+    expect(persisted.get(deniedResultItemId)?.content).toEqual(resultContent)
+    expect([...persisted.values()].filter(item => item.type === "tool_call" || item.type === "tool_result")).toHaveLength(4)
     expect(fixture.query.mock.calls.filter(([sql]) => sql.startsWith('INSERT INTO "sub_agent_tasks"'))).toHaveLength(1)
     expect(fixture.query.mock.calls.filter(([sql]) => sql.startsWith('INSERT INTO "agent_outbox"'))).toHaveLength(1)
   })
