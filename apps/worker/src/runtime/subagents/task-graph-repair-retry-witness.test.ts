@@ -180,6 +180,48 @@ describe("TaskGraph repair retry witness", () => {
       currentInputCheckpoint: undefined, sourceInputCheckpointByNodeKey: undefined })).rejects.toMatchObject({ code: "task_graph_repair_retry_exhausted" })
   })
 
+  it("rejects malformed historical Scout projections even when current verified evidence changed", async () => {
+    const old = scoutDependency("scout-source", "scout-task", "job-old")
+    const changed = scoutDependency("scout-source", "scout-task", "job-new", "b".repeat(64))
+    const valid = projectHistory([old]) as { taskGraphDependencyResults: { items: Array<Record<string, unknown>> } }
+    const item = valid.taskGraphDependencyResults.items[0]!, projection = item.result as Record<string, unknown>
+    const candidate = (projection.candidates as Array<Record<string, unknown>>)[0]!
+    const malformed = [
+      { ...projection, candidateCount: 2 },
+      { ...projection, candidates: [] },
+      { ...projection, candidates: [{ ...candidate, source: ["lever"] }] },
+      { ...projection, candidates: [{ ...candidate, evidenceKinds: [["job"]] }] },
+    ]
+    for (const badProjection of malformed) {
+      const history = JSON.parse(JSON.stringify(valid)) as typeof valid
+      history.taskGraphDependencyResults.items[0]!.result = badProjection
+      const options = retryOptions({ dependencies: [changed], attempts: [
+        attempt({ key: "repair-1", taskId: "repair-task-1", context: history }),
+        attempt({ key: "repair-2", taskId: "repair-task-2", context: history }),
+      ] })
+      await expect(assertTaskGraphRepairRetryHasProgress({ ...options, input: scheduleInput(), rootTarget: options.target,
+        currentInputCheckpoint: undefined, sourceInputCheckpointByNodeKey: undefined }))
+        .rejects.toMatchObject({ code: "task_graph_repair_retry_exhausted" })
+    }
+  })
+
+  it("rejects malformed current Scout rows instead of counting them as new evidence", async () => {
+    const old = scoutDependency("scout-source", "scout-task", "job-old")
+    const current = scoutDependency("scout-source", "scout-task", "job-new", "b".repeat(64))
+    const envelope = current.result as Record<string, unknown>, structured = envelope.structuredResult as Record<string, unknown>
+    const candidates = structured.candidates as Array<Record<string, unknown>>
+    const malformedCurrent = { ...current, result: { ...envelope, structuredResult: {
+      ...structured, candidates: candidates.map(candidate => ({ ...candidate, source: ["lever"] })),
+    } } }
+    const options = retryOptions({ dependencies: [malformedCurrent], attempts: [
+      attempt({ key: "repair-1", taskId: "repair-task-1", context: projectHistory([old]) }),
+      attempt({ key: "repair-2", taskId: "repair-task-2", context: projectHistory([old]) }),
+    ] })
+    await expect(assertTaskGraphRepairRetryHasProgress({ ...options, input: scheduleInput(), rootTarget: options.target,
+      currentInputCheckpoint: undefined, sourceInputCheckpointByNodeKey: undefined }))
+      .rejects.toMatchObject({ code: "task_graph_repair_retry_exhausted" })
+  })
+
   it("treats a reordered projection as the same per-key evidence", async () => {
     const scoutA = scoutDependency("scout-a", "scout-task-a", "job-a")
     const scoutB = scoutDependency("scout-b", "scout-task-b", "job-b", "b".repeat(64))

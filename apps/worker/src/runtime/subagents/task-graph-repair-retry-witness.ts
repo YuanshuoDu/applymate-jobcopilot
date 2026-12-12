@@ -212,12 +212,12 @@ function validScoutProjection(value: unknown): boolean {
     || projection.availability !== "available" || projection.role !== "scout"
     || (projection.status !== "completed" && projection.status !== "partial")
     || !count(projection.candidateCount) || !count(projection.evidenceCount) || !denseArray(projection.candidates, 3)) return false
-  if (projection.candidates.length > projection.candidateCount) return false
+  if (projection.candidates.length !== Math.min(projection.candidateCount, 3)) return false
   return projection.candidates.every(raw => {
     const candidate = record(raw)
     return !!candidate && exactKeys(candidate, "evidenceKinds,jobId,source") && safeId(candidate.jobId)
-      && ["greenhouse", "lever", "workday", "smartrecruiters", "personio", "other"].includes(String(candidate.source))
-      && denseArray(candidate.evidenceKinds, 4) && candidate.evidenceKinds.every(kind => ["job", "persona", "resume", "source"].includes(String(kind)))
+      && typeof candidate.source === "string" && ["greenhouse", "lever", "workday", "smartrecruiters", "personio", "other"].includes(candidate.source)
+      && denseArray(candidate.evidenceKinds, 4) && candidate.evidenceKinds.every(kind => typeof kind === "string" && ["job", "persona", "resume", "source"].includes(kind))
       && new Set(candidate.evidenceKinds).size === candidate.evidenceKinds.length
   })
 }
