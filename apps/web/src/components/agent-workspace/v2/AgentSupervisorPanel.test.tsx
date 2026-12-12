@@ -244,6 +244,34 @@ describe('AgentSupervisorPanel selected evidence', () => {
     expect(renderToStaticMarkup(<AgentSupervisorPanel sessionId={null} timeline={timeline} />)).toBe('')
   })
 
+  it('uses the exact paused Turn for the current plan and selects its verified listed Root', () => {
+    const sessionId = 'session-1', turnId = 'turn-paused', rootTaskId = 'root-paused'
+    const createdAt = '2026-10-27T11:58:00.000Z', updatedAt = '2026-10-27T12:06:00.000Z'
+    const graph = item({ id: 'graph-paused', taskId: rootTaskId, turnId, type: 'task_graph', revision: 4,
+      content: { schemaVersion: 'agent-harness.v2.task-graph', nodes: [{ key: 'scout', templateId: 'scout',
+        goal: 'Read original plan', successCriteria: ['Read one result'], dependsOn: [], depth: 1, taskId: 'paused-scout' }] } })
+    const wrongGraph = { ...graph, id: 'wrong-graph', taskId: 'other-root', revision: 5 }
+    const root = { id: rootTaskId, rootTaskId, sessionId, turnId, parentTaskId: null, role: 'orchestrator', taskType: 'root',
+      status: 'queued', goal: 'Original objective', hasResult: true, createdAt, updatedAt }
+    supervisorApi.responses.set('/api/agent/sessions/session-1/turns?limit=100', { data: { turns: [], projection: {
+      activeTurnId: turnId, activeTurn: { id: turnId, status: 'queued', revision: 7, goal: root.goal },
+      currentPausedRootTarget: { sessionId, turnId, rootTaskId, turnRevision: 7, createdAt, updatedAt, rootUpdatedAt: updatedAt },
+    } } })
+    supervisorApi.responses.set('/api/agent/sessions/session-1/tasks?limit=100', { data: { tasks: [root] } })
+    const timeline = { ...pendingApprovalTimeline(), items: [graph, wrongGraph] }
+
+    const html = renderToStaticMarkup(<AgentSupervisorPanel sessionId={sessionId} timeline={timeline} controlStatus="paused" />)
+    const exactPlanUrl = buildTaskGraphTaskLookupUrl(sessionId, [graph], turnId)
+    expect(exactPlanUrl).not.toBeNull()
+    expect(supervisorApi.calls).toContain(exactPlanUrl)
+    expect(supervisorApi.calls.some(url => url.includes('wrong-graph'))).toBe(false)
+    expect(html).toContain('aria-current="true"')
+    expect(html).toContain('Original objective')
+
+    const running = renderToStaticMarkup(<AgentSupervisorPanel sessionId={sessionId} timeline={timeline} controlStatus="resuming" />)
+    expect(running).not.toContain('aria-current="true"')
+  })
+
   it('restores the exact waiting Root details from the authenticated current Turn and task rows', () => {
     const activeTurn = { id: 'turn-waiting', sessionId: 'session-1', source: 'user', goal: 'Find current roles',
       status: 'waiting_for_dependency', revision: 6, activeStepId: null, finalItemId: null, createdAt: '2026-10-27T11:58:00.000Z', updatedAt: '2026-10-27T11:58:00.000Z', completedAt: null }
