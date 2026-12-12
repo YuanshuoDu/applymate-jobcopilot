@@ -1,35 +1,27 @@
 'use client'
 
 import React from 'react'
-import { parseTaskGraphVerificationSummary, type TaskGraphVerificationDisplayNode } from '@jobcopilot/agent-protocol'
 
 import type { Lang } from '@/lib/i18n'
 import {
   parseFinalTaskGraphSourceManifest,
-  TASK_GRAPH_SOURCES_SCHEMA_VERSION_V4,
-  TASK_GRAPH_SOURCE_RESULT_STATES,
-  TASK_GRAPH_SOURCE_ROLES,
-  TASK_GRAPH_SOURCE_ROLE_RESULT_STATUSES,
-  TASK_GRAPH_SOURCE_TASK_STATUSES,
   type TaskGraphSourceResultState,
   type TaskGraphSourceRole,
   type TaskGraphSourceRoleResultStatus,
   type TaskGraphSourceTaskStatus,
 } from '@/lib/agent/session/final-task-graph-source-manifest'
+import { parseObjectiveTailorFinalOutcomesFromContent } from '@/lib/agent/session/objective-tailor-final-content'
+import { readObjectiveTailorSourceGroups } from '@/lib/agent/session/objective-tailor-source-groups'
 import { taskGraphPlanLabel, type TaskGraphPlanLabelKey } from '@/lib/task-graph-plan-labels'
+import { ObjectiveContributingJobs } from './ObjectiveContributingJobs'
 import { TaskGraphVerificationSummary } from './TaskGraphVerificationSummary'
 import { SelectedJobDraftArtifact } from './SelectedJobDraftArtifact'
 import { validArtifactRef, type DraftArtifactRef } from './draft-artifact-projection'
+import { artifactViewerKey, parseFinalTaskGraphSourceDetailResponse, viewableSourceArtifactRef,
+  type FinalTaskGraphSourceDetail } from './final-task-graph-source-viewer'
 
-export interface FinalTaskGraphSourceDetail {
-  readonly goal: string
-  readonly role: TaskGraphSourceRole
-  readonly taskStatus: TaskGraphSourceTaskStatus
-  readonly resultState: TaskGraphSourceResultState
-  readonly roleResultStatus?: TaskGraphSourceRoleResultStatus
-  readonly artifactRef?: DraftArtifactRef
-  readonly verification: TaskGraphVerificationDisplayNode
-}
+export { artifactViewerKey, parseFinalTaskGraphSourceDetailResponse, viewableSourceArtifactRef } from './final-task-graph-source-viewer'
+export type { FinalTaskGraphSourceDetail } from './final-task-graph-source-viewer'
 
 type RequestIdentity = Readonly<{ sessionId: string; finalItemId: string; sourceKey: string }>
 type ArtifactViewerIdentity = RequestIdentity & Readonly<{ artifactRef: DraftArtifactRef }>
@@ -37,15 +29,28 @@ type RequestState = RequestIdentity & (Readonly<{ state: 'loading' | 'unavailabl
   state: 'ready'; detail: FinalTaskGraphSourceDetail
 }>)
 
-export function FinalTaskGraphSources({ content, sessionId, finalItemId, lang, navigationTargetId }: {
+export type ObjectiveTailorSourceGroup = 'discoveredJobs' | 'analyzedJobs'
+export type ObjectiveTailorSourceGroupSelection = Readonly<{
+  group: ObjectiveTailorSourceGroup
+  sourceKeys: readonly string[]
+  graphRevision: number
+  requestId: number
+}>
+
+export function FinalTaskGraphSources({ content, sessionId, finalItemId, lang, navigationTargetId, sourceGroupSelection }: {
   readonly content: unknown
   readonly sessionId: string
   readonly finalItemId: string
   readonly lang: Lang
   readonly navigationTargetId?: string
+  readonly sourceGroupSelection?: ObjectiveTailorSourceGroupSelection | null
 }) {
-  const manifest = parseFinalTaskGraphSourceManifest(record(content)?.taskGraphSources)
+  const contentRow = record(content)
+  const manifest = parseFinalTaskGraphSourceManifest(contentRow?.taskGraphSources)
+  const finalOutcomes = parseObjectiveTailorFinalOutcomesFromContent(content)
+  const currentGroups = readObjectiveTailorSourceGroups(contentRow?.objectiveTailorSourceGroups, manifest, finalOutcomes)
   const disclosureId = React.useId()
+  const sectionRef = React.useRef<HTMLElement | null>(null)
   const [selectedKey, setSelectedKey] = React.useState<string | null>(null)
   const [request, setRequest] = React.useState<RequestState | null>(null)
 
@@ -60,20 +65,45 @@ export function FinalTaskGraphSources({ content, sessionId, finalItemId, lang, n
     return () => controller.abort()
   }, [finalItemId, selectedKey, sessionId])
 
+  const activeGroup = sourceGroupSelection && currentGroups
+    && sourceGroupSelection.graphRevision === currentGroups.graphRevision
+    && sourceGroupSelection.sourceKeys.length > 0
+    && sameSourceKeys(sourceGroupSelection.sourceKeys, currentGroups.groups[sourceGroupSelection.group])
+    ? sourceGroupSelection : null
+
+  React.useEffect(() => {
+    if (!sourceGroupSelection || !manifest || !activeGroup) return
+    sectionRef.current?.focus()
+  }, [activeGroup, manifest?.graphRevision, sourceGroupSelection?.requestId])
+
+  React.useEffect(() => {
+    if (activeGroup && selectedKey && !activeGroup.sourceKeys.includes(selectedKey)) setSelectedKey(null)
+  }, [activeGroup?.requestId, selectedKey])
+
   if (!manifest) return null
   const label = (key: TaskGraphPlanLabelKey) => taskGraphPlanLabel(lang, key)
   const selected = manifest.sources.find(source => source.sourceKey === selectedKey)
   const activeRequest = selected && requestMatchesIdentity(request, { sessionId, finalItemId, sourceKey: selected.sourceKey }) ? request : null
+  const selectedSourceKeys = new Set(activeGroup?.sourceKeys ?? [])
+  const visibleSources = activeGroup ? manifest.sources.filter(source => selectedSourceKeys.has(source.sourceKey)) : manifest.sources
+  const jobEvidenceExpectation = activeGroup ? objectiveJobEvidenceExpectation(finalOutcomes, activeGroup.group) : null
   const readyDetail = activeRequest?.state === 'ready' ? activeRequest.detail : null
   const artifactRef = selected && readyDetail ? viewableSourceArtifactRef(manifest, selected, readyDetail) : null
   const viewerKey = selected && artifactRef ? artifactViewerKey({ sessionId, finalItemId, sourceKey: selected.sourceKey, artifactRef }) : undefined
   return <section aria-label={label('agent.taskGraph.sources.title')} data-agent-related-task-sources="true"
-    id={navigationTargetId} tabIndex={navigationTargetId ? -1 : undefined} style={sectionStyle}>
+    data-objective-source-group-selection={activeGroup ? 'true' : undefined}
+    data-objective-source-group={activeGroup?.group}
+    ref={sectionRef} id={navigationTargetId} tabIndex={navigationTargetId || activeGroup ? -1 : undefined} style={sectionStyle}>
     <h3 style={headingStyle}>{label('agent.taskGraph.sources.title')}</h3>
     <p style={noteStyle}>{label('agent.taskGraph.sources.disclaimer')}</p>
-    <ul style={listStyle}>{manifest.sources.map(source => {
+    {activeGroup && jobEvidenceExpectation && <ObjectiveContributingJobs key={`${activeGroup.group}:${activeGroup.graphRevision}:${activeGroup.sourceKeys.join(',')}`}
+      sessionId={sessionId} finalItemId={finalItemId} lang={lang} group={activeGroup.group} graphRevision={activeGroup.graphRevision}
+      sourceKeys={activeGroup.sourceKeys} expectedCount={jobEvidenceExpectation.expectedCount}
+      expectedCoverage={jobEvidenceExpectation.expectedCoverage} />}
+    <ul style={listStyle}>{visibleSources.map(source => {
       const isSelected = selectedKey === source.sourceKey
-      return <li key={source.nodeIndex}>
+      const isGroupMember = selectedSourceKeys.has(source.sourceKey)
+      return <li key={source.nodeIndex} data-objective-source-group-member={isGroupMember ? 'true' : undefined}>
         <button type="button" aria-expanded={isSelected} aria-controls={`task-graph-source-detail-${disclosureId}-${source.nodeIndex}`}
           onClick={() => setSelectedKey(isSelected ? null : source.sourceKey)} style={buttonStyle}>
           {label(roleLabel(source.role))} · {label(statusLabel(source.taskStatus))} · {label(resultLabel(source.resultState))}
@@ -147,74 +177,12 @@ function CoverLetterVersionDisclosure({ sessionId, artifactRef, lang }: {
   </>
 }
 
-export function parseFinalTaskGraphSourceDetailResponse(value: unknown): FinalTaskGraphSourceDetail | null {
-  const root = record(value), task = root ? record(root.task) : null
-  if (!root || !exactKeys(root, ['task']) || !task) return null
-  const hasArtifactRef = Object.hasOwn(task, 'artifactRef')
-  const hasRoleResultStatus = Object.hasOwn(task, 'roleResultStatus')
-  const keys = [...(hasArtifactRef ? ['artifactRef'] : []), 'goal', 'resultState', 'role',
-    ...(hasRoleResultStatus ? ['roleResultStatus'] : []), 'taskStatus', 'verification']
-  if (!exactKeys(task, keys) || typeof task.goal !== 'string' || !task.goal.trim() || task.goal.length > 240 || task.goal.trim() !== task.goal
-    || !oneOf(task.role, TASK_GRAPH_SOURCE_ROLES) || !oneOf(task.taskStatus, TASK_GRAPH_SOURCE_TASK_STATUSES)
-    || !oneOf(task.resultState, TASK_GRAPH_SOURCE_RESULT_STATES)
-    || hasRoleResultStatus && !oneOf(task.roleResultStatus, TASK_GRAPH_SOURCE_ROLE_RESULT_STATUSES)
-    || hasArtifactRef && !validArtifactRef(task.artifactRef)
-    || hasArtifactRef && (!['writer', 'reviewer'].includes(String(task.role)) || task.taskStatus !== 'completed'
-      || task.resultState !== 'valid' || task.roleResultStatus !== 'completed')
-    || !coherent(task as unknown as FinalTaskGraphSourceDetail)) return null
-  const verification = parseTaskGraphVerificationSummary({ schemaVersion: 1, nodes: [task.verification] }, 1)?.nodes[0]
-  if (verification === undefined) return null
-  return { goal: task.goal, role: task.role as TaskGraphSourceRole, taskStatus: task.taskStatus as TaskGraphSourceTaskStatus,
-    resultState: task.resultState as TaskGraphSourceResultState,
-    ...(task.roleResultStatus ? { roleResultStatus: task.roleResultStatus as TaskGraphSourceRoleResultStatus } : {}),
-    ...(hasArtifactRef ? { artifactRef: task.artifactRef as DraftArtifactRef } : {}), verification }
-}
-
-function sourceHasVersionProof(manifest: ReturnType<typeof parseFinalTaskGraphSourceManifest>, source: unknown): boolean {
-  const row = record(source)
-  if (!manifest || manifest.schemaVersion !== TASK_GRAPH_SOURCES_SCHEMA_VERSION_V4 || !row) return false
-  const listed = manifest.sources.find(candidate => candidate.sourceKey === row.sourceKey && candidate.nodeIndex === row.nodeIndex)
-  return !!listed && listed.role === row.role && listed.taskStatus === row.taskStatus && listed.resultState === row.resultState
-    && listed.roleResultStatus === row.roleResultStatus && listed.artifactVersionProof === row.artifactVersionProof
-    && (listed.role === 'writer' || listed.role === 'reviewer') && listed.taskStatus === 'completed'
-    && listed.resultState === 'valid' && listed.roleResultStatus === 'completed'
-    && typeof listed.artifactVersionProof === 'string' && listed.artifactVersionProof.length > 0
-}
-
-export function viewableSourceArtifactRef(manifest: ReturnType<typeof parseFinalTaskGraphSourceManifest>, source: unknown,
-  detail: FinalTaskGraphSourceDetail | null): DraftArtifactRef | null {
-  return detail && sourceHasVersionProof(manifest, source) && sourceDetailMatchesSource(source, detail)
-    && validArtifactRef(detail.artifactRef) ? detail.artifactRef : null
-}
-
-function sourceDetailMatchesSource(source: unknown, detail: FinalTaskGraphSourceDetail): boolean {
-  const row = record(source)
-  return !!row && row.role === detail.role && row.taskStatus === detail.taskStatus && row.resultState === detail.resultState
-    && row.roleResultStatus === detail.roleResultStatus
-}
-
-export function artifactViewerKey(identity: ArtifactViewerIdentity): string {
-  const ref = identity.artifactRef
-  return JSON.stringify([identity.sessionId, identity.finalItemId, identity.sourceKey, ref.artifactId, ref.version, ref.contentHash, ref.sourceDigest])
-}
-
 export function coverLetterVersionLabel(version: number, lang: Lang): string {
   return lang === 'zh' ? '查看求职信第 ' + version + ' 版' : 'View cover letter version ' + version
 }
 
 export function finalTaskGraphSourceDetailUrl(sessionId: string, finalItemId: string, sourceKey: string): string {
   return `/api/agent/sessions/${encodeURIComponent(sessionId)}/final-items/${encodeURIComponent(finalItemId)}/task-graph-sources/${encodeURIComponent(sourceKey)}`
-}
-
-function coherent(source: FinalTaskGraphSourceDetail): boolean {
-  const terminal = ['completed', 'failed', 'interrupted', 'cancelled', 'closed'].includes(source.taskStatus)
-  const nonterminal = ['queued', 'running', 'retrying', 'waiting', 'waiting_for_user'].includes(source.taskStatus)
-  if (source.resultState === 'valid') return source.role !== 'unsupported' && terminal && source.roleResultStatus !== undefined
-    && ((source.role === 'writer' || source.role === 'reviewer') ? source.roleResultStatus === 'completed' : true)
-  if (source.roleResultStatus !== undefined) return false
-  if (source.resultState === 'unsupported_role') return source.role === 'unsupported'
-  if (source.role === 'unsupported') return false
-  return source.resultState === 'not_terminal' ? nonterminal : terminal
 }
 
 function roleLabel(role: TaskGraphSourceRole): TaskGraphPlanLabelKey { return `agent.taskGraph.sources.role.${role}` }
@@ -224,15 +192,22 @@ function statusLabel(status: TaskGraphSourceTaskStatus): TaskGraphPlanLabelKey {
 function resultLabel(state: TaskGraphSourceResultState): TaskGraphPlanLabelKey { return `agent.taskGraph.sources.resultState.${state}` }
 function resultStatusLabel(status: TaskGraphSourceRoleResultStatus): TaskGraphPlanLabelKey { return `agent.taskGraph.sources.resultStatus.${status}` }
 
-function exactKeys(value: Record<string, unknown>, expected: readonly string[]): boolean {
-  try { const keys = Reflect.ownKeys(value); return keys.length === expected.length && keys.every(key => typeof key === 'string'
-    && expected.includes(key) && Object.hasOwn(Object.getOwnPropertyDescriptor(value, key) ?? {}, 'value')) } catch { return false }
-}
 function record(value: unknown): Record<string, unknown> | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null
   try { const prototype = Object.getPrototypeOf(value); return prototype === Object.prototype || prototype === null ? value as Record<string, unknown> : null } catch { return null }
 }
-function oneOf<T extends string>(value: unknown, values: readonly T[]): value is T { return typeof value === 'string' && values.includes(value as T) }
+
+function sameSourceKeys(left: readonly string[], right: readonly string[]): boolean {
+  return left.length === right.length && left.every((sourceKey, index) => sourceKey === right[index])
+}
+
+function objectiveJobEvidenceExpectation(outcome: ReturnType<typeof parseObjectiveTailorFinalOutcomesFromContent>,
+  group: ObjectiveTailorSourceGroup): Readonly<{ expectedCount: number; expectedCoverage: 'complete' | 'partial' }> | null {
+  if (!outcome || !('sourceCounts' in outcome)) return null
+  const count = outcome.sourceCounts[group]
+  return count.knownCount !== null && count.knownCount > 0 && (count.coverage === 'complete' || count.coverage === 'partial')
+    ? { expectedCount: count.knownCount, expectedCoverage: count.coverage } : null
+}
 
 const sectionStyle: React.CSSProperties = { display: 'grid', gap: 6, marginTop: 10, paddingTop: 8, borderTop: '1px solid var(--border)', color: 'var(--text-muted)', fontSize: 11 }
 const headingStyle: React.CSSProperties = { margin: 0, color: 'var(--text)', fontSize: 12 }
