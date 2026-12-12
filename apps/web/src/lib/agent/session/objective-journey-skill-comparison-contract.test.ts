@@ -14,12 +14,18 @@ describe("objective journey skill comparison contract", () => {
     expect(parseObjectiveJourneySkillComparison(valid)).toEqual(valid)
   })
 
+  it("keeps a confirmed one-slot mention visible without suggesting it", () => {
+    const oneSlot = { ...valid, skills: [{ ...valid.skills[0], slotOrdinals: [1] }, valid.skills[1]], suggestedTerms: [] }
+    expect(parseObjectiveJourneySkillComparison(oneSlot)).toEqual(oneSlot)
+  })
+
   it.each([
+    ["single-slot confirmed term", { ...valid, skills: [{ ...valid.skills[0], slotOrdinals: [1] }, valid.skills[1]] }],
     ["raw quote", { ...valid, quote: "Must know TypeScript." }],
     ["fact id", { ...valid, factId: "fact-1" }],
     ["unavailable with rows", { ...valid, coverage: "unavailable", skills: [], suggestedTerms: ["TypeScript"] }],
     ["term outside skills", { ...valid, suggestedTerms: ["Python"] }],
-    ["needs-confirmation term", { ...valid, suggestedTerms: ["Rust"] }],
+    ["unconfirmed repeated term", { ...valid, skills: [valid.skills[0], { ...valid.skills[1], slotOrdinals: [1, 2] }], suggestedTerms: ["Rust"] }],
     ["normalized-only term", { ...valid, suggestedTerms: ["typescript"] }],
     ["duplicate slot", { ...valid, skills: [{ ...valid.skills[0], slotOrdinals: [1, 1] }, valid.skills[1]] }],
     ["unsorted skill rows", { ...valid, skills: [valid.skills[1], valid.skills[0]] }],

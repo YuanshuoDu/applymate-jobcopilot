@@ -37,7 +37,7 @@ export function parseObjectiveJourneySkillComparison(value: unknown): ObjectiveJ
   if (terms.some(term => !term) || new Set(terms.map(term => normalize(term!))).size !== terms.length
     || terms.some(term => {
       const skill = parsed.find(item => item!.label === term)
-      return !skill || skill.evidenceStatus !== "confirmed_persona_match"
+      return !skill || skill.evidenceStatus !== "confirmed_persona_match" || skill.slotOrdinals.length < 2
     })) return undefined
   if (row.coverage === "unavailable" && (parsed.length > 0 || terms.length > 0)) return undefined
   return { schemaVersion: OBJECTIVE_JOURNEY_SKILL_COMPARISON_SCHEMA, finalItemId: row.finalItemId, graphRevision: row.graphRevision,

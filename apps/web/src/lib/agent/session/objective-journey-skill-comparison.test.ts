@@ -22,7 +22,7 @@ describe("readObjectiveJourneySkillComparison", () => {
     tx.personaFact.findMany.mockResolvedValue([{ value: "TypeScript", normalizedValue: "typescript" }])
   })
 
-  it("uses exact verified citations, compares only consented current Skills, and ranks deterministic suggestions", async () => {
+  it("uses exact citations and suggests confirmed skills recurring across distinct ready slots", async () => {
     const result = await readObjectiveJourneySkillComparison(input)
     expect(result).toEqual({ schemaVersion: "agent-harness.v2.objective-skill-comparison.v1", finalItemId: "final-1", graphRevision: 9,
       coverage: "complete", skills: [
@@ -58,8 +58,20 @@ describe("readObjectiveJourneySkillComparison", () => {
   it("counts only checked ready slots and keeps a stale proof from becoming a label", async () => {
     mocks.verified.mockImplementationOnce(() => undefined).mockImplementationOnce(() => ({ checked: true, keywords: "Rust", quotes: ["Rust required."] }))
       .mockImplementationOnce(() => ({ checked: true, keywords: "TypeScript", quotes: ["TypeScript required."] }))
-    await expect(readObjectiveJourneySkillComparison(input)).resolves.toMatchObject({ coverage: "partial",
+    const result = await readObjectiveJourneySkillComparison(input)
+    expect(result).toMatchObject({ coverage: "partial",
       skills: [{ label: "TypeScript", evidenceStatus: "confirmed_persona_match", slotOrdinals: [3] }, { label: "Rust", evidenceStatus: "needs_confirmation", slotOrdinals: [2] }] })
+    expect(result?.suggestedTerms).toEqual([])
+  })
+
+  it("counts a repeated source row for the same ready slot only once", async () => {
+    const source = sourceFixture()
+    mocks.source.mockResolvedValueOnce({ ...source, slots: [source.slots[0]!, { ...source.slots[1]!, ordinal: 1 }] })
+    const result = await readObjectiveJourneySkillComparison(input)
+    expect(result?.skills.find(skill => skill.label === "TypeScript")).toEqual({
+      label: "TypeScript", evidenceStatus: "confirmed_persona_match", slotOrdinals: [1],
+    })
+    expect(result?.suggestedTerms).toEqual([])
   })
 
   it("fails closed for malformed confirmed Skills instead of treating them as absence", async () => {

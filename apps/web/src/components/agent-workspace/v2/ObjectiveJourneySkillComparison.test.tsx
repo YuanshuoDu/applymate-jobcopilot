@@ -13,17 +13,19 @@ import {
 
 const report: ObjectiveJourneyReport = {
   schemaVersion: OBJECTIVE_JOURNEY_REPORT_SCHEMA, finalItemId: 'final-1', graphRevision: 8,
-  sourceCounts: { discoveredJobs: { knownCount: 2, coverage: 'complete' }, analyzedJobs: { knownCount: 2, coverage: 'complete' } },
+  sourceCounts: { discoveredJobs: { knownCount: 3, coverage: 'complete' }, analyzedJobs: { knownCount: 3, coverage: 'complete' } },
   reviewCoverage: 'complete', slots: [
     { ordinal: 1, tailoringStatus: 'ready', job: { company: 'Example', role: 'Engineer' }, reviewStatus: 'approved',
       reviewTurnId: 'review-1', retirementReason: null, applicationStatus: 'not_started', submissionEvidence: null },
     { ordinal: 2, tailoringStatus: 'stale', job: { company: 'Other', role: 'Engineer' }, reviewStatus: 'expired',
       reviewTurnId: 'review-2', retirementReason: 'resume_material_changed', applicationStatus: 'not_started', submissionEvidence: null },
+    { ordinal: 3, tailoringStatus: 'ready', job: { company: 'Another', role: 'Engineer' }, reviewStatus: 'approved',
+      reviewTurnId: 'review-3', retirementReason: null, applicationStatus: 'not_started', submissionEvidence: null },
   ],
 }
 const comparison = {
   schemaVersion: OBJECTIVE_JOURNEY_SKILL_COMPARISON_SCHEMA, finalItemId: 'final-1', graphRevision: 8, coverage: 'complete' as const,
-  skills: [{ label: 'TypeScript', evidenceStatus: 'confirmed_persona_match' as const, slotOrdinals: [1] }], suggestedTerms: ['TypeScript'],
+  skills: [{ label: 'TypeScript', evidenceStatus: 'confirmed_persona_match' as const, slotOrdinals: [1, 3] }], suggestedTerms: ['TypeScript'],
 }
 const reportRoot = { current: null } as React.RefObject<HTMLElement | null>
 
@@ -58,11 +60,18 @@ describe('ObjectiveJourneySkillComparison', () => {
   })
 
   it('binds results to the current final item, graph revision, and ready Job slots', () => {
-    const expected = { finalItemId: 'final-1', graphRevision: 8, readySlotOrdinals: [1] }
+    const expected = { finalItemId: 'final-1', graphRevision: 8, readySlotOrdinals: [1, 3] }
     expect(bindObjectiveJourneySkillComparison(comparison, expected)).toEqual(comparison)
     expect(bindObjectiveJourneySkillComparison({ ...comparison, finalItemId: 'other-final' }, expected)).toBeUndefined()
     expect(bindObjectiveJourneySkillComparison({ ...comparison, graphRevision: 7 }, expected)).toBeUndefined()
     expect(bindObjectiveJourneySkillComparison({ ...comparison, skills: [{ ...comparison.skills[0], slotOrdinals: [2] }] }, expected)).toBeUndefined()
+  })
+
+  it('keeps a confirmed single-slot skill visible but rejects it as a suggested term', () => {
+    const singleSlot = { ...comparison, skills: [{ ...comparison.skills[0], slotOrdinals: [1] }], suggestedTerms: [] }
+    const expected = { finalItemId: 'final-1', graphRevision: 8, readySlotOrdinals: [1, 3] }
+    expect(bindObjectiveJourneySkillComparison(singleSlot, expected)).toEqual(singleSlot)
+    expect(bindObjectiveJourneySkillComparison({ ...singleSlot, suggestedTerms: ['TypeScript'] }, expected)).toBeUndefined()
   })
 
   it('changes the remount key when the report is refreshed or its slot identity changes', () => {

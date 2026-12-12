@@ -40,7 +40,7 @@ export async function readObjectiveJourneySkillComparison(input: Input): Promise
         slotOrdinals: [...item.slotOrdinals].sort((left, right) => left - right) }))
         .sort(compareObjectiveJourneySkillRows)
       const skills = allSkills.slice(0, OBJECTIVE_JOURNEY_SKILL_MAX)
-      const suggestedTerms = skills.filter(skill => skill.evidenceStatus === "confirmed_persona_match")
+      const suggestedTerms = skills.filter(skill => skill.evidenceStatus === "confirmed_persona_match" && skill.slotOrdinals.length >= 2)
         .slice(0, OBJECTIVE_JOURNEY_SUGGESTED_TERMS_MAX).map(skill => skill.label)
       const coverage = allSkills.length > skills.length || checked > 0 && checked < ready.length ? "partial" as const
         : checked === ready.length ? "complete" as const : "unavailable" as const
