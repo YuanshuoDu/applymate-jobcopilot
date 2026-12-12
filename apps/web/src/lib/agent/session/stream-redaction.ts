@@ -6,6 +6,7 @@ import {
   type TaskGraphSnapshot,
 } from '@jobcopilot/agent-protocol'
 import { redactSensitiveText, redactSensitiveValue } from '@jobcopilot/shared'
+import { WORKBENCH_TASK_GRAPH_READ_OPTIONS } from '@/lib/task-graph-repair-display'
 import { projectFinalAnswerContent } from './final-answer-evidence-projection'
 import { isCanonicalTaskGraphSourceManifest } from './final-task-graph-source-detail'
 import { parseFinalTaskGraphSourceManifest } from './final-task-graph-source-manifest'
@@ -157,7 +158,7 @@ function taskGraphSnapshotFromEvent(eventType: string, payload: unknown, identit
   if (item.schemaVersion !== AGENT_STREAM_SCHEMA_VERSION || item.id !== identity.itemId || item.sessionId !== identity.sessionId
     || item.turnId !== identity.turnId || !boundedText(item.taskId, TASK_GRAPH_MAX_IDENTIFIER_LENGTH)
     || item.type !== 'task_graph' || item.revision !== payload.revision) return null
-  const snapshot = parseTaskGraphSnapshot(item.content)
+  const snapshot = parseTaskGraphSnapshot(item.content, WORKBENCH_TASK_GRAPH_READ_OPTIONS)
   if (!snapshot) return null
   if (proposal) return item.taskId === identity.taskId ? snapshot : null
 
