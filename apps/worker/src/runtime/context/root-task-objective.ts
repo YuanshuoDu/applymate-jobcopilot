@@ -1,9 +1,18 @@
 import { Buffer } from "node:buffer"
 import { Value } from "@sinclair/typebox/value"
-import { InputContentPartSchema, OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT } from "@jobcopilot/agent-protocol"
-import { normalizeAgentLocationAllowlist, parseObjectiveSponsorshipTargetCountry, type ObjectiveSponsorshipTargetCountry } from "@jobcopilot/shared"
+import { InputContentPartSchema } from "@jobcopilot/agent-protocol"
+import { normalizeAgentLocationAllowlist } from "@jobcopilot/shared"
 import { TASK_GRAPH_VERIFICATION_LIMITS } from "../planning/task-graph-verification.js"
 import { digestNativeVerificationValue } from "../subagents/native-verification-contract.js"
+import {
+  exactRootObjectiveRecord as exactRequirementRecord,
+  rootObjectiveOwnDataField as ownDataField,
+  rootObjectiveRecord as record,
+  type RootTaskObjectiveOwnField as OwnField,
+} from "./root-task-sponsorship-country.js"
+
+export { resolveRootTaskSponsorshipTargetCountry } from "./root-task-sponsorship-country.js"
+export type { RootTaskSponsorshipTargetCountryResolution } from "./root-task-sponsorship-country.js"
 
 export type RootTaskObjectiveResolution = Readonly<{
   goal: string | null
@@ -19,10 +28,6 @@ export type RootTaskVerifierObjective = Readonly<{
 /** The opt-in is only for native-verifier derivation before its Root row exists; history stays strict. */
 export type RootTaskObjectiveOptions = Readonly<{ allowNativeFreshRootFallback?: true }>
 
-export type RootTaskSponsorshipTargetCountryResolution = Readonly<{ status: "absent" }>
-  | Readonly<{ status: "valid"; sponsorshipTargetCountry: ObjectiveSponsorshipTargetCountry }>
-  | Readonly<{ status: "invalid" }>
-
 export type RootTaskVerificationRequirement = Readonly<{ id: string; kind: "candidate_count_gte" | "finding_count_gte"; minimum: number }>
   | Readonly<{ id: string; kind: "candidate_location_in"; locations: readonly string[] }>
 export type RootTaskVerificationRequirementsResolution =
@@ -37,12 +42,6 @@ const MAX_CRITERION_BYTES = 2_000
 const OBJECTIVE_REQUIREMENTS_SCHEMA_V1 = "agent-harness.v2.objective-requirements.v1"
 const OBJECTIVE_REQUIREMENTS_SCHEMA_V2 = "agent-harness.v2.objective-requirements.v2"
 const OBJECTIVE_REQUIREMENT_ID = /^[a-z][a-z0-9._-]{0,63}$/
-
-function record(value: unknown): Row | null {
-  const parsed = typeof value === "string" ? (() => { try { return JSON.parse(value) as unknown } catch { return null } })() : value
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null
-  try { const prototype = Object.getPrototypeOf(parsed); return prototype === Object.prototype || prototype === null ? parsed as Row : null } catch { return null }
-}
 
 function cleanText(value: unknown, maxBytes: number): value is string {
   return typeof value === "string" && value.trim() === value && value.length > 0 && Buffer.byteLength(value, "utf8") <= maxBytes
@@ -86,38 +85,6 @@ function mergeCriteria(turnCriteria: readonly string[], rootCriteria: readonly s
   const merged = [...new Set([...turnCriteria, ...rootCriteria])]
   if (merged.length > MAX_CRITERIA) return []
   return merged.length ? merged : goal ? [goal] : []
-}
-
-type OwnField = Readonly<{ status: "absent" }> | Readonly<{ status: "present"; value: unknown }> | Readonly<{ status: "invalid" }>
-
-function ownDataField(value: unknown, key: string): OwnField {
-  if (!value || typeof value !== "object") return { status: "absent" }
-  try {
-    const descriptor = Object.getOwnPropertyDescriptor(value, key)
-    if (!descriptor) return { status: "absent" }
-    return "value" in descriptor && descriptor.enumerable
-      ? { status: "present", value: descriptor.value }
-      : { status: "invalid" }
-  } catch { return { status: "invalid" } }
-}
-
-function exactRequirementRecord(value: unknown, keys: readonly string[]): Row | null {
-  if (!value || typeof value !== "object") return null
-  try {
-    if (Array.isArray(value)) return null
-    const prototype = Object.getPrototypeOf(value)
-    const ownKeys = Reflect.ownKeys(value)
-    if ((prototype !== Object.prototype && prototype !== null) || ownKeys.length !== keys.length
-      || ownKeys.some(key => typeof key !== "string" || !keys.includes(key))) return null
-    const descriptors = Object.getOwnPropertyDescriptors(value) as unknown as Record<string, PropertyDescriptor>
-    const result: Row = Object.create(null) as Row
-    for (const key of keys) {
-      const descriptor = descriptors[key]
-      if (!descriptor || !("value" in descriptor) || !descriptor.enumerable) return null
-      result[key] = descriptor.value
-    }
-    return result
-  } catch { return null }
 }
 
 function denseRequirementList(value: unknown): unknown[] | null {
@@ -185,42 +152,6 @@ function requirementsEqual(left: readonly RootTaskVerificationRequirement[], rig
         && requirement.locations.every((location, itemIndex) => location === other.locations[itemIndex])
       : other.kind !== "candidate_location_in" && requirement.minimum === other.minimum
   })
-}
-
-function hasObjectiveExecutionIntent(value: unknown): boolean {
-  const intent = exactRequirementRecord(value, ["kind", "version"])
-  return intent?.kind === OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.kind
-    && intent.version === OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.version
-}
-
-/** Resolves only an explicitly persisted country on this Objective Turn; malformed presence never becomes absence. */
-export function resolveRootTaskSponsorshipTargetCountry(turnInput: unknown): RootTaskSponsorshipTargetCountryResolution {
-  const envelope = record(turnInput)
-  if (!envelope) return turnInput !== null && typeof turnInput === "object"
-    ? { status: "invalid" } : { status: "absent" }
-  const topCountry = ownDataField(envelope, "sponsorshipTargetCountry")
-  const nestedInput = ownDataField(envelope, "input")
-  if (topCountry.status === "invalid" || nestedInput.status === "invalid") return { status: "invalid" }
-  const nested = nestedInput.status === "present" ? record(nestedInput.value) : null
-  if (nestedInput.status === "present" && nested === null && nestedInput.value
-    && typeof nestedInput.value === "object") return { status: "invalid" }
-  const nestedCountry = ownDataField(nested, "sponsorshipTargetCountry")
-  if (nestedCountry.status === "invalid") return { status: "invalid" }
-  const candidates = [
-    ...(topCountry.status === "present" ? [{ value: topCountry.value, owner: envelope }] : []),
-    ...(nestedCountry.status === "present" && nested ? [{ value: nestedCountry.value, owner: nested }] : []),
-  ]
-  if (!candidates.length) return { status: "absent" }
-  const parsed = candidates.map(candidate => ({
-    target: parseObjectiveSponsorshipTargetCountry(candidate.value),
-    intent: ownDataField(candidate.owner, "intent"),
-  }))
-  if (parsed.some(value => !value.target || value.intent.status !== "present" || !hasObjectiveExecutionIntent(value.intent.value))) {
-    return { status: "invalid" }
-  }
-  const target = parsed[0]?.target
-  if (!target || parsed.some(value => value.target?.countryCode !== target.countryCode)) return { status: "invalid" }
-  return { status: "valid", sponsorshipTargetCountry: target }
 }
 
 /** Resolves only the optional persisted Turn objective block; invalid intent stays distinct from absence. */
