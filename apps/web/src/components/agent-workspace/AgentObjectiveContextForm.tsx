@@ -67,10 +67,10 @@ export function shouldReleaseInputAfterSessionSelection(
 ): boolean {
   return wasEntryAvailable && !entryAvailable && sessionSwitchPending
 }
-
-export function canSubmitObjectiveContext(state: AgentObjectiveContextFormState): boolean {
+export function objectiveStartScoreFloor(state: AgentObjectiveContextFormState, enabled: boolean): number | undefined | null { return enabled ? parseReportScoreFloorDraft(state.reportScoreFloorDraft ?? '') : undefined }
+export function canSubmitObjectiveContext(state: AgentObjectiveContextFormState, reportScoreFloorEnabled = false): boolean {
   return state.open && !state.pending && !state.accepted && Boolean(state.objective.trim())
-    && parseReportScoreFloorDraft(state.reportScoreFloorDraft ?? '') !== null
+    && objectiveStartScoreFloor(state, reportScoreFloorEnabled) !== null
 }
 
 interface AgentObjectiveContextFormProps {
@@ -90,8 +90,9 @@ export function AgentObjectiveContextForm({ startLockRef, attachedFileCount = 0,
   const wasAvailableRef = useRef(available)
   const coordinatorRef = useRef<AgentObjectiveStartCoordinator | null>(null)
   if (!coordinatorRef.current) coordinatorRef.current = new AgentObjectiveStartCoordinator()
-  const scoreFloorDraft = state.reportScoreFloorDraft ?? ''
-  const invalidScoreFloor = parseReportScoreFloorDraft(scoreFloorDraft) === null
+  const reportScoreFloorEnabled = process.env.NEXT_PUBLIC_AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_ENABLED === 'true'
+  const scoreFloor = objectiveStartScoreFloor(state, reportScoreFloorEnabled)
+  const invalidScoreFloor = reportScoreFloorEnabled && scoreFloor === null
   const dispatchAction = (action: FormAction) => {
     const nextState = objectiveContextFormReducer(state, action)
     onDraftPendingChange?.(isObjectiveDraftPending(nextState))
@@ -109,14 +110,13 @@ export function AgentObjectiveContextForm({ startLockRef, attachedFileCount = 0,
 
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
-    if (!canSubmitObjectiveContext(state) || disabled || attachedFileCount > 0 || ordinaryComposerDraftPresent || pendingRef.current || startLockRef.current) return
-    const scoreFloor = parseReportScoreFloorDraft(scoreFloorDraft)
+    if (!canSubmitObjectiveContext(state, reportScoreFloorEnabled) || disabled || attachedFileCount > 0 || ordinaryComposerDraftPresent || pendingRef.current || startLockRef.current) return
     if (scoreFloor === null) return
     pendingRef.current = true
     startLockRef.current = true
     onBusyChange?.(true)
     dispatchAction({ type: 'pending' })
-    void coordinatorRef.current!.start(state.objective, state.context, state.allowedLocationsDraft, undefined, undefined, scoreFloor).then(result => {
+    void coordinatorRef.current!.start(state.objective, state.context, state.allowedLocationsDraft, undefined, undefined, scoreFloor ?? undefined).then(result => {
       dispatchAction({ type: 'accepted' })
       try {
         onAccepted(result.sessionId, result.objective)
@@ -190,16 +190,16 @@ export function AgentObjectiveContextForm({ startLockRef, attachedFileCount = 0,
             }}
             style={{ width: '100%', boxSizing: 'border-box', resize: 'vertical', border: '1px solid var(--border)', borderRadius: 7, padding: 8, color: 'var(--text)', background: 'var(--bg)', font: 'inherit' }}
           />
-          <label htmlFor="agent-task-report-score-floor">Report score threshold (optional, report-only)</label>
+          {reportScoreFloorEnabled && <><label htmlFor="agent-task-report-score-floor">Report score threshold (optional, report-only)</label>
           <p id="agent-task-report-score-floor-help" style={{ margin: 0 }}>Count jobs with a verified score at or above this threshold (0–10).</p>
           <input
             id="agent-task-report-score-floor"
             data-testid="objective-context-report-score-floor"
             type="text"
             inputMode="decimal"
-            aria-describedby="agent-task-report-score-floor-help"
+            aria-describedby={invalidScoreFloor ? 'agent-task-report-score-floor-help agent-task-report-score-floor-error' : 'agent-task-report-score-floor-help'}
             aria-invalid={invalidScoreFloor}
-            value={scoreFloorDraft}
+            value={state.reportScoreFloorDraft ?? ''}
             disabled={state.pending || disabled}
             onChange={event => {
               coordinatorRef.current?.draftEdited()
@@ -207,7 +207,7 @@ export function AgentObjectiveContextForm({ startLockRef, attachedFileCount = 0,
             }}
             style={{ width: '100%', boxSizing: 'border-box', border: '1px solid var(--border)', borderRadius: 7, padding: 8, color: 'var(--text)', background: 'var(--bg)', font: 'inherit' }}
           />
-          {invalidScoreFloor && <p role="alert" data-testid="objective-context-score-floor-error" style={{ margin: 0, color: '#b91c1c' }}>Enter a decimal from 0 to 10, or leave it blank.</p>}
+          {invalidScoreFloor && <p id="agent-task-report-score-floor-error" role="alert" data-testid="objective-context-score-floor-error" style={{ margin: 0, color: '#b91c1c' }}>Enter a decimal from 0 to 10, or leave it blank.</p>}</>}
           <label htmlFor="agent-task-background">Background and reference</label>
           <p style={{ margin: 0 }}>Optional, up to 20,000 characters. Text is sent unchanged.</p>
           <textarea
