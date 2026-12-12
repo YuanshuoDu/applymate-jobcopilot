@@ -6,7 +6,7 @@ import { TASK_GRAPH_RESULT_PROJECTION_SCHEMA, taskGraphVerificationReportMatches
 import { projectTaskGraphStructuredFailureCategory } from "../subagents/task-graph-structured-failure-category.js"
 import { currentTaskGraphRepairRecovery, type TaskGraphRecoverySummary } from "./completion-recovery-context.js"
 import { isObjectiveLastSlotRepairContext, lastSlotGroupedRepairAdvice, matchRecoveryDetails, type TaskGraphRecoveryCurrentGraph } from "./task-graph-last-slot-repair-guidance.js"
-
+import { buildSteeredScoutReplanInstruction, type SteeredScoutVisibleNode } from "./steered-scout-replan-hint.js"
 const RECOVERY_PREFIX = "system:completion-recovery:task-graph:"
 const CURRENT_GRAPH_ID = "observation:task-graph-current"
 const MAX_NODES = 16
@@ -19,7 +19,7 @@ const UNRESOLVED_RECEIPT_EVIDENCE = new Set(["invalid_receipt", "invalid_report"
 const EXECUTION_FAILURE_CATEGORIES = new Set(["execution_setup_unavailable", "resume_state_unavailable", "structured_output_invalid", "execution_deadline_exceeded"])
 
 type Row = Record<string, unknown>
-
+type CurrentGraph = TaskGraphRecoveryCurrentGraph & Readonly<{ nodes: readonly SteeredScoutVisibleNode[] }>
 function record(value: unknown, required: readonly string[], optional: readonly string[] = []): Row | undefined {
   try {
     if (!value || typeof value !== "object" || Array.isArray(value)) return undefined
@@ -67,7 +67,7 @@ function canonicalResumeFailureReport(templateId: string, metadata: NonNullable<
       && criterion.status === "unverified" && criterion.reasonCode === "result_invalid")
 }
 
-function parseNode(value: unknown, rootTaskId: string): TaskGraphCurrentNode | undefined {
+function parseNode(value: unknown, rootTaskId: string): SteeredScoutVisibleNode | undefined {
   const row = record(value, ["dependsOn", "failureReason", "goal", "key", "readiness", "resultProjection", "resultSummary", "status", "successCriteria", "taskId", "templateId"],
     ["discoveryAttemptHealth", "discoveryQueryFootprint", "executionFailureCategory", "native", "nativeResult", "repairOf", "repairReceipt", "structuredOutputFailureCategory", "verification", "verificationCriterionIds", "verificationReport"])
   if (!row || !boundedText(row.key, 128) || !boundedText(row.taskId, 128) || !boundedText(row.templateId, 128)
@@ -104,22 +104,20 @@ function parseNode(value: unknown, rootTaskId: string): TaskGraphCurrentNode | u
     key: row.key, taskId: row.taskId, templateId: row.templateId, goal: row.goal, successCriteria, dependsOn,
     status: row.status as TaskGraphCurrentNode["status"], readiness: row.readiness as TaskGraphCurrentNode["readiness"],
     resultSummary: null, failureReason: null, ...verification,
+    hasNative: Object.hasOwn(row, "native") || Object.hasOwn(row, "nativeResult"),
   }
 }
 
 function parsedCapacity(value: unknown, nodes: readonly TaskGraphCurrentNode[]): TaskGraphNodeCapacity | undefined {
   const row = record(value, ["maxNodes", "nodeCount", "ordinaryRemaining", "remaining", "repairRecorded", "reserveActive"])
-  const expected = taskGraphNodeCapacity({
-    nodeCount: nodes.length,
-    hasTypedVerification: nodes.some(node => node.verificationCriterionIds !== undefined),
-    repairRecorded: nodes.some(node => node.repairOf !== undefined),
-  })
+  const expected = taskGraphNodeCapacity({ nodeCount: nodes.length, hasTypedVerification: nodes.some(node => node.verificationCriterionIds !== undefined),
+    repairRecorded: nodes.some(node => node.repairOf !== undefined) })
   return row && expected && row.nodeCount === expected.nodeCount && row.maxNodes === expected.maxNodes
     && row.remaining === expected.remaining && row.ordinaryRemaining === expected.ordinaryRemaining
     && row.repairRecorded === expected.repairRecorded && row.reserveActive === expected.reserveActive ? expected : undefined
 }
 
-function currentGraph(context: StepContext, rootTaskId: string, revision: number): TaskGraphRecoveryCurrentGraph | undefined {
+function currentGraph(context: StepContext, rootTaskId: string, revision: number): CurrentGraph | undefined {
   const matches = context.blocks.filter(block => block.id === CURRENT_GRAPH_ID)
   if (matches.length !== 1) return undefined
   const block = matches[0]!
@@ -128,10 +126,9 @@ function currentGraph(context: StepContext, rootTaskId: string, revision: number
   if (!graph || graph.kind !== "task_graph_current" || graph.revision !== revision || !Number.isSafeInteger(graph.revision)) return undefined
   const rows = array(graph.nodes, MAX_NODES)
   if (!rows) return undefined
-  const parsed = rows.map(row => parseNode(row, rootTaskId))
-  if (!parsed.every(node => node !== undefined) || !validateTaskGraphCurrentVerificationGraph(parsed)) return undefined
-  const capacity = Object.hasOwn(graph, "nodeCapacity") ? parsedCapacity(graph.nodeCapacity, parsed) : undefined
-  return { revision, nodes: parsed, capacity }
+  const parsed = rows.map(row => parseNode(row, rootTaskId)).filter((node): node is SteeredScoutVisibleNode => node !== undefined)
+  if (parsed.length !== rows.length || !validateTaskGraphCurrentVerificationGraph(parsed)) return undefined
+  return { revision, nodes: parsed, capacity: Object.hasOwn(graph, "nodeCapacity") ? parsedCapacity(graph.nodeCapacity, parsed) : undefined }
 }
 
 function visibleTools(tools: readonly unknown[]): ReadonlySet<string> {
@@ -163,20 +160,24 @@ function marker(context: StepContext): Readonly<{ revision: number; summary: Tas
 
 /** Builds fixed next-action guidance only from the current typed denial and its matching graph. */
 export function buildTaskGraphRecoveryInstruction(
-  context: StepContext, tools: readonly unknown[], rootTaskId: string, mode?: "single_missing" | "grouped_missing",
+  context: StepContext, tools: readonly unknown[], rootTaskId: string, steeredScoutOwnerId?: string,
+  recoveryMode?: "single_missing" | "grouped_missing",
 ): ModelMessage | null {
   try {
     const recovery = marker(context), revision = context.taskGraphRevision
     if (!recovery || !Number.isSafeInteger(revision) || revision !== recovery.revision || !boundedText(rootTaskId, 128)) return null
     const graph = currentGraph(context, rootTaskId, revision as number)
-    const matches = graph && matchRecoveryDetails(recovery.summary, graph, rootTaskId)
-    if (!graph || !matches || (mode === "single_missing" && (matches.omitted || matches.items.length !== 1
+    if (!graph) return null
+    const names = visibleTools(tools), capacity = graph.capacity
+    const instruction = steeredScoutOwnerId && recovery.summary.issue === "result_applicability" && names.has("agent.plan")
+      ? buildSteeredScoutReplanInstruction(context, steeredScoutOwnerId, rootTaskId, graph.nodes, tools, capacity?.ordinaryRemaining ?? 0) : null
+    if (instruction) return instruction
+    const matches = matchRecoveryDetails(recovery.summary, graph, rootTaskId)
+    if (!matches || (recoveryMode === "single_missing" && (matches.omitted || matches.items.length !== 1
       || matches.items.some(({ node, repairs, hasPassedRepair }) => !hasPassedRepair || node.repairOf || repairs.length > 0)))) return null
     const details = matches.items, omitted = matches.omitted
-    const names = visibleTools(tools)
     const unclearReceipt = recovery.summary.issue === "repair_receipt" && details.some(({ detail, repairs }) =>
       repairs.length > 1 || (detail.repairState !== undefined && UNRESOLVED_RECEIPT_EVIDENCE.has(detail.repairState)))
-    const capacity = graph.capacity
     const objective = isObjectiveLastSlotRepairContext(context, rootTaskId)
     const disputedLastSlot = objective && recovery.summary.issue === "repair_receipt"
       && (details.length > 1 || omitted) && (!capacity || capacity.remaining <= 1)
@@ -184,7 +185,7 @@ export function buildTaskGraphRecoveryInstruction(
     const hasPendingSteer = context.hasUnresolvedConsumedSteer || steering?.activeInputIds.length || steering?.newlyObservedInputIds.length
     const grouped = disputedLastSlot && !unclearReceipt && !hasPendingSteer
       ? lastSlotGroupedRepairAdvice(recovery.summary, matches, graph, rootTaskId, tools) : undefined
-    if (mode === "grouped_missing" && !grouped) return null
+    if (recoveryMode === "grouped_missing" && !grouped) return null
     const mayPlan = names.has("agent.plan") && !disputedLastSlot && !unclearReceipt
       && capacity && capacity.remaining > 0 && (capacity.ordinaryRemaining > 0 || capacity.reserveActive)
     const lines = [

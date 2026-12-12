@@ -62,7 +62,7 @@ export function createTaskGraphRecoveryResume(input: Readonly<{
       || context.inputThroughSequence !== expected.inputThroughSequence) return null
 
     // Only the rendered advice enters the request. The stored denial and its marker stay private.
-    const guidance = buildTaskGraphRecoveryInstruction({ ...context, blocks: [...context.blocks, marker] }, tools, scope.rootTaskId, mode)
+    const guidance = buildTaskGraphRecoveryInstruction({ ...context, blocks: [...context.blocks, marker] }, tools, scope.rootTaskId, undefined, mode)
     if (!guidance) return null
 
     let current: TaskGraphDenialCheckpoint | null
