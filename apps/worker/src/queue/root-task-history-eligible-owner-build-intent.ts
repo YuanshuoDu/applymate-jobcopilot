@@ -188,7 +188,10 @@ async function readIntent(client: Queryable, scope: TenantScope, jobId: string, 
   const stored = await readStoredIntent(client, userId, jobId, lockedSessionId)
   if (!stored) return UNAVAILABLE
   const binding = restoreRootTaskHistoryEligibleOwnerBuildIntentBinding(userId, jobId, stored.payload)
-  return binding ? { status: "exact", sessionId: stored.sessionId, publication: stored.publication, binding } : UNAVAILABLE
+  if (!binding) return UNAVAILABLE
+  if (binding.data.schemaVersion === ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V3
+    && binding.data.sourceSessionId !== stored.sessionId) return UNAVAILABLE
+  return { status: "exact", sessionId: stored.sessionId, publication: stored.publication, binding }
 }
 
 /** Read one committed request on a guarded read-committed tenant client. The build step rechecks consent and generation. */

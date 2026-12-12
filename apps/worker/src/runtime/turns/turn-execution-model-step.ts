@@ -9,6 +9,7 @@ import { buildModelRequest } from "./turn-engine-messages.js"
 import { runModelStep, type ModelStepResult } from "./turn-engine-model.js"
 import type { TurnExecutionEventWriter } from "./turn-execution-events.js"
 import { READ_TASK_GRAPH_DENIAL_CHECKPOINT, type TurnExecutionOptions } from "./turn-execution-types.js"
+import { commitUnknownAfterProviderFailure } from "./turn-provider-result-unknown-terminal.js"
 
 export async function prepareTurnExecutionModelRequest(input: {
   readonly options: Pick<TurnExecutionOptions, "identity" | "model" | "tools" | "outputSchema" | "completionGate" | "resume">
@@ -53,6 +54,9 @@ export async function runTurnExecutionModelStep(input: {
   readonly reservation: BudgetReservation
   readonly classifyRootPlanSchemaRejection: boolean
   readonly now: Date
+  readonly agendaEventId?: string
+  readonly contextDigest?: string | null
+  readonly contextBindingRequired?: boolean
   readonly onUsageAccepted: (output: ModelStepResult) => void
 }): Promise<ModelStepResult> {
   const identity = input.options.identity
@@ -65,6 +69,9 @@ export async function runTurnExecutionModelStep(input: {
         && result.finishReason === "tool_calls" && result.toolCalls.length === 0) await persistPlanSchemaRejectionUsageCheckpoint(input, identity, result)
       return result
     },
+    ...(input.contextBindingRequired ? { onInvocationFailure: () => commitUnknownAfterProviderFailure({ store: input.options.store,
+      identity, stepId: input.stepId, agendaEventId: input.agendaEventId, contextDigest: input.contextDigest,
+      contextBindingRequired: true, now: input.now }) } : {}),
     onStartDenied: () => input.reservation.settle({ inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 }) })
   await settleAndPersistModelUsage({ reservation: input.reservation, output, stepId: input.stepId,
     taskId: input.options.identity.taskId, writer: input.writer, onUsageAccepted: () => input.onUsageAccepted(output) })
