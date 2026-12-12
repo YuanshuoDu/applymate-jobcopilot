@@ -40,7 +40,7 @@ function target(overrides: Record<string, unknown> = {}) {
 
 function setup(overrides: Readonly<Record<string, unknown>> = {}) {
   const persistedTarget = target()
-  const job = { id: persistedTarget.workerTaskId, data: persistedTarget.submitPayload,
+  const job = { id: persistedTarget.workerTaskId, data: persistedTarget.submitPayload as unknown,
     getState: vi.fn(async () => "paused" as const) }
   const connection = { fixtureConnection: true }
   const queue = {
