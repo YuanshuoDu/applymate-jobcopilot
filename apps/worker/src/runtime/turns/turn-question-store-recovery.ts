@@ -2,7 +2,8 @@ import type { TurnUsage } from "../budget.js"
 import type { TurnExecutionOwnerFence } from "../execution-owner.js"
 import { hasQuestionPauseEvents } from "./turn-question-store-cancellation.js"
 import { toRepositoryJson } from "./turn-engine-types.js"
-import { parseTurnQuestionArguments, TurnQuestionStoreError, type TurnQuestionRecovery, type TurnQuestionWaitInput } from "./turn-question-contract.js"
+import { OBJECTIVE_ANALYST_LOCATION_PURPOSE, parseTurnQuestionArguments, TurnQuestionStoreError,
+  type TurnQuestionIntentEnvelope, type TurnQuestionRecovery, type TurnQuestionWaitInput } from "./turn-question-contract.js"
 import { assertQuestionOwner, admitQuestionWork, lockQuestionStep, persistedUsage, questionConflict, questionId, questionItemId, questionModelUsage, questionResultIntent, withQuestionTransaction, type TurnQuestionPool, type TurnQuestionQueryClient, type TurnQuestionStepRow } from "./turn-question-store-guards.js"
 import { readTurnQuestionPlanningWait } from "./turn-question-planning-history.js"
 
@@ -25,20 +26,31 @@ function hasInterruptedUsage(row: Row): boolean {
     && Number.isFinite(cost) && cost >= 0
 }
 
-async function readQuestionItem(client: TurnQuestionQueryClient, input: TurnQuestionWaitInput, id: string, intent: { question: string; options: readonly { label: string; value: string }[] }): Promise<{ status: "waiting" | "answered" | "closed"; itemId: string } | null> {
+export async function readNativeQuestionItem(client: TurnQuestionQueryClient, input: TurnQuestionWaitInput & { toolCallId: string },
+  id: string, intent: TurnQuestionIntentEnvelope): Promise<{ status: "waiting" | "answered" | "closed"; itemId: string } | null> {
   const itemId = questionItemId(id)
   const found = await client.query<Row>(`SELECT "id", "stepId", "taskId", "type", "status", "content" FROM "agent_items"
     WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 FOR UPDATE`, [itemId, input.owner.sessionId, input.owner.turnId])
   const row = found.rows[0]
   if (!row) return null
   const content = record(row.content)
+  const objectiveLocation = intent.purpose === OBJECTIVE_ANALYST_LOCATION_PURPOSE
   if (found.rows.length !== 1 || row.stepId !== input.stepId || row.taskId !== input.owner.taskId || row.type !== "question" || !content
     || content.waitKind !== "question" || content.questionId !== id || content.toolCallId !== input.toolCallId || content.stage !== "user_input"
-    || content.question !== intent.question || !same(content.options, intent.options)) throw questionConflict(`question item ${itemId}`)
-  if (row.status === "started" && content.answer === null && content.answerAvailable === false) return { status: "waiting", itemId }
-  if (row.status === "completed" && content.answerAvailable === true && content.answer !== null && content.answer !== undefined) return { status: "answered", itemId }
-  if ((row.status === "failed" || row.status === "interrupted") && content.answer === null && content.answerAvailable === false) return { status: "closed", itemId }
-  throw questionConflict(`question item state ${itemId}`)
+    || (!objectiveLocation && (content.question !== intent.question || !same(content.options, intent.options)))) {
+    throw questionConflict(`question item ${itemId}`)
+  }
+  let status: "waiting" | "answered" | "closed"
+  const unanswered = content.answer === null && content.answerAvailable === false
+  if (row.status === "started" && unanswered) status = "waiting"
+  else if (row.status === "completed" && content.answerAvailable === true && content.answer !== null && content.answer !== undefined) status = "answered"
+  else if ((row.status === "failed" || row.status === "interrupted") && unanswered) status = "closed"
+  else throw questionConflict(`question item state ${itemId}`)
+  const { userId, sessionId, turnId, rootTaskId } = input.owner
+  const planning = await readTurnQuestionPlanningWait(client, { userId, sessionId, turnId, rootTaskId },
+    { stepId: input.stepId, toolCallId: input.toolCallId, waitId: id, questionItemId: itemId })
+  if (objectiveLocation && !planning) throw questionConflict("planning clarification receipt")
+  return { status, itemId }
 }
 async function usageFromStep(client: TurnQuestionQueryClient, owner: TurnQuestionWaitInput["owner"], stepId: string, statuses: readonly string[] = ["streaming"]): Promise<{ step: TurnQuestionStepRow; usage: TurnUsage }> {
   const step = await lockQuestionStep(client, owner, stepId)
@@ -98,16 +110,13 @@ export async function readPendingQuestion(
       throw new TurnQuestionStoreError("question_receipt_missing", "Owned ask_user result must be recovered before a model call")
     }
     const intent = questionResultIntent(owner, owner.userId, row.stepId, toolCallId, call.input, resultContent)
-    const input: TurnQuestionWaitInput = { owner, stepId: row.stepId, toolCallId, now }
     const id = questionId(owner, row.stepId, toolCallId), itemId = questionItemId(id)
-    const item = await readQuestionItem(client, input, id, intent)
+    const item = await readNativeQuestionItem(client, { owner, stepId: row.stepId, toolCallId, now }, id, intent)
     if (!item) {
       const { step } = await usageFromStep(client, owner, row.stepId)
       if (turnStatus !== "in_progress" || step.status !== "streaming") throw new TurnQuestionStoreError("question_usage_unavailable", "Prepared question has no active durable step")
       return { status: "prepared", stepId: row.stepId, toolCallId, waitId: id, itemId }
     }
-    await readTurnQuestionPlanningWait(client, { userId: owner.userId, sessionId: owner.sessionId, turnId: owner.turnId, rootTaskId: owner.rootTaskId },
-      { stepId: row.stepId, toolCallId, waitId: id, questionItemId: itemId })
     if (item.status === "waiting") {
       const { step } = await usageFromStep(client, owner, row.stepId, ["waiting_for_user"])
       if (turnStatus !== "waiting_for_user" || step.status !== "waiting_for_user") throw questionConflict(`question wait ${id} state`)

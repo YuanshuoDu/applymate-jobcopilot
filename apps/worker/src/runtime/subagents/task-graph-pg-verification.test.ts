@@ -99,6 +99,32 @@ function durableRows(overrides: { items?: Record<string, unknown>[]; events?: Re
   return { client: { query } as unknown as Pick<pg.PoolClient, "query">, query, items, events }
 }
 
+function addJobGetReceipt(data: ReturnType<typeof durableRows>, job: { id: string; source: string; location: string }) {
+  const ordinal = data.items.length / 2, index = ordinal + 1
+  const callId = `call-${index}`, stepId = `step-${index}`, callItemId = `call-item-${index}`
+  const firstCall = data.items[0]!, firstResult = data.items[1]!
+  const started = data.events[0]!, completed = data.events[1]!
+  data.items.push(
+    { ...firstCall, id: callItemId, stepId, joinedStepId: stepId, ordinal,
+      content: { ...(firstCall.content as Record<string, unknown>), toolCallId: callId } },
+    { ...firstResult, id: `result-item-${index}`, stepId, joinedStepId: stepId, ordinal,
+      content: { toolCallId: callId, output: { job }, errorCode: null } },
+  )
+  data.events.push(
+    { ...started, id: `started-${index}`, itemId: callItemId, correlationId: callId, sequence: ordinal * 2 + 1,
+      payload: { ...(started.payload as Record<string, unknown>), toolCallId: callId } },
+    { ...completed, id: `completed-${index}`, itemId: callItemId, correlationId: callId, sequence: ordinal * 2 + 2,
+      payload: { ...(completed.payload as Record<string, unknown>), toolCallId: callId } },
+  )
+}
+
+function completedScoutRows(data: ReturnType<typeof durableRows>, result: Awaited<ReturnType<typeof verifyTaskGraphNodeEvidence>>) {
+  return durableRows({ items: data.items, events: data.events, task: { ...scope, id: scope.taskId,
+    turnRootTaskId: scope.rootTaskId, status: "completed", role: "scout", failureReason: null,
+    result: { status: "completed", structuredResult: result.structuredResult, taskGraphVerificationReport: result.report },
+  } })
+}
+
 function priorScoutDiscoveryRows() {
   const jobId = `c${"a".repeat(24)}`, jobUrl = `https://jobs.example.test/${jobId}`
   const output = {
@@ -695,9 +721,59 @@ describe("TaskGraph PostgreSQL verification evidence", () => {
       candidates: [{ jobId: "job-1", observedLocation: "dublin, ireland", locationEvidenceStatus: "verified" }],
     })
 
+    const completed = completedScoutRows(data, result)
+    const optedIn = await verifyCompletedTaskGraphNodeEvidence(completed.client, {
+      scope, ...location, structuredResult: result.structuredResult, includeScoutLocationCandidates: true,
+    })
+    expect(optedIn.projection).toEqual(result.projection)
+    expect(JSON.stringify(optedIn.report)).toBe(JSON.stringify(result.report))
+    expect(optedIn.scoutLocationCandidates).toEqual([{ jobId: "job-1", evidenceIds: ["read:job:job-1"],
+      observedLocation: "dublin, ireland", locationEvidenceStatus: "verified" }])
+
     const claimed = { ...structuredResult, candidates: [{ ...structuredResult.candidates[0], observedLocation: "Dublin" }] }
     const forged = await verifyTaskGraphNodeEvidence(data.client, { scope, snapshot: location.snapshot, node: location.node, structuredResult: claimed })
     expect(forged).toMatchObject({ verified: false, report: { status: "unverified", reasonCode: "result_invalid" } })
+  })
+
+  it.each([
+    { locationEvidenceStatus: "verified", location: "  Dublin,   Ireland  ", expected: "dublin, ireland", extraLocation: undefined },
+    { locationEvidenceStatus: "missing", location: undefined, expected: null, extraLocation: undefined },
+    { locationEvidenceStatus: "conflicting", location: "Dublin", expected: null, extraLocation: "Cork" },
+  ] as const)("reads a $locationEvidenceStatus location view without changing settled v1 report bytes or querying a second source", async ({
+    locationEvidenceStatus, location, expected, extraLocation,
+  }) => {
+    const data = durableRows({ toolName: "jobs.get", output: { job: { id: "job-1", source: "greenhouse", ...(location ? { location } : {}) } } })
+    addJobGetReceipt(data, { id: "unselected-job", source: "greenhouse", location: "Berlin" })
+    if (extraLocation) addJobGetReceipt(data, { id: "job-1", source: "greenhouse", location: extraLocation })
+    const settled = await verifyTaskGraphNodeEvidence(data.client, { scope, snapshot, node, structuredResult })
+    expect(settled.verified).toBe(true)
+    expect(settled.report).toMatchObject({ status: "passed", resultDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
+      evidenceDigest: expect.stringMatching(/^[a-f0-9]{64}$/) })
+    expect(settled).not.toHaveProperty("scoutLocationCandidates")
+
+    const completed = completedScoutRows(data, settled)
+    const input = { scope, snapshot, node, structuredResult: settled.structuredResult }
+    const ordinary = await verifyCompletedTaskGraphNodeEvidence(completed.client, input)
+    const ordinaryQueries = [...completed.query.mock.calls]
+    completed.query.mockClear()
+    const { scoutLocationCandidates, ...unchanged } = await verifyCompletedTaskGraphNodeEvidence(completed.client, {
+      ...input, includeScoutLocationCandidates: true,
+    })
+    expect(completed.query.mock.calls).toEqual(ordinaryQueries)
+    expect(ordinary).not.toHaveProperty("scoutLocationCandidates")
+    expect(ordinary.projection).toMatchObject({ schemaVersion: TASK_GRAPH_VERIFICATION_EVIDENCE_SCHEMA_VERSION,
+      candidates: [{ jobId: "job-1", evidenceIds: ["read:job:job-1"] }],
+      evidenceIds: ["read:job:job-1", "read:job:unselected-job"] })
+    expect(unchanged).toEqual(ordinary)
+    expect(JSON.stringify(unchanged.report)).toBe(JSON.stringify(settled.report))
+    expect(JSON.stringify(unchanged.projection)).toBe(JSON.stringify(settled.projection))
+    expect(scoutLocationCandidates).toEqual([{ jobId: "job-1", evidenceIds: ["read:job:job-1"],
+      observedLocation: expected, locationEvidenceStatus }])
+    const wrongAttempt = await verifyCompletedTaskGraphNodeEvidence(completed.client, {
+      ...input, scope: { ...scope, attemptCount: scope.attemptCount + 1 }, includeScoutLocationCandidates: true,
+    })
+    expect(wrongAttempt).toMatchObject({ verified: false, report: { status: "unverified" } })
+    expect(wrongAttempt).not.toHaveProperty("scoutLocationCandidates")
   })
 
   it("fails a verified location predicate for a trusted nonmatch and leaves missing location unverified", async () => {
@@ -729,19 +805,7 @@ describe("TaskGraph PostgreSQL verification evidence", () => {
   it("projects conflicting current location observations as unverified evidence", async () => {
     const location = locationGraph(["dublin", "cork"])
     const data = durableRows({ toolName: "jobs.get", output: { job: { id: "job-1", source: "greenhouse", location: "Dublin" } } })
-    const firstCall = data.items[0]!, firstResult = data.items[1]!
-    const secondCall = { ...firstCall, id: "call-item-2", stepId: "step-2", joinedStepId: "step-2", ordinal: 1,
-      content: { ...(firstCall.content as Record<string, unknown>), toolCallId: "call-2" } }
-    const secondResult = { ...firstResult, id: "result-item-2", stepId: "step-2", joinedStepId: "step-2", ordinal: 1,
-      content: { toolCallId: "call-2", output: { job: { id: "job-1", source: "greenhouse", location: "Cork" } }, errorCode: null } }
-    data.items.push(secondCall, secondResult)
-    const started = data.events[0]!, completed = data.events[1]!
-    data.events.push(
-      { ...started, id: "started-2", itemId: secondCall.id, correlationId: "call-2", sequence: 3,
-        payload: { ...(started.payload as Record<string, unknown>), toolCallId: "call-2" } },
-      { ...completed, id: "completed-2", itemId: secondCall.id, correlationId: "call-2", sequence: 4,
-        payload: { ...(completed.payload as Record<string, unknown>), toolCallId: "call-2" } },
-    )
+    addJobGetReceipt(data, { id: "job-1", source: "greenhouse", location: "Cork" })
 
     const result = await verifyTaskGraphNodeEvidence(data.client, { scope, snapshot: location.snapshot, node: location.node, structuredResult })
     expect(result).toMatchObject({ verified: false, report: { status: "unverified", reasonCode: "canonical_evidence_ambiguous" } })

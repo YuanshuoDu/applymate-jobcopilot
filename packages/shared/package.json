@@ -38,9 +38,17 @@
       "types": "./dist/agent-location-normalization.d.ts",
       "default": "./dist/agent-location-normalization.js"
     },
+    "./objective-sponsorship-target-country": {
+      "types": "./dist/objective-sponsorship-target-country.d.ts",
+      "default": "./dist/objective-sponsorship-target-country.js"
+    },
     "./agent-redaction": {
       "types": "./dist/agent-redaction.d.ts",
       "default": "./dist/agent-redaction.js"
+    },
+    "./reviewed-fill-accounting-signature": {
+      "types": "./dist/reviewed-fill-accounting-signature.d.ts",
+      "default": "./dist/reviewed-fill-accounting-signature.js"
     },
     "./pinned-outbound": {
       "types": "./dist/pinned-outbound.d.ts",

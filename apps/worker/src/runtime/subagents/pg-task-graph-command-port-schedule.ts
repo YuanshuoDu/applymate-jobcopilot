@@ -4,7 +4,7 @@ import { TaskGraphCommandError, type TaskGraphReadScope, type TaskGraphScheduleI
 import { createGraphTasks } from "./task-graph-pg-create.js"
 import { scheduleTaskGraphBranchOperation } from "./task-graph-pg-failed-branch-repair.js"
 import { scheduleTaskGraphOperationalFailureReplacement } from "./task-graph-pg-operational-failure-replacement.js"
-import { writePlanReceipt } from "./task-graph-pg-events.js"
+import { writePlanReceipt, writePlanReceiptWithIdentity } from "./task-graph-pg-events.js"
 import { assertPlanningRootHasNoUnresolvedSteering } from "./pg-store-create.js"
 import { lockTaskGraphScope, loadTaskGraph } from "./task-graph-pg-state.js"
 import { prepareSteeringReconciliation, writeSteeringReconciliationReceipt } from "./steering-reconciliation-ledger.js"
@@ -14,6 +14,10 @@ import { stampCreatedScoutEnvelopes, scheduleTaskGraphSupersession, taskGraphSup
 import { requireNormalizedRootPlanCriteria, requireOwnedRootPlanCriteria } from "./root-plan-criteria.js"
 import { SCHEDULED_AUDIT_TEMPLATE_ID } from "./scheduled-audit-contract.js"
 import { type Queryable } from "./pg-store-persistence.js"
+import { objectiveAnalystScoutKey, readObjectiveAnalystLocationBinding, verifyObjectiveAnalystScoutSource,
+  writeObjectiveAnalystLocationBinding } from "./task-graph-analyst-location-binding.js"
+import { readConsumedObjectiveLocationAnswer, readObjectiveLocationOptInStep } from "./task-graph-objective-location-answer.js"
+import { readSteeringReconciliationState } from "./steering-reconciliation-read.js"
 
 const MAX_REVISION = 2_147_483_646
 type Row = Record<string, unknown>
@@ -31,6 +35,10 @@ export async function scheduleTaskGraph(
   if (operation && (operation.decision !== "revise" || !sameExecutionScope(input.scope, operation.scope))) {
     throw new TaskGraphCommandError("steering_reconciliation_operation_invalid", "Plan reconciliation scope is invalid")
   }
+  const analystWork = input.proposal.nodes.some(node => node.templateId === "analyst" || input.templates[node.templateId]?.role === "analyst")
+  const replacement = input.replaceUnstarted || input.replaceBranch || input.replaceOperationalFailure
+    || operation?.replaceUnstartedNodeKey || operation?.replaceBranch || operation?.replaceOperationalFailure
+  if (analystWork && replacement && await readObjectiveLocationOptInStep(client, input.scope) !== undefined) throw invalidLocationBinding()
   if (input.replaceOperationalFailure || operation?.replaceOperationalFailure) {
     if (!operation) throw new TaskGraphCommandError("task_graph_operational_failure_replacement_not_eligible", "The replacement operation is incomplete")
     return scheduleTaskGraphOperationalFailureReplacement(client, input, parent, operation,
@@ -55,7 +63,8 @@ export async function scheduleTaskGraph(
     : taskGraphProposalKey(input.scope.parentTaskId, input.proposal.expectedRevision)
   if (!input.replaceUnstarted) {
     const fingerprint = taskGraphFingerprint(rootSuccessCriteria === undefined ? input.proposal : { proposal: input.proposal, rootSuccessCriteria })
-    const replay = await findPlanReplay(client, input, key, fingerprint, taskGraphItemId(input.scope.parentTaskId))
+    const replay = await findPlanReplay(client, input, key, fingerprint, taskGraphItemId(input.scope.parentTaskId), undefined, analystWork
+      ? (event, receipt) => verifyLocationReplay(client, input, operation, loaded, event, receipt, fingerprint) : undefined)
     if (replay) return replay
   }
   let pinnedCriteria = loaded.snapshot?.rootSuccessCriteria
@@ -71,15 +80,67 @@ export async function scheduleTaskGraph(
   }
   if (input.proposal.expectedRevision !== revision) throw new TaskGraphCommandError("revision_mismatch", "TaskGraph revision is stale", revision)
   if (revision >= MAX_REVISION) throw new TaskGraphCommandError("revision_limit", "TaskGraph revision limit reached", revision)
+  const askStep = analystWork ? await readObjectiveLocationOptInStep(client, input.scope) : undefined
+  const selection = askStep === undefined ? null : await requireLocationSelection(client, input, operation, loaded, askStep)
   await requireTaskGraphContinuationBudget(client, input.scope)
   const created = await createGraphTasks(client, input, parent, current ?? { revision: 0, nodes: [], appliedEvents: [] },
     new Map(loaded.snapshot?.nodes.map(node => [node.key, node.taskId]) ?? []), loaded, undefined, true, prepared ?? undefined)
   const stamped = stampCreatedScoutEnvelopes(created.snapshot, created.created, input.templates), snapshot = pinnedCriteria ? parseTaskGraphSnapshot({ ...stamped, rootSuccessCriteria: pinnedCriteria }) : stamped
   const receipt: TaskGraphScheduleReceipt = { status: "accepted", revision: created.state.revision, nodes: created.created, readyTaskIds: created.readyTaskIds }
-  await writePlanReceipt(client, { scope: input.scope, state: created.state, snapshot, expectedRevision: revision,
-    now: new Date(), idempotencyKey: key, fingerprint, receipt })
+  const plan = { scope: input.scope, state: created.state, snapshot, expectedRevision: revision,
+    now: new Date(), idempotencyKey: key, fingerprint, receipt }
+  if (selection) {
+    const [analyst] = created.created
+    const node = snapshot.nodes.find(value => value.key === analyst?.key && value.taskId === analyst.taskId)
+    const source = await verifyObjectiveAnalystScoutSource(client, input.scope, loaded.snapshot, snapshot, node, selection.scoutKey)
+    if (!analyst || created.created.length !== 1 || !source) throw invalidLocationBinding()
+    const event = await writePlanReceiptWithIdentity(client, plan)
+    await writeObjectiveAnalystLocationBinding(client, input.scope, selection.answer, {
+      stepId: input.scope.stepId, callId: selection.callId, receiptId: event.id, receiptSequence: event.sequence,
+      fingerprint, expectedRevision: revision, resultingRevision: receipt.revision, analystNodeKey: analyst.key, analystTaskId: analyst.taskId,
+    }, source)
+  } else await writePlanReceipt(client, plan)
   if (prepared) await writeSteeringReconciliationReceipt(client, prepared, created.state.revision)
   return receipt
+}
+
+function invalidLocationBinding(): TaskGraphCommandError {
+  return new TaskGraphCommandError("task_graph_analyst_location_binding_invalid", "The Objective Analyst location binding is unavailable")
+}
+
+async function requireLocationSelection(client: Queryable, input: TaskGraphScheduleInput, operation: SteeringReconciliationOperation | undefined,
+  loaded: Awaited<ReturnType<typeof loadTaskGraph>>, askStep: string | null) {
+  const scoutKey = objectiveAnalystScoutKey(input, loaded)
+  if (!operation || !askStep || !scoutKey) throw invalidLocationBinding()
+  const answer = await readConsumedObjectiveLocationAnswer(client, input.scope, askStep, operation.callId, input.proposal)
+  if (!answer) throw invalidLocationBinding()
+  return { answer, scoutKey, callId: operation.callId }
+}
+
+async function verifyLocationReplay(client: Queryable, input: TaskGraphScheduleInput, operation: SteeringReconciliationOperation | undefined,
+  loaded: Awaited<ReturnType<typeof loadTaskGraph>>, event: Row, receipt: Omit<TaskGraphScheduleReceipt, "status">, fingerprint: string): Promise<void> {
+  const payload = object(event.payload), item = object(payload?.item)
+  const step = typeof item?.stepId === "string" ? item.stepId : typeof event.causationId === "string" ? event.causationId : null
+  const askStep = await readObjectiveLocationOptInStep(client, { ...input.scope, stepId: step ?? input.scope.stepId })
+  const [analyst] = receipt.nodes
+  const stored = analyst && receipt.nodes.length === 1 ? await readObjectiveAnalystLocationBinding(client, input.scope, analyst.taskId) : null
+  if (askStep === undefined && (!stored || stored.kind === "absent")) return
+  if (!operation || !askStep || !analyst || step !== input.scope.stepId || item?.stepId !== step || event.causationId !== step || stored?.kind !== "bound"
+    || event.type !== "item.delta" || event.actor !== "orchestrator" || event.taskId !== input.scope.rootTaskId
+    || event.correlationId !== input.scope.turnId || object(payload?.receipt)?.status !== "accepted"
+    || !loaded.snapshot || typeof event.id !== "string" || receipt.revision !== input.proposal.expectedRevision + 1) throw invalidLocationBinding()
+  const expectedPlan = { stepId: step, callId: operation.callId, receiptId: event.id, receiptSequence: String(event.sequence),
+    fingerprint, expectedRevision: input.proposal.expectedRevision, resultingRevision: receipt.revision,
+    analystNodeKey: analyst.key, analystTaskId: analyst.taskId }
+  if (canonicalTaskGraphJson(stored.binding.plan) !== canonicalTaskGraphJson(expectedPlan)) throw invalidLocationBinding()
+  const decision = await readSteeringReconciliationState(client, input.scope)
+  if (decision.decisionStepId !== step || decision.agendaPlanRevision !== expectedPlan.expectedRevision
+    || decision.currentRevision < receipt.revision) throw invalidLocationBinding()
+  const selection = await requireLocationSelection(client, input, operation, loaded, askStep)
+  const node = loaded.snapshot.nodes.find(value => value.key === analyst.key && value.taskId === analyst.taskId)
+  const source = await verifyObjectiveAnalystScoutSource(client, input.scope, parseTaskGraphSnapshot(item?.content), loaded.snapshot, node, selection.scoutKey)
+  if (!source || canonicalTaskGraphJson(source) !== canonicalTaskGraphJson(stored.binding.scout)
+    || canonicalTaskGraphJson(selection.answer) !== canonicalTaskGraphJson(stored.binding.answer)) throw invalidLocationBinding()
 }
 
 function rejectPrivateScheduledGate(proposal: TaskGraphScheduleInput["proposal"]): void {
@@ -114,16 +175,18 @@ export async function hasPersistedPlanReceipt(client: Queryable, scope: TaskGrap
 }
 
 async function findPlanReplay(client: Queryable, input: TaskGraphScheduleInput, key: string, fingerprint: string, itemId: string | null,
-  supersession?: Readonly<{ operationKey: string; observedRevision: number }>): Promise<TaskGraphScheduleReceipt | null> {
+  supersession?: Readonly<{ operationKey: string; observedRevision: number }>,
+  verify?: (event: Row, receipt: Omit<TaskGraphScheduleReceipt, "status">) => Promise<void>): Promise<TaskGraphScheduleReceipt | null> {
   if (!itemId) return null
-  const result = await client.query(`SELECT event."payload" FROM "agent_events" AS event
+  const result = await client.query(`SELECT event."id", event."sequence", event."causationId", event."type", event."actor", event."taskId",
+    event."correlationId", event."payload" FROM "agent_events" AS event
     JOIN "agent_sessions" AS session ON session."id" = event."sessionId"
     JOIN "agent_turns" AS turn ON turn."id" = event."turnId" AND turn."sessionId" = event."sessionId"
     WHERE event."sessionId" = $1 AND event."turnId" = $2 AND event."itemId" = $3
       AND event."idempotencyKey" = $4 AND session."userId" = $5 AND turn."userId" = $5`,
   [input.scope.sessionId, input.scope.turnId, itemId, key, input.scope.userId])
   if (!result.rows[0]) return null
-  const payload = object((result.rows[0] as Row).payload)
+  const event = result.rows[0] as Row, payload = object(event.payload)
   if (payload?.kind !== "proposal" || payload.fingerprint !== fingerprint || supersession
     && (payload.operationKey !== supersession.operationKey || payload.observedRevision !== supersession.observedRevision
       || object(payload.receipt)?.revision !== supersession.observedRevision + 2 || payload.revision !== supersession.observedRevision + 2)) {
@@ -131,6 +194,7 @@ async function findPlanReplay(client: Queryable, input: TaskGraphScheduleInput, 
   }
   const receipt = parseReceipt(payload.receipt)
   if (!receipt) throw new Error("task_graph_receipt_invalid")
+  await verify?.(event, receipt)
   return { ...receipt, status: "duplicate" }
 }
 
