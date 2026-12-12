@@ -100,7 +100,8 @@ export type ReviewedStopSettlement = "stopped" | "legacy" | "uncertain" | "super
 type SettlementOptions = Readonly<{ executionId?: string; verifyDelivery?: (client: PoolClient) => Promise<boolean> }>
 type TaskState = { status: string; checkpoint: string | null; workerTaskId: string | null; jobStatus: string; workflowState: string; jobAppliedAt: Date | null }
 type Reservation = { attemptId: string; state: string; errorCode: string | null; responseRef: string | null; artifactHash: string;
-  resourceHash: string; materialHash: string; answersHash: string; payload: unknown; live: boolean }
+  resourceHash: string; materialHash: string; answersHash: string; payload: unknown; decidedAt: Date | string | null;
+  consumedAt: Date | string | null; expiresAt: Date | string | null }
 type Fact = { id: string; type: string; actor: string; data: unknown }
 
 /** Settle only a committed exact Stop witness under the source and attempt locks. */
@@ -224,7 +225,7 @@ function matchesScope(value: Record<string, unknown>, scope: ApplicationSubmissi
 
 async function readStopReservation(client: PoolClient, scope: ApplicationSubmissionStartScope): Promise<Reservation | null> {
   const result = await client.query<Reservation>(`SELECT attempt."id" AS "attemptId", attempt."state", attempt."errorCode", attempt."responseRef", attempt."artifactHash",
-    approval."resourceHash", approval."materialHash", approval."answersHash", approval."payload", approval."expiresAt" > clock_timestamp() AS "live"
+    approval."resourceHash", approval."materialHash", approval."answersHash", approval."payload", approval."decidedAt", approval."consumedAt", approval."expiresAt"
     FROM "submission_attempt" attempt JOIN "agent_approvals" approval ON approval."id"=attempt."receiptId"
     WHERE attempt."receiptId"=$1 AND attempt."userId"=$2 AND attempt."jobId"=$3 AND attempt."constraintHash"=$4
       AND approval."userId"=$2 AND approval."jobId"=$3 AND approval."sessionId"=$5 AND approval."turnId"=$6
@@ -233,6 +234,14 @@ async function readStopReservation(client: PoolClient, scope: ApplicationSubmiss
       AND approval."decidedAt" <= approval."consumedAt" AND approval."consumedAt" <= approval."expiresAt" LIMIT 2 FOR UPDATE OF attempt, approval`,
   [scope.approvalId, scope.userId, scope.jobId, scope.constraintHash, scope.sessionId, scope.fillTurnId, scope.applicationTaskId])
   const row = result.rows[0]
-  return result.rows.length === 1 && !!row?.attemptId?.trim() && row.live === true && row.responseRef === null && row.artifactHash === row.resourceHash
+  return result.rows.length === 1 && !!row?.attemptId?.trim() && !!row && validApprovalConsumption(row)
+    && row.responseRef === null && row.artifactHash === row.resourceHash
     && (row.state === "reserved" || row.state === "failed" && typeof row.errorCode === "string" && !!row.errorCode.trim()) ? row : null
+}
+
+function validApprovalConsumption(row: Reservation): boolean {
+  const timestamp = (value: Date | string | null) => value instanceof Date ? value.getTime()
+    : typeof value === "string" ? Date.parse(value) : NaN
+  const decided = timestamp(row.decidedAt), consumed = timestamp(row.consumedAt), expires = timestamp(row.expiresAt)
+  return Number.isFinite(decided) && Number.isFinite(consumed) && Number.isFinite(expires) && decided <= consumed && consumed <= expires
 }

@@ -114,7 +114,8 @@ function settlementFixture() {
     saved: [] as Array<{ id: string; type: string; actor: string; data: Record<string, unknown> }>, stopCandidates: [] as unknown[],
     witnesses: [witness()],
     reservations: [{ attemptId: "attempt_1", state: "reserved", errorCode: null, responseRef: null, artifactHash: "hash_1", resourceHash: "hash_1",
-      materialHash: "material_1", answersHash: "answers_1", payload: {}, live: true }],
+      materialHash: "material_1", answersHash: "answers_1", payload: {}, decidedAt: new Date("2999-01-01T00:00:00Z"),
+      consumedAt: new Date("2999-01-01T00:01:00Z"), expiresAt: new Date("2999-01-01T00:02:00Z") }],
     commit: "COMMIT", updateRows: 1,
   }
   const query = vi.fn(async (sql: string, _values?: unknown[]) => {
@@ -132,6 +133,18 @@ function settlementFixture() {
   })
   const release = vi.fn(), client = { query, release }, pool = { connect: vi.fn(async () => client) }
   return { identity, start, stop, data, query, release, client, pool }
+}
+
+function setTimelyExpiredApproval(test: ReturnType<typeof settlementFixture>): void {
+  const expiresAt = Date.now() - 1_000
+  const consumedAt = expiresAt - 1_000
+  test.data.reservations[0] = { ...test.data.reservations[0]!,
+    decidedAt: new Date(consumedAt - 1_000), consumedAt: new Date(consumedAt), expiresAt: new Date(expiresAt) } as never
+}
+function setConsumedAtExpiredDeadline(test: ReturnType<typeof settlementFixture>): void {
+  const expiresAt = Date.now() - 1_000
+  test.data.reservations[0] = { ...test.data.reservations[0]!,
+    decidedAt: new Date(expiresAt - 1_000), consumedAt: new Date(expiresAt), expiresAt: new Date(expiresAt) } as never
 }
 
 describe("reviewed Stop settlement", () => {
@@ -157,8 +170,13 @@ describe("reviewed Stop settlement", () => {
       [scope.applicationTaskId, scope.userId, scope.jobId, scope.sessionId, scope.fillTurnId])
     expect(test.query).toHaveBeenCalledWith(expect.stringContaining('FROM "submission_attempt" attempt'),
       [scope.approvalId, scope.userId, scope.jobId, scope.constraintHash, scope.sessionId, scope.fillTurnId, scope.applicationTaskId])
-    expect(sql.find(text => text.includes('FROM "submission_attempt" attempt'))).toContain(`approval."status"='consumed'`)
-    expect(sql.find(text => text.includes('FROM "submission_attempt" attempt'))).toContain('FOR UPDATE OF attempt, approval')
+    const reservationSql = sql.find(text => text.includes('FROM "submission_attempt" attempt'))
+    expect(reservationSql).toContain(`approval."status"='consumed'`)
+    expect(reservationSql).toContain('approval."decidedAt" <= approval."consumedAt"')
+    expect(reservationSql).toContain('approval."consumedAt" <= approval."expiresAt"')
+    expect(reservationSql).toContain('approval."expiresAt"')
+    expect(reservationSql).not.toContain('expiresAt" > clock_timestamp()')
+    expect(reservationSql).toContain('FOR UPDATE OF attempt, approval')
     expect(sql.filter(text => text.startsWith("UPDATE "))).toHaveLength(3)
     expect(sql.at(-1)).toBe("COMMIT")
     expect(test.release).toHaveBeenCalledWith(false)
@@ -167,11 +185,35 @@ describe("reviewed Stop settlement", () => {
     const test = settlementFixture()
     test.data.tasks[0] = { ...test.data.tasks[0]!, status: "cancelled", checkpoint: "turn_stopped_before_submit", workflowState: "ready_to_apply" }
     test.data.reservations[0] = { ...test.data.reservations[0]!, state: "failed", errorCode: "user_stopped_before_release" } as never
+    setTimelyExpiredApproval(test)
     test.data.saved = [{ id: "settled_event", type: "reviewed_submission_stop_settled", actor: "worker", data: { ...test.stop,
       schemaVersion: "agent-harness.reviewed-submission-stop-settlement.v1", stopReceiptId: "stop_event",
       attemptErrorHash: createHash("sha256").update("user_stopped_before_release").digest("hex") } }]
     await expect(settleReviewedApplicationSubmitStop(test.pool as never, test.identity, scope.workerTaskId, {})).resolves.toBe("stopped")
     expect(test.query.mock.calls.some(([sql]) => sql.startsWith("UPDATE "))).toBe(false)
+  })
+  it("settles an exact never-granted Stop after its timely consumed approval naturally expires", async () => {
+    const test = settlementFixture()
+    setTimelyExpiredApproval(test)
+    expect((test.data.reservations[0]!.expiresAt as Date).getTime()).toBeLessThan(Date.now())
+    await expect(settleReviewedApplicationSubmitStop(test.pool as never, test.identity, scope.workerTaskId, {})).resolves.toBe("stopped")
+    const sql = test.query.mock.calls.map(([text]) => text)
+    expect(sql.filter(text => text.startsWith("UPDATE "))).toHaveLength(3)
+    expect(sql.some(text => text.startsWith('INSERT INTO "application_task_events"'))).toBe(true)
+    expect(sql.find(text => text.startsWith('UPDATE "submission_attempt"'))).toContain("'failed'")
+    expect(sql.some(text => text.startsWith('UPDATE "agent_approvals"'))).toBe(false)
+    expect(sql.some(text => text.startsWith('INSERT INTO "submission_attempt"'))).toBe(false)
+    expect(test.data.saved).toHaveLength(0)
+  })
+  it("reads at the inclusive consumed-at deadline only with the exact never-granted Stop witness", async () => {
+    const exact = settlementFixture()
+    setConsumedAtExpiredDeadline(exact)
+    await expect(settleReviewedApplicationSubmitStop(exact.pool as never, exact.identity, scope.workerTaskId, {})).resolves.toBe("stopped")
+    const unproved = settlementFixture()
+    setConsumedAtExpiredDeadline(unproved)
+    unproved.data.witnesses = []
+    await expect(settleReviewedApplicationSubmitStop(unproved.pool as never, unproved.identity, scope.workerTaskId, {})).resolves.toBe("uncertain")
+    expect(unproved.query.mock.calls.some(([sql]) => sql.startsWith("UPDATE "))).toBe(false)
   })
   it("preserves a prior failed attempt code while recording only its digest", async () => {
     const test = settlementFixture()
@@ -213,7 +255,11 @@ describe("reviewed Stop settlement", () => {
     ["ambiguous reservation", t => { t.data.reservations.push({ ...t.data.reservations[0]! }) }],
     ["response already exists", t => { t.data.reservations[0]!.responseRef = "response" as never }],
     ["artifact drift", t => { t.data.reservations[0]!.artifactHash = "other" }],
-    ["approval expired", t => { t.data.reservations[0]!.live = false }],
+    ["missing approval decision time", t => { t.data.reservations[0]!.decidedAt = null as never }],
+    ["missing approval consumption time", t => { t.data.reservations[0]!.consumedAt = null as never }],
+    ["missing approval expiry time", t => { t.data.reservations[0]!.expiresAt = null as never }],
+    ["approval decision after consumption", t => { t.data.reservations[0]!.decidedAt = new Date("2999-01-01T00:03:00Z") as never }],
+    ["approval consumed after expiry", t => { t.data.reservations[0]!.expiresAt = new Date("2999-01-01T00:00:30Z") as never }],
   ])("fails closed for %s", async (_label, arrange) => {
     const test = settlementFixture(); arrange(test)
     await expect(settleReviewedApplicationSubmitStop(test.pool as never, test.identity, scope.workerTaskId, {})).resolves.toBe("uncertain")
