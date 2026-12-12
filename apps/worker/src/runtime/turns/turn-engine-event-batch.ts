@@ -3,7 +3,7 @@ import type { RepositoryJsonValue } from "@jobcopilot/agent-protocol"
 import { canonicalJson } from "@jobcopilot/shared"
 import type { ExecutionOwnerFence, TaskExecutionOwnerFence } from "../execution-owner.js"
 import { STEERING_MARKER_EVENT_TYPE } from "../context/steering-marker.js"
-import { findNativeRootStart, prepareNativeRootStart, type ObjectiveHistoryBuildIntentMode } from "./objective-history-owner-build-intent.js"
+import { findNativeRootStart, isObjectiveHistoryBuildIntentMode, prepareNativeRootStart, type ObjectiveHistoryBuildIntentMode } from "./objective-history-owner-build-intent.js"
 import { matchesAgentOutboxIdentity, type AgentOutboxIdentity, type AgentOutboxPayload } from "../outbox-identity.js"
 import { assertSessionWorkAdmission } from "../session-gate.js"
 import { conflict, projectRootTerminalEvent, sameEventPayload } from "./turn-engine-terminal-commit.js"
@@ -30,8 +30,9 @@ async function repairOutbox(client: QueryClient, expected: AgentOutboxIdentity):
 }
 export async function appendTurnEngineEventBatch(pool: TurnEnginePool, inputs: readonly TurnEngineEventInput[],
   transactionClient?: QueryClient, objectiveHistoryBuildIntent?: ObjectiveHistoryBuildIntentMode): Promise<readonly { id: string }[]> {
-  return appendEventBatch(pool, inputs, transactionClient, undefined, objectiveHistoryBuildIntent && transactionClient === undefined && inputs.length === 1
-    ? objectiveHistoryBuildIntent : undefined)
+  const buildIntentMode = isObjectiveHistoryBuildIntentMode(objectiveHistoryBuildIntent) ? objectiveHistoryBuildIntent : undefined
+  return appendEventBatch(pool, inputs, transactionClient, undefined, buildIntentMode !== undefined && transactionClient === undefined && inputs.length === 1
+    ? buildIntentMode : undefined)
 }
 
 export type ChildWaitSourceLifecycleEventBatch = Readonly<{
