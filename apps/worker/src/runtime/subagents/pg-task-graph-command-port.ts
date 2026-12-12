@@ -1,5 +1,5 @@
 import type { PoolClient } from "pg"
-import { TaskGraphCommandError, type TaskGraphCommandPort, type TaskGraphScheduleInput, type TaskGraphScheduledPrepareInput, type TaskGraphScheduledPrepareReceipt, type TaskGraphScheduleReceipt, type TaskGraphReadScope, type TaskGraphExecutionScope, type TaskGraphCurrentState, type TaskGraphPlanningCurrentState, type TaskGraphNativeCommandInput, type TaskGraphNativeCommandReceipt } from "./task-graph-command-port.js"
+import { TaskGraphCommandError, type ObjectiveTailorWaveCommandPort, type TaskGraphScheduleInput, type TaskGraphScheduledPrepareInput, type TaskGraphScheduledPrepareReceipt, type TaskGraphScheduleReceipt, type TaskGraphReadScope, type TaskGraphExecutionScope, type TaskGraphCurrentState, type TaskGraphPlanningCurrentState, type TaskGraphNativeCommandInput, type TaskGraphNativeCommandReceipt } from "./task-graph-command-port.js"
 import type { PgSubagentPool } from "./types.js"
 import { transaction, type Queryable } from "./pg-store-persistence.js"
 import { lockTaskGraphScope, loadTaskGraph, currentTaskGraph, type LoadedGraph, type TaskGraphSourceOptions } from "./task-graph-pg-state.js"
@@ -18,6 +18,8 @@ import type { TaskGraphResultPageRequest } from "./task-graph-result-page-contra
 import type { TaskGraphHistoricalDiscoveryPageRequest } from "./task-graph-historical-discovery-page-contract.js"
 import type { TaskGraphDiscoveryRecoveryPageRequest } from "./task-graph-discovery-recovery-page-contract.js"
 import { appendObjectiveTailor as appendTailor, readObjectiveTailorCatalog as readTailor } from "./pg-task-graph-objective-tailor.js"
+import { appendObjectiveTailorWave as appendTailorWave, readObjectiveTailorWaveCatalog as readTailorWave } from "./pg-task-graph-objective-tailor-wave.js"
+import { appendObjectiveTailorCorrection as appendTailorCorrection } from "./pg-task-graph-objective-tailor-correction.js"
 import { projectTaskGraphDiscoveryRecoveryPage } from "./task-graph-discovery-recovery-page.js"
 import { projectTaskGraphResultPage } from "./task-graph-result-page.js"
 import { createPgRootTaskHistoryResultPageStore } from "../context/root-task-history-result-page-store.js"
@@ -37,7 +39,7 @@ import { hasPersistedPlanReceipt, scheduleTaskGraph } from "./pg-task-graph-comm
 import { requestSupersededScoutRetirement as requestSupersededScoutRetirementCommand } from "./task-graph-pg-scout-retirement.js"
 type Row = Record<string, unknown>
 type LoadedCurrentGraph = Awaited<ReturnType<typeof loadTaskGraph>> & Readonly<{ rootSuccessCriteria?: readonly string[] }>
-export function createPgTaskGraphCommandPort(pool: PgSubagentPool): TaskGraphCommandPort {
+export function createPgTaskGraphCommandPort(pool: PgSubagentPool): ObjectiveTailorWaveCommandPort {
   const historicalDiscoveryPageStore = createPgRootTaskHistoryResultPageStore(pool)
   return {
     async appendAndSchedule(input: TaskGraphScheduleInput): Promise<TaskGraphScheduleReceipt> {
@@ -45,6 +47,9 @@ export function createPgTaskGraphCommandPort(pool: PgSubagentPool): TaskGraphCom
     },
     readObjectiveTailorCatalog(scope) { return readTailor(pool, scope) },
     appendObjectiveTailor(input) { return appendTailor(pool, input) },
+    readObjectiveTailorWaveCatalog(scope) { return readTailorWave(pool, scope) },
+    appendObjectiveTailorWave(input) { return appendTailorWave(pool, input) },
+    appendObjectiveTailorCorrection(input) { return appendTailorCorrection(pool, input) },
     async appendScheduledPrepare(input: TaskGraphScheduledPrepareInput): Promise<TaskGraphScheduledPrepareReceipt> {
       return transaction(pool, client => appendScheduledPrepareCommand(client, input))
     },
