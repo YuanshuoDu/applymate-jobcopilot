@@ -146,7 +146,7 @@ type QueryResponse = { rows: Array<Record<string, unknown>>; rowCount: number }
 
 class IntegrationPg {
   readonly calls: string[] = []
-  readonly outbox: Array<{ id: string; aggregateId: string; topic: string; idempotencyKey: string; payload: Record<string, unknown>; attemptCount: number; publishedAt: Date | null }> = []
+  readonly outbox: Array<{ id: string; aggregateId: string; topic: string; idempotencyKey: string; payload: Record<string, unknown>; attemptCount: number; publishedAt: Date | null; lastError: string | null }> = []
   readonly state: { sessionStatus: string; turn: TurnState; wait: WaitState; stepStatus: string; consumeWrites: number; eventSequence: bigint }
   readonly events: EventState[] = []
   readonly client: { query: (sql: string, values?: readonly unknown[]) => Promise<QueryResponse>; release: () => void }
@@ -285,14 +285,14 @@ class IntegrationPg {
       const payload = JSON.parse(String(values[3])) as Record<string, unknown>
       const event = this.events.find(candidate => candidate.id === String(payload.eventId))
       if (!event || payload.sessionId !== SESSION_ID || payload.turnId !== TURN_ID || payload.type !== event.type || payload.idempotencyKey !== event.idempotencyKey || JSON.stringify(payload.payload) !== JSON.stringify(event.payload)) throw new Error("event outbox fixture mismatch")
-      this.outbox.push({ id: String(values[0]), aggregateId: String(values[1]), topic: "agent.session.event", idempotencyKey: String(values[2]), payload, attemptCount: 0, publishedAt: null })
+      this.outbox.push({ id: String(values[0]), aggregateId: String(values[1]), topic: "agent.session.event", idempotencyKey: String(values[2]), payload, attemptCount: 0, publishedAt: null, lastError: null })
       return { rows: [], rowCount: 1 }
     }
     if (sql.startsWith('INSERT INTO "agent_outbox"')) {
-      const row = { id: String(values[0]), topic: String(values[1]), aggregateId: String(values[2]), idempotencyKey: String(values[3]), payload: JSON.parse(String(values[4])) as Record<string, unknown>, attemptCount: 0, publishedAt: null as Date | null }
+      const row = { id: String(values[0]), topic: String(values[1]), aggregateId: String(values[2]), idempotencyKey: String(values[3]), payload: JSON.parse(String(values[4])) as Record<string, unknown>, attemptCount: 0, publishedAt: null as Date | null, lastError: null as string | null }
       const existing = this.outbox.find(candidate => candidate.idempotencyKey === row.idempotencyKey)
       if (existing) {
-        if (sql.includes('SET "payload" = EXCLUDED."payload"')) { existing.payload = row.payload; existing.publishedAt = null; existing.attemptCount += 1 }
+        if (sql.includes('SET "payload" = EXCLUDED."payload"')) { existing.payload = row.payload; existing.publishedAt = null; existing.lastError = null; existing.attemptCount += 1 }
         return { rows: [], rowCount: sql.includes("DO UPDATE") ? 1 : 0 }
       }
       this.outbox.push(row)
@@ -302,7 +302,7 @@ class IntegrationPg {
       const row = this.outbox.find(candidate => candidate.id === String(values[0]) && candidate.topic === String(values[1])
         && candidate.idempotencyKey === String(values[2]) && candidate.aggregateId === String(values[3])
         && candidate.attemptCount === Number(values[4]) && JSON.stringify(candidate.payload) === String(values[5]) && candidate.publishedAt === null)
-      if (row) { row.publishedAt = NOW; row.attemptCount += 1 }
+      if (row) { row.publishedAt = NOW; row.lastError = null; row.attemptCount += 1 }
       return { rows: row ? [{ id: row.id }] : [], rowCount: row ? 1 : 0 }
     }
     throw new Error(`Unexpected integration query: ${trimmed.slice(0, 180)}`)
