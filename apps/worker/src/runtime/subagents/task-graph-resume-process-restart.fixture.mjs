@@ -1,11 +1,13 @@
 import { errorMonitor } from "node:events"
 import { Buffer } from "node:buffer"
+import { writeSync } from "node:fs"
 import { isDeepStrictEqual } from "node:util"
 import { Queue, Worker } from "bullmq"
 import { Pool } from "pg"
 import { createCanonicalTurnRuntime } from "../canonical-turn-runtime.ts"
 import { loadCanonicalTurnState } from "../canonical-turn-state.ts"
 import { createPgTurnEngineStore } from "../turns/turn-engine-store.ts"
+import { TurnExecutionEventWriter } from "../turns/turn-execution-events.js"
 import { inspectAgendaContextBinding, readAgendaContextBindingDigest } from "../turns/turn-agenda-context-binding.ts"
 import { createPgTaskGraphCommandPort } from "./pg-task-graph-command-port.ts"
 import { ROLE_RESULT_SCHEMA } from "./role-results.ts"
@@ -102,6 +104,39 @@ let successiveRootLease = null
 let successiveRootProviderRequests = 0
 const queuedCommands = []
 const commandWaiters = new Map()
+const OBJECTIVE_CONTEXT_FINGERPRINT_SCHEMA = "p3.objective-agenda-context-fingerprint.v1"
+const OBJECTIVE_CONTEXT_FINGERPRINT_FIELDS = Object.freeze([
+  "schemaVersion", "sessionId", "turnId", "stepId", "inputThroughSequence", "consumedInputIds", "blocks",
+  "canonicalJson", "taskGraphRevision", "hasUnresolvedConsumedSteer", "planningClarifications", "steeringMarkerControl",
+])
+const objectiveContextFingerprintSteps = new Set()
+const originalBindAgendaStepContext = TurnExecutionEventWriter.prototype.bindAgendaStepContext
+function writePrivateObjectiveDiagnostic(value) {
+  try { writeSync(3, value + "\n") } catch { /* Missing diagnostic pipe leaves the comparison unavailable. */ }
+}
+TurnExecutionEventWriter.prototype.bindAgendaStepContext = function(context, enabled) {
+  originalBindAgendaStepContext.call(this, context, enabled)
+  if (ids.captureObjectiveContextFingerprint !== true || mode !== "resume-discovery" || enabled !== true) return
+  const identity = record(this.options?.identity), source = record(context)
+  if (!identity || identity.kind !== "turn" || identity.turnId !== ids.turnId || identity.taskId !== ids.rootTaskId
+    || identity.rootTaskId !== ids.rootTaskId || !source || source.turnId !== ids.turnId
+    || typeof source.stepId !== "string" || objectiveContextFingerprintSteps.has(source.stepId)) return
+  objectiveContextFingerprintSteps.add(source.stepId)
+  const phase = ids.boundedV1ObjectiveResume === true ? "worker_three" : "worker_two"
+  try {
+    const fields = Object.fromEntries(OBJECTIVE_CONTEXT_FINGERPRINT_FIELDS.map(key => {
+      const present = Object.hasOwn(source, key)
+      let value = source[key]
+      if (key === "inputThroughSequence" && typeof value === "bigint") value = value.toString()
+      return [key, hashArtifactContent(present ? { present: true, value } : { present: false })]
+    }))
+    writePrivateObjectiveDiagnostic(JSON.stringify({ schemaVersion: OBJECTIVE_CONTEXT_FINGERPRINT_SCHEMA,
+      phase, fields, unlistedFieldPresent: Object.keys(source).some(key => !OBJECTIVE_CONTEXT_FINGERPRINT_FIELDS.includes(key)) }))
+  } catch {
+    writePrivateObjectiveDiagnostic(JSON.stringify({ schemaVersion: OBJECTIVE_CONTEXT_FINGERPRINT_SCHEMA,
+      phase, available: false }))
+  }
+}
 process.stdin.setEncoding("utf8")
 function onStdinData(chunk) {
   stdinBuffer += chunk

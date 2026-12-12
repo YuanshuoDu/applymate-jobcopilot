@@ -5726,6 +5726,7 @@ type FixtureQueueJobIdentity = Readonly<{
 type ProcessFixtureChild = ChildProcess & {
   output: string[]
   errors: string[]
+  privateDiagnosticOutput?: string[]
   fixtureMode?: string
   fixtureScopes?: readonly FixtureProcessScope[]
   terminationSignal?: NodeJS.Signals | null
@@ -6260,6 +6261,7 @@ function startTaskGraphRestartWorker(
   value: Record<string, unknown>,
   envOverrides: Record<string, string> = {},
 ): ProcessFixtureChild {
+  const capturePrivateObjectiveDiagnostic = mode === "resume-discovery" && value.captureObjectiveContextFingerprint === true
   const child = spawn(process.execPath, ["--import", "tsx", processRestartFixturePath, mode, JSON.stringify(value)], {
     cwd: processRestartWorkerCwd,
     env: {
@@ -6268,10 +6270,11 @@ function startTaskGraphRestartWorker(
       ...(databaseUrl ? { AGENT_RUNTIME_PG_TEST_URL: databaseUrl } : {}),
       ...envOverrides,
     },
-    stdio: ["pipe", "pipe", "pipe"],
+    stdio: capturePrivateObjectiveDiagnostic ? ["pipe", "pipe", "pipe", "pipe"] : ["pipe", "pipe", "pipe"],
   }) as ProcessFixtureChild
   child.output = []
   child.errors = []
+  if (capturePrivateObjectiveDiagnostic) child.privateDiagnosticOutput = []
   child.fixtureMode = mode
   child.fixtureScopes = fixtureProcessScopes(value)
   child.terminationSignal = null
@@ -6293,6 +6296,19 @@ function startTaskGraphRestartWorker(
     stderr = lines.pop() ?? ""
     child.errors.push(...lines.map(line => line.trim()).filter(Boolean))
   })
+  if (capturePrivateObjectiveDiagnostic) {
+    const privateStream = child.stdio[3] as (NodeJS.ReadableStream & { setEncoding?: (encoding: BufferEncoding) => void }) | null
+    privateStream?.setEncoding?.("utf8")
+    let privateOutput = ""
+    privateStream?.on("data", (chunk: Buffer | string) => {
+      privateOutput += typeof chunk === "string" ? chunk : chunk.toString("utf8")
+      const lines = privateOutput.split("\n")
+      privateOutput = lines.pop() ?? ""
+      for (const line of lines.map(value => value.trim()).filter(Boolean)) {
+        if (child.privateDiagnosticOutput!.length < 2) child.privateDiagnosticOutput!.push(line)
+      }
+    })
+  }
   return child
 }
 
@@ -6457,12 +6473,69 @@ function processFixtureDiagnostics(child: ProcessFixtureChild): string {
 
 const OBJECTIVE_RESTART_FAILURE_PREFIX = "P3_OBJECTIVE_RESTART_FAILURE "
 const OBJECTIVE_RESTART_MODEL_STREAM_PREFIX = "P3_OBJECTIVE_ROOT_MODEL_STREAM "
+const OBJECTIVE_CONTEXT_FINGERPRINT_SCHEMA = "p3.objective-agenda-context-fingerprint.v1"
+const OBJECTIVE_CONTEXT_FINGERPRINT_FIELDS = Object.freeze([
+  "schemaVersion", "sessionId", "turnId", "stepId", "inputThroughSequence", "consumedInputIds", "blocks",
+  "canonicalJson", "taskGraphRevision", "hasUnresolvedConsumedSteer", "planningClarifications", "steeringMarkerControl",
+])
 const OBJECTIVE_MODEL_START_GATE_ACTIVE_MARKER = "P3_DISCOVERY_MODEL_START_GATE_ACTIVE"
 const OBJECTIVE_MODEL_START_GATE_REJECTION_PREFIX = "P3_DISCOVERY_MODEL_START_GATE_REJECTED "
 const OBJECTIVE_MODEL_START_GATE_REASONS = new Set([
   "not_model_started", "event_scope", "event_lease", "event_identity", "event_payload", "step_not_active",
   "lease_not_current", "agenda_missing", "model_start_exists", "query_result", "query_error", "admitted",
 ])
+function objectiveContextFingerprintComparison(workerTwoOutput: readonly string[], workerThreeOutput: readonly string[]): RecordValue {
+  const read = (output: readonly string[], phase: "worker_two" | "worker_three") => {
+    if (output.length !== 1) return null
+    try {
+      const source = record(JSON.parse(output[0]!) as unknown)
+      const fields = record(source?.fields)
+      if (!source || Object.keys(source).sort().join(",") !== "fields,phase,schemaVersion,unlistedFieldPresent"
+        || source.schemaVersion !== OBJECTIVE_CONTEXT_FINGERPRINT_SCHEMA || source.phase !== phase
+        || typeof source.unlistedFieldPresent !== "boolean" || !fields
+        || Object.keys(fields).sort().join(",") !== [...OBJECTIVE_CONTEXT_FINGERPRINT_FIELDS].sort().join(",")
+        || OBJECTIVE_CONTEXT_FINGERPRINT_FIELDS.some(key => typeof fields[key] !== "string"
+          || !/^sha256:[a-f0-9]{64}$/.test(fields[key] as string))) return null
+      return { fields, unlistedFieldPresent: source.unlistedFieldPresent }
+    } catch { return null }
+  }
+  const before = read(workerTwoOutput, "worker_two"), after = read(workerThreeOutput, "worker_three")
+  if (!before || !after) return { status: "unknown", changedFields: [], unlistedFieldPresent: null }
+  const changedFields = OBJECTIVE_CONTEXT_FINGERPRINT_FIELDS.filter(key => before.fields[key] !== after.fields[key])
+  const unlistedFieldPresent = before.unlistedFieldPresent || after.unlistedFieldPresent
+  return {
+    status: changedFields.length ? unlistedFieldPresent ? "changed_with_unlisted_fields" : "changed"
+      : unlistedFieldPresent ? "unlisted_fields" : "equal",
+    changedFields, unlistedFieldPresent,
+  }
+}
+describe("bounded ObjectiveStart context fingerprint diagnostics", () => {
+  it("compares only allowlisted field digests and returns unknown for malformed or ambiguous markers", () => {
+    const digestA = "sha256:" + "a".repeat(64), digestB = "sha256:" + "b".repeat(64)
+    const fields = Object.fromEntries(OBJECTIVE_CONTEXT_FINGERPRINT_FIELDS.map(key => [key, digestA]))
+    const marker = (phase: "worker_two" | "worker_three", values = fields, unlistedFieldPresent = false) =>
+      JSON.stringify({ schemaVersion: OBJECTIVE_CONTEXT_FINGERPRINT_SCHEMA, phase, fields: values, unlistedFieldPresent })
+    const equal = objectiveContextFingerprintComparison([marker("worker_two")], [marker("worker_three")])
+    const changedFields = { ...fields, steeringMarkerControl: digestB }
+    const changed = objectiveContextFingerprintComparison([marker("worker_two")], [marker("worker_three", changedFields)])
+    const unlisted = objectiveContextFingerprintComparison([marker("worker_two", fields, true)], [marker("worker_three")])
+    const malformed = objectiveContextFingerprintComparison([marker("worker_two", { ...fields, blocks: "private-content" })], [marker("worker_three")])
+    const missing = objectiveContextFingerprintComparison([], [marker("worker_three")])
+    const duplicate = objectiveContextFingerprintComparison([marker("worker_two"), marker("worker_two")], [marker("worker_three")])
+    const wrongPhase = objectiveContextFingerprintComparison([marker("worker_three")], [marker("worker_three")])
+    const encoded = JSON.stringify({ equal, changed, unlisted, malformed, missing, duplicate, wrongPhase })
+
+    expect(equal).toEqual({ status: "equal", changedFields: [], unlistedFieldPresent: false })
+    expect(changed).toEqual({ status: "changed", changedFields: ["steeringMarkerControl"], unlistedFieldPresent: false })
+    expect(unlisted).toEqual({ status: "unlisted_fields", changedFields: [], unlistedFieldPresent: true })
+    for (const value of [malformed, missing, duplicate, wrongPhase]) {
+      expect(value).toEqual({ status: "unknown", changedFields: [], unlistedFieldPresent: null })
+    }
+    expect(encoded).not.toContain(digestA)
+    expect(encoded).not.toContain(digestB)
+    expect(encoded).not.toContain("private-content")
+  })
+})
 function objectiveModelStartGateRejection(child: ProcessFixtureChild): string {
   const markers = child.output.filter(line => line.startsWith(OBJECTIVE_MODEL_START_GATE_REJECTION_PREFIX))
   if (markers.length === 0) return "none"
@@ -16914,6 +16987,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
 
       workerTwo = startTaskGraphRestartWorker("resume-discovery", {
         ...value, jobId, rootTaskId, objectiveStart: true, checkpointAfterWaitConsume: true, holdRootBeforeModelStart: true,
+        captureObjectiveContextFingerprint: true,
       }, workerEnv)
       await waitForProcessLine(workerTwo, "P3_DISCOVERY_SECOND_WORKER_READY ", 45_000)
       await waitForProcessLine(workerTwo, "P3_DISCOVERY_WAIT_OUTCOME_COMMITTED", 90_000)
@@ -17229,7 +17303,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
 
       workerThree = startTaskGraphRestartWorker("resume-discovery", {
         ...value, jobId, rootTaskId, objectiveStart: true, holdRootBeforeModelStart: true,
-        boundedV1ObjectiveResume: true, boundedV1ObjectiveWaitId: wait.id,
+        boundedV1ObjectiveResume: true, boundedV1ObjectiveWaitId: wait.id, captureObjectiveContextFingerprint: true,
       }, workerEnv)
       await waitForProcessLine(workerThree, "P3_DISCOVERY_SECOND_WORKER_READY ", 45_000)
       const resumedGateLine = await waitForProcessLine(workerThree, "P3_DISCOVERY_ROOT_BEFORE_MODEL_START ", 90_000)
@@ -17290,6 +17364,14 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
             acceptedInputIds: acceptedSteers.map(input => input.inputId), workerSlot: "worker3",
           })
         } catch { safeDiagnostic = { available: false } }
+        const appendFailure = record(record(safeDiagnostic.process)?.modelStartAppendFailure)
+        const contextBinding = record(appendFailure?.contextBinding)
+        if (appendFailure?.observed === true && contextBinding?.available === true && contextBinding.receiptPresent === true
+          && contextBinding.contextDigestMatchesCurrent === false) {
+          safeDiagnostic = { ...safeDiagnostic, contextFingerprintComparison: objectiveContextFingerprintComparison(
+            workerTwo.privateDiagnosticOutput ?? [], workerThree.privateDiagnosticOutput ?? [],
+          ) }
+        }
         const failureKind = error instanceof Error && error.message.startsWith("Timed out waiting for")
           ? "timeout" : "worker_exit_or_wait_error"
         throw new Error("Bounded-v1 ObjectiveStart resumed model phase failure: " + failureKind
