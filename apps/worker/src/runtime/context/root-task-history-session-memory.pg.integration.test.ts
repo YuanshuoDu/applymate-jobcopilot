@@ -1,7 +1,9 @@
-import { randomUUID } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import { createRequire } from "node:module"
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest"
 import { Pool, type PoolClient } from "pg"
+import { DelayedError } from "bullmq"
+import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT } from "@jobcopilot/agent-protocol"
 import { redactAgentEvent, redactSensitiveText } from "@jobcopilot/shared"
 // @ts-expect-error Worker Vitest supplies the Web alias for this cross-workspace race proof.
 import { setAgentTaskHistoryMemoryConsent } from "@/lib/agent-task-history-memory-consent"
@@ -11,6 +13,8 @@ import { setAgentSearchFootprintMemoryConsent } from "@/lib/agent-search-footpri
 import { sessionSnapshotFields, withAgentSearchFootprintSessionSnapshot } from "@/lib/agent-search-footprint-session-snapshot"
 // @ts-expect-error Worker Vitest supplies the Web alias for the real event fact-store writer.
 import { appendAgentEventWithOutboxInTransaction } from "@/lib/agent/session/fact-store"
+// @ts-expect-error Worker Vitest supplies the Web alias for the owner-fenced Session exit helper.
+import { advanceRootTaskHistorySessionExitGeneration, lockRootTaskHistorySessionExit } from "@/lib/agent/control-plane/commands/root-task-history-session-invalidation"
 import { ROOT_TASK_HISTORY_SESSION_AUTHORIZATION_EVENT_TYPE, withRootTaskHistorySessionAuthorization,
   type AuthorizedRootTaskHistoryWork } from "./root-task-history-session-memory.js"
 import { createPgInputClaimStore, createPgInputClaimTransaction } from "./input-claim-store.js"
@@ -18,12 +22,37 @@ import { StepContextBuilder } from "./step-context-builder.js"
 import { readRootTaskHistorySteerEvidence } from "./root-task-history-steer-evidence.js"
 import { executionOwnerFence, type TurnExecutionOwnerFence } from "../execution-owner.js"
 import { createPgTurnEngineStore } from "../turns/turn-engine-store.js"
+import { commitTurnTerminal } from "../turns/turn-engine-terminal-commit.js"
 import { toRepositoryJson } from "../turns/turn-engine-output.js"
 import { releaseTurnLease, type TurnLease } from "../turns/lease.js"
+import { processRootTaskHistoryExplicitOwnerBuildJob } from "../../queue/root-task-history-explicit-owner-build-processor.js"
+import {
+  ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_INTENT_TOPIC,
+  readRootTaskHistoryEligibleOwnerBuildIntent,
+} from "../../queue/root-task-history-eligible-owner-build-intent.js"
+import {
+  inspectRootTaskHistoryEligibleOwnerBuildDelivery,
+  ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_NAME,
+  ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_V3_QUEUE_NAME,
+  ROOT_TASK_HISTORY_OWNER_BUILD_EXPLICIT_MODE,
+  type RootTaskHistoryEligibleOwnerBuildJobBinding,
+  type RootTaskHistoryOwnerBuildDelivery,
+} from "../../queue/root-task-history-eligible-owner-build-job.js"
+import { ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V3 } from "../../queue/root-task-history-eligible-owner-build-job-wire.js"
 import { acquireRootTaskHistoryChronologyLock, appendRootTaskHistoryChronologyWitness, readRootTaskHistoryChronologyWitness,
   type RootTaskHistoryChronologyLock } from "./root-task-history-chronology-witness.js"
 import { backfillRootTerminalChronologyLocatorPage } from "./root-task-history-chronology-locator-backfill.js"
-import { updateRootObjectiveHistoryProjection } from "./objective-history-projection.js"
+import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION, updateRootObjectiveHistoryProjection } from "./objective-history-projection.js"
+import { bumpRootTaskHistoryEligibleSourceGeneration } from "./root-task-history-eligible-generation.js"
+import { readRootTaskHistoryEligibleCoverageCheckpoint } from "./root-task-history-eligible-coverage-checkpoint.js"
+import { runRootTaskHistoryEligibleCoverageStep } from "./root-task-history-eligible-coverage-step.js"
+import { runRootTaskHistoryEligibleVerifierStep } from "./root-task-history-eligible-verifier-step.js"
+import { issueRootTaskHistoryEligibleCoverageCertificate } from "./root-task-history-eligible-coverage-certificate.js"
+import { readRootTaskHistoryCertifiedCandidates } from "./root-task-history-certified-candidates.js"
+import { ROOT_TASK_HISTORY_OBJECTIVE_SNAPSHOT_EVENT_TYPE } from "./root-task-history-objective-snapshot.js"
+import { createRootTaskHistoryObjectiveSnapshotIdentity, readRootTaskHistoryObjectiveSnapshotPayload,
+  rootTaskHistoryObjectiveSnapshotKey } from "./root-task-history-objective-snapshot-codec.js"
+import { matchesAgentOutboxIdentity } from "../outbox-identity.js"
 import { readRootTaskHistoryFence, type RootTaskHistoryFenceInput } from "./root-task-history-fence.js"
 import { readRootTaskHistoryCandidates } from "./root-task-history-source-store.js"
 import { parseTaskGraphSnapshot, TASK_GRAPH_SNAPSHOT_VERSION, taskGraphItemId } from "../subagents/task-graph-snapshot.js"
@@ -42,11 +71,15 @@ import { STEERING_RECONCILIATION_EVENT_TYPE, parseSteeringReconciliationReceipt 
 import type { TaskGraphReadScope, TaskGraphScheduleInput } from "../subagents/task-graph-command-port.js"
 import type { SteeringReconciliationOperation } from "../subagents/steering-reconciliation-contract.js"
 import type { StepContext } from "./step-context-builder.js"
+import { EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION } from "./root-task-history-origin.js"
 
 type WebPrisma = {
   $connect(): Promise<void>; $disconnect(): Promise<void>
   $transaction<T>(work: (tx: unknown) => Promise<T>): Promise<T>
   user: { create(args: { data: { id: string; email: string } }): Promise<unknown> }
+}
+type SessionExitTransaction = Parameters<typeof lockRootTaskHistorySessionExit>[0] & {
+  agentSession: { deleteMany(args: { where: { id: string; userId: string; status: string; source: string } }): Promise<{ count: number }> }
 }
 const webRequire = createRequire(new URL("../../../../web/package.json", import.meta.url))
 const PrismaClient = (webRequire("@prisma/client") as {
@@ -56,6 +89,9 @@ const DATABASE_NAME = "applymate_agent_brain_ci"
 const WAIT_TIMEOUT_MS = 8_000
 const BLOCKING_PROOF_TIMEOUT_MS = 3_500
 const ACCEPTANCE_APPLICATION = `history-consent-accept-${randomUUID()}`
+const EXPLICIT_OBJECTIVE_TERMINAL_OPTIONS = Object.freeze({ persistTerminalLocator: true, maintainEligibleDirectory: true,
+  maintainExplicitObjectiveDirectory: true, refreshExplicitObjectiveBuild: true } as const)
+const EXPLICIT_BOOTSTRAP_CONTINUATION_TOPIC = "agent.root-task-history.owner-build.bootstrap-continuation.v1"
 
 function disposableUrl(): string | null {
   const value = process.env.AGENT_RUNTIME_PG_TEST_URL
@@ -423,6 +459,19 @@ async function completeRootTurn(fixture: Fixture, writerPool = testPool(workerAp
   return { eventId: await recordSuccessfulTerminal(fixture, store, owner, now), store, owner, now }
 }
 
+async function commitIndexedRootHistory(fixture: Fixture) {
+  const prepared = await prepareCompletedStep(fixture)
+  const terminal = await commitTurnTerminal(pool!, {
+    owner: prepared.owner, response: JSON.stringify({ response: "Terminal history fixture" }), now: prepared.now,
+    stepId: fixture.stepId, finalItemId: `history-final-${fixture.turnId}`,
+    finalContent: { text: "Terminal history fixture" }, stepCount: 1, toolCallCount: 0,
+    usage: { inputTokens: 1, outputTokens: 1, estimatedCostUsd: 0 },
+  }, undefined, { persistTerminalLocator: true, persistEligibleCandidate: true })
+  const terminalEvent = terminal.events.find(event => event.type === "turn.completed")
+  if (!terminalEvent) throw new Error("Opted-in Worker terminal event is missing")
+  return terminalEvent
+}
+
 async function readCrossSessionCandidates(fixture: Fixture) {
   const input: RootTaskHistoryFenceInput = {
     lease: fixture.lease, rootTaskId: fixture.rootTaskId, rootAttemptCount: 1, stepId: fixture.stepId,
@@ -470,6 +519,179 @@ async function setMatchingHistoryObjective(fixture: Fixture): Promise<void> {
     await client.query("ROLLBACK").catch(() => undefined)
     throw error
   } finally { client.release() }
+}
+
+async function setExplicitObjectiveTurn(fixture: Fixture): Promise<void> {
+  const updated = await pool!.query(`UPDATE "agent_turns" SET "executionMode"='canonical_task_graph', "input"=$1::jsonb
+    WHERE "id"=$2 AND "sessionId"=$3 AND "userId"=$4 AND "rootTaskId"=$5`,
+  [JSON.stringify({ goal: "History consent integration", intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT }),
+    fixture.turnId, fixture.sessionId, fixture.userId, fixture.rootTaskId])
+  if (updated.rowCount !== 1) throw new Error("Explicit Objective Turn fixture did not persist")
+}
+
+async function appendExplicitObjectiveRootTurnStarted(fixture: Fixture) {
+  const store = createPgTurnEngineStore(pool! as never, undefined, {
+    terminalLocatorOptions: EXPLICIT_OBJECTIVE_TERMINAL_OPTIONS, objectiveHistoryBuildIntent: "explicit-v3",
+  })
+  const key = `turn:${fixture.turnId}:event:turn-started`
+  return store.appendEvent({ owner: turnOwner(fixture), id: key, itemId: null, type: "turn.started",
+    correlationId: fixture.turnId, causationId: null, idempotencyKey: key,
+    payload: { goal: "History consent integration", taskId: fixture.rootTaskId, rootTaskId: fixture.rootTaskId } })
+}
+
+async function findExplicitOwnerBuildJobId(fixture: Fixture, kind: "bootstrap" | "advance", generation?: string): Promise<string> {
+  const rows = await pool!.query<{ id: string }>(`SELECT intent."id" FROM "agent_outbox" AS intent
+    JOIN "agent_sessions" AS session ON session."id"=intent."aggregateId"
+    WHERE session."id"=$1 AND session."userId"=$2 AND intent."topic"=$3
+      AND intent."payload"->>'sourceSessionId'=$1 AND intent."payload"->>'sourceTurnId'=$4
+      AND intent."payload"->>'sourceRootTaskId'=$7 AND intent."payload"->>'kind'=$5
+      AND ($6::text IS NULL OR intent."payload"->>'expectedSourceGeneration'=$6)
+    ORDER BY intent."id" LIMIT 2`, [fixture.sessionId, fixture.userId,
+    ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_INTENT_TOPIC, fixture.turnId, kind, generation ?? null, fixture.rootTaskId])
+  if (rows.rowCount !== rows.rows.length || rows.rows.length !== 1
+    || !rows.rows[0]?.id.startsWith("agent-outbox-root-task-history-eligible-owner-build-")) {
+    throw new Error("Exact explicit Objective owner-build outbox identity is missing")
+  }
+  return rows.rows[0].id.slice("agent-outbox-".length)
+}
+
+async function readExplicitOwnerBuildBinding(fixture: Fixture, jobId: string): Promise<RootTaskHistoryEligibleOwnerBuildJobBinding> {
+  const client = await pool!.connect()
+  let committed = false
+  try {
+    await client.query("BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY")
+    const tenant = await client.query<{ owner: string }>("SELECT set_config('app.user_id',$1,true) AS owner", [fixture.userId])
+    if (tenant.rowCount !== 1 || tenant.rows.length !== 1 || tenant.rows[0]?.owner !== fixture.userId) {
+      throw new Error("Explicit Objective intent tenant readback is unavailable")
+    }
+    const intent = await readRootTaskHistoryEligibleOwnerBuildIntent(client, { userId: fixture.userId }, jobId)
+    await client.query("COMMIT"); committed = true
+    if (intent.status !== "exact" || intent.sessionId !== fixture.sessionId
+      || intent.binding.data.schemaVersion !== ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V3) {
+      throw new Error("Exact explicit Objective owner-build intent readback is unavailable")
+    }
+    return intent.binding
+  } catch (error: unknown) {
+    if (!committed) await client.query("ROLLBACK").catch(() => undefined)
+    throw error
+  } finally { client.release() }
+}
+
+type ExplicitOwnerBuildDeliveryResult =
+  | Readonly<{ kind: "processed"; result: Awaited<ReturnType<typeof processRootTaskHistoryExplicitOwnerBuildJob>> }>
+  | Readonly<{ kind: "delayed" }>
+
+async function deliverExplicitOwnerBuildIntent(fixture: Fixture, binding: RootTaskHistoryEligibleOwnerBuildJobBinding,
+  attemptsStarted = 1): Promise<ExplicitOwnerBuildDeliveryResult> {
+  const token = `history-owner-build-${randomUUID()}`
+  const job = {
+    id: binding.id, name: ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_NAME,
+    queueName: ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_V3_QUEUE_NAME, data: binding.data,
+    token, attemptsStarted, repeatJobKey: undefined,
+    extendLock: async (received: string) => received === token ? 1 : 0,
+    moveToDelayed: async () => undefined,
+  } as unknown as RootTaskHistoryOwnerBuildDelivery
+  const inspected = inspectRootTaskHistoryEligibleOwnerBuildDelivery(job, token, ROOT_TASK_HISTORY_OWNER_BUILD_EXPLICIT_MODE)
+  if (inspected.jobId !== binding.id || inspected.userId !== fixture.userId) {
+    throw new Error("Explicit Objective owner-build delivery identity changed")
+  }
+  try {
+    return { kind: "processed", result: await processRootTaskHistoryExplicitOwnerBuildJob(pool!, job, token,
+      { sessionId: fixture.sessionId, binding }) }
+  } catch (error: unknown) {
+    if (error instanceof DelayedError) return { kind: "delayed" }
+    throw error
+  }
+}
+
+async function prepareExplicitObjectiveBuild(fixture: Fixture) {
+  await addCanonicalTaskGraph(fixture)
+  await setExplicitObjectiveTurn(fixture)
+  await setMatchingHistoryObjective(fixture)
+  await setConsent(fixture.userId, true, 0)
+  const started = await appendExplicitObjectiveRootTurnStarted(fixture)
+  const startWitness = await readChronologyWitness({ userId: fixture.userId, sessionId: fixture.sessionId,
+    turnId: fixture.turnId, rootTaskId: fixture.rootTaskId, boundary: "turn_start", boundaryEventId: started.id })
+  if (!startWitness) throw new Error("Native explicit Objective start witness is missing")
+  const bootstrapJobId = await findExplicitOwnerBuildJobId(fixture, "bootstrap")
+  const bootstrapBinding = await readExplicitOwnerBuildBinding(fixture, bootstrapJobId)
+  const bootstrapped = await deliverExplicitOwnerBuildIntent(fixture, bootstrapBinding)
+  if (bootstrapped.kind !== "processed" || bootstrapped.result.status !== "bootstrapped") {
+    throw new Error("Native explicit Objective bootstrap did not commit")
+  }
+  const advanceBinding = await readExplicitOwnerBuildBinding(fixture, bootstrapped.result.successorJobId)
+  if (advanceBinding.data.kind !== "advance" || advanceBinding.data.expectedSourceGeneration !== bootstrapped.result.sourceGeneration) {
+    throw new Error("Native explicit Objective bootstrap continuation is not generation-bound")
+  }
+  return { started, startWitness, bootstrapBinding, bootstrapped: bootstrapped.result, advanceBinding }
+}
+
+async function explicitOwnerBuildOutbox(fixture: Fixture) {
+  const rows = await pool!.query(`SELECT intent."id",intent."topic",intent."aggregateId",intent."idempotencyKey",intent."payload"
+    FROM "agent_outbox" AS intent JOIN "agent_sessions" AS session ON session."id"=intent."aggregateId"
+    WHERE session."id"=$1 AND session."userId"=$2 AND intent."topic"=ANY($3::text[])
+    ORDER BY intent."id"`, [fixture.sessionId, fixture.userId,
+    [ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_INTENT_TOPIC, EXPLICIT_BOOTSTRAP_CONTINUATION_TOPIC]])
+  return rows.rows
+}
+
+async function explicitObjectiveDurableState(fixture: Fixture) {
+  const result = await pool!.query(`SELECT
+    (SELECT jsonb_build_object('generation',generation."generation"::text,'consentVersion',generation."consentVersion")
+      FROM "agent_root_history_eligible_source_generations" AS generation
+      WHERE generation."userId"=$1 AND generation."semanticsVersion"=$2) AS generation,
+    (SELECT to_jsonb(checkpoint) FROM "agent_root_history_eligible_coverage_checkpoints" AS checkpoint
+      WHERE checkpoint."userId"=$1 AND checkpoint."semanticsVersion"=$2) AS producer,
+    (SELECT to_jsonb(checkpoint) FROM "agent_root_history_eligible_verifier_checkpoints" AS checkpoint
+      WHERE checkpoint."userId"=$1 AND checkpoint."semanticsVersion"=$2) AS verifier,
+    (SELECT to_jsonb(certificate) FROM "agent_root_history_eligible_coverage_certificates" AS certificate
+      WHERE certificate."userId"=$1 AND certificate."semanticsVersion"=$2) AS certificate,
+    COALESCE((SELECT jsonb_agg(to_jsonb(candidate) ORDER BY candidate."candidateId")
+      FROM "agent_root_history_eligible_candidates" AS candidate
+      WHERE candidate."userId"=$1 AND candidate."semanticsVersion"=$2 AND candidate."sessionId"=$3), '[]'::jsonb) AS candidates,
+    COALESCE((SELECT jsonb_agg(to_jsonb(run) ORDER BY run."sourceGeneration",run."scopeKey",run."sessionId",
+        run."oldestXid8",run."oldestTurnId" COLLATE "C",run."oldestTerminalEventId" COLLATE "C",run."oldestWitnessEventId" COLLATE "C")
+      FROM "agent_root_history_session_runs" AS run
+      WHERE run."userId"=$1 AND run."semanticsVersion"=$2 AND run."sessionId"=$3), '[]'::jsonb) AS runs,
+    (SELECT jsonb_build_object('status',turn."status",'finalResponse',turn."finalResponse")
+      FROM "agent_turns" AS turn WHERE turn."id"=$4 AND turn."sessionId"=$3 AND turn."userId"=$1) AS turn,
+    (SELECT jsonb_build_object('status',root."status",'result',root."result")
+      FROM "sub_agent_tasks" AS root WHERE root."id"=$5 AND root."sessionId"=$3 AND root."turnId"=$4) AS root,
+    COALESCE((SELECT jsonb_agg(to_jsonb(event) ORDER BY event."sequence") FROM "agent_events" AS event
+      WHERE event."sessionId"=$3 AND event."turnId"=$4), '[]'::jsonb) AS events,
+    COALESCE((SELECT jsonb_agg(to_jsonb(box) ORDER BY box."id") FROM "agent_outbox" AS box
+      WHERE box."aggregateId"=$3 AND box."topic"='agent.events'), '[]'::jsonb) AS eventOutbox`,
+  [fixture.userId, EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION, fixture.sessionId, fixture.turnId, fixture.rootTaskId])
+  return result.rows[0]
+}
+
+async function prepareExplicitObjectiveTerminalInput(fixture: Fixture) {
+  const prepared = await prepareCompletedStep(fixture)
+  return {
+    owner: prepared.owner, response: JSON.stringify({ response: "Terminal history fixture" }), now: prepared.now,
+    stepId: fixture.stepId, finalItemId: `history-final-${fixture.turnId}`,
+    finalContent: { text: "Terminal history fixture" }, stepCount: 1, toolCallCount: 0,
+    usage: { inputTokens: 1, outputTokens: 1, estimatedCostUsd: 0 },
+  }
+}
+
+function failExplicitOwnerBuildIntentInsert(base: Pick<Pool, "connect">): Pick<Pool, "connect"> {
+  return { async connect() {
+    const client = await base.connect()
+    const query = (...args: Parameters<PoolClient["query"]>) => {
+      const sql = typeof args[0] === "string" ? args[0] : ""
+      const values = Array.isArray(args[1]) ? args[1] : []
+      if (sql.startsWith('INSERT INTO "agent_outbox"') && values[1] === ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_INTENT_TOPIC) {
+        throw new Error("fixture_explicit_owner_build_intent_write_unconfirmed")
+      }
+      return client.query(...args)
+    }
+    return new Proxy(client, { get(target, property) {
+      if (property === "query") return query
+      const value: unknown = Reflect.get(target, property, target)
+      return typeof value === "function" ? value.bind(target) : value
+    } })
+  } }
 }
 
 const BRANCH_SCOUT_VERIFICATION = {
@@ -625,21 +847,37 @@ async function failAndReleaseRoot(fixture: Fixture): Promise<void> {
   }
 }
 
+async function prepareLocatorLeaseRelease(fixture: Fixture, status: "failed" | "interrupted") {
+  const { userId, sessionId, turnId, rootTaskId } = fixture
+  await appendRootTurnStarted(fixture)
+  const errorCode = status === "failed" ? "provider_error" : "interrupted"
+  const type = status === "failed" ? "turn.failed" : "turn.interrupted"
+  const key = `turn:${turnId}:event:${status === "failed" ? `turn-failed:${errorCode}` : "turn-interrupted"}`
+  const saved = await createPgTurnEngineStore(testPool(workerApplication) as never).appendEvent({
+    owner: turnOwner(fixture), id: key, itemId: null, type, correlationId: turnId,
+    causationId: null, idempotencyKey: key,
+    payload: status === "failed" ? { turnId, taskId: rootTaskId, errorCode, finalItemId: null } : { turnId, taskId: rootTaskId, errorCode },
+  })
+  const root = await pool!.query(`UPDATE "sub_agent_tasks" SET "status"=$6, "failureReason"=$5,
+    "leaseOwner"=NULL, "leaseExpiresAt"=NULL, "completedAt"=CURRENT_TIMESTAMP, "updatedAt"=CURRENT_TIMESTAMP
+    WHERE "id"=$1 AND "sessionId"=$2 AND "turnId"=$3 AND "rootTaskId"=$1 AND "leaseOwner"=$4 AND "status"='running'`,
+  [rootTaskId, sessionId, turnId, fixture.lease.ownerId, errorCode, status])
+  expect(root.rowCount).toBe(1)
+  return { userId, sessionId, turnId, rootTaskId, boundary: "root_terminal" as const, boundaryEventId: saved.id }
+}
+
+async function readReleaseLocatorState(fixture: Fixture) {
+  const result = await pool!.query(`SELECT "status", "leaseOwnerId", "leaseVersion", "leaseExpiresAt", "revision", "completedAt",
+      "terminalEventId", "terminalWitnessEventId", "terminalWitnessXid8"::text, pg_typeof("terminalWitnessXid8")::text AS "xidType"
+    FROM "agent_turns" WHERE "id"=$1 AND "sessionId"=$2 AND "userId"=$3 AND "rootTaskId"=$4`,
+  [fixture.turnId, fixture.sessionId, fixture.userId, fixture.rootTaskId])
+  return result.rows[0]
+}
+
 async function seedHistoricalLocatorFailure(userId: string, sessionId: string, witnessed: boolean) {
   const fixture = await createTurn(userId, sessionId)
   await addCanonicalTaskGraph(fixture)
-  await appendRootTurnStarted(fixture)
-  const errorCode = "provider_error", key = `turn:${fixture.turnId}:event:turn-failed:${errorCode}`
-  const saved = await createPgTurnEngineStore(testPool(workerApplication) as never).appendEvent({
-    owner: turnOwner(fixture), id: key, itemId: null, type: "turn.failed", correlationId: fixture.turnId,
-    causationId: null, idempotencyKey: key,
-    payload: { turnId: fixture.turnId, taskId: fixture.rootTaskId, errorCode, finalItemId: null },
-  })
-  const root = await pool!.query(`UPDATE "sub_agent_tasks" SET "status"='failed', "failureReason"=$5,
-    "leaseOwner"=NULL, "leaseExpiresAt"=NULL, "completedAt"=CURRENT_TIMESTAMP, "updatedAt"=CURRENT_TIMESTAMP
-    WHERE "id"=$1 AND "sessionId"=$2 AND "turnId"=$3 AND "rootTaskId"=$1 AND "leaseOwner"=$4 AND "status"='running'`,
-  [fixture.rootTaskId, sessionId, fixture.turnId, fixture.lease.ownerId, errorCode])
-  expect(root.rowCount).toBe(1)
+  const receipt = await prepareLocatorLeaseRelease(fixture, "failed")
   if (witnessed) {
     expect(await releaseTurnLease(pool! as never, fixture.lease, "failed")).toBe(true)
   } else {
@@ -649,8 +887,6 @@ async function seedHistoricalLocatorFailure(userId: string, sessionId: string, w
     [fixture.turnId, sessionId, userId, fixture.rootTaskId])
     expect(turn.rowCount).toBe(1)
   }
-  const receipt = { userId, sessionId, turnId: fixture.turnId, rootTaskId: fixture.rootTaskId,
-    boundary: "root_terminal" as const, boundaryEventId: saved.id }
   return { fixture, receipt }
 }
 
@@ -680,15 +916,79 @@ async function locatorSourceState(sessionId: string) {
   return result.rows[0]
 }
 
-async function buildPlannerHistoryContext(fixture: Fixture) {
+async function buildPlannerHistoryContext(fixture: Fixture, contextPool: Pick<Pool, "connect"> = pool!,
+  certifiedObjectiveSnapshot?: true) {
   const scope = { userId: fixture.userId }, now = new Date()
   const snapshot = { system: [], profile: [], steerHistory: [], businessRefs: [], toolObservations: [] } as const
   const request = { scope, sessionId: fixture.sessionId, turnId: fixture.turnId, stepId: fixture.stepId,
     snapshot, lease: { ownerId: fixture.lease.ownerId, leaseVersion: fixture.lease.leaseVersion, now }, now }
-  return buildCanonicalRootTaskHistoryContext({ pool: pool!, scope, lease: fixture.lease,
-    rootTaskId: fixture.rootTaskId, rootAttemptCount: 1, reader: createPgDirectRootTaskHistoryStore(pool!),
-    base: new StepContextBuilder(createPgInputClaimStore(pool!, scope)), request, snapshot, turnInput: { goal: "History consent integration" },
+  return buildCanonicalRootTaskHistoryContext({ pool: contextPool, scope, lease: fixture.lease,
+    rootTaskId: fixture.rootTaskId, rootAttemptCount: 1,
+    reader: createPgDirectRootTaskHistoryStore(contextPool, certifiedObjectiveSnapshot ? { certifiedObjectiveSnapshot } : undefined),
+    base: new StepContextBuilder(createPgInputClaimStore(contextPool, scope)), request, snapshot, turnInput: { goal: "History consent integration" },
     crossSessionRootTaskHistoryEnabled: true })
+}
+
+async function buildObservedCertifiedHistory(current: Fixture, source: Fixture, connectionPool: Pick<Pool, "connect">) {
+  const reads = { coverage: false, priorHistory: false, liveConsent: false }, sourceIds = new Set([source.sessionId, source.turnId, source.rootTaskId])
+  let backendPid = 0, eventWrites = false
+  const contextPool = {
+    async connect() {
+      const client = await connectionPool.connect()
+      try {
+        const connection = await client.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")
+        backendPid = connection.rows[0]?.pid ?? 0
+      } catch (error: unknown) {
+        client.release(true)
+        throw error
+      }
+      const query = (...args: Parameters<PoolClient["query"]>) => {
+        if (typeof args[0] === "string") {
+          const sql = args[0], values = Array.isArray(args[1]) ? args[1] : []
+          reads.coverage ||= sql.includes('"agent_root_history_eligible_') || sql.includes('"agent_root_history_session_runs"')
+          reads.priorHistory ||= sql.includes('event."sessionId" <> $1') || sql.includes('AS "boundTerminalEventId"')
+            || values.some(value => typeof value === "string" && sourceIds.has(value))
+          reads.liveConsent ||= sql.includes('"agentTaskHistoryMemoryConsentVersion"=$2')
+          eventWrites ||= sql.startsWith('INSERT INTO "agent_events"') || sql.startsWith('INSERT INTO "agent_outbox"')
+        }
+        return client.query(...args)
+      }
+      return new Proxy(client, {
+        get(target, property) {
+          if (property === "query") return query
+          const value: unknown = Reflect.get(target, property, target)
+          return typeof value === "function" ? value.bind(target) : value
+        },
+      })
+    },
+  }
+  const context = await buildPlannerHistoryContext(current, contextPool, true)
+  return { context, reads, backendPid, eventWrites }
+}
+
+function observedHistory(context: StepContext) {
+  const content = context.blocks.find(block => block.id === "observation:root-task-history")?.content as {
+    kind?: string; historical?: boolean; turns?: Array<{ nodes: Array<{ taskKind: string; status: string }> }>
+  } | undefined
+  return { present: content?.kind === "root_task_history", historical: content?.historical === true,
+    turns: content?.turns?.map(turn => turn.nodes.map(node => node.taskKind === "analyst" && node.status === "completed")) }
+}
+
+async function readObjectiveWrites({ sessionId, userId }: Fixture) {
+  const events = await pool!.query<{
+    id: string; sessionId: string; turnId: string; taskId: string; itemId: string | null; sequence: string; type: string
+    actor: string; correlationId: string; causationId: string | null; idempotencyKey: string; payload: unknown
+  }>(`SELECT event."id", event."sessionId", event."turnId", event."taskId", event."itemId", event."sequence"::text,
+    event."type", event."actor", event."correlationId", event."causationId", event."idempotencyKey", event."payload"
+    FROM "agent_events" AS event JOIN "agent_sessions" AS session ON session."id"=event."sessionId"
+    WHERE session."id"=$1 AND session."userId"=$2 AND event."type"=$3 LIMIT 2`,
+  [sessionId, userId, ROOT_TASK_HISTORY_OBJECTIVE_SNAPSHOT_EVENT_TYPE])
+  const outboxes = await pool!.query(`SELECT box."id", box."topic", box."aggregateId", box."idempotencyKey", box."payload"
+    FROM "agent_outbox" AS box JOIN "agent_sessions" AS session ON session."id"=box."aggregateId"
+    WHERE session."id"=$1 AND session."userId"=$2
+      AND (box."payload"->>'type'=$3 OR box."payload"->>'idempotencyKey' LIKE 'root-task-history-objective-snapshot:%') LIMIT 2`,
+  [sessionId, userId, ROOT_TASK_HISTORY_OBJECTIVE_SNAPSHOT_EVENT_TYPE])
+  return { events: events.rows, outboxes: outboxes.rows }
 }
 
 async function chronologyState(sessionId: string) {
@@ -1197,6 +1497,64 @@ describePg("root task history Session authorization PostgreSQL serialization", (
     expect(afterRelease.candidates.map(candidate => candidate.turnId)).not.toContain(source.turnId)
   })
 
+  it.each(["failed", "interrupted"] as const)("commits the exact Root locator with a real opted-in %s lease release", async status => {
+    const userId = await createUser(), sessionId = await createSession(userId), fixture = await createTurn(userId, sessionId)
+    await addCanonicalTaskGraph(fixture)
+    const receipt = await prepareLocatorLeaseRelease(fixture, status)
+    expect(await readChronologyWitness(receipt)).toBeUndefined()
+    expect(await readReleaseLocatorState(fixture)).toMatchObject({
+      status: "in_progress", terminalEventId: null, terminalWitnessEventId: null, terminalWitnessXid8: null,
+    })
+
+    expect(await releaseTurnLease(pool! as never, fixture.lease, status, new Date(), { persistTerminalLocator: true })).toBe(true)
+    const witness = await readChronologyWitness(receipt)
+    expect(witness).toBeDefined()
+    expect(await readReleaseLocatorState(fixture)).toMatchObject({
+      status, leaseOwnerId: null, terminalEventId: receipt.boundaryEventId,
+      terminalWitnessEventId: witness!.eventId, terminalWitnessXid8: witness!.xid8, xidType: "xid8",
+    })
+    expect(await chronologyState(sessionId)).toMatchObject({ events: "1", outboxes: "1" })
+  })
+
+  it.each(["default", "missing graph", "mislinked graph"] as const)("keeps the existing lease release witness with %s", async mode => {
+    const userId = await createUser(), sessionId = await createSession(userId), fixture = await createTurn(userId, sessionId)
+    if (mode !== "missing graph") await addCanonicalTaskGraph(fixture)
+    if (mode === "mislinked graph") {
+      const item = await pool!.query(`UPDATE "agent_items" SET "taskId"=NULL
+        WHERE "id"=$1 AND "sessionId"=$2 AND "turnId"=$3 AND "taskId"=$4`,
+      [taskGraphItemId(fixture.rootTaskId), sessionId, fixture.turnId, fixture.rootTaskId])
+      expect(item.rowCount).toBe(1)
+    }
+    const receipt = await prepareLocatorLeaseRelease(fixture, "failed")
+    const options = mode === "default" ? undefined : { persistTerminalLocator: true } as const
+    expect(await releaseTurnLease(pool! as never, fixture.lease, "failed", new Date(), options)).toBe(true)
+    expect(await readChronologyWitness(receipt)).toBeDefined()
+    expect(await readReleaseLocatorState(fixture)).toMatchObject({
+      status: "failed", leaseOwnerId: null, terminalEventId: null, terminalWitnessEventId: null, terminalWitnessXid8: null,
+    })
+    expect(await chronologyState(sessionId)).toMatchObject({ events: "1", outboxes: "1" })
+  })
+
+  it("rolls back the opted-in lease release and its witness outbox on a conflicting locator", async () => {
+    const userId = await createUser(), sessionId = await createSession(userId), fixture = await createTurn(userId, sessionId)
+    await addCanonicalTaskGraph(fixture)
+    const receipt = await prepareLocatorLeaseRelease(fixture, "failed")
+    const seeded = await pool!.query(`UPDATE "agent_turns" SET "terminalEventId"='conflicting-event',
+      "terminalWitnessEventId"='conflicting-witness', "terminalWitnessXid8"='18446744073709551615'::xid8
+      WHERE "id"=$1 AND "sessionId"=$2 AND "userId"=$3 AND "rootTaskId"=$4`,
+    [fixture.turnId, sessionId, userId, fixture.rootTaskId])
+    expect(seeded.rowCount).toBe(1)
+    const locatorBefore = await readReleaseLocatorState(fixture), chronologyBefore = await chronologyState(sessionId)
+    expect(locatorBefore?.status).toBe("in_progress")
+    expect(chronologyBefore).toMatchObject({ events: "0", outboxes: "0" })
+
+    await expect(releaseTurnLease(pool! as never, fixture.lease, "failed", new Date(), { persistTerminalLocator: true }))
+      .rejects.toMatchObject({ code: "persistence_conflict" })
+    expect(await readReleaseLocatorState(fixture)).toEqual(locatorBefore)
+    expect(await chronologyState(sessionId)).toEqual(chronologyBefore)
+    expect(await readChronologyWitness(receipt)).toBeUndefined()
+  })
+
   it("seals the opted-in Root terminal locator atomically and replays only the exact tuple", async () => {
     const userId = await createUser(), sessionId = await createSession(userId), fixture = await createTurn(userId, sessionId)
     await addCanonicalTaskGraph(fixture)
@@ -1536,5 +1894,320 @@ describePg("root task history Session authorization PostgreSQL serialization", (
       { sessionId: sourceSessionId, consentEnabled: true, gateEnabledAtCapture: true },
       { sessionId: crossSessionId, consentEnabled: true, gateEnabledAtCapture: true },
     ]))
+  })
+
+  it("invalidates real C7 coverage on a Web Session exit and resumes at the new generation", async () => {
+    const userId = await createUser(), sessionId = await createSession(userId), fixture = await createTurn(userId, sessionId)
+    const firstPool = new Pool({ connectionString: databaseUrl!, application_name: `history-coverage-first-${suffix}`, max: 1 })
+    const resumePool = new Pool({ connectionString: databaseUrl!, application_name: `history-coverage-resume-${suffix}`, max: 1 })
+    try {
+      await addCanonicalTaskGraph(fixture)
+      await setMatchingHistoryObjective(fixture)
+      const sourceGeneration = await inLocatorHistoryTransaction(userId,
+        (client, lock) => bumpRootTaskHistoryEligibleSourceGeneration(client,
+          { userId, semanticsVersion: OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION }, lock), firstPool)
+      expect(sourceGeneration).toEqual({ status: "exact", generation: "1" })
+
+      const terminalEvent = await commitIndexedRootHistory(fixture)
+      const witness = await readChronologyWitness({ userId, sessionId, turnId: fixture.turnId,
+        rootTaskId: fixture.rootTaskId, boundary: "root_terminal", boundaryEventId: terminalEvent.id })
+      if (!witness) throw new Error("Opted-in Worker terminal witness is missing")
+      expect(await readReleaseLocatorState(fixture)).toMatchObject({ terminalEventId: terminalEvent.id,
+        terminalWitnessEventId: witness.eventId, terminalWitnessXid8: witness.xid8 })
+      const directoryBefore = await pool!.query<{ candidates: string; runs: string }>(`SELECT
+        (SELECT COUNT(*)::text FROM "agent_root_history_eligible_candidates" WHERE "userId"=$1 AND "sessionId"=$2
+          AND "sourceGeneration"=1) AS candidates,
+        (SELECT COUNT(*)::text FROM "agent_root_history_session_runs" WHERE "userId"=$1 AND "sessionId"=$2
+          AND "sourceGeneration"=1) AS runs`, [userId, sessionId])
+      expect(directoryBefore.rows[0]).toEqual({ candidates: "1", runs: "1" })
+
+      const first = await inLocatorHistoryTransaction(userId, async (client, lock) => {
+        const pid = Number((await client.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0]?.pid)
+        return { pid, step: await runRootTaskHistoryEligibleCoverageStep(client, userId, lock),
+          checkpoint: await readRootTaskHistoryEligibleCoverageCheckpoint(client,
+            { userId, semanticsVersion: OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION }, lock) }
+      }, firstPool)
+      expect(first.step).toEqual({ status: "advanced", scanned: 1, inserted: 0, exact: 1, ineligible: 0 })
+      expect(first.checkpoint).toMatchObject({ status: "exact", checkpoint: {
+        sourceGeneration: "1", revision: "2", phase: "session_scan", lastExhaustedSessionId: sessionId, activeSession: null,
+      } })
+
+      const resumed = await inLocatorHistoryTransaction(userId, async (client, lock) => {
+        const pid = Number((await client.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0]?.pid)
+        return { pid, step: await runRootTaskHistoryEligibleCoverageStep(client, userId, lock),
+          checkpoint: await readRootTaskHistoryEligibleCoverageCheckpoint(client,
+            { userId, semanticsVersion: OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION }, lock) }
+      }, resumePool)
+      expect(first.pid).toBeGreaterThan(0)
+      expect(resumed.pid).toBeGreaterThan(0)
+      expect(resumed.pid).not.toBe(first.pid)
+      expect(resumed.step).toEqual({ status: "raw_scan_exhausted", scanned: 0, inserted: 0, exact: 0, ineligible: 0 })
+      expect(resumed.checkpoint).toMatchObject({ status: "exact", checkpoint: {
+        sourceGeneration: "1", revision: "3", phase: "raw_scan_exhausted", lastExhaustedSessionId: sessionId, activeSession: null,
+      } })
+
+      await setConsent(userId, true, 0)
+      // The ordinary terminal writer adds a same-Session predecessor after the producer scan.
+      const currentSession = await createSession(userId)
+      const local = await createTurn(userId, currentSession)
+      await addCanonicalTaskGraph(local)
+      await setMatchingHistoryObjective(local)
+      const localTerminal = await commitIndexedRootHistory(local)
+      const localWitness = await readChronologyWitness({ userId, sessionId: currentSession, turnId: local.turnId,
+        rootTaskId: local.rootTaskId, boundary: "root_terminal", boundaryEventId: localTerminal.id })
+      if (!localWitness) throw new Error("Same-Session predecessor lacks its terminal witness")
+
+      const current = await createTurn(userId, currentSession)
+      await setMatchingHistoryObjective(current)
+      await appendRootTurnStarted(current)
+
+      // Verify both terminal Roots and the in-progress current Root in Session key order.
+      const rawPages = sessionId < currentSession ? [1, 2] : [2, 1]
+      for (const expected of [
+        ...rawPages.map(verifiedCount => ({ status: "advanced", phase: "raw_to_candidate", verifiedCount })),
+        { status: "phase_advanced", phase: "candidate_to_source", verifiedCount: 0 },
+        { status: "phase_advanced", phase: "run_integrity", verifiedCount: 2 },
+        { status: "scans_exhausted", phase: "scans_exhausted", verifiedCount: 2 },
+      ]) {
+        const step = await inLocatorHistoryTransaction(userId,
+          (client, lock) => runRootTaskHistoryEligibleVerifierStep(client, userId, lock), resumePool)
+        expect(step).toEqual(expected)
+      }
+      const fallback = await buildObservedCertifiedHistory(current, fixture, resumePool)
+      expect(fallback.reads).toEqual({ coverage: true, priorHistory: false, liveConsent: true })
+      expect(observedHistory(fallback.context)).toEqual({ present: true, historical: false, turns: [[true]] })
+      const unavailableWrites = await readObjectiveWrites(current)
+      expect([unavailableWrites.events.length, unavailableWrites.outboxes.length]).toEqual([0, 0])
+
+      const ownerScope = { userId, semanticsVersion: OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION }
+      const certificate = await inLocatorHistoryTransaction(userId,
+        (client, lock) => issueRootTaskHistoryEligibleCoverageCertificate(client, ownerScope, lock), resumePool)
+      expect(certificate).toEqual({ status: "exact", replayed: false, certificate: {
+        ...ownerScope, sourceGeneration: "1", producerRevision: "3", verifierRevision: "6",
+      } })
+
+      const readBoth = () => inLocatorHistoryTransaction(userId, async (client, lock) => {
+        const result = await withRootTaskHistorySessionAuthorization(client, workerInput(current),
+          async (authorizedClient, authorization, allowed) => {
+            if (!allowed) throw new Error("Certified history fixture lacks history consent")
+            const input: RootTaskHistoryFenceInput = {
+              lease: current.lease, rootTaskId: current.rootTaskId, rootAttemptCount: 1, stepId: current.stepId,
+              now: new Date(), crossSessionRootTaskHistoryEnabled: true,
+            }
+            const fence = await readRootTaskHistoryFence(authorizedClient, input)
+            if (!fence?.currentStartWitness) throw new Error("Certified history fixture lacks a witnessed current start")
+            return {
+              currentStart: fence.currentStartWitness, authorization, fence,
+              canonical: await readRootTaskHistoryCandidates(authorizedClient, input, fence),
+              certified: await readRootTaskHistoryCertifiedCandidates(authorizedClient, input, lock),
+            }
+          })
+        return result.workResult
+      }, resumePool)
+
+      const receipt = await pool!.query<{ sequence: string }>(`SELECT "sequence"::text AS "sequence" FROM "agent_events"
+        WHERE "id"=$1 AND "sessionId"=$2 AND "turnId"=$3 AND "taskId"=$4 AND "type"='turn.completed'`,
+      [terminalEvent.id, sessionId, fixture.turnId, fixture.rootTaskId])
+      if (receipt.rows.length !== 1 || !receipt.rows[0]?.sequence) throw new Error("Certified history fixture lacks a terminal sequence")
+      const beforeDelete = await readBoth()
+      expect(BigInt(witness.xid8)).toBeLessThan(BigInt(localWitness.xid8))
+      expect(BigInt(localWitness.xid8)).toBeLessThan(BigInt(beforeDelete.currentStart.xid8))
+      const [localCandidate] = beforeDelete.canonical
+      expect(localCandidate).toMatchObject({
+        sessionId: currentSession, turnId: local.turnId, rootTaskId: local.rootTaskId, terminalEventId: localTerminal.id,
+        terminalWitnessEventId: localWitness.eventId, terminalXid8: localWitness.xid8,
+      })
+      expect(beforeDelete.canonical.slice(1)).toEqual([{
+        sessionId, turnId: fixture.turnId, rootTaskId: fixture.rootTaskId, terminalEventId: terminalEvent.id,
+        terminalSequence: BigInt(receipt.rows[0].sequence), terminalWitnessEventId: witness.eventId, terminalXid8: witness.xid8,
+      }])
+      expect(beforeDelete.certified).toEqual({ status: "exact", candidates: beforeDelete.canonical })
+
+      const captured = await buildObservedCertifiedHistory(current, fixture, resumePool)
+      expect(captured.backendPid).toBeGreaterThan(0)
+      expect(captured.reads).toEqual({ coverage: true, priorHistory: true, liveConsent: true })
+      expect(captured.context.inputThroughSequence).toBe(fallback.context.inputThroughSequence)
+      expect(observedHistory(captured.context)).toEqual({ present: true, historical: true, turns: [[true], [true]] })
+
+      const writes = await readObjectiveWrites(current)
+      expect([writes.events.length, writes.outboxes.length]).toEqual([1, 1])
+      const [event] = writes.events
+      const identity = createRootTaskHistoryObjectiveSnapshotIdentity({
+        lease: current.lease, authorization: beforeDelete.authorization, fence: beforeDelete.fence,
+        acceptedInputRevision: fallback.context.inputThroughSequence, steerEvidence: { kind: "no_accepted_steer" },
+      })
+      if (!event || !identity) throw new Error("Expected an owned v2 Objective snapshot")
+      const key = rootTaskHistoryObjectiveSnapshotKey(identity)
+      expect(event.idempotencyKey === key && event.id === `agent-root-task-history-${createHash("sha256").update(key).digest("hex")}`
+        && event.sessionId === currentSession && event.turnId === current.turnId && event.taskId === current.rootTaskId
+        && event.itemId === null && event.actor === "orchestrator" && event.correlationId === current.rootTaskId
+        && event.causationId === null && BigInt(event.sequence) > beforeDelete.fence.currentStartSequence).toBe(true)
+      const outcomes = readRootTaskHistoryObjectiveSnapshotPayload(event.payload, identity)
+      expect(outcomes?.length).toBe(1)
+      const outcome = outcomes?.[0]
+      expect(outcome?.sourceTurnId === fixture.turnId && outcome.sourceRootTaskId === fixture.rootTaskId
+        && outcome.terminalSequence === BigInt(receipt.rows[0].sequence) && outcome.terminalXid8 === witness.xid8
+        && outcome.terminalWitnessEventId === witness.eventId).toBe(true)
+      expect(outcome?.taskGraph.nodes.map(node => ({ templateId: node.templateId, status: node.status })))
+        .toEqual([{ templateId: "analyst", status: "completed" }])
+      expect(matchesAgentOutboxIdentity(writes.outboxes[0], {
+        id: `agent-outbox-${event.id}`, topic: "agent.events", aggregateId: currentSession, idempotencyKey: `agent-event:${event.id}`,
+        payload: { eventId: event.id, sessionId: event.sessionId, turnId: event.turnId, taskId: event.taskId, itemId: event.itemId,
+          sequence: event.sequence, type: event.type, actor: event.actor, correlationId: event.correlationId,
+          causationId: event.causationId, idempotencyKey: key, payload: toRepositoryJson(event.payload) },
+      })).toBe(true)
+      const originalLedger = await locatorSourceState(currentSession)
+
+      const ownerLocked = deferred<{ pid: number }>(), releaseOwner = deferred<void>()
+      let held: Promise<unknown> | undefined, deletion: Promise<number> | undefined
+      try {
+        held = inLocatorHistoryTransaction(userId, async client => {
+          const pid = Number((await client.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0]?.pid)
+          ownerLocked.resolve({ pid })
+          await releaseOwner.promise
+          return true
+        }, firstPool)
+        const blocker = await ownerLocked.promise
+        expect(blocker.pid).toBeGreaterThan(0)
+        deletion = prisma!.$transaction(async raw => {
+          const tx = raw as SessionExitTransaction
+          const fence = await lockRootTaskHistorySessionExit(tx, { userId, sessionId })
+          if (!fence) return 0
+          const removed = await tx.agentSession.deleteMany({ where: {
+            id: sessionId, userId, status: fence.status, source: fence.source,
+          } })
+          await advanceRootTaskHistorySessionExitGeneration(tx, fence, removed.count)
+          return removed.count
+        })
+        await waitForAdvisoryWait(prismaApplication)
+        await waitForBlockedBy(prismaApplication, blocker.pid, BLOCKING_PROOF_TIMEOUT_MS)
+        releaseOwner.resolve()
+        await expect(deletion).resolves.toBe(1)
+      } finally {
+        releaseOwner.resolve()
+        await Promise.allSettled([...(held ? [held] : []), ...(deletion ? [deletion] : [])])
+      }
+
+      const afterDelete = await pool!.query<{ generation: string; sessions: string; candidates: string; runs: string }>(`SELECT
+        (SELECT "generation"::text FROM "agent_root_history_eligible_source_generations"
+          WHERE "userId"=$1 AND "semanticsVersion"=$2) AS generation,
+        (SELECT COUNT(*)::text FROM "agent_sessions" WHERE "id"=$3 AND "userId"=$1) AS sessions,
+        (SELECT COUNT(*)::text FROM "agent_root_history_eligible_candidates" WHERE "userId"=$1 AND "sessionId"=$3) AS candidates,
+        (SELECT COUNT(*)::text FROM "agent_root_history_session_runs" WHERE "userId"=$1 AND "sessionId"=$3) AS runs`,
+      [userId, OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION, sessionId])
+      expect(afterDelete.rows[0]).toEqual({ generation: "2", sessions: "0", candidates: "0", runs: "0" })
+
+      const deleted = await readBoth()
+      expect(deleted.currentStart).toEqual(beforeDelete.currentStart)
+      expect(deleted.canonical).toEqual([localCandidate])
+      expect(deleted.certified).toEqual({ status: "unavailable" })
+
+      const reconnectPool = new Pool({ connectionString: databaseUrl!, application_name: `history-objective-replay-${suffix}`, max: 1 })
+      try {
+        const replay = await buildObservedCertifiedHistory(current, fixture, reconnectPool)
+        expect(replay.backendPid > 0 && replay.backendPid !== captured.backendPid).toBe(true)
+        expect(replay.context.canonicalJson === captured.context.canonicalJson).toBe(true)
+        expect(replay.reads).toEqual({ coverage: false, priorHistory: false, liveConsent: false })
+        expect(replay.eventWrites).toBe(false)
+        expect(await locatorSourceState(currentSession)).toEqual(originalLedger)
+      } finally { await reconnectPool.end() }
+
+      const restarted = await inLocatorHistoryTransaction(userId, async (client, lock) => ({
+        step: await runRootTaskHistoryEligibleCoverageStep(client, userId, lock),
+        checkpoint: await readRootTaskHistoryEligibleCoverageCheckpoint(client, ownerScope, lock),
+      }), resumePool)
+      expect(restarted.step).toEqual({ status: "advanced", scanned: 2, inserted: 1, exact: 0, ineligible: 1 })
+      expect(restarted.checkpoint).toMatchObject({ status: "exact", checkpoint: {
+        sourceGeneration: "2", revision: "5", phase: "session_scan", lastExhaustedSessionId: current.sessionId, activeSession: null,
+      } })
+
+      const exhausted = await inLocatorHistoryTransaction(userId, async (client, lock) => ({
+        step: await runRootTaskHistoryEligibleCoverageStep(client, userId, lock),
+        checkpoint: await readRootTaskHistoryEligibleCoverageCheckpoint(client, ownerScope, lock),
+      }), resumePool)
+      expect(exhausted.step).toEqual({ status: "raw_scan_exhausted", scanned: 0, inserted: 0, exact: 0, ineligible: 0 })
+      expect(exhausted.checkpoint).toMatchObject({ status: "exact", checkpoint: {
+        sourceGeneration: "2", revision: "6", phase: "raw_scan_exhausted", lastExhaustedSessionId: current.sessionId, activeSession: null,
+      } })
+    } finally {
+      await Promise.all([firstPool.end(), resumePool.end()])
+    }
+  })
+
+  it("renews one native v3 advance after successful terminal invalidation and keeps the stale receipt inert", async () => {
+    const userId = await createUser(), sessionId = await createSession(userId), fixture = await createTurn(userId, sessionId)
+    const prepared = await prepareExplicitObjectiveBuild(fixture)
+    expect(prepared.bootstrapped).toMatchObject({ status: "bootstrapped", sourceGeneration: "1", replayed: false })
+    expect(prepared.advanceBinding.data).toMatchObject({ kind: "advance", expectedSourceGeneration: "1",
+      sourceSessionId: sessionId, sourceTurnId: fixture.turnId, sourceRootTaskId: fixture.rootTaskId,
+      nativeStartEventId: prepared.started.id, startWitnessEventId: prepared.startWitness.eventId,
+      startWitnessXid8: prepared.startWitness.xid8 })
+
+    const afterBootstrap = await explicitOwnerBuildOutbox(fixture)
+    const bootstrapReplay = await deliverExplicitOwnerBuildIntent(fixture, prepared.bootstrapBinding, 2)
+    expect(bootstrapReplay).toMatchObject({ kind: "processed", result: { status: "bootstrapped", sourceGeneration: "1", replayed: true,
+      successorJobId: prepared.advanceBinding.id } })
+    expect(await explicitOwnerBuildOutbox(fixture)).toEqual(afterBootstrap)
+
+    expect(await deliverExplicitOwnerBuildIntent(fixture, prepared.advanceBinding)).toEqual({ kind: "delayed" })
+    expect((await explicitObjectiveDurableState(fixture)).producer).toMatchObject({ sourceGeneration: 1 })
+    const terminalInput = await prepareExplicitObjectiveTerminalInput(fixture)
+    const completed = await commitTurnTerminal(pool!, terminalInput, undefined, EXPLICIT_OBJECTIVE_TERMINAL_OPTIONS)
+    expect(completed.status).toBe("completed")
+    const terminal = completed.events.find(event => event.type === "turn.completed")
+    if (!terminal) throw new Error("Native explicit Objective terminal event is missing")
+    const terminalWitness = await readChronologyWitness({ userId, sessionId, turnId: fixture.turnId,
+      rootTaskId: fixture.rootTaskId, boundary: "root_terminal", boundaryEventId: terminal.id })
+    if (!terminalWitness) throw new Error("Native explicit Objective terminal witness is missing")
+    expect(BigInt(prepared.startWitness.xid8)).toBeLessThan(BigInt(terminalWitness.xid8))
+
+    const terminalState = await explicitObjectiveDurableState(fixture)
+    expect(terminalState.generation).toEqual({ generation: "2", consentVersion: prepared.bootstrapBinding.data.expectedConsentVersion })
+    expect(terminalState.turn).toMatchObject({ status: "completed" })
+    const replacementJobId = await findExplicitOwnerBuildJobId(fixture, "advance", "2")
+    const replacement = await readExplicitOwnerBuildBinding(fixture, replacementJobId)
+    expect(replacement.data).toMatchObject({ kind: "advance", expectedConsentVersion: prepared.bootstrapBinding.data.expectedConsentVersion,
+      expectedSourceGeneration: "2", sourceSessionId: sessionId, sourceTurnId: fixture.turnId,
+      sourceRootTaskId: fixture.rootTaskId, nativeStartEventId: prepared.started.id,
+      startWitnessEventId: prepared.startWitness.eventId, startWitnessXid8: prepared.startWitness.xid8 })
+    expect(replacement.id).not.toBe(prepared.advanceBinding.id)
+    const outboxAfterTerminal = await explicitOwnerBuildOutbox(fixture)
+    expect(outboxAfterTerminal.filter(row => row.topic === ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_INTENT_TOPIC)).toHaveLength(3)
+    expect(outboxAfterTerminal.filter(row => row.topic === EXPLICIT_BOOTSTRAP_CONTINUATION_TOPIC)).toHaveLength(1)
+
+    const beforeStale = await explicitObjectiveDurableState(fixture)
+    const stale = await deliverExplicitOwnerBuildIntent(fixture, prepared.advanceBinding, 2)
+    expect(stale).toEqual({ kind: "processed", result: { status: "unavailable" } })
+    expect(await explicitObjectiveDurableState(fixture)).toEqual(beforeStale)
+    expect(await explicitOwnerBuildOutbox(fixture)).toEqual(outboxAfterTerminal)
+
+    expect(await deliverExplicitOwnerBuildIntent(fixture, replacement)).toEqual({ kind: "delayed" })
+    const resumed = await explicitObjectiveDurableState(fixture)
+    expect(resumed.generation).toEqual(terminalState.generation)
+    expect(resumed.producer).toMatchObject({ sourceGeneration: 2 })
+    const beforeTerminalReplay = await explicitObjectiveDurableState(fixture)
+    const terminalReplay = await commitTurnTerminal(pool!, terminalInput, undefined, EXPLICIT_OBJECTIVE_TERMINAL_OPTIONS)
+    expect(terminalReplay.status).toBe("completed")
+    expect(terminalReplay.events.map(event => event.id)).toEqual(completed.events.map(event => event.id))
+    expect(await explicitObjectiveDurableState(fixture)).toEqual(beforeTerminalReplay)
+    expect(await explicitOwnerBuildOutbox(fixture)).toEqual(outboxAfterTerminal)
+  })
+
+  it("rolls back terminal history and generation when its exact v3 refresh write cannot be confirmed", async () => {
+    const userId = await createUser(), sessionId = await createSession(userId), fixture = await createTurn(userId, sessionId)
+    const prepared = await prepareExplicitObjectiveBuild(fixture)
+    const terminalInput = await prepareExplicitObjectiveTerminalInput(fixture)
+    const before = await explicitObjectiveDurableState(fixture), outboxBefore = await explicitOwnerBuildOutbox(fixture)
+    await expect(commitTurnTerminal(failExplicitOwnerBuildIntentInsert(pool!) as never, terminalInput, undefined,
+      EXPLICIT_OBJECTIVE_TERMINAL_OPTIONS)).rejects.toThrow("fixture_explicit_owner_build_intent_write_unconfirmed")
+    expect(await explicitObjectiveDurableState(fixture)).toEqual(before)
+    expect(await explicitOwnerBuildOutbox(fixture)).toEqual(outboxBefore)
+    expect(before.generation).toEqual({ generation: "1", consentVersion: prepared.bootstrapBinding.data.expectedConsentVersion })
+    expect(before.turn).toMatchObject({ status: "in_progress", finalResponse: null })
+    expect(before.root).toMatchObject({ status: "running" })
+    const terminalEvents = await pool!.query<{ count: string }>(`SELECT COUNT(*)::text AS count FROM "agent_events"
+      WHERE "sessionId"=$1 AND "turnId"=$2 AND "taskId"=$3 AND "type"='turn.completed'`,
+    [fixture.sessionId, fixture.turnId, fixture.rootTaskId])
+    expect(terminalEvents.rows[0]?.count).toBe("0")
   })
 })

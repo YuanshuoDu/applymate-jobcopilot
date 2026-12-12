@@ -16,6 +16,8 @@ const fence: RootTaskHistoryFence = { currentStartSequence: 3n, currentStartWitn
   objectiveDigest: "a".repeat(64), currentOrigin: JSON.stringify(["user", "none"]) }
 const identityInput = { lease: { userId: "user-1", sessionId: "session-current" }, authorization: auth, fence,
   acceptedInputRevision: 0n, steerEvidence: { kind: "no_accepted_steer" as const } }
+const explicitObjectiveInput = { ...identityInput, fence: { ...fence,
+  currentOrigin: '["user","objective_task_graph_execution",1]' } }
 const passedAnalystLesson = {
   ordinalScope: "source_graph_local", advisoryOnly: true, notCurrentEvidence: true, nodeOrdinal: 1, criterionFailures: [],
   passedCriteria: [
@@ -35,7 +37,7 @@ function outcome(turn: string, root: string, xid8: string, nodes = 1): Validated
 }
 
 function analystSnapshot(lesson: RootTaskHistoryNodeLesson = passedAnalystLesson, status: "completed" | "failed" = "completed") {
-  const identity = createRootTaskHistoryObjectiveSnapshotIdentity(identityInput)!
+  const identity = createRootTaskHistoryObjectiveSnapshotIdentity(explicitObjectiveInput)!
   const source = outcome("prior-turn", "prior-root", "19")
   const taskGraph = { ...source.taskGraph, nodes: source.taskGraph.nodes.map(node => ({ ...node, templateId: "analyst", status })) }
   const payload = createRootTaskHistoryObjectiveSnapshotPayload(identity, [{ ...source, taskGraph, nodeLessons: [lesson] }])
@@ -91,6 +93,20 @@ describe("root task history objective snapshot codec", () => {
     expect(createRootTaskHistoryObjectiveSnapshotIdentity({ ...identityInput, fence: {
       ...fence, currentOrigin: JSON.stringify(["user", "other_intent", 1]),
     } })).toBeNull()
+  })
+
+  it("round-trips an explicit Objective v2 snapshot under only its original identity", () => {
+    const explicit = createRootTaskHistoryObjectiveSnapshotIdentity(explicitObjectiveInput)!
+    expect(explicit).toMatchObject({ schemaVersion: "agent-harness.v2.root-task-history-objective-snapshot.v2",
+      intentKind: "objective_task_graph_execution", intentVersion: 1 })
+    const legacy = createRootTaskHistoryObjectiveSnapshotIdentity(identityInput)!
+    expect(rootTaskHistoryObjectiveSnapshotKey(explicit)).not.toBe(rootTaskHistoryObjectiveSnapshotKey(legacy))
+    const payload = createRootTaskHistoryObjectiveSnapshotPayload(explicit, [outcome("prior-turn", "prior-root", "19")])
+    expect(readRootTaskHistoryObjectiveSnapshotPayload(payload, explicit)).toMatchObject([{ sourceTurnId: "prior-turn", terminalXid8: "19" }])
+    expect(readRootTaskHistoryObjectiveSnapshotPayload(payload, legacy)).toBeNull()
+    expect(readRootTaskHistoryObjectiveSnapshotPayload(payload, { ...explicit, userId: "foreign" })).toBeNull()
+    expect(createRootTaskHistoryObjectiveSnapshotIdentity({ ...identityInput, fence: { ...fence,
+      currentOrigin: '["automation","objective_task_graph_execution",1]' } })).toBeNull()
   })
 
   it("reads a valid Analyst lesson straight from the encoder", () => {

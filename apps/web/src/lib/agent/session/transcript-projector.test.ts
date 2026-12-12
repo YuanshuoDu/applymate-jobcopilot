@@ -83,6 +83,13 @@ describe("V2 transcript projector", () => {
     })).toThrow("private_native_verification_event_not_projectable")
   })
 
+  it("rejects the private provider-result receipt from the legacy transcript", () => {
+    expect(() => projectV2EventToTranscript({ ...baseEvent, type: "agent.plan.provider_result_unknown_receipt", itemId: null,
+      payload: { userId: "PRIVATE_USER", sessionId: "PRIVATE_SESSION", turnId: "PRIVATE_TURN", rootTaskId: "PRIVATE_ROOT",
+        stepId: "PRIVATE_STEP", terminalOwnerId: "PRIVATE_OWNER", modelStartedEventId: "PRIVATE_START_EVENT" } }))
+      .toThrow("private_native_verification_event_not_projectable")
+  })
+
   it("rejects direct transcript projection of private denial checkpoints", () => {
     expect(() => projectV2EventToTranscript({
       ...baseEvent,

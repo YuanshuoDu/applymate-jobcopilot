@@ -1621,11 +1621,9 @@ describeWithServices("production bootstrap recovery across a Worker process rest
   beforeAll(async () => {
     process.env.REDIS_URL = redisUrl!
     process.env.DATABASE_URL = databaseUrl!
-    const [turnModule, turnQueueModule, childModule] = await Promise.all([
-      runRestartSetupPhase("recovery_scanner_import", () => import("../runtime/turns/recovery-scanner.js")),
-      runRestartSetupPhase("turn_queue_import", () => import("../runtime/turns/turn-queue.js")),
-      runRestartSetupPhase("subagent_queue_import", () => import("./subagent-queue.js")),
-    ])
+    const turnModule = await runRestartSetupPhase("recovery_scanner_import", () => import("../runtime/turns/recovery-scanner.js"))
+    const turnQueueModule = await runRestartSetupPhase("turn_queue_import", () => import("../runtime/turns/turn-queue.js"))
+    const childModule = await runRestartSetupPhase("subagent_queue_import", () => import("./subagent-queue.js"))
     turnJobKey = turnModule.turnJobId
     childJobKey = childModule.subagentJobId
     pool = new Pool({ connectionString: databaseUrl!, max: 5 })

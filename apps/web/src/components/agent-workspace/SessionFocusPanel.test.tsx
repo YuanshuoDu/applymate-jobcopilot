@@ -7,7 +7,7 @@ import type { TimelineConnection } from './v2/timeline-reducer'
 
 const mocks = vi.hoisted(() => ({ useApi: vi.fn(), formQuestionFields: vi.fn() }))
 vi.mock('@/lib/hooks', () => ({ useApi: mocks.useApi }))
-vi.mock('@/lib/i18n', () => ({ useI18n: () => ({ t: (key: string) => key }) }))
+vi.mock('@/lib/i18n', () => ({ useI18n: () => ({ t: (key: string) => key, lang: 'en' }) }))
 vi.mock('@/lib/agent/application-task-input', () => ({ formQuestionFields: mocks.formQuestionFields }))
 
 type ApplicationTask = {
@@ -16,6 +16,7 @@ type ApplicationTask = {
   checkpoint: string | null
   error: string | null
   question: unknown
+  submissionEvidence?: unknown
   job: { company: string; role: string }
 }
 
@@ -270,7 +271,10 @@ describe('SessionFocusPanel application fill retry', () => {
     installSession([task(status, checkpoint)])
     const html = renderToStaticMarkup(<SessionFocusPanel sessionId="session_1" />)
     expect(mocks.useApi).toHaveBeenCalledWith('/api/agent/sessions/session_1', { cache: false, latestOnly: true })
-    expect(html).toContain(checkpoint)
+    if (checkpoint === 'submission_verified') {
+      expect(html).not.toContain(checkpoint)
+      expect(html).toContain('Unknown')
+    } else expect(html).toContain(checkpoint)
     expect(html.includes('data-submission-recovery="true"')).toBe(recovery)
   })
 
@@ -279,6 +283,43 @@ describe('SessionFocusPanel application fill retry', () => {
     const html = renderToStaticMarkup(<SessionFocusPanel sessionId="session_1" />)
     expect(html).not.toContain('submission_uncertain')
     expect(html).not.toContain('data-submission-recovery')
+  })
+
+  it('displays the scoped submission evidence beside its own application only', () => {
+    installSession([{ ...task('submitted', 'submission_verified'), submissionEvidence: {
+      visible: true, availability: 'available', workerReport: 'submitted', localRecord: 'recorded', employerReceipt: 'unverified',
+    } }, { ...task('waiting_for_user', 'submission_uncertain'), id: 'other', job: { company: 'Other', role: 'Designer' },
+      submissionEvidence: { visible: true, availability: 'unknown', workerReport: 'unknown', localRecord: 'unknown', employerReceipt: 'unverified' } }])
+    const html = renderToStaticMarkup(<SessionFocusPanel sessionId="session_1" />)
+    expect(html).toContain('System recorded a submission')
+    expect(html).toContain('Not verified')
+    expect(html).toContain('Unknown')
+    expect(html).toContain('Confirm and start fresh fill for review')
+    expect(html.indexOf('System recorded a submission')).toBeLessThan(html.indexOf('Other'))
+    expect(html).not.toContain('submission_verified')
+  })
+
+  it.each([
+    undefined,
+    { visible: false, availability: 'unknown', workerReport: 'unknown', localRecord: 'unknown', employerReceipt: 'unverified' },
+    { visible: true, availability: 'unknown', workerReport: 'unknown', localRecord: 'unknown', employerReceipt: 'unverified' },
+    { visible: true, availability: 'unavailable', workerReport: 'unknown', localRecord: 'unknown', employerReceipt: 'unverified' },
+    { visible: true, availability: 'available', workerReport: 'submitted', localRecord: 'recorded', employerReceipt: 'confirmed' },
+  ])('does not present a raw submitted claim as confirmed with incomplete evidence', submissionEvidence => {
+    installSession([{ ...task('submitted', 'submission_verified'), submissionEvidence }])
+    const html = renderToStaticMarkup(<SessionFocusPanel sessionId="session_1" />)
+    expect(html).toContain('Unknown')
+    expect(html).not.toContain('submission_verified')
+    expect(html).not.toContain('submitted')
+    expect(html).not.toContain('System recorded a submission')
+  })
+
+  it('keeps an unrelated status when the old checkpoint claims submission', () => {
+    installSession([task('failed', 'submission_verified')])
+    const html = renderToStaticMarkup(<SessionFocusPanel sessionId="session_1" />)
+    expect(html).toContain('failed')
+    expect(html).not.toContain('submission_verified')
+    expect(html).toContain('Unknown')
   })
 
   it.each([

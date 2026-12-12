@@ -9,11 +9,11 @@ import type { HydrationScope } from "./steering-reconciliation-context.js"
 import type { TurnQuestionPlanningSummary } from "../turns/turn-question-planning-contract.js"
 import { planningClarificationContext, type PlanningClarificationHistoryPair } from "./planning-clarification-context.js"
 import { rootTaskGoalCriteriaBlocks } from "./root-task-goal-criteria-context.js"
+import { analystCoverageForClaim, withAnalystCoverageObservation } from "./task-graph-analyst-coverage-context.js"
 export type JsonValue = null | boolean | number | string | JsonValue[] | { readonly [key: string]: JsonValue }
 export type ContextTrust = "system" | "user_confirmed" | "internal_record" | "external_untrusted"
 export type ContextLayer = "system" | "profile" | "goal" | "steer_history" | "business" | "tool_observation" | "pending_input"
 export type ContextRole = "instruction" | "data"
-
 export type ContextSeedBlock = { readonly id: string; readonly content: unknown }
 export type ContextHistoryEntry = { readonly id: string; readonly content: unknown }
 export type BusinessReferenceKind = "job" | "jd" | "dom" | "email" | "artifact" | "attachment"
@@ -100,7 +100,6 @@ export function createPgContextOwnerFence(pool: Pick<pg.Pool, "connect">): Conte
 }
 
 const layerOrder: readonly ContextLayer[] = ["system", "profile", "goal", "steer_history", "business", "tool_observation", "pending_input"]
-
 function json(value: unknown): JsonValue {
   if (value === null || typeof value === "string" || typeof value === "boolean") return value
   if (typeof value === "number") {
@@ -189,7 +188,7 @@ export class StepContextBuilder {
     const claimed = await transaction.claimInputs({
       sessionId: request.sessionId, turnId: request.turnId, stepId: request.stepId, checkpoint: persisted,
       mode, lease: request.lease, now: request.now ?? this.clock(), rootInputId: request.rootInputId,
-    })
+    }, analystCoverageForClaim(request, persisted))
     ensureTurnInputsImpl(claimed.inputs, request, inputId => new ContextOwnershipError("reference_owner_mismatch", `AgentInput ${inputId} is outside the tenant Turn`))
     const sequences = new Map<bigint, string>()
     for (const input of claimed.inputs) {
@@ -226,7 +225,8 @@ export class StepContextBuilder {
       if (entry.id === clarification.afterAnswerEntryId) blocks.push(...clarification.blocks)
     }
     for (const reference of [...request.snapshot.businessRefs].sort((left, right) => left.kind.localeCompare(right.kind) || left.id.localeCompare(right.id))) blocks.push(block("business", "data", referenceTrust(reference.kind), "business_reference", `business:${reference.kind}:${reference.id}`, referenceContent(reference)))
-    for (const observation of request.snapshot.toolObservations) blocks.push(block("tool_observation", "data", "external_untrusted", observation.id.startsWith("snapshot-working-state:") ? "context_snapshot_working_state" : "tool_or_subagent", `observation:${observation.id}`, observation.content))
+    const observations = withAnalystCoverageObservation(request, claimed, nextCheckpoint, steering.hasUnresolvedConsumedSteer)
+    for (const observation of observations) blocks.push(block("tool_observation", "data", "external_untrusted", observation.id.startsWith("snapshot-working-state:") ? "context_snapshot_working_state" : "tool_or_subagent", `observation:${observation.id}`, observation.content))
     for (const input of renderInputs) {
       const duplicateRootText = rootInputTextMatchesGoal(input, request.rootContextInputId ?? request.rootInputId, request.snapshot.goal?.content)
       const pending = await pendingInputBlocks(input, this.ownerFence, request.scope, block, message => new ContextOwnershipError("reference_owner_mismatch", message))

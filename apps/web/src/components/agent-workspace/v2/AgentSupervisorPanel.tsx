@@ -22,7 +22,7 @@ import { startSelectedJobBatch } from './selected-job-batch-command'
 import type { ChildWorkerTask } from './ChildWorkerAttachView'
 import { includeCurrentApprovalTurn, includeCurrentQuestionTurn } from './question-turn-lookup'
 import { SelectedTaskDetailsPanel } from './SelectedTaskDetailsPanel'
-import { useCurrentRootWaitTarget } from './current-root-wait-target'
+import { useCurrentRootTargets } from './current-running-root-selection'
 import { useAgentWaitTargetNavigation } from './agent-wait-target-navigation'
 import { useSupervisorHistoryPagination } from './use-supervisor-history-pagination'
 
@@ -84,11 +84,11 @@ function SessionSupervisorPanel({ sessionId, timeline }: { readonly sessionId: s
   const loadMoreFailed = turnHistory.failed || taskHistory.failed
   const canRestoreRootWait = Boolean(turnsData && tasksData && !turnsQuery.loading && !tasksQuery.loading
     && !turnsQuery.error && !tasksQuery.error && !timeline.restoring && !timeline.error)
-  const currentWaitTarget = useCurrentRootWaitTarget({ sessionId, projection: turnsData?.projection, pageTurns, pageTasks, turns, tasks,
+  const currentRootTarget = useCurrentRootTargets({ sessionId, projection: turnsData?.projection, pageTurns, pageTasks, turns, tasks,
     items: timeline.items, labels: { task: t('agent.tasks'), step: t('agent.step'), tool: t('agent.toolActor') },
     lifecycleRevision: timeline.lifecycleRevision, enabled: canRestoreRootWait })
-  const supervisorTurns = currentWaitTarget.turns
-  const supervisorTasks = currentWaitTarget.tasks
+  const supervisorTurns = currentRootTarget.turns
+  const supervisorTasks = currentRootTarget.tasks
   useEffect(() => {
     if (!sessionId) return
     if (previousLifecycleKey.current === null) {
@@ -107,7 +107,7 @@ function SessionSupervisorPanel({ sessionId, timeline }: { readonly sessionId: s
     label: safeAgendaTaskLabel(task.role) || safeAgendaTaskLabel(task.taskType),
     root: !task.parentTaskId,
   }])), [tasks])
-  const restoredRootWaitSelection = canRestoreRootWait ? currentWaitTarget.selection : null
+  const restoredRootWaitSelection = canRestoreRootWait ? currentRootTarget.selection : null
   const waitNavigation = useAgentWaitTargetNavigation({ sessionId, lifecycleRevision: timeline.lifecycleRevision,
     selectedTaskId: selectionControls.selectedId, rootSelection: restoredRootWaitSelection,
     tasks: supervisorTasks, turns: supervisorTurns, items: timeline.items,
@@ -183,9 +183,9 @@ function SessionSupervisorPanel({ sessionId, timeline }: { readonly sessionId: s
       <AgentQuestionInputCard sessionId={sessionId} items={timeline.items} turns={questionTurns} onAccepted={refetchSupervisorRecords} selectionKey={selection.manualSelectedId ?? ''} />
       <SelectedJobPreparationCard sessionId={sessionId} restoredJobId={restoredSelectedJobId} onAccepted={handlePreparationAccepted} />
       <AgentSupervisorPlanView
-        sessionId={sessionId} items={timeline.items} turns={turns} tasks={tasks} selectedNodeId={selection.manualSelectedId} selectedNode={selection.manualSelectedNode}
+        sessionId={sessionId} items={timeline.items} turns={supervisorTurns} tasks={supervisorTasks} selectedNodeId={selection.manualSelectedId} selectedNode={selection.manualSelectedNode}
         currentGraphTasks={graphTasksQuery.data?.tasks ?? []} currentLedger={graphTasksQuery.data?.planLedger} currentDiscoveryShortlist={graphTasksQuery.data?.discoveryShortlist}
-        currentPreparationTurnId={selectedPreparationTurnId} activeTurnProjection={turnsQuery.data?.projection} lifecycleRevision={timeline.lifecycleRevision}
+        currentPreparationTurnId={currentRootTarget.turnId ?? selectedPreparationTurnId} activeTurnProjection={turnsQuery.data?.projection} lifecycleRevision={timeline.lifecycleRevision}
         onPrepareBatch={request => startSelectedJobBatch(sessionId, request).then(result => {
           refetchSupervisorRecords()
           return result
@@ -201,7 +201,7 @@ function SessionSupervisorPanel({ sessionId, timeline }: { readonly sessionId: s
       </button>}
       {loadMoreFailed && <p role="alert" style={{ ...messageStyle, color: 'var(--c-danger)' }}>{t('agent.loadMoreFailed')}</p>}
       <SelectedTaskDetailsPanel
-        sessionId={sessionId} selectedNode={selection.selectedNode} selectedWorker={selection.selectedWorker} selectedTurn={selection.selectedTurn}
+        sessionId={sessionId} selectedNode={selection.selectedNode} selectedWorker={currentRootTarget.turnId && selection.selectedWorker?.id === currentRootTarget.selection?.slice(5) ? null : selection.selectedWorker} selectedTurn={selection.selectedTurn}
         selectedItem={selection.selectedItem} tasks={waitNavigation.tasks} turns={supervisorTurns} items={timeline.items}
         lifecycleRevision={timeline.lifecycleRevision} onSelectNode={waitNavigation.selectNode}
         onOpenWaitTarget={waitNavigation.openTarget} onWaitScopeChange={waitNavigation.observeWaitScope}
