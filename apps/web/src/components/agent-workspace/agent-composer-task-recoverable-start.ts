@@ -23,6 +23,7 @@ export type RecoverableComposerTaskOutcome =
 export async function startRecoverableComposerTask(options: {
   readonly target: ComposerTaskAttemptTarget
   readonly objective: string
+  readonly sponsorshipTargetCountryCode?: string
   readonly store?: StorePort
   readonly controller: ControllerPort
   readonly fetcher?: typeof fetch
@@ -97,10 +98,10 @@ export async function startRecoverableComposerTask(options: {
     }
 
     const registry = new AgentComposerTaskAttemptRegistry({ fetcher: scopedFetcher, makeClientMessageId: () => attemptKey })
-    const coordinator = registry.get(options.target, options.objective)
+    const coordinator = registry.get(options.target, options.objective, options.sponsorshipTargetCountryCode)
     const result = options.target.kind === 'selected-session'
-      ? await coordinator.start(options.objective, '', options.target.sessionId)
-      : await coordinator.start(options.objective, '')
+      ? await coordinator.start(options.objective, '', options.target.sessionId, options.sponsorshipTargetCountryCode)
+      : await coordinator.start(options.objective, '', undefined, options.sponsorshipTargetCountryCode)
     assertCurrent()
     await verifyScope(fetcher, scope, assertCurrent)
     return { kind: 'accepted', attemptKey, accountScope: scope, result }
