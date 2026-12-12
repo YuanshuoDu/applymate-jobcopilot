@@ -7298,6 +7298,8 @@ async function objectiveQueueGenerationFailureDiagnostics(
   } finally {
     try { await queue.close() } catch { /* Preserve the fixed diagnostic result. */ }
   }
+}
+
 function scoutHistoryResumeFailureDiagnostics(output: readonly string[]): RecordValue {
   let markerCount = 0
   const markers: string[] = []
