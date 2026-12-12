@@ -7,6 +7,8 @@ import { db } from "@/lib/db"
 import { isErrorResponse, ok, requireAuth } from "@/lib/api-helpers"
 import { objectiveLocationVerificationEnabled } from "@/lib/agent/control-plane/commands/types"
 import { readActiveTurnLocationScope, type ActiveTurnLocationScopeProjection } from "@/lib/agent/session/active-turn-location-scope"
+import { readProviderResultUnknownTurnIds } from "../../provider-result-unknown-turn-proof"
+import { readPausedObjectiveRootProof } from "./paused-objective-root-proof"
 
 import {
   afterCursor,
@@ -26,9 +28,12 @@ const MODEL_SETTINGS_RECOVERY_TAGS = new Map<string, "settings_changed" | "setti
   ["model_settings_version_conflict", "settings_changed"],
   ["usage_model_settings_unconfirmed", "settings_unconfirmed"],
 ])
+const UNKNOWN_RESULT_FAILURE_REASON = "provider_result_unknown"
+const ORDINARY_OBJECTIVE_INPUT_KEYS = new Set(["goal", "content", "clientMessageId", "intent", "verificationRequirements"])
 
 const TURN_SELECT = {
   id: true, sessionId: true, source: true, executionMode: true, status: true, revision: true, input: true, rootTaskId: true,
+  error: true, leaseVersion: true,
   createdAt: true, updatedAt: true, completedAt: true,
   steps: {
     where: { status: { in: [...ACTIVE_STATUSES] } }, orderBy: [{ ordinal: "desc" }, { attempt: "desc" }], take: 1,
@@ -40,13 +45,34 @@ const TURN_SELECT = {
   },
 } satisfies Prisma.AgentTurnSelect
 
-type TurnWithRootQueryRow = TurnQueryRow & Readonly<{ executionMode: string | null; rootTaskId: string | null }>
+type TurnWithRootQueryRow = TurnQueryRow & Readonly<{ executionMode: string | null; rootTaskId: string | null; error: string | null; leaseVersion: number }>
+
+type UnknownRootRow = Readonly<{ id: string; sessionId: string; turnId: string | null; rootTaskId: string | null;
+  failureReason: string | null; status: string; completedAt: Date | null; closedAt: Date | null; leaseOwner: string | null;
+  leaseExpiresAt: Date | null; nextAttemptAt: Date | null; attemptCount: number; result: unknown }>
+
+function exactUnknownRoot(root: UnknownRootRow | undefined, row: TurnWithRootQueryRow): boolean {
+  if (!root || root.id !== row.rootTaskId || root.sessionId !== row.sessionId || root.turnId !== row.id || root.rootTaskId !== root.id
+    || root.status !== "failed" || !root.completedAt || root.closedAt !== null || root.leaseOwner !== null
+    || root.leaseExpiresAt !== null || root.nextAttemptAt !== null || root.failureReason !== UNKNOWN_RESULT_FAILURE_REASON || root.attemptCount !== 1) return false
+  const result = root.result && typeof root.result === "object" && !Array.isArray(root.result) ? root.result as Record<string, unknown> : null
+  return Boolean(result && Object.keys(result).sort().join("\0") === ["errorCode", "status"].sort().join("\0")
+    && result.status === "failed" && result.errorCode === UNKNOWN_RESULT_FAILURE_REASON)
+}
 
 function hasObjectiveTaskGraphIntent(value: unknown): boolean {
   const input = value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null
   const intent = input?.intent
   return validate(TurnIntentSchema, intent) && !!intent && typeof intent === "object" && !Array.isArray(intent)
     && "kind" in intent && intent.kind === "objective_task_graph_execution"
+}
+
+function isOrdinaryObjectiveInput(value: unknown): boolean {
+  const input = value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null
+  return Boolean(input && Object.keys(input).every(key => ORDINARY_OBJECTIVE_INPUT_KEYS.has(key))
+    && typeof input.goal === "string" && Boolean(input.goal.trim())
+    && typeof input.clientMessageId === "string" && Boolean(input.clientMessageId.trim())
+    && Array.isArray(input.content) && input.content.length > 0 && hasObjectiveTaskGraphIntent(input))
 }
 
 function activeTurnProjection(row: TurnWithRootQueryRow | null, locationScope: ActiveTurnLocationScopeProjection | null) {
@@ -76,9 +102,9 @@ function currentRootWaitTarget(row: TurnWithRootQueryRow | null) {
   return { turn: turnDto(row), rootTaskId }
 }
 
-function currentRunningRootTarget(row: TurnWithRootQueryRow | null) {
+function currentObjectiveRootTarget(row: TurnWithRootQueryRow | null, status: "in_progress" | "queued") {
   const rootTaskId = row?.rootTaskId
-  if (row?.status !== "in_progress" || row.source !== "user" || row.executionMode !== "canonical_task_graph"
+  if (row?.status !== status || row.source !== "user" || row.executionMode !== "canonical_task_graph"
     || typeof rootTaskId !== "string" || rootTaskId.length < 1 || rootTaskId.length > MAX_ROOT_TASK_ID_LENGTH
     || rootTaskId.trim() !== rootTaskId || /[\u0000-\u001f\u007f]/.test(rootTaskId) || row.completedAt !== null
     || !hasObjectiveTaskGraphIntent(row.input)) return undefined
@@ -99,16 +125,34 @@ async function projectTurnPage(tx: Prisma.TransactionClient, rows: TurnWithRootQ
       id: { in: rootIds }, sessionId, session: { userId },
       role: "orchestrator", taskType: "root", parentTaskId: null, status: "failed",
       completedAt: { not: null }, closedAt: null, leaseOwner: null, leaseExpiresAt: null, nextAttemptAt: null,
-      failureReason: { in: [...MODEL_SETTINGS_RECOVERY_TAGS.keys()] },
+      failureReason: { in: [...MODEL_SETTINGS_RECOVERY_TAGS.keys(), UNKNOWN_RESULT_FAILURE_REASON] },
     },
-    select: { id: true, sessionId: true, turnId: true, rootTaskId: true, failureReason: true },
+    select: { id: true, sessionId: true, turnId: true, rootTaskId: true, failureReason: true, status: true,
+      completedAt: true, closedAt: true, leaseOwner: true, leaseExpiresAt: true, nextAttemptAt: true, attemptCount: true, result: true },
   })
   const rootsById = new Map(roots.map(root => [root.id, root]))
+  const unknownTargets = rows.flatMap(row => {
+    const rootId = terminalFailureRootId(row)
+    const root = rootId ? rootsById.get(rootId) : undefined
+    if (!root || row.error !== UNKNOWN_RESULT_FAILURE_REASON || !Number.isSafeInteger(row.leaseVersion) || row.leaseVersion < 1
+      || !exactUnknownRoot(root as UnknownRootRow | undefined, row) || row.source !== "user"
+      || row.executionMode !== "canonical_task_graph" || !isOrdinaryObjectiveInput(row.input)) return []
+    return [{ row, root }]
+  })
+  const verifiedTurnIds = unknownTargets.length ? await readProviderResultUnknownTurnIds(tx, {
+    userId, sessionId, targets: unknownTargets.map(({ row, root }) => ({ turnId: row.id, rootTaskId: root.id, leaseVersion: row.leaseVersion })),
+  }) : new Set<string>()
   return rows.map(row => {
     const projected = turnDto(row)
     const rootId = terminalFailureRootId(row)
     const root = rootId ? rootsById.get(rootId) : undefined
-    if (!root || root.sessionId !== row.sessionId || root.turnId !== row.id || root.rootTaskId !== rootId) return projected
+    if (!root || root.sessionId !== row.sessionId || root.turnId !== row.id || root.rootTaskId !== rootId
+      || root.status !== "failed" || !root.completedAt || root.closedAt !== null || root.leaseOwner !== null
+      || root.leaseExpiresAt !== null || root.nextAttemptAt !== null) return projected
+    if (row.error === UNKNOWN_RESULT_FAILURE_REASON && exactUnknownRoot(root as UnknownRootRow | undefined, row)
+      && verifiedTurnIds.has(row.id)) {
+      return turnDto({ ...row, providerResultUnknown: true })
+    }
     const modelSettingsRecovery = MODEL_SETTINGS_RECOVERY_TAGS.get(root.failureReason ?? "")
     return modelSettingsRecovery ? { ...projected, modelSettingsRecovery } : projected
   })
@@ -146,13 +190,14 @@ export async function GET(request: NextRequest, context: RouteContext) {
       const locationScope = canProjectLocationScope ? await readActiveTurnLocationScope(tx, {
         userId: auth.userId, sessionId, turnId: activeRow.id, rootTaskId: activeRow.rootTaskId,
       }) : null
-      return { turns, page: result.page, activeRow, locationScope }
+      const pausedRoot = await readPausedObjectiveRootProof(tx, auth.userId, sessionId, activeRow)
+      return { turns, page: result.page, activeRow, locationScope, pausedRoot }
     }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead }),
     db.agentInput.count({ where: { sessionId, userId: auth.userId, status: "accepted", delivery: "follow_up" } }),
   ])
   const activeProjection = activeTurnProjection(snapshot.activeRow, snapshot.locationScope)
   const currentRootWait = currentRootWaitTarget(snapshot.activeRow)
-  const currentRunningRoot = currentRunningRootTarget(snapshot.activeRow)
+  const currentRunningRoot = currentObjectiveRootTarget(snapshot.activeRow, "in_progress")
   return ok({
     schemaVersion,
     turns: snapshot.turns,
@@ -162,6 +207,7 @@ export async function GET(request: NextRequest, context: RouteContext) {
       activeTurn: activeProjection,
       ...(currentRootWait ? { currentRootWaitTarget: currentRootWait } : {}),
       ...(currentRunningRoot ? { currentRunningRootTarget: currentRunningRoot } : {}),
+      ...(snapshot.pausedRoot ? { currentPausedRootTarget: snapshot.pausedRoot } : {}),
       queuedInputCount,
     },
   })
