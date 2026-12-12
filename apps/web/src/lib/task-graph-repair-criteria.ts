@@ -1,10 +1,13 @@
 const VERIFICATION_SCHEMA = 'agent-harness.v2.task-graph-verification.v1'
+const WORKBENCH_VERIFICATION_SCHEMA = 'agent-harness.v2.task-graph-verification.v2'
 const CRITERION_ID = /^[a-z][a-z0-9._-]{0,63}$/
 
 type Criterion = { id: string; check: Record<string, unknown> }
 
 /** Maps a valid repair subset to safe positions in the target's ordered verification summary. */
-export function projectRepairTargetCheckIndexes(sourceValue: unknown, targetValue: unknown, relationValue: unknown): readonly number[] | null {
+export function projectRepairTargetCheckIndexes(
+  sourceValue: unknown, targetValue: unknown, relationValue: unknown, allowWorkbenchV2 = false,
+): readonly number[] | null {
   const source = record(sourceValue)
   const target = record(targetValue)
   const relation = record(relationValue)
@@ -12,8 +15,8 @@ export function projectRepairTargetCheckIndexes(sourceValue: unknown, targetValu
     || relation.nodeKey !== target.key || relation.taskId !== target.taskId || source.key === target.key
     || source.taskId === target.taskId) return null
   const ids = relation.criterionIds
-  const sourceCriteria = typedCriteria(source)
-  const targetCriteria = typedCriteria(target)
+  const sourceCriteria = typedCriteria(source, allowWorkbenchV2)
+  const targetCriteria = typedCriteria(target, allowWorkbenchV2)
   if (!criterionIds(ids) || !sourceCriteria || !targetCriteria || source.templateId !== target.templateId
     || sourceCriteria.length !== ids.length || !ids.every(id => sourceCriteria.some(item => item.id === id))) return null
   const targetIndexes = new Map(targetCriteria.map((item, index) => [item.id, index]))
@@ -25,12 +28,13 @@ export function projectRepairTargetCheckIndexes(sourceValue: unknown, targetValu
   return ids.map(id => targetIndexes.get(id)!).sort((left, right) => left - right)
 }
 
-function typedCriteria(node: Record<string, unknown>): Criterion[] | null {
+function typedCriteria(node: Record<string, unknown>, allowWorkbenchV2: boolean): Criterion[] | null {
   const role = node.templateId === 'scout' ? 'scout' : node.templateId === 'analyst' ? 'analyst' : null
   const contract = record(node.verification)
   if (node.verificationDisposition !== 'typed' || !role || !contract
     || !exactKeys(contract, 'criteria,role,schemaVersion') || contract.role !== role
-    || contract.schemaVersion !== VERIFICATION_SCHEMA || !denseArray(contract.criteria, 1, 8)) return null
+    || (contract.schemaVersion !== VERIFICATION_SCHEMA && !(allowWorkbenchV2 && contract.schemaVersion === WORKBENCH_VERIFICATION_SCHEMA))
+    || !denseArray(contract.criteria, 1, 8)) return null
   const criteria: Criterion[] = []
   for (const value of contract.criteria) {
     const item = record(value)
