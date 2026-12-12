@@ -15,6 +15,8 @@ import { ROOT_CHILD_STEP_BUDGET_ENABLED_ENV, readRootStepReservations } from "./
 import { rootBudgetWaitCandidateStepId } from "../subagents/root-budget-wait-protocol.js"
 import { turnJobId } from "./recovery-scanner-common.js"
 import { parseTurnJobPayload } from "./lease.js"
+import { sameRootBudgetWaitJsonSnapshot } from "./root-budget-wait-wake-store.js"
+import { toRepositoryJson } from "./turn-engine-types.js"
 
 const DATABASE_NAME = "applymate_agent_brain_ci"
 const fixturePath = fileURLToPath(new URL("../../queue/root-budget-wait-process-restart.fixture.mjs", import.meta.url))
@@ -1441,6 +1443,16 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
       else process.env.REDIS_URL = originalRedisUrl
     }
   })
+
+  it("round-trips model profile snapshots through PostgreSQL JSONB with key-order-independent equality", async () => {
+    const snapshot = toRepositoryJson({ provider: "fixture", model: "fixture-model", costClass: "low",
+      nested: { z: "last", alpha: "first" }, values: ["first", "second"] })
+    const result = await pool!.query<{ snapshot: unknown }>(`SELECT $1::jsonb AS "snapshot"`, [JSON.stringify(snapshot)])
+    expect(result.rows).toHaveLength(1)
+    expect(result.rows[0]?.snapshot).toEqual(snapshot)
+    expect(JSON.stringify(result.rows[0]?.snapshot)).not.toBe(JSON.stringify(snapshot))
+    expect(sameRootBudgetWaitJsonSnapshot(result.rows[0]?.snapshot, snapshot)).toBe(true)
+  }, 10_000)
 
   it("restarts at a durable Root Wait, runs the real child lifecycle, binds one candidate, and dispatches once", withRootChildStepBudgetEnabled(async () => {
     const suffix = randomUUID()
