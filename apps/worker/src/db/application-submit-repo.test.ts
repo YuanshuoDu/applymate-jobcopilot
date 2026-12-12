@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest"
 import { hashApprovalScope } from "@jobcopilot/agent-protocol"
-import { bindReviewedApplicationSubmissionMaterial, buildApplicationSubmissionManifest, hashAgentReceiptValue, hashApplicationSubmissionMaterial } from "@jobcopilot/shared"
+import { bindReviewedApplicationSubmissionMaterial, buildAgentSelectedJobMaterial, buildApplicationSubmissionManifest, hashAgentReceiptValue, hashApplicationSubmissionMaterial } from "@jobcopilot/shared"
 import type { Pool } from "pg"
 
 import { createApplicationSubmitRepository, type SubmissionAttempt } from "./application-submit-repo.js"
@@ -104,10 +104,23 @@ describe("application submit pg repository", () => {
   })
 })
 
+const selectedJob = {
+  id: identity.jobId, company: "Synthetic company", role: "Engineer", location: null, status: "saved", score: null,
+  url: "https://example.invalid/job", source: "synthetic", salary: null, description: "Synthetic description", keywords: "SQL",
+}
+const selectedResume = {
+  id: "resume-a", name: "Synthetic base", kind: "base", origin: "manual", isDefault: true,
+  content: { text: "Synthetic owner resume" }, createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-02T00:00:00.000Z",
+}
+const selectedPersonaFact = {
+  id: "fact-a", key: "language", category: "language", value: "English C1", source: "resume", sourceRef: "resume:language",
+  confidence: 0.98, allowedUses: ["cover_letter"],
+}
+const selectedMaterial = buildAgentSelectedJobMaterial({ job: selectedJob, baseResume: selectedResume, personaFacts: [selectedPersonaFact] })
 const source: SelectedJobReviewedArtifact = {
   sourceTurnId: "source-a", rootTaskId: "source-root", graphRevision: 7, jobId: identity.jobId,
   writerTaskId: "writer", reviewerTaskId: "reviewer", reviewerToolCallId: "review-call", version: 3, artifactId: "draft",
-  reviewHash: `sha256:${"a".repeat(64)}`, contentHash: `sha256:${"b".repeat(64)}`, sourceDigest: `sha256:${"c".repeat(64)}`,
+  reviewHash: `sha256:${"a".repeat(64)}`, contentHash: `sha256:${"b".repeat(64)}`, sourceDigest: selectedMaterial.preparation.sourceDigest,
   content: "Authoritative private draft.\nSecond line.",
 }
 const { content: privateContent, ...proof } = source
@@ -189,7 +202,15 @@ async function reviewedFixture(options: {
     if (sql.includes('FROM "agent_turns"')) return result([{ id: task.fillTurnId }])
     if (sql.includes('FROM "sub_agent_tasks"')) return result([{ id: "filler-a", attemptCount: 2 }])
     if (sql.includes('FROM "application_tasks"')) return result([task])
+    if (sql.includes('FROM "Job"') && sql.includes('WHERE "id" = $1 AND "userId" = $2')) {
+      return result(args[0] === identity.jobId && args[1] === identity.userId
+        ? [{ ...selectedJob, createdAt: new Date(selectedResume.createdAt), updatedAt: new Date(selectedResume.updatedAt) }] : [])
+    }
     if (sql.includes('FROM "Job"')) return result([{ id: task.jobId }])
+    if (sql.includes('FROM "Resume"')) return result(args[0] === identity.userId && args[1] === null
+      ? [{ ...selectedResume, createdAt: new Date(selectedResume.createdAt), updatedAt: new Date(selectedResume.updatedAt) }] : [])
+    if (sql.includes('FROM persona_facts')) return result(args[0] === identity.userId && args[1] === null && args[2] === "cover_letter"
+      ? [{ ...selectedPersonaFact, confidence: "0.98" }] : [])
     if (sql.includes('FROM "application_task_events"')) return result([browserEvent])
     if (sql.includes('FROM "agent_artifact"')) return result([artifact])
     if (sql.includes('FROM "submission_attempt"')) return result(attempt ? [attempt] : [])

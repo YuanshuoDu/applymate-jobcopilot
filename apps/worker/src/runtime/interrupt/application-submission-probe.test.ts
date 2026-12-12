@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const requestFence = vi.hoisted(() => vi.fn());
 const readTurnState = vi.hoisted(() => vi.fn());
 const appendFencedSubmitAudit = vi.hoisted(() => vi.fn().mockResolvedValue(undefined));
+const recordReviewedStop = vi.hoisted(() => vi.fn());
 vi.mock("../../queue/application-submit-fence.js", () => ({
   appendFencedSubmitAudit,
 }));
@@ -11,6 +12,7 @@ vi.mock("../../db/reviewed-application-submit-request-fence.js", () => ({
   withReviewedApplicationSubmitRequestFence: requestFence,
   readSubmissionTurnState: readTurnState,
 }));
+vi.mock("../../db/reviewed-application-submit-stop.js", () => ({ recordReviewedApplicationSubmitStop: recordReviewedStop }));
 
 import { acquireApplicationSubmissionStartFence, isApplicationSubmissionStopped, startApplicationSubmissionStopProbe } from "./application-submission-probe.js";
 
@@ -20,14 +22,16 @@ const scope = {
   workerTaskId: "worker_1", executionId: "execution_1",
 };
 
-function fakePool(turnStatus = "in_progress", interrupted = false, markerRowCount = 1, markerCommitFails = false) {
+function fakePool(turnStatus = "in_progress", interrupted = false, markerRowCount = 1, markerCommitFails = false, boundaryCommit: "COMMIT" | "ROLLBACK" | "throw" = "COMMIT") {
   readTurnState.mockResolvedValue({ sessionStatus: "running", turnStatus, interrupted });
   const clients: Array<{ role: "marker" | "boundary"; query: ReturnType<typeof vi.fn>; release: ReturnType<typeof vi.fn> }> = [];
   const connect = vi.fn(async () => {
     const role: "marker" | "boundary" = clients.length % 2 === 0 ? "marker" : "boundary";
     const query = vi.fn(async (sql: string) => {
       if (sql === "COMMIT" && role === "marker" && markerCommitFails) throw new Error("connection lost during marker commit");
-      if (["BEGIN", "COMMIT", "ROLLBACK"].includes(sql) || sql.includes("set_config")) return { rows: [], rowCount: 1 };
+      if (sql === "COMMIT" && role === "boundary" && boundaryCommit === "throw") throw new Error("connection lost during Stop commit");
+      if (sql === "COMMIT" && role === "boundary") return { rows: [], rowCount: 1, command: boundaryCommit };
+      if (["BEGIN", "COMMIT", "ROLLBACK"].includes(sql) || sql.includes("set_config")) return { rows: [], rowCount: 1, command: sql };
       if (sql.includes("UPDATE application_tasks")) return { rows: markerRowCount === 1 ? [{ id: "task_1" }] : [], rowCount: markerRowCount };
       if (sql.includes('FROM "agent_sessions"')) return { rows: [{ status: "running" }], rowCount: 1 };
       if (sql.includes('FROM "agent_turns"')) return { rows: [{ status: turnStatus }], rowCount: 1 };
@@ -49,10 +53,11 @@ function fakePool(turnStatus = "in_progress", interrupted = false, markerRowCoun
 beforeEach(() => {
   requestFence.mockImplementation(async (
     _client: unknown, _identity: unknown, _phase: unknown, expectedSourceTurnId: string | null | undefined,
-    work: () => Promise<unknown>,
-  ) => ({ kind: "current", value: await work(), sourceTurnId: expectedSourceTurnId ?? null }));
+    work: (sourceTurnId?: string) => Promise<unknown>,
+  ) => ({ kind: "current", value: await work(expectedSourceTurnId ?? undefined), sourceTurnId: expectedSourceTurnId ?? null }));
   readTurnState.mockResolvedValue({ sessionStatus: "running", turnStatus: "in_progress", interrupted: false });
   appendFencedSubmitAudit.mockClear();
+  recordReviewedStop.mockReset().mockResolvedValue(false);
 });
 afterEach(() => vi.useRealTimers());
 
@@ -179,6 +184,62 @@ describe("application submission Stop probe", () => {
     expect(clients[0]?.query).toHaveBeenCalledWith("COMMIT");
     expect(clients[1]?.query).toHaveBeenLastCalledWith("ROLLBACK");
     expect(clients[1]?.release).toHaveBeenCalledOnce();
+  });
+
+  it("commits the exact reviewed Stop witness before declining the held request", async () => {
+    const { pool, clients } = fakePool();
+    readTurnState.mockResolvedValueOnce({ sessionStatus: "running", turnStatus: "in_progress", interrupted: false })
+      .mockResolvedValueOnce({ sessionStatus: "running", turnStatus: "interrupted", interrupted: true });
+    requestFence.mockImplementationOnce(async (_client, _scope, _phase, _expected, work) => ({
+      kind: "current", value: await work(), sourceTurnId: "source-turn-1",
+    }));
+    recordReviewedStop.mockResolvedValueOnce(true);
+    const fence = await acquireApplicationSubmissionStartFence(pool, scope);
+    expect(fence.state).toBe("stopped");
+    expect(recordReviewedStop).toHaveBeenCalledExactlyOnceWith(clients[1], scope, "source-turn-1");
+    expect(clients[1]?.query).toHaveBeenLastCalledWith("COMMIT");
+    expect(clients[1]?.release).toHaveBeenCalledOnce();
+  });
+
+  it.each(["ROLLBACK", "throw"] as const)("keeps a %s Stop commit uncertain and never grants the request", async command => {
+    const { pool, clients } = fakePool("in_progress", false, 1, false, command);
+    readTurnState.mockResolvedValueOnce({ sessionStatus: "running", turnStatus: "in_progress", interrupted: false })
+      .mockResolvedValueOnce({ sessionStatus: "running", turnStatus: "interrupted", interrupted: true });
+    requestFence.mockImplementationOnce(async (_client, _scope, _phase, _expected, work) => ({
+      kind: "current", value: await work(), sourceTurnId: "source-turn-1",
+    }));
+    recordReviewedStop.mockResolvedValueOnce(true);
+    const fence = await acquireApplicationSubmissionStartFence(pool, scope);
+    expect(fence.state).toBe("uncertain");
+    expect(clients[1]?.query).toHaveBeenLastCalledWith("ROLLBACK");
+    expect(clients[1]?.release).toHaveBeenCalledWith(true);
+  });
+
+  it("does not persist a reviewed witness for an unproven Stop", async () => {
+    const { pool, clients } = fakePool();
+    readTurnState.mockResolvedValueOnce({ sessionStatus: "running", turnStatus: "in_progress", interrupted: false })
+      .mockResolvedValueOnce({ sessionStatus: "closed", turnStatus: "in_progress", interrupted: false });
+    requestFence.mockImplementationOnce(async (_client, _scope, _phase, _expected, work) => ({
+      kind: "current", value: await work(), sourceTurnId: "source-turn-1",
+    }));
+    const fence = await acquireApplicationSubmissionStartFence(pool, scope);
+    expect(fence.state).toBe("stopped");
+    expect(recordReviewedStop).toHaveBeenCalledOnce();
+    expect(clients[1]?.query).toHaveBeenLastCalledWith("ROLLBACK");
+  });
+
+  it("keeps a failed Stop witness write uncertain without releasing the request", async () => {
+    const { pool, clients } = fakePool();
+    readTurnState.mockResolvedValueOnce({ sessionStatus: "running", turnStatus: "in_progress", interrupted: false })
+      .mockResolvedValueOnce({ sessionStatus: "running", turnStatus: "interrupted", interrupted: true });
+    requestFence.mockImplementationOnce(async (_client, _scope, _phase, _expected, work) => ({
+      kind: "current", value: await work(), sourceTurnId: "source-turn-1",
+    }));
+    recordReviewedStop.mockRejectedValueOnce(new Error("receipt unavailable"));
+    const fence = await acquireApplicationSubmissionStartFence(pool, scope);
+    expect(fence.state).toBe("uncertain");
+    expect(clients[1]?.query).toHaveBeenLastCalledWith("ROLLBACK");
+    expect(clients[1]?.release).toHaveBeenCalledWith(true);
   });
 
   it("checks scoped session, Turn, and interruption state", async () => {

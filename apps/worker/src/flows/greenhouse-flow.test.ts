@@ -1,4 +1,8 @@
 import { describe, it, expect, vi } from "vitest";
+import { writeFile, rm } from "node:fs/promises";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { randomUUID } from "node:crypto";
 import { runGreenhouseFlow } from "./greenhouse-flow.js";
 import { detectFlow } from "./index.js";
 import type { Page } from "playwright-core";
@@ -141,6 +145,57 @@ describe("runGreenhouseFlow", () => {
     expect(fixture.page.fill).not.toHaveBeenCalled();
   });
 
+  it("arms only the exact reviewed text and approved PDF before clicking Greenhouse submit", async () => {
+    const bytes = Buffer.from("%PDF-1.7\nsynthetic approved resume");
+    const resumePath = join(tmpdir(), `applymate-reviewed-${randomUUID()}.pdf`);
+    await writeFile(resumePath, bytes);
+    try {
+      const fixture = reviewedSubmitPage(bytes.byteLength);
+      const approved = "Approved Unicode letter: Élodie.\nSecond line.";
+      const onBeforeSubmit = vi.fn().mockResolvedValue(true);
+      const ordinaryGuard = vi.fn().mockResolvedValue(true);
+      const result = await runGreenhouseFlow(fixture.page, {
+        jobId: "job-reviewed", applyUrl: "https://boards.greenhouse.io/acme/jobs/1",
+        persona: { coverLetter: "stale legacy text" }, jobTitle: "Engineer", jobCompany: "Acme",
+        resumePath, allowSubmit: true, beforeSubmit: ordinaryGuard,
+      }, { content: approved, signal: new AbortController().signal, onFilled: vi.fn(), onBeforeSubmit });
+
+      expect(result).toMatchObject({ status: "submitted" });
+      expect(onBeforeSubmit).toHaveBeenCalledExactlyOnceWith({
+        destination: { url: "https://boards.greenhouse.io/acme/apply", method: "POST" },
+        fieldName: "cover_letter", fieldValue: approved,
+        attachment: { fieldName: "resume", filename: "resume.pdf", mimeType: "application/pdf", bytes },
+      });
+      expect(fixture.coverField.fill).toHaveBeenCalledExactlyOnceWith(approved, { timeout: 1_000 });
+      expect(fixture.resumeField.setInputFiles).toHaveBeenCalledOnce();
+      const upload = fixture.resumeField.setInputFiles.mock.calls[0]?.[0] as { name: string; mimeType: string; buffer: Buffer };
+      expect(upload.name).toBe("resume.pdf");
+      expect(upload.mimeType).toBe("application/pdf");
+      expect(upload.buffer.equals(bytes)).toBe(true);
+      expect(onBeforeSubmit.mock.calls[0]?.[0].attachment?.bytes === upload.buffer).toBe(true);
+      expect(fixture.submitButton.click).toHaveBeenCalledOnce();
+      expect(ordinaryGuard).not.toHaveBeenCalled();
+      expect(JSON.stringify(result)).not.toContain(approved);
+    } finally { await rm(resumePath, { force: true }); }
+  });
+
+  it("does not click when the reviewed Greenhouse form cannot bind the exact PDF field", async () => {
+    const bytes = Buffer.from("%PDF-1.7\nsynthetic approved resume");
+    const resumePath = join(tmpdir(), `applymate-reviewed-${randomUUID()}.pdf`);
+    await writeFile(resumePath, bytes);
+    try {
+      const fixture = reviewedSubmitPage(bytes.byteLength, { resumeFieldCount: 2 });
+      const onBeforeSubmit = vi.fn().mockResolvedValue(true);
+      const result = await runGreenhouseFlow(fixture.page, {
+        jobId: "job-reviewed", applyUrl: "https://boards.greenhouse.io/acme/jobs/1",
+        persona: {}, jobTitle: "Engineer", jobCompany: "Acme", resumePath, allowSubmit: true,
+      }, { content: "Approved letter.", signal: new AbortController().signal, onFilled: vi.fn(), onBeforeSubmit });
+      expect(result.status).toBe("manual");
+      expect(onBeforeSubmit).not.toHaveBeenCalled();
+      expect(fixture.submitButton.click).not.toHaveBeenCalled();
+    } finally { await rm(resumePath, { force: true }); }
+  });
+
   it.each([
     { current: "Existing value" },
     { count: 2 },
@@ -179,6 +234,50 @@ function reviewedPage(options: { current?: string; count?: number; tagName?: str
   } as unknown as Page;
   return { page, field };
 }
+
+function reviewedSubmitPage(resumeSize: number, options: { resumeFieldCount?: number } = {}) {
+  const form = { action: "https://boards.greenhouse.io/acme/apply", method: "post", target: "", elements: [] };
+  const coverElement = {
+    tagName: "TEXTAREA", value: "", name: "cover_letter", disabled: false, readOnly: false,
+    maxLength: 2_000, matches: vi.fn(() => false), form, getAttribute: (name: string) => name === "name" ? "cover_letter" : null,
+  } as unknown as HTMLTextAreaElement;
+  const coverField = {
+    filter: vi.fn(() => coverField), count: vi.fn(async () => 1), isVisible: vi.fn(async () => true),
+    evaluate: vi.fn(async (run: (target: HTMLTextAreaElement, length: number) => unknown, length?: number) => run(coverElement, length as number)),
+    fill: vi.fn(async (value: string) => { coverElement.value = value; }), inputValue: vi.fn(async () => coverElement.value),
+  };
+  const resumeElement = { tagName: "INPUT", type: "file", name: "resume", disabled: false, multiple: false, form, files: [] as Array<{ name: string; type: string; size: number }> } as unknown as HTMLInputElement;
+  const resumeField = {
+    filter: vi.fn(() => resumeField), count: vi.fn(async () => options.resumeFieldCount ?? 1),
+    evaluate: vi.fn(async (run: (target: HTMLInputElement, submitter: unknown) => unknown, submitter?: unknown) => run(resumeElement, submitter)),
+    setInputFiles: vi.fn(async (file: { name: string; mimeType: string; buffer: Buffer }) => {
+      resumeElement.files = [{ name: file.name, type: file.mimeType, size: file.buffer.byteLength }] as unknown as FileList;
+    }),
+  };
+  const submitElement = {
+    tagName: "BUTTON", type: "submit", form, hasAttribute: () => false,
+    ownerDocument: { querySelector: () => null }, dispose: async () => undefined,
+  };
+  const submitButton = {
+    first: () => submitButton, count: vi.fn(async () => 1), isVisible: vi.fn(async () => true),
+    evaluate: vi.fn(async (run: (target: typeof submitElement) => unknown) => run(submitElement)),
+    elementHandle: vi.fn(async () => submitElement),
+    click: vi.fn(async () => undefined),
+  };
+  const empty = { first: () => empty, count: vi.fn(async () => 0), isVisible: vi.fn(async () => false), click: vi.fn() };
+  const page = {
+    url: () => "https://boards.greenhouse.io/acme/jobs/1", title: async () => "Application Submitted",
+    locator: vi.fn((selector: string) => selector === COVER_LETTER_TEST_SELECTOR ? coverField
+      : selector === RESUME_TEST_SELECTOR ? resumeField
+        : selector === 'button[type="submit"]' ? submitButton : empty),
+    fill: vi.fn(), type: vi.fn(), $$: vi.fn(async () => []),
+    waitForLoadState: vi.fn(async () => undefined),
+  } as unknown as Page;
+  return { page, coverField, resumeField, submitButton };
+}
+
+const COVER_LETTER_TEST_SELECTOR = "textarea[name*='cover' i], textarea[id*='cover' i], textarea[placeholder*='cover' i]";
+const RESUME_TEST_SELECTOR = "#resume, input[name*='resume' i][type='file'], input[type='file']";
 
 describe("detectFlow", () => {
   it("greenhouse URL detected", () => {
