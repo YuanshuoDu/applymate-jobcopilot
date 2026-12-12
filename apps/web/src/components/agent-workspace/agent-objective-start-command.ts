@@ -1,11 +1,21 @@
 import { schemaVersion } from "@jobcopilot/agent-protocol"
-import { normalizeAgentLocationAllowlist } from "@jobcopilot/shared/agent-location-normalization"
+import type { ObjectiveSponsorshipTargetCountry } from "@jobcopilot/shared/objective-sponsorship-target-country"
 import type { ObjectiveVerificationRequirements } from "@/lib/agent/control-plane/commands/types"
+import {
+  ObjectiveStartCommandError,
+  MAX_OBJECTIVE_START_DRAFT_BYTES,
+  normalizeAllowedLocationDraft,
+  parseObjectiveSponsorshipTargetCountryDraft,
+  validateObjectiveContextDraft,
+  type ObjectiveContextDraft,
+} from "./agent-objective-start-validation"
 
-export interface ObjectiveContextDraft {
-  readonly objective: string
-  readonly context: string
-}
+export {
+  ObjectiveStartCommandError,
+  normalizeAllowedLocationDraft,
+  validateObjectiveContextDraft,
+  type ObjectiveContextDraft,
+} from "./agent-objective-start-validation"
 
 export interface ObjectiveStartResult {
   readonly sessionId: string
@@ -18,52 +28,13 @@ export interface ObjectiveStartResult {
 
 interface ObjectiveStartAttempt extends ObjectiveContextDraft {
   readonly verificationRequirements?: ObjectiveVerificationRequirements
+  readonly sponsorshipTargetCountry?: ObjectiveSponsorshipTargetCountry
   readonly clientMessageId: string
 }
 
-export class ObjectiveStartCommandError extends Error {
-  readonly status: number
-  readonly code: string
-  readonly details: Readonly<Record<string, unknown>>
-
-  constructor(status: number, code: string, message: string, details: Readonly<Record<string, unknown>> = {}) {
-    super(message)
-    this.name = "ObjectiveStartCommandError"
-    this.status = status
-    this.code = code
-    this.details = details
-  }
-}
-
-const MAX_OBJECTIVE_BYTES = 2_000
-const MAX_CONTEXT_CHARACTERS = 20_000
 const MAX_IDENTIFIER_LENGTH = 256
-const MAX_LOCATION_DRAFT_BYTES = 2_000
 const LOCATION_REQUIREMENTS_SCHEMA_VERSION = "agent-harness.v2.objective-requirements.v2" as const
 const LOCATION_REQUIREMENT_ID = "candidate-location"
-
-export function validateObjectiveContextDraft(draft: ObjectiveContextDraft): ObjectiveContextDraft {
-  const objective = typeof draft.objective === "string" ? draft.objective.trim() : ""
-  const context = typeof draft.context === "string" ? draft.context : ""
-  if (!objective || new TextEncoder().encode(objective).byteLength > MAX_OBJECTIVE_BYTES) {
-    throw invalidInput("Objective must contain 1 to 2,000 UTF-8 bytes")
-  }
-  if (context.length > MAX_CONTEXT_CHARACTERS) {
-    throw invalidInput("Background context must be 20,000 characters or fewer")
-  }
-  return { objective, context }
-}
-
-export function normalizeAllowedLocationDraft(value: string): readonly string[] | undefined {
-  if (typeof value !== "string" || new TextEncoder().encode(value).byteLength > MAX_LOCATION_DRAFT_BYTES) {
-    throw invalidInput("Allowed locations must be 2,000 UTF-8 bytes or fewer")
-  }
-  if (value.trim() === "") return undefined
-  const entries = value.split(/\r?\n/).filter(entry => entry.trim() !== "")
-  const locations = normalizeAgentLocationAllowlist(entries)
-  if (!locations) throw invalidInput("Enter 1 to 8 allowed locations, each 128 UTF-8 bytes or fewer")
-  return locations
-}
 
 /** Coordinates explicit retries without creating a second Session or root. */
 export class AgentObjectiveStartCoordinator {
@@ -86,6 +57,7 @@ export class AgentObjectiveStartCoordinator {
     allowedLocationsDraft = "",
     existingRequirements?: ObjectiveVerificationRequirements,
     selectedSessionId?: string,
+    sponsorshipTargetCountryCode?: string,
   ): Promise<ObjectiveStartResult> {
     if (selectedSessionId !== undefined && !isIdentifier(selectedSessionId)) {
       return Promise.reject(invalidInput("Selected Session ID is invalid"))
@@ -101,7 +73,7 @@ export class AgentObjectiveStartCoordinator {
     let requirementsDraftKey: string
     try {
       requirementsDraftKey = JSON.stringify(existingRequirements ?? null) ?? ""
-      if (new TextEncoder().encode(requirementsDraftKey).byteLength > MAX_LOCATION_DRAFT_BYTES) {
+      if (new TextEncoder().encode(requirementsDraftKey).byteLength > MAX_OBJECTIVE_START_DRAFT_BYTES) {
         throw invalidInput("Objective verification requirements exceed the command limit")
       }
       const locations = normalizeAllowedLocationDraft(allowedLocationsDraft)
@@ -119,9 +91,15 @@ export class AgentObjectiveStartCoordinator {
       return Promise.reject(error)
     }
 
+    let sponsorshipTargetCountry: ObjectiveSponsorshipTargetCountry | undefined
+    if (sponsorshipTargetCountryCode !== undefined) {
+      sponsorshipTargetCountry = parseObjectiveSponsorshipTargetCountryDraft(sponsorshipTargetCountryCode)
+      if (!sponsorshipTargetCountry) return Promise.reject(invalidInput("Choose a supported ISO 3166-1 alpha-2 country"))
+    }
+
     const targetKey = selectedSessionId === undefined || (this.targetKey === "new-session" && selectedSessionId === this.sessionId)
       ? "new-session" : `session:${selectedSessionId}`
-    const identityKey = objectiveStartIdentity(targetKey, draft, verificationRequirements)
+    const identityKey = objectiveStartIdentity(targetKey, draft, verificationRequirements, sponsorshipTargetCountry)
     if (this.inFlight) {
       if (this.inFlightIdentityKey === identityKey) return this.inFlight
       return Promise.reject(new ObjectiveStartCommandError(
@@ -139,7 +117,7 @@ export class AgentObjectiveStartCoordinator {
     this.accepted = null
 
     if (!this.attempt || this.attemptIdentityKey !== identityKey) {
-      this.attempt = { ...draft, ...(verificationRequirements ? { verificationRequirements } : {}), clientMessageId: this.makeClientMessageId() }
+      this.attempt = { ...draft, ...(verificationRequirements ? { verificationRequirements } : {}), ...(sponsorshipTargetCountry ? { sponsorshipTargetCountry } : {}), clientMessageId: this.makeClientMessageId() }
       this.attemptIdentityKey = identityKey
     }
     const attempt = this.attempt
@@ -181,8 +159,11 @@ export class AgentObjectiveStartCoordinator {
   }
 }
 
-function objectiveStartIdentity(targetKey: string, draft: ObjectiveContextDraft, requirements?: ObjectiveVerificationRequirements): string {
-  return JSON.stringify([targetKey, draft.objective, draft.context, requirements ?? null])
+function objectiveStartIdentity(targetKey: string, draft: ObjectiveContextDraft, requirements?: ObjectiveVerificationRequirements,
+  sponsorshipTargetCountry?: ObjectiveSponsorshipTargetCountry): string {
+  const identity: unknown[] = [targetKey, draft.objective, draft.context, requirements ?? null]
+  if (sponsorshipTargetCountry) identity.push(sponsorshipTargetCountry)
+  return JSON.stringify(identity)
 }
 async function createObjectiveSession(attempt: ObjectiveStartAttempt, fetcher: typeof fetch): Promise<string> {
   const response = await fetcher("/api/agent/sessions", {
@@ -214,6 +195,7 @@ async function startAgentObjective(sessionId: string, attempt: ObjectiveStartAtt
       objective: attempt.objective,
       content: [{ type: "text", text: contentText }],
       ...(attempt.verificationRequirements ? { verificationRequirements: attempt.verificationRequirements } : {}),
+      ...(attempt.sponsorshipTargetCountry ? { sponsorshipTargetCountry: attempt.sponsorshipTargetCountry } : {}),
     }),
   })
   const body: unknown = await response.json().catch(() => null)
