@@ -6,11 +6,11 @@ import {
   type TaskGraphVerificationDisplayNode,
   type TaskGraphVerificationSummary,
 } from '@jobcopilot/agent-protocol'
-import { normalizeAgentLocationAllowlist } from '@jobcopilot/shared/agent-location-normalization'
 import { projectRepairTargetCheckIndexes } from './task-graph-repair-criteria'
+import { readWorkbenchTaskGraphSnapshot, WORKBENCH_TASK_GRAPH_READ_OPTIONS } from './task-graph-workbench-snapshot'
 import { objectiveTailorProgressHint, parseObjectiveTailorProgressSnapshot } from './agent/session/objective-tailor-progress-snapshot'
 
-export const WORKBENCH_TASK_GRAPH_READ_OPTIONS = Object.freeze({ normalizeWorkbenchScoutLocations: normalizeAgentLocationAllowlist })
+export { WORKBENCH_TASK_GRAPH_READ_OPTIONS }
 
 type PlanLedgerNode = PlanLedger['nodes'][number]
 export type PlanLedgerWithRepairTargetGoals = Omit<PlanLedger, 'nodes'> & {
@@ -188,7 +188,7 @@ export function redactTaskGraphTimelineContent(
   if (itemType !== 'task_graph') return existingRedactor(content)
   const objectiveProgress = parseObjectiveTailorProgressSnapshot(content)
   if (objectiveProgress) return { objectiveTailorProgressHint: objectiveTailorProgressHint(objectiveProgress) }
-  const snapshot = parseTaskGraphSnapshot(content, WORKBENCH_TASK_GRAPH_READ_OPTIONS)
+  const snapshot = readWorkbenchTaskGraphSnapshot(content)?.snapshot
   if (!snapshot) return null
   const normalized = {
     schemaVersion: TASK_GRAPH_SCHEMA_VERSION,

@@ -1,12 +1,11 @@
 import {
   AGENT_STREAM_SCHEMA_VERSION,
-  parseTaskGraphSnapshot,
   TASK_GRAPH_MAX_IDENTIFIER_LENGTH,
   TASK_GRAPH_SCHEMA_VERSION,
   type TaskGraphSnapshot,
 } from '@jobcopilot/agent-protocol'
 import { redactSensitiveText, redactSensitiveValue } from '@jobcopilot/shared'
-import { WORKBENCH_TASK_GRAPH_READ_OPTIONS } from '@/lib/task-graph-repair-display'
+import { readWorkbenchTaskGraphSnapshot } from '@/lib/task-graph-workbench-snapshot'
 import { projectFinalAnswerContent } from './final-answer-evidence-projection'
 import { isCanonicalTaskGraphSourceManifest } from './final-task-graph-source-detail'
 import { parseFinalTaskGraphSourceManifest } from './final-task-graph-source-manifest'
@@ -200,7 +199,7 @@ function taskGraphSnapshotFromEvent(eventType: string, payload: unknown, identit
     const node = isRecord(event) && typeof event.nodeKey === 'string' ? progress.nodes.find(candidate => candidate.key === event.nodeKey) : undefined
     return node?.taskId === identity.taskId ? { item, kind: 'lifecycle', revision: Number(payload.revision), hint: objectiveTailorProgressHint(progress) } : null
   }
-  const snapshot = parseTaskGraphSnapshot(item.content, WORKBENCH_TASK_GRAPH_READ_OPTIONS)
+  const snapshot = readWorkbenchTaskGraphSnapshot(item.content)?.snapshot
   if (!snapshot) return null
   if (proposal) return item.taskId === identity.taskId ? { item, snapshot } : null
 
