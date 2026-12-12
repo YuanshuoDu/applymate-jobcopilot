@@ -981,7 +981,11 @@ const SUBMISSION_ROUTE_STAGES = new Set([
   "continuation_started", "continuation_acknowledged", "continuation_uncertain", "fence_released",
   "request_failed_aborted", "request_failed_connection_refused", "request_failed_connection_reset",
   "request_failed_name_resolution", "request_failed_proxy", "request_failed_tls", "request_failed_blocked",
-  "request_failed_generic", "request_failed_network", "request_failed_unknown", "request_failed_other",
+  "request_failed_generic", "request_failed_connection_closed", "request_failed_connection_aborted",
+  "request_failed_connection_failed", "request_failed_connection_timed_out", "request_failed_timed_out",
+  "request_failed_network_changed", "request_failed_internet_disconnected", "request_failed_address_unreachable",
+  "request_failed_socket", "request_failed_empty_response", "request_failed_network", "request_failed_unknown",
+  "request_failed_other",
 ]);
 function submissionRouteStageDiagnostics(child: Pick<Child, "lines"> | undefined): string[] {
   const stages = (child?.lines ?? []).filter(line => line.startsWith(SUBMISSION_ROUTE_STAGE_PREFIX))

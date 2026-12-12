@@ -5,7 +5,11 @@ export type ApplicationSubmissionRouteStage =
   | "start_fence_ready" | "start_fence_stopped" | "start_fence_inactive" | "start_fence_uncertain" | "start_fence_threw"
   | "continuation_started" | "continuation_acknowledged" | "continuation_uncertain" | "fence_released"
   | "request_failed_aborted" | "request_failed_connection_refused" | "request_failed_connection_reset"
-  | "request_failed_name_resolution" | "request_failed_proxy" | "request_failed_tls" | "request_failed_blocked"
+  | "request_failed_connection_closed" | "request_failed_connection_aborted" | "request_failed_connection_failed"
+  | "request_failed_connection_timed_out" | "request_failed_timed_out" | "request_failed_network_changed"
+  | "request_failed_internet_disconnected" | "request_failed_address_unreachable" | "request_failed_socket"
+  | "request_failed_empty_response" | "request_failed_name_resolution" | "request_failed_proxy"
+  | "request_failed_tls" | "request_failed_blocked"
   | "request_failed_generic" | "request_failed_network" | "request_failed_unknown" | "request_failed_other";
 
 const ROUTE_CONTINUATION_ACK_TIMEOUT_MS = 8_000;
@@ -50,10 +54,20 @@ function requestFailureStage(errorText: string | null | undefined): ApplicationS
   if (errorText === "net::ERR_FAILED") return "request_failed_generic";
   if (errorText === "net::ERR_CONNECTION_REFUSED") return "request_failed_connection_refused";
   if (errorText === "net::ERR_CONNECTION_RESET") return "request_failed_connection_reset";
+  if (errorText === "net::ERR_CONNECTION_CLOSED") return "request_failed_connection_closed";
+  if (errorText === "net::ERR_CONNECTION_ABORTED") return "request_failed_connection_aborted";
+  if (errorText === "net::ERR_CONNECTION_FAILED") return "request_failed_connection_failed";
+  if (errorText === "net::ERR_CONNECTION_TIMED_OUT") return "request_failed_connection_timed_out";
+  if (errorText === "net::ERR_TIMED_OUT") return "request_failed_timed_out";
+  if (errorText === "net::ERR_NETWORK_CHANGED") return "request_failed_network_changed";
+  if (errorText === "net::ERR_INTERNET_DISCONNECTED") return "request_failed_internet_disconnected";
+  if (errorText === "net::ERR_ADDRESS_UNREACHABLE") return "request_failed_address_unreachable";
+  if (errorText === "net::ERR_SOCKET_NOT_CONNECTED" || errorText === "net::ERR_SOCKET_IS_NOT_CONNECTED") return "request_failed_socket";
+  if (errorText === "net::ERR_EMPTY_RESPONSE") return "request_failed_empty_response";
   if (errorText.startsWith("net::ERR_NAME") || errorText.startsWith("net::ERR_DNS")) return "request_failed_name_resolution";
   if (errorText.startsWith("net::ERR_PROXY") || errorText.startsWith("net::ERR_TUNNEL")) return "request_failed_proxy";
   if (errorText.startsWith("net::ERR_CERT") || errorText.startsWith("net::ERR_SSL")) return "request_failed_tls";
-  if (errorText.startsWith("net::ERR_BLOCKED")) return "request_failed_blocked";
+  if (errorText.startsWith("net::ERR_BLOCKED") || errorText === "net::ERR_NETWORK_ACCESS_DENIED") return "request_failed_blocked";
   if (errorText.startsWith("net::ERR_CONNECTION")) return "request_failed_connection_reset";
   if (errorText.startsWith("net::ERR_")) return "request_failed_network";
   return "request_failed_other";

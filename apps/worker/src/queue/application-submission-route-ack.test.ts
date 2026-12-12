@@ -56,23 +56,32 @@ describe("application submission route acknowledgement", () => {
     expect(page.listenerCount("close")).toBe(0);
   });
 
-  it("distinguishes Chromium's generic failure from other unlisted network errors", () => {
+  it("reports only fixed categories for known Chromium network failures", () => {
     vi.stubEnv("APPLICATION_TASK_FULL_LOOP_STAGE_OBSERVER_TEST", "true");
-    const page = new EventEmitter();
-    const target = { failure: () => ({ errorText: "net::ERR_FAILED" }) } as unknown as Request;
-    const observe = vi.fn();
-    observeSubmissionRequestFailure(page as unknown as Page, target, observe);
-    page.emit("requestfailed", target);
-    expect(observe).toHaveBeenCalledExactlyOnceWith("request_failed_generic");
-    expect(JSON.stringify(observe.mock.calls)).not.toContain("ERR_FAILED");
-
-    const unknownPage = new EventEmitter();
-    const unknown = { failure: () => ({ errorText: "net::ERR_UNLISTED_TEST" }) } as unknown as Request;
-    const observeUnknown = vi.fn();
-    observeSubmissionRequestFailure(unknownPage as unknown as Page, unknown, observeUnknown);
-    unknownPage.emit("requestfailed", unknown);
-    expect(observeUnknown).toHaveBeenCalledExactlyOnceWith("request_failed_network");
-    expect(JSON.stringify(observeUnknown.mock.calls)).not.toContain("UNLISTED_TEST");
+    const cases = [
+      ["net::ERR_FAILED", "request_failed_generic"],
+      ["net::ERR_CONNECTION_CLOSED", "request_failed_connection_closed"],
+      ["net::ERR_CONNECTION_ABORTED", "request_failed_connection_aborted"],
+      ["net::ERR_CONNECTION_FAILED", "request_failed_connection_failed"],
+      ["net::ERR_CONNECTION_TIMED_OUT", "request_failed_connection_timed_out"],
+      ["net::ERR_TIMED_OUT", "request_failed_timed_out"],
+      ["net::ERR_NETWORK_CHANGED", "request_failed_network_changed"],
+      ["net::ERR_INTERNET_DISCONNECTED", "request_failed_internet_disconnected"],
+      ["net::ERR_ADDRESS_UNREACHABLE", "request_failed_address_unreachable"],
+      ["net::ERR_SOCKET_NOT_CONNECTED", "request_failed_socket"],
+      ["net::ERR_EMPTY_RESPONSE", "request_failed_empty_response"],
+      ["net::ERR_NETWORK_ACCESS_DENIED", "request_failed_blocked"],
+      ["net::ERR_UNLISTED_TEST", "request_failed_network"],
+    ] as const;
+    for (const [errorText, expected] of cases) {
+      const page = new EventEmitter();
+      const target = { failure: () => ({ errorText }) } as unknown as Request;
+      const observe = vi.fn();
+      observeSubmissionRequestFailure(page as unknown as Page, target, observe);
+      page.emit("requestfailed", target);
+      expect(observe).toHaveBeenCalledExactlyOnceWith(expected);
+      expect(JSON.stringify(observe.mock.calls)).not.toContain(errorText.slice("net::ERR_".length));
+    }
   });
 
   it("does not register request diagnostics when the guarded observer is disabled", () => {
