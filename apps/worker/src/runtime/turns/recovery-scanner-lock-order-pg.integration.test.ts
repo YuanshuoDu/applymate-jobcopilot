@@ -95,7 +95,8 @@ describeWithPostgres("Turn dispatch and claim lock order on disposable PostgreSQ
       await client.query(`CREATE TABLE "agent_outbox" (
         "id" text PRIMARY KEY, "topic" text NOT NULL, "aggregateId" text NOT NULL,
         "idempotencyKey" text NOT NULL UNIQUE, "payload" jsonb NOT NULL,
-        "publishedAt" timestamptz, "lastError" text, "attemptCount" integer NOT NULL DEFAULT 0
+        "publishedAt" timestamptz, "lastError" text, "attemptCount" integer NOT NULL DEFAULT 0,
+        "createdAt" timestamptz NOT NULL DEFAULT now()
       )`)
     } finally {
       client.release()
