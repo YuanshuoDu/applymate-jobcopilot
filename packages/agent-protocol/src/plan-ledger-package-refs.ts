@@ -1,6 +1,7 @@
 import { parsePersistedTaskGraphNode, readPersistedTaskGraphVerificationSelectors } from './plan-ledger-task-graph-metadata.js'
 import { isStrictNativeTaskGraphNode } from './plan-ledger-native-metadata.js'
 import type { TaskGraphSnapshotNode } from './plan-ledger.js'
+import type { WorkbenchTaskGraphReadOptions } from './plan-ledger-workbench-location-check.js'
 
 export const PLAN_LEDGER_MAX_PERSISTED_NODES = 11
 export const PLAN_LEDGER_MAX_SNAPSHOT_BYTES = 40_000
@@ -14,18 +15,18 @@ const SPECIALIZED_KEYS = 'dependsOn,depth,goal,key,successCriteria,taskId,templa
 const EXECUTE_KEYS = 'dependsOn,depth,goal,key,packageRefs,successCriteria,taskId,templateId,verificationDisposition'
 
 /** Parses bounded stored nodes, validating private package partitions before metadata is stripped. */
-export function parsePlanLedgerTaskGraphSnapshotNodes(value: unknown): TaskGraphSnapshotNode[] | null {
-  try { return parseTaskGraphSnapshotNodes(value) } catch { return null }
+export function parsePlanLedgerTaskGraphSnapshotNodes(value: unknown, workbench?: WorkbenchTaskGraphReadOptions): TaskGraphSnapshotNode[] | null {
+  try { return parseTaskGraphSnapshotNodes(value, workbench) } catch { return null }
 }
 
-function parseTaskGraphSnapshotNodes(value: unknown): TaskGraphSnapshotNode[] | null {
+function parseTaskGraphSnapshotNodes(value: unknown, workbench?: WorkbenchTaskGraphReadOptions): TaskGraphSnapshotNode[] | null {
   if (!strictDense(value, PLAN_LEDGER_MAX_PERSISTED_NODES)) return null
   const nodes: TaskGraphSnapshotNode[] = [], normalizedNodes: unknown[] = [], keys = new Set<string>(), ids = new Set<string>(), packageRefs: string[] = []
   const executePartitions: string[][] = []
   for (const raw of value) {
     const normalized = normalizeScheduledNode(raw)
     if (!normalized) return null
-    const native = isStrictNativeTaskGraphNode(raw), node = parsePersistedTaskGraphNode(normalized.value)
+    const native = isStrictNativeTaskGraphNode(raw), node = parsePersistedTaskGraphNode(normalized.value, workbench)
     const goalLength = native ? 4_000 : MAX_GOAL_LENGTH, criteriaCount = native ? 32 : MAX_SUCCESS_CRITERIA
     const criterionLength = native ? 1_000 : MAX_CRITERION_LENGTH
     if (!node || !text(node.key, 128) || !text(node.templateId, 128) || !text(node.goal, goalLength)
@@ -45,21 +46,21 @@ function parseTaskGraphSnapshotNodes(value: unknown): TaskGraphSnapshotNode[] | 
   if (executePartitions.length > 3 || executePartitions.length > 1 && executePartitions.some(refs => refs.length === 0)
     || packageRefs.length > MAX_PACKAGE_REFS || new Set(packageRefs).size !== packageRefs.length
     || nodes.some(node => node.dependsOn.some(key => !keys.has(key))) || !acyclic(nodes)
-    || !validateUnionDependencies(normalizedNodes, nodes)) return null
+    || !validateUnionDependencies(normalizedNodes, nodes, workbench)) return null
   return nodes
 }
 
-function validateUnionDependencies(values: readonly unknown[], nodes: readonly TaskGraphSnapshotNode[]): boolean {
+function validateUnionDependencies(values: readonly unknown[], nodes: readonly TaskGraphSnapshotNode[], workbench?: WorkbenchTaskGraphReadOptions): boolean {
   try {
     const byKey = new Map(nodes.map(node => [node.key, node] as const)), rawByKey = new Map<string, unknown>()
     values.forEach((value, index) => rawByKey.set(nodes[index]!.key, value))
     for (let index = 0; index < values.length; index++) {
-      const info = readPersistedTaskGraphVerificationSelectors(values[index])
+      const info = readPersistedTaskGraphVerificationSelectors(values[index], workbench)
       if (info === null || info?.dependencyNodeKeys.length && info.role !== 'analyst') return false
       if (!info?.dependencyNodeKeys.length) continue
       const node = nodes[index]!
       for (const key of info.dependencyNodeKeys) {
-        const source = byKey.get(key), sourceInfo = readPersistedTaskGraphVerificationSelectors(rawByKey.get(key))
+        const source = byKey.get(key), sourceInfo = readPersistedTaskGraphVerificationSelectors(rawByKey.get(key), workbench)
         if (!source || key === node.key || !node.dependsOn.includes(key) || source.templateId !== 'scout' || sourceInfo?.role !== 'scout') return false
       }
     }
