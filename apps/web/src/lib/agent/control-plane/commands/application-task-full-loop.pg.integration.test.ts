@@ -968,12 +968,127 @@ function childSummary(child: Child) {
 function fixtureStatsSummary(stats: FixtureStats) {
   return {
     submitCount: stats.submitCount,
+    deniedBrowserWrites: smallCount(stats.deniedBrowserWriteCount),
+    browserWrites: stats.reviewedBrowserWritesSealed ? "sealed" : "unsealed",
     blockedCount: stats.blocked.length,
     requestCount: stats.requests.length,
     browserTrace: stats.browserTrace,
     browserProgress: stats.browserProgress,
   }
 }
+
+type GateReceiverScenarioState = Readonly<{
+  parkedStarted: boolean
+  parkedCompleted: boolean
+  multipartStarted: boolean
+  multipartCompleted: boolean
+  contained: boolean
+  priorClosedEvidence: boolean
+}>
+type GateReceiverPlan = "replace_sealed" | "standalone_fresh" | "unsafe"
+type SealedMultipartReceiverEvidence = Readonly<{
+  state: "sealed_exact"
+  submitCount: "zero"
+  deniedWrites: "one"
+  requestCount: "one"
+  acceptedCount: "one"
+  receiptCount: "one"
+  blockedCount: "zero"
+}>
+type ClosedMultipartReceiverEvidence = SealedMultipartReceiverEvidence & Readonly<{ processExit: "graceful" }>
+
+function isFreshGateReceiver(stats: FixtureStats): boolean {
+  return stats.reviewedBrowserWritesSealed === false
+    && smallCount(stats.submitCount) === "zero"
+    && smallCount(stats.reviewedGetCount) === "zero"
+    && smallCount(stats.reviewedMaterialExactCount) === "zero"
+    && smallCount(stats.reviewedSubmitCount) === "zero"
+    && smallCount(stats.reviewedSuccessGetCount) === "zero"
+    && smallCount(stats.reviewedSuccessSubmitCount) === "zero"
+    && smallCount(stats.deniedBrowserWriteCount) === "zero"
+    && smallCount(stats.reviewedReceiverRequestCount) === "zero"
+    && smallCount(stats.reviewedReceiverAcceptedCount) === "zero"
+    && smallCount(stats.reviewedReceiverReceiptCount) === "zero"
+    && Array.isArray(stats.blocked) && stats.blocked.length === 0
+    && Array.isArray(stats.requests) && stats.requests.length === 0
+    && Array.isArray(stats.browserTrace) && stats.browserTrace.length === 0
+    && Array.isArray(stats.browserProgress) && stats.browserProgress.length === 0
+}
+
+function projectSealedMultipartReceiverEvidence(stats: FixtureStats): SealedMultipartReceiverEvidence | null {
+  if (stats.reviewedBrowserWritesSealed !== true
+    || smallCount(stats.submitCount) !== "zero"
+    || smallCount(stats.deniedBrowserWriteCount) !== "one"
+    || smallCount(stats.reviewedReceiverRequestCount) !== "one"
+    || smallCount(stats.reviewedReceiverAcceptedCount) !== "one"
+    || smallCount(stats.reviewedReceiverReceiptCount) !== "one"
+    || smallCount(stats.reviewedSubmitCount) !== "zero"
+    || smallCount(stats.reviewedSuccessSubmitCount) !== "zero"
+    || !Array.isArray(stats.blocked) || stats.blocked.length !== 0) return null
+  return { state: "sealed_exact", submitCount: "zero", deniedWrites: "one", requestCount: "one",
+    acceptedCount: "one", receiptCount: "one", blockedCount: "zero" }
+}
+
+function classifyGateReceiverPlan(state: GateReceiverScenarioState, stats: FixtureStats): GateReceiverPlan {
+  const fullSequence = state.parkedStarted && state.parkedCompleted && state.multipartStarted && state.multipartCompleted
+  if (fullSequence && state.contained && !state.priorClosedEvidence
+    && projectSealedMultipartReceiverEvidence(stats) !== null) return "replace_sealed"
+  const standalone = !state.parkedStarted && !state.parkedCompleted && !state.multipartStarted && !state.multipartCompleted
+    && !state.contained && !state.priorClosedEvidence
+  return standalone && isFreshGateReceiver(stats) ? "standalone_fresh" : "unsafe"
+}
+
+function isGateSubmissionReceiverSealed(stats: FixtureStats): boolean {
+  return stats.reviewedBrowserWritesSealed === true
+    && smallCount(stats.submitCount) === "one"
+    && smallCount(stats.deniedBrowserWriteCount) === "one"
+    && smallCount(stats.reviewedSubmitCount) === "zero"
+    && smallCount(stats.reviewedSuccessSubmitCount) === "zero"
+    && smallCount(stats.reviewedReceiverRequestCount) === "zero"
+    && smallCount(stats.reviewedReceiverAcceptedCount) === "zero"
+    && smallCount(stats.reviewedReceiverReceiptCount) === "zero"
+    && Array.isArray(stats.blocked) && stats.blocked.length === 0
+}
+
+describe("Gate receiver isolation planning", () => {
+  const freshStats = (): FixtureStats => ({
+    submitCount: 0, reviewedGetCount: 0, reviewedMaterialExactCount: 0, reviewedSubmitCount: 0,
+    reviewedSuccessGetCount: 0, reviewedSuccessSubmitCount: 0, reviewedBrowserWritesSealed: false,
+    deniedBrowserWriteCount: 0, reviewedReceiverRequestCount: 0, reviewedReceiverAcceptedCount: 0,
+    reviewedReceiverReceiptCount: 0, blocked: [], requests: [], browserTrace: [], browserProgress: [],
+  })
+  const fullSequence: GateReceiverScenarioState = { parkedStarted: true, parkedCompleted: true,
+    multipartStarted: true, multipartCompleted: true, contained: true, priorClosedEvidence: false }
+
+  it("replaces only the completed, sealed multipart receiver after exact readback", () => {
+    const stats = { ...freshStats(), reviewedBrowserWritesSealed: true, deniedBrowserWriteCount: 1,
+      reviewedReceiverRequestCount: 1, reviewedReceiverAcceptedCount: 1, reviewedReceiverReceiptCount: 1 }
+    expect(classifyGateReceiverPlan(fullSequence, stats)).toBe("replace_sealed")
+    expect(projectSealedMultipartReceiverEvidence(stats)).toEqual({ state: "sealed_exact", submitCount: "zero",
+      deniedWrites: "one", requestCount: "one", acceptedCount: "one", receiptCount: "one", blockedCount: "zero" })
+  })
+
+  it("allows Gate alone only on a truly fresh unsealed receiver", () => {
+    expect(classifyGateReceiverPlan({ parkedStarted: false, parkedCompleted: false, multipartStarted: false,
+      multipartCompleted: false, contained: false, priorClosedEvidence: false }, freshStats())).toBe("standalone_fresh")
+  })
+
+  it("rejects partial, previously closed, or drifted protected sequences", () => {
+    const sealed = { ...freshStats(), reviewedBrowserWritesSealed: true, deniedBrowserWriteCount: 1,
+      reviewedReceiverRequestCount: 1, reviewedReceiverAcceptedCount: 1, reviewedReceiverReceiptCount: 1 }
+    expect(classifyGateReceiverPlan({ ...fullSequence, multipartCompleted: false }, sealed)).toBe("unsafe")
+    expect(classifyGateReceiverPlan({ ...fullSequence, priorClosedEvidence: true }, sealed)).toBe("unsafe")
+    expect(classifyGateReceiverPlan(fullSequence, { ...sealed, reviewedReceiverReceiptCount: 0 })).toBe("unsafe")
+    expect(classifyGateReceiverPlan({ ...fullSequence, contained: false }, sealed)).toBe("unsafe")
+  })
+
+  it("requires Gate's own single submit and denied-write containment witness", () => {
+    const stats = { ...freshStats(), submitCount: 1, reviewedBrowserWritesSealed: true, deniedBrowserWriteCount: 1 }
+    expect(isGateSubmissionReceiverSealed(stats)).toBe(true)
+    expect(isGateSubmissionReceiverSealed({ ...stats, deniedBrowserWriteCount: 0 })).toBe(false)
+    expect(isGateSubmissionReceiverSealed({ ...stats, reviewedReceiverRequestCount: 1 })).toBe(false)
+  })
+})
 
 const SUBMISSION_ROUTE_STAGE_PREFIX = "APPLICATION_SUBMISSION_ROUTE_STAGE ";
 const SUBMISSION_ROUTE_STAGES = new Set([
@@ -6507,6 +6622,12 @@ async function assertNoReviewedSubmit(sessionId: string, applicationTaskId: stri
 
 describeWithServices("ApplicationTask production full-loop PostgreSQL integration", () => {
   let parkedApplyQueueHandoff: ParkedApplyQueueHandoff = "not_run"
+  let parkedScenarioStarted = false
+  let parkedScenarioCompleted = false
+  let multipartScenarioStarted = false
+  let multipartScenarioCompleted = false
+  let closedMultipartReceiverEvidence: ClosedMultipartReceiverEvidence | null = null
+  let reviewedBrowserContained = false
 
   beforeAll(async () => {
     // This fixture creates a TaskGraph-bound fill; exercise the matching production PATCH route.
@@ -6556,6 +6677,46 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     if (cleanupError) throw cleanupError
   }, 60_000)
 
+  async function prepareIsolatedGateReceiver() {
+    const children = [...new Set([worker, activeRecoveryWorker].filter((child): child is Child => child !== undefined))]
+    for (const child of children) {
+      await stopFixture(child, { requireGraceful: true })
+      if (child.exitCode !== 0 || child.signalCode !== null) throw new Error("gate_predecessor_worker_join_unconfirmed")
+    }
+    worker = undefined
+    activeRecoveryWorker = undefined
+
+    const queues = [applyQueue, turnQueue, subagentQueue]
+    if (queues.some(queue => !queue)) throw new Error("gate_predecessor_queues_unavailable")
+    const pendingCounts = await Promise.all(queues.map(queue => queue!.getJobs(
+      ["waiting", "active", "delayed", "paused", "waiting-children", "prioritized"], 0, -1).then(jobs => jobs.length)))
+    if (pendingCounts.some(count => count !== 0)) throw new Error("gate_predecessor_queue_not_idle")
+
+    const stats = await requestFixtureStats()
+    const plan = classifyGateReceiverPlan({ parkedStarted: parkedScenarioStarted, parkedCompleted: parkedScenarioCompleted,
+      multipartStarted: multipartScenarioStarted, multipartCompleted: multipartScenarioCompleted,
+      contained: reviewedBrowserContained, priorClosedEvidence: closedMultipartReceiverEvidence !== null }, stats)
+    if (plan === "unsafe") throw new Error("gate_receiver_transition_unproven")
+    if (plan === "standalone_fresh") return
+
+    const evidence = projectSealedMultipartReceiverEvidence(stats)
+    const previousSite = site
+    if (!evidence || !previousSite || !siteReady || exited(previousSite)) throw new Error("gate_sealed_receiver_readback_unconfirmed")
+    siteReady = false
+    await stopFixture(previousSite, { requireGraceful: true })
+    if (previousSite.exitCode !== 0 || previousSite.signalCode !== null) throw new Error("gate_sealed_receiver_join_unconfirmed")
+    closedMultipartReceiverEvidence = { ...evidence, processExit: "graceful" }
+    site = undefined
+
+    const replacement = spawnFixture("site")
+    site = replacement
+    await waitLine(replacement, "FIXTURE_READY", 30_000)
+    if (exited(replacement)) throw new Error("gate_receiver_replacement_exited")
+    siteReady = true
+    reviewedBrowserContained = false
+    if (!isFreshGateReceiver(await requestFixtureStats())) throw new Error("gate_receiver_replacement_not_empty")
+  }
+
   // The real Apply queue is shared by this disposable fixture; prove its parked lane before prior scenarios enqueue work.
   it("holds, submits and atomically settles one original parked Workbench Fill", runParkedSettledOriginalScenario, 300_000)
   // This queue-sensitive control runs before the other scenarios can enqueue unrelated apply work.
@@ -6589,16 +6750,9 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       process.stderr.write(`APPLICATION_TASK_FULL_LOOP_FAILURE ${JSON.stringify(snapshot)}\n`)
     })
     checkTlsAndIsolation()
-    if (activeRecoveryWorker) {
-      const recoveryWorker = activeRecoveryWorker
-      await stopFixture(recoveryWorker, { requireGraceful: true })
-      if (worker === recoveryWorker) worker = undefined
-      activeRecoveryWorker = undefined
-    }
-    if (!worker || exited(worker)) {
-      worker = spawnFixture("worker")
-      await waitLine(worker, "WORKER_READY", 90_000)
-    }
+    await prepareIsolatedGateReceiver()
+    worker = spawnFixture("worker")
+    await waitLine(worker, "WORKER_READY", 90_000)
     const [{ db }, { runGate }, { AgentCommandService }, { formAnswerKeyForSelector }] = await Promise.all([
       import("@/lib/db"), import("@/lib/agent/stages/gate"),
       import("@/lib/agent/control-plane/commands/agent-command-service"),
@@ -6942,7 +7096,13 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       expect(terminalAttemptsMade).toBeGreaterThanOrEqual(terminalAttempts)
     }
     expect(redeliveryEvent.jobId).toBe(workerTaskId)
-    expect((await requestFixtureStats()).submitCount).toBe(1)
+    const beforeContainment = await requestFixtureStats()
+    expect(beforeContainment.submitCount).toBe(1)
+    expect(beforeContainment).toMatchObject({ reviewedBrowserWritesSealed: false, deniedBrowserWriteCount: 0,
+      reviewedSubmitCount: 0, reviewedSuccessSubmitCount: 0, reviewedReceiverRequestCount: 0,
+      reviewedReceiverAcceptedCount: 0, reviewedReceiverReceiptCount: 0, blocked: [] })
+    await witnessBrowserContainment()
+    expect(isGateSubmissionReceiverSealed(await requestFixtureStats())).toBe(true)
   }, 300_000)
 
   async function witnessReviewedFill(label: ReviewedFillLabel,
@@ -8709,7 +8869,6 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     if (failure) throw failure
   }, 300_000)
 
-  let reviewedBrowserContained = false
   async function witnessBrowserContainment() {
     if (!site?.stdin) throw new Error("reviewed_browser_containment_site_unavailable")
     const before = await requestFixtureStats()
@@ -8749,9 +8908,16 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       expect(previousWorker.exitCode).toBe(0)
     }
     const previousSite = site, previousSiteStats = await requestFixtureStats()
-    if (!previousSite || !siteReady || exited(previousSite) || previousSiteStats.reviewedReceiverRequestCount !== 1
-      || previousSiteStats.reviewedReceiverAcceptedCount !== 1 || previousSiteStats.reviewedReceiverReceiptCount !== 1) {
+    const multipartEvidence = closedMultipartReceiverEvidence
+    if (!previousSite || !siteReady || exited(previousSite) || !multipartEvidence
+      || multipartEvidence.processExit !== "graceful" || multipartEvidence.state !== "sealed_exact"
+      || multipartEvidence.requestCount !== "one" || multipartEvidence.acceptedCount !== "one"
+      || multipartEvidence.receiptCount !== "one" || multipartEvidence.deniedWrites !== "one"
+      || multipartEvidence.submitCount !== "zero" || multipartEvidence.blockedCount !== "zero") {
       throw new Error("reviewed_multipart_spent_receiver_unconfirmed")
+    }
+    if (!reviewedBrowserContained || !isGateSubmissionReceiverSealed(previousSiteStats)) {
+      throw new Error("gate_sealed_receiver_not_confirmed")
     }
     siteReady = false
     await stopFixture(previousSite, { requireGraceful: true })
@@ -9848,6 +10014,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
   }
 
   async function runParkedSettledOriginalScenario() {
+    parkedScenarioStarted = true
     parkedApplyQueueHandoff = "cleanup_unconfirmed"
     const queue = applyQueue
     if (!queue) throw new Error("parked_settled_apply_queue_unavailable")
@@ -10175,9 +10342,11 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       }
     }
     if (failure) throw failure
+    parkedScenarioCompleted = true
   }
 
   async function runNativeMultipartAttachmentScenario() {
+    multipartScenarioStarted = true
     if (parkedApplyQueueHandoff === "cleanup_unconfirmed" || parkedApplyQueueHandoff === "initially_paused") {
       throw new Error(`reviewed_multipart_apply_queue_${parkedApplyQueueHandoff}`)
     }
@@ -10794,6 +10963,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       ? "REVIEWED_MULTIPART_HOST_DELIVERED_EXACT_ATTACHMENT_AND_RECEIPT\n"
       : "REVIEWED_MULTIPART_HOST_FAIL_CLOSED_ZERO_PRIVATE_REQUESTS\n")
     if (!nativeBound) throw new Error("reviewed_multipart_native_attachment_and_receipt_unproven")
+    multipartScenarioCompleted = true
   }
 })
 
