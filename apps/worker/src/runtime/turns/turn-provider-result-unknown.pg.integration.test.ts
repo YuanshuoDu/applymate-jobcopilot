@@ -72,17 +72,21 @@ async function createStartCommand() {
 
 type Child = ChildProcessWithoutNullStreams & { lines: string[] }
 function startProcess(mode: string, input: unknown): Child {
-  const child = spawn(process.execPath, ["--import", "tsx", fixturePath, mode, JSON.stringify(input)], {
+  const needsDisposableServices = mode !== "stdin-reader-probe"
+  const args = needsDisposableServices ? ["--import", "tsx", fixturePath, mode, JSON.stringify(input)] : [fixturePath, mode, JSON.stringify(input)]
+  const child = spawn(process.execPath, args, {
     cwd: workerCwd,
     env: {
       PATH: process.env.PATH,
       ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
       CI: "true",
       NODE_ENV: "test",
-      AGENT_RUNTIME_PG_TEST_URL: databaseUrl!,
-      AGENT_RUNTIME_PG_TEST_DISPOSABLE: "true",
-      AGENT_RUNTIME_PG_TEST_REQUIRED: "true",
-      DATABASE_URL: databaseUrl!,
+      ...(needsDisposableServices ? {
+        AGENT_RUNTIME_PG_TEST_URL: databaseUrl!,
+        AGENT_RUNTIME_PG_TEST_DISPOSABLE: "true",
+        AGENT_RUNTIME_PG_TEST_REQUIRED: "true",
+        DATABASE_URL: databaseUrl!,
+      } : {}),
     },
     stdio: ["pipe", "pipe", "pipe"],
   }) as Child
@@ -117,7 +121,7 @@ async function waitForLine(child: Child, prefix: string, timeoutMs: number): Pro
   throw new Error(`Timed out waiting for ${prefix}; observed phases: ${phases.join(",") || "none"}`)
 }
 
-type ExitPhase = "initial-worker-kill" | "recovery-worker-after-ack-loss" | "stop-worker-kill" | "test-cleanup"
+type ExitPhase = "initial-worker-kill" | "recovery-worker-after-ack-loss" | "stop-worker-kill" | "test-cleanup" | "stdin-reader-probe"
 
 function safeExitStatus(child: Child): string {
   const exitCode = child.exitCode === null ? "null" : child.exitCode === 0 ? "0" : "nonzero"
@@ -146,6 +150,29 @@ async function waitForExpiry(pool: Pool, turnId: string): Promise<void> {
   }
   throw new Error("Turn lease did not expire")
 }
+
+describe("provider-unknown process fixture stdin reader", () => {
+  it.each([
+    { command: "continue-unknown-recovery\n", marker: "STDIN_READER_ACCEPTED", exitCode: 0 },
+    { command: "invalid-command\n", marker: "STDIN_READER_REJECTED", exitCode: 1 },
+  ])("closes the piped reader after $marker", async ({ command, marker, exitCode }) => {
+    const child = startProcess("stdin-reader-probe", {})
+    let exitedNaturally = false
+    try {
+      child.stdin.write(command)
+      await waitForExit(child, 5_000, "stdin-reader-probe")
+      exitedNaturally = true
+      if (!child.stdout.readableEnded) await new Promise<void>(resolve => child.stdout.once("end", () => resolve()))
+      expect(child.lines).toContain(marker)
+      expect(child.exitCode).toBe(exitCode)
+    } finally {
+      if (!exitedNaturally && child.exitCode === null && child.signalCode === null) {
+        child.stdin.end()
+        await waitForExit(child, 1_000, "stdin-reader-probe").catch(() => undefined)
+      }
+    }
+  }, 10_000)
+})
 
 describeWithPostgres("provider-unknown recovery before Root rebind on disposable PostgreSQL", () => {
   let pool: Pool
@@ -178,12 +205,26 @@ describeWithPostgres("provider-unknown recovery before Root rebind on disposable
       if (!originalJob || originalJob.turnId !== started.turnId || originalJob.sessionId !== sessionId) throw new Error("Initial Turn dispatch is unavailable")
       first = startProcess("start-unknown", { payload: originalJob, leaseMs, heartbeatMs })
       await waitForLine(first, "PROVIDER_STREAM_ENTERED", 30_000)
-      const persistedStart = await pool.query<{ count: string; rootOwner: string | null; exactStep: boolean }>(`SELECT
-        (SELECT COUNT(*)::text FROM "agent_events" WHERE "sessionId"=$1 AND "turnId"=$2 AND "type"='model.started') AS "count",
-        (SELECT "leaseOwner" FROM "sub_agent_tasks" WHERE "turnId"=$2 AND "sessionId"=$1 AND "parentTaskId" IS NULL) AS "rootOwner",
-        EXISTS (SELECT 1 FROM "agent_steps" WHERE "sessionId"=$1 AND "turnId"=$2 AND "taskId"=(SELECT "rootTaskId" FROM "agent_turns" WHERE "id"=$2)
-          AND "status"='streaming') AS "exactStep"`, [sessionId, started.turnId])
-      expect(persistedStart.rows[0]).toMatchObject({ count: "1", rootOwner: originalJob.ownerId, exactStep: true })
+      const persistedStart = await pool.query<{ eventId: string; taskId: string; stepId: string; idempotencyKey: string;
+        rootTaskId: string; rootOwner: string | null; stepStatus: string | null; totalModelStarts: string }>(`SELECT
+        event."id" AS "eventId",event."taskId",event."correlationId" AS "stepId",event."idempotencyKey",
+        root."id" AS "rootTaskId",root."leaseOwner" AS "rootOwner",step."status" AS "stepStatus",
+        (SELECT COUNT(*)::text FROM "agent_events" AS started WHERE started."sessionId"=$1 AND started."turnId"=$2
+          AND started."type"='model.started') AS "totalModelStarts"
+        FROM "agent_events" AS event JOIN "agent_turns" AS turn ON turn."id"=event."turnId" AND turn."sessionId"=event."sessionId"
+        JOIN "sub_agent_tasks" AS root ON root."id"=turn."rootTaskId" AND root."sessionId"=turn."sessionId"
+          AND root."turnId"=turn."id" AND root."parentTaskId" IS NULL
+        LEFT JOIN "agent_steps" AS step ON step."id"=event."correlationId" AND step."sessionId"=event."sessionId"
+          AND step."turnId"=event."turnId" AND step."taskId"=root."id"
+        WHERE event."sessionId"=$1 AND event."turnId"=$2 AND event."type"='model.started'
+          AND event."actor"='orchestrator' AND event."itemId" IS NULL AND event."taskId"=root."id"
+        ORDER BY event."sequence"`, [sessionId, started.turnId])
+      expect(persistedStart.rows).toHaveLength(1)
+      const startedEvent = persistedStart.rows[0]!
+      expect(startedEvent).toMatchObject({ taskId: startedEvent.rootTaskId, rootOwner: originalJob.ownerId,
+        stepStatus: "streaming", totalModelStarts: "1" })
+      expect(startedEvent.idempotencyKey).toBe(`turn:${started.turnId}:event:model-started:${startedEvent.stepId}`)
+      const originalStepId = startedEvent.stepId
       const activeTurn = await pool.query<{ ownerId: string; leaseVersion: number; leaseStartedAt: Date | null; leaseExpiresAt: Date | null;
         revision: number }>(`SELECT "leaseOwnerId" AS "ownerId","leaseVersion","leaseStartedAt","leaseExpiresAt","revision"
         FROM "agent_turns" WHERE "id"=$1 AND "sessionId"=$2 AND "userId"=$3`, [started.turnId, sessionId, userId])
@@ -252,8 +293,8 @@ describeWithPostgres("provider-unknown recovery before Root rebind on disposable
       }
       const claimedBeforeStaleOwner = await readClaimedRecovery()
       expect(claimedBeforeStaleOwner).toMatchObject({ ownerId: recoveryJob.ownerId,
-        turnStatus: "in_progress", rootStatus: "running", rootOwner: originalJob.ownerId, rootAttemptCount: 1,
-        stepStatus: "streaming", modelStarts: "1", usages: "0", receipts: "0" })
+          turnStatus: "in_progress", rootStatus: "running", rootOwner: originalJob.ownerId, rootAttemptCount: 1,
+        stepId: originalStepId, stepStatus: "streaming", modelStarts: "1", usages: "0", receipts: "0" })
       expect(claimedBeforeStaleOwner.leaseVersion).toBe(afterReclaimStaleAttempt.rows[0]!.leaseVersion + 1)
       if (claimedBeforeStaleOwner.ownerId === activeLease.ownerId || !claimedBeforeStaleOwner.leaseStartedAt
         || !claimedBeforeStaleOwner.leaseExpiresAt || claimedBeforeStaleOwner.leaseExpiresAt.getTime() <= Date.now()
@@ -275,19 +316,24 @@ describeWithPostgres("provider-unknown recovery before Root rebind on disposable
       await waitForExit(second, 10_000, "recovery-worker-after-ack-loss")
       expect(second.exitCode).toBe(0)
       const terminal = await pool.query<{ turnStatus: string; turnError: string; rootStatus: string; rootError: string;
-        stepStatus: string; stepError: string; starts: string; usages: string; receipts: string; receiptUsage: string | null }>(`SELECT
+        stepId: string; stepStatus: string; stepError: string; starts: string; matchingStarts: string; usages: string; receipts: string; receiptUsage: string | null }>(`SELECT
         turn."status" AS "turnStatus", turn."error" AS "turnError", root."status" AS "rootStatus", root."failureReason" AS "rootError",
-        step."status" AS "stepStatus", step."errorCode" AS "stepError",
+        step."id" AS "stepId",step."status" AS "stepStatus", step."errorCode" AS "stepError",
         (SELECT COUNT(*)::text FROM "agent_events" WHERE "sessionId"=$1 AND "turnId"=$2 AND "type"='model.started') AS "starts",
+        (SELECT COUNT(*)::text FROM "agent_events" AS started WHERE started."sessionId"=$1 AND started."turnId"=$2
+          AND started."type"='model.started' AND started."actor"='orchestrator' AND started."itemId" IS NULL
+          AND started."taskId"=root."id" AND started."correlationId"=$3
+          AND started."idempotencyKey"='turn:' || $2 || ':event:model-started:' || $3) AS "matchingStarts",
         (SELECT COUNT(*)::text FROM "agent_events" WHERE "sessionId"=$1 AND "turnId"=$2 AND "type"='model.usage') AS "usages",
         (SELECT COUNT(*)::text FROM "agent_events" WHERE "sessionId"=$1 AND "turnId"=$2 AND "type"='agent.plan.provider_result_unknown_receipt') AS "receipts",
         (SELECT event."payload"->>'usage' FROM "agent_events" AS event WHERE event."sessionId"=$1 AND event."turnId"=$2
           AND event."type"='agent.plan.provider_result_unknown_receipt' LIMIT 1) AS "receiptUsage"
         FROM "agent_turns" AS turn JOIN "sub_agent_tasks" AS root ON root."id"=turn."rootTaskId" AND root."turnId"=turn."id"
         JOIN "agent_steps" AS step ON step."sessionId"=turn."sessionId" AND step."turnId"=turn."id" AND step."taskId"=root."id"
-        WHERE turn."sessionId"=$1 AND turn."id"=$2 AND step."ordinal"=0`, [sessionId, started.turnId])
+        WHERE turn."sessionId"=$1 AND turn."id"=$2 AND step."id"=$3`, [sessionId, started.turnId, originalStepId])
       expect(terminal.rows).toEqual([{ turnStatus: "failed", turnError: "provider_result_unknown", rootStatus: "failed", rootError: "provider_result_unknown",
-        stepStatus: "failed", stepError: "provider_result_unknown", starts: "1", usages: "0", receipts: "1", receiptUsage: "unknown" }])
+        stepId: originalStepId, stepStatus: "failed", stepError: "provider_result_unknown", starts: "1", matchingStarts: "1",
+        usages: "0", receipts: "1", receiptUsage: "unknown" }])
       await expect(claimTurnLease(pool, recoveryJob, new Date(), leaseMs)).rejects.toMatchObject({ code: "lease_not_available" })
       const afterAckLoss = await recoverTurnQueue(pool, queue, `unknown-provider-worker-c-${suffix}`)
       expect(afterAckLoss.dispatched).toBe(0)
