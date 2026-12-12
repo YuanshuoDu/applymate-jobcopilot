@@ -26,10 +26,10 @@ const targetVerification = {
 }
 const repairRelation = { graphRootTaskId: "root-1", nodeKey: "target", taskId: "target-task", criterionIds: ["membership"] }
 
-function node(options: Partial<Node> & Pick<Node, "key" | "taskId" | "templateId" | "status">): Node {
+function node(options: Partial<Node> & Pick<Node, "key" | "taskId" | "templateId">): Node {
   const contract = options.templateId === "scout" ? sourceVerification : targetVerification
   return {
-    key: options.key, taskId: options.taskId, templateId: options.templateId, status: options.status,
+    key: options.key, taskId: options.taskId, templateId: options.templateId,
     goal: options.goal ?? `Goal for ${options.key}`, successCriteria: options.successCriteria ?? ["Return verified evidence"],
     dependsOn: options.dependsOn ?? [], depth: options.depth ?? 1, verificationDisposition: "typed",
     verification: options.verification ?? contract,
@@ -62,7 +62,7 @@ function projectHistory(dependencies: readonly ScopedDependencyResult[]): unknow
 
 function attempt(options: { key: string; taskId: string; repairOf?: typeof repairRelation; dependsOn?: readonly string[];
   result?: unknown; context?: unknown; checkpoint?: TaskGraphSourceCheckpoint | null }): Attempt {
-  const attemptNode = node({ key: options.key, taskId: options.taskId, templateId: "analyst", status: "failed",
+  const attemptNode = node({ key: options.key, taskId: options.taskId, templateId: "analyst",
     dependsOn: options.dependsOn ?? ["scout-source"], repairOf: options.repairOf ?? repairRelation })
   return { node: attemptNode, status: "failed", result: options.result ?? {}, context: options.context ?? {}, checkpoint: options.checkpoint }
 }
@@ -100,8 +100,8 @@ function retryOptions(options: { dependencies?: readonly ScopedDependencyResult[
   proposalDependencies?: readonly string[]; consumedInput?: boolean; currentInputCheckpoint?: TaskGraphSourceCheckpoint | null;
   checkpointByNode?: ReadonlyMap<string, TaskGraphSourceCheckpoint | null>; rowScope?: Partial<typeof identity>;
   rowIdByKey?: Readonly<Record<string, string>> } = {}) {
-  const source = node({ key: "scout-source", taskId: "scout-task", templateId: "scout", status: "completed" })
-  const target = node({ key: "target", taskId: "target-task", templateId: "analyst", status: "failed", dependsOn: ["scout-source"] })
+  const source = node({ key: "scout-source", taskId: "scout-task", templateId: "scout" })
+  const target = node({ key: "target", taskId: "target-task", templateId: "analyst", dependsOn: ["scout-source"] })
   const dependencies = options.dependencies ?? [scoutDependency("scout-source", "scout-task", "job-old")]
   const { client, query } = queryClient({ dependencies, consumedInput: options.consumedInput,
     scope: options.rowScope, rowIdByKey: options.rowIdByKey })
@@ -118,11 +118,11 @@ function retryOptions(options: { dependencies?: readonly ScopedDependencyResult[
 
 describe("TaskGraph repair retry witness", () => {
   it("resolves a nested repair target to the original node and task identity", () => {
-    const target = node({ key: "target", taskId: "target-task", templateId: "analyst", status: "failed" })
-    const r1 = node({ key: "repair-1", taskId: "repair-task-1", templateId: "analyst", status: "failed", repairOf: repairRelation })
-    const r2 = node({ key: "repair-2", taskId: "repair-task-2", templateId: "analyst", status: "failed",
+    const target = node({ key: "target", taskId: "target-task", templateId: "analyst" })
+    const r1 = node({ key: "repair-1", taskId: "repair-task-1", templateId: "analyst", repairOf: repairRelation })
+    const r2 = node({ key: "repair-2", taskId: "repair-task-2", templateId: "analyst",
       repairOf: { graphRootTaskId: "root-1", nodeKey: r1.key, taskId: r1.taskId!, criterionIds: ["membership"] } })
-    const r3 = node({ key: "repair-3", taskId: "repair-task-3", templateId: "analyst", status: "failed",
+    const r3 = node({ key: "repair-3", taskId: "repair-task-3", templateId: "analyst",
       repairOf: { graphRootTaskId: "root-1", nodeKey: r2.key, taskId: r2.taskId!, criterionIds: ["membership"] } })
     const graph = [target, r1, r2, r3]
     expect(findTaskGraphRepairRootTarget(r3, graph, "root-1")).toEqual(target)
@@ -185,10 +185,10 @@ describe("TaskGraph repair retry witness", () => {
     const scoutB = scoutDependency("scout-b", "scout-task-b", "job-b", "b".repeat(64))
     const contract = { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "analyst" as const,
       criteria: [{ id: "membership", check: { kind: "findings_from_scout_union" as const, dependencyNodeKeys: ["scout-a", "scout-b"] } }] }
-    const target = node({ key: "target", taskId: "target-task", templateId: "analyst", status: "failed", verification: contract,
+    const target = node({ key: "target", taskId: "target-task", templateId: "analyst", verification: contract,
       dependsOn: ["scout-a", "scout-b"] })
-    const graphNodes = [node({ key: "scout-a", taskId: "scout-task-a", templateId: "scout", status: "completed" }),
-      node({ key: "scout-b", taskId: "scout-task-b", templateId: "scout", status: "completed" }), target]
+    const graphNodes = [node({ key: "scout-a", taskId: "scout-task-a", templateId: "scout" }),
+      node({ key: "scout-b", taskId: "scout-task-b", templateId: "scout" }), target]
     const history = projectHistory([scoutB, scoutA])
     const attempts = [attempt({ key: "repair-1", taskId: "repair-task-1", context: history, dependsOn: ["scout-b", "scout-a"] }),
       attempt({ key: "repair-2", taskId: "repair-task-2", context: history, dependsOn: ["scout-b", "scout-a"] })]
@@ -207,10 +207,10 @@ describe("TaskGraph repair retry witness", () => {
     const relation = { ...repairRelation, criterionIds: ["membership-a", "membership-b"] }
     const sourceA = scoutDependency("scout-a", "scout-task-a", "job-a")
     const sourceB = scoutDependency("scout-b", "scout-task-b", "job-b", "b".repeat(64))
-    const target = node({ key: "target", taskId: "target-task", templateId: "analyst", status: "failed", verification: contract,
+    const target = node({ key: "target", taskId: "target-task", templateId: "analyst", verification: contract,
       dependsOn: ["scout-a", "scout-b"] })
-    const graphNodes = [node({ key: "scout-a", taskId: "scout-task-a", templateId: "scout", status: "completed" }),
-      node({ key: "scout-b", taskId: "scout-task-b", templateId: "scout", status: "completed" }), target]
+    const graphNodes = [node({ key: "scout-a", taskId: "scout-task-a", templateId: "scout" }),
+      node({ key: "scout-b", taskId: "scout-task-b", templateId: "scout" }), target]
     const history = projectHistory([sourceA, sourceB])
     const attempts = [attempt({ key: "repair-1", taskId: "repair-task-1", repairOf: relation, context: history }),
       attempt({ key: "repair-2", taskId: "repair-task-2", repairOf: relation, context: history })]
@@ -224,11 +224,11 @@ describe("TaskGraph repair retry witness", () => {
 
   it("counts nested repair attempts against their original target and criterion", async () => {
     const source = scoutDependency("scout-source", "scout-task", "job-old")
-    const target = node({ key: "target", taskId: "target-task", templateId: "analyst", status: "failed" })
-    const first = node({ key: "repair-1", taskId: "repair-task-1", templateId: "analyst", status: "failed", repairOf: repairRelation })
+    const target = node({ key: "target", taskId: "target-task", templateId: "analyst" })
+    const first = node({ key: "repair-1", taskId: "repair-task-1", templateId: "analyst", repairOf: repairRelation })
     const secondRelation = { ...repairRelation, nodeKey: first.key, taskId: first.taskId! }
-    const second = node({ key: "repair-2", taskId: "repair-task-2", templateId: "analyst", status: "failed", repairOf: secondRelation })
-    const graphNodes = [node({ key: "scout-source", taskId: "scout-task", templateId: "scout", status: "completed" }), target, first, second]
+    const second = node({ key: "repair-2", taskId: "repair-task-2", templateId: "analyst", repairOf: secondRelation })
+    const graphNodes = [node({ key: "scout-source", taskId: "scout-task", templateId: "scout" }), target, first, second]
     const history = projectHistory([source])
     const attempts = [attempt({ key: first.key, taskId: first.taskId!, repairOf: repairRelation, context: history }),
       attempt({ key: second.key, taskId: second.taskId!, repairOf: secondRelation, context: history })]
