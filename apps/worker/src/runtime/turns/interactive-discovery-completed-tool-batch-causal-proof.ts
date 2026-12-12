@@ -7,26 +7,20 @@ type Client = Pick<pg.PoolClient, "query">
 export type InteractiveDiscoveryCompletedToolBatchProofRejection =
   | "tool_batch_step_fence_rejected" | "tool_batch_agenda_rejected" | "tool_batch_step_start_rejected" | "tool_batch_model_receipts_rejected" | "tool_batch_model_usage_rejected" | "tool_batch_output_lifecycle_rejected"
   | "tool_batch_loaded_item_projection_rejected" | "tool_batch_reasoning_commentary_lifecycle_rejected" | "tool_batch_call_inventory_rejected" | "tool_batch_call_item_rejected" | "tool_batch_result_item_rejected"
-  | "tool_batch_item_lifecycle_rejected" | "tool_batch_item_lifecycle_inventory_rejected"
-  | `tool_batch_${"call_item_completion" | "tool_completion" | "result_item_start" | "result_item_completion"}_inventory_rejected` | `tool_batch_tool_start_${"missing" | "ambiguous"}_rejected`
+  | "tool_batch_item_lifecycle_rejected" | "tool_batch_item_lifecycle_inventory_rejected" | `tool_batch_${"call_item_completion" | "tool_completion" | "result_item_start" | "result_item_completion"}_inventory_rejected` | `tool_batch_tool_start_${"missing" | "ambiguous"}_rejected`
   | "tool_batch_item_lifecycle_call_rejected" | "tool_batch_item_lifecycle_tool_start_rejected" | "tool_batch_item_lifecycle_tool_completion_rejected"
   | "tool_batch_item_lifecycle_result_rejected" | "tool_batch_item_lifecycle_causation_rejected" | "tool_batch_lifecycle_mirror_rejected"
-  | "tool_batch_causal_chain_rejected" | "tool_batch_close_evidence_rejected" | "tool_batch_activity_item_rejected" | "tool_batch_activity_event_rejected" | "tool_batch_activity_call_link_rejected"
-  | InteractiveDiscoveryLoadedItemProjectionRejection
+  | "tool_batch_causal_chain_rejected" | "tool_batch_close_evidence_rejected" | "tool_batch_activity_item_rejected" | "tool_batch_activity_event_rejected" | "tool_batch_activity_call_link_rejected" | InteractiveDiscoveryLoadedItemProjectionRejection
 export type InteractiveDiscoveryLoadedItemProjectionRejection =
-  | "tool_batch_loaded_proof_over_limit" | "tool_batch_loaded_proof_id_invalid" | "tool_batch_loaded_proof_id_duplicate"
-  | "tool_batch_loaded_proof_step_mismatch" | "tool_batch_loaded_proof_task_mismatch" | "tool_batch_loaded_proof_type_unsupported"
-  | "tool_batch_loaded_row_missing" | "tool_batch_loaded_row_duplicate" | "tool_batch_loaded_row_step_mismatch"
-  | "tool_batch_loaded_row_task_mismatch" | "tool_batch_loaded_row_type_mismatch" | "tool_batch_loaded_row_status_mismatch"
+  | "tool_batch_loaded_proof_over_limit" | "tool_batch_loaded_proof_id_invalid" | "tool_batch_loaded_proof_id_duplicate" | "tool_batch_loaded_proof_step_mismatch" | "tool_batch_loaded_proof_task_mismatch" | "tool_batch_loaded_proof_type_unsupported"
+  | "tool_batch_loaded_row_missing" | "tool_batch_loaded_row_duplicate" | "tool_batch_loaded_row_step_mismatch" | "tool_batch_loaded_row_task_mismatch" | "tool_batch_loaded_row_type_mismatch" | "tool_batch_loaded_row_status_mismatch"
   | "tool_batch_loaded_row_phase_mismatch" | "tool_batch_loaded_row_revision_mismatch" | "tool_batch_loaded_item_count_mismatch"
   | "tool_batch_activity_operation_rejected" | "tool_batch_activity_payload_rejected"
 export type InteractiveDiscoveryRecoveryStage =
   | "turn_input_ineligible" | "candidate_eligible" | "candidate_ineligible" | "owner_fence_rejected" | "root_fence_rejected" | "step_fence_rejected" | "causal_evidence_unavailable"
   | "tool_batch_proof_rejected" | InteractiveDiscoveryCompletedToolBatchProofRejection | "context_binding_mismatch" | "step_write_conflict" | "step_event_conflict" | "tool_batch_recovered" | "pre_model_resume_rejected" | "state_load_failed" | "state_loaded" | "state_loader_entered" | "state_loader_returned"
   | "session_lock_started" | "turn_lock_started" | "admission_check_started" | "root_fence_read_started" | "step_fence_read_started"
-  | "causal_items_query_started" | "causal_events_query_started" | "causal_proof_evaluation_started" | "context_binding_read_started"
-  | `causal_items_query_failed_${InteractiveDiscoveryCausalQueryFailureCategory}`
-  | "step_update_started" | "step_event_append_started"
+  | "causal_items_query_started" | "causal_events_query_started" | "causal_proof_evaluation_started" | "context_binding_read_started" | `causal_items_query_failed_${InteractiveDiscoveryCausalQueryFailureCategory}` | "step_update_started" | "step_event_append_started"
 export function safeInteractiveDiscoveryRecoveryReporter(callback?: (stage: InteractiveDiscoveryRecoveryStage) => unknown): (stage: InteractiveDiscoveryRecoveryStage) => void {
   return stage => { try { void Promise.resolve(callback?.(stage)).catch(() => undefined) } catch { /* Diagnostics never change recovery. */ } }
 }
@@ -94,12 +88,10 @@ export async function readInteractiveDiscoveryStepCausalEvents(client: Client, s
       event_item."taskId" AS "eventItemTaskId",
       CASE WHEN event."type"='tool_call.completed' THEN CASE WHEN jsonb_typeof(event."payload")='object'
         THEN jsonb_build_object('toolCallId', event."payload"->'toolCallId', 'toolName', event."payload"->'toolName',
-          'status', event."payload"->'status', 'errorCode', event."payload"->'errorCode', 'taskId', event."payload"->'taskId') ELSE NULL::jsonb END
-        ELSE NULL::jsonb END AS "toolCompletionPayload",
+          'status', event."payload"->'status', 'errorCode', event."payload"->'errorCode', 'taskId', event."payload"->'taskId') ELSE NULL::jsonb END ELSE NULL::jsonb END AS "toolCompletionPayload",
       CASE WHEN event."type"='tool_call.completed' THEN CASE WHEN jsonb_typeof(event."payload")='object'
         THEN event."payload" - ARRAY['toolCallId','toolName','status','errorCode','taskId'] = '{}'::jsonb
-          AND event."payload" ? 'toolCallId' AND event."payload" ? 'toolName' AND event."payload" ? 'status'
-          AND event."payload" ? 'errorCode' AND event."payload" ? 'taskId' ELSE false END ELSE false END AS "toolCompletionPayloadClosed",
+          AND event."payload" ?& ARRAY['toolCallId','toolName','status','errorCode','taskId'] ELSE false END ELSE false END AS "toolCompletionPayloadClosed",
       CASE WHEN event_item."type"='subagent_activity' THEN event."payload"->>'type' END AS "activityPayloadType",
       CASE WHEN event_item."type"='subagent_activity' THEN event."payload"->>'operation' END AS "activityPayloadOperation",
       CASE WHEN event_item."type"='subagent_activity' THEN event."payload"->>'status' END AS "activityPayloadStatus",
