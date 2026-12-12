@@ -234,7 +234,7 @@ function readDeltaEntries(value: unknown, sessionId: string): Array<{ streamId: 
         const parsed = JSON.parse(raw) as Partial<AgentDeltaEnvelope>
         if (parsed.schemaVersion !== AGENT_STREAM_SCHEMA_VERSION || parsed.sessionId !== sessionId ||
           (parsed.kind !== "delta" && parsed.kind !== "snapshot") || typeof parsed.type !== "string" ||
-          typeof parsed.itemId !== "string" || typeof parsed.revision !== "number") continue
+          (typeof parsed.itemId !== "string" && parsed.itemId !== null) || typeof parsed.revision !== "number") continue
         entries.push({ streamId: entry[0], envelope: parsed as AgentDeltaEnvelope })
       } catch {
         continue
