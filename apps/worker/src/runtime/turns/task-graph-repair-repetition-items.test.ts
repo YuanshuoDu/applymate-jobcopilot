@@ -19,7 +19,7 @@ function history(options: { cursor?: bigint; textItems?: boolean; priorWait?: bo
   const ordinal = options.priorWait ? 1 : 0
   steps.push({ id: stepId, taskId: scope.rootTaskId, ordinal, attempt: 1, status: "completed", finishReason: "tool_calls", errorCode: null,
     inputThroughSequence: cursor, consumedInputIds: [], inputTokens: 4, outputTokens: 2, estimatedCostUsd: 0.001 })
-  const items = [
+  const items: Record<string, unknown>[] = [
     { id: callItemId, stepId, taskId: scope.rootTaskId, type: "tool_call", status: "completed", revision: 1,
       content: { toolCallId: callId, toolName: "agent.plan", toolVersion: "1", status: "failed", errorCode: code, input: proposal } },
     { id: resultItemId, stepId, taskId: scope.rootTaskId, type: "tool_result", status: "completed", revision: 1,
