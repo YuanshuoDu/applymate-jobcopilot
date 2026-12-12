@@ -133,6 +133,16 @@ function planRepairEvents(): Array<Record<string, unknown>> {
 }
 
 describe("canonical resume accounting for archived waits", () => {
+  it("does not aggregate unknown provider usage as the Step's default zero", () => {
+    expect(() => build({ steps: [{ ...archivedStep, errorCode: "provider_result_unknown", inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 }] }))
+      .toThrow("provider_usage_unknown")
+    expect(() => build({ steps: [{ ...archivedStep, errorCode: "provider_result_unknown", inputTokens: 17, outputTokens: 5, estimatedCostUsd: 0.003 }] }))
+      .toThrow("provider_usage_unknown")
+    expect(() => buildCanonicalTurnResumeState({ maxOrdinal: null, steps: [{ errorCode: "provider_result_unknown" }],
+      persistedToolCallCount: 0, items: [], events: [], scope })).toThrow("provider_usage_unknown")
+    expect(build({ steps: [{ ...archivedStep, errorCode: "another_failure" }] })?.usage)
+      .toEqual({ inputTokens: 17, outputTokens: 5, estimatedCostUsd: 0.003 })
+  })
   it("restores a one-use plan repair until a later Root Step admits a model", () => {
     expect(planRepairResume()?.planSchemaRepair).toEqual({
       sourceStepId: planRepairStep.id, sourceStepOrdinal: planRepairStep.ordinal, retryPending: true,

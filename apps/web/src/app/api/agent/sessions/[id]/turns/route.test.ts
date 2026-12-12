@@ -7,7 +7,8 @@ import { GET } from "./route"
 
 const mocks = vi.hoisted(() => ({
   requireAuth: vi.fn(), sessionFindFirst: vi.fn(), turnFindMany: vi.fn(), turnFindFirst: vi.fn(), dbTurnFindFirst: vi.fn(), inputCount: vi.fn(),
-  transaction: vi.fn(), queryRaw: vi.fn(), locationScope: vi.fn(), rootFindMany: vi.fn(), realLocationScope: vi.fn(),
+  transaction: vi.fn(), queryRaw: vi.fn(), locationScope: vi.fn(), rootFindMany: vi.fn(), stepFindMany: vi.fn(),
+  eventFindMany: vi.fn(), outboxFindMany: vi.fn(), realLocationScope: vi.fn(),
 }))
 
 vi.mock("@/lib/api-helpers", () => ({
@@ -40,7 +41,43 @@ function turn(id: string, index: number, status = "completed", goal = `Goal ${in
 
 function failureRoot(turnId: string, failureReason = "model_settings_version_conflict") {
   const id = `root-${turnId}`
-  return { id, rootTaskId: id, sessionId: "session_1", turnId, failureReason }
+  return { id, rootTaskId: id, sessionId: "session_1", turnId, failureReason, status: "failed",
+    completedAt: new Date("2026-08-31T01:00:00Z"), closedAt: null, leaseOwner: null, leaseExpiresAt: null, nextAttemptAt: null,
+    attemptCount: 1, result: { status: "failed", errorCode: failureReason } }
+}
+
+function unknownTurn(turnId: string) {
+  return { ...turn(turnId, 1, "failed"), rootTaskId: `root-${turnId}`, executionMode: "canonical_task_graph",
+    error: "provider_result_unknown", leaseVersion: 7,
+    input: { goal: "Objective", clientMessageId: `objective-${turnId}`, content: [{ type: "text", text: "Objective" }],
+      intent: { kind: "objective_task_graph_execution", version: 1 },
+      verificationRequirements: { schemaVersion: "agent-harness.v2.objective-requirements.v1", requirements: [] } } }
+}
+
+function unknownResultProofRows(turnId: string) {
+  const rootTaskId = `root-${turnId}`
+  const stepId = `private-step-${turnId}`
+  const agendaEventId = `agenda-${turnId}`
+  const prefix = `turn:${turnId}:event:`
+  const contextDigest = "a".repeat(64)
+  return {
+    stepId,
+    event: {
+      id: `${prefix}provider-result-unknown:${stepId}`, sessionId: "session_1", turnId, taskId: rootTaskId, itemId: null,
+      type: "agent.plan.provider_result_unknown_receipt", actor: "orchestrator", correlationId: stepId,
+      causationId: `${prefix}turn-failed:provider_result_unknown`,
+      idempotencyKey: `${prefix}provider-result-unknown:${stepId}`,
+      payload: { schemaVersion: "agent-harness.v2.provider-result-unknown.v1", userId: "user_1", sessionId: "session_1",
+        turnId, rootTaskId, stepId, terminalOwnerId: "private-owner", terminalLeaseVersion: 7, agendaEventId, contextDigest,
+        modelStartedEventId: `model-start-${turnId}`, modelFailedEventId: null, usage: "unknown" },
+    },
+    context: {
+      id: `agent-outbox-step-context:${agendaEventId}`, topic: "agent.private.step-context-binding.v1", aggregateId: "session_1",
+      idempotencyKey: `agent-step-context-binding:v1:${agendaEventId}`, publishedAt: null, attemptCount: 0, lastError: null,
+      payload: { schemaVersion: "agent-harness.step-context-binding.v1", userId: "user_1", sessionId: "session_1", turnId,
+        rootTaskId, stepId, agendaEventId, digest: contextDigest, ownerId: "agenda-owner", leaseVersion: 2 },
+    },
+  }
 }
 
 function sqlText(value: unknown): string {
@@ -85,8 +122,14 @@ describe("agent turns query API", () => {
       $queryRaw: mocks.queryRaw,
       agentTurn: { findMany: mocks.turnFindMany, findFirst: mocks.turnFindFirst },
       subAgentTask: { findMany: mocks.rootFindMany },
+      agentStep: { findMany: mocks.stepFindMany },
+      agentEvent: { findMany: mocks.eventFindMany },
+      agentOutbox: { findMany: mocks.outboxFindMany },
     }))
     mocks.rootFindMany.mockReset().mockResolvedValue([])
+    mocks.stepFindMany.mockReset().mockResolvedValue([])
+    mocks.eventFindMany.mockReset().mockResolvedValue([])
+    mocks.outboxFindMany.mockReset().mockResolvedValue([])
     mocks.queryRaw.mockReset().mockResolvedValue([])
     mocks.locationScope.mockReset().mockResolvedValue(null)
     mocks.requireAuth.mockResolvedValue({ userId: "user_1" })
@@ -166,10 +209,123 @@ describe("agent turns query API", () => {
         id: { in: [changed.id, unconfirmed.id] }, sessionId: "session_1", session: { userId: "user_1" },
         role: "orchestrator", taskType: "root", parentTaskId: null, status: "failed",
         completedAt: { not: null }, closedAt: null, leaseOwner: null, leaseExpiresAt: null, nextAttemptAt: null,
-        failureReason: { in: [changed.failureReason, unconfirmed.failureReason] },
+        failureReason: { in: [changed.failureReason, unconfirmed.failureReason, "provider_result_unknown"] },
       },
-      select: { id: true, sessionId: true, turnId: true, rootTaskId: true, failureReason: true },
+      select: { id: true, sessionId: true, turnId: true, rootTaskId: true, failureReason: true, status: true,
+        completedAt: true, closedAt: true, leaseOwner: true, leaseExpiresAt: true, nextAttemptAt: true, attemptCount: true, result: true },
     })
+  })
+
+  it("projects unknown result only from the exact failed owned Objective Root and its unique failed Step", async () => {
+    const root = failureRoot("unknown", "provider_result_unknown")
+    mocks.turnFindMany.mockResolvedValueOnce([{
+      ...unknownTurn("unknown"), rootTaskId: root.id,
+    }])
+    mocks.rootFindMany.mockResolvedValueOnce([root])
+    mocks.stepFindMany.mockResolvedValueOnce([{
+      id: "private-step-unknown", sessionId: "session_1", turnId: "unknown", taskId: root.id,
+      status: "failed", errorCode: "provider_result_unknown", attempt: 1, completedAt: new Date("2026-08-31T01:02:00Z"),
+      finishReason: null, providerResponseId: null, providerConversationId: null,
+    }])
+    const proof = unknownResultProofRows("unknown")
+    mocks.eventFindMany.mockResolvedValueOnce([proof.event])
+    mocks.outboxFindMany.mockResolvedValueOnce([proof.context])
+
+    const body = await (await GET(request() as never, params)).json()
+    expect(body.turns[0]).toMatchObject({ id: "unknown", status: "failed", providerResultUnknown: true })
+    expect(JSON.stringify(body)).not.toMatch(/provider_result_unknown|failureReason|root-unknown|private-step|agenda-unknown|private-owner|model-start-unknown/)
+    expect(mocks.stepFindMany).toHaveBeenCalledWith({
+      where: { OR: [{ sessionId: "session_1", turnId: "unknown", taskId: root.id }], errorCode: "provider_result_unknown" },
+      select: { id: true, sessionId: true, turnId: true, taskId: true, status: true, errorCode: true, attempt: true,
+        completedAt: true, finishReason: true, providerResponseId: true, providerConversationId: true },
+      orderBy: [{ sessionId: "asc" }, { turnId: "asc" }, { taskId: "asc" }, { id: "asc" }],
+      take: 3,
+    })
+    expect(mocks.eventFindMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: { OR: [{ sessionId: "session_1", turnId: "unknown", taskId: root.id }],
+        type: "agent.plan.provider_result_unknown_receipt" }, take: 3,
+    }))
+    expect(mocks.outboxFindMany).toHaveBeenCalledWith(expect.objectContaining({ take: 3 }))
+  })
+
+  it.each(["receipt", "context"] as const)("keeps unknown result private when its %s is missing", async missing => {
+    const root = failureRoot("unknown", "provider_result_unknown")
+    mocks.turnFindMany.mockResolvedValueOnce([{
+      ...unknownTurn("unknown"), rootTaskId: root.id, input: { intent: { kind: "objective_task_graph_execution", version: 1 } },
+    }])
+    mocks.rootFindMany.mockResolvedValueOnce([root])
+    const proof = unknownResultProofRows("unknown")
+    mocks.stepFindMany.mockResolvedValueOnce([{
+      id: proof.stepId, sessionId: "session_1", turnId: "unknown", taskId: root.id,
+      status: "failed", errorCode: "provider_result_unknown", attempt: 1, completedAt: new Date("2026-08-31T01:02:00Z"),
+      finishReason: null, providerResponseId: null, providerConversationId: null,
+    }])
+    if (missing !== "receipt") mocks.eventFindMany.mockResolvedValueOnce([proof.event])
+    if (missing !== "context") mocks.outboxFindMany.mockResolvedValueOnce([proof.context])
+
+    const body = await (await GET(request() as never, params)).json()
+    expect(body.turns[0]).not.toHaveProperty("providerResultUnknown")
+  })
+
+  it.each([
+    ["duplicate", [
+      { id: "step-a", sessionId: "session_1", turnId: "unknown", taskId: "root-unknown", status: "failed", errorCode: "provider_result_unknown", completedAt: new Date() },
+      { id: "step-b", sessionId: "session_1", turnId: "unknown", taskId: "root-unknown", status: "failed", errorCode: "provider_result_unknown", completedAt: new Date() },
+    ]],
+    ["foreign scope", [{ id: "step-a", sessionId: "foreign", turnId: "unknown", taskId: "root-unknown", status: "failed", errorCode: "provider_result_unknown", completedAt: new Date() }]],
+    ["unfinished", [{ id: "step-a", sessionId: "session_1", turnId: "unknown", taskId: "root-unknown", status: "failed", errorCode: "provider_result_unknown", completedAt: null }]],
+    ["nonfailed", [{ id: "step-a", sessionId: "session_1", turnId: "unknown", taskId: "root-unknown", status: "streaming", errorCode: "provider_result_unknown", completedAt: null }]],
+    ["wrong code", [{ id: "step-a", sessionId: "session_1", turnId: "unknown", taskId: "root-unknown", status: "failed", errorCode: "private_error", completedAt: new Date() }]],
+  ])("does not project unknown result for %s Step evidence", async (_label, steps) => {
+    const root = failureRoot("unknown", "provider_result_unknown")
+    mocks.turnFindMany.mockResolvedValueOnce([{
+      ...unknownTurn("unknown"), rootTaskId: root.id,
+    }])
+    mocks.rootFindMany.mockResolvedValueOnce([root])
+    mocks.stepFindMany.mockResolvedValueOnce(steps)
+
+    const body = await (await GET(request() as never, params)).json()
+    expect(body.turns[0]).not.toHaveProperty("providerResultUnknown")
+  })
+
+  it.each([
+    ["foreign Session", { sessionId: "foreign" }], ["foreign Turn", { turnId: "foreign-turn" }],
+    ["wrong Root lineage", { rootTaskId: "other-root" }], ["leased Root", { leaseOwner: "worker" }],
+    ["unfinished Root", { completedAt: null }], ["nonfailed Root", { status: "running" }],
+    ["different failure reason", { failureReason: "other" }],
+    ["retried Root", { attemptCount: 2 }],
+    ["Root result with extra data", { result: { status: "failed", errorCode: "provider_result_unknown", detail: "private" } }],
+  ] as const)("does not project unknown result for a %s Root", async (_label, rootOverrides) => {
+    const root = { ...failureRoot("unknown", "provider_result_unknown"), ...rootOverrides }
+    mocks.turnFindMany.mockResolvedValueOnce([{
+      ...unknownTurn("unknown"), rootTaskId: root.id,
+    }])
+    mocks.rootFindMany.mockResolvedValueOnce([root])
+
+    const body = await (await GET(request() as never, params)).json()
+    expect(body.turns[0]).not.toHaveProperty("providerResultUnknown")
+    expect(mocks.stepFindMany).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ["non-Objective source", { source: "automation" }],
+    ["wrong execution mode", { executionMode: "legacy" }],
+    ["missing Objective intent", { input: { goal: "Objective" } }],
+    ["incomplete Objective envelope", { input: { goal: "Objective", clientMessageId: "objective-unknown",
+      intent: { kind: "objective_task_graph_execution", version: 1 } } }],
+    ["extended non-ordinary input", { input: { goal: "Objective", clientMessageId: "objective-unknown",
+      content: [{ type: "text", text: "Objective" }], intent: { kind: "objective_task_graph_execution", version: 1 },
+      selectedJobIds: ["private-job"] } }],
+  ])("does not query unknown Steps for %s", async (_label, overrides) => {
+    const root = failureRoot("unknown", "provider_result_unknown")
+    mocks.turnFindMany.mockResolvedValueOnce([{
+      ...unknownTurn("unknown"), rootTaskId: root.id, ...overrides,
+    }])
+    mocks.rootFindMany.mockResolvedValueOnce([root])
+
+    const body = await (await GET(request() as never, params)).json()
+    expect(body.turns[0]).not.toHaveProperty("providerResultUnknown")
+    expect(mocks.stepFindMany).not.toHaveBeenCalled()
   })
 
   it.each([
@@ -249,6 +405,60 @@ describe("agent turns query API", () => {
       }),
       rootTaskId: "root_current",
     })
+    expect(mocks.turnFindFirst).toHaveBeenCalledTimes(1)
+    expect(mocks.dbTurnFindFirst).not.toHaveBeenCalled()
+  })
+
+  it("projects a running Root only for the exact canonical user Objective intent", async () => {
+    const active = {
+      ...turn("objective_turn", 2, "in_progress", "Find current roles"), completedAt: null,
+      executionMode: "canonical_task_graph", rootTaskId: "objective_root",
+      input: { goal: "Find current roles", intent: { kind: "objective_task_graph_execution", version: 1 },
+        privateQuestion: "PRIVATE_QUESTION", proof: "PRIVATE_PROOF", modelOutput: "PRIVATE_MODEL_OUTPUT" },
+    }
+    mocks.turnFindMany.mockResolvedValueOnce([turn("old_turn", 1)])
+    mocks.turnFindFirst.mockResolvedValueOnce(active)
+
+    const response = await GET(request("?limit=1") as never, params)
+    const body = await response.json()
+
+    expect(body.turns).toMatchObject([{ id: "old_turn" }])
+    expect(body.projection.currentRunningRootTarget).toEqual({
+      turn: expect.objectContaining({ id: "objective_turn", sessionId: "session_1", source: "user",
+        status: "in_progress", revision: 2, completedAt: null }),
+      rootTaskId: "objective_root",
+    })
+    expect(body.projection).not.toHaveProperty("currentRootWaitTarget")
+    expect(JSON.stringify(body)).not.toMatch(/PRIVATE_QUESTION|PRIVATE_PROOF|PRIVATE_MODEL_OUTPUT|proof|modelOutput/)
+    expect(mocks.turnFindFirst).toHaveBeenCalledTimes(1)
+    expect(mocks.dbTurnFindFirst).not.toHaveBeenCalled()
+    expect(mocks.transaction.mock.calls[0]?.[1]).toMatchObject({ isolationLevel: "RepeatableRead" })
+  })
+
+  it.each([
+    { source: "automation" },
+    { executionMode: "legacy" },
+    { status: "queued" },
+    { input: { goal: "Find roles", intent: { kind: "objective_task_graph_execution", version: 2 } } },
+    { input: { goal: "Find roles", intent: { kind: "objective_task_graph_execution", version: 1, extra: true } } },
+    { input: { goal: "  ", intent: { kind: "objective_task_graph_execution", version: 1 } } },
+    { rootTaskId: null },
+    { rootTaskId: "bad\u0000root" },
+    { rootTaskId: "x".repeat(129) },
+    { completedAt: new Date("2026-08-31T02:00:00.000Z") },
+  ])("omits the running Root target for noncanonical, malformed, or non-running state: %j", async overrides => {
+    const active = {
+      ...turn("objective_turn", 2, "in_progress", "Find current roles"), completedAt: null,
+      executionMode: "canonical_task_graph", rootTaskId: "objective_root",
+      input: { goal: "Find current roles", intent: { kind: "objective_task_graph_execution", version: 1 } },
+      ...overrides,
+    }
+    mocks.turnFindFirst.mockResolvedValueOnce(active)
+
+    const response = await GET(request() as never, params)
+    const body = await response.json()
+
+    expect(body.projection).not.toHaveProperty("currentRunningRootTarget")
     expect(mocks.turnFindFirst).toHaveBeenCalledTimes(1)
     expect(mocks.dbTurnFindFirst).not.toHaveBeenCalled()
   })
