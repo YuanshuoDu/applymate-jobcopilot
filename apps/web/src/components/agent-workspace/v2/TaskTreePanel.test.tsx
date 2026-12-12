@@ -29,12 +29,34 @@ describe("TaskTreePanel", () => {
     expect(html).not.toContain(translate("en", "agent.plan"))
   })
 
+  it("shows retrying work separately from queued tasks", () => {
+    const renderStatus = (status: string) => renderToStaticMarkup(<TaskTreePanel
+      nodes={[{ id: "task-status", kind: "task", label: "Scout", status }]} onSelect={vi.fn()}
+    />)
+    const retrying = renderStatus("retrying")
+    const queued = renderStatus("queued")
+
+    expect(retrying).toContain("Retrying")
+    expect(retrying).not.toContain(translate("en", "agent.queuedTasks"))
+    expect(queued).toContain(translate("en", "agent.queuedTasks"))
+    expect(queued).not.toContain("Retrying")
+  })
+
   it("renders a fixed localized child failure instead of an internal reason code", () => {
     const html = renderToStaticMarkup(<TaskTreePanel nodes={[{
       id: "task:child-1", kind: "task", label: "Scout", status: "failed", childFailure: "verification_unverified",
     }]} onSelect={vi.fn()} />)
     expect(html).toContain("The task result could not be verified.")
     expect(html).not.toContain("task_graph_verification_unverified")
+  })
+
+  it('renders only the durable role and Task attempt supplied by the tree projection', () => {
+    const html = renderToStaticMarkup(<TaskTreePanel nodes={[{
+      id: 'task:child-1', kind: 'task', label: 'Find roles', status: 'running', taskMeta: { role: 'scout', attemptCount: 2 },
+    }]} onSelect={vi.fn()} />)
+    expect(html).toContain('scout · Task attempt 2')
+    const withoutMetadata = renderToStaticMarkup(<TaskTreePanel nodes={[{ id: 'task:root-1', kind: 'task', label: 'Root', status: 'running' }]} onSelect={vi.fn()} />)
+    expect(withoutMetadata).not.toContain('Task attempt')
   })
 
   it("bounds the visible tree at five levels", () => {
