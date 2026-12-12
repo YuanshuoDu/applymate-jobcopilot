@@ -44,7 +44,8 @@ try {
       modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: {}, revision: 0 } })
     await tx.job.create({ data: { id: 'fixture-approval-job', userId, company: 'Fixture Approval Company', role: 'Fixture Approval Engineer', source: 'fixture', status: 'saved' } })
     await tx.applicationTask.create({ data: { id: 'fixture-approval-task', userId, jobId: 'fixture-approval-job',
-      sessionId: 'fixture-approval-session', status: 'waiting_for_authorization' } })
+      sessionId: 'fixture-approval-session', fillTurnId: 'fixture-approval-turn', fillTurnSessionId: 'fixture-approval-session',
+      fillTurnUserId: userId, status: 'waiting_for_authorization', checkpoint: 'form_filled' } })
   })
   const { createPgApprovalStore } = await import('../apps/worker/src/runtime/approval/pg-store.ts')
   const receipt = await createPgApprovalStore(pool, { userId }).issue({
@@ -53,7 +54,7 @@ try {
       toolCallId: 'fixture-approval-call', action: 'submit_application', resourceHash: 'a'.repeat(64),
       materialHash: 'b'.repeat(64), answersHash: 'c'.repeat(64), revision: 0, expiresAt: new Date(Date.now() + 30 * 60 * 1000) },
     title: 'Review the synthetic application', body: 'Synthetic approval fixture; no submission will run.',
-    payload: { fixture: true }, nonce: 'fixture-approval-only-nonce',
+    payload: { fixture: true, applicationTaskId: 'fixture-approval-task', jobId: 'fixture-approval-job' }, nonce: 'fixture-approval-only-nonce',
   })
   if (receipt.approval.id !== 'fixture-approval-receipt' || receipt.approval.status !== 'pending') throw new Error('Fixture approval was not issued')
   process.stdout.write('SYNTHETIC_APPROVAL_FIXTURE_READY\n')

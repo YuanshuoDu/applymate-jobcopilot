@@ -39,15 +39,27 @@ describe("AgentForkService Turn projection", () => {
     expect(Object.keys(agentForkTurnSelect)).not.toContain("nativeSemanticProgressMode")
   })
 
-  it("excludes private memory events and root-history observations while keeping visible history", async () => {
+  it("excludes private issuance and memory while keeping visible question and session history", async () => {
     const at = new Date("2026-10-01T00:00:00.000Z")
+    const questionId = "a".repeat(64), questionItemId = `agent-wait:question:${questionId}`, toolCallId = "location-call"
+    const questionContent = {
+      waitKind: "question", questionId, toolCallId, stage: "user_input", question: "Which location should the Analyst focus on?",
+      options: [{ label: "berlin", value: `objective-location:v1_${"b".repeat(64)}` }, { label: "dublin", value: `objective-location:v1_${"d".repeat(64)}` }],
+      answer: `objective-location:v1_${"d".repeat(64)}`, answerAvailable: true, answeredAt: at.toISOString(),
+    }
+    const answerPayload = { waitKind: "question", waitId: questionId, itemId: questionItemId, turnId: "turn-1",
+      toolCallId, status: "answered", nextTurnRevision: 7, answerAvailable: true }
     const source = {
       id: "source-session", userId: "owner", goal: "Goal", source: "user", memorySummary: null,
       turns: [{ id: "turn-1", source: "user", status: "completed", input: { goal: "Goal" }, finalResponse: "Done",
         error: null, modelProfileSnapshot: {}, inputTokens: 1, outputTokens: 2, estimatedCostUsd: 0,
         durationMs: 10, startedAt: at, completedAt: at, createdAt: at }],
-      items: [{ id: "visible-item", turnId: "turn-1", type: "user_message", status: "completed", phase: "input", revision: 1,
-        content: { parts: [{ type: "text", text: "Visible user history" }] }, startedAt: at, completedAt: at, createdAt: at }],
+      items: [
+        { id: "visible-item", turnId: "turn-1", type: "user_message", status: "completed", phase: "input", revision: 1,
+          content: { parts: [{ type: "text", text: "Visible user history" }] }, startedAt: at, completedAt: at, createdAt: at },
+        { id: questionItemId, turnId: "turn-1", type: "question", status: "completed", phase: "commentary", revision: 1,
+          content: questionContent, startedAt: at, completedAt: at, createdAt: at },
+      ],
       events: [
         { id: "snapshot-event", sessionId: "source-session", turnId: "turn-1", itemId: null, taskId: "root-1", sequence: BigInt(1),
           type: "agent.plan.discovery_persona_snapshot", actor: "worker", correlationId: "turn-1", causationId: null,
@@ -81,6 +93,16 @@ describe("AgentForkService Turn projection", () => {
         { id: "visible-event", sessionId: "source-session", turnId: "turn-1", itemId: "visible-item", taskId: null, sequence: BigInt(8),
           type: "item.completed", actor: "worker", correlationId: "turn-1", causationId: null,
           idempotencyKey: "visible-item:completed", payload: { status: "completed" } },
+        { id: "location-issuance-event", sessionId: "source-session", turnId: "turn-1", itemId: null, taskId: "root-1", sequence: BigInt(9),
+          type: "agent.plan.objective_location_question", actor: "orchestrator", correlationId: "turn-1", causationId: null,
+          idempotencyKey: `turn:turn-1:event:objective-location-question:${questionId}`,
+          payload: { questionItemId, waitId: questionId, objectiveScopeDigest: "PRIVATE_OBJECTIVE_SCOPE_DIGEST" } },
+        { id: "question-started", sessionId: "source-session", turnId: "turn-1", itemId: questionItemId, taskId: "root-1", sequence: BigInt(10),
+          type: "item.started", actor: "orchestrator", correlationId: questionItemId, causationId: questionId,
+          idempotencyKey: `agent-wait:${questionItemId}:started`, payload: { itemId: questionItemId, waitKind: "question", questionId, toolCallId } },
+        { id: "question-answered", sessionId: "source-session", turnId: "turn-1", itemId: questionItemId, taskId: null, sequence: BigInt(11),
+          type: "question.answered", actor: "user", correlationId: questionId, causationId: questionItemId,
+          idempotencyKey: "question-answer:location", payload: answerPayload },
       ],
       contextSnapshots: [{
         id: "history-context-snapshot", throughSequence: BigInt(5), schemaVersion: "agent-harness.context.v1",
@@ -117,10 +139,13 @@ describe("AgentForkService Turn projection", () => {
 
     expect(result.disposition).toBe("forked")
     const copied = copiedEvents.mock.calls[0]?.[0] as unknown as { data: Array<{ type: string; payload: unknown }> }
-    expect(copied.data.map(event => event.type)).toEqual(["turn.started", "item.completed"])
+    expect(copied.data.map(event => event.type)).toEqual(["turn.started", "item.completed", "item.started", "question.answered"])
+    expect(copied.data.find(event => event.type === "question.answered")?.payload).toEqual(answerPayload)
     const visible = copiedItems.mock.calls[0]?.[0] as unknown as { data: Array<{ content: unknown }> }
     expect(JSON.stringify(visible.data)).toContain("Visible user history")
+    expect(visible.data.map(item => item.content)).toContainEqual(questionContent)
     const serialized = JSON.stringify({ copied: copied.data.map(({ type, payload }) => ({ type, payload })), visible: visible.data })
+    expect(serialized).not.toContain("PRIVATE_OBJECTIVE_SCOPE_DIGEST")
     expect(serialized).not.toContain("PRIVATE_DISCOVERY_FACT_VALUE")
     expect(serialized).not.toContain("PRIVATE_OVERFLOW_VALUE")
     expect(serialized).not.toContain("PRIVATE_HISTORY_AUTHORIZATION_KEY")

@@ -521,9 +521,8 @@ jobs:
   agent-runtime-postgres:
     name: Agent runtime PostgreSQL integration
     runs-on: ubuntu-24.04
-    # This service exists only for this job; migrations and test writes stay in
-    # its throwaway database and never use repository/database secrets.
-    services:
+    # Each job gets fresh service containers and its own throwaway database.
+    services: &agent-runtime-services
       postgres:
         image: pgvector/pgvector:pg16
         env:
@@ -556,7 +555,8 @@ jobs:
       - uses: actions/setup-node@v4
         with: { node-version: 20, cache: pnpm }
       - run: pnpm install --frozen-lockfile
-      - name: Prepare the candidate role before the token-ledger migration
+      - &prepare-agent-runtime-candidate-role
+        name: Prepare the candidate role before the token-ledger migration
         env:
           DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
         run: |
@@ -588,7 +588,8 @@ jobs:
           }
           main().catch(error => { console.error(error); process.exitCode = 1 })
           NODE
-      - name: Apply existing migrations to the disposable PostgreSQL service
+      - &apply-agent-runtime-migrations
+        name: Apply existing migrations to the disposable PostgreSQL service
         env:
           DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
         run: pnpm --filter @jobcopilot/web exec prisma migrate deploy --schema prisma/schema.prisma
@@ -604,7 +605,8 @@ jobs:
           test "$AGENT_RUNTIME_PG_TEST_DISPOSABLE" = "true"
           test "$AGENT_RUNTIME_PG_TEST_REQUIRED" = "true"
           pnpm --filter @jobcopilot/worker exec vitest run --no-file-parallelism src/runtime/session-control/pause-recovery-pg.integration.test.ts
-      - name: Generate Web Prisma client for the Worker usage-route integration
+      - &generate-agent-runtime-prisma
+        name: Generate Web Prisma client for the Worker usage-route integration
         env:
           DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
         run: pnpm --filter @jobcopilot/web exec prisma generate --schema prisma/schema.prisma
@@ -625,7 +627,9 @@ jobs:
             src/lib/agent/control-plane/agent-root-usage-migration.pg.integration.test.ts \
             src/lib/agent/control-plane/agent-usage-reconciliation.pg.integration.test.ts \
             src/lib/agent/control-plane/agent-root-usage-reservations.pg.integration.test.ts
-      - name: Build Worker workspace before focused test
+      - &build-agent-runtime-worker
+        name: Build Worker workspace before focused test
+        id: worker_integration_build
         env:
           NODE_OPTIONS: --max-old-space-size=4096
         run: pnpm turbo build --filter=@jobcopilot/worker
@@ -747,7 +751,8 @@ jobs:
           pnpm --filter @jobcopilot/worker exec vitest run --no-file-parallelism \
             src/runtime/context/root-task-history-session-memory.pg.integration.test.ts
       - name: Verify root task history objective snapshots on disposable PostgreSQL
-        env:
+        if: ${{ !cancelled() && steps.worker_integration_build.outcome == 'success' }}
+        env: &objective-snapshot-test-env
           CI: "true"
           DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
           AGENT_RUNTIME_PG_TEST_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
@@ -757,6 +762,10 @@ jobs:
           AGENT_TURN_REDIS_TEST_DISPOSABLE: "true"
           AGENT_TURN_REDIS_TEST_URL: redis://127.0.0.1:6379/15
           REDIS_URL: redis://127.0.0.1:6379/15
+          NATIVE_V3_RESTART_SUITE: >-
+            root task history objective snapshot PostgreSQL durability
+            certified owner memory across a Worker process restart
+          NATIVE_V3_RESTART_CASE: resumes one linked native v3 build and reuses certified history on an explicit Objective
         run: |
           test "$CI" = "true"
           test "$DATABASE_URL" = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci"
@@ -768,7 +777,8 @@ jobs:
           test "$AGENT_TURN_REDIS_TEST_URL" = "redis://127.0.0.1:6379/15"
           test "$REDIS_URL" = "$AGENT_TURN_REDIS_TEST_URL"
           pnpm --filter @jobcopilot/worker exec vitest run --no-file-parallelism \
-            src/runtime/context/root-task-history-objective-snapshot.pg.integration.test.ts
+            src/runtime/context/root-task-history-objective-snapshot.pg.integration.test.ts \
+            --testNamePattern="^(?!$NATIVE_V3_RESTART_SUITE $NATIVE_V3_RESTART_CASE$)"
       - name: Create isolated disposable database for task wait RLS verification
         env:
           WAIT_RLS_ADMIN_URL: postgresql://postgres:postgres@127.0.0.1:5432/postgres
@@ -1175,6 +1185,20 @@ jobs:
           test "$AGENT_RUNTIME_PG_TEST_REQUIRED" = "true"
           pnpm --filter @jobcopilot/worker exec vitest run --no-file-parallelism \
             src/runtime/context/root-task-history-direct-pg.integration.test.ts
+      - name: Verify cross-session Root history plan on disposable PostgreSQL
+        env:
+          CI: "true"
+          AGENT_RUNTIME_PG_TEST_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          AGENT_RUNTIME_PG_TEST_DISPOSABLE: "true"
+          AGENT_RUNTIME_PG_TEST_REQUIRED: "true"
+        run: |
+          test "$CI" = "true"
+          test "$AGENT_RUNTIME_PG_TEST_URL" = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci"
+          test "$AGENT_RUNTIME_PG_TEST_DISPOSABLE" = "true"
+          test "$AGENT_RUNTIME_PG_TEST_REQUIRED" = "true"
+          pnpm --filter @jobcopilot/worker exec vitest run --no-file-parallelism \
+            src/runtime/context/root-task-history-cross-session-window.fixture.test.ts \
+            src/runtime/context/root-task-history-cross-session-window-pg.integration.test.ts
       - name: Verify historical discovery result pages on disposable PostgreSQL
         env:
           CI: "true"
@@ -1200,6 +1224,20 @@ jobs:
           test "$AGENT_RUNTIME_PG_TEST_DISPOSABLE" = "true"
           test "$AGENT_RUNTIME_PG_TEST_REQUIRED" = "true"
           pnpm --filter @jobcopilot/worker exec vitest run --no-file-parallelism src/runtime/context/objective-history-projection-pg.integration.test.ts
+      - name: Verify eligible history window seeks on disposable PostgreSQL
+        if: ${{ !cancelled() && steps.worker_integration_build.outcome == 'success' }}
+        env:
+          CI: "true"
+          AGENT_RUNTIME_PG_TEST_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          AGENT_RUNTIME_PG_TEST_DISPOSABLE: "true"
+          AGENT_RUNTIME_PG_TEST_REQUIRED: "true"
+        run: |
+          test "$CI" = "true"
+          test "$AGENT_RUNTIME_PG_TEST_URL" = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci"
+          test "$AGENT_RUNTIME_PG_TEST_DISPOSABLE" = "true"
+          test "$AGENT_RUNTIME_PG_TEST_REQUIRED" = "true"
+          pnpm --filter @jobcopilot/worker exec vitest run --no-file-parallelism \
+            src/runtime/context/root-task-history-eligible-window-pg.integration.test.ts
       - name: Verify objective history backfill on disposable PostgreSQL
         env:
           CI: "true"
@@ -1432,6 +1470,66 @@ jobs:
         env:
           AGENT_RUNTIME_PG_TEST_REQUIRED: "true"
         run: pnpm --filter @jobcopilot/worker exec vitest run src/runtime/turns/recovery-scanner-lock-order-pg.integration.test.ts
+  agent-native-v3-restart:
+    name: Native v3 Objective history restart on disposable PostgreSQL and Redis
+    runs-on: ubuntu-24.04
+    services: *agent-runtime-services
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 20, cache: pnpm }
+      - run: pnpm install --frozen-lockfile
+      - *prepare-agent-runtime-candidate-role
+      - *apply-agent-runtime-migrations
+      - *generate-agent-runtime-prisma
+      - *build-agent-runtime-worker
+      - name: Verify the exact native v3 Objective history restart
+        env: *objective-snapshot-test-env
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$CI" = "true"
+          test "$DATABASE_URL" = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci"
+          test "$AGENT_RUNTIME_PG_TEST_URL" = "$DATABASE_URL"
+          test "$AGENT_RUNTIME_PG_TEST_DISPOSABLE" = "true"
+          test "$AGENT_RUNTIME_PG_TEST_REQUIRED" = "true"
+          test "$RUN_AGENT_TURN_REDIS_INTEGRATION" = "1"
+          test "$AGENT_TURN_REDIS_TEST_DISPOSABLE" = "true"
+          test "$AGENT_TURN_REDIS_TEST_URL" = "redis://127.0.0.1:6379/15"
+          test "$REDIS_URL" = "$AGENT_TURN_REDIS_TEST_URL"
+
+          RESULT_PATH="$RUNNER_TEMP/native-v3-restart-vitest.json"
+          test ! -e "$RESULT_PATH"
+          pnpm --filter @jobcopilot/worker exec vitest run --no-file-parallelism \
+            src/runtime/context/root-task-history-objective-snapshot.pg.integration.test.ts \
+            --testNamePattern="^$NATIVE_V3_RESTART_SUITE $NATIVE_V3_RESTART_CASE$" \
+            --reporter=default --reporter=json --outputFile.json="$RESULT_PATH"
+          node - "$RESULT_PATH" <<'NODE'
+          const { readFileSync } = require("node:fs")
+          const { basename } = require("node:path")
+          let report
+          try {
+            report = JSON.parse(readFileSync(process.argv[2], "utf8"))
+          } catch {
+            console.error("Native v3 restart report was missing or unreadable.")
+            process.exit(1)
+          }
+          const suite = report?.testResults?.[0]
+          const tests = Array.isArray(suite?.assertionResults) ? suite.assertionResults : []
+          const title = process.env.NATIVE_V3_RESTART_CASE
+          const fullName = process.env.NATIVE_V3_RESTART_SUITE + " " + title
+          const selected = tests.filter(test => test?.title === title && test?.fullName === fullName)
+          const executed = tests.filter(test => test?.status === "passed" || test?.status === "failed")
+          if (report?.success !== true || report.testResults?.length !== 1 || suite?.status !== "passed"
+            || basename(suite.name ?? "") !== "root-task-history-objective-snapshot.pg.integration.test.ts"
+            || report.numPassedTests !== 1 || report.numFailedTests !== 0
+            || selected.length !== 1 || selected[0].status !== "passed" || executed.length !== 1) {
+            console.error("The native v3 restart did not execute and pass exactly the named case.")
+            process.exit(1)
+          }
+          console.log("Verified the exact native v3 Objective history restart passed.")
+          NODE
   custom-agent-role-migration-postgres:
     name: CustomAgentRole migration PostgreSQL integration
     runs-on: ubuntu-latest

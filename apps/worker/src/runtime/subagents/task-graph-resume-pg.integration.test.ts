@@ -12,7 +12,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import type { HarnessModelRequest, ModelAdapter } from "@jobcopilot/agent-model"
 import type { RepositoryJsonValue } from "@jobcopilot/agent-protocol"
 import { formatObjectiveLocationSteerMessage } from "@jobcopilot/agent-protocol"
-import { canonicalJson, redactSensitiveText } from "@jobcopilot/shared"
+import { canonicalJson, redactAgentEvent, redactSensitiveText } from "@jobcopilot/shared"
 import {
   OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT,
   parseObjectiveTailorFinalOutcomeSidecar,
@@ -46,8 +46,9 @@ import { turnJobId } from "../turns/recovery-scanner.js"
 import { loadCanonicalTurnState } from "../canonical-turn-state.js"
 import { resolveRootTaskVerificationRequirements } from "../context/root-task-objective.js"
 import { loadTaskGraphCurrentObservation, mergeTaskGraphCurrentObservation } from "../canonical-turn-task-graph-context.js"
-import { createPgInputClaimStore } from "../context/input-claim-store.js"
-import { createPgContextOwnerFence, StepContextBuilder } from "../context/step-context-builder.js"
+import { createPgInputClaimStore, createPgInputClaimTransaction } from "../context/input-claim-store.js"
+import { createPgContextOwnerFence, StepContextBuilder, type StepContext } from "../context/step-context-builder.js"
+import { attachAnalystCoverageCandidate, readAnalystCoverageBasis, type AnalystCoverageCandidate } from "../context/task-graph-analyst-coverage-context.js"
 import { checkTaskGraphTerminalVerification, TASK_GRAPH_VERIFICATION_BLOCKER } from "../turns/turn-execution-completion-gate.js"
 import { executionOwnerFence } from "../execution-owner.js"
 import { PgCoordinationStore } from "../mailbox/store.js"
@@ -74,7 +75,9 @@ import { drainTaskGraphStopOutbox, TASK_GRAPH_STOP_OUTBOX_TOPIC } from "./task-g
 import { TASK_GRAPH_SNAPSHOT_VERSION, parseTaskGraphSnapshot, taskGraphItemId, taskGraphLifecycleKey, taskGraphProposalKey } from "./task-graph-snapshot.js"
 import { buildTaskGraphFinalSummaryBinding, TASK_GRAPH_FINAL_SUMMARY_BINDING } from "./task-graph-final-summary-binding.js"
 import { buildGroundedTaskGraphFinalResponse } from "./task-graph-final-response.js"
-import { loadTaskGraph, lockTaskGraphScope } from "./task-graph-pg-state.js"
+import { currentTaskGraph, loadTaskGraph, lockTaskGraphScope } from "./task-graph-pg-state.js"
+import { OBJECTIVE_ANALYST_LOCATION_BINDING_EVENT, readObjectiveAnalystLocationBinding } from "./task-graph-analyst-location-binding.js"
+import { OBJECTIVE_ANALYST_LOCATION_PURPOSE, OBJECTIVE_ANALYST_LOCATION_QUESTION } from "../turns/turn-question-contract.js"
 import { parseStoredTaskGraphVerificationReport, TASK_GRAPH_EMPTY_ANALYST_VERIFIER_VERSION } from "./task-graph-verification-report.js"
 import { hasNoCurrentAttemptTaskGraphToolReceipts } from "./task-graph-empty-analyst-proof.js"
 import { rootRecoveryEligibility } from "./task-graph-pg-lifecycle.js"
@@ -86,6 +89,8 @@ import { readTaskGraphConfirmedLocationSteer } from "./task-graph-confirmed-loca
 import { parseObjectiveTailorWaveCandidateWitness } from "./objective-tailor-wave-witness.js"
 import { parseTaskGraphSupersededScoutRetirementReceipt, TASK_GRAPH_SUPERSEDED_SCOUT_RETIREMENT_EVENT_TYPE } from "./task-graph-scout-retirement-contract.js"
 import { readSteeringReconciliationState } from "./steering-reconciliation-read.js"
+import { buildCognitiveActionAgenda } from "../turns/cognitive-action-agenda.js"
+import { buildCognitiveAgendaReceipt, cognitiveAgendaReceiptIdempotencyKey } from "../turns/cognitive-agenda-receipt.js"
 
 const DATABASE_NAME = "applymate_agent_brain_ci"
 const authorizeUnreservedUsage = async () => ({
@@ -109,6 +114,12 @@ const OBJECTIVE_TAILOR_DIAGNOSTIC_CALL_PREFIX = "p3-1327-objective-tailor:"
 const DISCOVERY_RESTART_DIAGNOSTIC_CALL_IDS = new Set([
   DISCOVERY_RESTART_WAIT_CALL_ID, DISCOVERY_RESTART_ANALYST_PLAN_CALL_ID, DISCOVERY_RESTART_ANALYST_WAIT_CALL_ID,
 ])
+// 565s to the latest failing phase: 45s parent suspend + 20s dispatch poll + 10s Worker 1 join,
+// 45s Worker 2 readiness + 120s first history + 10s Worker 2 join, 45s Worker 3 readiness,
+// 180s resumed history, and 90s Root completion. Cleanup can add 210s: 45s recovery Worker
+// readiness + 150s owner-scoped drain + 15s Worker 3 graceful/forced shutdown. Reserve 125s for
+// setup, classified failure readback, and the post-completion dispatch/final-proof reads.
+const SCOUT_HISTORY_RESTART_TEST_TIMEOUT_MS = 565_000 + 210_000 + 125_000
 const FOLLOW_UP_PLAN_CALL_ID = "p3-resume-follow-up-plan"
 const FOLLOW_UP_WAIT_CALL_ID = "p3-resume-follow-up-wait"
 const RESTART_FOLLOW_UP_GOAL = "Verify the restored TaskGraph summary after restart"
@@ -1415,9 +1426,11 @@ function instrumentPrivateWaitReader(pool: Pool, currentExecution: () => number)
   }
 }
 
-function processFixtureFailureCategory(output: readonly string[], prefix: string): string {
+function processFixtureFailureCategory(
+  output: readonly string[], prefix: string, allowed: ReadonlySet<string> = PROCESS_FIXTURE_FAILURE_CATEGORIES,
+): string {
   const marker = output.find(line => line.startsWith(prefix))
-  return diagnosticEnum(marker?.slice(prefix.length), PROCESS_FIXTURE_FAILURE_CATEGORIES) ?? "none"
+  return diagnosticEnum(marker?.slice(prefix.length), allowed) ?? "none"
 }
 
 function latestProcessFixtureStage(
@@ -2596,6 +2609,12 @@ function compactTurnProgressDiagnostics(progress: string, maxCharacters = 1_600)
 const SCOUT_HISTORY_ROOT_FAILURE_STAGES = new Set([
   "not_started", "second_worker_ready", "history_resumed", "parent_model_failed", "restored_final_graph",
 ])
+const SCOUT_HISTORY_ROOT_MODEL_FAILURE_CATEGORIES = new Set([
+  ...PROCESS_FIXTURE_FAILURE_CATEGORIES,
+  "restored_scout_incomplete", "archived_scout_wait_missing", "analyst_plan_tool_missing", "analyst_plan_receipt_invalid",
+  "analyst_wait_tool_missing", "analyst_wait_receipt_invalid", "archived_analyst_wait_missing",
+  "analyst_verification_invalid", "final_graph_incomplete",
+])
 
 function compactScoutHistoryRootFailureDiagnostics(
   progress: string,
@@ -2627,7 +2646,9 @@ function compactScoutHistoryRootFailureDiagnostics(
   }
   return boundedDiagnostic(JSON.stringify({
     workerStage,
-    parentModelFailure: processFixtureFailureCategory(workerOutput, "P3_DISCOVERY_PARENT_MODEL_FAILURE "),
+    parentModelFailure: processFixtureFailureCategory(
+      workerOutput, "P3_DISCOVERY_PARENT_MODEL_FAILURE ", SCOUT_HISTORY_ROOT_MODEL_FAILURE_CATEGORIES,
+    ),
     rootStepFailure: failedStep ? {
       ordinal: diagnosticBoundedCount(failedStep.ordinal),
       status: diagnosticEnum(failedStep.status, STEP_DIAGNOSTIC_STATUSES),
@@ -6870,10 +6891,21 @@ function scoutHistoryResumeFailureDiagnostics(output: readonly string[]): Record
   }
 }
 
-async function waitForScoutHistoryResumeLine(child: ProcessFixtureChild, timeoutMs: number): Promise<string> {
+async function waitForScoutHistoryResumeLine(
+  child: ProcessFixtureChild,
+  timeoutMs: number,
+  scoutTaskId: string,
+  onScoutAttemptStarted: () => void,
+): Promise<string> {
   const resumedPrefix = "P3_DISCOVERY_SCOUT_HISTORY_RESUMED "
+  const scoutStartedLine = `P3_DISCOVERY_CHILD_STARTED ${scoutTaskId} scout`
   const deadline = Date.now() + timeoutMs
+  let scoutAttemptStartObserved = false
   while (Date.now() < deadline) {
+    if (!scoutAttemptStartObserved && child.output.includes(scoutStartedLine)) {
+      scoutAttemptStartObserved = true
+      onScoutAttemptStarted()
+    }
     const resumed = child.output.find(line => line.startsWith(resumedPrefix))
     if (resumed) return resumed
     if (child.output.some(line => line.startsWith(SCOUT_HISTORY_RESUME_FAILURE_PREFIX))) {
@@ -9048,6 +9080,22 @@ describe("compact TaskGraph wait failure diagnostics", () => {
     expect(JSON.stringify(witness)).not.toContain(privateText)
     expect(JSON.stringify(witness)).not.toContain("P3_DISCOVERY")
     expect(JSON.stringify(witness).length).toBeLessThanOrEqual(900)
+  })
+
+  it("keeps resumed Scout model guard categories scoped and rejects extended markers", () => {
+    const prefix = "P3_DISCOVERY_PARENT_MODEL_FAILURE "
+    for (const category of ["restored_scout_incomplete", "archived_scout_wait_missing", "analyst_plan_tool_missing",
+      "analyst_plan_receipt_invalid", "analyst_wait_tool_missing", "analyst_wait_receipt_invalid",
+      "archived_analyst_wait_missing", "analyst_verification_invalid", "final_graph_incomplete"]) {
+      const marker = [`${prefix}${category}`]
+      expect(JSON.parse(compactScoutHistoryRootFailureDiagnostics("{}", marker))).toMatchObject({
+        workerStage: "parent_model_failed", parentModelFailure: category,
+      })
+      expect(processFixtureFailureCategory(marker, prefix)).toBe("none")
+    }
+    const witness = compactScoutHistoryRootFailureDiagnostics("{}", [`${prefix}archived_scout_wait_missing:private-detail`])
+    expect(JSON.parse(witness)).toMatchObject({ parentModelFailure: "none" })
+    expect(witness).not.toContain("private-detail")
   })
 
   it("retains allowlisted counts from preprojected root tool diagnostics", () => {
@@ -11307,11 +11355,13 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
   const locationForeignOwner = fixture()
   const leaseRecoveryOwner = fixture()
   const coverageRepairOwner = fixture()
+  const coverageAdvisoryOwner = fixture()
   const scoutUnionOwner = fixture()
   const objectiveScoutAuthorityOwner = fixture()
   const objectiveAnalystAuthorityOwner = fixture()
   const objectiveTailorAcceptanceOwner = fixture()
   const objectiveTailorDenialOwner = fixture()
+  const objectiveLocationOwners = [fixture(), fixture()] as const
   const objectiveFindingPartitionOwner = fixture()
   const objectiveTailorWaveOwner = fixture()
   const objectiveEmptySearchOwner = fixture()
@@ -11384,6 +11434,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     await seed(pool, locationForeignOwner, "waiting_for_user")
     await seed(pool, leaseRecoveryOwner, "waiting_for_user", DISCOVERY_FIXTURE_TURN_LIMITS)
     await seed(pool, coverageRepairOwner, "waiting_for_user", { ...TASK_GRAPH_FIXTURE_TURN_LIMITS, maxSteps: 13 })
+    await seed(pool, coverageAdvisoryOwner, "waiting_for_user", TASK_GRAPH_FIXTURE_TURN_LIMITS)
     await seed(pool, scoutUnionOwner, "waiting_for_user", TASK_GRAPH_FIXTURE_TURN_LIMITS)
     await seed(pool, emptyAnalystOwner, "waiting_for_user", TASK_GRAPH_FIXTURE_TURN_LIMITS)
     await seed(pool, emptyAnalystOrphanOwner, "waiting_for_user", TASK_GRAPH_FIXTURE_TURN_LIMITS)
@@ -11421,10 +11472,10 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       discoveryFailureOwner, discoveryRestartOwner, scoutHistoryRestartOwner, verificationRepairOwner, lateRepairOwner,
       locationRepairOwner, locationMismatchOwner, locationConflictOwner, locationForeignOwner, replanApplicabilityOwner, supersededReadOnlyScoutOwner,
       successiveReplanOwner, successiveReplanProcessOwner, leaseRecoveryOwner,
-      coverageRepairOwner, scoutUnionOwner, emptyAnalystOwner, emptyAnalystOrphanOwner, emptyAnalystCurrentReceiptOwner,
+      coverageRepairOwner, coverageAdvisoryOwner, scoutUnionOwner, emptyAnalystOwner, emptyAnalystOrphanOwner, emptyAnalystCurrentReceiptOwner,
       emptyAnalystMutationOwner, rootRecoveryScanOwner, archivedWaitOwner, objectiveScoutAuthorityOwner,
       objectiveAnalystAuthorityOwner, objectiveTailorAcceptanceOwner, objectiveTailorDenialOwner,
-      objectiveFindingPartitionOwner, objectiveTailorWaveOwner, objectiveEmptySearchOwner]
+      objectiveFindingPartitionOwner, objectiveTailorWaveOwner, objectiveEmptySearchOwner, ...objectiveLocationOwners]
     const allFixtureWorkersExited = [...fixtureProcessChildren].every(processFixtureExited)
     if (!allFixtureWorkersExited) cleanupFailures.push("fixture process Workers are not proven exited; queue cleanup was refused")
     let ownerRowsMayBeDeleted = false
@@ -16593,6 +16644,27 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     const jobId = fixtureJobId(value.suffix)
     const paddingJobId = fixtureJobId(value.suffix, 1)
     const restartWorkerEnv = { BULLMQ_STALLED_INTERVAL_MS: "30000" }
+    type ScoutHistoryCheckpoint =
+      | "waiting_for_parent_suspend"
+      | "parent_worker_exited"
+      | "waiting_for_scout_history"
+      | "first_scout_history_committed"
+      | "first_attempt_worker_exited"
+      | "waiting_for_recovery_worker"
+      | "recovery_worker_ready"
+      | "waiting_for_scout_retry"
+      | "scout_retry_started"
+      | "recovery_load_committed"
+      | "model_context_resume_verified"
+      | "waiting_for_root_completion"
+      | "root_turn_completed"
+      | "final_verification"
+    const reportedCheckpoints = new Set<ScoutHistoryCheckpoint>()
+    const checkpoint = (stage: ScoutHistoryCheckpoint) => {
+      if (reportedCheckpoints.has(stage)) return
+      reportedCheckpoints.add(stage)
+      console.info(`Scout restart checkpoint ${stage}`)
+    }
     let workerOne: ProcessFixtureChild | undefined
     let workerTwo: ProcessFixtureChild | undefined
     let workerThree: ProcessFixtureChild | undefined
@@ -17117,6 +17189,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         jobId, value.userId,
       ])
       workerOne = startTaskGraphRestartWorker("park-discovery", { ...value, jobId }, restartWorkerEnv)
+      checkpoint("waiting_for_parent_suspend")
       await waitForProcessLine(workerOne, "P3_DISCOVERY_PARENT_SUSPENDED ", 45_000)
       const turn = await pool!.query<{ status: string; rootTaskId: string | null }>(
         `SELECT "status", "rootTaskId" FROM "agent_turns" WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3`,
@@ -17140,11 +17213,13 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       await firstExit
       expect(workerOne.signalCode).toBe("SIGKILL")
       expect(dispatch.attemptCount).toBeGreaterThan(0)
+      checkpoint("parent_worker_exited")
 
       workerTwo = startTaskGraphRestartWorker("resume-discovery", {
         ...value, jobId, paddingJobId, scoutHistoryWitness: true, pauseScoutHistoryBeforeNextStep: true,
       }, restartWorkerEnv)
       await waitForProcessLine(workerTwo, "P3_DISCOVERY_SECOND_WORKER_READY ", 45_000)
+      checkpoint("waiting_for_scout_history")
       let committedLine: string
       try {
         committedLine = await waitForProcessLine(workerTwo, "P3_DISCOVERY_SCOUT_HISTORY_COMMITTED ", 120_000)
@@ -17171,10 +17246,12 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       expect(activeScout.rows).toHaveLength(1)
       expect(activeScout.rows[0]).toMatchObject({ status: "running", attemptCount: 1, leaseExpiresAt: expect.any(Date) })
       expect(activeScout.rows[0]!.leaseExpiresAt!.getTime()).toBeGreaterThan(Date.now())
+      checkpoint("first_scout_history_committed")
 
       await noteExactScoutAtCrash(workerTwo, rootTaskId!)
       await killProcessFixture(workerTwo)
       expect(workerTwo.signalCode).toBe("SIGKILL")
+      checkpoint("first_attempt_worker_exited")
       for (const event of processDiscoveryTurnWorkerDiagnostics(workerTwo, undefined)) {
         if (event.event === "active" && typeof event.generation === "number") {
           noteFixtureSigkillTurnJob(workerTwo, turnQueueName!, turnDispatch.turnJobId(value.turnId, event.generation))
@@ -17183,21 +17260,34 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       workerThree = startTaskGraphRestartWorker("resume-discovery", {
         ...value, jobId, paddingJobId, scoutHistoryWitness: true, historyReference: before.reference,
       }, restartWorkerEnv)
+      checkpoint("waiting_for_recovery_worker")
       await waitForProcessLine(workerThree, "P3_DISCOVERY_SECOND_WORKER_READY ", 45_000)
+      checkpoint("recovery_worker_ready")
+      checkpoint("waiting_for_scout_retry")
       let resumedLine: string
       try {
-        resumedLine = await waitForScoutHistoryResumeLine(workerThree, 180_000)
+        resumedLine = await waitForScoutHistoryResumeLine(
+          workerThree, 180_000, scoutTaskIdForCleanup!, () => checkpoint("scout_retry_started"),
+        )
       } catch (error) {
-        const checkpoint = await scoutHistoryResumeFailureCheckpoint(
+        const resumeFailureSnapshot = await scoutHistoryResumeFailureCheckpoint(
           scoutTaskIdForCleanup!, rootTaskId!, before.reference, workerThree,
         )
+        const resumeFailureRecord = record(resumeFailureSnapshot)
+        if (typeof resumeFailureRecord?.attemptTwoModelStartedCount === "number"
+          && resumeFailureRecord.attemptTwoModelStartedCount > 0) {
+          checkpoint("recovery_load_committed")
+        }
         const failureKind = workerThree.output.some(line => line.startsWith(SCOUT_HISTORY_RESUME_FAILURE_PREFIX))
           ? "resume_loader_rejected" : processLineWaitFailureKind(error, "P3_DISCOVERY_SCOUT_HISTORY_RESUMED ")
-        throw new Error(`Resumed Scout history wait failed (${failureKind}); safe checkpoint=${JSON.stringify(checkpoint)}`)
+        throw new Error(`Resumed Scout history wait failed (${failureKind}); safe checkpoint=${JSON.stringify(resumeFailureSnapshot)}`)
       }
       const resumed = record(JSON.parse(resumedLine.slice("P3_DISCOVERY_SCOUT_HISTORY_RESUMED ".length)))
+      checkpoint("recovery_load_committed")
       expect(resumed).toMatchObject({ attempt: 2, compactContext: true, rawHistoryAbsent: true })
       expect(typeof resumed?.modelMessageBytes === "number" && resumed.modelMessageBytes < 64 * 1024).toBe(true)
+      checkpoint("model_context_resume_verified")
+      checkpoint("waiting_for_root_completion")
       try {
         await waitForTurnStatus(pool!, value.turnId, "completed", 90_000,
           DISCOVERY_RESTART_WAIT_CALL_ID, [DISCOVERY_RESTART_ANALYST_PLAN_CALL_ID, DISCOVERY_RESTART_ANALYST_WAIT_CALL_ID])
@@ -17216,6 +17306,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         } catch { /* Keep the original bounded turn status failure if readback is unavailable. */ }
         throw new Error(`Scout history root completion failed; status=${JSON.stringify(failure)}; safe checkpoint=${JSON.stringify(checkpoint)}; rootFailureWitness=${rootFailureWitness}; progress=${progress}`)
       }
+      checkpoint("root_turn_completed")
 
       const recoveredDispatch = await waitForRecoveredScoutDispatchCompletion(
         scoutTaskIdForCleanup!, rootTaskId!, dispatch.attemptCount,
@@ -17284,6 +17375,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       expect(turnResult.rows[0]?.status).toBe("completed")
       if (!finalResponse || !rootTaskId) throw new Error("Scout history restart final proof was missing")
       await expectGroundedTaskGraphFinalCopies(pool!, value, rootTaskId, finalResponse, "p3-process-restart-discovery-shortlist-ready")
+      checkpoint("final_verification")
     } finally {
       const cleanupProblems: string[] = []
       try {
@@ -17329,7 +17421,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       cleanupFailure = cleanupProblems.length ? cleanupProblems.join("; ") : undefined
     }
     if (cleanupFailure) throw new Error("Scout discovery history fixture cleanup failed: " + cleanupFailure)
-  }, 300_000)
+  }, SCOUT_HISTORY_RESTART_TEST_TIMEOUT_MS)
 
   it("keeps pre-steer Scout evidence out of the current final summary after a real replan", async () => {
     const value = replanApplicabilityOwner
@@ -22587,6 +22679,490 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     expect(clarificationCallCounts.rows).toEqual([{ questionCalls: 1, questions: 1 }])
   }, 90_000)
 
+
+  async function runStructuredObjectiveLocationWitness(value: Fixture, findingCity: "Dublin" | "Amsterdam") {
+    const database = pool!
+    const [workerQueue, canonical, subagentQueue, childRuntime, turns] = await Promise.all([
+      import("../../queue/production-bootstrap.js"),
+      import("../canonical-turn-runtime.js"),
+      import("../../queue/subagent-queue.js"),
+      import("./production-child-runtime.js"),
+      import("../turns/turn-queue.js"),
+    ])
+    turnQueueName = turns.TURN_QUEUE_NAME
+    childQueueName = subagentQueue.SUBAGENT_QUEUE_NAME
+
+    const objective = "Find two eligible European engineering roles and assess a candidate after clarification"
+    const analystGoal = "Assess one candidate from the verified Scout result"
+    const requirements = {
+      schemaVersion: "agent-harness.v2.objective-requirements.v2",
+      requirements: [
+        { id: "candidate-count", check: { kind: "candidate_count_gte", minimum: 2 } },
+        { id: "candidate-location", check: { kind: "candidate_location_in", locations: ["amsterdam", "dublin"] } },
+      ],
+    } as const satisfies ObjectiveStartFixtureCommand["verificationRequirements"]
+    const scoutVerification = {
+      schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION_V2,
+      role: "scout",
+      criteria: requirements.requirements,
+    } as const
+    // The first Scout-only graph must already satisfy the pinned Objective requirements.
+    const expectedTurnStatus = findingCity === "Dublin" ? "completed" : "failed"
+    const dublinId = fixtureJobId(value.suffix)
+    const amsterdamId = fixtureJobId(value.suffix, 1)
+    const findingJobId = findingCity === "Dublin" ? dublinId : amsterdamId
+    await database.query('INSERT INTO "User" ("id", "email", "updatedAt") VALUES ($1, $2, CURRENT_TIMESTAMP)',
+      [value.userId, value.userId + "@example.invalid"])
+    await database.query(`INSERT INTO "agent_sessions" ("id", "userId", "goal", "status", "source", "updatedAt")
+      VALUES ($1, $2, $3, 'running', 'test', CURRENT_TIMESTAMP)`, [value.sessionId, value.userId, objective])
+    await database.query(`INSERT INTO "Job" ("id", "userId", "company", "role", "location", "status", "url", "description", "source", "updatedAt")
+      VALUES ($1, $2, 'Fixture Labs', 'Software Engineer', 'Dublin', 'saved',
+             'https://jobs.example.invalid/objective-location-dublin', 'Build reliable services', 'greenhouse', CURRENT_TIMESTAMP),
+             ($3, $2, 'Fixture Labs', 'Software Engineer', 'Amsterdam', 'saved',
+             'https://jobs.example.invalid/objective-location-amsterdam', 'Build reliable services', 'greenhouse', CURRENT_TIMESTAMP)`,
+      [dublinId, value.userId, amsterdamId])
+
+    const startService = await createDisposableWebObjectiveStartService(databaseUrl!)
+    const priorLocationVerification = process.env.AGENT_OBJECTIVE_LOCATION_VERIFICATION_ENABLED
+    try {
+      process.env.AGENT_OBJECTIVE_LOCATION_VERIFICATION_ENABLED = "1"
+      const started = await startService.commands.start({
+        sessionId: value.sessionId, userId: value.userId, clientMessageId: "objective-location-start:" + value.suffix,
+        source: "user", objective, content: [{ type: "text", text: objective }], verificationRequirements: requirements,
+      })
+      expect(started.disposition).toBe("started")
+      value.turnId = started.turnId
+    } finally {
+      if (priorLocationVerification === undefined) delete process.env.AGENT_OBJECTIVE_LOCATION_VERIFICATION_ENABLED
+      else process.env.AGENT_OBJECTIVE_LOCATION_VERIFICATION_ENABLED = priorLocationVerification
+      await startService.prisma.$disconnect()
+    }
+
+    const flags: ProductionAgentFlags = {
+      taskGraphPlanningEnabled: true, childExecutionEnabled: true, coordinationEnabled: true,
+      consumeWaitOutcomes: true, canonicalAutomationEnabled: false, turnBoundaryCompactionEnabled: false,
+    }
+    const profile: ModelAdapter["profile"] = {
+      provider: "fixture", model: "fixture-model", nativeTools: true, structuredOutput: true, streaming: true,
+      continuationCursor: false, supportsParallelTools: false, supportsStreamingToolArgs: false,
+      supportsReasoningSummary: false, supportsResponseContinuation: false, supportsProviderConversation: false,
+      supportsBackgroundResponse: false, maxContextTokens: null, maxOutputTokens: 128, costClass: "low",
+    }
+    const scoutPlanCall = "objective-location-scout-plan"
+    const analystPlanCall = "objective-location-analyst-plan"
+    const questionCall = "objective-location-question"
+    const scoutWaitKey = "objective-location-scout-wait:" + value.turnId
+    const analystWaitKey = "objective-location-analyst-wait:" + value.turnId
+    const rootFinal = "The search and analysis for this Objective are complete."
+    let rootTaskId = ""
+    let scoutTaskId = ""
+    let analystTaskId = ""
+    let graphRevisionAtAsk = 0
+    let choiceValue = ""
+    let rootStage = 0
+    let rootCheck = "not_started"
+    let analystCheck = "not_started"
+    let analystOutcome: { status: string; errorCode: string | null } | undefined
+    let findingRead = false
+    const analystGuidance = new Set<string>()
+    const analystRequests: string[] = []
+
+    const startWorker = async (workerId: string) => {
+      const runtime = await canonical.createCanonicalTurnRuntime(database, {
+        workerId, productionFlags: flags, authorizeUsage: authorizeUnreservedUsage,
+        taskGraphCommandPort: createPgTaskGraphCommandPort(database),
+        taskGraphTemplates: TASK_GRAPH_TEMPLATES,
+        modelRuntimeFactory: () => {
+          const adapter: ModelAdapter = {
+            id: "objective-location-root-fixture", profile,
+            async *stream(request) {
+              if (request.metadata.userId !== value.userId || request.metadata.sessionId !== value.sessionId
+                || request.metadata.turnId !== value.turnId) throw new Error("Objective witness Root scope mismatch")
+              yield { type: "usage", inputTokens: 1, outputTokens: 1, estimatedCostUsd: 0 }
+              const stage = rootStage++
+              rootCheck = ["initial_plan", "scout_wait", "scout_graph", "resumed_root", "analyst_plan_receipt"][stage] ?? "final"
+              if (stage === 0) {
+                rootTaskId = await readOwnedTaskGraphRootId(database, value, request.metadata.taskId)
+                yield { type: "tool_call_completed", callId: scoutPlanCall, name: "agent.plan", arguments: {
+                  expectedRevision: 0,
+                  nodes: [{ key: "scout", templateId: "scout", goal: "Find two eligible engineering roles",
+                    successCriteria: ["Return two evidence-bound candidates"], dependsOn: [], verification: scoutVerification }],
+                } }
+              } else if (stage === 1) {
+                const taskIds = planTaskIds(request, scoutPlanCall, 1)
+                scoutTaskId = taskIds[0]!
+                yield { type: "tool_call_completed", callId: "objective-location-wait-scout", name: "agent.wait", arguments: {
+                  idempotencyKey: scoutWaitKey, taskIds, mode: "all", timeoutMs: 20_000,
+                } }
+              } else if (stage === 2) {
+                const graph = currentGraphFromRequest(request)
+                const scout = Array.isArray(graph?.nodes) ? record(graph.nodes[0]) : null
+                expect(scout).toMatchObject({ key: "scout", taskId: scoutTaskId, status: "completed" })
+                rootCheck = "scout_report"
+                expectPassedVerificationReport(scout?.verificationReport, "candidate-count", "candidate-location")
+                if (typeof graph?.revision !== "number") throw new Error("Missing current Scout graph revision")
+                graphRevisionAtAsk = graph.revision
+                rootCheck = "native_question_tool"
+                expect(request.tools.some(tool => record(tool)?.name === "agent.ask_user")).toBe(true)
+                yield { type: "tool_call_completed", callId: questionCall, name: "agent.ask_user", arguments: {
+                  purpose: OBJECTIVE_ANALYST_LOCATION_PURPOSE,
+                } }
+              } else if (stage === 3) {
+                expect(request.metadata.taskId).toBe(rootTaskId)
+                rootCheck = "recovered_question_observation"
+                expectAdmittedNativeClarificationObservation(request, OBJECTIVE_ANALYST_LOCATION_QUESTION, choiceValue, graphRevisionAtAsk)
+                rootCheck = "recovered_scout_graph"
+                const graph = currentGraphFromRequest(request)
+                expect(graph?.revision).toBe(graphRevisionAtAsk)
+                const nodes = Array.isArray(graph?.nodes) ? graph.nodes.map(record) : []
+                expect(nodes.map(node => node?.key)).toEqual(["scout"])
+                expect(nodes[0]).toMatchObject({ taskId: scoutTaskId, status: "completed" })
+                yield { type: "tool_call_completed", callId: analystPlanCall, name: "agent.plan", arguments: {
+                  expectedRevision: graphRevisionAtAsk,
+                  nodes: [{ key: "analyst", templateId: "analyst", goal: analystGoal, dependsOn: ["scout"],
+                    successCriteria: ["Return one evidence-bound finding"], verification: DISCOVERY_ANALYST_VERIFICATION }],
+                } }
+              } else if (stage === 4) {
+                const taskIds = planTaskIds(request, analystPlanCall, 1)
+                analystTaskId = taskIds[0]!
+                yield { type: "tool_call_completed", callId: "objective-location-wait-analyst", name: "agent.wait", arguments: {
+                  idempotencyKey: analystWaitKey, taskIds, mode: "all", timeoutMs: 20_000,
+                } }
+              } else {
+                yield { type: "text_delta", text: rootFinal }
+                yield { type: "completed", finishReason: "stop" }
+                return
+              }
+              yield { type: "completed", finishReason: "tool_calls" }
+            },
+          }
+          return { adapter, registry: {} as never, candidates: [] }
+        },
+      })
+      const execute = childRuntime.createProductionChildExecutor({
+        pool: database, authorizeUsage: authorizeUnreservedUsage,
+        modelRuntimeFactory: ({ task }): ModelAdapter => {
+          if (task.role === "auditor" && task.taskType === "native_verification") {
+            const control = parseNativeVerificationControl(task.expectedOutputSchema)
+            const packet = control ? parseNativeVerificationPacket(task.context, control) : null
+            if (!packet) throw new Error("Missing native final-verifier packet")
+            return {
+              id: "objective-location-verifier-fixture", profile,
+              async *stream() {
+                const report = {
+                  schemaVersion: NATIVE_VERIFICATION_MODEL_REPORT_SCHEMA,
+                  criteria: packet.criteria.map(item => ({
+                    criterionId: item.criterionId, disposition: "passed", reasonCode: "meets_criterion",
+                    evidenceReferenceIds: item.requirement.includes("self-attestation")
+                      ? packet.evidence.filter(evidence => evidence.kind === "user_self_attestation").map(evidence => evidence.referenceId)
+                      : [packet.target.referenceId, ...packet.evidence.filter(evidence => evidence.kind === "tool_result").map(evidence => evidence.referenceId)],
+                  })),
+                }
+                yield { type: "text_delta", text: JSON.stringify(report) }
+                yield { type: "completed", finishReason: "stop" }
+              },
+            }
+          }
+          if (task.role !== "scout" && task.role !== "analyst") throw new Error("Unexpected Objective child role")
+          const role = task.role
+          const toolName = role === "scout" ? "jobs.search" : "jobs.get"
+          const toolInput = role === "scout" ? { target: "Software Engineer", limit: 10 } : { jobId: findingJobId }
+          let readIssued = false
+          return {
+            id: "objective-location-" + role + "-fixture", profile,
+            async *stream(request) {
+              if (role === "analyst") {
+                analystCheck = "selected_city_guidance"
+                expect(task.goal).toBe(analystGoal)
+                const systemTexts = request.messages.filter(message => message.role === "system")
+                  .flatMap(message => message.content.flatMap(part => part.type === "text" ? [part.text] : []))
+                const exactCityGuidance = systemTexts.filter(text => /(?:^|[^a-z])dublin(?:[^a-z]|$)/i.test(text))
+                expect(exactCityGuidance.length).toBe(1)
+                expect(exactCityGuidance[0]!.toLowerCase().includes("amsterdam")).toBe(false)
+                const guidanceLines = exactCityGuidance[0]!.split("\n")
+                for (const line of guidanceLines.filter(value => /(?:^|[^a-z])dublin(?:[^a-z]|$)/i.test(value))) {
+                  analystGuidance.add(line)
+                }
+                analystRequests.push(JSON.stringify(request.messages))
+              }
+              if (!readIssued) {
+                if (role === "analyst") analystCheck = "job_read_tool"
+                readIssued = true
+                expect(request.tools.some(tool => record(tool)?.name === toolName)).toBe(true)
+                yield { type: "tool_call_completed", callId: "objective-location-read-" + role, name: toolName, arguments: toolInput }
+                yield { type: "completed", finishReason: "tool_calls" }
+                return
+              }
+              await waitForPersistedTaskWait(database, value.turnId, role === "scout" ? scoutWaitKey : analystWaitKey)
+              const paired = latestToolResultForExactToolInput(request, toolName, toolInput)
+              const output = record(paired?.result)
+              if (!output) throw new Error("Missing actual read Tool result for the Objective child")
+              const evidenceFor = (jobId: string) => ({ id: "read:job:" + jobId, kind: "job", ref: jobId, source: "greenhouse" })
+              const jobIds = [dublinId, amsterdamId]
+              if (role === "scout") {
+                const jobs = Array.isArray(output.jobs) ? output.jobs.map(record) : []
+                expect(jobs.map(job => job?.id).sort()).toEqual([...jobIds].sort())
+                expect(jobs.find(job => job?.id === dublinId)).toMatchObject({ location: "Dublin", source: "greenhouse" })
+                expect(jobs.find(job => job?.id === amsterdamId)).toMatchObject({ location: "Amsterdam", source: "greenhouse" })
+                yield { type: "text_delta", text: JSON.stringify({
+                  schemaVersion: ROLE_RESULT_SCHEMA, role, status: "completed",
+                  candidates: jobIds.map(id => ({ jobId: id, url: null, source: "greenhouse", evidenceIds: [evidenceFor(id).id] })),
+                  evidence: jobIds.map(evidenceFor), summary: "Found two eligible engineering roles.",
+                }) }
+              } else {
+                analystCheck = "bound_job_receipt"
+                expect(record(output.job)).toMatchObject({ id: findingJobId, location: findingCity, source: "greenhouse" })
+                findingRead = true
+                const evidence = evidenceFor(findingJobId)
+                yield { type: "text_delta", text: JSON.stringify({
+                  schemaVersion: ROLE_RESULT_SCHEMA, role, status: "completed",
+                  findings: [{ jobId: findingJobId, score: 8.5, evidenceIds: [evidence.id] }],
+                  evidence: [evidence], summary: "Assessed one Scout candidate using the saved Job.",
+                }) }
+              }
+              yield { type: "completed", finishReason: "stop" }
+            },
+          }
+        },
+      })
+      return workerQueue.createProductionWorkerBootstrap({
+        pool: database, runtime, ownerId: workerId, turnQueueFactory: turns.createTurnQueue, turnRecoveryIntervalMs: 100,
+        waitResolver: { intervalMs: 10, batchSize: 10, ownerId: workerId + "-wait-resolver" },
+        subagents: { intervalMs: 10, async execute(input) {
+          const outcome = await execute(input)
+          if (input.lease.role === "analyst" && input.lease.turnId === value.turnId && input.lease.sessionId === value.sessionId) {
+            analystOutcome = { status: outcome.status,
+              errorCode: outcome.failureReason === "task_graph_analyst_location_binding_invalid"
+                ? outcome.failureReason : diagnosticErrorCode(outcome.failureReason) }
+          }
+          return outcome
+        } },
+      })
+    }
+
+    const scoutRow = async () => {
+      const result = await database.query<{ id: string; status: string; attemptCount: number; result: unknown }>(`
+        SELECT scout."id", scout."status", scout."attemptCount", scout."result"
+        FROM "sub_agent_tasks" AS scout
+        JOIN "agent_sessions" AS session ON session."id" = scout."sessionId" AND session."userId" = $4
+        WHERE scout."sessionId" = $1 AND scout."turnId" = $2 AND scout."rootTaskId" = $3
+          AND scout."parentTaskId" = $3 AND scout."role" = 'scout'`,
+      [value.sessionId, value.turnId, rootTaskId, value.userId])
+      expect(result.rows).toHaveLength(1)
+      return result.rows[0]!
+    }
+
+    const phaseFailure = async (phase: "question_wait" | "analyst_read"): Promise<Error> => {
+      const tasks = await database.query<{ role: string; status: string; failureReason: string | null }>(`
+        SELECT task.role, task.status, task."failureReason" FROM "sub_agent_tasks" AS task
+        JOIN "agent_sessions" AS session ON session.id=task."sessionId" AND session."userId"=$3
+        WHERE task."sessionId"=$1 AND task."turnId"=$2 ORDER BY task.role`, [value.sessionId, value.turnId, value.userId])
+      const diagnostics = { phase, rootCheck, analystCheck, analystOutcome, tasks: tasks.rows.map(task => ({
+        role: diagnosticEnum(task.role, new Set(["orchestrator", "scout", "analyst", "auditor"])) ?? "other",
+        status: diagnosticEnum(task.status, TASK_DIAGNOSTIC_STATUSES) ?? "other",
+        errorCode: diagnosticErrorCode(task.failureReason),
+      })) }
+      return new Error("Objective location witness boundary: " + JSON.stringify(diagnostics))
+    }
+
+    bootstrap = await startWorker(value.ownerId)
+    await turns.enqueueTurn(database, bootstrap.turns.queue, {
+      turnId: value.turnId, sessionId: value.sessionId, ownerId: value.ownerId,
+    })
+    let question: NativeQuestionFixture
+    try {
+      question = await waitForPersistedNativeQuestion(database, value, questionCall)
+    } catch { throw await phaseFailure("question_wait") }
+    expect(question.content.question).toBe(OBJECTIVE_ANALYST_LOCATION_QUESTION)
+    const options = Array.isArray(question.content.options) ? question.content.options.map(record) : []
+    expect(options.map(option => option?.label).sort()).toEqual(["amsterdam", "dublin"])
+    const optionValues = options.map(option => option?.value)
+    expect(optionValues.every(option => typeof option === "string" && /^objective-location:v1_[a-f0-9]{64}$/.test(option))).toBe(true)
+    expect(new Set(optionValues).size).toBe(2)
+    const choice = options.find(option => option?.label === "dublin")
+    if (typeof choice?.value !== "string") throw new Error("Missing server-derived Dublin choice")
+    choiceValue = choice.value
+    const originalScout = await scoutRow()
+    expect(originalScout).toMatchObject({ id: scoutTaskId, status: "completed", attemptCount: 1 })
+    const scoutResult = record(originalScout.result)
+    const scoutProof = record(scoutResult?.taskGraphVerificationReport)
+    expectPassedVerificationReport(scoutProof, "candidate-count", "candidate-location")
+    const candidates = record(scoutResult?.structuredResult)?.candidates
+    const candidateIds = Array.isArray(candidates) ? candidates.map(candidate => record(candidate)?.jobId) : []
+    expect(candidateIds.sort()).toEqual([dublinId, amsterdamId].sort())
+    expect(candidateIds.includes(findingJobId)).toBe(true)
+
+    // Complete the Answer while the original Workers are closed. Only the normal wakeup starts the replacement Root.
+    await bootstrap.close()
+    bootstrap = undefined
+    const answer = await answerDisposableNativeQuestion(value, question, choiceValue)
+    expect(answer).toMatchObject({
+      disposition: "resolved", status: "answered", waitId: question.waitId, turnId: value.turnId,
+      nextTurnRevision: question.turnRevision + 1,
+    })
+    bootstrap = await startWorker(value.ownerId + "-recovered")
+    const { drainAgentWakeups } = await import("../wakeup/consumer.js")
+    await drainAgentWakeups(database)
+    await waitForTurnStatus(database, value.turnId, expectedTurnStatus, 50_000, analystPlanCall, [questionCall, scoutPlanCall])
+    await bootstrap.close()
+    bootstrap = undefined
+    if (!findingRead) throw await phaseFailure("analyst_read")
+    expect(analystGuidance.size).toBe(1)
+    expect(isDeepStrictEqual(await scoutRow(), originalScout)).toBe(true)
+
+    const scope = {
+      userId: value.userId, sessionId: value.sessionId, turnId: value.turnId, rootTaskId, parentTaskId: rootTaskId,
+    }
+    const proofPool = new Pool({ connectionString: databaseUrl! })
+    try {
+      const client = await proofPool.connect()
+      try {
+        await client.query("BEGIN")
+        await client.query("SELECT set_config('app.user_id', $1, true)", [value.userId])
+        const loaded = await loadTaskGraph(client, scope, false)
+        const current = currentTaskGraph(loaded)
+        expect(current.nodes.map(node => node.key)).toEqual(["scout", "analyst"])
+        const [scout, analyst] = current.nodes
+        expect(scout).toMatchObject({ taskId: scoutTaskId, status: "completed" })
+        expect(analyst).toMatchObject({ taskId: analystTaskId, goal: analystGoal, dependsOn: ["scout"], status: expectedTurnStatus })
+        const bindingRead = await readObjectiveAnalystLocationBinding(client, scope, analystTaskId)
+        if (bindingRead.kind !== "bound") throw new Error("Missing exact private Objective Analyst binding")
+        const { binding } = bindingRead
+        expect(binding.answer.selectedLocation).toBe("dublin")
+        expect(binding.answer.rootAttemptCount).toBe(1)
+        expect(binding.answer.waitId === question.waitId && binding.answer.questionItemId === question.itemId).toBe(true)
+        expect(binding.plan.expectedRevision).toBe(graphRevisionAtAsk)
+        const admittedRevision = graphRevisionAtAsk + 1
+        expect(binding.plan.resultingRevision).toBe(admittedRevision)
+        expect(binding.plan.callId).toBe(analystPlanCall)
+        expect(binding.scout.taskId === scoutTaskId && binding.scout.attemptCount === 1).toBe(true)
+
+        if (findingCity === "Dublin") {
+          expectPassedVerificationReport(analyst?.verificationReport, "finding-count", "findings-from-scout")
+          expect(analyst?.resultProjection).toMatchObject({ availability: "available", role: "analyst",
+            findings: [{ jobId: dublinId, score: 8.5 }] })
+        } else {
+          expect(analyst?.verificationReport?.status).toBe("failed")
+          expect(analyst?.verificationReport?.criteria.find(criterion => criterion.criterionId === "finding-count"))
+            .toMatchObject({ status: "passed", reasonCode: "criteria_met" })
+          expect(analyst?.verificationReport?.criteria.find(criterion => criterion.criterionId === "findings-from-scout"))
+            .toMatchObject({ status: "failed", reasonCode: "criterion_not_met" })
+          expect(analyst?.resultProjection?.availability).toBe("unavailable")
+        }
+
+        const turnResult = await client.query<{ status: string; finalResponse: string | null; input: unknown; rootAttempt: number }>(`
+          SELECT turn."status", turn."finalResponse", turn."input", root."attemptCount" AS "rootAttempt"
+          FROM "agent_turns" AS turn
+          JOIN "sub_agent_tasks" AS root ON root."id" = turn."rootTaskId" AND root."sessionId" = turn."sessionId"
+            AND root."turnId" = turn."id" AND root."parentTaskId" IS NULL
+          WHERE turn."sessionId" = $1 AND turn."id" = $2 AND turn."userId" = $3 AND turn."rootTaskId" = $4`,
+        [value.sessionId, value.turnId, value.userId, rootTaskId])
+        expect(turnResult.rows).toHaveLength(1)
+        const turn = turnResult.rows[0]!
+        expect(turn.status).toBe(expectedTurnStatus)
+        expect(turn.rootAttempt).toBe(1)
+        expect(turn.input).toMatchObject({ goal: objective, intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, verificationRequirements: requirements })
+        const final = record(turn.finalResponse ? JSON.parse(turn.finalResponse) : null)
+        expect(final?.completed).toBe(findingCity === "Dublin")
+        if (findingCity === "Dublin") {
+          await expectGroundedTaskGraphFinalCopies(database, value, rootTaskId, final!, rootFinal)
+          expect(final?.summary).toContain("analyzed jobs: 1")
+        }
+
+        const events = await client.query<{
+          id: string; type: string; itemId: string | null; taskId: string | null
+          sequence: string; payload: unknown; published: boolean
+        }>(`
+          SELECT event."id", event."type", event."itemId", event."taskId", event."sequence"::text AS "sequence", event."payload", EXISTS (
+            SELECT 1 FROM "agent_outbox" AS outbox WHERE outbox."aggregateId" = event."sessionId"
+              AND (outbox."idempotencyKey" = 'agent-event:' || event."id" OR outbox."payload"->>'eventId' = event."id")
+          ) AS "published"
+          FROM "agent_events" AS event
+          JOIN "agent_sessions" AS session ON session."id" = event."sessionId" AND session."userId" = $3
+          WHERE event."sessionId" = $1 AND event."turnId" = $2 ORDER BY event."sequence"`,
+        [value.sessionId, value.turnId, value.userId])
+        const graphItemId = taskGraphItemId(rootTaskId)
+        expect(events.rows.find(event => event.id === binding.plan.receiptId)).toMatchObject({
+          type: "item.delta", itemId: graphItemId, taskId: rootTaskId, sequence: binding.plan.receiptSequence,
+          payload: { kind: "proposal", fingerprint: binding.plan.fingerprint, revision: admittedRevision,
+            item: { stepId: binding.plan.stepId, revision: admittedRevision },
+            receipt: { status: "accepted", revision: admittedRevision, nodes: [{ key: "analyst", taskId: analystTaskId }] } },
+        })
+        const analystLifecycle = events.rows.filter(event => event.itemId === graphItemId && event.taskId === analystTaskId
+          && record(event.payload)?.kind === "lifecycle")
+        expect(analystLifecycle).toMatchObject([
+          { type: "item.delta", payload: { revision: admittedRevision + 1,
+            event: { type: "task.started", nodeKey: "analyst", expectedRevision: admittedRevision } } },
+          { type: "item.delta", payload: { revision: admittedRevision + 2,
+            event: { type: expectedTurnStatus === "completed" ? "task.completed" : "task.failed",
+              nodeKey: "analyst", expectedRevision: admittedRevision + 1 } } },
+        ])
+        expect(current.revision).toBeGreaterThanOrEqual(admittedRevision + 2)
+        const questionEvents = events.rows.filter(event => event.itemId === question.itemId
+          && (event.type === "question.answered" || event.type === "turn.resumed"))
+        expect(questionEvents.map(event => event.type)).toEqual(["question.answered", "turn.resumed"])
+        const wakeups = await client.query(`SELECT "id" FROM "agent_outbox"
+          WHERE "topic" = 'agent.turn.wakeup' AND "aggregateId" = $1 AND "publishedAt" IS NOT NULL
+            AND "payload"->'payload'->>'waitId' = $2`, [value.sessionId, question.waitId])
+        expect(wakeups.rows).toHaveLength(1)
+        expect(events.rows.filter(event => event.type === "turn.completed")).toHaveLength(findingCity === "Dublin" ? 1 : 0)
+        if (findingCity === "Amsterdam") {
+          expect(events.rows.some(event => event.type === "final.rejected"
+            && record(event.payload)?.blocker === TASK_GRAPH_VERIFICATION_BLOCKER)).toBe(true)
+        }
+        const privateEvents = events.rows.filter(event => event.type === "agent.plan.objective_location_question"
+          || event.type === OBJECTIVE_ANALYST_LOCATION_BINDING_EVENT)
+        expect(privateEvents.map(event => [event.type, event.published])).toEqual([
+          ["agent.plan.objective_location_question", false], [OBJECTIVE_ANALYST_LOCATION_BINDING_EVENT, false],
+        ])
+        expect(privateEvents[0]?.id === binding.answer.issuanceEventId).toBe(true)
+
+        const privacyModule = "@/lib/agent/session/v2-private-event-filter"
+        const privacy = await import(privacyModule) as { isPrivateV2EventType(type: string): boolean }
+        expect(privateEvents.every(event => privacy.isPrivateV2EventType(event.type))).toBe(true)
+        const items = await client.query(`SELECT item."content" FROM "agent_items" AS item
+          JOIN "agent_sessions" AS session ON session."id" = item."sessionId" AND session."userId" = $3
+          WHERE item."sessionId" = $1 AND item."turnId" = $2`, [value.sessionId, value.turnId, value.userId])
+        const storedAnalystContext = await client.query(`SELECT task."context", step."modelProfileSnapshot"
+          FROM "sub_agent_tasks" AS task
+          JOIN "agent_sessions" AS session ON session."id" = task."sessionId" AND session."userId" = $4
+          JOIN "agent_steps" AS step ON step."taskId" = task."id" AND step."sessionId" = task."sessionId" AND step."turnId" = task."turnId"
+          WHERE task."id" = $1 AND task."sessionId" = $2 AND task."turnId" = $3`, [analystTaskId, value.sessionId, value.turnId, value.userId])
+        expect(storedAnalystContext.rows.length).toBeGreaterThan(0)
+        const publicOutput = JSON.stringify([events.rows.filter(event => !privacy.isPrivateV2EventType(event.type)), items.rows, final])
+        const durableChildContext = JSON.stringify(storedAnalystContext.rows)
+        const privateFields = ["objectiveScopeDigest", "issuanceEventId", OBJECTIVE_ANALYST_LOCATION_BINDING_EVENT,
+          "agent.plan.objective_location_question", binding.answer.objectiveScopeDigest, binding.scout.reportDigest,
+          ...privateEvents.map(event => event.id)]
+        expect(privateFields.every(field => !publicOutput.includes(field) && !durableChildContext.includes(field))).toBe(true)
+        expect(privateFields.every(field => analystRequests.every(request => !request.includes(field)))).toBe(true)
+        for (const guidance of analystGuidance) {
+          const escaped = JSON.stringify(guidance).slice(1, -1)
+          expect(!publicOutput.includes(escaped) && !durableChildContext.includes(escaped)).toBe(true)
+        }
+
+        if (findingCity === "Dublin") {
+          // A persisted pass is insufficient after its private required binding disappears. Keep this probe rolled back.
+          const removed = await client.query(`DELETE FROM "agent_events" WHERE "id" = $1 AND "sessionId" = $2
+            AND "turnId" = $3 AND "type" = $4`, [privateEvents[1]!.id, value.sessionId, value.turnId, OBJECTIVE_ANALYST_LOCATION_BINDING_EVENT])
+          expect(removed.rowCount).toBe(1)
+          await expect(loadTaskGraph(client, scope, false)).rejects.toThrow("task_graph_verification_report_invalid")
+        }
+      } finally {
+        await client.query("ROLLBACK")
+        client.release()
+      }
+    } finally { await proofPool.end() }
+  }
+
+  it("verifies the selected city after a durable Objective clarification and Worker restart", async () => {
+    await runStructuredObjectiveLocationWitness(objectiveLocationOwners[0], "Dublin")
+  }, 90_000)
+
+  it("refuses a verified Scout member in the other city after a durable Objective clarification", async () => {
+    await runStructuredObjectiveLocationWitness(objectiveLocationOwners[1], "Amsterdam")
+  }, 90_000)
+
   it("fails an interactive shortlist when its Scout prerequisite fails and cancels dependent work", async () => {
     const [workerQueue, canonical, commandPortModule, subagentQueue] = await Promise.all([
       import("../../queue/production-bootstrap.js"),
@@ -23949,6 +24525,229 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     expect(binding?.summary.graphRevision).toBe(persistedRevision)
     expect(JSON.stringify(terminalDecision)).toBe('{"ok":true}')
   }, 120_000)
+
+  it("keeps the ordinary input checkpoint claim prompt when its optional coverage row is locked", async () => {
+    const value = coverageAdvisoryOwner
+    const taskStore = new PgSubagentTaskStore(pool!, 300_000)
+    const clientMessageId = `p3-coverage-advisory:${value.suffix}`
+    const inputParts = [{ type: "text" as const, text: "Keep the ordinary checkpoint claim available" }]
+    const root = await taskStore.create({
+      userId: value.userId, sessionId: value.sessionId, turnId: value.turnId, role: "orchestrator", taskType: "root",
+      goal: "Keep the ordinary checkpoint claim available", allowedActions: ["agent.plan", "agent.wait"],
+      expectedOutputSchema: {}, toolPolicySnapshot: {}, budgetSnapshot: { limits: { maxSteps: 8, maxToolCalls: 8 } },
+      policy: defaultSubagentPolicy(),
+    })
+    const linked = await pool!.query(`UPDATE "agent_turns" SET "rootTaskId" = $2, "input" = $3::jsonb,
+        "executionMode" = 'canonical_task_graph', "updatedAt" = CURRENT_TIMESTAMP
+      WHERE "id" = $1 AND "sessionId" = $4 AND "userId" = $5 AND "status" = 'waiting_for_user' AND "rootTaskId" IS NULL`, [
+      value.turnId, root.id, JSON.stringify({ goal: "Keep the ordinary checkpoint claim available", content: inputParts,
+        clientMessageId, intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT }),
+      value.sessionId, value.userId,
+    ])
+    if (linked.rowCount !== 1) throw new Error("Coverage advisory fixture root could not be linked")
+    await activateFixtureTurn(pool!, value)
+    const turnLease = await claimTurnLease(pool!, { turnId: value.turnId, sessionId: value.sessionId, ownerId: value.ownerId })
+    const rootLease = await taskStore.claim({ taskId: root.id, sessionId: value.sessionId, ownerId: value.ownerId,
+      policy: defaultSubagentPolicy(), now: new Date() })
+    if (!rootLease?.leaseOwner) throw new Error("Coverage advisory fixture root did not acquire its lease")
+    const stepId = `p3-coverage-advisory-step-${value.suffix}`
+    const inputId = `p3-coverage-advisory-checkpoint-${value.suffix}`
+    await pool!.query(`INSERT INTO "agent_steps"
+      ("id", "sessionId", "turnId", "taskId", "ordinal", "attempt", "status", "inputThroughSequence", "consumedInputIds", "modelProfileSnapshot")
+      VALUES ($1, $2, $3, $4, 0, 1, 'streaming', 1, $5::jsonb, '{}'::jsonb)`,
+    [stepId, value.sessionId, value.turnId, root.id, JSON.stringify([inputId])])
+    const seedClient = await pool!.connect()
+    try {
+      await seedClient.query("BEGIN")
+      await seedClient.query("SELECT set_config('app.user_id', $1, true)", [value.userId])
+      const next = await seedClient.query<{ eventSequence: string | bigint }>(`UPDATE "agent_sessions"
+        SET "eventSequence" = "eventSequence" + 1 WHERE "id" = $1 AND "userId" = $2 RETURNING "eventSequence"`,
+      [value.sessionId, value.userId])
+      const acceptedSequenceValue = next.rows[0]?.eventSequence
+      if (acceptedSequenceValue === undefined || String(acceptedSequenceValue) !== "1") {
+        throw new Error("Coverage advisory fixture sequence changed")
+      }
+      const acceptedSequence = BigInt(acceptedSequenceValue)
+      const acceptedItemId = `p3-coverage-advisory-item-${value.suffix}`
+      const acceptedEventId = `p3-coverage-advisory-event-${value.suffix}`
+      const acceptedOutboxId = `p3-coverage-advisory-outbox-${value.suffix}`
+      const disposition = "started"
+      const acceptedPayload = redactAgentEvent({
+        type: "input.accepted", body: "",
+        data: { inputId, clientMessageId, delivery: "follow_up", source: "user", disposition },
+        routing: { sessionId: value.sessionId, turnId: value.turnId, itemId: acceptedItemId, taskId: null,
+          actor: "user", correlationId: value.turnId, causationId: null, outboxTopic: "agent.session.event" },
+      }).data
+      if (!acceptedPayload || Array.isArray(acceptedPayload) || typeof acceptedPayload !== "object") {
+        throw new Error("Coverage advisory fixture could not redact its original accepted input")
+      }
+      await seedClient.query(`INSERT INTO "agent_items"
+        ("id", "sessionId", "turnId", "stepId", "taskId", "type", "status", "phase", "revision", "content", "startedAt", "completedAt", "updatedAt")
+        VALUES ($1, $2, $3, NULL, NULL, 'user_message', 'completed', 'commentary', 0, $4::jsonb,
+          CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
+      [acceptedItemId, value.sessionId, value.turnId,
+        JSON.stringify({ parts: inputParts, clientMessageId, source: "user", disposition })])
+      const acceptedKey = `agent-command:${clientMessageId}`
+      await seedClient.query(`INSERT INTO "agent_events"
+        ("id", "sessionId", "turnId", "itemId", "taskId", "sequence", "type", "actor", "correlationId", "causationId", "idempotencyKey", "payload")
+        VALUES ($1, $2, $3, $4, NULL, $5, 'input.accepted', 'user', $3, NULL, $6, $7::jsonb)`,
+      [acceptedEventId, value.sessionId, value.turnId, acceptedItemId, acceptedSequence, acceptedKey, JSON.stringify(acceptedPayload)])
+      await seedClient.query(`INSERT INTO "agent_inputs"
+        ("id", "sessionId", "targetTurnId", "userId", "clientMessageId", "delivery", "status", "content",
+         "acceptedSequence", "consumedByStepId", "consumedAt")
+        VALUES ($1, $2, $3, $4, $5, 'follow_up', 'consumed', $6::jsonb, $7, $8, CURRENT_TIMESTAMP)`,
+      [inputId, value.sessionId, value.turnId, value.userId, clientMessageId, JSON.stringify(inputParts), acceptedSequence, stepId])
+      const acceptedOutboxPayload = { eventId: acceptedEventId, sessionId: value.sessionId, turnId: value.turnId,
+        itemId: acceptedItemId, taskId: null, sequence: acceptedSequence.toString(), type: "input.accepted", actor: "user",
+        correlationId: value.turnId, causationId: null, idempotencyKey: acceptedKey, payload: acceptedPayload }
+      await seedClient.query(`INSERT INTO "agent_outbox" ("id", "topic", "aggregateId", "idempotencyKey", "payload")
+        VALUES ($1, 'agent.session.event', $2, $3, $4::jsonb)`,
+      [acceptedOutboxId, value.sessionId, `agent-event:${acceptedEventId}`, JSON.stringify(acceptedOutboxPayload)])
+
+      const agendaSequenceResult = await seedClient.query<{ eventSequence: string | bigint }>(`UPDATE "agent_sessions"
+        SET "eventSequence" = "eventSequence" + 1 WHERE "id" = $1 AND "userId" = $2 RETURNING "eventSequence"`,
+      [value.sessionId, value.userId])
+      const agendaSequenceValue = agendaSequenceResult.rows[0]?.eventSequence
+      if (agendaSequenceValue === undefined || String(agendaSequenceValue) !== "2") {
+        throw new Error("Coverage advisory agenda sequence changed")
+      }
+      const agendaContext: StepContext = { schemaVersion: "agent-harness.v2", sessionId: value.sessionId, turnId: value.turnId,
+        stepId, inputThroughSequence: acceptedSequence, consumedInputIds: [inputId], blocks: [], canonicalJson: "{}", taskGraphRevision: 0 }
+      const agenda = buildCognitiveActionAgenda(agendaContext)
+      const agendaReceipt = buildCognitiveAgendaReceipt({ sessionId: value.sessionId, turnId: value.turnId,
+        taskId: root.id, stepId, agenda, inputThroughSequence: acceptedSequence, consumedInputIds: [inputId] })
+      const agendaKey = cognitiveAgendaReceiptIdempotencyKey(stepId)
+      if (!agendaReceipt || !agendaKey) throw new Error("Coverage advisory fixture could not build its owned agenda")
+      const agendaEventId = `p3-coverage-advisory-agenda-${value.suffix}`
+      const agendaOutboxId = `p3-coverage-advisory-agenda-outbox-${value.suffix}`
+      await seedClient.query(`INSERT INTO "agent_events"
+        ("id", "sessionId", "turnId", "itemId", "taskId", "sequence", "type", "actor", "correlationId", "causationId", "idempotencyKey", "payload")
+        VALUES ($1, $2, $3, NULL, $4, $5, 'cognitive.agenda', 'orchestrator', $6, NULL, $7, $8::jsonb)`,
+      [agendaEventId, value.sessionId, value.turnId, root.id, BigInt(agendaSequenceValue), stepId, agendaKey, JSON.stringify(agendaReceipt)])
+      const agendaOutboxPayload = { eventId: agendaEventId, sessionId: value.sessionId, turnId: value.turnId,
+        itemId: null, taskId: root.id, sequence: String(agendaSequenceValue), type: "cognitive.agenda", actor: "orchestrator",
+        correlationId: stepId, causationId: null, idempotencyKey: agendaKey, payload: agendaReceipt }
+      await seedClient.query(`INSERT INTO "agent_outbox" ("id", "topic", "aggregateId", "idempotencyKey", "payload")
+        VALUES ($1, 'agent.session.event', $2, $3, $4::jsonb)`,
+      [agendaOutboxId, value.sessionId, `agent-event:${agendaEventId}`, JSON.stringify(agendaOutboxPayload)])
+      await seedClient.query("COMMIT")
+    } catch (error: unknown) {
+      await seedClient.query("ROLLBACK").catch(() => undefined)
+      throw error
+    } finally { seedClient.release() }
+
+    const scope = {
+      userId: value.userId, sessionId: value.sessionId, turnId: value.turnId, rootTaskId: root.id, parentTaskId: root.id,
+      stepId, turnLeaseOwner: turnLease.ownerId, turnLeaseVersion: turnLease.leaseVersion,
+      parentLeaseOwner: value.ownerId, parentAttemptCount: rootLease.attemptCount,
+    }
+    const proposal = { expectedRevision: 0, nodes: [
+      { key: "scout-a", templateId: "scout", goal: "Find the first group", successCriteria: ["Find candidates"], dependsOn: [], verification: SCOUT_VERIFICATION },
+      { key: "scout-b", templateId: "scout", goal: "Find the second group", successCriteria: ["Find candidates"], dependsOn: [], verification: SCOUT_VERIFICATION },
+      { key: "analysis", templateId: "analyst", goal: "Analyze both groups", successCriteria: ["Return findings"], dependsOn: ["scout-a", "scout-b"], verification: ANALYST_VERIFICATION },
+    ] } as const
+    const plan = await createPgTaskGraphCommandPort(pool!).appendAndSchedule({ scope, proposal, templates: TASK_GRAPH_TEMPLATES })
+    const taskId = (key: string) => plan.nodes.find(node => node.key === key)?.taskId
+    const taskIds = [taskId("analysis"), taskId("scout-a"), taskId("scout-b")]
+    if (taskIds.some(id => !id)) throw new Error("Coverage advisory fixture graph omitted a required task")
+    const fixtureResult = JSON.stringify({ status: "completed", structuredResult: { status: "completed" } })
+    const completed = await pool!.query(`UPDATE "sub_agent_tasks" SET "attemptCount" = 1, "status" = 'completed',
+        "result" = $1::jsonb, "startedAt" = CURRENT_TIMESTAMP, "completedAt" = CURRENT_TIMESTAMP, "closedAt" = CURRENT_TIMESTAMP
+      WHERE "id" = ANY($2::text[]) AND "sessionId" = $3 AND "turnId" = $4 AND "rootTaskId" = $5`,
+    [fixtureResult, taskIds, value.sessionId, value.turnId, root.id])
+    if (completed.rowCount !== taskIds.length) throw new Error("Coverage advisory fixture task evidence was incomplete")
+
+    const binding = { scope, graphItemId: taskGraphItemId(root.id), revision: plan.revision, taskIds: taskIds as string[] }
+    const setupClient = await pool!.connect()
+    let observed: Awaited<ReturnType<typeof readAnalystCoverageBasis>>
+    let graphContent: unknown
+    try {
+      await setupClient.query("BEGIN")
+      await setupClient.query("SELECT set_config('app.user_id', $1, true)", [value.userId])
+      observed = await readAnalystCoverageBasis(setupClient, binding)
+      const graph = await setupClient.query<{ content: unknown }>(`SELECT "content" FROM "agent_items"
+        WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "taskId" = $4 AND "revision" = $5`,
+      [binding.graphItemId, value.sessionId, value.turnId, root.id, plan.revision])
+      graphContent = graph.rows[0]?.content
+      await setupClient.query("COMMIT")
+    } catch (error: unknown) {
+      await setupClient.query("ROLLBACK").catch(() => undefined)
+      throw error
+    } finally { setupClient.release() }
+    if (!observed || !graphContent || typeof graphContent !== "object") throw new Error("Coverage advisory source read was incomplete")
+    const candidate: AnalystCoverageCandidate = { binding, observed,
+      verifyWithClient: async () => [{ scoutNodePosition: 1, actualCount: 0, requiredCount: 1 }] }
+    attachAnalystCoverageCandidate(graphContent, candidate)
+    const snapshot = { system: [], profile: [], steerHistory: [], businessRefs: [], taskGraphRevision: plan.revision,
+      toolObservations: [{ id: "task-graph-current", content: graphContent }] }
+    const tenant = { userId: value.userId }
+    const builder = new StepContextBuilder(createPgInputClaimStore(pool!, tenant), createPgContextOwnerFence(pool!))
+    const claimRequest = {
+      scope: tenant, sessionId: value.sessionId, turnId: value.turnId, taskId: root.id, stepId, snapshot,
+      lease: { ownerId: turnLease.ownerId, leaseVersion: turnLease.leaseVersion, now: new Date() },
+    }
+    const performClaim = async (client: PoolClient) => {
+      await client.query("BEGIN")
+      try {
+        await client.query(`SELECT set_config('app.user_id', $1, true), set_config('lock_timeout', '2s', true),
+          set_config('statement_timeout', '9s', true)`, [value.userId])
+        const context = await builder.buildInTransaction(createPgInputClaimTransaction(client, tenant), claimRequest)
+        const settings = await client.query<{ lockTimeout: string; statementTimeout: string }>(`SELECT
+          current_setting('lock_timeout') AS "lockTimeout", current_setting('statement_timeout') AS "statementTimeout"`)
+        const later = await client.query<{ ok: number }>("SELECT 1 AS ok")
+        const checkpoint = await client.query<{ inputThroughSequence: string; consumedInputIds: unknown }>(`SELECT
+          "inputThroughSequence"::text AS "inputThroughSequence", "consumedInputIds" FROM "agent_steps"
+          WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3`, [stepId, value.sessionId, value.turnId])
+        await client.query("COMMIT")
+        return { context, settings: settings.rows[0], later: later.rows[0], checkpoint: checkpoint.rows[0] }
+      } catch (error: unknown) {
+        await client.query("ROLLBACK").catch(() => undefined)
+        throw error
+      }
+    }
+    const baselineClient = await pool!.connect()
+    try {
+      const baseline = await performClaim(baselineClient)
+      expect(baseline.context.blocks.some(block => block.id === "observation:task-graph-analyst-coverage-shortfall")).toBe(true)
+      expect(baseline.settings).toEqual({ lockTimeout: "2s", statementTimeout: "9s" })
+      expect(baseline.later?.ok).toBe(1)
+    } finally { baselineClient.release() }
+
+    const blocker = await pool!.connect()
+    let claimant: PoolClient | undefined
+    let blockerOpen = false
+    try {
+      claimant = await pool!.connect()
+      await blocker.query("BEGIN")
+      blockerOpen = true
+      await blocker.query("SELECT set_config('app.user_id', $1, true)", [value.userId])
+      const held = await blocker.query(`SELECT "id" FROM "agent_items"
+        WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "taskId" = $4 FOR UPDATE`,
+      [binding.graphItemId, value.sessionId, value.turnId, root.id])
+      if (held.rowCount !== 1) throw new Error("Coverage advisory fixture row lock was unavailable")
+
+      const started = performance.now()
+      const contested = await performClaim(claimant)
+      const elapsedMs = performance.now() - started
+      expect(elapsedMs < 2_500).toBe(true)
+      expect(contested.context.consumedInputIds.length === 1 && contested.context.consumedInputIds[0] === inputId).toBe(true)
+      expect(contested.context.inputThroughSequence === 1n
+        && !contested.context.blocks.some(block => block.id === "observation:task-graph-analyst-coverage-shortfall")).toBe(true)
+      expect(contested.settings).toEqual({ lockTimeout: "2s", statementTimeout: "9s" })
+      expect(contested.later?.ok).toBe(1)
+      expect(contested.checkpoint?.inputThroughSequence === "1"
+        && JSON.stringify(contested.checkpoint.consumedInputIds) === JSON.stringify([inputId])).toBe(true)
+      await blocker.query("ROLLBACK")
+      blockerOpen = false
+      const recovered = await performClaim(claimant)
+      expect(recovered.context.blocks.some(block => block.id === "observation:task-graph-analyst-coverage-shortfall")).toBe(true)
+      expect(recovered.settings).toEqual({ lockTimeout: "2s", statementTimeout: "9s" })
+    } finally {
+      if (blockerOpen) await blocker.query("ROLLBACK").catch(() => undefined)
+      claimant?.release()
+      blocker.release()
+    }
+  }, 15_000)
 
   it("repairs an explicit 75-percent Analyst cohort after two of four findings, then completes its dependent", async () => {
     const [workerQueue, canonical, commandPortModule, turnQueueModule] = await Promise.all([
