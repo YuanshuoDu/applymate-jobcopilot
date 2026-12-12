@@ -41,7 +41,7 @@ REVOKE ALL ON public.agent_durable_wait_create_key_v1, public.agent_durable_wait
 CREATE OR REPLACE FUNCTION public.agent_durable_wait_create_scope_v1() RETURNS jsonb
 LANGUAGE sql VOLATILE SECURITY DEFINER SET search_path = pg_catalog AS $$
   SELECT jsonb_build_object('userId', nonce."userId", 'sessionId', nonce."sessionId", 'turnId', nonce."turnId", 'rootTaskId', nonce."rootTaskId",
-    'parentTaskId', nonce."parentTaskId", 'stepId', nonce."stepId", 'targetTaskIds', nonce."targetTaskIds',
+    'parentTaskId', nonce."parentTaskId", 'stepId', nonce."stepId", 'targetTaskIds', nonce."targetTaskIds",
     'gateTaskId', nonce."gateTaskId", 'requestAttemptCount', nonce."requestAttemptCount")
   FROM public.agent_durable_wait_create_nonce_v1 AS nonce
   WHERE pg_catalog.pg_has_role(session_user, 'applymate_durable_wait_create', 'member')
