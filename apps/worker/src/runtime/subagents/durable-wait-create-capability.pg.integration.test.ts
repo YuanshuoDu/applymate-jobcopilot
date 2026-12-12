@@ -7,7 +7,7 @@ import { createPgDurableWaitCreateCapability, DurableWaitCreateCapabilityError }
 import { signDurableWaitCreateProof, type DurableWaitCreateGate, type DurableWaitCreateProofContext } from "./durable-wait-create-proof.js"
 import type { TurnLease } from "../turns/lease.js"
 import type { DurableWaitInvocation } from "../tools/coordination-types.js"
-import { taskGraphItemId } from "./task-graph-snapshot.js"
+import { taskGraphItemId, taskGraphProposalKey } from "./task-graph-snapshot.js"
 import { createScheduledGatePrepareFixture } from "./scheduled-gate-prepare-pg-runner.fixture.js"
 import { createScheduledGateChildExecutor } from "./scheduled-gate-child-runtime.js"
 import { scheduledGateCandidateSetDigest, SCHEDULED_GATE_OUTPUT_SCHEMA, SCHEDULED_GATE_ROLE, SCHEDULED_GATE_TASK_TYPE } from "./scheduled-gate-contract.js"
@@ -372,8 +372,11 @@ describePg("durable Wait create capability on the migrated PostgreSQL schema", (
       const registration = await admin!.query<{ id: string; payload: unknown; correlationId: string }>(`SELECT "id", "payload", "correlationId" FROM "agent_events" WHERE "sessionId"=$1 AND "turnId"=$2
         AND "type"='agent.plan.scheduled_gate_binding' AND "payload"->>'gateTaskId'=$3`, [fixture.ids.sessionId, fixture.ids.turnId, gateTaskId])
       const graphEvent = await admin!.query<{ id: string }>(`SELECT "id" FROM "agent_events" WHERE "sessionId"=$1 AND "turnId"=$2
-        AND "itemId"=$3 AND "taskId"=$4 AND "type"='task_graph.lifecycle' ORDER BY "sequence" LIMIT 1`,
-      [fixture.ids.sessionId, fixture.ids.turnId, graphItemId, fixture.ids.rootTaskId])
+        AND "itemId"=$3 AND "taskId"=$4 AND "type"='item.delta' AND "actor"='orchestrator' AND "correlationId"=$2
+        AND "idempotencyKey"=$5 AND "payload"->>'kind'='proposal' AND "payload"->'item'->>'id'=$3
+        AND "payload"->'item'->>'taskId'=$4 ORDER BY "sequence" LIMIT 1`,
+      [fixture.ids.sessionId, fixture.ids.turnId, graphItemId, fixture.ids.rootTaskId,
+        taskGraphProposalKey(fixture.ids.rootTaskId, fixture.prepareProof.completion.graphRevision)])
       if (registration.rows.length !== 1 || graphEvent.rows.length !== 1) throw new Error("wait_gate_fixture_root_event_missing")
       const orphanEventId = randomUUID(), foreignRootEventId = randomUUID(), foreignRootRegistrationEventId = randomUUID()
       const wrongRootForScopedGateEventId = randomUUID(), foreignSessionEventId = randomUUID()
