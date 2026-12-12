@@ -3,15 +3,18 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 import { scheduledAutomationSnapshotDigest, scheduledTaskGraphContinuationKey, buildScheduledTaskGraphPrepareCheckpoint } from "./scheduled-taskgraph-pipeline-checkpoint"
 import { parseScheduledTaskGraphPrepareProof, scheduledTaskGraphAnalyzeCheckpointDigest, scheduledTaskGraphPrepareResultDigest } from "./scheduled-taskgraph-gate-checkpoint"
 import { runScheduledTaskGraphAnalyzeOnly } from "./scheduled-taskgraph-run-service"
+import { respondToScheduledTaskGraphAnalyzeSourceChange } from "./scheduled-taskgraph-source-change-terminal"
 import type { PipelineCtx } from "./pipeline-context"
 import type { Job } from "@prisma/client"
-import { isAnalyzeSourceChangedError, readAnalyzeSourceChangedClaims } from "./stages/analyze-model-input"
+import { createAnalyzeSourceChangedErrorWithClaims, isAnalyzeSourceChangedError, readAnalyzeSourceChangedClaims } from "./stages/analyze-model-input"
 
 const mocks = vi.hoisted(() => ({ analyze: vi.fn(), scoreOwner: vi.fn(), ownerCurrent: vi.fn(), save: vi.fn(), gateInput: vi.fn(), gateCheckpoint: vi.fn(),
-  gateMaterials: vi.fn(), taskRows: vi.fn(), validateSources: vi.fn(), runCheckpointCurrent: vi.fn(),
+  gateMaterials: vi.fn(), taskRows: vi.fn(), validateSources: vi.fn(), runCheckpointCurrent: vi.fn(), terminalTransaction: vi.fn(),
+  terminalQueryRaw: vi.fn(), terminalExecutionUpdate: vi.fn(), terminalTaskUpdate: vi.fn(), terminalExecutionRead: vi.fn(),
   useActualGateInput: false, useActualGateCheckpoint: false, events: vi.fn(), steps: vi.fn(), items: vi.fn() }))
 vi.mock("@/lib/db", () => ({ db: { agentEvent: { findMany: mocks.events }, agentStep: { findFirst: mocks.steps }, agentItem: { findFirst: mocks.items },
-  subAgentTask: { findMany: mocks.taskRows } } }))
+  subAgentTask: { findMany: mocks.taskRows }, $transaction: mocks.terminalTransaction,
+  agentExecution: { findFirst: mocks.terminalExecutionRead } } }))
 vi.mock("./scheduled-taskgraph-audit-action", async importOriginal => {
   const actual = await importOriginal<typeof import("./scheduled-taskgraph-audit-action")>()
   return { ...actual, scheduledTaskGraphRunCheckpointIsCurrent: mocks.runCheckpointCurrent }
@@ -141,10 +144,26 @@ function buildAnalyzeCheckpoint(input: Parameters<typeof buildScheduledTaskGraph
   return { ...result, checkpoint: { ...result.checkpoint, scheduledTaskGraphAnalyzeSourceFingerprints: sourceFingerprintsByJob } }
 }
 
+function buildEmptyAnalyzeCheckpoint() {
+  const attestation = { ...baseAttestation,
+    scout: { ...baseAttestation.scout, candidateJobIds: [], discoveryReceipt: { ...baseAttestation.scout.discoveryReceipt, candidateCount: 0 } },
+    analyst: { ...baseAttestation.analyst, jobIds: [] },
+  }
+  const continuationKey = scheduledTaskGraphContinuationKey(owner, attestation)
+  const initial = { nextStage: "scout", scheduledTaskGraphClaim: { ...initialState.scheduledTaskGraphClaim,
+    key: continuationKey, claimedAt: "2026-10-20T10:00:00.000Z", leaseExpiresAt: "2026-10-20T10:10:00.000Z" } }
+  const checkpoint = buildScheduledTaskGraphPrepareCheckpoint({ owner, snapshot, attestation, ownedJobs: [],
+    analyzeResult: { stage: "analyze", ok: true, data: { scoredJobs: [], failed: 0 }, metrics: { durationMs: 0, count: 0 } },
+    existingCheckpoint: initial }).checkpoint
+  return { attestation, continuationKey, checkpoint: { ...checkpoint, scheduledTaskGraphAnalyzeSourceFingerprints: {} } }
+}
+
 describe("runScheduledTaskGraphAnalyzeOnly", () => {
   beforeEach(() => {
     ;[mocks.analyze, mocks.scoreOwner, mocks.ownerCurrent, mocks.save, mocks.gateInput, mocks.gateCheckpoint, mocks.gateMaterials,
-      mocks.taskRows, mocks.validateSources, mocks.runCheckpointCurrent, mocks.events, mocks.steps, mocks.items].forEach(mock => mock.mockReset())
+      mocks.taskRows, mocks.validateSources, mocks.runCheckpointCurrent, mocks.events, mocks.steps, mocks.items,
+      mocks.terminalTransaction, mocks.terminalQueryRaw, mocks.terminalExecutionUpdate, mocks.terminalTaskUpdate,
+      mocks.terminalExecutionRead].forEach(mock => mock.mockReset())
     mocks.ownerCurrent.mockResolvedValue(true)
     mocks.scoreOwner.mockResolvedValue(true)
     mocks.save.mockResolvedValue(true)
@@ -157,6 +176,13 @@ describe("runScheduledTaskGraphAnalyzeOnly", () => {
       return input.assertOwnerCurrent(input.tx as never)
     })
     mocks.taskRows.mockReset()
+    mocks.terminalTransaction.mockImplementation((work: (tx: unknown) => Promise<unknown>) => work({
+      $queryRaw: mocks.terminalQueryRaw,
+      agentExecution: { updateMany: mocks.terminalExecutionUpdate },
+      applicationTask: { updateMany: mocks.terminalTaskUpdate },
+    }))
+    mocks.terminalExecutionUpdate.mockResolvedValue({ count: 1 })
+    mocks.terminalTaskUpdate.mockResolvedValue({ count: 1 })
     mocks.useActualGateInput = false
     mocks.useActualGateCheckpoint = false
     mocks.gateInput.mockResolvedValue({ packages: [{ userId: owner.userId, sessionId: owner.sessionId, jobId: job.id,
@@ -323,6 +349,65 @@ describe("runScheduledTaskGraphAnalyzeOnly", () => {
       userId: owner.userId, resumeId: "resume_1", resumeText: "", jobIds: [],
       sourceFingerprintsByJob: undefined, claimTokens: [],
     }))
+  }, 30_000)
+
+  it("routes a Resume source change for an exact empty Analyze checkpoint to its owner-fenced terminalizer", async () => {
+    const { attestation, continuationKey, checkpoint } = buildEmptyAnalyzeCheckpoint()
+    const sourceChange = createAnalyzeSourceChangedErrorWithClaims([])
+    const transaction = { sourceFence: "same-transaction" }
+    mocks.save.mockImplementation(async (saveInput: { assertOwnerCurrent: (tx: unknown) => Promise<boolean> }) =>
+      saveInput.assertOwnerCurrent(transaction))
+    mocks.validateSources.mockRejectedValue(sourceChange)
+
+    let observed: unknown
+    try {
+      await runScheduledTaskGraphAnalyzeOnly({ owner, snapshot, attestation, continuationKey, claimToken,
+        ownedJobs: [], context: context(), state: checkpoint, onStateChange: vi.fn() })
+    } catch (error) { observed = error }
+
+    expect(observed).toBe(sourceChange)
+    expect(isAnalyzeSourceChangedError(observed)).toBe(true)
+    expect(readAnalyzeSourceChangedClaims(observed)).toEqual([])
+    expect(mocks.validateSources).toHaveBeenCalledWith(transaction, expect.objectContaining({
+      userId: owner.userId, resumeId: "resume_1", jobIds: [], claimTokens: [],
+    }))
+
+    mocks.terminalExecutionRead.mockResolvedValue({ id: owner.executionId, status: "running",
+      attemptCount: owner.executionAttemptCount, state: checkpoint, error: null })
+    mocks.terminalQueryRaw.mockResolvedValueOnce([{ id: owner.turnId, input: {
+      automationRunMode: "scheduled", scheduledAutomationSnapshot: snapshot,
+    } }]).mockResolvedValueOnce([{ id: owner.rootTaskId }])
+    const response = await respondToScheduledTaskGraphAnalyzeSourceChange({ owner, key: continuationKey, claimToken,
+      attestationSnapshotDigest: scheduledAutomationSnapshotDigest(snapshot), sourceChangeError: observed })
+
+    expect(response.status).toBe(409)
+    expect(await response.json()).toEqual({ status: "blocked", errorCode: "scheduled_pipeline_source_changed" })
+    expect(mocks.terminalQueryRaw).toHaveBeenCalledTimes(2)
+    expect(mocks.terminalExecutionUpdate).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ id: owner.executionId, userId: owner.userId, sessionId: owner.sessionId,
+        status: "running", attemptCount: owner.executionAttemptCount, state: { equals: checkpoint } }),
+      data: expect.objectContaining({ status: "failed", error: "scheduled_pipeline_source_changed" }),
+    }))
+    expect(mocks.terminalTaskUpdate).not.toHaveBeenCalled()
+  }, 30_000)
+
+  it("does not accept an empty source-change claim list for a non-empty candidate checkpoint", async () => {
+    const checkpoint = buildAnalyzeCheckpoint({ owner, snapshot, attestation: baseAttestation,
+      ownedJobs: [job], analyzeResult: analysis, existingCheckpoint: initialState }).checkpoint
+    mocks.save.mockImplementation(async (saveInput: { assertOwnerCurrent: (tx: unknown) => Promise<boolean> }) =>
+      saveInput.assertOwnerCurrent({ sourceFence: "same-transaction" }))
+    mocks.validateSources.mockRejectedValue(createAnalyzeSourceChangedErrorWithClaims([]))
+
+    let observed: unknown
+    try {
+      await runScheduledTaskGraphAnalyzeOnly({ owner, snapshot, attestation: baseAttestation, continuationKey: key,
+        claimToken, ownedJobs: [job], context: context(), state: checkpoint, onStateChange: vi.fn() })
+    } catch (error) { observed = error }
+
+    expect(isAnalyzeSourceChangedError(observed)).toBe(false)
+    expect(observed).toBeInstanceOf(Error)
+    expect(mocks.validateSources).toHaveBeenCalledTimes(1)
+    expect(mocks.terminalExecutionRead).not.toHaveBeenCalled()
   }, 30_000)
 
   it.each([
