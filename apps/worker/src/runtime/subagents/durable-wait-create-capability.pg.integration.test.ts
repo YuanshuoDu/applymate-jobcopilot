@@ -2,7 +2,7 @@ import { randomBytes, randomUUID } from "node:crypto"
 import { readFile } from "node:fs/promises"
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
 import { Pool, type PoolClient } from "pg"
-import { assertDurableWaitCreatePools, DurableWaitCreateConfigError } from "./durable-wait-create-config.js"
+import { assertDurableWaitCreatePools, DurableWaitCreateConfigError, inspectDurableWaitCreatePools } from "./durable-wait-create-config.js"
 import { createPgDurableWaitCreateCapability, DurableWaitCreateCapabilityError } from "./durable-wait-create-capability.js"
 import { signDurableWaitCreateProof, type DurableWaitCreateGate, type DurableWaitCreateProofContext } from "./durable-wait-create-proof.js"
 import type { TurnLease } from "../turns/lease.js"
@@ -16,6 +16,9 @@ import { scheduledTaskGraphContinuationKey } from "./scheduled-pipeline-handoff.
 import { PgSubagentTaskStore } from "./pg-store.js"
 import { policyFromTask } from "./manager-task-scope.js"
 import type { SubagentLease } from "./types.js"
+import { createPgTaskGraphCommandPort } from "./pg-task-graph-command-port.js"
+import { createPgDurableWaitPort } from "./durable-wait-store.js"
+import { createScheduledAutomationGateContinuation } from "./scheduled-automation-gate-bridge.js"
 
 const CI_URL = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci"
 const LOCAL_URL = "postgresql://postgres:postgres@127.0.0.1:55439/durable_wait_schema_20261211"
@@ -248,6 +251,8 @@ describePg("durable Wait create capability on the migrated PostgreSQL schema", (
   }
 
   it("creates once, replays the same Wait, and passes exact separate-login database verification", async () => {
+    const readiness = await inspectDurableWaitCreatePools({ workerPool: worker!, capabilityPool: capability! })
+    expect(Object.entries(readiness).filter(([, ready]) => !ready).map(([name]) => name)).toEqual([])
     await assertDurableWaitCreatePools({ workerPool: worker!, capabilityPool: capability! })
     const owner = await admin!.query<{ canCreate: boolean; canLogin: boolean; elevated: boolean; ownsAppTable: boolean }>(`SELECT
       has_schema_privilege('applymate_durable_wait_create_owner','public','CREATE') AS "canCreate",
@@ -344,10 +349,18 @@ describePg("durable Wait create capability on the migrated PostgreSQL schema", (
     try {
       const fixture = await createScheduledGatePrepareFixture(admin!, scheduledRedisUrl, { jobCount: 1 })
       fixtureUserId = fixture.ids.userId
-      const gateTaskId = await findGateTask(fixture.ids.sessionId, fixture.ids.turnId, fixture.ids.rootTaskId)
       const stepId = `wait-gate-step-${suffix}`
       await insertCurrentRootStep({ sessionId: fixture.ids.sessionId, turnId: fixture.ids.turnId,
         rootTaskId: fixture.ids.rootTaskId, stepId })
+      const gateContinuation = createScheduledAutomationGateContinuation({ pool: admin as never,
+        commandPort: createPgTaskGraphCommandPort(admin as never), waitPort: createPgDurableWaitPort(admin as never),
+        nativeQuestionWaitEnabled: false })
+      const appended = await gateContinuation({ owner: fixture.owner, executionOwner: fixture.turnExecutionOwner,
+        attestation: fixture.attestation, handoff: fixture.handoff, prepareProof: fixture.prepareProof,
+        scheduledWaitId: fixture.prepareChoiceWaitId, finalStepId: fixture.rootQuestionStepId, recoveryStepId: stepId,
+        signal: new AbortController().signal })
+      if (appended.status !== "waiting_for_dependency") throw new Error("wait_gate_fixture_child_not_appended")
+      const gateTaskId = await findGateTask(fixture.ids.sessionId, fixture.ids.turnId, fixture.ids.rootTaskId)
       const foreignRootId = `wait-foreign-root-${suffix}`, foreignRootGateId = `wait-foreign-root-gate-${suffix}`
       const foreignSessionId = `wait-foreign-session-${suffix}`, foreignTurnId = `wait-foreign-turn-${suffix}`
       const foreignSessionRootId = `wait-foreign-session-root-${suffix}`, foreignSessionGateId = `wait-foreign-session-gate-${suffix}`
@@ -585,6 +598,8 @@ describePg("durable Wait create capability on the migrated PostgreSQL schema", (
       pg_catalog.obj_description(to_regprocedure('public.agent_durable_wait_create_scheduled_gate_ready_v2(text)'), 'pg_proc') AS "currentComment"`)
     expect(versions.rows).toEqual([{ legacyExecutable: false, currentExecutable: true,
       currentComment: "applymate.durable-wait-create.scheduled-gate-terminal-transition.v2" }])
+    const readiness = await inspectDurableWaitCreatePools({ workerPool: worker!, capabilityPool: capability! })
+    expect(Object.entries(readiness).filter(([, ready]) => !ready).map(([name]) => name)).toEqual([])
     await expect(assertDurableWaitCreatePools({ workerPool: worker!, capabilityPool: capability! })).resolves.toBeUndefined()
   }, 15_000)
 

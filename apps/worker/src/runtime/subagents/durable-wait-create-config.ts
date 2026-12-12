@@ -15,6 +15,13 @@ export class DurableWaitCreateConfigError extends Error {
   constructor() { super("Durable Wait creation capability configuration is invalid"); this.name = "DurableWaitCreateConfigError" }
 }
 export type DurableWaitCreateRuntimeConfig = Readonly<{ databaseUrl: string; key: Uint8Array }>
+export type DurableWaitCreatePoolReadiness = Readonly<Record<
+  | "identityAvailable" | "sameDatabase" | "workerLoginDistinct" | "workerSessionLoginBound" | "workerNotElevated"
+  | "workerNotCapabilityMember" | "workerCannotExecute" | "workerTablesReady" | "workerNoDirectTableAccess"
+  | "workerNoCapabilitySchemaCreate" | "workerDefinerRoleSafe" | "capabilitySessionLoginBound" | "capabilityNotElevated"
+  | "capabilityMember" | "capabilityDirectMember" | "capabilityNoAdminOption" | "capabilityRoleSafe"
+  | "capabilityFunctionInstalled" | "capabilityCanExecute" | "capabilityTablesReady" | "capabilityNoDirectTableAccess"
+  | "capabilityNoSchemaCreate" | "capabilityDefinerRoleSafe" | "capabilityGateReadReady", boolean>>
 type Identity = Readonly<{ databaseName: string; databaseOid: string; serverAddress: string | null; serverPort: number | null;
   postmasterStartedAt: string; login: string; sessionLogin: string; elevated: boolean; functionInstalled: boolean; canExecute: boolean;
   capabilityMember: boolean; directCapabilityMember: boolean; capabilityAdmin: boolean; capabilityRoleSafe: boolean; tablesReady: boolean;
@@ -104,15 +111,41 @@ function sameDatabase(left: Identity, right: Identity): boolean {
     && left.postmasterStartedAt === right.postmasterStartedAt
 }
 
-/** Proves the opt-in pool is a separate, restricted login to this same PostgreSQL database. */
-export async function assertDurableWaitCreatePools(input: { workerPool: PoolConnectionSource; capabilityPool: PoolConnectionSource }): Promise<void> {
+function unavailableReadiness(): DurableWaitCreatePoolReadiness {
+  return { identityAvailable: false, sameDatabase: false, workerLoginDistinct: false, workerSessionLoginBound: false,
+    workerNotElevated: false, workerNotCapabilityMember: false, workerCannotExecute: false, workerTablesReady: false,
+    workerNoDirectTableAccess: false, workerNoCapabilitySchemaCreate: false, workerDefinerRoleSafe: false,
+    capabilitySessionLoginBound: false, capabilityNotElevated: false, capabilityMember: false, capabilityDirectMember: false,
+    capabilityNoAdminOption: false, capabilityRoleSafe: false, capabilityFunctionInstalled: false, capabilityCanExecute: false,
+    capabilityTablesReady: false, capabilityNoDirectTableAccess: false, capabilityNoSchemaCreate: false,
+    capabilityDefinerRoleSafe: false, capabilityGateReadReady: false }
+}
+
+/** Returns closed, non-identifying pool checks for diagnostics; never includes role or database names. */
+export async function inspectDurableWaitCreatePools(input: {
+  workerPool: PoolConnectionSource; capabilityPool: PoolConnectionSource
+}): Promise<DurableWaitCreatePoolReadiness> {
   try {
     const [worker, capability] = await Promise.all([identity(input.workerPool), identity(input.capabilityPool)])
-    const ok = sameDatabase(worker, capability) && worker.login !== capability.login && worker.sessionLogin === worker.login
-      && !worker.elevated && !worker.capabilityMember && !worker.canExecute && capability.sessionLogin === capability.login && !capability.elevated
-      && capability.capabilityMember && capability.directCapabilityMember && !capability.capabilityAdmin && capability.capabilityRoleSafe
-      && capability.functionInstalled && capability.canExecute && capability.tablesReady && !capability.directTableAccess
-      && !capability.capabilitySchemaCreate && capability.definerRoleSafe && capability.gateReadReady
-    if (!ok) throw new DurableWaitCreateConfigError()
-  } catch { throw new DurableWaitCreateConfigError() }
+    return { identityAvailable: true, sameDatabase: sameDatabase(worker, capability), workerLoginDistinct: worker.login !== capability.login,
+      workerSessionLoginBound: worker.sessionLogin === worker.login, workerNotElevated: !worker.elevated,
+      workerNotCapabilityMember: !worker.capabilityMember, workerCannotExecute: !worker.canExecute,
+      workerTablesReady: worker.tablesReady, workerNoDirectTableAccess: !worker.directTableAccess,
+      workerNoCapabilitySchemaCreate: !worker.capabilitySchemaCreate, workerDefinerRoleSafe: worker.definerRoleSafe,
+      capabilitySessionLoginBound: capability.sessionLogin === capability.login, capabilityNotElevated: !capability.elevated,
+      capabilityMember: capability.capabilityMember, capabilityDirectMember: capability.directCapabilityMember,
+      capabilityNoAdminOption: !capability.capabilityAdmin, capabilityRoleSafe: capability.capabilityRoleSafe,
+      capabilityFunctionInstalled: capability.functionInstalled, capabilityCanExecute: capability.canExecute,
+      capabilityTablesReady: capability.tablesReady, capabilityNoDirectTableAccess: !capability.directTableAccess,
+      capabilityNoSchemaCreate: !capability.capabilitySchemaCreate, capabilityDefinerRoleSafe: capability.definerRoleSafe,
+      capabilityGateReadReady: capability.gateReadReady }
+  } catch { return unavailableReadiness() }
+}
+
+/** Proves the opt-in pool is a separate, restricted login to this same PostgreSQL database. */
+export async function assertDurableWaitCreatePools(input: {
+  workerPool: PoolConnectionSource; capabilityPool: PoolConnectionSource
+}): Promise<void> {
+  const readiness = await inspectDurableWaitCreatePools(input)
+  if (!Object.values(readiness).every(Boolean)) throw new DurableWaitCreateConfigError()
 }
