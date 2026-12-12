@@ -5,7 +5,7 @@ const taskGraphPlanLabelKeys = Object.keys(TASK_GRAPH_PLAN_LABELS.en) as TaskGra
 
 describe('TaskGraph plan labels', () => {
   it('keeps the English and Chinese label sets aligned', () => {
-    expect(taskGraphPlanLabelKeys).toHaveLength(70)
+    expect(taskGraphPlanLabelKeys).toHaveLength(71)
     expect(Object.keys(TASK_GRAPH_PLAN_LABELS.zh)).toEqual(taskGraphPlanLabelKeys)
   })
 
@@ -78,6 +78,7 @@ describe('TaskGraph plan labels', () => {
       'agent.taskGraph.verification.failedCount': ['failed', '未通过'],
       'agent.taskGraph.verification.unverifiedCount': ['unverified', '未验证'],
       'agent.taskGraph.verification.candidate_count_gte': ['At least this many candidates', '候选职位数量至少'],
+      'agent.taskGraph.verification.candidate_location_in': ['Candidates match the requested locations', '候选职位符合指定地点'],
       'agent.taskGraph.verification.finding_count_gte': ['At least this many findings', '分析结果数量至少'],
       'agent.taskGraph.verification.evidence_count_gte': ['At least this many evidence items', '证据项数量至少'],
       'agent.taskGraph.verification.all_candidates_have_evidence': ['All candidates have evidence', '候选职位均有证据'],
@@ -93,7 +94,7 @@ describe('TaskGraph plan labels', () => {
       'agent.taskGraph.verification.aggregation.all': ['all', '全部'],
     }
 
-    expect(Object.keys(verificationLabels)).toHaveLength(21)
+    expect(Object.keys(verificationLabels)).toHaveLength(22)
     for (const [key, [english, chinese]] of Object.entries(verificationLabels)) {
       const labelKey = key as TaskGraphPlanLabelKey
       expect(taskGraphPlanLabel('en', labelKey), key).toBe(english)
