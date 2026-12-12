@@ -1,7 +1,9 @@
 'use client'
 
 import React from 'react'
-import { parseTaskGraphVerificationSummary, type TaskGraphVerificationDisplayNode } from '@jobcopilot/agent-protocol'
+import {
+  parseTaskGraphVerificationSummary, TASK_GRAPH_VERIFICATION_DISPLAY_V2_VERSION, type TaskGraphVerificationDisplayNode,
+} from '@jobcopilot/agent-protocol'
 
 import type { Lang } from '@/lib/i18n'
 import {
@@ -29,6 +31,7 @@ export interface FinalTaskGraphSourceDetail {
   readonly roleResultStatus?: TaskGraphSourceRoleResultStatus
   readonly artifactRef?: DraftArtifactRef
   readonly verification: TaskGraphVerificationDisplayNode
+  readonly verificationSummaryVersion?: typeof TASK_GRAPH_VERIFICATION_DISPLAY_V2_VERSION
 }
 
 type RequestIdentity = Readonly<{ sessionId: string; finalItemId: string; sourceKey: string }>
@@ -150,22 +153,27 @@ export function parseFinalTaskGraphSourceDetailResponse(value: unknown): FinalTa
   if (!root || !exactKeys(root, ['task']) || !task) return null
   const hasArtifactRef = Object.hasOwn(task, 'artifactRef')
   const hasRoleResultStatus = Object.hasOwn(task, 'roleResultStatus')
+  const hasSummaryVersion = Object.hasOwn(task, 'verificationSummaryVersion')
   const keys = [...(hasArtifactRef ? ['artifactRef'] : []), 'goal', 'resultState', 'role',
-    ...(hasRoleResultStatus ? ['roleResultStatus'] : []), 'taskStatus', 'verification']
+    ...(hasRoleResultStatus ? ['roleResultStatus'] : []), 'taskStatus', 'verification', ...(hasSummaryVersion ? ['verificationSummaryVersion'] : [])]
   if (!exactKeys(task, keys) || typeof task.goal !== 'string' || !task.goal.trim() || task.goal.length > 240 || task.goal.trim() !== task.goal
     || !oneOf(task.role, TASK_GRAPH_SOURCE_ROLES) || !oneOf(task.taskStatus, TASK_GRAPH_SOURCE_TASK_STATUSES)
     || !oneOf(task.resultState, TASK_GRAPH_SOURCE_RESULT_STATES)
     || hasRoleResultStatus && !oneOf(task.roleResultStatus, TASK_GRAPH_SOURCE_ROLE_RESULT_STATUSES)
+    || hasSummaryVersion && task.verificationSummaryVersion !== TASK_GRAPH_VERIFICATION_DISPLAY_V2_VERSION
     || hasArtifactRef && !validArtifactRef(task.artifactRef)
     || hasArtifactRef && (!['writer', 'reviewer'].includes(String(task.role)) || task.taskStatus !== 'completed'
       || task.resultState !== 'valid' || task.roleResultStatus !== 'completed')
     || !coherent(task as unknown as FinalTaskGraphSourceDetail)) return null
-  const verification = parseTaskGraphVerificationSummary({ schemaVersion: 1, nodes: [task.verification] }, 1)?.nodes[0]
-  if (verification === undefined) return null
+  const schemaVersion = hasSummaryVersion ? TASK_GRAPH_VERIFICATION_DISPLAY_V2_VERSION : 1
+  const verification = parseTaskGraphVerificationSummary({ schemaVersion, nodes: [task.verification] }, 1)?.nodes[0]
+  if (verification === undefined || hasSummaryVersion && (task.role !== 'scout' || !verification || !('checks' in verification)
+    || !verification.checks.some(check => check.kind === 'candidate_location_in'))) return null
   return { goal: task.goal, role: task.role as TaskGraphSourceRole, taskStatus: task.taskStatus as TaskGraphSourceTaskStatus,
     resultState: task.resultState as TaskGraphSourceResultState,
     ...(task.roleResultStatus ? { roleResultStatus: task.roleResultStatus as TaskGraphSourceRoleResultStatus } : {}),
-    ...(hasArtifactRef ? { artifactRef: task.artifactRef as DraftArtifactRef } : {}), verification }
+    ...(hasArtifactRef ? { artifactRef: task.artifactRef as DraftArtifactRef } : {}), verification,
+    ...(hasSummaryVersion ? { verificationSummaryVersion: TASK_GRAPH_VERIFICATION_DISPLAY_V2_VERSION } : {}) }
 }
 
 function sourceHasVersionProof(manifest: ReturnType<typeof parseFinalTaskGraphSourceManifest>, source: unknown): boolean {
