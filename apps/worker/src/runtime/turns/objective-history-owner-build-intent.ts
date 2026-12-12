@@ -22,6 +22,10 @@ const SAVEPOINT = "objective_history_owner_build_intent"
 const OBJECTIVE_INTENT = JSON.stringify(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT)
 export type ObjectiveHistoryBuildIntentMode = true | "explicit-v3"
 
+export function isObjectiveHistoryBuildIntentMode(value: unknown): value is ObjectiveHistoryBuildIntentMode {
+  return value === true || value === "explicit-v3"
+}
+
 function isNativeRootStart(input: TurnEngineEventInput): boolean {
   const { owner, payload } = input
   if (owner.kind !== "turn" || owner.taskId !== owner.rootTaskId || input.type !== "turn.started"
@@ -128,8 +132,9 @@ async function stageExplicitObjectiveHistoryIntent(client: QueryClient, owner: T
 /** Set up before the event writer locks Session and Turn. The returned writer shares that transaction. */
 export async function prepareNativeRootStart(client: QueryClient, owner: TurnExecutionOwnerFence,
   objectiveHistoryBuildIntent?: ObjectiveHistoryBuildIntentMode): Promise<(eventId: string, created: boolean) => Promise<void>> {
+  const buildIntentMode = isObjectiveHistoryBuildIntentMode(objectiveHistoryBuildIntent) ? objectiveHistoryBuildIntent : undefined
   const chronology = await acquireRootTaskHistoryChronologyLock(client, owner.userId)
-  const historyConsentLocked = objectiveHistoryBuildIntent !== undefined && await optionalEffect(client, () => consentLock(client, owner))
+  const historyConsentLocked = buildIntentMode !== undefined && await optionalEffect(client, () => consentLock(client, owner))
   return async (eventId, created) => {
     const witness = { userId: owner.userId, sessionId: owner.sessionId, turnId: owner.turnId, rootTaskId: owner.rootTaskId,
       boundary: "turn_start" as const, boundaryEventId: eventId }
@@ -138,7 +143,7 @@ export async function prepareNativeRootStart(client: QueryClient, owner: TurnExe
       return
     }
     await appendRootTaskHistoryChronologyWitness(client, witness, chronology)
-    if (historyConsentLocked) await optionalEffect(client, () => objectiveHistoryBuildIntent === "explicit-v3"
+    if (historyConsentLocked) await optionalEffect(client, () => buildIntentMode === "explicit-v3"
       ? stageExplicitObjectiveHistoryIntent(client, owner, chronology, eventId)
       : stageObjectiveHistoryIntent(client, owner, chronology, eventId))
   }
