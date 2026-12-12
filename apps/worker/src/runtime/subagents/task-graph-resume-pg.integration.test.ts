@@ -31155,7 +31155,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       repairOf: { graphRootTaskId: rootTaskId, nodeKey: "scout", taskId: initialTaskId, criterionIds: ["candidate-count"] },
       verificationReport: { status: "passed", reasonCode: "criteria_met", evidenceDigest: repairReport?.evidenceDigest },
       repairReceipt: { graphRootTaskId: rootTaskId, targetNodeKey: "scout", targetTaskId: initialTaskId,
-        criterionIds: ["candidate-count"], repairNodeKey: "scout-repair", repairTaskId,
+        criterionIds: ["candidate-count"], repairNodeKey: "scout-repair", repairTaskId: repairTask,
         verifierVersion: TASK_GRAPH_VERIFIER_VERSION, evidenceDigest: repairReport?.evidenceDigest },
       resultProjection: { availability: "available", role: "scout", status: "completed", candidateCount: 1,
         evidenceCount: 1, candidates: [{ jobId, source: "greenhouse", evidenceKinds: ["job"] }] },
