@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import {
-  OBJECTIVE_LOCATION_STEER_ACCEPTED_EVENT_TYPE, OBJECTIVE_LOCATION_STEER_SCHEMA_VERSION,
+  OBJECTIVE_LOCATION_STEER_ACCEPTED_EVENT_TYPE, OBJECTIVE_LOCATION_STEER_SCHEMA_VERSION, OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT,
   SELECTED_JOB_BATCH_PREPARATION_INTENT, VERIFIED_SHORTLIST_SELECTION_SCHEMA, formatObjectiveLocationSteerMessage,
 } from "@jobcopilot/agent-protocol"
 import { GET } from "./route"
@@ -74,6 +74,242 @@ function locationAcceptanceRows() {
       acceptedItemContent: { clientMessageId, disposition: "steered", parts, source: "user" },
     },
   }
+}
+
+
+type LocationRow = Record<string, unknown>
+
+// Load Worker writers through Vitest without compiling their source with the Web TypeScript target.
+type WorkerPlanState = { revision: number; nodes: readonly LocationRow[] }
+type WorkerPlanSnapshot = LocationRow & { rootSuccessCriteria?: readonly string[] }
+type GraphWriterClient = { query: (sql: string, values: readonly unknown[]) => Promise<{ rowCount: number; rows: LocationRow[] }> }
+type ToolWriterStore = {
+  createItem(input: { itemId: string; stepId: string | null; type: string; content: unknown }): Promise<{ id: string; revision: number }>
+  appendEvent(event: LocationRow & { id: string }): Promise<{ id: string }>
+}
+
+function loadWorkerLocationWriters() {
+  return Promise.all([
+    vi.importActual<{
+      createInitialTaskGraphState(): WorkerPlanState
+      appendTaskGraphProposal(state: WorkerPlanState, proposal: object, limits: object): { ok: true; state: WorkerPlanState } | { ok: false }
+    }>("../../../../../../../../worker/src/runtime/planning/task-graph.ts"),
+    vi.importActual<{
+      resolveRootPlanCriteria(goal: string, current: unknown, additional: readonly string[]): { status: string; criteria?: readonly string[] }
+    }>("../../../../../../../../worker/src/runtime/subagents/root-plan-criteria.ts"),
+    vi.importActual<{
+      writePlanReceiptWithIdentity(client: GraphWriterClient, input: object): Promise<{ id: string }>
+      appendTaskGraphReceiptWithIdentity(client: GraphWriterClient, input: object): Promise<{ id: string }>
+    }>("../../../../../../../../worker/src/runtime/subagents/task-graph-pg-events.ts"),
+    vi.importActual<{
+      taskGraphSnapshot(state: WorkerPlanState, ids: ReadonlyMap<string, string>, pin?: readonly string[]): WorkerPlanSnapshot
+      taskGraphState(snapshot: WorkerPlanSnapshot, revision: number, status: ReadonlyMap<string, object>, events: readonly unknown[]): WorkerPlanState
+      parseTaskGraphSnapshot(raw: unknown): WorkerPlanSnapshot
+      taskGraphItemId(rootTaskId: string): string
+      taskGraphProposalKey(rootTaskId: string, revision: number): string
+      taskGraphFingerprint(proposal: object): string
+    }>("../../../../../../../../worker/src/runtime/subagents/task-graph-snapshot.ts"),
+    vi.importActual<{
+      STEERING_RECONCILIATION_SCHEMA_VERSION: string
+      parseSteeringReconciliationReceipt(receipt: object, scope: object): object | null
+      steeringReconciliationIdempotencyKey(scope: object, callId: string): string | null
+      validSteeringReconciliationToolCall(event: LocationRow, item: LocationRow, scope: object, stepId: string, decision: "revise", revision: number): boolean
+    }>("../../../../../../../../worker/src/runtime/subagents/steering-reconciliation-contract.ts"),
+    vi.importActual<{
+      buildCognitiveActionAgenda(context: object): object
+    }>("../../../../../../../../worker/src/runtime/turns/cognitive-action-agenda.ts"),
+    vi.importActual<{
+      buildCognitiveAgendaReceipt(input: object): object | null
+    }>("../../../../../../../../worker/src/runtime/turns/cognitive-agenda-receipt.ts"),
+    vi.importActual<{
+      TurnExecutionEventWriter: new (options: { identity: object; idFactory: (prefix: string) => string; store: ToolWriterStore }) => {
+        startItem(input: object): Promise<{ id: string }>
+        append(type: string, correlationId: string, itemId: string, payload: object, key: string): Promise<string>
+      }
+    }>("../../../../../../../../worker/src/runtime/turns/turn-execution-events.ts"),
+  ])
+}
+const workerLocationWriters = await loadWorkerLocationWriters()
+type WorkerLocationWriters = typeof workerLocationWriters
+
+const locationProofScope = {
+  userId: "user_1", sessionId: "session_1", turnId: "turn_2", rootTaskId: "root_2", parentTaskId: "root_2",
+  stepId: "location-decision-step", turnLeaseOwner: "fixture-turn-owner", turnLeaseVersion: 1,
+  parentLeaseOwner: "fixture-root-owner", parentAttemptCount: 1,
+}
+const decisionTime = new Date("2026-08-31T01:02:02Z")
+const planCallId = "location-plan-call"
+const shortObjective = "Find verified engineering roles"
+const longObjective = shortObjective + " with evidence of experience in support and integration".repeat(7)
+
+function scoutProposal(expectedRevision: number, key: string, location: string) {
+  return { expectedRevision, nodes: [{
+    key, templateId: "scout", goal: "Find current matching roles", successCriteria: ["Verify relevant candidates"], dependsOn: [],
+    verification: { schemaVersion: "agent-harness.v2.task-graph-verification.v2", role: "scout", criteria: [
+      { id: "count", check: { kind: "candidate_count_gte", minimum: 1 } },
+      { id: "location", check: { kind: "candidate_location_in", locations: [location] } },
+    ] },
+  }] }
+}
+
+function graphEventFromInsert<Payload extends LocationRow>(values: readonly unknown[], hasOutbox: boolean) {
+  const [id, sessionId, turnId, itemId, taskId, sequence, type, actor, causationId, idempotencyKey, payload] = values
+  return { id, sessionId, turnId, itemId, taskId, sequence, type, actor, correlationId: turnId,
+    causationId, idempotencyKey, payload: JSON.parse(String(payload)) as Payload, hasOutbox }
+}
+
+async function workerLocationRevision(writers: WorkerLocationWriters, goal: string, additional: readonly string[], location: string, inputId: string) {
+  const [{ appendTaskGraphProposal, createInitialTaskGraphState }, { resolveRootPlanCriteria },
+    { appendTaskGraphReceiptWithIdentity, writePlanReceiptWithIdentity }, graph,
+    { STEERING_RECONCILIATION_SCHEMA_VERSION, parseSteeringReconciliationReceipt, steeringReconciliationIdempotencyKey }] = writers
+  const { taskGraphSnapshot, taskGraphState, taskGraphItemId, taskGraphProposalKey, taskGraphFingerprint } = graph
+  const scope = locationProofScope
+  const resolved = resolveRootPlanCriteria(goal, [], additional)
+  if (resolved.status !== "persist") throw new Error("Expected the owned Objective to form a valid Root pin")
+  const limits = { registeredTemplateIds: new Set(["scout"]), maxNodes: 8, maxDepth: 8 }
+  const taskIds = new Map([["retained-scout", "retained-scout-task"], ["new-scout", "new-scout-task"]])
+  const first = appendTaskGraphProposal(createInitialTaskGraphState(), scoutProposal(0, "retained-scout", "berlin"), limits)
+  if (!first.ok) throw new Error("Expected the original Scout plan")
+  const original = taskGraphSnapshot(first.state, taskIds, resolved.criteria)
+  const prior = taskGraphState(original, 1, new Map([["retained-scout-task", { status: "completed", failureReason: null }]]), [])
+  const proposal = scoutProposal(1, "new-scout", location)
+  const revised = appendTaskGraphProposal(prior, proposal, limits)
+  if (!revised.ok) throw new Error("Expected the revised Scout plan")
+  expect(revised.state.nodes[0]).toMatchObject({ taskId: "retained-scout-task", status: "completed" })
+  const snapshot = taskGraphSnapshot(revised.state, taskIds, resolved.criteria)
+  const query = vi.fn(async (_sql: string, _values: readonly unknown[]): Promise<{ rowCount: number; rows: LocationRow[] }> => ({ rowCount: 1, rows: [] }))
+  query.mockResolvedValueOnce({ rowCount: 1, rows: [{ id: taskGraphItemId(scope.rootTaskId) }] })
+    .mockResolvedValueOnce({ rowCount: 1, rows: [{ eventSequence: "10" }] })
+  const writer = { query }
+
+  const persistedPlan = await writePlanReceiptWithIdentity(writer, { scope, state: revised.state, snapshot, expectedRevision: 1, now: decisionTime,
+    idempotencyKey: taskGraphProposalKey(scope.rootTaskId, 1), fingerprint: taskGraphFingerprint(proposal),
+    receipt: { status: "accepted", revision: 2, nodes: [{ key: "new-scout", taskId: "new-scout-task", status: "queued" }], readyTaskIds: ["new-scout-task"] } })
+  const receipt = { schemaVersion: STEERING_RECONCILIATION_SCHEMA_VERSION, sessionId: scope.sessionId, turnId: scope.turnId, rootTaskId: scope.rootTaskId,
+    stepId: scope.stepId, decision: "revise", observedRevision: 1, resultingRevision: 2, steerInputIds: [inputId], inputCheckpoint: { throughSequence: "4" } }
+  expect(parseSteeringReconciliationReceipt(receipt, scope)).not.toBeNull()
+  const key = steeringReconciliationIdempotencyKey(scope, planCallId)
+  if (!key) throw new Error("Expected the exact reconciliation key")
+  query.mockResolvedValueOnce({ rowCount: 1, rows: [{ eventSequence: "12" }] })
+  await appendTaskGraphReceiptWithIdentity(writer, { scope, itemId: null, taskId: scope.rootTaskId, type: "agent.plan.reconciliation",
+    idempotencyKey: key, causationId: scope.stepId, payload: receipt, outbox: false })
+  const itemInsert = query.mock.calls.find(([sql]) => sql.startsWith('INSERT INTO "agent_items"'))
+  const eventInserts = query.mock.calls.filter(([sql]) => sql.startsWith('INSERT INTO "agent_events"'))
+  const outboxKeys = query.mock.calls.filter(([sql]) => sql.startsWith('INSERT INTO "agent_outbox"')).map(([, values]) => values[2])
+  expect(outboxKeys).toEqual(["agent-event:" + persistedPlan.id])
+  if (!itemInsert || eventInserts.length !== 2) throw new Error("Expected a TaskGraph item and the two durable events")
+  const plan = graphEventFromInsert<{ item: LocationRow; content: unknown }>(eventInserts[0]![1], true)
+  const reconciliation = graphEventFromInsert(eventInserts[1]![1], false)
+  const content = graph.parseTaskGraphSnapshot(JSON.parse(String(itemInsert[1][7])))
+  expect(content).toEqual(plan.payload.item.content)
+  expect(content.rootSuccessCriteria).toEqual([goal, ...additional])
+  return { proposal, plan, reconciliation, current: { revision: itemInsert[1][6], content } }
+}
+
+async function workerPlanCall(writers: WorkerLocationWriters, proposal: ReturnType<typeof scoutProposal>) {
+  const { validSteeringReconciliationToolCall } = writers[4]
+  const { TurnExecutionEventWriter } = writers[7]
+  const scope = locationProofScope
+  let started: LocationRow | undefined, callItem: LocationRow | undefined
+  const options = {
+    identity: { kind: "turn", userId: scope.userId, sessionId: scope.sessionId, turnId: scope.turnId, taskId: scope.rootTaskId,
+      rootTaskId: scope.rootTaskId, ownerId: scope.turnLeaseOwner, leaseVersion: 1, leaseExpiresAt: decisionTime },
+    idFactory: (prefix: string) => prefix,
+    store: {
+      createItem: async ({ itemId, stepId, type, content }) => {
+        callItem = { id: itemId, stepId, taskId: scope.rootTaskId, type, content }
+        return { id: itemId, revision: 0 }
+      },
+      appendEvent: async event => {
+        if (event.type === "tool_call.started") started = { ...event, sequence: "8", taskId: scope.rootTaskId, actor: "orchestrator" }
+        return { id: event.id }
+      },
+    },
+  } satisfies ConstructorParameters<typeof TurnExecutionEventWriter>[0]
+  const writer = new TurnExecutionEventWriter(options)
+  const call = await writer.startItem({ id: "plan-call-item", stepId: scope.stepId, type: "tool_call", phase: null, now: decisionTime,
+    content: { toolCallId: planCallId, toolName: "agent.plan", toolVersion: "1", input: proposal } })
+  await writer.append("tool_call.started", planCallId, call.id,
+    { taskId: scope.rootTaskId, toolCallId: planCallId, toolName: "agent.plan" }, "tool-started:" + planCallId)
+  if (!started || !callItem) throw new Error("Expected the canonical started call and persisted call item")
+  expect(validSteeringReconciliationToolCall(started, callItem, scope, scope.stepId, "revise", 1)).toBe(true)
+  return { event: started, item: callItem }
+}
+
+/** A joined row contains only the aliases declared by this SQL projection. */
+function selectToolCallColumns(sql: string, tables: Record<string, LocationRow>) {
+  const projection = sql.match(/^SELECT\s+([\s\S]+?)\s+FROM "agent_events"/)?.[1]
+  if (!projection) throw new Error("Expected a SELECT for the joined tool call")
+  return Object.fromEntries(projection.split(",").map(column => {
+    const field = column.trim().match(/^(event|item)\."(\w+)"(?: AS "(\w+)")?$/)
+    if (!field) throw new Error("Unexpected field in the tool call SELECT")
+    const [, table, key, alias] = field
+    return [alias ?? key!, tables[table!]![key!]]
+  }))
+}
+
+type LocationProofFault = "event Root" | "item Root" | "Scout Turn" | "outbox" | "call revision" | "current revision" | "Scout location"
+  | "oversized Goal" | "oversized additional criterion" | "duplicate historical pin"
+
+async function readRevisedObjective(goal: string, additional: readonly string[], status = "in_progress", fault?: LocationProofFault) {
+  const scope = locationProofScope
+  const acceptance = locationAcceptanceRows(), inputId = acceptance.facts.id
+  const writers = workerLocationWriters
+  const { buildCognitiveActionAgenda } = writers[5]
+  const { buildCognitiveAgendaReceipt } = writers[6]
+  const wire = await workerLocationRevision(writers, goal, additional, fault === "Scout location" ? "paris" : "dublin", inputId)
+  const start = await workerPlanCall(writers, wire.proposal)
+  const step = { id: scope.stepId, taskId: scope.rootTaskId, ordinal: 2, attempt: 1, rootAttemptCount: 1,
+    status: "completed", inputThroughSequence: BigInt(4), consumedInputIds: [inputId] }
+  const agenda = buildCognitiveAgendaReceipt({ sessionId: scope.sessionId, turnId: scope.turnId, taskId: scope.rootTaskId, stepId: step.id,
+    agenda: buildCognitiveActionAgenda({ schemaVersion: "agent-harness.v2", sessionId: scope.sessionId, turnId: scope.turnId, stepId: step.id,
+      inputThroughSequence: step.inputThroughSequence, consumedInputIds: [inputId], canonicalJson: "{}", blocks: [], taskGraphRevision: 1 }) })
+  expect(agenda).not.toBeNull()
+  let current = wire.current
+  if (fault === "current revision") current = { ...current, revision: 1 }
+  if (fault === "oversized Goal" || fault === "oversized additional criterion") current = {
+    ...current, content: { ...current.content, rootSuccessCriteria: fault === "oversized Goal" ? ["é".repeat(1_001)] : [goal, "é".repeat(257)] },
+  }
+  const invalidHistory = { ...wire.current.content, rootSuccessCriteria: [goal, goal] }
+  const plan = fault === "duplicate historical pin" ? { ...wire.plan, payload: {
+    ...wire.plan.payload, content: invalidHistory, item: { ...wire.plan.payload.item, content: invalidHistory },
+  } } : { ...wire.plan, hasOutbox: fault !== "outbox" }
+
+  const reads: string[] = []
+  mocks.turnFindFirst.mockResolvedValueOnce({
+    ...turn(scope.turnId, 2, status, goal), executionMode: "canonical_task_graph", rootTaskId: scope.rootTaskId,
+    input: { goal, intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT },
+  })
+  mocks.locationScope.mockImplementation((tx, identity) => mocks.realLocationScope(tx, identity))
+  mocks.queryRaw.mockImplementation((query: unknown) => {
+    const sql = sqlText(query)
+    if (sql.includes('SELECT event."causationId"')) return [{ causationId: acceptance.event.causationId, count: 1 }]
+    if (sql.includes('FROM "agent_events" AS accepted_event')) return [{ ...acceptance.facts, status: "consumed", consumedByStepId: step.id, consumedAt: decisionTime }]
+    if (sql.includes('FROM "agent_events" AS event')) return [acceptance.event]
+    if (sql.includes('steerInputIds')) { reads.push("reconciliation"); return [wire.reconciliation] }
+    if (sql.includes('SELECT item."revision", item."content"')) { reads.push("current"); return [current] }
+    if (sql.includes('FROM "agent_steps" step')) { reads.push("step"); return [step] }
+    if (sql.includes("'cognitive.agenda'")) { reads.push("agenda"); return [{ taskId: scope.rootTaskId, itemId: null, actor: "orchestrator", correlationId: step.id, payload: agenda }] }
+    if (sql.includes("'tool_call.started'")) {
+      reads.push("call")
+      const event = fault === "event Root" ? { ...start.event, taskId: "foreign-root" } : start.event
+      const item = fault === "item Root" ? { ...start.item, taskId: "foreign-root" } : fault === "call revision"
+        ? { ...start.item, content: { toolCallId: planCallId, toolName: "agent.plan", toolVersion: "1", input: { ...wire.proposal, expectedRevision: 0 } } } : start.item
+      return [selectToolCallColumns(sql, { event, item })]
+    }
+    if (sql.includes("event.\"payload\" ->> 'kind' = 'proposal'")) { reads.push("proposal"); return [plan] }
+    if (sql.includes('FROM "sub_agent_tasks" task')) { reads.push("scout"); return [{ id: "new-scout-task", sessionId: scope.sessionId,
+      turnId: fault === "Scout Turn" ? "foreign-turn" : scope.turnId, rootTaskId: scope.rootTaskId, parentTaskId: scope.rootTaskId, role: "scout" }] }
+    throw new Error("Unexpected location adoption query")
+  })
+
+  const response = await GET(request() as never, params)
+  expect(response.status).toBe(200)
+  const body = await response.json()
+  expect(body.projection.activeTurn).toMatchObject({ id: scope.turnId, status })
+  expect(mocks.transaction.mock.calls[0]?.[1]).toMatchObject({ isolationLevel: "RepeatableRead" })
+  expect(JSON.stringify(body)).not.toMatch(/rootSuccessCriteria|new-scout-task|location-plan-call|steerInputIds|receiptSequence/)
+  return { locationScope: body.projection.activeTurn.locationScope, reads }
 }
 
 describe("agent turns query API", () => {
@@ -379,6 +615,28 @@ describe("agent turns query API", () => {
     expect(mocks.realLocationScope).toHaveBeenCalledTimes(1)
     expect(sqlText(mocks.queryRaw.mock.calls[0]?.[0])).toContain('event."itemId"')
     expect(JSON.stringify(body)).not.toMatch(/event-location-1|event-accepted-1|inputId|receiptSequence|rootTaskId/)
+  })
+
+
+  it.each([
+    { length: "short", goal: shortObjective, additional: [], status: "in_progress" },
+    { length: "long", goal: longObjective, additional: [], status: "in_progress" },
+    { length: "at the UTF-8 limits", goal: "é".repeat(1_000), additional: ["é".repeat(256)], status: "waiting_for_dependency" },
+  ])("reports verified adoption through the actual turns GET for a $length Objective", async ({ goal, additional, status }) => {
+    const result = await readRevisedObjective(goal, additional, status)
+    expect(result.reads).toEqual(["reconciliation", "current", "step", "agenda", "call", "proposal", "scout"])
+    expect(result.locationScope).toEqual({ confirmed: { locations: ["dublin"], status: "adopted" }, appliedLocations: ["dublin"] })
+  })
+
+  const proofFaults: LocationProofFault[] = [
+    "event Root", "item Root", "Scout Turn", "outbox", "call revision", "current revision", "Scout location",
+    "oversized Goal", "oversized additional criterion", "duplicate historical pin",
+  ]
+  it.each(proofFaults)("keeps the confirmation pending when the %s fails the adoption proof", async fault => {
+    const result = await readRevisedObjective(longObjective, [], "in_progress", fault)
+    expect(result.reads).toEqual(fault.startsWith("oversized")
+      ? ["reconciliation", "current"] : ["reconciliation", "current", "step", "agenda", "call", "proposal", "scout"])
+    expect(result.locationScope).toEqual({ confirmed: { locations: ["dublin"], status: "pending" } })
   })
 
   it("reads the active Turn in the repeatable snapshot and does not reuse location scope when no Turn is active", async () => {
