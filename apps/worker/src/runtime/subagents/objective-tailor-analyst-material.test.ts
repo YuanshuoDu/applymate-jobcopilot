@@ -28,7 +28,7 @@ const sourceRow = { userId: scope.userId, sessionId: scope.sessionId, turnId: sc
 
 function fixture(options: { proofRows?: readonly Record<string, unknown>[]; calls?: readonly Record<string, unknown>[]; callOutcome?: "completed" | "failed";
   digest?: string; result?: Record<string, unknown>; extraItems?: readonly Record<string, unknown>[]; includeJob?: boolean } = {}) {
-  const query = vi.fn(async (sql: string) => sql.includes('FROM "agent_tool_source_proofs"')
+  const query = vi.fn(async (sql: string, _binds?: readonly unknown[]) => sql.includes('FROM "agent_tool_source_proofs"')
     ? { rows: [...(options.proofRows ?? [sourceRow])] }
     : sql.includes('FROM "Job"') ? { rows: options.includeJob === false ? [] : [job] } : { rows: [] })
   mocks.receipts.mockResolvedValue({ items: [...(options.calls ?? [call]), options.result ?? result, ...(options.extraItems ?? [])],
