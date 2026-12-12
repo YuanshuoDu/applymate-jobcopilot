@@ -1,14 +1,6 @@
-import { Pool } from "pg"
-import { createCanonicalTurnRuntime } from "../canonical-turn-runtime.ts"
-import { closeSharedRedisConnections } from "../../redis.js"
-import { runTurnJob } from "./turn-queue.ts"
-
 const [, , mode, raw] = process.argv
 const input = JSON.parse(raw)
-const pool = new Pool({ connectionString: process.env.AGENT_RUNTIME_PG_TEST_URL, max: 3 })
 const ackPhases = new Set()
-let recoveryClient = null
-let runtime
 function ackPhase(name) {
   if (mode === "recover-unknown-ack-lost" && !ackPhases.has(name)) {
     ackPhases.add(name)
@@ -68,6 +60,34 @@ function safeFailurePhase(error) {
   if (error && typeof error === "object" && error.name === "TurnEngineError") return "ACK_PHASE_FAILURE_ENGINE_CONFLICT"
   return known.get(code) ?? known.get(message) ?? "ACK_PHASE_FAILURE_OTHER"
 }
+
+function readContinueCommand() {
+  return new Promise((resolve, reject) => {
+    const cleanup = () => {
+      process.stdin.off("data", onData); process.stdin.off("error", onError); process.stdin.off("end", onEnd); process.stdin.off("close", onClose)
+      process.stdin.pause(); process.stdin.destroy()
+    }
+    const finish = (error, value) => { cleanup(); error ? reject(error) : resolve(value) }
+    const onData = value => finish(null, value), onError = () => finish(new Error("fixture_stdin_read_failed"))
+    const onEnd = () => finish(new Error("fixture_stdin_closed")), onClose = () => finish(new Error("fixture_stdin_closed"))
+    process.stdin.once("data", onData); process.stdin.once("error", onError); process.stdin.once("end", onEnd); process.stdin.once("close", onClose)
+    process.stdin.resume()
+  }).then(command => {
+    if (String(command).trim() !== "continue-unknown-recovery") throw new Error("fixture_claim_barrier_command_invalid")
+  })
+}
+
+if (mode === "stdin-reader-probe") {
+  try { await readContinueCommand(); process.stdout.write("STDIN_READER_ACCEPTED\n") }
+  catch (error) { process.stdout.write(error instanceof Error && error.message === "fixture_claim_barrier_command_invalid" ? "STDIN_READER_REJECTED\n" : "STDIN_READER_FAILED\n"); process.exitCode = 1 }
+} else {
+const { Pool } = await import("pg")
+const { createCanonicalTurnRuntime } = await import("../canonical-turn-runtime.ts")
+const { closeSharedRedisConnections } = await import("../../redis.js")
+const { runTurnJob } = await import("./turn-queue.ts")
+const pool = new Pool({ connectionString: process.env.AGENT_RUNTIME_PG_TEST_URL, max: 3 })
+let recoveryClient = null
+let runtime
 if (input.loseTerminalCommitAck === true) {
   const connect = pool.connect.bind(pool)
   pool.connect = async () => {
@@ -189,6 +209,11 @@ try {
     pool, leaseMs: input.leaseMs, heartbeatMs: input.heartbeatMs,
     execute: async ({ lease, signal }) => {
       ackPhase("ACK_PHASE_EXECUTE_ENTERED")
+      if (input.pauseAfterClaim === true) {
+        if (mode !== "recover-unknown-ack-lost") throw new Error("fixture_claim_barrier_mode_invalid")
+        process.stdout.write("WORKER_B_CLAIMED\n")
+        await readContinueCommand()
+      }
       const execution = await runtime.execute({ lease, signal })
       ackPhase("ACK_PHASE_EXECUTE_RETURNED")
       return execution
@@ -220,4 +245,5 @@ try {
       ackPhase("ACK_PHASE_POOL_ENDED")
     }
   }
+}
 }
