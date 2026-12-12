@@ -381,6 +381,7 @@ const testDb = new PrismaClient({ datasources: { db: { url: databaseUrl ?? DATAB
 const workerRequire = createRequire(new URL("../../../../../../worker/package.json", import.meta.url))
 const { Queue } = workerRequire("bullmq") as { Queue: new (name: string, options: { connection: { host: string; port: number; db: number } }) => {
   getJobs(states: readonly string[], start: number, end: number): Promise<Array<{ id?: string; data: unknown; attemptsMade: number; attemptsStarted: number; stalledCounter: number; getState(): Promise<string>; remove(): Promise<void> }>>
+  getJobCounts(...states: string[]): Promise<Record<string, number>>
   getJob(id: string): Promise<{ id?: string; name: string; data: unknown; failedReason?: unknown; attemptsMade: number; attemptsStarted: number; stalledCounter: number; getState(): Promise<string>; remove(): Promise<void> } | undefined>
   add(name: string, data: unknown, options: { jobId: string }): Promise<{ id?: string; getState(): Promise<string> }>
   pause(): Promise<void>
@@ -410,6 +411,45 @@ let reviewedTargetOutboxId: string | null = null
 let reviewedTargetScope: { userId: string; sessionId: string; predecessorTurnId: string; applicationTaskId: string; approvalId: string } | null = null
 let reviewedQueuePaused = false
 let holdReviewedRetry = false
+
+const GATE_PENDING_QUEUE_STATES = ["waiting", "active", "delayed", "paused", "waiting-children", "prioritized"] as const
+type GatePendingQueueState = typeof GATE_PENDING_QUEUE_STATES[number]
+type GateQueueStatePresence = Record<GatePendingQueueState, boolean>
+type GateQueueReadback = {
+  initiallyNonempty: boolean
+  readback: "skipped" | "same_count" | "changed" | "unavailable"
+  states: GateQueueStatePresence | null
+}
+type GatePredecessorQueueDiagnostic = {
+  phase: "runnable_queue_contents"
+  apply: GateQueueReadback
+  turn: GateQueueReadback
+  subagent: GateQueueReadback
+}
+
+async function gateQueueReadback(queue: InstanceType<typeof Queue>, initialPendingCount: number): Promise<GateQueueReadback> {
+  if (initialPendingCount === 0) return { initiallyNonempty: false, readback: "skipped", states: null }
+  try {
+    const counts = await queue.getJobCounts(...GATE_PENDING_QUEUE_STATES)
+    const values = GATE_PENDING_QUEUE_STATES.map(state => counts[state])
+    if (values.some(value => !Number.isSafeInteger(value) || value < 0)) {
+      return { initiallyNonempty: true, readback: "unavailable", states: null }
+    }
+    const states: GateQueueStatePresence = {
+      waiting: counts.waiting > 0,
+      active: counts.active > 0,
+      delayed: counts.delayed > 0,
+      paused: counts.paused > 0,
+      "waiting-children": counts["waiting-children"] > 0,
+      prioritized: counts.prioritized > 0,
+    }
+    const currentPendingCount = values.reduce((total, count) => total + count, 0)
+    if (!Number.isSafeInteger(currentPendingCount)) return { initiallyNonempty: true, readback: "unavailable", states: null }
+    return { initiallyNonempty: true, readback: currentPendingCount === initialPendingCount ? "same_count" : "changed", states }
+  } catch {
+    return { initiallyNonempty: true, readback: "unavailable", states: null }
+  }
+}
 
 function checkTlsAndIsolation(): void {
   if (!enabled) return
@@ -6628,6 +6668,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
   let multipartScenarioCompleted = false
   let closedMultipartReceiverEvidence: ClosedMultipartReceiverEvidence | null = null
   let reviewedBrowserContained = false
+  let gatePredecessorQueueDiagnostic: GatePredecessorQueueDiagnostic | null = null
 
   beforeAll(async () => {
     // This fixture creates a TaskGraph-bound fill; exercise the matching production PATCH route.
@@ -6688,9 +6729,15 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
 
     const queues = [applyQueue, turnQueue, subagentQueue]
     if (queues.some(queue => !queue)) throw new Error("gate_predecessor_queues_unavailable")
-    const pendingCounts = await Promise.all(queues.map(queue => queue!.getJobs(
-      ["waiting", "active", "delayed", "paused", "waiting-children", "prioritized"], 0, -1).then(jobs => jobs.length)))
-    if (pendingCounts.some(count => count !== 0)) throw new Error("gate_predecessor_queue_not_idle")
+    const pendingCounts = await Promise.all(queues.map(queue => queue!.getJobs(GATE_PENDING_QUEUE_STATES, 0, -1).then(jobs => jobs.length)))
+    if (pendingCounts.some(count => count !== 0)) {
+      const readbacks = await Promise.all(queues.map((queue, index) => gateQueueReadback(queue!, pendingCounts[index]!)))
+      gatePredecessorQueueDiagnostic = {
+        phase: "runnable_queue_contents", apply: readbacks[0]!, turn: readbacks[1]!, subagent: readbacks[2]!,
+      }
+      // The first queue read remains authoritative for this guard, even if its bounded readback changed or failed.
+      throw new Error("gate_predecessor_queue_not_idle")
+    }
 
     const stats = await requestFixtureStats()
     const plan = classifyGateReceiverPlan({ parkedStarted: parkedScenarioStarted, parkedCompleted: parkedScenarioCompleted,
@@ -6727,7 +6774,9 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     onTestFailed(async () => {
       let snapshot: unknown
       try {
-        if (dbConnected) {
+        if (gatePredecessorQueueDiagnostic) {
+          snapshot = { gatePredecessorQueueDiagnostic }
+        } else if (dbConnected) {
           const current = gateTaskId
             ? await testDb.applicationTask.findUnique({ where: { id: gateTaskId } }) as ApplicationTaskRow | null
             : null
