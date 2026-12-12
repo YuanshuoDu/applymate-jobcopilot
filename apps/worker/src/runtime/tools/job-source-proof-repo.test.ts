@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest"
 
 import type { TurnEngineQueryClient, TurnEngineRow } from "../turns/turn-engine-owner-sql.js"
 import { updateItemWithJobSourceProofWithClient } from "./job-source-proof-repo.js"
+import { ANALYST_JOB_SOURCE_PROOF_SCHEMA } from "./job-source-proof.js"
 
 const owner = { kind: "task" as const, userId: "user-1", sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1",
   taskId: "scout-1", ownerId: "worker-1", attemptCount: 4, leaseExpiresAt: new Date("2026-11-30T12:01:00.000Z") }
@@ -96,6 +97,37 @@ describe("atomic private Scout Job source proof repository", () => {
     await expect(updateItemWithJobSourceProofWithClient(f.client, { ...input, owner: { ...owner, kind: "turn" } as never }, update))
       .rejects.toMatchObject({ name: "TurnEnginePersistenceConflict" })
     expect(f.calls).toHaveLength(0)
+    expect(update).not.toHaveBeenCalled()
+  })
+
+  it("requires the server-owned Objective profile and exact Analyst task for the separate Analyst proof domain", async () => {
+    const analystOwner = { ...owner, taskId: "analyst-1" }
+    const analystProof = { ...proof, schemaVersion: ANALYST_JOB_SOURCE_PROOF_SCHEMA }
+    const analystInput = { ...input, owner: analystOwner, proof: analystProof }
+    const f = fixture(), update = vi.fn(async () => ({ id: input.resultItemId, revision: 1 }))
+    await expect(updateItemWithJobSourceProofWithClient(f.client, analystInput, update))
+      .resolves.toEqual({ id: input.resultItemId, revision: 1 })
+    const candidate = f.calls[0]?.sql ?? ""
+    expect(candidate).toContain('task."role" = \'analyst\' AND task."taskType" = \'job_analysis\'')
+    expect(candidate).toContain('turn."source" = \'user\' AND turn."executionMode" = \'canonical_task_graph\'')
+    expect(candidate).toContain('turn."input"->\'intent\' = \'{"kind":"objective_task_graph_execution","version":1}\'::jsonb')
+    expect(candidate).toContain('turn."budgetSnapshot"->>\'objectiveTailorProfile\' = \'agent-harness.v2.objective-tailor-execution-budget.v1\'')
+    expect(candidate).toContain("->>'maxSteps' = '96'")
+    expect(candidate).toContain("trunc(")
+    expect(candidate).toContain("maxOutputTokens")
+    expect(candidate).toContain("ARRAY['limits', 'objectiveTailorProfile']::text[]")
+    expect(candidate).toContain('task."expectedOutputSchema" = \'{"schemaVersion":"agent-harness.v2.subagent.result","role":"analyst"}\'::jsonb')
+    expect(f.calls.at(-1)?.values).toContain(ANALYST_JOB_SOURCE_PROOF_SCHEMA)
+    expect(update).toHaveBeenCalledOnce()
+  })
+
+  it("does not CAS the result when the exact Analyst source eligibility is absent", async () => {
+    const analystInput = { ...input, owner: { ...owner, taskId: "analyst-1" },
+      proof: { ...proof, schemaVersion: ANALYST_JOB_SOURCE_PROOF_SCHEMA } }
+    const f = fixture([]), update = vi.fn(async () => ({ id: input.resultItemId, revision: 1 }))
+    await expect(updateItemWithJobSourceProofWithClient(f.client, analystInput, update))
+      .rejects.toMatchObject({ name: "TurnEnginePersistenceConflict" })
+    expect(f.calls[0]?.sql).toContain("objective-tailor-execution-budget.v1")
     expect(update).not.toHaveBeenCalled()
   })
 })

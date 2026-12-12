@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto"
 
 import { signalWasInterrupted } from "../interrupt/registry.js"
 import type { FinalResponse } from "../finalizer.js"
+import { consumeTaskJobSourceProof } from "../tools/analyst-job-source-proof.js"
 import { toRepositoryJson, type JobSourceProofCompletion, type TurnEngineItemPhase, type TurnEngineItemStatus, type TurnEngineItemType } from "./turn-engine-types.js"
 import { executionId, executionKey, type ExecutionItemHandle, type TurnExecutionOptions } from "./turn-execution-types.js"
 import type { TurnEngineStep, TurnEngineToolCall, TurnEngineToolResult } from "./turn-engine-types.js"
@@ -154,7 +155,7 @@ export async function executeToolWithItems(
   }
   const sourceDraft = result.status === "completed" && result.errorCode === null && options.identity.kind === "task"
     && options.actorRole === "subagent" && !options.signal?.aborted && result.id === call.id && result.toolName === call.name && result.toolVersion === "1"
-    ? consumeScoutJobSourceProof(result.output, { id: call.id, toolName: call.name, toolVersion: "1", scope: options.scope,
+    ? consumeTaskJobSourceProof(result.output, { id: call.id, toolName: call.name, toolVersion: "1", scope: options.scope,
       sessionId: options.identity.sessionId, turnId: options.identity.turnId, stepId: step.id,
       taskId: options.identity.taskId, rootTaskId: options.identity.rootTaskId, actorRole: options.actorRole,
       ownerId: options.identity.ownerId, attemptCount: options.identity.attemptCount }) : null
