@@ -1873,6 +1873,7 @@ test('refreshes a stale listed paused Root while preserving the paged history an
   const root = page.locator('[data-task-node-id="task:' + RUNNING_ROOT_TASK + '"]')
   const oldRoot = page.locator('[data-task-node-id="task:' + OLDEST_HISTORY_ROOT_TASK + '"]')
   await expect(root).toHaveAttribute('aria-current', 'true', { timeout: 20_000 })
+  await expect(page.locator('[data-agent-task-graph-plan="true"]')).toHaveAttribute('data-agent-task-graph-revision', '6')
   expect(fixture.runningRootPagedTaskIds).toContain(RUNNING_ROOT_TASK)
   expect(fixture.runningRootPagedTaskIds).toContain(OLDEST_HISTORY_ROOT_TASK)
   expect(fixture.runningRootPagedTaskIds).toContain(CHILD_TASK_A)
