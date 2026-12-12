@@ -1,6 +1,7 @@
 import type { Locator } from "playwright-core"
 
 export type ReviewedGreenhouseFormValidity = "valid" | "invalid" | "unavailable"
+const DIAGNOSTIC_TIMEOUT_MS = 250
 
 export function observeReviewedGreenhouseFormValidity(field: Locator): Promise<void> | null {
   if (!diagnosticLaneEnabled()) return null
@@ -8,8 +9,9 @@ export function observeReviewedGreenhouseFormValidity(field: Locator): Promise<v
 }
 
 export async function inspectReviewedGreenhouseFormValidity(field: Locator): Promise<ReviewedGreenhouseFormValidity> {
+  let timer: ReturnType<typeof setTimeout> | undefined
   try {
-    return await field.evaluate((element): ReviewedGreenhouseFormValidity => {
+    const evaluation = field.evaluate((element): ReviewedGreenhouseFormValidity => {
       const form = (element as HTMLTextAreaElement).form
       if (!form) return "unavailable"
       const controls = Array.from(form.elements) as unknown as Array<{
@@ -18,9 +20,17 @@ export async function inspectReviewedGreenhouseFormValidity(field: Locator): Pro
       }>
       return controls.some(control => control.willValidate === true && control.validity?.valid !== true)
         ? "invalid" : "valid"
-    })
+    }, undefined, { timeout: DIAGNOSTIC_TIMEOUT_MS })
+    return await Promise.race([
+      evaluation,
+      new Promise<ReviewedGreenhouseFormValidity>(resolve => {
+        timer = setTimeout(() => resolve("unavailable"), DIAGNOSTIC_TIMEOUT_MS)
+      }),
+    ])
   } catch {
     return "unavailable"
+  } finally {
+    if (timer) clearTimeout(timer)
   }
 }
 

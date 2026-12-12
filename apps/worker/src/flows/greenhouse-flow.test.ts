@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from "vitest";
+import { afterEach, describe, it, expect, vi } from "vitest";
 import { writeFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -6,6 +6,8 @@ import { randomUUID } from "node:crypto";
 import { runGreenhouseFlow } from "./greenhouse-flow.js";
 import { detectFlow } from "./index.js";
 import type { Page } from "playwright-core";
+
+afterEach(() => { vi.unstubAllEnvs(); vi.restoreAllMocks(); vi.useRealTimers(); });
 
 function mockPage(url: string = "https://boards.greenhouse.io/booking/jobs/123/applications/new"): Page {
   return {
@@ -179,6 +181,36 @@ describe("runGreenhouseFlow", () => {
     } finally { await rm(resumePath, { force: true }); }
   });
 
+  it("does not wait for the bounded validity diagnostic before the reviewed submit callback", async () => {
+    vi.stubEnv("CI", "true");
+    vi.stubEnv("APPLICATION_TASK_FULL_LOOP_EGRESS_ISOLATED", "true");
+    const bytes = Buffer.from("%PDF-1.7\nsynthetic approved resume");
+    const resumePath = join(tmpdir(), `applymate-reviewed-${randomUUID()}.pdf`);
+    await writeFile(resumePath, bytes);
+    let startProbe!: () => void;
+    let finishProbe!: (value: unknown) => void;
+    const probeStarted = new Promise<void>(resolve => { startProbe = resolve; });
+    const probeResult = new Promise<unknown>(resolve => { finishProbe = resolve; });
+    try {
+      const fixture = reviewedSubmitPage(bytes.byteLength, { validity: { pending: probeResult, onStarted: startProbe } });
+      const onBeforeSubmit = vi.fn().mockResolvedValue(true);
+      const flow = runGreenhouseFlow(fixture.page, {
+        jobId: "job-reviewed", applyUrl: "https://boards.greenhouse.io/acme/jobs/1",
+        persona: {}, jobTitle: "Engineer", jobCompany: "Acme", resumePath, allowSubmit: true,
+      }, { content: "Approved letter.", signal: new AbortController().signal, onFilled: vi.fn(), onBeforeSubmit });
+
+      await probeStarted;
+      const callbackRanBeforeDiagnosticSettled = onBeforeSubmit.mock.calls.length === 1;
+      finishProbe("valid");
+      const result = await flow;
+
+      expect(callbackRanBeforeDiagnosticSettled).toBe(true);
+      expect(result.status).toBe("submitted");
+      expect(onBeforeSubmit).toHaveBeenCalledOnce();
+      expect(fixture.submitButton.click).toHaveBeenCalledOnce();
+    } finally { finishProbe("unavailable"); await rm(resumePath, { force: true }); }
+  });
+
   it("does not click when the reviewed Greenhouse form cannot bind the exact PDF field", async () => {
     const bytes = Buffer.from("%PDF-1.7\nsynthetic approved resume");
     const resumePath = join(tmpdir(), `applymate-reviewed-${randomUUID()}.pdf`);
@@ -235,7 +267,9 @@ function reviewedPage(options: { current?: string; count?: number; tagName?: str
   return { page, field };
 }
 
-function reviewedSubmitPage(resumeSize: number, options: { resumeFieldCount?: number } = {}) {
+function reviewedSubmitPage(resumeSize: number, options: {
+  resumeFieldCount?: number; validity?: { pending: Promise<unknown>; onStarted(): void }
+} = {}) {
   const form = { action: "https://boards.greenhouse.io/acme/apply", method: "post", target: "", elements: [] };
   const coverElement = {
     tagName: "TEXTAREA", value: "", name: "cover_letter", disabled: false, readOnly: false,
@@ -243,7 +277,17 @@ function reviewedSubmitPage(resumeSize: number, options: { resumeFieldCount?: nu
   } as unknown as HTMLTextAreaElement;
   const coverField = {
     filter: vi.fn(() => coverField), count: vi.fn(async () => 1), isVisible: vi.fn(async () => true),
-    evaluate: vi.fn(async (run: (target: HTMLTextAreaElement, length: number) => unknown, length?: number) => run(coverElement, length as number)),
+    evaluate: vi.fn(async (
+      run: (target: HTMLTextAreaElement, argument: unknown) => unknown,
+      argument?: unknown,
+      evaluationOptions?: { timeout?: number },
+    ) => {
+      if (options.validity && evaluationOptions?.timeout === 250) {
+        options.validity.onStarted();
+        return options.validity.pending;
+      }
+      return run(coverElement, argument);
+    }),
     fill: vi.fn(async (value: string) => { coverElement.value = value; }), inputValue: vi.fn(async () => coverElement.value),
   };
   const resumeElement = { tagName: "INPUT", type: "file", name: "resume", disabled: false, multiple: false, form, files: [] as Array<{ name: string; type: string; size: number }> } as unknown as HTMLInputElement;

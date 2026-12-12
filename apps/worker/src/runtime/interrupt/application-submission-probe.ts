@@ -3,7 +3,7 @@ import { markSubmissionRequestStarted, type ApplicationSubmissionStartScope } fr
 import { readSubmissionTurnState, withReviewedApplicationSubmitRequestFence } from "../../db/reviewed-application-submit-request-fence.js"
 import { recordReviewedApplicationSubmitStop } from "../../db/reviewed-application-submit-stop.js"
 import { appendFencedSubmitAudit } from "../../queue/application-submit-fence.js"
-import { classifyReviewedSubmitStopState, emitReviewedSubmitStopObservation, inspectApplicationSubmissionStop } from "./reviewed-submit-stop-observation.js"
+import { classifyReviewedSubmitStopState, emitReviewedSubmitStopObservation, emitReviewedSubmitStopReceiptCommitted, inspectApplicationSubmissionStop } from "./reviewed-submit-stop-observation.js"
 
 export { isApplicationSubmissionStopped } from "./reviewed-submit-stop-observation.js"
 
@@ -72,7 +72,8 @@ export async function acquireApplicationSubmissionStartFence(
     await markerConnection.query("SELECT set_config($1, $2, true)", ["app.user_id", scope.userId])
     const markerAttempt = await withReviewedApplicationSubmitRequestFence(markerConnection, scope, "marker", undefined, async () => {
       const state = await readSubmissionTurnState(markerConnection, scope)
-      if (isStopped(state.sessionStatus, state.turnStatus, state.interrupted)) return "stopped" as const
+      const observation = classifyReviewedSubmitStopState(state)
+      if (observation !== "clear") return observation
       return await markSubmissionRequestStarted(markerConnection, scope)
     })
     if (markerAttempt.kind === "invalid") {
@@ -88,11 +89,12 @@ export async function acquireApplicationSubmissionStartFence(
       releaseReservedMarkerClient()
       return declined("inactive", releasePermitOnce)
     }
-    if (markerAttempt.value === "stopped" || markerAttempt.value === "inactive") {
+    if (markerAttempt.value === "conservative_abort" || markerAttempt.value === "turn_completed" || markerAttempt.value === "inactive") {
+      if (markerAttempt.value !== "inactive") emitReviewedSubmitStopObservation(markerAttempt.value)
       await markerConnection.query("ROLLBACK")
       open = false
       releaseReservedMarkerClient()
-      return declined(markerAttempt.value, releasePermitOnce)
+      return declined(markerAttempt.value === "inactive" ? "inactive" : "stopped", releasePermitOnce)
     }
     markerSourceTurnId = markerAttempt.sourceTurnId
     try {
@@ -121,9 +123,10 @@ export async function acquireApplicationSubmissionStartFence(
     await boundary.query("SELECT set_config($1, $2, true)", ["app.user_id", scope.userId])
     const boundaryAttempt = await withReviewedApplicationSubmitRequestFence(boundary, scope, "boundary", markerSourceTurnId, async sourceTurnId => {
       const state = await readSubmissionTurnState(boundary, scope)
-      if (!isStopped(state.sessionStatus, state.turnStatus, state.interrupted)) return "ready" as const
+      const observation = classifyReviewedSubmitStopState(state)
+      if (observation === "clear") return "ready" as const
       return sourceTurnId && await recordReviewedApplicationSubmitStop(boundary, scope, sourceTurnId)
-        ? "recorded_stop" as const : "stopped" as const
+        ? "recorded_stop" as const : observation
     })
     if (boundaryAttempt.kind === "invalid") {
       await boundary.query("ROLLBACK")
@@ -139,7 +142,8 @@ export async function acquireApplicationSubmissionStartFence(
       releaseBoundaryClient()
       return declined("inactive", releasePermitOnce)
     }
-    if (boundaryAttempt.value === "stopped") {
+    if (boundaryAttempt.value === "conservative_abort" || boundaryAttempt.value === "turn_completed") {
+      emitReviewedSubmitStopObservation(boundaryAttempt.value)
       await boundary.query("ROLLBACK")
       open = false
       releaseBoundaryClient()
@@ -150,6 +154,7 @@ export async function acquireApplicationSubmissionStartFence(
       if (commit.command !== "COMMIT") throw new Error("Reviewed Stop receipt commit was not confirmed")
       open = false
       releaseBoundaryClient()
+      emitReviewedSubmitStopReceiptCommitted()
       return declined("stopped", releasePermitOnce)
     }
 
@@ -232,8 +237,4 @@ export function startApplicationSubmissionStopProbe(options: {
     pollNow,
     stop: () => { closed = true; clearInterval(timer) },
   }
-}
-
-function isStopped(sessionStatus: string | undefined, turnStatus: string | undefined, interruptedEvent: boolean | undefined): boolean {
-  return classifyReviewedSubmitStopState({ sessionStatus, turnStatus, interrupted: interruptedEvent }) !== "clear"
 }

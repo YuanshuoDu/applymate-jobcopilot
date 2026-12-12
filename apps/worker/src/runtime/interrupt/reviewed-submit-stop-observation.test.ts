@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import {
   classifyReviewedSubmitStopState,
   emitReviewedSubmitStopObservation,
+  emitReviewedSubmitStopReceiptCommitted,
   inspectApplicationSubmissionStop,
 } from "./reviewed-submit-stop-observation.js"
 
@@ -16,17 +17,20 @@ const scope = { userId: "user", sessionId: "session", turnId: "turn", fillTurnId
 afterEach(() => { vi.unstubAllEnvs(); vi.restoreAllMocks() })
 
 describe("reviewed submit Stop observation", () => {
-  it("distinguishes completed Turn, durable stop evidence, and a clear live Turn", () => {
+  it("keeps ordinary terminal state conservative and distinguishes completed Turns", () => {
     expect(classifyReviewedSubmitStopState({ sessionStatus: "running", turnStatus: "completed", interrupted: false })).toBe("turn_completed")
-    expect(classifyReviewedSubmitStopState({ sessionStatus: "closed", turnStatus: "completed", interrupted: false })).toBe("durable_stop")
-    expect(classifyReviewedSubmitStopState({ sessionStatus: "running", turnStatus: "completed", interrupted: true })).toBe("durable_stop")
+    expect(classifyReviewedSubmitStopState({ sessionStatus: "closed", turnStatus: "completed", interrupted: false })).toBe("conservative_abort")
+    expect(classifyReviewedSubmitStopState({ sessionStatus: "running", turnStatus: "completed", interrupted: true })).toBe("conservative_abort")
+    for (const sessionStatus of ["aborted", "archived", "closed", "completed", "failed", "cancelled"])
+      expect(classifyReviewedSubmitStopState({ sessionStatus, turnStatus: "completed", interrupted: false })).toBe("conservative_abort")
     for (const state of [
       { sessionStatus: undefined, turnStatus: "in_progress", interrupted: false },
+      { sessionStatus: "running", turnStatus: undefined, interrupted: false },
       { sessionStatus: "closed", turnStatus: "in_progress", interrupted: false },
       { sessionStatus: "running", turnStatus: "failed", interrupted: false },
       { sessionStatus: "running", turnStatus: "interrupted", interrupted: false },
       { sessionStatus: "running", turnStatus: "in_progress", interrupted: true },
-    ]) expect(classifyReviewedSubmitStopState(state)).toBe("durable_stop")
+    ]) expect(classifyReviewedSubmitStopState(state)).toBe("conservative_abort")
     expect(classifyReviewedSubmitStopState({ sessionStatus: "running", turnStatus: "in_progress", interrupted: false })).toBe("clear")
   })
 
@@ -44,13 +48,19 @@ describe("reviewed submit Stop observation", () => {
     expect(release).toHaveBeenCalledOnce()
   })
 
-  it("emits only closed probe markers in the protected isolated lane", () => {
+  it("emits fixed categories and reserves durable Stop for a committed receipt", () => {
     vi.stubEnv("CI", "true")
     vi.stubEnv("APPLICATION_TASK_FULL_LOOP_EGRESS_ISOLATED", "true")
     const write = vi.spyOn(process.stdout, "write").mockImplementation(() => true)
-    emitReviewedSubmitStopObservation("durable_stop")
+    emitReviewedSubmitStopObservation("conservative_abort")
+    emitReviewedSubmitStopObservation("turn_completed")
     emitReviewedSubmitStopObservation("probe_unavailable")
-    expect(write).toHaveBeenNthCalledWith(1, "REVIEWED_SUBMIT_STOP_PROBE durable_stop\n")
-    expect(write).toHaveBeenNthCalledWith(2, "REVIEWED_SUBMIT_STOP_PROBE probe_unavailable\n")
+    emitReviewedSubmitStopReceiptCommitted()
+    expect(write.mock.calls.map(([line]) => line)).toEqual([
+      "REVIEWED_SUBMIT_STOP_PROBE conservative_abort\n",
+      "REVIEWED_SUBMIT_STOP_PROBE turn_completed\n",
+      "REVIEWED_SUBMIT_STOP_PROBE probe_unavailable\n",
+      "REVIEWED_SUBMIT_STOP_PROBE durable_stop\n",
+    ])
   })
 })

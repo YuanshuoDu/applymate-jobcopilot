@@ -1295,7 +1295,7 @@ const REVIEWED_SUBMIT_ROUTE_STAGES = new Set([
   "not_armed", "armed_no_candidate", "candidate_without_marker", "fence_unavailable", "request_started",
 ])
 const REVIEWED_SUBMIT_STOP_PROBE_PREFIX = "REVIEWED_SUBMIT_STOP_PROBE "
-const REVIEWED_SUBMIT_STOP_PROBE_STAGES = new Set(["turn_completed", "durable_stop", "probe_unavailable"])
+const REVIEWED_SUBMIT_STOP_PROBE_STAGES = new Set(["turn_completed", "conservative_abort", "durable_stop", "probe_unavailable"])
 const REVIEWED_GREENHOUSE_FORM_VALIDITY_PREFIX = "REVIEWED_GREENHOUSE_FORM_VALIDITY "
 const REVIEWED_GREENHOUSE_FORM_VALIDITY_STAGES = new Set(["valid", "invalid", "unavailable"])
 const REVIEWED_SUBMIT_PRE_CANDIDATE_PREFIX = "REVIEWED_SUBMIT_PRE_CANDIDATE_STAGE "
