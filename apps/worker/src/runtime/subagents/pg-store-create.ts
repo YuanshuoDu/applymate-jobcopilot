@@ -123,14 +123,20 @@ export async function createSubagentTask(
   }
   const rootOwner = { kind: "turn" as const, userId: input.userId, sessionId: input.sessionId, turnId: input.turnId!,
     taskId: rootTaskId, rootTaskId }
+  let pendingPlanStepReservation = 1
+  if (!options.pendingPlanBudgetAuthority && parentRow?.id === rootTaskId && rootChildSharedStepBudgetEnabled()
+    && input.role === "scout" && input.taskType === "job_discovery") {
+    throw new Error("root_child_step_reservation_contract_unsupported")
+  }
   if (options.pendingPlanBudgetAuthority) {
     if (!parentRow || parentRow.id !== rootTaskId || !options.pendingPlanNodeKey || !options.pendingPlanNodeStatus) {
       throw new Error("root_step_budget_pending_plan_scope_invalid")
     }
-    await authorizePendingRootTaskGraphPlanChild(client, options.pendingPlanBudgetAuthority, {
+    const policy = await authorizePendingRootTaskGraphPlanChild(client, options.pendingPlanBudgetAuthority, {
       ...rootOwner, key: options.pendingPlanNodeKey, role: input.role, taskType: input.taskType, goal: input.goal,
-      status: options.pendingPlanNodeStatus,
+      status: options.pendingPlanNodeStatus, allowedActions: actionList(input.allowedActions),
     })
+    pendingPlanStepReservation = policy ? 2 : 1
   } else if (parentRow?.id === rootTaskId && rootChildSharedStepBudgetEnabled()
     && options.nativeRootWaitWakeReservation !== true) {
     const reservations = await readRootStepReservations(client, rootOwner)
@@ -140,7 +146,7 @@ export async function createSubagentTask(
     kind: "turn", userId: input.userId, sessionId: input.sessionId, turnId: input.turnId,
     taskId: rootTaskId, rootTaskId,
   }, options.nativeRootWaitWakeReservation === true ? 2 : 0, parentRow.id === rootTaskId ? 1 : 0,
-  options.pendingPlanBudgetAuthority)
+  options.pendingPlanBudgetAuthority, pendingPlanStepReservation as 1 | 2)
   const path = parentRow ? `${String(parentRow.path).replace(/\/$/, "")}/${id}` : `/${id}`
   // Tree step limits are shared through AgentTreeBudgetReservation; copying
   // the parent snapshot here would create a second spendable allowance.
@@ -193,7 +199,6 @@ export async function createSubagentTask(
     options.pendingPlanBudgetAuthority, options.pendingPlanNodeKey!, created.id)
   return created
 }
-
 /** Called only by fallback store dispatch wrappers after their Session and Turn locks. */
 export async function assertFallbackPlannerRootCanDispatch(client: Queryable, input: Pick<SubagentTaskSpec, "userId" | "sessionId" | "turnId" | "parentTaskId">): Promise<void> {
   if (!input.parentTaskId || !input.turnId) return
@@ -226,7 +231,6 @@ export async function assertFallbackPlannerRootCanDispatch(client: Queryable, in
     parentLeaseOwner: root.rootLeaseOwner, parentAttemptCount: Number(root.rootAttemptCount),
   })
 }
-
 export async function assertPlanningRootCanFinish(client: Queryable, input: {
   userId: string; sessionId: string; turnId: string; ownerId: string; leaseVersion: number
 }, rootTaskId: string): Promise<void> {

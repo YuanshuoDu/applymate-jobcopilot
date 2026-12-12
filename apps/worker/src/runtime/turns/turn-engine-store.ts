@@ -71,9 +71,10 @@ export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: Tu
           const row = existing.rows[0]
           if (row.taskId !== input.owner.taskId || Number(row.attempt) !== input.attempt || String(row.inputThroughSequence) !== input.inputThroughSequence.toString()
             || !sameJson(row.consumedInputIds, input.consumedInputIds) || !sameJson(row.modelProfileSnapshot, input.modelProfileSnapshot)) throw conflict(`step ${input.stepId} identity`)
-          const sharedRemaining = rootChildSharedStepBudgetEnabled()
+          const sharedProjection = rootChildSharedStepBudgetEnabled() ? await readRootStepReservations(client, input.owner) : undefined
+          const sharedRemaining = sharedProjection
             && (input.owner.kind === "turn" || input.owner.taskId === input.owner.rootTaskId)
-            ? (await readRootStepReservations(client, input.owner)).rootRemaining : undefined
+            ? sharedProjection.rootRemaining : undefined
           await client.query("COMMIT"); committed = true
           return Object.assign({ id: String(row.id), ordinal: Number(row.ordinal) }, sharedRemaining === undefined ? {} : { remainingTurnSteps: sharedRemaining })
         }

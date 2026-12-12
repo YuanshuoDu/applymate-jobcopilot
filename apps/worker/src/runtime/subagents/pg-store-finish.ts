@@ -13,6 +13,9 @@ import { lockScheduledGateFinish } from "./pg-store-gate-finish.js"
 import { SCHEDULED_GATE_TASK_TYPE } from "./scheduled-gate-contract.js"
 import { hasActiveSubagentDescendants } from "./pg-store-descendant-completion.js"
 import { interruptMatchingInSession } from "./pg-store-subtree-interrupt.js"
+import { CHILD_STEP_RESERVATION_LIMIT, childStepReservationRequired, finishChildStepAttempt } from "../turns/turn-engine-child-step-reservation-ledger.js"
+import { readRootStepReservations, rootChildSharedStepBudgetEnabled } from "../turns/turn-engine-root-step-reservations.js"
+import { TASK_GRAPH_SHARED_STEP_BUDGET_FAILURE_REASON } from "../planning/task-graph-transition-rules.js"
 
 export type FinishSubagentTaskInput = Readonly<{
   taskId: string
@@ -49,12 +52,46 @@ export async function finishSubagentTask(pool: PgSubagentPool, input: FinishSuba
       const row = task.rows[0] as Record<string, unknown> | undefined
       if (!row || String(row.id) !== input.taskId || String(row.sessionId) !== input.sessionId
         || row.status !== "running" || row.leaseOwner !== input.ownerId || Number(row.attemptCount) !== input.attemptCount) return null
+      const eligibleChild = rootChildSharedStepBudgetEnabled() && row.parentTaskId === row.rootTaskId
+        && childStepReservationRequired(row.role, row.taskType, row.allowedActions)
+      if (eligibleChild) {
+        const turnFence = await client.query(`SELECT turn."id" FROM "agent_turns" AS turn
+          WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3 AND turn."rootTaskId" = $4
+            AND (turn."status" NOT IN ('completed', 'failed', 'interrupted', 'cancelled')
+              OR (turn."status" = 'interrupted' AND $5::boolean)) FOR UPDATE`,
+        [row.turnId, input.sessionId, sessionRow.userId, row.rootTaskId, row.interruptRequestedAt != null])
+        if (turnFence.rows.length !== 1) return null
+        const rootFence = await client.query(`SELECT root."id" FROM "sub_agent_tasks" AS root
+          WHERE root."id" = $1 AND root."sessionId" = $2 AND root."turnId" = $3
+            AND root."rootTaskId" = $1 AND root."status" NOT IN ('completed', 'failed', 'interrupted', 'cancelled', 'closed') FOR UPDATE`,
+        [row.rootTaskId, input.sessionId, row.turnId])
+        if (rootFence.rows.length !== 1) return null
+      }
       if (row.taskType === SCHEDULED_GATE_TASK_TYPE && !await lockScheduledGateFinish(client, row, input)) return null
       const interrupted = row.interruptRequestedAt !== null && row.interruptRequestedAt !== undefined
-      const retry = input.status === "failed" && !interrupted && input.retryDisposition !== "terminal" && Number(row.attemptCount) < Number(row.maxAttempts)
+      let stepReservationProjection: Awaited<ReturnType<typeof readRootStepReservations>> | undefined
+      let retry = input.status === "failed" && !interrupted && input.retryDisposition !== "terminal" && Number(row.attemptCount) < Number(row.maxAttempts)
+      if (eligibleChild && (retry || interrupted || isTerminalSubagentStatus(input.status))) {
+        const owner = { kind: "task" as const, userId: sessionRow.userId, sessionId: input.sessionId,
+          turnId: String(row.turnId), taskId: input.taskId, rootTaskId: String(row.rootTaskId), attemptCount: input.attemptCount }
+        stepReservationProjection = await readRootStepReservations(client, owner)
+        if (stepReservationProjection.currentChildAttemptPolicy !== "task_graph_scout_jobs_search_v1") throw new Error("root_child_step_reservation_missing")
+        if (retry) {
+          const currentRemaining = stepReservationProjection.currentChildAttemptReservedSteps
+          if (typeof currentRemaining !== "number" || !Number.isSafeInteger(currentRemaining) || currentRemaining < 0 || currentRemaining > CHILD_STEP_RESERVATION_LIMIT
+            || stepReservationProjection.childFirstSteps < currentRemaining) throw new Error("root_child_step_reservation_history_invalid")
+          const otherReservations = stepReservationProjection.childFirstSteps - currentRemaining
+          // Persisted Steps remain in usedSteps. Release only this exact, durable
+          // failed attempt's unused portion, then reserve a fresh full attempt.
+          retry = stepReservationProjection.usedSteps + otherReservations + CHILD_STEP_RESERVATION_LIMIT
+            + stepReservationProjection.rootContinuations <= stepReservationProjection.stepLimit
+        }
+      }
       let status = interrupted ? "interrupted" : retry ? "queued" : input.status
       let result = input.result
       let failureReason = input.failureReason
+      if (eligibleChild && input.status === "failed" && !retry && !interrupted && input.retryDisposition !== "terminal"
+        && Number(row.attemptCount) < Number(row.maxAttempts)) failureReason = TASK_GRAPH_SHARED_STEP_BUDGET_FAILURE_REASON
       const durableWaitFinish = input.status === "waiting" && row.parentTaskId !== null && row.parentTaskId !== undefined
       let finish: Awaited<ReturnType<typeof prepareTaskGraphFinish>> | undefined
       if (!durableWaitFinish) finish = await prepareTaskGraphFinish(client, {
@@ -107,6 +144,20 @@ export async function finishSubagentTask(pool: PgSubagentPool, input: FinishSuba
         if (missingMessageIds.length > 0) return { status: "input_pending", messageIds: missingMessageIds }
       }
       const nextAttemptAt = retry ? computeSubagentNextAttemptAt(input.attemptCount, finishAt) : null
+      if (eligibleChild && (retry || terminal)) {
+        if (retry && status !== "queued") throw new Error("root_child_step_retry_status_invalid")
+        if (!stepReservationProjection) {
+          const owner = { kind: "task" as const, userId: sessionRow.userId, sessionId: input.sessionId,
+            turnId: String(row.turnId), taskId: input.taskId, rootTaskId: String(row.rootTaskId), attemptCount: input.attemptCount }
+          stepReservationProjection = await readRootStepReservations(client, owner)
+        }
+        if (stepReservationProjection.currentChildAttemptPolicy !== "task_graph_scout_jobs_search_v1") {
+          throw new Error("root_child_step_reservation_missing")
+        }
+        await finishChildStepAttempt(client, { userId: sessionRow.userId, sessionId: input.sessionId,
+          turnId: String(row.turnId), rootTaskId: String(row.rootTaskId) }, input.taskId, input.attemptCount,
+          interrupted ? "interrupted" : retry ? input.status : status)
+      }
       const updated = await client.query(`UPDATE "sub_agent_tasks" SET "status" = $3, "result" = $4::jsonb,
         "failureReason" = $5, "leaseOwner" = NULL, "leaseExpiresAt" = NULL,
         "leaseSegmentStartedAt" = CASE WHEN "absoluteDeadlineAt" IS NOT NULL THEN NULL ELSE "leaseSegmentStartedAt" END,

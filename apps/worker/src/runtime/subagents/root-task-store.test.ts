@@ -44,9 +44,13 @@ function row(overrides: Record<string, unknown> = {}) {
   }
 }
 
-function fakePool(existing: Record<string, unknown> | null = null, updateCount = 1, sessionStatus = "running", sessionUserId = "user-1", turnRootTaskId: string | null = "root-turn-1") {
+function fakePool(existing: Record<string, unknown> | null = null, updateCount = 1, sessionStatus = "running", sessionUserId = "user-1",
+  turnRootTaskId: string | null = "root-turn-1", turnLeaseExpiresAt = new Date("2099-01-01T00:00:00.000Z"), turnLeaseStillLive = true,
+  expireTurnOnRootUpdate = false) {
   const calls: string[] = []
   let rootStatus = String(existing?.status ?? row().status)
+  let currentTurnRootTaskId = existing?.id ? String(existing.id) : null
+  let currentTurnLeaseLive = turnLeaseStillLive
   const client = {
     query: vi.fn(async (sql: string, values?: unknown[]) => {
       calls.push(sql)
@@ -55,16 +59,30 @@ function fakePool(existing: Record<string, unknown> | null = null, updateCount =
       if (sql.includes('FROM "agent_turns" AS turn')) return turnRootTaskId === values?.[3]
         ? { rows: [{ id: "turn-1", sessionId: "session-1", userId: "user-1", rootTaskId: turnRootTaskId, status: "in_progress", leaseOwnerId: "worker-1", leaseVersion: 3 }], rowCount: 1 }
         : { rows: [], rowCount: 0 }
-      if (sql.includes('SELECT "rootTaskId" FROM "agent_turns"')) return { rows: [{ rootTaskId: existing?.id ? "root-turn-1" : null }], rowCount: 1 }
+      if (sql.includes('AS "leaseLive"') && sql.includes('FROM "agent_turns"')) return {
+        rows: [{ rootTaskId: currentTurnRootTaskId, leaseExpiresAt: turnLeaseExpiresAt, leaseLive: currentTurnLeaseLive }], rowCount: 1,
+      }
+      if (sql.includes('SELECT "rootTaskId" FROM "agent_turns"')) {
+        const now = values?.[5] instanceof Date ? values[5] : new Date(String(values?.[5] ?? 0))
+        return turnLeaseExpiresAt > now ? { rows: [{ rootTaskId: currentTurnRootTaskId }], rowCount: 1 } : { rows: [], rowCount: 0 }
+      }
       if (sql.includes('SELECT "id", "rootTaskId" FROM "agent_turns"')) return turnRootTaskId === values?.[5]
         ? { rows: [{ id: "turn-1", rootTaskId: turnRootTaskId }], rowCount: 1 }
         : { rows: [], rowCount: 0 }
       if (sql.includes("INSERT INTO \"sub_agent_tasks\"")) return { rows: [], rowCount: 1 }
+      if (sql.includes('UPDATE "agent_turns" SET "rootTaskId"')) {
+        currentTurnRootTaskId = String(values?.[0] ?? "")
+        return { rows: [], rowCount: 1 }
+      }
       if (sql.includes('UPDATE "agent_turns"')) return { rows: [], rowCount: 1 }
       if (sql.includes('FROM "sub_agent_tasks"')) return { rows: [{ ...(existing ?? row()), status: rootStatus }], rowCount: 1 }
       if (sql.includes('SELECT "id" FROM "agent_turns"') && sql.includes('"rootTaskId" = $5')) return turnRootTaskId === values?.[4] ? { rows: [{ id: "turn-1" }], rowCount: 1 } : { rows: [], rowCount: 0 }
       if (sql.includes('SELECT "id" FROM "agent_turns"')) return { rows: [{ id: "turn-1" }], rowCount: 1 }
       if (sql.includes('UPDATE "sub_agent_tasks"')) {
+        if (expireTurnOnRootUpdate && sql.includes("clock_timestamp()")) {
+          currentTurnLeaseLive = false
+          return { rows: [], rowCount: 0 }
+        }
         if (values?.[4] === "root-turn-1") rootStatus = String(values[0])
         return { rows: [], rowCount: updateCount }
       }
@@ -317,6 +335,59 @@ describe("createPgRootTaskStore", () => {
     expect(update?.[1]).toContain("worker-1")
     expect(update?.[1]).toContain(JSON.stringify(["jobs.search", "jobs.get"]))
     expect(update?.[0]).not.toContain("outputTokenReservationVersion")
+  })
+
+  it.each([null, row()])("uses the locked database Turn expiry after heartbeat even when the claim snapshot is older", async existing => {
+    const now = new Date("2026-09-07T00:00:30.000Z"), currentExpiry = new Date("2026-09-07T00:05:00.000Z")
+    const fake = fakePool(existing, 1, "running", "user-1", "root-turn-1", currentExpiry)
+    await createPgRootTaskStore(fake.pool).ensure({ lease, goal: "Find jobs", now })
+    const lock = fake.client.query.mock.calls.find(([sql]) => sql.includes('SELECT "rootTaskId" FROM "agent_turns"'))
+    expect(lock?.[0]).toContain('"leaseOwnerId" = $4 AND "leaseVersion" = $5')
+    expect(lock?.[0]).toContain('"leaseExpiresAt" > $6')
+    const liveCheck = fake.client.query.mock.calls.find(([sql]) => sql.includes('AS "leaseLive"'))
+    const lockIndex = fake.client.query.mock.calls.findIndex(([sql]) => sql.includes('SELECT "rootTaskId" FROM "agent_turns"'))
+    const liveIndex = fake.client.query.mock.calls.findIndex(([sql]) => sql.includes('AS "leaseLive"'))
+    expect(liveIndex).toBeGreaterThan(lockIndex)
+    expect(liveCheck?.[0]).toContain("clock_timestamp()")
+    const write = fake.client.query.mock.calls.find(([sql]) => existing
+      ? sql.includes('UPDATE "sub_agent_tasks" SET "status" = \'running\'')
+      : sql.includes('INSERT INTO "sub_agent_tasks"'))
+    expect(write?.[1]?.[existing ? 1 : 10]).toEqual(currentExpiry)
+  })
+
+  it("rejects an expired locked Turn without creating or rebinding a Root", async () => {
+    const now = new Date("2026-09-07T00:00:31.000Z"), expired = new Date("2026-09-07T00:00:30.000Z")
+    const fake = fakePool(row(), 1, "running", "user-1", "root-turn-1", expired)
+    await expect(createPgRootTaskStore(fake.pool).ensure({ lease, goal: "Find jobs", now })).rejects.toThrow("root_turn_not_owned")
+    expect(fake.client.query.mock.calls.some(([sql]) => sql.startsWith('UPDATE "sub_agent_tasks"'))).toBe(false)
+    expect(fake.client.query.mock.calls.some(([sql]) => sql.startsWith('INSERT INTO "sub_agent_tasks"'))).toBe(false)
+  })
+
+  it("rejects when a lease expires after the Turn row lock was acquired", async () => {
+    const now = new Date("2026-09-07T00:00:30.000Z"), currentExpiry = new Date("2026-09-07T00:05:00.000Z")
+    const fake = fakePool(row(), 1, "running", "user-1", "root-turn-1", currentExpiry, false)
+    await expect(createPgRootTaskStore(fake.pool).ensure({ lease, goal: "Find jobs", now })).rejects.toThrow("root_turn_not_owned")
+    const lock = fake.client.query.mock.calls.findIndex(([sql]) => sql.includes('SELECT "rootTaskId" FROM "agent_turns"'))
+    const live = fake.client.query.mock.calls.findIndex(([sql]) => sql.includes('AS "leaseLive"'))
+    expect(live).toBeGreaterThan(lock)
+    expect(fake.client.query.mock.calls[live]?.[0]).toContain("clock_timestamp()")
+    expect(fake.client.query.mock.calls.some(([sql]) => sql.startsWith('UPDATE "sub_agent_tasks"'))).toBe(false)
+  })
+
+  it("rejects a Root rebind when its row-lock wait crosses the current Turn expiry", async () => {
+    const now = new Date("2026-09-07T00:00:30.000Z"), currentExpiry = new Date("2026-09-07T00:00:31.000Z")
+    const fake = fakePool(row(), 1, "running", "user-1", "root-turn-1", currentExpiry, true, true)
+    await expect(createPgRootTaskStore(fake.pool).ensure({ lease, goal: "Find jobs", now })).rejects.toThrow("root_turn_not_owned")
+    const calls = fake.client.query.mock.calls
+    const rootLock = calls.findIndex(([sql]) => sql.includes('FROM "sub_agent_tasks" task') && sql.includes("FOR UPDATE"))
+    const update = calls.findIndex(([sql]) => sql.includes('UPDATE "sub_agent_tasks" SET "status" = \'running\''))
+    const liveChecks = calls.flatMap(([sql], index) => String(sql).includes('AS "leaseLive"') ? [index] : [])
+    expect(rootLock).toBeGreaterThanOrEqual(0)
+    expect(update).toBeGreaterThan(rootLock)
+    expect(calls[update]?.[0]).toContain("$2::timestamptz > clock_timestamp()")
+    expect(calls[update]?.[1]?.[1]).toEqual(currentExpiry)
+    expect(liveChecks.at(-1)).toBeGreaterThan(update)
+    expect(updateRootObjectiveHistoryProjectionMock).not.toHaveBeenCalled()
   })
 
   it("rejects a secret bearing snapshot", async () => {

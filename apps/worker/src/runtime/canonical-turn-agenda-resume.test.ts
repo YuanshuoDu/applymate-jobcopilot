@@ -1,12 +1,20 @@
 import type pg from "pg"
-import { describe, expect, it, vi } from "vitest"
+import { beforeEach, describe, expect, it, vi } from "vitest"
 import { OBJECTIVE_LOCATION_STEER_ACCEPTED_EVENT_TYPE, OBJECTIVE_LOCATION_STEER_SCHEMA_VERSION } from "@jobcopilot/agent-protocol"
 
 import { readCanonicalAgendaReceipt, validateCanonicalAgendaResumeFence } from "./canonical-turn-agenda-resume.js"
 import { buildCognitiveActionAgenda } from "./turns/cognitive-action-agenda.js"
 import { buildCognitiveAgendaStepReceipt } from "./turns/cognitive-agenda-progress-delta.js"
 import { COGNITIVE_AGENDA_EVENT_TYPE, cognitiveAgendaReceiptIdempotencyKey } from "./turns/cognitive-agenda-receipt.js"
+import { rootBudgetWaitCandidateStepId } from "./subagents/root-budget-wait-protocol.js"
 import type { TurnLease } from "./turns/lease.js"
+
+const rootWaitProof = vi.hoisted(() => ({ validate: vi.fn() }))
+vi.mock("./canonical-root-budget-wait-agenda-resume.js", () => ({
+  reportCanonicalRootBudgetWaitResumeGateStage: vi.fn(),
+  reportCanonicalRootBudgetWaitResumeFailure: vi.fn(),
+  validatesCanonicalRootBudgetWaitAgendaResume: rootWaitProof.validate,
+}))
 
 const scope = { userId: "owner", sessionId: "session", turnId: "turn", rootTaskId: "root" }
 const lease: TurnLease = { ...scope, ownerId: "replacement", leaseVersion: 3, leaseStartedAt: new Date(0), leaseExpiresAt: new Date(60_000) }
@@ -40,7 +48,8 @@ const consumed = { id: "steer-14", userId: scope.userId, sessionId: scope.sessio
   } }
 
 type Row = Record<string, unknown>
-function fixture(options: { steps?: readonly Row[]; events?: readonly Row[]; startedRows?: readonly Row[]; inputs?: readonly Row[]; ordinary?: boolean } = {}) {
+function fixture(options: { steps?: readonly Row[]; events?: readonly Row[]; startedRows?: readonly Row[]; inputs?: readonly Row[];
+  ordinary?: boolean; rootBudgetWaitScope?: boolean; rootWaitResume?: boolean } = {}) {
   const queries = vi.fn(async (sql: string, _values?: readonly unknown[]) => {
     if (sql.includes('AS started')) return { rows: options.startedRows ?? [started] }
     if (sql.includes('AS "acceptedUserMessage"')) return { rows: options.inputs ?? [consumed] }
@@ -50,11 +59,15 @@ function fixture(options: { steps?: readonly Row[]; events?: readonly Row[]; sta
   return { queries,
     validate: () => validateCanonicalAgendaResumeFence({ client: { query: queries } as unknown as Pick<pg.PoolClient, "query">,
       receipt: readCanonicalAgendaReceipt(events, lease, scope.rootTaskId), steps: options.steps ?? [prior, successor], events,
-      ordinaryObjective: options.ordinary === false ? undefined : scope }),
+      ordinaryObjective: options.ordinary === false ? undefined : scope,
+      rootBudgetWaitScope: options.rootBudgetWaitScope === true || options.rootBudgetWaitScope === undefined && options.ordinary !== false ? scope : undefined,
+      rootBudgetWaitResume: options.rootWaitResume ? { lease, now: new Date(30_000) } : undefined }),
   }
 }
 
 describe("canonical agenda resume fencing", () => {
+  beforeEach(() => rootWaitProof.validate.mockReset().mockResolvedValue(false))
+
   it("preserves same-Step handling and rejects drift without a recovery read", async () => {
     const current = fixture({ events: [previousAgenda, closed, agendaFor(successor, "15")], ordinary: false })
     await expect(current.validate()).resolves.toBe("current")
@@ -84,6 +97,54 @@ describe("canonical agenda resume fencing", () => {
     expect(inputProof?.[0]).toContain('accepted."idempotencyKey" = \'agent-command:\' || input."clientMessageId"')
     expect(inputProof?.[0]).toContain('message."content"->\'parts\' = input."content"')
     expect(inputProof?.[1]).toEqual([scope.sessionId, scope.turnId, scope.userId, successor.id, successor.consumedInputIds, 2])
+  })
+
+  it("admits only the separately validated server Root Wait history when explicitly enabled", async () => {
+    const waitStep = { ...prior, id: "wait-step", ordinal: prior.ordinal + 1, status: "waiting_for_dependency" }
+    const waitResume = fixture({ steps: [prior, waitStep], rootWaitResume: true })
+    rootWaitProof.validate.mockResolvedValueOnce(true)
+    await expect(waitResume.validate()).resolves.toBe("historical")
+    expect(rootWaitProof.validate).toHaveBeenCalledWith(expect.objectContaining({ lease, scope, steps: [prior, waitStep], now: new Date(30_000) }))
+
+    await expect(fixture({ steps: [prior, waitStep] }).validate()).rejects.toThrow("cognitive_agenda_resume_fence_invalid")
+    expect(rootWaitProof.validate).toHaveBeenCalledTimes(1)
+  })
+
+  it("selects the exact last-three-Step candidate frame for revalidation", async () => {
+    const waitStep = { ...prior, id: "wait-step", ordinal: prior.ordinal + 1, status: "waiting_for_dependency" }
+    const candidate = { ...prior, id: rootBudgetWaitCandidateStepId("wait-1")!, ordinal: prior.ordinal + 2, status: "queued" }
+    const restarted = fixture({ steps: [prior, waitStep, candidate], rootWaitResume: true, ordinary: false, rootBudgetWaitScope: true })
+    rootWaitProof.validate.mockResolvedValueOnce(true)
+    await expect(restarted.validate()).resolves.toBe("historical")
+    expect(rootWaitProof.validate).toHaveBeenCalledWith(expect.objectContaining({ lease, scope, steps: [prior, waitStep, candidate], candidatePhase: true }))
+
+    const started = fixture({ steps: [prior, waitStep, { ...candidate, status: "streaming" }], rootWaitResume: true,
+      ordinary: false, rootBudgetWaitScope: true })
+    await expect(started.validate()).rejects.toThrow("cognitive_agenda_resume_fence_invalid")
+    expect(rootWaitProof.validate).toHaveBeenCalledWith(expect.objectContaining({ candidatePhase: true }))
+    expect(rootWaitProof.validate).toHaveBeenCalledTimes(2)
+  })
+
+  it("rejects extra Root Steps around a candidate without treating the frame as an initial Wait", async () => {
+    const waitStep = { ...prior, id: "wait-step", ordinal: prior.ordinal + 1, status: "waiting_for_dependency" }
+    const candidate = { ...prior, id: rootBudgetWaitCandidateStepId("wait-1")!, ordinal: prior.ordinal + 2, status: "queued" }
+    const extraAfter = { ...prior, id: "extra-root-step", ordinal: prior.ordinal + 3, status: "queued" }
+    await expect(fixture({ steps: [prior, waitStep, candidate, extraAfter], rootWaitResume: true, ordinary: false,
+      rootBudgetWaitScope: true }).validate()).rejects.toThrow("cognitive_agenda_resume_fence_invalid")
+    expect(rootWaitProof.validate).not.toHaveBeenCalled()
+  })
+
+  it("uses a generic root Wait scope without granting ordinary steer recovery", async () => {
+    const waitStep = { ...prior, id: "wait-step", ordinal: prior.ordinal + 1, status: "waiting_for_dependency" }
+    const genericWait = fixture({ steps: [prior, waitStep], ordinary: false, rootBudgetWaitScope: true, rootWaitResume: true })
+    rootWaitProof.validate.mockResolvedValueOnce(true)
+    await expect(genericWait.validate()).resolves.toBe("historical")
+    expect(rootWaitProof.validate).toHaveBeenCalledWith(expect.objectContaining({ lease, scope, steps: [prior, waitStep] }))
+    expect(genericWait.queries).not.toHaveBeenCalled()
+
+    const genericSteer = fixture({ ordinary: false, rootBudgetWaitScope: true })
+    await expect(genericSteer.validate()).rejects.toThrow("cognitive_agenda_resume_fence_invalid")
+    expect(genericSteer.queries).not.toHaveBeenCalled()
   })
 
   it.each([

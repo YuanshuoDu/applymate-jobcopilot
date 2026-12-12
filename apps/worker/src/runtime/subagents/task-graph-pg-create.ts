@@ -26,7 +26,7 @@ import { assertWriterReviewPlan } from "./selected-job-batch-plan.js"
 import { assertSelectedJobBatchPlanAdmission } from "./selected-job-batch-correction-admission.js"
 import { beginPendingRootTaskGraphPlanBudget, closePendingRootTaskGraphPlanBudget, type PendingRootTaskGraphPlanBudgetAuthority } from "../turns/root-task-graph-pending-plan-budget.js"
 import { rootChildSharedStepBudgetEnabled } from "../turns/turn-engine-root-step-reservations.js"
-
+import { CHILD_STEP_RESERVATION_POLICY, taskGraphChildStepReservationPolicy } from "../turns/turn-engine-child-step-reservation-ledger.js"
 const EXTERNAL_ACTION = /(?:^|[._-])(submit|send|publish|delete|mutate|execute)(?:$|[._-])/i
 const REGISTERED_NESTED_SCOUT = templatesForInteractiveScoutDelegation(TASK_GRAPH_TEMPLATES, TASK_GRAPH_TEMPLATES)?.scout
 export type CreatedGraphTasks = Readonly<{
@@ -37,13 +37,11 @@ export type CreatedGraphTasks = Readonly<{
   readyTaskIds: readonly string[]
   pendingPlanBudgetAuthority?: PendingRootTaskGraphPlanBudgetAuthority
 }>
-
 function safeTemplate(templateId: string, template: TaskGraphTaskTemplate): void {
   const applicationFiller = isApplicationFillerTemplate(templateId, template.role, template.taskType)
   if ((!applicationFiller && (!isHarnessSubagentRole(template.role) || templateId === APPLICATION_FILLER_TEMPLATE_ID)) || !Array.isArray(template.allowedActions) || applicationFiller && template.allowedActions.length !== 0
     || template.allowedActions.some(action => typeof action !== "string" || !action.trim() || EXTERNAL_ACTION.test(action))) throw new Error("task_graph_template_policy_rejected")
 }
-
 function safeProposalSize(proposal: TaskGraphProposal): void { if (Buffer.byteLength(JSON.stringify(proposal), "utf8") > TASK_GRAPH_LIMITS.maxProposalBytes) throw new Error("task_graph_proposal_too_large") }
 export async function createGraphTasks(client: Queryable, input: TaskGraphScheduleInput, parent: GraphParent, current: TaskGraphState,
   priorTaskIds: ReadonlyMap<string, string>, provenance?: Pick<LoadedGraph, "sourceInputCheckpointByNodeKey" | "currentInputCheckpoint">,
@@ -155,17 +153,22 @@ export async function createGraphTasks(client: Queryable, input: TaskGraphSchedu
   logicalStatuses.clear()
   for (const [key, status] of statuses) logicalStatuses.set(key, status)
   for (const key of satisfiedDependencies) logicalStatuses.set(key, "completed")
-  const pendingPlanEnabled = rootChildSharedStepBudgetEnabled() && !!pendingPlanFingerprint && current.revision === 0 && input.proposal.expectedRevision === 0 && input.scope.parentTaskId === input.scope.rootTaskId
-  const pendingPlanSnapshot = pendingPlanEnabled ? stampCreatedScoutEnvelopes(snapshot, input.proposal.nodes, input.templates) : snapshot
+  const pendingPlanEnabled = rootChildSharedStepBudgetEnabled() && !!pendingPlanFingerprint && current.revision === 0 && input.proposal.expectedRevision === 0 && input.scope.parentTaskId === input.scope.rootTaskId,
+    pendingPlanSnapshot = pendingPlanEnabled ? stampCreatedScoutEnvelopes(snapshot, input.proposal.nodes, input.templates) : snapshot
   const pendingPlanBudgetAuthority = pendingPlanEnabled
     ? await beginPendingRootTaskGraphPlanBudget(client, {
       owner: { userId: input.scope.userId, sessionId: input.scope.sessionId, turnId: input.scope.turnId, rootTaskId: input.scope.rootTaskId },
       execution: { stepId: input.scope.stepId!, turnLeaseOwner: input.scope.turnLeaseOwner, turnLeaseVersion: input.scope.turnLeaseVersion, parentLeaseOwner: input.scope.parentLeaseOwner, parentAttemptCount: input.scope.parentAttemptCount },
       expectedRevision: 0, fingerprint: pendingPlanFingerprint!, nodes: pendingPlanSnapshot.nodes.map(node => {
         const { taskId: _taskId, ...snapshotNode } = node
+        const template = input.templates[node.templateId]!, stepPolicy = taskGraphChildStepReservationPolicy(node.templateId, template, node)
+        if (template.role === "scout" && template.taskType === "job_discovery" && template.allowedActions.includes("jobs.search")
+          && stepPolicy !== CHILD_STEP_RESERVATION_POLICY) {
+          throw new Error("root_child_step_reservation_contract_unsupported")
+        }
         const status = preflightStatuses.get(node.key)
         if (status !== "queued" && status !== "waiting") throw new Error("root_step_budget_history_invalid")
-        return { key: node.key, role: input.templates[node.templateId]!.role, taskType: input.templates[node.templateId]!.taskType, status, snapshotNode }
+        return { key: node.key, role: template.role, taskType: template.taskType, status, snapshotNode, ...(stepPolicy ? { stepPolicy } : {}) }
       }),
     }) : undefined
   try {
@@ -221,12 +224,10 @@ export async function createGraphTasks(client: Queryable, input: TaskGraphSchedu
   return { state, snapshot: taskGraphSnapshot(state, taskIds), taskIds, created, readyTaskIds, ...(pendingPlanBudgetAuthority ? { pendingPlanBudgetAuthority } : {}) }
   } catch (error) { closePendingRootTaskGraphPlanBudget(client, pendingPlanBudgetAuthority); throw error }
 }
-
 function isPreflightDependency(key: string, statuses: ReadonlyMap<string, string>,
   dispositions: ReadonlyMap<string, TaskGraphSnapshot["nodes"][number]["verificationDisposition"]>, repairSatisfied?: readonly string[]): boolean {
   return repairSatisfied?.includes(key) === true || statuses.get(key) === "completed" && dispositions.get(key) !== "legacy_unverified"
 }
-
 function hasFailedAncestor(key: string, dependencies: ReadonlyMap<string, { readonly dependsOn: readonly string[] }>, statuses: ReadonlyMap<string, string>, visited: Set<string>): boolean {
   if (visited.has(key)) return false
   visited.add(key)
@@ -234,7 +235,6 @@ function hasFailedAncestor(key: string, dependencies: ReadonlyMap<string, { read
   if (status === "failed" || status === "interrupted" || status === "cancelled" || status === "closed") return true
   return Boolean(dependencies.get(key)?.dependsOn.some(dependency => hasFailedAncestor(dependency, dependencies, statuses, visited)))
 }
-
 export async function enqueueGraphTask(client: Queryable, sessionId: string, task: SubagentTaskRecord): Promise<void> {
   const payload = { taskId: task.id, sessionId, rootTaskId: task.rootTaskId, ownerId: `coordination-${randomUUID()}` }
   const inserted = await client.query(`INSERT INTO "agent_outbox" ("id", "topic", "aggregateId", "idempotencyKey", "payload")

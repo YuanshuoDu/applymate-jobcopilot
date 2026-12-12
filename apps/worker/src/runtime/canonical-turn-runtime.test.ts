@@ -116,6 +116,20 @@ const lease = {
   turnId: "turn-1", sessionId: "session-1", ownerId: "worker-1", userId: "user-1", leaseVersion: 2,
   leaseStartedAt: new Date("2026-09-07T00:00:00.000Z"), leaseExpiresAt: new Date("2026-09-07T00:01:00.000Z"),
 }
+function currentTurnLeaseLiveRead(sql: string, values: readonly unknown[], current: typeof lease, expectedNow?: Date) {
+  expect(sql).toContain('"id" = $1 AND "sessionId" = $2 AND "userId" = $3')
+  expect(sql).toContain('"status" = \'in_progress\'')
+  expect(sql).toContain('"leaseOwnerId" = $4')
+  expect(sql).toContain('"leaseVersion" = $5')
+  expect(sql).toContain('"leaseStartedAt" = $7')
+  expect(sql).toContain('GREATEST($6::timestamptz, clock_timestamp())')
+  expect(values).toHaveLength(7)
+  expect(values.slice(0, 5)).toEqual([current.turnId, current.sessionId, current.userId, current.ownerId, current.leaseVersion])
+  expect(values[5]).toBeInstanceOf(Date)
+  if (expectedNow) expect(values[5]).toEqual(expectedNow)
+  expect(values[6]).toEqual(current.leaseStartedAt)
+  return { rows: [{ id: current.turnId, leaseLive: true }], rowCount: 1 }
+}
 function createCanonicalTurnRuntime(pool: Parameters<typeof createCanonicalTurnRuntimeImpl>[0], options: CanonicalTurnRuntimeOptions) {
   return createCanonicalTurnRuntimeImpl(pool, {
     applicationFillPreparationLoader: async () => undefined,
@@ -419,6 +433,23 @@ function waitBoundary() {
     query: vi.fn(async (sql: string, values?: readonly unknown[]) => {
       calls.push(sql)
       if (sql === "BEGIN" || sql === "COMMIT" || sql === "ROLLBACK" || sql.includes("set_config")) return { rows: [], rowCount: 0 }
+      if (sql.includes('AS "leaseLive"') && sql.includes('FROM "agent_turns"')) {
+        if (sql.includes('"leaseStartedAt" = $7')) {
+          return currentTurnLeaseLiveRead(sql, values ?? [], lease)
+        }
+        expect(sql).toContain('"rootTaskId", "leaseExpiresAt"')
+        expect(sql).toContain('"id" = $1 AND "sessionId" = $2 AND "userId" = $3')
+        expect(sql).toContain('"status" = \'in_progress\'')
+        expect(sql).toContain('"leaseOwnerId" = $4')
+        expect(sql).toContain('"leaseVersion" = $5')
+        expect(sql).toContain('GREATEST($6::timestamptz, clock_timestamp())')
+        expect(sql).not.toContain('"leaseStartedAt"')
+        expect(values).toHaveLength(6)
+        expect(sql).toContain('"id" = $1')
+        expect(values?.slice(0, 5)).toEqual([lease.turnId, lease.sessionId, lease.userId, lease.ownerId, lease.leaseVersion])
+        expect(values?.[5]).toBeInstanceOf(Date)
+        return { rows: [{ rootTaskId, leaseExpiresAt: lease.leaseExpiresAt, leaseLive: true }], rowCount: 1 }
+      }
       if (sql.includes('FROM "agent_turns"') && sql.includes('"rootTaskId"')) return { rows: [{ rootTaskId }], rowCount: 1 }
       if (sql.includes('INSERT INTO "sub_agent_tasks"')) { rootTaskId = String(values?.[0]); taskStatus = "running"; taskLeaseOwner = String(values?.[9]); return { rows: [], rowCount: 1 } }
       if (sql.includes('UPDATE "agent_turns"')) { rootTaskId = String(values?.[0]); return { rows: [], rowCount: 1 } }
@@ -461,9 +492,10 @@ function realPgBoundary() {
 function defaultLoaderBoundary() {
   const calls: string[] = []
   const client = {
-    query: vi.fn(async (sql: string) => {
+    query: vi.fn(async (sql: string, values?: readonly unknown[]) => {
       calls.push(sql)
       if (sql === "BEGIN" || sql === "COMMIT" || sql === "ROLLBACK" || sql.includes("set_config")) return { rows: [], rowCount: 0 }
+      if (sql.includes('AS "leaseLive"') && sql.includes('FROM "agent_turns"')) return currentTurnLeaseLiveRead(sql, values ?? [], lease, new Date("2026-09-07T00:00:00.000Z"))
       if (sql.includes('SELECT active_turn."createdAt"')) return { rows: [{ createdAt: new Date("2026-09-07T00:00:00.000Z") }], rowCount: 1 }
       if (sql.includes('"input"') && sql.includes('FROM "agent_turns"')) return {
         rows: [{ id: "turn-1", sessionId: "session-1", userId: "user-1", status: "in_progress", leaseOwnerId: lease.ownerId, leaseVersion: lease.leaseVersion, leaseExpiresAt: lease.leaseExpiresAt, input: { goal: "Find jobs" }, rootTaskId: "root-1", contextSnapshotId: null, modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: { limits: { maxSteps: 4 } } }], rowCount: 1,
@@ -3142,6 +3174,7 @@ describe("createCanonicalTurnRuntime", () => {
       ]
       const outcome = (rows: readonly unknown[] = []) => ({ rows, rowCount: rows.length })
       const query = vi.fn(async (sql: string, values: readonly unknown[] = []) => {
+        if (sql.includes('AS "leaseLive"') && sql.includes('FROM "agent_turns"')) return currentTurnLeaseLiveRead(sql, values, restartLease, restartNow)
         if (sql.includes('AS started')) {
           expect(values.slice(0, 9)).toEqual([lease.sessionId, lease.turnId, rootTaskId, latest.id, latest.ordinal, "13", '["latest-steer"]', "11", start.idempotencyKey])
           expect(sql).toContain('(other."taskId" IS NULL OR other."taskId" = $3)')

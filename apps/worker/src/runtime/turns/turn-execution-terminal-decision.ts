@@ -15,6 +15,8 @@ import { parseTaskGraphDenialCheckpoint } from "./task-graph-terminal-assessment
 import { STEERING_RECONCILIATION_BLOCKER, STEERING_RECONCILIATION_FEEDBACK } from "../subagents/steering-reconciliation-contract.js"
 import { tagTaskGraphRepairRecovery, TASK_GRAPH_RECOVERY_REVISION, SCHEDULED_POST_GATE_PLAN_REQUIRED_RECOVERY } from "./completion-recovery-context.js"
 import { isTurnStateRefreshRetryError } from "./turn-execution-question.js"
+import { rootChildPendingBudgetWaitHandoff } from "../subagents/root-budget-wait-protocol.js"
+import { rootChildSharedStepBudgetEnabled } from "./turn-engine-root-step-reservations.js"
 
 export const TASK_GRAPH_VERIFICATION_BLOCKER = "task_graph_verification_unverified"
 export const NATIVE_VERIFICATION_PENDING_BLOCKER = "native_verification_pending"
@@ -104,7 +106,11 @@ export async function assertCompletionAllowed(options: CompletionGateOptions, wr
     ? parseTaskGraphDenialCheckpoint(Reflect.get(decision, TASK_GRAPH_DENIAL_CHECKPOINT), options.identity.rootTaskId) : null
   if (denialCheckpoint) await writer.append("agent.plan.denial_checkpoint", step.id, null,
     { ...denialCheckpoint, stepId: step.id }, `task-graph-denial-checkpoint:${step.id}`)
-  await writer.append("final.rejected", step.id, null, { code, blocker: decision.blocker, feedback, taskId: options.identity.taskId }, `final-rejected:${step.id}`)
+  const rootWaitHandoff = rootChildSharedStepBudgetEnabled() && options.identity.kind === "turn"
+    && options.identity.taskId === options.identity.rootTaskId && decision.blocker === "child_tasks_pending"
+    ? rootChildPendingBudgetWaitHandoff(step.id) : null
+  await writer.append("final.rejected", step.id, null, { code, blocker: decision.blocker, feedback, taskId: options.identity.taskId,
+    ...(rootWaitHandoff ? { rootBudgetWaitHandoff: rootWaitHandoff } : {}) }, `final-rejected:${step.id}`)
   if (decision.blocker === TASK_GRAPH_VERIFICATION_BLOCKER) {
     const stamped: unknown = Reflect.get(decision, TASK_GRAPH_RECOVERY_REVISION)
     const revision = typeof stamped === "number" && Number.isSafeInteger(stamped) && stamped >= 0 ? stamped : null
@@ -117,6 +123,7 @@ export async function assertCompletionAllowed(options: CompletionGateOptions, wr
     options.completionGate?.[RESET_NATIVE_SEMANTIC_PROGRESS]?.()
     return { feedback }
   }
+  if (rootWaitHandoff && code === "business_precondition_failed") return { feedback }
   throw new TurnEngineError("business_precondition_failed", decision.blocker)
 }
 

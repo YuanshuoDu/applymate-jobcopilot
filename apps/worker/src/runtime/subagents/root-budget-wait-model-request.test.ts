@@ -38,6 +38,18 @@ describe("Root budget wait model request", () => {
     expect(rootBudgetWaitContextMatchesRequest(context(), request(), expected)).toBe(true)
   })
 
+  it("keeps the fixed budget code visible to the Root while redacting the failure text", () => {
+    const persisted = { ...outcome, status: "ready", matchedTaskIds: ["child-a"], tasks: [{ ...outcome.tasks[0],
+      status: "failed", subtreeComplete: true, failureCode: "budget_exhausted" }] }
+    const safeProjection = projectRootBudgetWaitOutcome(persisted)
+    const block = rootBudgetWaitContextBlock({ waitId: "wait-a", outcomeDigest: rootBudgetWaitOutcomeDigest(persisted)!,
+      projection: safeProjection! })
+
+    expect(JSON.stringify(block)).toContain("budget_exhausted")
+    expect(JSON.stringify(block)).not.toContain("private failure")
+    expect(JSON.stringify(block)).not.toContain("private summary")
+  })
+
   it.each(["missing", "duplicate", "changed"] as const)("rejects a %s wait context before provider admission", kind => {
     const block = rootBudgetWaitContextBlock(expected)!
     const changed = { ...block, id: "observation:root-budget-wait:other-wait" }

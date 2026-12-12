@@ -6,13 +6,16 @@ import { PAUSE_DEFERRED_MARKER, normalizeSubagentPolicy, type SubagentJobPayload
 import { parseSubagentDispatchJobId, SUBAGENT_DISPATCH_IDENTITY_MISMATCH, subagentDispatchJobId } from "./dispatch-identity.js"
 import { hasScheduledGateResumeAcknowledgement } from "./scheduled-gate-resume-admission.js"
 import { SCHEDULED_AUDIT_ROLE, SCHEDULED_AUDIT_TASK_TYPE } from "./scheduled-audit-contract.js"
+import { TASK_GRAPH_TEMPLATES } from "./task-graph-template-definitions.js"
 
 const graphMocks = vi.hoisted(() => ({ prepare: vi.fn(), persist: vi.fn() }))
+const retryBudgetMocks = vi.hoisted(() => ({ admit: vi.fn() }))
 vi.mock("./scheduled-gate-resume-admission.js", () => ({ hasScheduledGateResumeAcknowledgement: vi.fn() }))
 vi.mock("./task-graph-pg-lifecycle.js", () => ({
   prepareGraphTransition: graphMocks.prepare,
   persistGraphTransition: graphMocks.persist,
 }))
+vi.mock("./pg-store-claim-budget-exhaustion.js", () => ({ admitQueuedChildRetryOrFail: retryBudgetMocks.admit }))
 
 const input = {
   taskId: "child-1", sessionId: "session-1", ownerId: "worker-1", rootTaskId: "root-1",
@@ -20,15 +23,16 @@ const input = {
 }
 
 type DeferredFence = { lastError: string | null; payload?: unknown; publishedAt?: unknown; attemptCount?: unknown }
-function poolFixture(options: { pause?: boolean; rootInterrupted?: boolean; turnUnavailable?: boolean; childWaitResumable?: boolean; currentWaitId?: string; historicalWaitIds?: readonly string[]; resumableWaitRows?: readonly string[]; gateResumeStep?: boolean; taskAttemptCount?: number; maxAttempts?: number; role?: string; taskType?: string; failureReason?: string | null; outbox?: DeferredFence; graphDeadlineAt?: Date | null; expiredGraphChild?: boolean } = {}) {
+function poolFixture(options: { pause?: boolean; rootInterrupted?: boolean; turnUnavailable?: boolean; childWaitResumable?: boolean; currentWaitId?: string; historicalWaitIds?: readonly string[]; resumableWaitRows?: readonly string[]; gateResumeStep?: boolean; taskAttemptCount?: number; maxAttempts?: number; role?: string; taskType?: string; allowedActions?: readonly string[]; failureReason?: string | null; outbox?: DeferredFence; graphDeadlineAt?: Date | null; expiredGraphChild?: boolean; retryReservation?: boolean } = {}) {
   const calls: string[] = []
   const parameters: Array<unknown[] | undefined> = []
+  let taskStatus = "queued"
   const outbox = options.outbox ? { id: "dispatch-1", ...options.outbox, payload: options.outbox.payload ?? { taskId: "child-1", sessionId: "session-1", rootTaskId: "root-1", ownerId: "worker-1" } } : null
   const role = options.role ?? (options.gateResumeStep ? "prepare" : "analyst")
   const taskType = options.taskType ?? (options.gateResumeStep ? "scheduled_taskgraph_gate" : "test")
   const task = { id: "child-1", userId: "user-1", sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1", parentTaskId: "root-1",
     path: "/root-1/child-1", depth: 1, role, taskType, status: "running", goal: "inspect", constraints: [],
-    successCriteria: [], allowedActions: [], context: {}, expectedOutputSchema: {}, attemptCount: options.taskAttemptCount ?? 1, maxAttempts: options.maxAttempts ?? 3,
+    successCriteria: [], allowedActions: options.allowedActions ?? [], context: {}, expectedOutputSchema: {}, attemptCount: options.taskAttemptCount ?? 1, maxAttempts: options.maxAttempts ?? 3,
     leaseOwner: "worker-1", leaseExpiresAt: new Date("2026-10-06T10:01:00Z"), startedAt: null,
     absoluteDeadlineAt: options.graphDeadlineAt ?? null, leaseSegmentStartedAt: null,
     interruptRequestedAt: null, failureReason: options.failureReason ?? null }
@@ -48,8 +52,8 @@ function poolFixture(options: { pause?: boolean; rootInterrupted?: boolean; turn
         ? { rows: [], rowCount: 0 }
         : { rows: [{ id: "turn-1" }], rowCount: 1 }
       if (sql.includes('SELECT "id", "turnId", "status", "attemptCount", "interruptRequestedAt"')) return { rows: [{ id: "root-1", turnId: "turn-1", status: "running", attemptCount: 1, interruptRequestedAt: options.rootInterrupted ? new Date() : null }], rowCount: 1 }
-      if (sql.includes('SELECT "id", "turnId", "rootTaskId", "status", "interruptRequestedAt"')) return { rows: [{ id: "child-1", turnId: "turn-1", rootTaskId: "root-1", parentTaskId: "root-1", status: "queued", interruptRequestedAt: null,
-        role, taskType,
+      if (sql.includes('SELECT "id", "turnId", "rootTaskId", "parentTaskId"')) return { rows: [{ id: "child-1", turnId: "turn-1", rootTaskId: "root-1", parentTaskId: "root-1", status: taskStatus, interruptRequestedAt: null,
+        role, taskType, allowedActions: options.allowedActions ?? [],
         attemptCount: options.taskAttemptCount ?? 1, maxAttempts: options.maxAttempts ?? 3 }], rowCount: 1 }
       if (sql.includes('SELECT session."id" FROM "agent_sessions"')) return options.pause ? { rows: [], rowCount: 0 } : { rows: [{ id: "session-1" }], rowCount: 1 }
       if (sql.includes('FROM "agent_outbox" AS dispatch') && sql.includes("FOR UPDATE")) return outbox ? { rows: [outbox], rowCount: 1 } : { rows: [], rowCount: 0 }
@@ -73,21 +77,29 @@ function poolFixture(options: { pause?: boolean; rootInterrupted?: boolean; turn
         const exhausted = (options.taskAttemptCount ?? 1) >= (options.maxAttempts ?? 3)
         const rowCount = options.expiredGraphChild || (exactWait || gateResume) && !currentDispatch || exhausted && !(currentDispatch && (exactWait || gateResume)) ? 0 : 1
         if (rowCount === 1 && options.gateResumeStep && gateResume) task.attemptCount += 1
+        if (rowCount === 1 && role === "scout" && !sameAttemptContinuation) task.attemptCount = (options.taskAttemptCount ?? 1) + 1
         if (rowCount === 1 && scheduledAudit && !sameAttemptContinuation) task.failureReason = null
         return { rows: [], rowCount }
       }
+      if (sql.startsWith('INSERT INTO "agent_child_step_reservations"')) return { rows: [], rowCount: options.retryReservation ? 1 : 0 }
+      if (sql.includes('SELECT reservation."state"')) return options.retryReservation
+        ? { rows: [{ ...task, state: "reserved", claimedAt: null }], rowCount: 1 }
+        : { rows: [], rowCount: 0 }
+      if (sql.startsWith('UPDATE "agent_child_step_reservations"')) return { rows: [], rowCount: options.retryReservation ? 1 : 0 }
       if (sql.startsWith('UPDATE "agent_outbox" SET "lastError" = NULL')) { if (outbox) outbox.lastError = null; return { rows: [], rowCount: 1 } }
       if (sql.startsWith("SELECT task.*")) return { rows: [task], rowCount: 1 }
       return { rows: [], rowCount: 0 }
     }),
     release: vi.fn(),
   }
-  return { pool: { connect: vi.fn().mockResolvedValue(client) } as unknown as Pick<pg.Pool, "connect">, calls, parameters, client, outbox }
+  return { pool: { connect: vi.fn().mockResolvedValue(client) } as unknown as Pick<pg.Pool, "connect">, calls, parameters, client, outbox,
+    setTaskStatus: (status: string) => { taskStatus = status } }
 }
 
 beforeEach(() => {
   graphMocks.prepare.mockReset().mockResolvedValue(null)
   graphMocks.persist.mockReset().mockResolvedValue(undefined)
+  retryBudgetMocks.admit.mockReset().mockResolvedValue(true)
 })
 
 describe("atomic child claim pause fence", () => {
@@ -99,7 +111,7 @@ describe("atomic child claim pause fence", () => {
     const turn = at('FROM "agent_turns"')
     const admission = at('SELECT session."id" FROM "agent_sessions"')
     const root = at('SELECT "id", "turnId", "status", "attemptCount", "interruptRequestedAt" FROM "sub_agent_tasks"')
-    const child = at('SELECT "id", "turnId", "rootTaskId", "status", "interruptRequestedAt", "role", "taskType"')
+    const child = at('SELECT "id", "turnId", "rootTaskId", "parentTaskId", "status", "interruptRequestedAt", "role", "taskType"')
     const update = fake.calls.findIndex(sql => sql.startsWith('UPDATE "sub_agent_tasks"'))
     expect(session).toBeLessThan(turn)
     expect(turn).toBeLessThan(admission)
@@ -135,6 +147,89 @@ describe("atomic child claim pause fence", () => {
     expect(fake.calls.at(-1)).toBe("ROLLBACK")
   })
 
+  it("keeps a non-Scout claim on the existing path when shared Step reservations are enabled", async () => {
+    vi.stubEnv("AGENT_ROOT_CHILD_SHARED_STEP_BUDGET_ENABLED", "true")
+    try {
+      const fake = poolFixture()
+      await expect(claimSubagentTask(fake.pool, input, 60_000)).resolves.toMatchObject({ id: "child-1", attemptCount: 1 })
+      expect(retryBudgetMocks.admit).not.toHaveBeenCalled()
+      expect(fake.calls.some(sql => sql.includes('"agent_child_step_reservations"'))).toBe(false)
+    } finally { vi.unstubAllEnvs() }
+  })
+
+  it("keeps a direct Scout retry on the legacy path when shared Step reservations are off", async () => {
+    vi.stubEnv("AGENT_ROOT_CHILD_SHARED_STEP_BUDGET_ENABLED", "false")
+    try {
+      const fake = poolFixture({ role: "scout", taskType: "job_discovery", allowedActions: TASK_GRAPH_TEMPLATES.scout.allowedActions,
+        taskAttemptCount: 1 })
+      await expect(claimSubagentTask(fake.pool, input, 60_000)).resolves.toMatchObject({ id: "child-1", attemptCount: 2 })
+      expect(retryBudgetMocks.admit).not.toHaveBeenCalled()
+      expect(fake.calls.some(sql => sql.includes('"agent_child_step_reservations"'))).toBe(false)
+    } finally { vi.unstubAllEnvs() }
+  })
+
+  it("rolls back a direct Scout claim when its exact attempt reservation is missing", async () => {
+    vi.stubEnv("AGENT_ROOT_CHILD_SHARED_STEP_BUDGET_ENABLED", "true")
+    try {
+      const fake = poolFixture({ role: "scout", taskType: "job_discovery", allowedActions: TASK_GRAPH_TEMPLATES.scout.allowedActions, taskAttemptCount: 0 })
+      await expect(claimSubagentTask(fake.pool, input, 60_000)).rejects.toThrow("root_child_step_reservation_missing")
+      expect(fake.calls.some(sql => sql.startsWith('UPDATE "sub_agent_tasks"'))).toBe(true)
+      expect(fake.calls.at(-1)).toBe("ROLLBACK")
+    } finally { vi.unstubAllEnvs() }
+  })
+
+  it("creates a retry reservation only inside an advancing claim after a locked capacity check", async () => {
+    vi.stubEnv("AGENT_ROOT_CHILD_SHARED_STEP_BUDGET_ENABLED", "true")
+    try {
+      const fake = poolFixture({ role: "scout", taskType: "job_discovery", allowedActions: TASK_GRAPH_TEMPLATES.scout.allowedActions,
+        taskAttemptCount: 1, retryReservation: true })
+      let capacityAt = -1
+      retryBudgetMocks.admit.mockImplementation(async () => { capacityAt = fake.calls.length; return true })
+      await expect(claimSubagentTask(fake.pool, input, 60_000)).resolves.toMatchObject({ id: "child-1", attemptCount: 2 })
+      const root = fake.calls.findIndex(sql => sql.includes('SELECT "id", "turnId", "status", "attemptCount", "interruptRequestedAt"'))
+      const taskUpdate = fake.calls.findIndex(sql => sql.startsWith('UPDATE "sub_agent_tasks"'))
+      const reserve = fake.calls.findIndex(sql => sql.startsWith('INSERT INTO "agent_child_step_reservations"'))
+      expect(retryBudgetMocks.admit).toHaveBeenCalledWith(expect.anything(), {
+        userId: "user-1", sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1",
+        taskId: "child-1", attemptCount: 1, now: input.now,
+      })
+      expect(root).toBeLessThan(taskUpdate)
+      expect(root).toBeLessThan(capacityAt)
+      expect(capacityAt).toBe(taskUpdate)
+      expect(taskUpdate).toBeLessThan(reserve)
+      expect(fake.calls.at(-1)).toBe("COMMIT")
+    } finally { vi.unstubAllEnvs() }
+  })
+
+  it("terminalizes a capacity-rejected retry under the exact locked attempt and ACKs only after persistence", async () => {
+    vi.stubEnv("AGENT_ROOT_CHILD_SHARED_STEP_BUDGET_ENABLED", "true")
+    retryBudgetMocks.admit.mockResolvedValue(false)
+    try {
+      const fake = poolFixture({ role: "scout", taskType: "job_discovery", allowedActions: TASK_GRAPH_TEMPLATES.scout.allowedActions,
+        taskAttemptCount: 1 })
+      retryBudgetMocks.admit.mockImplementation(async () => { fake.setTaskStatus("failed"); return false })
+      await expect(claimSubagentTask(fake.pool, input, 60_000)).resolves.toBeNull()
+      await expect(claimSubagentTask(fake.pool, input, 60_000)).resolves.toBeNull()
+      expect(retryBudgetMocks.admit).toHaveBeenCalledWith(expect.anything(), { userId: "user-1", sessionId: "session-1",
+        turnId: "turn-1", rootTaskId: "root-1", taskId: "child-1", attemptCount: 1, now: input.now })
+      expect(fake.calls.some(sql => sql.startsWith('UPDATE "sub_agent_tasks"'))).toBe(false)
+      expect(fake.calls.some(sql => sql.startsWith('INSERT INTO "agent_child_step_reservations"'))).toBe(false)
+      expect(retryBudgetMocks.admit).toHaveBeenCalledOnce()
+      expect(fake.calls.at(-1)).toBe("COMMIT")
+    } finally { vi.unstubAllEnvs() }
+  })
+
+  it("does not ACK a rejected retry when terminal graph persistence fails", async () => {
+    vi.stubEnv("AGENT_ROOT_CHILD_SHARED_STEP_BUDGET_ENABLED", "true")
+    retryBudgetMocks.admit.mockRejectedValue(new Error("graph_reconcile_failed"))
+    try {
+      const fake = poolFixture({ role: "scout", taskType: "job_discovery", allowedActions: TASK_GRAPH_TEMPLATES.scout.allowedActions,
+        taskAttemptCount: 1 })
+      await expect(claimSubagentTask(fake.pool, input, 60_000)).rejects.toThrow("graph_reconcile_failed")
+      expect(fake.calls.at(-1)).toBe("ROLLBACK")
+    } finally { vi.unstubAllEnvs() }
+  })
+
   it("returns the existing non-admission result for an unavailable Turn before claim writes", async () => {
     const fake = poolFixture({ turnUnavailable: true })
     await expect(claimSubagentTask(fake.pool, input, 60_000)).resolves.toBeNull()
@@ -154,7 +249,7 @@ describe("atomic child claim pause fence", () => {
     const fake = poolFixture({ outbox: { lastError: PAUSE_DEFERRED_MARKER, payload } })
     await expect(claimSubagentTask(fake.pool, input, 60_000)).resolves.toBeNull()
     expect(fake.calls.some(sql => sql.startsWith('UPDATE "sub_agent_tasks"'))).toBe(false)
-    const task = fake.calls.findIndex(sql => sql.includes('SELECT "id", "turnId", "rootTaskId", "status", "interruptRequestedAt"'))
+    const task = fake.calls.findIndex(sql => sql.includes('SELECT "id", "turnId", "rootTaskId", "parentTaskId"'))
     const fence = fake.calls.findIndex(sql => sql.includes('FROM "agent_outbox" AS dispatch'))
     expect(fence).toBeGreaterThan(task)
     expect(fake.calls.at(-1)).toBe("COMMIT")

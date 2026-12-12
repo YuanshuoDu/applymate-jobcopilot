@@ -149,11 +149,12 @@ function fakePool(
         const ownedRoot = String(params?.[1] ?? "") === owner.sessionId && binding
         return { rows: ownedRoot ? [{ id: rootTaskId, turnId: binding.turnId, status: "running", interruptRequestedAt: null }] : [], rowCount: ownedRoot ? 1 : 0, ...result }
       }
-      if (sql.startsWith('SELECT "id", "turnId", "rootTaskId", "status", "interruptRequestedAt"') && result.rows === undefined) {
+      if (sql.startsWith('SELECT "id", "turnId", "rootTaskId", "parentTaskId", "status", "interruptRequestedAt"') && result.rows === undefined) {
         const taskId = String(params?.[0] ?? "task-1")
         const binding = bindings[taskId]
         const owned = binding && String(params?.[1] ?? "") === owner.sessionId
-        return { rows: owned ? [{ id: taskId, ...binding, status: "queued", interruptRequestedAt: null }] : [], rowCount: owned ? 1 : 0, ...result }
+        return { rows: owned ? [taskRow({ id: taskId, ...binding,
+          parentTaskId: taskId === binding.rootTaskId ? null : binding.rootTaskId })] : [], rowCount: owned ? 1 : 0, ...result }
       }
       if (sql.includes('FROM "agent_sessions"') && sql.includes("FOR UPDATE") && result.rows === undefined) {
         const sessionId = String(params?.[0] ?? "")

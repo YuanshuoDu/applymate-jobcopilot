@@ -18,10 +18,13 @@ const NEXT_STATUS: Readonly<Record<TaskGraphEventType, TaskGraphNodeStatus>> = {
 const TERMINAL = new Set<TaskGraphNodeStatus>(["completed", "failed", "interrupted", "cancelled", "closed"])
 const BLOCKING = new Set<TaskGraphNodeStatus>(["failed", "interrupted", "cancelled", "closed"])
 const DEADLINE_EXPIRY_FROM: readonly TaskGraphNodeStatus[] = ["queued", "retrying", "waiting", "waiting_for_user"]
+export const TASK_GRAPH_SHARED_STEP_BUDGET_FAILURE_REASON = "Child retry exceeded the shared Step budget."
+const STEP_BUDGET_REJECTION_FROM: readonly TaskGraphNodeStatus[] = ["queued", "retrying"]
 
 export function taskGraphEventAllowed(status: TaskGraphNodeStatus, type: TaskGraphEventType, failureReason?: string): boolean {
   return ACTIVE_FROM[type].includes(status)
     || type === "task.failed" && failureReason === TASK_GRAPH_CHILD_DEADLINE_FAILURE_REASON && DEADLINE_EXPIRY_FROM.includes(status)
+    || type === "task.failed" && failureReason === TASK_GRAPH_SHARED_STEP_BUDGET_FAILURE_REASON && STEP_BUDGET_REJECTION_FROM.includes(status)
 }
 export function isTaskGraphEventType(value: string): value is TaskGraphEventType { return Object.hasOwn(ACTIVE_FROM, value) }
 export function taskGraphNextStatus(type: TaskGraphEventType): TaskGraphNodeStatus { return NEXT_STATUS[type] }

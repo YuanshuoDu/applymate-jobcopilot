@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto"
 
 export const ROOT_BUDGET_WAIT_PROTOCOL_V1 = "agent.root-budget-wait.v1" as const
+export const ROOT_CHILD_PENDING_BUDGET_WAIT_HANDOFF_V1 = "agent.root-child-pending-budget-wait-handoff.v1" as const
 export const MAX_DIRECT_TARGETS = 64
 export const TIMEOUT_MS = 60 * 60 * 1_000
 
@@ -17,6 +18,7 @@ export type RootBudgetWaitAnchor = Readonly<{
 }>
 export type RootBudgetWaitTaskStatus = "queued" | "running" | "retrying" | "waiting" | "waiting_for_user"
   | "completed" | "failed" | "interrupted" | "cancelled" | "closed"
+export type RootBudgetWaitTaskFailureCode = "budget_exhausted"
 export type RootBudgetWaitOutcome = Readonly<{
   protocol: typeof ROOT_BUDGET_WAIT_PROTOCOL_V1
   waitId: string
@@ -33,12 +35,17 @@ export type RootBudgetWaitOutcome = Readonly<{
     pendingDescendantCount: number
     resultSummary: string | null
     failureReason: string | null
+    failureCode?: RootBudgetWaitTaskFailureCode | null
   }>[]
 }>
 export type RootBudgetWaitProjection = Readonly<{
   id: `root-budget-wait:${string}`
   kind: "root_budget_wait_outcome"
   outcome: RootBudgetWaitOutcome
+}>
+export type RootChildPendingBudgetWaitHandoff = Readonly<{
+  protocol: typeof ROOT_CHILD_PENDING_BUDGET_WAIT_HANDOFF_V1
+  stepId: string
 }>
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/
@@ -97,6 +104,66 @@ export function rootBudgetWaitCandidateStepId(waitId: string): string | null {
   return `root-budget-wake:${digest}`
 }
 
+export function rootBudgetWaitIdentity(rootTaskId: string, stepId: string, receiptEventId: string): string {
+  return `root-budget-wait:${createHash("sha256").update(`${rootTaskId}\0${stepId}\0${receiptEventId}`, "utf8").digest("hex")}`
+}
+
+export function rootChildPendingBudgetWaitHandoff(stepId: string): RootChildPendingBudgetWaitHandoff | null {
+  return id(stepId) ? { protocol: ROOT_CHILD_PENDING_BUDGET_WAIT_HANDOFF_V1, stepId } : null
+}
+
+export function parseRootChildPendingBudgetWaitHandoff(value: unknown, expectedStepId: string): RootChildPendingBudgetWaitHandoff | null {
+  const candidate = row(value)
+  if (!candidate || !exact(candidate, ["protocol", "stepId"]) || candidate.protocol !== ROOT_CHILD_PENDING_BUDGET_WAIT_HANDOFF_V1
+    || !id(expectedStepId) || candidate.stepId !== expectedStepId) return null
+  return { protocol: ROOT_CHILD_PENDING_BUDGET_WAIT_HANDOFF_V1, stepId: expectedStepId }
+}
+
+export function parseRootChildPendingBudgetWaitHandoffEvidence(stepValue: unknown, eventValues: unknown,
+  scope: Readonly<{ sessionId: string; turnId: string; rootTaskId: string }>, expectedStepId: string): "absent" | "valid" | null {
+  const step = row(stepValue)
+  if (!step || !id(scope.sessionId) || !id(scope.turnId) || !id(scope.rootTaskId) || !id(expectedStepId)
+    || step.id !== expectedStepId || step.sessionId !== scope.sessionId || step.turnId !== scope.turnId
+    || step.taskId !== scope.rootTaskId || step.attempt !== 1 || typeof step.ordinal !== "number"
+    || step.ordinal < 0 || !Number.isSafeInteger(step.ordinal)) return null
+  if (!Array.isArray(eventValues)) return null
+  const events = eventValues.map(value => row(value))
+  if (events.some(event => !event || !id(event.id) || event.sessionId !== scope.sessionId || event.turnId !== scope.turnId
+    || event.taskId !== scope.rootTaskId || event.correlationId !== expectedStepId)) return null
+  const rejected = events.filter((event): event is Row => event?.type === "final.rejected")
+  if (rejected.length === 0) return "absent"
+  const parsedRejections = rejected.map(event => ({ event, payload: row(event.payload) }))
+  const childPending = parsedRejections.filter(entry => entry.payload?.code === "business_precondition_failed"
+    && entry.payload.blocker === "child_tasks_pending")
+  const markerPresent = parsedRejections.some(entry => entry.payload && Object.hasOwn(entry.payload, "rootBudgetWaitHandoff"))
+  if (childPending.length === 0) return markerPresent ? null : "absent"
+  if (rejected.length !== 1 || childPending.length !== 1) return null
+  const { event: reject, payload: rejection } = childPending[0]!
+  const completed = events.filter((event): event is Row => event?.type === "step.completed")
+  const finish = completed[0]
+  if (!reject || !rejection || !finish) return null
+  const rejectPayload = row(reject.payload), finishPayload = row(finish.payload)
+  const rejectSequence = eventSequence(reject.sequence), finishSequence = eventSequence(finish.sequence)
+  if (events.length !== 2 || rejected.length !== 1 || completed.length !== 1 || step.status !== "completed"
+    || !parseRootChildPendingBudgetWaitHandoff(rejection.rootBudgetWaitHandoff, expectedStepId)
+    || rejection.taskId !== scope.rootTaskId || reject.taskId !== scope.rootTaskId || reject.correlationId !== expectedStepId || reject.itemId !== null
+    || reject.idempotencyKey !== `turn:${scope.turnId}:event:final-rejected:${expectedStepId}` || rejectPayload?.code !== "business_precondition_failed"
+    || rejectPayload.blocker !== "child_tasks_pending" || rejectSequence === null || finishSequence === null || rejectSequence >= finishSequence
+    || !finishPayload || finishPayload.stepId !== expectedStepId || finishPayload.taskId !== scope.rootTaskId || finishPayload.status !== "completed"
+    || finish.taskId !== scope.rootTaskId || finish.correlationId !== expectedStepId || finish.itemId !== null || finish.id === reject.id
+    || finish.idempotencyKey !== `turn:${scope.turnId}:event:step-completed:${expectedStepId}`) return null
+  return "valid"
+}
+
+function eventSequence(value: unknown): bigint | null {
+  try {
+    const textValue = typeof value === "bigint" ? value.toString() : typeof value === "string" ? value : String(value)
+    if (!/^(0|[1-9][0-9]*)$/.test(textValue)) return null
+    const sequence = BigInt(textValue)
+    return sequence <= 9_223_372_036_854_775_807n ? sequence : null
+  } catch { return null }
+}
+
 export function parseRootBudgetWaitAnchor(value: unknown): RootBudgetWaitAnchor | null {
   const candidate = row(value)
   if (!candidate || !exact(candidate, ["kind", "receiptEventId", "stepId", "stepOrdinal", "revision"])
@@ -129,17 +196,23 @@ export function parseRootBudgetWaitOutcome(value: unknown): RootBudgetWaitOutcom
   const tasks: RootBudgetWaitOutcome["tasks"][number][] = []
   for (let index = 0; index < candidate.tasks.length; index += 1) {
     const task = row(candidate.tasks[index])
-    if (!task || !exact(task, ["taskId", "status", "role", "subtreeComplete", "pendingDescendantCount", "resultSummary", "failureReason"])
+    const hasFailureCode = task !== null && Object.hasOwn(task, "failureCode")
+    if (!task || !exact(task, hasFailureCode
+      ? ["taskId", "status", "role", "subtreeComplete", "pendingDescendantCount", "resultSummary", "failureReason", "failureCode"]
+      : ["taskId", "status", "role", "subtreeComplete", "pendingDescendantCount", "resultSummary", "failureReason"])
       || task.taskId !== targetTaskIds[index] || typeof task.status !== "string" || !TASK_STATUSES.has(task.status as RootBudgetWaitTaskStatus)
       || typeof task.role !== "string" || !ROLE.test(task.role) || typeof task.subtreeComplete !== "boolean"
       || !Number.isSafeInteger(task.pendingDescendantCount) || Number(task.pendingDescendantCount) < 0
       || Number(task.pendingDescendantCount) > MAX_PENDING_DESCENDANTS || !boundedText(task.resultSummary, MAX_SUMMARY_BYTES)
-      || !boundedText(task.failureReason, MAX_FAILURE_BYTES)) return null
+      || !boundedText(task.failureReason, MAX_FAILURE_BYTES)
+      || hasFailureCode && task.failureCode !== null && task.failureCode !== "budget_exhausted") return null
     const taskStatus = task.status as RootBudgetWaitTaskStatus
     if (task.subtreeComplete && (!TERMINAL_TASK_STATUSES.has(taskStatus) || task.pendingDescendantCount !== 0)) return null
+    if (task.failureCode === "budget_exhausted" && (taskStatus !== "failed" || task.role !== "scout")) return null
     tasks.push({ taskId: task.taskId as string, status: taskStatus, role: task.role as string,
       subtreeComplete: task.subtreeComplete, pendingDescendantCount: Number(task.pendingDescendantCount),
-      resultSummary: task.resultSummary as string | null, failureReason: task.failureReason as string | null })
+      resultSummary: task.resultSummary as string | null, failureReason: task.failureReason as string | null,
+      ...(hasFailureCode ? { failureCode: task.failureCode as RootBudgetWaitTaskFailureCode | null } : {}) })
   }
   const completeIds = tasks.filter(task => task.subtreeComplete).map(task => task.taskId)
   if (status === "scope_conflict") {
