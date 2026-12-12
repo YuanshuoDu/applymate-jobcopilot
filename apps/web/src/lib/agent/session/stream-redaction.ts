@@ -136,14 +136,12 @@ function isSafeTerminalIdentityContent(value: string): boolean {
   const safeText = value.replace(UUID_V4_COMPONENTS, (_match, separator: string, component: string) => `${separator}${'a'.repeat(component.length)}`)
   return redactSensitiveText(safeText) === safeText
 }
-
 function hasUnseparatedUuidComponent(value: string): boolean {
   return Array.from(value.matchAll(UUID_V4_COMPONENT)).some(match => {
     const start = match.index ?? 0, end = start + match[0].length
     return !isIdentityDelimiter(value[start - 1]) || !isIdentityDelimiter(value[end])
   })
 }
-
 function isIdentityDelimiter(value: string | undefined): boolean {
   return value === undefined || !/[A-Za-z0-9]/u.test(value)
 }
