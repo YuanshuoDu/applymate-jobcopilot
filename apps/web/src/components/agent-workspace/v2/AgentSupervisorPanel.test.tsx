@@ -160,6 +160,28 @@ describe('AgentSupervisorPanel task-list requests', () => {
     expect(fetchTasks.mock.calls.map(([url, options]) => [url, options.cache])).toEqual(Array(3).fill([taskList.url, 'no-store']))
   })
 
+  it('loads the owner-scoped Root wait projection and never presents ready as goal completion', () => {
+    const url = '/api/agent/sessions/session-1/root-budget-wait'
+    supervisorApi.responses.set(url, { data: { rootBudgetWaitStatus: {
+      status: 'ready', paused: false, deadlineAt: '2026-12-07T11:00:00.000Z', targetCount: 2, endedTargetCount: 2,
+    } }, loading: false, error: null, refetch: vi.fn() })
+    const html = renderSupervisor('session-1')
+    expect(supervisorApi.calls).toContain(url)
+    expect(supervisorApi.options.get(url)).toMatchObject({ enabled: true, cache: false, latestOnly: true })
+    expect(html).toContain('Child work ended')
+    expect(html).toContain('this does not mean your overall goal is complete')
+    expect(html).not.toContain('wait_1')
+    expect(html).not.toContain('root_1')
+  })
+
+  it('renders no Root wait card when the server has no current safe projection', () => {
+    const url = '/api/agent/sessions/session-1/root-budget-wait'
+    supervisorApi.responses.set(url, { data: { rootBudgetWaitStatus: null }, loading: false, error: null, refetch: vi.fn() })
+    const html = renderSupervisor('session-1')
+    expect(supervisorApi.calls).toContain(url)
+    expect(html).not.toContain('data-root-budget-wait-status')
+  })
+
   it('drops a pending read when its panel unmounts and preserves current loading, error and empty states', async () => {
     const outdated = deferredResponse(), current = deferredResponse(), empty = deferredResponse()
     const previous = scoutTask('failed')
