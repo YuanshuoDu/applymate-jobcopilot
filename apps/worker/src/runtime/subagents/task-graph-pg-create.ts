@@ -14,6 +14,7 @@ import type { GraphParent, LoadedGraph } from "./task-graph-pg-state.js"
 import { canonicalTaskGraphJson, taskGraphSnapshot, type TaskGraphSnapshot } from "./task-graph-snapshot.js"
 import { materializeTaskGraphDependencyContext, type ScopedDependencyResult } from "./task-graph-dependency-context.js"
 import { validateTaskGraphRepairTargets } from "./task-graph-pg-create-repair-validation.js"
+import { stampCreatedScoutEnvelopes } from "./task-graph-pg-supersession.js"
 import { loadTaskGraphDependencyResults } from "./task-graph-pg-dependency-context-loader.js"
 import { evaluateTaskGraphPlanObjectiveCoverage } from "./task-graph-plan-objective-coverage.js"
 import { isScheduledDraftTemplate, scheduledDraftPair, scheduledDraftTaskContext, selectVerifiedScheduledDraftCandidate, type ScheduledDraftCandidateBinding } from "./scheduled-draft-candidate.js"
@@ -23,6 +24,8 @@ import { isRegisteredObjectiveTaskGraphChildTemplate, objectiveTailorNodeKeys } 
 import type { PreparedSteeringReconciliation } from "./steering-reconciliation-contract.js"
 import { assertWriterReviewPlan } from "./selected-job-batch-plan.js"
 import { assertSelectedJobBatchPlanAdmission } from "./selected-job-batch-correction-admission.js"
+import { beginPendingRootTaskGraphPlanBudget, closePendingRootTaskGraphPlanBudget, type PendingRootTaskGraphPlanBudgetAuthority } from "../turns/root-task-graph-pending-plan-budget.js"
+import { rootChildSharedStepBudgetEnabled } from "../turns/turn-engine-root-step-reservations.js"
 
 const EXTERNAL_ACTION = /(?:^|[._-])(submit|send|publish|delete|mutate|execute)(?:$|[._-])/i
 const REGISTERED_NESTED_SCOUT = templatesForInteractiveScoutDelegation(TASK_GRAPH_TEMPLATES, TASK_GRAPH_TEMPLATES)?.scout
@@ -32,39 +35,27 @@ export type CreatedGraphTasks = Readonly<{
   taskIds: ReadonlyMap<string, string>
   created: readonly { key: string; taskId: string; status: "queued" | "waiting" }[]
   readyTaskIds: readonly string[]
+  pendingPlanBudgetAuthority?: PendingRootTaskGraphPlanBudgetAuthority
 }>
 
 function safeTemplate(templateId: string, template: TaskGraphTaskTemplate): void {
   const applicationFiller = isApplicationFillerTemplate(templateId, template.role, template.taskType)
-  if ((!applicationFiller && (!isHarnessSubagentRole(template.role) || templateId === APPLICATION_FILLER_TEMPLATE_ID)) || !Array.isArray(template.allowedActions)
-    || applicationFiller && template.allowedActions.length !== 0 || template.allowedActions.some(action => typeof action !== "string" || !action.trim() || EXTERNAL_ACTION.test(action))) {
-    throw new Error("task_graph_template_policy_rejected")
-  }
+  if ((!applicationFiller && (!isHarnessSubagentRole(template.role) || templateId === APPLICATION_FILLER_TEMPLATE_ID)) || !Array.isArray(template.allowedActions) || applicationFiller && template.allowedActions.length !== 0
+    || template.allowedActions.some(action => typeof action !== "string" || !action.trim() || EXTERNAL_ACTION.test(action))) throw new Error("task_graph_template_policy_rejected")
 }
 
-function safeProposalSize(proposal: TaskGraphProposal): void {
-  if (Buffer.byteLength(JSON.stringify(proposal), "utf8") > TASK_GRAPH_LIMITS.maxProposalBytes) throw new Error("task_graph_proposal_too_large")
-}
-
-export async function createGraphTasks(
-  client: Queryable, input: TaskGraphScheduleInput, parent: GraphParent, current: TaskGraphState,
+function safeProposalSize(proposal: TaskGraphProposal): void { if (Buffer.byteLength(JSON.stringify(proposal), "utf8") > TASK_GRAPH_LIMITS.maxProposalBytes) throw new Error("task_graph_proposal_too_large") }
+export async function createGraphTasks(client: Queryable, input: TaskGraphScheduleInput, parent: GraphParent, current: TaskGraphState,
   priorTaskIds: ReadonlyMap<string, string>, provenance?: Pick<LoadedGraph, "sourceInputCheckpointByNodeKey" | "currentInputCheckpoint">,
-  operationalFailureReuse?: OperationalFailureCapacityReuse, objectiveTaskGraphChildAuthority = false,
-  preparedReconciliation?: PreparedSteeringReconciliation, objectiveTailorCommand = false,
-): Promise<CreatedGraphTasks> {
-  if (input.verificationRequirements?.status === "invalid") {
-    throw Object.assign(new Error("Canonical objective verification requirements are invalid"), {
-      code: "task_graph_objective_requirements_invalid",
-    })
-  }
+  operationalFailureReuse?: OperationalFailureCapacityReuse, objectiveTaskGraphChildAuthority = false, preparedReconciliation?: PreparedSteeringReconciliation,
+  objectiveTailorCommand = false, pendingPlanFingerprint?: string): Promise<CreatedGraphTasks> {
+  if (input.verificationRequirements?.status === "invalid") throw Object.assign(new Error("Canonical objective verification requirements are invalid"), { code: "task_graph_objective_requirements_invalid" })
   const parentTask = { budgetSnapshot: parent.budgetSnapshot } as Pick<SubagentTaskRecord, "budgetSnapshot">
   const policy = policyFromTask(parentTask)
   safeProposalSize(input.proposal)
   const tailorNodeKeys = objectiveTailorCommand ? objectiveTailorNodeKeys(input.proposal, input.templates) : undefined
   if (objectiveTailorCommand && !tailorNodeKeys) throw new Error("objective_tailor_pair_invalid")
-  const coverageInput = tailorNodeKeys
-    ? { ...input, templates: { scout: TASK_GRAPH_TEMPLATES.scout, analyst: TASK_GRAPH_TEMPLATES.analyst, ...input.templates } }
-    : input
+  const coverageInput = tailorNodeKeys ? { ...input, templates: { scout: TASK_GRAPH_TEMPLATES.scout, analyst: TASK_GRAPH_TEMPLATES.analyst, ...input.templates } } : input
   if (input.proposal.nodes.length > policy.maxFanOut) throw new Error("task_graph_proposal_fan_out_limit")
   for (const [id, template] of Object.entries(input.templates)) safeTemplate(id, template)
   const applicationFillerCount = current.nodes.filter(node => node.templateId === APPLICATION_FILLER_TEMPLATE_ID).length + input.proposal.nodes.filter(node => node.templateId === APPLICATION_FILLER_TEMPLATE_ID).length
@@ -77,8 +68,8 @@ export async function createGraphTasks(
   }
   const appended = appendTaskGraphProposal(current, input.proposal, options)
   if (!appended.ok) throw Object.assign(new Error(appended.error.message), { code: appended.error.code })
-  await assertSelectedJobBatchPlanAdmission({ client, scope: input.scope, current, proposedState: appended.state,
-    proposedNodes: input.proposal.nodes, templates: input.templates, priorTaskIds,
+  await assertSelectedJobBatchPlanAdmission({ client, scope: input.scope, current, proposedState: appended.state, proposedNodes: input.proposal.nodes,
+    templates: input.templates, priorTaskIds,
     hasReplacementMode: !!(input.replaceUnstarted || input.replaceBranch || input.replaceOperationalFailure),
     hasRootSuccessCriteria: input.rootSuccessCriteria !== undefined })
   if (!await scheduledScoutPlanCapacityAllowed(client, input.scope, appended.state.nodes)) {
@@ -164,6 +155,20 @@ export async function createGraphTasks(
   logicalStatuses.clear()
   for (const [key, status] of statuses) logicalStatuses.set(key, status)
   for (const key of satisfiedDependencies) logicalStatuses.set(key, "completed")
+  const pendingPlanEnabled = rootChildSharedStepBudgetEnabled() && !!pendingPlanFingerprint && current.revision === 0 && input.proposal.expectedRevision === 0 && input.scope.parentTaskId === input.scope.rootTaskId
+  const pendingPlanSnapshot = pendingPlanEnabled ? stampCreatedScoutEnvelopes(snapshot, input.proposal.nodes, input.templates) : snapshot
+  const pendingPlanBudgetAuthority = pendingPlanEnabled
+    ? await beginPendingRootTaskGraphPlanBudget(client, {
+      owner: { userId: input.scope.userId, sessionId: input.scope.sessionId, turnId: input.scope.turnId, rootTaskId: input.scope.rootTaskId },
+      execution: { stepId: input.scope.stepId!, turnLeaseOwner: input.scope.turnLeaseOwner, turnLeaseVersion: input.scope.turnLeaseVersion, parentLeaseOwner: input.scope.parentLeaseOwner, parentAttemptCount: input.scope.parentAttemptCount },
+      expectedRevision: 0, fingerprint: pendingPlanFingerprint!, nodes: pendingPlanSnapshot.nodes.map(node => {
+        const { taskId: _taskId, ...snapshotNode } = node
+        const status = preflightStatuses.get(node.key)
+        if (status !== "queued" && status !== "waiting") throw new Error("root_step_budget_history_invalid")
+        return { key: node.key, role: input.templates[node.templateId]!.role, taskType: input.templates[node.templateId]!.taskType, status, snapshotNode }
+      }),
+    }) : undefined
+  try {
   for (const node of input.proposal.nodes) {
     if (node.dependsOn.some(key => hasFailedAncestor(key, dependencies, logicalStatuses, new Set()))) throw new Error("task_graph_dependency_blocked")
     const template = input.templates[node.templateId]!
@@ -191,6 +196,7 @@ export async function createGraphTasks(
     }, true, {
       preserveEmptyAllowedActions: isApplicationFillerTemplate(node.templateId, template.role, template.taskType),
       taskGraphChildDeadline: true,
+      ...(pendingPlanBudgetAuthority ? { pendingPlanBudgetAuthority, pendingPlanNodeKey: node.key, pendingPlanNodeStatus: status } : {}),
       ...(objectiveTaskGraphChildAuthority && (isRegisteredObjectiveTaskGraphChildTemplate(node.templateId, template) || tailorNodeKeys?.has(node.key)) ? { objectiveTaskGraphChildAuthority: input.scope } : {}),
       ...(nestedScoutAuthority ? { nestedScoutAuthority } : {}),
     })
@@ -212,17 +218,13 @@ export async function createGraphTasks(
     ...appended.state,
     nodes: appended.state.nodes.map(node => ({ ...node, status: statuses.get(node.key)! })),
   }
-  return { state, snapshot: taskGraphSnapshot(state, taskIds), taskIds, created, readyTaskIds }
+  return { state, snapshot: taskGraphSnapshot(state, taskIds), taskIds, created, readyTaskIds, ...(pendingPlanBudgetAuthority ? { pendingPlanBudgetAuthority } : {}) }
+  } catch (error) { closePendingRootTaskGraphPlanBudget(client, pendingPlanBudgetAuthority); throw error }
 }
 
-function isPreflightDependency(
-  key: string,
-  statuses: ReadonlyMap<string, string>,
-  dispositions: ReadonlyMap<string, TaskGraphSnapshot["nodes"][number]["verificationDisposition"]>,
-  repairSatisfied?: readonly string[],
-): boolean {
-  return repairSatisfied?.includes(key) === true
-    || statuses.get(key) === "completed" && dispositions.get(key) !== "legacy_unverified"
+function isPreflightDependency(key: string, statuses: ReadonlyMap<string, string>,
+  dispositions: ReadonlyMap<string, TaskGraphSnapshot["nodes"][number]["verificationDisposition"]>, repairSatisfied?: readonly string[]): boolean {
+  return repairSatisfied?.includes(key) === true || statuses.get(key) === "completed" && dispositions.get(key) !== "legacy_unverified"
 }
 
 function hasFailedAncestor(key: string, dependencies: ReadonlyMap<string, { readonly dependsOn: readonly string[] }>, statuses: ReadonlyMap<string, string>, visited: Set<string>): boolean {
@@ -230,8 +232,7 @@ function hasFailedAncestor(key: string, dependencies: ReadonlyMap<string, { read
   visited.add(key)
   const status = statuses.get(key)
   if (status === "failed" || status === "interrupted" || status === "cancelled" || status === "closed") return true
-  const node = dependencies.get(key)
-  return Boolean(node?.dependsOn.some(dependency => hasFailedAncestor(dependency, dependencies, statuses, visited)))
+  return Boolean(dependencies.get(key)?.dependsOn.some(dependency => hasFailedAncestor(dependency, dependencies, statuses, visited)))
 }
 
 export async function enqueueGraphTask(client: Queryable, sessionId: string, task: SubagentTaskRecord): Promise<void> {

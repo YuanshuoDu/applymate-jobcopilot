@@ -9,6 +9,8 @@ import type { ModelStepResult } from "./turn-engine-model.js"
 import type { TurnEngineToolExecutor, TurnResumeState } from "./turn-engine-types.js"
 import { executionId, type TurnExecutionOptions, type TurnExecutionStore } from "./turn-execution-types.js"
 import type { TurnBudgetLimits, TurnUsage } from "../budget.js"
+import { TurnEngineError } from "./turn-engine-types.js"
+import { rootChildSharedStepBudgetEnabled } from "./turn-engine-root-step-reservations.js"
 
 export function turnErrorCode(error: unknown): string {
   if (error && typeof error === "object" && "code" in error && typeof error.code === "string") return error.code
@@ -34,14 +36,25 @@ export function createToolRouterExecutor(router: {
   }, input.call)
 }
 
-export function withRemainingTurnStepBudget(options: TurnExecutionOptions, budget: ReturnType<typeof createTurnBudgetLedger>): TurnExecutionOptions {
+export function withRemainingTurnStepBudget(options: TurnExecutionOptions, budget: ReturnType<typeof createTurnBudgetLedger>,
+  sharedRemaining: () => number | undefined = () => undefined): TurnExecutionOptions {
   return {
     ...options,
-    executeTool: input => options.executeTool({
-      ...input,
-      remainingTurnSteps: options.identity.kind === "turn" ? remainingTurnSteps(budget) : undefined,
-    }),
+    executeTool: input => {
+      const shared = options.identity.kind === "turn" ? sharedRemaining() : undefined
+      if (rootChildSharedStepBudgetEnabled() && options.identity.kind === "turn" && shared === undefined) {
+        throw new TurnEngineError("persistence_conflict", "Shared Root and child Step budget is unavailable")
+      }
+      return options.executeTool({ ...input,
+        remainingTurnSteps: options.identity.kind === "turn" ? boundedRemaining(remainingTurnSteps(budget), shared) : undefined })
+    },
   }
+}
+
+function boundedRemaining(local: number | undefined, shared: number | undefined): number | undefined {
+  if (local === undefined) return shared
+  if (shared === undefined) return local
+  return Math.min(local, shared)
 }
 
 function remainingTurnSteps(budget: ReturnType<typeof createTurnBudgetLedger>): number | undefined {

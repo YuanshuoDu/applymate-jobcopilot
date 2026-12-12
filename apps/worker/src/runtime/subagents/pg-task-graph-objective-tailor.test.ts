@@ -9,7 +9,7 @@ import type { TaskGraphExecutionScope, TaskGraphReadScope } from "./task-graph-c
 
 const mocks = vi.hoisted(() => ({
   lock: vi.fn(), load: vi.fn(), assertSteering: vi.fn(), buildCatalog: vi.fn(), resolve: vi.fn(), currentDigest: vi.fn(),
-  create: vi.fn(), budget: vi.fn(), hasReceipt: vi.fn(), write: vi.fn(),
+  create: vi.fn(), budget: vi.fn(), hasReceipt: vi.fn(), write: vi.fn(), closePlanBudget: vi.fn(),
 }))
 vi.mock("./task-graph-pg-state.js", () => ({ lockTaskGraphScope: mocks.lock, loadTaskGraph: mocks.load }))
 vi.mock("./pg-store-create.js", () => ({ assertPlanningRootHasNoUnresolvedSteering: mocks.assertSteering }))
@@ -18,6 +18,7 @@ vi.mock("./scheduled-draft-job-material.js", () => ({ readCurrentScheduledDraftJ
 vi.mock("./task-graph-pg-create.js", () => ({ createGraphTasks: mocks.create }))
 vi.mock("./pg-task-graph-command-port-schedule.js", () => ({ requireTaskGraphContinuationBudget: mocks.budget, hasPersistedPlanReceipt: mocks.hasReceipt }))
 vi.mock("./task-graph-pg-events.js", () => ({ writePlanReceipt: mocks.write }))
+vi.mock("../turns/root-task-graph-pending-plan-budget.js", () => ({ closePendingRootTaskGraphPlanBudget: mocks.closePlanBudget }))
 
 const jobId = "f47ac10b-58cc-4372-a567-0e02b2c3d479"
 const digest = `sha256:${"d".repeat(64)}`
@@ -29,6 +30,7 @@ const parent = { id: scope.rootTaskId, sessionId: scope.sessionId, turnId: scope
   role: "orchestrator", taskType: "root", status: "running", leaseOwner: scope.parentLeaseOwner, attemptCount: scope.parentAttemptCount,
   interruptRequestedAt: null, allowedActions: ["agent.plan", "agent.tailor"], budgetSnapshot: {} }
 const analyst = { key: "analyst-a", templateId: "analyst", goal: "Analyze evidence", successCriteria: ["Find evidence"], dependsOn: [], depth: 1, taskId: "analyst-task" }
+const pendingPlanBudgetAuthority = Object.freeze({})
 const baseSnapshot = parseTaskGraphSnapshot({ schemaVersion: TASK_GRAPH_SNAPSHOT_VERSION, nodes: [analyst] })
 const baseLoaded = (): LoadedGraph => ({ rootTaskId: scope.rootTaskId,
   item: { id: taskGraphItemId(scope.rootTaskId), revision: 1, content: baseSnapshot, createdAt: "2026-11-24T10:00:00.000Z" },
@@ -77,7 +79,7 @@ describe("Objective Tailor PostgreSQL command", () => {
     mocks.resolve.mockResolvedValue(selected)
     mocks.create.mockResolvedValue({ state: { revision: 2, nodes: [], appliedEvents: [] }, snapshot: baseSnapshot,
       created: [{ key: keys.writerNodeKey, taskId: "writer-task", status: "queued" }, { key: keys.reviewerNodeKey, taskId: "reviewer-task", status: "waiting" }],
-      readyTaskIds: ["writer-task"] })
+      readyTaskIds: ["writer-task"], pendingPlanBudgetAuthority })
     const fake = client()
     await expect(appendObjectiveTailorWithClient(fake.client, { scope, expectedRevision: 1, candidateRef: ref })).resolves.toMatchObject({
       status: "accepted", revision: 2, nodes: [{ key: keys.writerNodeKey }, { key: keys.reviewerNodeKey }], readyTaskIds: ["writer-task"],
@@ -92,7 +94,24 @@ describe("Objective Tailor PostgreSQL command", () => {
       selectedJobPreparation: { jobId }, objectiveTailorCandidateWitness: expect.objectContaining({ candidateRef: ref }) })
     expect(mocks.create.mock.calls[0]?.[9]).toBe(true)
     expect(mocks.write).toHaveBeenCalledWith(fake.client, expect.objectContaining({ expectedRevision: 1,
-      idempotencyKey: taskGraphProposalKey(scope.rootTaskId, 1), receipt: expect.objectContaining({ status: "accepted" }) }))
+      idempotencyKey: taskGraphProposalKey(scope.rootTaskId, 1), receipt: expect.objectContaining({ status: "accepted" }),
+      pendingPlanBudgetAuthority }))
+    expect(mocks.closePlanBudget).toHaveBeenCalledWith(fake.client, pendingPlanBudgetAuthority)
+  })
+
+  it("revokes the exact plan authority when receipt admission rejects it", async () => {
+    const selected = selection()
+    mocks.resolve.mockResolvedValue(selected)
+    mocks.create.mockResolvedValue({ state: { revision: 2, nodes: [], appliedEvents: [] }, snapshot: baseSnapshot,
+      created: [{ key: "writer", taskId: "writer-task", status: "queued" }, { key: "reviewer", taskId: "reviewer-task", status: "waiting" }],
+      readyTaskIds: ["writer-task"], pendingPlanBudgetAuthority })
+    mocks.write.mockRejectedValueOnce(new Error("root_step_budget_history_invalid"))
+    const fake = client()
+
+    await expect(appendObjectiveTailorWithClient(fake.client, { scope, expectedRevision: 1, candidateRef: selected.candidateRef }))
+      .rejects.toThrow("root_step_budget_history_invalid")
+    expect(mocks.write).toHaveBeenCalledWith(fake.client, expect.objectContaining({ pendingPlanBudgetAuthority }))
+    expect(mocks.closePlanBudget).toHaveBeenCalledWith(fake.client, pendingPlanBudgetAuthority)
   })
 
   it("returns an exact persisted pair replay before candidate or source re-resolution", async () => {

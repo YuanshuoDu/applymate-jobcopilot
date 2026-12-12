@@ -1,4 +1,4 @@
-import type { ModelAdapter, ModelCapabilityProfile } from "@jobcopilot/agent-model"
+import type { HarnessModelRequest, ModelAdapter, ModelCapabilityProfile } from "@jobcopilot/agent-model"
 import type { PolicyRole, RepositoryJsonValue, TenantScope } from "@jobcopilot/agent-protocol"
 import type { StepContext, StepContextSnapshot } from "../context/step-context-builder.js"
 import type { TurnBudgetLimits, TurnUsage } from "../budget.js"
@@ -14,19 +14,21 @@ import { TASK_GRAPH_FINAL_SUMMARY_BINDING, type TaskGraphFinalSummaryBinding } f
 import type { TaskGraphDenialCheckpoint } from "./task-graph-terminal-assessment.js"
 import type { TurnEngineQueryClient } from "./turn-engine-owner-sql.js"
 import type { CognitiveAgendaReceipt } from "./cognitive-agenda-receipt.js"
+import type { RootBudgetWaitContextInput } from "../subagents/root-budget-wait-model-request.js"
+import type { RootTerminalResultsContextInput } from "./root-budget-terminal-result-model-request.js"
 import type { TurnEngineToolExecutor } from "./turn-engine-tool-executor.js"
+import type { RootBudgetWaitStoreApi } from "./root-budget-wait-execution-store.js"
+import type { RootTerminalEvaluationBindingResult, RootTerminalEvaluationModelStartedInput,
+  RootTerminalEvaluationStartInput, RootTerminalEvaluationStartResult } from "./root-budget-terminal-result-store.js"
 export type { TurnEngineToolExecutor } from "./turn-engine-tool-executor.js"
-
 export type TurnEngineItemType = "agent_message" | "reasoning_summary" | "tool_call" | "tool_result" | "question" | "error"
 export type TurnEngineItemPhase = "commentary" | "final_answer" | null
 export type TurnEngineItemStatus = "started" | "streaming" | "completed" | "failed" | "interrupted"
-
 export type TurnEngineStep = {
   readonly id: string
   /** Stored order allocated while holding the Turn row lock. */
   readonly ordinal: number
 }
-
 export type TurnEngineItem = {
   readonly id: string
   readonly revision: number
@@ -83,6 +85,12 @@ export type AtomicTurnNoProgressInput = Readonly<{
   readTaskGraphDenialCheckpoint?: (client?: TurnEngineQueryClient) => Promise<TaskGraphDenialCheckpoint | null>
 }>
 export type AtomicTurnNoProgressResult = { readonly status: "input_changed" } | { readonly status: "no_progress"; readonly finalItemId: string; readonly events: readonly TurnEngineEvent[] }
+
+export type RootTerminalEvaluationStoreApi = Partial<{
+  startRootTerminalEvaluation(input: RootTerminalEvaluationStartInput): Promise<RootTerminalEvaluationStartResult>
+  bindRootTerminalEvaluation(input: { owner: TurnExecutionOwnerFence; stepId: string; context: StepContext; preparedRequest: HarnessModelRequest }): Promise<RootTerminalEvaluationBindingResult>
+  appendRootTerminalEvaluationModelStarted(input: RootTerminalEvaluationModelStartedInput): Promise<{ id: string } | null>
+}>
 
 export type { PersistedToolCallRecovery, ToolCallRecovery, TurnEngineToolCall, TurnEngineToolResult } from "./turn-engine-tool-types.js"
 
@@ -150,8 +158,7 @@ export type TurnEngineStore = {
     terminal?: AtomicTurnCompletionInput
     noProgress?: AtomicTurnNoProgressInput
   }): Promise<void | AtomicTurnCompletionResult | AtomicTurnNoProgressResult>
-} & import("./native-semantic-rejection-ledger.js").NativeSemanticProgressStore & Partial<TurnQuestionStore>
-
+} & import("./native-semantic-rejection-ledger.js").NativeSemanticProgressStore & Partial<TurnQuestionStore> & RootBudgetWaitStoreApi & RootTerminalEvaluationStoreApi
 export type TurnEngineEventSubscriber = (event: TurnEngineEvent) => void | Promise<void>
 
 export type TurnEngineOptions = {
@@ -174,6 +181,8 @@ export type TurnEngineOptions = {
       now?: Date
       steeringMarkerContext?: SteeringMarkerContext
       steeringMarkerState?: { readonly active: readonly SteeringMarkerPayload[] }
+      rootBudgetWait?: RootBudgetWaitContextInput
+      rootTerminalResults?: RootTerminalResultsContextInput
     }): Promise<StepContext>
     /** Validates durable discovery memory for recovered replay Steps without building model context. */
     preflightDiscoveryPersonaMemory?(stepIds: readonly string[]): Promise<void>
@@ -238,6 +247,8 @@ export type TurnEngineResult = {
   readonly stepCount: number
   readonly toolCallCount: number
   readonly waitId?: string
+  /** Distinguishes the server-owned budget wait from model-issued Wait tools. */
+  readonly waitKind?: "root_budget"
   readonly finalItemId?: string
   /** Server-owned projection of the verified final response for completed turns. */
   readonly finalText?: string

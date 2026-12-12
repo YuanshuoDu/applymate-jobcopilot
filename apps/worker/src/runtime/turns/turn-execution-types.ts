@@ -16,10 +16,15 @@ import type {
 } from "./turn-engine-types.js"
 import type { SteeringMarkerContext } from "../context/steering-marker-store.js"
 import type { SteeringMarkerPayload } from "../context/steering-marker.js"
+import type { RootBudgetWaitContextInput } from "../subagents/root-budget-wait-model-request.js"
+import type { RootTerminalResultsContextInput } from "./root-budget-terminal-result-model-request.js"
 import type { NativeSemanticRejectionCount, NativeSemanticRejectionIdentity } from "./native-semantic-rejection-ledger.js"
 import { TASK_GRAPH_FINAL_SUMMARY_BINDING, type TaskGraphFinalSummaryBinding } from "../subagents/task-graph-final-summary-binding.js"
 import type { TaskGraphDenialCheckpoint } from "./task-graph-terminal-assessment.js"
 import type { TurnEngineQueryClient } from "./turn-engine-owner-sql.js"
+import type { RootBudgetWaitExecutionStoreApi } from "./root-budget-wait-execution-store.js"
+import type { RootTerminalEvaluationExecutionBindInput, RootTerminalEvaluationExecutionModelStartedInput,
+  RootTerminalEvaluationExecutionStartInput, RootTerminalEvaluationBindingResult, RootTerminalEvaluationStartResult } from "./root-budget-terminal-result-store.js"
 import { TURN_SCHEDULED_GATE_CHOICE_MAX_QUESTION_BYTES, parseTurnQuestionGateChoiceBinding,
   turnScheduledGateChoiceWaitId, type TurnQuestionGateChoiceBinding, type TurnQuestionGateChoiceKind } from "./turn-question-gate-choice-contract.js"
 import { SCHEDULED_POST_GATE_PLAN_REQUIRED_FEEDBACK } from "../subagents/scheduled-post-gate-contract.js"
@@ -175,6 +180,12 @@ export type TurnExecutionIdentity = ExecutionOwnerFence
 
 type StoreInput<K extends keyof TurnEngineStore> = Omit<Parameters<NonNullable<TurnEngineStore[K]>>[0], "owner"> & { identity: TurnExecutionIdentity }
 
+export type RootTerminalEvaluationExecutionStoreApi = Partial<{
+  startRootTerminalEvaluation(input: RootTerminalEvaluationExecutionStartInput): Promise<RootTerminalEvaluationStartResult>
+  bindRootTerminalEvaluation(input: RootTerminalEvaluationExecutionBindInput): Promise<RootTerminalEvaluationBindingResult>
+  appendRootTerminalEvaluationModelStarted(input: RootTerminalEvaluationExecutionModelStartedInput): Promise<{ id: string } | null>
+}>
+
 export type TurnExecutionStore = {
   startStep(input: StoreInput<"startStep">): Promise<TurnEngineStep>
   updateStep(input: StoreInput<"updateStep">): Promise<void>
@@ -190,7 +201,7 @@ export type TurnExecutionStore = {
   appendEvent(input: StoreInput<"appendEvent">): Promise<{ id: string }>
   appendEvents?(inputs: readonly StoreInput<"appendEvent">[]): Promise<readonly { id: string }[]>
   recordFinalResponse?(input: StoreInput<"recordFinalResponse">): Promise<void | AtomicTurnCompletionResult | AtomicTurnNoProgressResult>
-}
+} & RootBudgetWaitExecutionStoreApi & RootTerminalEvaluationExecutionStoreApi
 
 export type TurnExecutionContextBuilder = {
   build(request: {
@@ -204,6 +215,8 @@ export type TurnExecutionContextBuilder = {
     now: Date
     steeringMarkerContext?: SteeringMarkerContext
     steeringMarkerState?: { readonly active: readonly SteeringMarkerPayload[] }
+    rootBudgetWait?: RootBudgetWaitContextInput
+    rootTerminalResults?: RootTerminalResultsContextInput
   }): Promise<StepContext>
 }
 

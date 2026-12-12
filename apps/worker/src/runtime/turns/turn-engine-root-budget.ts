@@ -3,10 +3,14 @@ import type pg from "pg"
 import { BudgetExceededError } from "../budget.js"
 import type { ExecutionOwnerFence } from "../execution-owner.js"
 import { withRootBudgetTenantSnapshot } from "./turn-engine-root-budget-transaction.js"
+import type { PendingRootTaskGraphPlanBudgetAuthority } from "./root-task-graph-pending-plan-budget.js"
+import { enforceRootReservedStepAndUsageBudgetsWithDependencies, enforceRootStepAndUsageBudgetsWithPurpose,
+  enforceRootStepBudgetWithDependencies, type RootReservedStepPurpose, type RootStepAdmissionDependencies, type RootStepBudgetOwner } from "./turn-engine-root-step-admission.js"
+export type { RootReservedStepPurpose } from "./turn-engine-root-step-admission.js"
+export { enforceRootChildStepCreationBudget } from "./turn-engine-root-step-admission.js"
 
 type QueryClient = Pick<pg.PoolClient, "query">
 type Row = Record<string, unknown>
-type RootStepBudgetOwner = Pick<ExecutionOwnerFence, "kind" | "userId" | "sessionId" | "turnId" | "taskId" | "rootTaskId">
 type BudgetMetric = "maxSteps" | "maxToolCalls"
 type UsageBudgetLimit = "maxInputTokens" | "maxOutputTokens" | "maxCostUsd"
 const DEFAULT_ROOT_MAX_STEPS = 32
@@ -27,7 +31,6 @@ export type CurrentRootBudgetObservation = Readonly<{
   advisoryOnly: true; pointInTime: true; notPermission: true; notReservation: true; notCompletionEvidence: true
   budgets?: CurrentRootBudgetMap
 }>
-
 function rootTaskId(owner: RootStepBudgetOwner): string {
   return owner.kind === "turn" ? owner.taskId : owner.rootTaskId
 }
@@ -189,13 +192,9 @@ export async function readCurrentRootBudget(client: QueryClient, owner: Executio
     return observation
   })
 }
-export async function enforceRootStepBudget(client: QueryClient, owner: RootStepBudgetOwner, requiredSteps: 1 | 2 = 1): Promise<void> {
-  if (requiredSteps !== 1 && requiredSteps !== 2) throw new Error("root_step_budget_required_steps_invalid")
-  const snapshot = await rootSnapshot(client, owner)
-  const limit = rootLimit(rootLimits(snapshot), "maxSteps")
-  if (limit === undefined) return
-  const used = await usageCount(client, owner, "steps")
-  if (used + requiredSteps > limit) throw new BudgetExceededError("steps", limit, used + requiredSteps, used)
+export async function enforceRootStepBudget(client: QueryClient, owner: RootStepBudgetOwner, requiredSteps: 1 | 2 = 1,
+  pendingPlanAuthority?: PendingRootTaskGraphPlanBudgetAuthority): Promise<void> {
+  return enforceRootStepBudgetWithDependencies(client, owner, requiredSteps, pendingPlanAuthority, admissionDependencies)
 }
 
 async function enforceRootUsageBudgetForSnapshot(
@@ -220,14 +219,19 @@ async function enforceRootUsageBudgetForSnapshot(
   }
 }
 
-export async function enforceRootStepAndUsageBudgets(client: QueryClient, owner: ExecutionOwnerFence): Promise<void> {
-  const snapshot = await rootSnapshot(client, owner)
-  const stepLimit = rootLimit(rootLimits(snapshot), "maxSteps")
-  if (stepLimit !== undefined) {
-    const used = await usageCount(client, owner, "steps")
-    if (used + 1 > stepLimit) throw new BudgetExceededError("steps", stepLimit, used + 1, used)
-  }
-  await enforceRootUsageBudgetForSnapshot(client, owner, snapshot)
+export async function enforceRootStepAndUsageBudgets(client: QueryClient, owner: ExecutionOwnerFence): Promise<number | undefined> {
+  return enforceRootStepAndUsageBudgetsWithPurpose(client, owner, undefined, admissionDependencies)
+}
+
+/** Called only by the transaction-owned server-wait Step store. */
+export async function enforceRootReservedStepAndUsageBudgets(
+  client: QueryClient, owner: ExecutionOwnerFence, purpose: RootReservedStepPurpose,
+): Promise<number | undefined> {
+  return enforceRootReservedStepAndUsageBudgetsWithDependencies(client, owner, purpose, admissionDependencies)
+}
+
+const admissionDependencies: RootStepAdmissionDependencies = {
+  rootTaskId, rootSnapshot, rootLimits, rootLimit, usageCount, enforceUsage: enforceRootUsageBudgetForSnapshot,
 }
 
 export async function enforceRootToolCallBudget(client: QueryClient, owner: ExecutionOwnerFence, itemId: string): Promise<void> {

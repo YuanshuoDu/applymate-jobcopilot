@@ -421,6 +421,22 @@ describe("Turn queue processor", () => {
     expect(fake.calls.some(sql => containsSql(sql, 'SET "status" = $5'))).toBe(false)
   })
 
+  it("routes a server Root budget wait only to its dedicated handoff", async () => {
+    const fake = pool()
+    const execute = vi.fn().mockResolvedValue({ status: "waiting_for_dependency", waitId: "wait-root", waitKind: "root_budget" })
+    const genericHandoff = vi.fn().mockResolvedValue(undefined)
+    const rootBudgetHandoff = vi.fn().mockResolvedValue(undefined)
+    const result = await runTurnJob(
+      { data: { turnId: "turn_1", sessionId: "session_1", ownerId: "owner_1" }, attemptsMade: 0 },
+      { pool: fake.pool, execute, waitHandoff: genericHandoff, rootBudgetWaitHandoff: rootBudgetHandoff,
+        now: () => new Date("2026-09-01T00:00:30.000Z") },
+    )
+    expect(result).toEqual({ status: "waiting_for_dependency", waitId: "wait-root", waitKind: "root_budget" })
+    expect(rootBudgetHandoff).toHaveBeenCalledWith(expect.objectContaining({ waitId: "wait-root", lease }))
+    expect(genericHandoff).not.toHaveBeenCalled()
+    expect(fake.calls.some(sql => containsSql(sql, 'SET "status" = $5'))).toBe(false)
+  })
+
   it("records malformed payloads and never calls the executor", async () => {
     const fake = pool()
     const execute = vi.fn()

@@ -2,7 +2,9 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 import type pg from "pg"
 
 const expiryRecovery = vi.hoisted(() => ({ recoverExpired: vi.fn(async (): Promise<unknown[]> => []) }))
+const rootWaitResume = vi.hoisted(() => ({ resume: vi.fn(async (): Promise<"none" | "waiting" | "queued"> => "none") }))
 vi.mock("../subagents/pg-store-expiry-recovery.js", () => ({ recoverExpired: expiryRecovery.recoverExpired }))
+vi.mock("./root-budget-wait-session-resume.js", () => ({ resumeRootBudgetWaitSession: rootWaitResume.resume }))
 
 import { reconcileSessionPause, resumeSession } from "./pause-coordinator.js"
 
@@ -82,6 +84,8 @@ describe("session pause coordinator", () => {
   beforeEach(() => {
     expiryRecovery.recoverExpired.mockReset()
     expiryRecovery.recoverExpired.mockResolvedValue([])
+    rootWaitResume.resume.mockReset()
+    rootWaitResume.resume.mockResolvedValue("none")
   })
 
   it("consumes the API user request and writes only Worker pause outcome events after Session/Turn locks", async () => {
@@ -260,6 +264,29 @@ describe("session pause coordinator", () => {
     expect(fake.events.filter(event => event.type === "session.resumed")).toHaveLength(1)
     expect(resumedOutboxes(fake.outboxes)).toHaveLength(1)
     expect(fake.outboxes.find(item => item.topic === "agent.turn.dispatch")).toMatchObject({ idempotencyKey: `turn-dispatch:${input.turnId}`, payload: { turnId: input.turnId, ownerId: `resume:${resumeEvent.id}` } })
+  })
+
+  it("resumes child work while a Root-owned server wait stays parked without dispatching the Root Turn", async () => {
+    rootWaitResume.resume.mockResolvedValueOnce("waiting")
+    const fake = fixture({ sessionStatus: "resuming", withResume: true, turnStatus: "waiting_for_dependency", rootTaskId: "root-1" })
+    await expect(resumeSession(fake.pool, input)).resolves.toEqual({ status: "waiting_for_dependency", sessionStatus: "running", dispatched: false })
+    expect(rootWaitResume.resume).toHaveBeenCalledWith(fake.client, {
+      userId: input.userId, sessionId: input.sessionId, turnId: input.turnId, rootTaskId: "root-1", now: input.now,
+    })
+    expect(fake.getTurnStatus()).toBe("waiting_for_dependency")
+    expect(fake.outboxes.some(item => item.topic === "agent.turn.dispatch")).toBe(false)
+    expect(fake.events.filter(event => event.type === "session.resumed")).toHaveLength(1)
+    expect(resumedOutboxes(fake.outboxes)).toHaveLength(1)
+  })
+
+  it("lets the exact server-wait helper own Root requeue and records one Session resume", async () => {
+    rootWaitResume.resume.mockResolvedValueOnce("queued")
+    const fake = fixture({ sessionStatus: "resuming", withResume: true, turnStatus: "waiting_for_dependency", rootTaskId: "root-1" })
+    await expect(resumeSession(fake.pool, input)).resolves.toEqual({ status: "queued", sessionStatus: "running", dispatched: true })
+    expect(fake.events.filter(event => event.type === "session.resumed")).toHaveLength(1)
+    expect(resumedOutboxes(fake.outboxes)).toHaveLength(1)
+    expect(fake.outboxes.some(item => item.topic === "agent.turn.dispatch")).toBe(false)
+    expect(fake.calls.some(call => call.sql.includes('UPDATE "agent_turns" SET "status" = \'queued\''))).toBe(false)
   })
 
   it.each(["waiting_for_dependency", "queued"])("redispatches the same Turn after a dependency wait is ready (%s)", async turnStatus => {

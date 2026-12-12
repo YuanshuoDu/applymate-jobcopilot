@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto"
 
 import { signalWasInterrupted } from "../interrupt/registry.js"
 import type { FinalResponse } from "../finalizer.js"
-import { toRepositoryJson, type JobSourceProofCompletion, type TurnEngineItemPhase, type TurnEngineItemStatus, type TurnEngineItemType } from "./turn-engine-types.js"
+import { toRepositoryJson, type JobSourceProofCompletion, type TurnEngineEventInput, type TurnEngineItemPhase, type TurnEngineItemStatus, type TurnEngineItemType } from "./turn-engine-types.js"
 import { executionId, executionKey, type ExecutionItemHandle, type TurnExecutionOptions } from "./turn-execution-types.js"
 import type { TurnEngineStep, TurnEngineToolCall, TurnEngineToolResult } from "./turn-engine-types.js"
 import type { ChildWaitClaimRecovery } from "../subagents/child-durable-wait-replay.js"
@@ -28,14 +28,15 @@ export class TurnExecutionEventWriter {
   constructor(private readonly options: TurnExecutionOptions) { this.key = executionKey(options.identity) }
 
   seedCausationId(id: string): void { if (!id.trim()) throw new Error("event_causation_id_invalid"); this.causationId = id }
+  currentCausationId(): string | null { return this.causationId }
 
-  async append(type: string, correlationId: string, itemId: string | null, payload: unknown, key: string): Promise<string> {
+  async append(type: string, correlationId: string, itemId: string | null, payload: unknown, key: string, persist?: (event: Omit<TurnEngineEventInput, "owner">) => Promise<{ id: string }>): Promise<string> {
     const id = this.id(`event:${key}`)
     const causationId = this.causationId
     const mappedType = this.options.lifecycle?.mapEventType?.(type) ?? ownerEventType(this.options.identity.kind, type)
     const safePayload = type === "item.completed" ? projectWaitCallCompletionPayload(payload, itemId) : toRepositoryJson(payload)
-    const event = await this.options.store.appendEvent({ identity: this.options.identity, id, itemId, type: mappedType, correlationId, causationId,
-      idempotencyKey: `${this.key}:event:${key}`, payload: safePayload })
+    const eventInput = { id, itemId, type: mappedType, correlationId, causationId, idempotencyKey: `${this.key}:event:${key}`, payload: safePayload }
+    const event = await (persist ? persist(eventInput) : this.options.store.appendEvent({ identity: this.options.identity, ...eventInput }))
     this.causationId = event.id
     await this.notify({ id: event.id, type: mappedType, itemId, correlationId, causationId, payload: safePayload })
     return event.id

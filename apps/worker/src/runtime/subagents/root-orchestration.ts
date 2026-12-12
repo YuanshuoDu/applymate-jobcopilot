@@ -3,6 +3,7 @@ import { AgentTreeManager } from "./manager.js"
 import { ROLE_RESULT_SCHEMA } from "./role-results.js"
 import { roleContract, type MigratedRole } from "./scout-analyst-contracts.js"
 import type { SubagentTaskRecord, SubagentTaskSpec } from "./types.js"
+import { rootChildSharedStepBudgetEnabled } from "../turns/turn-engine-root-step-reservations.js"
 
 export type RootRoleSpawnInput = {
   readonly userId: string
@@ -35,6 +36,7 @@ export async function spawnScoutAnalystAndWait(
   dispatch: RootTaskDispatcher,
   options: { readonly stepId: string; readonly timeoutMs: number; readonly idempotencyKey: string },
 ): Promise<ScoutAnalystSpawnResult> {
+  if (rootChildSharedStepBudgetEnabled()) throw new Error("root_step_budget_task_graph_authority_required")
   if (!input.parentTaskId.trim()) throw new Error("Root orchestration requires the runtime-owned parent task")
   const atomic = typeof manager.supportsAtomicSpawn === "function" && manager.supportsAtomicSpawn()
   const spawned = await Promise.allSettled([

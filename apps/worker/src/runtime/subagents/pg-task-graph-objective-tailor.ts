@@ -5,6 +5,7 @@ import { assertPlanningRootHasNoUnresolvedSteering } from "./pg-store-create.js"
 import { createGraphTasks } from "./task-graph-pg-create.js"
 import { requireTaskGraphContinuationBudget, hasPersistedPlanReceipt } from "./pg-task-graph-command-port-schedule.js"
 import { writePlanReceipt } from "./task-graph-pg-events.js"
+import { closePendingRootTaskGraphPlanBudget } from "../turns/root-task-graph-pending-plan-budget.js"
 import { lockTaskGraphScope, loadTaskGraph, type GraphParent, type LoadedGraph } from "./task-graph-pg-state.js"
 import { isExactObjectiveTaskGraphIntent, objectiveTailorNodeKeysForCandidate, objectiveTailorPlan } from "./objective-task-graph-child-authority.js"
 import { buildObjectiveTailorCandidateCatalog, resolveObjectiveTailorCandidate, type ObjectiveTailorCandidateCatalog } from "./objective-tailor-candidate.js"
@@ -81,10 +82,13 @@ export async function appendObjectiveTailorWithClient(client: Queryable, input: 
   const scheduleInput = { scope, proposal: plan.proposal, templates: plan.templates, verificationRequirements: requirements }
   const created = await createGraphTasks(client, scheduleInput, parent, withProvenance.state,
     new Map(withProvenance.snapshot.nodes.map(node => [node.key, node.taskId])), withProvenance, undefined, true, undefined, true)
-  const snapshot = pinnedCriteria ? parseTaskGraphSnapshot({ ...created.snapshot, rootSuccessCriteria: pinnedCriteria }) : created.snapshot
-  const receipt: TaskGraphScheduleReceipt = { status: "accepted", revision: created.state.revision, nodes: created.created, readyTaskIds: created.readyTaskIds }
-  await writePlanReceipt(client, { scope, state: created.state, snapshot, expectedRevision, now: new Date(), idempotencyKey: key, fingerprint, receipt })
-  return receipt
+  try {
+    const snapshot = pinnedCriteria ? parseTaskGraphSnapshot({ ...created.snapshot, rootSuccessCriteria: pinnedCriteria }) : created.snapshot
+    const receipt: TaskGraphScheduleReceipt = { status: "accepted", revision: created.state.revision, nodes: created.created, readyTaskIds: created.readyTaskIds }
+    await writePlanReceipt(client, { scope, state: created.state, snapshot, expectedRevision, now: new Date(), idempotencyKey: key, fingerprint, receipt,
+      pendingPlanBudgetAuthority: created.pendingPlanBudgetAuthority })
+    return receipt
+  } finally { closePendingRootTaskGraphPlanBudget(client, created.pendingPlanBudgetAuthority) }
 }
 
 async function readObjectiveRequirements(client: Queryable, scope: TaskGraphReadScope, stepId?: string) {

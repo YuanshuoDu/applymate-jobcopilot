@@ -7,6 +7,8 @@ import type { SteeringMarkerPayload } from "./steering-marker.js"
 import { checkpointWithInputs, ensureTurnInputs as ensureTurnInputsImpl, loadStepSteeringContext, mergeDurableRootContextInput, pendingInputBlocks, requireNonEmptyId, rootInputTextMatchesGoal, safeTaskGraphRevision, stepSteeringMarkerControl } from "./step-context-support.js"
 import type { HydrationScope } from "./steering-reconciliation-context.js"
 import type { TurnQuestionPlanningSummary } from "../turns/turn-question-planning-contract.js"
+import { rootBudgetWaitContextBlock, type RootBudgetWaitContextInput } from "../subagents/root-budget-wait-model-request.js"
+import { rootTerminalResultsContextBlock, type RootTerminalResultsContextInput } from "../turns/root-budget-terminal-result-model-request.js"
 import { planningClarificationContext, type PlanningClarificationHistoryPair } from "./planning-clarification-context.js"
 import { rootTaskGoalCriteriaBlocks } from "./root-task-goal-criteria-context.js"
 import { analystCoverageForClaim, withAnalystCoverageObservation } from "./task-graph-analyst-coverage-context.js"
@@ -156,6 +158,10 @@ export type StepContextRequest = {
   readonly taskId?: string
   readonly steeringMarkerContext?: SteeringMarkerContext
   readonly steeringMarkerState?: { readonly active: readonly SteeringMarkerPayload[] }
+  /** Private, strict server-owned Root dependency projection; never an AgentInput. */
+  readonly rootBudgetWait?: RootBudgetWaitContextInput
+  /** Private, bounded all-terminal TaskGraph projection; never an AgentInput. */
+  readonly rootTerminalResults?: RootTerminalResultsContextInput
 }
 
 export class StepContextBuilder {
@@ -227,6 +233,16 @@ export class StepContextBuilder {
     for (const reference of [...request.snapshot.businessRefs].sort((left, right) => left.kind.localeCompare(right.kind) || left.id.localeCompare(right.id))) blocks.push(block("business", "data", referenceTrust(reference.kind), "business_reference", `business:${reference.kind}:${reference.id}`, referenceContent(reference)))
     const observations = withAnalystCoverageObservation(request, claimed, nextCheckpoint, steering.hasUnresolvedConsumedSteer)
     for (const observation of observations) blocks.push(block("tool_observation", "data", "external_untrusted", observation.id.startsWith("snapshot-working-state:") ? "context_snapshot_working_state" : "tool_or_subagent", `observation:${observation.id}`, observation.content))
+    if (request.rootBudgetWait) {
+      const waitBlock = rootBudgetWaitContextBlock(request.rootBudgetWait)
+      if (!waitBlock) throw new InputClaimStoreError("store_conflict", "Root budget wait context could not be verified")
+      blocks.push(waitBlock)
+    }
+    if (request.rootTerminalResults) {
+      const terminalBlock = rootTerminalResultsContextBlock(request.rootTerminalResults)
+      if (!terminalBlock) throw new InputClaimStoreError("store_conflict", "Root terminal result context could not be verified")
+      blocks.push(terminalBlock)
+    }
     for (const input of renderInputs) {
       const duplicateRootText = rootInputTextMatchesGoal(input, request.rootContextInputId ?? request.rootInputId, request.snapshot.goal?.content)
       const pending = await pendingInputBlocks(input, this.ownerFence, request.scope, block, message => new ContextOwnershipError("reference_owner_mismatch", message))
