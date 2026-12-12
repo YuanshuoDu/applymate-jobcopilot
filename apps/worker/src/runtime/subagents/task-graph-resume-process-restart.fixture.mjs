@@ -1,11 +1,14 @@
 import { errorMonitor } from "node:events"
 import { Buffer } from "node:buffer"
+import { writeSync } from "node:fs"
 import { isDeepStrictEqual } from "node:util"
 import { Queue, Worker } from "bullmq"
 import { Pool } from "pg"
 import { createCanonicalTurnRuntime } from "../canonical-turn-runtime.ts"
 import { loadCanonicalTurnState } from "../canonical-turn-state.ts"
 import { createPgTurnEngineStore } from "../turns/turn-engine-store.ts"
+import { TurnExecutionEventWriter } from "../turns/turn-execution-events.js"
+import { inspectAgendaContextBinding, readAgendaContextBindingDigest } from "../turns/turn-agenda-context-binding.ts"
 import { createPgTaskGraphCommandPort } from "./pg-task-graph-command-port.ts"
 import { ROLE_RESULT_SCHEMA } from "./role-results.ts"
 import { createProductionChildExecutor } from "./production-child-runtime.ts"
@@ -101,6 +104,39 @@ let successiveRootLease = null
 let successiveRootProviderRequests = 0
 const queuedCommands = []
 const commandWaiters = new Map()
+const OBJECTIVE_CONTEXT_FINGERPRINT_SCHEMA = "p3.objective-agenda-context-fingerprint.v1"
+const OBJECTIVE_CONTEXT_FINGERPRINT_FIELDS = Object.freeze([
+  "schemaVersion", "sessionId", "turnId", "stepId", "inputThroughSequence", "consumedInputIds", "blocks",
+  "canonicalJson", "taskGraphRevision", "hasUnresolvedConsumedSteer", "planningClarifications", "steeringMarkerControl",
+])
+const objectiveContextFingerprintSteps = new Set()
+const originalBindAgendaStepContext = TurnExecutionEventWriter.prototype.bindAgendaStepContext
+function writePrivateObjectiveDiagnostic(value) {
+  try { writeSync(3, value + "\n") } catch { /* Missing diagnostic pipe leaves the comparison unavailable. */ }
+}
+TurnExecutionEventWriter.prototype.bindAgendaStepContext = function(context, enabled) {
+  originalBindAgendaStepContext.call(this, context, enabled)
+  if (ids.captureObjectiveContextFingerprint !== true || mode !== "resume-discovery" || enabled !== true) return
+  const identity = record(this.options?.identity), source = record(context)
+  if (!identity || identity.kind !== "turn" || identity.turnId !== ids.turnId || identity.taskId !== ids.rootTaskId
+    || identity.rootTaskId !== ids.rootTaskId || !source || source.turnId !== ids.turnId
+    || typeof source.stepId !== "string" || objectiveContextFingerprintSteps.has(source.stepId)) return
+  objectiveContextFingerprintSteps.add(source.stepId)
+  const phase = ids.boundedV1ObjectiveResume === true ? "worker_three" : "worker_two"
+  try {
+    const fields = Object.fromEntries(OBJECTIVE_CONTEXT_FINGERPRINT_FIELDS.map(key => {
+      const present = Object.hasOwn(source, key)
+      let value = source[key]
+      if (key === "inputThroughSequence" && typeof value === "bigint") value = value.toString()
+      return [key, hashArtifactContent(present ? { present: true, value } : { present: false })]
+    }))
+    writePrivateObjectiveDiagnostic(JSON.stringify({ schemaVersion: OBJECTIVE_CONTEXT_FINGERPRINT_SCHEMA,
+      phase, fields, unlistedFieldPresent: Object.keys(source).some(key => !OBJECTIVE_CONTEXT_FINGERPRINT_FIELDS.includes(key)) }))
+  } catch {
+    writePrivateObjectiveDiagnostic(JSON.stringify({ schemaVersion: OBJECTIVE_CONTEXT_FINGERPRINT_SCHEMA,
+      phase, available: false }))
+  }
+}
 process.stdin.setEncoding("utf8")
 function onStdinData(chunk) {
   stdinBuffer += chunk
@@ -211,6 +247,16 @@ const ARCHIVED_WAIT_PROGRESS_PHASES = new Set([
   "child_finish_failed", "child_finished", "child_pending", "wait_call_emitted", "model_stream_failed",
 ])
 const ARCHIVED_WAIT_ERROR_KINDS = new Set(["none", "error", "type_error", "range_error", "syntax_error", "non_error"])
+const MODEL_START_FAILURE_CODES = new Set([
+  "agenda_context_model_start_scope_invalid", "agenda_context_model_start_receipt_missing",
+  "committed_agenda_model_start_invalid", "pre_agenda_commit_unconfirmed", "session_pause_requested",
+])
+const MODEL_START_FAILURE_MESSAGES = new Map([
+  ["agenda_context_model_start_scope_invalid", "agenda_context_model_start_scope_invalid"],
+  ["agenda_context_model_start_receipt_missing", "agenda_context_model_start_receipt_missing"],
+  ["committed_agenda_model_start_invalid", "committed_agenda_model_start_invalid"],
+  ["pre_agenda_commit_unconfirmed", "pre_agenda_commit_unconfirmed"],
+])
 function archivedWaitFailureKind(error) {
   try {
     if (error instanceof TypeError) return "type_error"
@@ -220,6 +266,92 @@ function archivedWaitFailureKind(error) {
   } catch {
     return "non_error"
   }
+}
+function objectiveModelStartFailure(error) {
+  const code = record(error)?.code
+  const message = error instanceof Error ? error.message : ""
+  const knownCode = MODEL_START_FAILURE_CODES.has(code) ? code : MODEL_START_FAILURE_MESSAGES.get(message)
+  const sqlState = typeof code === "string" && /^[0-9A-Z]{5}$/.test(code) ? code : null
+  return { failure: knownCode ?? safeFailureCategory(error), sqlState }
+}
+async function objectiveAgendaContextBindingDiagnostic(pool, input) {
+  const binding = inspectAgendaContextBinding(input)
+  if (!binding || typeof input?.causationId !== "string") {
+    return { available: false, receiptPresent: false, contextDigestMatchesCurrent: false }
+  }
+  let client
+  let transactionOpen = false
+  try {
+    client = await pool.connect()
+    await client.query("BEGIN")
+    transactionOpen = true
+    await client.query("SELECT set_config($1, $2, true)", ["app.user_id", binding.scope.userId])
+    const storedDigest = await readAgendaContextBindingDigest(client, binding.scope, binding.scope.stepId, input.causationId)
+    await client.query("COMMIT")
+    transactionOpen = false
+    return { available: true, receiptPresent: typeof storedDigest === "string", contextDigestMatchesCurrent: storedDigest === binding.digest }
+  } catch {
+    if (client && transactionOpen) await client.query("ROLLBACK").catch(() => undefined)
+    return { available: false, receiptPresent: false, contextDigestMatchesCurrent: false }
+  } finally { client?.release() }
+}
+async function inspectObjectiveModelStartInput(pool, input, ids, workerLeaseOwnerIds) {
+  if (input?.type !== "model.started") return { admitted: false, reason: "not_model_started" }
+  const owner = record(input?.owner), payload = record(input?.payload)
+  const stepId = input?.correlationId
+  if (typeof ids.rootTaskId !== "string" || owner.kind !== "turn" || owner.userId !== ids.userId
+    || owner.sessionId !== ids.sessionId || owner.turnId !== ids.turnId || owner.taskId !== ids.rootTaskId
+    || owner.rootTaskId !== ids.rootTaskId) return { admitted: false, reason: "event_scope" }
+  const ownerMatchesExpected = Array.isArray(workerLeaseOwnerIds) && workerLeaseOwnerIds.includes(owner.ownerId)
+  const leaseVersionValid = Number.isSafeInteger(owner.leaseVersion) && owner.leaseVersion > 0
+  const leaseExpiryValid = owner.leaseExpiresAt instanceof Date && Number.isFinite(owner.leaseExpiresAt.getTime())
+  if (!ownerMatchesExpected || !leaseVersionValid || !leaseExpiryValid) {
+    return { admitted: false, reason: "event_lease", ownerMatchesExpected, leaseVersionValid, leaseExpiryValid }
+  }
+  if (typeof stepId !== "string" || stepId.trim() !== stepId || stepId.length === 0
+    || input.idempotencyKey !== `turn:${ids.turnId}:event:model-started:${stepId}` || input.itemId !== null
+    || typeof input.causationId !== "string" || input.causationId.trim() !== input.causationId
+    || input.causationId.length === 0 || input.actor !== undefined) {
+    return { admitted: false, reason: "event_identity" }
+  }
+  if (Object.keys(payload).sort().join(",") !== "model,provider,taskId" || payload.taskId !== ids.rootTaskId
+    || typeof payload.model !== "string" || payload.model.length === 0
+    || typeof payload.provider !== "string" || payload.provider.length === 0) {
+    return { admitted: false, reason: "event_payload" }
+  }
+  try {
+    const result = await pool.query(`SELECT
+      EXISTS (SELECT 1 FROM "agent_steps" AS step
+      JOIN "agent_turns" AS turn ON turn."id"=step."turnId" AND turn."sessionId"=step."sessionId"
+        AND turn."rootTaskId"=step."taskId"
+      JOIN "agent_sessions" AS session ON session."id"=turn."sessionId" AND session."userId"=turn."userId"
+      WHERE step."id"=$1 AND step."sessionId"=$2 AND step."turnId"=$3 AND step."taskId"=$4
+        AND step."status"='streaming' AND step."completedAt" IS NULL
+        AND turn."userId"=$5 AND session."userId"=$5) AS "stepValid",
+      EXISTS (SELECT 1 FROM "agent_turns" AS turn
+        JOIN "agent_sessions" AS session ON session."id"=turn."sessionId" AND session."userId"=turn."userId"
+        WHERE turn."id"=$3 AND turn."sessionId"=$2 AND turn."userId"=$5 AND turn."rootTaskId"=$4
+          AND turn."status"='in_progress' AND turn."leaseOwnerId"=$6 AND turn."leaseVersion"=$7
+          AND turn."leaseExpiresAt"=$8 AND turn."leaseExpiresAt">clock_timestamp()) AS "leaseValid",
+      EXISTS (SELECT 1 FROM "agent_events" AS agenda WHERE agenda."sessionId"=$2
+        AND agenda."turnId"=$3 AND agenda."taskId"=$4 AND agenda."correlationId"=$1
+        AND agenda."idempotencyKey"=('turn:' || $3 || ':event:cognitive.agenda:' || $1)
+        AND agenda."type"='cognitive.agenda' AND agenda."actor"='orchestrator' AND agenda."itemId" IS NULL
+        AND agenda."payload"->>'schemaVersion' IN ('agent-harness.cognitive-agenda-receipt.v1','agent-harness.cognitive-agenda-receipt.v2')
+        AND agenda."payload"->>'sessionId'=$2 AND agenda."payload"->>'turnId'=$3
+        AND agenda."payload"->>'taskId'=$4 AND agenda."payload"->>'stepId'=$1) AS "agendaValid",
+      NOT EXISTS (SELECT 1 FROM "agent_events" AS started WHERE started."sessionId"=$2
+        AND started."turnId"=$3 AND started."taskId"=$4 AND started."type"='model.started'
+        AND started."correlationId"=$1) AS "noPriorModelStart"`,
+    [stepId, owner.sessionId, owner.turnId, owner.rootTaskId, owner.userId, owner.ownerId, owner.leaseVersion, owner.leaseExpiresAt])
+    const row = result.rows.length === 1 ? result.rows[0] : null
+    if (!row) return { admitted: false, reason: "query_result" }
+    if (row.stepValid !== true) return { admitted: false, reason: "step_not_active" }
+    if (row.leaseValid !== true) return { admitted: false, reason: "lease_not_current" }
+    if (row.agendaValid !== true) return { admitted: false, reason: "agenda_missing" }
+    if (row.noPriorModelStart !== true) return { admitted: false, reason: "model_start_exists" }
+    return { admitted: true, reason: "admitted" }
+  } catch { return { admitted: false, reason: "query_error" } }
 }
 function archivedWaitProgress(phase, progress = 0, errorKind = "none") {
   const safePhase = ARCHIVED_WAIT_PROGRESS_PHASES.has(phase) ? phase : "other"
@@ -1673,9 +1805,10 @@ async function startRuntime(workerOwnerId, resume, manager) {
     },
   })
 }
-async function startDiscoveryRuntime(workerOwnerId, resume) {
+async function startDiscoveryRuntime(workerOwnerId, resume, workerLeaseOwnerIds = [workerOwnerId]) {
   let waitOutcomeCheckpointUsed = false
   let modelStartBarrierUsed = false
+  let modelStartGateDiagnosticUsed = false
   let objectiveModelStreamCount = 0
   const stateLoader = resume && mode === "resume-discovery" && ids.checkpointAfterWaitConsume === true
     ? async (statePool, lease, now, loaderOptions) => {
@@ -1690,17 +1823,45 @@ async function startDiscoveryRuntime(workerOwnerId, resume) {
     : undefined
   const turnEngineStoreFactory = resume && mode === "resume-discovery" && ids.holdRootBeforeModelStart === true
     ? (storePool, terminalGuard) => {
+      say("P3_DISCOVERY_MODEL_START_GATE_ACTIVE")
       const store = createPgTurnEngineStore(storePool, terminalGuard)
       return {
         ...store,
         async appendEvent(input, proof) {
-          if (!modelStartBarrierUsed && input?.type === "model.started" && input.owner?.kind === "turn"
-            && input.owner.turnId === ids.turnId) {
+          const gate = await inspectObjectiveModelStartInput(storePool, input, ids, workerLeaseOwnerIds)
+          const owner = record(input?.owner), payload = record(input?.payload)
+          const rootModelStartCandidate = input?.type === "model.started"
+            && (owner.taskId === ids.rootTaskId || owner.rootTaskId === ids.rootTaskId || payload.taskId === ids.rootTaskId)
+          if (!modelStartGateDiagnosticUsed && rootModelStartCandidate && !gate.admitted) {
+            modelStartGateDiagnosticUsed = true
+            say("P3_DISCOVERY_MODEL_START_GATE_REJECTED " + JSON.stringify({ reason: gate.reason,
+              ownerMatchesExpected: gate.ownerMatchesExpected === true, leaseVersionValid: gate.leaseVersionValid === true,
+              leaseExpiryValid: gate.leaseExpiryValid === true }))
+          }
+          if (!modelStartBarrierUsed && gate.admitted) {
             modelStartBarrierUsed = true
             say("P3_DISCOVERY_ROOT_BEFORE_MODEL_START " + JSON.stringify({ modelStartedPersisted: false }))
             await waitForCommand("continue-before-model-start")
+            say("P3_OBJECTIVE_MODEL_START_CONTINUED")
           }
-          return store.appendEvent(input, proof)
+          let result
+          try { result = await store.appendEvent(input, proof) }
+          catch (error) {
+            if (gate.admitted) {
+              try {
+                const failure = objectiveModelStartFailure(error)
+                const contextBinding = failure.failure === "agenda_context_model_start_receipt_missing"
+                  ? await objectiveAgendaContextBindingDiagnostic(storePool, input)
+                  : { available: false, receiptPresent: false, contextDigestMatchesCurrent: false }
+                say("P3_OBJECTIVE_MODEL_START_APPEND_REJECTED " + JSON.stringify({ ...failure, contextBinding }))
+              } catch {}
+            }
+            throw error
+          }
+          if (gate.admitted) {
+            say("P3_OBJECTIVE_MODEL_START_PERSISTED")
+          }
+          return result
         },
       }
     }
@@ -1753,6 +1914,28 @@ async function startDiscoveryRuntime(workerOwnerId, resume) {
               waitEvidence: restoredWaitEvidenceFromRequest(request),
             }))
             throw new Error("p3_discovery_restored_scout_not_completed")
+          }
+          if (ids.boundedV1ObjectiveResume === true) {
+            if (ids.objectiveStart !== true || typeof ids.boundedV1ObjectiveWaitId !== "string"
+              || analyst || nodes.length !== 1 || scout.key !== "scout") {
+              throw new Error("p3_bounded_v1_objective_graph_invalid")
+            }
+            checkingArchivedScoutWait = true
+            let archivedScoutWait
+            try {
+              archivedScoutWait = waitOutcomeFromRequest(request, outcome => outcome.status === "ready"
+                && outcome.waitId === ids.boundedV1ObjectiveWaitId
+                && Array.isArray(outcome.targetTaskIds) && outcome.targetTaskIds.length === 1
+                && outcome.targetTaskIds[0] === scout.taskId
+                && Array.isArray(outcome.matchedTaskIds) && outcome.matchedTaskIds.length === 1
+                && outcome.matchedTaskIds[0] === scout.taskId
+                && outcome.tasks.length === 1 && record(outcome.tasks[0])?.taskId === scout.taskId
+                && record(outcome.tasks[0])?.role === "scout" && record(outcome.tasks[0])?.status === "completed")
+            } finally { checkingArchivedScoutWait = false }
+            assertPassedVerificationReport(record(archivedScoutWait.tasks[0])?.verificationReport, "candidate-count")
+            say("P3_BOUNDED_V1_OBJECTIVE_FINAL_CANDIDATE")
+            yield { type: "text_delta", text: JSON.stringify({ schemaVersion: "agent-harness.v2.final", response: "p3-process-restart-bounded-v1-witness" }) }
+            yield { type: "completed", finishReason: "stop" }; return
           }
           if (!analyst) {
             checkingArchivedScoutWait = true
@@ -2892,7 +3075,8 @@ async function runDiscoveryFirstWorker() {
 async function runDiscoverySecondWorker() {
   assertNoPrivateArtifactFixtureData(ids)
   const ownerId = "p3-process-restart-discovery-worker-" + process.pid
-  const runtime = await startDiscoveryRuntime(ownerId, true)
+  const waitResolverOwnerId = "p3-process-restart-discovery-wait-resolver-" + process.pid
+  const runtime = await startDiscoveryRuntime(ownerId, true, [ownerId, waitResolverOwnerId])
   const { createProductionChildExecutor } = await import("./production-child-runtime.ts")
   const historyModule = ids.scoutHistoryWitness === true
     ? await import("./task-graph-scout-history-restart.fixture-support.mjs") : undefined
@@ -3060,7 +3244,7 @@ async function runDiscoverySecondWorker() {
     }
   }
   bootstrap = await createProductionWorkerBootstrap({ pool, runtime, ownerId, turnRecoveryIntervalMs: 10,
-    waitResolver: { intervalMs: 10, ownerId: "p3-process-restart-discovery-wait-resolver-" + process.pid },
+    waitResolver: { intervalMs: 10, ownerId: waitResolverOwnerId },
     subagents: { intervalMs: 10, async execute({ lease }) {
       say("P3_DISCOVERY_CHILD_STARTED " + lease.id + " " + lease.role)
       const outcome = await executeChild({ lease })

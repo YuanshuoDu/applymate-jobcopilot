@@ -1527,6 +1527,77 @@ jobs:
           }
           console.log("Verified the exact ObjectiveStart pre-model restart case passed.")
           NODE
+      - name: Verify bounded-v1 ObjectiveStart restart if the broad TaskGraph suite did not pass
+        if: ${{ always() && !cancelled() && steps.worker_integration_build.outcome == 'success' && (steps.task_graph_resume_broad.outcome == 'skipped' || steps.task_graph_resume_broad.outcome == 'failure') }}
+        env:
+          CI: "true"
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          AGENT_RUNTIME_PG_TEST_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          AGENT_RUNTIME_PG_TEST_DISPOSABLE: "true"
+          AGENT_RUNTIME_PG_TEST_REQUIRED: "true"
+          AGENT_TURN_REDIS_TEST_URL: redis://127.0.0.1:6379/15
+          AGENT_TURN_REDIS_TEST_DISPOSABLE: "true"
+          REDIS_URL: redis://127.0.0.1:6379/15
+          RESULT_PATH: ${{ runner.temp }}/bounded-v1-objective-restart-vitest.json
+        shell: bash
+        run: |
+          set -euo pipefail
+          readonly EXPECTED_PG_URL=postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          readonly EXPECTED_REDIS_URL=redis://127.0.0.1:6379/15
+          test "$CI" = "true"
+          test "$DATABASE_URL" = "$EXPECTED_PG_URL"
+          test "$AGENT_RUNTIME_PG_TEST_URL" = "$EXPECTED_PG_URL"
+          test "$AGENT_RUNTIME_PG_TEST_DISPOSABLE" = "true"
+          test "$AGENT_RUNTIME_PG_TEST_REQUIRED" = "true"
+          test "$AGENT_TURN_REDIS_TEST_URL" = "$EXPECTED_REDIS_URL"
+          test "$AGENT_TURN_REDIS_TEST_DISPOSABLE" = "true"
+          test "$REDIS_URL" = "$EXPECTED_REDIS_URL"
+          test ! -e "$RESULT_PATH"
+          TEST_PATTERN='replays a bounded-v1 ObjectiveStart Step without allocating after the final budget slot$'
+          pnpm --filter @jobcopilot/worker exec vitest run --no-file-parallelism \
+            src/runtime/subagents/task-graph-resume-pg.integration.test.ts \
+            --testNamePattern="$TEST_PATTERN" --reporter=default --reporter=json --outputFile.json="$RESULT_PATH"
+          node - "$RESULT_PATH" <<'NODE'
+          const { readFileSync } = require("node:fs")
+          const { basename } = require("node:path")
+          const expected = "replays a bounded-v1 ObjectiveStart Step without allocating after the final budget slot"
+          const exactBoundedV1ObjectivePassed = report => {
+            const suites = Array.isArray(report?.testResults) ? report.testResults : []
+            const suite = suites[0]
+            const tests = Array.isArray(suite?.assertionResults) ? suite.assertionResults : []
+            const selected = tests.filter(test => test?.title === expected)
+            const executed = tests.filter(test => test?.status === "passed" || test?.status === "failed")
+            const skippedSelected = selected.filter(test => ["pending", "skipped", "todo"].includes(test?.status))
+            // Name-filtered sibling cases may be pending; this exact acceptance must execute and pass once.
+            return report?.success === true && suites.length === 1 && suite?.status === "passed"
+              && basename(suite.name ?? "") === "task-graph-resume-pg.integration.test.ts"
+              && report.numPassedTests === 1 && report.numFailedTests === 0
+              && selected.length === 1 && selected[0]?.status === "passed" && skippedSelected.length === 0 && executed.length === 1
+          }
+          const suiteName = "apps/worker/src/runtime/subagents/task-graph-resume-pg.integration.test.ts"
+          const reportFor = assertionResults => ({ success: true, numPassedTests: assertionResults.filter(test => test.status === "passed").length,
+            numFailedTests: assertionResults.filter(test => test.status === "failed").length,
+            testResults: [{ status: "passed", name: suiteName, assertionResults }] })
+          const guardChecks = [
+            [true, reportFor([{ title: expected, status: "passed" }, { title: "filtered case", status: "pending" }])],
+            [false, reportFor([{ title: "different case", status: "passed" }])],
+            [false, reportFor([{ title: expected, status: "pending" }])],
+            [false, reportFor([{ title: expected, status: "skipped" }])],
+            [false, reportFor([{ title: expected, status: "todo" }])],
+            [false, reportFor([{ title: expected, status: "passed" }, { title: expected, status: "passed" }])],
+            [false, reportFor([{ title: expected, status: "passed" }, { title: "extra executed case", status: "passed" }])],
+          ]
+          if (guardChecks.some(([accepted, report]) => exactBoundedV1ObjectivePassed(report) !== accepted)) {
+            console.error("Bounded-v1 ObjectiveStart report guard self-check failed.")
+            process.exit(1)
+          }
+          const report = JSON.parse(readFileSync(process.argv[2], "utf8"))
+          if (!exactBoundedV1ObjectivePassed(report)) {
+            console.error("Bounded-v1 ObjectiveStart acceptance did not execute and pass exactly the named case.")
+            process.exit(1)
+          }
+          console.log("Verified the exact bounded-v1 ObjectiveStart restart case passed.")
+          NODE
       - name: Install Chromium for the persisted Plan Ledger browser fixture
         run: pnpm exec playwright install --with-deps chromium
       - name: Verify the Workbench consumes the persisted Worker Plan Ledger trace

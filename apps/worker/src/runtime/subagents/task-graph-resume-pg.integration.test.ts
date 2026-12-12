@@ -89,6 +89,14 @@ import { buildCognitiveActionAgenda } from "../turns/cognitive-action-agenda.js"
 import { buildCognitiveAgendaReceipt, cognitiveAgendaReceiptIdempotencyKey } from "../turns/cognitive-agenda-receipt.js"
 
 const DATABASE_NAME = "applymate_agent_brain_ci"
+const MODEL_START_APPEND_FAILURE_CATEGORIES = new Set([
+  "agenda_context_model_start_scope_invalid", "agenda_context_model_start_receipt_missing",
+  "committed_agenda_model_start_invalid", "pre_agenda_commit_unconfirmed", "session_pause_requested",
+  "database_deadlock", "database_serialization", "database_lock_wait", "coordination_invalid_input",
+  "coordination_task_not_found", "coordination_scope_error", "coordination_wait_unavailable", "wait_handoff_state",
+  "turn_lease_state", "generic_tool_execution_failed", "business_precondition_failed", "turn_output_invalid",
+  "turn_budget_exhausted", "plan_ledger_projection_invalid", "task_graph_failure", "other",
+])
 const authorizeUnreservedUsage = async () => ({
   outputReservationRequired: false,
   maxOutputTokens: null,
@@ -5718,6 +5726,7 @@ type FixtureQueueJobIdentity = Readonly<{
 type ProcessFixtureChild = ChildProcess & {
   output: string[]
   errors: string[]
+  privateDiagnosticOutput?: string[]
   fixtureMode?: string
   fixtureScopes?: readonly FixtureProcessScope[]
   terminationSignal?: NodeJS.Signals | null
@@ -6252,6 +6261,7 @@ function startTaskGraphRestartWorker(
   value: Record<string, unknown>,
   envOverrides: Record<string, string> = {},
 ): ProcessFixtureChild {
+  const capturePrivateObjectiveDiagnostic = mode === "resume-discovery" && value.captureObjectiveContextFingerprint === true
   const child = spawn(process.execPath, ["--import", "tsx", processRestartFixturePath, mode, JSON.stringify(value)], {
     cwd: processRestartWorkerCwd,
     env: {
@@ -6260,10 +6270,11 @@ function startTaskGraphRestartWorker(
       ...(databaseUrl ? { AGENT_RUNTIME_PG_TEST_URL: databaseUrl } : {}),
       ...envOverrides,
     },
-    stdio: ["pipe", "pipe", "pipe"],
+    stdio: capturePrivateObjectiveDiagnostic ? ["pipe", "pipe", "pipe", "pipe"] : ["pipe", "pipe", "pipe"],
   }) as ProcessFixtureChild
   child.output = []
   child.errors = []
+  if (capturePrivateObjectiveDiagnostic) child.privateDiagnosticOutput = []
   child.fixtureMode = mode
   child.fixtureScopes = fixtureProcessScopes(value)
   child.terminationSignal = null
@@ -6285,6 +6296,19 @@ function startTaskGraphRestartWorker(
     stderr = lines.pop() ?? ""
     child.errors.push(...lines.map(line => line.trim()).filter(Boolean))
   })
+  if (capturePrivateObjectiveDiagnostic) {
+    const privateStream = child.stdio[3] as (NodeJS.ReadableStream & { setEncoding?: (encoding: BufferEncoding) => void }) | null
+    privateStream?.setEncoding?.("utf8")
+    let privateOutput = ""
+    privateStream?.on("data", (chunk: Buffer | string) => {
+      privateOutput += typeof chunk === "string" ? chunk : chunk.toString("utf8")
+      const lines = privateOutput.split("\n")
+      privateOutput = lines.pop() ?? ""
+      for (const line of lines.map(value => value.trim()).filter(Boolean)) {
+        if (child.privateDiagnosticOutput!.length < 2) child.privateDiagnosticOutput!.push(line)
+      }
+    })
+  }
   return child
 }
 
@@ -6449,6 +6473,80 @@ function processFixtureDiagnostics(child: ProcessFixtureChild): string {
 
 const OBJECTIVE_RESTART_FAILURE_PREFIX = "P3_OBJECTIVE_RESTART_FAILURE "
 const OBJECTIVE_RESTART_MODEL_STREAM_PREFIX = "P3_OBJECTIVE_ROOT_MODEL_STREAM "
+const OBJECTIVE_CONTEXT_FINGERPRINT_SCHEMA = "p3.objective-agenda-context-fingerprint.v1"
+const OBJECTIVE_CONTEXT_FINGERPRINT_FIELDS = Object.freeze([
+  "schemaVersion", "sessionId", "turnId", "stepId", "inputThroughSequence", "consumedInputIds", "blocks",
+  "canonicalJson", "taskGraphRevision", "hasUnresolvedConsumedSteer", "planningClarifications", "steeringMarkerControl",
+])
+const OBJECTIVE_MODEL_START_GATE_ACTIVE_MARKER = "P3_DISCOVERY_MODEL_START_GATE_ACTIVE"
+const OBJECTIVE_MODEL_START_GATE_REJECTION_PREFIX = "P3_DISCOVERY_MODEL_START_GATE_REJECTED "
+const OBJECTIVE_MODEL_START_GATE_REASONS = new Set([
+  "not_model_started", "event_scope", "event_lease", "event_identity", "event_payload", "step_not_active",
+  "lease_not_current", "agenda_missing", "model_start_exists", "query_result", "query_error", "admitted",
+])
+function objectiveContextFingerprintComparison(workerTwoOutput: readonly string[], workerThreeOutput: readonly string[]): RecordValue {
+  const read = (output: readonly string[], phase: "worker_two" | "worker_three") => {
+    if (output.length !== 1) return null
+    try {
+      const source = record(JSON.parse(output[0]!) as unknown)
+      const fields = record(source?.fields)
+      if (!source || Object.keys(source).sort().join(",") !== "fields,phase,schemaVersion,unlistedFieldPresent"
+        || source.schemaVersion !== OBJECTIVE_CONTEXT_FINGERPRINT_SCHEMA || source.phase !== phase
+        || typeof source.unlistedFieldPresent !== "boolean" || !fields
+        || Object.keys(fields).sort().join(",") !== [...OBJECTIVE_CONTEXT_FINGERPRINT_FIELDS].sort().join(",")
+        || OBJECTIVE_CONTEXT_FINGERPRINT_FIELDS.some(key => typeof fields[key] !== "string"
+          || !/^sha256:[a-f0-9]{64}$/.test(fields[key] as string))) return null
+      return { fields, unlistedFieldPresent: source.unlistedFieldPresent }
+    } catch { return null }
+  }
+  const before = read(workerTwoOutput, "worker_two"), after = read(workerThreeOutput, "worker_three")
+  if (!before || !after) return { status: "unknown", changedFields: [], unlistedFieldPresent: null }
+  const changedFields = OBJECTIVE_CONTEXT_FINGERPRINT_FIELDS.filter(key => before.fields[key] !== after.fields[key])
+  const unlistedFieldPresent = before.unlistedFieldPresent || after.unlistedFieldPresent
+  return {
+    status: changedFields.length ? unlistedFieldPresent ? "changed_with_unlisted_fields" : "changed"
+      : unlistedFieldPresent ? "unlisted_fields" : "equal",
+    changedFields, unlistedFieldPresent,
+  }
+}
+describe("bounded ObjectiveStart context fingerprint diagnostics", () => {
+  it("compares only allowlisted field digests and returns unknown for malformed or ambiguous markers", () => {
+    const digestA = "sha256:" + "a".repeat(64), digestB = "sha256:" + "b".repeat(64)
+    const fields = Object.fromEntries(OBJECTIVE_CONTEXT_FINGERPRINT_FIELDS.map(key => [key, digestA]))
+    const marker = (phase: "worker_two" | "worker_three", values = fields, unlistedFieldPresent = false) =>
+      JSON.stringify({ schemaVersion: OBJECTIVE_CONTEXT_FINGERPRINT_SCHEMA, phase, fields: values, unlistedFieldPresent })
+    const equal = objectiveContextFingerprintComparison([marker("worker_two")], [marker("worker_three")])
+    const changedFields = { ...fields, steeringMarkerControl: digestB }
+    const changed = objectiveContextFingerprintComparison([marker("worker_two")], [marker("worker_three", changedFields)])
+    const unlisted = objectiveContextFingerprintComparison([marker("worker_two", fields, true)], [marker("worker_three")])
+    const malformed = objectiveContextFingerprintComparison([marker("worker_two", { ...fields, blocks: "private-content" })], [marker("worker_three")])
+    const missing = objectiveContextFingerprintComparison([], [marker("worker_three")])
+    const duplicate = objectiveContextFingerprintComparison([marker("worker_two"), marker("worker_two")], [marker("worker_three")])
+    const wrongPhase = objectiveContextFingerprintComparison([marker("worker_three")], [marker("worker_three")])
+    const encoded = JSON.stringify({ equal, changed, unlisted, malformed, missing, duplicate, wrongPhase })
+
+    expect(equal).toEqual({ status: "equal", changedFields: [], unlistedFieldPresent: false })
+    expect(changed).toEqual({ status: "changed", changedFields: ["steeringMarkerControl"], unlistedFieldPresent: false })
+    expect(unlisted).toEqual({ status: "unlisted_fields", changedFields: [], unlistedFieldPresent: true })
+    for (const value of [malformed, missing, duplicate, wrongPhase]) {
+      expect(value).toEqual({ status: "unknown", changedFields: [], unlistedFieldPresent: null })
+    }
+    expect(encoded).not.toContain(digestA)
+    expect(encoded).not.toContain(digestB)
+    expect(encoded).not.toContain("private-content")
+  })
+})
+function objectiveModelStartGateRejection(child: ProcessFixtureChild): string {
+  const markers = child.output.filter(line => line.startsWith(OBJECTIVE_MODEL_START_GATE_REJECTION_PREFIX))
+  if (markers.length === 0) return "none"
+  if (markers.length > 1) return "duplicate"
+  try {
+    const source = record(JSON.parse(markers[0]!.slice(OBJECTIVE_MODEL_START_GATE_REJECTION_PREFIX.length)) as unknown)
+    return source && Object.keys(source).sort().join(",") === "reason"
+      ? diagnosticEnum(source.reason, OBJECTIVE_MODEL_START_GATE_REASONS) ?? "other"
+      : "malformed"
+  } catch { return "malformed" }
+}
 function objectiveRestartFailureProjection(child: ProcessFixtureChild): RecordValue {
   const markers = child.output.filter(line => line.startsWith(OBJECTIVE_RESTART_FAILURE_PREFIX))
   const rounds = child.output.flatMap(line => {
@@ -6590,12 +6688,12 @@ async function waitForProcessLine(child: ProcessFixtureChild, prefix: string, ti
 }
 
 async function objectivePreModelRestartFailureDiagnostic(pool: Pool, child: ProcessFixtureChild, scope: {
-  turnId: string; sessionId: string; userId: string; rootTaskId: string; heldStepId: string; waitId: string
-  priorLeaseVersion: number
+  turnId: string; sessionId: string; userId: string; rootTaskId: string; heldStepId: string | null; waitId: string
+  priorLeaseVersion: number; acceptedInputIds?: readonly string[]; workerSlot?: "worker2" | "worker3"
 }): Promise<RecordValue> {
   const workerOwnerId = `p3-process-restart-discovery-worker-${child.pid}`
   const resolverOwnerId = `p3-process-restart-discovery-wait-resolver-${child.pid}`
-  const [turnResult, waitResult] = await Promise.all([
+  const [turnResult, waitResult, boundedStateResult] = await Promise.all([
     pool.query<{
       turnStatus: string | null; turnOwnerMatchesWorker: boolean | null; turnOwnerMatchesResolver: boolean | null
       turnOwnerPresent: boolean | null; turnLeaseValid: boolean | null; leaseAdvanced: boolean | null
@@ -6641,22 +6739,96 @@ async function objectivePreModelRestartFailureDiagnostic(pool: Pool, child: Proc
     pool.query<{ status: string | null; consumedAt: Date | null }>(`SELECT "status", "consumedAt" FROM "agent_wait_conditions"
       WHERE "id"=$1 AND "userId"=$2 AND "sessionId"=$3 AND "turnId"=$4 LIMIT 2`,
     [scope.waitId, scope.userId, scope.sessionId, scope.turnId]),
+    pool.query<{
+      stepCount: number; latestStepStatus: string | null; latestStepOrdinal: number | null
+      latestInputThroughSequence: string | null; latestConsumedInputIds: unknown
+      agendaCount: number; agendaSchemaVersion: string | null
+      acceptedInputRows: number; consumedAcceptedInputRows: number; cursorCoversAcceptedInputs: boolean
+      turnMaxSteps: number | null; rootMaxSteps: number | null
+    }>(`SELECT
+        (SELECT COUNT(*)::int FROM "agent_steps" AS step
+          WHERE step."sessionId"=turn."sessionId" AND step."turnId"=turn."id" AND step."taskId"=root."id") AS "stepCount",
+        latest."status" AS "latestStepStatus", latest."ordinal" AS "latestStepOrdinal",
+        latest."inputThroughSequence"::text AS "latestInputThroughSequence", latest."consumedInputIds" AS "latestConsumedInputIds",
+        (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+          AND event."turnId"=turn."id" AND event."taskId"=root."id" AND event."type"='cognitive.agenda'
+          AND event."correlationId"=latest."id") AS "agendaCount",
+        (SELECT COALESCE(event."payload"->'payload'->>'schemaVersion', event."payload"->>'schemaVersion')
+          FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId" AND event."turnId"=turn."id"
+            AND event."taskId"=root."id" AND event."type"='cognitive.agenda' AND event."correlationId"=latest."id"
+          ORDER BY event."sequence" DESC LIMIT 1) AS "agendaSchemaVersion",
+        (SELECT COUNT(*)::int FROM "agent_inputs" AS input WHERE input."id"=ANY($5::text[])
+          AND input."userId"=turn."userId" AND input."sessionId"=turn."sessionId"
+          AND input."targetTurnId"=turn."id" AND input."delivery"='steer') AS "acceptedInputRows",
+        (SELECT COUNT(*)::int FROM "agent_inputs" AS input WHERE input."id"=ANY($5::text[])
+          AND input."userId"=turn."userId" AND input."sessionId"=turn."sessionId"
+          AND input."targetTurnId"=turn."id" AND input."delivery"='steer'
+          AND input."status"='consumed' AND input."consumedByStepId"=latest."id") AS "consumedAcceptedInputRows",
+        CASE WHEN latest."id" IS NULL THEN false ELSE latest."inputThroughSequence"::numeric >= COALESCE((
+          SELECT MAX(input."acceptedSequence") FROM "agent_inputs" AS input WHERE input."id"=ANY($5::text[])
+            AND input."userId"=turn."userId" AND input."sessionId"=turn."sessionId"
+            AND input."targetTurnId"=turn."id" AND input."delivery"='steer'), 0) END AS "cursorCoversAcceptedInputs",
+        CASE WHEN jsonb_typeof(turn."budgetSnapshot"->'limits'->'maxSteps')='number'
+          THEN (turn."budgetSnapshot"->'limits'->>'maxSteps')::int ELSE NULL END AS "turnMaxSteps",
+        CASE WHEN jsonb_typeof(root."budgetSnapshot"->'limits'->'maxSteps')='number'
+          THEN (root."budgetSnapshot"->'limits'->>'maxSteps')::int ELSE NULL END AS "rootMaxSteps"
+      FROM "agent_turns" AS turn
+      JOIN "agent_sessions" AS session ON session."id"=turn."sessionId" AND session."userId"=turn."userId"
+      JOIN "sub_agent_tasks" AS root ON root."id"=turn."rootTaskId" AND root."sessionId"=turn."sessionId"
+        AND root."turnId"=turn."id" AND root."rootTaskId"=turn."rootTaskId"
+      LEFT JOIN LATERAL (SELECT step."id", step."status", step."ordinal", step."inputThroughSequence", step."consumedInputIds"
+        FROM "agent_steps" AS step WHERE step."sessionId"=turn."sessionId" AND step."turnId"=turn."id"
+          AND step."taskId"=root."id" ORDER BY step."ordinal" DESC LIMIT 1) AS latest ON true
+      WHERE turn."id"=$1 AND turn."sessionId"=$2 AND turn."userId"=$3 AND turn."rootTaskId"=$4 LIMIT 2`,
+    [scope.turnId, scope.sessionId, scope.userId, scope.rootTaskId, scope.acceptedInputIds ?? []]),
   ])
   const turn = turnResult.rows.length === 1 ? turnResult.rows[0] : null
   const wait = waitResult.rows.length === 1 ? waitResult.rows[0] : null
+  const boundedState = boundedStateResult.rows.length === 1 ? boundedStateResult.rows[0] : null
   const count = (value: unknown) => diagnosticBoundedCount(value) ?? 0
+  const modelStartGateActive = child.output.includes(OBJECTIVE_MODEL_START_GATE_ACTIVE_MARKER)
+  const modelStartGateRejection = objectiveModelStartGateRejection(child)
+  const consumedInputIds = Array.isArray(boundedState?.latestConsumedInputIds)
+    && boundedState.latestConsumedInputIds.every(inputId => typeof inputId === "string")
+    ? boundedState.latestConsumedInputIds as string[] : null
   let progress: RecordValue = { available: false }
   try {
     progress = record(JSON.parse(compactObjectiveRestartProgress(await turnProgressDiagnostics(pool, scope.turnId))) as unknown)
       ?? { available: false }
   } catch { progress = { available: false } }
+  const modelStartFailurePrefix = "P3_OBJECTIVE_MODEL_START_APPEND_REJECTED "
+  const modelStartFailureLine = child.output.find(line => line.startsWith(modelStartFailurePrefix))
+  let modelStartAppendFailure: RecordValue = { observed: false, failure: "none", sqlState: "none",
+    contextBinding: { available: false, receiptPresent: false, contextDigestMatchesCurrent: false } }
+  if (modelStartFailureLine) {
+    try {
+      const marker = record(JSON.parse(modelStartFailureLine.slice(modelStartFailurePrefix.length)) as unknown)
+      modelStartAppendFailure = {
+        observed: true,
+        failure: diagnosticEnum(marker?.failure, MODEL_START_APPEND_FAILURE_CATEGORIES) ?? "other",
+        sqlState: typeof marker?.sqlState === "string" && /^[0-9A-Z]{5}$/.test(marker.sqlState) ? marker.sqlState : "none",
+        contextBinding: {
+          available: record(marker?.contextBinding)?.available === true,
+          receiptPresent: record(marker?.contextBinding)?.receiptPresent === true,
+          contextDigestMatchesCurrent: record(marker?.contextBinding)?.contextDigestMatchesCurrent === true,
+        },
+      }
+    } catch { modelStartAppendFailure = { observed: true, failure: "malformed", sqlState: "none",
+      contextBinding: { available: false, receiptPresent: false, contextDigestMatchesCurrent: false } } }
+  }
   return {
     process: {
       running: child.exitCode === null && child.signalCode === null,
       signalReceived: child.signalCode !== null,
       stdoutLineCount: count(child.output.length), stderrLineCount: count(child.errors.length),
       readyMarkerSeen: child.output.some(line => line.startsWith("P3_DISCOVERY_SECOND_WORKER_READY ")),
+      waitOutcomeCommittedMarkerSeen: child.output.some(line => line.startsWith("P3_DISCOVERY_WAIT_OUTCOME_COMMITTED")),
       rootBeforeModelMarkerSeen: child.output.some(line => line.startsWith("P3_DISCOVERY_ROOT_BEFORE_MODEL_START ")),
+      modelStartContinueMarkerSeen: child.output.includes("P3_OBJECTIVE_MODEL_START_CONTINUED"),
+      modelStartPersistedMarkerSeen: child.output.includes("P3_OBJECTIVE_MODEL_START_PERSISTED"),
+      modelStartGateActiveMarkerSeen: modelStartGateActive, modelStartGateRejection,
+      modelStartAppendFailure,
+      modelStreamMarkerSeen: child.output.some(line => line.startsWith("P3_OBJECTIVE_ROOT_MODEL_STREAM ")),
       objectiveFailureMarkerSeen: child.output.some(line => line.startsWith("P3_OBJECTIVE_RESTART_FAILURE ")),
     },
     turn: turn ? {
@@ -6672,13 +6844,35 @@ async function objectivePreModelRestartFailureDiagnostic(pool: Pool, child: Proc
     } : { rowAvailable: false },
     latestStep: turn ? {
       status: diagnosticEnum(turn.latestStepStatus, STEP_DIAGNOSTIC_STATUSES) ?? "other",
-      ordinal: count(turn.latestStepOrdinal), isHeldStep: turn.latestStepIsHeld === true,
+      ordinal: count(turn.latestStepOrdinal), isHeldStep: scope.heldStepId === null ? null : turn.latestStepIsHeld === true,
       errorPresent: turn.latestStepErrorPresent === true,
       stepStarted: count(turn.stepStarted), agenda: count(turn.agenda), modelStarted: count(turn.modelStarted),
       modelCompleted: count(turn.modelCompleted), modelUsage: count(turn.modelUsage), modelFailed: count(turn.modelFailed),
     } : { rowAvailable: false },
+    boundedV1: boundedState ? {
+      rootStepCount: count(boundedState.stepCount),
+      maxSteps: {
+        turn: diagnosticBoundedCount(boundedState.turnMaxSteps),
+        root: diagnosticBoundedCount(boundedState.rootMaxSteps),
+      },
+      latestStep: {
+        status: diagnosticEnum(boundedState.latestStepStatus, STEP_DIAGNOSTIC_STATUSES) ?? "none",
+        ordinal: count(boundedState.latestStepOrdinal),
+        inputCursorPresent: typeof boundedState.latestInputThroughSequence === "string",
+        consumedInputCount: consumedInputIds ? diagnosticBoundedCount(consumedInputIds.length) : null,
+        consumedInputIdsUnique: consumedInputIds ? new Set(consumedInputIds).size === consumedInputIds.length : false,
+        agendaCount: count(boundedState.agendaCount),
+        agendaSchemaVersion: boundedState.agendaSchemaVersion === "agent-harness.cognitive-agenda-receipt.v1"
+          ? "agent-harness.cognitive-agenda-receipt.v1" : boundedState.agendaSchemaVersion === null ? "missing" : "other",
+      },
+      acceptedSteerIdCount: count(scope.acceptedInputIds?.length ?? 0),
+      acceptedSteerRows: count(boundedState.acceptedInputRows),
+      consumedAcceptedSteerRows: count(boundedState.consumedAcceptedInputRows),
+      cursorCoversAcceptedSteers: boundedState.cursorCoversAcceptedInputs === true,
+    } : { available: false },
     objectiveFailure: objectiveRestartFailureProjection(child),
-    workerEvents: processDiscoveryTurnWorkerDiagnostics(null, child),
+      workerEvents: scope.workerSlot === "worker2"
+        ? processDiscoveryTurnWorkerDiagnostics(child, null) : processDiscoveryTurnWorkerDiagnostics(null, child),
     progress,
     wait: {
       rowCount: count(waitResult.rows.length),
@@ -11446,6 +11640,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
   const discoveryFailureOwner = fixture()
   const discoveryRestartOwner = fixture()
   const objectivePreModelRestartOwner = fixture()
+  const boundedV1ObjectiveRestartOwner = fixture()
   const scoutHistoryRestartOwner = fixture()
   const verificationRepairOwner = fixture()
   const lateRepairOwner = fixture()
@@ -11572,7 +11767,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       }
     }
     const fixtureOwners = [owner, resumeFailureOwner, failureOwner, operationalFailureOwner, operationalDeadlineOwner, operationalAppendOwner, stopOwner, restartOwner, artifactOwner, correctionOwner, cancelledOwner, discoveryOwner,
-      discoveryFailureOwner, discoveryRestartOwner, objectivePreModelRestartOwner, scoutHistoryRestartOwner, verificationRepairOwner, lateRepairOwner,
+      discoveryFailureOwner, discoveryRestartOwner, objectivePreModelRestartOwner, boundedV1ObjectiveRestartOwner,
+      scoutHistoryRestartOwner, verificationRepairOwner, lateRepairOwner,
       locationRepairOwner, locationMismatchOwner, locationConflictOwner, locationForeignOwner, replanApplicabilityOwner, supersededReadOnlyScoutOwner,
       successiveReplanOwner, successiveReplanProcessOwner, leaseRecoveryOwner,
       coverageRepairOwner, coverageAdvisoryOwner, scoutUnionOwner, emptyAnalystOwner, emptyAnalystOrphanOwner, emptyAnalystCurrentReceiptOwner,
@@ -15990,12 +16186,33 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       expect(resetDispatch.rowCount).toBe(1)
 
       workerTwo = startTaskGraphRestartWorker("resume-discovery", {
-        ...value, jobId, objectiveStart: true, checkpointAfterWaitConsume: true, holdRootBeforeModelStart: true,
+        ...value, jobId, rootTaskId, objectiveStart: true, checkpointAfterWaitConsume: true, holdRootBeforeModelStart: true,
       }, workerEnv)
       await waitForProcessLine(workerTwo, "P3_DISCOVERY_SECOND_WORKER_READY ", 45_000)
       await waitForProcessLine(workerTwo, "P3_DISCOVERY_WAIT_OUTCOME_COMMITTED", 90_000)
       workerTwo.stdin?.write("continue-after-wait-outcome-commit\n")
-      const gateLine = await waitForProcessLine(workerTwo, "P3_DISCOVERY_ROOT_BEFORE_MODEL_START ", 90_000)
+      let gateLine: string
+      try {
+        gateLine = await waitForProcessLine(workerTwo, "P3_DISCOVERY_ROOT_BEFORE_MODEL_START ", 90_000)
+      } catch (error: unknown) {
+        let safeDiagnostic: RecordValue = { available: false }
+        let diagnosticWaitLookupCount = 0
+        try {
+          const diagnosticWait = await pool!.query<{ id: string }>(`SELECT "id" FROM "agent_wait_conditions"
+            WHERE "userId"=$1 AND "sessionId"=$2 AND "turnId"=$3 AND "parentTaskId"=$4 AND "idempotencyKey"=$5 LIMIT 2`,
+          [value.userId, value.sessionId, value.turnId, rootTaskId, `p3-process-restart-discovery-wait:${value.turnId}`])
+          diagnosticWaitLookupCount = diagnosticWait.rows.length
+          safeDiagnostic = await objectivePreModelRestartFailureDiagnostic(pool!, workerTwo, {
+            turnId: value.turnId, sessionId: value.sessionId, userId: value.userId, rootTaskId,
+            heldStepId: null, waitId: diagnosticWait.rows.length === 1 ? diagnosticWait.rows[0]!.id : "diagnostic-wait-unavailable",
+            priorLeaseVersion: waiting.rows[0]!.leaseVersion, workerSlot: "worker2",
+          })
+        } catch { safeDiagnostic = { available: false } }
+        const failureKind = error instanceof Error && error.message.startsWith("Timed out waiting for")
+          ? "timeout" : "worker_exit_or_wait_error"
+        throw new Error("ObjectiveStart same-Step pre-model gate failure: " + failureKind
+          + "; safeDiagnostic=" + boundedDiagnostic(JSON.stringify({ ...safeDiagnostic, diagnosticWaitLookupCount }), 3_200))
+      }
       expect(record(JSON.parse(gateLine.slice("P3_DISCOVERY_ROOT_BEFORE_MODEL_START ".length)))).toEqual({
         modelStartedPersisted: false,
       })
@@ -16121,7 +16338,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       } catch { workerThreeHandoffLineage = { available: false } }
 
       workerThree = startTaskGraphRestartWorker("resume-discovery", {
-        ...value, jobId, objectiveStart: true, holdRootBeforeModelStart: true,
+        ...value, jobId, rootTaskId, objectiveStart: true, holdRootBeforeModelStart: true,
       }, workerEnv)
       await waitForProcessLine(workerThree, "P3_DISCOVERY_SECOND_WORKER_READY ", 45_000)
       let resumedGateLine: string
@@ -16285,6 +16502,969 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         .map(line => record(JSON.parse(line.slice("P3_OBJECTIVE_ROOT_MODEL_STREAM ".length)))?.round)
       expect(resumedModelRounds).toEqual([1, 2, 3])
       if (!workerThree) throw new Error("ObjectiveStart resume Worker exited before graceful cleanup")
+      await stopProcessFixture(workerThree)
+      workerThree = undefined
+    } finally {
+      if (workerOne && !processFixtureExited(workerOne)) await killProcessFixture(workerOne)
+      if (workerTwo && !processFixtureExited(workerTwo)) await killProcessFixture(workerTwo)
+      if (workerThree && !processFixtureExited(workerThree)) {
+        for (const event of processDiscoveryTurnWorkerDiagnostics(undefined, workerThree)) {
+          if (event.event === "active" && typeof event.generation === "number") {
+            noteFixtureSigkillTurnJob(workerThree, TURN_QUEUE_NAME, turnDispatch.turnJobId(value.turnId, event.generation))
+          }
+        }
+        await killProcessFixture(workerThree)
+      }
+    }
+  }, 240_000)
+
+  it("replays a bounded-v1 ObjectiveStart Step without allocating after the final budget slot", async () => {
+    const value = boundedV1ObjectiveRestartOwner
+    const [{ TURN_QUEUE_NAME }, subagentQueue, turnDispatch] = await Promise.all([
+      import("../turns/turn-queue.js"), import("../../queue/subagent-queue.js"), import("../turns/recovery-scanner.js"),
+    ])
+    turnQueueName = TURN_QUEUE_NAME
+    childQueueName = subagentQueue.SUBAGENT_QUEUE_NAME
+    const objective = "Find and assess one software engineering role"
+    const jobId = fixtureJobId(value.suffix)
+    const workerEnv = { DATABASE_URL: databaseUrl!, BULLMQ_STALLED_INTERVAL_MS: "30000" }
+    await pool!.query(`INSERT INTO "User" ("id", "email", "updatedAt") VALUES ($1, $2, CURRENT_TIMESTAMP)`,
+      [value.userId, `${value.userId}@example.invalid`])
+    await pool!.query(`INSERT INTO "agent_sessions" ("id", "userId", "goal", "status", "source", "updatedAt")
+      VALUES ($1, $2, $3, 'running', 'test', CURRENT_TIMESTAMP)`, [value.sessionId, value.userId, objective])
+    const startService = await createDisposableWebObjectiveStartService(databaseUrl!)
+    let started: ObjectiveStartFixtureResult | undefined
+    try {
+      started = await startService.commands.start({
+        sessionId: value.sessionId, userId: value.userId, clientMessageId: `p3-1693-bounded-v1-start:${value.suffix}`,
+        source: "user", objective, content: [{ type: "text", text: objective }],
+        verificationRequirements: {
+          schemaVersion: "agent-harness.v2.objective-requirements.v1",
+          requirements: [{ id: "candidate-count", check: { kind: "candidate_count_gte", minimum: 1 } }],
+        },
+      })
+    } finally {
+      await startService.prisma.$disconnect()
+    }
+    if (!started) throw new Error("Production ObjectiveStart did not return a Turn")
+    expect(started.disposition).toBe("started")
+    value.turnId = started.turnId
+    const turnStart = await pool!.query<{ input: unknown; source: string; executionMode: string | null; status: string }>(
+      `SELECT "input", "source", "executionMode", "status" FROM "agent_turns"
+       WHERE "id"=$1 AND "sessionId"=$2 AND "userId"=$3`, [value.turnId, value.sessionId, value.userId],
+    )
+    expect(turnStart.rows).toHaveLength(1)
+    expect(turnStart.rows[0]).toMatchObject({ source: "user", executionMode: "canonical_task_graph", status: "queued" })
+    expect(record(turnStart.rows[0]?.input)?.intent).toEqual(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT)
+    // Before the post-Wait Root Step, the Root has used Plan and Wait while Scout uses two Steps
+    // for the search tool call and its result. The root-family ledger is therefore 4/5.
+    // The post-Wait Root Step occupies the final slot.
+    // ObjectiveStart has no client budget override; bound only this synthetic queued Turn.
+    const boundedTurnBudget = await pool!.query<{ budgetSnapshot: unknown }>(`UPDATE "agent_turns"
+      SET "budgetSnapshot" = jsonb_set(
+        jsonb_set(COALESCE("budgetSnapshot", '{}'::jsonb), '{limits}', COALESCE("budgetSnapshot"->'limits', '{}'::jsonb), true),
+        '{limits,maxSteps}', '5'::jsonb, true)
+      WHERE "id"=$1 AND "sessionId"=$2 AND "userId"=$3 AND "source"='user'
+        AND "executionMode"='canonical_task_graph' AND "status"='queued' AND "rootTaskId" IS NULL
+      RETURNING "budgetSnapshot"`, [value.turnId, value.sessionId, value.userId])
+    expect(boundedTurnBudget.rows).toHaveLength(1)
+    expect(record(record(boundedTurnBudget.rows[0]?.budgetSnapshot)?.limits)?.maxSteps).toBe(5)
+    await pool!.query(`INSERT INTO "Job" ("id", "userId", "company", "role", "location", "status", "url", "description", "source", "updatedAt")
+      VALUES ($1, $2, 'Objective Restart Fixture', 'Software Engineer', 'Dublin', 'saved', $3, 'Bounded restart role', 'greenhouse', CURRENT_TIMESTAMP)`,
+    [jobId, value.userId, `https://jobs.example.invalid/${jobId}`])
+
+    let workerOne: ProcessFixtureChild | undefined
+    let workerTwo: ProcessFixtureChild | undefined
+    let workerThree: ProcessFixtureChild | undefined
+    const acceptedSteers: { inputId: string; sequence: string }[] = []
+    try {
+      type SharedSeedState = {
+        status: string; rootTaskId: string | null; completedAt: Date | null; finalResponse: string | null
+        leaseOwnerId: string | null; leaseExpiresAt: Date | null; leaseStartedAt: Date | null
+        stepCount: number; stepStatusCounts: unknown; taskRowCount: number; activeStepCount: number
+        turnDispatchCount: number; pendingTurnDispatchCount: number
+        activeTaskCount: number; pendingSubagentDispatchCount: number
+        rootId: string | null; rootSessionId: string | null; rootTurnId: string | null; rootRootTaskId: string | null
+        rootParentTaskId: string | null; rootRole: string | null; rootTaskType: string | null; rootStatus: string | null
+        rootCompletedAt: Date | null; rootLeaseOwner: string | null; rootLeaseExpiresAt: Date | null
+        rootInterruptRequestedAt: Date | null
+      }
+      const readSharedSeedState = async (): Promise<SharedSeedState> => {
+        const result = await pool!.query<SharedSeedState>(`SELECT turn."status", turn."rootTaskId", turn."completedAt",
+            turn."finalResponse", turn."leaseOwnerId", turn."leaseExpiresAt", turn."leaseStartedAt",
+            (SELECT COUNT(*)::int FROM "agent_steps" AS step
+              WHERE step."sessionId"=turn."sessionId" AND step."turnId"=turn."id") AS "stepCount",
+            COALESCE((SELECT jsonb_object_agg(statuses."status", statuses."count") FROM (
+              SELECT step."status", COUNT(*)::int AS "count" FROM "agent_steps" AS step
+              WHERE step."sessionId"=turn."sessionId" AND step."turnId"=turn."id" GROUP BY step."status"
+            ) AS statuses), '{}'::jsonb) AS "stepStatusCounts",
+            (SELECT COUNT(*)::int FROM "sub_agent_tasks" AS task
+              WHERE task."sessionId"=turn."sessionId" AND task."turnId"=turn."id") AS "taskRowCount",
+            (SELECT COUNT(*)::int FROM "agent_steps" AS step
+              WHERE step."sessionId"=turn."sessionId" AND step."turnId"=turn."id"
+                AND step."status" NOT IN ('completed', 'failed', 'interrupted')) AS "activeStepCount",
+            (SELECT COUNT(*)::int FROM "agent_outbox" AS dispatch
+              WHERE dispatch."aggregateId"=turn."sessionId" AND dispatch."topic"='agent.turn.dispatch'
+                AND dispatch."idempotencyKey"='turn-dispatch:' || turn."id") AS "turnDispatchCount",
+            (SELECT COUNT(*)::int FROM "agent_outbox" AS dispatch
+              WHERE dispatch."aggregateId"=turn."sessionId" AND dispatch."topic"='agent.turn.dispatch'
+                AND dispatch."idempotencyKey"='turn-dispatch:' || turn."id" AND dispatch."publishedAt" IS NULL)
+              AS "pendingTurnDispatchCount",
+            (SELECT COUNT(*)::int FROM "sub_agent_tasks" AS task
+              WHERE task."sessionId"=turn."sessionId" AND task."turnId"=turn."id"
+                AND task."status" NOT IN ('completed', 'failed', 'interrupted', 'cancelled', 'closed')) AS "activeTaskCount",
+            (SELECT COUNT(*)::int FROM "agent_outbox" AS dispatch
+              WHERE dispatch."aggregateId"=turn."sessionId" AND dispatch."topic"='agent.subagent.dispatch'
+                AND dispatch."publishedAt" IS NULL) AS "pendingSubagentDispatchCount",
+            root."id" AS "rootId", root."sessionId" AS "rootSessionId", root."turnId" AS "rootTurnId",
+            root."rootTaskId" AS "rootRootTaskId", root."parentTaskId" AS "rootParentTaskId",
+            root."role" AS "rootRole", root."taskType" AS "rootTaskType", root."status" AS "rootStatus",
+            root."completedAt" AS "rootCompletedAt", root."leaseOwner" AS "rootLeaseOwner",
+            root."leaseExpiresAt" AS "rootLeaseExpiresAt", root."interruptRequestedAt" AS "rootInterruptRequestedAt"
+          FROM "agent_turns" AS turn
+          JOIN "agent_sessions" AS session ON session."id"=turn."sessionId" AND session."userId"=turn."userId"
+          LEFT JOIN "sub_agent_tasks" AS root ON root."id"=turn."rootTaskId" AND root."sessionId"=turn."sessionId"
+            AND root."turnId"=turn."id" AND root."rootTaskId"=turn."rootTaskId"
+          WHERE turn."id"=$1 AND turn."sessionId"=$2 AND turn."userId"=$3 LIMIT 2`,
+        [owner.turnId, owner.sessionId, owner.userId])
+        expect(result.rows).toHaveLength(1)
+        return result.rows[0]!
+      }
+      const untouchedSeed = {
+        rootTaskId: null, completedAt: null, finalResponse: null,
+        leaseOwnerId: null, leaseExpiresAt: null, leaseStartedAt: null,
+        stepCount: 0, stepStatusCounts: {}, taskRowCount: 0, activeStepCount: 0,
+        turnDispatchCount: 0, pendingTurnDispatchCount: 0,
+        activeTaskCount: 0, pendingSubagentDispatchCount: 0,
+      }
+      const initialSharedSeed = await readSharedSeedState()
+      if (initialSharedSeed.status === "queued") {
+        expect(initialSharedSeed).toMatchObject({ status: "queued", ...untouchedSeed })
+        await parkUntouchedSeededTurn(pool!, owner)
+        expect(await readSharedSeedState()).toMatchObject({ status: "waiting_for_user", ...untouchedSeed })
+      } else if (initialSharedSeed.status === "waiting_for_user") {
+        expect(initialSharedSeed).toMatchObject({ status: "waiting_for_user", ...untouchedSeed })
+      } else if (initialSharedSeed.status === "completed") {
+        // Recovery scans queued Turns and stale in-progress Turns. Completed history may retain completed Steps and published dispatches;
+        // no active work or pending dispatch may remain.
+        expect(initialSharedSeed).toMatchObject({
+          status: "completed", completedAt: expect.any(Date), finalResponse: expect.any(String),
+          leaseOwnerId: null, leaseExpiresAt: null, leaseStartedAt: null,
+          pendingTurnDispatchCount: 0, activeTaskCount: 0, pendingSubagentDispatchCount: 0,
+          rootId: initialSharedSeed.rootTaskId, rootSessionId: owner.sessionId, rootTurnId: owner.turnId,
+          rootRootTaskId: initialSharedSeed.rootTaskId, rootParentTaskId: null, rootRole: "orchestrator",
+          rootTaskType: "root", rootStatus: "completed", rootCompletedAt: expect.any(Date),
+          rootLeaseOwner: null, rootLeaseExpiresAt: null, rootInterruptRequestedAt: null,
+        })
+        expect(initialSharedSeed.rootTaskId).toEqual(expect.any(String))
+        if (typeof initialSharedSeed.finalResponse !== "string") throw new Error("Completed shared seed has no final response")
+        expect(initialSharedSeed.finalResponse.trim().length).toBeGreaterThan(0)
+        const statusCounts = record(initialSharedSeed.stepStatusCounts) ?? {}
+        const safeStatusCounts = Object.fromEntries(Object.entries(statusCounts).map(([status, value]) => [
+          STEP_DIAGNOSTIC_STATUSES.has(status) ? status : "other", diagnosticBoundedCount(value),
+        ]))
+        const activeStatusCounts = Object.fromEntries(Object.entries(safeStatusCounts).filter(([status]) =>
+          status !== "completed" && status !== "failed" && status !== "interrupted"))
+        expect(Object.values(safeStatusCounts).every(value => value !== null)).toBe(true)
+        expect(Object.values(safeStatusCounts).reduce<number>((sum, value) => sum + (typeof value === "number" ? value : 0), 0))
+          .toBe(initialSharedSeed.stepCount)
+        const seedRootTaskId = initialSharedSeed.rootTaskId
+        if (typeof seedRootTaskId !== "string") throw new Error("Completed shared seed has no Root identity")
+        const expectedWaits = [
+          { callId: WAIT_CALL_ID, idempotencyKey: `p3-task-graph-wait:${owner.turnId}`, targetCount: 3 },
+          { callId: FOLLOW_UP_WAIT_CALL_ID, idempotencyKey: `p3-task-graph-follow-up-wait:${owner.turnId}`, targetCount: 2 },
+        ]
+        const seedWaitCount = await pool!.query<{ count: number }>(`SELECT COUNT(*)::int AS "count" FROM "agent_wait_conditions"
+          WHERE "userId"=$1 AND "sessionId"=$2 AND "turnId"=$3 AND "parentTaskId"=$4`,
+        [owner.userId, owner.sessionId, owner.turnId, seedRootTaskId])
+        const waitRows = await pool!.query<{
+          id: string; stepId: string; idempotencyKey: string; targetTaskIds: unknown; matchedTaskIds: unknown
+          mode: string; status: string; deadlineAt: Date | null; resolvedAt: Date | null; suspendedAt: Date | null
+          consumedAt: Date | null; result: unknown; turnRootTaskId: string | null; turnStatus: string | null
+          rootId: string | null; rootSessionId: string | null; rootTurnId: string | null; rootRootTaskId: string | null
+          rootRole: string | null; rootTaskType: string | null; rootStatus: string | null
+          stepIdBound: string | null; stepSessionId: string | null; stepTurnId: string | null; stepTaskId: string | null
+          stepStatus: string | null; stepAttempt: number | null; stepCompletedAt: Date | null; stepOrdinal: number | null
+        }>(`SELECT wait."id", wait."stepId", wait."idempotencyKey", wait."targetTaskIds", wait."matchedTaskIds",
+            wait."mode", wait."status", wait."deadlineAt", wait."resolvedAt", wait."suspendedAt", wait."consumedAt", wait."result",
+            turn."rootTaskId" AS "turnRootTaskId", turn."status" AS "turnStatus",
+            root."id" AS "rootId", root."sessionId" AS "rootSessionId", root."turnId" AS "rootTurnId",
+            root."rootTaskId" AS "rootRootTaskId", root."role" AS "rootRole", root."taskType" AS "rootTaskType",
+            root."status" AS "rootStatus", step."id" AS "stepIdBound", step."sessionId" AS "stepSessionId",
+            step."turnId" AS "stepTurnId", step."taskId" AS "stepTaskId", step."status" AS "stepStatus",
+            step."attempt" AS "stepAttempt", step."completedAt" AS "stepCompletedAt", step."ordinal" AS "stepOrdinal"
+          FROM "agent_wait_conditions" AS wait
+          JOIN "agent_sessions" AS session ON session."id"=wait."sessionId" AND session."userId"=wait."userId"
+          LEFT JOIN "agent_turns" AS turn ON turn."id"=wait."turnId" AND turn."sessionId"=wait."sessionId"
+            AND turn."userId"=wait."userId"
+          LEFT JOIN "sub_agent_tasks" AS root ON root."id"=wait."parentTaskId" AND root."sessionId"=wait."sessionId"
+            AND root."turnId"=wait."turnId" AND root."rootTaskId"=wait."parentTaskId"
+          LEFT JOIN "agent_steps" AS step ON step."id"=wait."stepId" AND step."sessionId"=wait."sessionId"
+            AND step."turnId"=wait."turnId"
+          WHERE wait."userId"=$1 AND wait."sessionId"=$2 AND wait."turnId"=$3 AND wait."parentTaskId"=$4
+            AND wait."idempotencyKey"=ANY($5::text[]) ORDER BY array_position($5::text[], wait."idempotencyKey")`,
+        [owner.userId, owner.sessionId, owner.turnId, seedRootTaskId, expectedWaits.map(wait => wait.idempotencyKey)])
+        const asStringList = (value: unknown): string[] | null => Array.isArray(value)
+          && value.every(item => typeof item === "string") ? value as string[] : null
+        const sameUniqueIds = (left: string[] | null, right: string[] | null): boolean => Boolean(left && right
+          && left.length === right.length && new Set(left).size === left.length && new Set(right).size === right.length
+          && left.every(id => right.includes(id)))
+        const terminalTaskStatuses = new Set(["completed", "failed", "interrupted", "cancelled", "closed", "passed", "skipped"])
+        const activeSeedSteps = await pool!.query<{ id: string; taskId: string | null; status: string; completedAt: Date | null }>(
+          `SELECT step."id", step."taskId", step."status", step."completedAt" FROM "agent_steps" AS step
+           JOIN "agent_turns" AS turn ON turn."id"=step."turnId" AND turn."sessionId"=step."sessionId"
+           JOIN "agent_sessions" AS session ON session."id"=turn."sessionId" AND session."userId"=turn."userId"
+           WHERE session."userId"=$1 AND turn."sessionId"=$2 AND turn."id"=$3
+             AND step."status" NOT IN ('completed','failed','interrupted')`,
+          [owner.userId, owner.sessionId, owner.turnId],
+        )
+        const waitStepIds = waitRows.rows.map(wait => wait.stepId)
+        const seedToolItems = await pool!.query<{
+          id: string; stepId: string | null; taskId: string | null; type: string; status: string; revision: number
+          content: unknown; startedAt: Date | null; completedAt: Date | null
+        }>(`SELECT item."id", item."stepId", item."taskId", item."type", item."status", item."revision", item."content",
+            item."startedAt", item."completedAt" FROM "agent_items" AS item
+          JOIN "agent_sessions" AS session ON session."id"=item."sessionId" AND session."userId"=$1
+          WHERE item."sessionId"=$2 AND item."turnId"=$3 AND item."taskId"=$4 AND item."stepId"=ANY($5::text[])
+            AND item."type" IN ('tool_call','tool_result') ORDER BY item."stepId", item."createdAt", item."id"`,
+        [owner.userId, owner.sessionId, owner.turnId, seedRootTaskId, waitStepIds])
+        const itemCallIds = seedToolItems.rows.map(item => record(item.content)?.toolCallId)
+          .filter((id): id is string => typeof id === "string")
+        const seedEvents = await pool!.query<{
+          id: string; type: string; actor: string; itemId: string | null; taskId: string | null; correlationId: string
+          causationId: string | null
+          idempotencyKey: string | null; sequence: string; payload: unknown
+        }>(`SELECT event."id", event."type", event."actor", event."itemId", event."taskId", event."correlationId",
+            event."causationId", event."idempotencyKey", event."sequence"::text AS "sequence", event."payload"
+          FROM "agent_events" AS event JOIN "agent_sessions" AS session
+            ON session."id"=event."sessionId" AND session."userId"=$1
+          WHERE event."sessionId"=$2 AND event."turnId"=$3 AND event."taskId"=$4
+            AND event."type" IN ('step.started','step.completed','tool_call.started','tool_call.completed','item.started','item.completed')
+            AND (event."correlationId"=ANY($5::text[]) OR event."itemId"=ANY($6::text[]))`,
+        [owner.userId, owner.sessionId, owner.turnId, seedRootTaskId, [...waitStepIds, ...itemCallIds], seedToolItems.rows.map(item => item.id)])
+        const readWaitToolOutput = async (item: typeof seedToolItems.rows[number], callId: string, stepId: string): Promise<RecordValue | null> => {
+          const output = record(record(item.content)?.output)
+          if (!output || typeof output.$ref !== "string") return output
+          const exactKeys = Object.keys(output).sort().join(",") === "$ref,sha256,sizeBytes"
+          if (!exactKeys || typeof output.sha256 !== "string" || typeof output.sizeBytes !== "number") return null
+          const reference = await pool!.query<{
+            id: string; userId: string; sessionId: string; turnId: string; stepId: string; taskId: string
+            toolCallId: string; sanitizedJson: unknown; sha256: string; byteCount: number
+          }>(`SELECT "id", "userId", "sessionId", "turnId", "stepId", "taskId", "toolCallId", "sanitizedJson", "sha256", "byteCount"
+            FROM "agent_tool_result_references" WHERE "id"=$1 AND "userId"=$2 AND "sessionId"=$3
+              AND "turnId"=$4 AND "stepId"=$5 AND "taskId"=$6 AND "toolCallId"=$7`,
+          [output.$ref, owner.userId, owner.sessionId, owner.turnId, stepId, seedRootTaskId, callId])
+          if (reference.rows.length !== 1) return null
+          const row = reference.rows[0]!
+          let encoded: string
+          try { encoded = canonicalJson(row.sanitizedJson as RepositoryJsonValue) } catch { return null }
+          const digest = createHash("sha256").update(encoded, "utf8").digest("hex")
+          return row.sha256 === output.sha256 && row.sha256 === digest && row.byteCount === output.sizeBytes
+            && Buffer.byteLength(encoded, "utf8") === row.byteCount ? record(row.sanitizedJson) : null
+        }
+        const closedWaitResults: boolean[] = []
+        const failedWaitProofStages: string[] = []
+        const recordWaitFailure = (index: number, stage: string) => {
+          closedWaitResults.push(false)
+          failedWaitProofStages.push(`${index}:${stage}`)
+        }
+        for (const [waitIndex, expected] of expectedWaits.entries()) {
+          const matchingWaits = waitRows.rows.filter(wait => wait.idempotencyKey === expected.idempotencyKey)
+          if (matchingWaits.length !== 1) { recordWaitFailure(waitIndex, "wait_row"); continue }
+          const wait = matchingWaits[0]!
+          const targetIds = asStringList(wait.targetTaskIds), matchedIds = asStringList(wait.matchedTaskIds)
+          const outcome = record(record(wait.result)?.outcome)
+          const outcomeTargetIds = asStringList(outcome?.targetTaskIds), outcomeMatchedIds = asStringList(outcome?.matchedTaskIds)
+          const outcomeTasks = Array.isArray(outcome?.tasks) ? outcome.tasks.map(record).filter((task): task is RecordValue => task !== null) : []
+          const waitScopeValid = wait.turnRootTaskId === seedRootTaskId && wait.turnStatus === "completed"
+            && wait.rootId === seedRootTaskId && wait.rootSessionId === owner.sessionId && wait.rootTurnId === owner.turnId
+            && wait.rootRootTaskId === seedRootTaskId && wait.rootRole === "orchestrator" && wait.rootTaskType === "root"
+            && wait.rootStatus === "completed" && wait.stepIdBound === wait.stepId && wait.stepSessionId === owner.sessionId
+            && wait.stepTurnId === owner.turnId && wait.stepTaskId === seedRootTaskId && wait.stepStatus === "waiting_for_tool"
+            && wait.stepAttempt === 1 && wait.stepCompletedAt instanceof Date && Number.isSafeInteger(wait.stepOrdinal)
+          const timestampsValid = wait.deadlineAt instanceof Date && wait.resolvedAt instanceof Date
+            && wait.suspendedAt instanceof Date && wait.consumedAt instanceof Date
+            && wait.suspendedAt <= wait.resolvedAt && wait.resolvedAt <= wait.deadlineAt && wait.consumedAt >= wait.resolvedAt
+          const waitOutcomeValid = wait.mode === "all" && wait.status === "ready" && timestampsValid
+            && Boolean(targetIds && targetIds.length === expected.targetCount && new Set(targetIds).size === targetIds.length)
+            && sameUniqueIds(targetIds, matchedIds) && sameUniqueIds(targetIds, outcomeTargetIds)
+            && sameUniqueIds(targetIds, outcomeMatchedIds) && outcome?.waitId === wait.id && outcome?.status === "ready"
+            && outcomeTasks.length === expected.targetCount
+          if (!waitScopeValid || !waitOutcomeValid || !targetIds) {
+            recordWaitFailure(waitIndex, !waitScopeValid ? "wait_scope" : "wait_outcome")
+            continue
+          }
+          const targets = await pool!.query<{
+            id: string; status: string; role: string; parentTaskId: string | null; rootTaskId: string | null
+            turnId: string; sessionId: string
+          }>(`SELECT task."id", task."status", task."role", task."parentTaskId", task."rootTaskId", task."turnId", task."sessionId"
+            FROM "sub_agent_tasks" AS task JOIN "agent_sessions" AS session
+              ON session."id"=task."sessionId" AND session."userId"=$1
+            WHERE task."sessionId"=$2 AND task."turnId"=$3 AND task."rootTaskId"=$4 AND task."parentTaskId"=$4
+              AND task."id"=ANY($5::text[])`, [owner.userId, owner.sessionId, owner.turnId, seedRootTaskId, targetIds])
+          const targetById = new Map(targets.rows.map(task => [task.id, task]))
+          const outcomeById = new Map(outcomeTasks.map(task => [task.taskId, task]))
+          const targetsClosed = targets.rows.length === targetIds.length && outcomeById.size === outcomeTasks.length
+            && targetIds.every(id => {
+              const target = targetById.get(id), task = outcomeById.get(id)
+              return Boolean(target && task && target.sessionId === owner.sessionId && target.turnId === owner.turnId
+                && target.rootTaskId === seedRootTaskId && target.parentTaskId === seedRootTaskId
+                && terminalTaskStatuses.has(target.status) && task.status === target.status && task.role === target.role)
+            })
+          const stepId = wait.stepId
+          const stepItems = seedToolItems.rows.filter(item => item.stepId === stepId)
+          const callItems = stepItems.filter(item => item.type === "tool_call")
+          const resultItems = stepItems.filter(item => item.type === "tool_result")
+          const itemPairsClosed = callItems.length > 0 && callItems.every(item => item.taskId === seedRootTaskId
+            && item.status === "completed" && item.completedAt instanceof Date && item.revision > 0
+            && typeof record(item.content)?.toolCallId === "string"
+            && callItems.filter(candidate => record(candidate.content)?.toolCallId === record(item.content)?.toolCallId).length === 1
+            && resultItems.filter(candidate => record(candidate.content)?.toolCallId === record(item.content)?.toolCallId).length === 1)
+            && resultItems.length === callItems.length && resultItems.every(item => item.taskId === seedRootTaskId
+              && item.status === "completed" && item.completedAt instanceof Date && item.revision > 0
+              && typeof record(item.content)?.toolCallId === "string"
+              && resultItems.filter(candidate => record(candidate.content)?.toolCallId === record(item.content)?.toolCallId).length === 1)
+          const waitCallItems = callItems.filter(item => record(item.content)?.toolCallId === expected.callId)
+          const waitResultItems = resultItems.filter(item => record(item.content)?.toolCallId === expected.callId)
+          const waitCall = waitCallItems[0], waitResult = waitResultItems[0]
+          const waitCallContent = record(waitCall?.content), waitCallInput = record(waitCallContent?.input)
+          const waitResultContent = record(waitResult?.content)
+          const toolOutput = waitResult ? await readWaitToolOutput(waitResult, expected.callId, stepId) : null
+          const outputTasks = Array.isArray(toolOutput?.tasks) ? toolOutput.tasks.map(record).filter((task): task is RecordValue => task !== null) : []
+          const outputTaskById = new Map(outputTasks.map(task => [task.taskId, task]))
+          const toolOutputShapeValid = toolOutput !== null
+            && Object.keys(toolOutput).sort().join(",") === "matchedTaskIds,status,targetTaskIds,tasks,waitId"
+          const toolOutputValid = toolOutputShapeValid && waitCallItems.length === 1 && waitResultItems.length === 1
+            && waitCallContent?.toolName === "agent.wait" && waitCallContent?.status === "completed"
+            && waitCallContent?.toolVersion === "1" && waitCallContent?.errorCode === null
+            && Object.keys(waitCallInput ?? {}).sort().join(",") === "idempotencyKey,mode,taskIds,timeoutMs"
+            && waitCallInput?.idempotencyKey === expected.idempotencyKey
+            && waitCallInput?.mode === "all" && waitCallInput?.timeoutMs === 30_000
+            && sameUniqueIds(targetIds, asStringList(waitCallInput?.taskIds))
+            && waitResultContent?.toolCallId === expected.callId && waitResultContent?.errorCode === null
+            && toolOutput?.waitId === wait.id && toolOutput?.status === "ready"
+            && sameUniqueIds(targetIds, asStringList(toolOutput?.targetTaskIds))
+            && sameUniqueIds(targetIds, asStringList(toolOutput?.matchedTaskIds))
+            && outputTasks.length === expected.targetCount && outputTaskById.size === outputTasks.length
+            && targetIds.every(id => {
+              const target = targetById.get(id), task = outputTaskById.get(id)
+              return Boolean(target && task && task.status === target.status && task.role === target.role)
+            })
+          if (!targetsClosed) { recordWaitFailure(waitIndex, "targets"); continue }
+          if (!itemPairsClosed) { recordWaitFailure(waitIndex, "item_pairs"); continue }
+          if (!toolOutputValid) { recordWaitFailure(waitIndex, "tool_output"); continue }
+          const callIdsForStep = callItems.map(item => String(record(item.content)?.toolCallId))
+          const allItemIds = stepItems.map(item => item.id)
+          const stepEvents = seedEvents.rows.filter(event => event.correlationId === stepId)
+          const callEvents = seedEvents.rows.filter(event => callIdsForStep.includes(event.correlationId))
+          const itemEvents = seedEvents.rows.filter(event => allItemIds.includes(event.itemId ?? ""))
+          const eventOne = (events: typeof seedEvents.rows, type: string, correlationId: string) => {
+            const matches = events.filter(event => event.type === type && event.correlationId === correlationId)
+            return matches.length === 1 ? matches[0] : null
+          }
+          const itemEventOne = (events: typeof seedEvents.rows, type: string, itemId: string) => {
+            const matches = events.filter(event => event.type === type && event.itemId === itemId)
+            return matches.length === 1 ? matches[0] : null
+          }
+          const stepStarted = eventOne(stepEvents, "step.started", stepId)
+          const stepCompleted = eventOne(stepEvents, "step.completed", stepId)
+          const callStarted = eventOne(callEvents, "tool_call.started", expected.callId)
+          const callCompleted = eventOne(callEvents, "tool_call.completed", expected.callId)
+          const callItemStarted = waitCall ? itemEventOne(itemEvents, "item.started", waitCall.id) : null
+          const callItemCompleted = waitCall ? eventOne(itemEvents, "item.completed", waitCall.id) : null
+          const resultItemStarted = waitResult ? itemEventOne(itemEvents, "item.started", waitResult.id) : null
+          const resultItemCompleted = waitResult ? eventOne(itemEvents, "item.completed", waitResult.id) : null
+          const eventPayload = (event: typeof seedEvents.rows[number] | null) => record(event?.payload)
+          const startPayload = eventPayload(stepStarted), closePayload = eventPayload(stepCompleted)
+          const callStartPayload = eventPayload(callStarted), callClosePayload = eventPayload(callCompleted)
+          const stepCallCount = closePayload?.toolCallCount
+          const eventsClosed = Boolean(stepStarted && stepCompleted && callStarted && callCompleted
+            && callItemStarted && callItemCompleted && resultItemStarted && resultItemCompleted && waitCall && waitResult
+            && [stepStarted, stepCompleted].every(event => event.actor === "orchestrator" && event.taskId === seedRootTaskId
+              && event.itemId === null && event.idempotencyKey === `turn:${owner.turnId}:event:${event.type === "step.started" ? "step-started" : "step-completed"}:${stepId}`)
+            && startPayload?.stepId === stepId && startPayload?.taskId === seedRootTaskId
+            && startPayload?.ordinal === wait.stepOrdinal
+            && closePayload?.stepId === stepId && closePayload?.taskId === seedRootTaskId
+            && closePayload?.status === "waiting_for_dependency" && Number.isSafeInteger(stepCallCount)
+            && stepCallCount === callItems.length
+            && callStarted.actor === "orchestrator" && callCompleted.actor === "orchestrator"
+            && callStarted.taskId === seedRootTaskId && callCompleted.taskId === seedRootTaskId
+            && callStarted.itemId === waitCall?.id && callCompleted.itemId === waitCall?.id
+            && callStarted.idempotencyKey === `turn:${owner.turnId}:event:tool-started:${expected.callId}`
+            && callCompleted.idempotencyKey === `turn:${owner.turnId}:event:tool-finished:${expected.callId}`
+            && callStartPayload?.toolCallId === expected.callId && callStartPayload?.toolName === "agent.wait"
+            && callClosePayload?.toolCallId === expected.callId && callClosePayload?.toolName === "agent.wait"
+            && callClosePayload?.status === "completed" && callClosePayload?.errorCode === null
+            && callItemStarted.actor === "orchestrator" && callItemStarted.taskId === seedRootTaskId
+            && callItemStarted.itemId === waitCall.id && callItemStarted.correlationId === stepId
+            && callItemStarted.idempotencyKey === `turn:${owner.turnId}:event:item-started:${waitCall.id}`
+            && callStarted.causationId === callItemStarted.id
+            && callItemCompleted.actor === "orchestrator" && callItemCompleted.taskId === seedRootTaskId
+            && callItemCompleted.itemId === waitCall.id && callItemCompleted.correlationId === waitCall.id
+            && callItemCompleted.causationId === callStarted.id
+            && callItemCompleted.idempotencyKey === `turn:${owner.turnId}:event:tool-call-completed:${expected.callId}:${waitCall.id}:${waitCall.revision}`
+            && resultItemCompleted.actor === "orchestrator" && resultItemCompleted.taskId === seedRootTaskId
+            && callCompleted.causationId === callItemCompleted.id
+            && resultItemStarted.actor === "orchestrator" && resultItemStarted.taskId === seedRootTaskId
+            && resultItemStarted.itemId === waitResult.id && resultItemStarted.correlationId === stepId
+            && resultItemStarted.idempotencyKey === `turn:${owner.turnId}:event:item-started:${waitResult.id}`
+            && resultItemStarted.causationId === callCompleted.id
+            && resultItemCompleted.itemId === waitResult.id && resultItemCompleted.correlationId === waitResult.id
+            && resultItemCompleted.causationId === resultItemStarted.id
+            && resultItemCompleted.idempotencyKey === `turn:${owner.turnId}:event:tool-result-completed:${expected.callId}:${waitResult.id}:${waitResult.revision}`
+            && eventPayload(callItemCompleted)?.itemId === waitCall.id && eventPayload(callItemCompleted)?.status === "completed"
+            && eventPayload(resultItemCompleted)?.itemId === waitResult.id && eventPayload(resultItemCompleted)?.status === "completed"
+            && BigInt(stepStarted.sequence) < BigInt(callItemStarted.sequence)
+            && BigInt(callItemStarted.sequence) < BigInt(callStarted.sequence)
+            && BigInt(callStarted.sequence) < BigInt(callItemCompleted.sequence)
+            && BigInt(stepStarted.sequence) < BigInt(callStarted.sequence)
+            && BigInt(callStarted.sequence) < BigInt(callCompleted.sequence)
+            && BigInt(callCompleted.sequence) < BigInt(resultItemStarted.sequence)
+            && BigInt(callCompleted.sequence) < BigInt(resultItemCompleted.sequence)
+            && BigInt(resultItemStarted.sequence) < BigInt(resultItemCompleted.sequence)
+            && BigInt(resultItemCompleted.sequence) < BigInt(stepCompleted.sequence))
+          if (!eventsClosed) { recordWaitFailure(waitIndex, "events"); continue }
+          closedWaitResults.push(true)
+        }
+        const distinctWaitSteps = waitRows.rows.length === 2 && new Set(waitRows.rows.map(wait => wait.stepId)).size === 2
+        const activeStepsMatchWaits = activeSeedSteps.rows.length === initialSharedSeed.activeStepCount
+          && activeSeedSteps.rows.length === 2 && activeSeedSteps.rows.every(step => step.status === "waiting_for_tool"
+            && step.taskId === seedRootTaskId && step.completedAt instanceof Date && waitStepIds.includes(step.id))
+        // A waiting_for_tool status is accepted only with its exact consumed Wait, tool result,
+        // and step.completed closure; all other unfinished work still fails closed.
+        expect({ waitRowCount: waitRows.rows.length, scopedWaitCount: seedWaitCount.rows[0]?.count,
+          distinctWaitSteps, activeStepsMatchWaits, closedWaitStepCount: closedWaitResults.filter(Boolean).length, failedWaitProofStages,
+          activeStepCount: initialSharedSeed.activeStepCount, activeStatusCounts }).toEqual({
+          waitRowCount: 2, scopedWaitCount: 2, distinctWaitSteps: true, activeStepsMatchWaits: true,
+          closedWaitStepCount: 2, failedWaitProofStages: [], activeStepCount: 2, activeStatusCounts: { waiting_for_tool: 2 },
+        })
+      } else {
+        throw new Error("Shared TaskGraph seed Turn is neither untouched, safely parked, nor terminal")
+      }
+      workerOne = startTaskGraphRestartWorker("park-discovery", { ...value, jobId, objectiveStart: true }, workerEnv)
+      await waitForProcessLine(workerOne, "P3_DISCOVERY_PARENT_SUSPENDED ", 45_000)
+      const waiting = await pool!.query<{ rootTaskId: string | null; leaseVersion: number; status: string }>(
+        `SELECT "rootTaskId", "leaseVersion", "status" FROM "agent_turns"
+         WHERE "id"=$1 AND "sessionId"=$2 AND "userId"=$3`, [value.turnId, value.sessionId, value.userId],
+      )
+      expect(waiting.rows).toHaveLength(1)
+      const rootTaskId = waiting.rows[0]?.rootTaskId
+      expect(waiting.rows[0]).toMatchObject({ status: "waiting_for_dependency", leaseVersion: 1 })
+      expect(rootTaskId).toBeTruthy()
+      if (!rootTaskId) throw new Error("ObjectiveStart Root identity was missing")
+      const scout = await pool!.query<{ id: string; status: string }>(
+        `SELECT "id", "status" FROM "sub_agent_tasks"
+         WHERE "sessionId"=$1 AND "turnId"=$2 AND "parentTaskId"=$3 AND "role"='scout'`,
+        [value.sessionId, value.turnId, rootTaskId],
+      )
+      expect(scout.rows).toHaveLength(1)
+      expect(scout.rows[0]?.status).toBe("queued")
+      const initialWait = await pool!.query<{ content: unknown }>(
+        `SELECT "content" FROM "agent_items" WHERE "sessionId"=$1 AND "turnId"=$2 AND "taskId"=$3
+           AND "type"='tool_result' AND "content"->>'toolCallId'=$4 LIMIT 2`,
+        [value.sessionId, value.turnId, rootTaskId, DISCOVERY_RESTART_WAIT_CALL_ID],
+      )
+      expect(initialWait.rows).toHaveLength(1)
+      expect(record(initialWait.rows[0]?.content)?.output).toMatchObject({
+        status: "waiting", taskIds: [scout.rows[0]!.id], matchedTaskIds: [],
+      })
+      const initialDispatch = await pool!.query<{ id: string; publishedAt: Date | null }>(
+        `SELECT "id", "publishedAt" FROM "agent_outbox" WHERE "aggregateId"=$1 AND "topic"=$2 AND "idempotencyKey"=$3 LIMIT 2`,
+        [value.sessionId, turnDispatch.TURN_DISPATCH_TOPIC, turnDispatch.turnDispatchKey(value.turnId)],
+      )
+      expect(initialDispatch.rows).toHaveLength(1)
+      expect(initialDispatch.rows[0]?.publishedAt).toBeInstanceOf(Date)
+      const firstExit = waitForProcessExit(workerOne)
+      noteFixtureSigkillTurnJob(workerOne, TURN_QUEUE_NAME, turnDispatch.turnJobId(value.turnId, 0))
+      expect(workerOne.kill("SIGKILL")).toBe(true)
+      await firstExit
+      expect(workerOne.signalCode).toBe("SIGKILL")
+      const resetDispatch = await pool!.query(
+        `UPDATE "agent_outbox" SET "publishedAt"=NULL WHERE "id"=$1 AND "publishedAt" IS NOT NULL RETURNING "id"`,
+        [initialDispatch.rows[0]!.id],
+      )
+      expect(resetDispatch.rowCount).toBe(1)
+
+      workerTwo = startTaskGraphRestartWorker("resume-discovery", {
+        ...value, jobId, rootTaskId, objectiveStart: true, checkpointAfterWaitConsume: true, holdRootBeforeModelStart: true,
+        captureObjectiveContextFingerprint: true,
+      }, workerEnv)
+      await waitForProcessLine(workerTwo, "P3_DISCOVERY_SECOND_WORKER_READY ", 45_000)
+      await waitForProcessLine(workerTwo, "P3_DISCOVERY_WAIT_OUTCOME_COMMITTED", 90_000)
+      const preStepBudget = await pool!.query<{
+        turnBudget: unknown; rootBudget: unknown; usedSteps: number; scoutSteps: number; familyUsedSteps: number
+        maxOrdinal: number | null
+      }>(
+        `SELECT turn."budgetSnapshot" AS "turnBudget", root."budgetSnapshot" AS "rootBudget",
+          (SELECT COUNT(*)::int FROM "agent_steps" AS step WHERE step."sessionId"=turn."sessionId"
+            AND step."turnId"=turn."id" AND step."taskId"=turn."rootTaskId") AS "usedSteps",
+          (SELECT MAX(step."ordinal")::int FROM "agent_steps" AS step
+            WHERE step."sessionId"=turn."sessionId" AND step."turnId"=turn."id") AS "maxOrdinal",
+          (SELECT COUNT(*)::int FROM "agent_steps" AS step WHERE step."sessionId"=turn."sessionId"
+            AND step."turnId"=turn."id" AND step."taskId"=$5) AS "scoutSteps",
+          (SELECT COUNT(*)::int FROM "agent_steps" AS family_step
+            LEFT JOIN "sub_agent_tasks" AS family_task ON family_task."id"=family_step."taskId"
+              AND family_task."sessionId"=family_step."sessionId" AND family_task."turnId"=family_step."turnId"
+            WHERE family_step."sessionId"=turn."sessionId" AND family_step."turnId"=turn."id"
+              AND (family_step."taskId" IS NULL OR family_task."rootTaskId"=turn."rootTaskId")) AS "familyUsedSteps"
+         FROM "agent_turns" AS turn JOIN "sub_agent_tasks" AS root
+           ON root."id"=turn."rootTaskId" AND root."sessionId"=turn."sessionId" AND root."turnId"=turn."id"
+         JOIN "agent_sessions" AS session ON session."id"=turn."sessionId" AND session."userId"=turn."userId"
+         WHERE turn."id"=$1 AND turn."sessionId"=$2 AND turn."userId"=$3 AND turn."rootTaskId"=$4 LIMIT 2`,
+        [value.turnId, value.sessionId, value.userId, rootTaskId, scout.rows[0]!.id],
+      )
+      expect(preStepBudget.rows).toHaveLength(1)
+      const preStepLedger = preStepBudget.rows[0]!
+      expect(preStepLedger).toMatchObject({ usedSteps: 2, scoutSteps: 2, familyUsedSteps: 4 })
+      if (typeof preStepLedger.maxOrdinal !== "number" || !Number.isSafeInteger(preStepLedger.maxOrdinal)
+        || preStepLedger.maxOrdinal < 0) {
+        throw new Error("ObjectiveStart pre-Step ordinal ledger was invalid")
+      }
+      const expectedHeldOrdinal = preStepLedger.maxOrdinal + 1
+      const preStepMax = record(record(preStepLedger.turnBudget)?.limits)?.maxSteps
+      expect(preStepMax).toBe(5)
+      expect(record(record(preStepLedger.rootBudget)?.limits)?.maxSteps).toBe(5)
+      expect((preStepMax as number) - preStepLedger.familyUsedSteps).toBe(1)
+      const steerService = await createDisposableWebSteerService(databaseUrl!)
+      try {
+        for (let index = 0; index < 72; index += 1) {
+          const accepted = await steerService.commands.steer({
+            sessionId: value.sessionId, userId: value.userId,
+            clientMessageId: `p3-1693-bounded-v1-steer:${value.suffix}:${index}`,
+            source: "user", expectedTurnId: value.turnId,
+            content: [{ type: "text", text: `bounded v1 resume fence input ${index}` }],
+          })
+          expect(accepted).toMatchObject({ turnId: value.turnId, disposition: "steered" })
+          acceptedSteers.push({ inputId: accepted.inputId, sequence: accepted.sequence })
+        }
+      } finally {
+        await steerService.prisma.$disconnect()
+      }
+      const acceptedSteerIds = acceptedSteers.map(input => input.inputId)
+      expect(acceptedSteers).toHaveLength(72)
+      expect(new Set(acceptedSteerIds).size).toBe(72)
+      const acceptedRows = await pool!.query<{ id: string; delivery: string; status: string }>(
+        `SELECT "id", "delivery", "status" FROM "agent_inputs"
+         WHERE "id"=ANY($1::text[]) AND "userId"=$2 AND "sessionId"=$3 AND "targetTurnId"=$4 ORDER BY "id"`,
+        [acceptedSteerIds, value.userId, value.sessionId, value.turnId],
+      )
+      expect(acceptedRows.rows).toHaveLength(72)
+      expect(acceptedRows.rows.every(row => row.delivery === "steer" && row.status === "accepted")).toBe(true)
+      workerTwo.stdin?.write("continue-after-wait-outcome-commit\n")
+      let gateLine: string
+      try {
+        gateLine = await waitForProcessLine(workerTwo, "P3_DISCOVERY_ROOT_BEFORE_MODEL_START ", 90_000)
+      } catch {
+        let safeDiagnostic: RecordValue = { available: false }
+        let diagnosticWaitLookupCount = 0
+        try {
+          const diagnosticWait = await pool!.query<{ id: string }>(`SELECT wait."id" FROM "agent_wait_conditions" AS wait
+            JOIN "agent_turns" AS turn ON turn."id"=wait."turnId" AND turn."sessionId"=wait."sessionId"
+              AND turn."userId"=wait."userId" AND turn."rootTaskId"=wait."parentTaskId"
+            JOIN "agent_sessions" AS session ON session."id"=turn."sessionId" AND session."userId"=turn."userId"
+            WHERE wait."userId"=$1 AND wait."sessionId"=$2 AND wait."turnId"=$3 AND wait."parentTaskId"=$4
+              AND wait."idempotencyKey"=$5 LIMIT 2`,
+          [value.userId, value.sessionId, value.turnId, rootTaskId, `p3-process-restart-discovery-wait:${value.turnId}`])
+          diagnosticWaitLookupCount = diagnosticWait.rows.length
+          safeDiagnostic = await objectivePreModelRestartFailureDiagnostic(pool!, workerTwo, {
+            turnId: value.turnId, sessionId: value.sessionId, userId: value.userId, rootTaskId,
+            heldStepId: null, waitId: diagnosticWait.rows.length === 1 ? diagnosticWait.rows[0]!.id : "diagnostic-wait-unavailable",
+            priorLeaseVersion: waiting.rows[0]!.leaseVersion, acceptedInputIds: acceptedSteers.map(input => input.inputId),
+            workerSlot: "worker2",
+          })
+        } catch { safeDiagnostic = { available: false } }
+        throw new Error(`Bounded-v1 ObjectiveStart pre-model gate was not reached; safe=${boundedDiagnostic(
+          JSON.stringify({ ...safeDiagnostic, diagnosticWaitLookupCount }), 3_200,
+        )}`)
+      }
+      expect(record(JSON.parse(gateLine.slice("P3_DISCOVERY_ROOT_BEFORE_MODEL_START ".length)))).toEqual({ modelStartedPersisted: false })
+      expect(workerTwo.output.filter(line => line.startsWith("P3_OBJECTIVE_ROOT_MODEL_STREAM "))).toHaveLength(0)
+      const checkpointOwnerId = `p3-process-restart-discovery-wait-resolver-${workerTwo.pid}`
+      const checkpoint = await pool!.query<{
+        rootTaskId: string | null; leaseOwnerId: string | null; leaseVersion: number; leaseExpiresAt: Date | null
+      }>(`SELECT "rootTaskId", "leaseOwnerId", "leaseVersion", "leaseExpiresAt" FROM "agent_turns"
+          WHERE "id"=$1 AND "sessionId"=$2 AND "userId"=$3`, [value.turnId, value.sessionId, value.userId])
+      expect(checkpoint.rows).toHaveLength(1)
+      expect(checkpoint.rows[0]).toMatchObject({ rootTaskId, leaseOwnerId: checkpointOwnerId,
+        leaseVersion: expect.any(Number), leaseExpiresAt: expect.any(Date) })
+      expect(checkpoint.rows[0]!.leaseVersion).toBeGreaterThan(waiting.rows[0]!.leaseVersion)
+      expect(checkpoint.rows[0]!.leaseExpiresAt!.getTime()).toBeGreaterThan(Date.now())
+      const readyWait = await pool!.query<{ id: string; stepId: string; status: string; targetTaskIds: unknown; matchedTaskIds: unknown; result: unknown; consumedAt: Date | null }>(
+        `SELECT "id", "stepId", "status", "targetTaskIds", "matchedTaskIds", "result", "consumedAt" FROM "agent_wait_conditions"
+         WHERE "userId"=$1 AND "sessionId"=$2 AND "turnId"=$3 AND "parentTaskId"=$4 AND "idempotencyKey"=$5 LIMIT 2`,
+        [value.userId, value.sessionId, value.turnId, rootTaskId, `p3-process-restart-discovery-wait:${value.turnId}`],
+      )
+      expect(readyWait.rows).toHaveLength(1)
+      const wait = readyWait.rows[0]!
+      expect(wait).toMatchObject({ status: "ready", targetTaskIds: [scout.rows[0]!.id],
+        matchedTaskIds: [scout.rows[0]!.id], consumedAt: expect.any(Date) })
+      const readyOutcome = record(record(wait.result)?.outcome)
+      const readyTasks = Array.isArray(readyOutcome?.tasks) ? readyOutcome.tasks.map(record) : []
+      expect(readyOutcome).toMatchObject({ waitId: wait.id, status: "ready",
+        targetTaskIds: [scout.rows[0]!.id], matchedTaskIds: [scout.rows[0]!.id] })
+      expect(readyTasks).toHaveLength(1)
+      expect(readyTasks[0]).toMatchObject({ taskId: scout.rows[0]!.id, role: "scout", status: "completed" })
+      expectPassedVerificationReport(readyTasks[0]?.verificationReport, "candidate-count")
+      const waitStep = await pool!.query<{ id: string; ordinal: number }>(
+        `SELECT step."id", step."ordinal" FROM "agent_steps" AS step
+         JOIN "agent_turns" AS turn ON turn."id"=step."turnId" AND turn."sessionId"=step."sessionId"
+           AND turn."rootTaskId"=step."taskId" AND turn."userId"=$5
+         JOIN "agent_sessions" AS session ON session."id"=turn."sessionId" AND session."userId"=turn."userId"
+         WHERE step."id"=$1 AND step."sessionId"=$2 AND step."turnId"=$3 AND step."taskId"=$4 LIMIT 2`,
+        [wait.stepId, value.sessionId, value.turnId, rootTaskId, value.userId],
+      )
+      expect(waitStep.rows).toHaveLength(1)
+      expect(waitStep.rows[0]?.id).toBe(wait.stepId)
+      const held = await pool!.query<{
+        ownerId: string; rootRowId: string; rootSessionId: string; rootTurnId: string; rootTaskId: string
+        rootParentTaskId: string | null; rootRole: string; rootTaskType: string; rootStatus: string
+        rootLeaseOwner: string | null; rootAttemptCount: number; rootLeaseExpiresAt: Date | null; rootLeaseValid: boolean
+        rootInterruptRequestedAt: Date | null
+        id: string; ordinal: number; status: string; inputThroughSequence: string; consumedInputIds: unknown
+        rootStepCount: number; scoutStepCount: number; rootFamilyStepCount: number
+        rootAgendaCount: number; stepStarted: number; agendas: number; agendaEventId: string | null
+        modelStarted: number; modelCompleted: number; modelUsage: number; modelFailed: number
+      }>(`SELECT turn."userId" AS "ownerId", root."id" AS "rootRowId", root."sessionId" AS "rootSessionId",
+          root."turnId" AS "rootTurnId", root."rootTaskId", root."parentTaskId" AS "rootParentTaskId",
+          root."role" AS "rootRole", root."taskType" AS "rootTaskType", root."status" AS "rootStatus",
+          root."leaseOwner" AS "rootLeaseOwner", root."attemptCount" AS "rootAttemptCount",
+          root."leaseExpiresAt" AS "rootLeaseExpiresAt", root."leaseExpiresAt">clock_timestamp() AS "rootLeaseValid",
+          root."interruptRequestedAt" AS "rootInterruptRequestedAt",
+          step."id", step."ordinal", step."status", step."inputThroughSequence"::text AS "inputThroughSequence",
+          step."consumedInputIds",
+          (SELECT COUNT(*)::int FROM "agent_steps" AS root_step WHERE root_step."sessionId"=turn."sessionId"
+            AND root_step."turnId"=turn."id" AND root_step."taskId"=turn."rootTaskId") AS "rootStepCount",
+          (SELECT COUNT(*)::int FROM "agent_steps" AS scout_step WHERE scout_step."sessionId"=turn."sessionId"
+            AND scout_step."turnId"=turn."id" AND scout_step."taskId"=$7) AS "scoutStepCount",
+          (SELECT COUNT(*)::int FROM "agent_steps" AS family_step
+            LEFT JOIN "sub_agent_tasks" AS family_task ON family_task."id"=family_step."taskId"
+              AND family_task."sessionId"=family_step."sessionId" AND family_task."turnId"=family_step."turnId"
+            WHERE family_step."sessionId"=turn."sessionId" AND family_step."turnId"=turn."id"
+              AND (family_step."taskId" IS NULL OR family_task."rootTaskId"=turn."rootTaskId")) AS "rootFamilyStepCount",
+          (SELECT COUNT(*)::int FROM "agent_events" AS root_event WHERE root_event."sessionId"=turn."sessionId"
+            AND root_event."turnId"=turn."id" AND root_event."taskId"=turn."rootTaskId"
+            AND root_event."type"='cognitive.agenda') AS "rootAgendaCount",
+          (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+            AND event."turnId"=turn."id" AND event."taskId"=turn."rootTaskId" AND event."type"='step.started'
+            AND event."correlationId"=step."id") AS "stepStarted",
+          (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+            AND event."turnId"=turn."id" AND event."taskId"=turn."rootTaskId" AND event."type"='cognitive.agenda'
+            AND event."correlationId"=step."id") AS "agendas",
+          (SELECT event."id" FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+            AND event."turnId"=turn."id" AND event."taskId"=turn."rootTaskId" AND event."type"='cognitive.agenda'
+            AND event."correlationId"=step."id" ORDER BY event."sequence" LIMIT 1) AS "agendaEventId",
+          (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+            AND event."turnId"=turn."id" AND event."taskId"=turn."rootTaskId" AND event."type"='model.started'
+            AND event."correlationId"=step."id") AS "modelStarted",
+          (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+            AND event."turnId"=turn."id" AND event."taskId"=turn."rootTaskId" AND event."type"='model.completed'
+            AND event."correlationId"=step."id") AS "modelCompleted",
+          (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+            AND event."turnId"=turn."id" AND event."taskId"=turn."rootTaskId" AND event."type"='model.usage'
+            AND event."correlationId"=step."id") AS "modelUsage",
+          (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=turn."sessionId"
+            AND event."turnId"=turn."id" AND event."taskId"=turn."rootTaskId" AND event."type"='model.failed'
+            AND event."correlationId"=step."id") AS "modelFailed"
+        FROM "agent_turns" AS turn
+        JOIN "agent_sessions" AS session ON session."id"=turn."sessionId" AND session."userId"=turn."userId"
+        JOIN "sub_agent_tasks" AS root ON root."id"=turn."rootTaskId" AND root."sessionId"=turn."sessionId"
+          AND root."turnId"=turn."id" AND root."rootTaskId"=turn."rootTaskId"
+        JOIN LATERAL (SELECT "id", "ordinal", "status", "inputThroughSequence", "consumedInputIds"
+          FROM "agent_steps" WHERE "sessionId"=turn."sessionId" AND "turnId"=turn."id" AND "taskId"=turn."rootTaskId"
+          ORDER BY "ordinal" DESC LIMIT 1) AS step ON true
+        WHERE turn."id"=$1 AND turn."sessionId"=$2 AND turn."userId"=$3 AND turn."rootTaskId"=$4
+          AND turn."status"='in_progress' AND turn."leaseOwnerId"=$5 AND turn."leaseVersion"=$6 LIMIT 2`,
+        [value.turnId, value.sessionId, value.userId, rootTaskId, `p3-process-restart-discovery-wait-resolver-${workerTwo.pid}`, checkpoint.rows[0]!.leaseVersion, scout.rows[0]!.id])
+      expect(held.rows).toHaveLength(1)
+      const heldStep = held.rows[0]!
+      expect(heldStep).toMatchObject({ ownerId: value.userId, rootRowId: rootTaskId,
+        rootSessionId: value.sessionId, rootTurnId: value.turnId, rootTaskId,
+        rootParentTaskId: null, rootRole: "orchestrator", rootTaskType: "root", rootStatus: "running",
+        rootLeaseOwner: `p3-process-restart-discovery-wait-resolver-${workerTwo.pid}`,
+        rootAttemptCount: 1, rootLeaseExpiresAt: expect.any(Date), rootLeaseValid: true, rootInterruptRequestedAt: null,
+        status: "streaming", stepStarted: 1, agendas: 1, modelStarted: 0, modelCompleted: 0, modelUsage: 0, modelFailed: 0,
+        rootStepCount: 3, scoutStepCount: 2, rootFamilyStepCount: 5, rootAgendaCount: 3, ordinal: expectedHeldOrdinal })
+      expect(heldStep.ordinal).toBe(expectedHeldOrdinal)
+      expect(heldStep.agendaEventId).toEqual(expect.any(String))
+      expect(heldStep.ordinal).toBeGreaterThan(waitStep.rows[0]!.ordinal)
+      const rootBudget = await pool!.query<{
+        turnBudget: unknown; rootBudget: unknown; usedSteps: number; scoutSteps: number; familyUsedSteps: number
+      }>(
+        `SELECT turn."budgetSnapshot" AS "turnBudget", root."budgetSnapshot" AS "rootBudget",
+          (SELECT COUNT(*)::int FROM "agent_steps" AS step WHERE step."sessionId"=turn."sessionId"
+            AND step."turnId"=turn."id" AND step."taskId"=turn."rootTaskId") AS "usedSteps",
+          (SELECT COUNT(*)::int FROM "agent_steps" AS step WHERE step."sessionId"=turn."sessionId"
+            AND step."turnId"=turn."id" AND step."taskId"=$5) AS "scoutSteps",
+          (SELECT COUNT(*)::int FROM "agent_steps" AS family_step
+            LEFT JOIN "sub_agent_tasks" AS family_task ON family_task."id"=family_step."taskId"
+              AND family_task."sessionId"=family_step."sessionId" AND family_task."turnId"=family_step."turnId"
+            WHERE family_step."sessionId"=turn."sessionId" AND family_step."turnId"=turn."id"
+              AND (family_step."taskId" IS NULL OR family_task."rootTaskId"=turn."rootTaskId")) AS "familyUsedSteps"
+         FROM "agent_turns" AS turn JOIN "sub_agent_tasks" AS root
+           ON root."id"=turn."rootTaskId" AND root."sessionId"=turn."sessionId" AND root."turnId"=turn."id"
+         JOIN "agent_sessions" AS session ON session."id"=turn."sessionId" AND session."userId"=turn."userId"
+         WHERE turn."id"=$1 AND turn."sessionId"=$2 AND turn."userId"=$3 AND turn."rootTaskId"=$4 LIMIT 2`,
+        [value.turnId, value.sessionId, value.userId, rootTaskId, scout.rows[0]!.id],
+      )
+      expect(rootBudget.rows).toHaveLength(1)
+      expect(rootBudget.rows[0]).toMatchObject({ usedSteps: 3, scoutSteps: 2, familyUsedSteps: 5 })
+      expect(record(record(rootBudget.rows[0]?.turnBudget)?.limits)?.maxSteps).toBe(5)
+      expect(record(record(rootBudget.rows[0]?.rootBudget)?.limits)?.maxSteps).toBe(5)
+      const consumedIds = Array.isArray(heldStep.consumedInputIds)
+        && heldStep.consumedInputIds.every(inputId => typeof inputId === "string")
+        ? heldStep.consumedInputIds as string[] : null
+      if (!consumedIds) throw new Error("Bounded-v1 ObjectiveStart Step did not persist its input fence")
+      expect(consumedIds).toEqual(expect.arrayContaining(acceptedSteers.map(input => input.inputId)))
+      expect(consumedIds.length).toBeGreaterThanOrEqual(72)
+      expect(new Set(consumedIds).size).toBe(consumedIds.length)
+      const fenceInputs = await pool!.query<{ id: string; acceptedSequence: string }>(
+        `SELECT "id", "acceptedSequence"::text AS "acceptedSequence" FROM "agent_inputs"
+         WHERE "id"=ANY($1::text[]) AND "userId"=$2 AND "sessionId"=$3 AND "targetTurnId"=$4 ORDER BY "acceptedSequence"`,
+        [consumedIds, value.userId, value.sessionId, value.turnId],
+      )
+      expect(fenceInputs.rows).toHaveLength(consumedIds.length)
+      const sequenceById = new Map(fenceInputs.rows.map(input => [input.id, input.acceptedSequence]))
+      expect(acceptedSteers.every(input => sequenceById.get(input.inputId) === input.sequence)).toBe(true)
+      expect(acceptedSteers.every((input, index) => index === 0
+        || BigInt(acceptedSteers[index - 1]!.sequence) < BigInt(input.sequence))).toBe(true)
+      expect(fenceInputs.rows.reduce((max, input) => BigInt(input.acceptedSequence) > max
+        ? BigInt(input.acceptedSequence) : max, 0n).toString()).toBe(heldStep.inputThroughSequence)
+      const agendaRows = await pool!.query<{
+        id: string; sessionId: string; turnId: string; itemId: string | null; taskId: string | null
+        type: string; actor: string; correlationId: string | null; causationId: string | null; payload: unknown
+      }>(`SELECT event."id", event."sessionId", event."turnId", event."itemId", event."taskId", event."type",
+          event."actor", event."correlationId", event."causationId", event."payload"
+        FROM "agent_events" AS event JOIN "agent_turns" AS turn
+          ON turn."id"=event."turnId" AND turn."sessionId"=event."sessionId" AND turn."userId"=$3 AND turn."rootTaskId"=$4
+        JOIN "agent_sessions" AS session ON session."id"=turn."sessionId" AND session."userId"=turn."userId"
+        WHERE event."sessionId"=$1 AND event."turnId"=$2 AND event."taskId"=$4 AND event."type"='cognitive.agenda'
+          AND event."correlationId"=$5 ORDER BY event."sequence" LIMIT 2`,
+      [value.sessionId, value.turnId, value.userId, rootTaskId, heldStep.id])
+      expect(agendaRows.rows).toHaveLength(1)
+      const agendaEvent = agendaRows.rows[0]!
+      expect(agendaEvent).toMatchObject({ sessionId: value.sessionId, turnId: value.turnId,
+        itemId: null, taskId: rootTaskId, type: "cognitive.agenda", actor: "orchestrator", correlationId: heldStep.id })
+      expect(agendaEvent.id).toBe(heldStep.agendaEventId)
+      const startEvents = await pool!.query<{ id: string }>(
+        `SELECT "id" FROM "agent_events" WHERE "sessionId"=$1 AND "turnId"=$2 AND "taskId"=$3
+           AND "type"='step.started' AND "correlationId"=$4 LIMIT 2`,
+        [value.sessionId, value.turnId, rootTaskId, heldStep.id],
+      )
+      expect(startEvents.rows).toHaveLength(1)
+      expect(agendaEvent.causationId).toBe(startEvents.rows[0]?.id)
+      const agendaEnvelope = record(agendaEvent.payload)
+      const agendaReceipt = record(agendaEnvelope?.payload) ?? agendaEnvelope
+      expect(agendaReceipt).toMatchObject({ schemaVersion: "agent-harness.cognitive-agenda-receipt.v1",
+        sessionId: value.sessionId, turnId: value.turnId, taskId: rootTaskId, stepId: heldStep.id,
+        resumeFence: { inputThroughSequence: heldStep.inputThroughSequence, consumedInputIds: consumedIds } })
+      expect(agendaReceipt).not.toHaveProperty("objectiveProgressSnapshot")
+      expect(agendaReceipt).not.toHaveProperty("progressDelta")
+      expect(Object.keys(agendaReceipt ?? {}).sort()).toEqual([
+        "blockedBy", "externalDataPolicy", "goalRevision", "nextAction", "planRevision", "resumeFence",
+        "schemaVersion", "sessionId", "signals", "stepId", "taskId", "turnId",
+      ])
+      const consumedSteersAtCrash = await pool!.query<{ id: string; status: string; consumedByStepId: string | null; acceptedSequence: string }>(
+        `SELECT "id", "status", "consumedByStepId", "acceptedSequence"::text AS "acceptedSequence" FROM "agent_inputs"
+         WHERE "id"=ANY($1::text[]) AND "userId"=$2 AND "sessionId"=$3 AND "targetTurnId"=$4 ORDER BY "acceptedSequence"`,
+        [acceptedSteers.map(input => input.inputId), value.userId, value.sessionId, value.turnId],
+      )
+      expect(consumedSteersAtCrash.rows).toHaveLength(72)
+      expect(consumedSteersAtCrash.rows.every(input => input.status === "consumed" && input.consumedByStepId === heldStep.id)).toBe(true)
+      const agendaOutbox = await pool!.query(
+        `SELECT "id" FROM "agent_outbox" WHERE "aggregateId"=$1 AND "topic"='agent.events' AND "idempotencyKey"=$2 LIMIT 2`,
+        [value.sessionId, `agent-event:${heldStep.agendaEventId}`],
+      )
+      expect(agendaOutbox.rowCount).toBe(1)
+
+      const secondExit = waitForProcessExit(workerTwo)
+      for (const event of processDiscoveryTurnWorkerDiagnostics(workerTwo, undefined)) {
+        if (event.event === "active" && typeof event.generation === "number") {
+          noteFixtureSigkillTurnJob(workerTwo, TURN_QUEUE_NAME, turnDispatch.turnJobId(value.turnId, event.generation))
+        }
+      }
+      expect(workerTwo.kill("SIGKILL")).toBe(true)
+      await secondExit
+      expect(workerTwo.signalCode).toBe("SIGKILL")
+      const expiredRootLease = await pool!.query(
+        `UPDATE "sub_agent_tasks" SET "leaseExpiresAt"=clock_timestamp()-INTERVAL '1 second', "updatedAt"=CURRENT_TIMESTAMP
+         WHERE "id"=$1 AND "sessionId"=$2 AND "turnId"=$3 AND "rootTaskId"=$1 AND "status"='running'
+           AND "attemptCount"=1 AND "leaseOwner"=$4 AND "leaseExpiresAt">clock_timestamp()
+           AND "interruptRequestedAt" IS NULL RETURNING "id"`,
+        [rootTaskId, value.sessionId, value.turnId, checkpointOwnerId],
+      )
+      expect(expiredRootLease.rowCount).toBe(1)
+      const expiredTurnLease = await pool!.query(
+        `UPDATE "agent_turns" SET "leaseExpiresAt"=clock_timestamp()-INTERVAL '1 second', "updatedAt"=CURRENT_TIMESTAMP
+         WHERE "id"=$1 AND "sessionId"=$2 AND "userId"=$3 AND "status"='in_progress'
+           AND "leaseOwnerId"=$4 AND "leaseVersion"=$5 AND "leaseExpiresAt">clock_timestamp() RETURNING "id"`,
+        [value.turnId, value.sessionId, value.userId, checkpointOwnerId, checkpoint.rows[0]!.leaseVersion],
+      )
+      expect(expiredTurnLease.rowCount).toBe(1)
+
+      workerThree = startTaskGraphRestartWorker("resume-discovery", {
+        ...value, jobId, rootTaskId, objectiveStart: true, holdRootBeforeModelStart: true,
+        boundedV1ObjectiveResume: true, boundedV1ObjectiveWaitId: wait.id, captureObjectiveContextFingerprint: true,
+      }, workerEnv)
+      await waitForProcessLine(workerThree, "P3_DISCOVERY_SECOND_WORKER_READY ", 45_000)
+      const resumedGateLine = await waitForProcessLine(workerThree, "P3_DISCOVERY_ROOT_BEFORE_MODEL_START ", 90_000)
+      expect(record(JSON.parse(resumedGateLine.slice("P3_DISCOVERY_ROOT_BEFORE_MODEL_START ".length)))).toEqual({ modelStartedPersisted: false })
+      const turnLease = await pool!.query<{ status: string; rootTaskId: string | null; leaseOwnerId: string | null; leaseVersion: number; leaseExpiresAt: Date | null }>(
+        `SELECT "status", "rootTaskId", "leaseOwnerId", "leaseVersion", "leaseExpiresAt" FROM "agent_turns"
+         WHERE "id"=$1 AND "sessionId"=$2 AND "userId"=$3`, [value.turnId, value.sessionId, value.userId],
+      )
+      expect(turnLease.rows).toHaveLength(1)
+      expect(turnLease.rows[0]).toMatchObject({ status: "in_progress", rootTaskId,
+        leaseOwnerId: `p3-process-restart-discovery-worker-${workerThree.pid}`,
+        leaseVersion: expect.any(Number), leaseExpiresAt: expect.any(Date) })
+      expect(turnLease.rows[0]!.leaseVersion).toBeGreaterThan(checkpoint.rows[0]!.leaseVersion)
+      expect(turnLease.rows[0]!.leaseExpiresAt!.getTime()).toBeGreaterThan(Date.now())
+      const reboundRoot = await pool!.query<{
+        status: string; attemptCount: number; leaseOwner: string | null; leaseExpiresAt: Date | null
+        leaseValid: boolean; interruptRequestedAt: Date | null
+      }>(`SELECT "status", "attemptCount", "leaseOwner", "leaseExpiresAt",
+          "leaseExpiresAt">clock_timestamp() AS "leaseValid", "interruptRequestedAt"
+        FROM "sub_agent_tasks" WHERE "id"=$1 AND "sessionId"=$2 AND "turnId"=$3 AND "rootTaskId"=$1`,
+      [rootTaskId, value.sessionId, value.turnId])
+      expect(reboundRoot.rows).toHaveLength(1)
+      expect(reboundRoot.rows[0]).toMatchObject({ status: "running", attemptCount: 1,
+        leaseOwner: `p3-process-restart-discovery-worker-${workerThree.pid}`,
+        leaseExpiresAt: expect.any(Date), leaseValid: true, interruptRequestedAt: null })
+      const beforeResumeModel = await pool!.query<{
+        id: string; ordinal: number; status: string; stepStarted: number; agendas: number; modelStarted: number
+      }>(
+        `SELECT step."id", step."ordinal", step."status",
+          (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=step."sessionId"
+            AND event."turnId"=step."turnId" AND event."taskId"=step."taskId" AND event."type"='step.started'
+            AND event."correlationId"=step."id") AS "stepStarted",
+          (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=step."sessionId"
+            AND event."turnId"=step."turnId" AND event."taskId"=step."taskId" AND event."type"='cognitive.agenda'
+            AND event."correlationId"=step."id") AS "agendas",
+          (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=step."sessionId"
+            AND event."turnId"=step."turnId" AND event."taskId"=step."taskId" AND event."type"='model.started'
+            AND event."correlationId"=step."id") AS "modelStarted"
+         FROM "agent_steps" AS step WHERE step."id"=$1 AND step."sessionId"=$2 AND step."turnId"=$3 AND step."taskId"=$4`,
+        [heldStep.id, value.sessionId, value.turnId, rootTaskId],
+      )
+      expect(beforeResumeModel.rows).toEqual([{ id: heldStep.id, ordinal: expectedHeldOrdinal,
+        status: "streaming", stepStarted: 1, agendas: 1, modelStarted: 0 }])
+      const resumeModelDeadline = Date.now() + 90_000
+      const waitForResumeModelPhase = (prefix: string) =>
+        waitForProcessLine(workerThree!, prefix, Math.max(1, resumeModelDeadline - Date.now()))
+      workerThree.stdin?.write("continue-before-model-start\n")
+      try {
+        await waitForResumeModelPhase("P3_OBJECTIVE_MODEL_START_CONTINUED")
+        await waitForResumeModelPhase("P3_OBJECTIVE_MODEL_START_PERSISTED")
+        await waitForResumeModelPhase("P3_OBJECTIVE_ROOT_MODEL_STREAM ")
+      } catch (error: unknown) {
+        let safeDiagnostic: RecordValue = { available: false }
+        try {
+          safeDiagnostic = await objectivePreModelRestartFailureDiagnostic(pool!, workerThree, {
+            turnId: value.turnId, sessionId: value.sessionId, userId: value.userId, rootTaskId,
+            heldStepId: heldStep.id, waitId: wait.id, priorLeaseVersion: checkpoint.rows[0]!.leaseVersion,
+            acceptedInputIds: acceptedSteers.map(input => input.inputId), workerSlot: "worker3",
+          })
+        } catch { safeDiagnostic = { available: false } }
+        const appendFailure = record(record(safeDiagnostic.process)?.modelStartAppendFailure)
+        const contextBinding = record(appendFailure?.contextBinding)
+        if (appendFailure?.observed === true && contextBinding?.available === true && contextBinding.receiptPresent === true
+          && contextBinding.contextDigestMatchesCurrent === false) {
+          safeDiagnostic = { ...safeDiagnostic, contextFingerprintComparison: objectiveContextFingerprintComparison(
+            workerTwo.privateDiagnosticOutput ?? [], workerThree.privateDiagnosticOutput ?? [],
+          ) }
+        }
+        const failureKind = error instanceof Error && error.message.startsWith("Timed out waiting for")
+          ? "timeout" : "worker_exit_or_wait_error"
+        throw new Error("Bounded-v1 ObjectiveStart resumed model phase failure: " + failureKind
+          + "; safeDiagnostic=" + JSON.stringify(safeDiagnostic))
+      }
+      await waitForTurnStatus(pool!, value.turnId, "completed", 90_000, DISCOVERY_RESTART_WAIT_CALL_ID)
+      const resumed = await pool!.query<{
+        id: string; ordinal: number; status: string; inputThroughSequence: string; consumedInputIds: unknown
+        rootStepCount: number; rootAgendaCount: number
+        agendaEventId: string | null; stepStarted: number; agendas: number; modelStarted: number; modelCompleted: number; modelFailed: number
+      }>(`SELECT step."id", step."ordinal", step."status",
+          step."inputThroughSequence"::text AS "inputThroughSequence", step."consumedInputIds",
+          (SELECT COUNT(*)::int FROM "agent_steps" AS root_step WHERE root_step."sessionId"=step."sessionId"
+            AND root_step."turnId"=step."turnId" AND root_step."taskId"=step."taskId") AS "rootStepCount",
+          (SELECT COUNT(*)::int FROM "agent_events" AS root_event WHERE root_event."sessionId"=step."sessionId"
+            AND root_event."turnId"=step."turnId" AND root_event."taskId"=step."taskId"
+            AND root_event."type"='cognitive.agenda') AS "rootAgendaCount",
+          (SELECT event."id" FROM "agent_events" AS event WHERE event."sessionId"=step."sessionId"
+            AND event."turnId"=step."turnId" AND event."taskId"=step."taskId" AND event."type"='cognitive.agenda'
+            AND event."correlationId"=step."id" ORDER BY event."sequence" LIMIT 1) AS "agendaEventId",
+          (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=step."sessionId"
+            AND event."turnId"=step."turnId" AND event."taskId"=step."taskId" AND event."type"='step.started'
+            AND event."correlationId"=step."id") AS "stepStarted",
+          (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=step."sessionId"
+            AND event."turnId"=step."turnId" AND event."taskId"=step."taskId" AND event."type"='cognitive.agenda'
+            AND event."correlationId"=step."id") AS "agendas",
+          (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=step."sessionId"
+            AND event."turnId"=step."turnId" AND event."taskId"=step."taskId" AND event."type"='model.started'
+            AND event."correlationId"=step."id") AS "modelStarted",
+          (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=step."sessionId"
+            AND event."turnId"=step."turnId" AND event."taskId"=step."taskId" AND event."type"='model.completed'
+            AND event."correlationId"=step."id") AS "modelCompleted",
+          (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=step."sessionId"
+            AND event."turnId"=step."turnId" AND event."taskId"=step."taskId" AND event."type"='model.failed'
+            AND event."correlationId"=step."id") AS "modelFailed"
+        FROM "agent_steps" AS step JOIN "agent_turns" AS turn ON turn."id"=step."turnId" AND turn."sessionId"=step."sessionId"
+        JOIN "agent_sessions" AS session ON session."id"=step."sessionId" AND session."userId"=turn."userId"
+        WHERE step."id"=$1 AND step."sessionId"=$2 AND step."turnId"=$3 AND step."taskId"=$4
+          AND turn."userId"=$5 AND turn."rootTaskId"=$4 AND session."userId"=$5 LIMIT 2`,
+      [heldStep.id, value.sessionId, value.turnId, rootTaskId, value.userId])
+      expect(resumed.rows).toHaveLength(1)
+      expect(resumed.rows[0]).toMatchObject({ id: heldStep.id, ordinal: expectedHeldOrdinal,
+        status: "completed", inputThroughSequence: heldStep.inputThroughSequence,
+        consumedInputIds: consumedIds, rootStepCount: 3, rootAgendaCount: 3, agendaEventId: heldStep.agendaEventId,
+        stepStarted: 1, agendas: 1, modelStarted: 1, modelCompleted: 1, modelFailed: 0 })
+      const completedTurn = await pool!.query<{ status: string; finalResponse: string | null }>(
+        `SELECT "status", "finalResponse" FROM "agent_turns" WHERE "id"=$1 AND "sessionId"=$2 AND "userId"=$3`,
+        [value.turnId, value.sessionId, value.userId],
+      )
+      expect(completedTurn.rows).toHaveLength(1)
+      expect(completedTurn.rows[0]?.status).toBe("completed")
+      expect(record(JSON.parse(completedTurn.rows[0]?.finalResponse ?? "null"))).toMatchObject({
+        schemaVersion: "agent-harness.v2.final", completed: true, terminalReason: "goal_satisfied",
+      })
+      const finalWait = await pool!.query<{ id: string; stepId: string; status: string; targetTaskIds: unknown; matchedTaskIds: unknown; result: unknown; consumedAt: Date | null }>(
+        `SELECT "id", "stepId", "status", "targetTaskIds", "matchedTaskIds", "result", "consumedAt" FROM "agent_wait_conditions"
+         WHERE "userId"=$1 AND "sessionId"=$2 AND "turnId"=$3 AND "parentTaskId"=$4 AND "idempotencyKey"=$5 LIMIT 2`,
+        [value.userId, value.sessionId, value.turnId, rootTaskId, `p3-process-restart-discovery-wait:${value.turnId}`],
+      )
+      expect(finalWait.rows).toEqual([wait])
+      const steersAfterResume = await pool!.query<{ id: string; status: string; consumedByStepId: string | null; acceptedSequence: string }>(
+        `SELECT "id", "status", "consumedByStepId", "acceptedSequence"::text AS "acceptedSequence" FROM "agent_inputs"
+         WHERE "id"=ANY($1::text[]) AND "userId"=$2 AND "sessionId"=$3 AND "targetTurnId"=$4 ORDER BY "acceptedSequence"`,
+        [acceptedSteers.map(input => input.inputId), value.userId, value.sessionId, value.turnId],
+      )
+      expect(steersAfterResume.rows).toEqual(consumedSteersAtCrash.rows)
+      const finalBudget = await pool!.query<{
+        usedSteps: number; scoutSteps: number; familyUsedSteps: number; turnBudget: unknown; rootBudget: unknown
+      }>(
+        `SELECT (SELECT COUNT(*)::int FROM "agent_steps" AS step WHERE step."sessionId"=turn."sessionId"
+            AND step."turnId"=turn."id" AND step."taskId"=turn."rootTaskId") AS "usedSteps",
+          (SELECT COUNT(*)::int FROM "agent_steps" AS step WHERE step."sessionId"=turn."sessionId"
+            AND step."turnId"=turn."id" AND step."taskId"=$5) AS "scoutSteps",
+          (SELECT COUNT(*)::int FROM "agent_steps" AS family_step
+            LEFT JOIN "sub_agent_tasks" AS family_task ON family_task."id"=family_step."taskId"
+              AND family_task."sessionId"=family_step."sessionId" AND family_task."turnId"=family_step."turnId"
+            WHERE family_step."sessionId"=turn."sessionId" AND family_step."turnId"=turn."id"
+              AND (family_step."taskId" IS NULL OR family_task."rootTaskId"=turn."rootTaskId")) AS "familyUsedSteps",
+          turn."budgetSnapshot" AS "turnBudget", root."budgetSnapshot" AS "rootBudget"
+         FROM "agent_turns" AS turn JOIN "sub_agent_tasks" AS root
+           ON root."id"=turn."rootTaskId" AND root."sessionId"=turn."sessionId" AND root."turnId"=turn."id"
+         JOIN "agent_sessions" AS session ON session."id"=turn."sessionId" AND session."userId"=turn."userId"
+         WHERE turn."id"=$1 AND turn."sessionId"=$2 AND turn."userId"=$3 AND turn."rootTaskId"=$4 LIMIT 2`,
+        [value.turnId, value.sessionId, value.userId, rootTaskId, scout.rows[0]!.id],
+      )
+      expect(finalBudget.rows).toHaveLength(1)
+      expect(finalBudget.rows[0]).toMatchObject({ usedSteps: 3, scoutSteps: 2, familyUsedSteps: 5 })
+      expect(record(record(finalBudget.rows[0]?.turnBudget)?.limits)?.maxSteps).toBe(5)
+      expect(record(record(finalBudget.rows[0]?.rootBudget)?.limits)?.maxSteps).toBe(5)
+      expect(workerThree.output.filter(line => line === "P3_BOUNDED_V1_OBJECTIVE_FINAL_CANDIDATE")).toHaveLength(1)
+      const rounds = workerThree.output.filter(line => line.startsWith("P3_OBJECTIVE_ROOT_MODEL_STREAM "))
+        .map(line => record(JSON.parse(line.slice("P3_OBJECTIVE_ROOT_MODEL_STREAM ".length)))?.round)
+      expect(rounds).toEqual([1])
       await stopProcessFixture(workerThree)
       workerThree = undefined
     } finally {
