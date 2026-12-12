@@ -17,6 +17,7 @@ import type { TurnExecutor, TurnExecutionResult } from "./turns/turn-queue.js"
 import type { TurnLease } from "./turns/lease.js"
 import type { TurnEngineOptions, TurnEngineStore } from "./turns/turn-engine-types.js"
 import { loadCanonicalTurnState, type CanonicalTurnState, type CanonicalTurnStateLoadOptions } from "./canonical-turn-state.js"
+import { recoverProviderResultUnknown } from "./turns/turn-provider-result-unknown-recovery.js"
 import { loadSelectedJobPreparation } from "./selected-job-preparation.js"
 import { taskGraphRuntimeForTurn } from "./subagents/task-graph-templates.js"
 import { readSelectedJobSourceDigestWithClient } from "./subagents/selected-job-artifact-context.js"
@@ -24,7 +25,7 @@ import { AgentTreeManager } from "./subagents/manager.js"
 import { PgSubagentTaskStore } from "./subagents/pg-store.js"
 import { createPgRootTaskStore, type RootTaskStore } from "./subagents/root-task-store.js"
 import type { ExecutionOwnerFence } from "./execution-owner.js"
-import { noopCanonicalExecutionProjection, type CanonicalExecutionProjection } from "./canonical-execution-projection.js"
+import { finishCanonicalTurnProjections, noopCanonicalExecutionProjection, type CanonicalExecutionProjection } from "./canonical-execution-projection.js"
 import { noopCanonicalSessionProjection, type CanonicalSessionProjection } from "./canonical-session-projection.js"
 import type { ProductionAgentFlags } from "./production-agent-flags.js"
 import { assertCanonicalCoordinationSurface, assertCanonicalQuestionStore, assertCanonicalQuestionSurface, classifyToolCallRecovery, durableLifecycleSink, durablePolicyDecisionRecorder, isNativeQuestionWaitEnabled, isResumableRootResult } from "./turns/canonical-runtime-tool-recovery.js"
@@ -110,19 +111,15 @@ export async function createCanonicalTurnRuntime(pool: pg.Pool, options: Canonic
     const terminal = await reconcileTerminal?.({ lease, now: now() })
     // A woke Turn may carry a prior waiting result until ensure() rebinds it; only durable terminal results short-circuit.
     if (terminal && !isResumableRootResult(terminal.result)) {
-      await executionProjection.finish({
-        userId: lease.userId,
-        sessionId: lease.sessionId,
-        turnId: lease.turnId,
-        result: { status: terminal.result.status, errorCode: terminal.result.summary },
-      })
-      await sessionProjection.finish({
-        userId: lease.userId,
-        sessionId: lease.sessionId,
-        turnId: lease.turnId,
-        result: { status: terminal.result.status, errorCode: terminal.result.summary },
-      })
+      await finishCanonicalTurnProjections(executionProjection, sessionProjection, { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId },
+        { status: terminal.result.status, errorCode: terminal.result.summary })
       return terminal.result
+    }
+    const unknownProviderResult = await recoverProviderResultUnknown(pool, lease, now())
+    if (unknownProviderResult) {
+      await finishCanonicalTurnProjections(executionProjection, sessionProjection, { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId },
+        { status: "failed", errorCode: unknownProviderResult.errorCode })
+      return { status: "failed", summary: unknownProviderResult.errorCode }
     }
     const setup = await prepareCanonicalTurnSetup({ pool, lease, signal, now, options, manager, rootTasks, executionProjection, sessionProjection, coordinationEnabled, childExecutionEnabled, consumeWaitOutcomes, batchCompletionGate: createCanonicalSelectedJobBatchRuntime })
     if ("earlyResult" in setup) return setup.earlyResult
@@ -232,7 +229,7 @@ export async function createCanonicalTurnRuntime(pool: pg.Pool, options: Canonic
       ...(contextBuilder.preflightDiscoveryPersonaMemory ? { preflightDiscoveryPersonaMemory: contextBuilder.preflightDiscoveryPersonaMemory } : {}),
       store: turnStore, model, tools: rootTools, ...rootToolGuards,
       rootInputId: state.rootInputId, rootTaskId: root.id, taskId: root.id,
-      actorRole, capabilities: toolCapabilities, signal,
+      actorRole, capabilities: toolCapabilities, signal, ...(state.ordinaryObjectiveContextBinding ? { ordinaryObjectiveContextBinding: true as const } : {}),
       nativeSemanticProgressMode,
       budget: limits(state.budgetSnapshot), resume: state.resume, now, publishReasoningSummary: false,
       steeringMarkerState: { active: state.steeringMarkers?.active ?? [] }, ...(taskGraphPlanningEnabled ? { refreshTaskGraphBeforeStep: turnCoordination.refresh, refreshTaskGraphAfterReadyWait: turnCoordination.refresh, refreshTaskGraphAfterPlan: turnCoordination.refresh } : {}),
@@ -244,7 +241,7 @@ export async function createCanonicalTurnRuntime(pool: pg.Pool, options: Canonic
     await executionProjection.start({ userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId })
     await sessionProjection.start({ userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId })
     const result = await engine.run(); const discoveryShortlist = interactiveDiscoveryMode ? terminalInteractiveDiscoveryShortlist(result.status, acceptedDiscoveryShortlist, discoveryFailureCode) : undefined
-    if (!atomicNoProgressCommitted) await rootTasks.finish({ lease, rootTaskId: root.id, result, ...(discoveryShortlist ? { metadata: { interactiveDiscoveryShortlist: discoveryShortlist } } : {}), now: now() }) // Root finalizes before projections so retry can reconcile projection failures.
+    if (!atomicNoProgressCommitted && !(state.ordinaryObjectiveContextBinding && result.errorCode === "provider_result_unknown")) await rootTasks.finish({ lease, rootTaskId: root.id, result, ...(discoveryShortlist ? { metadata: { interactiveDiscoveryShortlist: discoveryShortlist } } : {}), now: now() }) // Root finalizes before projections so retry can reconcile projection failures.
     if (!webOwnsExecution) await executionProjection.finish({ userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, result }); await sessionProjection.finish({ userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, result })
     return { status: result.status, summary: result.errorCode, ...(result.waitId ? { waitId: result.waitId } : {}) }
   }

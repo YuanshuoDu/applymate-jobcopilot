@@ -10,6 +10,7 @@ export interface SupervisorTurnSummary {
   readonly selectedJobBatchPreparation?: true
   readonly status: string
   readonly modelSettingsRecovery?: 'settings_changed' | 'settings_unconfirmed'
+  readonly providerResultUnknown?: true
   readonly revision: number
   readonly activeStepId: string | null
   readonly finalItemId: string | null
@@ -38,7 +39,6 @@ export interface SupervisorTaskSummary {
   readonly createdAt?: string
   readonly updatedAt?: string
 }
-
 export interface SupervisorTreeInput {
   readonly turns: readonly SupervisorTurnSummary[]
   readonly items: readonly TimelineItem[]
@@ -46,18 +46,20 @@ export interface SupervisorTreeInput {
   readonly expectedSessionId?: string
   readonly labels?: SupervisorTreeLabels
 }
-
 export interface SupervisorTreeLabels {
   readonly task: string
   readonly step: string
   readonly tool: string
 }
-
 const DEFAULT_LABELS: SupervisorTreeLabels = { task: 'Task', step: 'Step', tool: 'Tool' }
 const ACTIVE_TASK_STATUSES = new Set(['queued', 'running', 'retrying', 'waiting', 'waiting_for_user'])
 const ACTIVE_TURN_STATUSES = new Set(['queued', 'in_progress', 'waiting_for_dependency', 'waiting_for_approval', 'waiting_for_user'])
 export type TaskInterruptStatus = 'accepted' | 'interrupted' | 'failed'
 
+export function hasUnknownProviderResult(turn: SupervisorTurnSummary | null, sessionId: string): boolean {
+  return Boolean(turn && turn.sessionId === sessionId && turn.status === 'failed' && turn.completedAt
+    && turn.providerResultUnknown === true)
+}
 /** Projects interruption status from task rows and durable timeline events. */
 export function taskInterruptStatus(task: SupervisorTaskSummary, items: readonly TimelineItem[]): TaskInterruptStatus | null {
   if (task.status === 'interrupted') return 'interrupted'
@@ -67,13 +69,11 @@ export function taskInterruptStatus(task: SupervisorTaskSummary, items: readonly
   const type = record(event?.content).eventType
   return type === 'task.interrupt.accepted' ? 'accepted' : type === 'task.interrupt.failed' ? 'failed' : null
 }
-
 export function taskIsInterruptible(task: SupervisorTaskSummary, turn: SupervisorTurnSummary | undefined, status: TaskInterruptStatus | null): boolean {
   return Boolean(turn && task.rootTaskId && task.id !== task.rootTaskId && task.parentTaskId
     && ACTIVE_TASK_STATUSES.has(task.status) && ACTIVE_TURN_STATUSES.has(turn.status)
     && status !== 'accepted' && status !== 'interrupted')
 }
-
 export function projectSelectedTaskInterrupt(tasks: readonly SupervisorTaskSummary[], turns: readonly SupervisorTurnSummary[], selectedNode: TaskTreeNode | undefined, items: readonly TimelineItem[]) {
   const task = selectedNode?.kind === 'task' ? tasks.find(candidate => `task:${candidate.id}` === selectedNode.id) : undefined
   if (!task) return null

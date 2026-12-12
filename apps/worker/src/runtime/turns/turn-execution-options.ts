@@ -43,6 +43,8 @@ export type PrepareFinalDependencyWait = (input: PrepareFinalDependencyWaitInput
   | Promise<null | Readonly<{ taskIds: readonly string[] }>>
 
 export type TurnExecutionOptions = {
+  /** Server-derived persistence requirement, not an execution authorization. */
+  readonly ordinaryObjectiveContextBinding?: true
   /** Private recovery marker for a Root batch rejected before any tool dispatch. */
   readonly dependencyWaitBatchRejected?: true
   readonly identity: TurnExecutionIdentity

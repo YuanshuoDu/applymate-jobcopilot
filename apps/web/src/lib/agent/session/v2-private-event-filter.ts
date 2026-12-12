@@ -15,6 +15,7 @@ const PRIVATE_EVENT_TYPES = new Set([
   "agent.plan.root_task_history_memory_snapshot",
   "agent.plan.root_task_history_chronology_witness",
   "agent.plan.root_task_history_search_footprint_snapshot",
+  "agent.plan.provider_result_unknown_receipt",
 ])
 
 export function isPrivateV2EventType(type: string): boolean {

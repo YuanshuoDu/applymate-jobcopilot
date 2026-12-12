@@ -139,6 +139,7 @@ export interface TurnQueryRow extends CursorRow {
   status: string
   revision: number
   input: unknown
+  providerResultUnknown?: boolean
   createdAt: Date
   updatedAt: Date
   completedAt: Date | null
@@ -160,6 +161,7 @@ export function turnDto(row: TurnQueryRow) {
     ...(selectedJobId ? { selectedJobId } : {}), ...(selectedJobBatchPreparation ? { selectedJobBatchPreparation } : {}),
     status: row.status,
     revision: row.revision,
+    ...(row.providerResultUnknown === true && row.status === "failed" && row.completedAt ? { providerResultUnknown: true as const } : {}),
     activeStepId: row.steps[0]?.id ?? null,
     finalItemId: row.items[0]?.id ?? null,
     createdAt: row.createdAt.toISOString(),
