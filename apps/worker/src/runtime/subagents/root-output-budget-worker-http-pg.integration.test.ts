@@ -1,3 +1,4 @@
+import { EventEmitter } from "node:events"
 import { spawn, type ChildProcess } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import { createServer, type IncomingMessage } from "node:http"
@@ -42,6 +43,32 @@ type Exchange = {
   status: number; code?: string; cap?: number; operationId?: string
 }
 type Marker = { type: "worker_ready" | "root_started" | "scout_spawned" | "unexpected_execution" | "worker_failed"; cap?: number; stage?: string }
+type WorkerExit = Readonly<{ state: "exited"; code: number | null; signal: NodeJS.Signals | null }>
+  | Readonly<{ state: "spawn_failed" | "unconfirmed" }>
+
+function observeExit(child: ChildProcess): Promise<WorkerExit> {
+  return new Promise(resolve => child.once("exit", (code, signal) => resolve({ state: "exited", code, signal })))
+}
+
+function waitForExitBefore(exit: Promise<WorkerExit>, timeoutMs: number): Promise<WorkerExit | undefined> {
+  return new Promise(resolve => {
+    const timer = setTimeout(() => resolve(undefined), timeoutMs)
+    void exit.then(result => { clearTimeout(timer); resolve(result) })
+  })
+}
+
+function fakeChildProcess(connected: boolean, exitsAfterKill: boolean): ChildProcess {
+  const child = new EventEmitter() as unknown as ChildProcess
+  const kill = vi.fn((signal: NodeJS.Signals) => {
+    if (exitsAfterKill) {
+      Object.assign(child, { signalCode: signal })
+      child.emit("exit", null, signal)
+    }
+    return true
+  })
+  Object.assign(child, { connected, exitCode: null, signalCode: null, pid: 1, kill })
+  return child
+}
 
 async function body(request: IncomingMessage): Promise<string> {
   const chunks: Buffer[] = []
@@ -114,9 +141,15 @@ function launchWorker(ids: { userId: string; sessionId: string; turnId: string; 
     cwd: process.cwd(), env, stdio: ["ignore", "ignore", "ignore", "ipc"],
   })
   child.on("message", message => markers.push(message as Marker))
-  const exit = new Promise<number | null>(resolve => {
-    child.once("error", () => resolve(null))
-    child.once("exit", resolve)
+  let spawnFailed = false
+  const exit = new Promise<WorkerExit>(resolve => {
+    child.on("error", () => {
+      if (child.pid === undefined) {
+        spawnFailed = true
+        resolve({ state: "spawn_failed" })
+      }
+    })
+    child.once("exit", (code, signal) => resolve({ state: "exited", code, signal }))
   })
   function send(command: string) {
     if (!child.connected) throw new Error("The fixture Worker lost its IPC channel")
@@ -128,6 +161,7 @@ function launchWorker(ids: { userId: string; sessionId: string; turnId: string; 
       const failure = markers.find(marker => marker.type === "worker_failed" || marker.type === "unexpected_execution")
       if (failure) throw new Error(`Fixture Worker failed before ${type}: ${failure.stage ?? failure.type}`)
       if (markers.some(marker => marker.type === type)) return
+      if (spawnFailed) throw new Error("Fixture Worker could not start")
       if (child.exitCode !== null || child.signalCode !== null) throw new Error(`Fixture Worker exited before ${type}`)
       await delay(50)
     }
@@ -136,10 +170,55 @@ function launchWorker(ids: { userId: string; sessionId: string; turnId: string; 
   return { child, markers, send, exit, waitForMarker }
 }
 
-async function shutdown(child: ChildProcess, exit: Promise<number | null>, send: () => void) {
-  if (child.connected) send()
-  const stop = setTimeout(() => child.kill("SIGKILL"), 8_000)
-  try { return await exit } finally { clearTimeout(stop) }
+async function shutdown(child: ChildProcess, exit: Promise<WorkerExit>, send: () => void,
+  gracefulTimeoutMs = 8_000, forcedTimeoutMs = 2_000): Promise<WorkerExit> {
+  const gracefulWait = waitForExitBefore(exit, gracefulTimeoutMs)
+  if (child.connected) {
+    try { send() } catch { /* The exit wait and forced-stop deadline still apply. */ }
+  }
+  const gracefulExit = await gracefulWait
+  if (gracefulExit) return gracefulExit
+  const forcedWait = waitForExitBefore(exit, forcedTimeoutMs)
+  if (child.exitCode === null && child.signalCode === null) {
+    try { child.kill("SIGKILL") } catch { /* Wait for exit until the bounded deadline. */ }
+  }
+  return await forcedWait ?? { state: "unconfirmed" }
+}
+
+if (!enabled) {
+  describe("Worker HTTP fixture shutdown", () => {
+    it("joins process exit when IPC has already disconnected", async () => {
+      const child = fakeChildProcess(false, false)
+      const exit = observeExit(child)
+      const send = vi.fn()
+      const stopped = shutdown(child, exit, send, 50, 50)
+      queueMicrotask(() => {
+        Object.assign(child, { exitCode: 0 })
+        child.emit("exit", 0, null)
+      })
+      await expect(stopped).resolves.toEqual({ state: "exited", code: 0, signal: null })
+      expect(send).not.toHaveBeenCalled()
+      expect(child.kill).not.toHaveBeenCalled()
+    })
+
+    it("keeps the deadline armed when shutdown IPC throws and never treats SIGKILL as success", async () => {
+      const child = fakeChildProcess(true, true)
+      const exit = observeExit(child)
+      const send = vi.fn(() => { throw new Error("fixture IPC closed") })
+      const stopped = await shutdown(child, exit, send, 5, 50)
+      expect(send).toHaveBeenCalledOnce()
+      expect(child.kill).toHaveBeenCalledWith("SIGKILL")
+      expect(stopped).toEqual({ state: "exited", code: null, signal: "SIGKILL" })
+      expect(stopped).not.toEqual({ state: "exited", code: 0, signal: null })
+    })
+
+    it("returns a bounded unconfirmed outcome when the child does not emit exit after termination", async () => {
+      const child = fakeChildProcess(false, false)
+      const stopped = await shutdown(child, observeExit(child), vi.fn(), 5, 5)
+      expect(child.kill).toHaveBeenCalledWith("SIGKILL")
+      expect(stopped).toEqual({ state: "unconfirmed" })
+    })
+  })
 }
 
 type Reservation = {
@@ -161,6 +240,12 @@ describePg("Worker HTTP shared Root output budget on disposable services", () =>
     const exchanges: Exchange[] = []
     let server: Awaited<ReturnType<typeof loopbackRoute>> | undefined
     let worker: ReturnType<typeof launchWorker> | undefined
+    let workerStop: Promise<WorkerExit> | undefined
+    const stopWorker = () => {
+      if (!worker) return Promise.resolve<WorkerExit>({ state: "spawn_failed" })
+      workerStop ??= shutdown(worker.child, worker.exit, () => worker!.send("shutdown"))
+      return workerStop
+    }
     vi.stubEnv("AGENT_WORKER_SECRET", secret)
     vi.stubEnv("AGENT_ROOT_MAX_OUTPUT_TOKENS", "64")
     // @ts-expect-error The Worker Vitest alias loads the Web module at runtime.
@@ -246,7 +331,7 @@ describePg("Worker HTTP shared Root output budget on disposable services", () =>
         )
         return { status: turn?.status, code: /^[a-z_]+$/.test(turn?.error ?? "") ? turn?.error : null }
       }, { timeout: 10_000 }).toEqual({ status: "completed", code: null })
-      expect(await shutdown(worker.child, worker.exit, () => worker!.send("shutdown"))).toBe(0)
+      expect(await stopWorker()).toEqual({ state: "exited", code: 0, signal: null })
       expect(worker.markers.map(marker => marker.type).sort()).toEqual(["root_started", "scout_spawned", "worker_ready"])
       expect(exchanges.map(({ operation, status }) => [operation, status])).toEqual([
         ["authorize", 200], ["start", 200], ["authorize", 429], ["settle", 200],
@@ -261,12 +346,14 @@ describePg("Worker HTTP shared Root output budget on disposable services", () =>
       expect((await pool.query(`SELECT count(*)::int AS calls FROM "agent_items"
         WHERE "sessionId" = $1 AND "turnId" = $2 AND "type" = 'tool_call'`, [sessionId, turnId])).rows).toEqual([{ calls: 0 }])
     } finally {
-      if (worker?.child.connected) await shutdown(worker.child, worker.exit, () => worker!.send("shutdown"))
+      const workerExit = await stopWorker()
       await server?.close()
       try {
-        await pool.query('DELETE FROM "agent_outbox" WHERE "aggregateId" = $1', [sessionId])
-        await pool.query("DELETE FROM ai_usage_events WHERE user_id = $1", [userId])
-        await pool.query('DELETE FROM "User" WHERE "id" = $1', [userId])
+        if (workerExit.state !== "unconfirmed") {
+          await pool.query('DELETE FROM "agent_outbox" WHERE "aggregateId" = $1', [sessionId])
+          await pool.query("DELETE FROM ai_usage_events WHERE user_id = $1", [userId])
+          await pool.query('DELETE FROM "User" WHERE "id" = $1', [userId])
+        }
       } finally {
         await db.$disconnect()
         await pool.end()
