@@ -14,14 +14,14 @@ import { ROLE_RESULT_SCHEMA } from "./subagents/role-results.js"
 import { currentTaskGraph, loadTaskGraph, type GraphTaskRow } from "./subagents/task-graph-pg-state.js"
 import { TASK_GRAPH_FINAL_SUMMARY_BINDING } from "./subagents/task-graph-final-summary-binding.js"
 import { TASK_GRAPH_VERIFIER_VERSION, taskGraphResultDigest } from "./subagents/task-graph-pg-verification.js"
-import { TASK_GRAPH_SNAPSHOT_VERSION, type StoredTaskGraphNode } from "./subagents/task-graph-snapshot.js"
+import { TASK_GRAPH_ITEM_TYPE, TASK_GRAPH_SNAPSHOT_VERSION, taskGraphItemId, taskGraphProposalKey, type StoredTaskGraphNode } from "./subagents/task-graph-snapshot.js"
 import { tagTaskGraphRepairRecovery } from "./turns/completion-recovery-context.js"
 import { createTaskGraphDenialProgressTracker } from "./turns/task-graph-denial-progress.js"
 import { assertCompletionAllowed, checkTaskGraphTerminalVerification } from "./turns/turn-execution-completion-gate.js"
 import type { TurnEngineStep } from "./turns/turn-engine-types.js"
 import { prepareTurnExecutionModelRequest } from "./turns/turn-execution-model-step.js"
 import { READ_TASK_GRAPH_DENIAL_CHECKPOINT, TASK_GRAPH_DENIAL_CHECKPOINT, type TurnEngineCompletionGate } from "./turns/turn-execution-types.js"
-import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, SELECTED_JOB_BATCH_PREPARATION_INTENT } from "@jobcopilot/agent-protocol"
+import { AGENT_STREAM_SCHEMA_VERSION, OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, SELECTED_JOB_BATCH_PREPARATION_INTENT } from "@jobcopilot/agent-protocol"
 import * as agendaProof from "./turns/turn-committed-agenda-resume.js"
 import * as retiredAgenda from "./turns/turn-retired-agenda-resume.js"
 
@@ -1030,6 +1030,7 @@ describe("loadCanonicalTurnState", () => {
 
   describe("closed TaskGraph denial recovery", () => {
     const scope = { userId: "user-1", sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1" }
+    const graphItemId = taskGraphItemId(scope.rootTaskId)
     const feedbackLead = "TaskGraph required evidence is missing, invalid, failed, or unresolved; node and criterion fields are 1-based ordinals in the current TaskGraph. Replan or repair affected criteria before completing."
     const makeDenial = (stepId: string, ordinal: number, offset: number, consumedInputIds: readonly string[] = ["input-3"],
       feedback = feedbackLead, proofDigest = digest) => {
@@ -1141,7 +1142,7 @@ describe("loadCanonicalTurnState", () => {
         ...(node.repairOf ? { repairOf: node.repairOf } : {}),
       }))
       return buildTaskGraphDenialCheckpoint({ rootTaskId: scope.rootTaskId, tasks, state: null,
-        item: { id: "graph-item", revision, content: {}, createdAt: new Date(1) },
+        item: { id: graphItemId, revision, content: {}, createdAt: new Date(1) },
         snapshot: { schemaVersion: TASK_GRAPH_SNAPSHOT_VERSION, nodes } }, scope.rootTaskId)
     }
     const checkpoint = currentCheckpoint(4, false)
@@ -1261,9 +1262,48 @@ describe("loadCanonicalTurnState", () => {
       const proof = verified(remainingRepair, 7, true)
       const nodes = [original, completedRepair], tasks = [failed, terminalRepair]
       function graphClient(graphNodes: StoredTaskGraphNode[], graphTasks: GraphTaskRow[], revision = 4) {
+        const content = { schemaVersion: TASK_GRAPH_SNAPSHOT_VERSION, nodes: graphNodes }
+        const stepId = `fixture-plan-step-${revision}`
+        const plan = {
+          eligible: true,
+          id: `fixture-plan-event-${revision}`,
+          type: "item.delta",
+          actor: "orchestrator",
+          itemId: graphItemId,
+          taskId: scope.rootTaskId,
+          sequence: String(100 + revision),
+          causationId: stepId,
+          correlationId: scope.turnId,
+          idempotencyKey: taskGraphProposalKey(scope.rootTaskId, revision - 1),
+          payload: {
+            kind: "proposal",
+            fingerprint: "a".repeat(64),
+            revision,
+            content,
+            receipt: {
+              status: "accepted",
+              revision,
+              nodes: graphNodes.map(node => ({ key: node.key, taskId: node.taskId, status: "queued" })),
+              readyTaskIds: graphNodes.map(node => node.taskId),
+            },
+            item: {
+              schemaVersion: AGENT_STREAM_SCHEMA_VERSION,
+              id: graphItemId,
+              sessionId: scope.sessionId,
+              turnId: scope.turnId,
+              taskId: scope.rootTaskId,
+              type: TASK_GRAPH_ITEM_TYPE,
+              revision,
+              stepId,
+              content,
+            },
+          },
+        }
         return { query: vi.fn(async (sql: string) => {
-          if (sql.includes('FROM "agent_items" AS item')) return { rows: [{ id: "graph-item", revision, createdAt: stepNow,
-            content: { schemaVersion: TASK_GRAPH_SNAPSHOT_VERSION, nodes: graphNodes },
+          if (sql.includes("WITH marks AS")) return { rows: [], rowCount: 0 }
+          if (sql.includes('LEFT JOIN LATERAL') && sql.includes('AS "eligible"')) return { rows: [plan], rowCount: 1 }
+          if (sql.includes('FROM "agent_items" AS item')) return { rows: [{ id: graphItemId, revision, createdAt: stepNow,
+            content,
             turnSource: "user", turnExecutionMode: "canonical_task_graph" }], rowCount: 1 }
           if (sql.includes('FROM "sub_agent_tasks" AS task')) return { rows: graphTasks, rowCount: graphTasks.length }
           if (sql.includes('FROM "agent_events" AS event')) return { rows: [], rowCount: 0 }
