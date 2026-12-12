@@ -31,6 +31,7 @@ const SUBMIT_NONCE_TTL_MS = 5 * 60 * 1000
 const SUBMIT_NONCE_CACHE_LIMIT = 16
 const APPROVAL_NO_LONGER_PENDING = 'approval_no_longer_pending'
 const submitNonces = new Map<string, { nonce: string; expiresAt: number }>()
+const reviewNonces = new Map<string, { nonce: string; expiresAt: number }>()
 
 /** Generates a fresh id without exposing receipt or server identifiers. */
 export function createAgentApprovalMessageId(): string {
@@ -57,8 +58,23 @@ export async function postAgentApprovalDecision(
 ): Promise<ApprovalActionResult> {
   try {
     if (request.actionRef.action === 'submit_application') return await postSubmitApplicationDecision(request, fetcher)
+    const approvalUrl = `/api/agent/sessions/${encodeURIComponent(request.sessionId)}/approvals/${encodeURIComponent(request.actionRef.approvalId)}`
+    const reviewKey = isReviewedApplication(request) && request.decision === 'approved'
+      ? JSON.stringify([request.sessionId, request.actionRef.approvalId, request.actionRef.turnId, request.expectedRevision, request.decision, request.clientMessageId]) : null
+    let receiptNonce: string | undefined
+    if (reviewKey) {
+      const cached = readCachedNonce(reviewNonces, reviewKey)
+      try {
+        const receipt = await readReceiptNonce(fetcher, approvalUrl, request.actionRef.approvalId)
+        cacheNonce(reviewNonces, reviewKey, receipt.nonce, receipt.expiresAt)
+        receiptNonce = receipt.nonce
+      } catch (error: unknown) {
+        if (!(error instanceof AgentApprovalActionError) || error.code !== APPROVAL_NO_LONGER_PENDING || !cached) throw error
+        receiptNonce = cached.nonce
+      }
+    }
     const response = await fetcher(
-      `/api/agent/sessions/${encodeURIComponent(request.sessionId)}/approvals/${encodeURIComponent(request.actionRef.approvalId)}`,
+      approvalUrl,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Idempotency-Key': request.clientMessageId },
@@ -67,12 +83,14 @@ export async function postAgentApprovalDecision(
           expectedTurnId: request.actionRef.turnId,
           expectedRevision: request.expectedRevision,
           decision: request.decision,
+          ...(receiptNonce ? { receiptNonce } : {}),
         }),
       },
     )
     const body = await response.json().catch(() => null) as unknown
     if (!response.ok || response.status !== 202) throw new AgentApprovalActionError(response.status)
     if (!isRecord(body) || (body.disposition !== 'resolved' && body.disposition !== 'duplicate')) throw new AgentApprovalActionError(response.status)
+    if (reviewKey) reviewNonces.delete(reviewKey)
     return { disposition: body.disposition }
   } catch (error: unknown) {
     if (error instanceof AgentApprovalActionError) throw error
@@ -85,10 +103,10 @@ async function postSubmitApplicationDecision(request: ApprovalActionRequest, fet
   const key = JSON.stringify([request.sessionId, request.actionRef.approvalId, request.actionRef.turnId, request.expectedRevision, request.decision])
   let receiptNonce: string | undefined
   if (request.decision === 'approved') {
-    const cachedNonce = readCachedSubmitNonce(key)
+    const cachedNonce = readCachedNonce(submitNonces, key)
     try {
       const receipt = await readReceiptNonce(fetcher, approvalUrl, request.actionRef.approvalId)
-      cacheSubmitNonce(key, receipt.nonce, receipt.expiresAt)
+      cacheNonce(submitNonces, key, receipt.nonce, receipt.expiresAt)
       receiptNonce = receipt.nonce
     } catch (error: unknown) {
       if (!(error instanceof AgentApprovalActionError) || error.code !== APPROVAL_NO_LONGER_PENDING || !cachedNonce) throw error
@@ -127,27 +145,34 @@ async function readReceiptNonce(fetcher: typeof fetch, url: string, approvalId: 
   return { nonce: body.receiptNonce, expiresAt: body.expiresAt }
 }
 
-function readCachedSubmitNonce(key: string): { nonce: string } | null {
-  const cached = submitNonces.get(key)
+function readCachedNonce(cache: Map<string, { nonce: string; expiresAt: number }>, key: string): { nonce: string } | null {
+  const cached = cache.get(key)
   if (!cached || cached.expiresAt <= Date.now()) {
-    submitNonces.delete(key)
+    cache.delete(key)
     return null
   }
   return cached
 }
 
-function cacheSubmitNonce(key: string, nonce: string, expiresAt: string): void {
+function cacheNonce(cache: Map<string, { nonce: string; expiresAt: number }>, key: string, nonce: string, expiresAt: string): void {
   const now = Date.now()
   const expiry = Math.min(Date.parse(expiresAt), now + SUBMIT_NONCE_TTL_MS)
-  for (const [cacheKey, cached] of submitNonces) if (cached.expiresAt <= now) submitNonces.delete(cacheKey)
+  for (const [cacheKey, cached] of cache) if (cached.expiresAt <= now) cache.delete(cacheKey)
   if (expiry <= now) return
-  submitNonces.delete(key)
-  submitNonces.set(key, { nonce, expiresAt: expiry })
-  while (submitNonces.size > SUBMIT_NONCE_CACHE_LIMIT) {
-    const oldest = submitNonces.keys().next().value
+  cache.delete(key)
+  cache.set(key, { nonce, expiresAt: expiry })
+  while (cache.size > SUBMIT_NONCE_CACHE_LIMIT) {
+    const oldest = cache.keys().next().value
     if (oldest === undefined) break
-    submitNonces.delete(oldest)
+    cache.delete(oldest)
   }
+}
+
+function isReviewedApplication(request: ApprovalActionRequest): boolean {
+  const { actionRef, sessionId } = request
+  return actionRef.action === 'review_application' && isNonEmptyIdentifier(sessionId)
+    && isNonEmptyIdentifier(actionRef.turnId) && isNonEmptyIdentifier(actionRef.taskId)
+    && actionRef.approvalId === `reviewed-application-review:${actionRef.turnId}`
 }
 
 function isNonEmptyIdentifier(value: unknown): value is string {

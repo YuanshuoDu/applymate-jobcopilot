@@ -1446,12 +1446,19 @@ describe("apply-queue (unit — mocked)", () => {
   it("aborts without continuing when the durable request-start COMMIT is ambiguous", async () => {
     const order: string[] = [];
     const baseQuery = mockTurnClient.query.getMockImplementation();
+    const actualTaskState = await vi.importActual<typeof import("../db/application-task-state.js")>("../db/application-task-state.js");
+    mockMarkSubmissionRequestStarted.mockImplementationOnce((client: unknown, scope: unknown) =>
+      actualTaskState.markSubmissionRequestStarted(
+        client as Parameters<typeof actualTaskState.markSubmissionRequestStarted>[0],
+        scope as Parameters<typeof actualTaskState.markSubmissionRequestStarted>[1],
+      ));
     let markerCommitFailed = false;
-    let commitCount = 0;
+    let markerSqlSeen = false;
     mockTurnClient.query.mockImplementation(async (sql: string) => {
       if (sql === "ROLLBACK") order.push("fence-release");
-      if (sql === "COMMIT") commitCount += 1;
-      if (sql === "COMMIT" && commitCount === 2 && !markerCommitFailed) {
+      if (sql.startsWith(`WITH started AS (UPDATE application_tasks SET "checkpoint" = 'submission_request_started'`)
+        && sql.includes("'submission_execution_started'")) markerSqlSeen = true;
+      if (sql === "COMMIT" && markerSqlSeen && !markerCommitFailed) {
         markerCommitFailed = true;
         throw new Error("injected ambiguous marker commit");
       }
@@ -1481,6 +1488,8 @@ describe("apply-queue (unit — mocked)", () => {
       });
 
       expect(mockMarkSubmissionRequestStarted).toHaveBeenCalledOnce();
+      expect(markerSqlSeen).toBe(true);
+      expect(markerCommitFailed).toBe(true);
       expect(mockProviderSubmitClick).not.toHaveBeenCalled();
       expect(mockFinishApplicationTask).toHaveBeenCalledWith(
         expect.anything(), "application-task-1", "waiting_for_user", "submission_uncertain", expect.any(String), "submit",
@@ -1715,19 +1724,26 @@ describe("apply-queue (unit — mocked)", () => {
   it("aborts a paused submission when timeout catch starts before fence acquisition resolves", async () => {
     let releaseFenceAcquisition!: () => void;
     const fenceAcquisitionGate = new Promise<void>((resolve) => { releaseFenceAcquisition = resolve; });
-    let beginCount = 0;
+    let markerSqlSeen = false;
     let commitCountBeforeFence = 0;
+    let releaseCountBeforeFence = 0;
     const defaultTurnQuery = mockTurnClient.query.getMockImplementation();
     mockTurnClient.query.mockImplementation(async (sql: string) => {
-      if (sql === "BEGIN") {
-        beginCount += 1;
-        if (beginCount === 2) {
-          commitCountBeforeFence = mockTurnClient.query.mock.calls.filter(([query]) => query === "COMMIT").length;
-          await fenceAcquisitionGate;
-        }
+      if (sql.startsWith(`WITH started AS (UPDATE application_tasks SET "checkpoint" = 'submission_request_started'`)
+        && sql.includes("'submission_execution_started'")) {
+        markerSqlSeen = true;
+        commitCountBeforeFence = mockTurnClient.query.mock.calls.filter(([query]) => query === "COMMIT").length;
+        releaseCountBeforeFence = mockTurnClient.release.mock.calls.length;
+        await fenceAcquisitionGate;
       }
       return defaultTurnQuery!(sql);
     });
+    const actualTaskState = await vi.importActual<typeof import("../db/application-task-state.js")>("../db/application-task-state.js");
+    mockMarkSubmissionRequestStarted.mockImplementationOnce((client: unknown, scope: unknown) =>
+      actualTaskState.markSubmissionRequestStarted(
+        client as Parameters<typeof actualTaskState.markSubmissionRequestStarted>[0],
+        scope as Parameters<typeof actualTaskState.markSubmissionRequestStarted>[1],
+      ));
 
     vi.stubEnv("APPLY_TIMEOUT_MS", "100");
     vi.resetModules();
@@ -1752,7 +1768,7 @@ describe("apply-queue (unit — mocked)", () => {
           receiptId: "approval-1", constraintHash: "c".repeat(64),
         },
       }));
-      await vi.waitFor(() => expect(beginCount).toBe(2), { timeout: 2_000 });
+      await vi.waitFor(() => expect(markerSqlSeen).toBe(true), { timeout: 2_000 });
       await vi.waitFor(() => {
         expect(mockInsertApplyResult).toHaveBeenCalledWith(expect.objectContaining({
           status: "manual",
@@ -1774,7 +1790,7 @@ describe("apply-queue (unit — mocked)", () => {
     expect(mockMarkSubmissionRequestStarted).toHaveBeenCalledOnce();
     expect(mockTurnClient.query).toHaveBeenCalledWith("ROLLBACK");
     expect(mockTurnClient.query.mock.calls.filter(([sql]) => sql === "COMMIT")).toHaveLength(commitCountBeforeFence + 1);
-    expect(mockTurnClient.release).toHaveBeenCalledTimes(3);
+    expect(mockTurnClient.release).toHaveBeenCalledTimes(releaseCountBeforeFence + 2);
     expect(mockFinishApplicationTask).toHaveBeenCalledWith(
       expect.anything(), "application-task-1", "waiting_for_user", "submission_uncertain", expect.stringContaining("Apply timeout"), "submit", expectedSubmissionIdentity,
     );

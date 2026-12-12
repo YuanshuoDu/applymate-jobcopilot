@@ -4,7 +4,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react'
 
 import { useI18n } from '@/lib/i18n'
 
-import { createAgentApprovalMessageId, isCurrentAgentApprovalRequest, postAgentApprovalDecision, type ApprovalDecision } from './approval-action'
+import { createAgentApprovalMessageId, isCurrentAgentApprovalRequest, postAgentApprovalDecision, type ApprovalActionResult, type ApprovalDecision } from './approval-action'
 import type { ApprovalLedgerActionRef, ApprovalLedgerApproval, ApprovalLedgerProjection, ApprovalLedgerProjectionStatus } from './approval-ledger-view'
 import type { SupervisorTurnSummary } from './task-tree-projection'
 
@@ -19,6 +19,26 @@ export interface AgentApprovalLedgerCardProps {
 export type ApprovalActionFeedback = 'accepted' | 'duplicate' | 'failed'
 type BooleanById = Record<string, boolean>
 type FeedbackById = Record<string, ApprovalActionFeedback | undefined>
+
+type ReviewedDecisionNotification = {
+  sessionId: string; ledgerSessionId: string; actionRef: ApprovalLedgerActionRef
+  decision: ApprovalDecision; result: ApprovalActionResult | null
+}
+
+/** A refresh hint only; no receipt or authority leaves the current Session. */
+export function notifyReviewedFillApproval(input: ReviewedDecisionNotification): void {
+  const { sessionId, ledgerSessionId, actionRef, decision, result } = input
+  const identifier = (value: unknown): value is string => typeof value === 'string' && value.length > 0 && value.trim() === value
+  if (!result || (result.disposition !== 'resolved' && result.disposition !== 'duplicate')
+    || decision !== 'approved' || actionRef.action !== 'review_application' || !identifier(sessionId) || ledgerSessionId !== sessionId
+    || !identifier(actionRef.turnId) || !identifier(actionRef.taskId)
+    || actionRef.approvalId !== `reviewed-application-review:${actionRef.turnId}`) return
+  try {
+    window.dispatchEvent(new CustomEvent('applymate:sessions-changed', { detail: { sessionId } }))
+  } catch {
+    // Refresh hints must not change the decision.
+  }
+}
 
 const STATUS_KEYS: Record<ApprovalLedgerProjectionStatus, string> = {
   pending: 'agent.approvalLedger.status.pending', resolved: 'agent.approvalLedger.status.resolved', approved: 'agent.approvalLedger.status.approved', cancelled: 'agent.approvalLedger.status.cancelled',
@@ -56,6 +76,7 @@ export function AgentApprovalLedgerCard({ ledger, sessionId, turns, onAccepted, 
     setSubmitting(current => ({ ...current, [actionRef.approvalId]: true }))
     setFeedback(current => ({ ...current, [actionRef.approvalId]: undefined }))
     void postAgentApprovalDecision({ sessionId, actionRef, expectedRevision, decision, clientMessageId }).then(result => {
+      notifyReviewedFillApproval({ sessionId, ledgerSessionId: ledger.sessionId, actionRef, decision, result })
       if (!isCurrentAgentApprovalRequest(requestEpochRef.current, requestEpoch, selectionKey, requestSelectionKey)) return
       setFeedback(current => ({ ...current, [actionRef.approvalId]: result.disposition === 'duplicate' ? 'duplicate' : 'accepted' }))
       onAccepted()
@@ -67,7 +88,7 @@ export function AgentApprovalLedgerCard({ ledger, sessionId, turns, onAccepted, 
         setSubmitting(current => ({ ...current, [actionRef.approvalId]: false }))
       }
     })
-  }, [onAccepted, selectionKey, sessionId])
+  }, [ledger.sessionId, onAccepted, selectionKey, sessionId])
 
   if (ledger.approvals.length === 0) return null
   const terminalApprovals = ledger.approvals.filter(approval => approval.status !== 'pending').slice(0, 8)

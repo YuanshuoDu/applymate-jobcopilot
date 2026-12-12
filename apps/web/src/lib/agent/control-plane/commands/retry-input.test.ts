@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT } from '@jobcopilot/agent-protocol'
+import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, REVIEWED_APPLICATION_REVIEW_INTENT } from '@jobcopilot/agent-protocol'
 
 import { isRetryableTurnStatus, parsePersistedRetryContent } from './retry-input'
 import { RETRY_LINEAGE_SCHEMA_VERSION } from './retry-lineage'
@@ -8,6 +8,16 @@ import { OBJECTIVE_LOCATION_REQUIREMENTS_SCHEMA_VERSION } from './types'
 afterEach(() => vi.unstubAllEnvs())
 
 describe('persisted retry input', () => {
+  it('refuses to replay a private reviewed-application request as an ordinary retry', () => {
+    const base = { goal: 'Review a selected job', content: [{ type: 'text', text: 'Review a selected job' }] }
+    const intent = { ...REVIEWED_APPLICATION_REVIEW_INTENT, sourceTurnId: 'source-turn', jobId: 'job-1' }
+    for (const candidate of [intent, { ...intent, extra: true }, { ...intent, sourceTurnId: '' }]) {
+      expect(() => parsePersistedRetryContent('review-turn', { ...base, intent: candidate })).toThrow()
+    }
+    expect(parsePersistedRetryContent('ordinary-turn', { ...base, intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT }))
+      .toMatchObject({ intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT })
+  })
+
   it('preserves bounded text and attachment parts from retryable turns', () => {
     const result = parsePersistedRetryContent('turn-1', {
       goal: 'Retry the application', clientMessageId: 'message-1',

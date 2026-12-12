@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { AgentWaitError } from "@/lib/agent/broker/errors"
 import { ApprovalStoreError } from "@/lib/agent/approval/types"
+import { parseApprovalDecision, parseQuestionAnswer } from "../../../wait-route-helpers"
 
 const mocks = vi.hoisted(() => ({
   requireAuth: vi.fn(),
@@ -20,6 +21,20 @@ vi.mock("@/lib/agent/broker/store", () => ({ decideApproval: mocks.decideApprova
 vi.mock("@/lib/agent/approval/legacy-receipt", () => ({ reissueApprovalNonce: mocks.reissueApprovalNonce }))
 
 const context = { params: Promise.resolve({ id: "session_1", approvalId: "approval_1" }) }
+
+describe("bounded approval nonce parsing", () => {
+  const command = { expectedTurnId: "turn", expectedRevision: 1, decision: "approved" }
+  const header = new Request("http://localhost/", { headers: { "idempotency-key": "cmd" } })
+  it("preserves a 128-character nonce and the existing nonce-free shape", () => {
+    expect(parseApprovalDecision({ ...command, receiptNonce: "x".repeat(128) }, header))
+      .toEqual({ clientMessageId: "cmd", ...command, receiptNonce: "x".repeat(128) })
+    expect(parseApprovalDecision(command, header)).toEqual({ clientMessageId: "cmd", ...command })
+  })
+  it("does not accept an approval nonce in a question command", () => {
+    expect(parseQuestionAnswer({ expectedTurnId: "turn", expectedRevision: 1, answer: "yes", receiptNonce: "nonce" }, header))
+      .toBeInstanceOf(Response)
+  })
+})
 
 function request(body: unknown, headers: Record<string, string> = {}) {
   return new Request("http://localhost/api/agent/sessions/session_1/approvals/approval_1", {
@@ -69,10 +84,31 @@ describe("approval decision command API", () => {
     expect(mocks.decideApproval).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ sessionId: "session_1", userId: "user_1", waitId: "approval_1", expectedRevision: 5, decision: "approved" }), { rejectSubmitApproval: true })
   })
 
+  it("passes the exact bounded Review receipt nonce to the canonical broker", async () => {
+    mocks.approvalFindFirst.mockResolvedValue({ type: "review_application" })
+    const { POST } = await import("./route")
+    const response = await POST(request({ clientMessageId: "decision_1", expectedTurnId: "turn_1", expectedRevision: 5,
+      decision: "approved", receiptNonce: "private-review-nonce" }) as never, context)
+    expect(response.status).toBe(202)
+    expect(mocks.decideApproval).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ sessionId: "session_1", userId: "user_1",
+      waitId: "approval_1", receiptNonce: "private-review-nonce" }), { rejectSubmitApproval: true })
+  })
+
+  it("rejects malformed receipt nonces before looking up or deciding approval", async () => {
+    const { POST } = await import("./route")
+    for (const receiptNonce of ["", " leading", "trailing ", "x".repeat(129), null, 42]) {
+      const response = await POST(request({ clientMessageId: "decision_1", expectedTurnId: "turn_1", expectedRevision: 5,
+        decision: "approved", receiptNonce }) as never, context)
+      expect(response.status).toBe(422)
+    }
+    expect(mocks.approvalFindFirst).not.toHaveBeenCalled()
+    expect(mocks.decideApproval).not.toHaveBeenCalled()
+  })
+
   it("rejects submit approval before the broker decision or outbox path", async () => {
     mocks.approvalFindFirst.mockResolvedValue({ type: "submit_application" })
     const { POST } = await import("./route")
-    const response = await POST(request({ clientMessageId: "wrong-route", expectedTurnId: "turn_1", expectedRevision: 5, decision: "approved" }) as never, context)
+    const response = await POST(request({ clientMessageId: "wrong-route", expectedTurnId: "turn_1", expectedRevision: 5, decision: "approved", receiptNonce: "valid-nonce" }) as never, context)
 
     expect(response.status).toBe(409)
     expect(response.headers.get("Cache-Control")).toBe("no-store")
@@ -84,10 +120,10 @@ describe("approval decision command API", () => {
     mocks.approvalFindFirst.mockResolvedValue(null)
     mocks.decideApproval.mockRejectedValue(new AgentWaitError("wait_scope_mismatch", "Submission approval must use the application action route", 409))
     const { POST } = await import("./route")
-    const response = await POST(request({ clientMessageId: "race", expectedTurnId: "turn_1", expectedRevision: 5, decision: "approved" }) as never, context)
+    const response = await POST(request({ clientMessageId: "race", expectedTurnId: "turn_1", expectedRevision: 5, decision: "approved", receiptNonce: "valid-nonce" }) as never, context)
 
     expect(response.status).toBe(409)
-    expect(mocks.decideApproval).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ waitId: "approval_1", decision: "approved" }), { rejectSubmitApproval: true })
+    expect(mocks.decideApproval).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ waitId: "approval_1", decision: "approved", receiptNonce: "valid-nonce" }), { rejectSubmitApproval: true })
   })
 
   it("rejects client-supplied ownership or payload fields before the broker", async () => {

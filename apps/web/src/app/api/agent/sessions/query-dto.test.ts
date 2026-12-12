@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { SELECTED_JOB_BATCH_PREPARATION_INTENT, VERIFIED_SHORTLIST_SELECTION_SCHEMA } from "@jobcopilot/agent-protocol"
+import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, SELECTED_JOB_BATCH_PREPARATION_INTENT, VERIFIED_SHORTLIST_SELECTION_SCHEMA } from "@jobcopilot/agent-protocol"
 import { projectFinalAnswerContent } from "@/lib/agent/session/final-answer-evidence-projection"
 import { canonicalTaskGraphSourceKey } from "@/lib/agent/session/final-task-graph-source-detail"
 import { TASK_GRAPH_SOURCES_SCHEMA_VERSION } from "@/lib/agent/session/final-task-graph-source-manifest"
@@ -398,6 +398,30 @@ describe("agent query DTO redaction", () => {
       expect(JSON.stringify(invalid)).not.toContain("private employer context")
       expect(JSON.stringify(invalid)).not.toContain("private answer")
     }
+  })
+
+  it("marks only a completed canonical single-job source with a closed input", () => {
+    const input = { clientMessageId: "message_1", goal: "Prepare materials", content: [{ type: "text", text: "private source text" }], selectedJobPreparation: { jobId: "job_1" } }
+    const base = { id: "turn_1", sessionId: "session_1", source: "user", executionMode: "canonical_task_graph", status: "completed", revision: 1, input, steps: [], items: [], createdAt: date, updatedAt: date, completedAt: date }
+    for (const validInput of [input, { ...input, intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT }]) {
+      const dto = turnDto({ ...base, input: validInput })
+      expect(dto).toMatchObject({ reviewedApplicationSource: true, selectedJobId: "job_1" })
+      expect(dto).not.toHaveProperty("input")
+      expect(JSON.stringify(dto)).not.toContain("private source text")
+    }
+    const accessorIntent = Object.defineProperty({ version: 1 }, "kind", { enumerable: true, get: () => { throw new Error("must not read") } })
+    const bad = [
+      { ...base, source: "automation" }, { ...base, status: "in_progress" }, { ...base, executionMode: null },
+      { ...base, input: { ...input, verifiedShortlistSelection: {} } },
+      { ...base, input: { ...input, selectedJobPreparation: { jobId: "job_1", extra: true } } },
+      { ...base, input: { ...input, clientMessageId: " message_1" } },
+      { ...base, input: { ...input, clientMessageId: "x".repeat(257) } },
+      { ...base, input: { ...input, selectedJobPreparation: { jobId: "job_1\u0000" } } },
+      { ...base, input: { ...input, intent: { ...OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, extra: true } } },
+      { ...base, input: { ...input, intent: SELECTED_JOB_BATCH_PREPARATION_INTENT } },
+      { ...base, input: { ...input, intent: accessorIntent } },
+    ]
+    for (const row of bad) expect(turnDto(row)).not.toHaveProperty("reviewedApplicationSource")
   })
 
   it("projects only a literal marker for the exact user-owned canonical batch Turn", () => {

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, schemaVersion } from "@jobcopilot/agent-protocol"
+import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, REVIEWED_APPLICATION_REVIEW_INTENT, schemaVersion } from "@jobcopilot/agent-protocol"
 import { Type } from "@sinclair/typebox"
 
 vi.mock("ioredis", () => ({ Redis: vi.fn().mockImplementation(() => ({ disconnect: vi.fn() })) }))
@@ -47,6 +47,7 @@ afterEach(() => { vi.unstubAllEnvs(); vi.restoreAllMocks() })
 
 import { canonicalJson, redactSensitiveValue } from "@jobcopilot/shared"
 import * as canonicalTurnContextBuilderModule from "./canonical-turn-context-builder.js"
+import * as reviewedApplicationReviewTurn from "./canonical-reviewed-application-review-turn.js"
 import type { HarnessModelRequest, ModelAdapter, ModelStreamEvent } from "@jobcopilot/agent-model"
 import { createHarnessModelRuntime, type HarnessFetch } from "./harness-model.js"
 import type pg from "pg"
@@ -422,7 +423,9 @@ function waitBoundary() {
     query: vi.fn(async (sql: string, values?: readonly unknown[]) => {
       calls.push(sql)
       if (sql === "BEGIN" || sql === "COMMIT" || sql === "ROLLBACK" || sql.includes("set_config")) return { rows: [], rowCount: 0 }
-      if (sql.includes('FROM "agent_turns"') && sql.includes('"rootTaskId"')) return { rows: [{ rootTaskId }], rowCount: 1 }
+      if (sql.includes('FROM "agent_turns"') && sql.includes('"rootTaskId"')) {
+        return { rows: [{ rootTaskId, leaseExpiresAt: lease.leaseExpiresAt }], rowCount: 1 }
+      }
       if (sql.includes('INSERT INTO "sub_agent_tasks"')) { rootTaskId = String(values?.[0]); taskStatus = "running"; taskLeaseOwner = String(values?.[9]); return { rows: [], rowCount: 1 } }
       if (sql.includes('UPDATE "agent_turns"')) { rootTaskId = String(values?.[0]); return { rows: [], rowCount: 1 } }
       if (sql.includes('FROM "sub_agent_tasks"')) return { rows: [taskRow()], rowCount: 1 }
@@ -890,6 +893,55 @@ async function routeCanonicalRootMutation(toolName: "agent.spawn" | "spawn_subag
 }
 
 describe("createCanonicalTurnRuntime", () => {
+  it("dispatches a persisted owned review request before any optional model, fill or graph tool setup", async () => {
+    const intent = { ...REVIEWED_APPLICATION_REVIEW_INTENT, sourceTurnId: "review-source", jobId: "review-job" }
+    const input = {
+      goal: "Review these application materials", content: [{ type: "text", text: "Review these materials" }],
+      clientMessageId: "review-command", intent,
+    }
+    const query = vi.fn(async (sql: string, _values?: readonly unknown[]) => {
+      if (sql.includes('FROM "agent_turns"') && sql.includes('"executionMode"')) return { rows: [{
+        id: lease.turnId, userId: lease.userId, sessionId: lease.sessionId, source: "user", executionMode: "canonical_task_graph",
+        input, rootTaskId: "root-1", contextSnapshotId: null, modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: {},
+      }] }
+      if (sql.includes('FROM "agent_inputs" AS accepted')) return { rows: [{ id: "review-input" }] }
+      if (sql.includes('FROM "agent_sessions"')) return { rows: [{ id: lease.sessionId }] }
+      if (sql === "BEGIN" || sql === "COMMIT" || sql.includes("set_config")) return { rows: [] }
+      throw new Error("unexpected query before review dispatch")
+    })
+    const connect = vi.fn(async () => ({ query, release: vi.fn() }))
+    const roots = rootStore(), optionalSetup = vi.fn(() => { throw new Error("generic setup reached for a review Turn") })
+    const graph = { appendAndSchedule: vi.fn(), readCurrent: vi.fn() }
+    const waitId = "reviewed-application-review:turn-1"
+    const run = vi.spyOn(reviewedApplicationReviewTurn, "runCanonicalReviewedApplicationReviewTurn").mockResolvedValueOnce({
+      status: "waiting_for_approval", waitId, stepCount: 0, toolCallCount: 0,
+    })
+    try {
+      const runtime = await createCanonicalTurnRuntime({ connect } as unknown as pg.Pool, {
+        workerId: lease.ownerId, now: () => lease.leaseStartedAt, rootTaskStore: roots,
+        productionFlags: resolveProductionAgentFlags({
+          ENABLE_AGENT_TASK_GRAPH_PLANNING: "1", ENABLE_AGENT_CHILD_EXECUTION: "1", ENABLE_AGENT_WAIT_RESOLVER: "1",
+        }),
+        taskGraphCommandPort: graph, toolRuntimeFactory: optionalSetup, modelRuntimeFactory: optionalSetup,
+        selectedJobPreparationLoader: optionalSetup, applicationFillPreparationLoader: optionalSetup,
+      })
+      await expect(runtime.execute({ lease, signal: new AbortController().signal })).resolves.toMatchObject({ status: "waiting_for_approval", waitId })
+      expect(connect).toHaveBeenCalledOnce()
+      expect(query).toHaveBeenCalledWith(expect.stringContaining('FROM "agent_inputs" AS accepted'), [
+        lease.turnId, lease.sessionId, lease.userId, input.clientMessageId, JSON.stringify(input.content),
+        "reviewed-application-review:terminal:turn-1", waitId, intent.jobId,
+      ])
+      expect(roots.ensure).toHaveBeenCalledWith(expect.objectContaining({ lease, allowedActions: [] }))
+      expect(run).toHaveBeenCalledWith(expect.objectContaining({ lease, rootTaskId: "root-1", intent, rootInputId: "review-input" }))
+      expect(roots.finish).toHaveBeenCalledWith(expect.objectContaining({
+        rootTaskId: "root-1", lease, result: { status: "waiting_for_approval", waitId, stepCount: 0, toolCallCount: 0 },
+      }))
+      expect(optionalSetup).not.toHaveBeenCalled()
+      expect(graph.appendAndSchedule).not.toHaveBeenCalled()
+      expect(graph.readCurrent).not.toHaveBeenCalled()
+    } finally { run.mockRestore() }
+  })
+
   it.each([
     { name: "private certified Objective", mode: "certified", optIn: true, crossSession: true, objective: true, expected: true },
     { name: "private explicit reader with no v2 queue publication", mode: "certified-explicit", optIn: true, crossSession: true, objective: true, expected: undefined },
@@ -1133,7 +1185,9 @@ describe("createCanonicalTurnRuntime", () => {
   })
 
   it("keeps ordinary Turns on the existing model path when no selected-job intent is present", async () => {
+    const stateLoader = vi.fn(async () => state())
     const fixture = setup({
+      stateLoader,
       selectedJobPreparationLoader: async () => undefined,
       taskGraphCommandPort: {
         appendAndSchedule: vi.fn(async () => ({ status: "accepted", revision: 1, nodes: [], readyTaskIds: [] })),
@@ -1144,6 +1198,7 @@ describe("createCanonicalTurnRuntime", () => {
     await expect((await fixture.runtime).execute({ lease, signal: new AbortController().signal })).resolves.toMatchObject({ status: "completed" })
     expect(fixture.getModelCalls()).toBe(2)
     expect(fixture.tool.execute).toHaveBeenCalledOnce()
+    expect(stateLoader).toHaveBeenCalledOnce()
   })
 
   it("reloads compacted context before the first request without consuming waits twice", async () => {
@@ -3255,17 +3310,17 @@ describe("createCanonicalTurnRuntime", () => {
     })
 
     it.each([
-      { effect: "model" },
-      { effect: "item" },
-      { effect: "wait" },
-      { missingSteer: true },
-      { domainBinding: { selectedJobPreparation: { jobId: "legacy-specialized-job" } } },
-      { domainBinding: { scheduledAutomationSnapshot: {} } },
-      { domainBinding: { intent: { ...OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, version: 2 } } },
-    ] as const)("fails before model construction for successor effects, missing proof, or a specialized envelope", async options => {
+      { label: "model effect", options: { effect: "model" }, errorCode: "cognitive_agenda_resume_fence_invalid" },
+      { label: "item effect", options: { effect: "item" }, errorCode: "cognitive_agenda_resume_fence_invalid" },
+      { label: "wait effect", options: { effect: "wait" }, errorCode: "cognitive_agenda_resume_fence_invalid" },
+      { label: "missing steer", options: { missingSteer: true }, errorCode: "cognitive_agenda_resume_fence_invalid" },
+      { label: "selected-job envelope", options: { domainBinding: { selectedJobPreparation: { jobId: "legacy-specialized-job" } } }, errorCode: "cognitive_agenda_resume_fence_invalid" },
+      { label: "scheduled envelope", options: { domainBinding: { scheduledAutomationSnapshot: {} } }, errorCode: "cognitive_agenda_resume_fence_invalid" },
+      { label: "malformed Objective intent", options: { domainBinding: { intent: { ...OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, version: 2 } } }, errorCode: "turn_intent_invalid" },
+    ] as const)("rejects $label before model construction", async ({ options, errorCode }) => {
       const { runtime, modelRuntimeFactory, runtimeTool, query } = await recoveryFixture(options)
       try {
-        await expect(runtime.execute({ lease: restartLease, signal: new AbortController().signal })).rejects.toThrow("cognitive_agenda_resume_fence_invalid")
+        await expect(runtime.execute({ lease: restartLease, signal: new AbortController().signal })).rejects.toThrow(errorCode)
         expect(modelRuntimeFactory).not.toHaveBeenCalled()
         expect(runtimeTool.execute).not.toHaveBeenCalled()
         if ("domainBinding" in options) expect(query.mock.calls.some(([sql]) => sql.includes('AS started'))).toBe(false)
@@ -5013,7 +5068,7 @@ describe("createCanonicalTurnRuntime", () => {
     const boundary = waitBoundary()
     const tool = waitingTools()
     const runtime = await createCanonicalTurnRuntime(boundary.pool, {
-      workerId: "worker-1", stateLoader: async () => state(), rootTaskStore: createPgRootTaskStore(boundary.pool),
+      workerId: "worker-1", now: () => lease.leaseStartedAt, stateLoader: async () => state(), rootTaskStore: createPgRootTaskStore(boundary.pool),
       modelRuntimeFactory: async () => ({ adapter: model(() => [{ type: "tool_call_completed", callId: "wait-call", name: "jobs.search", arguments: { location: "Dublin" } }, { type: "completed", finishReason: "tool_calls" }]), registry: {} as never, candidates: [] }),
       toolRuntimeFactory: () => tool as never,
       turnEngineStoreFactory: () => ({ ...store(), waitForUser: async () => boundary.setWaiting() }),

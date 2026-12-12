@@ -1,4 +1,5 @@
 import {
+  OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT,
   parseVerifiedShortlistSelectionBinding,
   SELECTED_JOB_BATCH_PREPARATION_INTENT,
   TurnIntentSchema,
@@ -18,6 +19,22 @@ export function parseSelectedJobBatchTurnIdentity(value: unknown): VerifiedShort
     || !part || part.type !== 'text' || part.text !== BATCH_GOAL || !intent || !validate(TurnIntentSchema, intent)
     || intent.kind !== SELECTED_JOB_BATCH_PREPARATION_INTENT.kind || intent.version !== SELECTED_JOB_BATCH_PREPARATION_INTENT.version) return null
   return parseVerifiedShortlistSelectionBinding(input.verifiedShortlistSelection)
+}
+
+/** A presentation eligibility hint; the command revalidates the source independently. */
+export function isReviewedApplicationSourceInput(value: unknown): boolean {
+  // The canonical source accepts persisted records only, not serialized JSON.
+  const closed = (v: unknown, keys: readonly string[]) =>
+    v !== null && typeof v === 'object' ? exactRecord(v, keys) : null
+  const baseKeys = ['clientMessageId', 'content', 'goal', 'selectedJobPreparation']
+  const input = closed(value, baseKeys) ?? closed(value, [...baseKeys, 'intent'])
+  const selected = closed(input?.selectedJobPreparation, ['jobId'])
+  const intent = input && Object.hasOwn(input, 'intent') ? closed(input.intent, ['kind', 'version']) : null
+  const identity = (v: unknown) => boundedIdentifier(v) && !/[\u0000-\u001f\u007f]/.test(v)
+  return !!input && !!selected && identity(selected.jobId) && identity(input.clientMessageId)
+    && typeof input.goal === 'string' && Array.isArray(input.content)
+    && (!Object.hasOwn(input, 'intent') || !!intent && intent.kind === OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.kind
+      && intent.version === OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.version)
 }
 
 /** Keeps the existing single-Job Turn projection beside its batch identity marker. */
