@@ -121,6 +121,10 @@ describe('Agent workspace responsive layout', () => {
     expect(streamSource).not.toContain(retiredChatStreamModule)
   })
 
+  it('passes only the selected session connection to application outcome refresh', () => {
+    expect(source).toContain('useApplicationOutcomeReconnect(timeline.sessionId === selectedSessionId ? selectedSessionId : null, timeline.connection)')
+  })
+
   it('does not stop an active Turn from page cleanup', () => {
     expect(source).not.toContain('beforeunload')
   })

@@ -1114,18 +1114,24 @@ function verifiedPriorGraph(withScoutDependency: boolean, minimum: number = hist
 const mixedLocal = tuple(200, { sessionId: currentSession, xid8: "301" })
 const priorLessonEnvelope = { ordinalScope: "source_graph_local", advisoryOnly: true, notCurrentEvidence: true } as const
 type MixedHistoryOptions = Options & {
-  localNodes?: number; older?: "failed-check" | "passed-repair"; verified?: boolean; withScoutDependency?: boolean
+  local?: Tuple; localNodes?: number; localFailure?: boolean; older?: "failed-check" | "passed-repair"; verified?: boolean; withScoutDependency?: boolean
 }
 
 function mixedHistory(options: MixedHistoryOptions = {}) {
-  const { localNodes = 1, older, verified = true, withScoutDependency = false, ...fixtureOptions } = options
+  const { local = mixedLocal, localNodes = 1, localFailure = false, older, verified = true, withScoutDependency = false, ...fixtureOptions } = options
   const tuples = [tuple(0, { sessionId: "prior-latest" }), tuple(1, { sessionId: "prior-next" }),
     tuple(2, { sessionId: "prior-verified" })]
   return fixture({
-    explicit: true, explicitSourceInput: verifiedObjectiveInput(), tuples, local: mixedLocal,
+    explicit: true, explicitSourceInput: verifiedObjectiveInput(), tuples, local,
     graphProjection(turnId) {
-      if (turnId === mixedLocal.turnId) {
-        return historyGraph(Array.from({ length: localNodes }, () => ({ templateId: "cover_letter_writer", status: "failed" })))
+      if (turnId === local.turnId) {
+        const nodes = Array.from({ length: localNodes }, () => ({ templateId: "cover_letter_writer", status: "failed" as const }))
+        const localLesson: RootTaskHistoryNodeLesson = { ordinalScope: "source_graph_local", advisoryOnly: true,
+          notCurrentEvidence: true, nodeOrdinal: 1,
+          criterionFailures: [{ criterionOrdinal: 1, status: "failed", reasonCode: "criterion_not_met" }] }
+        return historyGraph(nodes, localFailure ? [localLesson, ...nodes.slice(1).map((_, index) => ({
+          ...localLesson, nodeOrdinal: index + 2,
+        }))] : undefined)
       }
       if (turnId === (fixtureOptions.tuples?.[2]?.turnId ?? "turn-2") && verified) return verifiedPriorGraph(withScoutDependency)
       if (turnId !== "turn-0") return historyGraph([{ templateId: "analyst", status: "failed" }])
@@ -1227,6 +1233,26 @@ describe("certified memory in the final explicit Objective request", () => {
     expect(evaluateTaskGraphVerification(plannedContract, { ...analystEvidence("current", true), findings: [] }).status).toBe("failed")
   })
 
+  it("keeps a newer same-Session failure after replaying the immutable retained snapshot", async () => {
+    const captured = mixedHistory()
+    await captured.build(mode)
+    expectSavedLesson(captured)
+
+    const newerLocal = { ...mixedLocal, turnId: "turn-201", rootTaskId: "root-201", terminalEventId: "terminal-201",
+      witnessEventId: "witness-201", xid8: "302" }
+    const updated = reopenedHistory(captured, { local: newerLocal, localFailure: true })
+    const context = await updated.build(mode)
+    const turns = history(context)?.turns
+    expect(turns?.[0]?.nodes[0]?.lesson?.criterionFailures)
+      .toEqual([{ criterionOrdinal: 1, status: "failed", reasonCode: "criterion_not_met" }])
+    expect(turns?.flatMap(turn => turn.nodes).some(node => node.lesson?.passedCriteria?.length)).toBe(false)
+    expect(updated.events).toEqual(captured.events)
+    expect(updated.outboxes).toEqual(captured.outboxes)
+
+    const { plannedContract } = await planFromRealBuilder(context)
+    expect(plannedContract.criteria).toEqual([currentFinding])
+  })
+
   it.each(["failed-check", "passed-repair"] as const)("preserves an earlier retained %s", async older => {
     const db = mixedHistory({ older })
     const context = await db.build(mode)
@@ -1253,6 +1279,7 @@ describe("certified memory in the final explicit Objective request", () => {
     const visible = history(context)!
     expect(visible.turns.map(turn => turn.nodes.length)).toEqual([7, 1])
     expect(visible.turns[1]?.nodes).toEqual([{ taskKind: "scout", status: "interrupted" }])
+    expect(visible.turns.flatMap(turn => turn.nodes).some(node => node.lesson?.passedCriteria?.length)).toBe(false)
     expect(Buffer.byteLength(JSON.stringify({ id: "root-task-history", content: visible }), "utf8")).toBeLessThanOrEqual(8 * 1024)
   })
 

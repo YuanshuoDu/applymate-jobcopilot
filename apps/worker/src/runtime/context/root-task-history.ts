@@ -167,6 +167,21 @@ function hasEmittedPassedCheck(turn: SelectedTurn, visibleNodes: readonly RootTa
   }))
 }
 
+/** Confirms a source outcome's passed lesson survives the projector's node and content limits. */
+export function rootTaskHistoryEmitsPassedCheck(
+  outcomes: readonly ValidatedRootTaskHistoryOutcome[], source: Pick<ValidatedRootTaskHistoryOutcome, "sourceTurnId" | "sourceRootTaskId">,
+): boolean {
+  if (!Array.isArray(outcomes) || outcomes.length === 0 || outcomes.length > MAX_CANDIDATES || !isDenseRootTaskHistoryArray(outcomes)) return false
+  const parsed = outcomes.map(value => parseRootTaskHistoryCandidate(prepareCrossSessionOutcome(value, true), true))
+  if (parsed.some(value => value === null)) return false
+  const turns = selectWithinBudget(orderCandidates(parsed as RootTaskHistoryCandidate[], true), true)
+  const matches = turns.flatMap((turn, index) => turn.candidate.sourceTurnId === source.sourceTurnId
+    && turn.candidate.sourceRootTaskId === source.sourceRootTaskId ? [index] : [])
+  if (matches.length !== 1) return false
+  const index = matches[0]!, visible = emittedTurns(turns, true, true)[index]
+  return Boolean(visible && hasEmittedPassedCheck(turns[index]!, visible.nodes))
+}
+
 function retainCertifiedPassedLesson(
   ordered: readonly RootTaskHistoryCandidate[], turns: readonly SelectedTurn[], baseline: ReturnType<typeof emittedTurns>,
 ): ReturnType<typeof emittedTurns> {

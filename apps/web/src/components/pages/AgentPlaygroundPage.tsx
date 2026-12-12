@@ -8,6 +8,7 @@ import { AgentUnifiedStream } from '@/components/agent-workspace/AgentUnifiedStr
 import { AgentCurrentObjective } from '@/components/agent-workspace/AgentCurrentObjective'
 import type { ApplyReadyJob } from '@/components/agent-workspace/ApplyJobCard'
 import { AgentSessionConsole } from '@/components/agent-workspace/AgentSessionConsole'
+import { useApplicationOutcomeReconnect } from '@/components/agent-workspace/SessionFocusPanel'
 import { AgentPlaygroundWorkspace } from './AgentPlaygroundWorkspace'
 import { useAgentPlaygroundActions } from './useAgentPlaygroundActions'
 import { useAgentPlaygroundRun } from './useAgentPlaygroundRun'
@@ -57,6 +58,7 @@ export function AgentPlaygroundPage({ seedApplicationReviewQueue = false }: { se
   const { sessionId, setSessionId } = useAgentSessionUrl()
   const selectedSessionId = sessionId
   const timeline = useAgentTimeline(selectedSessionId)
+  useApplicationOutcomeReconnect(timeline.sessionId === selectedSessionId ? selectedSessionId : null, timeline.connection)
   const { activeTurn, turnStateReadiness, refetch: refetchTurnState } = useAgentSessionState(sessionId)
   const { data: controlSessionData, refetch: refetchControlSession } = useApi<{ session?: { id?: string; status?: unknown } }>(selectedSessionId ? `/api/agent/sessions/${encodeURIComponent(selectedSessionId)}` : '', { cache: false, enabled: Boolean(selectedSessionId) })
   const controlStatus = parseAgentSessionControlStatus(selectedSessionControlStatusValue(selectedSessionId, controlSessionData?.session))
