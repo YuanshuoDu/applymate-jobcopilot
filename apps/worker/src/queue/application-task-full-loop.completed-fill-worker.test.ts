@@ -40,7 +40,7 @@ function target(overrides: Record<string, unknown> = {}) {
 
 function setup(overrides: Readonly<Record<string, unknown>> = {}) {
   const persistedTarget = target()
-  const job = { id: persistedTarget.workerTaskId, data: persistedTarget.submitPayload,
+  const job = { id: persistedTarget.workerTaskId, data: persistedTarget.submitPayload as unknown,
     getState: vi.fn(async () => "paused" as const) }
   const connection = { fixtureConnection: true }
   const queue = {
@@ -99,7 +99,9 @@ describe("guarded completed Fill fixture Worker", () => {
     expect(fixture.ordinaryWorker.isRunning).toHaveBeenCalledTimes(5)
   })
 
-  it.each([
+  type GuardChange = Readonly<{ env?: boolean; ci?: boolean; unregistered?: boolean; ordinary?: boolean; unpaused?: boolean;
+    foreign?: boolean; active?: boolean; payload?: boolean; malformed?: boolean; legacyDestination?: boolean }>
+  const rejectedChanges: ReadonlyArray<readonly [string, GuardChange]> = [
     ["not disposable", { env: true }],
     ["not in CI", { ci: true }],
     ["unregistered private queue", { unregistered: true }],
@@ -110,7 +112,8 @@ describe("guarded completed Fill fixture Worker", () => {
     ["payload mismatch", { payload: true }],
     ["malformed private target", { malformed: true }],
     ["legacy destination", { legacyDestination: true }],
-  ])("fails closed for %s before constructing a consumer", async (_label, change) => {
+  ]
+  it.each(rejectedChanges)("fails closed for %s before constructing a consumer", async (_label, change) => {
     const fixture = setup()
     if (change.env) vi.stubEnv("DATABASE_URL", "postgresql://other.invalid/app")
     if (change.ci) vi.stubEnv("CI", "false")
@@ -119,7 +122,7 @@ describe("guarded completed Fill fixture Worker", () => {
     if (change.unpaused) fixture.queue.isPaused.mockResolvedValue(false)
     if (change.foreign) fixture.queue.getJobCounts.mockResolvedValue({ waiting: 1, active: 0, delayed: 0, paused: 1, "waiting-children": 0, prioritized: 0 })
     if (change.active) fixture.queue.getJobCounts.mockResolvedValue({ waiting: 0, active: 1, delayed: 0, paused: 0, "waiting-children": 0, prioritized: 0 })
-    if (change.payload) fixture.job.data = { ...fixture.job.data, extra: true }
+    if (change.payload) fixture.job.data = { ...(fixture.job.data as Record<string, unknown>), extra: true } as typeof fixture.job.data
     if (change.malformed) fixture.input.target = target({ dispatchTopic: "application.submit.dispatch" })
     if (change.legacyDestination) fixture.input.target = target({
       submitPayload: Object.freeze({ ...fixture.persistedTarget.submitPayload, applyUrl: "https://boards.greenhouse.io/example/jobs/1" }),

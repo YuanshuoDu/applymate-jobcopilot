@@ -50,7 +50,7 @@ export { durableLifecycleSink } from "./turns/canonical-runtime-tool-recovery.js
 export type CanonicalTurnRuntimeOptions = {
   readonly workerId: string
   /** One server-owned activation contract for production route capabilities. */ readonly productionFlags?: ProductionAgentFlags
-  readonly consumeWaitOutcomes?: boolean
+  readonly consumeWaitOutcomes?: boolean; /** Private server-owned capability, never derived from Turn or tool input. */ readonly durableWaitCreateCapability?: Readonly<{ pool: Pick<pg.Pool, "connect">; key: Uint8Array }>
   /** Server-derived production gate; user policy cannot enable coordination. */ readonly coordinationEnabled?: boolean; /** Explicit trusted adapter seam for the native question wait contract. */ readonly nativeQuestionWaitEnabled?: boolean
   readonly stateLoader?: (pool: Pick<pg.Pool, "connect">, lease: TurnLease, now?: Date, options?: CanonicalTurnStateLoadOptions) => Promise<CanonicalTurnState>
   /** Server-owned prep-loader test seams; production uses lease-fenced database loaders. */ readonly selectedJobPreparationLoader?: typeof loadSelectedJobPreparation; readonly applicationFillPreparationLoader?: Parameters<typeof taskGraphRuntimeForTurn>[0]["applicationFillPreparationLoader"]

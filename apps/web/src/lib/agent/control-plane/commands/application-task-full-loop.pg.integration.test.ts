@@ -14,14 +14,17 @@ import { Prisma, PrismaClient } from "@prisma/client"
 import { hashApprovalNonce, hashApprovalScope } from "@jobcopilot/agent-protocol"
 import { bindReviewedApplicationSubmissionMaterial, canonicalJson, hashApplicationSubmissionMaterial,
   hashReviewedApplicationMaterialProof, isApplicationSubmissionManifest, parseReviewedApplicationFillBrowserStartEvent,
-  REVIEWED_APPLICATION_FILL_SOURCE_SCHEMA } from "@jobcopilot/shared"
+  matchesApplyTaskSubmitPayload, REVIEWED_APPLICATION_FILL_SOURCE_SCHEMA, type ApplyTaskSubmitPayload } from "@jobcopilot/shared"
 import { SignJWT } from "jose"
 import { NextRequest } from "next/server"
 import { afterAll, beforeAll, describe, expect, it, onTestFailed, vi } from "vitest"
 
 import { EXTENSION_TOKEN_AUDIENCE, EXTENSION_TOKEN_ISSUER, getAuthJwtSecret } from "@/lib/auth-secret"
 import { protocolScope, type ApprovalScopeInput } from "@/lib/agent/approval/types"
+import { createSubmitIntent, matchesCompletedFillPrivateIntent } from "@/lib/completed-fill-dispatch-intent"
 import type { ApplicationPackage, PipelineCtx } from "@/lib/agent/types"
+import { prepareCompletedFillStopWitness } from "./application-task-full-loop.completed-fill-stop-witness"
+import { requireCompletedFillStopSettlement } from "./application-task-full-loop.completed-fill-stop-settlement"
 
 vi.mock("@/lib/safe-auth", () => ({ safeAuth: async () => null }))
 
@@ -192,6 +195,12 @@ const databaseUrl = serviceUrl(process.env.AGENT_RUNTIME_PG_TEST_URL, "postgres"
 const redisUrl = serviceUrl(process.env.AGENT_TURN_REDIS_TEST_URL, "redis")
 const enabled = databaseUrl !== null && redisUrl !== null
 const describeWithServices = enabled ? describe : describe.skip
+
+function applicationNamedDatabaseUrl(base: string, applicationName: string): string {
+  const url = new URL(base)
+  url.searchParams.set("application_name", applicationName)
+  return url.toString()
+}
 
 describe("reviewed submit Stop fixture barrier", () => {
   type Result = { rowCount?: number; command?: string }
@@ -398,8 +407,9 @@ const tlsPaths = ["AGENT_TEST_TLS_CERT_PATH", "AGENT_TEST_TLS_KEY_PATH", "AGENT_
 const testDb = new PrismaClient({ datasources: { db: { url: databaseUrl ?? DATABASE_URL } } })
 const workerRequire = createRequire(new URL("../../../../../../worker/package.json", import.meta.url))
 const { Queue } = workerRequire("bullmq") as { Queue: new (name: string, options: { connection: { host: string; port: number; db: number } }) => {
-  getJobs(states: readonly string[], start: number, end: number): Promise<Array<{ id?: string; data: unknown; attemptsMade: number; attemptsStarted: number; stalledCounter: number; getState(): Promise<string>; remove(): Promise<void> }>>
-  getJob(id: string): Promise<{ id?: string; data: unknown; attemptsMade: number; attemptsStarted: number; stalledCounter: number; getState(): Promise<string>; remove(): Promise<void> } | undefined>
+  getJobs(states: readonly string[], start: number, end: number, ascending?: boolean): Promise<Array<{ id?: string; name?: string; data: unknown; attemptsMade: number; attemptsStarted: number; stalledCounter: number; getState(): Promise<string>; remove(): Promise<void> }>>
+  getJob(id: string): Promise<{ id?: string; name?: string; data: unknown; attemptsMade: number; attemptsStarted: number; stalledCounter: number; getState(): Promise<string>; remove(): Promise<void> } | undefined>
+  getJobCounts(...types: string[]): Promise<Record<string, number>>
   add(name: string, data: unknown, options: { jobId: string }): Promise<{ id?: string; getState(): Promise<string> }>
   close(): Promise<void>
   disconnect(): Promise<void>
@@ -410,12 +420,16 @@ const { Queue } = workerRequire("bullmq") as { Queue: new (name: string, options
 let site: Child | undefined
 let worker: Child | undefined
 let applyQueue: InstanceType<typeof Queue> | undefined
+let completedFillQueue: InstanceType<typeof Queue> | undefined
 let turnQueue: InstanceType<typeof Queue> | undefined
 let subagentQueue: InstanceType<typeof Queue> | undefined
 let createdUsers: string[] = []
 let dbConnected = false
 let priorApplicationFillTaskGraph: string | undefined
 let priorWorkerSecret: string | undefined
+let priorDatabaseUrl: string | undefined
+let priorCompletedFillDispatchMode: string | undefined
+let originalCompletedFillQueuePaused: boolean | undefined
 let reviewedBridge: Server | undefined
 let reviewedRouteDb: PrismaClient | undefined
 const reviewedScopes: Array<{ userId: string; sessionId: string; jobId: string }> = []
@@ -448,23 +462,26 @@ async function assertEgressBlocked(): Promise<void> {
   }
 }
 
-function spawnFixture(mode: "site" | "worker" | "reviewed-worker" | "reviewed-stop-worker", reviewedUserId?: string): Child {
+function spawnFixture(mode: "site" | "worker" | "reviewed-worker" | "reviewed-stop-worker" | "reviewed-completed-fill-worker",
+  reviewedUserId?: string, workerApplicationName?: string): Child {
+  const workerDatabaseUrl = databaseUrl && workerApplicationName ? applicationNamedDatabaseUrl(databaseUrl, workerApplicationName) : databaseUrl
   const child = spawn(process.execPath, ["--import", "tsx", fixturePath, mode], {
     cwd: workerCwd,
     env: {
       ...process.env,
-      DATABASE_URL: databaseUrl!, AGENT_RUNTIME_PG_TEST_URL: databaseUrl!,
+      DATABASE_URL: workerDatabaseUrl!, AGENT_RUNTIME_PG_TEST_URL: workerDatabaseUrl!,
       REDIS_URL: redisUrl!, AGENT_TURN_REDIS_TEST_URL: redisUrl!,
       AGENT_RUNTIME_PG_TEST_DISPOSABLE: "true", AGENT_RUNTIME_PG_TEST_REQUIRED: "true",
       AGENT_TURN_REDIS_TEST_DISPOSABLE: "true", RUN_AGENT_TURN_REDIS_INTEGRATION: "1",
       CLOAK_PROXY_URL: "http://127.0.0.1:9443", APPLICATION_TASK_FULL_LOOP_SOCKET_PATH: socketPath,
       APPLICATION_TASK_FULL_LOOP_REVIEWED_FILL_SOCKET_PATH: reviewedBridgeSocket,
       AGENT_WEB_URL: "", WEB_APP_URL: "", APPLYMATE_WEB_URL: "",
-      AGENT_WORKER_SECRET: mode === "reviewed-worker" || mode === "reviewed-stop-worker" ? reviewedBridgeSecret : "",
+      AGENT_WORKER_SECRET: mode === "reviewed-worker" || mode === "reviewed-stop-worker" || mode === "reviewed-completed-fill-worker" ? reviewedBridgeSecret : "",
       APPLICATION_TASK_FULL_LOOP_STAGE_OBSERVER_TEST: mode === "worker" ? "true" : "false",
       BULLMQ_STALLED_INTERVAL_MS: "30000",
       ...(mode === "worker" ? { APPLICATION_TASK_FULL_LOOP_USER_ID: ids.user } : {}),
-      ...(mode === "reviewed-worker" || mode === "reviewed-stop-worker" ? { APPLICATION_TASK_FULL_LOOP_USER_ID: reviewedUserId } : {}),
+      ...(mode === "reviewed-worker" || mode === "reviewed-stop-worker" || mode === "reviewed-completed-fill-worker" ? { APPLICATION_TASK_FULL_LOOP_USER_ID: reviewedUserId } : {}),
+      ...(workerApplicationName ? { PGAPPNAME: workerApplicationName } : {}),
     },
     stdio: ["pipe", "pipe", "pipe"],
   }) as Child
@@ -828,9 +845,15 @@ async function reviewedTurnTerminal(userId: string, sessionId: string, turnId: s
 }
 
 /** Fixed local bridge calls the actual authenticated internal receiver. */
-async function startReviewedBridge(): Promise<void> {
+async function startReviewedBridge(webApplicationName?: string): Promise<void> {
   const { db } = await import("@/lib/db")
   reviewedRouteDb = db
+  if (webApplicationName) {
+    const connections = await db.$queryRaw<Array<{ applicationName: string; databaseName: string }>>(Prisma.sql`
+      SELECT current_setting('application_name') AS "applicationName", current_database() AS "databaseName"`)
+    if (connections.length !== 1 || connections[0]?.applicationName !== webApplicationName
+      || connections[0]?.databaseName !== "applymate_agent_brain_ci") throw new Error("reviewed_web_connection_tag_unverified")
+  }
   const { POST } = await import("@/app/api/internal/agent-runtime/reviewed-fill/route")
   const path = "/api/internal/agent-runtime/reviewed-fill"
   const server = createServer((incoming, outgoing) => {
@@ -895,10 +918,11 @@ async function stopReviewedBridge(): Promise<void> {
   reviewedRouteDb = undefined
 }
 
-async function seedReviewedCandidate() {
-  const userId = `${ids.user}-review`, resumeId = `${ids.resume}-review`
+async function seedReviewedCandidate(scopeSuffix?: string) {
+  const suffix = scopeSuffix ? `-${scopeSuffix}` : ""
+  const userId = `${ids.user}-review${suffix}`, resumeId = `${ids.resume}-review${suffix}`
   if (!createdUsers.includes(userId)) {
-    await testDb.user.create({ data: { id: userId, email: `r${candidateEmail}`, name: candidateName, plan: "pro", phone: "+353000000000",
+    await testDb.user.create({ data: { id: userId, email: `${scopeSuffix ? `${scopeSuffix}-` : ""}r${candidateEmail}`, name: candidateName, plan: "pro", phone: "+353000000000",
       location: "Dublin", personaFields: [{ key: "firstName", value: "A" }, { key: "lastName", value: "B" }] } })
     createdUsers.push(userId)
     await testDb.resume.create({ data: { id: resumeId, userId, name: "Synthetic Resume", isDefault: true,
@@ -907,23 +931,25 @@ async function seedReviewedCandidate() {
   return { userId, resumeId }
 }
 
-async function startReviewedSource(label: "positive" | "denied" | "submit" | "stop"): Promise<ReviewedScenario> {
-  const { userId, resumeId } = await seedReviewedCandidate()
-  if (!reviewedBridge) {
+async function startReviewedSource(label: "positive" | "denied" | "submit" | "stop" | "stop-first" | "grant-first",
+  options: { scopeSuffix?: string; restartWorker?: boolean; workerApplicationName?: string } = {}): Promise<ReviewedScenario> {
+  const { userId, resumeId } = await seedReviewedCandidate(options.scopeSuffix)
+  if (!reviewedBridge || options.restartWorker) {
     await stopFixture(worker)
     if (worker && worker.exitCode !== 0) {
       throw new Error(`reviewed_previous_worker_join_unconfirmed ${JSON.stringify(workerShutdownProjection(worker))}`)
     }
     worker = undefined
     process.env.AGENT_WORKER_SECRET = reviewedBridgeSecret
-    await startReviewedBridge()
-    worker = spawnFixture("reviewed-worker", userId)
+    if (!reviewedBridge) await startReviewedBridge()
+    worker = spawnFixture("reviewed-worker", userId, options.workerApplicationName)
     await waitLine(worker, "WORKER_READY", 90_000)
   }
   const scope = { userId, jobId: `full-loop-reviewed-job-${runId}-${label}`, sessionId: `full-loop-reviewed-session-${runId}-${label}` }
   reviewedScopes.push(scope)
   await testDb.job.create({ data: { id: scope.jobId, userId, company: "ApplyMate Synthetic Fixture Employer", role: "Software Engineer",
-    location: "Dublin", url: label === "submit" || label === "stop" ? "https://boards.greenhouse.io/example-reviewed-submit/jobs/1" : reviewedDestination,
+    location: "Dublin", url: ["submit", "stop", "stop-first", "grant-first"].includes(label)
+      ? "https://boards.greenhouse.io/example-reviewed-submit/jobs/1" : reviewedDestination,
     description: "Synthetic selected-job description for isolated reviewed form-fill testing.",
     keywords: "TypeScript", score: 92, workflowState: "ready_to_apply", status: "saved" } })
   await testDb.agentSession.create({ data: { id: scope.sessionId, userId, goal: "Review a synthetic job application", status: "running", source: "application_full_loop" } })
@@ -1007,6 +1033,299 @@ async function issueReviewedWait(scenario: ReviewedScenario, label: string) {
       clientMessageId: `reviewed-decision-${runId}-${decisionLabel}`, expectedTurnId: reviewTurnId, expectedRevision: revision.revision,
       decision: "approved", receiptNonce,
     }), context) }
+}
+
+const COMPLETED_FILL_PRIVATE_TOPIC = "application.completed-fill.dispatch.v1"
+
+async function readOriginalCompletedFill(scenario: ReviewedScenario, fillTurnId: string) {
+  const turn = await testDb.agentTurn.findFirst({ where: { id: fillTurnId, userId: scenario.userId, sessionId: scenario.sessionId },
+    select: { status: true, error: true, rootTaskId: true, revision: true, leaseVersion: true,
+      completedAt: true, terminalEventSequence: true, finalResponse: true, leaseOwnerId: true, leaseStartedAt: true, leaseExpiresAt: true } })
+  if (!turn || turn.status !== "completed" || turn.error !== null || !turn.rootTaskId || !turn.completedAt
+    || turn.terminalEventSequence === null || typeof turn.finalResponse !== "string"
+    || turn.leaseOwnerId !== null || turn.leaseStartedAt !== null || turn.leaseExpiresAt !== null) {
+    throw new Error("completed_fill_original_terminal_unavailable")
+  }
+  const items = await testDb.agentItem.findMany({ where: { sessionId: scenario.sessionId, turnId: fillTurnId,
+    taskId: turn.rootTaskId, type: "agent_message", phase: "final_answer", status: "completed" },
+    select: { stepId: true }, take: 2 })
+  const stepId = items[0]?.stepId
+  if (items.length !== 1 || !stepId) throw new Error("completed_fill_original_final_item_unavailable")
+  const steps = await testDb.agentStep.findMany({ where: { id: stepId, sessionId: scenario.sessionId,
+    turnId: fillTurnId, taskId: turn.rootTaskId, status: "completed" },
+    select: { ordinal: true }, take: 2 })
+  if (steps.length !== 1 || !Number.isSafeInteger(steps[0]?.ordinal) || steps[0]!.ordinal < 1) {
+    throw new Error("completed_fill_original_step_unavailable")
+  }
+  return { rootTaskId: turn.rootTaskId, revision: turn.revision, leaseVersion: turn.leaseVersion,
+    completedAt: turn.completedAt.toISOString(), terminalEventSequence: turn.terminalEventSequence,
+    stepOrdinal: steps[0]!.ordinal, finalResponseSha256: createHash("sha256").update(turn.finalResponse, "utf8").digest("hex") }
+}
+
+/** Uses the real publisher and one real private Worker, while ordinary Apply consumers are stopped. */
+async function runReviewedCompletedFillStopOrder(order: "stop-first" | "grant-first") {
+  if (!enabled || !databaseUrl || !completedFillQueue || !applyQueue || !turnQueue || !subagentQueue) {
+    throw new Error("completed_fill_private_fixture_unavailable")
+  }
+  const webApplicationName = `c5f3-web-${order}-${runId.slice(0, 8)}`
+  const workerApplicationName = `c5f3-worker-${order}-${runId.slice(0, 8)}`
+  const sourceWorkerApplicationName = `${workerApplicationName}-source`
+  const priorDatabaseUrlForOrder = process.env.DATABASE_URL
+  const priorMode = process.env.COMPLETED_FILL_DISPATCH_MODE
+  const priorSecret = process.env.AGENT_WORKER_SECRET
+  const applyInitiallyPaused = await applyQueue.isPaused()
+  const turnInitiallyPaused = await turnQueue.isPaused()
+  const subagentInitiallyPaused = await subagentQueue.isPaused()
+  let failed = false
+  try {
+    if (await completedFillQueue.isPaused() !== true) throw new Error("completed_fill_private_queue_not_paused")
+    if (applyInitiallyPaused) await applyQueue.resume()
+    if (turnInitiallyPaused) await turnQueue.resume()
+    if (subagentInitiallyPaused) await subagentQueue.resume()
+    await stopReviewedBridge()
+    vi.resetModules()
+    process.env.DATABASE_URL = applicationNamedDatabaseUrl(databaseUrl, webApplicationName)
+    process.env.COMPLETED_FILL_DISPATCH_MODE = "private-v1"
+    process.env.AGENT_WORKER_SECRET = reviewedBridgeSecret
+    await startReviewedBridge(webApplicationName)
+
+    const scenario = await startReviewedSource(order, { scopeSuffix: order, restartWorker: true, workerApplicationName: sourceWorkerApplicationName })
+    const sourceProof = await readReviewedSourceProof(scenario)
+    const review = await issueReviewedWait(scenario, order)
+    const receiverBaseline = await requestFixtureStats()
+    const reviewDecision = await review.approve(`completed-fill-${order}`)
+    if (reviewDecision.status !== 202) throw new Error("completed_fill_review_decision_unavailable")
+    const fill = await pollReviewed("completed_fill_form_filled_timeout", async () => {
+      const task = await testDb.applicationTask.findUniqueOrThrow({ where: { id: review.applicationTaskId } })
+      if (task.status === "failed") throw new Error("completed_fill_form_filled_failed")
+      return task.status === "waiting_for_authorization" && task.checkpoint === "form_filled" ? task : null
+    }, 150_000)
+    const fillTurnId = fill.fillTurnId
+    if (!fillTurnId || !worker || fill.userId !== scenario.userId || fill.sessionId !== scenario.sessionId
+      || fill.jobId !== scenario.jobId || fill.fillTurnUserId !== scenario.userId || fill.fillTurnSessionId !== scenario.sessionId) {
+      throw new Error("completed_fill_scope_unavailable")
+    }
+    const browserProofs = await testDb.applicationTaskEvent.findMany({ where: { taskId: review.applicationTaskId,
+      type: "reviewed_application_fill_browser_started", actor: "worker" }, select: { data: true } })
+    const browserBinding = parseReviewedApplicationFillBrowserStartEvent(browserProofs[0]?.data)
+    if (browserProofs.length !== 1 || !browserBinding || browserBinding.userId !== scenario.userId
+      || browserBinding.sessionId !== scenario.sessionId || browserBinding.jobId !== scenario.jobId
+      || browserBinding.applicationTaskId !== review.applicationTaskId || browserBinding.fillTurnId !== fillTurnId
+      || canonicalJson(browserBinding.proof) !== canonicalJson(sourceProof)) throw new Error("completed_fill_browser_binding_unavailable")
+    const originalFill = await readOriginalCompletedFill(scenario, fillTurnId)
+    const submitApprovals = await testDb.agentApproval.findMany({ where: { userId: scenario.userId, sessionId: scenario.sessionId,
+      taskId: review.applicationTaskId, turnId: fillTurnId, jobId: scenario.jobId, type: "submit_application" }, take: 2 })
+    if (submitApprovals.length !== 1 || submitApprovals[0]?.status !== "pending" || submitApprovals[0]?.consumedAt !== null) {
+      throw new Error("completed_fill_submit_approval_unavailable")
+    }
+    const submit = submitApprovals[0]!
+    if (await testDb.submissionAttempt.count({ where: { userId: scenario.userId, jobId: scenario.jobId } }) !== 0
+      || await testDb.agentOutbox.count({ where: { aggregateId: scenario.sessionId,
+        topic: COMPLETED_FILL_PRIVATE_TOPIC } }) !== 0
+      || await testDb.agentOutbox.count({ where: { aggregateId: scenario.sessionId, topic: "application.submit.dispatch" } }) !== 0) {
+      throw new Error("completed_fill_preapproval_side_effect")
+    }
+
+    const sourceWorkerConnections = await pollReviewed("completed_fill_source_worker_connection_tag_missing", async () => {
+      const rows = await testDb.$queryRaw<Array<{ connections: number }>>(Prisma.sql`
+        SELECT COUNT(*)::int AS connections FROM pg_catalog.pg_stat_activity
+        WHERE datname = current_database() AND application_name = ${sourceWorkerApplicationName}
+          AND backend_type = 'client backend'`)
+      return rows.length === 1 && rows[0]!.connections > 0 ? rows[0]!.connections : null
+    }, 10_000)
+    if (sourceWorkerConnections < 1) throw new Error("completed_fill_source_worker_connection_tag_missing")
+
+    await applyQueue.pause()
+    await turnQueue.pause()
+    await subagentQueue.pause()
+    const ordinaryWorker = worker
+    await stopFixture(ordinaryWorker)
+    if (ordinaryWorker.exitCode !== 0) throw new Error("completed_fill_ordinary_worker_join_unconfirmed")
+    worker = undefined
+    await pollReviewed("completed_fill_source_worker_connection_close_unconfirmed", async () => {
+      const rows = await testDb.$queryRaw<Array<{ connections: number }>>(Prisma.sql`
+        SELECT COUNT(*)::int AS connections FROM pg_catalog.pg_stat_activity
+        WHERE datname = current_database() AND application_name = ${sourceWorkerApplicationName}
+          AND backend_type = 'client backend'`)
+      return rows.length === 1 && rows[0]!.connections === 0 ? true : null
+    }, 10_000)
+    const privateWorker = spawnFixture("reviewed-completed-fill-worker", scenario.userId, workerApplicationName)
+    worker = privateWorker
+    await waitLine(privateWorker, "WORKER_READY", 90_000)
+    await waitLine(privateWorker, "COMPLETED_FILL_PRIVATE_CONTROL_READY", 15_000)
+    const taggedWorkerConnections = await pollReviewed("completed_fill_worker_connection_tag_missing", async () => {
+      const rows = await testDb.$queryRaw<Array<{ connections: number }>>(Prisma.sql`
+        SELECT COUNT(*)::int AS connections FROM pg_catalog.pg_stat_activity
+        WHERE datname = current_database() AND application_name = ${workerApplicationName}
+          AND backend_type = 'client backend'`)
+      return rows.length === 1 && rows[0]!.connections > 0 ? rows[0]!.connections : null
+    }, 10_000)
+    if (taggedWorkerConnections < 1) throw new Error("completed_fill_worker_connection_tag_missing")
+
+    const ownerToken = await signedBearer(scenario.userId)
+    const approvalPath = `/api/agent/sessions/${scenario.sessionId}/approvals/${submit.id}`
+    const approvalContext = { params: Promise.resolve({ id: scenario.sessionId, approvalId: submit.id }) }
+    const { GET: getApproval } = await import("@/app/api/agent/sessions/[id]/approvals/[approvalId]/route")
+    const receiptResponse = await getApproval(apiRequest(approvalPath, ownerToken, "GET"), approvalContext)
+    if (receiptResponse.status !== 200) throw new Error("completed_fill_submit_receipt_unavailable")
+    const receiptNonce = jsonString(await jsonResponse(receiptResponse), "receiptNonce")
+    if (!receiptNonce) throw new Error("completed_fill_submit_receipt_nonce_unavailable")
+    const { POST: approveSubmit } = await import("@/app/api/agent/sessions/[id]/actions/route")
+    const actionResponse = await approveSubmit(apiRequest(`/api/agent/sessions/${scenario.sessionId}/actions`, ownerToken, "POST", {
+      type: "approval_response", approvalId: submit.id, decision: "approved", receiptNonce,
+    }), { params: Promise.resolve({ id: scenario.sessionId }) })
+    if (actionResponse.status !== 200) throw new Error("completed_fill_submit_decision_unavailable")
+
+    const pendingRows = await testDb.agentOutbox.findMany({ where: { aggregateId: scenario.sessionId,
+      topic: COMPLETED_FILL_PRIVATE_TOPIC }, take: 2 })
+    if (pendingRows.length !== 1) throw new Error("completed_fill_private_outbox_ambiguous")
+    const privateOutbox = pendingRows[0]!
+    const privatePayload = jsonRecord(privateOutbox.payload)
+    const submitPayloadRecord = jsonRecord(privatePayload?.submitPayload)
+    if (!privatePayload || !submitPayloadRecord) throw new Error("completed_fill_private_payload_unavailable")
+    const submitPayload = submitPayloadRecord as unknown as ApplyTaskSubmitPayload
+    const genericIntent = createSubmitIntent(submitPayload)
+    if (!matchesCompletedFillPrivateIntent(privateOutbox, genericIntent)) throw new Error("completed_fill_private_intent_unmatched")
+    const intentApplicationTaskId = jsonString(privatePayload, "applicationTaskId")
+    const intentUserId = jsonString(privatePayload, "userId")
+    const intentJobId = jsonString(privatePayload, "jobId")
+    const intentSessionId = jsonString(privatePayload, "sessionId")
+    const intentFillTurnId = jsonString(privatePayload, "fillTurnId")
+    const intentReceiptId = jsonString(privatePayload, "receiptId")
+    const intentConstraintHash = jsonString(privatePayload, "constraintHash")
+    const intentWorkerTaskId = jsonString(privatePayload, "workerTaskId")
+    if (!intentApplicationTaskId || !intentUserId || !intentJobId || !intentSessionId || !intentFillTurnId
+      || !intentReceiptId || !intentConstraintHash || !intentWorkerTaskId
+      || intentApplicationTaskId !== review.applicationTaskId || intentUserId !== scenario.userId
+      || intentJobId !== scenario.jobId || intentSessionId !== scenario.sessionId || intentFillTurnId !== fillTurnId
+      || intentReceiptId !== submit.id || privateOutbox.publishedAt !== null || privateOutbox.attemptCount !== 0
+      || privateOutbox.lastError !== null) throw new Error("completed_fill_private_outbox_scope_unavailable")
+    const intent = { applicationTaskId: intentApplicationTaskId, userId: intentUserId, jobId: intentJobId,
+      sessionId: intentSessionId, fillTurnId: intentFillTurnId, receiptId: intentReceiptId,
+      constraintHash: intentConstraintHash, workerTaskId: intentWorkerTaskId, submitPayload }
+    const identity = Object.freeze({ applicationTaskId: intentApplicationTaskId, userId: intentUserId, jobId: intentJobId,
+      sessionId: intentSessionId, fillTurnId: intentFillTurnId, receiptId: intentReceiptId,
+      constraintHash: intentConstraintHash, workerTaskId: intentWorkerTaskId })
+    if (await completedFillQueue.isPaused() !== true) throw new Error("completed_fill_private_queue_not_held")
+    const queuedBeforePublish = await completedFillQueue.getJobs(["waiting", "active", "delayed", "paused", "waiting-children", "prioritized"], 0, -1)
+    if (queuedBeforePublish.length !== 0) throw new Error("completed_fill_private_queue_not_empty_for_scope")
+
+    await completedFillQueue.resume()
+    await waitLine(privateWorker, "COMPLETED_FILL_PRIVATE_DISPATCH_PUBLISHED", 30_000)
+    await completedFillQueue.pause()
+    if (await completedFillQueue.isPaused() !== true) throw new Error("completed_fill_private_queue_repause_unconfirmed")
+    const published = await pollReviewed("completed_fill_private_outbox_publish_timeout", async () => {
+      const row = await testDb.agentOutbox.findUnique({ where: { id: privateOutbox.id },
+        select: { topic: true, aggregateId: true, idempotencyKey: true, payload: true, publishedAt: true, attemptCount: true, lastError: true } })
+      return row?.publishedAt ? row : null
+    }, 10_000)
+    if (published.topic !== COMPLETED_FILL_PRIVATE_TOPIC || published.aggregateId !== scenario.sessionId
+      || published.idempotencyKey !== privateOutbox.idempotencyKey || published.attemptCount !== 1 || published.lastError !== null
+      || !matchesCompletedFillPrivateIntent(published, genericIntent)) throw new Error("completed_fill_private_outbox_publish_invalid")
+    const privateJobs = await completedFillQueue.getJobs(["waiting", "active", "delayed", "paused", "waiting-children", "prioritized"], 0, -1)
+    const privateJob = await completedFillQueue.getJob(identity.workerTaskId)
+    if (privateJobs.length !== 1 || privateJobs[0]?.id !== identity.workerTaskId || !privateJob
+      || privateJob.id !== identity.workerTaskId || canonicalJson(privateJob.data) !== canonicalJson(submitPayload)
+      || !["waiting", "paused"].includes(await privateJob.getState())) throw new Error("completed_fill_private_queue_target_unmatched")
+
+    if (!privateWorker.stdin) throw new Error("completed_fill_private_control_unavailable")
+    const phase = order === "stop-first" ? "armed_before_grant" : "ack_before_release"
+    privateWorker.stdin.write(`arm-completed-fill-stop ${JSON.stringify({ identity, order })}\n`)
+    await waitLine(privateWorker, "COMPLETED_FILL_CONTROL_STARTED", 15_000)
+    await completedFillQueue.resume()
+    await waitLine(privateWorker, `COMPLETED_FILL_CONTROL_ARMED ${phase}`, 120_000)
+    const abort = new AbortController()
+    const witness = await prepareCompletedFillStopWitness({
+      assertGuarded() {
+        if (process.env.CI !== "true" || process.env.AGENT_RUNTIME_PG_TEST_REQUIRED !== "true"
+          || process.env.APPLICATION_TASK_FULL_LOOP_EGRESS_ISOLATED !== "true"
+          || process.env.CLOAK_PROXY_URL !== "http://127.0.0.1:9443"
+          || process.env.DATABASE_URL !== applicationNamedDatabaseUrl(databaseUrl, webApplicationName)
+          || process.env.COMPLETED_FILL_DISPATCH_MODE !== "private-v1") throw new Error("completed_fill_witness_guard_failed")
+      },
+      observer: testDb,
+      scope: { userId: scenario.userId, sessionId: scenario.sessionId, fillTurnId, applicationTaskId: review.applicationTaskId,
+        jobId: scenario.jobId, workerTaskId: identity.workerTaskId },
+      ownerToken: await signedBearer(scenario.userId), signal: abort.signal,
+    })
+    const release = async () => {
+      if (!privateWorker.stdin || exited(privateWorker)) return false
+      privateWorker.stdin.write(`release-completed-fill-stop ${phase}\n`)
+      try { await waitLine(privateWorker, `COMPLETED_FILL_CONTROL_RELEASED ${phase}`, 10_000); return true }
+      catch { return false }
+    }
+    const witnessOrder = order === "stop-first"
+      ? { order, release, abort: () => { abort.abort(); privateWorker.stdin?.write("shutdown\n") } }
+      : { order, release, abort: () => { abort.abort(); privateWorker.stdin?.write("shutdown\n") }, workerApplicationName, webApplicationName }
+    const web = await witness.run(witnessOrder)
+    await waitLine(privateWorker, "COMPLETED_FILL_CONTROL_TERMINAL completed", 120_000)
+    await completedFillQueue.pause()
+
+    const receiver = () => requestFixtureStats().then(stats => ({
+      reviewedReceiverRequestCount: stats.reviewedNativeSubmitCount,
+      reviewedReceiverAcceptedCount: stats.reviewedNativeExactCount,
+      reviewedReceiverReceiptCount: stats.reviewedNativeExactCount,
+    }))
+    const readWorker = async () => {
+      const events = await testDb.applicationTaskEvent.findMany({ where: { taskId: review.applicationTaskId,
+        actor: "worker", type: { in: ["submission_stop_protocol", "submission_evidence_recorded"] } }, select: { type: true, data: true } })
+      const grants = events.filter(event => event.type === "submission_stop_protocol"
+        && jsonString(event.data, "stage") === "dispatch_granted").length
+      const receipts = events.filter(event => event.type === "submission_evidence_recorded").length
+      return { localStartAcknowledgements: grants, tokenMatchedReceipts: receipts }
+    }
+    const settlement = await requireCompletedFillStopSettlement({
+      assertGuarded() {
+        if (process.env.CI !== "true" || process.env.AGENT_RUNTIME_PG_TEST_REQUIRED !== "true"
+          || process.env.APPLICATION_TASK_FULL_LOOP_EGRESS_ISOLATED !== "true"
+          || process.env.CLOAK_PROXY_URL !== "http://127.0.0.1:9443") throw new Error("completed_fill_settlement_guard_failed")
+      },
+      db: testDb, queue: completedFillQueue, intent, dispatchTopic: COMPLETED_FILL_PRIVATE_TOPIC, originalFill, order, web,
+      receiverBaseline: { reviewedReceiverRequestCount: receiverBaseline.reviewedNativeSubmitCount,
+        reviewedReceiverAcceptedCount: receiverBaseline.reviewedNativeExactCount,
+        reviewedReceiverReceiptCount: receiverBaseline.reviewedNativeExactCount },
+      readReceiver: receiver, readWorker, signal: AbortSignal.timeout(20_000),
+    })
+    if (settlement.state !== (order === "stop-first" ? "stopped" : "submitted")) {
+      throw new Error("completed_fill_stop_settlement_mismatch")
+    }
+    if (await testDb.agentOutbox.count({ where: { aggregateId: scenario.sessionId, topic: "application.submit.dispatch" } }) !== 0) {
+      throw new Error("completed_fill_legacy_outbox_written")
+    }
+  } catch (error) {
+    failed = true
+    throw error
+  } finally {
+    let cleanupFailed = false
+    try { if (completedFillQueue && await completedFillQueue.isPaused() !== true) await completedFillQueue.pause() }
+    catch { cleanupFailed = true }
+    const cleanupWorker = worker
+    try { if (cleanupWorker && !exited(cleanupWorker)) await stopFixture(cleanupWorker) }
+    catch { cleanupFailed = true }
+    const workerStopped = !cleanupWorker || exited(cleanupWorker)
+    if (!workerStopped || cleanupWorker && cleanupWorker.exitCode !== 0) cleanupFailed = true
+    if (workerStopped) {
+      if (worker === cleanupWorker) worker = undefined
+      try { if (applyInitiallyPaused && await applyQueue.isPaused() !== true) await applyQueue.pause(); else if (!applyInitiallyPaused && await applyQueue.isPaused()) await applyQueue.resume() }
+      catch { cleanupFailed = true }
+      try { if (turnInitiallyPaused && await turnQueue.isPaused() !== true) await turnQueue.pause(); else if (!turnInitiallyPaused && await turnQueue.isPaused()) await turnQueue.resume() }
+      catch { cleanupFailed = true }
+      try { if (subagentInitiallyPaused && await subagentQueue.isPaused() !== true) await subagentQueue.pause(); else if (!subagentInitiallyPaused && await subagentQueue.isPaused()) await subagentQueue.resume() }
+      catch { cleanupFailed = true }
+    }
+    try { await stopReviewedBridge() } catch { cleanupFailed = true }
+    vi.resetModules()
+    if (priorDatabaseUrlForOrder === undefined) delete process.env.DATABASE_URL
+    else process.env.DATABASE_URL = priorDatabaseUrlForOrder
+    if (priorMode === undefined) delete process.env.COMPLETED_FILL_DISPATCH_MODE
+    else process.env.COMPLETED_FILL_DISPATCH_MODE = priorMode
+    if (priorSecret === undefined) delete process.env.AGENT_WORKER_SECRET
+    else process.env.AGENT_WORKER_SECRET = priorSecret
+    if (cleanupFailed) {
+      if (failed) process.stderr.write("COMPLETED_FILL_ORDER_CLEANUP_UNCONFIRMED\n")
+      else throw new Error("completed_fill_order_cleanup_unconfirmed")
+    }
+  }
 }
 
 async function assertNoReviewedSubmit(sessionId: string, applicationTaskId: string, userId: string, jobId: string) {
@@ -1494,13 +1813,15 @@ async function cleanRunArtifacts(): Promise<void> {
     return
   }
   const sessionIds = [ids.session, ...reviewedScopes.map(scope => scope.sessionId)]
-  const [submitOutbox, tasks, sessionTurns, sessionSubagents] = await Promise.all([
+  const [submitOutbox, privateOutbox, tasks, sessionTurns, sessionSubagents] = await Promise.all([
     testDb.agentOutbox.findMany({ where: { aggregateId: { in: sessionIds }, topic: "application.submit.dispatch" }, select: { payload: true } }),
+    testDb.agentOutbox.findMany({ where: { aggregateId: { in: sessionIds }, topic: "application.completed-fill.dispatch.v1" }, select: { payload: true } }),
     testDb.applicationTask.findMany({ where: { sessionId: { in: sessionIds } }, select: { id: true, workerTaskId: true } }),
     testDb.agentTurn.findMany({ where: { sessionId: { in: sessionIds } }, select: { id: true } }),
     testDb.subAgentTask.findMany({ where: { sessionId: { in: sessionIds } }, select: { id: true } }),
   ])
   const ownedSubmitJobIds = new Set(submitOutbox.map(row => jsonString(row.payload, "workerTaskId")).filter((id): id is string => Boolean(id)))
+  const ownedPrivateJobIds = new Set(privateOutbox.map(row => jsonString(row.payload, "workerTaskId")).filter((id): id is string => Boolean(id)))
   for (const task of tasks) if (task.workerTaskId) ownedSubmitJobIds.add(task.workerTaskId)
   const ownedApplicationTaskIds = new Set(tasks.map(task => task.id))
   const ownedTurnIds = new Set(sessionTurns.map(turnRow => turnRow.id))
@@ -1518,6 +1839,10 @@ async function cleanRunArtifacts(): Promise<void> {
     removeScopedQueueJobs(subagentQueue, job => {
       const taskId = jsonString(job.data, "taskId")
       return taskId !== undefined && ownedSubagentTaskIds.has(taskId)
+    }, queueCleanupDeadline),
+    removeScopedQueueJobs(completedFillQueue, job => {
+      const applicationTaskId = jsonString(job.data, "applicationTaskId")
+      return Boolean(job.id && ownedPrivateJobIds.has(job.id)) && applicationTaskId !== undefined && ownedApplicationTaskIds.has(applicationTaskId)
     }, queueCleanupDeadline),
   ])
   const failedQueueCleanup = queueCleanup.some(result => result.status === "rejected")
@@ -1540,14 +1865,24 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     // This fixture creates a TaskGraph-bound fill; exercise the matching production PATCH route.
     priorApplicationFillTaskGraph = process.env.ENABLE_APPLICATION_FILL_TASKGRAPH
     priorWorkerSecret = process.env.AGENT_WORKER_SECRET
+    priorDatabaseUrl = process.env.DATABASE_URL
+    priorCompletedFillDispatchMode = process.env.COMPLETED_FILL_DISPATCH_MODE
     process.env.ENABLE_APPLICATION_FILL_TASKGRAPH = "1"
     checkTlsAndIsolation()
     if (!enabled) return
     await Promise.all(tlsPaths.map(name => access(process.env[name]!)))
     await assertEgressBlocked()
     applyQueue = new Queue("apply-tasks", { connection: { host: "127.0.0.1", port: 6379, db: 15 } })
+    completedFillQueue = new Queue("apply-completed-fill-v1", { connection: { host: "127.0.0.1", port: 6379, db: 15 } })
     turnQueue = new Queue("agent-turns", { connection: { host: "127.0.0.1", port: 6379, db: 15 } })
     subagentQueue = new Queue("agent-subagents", { connection: { host: "127.0.0.1", port: 6379, db: 15 } })
+    originalCompletedFillQueuePaused = await completedFillQueue.isPaused()
+    const privateCounts = await completedFillQueue.getJobCounts(...ALL_QUEUE_STATES)
+    if (!ALL_QUEUE_STATES.every(state => Number.isSafeInteger(privateCounts[state]) && privateCounts[state] === 0)) {
+      throw new Error("completed_fill_private_queue_not_empty")
+    }
+    if (!originalCompletedFillQueuePaused) await completedFillQueue.pause()
+    if (await completedFillQueue.isPaused() !== true) throw new Error("completed_fill_private_queue_pause_unconfirmed")
     await testDb.$connect()
     dbConnected = true
     site = spawnFixture("site")
@@ -1566,12 +1901,20 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     try { await stopFixture(site) } catch (error) { cleanupError ??= error }
     try { await cleanRunArtifacts() } catch (error) { cleanupError ??= error }
     const queueCloseDeadline = Date.now() + 4_000
+    if (!cleanupError && originalCompletedFillQueuePaused === false && completedFillQueue) {
+      try { if (await completedFillQueue.isPaused()) await completedFillQueue.resume() } catch (error) { cleanupError ??= error }
+    }
     try { await closeQueueWithinDeadline(applyQueue, queueCloseDeadline) } catch (error) { cleanupError ??= error }
+    try { await closeQueueWithinDeadline(completedFillQueue, queueCloseDeadline) } catch (error) { cleanupError ??= error }
     try { await closeQueueWithinDeadline(turnQueue, queueCloseDeadline) } catch (error) { cleanupError ??= error }
     try { await closeQueueWithinDeadline(subagentQueue, queueCloseDeadline) } catch (error) { cleanupError ??= error }
     try { await testDb.$disconnect(); dbConnected = false } catch (error) { cleanupError ??= error }
     if (priorWorkerSecret === undefined) delete process.env.AGENT_WORKER_SECRET
     else process.env.AGENT_WORKER_SECRET = priorWorkerSecret
+    if (priorDatabaseUrl === undefined) delete process.env.DATABASE_URL
+    else process.env.DATABASE_URL = priorDatabaseUrl
+    if (priorCompletedFillDispatchMode === undefined) delete process.env.COMPLETED_FILL_DISPATCH_MODE
+    else process.env.COMPLETED_FILL_DISPATCH_MODE = priorCompletedFillDispatchMode
     if (priorApplicationFillTaskGraph === undefined) delete process.env.ENABLE_APPLICATION_FILL_TASKGRAPH
     else process.env.ENABLE_APPLICATION_FILL_TASKGRAPH = priorApplicationFillTaskGraph
     if (cleanupError) throw cleanupError
@@ -2437,6 +2780,14 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         else throw new Error("reviewed_stop_cleanup_unconfirmed")
       }
     }
+  }, 300_000)
+
+  it("publishes and consumes one reviewed completion after Stop wins before dispatch grant", async () => {
+    await runReviewedCompletedFillStopOrder("stop-first")
+  }, 300_000)
+
+  it("publishes and consumes one reviewed completion when dispatch grant wins before Stop", async () => {
+    await runReviewedCompletedFillStopOrder("grant-first")
   }, 300_000)
 })
 

@@ -74,12 +74,12 @@ function configureMocks(): void {
     if (current !== scope || owner !== binding) return "unavailable"
     if (value.kind === "preparation" && value.result && typeof value.result === "object") {
       const proof = mocks.preparationProofs.get(value.result)
-      if (proof?.scope === current && proof.binding === owner) { mocks.preparationProofs.delete(value.result); return "uncertain" }
+      if (proof && proof.scope === current && proof.binding === owner) { mocks.preparationProofs.delete(value.result); return "uncertain" }
       return "unavailable"
     }
     if (value.kind === "browser" && value.result && typeof value.result === "object") {
       const proof = mocks.browserProofs.get(value.result)
-      if (proof?.scope === current && proof.binding === owner) {
+      if (proof && proof.scope === current && proof.binding === owner) {
         mocks.browserProofs.delete(value.result)
         return proof.state === "acknowledged_and_received" ? "submitted" : proof.state === "uncertain" ? "uncertain" : "unavailable"
       }
