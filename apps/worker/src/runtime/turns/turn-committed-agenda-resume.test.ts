@@ -129,7 +129,10 @@ describe("private committed Root agenda evidence", () => {
 
     const current = receiptInputAt(goalDigest, 4, [progressBlock(1)])
     const currentReceipt = buildCognitiveAgendaStepReceipt(current)
-    expect(currentReceipt?.objectiveProgressSnapshot).toMatchObject({ revision: 4, requirements: [{ status: "active" }] })
+    if (!currentReceipt || currentReceipt.schemaVersion !== COGNITIVE_AGENDA_RECEIPT_V2_SCHEMA_VERSION) {
+      throw new Error("Current Objective progress receipt was not v2")
+    }
+    expect(currentReceipt.objectiveProgressSnapshot).toMatchObject({ revision: 4, requirements: [{ status: "active" }] })
     expect(canonicalJson(currentReceipt)).not.toBe(PRE_CHANGE_UNPROJECTED_V2_RECEIPT_BYTES)
     expect(committedAgendaReceipt(saved, current)).toEqual(historicalReceipt)
     expect(committedAgendaReceipt(saved, receiptInputAt("cd".repeat(32), 4, [progressBlock(1)]))).toBeNull()
