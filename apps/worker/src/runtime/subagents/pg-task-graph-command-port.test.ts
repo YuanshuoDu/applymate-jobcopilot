@@ -1583,7 +1583,7 @@ describe("createPgTaskGraphCommandPort", () => {
   it.each([
     { fence: "session" as const, error: "task_graph_session_fenced", query: 'FROM "agent_sessions"', values: ["session-1", "user-1"] },
     { fence: "turn" as const, error: "task_graph_turn_fenced", query: 'FROM "agent_turns"', values: ["turn-1", "session-1", "user-1", "root-1", "turn-owner", 3] },
-    { fence: "parent" as const, error: "task_graph_parent_fenced", query: 'FROM "sub_agent_tasks"', values: ["root-1", "session-1", "turn-1", "root-1", "user-1", "parent-owner", 2] },
+    { fence: "parent" as const, error: "task_graph_parent_fenced", query: 'FROM "sub_agent_tasks"', values: ["root-1", "session-1", "turn-1", "root-1", "user-1", "parent-owner", 2, false] },
   ])("rejects a mismatched $fence identity before reading or mutating the graph", async ({ fence, error, query, values }) => {
     const input = scheduleInput()
     const fake = fakePool(input, { failFence: fence })
