@@ -37,6 +37,15 @@ describe("TaskTreePanel", () => {
     expect(html).not.toContain("task_graph_verification_unverified")
   })
 
+  it('renders only the durable role and Task attempt supplied by the tree projection', () => {
+    const html = renderToStaticMarkup(<TaskTreePanel nodes={[{
+      id: 'task:child-1', kind: 'task', label: 'Find roles', status: 'running', taskMeta: { role: 'scout', attemptCount: 2 },
+    }]} onSelect={vi.fn()} />)
+    expect(html).toContain('scout · Task attempt 2')
+    const withoutMetadata = renderToStaticMarkup(<TaskTreePanel nodes={[{ id: 'task:root-1', kind: 'task', label: 'Root', status: 'running' }]} onSelect={vi.fn()} />)
+    expect(withoutMetadata).not.toContain('Task attempt')
+  })
+
   it("bounds the visible tree at five levels", () => {
     let current: TaskTreeNode | undefined
     for (let depth = 5; depth >= 0; depth--) current = { id: `node-${depth}`, kind: depth % 3 === 0 ? "turn" : depth % 3 === 1 ? "step" : "tool", label: String(depth), status: "queued", children: current ? [current] : undefined }

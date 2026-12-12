@@ -208,6 +208,7 @@ function renderNodes(nodes: readonly TaskTreeNode[], depth: number, selectedId: 
       >
         <span style={{ color: "var(--primary)", fontSize: 11, fontWeight: 700 }}>{kindLabel(node.kind, t)}</span>
         <span style={{ flex: 1, textAlign: "left" }}>{node.label}</span>
+        {node.taskMeta && <span style={{ color: "var(--text-muted)", fontSize: 10 }}>{node.taskMeta.role} · {t('agent.taskAttempt')} {node.taskMeta.attemptCount}</span>}
         <span style={{ color: "var(--text-muted)", fontSize: 11 }}>{statusLabel(node.status, t)}</span>
       </button>
       {node.resultAvailable && <span style={{ marginLeft: depth * 16 + 8, color: "var(--text-muted)", fontSize: 10 }}>{t('agent.toolResult')}</span>}

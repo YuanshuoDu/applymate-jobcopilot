@@ -1107,6 +1107,7 @@ const dict: Record<Lang, Record<string, string>> = {
     'agent.toolActor': 'Tool',
     'agent.toolCall': 'Tool call',
     'agent.toolResult': 'Tool result',
+    'agent.taskAttempt': 'Task attempt',
     'agent.toolInput': 'Input',
     'agent.toolOutput': 'Output',
     'agent.toolError': 'Error',
@@ -2893,6 +2894,7 @@ const dict: Record<Lang, Record<string, string>> = {
   },
   de: {
     'settings.usage': 'Nutzung und Aktivitäten', 'settings.keysConnections': 'Schlüssel und Verbindungen',
+    'agent.taskAttempt': 'Aufgabenversuch',
     'agent.applyNow': 'Jetzt bewerben',
     'agent.manualRecordGuidance': '„Jetzt bewerben“ öffnet nur die Arbeitgeberseite. Erfasse deine Bewerbung erst, nachdem du sie dort abgeschickt hast.',
     'agent.manualRecordAction': 'Ich habe mich beworben — Bewerbung erfassen',
@@ -2902,6 +2904,7 @@ const dict: Record<Lang, Record<string, string>> = {
   },
   fr: {
     'settings.usage': 'Utilisation et activité', 'settings.keysConnections': 'Clés et connexions',
+    'agent.taskAttempt': 'Tentative de tâche',
     'agent.applyNow': 'Postuler',
     'agent.manualRecordGuidance': '« Postuler » ouvre uniquement la page de l’employeur. Enregistrez votre candidature après l’avoir envoyée sur cette page.',
     'agent.manualRecordAction': 'J’ai envoyé ma candidature — l’enregistrer',
@@ -2911,6 +2914,7 @@ const dict: Record<Lang, Record<string, string>> = {
   },
   es: {
     'settings.usage': 'Uso y actividad', 'settings.keysConnections': 'Claves y conexiones',
+    'agent.taskAttempt': 'Intento de tarea',
     'agent.applyNow': 'Ir a solicitar',
     'agent.manualRecordGuidance': '“Ir a solicitar” solo abre la página del empleador. Registra la solicitud después de enviarla allí.',
     'agent.manualRecordAction': 'Ya envié mi solicitud — registrarla',
@@ -2920,6 +2924,7 @@ const dict: Record<Lang, Record<string, string>> = {
   },
   nl: {
     'settings.usage': 'Gebruik en activiteit', 'settings.keysConnections': 'Sleutels en verbindingen',
+    'agent.taskAttempt': 'Taakpoging',
     'agent.applyNow': 'Nu solliciteren',
     'agent.manualRecordGuidance': '“Nu solliciteren” opent alleen de werkgeverspagina. Registreer je sollicitatie nadat je deze daar hebt verzonden.',
     'agent.manualRecordAction': 'Ik heb gesolliciteerd — sollicitatie registreren',
@@ -4028,6 +4033,7 @@ const dict: Record<Lang, Record<string, string>> = {
     'agent.toolActor': '工具',
     'agent.toolCall': '工具调用',
     'agent.toolResult': '工具结果',
+    'agent.taskAttempt': '任务尝试',
     'agent.toolInput': '输入',
     'agent.toolOutput': '输出',
     'agent.toolError': '错误',
