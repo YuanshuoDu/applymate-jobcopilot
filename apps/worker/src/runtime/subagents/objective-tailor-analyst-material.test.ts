@@ -67,7 +67,6 @@ describe("Objective Tailor private Analyst material proof", () => {
     if (failure === "wrong result revision") row.resultItemRevision += 1
     if (failure === "wrong job") row.jobId = "f47ac10b-58cc-4372-a567-0e02b2c3d472"
     if (failure === "wrong schema") row.proofSchemaVersion = "agent-harness.v2.scout-job-source-proof.v1"
-    if (failure === "wrong schema") mocks.schema = "agent-harness.v2.scout-job-source-proof.v1"
     const { client } = fixture({ proofRows: failure === "missing" ? [] : failure === "duplicate" ? [sourceRow, sourceRow] : [row] })
     await expect(readObjectiveTailorAnalystMaterialProof(client as never, scope, node, proof, jobId)).resolves.toBeUndefined()
   })

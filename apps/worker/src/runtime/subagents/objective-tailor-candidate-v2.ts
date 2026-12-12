@@ -97,7 +97,7 @@ async function candidatePool(client: Queryable, scope: GraphIdentityScope, loade
     if (!materialDigest) continue
     let current: Occurrence | undefined
     let currentSourceProof: Awaited<ReturnType<typeof readObjectiveTailorAnalystMaterialProof>> = undefined
-    for (const row of rows.filter(candidate => candidate.materialDigest === materialDigest).sort((a, b) => b.score - a.score)) {
+    for (const row of rows.filter(candidate => candidate.materialDigest === materialDigest)) {
       const sourceNode = inventory.sourceSnapshot.nodes.find(node => node.key === row.analystKey)
       const sourceProof = sourceNode && await readObjectiveTailorAnalystMaterialProof(client, scope, sourceNode, row.proof, jobId)
       if (sourceProof) { current = row; currentSourceProof = sourceProof; break }
