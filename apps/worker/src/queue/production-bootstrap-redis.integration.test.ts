@@ -32,6 +32,34 @@ function dedicatedRedisUrl(): string | null {
 const redisUrl = dedicatedRedisUrl()
 const describeWithRedis = redisUrl ? describe : describe.skip
 
+const PUBLISHER_SCAN_OPEN_SESSION_PREDICATE = `AND session."status" NOT IN ('aborted', 'archived')`
+const PUBLISHER_SCAN_LEGACY_AUTOMATION_EXCLUSION = `AND NOT EXISTS (
+  SELECT 1
+  FROM "agent_turns" AS heldTurn
+  JOIN "agent_sessions" AS heldSession
+    ON heldSession."id" = heldTurn."sessionId"
+   AND heldSession."userId" = heldTurn."userId"
+  WHERE heldTurn."id" = dispatch."payload"->>'turnId'
+    AND heldTurn."sessionId" = dispatch."payload"->>'sessionId'
+    AND heldSession."id" = dispatch."aggregateId"
+    AND heldTurn."source" = 'automation'
+    AND (heldTurn."executionMode" IS NULL
+      OR heldTurn."executionMode" = 'legacy_pipeline_adapter')
+)`
+
+function publisherScanFixtureSql(options: { readonly runnableSession?: boolean; readonly excludeHeldLegacy?: boolean } = {}): string {
+  return `SELECT dispatch."id", dispatch."aggregateId", dispatch."topic", dispatch."idempotencyKey",
+                 dispatch."payload", dispatch."attemptCount", dispatch."publishedAt"
+          FROM "agent_outbox" AS dispatch
+          JOIN "agent_sessions" AS session
+            ON session."id" = dispatch."aggregateId"
+           ${options.runnableSession === false ? "" : PUBLISHER_SCAN_OPEN_SESSION_PREDICATE}
+          WHERE dispatch."topic" = $1 AND dispatch."publishedAt" IS NULL
+            ${options.excludeHeldLegacy === false ? "" : PUBLISHER_SCAN_LEGACY_AUTOMATION_EXCLUSION}
+          ORDER BY dispatch."createdAt" ASC, dispatch."id" ASC
+          LIMIT $2 FOR UPDATE OF dispatch, session SKIP LOCKED`
+}
+
 type TurnPayload = { turnId: string; sessionId: string; ownerId: string }
 type FixtureOutbox = {
   id: string
@@ -133,6 +161,8 @@ function createSqlFixture(ids: { turnId: string; sessionId: string; userId: stri
       const scannerProjection = 'SELECT dispatch."id", dispatch."aggregateId", dispatch."topic", dispatch."idempotencyKey", dispatch."payload", dispatch."attemptCount", dispatch."publishedAt" FROM "agent_outbox" AS dispatch'
       if (normalizedSql.startsWith(scannerProjection) && normalizedSql.includes('JOIN "agent_sessions" AS session')) {
         if (!normalizedSql.includes('WHERE dispatch."topic" = $1 AND dispatch."publishedAt" IS NULL')
+          || !normalizedSql.includes(PUBLISHER_SCAN_OPEN_SESSION_PREDICATE)
+          || !normalizedSql.includes(PUBLISHER_SCAN_LEGACY_AUTOMATION_EXCLUSION.replace(/\s+/g, " ").trim())
           || !normalizedSql.includes('LIMIT $2 FOR UPDATE OF dispatch, session SKIP LOCKED')
           || values.length !== 2 || values[0] !== "agent.turn.dispatch"
           || typeof values[1] !== "number" || !Number.isInteger(values[1]) || values[1] < 1) {
@@ -282,6 +312,17 @@ describe("production bootstrap SQL fixture", () => {
     expect(canonicalIntake.rows[0]).toEqual({ source: "user", executionMode: null })
     expect(fixture.state.modeLookupShapes).toEqual(["id-source-mode", "source-mode"])
   })
+
+  it("rejects publisher scans without the runnable-session and held-legacy gates", async () => {
+    const ids = { turnId: "fixture-turn", sessionId: "fixture-session", userId: "fixture-user" }
+    const client = await createSqlFixture(ids).pool.connect()
+    const values = ["agent.turn.dispatch", 50]
+    await expect(client.query(publisherScanFixtureSql(), values)).resolves.toMatchObject({ rowCount: 0 })
+    await expect(client.query(publisherScanFixtureSql({ runnableSession: false }), values))
+      .rejects.toThrow("Turn publisher fixture expected the locked pending-outbox scan projection and predicates")
+    await expect(client.query(publisherScanFixtureSql({ excludeHeldLegacy: false }), values))
+      .rejects.toThrow("Turn publisher fixture expected the locked pending-outbox scan projection and predicates")
+  })
 })
 
 async function waitForCompletedJob<T>(queue: Queue<T>, id: string, timeoutMs = 10_000): Promise<Job<T>> {
@@ -383,8 +424,9 @@ describeWithRedis("production Turn dispatch and consumer (real Redis/BullMQ)", (
     expect(fixture.state.outbox?.publishedAt).toBeInstanceOf(Date)
     expect(fixture.state.outbox).toMatchObject({ attemptCount: 1, lastError: null })
 
-    // Model the uncertain handoff window: Redis delivery happened but the
-    // durable outbox still appears pending when a fresh Worker bootstraps.
+    // Fixture-only rearm: retain attemptCount=1 and manually clear publishedAt
+    // to exercise a generation-1 add. This does not model a production reset or
+    // establish which durable transition would create this state.
     await firstBootstrap.close()
     fixture.redeliverPendingOutbox()
     const secondBootstrap = await startProductionAgentRuntime({
