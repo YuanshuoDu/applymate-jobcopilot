@@ -1,7 +1,7 @@
 import type { AgentTurnDispatchAuthority } from "@jobcopilot/shared"
 
 import { recordTurnDlq } from "./dlq.js"
-import { claimTurnLease, releaseTurnLease, type LeasePool, type TurnJobPayload, type TurnLease } from "./lease.js"
+import { claimTurnLeaseForDispatch, releaseTurnLease, type LeasePool, type TurnJobPayload, type TurnLease } from "./lease.js"
 import {
   admitTurnDispatchAuthority,
   TurnDispatchAuthorityError,
@@ -21,6 +21,7 @@ function safeAuthorityFailure(): Error {
 export async function claimAuthorizedTurnJob(input: {
   pool: LeasePool
   payload: TurnJobPayload
+  dispatchGeneration: number
   attemptsMade: number
   now: () => Date
   leaseMs: number
@@ -39,7 +40,9 @@ export async function claimAuthorizedTurnJob(input: {
   }
 
   await input.beforeClaim?.()
-  const lease = await claimTurnLease(input.pool, input.payload, input.now(), input.leaseMs)
+  const lease = await claimTurnLeaseForDispatch(
+    input.pool, input.payload, input.dispatchGeneration, input.now(), input.leaseMs,
+  )
   if (claims) {
     try {
       await verifyCurrentTurnLease(input.pool, lease, claims, input.now())

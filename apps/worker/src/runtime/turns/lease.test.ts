@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest"
 
 import {
   claimTurnLease,
+  claimTurnLeaseForDispatch,
   expireTurnLease,
   interruptTurnLease,
   releaseTurnLease,
@@ -20,12 +21,19 @@ const row = {
 }
 function normalizedSql(sql: string): string { return sql.replace(/\s+/g, " ").trim() }
 
-function fakePool(rows: unknown[] = [row], sessionStatus = "running", sessionUserId = "user_1", rootRows?: unknown[]) {
+function fakePool(
+  rows: unknown[] = [row], sessionStatus = "running", sessionUserId = "user_1", rootRows?: unknown[],
+  dispatch?: { row?: unknown; ackRowCount?: number },
+) {
   const calls: Array<[string, unknown[]?]> = []
   const client = {
     query: vi.fn(async (sql: string, params?: unknown[]) => {
       calls.push([sql, params])
       if (sql.includes("pg_current_xact_id")) return { rows: [{ xid8: "42" }], rowCount: 1 }
+      if (sql.includes('FROM "agent_outbox" AS dispatch') && sql.includes("FOR UPDATE")) {
+        return dispatch?.row ? { rows: [dispatch.row], rowCount: 1 } : { rows: [], rowCount: 0 }
+      }
+      if (sql.includes('UPDATE "agent_outbox"')) return { rows: [], rowCount: dispatch?.ackRowCount ?? 1 }
       if (sql.includes('SELECT session."userId"')) {
         return ["missing", "aborted", "archived"].includes(sessionStatus) ? { rows: [], rowCount: 0 } : { rows: [{ userId: sessionUserId }], rowCount: 1 }
       }
@@ -147,6 +155,38 @@ describe("database Turn lease", () => {
     await expect(claimTurnLease(fake.pool, payload, now)).resolves.toMatchObject({ turnId: payload.turnId, sessionId: payload.sessionId, userId: row.userId })
     const sql = fake.calls.find(([text]) => text.includes('UPDATE "agent_turns"'))?.[0] ?? ""
     expect(sql).not.toContain('session."source"')
+  })
+
+  it("locks the exact outbox generation before the lease and acknowledges pending direct dispatch in that transaction", async () => {
+    const dispatch = {
+      id: "dispatch_1", aggregateId: payload.sessionId, payload, attemptCount: 0, publishedAt: null, lastError: null,
+    }
+    const fake = fakePool([row], "running", "user_1", undefined, { row: dispatch })
+    const result = await claimTurnLeaseForDispatch(fake.pool as never, payload, 0, now)
+    const sessionLock = fake.calls.findIndex(([sql]) => sql.includes('SELECT session."userId"'))
+    const dispatchLock = fake.calls.findIndex(([sql]) => sql.includes('FROM "agent_outbox" AS dispatch') && sql.includes("FOR UPDATE"))
+    const turnWrite = fake.calls.findIndex(([sql]) => sql.includes('UPDATE "agent_turns"'))
+    const outboxAck = fake.calls.findIndex(([sql]) => sql.includes('UPDATE "agent_outbox"'))
+
+    expect(result).toMatchObject({ turnId: payload.turnId, ownerId: payload.ownerId })
+    expect(sessionLock).toBeLessThan(dispatchLock)
+    expect(dispatchLock).toBeLessThan(turnWrite)
+    expect(turnWrite).toBeLessThan(outboxAck)
+    expect(fake.calls[outboxAck]?.[0]).toContain('"attemptCount" = "attemptCount" + 1')
+    expect(fake.calls[outboxAck]?.[1]).toEqual(["dispatch_1", "agent.turn.dispatch", "turn-dispatch:turn_1", "session_1", 0, JSON.stringify(payload)])
+    expect(fake.calls.at(-1)?.[0]).toBe("COMMIT")
+  })
+
+  it.each([
+    ["stale pending generation", { id: "dispatch_1", aggregateId: payload.sessionId, payload, attemptCount: 3, publishedAt: null, lastError: null }, 2],
+    ["payload owner mismatch", { id: "dispatch_1", aggregateId: payload.sessionId, payload: { ...payload, ownerId: "replacement" }, attemptCount: 0, publishedAt: null, lastError: null }, 0],
+    ["terminally quarantined published generation", { id: "dispatch_1", aggregateId: payload.sessionId, payload, attemptCount: 1, publishedAt: now, lastError: "turn_dispatch_lineage_mismatch" }, 0],
+  ])("rejects %s before changing the Turn", async (_label, dispatch, generation) => {
+    const fake = fakePool([row], "running", "user_1", undefined, { row })
+    await expect(claimTurnLeaseForDispatch(fake.pool as never, payload, generation, now))
+      .rejects.toMatchObject({ code: "lease_not_available" })
+    expect(fake.calls.some(([sql]) => sql.includes('UPDATE "agent_turns"'))).toBe(false)
+    expect(fake.calls.at(-1)?.[0]).toBe("ROLLBACK")
   })
 
   it.each(["queued", "paused", "waiting_for_user", "waiting_for_approval", "waiting_for_dependency", "pausing", "resuming"])("does not claim a Turn while its session is %s", async (sessionStatus) => {

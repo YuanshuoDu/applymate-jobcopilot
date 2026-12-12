@@ -6,7 +6,7 @@ import type pg from "pg"
 vi.mock("ioredis", () => ({ Redis: vi.fn().mockImplementation(() => ({ disconnect: vi.fn() })) }))
 
 import { enqueueSubagentTask } from "../queue/subagent-queue.js"
-import { dispatchPendingTurnOutbox } from "./turns/recovery-scanner.js"
+import { dispatchPendingTurnOutbox, persistTurnDispatch, turnJobId } from "./turns/recovery-scanner.js"
 import { claimTurnLease, type TurnJobPayload, type TurnLease } from "./turns/lease.js"
 import { runTurnJob } from "./turns/turn-queue.js"
 import { executeSpawn, executeWaitSubagents } from "./tools/coordination-executors.js"
@@ -146,7 +146,7 @@ type QueryResponse = { rows: Array<Record<string, unknown>>; rowCount: number }
 
 class IntegrationPg {
   readonly calls: string[] = []
-  readonly outbox: Array<{ id: string; aggregateId: string; topic: string; payload: Record<string, unknown>; attemptCount: number; publishedAt: Date | null }> = []
+  readonly outbox: Array<{ id: string; aggregateId: string; topic: string; idempotencyKey: string; payload: Record<string, unknown>; attemptCount: number; publishedAt: Date | null; lastError: string | null }> = []
   readonly state: { sessionStatus: string; turn: TurnState; wait: WaitState; stepStatus: string; consumeWrites: number; eventSequence: bigint }
   readonly events: EventState[] = []
   readonly client: { query: (sql: string, values?: readonly unknown[]) => Promise<QueryResponse>; release: () => void }
@@ -206,17 +206,22 @@ class IntegrationPg {
         && !["aborted", "archived"].includes(this.state.sessionStatus) && Boolean(this.state.turn.rootTaskId)
       return eligible ? { rows: [{ ...this.turnRow(), sessionStatus: this.state.sessionStatus }], rowCount: 1 } : { rows: [], rowCount: 0 }
     }
-    if (sql.includes('SELECT dispatch."id", dispatch."aggregateId", dispatch."payload", dispatch."attemptCount"') && sql.includes('FROM "agent_outbox" AS dispatch') && sql.includes('JOIN "agent_sessions" AS session') && sql.includes('session."id" = dispatch."aggregateId"')) {
-      const rows = this.state.sessionStatus === "running" ? this.outbox.filter(row => row.aggregateId === SESSION_ID && row.topic === "agent.turn.dispatch" && row.publishedAt === null).map(row => ({ id: row.id, aggregateId: SESSION_ID, payload: row.payload, attemptCount: row.attemptCount })) : []
+    if (sql.includes('SELECT dispatch."id", dispatch."aggregateId"') && sql.includes('FROM "agent_outbox" AS dispatch') && sql.includes('JOIN "agent_sessions" AS session') && sql.includes('session."id" = dispatch."aggregateId"')) {
+      const rows = this.state.sessionStatus === "running" ? this.outbox.filter(row => row.aggregateId === SESSION_ID && row.topic === "agent.turn.dispatch" && row.publishedAt === null).map(row => ({ ...row })) : []
       return { rows, rowCount: rows.length }
     }
     if (sql.includes('SELECT "id", "payload", "attemptCount"') && sql.includes('FROM "agent_outbox"')) {
       const rows = this.outbox.filter(row => row.publishedAt === null).map(row => ({ id: row.id, payload: row.payload, attemptCount: row.attemptCount }))
       return { rows, rowCount: rows.length }
     }
-    if (sql.includes('SELECT dispatch."id" FROM "agent_outbox" AS dispatch') && sql.includes('dispatch."aggregateId" = $2') && sql.includes('dispatch."topic" = $3') && sql.includes('dispatch."publishedAt" IS NULL') && sql.includes("FOR UPDATE")) {
-      const row = this.outbox.find(candidate => candidate.id === String(values[0]) && candidate.aggregateId === String(values[1]) && candidate.topic === String(values[2]) && candidate.publishedAt === null)
-      return row ? { rows: [{ id: row.id }], rowCount: 1 } : { rows: [], rowCount: 0 }
+    if (sql.includes('FROM "agent_outbox" AS dispatch') && sql.includes('WHERE dispatch."topic" = $1') && sql.includes('dispatch."payload" = $4::jsonb') && sql.includes("FOR UPDATE")) {
+      const row = this.outbox.find(candidate => candidate.topic === String(values[0]) && candidate.idempotencyKey === String(values[1])
+        && candidate.aggregateId === String(values[2]) && JSON.stringify(candidate.payload) === String(values[3]))
+      return row ? { rows: [{ ...row }], rowCount: 1 } : { rows: [], rowCount: 0 }
+    }
+    if (sql.includes('FROM "agent_outbox" AS dispatch') && sql.includes('WHERE dispatch."id" = $1 FOR UPDATE')) {
+      const row = this.outbox.find(candidate => candidate.id === String(values[0]))
+      return row ? { rows: [{ ...row }], rowCount: 1 } : { rows: [], rowCount: 0 }
     }
     if (sql.includes('SELECT task."id", task."status", task."sessionId"') && sql.includes('task."id" <> $3')) {
       const children = [...this.store.records.values()].filter(task => task.rootTaskId === this.state.turn.rootTaskId && task.id !== this.state.turn.rootTaskId && !["completed", "failed", "interrupted", "cancelled", "closed"].includes(task.status))
@@ -280,14 +285,25 @@ class IntegrationPg {
       const payload = JSON.parse(String(values[3])) as Record<string, unknown>
       const event = this.events.find(candidate => candidate.id === String(payload.eventId))
       if (!event || payload.sessionId !== SESSION_ID || payload.turnId !== TURN_ID || payload.type !== event.type || payload.idempotencyKey !== event.idempotencyKey || JSON.stringify(payload.payload) !== JSON.stringify(event.payload)) throw new Error("event outbox fixture mismatch")
-      this.outbox.push({ id: String(values[0]), aggregateId: String(values[1]), topic: "agent.session.event", payload, attemptCount: 0, publishedAt: null })
+      this.outbox.push({ id: String(values[0]), aggregateId: String(values[1]), topic: "agent.session.event", idempotencyKey: String(values[2]), payload, attemptCount: 0, publishedAt: null, lastError: null })
       return { rows: [], rowCount: 1 }
     }
-    if (sql.startsWith('INSERT INTO "agent_outbox"')) { this.outbox.push({ id: String(values[0]), aggregateId: String(values[2]), topic: String(values[1]), payload: JSON.parse(String(values[4])) as Record<string, unknown>, attemptCount: 0, publishedAt: null }); return { rows: [], rowCount: 1 } }
-    if (sql.startsWith('UPDATE "agent_outbox"')) {
-      const row = this.outbox.find(candidate => candidate.id === String(values[0]))
-      if (row) row.publishedAt = NOW
+    if (sql.startsWith('INSERT INTO "agent_outbox"')) {
+      const row = { id: String(values[0]), topic: String(values[1]), aggregateId: String(values[2]), idempotencyKey: String(values[3]), payload: JSON.parse(String(values[4])) as Record<string, unknown>, attemptCount: 0, publishedAt: null as Date | null, lastError: null as string | null }
+      const existing = this.outbox.find(candidate => candidate.idempotencyKey === row.idempotencyKey)
+      if (existing) {
+        if (sql.includes('SET "payload" = EXCLUDED."payload"')) { existing.payload = row.payload; existing.publishedAt = null; existing.lastError = null; existing.attemptCount += 1 }
+        return { rows: [], rowCount: sql.includes("DO UPDATE") ? 1 : 0 }
+      }
+      this.outbox.push(row)
       return { rows: [], rowCount: 1 }
+    }
+    if (sql.startsWith('UPDATE "agent_outbox"')) {
+      const row = this.outbox.find(candidate => candidate.id === String(values[0]) && candidate.topic === String(values[1])
+        && candidate.idempotencyKey === String(values[2]) && candidate.aggregateId === String(values[3])
+        && candidate.attemptCount === Number(values[4]) && JSON.stringify(candidate.payload) === String(values[5]) && candidate.publishedAt === null)
+      if (row) { row.publishedAt = NOW; row.lastError = null; row.attemptCount += 1 }
+      return { rows: row ? [{ id: row.id }] : [], rowCount: row ? 1 : 0 }
     }
     throw new Error(`Unexpected integration query: ${trimmed.slice(0, 180)}`)
   }
@@ -321,7 +337,9 @@ describe("canonical child wait resume composition", () => {
     const rootStore = createPgRootTaskStore(db.pool)
     let initialPending: unknown
     let resumedFeedback: readonly Record<string, unknown>[] = []
-    const initial = await runTurnJob({ data: { turnId: TURN_ID, sessionId: SESSION_ID, ownerId: ROOT_OWNER }, attemptsMade: 0 }, {
+    const initialPayload = { turnId: TURN_ID, sessionId: SESSION_ID, ownerId: ROOT_OWNER }
+    await persistTurnDispatch(db.pool, initialPayload)
+    const initial = await runTurnJob({ id: turnJobId(TURN_ID, 0), data: initialPayload, attemptsMade: 0 }, {
       pool: db.pool,
       now: () => NOW,
       heartbeatMs: 60_000,
@@ -354,7 +372,9 @@ describe("canonical child wait resume composition", () => {
     expect(db.calls.filter(sql => sql.includes('FROM "agent_inputs" AS input') && sql.includes('input."acceptedSequence" > $4::bigint'))).toHaveLength(1)
     expect(db.state.wait.status).toBe("waiting")
     expect(db.events).toHaveLength(0)
-    expect(db.outbox).toHaveLength(0)
+    expect(db.outbox.filter(row => row.topic === "agent.session.event")).toHaveLength(0)
+    expect(db.outbox.filter(row => row.topic === "agent.turn.dispatch")).toHaveLength(1)
+    expect(db.outbox.find(row => row.topic === "agent.turn.dispatch")).toMatchObject({ publishedAt: NOW, attemptCount: 1 })
 
     const completed = await manager.run(childPayload, async ({ lease }) => {
       expect(lease.attemptCount).toBe(2)
@@ -387,11 +407,14 @@ describe("canonical child wait resume composition", () => {
     expect(db.events).toHaveLength(1)
     expect(db.outbox).toHaveLength(2)
     expect(await dispatchPendingTurnOutbox(db.pool, queue as never)).toBe(1)
-    expect(db.calls.find(sql => sql.includes('FROM "agent_outbox" AS dispatch') && sql.includes('SELECT dispatch."id"'))).toContain('session."id" = dispatch."aggregateId"')
+    expect(db.calls.find(sql => sql.includes('FROM "agent_outbox" AS dispatch') && sql.includes('JOIN "agent_sessions" AS session')
+      && sql.includes('WHERE dispatch."topic" = $1'))).toContain('session."id" = dispatch."aggregateId"')
     expect(queue.jobs).toHaveLength(1)
 
     const parentJob = queue.jobs.shift()!
-    const resumed = await runTurnJob({ data: parentJob.payload as unknown as TurnJobPayload, attemptsMade: 0 }, {
+    const resumedJobId = parentJob.options?.jobId
+    if (!resumedJobId) throw new Error("resumed Turn dispatch generation missing")
+    const resumed = await runTurnJob({ id: resumedJobId, data: parentJob.payload as unknown as TurnJobPayload, attemptsMade: 0 }, {
       pool: db.pool,
       now: () => NOW,
       heartbeatMs: 60_000,

@@ -10,6 +10,7 @@ import { recoverExpiredStoppedRoots } from "./root-task-stop-recovery.js"
 import { startTaskGraphStopOutboxConsumer, TASK_GRAPH_STOP_OUTBOX_TOPIC } from "./task-graph-stop-outbox.js"
 import type { TurnLease } from "../turns/lease.js"
 import { runTurnJob } from "../turns/turn-queue.js"
+import { persistTurnDispatch, turnJobId } from "../turns/recovery-scanner.js"
 
 vi.mock("../../redis.js", () => ({ redisConnection: {}, redisCommandConnection: {} }))
 
@@ -190,6 +191,8 @@ describeWithDisposablePostgres("interactive discovery Stop recovery without suba
     if (!db) throw new Error("Disposable PostgreSQL fixture was not initialized")
     const value = fixture()
     await seed(db, value)
+    const dispatchPayload = { turnId: value.turnId, sessionId: value.sessionId, ownerId: value.ownerId }
+    await persistTurnDispatch(db, dispatchPayload)
 
     const persistedRoots = createPgRootTaskStore(db)
     const fallbackEnsureEntered = deferred<void>()
@@ -246,7 +249,7 @@ describeWithDisposablePostgres("interactive discovery Stop recovery without suba
         toolRuntimeFactory: () => ({ registry: { list: () => [], resolve: () => ({ idempotency: "read_only" }), validateArguments: () => true }, router: {} } as never),
         modelRuntimeFactory,
       })
-      run = runTurnJob({ data: { turnId: value.turnId, sessionId: value.sessionId, ownerId: value.ownerId }, attemptsMade: 0 }, {
+      run = runTurnJob({ id: turnJobId(value.turnId, 0), data: dispatchPayload, attemptsMade: 0 }, {
         pool: db,
         execute: input => {
           oldLease = input.lease

@@ -12,7 +12,7 @@ import {
 } from "@jobcopilot/shared"
 import { describe, expect, it, vi } from "vitest"
 
-const bullMqMocks = vi.hoisted(() => ({ queueConstructor: vi.fn(), workerConstructor: vi.fn(), processor: undefined as undefined | ((job: { data: unknown; attemptsMade: number }) => Promise<unknown>) }))
+const bullMqMocks = vi.hoisted(() => ({ queueConstructor: vi.fn(), workerConstructor: vi.fn(), processor: undefined as undefined | ((job: { id: string; data: unknown; attemptsMade: number }) => Promise<unknown>) }))
 const leaseReleaseObservation = vi.hoisted(() => ({ calls: [] as unknown[][], override: undefined as ((args: unknown[]) => Promise<boolean>) | undefined }))
 vi.mock("bullmq", async importOriginal => {
   const actual = await importOriginal<typeof import("bullmq")>()
@@ -27,8 +27,9 @@ vi.mock("./lease.js", async importOriginal => {
 })
 vi.mock("ioredis", () => ({ Redis: vi.fn().mockImplementation(() => ({ disconnect: vi.fn() })) }))
 
-import { createTurnQueue, markTurnDispatchClaimed, runTurnJob, TurnExecutionRegistry, type TurnExecutionResult } from "./turn-queue.js"
-import type { TurnLease } from "./lease.js"
+import { createTurnQueue, runTurnJob as runTurnJobRaw, TurnExecutionRegistry, type TurnExecutionResult } from "./turn-queue.js"
+import { parseTurnJobPayload, type TurnLease } from "./lease.js"
+import { turnJobId } from "./recovery-scanner-common.js"
 import { RootAbortControllerRegistry } from "../interrupt/registry.js"
 import { COGNITIVE_AGENDA_RESUME_FENCE_INVALID } from "./dlq.js"
 import { SessionPauseRequestedError } from "../session-gate.js"
@@ -142,11 +143,22 @@ function pool(mode: { source?: string; executionMode?: string | null } = {}) {
     query: vi.fn(async (sql: string, params?: unknown[]) => {
       calls.push(sql); queries.push([sql, params])
       if (sql.includes("pg_current_xact_id")) return { rows: [{ xid8: "42" }], rowCount: 1 }
+      if (sql.includes('FROM "agent_outbox" AS dispatch') && sql.includes("FOR UPDATE")) {
+        const dispatchPayload = JSON.parse(String(params?.[3])) as unknown
+        return { rows: [{ id: "dispatch_1", aggregateId: String(params?.[2]), payload: dispatchPayload, attemptCount: 0, publishedAt: null }], rowCount: 1 }
+      }
+      if (sql.includes('UPDATE "agent_outbox"')) return { rows: [], rowCount: 1 }
       return { rows: [{ ...lease, id: lease.turnId, leaseOwnerId: lease.ownerId, source: mode.source ?? "user", executionMode: mode.executionMode ?? null }], rowCount: 1 }
     }),
     release: vi.fn(),
   }
   return { pool: { connect: vi.fn().mockResolvedValue(client) }, calls, queries }
+}
+
+function runTurnJob(job: { id?: string; data: unknown; attemptsMade?: number }, options: Parameters<typeof runTurnJobRaw>[1]) {
+  const payload = parseTurnJobPayload(job.data)
+  const id = job.id ?? (payload ? turnJobId(payload.turnId) : "invalid-turn-job")
+  return runTurnJobRaw({ ...job, id, attemptsMade: job.attemptsMade ?? 0 } as never, options)
 }
 
 function interruptedAfterHeartbeatPool() {
@@ -155,6 +167,9 @@ function interruptedAfterHeartbeatPool() {
     query: vi.fn(async (sql: string, params?: unknown[]) => {
       calls.push([sql, params])
       if (sql.includes("pg_current_xact_id")) return { rows: [{ xid8: "42" }], rowCount: 1 }
+      if (sql.includes('FROM "agent_outbox" AS dispatch') && sql.includes("FOR UPDATE")) {
+        return { rows: [{ id: "dispatch_1", aggregateId: String(params?.[2]), payload: JSON.parse(String(params?.[3])), attemptCount: 0, publishedAt: null }], rowCount: 1 }
+      }
       if (containsSql(sql, 'SET "leaseExpiresAt"')) return { rows: [], rowCount: 0 }
       if (containsSql(sql, 'SET "leaseOwnerId"=NULL,"leaseExpiresAt"=$5')) return { rows: [], rowCount: 0 }
       if (containsSql(sql, 'SET "status"=$5')) return { rows: [], rowCount: 0 }
@@ -172,6 +187,9 @@ function waitingPool() {
   const client = {
     query: vi.fn(async (sql: string, params?: unknown[]) => {
       calls.push(sql)
+      if (sql.includes('FROM "agent_outbox" AS dispatch') && sql.includes("FOR UPDATE")) {
+        return { rows: [{ id: "dispatch_1", aggregateId: String(params?.[2]), payload: JSON.parse(String(params?.[3])), attemptCount: 0, publishedAt: null }], rowCount: 1 }
+      }
       if (containsSql(sql, `SET "status" = 'in_progress'`)) {
         state.turnStatus = "in_progress"
         state.leaseOwnerId = String(params?.[2])
@@ -260,17 +278,15 @@ describe("Turn queue processor", () => {
     }
   })
 
-  it("scopes dispatch claim bookkeeping by session and turn key", async () => {
-    const query = vi.fn().mockResolvedValue({ rows: [], rowCount: 1 })
-    const fakePool = { connect: vi.fn().mockResolvedValue({ query, release: vi.fn() }) }
-
-    await markTurnDispatchClaimed(fakePool as never, { turnId: "turn_1", sessionId: "session_1", ownerId: "owner_1" })
-
-    const [sql, params] = query.mock.calls[0] as [string, unknown[]]
-    expect(sql).toContain('"topic" = \'agent.turn.dispatch\'')
-    expect(sql).toContain('"idempotencyKey" = $1')
-    expect(sql).toContain('"aggregateId" = $2')
-    expect(params).toEqual(["turn-dispatch:turn_1", "session_1"])
+  it("refuses a Bull job without its delivery ID before database reads or execution", async () => {
+    const fake = pool()
+    const execute = vi.fn()
+    await expect(runTurnJobRaw(
+      { data: { turnId: "turn_1", sessionId: "session_1", ownerId: "owner_1" }, attemptsMade: 0 } as never,
+      { pool: fake.pool as never, execute },
+    )).resolves.toEqual({ status: "skipped", reasonCode: "dispatch_generation_invalid" })
+    expect(fake.calls).toHaveLength(0)
+    expect(execute).not.toHaveBeenCalled()
   })
 
   it("does not execute a duplicate when the conditional lease claim loses", async () => {
@@ -331,7 +347,7 @@ describe("Turn queue processor", () => {
     })
     try {
       const queue = createTurnQueue({ pool: fake.pool as never, execute })
-      await expect(processor?.({ data: { turnId: "turn_1", sessionId: "session_1", ownerId: "owner_1" }, attemptsMade: 0 }))
+      await expect(processor?.({ id: turnJobId("turn_1"), data: { turnId: "turn_1", sessionId: "session_1", ownerId: "owner_1" }, attemptsMade: 0 }))
         .rejects.toMatchObject({ code: "automation_mode_not_canonical" })
       expect(fake.calls).toHaveLength(1)
       await queue.close()
@@ -449,7 +465,10 @@ describe("Turn queue processor", () => {
     const concurrentPool = {
       connect: vi.fn(async () => {
         const client = {
-          query: vi.fn(async (sql: string) => {
+          query: vi.fn(async (sql: string, params?: unknown[]) => {
+            if (sql.includes('FROM "agent_outbox" AS dispatch') && sql.includes("FOR UPDATE")) {
+              return { rows: [{ id: "dispatch_1", aggregateId: String(params?.[2]), payload: JSON.parse(String(params?.[3])), attemptCount: 0, publishedAt: null }], rowCount: 1 }
+            }
             if (containsSql(sql, `SET "status" = 'in_progress'`)) {
               if (claimed) return { rows: [], rowCount: 0 }
               claimed = true
@@ -473,35 +492,34 @@ describe("Turn queue processor", () => {
     expect(results).toContainEqual({ status: "skipped", reasonCode: "lease_not_available" })
     expect(results).toContainEqual({ status: "completed" })
     expect(execute).toHaveBeenCalledTimes(1)
-    expect(clients).toHaveLength(4)
+    expect(clients).toHaveLength(3)
   })
 
-  it("releases a claimed Turn when dispatch bookkeeping fails", async () => {
-    const fake = pool()
-    const connect = fake.pool.connect as ReturnType<typeof vi.fn>
+  it("rolls back the lease claim when same-transaction outbox acknowledgement fails", async () => {
     const bookkeepingError = new Error("outbox update failed")
     const claimClient = {
-      query: vi.fn(async (sql: string) => {
-        fake.calls.push(sql)
-        return { rows: [{ ...lease, id: lease.turnId, leaseOwnerId: lease.ownerId }], rowCount: 1 }
+      query: vi.fn(async (sql: string, params?: unknown[]) => {
+        if (sql.includes('FROM "agent_outbox" AS dispatch') && sql.includes("FOR UPDATE")) {
+          return { rows: [{ id: "dispatch_1", aggregateId: String(params?.[2]), payload: JSON.parse(String(params?.[3])), attemptCount: 0, publishedAt: null }], rowCount: 1 }
+        }
+        if (sql.includes('UPDATE "agent_turns"') && containsSql(sql, `SET "status" = 'in_progress'`)) {
+          return { rows: [{ ...lease, id: lease.turnId, leaseOwnerId: lease.ownerId }], rowCount: 1 }
+        }
+        if (sql.includes('UPDATE "agent_outbox"')) throw bookkeepingError
+        return { rows: [], rowCount: 1 }
       }),
       release: vi.fn(),
     }
-    const bookkeepingClient = {
-      query: vi.fn(async () => { throw bookkeepingError }),
-      release: vi.fn(),
-    }
-    connect.mockResolvedValueOnce(claimClient).mockResolvedValueOnce(bookkeepingClient)
     const execute = vi.fn()
 
     await expect(runTurnJob(
       { data: { turnId: "turn_1", sessionId: "session_1", ownerId: "owner_1" }, attemptsMade: 0 },
-      { pool: fake.pool, execute },
+      { pool: { connect: vi.fn().mockResolvedValue(claimClient) } as never, execute },
     )).rejects.toBe(bookkeepingError)
 
     expect(execute).not.toHaveBeenCalled()
-    expect(bookkeepingClient.release).toHaveBeenCalledOnce()
-    expect(fake.calls.some(sql => containsSql(sql, 'SET "status" = $5'))).toBe(true)
+    expect(claimClient.query.mock.calls.some(([sql]) => sql === "ROLLBACK")).toBe(true)
+    expect(claimClient.release).toHaveBeenCalledOnce()
   })
 
   it("uses the atomic wait handoff before ordinary lease release", async () => {
@@ -655,6 +673,9 @@ describe("Turn queue processor", () => {
     const client = {
       query: vi.fn(async (sql: string, params?: unknown[]) => {
         queries.push([sql, params])
+        if (sql.includes('FROM "agent_outbox" AS dispatch') && sql.includes("FOR UPDATE")) {
+          return { rows: [{ id: "dispatch_1", aggregateId: String(params?.[2]), payload: JSON.parse(String(params?.[3])), attemptCount: 0, publishedAt: null }], rowCount: 1 }
+        }
         if (containsSql(sql, `SET "status" = 'in_progress'`)) {
           state.status = "in_progress"
           state.ownerId = String(params?.[2])

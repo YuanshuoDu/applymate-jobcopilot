@@ -1345,15 +1345,16 @@ describeWithServices("scheduled Audit child on disposable PostgreSQL and Redis",
     expect(auditWake.rows).toMatchObject([{ status: "ready", matchedTaskIds: [auditTaskId] }])
     expect(await readRootTurnState(fixture)).toMatchObject({ turnStatus: "queued", turnLeaseOwnerId: null,
       rootStatus: "waiting", sessionStatus: "running" })
-    const turnJobs: TurnJobPayload[] = []
+    const turnJobs: Array<{ payload: TurnJobPayload; jobId: string }> = []
     expect(await dispatchPendingTurnOutbox(pool as never, createUniqueTurnDispatchQueue(turnJobs))).toBeGreaterThanOrEqual(1)
     expect(turnJobs.length).toBeGreaterThanOrEqual(1)
-    expect(turnJobs.every(job => job.turnId === fixture.ids.turnId)).toBe(true)
-    const resumeJob = turnJobs.at(-1)
-    if (!resumeJob) throw new Error("scheduled Audit Turn dispatch missing")
+    expect(turnJobs.every(job => job.payload.turnId === fixture.ids.turnId)).toBe(true)
+    const dispatched = turnJobs.at(-1)
+    if (!dispatched) throw new Error("scheduled Audit Turn dispatch missing")
+    const resumeJob = dispatched.payload
     let terminalRoot: TurnEngineResult | undefined
     let resumedLease: TurnLease | undefined
-    const resumedJob = await runTurnJob({ data: resumeJob, attemptsMade: 0 }, { pool: pool as never,
+    const resumedJob = await runTurnJob({ id: dispatched.jobId, data: resumeJob, attemptsMade: 0 }, { pool: pool as never,
       requireCanonicalAutomationMode: true, heartbeatMs: 60_000,
       async execute({ lease }) {
         resumedLease = lease
@@ -2353,19 +2354,20 @@ async function approveAndResumeScheduledAuditRoot(fixture: Fixture, response: Aw
   expect(decision).toMatchObject({ status: "approved", disposition: "resolved", waitId: approval.id })
   expect(await drainAgentWakeups(pool as never, 10)).toBeGreaterThanOrEqual(1)
 
-  const turnJobs: TurnJobPayload[] = []
+  const turnJobs: Array<{ payload: TurnJobPayload; jobId: string }> = []
   expect(await dispatchPendingTurnOutbox(pool as never, createUniqueTurnDispatchQueue(turnJobs))).toBeGreaterThanOrEqual(1)
   expect(turnJobs.length).toBeGreaterThanOrEqual(1)
-  expect(turnJobs.every(job => job.turnId === fixture.ids.turnId)).toBe(true)
-  const resumeJob = turnJobs.at(-1)
-  if (!resumeJob) throw new Error("approved scheduled Audit Turn dispatch missing")
+  expect(turnJobs.every(job => job.payload.turnId === fixture.ids.turnId)).toBe(true)
+  const dispatched = turnJobs.at(-1)
+  if (!dispatched) throw new Error("approved scheduled Audit Turn dispatch missing")
+  const resumeJob = dispatched.payload
   const rootStore = createPgRootTaskStore(pool as never)
   const sessionProjection = createCanonicalSessionProjection(pool as never)
   const identity = { userId: fixture.ids.userId, sessionId: fixture.ids.sessionId, turnId: fixture.ids.turnId }
   let root: TurnEngineResult | undefined
   let gateProof: Awaited<ReturnType<typeof requireGateProof>> | undefined
   let resumedLease: TurnLease | undefined
-  const turnOutcome = await runTurnJob({ data: resumeJob, attemptsMade: 0 }, { pool: pool as never,
+  const turnOutcome = await runTurnJob({ id: dispatched.jobId, data: resumeJob, attemptsMade: 0 }, { pool: pool as never,
     requireCanonicalAutomationMode: true, heartbeatMs: 60_000,
     async execute({ lease }) {
       resumedLease = lease
@@ -2384,23 +2386,35 @@ async function approveAndResumeScheduledAuditRoot(fixture: Fixture, response: Aw
     }, waitHandoff: async ({ lease, waitId }) => {
       await suspendAndReleaseWait(pool as never, { lease, waitId })
     } })
-  if (!root) throw new Error("approved scheduled Audit Turn did not execute Root")
+  if (!root) {
+    const outcomeRow = debugRecord(turnOutcome)
+    const outcomeStatus = debugSafeEnum(outcomeRow?.status,
+      ["completed", "failed", "interrupted", "queued", "requeued", "skipped", "dead_lettered", "waiting_for_dependency"])
+      ?? "missing"
+    const reasonCode = debugSafeEnum(outcomeRow?.reasonCode,
+      ["dispatch_generation_invalid", "lease_not_available", "schema_invalid_payload", "turn_dispatch_lineage_mismatch",
+        "session_pause_requested", "lease_lost", "no_progress"])
+      ?? "other"
+    throw new Error(`approved scheduled Audit Turn did not execute Root (${outcomeStatus}:${reasonCode})`)
+  }
   if (!gateProof || !resumedLease) throw new Error("approved scheduled Audit Turn did not verify its Gate proof")
   return { root, turnOutcome, gateProof, lease: resumedLease }
 }
 
-function createUniqueTurnDispatchQueue(turnJobs: TurnJobPayload[]) {
-  const jobsById = new Map<string, TurnJobPayload>()
+function createUniqueTurnDispatchQueue(turnJobs: Array<{ payload: TurnJobPayload; jobId: string }>) {
+  const jobsById = new Map<string, { payload: TurnJobPayload; jobId: string }>()
   return { add: async (_name: string, payload: TurnJobPayload, options?: { jobId?: string }) => {
-    const jobId = options?.jobId ?? JSON.stringify(payload)
+    const jobId = options?.jobId
+    if (!jobId) throw new Error("scheduled Turn dispatch omitted its generation ID")
     const existing = jobsById.get(jobId)
     if (existing) {
-      expect(payload).toEqual(existing)
+      expect(payload).toEqual(existing.payload)
       return existing
     }
-    jobsById.set(jobId, payload)
-    turnJobs.push(payload)
-    return payload
+    const job = { payload, jobId }
+    jobsById.set(jobId, job)
+    turnJobs.push(job)
+    return job
   } }
 }
 

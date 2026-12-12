@@ -24,6 +24,7 @@ import { assertCanonicalAutomationMode, releaseCommittedQuestionSteeringRefresh 
 import type { TerminalLocatorOptIn } from "./turn-engine-terminal-history.js"
 import { turnDispatchAuthorityVerifierFromEnv } from "./turn-dispatch-authority.js"
 import { claimAuthorizedTurnJob } from "./turn-queue-authorized-claim.js"
+import { parseTurnDispatchGeneration } from "./turn-dispatch-generation.js"
 
 export { TURN_INTERRUPT_POLL_INTERVAL_MS } from "./turn-interrupt-probe.js"
 
@@ -77,6 +78,7 @@ export interface RunTurnJobOptions {
   terminalLocatorOptions?: Extract<TerminalLocatorOptIn, { readonly maintainEligibleDirectory: true }> // Private capability returned only by the canonical runtime.
 }
 
+/** Compatibility setup for tests that construct a Turn lease outside BullMQ. */
 export async function markTurnDispatchClaimed(pool: LeasePool, payload: TurnJobPayload): Promise<void> {
   const client = await pool.connect()
   try {
@@ -94,7 +96,7 @@ export async function markTurnDispatchClaimed(pool: LeasePool, payload: TurnJobP
 
 /** The BullMQ processor. Database ownership is established before execute(). */
 export async function runTurnJob(
-  job: Pick<Job<TurnJobPayload>, "data" | "attemptsMade">,
+  job: Pick<Job<TurnJobPayload>, "id" | "data" | "attemptsMade">,
   options: RunTurnJobOptions,
 ): Promise<TurnExecutionResult | { status: "skipped" | "dead_lettered" | "requeued"; reasonCode: string }> {
   const payload = parseTurnJobPayload(job.data)
@@ -104,13 +106,15 @@ export async function runTurnJob(
     await recordTurnDlq(options.pool, job.data, job.attemptsMade + 1, "schema_invalid_payload", error)
     return { status: "dead_lettered", reasonCode: "schema_invalid_payload" }
   }
+  const dispatchGeneration = parseTurnDispatchGeneration(job.id, payload.turnId)
+  if (dispatchGeneration === null) return { status: "skipped", reasonCode: "dispatch_generation_invalid" }
   const pollIntervalMs = interruptPollInterval(options.interruptPollMs)
 
   let lease: TurnLease
   try {
     const verifier = turnDispatchAuthorityVerifierFromEnv(process.env)
     const claim = await claimAuthorizedTurnJob({
-      pool: options.pool, payload, attemptsMade: job.attemptsMade, now: options.now ?? (() => new Date()),
+      pool: options.pool, payload, dispatchGeneration, attemptsMade: job.attemptsMade, now: options.now ?? (() => new Date()),
       leaseMs: options.leaseMs ?? TURN_LEASE_WINDOW_MS, verifier,
       beforeClaim: options.requireCanonicalAutomationMode ? () => assertCanonicalAutomationMode(options.pool, payload) : undefined,
     })
@@ -123,14 +127,6 @@ export async function runTurnJob(
     throw error
   }
 
-  try {
-    await markTurnDispatchClaimed(options.pool, payload)
-  } catch (error: unknown) {
-    // Dispatch bookkeeping is part of the claim boundary. If it fails, put
-    // the fenced Turn back in the queue before letting BullMQ retry the job.
-    await releaseTurnLease(options.pool, lease, "queued", options.now?.() ?? new Date()).catch(() => undefined)
-    throw error
-  }
   const heartbeat = new TurnHeartbeat(lease, {
     pool: options.pool,
     intervalMs: options.heartbeatMs,
