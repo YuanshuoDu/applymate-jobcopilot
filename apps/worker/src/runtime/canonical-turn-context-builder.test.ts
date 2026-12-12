@@ -25,7 +25,7 @@ import { projectSelectedJobMemory, type SelectedJobMemoryNode } from "./context/
 import type { ValidatedSelectedJobHistoryOutcome } from "./context/selected-job-history.js"
 import type { ValidatedRootTaskHistoryOutcome } from "./context/root-task-history.js"
 import { projectLoadedRootTaskHistoryGraph } from "./context/root-task-history-lesson-projection.js"
-import { ROOT_TASK_VERIFICATION_REQUIREMENTS_OBSERVATION_ID } from "./context/root-task-goal-criteria-context.js"
+import { ROOT_TASK_SPONSORSHIP_TARGET_COUNTRY_OBSERVATION_ID, ROOT_TASK_VERIFICATION_REQUIREMENTS_OBSERVATION_ID } from "./context/root-task-goal-criteria-context.js"
 import { TASK_GRAPH_OBJECTIVE_PROGRESS_OBSERVATION_ID } from "./context/task-graph-objective-progress.js"
 import { createCanonicalTurnContextBuilder } from "./canonical-turn-context-builder.js"
 import { mergeTaskGraphCurrentObservation, OBJECTIVE_TAILOR_CANDIDATE_CATALOG_OBSERVATION_ID } from "./canonical-turn-task-graph-context.js"
@@ -34,6 +34,7 @@ import { TurnStateRefreshRetryError } from "./turns/turn-execution-question.js"
 import { classifyTurnFailure } from "./turns/dlq.js"
 import type { DirectSelectedJobHistoryReader, SelectedJobHistoryReader } from "./canonical-turn-selected-job-history.js"
 import type { DirectRootTaskHistoryReader } from "./canonical-turn-root-task-history.js"
+import * as rootTaskHistoryDirectStore from "./context/root-task-history-direct-store.js"
 import type { DirectRootTaskHistoryLoadInput } from "./context/root-task-history-direct-store.js"
 import type { StepContext } from "./context/step-context-builder.js"
 import type { TurnLease } from "./turns/lease.js"
@@ -543,12 +544,63 @@ describe("canonical Turn context builder", () => {
     expect(calls).toEqual([])
   })
 
+  it.each([
+    { name: "the legacy switches", expected: "legacy", overrides: {
+      objectiveHistoryIndexEnabled: true, turnInput: { certifiedObjectiveSnapshot: true, privateTerminalHistoryMaintenance: "certified" },
+    } },
+    { name: "the private v2 option on an ordinary planner", expected: "certified", overrides: { certifiedObjectiveSnapshot: true } },
+    { name: "the native explicit mode", expected: "certified-explicit", overrides: { certifiedObjectiveSnapshot: "certified-explicit" } },
+    { name: "a selected-job Root in explicit mode", expected: "none", overrides: { certifiedObjectiveSnapshot: "certified-explicit", selectedJobMode: true } },
+    { name: "the disabled cross-Session switch", expected: "legacy", overrides: {
+      certifiedObjectiveSnapshot: true, crossSessionRootTaskHistoryEnabled: false,
+    } },
+    { name: "a supplied base context adapter", expected: "legacy", overrides: {
+      certifiedObjectiveSnapshot: true, baseBuilder: new StepContextBuilder(store([])),
+    } },
+    { name: "a non-planning Turn", expected: "none", overrides: { certifiedObjectiveSnapshot: true, planningEnabled: false } },
+    { name: "a selected-job Root", expected: "none", overrides: { certifiedObjectiveSnapshot: true, selectedJobMode: true } },
+  ] satisfies ReadonlyArray<{
+    name: string; expected: string; overrides: Partial<Parameters<typeof createCanonicalTurnContextBuilder>[0]>
+  }>)("selects the native history store for $name", ({ expected, overrides }) => {
+    const { pool } = checkedOutPool()
+    const directStore = vi.spyOn(rootTaskHistoryDirectStore, "createPgDirectRootTaskHistoryStore")
+    try {
+      createCanonicalTurnContextBuilder({
+        pool, store: store([]), scope, lease, rootTaskId: "root-a", rootAttemptCount: 1,
+        planningEnabled: true, selectedJobMode: false, crossSessionRootTaskHistoryEnabled: true, ...overrides,
+      })
+      if (expected === "none") {
+        expect(directStore).not.toHaveBeenCalled()
+      } else if (expected === "certified" || expected === "certified-explicit") {
+        expect(directStore).toHaveBeenCalledExactlyOnceWith(pool, { certifiedObjectiveSnapshot: expected === "certified-explicit" ? expected : true })
+        expect(directStore.mock.results[0]?.value.certifiedObjective).toMatchObject({ version: 1,
+          ...(expected === "certified-explicit" ? { explicitObjective: true } : {}) })
+      } else {
+        expect(directStore).toHaveBeenCalledExactlyOnceWith(pool)
+        expect(directStore.mock.results[0]?.value.certifiedObjective).toBeUndefined()
+      }
+      expect(pool.connect).not.toHaveBeenCalled()
+    } finally { directStore.mockRestore() }
+  })
+
+  it.each([{ baseBuilder: new StepContextBuilder(store([])) }, { rootTaskHistoryDirectReader: { load: async () => [] } }])(
+    "rejects an injected context adapter in explicit mode", overrides => {
+      const { pool } = checkedOutPool()
+      expect(() => createCanonicalTurnContextBuilder({
+        pool, store: store([]), scope, lease, rootTaskId: "root-a", rootAttemptCount: 1,
+        planningEnabled: true, selectedJobMode: false, crossSessionRootTaskHistoryEnabled: true,
+        certifiedObjectiveSnapshot: "certified-explicit", ...overrides,
+      })).toThrow("certified_history_requires_native_runtime_and_cross_session_history")
+      expect(pool.connect).not.toHaveBeenCalled()
+    },
+  )
+
   it("refuses cross-session reads through a legacy reader even when caller flags request them", async () => {
     const load = vi.fn(async (_request: DirectRootTaskHistoryLoadInput) => [])
     const reader: DirectRootTaskHistoryReader = { load }
     const pool = { connect: async () => { throw new Error("injected readers avoid a database connection") } } as unknown as Pick<pg.Pool, "connect">
     const build = (options: { planningEnabled: boolean; selectedJobMode: boolean; objectiveHistoryIndexEnabled?: boolean;
-      crossSessionRootTaskHistoryEnabled?: boolean; turnInput?: unknown }) => createCanonicalTurnContextBuilder({
+      certifiedObjectiveSnapshot?: boolean; crossSessionRootTaskHistoryEnabled?: boolean; turnInput?: unknown }) => createCanonicalTurnContextBuilder({
       pool, store: store([]), scope, lease, rootTaskId: "root-a", rootAttemptCount: 2,
       ...options, rootTaskHistoryDirectReader: reader,
       currentRootBudgetReader: async () => unavailableBudget,
@@ -560,7 +612,7 @@ describe("canonical Turn context builder", () => {
     expect(load).toHaveBeenCalledWith(expect.objectContaining({ crossSessionRootTaskHistoryEnabled: false }))
     load.mockClear()
     await build({ planningEnabled: true, selectedJobMode: false, crossSessionRootTaskHistoryEnabled: true,
-      turnInput: { objectiveHistoryIndexEnabled: true } })
+      certifiedObjectiveSnapshot: true, turnInput: { objectiveHistoryIndexEnabled: true } })
     expect(load).toHaveBeenCalledWith(expect.objectContaining({ crossSessionRootTaskHistoryEnabled: false }))
     load.mockClear()
     await build({ planningEnabled: false, selectedJobMode: false, objectiveHistoryIndexEnabled: true, crossSessionRootTaskHistoryEnabled: true })
@@ -1881,4 +1933,44 @@ describe("canonical Turn context builder", () => {
     expect(buildCognitiveActionAgenda(context)).toEqual(buildCognitiveActionAgenda(withoutHistory))
     expect(progressCheckpointFromStepContext(context)).toEqual(progressCheckpointFromStepContext(withoutHistory))
   })
+  it("projects selected country only from the current Objective Turn into planning context", async () => {
+    const goal = "Check sponsorship requirements"
+    const target = {
+      schemaVersion: "agent-harness.v2.objective-sponsorship-target-country.v1",
+      countryCode: "IE",
+    }
+    const turnInput = {
+      goal, content: [{ type: "text", text: goal }],
+      intent: { kind: "objective_task_graph_execution", version: 1 },
+      sponsorshipTargetCountry: target,
+    }
+    const rootTaskObjective = { goal, successCriteria: ["Return scoped evidence"] }
+    const buildFor = async (planningEnabled: boolean, selectedJobMode: boolean) => {
+      const calls: unknown[] = []
+      const inputStore = store(calls)
+      const builder = createCanonicalTurnContextBuilder({
+        pool: { connect: async () => { throw new Error("injected readers should avoid a client") } } as unknown as Pick<pg.Pool, "connect">,
+        store: inputStore, baseBuilder: new StepContextBuilder(inputStore), scope, lease, rootTaskId: "root-a", rootAttemptCount: 1,
+        planningEnabled, selectedJobMode, turnInput, rootTaskObjective,
+        rootTaskHistoryDirectReader: { load: async () => [] }, currentRootBudgetReader: async () => unavailableBudget,
+      })
+      return builder.build({
+        scope, sessionId: lease.sessionId, turnId: lease.turnId, stepId: "country-step",
+        snapshot: { system: [], profile: [], goal: { id: "turn-goal", content: goal }, steerHistory: [], businessRefs: [], toolObservations: [] },
+      })
+    }
+    const id = `observation:${ROOT_TASK_SPONSORSHIP_TARGET_COUNTRY_OBSERVATION_ID}`
+    const planning = await buildFor(true, false)
+    expect(planning.blocks.filter(block => block.id === id)).toHaveLength(1)
+    expect(planning.blocks.find(block => block.id === id)).toMatchObject({
+      layer: "tool_observation", role: "data", trust: "external_untrusted",
+      content: {
+        status: "selected", countryCode: "IE", scope: "user_selected_sponsorship_target_only",
+        notJobLocation: true, notEvidence: true, notAuthority: true,
+      },
+    })
+    expect((await buildFor(false, false)).blocks.some(block => block.id === id)).toBe(false)
+    expect((await buildFor(true, true)).blocks.some(block => block.id === id)).toBe(false)
+  })
+
 })

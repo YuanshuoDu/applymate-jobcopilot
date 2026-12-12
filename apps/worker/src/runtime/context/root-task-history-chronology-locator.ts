@@ -13,11 +13,7 @@ function scopeValues(scope: RootTerminalChronologyScope): readonly string[] {
   return [scope.turnId, scope.sessionId, scope.userId, scope.rootTaskId, scope.status]
 }
 
-/** Callers hold the owned Session fence before locking the exact terminal Turn and Root. */
-export async function lockRootTerminalChronologyLocator(client: Queryable, scope: RootTerminalChronologyScope): Promise<LocatorRow | undefined> {
-  const result = await client.query<LocatorRow>(`SELECT turn."terminalEventId", turn."terminalWitnessEventId",
-      turn."terminalWitnessXid8"::text AS "terminalWitnessXid8"
-    FROM "agent_turns" AS turn
+const LOCKED_TERMINAL_GRAPH_SCOPE = `FROM "agent_turns" AS turn
     JOIN "agent_sessions" AS session ON session."id" = turn."sessionId" AND session."userId" = $3
     JOIN "sub_agent_tasks" AS root ON root."id" = turn."rootTaskId" AND root."sessionId" = turn."sessionId"
       AND root."turnId" = turn."id" AND root."rootTaskId" = root."id"
@@ -26,8 +22,21 @@ export async function lockRootTerminalChronologyLocator(client: Queryable, scope
     WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3 AND turn."rootTaskId" = $4
       AND root."parentTaskId" IS NULL AND root."role" = 'orchestrator' AND root."taskType" = 'root'
       AND turn."status" = $5 AND root."status" = $5 AND session."status" NOT IN ('aborted', 'archived')
-    FOR UPDATE OF turn FOR SHARE OF session, root, graph`, [...scopeValues(scope), taskGraphItemId(scope.rootTaskId)])
+    FOR UPDATE OF turn FOR SHARE OF session, root, graph`
+
+/** Callers hold the owned Session fence before locking the exact terminal Turn and Root. */
+export async function lockRootTerminalChronologyLocator(client: Queryable, scope: RootTerminalChronologyScope): Promise<LocatorRow | undefined> {
+  const result = await client.query<LocatorRow>(`SELECT turn."terminalEventId", turn."terminalWitnessEventId",
+      turn."terminalWitnessXid8"::text AS "terminalWitnessXid8"
+    ${LOCKED_TERMINAL_GRAPH_SCOPE}`, [...scopeValues(scope), taskGraphItemId(scope.rootTaskId)])
   return result.rows.length === 1 ? result.rows[0] : undefined
+}
+
+/** Checks the linked graph while the caller holds its Session, Turn and Root fences. */
+export async function lockLinkedRootTerminalGraph(client: Queryable, scope: RootTerminalChronologyScope): Promise<boolean> {
+  const graphId = taskGraphItemId(scope.rootTaskId)
+  const result = await client.query<{ id: string }>(`SELECT graph."id" ${LOCKED_TERMINAL_GRAPH_SCOPE}`, [...scopeValues(scope), graphId])
+  return result.rows.length === 1 && result.rows[0]?.id === graphId
 }
 
 /** Seals the verified receipt on its owned Turn inside the witness transaction. */

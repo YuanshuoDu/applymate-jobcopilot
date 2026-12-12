@@ -1,5 +1,5 @@
 import type { RepositoryJsonValue } from "@jobcopilot/agent-protocol"
-import { createTurnScheduledPrepareChoiceContent, isTurnQuestionUsage, parseTurnScheduledPrepareChoiceItem, TurnQuestionStoreError,
+import { createTurnScheduledPrepareChoiceContent, isTurnQuestionUsage, OBJECTIVE_ANALYST_LOCATION_PURPOSE, parseTurnScheduledPrepareChoiceItem, TurnQuestionStoreError,
   TurnQuestionSteeringRefreshCommittedError, TurnQuestionSteeringRefreshRequiredError,
   type TurnQuestionIntentEnvelope, type TurnQuestionRecovery, type TurnQuestionScheduledChoiceReadInput, type TurnQuestionScheduledChoiceRecovery, type TurnQuestionStore, type TurnQuestionUsageInput, type TurnQuestionWaitInput, type TurnQuestionWaitReceipt } from "./turn-question-contract.js"
 import { admitQuestionWork, assertQuestionOwner, assertQuestionUsage, completedQuestionResult, lockQuestionStep, persistedUsage, questionConflict, questionId, questionItemId, withQuestionTransaction, type TurnQuestionPool, type TurnQuestionQueryClient, type TurnQuestionStepRow } from "./turn-question-store-guards.js"
@@ -9,9 +9,9 @@ import { cancelPausedQuestion, recoverPausedPartialQuestion } from "./turn-quest
 import { appendTurnQuestionPlanningObservation, prepareTurnQuestionPlanningObservation } from "./turn-question-planning-store.js"
 import { retirePreparedQuestionForSteering } from "./turn-question-store-steering-refresh.js"
 import type { TurnQuestionPlanningReceipt } from "./turn-question-planning-contract.js"
-import { readTurnQuestionPlanningWait } from "./turn-question-planning-history.js"
 import { readScheduledGateChoice, waitForScheduledGateChoice } from "./turn-question-gate-choice-store.js"
-import { readPendingQuestion, recoverIncompleteQuestionCall } from "./turn-question-store-recovery.js"
+import { readNativeQuestionItem, readPendingQuestion, recoverIncompleteQuestionCall } from "./turn-question-store-recovery.js"
+import { issueObjectiveLocationQuestion } from "./turn-question-objective-location-choice.js"
 type Row = Record<string, unknown>
 type QuestionWaitTransactionResult = { readonly kind: "receipt"; readonly receipt: TurnQuestionWaitReceipt }
   | { readonly kind: "steering-refresh" }
@@ -25,27 +25,12 @@ function same(left: unknown, right: unknown): boolean {
   try { return json(toRepositoryJson(left)) === json(toRepositoryJson(right)) } catch { return false }
 }
 function numeric(value: unknown): number { const result = Number(value); return Number.isFinite(result) ? result : NaN }
-function waitContent(id: string, callId: string, intent: TurnQuestionIntentEnvelope): RepositoryJsonValue {
+function waitContent(id: string, callId: string, intent: Pick<TurnQuestionIntentEnvelope, "question" | "options">): RepositoryJsonValue {
   return { waitKind: "question", questionId: id, toolCallId: callId, stage: "user_input", question: intent.question,
     options: toRepositoryJson(intent.options), answer: null, answerAvailable: false }
 }
 function validUsage(input: TurnQuestionUsageInput): void { assertQuestionOwner(input.owner); assertQuestionUsage(input) }
 
-async function readQuestionItem(client: TurnQuestionQueryClient, input: TurnQuestionWaitInput, id: string, intent: TurnQuestionIntentEnvelope): Promise<{ status: "waiting" | "answered" | "closed"; itemId: string } | null> {
-  const itemId = questionItemId(id)
-  const found = await client.query<Row>(`SELECT "id", "stepId", "taskId", "type", "status", "content" FROM "agent_items"
-    WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 FOR UPDATE`, [itemId, input.owner.sessionId, input.owner.turnId])
-  const row = found.rows[0]
-  if (!row) return null
-  const content = record(row.content)
-  if (found.rows.length !== 1 || row.stepId !== input.stepId || row.taskId !== input.owner.taskId || row.type !== "question" || !content
-    || content.waitKind !== "question" || content.questionId !== id || content.toolCallId !== input.toolCallId || content.stage !== "user_input"
-    || content.question !== intent.question || !same(content.options, intent.options)) throw questionConflict(`question item ${itemId}`)
-  if (row.status === "started" && content.answer === null && content.answerAvailable === false) return { status: "waiting", itemId }
-  if (row.status === "completed" && content.answerAvailable === true && content.answer !== null && content.answer !== undefined) return { status: "answered", itemId }
-  if ((row.status === "failed" || row.status === "interrupted") && content.answer === null && content.answerAvailable === false) return { status: "closed", itemId }
-  throw questionConflict(`question item state ${itemId}`)
-}
 function waitReceipt(status: TurnQuestionWaitReceipt["status"], disposition: TurnQuestionWaitReceipt["disposition"], input: TurnQuestionWaitInput, id: string, revision: number): TurnQuestionWaitReceipt {
   return { status, disposition, waitId: id, itemId: questionItemId(id), turnId: input.owner.turnId, toolCallId: input.toolCallId, nextTurnRevision: revision }
 }
@@ -153,10 +138,9 @@ export function createPgTurnQuestionStore(pool: TurnQuestionPool): TurnQuestionS
       const result = await withQuestionTransaction(pool, input.owner, async (client, turn): Promise<QuestionWaitTransactionResult> => {
         const receipt = await completedQuestionResult(client, input.owner, input.stepId, toolCallId)
         const id = questionId(input.owner, input.stepId, toolCallId)
-        const existing = await readQuestionItem(client, questionInput, id, receipt.intent)
-        const planningOwner = { userId: input.owner.userId, sessionId: input.owner.sessionId, turnId: input.owner.turnId, rootTaskId: input.owner.rootTaskId }
+        const existing = await readNativeQuestionItem(client, questionInput, id, receipt.intent)
         const planningWait = { stepId: input.stepId, toolCallId, waitId: id, questionItemId: questionItemId(id) }
-        if (existing) await readTurnQuestionPlanningWait(client, planningOwner, planningWait)
+        const objectiveLocation = receipt.intent.purpose === OBJECTIVE_ANALYST_LOCATION_PURPOSE
         if (existing?.status === "closed") {
           await usageFromStep(client, input.owner, input.stepId, ["waiting_for_user", "failed", "interrupted"])
           throw new TurnQuestionStoreError("question_not_current", "Question was closed before recovery")
@@ -187,9 +171,10 @@ export function createPgTurnQuestionStore(pool: TurnQuestionPool): TurnQuestionS
         if (turn.status !== "in_progress" || step.status !== "streaming") throw new TurnQuestionStoreError("question_not_current", "Prepared question is no longer active")
         await admitQuestionWork(client, input.owner)
         const itemId = questionItemId(id)
+        const projection = objectiveLocation ? await issueObjectiveLocationQuestion(client, input.owner, planningObservation, receipt) : receipt.intent
         await client.query(`INSERT INTO "agent_items" ("id", "sessionId", "turnId", "stepId", "taskId", "type", "status", "phase", "content", "startedAt", "updatedAt")
           VALUES ($1, $2, $3, $4, $5, 'question', 'started', 'commentary', $6::jsonb, $7, $7)`,
-        [itemId, input.owner.sessionId, input.owner.turnId, input.stepId, input.owner.taskId, json(waitContent(id, toolCallId, receipt.intent)), input.now])
+        [itemId, input.owner.sessionId, input.owner.turnId, input.stepId, input.owner.taskId, json(waitContent(id, toolCallId, projection)), input.now])
         const closed = await client.query(`UPDATE "agent_steps" SET "status" = 'waiting_for_user', "finishReason" = $1, "inputTokens" = $2,
           "outputTokens" = $3, "estimatedCostUsd" = $4, "completedAt" = $5 WHERE "id" = $6 AND "sessionId" = $7 AND "turnId" = $8 AND "taskId" = $9 AND "attempt" = 1 AND "status" = 'streaming'`,
         [step.finishReason, usage.inputTokens, usage.outputTokens, usage.estimatedCostUsd, input.now, input.stepId, input.owner.sessionId, input.owner.turnId, input.owner.taskId])

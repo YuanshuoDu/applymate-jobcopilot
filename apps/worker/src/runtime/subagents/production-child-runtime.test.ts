@@ -103,6 +103,15 @@ function lease(): SubagentLease {
   }
 }
 
+function ordinaryAnalystLocationProbe() {
+  const query = vi.fn(async (sql: string) => {
+    if (sql === "BEGIN" || sql === "COMMIT" || sql.startsWith("SELECT set_config")) return { rows: [] }
+    if (sql.includes('AS "objective"')) return { rows: [{ objective: false }] }
+    throw new Error("Ordinary Analyst queried private location proof")
+  })
+  return { query, release: vi.fn() }
+}
+
 function store(): TurnEngineStore {
   return {
     startStep: async ({ stepId, ordinal }) => ({ id: stepId, ordinal }),
@@ -393,7 +402,7 @@ function selectedJobExecutor(input: {
   readonly artifactStore: InMemoryArtifactToolStore
   readonly persistence: ReturnType<typeof recordingStore>
   readonly model: ModelAdapter
-  readonly pool?: ReturnType<typeof selectedJobPool>
+  readonly pool?: Pick<ReturnType<typeof selectedJobPool>, "query">
   readonly mailboxReader?: ChildMailboxReader
   readonly resumeLoader?: (lease: SubagentLease) => Promise<ChildAttemptResume | undefined>
   readonly modelRuntimeFactory?: ChildExecutorOptions["modelRuntimeFactory"]
@@ -873,14 +882,16 @@ describe("production child runtime", () => {
       allowedActions: ["jobs.search", "jobs.get", "persona.retrieve", "resume.get_base"],
       context: analystContext, expectedOutputSchema: { schemaVersion: ROLE_RESULT_SCHEMA, role: "analyst" },
     }
+    const analystLocationProbe = ordinaryAnalystLocationProbe()
     const analystExecutor = createOptionalProductionChildExecutor({
-      enabled: true, pool: poolFixture as never, turnStore: turnPersistence.engineStore, treeBudget: budget(),
+      enabled: true, pool: { ...poolFixture, connect: async () => analystLocationProbe } as never, turnStore: turnPersistence.engineStore, treeBudget: budget(),
       authorizeUsage: async () => ({ outputReservationRequired: false, maxOutputTokens: null, settle: async () => undefined, settleUnknown: async () => undefined }), modelRuntimeFactory: () => analystModel,
       mailboxReader: emptyMailboxReader, resumeLoader: async () => undefined,
     })
     if (!analystExecutor) throw new Error("Analyst child executor was not created")
 
     const analystExecution = await analystExecutor({ lease: analystLease })
+    expect(analystLocationProbe.query).toHaveBeenCalledTimes(4)
     expect(analystExecution).toMatchObject({ status: "completed" })
     const analystChildResult = completedResult(analystExecution.result)
     const analystResult = completedResult(analystChildResult.structuredResult)
@@ -958,6 +969,28 @@ describe("production child runtime", () => {
     expect(await requireCurrentOwnerJobs(poolFixture as never, "foreign-user", shortlist)).toMatchObject({ status: "failed", items: [], failures: ["evidence_unverified"] })
     expect(ownerGateCalls).toEqual([[ownerUserId, [jobId]], ["foreign-user", [jobId]]])
   }, 30_000)
+
+  it("fences Objective Analyst model guidance before invoking a custom runtime", async () => {
+    const child = { ...lease(), taskType: "job_analysis" }
+    const query = vi.fn().mockResolvedValueOnce({ rows: [] }).mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [{ objective: true, rootTaskId: child.rootTaskId }] }).mockResolvedValue({ rows: [] })
+    const client = { query, release: vi.fn() }, pool = { connect: vi.fn(async () => client) }
+    const modelFactory = vi.fn(() => { throw new Error("Fenced child must not start a model") })
+    const toolFactory = vi.fn(() => { throw new Error("Fenced child must not start tools") })
+    const executor = createProductionChildExecutor({
+      pool: pool as never, turnStore: store(), treeBudget: budget(), modelRuntimeFactory: modelFactory, toolRuntimeFactory: toolFactory,
+    })
+
+    await expect(executor({ lease: child })).resolves.toEqual({
+      status: "failed", failureReason: "task_graph_analyst_location_binding_invalid", retryDisposition: "terminal",
+    })
+    expect(query).toHaveBeenNthCalledWith(4,
+      expect.stringContaining('FROM "agent_sessions" WHERE "id" = $1 AND "userId" = $2 FOR SHARE'), [child.sessionId, child.userId])
+    expect(query).toHaveBeenLastCalledWith("ROLLBACK")
+    expect(modelFactory).not.toHaveBeenCalled()
+    expect(toolFactory).not.toHaveBeenCalled()
+    expect(client.release).toHaveBeenCalledOnce()
+  })
 
   it("keeps child construction behind the explicit flag", () => {
     expect(childExecutionEnabled("0")).toBe(false)
@@ -1431,7 +1464,8 @@ describe("production child runtime", () => {
   })
 
   it("pins selected evidence reads to the server job, base resume, and cover-letter persona scope", async () => {
-    const selectedPool = selectedJobPool()
+    const selectedLocationProbe = ordinaryAnalystLocationProbe()
+    const selectedPool = { ...selectedJobPool(), connect: async () => selectedLocationProbe }
     const requests: HarnessModelRequest[] = []
     const calls = [
       { name: "jobs.get", arguments: { jobId: "attacker-job" } },
@@ -1457,7 +1491,7 @@ describe("production child runtime", () => {
     }
     const persistence = recordingStore()
     const executor = selectedJobExecutor({
-      artifactStore: new InMemoryArtifactToolStore(), persistence, model, pool: selectedPool,
+      artifactStore: new InMemoryArtifactToolStore(), persistence, model, pool: selectedPool, mailboxReader: emptyMailboxReader,
     })
     const analyst = {
       ...lease(), id: "selected-analyst", role: "analyst", taskType: "job_analysis",
