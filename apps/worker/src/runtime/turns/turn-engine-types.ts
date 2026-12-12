@@ -15,23 +15,20 @@ import type { TaskGraphDenialCheckpoint } from "./task-graph-terminal-assessment
 import type { TurnEngineQueryClient } from "./turn-engine-owner-sql.js"
 import type { CognitiveAgendaReceipt } from "./cognitive-agenda-receipt.js"
 import type { TurnEngineToolExecutor } from "./turn-engine-tool-executor.js"
+import type { ProviderResultUnknownCommit } from "./turn-provider-result-unknown-terminal.js"
 export type { TurnEngineToolExecutor } from "./turn-engine-tool-executor.js"
-
 export type TurnEngineItemType = "agent_message" | "reasoning_summary" | "tool_call" | "tool_result" | "question" | "error"
 export type TurnEngineItemPhase = "commentary" | "final_answer" | null
 export type TurnEngineItemStatus = "started" | "streaming" | "completed" | "failed" | "interrupted"
-
 export type TurnEngineStep = {
   readonly id: string
   /** Stored order allocated while holding the Turn row lock. */
   readonly ordinal: number
 }
-
 export type TurnEngineItem = {
   readonly id: string
   readonly revision: number
 }
-
 /** Private Scout jobs.get proof carried only to the result-item database write. */
 export type JobSourceProofCompletion = Readonly<{
   readonly schemaVersion: "agent-harness.v2.scout-job-source-proof.v1"
@@ -40,7 +37,6 @@ export type JobSourceProofCompletion = Readonly<{
   readonly callItemId: string
   readonly callItemRevision: number
 }>
-
 export type TurnEngineEvent = {
   readonly id: string
   readonly type: string
@@ -49,7 +45,6 @@ export type TurnEngineEvent = {
   readonly causationId: string | null
   readonly payload: RepositoryJsonValue
 }
-
 export type TurnEngineEventInput = {
   readonly owner: ExecutionOwnerFence
   readonly id: string
@@ -87,6 +82,7 @@ export type AtomicTurnNoProgressResult = { readonly status: "input_changed" } | 
 export type { PersistedToolCallRecovery, ToolCallRecovery, TurnEngineToolCall, TurnEngineToolResult } from "./turn-engine-tool-types.js"
 
 export type TurnEngineStore = {
+  retirePreAgendaStep?(input: { owner: ExecutionOwnerFence; proof: NonNullable<TurnResumeState["preAgendaStep"]> }): Promise<Error | undefined>
   startStep(input: {
     owner: ExecutionOwnerFence
     stepId: string
@@ -96,6 +92,8 @@ export type TurnEngineStore = {
     consumedInputIds: readonly string[]
     modelProfileSnapshot: RepositoryJsonValue
     now: Date
+    preAgendaStep?: TurnResumeState["preAgendaStep"]
+    retiredAgendaStep?: TurnResumeState["retiredAgendaStep"]
   }): Promise<TurnEngineStep>
   updateStep(input: {
     owner: ExecutionOwnerFence
@@ -141,8 +139,9 @@ export type TurnEngineStore = {
     /** Private metadata, persisted only with the exact successful result-item CAS. */
     jobSourceProof?: JobSourceProofCompletion
   }): Promise<TurnEngineItem>
-  appendEvent(input: TurnEngineEventInput): Promise<{ id: string }>
+  appendEvent(input: TurnEngineEventInput, proof?: TurnResumeState["preAgendaStep"] | TurnResumeState["retiredAgendaStep"]): Promise<{ id: string }>
   appendEvents?(inputs: readonly TurnEngineEventInput[]): Promise<readonly { id: string }[]>
+  recordProviderResultUnknown?(input: { owner: TurnExecutionOwnerFence; stepId: string; agendaEventId: string; contextDigest: string; now: Date }): Promise<ProviderResultUnknownCommit>
   recordFinalResponse(input: {
     owner: TurnExecutionOwnerFence
     response: string
@@ -212,7 +211,7 @@ export type TurnEngineOptions = {
   /** Server-classified restart repair for persisted tool calls, applied before another model request. */
   readonly toolCallRecovery?: readonly ToolCallRecovery[]
   readonly steeringMarkerState?: { readonly active: readonly SteeringMarkerPayload[] }
-} & Pick<TurnExecutionOptions, "refreshTaskGraphBeforeStep" | "refreshTaskGraphAfterReadyWait" | "refreshTaskGraphAfterPlan" | "recoveredFinalCandidate" | "nativeSemanticProgressMode" | "durableWaitControlReader" | "recoveredWaitControl">
+} & Pick<TurnExecutionOptions, "ordinaryObjectiveContextBinding" | "refreshTaskGraphBeforeStep" | "refreshTaskGraphAfterReadyWait" | "refreshTaskGraphAfterPlan" | "recoveredFinalCandidate" | "nativeSemanticProgressMode" | "durableWaitControlReader" | "recoveredWaitControl">
 
 export type TurnResumeState = {
   readonly nextOrdinal: number
@@ -224,6 +223,8 @@ export type TurnResumeState = {
   readonly consumedInputIds: readonly string[]
   /** Latest validated same-Turn agenda receipt; private recovery input, never model context. */
   readonly cognitiveAgendaReceipt?: CognitiveAgendaReceipt
+  readonly preAgendaStep?: import("./turn-committed-agenda-resume.js").PreAgendaStepResume
+  readonly retiredAgendaStep?: import("./turn-retired-agenda-resume.js").RetiredAgendaResume
   /** Root-only server receipt; retryPending survives until the correction model attempt starts. */
   readonly planSchemaRepair?: Readonly<{ sourceStepId: string; sourceStepOrdinal: number; retryPending: boolean }>
   readonly usage: {
