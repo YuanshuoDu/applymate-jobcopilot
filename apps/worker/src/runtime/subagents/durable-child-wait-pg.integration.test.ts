@@ -14,15 +14,23 @@ import { subagentDispatchJobId } from "./dispatch-identity.js"
 import { CHILD_WAIT_RESUMABLE_SQL } from "../../queue/subagent-dispatch-eligibility.js"
 import { createPgTurnEngineStore } from "../turns/turn-engine-store.js"
 import { projectWaitCallCompletionPayload, projectWaitCallEventContent } from "../turns/turn-execution-wait-event-projection.js"
+import { claimTurnLease } from "../turns/lease.js"
 import { executionOwnerFence } from "../execution-owner.js"
 import { registerDurableSubagentWait } from "./durable-subagent-wait-store.js"
+import { handoffDurableSubagentWaitWithGraph } from "./durable-subagent-wait-handoff.js"
+import { createSubagentTask } from "./pg-store-create.js"
+import { NESTED_SCOUT_PROFILE_MARKER } from "./nested-scout-profile.js"
+import { ROLE_RESULT_SCHEMA } from "./role-results.js"
+import { writePlanReceipt } from "./task-graph-pg-events.js"
+import { TASK_GRAPH_SNAPSHOT_VERSION, parseTaskGraphSnapshot, taskGraphFingerprint, taskGraphItemId,
+  taskGraphProposalKey, taskGraphState, taskGraphWaitLifecycleKey } from "./task-graph-snapshot.js"
 import { inspectChildWaitSourceLifecycle } from "./child-resume-source-wait-lifecycle.js"
 import { reconcileDurableSubagentWaits } from "./durable-subagent-wait-resolver.js"
 import { commitDurableSubagentWaitResume, loadDurableSubagentWaitResume } from "./durable-subagent-wait-resume.js"
 import { loadChildAttemptResume } from "./child-resume.js"
 import { repairConsumedChildWaitSources } from "./child-resume-consumed-wait-repair.js"
 import { createProductionChildResumeLoaders } from "./production-child-resume-loaders.js"
-import { actionList, asObject, INSERT_TASK, json } from "./pg-store-persistence.js"
+import { actionList, asObject, INSERT_TASK, json, transaction } from "./pg-store-persistence.js"
 import type { SubagentLease } from "./types.js"
 import { CHILD_WAIT_CLAIM_RECOVERY_SQL, CHILD_WAIT_CONSUMED_SQL, CHILD_WAIT_RESUMABLE_SQL as CHILD_WAIT_EXPIRY_RESUMABLE_SQL, hasBlockingExternalCall as queryBlockingExternalCall } from "./pg-store-expiry-recovery-predicates.js"
 import { CHILD_WAIT_CALL_ITEM_COMPLETED_NO_EVENT_SQL, CHILD_WAIT_CALL_LIFECYCLE_SQL,
@@ -8064,4 +8072,223 @@ withServices("durable child wait across PostgreSQL/Redis Worker process restart"
       client.release()
     }
   })
+
+  restartCase("commits ready and timed-out TaskGraph wait handoffs exactly once", async () => {
+    const suffix = randomUUID()
+    const userId = `immediate-wait-user-${suffix}`
+    const sessionIds: string[] = []
+    const policy = { ...defaultSubagentPolicy(), maxConcurrency: 4, maxDepth: 2, maxFanOut: 2, maxAttempts: 1 }
+    const taskStore = new PgSubagentTaskStore(pool, 30_000)
+    const turnStore = createPgTurnEngineStore(pool)
+    const scoutActions = ["jobs.search", "jobs.get", "jobs.discover", "tool_results.read", "wait_subagents", "scout.delegate", "scout.results"]
+
+    const runScenario = async (resolution: "ready" | "timed_out"): Promise<void> => {
+      assertRestartActive()
+      const scenario = `${suffix}-${resolution}`
+      const sessionId = `immediate-wait-session-${scenario}`
+      const turnId = `immediate-wait-turn-${scenario}`
+      await pool.query(`INSERT INTO "agent_sessions" ("id", "userId", "goal", "status", "source", "updatedAt")
+        VALUES ($1, $2, 'Exercise an immediate durable child wait handoff', 'running', 'test', CURRENT_TIMESTAMP)`, [sessionId, userId])
+      sessionIds.push(sessionId)
+      await pool.query(`INSERT INTO "agent_turns" ("id", "sessionId", "userId", "status", "source", "input",
+        "modelProfileSnapshot", "toolPolicySnapshot", "budgetSnapshot", "updatedAt")
+        VALUES ($1, $2, $3, 'queued', 'system', '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, CURRENT_TIMESTAMP)`,
+      [turnId, sessionId, userId])
+      const turnLease = await claimTurnLease(pool, { turnId, sessionId, ownerId: `immediate-wait-root-${scenario}` }, new Date(), 240_000)
+      const root = await taskStore.create({ userId, sessionId, turnId, role: "orchestrator", taskType: "root",
+        goal: "Own the graph-aware Scout wait", allowedActions: scoutActions, policy })
+      const rootBinding = await pool.query(`UPDATE "agent_turns" SET "rootTaskId" = $2
+        WHERE "id" = $1 AND "sessionId" = $3 AND "status" = 'in_progress' AND "leaseOwnerId" = $4
+          AND "leaseVersion" = $5 AND "rootTaskId" IS NULL RETURNING "id"`,
+      [turnId, root.id, sessionId, turnLease.ownerId, turnLease.leaseVersion])
+      expect(rootBinding.rowCount).toBe(1)
+      const activeRoot = await pool.query<{ id: string; status: string; attemptCount: number; leaseOwner: string; leaseExpiresAt: Date }>(
+        `UPDATE "sub_agent_tasks" SET "status" = 'running', "attemptCount" = 1,
+          "leaseOwner" = $2, "leaseExpiresAt" = $3, "budgetSnapshot" = $4::jsonb
+        WHERE "id" = $1 AND "sessionId" = $5 AND "rootTaskId" = $1 AND "parentTaskId" IS NULL
+          AND "status" = 'queued' AND "attemptCount" = 0 AND "leaseOwner" IS NULL AND "leaseExpiresAt" IS NULL
+        RETURNING "id", "status", "attemptCount", "leaseOwner", "leaseExpiresAt"`,
+      [root.id, turnLease.ownerId, turnLease.leaseExpiresAt, JSON.stringify({ limits: { maxSteps: 32, maxToolCalls: 16 }, subagentPolicy: policy }), sessionId])
+      expect(activeRoot.rows).toHaveLength(1)
+      expect(activeRoot.rows[0]).toMatchObject({ id: root.id, status: "running", attemptCount: 1, leaseOwner: turnLease.ownerId })
+      expect(activeRoot.rows[0]?.leaseExpiresAt).toBeInstanceOf(Date)
+
+      const goal = "Wait for two direct child outcomes"
+      const successCriteria = ["Persist the ready wait before the queued handoff"]
+      const parent = await transaction(pool, async client => {
+        await client.query(`SELECT set_config('app.user_id', $1, true)`, [userId])
+        return createSubagentTask(client, { userId, sessionId, turnId, parentTaskId: root.id, role: "scout",
+          taskType: "job_discovery", goal, constraints: [], successCriteria, allowedActions: scoutActions,
+          context: { nestedScoutProfile: NESTED_SCOUT_PROFILE_MARKER },
+          expectedOutputSchema: { schemaVersion: ROLE_RESULT_SCHEMA, role: "scout" }, policy }, false,
+        { nestedScoutAuthority: "parent_template", taskGraphChildDeadline: true })
+      })
+      const proposal = { expectedRevision: 0, nodes: [{ key: "scout", templateId: "scout", goal, successCriteria, dependsOn: [] }] }
+      const snapshot = parseTaskGraphSnapshot({ schemaVersion: TASK_GRAPH_SNAPSHOT_VERSION,
+        nodes: [{ ...proposal.nodes[0], depth: 1, taskId: parent.id }] })
+      const initialState = taskGraphState(snapshot, 1,
+        new Map([[parent.id, { status: "queued" as const, failureReason: null }]]), [])
+      const receipt = { status: "accepted" as const, revision: 1,
+        nodes: [{ key: "scout", taskId: parent.id, status: "queued" as const }], readyTaskIds: [parent.id] }
+      await transaction(pool, async client => {
+        await client.query(`SELECT set_config('app.user_id', $1, true)`, [userId])
+        await writePlanReceipt(client, { scope: { userId, sessionId, turnId, rootTaskId: root.id, parentTaskId: root.id },
+          state: initialState, snapshot, expectedRevision: 0, now: new Date(),
+          idempotencyKey: taskGraphProposalKey(root.id, 0), fingerprint: taskGraphFingerprint(proposal), receipt })
+      })
+
+      const ownerId = `immediate-wait-scout-${resolution}`
+      const claimed = await taskStore.claim({ taskId: parent.id, sessionId, ownerId, policy, now: new Date() })
+      if (!claimed?.leaseExpiresAt || claimed.turnId !== turnId || claimed.rootTaskId !== root.id) {
+        throw new Error("Immediate wait Scout claim lost its exact graph owner")
+      }
+      const lease: SubagentLease = { ...claimed, ownerId, leaseExpiresAt: claimed.leaseExpiresAt,
+        signal: new AbortController().signal }
+      const owner = executionOwnerFence({ kind: "task", lease })
+      const stepId = `task:${parent.id}:step:0:attempt:${lease.attemptCount}`
+      const step = await turnStore.startStep({ owner, stepId, ordinal: 0, attempt: lease.attemptCount,
+        inputThroughSequence: 0n, consumedInputIds: [], modelProfileSnapshot: {}, now: new Date() })
+      const firstChild = await taskStore.create({ userId, sessionId, turnId, parentTaskId: parent.id,
+        role: "analyst", taskType: "research", goal: "Return the first synthetic child result",
+        allowedActions: ["jobs.search"], policy })
+      const secondChild = await taskStore.create({ userId, sessionId, turnId, parentTaskId: parent.id,
+        role: "analyst", taskType: "research", goal: "Return the second synthetic child result",
+        allowedActions: ["jobs.search"], policy })
+      const childIds = [firstChild.id, secondChild.id].sort()
+      const childFixtureIds: FixtureIds = { userId, sessionId, turnId, rootTaskId: root.id,
+        waiterTaskId: parent.id, targetTaskId: firstChild.id, finalText: FINAL_MARKER }
+      const finishChildren = async (): Promise<void> => {
+        await finishLoopWaitTarget(pool, taskStore, childFixtureIds, policy, firstChild.id)
+        await finishLoopWaitTarget(pool, taskStore, childFixtureIds, policy, secondChild.id)
+      }
+      const callId = `immediate-wait-call-${scenario}`
+      const callItemId = `task:${parent.id}:item:tool-call:${callId}:attempt:${lease.attemptCount}`
+      const idempotencyKey = `immediate-wait-${scenario}`
+      const callInput = { idempotencyKey, mode: "all" as const, taskIds: childIds, timeoutMs: 30_000 }
+      await turnStore.createItem({ owner, itemId: callItemId, stepId: step.id, type: "tool_call", status: "started", phase: null,
+        content: { toolCallId: callId, toolName: "wait_subagents", toolVersion: "1", input: callInput }, now: new Date() })
+      const itemStarted = await turnStore.appendEvent({ owner, id: `task:${parent.id}:event:item-started:${callItemId}`,
+        itemId: callItemId, type: "item.started", correlationId: step.id, causationId: null,
+        idempotencyKey: `task:${parent.id}:event:item-started:${callItemId}`,
+        payload: { itemId: callItemId, type: "tool_call", phase: null } })
+      await turnStore.appendEvent({ owner, id: `task:${parent.id}:event:tool-started:${callId}`, itemId: callItemId,
+        type: "tool_call.started", correlationId: callId, causationId: itemStarted.id,
+        idempotencyKey: `task:${parent.id}:event:tool-started:${callId}`,
+        payload: { toolCallId: callId, toolName: "wait_subagents", taskId: parent.id } })
+
+      let registration: Awaited<ReturnType<typeof registerDurableSubagentWait>>
+      if (resolution === "timed_out") {
+        registration = await registerDurableSubagentWait(pool, { lease, stepId: step.id, idempotencyKey,
+          targetTaskIds: childIds, mode: "all", timeoutMs: callInput.timeoutMs, now: new Date() })
+        expect(registration).toMatchObject({ status: "waiting", matchedTaskIds: [] })
+        await finishChildren()
+        const expired = await transaction(pool, async client => {
+          await client.query(`SELECT set_config('app.user_id', $1, true)`, [userId])
+          return client.query(`UPDATE "agent_wait_conditions" SET "deadlineAt" = clock_timestamp() - interval '1 second'
+            WHERE "id" = $1 AND "parentTaskId" = $2 AND "sessionId" = $3 AND "status" = 'waiting'
+              AND "suspendedAt" IS NULL AND "consumedAt" IS NULL RETURNING "id"`, [registration.waitId, parent.id, sessionId])
+        })
+        expect(expired.rowCount).toBe(1)
+      } else {
+        await finishChildren()
+        registration = await registerDurableSubagentWait(pool, { lease, stepId: step.id, idempotencyKey,
+          targetTaskIds: childIds, mode: "all", timeoutMs: callInput.timeoutMs, now: new Date() })
+        expect(registration).toMatchObject({ status: "ready", matchedTaskIds: childIds })
+      }
+      expect(registration.taskIds).toEqual(childIds)
+      const terminalChildren = await pool.query<{ id: string; status: string }>(
+        `SELECT "id", "status" FROM "sub_agent_tasks" WHERE "id" = ANY($1::text[]) AND "sessionId" = $2 ORDER BY "id"`,
+        [childIds, sessionId])
+      expect(terminalChildren.rows).toEqual(childIds.map(id => ({ id, status: "completed" })))
+      await turnStore.updateStep({ owner, stepId: step.id, status: "waiting_for_tool", finishReason: "tool_calls",
+        errorCode: null, inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0, now: new Date() })
+
+      await expect(taskStore.finish({ taskId: parent.id, sessionId, ownerId, attemptCount: lease.attemptCount,
+        status: "waiting", now: new Date() })).resolves.toBe("waiting")
+      const expectedStatus = resolution === "ready" ? "ready" : "timed_out"
+      const parentState = await pool.query<{ id: string; status: string; attemptCount: number;
+        leaseOwner: string | null; leaseExpiresAt: Date | null; interruptRequestedAt: Date | null }>(
+        `SELECT "id", "status", "attemptCount", "leaseOwner", "leaseExpiresAt", "interruptRequestedAt"
+         FROM "sub_agent_tasks" WHERE "id" = $1 AND "sessionId" = $2`, [parent.id, sessionId])
+      expect(parentState.rows).toEqual([{ id: parent.id, status: "queued", attemptCount: lease.attemptCount,
+        leaseOwner: null, leaseExpiresAt: null, interruptRequestedAt: null }])
+      const waitState = await pool.query<{ id: string; status: string; matchedTaskIds: unknown;
+        suspendedAt: Date | null; consumedAt: Date | null }>(
+        `SELECT "id", "status", "matchedTaskIds", "suspendedAt", "consumedAt" FROM "agent_wait_conditions"
+         WHERE "id" = $1 AND "parentTaskId" = $2 AND "sessionId" = $3`, [registration.waitId, parent.id, sessionId])
+      expect(waitState.rows).toHaveLength(1)
+      expect(waitState.rows[0]).toMatchObject({ id: registration.waitId, status: expectedStatus,
+        matchedTaskIds: childIds, consumedAt: null })
+      expect(waitState.rows[0]?.suspendedAt).toBeInstanceOf(Date)
+      const lifecycle = await pool.query<{ id: string; sequence: string; idempotencyKey: string;
+        graphType: string; expectedRevision: string }>(
+        `SELECT "id", "sequence"::text AS "sequence", "idempotencyKey",
+          "payload"->'event'->>'type' AS "graphType", "payload"->'event'->>'expectedRevision' AS "expectedRevision"
+         FROM "agent_events" WHERE "sessionId" = $1 AND "turnId" = $2 AND "itemId" = $3 AND "taskId" = $4
+           AND "type" IN ('item.delta', 'task_graph.lifecycle')
+           AND "payload"->'event'->>'type' IN ('task.waiting', 'task.queued') ORDER BY "sequence"`,
+        [sessionId, turnId, taskGraphItemId(root.id), parent.id])
+      const waitingKey = taskGraphWaitLifecycleKey(root.id, "scout", lease.attemptCount, registration.waitId, "task.waiting")
+      const queuedKey = taskGraphWaitLifecycleKey(root.id, "scout", lease.attemptCount, registration.waitId, "task.queued")
+      expect(lifecycle.rows).toEqual([
+        expect.objectContaining({ idempotencyKey: waitingKey, graphType: "task.waiting", expectedRevision: "2" }),
+        expect.objectContaining({ idempotencyKey: queuedKey, graphType: "task.queued", expectedRevision: "3" }),
+      ])
+      const graphItem = await pool.query<{ revision: number }>(
+        `SELECT "revision" FROM "agent_items" WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3
+          AND "taskId" = $4 AND "type" = 'task_graph'`, [taskGraphItemId(root.id), sessionId, turnId, root.id])
+      expect(graphItem.rows).toEqual([{ revision: 4 }])
+      const dispatch = await pool.query<{ idempotencyKey: string; taskId: string; sessionId: string; rootTaskId: string;
+        ownerId: string | null; attemptCount: number; publishedAt: Date | null }>(
+        `SELECT "idempotencyKey", "payload"->>'taskId' AS "taskId", "payload"->>'sessionId' AS "sessionId",
+          "payload"->>'rootTaskId' AS "rootTaskId", "payload"->>'ownerId' AS "ownerId", "attemptCount", "publishedAt"
+         FROM "agent_outbox" WHERE "topic" = 'agent.subagent.dispatch' AND "aggregateId" = $1
+           AND "payload"->>'taskId' = $2 ORDER BY "id"`, [sessionId, parent.id])
+      expect(dispatch.rows).toHaveLength(1)
+      const dispatchedOwner = dispatch.rows[0]?.ownerId
+      expect(dispatch.rows[0]).toMatchObject({ idempotencyKey: `subagent-dispatch:${parent.id}`, taskId: parent.id,
+        sessionId, rootTaskId: root.id, attemptCount: 0, publishedAt: null })
+      expect(typeof dispatchedOwner === "string" && dispatchedOwner.startsWith(`${ownerId}-child-wait-`)).toBe(true)
+
+      const readHandoffState = async () => {
+        const [task, stepState, wait, item, events, outbox, counters] = await Promise.all([
+          pool.query(`SELECT "status", "attemptCount", "leaseOwner", "leaseExpiresAt", "updatedAt"
+            FROM "sub_agent_tasks" WHERE "id" = $1 AND "sessionId" = $2`, [parent.id, sessionId]),
+          pool.query(`SELECT "status", "finishReason", "updatedAt" FROM "agent_steps" WHERE "id" = $1 AND "sessionId" = $2 AND "taskId" = $3`,
+            [step.id, sessionId, parent.id]),
+          pool.query(`SELECT "status", "matchedTaskIds", "suspendedAt", "consumedAt", "result", "updatedAt"
+            FROM "agent_wait_conditions" WHERE "id" = $1 AND "sessionId" = $2`, [registration.waitId, sessionId]),
+          pool.query(`SELECT "revision", "updatedAt" FROM "agent_items" WHERE "id" = $1 AND "sessionId" = $2 AND "taskId" = $3`,
+            [taskGraphItemId(root.id), sessionId, root.id]),
+          pool.query(`SELECT "id", "sequence", "type", "idempotencyKey", "payload" FROM "agent_events"
+            WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" = $3 ORDER BY "sequence"`, [sessionId, turnId, parent.id]),
+          pool.query(`SELECT "id", "topic", "aggregateId", "idempotencyKey", "payload", "attemptCount", "publishedAt", "lastError"
+            FROM "agent_outbox" WHERE "aggregateId" = $1 ORDER BY "id"`, [sessionId]),
+          pool.query(`SELECT session."eventSequence"::text AS "eventSequence",
+            (SELECT COUNT(*)::int FROM "agent_events" WHERE "sessionId" = $1) AS "eventCount",
+            (SELECT COUNT(*)::int FROM "agent_outbox" WHERE "aggregateId" = $1) AS "outboxCount"
+            FROM "agent_sessions" AS session WHERE session."id" = $1`, [sessionId]),
+        ])
+        return { task: task.rows, step: stepState.rows, wait: wait.rows, graphItem: item.rows,
+          events: events.rows, outbox: outbox.rows, counters: counters.rows }
+      }
+      const beforeReplay = await readHandoffState()
+      const replay = await transaction(pool, async client => {
+        await client.query(`SELECT set_config('app.user_id', $1, true)`, [userId])
+        return handoffDurableSubagentWaitWithGraph(client, { lease, now: new Date() })
+      })
+      expect(replay).toMatchObject({ waitId: registration.waitId, handoff: "queued", waitStatus: expectedStatus, idempotent: true })
+      await expect(readHandoffState()).resolves.toEqual(beforeReplay)
+    }
+
+    try {
+      await pool.query(`INSERT INTO "User" ("id", "email", "updatedAt") VALUES ($1, $2, CURRENT_TIMESTAMP)`,
+        [userId, `${userId}@example.invalid`])
+      await runScenario("ready")
+      await runScenario("timed_out")
+    } finally {
+      if (sessionIds.length) await pool.query(`DELETE FROM "agent_sessions" WHERE "id" = ANY($1::text[])`, [sessionIds]).catch(() => undefined)
+      await pool.query(`DELETE FROM "User" WHERE "id" = $1`, [userId]).catch(() => undefined)
+    }
+  }, 120_000)
 })
