@@ -5,16 +5,16 @@ import { COGNITIVE_AGENDA_RECEIPT_V2_SCHEMA_VERSION } from "./turns/cognitive-ag
 import type { TurnLease } from "./turns/lease.js"
 import { executionOwnerFence, type TurnExecutionOwnerFence } from "./execution-owner.js"
 import { assertSessionWorkAdmission } from "./session-gate.js"
-import { assertLatestRootBudgetWait, outcomeFromRootBudgetWaitRow, validateRootBudgetWaitAnchor,
-  type RootBudgetWaitRow } from "./subagents/root-budget-wait-db.js"
-import { parseRootChildPendingBudgetWaitHandoffEvidence, parseRootBudgetWaitAnchor,
-  rootBudgetWaitCandidateStepId, rootBudgetWaitIdentity } from "./subagents/root-budget-wait-protocol.js"
+import { assertLatestRootBudgetWait, outcomeFromRootBudgetWaitRow, validateRootBudgetWaitAnchor, type RootBudgetWaitRow } from "./subagents/root-budget-wait-db.js"
+import { parseRootChildPendingBudgetWaitHandoffEvidence, parseRootBudgetWaitAnchor, rootBudgetWaitCandidateStepId, rootBudgetWaitIdentity } from "./subagents/root-budget-wait-protocol.js"
 import { assertRootBudgetWaitEventOutbox, readRootBudgetWaitResumeEventReceipt, readRootBudgetWaitStepStartedCause } from "./turns/root-budget-wait-event-fence.js"
 import { readRootBudgetWakeAgendaEvent } from "./turns/root-budget-wait-agenda-event-fence.js"
 import { readRootStepReservations } from "./turns/turn-engine-root-step-reservations.js"
-import { sameRootBudgetWaitReservationSnapshot, sameRootBudgetWaitResumeAnchor,
-  sameRootBudgetWaitResumeFence, rebindCanonicalRootBudgetWaitCandidateRoot,
-  validatesCanonicalRootBudgetWaitCandidate, isCanonicalTurnLeaseLiveAfterLock } from "./canonical-root-budget-wait-candidate-proof.js"
+import { sameRootBudgetWaitReservationSnapshot, sameRootBudgetWaitResumeAnchor, sameRootBudgetWaitResumeFence,
+  rebindCanonicalRootBudgetWaitCandidateRoot, validatesCanonicalRootBudgetWaitCandidate, isCanonicalTurnLeaseLiveAfterLock }
+  from "./canonical-root-budget-wait-candidate-proof.js"
+import { hasCanonicalRootBudgetWaitRootStepOrder, matchesCanonicalRootBudgetWaitRootStepReadback,
+  provesCanonicalRootBudgetWaitChildStepGaps } from "./canonical-root-budget-wait-step-gap.js"
 
 type Row = Record<string, unknown>
 type Scope = Readonly<{ userId: string; sessionId: string; turnId: string; rootTaskId: string }>
@@ -42,8 +42,7 @@ export function reportCanonicalRootBudgetWaitResumeFailure(stage: CanonicalRootB
   try { process.stderr.write(`ROOT_WAIT_RESUME_PROOF_STAGE ${stage}\n`) }
   catch { /* Test diagnostics must not change the proof's fail-closed behavior. */ }
 }
-function reject(input: Readonly<{ onFailure?: (stage: CanonicalRootBudgetWaitResumeFailureStage) => void }>,
-  stage: CanonicalRootBudgetWaitResumeFailureStage): false {
+function reject(input: Readonly<{ onFailure?: (stage: CanonicalRootBudgetWaitResumeFailureStage) => void }>, stage: CanonicalRootBudgetWaitResumeFailureStage): false {
   input.onFailure?.(stage)
   return false
 }
@@ -56,9 +55,7 @@ function object(value: unknown): Row | null {
   const parsed = typeof value === "string" ? (() => { try { return JSON.parse(value) as unknown } catch { return undefined } })() : value
   return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Row : null
 }
-export function isCanonicalGenericRootBudgetWaitUserEnvelope(input: Readonly<{
-  source: unknown; executionMode: unknown; turnInput: unknown
-}>): boolean {
+export function isCanonicalGenericRootBudgetWaitUserEnvelope(input: Readonly<{ source: unknown; executionMode: unknown; turnInput: unknown }>): boolean {
   if (input.source !== "user" || (input.executionMode !== null && input.executionMode !== "canonical_task_graph")) return false
   const raw = input.turnInput
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false
@@ -84,9 +81,9 @@ function ownedRootLifecycleEvent(event: Row, scope: Scope, stepId: string, type:
   const parsedSequence = sequence(event.sequence)
   return text(event.id) && event.userId === scope.userId && event.sessionId === scope.sessionId && event.turnId === scope.turnId
     && event.taskId === scope.rootTaskId && event.itemId === null && event.type === type && event.actor === "orchestrator"
-    && event.correlationId === stepId && event.idempotencyKey === `turn:${scope.turnId}:event:${type.replace(".", "-")}:${stepId}`
-    && parsedSequence !== null && parsedSequence > 0n
+    && event.correlationId === stepId && event.idempotencyKey === `turn:${scope.turnId}:event:${type.replace(".", "-")}:${stepId}` && parsedSequence !== null && parsedSequence > 0n
 }
+
 function date(value: unknown): Date | null {
   const parsed = value instanceof Date ? value : typeof value === "string" ? new Date(value) : null
   return parsed && Number.isFinite(parsed.getTime()) ? parsed : null
@@ -117,13 +114,14 @@ export async function validatesCanonicalRootBudgetWaitAgendaResume(input: Readon
   const rootSteps = input.steps.filter((step): step is Step => step.taskId === input.scope.rootTaskId)
   const candidate = input.candidatePhase ? rootSteps.at(-1) : undefined
   const previous = rootSteps.at(input.candidatePhase ? -3 : -2), waitStep = rootSteps.at(input.candidatePhase ? -2 : -1), receipt = input.receipt
+  const orderedRootSteps = hasCanonicalRootBudgetWaitRootStepOrder(rootSteps)
   if (input.lease.userId !== input.scope.userId || input.lease.sessionId !== input.scope.sessionId || input.lease.turnId !== input.scope.turnId
     || !Number.isSafeInteger(input.lease.leaseVersion) || input.lease.leaseVersion < 1 || !date(input.now)
-    || !previous || !waitStep || input.candidatePhase && !candidate || !receipt?.resumeFence
+    || !orderedRootSteps || !previous || !waitStep || input.candidatePhase && !candidate || !receipt?.resumeFence
     || receipt.schemaVersion !== COGNITIVE_AGENDA_RECEIPT_V2_SCHEMA_VERSION) return reject(input, "input")
   if (previous.status !== "completed" || previous.errorCode !== null || waitStep.status !== "waiting_for_dependency"
     || waitStep.errorCode !== null || Number(previous.attempt) !== 1 || Number(waitStep.attempt) !== 1
-    || Number(waitStep.ordinal) !== Number(previous.ordinal) + 1 || !sameRootBudgetWaitResumeFence(receipt, previous)) return reject(input, "prior_step")
+    || !sameRootBudgetWaitResumeFence(receipt, previous)) return reject(input, "prior_step")
   const owner = executionOwnerFence({ kind: "turn", taskId: input.scope.rootTaskId, lease: input.lease })
   if (owner.kind !== "turn" || owner.taskId !== input.scope.rootTaskId || owner.rootTaskId !== input.scope.rootTaskId) return reject(input, "owner_fence")
   await assertSessionWorkAdmission(input.client as pg.PoolClient, input.scope)
@@ -180,14 +178,12 @@ export async function validatesCanonicalRootBudgetWaitAgendaResume(input: Readon
     ORDER BY "ordinal", "attempt" FOR SHARE`, [input.scope.sessionId, input.scope.turnId, input.scope.rootTaskId, [previous.id, waitStep.id]])
   if (stepRows.rows.length !== 2) return reject(input, "root_steps")
   const [previousRow, waitRow] = stepRows.rows
-  if (!previousRow || !waitRow || previousRow.id !== previous.id || waitRow.id !== waitStep.id
-    || previousRow.status !== "completed" || previousRow.errorCode !== null || Number(previousRow.attempt) !== 1
+  if (!previousRow || !waitRow || !matchesCanonicalRootBudgetWaitRootStepReadback({ previous: previousRow, wait: waitRow, expectedPrevious: previous,
+    expectedWait: waitStep, ...input.scope }) || previousRow.status !== "completed" || previousRow.errorCode !== null
     || !date(previousRow.completedAt) || waitRow.status !== "waiting_for_dependency" || waitRow.errorCode !== null || waitRow.completedAt != null
     || !date(waitRow.startedAt) || waitRow.finishReason != null || waitRow.providerResponseId != null || waitRow.providerConversationId != null
     || Number(waitRow.inputTokens) !== 0 || Number(waitRow.outputTokens) !== 0 || Number(waitRow.estimatedCostUsd) !== 0
-    || Number(waitRow.attempt) !== 1 || Number(waitRow.ordinal) !== Number(previousRow.ordinal) + 1
     || !sameRootBudgetWaitResumeFence(receipt, previousRow)) return reject(input, "root_steps")
-
   if (waitRows.rows.length !== 1 || !wait || wait.id !== expectedWaitId || wait.userId !== input.scope.userId || wait.sessionId !== input.scope.sessionId
     || wait.turnId !== input.scope.turnId || wait.rootTaskId !== input.scope.rootTaskId || wait.stepId !== waitRow.id
     || wait.idempotencyKey !== wait.id || Number(wait.protocolVersion) !== 1 || wait.status !== "ready" || wait.errorCode != null
@@ -201,6 +197,9 @@ export async function validatesCanonicalRootBudgetWaitAgendaResume(input: Readon
   if (input.candidatePhase && (!candidate || !await validatesCanonicalRootBudgetWaitCandidate({
     client: input.client, scope: input.scope, waitId: expectedWaitId, waitStep: waitRow, candidate,
   }))) return reject(input, "candidate_phase")
+  const frameOrdinals = candidate ? [previousRow.ordinal, waitRow.ordinal, candidate.ordinal] : [previousRow.ordinal, waitRow.ordinal]
+  if (!await provesCanonicalRootBudgetWaitChildStepGaps({ client: input.client, sessionId: input.scope.sessionId,
+    turnId: input.scope.turnId, rootTaskId: input.scope.rootTaskId, ordinals: frameOrdinals, stepLimit: before.stepLimit })) return reject(input, "root_steps")
 
   const after = await readRootStepReservations(input.client, owner)
   if (!sameRootBudgetWaitReservationSnapshot(before, after) || after.rootContinuationPhase !== expectedPhase || after.rootContinuationWaitId !== expectedWaitId

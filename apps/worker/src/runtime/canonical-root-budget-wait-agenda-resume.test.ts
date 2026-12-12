@@ -73,9 +73,11 @@ const candidateReservation = { ...reservation, usedSteps: 4, rootContinuations: 
 function client(options: { events?: readonly Record<string, unknown>[]; turnOwner?: string; turnVersion?: number;
   turnStartedAt?: Date; turnExpiresAt?: Date; rootStatus?: string; rootOwner?: string; rootExpiresAt?: Date; candidatePhase?: boolean;
   candidateRows?: readonly Record<string, unknown>[]; waitConsumedAt?: Date | null; rebindRows?: readonly Record<string, unknown>[];
-  turnLeaseLive?: boolean; turnLeaseStates?: boolean[] } = {}) {
+  turnLeaseLive?: boolean; turnLeaseStates?: boolean[]; stepRows?: readonly Record<string, unknown>[]; waitOrdinal?: number;
+  gapProofs?: readonly Record<string, unknown>[] } = {}) {
   if (options.candidatePhase) mocks.reservations.mockReset().mockResolvedValue(candidateReservation)
   const calls: { sql: string; values: readonly unknown[] }[] = []
+  let gapIndex = 0
   const fake = { async query(sql: string, values: readonly unknown[] = []) {
     calls.push({ sql, values })
     if (sql.startsWith('UPDATE "sub_agent_tasks"')) {
@@ -97,10 +99,14 @@ function client(options: { events?: readonly Record<string, unknown>[]; turnOwne
       attemptCount: 1, maxAttempts: 1, interruptRequestedAt: null, completedAt: null, closedAt: null,
       failureReason: null, nextAttemptAt: null }], rowCount: 1 }
     if (sql.includes('FROM "agent_root_budget_waits"')) return { rows: [{ ...wait, consumedAt: options.waitConsumedAt ?? wait.consumedAt }], rowCount: 1 }
-    if (sql.includes('FROM "agent_steps"')) return { rows: [previous, waitStep], rowCount: 2 }
+    if (sql.includes('AS "onlyChildSteps"')) return { rows: [options.gapProofs?.[gapIndex++] ?? {
+      stepCount: "0", ordinalCount: "0", onlyChildSteps: false,
+    }], rowCount: 1 }
+    if (sql.includes('FROM "agent_steps"')) return { rows: options.stepRows ?? [previous, waitStep], rowCount: 2 }
     if (sql.includes('event."type" IN (\'final.rejected\'')) return { rows: options.events ?? [rejected, completed], rowCount: (options.events ?? [rejected, completed]).length }
     if (sql.includes('WHERE event."id" = $1')) {
-      const event = [previousStartedEvent, startedEvent].find(candidate => candidate.id === values[0])
+      const event = [previousStartedEvent, { ...startedEvent, payload: { ...startedEvent.payload, ordinal: options.waitOrdinal ?? waitStep.ordinal } }]
+        .find(candidate => candidate.id === values[0])
       return { rows: event ? [event] : [], rowCount: event ? 1 : 0 }
     }
     throw new Error("Unexpected Root Wait resume proof query")
@@ -186,6 +192,44 @@ describe("canonical Root budget Wait agenda resume", () => {
     expect(db.calls.find(call => call.sql.includes('FROM "agent_turns"'))?.sql).toContain("FOR UPDATE")
     expect(db.calls.find(call => call.sql.includes('FROM "sub_agent_tasks"'))?.sql).toContain("FOR UPDATE")
     expect(db.calls.some(call => call.sql.includes('event."correlationId" = $5 OR event."payload"->>\'stepId\' = $5'))).toBe(true)
+  })
+
+  it("proves a persisted same-Root Child Step for each ordinal gap in a resumed Root frame", async () => {
+    const gapWait = { ...waitStep, ordinal: 4 }, gapCandidate = { ...candidate, ordinal: 6 }
+    const db = input(client({ candidatePhase: true, stepRows: [previous, gapWait], waitOrdinal: gapWait.ordinal,
+      candidateRows: [{ ...candidateEvidence, ordinal: gapCandidate.ordinal }], gapProofs: [
+        { stepCount: "1", ordinalCount: "1", onlyChildSteps: true }, { stepCount: "1", ordinalCount: "1", onlyChildSteps: true },
+      ] }), true)
+    await expect(validatesCanonicalRootBudgetWaitAgendaResume({ ...db.request, steps: [previous, gapWait, gapCandidate] })).resolves.toBe(true)
+    const queries = db.calls.filter(call => call.sql.includes('AS "onlyChildSteps"'))
+    expect(queries).toHaveLength(2)
+    expect(queries[0]?.values).toEqual([scope.sessionId, scope.turnId, previous.ordinal, gapWait.ordinal, scope.rootTaskId])
+    expect(queries[1]?.values).toEqual([scope.sessionId, scope.turnId, gapWait.ordinal, gapCandidate.ordinal, scope.rootTaskId])
+    expect(queries[0]?.sql).toContain('LEFT JOIN "sub_agent_tasks" AS child')
+    expect(queries[0]?.sql).toContain('child."sessionId" = step."sessionId" AND child."turnId" = step."turnId"')
+    expect(queries[0]?.sql.replace(/\s+/g, " ")).toContain('child."id" <> $5 AND child."rootTaskId" = $5 AND child."parentTaskId" IS NOT NULL')
+    expect(queries[0]?.sql).toContain('COUNT(DISTINCT step."ordinal")')
+  })
+
+  it.each([
+    { stepCount: "0", ordinalCount: "0", onlyChildSteps: false },
+    { stepCount: "2", ordinalCount: "1", onlyChildSteps: true },
+    { stepCount: "1", ordinalCount: "1", onlyChildSteps: false },
+  ])("rejects missing, duplicate, or non-Child rows in a Root ordinal gap", async gapProof => {
+    const gapWait = { ...waitStep, ordinal: 4 }
+    const db = input(client({ stepRows: [previous, gapWait], waitOrdinal: gapWait.ordinal, gapProofs: [gapProof] }))
+    await expect(validatesCanonicalRootBudgetWaitAgendaResume({ ...db.request, steps: [previous, gapWait] })).resolves.toBe(false)
+    expect(db.calls.filter(call => call.sql.includes('AS "onlyChildSteps"'))).toHaveLength(1)
+  })
+
+  it.each([
+    [previous, { ...waitStep, ordinal: previous.ordinal }],
+    [previous, { ...waitStep, ordinal: Number.MAX_SAFE_INTEGER + 1 }],
+    [previous, { ...waitStep, ordinal: "3" }],
+  ])("rejects unsafe or non-increasing Root Step ordinals before database proof", async (prior, later) => {
+    const db = input()
+    await expect(validatesCanonicalRootBudgetWaitAgendaResume({ ...db.request, steps: [prior, later] })).resolves.toBe(false)
+    expect(db.calls).toHaveLength(0)
   })
 
   it("revalidates completed→Wait provenance before admitting the exact queued candidate under the current Root lease", async () => {
