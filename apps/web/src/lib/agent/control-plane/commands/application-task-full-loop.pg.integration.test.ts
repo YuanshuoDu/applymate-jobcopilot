@@ -5959,6 +5959,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         { nodeKey: "analyst-greenhouse-a", role: "analyst" as const, toolNames: ["jobs.get", "jobs.get"] as const },
       ] as const
       const selectedReceiptSources = receiptSources.map(source => ({ ...source, sourceKey: sourceKeyForNodeKey(source.nodeKey) }))
+      const preReceiptStats = await requestFixtureStats()
       const receiptReads = await Promise.all(selectedReceiptSources.map(source =>
         readSourceToolReceipts(postWaveOwnerToken, source.sourceKey, graphRow.revision)))
       const receiptEvidenceBySource = new Map<string, ReturnType<typeof parseObjectiveSourceToolReceiptEvidence>>()
@@ -6003,6 +6004,9 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         expect(await jsonResponse(staleResponse)).not.toHaveProperty("toolReceiptEvidence")
       }
       const postReceiptStats = await requestFixtureStats()
+      expect(postReceiptStats.requests.length).toBe(preReceiptStats.requests.length)
+      expect(postReceiptStats.blocked.length).toBe(preReceiptStats.blocked.length)
+      expect(postReceiptStats.reviewedGetCount).toBe(preReceiptStats.reviewedGetCount)
       expect(postReceiptStats.objectiveGetCounts).toEqual(postEvidenceStats.objectiveGetCounts)
       expect(postReceiptStats.objectiveSubmitReceipts).toEqual(postEvidenceStats.objectiveSubmitReceipts)
       expect(postReceiptStats.submitCount).toBe(postEvidenceStats.submitCount)
