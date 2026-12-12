@@ -172,6 +172,30 @@ function pool(rows: { turn?: Record<string, unknown>; steps?: Record<string, unk
   return { connect: vi.fn(async () => client), client } as unknown as Pick<import("pg").Pool, "connect"> & { client: typeof client }
 }
 
+function expectOnlyAgendaLockOrderStepHint(db: ReturnType<typeof pool>) {
+  const reads = db.client.query.mock.calls
+  const hintReads = reads.filter(([sql]) => typeof sql === "string" && sql.startsWith('SELECT turn."id" FROM "agent_turns" AS turn')
+    && sql.includes('EXISTS (SELECT 1 FROM "agent_steps" AS step') && sql.includes('EXISTS (SELECT 1 FROM "agent_events" AS event'))
+  expect(hintReads).toHaveLength(1)
+  const [hintSql, hintValues] = hintReads[0] ?? []
+  expect(hintSql).toContain('turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3 AND turn."source" = \'user\'')
+  expect(hintSql).toContain('turn."executionMode" = \'canonical_task_graph\' AND turn."input"->\'intent\'->>\'kind\' = $4')
+  expect(hintSql).toContain('step."sessionId" = turn."sessionId"')
+  expect(hintSql).toContain('step."turnId" = turn."id" AND step."taskId" = turn."rootTaskId"')
+  expect(hintSql).toContain('step."status" = \'streaming\'')
+  expect(hintSql).toContain('step."status" = \'interrupted\' AND step."errorCode" = \'agenda_superseded_by_steer\'')
+  expect(hintSql).toContain('event."sessionId" = turn."sessionId"')
+  expect(hintSql).toContain('event."turnId" = turn."id" AND event."type" = \'cognitive.agenda\'')
+  expect(hintSql).toContain("LIMIT 1")
+  expect(hintValues).toEqual([lease.turnId, lease.sessionId, lease.userId, OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.kind])
+  expect(reads.filter(([sql]) => typeof sql === "string" && sql.includes('FROM "agent_steps"'))).toEqual(hintReads)
+  expect(reads.some(([sql]) => typeof sql === "string" && sql.includes('FROM "agent_items"'))).toBe(false)
+  const hintIndex = reads.findIndex(([sql]) => sql === hintSql), turnLockIndex = reads.findIndex(([sql]) => typeof sql === "string"
+    && sql.includes('FROM "agent_turns"') && sql.includes("FOR UPDATE"))
+  expect(hintIndex).toBeGreaterThanOrEqual(0)
+  expect(turnLockIndex).toBeGreaterThan(hintIndex)
+}
+
 describe("loadCanonicalTurnState reviewed application request", () => {
   const intent = { ...REVIEWED_APPLICATION_REVIEW_INTENT, sourceTurnId: "source-turn", jobId: "review-job" }
   const input = {
@@ -204,7 +228,7 @@ describe("loadCanonicalTurnState reviewed application request", () => {
     expect(reads[inputRead]?.[0]).toContain('accepted."content"=$5::jsonb')
     expect(reads[inputRead]?.[1]).toEqual([lease.turnId, lease.sessionId, lease.userId, input.clientMessageId, JSON.stringify(input.content),
       "reviewed-application-review:terminal:turn-1", "reviewed-application-review:turn-1", intent.jobId])
-    expect(reads.some(([sql]) => sql.includes('FROM "agent_steps"') || sql.includes('FROM "agent_items"'))).toBe(false)
+    expectOnlyAgendaLockOrderStepHint(db)
     expect(reads.at(-1)?.[0]).toBe("COMMIT")
   })
 
@@ -248,7 +272,7 @@ describe("loadCanonicalTurnState reviewed application request", () => {
   ])("rejects malformed or shadowed reviewed intent before loading generic state", async malformed => {
     const db = pool({ turn: { ...turn, input: malformed }, inputs: [accepted] })
     await expect(loadCanonicalTurnState(db, lease, now)).rejects.toThrow("turn_intent_invalid")
-    expect(db.client.query.mock.calls.some(([sql]) => sql.includes('FROM "agent_steps"'))).toBe(false)
+    expectOnlyAgendaLockOrderStepHint(db)
   })
 })
 
