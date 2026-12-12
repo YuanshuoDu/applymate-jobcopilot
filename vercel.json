@@ -4,6 +4,14 @@
   "outputDirectory": "apps/web/.next",
   "installCommand": "pnpm install --ignore-scripts",
   "devCommand": "pnpm --filter @jobcopilot/web dev",
+  "git": {
+    "deploymentEnabled": {
+      "**": false,
+      "master": true,
+      "staging": true,
+      "preview/**": true
+    }
+  },
   "crons": [
     {
       "path": "/api/gmail/sync/daily",

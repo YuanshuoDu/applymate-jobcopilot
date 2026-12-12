@@ -58,6 +58,28 @@ describe('AgentTurnRetryControl', () => {
   })
 
   it.each([
+    ['en', 'The model may have run, but its result and usage are unknown. Starting a new attempt may repeat earlier work.'],
+    ['zh', '模型可能已经运行，但结果和用量未知。开始新尝试可能会重复此前的工作。'],
+  ] as const)('shows unknown result and usage guidance in %s without starting an attempt', (lang, message) => {
+    vi.stubGlobal('window', {})
+    vi.stubGlobal('localStorage', { getItem: () => lang })
+    vi.stubGlobal('fetch', fetchMock)
+    const html = renderRetry(turn({ providerResultUnknown: true }))
+
+    expect(html).toContain(message)
+    expect(html).toContain(translate(lang, 'agent.retry'))
+    expect(html).not.toMatch(/0 tokens|\$0\.00/)
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('does not show unknown result guidance for a different Session or nonterminal Turn', () => {
+    const unknown = turn({ providerResultUnknown: true })
+    expect(renderRetry(unknown, 'another-session')).not.toContain('result and usage are unknown')
+    expect(renderRetry(turn({ status: 'interrupted', providerResultUnknown: true }))).not.toContain('result and usage are unknown')
+    expect(renderRetry(turn({ completedAt: null, providerResultUnknown: true }))).not.toContain('result and usage are unknown')
+  })
+
+  it.each([
     ['en', 'settings_changed', 'The Agent’s model settings changed.', 'Start a new attempt', 'A new attempt may repeat earlier work.'],
     ['en', 'settings_unconfirmed', 'The Agent couldn’t confirm its model settings.', 'Start a new attempt', 'A new attempt may repeat earlier work.'],
     ['zh', 'settings_changed', 'Agent 的模型设置已更改。', '开始新尝试', '新尝试可能重新执行此前的工作。'],
