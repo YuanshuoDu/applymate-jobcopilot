@@ -1,4 +1,5 @@
 import type pg from "pg"
+import { isDeepStrictEqual } from "node:util"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 const mocks = vi.hoisted(() => ({
@@ -25,19 +26,25 @@ const scope = { userId: "user", sessionId: "session", turnId: "turn", rootTaskId
 const lease: TurnLease = { ...scope, ownerId: "scanner-worker", leaseVersion: 4,
   leaseStartedAt: new Date("2026-01-01T00:00:00.000Z"), leaseExpiresAt: new Date("2026-01-01T00:01:00.000Z") }
 const now = new Date("2026-01-01T00:00:01.000Z")
+const profile = { provider: "fixture", model: "fixture-model", nativeTools: true, structuredOutput: true, streaming: true,
+  continuationCursor: false, supportsParallelTools: false, supportsStreamingToolArgs: false, supportsReasoningSummary: false,
+  supportsResponseContinuation: false, supportsProviderConversation: false, supportsBackgroundResponse: false,
+  maxContextTokens: null, maxOutputTokens: 512, costClass: "unknown" }
 const previous = { id: "turn:turn:step:2", sessionId: scope.sessionId, turnId: scope.turnId, taskId: scope.rootTaskId,
-  ordinal: 2, attempt: 1, status: "completed", errorCode: null, inputThroughSequence: "10", consumedInputIds: [], completedAt: now }
+  ordinal: 2, attempt: 1, status: "completed", errorCode: null, inputThroughSequence: "10", consumedInputIds: [], completedAt: now,
+  modelProfileSnapshot: profile }
 const waitStep = { id: "turn:turn:step:3", sessionId: scope.sessionId, turnId: scope.turnId, taskId: scope.rootTaskId,
   ordinal: 3, attempt: 1, status: "waiting_for_dependency", errorCode: null, inputThroughSequence: "10", consumedInputIds: [],
   startedAt: now, completedAt: null, finishReason: null, providerResponseId: null, providerConversationId: null,
-  inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 }
+  inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0, modelProfileSnapshot: profile }
 const anchor = { kind: "task_graph" as const, receiptEventId: "plan-event", stepId: "turn:turn:step:0", stepOrdinal: 0, revision: 1 }
 const waitId = rootBudgetWaitIdentity(scope.rootTaskId, waitStep.id, anchor.receiptEventId)
 const candidateId = rootBudgetWaitCandidateStepId(waitId)!
 const candidate = { id: candidateId, sessionId: scope.sessionId, turnId: scope.turnId, taskId: scope.rootTaskId, ordinal: 4, attempt: 1,
   status: "queued", errorCode: null, inputThroughSequence: "10", consumedInputIds: [] }
 const candidateEvidence = { ...candidate, startedAt: null, completedAt: null, finishReason: null, providerResponseId: null,
-  providerConversationId: null, inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0, profileMatchesTurn: true, cursorWithinSession: true, unbound: true,
+  providerConversationId: null, inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0, profileMatchesTurn: false,
+  turnProfileSnapshot: {}, candidateProfileSnapshot: profile, cursorWithinSession: true, unbound: true,
   noEffects: true, latest: true, noCompetingRootStep: true }
 const receipt = { schemaVersion: COGNITIVE_AGENDA_RECEIPT_V2_SCHEMA_VERSION, stepId: previous.id,
   resumeFence: { inputThroughSequence: "10", consumedInputIds: [] } } as never
@@ -69,6 +76,10 @@ const reservation = {
 }
 const candidateReservation = { ...reservation, usedSteps: 4, rootContinuations: 0, rootContinuationPhase: "wake_candidate",
   rootContinuationStepId: candidateId, rootRemaining: 0 }
+function parsedJson(value: unknown): unknown {
+  if (typeof value !== "string") return undefined
+  try { return JSON.parse(value) as unknown } catch { return undefined }
+}
 
 function client(options: { events?: readonly Record<string, unknown>[]; turnOwner?: string; turnVersion?: number;
   turnStartedAt?: Date; turnExpiresAt?: Date; rootStatus?: string; rootOwner?: string; rootExpiresAt?: Date; candidatePhase?: boolean;
@@ -84,7 +95,14 @@ function client(options: { events?: readonly Record<string, unknown>[]; turnOwne
       const rows = options.rebindRows ?? [{ id: scope.rootTaskId }]
       return { rows, rowCount: rows.length }
     }
-    if (sql.includes('"profileMatchesTurn"')) return { rows: options.candidateRows ?? [candidateEvidence], rowCount: (options.candidateRows ?? [candidateEvidence]).length }
+    if (sql.includes('"profileMatchesTurn"')) {
+      const candidates: readonly Record<string, unknown>[] = options.candidateRows ?? [candidateEvidence]
+      const profilesMatch = isDeepStrictEqual(candidates[0]?.candidateProfileSnapshot, parsedJson(values[7]))
+        && isDeepStrictEqual(candidates[0]?.candidateProfileSnapshot, parsedJson(values[8]))
+      const rows = candidates.map(row => row["candidateProfileMatchesPriorWait"] === undefined
+        ? { ...row, candidateProfileMatchesPriorWait: profilesMatch } : row)
+      return { rows, rowCount: rows.length }
+    }
     if (sql.includes('AS "leaseLive"') && sql.includes('FROM "agent_turns"')) return {
       rows: [{ id: scope.turnId, leaseLive: options.turnLeaseStates?.shift() ?? options.turnLeaseLive ?? true }], rowCount: 1,
     }
@@ -243,6 +261,8 @@ describe("canonical Root budget Wait agenda resume", () => {
     expect(db.calls.find(call => call.sql.includes('FROM "sub_agent_tasks"'))?.sql).toContain("FOR UPDATE")
     expect(db.calls.some(call => call.sql.startsWith('UPDATE "sub_agent_tasks"'))).toBe(false)
     expect(db.calls.some(call => call.sql.includes('"profileMatchesTurn"'))).toBe(true)
+    expect(db.calls.find(call => call.sql.includes('FROM "agent_steps"') && call.sql.includes('ANY($4::text[])'))?.sql)
+      .toContain('"modelProfileSnapshot"')
   })
 
   it("rebinds an expired Root only after the full candidate proof while the new Turn is locked", async () => {
@@ -274,7 +294,10 @@ describe("canonical Root budget Wait agenda resume", () => {
     { turnExpiresAt: new Date("2026-01-01T00:02:00.000Z"), rootExpiresAt: new Date("2026-01-01T00:03:00.000Z") },
     { waitConsumedAt: new Date("2026-01-01T00:00:01.000Z") },
     { rootOwner: "old-owner", rootExpiresAt: lease.leaseStartedAt, rebindRows: [] },
-    { candidateRows: [{ ...candidateEvidence, profileMatchesTurn: false }] },
+    { candidateRows: [{ ...candidateEvidence, profileMatchesTurn: false, candidateProfileSnapshot: { ...profile, model: "other-model" },
+      candidateProfileMatchesPriorWait: false }] },
+    { stepRows: [{ ...previous, modelProfileSnapshot: {} }, waitStep] },
+    { stepRows: [previous, { ...waitStep, modelProfileSnapshot: { ...profile, model: "wait-drift" } }] },
     { candidateRows: [{ ...candidateEvidence, unbound: false }] },
     { candidateRows: [{ ...candidateEvidence, noEffects: false }] },
     { candidateRows: [{ ...candidateEvidence, latest: false }] },

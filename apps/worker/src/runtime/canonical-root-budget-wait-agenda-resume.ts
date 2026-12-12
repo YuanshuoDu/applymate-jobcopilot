@@ -173,7 +173,7 @@ export async function validatesCanonicalRootBudgetWaitAgendaResume(input: Readon
 
   const stepRows = await input.client.query<Step>(`SELECT "id", "sessionId", "turnId", "taskId", "ordinal", "attempt", "status", "errorCode",
       "startedAt", "completedAt", "finishReason", "providerResponseId", "providerConversationId", "inputTokens", "outputTokens", "estimatedCostUsd",
-      "inputThroughSequence", "consumedInputIds"
+      "inputThroughSequence", "consumedInputIds", "modelProfileSnapshot"
     FROM "agent_steps" WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" = $3 AND "id" = ANY($4::text[])
     ORDER BY "ordinal", "attempt" FOR SHARE`, [input.scope.sessionId, input.scope.turnId, input.scope.rootTaskId, [previous.id, waitStep.id]])
   if (stepRows.rows.length !== 2) return reject(input, "root_steps")
@@ -195,7 +195,7 @@ export async function validatesCanonicalRootBudgetWaitAgendaResume(input: Readon
   const outcome = outcomeFromRootBudgetWaitRow(wait)
   if (outcome.status !== "ready" || outcome.errorCode !== null) return reject(input, "wait_outcome")
   if (input.candidatePhase && (!candidate || !await validatesCanonicalRootBudgetWaitCandidate({
-    client: input.client, scope: input.scope, waitId: expectedWaitId, waitStep: waitRow, candidate,
+    client: input.client, scope: input.scope, waitId: expectedWaitId, previous: previousRow, waitStep: waitRow, candidate,
   }))) return reject(input, "candidate_phase")
   const frameOrdinals = candidate ? [previousRow.ordinal, waitRow.ordinal, candidate.ordinal] : [previousRow.ordinal, waitRow.ordinal]
   if (!await provesCanonicalRootBudgetWaitChildStepGaps({ client: input.client, sessionId: input.scope.sessionId,
