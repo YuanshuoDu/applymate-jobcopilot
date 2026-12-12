@@ -8,8 +8,10 @@ const READ_SCHEMA = "applymate_durable_wait_create_read_v1"
 const READ_VIEWS = ["scope_v1", "agent_sessions", "agent_turns", "agent_executions", "sub_agent_tasks", "agent_steps", "agent_items",
   "agent_events", "agent_outbox", "agent_wait_conditions", "agent_tool_result_references", "agent_artifact_version", "agent_artifact"] as const
 const RLS_TABLES = ["agent_sessions", "agent_turns", "agent_steps", "sub_agent_tasks", "agent_wait_conditions"] as const
-const TABLES = [...RLS_TABLES, "agent_executions", "agent_items", "agent_events", "agent_outbox", "agent_tool_result_references",
-  "agent_artifact_version", "agent_artifact", "agent_durable_wait_create_key_v1", "agent_durable_wait_create_nonce_v1"] as const
+const DEFINER_FORBIDDEN_TABLES = [...RLS_TABLES, "agent_executions", "agent_items", "agent_events", "agent_outbox",
+  "agent_tool_result_references", "agent_artifact_version", "agent_artifact"] as const
+const PRIVATE_TABLES = ["agent_durable_wait_create_key_v1", "agent_durable_wait_create_nonce_v1"] as const
+const TABLES = [...DEFINER_FORBIDDEN_TABLES, ...PRIVATE_TABLES] as const
 
 export class DurableWaitCreateConfigError extends Error {
   constructor() { super("Durable Wait creation capability configuration is invalid"); this.name = "DurableWaitCreateConfigError" }
@@ -71,7 +73,7 @@ async function identity(pool: PoolConnectionSource): Promise<Identity> {
         AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members AS membership WHERE membership.roleid = owner.oid)
         AND NOT has_schema_privilege(owner.rolname, 'public', 'CREATE') AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_class AS relation
           JOIN pg_catalog.pg_namespace AS namespace ON namespace.oid = relation.relnamespace WHERE namespace.nspname = 'public'
-          AND relation.relname = ANY($2::text[]) AND relation.relowner = owner.oid)) AS "definerRoleSafe",
+          AND relation.relname = ANY($6::text[]) AND relation.relowner = owner.oid)) AS "definerRoleSafe",
       EXISTS (SELECT 1 FROM pg_catalog.pg_roles AS owner JOIN pg_catalog.pg_namespace AS read_ns ON read_ns.nspowner = owner.oid
         WHERE owner.rolname = 'applymate_durable_wait_create_owner' AND read_ns.nspname = $4
           AND (SELECT count(*) = ${READ_VIEWS.length} FROM unnest($5::text[]) AS view_name(name)
@@ -99,7 +101,7 @@ async function identity(pool: PoolConnectionSource): Promise<Identity> {
           OR has_table_privilege(current_user, to_regclass('public.' || quote_ident(table_name)), 'INSERT')
           OR has_table_privilege(current_user, to_regclass('public.' || quote_ident(table_name)), 'UPDATE')
           OR has_table_privilege(current_user, to_regclass('public.' || quote_ident(table_name)), 'DELETE'))) AS "directTableAccess"`,
-    [CAPABILITY_ROLE, [...RLS_TABLES], [...TABLES], READ_SCHEMA, [...READ_VIEWS]])
+    [CAPABILITY_ROLE, [...RLS_TABLES], [...TABLES], READ_SCHEMA, [...READ_VIEWS], [...DEFINER_FORBIDDEN_TABLES]])
     if (result.rows.length !== 1) throw new DurableWaitCreateConfigError()
     return result.rows[0]!
   } catch { throw new DurableWaitCreateConfigError() } finally { client.release() }

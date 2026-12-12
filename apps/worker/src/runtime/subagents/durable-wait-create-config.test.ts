@@ -47,10 +47,17 @@ describe("durable Wait create runtime configuration", () => {
     const calls: IdentityQuery[] = []
     const readiness = await inspectDurableWaitCreatePools({ workerPool: pool(base, query => calls.push(query)), capabilityPool: pool(capability) })
     const query = calls[0]
+    const appTables = ["agent_sessions", "agent_turns", "agent_steps", "sub_agent_tasks", "agent_wait_conditions",
+      "agent_executions", "agent_items", "agent_events", "agent_outbox", "agent_tool_result_references",
+      "agent_artifact_version", "agent_artifact"]
+    const privateTables = ["agent_durable_wait_create_key_v1", "agent_durable_wait_create_nonce_v1"]
     expect(readiness.workerDefinerRoleSafe && readiness.capabilityDefinerRoleSafe).toBe(true)
-    expect(query?.sql).toContain('relation.relname = ANY($2::text[]) AND relation.relowner = owner.oid')
+    expect(query?.sql).toContain('relation.relname = ANY($6::text[]) AND relation.relowner = owner.oid')
+    expect(query?.sql).toContain('FROM unnest($3::text[]) AS table_name')
     expect(query?.values[1]).toEqual(["agent_sessions", "agent_turns", "agent_steps", "sub_agent_tasks", "agent_wait_conditions"])
-    expect(query?.values[2]).toEqual(expect.arrayContaining(["agent_durable_wait_create_key_v1", "agent_durable_wait_create_nonce_v1"]))
+    expect(query?.values[2]).toEqual([...appTables, ...privateTables])
+    expect(query?.values[5]).toEqual(appTables)
+    expect(query?.values[5]).not.toEqual(expect.arrayContaining(privateTables))
   })
   it.each([
     ["different database", { capability: { ...capability, databaseOid: "other" } }],
