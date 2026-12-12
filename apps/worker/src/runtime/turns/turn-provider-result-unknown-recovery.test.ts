@@ -27,12 +27,25 @@ const discoveryInput = { goal: "Find roles", content: [{ type: "text", text: "Fi
 const contextDigest = "a".repeat(64)
 const commit = { status: "provider_result_unknown", errorCode: "provider_result_unknown", receiptEventId: "receipt-1",
   contextDigest, events: [] }
+type CommitResult = Readonly<{ command: "COMMIT"; rows: readonly unknown[]; rowCount: number }>
 
-function fixture(input: { session?: boolean; turn?: Record<string, unknown>; steps?: readonly Record<string, unknown>[]; commitError?: Error } = {}) {
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (reason?: unknown) => void
+  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise
+    reject = rejectPromise
+  })
+  return { promise, resolve, reject }
+}
+
+function fixture(input: { session?: boolean; turn?: Record<string, unknown>; steps?: readonly Record<string, unknown>[];
+  commitError?: Error; commitResult?: Promise<CommitResult> } = {}) {
   const calls: string[] = []
   const client = { query: vi.fn(async (sql: string) => {
     calls.push(sql)
     if (sql === "COMMIT" && input.commitError) throw input.commitError
+    if (sql === "COMMIT" && input.commitResult) return input.commitResult
     if (sql === "COMMIT") return { command: "COMMIT", rows: [], rowCount: 0 }
     if (sql === "ROLLBACK") return { command: "ROLLBACK", rows: [], rowCount: 0 }
     if (sql.startsWith('SELECT "id" FROM "agent_sessions"')) return { rows: input.session === false ? [] : [{ id: lease.sessionId }] }
@@ -93,6 +106,35 @@ describe("provider result unknown startup recovery", () => {
     mocks.evidence.mockResolvedValueOnce(null)
     const fake = fixture()
     await expect(recoverProviderResultUnknown(fake.pool, lease, now)).resolves.toBeNull()
+    expect(mocks.terminal).not.toHaveBeenCalled()
+  })
+
+  it("holds the checked-out client until a no-match COMMIT settles", async () => {
+    const pendingCommit = deferred<CommitResult>()
+    const fake = fixture({ session: false, commitResult: pendingCommit.promise })
+    const recovery = recoverProviderResultUnknown(fake.pool, lease, now)
+    await vi.waitFor(() => expect(fake.calls.at(-1)).toBe("COMMIT"))
+    expect(fake.client.release).not.toHaveBeenCalled()
+
+    pendingCommit.resolve({ command: "COMMIT", rows: [], rowCount: 0 })
+    await expect(recovery).resolves.toBeNull()
+    expect(fake.client.release).toHaveBeenCalledOnce()
+    expect(fake.client.release).toHaveBeenCalledWith(undefined)
+    expect(mocks.terminal).not.toHaveBeenCalled()
+  })
+
+  it("discards a checked-out client when a no-match COMMIT is rejected", async () => {
+    const pendingCommit = deferred<CommitResult>()
+    const fake = fixture({ session: false, commitResult: pendingCommit.promise })
+    const recovery = recoverProviderResultUnknown(fake.pool, lease, now)
+    await vi.waitFor(() => expect(fake.calls.at(-1)).toBe("COMMIT"))
+    expect(fake.client.release).not.toHaveBeenCalled()
+
+    pendingCommit.reject(new Error("connection lost"))
+    await expect(recovery).rejects.toThrow("connection lost")
+    expect(fake.calls.slice(-2)).toEqual(["COMMIT", "ROLLBACK"])
+    expect(fake.client.release).toHaveBeenCalledOnce()
+    expect(fake.client.release).toHaveBeenCalledWith(expect.any(Error))
     expect(mocks.terminal).not.toHaveBeenCalled()
   })
 
