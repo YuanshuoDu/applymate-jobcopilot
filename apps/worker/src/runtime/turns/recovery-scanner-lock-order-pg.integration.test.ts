@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto"
-import { afterAll, beforeAll, describe, expect, it } from "vitest"
+import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest"
 import { Pool as PgPool, type PoolClient } from "pg"
 
 import type { LeasePool, TurnJobPayload } from "./lease.js"
@@ -66,11 +66,12 @@ function codeOf(error: unknown): string | null {
 }
 
 describeWithPostgres("Turn dispatch and claim lock order on disposable PostgreSQL", () => {
-  const schema = `turn_lock_${randomUUID().replaceAll("-", "")}`
+  let schema = ""
   const pool = new PgPool({ connectionString: databaseUrl!, max: 8 })
   const appPrefix = `turn521_${process.pid}_${randomUUID().slice(0, 8)}`
 
-  beforeAll(async () => {
+  beforeEach(async () => {
+    schema = `turn_lock_${randomUUID().replaceAll("-", "")}`
     const client = await pool.connect()
     try {
       await client.query(`CREATE SCHEMA "${schema}"`)
@@ -103,13 +104,11 @@ describeWithPostgres("Turn dispatch and claim lock order on disposable PostgreSQ
     }
   })
 
-  afterAll(async () => {
-    try {
-      await pool.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`)
-    } finally {
-      await pool.end()
-    }
+  afterEach(async () => {
+    await pool.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`)
   })
+
+  afterAll(async () => { await pool.end() })
 
   function scopedPool(
     applicationName: string,
@@ -148,7 +147,7 @@ describeWithPostgres("Turn dispatch and claim lock order on disposable PostgreSQ
         `SELECT wait_event_type, state FROM pg_stat_activity WHERE application_name = $1`,
         [applicationName],
       )
-      if (result.rows[0]?.state === "active" && result.rows[0]?.wait_event_type === "Lock") return
+      if (result.rows.some(row => row.state === "active" && row.wait_event_type === "Lock")) return
       await new Promise(resolve => setTimeout(resolve, 10))
     }
     throw new Error(`${label} did not reach its expected PostgreSQL lock wait within five seconds`)
