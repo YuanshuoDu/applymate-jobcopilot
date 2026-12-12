@@ -1091,6 +1091,43 @@ describe("createGraphTasks", () => {
     expect(result.created).toMatchObject([{ key: "repair-next", status: "queued" }])
   })
 
+  it("rejects a renamed third repair when only the Root input sequence advanced", async () => {
+    const fixture = repairFixture({ priorRepairStatus: "failed", priorFailedRepairCount: 2, consumedInputResult: "empty" })
+    const changedPlan = renamedRepair(fixture.input)
+    expect(fixture.current.revision).toBe(3)
+    expect(changedPlan.proposal.expectedRevision).toBe(3)
+    expect(fixture.current.nodes.filter(node => node.repairOf?.taskId === "target-1" && node.status === "failed")).toHaveLength(2)
+    await expectTaskGraphError(createGraphTasks(fixture.client, changedPlan, fixture.parent, fixture.current,
+      fixture.taskIds, retryProvenance()), "task_graph_repair_retry_exhausted")
+    expectConsumedInputRead(fixture)
+    expectNoRepairWrites(fixture)
+  })
+
+  it("rejects a sequence-only increase without a consumed Root steer receipt", async () => {
+    const fixture = repairFixture({ priorRepairStatus: "failed", priorFailedRepairCount: 2, consumedInputResult: "no-match" })
+    await expectTaskGraphError(createGraphTasks(fixture.client, renamedRepair(fixture.input), fixture.parent, fixture.current,
+      fixture.taskIds, retryProvenance()), "task_graph_repair_retry_exhausted")
+    expectConsumedInputRead(fixture)
+    expectNoRepairWrites(fixture)
+  })
+
+  it("allows a third repair only after the current Root Step consumed a newer steer", async () => {
+    const fixture = repairFixture({ priorRepairStatus: "failed", priorFailedRepairCount: 2, consumedInputResult: "matched" })
+    const result = await createGraphTasks(fixture.client, renamedRepair(fixture.input), fixture.parent, fixture.current,
+      fixture.taskIds, retryProvenance())
+    expectConsumedInputRead(fixture)
+    expect(result.created).toMatchObject([{ key: "repair-renamed", status: "queued" }])
+    expect(result.state.nodes.find(node => node.key === "target")?.status).toBe("failed")
+    expect(result.state.repairSatisfiedNodeKeys).not.toContain("target")
+  })
+
+  it("does not reset the retry bound when each failed repair retargets the previous repair", async () => {
+    const fixture = repairFixture({ priorRepairStatus: "failed", priorFailedRepairCount: 2, nestedRepairChain: true })
+    await expectTaskGraphError(createGraphTasks(fixture.client, fixture.input, fixture.parent, fixture.current, fixture.taskIds),
+      "task_graph_repair_retry_exhausted")
+    expectNoRepairWrites(fixture)
+  })
+
   it("queues a newly planned dependent with the receipt-backed composite while the original row stays failed", async () => {
     const fixture = repairFixture({ priorReceipt: true, scheduleDependent: true })
     const result = await createGraphTasks(fixture.client, fixture.input, fixture.parent, fixture.current, fixture.taskIds, {
@@ -1147,7 +1184,7 @@ const repairVerification = {
     { id: "evidence-count", check: { kind: "evidence_count_gte", minimum: 1 } },
   ],
 } as const
-type RepairFixtureOptions = { resolved?: boolean; targetMissing?: boolean; rootId?: string; priorReceipt?: boolean; priorRepairStatus?: TaskGraphState["nodes"][number]["status"]; scheduleDependent?: boolean; additionalTypedNodes?: number; mixedBatch?: boolean; repairLast?: boolean; ordinaryOnly?: boolean; scoutRepair?: boolean; analystRequirement?: boolean }
+type RepairFixtureOptions = { resolved?: boolean; targetMissing?: boolean; rootId?: string; priorReceipt?: boolean; priorRepairStatus?: TaskGraphState["nodes"][number]["status"]; priorFailedRepairCount?: number; consumedInputResult?: "matched" | "no-match" | "empty"; nestedRepairChain?: boolean; scheduleDependent?: boolean; additionalTypedNodes?: number; mixedBatch?: boolean; repairLast?: boolean; ordinaryOnly?: boolean; scoutRepair?: boolean; analystRequirement?: boolean }
 function repairFixture(options: RepairFixtureOptions = {}) {
   const repairTemplateId = options.scoutRepair ? "scout" : "analyst"
   const repairCriterionId = options.scoutRepair ? "candidate-count" : "finding-count"
@@ -1163,7 +1200,16 @@ function repairFixture(options: RepairFixtureOptions = {}) {
     })), evidenceDigest: "a".repeat(64), resultDigest: "e".repeat(64),
   }
   const target = { key: "target", templateId: repairTemplateId, goal: "Find evidence", successCriteria: ["find evidence"], dependsOn: [], depth: 1, status: "failed" as const, taskId: "target-1", verificationDisposition: "typed" as const, verification: targetVerification }
-  const priorRepair = { key: "repair-old", templateId: repairTemplateId, goal: "Repair finding", successCriteria: ["repair"], dependsOn: [], depth: 1, status: options.priorRepairStatus ?? "completed", taskId: "repair-old-1", verificationDisposition: "typed" as const, verification: repairNodeVerification, repairOf: { ...relation, graphRootTaskId: "root-1" } }
+  const priorRepairCount = Math.max(options.priorRepairStatus === undefined && !options.priorReceipt ? 0 : 1, options.priorFailedRepairCount ?? 0)
+  const priorRepairs = Array.from({ length: priorRepairCount }, (_, index) => ({
+    key: index === 0 ? "repair-old" : `repair-old-${index + 1}`,
+    templateId: repairTemplateId, goal: "Repair finding", successCriteria: ["repair"], dependsOn: [], depth: 1,
+    status: options.priorRepairStatus ?? (options.priorReceipt ? "completed" : "failed"), taskId: `repair-old-${index + 1}`,
+    verificationDisposition: "typed" as const, verification: repairNodeVerification,
+    repairOf: index === 1 && options.nestedRepairChain
+      ? { graphRootTaskId: "root-1", nodeKey: "repair-old", taskId: "repair-old-1", criterionIds: [repairCriterionId] }
+      : { ...relation, graphRootTaskId: "root-1" },
+  }))
   const fillers = Array.from({ length: options.additionalTypedNodes ?? 0 }, (_, index) => ({
     key: `filler-${index}`, templateId: "analyst", goal: "Prior typed work", successCriteria: ["done"], dependsOn: [],
     depth: 1, status: "completed" as const, taskId: `filler-task-${index}`, verificationDisposition: "typed" as const, verification: analystVerification,
@@ -1172,12 +1218,14 @@ function repairFixture(options: RepairFixtureOptions = {}) {
     key: "analyst-source", templateId: "analyst", goal: "Analyze candidates", successCriteria: ["Return findings"], dependsOn: [],
     depth: 1, status: "completed" as const, taskId: "analyst-task", verificationDisposition: "typed" as const, verification: analystVerification,
   } : undefined
-  const hasPriorRepair = options.priorReceipt || options.priorRepairStatus !== undefined
-  const currentNodes = [target, ...fillers, ...(analyst ? [analyst] : []), ...(hasPriorRepair ? [priorRepair] : [])]
-  const current: TaskGraphState = { revision: hasPriorRepair ? 2 : 1, nodes: currentNodes, appliedEvents: [], repairSatisfiedNodeKeys: options.priorReceipt ? ["target"] : [] }
+  const currentNodes = [target, ...fillers, ...(analyst ? [analyst] : []), ...priorRepairs]
+  const current: TaskGraphState = { revision: 1 + priorRepairs.length, nodes: currentNodes, appliedEvents: [], repairSatisfiedNodeKeys: options.priorReceipt ? ["target"] : [] }
   const taskIds = new Map<string, string>(currentNodes.map(node => [node.key, node.taskId!] as const))
   const snapshot = taskGraphSnapshot(current, taskIds)
-  const repairNode = { key: "repair-next", templateId: repairTemplateId, goal: "Repair the missing finding", successCriteria: ["Resolve the finding"], dependsOn: [], verification: repairNodeVerification, repairOf: relation }
+  const repairNode = { key: "repair-next", templateId: repairTemplateId, goal: "Repair the missing finding", successCriteria: ["Resolve the finding"], dependsOn: [], verification: repairNodeVerification,
+    repairOf: options.nestedRepairChain
+      ? { graphRootTaskId: "root-1", nodeKey: "repair-old-2", taskId: "repair-old-2", criterionIds: [repairCriterionId] }
+      : relation }
   const ordinaryNode = plannedNode({ key: "ordinary-next", templateId: "analyst", goal: "Continue bounded analysis", successCriteria: ["done"], dependsOn: [] })
   const input: TaskGraphScheduleInput = {
     scope: { userId: "user-1", sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1", parentTaskId: "root-1", stepId: "step", turnLeaseOwner: "turn", turnLeaseVersion: 1, parentLeaseOwner: "parent", parentAttemptCount: 1 },
@@ -1212,18 +1260,44 @@ function repairFixture(options: RepairFixtureOptions = {}) {
       reasonCode: item.id === repairCriterionId ? "criterion_not_met" : "criteria_met",
     })), evidenceDigest: "a".repeat(64), resultDigest: taskGraphResultDigest(targetStructured) },
   }
+  const failedRepairResult = {
+    finalItemId: "failed-repair-item", finalText: "Repair result did not satisfy the criterion", status: "failed", stepCount: 1, toolCallCount: 1,
+    structuredResult: repairStructured,
+    taskGraphVerificationReport: { verifierVersion: TASK_GRAPH_VERIFIER_VERSION, status: "failed", reasonCode: "criterion_not_met",
+      criteria: repairNodeVerification.criteria.map(item => ({ criterionId: item.id, status: "failed", reasonCode: "criterion_not_met" })),
+      evidenceDigest: "c".repeat(64), resultDigest: taskGraphResultDigest(repairStructured) },
+  }
   let insertedChildren = 0
+  const consumedInputQueries: Array<{ sql: string; values: unknown[] }> = []
   const query = vi.fn(async (sql: string, values?: unknown[]) => {
     const admission = ownedTurnScopeRow(sql, values)
     if (admission) return admission
     if (sql.includes('SELECT item."content"')) return { rows: [{ content: snapshot }], rowCount: 1 }
+    if (sql.includes("WITH current_step AS MATERIALIZED")) {
+      consumedInputQueries.push({ sql, values: values ?? [] })
+      const exactRootLease = sql.includes('root."parentTaskId" IS NULL')
+        && values?.[9] === input.scope.parentLeaseOwner && values?.[10] === input.scope.parentAttemptCount
+      if (options.consumedInputResult === "matched" && exactRootLease) return { rows: [{ hasProgress: true }], rowCount: 1 }
+      if (options.consumedInputResult === "empty") return { rows: [], rowCount: 0 }
+      return { rows: [{ hasProgress: false }], rowCount: 1 }
+    }
     if (sql.includes("ANY($1::text[])")) return options.scheduleDependent
       ? { rows: [
         { id: "target-1", status: "failed", failureReason: "task_graph_verification_failed", role: repairTemplateId, expectedOutputSchema: { schemaVersion: ROLE_RESULT_SCHEMA, role: repairTemplateId }, result: targetResult, ...input.scope, userId: "user-1" },
         { id: "repair-old-1", status: "completed", failureReason: null, role: repairTemplateId, expectedOutputSchema: { schemaVersion: ROLE_RESULT_SCHEMA, role: repairTemplateId }, result: priorResult, ...input.scope, userId: "user-1" },
       ], rowCount: 2 }
-      : { rows: [{ id: "repair-old-1", status: options.priorRepairStatus ?? "completed", result: options.priorReceipt ? priorResult : { ...priorResult, taskGraphRepairReceipt: undefined } }], rowCount: 1 }
-    if (sql.includes('task."failureReason"')) return { rows: options.targetMissing ? [] : [{ id: "target-1", status: "failed", role: repairTemplateId, failureReason: "task_graph_verification_failed", result: { taskGraphVerificationReport: report }, rootTaskId: "root-1", parentTaskId: "root-1", sessionId: "session-1", turnId: "turn-1" }], rowCount: options.targetMissing ? 0 : 1 }
+      : { rows: priorRepairs.map(repair => ({ id: repair.taskId, status: repair.status,
+        result: options.priorReceipt ? priorResult : repair.status === "failed" ? failedRepairResult : { ...priorResult, taskGraphRepairReceipt: undefined },
+        context: {}, failureReason: repair.status === "failed" ? "task_graph_verification_failed" : null,
+        rootTaskId: "root-1", parentTaskId: "root-1", sessionId: "session-1", turnId: "turn-1", userId: "user-1" })), rowCount: priorRepairs.length }
+    if (sql.includes('task."failureReason"')) {
+      const targetId = String(values?.[0] ?? "target-1")
+      const targetNode = currentNodes.find(node => node.taskId === targetId)
+      if (options.targetMissing || !targetNode) return { rows: [], rowCount: 0 }
+      return { rows: [{ id: targetId, status: targetNode.status, role: repairTemplateId, failureReason: "task_graph_verification_failed",
+        result: { taskGraphVerificationReport: targetNode.key === "target" ? report : failedRepairResult.taskGraphVerificationReport },
+        rootTaskId: "root-1", parentTaskId: "root-1", sessionId: "session-1", turnId: "turn-1" }], rowCount: 1 }
+    }
     if (sql.includes("COUNT(*)::int")) return { rows: [{ count: 0 }], rowCount: 1 }
     if (sql.startsWith('INSERT INTO "sub_agent_tasks"')) return { rows: [{ id: `repair-next-${++insertedChildren}` }], rowCount: 1 }
     if (sql.startsWith('SELECT task.*, session."userId"')) return { rows: [{ ...taskRow(repairTemplateId), id: `repair-next-${insertedChildren}`, goal: insertedChildren === 1 ? repairNode.goal : "Continue bounded analysis" }], rowCount: 1 }
@@ -1231,7 +1305,50 @@ function repairFixture(options: RepairFixtureOptions = {}) {
     if (sql.includes('SELECT "id", "rootTaskId", "parentTaskId", "path"')) return { rows: [{ id: "root-1", rootTaskId: "root-1", parentTaskId: null, path: "/root-1", depth: 0, status: "running", allowedActions: [], modelProfileSnapshot: {}, budgetSnapshot: {}, toolPolicySnapshot: {} }], rowCount: 1 }
     return { rows: [], rowCount: 1 }
   })
-  return { client: { query } as unknown as Pick<pg.PoolClient, "query">, query, input, current, taskIds, parent: { budgetSnapshot: { subagentPolicy: { maxConcurrency: 2, maxDepth: 4, maxFanOut: 4, maxAttempts: 2 } } } }
+  return { client: { query } as unknown as Pick<pg.PoolClient, "query">, query, consumedInputQueries, input, current, taskIds,
+    parent: { budgetSnapshot: { subagentPolicy: { maxConcurrency: 2, maxDepth: 4, maxFanOut: 4, maxAttempts: 2 } } } }
+}
+
+function retryProvenance() {
+  return {
+    sourceInputCheckpointByNodeKey: new Map([
+      ["repair-old", { inputThroughSequence: 3n }], ["repair-old-2", { inputThroughSequence: 5n }],
+    ]),
+    currentInputCheckpoint: { inputThroughSequence: 9n },
+  }
+}
+
+async function expectTaskGraphError(promise: Promise<unknown>, code: string): Promise<void> {
+  const outcome = await promise.then(() => ({ rejected: false as const }), (error: unknown) => ({ rejected: true as const, error }))
+  expect(outcome.rejected).toBe(true)
+  if (outcome.rejected) expect(outcome.error).toMatchObject({ code })
+}
+
+function renamedRepair(input: TaskGraphScheduleInput): TaskGraphScheduleInput {
+  return { ...input, proposal: { ...input.proposal, nodes: input.proposal.nodes.map(node => ({ ...node,
+    key: "repair-renamed", goal: "Use a differently worded plan", successCriteria: ["Produce the missing finding by another route"],
+  })) } }
+}
+
+function expectConsumedInputRead(fixture: ReturnType<typeof repairFixture>): void {
+  expect(fixture.consumedInputQueries).toHaveLength(1)
+  const query = fixture.consumedInputQueries[0]!
+  expect(query.sql).toContain('input."delivery" IN (\'steer\', \'follow_up\')')
+  expect(query.sql).toContain('input."status" = \'consumed\'')
+  expect(query.sql).toContain('input."cancelledAt" IS NULL')
+  expect(query.sql).toContain('consumed."consumedInputIds" @> jsonb_build_array(input."id")')
+  expect(query.sql).toContain('root."parentTaskId" IS NULL')
+  expect(query.sql).toContain('root."leaseOwner" = $10')
+  expect(query.sql).toContain('root."attemptCount" = $11')
+  expect(query.values).toEqual(["step", "session-1", "turn-1", "root-1", "user-1", "turn", 1, "9", "5", "parent", 1])
+}
+
+function expectNoRepairWrites(fixture: ReturnType<typeof repairFixture>): void {
+  const writes = fixture.query.mock.calls.some(([sql]) => {
+    const statement = sql.trimStart()
+    return /^(?:WITH\b[\s\S]*?\b)?(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+"(?:sub_agent_tasks|agent_outbox|agent_items)"\b/i.test(statement)
+  })
+  expect(writes).toBe(false)
 }
 
 function taskRow(role: "analyst" | "scout" = "analyst") {
