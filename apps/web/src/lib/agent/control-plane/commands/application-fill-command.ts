@@ -134,7 +134,7 @@ async function createFillTurn(
   const budgetSnapshot = predecessor ? requirePersistedRootBudgetSnapshot(predecessor.budgetSnapshot) : undefined
   const sourceTurnId = acceptedSourceTurnId ?? predecessor?.sourceTurnId
   if (!acceptedSourceTurnId) await assertFillSourceReservation(tx, { ...identity, applicationTaskId }, sourceTurnId)
-  const turn = await createRootTurn(tx, identity, CONTENT, undefined, undefined, undefined, undefined, undefined, { budgetSnapshot })
+  const turn = await createRootTurn(tx, identity, CONTENT, undefined, undefined, undefined, undefined, undefined, undefined, { budgetSnapshot })
   if (sourceTurnId) await persistReviewedFillSource(tx, identity, turn.id, sourceTurnId)
   const accepted = await acceptInputFacts(tx, identity, CONTENT, turn, "follow_up", "started", true)
   const claim = await tx.applicationTask.updateMany({
