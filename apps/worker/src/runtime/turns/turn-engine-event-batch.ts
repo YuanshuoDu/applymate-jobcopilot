@@ -11,6 +11,7 @@ import { assertCurrentItemLineage, lockTurnEngineOpenSession as lockOpenSession,
 import { toRepositoryJson, type TurnEngineEventInput } from "./turn-engine-types.js"
 import { projectWaitCallEventContent } from "./turn-execution-wait-event-projection.js"
 import { safeSubagentWaitJson, waitResult } from "../subagents/durable-subagent-wait-store.js"
+import { hasAgendaContextBinding, persistAgendaContextBinding } from "./turn-agenda-context-binding.js"
 
 function json(value: RepositoryJsonValue): string { return JSON.stringify(value) }
 function outboxPayload(input: { owner: ExecutionOwnerFence; eventId: string; itemId: string | null; sequence: string; type: string; actor: string; correlationId: string; causationId: string | null; idempotencyKey: string; payload: RepositoryJsonValue }): AgentOutboxPayload {
@@ -102,6 +103,7 @@ async function appendEventBatch(pool: TurnEnginePool, inputs: readonly TurnEngin
             type: input.type, actor, correlationId: input.correlationId, causationId, idempotencyKey: input.idempotencyKey, payload: input.payload }))])
       }
       if (start === input) await recordRootStart?.(eventId, created)
+      if (input.type === "cognitive.agenda" && hasAgendaContextBinding(input)) await persistAgendaContextBinding(client, input, eventId, created)
       await projectRootTerminalEvent(client, owner, input.type, eventId)
       result.push({ id: eventId }); previousId = eventId
     }

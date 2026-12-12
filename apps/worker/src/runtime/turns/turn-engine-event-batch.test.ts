@@ -2,13 +2,17 @@ import { createHash } from "node:crypto"
 import { describe, expect, it, vi } from "vitest"
 import type { RepositoryJsonValue } from "@jobcopilot/agent-protocol"
 import type pg from "pg"
+import { buildCognitiveActionAgenda } from "./cognitive-action-agenda.js"
+import { buildCognitiveAgendaReceipt, cognitiveAgendaReceiptIdempotencyKey, COGNITIVE_AGENDA_EVENT_TYPE } from "./cognitive-agenda-receipt.js"
 import { appendChildWaitSourceLifecycleEventBatch, appendTurnEngineEventBatch } from "./turn-engine-event-batch.js"
 import type { ObjectiveHistoryBuildIntentMode } from "./objective-history-owner-build-intent.js"
+import { attachAgendaContextBinding, digestAgendaStepContext, PRIVATE_AGENDA_CONTEXT_OUTBOX_TOPIC, readAgendaContextBinding } from "./turn-agenda-context-binding.js"
 import { TurnExecutionEventWriter } from "./turn-execution-events.js"
 import { safeSubagentWaitJson, waitResult } from "../subagents/durable-subagent-wait-store.js"
 import { projectWaitCallEventContent } from "./turn-execution-wait-event-projection.js"
 import type { TurnExecutionOptions } from "./turn-execution-types.js"
-import type { TurnEngineEventInput } from "./turn-engine-types.js"
+import { toRepositoryJson, type TurnEngineEventInput } from "./turn-engine-types.js"
+import type { StepContext } from "../context/step-context-builder.js"
 
 const owner = { kind: "turn" as const, userId: "user-1", sessionId: "session-1", turnId: "turn-1", taskId: "root-1",
   rootTaskId: "root-1", ownerId: "owner-1", leaseVersion: 1, leaseExpiresAt: new Date("2026-10-20T12:01:00Z") }
@@ -37,6 +41,15 @@ function fixture() {
         || event.idempotencyKey === values?.[1])
       return { rows: row ? [{ ...row }] : [], rowCount: row ? 1 : 0 }
     }
+    if (sql.includes('FROM "agent_outbox" AS binding')) {
+      const [userId, sessionId, turnId, rootTaskId, stepId, agendaEventId, receiptId, receiptKey] = values ?? []
+      const matches = [...outboxes.values()].filter(entry => entry.id === receiptId || entry.idempotencyKey === receiptKey)
+      const agenda = [...events.values()].find(event => event.id === agendaEventId)
+      if (!agenda || agenda.sessionId !== sessionId || agenda.turnId !== turnId || agenda.taskId !== rootTaskId
+        || agenda.type !== COGNITIVE_AGENDA_EVENT_TYPE || agenda.actor !== "orchestrator" || agenda.itemId !== null
+        || agenda.correlationId !== stepId || agenda.idempotencyKey !== values?.[8] || agenda.userId !== userId) return { rows: [], rowCount: 0 }
+      return { rows: matches.slice(0, 2).map(entry => ({ ...entry, agendaPayload: agenda.payload })), rowCount: Math.min(matches.length, 2) }
+    }
     if (sql.includes('FROM "agent_outbox"')) {
       const row = [...outboxes.values()].find(entry => entry.idempotencyKey === values?.[0] || entry.id === values?.[1])
       return { rows: row ? [{ ...row }] : [], rowCount: row ? 1 : 0 }
@@ -46,11 +59,11 @@ function fixture() {
       let event: Record<string, unknown>
       if (/VALUES\s*\(\$1,\s*\$2,\s*\$3,\s*NULL,\s*\$4,\s*\$5,\s*\$6,\s*'orchestrator'/.test(sql)) {
         const [id, sessionId, turnId, taskId, eventSequence, type, causationId, idempotencyKey, payload] = values ?? []
-        event = { id, sessionId, turnId, taskId, sequence: eventSequence, type, actor: "orchestrator", itemId: null,
+        event = { id, userId: owner.userId, sessionId, turnId, taskId, sequence: eventSequence, type, actor: "orchestrator", itemId: null,
           correlationId: taskId, causationId, idempotencyKey, payload: JSON.parse(String(payload)) }
       } else {
         const [id, sessionId, turnId, itemId, taskId, eventSequence, type, actor, correlationId, causationId, idempotencyKey, payload] = values ?? []
-        event = { id, sessionId, turnId, itemId, taskId, sequence: eventSequence, type, actor, correlationId, causationId,
+        event = { id, userId: owner.userId, sessionId, turnId, itemId, taskId, sequence: eventSequence, type, actor, correlationId, causationId,
           idempotencyKey, payload: JSON.parse(String(payload)) }
       }
       events.set(String(event.idempotencyKey), event)
@@ -59,13 +72,29 @@ function fixture() {
     if (sql.includes('INSERT INTO "agent_outbox"')) {
       const [id, topic, aggregateId, idempotencyKey, payload] = values?.length === 5
         ? values : [values?.[0], "agent.events", values?.[1], values?.[2], values?.[3]]
-      outboxes.set(String(idempotencyKey), { id, topic, aggregateId, idempotencyKey, payload: JSON.parse(String(payload)) })
+      outboxes.set(String(idempotencyKey), { id, topic, aggregateId, idempotencyKey, payload: JSON.parse(String(payload)),
+        publishedAt: null, attemptCount: 0, lastError: null })
       return { rows: [], rowCount: 1 }
     }
     return { rows: [], rowCount: 1 }
   }), release: vi.fn() }
   const pool = { connect: vi.fn(async () => client) } as unknown as Pick<pg.Pool, "connect">
   return { calls, client, pool, events, outboxes }
+}
+
+const bindingScope = { userId: owner.userId, sessionId: owner.sessionId, turnId: owner.turnId, rootTaskId: owner.rootTaskId, stepId: "step-context" }
+const bindingContext: StepContext = { schemaVersion: "agent-harness.v2", sessionId: bindingScope.sessionId, turnId: bindingScope.turnId,
+  stepId: bindingScope.stepId, inputThroughSequence: 6n, consumedInputIds: ["input-6"], canonicalJson: "{\"goal\":\"A\"}",
+  blocks: [{ id: "goal", layer: "goal", role: "data", trust: "external_untrusted", source: "turn_goal", content: "Find roles" }] }
+function agendaInput(context: StepContext = bindingContext, id = "agenda-event-input"): TurnEngineEventInput {
+  const key = cognitiveAgendaReceiptIdempotencyKey(bindingScope.stepId)
+  if (!key) throw new Error("fixture agenda key should be valid")
+  const payload = buildCognitiveAgendaReceipt({ sessionId: bindingScope.sessionId, turnId: bindingScope.turnId,
+    taskId: bindingScope.rootTaskId, stepId: bindingScope.stepId, inputThroughSequence: context.inputThroughSequence,
+    consumedInputIds: context.consumedInputIds, agenda: buildCognitiveActionAgenda(context) })
+  if (!payload) throw new Error("fixture agenda receipt should be valid")
+  return { owner, id, itemId: null, type: COGNITIVE_AGENDA_EVENT_TYPE, correlationId: bindingScope.stepId, causationId: null,
+    idempotencyKey: `turn:${bindingScope.turnId}:event:${key}`, payload: toRepositoryJson(payload) }
 }
 
 function defaultEventWriter(fake: ReturnType<typeof fixture>, submitted: TurnEngineEventInput[]) {
@@ -183,6 +212,67 @@ describe("TurnEngine event batch chronology", () => {
     const childFake = fixture()
     await appendTurnEngineEventBatch(childFake.pool, [child])
     expect(childFake.calls.some(call => call.sql.includes("pg_advisory_xact_lock"))).toBe(false)
+  })
+})
+
+describe("private agenda context sidecars", () => {
+  it("persists only the scoped digest beside a newly written agenda on the same client", async () => {
+    const fake = fixture(), event = agendaInput(), digest = digestAgendaStepContext(bindingContext, bindingScope)
+    if (!digest) throw new Error("fixture digest should be valid")
+    attachAgendaContextBinding(event, bindingScope, bindingContext)
+    await appendTurnEngineEventBatch(fake.pool, [event])
+    const receiptKey = `agent-step-context-binding:v1:${event.id}`
+    const receipt = fake.outboxes.get(receiptKey)
+    expect(receipt).toMatchObject({ topic: PRIVATE_AGENDA_CONTEXT_OUTBOX_TOPIC, aggregateId: bindingScope.sessionId,
+      id: `agent-outbox-step-context:${event.id}`, payload: { schemaVersion: "agent-harness.step-context-binding.v1", ...bindingScope,
+        agendaEventId: event.id, digest, ownerId: owner.ownerId, leaseVersion: owner.leaseVersion } })
+    expect(JSON.stringify(fake.events.get(event.idempotencyKey)?.payload)).not.toContain(digest)
+    expect(fake.calls.findIndex(call => call.sql.includes('INSERT INTO "agent_events"')))
+      .toBeLessThan(fake.calls.findIndex(call => call.sql.includes('INSERT INTO "agent_outbox"')
+        && call.values?.[1] === PRIVATE_AGENDA_CONTEXT_OUTBOX_TOPIC))
+    expect(await readAgendaContextBinding(fake.client as never, bindingScope, bindingScope.stepId, event.id, digest)).toBe(true)
+  })
+
+  it("keeps unbound agenda events on the existing write path", async () => {
+    const fake = fixture()
+    await appendTurnEngineEventBatch(fake.pool, [agendaInput()])
+    expect(fake.calls.some(call => call.sql.includes(PRIVATE_AGENDA_CONTEXT_OUTBOX_TOPIC))).toBe(false)
+    expect([...fake.outboxes.values()].some(entry => entry.topic === PRIVATE_AGENDA_CONTEXT_OUTBOX_TOPIC)).toBe(false)
+  })
+
+  it("does not backfill a missing sidecar for an already persisted agenda event", async () => {
+    const fake = fixture(), original = agendaInput()
+    await appendTurnEngineEventBatch(fake.pool, [original])
+    const replay = agendaInput(bindingContext, "second-event-id")
+    attachAgendaContextBinding(replay, bindingScope, bindingContext)
+    await expect(appendTurnEngineEventBatch(fake.pool, [replay])).rejects.toThrow("agenda_context_binding_receipt_missing")
+    expect(fake.calls.filter(call => call.sql.includes(PRIVATE_AGENDA_CONTEXT_OUTBOX_TOPIC))).toHaveLength(0)
+  })
+
+  it("rejects a duplicate binding whose current full context digest differs", async () => {
+    const fake = fixture(), first = agendaInput()
+    attachAgendaContextBinding(first, bindingScope, bindingContext)
+    await appendTurnEngineEventBatch(fake.pool, [first])
+    const changedContext = { ...bindingContext, canonicalJson: "{\"goal\":\"B\"}" }
+    const replay = agendaInput(changedContext, "second-event-id")
+    attachAgendaContextBinding(replay, bindingScope, changedContext)
+    await expect(appendTurnEngineEventBatch(fake.pool, [replay])).rejects.toThrow("agenda_context_binding_receipt_missing")
+    expect(fake.outboxes.get(`agent-step-context-binding:v1:${first.id}`)?.payload).toMatchObject({ digest: digestAgendaStepContext(bindingContext, bindingScope) })
+  })
+
+  it("requires exact user, session, turn, root, step, agenda ID, digest, and single receipt", async () => {
+    const fake = fixture(), event = agendaInput(), digest = digestAgendaStepContext(bindingContext, bindingScope)
+    if (!digest) throw new Error("fixture digest should be valid")
+    attachAgendaContextBinding(event, bindingScope, bindingContext)
+    await appendTurnEngineEventBatch(fake.pool, [event])
+    const query = fake.client as never
+    expect(await readAgendaContextBinding(query, { ...bindingScope, userId: "foreign-user" }, bindingScope.stepId, event.id, digest)).toBe(false)
+    expect(await readAgendaContextBinding(query, { ...bindingScope, sessionId: "foreign-session" }, bindingScope.stepId, event.id, digest)).toBe(false)
+    expect(await readAgendaContextBinding(query, { ...bindingScope, turnId: "foreign-turn" }, bindingScope.stepId, event.id, digest)).toBe(false)
+    expect(await readAgendaContextBinding(query, { ...bindingScope, rootTaskId: "foreign-root" }, bindingScope.stepId, event.id, digest)).toBe(false)
+    expect(await readAgendaContextBinding(query, bindingScope, "foreign-step", event.id, digest)).toBe(false)
+    expect(await readAgendaContextBinding(query, bindingScope, bindingScope.stepId, "foreign-agenda", digest)).toBe(false)
+    expect(await readAgendaContextBinding(query, bindingScope, bindingScope.stepId, event.id, "f".repeat(64))).toBe(false)
   })
 })
 
