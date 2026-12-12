@@ -390,6 +390,11 @@ describe("V2 agent event stream", () => {
           ...(type === "agent.plan.discovery_persona_overflow" ? { observedFactCount: 33, rawValue: "PRIVATE_OVERFLOW_VALUE" } : {}),
           ...(type === "agent.plan.root_task_history_session_authorization" ? { snapshotKey: "PRIVATE_HISTORY_AUTHORIZATION_KEY" } : {}),
           ...(type === "agent.plan.root_task_history_memory_snapshot" ? { id: "root-task-history", value: "PRIVATE_ROOT_TASK_HISTORY_VALUE" } : {}),
+          ...(type === "agent.plan.provider_result_unknown_receipt" ? {
+            ownerId: "PRIVATE_UNKNOWN_RECEIPT_OWNER",
+            leaseVersion: 47,
+            receipt: "PRIVATE_UNKNOWN_RESULT_RECEIPT",
+          } : {}),
           ...(type === "agent.plan.root_task_history_search_footprint_snapshot" ? {
             schemaVersion: "agent-harness.v2.root-task-history-search-footprint-snapshot.v1",
             searchFootprints: { roles: ["PRIVATE_SEARCH_FOOTPRINT_ROLE"], locations: ["PRIVATE_SEARCH_FOOTPRINT_LOCATION"], atsSources: ["PRIVATE_SEARCH_FOOTPRINT_SOURCE"] },
@@ -439,8 +444,9 @@ describe("V2 agent event stream", () => {
               privateEvent(BigInt(9), "agent.plan.root_task_history_memory_snapshot", "history-snapshot"),
               privateEvent(BigInt(10), "agent.plan.root_task_history_chronology_witness", "history-chronology"),
               privateEvent(BigInt(11), "agent.plan.root_task_history_search_footprint_snapshot", "history-search-footprint"),
+              privateEvent(BigInt(12), "agent.plan.provider_result_unknown_receipt", "unknown-provider-result"),
               {
-                ...privateEvent(BigInt(12), "agent.plan.denial_checkpoint", "denial-checkpoint"),
+                ...privateEvent(BigInt(13), "agent.plan.denial_checkpoint", "denial-checkpoint"),
                 itemId: null,
                 payload: {
                   schemaVersion: "agent-harness.v2.task-graph-denial-checkpoint.v1",
@@ -450,8 +456,8 @@ describe("V2 agent event stream", () => {
                   verificationDigest: marker,
                 },
               },
-              { ...rejection, sequence: BigInt(13) },
-              { ...visible, sequence: BigInt(14) },
+              { ...rejection, sequence: BigInt(14) },
+              { ...visible, sequence: BigInt(15) },
             ]
     })
     const pubsub = eventRedis()
@@ -485,6 +491,8 @@ describe("V2 agent event stream", () => {
       expect(text).not.toContain("agent.plan.root_task_history_memory_snapshot")
       expect(text).not.toContain("agent.plan.root_task_history_chronology_witness")
       expect(text).not.toContain("agent.plan.root_task_history_search_footprint_snapshot")
+      expect(text).not.toContain("agent.plan.provider_result_unknown_receipt")
+      expect(text).not.toContain("PRIVATE_START_EVENT")
       expect(text).not.toContain('"verificationDigest"')
       expect(text).not.toContain('"graphRevision"')
       expect(text).not.toContain("task-graph-denial-checkpoint.v1")
@@ -494,6 +502,8 @@ describe("V2 agent event stream", () => {
       expect(text).not.toContain("PRIVATE_OVERFLOW_VALUE")
       expect(text).not.toContain("PRIVATE_HISTORY_AUTHORIZATION_KEY")
       expect(text).not.toContain("PRIVATE_ROOT_TASK_HISTORY_VALUE")
+      expect(text).not.toContain("PRIVATE_UNKNOWN_RECEIPT_OWNER")
+      expect(text).not.toContain("PRIVATE_UNKNOWN_RESULT_RECEIPT")
       expect(text).not.toContain("PRIVATE_SEARCH_FOOTPRINT_ROLE")
       expect(text).not.toContain("PRIVATE_SEARCH_FOOTPRINT_LOCATION")
       expect(text).not.toContain("PRIVATE_SEARCH_FOOTPRINT_SOURCE")
@@ -573,6 +583,17 @@ describe("V2 agent event stream", () => {
       payload: { schemaVersion: "agent-harness.v2.root-task-history-chronology-witness.v1", boundary: "turn_start",
         boundaryEventId: "PRIVATE_CHRONOLOGY_BOUNDARY_EVENT", xid8: "90000000000000001" },
     }
+    const privateUnknownResultReceiptEnvelope = {
+      ...privateEnvelope,
+      id: "private-unknown-result-receipt",
+      itemId: null,
+      type: "agent.plan.provider_result_unknown_receipt",
+      payload: {
+        ownerId: "PRIVATE_UNKNOWN_RECEIPT_OWNER",
+        leaseVersion: 47,
+        receipt: "PRIVATE_UNKNOWN_RESULT_RECEIPT",
+      },
+    }
     const visibleEnvelope = {
       schemaVersion: "agent-harness.v2", id: "ordinary-delta-event", sessionId: "session_1",
       turnId: "turn_1", itemId: "ordinary-item", taskId: "ordinary-task", type: "item.snapshot",
@@ -580,6 +601,13 @@ describe("V2 agent event stream", () => {
       idempotencyKey: "ordinary-idempotency", sequence: null,
       payload: { text: "ordinary transient event remains visible" },
       kind: "snapshot", baseRevision: 0, revision: 1,
+    }
+    const similarPublicEnvelope = {
+      ...visibleEnvelope,
+      id: "similar-public-event",
+      type: "agent.plan.provider_result_unknown_receipt.detail",
+      itemId: "similar-item",
+      payload: { text: "similar event remains public" },
     }
     const entry = (streamId: string, envelope: unknown) => [streamId, ["payload", JSON.stringify(envelope)]]
     const disconnect = vi.fn()
@@ -591,7 +619,13 @@ describe("V2 agent event stream", () => {
           entry("7-0", privateRootTaskHistoryAuthorizationEnvelope), entry("8-0", privateRootTaskHistorySnapshotEnvelope),
           entry("9-0", privateRootTaskHistoryChronologyEnvelope),
         ]]])
-        .mockResolvedValueOnce([["agent:session:session_1:deltas", [entry("10-0", visibleEnvelope)]]])
+        .mockResolvedValueOnce([["agent:session:session_1:deltas", [
+          entry("10-0", privateUnknownResultReceiptEnvelope),
+        ]]])
+        .mockResolvedValueOnce([["agent:session:session_1:deltas", [
+          entry("11-0", visibleEnvelope),
+          entry("12-0", similarPublicEnvelope),
+        ]]])
         .mockImplementation(() => new Promise(resolve => {
           if (controller.signal.aborted) return resolve(null)
           controller.signal.addEventListener("abort", () => resolve(null), { once: true })
@@ -605,9 +639,15 @@ describe("V2 agent event stream", () => {
     const reader = stream.getReader()
     try {
       const text = new TextDecoder().decode((await reader.read()).value)
+      const similarText = new TextDecoder().decode((await reader.read()).value)
       expect(text).toContain("event: item.snapshot")
-      expect(text).toContain('"streamId":"10-0"')
+      expect(text).toContain('"streamId":"11-0"')
       expect(text).toContain("ordinary transient event remains visible")
+      expect(similarText).toContain("event: agent.plan.provider_result_unknown_receipt.detail")
+      expect(similarText).toContain("similar event remains public")
+      expect(text + similarText).not.toContain("agent.plan.provider_result_unknown_receipt\n")
+      expect(text + similarText).not.toContain("PRIVATE_UNKNOWN_RECEIPT_OWNER")
+      expect(text + similarText).not.toContain("PRIVATE_UNKNOWN_RESULT_RECEIPT")
       expect(text).not.toContain("native_verification.")
       expect(text).not.toContain("agent.plan.reconciliation")
       expect(text).not.toContain("agent.plan.clarification")
@@ -645,7 +685,14 @@ describe("V2 agent event stream", () => {
         1, "COUNT", "64", "BLOCK", "1", "STREAMS", "agent:session:session_1:deltas", "$",
       )
       expect(connection.xread).toHaveBeenNthCalledWith(
-        2, "COUNT", "64", "BLOCK", "1", "STREAMS", "agent:session:session_1:deltas", "8-0",
+        2, "COUNT", "64", "BLOCK", "1", "STREAMS", "agent:session:session_1:deltas", "9-0",
+      )
+      expect(connection.xread).toHaveBeenNthCalledWith(
+        3, "COUNT", "64", "BLOCK", "1", "STREAMS", "agent:session:session_1:deltas", "10-0",
+      )
+      await waitFor(() => vi.mocked(connection.xread).mock.calls.length >= 4)
+      expect(connection.xread).toHaveBeenNthCalledWith(
+        4, "COUNT", "64", "BLOCK", "1", "STREAMS", "agent:session:session_1:deltas", "12-0",
       )
     } finally {
       controller.abort()
