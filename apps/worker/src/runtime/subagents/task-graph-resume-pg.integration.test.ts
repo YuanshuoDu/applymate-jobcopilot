@@ -31121,8 +31121,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     const finalResponse = record(JSON.parse(completion.rows[0]?.finalResponse ?? "null"))
     expect(finalResponse).toMatchObject({ schemaVersion: "agent-harness.v2.final", completed: true, terminalReason: "goal_satisfied" })
     expect(finalResponse?.response).toContain("Search results: 1 unique job reported")
-    const persistedRepair = await pool!.query<{ status: string; result: unknown }>(
-      `SELECT task."status", task."result" FROM "sub_agent_tasks" AS task
+    const persistedRepair = await pool!.query<{ status: string; attemptCount: number; result: unknown }>(
+      `SELECT task."status", task."attemptCount", task."result" FROM "sub_agent_tasks" AS task
        JOIN "agent_sessions" AS session ON session."id" = task."sessionId"
        JOIN "agent_turns" AS turn ON turn."id" = task."turnId" AND turn."sessionId" = task."sessionId"
        WHERE task."id" = $1 AND task."sessionId" = $2 AND task."turnId" = $3
@@ -31141,5 +31141,26 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       repairNodeKey: "scout-repair", repairTaskId: repairTask, verifierVersion: TASK_GRAPH_VERIFIER_VERSION,
       evidenceDigest: repairReport?.evidenceDigest,
     })
+    const discoveryAttempt = record(repairResult?.discoveryAttempt)
+    expect(Boolean(discoveryAttempt) && discoveryAttempt?.attemptCount === persistedRepair.rows[0]?.attemptCount).toBe(true)
+
+    const graphScope = { userId: value.userId, sessionId: value.sessionId, turnId: value.turnId,
+      rootTaskId, parentTaskId: rootTaskId }
+    const current = currentTaskGraph(await loadTaskGraph(pool!, graphScope, false))
+    expect(current.nodes.map(node => node.key)).toEqual(["scout", "scout-repair"])
+    expect(current.nodes[0]).toMatchObject({ taskId: initialTaskId, status: "failed" })
+    const currentRepair = current.nodes[1]!
+    expect(currentRepair).toMatchObject({
+      taskId: repairTask, status: "completed",
+      repairOf: { graphRootTaskId: rootTaskId, nodeKey: "scout", taskId: initialTaskId, criterionIds: ["candidate-count"] },
+      verificationReport: { status: "passed", reasonCode: "criteria_met", evidenceDigest: repairReport?.evidenceDigest },
+      repairReceipt: { graphRootTaskId: rootTaskId, targetNodeKey: "scout", targetTaskId: initialTaskId,
+        criterionIds: ["candidate-count"], repairNodeKey: "scout-repair", repairTaskId: repairTask,
+        verifierVersion: TASK_GRAPH_VERIFIER_VERSION, evidenceDigest: repairReport?.evidenceDigest },
+      resultProjection: { availability: "available", role: "scout", status: "completed", candidateCount: 1,
+        evidenceCount: 1, candidates: [{ jobId, source: "greenhouse", evidenceKinds: ["job"] }] },
+    })
+    expect(currentRepair).not.toHaveProperty("discoveryAttemptHealth")
+    expect(currentRepair).not.toHaveProperty("discoveryQueryFootprint")
   }, 120_000)
 })
