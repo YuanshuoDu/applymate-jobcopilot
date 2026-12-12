@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest"
 import type { RepositoryJsonValue } from "@jobcopilot/agent-protocol"
 import type pg from "pg"
 import { appendChildWaitSourceLifecycleEventBatch, appendTurnEngineEventBatch } from "./turn-engine-event-batch.js"
+import type { ObjectiveHistoryBuildIntentMode } from "./objective-history-owner-build-intent.js"
 import { TurnExecutionEventWriter } from "./turn-execution-events.js"
 import { safeSubagentWaitJson, waitResult } from "../subagents/durable-subagent-wait-store.js"
 import { projectWaitCallEventContent } from "./turn-execution-wait-event-projection.js"
@@ -155,6 +156,20 @@ describe("TurnEngine event batch chronology", () => {
     await appendTurnEngineEventBatch(fake.pool, [input])
     expect(fake.calls.filter(call => call.sql.includes('INSERT INTO "agent_events"'))).toHaveLength(2)
     expect(fake.calls.at(-1)?.sql).toBe("COMMIT")
+  })
+
+  it("preserves the native start and witness without consent or staging for an unsupported runtime mode", async () => {
+    const fake = fixture()
+    const unsupported = "explicit-v4" as unknown as ObjectiveHistoryBuildIntentMode
+    await expect(appendTurnEngineEventBatch(fake.pool, [input], undefined, unsupported)).resolves.toEqual([{ id: input.id }])
+
+    const witnessKey = `root-task-history-chronology-witness:turn_start:${input.id}:v1`
+    expect(fake.events.get(input.idempotencyKey)).toMatchObject({ id: input.id, type: "turn.started" })
+    expect(fake.events.get(witnessKey)).toMatchObject({ causationId: input.id,
+      payload: { boundary: "turn_start", boundaryEventId: input.id } })
+    expect(fake.calls.some(call => call.sql.includes("applymate:agent-task-history-memory:"))).toBe(false)
+    expect(fake.outboxes.size).toBe(2)
+    expect([...fake.outboxes.values()].every(row => row.topic === "agent.events")).toBe(true)
   })
 
   it("does not record an unrelated or child start as a root chronology boundary", async () => {
