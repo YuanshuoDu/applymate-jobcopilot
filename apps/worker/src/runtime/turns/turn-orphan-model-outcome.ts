@@ -145,7 +145,9 @@ function validResult(value: unknown): value is OrphanModelStepResult {
   if (Object.hasOwn(value, "planSchemaRejection") && !rejected) return false
   if (value.finishReason === "stop" && value.toolCalls.length > 0) return false
   if (value.finishReason === "tool_calls" && value.toolCalls.length === 0 && !rejected) return false
-  return !rejected || value.text === "" && value.reasoningSummary === "" && value.toolCalls.length === 0 && value.continuation === null
+  if (!rejected) return true
+  return value.finishReason === "tool_calls" && value.text === "" && value.reasoningSummary === ""
+    && value.toolCalls.length === 0 && value.continuation === null
 }
 
 function validContinuation(value: unknown): boolean {

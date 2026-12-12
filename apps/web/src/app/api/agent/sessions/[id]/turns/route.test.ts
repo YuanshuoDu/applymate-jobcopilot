@@ -236,6 +236,60 @@ describe("agent turns query API", () => {
     expect(mocks.dbTurnFindFirst).not.toHaveBeenCalled()
   })
 
+  it("projects a running Root only for the exact canonical user Objective intent", async () => {
+    const active = {
+      ...turn("objective_turn", 2, "in_progress", "Find current roles"), completedAt: null,
+      executionMode: "canonical_task_graph", rootTaskId: "objective_root",
+      input: { goal: "Find current roles", intent: { kind: "objective_task_graph_execution", version: 1 },
+        privateQuestion: "PRIVATE_QUESTION", proof: "PRIVATE_PROOF", modelOutput: "PRIVATE_MODEL_OUTPUT" },
+    }
+    mocks.turnFindMany.mockResolvedValueOnce([turn("old_turn", 1)])
+    mocks.turnFindFirst.mockResolvedValueOnce(active)
+
+    const response = await GET(request("?limit=1") as never, params)
+    const body = await response.json()
+
+    expect(body.turns).toMatchObject([{ id: "old_turn" }])
+    expect(body.projection.currentRunningRootTarget).toEqual({
+      turn: expect.objectContaining({ id: "objective_turn", sessionId: "session_1", source: "user",
+        status: "in_progress", revision: 2, completedAt: null }),
+      rootTaskId: "objective_root",
+    })
+    expect(body.projection).not.toHaveProperty("currentRootWaitTarget")
+    expect(JSON.stringify(body)).not.toMatch(/PRIVATE_QUESTION|PRIVATE_PROOF|PRIVATE_MODEL_OUTPUT|proof|modelOutput/)
+    expect(mocks.turnFindFirst).toHaveBeenCalledTimes(1)
+    expect(mocks.dbTurnFindFirst).not.toHaveBeenCalled()
+    expect(mocks.transaction.mock.calls[0]?.[1]).toMatchObject({ isolationLevel: "RepeatableRead" })
+  })
+
+  it.each([
+    { source: "automation" },
+    { executionMode: "legacy" },
+    { status: "queued" },
+    { input: { goal: "Find roles", intent: { kind: "objective_task_graph_execution", version: 2 } } },
+    { input: { goal: "Find roles", intent: { kind: "objective_task_graph_execution", version: 1, extra: true } } },
+    { input: { goal: "  ", intent: { kind: "objective_task_graph_execution", version: 1 } } },
+    { rootTaskId: null },
+    { rootTaskId: "bad\u0000root" },
+    { rootTaskId: "x".repeat(129) },
+    { completedAt: new Date("2026-08-31T02:00:00.000Z") },
+  ])("omits the running Root target for noncanonical, malformed, or non-running state: %j", async overrides => {
+    const active = {
+      ...turn("objective_turn", 2, "in_progress", "Find current roles"), completedAt: null,
+      executionMode: "canonical_task_graph", rootTaskId: "objective_root",
+      input: { goal: "Find current roles", intent: { kind: "objective_task_graph_execution", version: 1 } },
+      ...overrides,
+    }
+    mocks.turnFindFirst.mockResolvedValueOnce(active)
+
+    const response = await GET(request() as never, params)
+    const body = await response.json()
+
+    expect(body.projection).not.toHaveProperty("currentRunningRootTarget")
+    expect(mocks.turnFindFirst).toHaveBeenCalledTimes(1)
+    expect(mocks.dbTurnFindFirst).not.toHaveBeenCalled()
+  })
+
   it.each([
     { status: "in_progress", rootTaskId: "root_current" },
     { status: "waiting_for_approval", rootTaskId: "root_current" },
