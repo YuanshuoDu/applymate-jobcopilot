@@ -31,7 +31,7 @@ export type TurnEngineItem = {
 }
 /** Private Scout jobs.get proof carried only to the result-item database write. */
 export type JobSourceProofCompletion = Readonly<{
-  readonly schemaVersion: "agent-harness.v2.scout-job-source-proof.v1"
+  readonly schemaVersion: "agent-harness.v2.scout-job-source-proof.v1" | "agent-harness.v2.analyst-job-source-proof.v1"
   readonly jobId: string
   readonly materialDigest: string
   readonly callItemId: string

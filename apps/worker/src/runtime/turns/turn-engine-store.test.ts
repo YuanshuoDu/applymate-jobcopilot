@@ -10,6 +10,13 @@ import * as preAgenda from "./turn-committed-agenda-resume.js"
 import * as retiredAgenda from "./turn-retired-agenda-resume.js"
 import * as eventBatch from "./turn-engine-event-batch.js"
 import * as agendaContext from "./turn-agenda-context-binding.js"
+import * as productionFlags from "../production-agent-flags.js"
+import { ANALYST_JOB_SOURCE_PROOF_SCHEMA } from "../tools/job-source-proof.js"
+
+const objectiveWavesFlagAvailable = Object.prototype.hasOwnProperty.call(productionFlags.resolveProductionAgentFlags({
+  ENABLE_AGENT_TASK_GRAPH_PLANNING: "1", ENABLE_AGENT_CHILD_EXECUTION: "1", ENABLE_AGENT_WAIT_RESOLVER: "1",
+  ENABLE_AGENT_OBJECTIVE_TAILOR_WAVES: "1",
+}), "objectiveTailorWavesEnabled")
 
 const { updateRootObjectiveHistoryProjectionMock, cleanupFailedRootTaskGraphMock } = vi.hoisted(() => ({
   updateRootObjectiveHistoryProjectionMock: vi.fn(async () => true), cleanupFailedRootTaskGraphMock: vi.fn(async () => undefined),
@@ -1138,12 +1145,25 @@ describe("TurnEngine private Scout source proof writes", () => {
     phase: null, content: { toolCallId: "call-1", output: { job: { id: proof.jobId } }, errorCode: null },
     startedAt: now, completedAt: now, now, jobSourceProof: proof }
 
-  function proofUpdateFixture(options: { enabled: boolean; sourceEligible?: boolean; updateEligible?: boolean; insertFails?: boolean }) {
+  function analystScopeRow(patch: Record<string, unknown> = {}) {
+    return { source: "user", executionMode: "canonical_task_graph",
+      input: { intent: { kind: "objective_task_graph_execution", version: 1 } },
+      budgetSnapshot: { limits: { maxSteps: 96 }, objectiveTailorProfile: "agent-harness.v2.objective-tailor-execution-budget.v1" },
+      role: "analyst", taskType: "job_analysis", expectedOutputSchema: { schemaVersion: "agent-harness.v2.subagent.result", role: "analyst" },
+      parentTaskId: null, rootRole: "orchestrator", rootTaskType: "root", rootTaskRootId: childOwner.rootTaskId, rootStatus: "running",
+      resultType: "tool_result", resultContent: updateInput.content,
+      callContent: { toolCallId: "call-1", toolName: "jobs.get", toolVersion: "1", status: "completed", errorCode: null, input: { jobId: proof.jobId } },
+      ...patch }
+  }
+
+  function proofUpdateFixture(options: { enabled: boolean; sourceEligible?: boolean; updateEligible?: boolean; insertFails?: boolean;
+    analystScope?: Record<string, unknown> }) {
     const calls: Array<{ sql: string; values?: readonly unknown[] }> = []
     const client = { query: vi.fn(async (sql: string, values?: readonly unknown[]) => {
       calls.push({ sql, values })
       if (["BEGIN", "COMMIT", "ROLLBACK"].includes(sql) || sql.includes("set_config")) return { rows: [], rowCount: 1 }
       if (sql.includes('FROM "agent_sessions"')) return { rows: [{ id: childOwner.sessionId }], rowCount: 1 }
+      if (sql.includes('AS "resultType"')) return { rows: [options.analystScope ?? analystScopeRow()], rowCount: 1 }
       if (sql.includes('SELECT turn."id"')) return { rows: [{ id: childOwner.turnId }], rowCount: 1 }
       if (sql.includes('SELECT item."id"')) return { rows: [{ id: updateInput.itemId }], rowCount: 1 }
       if (sql.includes("SELECT step.")) return options.sourceEligible === false
@@ -1207,5 +1227,111 @@ describe("TurnEngine private Scout source proof writes", () => {
     await expect(f.store.updateItem(updateInput)).rejects.toMatchObject({ name: "TurnEnginePersistenceConflict" })
     expect(f.calls.some(call => call.sql.includes('INSERT INTO "agent_tool_source_proofs"'))).toBe(false)
     expect(f.calls.at(-1)?.sql).toBe("ROLLBACK")
+  })
+
+  it("keeps Analyst proof writes separate from the Scout write opt-in and requires the Objective waves flag", async () => {
+    const analystProof = { ...proof, schemaVersion: ANALYST_JOB_SOURCE_PROOF_SCHEMA }
+    const analystInput = { ...updateInput, jobSourceProof: analystProof }
+    const disabled = proofUpdateFixture({ enabled: true })
+    await expect(disabled.store.updateItem(analystInput)).rejects.toMatchObject({ name: "TurnEnginePersistenceConflict" })
+    expect(disabled.calls.some(call => call.sql.includes("agent_tool_source_proofs"))).toBe(false)
+
+    const currentFlags = productionFlags.resolveProductionAgentFlags()
+    const wavesSpy = vi.spyOn(productionFlags, "resolveProductionAgentFlags")
+      .mockReturnValue({ ...currentFlags, objectiveTailorWavesEnabled: true } as unknown as ReturnType<typeof productionFlags.resolveProductionAgentFlags>)
+    try {
+      const enabled = proofUpdateFixture({ enabled: false })
+      await expect(enabled.store.updateItem(analystInput)).resolves.toEqual({ id: updateInput.itemId, revision: 1 })
+      const source = enabled.calls.find(call => call.sql.includes("SELECT step."))
+      const insert = enabled.calls.find(call => call.sql.includes('INSERT INTO "agent_tool_source_proofs"'))
+      expect(source?.sql).toContain("objective-tailor-execution-budget.v1")
+      expect(insert?.values).toContain(ANALYST_JOB_SOURCE_PROOF_SCHEMA)
+      expect(enabled.calls.find(call => call.sql.includes('AS "resultType"'))?.values)
+        .toEqual([childOwner.userId, childOwner.sessionId, childOwner.turnId, childOwner.rootTaskId, childOwner.taskId, updateInput.itemId, true])
+      expect(enabled.calls.at(-1)?.sql).toBe("COMMIT")
+    } finally { wavesSpy.mockRestore() }
+  })
+
+  it("keeps V1 and scheduled Analyst jobs.get results ordinary when the global waves gate is on", async () => {
+    const currentFlags = productionFlags.resolveProductionAgentFlags()
+    const wavesSpy = vi.spyOn(productionFlags, "resolveProductionAgentFlags")
+      .mockReturnValue({ ...currentFlags, objectiveTailorWavesEnabled: true } as unknown as ReturnType<typeof productionFlags.resolveProductionAgentFlags>)
+    try {
+      for (const scope of [
+        analystScopeRow({ budgetSnapshot: { limits: { maxSteps: 96 } } }),
+        analystScopeRow({ source: "automation", executionMode: null, budgetSnapshot: {} }),
+      ]) {
+        const fixture = proofUpdateFixture({ enabled: false, analystScope: scope })
+        await expect(fixture.store.updateItem({ ...updateInput, jobSourceProof: { ...proof, schemaVersion: ANALYST_JOB_SOURCE_PROOF_SCHEMA } }))
+          .resolves.toEqual({ id: updateInput.itemId, revision: 1 })
+        expect(fixture.calls.some(call => call.sql.includes('INSERT INTO "agent_tool_source_proofs"'))).toBe(false)
+      }
+    } finally { wavesSpy.mockRestore() }
+  })
+
+  it("does not run Objective scope lookup for ordinary completed items or reject Scout results", async () => {
+    const currentFlags = productionFlags.resolveProductionAgentFlags()
+    const wavesSpy = vi.spyOn(productionFlags, "resolveProductionAgentFlags")
+      .mockReturnValue({ ...currentFlags, objectiveTailorWavesEnabled: true } as unknown as ReturnType<typeof productionFlags.resolveProductionAgentFlags>)
+    try {
+      const ordinary = proofUpdateFixture({ enabled: false })
+      await expect(ordinary.store.updateItem({ ...updateInput, content: { text: "completed" } }))
+        .resolves.toEqual({ id: updateInput.itemId, revision: 1 })
+      expect(ordinary.calls.some(call => call.sql.includes('AS "resultType"'))).toBe(false)
+
+      const scout = proofUpdateFixture({ enabled: false, analystScope: analystScopeRow({ role: "scout", taskType: "research",
+        expectedOutputSchema: { schemaVersion: "agent-harness.v2.subagent.result", role: "scout" } }) })
+      await expect(scout.store.updateItem({ ...updateInput, jobSourceProof: undefined }))
+        .resolves.toEqual({ id: updateInput.itemId, revision: 1 })
+      expect(scout.calls.some(call => call.sql.includes("LIMIT 2"))).toBe(true)
+      expect(scout.calls.some(call => call.sql.includes('INSERT INTO "agent_tool_source_proofs"'))).toBe(false)
+    } finally { wavesSpy.mockRestore() }
+  })
+
+  it("fails closed for a qualified Objective jobs.get with missing proof or a mismatched Analyst task", async () => {
+    const currentFlags = productionFlags.resolveProductionAgentFlags()
+    const wavesSpy = vi.spyOn(productionFlags, "resolveProductionAgentFlags")
+      .mockReturnValue({ ...currentFlags, objectiveTailorWavesEnabled: true } as unknown as ReturnType<typeof productionFlags.resolveProductionAgentFlags>)
+    try {
+      const missing = proofUpdateFixture({ enabled: false })
+      const { jobSourceProof: _proof, ...withoutProof } = updateInput
+      await expect(missing.store.updateItem(withoutProof)).rejects.toMatchObject({ name: "TurnEnginePersistenceConflict" })
+      expect(missing.calls.some(call => call.sql.includes('UPDATE "agent_items"'))).toBe(false)
+      expect(missing.calls.at(-1)?.sql).toBe("ROLLBACK")
+
+      const wrongTask = proofUpdateFixture({ enabled: false, analystScope: analystScopeRow({ taskType: "research" }) })
+      await expect(wrongTask.store.updateItem({ ...updateInput, jobSourceProof: { ...proof, schemaVersion: ANALYST_JOB_SOURCE_PROOF_SCHEMA } }))
+        .rejects.toMatchObject({ name: "TurnEnginePersistenceConflict" })
+      expect(wrongTask.calls.some(call => call.sql.includes('UPDATE "agent_items"'))).toBe(false)
+    } finally { wavesSpy.mockRestore() }
+  })
+
+  it("does not silently downgrade an unknown source proof schema", async () => {
+    const fixture = proofUpdateFixture({ enabled: false })
+    const unknownProof = { ...proof, schemaVersion: "agent-harness.v2.unknown-job-source-proof.v1" } as never
+    await expect(fixture.store.updateItem({ ...updateInput, jobSourceProof: unknownProof }))
+      .rejects.toMatchObject({ name: "TurnEnginePersistenceConflict" })
+    expect(fixture.calls.some(call => call.sql.includes('UPDATE "agent_items"'))).toBe(false)
+  })
+
+  it.skipIf(!objectiveWavesFlagAvailable)("uses the real server Objective waves environment gate, not Turn input", async () => {
+    const featureKeys = ["ENABLE_AGENT_TASK_GRAPH_PLANNING", "ENABLE_AGENT_CHILD_EXECUTION", "ENABLE_AGENT_WAIT_RESOLVER",
+      "ENABLE_AGENT_OBJECTIVE_TAILOR_WAVES"] as const
+    const previous = featureKeys.map(key => process.env[key])
+    featureKeys.forEach(key => { process.env[key] = "1" })
+    try {
+      const f = proofUpdateFixture({ enabled: false })
+      await expect(f.store.updateItem({ ...updateInput, jobSourceProof: { ...proof, schemaVersion: ANALYST_JOB_SOURCE_PROOF_SCHEMA } }))
+        .resolves.toEqual({ id: updateInput.itemId, revision: 1 })
+      expect(f.calls.find(call => call.sql.includes("SELECT step."))?.sql)
+        .toContain("objective_task_graph_execution")
+      expect(f.calls.some(call => call.sql.includes('INSERT INTO "agent_tool_source_proofs"'))).toBe(true)
+    } finally {
+      featureKeys.forEach((key, index) => {
+        const value = previous[index]
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      })
+    }
   })
 })

@@ -5,6 +5,7 @@ import { canonicalTaskGraphJson } from "../subagents/task-graph-snapshot.js"
 import { isCanonicalJobId } from "./job-read-output-redaction.js"
 
 export const SCOUT_JOB_SOURCE_PROOF_SCHEMA = "agent-harness.v2.scout-job-source-proof.v1" as const
+export const ANALYST_JOB_SOURCE_PROOF_SCHEMA = "agent-harness.v2.analyst-job-source-proof.v1" as const
 const JOB_KEYS = ["company", "description", "id", "keywords", "location", "role", "salary", "score", "source", "status", "url"] as const
 
 export type ScoutJobSourceProofDraft = Readonly<{
@@ -121,18 +122,32 @@ function validJobRecord(value: unknown): Record<string, unknown> | null {
   return row
 }
 
-/** Hashes the exact stable source fields used by the scheduled Draft material projection, before redaction. */
-export function jobSourceMaterialDigest(value: unknown): string | null {
+function stableJobMaterial(value: unknown): Record<string, unknown> | null {
   const row = validJobRecord(value)
   if (!row) return null
-  const material = {
+  return {
     id: row.id, company: row.company, description: row.description, keywords: row.keywords,
     location: row.location, role: row.role, salary: row.salary, source: row.source, url: row.url,
   }
+}
+
+function materialDigest(schemaVersion: string, value: unknown): string | null {
+  const material = stableJobMaterial(value)
+  if (!material) return null
   try {
     const encoded = canonicalTaskGraphJson(material)
-    return createHash("sha256").update(`${SCOUT_JOB_SOURCE_PROOF_SCHEMA}\0${encoded}`, "utf8").digest("hex")
+    return createHash("sha256").update(`${schemaVersion}\0${encoded}`, "utf8").digest("hex")
   } catch { return null }
+}
+
+/** Hashes the exact stable source fields used by the scheduled Draft material projection, before redaction. */
+export function jobSourceMaterialDigest(value: unknown): string | null {
+  return materialDigest(SCOUT_JOB_SOURCE_PROOF_SCHEMA, value)
+}
+
+/** Hashes the same nine raw Job fields under the distinct Objective Analyst proof domain. */
+export function analystJobSourceMaterialDigest(value: unknown): string | null {
+  return materialDigest(ANALYST_JOB_SOURCE_PROOF_SCHEMA, value)
 }
 
 /** Remember only the request Job ID from the exact runtime-owned Scout jobs.get call object. */
