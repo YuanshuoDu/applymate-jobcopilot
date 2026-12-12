@@ -6,7 +6,7 @@ import type { LeasePool, TurnJobPayload } from "./lease.js"
 import { claimTurnLease, claimTurnLeaseForDispatch, TurnLeaseError } from "./lease.js"
 import { dispatchPendingTurnOutbox, reclaimExpiredTurns } from "./recovery-scanner.js"
 import { ensureQueuedTurnDispatches } from "./recovery-scanner-queue-repair.js"
-import { TURN_DISPATCH_TOPIC, turnDispatchKey, turnJobId, type TurnDispatchQueue } from "./recovery-scanner-common.js"
+import { TURN_DISPATCH_LINEAGE_ERROR, TURN_DISPATCH_TOPIC, turnDispatchKey, turnJobId, type TurnDispatchQueue } from "./recovery-scanner-common.js"
 import { persistTurnDispatch } from "./recovery-scanner-storage.js"
 
 function disposableTestUrl(): string | null {
@@ -292,6 +292,37 @@ describeWithPostgres("Turn dispatch and claim lock order on disposable PostgreSQ
       if (result.rows.length !== 1) throw new Error("generation_witness_row_missing")
       return result.rows[0]!
     }
+  }, 20_000)
+
+  it("does not admit a quarantined published generation or mutate the queued Turn/outbox", async () => {
+    const sessionId = `quarantine-session-${randomUUID()}`
+    const turnId = `quarantine-turn-${randomUUID()}`
+    const userId = `quarantine-user-${randomUUID()}`
+    const payload: TurnJobPayload = { turnId, sessionId, ownerId: "quarantined-owner" }
+    const dispatchId = `quarantine-dispatch-${randomUUID()}`
+    await pool.query(`INSERT INTO "${schema}"."agent_sessions" ("id", "userId", "status") VALUES ($1, $2, 'running')`, [sessionId, userId])
+    await pool.query(`INSERT INTO "${schema}"."agent_turns" ("id", "sessionId", "userId", "source", "executionMode") VALUES ($1, $2, $3, 'user', NULL)`, [turnId, sessionId, userId])
+    await pool.query(
+      `INSERT INTO "${schema}"."agent_outbox" ("id", "topic", "aggregateId", "idempotencyKey", "payload", "publishedAt", "lastError", "attemptCount")
+       VALUES ($1, $2, $3, $4, $5::jsonb, now(), $6, 1)`,
+      [dispatchId, TURN_DISPATCH_TOPIC, sessionId, turnDispatchKey(turnId), JSON.stringify(payload), TURN_DISPATCH_LINEAGE_ERROR],
+    )
+
+    await expect(claimTurnLeaseForDispatch(scopedPool(`quarantine_${randomUUID().slice(0, 8)}`), payload, 0))
+      .rejects.toMatchObject({ code: "lease_not_available" })
+
+    const result = await pool.query<{ status: string; leaseOwnerId: string | null; attemptCount: number; publishedAt: string | null; lastError: string | null }>(
+      `SELECT turn."status", turn."leaseOwnerId", dispatch."attemptCount", dispatch."publishedAt"::text AS "publishedAt", dispatch."lastError"
+       FROM "${schema}"."agent_turns" AS turn
+       JOIN "${schema}"."agent_outbox" AS dispatch ON dispatch."aggregateId" = turn."sessionId"
+         AND dispatch."topic" = $2 AND dispatch."idempotencyKey" = $3
+       WHERE turn."id" = $1 AND dispatch."id" = $4`,
+      [turnId, TURN_DISPATCH_TOPIC, turnDispatchKey(turnId), dispatchId],
+    )
+    expect(result.rows).toEqual([{
+      status: "queued", leaseOwnerId: null, attemptCount: 1,
+      publishedAt: expect.any(String), lastError: TURN_DISPATCH_LINEAGE_ERROR,
+    }])
   }, 20_000)
 
   it("re-arms a published queued Turn behind the Session-first dispatch lock without taking the Turn lock first", async () => {

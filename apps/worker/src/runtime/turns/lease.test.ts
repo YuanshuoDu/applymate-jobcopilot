@@ -159,7 +159,7 @@ describe("database Turn lease", () => {
 
   it("locks the exact outbox generation before the lease and acknowledges pending direct dispatch in that transaction", async () => {
     const dispatch = {
-      id: "dispatch_1", aggregateId: payload.sessionId, payload, attemptCount: 0, publishedAt: null,
+      id: "dispatch_1", aggregateId: payload.sessionId, payload, attemptCount: 0, publishedAt: null, lastError: null,
     }
     const fake = fakePool([row], "running", "user_1", undefined, { row: dispatch })
     const result = await claimTurnLeaseForDispatch(fake.pool as never, payload, 0, now)
@@ -178,8 +178,9 @@ describe("database Turn lease", () => {
   })
 
   it.each([
-    ["stale pending generation", { id: "dispatch_1", aggregateId: payload.sessionId, payload, attemptCount: 3, publishedAt: null }, 2],
-    ["payload owner mismatch", { id: "dispatch_1", aggregateId: payload.sessionId, payload: { ...payload, ownerId: "replacement" }, attemptCount: 0, publishedAt: null }, 0],
+    ["stale pending generation", { id: "dispatch_1", aggregateId: payload.sessionId, payload, attemptCount: 3, publishedAt: null, lastError: null }, 2],
+    ["payload owner mismatch", { id: "dispatch_1", aggregateId: payload.sessionId, payload: { ...payload, ownerId: "replacement" }, attemptCount: 0, publishedAt: null, lastError: null }, 0],
+    ["terminally quarantined published generation", { id: "dispatch_1", aggregateId: payload.sessionId, payload, attemptCount: 1, publishedAt: now, lastError: "turn_dispatch_lineage_mismatch" }, 0],
   ])("rejects %s before changing the Turn", async (_label, dispatch, generation) => {
     const fake = fakePool([row], "running", "user_1", undefined, { row })
     await expect(claimTurnLeaseForDispatch(fake.pool as never, payload, generation, now))

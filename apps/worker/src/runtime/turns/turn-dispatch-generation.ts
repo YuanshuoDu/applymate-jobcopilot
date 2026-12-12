@@ -9,6 +9,7 @@ export type LockedTurnDispatch = {
   payload: unknown
   attemptCount: number
   publishedAt: Date | string | null
+  lastError: string | null
 }
 
 /** Reads the Bull delivery generation without treating it as authorization. */
@@ -30,7 +31,8 @@ export async function lockCurrentTurnDispatch(
   generation: number,
 ): Promise<LockedTurnDispatch | null> {
   const result = await client.query<LockedTurnDispatch>(
-    `SELECT dispatch."id", dispatch."aggregateId", dispatch."payload", dispatch."attemptCount", dispatch."publishedAt"
+    `SELECT dispatch."id", dispatch."aggregateId", dispatch."payload", dispatch."attemptCount",
+            dispatch."publishedAt", dispatch."lastError"
      FROM "agent_outbox" AS dispatch
      WHERE dispatch."topic" = $1 AND dispatch."idempotencyKey" = $2 AND dispatch."aggregateId" = $3
        AND dispatch."payload" = $4::jsonb
@@ -42,6 +44,8 @@ export async function lockCurrentTurnDispatch(
     || !Number.isSafeInteger(row.attemptCount) || row.attemptCount < 0) {
     return null
   }
+  // A published row with an error is terminal quarantine, not a successful publish.
+  if (row.publishedAt !== null && row.lastError !== null) return null
   const currentGeneration = row.publishedAt === null ? row.attemptCount : Math.max(0, row.attemptCount - 1)
   if (generation !== currentGeneration) return null
   return row

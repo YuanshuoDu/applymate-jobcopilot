@@ -407,6 +407,7 @@ function durableCompositionPool(input: {
         if (!item) return response<T>([], 0)
         item.publishedAt = new Date(input.now)
         item.attemptCount = Number(item.attemptCount ?? 0) + 1
+        item.lastError = null
         return response<T>([], 1)
       }
       if (sql.includes('UPDATE "agent_outbox"')) {
@@ -488,10 +489,10 @@ function durableCompositionPool(input: {
         const payload = JSON.parse(String(params[payloadIndex])) as DurableCompositionRow
         const existingIndex = state.outbox.findIndex(item => String(item.idempotencyKey) === idempotencyKey)
         if (existingIndex >= 0) {
-          if (topic === "agent.turn.dispatch" && sql.includes('SET "payload" = EXCLUDED."payload"')) state.outbox[existingIndex] = { ...state.outbox[existingIndex], payload, publishedAt: null, attemptCount: Number(state.outbox[existingIndex]?.attemptCount ?? 0) + 1 }
+          if (topic === "agent.turn.dispatch" && sql.includes('SET "payload" = EXCLUDED."payload"')) state.outbox[existingIndex] = { ...state.outbox[existingIndex], payload, publishedAt: null, lastError: null, attemptCount: Number(state.outbox[existingIndex]?.attemptCount ?? 0) + 1 }
           return response<T>([], sql.includes("DO UPDATE") ? 1 : 0)
         }
-        state.outbox.push({ id: String(params[0]), topic, aggregateId, idempotencyKey, payload, publishedAt: null, attemptCount: 0 })
+        state.outbox.push({ id: String(params[0]), topic, aggregateId, idempotencyKey, payload, publishedAt: null, lastError: null, attemptCount: 0 })
         return response<T>([], 1)
       }
 
@@ -1064,7 +1065,7 @@ describe("production Worker bootstrap", () => {
     durableFixture.state.turn.leaseVersion = 0
     durableFixture.state.turn.leaseStartedAt = null
     durableFixture.state.turn.leaseExpiresAt = null
-    durableFixture.state.outbox.push({ id: "dispatch-initial", topic: "agent.turn.dispatch", aggregateId: "session_fixture", idempotencyKey: "turn-dispatch:turn_fixture", payload: { turnId: "turn_fixture", sessionId: "session_fixture", ownerId: "worker_fixture" }, publishedAt: null, attemptCount: 0 })
+    durableFixture.state.outbox.push({ id: "dispatch-initial", topic: "agent.turn.dispatch", aggregateId: "session_fixture", idempotencyKey: "turn-dispatch:turn_fixture", payload: { turnId: "turn_fixture", sessionId: "session_fixture", ownerId: "worker_fixture" }, publishedAt: null, lastError: null, attemptCount: 0 })
     const durableWait = createPgDurableWaitPort(durableFixture.pool as never)
     let bootstrappedChildExecutor: ((input: { lease: SubagentLease }) => Promise<SubagentExecutionResult>) | undefined
     let waitCalls = 0

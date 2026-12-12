@@ -5,10 +5,20 @@ import { dispatchPendingTurnOutbox } from "./recovery-scanner-delivery.js"
 import { ensureQueuedTurnDispatches } from "./recovery-scanner-queue-repair.js"
 import { attachTurnDispatchStateProbe, turnJobId, type TurnDispatchQueue } from "./recovery-scanner-common.js"
 
-type DispatchState = { id: string; attemptCount: number; publishedAt: string | null; payload: unknown }
+type DispatchState = {
+  id: string
+  topic: string
+  aggregateId: string
+  idempotencyKey: string
+  attemptCount: number
+  publishedAt: string | null
+  lastError: string | null
+  payload: unknown
+}
 
 function fixture(initial: DispatchState | null = {
-  id: "dispatch_1", attemptCount: 3, publishedAt: "2026-09-24 01:00:00.123456+00", payload: {},
+  id: "dispatch_1", topic: "agent.turn.dispatch", aggregateId: "session_1", idempotencyKey: "turn-dispatch:turn_1",
+  attemptCount: 3, publishedAt: "2026-09-24 01:00:00.123456+00", lastError: null, payload: {},
 }, turn: { source?: string; executionMode?: string | null } = {}) {
   const state: { dispatch: DispatchState | null } = { dispatch: initial }
   const client = {
@@ -44,7 +54,11 @@ function fixture(initial: DispatchState | null = {
       }
       if (sql.includes('INSERT INTO "agent_outbox"')) {
         if (!state.dispatch) {
-          state.dispatch = { id: String(params?.[0]), attemptCount: 0, publishedAt: null, payload: params?.[4] }
+          state.dispatch = {
+            id: String(params?.[0]), topic: String(params?.[1]), aggregateId: String(params?.[2]),
+            idempotencyKey: String(params?.[3]), attemptCount: 0, publishedAt: null, lastError: null,
+            payload: typeof params?.[4] === "string" ? JSON.parse(params[4]) as unknown : params?.[4],
+          }
           return { rows: [], rowCount: 1 }
         }
         return { rows: [], rowCount: 0 }
@@ -59,16 +73,20 @@ function fixture(initial: DispatchState | null = {
             ...dispatch,
             attemptCount: dispatch.attemptCount + 1,
             publishedAt: null,
+            lastError: null,
             payload: typeof params?.[0] === "string" ? JSON.parse(params[0]) as unknown : params?.[0],
           }
           return { rows: [], rowCount: 1 }
         }
         return { rows: [], rowCount: 0 }
       }
-      if (sql.includes('SET "publishedAt" = CURRENT_TIMESTAMP') && sql.includes('WHERE "id" = $1 AND "publishedAt" IS NULL')) {
+      if (sql.includes('SET "publishedAt" = CURRENT_TIMESTAMP') && sql.includes('"attemptCount" = $5')) {
         const dispatch = state.dispatch
-        if (dispatch && dispatch.id === params?.[0] && dispatch.publishedAt === null) {
-          state.dispatch = { ...dispatch, attemptCount: dispatch.attemptCount + 1, publishedAt: "2026-09-24 01:01:00.000000+00" }
+        if (dispatch && dispatch.id === params?.[0] && dispatch.topic === params?.[1]
+          && dispatch.idempotencyKey === params?.[2] && dispatch.aggregateId === params?.[3]
+          && dispatch.attemptCount === params?.[4] && dispatch.publishedAt === null) {
+          state.dispatch = { ...dispatch, attemptCount: dispatch.attemptCount + 1,
+            publishedAt: "2026-09-24 01:01:00.000000+00", lastError: null }
           return { rows: [], rowCount: 1 }
         }
         return { rows: [], rowCount: 0 }
