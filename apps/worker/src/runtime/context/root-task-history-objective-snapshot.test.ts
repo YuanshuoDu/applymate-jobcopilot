@@ -4,6 +4,7 @@ import type pg from "pg"
 import { describe, expect, it, vi } from "vitest"
 import type { ValidatedRootTaskHistoryOutcome } from "./root-task-history.js"
 import type { RootTaskHistoryFence } from "./root-task-history-fence.js"
+import type { RootTaskHistoryNodeLesson } from "./root-task-history-lesson-schema.js"
 import type { RootTaskHistorySessionAuthorization } from "./root-task-history-session-memory.js"
 import { ROOT_TASK_HISTORY_MEMORY_SNAPSHOT_EVENT_TYPE } from "./root-task-history-session-memory.js"
 import { createRootTaskHistoryObjectiveSnapshotIdentity, rootTaskHistoryObjectiveSnapshotKey } from "./root-task-history-objective-snapshot-codec.js"
@@ -147,6 +148,38 @@ describe("root task history objective snapshot", () => {
     const replay = await withRootTaskHistoryObjectiveSnapshot(input(fake.client, loader))
     expect(replay).toMatchObject({ reused: true, outcomes: [{ sourceTurnId: "old-turn" }] })
     expect(loader).not.toHaveBeenCalled()
+    expect(fake.events).toHaveLength(1)
+    expect(fake.outboxes).toHaveLength(1)
+  })
+
+  it("captures and replays one explicit Objective with an Analyst lesson and exact outbox", async () => {
+    const fake = fakeClient()
+    const lesson = {
+      ordinalScope: "source_graph_local", advisoryOnly: true, notCurrentEvidence: true, nodeOrdinal: 1, criterionFailures: [],
+      passedCriteria: [{ criterionOrdinal: 1, status: "passed", check: { role: "analyst", kind: "finding_count_gte", minimum: 1 } }],
+    } as const satisfies RootTaskHistoryNodeLesson
+    const taskGraph = { ...outcome.taskGraph, nodes: outcome.taskGraph.nodes.map(node => ({ ...node, templateId: "analyst" })) }
+    const load = vi.fn(async () => [{ ...outcome, taskGraph, nodeLessons: [lesson] }])
+    const request = { ...input(fake.client, load), acceptedInputRevision: 3n,
+      fence: { ...fence, currentOrigin: '["user","objective_task_graph_execution",1]' } }
+    const captured = await withRootTaskHistoryObjectiveSnapshot(request)
+    expect(captured).toMatchObject({ reused: false, outcomes: [{ nodeLessons: [lesson] }] })
+    expect(load).toHaveBeenCalledOnce()
+
+    const replayLoader = vi.fn(async () => { throw new Error("snapshot replay read the source") })
+    const replay = await withRootTaskHistoryObjectiveSnapshot({ ...request, loadOutcomes: replayLoader })
+    expect(replay).toEqual({ reused: true, outcomes: captured!.outcomes })
+    expect(replayLoader).not.toHaveBeenCalled()
+    expect(fake.events).toHaveLength(1)
+    expect(fake.outboxes).toHaveLength(1)
+    const stored = fake.events[0]!
+    expect(stored).toMatchObject({ id: eventId(key(request)), idempotencyKey: key(request) })
+    expect(fake.outboxes[0]).toMatchObject({ id: `agent-outbox-${stored.id}`, topic: "agent.events" })
+
+    stored.payload = JSON.parse(JSON.stringify(stored.payload), (field, value: unknown) => field === "minimum" ? 2 : value)
+    await expect(withRootTaskHistoryObjectiveSnapshot({ ...request, loadOutcomes: replayLoader }))
+      .rejects.toMatchObject({ code: "persistence_conflict" })
+    expect(replayLoader).not.toHaveBeenCalled()
     expect(fake.events).toHaveLength(1)
     expect(fake.outboxes).toHaveLength(1)
   })
