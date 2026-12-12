@@ -80,7 +80,6 @@ export type AtomicTurnNoProgressInput = Readonly<{
 export type AtomicTurnNoProgressResult = { readonly status: "input_changed" } | { readonly status: "no_progress"; readonly finalItemId: string; readonly events: readonly TurnEngineEvent[] }
 
 export type { PersistedToolCallRecovery, ToolCallRecovery, TurnEngineToolCall, TurnEngineToolResult } from "./turn-engine-tool-types.js"
-
 export type TurnEngineStore = {
   retirePreAgendaStep?(input: { owner: ExecutionOwnerFence; proof: NonNullable<TurnResumeState["preAgendaStep"]> }): Promise<Error | undefined>
   startStep(input: {

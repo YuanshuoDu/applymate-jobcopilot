@@ -125,8 +125,7 @@ export async function runTurnExecutionLoop(options: TurnExecutionOptions): Promi
         const context = await options.contextBuilder.build({
           scope: options.scope, identity: options.identity, stepId: step.id, snapshot: toolCallProjection?.snapshot ?? (canonicalRootTurn && planSchemaRepair?.retryPending ? withPlanSchemaRepairSnapshot(snapshot, step.id) : snapshot),
           rootInputId: ordinal === 0 ? options.rootInputId : undefined, now: now(),
-          rootContextInputId: options.rootContextInputId,
-          taskId: options.identity.taskId,
+          rootContextInputId: options.rootContextInputId, taskId: options.identity.taskId,
           steeringMarkerState,
         })
         if (reuse || retiredStep) assertPreAgendaContext(context, reuse?.proof ?? retiredStep!, options.identity)
@@ -162,8 +161,7 @@ export async function runTurnExecutionLoop(options: TurnExecutionOptions): Promi
         } else {
           assertModelAllowance(budget.snapshot())
           const preparedRequest = await prepareTurnExecutionModelRequest({ options, context: requestContext, snapshot, stepId: step.id, signal,
-            continuation, freshSteering: options.identity.kind === "turn" && freshSteering, cognitiveAgendaReceipt: receipt,
-            recoveryOrdinal: !acceptedInput && !goalChanged && ordinal === options.resume?.nextOrdinal ? ordinal : undefined })
+            continuation, freshSteering: options.identity.kind === "turn" && freshSteering, cognitiveAgendaReceipt: receipt, recoveryOrdinal: !acceptedInput && !goalChanged && ordinal === options.resume?.nextOrdinal ? ordinal : undefined })
           assertExecutionAlive(options, signal)
           answerEvidenceBindingMap = preparedRequest.bindingMap
           const reservation = budget.reserveModel()
