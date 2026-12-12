@@ -1,10 +1,6 @@
 import { describe, expect, it } from "vitest"
-import {
-  DISCOVERY_ATTEMPT_HEALTH_SCHEMA_VERSION,
-} from "./child-discovery-attempt.js"
-import {
-  DISCOVERY_RECOVERY_SCHEMA_VERSION,
-} from "./task-graph-discovery-recovery-contract.js"
+import { DISCOVERY_ATTEMPT_HEALTH_SCHEMA_VERSION } from "./child-discovery-attempt.js"
+import { DISCOVERY_RECOVERY_SCHEMA_VERSION } from "./task-graph-discovery-recovery-contract.js"
 import type { StoredTaskGraphNode } from "./task-graph-snapshot.js"
 import {
   isOrdinaryBudgetScoutNode,
@@ -48,6 +44,7 @@ describe("shared Scout output budget denial contract", () => {
     expect(isOrdinaryBudgetScoutNode(node({ nativeDelegation: { role: "scout" } }))).toBe(false)
     expect(isOrdinaryBudgetScoutNode(node({ registeredScoutEnvelope: { role: "analyst", taskType: "job_discovery", allowedActions: ["jobs.discover"] } }))).toBe(false)
     expect(isOrdinaryBudgetScoutNode(node({ registeredScoutEnvelope: { role: "scout", taskType: "job_analysis", allowedActions: ["jobs.discover"] } }))).toBe(false)
+    expect(isOrdinaryBudgetScoutNode(node({ registeredScoutEnvelope: { role: "scout", taskType: "job_discovery", allowedActions: ["jobs.discover", "scout.delegate"] } }))).toBe(false)
     expect(isOrdinaryBudgetScoutNode(node({ registeredScoutEnvelope: { role: "scout", taskType: "job_discovery", allowedActions: ["scout.delegate"] } }))).toBe(false)
   })
 
