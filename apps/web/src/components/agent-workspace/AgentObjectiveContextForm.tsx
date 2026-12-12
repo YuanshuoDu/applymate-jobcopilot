@@ -1,7 +1,7 @@
 'use client'
 
 import React, { useEffect, useReducer, useRef, type FormEvent, type MutableRefObject } from 'react'
-import { ISO_3166_1_ALPHA_2_CODES } from '@jobcopilot/shared/objective-sponsorship-target-country'
+import { AgentTaskSponsorshipCountry } from './AgentTaskSponsorshipCountry'
 import {
   AgentObjectiveStartCoordinator,
   ObjectiveStartCommandError,
@@ -71,9 +71,6 @@ export function shouldReleaseInputAfterSessionSelection(
   return wasEntryAvailable && !entryAvailable && sessionSwitchPending
 }
 
-const countryNames = new Intl.DisplayNames(['en'], { type: 'region' })
-function countryDisplayName(code: string): string { return countryNames.of(code) ?? code }
-
 export function canSubmitObjectiveContext(state: AgentObjectiveContextFormState): boolean {
   return state.open && !state.pending && !state.accepted && Boolean(state.objective.trim())
 }
@@ -87,6 +84,12 @@ interface AgentObjectiveContextFormProps {
   onBusyChange?: (busy: boolean) => void
   onAccepted: (sessionId: string, objective: string) => void
   onDraftPendingChange?: (pending: boolean) => void
+}
+
+type AgentObjectiveContextEntryProps = Omit<AgentObjectiveContextFormProps, 'onAccepted'> & {
+  shouldFollowScrollRef: MutableRefObject<boolean>
+  waitForSessionSwitch: () => void
+  onSessionRecorded: (sessionId: string, objective: string, status: string) => void
 }
 
 export function AgentObjectiveContextForm({ startLockRef, attachedFileCount = 0, ordinaryComposerDraftPresent = false, available = true, disabled = false, onBusyChange, onAccepted, onDraftPendingChange }: AgentObjectiveContextFormProps) {
@@ -192,25 +195,9 @@ export function AgentObjectiveContextForm({ startLockRef, attachedFileCount = 0,
             }}
             style={{ width: '100%', boxSizing: 'border-box', resize: 'vertical', border: '1px solid var(--border)', borderRadius: 7, padding: 8, color: 'var(--text)', background: 'var(--bg)', font: 'inherit' }}
           />
-          <label htmlFor="agent-task-sponsorship-country">Sponsorship target country (optional)</label>
-          <p style={{ margin: 0 }}>This records the country you selected for sponsorship review. It is not evidence that a role is located there or offers sponsorship.</p>
-          <select
-            id="agent-task-sponsorship-country"
-            data-testid="objective-context-sponsorship-country"
-            aria-label="Sponsorship target country (optional)"
-            value={state.sponsorshipTargetCountryCode}
-            disabled={state.pending || disabled}
-            onChange={event => {
-              coordinatorRef.current?.draftEdited()
-              dispatchAction({ type: 'edit-sponsorship-country', value: event.target.value })
-            }}
-            style={{ width: '100%', boxSizing: 'border-box', border: '1px solid var(--border)', borderRadius: 7, padding: 8, color: 'var(--text)', background: 'var(--bg)', font: 'inherit' }}
-          >
-            <option value="">No target country selected</option>
-            {ISO_3166_1_ALPHA_2_CODES.map(code => (
-              <option key={code} value={code}>{countryDisplayName(code)} ({code})</option>
-            ))}
-          </select>
+          <AgentTaskSponsorshipCountry id="agent-task-sponsorship-country" testId="objective-context-sponsorship-country"
+            value={state.sponsorshipTargetCountryCode} disabled={state.pending || disabled}
+            onChange={value => { coordinatorRef.current?.draftEdited(); dispatchAction({ type: 'edit-sponsorship-country', value }) }} />
           <label htmlFor="agent-task-background">Background and reference</label>
           <p style={{ margin: 0 }}>Optional, up to 20,000 characters. Text is sent unchanged.</p>
           <textarea
@@ -250,4 +237,13 @@ export function AgentObjectiveContextForm({ startLockRef, attachedFileCount = 0,
       )}
     </section>
   )
+}
+
+export function AgentObjectiveContextEntry(props: AgentObjectiveContextEntryProps) {
+  const { shouldFollowScrollRef, waitForSessionSwitch, onSessionRecorded, ...formProps } = props
+  return <AgentObjectiveContextForm {...formProps} onAccepted={(sessionId, objective) => {
+    shouldFollowScrollRef.current = true
+    waitForSessionSwitch()
+    onSessionRecorded(sessionId, objective, 'Task · Accepted')
+  }} />
 }
