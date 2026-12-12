@@ -42,6 +42,22 @@ export async function readSelectedJobBatchToolReceipt(
     byKey.set(key, event)
   }
   if (byKey.size !== eventKeys.length) return false
+
+  // Count only nearby lifecycle rows without loading their payloads. Extra records under a new
+  // key still invalidate the closed six-event chain.
+  const relatedItems = [callRow.id, resultRow.id]
+  const lifecycle = await client.query(`SELECT "id" FROM "agent_events" WHERE "sessionId"=$1 AND "turnId"=$2 AND "taskId"=$3
+      AND "type" IN ('tool_call.started', 'tool_call.completed', 'tool_call.failed', 'item.started', 'item.completed', 'item.delta', 'item.failed')
+      AND (("type" IN ('tool_call.started', 'tool_call.completed', 'tool_call.failed')
+          AND ("correlationId"=$4 OR "itemId"=ANY($5::text[]) OR "payload"->>'toolCallId'=$4))
+        OR ("type" IN ('item.started', 'item.completed', 'item.delta', 'item.failed')
+          AND ("itemId"=ANY($5::text[]) OR "payload"->>'itemId'=ANY($5::text[])
+            OR "payload"->>'toolCallId'=$4 OR "payload"->'content'->>'toolCallId'=$4))) LIMIT 7`,
+  [scope.sessionId, scope.sourceTurnId, taskId, toolCallId, relatedItems])
+  const expectedIds = new Set([...byKey.values()].map(event => event.id))
+  const lifecycleIds = lifecycle.rows.map(raw => record(raw)?.id)
+  if (lifecycleIds.length !== eventKeys.length || expectedIds.size !== eventKeys.length
+    || lifecycleIds.some(id => !text(id) || !expectedIds.has(id)) || new Set(lifecycleIds).size !== eventKeys.length) return false
   const [callStartedItem, callStarted, callCompleted, terminal, resultStartedItem, resultCompleted] = eventKeys.map(key => byKey.get(key))
   const call = record(callRow.content)
   const input = record(call?.input), result = record(resultRow?.content), output = record(result?.output)

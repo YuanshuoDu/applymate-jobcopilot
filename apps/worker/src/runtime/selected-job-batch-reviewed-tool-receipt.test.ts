@@ -63,9 +63,22 @@ function clientFor(records: Records) {
       return { rows: records.items.filter(item => item.sessionId === sessionId && item.turnId === turnId && item.taskId === taskId
         && (item.content as Record<string, unknown>).toolCallId === callId) }
     }
-    const keys = params[3] as string[]
-    return { rows: records.events.filter(event => event.sessionId === sessionId && event.turnId === turnId && event.taskId === taskId
-      && keys.includes(event.idempotencyKey)) }
+    if (sql.includes('"idempotencyKey"=ANY($4::text[])')) {
+      const keys = params[3] as string[]
+      return { rows: records.events.filter(event => event.sessionId === sessionId && event.turnId === turnId && event.taskId === taskId
+        && keys.includes(event.idempotencyKey)) }
+    }
+    const toolCallId = params[3] as string, itemIds = params[4] as string[]
+    const lifecycleTypes = new Set(["tool_call.started", "tool_call.completed", "tool_call.failed", "item.started", "item.completed", "item.delta", "item.failed"])
+    const rows = records.events.filter(event => {
+      if (event.sessionId !== sessionId || event.turnId !== turnId || event.taskId !== taskId || !lifecycleTypes.has(event.type)) return false
+      const payload = event.payload as Record<string, unknown>, content = payload.content as Record<string, unknown> | undefined
+      return event.type.startsWith("tool_call.")
+        ? event.correlationId === toolCallId || itemIds.includes(event.itemId ?? "") || payload.toolCallId === toolCallId
+        : itemIds.includes(event.itemId ?? "") || itemIds.includes(String(payload.itemId ?? ""))
+          || payload.toolCallId === toolCallId || content?.toolCallId === toolCallId
+    })
+    return { rows: rows.slice(0, 7).map(event => ({ id: event.id })) }
   })
   return { query, client: { query } as unknown as Pick<PoolClient, "query"> }
 }
@@ -80,11 +93,61 @@ describe("selected Job batch reviewed tool receipt", () => {
   it.each(["writer", "passed", "needs_revision"] as const)("accepts an actual completed %s Writer/Reviewer record", async role => {
     const state = await produceDurableReceipt(role), { client, query } = clientFor(state.records)
     await expect(readSelectedJobBatchToolReceipt(client, scope, state.taskId, state.toolCallId, role, ref)).resolves.toBe(true)
-    expect(query).toHaveBeenCalledTimes(2)
+    expect(query).toHaveBeenCalledTimes(3)
     expect(query.mock.calls[0]?.[0]).toContain('"sessionId"=$1')
     expect(query.mock.calls[0]?.[0]).toContain('"turnId"=$2')
     expect(query.mock.calls[0]?.[0]).toContain('"taskId"=$3')
     expect(query.mock.calls[1]?.[0]).toContain('"idempotencyKey"=ANY($4::text[])')
+    expect(query.mock.calls[2]?.[0]).toContain('"payload"->>\'toolCallId\'=$4')
+    expect(query.mock.calls[2]?.[0]).toContain('"payload"->>\'itemId\'=ANY($5::text[])')
+    expect(query.mock.calls[2]?.[0]).toContain('"payload"->\'content\'->>\'toolCallId\'=$4')
+    expect(query.mock.calls[2]?.[0]).toContain("'tool_call.started', 'tool_call.completed', 'tool_call.failed'")
+    expect(query.mock.calls[2]?.[0]).toContain("LIMIT 7")
+    expect(query.mock.calls[2]?.[0]).toMatch(/SELECT "id" FROM "agent_events"/)
+  })
+
+  it("rejects distinct-key terminal disagreements and extra lifecycle rows with unique event identities", async () => {
+    const terminalConflict = await produceDurableReceipt("passed")
+    const completed = event(terminalConflict.records, "tool_call.completed")
+    terminalConflict.records.events.push({ ...completed, id: "distinct-terminal-event", sequence: "7", type: "tool_call.failed",
+      itemId: null, correlationId: "unrelated-call",
+      idempotencyKey: `${completed.idempotencyKey}:contradictory-terminal`,
+      payload: { ...(completed.payload as Record<string, unknown>), status: "failed", errorCode: "unexpected" } })
+    await expect(readSelectedJobBatchToolReceipt(clientFor(terminalConflict.records).client, scope, terminalConflict.taskId,
+      terminalConflict.toolCallId, "passed", ref)).resolves.toBe(false)
+
+    const itemConflict = await produceDurableReceipt("passed")
+    const resultItem = itemConflict.records.items.find(item => item.type === "tool_result")!
+    const completedResult = event(itemConflict.records, "item.completed", resultItem.id)
+    itemConflict.records.events.push({ ...completedResult, id: "distinct-result-lifecycle-event", sequence: "7", type: "item.failed",
+      itemId: null, correlationId: "unrelated-item", causationId: completedResult.id,
+      idempotencyKey: `${completedResult.idempotencyKey}:extra-lifecycle`,
+      payload: { itemId: resultItem.id, errorCode: "unexpected" } })
+    await expect(readSelectedJobBatchToolReceipt(clientFor(itemConflict.records).client, scope, itemConflict.taskId,
+      itemConflict.toolCallId, "passed", ref)).resolves.toBe(false)
+
+    const nestedItemConflict = await produceDurableReceipt("passed")
+    const completedResultItem = nestedItemConflict.records.items.find(item => item.type === "tool_result")!
+    const completedItemEvent = event(nestedItemConflict.records, "item.completed", completedResultItem.id)
+    nestedItemConflict.records.events.push({ ...completedItemEvent, id: "distinct-nested-result-event", sequence: "7", type: "item.delta",
+      itemId: null, correlationId: "unrelated-item", idempotencyKey: `${completedItemEvent.idempotencyKey}:nested-call-link`,
+      payload: { itemId: "unrelated-item", status: "streaming", content: { toolCallId: nestedItemConflict.toolCallId, output: {} } } })
+    await expect(readSelectedJobBatchToolReceipt(clientFor(nestedItemConflict.records).client, scope, nestedItemConflict.taskId,
+      nestedItemConflict.toolCallId, "passed", ref)).resolves.toBe(false)
+  })
+
+  it("accepts the selected receipt when the same task has an unrelated call lifecycle", async () => {
+    const selected = await produceDurableReceipt("passed")
+    const unrelated = await produceDurableReceipt("passed", { toolCallId: "unrelated-call" })
+    selected.records.items.push(...unrelated.records.items)
+    const sequenceOffset = selected.records.events.length
+    const priorEventId = selected.records.events[sequenceOffset - 1]!.id
+    for (const [index, row] of unrelated.records.events.entries()) {
+      selected.records.events.push({ ...row, sequence: String(sequenceOffset + index + 1),
+        ...(index === 0 ? { causationId: priorEventId } : {}) })
+    }
+    await expect(readSelectedJobBatchToolReceipt(clientFor(selected.records).client, scope, selected.taskId,
+      selected.toolCallId, "passed", ref)).resolves.toBe(true)
   })
 
   it("accepts actual initial and correction Writer/Reviewer records", async () => {
@@ -107,11 +170,15 @@ describe("selected Job batch reviewed tool receipt", () => {
   it.each([
     ["missing call", (r: Records) => { r.items = r.items.filter(item => item.type !== "tool_call") }],
     ["missing result", (r: Records) => { r.items = r.items.filter(item => item.type !== "tool_result") }],
-    ["duplicate call", (r: Records) => { r.items.push({ ...r.items.find(item => item.type === "tool_call")! }) }],
+    ["additional call item under a distinct id", (r: Records) => { r.items.push({ ...r.items.find(item => item.type === "tool_call")!, id: "extra-call-item" }) }],
+    ["extra item with the same tool call payload", (r: Records) => { r.items.push({ ...r.items.find(item => item.type === "tool_result")!, id: "extra-result-item" }) }],
     ["nonterminal result", (r: Records) => { r.items.find(item => item.type === "tool_result")!.status = "started" }],
     ["unexpected result revision", (r: Records) => { r.items.find(item => item.type === "tool_result")!.revision = 2 }],
     ["missing terminal event", (r: Records) => { r.events = r.events.filter(candidate => candidate.type !== "tool_call.completed") }],
-    ["duplicate result lifecycle", (r: Records) => { r.events.push({ ...event(r, "item.completed", r.items.find(item => item.type === "tool_result")?.id) }) }],
+    ["duplicate result lifecycle under a storable distinct key", (r: Records) => {
+      const completed = event(r, "item.completed", r.items.find(item => item.type === "tool_result")?.id)
+      r.events.push({ ...completed, id: "extra-result-lifecycle", sequence: "7", idempotencyKey: `${completed.idempotencyKey}:distinct-extra` })
+    }],
     ["foreign session", (r: Records) => { event(r, "tool_call.completed").sessionId = "other" }],
     ["foreign turn", (r: Records) => { event(r, "tool_call.completed").turnId = "other" }],
     ["foreign task", (r: Records) => { event(r, "tool_call.completed").taskId = "other" }],
