@@ -241,6 +241,9 @@ describe('scheduled TaskGraph Gate/Execute runtime RPC', () => {
     expect(responseBody).toMatchObject({ status: 'question_required', jobIds: ['job-1'] })
     expect(mocks.update).toHaveBeenCalledOnce()
     expect(mocks.executeGate).toHaveBeenCalledOnce()
+    expect(mocks.resume).toHaveBeenCalledOnce()
+    expect(mocks.resume).toHaveBeenCalledWith({ where: { userId: owner.userId },
+      orderBy: [{ isDefault: 'desc' }, { createdAt: 'desc' }, { id: 'desc' }] })
     expect(mocks.sourceAcquire.mock.invocationCallOrder[0]).toBeLessThan(mocks.queryRaw.mock.invocationCallOrder[0])
     expect(mocks.executeGate.mock.calls[0]?.[0]).toMatchObject({ handoff: { checkpoint: { nextStage: 'gate' } }, priorChoices: [] })
     expect(JSON.stringify(responseBody)).not.toContain('private-claim')

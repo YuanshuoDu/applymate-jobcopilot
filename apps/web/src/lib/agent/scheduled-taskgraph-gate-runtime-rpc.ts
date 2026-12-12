@@ -5,6 +5,7 @@ import { pipelineAgentConfigFrom } from '@/app/api/agent/run/run-helpers'
 import { automationRunOverrides, withAutomationOverrides } from './automation-overrides'
 import { resumeToText } from './types'
 import type { ResumeContent } from '@/lib/types'
+import { analyzeResumeSelectionOrderBy } from './stages/analyze-model-input'
 import { loadRoleConfigs, toRoleConfigMap } from './role-config'
 import { AgentExecutionCancelledError } from './execution-control'
 import { buildScheduledTaskGraphGateCheckpoint } from './scheduled-taskgraph-gate-checkpoint'
@@ -78,7 +79,7 @@ async function runGateAction(request: ScheduledTaskGraphGateRpcRequest, signal?:
   const aiConfig = { ...baseAiConfig, usageUserId: locked.owner.userId, usageFeatureKey: 'autoApply', usageRuntime: 'worker' as const }
   const agentConfig = await db.agentConfig.findUnique({ where: { userId: locked.owner.userId } })
   if (!agentConfig) return blocked(409, 'scheduled_pipeline_agent_unavailable')
-  const resume = await db.resume.findFirst({ where: { userId: locked.owner.userId, isDefault: true } }) ?? await db.resume.findFirst({ where: { userId: locked.owner.userId }, orderBy: { createdAt: 'desc' } })
+  const resume = await db.resume.findFirst({ where: { userId: locked.owner.userId }, orderBy: analyzeResumeSelectionOrderBy() })
   if (!resume) return blocked(409, 'scheduled_pipeline_resume_unavailable')
   const overrides = automationRunOverrides({ automation: snapshot })
   const roleConfigs = toRoleConfigMap(await loadRoleConfigs(locked.owner.userId))

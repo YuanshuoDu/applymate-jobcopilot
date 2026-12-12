@@ -157,12 +157,12 @@ export async function runAgentPipeline(input: AgentPipelineRunInput): Promise<Ru
       ? automationRunOverrides({ automation: scheduledSnapshot })
       : automationRunOverrides(automationEvent?.data);
     const effectiveConfig = withAutomationOverrides(pipelineAgentConfigFrom(agentConfig), overrides);
-    let resume = await db.resume.findFirst({ where: { userId: input.userId, isDefault: true } });
+    let resume = scheduled
+      ? await db.resume.findFirst({ where: { userId: input.userId },
+          orderBy: (await import("./stages/analyze-model-input")).analyzeResumeSelectionOrderBy() })
+      : await db.resume.findFirst({ where: { userId: input.userId, isDefault: true } });
     if (!await isCurrentAttempt()) return null
-    if (!resume) {
-      resume = await db.resume.findFirst({ where: { userId: input.userId }, orderBy: { createdAt: "desc" } });
-      if (!await isCurrentAttempt()) return null
-    }
+    if (!resume && !scheduled) { resume = await db.resume.findFirst({ where: { userId: input.userId }, orderBy: { createdAt: "desc" } }); if (!await isCurrentAttempt()) return null }
     if (!resume) return await failPreflight("No resume found. Create a resume first.", "No resume found")
     const roleConfigs = toRoleConfigMap(await loadRoleConfigs(input.userId));
     if (!await isCurrentAttempt()) return null
