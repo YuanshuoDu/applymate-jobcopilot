@@ -10,14 +10,8 @@ import { acceptRetriedInput } from "./retry-lineage"
 import { requirePersistedRootBudgetSnapshot } from "../root-output-token-budget"
 import { assertSteeringCapacity } from "./steering-capacity"
 import {
-  acceptInputFacts,
-  assertExpectedTurn,
-  createRootTurn,
-  findActiveTurn,
-  findExistingCommand,
-  lockOpenSession,
-  fallbackDisposition,
-  type CommandTransaction,
+  acceptInputFacts, assertExpectedTurn, createRootTurn, fallbackDisposition,
+  findActiveTurn, findExistingCommand, lockOpenSession, type CommandTransaction,
 } from "./transaction"
 import { lockOwnedSessionForObjectiveReplacement } from "./session-control"
 import type {
