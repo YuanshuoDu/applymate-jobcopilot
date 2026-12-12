@@ -69,9 +69,12 @@ describe('current running Root projection', () => {
   })
 
   it('accepts only one canonical running Root from the exact task lookup', () => {
+    const resumedRoot = root({ hasResult: true })
     expect(parseCurrentRunningRootTaskResponse(target, { tasks: [root()] })).toEqual(root())
+    expect(parseCurrentRunningRootTaskResponse(target, { tasks: [resumedRoot] })).toEqual(resumedRoot)
     for (const tasks of [[], [root(), root()], [root({ sessionId: 'foreign-session' })], [root({ status: 'waiting' })],
-      [root({ createdAt: 'not-a-time' })], [root({ updatedAt: '2026-10-27T11:57:59.000Z' })], [root({ hasResult: true })]]) {
+      [root({ status: 'completed', hasResult: true })], [root({ createdAt: 'not-a-time' })],
+      [root({ updatedAt: '2026-10-27T11:57:59.000Z' })], [root({ hasResult: undefined })], [root({ hasResult: 'true' })]]) {
       expect(parseCurrentRunningRootTaskResponse(target, { tasks })).toBeNull()
     }
   })
@@ -140,7 +143,7 @@ describe('current running Root projection', () => {
 
   it('uses a newer matching running Root row while keeping Turn revision as the lifecycle fence', () => {
     const pageRoot = root({ updatedAt: '2026-10-27T12:00:03.000Z' })
-    const displayRoot = root({ goal: 'Fresh running root', updatedAt: '2026-10-27T12:00:04.000Z' })
+    const displayRoot = root({ goal: 'Fresh running root', hasResult: true, updatedAt: '2026-10-27T12:00:04.000Z' })
     const rows = currentRunningRootRowViews(target, pageRoot, [turn], [pageRoot], [turn], [displayRoot])
     expect(rows?.selection.tasks).toEqual([displayRoot])
     expect(rows?.display.tasks).toEqual([displayRoot])
