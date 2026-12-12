@@ -21,6 +21,8 @@ import { lockLinkedRootTerminalGraph } from "../context/root-task-history-chrono
 import { acquireRootTaskHistoryChronologyLock, appendRootTaskHistoryChronologyWitness, readRootTaskHistoryChronologyWitness } from "../context/root-task-history-chronology-witness.js"
 import { insertRootTaskHistoryEligibleCandidate } from "../context/root-task-history-eligible-window-insert.js"
 import { prepareSuccessfulRootTerminalMaintenance, type TerminalLocatorOptIn } from "./turn-engine-terminal-history.js"
+import { ProviderResultUnknownTerminalError } from "./turn-provider-result-unknown-terminal.js"
+
 export { isTaskGraphTerminalDenial, matchedTaskGraphDenialCheckpoint, withTaskGraphDenialCheckpoint } from "./turn-engine-no-progress-terminal-contract.js"
 
 const json = (value: unknown) => JSON.stringify(toRepositoryJson(value))
@@ -74,7 +76,6 @@ export async function commitTurnNoProgress(
   if (!checkpoint || !readCheckpoint) return { status: "input_changed" }
   const fallback = { denial, response, final: JSON.parse(response) as RepositoryJsonValue }
   const result = { status: "failed", stepCount: denial.stepCount, toolCallCount: denial.toolCallCount, finalItemId: denial.finalItemId, waitId: null }
-
   return turnEngineTenantTransaction(pool, owner.userId, async client => {
     const chronologyLock = await acquireRootTaskHistoryChronologyLock(client, owner.userId)
     const maintenance = locatorOptions?.maintainEligibleDirectory === true ? await prepareSuccessfulRootTerminalMaintenance(client,
@@ -90,7 +91,6 @@ export async function commitTurnNoProgress(
     if (!stepRow || stepRow.status !== "streaming") throw conflict(`no-progress Step ${denial.stepId} fence`)
     if (String(stepRow.inputThroughSequence) !== denial.inputThroughSequence.toString()
       || !sameInputIds(stepRow.consumedInputIds, denial.consumedInputIds)) return { status: "input_changed" }
-
     const pending = await client.query<TurnEngineRow>(`SELECT "id" FROM "agent_inputs" WHERE "sessionId"=$1 AND "userId"=$2 AND "targetTurnId"=$3
       AND "delivery"='steer' AND "status" IN ('accepted','queued','consumed') AND "cancelledAt" IS NULL
       AND "acceptedSequence">$4 FOR UPDATE`,
@@ -192,13 +192,13 @@ export async function handleTurnExecutionStepError(input: Readonly<{
     `step-${status === "interrupted" ? "interrupted" : "failed"}:${step.id}`).catch(() => undefined)
   throw error
 }
-
 export async function terminalizeTurnExecutionError(input: Readonly<{
   error: unknown; options: TurnExecutionOptions; writer: TurnExecutionEventWriter; signal: AbortSignal
   lastStep: TurnEngineStep | null; stepOpen: boolean; stepCount: number; toolCallCount: number; usage: TurnUsage
   now: () => Date; inputThroughSequence: bigint; consumedInputIds: readonly string[]
 }>): Promise<TurnEngineResult> {
   const { error, options, writer, signal, now } = input
+  if (error instanceof ProviderResultUnknownTerminalError) throw error
   if (isPreparedQuestionRetryError(error) || isTurnStateRefreshRetryError(error)) throw error
   if (signalWasInterrupted(signal)) {
     const code = turnErrorCode(error)

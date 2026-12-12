@@ -1,6 +1,7 @@
 'use client'
 
 import React, { useEffect, useReducer, useRef, type FormEvent, type MutableRefObject } from 'react'
+import { AgentTaskSponsorshipCountry } from './AgentTaskSponsorshipCountry'
 import {
   AgentObjectiveStartCoordinator,
   ObjectiveStartCommandError,
@@ -9,6 +10,7 @@ import {
 
 export interface AgentObjectiveContextFormState extends ObjectiveContextDraft {
   allowedLocationsDraft?: string
+  sponsorshipTargetCountryCode: string
   open: boolean
   pending: boolean
   accepted: boolean
@@ -20,6 +22,7 @@ type FormAction =
   | { type: 'edit-objective'; value: string }
   | { type: 'edit-context'; value: string }
   | { type: 'edit-allowed-locations'; value: string }
+  | { type: 'edit-sponsorship-country'; value: string }
   | { type: 'pending' }
   | { type: 'failed'; error: { message: string; conflict: boolean } }
   | { type: 'accepted' }
@@ -27,7 +30,7 @@ type FormAction =
   | { type: 'discard' }
 
 const initialFormState: AgentObjectiveContextFormState = {
-  objective: '', context: '', allowedLocationsDraft: '', open: false, pending: false, accepted: false, error: null,
+  objective: '', context: '', allowedLocationsDraft: '', sponsorshipTargetCountryCode: '', open: false, pending: false, accepted: false, error: null,
 }
 
 export function objectiveContextFormReducer(
@@ -38,6 +41,7 @@ export function objectiveContextFormReducer(
   if (action.type === 'edit-objective') return { ...state, objective: action.value, error: null }
   if (action.type === 'edit-context') return { ...state, context: action.value, error: null }
   if (action.type === 'edit-allowed-locations') return { ...state, allowedLocationsDraft: action.value, error: null }
+  if (action.type === 'edit-sponsorship-country') return { ...state, sponsorshipTargetCountryCode: action.value, error: null }
   if (action.type === 'pending') return { ...state, pending: true, error: null }
   if (action.type === 'failed') return { ...state, pending: false, error: action.error }
   if (action.type === 'accepted') return { ...initialFormState, accepted: true }
@@ -82,6 +86,12 @@ interface AgentObjectiveContextFormProps {
   onDraftPendingChange?: (pending: boolean) => void
 }
 
+type AgentObjectiveContextEntryProps = Omit<AgentObjectiveContextFormProps, 'onAccepted'> & {
+  shouldFollowScrollRef: MutableRefObject<boolean>
+  waitForSessionSwitch: () => void
+  onSessionRecorded: (sessionId: string, objective: string, status: string) => void
+}
+
 export function AgentObjectiveContextForm({ startLockRef, attachedFileCount = 0, ordinaryComposerDraftPresent = false, available = true, disabled = false, onBusyChange, onAccepted, onDraftPendingChange }: AgentObjectiveContextFormProps) {
   const [state, dispatch] = useReducer(objectiveContextFormReducer, initialFormState)
   const pendingRef = useRef(false)
@@ -110,7 +120,8 @@ export function AgentObjectiveContextForm({ startLockRef, attachedFileCount = 0,
     startLockRef.current = true
     onBusyChange?.(true)
     dispatchAction({ type: 'pending' })
-    void coordinatorRef.current!.start(state.objective, state.context, state.allowedLocationsDraft).then(result => {
+    void coordinatorRef.current!.start(state.objective, state.context, state.allowedLocationsDraft, undefined, undefined,
+      state.sponsorshipTargetCountryCode || undefined).then(result => {
       dispatchAction({ type: 'accepted' })
       try {
         onAccepted(result.sessionId, result.objective)
@@ -184,6 +195,9 @@ export function AgentObjectiveContextForm({ startLockRef, attachedFileCount = 0,
             }}
             style={{ width: '100%', boxSizing: 'border-box', resize: 'vertical', border: '1px solid var(--border)', borderRadius: 7, padding: 8, color: 'var(--text)', background: 'var(--bg)', font: 'inherit' }}
           />
+          <AgentTaskSponsorshipCountry id="agent-task-sponsorship-country" testId="objective-context-sponsorship-country"
+            value={state.sponsorshipTargetCountryCode} disabled={state.pending || disabled}
+            onChange={value => { coordinatorRef.current?.draftEdited(); dispatchAction({ type: 'edit-sponsorship-country', value }) }} />
           <label htmlFor="agent-task-background">Background and reference</label>
           <p style={{ margin: 0 }}>Optional, up to 20,000 characters. Text is sent unchanged.</p>
           <textarea
@@ -223,4 +237,13 @@ export function AgentObjectiveContextForm({ startLockRef, attachedFileCount = 0,
       )}
     </section>
   )
+}
+
+export function AgentObjectiveContextEntry(props: AgentObjectiveContextEntryProps) {
+  const { shouldFollowScrollRef, waitForSessionSwitch, onSessionRecorded, ...formProps } = props
+  return <AgentObjectiveContextForm {...formProps} onAccepted={(sessionId, objective) => {
+    shouldFollowScrollRef.current = true
+    waitForSessionSwitch()
+    onSessionRecorded(sessionId, objective, 'Task · Accepted')
+  }} />
 }
