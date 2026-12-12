@@ -2,7 +2,8 @@ import type pg from "pg"
 import { Buffer } from "node:buffer"
 import type { TurnExecutionOwnerFence } from "../execution-owner.js"
 import { recoverAnsweredQuestionLineage, type QuestionAnswerLineage } from "../question-answer-recovery-lineage.js"
-import { TurnQuestionStoreError } from "../turns/turn-question-contract.js"
+import { OBJECTIVE_ANALYST_LOCATION_PURPOSE, TurnQuestionStoreError } from "../turns/turn-question-contract.js"
+import { readObjectiveLocationQuestionProof } from "../turns/turn-question-objective-location-choice.js"
 import { completedQuestionResult, persistedUsage, questionId, questionItemId,
   type CompletedQuestionResult, type TurnQuestionReadIdentity, type TurnQuestionStepRow } from "../turns/turn-question-store-guards.js"
 import { NATIVE_VERIFICATION_PACKET_V2_MAX_BYTES, NATIVE_VERIFICATION_USER_SELF_ATTESTATION_KIND,
@@ -144,7 +145,8 @@ function validQuestion(lineage: QuestionAnswerLineage, identity: NativeVerificat
     || content.waitKind !== "question" || content.stage !== "user_input" || content.answerAvailable !== true
     || typeof content.question !== "string" || content.question !== intent.question
     || typeof content.answer !== "string" || !content.answer.trim() || content.answer.trim() !== content.answer
-    || content.answer.length > 20_000 || !sameCanonical(content.options, intent.options)) return false
+    || content.answer.length > 20_000
+    || (intent.purpose !== OBJECTIVE_ANALYST_LOCATION_PURPOSE && !sameCanonical(content.options, intent.options))) return false
   return !Object.hasOwn(content, "answeredAt") || typeof content.answeredAt === "string"
     && Number.isFinite(Date.parse(content.answeredAt)) && new Date(content.answeredAt).toISOString() === content.answeredAt
 }
@@ -178,11 +180,17 @@ export async function readNativeVerificationQuestionSource(
     if (!validEvents(lineage, identity)) return null
     const source = await sourceRows(client, identity, lineage)
     if (!source || !validQuestion(lineage, identity, source.receipt.intent)) return null
+    const objectiveLocation = source.receipt.intent.purpose === OBJECTIVE_ANALYST_LOCATION_PURPOSE
+    const proof = objectiveLocation ? await readObjectiveLocationQuestionProof(client, identity, {
+      stepId: lineage.stepId, toolCallId: lineage.toolCallId, waitId: lineage.questionId, questionItemId: questionItemId(lineage.questionId),
+    }, source.receipt, lineage.content) : null
+    if (objectiveLocation && !proof) return null
     try {
       const binding = { owner: { userId: lineage.item.userId, sessionId: lineage.item.sessionId,
         turnId: lineage.item.turnId, taskId: lineage.item.taskId },
         item: { id: lineage.item.id, revision: lineage.item.revision, status: lineage.item.status, content: lineage.item.content },
         step: source.step, startedEvent: lineage.startedEvent, answeredEvent: lineage.answeredEvent, call: source.call, result: source.result,
+        ...(proof ? { objectiveLocationIssuance: { eventId: proof.eventId, receipt: proof.receipt } } : {}),
         ...(context ? { context: { statementSource: "user_statement", turnRelation: context.turnRelation } } : {}) }
       const referenceId = NATIVE_VERIFICATION_USER_SELF_ATTESTATION_REFERENCE_PREFIX + digestNativeVerificationValue(binding)
       const summary = canonicalNativeVerificationJson({ kind: NATIVE_VERIFICATION_USER_SELF_ATTESTATION_KIND,
