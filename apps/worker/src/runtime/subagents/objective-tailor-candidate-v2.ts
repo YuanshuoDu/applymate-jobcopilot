@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto"
 import { Buffer } from "node:buffer"
 import type pg from "pg"
 import { isTaskGraphTerminal } from "../planning/task-graph-transition-rules.js"
@@ -9,8 +8,8 @@ import { hasScheduledDraftMembershipRequirement,
   type ScheduledDraftAnalystProof } from "./scheduled-draft-candidate-analyst-proof.js"
 import { scheduledDraftJobMaterialDigest } from "./scheduled-draft-job-material.js"
 import type { GraphIdentityScope, LoadedGraph } from "./task-graph-pg-state.js"
-import { canonicalTaskGraphJson } from "./task-graph-snapshot.js"
 import { createObjectiveTailorAnalystProofReader } from "./objective-tailor-candidate.js"
+import { readObjectiveTailorAnalystMaterialProof } from "./objective-tailor-analyst-material.js"
 import { readObjectiveTailorWaveInventory, type ObjectiveTailorWaveInventory } from "./objective-tailor-wave-inventory.js"
 import { makeObjectiveTailorWaveCandidateSelection, parseObjectiveTailorWaveCandidateRefs,
   type ObjectiveTailorWaveCandidateSelection } from "./objective-tailor-wave-witness.js"
@@ -96,11 +95,17 @@ async function candidatePool(client: Queryable, scope: GraphIdentityScope, loade
     if (!validDisplayJob(job, jobId)) continue
     const materialDigest = scheduledDraftJobMaterialDigest(job)
     if (!materialDigest) continue
-    const current = rows.find(row => row.materialDigest === materialDigest)
-    if (!current) continue
+    let current: Occurrence | undefined
+    let currentSourceProof: Awaited<ReturnType<typeof readObjectiveTailorAnalystMaterialProof>> = undefined
+    for (const row of rows.filter(candidate => candidate.materialDigest === materialDigest)) {
+      const sourceNode = inventory.sourceSnapshot.nodes.find(node => node.key === row.analystKey)
+      const sourceProof = sourceNode && await readObjectiveTailorAnalystMaterialProof(client, scope, sourceNode, row.proof, jobId)
+      if (sourceProof) { current = row; currentSourceProof = sourceProof; break }
+    }
+    if (!current || !currentSourceProof) continue
     const selection = makeObjectiveTailorWaveCandidateSelection({ scope, sourceGraphRevision: inventory.sourceGraphRevision,
       sourceGraphDigest: inventory.sourceGraphDigest, sourceStatusDigest: inventory.sourceStatusDigest,
-      analystProofDigest: sha256(current.proof.binding), candidate: { jobId, score: current.score, materialDigest },
+      analystProofDigest: currentSourceProof.analystProofDigest, candidate: { jobId, score: current.score, materialDigest },
       sourceAnalystKey: current.analystKey })
     if (!selection) continue
     const card = { candidateRef: selection.candidateRef, title: job.role.trim().slice(0, 160).trim(),
@@ -121,5 +126,4 @@ function validDisplayJob(job: JobRecord | null, jobId: string): job is JobRecord
   return Boolean(job && job.id === jobId && typeof job.role === "string" && job.role.trim().length > 0 && job.role.trim().length <= 500
     && typeof job.company === "string" && job.company.trim().length > 0 && job.company.trim().length <= 500)
 }
-function sha256(value: unknown): string { return createHash("sha256").update(canonicalTaskGraphJson(value)).digest("hex") }
 function compare(left: string, right: string): number { return Buffer.compare(Buffer.from(left, "utf8"), Buffer.from(right, "utf8")) }

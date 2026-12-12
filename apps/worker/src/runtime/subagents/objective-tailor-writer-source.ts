@@ -11,6 +11,7 @@ import { readCurrentObjectiveTailorBinding } from "./objective-tailor-current-bi
 import { parseObjectiveTailorCandidateWitness, type ObjectiveTailorCandidateWitness } from "./objective-tailor-witness.js"
 import { parseObjectiveTailorWaveCandidateWitness, type ObjectiveTailorWaveCandidateWitness } from "./objective-tailor-wave-witness.js"
 import { readObjectiveTailorWaveInventory } from "./objective-tailor-wave-inventory.js"
+import { readObjectiveTailorAnalystMaterialProofByNode } from "./objective-tailor-analyst-material.js"
 import { parseObjectiveTailorCorrectionProof } from "./objective-tailor-correction-witness.js"
 import { readObjectiveTailorCorrectionChildBinding } from "./objective-tailor-correction-child-source.js"
 import { readCurrentScheduledDraftJobMaterialDigest, scheduledDraftJobMaterialDigest } from "./scheduled-draft-job-material.js"
@@ -119,7 +120,13 @@ async function loadWaveChildSource(client: Queryable, scope: GraphIdentityScope,
   const source = await loadVerifiedJobSource(client, scope.userId, jobId, witness.candidate.materialDigest)
   if (!source) return undefined
   if (lease.role === "reviewer") return { context: source }
-  return { context: source, assertCurrentDraftMaterial: materialRechecker(scope.userId, jobId, witness.candidate.materialDigest) }
+  return { context: source, assertCurrentDraftMaterial: async (current, userId, currentJobId) => {
+    if (userId !== scope.userId || currentJobId !== jobId
+      || await readCurrentScheduledDraftJobMaterialDigest(current, scope.userId, jobId) !== witness.candidate.materialDigest) return false
+    const sourceProof = await readObjectiveTailorAnalystMaterialProofByNode(current, scope, inventory.sourceSnapshot,
+      loaded.tasks, witness.sourceAnalystKeys[0], jobId, true)
+    return sourceProof?.analystProofDigest === witness.analystProofDigest
+  } }
 }
 
 async function readLiveChild(client: Queryable, scope: GraphIdentityScope, lease: SubagentLease, taskType: string): Promise<Row | undefined> {
@@ -209,13 +216,6 @@ async function loadVerifiedJobSource(client: Queryable, userId: string, jobId: s
   const jobs = source.transientSources.filter(item => item.sourceRef === `job:${jobId}`)
   return source.preparation.jobId === jobId && jobs.length === 1 && record(jobs[0]?.content)?.id === jobId
     && scheduledDraftJobMaterialDigest(jobs[0]?.content) === materialDigest ? source : undefined
-}
-
-function materialRechecker(userId: string, jobId: string, materialDigest: string) {
-  return async (current: Queryable, currentUserId: string, currentJobId: string): Promise<boolean> => {
-    if (currentUserId !== userId || currentJobId !== jobId) return false
-    return await readCurrentScheduledDraftJobMaterialDigest(current, userId, jobId) === materialDigest
-  }
 }
 
 function record(value: unknown): Row | undefined {

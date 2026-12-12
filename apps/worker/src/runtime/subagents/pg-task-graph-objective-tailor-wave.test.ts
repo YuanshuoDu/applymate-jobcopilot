@@ -9,13 +9,14 @@ import type { TaskGraphExecutionScope, TaskGraphReadScope } from "./task-graph-c
 
 const mocks = vi.hoisted(() => ({ lock: vi.fn(), load: vi.fn(), turnChecks: vi.fn(), assertSteering: vi.fn(),
   inventory: vi.fn(), build: vi.fn(), resolve: vi.fn(), digest: vi.fn(), create: vi.fn(), budget: vi.fn(),
-  hasReceipt: vi.fn(), write: vi.fn(), requirements: vi.fn() }))
+  hasReceipt: vi.fn(), write: vi.fn(), requirements: vi.fn(), sourceProof: vi.fn() }))
 vi.mock("./task-graph-pg-state.js", () => ({ lockTaskGraphScope: mocks.lock, loadTaskGraph: mocks.load }))
 vi.mock("./pg-store-create.js", () => ({ assertPlanningRootHasNoUnresolvedSteering: mocks.assertSteering }))
 vi.mock("./objective-tailor-wave-inventory.js", () => ({ readObjectiveTailorWaveInventory: mocks.inventory }))
 vi.mock("./objective-tailor-candidate-v2.js", () => ({ buildObjectiveTailorWaveCandidateCatalog: mocks.build,
   resolveObjectiveTailorWaveCandidates: mocks.resolve }))
 vi.mock("./scheduled-draft-job-material.js", () => ({ readCurrentScheduledDraftJobMaterialDigest: mocks.digest }))
+vi.mock("./objective-tailor-analyst-material.js", () => ({ readObjectiveTailorAnalystMaterialProofByNode: mocks.sourceProof }))
 vi.mock("./task-graph-pg-create.js", () => ({ createGraphTasks: mocks.create }))
 vi.mock("./pg-task-graph-command-port-schedule.js", () => ({ requireTaskGraphContinuationBudget: mocks.budget, hasPersistedPlanReceipt: mocks.hasReceipt }))
 vi.mock("./task-graph-pg-events.js", () => ({ writePlanReceipt: mocks.write }))
@@ -76,6 +77,8 @@ beforeEach(() => {
   mocks.resolve.mockResolvedValue(undefined); mocks.digest.mockResolvedValue(digest); mocks.create.mockResolvedValue(accepted([]))
   mocks.budget.mockResolvedValue(undefined); mocks.hasReceipt.mockResolvedValue(false); mocks.write.mockResolvedValue(undefined)
   mocks.requirements.mockReturnValue({ status: "valid", requirements: [] })
+  mocks.sourceProof.mockImplementation(async (_client: unknown, _scope: unknown, _snapshot: unknown, _tasks: unknown,
+    _nodeKey: string, jobId: string) => ({ analystProofDigest: String(jobId).slice(-1).repeat(64) }))
 })
 afterEach(() => vi.unstubAllEnvs())
 
@@ -154,6 +157,16 @@ describe("Objective Tailor wave PostgreSQL command", () => {
     expect(fake.calls.some(call => call.sql.includes('FROM "Job"') && call.sql.includes("FOR SHARE"))).toBe(true)
     expect(mocks.create).not.toHaveBeenCalled()
     expect(mocks.write).not.toHaveBeenCalled()
+  })
+
+  it("rejects a missing or changed private Analyst proof after locking each source Job", async () => {
+    const selected = candidate(1); mocks.resolve.mockResolvedValue({ inventory: baseInventory(), selections: [selected] })
+    mocks.sourceProof.mockResolvedValue({ analystProofDigest: "f".repeat(64) })
+    const fake = dbClient()
+    await expect(appendWaveWithClient(fake.client, { scope, expectedRevision: 1, candidateRefs: [selected.candidateRef] }))
+      .rejects.toMatchObject({ code: "objective_tailor_wave_source_stale" })
+    expect(fake.calls.some(call => call.sql.includes('FROM "Job"') && call.sql.includes("FOR SHARE"))).toBe(true)
+    expect(mocks.create).not.toHaveBeenCalled(); expect(mocks.write).not.toHaveBeenCalled()
   })
 
   it("returns only a receipt matching the exact ordered slot identities on replay", async () => {

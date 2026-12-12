@@ -9,9 +9,10 @@ import { loadObjectiveTailorChildSource } from "./objective-tailor-writer-source
 import type { GraphIdentityScope, LoadedGraph } from "./task-graph-pg-state.js"
 import type { SubagentLease } from "./types.js"
 
-const mocks = vi.hoisted(() => ({ binding: vi.fn(), waveInventory: vi.fn(), source: vi.fn(), readMaterial: vi.fn(), digest: vi.fn() }))
+const mocks = vi.hoisted(() => ({ binding: vi.fn(), waveInventory: vi.fn(), source: vi.fn(), readMaterial: vi.fn(), digest: vi.fn(), sourceProof: vi.fn() }))
 vi.mock("./objective-tailor-current-binding.js", () => ({ readCurrentObjectiveTailorBinding: mocks.binding }))
 vi.mock("./objective-tailor-wave-inventory.js", () => ({ readObjectiveTailorWaveInventory: mocks.waveInventory }))
+vi.mock("./objective-tailor-analyst-material.js", () => ({ readObjectiveTailorAnalystMaterialProofByNode: mocks.sourceProof }))
 vi.mock("./selected-job-artifact-context.js", () => ({ loadSelectedJobArtifactContext: mocks.source }))
 vi.mock("./scheduled-draft-job-material.js", () => ({
   readCurrentScheduledDraftJobMaterialDigest: mocks.readMaterial, scheduledDraftJobMaterialDigest: mocks.digest,
@@ -29,9 +30,11 @@ const waveSelection = makeObjectiveTailorWaveCandidateSelection({ scope, sourceG
 const waveWitness = bindObjectiveTailorWaveCandidateWitness(waveSelection, { slotId: "tailor-1", admittedRevision: 5 })!
 const wavePlan = objectiveTailorWavePairPlan(waveWitness)!
 const loaded = {} as LoadedGraph
+const analystSourceSnapshot = { nodes: [{ key: "analyst-node", taskId: "analyst-task", templateId: "analyst" }] }
 const waveLoaded = { rootTaskId: scope.rootTaskId,
-  snapshot: { objectiveTailor: { schemaVersion: OBJECTIVE_TAILOR_GRAPH_SCHEMA_VERSION, sourceNodeCount: 2, slots: [] } },
-  state: { objectiveTailor: { schemaVersion: OBJECTIVE_TAILOR_GRAPH_SCHEMA_VERSION, sourceNodeCount: 2, slots: [] } } } as unknown as LoadedGraph
+  snapshot: { ...analystSourceSnapshot, objectiveTailor: { schemaVersion: OBJECTIVE_TAILOR_GRAPH_SCHEMA_VERSION, sourceNodeCount: 2, slots: [] } },
+  state: { objectiveTailor: { schemaVersion: OBJECTIVE_TAILOR_GRAPH_SCHEMA_VERSION, sourceNodeCount: 2, slots: [] } },
+  tasks: new Map([["analyst-task", { id: "analyst-task", status: "completed", role: "analyst", taskType: "job_analysis" }]]) } as unknown as LoadedGraph
 const source = { preparation: { jobId, sourceDigest: `sha256:${"e".repeat(64)}`, evidenceRefs: ["job"] }, baseResumeId: "resume-1",
   transientSources: [{ sourceRef: `job:${jobId}`, content: { id: jobId, company: "Acme" } }] }
 
@@ -71,11 +74,12 @@ function waveFixture(role: "writer" | "reviewer" = "writer") {
   const client = { query: vi.fn(async (_sql: string, _params: unknown[]) => ({ rows: [row], rowCount: 1 })) }
   const exactSlot = { slotId: "tailor-1", jobId, sourceAnalystNodeKey: "analyst-node", witness: waveWitness,
     writerTaskId: "wave-writer-task", reviewerTaskId: "wave-reviewer-task" }
-  mocks.waveInventory.mockResolvedValue({ marker: waveLoaded.snapshot!.objectiveTailor, occupiedSlots: [exactSlot,
+  mocks.waveInventory.mockResolvedValue({ marker: waveLoaded.snapshot!.objectiveTailor, sourceSnapshot: waveLoaded.snapshot, occupiedSlots: [exactSlot,
     { ...exactSlot, slotId: "tailor-2", jobId: "other-job", writerTaskId: "other-writer", reviewerTaskId: "other-reviewer" }] })
   mocks.source.mockResolvedValue(source)
   mocks.digest.mockReturnValue(materialDigest)
   mocks.readMaterial.mockResolvedValue(materialDigest)
+  mocks.sourceProof.mockResolvedValue({ analystProofDigest: waveWitness.analystProofDigest })
   return { client, row, lease, context }
 }
 
@@ -125,6 +129,7 @@ function correctionWaveFixture(role: "writer" | "reviewer" = "writer") {
   mocks.source.mockResolvedValue(source)
   mocks.digest.mockReturnValue(materialDigest)
   mocks.readMaterial.mockResolvedValue(materialDigest)
+  mocks.sourceProof.mockResolvedValue({ analystProofDigest: waveWitness.analystProofDigest })
   return { client, lease, context, loaded }
 }
 
@@ -195,6 +200,15 @@ describe("Objective tailor child source", () => {
     expect(mocks.waveInventory).toHaveBeenCalledWith(client, scope, waveLoaded)
     expect(mocks.binding).not.toHaveBeenCalled()
     expect(mocks.source).toHaveBeenCalledWith(client, scope.userId, jobId)
+  })
+
+  it("rechecks exact private Analyst proof before a V2 Writer saves the draft", async () => {
+    const { client, lease } = waveFixture()
+    const result = await loadObjectiveTailorChildSource(client as never, scope, waveLoaded, lease)
+    mocks.sourceProof.mockResolvedValue({ analystProofDigest: "f".repeat(64) })
+    await expect(result!.assertCurrentDraftMaterial!(client as never, scope.userId, jobId)).resolves.toBe(false)
+    expect(mocks.sourceProof).toHaveBeenCalledWith(client, scope, waveLoaded.snapshot, waveLoaded.tasks,
+      "analyst-node", jobId, true)
   })
 
   it("admits the exact V2 Reviewer without granting Writer material commit authority", async () => {

@@ -4,8 +4,9 @@ import { parseTaskGraphSnapshot, taskGraphItemId, taskGraphState, type TaskGraph
 import { buildObjectiveTailorWaveCandidateCatalog, resolveObjectiveTailorWaveCandidates } from "./objective-tailor-candidate-v2.js"
 import type { GraphIdentityScope, LoadedGraph } from "./task-graph-pg-state.js"
 
-const mocks = vi.hoisted(() => ({ inventory: vi.fn(), proof: vi.fn(), getJob: vi.fn(), material: vi.fn() }))
+const mocks = vi.hoisted(() => ({ inventory: vi.fn(), proof: vi.fn(), getJob: vi.fn(), material: vi.fn(), analystMaterial: vi.fn() }))
 vi.mock("./objective-tailor-wave-inventory.js", () => ({ readObjectiveTailorWaveInventory: mocks.inventory }))
+vi.mock("./objective-tailor-analyst-material.js", () => ({ readObjectiveTailorAnalystMaterialProof: mocks.analystMaterial }))
 vi.mock("./scheduled-draft-candidate-analyst-proof.js", async importOriginal => ({
   ...await importOriginal<typeof import("./scheduled-draft-candidate-analyst-proof.js")>(),
   readScheduledDraftAnalystProof: mocks.proof,
@@ -74,7 +75,12 @@ function configureParallel(findings: readonly Finding[], materialDigests: Readon
   return jobs
 }
 
-beforeEach(() => vi.clearAllMocks())
+beforeEach(() => {
+  vi.clearAllMocks()
+  mocks.analystMaterial.mockImplementation(async (_client: unknown, _scope: unknown, node: { key: string }, proof: { materialDigests: ReadonlyMap<string, string> }, jobId: string) => ({
+    materialDigest: proof.materialDigests.get(jobId), analystProofDigest: node.key === "analyst" ? "a".repeat(64) : "b".repeat(64),
+  }))
+})
 
 describe("Objective Tailor V2 catalog", () => {
   it("keeps candidate references stable across unrelated graph revisions and exposes only bounded cards", async () => {
@@ -103,6 +109,13 @@ describe("Objective Tailor V2 catalog", () => {
     expect(mocks.getJob.mock.calls.map(([, id]) => id)).toEqual(candidates)
     expect(catalog?.candidates).toHaveLength(8)
     expect(catalog?.candidates.map(card => card.score)).toEqual([8, 7, 6, 5, 4, 3, 2, 1])
+  })
+
+  it("keeps jobs without a matching durable Analyst source proof out of the public catalog", async () => {
+    configure()
+    mocks.analystMaterial.mockResolvedValue(undefined)
+    const catalog = await buildObjectiveTailorWaveCandidateCatalog({ query: vi.fn() } as never, scope, loaded)
+    expect(catalog?.candidates).toEqual([])
   })
 
   it("binds the current proof even when a later Analyst has a higher score for older Job material", async () => {

@@ -6,7 +6,7 @@ import { appendCorrectionWithClient } from "./pg-task-graph-objective-tailor-cor
 import type { TaskGraphExecutionScope } from "./task-graph-command-port.js"
 
 const mocks = vi.hoisted(() => ({ lock: vi.fn(), load: vi.fn(), turnChecks: vi.fn(), assertSteering: vi.fn(), proof: vi.fn(), plan: vi.fn(),
-  digest: vi.fn(), create: vi.fn(), budget: vi.fn(), hasReceipt: vi.fn(), write: vi.fn(), requirements: vi.fn(), inventory: vi.fn(), criteria: vi.fn() }))
+  digest: vi.fn(), create: vi.fn(), budget: vi.fn(), hasReceipt: vi.fn(), write: vi.fn(), requirements: vi.fn(), inventory: vi.fn(), criteria: vi.fn(), sourceProof: vi.fn() }))
 vi.mock("./task-graph-pg-state.js", () => ({ lockTaskGraphScope: mocks.lock, loadTaskGraph: mocks.load }))
 vi.mock("./pg-store-create.js", () => ({ assertPlanningRootHasNoUnresolvedSteering: mocks.assertSteering }))
 vi.mock("./objective-tailor-correction-proof.js", () => ({ verifyAndBindObjectiveTailorCorrectionProof: mocks.proof,
@@ -15,6 +15,7 @@ vi.mock("./objective-tailor-correction-proof.js", () => ({ verifyAndBindObjectiv
 vi.mock("./objective-tailor-correction-plan.js", () => ({ prepareObjectiveTailorCorrectionPlan: mocks.plan }))
 vi.mock("./objective-tailor-wave-inventory.js", () => ({ readObjectiveTailorWaveInventory: mocks.inventory }))
 vi.mock("./scheduled-draft-job-material.js", () => ({ readCurrentScheduledDraftJobMaterialDigest: mocks.digest }))
+vi.mock("./objective-tailor-analyst-material.js", () => ({ readObjectiveTailorAnalystMaterialProofByNode: mocks.sourceProof }))
 vi.mock("./task-graph-pg-create.js", () => ({ createGraphTasks: mocks.create }))
 vi.mock("./pg-task-graph-command-port-schedule.js", () => ({ requireTaskGraphContinuationBudget: mocks.budget, hasPersistedPlanReceipt: mocks.hasReceipt }))
 vi.mock("./task-graph-pg-events.js", () => ({ writePlanReceipt: mocks.write }))
@@ -34,7 +35,8 @@ const newMarker = { ...oldMarker, slots: [{ ...oldMarker.slots[0], correction: {
   reviewerNodeKey: "objective-tailor-wave-correction-reviewer-tailor-1" } }] }
 const ref = { artifactId: "artifact-1", version: 3, contentHash: `sha256:${"a".repeat(64)}`, sourceDigest: `sha256:${"b".repeat(64)}` }
 const proof = { schemaVersion: "agent-harness.v2.objective-tailor-correction-proof.v1", graphRevision: 4, admittedRevision: 5, slotId: "tailor-1",
-  candidateWitness: { slotId: "tailor-1", candidate: { jobId: "job-1", materialDigest: `sha256:${"c".repeat(64)}` } },
+  candidateWitness: { slotId: "tailor-1", sourceAnalystKeys: ["analyst-a"], analystProofDigest: "e".repeat(64),
+    candidate: { jobId: "job-1", materialDigest: `sha256:${"c".repeat(64)}` } },
   writerNodeKey: "objective-tailor-wave-correction-writer-tailor-1", reviewerNodeKey: "objective-tailor-wave-correction-reviewer-tailor-1",
   prior: { writerTaskId: "initial-writer", reviewerTaskId: "initial-reviewer", artifactRef: ref,
     artifactVersion: { ...ref, artifactType: "cover_letter", taskId: "initial-writer", previousHash: null },
@@ -78,6 +80,7 @@ beforeEach(() => {
   mocks.lock.mockResolvedValue(parent); mocks.load.mockImplementation(async () => loaded())
   mocks.turnChecks.mockResolvedValue(undefined); mocks.assertSteering.mockResolvedValue(undefined)
   mocks.proof.mockResolvedValue(proof); mocks.plan.mockReturnValue(plan); mocks.inventory.mockResolvedValue(undefined)
+  mocks.sourceProof.mockResolvedValue({ analystProofDigest: proof.candidateWitness.analystProofDigest })
   mocks.digest.mockResolvedValue(proof.candidateWitness.candidate.materialDigest); mocks.create.mockResolvedValue(created)
   mocks.budget.mockResolvedValue(undefined); mocks.hasReceipt.mockResolvedValue(false); mocks.write.mockResolvedValue(undefined); mocks.criteria.mockResolvedValue(undefined)
   mocks.requirements.mockReturnValue({ status: "valid", requirements: [] })
@@ -96,7 +99,9 @@ describe("Objective Tailor correction PostgreSQL command", () => {
     expect(fake.calls.some(call => call.sql.includes('JOIN "agent_steps"') && call.sql.includes("step.\"status\" = 'streaming'"))).toBe(true)
     expect(mocks.proof).toHaveBeenCalledWith(expect.objectContaining({ slotId: "tailor-1", expectedRevision: 4,
       lease: expect.objectContaining({ ownerId: scope.turnLeaseOwner, leaseVersion: scope.turnLeaseVersion }) }))
-    expect(fake.calls.some(call => call.sql.includes('FROM "Job"') && call.sql.includes("FOR SHARE"))).toBe(false)
+    expect(fake.calls.some(call => call.sql.includes('FROM "Job"') && call.sql.includes("FOR SHARE"))).toBe(true)
+    expect(mocks.sourceProof).toHaveBeenCalledWith(fake.client, expect.objectContaining({ userId: scope.userId, turnId: scope.turnId }),
+      expect.any(Object), expect.any(Map), "analyst-a", "job-1")
     const headFence = fake.calls.find(call => call.sql.includes('FROM "agent_artifact" AS artifact'))
     expect(headFence?.sql).toContain("FOR SHARE OF artifact NOWAIT")
     expect(headFence?.values).toEqual([ref.artifactId, scope.userId, "job-1", scope.sessionId, "initial-writer", ref.contentHash, ref.sourceDigest, null])
@@ -184,6 +189,15 @@ describe("Objective Tailor correction PostgreSQL command", () => {
     })
     await expect(appendCorrectionWithClient(fake.client, { scope, expectedRevision: 4, correctionSlotId: "tailor-1" }))
       .rejects.toMatchObject({ code: "objective_tailor_correction_stale" })
+    expect(mocks.create).not.toHaveBeenCalled(); expect(mocks.write).not.toHaveBeenCalled()
+  })
+
+  it("fails closed before creating correction tasks when the private Analyst proof drifts", async () => {
+    const fake = dbClient()
+    mocks.sourceProof.mockResolvedValue({ analystProofDigest: "f".repeat(64) })
+    await expect(appendCorrectionWithClient(fake.client, { scope, expectedRevision: 4, correctionSlotId: "tailor-1" }))
+      .rejects.toMatchObject({ code: "objective_tailor_correction_source_stale" })
+    expect(fake.calls.some(call => call.sql.includes('FROM "Job"') && call.sql.includes("FOR SHARE"))).toBe(true)
     expect(mocks.create).not.toHaveBeenCalled(); expect(mocks.write).not.toHaveBeenCalled()
   })
 })
