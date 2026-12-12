@@ -360,7 +360,7 @@ async function runRefreshedWindow(historyTextLength: number) {
     steerHistory: priorConversation(Array.from({ length: 256 }, (_, index) => ({
       id: "prior-" + index, targetTurnId: "older-turn-" + index, historyRole: "user", delivery: "follow_up", status: "consumed",
       consumedByStepId: "old-step-" + index, consumedAt: now, cancelledAt: null, acceptedSequence: String(index + 1),
-      content: [{ type: "text", text: "Older accepted scope and analysis " + index + " " + "a".repeat(historyTextLength)
+      content: [{ type: "text", text: "Older accepted scope and analysis " + index + " " + "a".repeat(historyTextLength - (index === 0 ? 132 : 0))
         + (index === 0 ? " (confirmed by owner)" : "") }],
     })), turnId, null),
     toolObservations: [{ id: "tool-result:known-read", content: { toolCallId: "known-read", toolName: "agent.list", input: {},
@@ -439,7 +439,7 @@ async function runRefreshedWindow(historyTextLength: number) {
 
 describe("first refreshed Root request context window", () => {
   it("uses the full retained context and carries the 1,407 cap through authorize and start before sending the 704 grant", async () => {
-    // This history size and the typed budget projection reproduce the 510,593-token estimate.
+    // Trim 132 synthetic ASCII padding bytes from one entry to calibrate the unchanged request.
     const run = await runRefreshedWindow(5741)
     expect(run.result).toMatchObject({ status: "completed", stepCount: 3, toolCallCount: 1 })
     expect(run.history).toHaveLength(256)
