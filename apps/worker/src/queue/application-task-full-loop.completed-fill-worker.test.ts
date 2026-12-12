@@ -122,7 +122,7 @@ describe("guarded completed Fill fixture Worker", () => {
     if (change.unpaused) fixture.queue.isPaused.mockResolvedValue(false)
     if (change.foreign) fixture.queue.getJobCounts.mockResolvedValue({ waiting: 1, active: 0, delayed: 0, paused: 1, "waiting-children": 0, prioritized: 0 })
     if (change.active) fixture.queue.getJobCounts.mockResolvedValue({ waiting: 0, active: 1, delayed: 0, paused: 0, "waiting-children": 0, prioritized: 0 })
-    if (change.payload) fixture.job.data = { ...fixture.job.data, extra: true }
+    if (change.payload) fixture.job.data = { ...(fixture.job.data as Record<string, unknown>), extra: true } as typeof fixture.job.data
     if (change.malformed) fixture.input.target = target({ dispatchTopic: "application.submit.dispatch" })
     if (change.legacyDestination) fixture.input.target = target({
       submitPayload: Object.freeze({ ...fixture.persistedTarget.submitPayload, applyUrl: "https://boards.greenhouse.io/example/jobs/1" }),

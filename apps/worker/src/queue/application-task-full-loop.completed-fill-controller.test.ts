@@ -36,7 +36,7 @@ function deferred() {
 
 function fakeTransport(token = "one-use-token") {
   const handle = { request: undefined as unknown, attemptToken: token,
-    continue: vi.fn(async () => Object.freeze({ status: "started", attemptToken: token })),
+    continue: vi.fn(async (_signal?: AbortSignal) => Object.freeze({ status: "started", attemptToken: token })),
     close: vi.fn(async () => "closed" as const) }
   const adapter = Object.freeze({
     prepareHeld: vi.fn(async (request: unknown, attemptToken: string) => {

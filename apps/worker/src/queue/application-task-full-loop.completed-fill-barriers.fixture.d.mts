@@ -15,4 +15,4 @@ export type CompletedFillStopBarriers = Readonly<{
   release(phase: CompletedFillBarrierPhase): boolean
   close(): Promise<"closed" | "uncertain">
 }>
-export function createCompletedFillStopBarriers(order: CompletedFillBarrierOrder): CompletedFillStopBarriers
+export function createCompletedFillStopBarriers(order: string): CompletedFillStopBarriers
