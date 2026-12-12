@@ -2,6 +2,7 @@ import type pg from "pg"
 import type { TurnLease } from "../turns/lease.js"
 import { resolveRootTaskVerificationRequirements } from "../context/root-task-objective.js"
 import { readCurrentScheduledDraftJobMaterialDigest } from "./scheduled-draft-job-material.js"
+import { readObjectiveTailorAnalystMaterialProofByNode } from "./objective-tailor-analyst-material.js"
 import { assertPlanningRootHasNoUnresolvedSteering } from "./pg-store-create.js"
 import { createGraphTasks } from "./task-graph-pg-create.js"
 import { requireTaskGraphContinuationBudget, hasPersistedPlanReceipt } from "./pg-task-graph-command-port-schedule.js"
@@ -59,7 +60,12 @@ export async function appendCorrectionWithClient(client: pg.PoolClient, raw: unk
   const plan = prepareObjectiveTailorCorrectionPlan({ current, proof })
   if (!plan || plan.proof.graphRevision !== expectedRevision || plan.proof.admittedRevision !== expectedRevision + 1) throw stale()
   const jobId = proof.candidateWitness.candidate.jobId
-  if (await readCurrentScheduledDraftJobMaterialDigest(client, scope.userId, jobId) !== proof.candidateWitness.candidate.materialDigest) {
+  const job = await client.query(`SELECT "id" FROM "Job" WHERE "id" = $1 AND "userId" = $2 FOR SHARE`, [jobId, scope.userId])
+  const sourceProof = await readObjectiveTailorAnalystMaterialProofByNode(client, { userId: scope.userId, sessionId: scope.sessionId,
+    turnId: scope.turnId, rootTaskId: scope.rootTaskId, parentTaskId: scope.parentTaskId }, loaded.snapshot,
+  loaded.tasks, proof.candidateWitness.sourceAnalystKeys[0]!, jobId)
+  if (job.rows.length !== 1 || !sourceProof || sourceProof.analystProofDigest !== proof.candidateWitness.analystProofDigest
+    || await readCurrentScheduledDraftJobMaterialDigest(client, scope.userId, jobId) !== proof.candidateWitness.candidate.materialDigest) {
     throw new TaskGraphCommandError("objective_tailor_correction_source_stale", "The reviewed Job source material changed")
   }
   if (!await lockReviewedArtifactHead(client, scope, proof)) throw stale()

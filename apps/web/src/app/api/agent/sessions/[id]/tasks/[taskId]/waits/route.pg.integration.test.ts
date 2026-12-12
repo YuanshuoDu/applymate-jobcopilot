@@ -269,7 +269,7 @@ async function getWait(
   fixture: Fixture,
   token?: string,
   search = "",
-  options: Readonly<{ authenticatedUserId?: string; assertCandidateRole?: boolean }> = {},
+  options: Readonly<{ authenticatedUserId?: string; assertCandidateRole?: boolean; taskId?: string }> = {},
 ): Promise<Response> {
   const expectedUserId = token ? options.authenticatedUserId ?? fixture.ownerId : null
   const tenantStore = databaseConfig?.rlsEnabled ? await import("@/lib/db/tenant-store") : null
@@ -285,8 +285,9 @@ async function getWait(
     }
     const invoke = async () => {
       if (tenantStore) expect(tenantStore.currentTenantUserId()).toBeNull()
-      const response = await GET(waitRequest(fixture.sessionId, fixture.parentTaskId, token, search), {
-        params: Promise.resolve({ id: fixture.sessionId, taskId: fixture.parentTaskId }),
+      const taskId = options.taskId ?? fixture.parentTaskId
+      const response = await GET(waitRequest(fixture.sessionId, taskId, token, search), {
+        params: Promise.resolve({ id: fixture.sessionId, taskId }),
       })
 
       if (activeUserPolicyProbe) {
@@ -458,6 +459,27 @@ async function createFixture(options: FixtureOptions = {}): Promise<Fixture> {
     waitId, targetIds, deadlineAt, parentDeadlineAt, secret }
   await createWait(fixture, { id: waitId, mode: options.mode ?? "all" })
   return fixture
+}
+
+async function prepareRootWait(fixture: Fixture): Promise<string> {
+  const stepId = `wait-root-step-${randomUUID()}`
+  await createStep({ id: stepId, sessionId: fixture.sessionId, turnId: fixture.turnId,
+    taskId: fixture.rootTaskId, attempt: 1, ordinal: 8, secret: fixture.secret })
+  await db().subAgentTask.update({ where: { id: fixture.rootTaskId }, data: {
+    status: "waiting", leaseOwner: null, leaseExpiresAt: null,
+    result: { status: "waiting_for_dependency", waitId: fixture.waitId },
+  } })
+  await db().agentTurn.update({ where: { id: fixture.turnId }, data: {
+    status: "waiting_for_dependency", leaseOwnerId: null, leaseExpiresAt: null, leaseStartedAt: null,
+  } })
+  await db().subAgentTask.updateMany({
+    where: { id: { in: [...fixture.targetIds] }, sessionId: fixture.sessionId, turnId: fixture.turnId },
+    data: { parentTaskId: fixture.rootTaskId },
+  })
+  await db().agentWaitCondition.update({ where: { id: fixture.waitId }, data: {
+    parentTaskId: fixture.rootTaskId, stepId,
+  } })
+  return stepId
 }
 
 async function createForeignTarget(fixture: Fixture, ownerId: string): Promise<string> {
@@ -669,6 +691,55 @@ describeWithDatabase("authenticated task wait projection on disposable PostgreSQ
     } })
     expect(after).toEqual(before)
   })
+
+  it("projects only the exact suspended Root wait named by the persisted Root outcome", async () => {
+    const fixture = await createFixture()
+    const rootStepId = await prepareRootWait(fixture)
+    const token = await signedBearer(fixture.ownerId)
+    const before = await db().agentWaitCondition.findUnique({ where: { id: fixture.waitId }, select: {
+      status: true, parentTaskId: true, stepId: true, targetTaskIds: true, result: true, consumedAt: true, suspendedAt: true,
+    } })
+    expect(before).toMatchObject({
+      status: "waiting", parentTaskId: fixture.rootTaskId, stepId: rootStepId,
+      consumedAt: null, suspendedAt: expect.any(Date),
+    })
+    const response = await getWait(fixture, token, "", { taskId: fixture.rootTaskId, assertCandidateRole: true })
+    const text = await response.text()
+    expect(response.status).toBe(200)
+    expect(JSON.parse(text)).toEqual({ wait: {
+      mode: "all", status: "waiting", deadlineAt: fixture.deadlineAt.toISOString(), parentDeadlineAt: null, targets: [
+        { taskId: fixture.targetIds[0], label: "scout", status: "completed", matched: true },
+        { taskId: fixture.targetIds[1], label: "analyst", status: "running", matched: false },
+      ],
+    } })
+    for (const secret of [fixture.secret, fixture.waitId, "PRIVATE_IDEMPOTENCY_", "private goal", "privateContext", "privateOutput"]) {
+      expect(text).not.toContain(secret)
+    }
+    const after = await db().agentWaitCondition.findUnique({ where: { id: fixture.waitId }, select: {
+      status: true, parentTaskId: true, stepId: true, targetTaskIds: true, result: true, consumedAt: true, suspendedAt: true,
+    } })
+    expect(after).toEqual(before)
+  })
+
+  it.each(["mismatched Root outcome waitId", "non-waiting Turn", "active Turn lease", "competing current Root wait"] as const)(
+    "returns no Root wait for %s", async reason => {
+      const fixture = await createFixture()
+      const rootStepId = await prepareRootWait(fixture)
+      if (reason === "mismatched Root outcome waitId") {
+        await db().subAgentTask.update({ where: { id: fixture.rootTaskId }, data: {
+          result: { status: "waiting_for_dependency", waitId: `other-${fixture.waitId}` },
+        } })
+      } else if (reason === "non-waiting Turn") {
+        await db().agentTurn.update({ where: { id: fixture.turnId }, data: { status: "in_progress" } })
+      } else if (reason === "active Turn lease") {
+        await db().agentTurn.update({ where: { id: fixture.turnId }, data: {
+          leaseOwnerId: "root-wait-fixture-active-lease", leaseExpiresAt: new Date(Date.now() + 60_000),
+        } })
+      } else {
+        await createWait(fixture, { parentTaskId: fixture.rootTaskId, stepId: rootStepId, idempotencyKey: `root-competitor-${randomUUID()}` })
+      }
+      await expectNoProjection(await getWait(fixture, await signedBearer(fixture.ownerId), "", { taskId: fixture.rootTaskId }))
+    })
 
   it("keeps an expired wait deadline visible while the parent deadline remains live", async () => {
     const fixture = await createFixture({ deadlineAt: new Date(Date.now() - 1_000) })

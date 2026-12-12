@@ -1,8 +1,8 @@
 import { describe, expect, it, vi } from "vitest"
 
 import { SessionPauseRequestedError } from "../session-gate.js"
-import { TurnQuestionStoreError, type TurnQuestionStore } from "./turn-question-contract.js"
-import { executeNativeQuestionTool, isTurnStateRefreshRetryError, nativeQuestionCallId, nativeQuestionResultCall, nativeQuestionResultMatches, questionWaitResult, readPendingNativeQuestion, recoverableNativeQuestionCalls, recoverPendingNativeQuestion } from "./turn-execution-question.js"
+import { OBJECTIVE_ANALYST_LOCATION_PURPOSE, TurnQuestionStoreError, TurnQuestionSteeringRefreshCommittedError, type TurnQuestionStore } from "./turn-question-contract.js"
+import { executeNativeQuestionTool, isCommittedQuestionSteeringRefreshRetryError, isTurnStateRefreshRetryError, nativeQuestionCallId, nativeQuestionResultCall, nativeQuestionResultMatches, questionWaitResult, readPendingNativeQuestion, recoverableNativeQuestionCalls, recoverPendingNativeQuestion } from "./turn-execution-question.js"
 import { OrphanPauseUsageRecoveredError } from "./turn-question-store-events.js"
 import type { TurnExecutionIdentity, TurnExecutionOptions, TurnExecutionStore } from "./turn-execution-types.js"
 import { TurnExecutionEventWriter } from "./turn-execution-events.js"
@@ -45,7 +45,10 @@ describe("native question runtime decisions", () => {
     expect(nativeQuestionResultMatches(output.toolCalls[0]?.arguments, { ...intent, privateOwner: "user-1" })).toBe(false)
   })
 
-  it("carries only branded Router evidence to private storage and keeps event projections redacted", async () => {
+  it.each([
+    ["ordinary", output.toolCalls[0]!.arguments, "Which city?"],
+    ["Objective location", { purpose: OBJECTIVE_ANALYST_LOCATION_PURPOSE }, OBJECTIVE_ANALYST_LOCATION_PURPOSE],
+  ] as const)("carries only branded Router evidence for a %s question and keeps event projections redacted", async (_label, args, privateInput) => {
     const storedItems = new Map<string, unknown>(), eventPayloads: unknown[] = [], subscriberPayloads: unknown[] = []
     const store: TurnExecutionStore = {
       startStep: async ({ ordinal }) => ({ id: "step-1", ordinal }), updateStep: async () => undefined,
@@ -68,19 +71,19 @@ describe("native question runtime decisions", () => {
       subscribe: event => { subscriberPayloads.push(event.payload) }, idFactory: prefix => prefix,
     }
     const writer = new TurnExecutionEventWriter(executionOptions)
-    const call = output.toolCalls[0]!
-    const result = await executeNativeQuestionTool(executionOptions, writer, { id: "step-1", ordinal: 0 }, call, output,
+    const call = { ...output.toolCalls[0]!, arguments: args }
+    const result = await executeNativeQuestionTool(executionOptions, writer, { id: "step-1", ordinal: 0 }, call, { ...output, toolCalls: [call] },
       () => new Date("2026-11-05T12:00:00Z"), vi.fn())
 
     expect(nativeQuestionResultCall(identity, "step-1", call, result)).toEqual({ stepId: "step-1", toolCallId: "call-1" })
     const callItem = [...storedItems.values()].find(value => JSON.stringify(value).includes('"toolName":"agent.ask_user"'))
     const resultItem = [...storedItems.values()].find(value => JSON.stringify(value).includes('"nativeQuestionAttestation"'))
-    expect(JSON.stringify(callItem)).toContain("Which city?")
+    expect(JSON.stringify(callItem)).toContain(privateInput)
     expect(JSON.stringify(resultItem)).toContain("nativeQuestionAttestation")
-    expect(JSON.stringify(resultItem)).not.toContain("Which city?")
+    expect(JSON.stringify(resultItem)).not.toContain(privateInput)
     expect(JSON.stringify(resultItem)).not.toContain("berlin")
     const projected = JSON.stringify({ eventPayloads, subscriberPayloads, lifecycle: lifecycleSink.events })
-    expect(projected).not.toContain("Which city?")
+    expect(projected).not.toContain(privateInput)
     expect(projected).not.toContain("berlin")
     expect(projected).not.toContain("nativeQuestionAttestation")
   })
@@ -185,6 +188,12 @@ describe("native question runtime decisions", () => {
   it("retries uncertain wait commits without converting pause or owner fences", async () => {
     const failed = options({ waitForQuestion: async () => { throw new Error("temporary database failure") } })
     await expect(questionWaitResult(failed, "step-1", "call-1", () => new Date(), 1, 1)).rejects.toMatchObject({ code: "prepared_question_wait_retry_required" })
+    const committedRefresh = new TurnQuestionSteeringRefreshCommittedError()
+    const refreshResult = await questionWaitResult(options({ waitForQuestion: async () => { throw committedRefresh } }),
+      "step-1", "call-1", () => new Date(), 1, 1).then(() => null, error => error as unknown)
+    expect(refreshResult).toBe(committedRefresh)
+    expect(isCommittedQuestionSteeringRefreshRetryError(refreshResult)).toBe(true)
+    expect(isTurnStateRefreshRetryError(refreshResult)).toBe(true)
     const pause = new SessionPauseRequestedError()
     await expect(questionWaitResult(options({ waitForQuestion: async () => { throw pause } }), "step-1", "call-1", () => new Date(), 1, 1)).rejects.toBe(pause)
     const lost = new Error("lost lease")

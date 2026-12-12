@@ -1,3 +1,5 @@
+import { parseRootOutputTokenBudget } from "@jobcopilot/shared/root-output-token-budget"
+
 export const OBJECTIVE_TAILOR_WAVE_BUDGET_PROFILE = "agent-harness.v2.objective-tailor-execution-budget.v1" as const
 
 export type ObjectiveTailorWaveBudgetDisposition = "legacy" | "wave" | "invalid"
@@ -11,9 +13,13 @@ export function objectiveTailorWaveBudgetDisposition(value: unknown): ObjectiveT
     if (!profile) return "legacy"
     if (!profile.enumerable || !("value" in profile)) return "invalid"
     const row = exactRecord(value, ["limits", "objectiveTailorProfile"])
-    const limits = row && exactRecord(row.limits, ["maxSteps"])
-    return row?.objectiveTailorProfile === OBJECTIVE_TAILOR_WAVE_BUDGET_PROFILE && limits?.maxSteps === 96
-      ? "wave" : "invalid"
+    const limits = row && (exactRecord(row.limits, ["maxSteps"]) ?? exactRecord(row.limits, ["maxSteps", "maxOutputTokens"]))
+    if (row?.objectiveTailorProfile !== OBJECTIVE_TAILOR_WAVE_BUDGET_PROFILE || limits?.maxSteps !== 96) return "invalid"
+    if (Object.hasOwn(limits, "maxOutputTokens")) {
+      if (typeof limits.maxOutputTokens !== "number") return "invalid"
+      parseRootOutputTokenBudget(String(limits.maxOutputTokens))
+    }
+    return "wave"
   } catch { return "invalid" }
 }
 

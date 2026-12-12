@@ -144,8 +144,14 @@ function objectiveInput(value: unknown): boolean {
 
 function objectiveBudget(value: unknown): boolean {
   const budget = record(value), limits = record(budget?.limits)
-  return !!budget && exact(budget, ['limits', 'objectiveTailorProfile']) && !!limits && exact(limits, ['maxSteps'])
-    && limits.maxSteps === 96 && budget.objectiveTailorProfile === OBJECTIVE_TAILOR_EXECUTION_BUDGET_PROFILE
+  if (!budget || !exact(budget, ['limits', 'objectiveTailorProfile']) || !limits
+    || limits.maxSteps !== 96 || budget.objectiveTailorProfile !== OBJECTIVE_TAILOR_EXECUTION_BUDGET_PROFILE) return false
+  const hasOutputLimit = Object.hasOwn(limits, 'maxOutputTokens')
+  if (!exact(limits, hasOutputLimit ? ['maxSteps', 'maxOutputTokens'] : ['maxSteps'])) return false
+  if (!hasOutputLimit) return true
+  const maxOutputTokens = limits.maxOutputTokens
+  return typeof maxOutputTokens === 'number' && Number.isSafeInteger(maxOutputTokens)
+    && maxOutputTokens >= 0 && maxOutputTokens <= 2_147_483_647
 }
 
 function exact(value: Record<string, unknown> | undefined, keys: readonly string[]): boolean {

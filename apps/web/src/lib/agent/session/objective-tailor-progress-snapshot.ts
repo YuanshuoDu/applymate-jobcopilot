@@ -16,7 +16,7 @@ export function parseObjectiveTailorProgressSnapshot(value: unknown): ObjectiveT
     const row = record(value, ['nodes', 'objectiveTailor', 'schemaVersion'], ['rootSuccessCriteria'])
     const nodes = row && dense(row.nodes, OBJECTIVE_TAILOR_GRAPH_MAX_NODES)
     if (!row || row.schemaVersion !== SNAPSHOT_SCHEMA || !nodes) return undefined
-    if (Object.hasOwn(row, 'rootSuccessCriteria') && !textList(row.rootSuccessCriteria, 8, 320, 1)) return undefined
+    if (Object.hasOwn(row, 'rootSuccessCriteria') && !nonEmptyTextList(row.rootSuccessCriteria, 8, 320, 1)) return undefined
     const marker = parseObjectiveTailorGraph(row.objectiveTailor, nodes)
     if (!marker || nodes.some(node => !validNode(node))
       || new Set(nodes.map(node => (node as Record<string, unknown>).key)).size !== nodes.length
@@ -34,16 +34,24 @@ export function objectiveTailorProgressHint(snapshot: ObjectiveTailorProgressSna
 }
 
 function validNode(value: unknown): boolean {
-  const node = record(value, BASE_NODE_KEYS, ['registeredScoutEnvelope', 'verification'])
+  const node = record(value, BASE_NODE_KEYS, ['registeredScoutEnvelope', 'repairOf', 'verification'])
   if (!node || !identifier(node.key, 128) || !identifier(node.taskId, 128) || !identifier(node.templateId, 128)
-    || !text(node.goal, 4_000) || !textList(node.successCriteria, 32, 1_000, 0)
+    || !nonEmptyText(node.goal, 4_000) || !nonEmptyTextList(node.successCriteria, 32, 1_000, 0)
     || !textList(node.dependsOn, 8, 128, 0) || !Number.isSafeInteger(node.depth) || Number(node.depth) < 1 || Number(node.depth) > 8) return false
   const isSource = node.templateId === 'scout' || node.templateId === 'analyst'
   if (!isSource && node.templateId !== 'cover_letter_writer' && node.templateId !== 'cover_letter_reviewer') return false
-  if (isSource !== Object.hasOwn(node, 'verification') || (isSource ? node.verificationDisposition !== 'typed' : node.verificationDisposition !== 'specialized')) return false
+  if (isSource !== Object.hasOwn(node, 'verification') || (isSource ? node.verificationDisposition !== 'typed' : node.verificationDisposition !== 'specialized')
+    || (Object.hasOwn(node, 'repairOf') && (!isSource || !validRepairOf(node.repairOf)))) return false
   if (Object.hasOwn(node, 'verification') && !validVerification(node.verification, node.templateId as string)) return false
   if (Object.hasOwn(node, 'registeredScoutEnvelope') && (node.templateId !== 'scout' || !validScoutEnvelope(node.registeredScoutEnvelope))) return false
   return true
+}
+
+function validRepairOf(value: unknown): boolean {
+  const repair = record(value, ['criterionIds', 'graphRootTaskId', 'nodeKey', 'taskId'])
+  return !!repair && nonEmptyText(repair.graphRootTaskId, 128) && nonEmptyText(repair.nodeKey, 128)
+    && nonEmptyText(repair.taskId, 128) && nonEmptyTextList(repair.criterionIds, 8, 64, 1)
+    && new Set(repair.criterionIds as string[]).size === (repair.criterionIds as string[]).length
 }
 
 function validVerification(value: unknown, templateId: string): boolean {
@@ -133,6 +141,15 @@ function identifier(value: unknown, maximum: number): value is string {
 
 function text(value: unknown, maximum: number): value is string {
   return typeof value === 'string' && value.length <= maximum && value.trim() === value
+}
+
+function nonEmptyText(value: unknown, maximum: number): value is string {
+  return typeof value === 'string' && value.length <= maximum && value.trim().length > 0
+}
+
+function nonEmptyTextList(value: unknown, maximum: number, textMaximum: number, minimum: number): value is string[] {
+  const rows = dense(value, maximum)
+  return !!rows && rows.length >= minimum && rows.every(item => nonEmptyText(item, textMaximum))
 }
 
 function textList(value: unknown, maximum: number, textMaximum: number, minimum: number): value is string[] {

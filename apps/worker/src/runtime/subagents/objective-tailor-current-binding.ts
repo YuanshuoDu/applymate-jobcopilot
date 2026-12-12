@@ -57,14 +57,17 @@ export async function readCurrentObjectiveTailorBinding(
   const writerTask = loaded.tasks.get(writer.taskId), reviewerTask = loaded.tasks.get(reviewer.taskId)
   if (!writerTask || !reviewerTask || writerTask.role !== "writer" || writerTask.taskType !== "cover_letter_draft"
     || reviewerTask.role !== "reviewer" || reviewerTask.taskType !== "cover_letter_review"
-    || writerTask.status !== writerRow.status || reviewerTask.status !== reviewerRow.status
-    || !matchesPairContext(writerRow.context, plan.templates.cover_letter_writer!, scope, writer, loaded)
-    || !matchesPairContext(reviewerRow.context, plan.templates.cover_letter_reviewer!, scope, reviewer, loaded)) return { status: "invalid" }
+    || writerTask.status !== writerRow.status || reviewerTask.status !== reviewerRow.status) return { status: "invalid" }
+  const writerContext = readPairContext(writerRow.context, plan.templates.cover_letter_writer!.context)
+  const reviewerContext = readPairContext(reviewerRow.context, plan.templates.cover_letter_reviewer!.context)
+  if (!writerContext || !reviewerContext) return { status: "invalid" }
   const witness = parseObjectiveTailorCandidateWitness(contextWitness(children.rows))
   if (!witness || !parseObjectiveTailorCandidateWitness(writerRow.context && record(writerRow.context)?.objectiveTailorCandidateWitness)
     || canonicalTaskGraphJson(record(writerRow.context)?.objectiveTailorCandidateWitness) !== canonicalTaskGraphJson(witness)
     || canonicalTaskGraphJson(record(reviewerRow.context)?.objectiveTailorCandidateWitness) !== canonicalTaskGraphJson(witness)
     || !await revalidateObjectiveTailorCandidateWitness(client, scope, loaded, witness)) return { status: "invalid" }
+  if (!matchesPairDependencies(writerContext, scope, writer, loaded, witness.sourceAnalystKeys)
+    || !matchesPairDependencies(reviewerContext, scope, reviewer, loaded)) return { status: "invalid" }
   return { status: "bound", witness, writerTaskId: writer.taskId, reviewerTaskId: reviewer.taskId }
 }
 
@@ -81,15 +84,19 @@ function validOwnedRow(row: Row, scope: GraphIdentityScope, taskId: string, role
   return row.id === taskId && row.userId === scope.userId && row.sessionId === scope.sessionId && row.turnId === scope.turnId
     && row.rootTaskId === scope.rootTaskId && row.parentTaskId === scope.parentTaskId && row.role === role && row.taskType === taskType
 }
-function matchesPairContext(value: unknown, template: Readonly<{ context?: unknown }>, scope: GraphIdentityScope,
-  node: Readonly<{ dependsOn: readonly string[] }>, loaded: LoadedGraph): boolean {
-  const context = record(value), expected = record(template.context)
+type PairContext = Readonly<{ context: Row; expected: Row }>
+function readPairContext(value: unknown, templateContext: unknown): PairContext | undefined {
+  const context = record(value), expected = record(templateContext)
   if (!context || !expected || context.objectiveTailorCandidateMode !== true
     || canonicalTaskGraphJson(context.selectedJobPreparation) !== canonicalTaskGraphJson(expected.selectedJobPreparation)
-    || canonicalTaskGraphJson(context.objectiveTailorCandidateWitness) !== canonicalTaskGraphJson(expected.objectiveTailorCandidateWitness)) return false
-  const hasDependency = Object.hasOwn(context, "taskGraphDependencyResults"), base = { ...context }
+    || canonicalTaskGraphJson(context.objectiveTailorCandidateWitness) !== canonicalTaskGraphJson(expected.objectiveTailorCandidateWitness)) return undefined
+  const base = { ...context }
   delete base.taskGraphDependencyResults
-  if (canonicalTaskGraphJson(base) !== canonicalTaskGraphJson(expected)) return false
+  return canonicalTaskGraphJson(base) === canonicalTaskGraphJson(expected) ? { context, expected } : undefined
+}
+function matchesPairDependencies({ context, expected }: PairContext, scope: GraphIdentityScope,
+  node: Readonly<{ dependsOn: readonly string[] }>, loaded: LoadedGraph, verifiedObjectiveTailorAnalystKeys?: readonly string[]): boolean {
+  const hasDependency = Object.hasOwn(context, "taskGraphDependencyResults")
   const dependenciesComplete = node.dependsOn.every(key => loaded.state?.nodes.find(item => item.key === key)?.status === "completed")
   if (!hasDependency) return !dependenciesComplete
   if (!dependenciesComplete) return false
@@ -99,9 +106,11 @@ function matchesPairContext(value: unknown, template: Readonly<{ context?: unkno
       if (!dependencyNode || !task) throw new Error("task_graph_dependency_missing")
       return { ...scope, key, taskId: dependencyNode.taskId, status: task.status, role: task.role,
         expectedOutputSchema: task.expectedOutputSchema, result: task.result, failureReason: task.failureReason,
-        verificationDisposition: dependencyNode.verificationDisposition, verification: dependencyNode.verification }
+        verificationDisposition: dependencyNode.verificationDisposition, verification: dependencyNode.verification,
+        ...(dependencyNode.repairOf ? { repairOf: dependencyNode.repairOf } : {}) }
     })
-    const expectedContext = materializeTaskGraphDependencyContext(expected, scope, node.dependsOn, dependencies)
+    const expectedContext = materializeTaskGraphDependencyContext(expected, scope, node.dependsOn, dependencies,
+      verifiedObjectiveTailorAnalystKeys ? { verifiedObjectiveTailorAnalystKeys } : undefined)
     return canonicalTaskGraphJson(context) === canonicalTaskGraphJson(expectedContext)
   } catch { return false }
 }

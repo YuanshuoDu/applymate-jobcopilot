@@ -76,7 +76,7 @@ describe('readFinalTaskGraphSourceSnapshot', () => {
     const { graph, finalContent } = wave()
     expect(graph.nodes).toHaveLength(27)
     expect(parseTaskGraphSnapshot(graph)).toBeNull()
-    const result = readFinalTaskGraphSourceSnapshot(graph, finalContent)
+    const result = readFinalTaskGraphSourceSnapshot(graph, finalContent, 4)
     expect(result?.kind).toBe('objective-tailor')
     expect(result?.snapshot.nodes).toHaveLength(7)
     expect(result?.snapshot.nodes.map(node => node.templateId)).toEqual([
@@ -99,6 +99,9 @@ describe('readFinalTaskGraphSourceSnapshot', () => {
     expect(readFinalTaskGraphSourceSnapshot(valid.graph, { text: 'Answer', objectiveTailorFinalOutcomes: {
       ...valid.finalContent.objectiveTailorFinalOutcomes, privateProof: 'secret',
     } })).toBeNull()
+    expect(readFinalTaskGraphSourceSnapshot(valid.graph, { text: 'Answer', objectiveTailorFinalOutcomes: {
+      ...valid.finalContent.objectiveTailorFinalOutcomes, graphRevision: 4,
+    } }, 4)).toBeNull()
     expect(readFinalTaskGraphSourceSnapshot(valid.graph, { text: 'Answer', objectiveTailorFinalOutcomes: {
       ...valid.finalContent.objectiveTailorFinalOutcomes,
       slots: valid.finalContent.objectiveTailorFinalOutcomes.slots.slice(0, 7),

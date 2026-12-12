@@ -1,3 +1,4 @@
+import { Buffer } from "node:buffer"
 import { describe, expect, it, vi } from "vitest"
 import type pg from "pg"
 import { OBJECTIVE_TAILOR_GRAPH_SCHEMA_VERSION } from "@jobcopilot/agent-protocol"
@@ -913,7 +914,7 @@ describe("createGraphTasks", () => {
     expect(fixture.query).not.toHaveBeenCalled()
   })
 
-  it("covers an Objective Tailor pair from the exact typed Scout and Analyst prefix", async () => {
+  it("schedules an Objective Tailor pair from the exact typed Scout and near-limit Analyst prefix", async () => {
     const scope = { userId: "user-1", sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1", parentTaskId: "root-1",
       stepId: "step", turnLeaseOwner: "turn", turnLeaseVersion: 1, parentLeaseOwner: "parent", parentAttemptCount: 1 }
     const scoutWithLocation = { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION_V2, role: "scout", criteria: [
@@ -943,11 +944,14 @@ describe("createGraphTasks", () => {
     const priorIds = new Map([["scout-source", "scout-task"], ["analyst-source", "analyst-task"]])
     const analystResult = { schemaVersion: ROLE_RESULT_SCHEMA, role: "analyst", status: "completed", findings: [
       { jobId: "f47ac10b-58cc-4372-a567-0e02b2c3d479", score: 8.4, evidenceIds: ["evidence-1"] },
-    ], evidence: [{ id: "evidence-1", kind: "job", ref: "f47ac10b-58cc-4372-a567-0e02b2c3d479", source: "greenhouse" }], summary: "Verified finding" }
-    const analystEnvelope = { finalItemId: "analyst-item", finalText: "Verified finding", status: "completed", stepCount: 1, toolCallCount: 1,
+    ], evidence: [{ id: "evidence-1", kind: "job", ref: "f47ac10b-58cc-4372-a567-0e02b2c3d479", source: "greenhouse" }], summary: "" }
+    analystResult.summary = "x".repeat(8098 - Buffer.byteLength(JSON.stringify(analystResult), "utf8"))
+    const analystEnvelope = { finalItemId: "analyst-item", finalText: JSON.stringify(analystResult), status: "completed", stepCount: 1, toolCallCount: 1,
       structuredResult: analystResult, taskGraphVerificationReport: { verifierVersion: TASK_GRAPH_VERIFIER_VERSION, status: "passed",
         reasonCode: "criteria_met", criteria: [{ criterionId: "finding-count", status: "passed", reasonCode: "criteria_met" }],
         evidenceDigest: "e".repeat(64), resultDigest: taskGraphResultDigest(analystResult) } }
+    expect(Buffer.byteLength(analystEnvelope.finalText, "utf8")).toBe(8098)
+    expect(Buffer.byteLength(JSON.stringify(analystEnvelope), "utf8")).toBeGreaterThan(16 * 1024)
     const query = vi.fn(async (sql: string) => {
       if (sql.includes('WHERE task."id" = ANY($1::text[])')) return { rows: [{
         id: "analyst-task", status: "completed", role: "analyst", failureReason: null, attemptCount: 1,
@@ -990,6 +994,13 @@ describe("createGraphTasks", () => {
       expect(Object.keys(input.templates).sort()).toEqual(["cover_letter_reviewer", "cover_letter_writer"])
       expect(input.templates).toEqual(plan.templates)
       expect(create).toHaveBeenCalledTimes(2)
+      const writerContext = create.mock.calls[0]?.[1].context
+      expect(writerContext).toMatchObject({ taskGraphDependencyResults: { items: [
+        { dependencyKey: "analyst-source", role: "analyst",
+          verification: { resultDigest: analystEnvelope.taskGraphVerificationReport.resultDigest },
+          result: { findings: [{ jobId: selection.candidate.jobId, score: 8.4 }] } },
+      ] } })
+      expect(JSON.stringify(writerContext)).not.toContain(analystResult.summary)
       expect(query.mock.calls.some(([sql]) => sql.startsWith('INSERT INTO "agent_outbox"'))).toBe(true)
     } finally { create.mockRestore() }
   })

@@ -8,6 +8,7 @@ import {
 import {
   parseFinalTaskGraphSourceManifest,
   TASK_GRAPH_SOURCES_SCHEMA_VERSION_V2,
+  TASK_GRAPH_SOURCES_SCHEMA_VERSION_V3, TASK_GRAPH_SOURCES_SCHEMA_VERSION_V4,
   TASK_GRAPH_SOURCE_ROLES,
   TASK_GRAPH_SOURCE_TASK_STATUSES,
   type FinalTaskGraphSource,
@@ -82,7 +83,7 @@ export function projectFinalTaskGraphSourceDetail(input: {
   if (graph.id !== canonicalTaskGraphItemId(turn.rootTaskId as string) || graph.sessionId !== input.sessionId
     || graph.turnId !== finalItem.turnId || graph.taskId !== turn.rootTaskId
     || graph.type !== 'task_graph' || graph.revision !== manifest.graphRevision) return null
-  const sourceGraph = readFinalTaskGraphSourceSnapshot(graph.content, finalItem.content)
+  const sourceGraph = readFinalTaskGraphSourceSnapshot(graph.content, finalItem.content, graph.revision)
   if (!sourceGraph || sourceGraph.kind === 'objective-tailor' && !hasCanonicalObjectiveFinalAnswerContent(finalItem.content)) return null
   const snapshot = sourceGraph.snapshot
   if (snapshot.nodes.length < 1) return null
@@ -110,6 +111,7 @@ export function projectFinalTaskGraphSourceDetail(input: {
 
   if (!isCanonicalTaskGraphSourceManifest(input.finalItemId, manifest)) return null
   const historicalNodeIndices = manifest.schemaVersion === TASK_GRAPH_SOURCES_SCHEMA_VERSION_V2
+    || manifest.schemaVersion === TASK_GRAPH_SOURCES_SCHEMA_VERSION_V3 || manifest.schemaVersion === TASK_GRAPH_SOURCES_SCHEMA_VERSION_V4
     ? new Set(manifest.historicalNodeIndices) : new Set<number>()
   for (const nodeIndex of historicalNodeIndices) {
     const historicalNode = snapshot.nodes[nodeIndex]
@@ -118,11 +120,19 @@ export function projectFinalTaskGraphSourceDetail(input: {
       || (historicalTask.role !== 'scout' && historicalTask.role !== 'analyst')
       || historicalNode.templateId !== historicalTask.role) return null
   }
+  const retiredNodeIndices = manifest.schemaVersion === TASK_GRAPH_SOURCES_SCHEMA_VERSION_V3 || manifest.schemaVersion === TASK_GRAPH_SOURCES_SCHEMA_VERSION_V4
+    ? new Set(manifest.retiredNodeIndices) : new Set<number>()
+  for (const nodeIndex of retiredNodeIndices) {
+    const retiredNode = snapshot.nodes[nodeIndex]
+    const retiredTask = retiredNode && taskById.get(retiredNode.taskId)
+    if (!retiredNode || !retiredTask || retiredNode.templateId !== 'scout' || retiredTask.role !== 'scout'
+      || retiredTask.taskType !== 'job_discovery' || retiredTask.status !== 'interrupted') return null
+  }
   const businessNodes = snapshot.nodes.flatMap((node, nodeIndex) => {
     const task = taskById.get(node.taskId)!
     return task.role === 'auditor' && task.taskType === 'native_verification' ? [] : [{ node, nodeIndex, task }]
   })
-  const sourcedNodes = businessNodes.filter(member => !historicalNodeIndices.has(member.nodeIndex))
+  const sourcedNodes = businessNodes.filter(member => !historicalNodeIndices.has(member.nodeIndex) && !retiredNodeIndices.has(member.nodeIndex))
   if (manifest.sources.length !== sourcedNodes.length) return null
   for (const [index, member] of sourcedNodes.entries()) {
     const source = manifest.sources[index]!

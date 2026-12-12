@@ -32,6 +32,8 @@ import { isSessionPauseRequestedError } from "../session-gate.js"
 import { releaseTurnLeaseForPause } from "./pause-lease-release.js"
 import { interruptPollInterval, safePersistedInterrupt, startInterruptProbe, TURN_INTERRUPT_POLL_INTERVAL_MS } from "./turn-interrupt-probe.js"
 import { attachTurnDispatchStateProbe } from "./recovery-scanner-common.js"
+import { assertCanonicalAutomationMode, releaseCommittedQuestionSteeringRefresh } from "./turn-queue-state-refresh.js"
+import type { TerminalLocatorOptIn } from "./turn-engine-terminal-history.js"
 
 export { TURN_INTERRUPT_POLL_INTERVAL_MS } from "./turn-interrupt-probe.js"
 
@@ -82,6 +84,7 @@ export interface RunTurnJobOptions {
   isInterrupted?: (lease: TurnLease) => Promise<boolean>
   /** Bounded cross-process Stop probe interval; omitted means no probe. */
   interruptPollMs?: number
+  terminalLocatorOptions?: Extract<TerminalLocatorOptIn, { readonly maintainEligibleDirectory: true }> // Private capability returned only by the canonical runtime.
 }
 
 export async function markTurnDispatchClaimed(pool: LeasePool, payload: TurnJobPayload): Promise<void> {
@@ -161,7 +164,7 @@ export async function runTurnJob(
       await options.waitHandoff({ lease: heartbeat.currentLease, waitId: result.waitId, now: options.now?.() ?? new Date() })
       return result
     }
-    const released = await releaseTurnLease(options.pool, heartbeat.currentLease, result.status, options.now?.() ?? new Date())
+    const released = await releaseTurnLease(options.pool, heartbeat.currentLease, result.status, options.now?.() ?? new Date(), result.status === "failed" || result.status === "interrupted" ? options.terminalLocatorOptions : undefined)
     if (!released && (root?.stopped || await safePersistedInterrupt(options.pool, heartbeat.currentLease, options.isInterrupted))) {
       return { status: "interrupted", summary: "Turn stopped by a persisted interrupt" }
     }
@@ -173,13 +176,16 @@ export async function runTurnJob(
       return { status: "requeued", reasonCode: "session_pause_requested" }
     }
     if (root?.stopped || signalWasInterrupted(linked.signal)) {
-      await releaseTurnLease(options.pool, heartbeat.currentLease, "interrupted", options.now?.() ?? new Date()).catch(() => undefined)
+      await releaseTurnLease(options.pool, heartbeat.currentLease, "interrupted", options.now?.() ?? new Date(), options.terminalLocatorOptions).catch(() => undefined)
       return { status: "interrupted", summary: "Turn stopped by a persisted interrupt" }
     }
     if (error instanceof TurnLeaseError && error.code === "lease_lost" && await safePersistedInterrupt(options.pool, heartbeat.currentLease, options.isInterrupted)) {
-      await releaseTurnLease(options.pool, heartbeat.currentLease, "interrupted", options.now?.() ?? new Date()).catch(() => undefined)
+      await releaseTurnLease(options.pool, heartbeat.currentLease, "interrupted", options.now?.() ?? new Date(), options.terminalLocatorOptions).catch(() => undefined)
       return { status: "interrupted", summary: "Turn stopped by a persisted interrupt" }
     }
+    const refreshHandoff = await releaseCommittedQuestionSteeringRefresh(
+      error, options.pool, heartbeat.currentLease, options.now?.() ?? new Date())
+    if (refreshHandoff) return refreshHandoff
     const decision = classifyTurnFailure(error, job.attemptsMade, TURN_MAX_ATTEMPTS)
     if (decision.disposition === "skip") return { status: "skipped", reasonCode: decision.reasonCode }
     if (decision.disposition === "retry") {
@@ -192,7 +198,7 @@ export async function runTurnJob(
       throw error
     }
     await recordTurnDlq(options.pool, payload, job.attemptsMade + 1, decision.reasonCode, error)
-    await releaseTurnLease(options.pool, heartbeat.currentLease, "failed", options.now?.() ?? new Date()).catch(() => undefined)
+    await releaseTurnLease(options.pool, heartbeat.currentLease, "failed", options.now?.() ?? new Date(), options.terminalLocatorOptions).catch(() => undefined)
     return { status: "dead_lettered", reasonCode: decision.reasonCode }
   } finally {
     stopInterruptProbe()
@@ -200,29 +206,6 @@ export async function runTurnJob(
     if (root) options.interrupts?.release(root.target)
     heartbeat.stop()
     active.remove(lease.turnId)
-  }
-}
-
-async function assertCanonicalAutomationMode(pool: LeasePool, payload: TurnJobPayload): Promise<void> {
-  const client = await pool.connect()
-  try {
-    const result = await client.query<{ source: string; executionMode: string | null }>(
-      `SELECT turn."source", turn."executionMode"
-       FROM "agent_turns" AS turn
-       JOIN "agent_sessions" AS session
-         ON session."id" = turn."sessionId" AND session."userId" = turn."userId"
-       WHERE turn."id" = $1 AND turn."sessionId" = $2`,
-      [payload.turnId, payload.sessionId],
-    )
-    const row = result.rows[0]
-    if (row?.source === "automation" && row.executionMode !== "canonical_task_graph") {
-      const error = new Error("Canonical Turn queue rejected an automation Turn without a canonical execution pin")
-      error.name = "AgentRunModeQueueError"
-      Object.assign(error, { code: "automation_mode_not_canonical" })
-      throw error
-    }
-  } finally {
-    client.release()
   }
 }
 

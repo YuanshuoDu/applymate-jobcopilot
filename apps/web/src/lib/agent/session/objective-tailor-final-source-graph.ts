@@ -12,7 +12,7 @@ export type FinalTaskGraphSourceSnapshot = Readonly<{
 
 /** Reads the bounded source view for the exact final graph; callers own identity and proof checks. */
 export function readFinalTaskGraphSourceSnapshot(
-  graphContent: unknown, finalContent: unknown,
+  graphContent: unknown, finalContent: unknown, ownedGraphRevision?: unknown,
 ): FinalTaskGraphSourceSnapshot | null {
   const inspected = inspectGraph(graphContent)
   if (!inspected) return null
@@ -24,7 +24,8 @@ export function readFinalTaskGraphSourceSnapshot(
 
   const progress = parseObjectiveTailorProgressSnapshot(inspected.value)
   const sidecar = parseObjectiveTailorFinalOutcomesFromContent(finalContent)
-  if (!progress || !sidecar || sidecar.slots.length !== progress.marker.slots.length) return null
+  if (!progress || !sidecar || sidecar.slots.length !== progress.marker.slots.length
+    || !matchesParsedSidecarRevision(sidecar, ownedGraphRevision)) return null
   const graph = sourcePrefix(inspected.value, progress.marker.sourceNodeCount)
   const snapshot = graph && parseTaskGraphSnapshot(graph)
   if (!snapshot || snapshot.nodes.length !== progress.marker.sourceNodeCount
@@ -33,6 +34,18 @@ export function readFinalTaskGraphSourceSnapshot(
       return !expected || node.key !== expected.key || node.taskId !== expected.taskId || node.templateId !== expected.templateId
     })) return null
   return { kind: 'objective-tailor', snapshot, graph }
+}
+
+function matchesParsedSidecarRevision(sidecar: unknown, ownedGraphRevision: unknown): boolean {
+  if (!sidecar || typeof sidecar !== 'object' || Array.isArray(sidecar)) return false
+  try { if (!Object.hasOwn(sidecar, 'graphRevision')) return true } catch { return false }
+  const revision = ownValue(sidecar, 'graphRevision')
+  return revision.ok && positiveRevision(revision.value) && positiveRevision(ownedGraphRevision)
+    && revision.value === ownedGraphRevision
+}
+
+function positiveRevision(value: unknown): value is number {
+  return Number.isSafeInteger(value) && Number(value) > 0
 }
 
 function inspectGraph(value: unknown): { value: unknown; marked: boolean } | null {

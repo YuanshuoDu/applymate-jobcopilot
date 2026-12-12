@@ -31,11 +31,20 @@ import { TASK_GRAPH_TEMPLATES } from "./subagents/task-graph-templates.js"
 import { TASK_GRAPH_DENIAL_CHECKPOINT_SCHEMA, type TaskGraphDenialCheckpoint } from "./turns/task-graph-terminal-assessment.js"
 import { TASK_GRAPH_DENIAL_CHECKPOINT } from "./turns/turn-execution-types.js"
 import type { TurnEngineQueryClient } from "./turns/turn-engine-owner-sql.js"
+import type { AgentTreeManager } from "./subagents/manager.js"
+import type { TaskGraphCommandPort } from "./subagents/task-graph-command-port.js"
+import { registerTaskGraphSupersededScoutRetirementTool } from "./tools/task-graph-retire-superseded-scout.js"
 
 const owner = {
   kind: "turn" as const, userId: "user-1", sessionId: "session-1", turnId: "turn-1", taskId: "root-1", rootTaskId: "root-1",
   ownerId: "worker-1", leaseVersion: 2, leaseExpiresAt: new Date("2026-10-01T00:01:00.000Z"),
 }
+
+describe("canonical Turn setup helper exports", () => {
+  it("keeps the active template role projection available from the setup module", () => {
+    expect(typeof taskGraphTemplateRoleView).toBe("function")
+  })
+})
 
 describe("canonical interactive discovery store composition", () => {
   it("routes atomic no-progress input unchanged to the owner-fenced base store", async () => {
@@ -81,6 +90,22 @@ describe("canonical interactive discovery store composition", () => {
     expect(addScheduledPrepareActions(["jobs.search"], { source: "automation", automationRunMode: "scheduled" }, false)).toEqual(["jobs.search"])
   })
 
+  it("registers the exact Scout retirement action only for Objective TaskGraph with the optional port", () => {
+    const names: string[] = []
+    const registry = { register: (definition: { name: string }) => names.push(definition.name) }
+    const options = {
+      commandPort: { requestSupersededScoutRetirement: vi.fn() } as unknown as TaskGraphCommandPort,
+      manager: { signalTaskSubtree: vi.fn() } as unknown as AgentTreeManager,
+      turnLeaseOwner: "turn-owner", turnLeaseVersion: 2, parentLeaseOwner: "root-owner", parentAttemptCount: () => 1,
+    }
+
+    expect(registerTaskGraphSupersededScoutRetirementTool(registry, false, options)).toBe(false)
+    expect(registerTaskGraphSupersededScoutRetirementTool(registry, true,
+      { ...options, commandPort: {} as TaskGraphCommandPort })).toBe(false)
+    expect(registerTaskGraphSupersededScoutRetirementTool(registry, true, options)).toBe(true)
+    expect(names).toEqual(["agent.retire_superseded_scout"])
+  })
+
   it("forwards the atomic transaction client into the TaskGraph checkpoint read", async () => {
     const checkpoint: TaskGraphDenialCheckpoint = { schemaVersion: TASK_GRAPH_DENIAL_CHECKPOINT_SCHEMA, taskId: "root-1",
       graphRevision: 3, verificationDigest: "a".repeat(64) }
@@ -98,24 +123,6 @@ describe("canonical interactive discovery store composition", () => {
     await expect(readCheckpoint(client)).resolves.toEqual(checkpoint)
     expect(checkCompletion).toHaveBeenCalledOnce()
     expect(checkCompletion.mock.calls[0]?.[0].client).toBe(client)
-  })
-})
-
-describe("active TaskGraph template role view", () => {
-  it("freezes only valid role values from the active template map", () => {
-    const roles = taskGraphTemplateRoleView({
-      scout: { ...TASK_GRAPH_TEMPLATES.scout, role: "analyst", context: { privateRegistryContext: "PRIVATE_TEMPLATE_CONTEXT" } },
-      analyst: TASK_GRAPH_TEMPLATES.analyst,
-      invalidRole: { ...TASK_GRAPH_TEMPLATES.scout, role: "" },
-    })
-
-    expect(roles?.scout).toBe("analyst")
-    expect(roles?.analyst).toBe("analyst")
-    expect(roles).not.toHaveProperty("invalidRole")
-    expect(Object.isFrozen(roles)).toBe(true)
-    expect(Object.keys(roles ?? {})).toEqual(["scout", "analyst"])
-    expect(JSON.stringify(roles)).not.toMatch(/privateRegistryContext|PRIVATE_TEMPLATE_CONTEXT|allowedActions/)
-    expect(taskGraphTemplateRoleView(undefined)).toBeUndefined()
   })
 })
 

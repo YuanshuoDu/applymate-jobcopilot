@@ -1,6 +1,6 @@
 import type { RuntimeToolDefinition } from "./tools/types.js"
 import type { ProductionAgentFlags } from "./production-agent-flags.js"
-import type { TaskGraphCommandPort } from "./subagents/task-graph-command-port.js"
+import type { ObjectiveTailorWaveCommandPort } from "./subagents/task-graph-command-port.js"
 import { objectiveTailorWaveBudgetDisposition } from "./subagents/objective-tailor-wave-profile.js"
 import { createAgentTailorTool, registerAgentTailorTool } from "./tools/agent-tailor.js"
 import { createAgentTailorWaveTool } from "./tools/agent-tailor-wave.js"
@@ -12,7 +12,7 @@ type Registry = Readonly<{ register?: (definition: RuntimeToolDefinition) => voi
 /** Registers exactly the version authorized by this Turn's persisted profile and runtime gates. */
 export function registerCanonicalObjectiveTailorTool(input: Readonly<{
   registry: Registry
-  commandPort?: TaskGraphCommandPort
+  commandPort?: ObjectiveTailorWaveCommandPort
   budgetSnapshot: unknown
   rootEligible: boolean
   flags?: Pick<ProductionAgentFlags, "objectiveTailorEnabled" | "objectiveTailorWavesEnabled">

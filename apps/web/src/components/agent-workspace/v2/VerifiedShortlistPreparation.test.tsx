@@ -15,6 +15,11 @@ const items = [
   { jobId: 'job-c', score: 7, evidenceIds: ['read:job:job-c'] },
 ]
 const value = { identity, result: { schemaVersion: 1, status: 'completed', items, failures: [] } }
+const jobLabels = [
+  { jobId: 'job-a', role: 'Systems Engineer', company: 'Aster Labs', location: 'Dublin' },
+  { jobId: 'job-b', role: 'Systems Engineer', company: 'Beacon Labs', location: 'Cork' },
+  { jobId: 'job-c', role: 'Data Analyst' },
+]
 
 function render(input: unknown = value, current: TaskGraphIdentity | null = identity, onPrepare?: (request: unknown) => Promise<unknown>, sessionId = 'session-1') {
   return renderToStaticMarkup(<VerifiedShortlistPreparation sessionId={sessionId} identity={current} value={input} lang="en" onPrepare={onPrepare} />)
@@ -57,6 +62,29 @@ describe('VerifiedShortlistPreparation', () => {
     for (const stale of staleIdentities) expect(render({ ...value, identity: stale }, identity, onPrepare)).toBe('')
     expect(render(value, { ...identity, sessionId: 'session-2' }, onPrepare)).toBe('')
     expect(onPrepare).not.toHaveBeenCalled()
+  })
+
+  it('gives each verified option a readable title and accessible name', () => {
+    const onPrepare = vi.fn(async (_request: unknown) => undefined)
+    const html = render({ ...value, jobLabels: [...jobLabels].reverse() }, identity, onPrepare)
+
+    expect(html).toContain('aria-label="Select job Systems Engineer · Aster Labs · Dublin"')
+    expect(html).toContain('aria-label="Select job Systems Engineer · Beacon Labs · Cork"')
+    expect(html).toContain('aria-label="Select job Data Analyst"')
+    expect(html).not.toContain('aria-label="Select job job-a"')
+    expect(html.indexOf('data-discovery-job-id="job-a"')).toBeLessThan(html.indexOf('data-discovery-job-id="job-b"'))
+    expect(onPrepare).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    { jobLabels: [jobLabels[0], jobLabels[0], jobLabels[2]] },
+    { jobLabels: [jobLabels[0], { ...jobLabels[1], jobId: 'job-other' }, jobLabels[2]] },
+    { jobLabels: jobLabels.slice(0, 2) },
+    { jobLabels: [{ ...jobLabels[0], url: 'https://jobs.example.invalid' }, ...jobLabels.slice(1)] },
+    { jobLabels: [{ ...jobLabels[0], role: 'x'.repeat(161) }, ...jobLabels.slice(1)] },
+  ])('preserves the unlabelled controls for malformed metadata', metadata => {
+    const onPrepare = vi.fn(async (_request: unknown) => undefined)
+    expect(render({ ...value, ...metadata }, identity, onPrepare)).toBe(render(value, identity, onPrepare))
   })
 
   it('keeps partial and failed results read-only even when a preparation callback exists', () => {

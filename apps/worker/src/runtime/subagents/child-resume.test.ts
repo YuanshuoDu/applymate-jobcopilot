@@ -1,10 +1,19 @@
+import { Buffer } from "node:buffer"
+import { createHash } from "node:crypto"
+import { canonicalJson, redactSensitiveText } from "@jobcopilot/shared"
 import { describe, expect, it, vi } from "vitest"
 
+import { MAX_TOOL_RESULT_BYTES, MAX_TOOL_RESULT_READ_BYTES, type ToolResultChunk, type ToolResultReadInput } from "../tools/tool-result-reference-types.js"
+import { redactJobReadOutput } from "../tools/job-read-output-redaction.js"
+
+import { createObservedEvidenceIndex, hydrateObservedEvidence } from "./child-evidence.js"
+import { projectChildDiscoveryHistory } from "./child-discovery-history.js"
 import { loadChildAttemptResume } from "./child-resume.js"
 import { childWaitClaimEventKey } from "./child-durable-wait-replay.js"
 import { projectWaitCallEventContent } from "../turns/turn-execution-wait-event-projection.js"
 import { scoutDelegateSpawnKey } from "./scout-delegate-spawn-key.js"
 import { spawnKey } from "./pg-store-persistence.js"
+import { ROLE_RESULT_SCHEMA } from "./role-results.js"
 import type { SubagentLease } from "./types.js"
 
 type Row = Record<string, unknown>
@@ -643,6 +652,161 @@ describe("child attempt durable resume", () => {
     const tooManyItems = fakePool(child, [step(child)], Array.from({ length: 1_025 }, (_, index) => item(child, { id: `item-${index}`, content: { toolCallId: `call-${index}`, toolName: "jobs.search" } })))
     await expect(loadChildAttemptResume(tooManyItems.pool as never, child)).rejects.toThrow("child_resume_item_limit")
   })
+
+  it.each([
+    { label: "lettered", references: ["tool-result-abcdefab-cdef-4abc-8def-abcdefabcdef", "tool-result-fedcbafe-dcba-4cde-acde-fedcbafedcba"] },
+    { label: "digits-heavy", references: ["tool-result-00000000-0000-4000-8000-000000000001", "tool-result-00000000-0000-4000-8000-000000000002"] },
+  ] as const)("resumes large $label discovery history across attempts within the existing limits", async ({ references }) => {
+    const child = lease({ taskType: "job_discovery", allowedActions: ["jobs.search", "jobs.get", "jobs.discover", "tool_results.read"],
+      expectedOutputSchema: { schemaVersion: ROLE_RESULT_SCHEMA, role: "scout" }, context: {}, attemptCount: 3 })
+    const jobs = [1, 2, 3].map(number => {
+      const evidenceId = `source-${number}`
+      return { id: `c${number.toString(36).padStart(24, "0")}`, title: "Engineer", company: "Example",
+        location: "Dublin", url: `https://jobs.example/${number}`, description: "x".repeat(number < 3 ? 100_000 : 8_192),
+        fullDescription: "y".repeat(number < 3 ? 100_000 : 12), salary: null, logo: null, source: "greenhouse", evidenceRefs: [evidenceId] }
+    })
+    const steps: Row[] = []
+    const items: Row[] = []
+    let activeStep: { id: string; ordinal: number; attempt: number } | undefined
+    let callsInStep = 0
+    let toolCallCount = 0
+    const addPair = (attempt: number, toolCallId: string, toolName: string, input: unknown, output: unknown) => {
+      if (!activeStep || activeStep.attempt !== attempt || callsInStep === 32) {
+        activeStep = { id: `step-${steps.length + 1}`, ordinal: steps.length, attempt }
+        steps.push(step(child, { ...activeStep, consumedInputIds: [] }))
+        callsInStep = 0
+      }
+      const { id: stepId, ordinal } = activeStep
+      items.push(item(child, { id: `call-item-${toolCallCount}`, stepId, attempt, ordinal,
+        revision: 0, type: "tool_call", status: "completed",
+        content: { toolCallId, toolName, toolVersion: "1", input } }))
+      items.push(item(child, { id: `result-item-${toolCallCount}`, stepId, attempt, ordinal,
+        revision: 1, type: "tool_result", status: "completed",
+        content: { toolCallId, output, errorCode: null } }))
+      callsInStep += 1
+      toolCallCount += 1
+    }
+    const addDiscovery = (attempt: number, referenceId: string, candidates: typeof jobs) => {
+      const safe = redactJobReadOutput("jobs.discover", {
+        jobs: candidates, evidence: candidates.map(job => ({ evidenceId: job.evidenceRefs[0], jobId: job.id, kind: "source",
+          source: job.source, url: job.url, summary: "Source listing" })),
+        nextCursor: null, usage: { toolName: "jobs.discover", toolVersion: "1", requests: 1,
+          jobsProcessed: candidates.length, jobsSucceeded: candidates.length, jobsFailed: 0, providerFailures: 0,
+          aiCalls: 0, providers: ["greenhouse"], estimatedCostUsd: 0, durationMs: 1 },
+      })
+      expect(safe).not.toBe("[REDACTED]")
+      const encoded = Buffer.from(canonicalJson(safe), "utf8")
+      expect(encoded.byteLength).toBeLessThanOrEqual(MAX_TOOL_RESULT_BYTES)
+      const digest = createHash("sha256").update(encoded).digest("hex")
+      const reference = { $ref: referenceId, sizeBytes: encoded.byteLength, sha256: digest }
+      addPair(attempt, "discover-call", "jobs.discover", { targetRoles: ["Engineer"], targetLocations: ["Dublin"] }, reference)
+      const reads: { toolCallId: string; input: ToolResultReadInput; output: ToolResultChunk }[] = []
+      for (let offset = 0; offset < encoded.byteLength;) {
+        let end = Math.min(encoded.byteLength, offset + MAX_TOOL_RESULT_READ_BYTES)
+        const makeOutput = () => ({ ref: referenceId, sha256: digest, byteCount: encoded.byteLength,
+          chunk: encoded.subarray(offset, end).toString("utf8"), nextCursor: end < encoded.byteLength ? String(end) : null })
+        while (end > offset && Buffer.byteLength(JSON.stringify(makeOutput()), "utf8") > MAX_TOOL_RESULT_READ_BYTES) end -= 1
+        expect(end).toBeGreaterThan(offset)
+        const input = { referenceId, ...(offset === 0 && attempt === 1 ? {} : { cursor: String(offset) }) }
+        const output = makeOutput()
+        const toolCallId = `read-call-${reads.length}`
+        addPair(attempt, toolCallId, "tool_results.read", input, output)
+        reads.push({ toolCallId, input, output })
+        offset = end
+      }
+      return { attempt, reference, candidates, reads }
+    }
+    const first = addDiscovery(1, references[0], jobs.slice(0, 2))
+    const second = addDiscovery(2, references[1], jobs.slice(2))
+    const unverifiedRef = "tool-result-00000000-0000-4000-8000-000000000003"
+    addPair(2, "unverified-read", "tool_results.read", { referenceId: unverifiedRef, cursor: "0" }, {})
+    expect(first.reference.sizeBytes).toBeGreaterThan(256 * 1024)
+    expect(first.reads.length).toBeGreaterThan(70)
+    expect(steps.length).toBeLessThanOrEqual(32)
+    expect(toolCallCount).toBeLessThanOrEqual(steps.length * 32)
+    const db = fakePool(child, steps, items)
+
+    const resumed = await loadChildAttemptResume(db.pool as never, child)
+
+    expect(resumed?.resume).toMatchObject({ nextOrdinal: steps.length, stepCount: steps.length, toolCallCount })
+    expect(resumed?.childToolReplayReceipts).toHaveLength(toolCallCount)
+    const rawObservations = resumed?.observations ?? []
+    expect(Buffer.byteLength(JSON.stringify(rawObservations), "utf8")).toBeGreaterThan(256 * 1024)
+    const unverified = rawObservations.find(block => (block.content as Row).toolCallId === "unverified-read")
+    expect(unverified?.content).toMatchObject({ input: { referenceId: redactSensitiveText(unverifiedRef), cursor: "0" } })
+    expect(resumed?.childToolReplayReceipts?.find(receipt => receipt.toolCallId === "unverified-read")?.input)
+      .toEqual({ referenceId: unverifiedRef, cursor: "0" })
+    const evidence = createObservedEvidenceIndex()
+    hydrateObservedEvidence(evidence, rawObservations)
+    expect([...evidence.entries.values()].map(entry => entry.ref)).toEqual(expect.arrayContaining(jobs.map(job => job.id)))
+
+    const modelHistory = projectChildDiscoveryHistory(rawObservations)
+    expect(modelHistory).not.toBe(rawObservations)
+    expect(Buffer.byteLength(JSON.stringify(modelHistory), "utf8")).toBeLessThanOrEqual(256 * 1024)
+    expect(modelHistory.filter(block => (block.content as Row).toolName === "tool_results.read")).toEqual([unverified])
+    for (const { attempt, reference, candidates, reads } of [first, second]) {
+      const receipts = resumed?.childToolReplayReceipts?.filter(receipt => receipt.attempt === attempt)
+      expect(receipts?.[0]).toMatchObject({ toolName: "jobs.discover", result: { status: "completed", output: reference } })
+      const persistedReads = receipts?.filter(receipt => receipt.toolName === "tool_results.read" && receipt.toolCallId !== "unverified-read")
+        .map(receipt => ({ toolCallId: receipt.toolCallId, input: receipt.input, output: receipt.result.output }))
+      expect(persistedReads).toEqual(reads)
+      const restoredReads = rawObservations.map(block => block.content as Row)
+        .filter(content => content.toolName === "tool_results.read" && (content.output as Row).ref === reference.$ref)
+        .map(({ toolCallId, input, output }) => ({ toolCallId, input, output }))
+      expect(restoredReads).toEqual(reads)
+      const compact = modelHistory.find(block => block.id === `child-discovery-history:${reference.$ref}`)
+      expect(compact?.content).toMatchObject({
+        discoveryReference: reference,
+        candidates: candidates.map(job => ({ jobId: job.id, source: job.source })),
+        omitted: { reason: "bounded_context" },
+      })
+      expect(compact?.content).not.toHaveProperty("toolCallId")
+      expect(JSON.stringify(compact?.content)).not.toContain("x".repeat(100))
+    }
+
+    const lateSteps = steps.filter(row => row.attempt === 2)
+    const lateItems = items.filter(row => row.attempt === 2)
+    const ineligibleSmall = { ...child, taskType: "research" }
+    const small = await loadChildAttemptResume(fakePool(ineligibleSmall, lateSteps, lateItems).pool as never, ineligibleSmall)
+    const smallRead = small?.observations.find(block => (block.content as Row).toolCallId === "read-call-0")
+    expect(smallRead?.content).toMatchObject({ input: { referenceId: redactSensitiveText(references[1]), cursor: "0" } })
+
+    const firstLateRead = lateItems.find(row => row.type === "tool_call" && (row.content as Row).toolCallId === "read-call-0")!
+    const openInput = Object.defineProperty({ referenceId: references[1], cursor: "0" }, "extra", { value: "non-enumerable" })
+    const openItems = lateItems.map(row => row === firstLateRead ? { ...row, content: { ...(row.content as Row), input: openInput } } : row)
+    const open = await loadChildAttemptResume(fakePool(child, lateSteps, openItems).pool as never, child)
+    const openRead = open?.observations.find(block => (block.content as Row).toolCallId === "read-call-0")
+    expect((openRead?.content as Row | undefined)?.input).toEqual({ referenceId: redactSensitiveText(references[1]), cursor: "0" })
+
+    for (const input of [
+      { referenceId: references[0], cursor: "0" },
+      { referenceId: references[1], cursor: "00" },
+      { referenceId: references[1], cursor: "0", extra: "untrusted field" },
+    ]) {
+      const malformed = items.map(row => row === firstLateRead ? { ...row, content: { ...(row.content as Row), input } } : row)
+      await expect(loadChildAttemptResume(fakePool(child, steps, malformed).pool as never, child)).rejects.toThrow("child_resume_evidence_invalid")
+    }
+    const lastReadId = second.reads.at(-1)!.toolCallId
+    const tampered = items.map(row => {
+      const content = row.content as Row
+      if (row.attempt !== 2 || row.type !== "tool_result" || content.toolCallId !== lastReadId) return row
+      const output = content.output as Row
+      return { ...row, content: { ...content, output: { ...output, chunk: "!" + String(output.chunk).slice(1) } } }
+    })
+    await expect(loadChildAttemptResume(fakePool(child, steps, tampered).pool as never, child)).rejects.toThrow("child_resume_evidence_invalid")
+
+    const ineligibleLeases: Partial<SubagentLease>[] = [
+      { taskType: "research" },
+      { allowedActions: ["jobs.discover"] },
+      { context: { selectedJobPreparation: { jobId: jobs[0]!.id } } },
+      { expectedOutputSchema: { schemaVersion: ROLE_RESULT_SCHEMA, role: "scout", extra: true } },
+    ]
+    for (const policy of ineligibleLeases) {
+      const ineligible = { ...child, ...policy }
+      const rejected = fakePool(ineligible, steps, items)
+      await expect(loadChildAttemptResume(rejected.pool as never, ineligible)).rejects.toThrow("child_resume_observation_limit")
+    }
+  }, 30_000)
 
   it("fails closed when a tool call id crosses steps", async () => {
     const child = lease()

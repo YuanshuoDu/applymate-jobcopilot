@@ -13,7 +13,7 @@ import type { RootTaskHistorySteerEvidence } from "./root-task-history-steer-evi
 import type { ValidatedRootTaskHistoryOutcome } from "./root-task-history.js"
 import {
   createRootTaskHistoryObjectiveSnapshotIdentity, createRootTaskHistoryObjectiveSnapshotPayload,
-  readRootTaskHistoryObjectiveSnapshotPayload, rootTaskHistoryObjectiveSnapshotKey,
+  readRootTaskHistoryObjectiveSnapshotPayload, rootTaskHistoryObjectiveSnapshotKey, type RootTaskHistoryObjectiveSnapshotIdentity,
 } from "./root-task-history-objective-snapshot-codec.js"
 import {
   createRootTaskHistorySearchFootprintSnapshotIdentity, createRootTaskHistorySearchFootprintSnapshotPayload,
@@ -42,8 +42,9 @@ export type RootTaskHistoryObjectiveSnapshotInput = Readonly<{
   /** Built from the checkpoint claimed by this Step-context transaction. */
   acceptedInputRevision: bigint
   steerEvidence: RootTaskHistorySteerEvidence
-  /** Must use this client and return direct-store validated prior-session outcomes only. */
-  loadOutcomes: (client: Pick<pg.PoolClient, "query">) => Promise<readonly ValidatedRootTaskHistoryOutcome[]>
+  /** Validated prior-session outcomes on this client. Undefined leaves cold capture retryable. */
+  loadOutcomes: (client: Pick<pg.PoolClient, "query">, identity: RootTaskHistoryObjectiveSnapshotIdentity) =>
+    Promise<readonly ValidatedRootTaskHistoryOutcome[] | undefined>
 }>
 
 export type RootTaskHistoryObjectiveSnapshotResult = Readonly<{
@@ -153,7 +154,9 @@ export async function withRootTaskHistoryObjectiveSnapshot(
     return { outcomes, reused: true }
   }
   await assertNoOrphanOutbox(input.client, key)
-  const payload = createRootTaskHistoryObjectiveSnapshotPayload(identity, await input.loadOutcomes(input.client))
+  const captured = await input.loadOutcomes(input.client, Object.freeze(identity))
+  if (captured === undefined) return undefined
+  const payload = createRootTaskHistoryObjectiveSnapshotPayload(identity, captured)
   if (!payload) throw conflict()
   const event = await appendEvent(input.client, input, key, payload)
   const outcomes = readRootTaskHistoryObjectiveSnapshotPayload(payload, identity)

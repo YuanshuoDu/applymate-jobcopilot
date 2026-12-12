@@ -15,7 +15,6 @@ export type SelectedJobArtifactContextBundle = Readonly<{
   baseResumeId: string
   transientSources: readonly ArtifactSourceMaterial[]
 }>
-
 const SELECTED_JOB_READ_TOOLS = new Set(["jobs.get", "persona.retrieve", "resume.get_base"])
 const SELECTED_JOB_PRIVATE_PLACEHOLDER = "[Private selected-job response withheld]"
 
@@ -171,12 +170,31 @@ export async function readSelectedJobSourceDigestWithClient(
   client: Pick<pg.PoolClient, "query">,
   userId: string,
   jobId: string,
+  options?: Readonly<{ throwOnQueryFailure?: true }>,
 ): Promise<string | null> {
+  const queryFailure = { observed: false }
+  const readClient = options?.throwOnQueryFailure ? trackQueryFailures(client, queryFailure) : client
   try {
-    if (!await lockSelectedJobSourceRows(client, userId, jobId)) return null
-    return (await loadSelectedJobArtifactContext(client, userId, jobId)).preparation.sourceDigest
+    if (!await lockSelectedJobSourceRows(readClient, userId, jobId)) return null
+    return (await loadSelectedJobArtifactContext(readClient, userId, jobId)).preparation.sourceDigest
   }
-  catch { return null }
+  catch {
+    if (options?.throwOnQueryFailure && queryFailure.observed) throw new Error("selected_job_source_refresh_required")
+    return null
+  }
+}
+
+function trackQueryFailures(client: Pick<pg.PoolClient, "query">, state: { observed: boolean }) {
+  return new Proxy(client, { get(target, property, receiver) {
+    const method = Reflect.get(target, property, receiver) as unknown
+    if (property !== "query" || typeof method !== "function") return method
+    return (...args: unknown[]) => Promise.resolve()
+      .then(() => Reflect.apply(method, target, args))
+      .catch(error => {
+        state.observed = true
+        throw error
+      })
+  } })
 }
 
 async function lockSelectedJobSourceRows(

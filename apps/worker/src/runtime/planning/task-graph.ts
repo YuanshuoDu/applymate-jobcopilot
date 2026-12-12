@@ -7,6 +7,7 @@ import { isTaskGraphBlocking, isTaskGraphEventType, isTaskGraphTerminal, sameTas
 import { createScheduledPostGateTaskGraphAppender, hasScheduledTaskGraphPackageRefsShape, parseScheduledTaskGraphPackageRefs,
   parseTaskGraphProposalRepairOf, taskGraphProposalTextArray as textArray } from "./scheduled-post-gate-task-graph-append.js"
 import { appendObjectiveTailorTaskGraphProposalWithValidator } from "./objective-tailor-task-graph-append.js"
+import { TASK_GRAPH_BRANCH_KEY_MAX_LENGTH, TASK_GRAPH_MAX_PROPOSAL_NODES } from "@jobcopilot/agent-protocol/task-graph-failed-branch-reconciliation"
 export { isValidTaskGraphRepairRelation } from "./task-graph-repair-relation.js"
 export type TaskGraphNodeStatus = SubagentTaskStatus
 export type TaskGraphVerificationDisposition = "typed" | "legacy_unverified" | "specialized"
@@ -25,17 +26,16 @@ export type TaskGraphValidationOptions = Readonly<{ registeredTemplateIds: Reado
 export const TASK_GRAPH_LIMITS = {
   maxProposalBytes: 32_000,
   maxSnapshotBytes: 40_000,
-  maxNodes: 8,
+  maxNodes: TASK_GRAPH_MAX_PROPOSAL_NODES,
   maxPersistedNodes: 11, maxScheduledPostGateAppendNodes: 4, maxScheduledPackageRefs: 50,
   maxDepth: 8,
-  maxKeyLength: 128,
+  maxKeyLength: TASK_GRAPH_BRANCH_KEY_MAX_LENGTH,
   maxTemplateIdLength: 128,
   maxGoalLength: 1200,
   maxSuccessCriteria: 8,
   maxCriterionLength: 320,
   maxDependencies: 8,
 } as const
-
 export type TaskGraphEventType = "task.started" | "task.queued" | "task.gate_choice_resumed" | "task.waiting" | "task.waiting_for_user" | "task.retrying" | "task.completed" | "task.failed" | "task.interrupted" | "task.cancelled" | "task.closed"
 type TaskGraphEventBase = Readonly<{ idempotencyKey: string; expectedRevision: number; nodeKey: string }>
 export type TaskGraphEvent = TaskGraphEventBase & (
