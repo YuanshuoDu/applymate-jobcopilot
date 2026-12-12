@@ -142,11 +142,8 @@ function SessionFocusPanelInner({ sessionId, onAttentionChange }: { sessionId: s
       </Section>}
       {attentionReady && applicationTasks.length > 0 && <Section title={t('agent.applicationTasks')}>
         {applicationTasks.map(task => {
-          const fields = task.status === 'waiting_for_user' && task.checkpoint === 'form_answer_required' ? formQuestionFields(task.question) : []
-          const waitId = formWaitId(task.question)
-          const retryableFill = isRetryableApplicationFill(task)
-          const displayStatus = applicationTaskStatusLabel(task.status, task.checkpoint)
-          const reviewedStatus = reviewedCandidate && !reviewedLoading && !reviewedError ? reviewedFillDeliveryStatus(task, reviewedDelivery?.tasks) : null
+          const fields = task.status === 'waiting_for_user' && task.checkpoint === 'form_answer_required' ? formQuestionFields(task.question) : [], waitId = formWaitId(task.question), retryableFill = isRetryableApplicationFill(task)
+          const displayStatus = applicationTaskStatusLabel(task.status, task.checkpoint), reviewedStatus = reviewedCandidate && !reviewedLoading && !reviewedError ? reviewedFillDeliveryStatus(task, reviewedDelivery?.tasks) : null
           return (
           <div key={task.id} style={rowStyle}>
             <div style={{ minWidth: 0, flex: 1 }}>
