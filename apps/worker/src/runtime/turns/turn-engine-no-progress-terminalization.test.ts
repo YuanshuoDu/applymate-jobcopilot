@@ -11,11 +11,11 @@ import { taskGraphItemId } from "../subagents/task-graph-receipt-keys.js"
 import type { GraphTaskRow } from "../subagents/task-graph-pg-state.js"
 import { TASK_GRAPH_VERIFIER_VERSION, taskGraphResultDigest } from "../subagents/task-graph-pg-verification.js"
 import { TASK_GRAPH_SNAPSHOT_VERSION, type StoredTaskGraphNode } from "../subagents/task-graph-snapshot.js"
-import type { AtomicTurnNoProgressInput, TurnEngineEventInput } from "./turn-engine-types.js"
+import type { AtomicTurnNoProgressInput, TurnEngineEvent, TurnEngineEventInput } from "./turn-engine-types.js"
 import type { TurnEnginePool, TurnEngineQueryClient } from "./turn-engine-owner-sql.js"
-import { TASK_GRAPH_DENIAL_CHECKPOINT, type TurnExecutionOptions } from "./turn-execution-types.js"
+import { READ_TASK_GRAPH_DENIAL_CHECKPOINT, TASK_GRAPH_DENIAL_CHECKPOINT, type TurnExecutionOptions } from "./turn-execution-types.js"
 import { buildTaskGraphDenialCheckpoint, parseTaskGraphDenialCheckpoint, taskGraphDenialCheckpointFromDecision,
-  TASK_GRAPH_DENIAL_CHECKPOINT_SCHEMA, type TaskGraphDenialCheckpoint } from "./task-graph-terminal-assessment.js"
+  taskGraphScoutPartialProgress, TASK_GRAPH_DENIAL_CHECKPOINT_SCHEMA, type TaskGraphDenialCheckpoint } from "./task-graph-terminal-assessment.js"
 import { NoProgressError } from "../progress.js"
 import { commitTurnNoProgress, matchedTaskGraphDenialCheckpoint, terminalizeNoProgressFailure, terminalizeTurnExecutionError, withTaskGraphDenialCheckpoint } from "./turn-engine-no-progress-terminalization.js"
 import { TurnEngineError } from "./turn-engine-types.js"
@@ -313,6 +313,60 @@ describe("atomic no-progress terminalization", () => {
     expect([...fake.events.values()].find(event => event.type === "turn.failed")?.payload).toMatchObject({ final: savedFinal })
     expect(terminal.events.find(event => event.type === "item.completed")?.payload).toMatchObject({ content: savedContent })
     expect(terminal.events.find(event => event.type === "turn.failed")?.payload).toMatchObject({ final: savedFinal })
+    expect(fake.calls.at(-1)?.sql).toBe("COMMIT")
+  })
+
+  it("carries the mixed Scout producer proof through runtime failure and atomic final persistence", async () => {
+    const fake = fixture()
+    const producerProgress: Array<ReturnType<typeof taskGraphScoutPartialProgress>> = []
+    const readCheckpoint = vi.fn(async (_client?: TurnEngineQueryClient) => {
+      const current = mixedScoutCheckpoint()
+      producerProgress.push(taskGraphScoutPartialProgress(current))
+      return current
+    })
+    const completionGate: NonNullable<TurnExecutionOptions["completionGate"]> = vi.fn(async () => ({
+      ok: false as const, blocker: "task_graph_verification_unverified", feedback: "Typed Scout evidence remains unresolved.",
+    }))
+    Object.defineProperty(completionGate, READ_TASK_GRAPH_DENIAL_CHECKPOINT, { value: readCheckpoint })
+    let receipt: Awaited<ReturnType<typeof commitTurnNoProgress>> | undefined
+    const recordFinalResponse = vi.fn(async (input: Parameters<NonNullable<TurnExecutionOptions["store"]["recordFinalResponse"]>>[0]) => {
+      if (!input.noProgress) throw new Error("Expected the runtime no-progress receipt")
+      receipt = await commitTurnNoProgress(fake.pool, owner, input.response, input.now, input.noProgress, fake.appendEvents)
+      return receipt
+    })
+    const liveEvents: Array<{ type: string; payload?: unknown }> = []
+    const result = await terminalizeNoProgressFailure({
+      error: new NoProgressError({ signature: "task_graph_terminal_denial", stateFingerprint: "task_graph_terminal_denial" }),
+      options: { identity: owner, goal: "Search for matching roles", completionGate, store: { recordFinalResponse },
+        subscribe: (event: TurnEngineEvent) => { liveEvents.push({ type: event.type, payload: event.payload }) } } as unknown as TurnExecutionOptions,
+      writer: {} as never, step: { id: denial.stepId } as never, stepOpen: true, stepCount: 3, toolCallCount: 2,
+      usage: denial.usage, now: () => now, inputThroughSequence: denial.inputThroughSequence, consumedInputIds: denial.consumedInputIds,
+    })
+
+    expect(readCheckpoint).toHaveBeenCalledTimes(2)
+    expect(readCheckpoint.mock.calls.map(([client]) => client)).toEqual([undefined, fake.client])
+    expect(producerProgress).toEqual([
+      { verifiedScoutCount: 1, budgetStoppedScoutCount: 1 }, { verifiedScoutCount: 1, budgetStoppedScoutCount: 1 },
+    ])
+    expect(recordFinalResponse).toHaveBeenCalledOnce()
+    expect(result).toMatchObject({ status: "failed", errorCode: "no_progress", stepCount: 3 })
+    if (!receipt || receipt.status !== "no_progress") throw new Error("Expected the transaction no-progress receipt")
+    expect(receipt).toMatchObject({ status: "no_progress", finalItemId: result?.finalItemId })
+
+    const itemInsert = fake.calls.find(({ sql }) => sql.includes('INSERT INTO "agent_items"'))
+    const savedContent = JSON.parse(String(itemInsert?.values?.[5]))
+    const turnUpdate = fake.calls.find(({ sql }) => sql.includes('UPDATE "agent_turns"'))
+    const savedFinal = JSON.parse(String(turnUpdate?.values?.[7]))
+    const text = "The search did not finish. 1 Scout task passed verification. 1 Scout task stopped because the shared output budget available at the time was insufficient. That search scope remains unverified. To request a search of the unverified scope, send a new message describing what remains. Retry starts a new Turn with the original goal; it does not resume unfinished tasks."
+    expect(savedContent).toEqual({ text, final: savedFinal })
+    expect(savedFinal).toMatchObject({ completed: false, terminalReason: "no_progress", response: text, usage: denial.usage })
+    expect(turnUpdate?.sql).toContain('"status"=\'failed\'')
+    expect(liveEvents.find(event => event.type === "item.completed")?.payload).toMatchObject({ content: savedContent })
+    expect(liveEvents.find(event => event.type === "turn.failed")?.payload).toMatchObject({ errorCode: "no_progress", final: savedFinal })
+    expect(receipt.events.find(event => event.type === "item.completed")?.payload).toMatchObject({ content: savedContent })
+    expect(receipt.events.find(event => event.type === "turn.failed")?.payload).toMatchObject({ final: savedFinal })
+    expect(JSON.stringify({ result, savedContent, savedFinal, liveEvents, receipt }))
+      .not.toMatch(/private-|Private candidate|private-job-id|output_budget_exhausted|safe stop/)
     expect(fake.calls.at(-1)?.sql).toBe("COMMIT")
   })
 
