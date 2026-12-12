@@ -5,7 +5,7 @@ import React, { useMemo, useRef } from 'react'
 import { parseTaskGraphVerificationSummary, type TaskGraphVerificationSummary as TaskGraphVerificationSummaryDto } from '@jobcopilot/agent-protocol'
 import { useI18n, type Lang } from '@/lib/i18n'
 import { projectTaskGraphReadinessLabels, taskGraphPlanLabel, type TaskGraphPlanLabelKey } from '@/lib/task-graph-plan-labels'
-import { parsePlanLedgerWithRepairTargets, projectRepairAttentionSummaries, type PlanLedgerWithRepairTargetGoals } from '@/lib/task-graph-repair-display'
+import { parsePlanLedgerWithRepairTargets, projectRepairAttentionSummaries, repairSummaryProvesChecks, type PlanLedgerWithRepairTargetGoals } from '@/lib/task-graph-repair-display'
 
 import { projectCurrentTaskGraph, projectTaskGraphSuccessCriteria, type TaskGraphEvidencePreview, type TaskGraphPlanStatus } from './task-graph-plan'
 import { selectedTaskGraphIdentity, type TaskGraphIdentity } from './task-graph-plan-query'
@@ -55,8 +55,7 @@ export function TaskGraphPlanPanel({ sessionId, items, tasks, ledger, discoveryS
     const response = parsePlanLedgerResponse(ledger)
     const matched = response && sameTaskGraphIdentity(response.identity, identity) ? response : null
     return {
-      identity,
-      plan: matched?.projection ?? current, verificationSummary: matched?.verificationSummary ?? null,
+      identity, plan: matched?.projection ?? current, verificationSummary: matched?.verificationSummary,
       failedBranchReplacement: matched?.failedBranchReplacement ?? null,
       successCriteria: matched ? projectTaskGraphSuccessCriteria(graphItems, identity, matched.projection) : null,
     }
@@ -69,7 +68,6 @@ export function TaskGraphPlanPanel({ sessionId, items, tasks, ledger, discoveryS
     runVerifiedShortlistBatchAction(identity, request, onPrepareBatch, () => activeScope.current === scope,
       turnId => onBatchStarted?.(turnId)) : undefined
   if (!view.plan && !discoveryShortlist) return null
-
   return <>
     {view.plan && <TaskGraphPlanSection plan={view.plan} successCriteria={view.successCriteria}
       verificationSummary={view.verificationSummary} failedBranchReplacement={view.failedBranchReplacement}
@@ -153,14 +151,19 @@ function record(value: unknown): Record<string, unknown> | null {
 function TaskGraphPlanSection({ plan, successCriteria, verificationSummary, failedBranchReplacement, sessionId, lang, t }: {
   readonly plan: PlanLedgerWithRepairTargetGoals
   readonly successCriteria: ReadonlyMap<string, readonly string[]> | null
-  readonly verificationSummary: TaskGraphVerificationSummaryDto | null
+  readonly verificationSummary: TaskGraphVerificationSummaryDto | null | undefined // Undefined until a ledger matches this graph.
   readonly failedBranchReplacement: FailedBranchReplacementDisplay | null
   readonly sessionId: string
   readonly lang: Lang
   readonly t: (key: string) => string
 }) {
-  const repairAttention = projectRepairAttentionSummaries(plan, verificationSummary)
-  const readinessLabels = projectTaskGraphReadinessLabels(plan, verificationSummary, repairAttention)
+  const repairAttention = projectRepairAttentionSummaries(plan, verificationSummary ?? null)
+  const readinessLabels = projectTaskGraphReadinessLabels(plan, verificationSummary ?? null, repairAttention)
+  const showRepairAttention = repairAttention.map((attention, index) => {
+    const node = plan.nodes[index]!, target = verificationSummary?.nodes[node.repairTargetNodeIndex ?? -1]
+    if (attention) return node.status !== 'completed' || !repairSummaryProvesChecks(verificationSummary?.nodes[index], attention)
+    return node.repairTargetCheckIndexes?.some(check => !target || target.status === 'unavailable' || !target.checks[check]) ?? false
+  })
   const replacementNodeIndexes = new Set(failedBranchReplacement?.successorNodeIndexes ?? [])
   return (
     <section
@@ -173,6 +176,8 @@ function TaskGraphPlanSection({ plan, successCriteria, verificationSummary, fail
       <h3 style={headingStyle}>{taskGraphPlanLabel(lang, 'agent.taskGraph.currentPlan')}</h3>
       <div><span>{t('agent.approvalLedger.revision')}:</span> {plan.revision}</div>
       {plan.goal && <p data-agent-task-graph-goal="true" style={planGoalStyle}>{plan.goal}</p>}
+      {verificationSummary === undefined && <div role="status" data-task-graph-verification-readback="unavailable">
+        {taskGraphPlanLabel(lang, 'agent.taskGraph.verification.title')} · {taskGraphPlanLabel(lang, 'agent.taskGraph.readiness.unavailable')}</div>}
       {failedBranchReplacement && <p role="note" data-task-graph-failed-branch-replacement="true">{taskGraphPlanLabel(lang, 'agent.taskGraph.failedBranchReplacement.reason')}</p>}
       <ol style={listStyle}>
         {plan.nodes.map((node, index) => (
@@ -183,7 +188,10 @@ function TaskGraphPlanSection({ plan, successCriteria, verificationSummary, fail
               {taskGraphPlanLabel(lang, 'agent.taskGraph.failedBranchReplacement.successor')}
             </span>}
             {node.repairTargetGoal && <div data-task-graph-repair-target="true">{taskGraphPlanLabel(lang, 'agent.taskGraph.repairAttemptFor')} {node.repairTargetGoal}</div>}
-            {repairAttention[index] && <div data-task-graph-repair-attention="true"><strong>{taskGraphPlanLabel(lang, 'agent.taskGraph.repairChecksNeedingAttention')}</strong><TaskGraphVerificationSummary node={repairAttention[index]} lang={lang} /></div>}
+            {showRepairAttention[index] && <div data-task-graph-repair-attention="true">
+              <strong>{taskGraphPlanLabel(lang, 'agent.taskGraph.repairChecksNeedingAttention')}</strong>
+              <TaskGraphVerificationSummary node={repairAttention[index]} lang={lang} />
+            </div>}
             {verificationSummary && <TaskGraphVerificationSummary node={verificationSummary.nodes[index]} lang={lang} />}
             <div>{t('agent.status')}: {node.status ? taskGraphPlanLabel(lang, STATUS_LABELS[node.status]) : taskGraphPlanLabel(lang, 'agent.taskGraph.statusUnavailable')}</div>
             {node.evidencePreview
