@@ -6,6 +6,8 @@ const ui = vi.hoisted(() => ({
   calls: [] as Array<{ url: string; enabled: boolean; cache: boolean }>,
   responses: new Map<string, unknown>(),
   lang: 'en',
+  authStatus: 'authenticated',
+  userId: 'user-1',
 }))
 
 vi.mock('@/lib/hooks', () => ({
@@ -15,10 +17,14 @@ vi.mock('@/lib/hooks', () => ({
   },
 }))
 vi.mock('@/lib/i18n', () => ({ useI18n: () => ({ lang: ui.lang }) }))
+vi.mock('next-auth/react', () => ({ useSession: () => ({
+  data: { user: { id: ui.userId } }, status: ui.authStatus,
+}) }))
 
 import {
   ObjectiveTailorProgress,
   buildObjectiveTailorProgressUrl,
+  objectiveTailorProgressQueryKey,
   objectiveTailorProgressRequestForItem,
   objectiveTailorProgressRequestForTurn,
   objectiveTailorTurnForCurrentView,
@@ -27,6 +33,10 @@ import {
   type ObjectiveTailorProgressRequest,
 } from './ObjectiveTailorProgress'
 import type { TimelineItem } from './timeline-reducer'
+
+vi.mock('./task-graph-plan-query', () => ({
+  latestTaskGraphItem: (items: unknown[]) => items.at(-1) ?? null,
+}))
 
 const identity: ObjectiveTailorProgressIdentity = {
   sessionId: 'session one', turnId: 'turn-1', graphItemId: 'graph/one', rootTaskId: 'root-1', revision: 27,
@@ -62,8 +72,22 @@ function progress(overrides: Record<string, unknown> = {}) {
   }
 }
 
+function renderAndCaptureQueryKey(
+  lifecycleRevision: number,
+  progressRequest: ObjectiveTailorProgressRequest = request,
+): string | null {
+  let key: string | null = null
+  function Capture() {
+    const query = ObjectiveTailorProgress({ request: progressRequest, lifecycleRevision })
+    key = query.key
+    return query
+  }
+  renderToStaticMarkup(<Capture />)
+  return key
+}
+
 describe('ObjectiveTailorProgress', () => {
-  beforeEach(() => { ui.calls = []; ui.responses.clear(); ui.lang = 'en' })
+  beforeEach(() => { ui.calls = []; ui.responses.clear(); ui.lang = 'en'; ui.authStatus = 'authenticated'; ui.userId = 'user-1' })
 
   it('reads the exact V2 hint from a timeline item and never falls back from a newer malformed graph', () => {
     const valid = item()
@@ -98,6 +122,23 @@ describe('ObjectiveTailorProgress', () => {
     expect(shouldRefetchObjectiveTailorProgress(5, 5, true)).toBe(false)
     expect(shouldRefetchObjectiveTailorProgress(4, 5, false)).toBe(false)
     expect(shouldRefetchObjectiveTailorProgress(-1, 5, true)).toBe(false)
+  })
+
+  it('keys the actual query child by lifecycle revision and authenticated identity', () => {
+    const url = buildObjectiveTailorProgressUrl(identity)
+    const firstLifecycle = renderAndCaptureQueryKey(41)
+    const nextLifecycle = renderAndCaptureQueryKey(42)
+    const expectedLifecycle = objectiveTailorProgressQueryKey(url, 42, 'authenticated', 'user-1')
+    expect(nextLifecycle).toBe(expectedLifecycle)
+    expect(nextLifecycle).not.toBe(firstLifecycle)
+
+    const nextRequest = { ...request, identity: { ...identity, graphItemId: 'graph-two' } }
+    const switchedUrl = renderAndCaptureQueryKey(42, nextRequest)
+    ui.userId = 'user-2'
+    const switchedUser = renderAndCaptureQueryKey(42)
+    expect(switchedUrl).not.toBe(nextLifecycle)
+    expect(switchedUser).not.toBe(nextLifecycle)
+    expect(objectiveTailorProgressQueryKey(url, 42, 'loading', null)).not.toBe(switchedUser)
   })
 
   it('renders only bounded source and slot statuses for the exact response identity', () => {

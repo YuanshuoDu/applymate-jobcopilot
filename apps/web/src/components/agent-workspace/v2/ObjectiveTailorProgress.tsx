@@ -1,6 +1,7 @@
 'use client'
 
-import React, { useEffect, useMemo, useRef } from 'react'
+import React from 'react'
+import { useSession } from 'next-auth/react'
 
 import { useApi } from '@/lib/hooks'
 import { useI18n } from '@/lib/i18n'
@@ -83,17 +84,29 @@ export function ObjectiveTailorProgress({ request, lifecycleRevision }: {
   readonly request: ObjectiveTailorProgressRequest
   readonly lifecycleRevision: number
 }) {
-  const { lang } = useI18n()
-  const url = useMemo(() => buildObjectiveTailorProgressUrl(request.identity), [request.identity])
-  const query = useApi<unknown>(url, { enabled: true, cache: false })
+  const { data: session, status } = useSession()
+  const url = buildObjectiveTailorProgressUrl(request.identity)
   const revision = Number.isSafeInteger(lifecycleRevision) && lifecycleRevision >= 0 ? lifecycleRevision : 0
-  const lastRefresh = useRef({ revision, url })
-  useEffect(() => {
-    const previous = lastRefresh.current
-    lastRefresh.current = { revision, url }
-    if (previous.url === url && shouldRefetchObjectiveTailorProgress(previous.revision, revision, Boolean(url))) void query.refetch()
-  }, [query.refetch, revision, url])
+  const userId = status === 'authenticated' ? session.user?.id ?? null : null
+  const queryKey = objectiveTailorProgressQueryKey(url, revision, status, userId)
+  return <ObjectiveTailorProgressQuery key={queryKey} request={request} url={url} />
+}
 
+export function objectiveTailorProgressQueryKey(
+  url: string,
+  lifecycleRevision: number,
+  authStatus: string,
+  userId: string | null,
+): string {
+  return JSON.stringify([url, lifecycleRevision, authStatus, userId])
+}
+
+function ObjectiveTailorProgressQuery({ request, url }: {
+  readonly request: ObjectiveTailorProgressRequest
+  readonly url: string
+}) {
+  const { lang } = useI18n()
+  const query = useApi<unknown>(url, { enabled: true, cache: false })
   const body = ownRecord(query.data)
   const parsed = body ? parseObjectiveTailorProgress(body.progress) : undefined
   const progress = !query.error && parsed && sameIdentity(parsed.identity, request.identity)
