@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto"
+import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT } from "@jobcopilot/agent-protocol"
 import type pg from "pg"
 import { describe, expect, it, vi } from "vitest"
 import { rootTaskHistoryObjectiveDigest, rootTaskHistoryOrigin } from "./root-task-history-fence.js"
@@ -64,6 +65,20 @@ describe("objective history projection", () => {
       identity.turnId, identity.sessionId, identity.userId, identity.rootTaskId,
     ])
     expect(calls[1]?.sql).not.toContain("terminalEvent")
+  })
+
+  it("uses the persisted canonical mode for the Objective origin and preserves the legacy projection version", async () => {
+    const input = { goal, intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT }
+    const objectiveDigest = rootTaskHistoryObjectiveDigest(input, { goal, successCriteria: criteria })!
+    const expected = createHash("sha256").update(JSON.stringify({ objectiveDigest,
+      canonicalOrigin: '["user","objective_task_graph_execution",1]' })).digest("hex")
+    for (const [executionMode, canonicalOriginDigest] of [["canonical_task_graph", expected], ["legacy", null]] as const) {
+      const fixture = clientWith({ rows: [turnRow(input, { executionMode })], rowCount: 1 }, { rowCount: 1 })
+      await expect(projectRootObjectiveHistoryForBackfill(fixture.client, identity)).resolves.toMatchObject({
+        kind: "evaluated_indexable", objectiveDigest, canonicalOriginDigest, semanticsVersion: OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION,
+      })
+      expect(fixture.calls[0]?.sql).toContain('turn."executionMode"')
+    }
   })
 
   it("marks selected-job-scoped Turn input evaluated while leaving its objective keys unavailable", async () => {

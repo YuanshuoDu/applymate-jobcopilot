@@ -1,9 +1,10 @@
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import {
   OBJECTIVE_LOCATION_STEER_ACCEPTED_EVENT_TYPE, OBJECTIVE_LOCATION_STEER_SCHEMA_VERSION,
   formatObjectiveLocationSteerMessage,
 } from "@jobcopilot/agent-protocol"
-import { parseActiveTurnLocationAcceptance, type ActiveTurnLocationScope } from "./active-turn-location-acceptance"
+import { parseActiveTurnLocationAcceptance, readActiveTurnLocationAcceptances, type ActiveTurnLocationScope } from "./active-turn-location-acceptance"
+import type { CommandTransaction } from "../control-plane/commands/transaction"
 
 const scope: ActiveTurnLocationScope = { userId: "user-1", sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1" }
 const inputId = "11111111-1111-4111-8111-111111111111"
@@ -36,6 +37,12 @@ function receipt(patch: Record<string, unknown> = {}) {
   }
 }
 
+function sqlText(value: unknown): string {
+  if (!value || typeof value !== "object" || !("sql" in value)) return ""
+  const sql = (value as { sql?: unknown }).sql
+  return typeof sql === "string" ? sql : ""
+}
+
 describe("active Turn location acceptance proof", () => {
   it("binds a canonical typed confirmation to its accepted user input and exact Turn Root", () => {
     expect(parseActiveTurnLocationAcceptance(receipt(), acceptedFacts(), scope)).toMatchObject({
@@ -64,5 +71,38 @@ describe("active Turn location acceptance proof", () => {
     expect(parseActiveTurnLocationAcceptance(receipt(), acceptedFacts({
       status: "consumed", consumedByStepId: null, consumedAt: new Date(),
     }), scope)).toBeNull()
+  })
+
+  it.each([
+    ["missing itemId", (() => { const { itemId: _itemId, ...row } = receipt(); return row })()],
+    ["non-null itemId", receipt({ itemId: "unexpected-item" })],
+  ])("rejects a location receipt with %s", (_name, event) => {
+    expect(parseActiveTurnLocationAcceptance(event, acceptedFacts(), scope)).toBeNull()
+  })
+
+  it("selects and validates the persisted null itemId from SQL-shaped rows", async () => {
+    const statements: unknown[] = []
+    const event = receipt()
+    const tx = {
+      $queryRaw: vi.fn(async (query: unknown) => {
+        statements.push(query)
+        const sql = sqlText(query)
+        if (sql.includes('SELECT event."causationId"')) return [{ causationId: "event-accepted-1", count: 1 }]
+        if (sql.includes('FROM "agent_events" AS event')) {
+          if (!sql.includes('event."itemId"')) {
+            const { itemId: _itemId, ...selectedColumns } = event
+            return [selectedColumns]
+          }
+          return [event]
+        }
+        if (sql.includes('FROM "agent_events" AS accepted_event')) return [acceptedFacts()]
+        throw new Error("unexpected location acceptance query")
+      }),
+    } as unknown as CommandTransaction
+
+    const result = await readActiveTurnLocationAcceptances(tx, scope)
+
+    expect(sqlText(statements[0])).toContain('event."itemId"')
+    expect(result).toMatchObject([{ locations: ["dublin"], acceptedInputSequence: BigInt(4), receiptSequence: BigInt(6) }])
   })
 })

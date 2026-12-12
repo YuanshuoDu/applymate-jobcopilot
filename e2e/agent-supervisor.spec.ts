@@ -25,6 +25,8 @@ const UNLISTED_WAIT_TARGET_TASK = 'task-unlisted-wait-target'
 const OLDEST_HISTORY_TURN = 'fixture-oldest-history-turn'
 const OLDEST_HISTORY_ROOT_TASK = 'fixture-oldest-history-root'
 const APPROVAL_ID = 'fixture-approval-a'
+const SUBMIT_RECEIPT_NONCE = 'fixture-submit-receipt-nonce'
+const SUBMIT_QUEUE_TASK_ID = 'fixture-submit-queue-task'
 const SELECTED_JOB_TURN_A = 'fixture-preparation-turn'
 const SELECTED_JOB_TURN_B = 'fixture-preparation-turn-next'
 const ORDINARY_CHAT_TURN = 'fixture-ordinary-chat-turn'
@@ -87,6 +89,10 @@ function turn(sessionId: string, turnId: string, status: string, activeStepId: s
   }
 }
 
+function historyCursor(collection: 'turns' | 'tasks', row: { id: string; sessionId: string; createdAt: string }): string {
+  return Buffer.from(JSON.stringify({ collection, sessionId: row.sessionId, id: row.id, createdAt: row.createdAt })).toString('base64url')
+}
+
 function rootWaitTask(sessionId: string) {
   return { id: ROOT_WAIT_TASK, sessionId, turnId: TURN_A, rootTaskId: ROOT_WAIT_TASK, parentTaskId: null,
     role: 'orchestrator', taskType: 'root', status: 'waiting', goal: 'Find current roles', hasResult: true, updatedAt: times.updated }
@@ -139,7 +145,7 @@ function event(sessionId: string, turnId: string, id: string, sequence: string, 
   }
 }
 
-async function installSupervisorFixture(page: Page, selectedJobEnabled = false, selectedJobTurnGateRegression = false, selectedJobPendingWriter = false, selectedJobHistoricalArtifact = false, waitDetailsEnabled = false, rootWaitRestoreEnabled = false, rootWaitTargetProjectionOnly = false, runningRootRestoreProjectionOnly = false) {
+async function installSupervisorFixture(page: Page, selectedJobEnabled = false, selectedJobTurnGateRegression = false, selectedJobPendingWriter = false, selectedJobHistoricalArtifact = false, waitDetailsEnabled = false, rootWaitRestoreEnabled = false, rootWaitTargetProjectionOnly = false, runningRootRestoreProjectionOnly = false, runningRootStalePageRow = false) {
   const fixture = {
     aStreamCount: 0,
     eventSequence: 0,
@@ -185,6 +191,12 @@ async function installSupervisorFixture(page: Page, selectedJobEnabled = false, 
       approvalId: string
       body: Record<string, unknown>
       idempotencyKey: string | undefined
+    }>,
+    approvalNonceReads: [] as Array<{ sessionId: string; approvalId: string }>,
+    applicationActions: [] as Array<{
+      sessionId: string
+      body: Record<string, unknown>
+      acknowledgement: { queued: true; taskId: string; duplicate: false } | null
     }>,
     selectedJobStarted: selectedJobTurnGateRegression,
     selectedJobRequests: [] as Array<Record<string, unknown>>,
@@ -396,6 +408,29 @@ async function installSupervisorFixture(page: Page, selectedJobEnabled = false, 
           ] },
       })
     }
+    if (resource === 'approvals' && route.request().method() === 'GET') {
+      const approvalId = parts[5] ?? ''
+      fixture.approvalNonceReads.push({ sessionId, approvalId })
+      return json(route, {
+        approvalId,
+        receiptNonce: SUBMIT_RECEIPT_NONCE,
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      })
+    }
+    if (resource === 'actions' && route.request().method() === 'POST') {
+      const body = route.request().postDataJSON() as Record<string, unknown>
+      const expectedBody = {
+        type: 'approval_response', approvalId: APPROVAL_ID, decision: 'approved',
+        expectedTurnId: TURN_A, expectedRevision: 1, receiptNonce: SUBMIT_RECEIPT_NONCE,
+      }
+      const exactBody = sessionId === SESSION_A && Object.keys(body).sort().join(',') === Object.keys(expectedBody).sort().join(',')
+        && Object.entries(expectedBody).every(([key, value]) => body[key] === value)
+      const acknowledgement = exactBody ? { queued: true as const, taskId: SUBMIT_QUEUE_TASK_ID, duplicate: false as const } : null
+      fixture.applicationActions.push({ sessionId, body, acknowledgement })
+      return acknowledgement
+        ? json(route, acknowledgement, 200)
+        : json(route, { error: 'Application action did not match the mounted fixture' }, 409)
+    }
     if (resource === 'approvals' && route.request().method() === 'POST') {
       fixture.approvalDecisions.push({
         sessionId,
@@ -403,7 +438,7 @@ async function installSupervisorFixture(page: Page, selectedJobEnabled = false, 
         body: route.request().postDataJSON() as Record<string, unknown>,
         idempotencyKey: route.request().headers()['idempotency-key'],
       })
-      return json(route, { disposition: 'resolved' }, 202)
+      return json(route, { error: 'Canonical submission approvals must use the application action route' }, 409)
     }
     if (resource === 'turns') {
       fixture.turnHistoryRequests.push(`${url.pathname}${url.search}`)
@@ -433,7 +468,7 @@ async function installSupervisorFixture(page: Page, selectedJobEnabled = false, 
       if (projectionOnlyRootWait) fixture.rootWaitPagedTurnIds.push(...visibleTurns.map(row => row.id))
       if (projectionOnlyRunningRoot) fixture.runningRootPagedTurnIds.push(...visibleTurns.map(row => row.id))
       return json(route, { turns: visibleTurns, page: {
-        hasMore: projectionOnlyRootWait || projectionOnlyRunningRoot, nextCursor: projectionOnlyRootWait || projectionOnlyRunningRoot ? 'older-turn-page' : null,
+        hasMore: (projectionOnlyRootWait || projectionOnlyRunningRoot), nextCursor: (projectionOnlyRootWait || projectionOnlyRunningRoot) ? historyCursor('turns', visibleTurns[0]!) : null,
       }, projection: {
         activeTurnId: selected.status === 'completed' ? null : selected.id,
         activeTurn: selected.status === 'completed' ? null : { id: selected.id, sessionId, status: selected.status, revision: selected.revision, goal: selected.goal },
@@ -534,7 +569,7 @@ async function installSupervisorFixture(page: Page, selectedJobEnabled = false, 
       const projectionOnlyRunningRoot = runningRootRestoreProjectionOnly && sessionId === SESSION_A
       const oldestHistoryRoot = { id: OLDEST_HISTORY_ROOT_TASK, sessionId, turnId: OLDEST_HISTORY_TURN,
         rootTaskId: OLDEST_HISTORY_ROOT_TASK, parentTaskId: null, role: 'orchestrator', taskType: 'root',
-        status: 'completed', goal: 'Earlier completed work', hasResult: true, updatedAt: '2026-08-01T10:01:00.000Z' }
+        status: 'completed', goal: 'Earlier completed work', hasResult: true, createdAt: '2026-08-01T10:00:00.000Z', updatedAt: '2026-08-01T10:01:00.000Z' }
       const tasks: Array<Record<string, unknown>> = rootWait
         ? rootWaitTargetProjectionOnly ? [oldestHistoryRoot] : [rootWaitTask(sessionId)]
         : projectionOnlyRunningRoot ? [oldestHistoryRoot]
@@ -545,6 +580,10 @@ async function installSupervisorFixture(page: Page, selectedJobEnabled = false, 
         id: WAIT_TARGET_TASK, sessionId, turnId: TURN_A, rootTaskId: rootWait ? ROOT_WAIT_TASK : `task-${SESSION_A}`, parentTaskId: rootWait ? ROOT_WAIT_TASK : CHILD_TASK_A,
         role: 'analyst', taskType: 'research', status: 'queued', goal: 'Inspect the awaited child', hasResult: false,
       })
+      if (projectionOnlyRunningRoot && runningRootStalePageRow) {
+        const currentRoot = runningRootTask()
+        tasks.push({ ...currentRoot, updatedAt: new Date(Date.parse(currentRoot.updatedAt) - 1000).toISOString() })
+      }
       if (rootWaitTargetProjectionOnly && sessionId === SESSION_A) fixture.rootWaitPagedTaskIds.push(...tasks.map(task => String(task.id)))
       if (projectionOnlyRunningRoot) fixture.runningRootPagedTaskIds.push(...tasks.map(task => String(task.id)))
       if (sessionId === SESSION_A && selectedJobTurnGateRegression) {
@@ -584,7 +623,7 @@ async function installSupervisorFixture(page: Page, selectedJobEnabled = false, 
       }
       return json(route, { tasks, page: {
         hasMore: (rootWaitTargetProjectionOnly || projectionOnlyRunningRoot) && sessionId === SESSION_A,
-        nextCursor: (rootWaitTargetProjectionOnly || projectionOnlyRunningRoot) && sessionId === SESSION_A ? 'older-task-page' : null,
+        nextCursor: (rootWaitTargetProjectionOnly || projectionOnlyRunningRoot) && sessionId === SESSION_A ? historyCursor('tasks', oldestHistoryRoot) : null,
       } })
     }
     if (resource === 'timeline') {
@@ -801,6 +840,152 @@ async function selectConversation(page: Page, isZh: boolean, goal: string) {
   await page.locator('.agent-session-console').getByRole('button', { name: new RegExp(`^${goal}`) }).click()
 }
 
+test('continues Workbench Turn and Task history independently through their third page', async ({ page }, testInfo) => {
+  const fixture = await installSupervisorFixture(page)
+  const isZh = testInfo.project.name.includes('zh')
+  const firstTurn = { ...turn(SESSION_A, TURN_A, 'in_progress', STEP_A), goal: 'Original Objective' }
+  const secondTurn = { ...turn(SESSION_A, 'history-turn-2', 'completed', null), goal: 'Second history turn', createdAt: times.updated }
+  const thirdTurn = { ...turn(SESSION_A, 'history-turn-3', 'completed', null), goal: 'Third history turn', createdAt: '2026-09-07T10:02:00.000Z' }
+  const rootId = 'history-root-task'
+  const firstTask = { id: 'history-task-1', sessionId: SESSION_A, turnId: TURN_A, rootTaskId: rootId, parentTaskId: rootId,
+    role: 'analyst', taskType: 'job_analysis', status: 'completed', goal: 'Original child task', hasResult: true, createdAt: times.created }
+  const rootTask = { ...firstTask, id: rootId, parentTaskId: null, role: 'orchestrator', taskType: 'root', goal: 'Objective root' }
+  const secondTask = { ...firstTask, id: 'history-task-2', goal: 'Second history task', createdAt: times.updated }
+  const thirdTask = { ...firstTask, id: 'history-task-3', goal: 'Third history task', createdAt: thirdTurn.createdAt }
+  const turnCursors = [historyCursor('turns', firstTurn), historyCursor('turns', secondTurn)]
+  const taskCursors = [historyCursor('tasks', firstTask), historyCursor('tasks', secondTask)]
+  const turnRequests: string[] = []
+  const taskRequests: string[] = []
+  const listingPath = '/api/agent/sessions/' + SESSION_A
+
+  await page.route(url => url.searchParams.get('limit') === '100'
+    && (url.pathname === listingPath + '/turns' || url.pathname === listingPath + '/tasks'), async route => {
+    const url = new URL(route.request().url())
+    const requested = url.searchParams.get('cursor')
+    if (url.pathname.endsWith('/turns')) {
+      if (!requested) return json(route, { turns: [firstTurn], page: { hasMore: true, nextCursor: turnCursors[0] },
+        projection: { activeTurnId: firstTurn.id, activeTurn: firstTurn } })
+      turnRequests.push(requested)
+      if (requested === turnCursors[0]) return json(route, {
+        turns: [{ ...firstTurn, goal: 'Conflicting Objective' }, secondTurn, { ...secondTurn }],
+        page: { hasMore: true, nextCursor: turnCursors[1] },
+      })
+      if (requested === turnCursors[1]) return json(route, { turns: [thirdTurn], page: { hasMore: false, nextCursor: null } })
+    } else {
+      if (!requested) return json(route, { tasks: [rootTask, firstTask], page: { hasMore: true, nextCursor: taskCursors[0] } })
+      taskRequests.push(requested)
+      if (requested === taskCursors[0]) {
+        if (taskRequests.length === 1) return json(route, { error: 'Temporary fixture failure' }, 503)
+        return json(route, { tasks: [{ ...firstTask, goal: 'Conflicting child task' }, secondTask, { ...secondTask }],
+          page: { hasMore: true, nextCursor: taskCursors[1] } })
+      }
+      if (requested === taskCursors[1]) return json(route, { tasks: [thirdTask], page: { hasMore: false, nextCursor: null } })
+    }
+    return json(route, { error: 'Unexpected history cursor' }, 400)
+  })
+
+  await page.goto('/agent-preview?supervisor=1&locale=' + (isZh ? 'zh' : 'en') + '&sessionId=' + SESSION_A)
+  await showTaskDetails(page, isZh)
+  const panel = page.locator('[data-agent-supervisor-panel]')
+  const more = panel.getByRole('button', { name: isZh ? '加载更多记录' : 'Load more records' })
+  const loadError = panel.getByText(isZh ? '无法加载更多监督记录。' : 'Could not load more supervisor records.', { exact: true })
+  await more.click()
+  await expect(panel.getByText('Second history turn', { exact: true })).toHaveCount(1)
+  await expect(loadError).toBeVisible()
+  expect(turnRequests).toEqual([turnCursors[0]])
+  expect(taskRequests).toEqual([taskCursors[0]])
+
+  await more.click()
+  await expect(panel.getByText('Third history turn', { exact: true })).toBeVisible()
+  await expect(panel.getByText('Second history task', { exact: true })).toHaveCount(1)
+  await expect(loadError).toHaveCount(0)
+  expect(turnRequests).toEqual(turnCursors)
+  expect(taskRequests).toEqual([taskCursors[0], taskCursors[0]])
+
+  await more.click()
+  await expect(panel.getByText('Third history task', { exact: true })).toBeVisible()
+  await expect(more).toHaveCount(0)
+  await expect(panel.getByText('Original Objective', { exact: true })).toBeVisible()
+  await expect(panel.getByText('Original child task', { exact: true })).toBeVisible()
+  await expect(panel.getByText(/Conflicting Objective|Conflicting child task/)).toHaveCount(0)
+  expect(turnRequests).toEqual(turnCursors)
+  expect(taskRequests).toEqual([taskCursors[0], ...taskCursors])
+  expect(fixture.approvalDecisions).toEqual([])
+
+  const historicalTurn = panel.locator('[data-task-node-id="turn:history-turn-3"]')
+  await historicalTurn.click()
+  await expect(historicalTurn).toHaveAttribute('aria-current', 'true')
+})
+
+test('drops a held Workbench history response after switching sessions', async ({ page }, testInfo) => {
+  await installSupervisorFixture(page)
+  const isZh = testInfo.project.name.includes('zh')
+  const firstA = turn(SESSION_A, TURN_A, 'in_progress', STEP_A)
+  const firstB = turn(SESSION_B, TURN_B, 'completed', null)
+  const lateA = { ...turn(SESSION_A, 'late-history-turn-a', 'completed', null), goal: 'Abandoned history row' }
+  const nextB = { ...turn(SESSION_B, 'history-turn-b-2', 'completed', null), goal: 'Current history row' }
+  const pathA = '/api/agent/sessions/' + SESSION_A + '/turns'
+  const pathB = '/api/agent/sessions/' + SESSION_B + '/turns'
+  const cursorA = historyCursor('turns', firstA), cursorB = historyCursor('turns', firstB)
+  const requests: string[] = []
+  let release!: () => void
+  const held = new Promise<void>(resolve => { release = resolve })
+  // Let the one fixture fetch deliver its late body even after the real request signal is aborted.
+  await page.addInitScript(({ path, cursor }) => {
+    const nativeFetch = window.fetch.bind(window)
+    window.fetch = (input, init) => {
+      const url = typeof input === 'string' ? new URL(input, window.location.href) : null
+      if (url?.pathname === path && url.searchParams.get('cursor') === cursor) {
+        init?.signal?.addEventListener('abort', () => { document.documentElement.dataset.historyFixtureAborted = 'true' })
+        return nativeFetch(input, { ...init, signal: undefined })
+      }
+      return nativeFetch(input, init)
+    }
+  }, { path: pathA, cursor: cursorA })
+
+  await page.route(url => url.pathname === pathA || url.pathname === pathB, async route => {
+    const url = new URL(route.request().url())
+    const requested = url.searchParams.get('cursor')
+    const isA = url.pathname === pathA
+    if (!requested) return json(route, { turns: [isA ? firstA : firstB],
+      page: { hasMore: true, nextCursor: isA ? cursorA : cursorB } })
+    requests.push(requested)
+    if (isA && requested === cursorA) {
+      await held
+      return json(route, { turns: [lateA], page: { hasMore: false, nextCursor: null } })
+    }
+    if (!isA && requested === cursorB) return json(route, { turns: [nextB], page: { hasMore: false, nextCursor: null } })
+    return json(route, { error: 'Unexpected session history cursor' }, 400)
+  })
+
+  try {
+    await page.goto('/agent-preview?supervisor=1&locale=' + (isZh ? 'zh' : 'en') + '&sessionId=' + SESSION_A)
+    await showTaskDetails(page, isZh)
+    const panel = page.locator('[data-agent-supervisor-panel]')
+    const more = panel.getByRole('button', { name: isZh ? '加载更多记录' : 'Load more records' })
+    await more.click()
+    await expect.poll(() => requests).toEqual([cursorA])
+    if ((await page.evaluate(() => window.innerWidth)) <= 900) await showConversation(page, isZh)
+    await selectConversation(page, isZh, 'B session evidence')
+    await showTaskDetails(page, isZh)
+    await expect(panel.locator('[data-task-node-id="turn:' + TURN_B + '"]')).toBeVisible()
+    await expect(page.locator('html')).toHaveAttribute('data-history-fixture-aborted', 'true')
+    const lateResponse = page.waitForResponse(response => {
+      const url = new URL(response.url())
+      return url.pathname === pathA && url.searchParams.get('cursor') === cursorA && response.ok()
+    })
+    release()
+    await (await lateResponse).finished()
+    await expect(panel.getByText('Abandoned history row')).toHaveCount(0)
+    await more.click()
+    await expect(panel.getByText('Current history row')).toBeVisible()
+    await expect(more).toHaveCount(0)
+    expect(requests).toEqual([cursorA, cursorB])
+  } finally {
+    release()
+  }
+})
+
 test('real page mounts the shared timeline, supervisor tree, and isolated session evidence', async ({ page }, testInfo) => {
   const fixture = await installSupervisorFixture(page)
   const consoleErrors: string[] = []
@@ -851,13 +1036,20 @@ test('real page mounts the shared timeline, supervisor tree, and isolated sessio
   await expect(approveButton).toBeEnabled()
   await approveButton.click()
   await expect(approveButton).toBeDisabled()
-  await expect.poll(() => fixture.approvalDecisions.length).toBe(1)
-  expect(fixture.approvalDecisions[0]).toMatchObject({
+  await expect.poll(() => fixture.applicationActions.length).toBe(1)
+  expect(fixture.approvalNonceReads).toEqual([{ sessionId: SESSION_A, approvalId: APPROVAL_ID }])
+  expect(fixture.applicationActions[0]).toMatchObject({
     sessionId: SESSION_A,
-    approvalId: APPROVAL_ID,
-    body: { expectedTurnId: TURN_A, expectedRevision: 1, decision: 'approved' },
+    body: {
+      type: 'approval_response', approvalId: APPROVAL_ID, decision: 'approved',
+      expectedTurnId: TURN_A, expectedRevision: 1, receiptNonce: SUBMIT_RECEIPT_NONCE,
+    },
+    acknowledgement: { queued: true, taskId: SUBMIT_QUEUE_TASK_ID, duplicate: false },
   })
-  expect(fixture.approvalDecisions[0]?.idempotencyKey).toMatch(/^agent-approval-/)
+  expect(Object.keys(fixture.applicationActions[0]!.body).sort()).toEqual([
+    'approvalId', 'decision', 'expectedRevision', 'expectedTurnId', 'receiptNonce', 'type',
+  ])
+  expect(fixture.approvalDecisions).toEqual([])
 
   await page.evaluate(() => fetch('/__agent_fixture__/lifecycle', { method: 'POST' }))
 
@@ -1644,4 +1836,55 @@ test('restores a paused Objective Root and rejects its late lookup after Resume'
     expect(cursors).toEqual([])
     expect(fixture.waitParentIds).toEqual([])
   } finally { releaseRoot() }
+})
+
+test('refreshes a stale listed paused Root while preserving the paged history and other tasks', async ({ page }, testInfo) => {
+  const fixture = await installSupervisorFixture(page, false, false, false, false, false, false, false, true, true)
+  const isZh = testInfo.project.name.includes('zh')
+  const sessionPath = '/api/agent/sessions/' + SESSION_A
+  const rootLookup = sessionPath + '/tasks?taskId=' + encodeURIComponent(RUNNING_ROOT_TASK)
+  const queuedTurn = { ...runningRootTurn(), status: 'queued', activeStepId: null }
+  const queuedRoot = { ...runningRootTask(), status: 'queued' }
+  const historyTurn = turn(SESSION_A, OLDEST_HISTORY_TURN, 'completed', null)
+  const lookups: string[] = []
+
+  await page.route(url => url.pathname === sessionPath || url.pathname.startsWith(sessionPath + '/'), async route => {
+    const request = route.request()
+    const url = new URL(request.url())
+    if (request.method() !== 'GET') return route.fulfill({ status: 405 })
+    if (url.pathname === sessionPath) return json(route, { session: { id: SESSION_A, status: 'paused' } })
+    if (url.pathname === sessionPath + '/turns') return json(route, {
+      turns: [historyTurn], page: { hasMore: true, nextCursor: 'history-turns' },
+      projection: { activeTurnId: queuedTurn.id, activeTurn: { id: queuedTurn.id, status: queuedTurn.status,
+        revision: queuedTurn.revision, goal: queuedTurn.goal }, queuedInputCount: 0,
+        currentPausedRootTarget: { sessionId: SESSION_A, turnId: queuedTurn.id, rootTaskId: queuedRoot.id,
+          turnRevision: queuedTurn.revision, createdAt: queuedTurn.createdAt, updatedAt: queuedTurn.updatedAt,
+          rootUpdatedAt: queuedRoot.updatedAt } },
+    })
+    if (url.pathname + url.search === rootLookup) {
+      lookups.push(url.pathname + url.search)
+      return json(route, { tasks: [queuedRoot], page: { hasMore: false, nextCursor: null } })
+    }
+    return route.fallback()
+  })
+
+  await page.goto('/agent-preview?supervisor=1&locale=' + (isZh ? 'zh' : 'en') + '&sessionId=' + SESSION_A)
+  await showTaskDetails(page, isZh)
+  const root = page.locator('[data-task-node-id="task:' + RUNNING_ROOT_TASK + '"]')
+  const oldRoot = page.locator('[data-task-node-id="task:' + OLDEST_HISTORY_ROOT_TASK + '"]')
+  await expect(root).toHaveAttribute('aria-current', 'true', { timeout: 20_000 })
+  await expect(page.locator('[data-agent-task-graph-plan="true"]')).toHaveAttribute('data-agent-task-graph-revision', '6')
+  expect(fixture.runningRootPagedTaskIds).toContain(RUNNING_ROOT_TASK)
+  expect(fixture.runningRootPagedTaskIds).toContain(OLDEST_HISTORY_ROOT_TASK)
+  expect(fixture.runningRootPagedTaskIds).toContain(CHILD_TASK_A)
+  expect(lookups).toEqual([rootLookup])
+  expect(fixture.runningRootGraphTaskLookups).toContainEqual(expect.objectContaining({
+    method: 'GET', graphTurnId: RUNNING_ROOT_TURN, rootTaskId: RUNNING_ROOT_TASK, graphRevision: '6',
+  }))
+
+  await oldRoot.click()
+  await expect(oldRoot).toHaveAttribute('aria-current', 'true')
+  await page.getByRole('button', { name: isZh ? '返回当前计划' : 'Return to current plan' }).click()
+  await expect(root).toHaveAttribute('aria-current', 'true')
+  expect(lookups).toEqual([rootLookup])
 })
