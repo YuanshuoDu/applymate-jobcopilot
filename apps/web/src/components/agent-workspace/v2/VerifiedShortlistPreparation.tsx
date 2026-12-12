@@ -3,6 +3,7 @@
 import React, { useRef, useState } from 'react'
 
 import { VERIFIED_SHORTLIST_SELECTION_SCHEMA, parseVerifiedShortlistSelectionBinding, type VerifiedShortlistSourceIdentity } from '@jobcopilot/agent-protocol'
+import { parseObjectiveShortlistJobLabels, type ObjectiveShortlistJobLabel } from '@/lib/agent/session/objective-verified-shortlist-job-labels'
 import type { Lang } from '@/lib/i18n'
 import type { TaskGraphIdentity } from './task-graph-plan-query'
 
@@ -35,14 +36,16 @@ export function VerifiedShortlistPreparation({ sessionId, identity, value, lang,
     key={JSON.stringify([activeIdentity.sessionId, activeIdentity.turnId, activeIdentity.rootTaskId, activeIdentity.graphItemId, activeIdentity.revision])}
     identity={activeIdentity}
     result={response.result}
+    jobLabels={response.jobLabels}
     lang={lang}
     onPrepare={onPrepare}
   />
 }
 
-function VerifiedShortlistDisplay({ identity, result, lang, onPrepare }: {
+function VerifiedShortlistDisplay({ identity, result, jobLabels, lang, onPrepare }: {
   readonly identity: TaskGraphIdentity
   readonly result: VerifiedShortlistResult
+  readonly jobLabels: readonly ObjectiveShortlistJobLabel[] | null
   readonly lang: Lang
   readonly onPrepare?: PrepareShortlist
 }) {
@@ -82,23 +85,27 @@ function VerifiedShortlistDisplay({ identity, result, lang, onPrepare }: {
         <strong>{copy.checks}</strong>
         <ul style={evidenceListStyle}>{result.failures.map(code => <li key={code} data-discovery-failure-code={code}><code>{code}</code></li>)}</ul>
       </div>}
-      {result.items.length > 0 && <ol style={listStyle}>{result.items.map(item => (
-        <li key={item.jobId} data-discovery-job-id={item.jobId} style={nodeStyle}>
-          <strong style={goalStyle}><code>{item.jobId}</code></strong>
-          {canSelect && <label style={selectionStyle}>
-            <input type="checkbox" aria-label={`${copy.select} ${item.jobId}`} checked={selectedJobIds.includes(item.jobId)} disabled={busy}
-              onChange={() => {
-                if (busy || inFlight.current) return
-                setSelectedJobIds(current => current.includes(item.jobId) ? current.filter(selected => selected !== item.jobId)
-                  : current.length < 3 ? [...current, item.jobId] : current)
-                setOutcome(null)
-              }} />
-            <span>{copy.select}</span>
-          </label>}
-          <span>{copy.score}: {item.score} / 10</span>
-          <span>{copy.evidence}: {item.evidenceIds.map(id => <code key={id}>{id}</code>)}</span>
-        </li>
-      ))}</ol>}
+      {result.items.length > 0 && <ol style={listStyle}>{result.items.map(item => {
+        const label = jobLabels?.find(label => label.jobId === item.jobId)
+        const title = label ? [label.role, label.company, label.location].filter(Boolean).join(' · ') : item.jobId
+        return (
+          <li key={item.jobId} data-discovery-job-id={item.jobId} style={nodeStyle}>
+            <strong style={goalStyle}>{label ? title : <code>{item.jobId}</code>}</strong>
+            {canSelect && <label style={selectionStyle}>
+              <input type="checkbox" aria-label={`${copy.select} ${title}`} checked={selectedJobIds.includes(item.jobId)} disabled={busy}
+                onChange={() => {
+                  if (busy || inFlight.current) return
+                  setSelectedJobIds(current => current.includes(item.jobId) ? current.filter(selected => selected !== item.jobId)
+                    : current.length < 3 ? [...current, item.jobId] : current)
+                  setOutcome(null)
+                }} />
+              <span>{copy.select}</span>
+            </label>}
+            <span>{copy.score}: {item.score} / 10</span>
+            <span>{copy.evidence}: {item.evidenceIds.map(id => <code key={id}>{id}</code>)}</span>
+          </li>
+        )
+      })}</ol>}
       {canSelect && <div data-verified-shortlist-controls="true" style={controlsStyle}>
         <span>{copy.selected}: {orderedSelection.length} / 3. {copy.range}</span>
         <button type="button" data-verified-shortlist-prepare="true" disabled={busy || inFlight.current || orderedSelection.length < 2 || orderedSelection.length > 3} onClick={handlePrepare} style={buttonStyle}>
@@ -148,11 +155,16 @@ export async function runShortlistPreparationOnce(
   }
 }
 
-function parseShortlistResponse(value: unknown): { readonly identity: TaskGraphIdentity; readonly result: VerifiedShortlistResult } | null {
+function parseShortlistResponse(value: unknown): {
+  readonly identity: TaskGraphIdentity
+  readonly result: VerifiedShortlistResult
+  readonly jobLabels: readonly ObjectiveShortlistJobLabel[] | null
+} | null {
   const response = record(value)
   const identity = response ? parseIdentity(response.identity) : null
   const result = response ? record(response.result) : null
-  if (!response || Object.keys(response).length !== 2 || !identity || !result
+  if (!response || !Object.hasOwn(response, 'identity') || !Object.hasOwn(response, 'result') || !identity || !result
+    || Reflect.ownKeys(response).some(key => key !== 'identity' && key !== 'result' && key !== 'jobLabels')
     || Object.keys(result).length !== 4 || result.schemaVersion !== 1
     || (result.status !== 'completed' && result.status !== 'partial' && result.status !== 'failed')
     || !Array.isArray(result.items) || result.items.length > 3 || !Array.isArray(result.failures) || result.failures.length > DISCOVERY_FAILURE_CODES.size) return null
@@ -171,7 +183,11 @@ function parseShortlistResponse(value: unknown): { readonly identity: TaskGraphI
   if (failures.some(code => typeof code !== 'string' || !DISCOVERY_FAILURE_CODES.has(code)) || new Set(failures).size !== failures.length) return null
   const validState = result.status === 'completed' ? items.length > 0 && failures.length === 0
     : result.status === 'partial' ? items.length > 0 && failures.length > 0 : items.length === 0 && failures.length > 0
-  return validState ? { identity, result: { schemaVersion: 1, status: result.status, items, failures } } : null
+  if (!validState) return null
+  const labelField = Object.getOwnPropertyDescriptor(response, 'jobLabels')
+  const jobLabels = result.status === 'completed' && labelField?.enumerable
+    ? parseObjectiveShortlistJobLabels(labelField.value, items.map(item => item.jobId)) : null
+  return { identity, result: { schemaVersion: 1, status: result.status, items, failures }, jobLabels }
 }
 
 function parseIdentity(value: unknown): TaskGraphIdentity | null {
