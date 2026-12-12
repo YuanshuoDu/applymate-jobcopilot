@@ -1,10 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { SELECTED_JOB_BATCH_PREPARATION_INTENT, VERIFIED_SHORTLIST_SELECTION_SCHEMA } from "@jobcopilot/agent-protocol"
+import {
+  OBJECTIVE_LOCATION_STEER_ACCEPTED_EVENT_TYPE, OBJECTIVE_LOCATION_STEER_SCHEMA_VERSION,
+  SELECTED_JOB_BATCH_PREPARATION_INTENT, VERIFIED_SHORTLIST_SELECTION_SCHEMA, formatObjectiveLocationSteerMessage,
+} from "@jobcopilot/agent-protocol"
 import { GET } from "./route"
 
 const mocks = vi.hoisted(() => ({
   requireAuth: vi.fn(), sessionFindFirst: vi.fn(), turnFindMany: vi.fn(), turnFindFirst: vi.fn(), dbTurnFindFirst: vi.fn(), inputCount: vi.fn(),
-  transaction: vi.fn(), queryRaw: vi.fn(), locationScope: vi.fn(),
+  transaction: vi.fn(), queryRaw: vi.fn(), locationScope: vi.fn(), rootFindMany: vi.fn(), realLocationScope: vi.fn(),
 }))
 
 vi.mock("@/lib/api-helpers", () => ({
@@ -13,9 +16,13 @@ vi.mock("@/lib/api-helpers", () => ({
   ok: (data: unknown, status = 200) => Response.json(data, { status }),
 }))
 
-vi.mock("@/lib/agent/session/active-turn-location-scope", () => ({ readActiveTurnLocationScope: mocks.locationScope }))
+vi.mock("@/lib/agent/session/active-turn-location-scope", async importOriginal => {
+  const original = await importOriginal<typeof import("@/lib/agent/session/active-turn-location-scope")>()
+  mocks.realLocationScope.mockImplementation(original.readActiveTurnLocationScope)
+  return { ...original, readActiveTurnLocationScope: mocks.locationScope }
+})
 
-vi.mock("@/lib/db", () => ({ db: { agentSession: { findFirst: mocks.sessionFindFirst }, agentTurn: { findMany: mocks.turnFindMany, findFirst: mocks.dbTurnFindFirst }, agentInput: { count: mocks.inputCount }, $transaction: mocks.transaction } }))
+vi.mock("@/lib/db", () => ({ db: { agentSession: { findFirst: mocks.sessionFindFirst }, agentTurn: { findFirst: mocks.dbTurnFindFirst }, agentInput: { count: mocks.inputCount }, $transaction: mocks.transaction } }))
 
 const params = { params: Promise.resolve({ id: "session_1" }) }
 
@@ -31,12 +38,55 @@ function turn(id: string, index: number, status = "completed", goal = `Goal ${in
   }
 }
 
+function failureRoot(turnId: string, failureReason = "model_settings_version_conflict") {
+  const id = `root-${turnId}`
+  return { id, rootTaskId: id, sessionId: "session_1", turnId, failureReason }
+}
+
+function sqlText(value: unknown): string {
+  if (!value || typeof value !== "object" || !("sql" in value)) return ""
+  const sql = (value as { sql?: unknown }).sql
+  return typeof sql === "string" ? sql : ""
+}
+
+function locationAcceptanceRows() {
+  const inputId = "11111111-1111-4111-8111-111111111111"
+  const clientMessageId = "location-route-1"
+  const parts = [{ type: "text", text: formatObjectiveLocationSteerMessage(["dublin"]) }]
+  return {
+    event: {
+      id: "event-location-1", sessionId: "session_1", turnId: "turn_2", taskId: "root_2",
+      type: OBJECTIVE_LOCATION_STEER_ACCEPTED_EVENT_TYPE, actor: "user", correlationId: "turn_2",
+      causationId: "event-accepted-1", idempotencyKey: `agent-objective-locations:${clientMessageId}:4`,
+      sequence: BigInt(6), itemId: null,
+      payload: { schemaVersion: OBJECTIVE_LOCATION_STEER_SCHEMA_VERSION, acceptedInputSequence: 4, locations: ["dublin"] },
+    },
+    facts: {
+      id: inputId, inputSessionId: "session_1", inputTargetTurnId: "turn_2", inputUserId: "user_1", clientMessageId,
+      delivery: "steer", status: "queued", inputContent: parts, acceptedSequence: BigInt(4), consumedByStepId: null,
+      consumedAt: null, cancelledAt: null,
+      acceptedEventId: "event-accepted-1", acceptedEventSessionId: "session_1", acceptedEventTurnId: "turn_2",
+      acceptedEventSequence: BigInt(4), acceptedType: "input.accepted", acceptedActor: "user", acceptedEventTaskId: null,
+      acceptedEventCorrelationId: "turn_2", acceptedEventCausationId: null, acceptedItemId: "item-accepted-1",
+      acceptedPayload: { clientMessageId, delivery: "steer", disposition: "steered", inputId, source: "user" },
+      acceptedItemRowId: "item-accepted-1", acceptedItemSessionId: "session_1", acceptedItemTurnId: "turn_2",
+      acceptedItemStepId: null, acceptedItemType: "user_message", acceptedItemTaskId: null, acceptedItemStatus: "completed",
+      acceptedItemContent: { clientMessageId, disposition: "steered", parts, source: "user" },
+    },
+  }
+}
+
 describe("agent turns query API", () => {
   afterEach(() => vi.unstubAllEnvs())
   beforeEach(() => {
     vi.stubEnv("AGENT_OBJECTIVE_LOCATION_VERIFICATION_ENABLED", "1")
     mocks.requireAuth.mockReset(); mocks.sessionFindFirst.mockReset(); mocks.turnFindMany.mockReset(); mocks.turnFindFirst.mockReset(); mocks.dbTurnFindFirst.mockReset(); mocks.inputCount.mockReset()
-    mocks.transaction.mockReset().mockImplementation((callback: (tx: unknown) => unknown) => callback({ $queryRaw: mocks.queryRaw, agentTurn: { findFirst: mocks.turnFindFirst } }))
+    mocks.transaction.mockReset().mockImplementation((callback: (tx: unknown) => unknown) => callback({
+      $queryRaw: mocks.queryRaw,
+      agentTurn: { findMany: mocks.turnFindMany, findFirst: mocks.turnFindFirst },
+      subAgentTask: { findMany: mocks.rootFindMany },
+    }))
+    mocks.rootFindMany.mockReset().mockResolvedValue([])
     mocks.queryRaw.mockReset().mockResolvedValue([])
     mocks.locationScope.mockReset().mockResolvedValue(null)
     mocks.requireAuth.mockResolvedValue({ userId: "user_1" })
@@ -65,6 +115,76 @@ describe("agent turns query API", () => {
       select: expect.objectContaining({ input: true, executionMode: true, rootTaskId: true }),
     }))
     expect(mocks.inputCount).toHaveBeenCalledWith({ where: { sessionId: "session_1", userId: "user_1", status: "accepted", delivery: "follow_up" } })
+  })
+
+  it("reprojects both exact recovery reasons on a fresh GET using one bounded Root query per page", async () => {
+    const changed = failureRoot("changed")
+    const unconfirmed = failureRoot("unconfirmed", "usage_model_settings_unconfirmed")
+    mocks.turnFindMany.mockResolvedValue([
+      { ...turn("changed", 1, "failed"), rootTaskId: changed.id },
+      { ...turn("unconfirmed", 2, "failed"), rootTaskId: unconfirmed.id },
+      { ...turn("lookahead", 3, "failed"), rootTaskId: "root-lookahead" },
+    ])
+    mocks.rootFindMany.mockResolvedValue([changed, unconfirmed])
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const body = await (await GET(request("?limit=2") as never, params)).json()
+      expect(body.turns).toEqual([
+        expect.objectContaining({ id: "changed", modelSettingsRecovery: "settings_changed" }),
+        expect.objectContaining({ id: "unconfirmed", modelSettingsRecovery: "settings_unconfirmed" }),
+      ])
+      expect(body.page).toMatchObject({ hasMore: true, nextCursor: expect.any(String) })
+      expect(body.projection.activeTurn).not.toHaveProperty("modelSettingsRecovery")
+      expect(JSON.stringify(body)).not.toMatch(/model_settings_version_conflict|usage_model_settings_unconfirmed|failureReason|rootTaskId|root-changed|root-unconfirmed/)
+    }
+
+    expect(mocks.sessionFindFirst).toHaveBeenCalledWith({
+      where: { id: "session_1", userId: "user_1" }, select: { id: true },
+    })
+    expect(mocks.transaction).toHaveBeenCalledTimes(2)
+    expect(mocks.transaction).toHaveBeenCalledWith(expect.any(Function), { isolationLevel: "RepeatableRead" })
+    expect(mocks.rootFindMany).toHaveBeenCalledTimes(2)
+    expect(mocks.rootFindMany).toHaveBeenCalledWith({
+      where: {
+        id: { in: [changed.id, unconfirmed.id] }, sessionId: "session_1", session: { userId: "user_1" },
+        role: "orchestrator", taskType: "root", parentTaskId: null, status: "failed",
+        completedAt: { not: null }, closedAt: null, leaseOwner: null, leaseExpiresAt: null, nextAttemptAt: null,
+        failureReason: { in: [changed.failureReason, unconfirmed.failureReason] },
+      },
+      select: { id: true, sessionId: true, turnId: true, rootTaskId: true, failureReason: true },
+    })
+  })
+
+  it.each([
+    ["missing", []],
+    ["different Root", [failureRoot("different")]],
+    ["different Session", [{ ...failureRoot("target"), sessionId: "foreign-session" }]],
+    ["different Turn", [{ ...failureRoot("target"), turnId: "unrelated-turn" }]],
+    ["mismatched Root lineage", [{ ...failureRoot("target"), rootTaskId: "stale-root" }]],
+    ["unrelated error", [failureRoot("target", "unrelated_provider_error")]],
+  ])("keeps the normal failed projection for a %s Root receipt", async (_case, roots) => {
+    mocks.turnFindMany.mockResolvedValueOnce([{ ...turn("target", 1, "failed"), rootTaskId: "root-target" }])
+    mocks.rootFindMany.mockResolvedValueOnce(roots)
+
+    const body = await (await GET(request() as never, params)).json()
+    expect(body.turns[0]).toMatchObject({ id: "target", status: "failed" })
+    expect(body.turns[0]).not.toHaveProperty("modelSettingsRecovery")
+    expect(body.turns[0]).not.toHaveProperty("failureReason")
+  })
+
+  it("does not look up a recovery reason for active, completed, interrupted, or unfinished Turn rows", async () => {
+    mocks.turnFindMany.mockResolvedValueOnce([
+      { ...turn("active", 1, "in_progress"), rootTaskId: "root-active", completedAt: null },
+      { ...turn("complete", 2), rootTaskId: "root-complete" },
+      { ...turn("interrupted", 3, "interrupted"), rootTaskId: "root-interrupted" },
+      { ...turn("unsettled", 4, "failed"), rootTaskId: "root-unsettled", completedAt: null },
+      { ...turn("unlinked", 5, "failed"), rootTaskId: null },
+    ])
+
+    const body = await (await GET(request() as never, params)).json()
+    expect(body.turns).toHaveLength(5)
+    expect(body.turns.every((row: object) => !Object.hasOwn(row, "modelSettingsRecovery"))).toBe(true)
+    expect(mocks.rootFindMany).not.toHaveBeenCalled()
   })
 
   it("projects the active batch marker independently when its Turn is beyond the chronological page", async () => {
@@ -112,6 +232,60 @@ describe("agent turns query API", () => {
       }),
       rootTaskId: "root_current",
     })
+    expect(mocks.turnFindFirst).toHaveBeenCalledTimes(1)
+    expect(mocks.dbTurnFindFirst).not.toHaveBeenCalled()
+  })
+
+  it("projects a running Root only for the exact canonical user Objective intent", async () => {
+    const active = {
+      ...turn("objective_turn", 2, "in_progress", "Find current roles"), completedAt: null,
+      executionMode: "canonical_task_graph", rootTaskId: "objective_root",
+      input: { goal: "Find current roles", intent: { kind: "objective_task_graph_execution", version: 1 },
+        privateQuestion: "PRIVATE_QUESTION", proof: "PRIVATE_PROOF", modelOutput: "PRIVATE_MODEL_OUTPUT" },
+    }
+    mocks.turnFindMany.mockResolvedValueOnce([turn("old_turn", 1)])
+    mocks.turnFindFirst.mockResolvedValueOnce(active)
+
+    const response = await GET(request("?limit=1") as never, params)
+    const body = await response.json()
+
+    expect(body.turns).toMatchObject([{ id: "old_turn" }])
+    expect(body.projection.currentRunningRootTarget).toEqual({
+      turn: expect.objectContaining({ id: "objective_turn", sessionId: "session_1", source: "user",
+        status: "in_progress", revision: 2, completedAt: null }),
+      rootTaskId: "objective_root",
+    })
+    expect(body.projection).not.toHaveProperty("currentRootWaitTarget")
+    expect(JSON.stringify(body)).not.toMatch(/PRIVATE_QUESTION|PRIVATE_PROOF|PRIVATE_MODEL_OUTPUT|proof|modelOutput/)
+    expect(mocks.turnFindFirst).toHaveBeenCalledTimes(1)
+    expect(mocks.dbTurnFindFirst).not.toHaveBeenCalled()
+    expect(mocks.transaction.mock.calls[0]?.[1]).toMatchObject({ isolationLevel: "RepeatableRead" })
+  })
+
+  it.each([
+    { source: "automation" },
+    { executionMode: "legacy" },
+    { status: "queued" },
+    { input: { goal: "Find roles", intent: { kind: "objective_task_graph_execution", version: 2 } } },
+    { input: { goal: "Find roles", intent: { kind: "objective_task_graph_execution", version: 1, extra: true } } },
+    { input: { goal: "  ", intent: { kind: "objective_task_graph_execution", version: 1 } } },
+    { rootTaskId: null },
+    { rootTaskId: "bad\u0000root" },
+    { rootTaskId: "x".repeat(129) },
+    { completedAt: new Date("2026-08-31T02:00:00.000Z") },
+  ])("omits the running Root target for noncanonical, malformed, or non-running state: %j", async overrides => {
+    const active = {
+      ...turn("objective_turn", 2, "in_progress", "Find current roles"), completedAt: null,
+      executionMode: "canonical_task_graph", rootTaskId: "objective_root",
+      input: { goal: "Find current roles", intent: { kind: "objective_task_graph_execution", version: 1 } },
+      ...overrides,
+    }
+    mocks.turnFindFirst.mockResolvedValueOnce(active)
+
+    const response = await GET(request() as never, params)
+    const body = await response.json()
+
+    expect(body.projection).not.toHaveProperty("currentRunningRootTarget")
     expect(mocks.turnFindFirst).toHaveBeenCalledTimes(1)
     expect(mocks.dbTurnFindFirst).not.toHaveBeenCalled()
   })
@@ -175,6 +349,36 @@ describe("agent turns query API", () => {
     })
     expect(mocks.transaction.mock.calls[0]?.[1]).toMatchObject({ isolationLevel: "RepeatableRead" })
     expect(JSON.stringify(body)).not.toMatch(/inputId|receiptSequence|stepId|rootTaskId/)
+  })
+
+  it("projects a confirmed location through the real acceptance reader on the authenticated GET", async () => {
+    const active = { ...turn("turn_2", 2, "in_progress"), executionMode: "canonical_task_graph", rootTaskId: "root_2",
+      input: { intent: { kind: "objective_task_graph_execution", version: 1 } } }
+    const rows = locationAcceptanceRows()
+    mocks.turnFindFirst.mockResolvedValueOnce(active)
+    mocks.locationScope.mockImplementation((tx, scope) => mocks.realLocationScope(tx, scope))
+    mocks.queryRaw.mockImplementation((query: unknown) => {
+      const sql = sqlText(query)
+      if (sql.includes('SELECT event."causationId"')) return [{ causationId: "event-accepted-1", count: 1 }]
+      if (sql.includes('FROM "agent_events" AS event')) {
+        if (!sql.includes('event."itemId"')) {
+          const { itemId: _itemId, ...selectedColumns } = rows.event
+          return [selectedColumns]
+        }
+        return [rows.event]
+      }
+      if (sql.includes('FROM "agent_events" AS accepted_event')) return [rows.facts]
+      return []
+    })
+
+    const response = await GET(request() as never, params)
+    const body = await response.json()
+
+    expect(response.status).toBe(200)
+    expect(body.projection.activeTurn.locationScope).toEqual({ confirmed: { locations: ["dublin"], status: "pending" } })
+    expect(mocks.realLocationScope).toHaveBeenCalledTimes(1)
+    expect(sqlText(mocks.queryRaw.mock.calls[0]?.[0])).toContain('event."itemId"')
+    expect(JSON.stringify(body)).not.toMatch(/event-location-1|event-accepted-1|inputId|receiptSequence|rootTaskId/)
   })
 
   it("reads the active Turn in the repeatable snapshot and does not reuse location scope when no Turn is active", async () => {
@@ -242,6 +446,7 @@ describe("agent turns query API", () => {
     expect(mocks.turnFindMany).not.toHaveBeenCalled()
     expect(mocks.turnFindFirst).not.toHaveBeenCalled()
     expect(mocks.inputCount).not.toHaveBeenCalled()
+    expect(mocks.rootFindMany).not.toHaveBeenCalled()
   })
 
   it("rejects invalid cursors before database access", async () => {

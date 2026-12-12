@@ -23,7 +23,7 @@ const mocks = vi.hoisted(() => {
       try { return await callback() } finally { tenantContext.userId = null }
     }),
     requireAuth: vi.fn(), sessionFindFirst: vi.fn(), taskFindMany: vi.fn(), graphFindFirst: vi.fn(), graphFindMany: vi.fn(),
-    agentEventFindMany: vi.fn(),
+    agentEventFindMany: vi.fn(), readObjective: vi.fn(),
   }
 })
 
@@ -36,8 +36,10 @@ vi.mock("@/lib/api-helpers", () => ({
 vi.mock("@/lib/db", () => ({ db: {
   agentSession: { findFirst: mocks.sessionFindFirst }, subAgentTask: { findMany: mocks.taskFindMany }, agentItem: { findFirst: mocks.graphFindFirst, findMany: mocks.graphFindMany },
   agentEvent: { findMany: mocks.agentEventFindMany },
+  $transaction: (callback: (tx: object) => unknown) => callback({}),
 } }))
 
+vi.mock("@/lib/agent/session/objective-verified-shortlist-source", () => ({ readCompletedObjectiveShortlist: mocks.readObjective }))
 vi.mock("@/lib/db/tenant-store", () => ({ runWithTenantContext: mocks.runWithTenantContext }))
 
 const params = { params: Promise.resolve({ id: "session_1" }) }
@@ -118,6 +120,7 @@ describe("agent task query API", () => {
     vi.resetModules()
     mocks.requireAuth.mockReset(); mocks.sessionFindFirst.mockReset(); mocks.taskFindMany.mockReset(); mocks.graphFindFirst.mockReset(); mocks.graphFindMany.mockReset()
     mocks.agentEventFindMany.mockReset()
+    mocks.readObjective.mockReset().mockResolvedValue(null)
     mocks.runWithTenantContext.mockClear(); mocks.tenantContext.userId = null
     mocks.requireAuth.mockResolvedValue({ userId: "user_1" })
     mocks.sessionFindFirst.mockResolvedValue({ id: "session_1" })
@@ -606,6 +609,40 @@ describe("agent task query API", () => {
     expect(mocks.taskFindMany).toHaveBeenCalledWith(expect.objectContaining({
       where: { sessionId: "session_1", turnId: "turn_repair", rootTaskId: "root_1", id: { in: ["root_1", "target_task", "repair_task"] } },
     }))
+  })
+
+
+  it("projects the completed Objective shortlist from the exact read under the authenticated tenant", async () => {
+    const graphId = "task-graph-" + createHash("sha256").update("root_objective").digest("hex")
+    const graph = {
+      id: graphId, sessionId: "session_1", turnId: "turn_objective", taskId: "root_objective", revision: 3,
+      content: { schemaVersion: "agent-harness.v2.task-graph", nodes: [
+        { key: "scout", templateId: "scout", goal: "Find", successCriteria: ["Verify"], dependsOn: [], depth: 1, taskId: "scout_objective" },
+      ] },
+    }
+    const root = { id: graph.taskId, sessionId: graph.sessionId, turnId: graph.turnId, rootTaskId: graph.taskId, parentTaskId: null,
+      role: "orchestrator", taskType: "root", status: "completed", path: "/", goal: "Find and assess", confidence: null,
+      failureReason: null, result: { status: "completed", finalItemId: "final_objective", private: "PRIVATE_PROOF" },
+      createdAt: new Date(0), updatedAt: new Date(0) }
+    const shortlist = { schemaVersion: 1, status: "completed", failures: [], items: [
+      { jobId: "job_1", score: 9, evidenceIds: ["read:job:job_1"] },
+      { jobId: "job_2", score: 8, evidenceIds: ["read:job:job_2"] },
+    ] }
+    mocks.graphFindFirst.mockResolvedValueOnce(graph)
+    mocks.taskFindMany.mockResolvedValueOnce([root])
+    mocks.readObjective.mockImplementationOnce(async () => {
+      expect(mocks.tenantContext.userId).toBe("user_1")
+      return shortlist
+    })
+    const { GET } = await import("./route")
+    const url = "?taskId=root_objective&taskId=scout_objective&graphItemId=" + graphId + "&graphTurnId=turn_objective&rootTaskId=root_objective&graphRevision=3"
+    const response = await GET(request(url) as never, params)
+    const data = await response.json()
+    expect(mocks.readObjective).toHaveBeenCalledWith({}, "user_1", {
+      sessionId: "session_1", sourceTurnId: "turn_objective", rootTaskId: "root_objective", graphItemId: graphId, graphRevision: 3,
+    })
+    expect(data.discoveryShortlist.result).toEqual(shortlist)
+    expect(JSON.stringify(data)).not.toContain("PRIVATE_PROOF")
   })
 
   it("projects only the durable owner-scoped discovery shortlist in completed, partial, and failed states", async () => {

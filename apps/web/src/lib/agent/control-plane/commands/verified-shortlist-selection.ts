@@ -1,4 +1,5 @@
 import {
+  OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT,
   VERIFIED_SHORTLIST_SELECTION_SCHEMA,
   TurnIntentSchema,
   parseTaskGraphSnapshot,
@@ -12,6 +13,7 @@ import {
 
 import { projectInteractiveDiscoveryShortlist } from "@/app/api/agent/sessions/[id]/tasks/interactive-discovery-shortlist"
 import { canonicalTaskGraphItemId } from "@/lib/agent/session/final-task-graph-source-detail"
+import { readCompletedObjectiveShortlist } from "@/lib/agent/session/objective-verified-shortlist-source"
 import type { CommandTransaction } from "./transaction"
 
 export { VERIFIED_SHORTLIST_SELECTION_SCHEMA, sameVerifiedShortlistSelectionBinding } from "@jobcopilot/agent-protocol"
@@ -39,7 +41,16 @@ export async function verifyVerifiedShortlistSelection(
   // The discovery entry persists its exact typed intent with a null mode; terminal Root and graph proof establish canonical execution.
   if (!turn || turn.id !== source.sourceTurnId || turn.sessionId !== owner.id || turn.userId !== owner.userId
     || turn.source !== "user" || turn.status !== "completed" || turn.rootTaskId !== source.rootTaskId
-    || (turn.executionMode !== null && turn.executionMode !== "canonical_task_graph") || !hasDiscoveryIntent(turn.input)) return null
+    || (turn.executionMode !== null && turn.executionMode !== "canonical_task_graph")) return null
+
+  if (turn.executionMode === "canonical_task_graph" && hasIntent(turn.input, OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.kind)) {
+    const shortlist = await readCompletedObjectiveShortlist(tx, owner.userId, source)
+    const selectedJobIds = shortlist?.items.map(item => item.jobId).filter(id => selected.includes(id))
+    return selectedJobIds?.length === selected.length
+      ? parseVerifiedShortlistSelectionBinding({ schemaVersion: VERIFIED_SHORTLIST_SELECTION_SCHEMA, source, selectedJobIds })
+      : null
+  }
+  if (!hasIntent(turn.input, "interactive_discovery_shortlist")) return null
 
   const root = await tx.subAgentTask.findFirst({
     where: { id: source.rootTaskId, sessionId: owner.id, turnId: source.sourceTurnId, rootTaskId: source.rootTaskId,
@@ -75,11 +86,11 @@ export async function verifyVerifiedShortlistSelection(
   return parseVerifiedShortlistSelectionBinding({ schemaVersion: VERIFIED_SHORTLIST_SELECTION_SCHEMA, source, selectedJobIds })
 }
 
-function hasDiscoveryIntent(value: unknown): boolean {
+function hasIntent(value: unknown, kind: string): boolean {
   const input = dataRecord(value)
   const intent = dataRecord(input?.intent, ["kind", "version"])
   return Boolean(intent && validate(TurnIntentSchema, intent)
-    && intent.kind === "interactive_discovery_shortlist" && intent.version === 1)
+    && intent.kind === kind && intent.version === 1)
 }
 
 function parseSource(value: unknown): VerifiedShortlistSourceIdentity | null {

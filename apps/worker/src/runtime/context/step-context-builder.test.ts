@@ -6,6 +6,7 @@ import type { ModelAdapter } from "@jobcopilot/agent-model"
 import type { ClaimInputsRequest, ClaimedInputs, InputClaimStore, InputClaimTransaction, StepCheckpoint, StoredAgentInput } from "./input-claim-store.js"
 import { ContextOwnershipError, createPgContextOwnerFence, StepContextBuilder, type BusinessReference, type ContextOwnerFence, type StepContextRequest } from "./step-context-builder.js"
 import type { HydrationScope } from "./steering-reconciliation-context.js"
+import { attachAnalystCoverageCandidate, recordConfirmedAnalystCoverage, type AnalystCoverageCandidate } from "./task-graph-analyst-coverage-context.js"
 import { buildModelRequest } from "../turns/turn-engine-messages.js"
 import { parseSteeringMarkerPayload, steeringMarkerIdempotencyKey, type SteeringMarkerPayload } from "./steering-marker.js"
 
@@ -29,6 +30,7 @@ class FakeInputClaimStore implements InputClaimStore {
   readonly inputs: StoredAgentInput[]
   readonly checkpoints = new Map<string, StepCheckpoint>()
   readonly writes: string[] = []
+  analystCoverageReadback?: (candidate: AnalystCoverageCandidate) => ReturnType<AnalystCoverageCandidate["verifyWithClient"]>
   readonly markerWrites: unknown[] = []
   transactionCalls = 0
   unresolvedSteeringInputs: StoredAgentInput[] = []
@@ -67,7 +69,12 @@ class FakeInputClaimStore implements InputClaimStore {
         if (!value) throw new Error("missing step")
         return { inputThroughSequence: value.inputThroughSequence, consumedInputIds: [...value.consumedInputIds] }
       },
-      claimInputs: async (request) => this.claim(request),
+      claimInputs: async (request, coverage) => {
+        const groups = coverage && await this.analystCoverageReadback?.(coverage)
+        const result = await this.claim(request)
+        if (coverage && groups) recordConfirmedAnalystCoverage(result, coverage, groups)
+        return result
+      },
       loadActiveSteeringInputs: async ({ inputIds }) => this.inputs.filter(item => inputIds.includes(item.id) && item.delivery === "steer"),
       loadUnresolvedSteeringInputs: async input => {
         this.unresolvedSteeringReads.push(input)
@@ -769,5 +776,29 @@ describe("StepContextBuilder", () => {
     const before = JSON.stringify(snapshot)
     await new StepContextBuilder(store).build(request(store, snapshot))
     expect(JSON.stringify(snapshot)).toBe(before)
+  })
+})
+
+describe("StepContextBuilder current Analyst coverage evidence", () => {
+  it.each(["unchanged", "new steer"] as const)("verifies only the same input checkpoint after %s", async change => {
+    const store = new FakeInputClaimStore(change === "new steer" ? [input("new-steer", 2n, [{ type: "text", text: "Change scope." }])] : [])
+    const readback = vi.fn(async () => {
+      expect(store.writes).toEqual([])
+      return [{ scoutNodePosition: 2, actualCount: 0, requiredCount: 1 }]
+    })
+    store.analystCoverageReadback = readback
+    const graph = { kind: "task_graph_current", revision: 3, nodes: [] }
+    attachAnalystCoverageCandidate(graph, {
+      binding: { scope: reconciliationScope, graphItemId: "private-graph", revision: 3, taskIds: ["a", "analyst", "b"] },
+      observed: { stepId: "step-a", graphDigest: "f".repeat(64), checkpoint: checkpoint(), taskEvidence: [] },
+      verifyWithClient: async () => undefined,
+    })
+    const snapshot = { ...emptySnapshot, taskGraphRevision: 3, toolObservations: [{ id: "task-graph-current", content: graph }] }
+    const context = await new StepContextBuilder(store).build(request(store, snapshot))
+    expect(context.blocks.some(block => block.id === "observation:task-graph-analyst-coverage-shortfall")).toBe(change === "unchanged")
+    expect(readback).toHaveBeenCalledOnce()
+    expect(store.transactionCalls).toBe(1)
+    if (change === "new steer") expect(store.inputs[0]?.status).toBe("consumed")
+    expect(context.canonicalJson).not.toContain("private-graph")
   })
 })
