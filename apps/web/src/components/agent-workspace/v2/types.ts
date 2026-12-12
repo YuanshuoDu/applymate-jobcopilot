@@ -10,6 +10,7 @@ export type TaskTreeNode = {
   readonly itemId?: string
   readonly detail?: string
   readonly childFailure?: ChildWorkerFailure
+  readonly taskMeta?: { readonly role: string; readonly attemptCount: number }
   readonly resultAvailable?: boolean
   readonly children?: readonly TaskTreeNode[]
 }

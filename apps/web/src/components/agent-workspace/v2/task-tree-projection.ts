@@ -1,6 +1,7 @@
 import type { TimelineItem } from './timeline-reducer'
 import type { TaskTreeNode } from './types'
 import { projectTaskWorkerFailure } from './child-worker-failure'
+import { ACTIVE_TASK_STATUSES, ACTIVE_TURN_STATUSES, projectTaskAttemptMetadata } from './task-tree-attempt-metadata'
 export interface SupervisorTurnSummary {
   readonly id: string
   readonly sessionId: string
@@ -28,6 +29,7 @@ export interface SupervisorTaskSummary {
   readonly taskType: string
   readonly status: string
   readonly goal: string
+  readonly attemptCount?: number | null
   readonly hasResult: boolean
   readonly artifactRef?: {
     readonly artifactId: string
@@ -52,8 +54,6 @@ export interface SupervisorTreeLabels {
   readonly tool: string
 }
 const DEFAULT_LABELS: SupervisorTreeLabels = { task: 'Task', step: 'Step', tool: 'Tool' }
-const ACTIVE_TASK_STATUSES = new Set(['queued', 'running', 'retrying', 'waiting', 'waiting_for_user'])
-const ACTIVE_TURN_STATUSES = new Set(['queued', 'in_progress', 'waiting_for_dependency', 'waiting_for_approval', 'waiting_for_user'])
 export type TaskInterruptStatus = 'accepted' | 'interrupted' | 'failed'
 
 export function hasUnknownProviderResult(turn: SupervisorTurnSummary | null, sessionId: string): boolean {
@@ -88,7 +88,8 @@ export function projectSupervisorTree({ turns, items, tasks = [], expectedSessio
   const turnNodes = [...turns].sort(compareCreated).map(turn => {
     const turnItems = itemsByTurn.get(turn.id) ?? []
     const children = projectEvidence(turnItems, turn.activeStepId, turn.status, labels)
-    const taskChildren = projectTaskTree(tasksByTurn.get(turn.id) ?? [], labels, turnItems, turn.sessionId)
+    const taskChildren = projectTaskTree(tasksByTurn.get(turn.id) ?? [], labels, turnItems, turn.sessionId, turns,
+      expectedSessionId === turn.sessionId ? expectedSessionId : undefined)
     return {
       id: `turn:${turn.id}`,
       kind: 'turn' as const,
@@ -128,7 +129,6 @@ function projectEvidence(items: readonly TimelineItem[], activeStepId: string | 
   }))
   return [...steps, ...projectTools(turnItems, labels.tool)]
 }
-
 function projectTools(items: readonly TimelineItem[], fallbackLabel: string): TaskTreeNode[] {
   const groups = new Map<string, TimelineItem[]>()
   for (const item of items) {
@@ -149,8 +149,7 @@ function projectTools(items: readonly TimelineItem[], fallbackLabel: string): Ta
     }
   })
 }
-
-function projectTask(task: SupervisorTaskSummary, fallbackLabel: string, items: readonly TimelineItem[], expectedSessionId?: string): TaskTreeNode {
+function projectTask(task: SupervisorTaskSummary, fallbackLabel: string, items: readonly TimelineItem[], expectedSessionId: string | undefined, taskMeta: TaskTreeNode['taskMeta']): TaskTreeNode {
   const evidence = latestItem(items.filter(item => item.taskId === task.id))
   const failure = projectTaskWorkerFailure({
     taskId: task.id, sessionId: task.sessionId, expectedSessionId, rootTaskId: task.rootTaskId,
@@ -164,12 +163,14 @@ function projectTask(task: SupervisorTaskSummary, fallbackLabel: string, items: 
     status: task.status,
     itemId: evidence?.id,
     ...failure,
+    ...(taskMeta ? { taskMeta } : {}),
     resultAvailable: task.hasResult || evidence?.type === 'tool_result',
   }
 }
 
-function projectTaskTree(tasks: readonly SupervisorTaskSummary[], labels: SupervisorTreeLabels, items: readonly TimelineItem[], expectedSessionId?: string): TaskTreeNode[] {
-  const nodes = new Map(tasks.map(task => [task.id, projectTask(task, labels.task, items, expectedSessionId)]))
+function projectTaskTree(tasks: readonly SupervisorTaskSummary[], labels: SupervisorTreeLabels, items: readonly TimelineItem[], expectedSessionId: string | undefined, turns: readonly SupervisorTurnSummary[] = [], metadataSessionId?: string): TaskTreeNode[] {
+  const nodes = new Map(tasks.map(task => [task.id, projectTask(task, labels.task, items, expectedSessionId,
+    projectTaskAttemptMetadata(task, tasks, turns, metadataSessionId) ?? undefined)]))
   const children = new Map<string, TaskTreeNode[]>()
   const roots: TaskTreeNode[] = []
   for (const task of tasks) {
@@ -194,7 +195,6 @@ function projectTaskTree(tasks: readonly SupervisorTaskSummary[], labels: Superv
   }
   return projected
 }
-
 function attachTaskChildren(node: TaskTreeNode, children: Map<string, TaskTreeNode[]>, path: Set<string>): TaskTreeNode {
   const taskId = node.id.startsWith('task:') ? node.id.slice(5) : ''
   const nested = (children.get(taskId) ?? []).filter(child => !path.has(child.id.slice(5)))
@@ -202,7 +202,6 @@ function attachTaskChildren(node: TaskTreeNode, children: Map<string, TaskTreeNo
     ? { ...node, children: nested.map(child => attachTaskChildren(child, children, new Set([...path, child.id.slice(5)]))) }
     : node
 }
-
 function displayGoal(value: string): string { return value.trim() }
 function stepLabel(items: readonly TimelineItem[], fallbackLabel: string): string {
   for (const item of items) {
