@@ -152,7 +152,7 @@ describe("root task history objective snapshot", () => {
     expect(fake.outboxes).toHaveLength(1)
   })
 
-  it("captures and replays one Objective with an Analyst lesson and exact outbox", async () => {
+  it("captures and replays one explicit Objective with an Analyst lesson and exact outbox", async () => {
     const fake = fakeClient()
     const lesson = {
       ordinalScope: "source_graph_local", advisoryOnly: true, notCurrentEvidence: true, nodeOrdinal: 1, criterionFailures: [],
@@ -160,7 +160,8 @@ describe("root task history objective snapshot", () => {
     } as const satisfies RootTaskHistoryNodeLesson
     const taskGraph = { ...outcome.taskGraph, nodes: outcome.taskGraph.nodes.map(node => ({ ...node, templateId: "analyst" })) }
     const load = vi.fn(async () => [{ ...outcome, taskGraph, nodeLessons: [lesson] }])
-    const request = { ...input(fake.client, load), acceptedInputRevision: 3n }
+    const request = { ...input(fake.client, load), acceptedInputRevision: 3n,
+      fence: { ...fence, currentOrigin: '["user","objective_task_graph_execution",1]' } }
     const captured = await withRootTaskHistoryObjectiveSnapshot(request)
     expect(captured).toMatchObject({ reused: false, outcomes: [{ nodeLessons: [lesson] }] })
     expect(load).toHaveBeenCalledOnce()
