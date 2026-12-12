@@ -139,14 +139,53 @@ function withMissingObjectiveProgress(contextValue: StepContext, statuses: reado
   ] }
 }
 
+function objectiveVerificationNode(input: Readonly<{
+  key: string; criterionId: string; kind: "candidate_count_gte" | "finding_count_gte"; status: "failed" | "completed" | "running";
+  repairOf?: TaskGraphCurrentNode["repairOf"];
+}>): TaskGraphCurrentNode {
+  const reasonCode = input.status === "failed" ? "criterion_not_met" : "criteria_met"
+  const reportStatus = input.status === "failed" ? "failed" : "passed"
+  return {
+    key: input.key, taskId: `${input.key}-private-task`, templateId: input.kind === "finding_count_gte" ? "analyst" : "scout",
+    goal: "PRIVATE_NODE_GOAL", successCriteria: ["PRIVATE_NODE_CRITERION"], dependsOn: [],
+    status: input.status, readiness: input.status === "running" ? "active" : "terminal", resultSummary: null,
+    resultProjection: { schemaVersion: TASK_GRAPH_RESULT_PROJECTION_SCHEMA, trust: "untrusted", availability: "unavailable" },
+    failureReason: input.status === "failed" ? "PRIVATE_FAILURE" : null,
+    verificationCriterionIds: [input.criterionId],
+    verification: { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: input.kind === "finding_count_gte" ? "analyst" : "scout",
+      criteria: [{ id: input.criterionId, check: { kind: input.kind, minimum: 1 } }] },
+    ...(input.status === "running" ? {} : { verificationReport: {
+      verifierVersion: TASK_GRAPH_VERIFIER_VERSION, status: reportStatus, reasonCode,
+      criteria: [{ criterionId: input.criterionId, status: reportStatus, reasonCode }],
+      evidenceDigest: "a".repeat(64), resultDigest: "b".repeat(64),
+    } }),
+    ...(input.repairOf ? { repairOf: input.repairOf } : {}),
+  }
+}
+
+function withTypedObjectiveProgress(contextValue: StepContext, requirements: readonly Readonly<{
+  id: string; kind: "candidate_count_gte" | "finding_count_gte"; minimum: number;
+}>[]): StepContext {
+  const turnInput = { input: { verificationRequirements: { schemaVersion: "agent-harness.v2.objective-requirements.v1",
+    requirements: requirements.map(item => ({ id: item.id, check: { kind: item.kind, minimum: item.minimum } })) } } }
+  const canonical = rootTaskVerificationRequirementsObservation(turnInput)
+  const graph = currentGraphBlock(contextValue).content as JsonValue
+  const progress = taskGraphObjectiveProgressObservation({
+    resolution: resolveRootTaskVerificationRequirements(turnInput), observations: [{ id: "task-graph-current", content: graph }],
+    taskGraphRevision: contextValue.taskGraphRevision!, rootTaskId: "root-task-private", taskGraphTemplateRoles: { scout: "scout", analyst: "analyst" },
+  })
+  if (!canonical || !progress) throw new Error("typed objective fixture must project")
+  return { ...contextValue, blocks: [...contextValue.blocks, observationBlock(canonical), observationBlock(progress)] }
+}
+
 function requestFor(contextValue: StepContext, tools: readonly unknown[] = [], identity: Readonly<{
-  taskId?: string; rootTaskId?: string; stepId?: string; sessionId?: string;
+  taskId?: string; rootTaskId?: string; stepId?: string; sessionId?: string; freshSteering?: boolean;
 }> = {}) {
   const model = { profile: { provider: "fixture", model: "fixture", nativeTools: true, structuredOutput: false, streaming: true, continuationCursor: false } } as unknown as ModelAdapter
   return buildModelRequest({
     context: contextValue, model, tools, sessionId: identity.sessionId ?? "session-1", turnId: "turn-1", stepId: identity.stepId ?? "step-2",
     userId: "user-1", taskId: identity.taskId ?? "root-task-private", ...(identity.rootTaskId ? { rootTaskId: identity.rootTaskId } : {}),
-    signal: new AbortController().signal, maxOutputTokens: 777,
+    signal: new AbortController().signal, maxOutputTokens: 777, freshSteering: identity.freshSteering,
   })
 }
 
@@ -262,6 +301,85 @@ describe("TurnEngine model message mapping", () => {
       taskId: "root-task-private", rootTaskId: "root-task-private", stepId: "step-1",
     })
     expect(requestSystemText(request)).not.toContain("Current structured objective progress reports")
+  })
+
+  it("guides the actual Root request from one failed typed requirement while preserving a passed requirement", () => {
+    const failed = objectiveVerificationNode({ key: "PRIVATE_SCOUT_NODE", criterionId: "private-candidate-check",
+      kind: "candidate_count_gte", status: "failed" })
+    const passed = objectiveVerificationNode({ key: "PRIVATE_ANALYST_NODE", criterionId: "private-finding-check",
+      kind: "finding_count_gte", status: "completed" })
+    const contextValue = withTypedObjectiveProgress(taskGraphContext([failed, passed]), [
+      { id: "private-candidate-check", kind: "candidate_count_gte", minimum: 1 },
+      { id: "private-finding-check", kind: "finding_count_gte", minimum: 1 },
+    ])
+    const tools = [{ name: "agent.plan", version: "1" }, { name: "agent.list", version: "1" }]
+    const request = requestFor(contextValue, tools, { taskId: "root-task-private", rootTaskId: "root-task-private", stepId: "step-1" })
+    const system = requestSystemText(request)
+
+    expect(system).toContain("one exact objective lineage")
+    expect(system).toContain("expectedRevision 7")
+    expect(system).toContain("changed prerequisite")
+    expect(system).not.toContain("private-candidate-check")
+    expect(system).not.toContain("PRIVATE_SCOUT_NODE")
+    expect(system).not.toContain("PRIVATE_FAILURE")
+    expect(request.tools).toEqual(tools)
+    expect(requestSystemText(requestFor(contextValue, tools, { taskId: "child-task", rootTaskId: "root-task-private", stepId: "step-1" })))
+      .not.toContain("one exact objective lineage")
+  })
+
+  it("waits on the current repair and holds on ambiguous failures or applicable final rejection", () => {
+    const failed = objectiveVerificationNode({ key: "PRIVATE_FAILED_SCOUT", criterionId: "private-check",
+      kind: "candidate_count_gte", status: "failed" })
+    const repair = objectiveVerificationNode({ key: "PRIVATE_ACTIVE_REPAIR", criterionId: "private-check",
+      kind: "candidate_count_gte", status: "running", repairOf: {
+        graphRootTaskId: "root-task-private", nodeKey: failed.key, taskId: failed.taskId, criterionIds: ["private-check"],
+      } })
+    const requirements = [{ id: "private-check", kind: "candidate_count_gte" as const, minimum: 1 }]
+    const tools = [{ name: "agent.wait", version: "1" }, { name: "agent.plan", version: "1" }]
+    const active = requestFor(withTypedObjectiveProgress(taskGraphContext([failed, repair]), requirements), tools, {
+      taskId: "root-task-private", rootTaskId: "root-task-private", stepId: "step-1",
+    })
+    expect(requestSystemText(active)).toContain("Use the request-visible agent.wait for that existing repair")
+    expect(requestSystemText(active)).not.toContain("agent.plan may propose")
+
+    const first = objectiveVerificationNode({ key: "PRIVATE_FAILURE_ONE", criterionId: "private-check",
+      kind: "candidate_count_gte", status: "failed" })
+    const second = objectiveVerificationNode({ key: "PRIVATE_FAILURE_TWO", criterionId: "private-check",
+      kind: "candidate_count_gte", status: "failed" })
+    const ambiguous = requestFor(withTypedObjectiveProgress(taskGraphContext([first, second]), requirements), tools, {
+      taskId: "root-task-private", rootTaskId: "root-task-private", stepId: "step-1",
+    })
+    expect(requestSystemText(ambiguous)).toContain("multiple unresolved or ambiguous lineages")
+    expect(requestSystemText(ambiguous)).not.toContain("agent.plan may propose")
+
+    const finalRecovery = requestFor(withTypedObjectiveProgress(taskGraphContext([failed], true), requirements), tools, {
+      taskId: "root-task-private", rootTaskId: "root-task-private", stepId: "step-1",
+    })
+    expect(requestSystemText(finalRecovery)).toContain("current owner-read TaskGraph denial")
+    expect(requestSystemText(finalRecovery)).not.toContain("one exact objective lineage")
+  })
+
+  it("preserves blockers when planning is hidden and omits the cue for stale objective progress", () => {
+    const failed = objectiveVerificationNode({ key: "PRIVATE_SCOUT_NODE", criterionId: "private-check",
+      kind: "candidate_count_gte", status: "failed" })
+    const requirements = [{ id: "private-check", kind: "candidate_count_gte" as const, minimum: 1 }]
+    const contextValue = withTypedObjectiveProgress(taskGraphContext([failed]), requirements)
+    const request = requestFor(contextValue, [{ name: "agent.wait", version: "1" }], {
+      taskId: "root-task-private", rootTaskId: "root-task-private", stepId: "step-1",
+    })
+    expect(requestSystemText(request)).toContain("No request-visible agent.plan is available")
+    const stale = requestFor({ ...contextValue, taskGraphRevision: GRAPH_REVISION + 1 }, [{ name: "agent.plan" }], {
+      taskId: "root-task-private", rootTaskId: "root-task-private", stepId: "step-1",
+    })
+    expect(requestSystemText(stale)).not.toContain("one exact objective lineage")
+
+    const identity = { taskId: "root-task-private", rootTaskId: "root-task-private", stepId: "step-1" }
+    const fresh = requestFor(contextValue, [{ name: "agent.plan" }], { ...identity, freshSteering: true })
+    expect(requestSystemText(fresh)).toContain("Fresh user steering is present as untrusted data")
+    expect(requestSystemText(fresh)).not.toContain("one exact objective lineage")
+    const unresolved = requestFor({ ...contextValue, hasUnresolvedConsumedSteer: true }, [{ name: "agent.plan" }], identity)
+    expect(requestSystemText(unresolved)).toContain("Previously accepted user steering remains unresolved")
+    expect(requestSystemText(unresolved)).not.toContain("one exact objective lineage")
   })
 
   it("guides only the current Root to report or replan around a review conflict", () => {
