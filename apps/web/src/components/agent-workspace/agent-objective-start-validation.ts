@@ -24,9 +24,10 @@ export class ObjectiveStartCommandError extends Error {
   }
 }
 
-const MAX_OBJECTIVE_BYTES = 2_000
+export const MAX_OBJECTIVE_START_DRAFT_BYTES = 2_000
 const MAX_CONTEXT_CHARACTERS = 20_000
-const MAX_LOCATION_DRAFT_BYTES = 2_000
+const MAX_OBJECTIVE_BYTES = MAX_OBJECTIVE_START_DRAFT_BYTES
+const MAX_LOCATION_DRAFT_BYTES = MAX_OBJECTIVE_START_DRAFT_BYTES
 
 export function validateObjectiveContextDraft(draft: ObjectiveContextDraft): ObjectiveContextDraft {
   const objective = typeof draft.objective === "string" ? draft.objective.trim() : ""
