@@ -1,3 +1,5 @@
+import { parseTaskGraphSnapshot, TASK_GRAPH_MAX_IDENTIFIER_LENGTH } from '@jobcopilot/agent-protocol'
+
 import { isApprovalLedgerEventType, parseApprovalLedgerEvent } from './approval-ledger-parser'
 import { reduceApprovalLedger } from './approval-ledger-view'
 import { reduceCognitiveAgenda } from './timeline-cognitive-agenda'
@@ -34,13 +36,35 @@ function isLifecycleEvent(event: TimelineEvent): boolean {
   return LIFECYCLE_EVENT_TYPES.has(event.type) && (!event.type.startsWith('task.') || event.taskId !== null)
 }
 
-function isTaskGraphDelta(event: TimelineEvent, state: TimelineState): boolean {
-  if (event.type !== 'item.delta' || !event.itemId) return false
-  const existing = state.itemsById[event.itemId]
-  if (existing?.sessionId === event.sessionId && existing.type === 'task_graph') return true
-  const payload = isRecord(event.payload) ? event.payload : null
-  const item = payload && isRecord(payload.item) ? payload.item : null
-  return item?.id === event.itemId && item.sessionId === event.sessionId && item.type === 'task_graph'
+function isTaskGraphDelta(payload: unknown, existing: TimelineItem | undefined): boolean {
+  return existing?.type === 'task_graph' || (isRecord(payload) && (
+    payload.type === 'task_graph' || (isRecord(payload.item) && payload.item.type === 'task_graph')
+  ))
+}
+
+function durableTaskGraphRevision(event: TimelineEvent, state: TimelineState): number | null {
+  if (!event.itemId || !event.taskId || event.sequence === null || !isRecord(event.payload)) return null
+  const payload = event.payload
+  const { revision } = payload
+  if (typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision <= 0
+    || (event.revision !== undefined && event.revision !== revision)) return null
+
+  const item = normalizeTimelineItem(payload.item)
+  if (!item || item.type !== 'task_graph' || item.id !== event.itemId || item.sessionId !== event.sessionId
+    || item.turnId !== event.turnId || item.revision !== revision || !item.taskId?.trim()
+    || item.taskId.trim() !== item.taskId || item.taskId.length > TASK_GRAPH_MAX_IDENTIFIER_LENGTH) return null
+  const existing = state.itemsById[item.id]
+  if (existing && (existing.type !== 'task_graph' || existing.id !== item.id || existing.sessionId !== item.sessionId
+    || existing.turnId !== item.turnId || existing.taskId !== item.taskId)) return null
+  const rootItemIds = Object.hasOwn(state.itemIdsByTaskId, item.taskId) ? state.itemIdsByTaskId[item.taskId] : undefined
+  if (rootItemIds?.some(id => id !== item.id && state.itemsById[id]?.type === 'task_graph')) return null
+
+  const snapshot = parseTaskGraphSnapshot(item.content)
+  if (!snapshot) return null
+  if (payload.kind === 'proposal') return item.taskId === event.taskId ? revision : null
+  if (payload.kind !== 'lifecycle' || event.taskId === item.taskId || !isRecord(payload.event)) return null
+  const { nodeKey } = payload.event
+  return snapshot.nodes.some(node => node.key === nodeKey && node.taskId === event.taskId) ? revision : null
 }
 
 export function reduceTimelineEvent(state: TimelineState, value: unknown): TimelineState {
@@ -61,16 +85,21 @@ export function reduceTimelineEvent(state: TimelineState, value: unknown): Timel
     ...next,
     ...appendTimelineEvent(next.events, event),
     lastEventId: event.id,
-    lifecycleRevision: isLifecycleEvent(event) || isTaskGraphDelta(event, state)
-      ? state.lifecycleRevision + 1
-      : state.lifecycleRevision,
+    lifecycleRevision: isLifecycleEvent(event) ? state.lifecycleRevision + 1 : state.lifecycleRevision,
   }
   if (markerState) return { ...next, steeringMarkers: markerState.state, steeringMarkerEvents: markerState.events }
   if (event.type === 'cognitive.agenda') next = { ...next, cognitiveAgenda: reduceCognitiveAgenda(next.cognitiveAgenda, event) }
   if (event.type === 'stream.overflow') return { ...next, snapshotRequired: true, connection: 'reconnecting' }
   if (event.type === 'item.delta') {
-    const existingRevision = state.itemsById[event.itemId ?? '']?.revision ?? 0
-    return reduceTimelineDelta(next, { ...event, kind: 'delta', revision: event.revision ?? existingRevision + 1 }, event.id)
+    const existing = event.itemId ? state.itemsById[event.itemId] : undefined
+    if (isTaskGraphDelta(event.payload, existing)) {
+      const revision = durableTaskGraphRevision(event, state)
+      if (revision === null) return next
+      const updated = reduceTimelineDelta(next, { ...event, kind: 'delta', revision }, event.id)
+      return updated.itemsById === next.itemsById ? updated : { ...updated, lifecycleRevision: next.lifecycleRevision + 1 }
+    }
+    const revision = event.revision ?? (existing?.revision ?? 0) + 1
+    return reduceTimelineDelta(next, { ...event, kind: 'delta', revision }, event.id)
   }
   if (event.type === 'item.started' && isRecord(event.payload) && event.payload.waitKind === 'question' && !isRecord(event.payload.item)) return next
   if (!event.itemId) return KNOWN_EVENT_TYPES.has(event.type) ? next : addUnknownEvent(next, event)
