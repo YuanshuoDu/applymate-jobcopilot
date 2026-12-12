@@ -15,7 +15,8 @@ const scope: TaskGraphExecutionScope = {
 }
 const verification = { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "scout" as const,
   criteria: [{ id: "count", check: { kind: "candidate_count_gte" as const, minimum: 2 } }] }
-const target = { key: "target", taskId: "target-task", templateId: "scout", dependsOn: [], verification } as TaskGraphSnapshot["nodes"][number]
+const target: TaskGraphSnapshot["nodes"][number] = { key: "target", taskId: "target-task", templateId: "scout",
+  goal: "Find roles", successCriteria: ["Find roles"], dependsOn: [], depth: 1, verificationDisposition: "typed", verification }
 const proposalNode: TaskGraphNodeProposal = { key: "repair-a", templateId: "scout", goal: "Try again", successCriteria: ["Find roles"],
   dependsOn: [], verification, repairOf: { graphRootTaskId: "root-a", nodeKey: "target", taskId: "target-task", criterionIds: ["count"] } }
 const template: TaskGraphTaskTemplate = { role: "scout", taskType: "discovery", allowedActions: ["jobs.search"] }
