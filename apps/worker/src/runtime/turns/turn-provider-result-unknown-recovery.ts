@@ -1,4 +1,3 @@
-import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, TurnIntentSchema, validate } from "@jobcopilot/agent-protocol"
 import type { ExecutionOwnerFence } from "../execution-owner.js"
 import { executionOwnerFence } from "../execution-owner.js"
 import { acquireRootTaskHistoryChronologyLock } from "../context/root-task-history-chronology-witness.js"
@@ -9,25 +8,13 @@ import { appendTurnEngineEventBatch } from "./turn-engine-event-batch.js"
 import { lockTurnEngineOwnedTurn, type TurnEnginePool } from "./turn-engine-owner-sql.js"
 import { readPreAgendaModelFailureEvidence } from "./turn-pre-agenda-model-failure.js"
 import { parsePreAgendaStep } from "./turn-pre-agenda-resume.js"
+import { providerResultUnknownTurnInputKind } from "./provider-result-unknown-turn-input.js"
 import type { TurnLease } from "./lease.js"
 import { commitProviderResultUnknownWithClient, type ProviderResultUnknownCommit } from "./turn-provider-result-unknown-terminal.js"
 
 type Row = Record<string, unknown>
-const ordinaryKeys = new Set(["goal", "content", "clientMessageId", "intent", "verificationRequirements"])
 
-function record(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {}
-}
-
-function ordinaryObjective(input: unknown, source: unknown, mode: unknown, rootTaskId: unknown): boolean {
-  const body = record(input), intent = body.intent
-  return source === "user" && mode === "canonical_task_graph" && typeof rootTaskId === "string" && !!rootTaskId.trim()
-    && Object.keys(body).every(key => ordinaryKeys.has(key)) && typeof body.goal === "string" && !!body.goal.trim()
-    && typeof body.clientMessageId === "string" && !!body.clientMessageId.trim() && Array.isArray(body.content) && body.content.length > 0
-    && validate(TurnIntentSchema, intent) && record(intent).kind === OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.kind
-}
-
-/** Close an exact started-but-unresolved ordinary Objective before the canonical loader can consider replay. */
+/** Close an exact started-but-unresolved eligible user Turn before canonical replay. */
 export async function recoverProviderResultUnknown(pool: TurnEnginePool, lease: TurnLease, now: Date): Promise<ProviderResultUnknownCommit | null> {
   const client = await pool.connect()
   let committed = false, commitAttempted = false, discard: Error | undefined
@@ -50,7 +37,8 @@ export async function recoverProviderResultUnknown(pool: TurnEnginePool, lease: 
         AND "leaseExpiresAt">$6 AND "status"='in_progress' AND "completedAt" IS NULL AND "finalResponse" IS NULL FOR UPDATE`,
     [lease.turnId, lease.sessionId, lease.userId, lease.ownerId, lease.leaseVersion, now])
     const turn = turns.rows[0], rootTaskId = turn?.rootTaskId
-    if (turns.rows.length !== 1 || typeof rootTaskId !== "string" || !ordinaryObjective(turn.input, turn.source, turn.executionMode, rootTaskId)) return await finish(null)
+    if (turns.rows.length !== 1 || typeof rootTaskId !== "string"
+      || !providerResultUnknownTurnInputKind(turn.input, turn.source, turn.executionMode, rootTaskId)) return await finish(null)
     const owner: ExecutionOwnerFence = executionOwnerFence({ kind: "turn", taskId: rootTaskId, lease })
     if (!await lockTurnEngineOwnedTurn(client, owner)) return await finish(null)
     await assertSessionWorkAdmission(client, owner)

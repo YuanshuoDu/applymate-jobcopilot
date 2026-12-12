@@ -250,6 +250,28 @@ describe("agent turns query API", () => {
     expect(body.turns[0]).not.toHaveProperty("providerResultUnknown")
   })
 
+  it("projects unknown result for the exact interactive-discovery v1 envelope with its private proof", async () => {
+    const root = failureRoot("discovery-unknown", "provider_result_unknown")
+    mocks.turnFindMany.mockResolvedValueOnce([{
+      ...unknownTurn("discovery-unknown"), rootTaskId: root.id,
+      input: { goal: "Find roles", clientMessageId: "discovery-unknown", content: [{ type: "text", text: "Find roles" }],
+        intent: { kind: "interactive_discovery_shortlist", version: 1 } },
+    }])
+    mocks.rootFindMany.mockResolvedValueOnce([root])
+    const proof = unknownResultProofRows("discovery-unknown")
+    mocks.stepFindMany.mockResolvedValueOnce([{
+      id: proof.stepId, sessionId: "session_1", turnId: "discovery-unknown", taskId: root.id,
+      status: "failed", errorCode: "provider_result_unknown", attempt: 1, completedAt: new Date("2026-08-31T01:02:00Z"),
+      finishReason: null, providerResponseId: null, providerConversationId: null,
+    }])
+    mocks.eventFindMany.mockResolvedValueOnce([proof.event])
+    mocks.outboxFindMany.mockResolvedValueOnce([proof.context])
+
+    const body = await (await GET(request() as never, params)).json()
+    expect(body.turns[0]).toMatchObject({ id: "discovery-unknown", status: "failed", providerResultUnknown: true })
+    expect(JSON.stringify(body)).not.toMatch(/provider_result_unknown|failureReason|root-discovery|private-step|agenda-discovery|private-owner/)
+  })
+
   it.each([
     ["duplicate", [
       { id: "step-a", sessionId: "session_1", turnId: "unknown", taskId: "root-unknown", status: "failed", errorCode: "provider_result_unknown", completedAt: new Date() },
@@ -299,6 +321,13 @@ describe("agent turns query API", () => {
     ["extended non-ordinary input", { input: { goal: "Objective", clientMessageId: "objective-unknown",
       content: [{ type: "text", text: "Objective" }], intent: { kind: "objective_task_graph_execution", version: 1 },
       selectedJobIds: ["private-job"] } }],
+    ["discovery selector extension", { input: { goal: "Objective", clientMessageId: "discovery-unknown",
+      content: [{ type: "text", text: "Objective" }], intent: { kind: "interactive_discovery_shortlist", version: 1 },
+      selectedJobPreparation: { jobId: "private-job" } } }],
+    ["discovery wrong version", { input: { goal: "Objective", clientMessageId: "discovery-unknown",
+      content: [{ type: "text", text: "Objective" }], intent: { kind: "interactive_discovery_shortlist", version: 2 } } }],
+    ["discovery content mismatch", { input: { goal: "Objective", clientMessageId: "discovery-unknown",
+      content: [{ type: "text", text: "other" }], intent: { kind: "interactive_discovery_shortlist", version: 1 } } }],
   ])("does not query unknown Steps for %s", async (_label, overrides) => {
     const root = failureRoot("unknown", "provider_result_unknown")
     mocks.turnFindMany.mockResolvedValueOnce([{

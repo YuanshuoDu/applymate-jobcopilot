@@ -102,7 +102,7 @@ describe("Agent command transaction helpers", () => {
     expect(agentTurn.create.mock.calls[0]?.[0]?.data).not.toHaveProperty("input.budgetSnapshot")
   })
 
-  it("persists a server-owned intent only when the caller explicitly supplies one", async () => {
+  it("pins canonical mode for the exact user interactive-discovery intent", async () => {
     const agentTurn = { create: vi.fn().mockResolvedValue({ id: "turn_intent" }) }
     const agentOutbox = { create: vi.fn().mockResolvedValue({}) }
     const tx = { agentTurn, agentOutbox } as unknown as CommandTransaction
@@ -113,6 +113,23 @@ describe("Agent command transaction helpers", () => {
 
     const input = agentTurn.create.mock.calls[0]?.[0]?.data.input
     expect(input).toEqual(expect.objectContaining({ goal: "Discovery goal", intent }))
+    expect(agentTurn.create.mock.calls[0]?.[0]?.data).toMatchObject({ executionMode: "canonical_task_graph" })
+  })
+
+  it.each([
+    ["legacy user Turn without intent", { source: "user" as const }, undefined],
+    ["non-user discovery intent", { source: "automation" as const }, { kind: "interactive_discovery_shortlist", version: 1 }],
+    ["unknown discovery version", { source: "user" as const }, { kind: "interactive_discovery_shortlist", version: 2 }],
+    ["open discovery intent", { source: "user" as const }, { kind: "interactive_discovery_shortlist", version: 1, extra: true }],
+  ])("does not pin canonical mode for %s", async (_label, source, intent) => {
+    const agentTurn = { create: vi.fn().mockResolvedValue({ id: "turn_not_canonical" }) }
+    const agentOutbox = { create: vi.fn().mockResolvedValue({}) }
+    const tx = { agentTurn, agentOutbox } as unknown as CommandTransaction
+    const command = { sessionId: "session_1", userId: "user_1", clientMessageId: "client_not_canonical", ...source }
+
+    await createRootTurn(tx, command, [{ type: "text", text: "Find jobs" }], "Find jobs", undefined,
+      intent as unknown as Parameters<typeof createRootTurn>[5])
+
     expect(agentTurn.create.mock.calls[0]?.[0]?.data).not.toHaveProperty("executionMode")
   })
 
