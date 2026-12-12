@@ -210,6 +210,17 @@ type ReviewedSourceModelOutcome = "missing" | "started_only" | "completed" | "fa
 type ReviewedSourceToolReceipt = "missing" | "invalid" | "plan" | "wait" | "other"
 type ReviewedSourceToolResult = "missing" | "duplicate" | "malformed" | "ambiguous" | "error" | "plan_receipt" | "other"
 type ReviewedSourceToolCallStatus = "missing" | "invalid" | "completed" | "failed"
+const REVIEWED_SOURCE_WAIT_FAILURE_CODES = ["wait_invalid", "wait_scope_error", "wait_conflict", "wait_not_found",
+  "coordination_wait_unavailable", "durable_wait_receipt_invalid", "schema_error", "tool_execution_failed"] as const
+type ReviewedSourceWaitFailureCategory = typeof REVIEWED_SOURCE_WAIT_FAILURE_CODES[number] | "none" | "missing" | "other"
+
+function safeReviewedSourceWaitFailureCategory(toolReceipt: unknown, toolResult: unknown, errorCode: unknown): ReviewedSourceWaitFailureCategory {
+  if (toolReceipt !== "wait" || toolResult !== "error") return "none"
+  if (errorCode === "missing" || errorCode === "other") return errorCode
+  if (errorCode === null || errorCode === undefined) return "missing"
+  return typeof errorCode === "string" && (REVIEWED_SOURCE_WAIT_FAILURE_CODES as readonly string[]).includes(errorCode)
+    ? errorCode as ReviewedSourceWaitFailureCategory : "other"
+}
 
 function reviewedSourceTurnFailureProjection(input: {
   waitError: unknown
@@ -225,6 +236,7 @@ function reviewedSourceTurnFailureProjection(input: {
   lastToolCallStatus?: ReviewedSourceToolCallStatus
   lastToolResult?: ReviewedSourceToolResult
   lastToolResultErrorCode?: string | null
+  lastWaitFailureCategory?: unknown
 }) {
   const statuses = ["queued", "in_progress", "waiting_for_dependency", "waiting_for_approval", "waiting_for_user",
     "interrupted", "cancelled", "failed", "completed"]
@@ -250,6 +262,7 @@ function reviewedSourceTurnFailureProjection(input: {
     lastToolResult: input.lastToolResult ?? "missing",
     lastToolResultErrorCode: input.lastToolResultErrorCode === "none" ? "none"
       : diagnosticMachineErrorCode(input.lastToolResultErrorCode) ?? "none",
+    lastWaitFailureCategory: safeReviewedSourceWaitFailureCategory(input.lastToolReceipt, input.lastToolResult, input.lastWaitFailureCategory),
   }
 }
 
@@ -275,6 +288,7 @@ async function readReviewedSourceModelOutcome(input: { sessionId: string; turnId
 
 async function readLastReviewedSourceToolReceipt(input: { sessionId: string; turnId: string; rootTaskId: string; beforeSequence: bigint | null }): Promise<{
   receipt: ReviewedSourceToolReceipt; callStatus: ReviewedSourceToolCallStatus; result: ReviewedSourceToolResult; resultErrorCode: string | null
+  waitFailureCategory?: ReviewedSourceWaitFailureCategory
 }> {
   if (input.beforeSequence === null) return { receipt: "invalid", callStatus: "invalid", result: "missing", resultErrorCode: null }
   const events = await testDb.agentEvent.findMany({ where: { sessionId: input.sessionId, turnId: input.turnId, taskId: input.rootTaskId,
@@ -311,7 +325,8 @@ async function readLastReviewedSourceToolReceipt(input: { sessionId: string; tur
     return { receipt: toolName, callStatus, result: "malformed", resultErrorCode: "none" }
   }
   const resultErrorCode = diagnosticMachineErrorCode(result.errorCode) ?? "none"
-  if (result.errorCode !== null) return { receipt: toolName, callStatus, result: "error", resultErrorCode }
+  if (result.errorCode !== null) return { receipt: toolName, callStatus, result: "error", resultErrorCode,
+    ...(toolName === "wait" ? { waitFailureCategory: safeReviewedSourceWaitFailureCategory(toolName, "error", result.errorCode) } : {}) }
   if (toolName === "plan") {
     const output = jsonRecord(result.output)
     const validPlan = output && Object.keys(output).length === 4 && ["status", "revision", "nodes", "readyTaskIds"].every(key => Object.hasOwn(output, key))
@@ -344,7 +359,8 @@ async function emitReviewedSourceTurnFailure(userId: string, sessionId: string, 
       beforeSequence: model.failureSequence }) : { receipt: "missing" as const, callStatus: "missing" as const, result: "missing" as const, resultErrorCode: null }
     const projection = reviewedSourceTurnFailureProjection({ waitError, terminalTurn, checkpoint, turn, root, step,
       modelStarted: model.started, modelOutcome: model.state, modelFailureErrorCode: model.failureErrorCode,
-      lastToolReceipt: tool.receipt, lastToolCallStatus: tool.callStatus, lastToolResult: tool.result, lastToolResultErrorCode: tool.resultErrorCode })
+      lastToolReceipt: tool.receipt, lastToolCallStatus: tool.callStatus, lastToolResult: tool.result,
+      lastToolResultErrorCode: tool.resultErrorCode, lastWaitFailureCategory: tool.waitFailureCategory })
     process.stderr.write(`REVIEWED_SOURCE_TURN_BOUNDARY ${JSON.stringify(projection)}\n`)
   } catch { process.stderr.write("REVIEWED_SOURCE_TURN_BOUNDARY unavailable\n") }
 }
@@ -402,6 +418,31 @@ describe("completed Fill integration failure categories", () => {
     })
     expect(projection).toMatchObject({ lastToolReceipt: "plan", lastToolCallStatus: "missing", lastToolResult: "error", lastToolResultErrorCode: "present" })
     expect(JSON.stringify(projection)).not.toContain("private result detail")
+  })
+
+  it("projects a closed Wait failure category without exposing its raw error code", () => {
+    for (const code of REVIEWED_SOURCE_WAIT_FAILURE_CODES) {
+      expect(safeReviewedSourceWaitFailureCategory("wait", "error", code)).toBe(code)
+    }
+    expect(safeReviewedSourceWaitFailureCategory("wait", "error", null)).toBe("missing")
+    expect(safeReviewedSourceWaitFailureCategory("wait", "error", "private_wait_failure_detail")).toBe("other")
+    expect(safeReviewedSourceWaitFailureCategory("plan", "error", "wait_conflict")).toBe("none")
+    expect(safeReviewedSourceWaitFailureCategory("wait", "plan_receipt", "wait_conflict")).toBe("none")
+
+    const projection = reviewedSourceTurnFailureProjection({
+      waitError: new Error("private wait detail"), checkpoint: { snapshotAvailable: false }, turn: null, root: null, step: null,
+      modelStarted: true, modelOutcome: "failed", lastToolReceipt: "wait", lastToolCallStatus: "completed",
+      lastToolResult: "error", lastToolResultErrorCode: "wait_conflict", lastWaitFailureCategory: "wait_conflict",
+    })
+    expect(projection).toMatchObject({ lastToolResult: "error", lastToolResultErrorCode: "present", lastWaitFailureCategory: "wait_conflict" })
+    expect(JSON.stringify(projection)).not.toContain("private wait detail")
+    const unknownProjection = reviewedSourceTurnFailureProjection({
+      waitError: new Error("private wait detail"), checkpoint: { snapshotAvailable: false }, turn: null, root: null, step: null,
+      modelStarted: true, modelOutcome: "failed", lastToolReceipt: "wait", lastToolResult: "error",
+      lastWaitFailureCategory: "private_wait_failure_detail",
+    })
+    expect(unknownProjection.lastWaitFailureCategory).toBe("other")
+    expect(JSON.stringify(unknownProjection)).not.toContain("private_wait_failure_detail")
   })
 
   it("preserves a closed no-error result category", () => {
