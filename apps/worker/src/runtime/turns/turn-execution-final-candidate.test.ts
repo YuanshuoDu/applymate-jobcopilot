@@ -7,8 +7,8 @@ import { completeTurnCandidate as runCompleteTurnCandidate, persistedFinalCandid
 import type { StepContext } from "../context/step-context-builder.js"
 import { ROLE_RESULT_SCHEMA } from "../subagents/role-results.js"
 import { buildTaskGraphFinalSummaryBinding, TASK_GRAPH_FINAL_SUMMARY_BINDING, type TaskGraphFinalSummaryBinding } from "../subagents/task-graph-final-summary-binding.js"
-import { OBJECTIVE_TAILOR_FINAL_OUTCOME_SCHEMA } from "../subagents/objective-tailor-final-summary-binding.js"
-import { OBJECTIVE_TAILOR_FINAL_OUTCOME_SIDECAR_V3_SCHEMA } from "@jobcopilot/agent-protocol"
+import { OBJECTIVE_TAILOR_FINAL_OUTCOME_SCHEMA, type ObjectiveTailorFinalOutcomeProjection } from "../subagents/objective-tailor-final-summary-binding.js"
+import { OBJECTIVE_TAILOR_FINAL_OUTCOME_SIDECAR_V2_SCHEMA, OBJECTIVE_TAILOR_FINAL_OUTCOME_SIDECAR_V3_SCHEMA } from "@jobcopilot/agent-protocol"
 import type { GraphTaskRow, LoadedGraph } from "../subagents/task-graph-pg-state.js"
 import { formatTaskGraphFinalSummary } from "../subagents/task-graph-final-summary-format.js"
 import { taskGraphItemId, type TaskGraphSnapshot } from "../subagents/task-graph-snapshot.js"
@@ -21,7 +21,7 @@ function completeWithTestDefaults(input: CandidateTestInput) {
   return runCompleteTurnCandidate({ ...input, finalResponseText: input.finalResponseText ?? input.output.text })
 }
 
-function objectiveWaveBinding(): TaskGraphFinalSummaryBinding {
+function objectiveWaveBinding(reportedScoreFloor?: ObjectiveTailorFinalOutcomeProjection["reportedScoreFloor"]): TaskGraphFinalSummaryBinding {
   const rootTaskId = "root-wave", graphRevision = 12
   const taskRows: GraphTaskRow[] = [
     { id: "source-a", role: "scout", taskType: "job_discovery", status: "completed", failureReason: null,
@@ -40,6 +40,7 @@ function objectiveWaveBinding(): TaskGraphFinalSummaryBinding {
   if (!base) throw new Error("Expected a current wave TaskGraph binding")
   return { ...base, objectiveTailorFinalOutcome: { schemaVersion: OBJECTIVE_TAILOR_FINAL_OUTCOME_SCHEMA, graphRevision,
     rootAttemptCount: 1, graphDigest: "a".repeat(64), sourceNodeCount: 2, sourceGraphDigest: "b".repeat(64), sourceStatusDigest: "c".repeat(64),
+    ...(reportedScoreFloor === undefined ? {} : { reportedScoreFloor }),
     slots: [{ ordinal: 1, status: "ready", evidenceDigest: "d".repeat(64) }, { ordinal: 2, status: "needs_revision", evidenceDigest: "e".repeat(64) }] } }
 }
 
@@ -57,8 +58,12 @@ describe("persistedFinalCandidate", () => {
 })
 
 describe("atomic TaskGraph finalization recovery", () => {
-  it("attaches only the server-bound Objective Tailor status sidecar to final item content", async () => {
-    const binding = objectiveWaveBinding(), saved: unknown[] = []
+  it.each([
+    { label: "historical binding", reportedScoreFloor: undefined, schemaVersion: OBJECTIVE_TAILOR_FINAL_OUTCOME_SIDECAR_V2_SCHEMA },
+    { label: "current binding", reportedScoreFloor: { status: "complete" as const, minimumScore: 8, minimumFindings: 1,
+      aggregation: "any" as const, qualifyingJobCount: 1 }, schemaVersion: OBJECTIVE_TAILOR_FINAL_OUTCOME_SIDECAR_V3_SCHEMA },
+  ])("recovers the exact Objective Tailor sidecar for a $label", async ({ reportedScoreFloor, schemaVersion }) => {
+    const binding = objectiveWaveBinding(reportedScoreFloor), saved: unknown[] = []
     const recordFinalResponse = vi.fn(async (input: unknown) => {
       saved.push(input)
       return { status: "completed" as const, finalItemId: "final-wave", events: [] }
@@ -78,13 +83,16 @@ describe("atomic TaskGraph finalization recovery", () => {
 
     expect(outcome.kind).toBe("completed")
     const recorded = saved[0] as { response: string; terminal: { finalContent: Record<string, unknown> } }
-    expect(recorded.terminal.finalContent.objectiveTailorFinalOutcomes).toEqual({ schemaVersion: OBJECTIVE_TAILOR_FINAL_OUTCOME_SIDECAR_V3_SCHEMA,
+    expect(recorded.terminal.finalContent.objectiveTailorFinalOutcomes).toEqual({ schemaVersion,
       graphRevision: 12, slots: [{ ordinal: 1, status: "ready" }, { ordinal: 2, status: "needs_revision" }],
       sourceCounts: { discoveredJobs: { knownCount: 1, coverage: "complete" }, analyzedJobs: { knownCount: 1, coverage: "complete" } },
-      reportedScoreFloor: { status: "unavailable" } })
+      ...(reportedScoreFloor ? { reportedScoreFloor: { status: "complete", minimumScore: 8, qualifyingJobCount: 1 } } : {}) })
     expect(recorded.terminal.finalContent.final).not.toHaveProperty("objectiveTailorFinalOutcomes")
     expect(JSON.parse(recorded.response)).not.toHaveProperty("objectiveTailorFinalOutcomes")
     expect(JSON.stringify(recorded.terminal.finalContent.objectiveTailorFinalOutcomes)).not.toMatch(/root-wave|source-a|source-b|graphDigest|evidenceDigest/)
+    for (const publicText of [JSON.stringify(recorded.terminal.finalContent.final), recorded.response]) {
+      expect(publicText).not.toMatch(/reportedScoreFloor|minimumScore|minimumFindings|aggregation|qualifyingJobCount|root-wave|source-a|source-b|graphDigest|evidenceDigest/)
+    }
   })
 
   it("rejects a completed receipt from the repeated-denial terminal store", async () => {
