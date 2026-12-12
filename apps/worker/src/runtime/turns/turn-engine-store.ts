@@ -13,11 +13,14 @@ import { commitTurnNoProgress } from "./turn-engine-no-progress-terminalization.
 import { appendTurnEngineEventBatch } from "./turn-engine-event-batch.js"
 import type { ObjectiveHistoryBuildIntentMode } from "./objective-history-owner-build-intent.js"
 import { updateItemWithJobSourceProofWithClient } from "../tools/job-source-proof-repo.js"
-import { objectiveTailorWavesSourceProofWritesEnabled } from "../tools/analyst-job-source-proof.js"
+import { objectiveTailorWavesSourceProofWritesEnabled, requiresObjectiveAnalystJobSourceProofWithClient } from "../tools/analyst-job-source-proof.js"
 import { ANALYST_JOB_SOURCE_PROOF_SCHEMA, SCOUT_JOB_SOURCE_PROOF_SCHEMA } from "../tools/job-source-proof.js"
 import type { TerminalLocatorOptIn } from "./turn-engine-terminal-history.js"
 function json(value: RepositoryJsonValue): string { return JSON.stringify(value) }
 function sameJson(left: unknown, right: unknown): boolean { return JSON.stringify(toRepositoryJson(left)) === JSON.stringify(toRepositoryJson(right)) }
+function hasToolCallIdentity(value: RepositoryJsonValue): boolean {
+  return typeof value === "object" && value !== null && !Array.isArray(value) && Object.hasOwn(value, "toolCallId")
+}
 function ownedTurn(owner: ExecutionOwnerFence, base: number, turnIdParameter: number, sessionParameter: number, allowWaiting = false): { sql: string; values: unknown[] } {
   const fence = ownerFenceSql(owner, base, allowWaiting)
   return {
@@ -187,6 +190,22 @@ export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: Tu
           if (!result.rows[0]) throw conflict(`item ${input.itemId} revision ${input.expectedRevision}`)
           return result.rows[0]
         }
+        const wavesEnabled = objectiveTailorWavesSourceProofWritesEnabled()
+        const proofSchema = input.jobSourceProof?.schemaVersion
+        if (input.jobSourceProof && proofSchema !== SCOUT_JOB_SOURCE_PROOF_SCHEMA && proofSchema !== ANALYST_JOB_SOURCE_PROOF_SCHEMA) {
+          throw conflict(`item ${input.itemId} source proof schema`)
+        }
+        const analystProofPresent = proofSchema === ANALYST_JOB_SOURCE_PROOF_SCHEMA
+        if (analystProofPresent && (!wavesEnabled || input.owner.kind !== "task" || input.status !== "completed"
+          || input.phase !== null || input.completedAt === null || !hasToolCallIdentity(input.content))) {
+          throw conflict(`item ${input.itemId} Analyst source proof state`)
+        }
+        const analystProofRequired = wavesEnabled && input.owner.kind === "task" && input.status === "completed" && input.phase === null
+          && (hasToolCallIdentity(input.content) || analystProofPresent)
+          ? await requiresObjectiveAnalystJobSourceProofWithClient(client, input.owner, input.itemId, analystProofPresent) : false
+        if (analystProofRequired && proofSchema !== ANALYST_JOB_SOURCE_PROOF_SCHEMA) {
+          throw conflict(`item ${input.itemId} missing Analyst source proof`)
+        }
         if (enableJobSourceProofWrites && input.jobSourceProof?.schemaVersion === SCOUT_JOB_SOURCE_PROOF_SCHEMA) {
           if (input.status !== "completed" || input.phase !== null || input.completedAt === null) throw conflict(`item ${input.itemId} source proof state`)
           return updateItemWithJobSourceProofWithClient(client, {
@@ -194,7 +213,7 @@ export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: Tu
             expectedRevision: input.expectedRevision, now: input.now,
           }, updateResultItem)
         }
-        if (input.jobSourceProof?.schemaVersion === ANALYST_JOB_SOURCE_PROOF_SCHEMA && objectiveTailorWavesSourceProofWritesEnabled()) {
+        if (proofSchema === ANALYST_JOB_SOURCE_PROOF_SCHEMA && input.jobSourceProof && analystProofRequired) {
           if (input.status !== "completed" || input.phase !== null || input.completedAt === null) throw conflict(`item ${input.itemId} source proof state`)
           return updateItemWithJobSourceProofWithClient(client, {
             owner: input.owner, proof: input.jobSourceProof, resultItemId: input.itemId,
