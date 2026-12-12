@@ -144,56 +144,67 @@ describe("multipart wake error projection", () => {
 
 type PostIntentHeldWakeState = "pending" | "dispatch_pending" | "published"
 type PostIntentTurnEventCounts = Readonly<{ resumed: number; completed: number; failed: number }>
+type PostIntentTurnEventBaseline = Readonly<{
+  waitSuspended: boolean
+  dependencyResumeEvents: number
+  turnEvents: PostIntentTurnEventCounts
+}>
 
 function matchesPostIntentTurnEventBaseline(
-  waitSuspended: boolean,
-  dependencyResumeEvents: number,
-  counts: PostIntentTurnEventCounts,
+  baseline: PostIntentTurnEventBaseline,
 ): boolean {
-  const expectedResumed = waitSuspended ? 1 : 0
-  return dependencyResumeEvents === expectedResumed && counts.resumed === expectedResumed
-    && counts.completed === 0 && counts.failed === 0
+  const { dependencyResumeEvents, turnEvents } = baseline
+  // A durable Wait suspension marker does not itself prove a turn.resumed event was emitted.
+  return typeof baseline.waitSuspended === "boolean"
+    && Number.isInteger(dependencyResumeEvents) && dependencyResumeEvents >= 0 && dependencyResumeEvents <= 1
+    && turnEvents.resumed === dependencyResumeEvents && turnEvents.completed === 0 && turnEvents.failed === 0
 }
 
 function matchesPostIntentTurnEventCounts(
   state: PostIntentHeldWakeState,
-  waitSuspended: boolean,
-  dependencyResumeEvents: number,
-  baseline: PostIntentTurnEventCounts,
+  baseline: PostIntentTurnEventBaseline,
   current: PostIntentTurnEventCounts,
 ): boolean {
-  if (!matchesPostIntentTurnEventBaseline(waitSuspended, dependencyResumeEvents, baseline)) return false
-  const expectedResumed = baseline.resumed + (state === "pending" ? 0 : 1)
+  if (!matchesPostIntentTurnEventBaseline(baseline)) return false
+  const expectedResumed = baseline.turnEvents.resumed + (state === "pending" ? 0 : 1)
   return current.resumed === expectedResumed
-    && current.completed === baseline.completed && current.failed === baseline.failed
+    && current.completed === baseline.turnEvents.completed && current.failed === baseline.turnEvents.failed
 }
 
 describe("post-intent held Turn event counts", () => {
   const empty = { resumed: 0, completed: 0, failed: 0 }
+  const baseline = (waitSuspended: boolean, dependencyResumeEvents: number, turnEvents: PostIntentTurnEventCounts) => ({
+    waitSuspended, dependencyResumeEvents, turnEvents,
+  })
 
-  it("binds the prior dependency resume and counts only the exact approval resume", () => {
+  it("keeps Wait suspension separate from exact dependency and approval resume events", () => {
     const dependencyResumed = { ...empty, resumed: 1 }
-    expect(matchesPostIntentTurnEventBaseline(false, 0, empty)).toBe(true)
-    expect(matchesPostIntentTurnEventBaseline(true, 1, dependencyResumed)).toBe(true)
-    expect(matchesPostIntentTurnEventBaseline(false, 0, dependencyResumed)).toBe(false)
-    expect(matchesPostIntentTurnEventBaseline(true, 1, empty)).toBe(false)
-    expect(matchesPostIntentTurnEventBaseline(true, 2, { ...empty, resumed: 2 })).toBe(false)
-    expect(matchesPostIntentTurnEventBaseline(false, 0, { ...empty, completed: 1 })).toBe(false)
-    expect(matchesPostIntentTurnEventBaseline(false, 0, { ...empty, failed: 1 })).toBe(false)
-    expect(matchesPostIntentTurnEventBaseline(true, 1, { ...empty, resumed: 2 })).toBe(false)
-    expect(matchesPostIntentTurnEventCounts("pending", false, 0, empty, empty)).toBe(true)
-    expect(matchesPostIntentTurnEventCounts("pending", true, 1, dependencyResumed, dependencyResumed)).toBe(true)
-    expect(matchesPostIntentTurnEventCounts("pending", true, 1, dependencyResumed,
+    const suspendedWithoutResume = baseline(true, 0, empty)
+    const suspendedAfterResume = baseline(true, 1, dependencyResumed)
+    expect(matchesPostIntentTurnEventBaseline(suspendedWithoutResume)).toBe(true)
+    expect(matchesPostIntentTurnEventBaseline(suspendedAfterResume)).toBe(true)
+    expect(matchesPostIntentTurnEventBaseline(baseline(false, 0, dependencyResumed))).toBe(false)
+    expect(matchesPostIntentTurnEventBaseline(baseline(true, 1, empty))).toBe(false)
+    expect(matchesPostIntentTurnEventBaseline(baseline(true, 2, { ...empty, resumed: 2 }))).toBe(false)
+    expect(matchesPostIntentTurnEventBaseline(baseline(false, 0, { ...empty, completed: 1 }))).toBe(false)
+    expect(matchesPostIntentTurnEventBaseline(baseline(false, 0, { ...empty, failed: 1 }))).toBe(false)
+    expect(matchesPostIntentTurnEventBaseline(baseline(true, 1, { ...empty, resumed: 2 }))).toBe(false)
+    expect(matchesPostIntentTurnEventCounts("pending", baseline(false, 0, empty), empty)).toBe(true)
+    expect(matchesPostIntentTurnEventCounts("pending", suspendedAfterResume, dependencyResumed)).toBe(true)
+    expect(matchesPostIntentTurnEventCounts("pending", suspendedAfterResume,
       { ...dependencyResumed, resumed: 2 })).toBe(false)
-    expect(matchesPostIntentTurnEventCounts("dispatch_pending", true, 1, dependencyResumed,
+    expect(matchesPostIntentTurnEventCounts("dispatch_pending", suspendedAfterResume,
       { ...dependencyResumed, resumed: 2 })).toBe(true)
-    expect(matchesPostIntentTurnEventCounts("published", true, 1, dependencyResumed,
+    expect(matchesPostIntentTurnEventCounts("published", suspendedAfterResume,
       { ...dependencyResumed, resumed: 2 })).toBe(true)
-    expect(matchesPostIntentTurnEventCounts("published", false, 0, empty, { ...empty, resumed: 1 })).toBe(true)
-    expect(matchesPostIntentTurnEventCounts("published", false, 0, empty, { ...empty, resumed: 2 })).toBe(false)
-    expect(matchesPostIntentTurnEventCounts("published", false, 0, empty, { ...empty, resumed: 1, completed: 1 })).toBe(false)
-    expect(matchesPostIntentTurnEventCounts("published", false, 0, empty, { ...empty, resumed: 1, failed: 1 })).toBe(false)
-    expect(matchesPostIntentTurnEventCounts("published", true, 1, dependencyResumed, { ...dependencyResumed, resumed: 1 })).toBe(false)
+    expect(matchesPostIntentTurnEventCounts("published", baseline(false, 0, empty), { ...empty, resumed: 1 })).toBe(true)
+    expect(matchesPostIntentTurnEventCounts("published", baseline(false, 0, empty), { ...empty, resumed: 2 })).toBe(false)
+    expect(matchesPostIntentTurnEventCounts("published", baseline(false, 0, empty),
+      { ...empty, resumed: 1, completed: 1 })).toBe(false)
+    expect(matchesPostIntentTurnEventCounts("published", baseline(false, 0, empty),
+      { ...empty, resumed: 1, failed: 1 })).toBe(false)
+    expect(matchesPostIntentTurnEventCounts("published", suspendedAfterResume,
+      { ...dependencyResumed, resumed: 1 })).toBe(false)
   })
 })
 
@@ -8109,10 +8120,11 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       const waitSuspended = eventBaselineSnapshot.waitSuspended
       const dependencyResumeEvents = eventBaselineSnapshot.dependencyResumeEvents
       const eventBaseline = eventBaselineSnapshot.turnEvents
+      const eventBaselineProof = { waitSuspended, dependencyResumeEvents, turnEvents: eventBaseline }
       parkedSnapshotFacts = { turnStatus: eventBaselineSnapshot.turn.status, waitSuspended, dependencyResumeEvents,
         turnEvents: eventBaseline, historyMatches: isDeepStrictEqual(eventBaselineSnapshot.history, before) }
       if (eventBaselineSnapshot.turn.status !== "waiting_for_approval" || !isDeepStrictEqual(eventBaselineSnapshot.history, before)
-        || !matchesPostIntentTurnEventBaseline(waitSuspended, dependencyResumeEvents, eventBaseline)) {
+        || !matchesPostIntentTurnEventBaseline(eventBaselineProof)) {
         throw new Error("reviewed_post_intent_event_baseline_invalid")
       }
 
@@ -8212,7 +8224,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           const expectedStatus = heldWakeState === "pending" ? "waiting_for_approval" : "queued"
           if (snapshot.turn.status === expectedStatus && isDeepStrictEqual(snapshot.history, before)
             && currentWaitSuspended === waitSuspended && snapshot.dependencyResumeEvents === dependencyResumeEvents
-            && matchesPostIntentTurnEventCounts(heldWakeState, waitSuspended, dependencyResumeEvents, eventBaseline, snapshot.turnEvents)) return snapshot
+            && matchesPostIntentTurnEventCounts(heldWakeState, eventBaselineProof, snapshot.turnEvents)) return snapshot
           const checkpoint = await reviewedWakeupCheckpoint(userId, sessionId, fillTurnId, waitItemId)
           const nextState = readHeldWakeState(checkpoint)
           if (!canAdvanceHeldState(heldWakeState, nextState)) {
