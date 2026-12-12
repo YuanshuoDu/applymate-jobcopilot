@@ -13,6 +13,8 @@ import { parseFinalTaskGraphSourceManifest } from './final-task-graph-source-man
 
 const TASK_GRAPH_PROPOSAL_KEYS = ['kind', 'fingerprint', 'receipt', 'revision', 'item'] as const
 const TASK_GRAPH_PROPOSAL_CONTENT_KEYS = [...TASK_GRAPH_PROPOSAL_KEYS, 'content'] as const
+const TASK_GRAPH_REPLACEMENT_KEYS = [...TASK_GRAPH_PROPOSAL_CONTENT_KEYS, 'operationKey', 'observedRevision'] as const
+const TASK_GRAPH_OPERATION_KEY = /^agent\.plan\.reconciliation:sha256:[0-9a-f]{64}$/
 const TASK_GRAPH_LIFECYCLE_KEYS = ['kind', 'event', 'revision', 'item'] as const
 // Terminal hydration and its item API currently accept IDs up to 256 characters.
 const MAX_TERMINAL_ID_LENGTH = 256
@@ -55,6 +57,10 @@ export function redactStreamEventPayload(eventType: string, payload: unknown, id
   const finalContent = projectCompletedFinalContent(eventType, payload, identity)
   if (finalContent) return finalContent
   const redacted = redactStreamValue(payload)
+  if (isRecord(redacted) && (redacted.kind === 'proposal' || (isRecord(redacted.item) && redacted.item.type === 'task_graph'))) {
+    delete redacted.operationKey
+    delete redacted.observedRevision
+  }
   if (eventType === 'turn.completed') return projectCompletedTurnIdentity(payload, redacted, identity)
   if (eventType !== 'item.started' && eventType !== 'item.delta') return redacted
 
@@ -151,7 +157,7 @@ function ownDataValue(value: Record<string, unknown>, key: string): unknown {
 function taskGraphSnapshotFromEvent(eventType: string, payload: unknown, identity: StreamItemIdentity): TaskGraphSnapshot | null {
   if (!isRecord(payload) || !identity.itemId || !identity.taskId) return null
   const proposal = payload.kind === 'proposal' && (isExactRecord(payload, TASK_GRAPH_PROPOSAL_KEYS)
-    || (eventType === 'item.delta' && isExactRecord(payload, TASK_GRAPH_PROPOSAL_CONTENT_KEYS)))
+    || (eventType === 'item.delta' && (isExactRecord(payload, TASK_GRAPH_PROPOSAL_CONTENT_KEYS) || isTaskGraphReplacementProposal(payload))))
   const lifecycle = eventType === 'item.delta' && payload.kind === 'lifecycle' && isExactRecord(payload, TASK_GRAPH_LIFECYCLE_KEYS)
   if ((!proposal && !lifecycle) || !Number.isSafeInteger(payload.revision) || !isExactRecord(payload.item, TASK_GRAPH_ITEM_KEYS)) return null
   const item = payload.item
@@ -166,6 +172,14 @@ function taskGraphSnapshotFromEvent(eventType: string, payload: unknown, identit
   if (!isRecord(event) || !Object.hasOwn(event, 'nodeKey') || typeof event.nodeKey !== 'string') return null
   const node = snapshot.nodes.find(candidate => candidate.key === event.nodeKey)
   return node?.taskId === identity.taskId ? snapshot : null
+}
+
+function isTaskGraphReplacementProposal(payload: Record<string, unknown>): boolean {
+  const { operationKey, observedRevision, revision } = payload
+  return isExactRecord(payload, TASK_GRAPH_REPLACEMENT_KEYS)
+    && typeof operationKey === 'string' && TASK_GRAPH_OPERATION_KEY.test(operationKey)
+    && typeof observedRevision === 'number' && Number.isSafeInteger(observedRevision) && observedRevision > 0
+    && revision === observedRevision + 2
 }
 
 function redactTaskGraphSnapshot(snapshot: TaskGraphSnapshot, preserveGeneratedTaskIds: boolean): Record<string, unknown> {
