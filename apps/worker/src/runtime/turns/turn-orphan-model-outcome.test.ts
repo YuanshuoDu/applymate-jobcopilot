@@ -27,6 +27,14 @@ function outcome(argumentsValue: unknown = { query: "Dublin", filters: { remote:
   }
 }
 
+function rejectedPlanOutcome(finishReason: "stop" | "tool_calls"): OrphanModelOutcome {
+  return {
+    schemaVersion: "applymate.orphan-model-outcome.v1", kind: "completed", usage: { kind: "unknown", reason: "settlement_unobserved" },
+    result: { text: "", reasoningSummary: "", toolCalls: [], provider: "provider-a", model: "model-a", finishReason,
+      continuation: null, planSchemaRejection: "invalid_arguments" },
+  }
+}
+
 function codecError(action: () => unknown): string {
   try { action() } catch (error: unknown) {
     if (error instanceof OrphanModelOutcomeCodecError) return error.code
@@ -60,6 +68,18 @@ describe("private orphan model outcome codec", () => {
     expect(JSON.stringify(sealed)).not.toContain(canary)
     expect(JSON.stringify(sealed)).not.toContain("private reasoning")
     expect(openOrphanModelOutcome({ identity, sealed, key })).toEqual(outcome())
+  })
+
+  it("accepts only the producer's tool-call completion shape for a rejected plan", () => {
+    const produced = rejectedPlanOutcome("tool_calls")
+    expect(openOrphanModelOutcome({ identity, sealed: sealOrphanModelOutcome({ identity, outcome: produced, key }), key }))
+      .toEqual(produced)
+
+    const impossible = rejectedPlanOutcome("stop")
+    expect(codecError(() => sealOrphanModelOutcome({ identity, outcome: impossible, key })))
+      .toBe("orphan_model_outcome_invalid")
+    expect(codecError(() => openOrphanModelOutcome({ identity, sealed: authenticatedRaw(canonical(impossible)), key })))
+      .toBe("orphan_model_outcome_unavailable")
   })
 
   it("preserves known zero usage distinctly from unknown usage", () => {
