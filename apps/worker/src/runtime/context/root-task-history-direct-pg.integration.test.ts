@@ -1776,18 +1776,17 @@ describePg("direct Root-task history PostgreSQL source validation", () => {
       if (event === "complete") {
         queryCompleted++
         lastCompletedQuery = { sequence: current.sequence, kind: current.kind }
-        recordQueryEvent("q" + current.sequence + ":complete:" + current.kind)
+        recordQueryEvent("q" + current.sequence + ":complete:" + current.kind + ":" + millis(performance.now() - current.startedAt))
       } else {
         queryRejected++
-        recordQueryEvent("q" + current.sequence + ":rejected:" + current.kind)
+        recordQueryEvent("q" + current.sequence + ":rejected:" + current.kind + ":" + millis(performance.now() - current.startedAt))
       }
       activeQuery = undefined
     }
-    let reported = false, failureReported = false, cleanupReported = false
+    let reported = false
     const report = (outcome: "failed" | "complete" = "failed") => {
       if (reported) return
       reported = true
-      failureReported = outcome === "failed"
       const now = performance.now()
       const phases = TYPED_CONTRACT_PHASES.map(value => value + ":" + millis(elapsedFor(value, now))).join(",")
       const currentQuery = activeQuery
@@ -1804,11 +1803,6 @@ describePg("direct Root-task history PostgreSQL source validation", () => {
         + " query_events=" + (queryEvents.join(",") || "none") + " query_events_omitted=" + omittedQueryEvents
         + " checkouts=" + checkouts + " releases=" + releases + " pool_total=" + fixturePool.totalCount
         + " pool_idle=" + fixturePool.idleCount + " pool_waiting=" + fixturePool.waitingCount + "\n")
-    }
-    const reportCleanupCompletion = () => {
-      if (!failureReported || cleanupReported) return
-      cleanupReported = true
-      process.stderr.write("[root-history-pg] typed_contract_cleanup cleanup_ms=" + cleanupMs() + "\n")
     }
     onTestFailed(() => report("failed"))
     try {
@@ -1850,7 +1844,6 @@ describePg("direct Root-task history PostgreSQL source validation", () => {
         finally {
           enterPhase("delete_sources")
           await deleteSourceFixtures(sources)
-          reportCleanupCompletion()
         }
       }
     } catch (error) {
