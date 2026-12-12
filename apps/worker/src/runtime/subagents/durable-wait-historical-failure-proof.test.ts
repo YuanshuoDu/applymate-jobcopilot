@@ -6,6 +6,7 @@ import type { TaskGraphVerificationContract } from "../planning/task-graph-verif
 import { TASK_GRAPH_VERIFIER_VERSION } from "./task-graph-verification-report.js"
 import { readConsumedTaskGraphFailureReport } from "./durable-wait-historical-failure-proof.js"
 import { TASK_GRAPH_CHILD_DEADLINE_FAILURE_REASON } from "./task-graph-child-deadline.js"
+import { TASK_GRAPH_TEMPLATES } from "./task-graph-template-definitions.js"
 import { taskGraphItemId, taskGraphLifecycleKey, TASK_GRAPH_SNAPSHOT_VERSION, type TaskGraphSnapshot } from "./task-graph-snapshot.js"
 import type { GraphIdentityScope } from "./task-graph-pg-state.js"
 
@@ -21,7 +22,12 @@ function fixture(input: { role?: "scout" | "analyst"; reason?: string; attempt?:
   const verification: TaskGraphVerificationContract = { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role,
     criteria: [{ id: key, check: role === "scout" ? { kind: "candidate_count_gte", minimum: 1 } : { kind: "finding_count_gte", minimum: 1 } }] }
   const snapshot: TaskGraphSnapshot = { schemaVersion: TASK_GRAPH_SNAPSHOT_VERSION, nodes: [{ key: "source", templateId: role,
-    taskId, goal: "Read-only work", successCriteria: ["Find evidence"], dependsOn: [], depth: 1, verificationDisposition: "typed", verification }] }
+    taskId, goal: "Read-only work", successCriteria: ["Find evidence"], dependsOn: [], depth: 1, verificationDisposition: "typed", verification,
+    ...(role === "scout" && reason === "output_budget_exhausted" ? {
+      registeredScoutEnvelope: { role, taskType: "job_discovery", expectedOutputSchema: TASK_GRAPH_TEMPLATES.scout.expectedOutputSchema,
+        allowedActions: TASK_GRAPH_TEMPLATES.scout.allowedActions },
+    } : {}),
+  }] }
   const taskReport = input.report ?? report(key)
   const task = { id: taskId, status: "failed", attemptCount: attempt, role,
     taskType: role === "scout" ? "job_discovery" : "job_analysis", failureReason: reason,
@@ -79,6 +85,28 @@ describe("readConsumedTaskGraphFailureReport", () => {
     await expect(readConsumedTaskGraphFailureReport(f.client, { scope, task: f.task, archivedReport: f.taskReport }))
       .resolves.toEqual({ criterionIds: ["candidate-count"], report: deadlineReport })
     expect(f.query).toHaveBeenCalledTimes(1)
+  })
+
+  it("recovers a Scout budget denial only from the same attempt and unverified no-output envelope", async () => {
+    const reason = "output_budget_exhausted", taskReport = report("candidate-count")
+    const result = { status: "failed", stepCount: 1, toolCallCount: 0, finalItemId: "child-final", taskGraphVerificationReport: taskReport }
+    const current = fixture({ reason, result }), prior = fixture({ reason, result, attempt: 1 })
+    const input = { scope, task: current.task, archivedReport: taskReport }
+    await expect(readConsumedTaskGraphFailureReport(current.client, input))
+      .resolves.toEqual({ criterionIds: ["candidate-count"], report: taskReport })
+    await expect(readConsumedTaskGraphFailureReport(prior.client, input)).resolves.toBeNull()
+    const misbound = fixture({ reason: "child_resume_unavailable" })
+    await expect(readConsumedTaskGraphFailureReport(misbound.client, input)).resolves.toBeNull()
+    await expect(readConsumedTaskGraphFailureReport(current.client, {
+      ...input, task: { ...current.task, result: { ...result, structuredResult: { candidates: [] } } },
+    })).resolves.toBeNull()
+    await expect(readConsumedTaskGraphFailureReport(current.client, {
+      ...input, task: { ...current.task, result: { taskGraphVerificationReport: taskReport } },
+    })).resolves.toBeNull()
+    const analystReport = report("finding-count")
+    const analyst = fixture({ role: "analyst", reason, report: analystReport, result: { ...result, taskGraphVerificationReport: analystReport } })
+    await expect(readConsumedTaskGraphFailureReport(analyst.client, { scope, task: analyst.task, archivedReport: analystReport })).resolves.toBeNull()
+    expect(analyst.query).not.toHaveBeenCalled()
   })
 
   it("rejects an unknown failure reason and extant misbound deadline receipt", async () => {

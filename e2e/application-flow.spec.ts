@@ -141,6 +141,22 @@ test.afterAll(async () => {
 })
 
 const time = '2026-10-30T10:00:00.000Z'
+const originalSessionPath = '/api/agent/sessions/original-session'
+const desktopSubmitApproval = {
+  ownerId: 'fixture-user',
+  approvalId: 'fixture-approval',
+  noncePath: `${originalSessionPath}/approvals/fixture-approval`,
+  actionsPath: `${originalSessionPath}/actions`,
+  receiptNonce: 'desktop-submit-approval-fixture-nonce',
+  queueAck: { queued: true, taskId: 'task-1', duplicate: false },
+} as const
+
+function desktopSubmitDecision(expectedRevision: number) {
+  return {
+    type: 'approval_response', approvalId: desktopSubmitApproval.approvalId, decision: 'approved',
+    expectedTurnId: 'fixture-turn', expectedRevision, receiptNonce: desktopSubmitApproval.receiptNonce,
+  }
+}
 const fixtureAuditOperation = '123e4567-e89b-42d3-a456-426614174000'
 function job(id = 'outside-page') {
   return { id, userId: 'fixture-user', company: 'Fixture Employer', role: 'Application flow engineer', logo: 'FE', location: 'Dublin', status: 'saved', score: 82,
@@ -162,7 +178,7 @@ function audit(resumeUpdatedAt = time, hasCoverLetter = false) {
   return record as typeof record & { coverLetterUpdatedAt?: string }
 }
 
-async function install(page: Page, options: { stale?: boolean; taskCheckpoint?: string | null; taskStatus?: 'unknown' | 'waiting_for_user' | 'waiting_for_authorization' | 'cancelled' | 'failed' | 'filling'; recordedInitially?: boolean; evidenceCase?: 'bound' | 'unbound' | 'unavailable'; previewMismatch?: 'owner' | 'id' | 'job'; malformedPreview?: 'content' | 'contact'; letterRaceProbe?: boolean; letterInvalid?: 'null' | 'owner' | 'job' | 'duplicate' | 'content'; letterAfterInitial?: 'changed' | 'failure' | 'hold' | 'manual-change' | 'audit-same' | 'audit-failure' | 'audit-hold'; auditVersion?: 'same' | 'resume-changed' | 'letter-changed' | 'resume-missing' | 'letter-missing'; holdAudit?: boolean; holdAssign?: boolean; externalLetterSelection?: boolean; failTailoredRead?: boolean; taskFailure?: boolean; taskLimited?: boolean; missing?: boolean; holdSelectedLetter?: boolean; selectedLetter?: boolean; firstPreparation?: boolean; descriptionMode?: 'success' | 'unknown' | 'audit' | 'two' | 'conflict' | 'hold-response' | 'hold-other'; initialDescription?: string | null; holdBaseSave?: boolean; failBaseSave?: boolean; baseList?: 'empty' | 'fail-once' | 'fail-once-hold' | 'hold-empty' | 'multiple' | 'single' | 'default'; failFirstAudit?: boolean; flowSave?: boolean; manualOutcome?: 'get-fails' | 'unknown'; search?: boolean; saveMode?: 'fail' | 'hold-success' | 'hold-fail'; twoResumes?: boolean; holdResumeContent?: boolean; snapshotResumeContent?: boolean; resumeRevalidationFails?: boolean; versionedScore?: boolean; holdOldAnalysis?: boolean; holdFirstAnalysisOnly?: boolean; auditCorrection?: boolean; holdAuditCorrection?: boolean; versions?: boolean; holdVersionRestore?: boolean; versionRestoreFails?: boolean; realAgent?: boolean; expiredApproval?: boolean; twoJobQuestions?: boolean; delayedQuestionTask?: boolean; holdFirstTaskRead?: boolean; holdReturnOwnerA?: boolean; taskPerUser?: boolean; dashboardFourTasks?: boolean; agentJourney?: boolean } = {}) {
+async function install(page: Page, options: { stale?: boolean; taskCheckpoint?: string | null; taskStatus?: 'unknown' | 'waiting_for_user' | 'waiting_for_authorization' | 'cancelled' | 'failed' | 'filling'; recordedInitially?: boolean; evidenceCase?: 'bound' | 'unbound' | 'unavailable'; previewMismatch?: 'owner' | 'id' | 'job'; malformedPreview?: 'content' | 'contact'; letterRaceProbe?: boolean; letterInvalid?: 'null' | 'owner' | 'job' | 'duplicate' | 'content'; letterAfterInitial?: 'changed' | 'failure' | 'hold' | 'manual-change' | 'audit-same' | 'audit-failure' | 'audit-hold'; auditVersion?: 'same' | 'resume-changed' | 'letter-changed' | 'resume-missing' | 'letter-missing'; holdAudit?: boolean; holdAssign?: boolean; externalLetterSelection?: boolean; failTailoredRead?: boolean; taskFailure?: boolean; taskLimited?: boolean; missing?: boolean; holdSelectedLetter?: boolean; selectedLetter?: boolean; firstPreparation?: boolean; descriptionMode?: 'success' | 'unknown' | 'audit' | 'two' | 'conflict' | 'hold-response' | 'hold-other'; initialDescription?: string | null; holdBaseSave?: boolean; failBaseSave?: boolean; baseList?: 'empty' | 'fail-once' | 'fail-once-hold' | 'hold-empty' | 'multiple' | 'single' | 'default'; failFirstAudit?: boolean; flowSave?: boolean; manualOutcome?: 'get-fails' | 'unknown'; search?: boolean; saveMode?: 'fail' | 'hold-success' | 'hold-fail'; twoResumes?: boolean; holdResumeContent?: boolean; snapshotResumeContent?: boolean; resumeRevalidationFails?: boolean; versionedScore?: boolean; holdOldAnalysis?: boolean; holdFirstAnalysisOnly?: boolean; auditCorrection?: boolean; holdAuditCorrection?: boolean; versions?: boolean; holdVersionRestore?: boolean; versionRestoreFails?: boolean; realAgent?: boolean; expiredApproval?: boolean; twoJobQuestions?: boolean; delayedQuestionTask?: boolean; holdFirstTaskRead?: boolean; holdReturnOwnerA?: boolean; taskPerUser?: boolean; dashboardFourTasks?: boolean; agentJourney?: boolean; submitApproval?: boolean } = {}) {
   let releaseReturnOwnerA = () => {}
   const returnOwnerAGate = new Promise<void>(resolve => { releaseReturnOwnerA = resolve })
   let releaseStaleJob = () => {}
@@ -213,13 +229,15 @@ async function install(page: Page, options: { stale?: boolean; taskCheckpoint?: 
   if (options.failTailoredRead) state.hideResumeOnExport = true
   if (options.recordedInitially) state.job = { ...state.job, status: 'applied', workflowState: 'submitted', appliedAt: time }
   if (options.selectedLetter) state.audit = { ...audit(options.stale ? '2026-10-29T10:00:00.000Z' : time, true), coverLetterId: 'selected-letter', coverLetterUpdatedAt: time }
+  let nonceRevision: number | null = null
+  let submitApprovalQueued = false
   const json = (route: Route, value: unknown, status = 200) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(value) })
   await page.context().route('**/*', async route => {
     const request = route.request(), url = new URL(request.url()), pathname = url.pathname
     if (pathname.startsWith('/api/')) state.requestOwners.push({ path: pathname, method: request.method(), userId: state.activeUserId })
     if (url.origin === origin && pathname.startsWith('/fonts/')) state.fontRequests.push(pathname)
     if (url.origin === origin && !pathname.startsWith('/api/')) return route.continue()
-    if (url.hostname === 'employer.invalid') return route.fulfill({ contentType: 'text/html', body: '<h1>Mock employer application</h1>' })
+    if (url.hostname === 'employer.invalid' && !options.submitApproval) return route.fulfill({ contentType: 'text/html', body: '<h1>Mock employer application</h1>' })
     if (url.origin !== origin) { state.unexpected.push(request.url()); return route.abort() }
     if (options.realAgent && pathname.startsWith('/api/agent/') && pathname !== '/api/agent/application-tasks') {
       const method = request.method()
@@ -255,7 +273,32 @@ async function install(page: Page, options: { stale?: boolean; taskCheckpoint?: 
         if (pathname === prefix && (method === 'GET' || method === 'PATCH')) return json(route, { session: { id, goal: 'Fixture application task', status, updatedAt: time, tasks: [], approvals: [], applicationTasks: [], questions: [], artifacts: [], qualityScore: 100 } })
         state.unexpected.push(`${method} ${pathname}`); return json(route, { error: 'Unexpected two-job request' }, 404)
       }
-      const prefix = '/api/agent/sessions/original-session'
+      const prefix = originalSessionPath
+      const { noncePath, actionsPath, ownerId, approvalId, receiptNonce, queueAck } = desktopSubmitApproval
+      if (options.submitApproval && (pathname === noncePath || pathname === actionsPath)) {
+        const revision = options.agentJourney ? 2 : 1
+        const pending = options.agentJourney ? state.agentStage === 'approval'
+          : options.taskStatus === 'waiting_for_authorization' && !options.expiredApproval
+        if (pending && !submitApprovalQueued && state.activeUserId === ownerId) {
+          if (pathname === noncePath && method === 'GET') {
+            nonceRevision = revision
+            return json(route, { approvalId, receiptNonce, expiresAt: new Date(Date.now() + 60_000).toISOString() })
+          }
+          if (pathname === actionsPath && method === 'POST' && nonceRevision === revision) {
+            const expected = desktopSubmitDecision(revision)
+            const submitted = typeof body === 'object' && body !== null && !Array.isArray(body) ? body as Record<string, unknown> : null
+            if (submitted && Object.keys(submitted).length === Object.keys(expected).length
+              && Object.entries(expected).every(([key, value]) => Object.hasOwn(submitted, key) && submitted[key] === value)) {
+              submitApprovalQueued = true
+              await json(route, queueAck)
+              if (options.agentJourney) state.agentStage = 'running'
+              return
+            }
+          }
+        }
+        state.unexpected.push(`${method} ${pathname}`)
+        return json(route, { error: 'Unexpected desktop application approval' }, 409)
+      }
       if (options.agentJourney && pathname.startsWith(prefix)) {
         const stage = state.agentStage
         const statuses = { question: 'waiting_for_user', approval: 'waiting_for_approval', running: 'in_progress', unknown: 'completed' } as const
@@ -274,7 +317,6 @@ async function install(page: Page, options: { stale?: boolean; taskCheckpoint?: 
         }
         if (pathname === `${prefix}/events` && method === 'GET') return route.fulfill({ status: 200, contentType: 'text/event-stream', body: ': fixture waiting\n\n' })
         if (pathname === `${prefix}/questions/fixture-question` && method === 'POST' && stage === 'question') { state.agentStage = 'approval'; return json(route, { disposition: 'resolved' }, 202) }
-        if (pathname === `${prefix}/approvals/fixture-approval` && method === 'POST' && stage === 'approval') { state.agentStage = 'running'; return json(route, { disposition: 'resolved' }, 202) }
         if (pathname === prefix && (method === 'GET' || method === 'PATCH')) return json(route, { session: { id: 'original-session', goal: 'Fixture application task', status, updatedAt: time, tasks: [], approvals: [], applicationTasks: [], questions: [], artifacts: [], qualityScore: 100 } })
         state.unexpected.push(`${method} ${pathname}`); return json(route, { error: 'Unexpected agent journey request' }, 404)
       }
@@ -6473,7 +6515,7 @@ test('opening the related Agent session does not read a stale session from the U
 
 test('application review opens the original real Agent session without submitting', async ({ page }, testInfo) => {
   test.skip(testInfo.project.name !== 'desktop-en', 'Exercises the real desktop Agent shell')
-  const state = await install(page, { taskStatus: 'waiting_for_authorization', realAgent: true })
+  const state = await install(page, { taskStatus: 'waiting_for_authorization', realAgent: true, submitApproval: true })
   await page.goto(`${origin}/?shell=1&page=jobs&highlight=outside-page`)
   await expect(page.getByRole('dialog')).toContainText('Application flow engineer')
   await page.getByRole('link', { name: 'Review in Agent' }).click()
@@ -6487,9 +6529,21 @@ test('application review opens the original real Agent session without submittin
   expect(footprintReads.length).toBeGreaterThan(0)
   expect(footprintReads.every(request => request.method === 'GET' && request.userId === 'fixture-user')).toBe(true)
   expect(state.agentRequests.filter(item => item.method === 'POST')).toEqual([])
-  await page.locator('[data-agent-approval-ledger="true"] button').first().click()
-  await expect.poll(() => state.agentRequests.filter(item => item.method === 'POST').length).toBe(1)
-  expect(state.agentRequests.find(item => item.method === 'POST')).toMatchObject({ path: '/api/agent/sessions/original-session/approvals/fixture-approval', body: { expectedTurnId: 'fixture-turn', expectedRevision: 1, decision: 'approved' } })
+  const { noncePath, actionsPath, ownerId, queueAck } = desktopSubmitApproval
+  const approvalRequests = () => state.requestOwners.filter(request => request.path === noncePath || request.path === actionsPath)
+  expect(approvalRequests()).toEqual([])
+  const queued = page.waitForResponse(response => response.url() === origin + actionsPath && response.request().method() === 'POST')
+  await page.locator('[data-agent-approval-ledger="true"]').getByRole('button', { name: 'Approve', exact: true }).click()
+  const response = await queued
+  expect(response.status()).toBe(200)
+  expect(await response.json()).toEqual(queueAck)
+  expect(approvalRequests()).toEqual([
+    { path: noncePath, method: 'GET', userId: ownerId },
+    { path: actionsPath, method: 'POST', userId: ownerId },
+  ])
+  expect(state.agentRequests.filter(item => item.method === 'POST')).toEqual([
+    { path: actionsPath, method: 'POST', body: desktopSubmitDecision(1) },
+  ])
   expect(state.writes).toEqual([])
   expect(state.unexpected).toEqual([])
 })
@@ -6911,7 +6965,7 @@ for (const taskState of ['updated', 'delayed'] as const) test(`answered question
 
 test('application follows original Agent question, review and an unverified outcome', async ({ page }, testInfo) => {
   test.skip(testInfo.project.name !== 'desktop-en', 'Exercises the real desktop Agent shell')
-  const state = await install(page, { taskStatus: 'waiting_for_user', realAgent: true, agentJourney: true })
+  const state = await install(page, { taskStatus: 'waiting_for_user', realAgent: true, agentJourney: true, submitApproval: true })
   await page.goto(`${origin}/?shell=1&page=jobs&highlight=outside-page`)
   await expect(page.getByRole('dialog')).toContainText('Application flow engineer')
   await page.getByRole('link', { name: 'Continue in the original task' }).click()
@@ -6935,9 +6989,22 @@ test('application follows original Agent question, review and an unverified outc
   await page.getByRole('button', { name: /^Tasks & results/ }).click()
   const approval = page.locator('[data-agent-approval-ledger="true"]')
   await expect(approval).toBeVisible()
+  const { noncePath, actionsPath, ownerId, queueAck } = desktopSubmitApproval
+  const approvalRequests = () => state.requestOwners.filter(request => request.path === noncePath || request.path === actionsPath)
+  expect(approvalRequests()).toEqual([])
+  const queued = page.waitForResponse(response => response.url() === origin + actionsPath && response.request().method() === 'POST')
   await approval.getByRole('button', { name: 'Approve', exact: true }).click()
+  const response = await queued
+  expect(response.status()).toBe(200)
+  expect(await response.json()).toEqual(queueAck)
   await expect.poll(() => state.agentStage).toBe('running')
-  expect(state.agentRequests.filter(item => item.method === 'POST')[1]).toMatchObject({ path: '/api/agent/sessions/original-session/approvals/fixture-approval', body: { expectedTurnId: 'fixture-turn', expectedRevision: 2, decision: 'approved' } })
+  expect(approvalRequests()).toEqual([
+    { path: noncePath, method: 'GET', userId: ownerId },
+    { path: actionsPath, method: 'POST', userId: ownerId },
+  ])
+  expect(state.agentRequests.filter(item => item.method === 'POST')[1]).toEqual({
+    path: actionsPath, method: 'POST', body: desktopSubmitDecision(2),
+  })
   // After approval the same task is running, so neither the old question nor
   // approval should remain in the bounded attention view.
   await page.locator('#desktop-sidebar').getByRole('button', { name: /^Applications(?:\s+\d+)?$/ }).click()

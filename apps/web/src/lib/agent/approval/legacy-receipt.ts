@@ -1,5 +1,5 @@
 import type { Prisma, PrismaClient } from "@prisma/client"
-import type { ApprovalType } from "@jobcopilot/agent-protocol"
+import { hashApprovalNonce, type ApprovalType } from "@jobcopilot/agent-protocol"
 import { hashAgentReceiptValue } from "@jobcopilot/shared"
 
 import { consumeApprovalAndReserve, issueApprovalReceipt, validatePendingApprovalReceipt } from "./store"
@@ -43,13 +43,11 @@ export interface LegacyReceiptInput {
     answers?: unknown
   }>
 }
-
 export interface LegacyReceiptConsumeInput extends Omit<LegacyReceiptInput, "title" | "body" | "impact" | "payload" | "prepareInTransaction"> {
   approvalId: string
   nonce: string
   reservationKey?: string
 }
-
 export interface ScopedApprovalRecord {
   id: string
   type: string
@@ -60,7 +58,6 @@ export interface ScopedApprovalRecord {
   revision: number
   expiresAt: Date | null
 }
-
 export type LegacyApprovalResolution =
   | { disposition: "legacy_only"; decision: "approved" | "rejected" }
   | {
@@ -68,7 +65,6 @@ export type LegacyApprovalResolution =
       decision: "approved" | "rejected"
       result: Awaited<ReturnType<typeof decideApproval>>
     }
-
 export { ApprovalWaitActiveError }
 export async function issueLegacyReceipt(db: PrismaClient, input: LegacyReceiptInput): Promise<ApprovalReceiptResult> {
   const effectiveInput = { ...input, expiresAt: input.expiresAt ?? new Date(Date.now() + 15 * 60 * 1000) }
@@ -107,7 +103,6 @@ export async function issueLegacyReceipt(db: PrismaClient, input: LegacyReceiptI
     prepareInTransaction,
   })
 }
-
 /** Recovers only an exact scheduled Gate receipt. An absent row has no preparation or write fallback. */
 export async function findScheduledGateReviewReceiptReplay(
   db: PrismaClient,
@@ -131,7 +126,6 @@ export async function findScheduledGateReviewReceiptReplay(
     return recoverGateReviewReplay(existing, expectation, new Date())
   })
 }
-
 async function assertScheduledGateReplayOwnerReadOnly(
   tx: Prisma.TransactionClient,
   input: LegacyReceiptInput,
@@ -146,17 +140,14 @@ async function assertScheduledGateReplayOwnerReadOnly(
   })
   if (!current || input.signal?.aborted) throw new AgentExecutionCancelledError()
 }
-
 export async function consumeLegacyReceipt(db: PrismaClient, input: LegacyReceiptConsumeInput) {
   const scope = await legacyScope(input)
   return consumeApprovalAndReserve(db, input.approvalId, { ...scope, nonce: input.nonce }, input.reservationKey ? { idempotencyKey: input.reservationKey } : null)
 }
-
 export async function validateLegacyReceipt(db: PrismaClient, input: LegacyReceiptConsumeInput) {
   const scope = await legacyScope(input)
   return validatePendingApprovalReceipt(db, input.approvalId, { ...scope, nonce: input.nonce })
 }
-
 export async function resolveLegacyApproval(
   db: PrismaClient,
   input: { approval: ScopedApprovalRecord; userId: string; sessionId: string; decision: "approved" | "rejected" },
@@ -195,6 +186,26 @@ export async function resolveLegacyApproval(
   return { disposition: "canonical_wait", decision: input.decision, result }
 }
 
+type WorkbenchSubmitApproval = ScopedApprovalRecord & { scopeHash: string | null; nonceHash: string | null; resourceHash: string | null; materialHash: string | null; answersHash: string | null }
+export async function resolveWorkbenchApprovalAtRevision(db: PrismaClient, input: {
+  approval: WorkbenchSubmitApproval; userId: string; sessionId: string; expectedTurnId: string; expectedRevision: number; decision: "approved" | "rejected"; nonce: string | null
+}): Promise<LegacyApprovalResolution> {
+  const { approval } = input
+  if (approval.type !== "submit_application" || approval.turnId !== input.expectedTurnId || !approval.scopeHash || !approval.nonceHash) throw new Error("Submission receipt is missing its exact scope")
+  if (input.decision === "approved") {
+    if (!input.nonce || !approval.toolCallId || !approval.jobId || !approval.resourceHash || !approval.materialHash || !approval.answersHash || !approval.expiresAt) throw new Error("Submission receipt is missing its nonce scope")
+    await validatePendingApprovalReceipt(db, approval.id, { userId: input.userId, sessionId: input.sessionId, turnId: input.expectedTurnId, toolCallId: approval.toolCallId,
+      jobId: approval.jobId, action: "submit_application", resourceHash: approval.resourceHash, materialHash: approval.materialHash,
+      answersHash: approval.answersHash, revision: approval.revision, expiresAt: approval.expiresAt, nonce: input.nonce })
+    if (approval.nonceHash !== await hashApprovalNonce(input.nonce)) throw new Error("Submission receipt changed before its decision")
+  }
+  const result = await decideApproval(db, { waitId: approval.id, sessionId: input.sessionId, userId: input.userId,
+    clientMessageId: `legacy-approval:${approval.id}:${input.decision}`, expectedTurnId: input.expectedTurnId,
+    expectedRevision: input.expectedRevision, decision: input.decision },
+  { receiptFence: { type: "submit_application", scopeHash: approval.scopeHash, nonceHash: approval.nonceHash } })
+  return { disposition: "canonical_wait", decision: input.decision, result }
+}
+
 export async function hashLegacyValue(label: string, value: unknown): Promise<string> {
   return hashAgentReceiptValue(label, value)
 }
@@ -214,7 +225,6 @@ async function legacyScope(input: Pick<LegacyReceiptInput, "userId" | "sessionId
     expiresAt: input.expiresAt ?? new Date(Date.now() + 15 * 60 * 1000),
   }
 }
-
 export function clientReceipt(result: ApprovalReceiptResult, impact?: unknown) {
   const { approval } = result
   return {

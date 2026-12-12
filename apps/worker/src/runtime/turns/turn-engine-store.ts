@@ -1,4 +1,4 @@
-import type { RepositoryJsonValue } from "@jobcopilot/agent-protocol"
+import { randomUUID } from "node:crypto"
 import type { ExecutionOwnerFence } from "../execution-owner.js"
 import { assertCurrentItemLineage, assertCurrentStepLineage, lockTurnEngineOpenSession as lockOpenSession, lockTurnEngineOwnedTurn as lockOwnedTurn, ownerFenceSql, turnEngineTenantTransaction as tenantTransaction, type TurnEnginePool, type TurnEngineQueryClient as QueryClient, type TurnEngineRow as Row } from "./turn-engine-owner-sql.js"
 import { enforceRootStepAndUsageBudgets, enforceRootToolCallBudget } from "./turn-engine-root-budget.js"
@@ -11,18 +11,30 @@ import { completeNativeSemanticRejectionStepWithClient } from "./native-semantic
 import { nativeSemanticSchemaConflict, readNativeSemanticRejectionsWithClient } from "./native-semantic-rejection-ledger.js"
 import { commitTurnNoProgress } from "./turn-engine-no-progress-terminalization.js"
 import { appendTurnEngineEventBatch } from "./turn-engine-event-batch.js"
-function json(value: RepositoryJsonValue): string { return JSON.stringify(value) }
+import { hasAgendaContextBinding, assertAgendaContextModelStart } from "./turn-agenda-context-binding.js"
+import type { ObjectiveHistoryBuildIntentMode } from "./objective-history-owner-build-intent.js"
+import { updateItemWithJobSourceProofWithClient } from "../tools/job-source-proof-repo.js"
+import type { TerminalLocatorOptIn } from "./turn-engine-terminal-history.js"
+import { admitCommittedAgendaModelStart, admitPreAgendaStep } from "./turn-committed-agenda-resume.js"
+import { commitAgendaRetirement } from "./turn-committed-agenda-supersession.js"
+import { admitRetiredAgendaModelStart, admitRetiredAgendaSuccessor, settleRetiredAgendaProof } from "./turn-retired-agenda-resume.js"
+import { finalizeScheduledPrepareCancellationStep } from "./turn-engine-helpers.js"
+import { commitProviderResultUnknown } from "./turn-provider-result-unknown-terminal.js"
 function sameJson(left: unknown, right: unknown): boolean { return JSON.stringify(toRepositoryJson(left)) === JSON.stringify(toRepositoryJson(right)) }
-function ownedTurn(owner: ExecutionOwnerFence, base: number, turnIdParameter: number, sessionParameter: number, allowWaiting = false): { sql: string; values: unknown[] } {
-  const fence = ownerFenceSql(owner, base, allowWaiting)
-  return {
-    sql: `FROM "agent_turns" AS turn ${fence.joins}
-      WHERE turn."id" = $${turnIdParameter} AND turn."sessionId" = $${sessionParameter} AND ${fence.where}`,
-    values: [...fence.values],
-  }
-}
-export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: TurnEngineTerminalGuard): TurnEngineStore {
+function ownedTurn(owner: ExecutionOwnerFence, base: number, turnIdParameter: number, sessionParameter: number, allowWaiting = false): { sql: string; values: unknown[] } { const fence = ownerFenceSql(owner, base, allowWaiting); return { sql: `FROM "agent_turns" AS turn ${fence.joins}
+      WHERE turn."id" = $${turnIdParameter} AND turn."sessionId" = $${sessionParameter} AND ${fence.where}`, values: [...fence.values] } }
+export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: TurnEngineTerminalGuard,
+  options: { readonly enableJobSourceProofWrites?: boolean; readonly terminalLocatorOptions?: Extract<TerminalLocatorOptIn, { readonly maintainEligibleDirectory: true }>;
+    readonly objectiveHistoryBuildIntent?: ObjectiveHistoryBuildIntentMode } = {}): TurnEngineStore {
+  const enableJobSourceProofWrites = options.enableJobSourceProofWrites ?? process.env.AGENT_SCOUT_JOB_SOURCE_PROOF_WRITES_ENABLED === "true"
+  const buildIntent = options.objectiveHistoryBuildIntent, locator = options.terminalLocatorOptions
+  const objectiveHistoryBuildIntent = buildIntent === true && locator?.persistTerminalLocator === true
+    && locator.maintainEligibleDirectory === true && locator.maintainExplicitObjectiveDirectory !== true ? buildIntent
+    : buildIntent === "explicit-v3" && locator?.persistTerminalLocator === true
+      && locator.maintainEligibleDirectory === true && locator.maintainExplicitObjectiveDirectory === true ? buildIntent : undefined
   return attachTurnQuestionStore({
+    retirePreAgendaStep: ({ owner, proof }: Parameters<NonNullable<TurnEngineStore["retirePreAgendaStep"]>>[0]) => commitAgendaRetirement(pool, owner, proof,
+      async (client, input) => (await appendTurnEngineEventBatch(pool, [input], client))[0]!),
     async resolveNativeSemanticProgressMode(input) {
       try { return await tenantTransaction(pool, input.owner.userId, client => resolveNativeSemanticProgressModeWithClient(client, input)) }
       catch (error: unknown) { return nativeSemanticSchemaConflict(error) }
@@ -38,7 +50,8 @@ export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: Tu
     async startStep(input): Promise<TurnEngineStep> {
       const actualAttempt = input.owner.kind === "task" ? input.owner.attemptCount : 1
       if (input.attempt !== actualAttempt) throw conflict(`step ${input.stepId} attempt`)
-      const client = await pool.connect(); let committed = false
+      const client = await pool.connect(); let committed = false, commitAttempted = false, knownRollback = false, discard: Error | undefined
+      let retiredAdmission: Awaited<ReturnType<typeof admitRetiredAgendaSuccessor>> | undefined
       try {
         await client.query("BEGIN")
         await client.query("SELECT set_config($1, $2, true)", ["app.user_id", input.owner.userId])
@@ -49,26 +62,62 @@ export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: Tu
           : await client.query<Row>(`SELECT turn."id" FROM "agent_turns" AS turn ${fence.joins} WHERE turn."id" = $3 AND turn."sessionId" = $2 AND ${fence.where} FOR UPDATE`, fence.values as unknown[])
         if (!owned.rows[0]) throw conflict(`step ${input.stepId}`)
         await assertSessionWorkAdmission(client, input.owner)
+        const reuse = input.preAgendaStep
+        const admission = reuse && await admitPreAgendaStep(client, reuse, input.owner, input.modelProfileSnapshot)
+        if (reuse && (!admission || input.stepId !== reuse.stepId || input.ordinal !== reuse.ordinal || input.attempt !== reuse.attempt
+          || input.inputThroughSequence !== reuse.inputThroughSequence || !sameJson(input.consumedInputIds, reuse.consumedInputIds))) throw conflict("pre-agenda Step proof")
+        if (input.retiredAgendaStep) {
+          if (reuse) throw conflict("retired agenda proof")
+          retiredAdmission = await admitRetiredAgendaSuccessor(client, input.retiredAgendaStep, input.owner, input)
+          if (!retiredAdmission) { settleRetiredAgendaProof(input.retiredAgendaStep, true); throw conflict("retired agenda proof") }
+        }
         const existing = await client.query<Row>(`SELECT "id", "ordinal", "taskId", "attempt", "inputThroughSequence", "consumedInputIds", "modelProfileSnapshot"
           FROM "agent_steps" WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 FOR UPDATE`, [input.stepId, input.owner.sessionId, input.owner.turnId])
         if (existing.rows[0]) {
           const row = existing.rows[0]
-          if (row.taskId !== input.owner.taskId || Number(row.attempt) !== input.attempt || String(row.inputThroughSequence) !== input.inputThroughSequence.toString()
+          if (input.retiredAgendaStep && !input.retiredAgendaStep.successor) throw conflict(`step ${input.stepId} unexpected existing retired successor`)
+          if (row.taskId !== input.owner.taskId || Number(row.attempt) !== input.attempt || (reuse && Number(row.ordinal) !== reuse.ordinal) || (input.retiredAgendaStep && Number(row.ordinal) !== input.retiredAgendaStep.successor?.ordinal) || String(row.inputThroughSequence) !== input.inputThroughSequence.toString()
             || !sameJson(row.consumedInputIds, input.consumedInputIds) || !sameJson(row.modelProfileSnapshot, input.modelProfileSnapshot)) throw conflict(`step ${input.stepId} identity`)
-          await client.query("COMMIT"); committed = true
+          commitAttempted = true; const result = await client.query("COMMIT")
+          if (retiredAdmission && result.command === "ROLLBACK") { knownRollback = true; retiredAdmission.afterRollback(); throw new Error("retired_agenda_commit_rolled_back") }
+          if (retiredAdmission && result.command !== "COMMIT") throw new Error("pre_agenda_commit_unconfirmed")
+          if (reuse && result.command !== "COMMIT") throw new Error("pre_agenda_commit_unconfirmed")
+          committed = true; if (admission) admission.afterCommit(); if (retiredAdmission) retiredAdmission.afterCommit(input.retiredAgendaStep?.successor?.startEventId ?? "")
           return { id: String(row.id), ordinal: Number(row.ordinal) }
         }
+        if (reuse) throw conflict("pre-agenda Step missing")
         await enforceRootStepAndUsageBudgets(client, input.owner)
         const ordinalResult = await client.query<{ ordinal: number | string }>(`SELECT COALESCE(MAX("ordinal"), -1) + 1 AS "ordinal" FROM "agent_steps" WHERE "turnId" = $1 AND "sessionId" = $2`, [input.owner.turnId, input.owner.sessionId])
         const ordinal = Number(ordinalResult.rows[0]?.ordinal ?? 0)
+        if (input.retiredAgendaStep && ordinal !== input.retiredAgendaStep.nextOrdinal) throw conflict("retired agenda ordinal")
         const result = await client.query<{ id: string }>(`INSERT INTO "agent_steps"
           ("id", "sessionId", "turnId", "taskId", "ordinal", "attempt", "status", "inputThroughSequence", "consumedInputIds", "modelProfileSnapshot", "startedAt")
-          VALUES ($1, $2, $3, $4, $5, $6, 'streaming', $7, $8::jsonb, $9::jsonb, $10) RETURNING "id"`, [input.stepId, input.owner.sessionId, input.owner.turnId, input.owner.taskId, ordinal, input.attempt, input.inputThroughSequence.toString(), json([...input.consumedInputIds]), json(input.modelProfileSnapshot), input.now])
+          VALUES ($1, $2, $3, $4, $5, $6, 'streaming', $7, $8::jsonb, $9::jsonb, $10) RETURNING "id"`, [input.stepId, input.owner.sessionId, input.owner.turnId, input.owner.taskId, ordinal, input.attempt, input.inputThroughSequence.toString(), JSON.stringify([...input.consumedInputIds]), JSON.stringify(input.modelProfileSnapshot), input.now])
         if (!result.rows[0]) throw conflict(`step ${input.stepId}`)
-        await client.query("COMMIT"); committed = true
+        const started = input.retiredAgendaStep ? await appendTurnEngineEventBatch(pool, [{ owner: input.owner, id: randomUUID(), itemId: null,
+          type: "step.started", correlationId: input.stepId, causationId: input.retiredAgendaStep.closeId,
+          idempotencyKey: `turn:${input.owner.turnId}:event:step-started:${input.stepId}`,
+          payload: { stepId: input.stepId, ordinal, taskId: input.owner.taskId } }], client) : undefined
+        commitAttempted = true; const resultCommit = await client.query("COMMIT")
+        if (retiredAdmission && resultCommit.command === "ROLLBACK") { knownRollback = true; retiredAdmission.afterRollback(); throw new Error("retired_agenda_commit_rolled_back") }
+        if (retiredAdmission && resultCommit.command !== "COMMIT") throw new Error("pre_agenda_commit_unconfirmed")
+        if (input.retiredAgendaStep && resultCommit.command !== "COMMIT") throw new Error("pre_agenda_commit_unconfirmed")
+        committed = true
+        if (retiredAdmission) retiredAdmission.afterCommit(started?.[0]?.id ?? "")
         return { id: result.rows[0].id, ordinal }
-      } catch (error: unknown) { if (!committed) await client.query("ROLLBACK").catch(() => undefined); throw error }
-      finally { client.release() }
+      } catch (error: unknown) {
+        let rolledBack = false
+        if (!committed) { try { rolledBack = (await client.query("ROLLBACK")).command === "ROLLBACK" } catch { rolledBack = false } }
+        if (retiredAdmission && !knownRollback && !committed) { if (commitAttempted || !rolledBack) retiredAdmission.uncertain(); else retiredAdmission.afterRollback() }
+        if (input.retiredAgendaStep && !retiredAdmission && !committed) {
+          const uncertain = commitAttempted || !rolledBack
+          settleRetiredAgendaProof(input.retiredAgendaStep, uncertain)
+          if (uncertain) discard = new Error("pre_agenda_commit_unconfirmed")
+        }
+        if ((input.preAgendaStep || input.retiredAgendaStep) && commitAttempted && !committed && !knownRollback) { discard = new Error("pre_agenda_commit_unconfirmed"); throw discard }
+        throw error
+      }
+      finally { client.release(discard) }
     },
     async updateStep(input): Promise<void> {
       return tenantTransaction(pool, input.owner.userId, async client => {
@@ -85,40 +134,7 @@ export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: Tu
       })
     },
     async finalizeScheduledPrepareCancellationStep(input): Promise<void> {
-      if (!Number.isSafeInteger(input.inputTokens) || input.inputTokens < 0 || input.inputTokens > 2_147_483_647
-        || !Number.isSafeInteger(input.outputTokens) || input.outputTokens < 0 || input.outputTokens > 2_147_483_647
-        || !Number.isFinite(input.estimatedCostUsd) || input.estimatedCostUsd < 0 || input.estimatedCostUsd >= 10_000) {
-        throw conflict(`step ${input.stepId} usage`)
-      }
-      const owner = input.owner
-      const ownerKind: unknown = owner.kind
-      if (ownerKind !== "task") throw conflict(`interrupted step ${input.stepId} owner kind`)
-      if (!input.stepId.startsWith("scheduled-prepare-model:")) throw conflict(`interrupted step ${input.stepId} namespace`)
-      return tenantTransaction(pool, owner.userId, async client => {
-        if (!await lockOpenSession(client, owner)) throw conflict(`interrupted step ${input.stepId} session`)
-        // Cancellation can clear this task's lease before the exact Scheduled Prepare model step unwinds.
-        const authorized = await client.query<Row>(`SELECT turn."id" FROM "agent_turns" AS turn
-          JOIN "sub_agent_tasks" AS owner_task ON owner_task."id" = $4 AND owner_task."sessionId" = turn."sessionId"
-            AND owner_task."turnId" = turn."id" AND owner_task."rootTaskId" = $5
-          JOIN "sub_agent_tasks" AS root_task ON root_task."id" = $5 AND root_task."sessionId" = turn."sessionId"
-            AND root_task."turnId" = turn."id" AND root_task."rootTaskId" = root_task."id"
-          WHERE turn."userId" = $1 AND turn."sessionId" = $2 AND turn."id" = $3 AND turn."rootTaskId" = $5
-            AND owner_task."attemptCount" = $7 AND owner_task."interruptRequestedAt" IS NOT NULL
-            AND ((owner_task."status" = 'running' AND owner_task."leaseOwner" = $6
-                AND date_trunc('milliseconds', owner_task."leaseExpiresAt") = date_trunc('milliseconds', $8::timestamptz)
-                AND owner_task."leaseExpiresAt" > clock_timestamp())
-              OR (owner_task."status" = 'interrupted' AND owner_task."leaseOwner" IS NULL AND owner_task."leaseExpiresAt" IS NULL))
-          FOR UPDATE OF turn, owner_task`, [owner.userId, owner.sessionId, owner.turnId, owner.taskId, owner.rootTaskId,
-          owner.ownerId, owner.attemptCount, owner.leaseExpiresAt])
-        if (!authorized.rows[0]) throw conflict(`interrupted step ${input.stepId} owner`)
-        const updated = await client.query(`UPDATE "agent_steps" AS step SET "status" = 'interrupted',
-          "finishReason" = 'cancelled', "errorCode" = 'scheduled_prepare_cancelled', "inputTokens" = $1,
-          "outputTokens" = $2, "estimatedCostUsd" = $3, "completedAt" = $4::timestamp(3)
-          WHERE step."id" = $5 AND step."sessionId" = $6 AND step."turnId" = $7 AND step."taskId" = $8
-            AND step."attempt" = $9 AND step."status" = 'streaming' AND step."id" LIKE 'scheduled-prepare-model:%'`, [input.inputTokens, input.outputTokens,
-          input.estimatedCostUsd, input.now, input.stepId, owner.sessionId, owner.turnId, owner.taskId, owner.attemptCount])
-        if (updated.rowCount !== 1) throw conflict(`interrupted step ${input.stepId} lineage`)
-      })
+      return finalizeScheduledPrepareCancellationStep(pool, input)
     },
     async waitForUser(input): Promise<void> {
       if (input.owner.kind !== "turn") throw conflict(`child wait ${input.owner.taskId}`)
@@ -143,7 +159,7 @@ export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: Tu
           AND ($4::text IS NULL OR EXISTS (SELECT 1 FROM "agent_steps" AS owner_step
             WHERE owner_step."id" = $4::text AND owner_step."turnId" = $3 AND owner_step."sessionId" = $2
               AND owner_step."taskId" = $5 AND owner_step."attempt" = ${stepAttempt}))
-          ON CONFLICT ("id") DO NOTHING RETURNING "id", "revision"`, [input.itemId, input.owner.sessionId, input.owner.turnId, input.stepId, input.owner.taskId, input.type, input.status, input.phase, json(input.content), input.now, ...guard.values])
+          ON CONFLICT ("id") DO NOTHING RETURNING "id", "revision"`, [input.itemId, input.owner.sessionId, input.owner.turnId, input.stepId, input.owner.taskId, input.type, input.status, input.phase, JSON.stringify(input.content), input.now, ...guard.values])
         if (result.rows[0]) return result.rows[0]
         const existing = await client.query<Row>(`SELECT item."id", item."revision", item."taskId", item."stepId", item."type", item."status", item."phase", item."content"
           FROM "agent_items" AS item JOIN "agent_turns" AS turn ON turn."id" = item."turnId"
@@ -162,24 +178,65 @@ export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: Tu
         await assertCurrentItemLineage(client, input.owner, input.itemId)
         const guard = ownedTurn(input.owner, 12, 9, 8, true)
         const stepAttempt = input.owner.kind === "task" ? 'owner_task."attemptCount"' : "1"
-        const result = await client.query<{ id: string; revision: number }>(`UPDATE "agent_items" AS item SET "status" = $1, "phase" = $2, "content" = $3::jsonb,
+        const updateResultItem = async (): Promise<TurnEngineItem> => {
+          const result = await client.query<{ id: string; revision: number }>(`UPDATE "agent_items" AS item SET "status" = $1, "phase" = $2, "content" = $3::jsonb,
           "revision" = item."revision" + 1, "startedAt" = $4, "completedAt" = $5, "updatedAt" = $6 ${guard.sql}
           AND item."id" = $7 AND item."sessionId" = $8 AND item."turnId" = $9 AND item."taskId" = $10
           AND item."revision" = $11 AND turn."id" = item."turnId" AND turn."sessionId" = item."sessionId"
           AND (item."stepId" IS NULL OR EXISTS (SELECT 1 FROM "agent_steps" AS owner_step
             WHERE owner_step."id" = item."stepId" AND owner_step."turnId" = item."turnId" AND owner_step."sessionId" = item."sessionId"
               AND owner_step."taskId" = item."taskId" AND owner_step."attempt" = ${stepAttempt}))
-          RETURNING item."id", item."revision"`, [input.status, input.phase, json(input.content), input.startedAt, input.completedAt, input.now, input.itemId, input.owner.sessionId, input.owner.turnId, input.owner.taskId, input.expectedRevision, ...guard.values])
-        if (!result.rows[0]) throw conflict(`item ${input.itemId} revision ${input.expectedRevision}`)
-        return result.rows[0]
+            RETURNING item."id", item."revision"`, [input.status, input.phase, JSON.stringify(input.content), input.startedAt, input.completedAt, input.now, input.itemId, input.owner.sessionId, input.owner.turnId, input.owner.taskId, input.expectedRevision, ...guard.values])
+          if (!result.rows[0]) throw conflict(`item ${input.itemId} revision ${input.expectedRevision}`)
+          return result.rows[0]
+        }
+        if (enableJobSourceProofWrites && input.jobSourceProof) {
+          if (input.status !== "completed" || input.phase !== null || input.completedAt === null) throw conflict(`item ${input.itemId} source proof state`)
+          return updateItemWithJobSourceProofWithClient(client, {
+            owner: input.owner, proof: input.jobSourceProof, resultItemId: input.itemId,
+            expectedRevision: input.expectedRevision, now: input.now,
+          }, updateResultItem)
+        }
+        return updateResultItem()
       })
     },
-    async appendEvent(input): Promise<{ id: string }> { return (await appendTurnEngineEventBatch(pool, [input]))[0]! },
-    async appendEvents(inputs): Promise<readonly { id: string }[]> { return appendTurnEngineEventBatch(pool, inputs) },
+    async appendEvent(input, proof): Promise<{ id: string }> {
+      if (!hasAgendaContextBinding(input)) {
+        if (proof) throw new Error("agenda_context_binding_required")
+        return (await appendTurnEngineEventBatch(pool, [input], undefined, objectiveHistoryBuildIntent))[0]!
+      }
+      const retiredProof = proof && "closeId" in proof ? proof : undefined
+      const client = await pool.connect(); let committed = false, commitAttempted = false, discard: Error | undefined
+      let knownRollback = false, retiredAdmission: Awaited<ReturnType<typeof admitRetiredAgendaModelStart>> | undefined
+      try {
+        await client.query("BEGIN"); await client.query("SELECT set_config($1, $2, true)", ["app.user_id", input.owner.userId])
+        if (retiredProof) retiredAdmission = await admitRetiredAgendaModelStart(client, retiredProof, input)
+        else if (proof) await admitCommittedAgendaModelStart(client, proof as Parameters<typeof admitCommittedAgendaModelStart>[1], input)
+        if (input.type === "model.started") await assertAgendaContextModelStart(client, input)
+        const event = (await appendTurnEngineEventBatch(pool, [input], client))[0]!
+        commitAttempted = true; const result = await client.query("COMMIT")
+        if (retiredAdmission && result.command === "ROLLBACK") { knownRollback = true; retiredAdmission.afterRollback(); throw new Error("retired_agenda_model_start_rolled_back") }
+        if (result.command !== "COMMIT") throw new Error("pre_agenda_commit_unconfirmed")
+        committed = true; retiredAdmission?.afterCommit(); return event
+      } catch (error: unknown) {
+        let rolledBack = false
+        if (!committed) { try { rolledBack = (await client.query("ROLLBACK")).command === "ROLLBACK" } catch { rolledBack = false } }
+        if (retiredAdmission && !knownRollback && !committed) { if (commitAttempted || !rolledBack) retiredAdmission.uncertain(); else retiredAdmission.afterRollback() }
+        if (retiredProof && !retiredAdmission && !committed) {
+          const uncertain = commitAttempted || !rolledBack
+          settleRetiredAgendaProof(retiredProof, uncertain)
+          if (uncertain) discard = new Error("pre_agenda_commit_unconfirmed")
+        }
+        if (commitAttempted && !committed && !knownRollback) { discard = new Error("pre_agenda_commit_unconfirmed"); throw discard }
+        throw error
+      }
+      finally { client.release(discard) }
+    },
+    async appendEvents(inputs): Promise<readonly { id: string }[]> { return appendTurnEngineEventBatch(pool, inputs) }, async recordProviderResultUnknown(input) { return commitProviderResultUnknown(pool, input, (events, client) => appendTurnEngineEventBatch(pool, events, client)) },
     async recordFinalResponse(input) {
       if (input.owner.kind !== "turn") throw conflict(`child final response ${input.owner.taskId}`)
-      if (input.terminal) return commitTurnTerminal(pool, { ...input.terminal, owner: input.owner, response: input.response, now: input.now }, terminalGuard)
-      if (input.noProgress) return commitTurnNoProgress(pool, input.owner, input.response, input.now, input.noProgress, appendTurnEngineEventBatch)
+      if (input.terminal) return commitTurnTerminal(pool, { ...input.terminal, owner: input.owner, response: input.response, now: input.now }, terminalGuard, options.terminalLocatorOptions)
+      if (input.noProgress) return commitTurnNoProgress(pool, input.owner, input.response, input.now, input.noProgress, appendTurnEngineEventBatch, options.terminalLocatorOptions)
       return tenantTransaction(pool, input.owner.userId, async (client: QueryClient) => {
         if (!await lockOpenSession(client, input.owner)) throw conflict(`turn ${input.owner.turnId}`)
         const guard = ownerFenceSql(input.owner, 5, true)

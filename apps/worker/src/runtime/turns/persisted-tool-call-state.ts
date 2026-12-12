@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from "node:util"
 import type { PersistedToolCallRecovery, TurnEngineToolResult } from "./turn-engine-types.js"
 import { DEPENDENCY_WAIT_BATCH_REJECTION_ITEM_KEY, readDependencyWaitBatchRejection } from "./dependency-wait-batch-rejection.js"
+import { projectQuestionSteeringRefreshHistory } from "./persisted-question-steering-refresh.js"
 
 type Row = Record<string, unknown>
 type ToolObservation = { readonly id: string; readonly content: Record<string, unknown> }
@@ -192,7 +193,7 @@ export function restoreToolCallState(items: readonly Row[], events: readonly Row
     if (map.has(callId)) throw new Error("tool_result_replay_uncertain")
     map.set(callId, item)
   }
-  const finalByCall = finalResults(legacyDiagnosticEvents(events, calls, results), calls)
+  const finalByCall = finalResults(legacyDiagnosticEvents(projectQuestionSteeringRefreshHistory(items, events), calls, results), calls)
   const markedResults = new Map<string, TurnEngineToolResult>()
   for (const [callId, callItem] of calls) {
     const result = readDependencyWaitBatchRejection({ callId, callItem, resultItem: results.get(callId), durableResult: finalByCall.get(callId)?.result })

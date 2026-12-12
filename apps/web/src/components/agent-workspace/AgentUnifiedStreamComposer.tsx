@@ -2,7 +2,8 @@
 import React, { useRef, useState, type Dispatch, type MutableRefObject, type SetStateAction } from 'react'
 import { useToast } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
-import { AgentObjectiveContextForm, canStartOrdinaryChat, isOrdinaryComposerInputLocked } from './AgentObjectiveContextForm'
+import { AgentObjectiveContextEntry, canStartOrdinaryChat, isOrdinaryComposerInputLocked } from './AgentObjectiveContextForm'
+import { AgentTaskSponsorshipCountry, useAgentTaskSponsorshipCountry } from './AgentTaskSponsorshipCountry'
 import { AgentComposer, type ComposerAttachment, type ComposerJob, type ComposerResume } from './AgentComposer'
 import { attachmentComposerContext, jobComposerContext, resumeComposerContext } from './AgentUnifiedStream.helpers'
 import { AgentTurnComposerProvider, sendAgentTurnMessage, useAgentTurnComposerContext } from './agent-turn-commands'
@@ -73,13 +74,18 @@ export function AgentUnifiedStreamComposer({
       || objectiveSessionSwitchPendingRef.current || Boolean(turnComposer?.sending),
     hasLiveBlocks: liveBlocks.length > 0,
   })
+  const taskCountry = useAgentTaskSponsorshipCountry({
+    snapshot: taskRecovery.snapshot,
+    selectedSessionId: resumeSessionId ?? null,
+    composerMode,
+    enabled: composerMode === 'task' && taskAvailability.kind === 'available' && taskRecovery.canStartTask,
+  })
   const taskModeHelp = taskRecovery.disabledMessage ?? (taskAvailability.kind === 'unavailable'
     ? composerTaskUnavailableMessage(taskAvailability.reason) : 'Start a plan-first task from this blank workspace or idle Session.')
   function refuseSendDuringSessionSwitch() {
     if (!objectiveSessionSwitchPendingRef.current) return false
     toast.info('Task is switching', 'Wait for the new task to finish opening before sending more context.'); return true
   }
-
   const turnComposerForAgentComposer = turnComposer ? { ...turnComposer, send: (text: string) => {
     if (refuseSendDuringSessionSwitch()) return; turnComposer.send(text)
   } } : null
@@ -183,6 +189,8 @@ export function AgentUnifiedStreamComposer({
         || objectiveSessionSwitchPendingRef.current || Boolean(turnComposer?.sending) || !taskRecovery.canStartTask,
       selectedSessionId: resumeSessionId ?? null,
       selectedSessionRef,
+      sponsorshipTargetCountryCode: taskCountry.countryCode || undefined,
+      onTaskCountryReset: taskCountry.clear,
       startRecoverableTask: taskRecovery.startTask,
       consumeAcceptedAttempt: taskRecovery.consumeAccepted,
       startLockRef: sessionStartLockRef,
@@ -215,21 +223,13 @@ export function AgentUnifiedStreamComposer({
 
   return (
     <>
-      <AgentObjectiveContextForm
-        available={objectiveContextEntryAvailable}
-        startLockRef={sessionStartLockRef}
+      <AgentObjectiveContextEntry available={objectiveContextEntryAvailable} startLockRef={sessionStartLockRef}
         onDraftPendingChange={pending => { objectiveDraftPendingRef.current = pending; setObjectiveDraftPending(pending) }}
-        attachedFileCount={attachedFiles.length}
-        ordinaryComposerDraftPresent={Boolean(chatInput.trim())}
-        disabled={chatLoading}
-        onBusyChange={setObjectiveStartBusy}
-        onAccepted={(sessionId, objective) => {
-          shouldFollowScrollRef.current = true
-          waitForObjectiveSessionSwitch()
-          onSessionRecorded(sessionId, objective, 'Task · Accepted')
-        }}
-      />
+        attachedFileCount={attachedFiles.length} ordinaryComposerDraftPresent={Boolean(chatInput.trim())} disabled={chatLoading}
+        onBusyChange={setObjectiveStartBusy} shouldFollowScrollRef={shouldFollowScrollRef}
+        waitForSessionSwitch={waitForObjectiveSessionSwitch} onSessionRecorded={onSessionRecorded} />
       {taskRecovery.notices}
+      {taskCountry.enabled && <AgentTaskSponsorshipCountry id="composer-task-sponsorship-country" testId="composer-task-sponsorship-country" value={taskCountry.countryCode} onChange={taskCountry.setCountryCode} />}
       <AgentTurnComposerProvider value={turnComposerForAgentComposer}><AgentComposer
         waitingForAnswer={waitingForAnswer} chips={chips} chatInput={chatInput}
         chatLoading={chatLoading} addMenuOpen={addMenuOpen} attachedFiles={attachedFiles}
