@@ -1,4 +1,5 @@
 import { validTaskGraphResultEnvelopeKeys } from './plan-ledger-task-graph-metadata.js'
+import type { WorkbenchTaskGraphReadOptions } from './plan-ledger-workbench-location-check.js'
 import { parsePlanLedgerTaskGraphSnapshotNodes, PLAN_LEDGER_MAX_PERSISTED_NODES, PLAN_LEDGER_MAX_SNAPSHOT_BYTES } from './plan-ledger-package-refs.js'
 
 export { PLAN_LEDGER_MAX_PERSISTED_NODES }
@@ -26,11 +27,11 @@ interface TextEncoderLike { encode(input: string): Uint8Array }
 const RuntimeTextEncoder = (globalThis as typeof globalThis & { TextEncoder?: new () => TextEncoderLike }).TextEncoder
 
 /** Converts persisted graph/task records into the bounded public Workbench contract. */
-export function projectPlanLedger(value: unknown): PlanLedger | null {
+export function projectPlanLedger(value: unknown, workbench?: WorkbenchTaskGraphReadOptions): PlanLedger | null {
   try {
     if (!record(value) || !identifier(value.sessionId) || !Number.isSafeInteger(value.revision) || Number(value.revision) < 1
       || (value.rootTaskId !== null && !identifier(value.rootTaskId)) || !dense(value.tasks, MAX_TASK_ROWS)) return null
-    const graph = parseTaskGraphSnapshot(value.graph)
+    const graph = parseTaskGraphSnapshot(value.graph, workbench)
     if (!graph || graph.nodes.length === 0 || value.tasks.length > MAX_TASK_ROWS
       || graph.nodes.some(node => !identifier(node.key) || !identifier(node.templateId) || !identifier(node.taskId)
         || !node.dependsOn.every(identifier))) return null
@@ -167,12 +168,12 @@ function parseEvidencePreview(value: unknown, role: unknown): PlanLedgerEvidence
 }
 
 function safePreview(value: unknown): value is PlanLedgerEvidencePreview | null { return value === null || (record(value) && parseEvidencePreview(value, value.role) !== null) }
-export function parseTaskGraphSnapshot(value: unknown): TaskGraphSnapshot | null {
+export function parseTaskGraphSnapshot(value: unknown, workbench?: WorkbenchTaskGraphReadOptions): TaskGraphSnapshot | null {
   try {
     const content = typeof value === 'string' ? JSON.parse(value) as unknown : value
     if (!record(content) || !exact(content, ['schemaVersion', 'nodes']) || content.schemaVersion !== TASK_GRAPH_SCHEMA_VERSION
       || bytes(content) > PLAN_LEDGER_MAX_SNAPSHOT_BYTES) return null
-    const nodes = parsePlanLedgerTaskGraphSnapshotNodes(content.nodes)
+    const nodes = parsePlanLedgerTaskGraphSnapshotNodes(content.nodes, workbench)
     return nodes ? { nodes } : null
   } catch { return null }
 }

@@ -185,6 +185,8 @@ export function buildCanonicalTurnResumeState(input: {
 }): TurnResumeState | undefined {
   const evidenceRecoveryUsed = finalEvidenceRecoveryUsed(input.events, input.steps, input.scope)
   const planSchemaRepair = restorePlanSchemaRepair({ steps: input.steps, items: input.items, events: input.events, scope: input.scope })
+  // Default-zero Step columns cannot represent usage from an unresolved provider call.
+  if (input.steps.some(step => step.errorCode === "provider_result_unknown")) throw new Error("provider_usage_unknown")
   if (!input.last && input.maxOrdinal === null) {
     if (planSchemaRepair) throw new Error("plan_schema_repair_proof_invalid")
     return undefined
