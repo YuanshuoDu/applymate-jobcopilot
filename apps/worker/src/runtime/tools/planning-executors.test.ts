@@ -832,6 +832,30 @@ describe("agent.plan tool executor", () => {
     expect(tool.description).toContain("An active repair is not evidence of success")
   })
 
+  it("surfaces repair retry exhaustion through the safe code channel with bounded next-step guidance", async () => {
+    const { tool, commandPort } = setup()
+    const privateDetail = "owner-77 criterion private-location proof is stale"
+    vi.mocked(commandPort.appendAndSchedule).mockRejectedValue(Object.assign(new Error(privateDetail), {
+      code: "task_graph_repair_retry_exhausted", targetTaskId: "owner-task-77", criterionId: "private-location",
+    }))
+
+    const error = await tool.execute(context(), proposal).then(() => undefined, failure => failure)
+    expect(error).toMatchObject({
+      code: "task_graph_repair_retry_exhausted",
+      message: "TaskGraph proposal could not be durably scheduled",
+      safeOutput: { code: "task_graph_repair_retry_exhausted" },
+    })
+    expect(JSON.stringify(error)).not.toContain(privateDetail)
+    expect(JSON.stringify(error)).not.toContain("owner-task-77")
+    expect(JSON.stringify(error)).not.toContain("private-location")
+    expect(commandPort.appendAndScheduleWithReconciliation).toHaveBeenCalledTimes(1)
+    expect(tool.description).toContain("After one failed repair, allow at most one retry of the same original target and unresolved criterion, subject to current capacity, permissions, and validation")
+    expect(tool.description).toContain("After two failed repairs, only a consumed newer user steer/follow_up or newly verified relevant dependency evidence permits another attempt")
+    expect(tool.description).toContain("renaming or rewording is not progress, and a retry is not verification success")
+    expect(tool.description).toContain("If agent.plan returns task_graph_repair_retry_exhausted, do not repeat that proposal")
+    expect(tool.description).toContain("Use newly verified relevant evidence, work on an independent unresolved criterion, or report the blocker; exhaustion is not success")
+  })
+
   it("gives the model accurate branch-replanning and current-capacity guidance", () => {
     const { tool } = setup()
     const description = tool.description

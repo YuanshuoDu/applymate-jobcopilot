@@ -5,7 +5,7 @@ import { taskGraphNodeCapacity, type TaskGraphNodeCapacity } from "../planning/t
 import { TASK_GRAPH_RESULT_PROJECTION_SCHEMA, taskGraphVerificationReportMatchesStatus, type TaskGraphCurrentNode } from "../subagents/task-graph-command-port.js"
 import { projectTaskGraphStructuredFailureCategory } from "../subagents/task-graph-structured-failure-category.js"
 import { currentTaskGraphRepairRecovery, type TaskGraphRecoveryDetail, type TaskGraphRecoverySummary } from "./completion-recovery-context.js"
-
+import { buildSteeredScoutReplanInstruction, type SteeredScoutVisibleNode } from "./steered-scout-replan-hint.js"
 const RECOVERY_PREFIX = "system:completion-recovery:task-graph:"
 const CURRENT_GRAPH_ID = "observation:task-graph-current"
 const MAX_NODES = 16
@@ -18,8 +18,7 @@ const UNRESOLVED_RECEIPT_EVIDENCE = new Set(["invalid_receipt", "invalid_report"
 const EXECUTION_FAILURE_CATEGORIES = new Set(["execution_setup_unavailable", "resume_state_unavailable", "structured_output_invalid", "execution_deadline_exceeded"])
 
 type Row = Record<string, unknown>
-type CurrentGraph = Readonly<{ revision: number; nodes: readonly TaskGraphCurrentNode[]; mayPlan: boolean }>
-
+type CurrentGraph = Readonly<{ revision: number; nodes: readonly SteeredScoutVisibleNode[]; capacity?: TaskGraphNodeCapacity }>
 function record(value: unknown, required: readonly string[], optional: readonly string[] = []): Row | undefined {
   try {
     if (!value || typeof value !== "object" || Array.isArray(value)) return undefined
@@ -67,7 +66,7 @@ function canonicalResumeFailureReport(templateId: string, metadata: NonNullable<
       && criterion.status === "unverified" && criterion.reasonCode === "result_invalid")
 }
 
-function parseNode(value: unknown, rootTaskId: string): TaskGraphCurrentNode | undefined {
+function parseNode(value: unknown, rootTaskId: string): SteeredScoutVisibleNode | undefined {
   const row = record(value, ["dependsOn", "failureReason", "goal", "key", "readiness", "resultProjection", "resultSummary", "status", "successCriteria", "taskId", "templateId"],
     ["discoveryAttemptHealth", "discoveryQueryFootprint", "executionFailureCategory", "native", "nativeResult", "repairOf", "repairReceipt", "structuredOutputFailureCategory", "verification", "verificationCriterionIds", "verificationReport"])
   if (!row || !boundedText(row.key, 128) || !boundedText(row.taskId, 128) || !boundedText(row.templateId, 128)
@@ -104,16 +103,14 @@ function parseNode(value: unknown, rootTaskId: string): TaskGraphCurrentNode | u
     key: row.key, taskId: row.taskId, templateId: row.templateId, goal: row.goal, successCriteria, dependsOn,
     status: row.status as TaskGraphCurrentNode["status"], readiness: row.readiness as TaskGraphCurrentNode["readiness"],
     resultSummary: null, failureReason: null, ...verification,
+    hasNative: Object.hasOwn(row, "native") || Object.hasOwn(row, "nativeResult"),
   }
 }
 
 function parsedCapacity(value: unknown, nodes: readonly TaskGraphCurrentNode[]): TaskGraphNodeCapacity | undefined {
   const row = record(value, ["maxNodes", "nodeCount", "ordinaryRemaining", "remaining", "repairRecorded", "reserveActive"])
-  const expected = taskGraphNodeCapacity({
-    nodeCount: nodes.length,
-    hasTypedVerification: nodes.some(node => node.verificationCriterionIds !== undefined),
-    repairRecorded: nodes.some(node => node.repairOf !== undefined),
-  })
+  const expected = taskGraphNodeCapacity({ nodeCount: nodes.length, hasTypedVerification: nodes.some(node => node.verificationCriterionIds !== undefined),
+    repairRecorded: nodes.some(node => node.repairOf !== undefined) })
   return row && expected && row.nodeCount === expected.nodeCount && row.maxNodes === expected.maxNodes
     && row.remaining === expected.remaining && row.ordinaryRemaining === expected.ordinaryRemaining
     && row.repairRecorded === expected.repairRecorded && row.reserveActive === expected.reserveActive ? expected : undefined
@@ -128,12 +125,9 @@ function currentGraph(context: StepContext, rootTaskId: string, revision: number
   if (!graph || graph.kind !== "task_graph_current" || graph.revision !== revision || !Number.isSafeInteger(graph.revision)) return undefined
   const rows = array(graph.nodes, MAX_NODES)
   if (!rows) return undefined
-  const parsed = rows.map(row => parseNode(row, rootTaskId))
-  if (!parsed.every(node => node !== undefined) || !validateTaskGraphCurrentVerificationGraph(parsed)) return undefined
-  const hasCapacity = Object.hasOwn(graph, "nodeCapacity")
-  const capacity = hasCapacity ? parsedCapacity(graph.nodeCapacity, parsed) : undefined
-  return { revision, nodes: parsed, mayPlan: Boolean(capacity && capacity.remaining > 0
-    && (capacity.ordinaryRemaining > 0 || capacity.reserveActive)) }
+  const parsed = rows.map(row => parseNode(row, rootTaskId)).filter((node): node is SteeredScoutVisibleNode => node !== undefined)
+  if (parsed.length !== rows.length || !validateTaskGraphCurrentVerificationGraph(parsed)) return undefined
+  return { revision, nodes: parsed, capacity: Object.hasOwn(graph, "nodeCapacity") ? parsedCapacity(graph.nodeCapacity, parsed) : undefined }
 }
 
 function visibleTools(tools: readonly unknown[]): ReadonlySet<string> {
@@ -197,21 +191,27 @@ function matchDetails(summary: TaskGraphRecoverySummary, graph: CurrentGraph, ro
 }
 
 /** Builds fixed next-action guidance only from the current typed denial and its matching graph. */
-export function buildTaskGraphRecoveryInstruction(
-  context: StepContext, tools: readonly unknown[], rootTaskId: string, missingReceiptOnly = false,
-): ModelMessage | null {
+export function buildTaskGraphRecoveryInstruction(context: StepContext, tools: readonly unknown[], rootTaskId: string,
+  missingReceiptOnlyOrSteeredScoutOwnerId: boolean | string = false): ModelMessage | null {
   try {
     const recovery = marker(context), revision = context.taskGraphRevision
     if (!recovery || !Number.isSafeInteger(revision) || revision !== recovery.revision || !boundedText(rootTaskId, 128)) return null
     const graph = currentGraph(context, rootTaskId, revision as number)
-    const matches = graph && matchDetails(recovery.summary, graph, rootTaskId)
-    if (!graph || !matches || (missingReceiptOnly && (matches.omitted || matches.items.length !== 1
+    if (!graph) return null
+    const names = visibleTools(tools), capacity = graph.capacity
+    const missingReceiptOnly = missingReceiptOnlyOrSteeredScoutOwnerId === true
+    const steeredScoutOwnerId = typeof missingReceiptOnlyOrSteeredScoutOwnerId === "string" ? missingReceiptOnlyOrSteeredScoutOwnerId : undefined
+    const instruction = steeredScoutOwnerId && recovery.summary.issue === "result_applicability" && names.has("agent.plan")
+      ? buildSteeredScoutReplanInstruction(context, steeredScoutOwnerId, rootTaskId, graph.nodes, tools, capacity?.ordinaryRemaining ?? 0) : null
+    if (instruction) return instruction
+    const matches = matchDetails(recovery.summary, graph, rootTaskId)
+    if (!matches || (missingReceiptOnly && (matches.omitted || matches.items.length !== 1
       || matches.items.some(({ node, repairs, hasPassedRepair }) => !hasPassedRepair || node.repairOf || repairs.length > 0)))) return null
     const details = matches.items, omitted = matches.omitted
-    const names = visibleTools(tools)
     const unclearReceipt = recovery.summary.issue === "repair_receipt" && details.some(({ detail, repairs }) =>
       repairs.length > 1 || (detail.repairState !== undefined && UNRESOLVED_RECEIPT_EVIDENCE.has(detail.repairState)))
-    const mayPlan = names.has("agent.plan") && graph.mayPlan && !unclearReceipt
+    const mayPlan = names.has("agent.plan") && Boolean(capacity && capacity.remaining > 0
+      && (capacity.ordinaryRemaining > 0 || capacity.reserveActive)) && !unclearReceipt
     const lines = [
       "The current owner-read TaskGraph denial is advisory feedback, not PASS, permission, approval, or completion. Keep the complete original task, accepted current user instructions, and success criteria authoritative; only current graph reports and current evidence can change the decision.",
     ]
