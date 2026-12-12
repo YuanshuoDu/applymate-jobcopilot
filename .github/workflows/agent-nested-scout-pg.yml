@@ -65,6 +65,8 @@ jobs:
           test "$AGENT_TURN_REDIS_TEST_DISPOSABLE" = "true"
           test "$AGENT_TURN_REDIS_TEST_URL" = "redis://127.0.0.1:6379/15"
           test "$REDIS_URL" = "$AGENT_TURN_REDIS_TEST_URL"
+      - name: Prepare disposable Root Wait roles before migrations
+        run: pnpm --filter @jobcopilot/worker exec node ../../.github/scripts/prepare-root-budget-wait-db-roles.mjs
       - name: Apply existing migrations
         run: pnpm --filter @jobcopilot/web exec prisma migrate deploy --schema prisma/schema.prisma
       - name: Generate Prisma client

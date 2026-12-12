@@ -2,15 +2,22 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 import { rootBudgetWaitCandidateStepId } from "../subagents/root-budget-wait-protocol.js"
 import { readRootContinuationLedger, rootBudgetAllTerminalEvaluationStepId } from "./turn-engine-root-continuation-ledger.js"
 
-const waitState = vi.hoisted(() => ({ validate: true, bound: true }))
+const waitState = vi.hoisted(() => ({ validate: true, bound: true, lockedWait: null as Record<string, unknown> | null,
+  lockScopes: [] as Array<Record<string, unknown>>, calls: [] as string[] }))
 const terminalResults = { schemaVersion: "agent-harness.v2.root-terminal-results.v1", graphRevision: 1,
   nodes: [{ slot: 0, key: "child-1", status: "completed" }] }
 vi.mock("./turn-engine-root-terminal-result-projection.js", () => ({
   readRootAllTerminalResultProjection: vi.fn(async () => terminalResults),
 }))
 vi.mock("../subagents/root-budget-wait-db.js", () => ({
-  validateRootBudgetWaitAnchor: async () => waitState.validate,
-  hasExactRootBudgetWaitBinding: async () => waitState.bound,
+  lockRootBudgetWaitScope: async (_client: unknown, scope: Record<string, unknown>) => {
+    waitState.calls.push("scope")
+    waitState.lockScopes.push(scope)
+    return { wait: waitState.lockedWait }
+  },
+  rootBudgetWaitText: (value: unknown) => typeof value === "string" && value.length > 0 && value.trim() === value && value.length <= 256,
+  validateRootBudgetWaitAnchor: async () => { waitState.calls.push("anchor"); return waitState.validate },
+  hasExactRootBudgetWaitBinding: async () => { waitState.calls.push("binding"); return waitState.bound },
   outcomeFromRootBudgetWaitRow: () => ({}),
 }))
 
@@ -24,9 +31,17 @@ const baseWait = () => ({ id: "wait-1", userId: owner.userId, sessionId: owner.s
   waitStepAttempt: 1, waitStepOrdinal: 1, waitStepStatus: "waiting_for_dependency" })
 
 function client(options: { wait?: Record<string, unknown>; candidate?: Record<string, unknown>; binding?: boolean; evaluation?: Record<string, unknown> } = {}) {
+  waitState.lockedWait = options.wait ?? null
+  waitState.lockScopes = []
+  waitState.calls = []
   const query = vi.fn(async (sql: string, values?: readonly unknown[]) => {
     if (sql.includes('FROM "agent_root_budget_waits" AS wait')) return { rows: options.wait ? [options.wait] : [] }
     if (sql.includes('FROM "agent_root_budget_wait_bindings"')) return { rows: options.binding ? [{ waitId: "wait-1" }] : [] }
+    if (sql.includes('FROM "agent_steps"') && String(values?.[0]) === String(options.wait?.stepId)) {
+      const stepStatus = options.wait?.status === "waiting" ? "waiting_for_dependency"
+        : options.wait?.status === "interrupted" || options.wait?.status === "closed" ? "interrupted" : "completed"
+      return { rows: [{ id: options.wait?.stepId, taskId: owner.rootTaskId, attempt: 1, ordinal: 1, status: stepStatus }] }
+    }
     if (sql.includes('FROM "agent_steps"') && String(values?.[0]).startsWith("root-budget-wake:")) return { rows: options.candidate ? [options.candidate] : [] }
     if (sql.includes('FROM "agent_steps"') && String(values?.[0]).startsWith("root-budget-evaluate:")) return { rows: options.evaluation ? [options.evaluation] : [] }
     if (sql.includes('FROM "agent_events"') && String(values?.[3]).includes("root-budget-evaluate:")) {
@@ -63,8 +78,21 @@ describe("durable Root continuation reservation ledger", () => {
       .resolves.toEqual({ remaining: 0, phase: "wake_candidate", waitId: "wait-1", stepId: candidateId })
     const boundWait = { ...ready, consumedAt: new Date() }
     waitState.bound = true
-    await expect(readRootContinuationLedger(client({ wait: boundWait, candidate: { ...candidate, status: "streaming" }, binding: true }) as never, ledgerInput(0)))
+    const boundClient = client({ wait: boundWait, candidate: { ...candidate, status: "streaming" }, binding: true })
+    await expect(readRootContinuationLedger(boundClient as never, ledgerInput(0)))
       .resolves.toMatchObject({ remaining: 0, phase: "wake_candidate", waitId: "wait-1", stepId: candidateId })
+    expect(waitState.lockScopes).toEqual([{ userId: owner.userId, sessionId: owner.sessionId, waitId: "wait-1" }])
+    expect(waitState.calls.indexOf("scope")).toBeLessThan(waitState.calls.indexOf("anchor"))
+    expect(waitState.calls.indexOf("anchor")).toBeLessThan(waitState.calls.indexOf("binding"))
+  })
+
+  it("fails closed when the locked Wait belongs to another Turn", async () => {
+    const wait = { ...baseWait(), status: "ready", result: { status: "ready" } }
+    const ledgerClient = client({ wait })
+    waitState.lockedWait = { ...wait, turnId: "foreign-turn" }
+    await expect(readRootContinuationLedger(ledgerClient as never, ledgerInput(0)))
+      .rejects.toThrow("root_step_budget_history_invalid")
+    expect(waitState.calls).toEqual(["scope"])
   })
 
   it("reserves one evaluation slot for a non-empty fully terminal child family", async () => {
