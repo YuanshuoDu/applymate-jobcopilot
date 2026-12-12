@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest"
+import { readFile } from "node:fs/promises"
 
 const gateMatcher = vi.hoisted(() => ({ disposition: "pending" as "pending" | "matched" | "stale" | null, calls: [] as unknown[][] }))
 vi.mock("./scheduled-gate-wait-match.js", () => ({
@@ -19,10 +20,10 @@ const context = { databaseName: "agent-test", backendPid: 1234, transactionId: "
 const wait = { id: "wait-a", status: "waiting", deadlineAt: new Date("2026-12-11T10:00:30.000Z"), matchedTaskIds: [] }
 
 function fixture(created: unknown = { rows: [wait] }, promoted = true) {
-  const query = vi.fn(async (sql: string) => {
+  const query = vi.fn(async (sql: string, _values?: unknown[]) => {
     if (["BEGIN", "BEGIN ISOLATION LEVEL REPEATABLE READ", "COMMIT", "ROLLBACK"].includes(sql) || sql.startsWith("SET LOCAL search_path")) return { rows: [] }
     if (sql.includes("pg_current_xact_id")) return { rows: [context] }
-    if (sql.includes("agent_durable_wait_create_scheduled_gate_ready_v1")) return { rows: [{ ready: promoted }] }
+    if (sql.includes("agent_durable_wait_create_scheduled_gate_ready_v2")) return { rows: [{ ready: promoted }] }
     if (sql.includes("agent_durable_wait_create_v1")) return created
     throw new Error("unexpected_query")
   })
@@ -53,7 +54,7 @@ describe("durable Wait create capability", () => {
     const test = fixture()
     const result = await createPgDurableWaitCreateCapability({ pool: test.pool as never, lease, key: Buffer.alloc(32, 7) })(gateRequest, gate)
     expect(result).toMatchObject({ status: "ready", matchedTaskIds: [gate.gateTaskId] })
-    expect(test.query.mock.calls.filter(([sql]) => sql.includes("agent_durable_wait_create_scheduled_gate_ready_v1"))).toHaveLength(1)
+    expect(test.query.mock.calls.filter(([sql]) => sql.includes("agent_durable_wait_create_scheduled_gate_ready_v2"))).toHaveLength(1)
   })
 
   it("rolls back stale, unavailable, malformed and unpromotable Gate evidence", async () => {
@@ -119,5 +120,12 @@ describe("durable Wait create capability", () => {
     await expect(createPgDurableWaitCreateCapability({ pool: test.pool as never, lease, key: Buffer.alloc(32, 7) })(request))
       .rejects.toMatchObject({ name: "DurableWaitCreateCapabilityError", message: "Durable Wait creation capability was unavailable" })
     expect(test.query).toHaveBeenCalledWith("ROLLBACK")
+  })
+
+  it("uses PostgreSQL-supported JSONB object key counts in the versioned transition", async () => {
+    const sql = await readFile(new URL("../../../../../apps/web/prisma/rls/durable-wait-create-scheduled-gate-transition.sql", import.meta.url), "utf8")
+    expect(sql).not.toContain("jsonb_object_length")
+    expect(sql.match(/SELECT count\(\*\) FROM jsonb_object_keys\(/g)).toHaveLength(4)
+    expect(sql).toContain("agent_durable_wait_create_scheduled_gate_ready_v2(text)")
   })
 })

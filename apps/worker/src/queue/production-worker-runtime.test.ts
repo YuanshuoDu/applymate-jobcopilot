@@ -194,7 +194,7 @@ describe("production Worker runtime composition", () => {
       canonicalAutomationEnabled: false, turnBoundaryCompactionEnabled: false,
     }, startAgentRunWorker: vi.fn() }, fixture.resolvedDependencies)
     expect(waitCreateConfig.createPool).not.toHaveBeenCalled()
-    expect(fixture.resolvedDependencies.createCanonicalTurnRuntime.mock.calls[0]?.[1]).not.toHaveProperty("durableWaitCreateCapability")
+    expect(vi.mocked(fixture.resolvedDependencies.createCanonicalTurnRuntime).mock.calls[0]?.[1]).not.toHaveProperty("durableWaitCreateCapability")
     await started.close()
   })
 
@@ -208,7 +208,7 @@ describe("production Worker runtime composition", () => {
       canonicalAutomationEnabled: false, turnBoundaryCompactionEnabled: false,
     }, startAgentRunWorker: vi.fn() }, fixture.resolvedDependencies)
     expect(waitCreateConfig.assertPools).toHaveBeenCalledWith({ workerPool: fixture.pool, capabilityPool })
-    expect(fixture.resolvedDependencies.createCanonicalTurnRuntime.mock.calls[0]?.[1]).toHaveProperty("durableWaitCreateCapability", { pool: capabilityPool, key })
+    expect(vi.mocked(fixture.resolvedDependencies.createCanonicalTurnRuntime).mock.calls[0]?.[1]).toHaveProperty("durableWaitCreateCapability", { pool: capabilityPool, key })
     await started.close()
     expect(fixture.lifecycleOrder.slice(-3)).toEqual(["handoff:close", "bootstrap:close", "wait-capability:close"])
     expect(capabilityPool.end).toHaveBeenCalledOnce()

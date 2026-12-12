@@ -224,25 +224,4 @@ END $$;
 ALTER FUNCTION public.agent_durable_wait_create_scheduled_gate_step_v1(text,text) OWNER TO applymate_durable_wait_create_owner;
 REVOKE ALL ON FUNCTION public.agent_durable_wait_create_scheduled_gate_step_v1(text,text) FROM PUBLIC;
 
-CREATE OR REPLACE FUNCTION public.agent_durable_wait_create_scheduled_gate_ready_v1(p_wait text) RETURNS boolean
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
-DECLARE scope jsonb; changed integer;
-BEGIN
-  scope := public.agent_durable_wait_create_scope_v1();
-  IF scope IS NULL OR scope->>'gateTaskId' IS NULL OR scope->>'parentTaskId' IS DISTINCT FROM scope->>'rootTaskId'
-    OR jsonb_typeof(scope->'requestAttemptCount') <> 'number' THEN RETURN false; END IF;
-  UPDATE public.agent_wait_conditions AS wait SET "status" = 'ready', "matchedTaskIds" = jsonb_build_array(scope->>'gateTaskId'),
-    "resolvedAt" = COALESCE(wait."resolvedAt", statement_timestamp() AT TIME ZONE 'UTC'), "updatedAt" = statement_timestamp() AT TIME ZONE 'UTC'
-  WHERE wait."id" = p_wait AND wait."userId" = scope->>'userId' AND wait."sessionId" = scope->>'sessionId'
-    AND wait."turnId" = scope->>'turnId' AND wait."parentTaskId" = scope->>'parentTaskId' AND wait."stepId" = scope->>'stepId'
-    AND wait."targetTaskIds" = jsonb_build_array(scope->>'gateTaskId') AND wait."mode" = 'any' AND wait."status" = 'waiting'
-    AND wait."matchedTaskIds" = '[]'::jsonb AND wait."deadlineAt" > statement_timestamp() AT TIME ZONE 'UTC'
-    AND wait."result"->'request'->'scheduledGate' = jsonb_build_object('gateTaskId', scope->>'gateTaskId',
-      'requestAttemptCount', (scope->>'requestAttemptCount')::bigint);
-  GET DIAGNOSTICS changed = ROW_COUNT;
-  RETURN changed = 1;
-END $$;
-ALTER FUNCTION public.agent_durable_wait_create_scheduled_gate_ready_v1(text) OWNER TO applymate_durable_wait_create_owner;
-REVOKE ALL ON FUNCTION public.agent_durable_wait_create_scheduled_gate_ready_v1(text) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION public.agent_durable_wait_create_scheduled_gate_ready_v1(text) TO applymate_durable_wait_create;
 COMMIT;

@@ -1203,6 +1203,9 @@ async function runReviewedCompletedFillStopOrder(order: "stop-first" | "grant-fi
     const intent = { applicationTaskId: intentApplicationTaskId, userId: intentUserId, jobId: intentJobId,
       sessionId: intentSessionId, fillTurnId: intentFillTurnId, receiptId: intentReceiptId,
       constraintHash: intentConstraintHash, workerTaskId: intentWorkerTaskId, submitPayload }
+    const identity = Object.freeze({ applicationTaskId: intentApplicationTaskId, userId: intentUserId, jobId: intentJobId,
+      sessionId: intentSessionId, fillTurnId: intentFillTurnId, receiptId: intentReceiptId,
+      constraintHash: intentConstraintHash, workerTaskId: intentWorkerTaskId })
     if (await completedFillQueue.isPaused() !== true) throw new Error("completed_fill_private_queue_not_held")
     const queuedBeforePublish = await completedFillQueue.getJobs(["waiting", "active", "delayed", "paused", "waiting-children", "prioritized"], 0, -1)
     if (queuedBeforePublish.length !== 0) throw new Error("completed_fill_private_queue_not_empty_for_scope")

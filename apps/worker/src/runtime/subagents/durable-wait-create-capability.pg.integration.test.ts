@@ -20,13 +20,17 @@ import type { SubagentLease } from "./types.js"
 const CI_URL = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci"
 const LOCAL_URL = "postgresql://postgres:postgres@127.0.0.1:55439/durable_wait_schema_20261211"
 function testUrl(): string | null {
-  if (process.env.CI !== "true" && process.env.AGENT_RUNTIME_PG_TEST_REQUIRED !== "true") return null
+  if (process.env.AGENT_RUNTIME_PG_TEST_REQUIRED !== "true") return null
   const expected = process.env.CI === "true" ? CI_URL : LOCAL_URL
   if (process.env.AGENT_RUNTIME_PG_TEST_URL !== expected || process.env.DATABASE_URL !== expected
     || process.env.AGENT_RUNTIME_PG_TEST_DISPOSABLE !== "true" || process.env.AGENT_RUNTIME_PG_TEST_REQUIRED !== "true") {
     throw new Error("Durable Wait PostgreSQL acceptance requires the exact disposable database")
   }
   return expected
+}
+function requiredDatabaseUrl(): string {
+  if (!databaseUrl) throw new Error("Durable Wait PostgreSQL acceptance requires the exact disposable database")
+  return databaseUrl
 }
 const databaseUrl = testUrl(), describePg = databaseUrl ? describe : describe.skip
 const suffix = randomUUID().replaceAll("-", "")
@@ -35,7 +39,7 @@ const ids = { user: `wait-user-${suffix}`, session: `wait-session-${suffix}`, tu
 const roles = { worker: `wait_worker_${suffix}`, candidate: `wait_candidate_${suffix}`, capability: `wait_cap_${suffix}` }
 const key = randomBytes(32)
 let admin: Pool | undefined, worker: Pool | undefined, candidate: Pool | undefined, capability: Pool | undefined
-let ddlSql: string | undefined, gateReadSql: string | undefined
+let ddlSql: string | undefined, gateReadSql: string | undefined, gateTransitionSql: string | undefined
 let fixtureCreated = false
 const scheduledRedisUrl = "redis://127.0.0.1:6379/15"
 const lease: TurnLease = { userId: ids.user, sessionId: ids.session, turnId: ids.turn, ownerId: `wait-owner-${suffix}`,
@@ -159,11 +163,13 @@ async function attemptOwnerEscalation(pool: Pool): Promise<OwnerEscalationEviden
 
 describePg("durable Wait create capability on the migrated PostgreSQL schema", () => {
   beforeAll(async () => {
-    admin = new Pool({ connectionString: databaseUrl, max: 4 })
+    admin = new Pool({ connectionString: requiredDatabaseUrl(), max: 4 })
     ddlSql = await readFile(new URL("../../../../../apps/web/prisma/rls/durable-wait-create-capability.sql", import.meta.url), "utf8")
     gateReadSql = await readFile(new URL("../../../../../apps/web/prisma/rls/durable-wait-create-scheduled-gate-read.sql", import.meta.url), "utf8")
+    gateTransitionSql = await readFile(new URL("../../../../../apps/web/prisma/rls/durable-wait-create-scheduled-gate-transition.sql", import.meta.url), "utf8")
     await admin.query(ddlSql)
     await admin.query(gateReadSql)
+    await admin.query(gateTransitionSql)
     await admin.query(`DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname='applymate_candidate')
       THEN CREATE ROLE applymate_candidate NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS; END IF; END $$`)
     await admin.query(`INSERT INTO public.agent_durable_wait_create_key_v1 ("keyId","keyMaterial","notBefore","notAfter")
@@ -295,7 +301,7 @@ describePg("durable Wait create capability on the migrated PostgreSQL schema", (
     expect(untouched.rows[0]?.count === 0).toBe(true)
   }, 15_000)
 
-  it("matches and promotes the real Scheduled Gate only from root-scoped events", async () => {
+  it("matches and promotes the real Scheduled Gate through the versioned PostgreSQL transition", async () => {
     const savedEnv = new Map(["DATABASE_URL", "AGENT_WEB_URL", "AGENT_WORKER_SECRET", "REDIS_URL",
       "AGENT_TURN_REDIS_TEST_URL", "AGENT_TURN_REDIS_TEST_DISPOSABLE", "RUN_AGENT_TURN_REDIS_INTEGRATION"]
       .map(name => [name, process.env[name]] as const))
@@ -395,6 +401,22 @@ describePg("durable Wait create capability on the migrated PostgreSQL schema", (
       const pendingRows = await admin!.query<{ status: string; matchedTaskIds: string[] }>(`SELECT "status", "matchedTaskIds"
         FROM "agent_wait_conditions" WHERE "idempotencyKey"=$1`, [gateRequest.idempotencyKey])
       expect(pendingRows.rows).toEqual([{ status: "waiting", matchedTaskIds: [] }])
+      const pendingTransition = await capability!.connect()
+      try {
+        await pendingTransition.query("BEGIN")
+        const proof = await sign(pendingTransition, gateRequest, fixture.turnLease, new Date(), gate)
+        if (!await invoke(pendingTransition, proof)) throw new Error("wait_gate_pending_replay_unavailable")
+        const premature = await pendingTransition.query<{ ready: boolean }>(
+          "SELECT public.agent_durable_wait_create_scheduled_gate_ready_v2($1) AS ready", [pending.waitId])
+        await pendingTransition.query("COMMIT")
+        expect(premature.rows[0]?.ready).toBe(false)
+      } catch (error: unknown) {
+        await pendingTransition.query("ROLLBACK").catch(() => undefined)
+        throw error
+      } finally { pendingTransition.release() }
+      const stillWaiting = await admin!.query<{ status: string; matchedTaskIds: string[] }>(`SELECT "status", "matchedTaskIds"
+        FROM "agent_wait_conditions" WHERE "id"=$1`, [pending.waitId])
+      expect(stillWaiting.rows).toEqual([{ status: "waiting", matchedTaskIds: [] }])
       const taskStore = new PgSubagentTaskStore(admin as never), gateTask = await taskStore.get(gateTaskId, fixture.ids.sessionId)
       if (!gateTask) throw new Error("wait_gate_task_missing")
       const ownerId = `wait-gate-child-${suffix}`
@@ -447,7 +469,7 @@ describePg("durable Wait create capability on the migrated PostgreSQL schema", (
       expect(await attemptOwnerEscalation(worker!)).toEqual({ keyRead: true, scopeForged: false, waitInserted: true })
       await expect(assertDurableWaitCreatePools({ workerPool: worker!, capabilityPool: capability! }))
         .rejects.toBeInstanceOf(DurableWaitCreateConfigError)
-      const migrationProbe = new Pool({ connectionString: databaseUrl, max: 1 })
+      const migrationProbe = new Pool({ connectionString: requiredDatabaseUrl(), max: 1 })
       try { await expect(migrationProbe.query(ddlSql!)).rejects.toThrow() } finally { await migrationProbe.end() }
     } finally { await admin!.query(`REVOKE applymate_durable_wait_create_owner FROM ${sqlIdentifier(roles.worker)}`) }
     expect(await attemptOwnerEscalation(worker!)).toEqual(noOwnerEscalation)
@@ -513,6 +535,26 @@ describePg("durable Wait create capability on the migrated PostgreSQL schema", (
       expect(await attemptOwnerEscalation(pool)).toEqual(noOwnerEscalation)
     }
   }, 10_000)
+
+  it("fails closed on the legacy transition and installs only the versioned Gate proof", async () => {
+    await admin!.query("DROP FUNCTION IF EXISTS public.agent_durable_wait_create_scheduled_gate_ready_v2(text)")
+    await admin!.query(`CREATE OR REPLACE FUNCTION public.agent_durable_wait_create_scheduled_gate_ready_v1(p_wait text) RETURNS boolean
+      LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog AS $$ SELECT true $$`)
+    await admin!.query("ALTER FUNCTION public.agent_durable_wait_create_scheduled_gate_ready_v1(text) OWNER TO applymate_durable_wait_create_owner")
+    await admin!.query("REVOKE ALL ON FUNCTION public.agent_durable_wait_create_scheduled_gate_ready_v1(text) FROM PUBLIC")
+    await admin!.query("GRANT EXECUTE ON FUNCTION public.agent_durable_wait_create_scheduled_gate_ready_v1(text) TO applymate_durable_wait_create")
+    await expect(assertDurableWaitCreatePools({ workerPool: worker!, capabilityPool: capability! }))
+      .rejects.toBeInstanceOf(DurableWaitCreateConfigError)
+
+    await admin!.query(gateTransitionSql!)
+    const versions = await admin!.query<{ legacyExecutable: boolean; currentExecutable: boolean; currentComment: string | null }>(`SELECT
+      has_function_privilege('applymate_durable_wait_create', to_regprocedure('public.agent_durable_wait_create_scheduled_gate_ready_v1(text)'), 'EXECUTE') AS "legacyExecutable",
+      has_function_privilege('applymate_durable_wait_create', to_regprocedure('public.agent_durable_wait_create_scheduled_gate_ready_v2(text)'), 'EXECUTE') AS "currentExecutable",
+      pg_catalog.obj_description(to_regprocedure('public.agent_durable_wait_create_scheduled_gate_ready_v2(text)'), 'pg_proc') AS "currentComment"`)
+    expect(versions.rows).toEqual([{ legacyExecutable: false, currentExecutable: true,
+      currentComment: "applymate.durable-wait-create.scheduled-gate-terminal-transition.v2" }])
+    await expect(assertDurableWaitCreatePools({ workerPool: worker!, capabilityPool: capability! })).resolves.toBeUndefined()
+  }, 15_000)
 
   afterAll(async () => {
     await Promise.all([worker?.end(), candidate?.end(), capability?.end()])

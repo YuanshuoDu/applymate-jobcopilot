@@ -99,7 +99,9 @@ describe("guarded completed Fill fixture Worker", () => {
     expect(fixture.ordinaryWorker.isRunning).toHaveBeenCalledTimes(5)
   })
 
-  it.each([
+  type GuardChange = Readonly<{ env?: boolean; ci?: boolean; unregistered?: boolean; ordinary?: boolean; unpaused?: boolean;
+    foreign?: boolean; active?: boolean; payload?: boolean; malformed?: boolean; legacyDestination?: boolean }>
+  const rejectedChanges: ReadonlyArray<readonly [string, GuardChange]> = [
     ["not disposable", { env: true }],
     ["not in CI", { ci: true }],
     ["unregistered private queue", { unregistered: true }],
@@ -110,7 +112,8 @@ describe("guarded completed Fill fixture Worker", () => {
     ["payload mismatch", { payload: true }],
     ["malformed private target", { malformed: true }],
     ["legacy destination", { legacyDestination: true }],
-  ])("fails closed for %s before constructing a consumer", async (_label, change) => {
+  ]
+  it.each(rejectedChanges)("fails closed for %s before constructing a consumer", async (_label, change) => {
     const fixture = setup()
     if (change.env) vi.stubEnv("DATABASE_URL", "postgresql://other.invalid/app")
     if (change.ci) vi.stubEnv("CI", "false")

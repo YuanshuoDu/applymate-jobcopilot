@@ -19,7 +19,7 @@ type Identity = Readonly<{ databaseName: string; databaseOid: string; serverAddr
   postmasterStartedAt: string; login: string; sessionLogin: string; elevated: boolean; functionInstalled: boolean; canExecute: boolean;
   capabilityMember: boolean; directCapabilityMember: boolean; capabilityAdmin: boolean; capabilityRoleSafe: boolean; tablesReady: boolean;
   directTableAccess: boolean; capabilitySchemaCreate: boolean; definerRoleSafe: boolean; gateReadReady: boolean }>
-type Pool = Pick<pg.Pool, "connect">
+type PoolConnectionSource = Pick<pg.Pool, "connect">
 
 export function resolveDurableWaitCreateConfig(env: NodeJS.ProcessEnv = process.env): DurableWaitCreateRuntimeConfig | undefined {
   const databaseUrl = env[DATABASE_URL], secret = env[KEY_HEX]
@@ -36,7 +36,7 @@ export function createDurableWaitCreatePool(config: DurableWaitCreateRuntimeConf
   return new Pool({ connectionString: config.databaseUrl, max: 1, connectionTimeoutMillis: 2_000 })
 }
 
-async function identity(pool: Pool): Promise<Identity> {
+async function identity(pool: PoolConnectionSource): Promise<Identity> {
   const client = await pool.connect()
   try {
     const result = await client.query<Identity>(`SELECT current_database() AS "databaseName",
@@ -74,7 +74,14 @@ async function identity(pool: Pool): Promise<Identity> {
           AND has_schema_privilege(current_user, read_ns.oid, 'USAGE')
           AND to_regprocedure('public.agent_durable_wait_create_scheduled_gate_request_valid_v1(jsonb)') IS NOT NULL
           AND to_regprocedure('public.agent_durable_wait_create_scheduled_gate_step_v1(text,text)') IS NOT NULL
-          AND has_function_privilege(current_user, to_regprocedure('public.agent_durable_wait_create_scheduled_gate_ready_v1(text)'), 'EXECUTE')
+          AND EXISTS (SELECT 1 FROM pg_catalog.pg_proc AS transition
+            WHERE transition.oid = to_regprocedure('public.agent_durable_wait_create_scheduled_gate_ready_v2(text)')
+              AND transition.proowner = owner.oid AND transition.prosecdef
+              AND transition.proconfig @> ARRAY['search_path=pg_catalog']
+              AND pg_catalog.obj_description(transition.oid, 'pg_proc') = 'applymate.durable-wait-create.scheduled-gate-terminal-transition.v2'
+              AND has_function_privilege(current_user, transition.oid, 'EXECUTE'))
+          AND NOT COALESCE(has_function_privilege(current_user,
+            to_regprocedure('public.agent_durable_wait_create_scheduled_gate_ready_v1(text)'), 'EXECUTE'), false)
           AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles AS other WHERE other.rolname <> owner.rolname AND NOT other.rolsuper
             AND has_schema_privilege(other.rolname, read_ns.oid, 'CREATE'))) AS "gateReadReady",
       (SELECT count(*) = ${RLS_TABLES.length} FROM unnest($2::text[]) AS table_name
@@ -98,7 +105,7 @@ function sameDatabase(left: Identity, right: Identity): boolean {
 }
 
 /** Proves the opt-in pool is a separate, restricted login to this same PostgreSQL database. */
-export async function assertDurableWaitCreatePools(input: { workerPool: Pool; capabilityPool: Pool }): Promise<void> {
+export async function assertDurableWaitCreatePools(input: { workerPool: PoolConnectionSource; capabilityPool: PoolConnectionSource }): Promise<void> {
   try {
     const [worker, capability] = await Promise.all([identity(input.workerPool), identity(input.capabilityPool)])
     const ok = sameDatabase(worker, capability) && worker.login !== capability.login && worker.sessionLogin === worker.login
