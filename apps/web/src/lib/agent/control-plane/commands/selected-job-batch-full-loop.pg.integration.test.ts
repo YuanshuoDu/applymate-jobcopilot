@@ -83,6 +83,23 @@ const fixturePath = resolve(workerCwd, "src/queue/selected-job-batch-full-loop.f
 const reviewedProofFixturePath = resolve(workerCwd, "src/queue/selected-job-batch-reviewed-proof.fixture.mjs")
 
 type Fixture = ChildProcess & { readonly lines: string[]; readonly errors: string[]; spawnFailed: boolean }
+const REVIEWED_PROOF_DIAGNOSTIC_MARKER = "BATCH_REVIEWED_PROOF_DIAGNOSTIC"
+const REVIEWED_PROOF_DIAGNOSTIC_OUTCOMES = ["proof_result", "child_exception"] as const
+const REVIEWED_PROOF_DIAGNOSTIC_STAGES = ["unknown", "service_guard", "input", "module_load", "connect", "begin", "source_fence",
+  "session_read", "turn_read", "owner_scope", "corrected_read", "initial_read", "stale_read", "rollback", "release", "pool_close", "complete"] as const
+type ReviewedProofDiagnostic = Readonly<{
+  outcome: typeof REVIEWED_PROOF_DIAGNOSTIC_OUTCOMES[number]
+  stage: typeof REVIEWED_PROOF_DIAGNOSTIC_STAGES[number]
+  proofReadsCompleted: boolean
+  corrected: boolean
+  initial: boolean
+  staleRevisionRejected: boolean
+  queryFailure: boolean
+}>
+type ReviewedProofRun = Readonly<{ ok: true; diagnostic: null } | { ok: false; diagnostic: ReviewedProofDiagnostic | Readonly<{
+  outcome: "timeout" | "spawn_error" | "invalid_output"; stage: "unknown"; proofReadsCompleted: false
+  corrected: false; initial: false; staleRevisionRejected: false; queryFailure: false
+}> }>
 let worker: Fixture | undefined
 let connected = false
 let routeDb: PrismaClient | undefined
@@ -150,6 +167,24 @@ async function waitForExit(child: Fixture, timeoutMs: number): Promise<boolean> 
   })
 }
 
+function waitForChildClose(child: ChildProcess, timeoutMs: number, hasClosed: () => boolean): Promise<boolean> {
+  if (hasClosed()) return Promise.resolve(true)
+  return new Promise(resolveClose => {
+    let settled = false
+    const finish = (closed: boolean) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      child.off("close", onClose)
+      resolveClose(closed)
+    }
+    const onClose = () => finish(true)
+    const timer = setTimeout(() => finish(hasClosed()), timeoutMs)
+    child.once("close", onClose)
+    if (hasClosed()) finish(true)
+  })
+}
+
 async function stopWorker(child: Fixture | undefined): Promise<void> {
   if (!child || childEnded(child)) return
   child.stdin?.write("shutdown\n")
@@ -159,7 +194,30 @@ async function stopWorker(child: Fixture | undefined): Promise<void> {
   }
 }
 
-async function runReviewedProofFixture(input: unknown): Promise<boolean> {
+function decodeReviewedProofDiagnostic(line: string): ReviewedProofDiagnostic | null {
+  const fields = line.split(" ")
+  if (fields.length !== 8 || fields[0] !== REVIEWED_PROOF_DIAGNOSTIC_MARKER
+    || !REVIEWED_PROOF_DIAGNOSTIC_OUTCOMES.includes(fields[1] as typeof REVIEWED_PROOF_DIAGNOSTIC_OUTCOMES[number])
+    || !REVIEWED_PROOF_DIAGNOSTIC_STAGES.includes(fields[2] as typeof REVIEWED_PROOF_DIAGNOSTIC_STAGES[number])
+    || fields.slice(3).some(value => value !== "true" && value !== "false")
+    || fields[1] === "proof_result" && fields[2] === "unknown") return null
+  const [outcome, stage, proofReadsCompleted, corrected, initial, staleRevisionRejected, queryFailure] = fields.slice(1)
+  return { outcome: outcome as ReviewedProofDiagnostic["outcome"], stage: stage as ReviewedProofDiagnostic["stage"],
+    proofReadsCompleted: proofReadsCompleted === "true", corrected: corrected === "true", initial: initial === "true",
+    staleRevisionRejected: staleRevisionRejected === "true", queryFailure: queryFailure === "true" }
+}
+
+function reviewedProofRunFailure(outcome: "timeout" | "spawn_error" | "invalid_output"): ReviewedProofRun {
+  return { ok: false, diagnostic: { outcome, stage: "unknown", proofReadsCompleted: false,
+    corrected: false, initial: false, staleRevisionRejected: false, queryFailure: false } }
+}
+
+function reviewedProofChildException(): ReviewedProofRun {
+  return { ok: false, diagnostic: { outcome: "child_exception", stage: "unknown", proofReadsCompleted: false,
+    corrected: false, initial: false, staleRevisionRejected: false, queryFailure: false } }
+}
+
+async function runReviewedProofFixture(input: unknown): Promise<ReviewedProofRun> {
   const child = spawn(process.execPath, ["--import", "tsx", reviewedProofFixturePath], {
     cwd: workerCwd,
     env: { ...process.env, CI: "true", DATABASE_URL: databaseUrl!, AGENT_RUNTIME_PG_TEST_URL: databaseUrl!,
@@ -167,11 +225,21 @@ async function runReviewedProofFixture(input: unknown): Promise<boolean> {
       AGENT_RUNTIME_PG_TEST_REQUIRED: "true", AGENT_TURN_REDIS_TEST_DISPOSABLE: "true",
       RUN_AGENT_TURN_REDIS_INTEGRATION: "1", SELECTED_JOB_BATCH_FULL_LOOP_USER_ID: userId },
     stdio: ["pipe", "pipe", "pipe"],
-  }) as Fixture
-  Object.defineProperties(child, { lines: { value: [] }, errors: { value: [] }, spawnFailed: { value: false, writable: true } })
-  let pending = "", resultCount = 0, unexpectedOutput = false
-  child.on("error", () => { child.spawnFailed = true })
-  child.stdin?.on("error", () => { child.spawnFailed = true })
+  })
+  let pending = "", successCount = 0, unexpectedOutput = false
+  const diagnostics: ReviewedProofDiagnostic[] = []
+  let spawnError = false, inputWriteError = false, childClosed = false
+  const consumeLine = (line: string) => {
+    if (line === "BATCH_REVIEWED_PROOF_RESULT true true true") successCount++
+    else {
+      const decoded = decodeReviewedProofDiagnostic(line)
+      if (decoded) diagnostics.push(decoded)
+      else unexpectedOutput = true
+    }
+  }
+  child.on("error", () => { spawnError = true })
+  child.once("close", () => { childClosed = true })
+  child.stdin?.on("error", () => { inputWriteError = true })
   child.stderr?.resume()
   child.stdout?.setEncoding("utf8")
   child.stdout?.on("data", chunk => {
@@ -179,20 +247,40 @@ async function runReviewedProofFixture(input: unknown): Promise<boolean> {
     if (pending.length > 256) { pending = ""; unexpectedOutput = true; return }
     const parts = pending.split("\n")
     pending = parts.pop() ?? ""
-    for (const line of parts.map(value => value.trim()).filter(Boolean)) {
-      if (line === "BATCH_REVIEWED_PROOF_RESULT true true true") resultCount++
-      else unexpectedOutput = true
-    }
+    for (const line of parts.map(value => value.trim()).filter(Boolean)) consumeLine(line)
   })
+  const closed = waitForChildClose(child, 30_000, () => childClosed)
   child.stdin?.end(`${JSON.stringify(input)}\n`)
-  const exited = await waitForExit(child, 30_000)
-  if (!exited) { child.kill("SIGKILL"); await waitForExit(child, 1_000); return false }
-  if (pending.trim()) {
-    if (pending.trim() === "BATCH_REVIEWED_PROOF_RESULT true true true") resultCount++
-    else unexpectedOutput = true
+  if (!await closed) { child.kill("SIGKILL"); await waitForChildClose(child, 1_000, () => childClosed); return reviewedProofRunFailure("timeout") }
+  if (pending.trim()) consumeLine(pending.trim())
+  if (spawnError) return reviewedProofRunFailure("spawn_error")
+  if (unexpectedOutput || successCount + diagnostics.length > 1) return reviewedProofRunFailure("invalid_output")
+  if (successCount + diagnostics.length === 0) {
+    return child.exitCode !== 0 || child.signalCode !== null || inputWriteError
+      ? reviewedProofChildException() : reviewedProofRunFailure("invalid_output")
   }
-  return !child.spawnFailed && child.exitCode === 0 && resultCount === 1 && !unexpectedOutput
+  if (successCount === 1 && child.exitCode === 0 && !inputWriteError) return { ok: true, diagnostic: null }
+  const diagnostic = diagnostics[0]
+  if (diagnostic && (diagnostic.outcome === "proof_result" && child.exitCode === 0
+    || diagnostic.outcome === "child_exception" && child.exitCode !== 0)) return { ok: false, diagnostic }
+  if (successCount === 1 && child.exitCode !== 0) return reviewedProofChildException()
+  return reviewedProofRunFailure("invalid_output")
 }
+
+describe("reviewed batch proof diagnostic marker", () => {
+  it("decodes only the closed enum and boolean fields", () => {
+    expect(decodeReviewedProofDiagnostic(`${REVIEWED_PROOF_DIAGNOSTIC_MARKER} proof_result complete true false true true false`))
+      .toEqual({ outcome: "proof_result", stage: "complete", proofReadsCompleted: true, corrected: false,
+        initial: true, staleRevisionRejected: true, queryFailure: false })
+    expect(decodeReviewedProofDiagnostic(`${REVIEWED_PROOF_DIAGNOSTIC_MARKER} child_exception unknown false false false false true`))
+      .toEqual({ outcome: "child_exception", stage: "unknown", proofReadsCompleted: false, corrected: false,
+        initial: false, staleRevisionRejected: false, queryFailure: true })
+    expect(decodeReviewedProofDiagnostic(`${REVIEWED_PROOF_DIAGNOSTIC_MARKER} proof_result unknown true false true true false`)).toBeNull()
+    expect(decodeReviewedProofDiagnostic(`${REVIEWED_PROOF_DIAGNOSTIC_MARKER} proof_result complete true false true true false extra`)).toBeNull()
+    expect(decodeReviewedProofDiagnostic(`${REVIEWED_PROOF_DIAGNOSTIC_MARKER} child_exception corrected_read true false false false true`))
+      .toMatchObject({ outcome: "child_exception", stage: "corrected_read", queryFailure: true })
+  })
+})
 
 function plain(value: unknown): Record<string, unknown> | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null
@@ -709,7 +797,7 @@ describeWithServices("selected-job batch production full-loop", () => {
       || typeof correctionReviewerNode?.taskId !== "string" || typeof slot2WriterNode?.taskId !== "string"
       || typeof slot2ReviewerNode?.taskId !== "string" || typeof correctionReview?.reviewHash !== "string"
       || typeof independentReview?.reviewHash !== "string") throw new Error("Completed batch proof bindings are incomplete")
-    expect(await runReviewedProofFixture({
+    const reviewedProof = await runReviewedProofFixture({
       scope: { sessionId, sourceTurnId: turnId, rootTaskId, graphItemId: terminalGraph.id,
         graphRevision: terminalRevision, staleGraphRevision: terminalRevision - 1 },
       expectedSlots: [
@@ -720,7 +808,9 @@ describeWithServices("selected-job batch production full-loop", () => {
           reviewerTaskId: slot2ReviewerNode.taskId, artifactId: independentDraft.artifactId, version: independentDraft.version,
           contentHash: independentDraft.contentHash, sourceDigest: independentDraft.sourceDigest, reviewHash: independentReview.reviewHash },
       ],
-    })).toBe(true)
+    })
+    expect(reviewedProof.ok, reviewedProof.ok ? undefined
+      : `Reviewed batch proof diagnostic ${JSON.stringify(reviewedProof.diagnostic)}`).toBe(true)
 
     const finalItem = await db.agentItem.findFirst({ where: { sessionId, turnId, taskId: rootTaskId,
       type: "agent_message", phase: "final_answer", status: "completed" }, select: { content: true } })

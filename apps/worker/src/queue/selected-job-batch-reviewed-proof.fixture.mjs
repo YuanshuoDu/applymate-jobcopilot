@@ -1,6 +1,7 @@
 import { Pool } from "pg"
 
 const RESULT = "BATCH_REVIEWED_PROOF_RESULT"
+const DIAGNOSTIC = "BATCH_REVIEWED_PROOF_DIAGNOSTIC"
 const PROOF_SCHEMA = "agent-harness.v2.selected-job-batch-reviewed-proof.v1"
 const SLOT_KEYS = "artifactId,contentHash,jobId,reviewHash,reviewerTaskId,slotId,sourceDigest,version,writerTaskId"
 const SLOTS = ["slot-1", "slot-2"]
@@ -85,56 +86,100 @@ async function readInput() {
 }
 
 async function run() {
+  diagnostic.stage = "service_guard"
   const { databaseUrl, userId, namespace } = guardedServices()
+  diagnostic.stage = "input"
   const input = await readInput()
   if (!validateInput(input, namespace)) throw new Error("fixture_scope_invalid")
   const { staleGraphRevision, ...scope } = input.scope
+  diagnostic.stage = "module_load"
   const [{ acquireSourceMaterialFence }, { readSelectedJobBatchReviewedArtifactWithClient }] = await Promise.all([
     import("../db/source-material-fence.ts"), import("../runtime/selected-job-batch-reviewed-artifact-read.ts"),
   ])
   const pool = new Pool({ connectionString: databaseUrl, max: 1 })
-  let client, transactionOpen = false
-  let corrected = false, initial = false, staleRevisionRejected = false
+  let client, transactionOpen = false, queryClient
   try {
+    diagnostic.stage = "connect"
     client = await pool.connect()
-    await client.query("BEGIN")
+    queryClient = { query: async (...args) => {
+      try { return await client.query(...args) }
+      catch (error) {
+        diagnostic.queryFailure = true
+        diagnostic.firstFailureStage ??= diagnostic.stage
+        throw error
+      }
+    } }
+    diagnostic.stage = "begin"
+    await queryClient.query("BEGIN")
     transactionOpen = true
-    await client.query("SELECT set_config($1, $2, true)", ["app.user_id", userId])
-    await acquireSourceMaterialFence(client, [userId])
-    const session = await client.query(`SELECT "id" FROM "agent_sessions" WHERE "id"=$1 AND "userId"=$2
+    diagnostic.stage = "source_fence"
+    await queryClient.query("SELECT set_config($1, $2, true)", ["app.user_id", userId])
+    await acquireSourceMaterialFence(queryClient, [userId])
+    diagnostic.stage = "session_read"
+    const session = await queryClient.query(`SELECT "id" FROM "agent_sessions" WHERE "id"=$1 AND "userId"=$2
       AND "status" NOT IN ('aborted','archived') FOR UPDATE`, [input.scope.sessionId, userId])
-    const turn = await client.query(`SELECT "id" FROM "agent_turns" WHERE "id"=$1 AND "sessionId"=$2
+    diagnostic.stage = "turn_read"
+    const turn = await queryClient.query(`SELECT "id" FROM "agent_turns" WHERE "id"=$1 AND "sessionId"=$2
       AND "userId"=$3 AND "rootTaskId"=$4 AND "source"='user'
       AND "executionMode"='canonical_task_graph' AND "status"='completed' FOR UPDATE`,
     [input.scope.sourceTurnId, input.scope.sessionId, userId, input.scope.rootTaskId])
     if (session.rows.length === 1 && turn.rows.length === 1) {
       for (let index = 0; index < SLOTS.length; index++) {
         const expected = input.expectedSlots[index]
-        const proof = await readSelectedJobBatchReviewedArtifactWithClient(client, {
+        diagnostic.stage = index === 0 ? "corrected_read" : "initial_read"
+        const proof = await readSelectedJobBatchReviewedArtifactWithClient(queryClient, {
           userId, ...scope, slotId: expected.slotId,
         })
         const valid = matches(proof, expected, scope, userId)
-        if (index === 0) corrected = valid
-        else initial = valid
+        if (index === 0) diagnostic.corrected = valid
+        else diagnostic.initial = valid
+        if (!valid) diagnostic.firstFailureStage ??= diagnostic.stage
       }
-      const stale = await readSelectedJobBatchReviewedArtifactWithClient(client, {
+      diagnostic.stage = "stale_read"
+      const stale = await readSelectedJobBatchReviewedArtifactWithClient(queryClient, {
         userId, ...scope, graphRevision: staleGraphRevision, slotId: SLOTS[0],
       })
-      staleRevisionRejected = stale === null
+      diagnostic.staleRevisionRejected = stale === null
+      if (!diagnostic.staleRevisionRejected) diagnostic.firstFailureStage ??= diagnostic.stage
+      diagnostic.proofReadsCompleted = true
+    } else {
+      diagnostic.stage = "owner_scope"
+      diagnostic.firstFailureStage ??= "owner_scope"
     }
-    await client.query("ROLLBACK")
+    diagnostic.stage = "rollback"
+    await queryClient.query("ROLLBACK")
     transactionOpen = false
+  } catch (error) {
+    diagnostic.firstFailureStage ??= diagnostic.stage
+    throw error
   } finally {
     if (client) {
-      if (transactionOpen) await client.query("ROLLBACK").catch(() => undefined)
+      if (transactionOpen) {
+        diagnostic.stage = "rollback"
+        await queryClient.query("ROLLBACK").catch(() => undefined)
+        transactionOpen = false
+      }
+      diagnostic.stage = "release"
       client.release()
     }
+    diagnostic.stage = "pool_close"
     await pool.end()
   }
-  process.stdout.write(`${RESULT} ${corrected} ${initial} ${staleRevisionRejected}\n`)
+  diagnostic.stage = "complete"
+  if (diagnostic.corrected && diagnostic.initial && diagnostic.staleRevisionRejected && !diagnostic.queryFailure) {
+    process.stdout.write(`${RESULT} true true true\n`)
+  } else process.stdout.write(diagnosticLine("proof_result"))
+}
+
+const diagnostic = { stage: "service_guard", proofReadsCompleted: false, corrected: false,
+  initial: false, staleRevisionRejected: false, queryFailure: false, firstFailureStage: null }
+function diagnosticLine(outcome) {
+  const stage = diagnostic.firstFailureStage ?? diagnostic.stage
+  return `${DIAGNOSTIC} ${outcome} ${stage} ${diagnostic.proofReadsCompleted} ${diagnostic.corrected}`
+    + ` ${diagnostic.initial} ${diagnostic.staleRevisionRejected} ${diagnostic.queryFailure}\n`
 }
 
 run().catch(() => {
-  process.stdout.write("BATCH_REVIEWED_PROOF_UNAVAILABLE\n")
+  process.stdout.write(diagnosticLine("child_exception"))
   process.exitCode = 1
 })
