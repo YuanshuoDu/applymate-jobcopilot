@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest"
 
 import { COGNITIVE_AGENDA_RESUME_FENCE_INVALID, classifyTurnFailure, recordTurnDlq } from "./dlq.js"
 import { TurnLeaseError } from "./lease.js"
+import { ProviderResultUnknownTerminalError } from "./turn-provider-result-unknown-terminal.js"
 
 function fakePool() {
   const calls: Array<[string, unknown[]?]> = []
@@ -21,6 +22,11 @@ describe("Turn DLQ classification", () => {
   it("treats lease loss as recoverable and duplicate claims as a skip", () => {
     expect(classifyTurnFailure(new TurnLeaseError("lease_lost", "lost"), 4)).toEqual({ disposition: "retry", reasonCode: "lease_lost" })
     expect(classifyTurnFailure(new TurnLeaseError("lease_not_available", "duplicate"), 4)).toEqual({ disposition: "skip", reasonCode: "lease_not_available" })
+  })
+
+  it("keeps an unconfirmed provider result out of generic dead-letter terminalization", () => {
+    const error = new ProviderResultUnknownTerminalError(null)
+    expect(classifyTurnFailure(error, 4)).toEqual({ disposition: "retry", reasonCode: "provider_result_unknown_unconfirmed" })
   })
 
   it("keeps resume fence drift identifiable while retrying, then terminalizes at the existing limit", () => {

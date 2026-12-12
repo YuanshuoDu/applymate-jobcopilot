@@ -1,6 +1,9 @@
+import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT } from "@jobcopilot/agent-protocol"
+import { hashContent } from "@jobcopilot/shared"
 import { describe, expect, it, vi } from "vitest"
 import { questionId, questionItemId, type TurnQuestionQueryClient } from "./turn-question-store-guards.js"
-import { TURN_QUESTION_INTENT_SCHEMA } from "./turn-question-contract.js"
+import { OBJECTIVE_ANALYST_LOCATION_PURPOSE, OBJECTIVE_ANALYST_LOCATION_QUESTION, parseTurnQuestionArguments, TURN_QUESTION_INTENT_SCHEMA } from "./turn-question-contract.js"
+import { issueNativeQuestionControlReceipt } from "./native-question-attestation.js"
 import {
   readTurnQuestionPlanningHistory, readTurnQuestionPlanningWait,
 } from "./turn-question-planning-history.js"
@@ -24,12 +27,22 @@ function event(wait: typeof first, overrides: Record<string, unknown> = {}): Rec
       inputCheckpoint: { throughSequence: "8", consumedInputIds: ["original"] } }, ...overrides }
 }
 
-function client(events: readonly Record<string, unknown>[], answered = true, questionContent: Record<string, unknown> = {}) {
+type StructuredFixture = { input: unknown; result: unknown; issuance: readonly Record<string, unknown>[] }
+const objectiveGoal = "Discover roles"
+const objectiveInput = { goal: objectiveGoal, intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT,
+  verificationRequirements: { schemaVersion: "agent-harness.v2.objective-requirements.v2",
+    requirements: [{ id: "where", check: { kind: "candidate_location_in", locations: ["Dublin", "Berlin"] } }] } }
+
+function client(events: readonly Record<string, unknown>[], answered = true, questionContent: Record<string, unknown> = {},
+  structured?: StructuredFixture) {
   const queries: string[] = [], parameters: (readonly unknown[] | undefined)[] = []
   const query = vi.fn(async (sql: string, values?: readonly unknown[]) => {
     queries.push(sql)
     parameters.push(values)
+    if (sql.includes('SELECT turn."input"')) return { rows: [{ input: objectiveInput, goal: objectiveGoal, successCriteria: [],
+      attemptCount: 1, inputThroughSequence: "8" }] }
     if (sql.includes('FROM "agent_turns"')) return { rows: [{ id: owner.turnId }], rowCount: 1 }
+    if (sql.includes('AS "planningSequence"')) return { rows: structured?.issuance ?? [] }
     if (sql.includes('FROM "agent_events"')) {
       const keys = values?.[1] as readonly string[] | undefined, waitIds = values?.[3] as readonly string[] | undefined
       const questionItemIds = values?.[8] as readonly string[] | undefined
@@ -41,11 +54,11 @@ function client(events: readonly Record<string, unknown>[], answered = true, que
       })
       return { rows, rowCount: rows.length }
     }
-    if (sql.includes('FROM "agent_items"') && sql.includes("'tool_call'")) return { rows: [{ id: "call-item", status: "completed",
+    if (sql.includes('FROM "agent_items"') && sql.includes("'tool_call'")) return { rows: [{ id: "call-item", userId: owner.userId, status: "completed",
       content: { toolCallId: values?.[4], toolName: "agent.ask_user", toolVersion: "1", status: "completed", errorCode: null,
-        input: { question: intent.question, choices: intent.options } } }], rowCount: 1 }
+        input: structured?.input ?? { question: intent.question, choices: intent.options } } }], rowCount: 1 }
     if (sql.includes('FROM "agent_items"') && sql.includes("'tool_result'")) return { rows: [{ id: "result-item", status: "completed",
-      content: { toolCallId: values?.[4], output: intent, errorCode: null } }], rowCount: 1 }
+      content: structured?.result ?? { toolCallId: values?.[4], output: intent, errorCode: null } }], rowCount: 1 }
     if (sql.includes('FROM "agent_items"') && sql.includes('item."id" = $1')) {
       if (values?.[4] !== owner.rootTaskId) return { rows: [], rowCount: 0 }
       return { rows: [{ stepId: values?.[0] === first.questionItemId ? first.stepId : second.stepId,
@@ -69,6 +82,34 @@ function client(events: readonly Record<string, unknown>[], answered = true, que
 }
 
 describe("turn question planning clarification history", () => {
+  it("checks the structured options against private issuance and returns only the legacy summary fields", async () => {
+    const input = { purpose: OBJECTIVE_ANALYST_LOCATION_PURPOSE }
+    const attestation = issueNativeQuestionControlReceipt({
+      identity: { ...owner, stepId: first.stepId, taskId: owner.rootTaskId },
+      toolCallId: first.toolCallId, toolName: "agent.ask_user", toolVersion: "1",
+      actorRole: "orchestrator", capabilities: ["canManageChildren"], requestInput: input, effectiveInput: input,
+      toolOutput: parseTurnQuestionArguments(input),
+    })!.attestation
+    const result = { toolCallId: first.toolCallId, errorCode: null,
+      output: { question: "[REDACTED]", choices: [] }, nativeQuestionAttestation: attestation }
+    const plan = event(first, { sequence: "13" }), locations = ["berlin", "dublin"]
+    const issuance = { ...plan, id: "objective-location-event", type: "agent.plan.objective_location_question", sequence: "10",
+      idempotencyKey: `turn:${owner.turnId}:event:objective-location-question:${first.waitId}`, planning: plan.payload, planningSequence: "13",
+      published: false, payload: { ...owner, ...first, schemaVersion: "agent-harness.v2.objective-location-question.v1", rootAttemptCount: 1,
+        callItemId: "call-item", resultItemId: "result-item", graphRevisionAtAsk: 3, inputThroughSequence: "8",
+        criterionId: "where", confirmedLocationSteerSequence: null, locations,
+        objectiveScopeDigest: hashContent({ goal: objectiveGoal, criteria: [objectiveGoal],
+          requirements: [{ id: "where", kind: "candidate_location_in", locations }] }) } }
+    const options = locations.map(label => ({ label, value: `objective-location:v1_${hashContent([first.waitId, label]).slice("sha256:".length)}` }))
+    const content = { question: OBJECTIVE_ANALYST_LOCATION_QUESTION, options, answer: options[1]!.value, answeredAt: "2026-12-01T10:00:00.000Z" }
+    const good = client([plan], true, content, { input, result, issuance: [issuance] })
+    await expect(readTurnQuestionPlanningHistory(good, owner, [first])).resolves.toEqual([{
+      observedPlanRevision: 2, graphRevisionAtAsk: 3, pendingSteerCount: 1, unconsumedSteerCount: 1, inputThroughSequence: "8",
+    }])
+    const missing = client([plan], true, content, { input, result, issuance: [] })
+    await expect(readTurnQuestionPlanningHistory(missing, owner, [first])).rejects.toMatchObject({ code: "question_conflict" })
+  })
+
   it("returns only the safe summary from the validated receipt and owned Step linkage", async () => {
     const db = client([event(first)])
     await expect(readTurnQuestionPlanningHistory(db, owner, [first])).resolves.toEqual([{

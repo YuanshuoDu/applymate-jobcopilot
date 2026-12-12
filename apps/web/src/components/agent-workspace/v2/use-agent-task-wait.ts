@@ -11,6 +11,8 @@ const TARGET_STATUSES = new Set(['queued', 'running', 'retrying', 'waiting', 'wa
 export type AgentTaskWaitPhase = 'checking' | 'empty' | 'available' | 'unavailable' | 'error'
 type DeadlineKind = 'wait' | 'parent'
 export type AgentTaskWaitState = Readonly<{ phase: AgentTaskWaitPhase; loading: boolean; wait: AgentTaskWaitDto | null; due: DeadlineKind | null }>
+const EMPTY_WAIT: AgentTaskWaitState = { phase: 'empty', loading: false, wait: null, due: null }
+const CHECKING_WAIT: AgentTaskWaitState = { ...EMPTY_WAIT, phase: 'checking', loading: true }
 type RefreshReason = 'mount' | 'lifecycle' | 'focus' | 'visibility' | 'deadline' | 'poll' | 'registration' | 'manual'
 type EventName = 'focus' | 'visibilitychange'
 type Timer = ReturnType<typeof setTimeout>
@@ -18,7 +20,7 @@ export interface AgentTaskWaitEnvironment {
   readonly now?: () => number; readonly setTimeout?: (callback: () => void, delayMs: number) => Timer
   readonly clearTimeout?: (timer: Timer) => void; readonly isVisible?: () => boolean; readonly subscribe?: (event: EventName, callback: () => void) => () => void
 }
-type SchedulerOptions = { readonly sessionId: string; readonly parentTaskId: string; readonly lifecycleRevision: number; readonly onState: (state: AgentTaskWaitState) => void; readonly fetcher?: typeof fetch; readonly environment?: AgentTaskWaitEnvironment }
+type SchedulerOptions = { readonly sessionId: string; readonly parentTaskId: string; readonly lifecycleRevision: number; readonly onState: (state: AgentTaskWaitState, lifecycleRevision: number) => void; readonly fetcher?: typeof fetch; readonly environment?: AgentTaskWaitEnvironment }
 
 export function parseAgentTaskWaitResponse(value: unknown): AgentTaskWaitResponse | null {
   if (!isRecord(value) || !hasExactKeys(value, ['wait'])) return null
@@ -47,7 +49,7 @@ export function createAgentTaskWaitRefreshController(options: SchedulerOptions) 
   const visibleNow = environment.isVisible ?? browserIsVisible
   const subscribe = environment.subscribe ?? browserSubscribe
   const fetcher = options.fetcher ?? fetch
-  let state: AgentTaskWaitState = { phase: 'checking', loading: true, wait: null, due: null }
+  let state = CHECKING_WAIT
   let currentLifecycle = options.lifecycleRevision
   let visible = false; let started = false
   let stopped = false
@@ -63,7 +65,7 @@ export function createAgentTaskWaitRefreshController(options: SchedulerOptions) 
   let lastRegistrationRetryRevision: number | null = null
   const unsubscribe: Array<() => void> = []
   const url = `/api/agent/sessions/${encodeURIComponent(options.sessionId)}/tasks/${encodeURIComponent(options.parentTaskId)}/waits`
-  const publish = (next: AgentTaskWaitState) => { state = next; options.onState(next) }
+  const publish = (next: AgentTaskWaitState) => { state = next; options.onState(next, currentLifecycle) }
   const clear = (timer: Timer | null) => { if (timer !== null) clearTimer(timer) }
   const clearRefreshTimers = () => {
     clear(pollTimer); clear(retryTimer); clear(deadlineTimer); clear(immediateTimer)
@@ -82,7 +84,7 @@ export function createAgentTaskWaitRefreshController(options: SchedulerOptions) 
   }
   const scheduleDeadline = (wait: AgentTaskWaitDto) => {
     clear(deadlineTimer); deadlineTimer = null
-  const next = earliestDeadline(wait)
+    const next = earliestDeadline(wait)
     const dueAt = Date.parse(next.at)
     if (dueAt <= now()) { markDeadlineDue(next.kind, next.at); return }
     deadlineTimer = setTimer(() => { deadlineTimer = null; markDeadlineDue(next.kind, next.at) }, Math.min(dueAt - now(), 2_147_000_000))
@@ -125,7 +127,7 @@ export function createAgentTaskWaitRefreshController(options: SchedulerOptions) 
         publish({ phase: 'unavailable', loading: false, wait: null, due: null })
       } else if (!parsed.wait) {
         clear(deadlineTimer); deadlineTimer = null
-        publish({ phase: 'empty', loading: false, wait: null, due: null })
+        publish(EMPTY_WAIT)
         if (reason === 'lifecycle' && requestLifecycle === currentLifecycle) scheduleRegistrationRetry(requestLifecycle)
       } else {
         clear(retryTimer); retryTimer = null
@@ -167,11 +169,11 @@ export function createAgentTaskWaitRefreshController(options: SchedulerOptions) 
   function updateLifecycle(revision: number): void {
     if (revision === currentLifecycle || stopped) return
     currentLifecycle = revision
-    lifecycleRefreshPending = true
-    if (visible) {
-      lifecycleRefreshPending = false
-      void refresh('lifecycle')
-    }
+    generation += 1
+    clear(deadlineTimer); deadlineTimer = null
+    lifecycleRefreshPending = !visible
+    publish(visible ? CHECKING_WAIT : EMPTY_WAIT)
+    if (visible) void refresh('lifecycle')
   }
   function stop(): void {
     if (stopped) return
@@ -191,7 +193,7 @@ export function createAgentTaskWaitRefreshController(options: SchedulerOptions) 
     }))
     unsubscribe.push(subscribe('visibilitychange', () => setVisible(visibleNow())))
     if (visible) void refresh('mount')
-    else publish({ phase: 'empty', loading: false, wait: null, due: null })
+    else publish(EMPTY_WAIT)
     return stop
   }
   return { start, stop, refresh, updateLifecycle, setVisible, getSnapshot: () => state }
@@ -206,21 +208,17 @@ export function useAgentTaskWait(input: {
 }) {
   const { sessionId, parentTaskId, lifecycleRevision, enabled, fetcher } = input
   const queryKey = enabled && sessionId && parentTaskId ? JSON.stringify([sessionId, parentTaskId]) : null
-  const [stored, setStored] = useState<{ key: string | null; state: AgentTaskWaitState }>({ key: null, state: { phase: 'empty', loading: false, wait: null, due: null } })
+  const [stored, setStored] = useState<{ key: string; revision: number; state: AgentTaskWaitState } | null>(null)
   const controllerRef = useRef<ReturnType<typeof createAgentTaskWaitRefreshController> | null>(null)
 
   useEffect(() => {
-    if (!queryKey || !sessionId || !parentTaskId) {
-      controllerRef.current = null
-      setStored({ key: null, state: { phase: 'empty', loading: false, wait: null, due: null } })
-      return
-    }
-    let live = true
-    const controller = createAgentTaskWaitRefreshController({ sessionId, parentTaskId, lifecycleRevision, onState: state => { if (live) setStored({ key: queryKey, state }) }, fetcher })
+    if (!queryKey || !sessionId || !parentTaskId) return setStored(null)
+    const controller = createAgentTaskWaitRefreshController({ sessionId, parentTaskId, lifecycleRevision, fetcher,
+      onState: (state, revision) => setStored({ key: queryKey, revision, state }) })
     controllerRef.current = controller
     const stop = controller.start()
     return () => {
-      live = false; stop()
+      stop()
       if (controllerRef.current === controller) controllerRef.current = null
     }
   }, [fetcher, parentTaskId, queryKey, sessionId])
@@ -228,7 +226,8 @@ export function useAgentTaskWait(input: {
   useEffect(() => { controllerRef.current?.updateLifecycle(lifecycleRevision) }, [lifecycleRevision])
 
   const refresh = useCallback(() => { void controllerRef.current?.refresh('manual') }, [])
-  const state = stored.key === queryKey ? stored.state : { phase: queryKey ? 'checking' as const : 'empty' as const, loading: Boolean(queryKey), wait: null, due: null }
+  const state = stored && stored.key === queryKey && stored.revision === lifecycleRevision
+    ? stored.state : queryKey ? CHECKING_WAIT : EMPTY_WAIT
   return { ...state, refresh }
 }
 

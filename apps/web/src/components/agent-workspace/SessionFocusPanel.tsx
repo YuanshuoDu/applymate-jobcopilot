@@ -9,7 +9,21 @@ import { useI18n } from '@/lib/i18n'
 import { budgetViewState } from './agent-workspace-projection'
 import { SessionStatusCards } from './SessionStatusCards'
 import { SubmissionRecoveryControl } from './SubmissionRecoveryControl'
+import { applicationTaskStatusLabel, SessionApplicationSubmissionEvidence } from './SessionApplicationSubmissionEvidence'
 import { focusQuestionOptions } from './session-focus-parts'
+import type { TimelineConnection } from './v2/timeline-reducer'
+
+/** Revalidate the session detail once a previously connected timeline returns. */
+export function useApplicationOutcomeReconnect(sessionId: string | null, connection: TimelineConnection) {
+  const previous = React.useRef<{ sessionId: string | null; phase: TimelineConnection }>({ sessionId: null, phase: 'idle' })
+  React.useEffect(() => {
+    if (previous.current.sessionId !== sessionId) previous.current = { sessionId, phase: 'idle' }
+    if (!sessionId || connection === 'idle' || (connection === 'reconnecting' && previous.current.phase === 'idle')) return
+    const reconnected = connection === 'connected' && previous.current.phase === 'reconnecting'
+    previous.current.phase = connection
+    if (reconnected) window.dispatchEvent(new CustomEvent('applymate:sessions-changed', { detail: { sessionId } }))
+  }, [sessionId, connection])
+}
 
 interface DetailResponse { session: AgentSessionDetail }
 function formWaitId(question: unknown): string | null { const waitId = question && typeof question === 'object' && !Array.isArray(question) ? (question as Record<string, unknown>).waitId : null; return typeof waitId === 'string' && waitId.trim() ? waitId : null }
@@ -40,8 +54,8 @@ export function SessionFocusPanel({ sessionId, onAttentionChange }: { sessionId:
 }
 function SessionFocusPanelInner({ sessionId, onAttentionChange }: { sessionId: string; onAttentionChange?: AttentionCallback }) {
   const { t } = useI18n()
-  const { data, loading, error, refetch } = useApi<DetailResponse>(`/api/agent/sessions/${sessionId}`)
-  const session = data?.session
+  const { data, loading, error, refetch } = useApi<DetailResponse>(`/api/agent/sessions/${encodeURIComponent(sessionId)}`, { cache: false, latestOnly: true })
+  const session = data?.session?.id === sessionId ? data.session : undefined
   const approvals = session?.approvals ?? []
   const applicationTasks = session?.applicationTasks ?? []
   const hasApplicationFillRetryCandidate = applicationTasks.some(isRetryableApplicationFill)
@@ -59,17 +73,21 @@ function SessionFocusPanelInner({ sessionId, onAttentionChange }: { sessionId: s
     || applicationTasks.some(task => ['waiting_for_user', 'unknown', 'failed'].includes(task.status) || isRetryableApplicationFill(task))
     || Boolean(session?.uncertain?.length)
     || Boolean(actionableBudget)
-  const attentionReady = Boolean(session) && !loading
+  const attentionReady = Boolean(session) && !loading && !error
   React.useEffect(() => {
     if (attentionReady) onAttentionChange?.(sessionId, needsAttention)
   }, [attentionReady, needsAttention, onAttentionChange, sessionId])
   const [answers, setAnswers] = React.useState<Record<string, string>>({})
   React.useEffect(() => {
-    const refresh = () => { void refetch(); if (hasCancelledByUserRetryCandidate) void refetchRetryReadiness() }
+    const refresh = (event: Event) => {
+      if (event instanceof CustomEvent && event.detail?.sessionId !== sessionId) return
+      void refetch()
+      if (hasCancelledByUserRetryCandidate) void refetchRetryReadiness()
+    }
     window.addEventListener('applymate:sessions-changed', refresh)
     const stopPolling = startApplicationFillRetryPolling(needsApplicationFillRetryReadiness, () => { void refetchRetryReadiness() })
     return () => { window.removeEventListener('applymate:sessions-changed', refresh); stopPolling() }
-  }, [refetch, refetchRetryReadiness, hasCancelledByUserRetryCandidate, needsApplicationFillRetryReadiness])
+  }, [sessionId, refetch, refetchRetryReadiness, hasCancelledByUserRetryCandidate, needsApplicationFillRetryReadiness])
   async function cancelApplicationTask(id: string) {
     const response = await fetch(`/api/agent/application-tasks?id=${encodeURIComponent(id)}`, { method: 'DELETE' })
     if (response.ok) {
@@ -121,16 +139,18 @@ function SessionFocusPanelInner({ sessionId, onAttentionChange }: { sessionId: s
           </div>
         ))}
       </Section>}
-      {applicationTasks.length > 0 && <Section title={t('agent.applicationTasks')}>
+      {attentionReady && applicationTasks.length > 0 && <Section title={t('agent.applicationTasks')}>
         {applicationTasks.map(task => {
           const fields = task.status === 'waiting_for_user' && task.checkpoint === 'form_answer_required' ? formQuestionFields(task.question) : []
           const waitId = formWaitId(task.question)
           const retryableFill = isRetryableApplicationFill(task)
+          const displayStatus = applicationTaskStatusLabel(task.status, task.checkpoint)
           return (
           <div key={task.id} style={rowStyle}>
             <div style={{ minWidth: 0, flex: 1 }}>
               <div style={rowTitleStyle}>{task.job.company} · {task.job.role}</div>
-              <div style={rowMetaStyle}>{task.status}{task.checkpoint ? ` · ${task.checkpoint}` : ''}</div>
+              {displayStatus && <div style={rowMetaStyle}>{displayStatus}</div>}
+              <SessionApplicationSubmissionEvidence value={task.submissionEvidence} submissionClaim={task.status === 'submitted' || task.checkpoint === 'submission_verified'} />
               {task.error && <div style={{ ...rowMetaStyle, color: '#d97706' }}>{task.error}</div>}
               {task.status === 'waiting_for_user' && task.checkpoint === 'submission_uncertain' && <SubmissionRecoveryControl sessionId={sessionId} applicationTaskId={task.id} taskStatus={task.status} checkpoint={task.checkpoint} />}
               {fields.length > 0 && !waitId && <div style={{ ...rowMetaStyle, color: '#d97706' }}>This saved form wait is missing its wait ID and cannot be safely resumed.</div>}

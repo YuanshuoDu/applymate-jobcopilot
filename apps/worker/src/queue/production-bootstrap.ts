@@ -13,6 +13,8 @@ import type {
 } from "../runtime/turns/turn-queue.js"
 import type { startTurnRecoveryScanner, TurnDispatchQueue } from "../runtime/turns/recovery-scanner.js"
 import type { RootAbortControllerRegistry } from "../runtime/interrupt/registry.js"
+import type { TerminalLocatorOptIn } from "../runtime/turns/turn-engine-terminal-history.js"
+import type { RootTaskHistoryEligibleOwnerBuildDispatcherOptions } from "./root-task-history-eligible-owner-build-dispatcher.js"
 import { TurnShutdownController } from "../runtime/turns/shutdown.js"
 import { createPgDurableWaitPort } from "../runtime/subagents/durable-wait-store.js"
 import { startDurableWaitResolver, type DurableWaitResolverOptions } from "../runtime/subagents/durable-wait-resolver.js"
@@ -26,6 +28,8 @@ export interface CanonicalTurnRuntime {
   /** Server-owned gates used to reject partial child-agent production wiring. */
   readonly childExecutionEnabled: boolean
   readonly coordinationEnabled: boolean
+  /** Private native-store capability passed to terminal queue release only. */
+  readonly terminalLocatorOptions?: Extract<TerminalLocatorOptIn, { readonly maintainEligibleDirectory: true }>
   close(): Promise<void>
 }
 
@@ -61,6 +65,8 @@ export interface ProductionBootstrapOptions {
   readonly waitResolverFactory?: WaitResolverFactory
   /** Optional dependency wait reconciliation; startup keeps this disabled by default. */
   readonly waitResolver?: DurableWaitResolverOptions
+  /** Trusted process opt-in for the private owner-history queue. */
+  readonly rootTaskHistoryOwnerBuild?: true | RootTaskHistoryEligibleOwnerBuildDispatcherOptions
   /** Child execution is intentionally opt-in until its production executor is bound. */
   readonly subagents?: {
     readonly execute: SubagentExecutor
@@ -154,6 +160,17 @@ export async function createProductionWorkerBootstrap(
   let waitResolver: WaitResolver | null = null
   let subagentConsumer: SubagentConsumer | null = null
   let subagentRecovery: SubagentRecovery | null = null
+  let ownerHistoryBuild: { close(): Promise<void> } | undefined
+  const closeOwned = (reason: "worker_close" | "bootstrap_failure") => closeAll([
+    ownerHistoryBuild ? () => ownerHistoryBuild!.close() : undefined,
+    subagentConsumer ? async () => { await subagentConsumer!.worker.pause?.(true) } : undefined,
+    subagentRecovery ? () => subagentRecovery!.close() : undefined,
+    waitResolver ? () => waitResolver!.close() : undefined,
+    turnShutdown ? () => turnShutdown!.shutdown(reason) : undefined,
+    turns ? () => options.runtime.manager.shutdown() : undefined,
+    subagentConsumer ? () => subagentConsumer!.close() : undefined,
+    () => options.runtime.close(),
+  ])
   try {
     assertCanonicalWiring(options)
     if (!turnFactory) turnFactory = (await import("../runtime/turns/turn-queue.js")).createTurnQueue
@@ -165,6 +182,7 @@ export async function createProductionWorkerBootstrap(
       pool: options.pool,
       execute: options.runtime.execute,
       interrupts: options.interrupts,
+      terminalLocatorOptions: options.runtime.terminalLocatorOptions,
       waitHandoff: async input => {
         await createPgDurableWaitPort(options.pool).suspendAndRelease(input)
       },
@@ -204,39 +222,26 @@ export async function createProductionWorkerBootstrap(
       )
     }
 
-    const createdTurns = turns
-    const createdTurnShutdown = turnShutdown
+    if (options.rootTaskHistoryOwnerBuild !== undefined) {
+      const { startRootTaskHistoryEligibleOwnerBuild } = await import("./root-task-history-eligible-owner-build-dispatcher.js")
+      ownerHistoryBuild = await startRootTaskHistoryEligibleOwnerBuild(options.pool, options.rootTaskHistoryOwnerBuild)
+    }
+
+    let closing: Promise<void> | undefined
     let closed = false
     return {
       runtime: options.runtime,
-      turns: createdTurns,
+      turns,
       turnRecovery,
       ...(waitResolver ? { waitResolver } : {}),
       ...(subagentConsumer && subagentRecovery ? { subagents: { queue: subagentConsumer, recovery: subagentRecovery } } : {}),
-      async close() {
-        if (closed) return
-        closed = true
-        await closeAll([
-          subagentConsumer ? async () => { await subagentConsumer!.worker.pause?.(true) } : undefined,
-          subagentRecovery ? () => subagentRecovery!.close() : undefined,
-          waitResolver ? () => waitResolver!.close() : undefined,
-          () => createdTurnShutdown.shutdown("worker_close"),
-          () => options.runtime.manager.shutdown(),
-          subagentConsumer ? () => subagentConsumer!.close() : undefined,
-          () => options.runtime.close(),
-        ])
+      close() {
+        if (closed) return Promise.resolve()
+        return closing ??= closeOwned("worker_close").finally(() => { closed = true })
       },
     }
   } catch (error: unknown) {
-    await closeAll([
-      subagentConsumer ? async () => { await subagentConsumer!.worker.pause?.(true) } : undefined,
-      subagentRecovery ? () => subagentRecovery!.close() : undefined,
-      waitResolver ? () => waitResolver!.close() : undefined,
-      turnShutdown ? () => turnShutdown!.shutdown("bootstrap_failure") : undefined,
-      turns ? () => options.runtime.manager.shutdown() : undefined,
-      subagentConsumer ? () => subagentConsumer!.close() : undefined,
-      () => options.runtime.close(),
-    ]).catch(() => undefined)
+    await closeOwned("bootstrap_failure").catch(() => undefined)
     throw error
   }
 }

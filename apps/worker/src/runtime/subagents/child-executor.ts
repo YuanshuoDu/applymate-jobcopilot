@@ -21,6 +21,7 @@ import type { AgentArtifactTaskFence } from "../../db/agent-artifact-repo.js"
 import type { ChildAttemptResume, ChildResumeLoader, ChildSameAttemptResume, ChildSameAttemptResumeLoader } from "./child-resume.js"
 import { projectChildFinalText } from "./child-mailbox-continuation.js"
 import { createChildDiscoveryModelContextBuilder } from "./child-discovery-model-context.js"
+import { withObjectiveAnalystLocationModelContext, type ObjectiveAnalystLocationModelContextLoader } from "./objective-analyst-location-model-context.js"
 import type { DiscoveryAttemptSidecar } from "./child-discovery-attempt.js"
 import type { DiscoveryRecoverySnapshot } from "./task-graph-discovery-recovery-contract.js"
 import { SubagentLeaseError, type SubagentContinuation, type SubagentExecutionResult, type SubagentLease, type SubagentTaskRecord } from "./types.js"
@@ -52,6 +53,7 @@ export type ChildExecutorOptions = {
   /** Restores only durable checkpoints from a completed step in this exact attempt. */
   readonly sameAttemptContinuationLoader?: ChildSameAttemptResumeLoader
   readonly authorizeEmptyAnalystCandidate?: import("./task-graph-empty-analyst-candidate.js").EmptyAnalystCandidateLeaseAuthorizer
+  readonly loadObjectiveAnalystLocationModelContext?: ObjectiveAnalystLocationModelContextLoader
   readonly now?: () => Date
 }
 
@@ -83,6 +85,8 @@ export function createChildExecutor(options: ChildExecutorOptions): (input: { le
     }
     const owner = executionOwnerFence({ kind: "task", lease: executionLease })
     const verifier = await dispatchNativeVerificationTask({ lease: executionLease, owner, store: options.store, treeBudget: options.treeBudget, authorizeUsage: options.authorizeUsage, resolveModel: () => options.modelRuntimeFactory?.({ task: executionLease }) ?? defaultModel(executionLease), now: options.now }); if (verifier) return verifier
+    const location = await options.loadObjectiveAnalystLocationModelContext?.(executionLease)
+    if (location?.kind === "invalid") return { status: "failed", failureReason: "task_graph_analyst_location_binding_invalid", retryDisposition: "terminal" }
     const selectedJob = selectedJobId(lease), selectedEvidenceTask = Boolean(selectedJob && (lease.role === "scout" || lease.role === "analyst"))
     let reviewerArtifactRef: ArtifactVersionReference | undefined
     if ((lease.role === "writer" || lease.role === "reviewer") && !selectedJob) {
@@ -189,7 +193,7 @@ export function createChildExecutor(options: ChildExecutorOptions): (input: { le
       }
       return toolResult
     }
-    const contextBuilder = createChildDiscoveryModelContextBuilder(createChildContextBuilder(lease, snapshot, options.mailboxReader,
+    const contextBuilder = createChildDiscoveryModelContextBuilder(createChildContextBuilder(lease, withObjectiveAnalystLocationModelContext(snapshot, location), options.mailboxReader,
       lease.role === "writer" || lease.role === "reviewer" ? runtime.selectedJobArtifactContext?.transientSources : undefined,
       lease.role === "writer" ? runtime.writerReviewRevision?.feedback : undefined,
       continuation?.kind === "mailbox_input_pending" ? continuation.missingMessageIds : []),

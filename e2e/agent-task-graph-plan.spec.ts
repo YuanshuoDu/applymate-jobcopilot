@@ -1268,6 +1268,161 @@ async function showTaskDetails(page: Page, locale: 'en' | 'zh' = 'en') {
   await expect(page.locator('[data-agent-supervisor-panel]')).toBeVisible()
 }
 
+test('mounted Workbench refreshes scoped submission evidence and rejects an old Session response', async ({ page }) => {
+  const fixture = await installTaskGraphFixture(page, persistedTraceParserFixture())
+  const sessionA = fixture.sessionA
+  fixture.setDeliveryMode('snapshot-tail')
+  const unknown = { visible: true, availability: 'unknown', workerReport: 'unknown', localRecord: 'unknown', employerReceipt: 'unverified' }
+  const verified = { visible: true, availability: 'available', workerReport: 'submitted', localRecord: 'recorded', employerReceipt: 'unverified' }
+  const detail = (sessionId: string, evidence: typeof unknown) => ({ session: {
+    id: sessionId, goal: sessionId === sessionA ? 'Plan employer research' : GOAL_B, status: 'running', updatedAt: TIME,
+    tasks: [], approvals: [], questions: [], artifacts: [], qualityScore: 100,
+    applicationTasks: [{ id: sessionId === sessionA ? 'application-a' : 'application-b', status: 'submitted',
+      checkpoint: 'submission_verified', error: null, question: null,
+      job: { company: sessionId === sessionA ? 'Synthetic Alpha' : 'Synthetic Beta', role: 'Engineer' }, submissionEvidence: evidence }],
+  } })
+  let state: 'unknown' | 'verified' | 'hold' = 'unknown'
+  let verifiedReads = 0
+  let releaseLate!: () => void, noteLateStarted!: () => void, noteLateFinished!: () => void
+  const lateGate = new Promise<void>(resolve => { releaseLate = resolve })
+  const lateStarted = new Promise<void>(resolve => { noteLateStarted = resolve })
+  const lateFinished = new Promise<void>(resolve => { noteLateFinished = resolve })
+  let held = false
+  await page.route(url => url.pathname === `/api/agent/sessions/${sessionA}` || url.pathname === `/api/agent/sessions/${SESSION_B}`, async route => {
+    if (route.request().method() !== 'GET') return route.fallback()
+    const sessionId = new URL(route.request().url()).pathname.split('/').at(-1)!
+    if (sessionId === SESSION_B) return json(route, detail(sessionId, unknown))
+    if (state === 'hold' && !held) {
+      held = true
+      noteLateStarted()
+      await lateGate
+      try {
+        await route.fulfill({ status: 200, contentType: 'application/json', headers: { 'x-test-held-session-detail': '1' },
+          body: JSON.stringify(detail(sessionA, verified)) })
+      } finally { noteLateFinished() }
+      return
+    }
+    if (state === 'verified') verifiedReads++
+    return json(route, detail(sessionA, state === 'unknown' ? unknown : verified))
+  })
+
+  // Keep the first two synthetic SSE responses open until the real page has rendered each connection state.
+  await page.addInitScript(id => {
+    const originalFetch = window.fetch
+    const releases: Array<() => void> = []
+    ;(window as Window & { releaseEvidenceStream?: (index: number) => void }).releaseEvidenceStream = index => releases[index]?.()
+    let streamCount = 0
+    window.fetch = async (input, init) => {
+      const url = new URL(input instanceof Request ? input.url : String(input), window.location.href)
+      if (url.pathname !== `/api/agent/sessions/${encodeURIComponent(id)}/events` || streamCount >= 2) return originalFetch.call(window, input, init)
+      const index = streamCount++
+      const response = await originalFetch.call(window, input, init)
+      if (!response.body) return response
+      const reader = response.body.getReader()
+      let cancelled = false
+      let release!: () => void
+      const gate = new Promise<void>(resolve => { release = resolve })
+      releases[index] = release
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          void (async () => {
+            try {
+              for (;;) {
+                const next = await reader.read()
+                if (next.done) break
+                controller.enqueue(next.value)
+              }
+              await gate
+              if (!cancelled) controller.close()
+            } catch (error) { if (!cancelled) controller.error(error) }
+          })()
+        },
+        cancel() { cancelled = true; release(); void reader.cancel().catch(() => undefined) },
+      })
+      return new Response(stream, { status: response.status, statusText: response.statusText, headers: response.headers })
+    }
+  }, sessionA)
+
+  try {
+    await page.goto(`/agent-preview?supervisor=1&locale=en&sessionId=${encodeURIComponent(sessionA)}`)
+    const console = page.locator('.agent-session-console')
+    const mobile = await page.evaluate(() => window.innerWidth) <= 900
+    if (mobile) await page.getByRole('button', { name: 'Conversations', exact: true }).click()
+    await expect(console.getByText('Synthetic Alpha · Engineer')).toBeVisible()
+    await expect(console.getByText('Unknown').first()).toBeVisible()
+    await expect(console.getByText('System recorded a submission')).toHaveCount(0)
+    await expect.poll(() => fixture.requestsByMode.get(`snapshot-tail:${sessionA}`)?.length ?? 0).toBe(1)
+
+    fixture.releaseSnapshotClose()
+    const connection = page.locator('[data-agent-supervisor-connection]')
+    await expect(connection).toHaveAttribute('data-agent-supervisor-connection', 'connected')
+    await page.evaluate(id => {
+      document.documentElement.dataset.evidenceReconnect = 'waiting'
+      window.addEventListener('applymate:sessions-changed', event => {
+        if ((event as CustomEvent<{ sessionId?: string }>).detail?.sessionId === id) {
+          document.documentElement.dataset.evidenceReconnect = 'observed'
+        }
+      })
+    }, sessionA)
+    state = 'verified'
+    await page.evaluate(() => (window as Window & { releaseEvidenceStream: (index: number) => void }).releaseEvidenceStream(0))
+    await expect(connection).toHaveAttribute('data-agent-supervisor-connection', 'reconnecting')
+    await expect.poll(() => fixture.requestsByMode.get(`snapshot-tail:${sessionA}`)?.length ?? 0).toBeGreaterThanOrEqual(2)
+    fixture.releaseSnapshotTail()
+    await expect(connection).toHaveAttribute('data-agent-supervisor-connection', 'connected')
+    await expect.poll(() => page.evaluate(() => document.documentElement.dataset.evidenceReconnect)).toBe('observed')
+    await expect.poll(() => verifiedReads).toBeGreaterThan(0)
+    await expect(console.getByText('System recorded a submission')).toBeVisible()
+    await expect(console.getByText('Not verified')).toBeVisible()
+
+    // Observe the real response parser without replacing its result or the mounted hook.
+    await page.evaluate(() => {
+      const originalJson = Response.prototype.json
+      document.documentElement.dataset.heldSessionDetail = 'waiting'
+      Response.prototype.json = function (this: Response) {
+        const result = originalJson.call(this)
+        if (this.headers.get('x-test-held-session-detail') === '1') {
+          Response.prototype.json = originalJson
+          void result.then(() => {
+            const channel = new MessageChannel()
+            channel.port1.onmessage = () => {
+              document.documentElement.dataset.heldSessionDetail = 'consumed'
+              channel.port1.close()
+              channel.port2.close()
+            }
+            channel.port2.postMessage(null)
+          }, () => { document.documentElement.dataset.heldSessionDetail = 'failed' })
+        }
+        return result
+      }
+    })
+    state = 'hold'
+    await page.evaluate(id => window.dispatchEvent(new CustomEvent('applymate:sessions-changed', { detail: { sessionId: id } })), sessionA)
+    await lateStarted
+    await expect(console.getByText('Loading tasks…')).toBeVisible()
+    await console.getByRole('button').filter({ hasText: GOAL_B }).first().click()
+    if (mobile) await page.getByRole('button', { name: 'Conversations', exact: true }).click()
+    await expect(console.getByText('Synthetic Beta · Engineer')).toBeVisible()
+    await expect(console.getByText('Unknown').first()).toBeVisible()
+    releaseLate()
+    await lateFinished
+    await expect.poll(() => page.evaluate(() => document.documentElement.dataset.heldSessionDetail)).toBe('consumed')
+    await expect(console.getByText('Synthetic Alpha · Engineer')).toHaveCount(0)
+    await expect(console.getByText('System recorded a submission')).toHaveCount(0)
+    await expect(console.getByText('Synthetic Beta · Engineer')).toBeVisible()
+    expect(fixture.forbiddenApiRequests).toEqual([])
+    expect(fixture.externalRequests).toEqual([])
+  } finally {
+    releaseLate()
+    fixture.releaseSnapshotClose()
+    fixture.releaseSnapshotTail()
+    await page.evaluate(() => {
+      const release = (window as Window & { releaseEvidenceStream?: (index: number) => void }).releaseEvidenceStream
+      release?.(0); release?.(1)
+    }).catch(() => undefined)
+  }
+})
+
 test('Plan Ledger restores the same persisted trace session after SSE reconnect without leaking across sessions', async ({ page }, testInfo) => {
   const persistedTrace = requireProductionTraceArtifact()
   const persistedLedger = persistedTrace.planLedger

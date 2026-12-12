@@ -23,14 +23,17 @@ import { ROLE_RESULT_SCHEMA } from "./subagents/role-results.js"
 import { currentTaskGraph, loadTaskGraph, type GraphTaskRow } from "./subagents/task-graph-pg-state.js"
 import { TASK_GRAPH_FINAL_SUMMARY_BINDING } from "./subagents/task-graph-final-summary-binding.js"
 import { TASK_GRAPH_VERIFIER_VERSION, taskGraphResultDigest } from "./subagents/task-graph-pg-verification.js"
-import { TASK_GRAPH_SNAPSHOT_VERSION, type StoredTaskGraphNode } from "./subagents/task-graph-snapshot.js"
+import { TASK_GRAPH_ITEM_TYPE, TASK_GRAPH_SNAPSHOT_VERSION, taskGraphItemId, taskGraphProposalKey, type StoredTaskGraphNode } from "./subagents/task-graph-snapshot.js"
 import { tagTaskGraphRepairRecovery } from "./turns/completion-recovery-context.js"
 import { createTaskGraphDenialProgressTracker } from "./turns/task-graph-denial-progress.js"
 import { assertCompletionAllowed, checkTaskGraphTerminalVerification } from "./turns/turn-execution-completion-gate.js"
 import type { TurnEngineStep } from "./turns/turn-engine-types.js"
 import { prepareTurnExecutionModelRequest } from "./turns/turn-execution-model-step.js"
 import { READ_TASK_GRAPH_DENIAL_CHECKPOINT, TASK_GRAPH_DENIAL_CHECKPOINT, type TurnEngineCompletionGate } from "./turns/turn-execution-types.js"
-import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, SELECTED_JOB_BATCH_PREPARATION_INTENT } from "@jobcopilot/agent-protocol"
+import { AGENT_STREAM_SCHEMA_VERSION, OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, SELECTED_JOB_BATCH_PREPARATION_INTENT } from "@jobcopilot/agent-protocol"
+import * as agendaProof from "./turns/turn-committed-agenda-resume.js"
+import * as retiredAgenda from "./turns/turn-retired-agenda-resume.js"
+
 import { sha256Hex } from "./context/context-compaction-canonical.js"
 import { snapshotChecksum } from "./context/context-snapshot-canonical.js"
 import { CONTEXT_SNAPSHOT_SCHEMA_VERSION, ContextSnapshotError, type ContextSnapshotContent } from "./context/context-snapshot-types.js"
@@ -94,8 +97,14 @@ function agendaEvent(sequence = "20", patch: Record<string, unknown> = {}, fence
   return { id: `agenda-${sequence}`, type: COGNITIVE_AGENDA_EVENT_TYPE, actor: "system", userId: "user-1", sessionId: "session-1", turnId: "turn-1", taskId: null, sequence, payload: { ...value, ...patch } }
 }
 
-function pool(rows: { turn?: Record<string, unknown>; steps?: Record<string, unknown>[]; items?: Record<string, unknown>[]; questionItems?: Record<string, unknown>[]; inputs?: Record<string, unknown>[]; events?: Record<string, unknown>[]; questionEvents?: Record<string, unknown>[]; planningEvents?: Record<string, unknown>[]; snapshots?: Record<string, unknown>[]; nativeRoots?: Record<string, unknown>[]; historyTurns?: Record<string, unknown>[]; nativeControls?: Record<string, unknown>[]; steerGuard?: unknown; priorTurns?: Record<string, unknown>[]; priorQuestions?: Record<string, unknown>[]; priorCalls?: Record<string, unknown>[]; priorSteps?: Record<string, unknown>[]; priorQuestionEvents?: Record<string, unknown>[] }) {
+function pool(rows: { turn?: Record<string, unknown>; steps?: Record<string, unknown>[]; items?: Record<string, unknown>[]; questionItems?: Record<string, unknown>[]; inputs?: Record<string, unknown>[]; events?: Record<string, unknown>[]; questionEvents?: Record<string, unknown>[]; planningEvents?: Record<string, unknown>[]; snapshots?: Record<string, unknown>[]; nativeRoots?: Record<string, unknown>[]; historyTurns?: Record<string, unknown>[]; nativeControls?: Record<string, unknown>[]; steerGuard?: unknown; priorTurns?: Record<string, unknown>[]; priorQuestions?: Record<string, unknown>[]; priorCalls?: Record<string, unknown>[]; priorSteps?: Record<string, unknown>[]; priorQuestionEvents?: Record<string, unknown>[]; proofHint?: boolean; commitTag?: string; commitError?: boolean }) {
   const client = { query: vi.fn(async (sql: string, values?: readonly unknown[]) => {
+    if (sql === "COMMIT") { if (rows.commitError) throw new Error("commit_ack_lost"); return { rows: [], rowCount: 0, command: rows.commitTag ?? "COMMIT" } }
+    if (sql.includes('SELECT "id" FROM "agent_events"') && sql.includes("agenda_superseded_by_steer")) {
+      const found = (rows.events ?? []).filter(event => event.type === "step.completed" && event.idempotencyKey === values?.[3])
+      return { rows: found, rowCount: found.length }
+    }
+    if (sql.includes('turn."source" = \'user\'') && sql.includes('event."type" = \'cognitive.agenda\'')) return { rows: rows.proofHint ? [{ id: "turn-1" }] : [], rowCount: rows.proofHint ? 1 : 0 }
     if (sql.includes('SELECT EXISTS') && sql.includes('FROM "agent_inputs"')) return { rows: [{ hasSteer: Object.hasOwn(rows, "steerGuard") ? rows.steerGuard : false }], rowCount: 1 }
     if (sql.includes('FROM "sub_agent_tasks" AS root')) return { rows: rows.nativeRoots ?? [], rowCount: rows.nativeRoots?.length ?? 0 }
     if (sql.includes('FROM "agent_turns" AS turn') && sql.includes('JOIN "sub_agent_tasks" AS root')) return { rows: rows.historyTurns ?? [], rowCount: rows.historyTurns?.length ?? 0 }
@@ -225,7 +234,7 @@ describe("loadCanonicalTurnState", () => {
       else expect(value).not.toHaveProperty("automationRunMode")
       if (testCase.name === "scheduled automation") {
         expect(JSON.stringify(value.snapshot)).not.toContain(scheduledSnapshotMarker)
-        const turnQuery = fake.client.query.mock.calls.find(([sql]) => typeof sql === "string" && sql.includes('FROM "agent_turns"'))?.[0]
+        const turnQuery = fake.client.query.mock.calls.find(([sql]) => typeof sql === "string" && sql.includes('SELECT "id", "sessionId", "userId", "source"'))?.[0]
         expect(turnQuery).toContain('SELECT "id", "sessionId", "userId", "source", "status"')
         expect(turnQuery).toContain('"input", "rootTaskId"')
         expect(turnQuery).toContain('"leaseOwnerId" = $4')
@@ -810,7 +819,7 @@ describe("loadCanonicalTurnState", () => {
     const value = await loadCanonicalTurnState(fake, lease)
     expect(value.cognitiveAgendaReceipt?.stepId).toBe("step-2")
     expect(value.snapshot.toolObservations).not.toEqual(expect.arrayContaining([expect.objectContaining({ type: COGNITIVE_AGENDA_EVENT_TYPE })]))
-    const eventQuery = fake.client.query.mock.calls.find(([sql]) => typeof sql === "string" && sql.includes('FROM "agent_events"'))?.[0]
+    const eventQuery = fake.client.query.mock.calls.find(([sql]) => typeof sql === "string" && sql.includes('SELECT event."id", event."type"'))?.[0]
     expect(eventQuery).toContain(`'${COGNITIVE_AGENDA_EVENT_TYPE}'`)
   })
 
@@ -857,6 +866,130 @@ describe("loadCanonicalTurnState", () => {
     await expect(loadCanonicalTurnState(drifted, lease)).rejects.toThrow("cognitive_agenda_resume_fence_invalid")
   })
 
+  it.each(["COMMIT", "ROLLBACK", "lost"] as const)("activates a prepared same-Step proof only after confirmed %s", async outcome => {
+    const afterCommit = vi.fn(), proof = { stepId: "step-1" } as never
+    const prepare = vi.spyOn(agendaProof, "prepareCommittedAgendaStep").mockResolvedValue({ proof, afterCommit })
+    const step = { id: "step-1", ordinal: 0, attempt: 1, status: "streaming", taskId: "root-1",
+      inputThroughSequence: "4", consumedInputIds: ["input-1"], inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 }
+    const fake = pool({ proofHint: true, ...(outcome === "lost" ? { commitError: true } : { commitTag: outcome }),
+      turn: { source: "user", executionMode: "canonical_task_graph", input: { goal: "Find jobs", clientMessageId: "start",
+        content: [{ type: "text", text: "Find jobs" }], intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT }, rootTaskId: "root-1",
+        contextSnapshotId: null, modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: {} },
+      steps: [step], events: [agendaEvent("20", {}, { inputThroughSequence: 4n, consumedInputIds: ["input-1"] })] })
+    try {
+      if (outcome === "COMMIT") {
+        await expect(loadCanonicalTurnState(fake, lease)).resolves.toMatchObject({ resume: { preAgendaStep: proof } })
+        expect(afterCommit).toHaveBeenCalledOnce()
+      } else {
+        await expect(loadCanonicalTurnState(fake, lease)).rejects.toThrow()
+        expect(afterCommit).not.toHaveBeenCalled()
+        expect(fake.client.release).toHaveBeenCalledWith(true)
+      }
+      expect(prepare).toHaveBeenCalledOnce()
+      const queries = fake.client.query.mock.calls.map(([sql]) => sql)
+      expect(queries.findIndex(sql => sql.includes('FROM "agent_sessions"') && sql.includes("FOR UPDATE")))
+        .toBeLessThan(queries.findIndex(sql => sql.includes('SELECT "id", "sessionId", "userId", "source"')))
+    } finally { prepare.mockRestore() }
+  })
+
+  it.each(["COMMIT", "ROLLBACK", "lost"] as const)("activates a retired-Step continuation only after confirmed %s", async outcome => {
+    const afterCommit = vi.fn(), proof = { stepId: "step-1", closeId: "close", nextOrdinal: 1 }
+    const prepare = vi.spyOn(retiredAgenda, "prepareRetiredAgendaResume").mockResolvedValue({ proof, afterCommit })
+    const step = { id: "step-1", ordinal: 0, attempt: 1, status: "interrupted", errorCode: "agenda_superseded_by_steer", taskId: "root-1",
+      inputThroughSequence: "4", consumedInputIds: ["input-1"], inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 }
+    const fake = pool({ proofHint: true, ...(outcome === "lost" ? { commitError: true } : { commitTag: outcome }),
+      turn: { source: "user", executionMode: "canonical_task_graph", input: { goal: "Find jobs", clientMessageId: "start",
+        content: [{ type: "text", text: "Find jobs" }], intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT }, rootTaskId: "root-1",
+        contextSnapshotId: null, modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: {} },
+      steps: [step], events: [agendaEvent("20", {}, { inputThroughSequence: 4n, consumedInputIds: ["input-1"] })] })
+    try {
+      if (outcome === "COMMIT") {
+        await expect(loadCanonicalTurnState(fake, lease)).resolves.toMatchObject({ resume: { retiredAgendaStep: proof } })
+        expect(afterCommit).toHaveBeenCalledOnce()
+      } else {
+        await expect(loadCanonicalTurnState(fake, lease)).rejects.toThrow()
+        expect(afterCommit).not.toHaveBeenCalled()
+        expect(fake.client.release).toHaveBeenCalledWith(true)
+      }
+      expect(prepare).toHaveBeenCalledOnce()
+    } finally { prepare.mockRestore() }
+  })
+
+  it.each(["COMMIT", "ROLLBACK", "lost"] as const)("activates the committed successor only after confirmed %s", async outcome => {
+    const afterCommit = vi.fn(), successor = { stepId: "step-2", ordinal: 1, inputThroughSequence: 6n, consumedInputIds: ["steer"],
+      startEventId: "successor-start", priorConsumedInputIds: ["input-1"], previousReceiptJson: "{}" }
+    const proof = { stepId: "step-1", closeId: "close", nextOrdinal: 2, successor }
+    const prepare = vi.spyOn(retiredAgenda, "prepareRetiredStartedSuccessorResume").mockResolvedValue({ proof, afterCommit })
+    const common = { attempt: 1, taskId: "root-1", inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 }
+    const steps = [{ ...common, id: "step-1", ordinal: 0, status: "interrupted", errorCode: "agenda_superseded_by_steer", inputThroughSequence: "4", consumedInputIds: ["input-1"] },
+      { ...common, id: "step-2", ordinal: 1, status: "streaming", errorCode: null, inputThroughSequence: "6", consumedInputIds: ["steer"] }]
+    const fake = pool({ proofHint: true, ...(outcome === "lost" ? { commitError: true } : { commitTag: outcome }),
+      turn: { source: "user", executionMode: "canonical_task_graph", input: { goal: "Find jobs", clientMessageId: "start",
+        content: [{ type: "text", text: "Find jobs" }], intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT }, rootTaskId: "root-1",
+        contextSnapshotId: null, modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: {} },
+      steps, events: [agendaEvent("20", {}, { inputThroughSequence: 4n, consumedInputIds: ["input-1"] })] })
+    try {
+      if (outcome === "COMMIT") {
+        await expect(loadCanonicalTurnState(fake, lease)).resolves.toMatchObject({ resume: { retiredAgendaStep: proof } })
+        expect(afterCommit).toHaveBeenCalledOnce()
+      } else {
+        await expect(loadCanonicalTurnState(fake, lease)).rejects.toThrow()
+        expect(afterCommit).not.toHaveBeenCalled()
+        expect(fake.client.release).toHaveBeenCalledWith(true)
+      }
+      expect(prepare).toHaveBeenCalledOnce()
+    } finally { prepare.mockRestore() }
+  })
+
+  it("refuses an eligible matching Step if the unlocked candidate hint disappeared", async () => {
+    const prepare = vi.spyOn(agendaProof, "prepareCommittedAgendaStep")
+    const step = { id: "step-1", ordinal: 0, attempt: 1, status: "streaming", taskId: "root-1",
+      inputThroughSequence: "4", consumedInputIds: ["input-1"], inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 }
+    const fake = pool({ proofHint: false, turn: { source: "user", executionMode: "canonical_task_graph",
+      input: { goal: "Find jobs", clientMessageId: "start", content: [{ type: "text", text: "Find jobs" }],
+        intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT }, rootTaskId: "root-1", contextSnapshotId: null,
+      modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: {} }, steps: [step],
+      events: [agendaEvent("20", {}, { inputThroughSequence: 4n, consumedInputIds: ["input-1"] })] })
+    try { await expect(loadCanonicalTurnState(fake, lease)).rejects.toThrow("committed_agenda_resume_fence_invalid"); expect(prepare).not.toHaveBeenCalled() }
+    finally { prepare.mockRestore() }
+  })
+
+  it("rejects an ordinary streaming Objective with no committed receipt before the runner can start a new Step", async () => {
+    const prepare = vi.spyOn(agendaProof, "prepareCommittedAgendaStep")
+    const fake = pool({ turn: { source: "user", executionMode: "canonical_task_graph",
+      input: { goal: "Find jobs", clientMessageId: "start", content: [{ type: "text", text: "Find jobs" }],
+        intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT }, rootTaskId: "root-1", contextSnapshotId: null,
+      modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: {} },
+      steps: [{ id: "step-1", ordinal: 0, attempt: 1, status: "streaming", taskId: "root-1",
+        inputThroughSequence: "4", consumedInputIds: ["input-1"], inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 }] })
+    try { await expect(loadCanonicalTurnState(fake, lease)).rejects.toThrow("committed_agenda_resume_fence_invalid"); expect(prepare).not.toHaveBeenCalled() }
+    finally { prepare.mockRestore() }
+  })
+
+  it.each([
+    ["missing content", { goal: "Find jobs", clientMessageId: "start", intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT }],
+    ["missing client message", { goal: "Find jobs", content: [{ type: "text", text: "Find jobs" }], intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT }],
+    ["unrecognized field", { goal: "Find jobs", clientMessageId: "start", content: [{ type: "text", text: "Find jobs" }],
+      intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, unexpected: true }],
+  ])("rejects a streaming Objective whose strict envelope has %s", async (_name, input) => {
+    const fake = pool({ turn: { source: "user", executionMode: "canonical_task_graph", input, rootTaskId: "root-1",
+      contextSnapshotId: null, modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: {} },
+      steps: [{ id: "step-1", ordinal: 0, attempt: 1, status: "streaming", taskId: "root-1",
+        inputThroughSequence: "4", consumedInputIds: [], inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 }] })
+    await expect(loadCanonicalTurnState(fake, lease)).rejects.toThrow("committed_agenda_resume_fence_invalid")
+  })
+
+  it.each([
+    ["other intent", "user", SELECTED_JOB_BATCH_PREPARATION_INTENT],
+    ["automation", "automation", OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT],
+  ])("preserves existing streaming resume for %s", async (_name, source, intent) => {
+    const fake = pool({ turn: { source, executionMode: "canonical_task_graph", input: { goal: "Find jobs", intent }, rootTaskId: "root-1",
+      contextSnapshotId: null, modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: {} },
+      steps: [{ id: "step-1", ordinal: 0, attempt: 1, status: "streaming", taskId: "root-1",
+        inputThroughSequence: "4", consumedInputIds: [], inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 }] })
+    await expect(loadCanonicalTurnState(fake, lease)).resolves.toMatchObject({ resume: { nextOrdinal: 1 } })
+  })
+
   it("replays scoped steering markers as independent canonical control state", async () => {
     const fake = pool({
       turn: { input: { goal: "Find jobs" }, rootTaskId: "root-1", contextSnapshotId: null, modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: {} },
@@ -867,7 +1000,7 @@ describe("loadCanonicalTurnState", () => {
     expect(value.steeringMarkers?.applied).toHaveLength(1)
     expect(value.steeringMarkers?.active).toEqual([])
     expect(value.snapshot.toolObservations.some(item => item.id === "marker-observed")).toBe(false)
-    const eventQuery = fake.client.query.mock.calls.find(([sql]) => typeof sql === "string" && sql.includes('FROM "agent_events"'))?.[0]
+    const eventQuery = fake.client.query.mock.calls.find(([sql]) => typeof sql === "string" && sql.includes('SELECT event."id", event."type"'))?.[0]
     expect(eventQuery).toContain('event."id"')
     expect(eventQuery).toContain('event."actor"')
     expect(eventQuery).toContain('event_session."userId" AS "userId"')
@@ -906,6 +1039,7 @@ describe("loadCanonicalTurnState", () => {
 
   describe("closed TaskGraph denial recovery", () => {
     const scope = { userId: "user-1", sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1" }
+    const graphItemId = taskGraphItemId(scope.rootTaskId)
     const feedbackLead = "TaskGraph required evidence is missing, invalid, failed, or unresolved; node and criterion fields are 1-based ordinals in the current TaskGraph. Replan or repair affected criteria before completing."
     const makeDenial = (stepId: string, ordinal: number, offset: number, consumedInputIds: readonly string[] = ["input-3"],
       feedback = feedbackLead, proofDigest = digest) => {
@@ -1017,7 +1151,7 @@ describe("loadCanonicalTurnState", () => {
         ...(node.repairOf ? { repairOf: node.repairOf } : {}),
       }))
       return buildTaskGraphDenialCheckpoint({ rootTaskId: scope.rootTaskId, tasks, state: null,
-        item: { id: "graph-item", revision, content: {}, createdAt: new Date(1) },
+        item: { id: graphItemId, revision, content: {}, createdAt: new Date(1) },
         snapshot: { schemaVersion: TASK_GRAPH_SNAPSHOT_VERSION, nodes } }, scope.rootTaskId)
     }
     const checkpoint = currentCheckpoint(4, false)
@@ -1038,7 +1172,8 @@ describe("loadCanonicalTurnState", () => {
       verificationRequirements: { schemaVersion: "agent-harness.v2.objective-requirements.v1",
         requirements: [{ id: "finding-count", check: { kind: "finding_count_gte", minimum: 1 } }] } }
     async function load(denials: readonly ReturnType<typeof makeDenial>[], source = "user") {
-      const turn = { input: objectiveInput, source,
+      const turn = { input: { ...objectiveInput, content: [{ type: "text", text: "Find jobs" }], clientMessageId: "fixture-objective-start" },
+        source, executionMode: "canonical_task_graph",
         rootTaskId: scope.rootTaskId, contextSnapshotId: null, modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: {} }
       return loadCanonicalTurnState(pool({ turn, steps: denials.map(denial => denial.step), events: denials.flatMap(denial => denial.events) }), lease, stepNow)
     }
@@ -1163,9 +1298,48 @@ describe("loadCanonicalTurnState", () => {
       const other = analyst("second-target", [{ id: "separate-finding", check: { kind: "finding_count_gte", minimum: 2 } }])
       const otherFailure = verified(other, 9, false)
       function graphClient(graphNodes: StoredTaskGraphNode[], graphTasks: GraphTaskRow[], revision = 4) {
+        const content = { schemaVersion: TASK_GRAPH_SNAPSHOT_VERSION, nodes: graphNodes }
+        const stepId = `fixture-plan-step-${revision}`
+        const plan = {
+          eligible: true,
+          id: `fixture-plan-event-${revision}`,
+          type: "item.delta",
+          actor: "orchestrator",
+          itemId: graphItemId,
+          taskId: scope.rootTaskId,
+          sequence: String(100 + revision),
+          causationId: stepId,
+          correlationId: scope.turnId,
+          idempotencyKey: taskGraphProposalKey(scope.rootTaskId, revision - 1),
+          payload: {
+            kind: "proposal",
+            fingerprint: "a".repeat(64),
+            revision,
+            content,
+            receipt: {
+              status: "accepted",
+              revision,
+              nodes: graphNodes.map(node => ({ key: node.key, taskId: node.taskId, status: "queued" })),
+              readyTaskIds: graphNodes.map(node => node.taskId),
+            },
+            item: {
+              schemaVersion: AGENT_STREAM_SCHEMA_VERSION,
+              id: graphItemId,
+              sessionId: scope.sessionId,
+              turnId: scope.turnId,
+              taskId: scope.rootTaskId,
+              type: TASK_GRAPH_ITEM_TYPE,
+              revision,
+              stepId,
+              content,
+            },
+          },
+        }
         return { query: vi.fn(async (sql: string) => {
-          if (sql.includes('FROM "agent_items" AS item')) return { rows: [{ id: "graph-item", revision, createdAt: stepNow,
-            content: { schemaVersion: TASK_GRAPH_SNAPSHOT_VERSION, nodes: graphNodes },
+          if (sql.includes("WITH marks AS")) return { rows: [], rowCount: 0 }
+          if (sql.includes('LEFT JOIN LATERAL') && sql.includes('AS "eligible"')) return { rows: [plan], rowCount: 1 }
+          if (sql.includes('FROM "agent_items" AS item')) return { rows: [{ id: graphItemId, revision, createdAt: stepNow,
+            content,
             turnSource: "user", turnExecutionMode: "canonical_task_graph", turnInput: grouped ? objectiveInput : undefined }], rowCount: 1 }
           if (sql.includes('FROM "sub_agent_tasks" AS task')) return { rows: graphTasks, rowCount: graphTasks.length }
           if (sql.includes('FROM "agent_events" AS event')) return { rows: [], rowCount: 0 }
@@ -1621,7 +1795,7 @@ describe("loadCanonicalTurnState", () => {
     expect(value.snapshot.toolObservations[0]?.content).toMatchObject({ output: { jobs: [{ id: "job-1" }] } })
     expect(fake.client.query.mock.calls[0]?.[0]).toBe("BEGIN")
     expect(fake.client.query.mock.calls[1]?.[0]).toContain("set_config")
-    const turnQuery = fake.client.query.mock.calls.find(([sql]) => typeof sql === "string" && sql.includes('FROM "agent_turns"'))?.[0]
+    const turnQuery = fake.client.query.mock.calls.find(([sql]) => typeof sql === "string" && sql.includes('SELECT "id", "sessionId", "userId", "source"'))?.[0]
     expect(turnQuery).toContain('"leaseExpiresAt" > $6')
     expect(fake.client.query.mock.calls.at(-1)?.[0]).toBe("COMMIT")
   })
@@ -1738,7 +1912,7 @@ describe("loadCanonicalTurnState", () => {
     expect(value.resume).toMatchObject({ nextOrdinal: 5, stepCount: 2, usage: { inputTokens: 3, outputTokens: 3 } })
     expect(value.snapshot.steerHistory).toEqual([{ id: "history:assistant:root-message", content: { role: "assistant", text: "root history" } }])
     expect(JSON.stringify(value.snapshot)).not.toContain("private child")
-    const stepQuery = fake.client.query.mock.calls.find(([sql]) => typeof sql === "string" && sql.includes('FROM "agent_steps"') && !sql.includes('MAX'))
+    const stepQuery = fake.client.query.mock.calls.find(([sql]) => typeof sql === "string" && sql.includes('SELECT "id", "taskId", "ordinal"'))
     expect(stepQuery?.[0]).toContain('"taskId" IS NULL OR "taskId" = $3')
   })
 

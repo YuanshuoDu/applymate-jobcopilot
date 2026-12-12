@@ -7,12 +7,15 @@ import { canonicalTaskGraphJson, taskGraphState, parseTaskGraphSnapshot } from "
 import { evaluateTaskGraphVerification, evaluateTaskGraphVerificationWithReverifiedEmptyAnalyst, TASK_GRAPH_VERIFICATION_EVIDENCE_SCHEMA_VERSION, TASK_GRAPH_VERIFICATION_SCHEMA_VERSION } from "../planning/task-graph-verification.js"
 import { TASK_GRAPH_EMPTY_ANALYST_VERIFIER_VERSION, TASK_GRAPH_VERIFIER_VERSION } from "./task-graph-verification-report.js"
 import { ROLE_RESULT_SCHEMA, validateRoleResult } from "./role-results.js"
+import * as pgVerification from "./task-graph-pg-verification.js"
 import { taskGraphResultDigest } from "./task-graph-pg-verification.js"
+import { readObjectiveAnalystLocationPlanBinding, type ObjectiveAnalystLocationBinding } from "./task-graph-analyst-location-binding.js"
 import { verifyCompletedScoutDependencies, type TaskGraphCompletedDependencyProof } from "./task-graph-pg-completed-dependency-verification.js"
 import { emptyAnalystCoverageDigest } from "./task-graph-empty-analyst-proof.js"
 import { loadTaskGraphVerificationReceipts, type TaskGraphVerificationReceipts } from "./task-graph-pg-verification-receipts.js"
 
 vi.mock("./task-graph-pg-completed-dependency-verification.js", () => ({ verifyCompletedScoutDependencies: vi.fn() }))
+vi.mock("./task-graph-analyst-location-binding.js", () => ({ readObjectiveAnalystLocationPlanBinding: vi.fn() }))
 vi.mock("./task-graph-pg-verification-receipts.js", () => ({ loadTaskGraphVerificationReceipts: vi.fn() }))
 
 const scope: GraphIdentityScope = { userId: "user-1", sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1", parentTaskId: "root-1" }
@@ -129,6 +132,7 @@ function failedEmptyReport(value = emptyAnalystResult()) {
 describe("revalidateTaskGraphDependencyBindings", () => {
   beforeEach(() => {
     vi.mocked(verifyCompletedScoutDependencies).mockResolvedValue(proof)
+    vi.mocked(readObjectiveAnalystLocationPlanBinding).mockReset().mockResolvedValue({ kind: "absent" })
     vi.mocked(loadTaskGraphVerificationReceipts).mockReset()
   })
 
@@ -149,6 +153,55 @@ describe("revalidateTaskGraphDependencyBindings", () => {
     const current = completedLoaded()
     await expect(revalidateTaskGraphDependencyBindings(client, scope, current)).resolves.toBe(current)
     expect(verifyCompletedScoutDependencies).toHaveBeenCalledWith(client, scope, snapshot, nodes[1])
+  })
+
+  it.each([
+    ["selected city", "job-1", "valid", true],
+    ["membership-valid other city", "job-2", "valid", false],
+    ["missing required binding", "job-1", "missing_binding", false],
+    ["missing required report", "job-1", "missing_report", false],
+    ["stale Scout attempt", "job-1", "stale_scout", false],
+    ["changed Analyst report digest", "job-1", "stale_report", false],
+  ] as const)("reads a completed location-bound Analyst from a fresh graph for %s", async (_label, jobId, variant, pass) => {
+    const projection = { ...scoutProjection, candidates: [
+      ...scoutProjection.candidates, { jobId: "job-2", evidenceIds: ["read:job:job-2"] },
+    ], evidenceIds: ["read:job:job-1", "read:job:job-2"] }
+    const verifiedScout: TaskGraphCompletedDependencyProof = { ...proof, projections: new Map([["scout", projection]]),
+      bindings: variant === "stale_scout" ? [{ ...bindings[0]!, attemptCount: 2 }] : bindings,
+      scoutLocationCandidatesByNodeKey: new Map([["scout", [
+        { ...projection.candidates[0]!, observedLocation: "dublin", locationEvidenceStatus: "verified" },
+        { ...projection.candidates[1]!, observedLocation: "berlin", locationEvidenceStatus: "verified" },
+      ]]]) }
+    const value = analystResult(jobId)
+    const originalReport = reportFor(value, snapshot, verifiedScout.projections)
+    expect(originalReport.status).toBe("passed")
+    const current = loaded({ status: "completed", structuredResult: value,
+      ...(variant === "missing_report" ? {} : { taskGraphVerificationReport: variant === "stale_report"
+        ? { ...originalReport, evidenceDigest: "f".repeat(64) } : originalReport }),
+    }, snapshot, "completed", 8)
+    vi.mocked(verifyCompletedScoutDependencies).mockResolvedValue(verifiedScout)
+    vi.mocked(readObjectiveAnalystLocationPlanBinding).mockResolvedValue(variant === "missing_binding" ? { kind: "invalid" }
+      : { kind: "bound", binding: { answer: { selectedLocation: "dublin" }, scout: bindings[0]! } as ObjectiveAnalystLocationBinding })
+    const { dependencyBindings: _originalBindings, ...report } = originalReport
+    const rebuild = vi.spyOn(pgVerification, "verifyCompletedTaskGraphNodeEvidence").mockResolvedValue({
+      report, verified: true, evaluation: report,
+      projection: { schemaVersion: TASK_GRAPH_VERIFICATION_EVIDENCE_SCHEMA_VERSION, role: "analyst",
+        findings: value.findings, evidenceIds: value.evidence.map(item => item.id) }, structuredResult: value,
+    })
+    const query = vi.fn(async () => { throw new Error("unexpected_graph_load") })
+    const client = { query } as unknown as Pick<pg.PoolClient, "query">
+    try {
+      const readback = revalidateTaskGraphDependencyBindings(client, scope, current)
+      if (pass) await expect(readback).resolves.toBe(current)
+      else await expect(readback).rejects.toThrow("task_graph_verification_report_invalid")
+      expect(readObjectiveAnalystLocationPlanBinding).toHaveBeenLastCalledWith(client, scope, current, nodes[1])
+      expect(query).not.toHaveBeenCalled()
+      if (pass) {
+        expect(verifyCompletedScoutDependencies).toHaveBeenLastCalledWith(client, scope, snapshot, nodes[1], { expectedLocationBinding: bindings[0] })
+        expect(rebuild).toHaveBeenCalledWith(client, expect.objectContaining({ scope: { ...scope, taskId: nodes[1]!.taskId, attemptCount: 2 },
+          dependencies: verifiedScout.projections, structuredResult: value }))
+      }
+    } finally { rebuild.mockRestore() }
   })
 
   it("accepts matching bounded descriptions for the same verified Scout candidate", async () => {
