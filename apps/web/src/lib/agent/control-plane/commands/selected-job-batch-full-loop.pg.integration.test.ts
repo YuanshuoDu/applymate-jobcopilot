@@ -80,6 +80,7 @@ const describeWithServices = enabled ? describe : describe.skip
 const db = new PrismaClient({ datasources: { db: { url: databaseUrl ?? PG_URL } } })
 const workerCwd = resolve(process.cwd(), "../worker")
 const fixturePath = resolve(workerCwd, "src/queue/selected-job-batch-full-loop.fixture.mjs")
+const reviewedProofFixturePath = resolve(workerCwd, "src/queue/selected-job-batch-reviewed-proof.fixture.mjs")
 
 type Fixture = ChildProcess & { readonly lines: string[]; readonly errors: string[]; spawnFailed: boolean }
 let worker: Fixture | undefined
@@ -156,6 +157,41 @@ async function stopWorker(child: Fixture | undefined): Promise<void> {
     child.kill("SIGKILL")
     await waitForExit(child, 1_000)
   }
+}
+
+async function runReviewedProofFixture(input: unknown): Promise<boolean> {
+  const child = spawn(process.execPath, ["--import", "tsx", reviewedProofFixturePath], {
+    cwd: workerCwd,
+    env: { ...process.env, CI: "true", DATABASE_URL: databaseUrl!, AGENT_RUNTIME_PG_TEST_URL: databaseUrl!,
+      REDIS_URL: redisUrl!, AGENT_TURN_REDIS_TEST_URL: redisUrl!, AGENT_RUNTIME_PG_TEST_DISPOSABLE: "true",
+      AGENT_RUNTIME_PG_TEST_REQUIRED: "true", AGENT_TURN_REDIS_TEST_DISPOSABLE: "true",
+      RUN_AGENT_TURN_REDIS_INTEGRATION: "1", SELECTED_JOB_BATCH_FULL_LOOP_USER_ID: userId },
+    stdio: ["pipe", "pipe", "pipe"],
+  }) as Fixture
+  Object.defineProperties(child, { lines: { value: [] }, errors: { value: [] }, spawnFailed: { value: false, writable: true } })
+  let pending = "", resultCount = 0, unexpectedOutput = false
+  child.on("error", () => { child.spawnFailed = true })
+  child.stdin?.on("error", () => { child.spawnFailed = true })
+  child.stderr?.resume()
+  child.stdout?.setEncoding("utf8")
+  child.stdout?.on("data", chunk => {
+    pending += String(chunk)
+    if (pending.length > 256) { pending = ""; unexpectedOutput = true; return }
+    const parts = pending.split("\n")
+    pending = parts.pop() ?? ""
+    for (const line of parts.map(value => value.trim()).filter(Boolean)) {
+      if (line === "BATCH_REVIEWED_PROOF_RESULT true true true") resultCount++
+      else unexpectedOutput = true
+    }
+  })
+  child.stdin?.end(`${JSON.stringify(input)}\n`)
+  const exited = await waitForExit(child, 30_000)
+  if (!exited) { child.kill("SIGKILL"); await waitForExit(child, 1_000); return false }
+  if (pending.trim()) {
+    if (pending.trim() === "BATCH_REVIEWED_PROOF_RESULT true true true") resultCount++
+    else unexpectedOutput = true
+  }
+  return !child.spawnFailed && child.exitCode === 0 && resultCount === 1 && !unexpectedOutput
 }
 
 function plain(value: unknown): Record<string, unknown> | null {
@@ -666,6 +702,25 @@ describeWithServices("selected-job batch production full-loop", () => {
     expect(workbenchText).not.toContain("BATCH_FEEDBACK_JOB_1_ONLY")
     expect(workbenchText).not.toContain("BATCH_FEEDBACK_JOB_2_MUST_NOT_LEAK")
     expect(workbenchText).not.toContain("Synthetic corrected job-specific cover letter")
+
+    const slot2WriterNode = nodes.find(node => node.key === "writer-slot-2")
+    const slot2ReviewerNode = nodes.find(node => node.key === "reviewer-slot-2")
+    if (typeof terminalGraph?.id !== "string" || typeof correctionWriterNode?.taskId !== "string"
+      || typeof correctionReviewerNode?.taskId !== "string" || typeof slot2WriterNode?.taskId !== "string"
+      || typeof slot2ReviewerNode?.taskId !== "string" || typeof correctionReview?.reviewHash !== "string"
+      || typeof independentReview?.reviewHash !== "string") throw new Error("Completed batch proof bindings are incomplete")
+    expect(await runReviewedProofFixture({
+      scope: { sessionId, sourceTurnId: turnId, rootTaskId, graphItemId: terminalGraph.id,
+        graphRevision: terminalRevision, staleGraphRevision: terminalRevision - 1 },
+      expectedSlots: [
+        { slotId: SELECTED_JOB_BATCH_SLOT_IDS[0], jobId: jobIds[0], writerTaskId: correctionWriterNode.taskId,
+          reviewerTaskId: correctionReviewerNode.taskId, artifactId: correctedDraft.artifactId, version: correctedDraft.version,
+          contentHash: correctedDraft.contentHash, sourceDigest: correctedDraft.sourceDigest, reviewHash: correctionReview.reviewHash },
+        { slotId: SELECTED_JOB_BATCH_SLOT_IDS[1], jobId: jobIds[1], writerTaskId: slot2WriterNode.taskId,
+          reviewerTaskId: slot2ReviewerNode.taskId, artifactId: independentDraft.artifactId, version: independentDraft.version,
+          contentHash: independentDraft.contentHash, sourceDigest: independentDraft.sourceDigest, reviewHash: independentReview.reviewHash },
+      ],
+    })).toBe(true)
 
     const finalItem = await db.agentItem.findFirst({ where: { sessionId, turnId, taskId: rootTaskId,
       type: "agent_message", phase: "final_answer", status: "completed" }, select: { content: true } })
