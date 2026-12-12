@@ -16,6 +16,7 @@ vi.mock("@/lib/safe-auth", () => ({ safeAuth: async () => null }))
 
 const DATABASE_NAME = "applymate_agent_brain_ci"
 const FLAG_ENVIRONMENT = "development"
+const OWNED_TURN_EXECUTE_MARKER = "FIXTURE_TURN_EXECUTE"
 const targetEventKey = (turnId: string) => `turn:${turnId}:event:turn-started`
 const chronologyWitnessEventType = "agent.plan.root_task_history_chronology_witness"
 const chronologyWitnessSchemaVersion = "agent-harness.v2.root-task-history-chronology-witness.v1"
@@ -81,7 +82,7 @@ const workerCwd = resolve(process.cwd(), "../worker")
 const workerFixturePath = resolve(workerCwd, "src/queue/worker-event-sse-reconnect.fixture.mjs")
 let testDb: typeof import("@/lib/db").db | undefined
 
-function startWorker(): FixtureChild {
+function startWorker(userId: string, sessionId: string, turnId: string): FixtureChild {
   const child = spawn(process.execPath, ["--import", "tsx", workerFixturePath], {
     cwd: workerCwd,
     env: {
@@ -93,6 +94,9 @@ function startWorker(): FixtureChild {
       AGENT_RUNTIME_PG_TEST_REQUIRED: "true",
       AGENT_TURN_REDIS_TEST_URL: redisUrl!,
       AGENT_TURN_REDIS_TEST_DISPOSABLE: "true",
+      AGENT_WORKER_SSE_FIXTURE_USER_ID: userId,
+      AGENT_WORKER_SSE_FIXTURE_SESSION_ID: sessionId,
+      AGENT_WORKER_SSE_FIXTURE_TURN_ID: turnId,
     },
     stdio: ["pipe", "pipe", "pipe"],
   }) as FixtureChild
@@ -120,6 +124,96 @@ function startWorker(): FixtureChild {
 function workerExited(child: FixtureChild): boolean {
   return (child.exitCode !== null && child.exitCode !== undefined)
     || (child.signalCode !== null && child.signalCode !== undefined)
+}
+
+const COMPLETION_PROGRESS = [
+  "leaseLive", "firstLease", "dispatchPublished", "turnStarted", "rootPresent", "stepStarted",
+  "modelStarted", "modelCompleted", "toolCompleted", "rootTerminal", "turnTerminalEvent",
+] as const
+
+type CompletionProgress = (typeof COMPLETION_PROGRESS)[number]
+type CompletionProbeRow = Partial<Record<CompletionProgress | "scope" | "leaseOwner", unknown>>
+
+async function completionTimeoutEvidence(
+  db: NonNullable<typeof testDb>, scope: { userId: string; sessionId: string; turnId: string }, child: FixtureChild,
+) {
+  const workerState = {
+    worker: workerExited(child) ? "exited" : "running",
+    fixtureEntered: child.output.includes(OWNED_TURN_EXECUTE_MARKER),
+  }
+  const fixtureOwner = child.pid && Number.isSafeInteger(child.pid) && child.pid > 0
+    ? "worker-sse-reconnect-" + child.pid : null
+  let rows: CompletionProbeRow[]
+  try {
+    rows = await db.$transaction(client => client.$queryRaw<CompletionProbeRow[]>`
+      WITH owned_turn AS (
+        SELECT turn."id", turn."sessionId", turn."rootTaskId", turn."leaseOwnerId", turn."leaseExpiresAt", turn."leaseVersion"
+        FROM "agent_turns" AS turn
+        JOIN "agent_sessions" AS session ON session."id" = turn."sessionId" AND session."userId" = turn."userId"
+        WHERE turn."id" = ${scope.turnId} AND turn."sessionId" = ${scope.sessionId} AND turn."userId" = ${scope.userId}
+      )
+      SELECT CASE
+               WHEN turn."id" IS NOT NULL THEN 'owned'
+               WHEN EXISTS (SELECT 1 FROM "agent_turns" WHERE "id" = ${scope.turnId}) THEN 'foreign'
+               ELSE 'missing'
+             END AS "scope",
+             CASE
+               WHEN turn."id" IS NULL THEN 'unavailable'
+               WHEN turn."leaseOwnerId" IS NULL THEN 'none'
+               WHEN btrim(turn."leaseOwnerId") = '' THEN NULL
+               WHEN fixture."ownerId" IS NULL THEN 'unavailable'
+               WHEN turn."leaseOwnerId" = fixture."ownerId" THEN 'match'
+               ELSE 'other'
+             END AS "leaseOwner",
+             COALESCE(turn."leaseOwnerId" IS NOT NULL AND turn."leaseExpiresAt" > clock_timestamp(), false) AS "leaseLive",
+             COALESCE(turn."leaseVersion" = 1, false) AS "firstLease",
+             EXISTS (SELECT 1 FROM "agent_outbox" AS dispatch WHERE dispatch."topic" = 'agent.turn.dispatch'
+               AND dispatch."aggregateId" = turn."sessionId" AND dispatch."idempotencyKey" = 'turn-dispatch:' || turn."id"
+               AND dispatch."publishedAt" IS NOT NULL) AS "dispatchPublished",
+             root."id" IS NOT NULL AS "rootPresent",
+             COALESCE(root."status" IN ('completed', 'failed', 'interrupted', 'cancelled', 'closed'), false) AS "rootTerminal",
+             COALESCE(receipts."turnStarted", false) AS "turnStarted",
+             COALESCE(receipts."stepStarted", false) AS "stepStarted",
+             COALESCE(receipts."modelStarted", false) AS "modelStarted",
+             COALESCE(receipts."modelCompleted", false) AS "modelCompleted",
+             COALESCE(receipts."toolCompleted", false) AS "toolCompleted",
+             COALESCE(receipts."turnTerminalEvent", false) AS "turnTerminalEvent"
+      FROM (SELECT ${fixtureOwner}::text AS "ownerId") AS fixture
+      LEFT JOIN owned_turn AS turn ON true
+      LEFT JOIN "sub_agent_tasks" AS root ON root."id" = turn."rootTaskId" AND root."rootTaskId" = turn."rootTaskId"
+        AND root."sessionId" = turn."sessionId" AND root."turnId" = turn."id" AND root."parentTaskId" IS NULL
+      LEFT JOIN LATERAL (
+        SELECT "id" FROM "agent_steps" WHERE "sessionId" = turn."sessionId" AND "turnId" = turn."id"
+          AND "taskId" = root."id" AND "attempt" = root."attemptCount" ORDER BY "ordinal" DESC LIMIT 1
+      ) AS step ON true
+      LEFT JOIN LATERAL (
+        SELECT bool_or(event."type" = 'turn.started' AND event."idempotencyKey" = ${targetEventKey(scope.turnId)}) AS "turnStarted",
+               bool_or(event."type" = 'step.started' AND event."correlationId" = step."id") AS "stepStarted",
+               bool_or(event."type" = 'model.started' AND event."correlationId" = step."id") AS "modelStarted",
+               bool_or(event."type" = 'model.completed' AND event."correlationId" = step."id") AS "modelCompleted",
+               bool_or(event."type" = 'tool_call.completed' AND event."itemId" IS NOT NULL
+                 AND event."idempotencyKey" = 'turn:' || turn."id" || ':event:tool-finished:fixture-jobs-search') AS "toolCompleted",
+               bool_or(event."type" IN ('turn.completed', 'turn.failed', 'turn.interrupted', 'turn.cancelled', 'turn.closed')) AS "turnTerminalEvent"
+        FROM "agent_events" AS event
+        WHERE event."sessionId" = turn."sessionId" AND event."turnId" = turn."id" AND event."taskId" = root."id"
+      ) AS receipts ON true
+    `, { maxWait: 1_000, timeout: 2_000 })
+  } catch {
+    return { ...workerState, scope: "unavailable", leaseOwner: "unavailable" }
+  }
+  const row = Array.isArray(rows) && rows.length === 1 ? rows[0] : undefined
+  if (row?.scope === "missing" || row?.scope === "foreign") {
+    return { ...workerState, scope: row.scope, leaseOwner: "unavailable" }
+  }
+  if (row?.scope !== "owned"
+    || !["match", "other", "none", "unavailable"].some(value => value === row.leaseOwner)
+    || COMPLETION_PROGRESS.some(key => typeof row[key] !== "boolean")) {
+    return { ...workerState, scope: "malformed", leaseOwner: "unavailable" }
+  }
+  // The persisted lease label comes from the queue payload. Only the exact
+  // process-local execute marker proves which fixture reached execution.
+  const progress = Object.fromEntries(COMPLETION_PROGRESS.map(key => [key, row[key]]))
+  return { ...workerState, scope: "owned", leaseOwner: row.leaseOwner, progress }
 }
 
 async function workerFailureDiagnostics(db: NonNullable<typeof testDb>, sessionId: string, turnId: string): Promise<string> {
@@ -369,7 +463,7 @@ describeWithServices("agent events route replays a disconnected Worker event", (
     await disconnectedReader?.cancel()
     disconnectController.abort()
 
-    worker = startWorker()
+    worker = startWorker(ownerId, sessionId, turnId)
     await waitForWorkerLine(worker, "WORKER_READY")
     const completionDeadline = Date.now() + 25_000
     let turnStatus = ""
@@ -421,7 +515,10 @@ describeWithServices("agent events route replays a disconnected Worker event", (
       }
       await new Promise(resolveWait => setTimeout(resolveWait, 50))
     }
-    expect(turnStatus).toBe("completed")
+    const timeoutEvidence = turnStatus !== "completed"
+      ? await completionTimeoutEvidence(testDatabase, { userId: ownerId, sessionId, turnId }, worker) : undefined
+    expect(turnStatus, timeoutEvidence ? "Worker completion deadline: " + JSON.stringify(timeoutEvidence) : undefined).toBe("completed")
+    expect(worker.output.includes(OWNED_TURN_EXECUTE_MARKER), "worker_sse_fixture_execute_unobserved").toBe(true)
     expect(worker.output).toContain("FIXTURE_MODEL_USED")
     await stopWorker(worker)
 

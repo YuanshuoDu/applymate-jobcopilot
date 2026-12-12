@@ -1018,7 +1018,8 @@ describe("loadCanonicalTurnState", () => {
     const denialFeedback = (pending = false) => feedbackLead + " " + failedCriterion + (pending ? " repair=pending" : " repair=missing")
 
     async function load(denials: readonly ReturnType<typeof makeDenial>[], source = "user") {
-      const turn = { input: { goal: "Find jobs", intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT }, source,
+      const turn = { input: { goal: "Find jobs", content: [{ type: "text", text: "Find jobs" }], clientMessageId: "fixture-objective-start",
+        intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT }, source, executionMode: "canonical_task_graph",
         rootTaskId: scope.rootTaskId, contextSnapshotId: null, modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: {} }
       return loadCanonicalTurnState(pool({ turn, steps: denials.map(denial => denial.step), events: denials.flatMap(denial => denial.events) }), lease, stepNow)
     }
