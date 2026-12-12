@@ -53,12 +53,13 @@ describe('current Root wait target', () => {
     expect(readCurrentRootWaitTarget(owner, value, listed)).toEqual({ kind: 'invalid' })
   })
 
-  it('reads one exact waiting Root from the taskId response and merges only that current Turn and task', () => {
+  it.each([false, true])('reads and merges the exact waiting Root and its Turn (hasResult=%s)', hasResult => {
     const parsed = readCurrentRootWaitTarget(sessionId, projection, [])
     if (parsed.kind !== 'ready') throw new Error('expected current Root wait target')
-    const root = parseCurrentRootWaitTaskResponse(parsed.target, { tasks: [rootTask] })
-    expect(root).toEqual(rootTask)
-    expect(mergeCurrentRootWaitRows(parsed.target, root!, [], [])).toEqual({ turns: [turn], tasks: [rootTask] })
+    const row = { ...rootTask, hasResult }
+    const root = parseCurrentRootWaitTaskResponse(parsed.target, { tasks: [row] })
+    expect(root).toEqual(row)
+    expect(mergeCurrentRootWaitRows(parsed.target, root!, [], [])).toEqual({ turns: [turn], tasks: [row] })
     expect(currentRootWaitTaskLookupUrl(sessionId, rootTaskId)).toBe(
       `/api/agent/sessions/${sessionId}/tasks?taskId=${rootTaskId}`,
     )
@@ -105,7 +106,9 @@ describe('current Root wait target', () => {
     { ...rootTask, role: 'scout' },
     { ...rootTask, taskType: 'job_discovery' },
     { ...rootTask, status: 'running' },
-    { ...rootTask, hasResult: true },
+    { ...rootTask, status: 'completed', hasResult: true },
+    { ...rootTask, hasResult: undefined },
+    { ...rootTask, hasResult: 'true' },
     { ...rootTask, updatedAt: 'not-a-time' },
   ])('rejects a mismatched or stale exact task row', row => {
     expect(parseCurrentRootWaitTaskResponse(target, { tasks: [row] })).toBeNull()

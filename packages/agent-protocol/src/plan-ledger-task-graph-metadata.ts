@@ -1,6 +1,10 @@
 import type { TaskGraphSnapshotNode } from "./plan-ledger.js"
 import { isSelectedJobBatchTemplateId } from "./selected-job-batch-templates.js"
 import { isStrictNativeTaskGraphNode } from "./plan-ledger-native-metadata.js"
+import {
+  exact, record, strictObject, isCanonicalWorkbenchScoutLocationCheck, WORKBENCH_LOCATION_VERIFICATION_VERSION,
+  type WorkbenchTaskGraphReadOptions,
+} from "./plan-ledger-workbench-location-check.js"
 const BASE_KEYS = "dependsOn,depth,goal,key,successCriteria,taskId,templateId"
 const DISPOSITION_KEYS = BASE_KEYS + ",verificationDisposition"
 const VERIFICATION_KEYS = BASE_KEYS + ",verification,verificationDisposition"
@@ -16,16 +20,6 @@ const REPORT_REASONS = new Set([
   "role_mismatch", "canonical_evidence_missing", "canonical_evidence_invalid", "canonical_evidence_ambiguous",
   "result_invalid", "result_ambiguous", "result_evidence_unbound", "repair_target_unresolved",
 ])
-function record(value: unknown): value is Record<string, unknown> {
-  try {
-    if (!value || typeof value !== "object" || Array.isArray(value)) return false
-    const prototype = Object.getPrototypeOf(value)
-    return (prototype === Object.prototype || prototype === null) && Reflect.ownKeys(value).every(key => typeof key === "string")
-  } catch { return false }
-}
-function exact(value: Record<string, unknown>, keys: string): boolean {
-  return Reflect.ownKeys(value).sort().join(",") === keys
-}
 function exactNodeKeys(value: Record<string, unknown>, keys: string): boolean {
   return exact(value, keys) || Object.hasOwn(value, "registeredScoutEnvelope")
     && Reflect.ownKeys(value).filter(key => key !== "registeredScoutEnvelope").sort().join(",") === keys
@@ -92,17 +86,7 @@ function check(value: unknown, role: "scout" | "analyst"): boolean {
     && positive(value.minimumFindings) && typeof value.minimumScore === "number" && Number.isFinite(value.minimumScore)
     && value.minimumScore >= 0 && value.minimumScore <= 10 && (value.aggregation === "any" || value.aggregation === "all")
 }
-function strictObject(value: unknown, keys: string): Record<string, unknown> | null {
-  try {
-    if (!record(value) || !exact(value, keys)) return null
-    const descriptors = Object.getOwnPropertyDescriptors(value)
-    return keys.split(",").every(key => {
-      const descriptor = descriptors[key]
-      return Boolean(descriptor && "value" in descriptor && descriptor.enumerable === true)
-    }) ? value : null
-  } catch { return null }
-}
-export function readPersistedTaskGraphVerificationSelectors(value: unknown): { role: "scout" | "analyst"; dependencyNodeKeys: readonly string[] } | null | undefined {
+export function readPersistedTaskGraphVerificationSelectors(value: unknown, workbench?: WorkbenchTaskGraphReadOptions): { role: "scout" | "analyst"; dependencyNodeKeys: readonly string[] } | null | undefined {
   try {
     const template = record(value) && Object.getOwnPropertyDescriptor(value, "templateId")
     if (!template) return undefined
@@ -112,7 +96,8 @@ export function readPersistedTaskGraphVerificationSelectors(value: unknown): { r
     const rawVerification = Object.getOwnPropertyDescriptor(value, "verification")
     if (!rawVerification) return undefined
     const verification = strictObject("value" in rawVerification ? rawVerification.value : null, "criteria,role,schemaVersion")
-    if (!verification || verification.role !== templateRole || verification.schemaVersion !== VERIFICATION_VERSION) return null
+    if (!verification || verification.role !== templateRole || (verification.schemaVersion !== VERIFICATION_VERSION
+      && !(workbench && verification.schemaVersion === WORKBENCH_LOCATION_VERIFICATION_VERSION))) return null
     if (!Array.isArray(verification.criteria) || verification.criteria.length < 1 || verification.criteria.length > 8
       || Reflect.ownKeys(verification.criteria).length !== verification.criteria.length + 1) return null
     const selectors: string[] = []
@@ -134,14 +119,18 @@ function positive(value: unknown): value is number {
   return Number.isSafeInteger(value) && Number(value) >= 1 && Number(value) <= 50
 }
 
-function verification(value: unknown, templateId: unknown): boolean {
+function verification(value: unknown, templateId: unknown, workbench?: WorkbenchTaskGraphReadOptions): boolean {
   const role = templateId === "scout" ? "scout" : templateId === "analyst" ? "analyst" : null
   if (!role || !record(value) || !exact(value, "criteria,role,schemaVersion")
-    || value.schemaVersion !== VERIFICATION_VERSION || value.role !== role || !dense(value.criteria, 1, 8)) return false
+    || value.role !== role || !dense(value.criteria, 1, 8)) return false
+  const locationOptions = value.schemaVersion === WORKBENCH_LOCATION_VERIFICATION_VERSION ? workbench : undefined
+  if (value.schemaVersion !== VERIFICATION_VERSION && (!locationOptions || !strictObject(value, "criteria,role,schemaVersion"))) return false
   const ids = new Set<string>()
-  return value.criteria.every(item => {
-    if (!record(item) || !exact(item, "check,id") || typeof item.id !== "string" || !CRITERION_ID.test(item.id) || ids.has(item.id)
-      || !check(item.check, role)) return false
+  return value.criteria.every(raw => {
+    const item = locationOptions ? strictObject(raw, "check,id") : raw
+    if (!record(item) || !exact(item, "check,id") || typeof item.id !== "string" || !CRITERION_ID.test(item.id) || ids.has(item.id)) return false
+    const location = role === "scout" && locationOptions !== undefined && isCanonicalWorkbenchScoutLocationCheck(item.check, locationOptions)
+    if (!location && !check(item.check, role)) return false
     ids.add(item.id)
     return true
   })
@@ -164,7 +153,7 @@ function repairOf(value: unknown): boolean {
 }
 
 /** Structural-only parser for persisted V2 nodes; metadata is removed from the public projection. */
-export function parsePersistedTaskGraphNode(value: unknown): TaskGraphSnapshotNode | null {
+export function parsePersistedTaskGraphNode(value: unknown, workbench?: WorkbenchTaskGraphReadOptions): TaskGraphSnapshotNode | null {
   try {
     if (!record(value)) return null
     const nativeDeclared = Object.hasOwn(value, "nativeDelegation") || value.templateId === "native"
@@ -181,7 +170,7 @@ export function parsePersistedTaskGraphNode(value: unknown): TaskGraphSnapshotNo
     const hasVerification = Object.hasOwn(value, "verification")
     const disposition = shape === "base" ? (hasVerification ? "typed" : "legacy_unverified") : value.verificationDisposition
     if (disposition !== "typed" && disposition !== "legacy_unverified" && disposition !== "specialized") return null
-    if (disposition === "typed" ? !hasVerification || !verification(value.verification, value.templateId) : hasVerification) return null
+    if (disposition === "typed" ? !hasVerification || !verification(value.verification, value.templateId, workbench) : hasVerification) return null
     if (disposition === "specialized" && value.templateId !== "cover_letter_writer" && value.templateId !== "cover_letter_reviewer"
       && !isSelectedJobBatchTemplateId(value.templateId)) return null
     if (shape === "repair" && (disposition !== "typed" || !repairOf(value.repairOf))) return null
