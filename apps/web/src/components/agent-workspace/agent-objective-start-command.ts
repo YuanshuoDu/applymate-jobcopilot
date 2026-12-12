@@ -3,6 +3,7 @@ import type { ObjectiveSponsorshipTargetCountry } from "@jobcopilot/shared/objec
 import type { ObjectiveVerificationRequirements } from "@/lib/agent/control-plane/commands/types"
 import {
   ObjectiveStartCommandError,
+  MAX_OBJECTIVE_START_DRAFT_BYTES,
   normalizeAllowedLocationDraft,
   parseObjectiveSponsorshipTargetCountryDraft,
   validateObjectiveContextDraft,
@@ -72,7 +73,7 @@ export class AgentObjectiveStartCoordinator {
     let requirementsDraftKey: string
     try {
       requirementsDraftKey = JSON.stringify(existingRequirements ?? null) ?? ""
-      if (new TextEncoder().encode(requirementsDraftKey).byteLength > MAX_LOCATION_DRAFT_BYTES) {
+      if (new TextEncoder().encode(requirementsDraftKey).byteLength > MAX_OBJECTIVE_START_DRAFT_BYTES) {
         throw invalidInput("Objective verification requirements exceed the command limit")
       }
       const locations = normalizeAllowedLocationDraft(allowedLocationsDraft)
