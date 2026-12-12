@@ -20,6 +20,7 @@ import { estimateModelRequestAdmission } from "./turns/model-request-admission.j
 import { runTurnExecutionLoop } from "./turns/turn-execution-loop.js"
 import { PLAN_SCHEMA_REPAIR_ERROR_CODE, PLAN_SCHEMA_REPAIR_INSTRUCTION } from "./turns/turn-execution-plan-repair.js"
 import { TurnLeaseError } from "./turns/lease.js"
+import type { ProviderResultUnknownCommit } from "./turns/turn-provider-result-unknown-terminal.js"
 import { toRepositoryJson } from "./turns/turn-engine-types.js"
 import type { TurnExecutionOptions, TurnExecutionStore } from "./turns/turn-execution-types.js"
 
@@ -50,7 +51,19 @@ type Scenario = {
   readonly abortOnDenial?: boolean
   readonly pauseOnNewStep?: boolean
   readonly otherDenial?: "copied" | "old_web" | "earlier_route"
+  readonly contextBinding?: boolean
 }
+
+const unknownCommit = {
+  status: "provider_result_unknown", errorCode: "provider_result_unknown", receiptEventId: "unknown-receipt",
+  contextDigest: "a".repeat(64),
+  events: [
+    { id: "unknown-step", type: "step.completed", itemId: null, correlationId: "step:1", causationId: "model-started",
+      payload: { stepId: "step:1", status: "failed", errorCode: "provider_result_unknown", taskId: rootTaskId } },
+    { id: "unknown-turn", type: "turn.failed", itemId: null, correlationId: lease.turnId, causationId: "unknown-step",
+      payload: { turnId: lease.turnId, taskId: rootTaskId, errorCode: "provider_result_unknown", finalItemId: null } },
+  ],
+} satisfies ProviderResultUnknownCommit
 
 async function fixture(scenario: Scenario = {}) {
   const updates: Array<Parameters<TurnExecutionStore["updateStep"]>[0]> = []
@@ -60,6 +73,7 @@ async function fixture(scenario: Scenario = {}) {
   const messages: string[] = []
   const operations: Array<{ operation: string; input: Record<string, unknown> }> = []
   const timeline: string[] = []
+  const recordProviderResultUnknown = vi.fn(async (_input: Parameters<NonNullable<TurnExecutionStore["recordProviderResultUnknown"]>>[0]) => unknownCommit)
   const controller = new AbortController()
   let authorizations = 0
   const fetch = vi.fn<typeof globalThis.fetch>(async (_url, init) => {
@@ -132,6 +146,7 @@ async function fixture(scenario: Scenario = {}) {
   }))
   const options: TurnExecutionOptions = {
     identity, scope: state.scope, goal: state.goal, snapshot, idFactory: key => key, signal: controller.signal,
+    ...(scenario.contextBinding ? { ordinaryObjectiveContextBinding: true } : {}),
     budget: { maxSteps: scenario.maxSteps ?? 3, maxInputTokens: 30, maxOutputTokens: 30, maxCostUsd: 1 },
     model, tools: scenario.schemaRepair ? [{ name: "agent.plan", version: "1", inputSchema: Type.Object({ valid: Type.Boolean() }, { additionalProperties: false }) }]
       : [{ name: "agent.list", version: "1" }], executeTool,
@@ -155,6 +170,7 @@ async function fixture(scenario: Scenario = {}) {
         events.push(input); return { id: input.id }
       },
       appendEvents: async inputs => { events.push(...inputs); return inputs.map(input => ({ id: input.id })) },
+      recordProviderResultUnknown,
       createItem: async ({ itemId }) => ({ id: itemId, revision: 0 }),
       updateItem: async ({ itemId, expectedRevision }) => ({ id: itemId, revision: expectedRevision + 1 }),
       recordFinalResponse: async ({ terminal }) => terminal ? { status: "completed", finalItemId: terminal.finalItemId, events: [] } : undefined,
@@ -169,7 +185,7 @@ async function fixture(scenario: Scenario = {}) {
         ] }
     } },
   }
-  return { options, loadAgentRoute, executeTool, operations, providerCalls, starts, updates, events, timeline, messages }
+  return { options, loadAgentRoute, executeTool, operations, providerCalls, starts, updates, events, timeline, messages, recordProviderResultUnknown }
 }
 
 describe("same-lease settings refresh", () => {
@@ -203,6 +219,28 @@ describe("same-lease settings refresh", () => {
     expect(JSON.stringify(run.providerCalls[1]?.request.messages)).toContain(PLAN_SCHEMA_REPAIR_INSTRUCTION)
     expect(run.updates.filter(update => update.errorCode === PLAN_SCHEMA_REPAIR_ERROR_CODE && update.status === "completed")).toHaveLength(1)
     expect(run.executeTool).not.toHaveBeenCalled()
+  })
+
+  it("keeps a bound exact pre-provider 409 on refresh and preserves its pending repair prompt", async () => {
+    const run = await fixture({ contextBinding: true, schemaRepair: true, maxSteps: 4 })
+    await expect(runTurnExecutionLoop(run.options)).resolves.toMatchObject({ status: "failed", errorCode: "invalid_output", stepCount: 3 })
+    expect(run.recordProviderResultUnknown).not.toHaveBeenCalled()
+    expect(run.loadAgentRoute).toHaveBeenCalledTimes(2)
+    expect(run.providerCalls).toHaveLength(2)
+    expect(JSON.stringify(run.providerCalls[1]?.request.messages)).toContain(PLAN_SCHEMA_REPAIR_INSTRUCTION)
+    const deniedStep = run.starts[1]?.stepId
+    expect(run.events.filter(event => event.correlationId === deniedStep && event.type.startsWith("model.")).map(event => event.type))
+      .toEqual(["model.started", "model.failed"])
+    expect(run.operations.filter(operation => operation.input.stepId === deniedStep).map(operation => operation.operation))
+      .toEqual(["authorize"])
+  })
+
+  it("still commits generic matching-code invocation failures as unknown results", async () => {
+    const run = await fixture({ contextBinding: true, otherDenial: "copied" })
+    await expect(runTurnExecutionLoop(run.options)).resolves.toMatchObject({ status: "failed", errorCode: "provider_result_unknown" })
+    expect(run.recordProviderResultUnknown).toHaveBeenCalledOnce()
+    expect(run.loadAgentRoute).toHaveBeenCalledOnce()
+    expect(run.providerCalls).toHaveLength(1)
   })
 
   it("lets a second exact 409 terminalize and consumes the original hard budget", async () => {
