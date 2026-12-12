@@ -1,7 +1,8 @@
 import type { Prisma } from '@prisma/client'
 import { isSafeEmptyScheduledAnalyzeCheckpoint } from './scheduled-taskgraph-source-change-task-cleanup'
 import { AnalyzeSourceChangedError, createAnalyzeSourceChangedErrorWithClaims, createAnalyzeSourceFingerprint, hasCompleteAnalyzeSourceFingerprints,
-  isAnalyzeSourceChangedError, MAX_ANALYZE_SOURCE_CHANGE_CLAIMS, readAnalyzeSourceChangedClaims, type AnalyzeSourceChangedClaim } from './stages/analyze-model-input'
+  analyzeResumeSelectionOrderBy, isAnalyzeSourceChangedError, MAX_ANALYZE_SOURCE_CHANGE_CLAIMS,
+  readAnalyzeSourceChangedClaims, type AnalyzeSourceChangedClaim } from './stages/analyze-model-input'
 import type { ScheduledTaskGraphPipelineOwner } from './scheduled-taskgraph-pipeline-checkpoint'
 import type { ScheduledGateReplayOwnerFence } from './approval/gate-replay'
 import type { ScheduledReceiptSourceHooks } from './approval/receipt-issue-owner'
@@ -49,8 +50,8 @@ export async function assertScheduledTaskGraphGateSourcesCurrent(
   }
   const expected = state[FINGERPRINT_FIELD]
   if (!hasCompleteAnalyzeSourceFingerprints(jobIds, expected)) throw new AnalyzeSourceChangedError()
-  const resume = await tx.resume.findFirst({ where: { userId: input.owner.userId, isDefault: true }, select: { id: true, content: true } })
-    ?? await tx.resume.findFirst({ where: { userId: input.owner.userId }, orderBy: { createdAt: 'desc' }, select: { id: true, content: true } })
+  const resume = await tx.resume.findFirst({ where: { userId: input.owner.userId }, orderBy: analyzeResumeSelectionOrderBy(),
+    select: { id: true, content: true } })
   if (!resume) throw sourceChangedError(state, input.owner.userId)
   const resumeText = resumeToText(resume.content as unknown as ResumeContent).slice(0, 2000)
   for (const jobId of [...jobIds].sort()) {

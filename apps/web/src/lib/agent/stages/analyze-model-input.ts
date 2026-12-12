@@ -27,6 +27,10 @@ const SOURCE_FINGERPRINT_DOMAIN = 'agent-harness.v2.analyze-source-input.v1'
 export const MAX_ANALYZE_SOURCE_CHANGE_CLAIMS = 128
 const sourceChangeClaimsByError = new WeakMap<object, readonly AnalyzeSourceChangedClaim[] | null>()
 
+export function analyzeResumeSelectionOrderBy(): Prisma.ResumeOrderByWithRelationInput[] {
+  return [{ isDefault: 'desc' }, { createdAt: 'desc' }, { id: 'desc' }]
+}
+
 export function isAnalyzeSourceChangedError(error: unknown): error is AnalyzeSourceChangedError {
   if (!(error instanceof Error) && (!error || typeof error !== 'object')) return false
   const row = error as { name?: unknown; code?: unknown }
@@ -223,9 +227,7 @@ export async function assertAnalyzeModelInputsCurrent(tx: Prisma.TransactionClie
 }
 
 async function currentResumeForUser(tx: Prisma.TransactionClient, userId: string) {
-  const selection = { where: { userId }, select: { id: true, content: true } } as const
-  return await tx.resume.findFirst({ ...selection, where: { ...selection.where, isDefault: true } })
-    ?? await tx.resume.findFirst({ ...selection, orderBy: { createdAt: 'desc' } })
+  return tx.resume.findFirst({ where: { userId }, orderBy: analyzeResumeSelectionOrderBy(), select: { id: true, content: true } })
 }
 
 function record(value: unknown): Record<string, unknown> | null {

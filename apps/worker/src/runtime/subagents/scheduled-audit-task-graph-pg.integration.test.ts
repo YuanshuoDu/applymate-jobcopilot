@@ -678,6 +678,32 @@ describeWithServices("scheduled Audit child on disposable PostgreSQL and Redis",
     await expectNoGateApprovalWrites(fixture)
   })
 
+  it("keeps the Analyze-selected Resume when no-default candidates share a creation timestamp", async () => {
+    const fixture = await createScheduledGatePrepareFixture(pool!, redisUrl!, { jobCount: 1 })
+    fixtureUsers.push(fixture.ids.userId)
+    const selectedResumeId = `scheduled-gate-resume-${fixture.ids.turnId}`
+    const alternateResumeId = `0-${selectedResumeId}`
+    const tiedAt = "2026-12-01T12:00:00.000Z"
+    const changed = await pool!.query(`UPDATE "Resume" SET "isDefault"=false, "createdAt"=$3::timestamptz,
+      "updatedAt"=$3::timestamptz WHERE "id"=$1 AND "userId"=$2 RETURNING "id"`,
+    [selectedResumeId, fixture.ids.userId, tiedAt])
+    if (changed.rowCount !== 1) throw new Error("scheduled Gate selected Resume was not scoped to its fixture owner")
+    await pool!.query(`INSERT INTO "Resume" ("id", "userId", "name", "content", "kind", "origin", "isDefault", "createdAt", "updatedAt")
+      VALUES ($1, $2, 'Fixture Tied Resume', $3::jsonb, 'base', 'manual', false, $4::timestamptz, $4::timestamptz)`,
+    [alternateResumeId, fixture.ids.userId, JSON.stringify({ summary: "Other tied resume" }), tiedAt])
+    const candidates = await pool!.query<{ id: string; isDefault: boolean; createdAt: Date }>(`SELECT "id", "isDefault", "createdAt"
+      FROM "Resume" WHERE "userId"=$1 ORDER BY "isDefault" DESC, "createdAt" DESC, "id" DESC`, [fixture.ids.userId])
+    expect(candidates.rows).toHaveLength(2)
+    expect(candidates.rows.every(row => !row.isDefault && row.createdAt.toISOString() === tiedAt)).toBe(true)
+    expect(candidates.rows[0]?.id).toBe(selectedResumeId)
+
+    await seedGateReceiptRequirements(fixture)
+    const response = await setupFetcher(fixture, { useReservedQualityReview: true, useStoredAiSettings: true })
+    const gate = await executeGateReceipt(fixture, response)
+    expect(debugRecord(gate.outcome)?.status).toBe("completed")
+    expect(await assertPersistedGateApprovalWitnesses(pool!, fixture, gate.gateTaskId)).toHaveLength(1)
+  })
+
   it("rejects Gate after the authenticated audit-apply writer changes the selected Resume", async () => {
     const fixture = await createScheduledGatePrepareFixture(pool!, redisUrl!, { jobCount: 1 })
     fixtureUsers.push(fixture.ids.userId)

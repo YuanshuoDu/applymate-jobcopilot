@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Prisma } from '@prisma/client'
 import type { ApprovalScopeInput } from './approval/types'
-import { createAnalyzeSourceFingerprint, AnalyzeSourceChangedError, readAnalyzeSourceChangedClaims } from './stages/analyze-model-input'
+import { analyzeResumeSelectionOrderBy, createAnalyzeSourceFingerprint, AnalyzeSourceChangedError, readAnalyzeSourceChangedClaims } from './stages/analyze-model-input'
 import { acquireScheduledTaskGraphGateSourceFence, assertScheduledTaskGraphGateSourcesCurrent, createScheduledTaskGraphGateOwnerFence,
   isScheduledTaskGraphGateSourceChangedError, isScheduledTaskGraphGateSourceProofInvalidError, scheduledTaskGraphGateReceiptSourceHooks,
   scheduledTaskGraphGateSourceFingerprintProjection } from './scheduled-taskgraph-gate-source'
@@ -81,6 +81,8 @@ describe('scheduled TaskGraph Gate source provenance', () => {
   it('accepts a legal zero score only with its exact current source fingerprint', async () => {
     const current = checkpoint([scoreRow('job-1', 0)])
     await expect(assertScheduledTaskGraphGateSourcesCurrent(tx, { owner, checkpoint: current })).resolves.toBeUndefined()
+    expect(mocks.resume).toHaveBeenCalledWith({ where: { userId: owner.userId }, orderBy: analyzeResumeSelectionOrderBy(),
+      select: { id: true, content: true } })
     expect(mocks.job).toHaveBeenCalledWith({ where: { id: 'job-1', userId: owner.userId }, select: {
       company: true, role: true, location: true, description: true, source: true, url: true,
     } })
