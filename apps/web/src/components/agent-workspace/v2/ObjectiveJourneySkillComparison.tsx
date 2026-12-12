@@ -74,12 +74,13 @@ export async function requestObjectiveJourneySkillComparison(input: {
   return response.ok && row ? parseObjectiveJourneySkillComparison(row.comparison) : undefined
 }
 
-export function bindObjectiveJourneySkillComparison(comparison: Comparison | undefined, expected: {
+export function bindObjectiveJourneySkillComparison(comparison: unknown, expected: {
   finalItemId: string; graphRevision: number; readySlotOrdinals: readonly number[]
 }): Comparison | undefined {
-  if (!comparison || comparison.finalItemId !== expected.finalItemId || comparison.graphRevision !== expected.graphRevision) return undefined
+  const parsed = parseObjectiveJourneySkillComparison(comparison)
+  if (!parsed || parsed.finalItemId !== expected.finalItemId || parsed.graphRevision !== expected.graphRevision) return undefined
   const ready = new Set(expected.readySlotOrdinals)
-  return comparison.skills.every(skill => skill.slotOrdinals.every(ordinal => ready.has(ordinal))) ? comparison : undefined
+  return parsed.skills.every(skill => skill.slotOrdinals.every(ordinal => ready.has(ordinal))) ? parsed : undefined
 }
 
 export function focusObjectiveJourneyJobSlot(ordinal: number, root?: ParentNode | null): boolean {
