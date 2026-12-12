@@ -9,9 +9,10 @@ import { loadObjectiveTailorChildSource } from "./objective-tailor-writer-source
 import type { GraphIdentityScope, LoadedGraph } from "./task-graph-pg-state.js"
 import type { SubagentLease } from "./types.js"
 
-const mocks = vi.hoisted(() => ({ binding: vi.fn(), waveInventory: vi.fn(), source: vi.fn(), readMaterial: vi.fn(), digest: vi.fn() }))
+const mocks = vi.hoisted(() => ({ binding: vi.fn(), waveInventory: vi.fn(), source: vi.fn(), readMaterial: vi.fn(), digest: vi.fn(), sourceProof: vi.fn() }))
 vi.mock("./objective-tailor-current-binding.js", () => ({ readCurrentObjectiveTailorBinding: mocks.binding }))
 vi.mock("./objective-tailor-wave-inventory.js", () => ({ readObjectiveTailorWaveInventory: mocks.waveInventory }))
+vi.mock("./objective-tailor-analyst-material.js", () => ({ readObjectiveTailorAnalystMaterialProofByNode: mocks.sourceProof }))
 vi.mock("./selected-job-artifact-context.js", () => ({ loadSelectedJobArtifactContext: mocks.source }))
 vi.mock("./scheduled-draft-job-material.js", () => ({
   readCurrentScheduledDraftJobMaterialDigest: mocks.readMaterial, scheduledDraftJobMaterialDigest: mocks.digest,
@@ -76,6 +77,7 @@ function waveFixture(role: "writer" | "reviewer" = "writer") {
   mocks.source.mockResolvedValue(source)
   mocks.digest.mockReturnValue(materialDigest)
   mocks.readMaterial.mockResolvedValue(materialDigest)
+  mocks.sourceProof.mockResolvedValue({ analystProofDigest: waveWitness.analystProofDigest })
   return { client, row, lease, context }
 }
 
@@ -125,6 +127,7 @@ function correctionWaveFixture(role: "writer" | "reviewer" = "writer") {
   mocks.source.mockResolvedValue(source)
   mocks.digest.mockReturnValue(materialDigest)
   mocks.readMaterial.mockResolvedValue(materialDigest)
+  mocks.sourceProof.mockResolvedValue({ analystProofDigest: waveWitness.analystProofDigest })
   return { client, lease, context, loaded }
 }
 
@@ -195,6 +198,14 @@ describe("Objective tailor child source", () => {
     expect(mocks.waveInventory).toHaveBeenCalledWith(client, scope, waveLoaded)
     expect(mocks.binding).not.toHaveBeenCalled()
     expect(mocks.source).toHaveBeenCalledWith(client, scope.userId, jobId)
+  })
+
+  it("rechecks exact private Analyst proof before a V2 Writer saves the draft", async () => {
+    const { client, lease } = waveFixture()
+    const result = await loadObjectiveTailorChildSource(client as never, scope, waveLoaded, lease)
+    mocks.sourceProof.mockResolvedValue({ analystProofDigest: "f".repeat(64) })
+    await expect(result!.assertCurrentDraftMaterial!(client as never, scope.userId, jobId)).resolves.toBe(false)
+    expect(mocks.sourceProof).toHaveBeenCalledWith(client, scope, expect.anything(), expect.anything(), "analyst-node", jobId, true)
   })
 
   it("admits the exact V2 Reviewer without granting Writer material commit authority", async () => {

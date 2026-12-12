@@ -9,10 +9,10 @@ import { bindObjectiveTailorWaveCandidateWitness, makeObjectiveTailorWaveCandida
   objectiveTailorWavePairPlan } from "./objective-tailor-wave-witness.js"
 import type { GraphIdentityScope, LoadedGraph } from "./task-graph-pg-state.js"
 import { TASK_GRAPH_REPAIR_RECEIPT_SCHEMA_VERSION, TASK_GRAPH_VERIFIER_VERSION } from "./task-graph-command-port.js"
-import type { ScheduledDraftAnalystRepairProof } from "./scheduled-draft-candidate-analyst-proof.js"
+import type { ScheduledDraftAnalystProof, ScheduledDraftAnalystRepairProof } from "./scheduled-draft-candidate-analyst-proof.js"
 import { scheduledDraftJobMaterialDigest } from "./scheduled-draft-job-material.js"
 
-const mocks = vi.hoisted(() => ({ proof: vi.fn(), receipt: vi.fn(), correction: vi.fn(), getJob: vi.fn() }))
+const mocks = vi.hoisted(() => ({ proof: vi.fn(), receipt: vi.fn(), correction: vi.fn(), getJob: vi.fn(), analystMaterial: vi.fn() }))
 vi.mock("./scheduled-draft-candidate-analyst-proof.js", async importOriginal => ({
   ...await importOriginal<typeof import("./scheduled-draft-candidate-analyst-proof.js")>(), readScheduledDraftAnalystProof: mocks.proof,
 }))
@@ -26,6 +26,7 @@ vi.mock("../../db/agent-artifact-repo.js", async importOriginal => ({
 vi.mock("./objective-tailor-correction-inventory.js", async importOriginal => ({
   ...await importOriginal<typeof import("./objective-tailor-correction-inventory.js")>(), readObjectiveTailorCorrectionInventory: mocks.correction,
 }))
+vi.mock("./objective-tailor-analyst-material.js", () => ({ readObjectiveTailorAnalystMaterialProof: mocks.analystMaterial }))
 import { bindObjectiveTailorCorrectionProof, objectiveTailorCorrectionNodeKeys } from "./objective-tailor-correction-proof.js"
 
 const scope: GraphIdentityScope = { userId: "user-1", sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1", parentTaskId: "root-1" }
@@ -165,7 +166,13 @@ function fixture(options: { revision?: number; corrections?: boolean | number; r
   return { client, loaded, rows, witnesses, repair }
 }
 
-beforeEach(() => { vi.clearAllMocks(); mocks.correction.mockReset() })
+beforeEach(() => {
+  vi.clearAllMocks(); mocks.correction.mockReset()
+  mocks.analystMaterial.mockImplementation(async (_client: unknown, _scope: unknown, _node: unknown,
+    proof: ScheduledDraftAnalystProof, jobId: string) => ({
+      materialDigest: proof.materialDigests.get(jobId), analystProofDigest: hash(proof.binding),
+    }))
+})
 
 describe("Objective Tailor wave inventory", () => {
   it("uses the same exact repaired Analyst proof for existing slots and later-wave candidates", async () => {
@@ -233,6 +240,12 @@ describe("Objective Tailor wave inventory", () => {
 
   it.each(["job", "material"] as const)("rejects a recalculated witness with an unproved %s", async mismatch => {
     const { client, loaded } = fixture({ mismatch })
+    expect(await readObjectiveTailorWaveInventory(client as never, scope, loaded)).toBeUndefined()
+  })
+
+  it("rejects an occupied wave when its private Analyst source proof is missing", async () => {
+    const { client, loaded } = fixture()
+    mocks.analystMaterial.mockResolvedValue(undefined)
     expect(await readObjectiveTailorWaveInventory(client as never, scope, loaded)).toBeUndefined()
   })
 

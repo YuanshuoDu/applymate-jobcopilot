@@ -4,6 +4,7 @@ import { parseObjectiveTailorGraph, type ObjectiveTailorGraph } from "@jobcopilo
 import { isTaskGraphTerminal } from "../planning/task-graph-transition-rules.js"
 import type { ScheduledDraftAnalystProof } from "./scheduled-draft-candidate-analyst-proof.js"
 import { createObjectiveTailorAnalystProofReader } from "./objective-tailor-candidate.js"
+import { readObjectiveTailorAnalystMaterialProof } from "./objective-tailor-analyst-material.js"
 import type { GraphIdentityScope, LoadedGraph } from "./task-graph-pg-state.js"
 import { canonicalTaskGraphJson, parseTaskGraphSnapshot, taskGraphItemId, type TaskGraphSnapshot } from "./task-graph-snapshot.js"
 import { makeObjectiveTailorWaveCandidateSelection, objectiveTailorWavePairPlan,
@@ -81,16 +82,17 @@ export async function readObjectiveTailorWaveInventory(
       || !matchesBaseContext(reviewerRow.context, pair.templatesByNodeKey.get(reviewer.key)?.context)) return undefined
     if (usedRows.has(writer.taskId) || usedRows.has(reviewer.taskId)) return undefined
     usedRows.add(writer.taskId); usedRows.add(reviewer.taskId)
+    const sourceNode = source.sourceSnapshot.nodes.find(node => node.key === witness.sourceAnalystKeys[0])
+    if (!sourceNode) return undefined
     let proof = analysts.get(witness.sourceAnalystKeys[0])
     if (!proof) {
-      const sourceNode = source.sourceSnapshot.nodes.find(node => node.key === witness.sourceAnalystKeys[0])
-      if (!sourceNode) return undefined
       proof = await readProof(sourceNode) ?? undefined
       if (!proof) return undefined
       analysts.set(witness.sourceAnalystKeys[0], proof)
     }
     const finding = proof.result.findings.filter(item => item.jobId === witness.candidate.jobId)
-    if (sha256(proof.binding) !== witness.analystProofDigest || finding.length !== 1 || finding[0]?.score !== witness.candidate.score
+    const materialProof = await readObjectiveTailorAnalystMaterialProof(client, scope, sourceNode, proof, witness.candidate.jobId)
+    if (!materialProof || materialProof.analystProofDigest !== witness.analystProofDigest || finding.length !== 1 || finding[0]?.score !== witness.candidate.score
       || proof.materialDigests.get(witness.candidate.jobId) !== witness.candidate.materialDigest) return undefined
     const correction = slot.correction ? await readObjectiveTailorCorrectionInventory({ client, scope, loaded,
       slot, witness, initialWriterTaskId: writer.taskId, initialReviewerTaskId: reviewer.taskId, rows }) : undefined

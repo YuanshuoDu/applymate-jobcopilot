@@ -2,6 +2,7 @@ import { OBJECTIVE_TAILOR_GRAPH_SCHEMA_VERSION } from "@jobcopilot/agent-protoco
 import type pg from "pg"
 import { resolveRootTaskVerificationRequirements } from "../context/root-task-objective.js"
 import { readCurrentScheduledDraftJobMaterialDigest } from "./scheduled-draft-job-material.js"
+import { readObjectiveTailorAnalystMaterialProofByNode } from "./objective-tailor-analyst-material.js"
 import { assertPlanningRootHasNoUnresolvedSteering } from "./pg-store-create.js"
 import { createGraphTasks } from "./task-graph-pg-create.js"
 import { requireTaskGraphContinuationBudget, hasPersistedPlanReceipt } from "./pg-task-graph-command-port-schedule.js"
@@ -77,7 +78,10 @@ export async function appendWaveWithClient(client: Queryable, raw: WaveInput): P
   for (const jobId of [...new Set(selections.map(value => value.candidate.jobId))].sort()) {
     const job = await client.query(`SELECT "id" FROM "Job" WHERE "id" = $1 AND "userId" = $2 FOR SHARE`, [jobId, scope.userId])
     const selection = selections.find(value => value.candidate.jobId === jobId)
-    if (job.rows.length !== 1 || !selection || await readCurrentScheduledDraftJobMaterialDigest(client, scope.userId, jobId) !== selection.candidate.materialDigest) {
+    const sourceProof = selection && await readObjectiveTailorAnalystMaterialProofByNode(client, scope, inventory.sourceSnapshot,
+      loaded.tasks, selection.sourceAnalystKeys[0], jobId)
+    if (job.rows.length !== 1 || !selection || !sourceProof || sourceProof.analystProofDigest !== selection.analystProofDigest
+      || await readCurrentScheduledDraftJobMaterialDigest(client, scope.userId, jobId) !== selection.candidate.materialDigest) {
       throw new TaskGraphCommandError("objective_tailor_wave_source_stale", "A candidate source material changed")
     }
   }
