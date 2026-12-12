@@ -391,12 +391,30 @@ describe("private Session-anchored owner build intent", () => {
 
     const restored = await read(db.client, owner, expected.id)
     expect(restored).toMatchObject({ status: "exact", sessionId: anchor, publication: "pending",
-      binding: { id: expected.id, data: { schemaVersion: ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V3 } } })
+      binding: { id: expected.id, data: {
+        schemaVersion: ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V3, sourceSessionId: anchor,
+      } } })
     if (restored.status !== "exact") throw new Error("test_v3_snapshot_readback_missing")
     await expect(verifyLocked(db.client, owner, restored)).resolves.toBe(true)
     await expect(persistV3(db.client, owner, anchor, intent, native)).resolves.toEqual({
       status: "exact", sessionId: anchor, jobId: expected.id, publication: "pending", replayed: true,
     })
+  })
+
+  it("rejects a v3 source that disagrees with an otherwise valid same-owner row aggregate", async () => {
+    const db = database()
+    const native = await trustedStartAnchor(db, anchor, "v3-aggregate-turn", "v3-aggregate-root", "v3-aggregate-start")
+    const expected = bindExplicitObjectiveRootTaskHistoryEligibleOwnerBuildJob(owner, advance, native)
+    await expect(persistV3(db.client, owner, anchor, advance, native)).resolves.toMatchObject({ status: "exact" })
+    const stored = db.outbox.get("agent-outbox-" + expected.id)
+    if (!stored) throw new Error("test_v3_aggregate_row_missing")
+    expect(db.sessions.get(second)?.userId).toBe(owner.userId)
+    db.outbox.set("agent-outbox-" + expected.id, {
+      ...stored, aggregateId: second, idempotencyKey: anchorKey(expected.id, second),
+    })
+
+    await expect(read(db.client, owner, expected.id)).resolves.toEqual(unavailable)
+    expect(db.stages.at(-1)).toBe("read")
   })
 
   it.each(["absent source", "ended source", "foreign owner"] as const)(
