@@ -11,6 +11,8 @@ import type { StepContext, StepContextSnapshot } from "../context/step-context-b
 import type { HarnessModelRequest } from "@jobcopilot/agent-model"
 import { rootTerminalResultsProjectionDigest, type RootTerminalResultsContextInput } from "./root-budget-terminal-result-model-request.js"
 import type { RootTerminalEvaluationBindingResult, RootTerminalEvaluationStartResult } from "./root-budget-terminal-result-store.js"
+import { RootBudgetWaitOrdinalRefreshRequiredError } from "./root-budget-wait-ordinal-refresh.js"
+import { TurnStateRefreshRetryError } from "./turn-execution-question.js"
 
 export type RootTerminalEvaluationLoopStart = Readonly<{ kind: "terminal_evaluation"; step: TurnEngineStep; projection: RootAllTerminalResultProjection;
   startedEventId: string; startedCausationId: string; remainingTurnSteps: number }>
@@ -49,6 +51,7 @@ export async function startRootBudgetLoopStep(options: TurnExecutionOptions, wri
   try {
     result = await options.store.startRootStepOrWait({ identity: owner, ...input, attempt: 1, causationId: writer.currentCausationId() })
   } catch (error: unknown) {
+    if (error instanceof RootBudgetWaitOrdinalRefreshRequiredError) throw new TurnStateRefreshRetryError()
     if (error instanceof Error && error.message === "root_budget_wait_all_terminal_evidence_unavailable") {
       return { kind: "blocked", errorCode: "root_budget_wait_all_terminal_evidence_unavailable" }
     }

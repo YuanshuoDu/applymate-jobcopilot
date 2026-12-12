@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { ROOT_CHILD_STEP_BUDGET_ENABLED_ENV } from "./turn-engine-root-step-reservations.js"
+import { RootBudgetWaitOrdinalRefreshRequiredError } from "./root-budget-wait-ordinal-refresh.js"
+import { TurnStateRefreshRetryError } from "./turn-execution-question.js"
 import { startRootBudgetLoopStep } from "./turn-execution-root-budget-wait.js"
 
 afterEach(() => vi.unstubAllEnvs())
@@ -74,5 +76,25 @@ describe("Root budget loop Step seam", () => {
 
     await expect(startRootBudgetLoopStep(options as never, { currentCausationId: () => null } as never, {} as never))
       .rejects.toMatchObject({ code: "business_precondition_failed", message: "child_tasks_pending" })
+  })
+
+  it("maps only the typed stale Root ordinal refresh signal to the existing state refresh retry", async () => {
+    vi.stubEnv(ROOT_CHILD_STEP_BUDGET_ENABLED_ENV, "true")
+    const options = { identity: { kind: "turn", taskId: "root-1", rootTaskId: "root-1" },
+      store: { startRootTerminalEvaluation: vi.fn(async () => ({ kind: "not_applicable" as const })),
+        startRootStepOrWait: vi.fn(async () => { throw new RootBudgetWaitOrdinalRefreshRequiredError() }) } }
+    const error = await startRootBudgetLoopStep(options as never, { currentCausationId: () => null } as never, {} as never)
+      .then(() => null, caught => caught)
+    expect(error).toBeInstanceOf(TurnStateRefreshRetryError)
+    expect(error).toMatchObject({ code: "turn_state_refresh_retry_required" })
+  })
+
+  it("does not upgrade a same-message plain error into a state refresh retry", async () => {
+    vi.stubEnv(ROOT_CHILD_STEP_BUDGET_ENABLED_ENV, "true")
+    const options = { identity: { kind: "turn", taskId: "root-1", rootTaskId: "root-1" },
+      store: { startRootTerminalEvaluation: vi.fn(async () => ({ kind: "not_applicable" as const })),
+        startRootStepOrWait: vi.fn(async () => { throw new Error("root_budget_wait_step_ordinal_refresh_required") }) } }
+    await expect(startRootBudgetLoopStep(options as never, { currentCausationId: () => null } as never, {} as never))
+      .rejects.toThrow("root_budget_wait_step_ordinal_refresh_required")
   })
 })
