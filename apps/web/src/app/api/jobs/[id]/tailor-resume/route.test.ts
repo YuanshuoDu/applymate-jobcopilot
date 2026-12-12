@@ -27,6 +27,7 @@ const mocks = vi.hoisted(() => ({
   registerAudit: vi.fn(),
   failAudit: vi.fn(),
   lockMaterials: vi.fn(),
+  sourceFence: vi.fn(),
 }))
 
 vi.mock('@/lib/api-helpers', () => ({
@@ -71,11 +72,12 @@ vi.mock('@/lib/application-audit-transaction', () => ({
   lockApplicationAuditMaterials: mocks.lockMaterials,
   AuditMaterialBusyError: class AuditMaterialBusyError extends Error {},
 }))
+vi.mock('@/lib/agent/source-material-fence', () => ({ acquireSourceMaterialFence: mocks.sourceFence }))
 
 function fixtureTx() {
   return {
     job: { findFirst: async () => fixtureJob },
-    resume: { findFirst: async () => ({ ...fixtureResume, ...fixtureExisting }), updateMany: mocks.resumeUpdateMany },
+    resume: { findFirst: async () => ({ ...fixtureResume, ...fixtureExisting }), create: mocks.resumeCreate, updateMany: mocks.resumeUpdateMany },
     coverLetter: { findFirst: vi.fn() },
     resumeVersion: { create: mocks.resumeVersionCreate },
   }
@@ -101,6 +103,7 @@ describe('tailor resume API', () => {
     mocks.registerAudit.mockReset()
     mocks.failAudit.mockReset()
     mocks.lockMaterials.mockReset()
+    mocks.sourceFence.mockReset()
     fixtureBody = {}; fixtureResume = null; fixtureExisting = null; fixtureJob = null
     mocks.prepareAiRoute.mockImplementation(async (req: NextRequest) => {
       fixtureBody = await req.clone().json()
@@ -119,6 +122,7 @@ describe('tailor resume API', () => {
     mocks.registerAudit.mockResolvedValue('op-new')
     mocks.failAudit.mockResolvedValue(true)
     mocks.lockMaterials.mockResolvedValue(true)
+    mocks.sourceFence.mockResolvedValue(undefined)
     mocks.transaction.mockImplementation(callback => callback(fixtureTx()))
   })
 
@@ -143,6 +147,7 @@ describe('tailor resume API', () => {
     expect(mocks.modelChat).not.toHaveBeenCalled()
     expect(mocks.readAudit).not.toHaveBeenCalled()
     expect(mocks.transaction).not.toHaveBeenCalled()
+    expect(mocks.sourceFence).not.toHaveBeenCalled()
   }, 15_000)
 
   it('uses the confirmed Persona as a fact boundary for newly tailored sections', async () => {
@@ -166,7 +171,10 @@ describe('tailor resume API', () => {
     expect(mocks.resumeCreate).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ parentResumeId: 'resume_base', content: { summary: 'Backend engineer building TypeScript systems' } }) }))
     expect(mocks.resumeUpdate).not.toHaveBeenCalled()
     expect(mocks.readAudit).not.toHaveBeenCalled()
-    expect(mocks.transaction).not.toHaveBeenCalled()
+    expect(mocks.transaction).toHaveBeenCalledTimes(1)
+    expect(mocks.sourceFence).toHaveBeenCalledTimes(1)
+    expect(mocks.sourceFence.mock.invocationCallOrder[0]).toBeLessThan(mocks.resumeCreate.mock.invocationCallOrder[0])
+    expect(mocks.modelChat.mock.invocationCallOrder[0]).toBeLessThan(mocks.transaction.mock.invocationCallOrder[0])
   })
 
   it.each([undefined, '', 'not-a-signature'])('rejects forced correction without a valid receipt signature: %s', async signature => {

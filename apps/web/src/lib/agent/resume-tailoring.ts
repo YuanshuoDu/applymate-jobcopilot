@@ -8,6 +8,7 @@ import { buildDraftArtifactSummary } from './artifacts/repository'
 import type { ArtifactConstraintSet } from './artifacts/types'
 import { hashArtifactContent } from './artifacts/hash'
 import type { ArtifactSummary } from './artifacts/types'
+import { acquireSourceMaterialFence } from './source-material-fence'
 
 export interface TailoredResumeArtifact {
   id: string
@@ -64,21 +65,24 @@ export async function tailorResumeForAgent(input: TailoringInput): Promise<Tailo
   if (!content || Array.isArray(content)) throw new Error('The writer returned an invalid resume document.')
   const provenance = assertSupportedClaims({ content, evidence: evidenceInputs, allowedContext: [job.company, job.role, evidence] })
 
-  const created = await db.resume.create({
-    data: {
-      userId: input.userId,
-      name: `Tailored for ${job.company} - ${job.role}`,
-      content: content as Prisma.InputJsonValue,
-      templateId: resume.templateId,
-      templateOptions: resume.templateOptions ?? undefined,
-      isDefault: false,
-      directionId: resume.directionId,
-      kind: 'adapted',
-      parentResumeId: resume.id,
-      targetJobId: job.id,
-      origin: 'ai-adapted',
-      basicsDetached: resume.basicsDetached,
-    },
+  const created = await db.$transaction(async tx => {
+    await acquireSourceMaterialFence(tx, [input.userId])
+    return tx.resume.create({
+      data: {
+        userId: input.userId,
+        name: `Tailored for ${job.company} - ${job.role}`,
+        content: content as Prisma.InputJsonValue,
+        templateId: resume.templateId,
+        templateOptions: resume.templateOptions ?? undefined,
+        isDefault: false,
+        directionId: resume.directionId,
+        kind: 'adapted',
+        parentResumeId: resume.id,
+        targetJobId: job.id,
+        origin: 'ai-adapted',
+        basicsDetached: resume.basicsDetached,
+      },
+    })
   })
   await db.activity.create({
     data: {

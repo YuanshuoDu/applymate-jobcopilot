@@ -11,7 +11,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock('../source-material-fence', () => ({ acquireSourceMaterialFence: mocks.sourceFence }))
 
 import {
-  acceptAnalyze, AnalyzeSourceChangedError, assertAnalyzeModelInputsCurrent, attachAnalyzeSourceChangedClaims,
+  acceptAnalyze, analyzeResumeSelectionOrderBy, AnalyzeSourceChangedError, assertAnalyzeModelInputsCurrent, attachAnalyzeSourceChangedClaims,
   buildScorePrompt, createAnalyzeSourceChangedErrorWithClaims, createAnalyzeSourceFingerprint,
   hasCompleteAnalyzeSourceFingerprints, isAnalyzeSourceFingerprint, MAX_ANALYZE_SOURCE_CHANGE_CLAIMS,
   parseScoreResult, readAnalyzeSourceChangedClaims, validateAnalyzeSourceFingerprints,
@@ -74,21 +74,19 @@ describe('Analyze model inputs', () => {
       select: { company: true, role: true, location: true, description: true, source: true, url: true },
     })
     expect(mocks.resumeFindFirst).toHaveBeenCalledWith({
-      where: { userId: 'user_1', isDefault: true }, select: { id: true, content: true },
+      where: { userId: 'user_1' }, orderBy: analyzeResumeSelectionOrderBy(), select: { id: true, content: true },
     })
   })
 
-  it('uses the existing newest-created fallback only when no default Resume exists', async () => {
-    mocks.resumeFindFirst.mockResolvedValueOnce(null).mockResolvedValueOnce(resume())
+  it('uses default-first, creation-time, and stable ID ordering for current Resume selection', async () => {
+    mocks.resumeFindFirst.mockResolvedValueOnce(resume())
 
     await checkInputs()
 
-    expect(mocks.resumeFindFirst).toHaveBeenNthCalledWith(1, {
-      where: { userId: 'user_1', isDefault: true }, select: { id: true, content: true },
-    })
-    expect(mocks.resumeFindFirst).toHaveBeenNthCalledWith(2, {
-      where: { userId: 'user_1' }, orderBy: { createdAt: 'desc' }, select: { id: true, content: true },
-    })
+    expect(mocks.resumeFindFirst).toHaveBeenCalledOnce()
+    expect(mocks.resumeFindFirst).toHaveBeenCalledWith({ where: { userId: 'user_1' },
+      orderBy: [{ isDefault: 'desc' }, { createdAt: 'desc' }, { id: 'desc' }], select: { id: true, content: true } })
+    expect(analyzeResumeSelectionOrderBy()).toEqual([{ isDefault: 'desc' }, { createdAt: 'desc' }, { id: 'desc' }])
   })
 
   it.each([
