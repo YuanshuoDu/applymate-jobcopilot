@@ -33,6 +33,11 @@ import type { InputClaimStore, InputClaimTransaction } from "../runtime/context/
 vi.mock("../../redis.js", () => ({ redisConnection: {}, redisCommandConnection: {}, closeSharedRedisConnections: async () => undefined }))
 vi.mock("ioredis", () => ({ Redis: class { disconnect(): void {} } }))
 
+const ownerBuildStarter = vi.hoisted(() => vi.fn())
+vi.mock("./root-task-history-eligible-owner-build-dispatcher.js", () => ({
+  startRootTaskHistoryEligibleOwnerBuild: ownerBuildStarter,
+}))
+
 function runtime(events: string[]): CanonicalTurnRuntime {
   const manager = { shutdown: vi.fn(async () => { events.push("manager.shutdown") }) } as unknown as AgentTreeManager
   return {
@@ -488,6 +493,108 @@ function durableCompositionPool(input: {
   return { pool: { connect: vi.fn(async () => client) }, state }
 }
 
+describe("private owner-history bootstrap registration", () => {
+  function fixture(events: string[]) {
+    ownerBuildStarter.mockReset()
+    return {
+      pool: { connect: vi.fn() },
+      runtime: runtime(events),
+      turnQueueFactory: vi.fn(() => ({
+        queue: {}, worker: { pause: async () => { events.push("turn.pause") } },
+        active: { size: 0, values: () => [] }, close: async () => { events.push("turn.close") },
+      }) as never),
+      turnRecoveryFactory: vi.fn(() => ({ close: async () => { events.push("turn.recovery.close") } })),
+    }
+  }
+
+  it("omits the owner build consumer and its database reads by default", async () => {
+    const options = fixture([])
+    const bootstrap = await createProductionWorkerBootstrap(options)
+    await bootstrap.close()
+    expect(ownerBuildStarter).not.toHaveBeenCalled()
+    expect(options.pool.connect).not.toHaveBeenCalled()
+  })
+
+  it("registers exactly one opted-in consumer before the router and awaits its graceful close", async () => {
+    const events: string[] = []
+    const { pool, runtime: canonical, ...factories } = fixture(events)
+    let finishClose!: () => void
+    const draining = new Promise<void>(resolve => { finishClose = resolve })
+    const close = vi.fn(async () => { events.push("owner.close"); await draining })
+    ownerBuildStarter.mockImplementation(async () => { events.push("owner.start"); return { close } })
+    const rootTaskHistoryOwnerBuild = { nominationPool: { connect: vi.fn() } }
+    const bootstrap = await startProductionAgentRuntime({
+      pool, createRuntime: async () => canonical,
+      bootstrapOptions: { ...factories, rootTaskHistoryOwnerBuild },
+      onBootstrapReady: () => { events.push("bootstrap.ready") },
+      startAgentRunWorker: () => { events.push("router.start") },
+    })
+
+    expect(ownerBuildStarter).toHaveBeenCalledExactlyOnceWith(pool, rootTaskHistoryOwnerBuild)
+    expect(events).toEqual(["owner.start", "bootstrap.ready", "router.start"])
+    const closing = bootstrap.close()
+    expect(bootstrap.close()).toBe(closing)
+    expect(events).toEqual(["owner.start", "bootstrap.ready", "router.start", "owner.close"])
+    finishClose()
+    await closing
+    expect(events.slice(3)).toEqual(["owner.close", "turn.pause", "turn.recovery.close", "turn.close", "manager.shutdown", "runtime.close"])
+    expect(close).toHaveBeenCalledOnce()
+  })
+
+  it("preserves the explicit consumer-only owner build opt-in", async () => {
+    const events: string[] = []
+    const { pool, runtime: canonical, ...factories } = fixture(events)
+    const close = vi.fn(async () => { events.push("owner.close") })
+    ownerBuildStarter.mockImplementation(async () => { events.push("owner.start"); return { close } })
+    const bootstrap = await startProductionAgentRuntime({
+      pool, createRuntime: async () => canonical,
+      bootstrapOptions: { ...factories, rootTaskHistoryOwnerBuild: true },
+      startAgentRunWorker: () => { events.push("router.start") },
+    })
+    expect(ownerBuildStarter).toHaveBeenCalledExactlyOnceWith(pool, true)
+    expect(events).toEqual(["owner.start", "router.start"])
+    await bootstrap.close()
+    expect(events[2]).toBe("owner.close")
+  })
+
+  it("unwinds existing resources when the opted-in registration fails ahead of the router", async () => {
+    const events: string[] = []
+    const { pool, runtime: canonical, ...factories } = fixture(events)
+    const startupError = new Error("owner dispatcher startup")
+    ownerBuildStarter.mockRejectedValueOnce(startupError)
+    const startAgentRunWorker = vi.fn()
+    const onBootstrapReady = vi.fn()
+    const rootTaskHistoryOwnerBuild = { nominationPool: { connect: vi.fn() } }
+
+    await expect(startProductionAgentRuntime({
+      pool, createRuntime: async () => canonical,
+      bootstrapOptions: { ...factories, rootTaskHistoryOwnerBuild }, onBootstrapReady, startAgentRunWorker,
+    })).rejects.toBe(startupError)
+
+    expect(onBootstrapReady).not.toHaveBeenCalled()
+    expect(startAgentRunWorker).not.toHaveBeenCalled()
+    expect(events).toEqual(["turn.pause", "turn.recovery.close", "turn.close", "manager.shutdown", "runtime.close"])
+  })
+
+  it("also drains the registered consumer when the router throws before ownership transfers", async () => {
+    const events: string[] = []
+    const { pool, runtime: canonical, ...factories } = fixture(events)
+    const close = vi.fn(async () => { events.push("owner.close") })
+    ownerBuildStarter.mockResolvedValueOnce({ close })
+    const routerError = new Error("router startup")
+    const rootTaskHistoryOwnerBuild = { nominationPool: { connect: vi.fn() } }
+
+    await expect(startProductionAgentRuntime({
+      pool, createRuntime: async () => canonical,
+      bootstrapOptions: { ...factories, rootTaskHistoryOwnerBuild },
+      startAgentRunWorker: () => { throw routerError },
+    })).rejects.toBe(routerError)
+
+    expect(close).toHaveBeenCalledOnce()
+    expect(events).toEqual(["owner.close", "turn.pause", "turn.recovery.close", "turn.close", "manager.shutdown", "runtime.close"])
+  })
+})
+
 describe("production Worker bootstrap", () => {
   it("drains the durable Turn dispatch through the bootstrap-owned queue and remains idempotent", async () => {
     const now = new Date("2026-09-22T00:00:00.000Z")
@@ -577,6 +684,7 @@ describe("production Worker bootstrap", () => {
     })
 
     expect(turnOptions?.execute).toBe(canonical.execute)
+    expect(turnOptions?.terminalLocatorOptions).toBeUndefined()
     await turnOptions?.execute({ lease: {} as never, signal: new AbortController().signal })
     expect(events).toEqual(["execute"])
 
@@ -584,6 +692,24 @@ describe("production Worker bootstrap", () => {
     await bootstrap.close()
     expect(events).toEqual(["execute", "turn.pause", "turn.recovery.close", "turn.close", "manager.shutdown", "runtime.close"])
     expect(waitResolverFactory).not.toHaveBeenCalled()
+  })
+
+  it("forwards the exact private terminal capability from runtime to queue construction", async () => {
+    const capability = Object.freeze({ persistTerminalLocator: true, maintainEligibleDirectory: true } as const)
+    const canonical = { ...runtime([]), terminalLocatorOptions: capability }
+    let turnOptions: Parameters<typeof createTurnQueue>[0] | undefined
+    const turnQueue = { queue: { add: vi.fn(), close: vi.fn() }, worker: { pause: vi.fn() }, active: { size: 0, values: () => [] }, close: vi.fn() }
+    const turnQueueFactory = vi.fn((input: Parameters<typeof createTurnQueue>[0]) => {
+      turnOptions = input
+      return turnQueue as never
+    }) as unknown as Parameters<typeof createProductionWorkerBootstrap>[0]["turnQueueFactory"]
+    const turnRecoveryFactory = vi.fn(() => ({ close: vi.fn(async () => undefined) })) as never
+    const bootstrap = await createProductionWorkerBootstrap({
+      pool: { connect: vi.fn() }, runtime: canonical, turnQueueFactory, turnRecoveryFactory,
+    })
+
+    expect(turnOptions?.terminalLocatorOptions).toBe(capability)
+    await bootstrap.close()
   })
 
   it("starts and closes the dependency resolver only when explicitly configured", async () => {
