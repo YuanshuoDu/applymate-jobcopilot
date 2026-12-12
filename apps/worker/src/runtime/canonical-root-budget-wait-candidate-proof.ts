@@ -7,7 +7,7 @@ import { rootBudgetWaitCandidateStepId } from "./subagents/root-budget-wait-prot
 type Row = Record<string, unknown>
 type Scope = Readonly<{ userId: string; sessionId: string; turnId: string; rootTaskId: string }>
 type Step = Readonly<{ id: string; taskId: string | null; ordinal: number; attempt: number; status: string;
-  inputThroughSequence?: unknown; consumedInputIds?: unknown }>
+  inputThroughSequence?: unknown; consumedInputIds?: unknown; modelProfileSnapshot?: unknown; sessionId?: unknown; turnId?: unknown; errorCode?: unknown }>
 type Client = Pick<pg.PoolClient, "query">
 type Anchor = NonNullable<RootStepReservations["continuationAnchor"]>
 const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/
@@ -83,14 +83,54 @@ function sequence(value: unknown): bigint | null {
   return parsed <= 9_223_372_036_854_775_807n ? parsed : null
 }
 
+const PROFILE_FLAGS = ["nativeTools", "structuredOutput", "streaming", "continuationCursor", "supportsParallelTools",
+  "supportsStreamingToolArgs", "supportsReasoningSummary", "supportsResponseContinuation", "supportsProviderConversation",
+  "supportsBackgroundResponse"] as const
+function object(value: unknown): Row | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null
+  try { const prototype = Object.getPrototypeOf(value); return prototype === Object.prototype || prototype === null ? value as Row : null }
+  catch { return null }
+}
+function positiveLimit(value: unknown): boolean { return Number.isSafeInteger(value) && typeof value === "number" && value > 0 }
+function validAdapterProfile(value: unknown): boolean {
+  const profile = object(value)
+  if (!profile || typeof profile.provider !== "string" || !profile.provider.trim() || profile.provider.length > 256
+    || typeof profile.model !== "string" || !profile.model.trim() || profile.model.length > 256
+    || Object.hasOwn(profile, "apiKey") || Object.hasOwn(profile, "apiBase")
+    || PROFILE_FLAGS.some(key => typeof profile[key] !== "boolean")) return false
+  const validLimit = (limit: unknown) => limit === null || positiveLimit(limit)
+  if (!validLimit(profile.maxContextTokens) || !validLimit(profile.maxOutputTokens)
+    || typeof profile.costClass !== "string" || !["low", "medium", "high", "unknown"].includes(profile.costClass)) return false
+  if (Object.hasOwn(profile, "defaultMaxOutputTokens")) {
+    const limit = profile.defaultMaxOutputTokens
+    if (limit !== null && !positiveLimit(limit)) return false
+    if (typeof limit === "number" && (typeof profile.maxOutputTokens === "number" && limit > profile.maxOutputTokens
+      || typeof profile.maxContextTokens === "number" && limit > profile.maxContextTokens)) return false
+  }
+  return true
+}
+function candidateProfileMatchesTurn(row: Row, previous: Step, waitStep: Step): boolean {
+  const turnProfile = object(row.turnProfileSnapshot)
+  if (!turnProfile) return false
+  if (Object.keys(turnProfile).length > 0) return row.profileMatchesTurn === true
+  const priorProfile = previous.modelProfileSnapshot, waitProfile = waitStep.modelProfileSnapshot, candidateProfile = row.candidateProfileSnapshot
+  return validAdapterProfile(priorProfile) && validAdapterProfile(waitProfile) && validAdapterProfile(candidateProfile)
+    && row.candidateProfileMatchesPriorWait === true
+}
+const json = (value: unknown): string => { try { return JSON.stringify(value) ?? "null" } catch { return "null" } }
+
 /** Proves a crash-left candidate is still the exact unstarted, unbound queued Root Step. */
 export async function validatesCanonicalRootBudgetWaitCandidate(input: Readonly<{
-  client: Client; scope: Scope; waitId: string; waitStep: Step; candidate: Step
+  client: Client; scope: Scope; waitId: string; previous: Step; waitStep: Step; candidate: Step
 }>): Promise<boolean> {
   const candidateId = rootBudgetWaitCandidateStepId(input.waitId)
   if (!candidateId || input.candidate.id !== candidateId || input.candidate.taskId !== input.scope.rootTaskId
     || input.candidate.status !== "queued" || input.candidate.attempt !== 1 || !Number.isSafeInteger(input.candidate.ordinal)
-    || input.candidate.ordinal <= input.waitStep.ordinal || input.waitStep.taskId !== input.scope.rootTaskId) return false
+    || input.candidate.ordinal <= input.waitStep.ordinal || input.waitStep.taskId !== input.scope.rootTaskId
+    || input.previous.taskId !== input.scope.rootTaskId || input.previous.status !== "completed" || input.previous.errorCode !== null
+    || input.previous.attempt !== 1 || input.previous.ordinal >= input.waitStep.ordinal || input.waitStep.status !== "waiting_for_dependency"
+    || input.waitStep.attempt !== 1 || input.previous.sessionId !== input.scope.sessionId || input.waitStep.sessionId !== input.scope.sessionId
+    || input.previous.turnId !== input.scope.turnId || input.waitStep.turnId !== input.scope.turnId) return false
   const waitCursor = sequence((input.waitStep as Row).inputThroughSequence)
   if (waitCursor === null) return false
 
@@ -98,6 +138,8 @@ export async function validatesCanonicalRootBudgetWaitCandidate(input: Readonly<
       step."errorCode", step."startedAt", step."completedAt", step."finishReason", step."providerResponseId", step."providerConversationId",
       step."inputTokens", step."outputTokens", step."estimatedCostUsd", step."inputThroughSequence", step."consumedInputIds",
       (step."modelProfileSnapshot" = turn."modelProfileSnapshot") AS "profileMatchesTurn",
+      turn."modelProfileSnapshot" AS "turnProfileSnapshot", step."modelProfileSnapshot" AS "candidateProfileSnapshot",
+      (step."modelProfileSnapshot" = $8::jsonb AND step."modelProfileSnapshot" = $9::jsonb) AS "candidateProfileMatchesPriorWait",
       (step."inputThroughSequence" <= session."eventSequence") AS "cursorWithinSession",
       NOT EXISTS (SELECT 1 FROM "agent_root_budget_wait_bindings" AS binding
         WHERE binding."waitId" = $4 OR binding."stepId" = step."id") AS "unbound",
@@ -117,7 +159,7 @@ export async function validatesCanonicalRootBudgetWaitCandidate(input: Readonly<
     JOIN "agent_sessions" AS session ON session."id" = step."sessionId" AND session."userId" = turn."userId"
     WHERE step."id" = $1 AND step."sessionId" = $2 AND step."turnId" = $5 AND step."taskId" = $7
     FOR SHARE OF step`, [candidateId, input.scope.sessionId, input.scope.userId, input.waitId, input.scope.turnId,
-    input.waitStep.ordinal, input.scope.rootTaskId])
+    input.waitStep.ordinal, input.scope.rootTaskId, json(input.previous.modelProfileSnapshot), json(input.waitStep.modelProfileSnapshot)])
   const row = rows.rows[0], candidateCursor = sequence(row?.inputThroughSequence)
   const consumedInputIds = row?.consumedInputIds
   return rows.rows.length === 1 && !!row && row.id === candidateId && row.sessionId === input.scope.sessionId && row.turnId === input.scope.turnId
@@ -125,7 +167,7 @@ export async function validatesCanonicalRootBudgetWaitCandidate(input: Readonly<
     && row.errorCode == null && row.startedAt == null && row.completedAt == null && row.finishReason == null
     && row.providerResponseId == null && row.providerConversationId == null && Number(row.inputTokens) === 0 && Number(row.outputTokens) === 0
     && Number(row.estimatedCostUsd) === 0 && candidateCursor !== null && candidateCursor >= waitCursor
-    && Array.isArray(consumedInputIds) && consumedInputIds.length === 0 && row.profileMatchesTurn === true
+    && Array.isArray(consumedInputIds) && consumedInputIds.length === 0 && candidateProfileMatchesTurn(row, input.previous, input.waitStep)
     && row.cursorWithinSession === true && row.unbound === true
     && row.noEffects === true && row.latest === true && row.noCompetingRootStep === true
 }
