@@ -1,6 +1,10 @@
 import { NextRequest } from "next/server"
 import { db } from "@/lib/db"
 import { err, isErrorResponse, ok, requireAuth } from "@/lib/api-helpers"
+import { readApplicationSubmissionEvidence } from "@/lib/agent/application-submission-evidence-read"
+import { projectApplicationTaskReadViews } from "@/lib/agent/application-task-view"
+import type { ApplicationSubmissionEvidence } from "@/lib/agent/application-submission-evidence"
+import { advanceRootTaskHistorySessionExitGeneration, lockRootTaskHistorySessionExit } from "@/lib/agent/control-plane/commands/root-task-history-session-invalidation"
 
 interface RouteCtx {
   params: Promise<{ id: string }>
@@ -63,6 +67,7 @@ function serializeSession(session: {
     error: string | null
     question: unknown | null
     job: { company: string; role: string }
+    submissionEvidence: ApplicationSubmissionEvidence
   }>
   execution: { id: string; status: string; checkpoint: string; error: string | null; attemptCount: number } | null
   questions: Array<{ id: string; stage: string; question: string; options: unknown }>
@@ -145,7 +150,9 @@ export async function GET(req: NextRequest, ctx: RouteCtx) {
         where: { userId: auth.userId, sessionId: id },
         orderBy: { updatedAt: "desc" },
         take: 20,
-        select: { id: true, status: true, checkpoint: true, error: true, question: true, job: { select: { company: true, role: true } } },
+        select: { id: true, userId: true, jobId: true, sessionId: true, fillTurnId: true, fillTurnSessionId: true,
+          fillTurnUserId: true, workerTaskId: true, status: true, checkpoint: true, updatedAt: true, error: true,
+          question: true, job: { select: { company: true, role: true } } },
       }),
       [],
     ),
@@ -157,7 +164,13 @@ export async function GET(req: NextRequest, ctx: RouteCtx) {
       null,
     ),
   ])
-  return ok({ session: serializeSession({ ...session, questions, applicationTasks, execution }) })
+  const ownedTasks = applicationTasks.filter(task => task.userId === auth.userId && task.sessionId === id)
+  const evidence = await readApplicationSubmissionEvidence(db, auth.userId, ownedTasks).catch(() => new Map())
+  const projected = projectApplicationTaskReadViews(ownedTasks, evidence)
+  const safeTasks = ownedTasks.map((task, index) => ({ id: task.id, status: task.status, checkpoint: task.checkpoint,
+    error: task.error, question: task.question, job: { company: task.job.company, role: task.job.role },
+    submissionEvidence: projected[index]!.submissionEvidence }))
+  return ok({ session: serializeSession({ ...session, questions, applicationTasks: safeTasks, execution }) })
 }
 
 /** Records the user's own most recently opened conversation. */
@@ -180,10 +193,16 @@ export async function DELETE(req: NextRequest, ctx: RouteCtx) {
   if (isErrorResponse(auth)) return auth
 
   const { id } = await ctx.params
-  const result = await db.agentSession.deleteMany({
-    where: { id, userId: auth.userId },
+  const deleted = await db.$transaction(async tx => {
+    const fence = await lockRootTaskHistorySessionExit(tx, { userId: auth.userId, sessionId: id })
+    if (!fence) return false
+    const result = await tx.agentSession.deleteMany({
+      where: { id, userId: auth.userId, status: fence.status, source: fence.source },
+    })
+    await advanceRootTaskHistorySessionExitGeneration(tx, fence, result.count)
+    return result.count === 1
   })
-  if (result.count === 0) return err("Session not found", 404)
+  if (!deleted) return err("Session not found", 404)
 
   return new Response(null, { status: 204 })
 }
