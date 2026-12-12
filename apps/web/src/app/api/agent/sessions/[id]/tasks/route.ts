@@ -204,7 +204,7 @@ async function getTaskList(request: NextRequest, context: RouteContext, userId: 
       if (graphLookup?.kind === "identified" && displayProjection) {
         failedBranchReplacement = await readFailedBranchReplacementDisplay({
           scope: { userId, sessionId: graph.sessionId, turnId: graph.turnId, rootTaskId: graph.taskId, revision: graph.revision },
-          graph: graph.content })
+          graph: graph.content, workbench })
       }
       const planLedger = displayProjection ? {
         identity,
@@ -215,9 +215,15 @@ async function getTaskList(request: NextRequest, context: RouteContext, userId: 
       const rootTask = scopedRows.find((row) => row.id === graph!.taskId && row.sessionId === sessionId
         && row.turnId === graph!.turnId && row.rootTaskId === graph!.taskId && row.parentTaskId === null
         && row.role === "orchestrator" && row.taskType === "root")
-      const shortlist = rootTask && TERMINAL_TASK_STATUSES.has(rootTask.status)
+      let shortlist = rootTask && TERMINAL_TASK_STATUSES.has(rootTask.status)
         ? projectInteractiveDiscoveryShortlist(rootTask.result)
         : null
+      if (!shortlist && rootTask?.status === "completed" && graphLookup?.kind === "identified" && graph.id.startsWith("task-graph-")) {
+        const { readCompletedObjectiveShortlist } = await import("@/lib/agent/session/objective-verified-shortlist-source")
+        shortlist = await db.$transaction(tx => readCompletedObjectiveShortlist(tx, userId, {
+          sessionId, sourceTurnId: identity.turnId, rootTaskId: identity.rootTaskId, graphItemId: identity.graphItemId, graphRevision: identity.revision,
+        }))
+      }
       return ok({ tasks, planLedger, ...(shortlist ? { discoveryShortlist: { identity, result: shortlist } } : {}), page: { hasMore: false, nextCursor: null } })
     }
 
