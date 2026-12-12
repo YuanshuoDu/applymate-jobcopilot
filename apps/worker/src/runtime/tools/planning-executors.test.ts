@@ -849,9 +849,10 @@ describe("agent.plan tool executor", () => {
     expect(JSON.stringify(error)).not.toContain("owner-task-77")
     expect(JSON.stringify(error)).not.toContain("private-location")
     expect(commandPort.appendAndScheduleWithReconciliation).toHaveBeenCalledTimes(1)
-    expect(tool.description).toContain("do not repeat an equivalent repair under unchanged evidence")
-    expect(tool.description).toContain("Use newly verified relevant evidence, work on independent unresolved criteria, or report the blocker")
-    expect(tool.description).toContain("exhaustion is not success")
+    expect(tool.description).toContain("one retry of the same original target and unresolved criterion is allowed after the first repair fails, subject to current capacity, permissions, and validation")
+    expect(tool.description).toContain("After two failed repairs, retry only after a consumed newer user steer/follow_up or newly verified relevant dependency evidence")
+    expect(tool.description).toContain("renaming or rewording is not progress, and a retry is not verification success")
+    expect(tool.description).toContain("work on an independent unresolved criterion or report the blocker")
   })
 
   it("gives the model accurate branch-replanning and current-capacity guidance", () => {
