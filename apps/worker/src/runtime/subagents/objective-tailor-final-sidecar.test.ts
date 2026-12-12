@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest"
 import { OBJECTIVE_TAILOR_FINAL_OUTCOME_SIDECAR_SCHEMA, OBJECTIVE_TAILOR_FINAL_OUTCOME_SIDECAR_V2_SCHEMA,
+  OBJECTIVE_TAILOR_FINAL_OUTCOME_SIDECAR_V3_SCHEMA,
   parseObjectiveTailorFinalOutcomeSidecar } from "@jobcopilot/agent-protocol"
 import { taskGraphItemId } from "./task-graph-snapshot.js"
 import type { TaskGraphFinalSummaryBinding } from "./task-graph-final-summary-binding.js"
@@ -53,6 +54,8 @@ describe("objective-tailor-final-sidecar", () => {
       slots: [{ ordinal: 1, status: "ready" }, { ordinal: 2, status: "needs_revision" }],
       sourceCounts: { discoveredJobs: { knownCount: 1, coverage: "complete" }, analyzedJobs: { knownCount: 1, coverage: "complete" } } }
     expect(objectiveTailorFinalOutcomeSidecarMatches(binding(), exact)).toBe(true)
+    expect(objectiveTailorFinalOutcomeSidecarMatches(binding(), { ...exact, schemaVersion: OBJECTIVE_TAILOR_FINAL_OUTCOME_SIDECAR_V3_SCHEMA,
+      reportedScoreFloor: { status: "unavailable" } })).toBe(false)
     expect(objectiveTailorFinalOutcomeSidecarMatches(binding(), { ...exact, slots: [{ ordinal: 1, status: "ready" }] })).toBe(false)
     expect(objectiveTailorFinalOutcomeSidecarMatches(binding(), { ...exact, taskId: "injected" })).toBe(false)
     expect(objectiveTailorFinalOutcomeSidecarMatches(binding(), { ...exact, graphRevision: 8 })).toBe(false)
@@ -60,9 +63,18 @@ describe("objective-tailor-final-sidecar", () => {
       sourceCounts: { ...exact.sourceCounts, discoveredJobs: { knownCount: 2, coverage: "complete" } } })).toBe(false)
     expect(objectiveTailorFinalOutcomeSidecarMatches(binding(), { ...exact,
       sourceCounts: { ...exact.sourceCounts, analyzedJobs: { knownCount: 1, coverage: "partial" } } })).toBe(false)
+    expect(objectiveTailorFinalOutcomeSidecarMatches(binding(), { ...exact,
+      reportedScoreFloor: { status: "complete", minimumScore: 7, qualifyingJobCount: 1 } })).toBe(false)
     expect(objectiveTailorFinalOutcomeSidecarMatches(binding(), { schemaVersion: OBJECTIVE_TAILOR_FINAL_OUTCOME_SIDECAR_SCHEMA,
       slots: exact.slots })).toBe(false)
     expect(objectiveTailorFinalOutcomeSidecarMatches(binding(), exact)).toBe(true)
+    const currentBinding = binding({ ...privateOutcome, reportedScoreFloor: { status: "unavailable" } })
+    const currentSidecar = { ...exact, schemaVersion: OBJECTIVE_TAILOR_FINAL_OUTCOME_SIDECAR_V3_SCHEMA,
+      reportedScoreFloor: { status: "unavailable" } }
+    expect(objectiveTailorFinalOutcomeSidecarMatches(currentBinding, currentSidecar)).toBe(true)
+    expect(objectiveTailorFinalOutcomeSidecarMatches(currentBinding, exact)).toBe(false)
+    expect(objectiveTailorFinalOutcomeSidecarMatches(currentBinding, { ...currentSidecar, reportedScoreFloor: undefined })).toBe(false)
+    expect(objectiveTailorFinalOutcomeSidecarMatches(binding({ ...privateOutcome, reportedScoreFloor: undefined }), exact)).toBe(false)
     expect(objectiveTailorFinalOutcomeSidecarMatches(ordinaryBinding(), undefined)).toBe(true)
     expect(objectiveTailorFinalOutcomeSidecarMatches(ordinaryBinding(), exact)).toBe(false)
   })
@@ -75,5 +87,19 @@ describe("objective-tailor-final-sidecar", () => {
     const legacy = { schemaVersion: OBJECTIVE_TAILOR_FINAL_OUTCOME_SIDECAR_SCHEMA,
       slots: [{ ordinal: 1, status: "ready" }] }
     expect(parseObjectiveTailorFinalOutcomeSidecar(legacy)).toEqual(legacy)
+  })
+
+  it("binds the inclusive Analyst floor and distinct count to the private final projection", () => {
+    const privateFloor = { ...privateOutcome, reportedScoreFloor: { status: "complete", minimumScore: 7,
+      minimumFindings: 1, aggregation: "any", qualifyingJobCount: 1 } }
+    const exact = { schemaVersion: OBJECTIVE_TAILOR_FINAL_OUTCOME_SIDECAR_V3_SCHEMA, graphRevision: 7,
+      slots: [{ ordinal: 1, status: "ready" }, { ordinal: 2, status: "needs_revision" }],
+      sourceCounts: { discoveredJobs: { knownCount: 1, coverage: "complete" }, analyzedJobs: { knownCount: 1, coverage: "complete" } },
+      reportedScoreFloor: { status: "complete", minimumScore: 7, qualifyingJobCount: 1 } }
+    const bound = binding(privateFloor)
+    expect(readObjectiveTailorFinalOutcomeSidecar(bound)).toEqual({ status: "ready", sidecar: exact })
+    expect(objectiveTailorFinalOutcomeSidecarMatches(bound, exact)).toBe(true)
+    expect(objectiveTailorFinalOutcomeSidecarMatches(bound, { ...exact, reportedScoreFloor: { ...exact.reportedScoreFloor, qualifyingJobCount: 0 } })).toBe(false)
+    expect(objectiveTailorFinalOutcomeSidecarMatches(bound, { ...exact, reportedScoreFloor: { ...exact.reportedScoreFloor, minimumScore: 8 } })).toBe(false)
   })
 })

@@ -6,7 +6,8 @@ import { buildTaskGraphFinalSummaryBinding, TASK_GRAPH_FINAL_SUMMARY_BINDING, ty
 import { formatTaskGraphFinalSummary } from "./subagents/task-graph-final-summary-format.js"
 import { buildTaskGraphFinalSidecars } from "./subagents/objective-tailor-final-sidecar.js"
 import { OBJECTIVE_TAILOR_FINAL_OUTCOME_SCHEMA } from "./subagents/objective-tailor-final-summary-binding.js"
-import { OBJECTIVE_TAILOR_FINAL_OUTCOME_SIDECAR_SCHEMA, OBJECTIVE_TAILOR_FINAL_OUTCOME_SIDECAR_V2_SCHEMA } from "@jobcopilot/agent-protocol"
+import { OBJECTIVE_TAILOR_FINAL_OUTCOME_SIDECAR_SCHEMA, OBJECTIVE_TAILOR_FINAL_OUTCOME_SIDECAR_V2_SCHEMA,
+  OBJECTIVE_TAILOR_FINAL_OUTCOME_SIDECAR_V3_SCHEMA } from "@jobcopilot/agent-protocol"
 import { ROLE_RESULT_SCHEMA } from "./subagents/role-results.js"
 import { taskGraphItemId } from "./subagents/task-graph-snapshot.js"
 import type { GraphTaskRow, LoadedGraph } from "./subagents/task-graph-pg-state.js"
@@ -183,6 +184,17 @@ describe("deterministic finalizer", () => {
       evidenceRefs: [{ objectiveTailorFinalOutcomes: sidecar }] }, terminal.response, terminal.finalItemId)).toBe(false)
     const injectedResponse = JSON.stringify({ ...JSON.parse(terminal.response), objectiveTailorFinalOutcomes: sidecar })
     expect(taskGraphFinalSummaryCopiesMatch(binding, waveGraphBinding(), terminal.finalContent, injectedResponse, terminal.finalItemId)).toBe(false)
+
+    const currentBinding = { ...binding, objectiveTailorFinalOutcome: { ...binding.objectiveTailorFinalOutcome!,
+      reportedScoreFloor: { status: "unavailable" as const } } }
+    const currentTerminal = boundTerminal(currentBinding, responseText)
+    expect(currentTerminal.finalContent.objectiveTailorFinalOutcomes).toMatchObject({ schemaVersion: OBJECTIVE_TAILOR_FINAL_OUTCOME_SIDECAR_V3_SCHEMA })
+    expect(taskGraphFinalSummaryCopiesMatch(currentBinding, currentBinding, currentTerminal.finalContent,
+      currentTerminal.response, currentTerminal.finalItemId)).toBe(true)
+    expect(taskGraphFinalSummaryCopiesMatch(binding, currentBinding, terminal.finalContent,
+      terminal.response, terminal.finalItemId)).toBe(false)
+    expect(taskGraphFinalSummaryCopiesMatch(currentBinding, currentBinding, terminal.finalContent,
+      terminal.response, terminal.finalItemId)).toBe(false)
   })
 
   it("rejects matching but noncanonical copies even when the bound summary remains correct", () => {

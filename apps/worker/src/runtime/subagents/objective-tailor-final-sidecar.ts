@@ -1,7 +1,9 @@
 import {
   OBJECTIVE_TAILOR_FINAL_OUTCOME_SIDECAR_V2_SCHEMA,
+  OBJECTIVE_TAILOR_FINAL_OUTCOME_SIDECAR_V3_SCHEMA,
   parseObjectiveTailorFinalOutcomeSidecar,
   type ObjectiveTailorFinalOutcomeSidecarV2,
+  type ObjectiveTailorFinalOutcomeSidecarV3,
 } from "@jobcopilot/agent-protocol"
 import type { TaskGraphFinalSummaryBinding } from "./task-graph-final-summary-binding.js"
 import { buildTaskGraphFinalSourceManifest } from "./task-graph-final-source-manifest.js"
@@ -10,11 +12,11 @@ import { hasObjectiveTailorFinalOutcome, readBoundObjectiveTailorFinalOutcome } 
 export type ObjectiveTailorFinalOutcomeSidecarRead =
   | Readonly<{ status: "absent" }>
   | Readonly<{ status: "invalid" }>
-  | Readonly<{ status: "ready"; sidecar: ObjectiveTailorFinalOutcomeSidecarV2 }>
+  | Readonly<{ status: "ready"; sidecar: ObjectiveTailorFinalOutcomeSidecarV2 | ObjectiveTailorFinalOutcomeSidecarV3 }>
 
 export type TaskGraphFinalSidecars = Readonly<{
   taskGraphSources?: Exclude<ReturnType<typeof buildTaskGraphFinalSourceManifest>, null>
-  objectiveTailorFinalOutcomes?: ObjectiveTailorFinalOutcomeSidecarV2
+  objectiveTailorFinalOutcomes?: ObjectiveTailorFinalOutcomeSidecarV2 | ObjectiveTailorFinalOutcomeSidecarV3
 }>
 
 export function readObjectiveTailorFinalOutcomeSidecar(value: unknown): ObjectiveTailorFinalOutcomeSidecarRead {
@@ -23,13 +25,28 @@ export function readObjectiveTailorFinalOutcomeSidecar(value: unknown): Objectiv
   if (!outcome) return { status: "invalid" }
   const sourceCounts = readSourceCounts(value, outcome.graphRevision)
   if (!sourceCounts) return { status: "invalid" }
+  const binding = record(value), privateOutcome = record(binding?.objectiveTailorFinalOutcome)
+  if (!privateOutcome) return { status: "invalid" }
+  // Preserve the V2 wire shape only for a valid historical binding with no floor field.
+  if (!Object.hasOwn(privateOutcome, "reportedScoreFloor")) {
+    const sidecar = parseObjectiveTailorFinalOutcomeSidecar({ schemaVersion: OBJECTIVE_TAILOR_FINAL_OUTCOME_SIDECAR_V2_SCHEMA,
+      graphRevision: outcome.graphRevision, slots: outcome.slots.map(slot => ({ ordinal: slot.ordinal, status: slot.status })), sourceCounts })
+    return sidecar?.schemaVersion === OBJECTIVE_TAILOR_FINAL_OUTCOME_SIDECAR_V2_SCHEMA
+      ? { status: "ready", sidecar } : { status: "invalid" }
+  }
+  if (!outcome.reportedScoreFloor) return { status: "invalid" }
+  const floor = outcome.reportedScoreFloor
+  const reportedScoreFloor = floor.status === "complete"
+    ? { status: "complete" as const, minimumScore: floor.minimumScore,
+      qualifyingJobCount: floor.qualifyingJobCount } : { status: floor.status }
   const sidecar = parseObjectiveTailorFinalOutcomeSidecar({
-    schemaVersion: OBJECTIVE_TAILOR_FINAL_OUTCOME_SIDECAR_V2_SCHEMA,
+    schemaVersion: OBJECTIVE_TAILOR_FINAL_OUTCOME_SIDECAR_V3_SCHEMA,
     graphRevision: outcome.graphRevision,
     slots: outcome.slots.map(slot => ({ ordinal: slot.ordinal, status: slot.status })),
     sourceCounts,
+    reportedScoreFloor,
   })
-  return sidecar?.schemaVersion === OBJECTIVE_TAILOR_FINAL_OUTCOME_SIDECAR_V2_SCHEMA
+  return sidecar?.schemaVersion === OBJECTIVE_TAILOR_FINAL_OUTCOME_SIDECAR_V3_SCHEMA
     ? { status: "ready", sidecar } : { status: "invalid" }
 }
 
@@ -38,7 +55,7 @@ export function objectiveTailorFinalOutcomeSidecarMatches(binding: unknown, valu
   if (read.status === "invalid") return false
   if (read.status === "absent") return value === undefined
   const parsed = parseObjectiveTailorFinalOutcomeSidecar(value)
-  return Boolean(parsed?.schemaVersion === OBJECTIVE_TAILOR_FINAL_OUTCOME_SIDECAR_V2_SCHEMA && sameSidecar(read.sidecar, parsed))
+  return Boolean(parsed && parsed.schemaVersion === read.sidecar.schemaVersion && sameSidecar(read.sidecar, parsed))
 }
 
 export function buildTaskGraphFinalSidecars(binding: TaskGraphFinalSummaryBinding, finalItemId: string): TaskGraphFinalSidecars | null {
@@ -52,11 +69,17 @@ export function buildTaskGraphFinalSidecars(binding: TaskGraphFinalSummaryBindin
   }
 }
 
-function sameSidecar(left: ObjectiveTailorFinalOutcomeSidecarV2, right: ObjectiveTailorFinalOutcomeSidecarV2): boolean {
-  return left.graphRevision === right.graphRevision && left.slots.length === right.slots.length
+function sameSidecar(left: ObjectiveTailorFinalOutcomeSidecarV2 | ObjectiveTailorFinalOutcomeSidecarV3,
+  right: ObjectiveTailorFinalOutcomeSidecarV2 | ObjectiveTailorFinalOutcomeSidecarV3): boolean {
+  if (left.schemaVersion !== right.schemaVersion) return false
+  const sameBase = left.graphRevision === right.graphRevision && left.slots.length === right.slots.length
     && left.slots.every((slot, index) => slot.ordinal === right.slots[index]?.ordinal && slot.status === right.slots[index]?.status)
     && sameCount(left.sourceCounts.discoveredJobs, right.sourceCounts.discoveredJobs)
     && sameCount(left.sourceCounts.analyzedJobs, right.sourceCounts.analyzedJobs)
+  if (!sameBase || left.schemaVersion === OBJECTIVE_TAILOR_FINAL_OUTCOME_SIDECAR_V2_SCHEMA) return sameBase
+  return left.schemaVersion === OBJECTIVE_TAILOR_FINAL_OUTCOME_SIDECAR_V3_SCHEMA
+    && right.schemaVersion === OBJECTIVE_TAILOR_FINAL_OUTCOME_SIDECAR_V3_SCHEMA
+    && JSON.stringify(left.reportedScoreFloor) === JSON.stringify(right.reportedScoreFloor)
 }
 
 function readSourceCounts(value: unknown, graphRevision: number): Readonly<{ discoveredJobs: unknown; analyzedJobs: unknown }> | null {
@@ -65,7 +88,7 @@ function readSourceCounts(value: unknown, graphRevision: number): Readonly<{ dis
   return { discoveredJobs: counts.discoveredJobs, analyzedJobs: counts.analyzedJobs }
 }
 
-function sameCount(left: ObjectiveTailorFinalOutcomeSidecarV2["sourceCounts"]["discoveredJobs"], right: ObjectiveTailorFinalOutcomeSidecarV2["sourceCounts"]["discoveredJobs"]): boolean {
+function sameCount(left: ObjectiveTailorFinalOutcomeSidecarV3["sourceCounts"]["discoveredJobs"], right: ObjectiveTailorFinalOutcomeSidecarV3["sourceCounts"]["discoveredJobs"]): boolean {
   return left.knownCount === right.knownCount && left.coverage === right.coverage
 }
 function record(value: unknown): Record<string, unknown> | null {
