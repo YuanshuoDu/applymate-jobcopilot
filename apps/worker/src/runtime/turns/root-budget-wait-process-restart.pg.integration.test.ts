@@ -225,7 +225,7 @@ const SAFE_ROOT_BUDGET_WAIT_RESUME_GATE_STAGES = new Set([
   "proof_started", "proof_accepted", "proof_rejected",
 ])
 const SAFE_ROOT_WAIT_POST_PROOF_STAGES = new Set([
-  "state_load_entered", "state_load_returned", "model_runtime_factory_entered", "model_runtime_factory_returned",
+  "state_load_entered", "state_load_returned", "state_load_failed", "model_runtime_factory_entered", "model_runtime_factory_returned",
   "terminal_evaluation_entered", "terminal_evaluation_returned_started", "terminal_evaluation_returned_not_applicable",
   "root_step_or_wait_entered", "root_step_or_wait_returned_waiting", "root_step_or_wait_returned_wake_candidate_required",
   "root_step_or_wait_returned_candidate_replay_required", "root_step_or_wait_returned_terminal_recheck_required",
@@ -234,6 +234,7 @@ const SAFE_ROOT_WAIT_POST_PROOF_STAGES = new Set([
 ])
 const SAFE_ROOT_WAIT_POST_PROOF_FAILURES = new Set([
   "all_terminal_evidence", "child_pending", "continuation_missing", "anchor_missing", "turn_fenced", "root_fenced", "lease_expired",
+  "turn_not_owned", "lease_lost", "lease_not_available",
   "wait_ambiguous", "wait_invalid", "step_start_missing", "candidate_input", "candidate_identity", "candidate_wait", "candidate_step",
   "candidate_consumed", "candidate_ordinal", "candidate_insert", "candidate_outcome", "candidate_cause", "remaining_steps",
   "context_invalid", "binding_scope", "candidate_fence", "binding_outcome", "context_mismatch", "binding_replay", "binding_consumed",
@@ -969,6 +970,13 @@ describe("Root budget disposable queue pause ownership", () => {
     expect(postProof).toContain("postProofStages=state_load_entered>state_load_returned>root_step_or_wait_entered>unavailable")
     expect(postProof).toContain("postProofFailure=continuation_missing")
     expect(postProof).not.toContain("private-id")
+    const leaseFailure = fixtureFailureDiagnostic({
+      output: ["ROOT_WAIT_POST_PROOF_STAGE state_load_entered", "ROOT_WAIT_POST_PROOF_STAGE state_load_failed",
+        "ROOT_WAIT_POST_PROOF_FAILURE lease_lost"],
+      errors: [],
+    })
+    expect(leaseFailure).toContain("postProofStages=state_load_entered>state_load_failed")
+    expect(leaseFailure).toContain("postProofFailure=lease_lost")
     const unknownPostProofFailure = fixtureFailureDiagnostic({ output: ["ROOT_WAIT_POST_PROOF_FAILURE private-error-id"], errors: [] })
     expect(unknownPostProofFailure).toContain("postProofFailure=unavailable")
     expect(unknownPostProofFailure).not.toContain("private-error-id")

@@ -31,6 +31,7 @@ const SAFE_RESUME_FAILURES = new Map([
   ["root_budget_wait_candidate_consumed", "candidate_consumed"], ["root_budget_wait_candidate_ordinal_invalid", "candidate_ordinal"],
   ["root_budget_wait_candidate_insert_conflict", "candidate_insert"], ["root_budget_wait_candidate_outcome_invalid", "candidate_outcome"],
   ["root_budget_wait_candidate_started_cause_mismatch", "candidate_cause"], ["root_budget_wait_remaining_steps_invalid", "remaining_steps"],
+  ["turn_not_owned", "turn_not_owned"], ["lease_lost", "lease_lost"], ["lease_not_available", "lease_not_available"],
   ["root_budget_wait_context_invalid", "context_invalid"], ["root_budget_wait_binding_scope_invalid", "binding_scope"],
   ["root_budget_wait_candidate_fence_invalid", "candidate_fence"], ["root_budget_wait_binding_outcome_invalid", "binding_outcome"],
   ["root_budget_wait_context_mismatch", "context_mismatch"], ["root_budget_wait_binding_replay_mismatch", "binding_replay"],
@@ -51,7 +52,10 @@ const SAFE_RESUME_FAILURES = new Map([
 function resumeStage(stage) { if (resumeDiagnostics) say(`ROOT_WAIT_POST_PROOF_STAGE ${stage}`) }
 function resumeFailure(error) {
   if (!resumeDiagnostics) return
-  say(`ROOT_WAIT_POST_PROOF_FAILURE ${error instanceof Error ? SAFE_RESUME_FAILURES.get(error.message) ?? "other" : "other"}`)
+  const message = error instanceof Error ? error.message : ""
+  const code = error && typeof error === "object" && "code" in error ? error.code : null
+  const category = SAFE_RESUME_FAILURES.get(message) ?? (typeof code === "string" ? SAFE_RESUME_FAILURES.get(code) : undefined) ?? "other"
+  say(`ROOT_WAIT_POST_PROOF_FAILURE ${category}`)
 }
 function observedRootWaitStore(pool, terminalGuard, storeOptions, baseFactory) {
   const store = baseFactory ? baseFactory(pool, terminalGuard, storeOptions) : createPgTurnEngineStore(pool, terminalGuard, storeOptions)
@@ -160,7 +164,7 @@ async function startFixtureRuntime(workerId, productionFlags, runtimeOptions, bo
         merged.stateLoader = async (targetPool, lease, now, options) => {
           resumeStage("state_load_entered")
           try { const state = await baseStateLoader(targetPool, lease, now, options); resumeStage("state_load_returned"); return state }
-          catch (error) { resumeFailure(error); throw error }
+          catch (error) { resumeStage("state_load_failed"); resumeFailure(error); throw error }
         }
         const baseStoreFactory = merged.turnEngineStoreFactory
         merged.turnEngineStoreFactory = function (targetPool, terminalGuard, storeOptions) {
