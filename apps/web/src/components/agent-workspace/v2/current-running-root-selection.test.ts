@@ -1,7 +1,9 @@
-import { describe, expect, it } from 'vitest'
+import { act, createElement } from 'react'
+import { createRoot } from 'react-dom/client'
+import { describe, expect, it, vi } from 'vitest'
 
 import {
-  currentRunningRootRowViews, currentRunningRootTargetRequestKey, observeCurrentRunningRootProjection,
+  useCurrentRunningRootSelection, currentRunningRootRowViews, currentRunningRootTargetRequestKey, observeCurrentRunningRootProjection,
   parseCurrentRunningRootTaskResponse, readCurrentRunningRootTarget,
 } from './current-running-root-selection'
 import type { ChildWorkerTask } from './ChildWorkerAttachView'
@@ -144,4 +146,40 @@ describe('current running Root projection', () => {
     expect(rows?.display.tasks).toEqual([displayRoot])
     expect(currentRunningRootTargetRequestKey(target, 7)).toContain('turn-current')
   })
+})
+
+it('keeps a pending exact GET across equivalent mounted projections and revokes it on revision and terminal changes', async () => {
+  const ownerDocument = { nodeType: 9, addEventListener() {}, removeEventListener() {}, body: { nodeName: 'BODY' } }
+  const container = { nodeType: 1, tagName: 'DIV', namespaceURI: 'http://www.w3.org/1999/xhtml', ownerDocument,
+    addEventListener() {}, removeEventListener() {}, textContent: '' }
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  vi.stubGlobal('window', { document: ownerDocument, HTMLIFrameElement: class {} })
+  const get = vi.fn<typeof fetch>(() => new Promise<Response>(() => {}))
+  vi.stubGlobal('fetch', get)
+  const mounted = createRoot(container as unknown as HTMLElement)
+  function Probe({ projection }: { projection: unknown }) {
+    useCurrentRunningRootSelection({ sessionId, projection, pageTurns: [], pageTasks: [], turns: [], tasks: [],
+      enabled: true, lifecycleRevision: 1 })
+    return null
+  }
+  async function render(projection: unknown) {
+    await act(async () => { mounted.render(createElement(Probe, { projection })) })
+  }
+  try {
+    await render(projectionFor())
+    expect(get).toHaveBeenCalledTimes(1)
+    const signal = get.mock.calls[0]![1]!.signal!
+    await render(projectionFor({ turn: { ...turn }, rootTaskId }))
+    expect(get).toHaveBeenCalledTimes(1)
+    expect(signal.aborted).toBe(false)
+    await render(projectionFor({ turn: { ...turn, revision: turn.revision + 1 }, rootTaskId }))
+    expect(signal.aborted).toBe(true)
+    expect(get).toHaveBeenCalledTimes(2)
+    await render({ activeTurnId: null, activeTurn: null })
+    expect(get.mock.calls[1]![1]!.signal!.aborted).toBe(true)
+    expect(get).toHaveBeenCalledTimes(2)
+  } finally {
+    await act(async () => { mounted.unmount() })
+    vi.unstubAllGlobals()
+  }
 })

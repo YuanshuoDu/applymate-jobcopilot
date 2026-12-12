@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 
-import { fetchPausedObjectiveRootTask, parsePausedRootTaskResponse, pausedObjectivePlanItems, readPausedObjectiveRoot } from './paused-objective-root-restore'
+import { fetchPausedObjectiveRootTask, parsePausedRootTaskResponse, pausedObjectivePlanItems, readPausedObjectiveRoot,
+  shouldReadPausedRootTask } from './paused-objective-root-restore'
 import type { SupervisorTurnSummary } from './task-tree-projection'
 import type { TimelineItem } from './timeline-reducer'
 
@@ -62,6 +63,36 @@ describe('paused Objective Root restoration', () => {
     { updatedAt: '2026-10-27T12:04:59.000Z' }, { updatedAt: '2026-10-27T12:05:01.000Z' },
   ])('rejects a mismatched Root response %j', overrides => {
     expect(parsePausedRootTaskResponse(rootScope, { tasks: [{ ...root, ...overrides }] })).toBeNull()
+  })
+
+  it('re-reads only an older row for the exact same Root identity', () => {
+    const staleAt = '2026-10-27T12:04:59.000Z'
+    const staleScope = { ...rootScope, rootUpdatedAt: staleAt }
+    const stale = parsePausedRootTaskResponse(staleScope, { tasks: [{ ...root, updatedAt: staleAt }] })
+    const visible = parsePausedRootTaskResponse(rootScope, { tasks: [root] })
+    expect(stale).not.toBeNull()
+    expect(visible).not.toBeNull()
+    if (!stale || !visible) throw new Error('test fixture must produce exact Root rows')
+    const cachedBeforePause = { ...stale, status: 'running' }
+    expect(shouldReadPausedRootTask(rootScope, [], null)).toBe(true)
+    expect(shouldReadPausedRootTask(rootScope, [cachedBeforePause], null)).toBe(true)
+    expect(shouldReadPausedRootTask(rootScope, [visible], visible)).toBe(false)
+    expect(shouldReadPausedRootTask(rootScope, [stale, stale], null)).toBe(false)
+    expect(shouldReadPausedRootTask(null, [], null)).toBe(false)
+  })
+
+  it.each([
+    { id: 'foreign-root' }, { rootTaskId: 'foreign-root' }, { sessionId: 'foreign-session' },
+    { turnId: 'foreign-turn' }, { parentTaskId: 'parent' }, { role: 'scout' }, { taskType: 'child' },
+    { updatedAt: 'unknown' }, { updatedAt: rootScope.rootUpdatedAt },
+    { updatedAt: '2026-10-27T12:05:01.000Z' },
+  ])('does not re-read a conflicting or non-stale row %j', overrides => {
+    const staleAt = '2026-10-27T12:04:59.000Z'
+    const staleScope = { ...rootScope, rootUpdatedAt: staleAt }
+    const stale = parsePausedRootTaskResponse(staleScope, { tasks: [{ ...root, updatedAt: staleAt }] })
+    expect(stale).not.toBeNull()
+    if (!stale) throw new Error('test fixture must produce an exact Root row')
+    expect(shouldReadPausedRootTask(rootScope, [{ ...stale, status: 'running', ...overrides }], null)).toBe(false)
   })
 
   it('uses one exact read and discards a late response after cancellation even if fetch resolves', async () => {

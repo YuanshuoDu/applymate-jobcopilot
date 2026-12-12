@@ -54,7 +54,7 @@ export async function readActiveTurnLocationAcceptances(
   tx: CommandTransaction,
   scope: ActiveTurnLocationScope,
 ): Promise<ActiveTurnLocationAcceptance[]> {
-  const eventRows = await tx.$queryRaw<Row[]>(Prisma.sql`SELECT event."id", event."sessionId", event."turnId", event."taskId",
+  const eventRows = await tx.$queryRaw<Row[]>(Prisma.sql`SELECT event."id", event."sessionId", event."turnId", event."taskId", event."itemId",
       event."type", event."actor", event."correlationId", event."causationId", event."idempotencyKey", event."sequence", event."payload"
     FROM "agent_events" AS event
     JOIN "agent_turns" AS turn ON turn."id" = event."turnId" AND turn."sessionId" = event."sessionId"
