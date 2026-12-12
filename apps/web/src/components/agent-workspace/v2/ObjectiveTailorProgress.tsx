@@ -1,6 +1,7 @@
 'use client'
 
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+import React from 'react'
+import { useSession } from 'next-auth/react'
 
 import { useApi } from '@/lib/hooks'
 import { useI18n } from '@/lib/i18n'
@@ -79,101 +80,41 @@ export function shouldRefetchObjectiveTailorProgress(previous: number, next: num
   return enabled && Number.isSafeInteger(previous) && previous >= 0 && Number.isSafeInteger(next) && next >= 0 && previous !== next
 }
 
-export interface ObjectiveTailorProgressRefreshSnapshot {
-  readonly requestKey: string
-  readonly data: unknown
-  readonly loading: boolean
-  readonly error: boolean
-}
-
-export function createObjectiveTailorProgressRefreshController(
-  publish: (snapshot: ObjectiveTailorProgressRefreshSnapshot) => void,
-  fetcher: typeof fetch = fetch,
-) {
-  let generation = 0
-  let activeController: AbortController | null = null
-
-  function refresh(url: string, lifecycleRevision: number) {
-    activeController?.abort()
-    const requestGeneration = ++generation
-    const controller = new AbortController()
-    activeController = controller
-    const requestKey = objectiveTailorProgressRequestKey(url, lifecycleRevision)
-    publish({ requestKey, data: null, loading: true, error: false })
-
-    const settled = (async () => {
-      try {
-        const response = await fetcher(url, { cache: 'no-store', signal: controller.signal })
-        const body: unknown = await response.json().catch(() => null)
-        if (!response.ok) throw new Error('Progress request failed')
-        if (requestGeneration === generation && !controller.signal.aborted) {
-          publish({ requestKey, data: body, loading: false, error: false })
-        }
-      } catch {
-        if (requestGeneration === generation && !controller.signal.aborted) {
-          publish({ requestKey, data: null, loading: false, error: true })
-        }
-      } finally {
-        if (activeController === controller) activeController = null
-      }
-    })()
-
-    return {
-      settled,
-      cancel() {
-        if (requestGeneration !== generation) return
-        generation += 1
-        if (activeController === controller) activeController = null
-        controller.abort()
-      },
-    }
-  }
-
-  return { refresh }
-}
-
-function objectiveTailorProgressRequestKey(url: string, lifecycleRevision: number): string {
-  return JSON.stringify([url, lifecycleRevision])
-}
-
 export function ObjectiveTailorProgress({ request, lifecycleRevision }: {
   readonly request: ObjectiveTailorProgressRequest
   readonly lifecycleRevision: number
 }) {
-  const { lang } = useI18n()
-  const url = useMemo(() => buildObjectiveTailorProgressUrl(request.identity), [request.identity])
-  const query = useApi<unknown>(url, { enabled: true, cache: false })
+  const { data: session, status } = useSession()
+  const url = buildObjectiveTailorProgressUrl(request.identity)
   const revision = Number.isSafeInteger(lifecycleRevision) && lifecycleRevision >= 0 ? lifecycleRevision : 0
-  const lastRefresh = useRef({ revision, url })
-  const [refreshSnapshot, setRefreshSnapshot] = useState<ObjectiveTailorProgressRefreshSnapshot>({
-    requestKey: '', data: null, loading: false, error: false,
-  })
-  const [refreshController] = useState(() => createObjectiveTailorProgressRefreshController(setRefreshSnapshot))
-  useEffect(() => {
-    const previous = lastRefresh.current
-    lastRefresh.current = { revision, url }
-    if (previous.url !== url || !shouldRefetchObjectiveTailorProgress(previous.revision, revision, Boolean(url))) return
-    const active = refreshController.refresh(url, revision)
-    return () => {
-      active.cancel()
-      if (lastRefresh.current.url === url && lastRefresh.current.revision === revision) lastRefresh.current = previous
-    }
-  }, [refreshController, revision, url])
+  const userId = status === 'authenticated' ? session.user?.id ?? null : null
+  const queryKey = objectiveTailorProgressQueryKey(url, revision, status, userId)
+  return <ObjectiveTailorProgressQuery key={queryKey} request={request} url={url} />
+}
 
-  const requestKey = objectiveTailorProgressRequestKey(url, revision)
-  const currentRefresh = refreshSnapshot.requestKey === requestKey ? refreshSnapshot : null
-  const lifecycleChanged = lastRefresh.current.url !== url || lastRefresh.current.revision !== revision
-  const data = currentRefresh ? currentRefresh.data : lifecycleChanged ? null : query.data
-  const error = currentRefresh ? currentRefresh.error : !lifecycleChanged && query.error !== null
-  const loading = currentRefresh ? currentRefresh.loading : lifecycleChanged || query.loading
-  const body = ownRecord(data)
+export function objectiveTailorProgressQueryKey(
+  url: string,
+  lifecycleRevision: number,
+  authStatus: string,
+  userId: string | null,
+): string {
+  return JSON.stringify([url, lifecycleRevision, authStatus, userId])
+}
+
+function ObjectiveTailorProgressQuery({ request, url }: {
+  readonly request: ObjectiveTailorProgressRequest
+  readonly url: string
+}) {
+  const { lang } = useI18n()
+  const query = useApi<unknown>(url, { enabled: true, cache: false })
+  const body = ownRecord(query.data)
   const parsed = body ? parseObjectiveTailorProgress(body.progress) : undefined
-  const progress = !error && parsed && sameIdentity(parsed.identity, request.identity)
+  const progress = !query.error && parsed && sameIdentity(parsed.identity, request.identity)
     && parsed.sources.length === request.sourceNodeCount && parsed.slots.length === request.slotCount ? parsed : null
   const copy = lang === 'zh' ? chineseCopy : englishCopy
   if (!progress) return <section role="status" data-objective-tailor-progress="unavailable" style={sectionStyle}>
     <h2 style={headingStyle}>{copy.title}</h2>
-    <p style={hintStyle}>{!error && loading ? copy.loading : copy.unavailable}</p>
+    <p style={hintStyle}>{!query.error && query.loading ? copy.loading : copy.unavailable}</p>
   </section>
 
   const completed = progress.slots.filter(slot => slot.phase === 'completed').length

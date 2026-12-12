@@ -6,6 +6,8 @@ const ui = vi.hoisted(() => ({
   calls: [] as Array<{ url: string; enabled: boolean; cache: boolean }>,
   responses: new Map<string, unknown>(),
   lang: 'en',
+  authStatus: 'authenticated',
+  userId: 'user-1',
 }))
 
 vi.mock('@/lib/hooks', () => ({
@@ -15,20 +17,21 @@ vi.mock('@/lib/hooks', () => ({
   },
 }))
 vi.mock('@/lib/i18n', () => ({ useI18n: () => ({ lang: ui.lang }) }))
+vi.mock('next-auth/react', () => ({ useSession: () => ({
+  data: { user: { id: ui.userId } }, status: ui.authStatus,
+}) }))
 
 import {
   ObjectiveTailorProgress,
   buildObjectiveTailorProgressUrl,
-  createObjectiveTailorProgressRefreshController,
+  objectiveTailorProgressQueryKey,
   objectiveTailorProgressRequestForItem,
   objectiveTailorProgressRequestForTurn,
   objectiveTailorTurnForCurrentView,
   shouldRefetchObjectiveTailorProgress,
-  type ObjectiveTailorProgressRefreshSnapshot,
   type ObjectiveTailorProgressIdentity,
   type ObjectiveTailorProgressRequest,
 } from './ObjectiveTailorProgress'
-import { parseObjectiveTailorProgress } from '@/lib/agent/session/objective-tailor-progress-contract'
 import type { TimelineItem } from './timeline-reducer'
 
 vi.mock('./task-graph-plan-query', () => ({
@@ -69,29 +72,22 @@ function progress(overrides: Record<string, unknown> = {}) {
   }
 }
 
-function deferred<T>() {
-  let resolve!: (value: T) => void
-  let reject!: (reason?: unknown) => void
-  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
-    resolve = resolvePromise
-    reject = rejectPromise
-  })
-  return { promise, resolve, reject }
-}
-
-function progressPhase(snapshot: ObjectiveTailorProgressRefreshSnapshot | undefined): string | undefined {
-  const body = snapshot?.data
-  if (!body || typeof body !== 'object' || Array.isArray(body)) return undefined
-  const parsed = parseObjectiveTailorProgress((body as Record<string, unknown>).progress)
-  return parsed?.slots[0]?.phase
-}
-
-function jsonResponse(body: unknown): Response {
-  return new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } })
+function renderAndCaptureQueryKey(
+  lifecycleRevision: number,
+  progressRequest: ObjectiveTailorProgressRequest = request,
+): string | null {
+  let key: string | null = null
+  function Capture() {
+    const query = ObjectiveTailorProgress({ request: progressRequest, lifecycleRevision })
+    key = query.key
+    return query
+  }
+  renderToStaticMarkup(<Capture />)
+  return key
 }
 
 describe('ObjectiveTailorProgress', () => {
-  beforeEach(() => { ui.calls = []; ui.responses.clear(); ui.lang = 'en' })
+  beforeEach(() => { ui.calls = []; ui.responses.clear(); ui.lang = 'en'; ui.authStatus = 'authenticated'; ui.userId = 'user-1' })
 
   it('reads the exact V2 hint from a timeline item and never falls back from a newer malformed graph', () => {
     const valid = item()
@@ -128,82 +124,21 @@ describe('ObjectiveTailorProgress', () => {
     expect(shouldRefetchObjectiveTailorProgress(-1, 5, true)).toBe(false)
   })
 
-  it('keeps the newest response when lifecycle refreshes overlap on the same graph URL', async () => {
-    const pending = [deferred<Response>(), deferred<Response>()]
-    const signals: AbortSignal[] = []
-    const fetcher: typeof fetch = (_input, init) => {
-      const request = pending[signals.length]
-      if (init?.signal) signals.push(init.signal)
-      return request?.promise ?? Promise.reject(new Error('Unexpected refresh'))
-    }
-    const snapshots: ObjectiveTailorProgressRefreshSnapshot[] = []
-    const controller = createObjectiveTailorProgressRefreshController(snapshot => snapshots.push(snapshot), fetcher)
+  it('keys the actual query child by lifecycle revision and authenticated identity', () => {
     const url = buildObjectiveTailorProgressUrl(identity)
-    const older = controller.refresh(url, 41)
-    const newer = controller.refresh(url, 42)
+    const firstLifecycle = renderAndCaptureQueryKey(41)
+    const nextLifecycle = renderAndCaptureQueryKey(42)
+    const expectedLifecycle = objectiveTailorProgressQueryKey(url, 42, 'authenticated', 'user-1')
+    expect(nextLifecycle).toBe(expectedLifecycle)
+    expect(nextLifecycle).not.toBe(firstLifecycle)
 
-    expect(signals).toHaveLength(2)
-    expect(signals[0]?.aborted).toBe(true)
-    older.cancel()
-    expect(signals[1]?.aborted).toBe(false)
-    pending[1]?.resolve(jsonResponse({ progress: progress() }))
-    await newer.settled
-    expect(progressPhase(snapshots.at(-1))).toBe('completed')
-
-    pending[0]?.resolve(jsonResponse({ progress: progress({
-      slots: [{ ordinal: 1, phase: 'failed' }, ...progress().slots.slice(1)],
-    }) }))
-    await older.settled
-    expect(progressPhase(snapshots.at(-1))).toBe('completed')
-    expect(snapshots.at(-1)?.error).toBe(false)
-  })
-
-  it('does not let an older refresh error replace newer progress', async () => {
-    const pending = [deferred<Response>(), deferred<Response>()]
-    let call = 0
-    const fetcher: typeof fetch = () => pending[call++]?.promise ?? Promise.reject(new Error('Unexpected refresh'))
-    const snapshots: ObjectiveTailorProgressRefreshSnapshot[] = []
-    const controller = createObjectiveTailorProgressRefreshController(snapshot => snapshots.push(snapshot), fetcher)
-    const url = buildObjectiveTailorProgressUrl(identity)
-    const older = controller.refresh(url, 90)
-    const newer = controller.refresh(url, 91)
-
-    pending[1]?.resolve(jsonResponse({ progress: progress() }))
-    await newer.settled
-    pending[0]?.reject(new Error('Stale request failed'))
-    await older.settled
-
-    expect(snapshots.at(-1)?.error).toBe(false)
-    expect(progressPhase(snapshots.at(-1))).toBe('completed')
-  })
-
-  it('cancels the previous identity on switch and ignores completion after cleanup', async () => {
-    const pending = [deferred<Response>(), deferred<Response>(), deferred<Response>()]
-    const signals: AbortSignal[] = []
-    let call = 0
-    const fetcher: typeof fetch = (_input, init) => {
-      if (init?.signal) signals.push(init.signal)
-      return pending[call++]?.promise ?? Promise.reject(new Error('Unexpected refresh'))
-    }
-    const snapshots: ObjectiveTailorProgressRefreshSnapshot[] = []
-    const controller = createObjectiveTailorProgressRefreshController(snapshot => snapshots.push(snapshot), fetcher)
-    const first = controller.refresh(buildObjectiveTailorProgressUrl(identity), 3)
-    const nextIdentity = { ...identity, graphItemId: 'graph-two' }
-    const switched = controller.refresh(buildObjectiveTailorProgressUrl(nextIdentity), 3)
-
-    expect(signals[0]?.aborted).toBe(true)
-    pending[0]?.resolve(jsonResponse({ progress: progress() }))
-    pending[1]?.resolve(jsonResponse({ progress: progress() }))
-    await Promise.all([first.settled, switched.settled])
-    expect(snapshots.at(-1)?.requestKey).toContain('graph-two')
-
-    const beforeCleanup = snapshots.length
-    const unmounted = controller.refresh(buildObjectiveTailorProgressUrl(nextIdentity), 4)
-    unmounted.cancel()
-    pending[2]?.resolve(jsonResponse({ progress: progress() }))
-    await unmounted.settled
-    expect(signals[2]?.aborted).toBe(true)
-    expect(snapshots).toHaveLength(beforeCleanup + 1)
+    const nextRequest = { ...request, identity: { ...identity, graphItemId: 'graph-two' } }
+    const switchedUrl = renderAndCaptureQueryKey(42, nextRequest)
+    ui.userId = 'user-2'
+    const switchedUser = renderAndCaptureQueryKey(42)
+    expect(switchedUrl).not.toBe(nextLifecycle)
+    expect(switchedUser).not.toBe(nextLifecycle)
+    expect(objectiveTailorProgressQueryKey(url, 42, 'loading', null)).not.toBe(switchedUser)
   })
 
   it('renders only bounded source and slot statuses for the exact response identity', () => {
