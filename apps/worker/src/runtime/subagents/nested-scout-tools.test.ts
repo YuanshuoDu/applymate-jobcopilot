@@ -171,14 +171,20 @@ describe("nested Scout tools", () => {
     }
     const row = {
       taskId: "subagent-123", status: "completed", role: "scout", taskType: "job_discovery",
-      context: childScopeContext, result: { status: "completed", structuredResult: candidate }, failureReason: null,
+      context: childScopeContext, result: { status: "completed", structuredResult: candidate,
+        sponsorshipObservations: [{ jobId: "job-123", sourceRef: "saved_job_listing",
+          observation: { schemaVersion: "agent-harness.v2.job-sponsorship-observation-public.v1", status: "inconclusive", reason: "interpretation_unverified" },
+          guidance: "Use owner-scoped jobs.get for this Job. Sponsorship interpretation remains unverified without an independent same-role, same-country review bound to the exact source." }] }, failureReason: null,
     }
     const pool = poolForChildren([row])
     const tools = createNestedScoutTools({ pool: pool as never, lease, profile, subagentManager: () => undefined })
     const result = await tools[1]!.execute(executionContext(), {})
 
     expect(result).toEqual({ availability: "available", children: [
-      { taskId: "subagent-123", status: "completed", candidates: [{ jobId: "job-123", source: "greenhouse" }] },
+      { taskId: "subagent-123", status: "completed", candidates: [{ jobId: "job-123", source: "greenhouse" }], sponsorshipObservations: [{
+        jobId: "job-123", sourceRef: "saved_job_listing", observation: { schemaVersion: "agent-harness.v2.job-sponsorship-observation-public.v1", status: "inconclusive", reason: "interpretation_unverified" },
+        guidance: "Use owner-scoped jobs.get for this Job. Sponsorship interpretation remains unverified without an independent same-role, same-country review bound to the exact source.",
+      }] },
     ] })
     expect(JSON.stringify(result)).not.toContain("private")
 

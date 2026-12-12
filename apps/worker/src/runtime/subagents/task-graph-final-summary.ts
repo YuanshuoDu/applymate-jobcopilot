@@ -1,23 +1,21 @@
 import { validateRoleResult, type ArtifactVersionReference, type StructuredRole, type StructuredRoleResult } from "./role-results.js"
 import { TASK_GRAPH_LIMITS } from "../planning/task-graph.js"
 import { isTerminalSubagentStatus, type SubagentTaskStatus } from "./types.js"
-
+import { parseSponsorshipObservationPublicFrame, type SponsorshipObservationPublicFrame } from "./sponsorship-observation-contract.js"
+export type TaskGraphSponsorshipObservation = Readonly<{ jobId: string; sourceRef: "saved_job_listing"; observation: SponsorshipObservationPublicFrame }>
 export type TaskGraphFinalSummaryNode = Readonly<{
-  /** Assigned by the future server-side graph reader, never inferred from model output. */
   kind: "business" | "internal_control"
   taskId: string
   role: string
   taskStatus: SubagentTaskStatus
   attemptCount?: number
-  /** Full role result extracted from the persisted task result, not the bounded context projection. */
   structuredResult?: unknown
+  sponsorshipObservations?: readonly TaskGraphSponsorshipObservation[]
 }>
-
 export type TaskGraphFinalSummaryInput = Readonly<{
   graphRevision: number
   nodes: readonly TaskGraphFinalSummaryNode[]
 }>
-
 export type TaskGraphSummaryCoverage = "complete" | "partial" | "unavailable" | "not_requested"
 export type TaskGraphSummaryCount = Readonly<{ knownCount: number | null; coverage: TaskGraphSummaryCoverage }>
 export type TaskGraphFinalSummary = Readonly<{
@@ -30,6 +28,7 @@ export type TaskGraphFinalSummary = Readonly<{
     reviewOutcomes: TaskGraphSummaryCount
   }>
   discoveredJobs: readonly Readonly<{ jobId: string; taskIds: readonly string[] }>[]
+  sponsorshipObservations?: readonly Readonly<{ jobId: string; taskIds: readonly string[]; observation: SponsorshipObservationPublicFrame }>[]
   analyzedJobs: readonly Readonly<{ jobId: string; findings: readonly Readonly<{ taskId: string; score: number }>[] }>[]
   prepareResults: readonly Readonly<{
     taskId: string
@@ -53,14 +52,11 @@ export type TaskGraphFinalSummary = Readonly<{
     roleResultStatus?: "completed" | "partial"
   }>[]
 }>
-
 type SummaryNode = TaskGraphFinalSummaryNode
-type SummaryTask = Readonly<{ node: SummaryNode; result?: StructuredRoleResult; resultState: TaskGraphFinalSummary["taskOutcomes"][number]["resultState"] }>
+type SummaryTask = Readonly<{ node: SummaryNode; result?: StructuredRoleResult; resultState: TaskGraphFinalSummary["taskOutcomes"][number]["resultState"]; sponsorshipObservations?: readonly TaskGraphSponsorshipObservation[] }>
 type ProvenanceSet = Map<string, Set<string>>
 const STATUSES = new Set<SubagentTaskStatus>(["queued", "running", "retrying", "waiting", "waiting_for_user", "completed", "failed", "interrupted", "cancelled", "closed"])
 const SAFE_IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$/
-
-/** Pure advisory reduction over one caller-selected current graph revision. */
 export function reduceTaskGraphFinalSummary(input: TaskGraphFinalSummaryInput): TaskGraphFinalSummary {
   const { graphRevision, nodes } = validateEnvelope(input)
   const seenTaskIds = new Set<string>()
@@ -73,10 +69,21 @@ export function reduceTaskGraphFinalSummary(input: TaskGraphFinalSummaryInput): 
   const analyzed = new Map<string, Map<string, Set<number>>>()
   const artifacts = new Map<string, { artifactRef: ArtifactVersionReference; taskIds: Set<string> }>()
   const reviews = new Map<string, { artifactRef: ArtifactVersionReference; reviewStatus: "passed" | "needs_revision" | "rejected" | "stale"; taskIds: Set<string> }>()
+  const sponsorship = new Map<string, { observation: SponsorshipObservationPublicFrame; taskIds: Set<string> }>()
+  const conflictedSponsorship = new Set<string>()
   for (const task of tasks) {
     const { node, result } = task
     if (!result) continue
     if (result.role === "scout") for (const candidate of result.candidates) addTask(discovered, candidate.jobId, node.taskId)
+    if (result.role === "scout") for (const item of task.sponsorshipObservations ?? []) {
+      if (conflictedSponsorship.has(item.jobId)) continue
+      const current = sponsorship.get(item.jobId)
+      if (current && JSON.stringify(current.observation) !== JSON.stringify(item.observation)) {
+        sponsorship.delete(item.jobId); conflictedSponsorship.add(item.jobId); continue
+      }
+      const entry = current ?? { observation: item.observation, taskIds: new Set<string>() }
+      entry.taskIds.add(node.taskId); sponsorship.set(item.jobId, entry)
+    }
     if (result.role === "analyst") for (const finding of result.findings) {
       let findings = analyzed.get(finding.jobId)
       if (!findings) analyzed.set(finding.jobId, findings = new Map())
@@ -115,6 +122,8 @@ export function reduceTaskGraphFinalSummary(input: TaskGraphFinalSummaryInput): 
     },
     discoveredJobs: [...discovered].sort(([left], [right]) => compareText(left, right))
       .map(([jobId, taskIds]) => ({ jobId, taskIds: sorted(taskIds) })),
+    ...(sponsorship.size ? { sponsorshipObservations: [...sponsorship].sort(([left], [right]) => compareText(left, right))
+      .map(([jobId, value]) => ({ jobId, taskIds: sorted(value.taskIds), observation: value.observation })) } : {}),
     analyzedJobs: [...analyzed].sort(([left], [right]) => compareText(left, right)).map(([jobId, findings]) => ({
       jobId, findings: [...findings].flatMap(([taskId, scores]) => [...scores].map(score => ({ taskId, score })))
         .sort((left, right) => compareText(left.taskId, right.taskId) || left.score - right.score),
@@ -132,7 +141,6 @@ export function reduceTaskGraphFinalSummary(input: TaskGraphFinalSummaryInput): 
       .sort((left, right) => compareText(left.taskId, right.taskId)),
   }
 }
-
 function summarizeTask(node: SummaryNode): SummaryTask {
   if (!isRole(node.role)) return { node, resultState: "unsupported_role" }
   if (!isTerminalSubagentStatus(node.taskStatus)) return { node, resultState: "not_terminal" }
@@ -141,18 +149,35 @@ function summarizeTask(node: SummaryNode): SummaryTask {
     if (!hasDenseJsonArrays(node.structuredResult)) return { node, resultState: "invalid" }
     const result = validateRoleResult(node.structuredResult, node.role)
     if (result.role === "prepare" && (result.taskId !== node.taskId || result.attemptCount !== node.attemptCount)) return { node, resultState: "invalid" }
-    return safeResultIdentifiers(result) ? { node, result, resultState: "valid" } : { node, resultState: "invalid" }
+    if (!safeResultIdentifiers(result)) return { node, resultState: "invalid" }
+    const sponsorshipObservations = result.role === "scout"
+      ? readSponsorshipObservations(node.sponsorshipObservations, result.candidates.map(candidate => candidate.jobId)) : undefined
+    return { node, result, resultState: "valid", ...(sponsorshipObservations ? { sponsorshipObservations } : {}) }
   }
   catch { return { node, resultState: "invalid" } }
 }
-
+function readSponsorshipObservations(value: readonly TaskGraphSponsorshipObservation[] | undefined,
+  candidateIds: readonly string[]): readonly TaskGraphSponsorshipObservation[] | null | undefined {
+  if (value === undefined) return undefined
+  if (!denseArray(value) || value.length === 0 || value.length !== candidateIds.length || value.length > 50) return null
+  const seen = new Set<string>(), observations: TaskGraphSponsorshipObservation[] = []
+  for (const [index, item] of value.entries()) {
+    const row = record(item), candidateId = candidateIds[index]
+    if (!row || Object.keys(row).sort().join(",") !== "jobId,observation,sourceRef"
+      || typeof row.jobId !== "string" || row.jobId !== candidateId || seen.has(row.jobId)
+      || row.sourceRef !== "saved_job_listing") return null
+    const observation = parseSponsorshipObservationPublicFrame(row.observation)
+    if (!observation || observation.status === "explicit") return null
+    seen.add(row.jobId); observations.push({ jobId: row.jobId, sourceRef: "saved_job_listing", observation })
+  }
+  return observations
+}
 function hasDenseJsonArrays(value: unknown, seen = new WeakSet<object>()): boolean {
   if (!value || typeof value !== "object" || seen.has(value)) return true
   seen.add(value)
   if (Array.isArray(value) && !denseArray(value)) return false
   return Object.values(value).every(child => hasDenseJsonArrays(child, seen))
 }
-
 function safeResultIdentifiers(result: StructuredRoleResult): boolean {
   if (result.role === "scout") return result.candidates.every(candidate => SAFE_IDENTIFIER.test(candidate.jobId))
   if (result.role === "analyst") return result.findings.every(finding => SAFE_IDENTIFIER.test(finding.jobId))
@@ -160,14 +185,12 @@ function safeResultIdentifiers(result: StructuredRoleResult): boolean {
     && result.materials.every(material => SAFE_IDENTIFIER.test(material.jobId) && SAFE_IDENTIFIER.test(material.artifactRef.artifactId))
   return SAFE_IDENTIFIER.test(result.artifactRef.artifactId)
 }
-
 function count(tasks: readonly SummaryTask[], knownCount: number): TaskGraphSummaryCount {
   if (tasks.length === 0) return { knownCount: null, coverage: "not_requested" }
   const complete = tasks.every(task => task.node.taskStatus === "completed" && task.result?.status === "completed")
   if (complete) return { knownCount, coverage: "complete" }
   return { knownCount: tasks.some(task => task.result) ? knownCount : null, coverage: tasks.some(task => task.result) ? "partial" : "unavailable" }
 }
-
 function validateEnvelope(input: unknown): { graphRevision: number; nodes: SummaryNode[] } {
   const row = record(input)
   if (!row || !exactKeys(row, "graphRevision,nodes") || !Number.isSafeInteger(row.graphRevision) || Number(row.graphRevision) < 0
@@ -176,8 +199,9 @@ function validateEnvelope(input: unknown): { graphRevision: number; nodes: Summa
   const nodes = row.nodes.map(value => {
     const node = record(value), hasResult = !!node && Object.hasOwn(node, "structuredResult")
     const hasAttempt = !!node && Object.hasOwn(node, "attemptCount")
+    const hasSponsorship = !!node && Object.hasOwn(node, "sponsorshipObservations")
     const keys = (hasResult ? "kind,role,structuredResult,taskId,taskStatus" : "kind,role,taskId,taskStatus")
-      .split(",").concat(hasAttempt ? ["attemptCount"] : []).sort().join(",")
+      .split(",").concat(hasAttempt ? ["attemptCount"] : [], hasSponsorship ? ["sponsorshipObservations"] : []).sort().join(",")
     if (!node || !exactKeys(node, keys) || (node.kind !== "business" && node.kind !== "internal_control")
       || typeof node.taskId !== "string" || !node.taskId.trim() || node.taskId.length > TASK_GRAPH_LIMITS.maxKeyLength
       || !SAFE_IDENTIFIER.test(node.taskId)
