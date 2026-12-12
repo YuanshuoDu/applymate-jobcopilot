@@ -22,6 +22,7 @@ import { COGNITIVE_AGENDA_RESUME_FENCE_INVALID } from "./dlq.js"
 import { SessionPauseRequestedError } from "../session-gate.js"
 import { TurnQuestionSteeringRefreshCommittedError } from "./turn-question-contract.js"
 import { TurnStateRefreshRetryError } from "./turn-execution-question.js"
+import { ProviderResultUnknownTerminalError } from "./turn-provider-result-unknown-terminal.js"
 
 const lease: TurnLease = {
   turnId: "turn_1", sessionId: "session_1", ownerId: "owner_1", userId: "user_1", leaseVersion: 1,
@@ -284,6 +285,26 @@ describe("Turn queue processor", () => {
     expect(result).toEqual({ status: "requeued", reasonCode: "session_pause_requested" })
     expect(fake.queries.some(([sql, params]) => sql.includes('INSERT INTO "agent_outbox"') && params?.[1] === "agent.turn.dlq")).toBe(false)
     expect(fake.calls.some(sql => containsSql(sql, 'SET "status" = \'queued\''))).toBe(true)
+  })
+
+  it("keeps an unconfirmed provider result retryable without DLQ terminalization at the attempt limit", async () => {
+    const fake = pool()
+    const error = new ProviderResultUnknownTerminalError(null)
+    const release = vi.fn(async () => true)
+    leaseReleaseObservation.calls.length = 0
+    leaseReleaseObservation.override = release
+    try {
+      await expect(runTurnJob(
+        { data: { turnId: "turn_1", sessionId: "session_1", ownerId: "owner_1" }, attemptsMade: 4 },
+        { pool: fake.pool, execute: vi.fn().mockRejectedValue(error) },
+      )).rejects.toBe(error)
+      expect(release).toHaveBeenCalledOnce()
+      expect(leaseReleaseObservation.calls.at(-1)?.[2]).toBe("queued")
+      expect(fake.queries.some(([sql]) => sql.includes('INSERT INTO "agent_outbox"') && sql.includes("agent.turn.dlq"))).toBe(false)
+    } finally {
+      leaseReleaseObservation.override = undefined
+      leaseReleaseObservation.calls.length = 0
+    }
   })
 
   it("durably requeues a committed steering refresh on the exhausted Bull attempt", async () => {

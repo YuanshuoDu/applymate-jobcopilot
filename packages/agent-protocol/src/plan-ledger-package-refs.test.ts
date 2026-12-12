@@ -99,6 +99,35 @@ describe('Plan Ledger private TaskGraph package references', () => {
     expect(JSON.stringify(parsed)).not.toMatch(/verification|verificationDisposition|findings_from_scout|minimumPercent/)
   })
 
+  it('keeps exact typed Scout dependencies for the Workbench v2 location read', () => {
+    const baseScout = typedObjectiveScout('scout-z')
+    const schemaVersion = 'agent-harness.v2.task-graph-verification.v2'
+    const scout = {
+      ...baseScout, verification: { ...baseScout.verification, schemaVersion, criteria: [
+        { id: 'location', check: { kind: 'candidate_location_in', locations: ['dublin'] } },
+      ] },
+    }
+    const scouts = [scout, typedObjectiveScout('scout-a'), typedObjectiveScout('scout-m')]
+    const nodes = objectiveSourcePrefix({ scouts })
+    const last = nodes.at(-1)!
+    const analyst = { ...last, verification: {
+      schemaVersion, role: 'analyst', criteria: [
+        { id: 'count', check: { kind: 'finding_count_gte', minimum: 1 } },
+        { id: 'union', check: { kind: 'findings_from_scout_union', dependencyNodeKeys: ['scout-z', 'scout-a'] } },
+      ],
+    } }
+    const graph = [...scouts, analyst]
+    const workbench = { normalizeWorkbenchScoutLocations: () => ['dublin'] }
+    expect(parsePlanLedgerTaskGraphSnapshotNodes(graph)).toBeNull()
+    const parsed = parsePlanLedgerTaskGraphSnapshotNodes(graph, workbench)
+    expect(parsed?.map(item => item.key)).toEqual(['scout-z', 'scout-a', 'scout-m', 'analyst'])
+    expect(JSON.stringify(parsed)).not.toContain('dublin')
+    expect(parsePlanLedgerTaskGraphSnapshotNodes([...scouts, { ...analyst, dependsOn: ['scout-a', 'scout-m'] }], workbench)).toBeNull()
+    expect(parsePlanLedgerTaskGraphSnapshotNodes([...scouts, {
+      ...analyst, verification: { ...analyst.verification, schemaVersion: 'agent-harness.v2.task-graph-verification.v3' },
+    }], workbench)).toBeNull()
+  })
+
   it('rejects duplicate, malformed, indirect, self, unknown, untyped, and wrong-role Scout selections', () => {
     const sparseSelectors = new Array<string>(2)
     sparseSelectors[0] = 'scout-z'

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { projectSelectedTaskInterrupt, projectSupervisorTree, taskInterruptStatus, taskIsInterruptible, type SupervisorTaskSummary, type SupervisorTurnSummary } from './task-tree-projection'
+import { hasUnknownProviderResult, projectSelectedTaskInterrupt, projectSupervisorTree, taskInterruptStatus, taskIsInterruptible, type SupervisorTaskSummary, type SupervisorTurnSummary } from './task-tree-projection'
 import type { TimelineItem } from './timeline-reducer'
 import type { TaskTreeNode } from './types'
 
@@ -20,6 +20,18 @@ const task = (id: string, overrides: Partial<SupervisorTaskSummary> = {}): Super
 })
 
 describe('projectSupervisorTree', () => {
+  it('accepts unknown result recovery only for the exact failed Turn in its Session', () => {
+    const unknown = turn({ status: 'failed', providerResultUnknown: true })
+    expect(hasUnknownProviderResult(unknown, 'session-1')).toBe(true)
+    expect(hasUnknownProviderResult(unknown, 'session-2')).toBe(false)
+    for (const invalid of [
+      turn({ providerResultUnknown: true }),
+      turn({ status: 'completed', providerResultUnknown: true }),
+      turn({ status: 'failed', completedAt: null, providerResultUnknown: true }),
+      turn({ status: 'failed', providerResultUnknown: false as never }),
+    ]) expect(hasUnknownProviderResult(invalid, 'session-1')).toBe(false)
+  })
+
   it('enables interruption only for active non-root children and projects durable outcomes', () => {
     const selected = task('child-1', { rootTaskId: 'root-1', parentTaskId: 'root-1', status: 'running' })
     const activeTurn = turn({ status: 'in_progress' })
@@ -106,6 +118,21 @@ describe('projectSupervisorTree', () => {
     })
 
     expect(nodes[0]?.children?.[0]).toMatchObject({ kind: 'task', itemId: 'task-evidence', resultAvailable: true })
+  })
+
+  it('projects durable role and attempt only for a child of the exact active Turn tree', () => {
+    const activeTurn = turn({ status: 'in_progress', completedAt: null })
+    const root = task('root-1', { rootTaskId: 'root-1', parentTaskId: null, role: 'orchestrator', taskType: 'root', status: 'running' })
+    const child = task('child-1', { rootTaskId: 'root-1', parentTaskId: 'root-1', role: 'scout', attemptCount: 2 })
+    const nodes = projectSupervisorTree({ turns: [activeTurn], items: [], tasks: [root, child], expectedSessionId: 'session-1' })
+    expect(nodes[0]?.children?.[0]).toMatchObject({ kind: 'task', children: [{ taskMeta: { role: 'scout', attemptCount: 2 } }] })
+
+    const mislabelledRoot = task('child-root-like', { rootTaskId: root.id, parentTaskId: root.id, role: 'orchestrator', taskType: 'root', attemptCount: 1 })
+    const withMislabelledRoot = projectSupervisorTree({ turns: [activeTurn], items: [], tasks: [root, mislabelledRoot], expectedSessionId: 'session-1' })
+    expect(withMislabelledRoot[0]?.children?.[0]?.children?.[0]).not.toHaveProperty('taskMeta')
+
+    const historical = projectSupervisorTree({ turns: [turn()], items: [], tasks: [root, child], expectedSessionId: 'session-1' })
+    expect(historical[0]?.children?.[0]?.children?.[0]).not.toHaveProperty('taskMeta')
   })
 
   it('projects fixed failure categories for children while preserving root detail and hiding unknown child text', () => {

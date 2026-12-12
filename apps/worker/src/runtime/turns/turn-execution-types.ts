@@ -164,7 +164,6 @@ export type TurnEngineCompletionGate = ((input: {
   [SCHEDULED_PIPELINE_COMPLETION]?: (input: ScheduledPipelineCompletionCallbackInput) => Promise<ScheduledPipelineCompletionDisposition> | ScheduledPipelineCompletionDisposition
   [SCHEDULED_PIPELINE_EXISTING_AUDIT_RESUME]?: (input: ScheduledPipelineCompletionCallbackInput) => Promise<ScheduledPipelineExistingAuditResumeDisposition> | ScheduledPipelineExistingAuditResumeDisposition
 }
-
 export type TurnExecutionStepBudget = { readonly remainingTurnSteps?: number }
 export type TaskGraphDenialProgress = Readonly<{
   taskId: string
@@ -177,15 +176,12 @@ export type TaskGraphDenialProgress = Readonly<{
 
 /** Identity is owner normalized; the loop never receives a raw lease. */
 export type TurnExecutionIdentity = ExecutionOwnerFence
-
 type StoreInput<K extends keyof TurnEngineStore> = Omit<Parameters<NonNullable<TurnEngineStore[K]>>[0], "owner"> & { identity: TurnExecutionIdentity }
-
 export type RootTerminalEvaluationExecutionStoreApi = Partial<{
   startRootTerminalEvaluation(input: RootTerminalEvaluationExecutionStartInput): Promise<RootTerminalEvaluationStartResult>
   bindRootTerminalEvaluation(input: RootTerminalEvaluationExecutionBindInput): Promise<RootTerminalEvaluationBindingResult>
   appendRootTerminalEvaluationModelStarted(input: RootTerminalEvaluationExecutionModelStartedInput): Promise<{ id: string } | null>
 }>
-
 export type TurnExecutionStore = {
   startStep(input: StoreInput<"startStep">): Promise<TurnEngineStep>
   updateStep(input: StoreInput<"updateStep">): Promise<void>
@@ -199,6 +195,7 @@ export type TurnExecutionStore = {
   createItem(input: StoreInput<"createItem">): Promise<TurnEngineItem>
   updateItem(input: StoreInput<"updateItem">): Promise<TurnEngineItem>
   appendEvent(input: StoreInput<"appendEvent">): Promise<{ id: string }>
+  recordProviderResultUnknown?(input: StoreInput<"recordProviderResultUnknown">): ReturnType<NonNullable<TurnEngineStore["recordProviderResultUnknown"]>>
   appendEvents?(inputs: readonly StoreInput<"appendEvent">[]): Promise<readonly { id: string }[]>
   recordFinalResponse?(input: StoreInput<"recordFinalResponse">): Promise<void | AtomicTurnCompletionResult | AtomicTurnNoProgressResult>
 } & RootBudgetWaitExecutionStoreApi & RootTerminalEvaluationExecutionStoreApi

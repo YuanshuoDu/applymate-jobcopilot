@@ -71,6 +71,19 @@ describe('TaskGraphVerificationSummary', () => {
     expect(legacy).not.toContain('Reported score below minimum')
   })
 
+  it('renders only the localized location check and its recorded outcome', () => {
+    const failed: TaskGraphVerificationDisplayNode = { status: 'failed', checks: [
+      { kind: 'candidate_location_in', status: 'failed', displayReason: 'criterion_unmet' },
+    ], totalCount: 1, passedCount: 0, failedCount: 1, unverifiedCount: 0 }
+    const english = renderToStaticMarkup(<TaskGraphVerificationSummary node={failed} lang="en" />)
+    const chinese = renderToStaticMarkup(<TaskGraphVerificationSummary node={failed} lang="zh" />)
+    expect(english).toContain('Candidates match the requested locations')
+    expect(english).toContain('Check requirement not met')
+    expect(chinese).toContain('候选职位符合指定地点')
+    expect(chinese).toContain('检查要求未满足')
+    expect(english).not.toMatch(/criterionId|locations=|dublin|digest|criterion_unmet/)
+  })
+
   it('shows each recorded coverage outcome without inferring verification from task completion', () => {
     const cases = [
       { status: 'passed', passedCount: 1, failedCount: 0, unverifiedCount: 0, label: 'Passed' },
