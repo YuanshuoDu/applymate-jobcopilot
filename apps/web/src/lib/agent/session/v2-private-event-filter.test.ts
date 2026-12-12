@@ -5,6 +5,9 @@ describe("V2 private event filter", () => {
   it("filters exact planner-private receipt types and the existing verification namespace", () => {
     expect(isPrivateV2EventType("agent.plan.reconciliation")).toBe(true)
     expect(isPrivateV2EventType("agent.plan.clarification")).toBe(true)
+    expect(isPrivateV2EventType("agent.plan.objective_location_question")).toBe(true)
+    expect(isPrivateV2EventType("agent.plan.objective_location_question_public")).toBe(false)
+    expect(isPrivateV2EventType("question.answered")).toBe(false)
     expect(isPrivateV2EventType("agent.plan.denial_checkpoint")).toBe(true)
     expect(isPrivateV2EventType("agent.plan.scheduled_prepare_binding")).toBe(true)
     expect(isPrivateV2EventType("agent.plan.discovery_persona_snapshot")).toBe(true)
