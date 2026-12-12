@@ -8,6 +8,7 @@ import { isErrorResponse, ok, requireAuth } from "@/lib/api-helpers"
 import { objectiveLocationVerificationEnabled } from "@/lib/agent/control-plane/commands/types"
 import { readActiveTurnLocationScope, type ActiveTurnLocationScopeProjection } from "@/lib/agent/session/active-turn-location-scope"
 import { readProviderResultUnknownTurnIds } from "../../provider-result-unknown-turn-proof"
+import { readPausedObjectiveRootProof } from "./paused-objective-root-proof"
 
 import {
   afterCursor,
@@ -112,53 +113,6 @@ function currentObjectiveRootTarget(row: TurnWithRootQueryRow | null, status: "i
   return { turn: turnDto(row), rootTaskId }
 }
 
-const SESSION_CONTROL_EVENTS = ["session.pause_requested", "session.pause_blocked", "session.paused",
-  "session.resume_requested", "session.resumed"]
-
-async function readPausedObjectiveRoot(
-  tx: Prisma.TransactionClient, userId: string, sessionId: string, row: TurnWithRootQueryRow | null,
-) {
-  const target = currentObjectiveRootTarget(row, "queued")
-  if (!target || target.turn.sessionId !== sessionId || !boundedControlId(sessionId) || !boundedControlId(target.turn.id)
-    || !Number.isSafeInteger(target.turn.revision) || target.turn.revision < 0
-    || !target.turn.goal.trim() || target.turn.goal !== target.turn.goal.trim() || target.turn.goal.length > 4096) return undefined
-
-  const session = await tx.agentSession.findFirst({
-    where: { id: sessionId, userId, status: "paused" },
-    select: {
-      events: {
-        where: { type: { in: SESSION_CONTROL_EVENTS } }, orderBy: { sequence: "desc" }, take: 1,
-        select: { type: true, turnId: true, taskId: true, actor: true, itemId: true, correlationId: true, causationId: true, payload: true },
-      },
-      tasks: {
-        where: { id: target.rootTaskId, rootTaskId: target.rootTaskId, sessionId, turnId: target.turn.id,
-          parentTaskId: null, role: "orchestrator", taskType: "root", status: "queued", completedAt: null, interruptRequestedAt: null },
-        take: 1, select: { id: true, updatedAt: true },
-      },
-    },
-  })
-  // The coordinator commits the exact settled event together with the Session's paused status.
-  if (session?.events.length !== 1 || session.tasks.length !== 1) return undefined
-  const pause = session.events[0], root = session.tasks[0]
-  if (!root || root.id !== target.rootTaskId) return undefined
-  if (pause?.type !== "session.paused" || pause.turnId !== target.turn.id || pause.taskId !== target.rootTaskId
-    || pause.actor !== "orchestrator" || pause.itemId !== null || pause.correlationId !== target.turn.id
-    || !boundedControlId(pause.causationId)) return undefined
-  const payload = pause.payload
-  if (!payload || typeof payload !== "object" || Array.isArray(payload) || Object.keys(payload).length !== 2
-    || payload.pauseRequestEventId !== pause.causationId || payload.turnId !== target.turn.id) return undefined
-
-  return {
-    sessionId, turnId: target.turn.id, rootTaskId: target.rootTaskId, turnRevision: target.turn.revision,
-    createdAt: target.turn.createdAt, updatedAt: target.turn.updatedAt, rootUpdatedAt: root.updatedAt.toISOString(),
-  }
-}
-
-function boundedControlId(value: unknown): value is string {
-  return typeof value === "string" && value.length > 0 && value.length <= 256
-    && value.trim() === value && !/[\u0000-\u001f\u007f]/.test(value)
-}
-
 function terminalFailureRootId(row: TurnWithRootQueryRow): string | null {
   return row.status === "failed" && row.completedAt ? row.rootTaskId : null
 }
@@ -236,7 +190,7 @@ export async function GET(request: NextRequest, context: RouteContext) {
       const locationScope = canProjectLocationScope ? await readActiveTurnLocationScope(tx, {
         userId: auth.userId, sessionId, turnId: activeRow.id, rootTaskId: activeRow.rootTaskId,
       }) : null
-      const pausedRoot = await readPausedObjectiveRoot(tx, auth.userId, sessionId, activeRow)
+      const pausedRoot = await readPausedObjectiveRootProof(tx, auth.userId, sessionId, activeRow)
       return { turns, page: result.page, activeRow, locationScope, pausedRoot }
     }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead }),
     db.agentInput.count({ where: { sessionId, userId: auth.userId, status: "accepted", delivery: "follow_up" } }),
