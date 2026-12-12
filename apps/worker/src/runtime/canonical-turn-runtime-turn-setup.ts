@@ -4,7 +4,7 @@ import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT } from "@jobcopilot/agent-protoco
 import type { TurnLease } from "./turns/lease.js"
 import type { TurnEngineStore } from "./turns/turn-engine-types.js"
 import type { TurnExecutionResult } from "./turns/turn-queue.js"
-import type { ToolLifecycleSink } from "./tools/index.js"
+import { createWorkerToolRuntime, type ToolLifecycleSink } from "./tools/index.js"
 import type { ExecutionOwner } from "./execution-owner.js"
 import type { CanonicalTurnRuntimeOptions } from "./canonical-turn-runtime.js"
 import { INTERACTIVE_DISCOVERY_INTENT, loadCanonicalTurnState, type CanonicalTurnState } from "./canonical-turn-state.js"
@@ -16,30 +16,30 @@ import { failSelectedJobPreparationUnavailable } from "./selected-job-preparatio
 import { canonicalSelectedJobBatchRuntimeAvailable, failCanonicalSelectedJobBatchUnavailable, prepareCanonicalSelectedJobBatchForTurn, type CanonicalSelectedJobBatchReady } from "./canonical-selected-job-batch-setup.js"
 import { loadSelectedJobPreparation } from "./selected-job-preparation.js"
 import { TASK_GRAPH_TEMPLATES, taskGraphRuntimeForTurn } from "./subagents/task-graph-templates.js"
-import type { TaskGraphTaskTemplate } from "./subagents/task-graph-command-port.js"
 import { AgentTreeManager } from "./subagents/manager.js"
 import { PgCoordinationStore } from "./mailbox/store.js"
 import { createPgDurableWaitPort } from "./subagents/durable-wait-store.js"
 import type { RootTaskStore } from "./subagents/root-task-store.js"
-import { createWorkerToolRuntime } from "./tools/index.js"
+import { taskGraphDenialCheckpointFromDecision } from "./turns/task-graph-terminal-assessment.js"
+import type { TurnEngineQueryClient } from "./turns/turn-engine-owner-sql.js"
 import { registerTaskGraphPlanningTool } from "./tools/planning-executors.js"
+import { registerTaskGraphSupersededScoutRetirementTool } from "./tools/task-graph-retire-superseded-scout.js"
+import { registerAgentTailorTool } from "./tools/agent-tailor.js"
 import { assertCanonicalCoordinationSurface, assertCanonicalQuestionSurface, isNativeQuestionWaitEnabled } from "./turns/canonical-runtime-tool-recovery.js"
-import { failInteractiveDiscoveryUnavailable, failObjectiveTaskGraphUnavailable, objectiveTaskGraphRootToolAllowed } from "./interactive-discovery-runtime.js"
+import { failInteractiveDiscoveryUnavailable, failObjectiveTaskGraphUnavailable, objectiveTaskGraphRootToolAllowed, withInteractiveDiscoveryFinalResponse } from "./interactive-discovery-runtime.js"
 import { INTERACTIVE_DISCOVERY_TEMPLATES, rootTaskAllowedActions, rootToolSurface } from "./interactive-discovery-contract.js"
 import { isSelectedJobRootTool } from "./canonical-turn-task-graph-context.js"
+import { taskGraphTemplateRoleView } from "./canonical-turn-task-graph-template-roles.js"
 import { toolSafeDurableWaitPort } from "./tools/coordination-executor-support.js"
 import type { CanonicalExecutionProjection } from "./canonical-execution-projection.js"
 import type { CanonicalSessionProjection } from "./canonical-session-projection.js"
 import type { SubagentTaskRecord } from "./subagents/types.js"
-import { taskGraphDenialCheckpointFromDecision } from "./turns/task-graph-terminal-assessment.js"
-import type { TurnEngineQueryClient } from "./turns/turn-engine-owner-sql.js"
 import type { DiscoveryShortlistResult } from "./subagents/discovery-shortlist.js"
-import { withInteractiveDiscoveryFinalResponse } from "./interactive-discovery-runtime.js"
+export { taskGraphTemplateRoleView }
 
 type TaskGraphRuntimeResult = Awaited<ReturnType<typeof taskGraphRuntimeForTurn>>
 type RuntimeTool = ReturnType<NonNullable<CanonicalTurnRuntimeOptions["toolRuntimeFactory"]>>
 type RootTask = Awaited<ReturnType<RootTaskStore["ensure"]>>
-
 export type CanonicalTurnSetup = {
   readonly state: CanonicalTurnState
   readonly interactiveDiscoveryMode: boolean
@@ -61,32 +61,6 @@ export type CanonicalTurnSetup = {
 }
 
 export type CanonicalTurnSetupResult = { readonly earlyResult: TurnExecutionResult } | CanonicalTurnSetup
-
-/** Keeps only server-owned active template roles for advisory current-context checks. */
-export function taskGraphTemplateRoleView(
-  templates: Readonly<Record<string, TaskGraphTaskTemplate>> | undefined,
-): Readonly<Record<string, string>> | undefined {
-  try {
-    if (!templates || typeof templates !== "object" || Array.isArray(templates)) return undefined
-    const prototype = Object.getPrototypeOf(templates)
-    if (prototype !== Object.prototype && prototype !== null) return undefined
-    const roles = Object.create(null) as Record<string, string>
-    for (const key of Reflect.ownKeys(templates)) {
-      if (typeof key !== "string") return undefined
-      const templateDescriptor = Object.getOwnPropertyDescriptor(templates, key)
-      if (!templateDescriptor?.enumerable || !Object.hasOwn(templateDescriptor, "value")) continue
-      const template = templateDescriptor.value
-      if (!template || typeof template !== "object" || Array.isArray(template)) continue
-      const roleDescriptor = Object.getOwnPropertyDescriptor(template, "role")
-      if (!roleDescriptor?.enumerable || !Object.hasOwn(roleDescriptor, "value")) continue
-      const role = roleDescriptor.value
-      if (!key || key.trim() !== key || key.length > 128 || typeof role !== "string"
-        || !role || role.trim() !== role || role.length > 128) continue
-      roles[key] = role
-    }
-    return Object.freeze(roles)
-  } catch { return undefined }
-}
 
 export async function prepareCanonicalTurnSetup(input: {
   readonly pool: pg.Pool
@@ -157,7 +131,10 @@ export async function prepareCanonicalTurnSetup(input: {
     coordination: input.coordinationEnabled, nativeRoot: turnCoordination.nativeOptions.enabled,
     requested: options.nativeQuestionWaitEnabled, customAdapters: !!options.turnEngineStoreFactory || !!options.toolRuntimeFactory,
   })
-  const selectedPolicy = createCanonicalPolicy(state.toolPolicySnapshot, input.coordinationEnabled, graph.enabled)
+  const scoutRetirementPolicyEnabled = objectiveTaskGraphMode && graph.enabled && input.coordinationEnabled
+    && input.childExecutionEnabled && input.consumeWaitOutcomes
+    && typeof options.taskGraphCommandPort?.requestSupersededScoutRetirement === "function"
+  const selectedPolicy = createCanonicalPolicy(state.toolPolicySnapshot, input.coordinationEnabled, graph.enabled, scoutRetirementPolicyEnabled)
   const configuredCapabilities = capabilities(state.toolPolicySnapshot).filter(capability => capability !== "canManageChildren")
   const toolCapabilities = [...new Set([...configuredCapabilities, ...(input.coordinationEnabled ? ["coordination", "canManageChildren"] : [])])]
   const lifecycle = { sink: null as ToolLifecycleSink | null, owner: null as ExecutionOwner | null, taskGraphParentAttemptCount: null as number | null, policyDecisionRecorder: null as ((decision: RuntimePolicyDecision) => Promise<void>) | null }
@@ -181,16 +158,25 @@ export async function prepareCanonicalTurnSetup(input: {
   const toolRuntime = options.toolRuntimeFactory?.({ pool, policy: selectedPolicy, manager, state })
     ?? createWorkerToolRuntime(pool, { sink: sinkProxy, resolveOwner }, selectedPolicy, coordination,
       undefined, undefined, undefined, undefined, undefined, recordPolicyDecision)
-  registerTaskGraphPlanningTool(toolRuntime.registry, graph.enabled, {
-    commandPort: options.taskGraphCommandPort, templates: turnTaskGraphTemplates, verificationRequirements,
+  registerTaskGraphPlanningTool(toolRuntime.registry, graph.enabled, { commandPort: options.taskGraphCommandPort,
+    templates: turnTaskGraphTemplates, verificationRequirements,
     turnLeaseOwner: lease.ownerId, turnLeaseVersion: lease.leaseVersion, parentLeaseOwner: lease.ownerId,
     parentAttemptCount: () => lifecycle.taskGraphParentAttemptCount, rootInputId: state.rootInputId ?? null,
     ...(selectedJobBatch ? { selectedJobBatchSlots: selectedJobBatch.slots } : {}),
   })
+  registerTaskGraphSupersededScoutRetirementTool(toolRuntime.registry, objectiveTaskGraphMode, {
+    commandPort: options.taskGraphCommandPort, manager, turnLeaseOwner: lease.ownerId, turnLeaseVersion: lease.leaseVersion,
+    parentLeaseOwner: lease.ownerId, parentAttemptCount: () => lifecycle.taskGraphParentAttemptCount,
+  })
+  const objectiveTailorRegistered = registerAgentTailorTool(toolRuntime.registry, options.taskGraphCommandPort,
+    () => options.productionFlags?.objectiveTailorEnabled === true && objectiveTaskGraphMode && state.source === "user" && state.automationRunMode !== "scheduled" && graph.enabled
+      && input.coordinationEnabled && input.childExecutionEnabled
+      && input.consumeWaitOutcomes && !selectedJobBatch && !graph.selectedJobMode && !graph.scheduledDraftMode,
+    { turnLeaseOwner: lease.ownerId, turnLeaseVersion: lease.leaseVersion, parentLeaseOwner: lease.ownerId, parentAttemptCount: () => lifecycle.taskGraphParentAttemptCount, rootInputId: state.rootInputId ?? null })
   if (input.coordinationEnabled) assertCanonicalCoordinationSurface(toolRuntime.registry, toolCapabilities)
   if (nativeQuestionWaitEnabled) assertCanonicalQuestionSurface(toolRuntime.registry, toolCapabilities)
   const rootTools = rootToolSurface(toolRuntime.registry.list(toolCapabilities), graph.selectedJobMode, interactiveDiscoveryMode, isSelectedJobRootTool)
-    .filter(value => (!objectiveTaskGraphMode && !selectedJobBatch) || objectiveTaskGraphRootToolAllowed(value))
+    .filter(value => (!objectiveTaskGraphMode && !selectedJobBatch) || objectiveTaskGraphRootToolAllowed(value, objectiveTailorRegistered))
     .filter(value => verificationRequirements.status !== "valid" || !["agent.spawn", "spawn_subagent", "agent.followup"].includes(String(record(value).name ?? "")))
   const allowedActions = objectiveTaskGraphMode ? rootTaskAllowedActions(rootTools, undefined, false)
     : selectedJobBatch ? rootTaskAllowedActions(rootTools, turnTaskGraphTemplates, true)

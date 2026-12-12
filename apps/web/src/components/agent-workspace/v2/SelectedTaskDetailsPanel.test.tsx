@@ -7,7 +7,7 @@ vi.mock('@/lib/i18n', async importOriginal => ({
   useI18n: () => ({ lang: 'en', t: (key: string) => key }),
 }))
 
-import { SelectedTaskDetailsPanel, selectAuthorizedWaitTarget } from './SelectedTaskDetailsPanel'
+import { SelectedTaskDetailsPanel } from './SelectedTaskDetailsPanel'
 import type { ChildWorkerTask } from './ChildWorkerAttachView'
 import type { TimelineItem } from './timeline-reducer'
 import type { SupervisorTurnSummary } from './task-tree-projection'
@@ -32,8 +32,9 @@ describe('SelectedTaskDetailsPanel', () => {
   it('keeps worker activity and interrupt controls beside the read-only wait card', () => {
     const html = renderToStaticMarkup(<SelectedTaskDetailsPanel
       sessionId="session-1" selectedNode={node} selectedWorker={child} selectedTurn={turn} selectedItem={item}
-      tasks={[child]} turns={[turn]} items={[item]} treeNodes={[node, { id: 'task:target-1', kind: 'task', label: 'Target', status: 'queued' }]}
+      tasks={[child]} turns={[turn]} items={[item]}
       lifecycleRevision={4} onSelectNode={vi.fn()} onReturnToCurrent={vi.fn()}
+      onOpenWaitTarget={vi.fn(async () => 'selected' as const)} onWaitScopeChange={vi.fn()}
       onAccepted={vi.fn()} onConflict={vi.fn()}
     />)
     expect(html).toContain('data-agent-supervisor-selection="true"')
@@ -62,19 +63,13 @@ describe('SelectedTaskDetailsPanel', () => {
     const writerNode: TaskTreeNode = { id: 'task:writer-1', kind: 'task', label: 'Cover letter', status: 'completed' }
     const html = renderToStaticMarkup(<SelectedTaskDetailsPanel
       sessionId="session-1" selectedNode={writerNode} selectedWorker={writer} selectedTurn={turn} selectedItem={undefined}
-      tasks={[root, parent, writer]} turns={[turn]} items={[]} treeNodes={[writerNode]} lifecycleRevision={4}
-      onSelectNode={vi.fn()} onReturnToCurrent={vi.fn()} onAccepted={vi.fn()} onConflict={vi.fn()}
+      tasks={[root, parent, writer]} turns={[turn]} items={[]} lifecycleRevision={4}
+      onSelectNode={vi.fn()} onReturnToCurrent={vi.fn()} onOpenWaitTarget={vi.fn(async () => 'selected' as const)}
+      onWaitScopeChange={vi.fn()} onAccepted={vi.fn()} onConflict={vi.fn()}
     />)
     expect(html).toContain('data-selected-worker-draft-disclosure="true"')
     expect(html).toContain('Open saved draft')
     expect(html).not.toContain('data-selected-job-draft="true"')
   })
 
-  it('selects a target only when its task node is still in the current tree', () => {
-    const onSelect = vi.fn()
-    selectAuthorizedWaitTarget('target-1', new Set(['target-1']), onSelect)
-    selectAuthorizedWaitTarget('foreign-1', new Set(['target-1']), onSelect)
-    expect(onSelect).toHaveBeenCalledOnce()
-    expect(onSelect).toHaveBeenCalledWith('task:target-1')
-  })
 })

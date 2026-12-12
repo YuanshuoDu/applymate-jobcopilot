@@ -9,6 +9,7 @@ import { type ToolLifecycleSink, type ToolRouter } from "./tools/index.js"
 import type { TaskGraphCommandPort, TaskGraphTaskTemplate } from "./subagents/task-graph-command-port.js"
 import type { RuntimeToolDefinition, ToolIdempotency } from "./tools/types.js"
 import { createPgTurnEngineStore } from "./turns/turn-engine-store.js"
+import { objectiveHistoryRuntimeOptions } from "./turns/objective-history-owner-build-intent.js"
 import { createToolRouterExecutor } from "./turns/turn-engine-helpers.js"
 import { TurnEngine } from "./turns/turn-engine.js"
 import { limits } from "./canonical-turn-config.js"
@@ -41,8 +42,9 @@ import { createCanonicalScheduledDraftRuntime } from "./scheduled-draft-runtime.
 import { type ScheduledAutomationPipelineBridgeResult, type ScheduledAutomationPipelineBridgeScope } from "./subagents/scheduled-automation-pipeline-bridge.js"
 import { type ScheduledPipelineCandidateStore } from "./subagents/scheduled-pipeline-candidate-store.js"
 import { createCanonicalTurnScheduledPipeline } from "./canonical-turn-scheduled-pipeline.js"
-import { prepareCanonicalTurnSetup, taskGraphDenialCheckpointReader, turnStoreForInteractiveDiscovery } from "./canonical-turn-runtime-turn-setup.js"
+import { prepareCanonicalTurnSetup, record, taskGraphDenialCheckpointReader, turnStoreForInteractiveDiscovery } from "./canonical-turn-runtime-turn-setup.js"
 import { createCanonicalSelectedJobBatchRuntime, prepareCanonicalSelectedJobBatchRuntime, scopeSelectedJobBatchRootState } from "./canonical-selected-job-batch-runtime.js"
+import { createCanonicalObjectiveTailorRuntime } from "./objective-tailor-runtime.js"
 import type { TurnEngineQueryClient } from "./turns/turn-engine-owner-sql.js"
 import type { TurnQuestionStore } from "./turns/turn-question-contract.js"
 export { durableLifecycleSink } from "./turns/canonical-runtime-tool-recovery.js"; export type { UsageAuthorization } from "./canonical-turn-runtime-model.js"
@@ -68,6 +70,9 @@ export type CanonicalTurnRuntimeOptions = {
   readonly manager?: AgentTreeManager
   readonly rootTaskStore?: RootTaskStore
   readonly turnEngineStoreFactory?: (pool: pg.Pool, terminalGuard?: Parameters<typeof createPgTurnEngineStore>[1]) => TurnEngineStore
+  /** Process-local opt-in. Certified reads require the native context and terminal paths. */
+  readonly privateTerminalHistoryMaintenance?: true | "certified" | "certified-explicit"
+  readonly privateObjectiveHistoryBuildIntent?: true | "explicit-v3"
   readonly turnBoundaryCompactionRunner?: (input: Parameters<typeof runTurnBoundaryContextCompaction>[0]) => Promise<{ readonly status: string }>
   readonly contextBuilderFactory?: (input: { pool: pg.Pool; scope: { userId: string } }) => TurnEngineOptions["contextBuilder"]
   readonly lifecycleSinkFactory?: (input: { lease: TurnLease; store: TurnEngineStore; owner: ExecutionOwnerFence }) => ToolLifecycleSink
@@ -79,15 +84,10 @@ export type CanonicalTurnRuntimeOptions = {
   readonly sessionProjection?: CanonicalSessionProjection
   readonly now?: () => Date
 }
-function record(value: unknown): Record<string, unknown> { return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {} }
-export async function createCanonicalTurnRuntime(pool: pg.Pool, options: CanonicalTurnRuntimeOptions): Promise<{
-  execute: TurnExecutor
-  manager: AgentTreeManager
-  childExecutionEnabled: boolean
-  coordinationEnabled: boolean
-  close(): Promise<void>
-}> {
+export async function createCanonicalTurnRuntime(pool: pg.Pool, options: CanonicalTurnRuntimeOptions) {
   if (!options.workerId.trim()) throw new TypeError("workerId must be non-empty")
+  const { productionFlags, turnEngineStoreFactory, contextBuilderFactory } = options
+  const { crossSessionRootTaskHistoryEnabled, terminalLocatorOptions, turnStoreOptions, certifiedObjectiveSnapshot } = objectiveHistoryRuntimeOptions(options)
   const now = options.now ?? (() => new Date())
   const manager = options.manager ?? new AgentTreeManager(new PgSubagentTaskStore(pool), { now })
   const rootTasks = options.rootTaskStore ?? createPgRootTaskStore(pool)
@@ -101,7 +101,6 @@ export async function createCanonicalTurnRuntime(pool: pg.Pool, options: Canonic
     ...(options.scheduledPipelineCandidateStoreFactory ? { candidateStoreFactory: options.scheduledPipelineCandidateStoreFactory } : {}),
   })
   const reconcileTerminal = options.executionProjection || options.sessionProjection ? rootTasks.reconcileTerminal : undefined
-  const productionFlags = options.productionFlags
   const consumeWaitOutcomes = productionFlags?.consumeWaitOutcomes ?? options.consumeWaitOutcomes === true
   const coordinationEnabled = productionFlags?.coordinationEnabled ?? options.coordinationEnabled === true; const childExecutionEnabled = productionFlags?.childExecutionEnabled ?? coordinationEnabled
   if (coordinationEnabled && !childExecutionEnabled) throw new Error("coordination_requires_child_execution")
@@ -143,20 +142,22 @@ export async function createCanonicalTurnRuntime(pool: pg.Pool, options: Canonic
       accept: witness => { acceptedGraphWitness = witness },
     }) : undefined
     const scheduledDraftRuntime = scheduledDraftMode && !selectedJobMode ? createCanonicalScheduledDraftRuntime({
-      pool, commandPort: options.taskGraphCommandPort, lease, root, artifactRepository,
-      draftHeadReader: options.selectedJobArtifactHeadReader, sourceDigestLoader: options.selectedJobSourceDigestLoader,
+      pool, commandPort: options.taskGraphCommandPort, lease, root, artifactRepository, draftHeadReader: options.selectedJobArtifactHeadReader, sourceDigestLoader: options.selectedJobSourceDigestLoader,
     }) : undefined
+    const objectiveTailorRuntime = objectiveTaskGraphMode ? createCanonicalObjectiveTailorRuntime({ pool, commandPort: options.taskGraphCommandPort, lease, root }) : undefined
     const terminalGuard = createCanonicalTurnTerminalGuard({
       enabled: selectedJobMode || objectiveTaskGraphMode || !!rootTasks.checkCompletion || taskGraphPlanningEnabled, nativeVerification,
-      checkRootGraph: rootTasks.checkCompletion || taskGraphPlanningEnabled ? async (client, nativeVerificationPassed) => batchRuntime
+      checkRootGraph: rootTasks.checkCompletion || taskGraphPlanningEnabled ? async (client, nativeVerificationPassed, terminalAdmission) => batchRuntime
         ? batchRuntime.checkTerminal(client, nativeVerificationPassed)
-        : rootTasks.checkCompletion?.({ lease, rootTaskId: root.id, now: now(), taskGraphVerification: true, nativeVerificationPassed, client, requireTaskGraph: objectiveTaskGraphMode }) : undefined,
+        : rootTasks.checkCompletion?.({ lease, rootTaskId: root.id, now: now(), taskGraphVerification: true,
+          nativeVerificationPassed, client, requireTaskGraph: objectiveTaskGraphMode, terminalAdmission }) : undefined,
       finalizeSelectedJob: selectedJobMode ? client => selectedJobArtifactFinalizationGuard({ client, commandPort: options.taskGraphCommandPort, lease, root, selectedJobId: selectedJobPreparation?.jobId, acceptedGraphWitness,
         readCurrentDraftHead: findCurrentDraftHeadWithClient, readCurrentSourceDigest: (queryClient, scope) => readSelectedJobSourceDigestWithClient(queryClient, scope.userId, scope.jobId), readCurrentReviewReceipt: findReviewReceiptWithClient,
-      }) : scheduledDraftRuntime ? client => scheduledDraftRuntime.finalize(client) : undefined,
+      }) : scheduledDraftRuntime ? client => scheduledDraftRuntime.finalize(client) : objectiveTailorRuntime ? client => objectiveTailorRuntime.finalize(client) : undefined,
     })
     let atomicNoProgressCommitted = false
-    const rawTurnStore = options.turnEngineStoreFactory?.(pool, terminalGuard) ?? createPgTurnEngineStore(pool, terminalGuard)
+    const rawTurnStore = turnEngineStoreFactory?.call(options, pool, terminalGuard) ?? createPgTurnEngineStore(pool, terminalGuard,
+      turnStoreOptions(objectiveTaskGraphMode && taskGraphPlanningEnabled && state.source === "user" && !selectedJobRootMode && !scheduledDraftMode))
     const baseTurnStore: TurnEngineStore = { ...rawTurnStore, recordFinalResponse: async input => {
       const result = await rawTurnStore.recordFinalResponse(input)
       if (input.noProgress && result?.status === "no_progress") atomicNoProgressCommitted = true
@@ -198,14 +199,15 @@ export async function createCanonicalTurnRuntime(pool: pg.Pool, options: Canonic
     const modelSnapshot = preparedContext.modelSnapshot
     const routeTool = createToolRouterExecutor(toolRuntime.router)
     const rootToolGuards = createCanonicalRootToolGuards({ interactiveDiscoveryMode, selectedJobMode: selectedJobRootMode, objectiveTaskGraphMode: objectiveTaskGraphMode || Boolean(selectedJobBatch), objectiveRootTools: rootTools, routeTool, validateArguments: (name, args) => toolRuntime.registry.validateArguments(name, args, "1") })
-    const inputStore = createPgInputClaimStore(pool, state.scope)
     const contextBuilder = createCanonicalTurnContextBuilder({
-      pool, store: inputStore, baseBuilder: options.contextBuilderFactory?.({ pool, scope: state.scope }), scope: state.scope, lease,
+      pool, store: createPgInputClaimStore(pool, state.scope), baseBuilder: contextBuilderFactory?.call(options, { pool, scope: state.scope }), scope: state.scope, lease,
       rootTaskId: root.id, rootAttemptCount: root.attemptCount, rootInputId: state.rootInputId,
       turnInput: state.turnInput, rootTaskObjective: { goal: root.goal, successCriteria: root.successCriteria },
       taskGraphTemplateRoles: setup.taskGraphTemplateRoles,
-      planningEnabled: taskGraphPlanningEnabled, selectedJobMode: selectedJobRootMode, discoveryPersonaMemoryEnabled,
-      crossSessionRootTaskHistoryEnabled: productionFlags?.crossSessionRootTaskHistoryEnabled === true && taskGraphPlanningEnabled && !selectedJobRootMode,
+      planningEnabled: taskGraphPlanningEnabled, selectedJobMode: selectedJobRootMode, objectiveTaskGraphMode, discoveryPersonaMemoryEnabled,
+      readObjectiveTailorCatalog: productionFlags?.objectiveTailorEnabled === true ? options.taskGraphCommandPort?.readObjectiveTailorCatalog?.bind(options.taskGraphCommandPort) : undefined,
+      certifiedObjectiveSnapshot,
+      crossSessionRootTaskHistoryEnabled: crossSessionRootTaskHistoryEnabled && taskGraphPlanningEnabled && !selectedJobRootMode,
       objectiveHistoryIndexEnabled: productionFlags?.objectiveHistoryIndexEnabled === true && taskGraphPlanningEnabled && !selectedJobRootMode,
       selectedJobMemories: state.selectedJobMemories, selectedJobId: selectedJobPreparation?.jobId,
     })
@@ -213,11 +215,11 @@ export async function createCanonicalTurnRuntime(pool: pg.Pool, options: Canonic
     let webOwnsExecution = false
     const rootCompletionGate = scheduledPipeline.attachCompletion({ gate: createCanonicalRootCompletionGate({
       enabled: !!rootTasks.checkCompletion || selectedJobMode || interactiveDiscoveryMode || objectiveTaskGraphMode || taskGraphPlanningEnabled, nativeVerification,
-      onCandidateStart: () => { acceptedGraphWitness = undefined; scheduledDraftRuntime?.clear(); batchRuntime?.clear() },
+      onCandidateStart: () => { acceptedGraphWitness = undefined; scheduledDraftRuntime?.clear(); objectiveTailorRuntime?.clear(); batchRuntime?.clear() },
       checkChildren: () => batchRuntime ? batchRuntime.checkCandidate(nativeVerification.accepted()) : rootTasks.checkCompletion?.({ lease, rootTaskId: root.id, now: now(), taskGraphVerification: true, nativeVerificationPassed: nativeVerification.accepted(), requireTaskGraph: objectiveTaskGraphMode }),
       readTaskGraphDenialCheckpoint: taskGraphDenialCheckpointReader({ enabled: taskGraphPlanningEnabled, rootTasks, lease, rootTaskId: root.id, now }),
       interactiveDiscovery: interactiveDiscoveryMode ? () => interactiveDiscoveryCompletionGate({ pool, lease, root, load: options.interactiveDiscoveryShortlistLoader, accept: shortlist => { acceptedDiscoveryShortlist = shortlist }, markUnavailable: () => { discoveryFailureCode = "discovery_runtime_unavailable" } }) : undefined,
-      selectedJobMode, selectedJobCompletion: selectedJobCompletion ?? (scheduledDraftRuntime ? () => scheduledDraftRuntime.complete() : undefined),
+      selectedJobMode, selectedJobCompletion: selectedJobCompletion ?? (scheduledDraftRuntime ? () => scheduledDraftRuntime.complete() : objectiveTailorRuntime ? () => objectiveTailorRuntime.complete() : undefined),
     }), owner: scheduledPipelineOwner, onWebAccepted: () => { webOwnsExecution = true },
       candidateStore: scheduledCandidateStore, rootAttemptCount: scheduledPipelineOwner?.rootAttemptCount ?? 1,
       waitPort: durableWaitPort,
@@ -244,5 +246,5 @@ export async function createCanonicalTurnRuntime(pool: pg.Pool, options: Canonic
     if (!webOwnsExecution) await executionProjection.finish({ userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, result }); await sessionProjection.finish({ userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, result })
     return { status: result.status, summary: result.errorCode, ...(result.waitId ? { waitId: result.waitId } : {}) }
   }
-  return { execute, manager, childExecutionEnabled, coordinationEnabled, async close() { closed = true } }
+  return { execute, manager, childExecutionEnabled, coordinationEnabled, ...(terminalLocatorOptions ? { terminalLocatorOptions } : {}), async close() { closed = true } }
 }

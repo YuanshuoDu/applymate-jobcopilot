@@ -17,6 +17,32 @@ beforeEach(() => {
   cleanupFailedRootTaskGraphMock.mockReset().mockResolvedValue(undefined)
 })
 
+describe("canonical terminal history option wiring", () => {
+  it("passes one exact private option to completed and no-progress writers while defaulting off", async () => {
+    const terminalModule = await import("./turn-engine-terminal-commit.js")
+    const noProgressModule = await import("./turn-engine-no-progress-terminalization.js")
+    const terminalWriter = vi.spyOn(terminalModule, "commitTurnTerminal").mockResolvedValue({ status: "completed", finalItemId: "final-1", events: [] } as never)
+    const noProgressWriter = vi.spyOn(noProgressModule, "commitTurnNoProgress").mockResolvedValue({ status: "no_progress", finalItemId: "final-1", events: [] } as never)
+    const capability = Object.freeze({ persistTerminalLocator: true, maintainEligibleDirectory: true } as const)
+    const pool = { connect: vi.fn() } as unknown as Pick<pg.Pool, "connect">
+    const optedIn = createPgTurnEngineStore(pool, undefined, { terminalLocatorOptions: capability })
+    const defaultStore = createPgTurnEngineStore(pool)
+    try {
+      await optedIn.recordFinalResponse({ owner, response: "{}", now, terminal: {} as never })
+      await optedIn.recordFinalResponse({ owner, response: "{}", now, noProgress: {} as never })
+      expect(terminalWriter).toHaveBeenLastCalledWith(pool, expect.anything(), undefined, capability)
+      expect(noProgressWriter.mock.lastCall?.at(-1)).toBe(capability)
+      await defaultStore.recordFinalResponse({ owner, response: "{}", now, terminal: {} as never })
+      await defaultStore.recordFinalResponse({ owner, response: "{}", now, noProgress: {} as never })
+      expect(terminalWriter.mock.lastCall?.at(-1)).toBeUndefined()
+      expect(noProgressWriter.mock.lastCall?.at(-1)).toBeUndefined()
+    } finally {
+      terminalWriter.mockRestore()
+      noProgressWriter.mockRestore()
+    }
+  })
+})
+
 const lease = {
   turnId: "turn-1", sessionId: "session-1", ownerId: "owner-1", userId: "user-1", leaseVersion: 3,
   leaseStartedAt: new Date("2026-09-01T00:00:00.000Z"), leaseExpiresAt: new Date("2026-09-01T00:01:00.000Z"),
@@ -981,5 +1007,84 @@ describe("PostgreSQL TurnEngine store", () => {
     expect(calls.some(({ sql }) => sql.includes('INSERT INTO "agent_events"') || sql.includes('UPDATE "agent_events"'))).toBe(false)
     expect(calls.some(({ sql }) => sql.includes('INSERT INTO "agent_outbox"') || sql.includes('UPDATE "agent_sessions"') || sql.includes('UPDATE "agent_turns"'))).toBe(false)
     expect(calls.filter(({ sql }) => sql === "ROLLBACK")).toHaveLength(operations.length)
+  })
+})
+
+describe("TurnEngine private Scout source proof writes", () => {
+  const proof = { schemaVersion: "agent-harness.v2.scout-job-source-proof.v1", jobId: "c123456789012345678901234",
+    materialDigest: "d".repeat(64), callItemId: "call-item-1", callItemRevision: 1 } as const
+  const updateInput = { owner: childOwner, itemId: "result-item-1", expectedRevision: 0, status: "completed" as const,
+    phase: null, content: { toolCallId: "call-1", output: { job: { id: proof.jobId } }, errorCode: null },
+    startedAt: now, completedAt: now, now, jobSourceProof: proof }
+
+  function proofUpdateFixture(options: { enabled: boolean; sourceEligible?: boolean; updateEligible?: boolean; insertFails?: boolean }) {
+    const calls: Array<{ sql: string; values?: readonly unknown[] }> = []
+    const client = { query: vi.fn(async (sql: string, values?: readonly unknown[]) => {
+      calls.push({ sql, values })
+      if (["BEGIN", "COMMIT", "ROLLBACK"].includes(sql) || sql.includes("set_config")) return { rows: [], rowCount: 1 }
+      if (sql.includes('FROM "agent_sessions"')) return { rows: [{ id: childOwner.sessionId }], rowCount: 1 }
+      if (sql.includes('SELECT turn."id"')) return { rows: [{ id: childOwner.turnId }], rowCount: 1 }
+      if (sql.includes('SELECT item."id"')) return { rows: [{ id: updateInput.itemId }], rowCount: 1 }
+      if (sql.includes("SELECT step.")) return options.sourceEligible === false
+        ? { rows: [], rowCount: 0 } : { rows: [{ stepId: "step-1", toolCallId: "call-1" }], rowCount: 1 }
+      if (sql.includes('UPDATE "agent_items"')) return options.updateEligible === false
+        ? { rows: [], rowCount: 0 } : { rows: [{ id: updateInput.itemId, revision: 1 }], rowCount: 1 }
+      if (sql.includes('INSERT INTO "agent_tool_source_proofs"')) {
+        if (options.insertFails) throw new Error("proof_insert_denied")
+        return { rows: [{ id: "proof-row" }], rowCount: 1 }
+      }
+      throw new Error("unexpected_query")
+    }), release: vi.fn() }
+    const pool = { connect: vi.fn(async () => client) } as unknown as Pick<pg.Pool, "connect">
+    const store = createPgTurnEngineStore(pool, undefined, { enableJobSourceProofWrites: options.enabled })
+    return { calls, client, store }
+  }
+
+  it("keeps the new relation off unless explicitly enabled", async () => {
+    const f = proofUpdateFixture({ enabled: false })
+    await expect(f.store.updateItem(updateInput)).resolves.toEqual({ id: updateInput.itemId, revision: 1 })
+    expect(f.calls.some(call => call.sql.includes("agent_tool_source_proofs"))).toBe(false)
+    expect(f.calls.filter(call => call.sql.includes('UPDATE "agent_items"'))).toHaveLength(1)
+    expect(f.calls.at(-1)?.sql).toBe("COMMIT")
+  })
+
+  it("writes the proof only after exact source reads and the completed result CAS in the same transaction", async () => {
+    const f = proofUpdateFixture({ enabled: true })
+    await expect(f.store.updateItem(updateInput)).resolves.toEqual({ id: updateInput.itemId, revision: 1 })
+    const sourceReads = f.calls.map((call, index) => call.sql.includes("SELECT step.") ? index : -1).filter(index => index >= 0)
+    const resultUpdate = f.calls.findIndex(call => call.sql.includes('UPDATE "agent_items"'))
+    const insert = f.calls.findIndex(call => call.sql.includes('INSERT INTO "agent_tool_source_proofs"'))
+    expect(sourceReads).toHaveLength(2)
+    expect(sourceReads[0]).toBeLessThan(resultUpdate)
+    expect(resultUpdate).toBeLessThan(sourceReads[1]!)
+    expect(sourceReads[1]).toBeLessThan(insert)
+    expect(insert).toBeLessThan(f.calls.findIndex(call => call.sql === "COMMIT"))
+    expect(f.calls[insert]?.values).toContain(proof.materialDigest)
+    expect(JSON.stringify(f.calls.find(call => call.sql.includes('UPDATE "agent_items"'))?.values)).not.toContain(proof.materialDigest)
+    expect(f.calls.some(call => call.sql.includes("agent_tool_result_references"))).toBe(true)
+    expect(f.client.release).toHaveBeenCalledOnce()
+  })
+
+  it("rolls back before result mutation when the exact call/source relation is absent", async () => {
+    const f = proofUpdateFixture({ enabled: true, sourceEligible: false })
+    await expect(f.store.updateItem(updateInput)).rejects.toMatchObject({ name: "TurnEnginePersistenceConflict" })
+    expect(f.calls.some(call => call.sql.includes('UPDATE "agent_items"'))).toBe(false)
+    expect(f.calls.some(call => call.sql.includes('INSERT INTO "agent_tool_source_proofs"'))).toBe(false)
+    expect(f.calls.at(-1)?.sql).toBe("ROLLBACK")
+  })
+
+  it("rolls back the result CAS if the private append-only insert fails", async () => {
+    const f = proofUpdateFixture({ enabled: true, insertFails: true })
+    await expect(f.store.updateItem(updateInput)).rejects.toThrow("proof_insert_denied")
+    expect(f.calls.some(call => call.sql.includes('UPDATE "agent_items"'))).toBe(true)
+    expect(f.calls.at(-1)?.sql).toBe("ROLLBACK")
+    expect(f.calls.some(call => call.sql === "COMMIT")).toBe(false)
+  })
+
+  it("does not insert when the result item CAS loses", async () => {
+    const f = proofUpdateFixture({ enabled: true, updateEligible: false })
+    await expect(f.store.updateItem(updateInput)).rejects.toMatchObject({ name: "TurnEnginePersistenceConflict" })
+    expect(f.calls.some(call => call.sql.includes('INSERT INTO "agent_tool_source_proofs"'))).toBe(false)
+    expect(f.calls.at(-1)?.sql).toBe("ROLLBACK")
   })
 })

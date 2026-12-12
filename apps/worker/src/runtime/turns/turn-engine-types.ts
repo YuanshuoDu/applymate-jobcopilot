@@ -32,6 +32,15 @@ export type TurnEngineItem = {
   readonly revision: number
 }
 
+/** Private Scout jobs.get proof carried only to the result-item database write. */
+export type JobSourceProofCompletion = Readonly<{
+  readonly schemaVersion: "agent-harness.v2.scout-job-source-proof.v1"
+  readonly jobId: string
+  readonly materialDigest: string
+  readonly callItemId: string
+  readonly callItemRevision: number
+}>
+
 export type TurnEngineEvent = {
   readonly id: string
   readonly type: string
@@ -91,7 +100,7 @@ export type TurnEngineStore = {
   updateStep(input: {
     owner: ExecutionOwnerFence
     stepId: string
-    status: "completed" | "failed" | "interrupted" | "waiting_for_tool" | "waiting_for_approval" | "waiting_for_user"
+    status: "streaming" | "completed" | "failed" | "interrupted" | "waiting_for_tool" | "waiting_for_approval" | "waiting_for_user"
     finishReason: string | null
     errorCode: string | null
     inputTokens: number
@@ -129,6 +138,8 @@ export type TurnEngineStore = {
     startedAt: Date | null
     completedAt: Date | null
     now: Date
+    /** Private metadata, persisted only with the exact successful result-item CAS. */
+    jobSourceProof?: JobSourceProofCompletion
   }): Promise<TurnEngineItem>
   appendEvent(input: TurnEngineEventInput): Promise<{ id: string }>
   appendEvents?(inputs: readonly TurnEngineEventInput[]): Promise<readonly { id: string }[]>
@@ -213,6 +224,8 @@ export type TurnResumeState = {
   readonly consumedInputIds: readonly string[]
   /** Latest validated same-Turn agenda receipt; private recovery input, never model context. */
   readonly cognitiveAgendaReceipt?: CognitiveAgendaReceipt
+  /** Root-only server receipt; retryPending survives until the correction model attempt starts. */
+  readonly planSchemaRepair?: Readonly<{ sourceStepId: string; sourceStepOrdinal: number; retryPending: boolean }>
   readonly usage: {
     readonly inputTokens: number
     readonly outputTokens: number
