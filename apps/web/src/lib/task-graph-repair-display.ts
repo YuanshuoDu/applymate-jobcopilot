@@ -6,7 +6,10 @@ import {
   type TaskGraphVerificationDisplayNode,
   type TaskGraphVerificationSummary,
 } from '@jobcopilot/agent-protocol'
+import { normalizeAgentLocationAllowlist } from '@jobcopilot/shared/agent-location-normalization'
 import { projectRepairTargetCheckIndexes } from './task-graph-repair-criteria'
+
+export const WORKBENCH_TASK_GRAPH_READ_OPTIONS = Object.freeze({ normalizeWorkbenchScoutLocations: normalizeAgentLocationAllowlist })
 
 type PlanLedgerNode = PlanLedger['nodes'][number]
 export type PlanLedgerWithRepairTargetGoals = Omit<PlanLedger, 'nodes'> & {
@@ -22,8 +25,9 @@ export function decoratePlanLedgerRepairTargets(
   projection: PlanLedger,
   rawGraph: unknown,
   trustedRootTaskId: string | null,
+  workbench?: typeof WORKBENCH_TASK_GRAPH_READ_OPTIONS,
 ): PlanLedgerWithRepairTargetGoals {
-  const graph = parseTaskGraphSnapshot(rawGraph)
+  const graph = parseTaskGraphSnapshot(rawGraph, workbench)
   const raw = parseRecord(rawGraph)
   if (!graph || !raw || !trustedRootTaskId || !Array.isArray(raw.nodes)
     || raw.nodes.length !== graph.nodes.length || projection.nodes.length !== graph.nodes.length
@@ -46,7 +50,7 @@ export function decoratePlanLedgerRepairTargets(
     if (typeof targetGoal === 'string' && targetGoal.trim() === targetGoal && targetGoal.length > 0 && targetGoal.length <= 240) {
       const targetRawNode = record(raw.nodes[targetNodeIndex])
       const checkIndexes = targetNodeIndex < index && targetRawNode
-        ? projectRepairTargetCheckIndexes(rawNode, targetRawNode, relation) : null
+        ? projectRepairTargetCheckIndexes(rawNode, targetRawNode, relation, workbench !== undefined) : null
       repairTargets.set(source.key, {
         goal: targetGoal,
         nodeIndex: targetNodeIndex,
@@ -181,7 +185,7 @@ export function redactTaskGraphTimelineContent(
   existingRedactor: (value: unknown) => unknown,
 ): unknown {
   if (itemType !== 'task_graph') return existingRedactor(content)
-  const snapshot = parseTaskGraphSnapshot(content)
+  const snapshot = parseTaskGraphSnapshot(content, WORKBENCH_TASK_GRAPH_READ_OPTIONS)
   if (!snapshot) return null
   const normalized = {
     schemaVersion: TASK_GRAPH_SCHEMA_VERSION,

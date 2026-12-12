@@ -6,7 +6,7 @@ import { TASK_GRAPH_OBJECTIVE_PROGRESS_OBSERVATION_ID, TASK_GRAPH_OBJECTIVE_PROG
 import type { StepContext } from "../context/step-context-builder.js"
 import { buildCognitiveActionAgenda } from "./cognitive-action-agenda.js"
 import { buildCognitiveAgendaReceipt, type CognitiveAgendaReceiptScope } from "./cognitive-agenda-receipt.js"
-import { buildCognitiveAgendaStepReceipt, cognitiveAgendaProgressDelta } from "./cognitive-agenda-progress-delta.js"
+import { buildCognitiveAgendaStepReceipt, cognitiveAgendaProgressDelta, rebuildUnprojectedAgendaForResume } from "./cognitive-agenda-progress-delta.js"
 
 const rootScope: CognitiveAgendaReceiptScope = { sessionId: "session-1", turnId: "turn-1", taskId: "root-1", stepId: "step-1" }
 const goalRevision = "a".repeat(64)
@@ -48,6 +48,17 @@ function prior(snapshot = progress(1)) {
 }
 
 describe("Cognitive agenda objective progress delta", () => {
+  it("reconstructs the unprojected v2 shape without changing the current receipt or its input fence", () => {
+    const observed = context("step-2", progress(8), 8)
+    const input = { scope: { ...rootScope, stepId: "step-2" }, rootTaskId: rootScope.taskId,
+      agenda: buildCognitiveActionAgenda(observed), context: observed, objectiveProgressGoalRevision: () => goalRevision,
+      inputThroughSequence: 2n, consumedInputIds: ["input-1"] }
+    const current = buildCognitiveAgendaStepReceipt(input)
+    const historical = rebuildUnprojectedAgendaForResume(input)
+    expect(current).toMatchObject({ objectiveProgressSnapshot: progress(8), resumeFence: { inputThroughSequence: "2", consumedInputIds: ["input-1"] } })
+    expect(historical).toMatchObject({ objectiveProgressSnapshot: null, resumeFence: { inputThroughSequence: "2", consumedInputIds: ["input-1"] } })
+    expect(buildCognitiveAgendaStepReceipt(input)).toEqual(current)
+  })
   it("uses the shared location allowlist normalization for persisted targets", () => {
     expect(locationTarget).toEqual(["berlin", "dublin"])
   })
