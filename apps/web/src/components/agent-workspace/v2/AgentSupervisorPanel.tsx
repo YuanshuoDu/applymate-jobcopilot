@@ -20,7 +20,8 @@ import { startSelectedJobBatch } from './selected-job-batch-command'
 import type { ChildWorkerTask } from './ChildWorkerAttachView'
 import { includeCurrentApprovalTurn, includeCurrentQuestionTurn } from './question-turn-lookup'
 import { SelectedTaskDetailsPanel } from './SelectedTaskDetailsPanel'
-import { useCurrentRootTargets } from './current-running-root-selection'
+import { useSupervisorRootTargets } from './paused-objective-root-restore'
+import type { AgentSessionControlStatus } from './AgentSessionPauseResumeControl'
 import { useAgentWaitTargetNavigation } from './agent-wait-target-navigation'
 import { useSupervisorHistoryPagination } from './use-supervisor-history-pagination'
 
@@ -35,16 +36,17 @@ interface TasksResponse { tasks?: ChildWorkerTask[]; planLedger?: unknown; disco
 export interface AgentSupervisorPanelProps {
   readonly sessionId: string | null
   readonly timeline: AgentTimelineSnapshot
+  readonly controlStatus?: AgentSessionControlStatus | null
 }
 
 /** V2 evidence panel for the live task tree and selected timeline evidence. */
 export function AgentSupervisorPanel(props: AgentSupervisorPanelProps) {
   // Query state must not carry an unscoped active projection across session changes.
   if (!props.sessionId) return null
-  return <SessionSupervisorPanel key={props.sessionId} sessionId={props.sessionId} timeline={props.timeline} />
+  return <SessionSupervisorPanel key={props.sessionId} {...props} sessionId={props.sessionId} />
 }
 
-function SessionSupervisorPanel({ sessionId, timeline }: { readonly sessionId: string; readonly timeline: AgentTimelineSnapshot }) {
+function SessionSupervisorPanel({ sessionId, timeline, controlStatus }: AgentSupervisorPanelProps & { readonly sessionId: string }) {
   const { t } = useI18n()
   const [selectedNodeState, setSelectedNodeState] = useState<{ sessionId: string; id: string } | null>(null)
   const selectionControls = supervisorPlanSelectionControls(selectedNodeState, sessionId, setSelectedNodeState)
@@ -59,8 +61,6 @@ function SessionSupervisorPanel({ sessionId, timeline }: { readonly sessionId: s
     { enabled: Boolean(sessionId), cache: false, latestOnly: true },
   )
   const selectedPreparationTurnId = useMemo(() => sessionId ? selectedJobPreparationTurnId(timeline.items, sessionId, acceptedPreparation?.sessionId === sessionId ? acceptedPreparation : null) : null, [acceptedPreparation, sessionId, timeline.items])
-  const graphTasksUrl = useMemo(() => buildTaskGraphTaskLookupUrl(sessionId, timeline.items, selectedPreparationTurnId), [sessionId, selectedPreparationTurnId, timeline.items])
-  const graphTasksQuery = useApi<TasksResponse>(graphTasksUrl ?? '', { enabled: Boolean(graphTasksUrl) })
   const previousLifecycleKey = useRef<string | null>(null)
 
   const pageTurns = useMemo(() => sessionId ? (turnsQuery.data?.turns ?? []).filter(turn => turn.sessionId === sessionId) : [], [sessionId, turnsQuery.data])
@@ -76,17 +76,21 @@ function SessionSupervisorPanel({ sessionId, timeline }: { readonly sessionId: s
 
   const { data: turnsData, refetch: refetchTurns } = turnsQuery
   const { data: tasksData, refetch: refetchTasks } = tasksQuery
-  const { data: graphTasksData, refetch: refetchGraphTasks } = graphTasksQuery
   const hasMore = turnHistory.hasMore || taskHistory.hasMore
   const loadingMore = turnHistory.loading || taskHistory.loading
   const loadMoreFailed = turnHistory.failed || taskHistory.failed
   const canRestoreRootWait = Boolean(turnsData && tasksData && !turnsQuery.loading && !tasksQuery.loading
     && !turnsQuery.error && !tasksQuery.error && !timeline.restoring && !timeline.error)
-  const currentRootTarget = useCurrentRootTargets({ sessionId, projection: turnsData?.projection, pageTurns, pageTasks, turns, tasks,
+  const currentRootTarget = useSupervisorRootTargets({ sessionId, controlStatus, refreshTurns: refetchTurns,
+    projection: turnsData?.projection, pageTurns, pageTasks, turns, tasks,
     items: timeline.items, labels: { task: t('agent.tasks'), step: t('agent.step'), tool: t('agent.toolActor') },
     lifecycleRevision: timeline.lifecycleRevision, enabled: canRestoreRootWait })
   const supervisorTurns = currentRootTarget.turns
   const supervisorTasks = currentRootTarget.tasks
+  const planTurnId = currentRootTarget.paused?.turn.id ?? selectedPreparationTurnId
+  const graphTasksUrl = useMemo(() => buildTaskGraphTaskLookupUrl(sessionId, currentRootTarget.planItems, planTurnId), [sessionId, currentRootTarget.planItems, planTurnId])
+  const graphTasksQuery = useApi<TasksResponse>(graphTasksUrl ?? '', { enabled: Boolean(graphTasksUrl) })
+  const { data: graphTasksData, refetch: refetchGraphTasks } = graphTasksQuery
   useEffect(() => {
     if (!sessionId) return
     if (previousLifecycleKey.current === null) {

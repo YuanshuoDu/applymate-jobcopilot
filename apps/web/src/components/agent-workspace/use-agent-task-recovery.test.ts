@@ -42,6 +42,12 @@ describe('useAgentTaskRecovery', () => {
     expect(source).toContain('if (!gate.isStartCurrent(token) || id !== sessionId || turn !== turnId)')
   })
 
+  it('passes the optional selected country through the recoverable start while keeping the ready snapshot API', () => {
+    expect(source).toContain('sponsorshipTargetCountryCode?: string')
+    expect(source).toContain('target, objective, sponsorshipTargetCountryCode, store: storeRef.current')
+    expect(source).toContain('snapshot, canStartTask: canStartWithTaskRecoverySnapshot(snapshot)')
+  })
+
   it('allows a pending start to survive a deferred focus refresh but invalidates on identity changes', async () => {
     const gate = new AgentTaskRecoveryGenerationGate(null)
     gate.observeAccountScope('scope-a')
