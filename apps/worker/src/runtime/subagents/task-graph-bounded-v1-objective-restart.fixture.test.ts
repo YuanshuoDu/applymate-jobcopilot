@@ -7,6 +7,7 @@ const lease = { userId: scope.userId, sessionId: scope.sessionId, turnId: scope.
 const owner = { ...lease, kind: "turn", taskId: scope.rootTaskId, rootTaskId: scope.rootTaskId }
 const input = { owner, stepId: scope.stepId }
 const prefix = "P3_BOUNDED_V1_TRACE "
+type Query = (sql: unknown, values?: unknown[]) => Promise<{ rows: unknown[] }>
 
 describe("bounded objective restart observer", () => {
   it("preserves arguments, receiver and original return values for real loader, runtime and step start", async () => {
@@ -51,10 +52,10 @@ describe("bounded objective restart observer", () => {
   })
 
   it("classifies a non-null agenda rejection without exposing durable values", async () => {
-    const report = vi.fn(), originalQuery = vi.fn(async () => ({ rows: [] }))
+    const report = vi.fn(), originalQuery = vi.fn<Query>(async () => ({ rows: [] }))
     let resolveDiagnostic: () => void = () => {}
     const diagnosticDone = new Promise<void>(resolve => { resolveDiagnostic = resolve })
-    const diagnosticQuery = vi.fn(async (sql: unknown) => {
+    const diagnosticQuery = vi.fn<Query>(async (sql) => {
       if (String(sql).includes("WITH step_rows")) return { rows: [{ stepFieldsOk: true, startCount: 1, identityOk: true, payloadOk: true,
         profileOk: true, closedOk: true, agendaOrderOk: true, agendaBindingOk: true, causeOk: true }] }
       if (String(sql) === "COMMIT" || String(sql) === "ROLLBACK") resolveDiagnostic()
@@ -87,10 +88,10 @@ describe("bounded objective restart observer", () => {
   })
 
   it("leaves a valid non-null agenda result and loader outcome untouched", async () => {
-    const report = vi.fn(), originalClient = { query: vi.fn(async () => ({ rows: [{}] })), release: vi.fn() }
+    const report = vi.fn(), originalClient = { query: vi.fn<Query>(async () => ({ rows: [{}] })), release: vi.fn() }
     let resolveDiagnostic: () => void = () => {}
     const diagnosticDone = new Promise<void>(resolve => { resolveDiagnostic = resolve })
-    const diagnosticClient = { query: vi.fn(async (sql: unknown) => {
+    const diagnosticClient = { query: vi.fn<Query>(async (sql) => {
       if (String(sql) === "COMMIT" || String(sql) === "ROLLBACK") resolveDiagnostic()
       return { rows: String(sql).includes("WITH step_rows") ? [{ stepFieldsOk: true, startCount: 1, identityOk: true,
         payloadOk: true, profileOk: true, closedOk: true, agendaOrderOk: true, agendaBindingOk: true, causeOk: true }] : [] }
@@ -114,10 +115,10 @@ describe("bounded objective restart observer", () => {
 
   it("keeps the original rejection when the independent diagnostic transaction fails", async () => {
     const report = vi.fn(), originalError = new Error("private original failure")
-    const originalClient = { query: vi.fn(async () => ({ rows: [] })), release: vi.fn() }
+    const originalClient = { query: vi.fn<Query>(async () => ({ rows: [] })), release: vi.fn() }
     let resolveDiagnostic: () => void = () => {}
     const diagnosticDone = new Promise<void>(resolve => { resolveDiagnostic = resolve })
-    const diagnosticClient = { query: vi.fn(async (sql: unknown) => {
+    const diagnosticClient = { query: vi.fn<Query>(async (sql) => {
       if (String(sql).includes("WITH step_rows")) throw new Error("private diagnostic failure")
       if (String(sql) === "ROLLBACK") resolveDiagnostic()
       return { rows: [] }
