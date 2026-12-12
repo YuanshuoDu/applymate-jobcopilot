@@ -1,6 +1,9 @@
 import { randomUUID } from "node:crypto"
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest"
 import { Pool } from "pg"
+import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT } from "@jobcopilot/agent-protocol"
+import { OBJECTIVE_SPONSORSHIP_TARGET_COUNTRY_SCHEMA_VERSION } from "@jobcopilot/shared"
+import type { HarnessModelRequest, ModelAdapter, ModelCapabilityProfile } from "@jobcopilot/agent-model"
 
 import { loadCanonicalTurnState } from "../canonical-turn-state.js"
 import { executionOwnerFence, type ExecutionOwnerFence } from "../execution-owner.js"
@@ -17,8 +20,10 @@ import { AgentTreeManager } from "./manager.js"
 import { PgSubagentTaskStore } from "./pg-store.js"
 import { createPgRootTaskStore } from "./root-task-store.js"
 import { ROLE_RESULT_SCHEMA } from "./role-results.js"
-import { readPrivateSponsorshipContext } from "./sponsorship-private-context-reader.js"
-import { defaultSubagentPolicy, type SubagentLease, type SubagentTaskRecord } from "./types.js"
+import { readPrivateSponsorshipContext, type SponsorshipPrivateContextReadDiagnosticStage } from "./sponsorship-private-context-reader.js"
+import { NATIVE_VERIFICATION_MODEL_REPORT_SCHEMA, parseNativeVerificationControl } from "./native-verification-contract.js"
+import { parseNativeVerificationPacket } from "./native-verification-packet.js"
+import { defaultSubagentPolicy, type PgSubagentPool, type SubagentLease, type SubagentTaskRecord } from "./types.js"
 import type { TurnEngineToolExecutor } from "../turns/turn-engine-tool-executor.js"
 
 const DATABASE_NAME = "applymate_agent_brain_ci"
@@ -27,6 +32,7 @@ const MODEL = { provider: "fixture", model: "fixture-model" }
 
 type Fixture = Readonly<{ userId: string; sessionId: string; turnId: string; ownerId: string; jobIds: readonly [string, string]; suffix: string }>
 type WaitMode = "all" | "any"
+type Scenario = WaitMode | "canary" | "exact-available" | "exact-unavailable"
 
 function dedicatedDisposableUrl(): string | null {
   const value = process.env.AGENT_RUNTIME_PG_TEST_URL
@@ -95,6 +101,8 @@ function makePolicy(): PolicyEngine {
       outcome: "allow", reasonCode: "fixture_read_allowed", reason: "Allow the fixture owner-scoped read" },
     { id: "private-sponsorship-root-wait", roles: ["orchestrator"], tools: ["agent.wait"], risks: ["internal_write"], domains: ["coordination"],
       requiredCapabilities: ["canManageChildren"], outcome: "allow", reasonCode: "fixture_wait_allowed", reason: "Allow the fixture durable wait" },
+    { id: "private-sponsorship-root-review", roles: ["orchestrator"], tools: ["agent.review_sponsorship"], risks: ["internal_write"], domains: ["coordination"],
+      requiredCapabilities: ["canManageChildren"], outcome: "allow", reasonCode: "fixture_review_allowed", reason: "Allow the fixture source-bound review request" },
   ] } })
 }
 
@@ -150,11 +158,12 @@ async function invokeTool(input: {
   actorRole: "orchestrator" | "subagent"
   capabilities: readonly string[]
   stepId: string
+  ordinal?: number
   call: { id: string; name: string; arguments: unknown }
   onResultItemPersisted?: (receipt: PersistedToolExecutionReceipt) => void
 }): Promise<unknown> {
   const options = toolOptions(input)
-  const step = { id: input.stepId, ordinal: 0 }
+  const step = { id: input.stepId, ordinal: input.ordinal ?? 0 }
   const result = await executeToolWithItems(options, new TurnExecutionEventWriter(options), step,
     { id: input.call.id, name: input.call.name, arguments: input.call.arguments }, () => new Date(), undefined, input.onResultItemPersisted)
   if (result.status !== "completed") throw new Error(`Fixture ${input.call.name} failed with ${result.errorCode ?? "no error code"}`)
@@ -263,6 +272,68 @@ async function finishScout(input: {
   if (finished !== "completed") throw new Error(`Fixture Scout ${input.candidateIndex + 1} did not finish`)
 }
 
+async function executeSponsorshipAuditor(pool: Pool, input: Readonly<{
+  taskId: string; sessionId: string; rootTaskId: string; polarity: "available" | "unavailable"
+}>): Promise<{
+  outcome: { status: string }; requests: HarnessModelRequest[]
+}> {
+  const [{ createProductionChildExecutor }, { runSubagentQueueJob }] = await Promise.all([
+    import("./production-child-runtime.js"), import("../../queue/subagent-pause-dispatch.js"),
+  ])
+  const requests: HarnessModelRequest[] = []
+  const profile: ModelCapabilityProfile = {
+    provider: "fixture", model: "sponsorship-review-deterministic", nativeTools: true, structuredOutput: true, streaming: true,
+    continuationCursor: false, supportsParallelTools: false, supportsStreamingToolArgs: false, supportsReasoningSummary: false,
+    supportsResponseContinuation: false, supportsProviderConversation: false, supportsBackgroundResponse: false,
+    maxContextTokens: null, maxOutputTokens: 128, costClass: "low",
+  }
+  const executor = createProductionChildExecutor({
+    pool,
+    authorizeUsage: async () => ({ outputReservationRequired: false, maxOutputTokens: null,
+      settle: async () => undefined, settleUnknown: async () => undefined }),
+    modelRuntimeFactory: ({ task }) => {
+      const control = parseNativeVerificationControl(task.expectedOutputSchema)
+      const packet = control ? parseNativeVerificationPacket(task.context, control) : null
+      if (!control || !packet || task.id !== input.taskId || packet.target.kind !== "sponsorship_source") {
+        throw new Error("fixture_sponsorship_packet_unavailable")
+      }
+      const sourceEvidence = packet.evidence.find(item => {
+        if (item.kind !== "saved_job_listing_description_segment") return false
+        try {
+          const summary = JSON.parse(item.summary) as { quote?: unknown }
+          return typeof summary.quote === "string" && summary.quote.includes("Backend Engineer")
+            && summary.quote.includes("Ireland") && summary.quote.includes(`sponsorship is ${input.polarity}`)
+        } catch { return false }
+      })
+      if (!sourceEvidence || packet.criteria.length !== 2) throw new Error("fixture_sponsorship_source_segment_unavailable")
+      const passingCriterionIndex = input.polarity === "available" ? 0 : 1
+      return {
+        id: "sponsorship-review-deterministic", profile,
+        async *stream(request: HarnessModelRequest) {
+          requests.push(request)
+          const report = { schemaVersion: NATIVE_VERIFICATION_MODEL_REPORT_SCHEMA,
+            criteria: packet.criteria.map((criterion, index) => index === passingCriterionIndex
+              ? { criterionId: criterion.criterionId, disposition: "passed", reasonCode: "meets_criterion",
+                evidenceReferenceIds: [sourceEvidence.referenceId] }
+              : { criterionId: criterion.criterionId, disposition: "failed", reasonCode: "does_not_meet_criterion",
+                evidenceReferenceIds: [] }) }
+          yield { type: "text_delta", text: JSON.stringify(report) }
+          yield { type: "usage", inputTokens: 173, outputTokens: 41, estimatedCostUsd: 0.013 }
+          yield { type: "completed", finishReason: "stop" }
+        },
+      } satisfies ModelAdapter
+    },
+  })
+  const manager = new AgentTreeManager(new PgSubagentTaskStore(pool))
+  try {
+    const outcome = await runSubagentQueueJob(pool as unknown as PgSubagentPool, manager, executor, {
+      taskId: input.taskId, sessionId: input.sessionId, rootTaskId: input.rootTaskId,
+      ownerId: `p3-sponsorship-auditor-${randomUUID()}`,
+    })
+    return { outcome, requests }
+  } finally { await manager.shutdown() }
+}
+
 describeWithDisposablePostgres("private sponsorship context reader with disposable PostgreSQL", () => {
   let pool: Pool | undefined
 
@@ -282,16 +353,35 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
 
   afterAll(async () => { await pool?.end() })
 
-  it.each(["all", "any"] as const)("rebinds a consumed async %s wait to current same-owner source and keeps excerpts out of public events", async mode => {
+  it.each(["all", "canary", "exact-available", "exact-unavailable"] as const)(
+    "rebinds a consumed async %s wait to current same-owner source and keeps excerpts out of public events", async (scenario: Scenario) => {
     const db = pool
     if (!db) throw new Error("Disposable PostgreSQL fixture was not initialized")
     const value = fixture()
+    const mode: WaitMode = scenario === "all" ? "all" : "any"
+    const privateReviewDescription = scenario === "canary"
+      ? `For this Backend Engineer role in Ireland, work visa sponsorship is available. PRIVATE-SPONSORSHIP-REVIEW-CANARY. ${"Additional listing details. ".repeat(285)}`
+      : scenario === "exact-available"
+        ? "For this Backend Engineer role in Ireland, work visa sponsorship is available."
+        : scenario === "exact-unavailable"
+          ? "For this Backend Engineer role in Ireland, work visa sponsorship is unavailable."
+          : ""
+    if (scenario === "canary") expect(Buffer.byteLength(privateReviewDescription, "utf8")).toBeLessThanOrEqual(8 * 1024)
     await seed(db, value)
+    if (scenario !== "all") {
+      await db.query(`UPDATE "agent_turns" SET "input" = $2::jsonb WHERE "id" = $1`, [value.turnId, JSON.stringify({
+        goal: "Check saved job sponsorship evidence", intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT,
+        sponsorshipTargetCountry: { schemaVersion: OBJECTIVE_SPONSORSHIP_TARGET_COUNTRY_SCHEMA_VERSION, countryCode: "IE" },
+      })])
+      await db.query(`UPDATE "Job" SET "description" = $3, "url" = $4, "updatedAt" = CURRENT_TIMESTAMP
+        WHERE "id" = $1 AND "userId" = $2`, [value.jobIds[0], value.userId, privateReviewDescription,
+        "https://jobs.example.test/role-1"])
+    }
 
     const turnLease = await claimTurnLease(db, { turnId: value.turnId, sessionId: value.sessionId, ownerId: value.ownerId }, new Date(), 300_000)
     const rootStore = createPgRootTaskStore(db)
     const root = await rootStore.ensure({ lease: turnLease, goal: "Check saved job sponsorship evidence",
-      allowedActions: ["agent.wait", "jobs.get"], modelProfileSnapshot: MODEL,
+      allowedActions: ["agent.wait", "jobs.get", "agent.review_sponsorship"], modelProfileSnapshot: MODEL,
       toolPolicySnapshot: { version: "policy.v1", rules: [] }, budgetSnapshot: { limits: { maxSteps: 12, maxToolCalls: 24 } } })
     const tasks = new PgSubagentTaskStore(db, 300_000)
     const policy = defaultSubagentPolicy()
@@ -332,11 +422,48 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
       let persistedReceipt: PersistedToolExecutionReceipt | undefined
       const output = await invokeTool({ identity, store: engine, router: runtime.router, actorRole: "subagent", capabilities: [], stepId: step.id,
         onResultItemPersisted: receipt => { persistedReceipt = receipt },
-        call: { id: `p3-sponsorship-private-jobs-get-${value.suffix}-${index}`, name: "jobs.get", arguments: { jobId: value.jobIds[index] } } }) as { job?: { id?: string; description?: string | null } | null }
-      expect(output.job?.id).toBe(value.jobIds[index])
-      expect(typeof output.job?.description === "string" && output.job.description.includes(SOURCE_CANARY)).toBe(true)
+        call: { id: `p3-sponsorship-private-jobs-get-${value.suffix}-${index}`, name: "jobs.get", arguments: { jobId: value.jobIds[index] } } }) as unknown
+      if (scenario !== "canary" || index !== 0) {
+        const inlineOutput = output as { job?: { id?: string; description?: string | null } | null }
+        expect(inlineOutput.job?.id).toBe(value.jobIds[index])
+        const expectedDescription = index === 0 && scenario.startsWith("exact-")
+          ? privateReviewDescription : `${SOURCE_CANARY} listing-${index + 1}`
+        expect(inlineOutput.job?.description).toBe(expectedDescription)
+      }
       await assertPersistedJobSourceProof({ pool: db, value, rootTaskId: root.id, child, stepId: step.id,
         jobId: value.jobIds[index]!, receipt: persistedReceipt })
+      if (scenario === "canary" && index === 0) {
+        const receipt = persistedReceipt
+        if (!receipt) throw new Error("Fixture jobs.get did not persist its result item identity")
+        const storedResultRows = await db.query<{ status: string; revision: number; content: unknown }>(`SELECT "status", "revision", "content"
+          FROM "agent_items" WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "taskId" = $4 AND "stepId" = $5
+            AND "type" = 'tool_result' AND "status" = 'completed' AND "phase" IS NULL AND "revision" = $6`,
+        [receipt.resultItem.id, value.sessionId, value.turnId, child.id, step.id, receipt.resultItem.revision])
+        expect(storedResultRows.rows).toHaveLength(1)
+        expect(storedResultRows.rows[0]).toMatchObject({ status: "completed", revision: receipt.resultItem.revision })
+        const storedContent = storedResultRows.rows[0]!.content as { toolCallId?: unknown; output?: unknown; errorCode?: unknown }
+        expect(storedContent.toolCallId).toBe(receipt.toolCallId)
+        expect(storedContent.errorCode).toBeNull()
+        const archive = storedContent.output as { $ref?: unknown; sizeBytes?: unknown; sha256?: unknown } | undefined
+        expect(Object.keys(archive ?? {}).sort()).toEqual(["$ref", "sha256", "sizeBytes"])
+        expect(typeof archive?.$ref === "string" && Number(archive.sizeBytes) > 8 * 1024
+          && typeof archive.sha256 === "string" && /^[a-f0-9]{64}$/.test(archive.sha256)).toBe(true)
+        if (typeof archive?.$ref !== "string") throw new Error("Fixture review jobs.get did not archive its result")
+        const archiveRows = await db.query<{ userId: string; sessionId: string; turnId: string; stepId: string; taskId: string;
+          toolCallId: string; sha256: string; byteCount: number; sanitizedJson: unknown }>(`SELECT "userId", "sessionId", "turnId", "stepId", "taskId",
+            "toolCallId", "sha256", "byteCount", "sanitizedJson" FROM "agent_tool_result_references"
+          WHERE "id" = $1 AND "userId" = $2 AND "sessionId" = $3 AND "turnId" = $4 AND "stepId" = $5 AND "taskId" = $6 AND "toolCallId" = $7`,
+        [archive.$ref, value.userId, value.sessionId, value.turnId, step.id, child.id, receipt.toolCallId])
+        expect(archiveRows.rows).toHaveLength(1)
+        const archived = archiveRows.rows[0]!
+        expect(archived).toMatchObject({ userId: value.userId, sessionId: value.sessionId, turnId: value.turnId,
+          stepId: step.id, taskId: child.id, toolCallId: receipt.toolCallId, sha256: archive.sha256 })
+        expect(archived.byteCount).toBeGreaterThan(8 * 1024)
+        expect(archived.byteCount).toBe(Number(archive.sizeBytes))
+        const archivedJob = (archived.sanitizedJson as { job?: { id?: unknown; description?: unknown } }).job
+        expect(archivedJob?.id).toBe(value.jobIds[0])
+        expect(typeof archivedJob?.description === "string" && archivedJob.description === privateReviewDescription).toBe(true)
+      }
       await engine.updateStep({ owner: identity, stepId: step.id, status: "completed", finishReason: "stop", errorCode: null,
         inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0, now: new Date() })
     }
@@ -409,7 +536,7 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
     currentRootLease = await claimTurnLease(db, { turnId: value.turnId, sessionId: value.sessionId,
       ownerId: `p3-sponsorship-private-resume-${value.suffix}` }, new Date(), 300_000)
     const resumedRoot = await rootStore.ensure({ lease: currentRootLease, goal: "Check saved job sponsorship evidence",
-      allowedActions: ["agent.wait", "jobs.get"], modelProfileSnapshot: MODEL,
+      allowedActions: ["agent.wait", "jobs.get", "agent.review_sponsorship"], modelProfileSnapshot: MODEL,
       toolPolicySnapshot: { version: "policy.v1", rules: [] }, budgetSnapshot: { limits: { maxSteps: 12, maxToolCalls: 24 } } })
     expect(resumedRoot.id).toBe(root.id)
     const restored = await loadCanonicalTurnState(db, currentRootLease, new Date(), { consumeWaitOutcomes: true })
@@ -432,17 +559,185 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
     const expectedCount = mode === "all" ? 2 : 1
     expect(context).toHaveLength(expectedCount)
     expect(context?.map(entry => entry.jobId).sort()).toEqual(mode === "all" ? [...value.jobIds].sort() : [value.jobIds[0]])
+    const expectedSourceCanary = scenario === "canary" ? "PRIVATE-SPONSORSHIP-REVIEW-CANARY"
+      : scenario === "all" ? SOURCE_CANARY : privateReviewDescription
     for (const entry of context ?? []) {
       const observation = entry.observation
       if (observation.status !== "inconclusive") throw new Error("Fixture source observation was not inconclusive")
       expect(observation.reason).toBe("interpretation_unverified")
       expect(observation.sourceContext?.trustBoundary).toBe("untrusted_saved_job_listing")
       expect(typeof observation.sourceContext?.descriptionExcerpt === "string"
-        && observation.sourceContext.descriptionExcerpt.includes(SOURCE_CANARY)).toBe(true)
+        && observation.sourceContext.descriptionExcerpt.includes(expectedSourceCanary)).toBe(true)
     }
 
     const wrongOwner = await readPrivateSponsorshipContext(db, { ...readerInput, turnLeaseOwner: "foreign-private-reader-owner" }, restored.snapshot.toolObservations)
     expect(wrongOwner).toBeUndefined()
+
+    if (scenario !== "all") {
+      const currentRootAttempt = Number(currentRoot.rows[0]?.attemptCount)
+      const reviewerPolarity = scenario === "exact-unavailable" ? "unavailable" : "available"
+      const reviewManager = new AgentTreeManager(tasks)
+      const reviewRuntime = createWorkerToolRuntime(db, {
+        sink: lifecycleSink,
+        resolveOwner: context => {
+          if (context.taskId === root.id) return { kind: "turn", taskId: root.id, lease: currentRootLease }
+          const lease = context.taskId ? childLeaseById.get(context.taskId) : undefined
+          if (lease) return { kind: "task", lease }
+          throw new Error("Fixture lifecycle owner was not found")
+        },
+      }, makePolicy(), { manager: reviewManager, wait: durable, sponsorshipReviewEnabled: true,
+        nativeCoordination: { enabled: true, turnLeaseOwner: currentRootLease.ownerId,
+          turnLeaseVersion: currentRootLease.leaseVersion, parentLeaseOwner: currentRootLease.ownerId,
+          parentAttemptCount: () => currentRootAttempt } })
+      try {
+        const reviewCallId = `p3-sponsorship-review-request-${value.suffix}`
+        const review = await invokeTool({ identity: resumedIdentity, store: engine, router: reviewRuntime.router,
+          actorRole: "orchestrator", capabilities: ["canManageChildren"], stepId: currentStep.id, ordinal: 1,
+          call: { id: reviewCallId, name: "agent.review_sponsorship", arguments: { jobId: value.jobIds[0] } } }) as { taskId: string; status: string }
+        expect(review.status).toBe("queued")
+        await engine.updateStep({ owner: resumedIdentity, stepId: currentStep.id, status: "completed", finishReason: "tool_calls", errorCode: null,
+          inputTokens: 1, outputTokens: 1, estimatedCostUsd: 0, now: new Date() })
+
+        const auditorWaitStep = await engine.startStep({ owner: resumedIdentity, stepId: `p3-sponsorship-review-wait-${value.suffix}`,
+          ordinal: 2, attempt: 1, inputThroughSequence: 0n, consumedInputIds: [], modelProfileSnapshot: MODEL, now: new Date() })
+        const auditorWaitCallId = `p3-sponsorship-review-wait-call-${value.suffix}`
+        const auditorWait = await invokeTool({ identity: resumedIdentity, store: engine, router: reviewRuntime.router,
+          actorRole: "orchestrator", capabilities: ["canManageChildren"], stepId: auditorWaitStep.id, ordinal: 2,
+          call: { id: auditorWaitCallId, name: "agent.wait", arguments: { idempotencyKey: `p3-sponsorship-review-wait-key-${value.suffix}`,
+            taskIds: [review.taskId], mode: "any", timeoutMs: 30_000 } } }) as { waitId: string; status: string }
+        expect(auditorWait.status).toBe("waiting")
+        await engine.updateStep({ owner: resumedIdentity, stepId: auditorWaitStep.id, status: "waiting_for_tool", finishReason: "tool_calls", errorCode: null,
+          inputTokens: 1, outputTokens: 1, estimatedCostUsd: 0, now: new Date() })
+        const auditorHandoff = await durable.suspendAndRelease({ lease: currentRootLease, waitId: auditorWait.waitId, now: new Date() })
+        expect(auditorHandoff).toMatchObject({ handoff: "suspended", waitStatus: "waiting" })
+
+        const executed = await executeSponsorshipAuditor(db, { taskId: review.taskId, sessionId: value.sessionId,
+          rootTaskId: root.id, polarity: reviewerPolarity })
+        expect(executed.outcome.status).toBe("completed")
+        expect(executed.requests).toHaveLength(1)
+        expect(executed.requests[0]?.tools).toEqual([])
+        expect(JSON.stringify(executed.requests[0]?.messages)).toContain(scenario === "canary"
+          ? "PRIVATE-SPONSORSHIP-REVIEW-CANARY" : privateReviewDescription)
+        const auditorStepRows = await db.query<{ ordinal: number; attempt: number }>(`SELECT "ordinal", "attempt" FROM "agent_steps"
+          WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" = $3`, [value.sessionId, value.turnId, review.taskId])
+        expect(auditorStepRows.rows).toHaveLength(1)
+        const auditorStepOrdinal = Number(auditorStepRows.rows[0]?.ordinal)
+        expect(Number(auditorStepRows.rows[0]?.attempt)).toBe(1)
+        expect(auditorStepOrdinal).toBeGreaterThan(auditorWaitStep.ordinal)
+
+        const reviewerRows = await db.query<{ status: string; failureReason: string | null; result: unknown; qualityGateResult: unknown;
+          context: unknown; expectedOutputSchema: unknown }>(
+          `SELECT "status", "failureReason", "result", "qualityGateResult", "context", "expectedOutputSchema" FROM "sub_agent_tasks"
+           WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "rootTaskId" = $4 AND "parentTaskId" = $4
+             AND "role" = 'auditor' AND "taskType" = 'native_verification'`, [review.taskId, value.sessionId, value.turnId, root.id])
+        expect(reviewerRows.rows).toHaveLength(1)
+        const reviewerRow = reviewerRows.rows[0]!
+        expect(reviewerRow).toMatchObject({ status: "completed", failureReason: null,
+          result: { status: "completed", toolCallCount: 0 } })
+        const reviewerControl = parseNativeVerificationControl(reviewerRow.expectedOutputSchema)
+        const reviewerPacket = reviewerControl ? parseNativeVerificationPacket(reviewerRow.context, reviewerControl) : null
+        const citedStatusPhrase = `sponsorship is ${reviewerPolarity}`
+        const citedSource = reviewerPacket?.evidence.find(item => {
+          if (item.kind !== "saved_job_listing_description_segment") return false
+          try {
+            const summary = JSON.parse(item.summary) as { quote?: unknown }
+            return typeof summary.quote === "string" && summary.quote.includes("Backend Engineer")
+              && summary.quote.includes("Ireland") && summary.quote.includes(citedStatusPhrase)
+          } catch { return false }
+        })
+        expect(citedSource?.referenceId).toMatch(/^sponsorship-citation:[a-f0-9]{32}$/)
+        const citedSegment = JSON.parse(citedSource!.summary) as { startByte: number; endByte: number; quote: string }
+        expect(Buffer.from(privateReviewDescription, "utf8").subarray(citedSegment.startByte, citedSegment.endByte)
+          .toString("utf8")).toBe(citedSegment.quote)
+        if (scenario === "canary") expect(citedSegment.quote).toContain("PRIVATE-SPONSORSHIP-REVIEW-CANARY")
+        else expect(citedSegment).toEqual({ sourceRef: "saved_job_listing.description", startByte: 0,
+          endByte: Buffer.byteLength(privateReviewDescription, "utf8"), quote: privateReviewDescription })
+        const qualityGate = reviewerRow.qualityGateResult as { disposition?: unknown; criteria?: unknown }
+        expect(qualityGate.disposition).toBe("failed")
+        expect(qualityGate.criteria).toEqual(reviewerPolarity === "available" ? [
+          { criterionId: "criterion-1", disposition: "passed", reasonCode: "meets_criterion",
+            evidenceReferenceIds: [citedSource!.referenceId] },
+          { criterionId: "criterion-2", disposition: "failed", reasonCode: "does_not_meet_criterion", evidenceReferenceIds: [] },
+        ] : [
+          { criterionId: "criterion-1", disposition: "failed", reasonCode: "does_not_meet_criterion", evidenceReferenceIds: [] },
+          { criterionId: "criterion-2", disposition: "passed", reasonCode: "meets_criterion",
+            evidenceReferenceIds: [citedSource!.referenceId] },
+        ])
+        const reviewPublicRows = await db.query<{ type: string; payload: unknown }>(`SELECT "type", "payload" FROM "agent_events"
+          WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" IN ($3, $4)`
+        , [value.sessionId, value.turnId, root.id, review.taskId])
+        const reviewPublicOutbox = await db.query<{ payload: unknown }>(`SELECT outbox."payload" FROM "agent_outbox" AS outbox
+          JOIN "agent_events" AS event ON event."id" = outbox."payload"->>'eventId'
+          WHERE outbox."aggregateId" = $1 AND event."turnId" = $2 AND event."taskId" IN ($3, $4)`
+        , [value.sessionId, value.turnId, root.id, review.taskId])
+        expect(JSON.stringify({ events: reviewPublicRows.rows, outbox: reviewPublicOutbox.rows, result: reviewerRow.result }))
+          .not.toContain("PRIVATE-SPONSORSHIP-REVIEW-CANARY")
+
+        const auditorResolver = await reconcileDurableWaits(db, { ownerId: `p3-sponsorship-review-resolver-${value.suffix}`, now: new Date() })
+        expect(auditorResolver.resolved).toBe(1)
+        expect(auditorResolver.woken).toBe(1)
+        currentRootLease = await claimTurnLease(db, { turnId: value.turnId, sessionId: value.sessionId,
+          ownerId: `p3-sponsorship-review-resume-${value.suffix}` }, new Date(), 300_000)
+        const reviewerResumedRoot = await rootStore.ensure({ lease: currentRootLease, goal: "Check saved job sponsorship evidence",
+          allowedActions: ["agent.wait", "jobs.get", "agent.review_sponsorship"], modelProfileSnapshot: MODEL,
+          toolPolicySnapshot: { version: "policy.v1", rules: [] }, budgetSnapshot: { limits: { maxSteps: 12, maxToolCalls: 24 } } })
+        expect(reviewerResumedRoot.id).toBe(root.id)
+        const reviewerRestored = await loadCanonicalTurnState(db, currentRootLease, new Date(), { consumeWaitOutcomes: true })
+        const privateReviewStep = await engine.startStep({ owner: executionOwnerFence({ kind: "turn", taskId: root.id, lease: currentRootLease }),
+          stepId: `p3-sponsorship-review-private-context-${value.suffix}`, ordinal: 3, attempt: 1,
+          inputThroughSequence: 0n, consumedInputIds: [], modelProfileSnapshot: MODEL, now: new Date() })
+        expect(auditorStepOrdinal).toBeLessThan(privateReviewStep.ordinal)
+        const priorRootStepRows = await db.query<{ ordinal: number; attempt: number }>(`SELECT "ordinal", "attempt" FROM "agent_steps"
+          WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" = $3 AND "ordinal" < $4
+          ORDER BY "ordinal" DESC LIMIT 1`, [value.sessionId, value.turnId, root.id, privateReviewStep.ordinal])
+        expect(priorRootStepRows.rows).toHaveLength(1)
+        expect(Number(priorRootStepRows.rows[0]?.ordinal)).toBe(auditorWaitStep.ordinal)
+        expect(Number(priorRootStepRows.rows[0]?.attempt)).toBe(1)
+        const reviewReadStages: SponsorshipPrivateContextReadDiagnosticStage[] = []
+        const reviewContext = await readPrivateSponsorshipContext(db, { userId: value.userId, sessionId: value.sessionId,
+          turnId: value.turnId, taskId: root.id, rootTaskId: root.id, rootAttemptCount: currentRootAttempt,
+          turnLeaseOwner: currentRootLease.ownerId, turnLeaseVersion: currentRootLease.leaseVersion, stepId: privateReviewStep.id },
+        reviewerRestored.snapshot.toolObservations, stage => reviewReadStages.push(stage))
+        if (!reviewContext || reviewContext.length !== 1) {
+          console.error(`sponsorship-private-context-reader diagnostic stages: ${reviewReadStages.slice(0, 16).join(",")}`)
+        }
+        expect(reviewContext).toHaveLength(1)
+        expect(reviewContext?.[0]?.jobId).toBe(value.jobIds[0])
+        const reviewedObservation = reviewContext?.[0]?.observation
+        if (!reviewedObservation || !("sourceContext" in reviewedObservation)) throw new Error("Review readback lacks source context")
+        expect(reviewedObservation.sourceContext).toMatchObject({ sourceUrl: "https://jobs.example.test/role-1",
+          trustBoundary: "untrusted_saved_job_listing" })
+        const currentSource = reviewedObservation.sourceContext.descriptionExcerpt
+        expect(Buffer.byteLength(currentSource, "utf8")).toBeLessThanOrEqual(1024)
+        if (scenario === "canary") {
+          if (reviewedObservation?.status !== "inconclusive") throw new Error("Multi-sentence canary listing must remain inconclusive")
+          expect(reviewedObservation.reason).toBe("interpretation_unverified")
+          expect("citation" in reviewedObservation).toBe(false)
+          expect(currentSource).toContain("PRIVATE-SPONSORSHIP-REVIEW-CANARY")
+          expect(currentSource.length).toBeLessThan(privateReviewDescription.length)
+        } else {
+          if (reviewedObservation?.status !== "explicit") throw new Error("Exact single-sentence listing must be explicit")
+          expect(reviewedObservation.claim).toMatchObject({ kind: "work_visa_sponsorship",
+            polarity: reviewerPolarity, countryCode: "IE" })
+          expect(reviewedObservation.citation).toEqual({ sourceRef: "saved_job_listing.description", quote: privateReviewDescription })
+          expect(reviewedObservation.sourceContext.descriptionExcerpt).toBe(privateReviewDescription)
+          expect(reviewedObservation.sourceContext.descriptionExcerptStartByte).toBe(0)
+        }
+        const oldPrivateExcerpt = currentSource
+        expect(currentSource.length).toBeGreaterThan(0)
+        await db.query(`UPDATE "Job" SET "description" = 'Listing changed after the sponsorship review completed.', "updatedAt" = CURRENT_TIMESTAMP
+          WHERE "id" = $1 AND "userId" = $2`, [value.jobIds[0], value.userId])
+        const afterReviewDrift = await readPrivateSponsorshipContext(db, { userId: value.userId, sessionId: value.sessionId,
+          turnId: value.turnId, taskId: root.id, rootTaskId: root.id, rootAttemptCount: currentRootAttempt,
+          turnLeaseOwner: currentRootLease.ownerId, turnLeaseVersion: currentRootLease.leaseVersion, stepId: privateReviewStep.id },
+        reviewerRestored.snapshot.toolObservations)
+        expect(afterReviewDrift).toBeUndefined()
+        const postDriftCitations = (afterReviewDrift ?? []).flatMap(entry => entry.observation.status === "explicit"
+          ? [entry.observation.citation.quote] : [])
+        expect(postDriftCitations).toEqual([])
+        expect(JSON.stringify(afterReviewDrift ?? [])).not.toContain(oldPrivateExcerpt)
+      } finally { await reviewManager.shutdown() }
+    }
 
     if (mode === "all") {
       await db.query(`UPDATE "Job" SET "description" = 'Changed source after the durable jobs.get receipt', "updatedAt" = CURRENT_TIMESTAMP
@@ -472,7 +767,8 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
       WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" = $3 AND "id" = $4`,
     [value.sessionId, value.turnId, root.id, waitRows.rows[0]?.resultItemId])
     const publicTimeline = JSON.stringify(publicRows.rows)
-    expect(publicTimeline).not.toContain(SOURCE_CANARY)
+    const waitSourceCanary = expectedSourceCanary
+    expect(publicTimeline).not.toContain(waitSourceCanary)
     expect(publicTimeline).not.toContain("sourceContext")
     expect(publicTimeline).not.toContain("untrusted_saved_job_listing")
     const waitEvents = await db.query<{ type: string; payload: unknown }>(`SELECT "type", "payload" FROM "agent_events"
@@ -480,11 +776,11 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
         AND ("itemId" = $4 OR "type" = 'turn.resumed')`,
     [value.sessionId, value.turnId, root.id, waitRows.rows[0]?.id])
     const publicEvents = JSON.stringify(waitEvents.rows)
-    expect(publicEvents).not.toContain(SOURCE_CANARY)
+    expect(publicEvents).not.toContain(waitSourceCanary)
     expect(publicEvents).not.toContain("sourceContext")
     expect(publicEvents).not.toContain("untrusted_saved_job_listing")
     const publicWaitLifecycle = lifecycleSink.events.filter(event => event.item.type === "tool_result" && event.item.toolCallId === rootCallId)
-    expect(JSON.stringify(publicWaitLifecycle)).not.toContain(SOURCE_CANARY)
+    expect(JSON.stringify(publicWaitLifecycle)).not.toContain(waitSourceCanary)
     expect(JSON.stringify(publicWaitLifecycle)).not.toContain("sourceContext")
   })
 })

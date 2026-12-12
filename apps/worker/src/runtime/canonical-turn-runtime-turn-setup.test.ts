@@ -15,7 +15,10 @@ vi.mock("./subagents/task-graph-templates.js", async importOriginal => {
 })
 vi.mock("./canonical-turn-coordination.js", () => ({ createCanonicalTurnCoordination: () => ({ nativeOptions: { enabled: false }, bindRoot: vi.fn() }) }))
 vi.mock("./policy/canonical-policy.js", () => ({ createCanonicalPolicy: () => ({}) }))
-vi.mock("./context/root-task-objective.js", () => ({ resolveRootTaskVerificationRequirements: () => ({ status: "none" }) }))
+vi.mock("./context/root-task-objective.js", () => ({
+  resolveRootTaskVerificationRequirements: () => ({ status: "none" }),
+  resolveRootTaskSponsorshipTargetCountry: () => ({ status: "none" }),
+}))
 vi.mock("./canonical-turn-config.js", () => ({ capabilities: () => [] }))
 vi.mock("./subagents/durable-wait-store.js", () => ({ createPgDurableWaitPort: () => ({}) }))
 vi.mock("./tools/coordination-executor-support.js", () => ({ toolSafeDurableWaitPort: (value: unknown) => value }))

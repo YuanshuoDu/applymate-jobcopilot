@@ -1,4 +1,5 @@
 import { Buffer } from "node:buffer"
+import { isIso3166Alpha2CountryCode } from "@jobcopilot/shared"
 
 import {
   SPONSORSHIP_OBSERVATION_MAX_CONTEXT_BYTES,
@@ -8,6 +9,7 @@ import {
   sponsorshipCitationDigest,
   sponsorshipClaimDigest,
   sponsorshipObservationWireInternals as wire,
+  parseSponsorshipObservationPublicFrame as parseWirePublicFrame,
   sponsorshipRoleDigest,
 } from "./sponsorship-observation-wire.js"
 import type {
@@ -16,6 +18,7 @@ import type {
   SponsorshipObservationClaim,
   SponsorshipObservationCitation,
   SponsorshipObservationReviewProof,
+  SponsorshipObservationPublicFrame,
   SponsorshipObservationSourceContext,
 } from "./sponsorship-observation-wire.js"
 
@@ -25,7 +28,6 @@ export {
   SPONSORSHIP_OBSERVATION_MAX_CONTEXT_BYTES,
   SPONSORSHIP_OBSERVATION_REVIEW_SCHEMA,
   SPONSORSHIP_OBSERVATION_SCHEMA,
-  parseSponsorshipObservationPublicFrame,
   sponsorshipCitationDigest,
   sponsorshipClaimDigest,
   sponsorshipRoleDigest,
@@ -54,9 +56,18 @@ export type SponsorshipObservationExpectation = Readonly<{
 }>
 
 const {
-  record, exact, text, digest, country, optionalCountry, safeOffset, sameJson,
+  record, exact, text, digest, safeOffset, sameJson,
   SOURCE_CONTEXT_KEYS, BINDING_KEYS, REVIEW_KEYS, CLAIM_KEYS, CITATION_KEYS,
 } = wire
+
+function country(value: unknown): value is string { return isIso3166Alpha2CountryCode(value) }
+function optionalCountry(value: unknown): value is string | null { return value === null || country(value) }
+
+/** Apply the shared ISO country registry to the otherwise closed public projection parser. */
+export function parseSponsorshipObservationPublicFrame(value: unknown): SponsorshipObservationPublicFrame | null {
+  const parsed = parseWirePublicFrame(value)
+  return parsed?.status !== "explicit" || country(parsed.claim.countryCode) ? parsed : null
+}
 
 function parseBinding(value: unknown): SponsorshipObservationBinding | undefined {
   const row = exact(value, BINDING_KEYS)
@@ -73,9 +84,12 @@ function normalizeSourceUrl(value: unknown): string | undefined {
   if (!text(value, 4096)) return undefined
   try {
     const parsed = new URL(value)
-    if ((parsed.protocol !== "https:" && parsed.protocol !== "http:") || parsed.username || parsed.password
-      || parsed.search || parsed.hash || value !== parsed.origin) return undefined
-    return parsed.origin
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return undefined
+    parsed.username = ""
+    parsed.password = ""
+    parsed.search = ""
+    parsed.hash = ""
+    return `${parsed.origin}${parsed.pathname}`
   } catch { return undefined }
 }
 

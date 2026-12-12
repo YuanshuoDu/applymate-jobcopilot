@@ -20,7 +20,8 @@ const request: Pick<StepContextRequest, "scope" | "sessionId" | "turnId" | "step
 function snapshot(waitHint = true): StepContextSnapshot {
   return { system: [], profile: [], steerHistory: [], businessRefs: [], toolObservations: waitHint ? [{
     id: "wait-result:wait-1", content: { toolCallId: "wait:wait-1", toolName: "agent.wait", status: "completed", errorCode: null,
-      output: { waitId: "wait-1", status: "ready", targetTaskIds: ["child-1"], matchedTaskIds: ["child-1"], tasks: [] } },
+      output: { waitId: "wait-1", status: "ready", targetTaskIds: ["child-1"], matchedTaskIds: ["child-1"],
+        tasks: [{ taskId: "child-1", role: "scout", status: "completed" }] } },
   }] : [] }
 }
 const entries: readonly PrivateSponsorshipContextEntry[] = [{ jobId: "job-1", observation: {
