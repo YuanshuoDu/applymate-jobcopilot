@@ -44,29 +44,29 @@ export async function recoverProviderResultUnknown(pool: TurnEnginePool, lease: 
     const chronology = await acquireRootTaskHistoryChronologyLock(client, lease.userId)
     const session = await client.query(`SELECT "id" FROM "agent_sessions" WHERE "id"=$1 AND "userId"=$2 AND "status" NOT IN ('aborted','archived') FOR UPDATE`,
       [lease.sessionId, lease.userId])
-    if (session.rows.length !== 1) return finish(null)
+    if (session.rows.length !== 1) return await finish(null)
     const turns = await client.query<Row>(`SELECT "rootTaskId","source","executionMode","input" FROM "agent_turns"
       WHERE "id"=$1 AND "sessionId"=$2 AND "userId"=$3 AND "leaseOwnerId"=$4 AND "leaseVersion"=$5
         AND "leaseExpiresAt">$6 AND "status"='in_progress' AND "completedAt" IS NULL AND "finalResponse" IS NULL FOR UPDATE`,
     [lease.turnId, lease.sessionId, lease.userId, lease.ownerId, lease.leaseVersion, now])
     const turn = turns.rows[0], rootTaskId = turn?.rootTaskId
-    if (turns.rows.length !== 1 || typeof rootTaskId !== "string" || !ordinaryObjective(turn.input, turn.source, turn.executionMode, rootTaskId)) return finish(null)
+    if (turns.rows.length !== 1 || typeof rootTaskId !== "string" || !ordinaryObjective(turn.input, turn.source, turn.executionMode, rootTaskId)) return await finish(null)
     const owner: ExecutionOwnerFence = executionOwnerFence({ kind: "turn", taskId: rootTaskId, lease })
-    if (!await lockTurnEngineOwnedTurn(client, owner)) return finish(null)
+    if (!await lockTurnEngineOwnedTurn(client, owner)) return await finish(null)
     await assertSessionWorkAdmission(client, owner)
     const candidates = await client.query<Row>(`SELECT "id","taskId","ordinal","attempt","status","inputThroughSequence","consumedInputIds","modelProfileSnapshot"
       FROM "agent_steps" WHERE "sessionId"=$1 AND "turnId"=$2 AND "taskId"=$3 AND "status"='streaming'
       ORDER BY "ordinal" DESC,"attempt" DESC LIMIT 2`, [lease.sessionId, lease.turnId, rootTaskId])
-    if (candidates.rows.length !== 1) return finish(null)
+    if (candidates.rows.length !== 1) return await finish(null)
     const step = parsePreAgendaStep(candidates.rows[0]!, rootTaskId)
-    if (!step) return finish(null)
+    if (!step) return await finish(null)
     const scope = { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId }
     const agenda = await readStoredInputBoundStepAgenda(client, scope, step)
-    if (!agenda) return finish(null)
+    if (!agenda) return await finish(null)
     const evidence = await readPreAgendaModelFailureEvidence(client, owner, step.id, agenda.eventId)
-    if (!evidence) return finish(null)
+    if (!evidence) return await finish(null)
     const contextDigest = await readAgendaContextBindingDigest(client, { ...scope, stepId: step.id }, step.id, agenda.eventId)
-    if (!contextDigest) return finish(null)
+    if (!contextDigest) return await finish(null)
     const result = await commitProviderResultUnknownWithClient(client, owner, step.id, agenda.eventId, null, now, chronology,
       (inputs, usedClient) => appendTurnEngineEventBatch(pool, inputs, usedClient))
     return await finish(result)
