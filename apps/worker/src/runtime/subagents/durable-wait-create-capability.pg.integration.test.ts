@@ -51,6 +51,27 @@ function sqlIdentifier(value: string): string {
   return `"${value}"`
 }
 function secretLiteral(value: string): string { return `'${value}'` }
+function uniqueRlsStatement(source: string, pattern: RegExp, name: string): string {
+  const matches = [...source.matchAll(pattern)]
+  if (matches.length !== 1) throw new Error(`wait_test_rls_statement_unavailable:${name}`)
+  return matches[0]![0]
+}
+function durableWaitRlsStatements(source: string): string[] {
+  const tables = ["agent_sessions", "agent_turns", "agent_steps", "sub_agent_tasks"]
+  const policies = ["candidate_agent_session_isolation", "candidate_agent_turn_isolation",
+    "candidate_agent_step_isolation", "candidate_sub_agent_task_isolation"]
+  const guard = uniqueRlsStatement(source,
+    /^DO \$\$\r?\nBEGIN\r?\n  IF current_setting\('app\.applymate_enable_rls', true\) <> 'on' THEN[\s\S]*?^END \$\$;/gm,
+    "deployment_guard")
+  const currentUser = uniqueRlsStatement(source,
+    /^CREATE OR REPLACE FUNCTION app_current_user_id\(\)\r?\n[\s\S]*?\$\$;/gm, "current_user_function")
+  const toggles = tables.map(table => uniqueRlsStatement(source,
+    new RegExp(`^ALTER TABLE "${table}" ENABLE ROW LEVEL SECURITY;$`, "gm"), `rls_${table}`))
+  const policiesSql = tables.map((table, index) => uniqueRlsStatement(source,
+    new RegExp(`^DROP POLICY IF EXISTS ${policies[index]} ON "${table}";\\r?\\nCREATE POLICY ${policies[index]} ON "${table}"[\\s\\S]*?;`, "gm"),
+    `policy_${table}`))
+  return [guard, currentUser, ...toggles, ...policiesSql]
+}
 async function createLogin(name: string, password: string, membership?: string): Promise<void> {
   await admin!.query(`CREATE ROLE ${sqlIdentifier(name)} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS PASSWORD ${secretLiteral(password)}`)
   if (membership) await admin!.query(`GRANT ${sqlIdentifier(membership)} TO ${sqlIdentifier(name)}`)
@@ -172,7 +193,7 @@ describePg("durable Wait create capability on the migrated PostgreSQL schema", (
     try {
       await rlsClient.query("BEGIN")
       await rlsClient.query("SELECT set_config('app.applymate_enable_rls','on',true)")
-      await rlsClient.query(rlsSql)
+      for (const statement of durableWaitRlsStatements(rlsSql)) await rlsClient.query(statement)
       await rlsClient.query("COMMIT")
     } catch (error: unknown) {
       await rlsClient.query("ROLLBACK").catch(() => undefined)
