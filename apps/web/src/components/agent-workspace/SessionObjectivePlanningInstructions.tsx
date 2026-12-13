@@ -9,7 +9,7 @@ type Source = Readonly<{ inputId: string; turnId: string; delivery: 'steer' | 'f
 type Instruction = Readonly<{ id: string; sourceInputId: string; sourceSessionId: string; sourceText: string | null; text: string; enabled: boolean; version: string; createdAt: string; updatedAt: string }>
 type Snapshot = Readonly<{ sources: readonly Source[]; instructions: readonly Instruction[] }>
 type Phase = 'loading' | 'ready' | 'unavailable'
-type Feedback = 'loadInstructionsFailed' | 'saveInstructionFailed' | 'instructionUncertain' | 'instructionConflict' | 'sourceUnavailable' | 'instructionSaved' | 'instructionUpdated' | 'instructionRevoked'
+type Feedback = 'loadInstructionsFailed' | 'saveInstructionFailed' | 'instructionUncertain' | 'instructionConflict' | 'instructionCapacityExceeded' | 'sourceUnavailable' | 'instructionSaved' | 'instructionUpdated' | 'instructionRevoked'
 
 const MAX_SOURCE_TEXT = 20_000
 const MAX_INSTRUCTION_BYTES = 2_048
@@ -141,6 +141,7 @@ export function SessionObjectivePlanningInstructions({ sessionId }: { sessionId:
     const confirmedState = current !== null && expected(current)
     if (confirmedState) setFeedback(success)
     else if (errorCode === 'planning_instruction_source_invalid') { pendingSave.current = null; setSourceId(''); setDraft(''); setConfirmed(false); setFeedback('sourceUnavailable') }
+    else if (errorCode === 'planning_instruction_capacity_exceeded') setFeedback('instructionCapacityExceeded')
     else if (errorCode === 'planning_instruction_source_conflict' || errorCode === 'planning_instruction_stale' || response?.status === 409 || response?.status === 404) {
       pendingSave.current = null; setEditingId(null); setEditText(''); setEditConfirmed(false); setRevokeId(null); setFeedback('instructionConflict')
     }

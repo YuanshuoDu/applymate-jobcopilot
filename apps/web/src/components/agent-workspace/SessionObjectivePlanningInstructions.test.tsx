@@ -162,6 +162,27 @@ describe('SessionObjectivePlanningInstructions', () => {
     expect(JSON.stringify(tree)).toContain('This message is no longer eligible')
   })
 
+  it('explains capacity rejection, keeps the draft, refreshes once and does not retry the save', async () => {
+    const request = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json(snapshot()))
+      .mockResolvedValueOnce(Response.json({ error: 'planning_instruction_capacity_exceeded' }, { status: 409 }))
+      .mockResolvedValueOnce(Response.json(snapshot()))
+    vi.stubGlobal('fetch', request)
+    const view = runner('session_1')
+    view.render(); await settle(); let tree = view.render()
+    call(elements(tree, 'select')[0]!, 'onChange', { target: { value: source.inputId } }); tree = view.render()
+    const draft = 'A focused planning preference.'
+    call(elements(tree, 'textarea')[0]!, 'onChange', { target: { value: draft } }); tree = view.render()
+    call(elements(tree, 'input').find(input => input.props.type === 'checkbox')!, 'onChange', { target: { checked: true } }); tree = view.render()
+    await call(button(tree, 'Confirm and save'), 'onClick')
+    await settle(); tree = view.render()
+    expect(request).toHaveBeenCalledTimes(3)
+    expect(request.mock.calls[1]?.[1]?.method).toBe('POST')
+    expect(request.mock.calls[2]?.[1]?.method).toBeUndefined()
+    expect(elements(tree, 'textarea')[0]?.props.value).toBe(draft)
+    expect(JSON.stringify(tree)).toContain('Objective-planning memory is at capacity')
+  })
+
   it('uses the displayed version for an explicit edit and revoke, then reads both back', async () => {
     const edited = { ...instruction, text: 'Focus on remote teams.', version: '2026-10-15T10:01:00.000Z', updatedAt: '2026-10-15T10:01:00.000Z' }
     const revoked = { ...edited, enabled: false, version: '2026-10-15T10:02:00.000Z', updatedAt: '2026-10-15T10:02:00.000Z' }
