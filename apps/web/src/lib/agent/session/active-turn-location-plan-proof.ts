@@ -2,6 +2,7 @@ import { createHash } from "node:crypto"
 import { Prisma } from "@prisma/client"
 import { parseCognitiveAgendaReceipt } from "../../../components/agent-workspace/v2/cognitive-agenda-view"
 import { normalizeAgentLocationAllowlist } from "@jobcopilot/shared"
+import { readWorkbenchPinnedRootCriteria } from "../../task-graph-workbench-snapshot"
 import { exact, graphItemId, id, object, parseReceipt, sequence, stepFrom, type Row } from "../control-plane/commands/steering-capacity-history-validation"
 import type { CommandTransaction } from "../control-plane/commands/transaction"
 import type { ActiveTurnLocationAcceptance, ActiveTurnLocationScope } from "./active-turn-location-acceptance"
@@ -19,8 +20,7 @@ function snapshot(value: unknown): Row | null {
   const row = object(value)
   if (!row || !["nodes,schemaVersion", "nodes,rootSuccessCriteria,schemaVersion"].includes(Object.keys(row).sort().join(","))
     || row.schemaVersion !== "agent-harness.v2.task-graph" || !Array.isArray(row.nodes) || row.nodes.length > 11) return null
-  if (row.rootSuccessCriteria !== undefined && (!Array.isArray(row.rootSuccessCriteria) || row.rootSuccessCriteria.length > 8
-    || !row.rootSuccessCriteria.every(value => typeof value === "string" && value.trim() && value.length <= 320))) return null
+  if (Object.hasOwn(row, "rootSuccessCriteria") && !readWorkbenchPinnedRootCriteria(row)) return null
   const keys = new Set<string>(), tasks = new Set<string>(), required = ["dependsOn", "depth", "goal", "key", "successCriteria", "taskId", "templateId"]
   const allowed = [...required, "nativeDelegation", "packageRefs", "registeredScoutEnvelope", "repairOf", "verification", "verificationDisposition"]
   for (const value of row.nodes) {
@@ -110,7 +110,7 @@ function matchingCall(rows: readonly Row[], reconciliation: Reconcile, scope: Ac
   const matches = rows.filter(row => {
     const payload = object(row.payload), content = object(row.itemContent), input = object(content?.input)
     const callId = payload?.toolCallId, expectedTool = receipt.decision === "keep" ? "agent.reconcile" : "agent.plan"
-    return row.stepId === receipt.stepId && row.taskId === scope.rootTaskId && row.itemTaskId === scope.rootTaskId
+    return row.stepId === receipt.stepId && row.itemTaskId === scope.rootTaskId
       && row.itemType === "tool_call" && row.eventType === "tool_call.started" && row.actor === "orchestrator"
       && row.eventTaskId === scope.rootTaskId && row.correlationId === callId && id(callId)
       && row.idempotencyKey === `turn:${scope.turnId}:event:tool-started:${callId}`

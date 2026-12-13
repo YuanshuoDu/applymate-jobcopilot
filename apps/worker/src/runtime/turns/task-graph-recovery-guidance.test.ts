@@ -220,6 +220,67 @@ describe("TaskGraph recovery guidance", () => {
     expect(noWait).not.toContain("agent.plan may evaluate")
   })
 
+
+  it("restores a missing-receipt hint only for a current original check without an existing repair", () => {
+    const feedback = FEEDBACK.replace("verification_report", "repair_receipt")
+    const currentRepair = repairNode("queued")
+    const completeRepair: TaskGraphCurrentNode = {
+      ...currentRepair, status: "completed", readiness: "terminal", verificationReport: report("passed"),
+      repairReceipt: { schemaVersion: "agent-harness.v2.task-graph-repair-receipt.v1", graphRootTaskId: ROOT_ID,
+        targetNodeKey: "research", targetTaskId: "child-private", criterionIds: ["candidate-count"],
+        repairNodeKey: currentRepair.key, repairTaskId: currentRepair.taskId, verifierVersion: TASK_GRAPH_VERIFIER_VERSION,
+        evidenceDigest: digest },
+    }
+    const earlierCheck = { id: "earlier-evidence", check: CHECK.criteria[0]!.check }
+    const earlierFailure = { ...report("failed").criteria[0]!, criterionId: earlierCheck.id }
+    const original: TaskGraphCurrentNode = {
+      ...sourceNode(), verificationCriterionIds: ["candidate-count", earlierCheck.id],
+      verification: { ...CHECK, criteria: [...CHECK.criteria, earlierCheck] },
+      verificationReport: { ...report("failed"), criteria: [...report("failed").criteria, earlierFailure] },
+    }
+    const siblingRepair: TaskGraphCurrentNode = {
+      ...completeRepair, key: "sibling-repair", taskId: "sibling-task",
+      verificationCriterionIds: [earlierCheck.id], verification: { ...CHECK, criteria: [earlierCheck] },
+      verificationReport: { ...report("passed"), criteria: [{ ...report("passed").criteria[0]!, criterionId: earlierCheck.id }] },
+      repairOf: { ...completeRepair.repairOf!, criterionIds: [earlierCheck.id] },
+      repairReceipt: { ...completeRepair.repairReceipt!, criterionIds: [earlierCheck.id], repairNodeKey: "sibling-repair", repairTaskId: "sibling-task" },
+    }
+    const matching = contextFor({ feedback, nodes: [original, siblingRepair] })
+    const resumed = buildTaskGraphRecoveryInstruction(matching, RECOVERY_TOOLS, ROOT_ID, true)
+    expect(resumed).not.toBeNull()
+    expect(resumed).toEqual(buildTaskGraphRecoveryInstruction(matching, RECOVERY_TOOLS, ROOT_ID))
+    expect(buildTaskGraphRecoveryInstruction(contextFor({ feedback }), RECOVERY_TOOLS, ROOT_ID, true)).toBeNull()
+    for (const existing of [currentRepair, completeRepair]) {
+      const context = contextFor({ feedback, nodes: [original, siblingRepair, existing] })
+      expect(buildTaskGraphRecoveryInstruction(context, RECOVERY_TOOLS, ROOT_ID, true)).toBeNull()
+    }
+    expect(guidance([original, siblingRepair, currentRepair], RECOVERY_TOOLS, feedback)).toContain("Use the visible agent.wait")
+  })
+
+  it.each(["invalid_receipt", "invalid_report", "missing_receipt", "unavailable"] as const)(
+    "offers inspection or the exact active wait without new repairs when receipt evidence is %s",
+    state => {
+      const current = sourceNode()
+      const other = unresolvedSource(2)
+      const activeRepair = repairNode("queued")
+      const extra = "nodeOrdinal=2 criterionOrdinal=1 status=failed reasonCode=criterion_not_met"
+      const feedback = `${FEEDBACK_LEAD} issue=repair_receipt nodeOrdinal=1 criterionOrdinal=1 status=failed reasonCode=criterion_not_met repair=${state} ${extra} repair=missing`
+      const text = guidance([current, other, activeRepair], RECOVERY_TOOLS, feedback)
+      expect(text).toContain("Inspect the current repair reports and receipts")
+      expect(text).toContain("Use the visible agent.wait")
+      expect(text).not.toContain("agent.plan may evaluate")
+    },
+  )
+
+  it("suppresses new repair suggestions across a denial with duplicate exact attempts", () => {
+    const secondRepair = { ...repairNode("failed"), key: "another-repair", taskId: "another-repair-task" }
+    const extra = "nodeOrdinal=2 criterionOrdinal=1 status=failed reasonCode=criterion_not_met repair=missing"
+    const feedback = FEEDBACK.replace("verification_report", "repair_receipt") + " " + extra
+    const text = guidance([sourceNode(), unresolvedSource(2), repairNode("failed"), secondRepair], RECOVERY_TOOLS, feedback)
+    expect(text).toContain("ambiguous matching repair attempts")
+    expect(text).not.toContain("agent.plan may evaluate")
+  })
+
   it("treats a terminal repair as inspectable and preserves the first-repair reserve", () => {
     const terminal = guidance([sourceNode(), repairNode("failed")], undefined, FEEDBACK.replace("repair=missing", "repair=rejected"))
     expect(terminal).toContain("matching repair is terminal")

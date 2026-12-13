@@ -59,6 +59,11 @@ describe("canonical agenda resume fencing", () => {
     const current = fixture({ events: [previousAgenda, closed, agendaFor(successor, "15")], ordinary: false })
     await expect(current.validate()).resolves.toBe("current")
     expect(current.queries).not.toHaveBeenCalled()
+    // The existing classification is not the separately fenced same-Step authorization.
+    const alreadyStarted = fixture({ events: [previousAgenda, closed, agendaFor(successor, "15"),
+      proofEvent("model.started", `model-started:${successor.id}`, successor.id, "16", {})] })
+    await expect(alreadyStarted.validate()).resolves.toBe("current")
+    expect(alreadyStarted.queries).not.toHaveBeenCalled()
 
     const drift = fixture({ events: [previousAgenda, closed, agendaFor(successor, "15", "15")] })
     await expect(drift.validate()).rejects.toThrow("cognitive_agenda_resume_fence_invalid")
@@ -71,8 +76,13 @@ describe("canonical agenda resume fencing", () => {
     expect(exact.queries).toHaveBeenCalledTimes(2)
     const [stepProof, inputProof] = exact.queries.mock.calls
     expect(stepProof?.[0]).toContain('(other."taskId" IS NULL OR other."taskId" = $3)')
+    expect(stepProof?.[0]).toContain('(other."ordinal" >= $10 OR other."status" = \'streaming\')')
+    expect(stepProof?.[0]).toContain('other."sessionId" = $1 AND other."turnId" = $2')
+    expect(stepProof?.[0]).toContain('other."id" NOT IN ($4, $11)')
     expect(stepProof?.[0]).toContain('later."correlationId" = $4')
     expect(stepProof?.[0]).toContain('later."payload"->>\'stepId\' = $4')
+    expect(stepProof?.[0]).toContain('later."payload"->\'payload\'->>\'stepId\' = $4')
+    expect(stepProof?.[0]).toContain('later."idempotencyKey" = \'turn:\' || $2 || \':event:model-started:\' || $4')
     expect(stepProof?.[0]).toContain('item."stepId" = $4')
     expect(stepProof?.[0]).toContain('wait."stepId" = $4')
     expect(stepProof?.[0]).toContain('accepted."id" = later."causationId"')
@@ -84,6 +94,44 @@ describe("canonical agenda resume fencing", () => {
     expect(inputProof?.[0]).toContain('accepted."idempotencyKey" = \'agent-command:\' || input."clientMessageId"')
     expect(inputProof?.[0]).toContain('message."content"->\'parts\' = input."content"')
     expect(inputProof?.[1]).toEqual([scope.sessionId, scope.turnId, scope.userId, successor.id, successor.consumedInputIds, 2])
+  })
+
+  it.each([scope.rootTaskId, null])("rejects an older streaming Root Step for task %s", async taskId => {
+    const stale = { ...prior, id: "stale-root-step", ordinal: 1, taskId, status: "streaming" }
+    const observed = fixture({ steps: [stale, prior, successor] })
+    await expect(observed.validate()).rejects.toThrow("cognitive_agenda_resume_fence_invalid")
+    expect(observed.queries).not.toHaveBeenCalled()
+  })
+
+  it("retains historical recovery with completed older Steps or an unrelated child Step", async () => {
+    for (const older of [{ ...prior, id: "older-done", ordinal: 1 },
+      { ...prior, id: "child-step", taskId: "child", ordinal: 1, status: "streaming" }]) {
+      await expect(fixture({ steps: [older, prior, successor] }).validate()).resolves.toBe("historical")
+    }
+  })
+
+  it("rejects a same-Turn successor model start but ignores an unrelated Turn", async () => {
+    const model = proofEvent("model.started", `model-started:${successor.id}`, successor.id, "15",
+      { taskId: scope.rootTaskId, provider: "fixture", model: "fixture" })
+    const denied = fixture({ events: [previousAgenda, closed, model] })
+    await expect(denied.validate()).rejects.toThrow("cognitive_agenda_resume_fence_invalid")
+    expect(denied.queries).not.toHaveBeenCalled()
+    for (const unrelated of [{ ...model, turnId: "different-turn" }, { ...model, sessionId: "different-session" }]) {
+      await expect(fixture({ events: [previousAgenda, closed, unrelated] }).validate()).resolves.toBe("historical")
+    }
+    await expect(fixture({ events: [previousAgenda, closed, { ...model, correlationId: prior.id,
+      idempotencyKey: `turn:${scope.turnId}:event:model-started:${prior.id}` }] }).validate()).resolves.toBe("historical")
+  })
+
+  it.each(["key", "nested"] as const)("rejects a conflicting same-Turn model start identified only by %s", async form => {
+    const model = { ...proofEvent("model.started", "unrelated", "different-step", "15", {}), taskId: "foreign-task",
+      ...(form === "key" ? { idempotencyKey: `turn:${scope.turnId}:event:model-started:${successor.id}` }
+        : { payload: { payload: { stepId: successor.id } } }) }
+    await expect(fixture({ events: [previousAgenda, closed, model] }).validate()).rejects.toThrow("cognitive_agenda_resume_fence_invalid")
+  })
+
+  it("rejects when the scoped successor query finds no eligible row", async () => {
+    await expect(fixture({ startedRows: [] }).validate()).rejects.toThrow("cognitive_agenda_resume_fence_invalid")
   })
 
   it.each([
