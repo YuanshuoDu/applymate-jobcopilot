@@ -1,16 +1,8 @@
 import type pg from "pg"
 
 import type { AgentTreeManager } from "../runtime/subagents/manager.js"
-import type {
-  createSubagentQueue,
-  startSubagentRecoveryScanner,
-  SubagentExecutor,
-  SubagentQueueLike,
-} from "./subagent-queue.js"
-import type {
-  createTurnQueue,
-  TurnExecutor,
-} from "../runtime/turns/turn-queue.js"
+import type { createSubagentQueue, startSubagentRecoveryScanner, SubagentExecutor, SubagentQueueLike } from "./subagent-queue.js"
+import type { createTurnQueue, TurnExecutor } from "../runtime/turns/turn-queue.js"
 import type { startTurnRecoveryScanner, TurnDispatchQueue } from "../runtime/turns/recovery-scanner.js"
 import type { RootAbortControllerRegistry } from "../runtime/interrupt/registry.js"
 import type { TerminalLocatorOptIn } from "../runtime/turns/turn-engine-terminal-history.js"

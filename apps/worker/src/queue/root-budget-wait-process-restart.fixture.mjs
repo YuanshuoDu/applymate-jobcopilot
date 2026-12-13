@@ -7,7 +7,7 @@ import { TASK_GRAPH_TEMPLATES } from "../runtime/subagents/task-graph-template-d
 import { postgresRootBudgetWaitScanCapability, startRootBudgetWaitResolver } from "../runtime/subagents/root-budget-wait-resolver-scheduler.ts"
 import { startProductionAgentRuntime as startProductionAgentRuntimeHelper } from "./production-bootstrap.ts"
 import { startProductionWorkerRuntime } from "./production-worker-runtime.ts"
-import { assertRootWaitContext, createProcessFixtureIO, fixtureModelAdapter } from "./root-budget-wait-process-restart.fixture-support.mjs"
+import { assertRootWaitContext, createProcessFixtureIO, createRootBudgetWaitChildFixture, fixtureModelAdapter } from "./root-budget-wait-process-restart.fixture-support.mjs"
 
 const [, , mode, rawIds] = process.argv
 const ids = JSON.parse(rawIds)
@@ -31,21 +31,11 @@ async function startFixtureRuntime(workerId, productionFlags, runtimeOptions, bo
   }, {
     createOptionalProductionChildExecutor({ enabled, ...childOptions }) {
       if (!enabled) return undefined
+      const childFixture = createRootBudgetWaitChildFixture(ids, say)
       return createProductionChildExecutor({
         ...childOptions,
         authorizeUsage,
-        modelRuntimeFactory: () => fixtureModelAdapter("root-budget-child-fixture-model", async function* () {
-          say("CHILD_MODEL_REQUEST 1")
-          yield { type: "text_delta", text: JSON.stringify({
-            schemaVersion: "agent-harness.v2.subagent.result",
-            role: "scout",
-            status: "completed",
-            candidates: [],
-            evidence: [],
-            summary: "Deterministic empty scout result.",
-          }) }
-          yield { type: "completed", finishReason: "stop" }
-        }),
+        ...childFixture,
       })
     },
     createCanonicalTurnRuntime(runtimePool, productionOptions) {
@@ -133,21 +123,18 @@ async function workerOne() {
         adapter: fixtureModelAdapter("root-budget-worker-one-model", async function* (request) {
           modelCalls += 1
           say(`ROOT_PLAN_MODEL_REQUEST ${modelCalls}`)
-          if (modelCalls > 2) throw new Error("root_budget_worker_one_unexpected_model_request")
+          if (modelCalls > 1) throw new Error("root_budget_worker_one_unexpected_model_request")
           if (modelCalls === 1) {
             const names = request.tools.flatMap(tool => typeof tool?.name === "string" ? [tool.name] : [])
             if (!names.includes("agent.plan")) throw new Error("root_budget_plan_tool_unavailable")
-            yield {
-              type: "tool_call_completed", callId, name: "agent.plan",
+            yield { type: "tool_call_completed", callId, name: "agent.plan",
               arguments: { expectedRevision: 0, nodes: [{ key: "restart-child", templateId: "scout",
-                goal: "Produce a deterministic child result", successCriteria: ["Persist the child result"], dependsOn: [] }] },
+                goal: "Produce a deterministic child result", successCriteria: ["Persist the child result"], dependsOn: [],
+                verification: { schemaVersion: "agent-harness.v2.task-graph-verification.v1", role: "scout", criteria: [{ id: "candidate-count", check: { kind: "candidate_count_gte", minimum: 1 } }] } }] },
             }
             yield { type: "completed", finishReason: "tool_calls" }
             return
           }
-          if (modelCalls !== 2) throw new Error("root_budget_worker_one_unexpected_model_request")
-          yield { type: "text_delta", text: "The child plan is durably accepted." }
-          yield { type: "completed", finishReason: "stop" }
         }),
         registry: {}, candidates: [],
       }

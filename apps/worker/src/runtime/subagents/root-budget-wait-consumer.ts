@@ -177,7 +177,7 @@ async function validateWait(client: Queryable, wait: Row, input: RootBudgetWaitC
   const status = wait.status
   if (typeof status !== "string" || !ROOT_BUDGET_WAIT_STATUSES.includes(status as RootBudgetWaitStatus)
     || wait.userId !== lease.userId || wait.sessionId !== lease.sessionId || wait.turnId !== lease.turnId || wait.rootTaskId !== rootTaskId
-    || wait.protocolVersion !== ROOT_BUDGET_WAIT_PROTOCOL_V1 || !text(wait.id) || !text(wait.stepId)) invalid("wait_scope_invalid")
+    || wait.protocolVersion !== 1 || !text(wait.id) || !text(wait.stepId)) invalid("wait_scope_invalid")
   if (boundReplay) validateRootBudgetWaitAnchor(wait, lease, rootTaskId)
   else await validateRootBudgetWaitAnchorReceipt(client, wait, lease, rootTaskId)
   const bound = wait.boundWaitId === wait.id

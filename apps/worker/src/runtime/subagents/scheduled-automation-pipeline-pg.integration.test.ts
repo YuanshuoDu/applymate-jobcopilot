@@ -86,7 +86,11 @@ const scheduledPipelineRoutePath: string = "@/app/api/internal/agent-runtime/sch
 const SCHEDULED_PREPARE_DIAGNOSTIC_PHASES = [
   "fixture_setup", "analyze_evidence", "continuation_queue", "continuation_worker_first_attempt",
   "continuation_worker_restart", "prepare_choice_admission", "prepare_choice_wait", "prepare_turn_resume",
-  "prepare_task_admission", "prepare_queue_dispatch", "prepare_worker_start", "prepare_model_tool_call",
+  "prepare_task_admission", "prepare_wait_resumed", "prepare_scheduled_append", "prepare_schedule_receipt",
+  "prepare_current_graph_read", "prepare_schedule_command", "prepare_dependency_wait", "prepare_ready_verification",
+  "prepare_task_binding", "prepare_graph_binding", "prepare_binding_receipt", "prepare_choice_readback",
+  "prepare_dispatch_outbox", "prepare_negative_replay", "prepare_child_runtime_setup",
+  "prepare_queue_dispatch", "prepare_worker_start", "prepare_model_tool_call",
   "prepare_model_tool_result", "prepare_model_material", "prepare_model_cancel_wait", "prepare_completion_event",
   "prepare_terminal_readback", "prepare_graph_completion", "prepare_replay", "cleanup",
 ] as const
@@ -106,6 +110,15 @@ type ScheduledPrepareDiagnostic = {
   readSnapshot?: () => Promise<Record<string, unknown>>
 }
 let activeScheduledPrepareDiagnostic: ScheduledPrepareDiagnostic | undefined
+type ScheduledPrepareChildModules = {
+  childRuntime: typeof import("./production-child-runtime.js")
+  childStore: typeof import("./pg-store.js")
+  childManager: typeof import("./manager.js")
+  childRunner: typeof import("../../queue/subagent-pause-dispatch.js")
+  childQueue: typeof import("../../queue/subagent-queue.js")
+  dispatchIdentity: typeof import("./dispatch-identity.js")
+}
+let scheduledPrepareChildModules: ScheduledPrepareChildModules | undefined
 
 afterEach(async () => {
   const diagnostic = activeScheduledPrepareDiagnostic
@@ -143,6 +156,8 @@ it("projects scheduled Prepare failure diagnostics through closed enums and boun
   })
   expect(JSON.stringify(projected)).not.toContain("private-user-id")
   expect(JSON.stringify(projected)).not.toContain("private error text")
+  expect(projectScheduledPrepareDiagnostic({ scenario: "eligible_job", phase: "prepare_scheduled_append" }))
+    .toMatchObject({ scenario: "eligible_job", phase: "prepare_scheduled_append" })
   expect(projectScheduledPrepareDiagnostic({ scenario: "private-user-id", phase: "private error text",
     continuation: { queue: "private error text", processorEntries: 100_000 }, model: { stage: "private error text" } }))
     .toMatchObject({ scenario: "unknown", phase: "unknown", continuation: { queue: "unknown", queueSource: "unknown", processorEntries: 999 },
@@ -260,9 +275,10 @@ async function readScheduledPrepareDiagnosticSnapshot(input: {
   }
   const taskRow = task?.rows[0]
   return {
-    continuation: { queue: input.diagnostic.continuation.queue,
+    continuation: { ...input.diagnostic.continuation, queue: input.diagnostic.continuation.queue,
       queueSource: input.diagnostic.continuation.queue === "not_reached" ? "unavailable" : "fixture_observed" },
     prepare: {
+      ...input.diagnostic.prepare,
       queue: input.diagnostic.prepare.queue,
       queueSource: input.diagnostic.prepare.queue === "not_reached" ? "unavailable" : "fixture_observed",
       task: { probe: !input.prepareTaskId ? "not_reached" : task === undefined ? "unavailable" : "available",
@@ -286,7 +302,16 @@ describeWithServices("scheduled automation TaskGraph continuation on disposable 
     const prismaUrl = new URL(databaseUrl!)
     prismaUrl.searchParams.set("application_name", prismaApplicationName)
     process.env.DATABASE_URL = prismaUrl.toString()
-  })
+    // Load the overlapping Worker module graph once outside each 5s scenario; parallel Vite imports can stall.
+    scheduledPrepareChildModules = {
+      childRuntime: await import("./production-child-runtime.js"),
+      childStore: await import("./pg-store.js"),
+      childManager: await import("./manager.js"),
+      childRunner: await import("../../queue/subagent-pause-dispatch.js"),
+      childQueue: await import("../../queue/subagent-queue.js"),
+      dispatchIdentity: await import("./dispatch-identity.js"),
+    }
+  }, 30_000)
 
   it("loads the Web route through the Worker Vitest alias", async () => {
     const route = await vi.importActual<{ POST(request: Request): Promise<Response> }>(scheduledPipelineRoutePath)
@@ -1457,9 +1482,28 @@ describeWithServices("scheduled automation TaskGraph continuation on disposable 
       const restartedCommand = createPgTaskGraphCommandPort(pool as unknown as PgSubagentPool)
       const appendRestartedPrepare = restartedCommand.appendScheduledPrepare
       if (!appendRestartedPrepare) throw new Error("Restarted PG command port omitted scheduled Prepare")
+      const diagnosticCommandPort = {
+        ...restartedCommand,
+        async readCurrent(...args: Parameters<typeof restartedCommand.readCurrent>) {
+          markPhase("prepare_current_graph_read")
+          return restartedCommand.readCurrent(...args)
+        },
+        async appendScheduledPrepare(...args: Parameters<typeof appendRestartedPrepare>) {
+          markPhase("prepare_schedule_command")
+          return appendRestartedPrepare(...args)
+        },
+      }
+      const diagnosticWaitPort = {
+        ...durableWait,
+        async wait(...args: Parameters<typeof durableWait.wait>) {
+          markPhase("prepare_dependency_wait")
+          return durableWait.wait(...args)
+        },
+      }
       const restartedContinuation = createScheduledAutomationPrepareContinuation({
-        commandPort: restartedCommand, waitPort: durableWait,
+        commandPort: diagnosticCommandPort, waitPort: diagnosticWaitPort,
         async verifyReadyPrepare({ scope: verifyScope, prepareTaskId: verifyTaskId }) {
+          markPhase("prepare_ready_verification")
           const graph = await loadTaskGraph(pool!, verifyScope, false)
           const current = currentTaskGraph(graph)
           const task = graph.tasks.get(verifyTaskId)
@@ -1478,21 +1522,26 @@ describeWithServices("scheduled automation TaskGraph continuation on disposable 
       markPhase("prepare_task_admission")
       const resumedPrepare = await restartedContinuation(continuationInput)
       expect(resumedPrepare).toMatchObject({ status: "waiting_for_dependency" })
+      markPhase("prepare_wait_resumed")
+      markPhase("prepare_scheduled_append")
       const scheduledReceipt = await appendRestartedPrepare(reboundPrepareInput)
       expect(scheduledReceipt).toMatchObject({ status: "duplicate", revision: 3,
         nodes: [{ key: "prepare", status: "queued" }], readyTaskIds: [expect.any(String)],
         choice: { required: true, status: "answered", waitId: expectedChoiceWaitId } })
       const prepareTaskId = scheduledReceipt.nodes[0]!.taskId
       prepareTaskIdForCleanup = prepareTaskId
+      markPhase("prepare_schedule_receipt")
       const preparedTask = await pool!.query<{ rootTaskId: string; parentTaskId: string; status: string; role: string; taskType: string; allowedActions: string[] }>(
         `SELECT "rootTaskId", "parentTaskId", "status", "role", "taskType", "allowedActions" FROM "sub_agent_tasks" WHERE "id" = $1`, [prepareTaskId])
       expect(preparedTask.rows[0]).toMatchObject({ rootTaskId: value.rootTaskId, parentTaskId: value.rootTaskId,
         status: "queued", role: TASK_GRAPH_TEMPLATES.prepare.role, taskType: TASK_GRAPH_TEMPLATES.prepare.taskType,
         allowedActions: [...TASK_GRAPH_TEMPLATES.prepare.allowedActions] })
+      markPhase("prepare_task_binding")
       const storedGraph = await pool!.query<{ revision: number; content: Record<string, unknown> }>(
         `SELECT "revision", "content" FROM "agent_items" WHERE "id" = $1`, [taskGraphItemId(value.rootTaskId)])
       expect(storedGraph.rows[0]).toMatchObject({ revision: 3, content: { rootSuccessCriteria: snapshot.rootSuccessCriteria } })
       expect((storedGraph.rows[0]!.content.nodes as Array<{ key: string; taskId: string }>)[2]).toMatchObject({ key: "prepare", taskId: prepareTaskId })
+      markPhase("prepare_graph_binding")
 
       const privateReceipts = await pool!.query<{ id: string; itemId: string | null; taskId: string | null; actor: string; payload: Record<string, unknown> }>(
         `SELECT "id", "itemId", "taskId", "actor", "payload" FROM "agent_events"
@@ -1508,24 +1557,27 @@ describeWithServices("scheduled automation TaskGraph continuation on disposable 
       expect(persistedContinuationKey).not.toBe(continuationKey)
       expect(privateReceipt.payload).toMatchObject({ continuationKey: persistedContinuationKey, analyzeGraphRevision: 2, prepareScheduleRevision: 3,
         owner: { turnLeaseOwnerId: resumedLease.ownerId, turnLeaseVersion: resumedLease.leaseVersion } })
+      markPhase("prepare_binding_receipt")
       await expect(questionStore.readScheduledPrepareChoice({ owner: resumedTurnExecutionOwner, receipt: privateReceipt.payload, now: new Date() }))
         .resolves.toMatchObject({ status: "answered", waitId: expectedChoiceWaitId, itemId: choiceWait.itemId, answer: "keep_resume" })
       await expect(questionStore.readScheduledPrepareChoice({ owner: turnExecutionOwner, receipt: privateReceipt.payload, now: new Date() }))
         .rejects.toMatchObject({ code: "question_not_current" })
+      markPhase("prepare_choice_readback")
       const receiptOutbox = await pool!.query(`SELECT "id" FROM "agent_outbox" WHERE "idempotencyKey" = $1 OR "payload"->>'eventId' = $2`,
         [`agent-event:${privateReceipt.id}`, privateReceipt.id])
       expect(receiptOutbox.rows).toHaveLength(0)
       const dispatch = await pool!.query(`SELECT "id" FROM "agent_outbox" WHERE "topic" = 'agent.subagent.dispatch' AND "idempotencyKey" = $1`,
         [`subagent-dispatch:${prepareTaskId}`])
       expect(dispatch.rows).toHaveLength(1)
+      markPhase("prepare_dispatch_outbox")
+      markPhase("prepare_negative_replay")
       await expect(appendRestartedPrepare({ ...reboundPrepareInput,
         handoff: { ...reboundPrepareInput.handoff, checkpointDigest: "f".repeat(64) } }))
         .rejects.toMatchObject({ code: "scheduled_prepare_graph_mismatch" })
 
-      const [childRuntime, childStore, childManager, childRunner, childQueue, dispatchIdentity] = await Promise.all([
-        import("./production-child-runtime.js"), import("./pg-store.js"), import("./manager.js"),
-        import("../../queue/subagent-pause-dispatch.js"), import("../../queue/subagent-queue.js"), import("./dispatch-identity.js"),
-      ])
+      markPhase("prepare_child_runtime_setup")
+      if (!scheduledPrepareChildModules) throw new Error("Scheduled Prepare worker modules were not initialized")
+      const { childRuntime, childStore, childManager, childRunner, childQueue, dispatchIdentity } = scheduledPrepareChildModules
       const profile: ModelAdapter["profile"] = {
         provider: "fixture", model: "scheduled-prepare-integration", nativeTools: true, structuredOutput: true, streaming: true,
         continuationCursor: false, supportsParallelTools: false, supportsStreamingToolArgs: false, supportsReasoningSummary: false,
