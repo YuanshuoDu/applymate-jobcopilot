@@ -2,10 +2,11 @@ import { describe, expect, it, vi } from "vitest"
 import type { HarnessModelRequest, ModelAdapter, ModelStreamEvent } from "@jobcopilot/agent-model"
 import { estimateSharedAiCost } from "@jobcopilot/shared"
 import { createHarnessModelRuntime, type HarnessFetch } from "../harness-model.js"
+import { bindModelUsageSettingsVersion } from "../model-usage-settings-version.js"
 
 import { createUsageAwareModelAdapter as createUsageAwareModelAdapterImpl } from "./usage-aware-model.js"
 import { ContextEstimateExceededError } from "./model-request-admission.js"
-import type { WorkerUsageAuthorization, WorkerUsageSettlementInput } from "../../queue/ai-usage-bridge.js"
+import { createWorkerUsageAuthorizer, type WorkerUsageAuthorization, type WorkerUsageSettlementInput } from "../../queue/ai-usage-bridge.js"
 import type { ExecutionOwnerFence } from "../execution-owner.js"
 import type { TreeBudgetReservation, TreeBudgetReservationStore } from "../subagents/tree-budget-types.js"
 
@@ -119,13 +120,30 @@ describe("usage-aware model owner seam", () => {
     const fixture = store()
     const authorize = vi.fn(async () => ({ start: async () => null, settle: vi.fn(async () => undefined) }))
     const events: ModelStreamEvent[] = []
-    for await (const event of createUsageAwareModelAdapter(adapter(), { owner, authorize, treeBudget: fixture.store }).stream(request)) events.push(event)
+    const selected = bindModelUsageSettingsVersion(adapter(), {
+      settingsVersion: "739",
+    })
+    for await (const event of createUsageAwareModelAdapter(selected, { owner, authorize, treeBudget: fixture.store }).stream(request)) events.push(event)
     expect(events).toHaveLength(2)
     expect(authorize).toHaveBeenCalledWith(expect.objectContaining({
       executionOwner: { kind: "task", taskId: "child-1", rootTaskId: "root-1", ownerId: "worker-1", attemptCount: 2 },
-      attemptId: "route-1",
+      attemptId: "route-1", modelSettingsVersion: "739",
     }))
     expect(fixture.statuses).toEqual(["consumed"])
+  })
+
+  it("preserves a version conflict through the Child provider wrapper without invoking the provider", async () => {
+    const fixture = store()
+    const providerFetch = vi.fn<HarnessFetch>()
+    const selected = bindModelUsageSettingsVersion(harnessRuntime(providerFetch, [100_000]).adapter, { settingsVersion: "739" })
+    const fetch = vi.fn().mockResolvedValueOnce(Response.json({ code: "model_settings_version_conflict" }, { status: 409 }))
+    const authorize = createWorkerUsageAuthorizer({ endpointUrl: "https://applymate.example/usage", secret: "fixture", fetch })
+    const model = createUsageAwareModelAdapter(selected, { owner, authorize, treeBudget: fixture.store })
+    await expect((async () => { for await (const _event of model.stream(request)) return undefined })())
+      .rejects.toMatchObject({ code: "model_settings_version_conflict" })
+    expect(providerFetch).not.toHaveBeenCalled()
+    expect(fetch).toHaveBeenCalledOnce()
+    expect(fixture.statuses).toEqual(["released"])
   })
 
   it("releases a tree reservation when account admission is denied", async () => {

@@ -3,6 +3,7 @@ import type { ModelAdapter } from "@jobcopilot/agent-model"
 import type { AiConfig, WorkerAgentAiRoute } from "@jobcopilot/shared/llm"
 import type { HarnessModelRuntime, HarnessModelRuntimeOptions } from "./harness-model.js"
 import { bindProductionModelFactories, createCanonicalAgentModelRouting } from "./canonical-agent-model-routing.js"
+import { modelUsageSettingsVersionInput } from "./model-usage-settings-version.js"
 
 type ChildOptions = Parameters<typeof import("./subagents/production-child-runtime.js").createOptionalProductionChildExecutor>[0]
 type CanonicalFactory = typeof import("./canonical-turn-runtime.js").createCanonicalTurnRuntime
@@ -12,7 +13,7 @@ const agentConfig: AiConfig = { provider: "anthropic", model: "agent-model", api
 const autoApplyConfig: AiConfig = { provider: "openai", model: "auto-apply-model", apiKey: "fixture-auto-key", apiBase: "https://openai.fixture/v1", credentialSource: "platform" }
 
 function fixture() {
-  const loadAgentRoute = vi.fn(async (): Promise<WorkerAgentAiRoute> => ({ source: "agent", config: agentConfig }))
+  const loadAgentRoute = vi.fn(async (): Promise<WorkerAgentAiRoute> => ({ source: "agent", config: agentConfig, settingsVersion: "739" }))
   const loadAutoApplyRoute = vi.fn(async (): Promise<AiConfig> => autoApplyConfig)
   const createRuntime = vi.fn((options: HarnessModelRuntimeOptions) => {
     const config = options.primary!
@@ -25,7 +26,9 @@ function fixture() {
 describe("canonical Agent model routing", () => {
   it("binds the explicit Agent route to the root runtime without fallback candidates", async () => {
     const { routing, loadAgentRoute, createRuntime } = fixture()
-    await routing.createRootRuntime({ userId: "user-1", state: { modelProfileSnapshot: {} } })
+    const selected = await routing.createRootRuntime({ userId: "user-1", state: { modelProfileSnapshot: {} } })
+    expect(modelUsageSettingsVersionInput(selected.adapter)).toEqual({ modelSettingsVersion: "739" })
+    expect(selected.adapter.profile).not.toHaveProperty("modelSettingsVersion")
 
     expect(loadAgentRoute).toHaveBeenCalledWith("user-1")
     expect(createRuntime).toHaveBeenCalledWith({ primary: agentConfig, fallbacks: [], allowEnvironmentFallbacks: false })
@@ -34,12 +37,23 @@ describe("canonical Agent model routing", () => {
   it("keeps the legacy route when the Agent route resolver reports no override", async () => {
     const legacyConfig: AiConfig = { ...autoApplyConfig, model: "legacy-selected-model" }
     const { routing, loadAgentRoute, createRuntime } = fixture()
-    loadAgentRoute.mockResolvedValue({ source: "legacy", config: legacyConfig })
+    loadAgentRoute.mockResolvedValue({ source: "legacy", config: legacyConfig, settingsVersion: "740" })
 
-    await routing.createRootRuntime({ userId: "user-1", state: {
+    const selected = await routing.createRootRuntime({ userId: "user-1", state: {
       modelProfileSnapshot: { provider: "openai", model: "different-route-snapshot" },
     } })
     expect(createRuntime.mock.calls[0][0].primary).toEqual(legacyConfig)
+    expect(modelUsageSettingsVersionInput(selected.adapter)).toEqual({ modelSettingsVersion: "740" })
+  })
+
+  it.each(["agent", "legacy"] as const)("fails closed when a canonical %s route has no version", async source => {
+    const { routing, loadAgentRoute } = fixture()
+    loadAgentRoute.mockResolvedValue({ source, config: agentConfig })
+    await expect(routing.createRootRuntime({ userId: "user-1", state: { modelProfileSnapshot: {} } }))
+      .rejects.toThrow("model_settings_version_unavailable")
+    await expect(routing.createChildAdapter({ task: {
+      userId: "user-1", role: "analyst", taskType: "objective_analyst", modelProfileSnapshot: {},
+    } })).rejects.toThrow("model_settings_version_unavailable")
   })
 
   it("preserves a same-provider pinned model with its route endpoint and credential", async () => {
@@ -50,16 +64,18 @@ describe("canonical Agent model routing", () => {
     } })
 
     expect(adapter.profile.model).toBe("pinned-agent-model")
+    expect(modelUsageSettingsVersionInput(adapter)).toEqual({ modelSettingsVersion: "739" })
     expect(createRuntime.mock.calls[0][0].primary).toEqual({ ...agentConfig, model: "pinned-agent-model" })
     expect(createRuntime.mock.calls[0][0]).toMatchObject({ fallbacks: [], allowEnvironmentFallbacks: false })
   })
 
   it("keeps scheduled Prepare on its exact AutoApply route", async () => {
     const { routing, loadAgentRoute, loadAutoApplyRoute, createRuntime } = fixture()
-    await routing.createChildAdapter({ task: {
+    const adapter = await routing.createChildAdapter({ task: {
       userId: "user-1", role: "prepare", taskType: "scheduled_application_prepare",
       modelProfileSnapshot: { provider: "openai", model: "pinned-auto-model" },
     } })
+    expect(modelUsageSettingsVersionInput(adapter)).toEqual({})
 
     expect(loadAgentRoute).not.toHaveBeenCalled()
     expect(loadAutoApplyRoute).toHaveBeenCalledWith("user-1")

@@ -16,7 +16,7 @@ type ModelRow =
   | { kind: "turn"; snapshot: unknown }
   | { kind: "task"; role: unknown; taskType: unknown; snapshot: unknown }
 
-function verify(row: ModelRow, provider: string, model: string) {
+function verify(row: ModelRow, provider: string, model: string, version: string | null = "739") {
   const scope: RootUsageScope = {
     userId: "owner", sessionId: "session", turnId: "turn", rootTaskId: "root", stepId: "step",
     taskId: row.kind === "task" ? "child" : "root", attempt: 2, budgetSnapshot: {}, outputTokenReservationVersion: null,
@@ -34,37 +34,42 @@ function verify(row: ModelRow, provider: string, model: string) {
       return [{ role: row.role, taskType: row.taskType, modelProfileSnapshot: row.snapshot }] as T
     },
   }
-  return resolveWorkerUsageCredentialSource(tx, scope, { provider, model })
+  return resolveWorkerUsageCredentialSource(tx, scope, { provider, model, ...(version === null ? {} : { modelSettingsVersion: version }) })
 }
 
 describe("Worker usage model admission", () => {
   beforeEach(() => {
-    mocks.loadAgent.mockReset().mockResolvedValue({ source: "agent", config: agent })
+    mocks.loadAgent.mockReset().mockResolvedValue({ source: "agent", config: agent, settingsVersion: "739" })
     mocks.loadAutoApply.mockReset().mockResolvedValue(autoApply)
   })
 
   it("uses the owner Agent source even when AutoApply has the same provider and model", async () => {
     mocks.loadAutoApply.mockResolvedValue({ ...agent, credentialSource: "platform" })
-    await expect(verify({ kind: "turn", snapshot: {} }, agent.provider, agent.model)).resolves.toBe("user")
-    expect(mocks.loadAgent).toHaveBeenCalledExactlyOnceWith("owner")
+    await expect(verify({ kind: "turn", snapshot: {} }, agent.provider, agent.model)).resolves.toEqual({ credentialSource: "user", modelSettingsVersion: "739" })
+    expect(mocks.loadAgent).toHaveBeenCalledExactlyOnceWith("owner", { expectedVersion: "739" })
     expect(mocks.loadAutoApply).not.toHaveBeenCalled()
   })
 
   it("keeps legacy Root selection and binds a legacy Child hint to the same provider", async () => {
-    mocks.loadAgent.mockResolvedValue({ source: "legacy", config: autoApply })
+    mocks.loadAgent.mockResolvedValue({ source: "legacy", config: autoApply, settingsVersion: "740" })
     await expect(verify({ kind: "turn", snapshot: { provider: "anthropic", model: "ignored" } },
-      autoApply.provider, autoApply.model)).resolves.toBe("platform")
+      autoApply.provider, autoApply.model, "740")).resolves.toEqual({ credentialSource: "platform", modelSettingsVersion: "740" })
     await expect(verify({ kind: "task", role: "analyst", taskType: "objective_analyst",
-      snapshot: { model: "legacy-child-model" } }, autoApply.provider, "legacy-child-model")).resolves.toBe("platform")
+      snapshot: { model: "legacy-child-model" } }, autoApply.provider, "legacy-child-model", "740"))
+      .resolves.toEqual({ credentialSource: "platform", modelSettingsVersion: "740" })
     await expect(verify({ kind: "task", role: "analyst", taskType: "objective_analyst",
-      snapshot: { provider: "anthropic", model: "legacy-child-model" } }, "anthropic", "legacy-child-model")).resolves.toBeNull()
+      snapshot: { provider: "anthropic", model: "legacy-child-model" } }, "anthropic", "legacy-child-model", "740")).resolves.toBeNull()
+    for (const version of [null, "739"]) {
+      await expect(verify({ kind: "turn", snapshot: {} }, autoApply.provider, autoApply.model, version))
+        .resolves.toEqual({ settingsVersionConflict: true })
+    }
     expect(mocks.loadAutoApply).not.toHaveBeenCalled()
   })
 
   it("keeps AutoApply for the exact persisted scheduled Prepare child and binds its task snapshot", async () => {
     const snapshot = { provider: "minimax", model: "scheduled-model" }
     await expect(verify({ kind: "task", role: "prepare", taskType: "scheduled_application_prepare", snapshot },
-      autoApply.provider, snapshot.model)).resolves.toBe("platform")
+      autoApply.provider, snapshot.model, null)).resolves.toEqual({ credentialSource: "platform" })
     expect(mocks.loadAutoApply).toHaveBeenCalledExactlyOnceWith("owner")
     expect(mocks.loadAgent).not.toHaveBeenCalled()
   })
@@ -73,7 +78,7 @@ describe("Worker usage model admission", () => {
     { role: "prepare", taskType: "selected_job_prepare" },
     { role: "analyst", taskType: "scheduled_application_prepare" },
   ])("keeps the Agent route for a child with role $role and type $taskType", async identity => {
-    await expect(verify({ kind: "task", ...identity, snapshot: {} }, agent.provider, agent.model)).resolves.toBe("user")
+    await expect(verify({ kind: "task", ...identity, snapshot: {} }, agent.provider, agent.model)).resolves.toEqual({ credentialSource: "user", modelSettingsVersion: "739" })
     expect(mocks.loadAutoApply).not.toHaveBeenCalled()
   })
 
@@ -83,6 +88,14 @@ describe("Worker usage model admission", () => {
     expect(mocks.loadAgent).not.toHaveBeenCalled()
     await expect(verify({ kind: "turn", snapshot: { model: "pinned" } }, agent.provider, agent.model)).resolves.toBeNull()
     expect(mocks.loadAutoApply).not.toHaveBeenCalled()
+  })
+
+  it("requires a matching explicit version and ignores unverified owner-row versions", async () => {
+    await expect(verify({ kind: "turn", snapshot: {} }, agent.provider, agent.model, null))
+      .resolves.toEqual({ settingsVersionConflict: true })
+    mocks.loadAgent.mockResolvedValue({ source: "agent", config: agent, settingsVersion: "4294967296" })
+    await expect(verify({ kind: "turn", snapshot: {} }, agent.provider, agent.model, "4294967296"))
+      .resolves.toEqual({ settingsVersionConflict: true })
   })
 
   it("propagates unavailable Agent configuration without trying AutoApply", async () => {

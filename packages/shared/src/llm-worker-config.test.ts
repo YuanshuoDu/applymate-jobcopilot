@@ -45,14 +45,38 @@ describe("Worker Agent AI route selection", () => {
     mocks.query.mockResolvedValueOnce({ rows: [{ preferences: preferences({
       agent: { provider: "openai", model: "gpt-5.5", apiKey: "agent-cipher" },
       autoApply: { provider: "minimax", model: "MiniMax-M3", apiKey: "auto-cipher" },
-    }, { openai: "provider-cipher" }) }] });
+    }, { openai: "provider-cipher" }), settingsVersion: "765" }] });
 
     await expect(loadWorkerAgentAiRoute("owner-1")).resolves.toMatchObject({
-      source: "agent", config: { provider: "openai", model: "gpt-5.5", apiKey: "clear:agent-cipher", credentialSource: "user" },
+      source: "agent", settingsVersion: "765",
+      config: { provider: "openai", model: "gpt-5.5", apiKey: "clear:agent-cipher", credentialSource: "user" },
     });
     expect(mocks.query).toHaveBeenCalledTimes(1);
     expect(mocks.decryptSecret).toHaveBeenCalledTimes(1);
     expect(mocks.decryptSecret).toHaveBeenCalledWith("agent-cipher", "ai:owner-1:feature:agent");
+    expect(mocks.query).toHaveBeenCalledExactlyOnceWith(
+      'SELECT preferences, xmin::text AS "settingsVersion" FROM "User" WHERE id = $1', ["owner-1"],
+    );
+  });
+
+  it.each([
+    { agent: { provider: "openai", model: "gpt-5.5", apiKey: "agent-cipher" }, expectedVersion: "765" },
+    { agent: { provider: "openai", model: "gpt-5.5", apiKey: "agent-cipher" }, expectedVersion: undefined },
+    { agent: null, expectedVersion: "765" },
+  ])("rejects missing or stale authority before decrypting or resolving either lane", async ({ agent, expectedVersion }) => {
+    mocks.query.mockResolvedValueOnce({ rows: [{
+      preferences: preferences({ agent, autoApply: { provider: "minimax", model: "MiniMax-M3", apiKey: "auto-cipher" } }),
+      settingsVersion: "766",
+    }] });
+    await expect(loadWorkerAgentAiRoute("owner-1", { expectedVersion })).rejects.toThrow("model_settings_version_conflict");
+    expect(mocks.decryptSecret).not.toHaveBeenCalled();
+    expect(mocks.query).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses to infer legacy through an unreadable owner row", async () => {
+    mocks.query.mockResolvedValueOnce({ rows: [] });
+    await expect(loadWorkerAgentAiRoute("owner-1")).rejects.toThrow("AI Agent owner settings are unavailable");
+    expect(mocks.query).toHaveBeenCalledTimes(1);
   });
 
   it("uses the owner's provider key before the same-provider platform key", async () => {
