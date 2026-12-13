@@ -385,7 +385,7 @@ describePg("durable Wait create capability on the migrated PostgreSQL schema", (
       const nextSequence = BigInt(sequence.rows[0]?.value ?? "0")
       const payload = JSON.stringify({ kind: "proposal", content: {} })
       const insertEvent = async (id: string, sessionId: string, turnId: string, itemId: string | null, taskId: string | null,
-        eventSequence: string, type = "item.delta", actor = "assistant", eventPayload = payload,
+        eventSequence: string, type = "item.delta", actor = "orchestrator", eventPayload = payload,
         eventCorrelationId = `wait-gate-probe-${id}`, eventIdempotencyKey = `wait-gate-probe:${id}`) => admin!.query(`INSERT INTO "agent_events"
         ("id","sessionId","turnId","itemId","taskId","sequence","type","actor","correlationId","causationId","idempotencyKey","payload")
         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,NULL,$10,$11::jsonb)`,
