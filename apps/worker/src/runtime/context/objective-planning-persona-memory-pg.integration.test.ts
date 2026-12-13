@@ -10,6 +10,7 @@ import {
   OBJECTIVE_PLANNING_PERSONA_OVERFLOW_EVENT, OBJECTIVE_PLANNING_PERSONA_SNAPSHOT_EVENT,
   loadOrCreateObjectivePlanningPersonaSnapshot, type ObjectivePlanningPersonaSnapshotResult,
 } from "./objective-planning-persona-memory-pg.js"
+import { OBJECTIVE_PLANNING_PERSONA_BYTE_LIMIT } from "./objective-planning-persona-memory.js"
 import type { TurnLease } from "../turns/lease.js"
 
 type PersonaFactRow = {
@@ -96,8 +97,8 @@ async function advanceTurn(current: Fixture): Promise<Fixture> {
   await pool!.query(`UPDATE "agent_turns" SET "status"='completed',"completedAt"=CURRENT_TIMESTAMP WHERE "id"=$1`, [current.turnId])
   return createTurn(current.userId, current.sessionId)
 }
-async function seedFact(userId: string, key: string, value: string, allowedUses = ["form_fill"]): Promise<PersonaFactRow> {
-  return prisma!.personaFact.create({ data: { id: `objective-planning-fact-${randomUUID()}`, userId, key, category: "preferences",
+async function seedFact(userId: string, key: string, value: string, allowedUses = ["form_fill"], id = `objective-planning-fact-${randomUUID()}`): Promise<PersonaFactRow> {
+  return prisma!.personaFact.create({ data: { id, userId, key, category: "preferences",
     value, normalizedValue: value.trim().toLowerCase(), source: "manual", evidence: { label: key }, status: "confirmed", allowedUses,
     consentAt: new Date(), updatedAt: new Date() } })
 }
@@ -187,6 +188,31 @@ describePg("objective-planning Persona Worker/Web PostgreSQL serialization", () 
     expect(await outboxRows(sessionId)).toHaveLength(1)
   })
 
+  it("revokes prior consent before an existing Session captures its first snapshot", async () => {
+    const userId = await createOwner(), sessionId = await createSession(userId), fixture = await createTurn(userId, sessionId)
+    const fact = await seedFact(userId, "revoked_before_capture", "Dublin")
+    const granted = await setObjectivePlanningPersonaFactConsent(userId, consentInput(fact, true), prisma!)
+    if (granted.kind !== "updated") throw new Error("Expected objective-planning opt-in")
+    expect(granted.fact.allowedUses).toContain("objective_planning")
+    expect(await eventRows(sessionId)).toEqual([])
+
+    const grantedRow = await prisma!.personaFact.findUniqueOrThrow({ where: { id: fact.id } })
+    const revoked = await setObjectivePlanningPersonaFactConsent(userId, consentInput(grantedRow, false), prisma!)
+    if (revoked.kind !== "updated") throw new Error("Expected objective-planning revocation")
+    expect(revoked.fact.allowedUses).not.toContain("objective_planning")
+
+    const firstCapture = await loadOrCreateObjectivePlanningPersonaSnapshot(pool!, workerInput(fixture))
+    expect(firstCapture).toEqual({ kind: "accepted", projection: {
+      schemaVersion: "applymate.objective-planning-persona-projection.v1", purpose: "objective_planning", facts: [],
+    } })
+    const events = await eventRows(sessionId)
+    expect(events.map(row => row.type)).toEqual([OBJECTIVE_PLANNING_PERSONA_SNAPSHOT_EVENT])
+    expect(events[0]?.turnId).toBe(fixture.turnId)
+    expect(events[0]?.payload).toMatchObject({ factCount: 0, projection: { facts: [] } })
+    expect(JSON.stringify(events[0]?.payload)).not.toContain("Dublin")
+    expect(await outboxRows(sessionId)).toHaveLength(1)
+  })
+
   it("serializes the Worker snapshot against the real Web purpose-consent lock", async () => {
     const userId = await createOwner(), sessionId = await createSession(userId), fixture = await createTurn(userId, sessionId)
     const fact = await seedFact(userId, "target_location", "Galway", ["form_fill", "objective_planning"])
@@ -213,8 +239,10 @@ describePg("objective-planning Persona Worker/Web PostgreSQL serialization", () 
 
   it("emits value-free per-Turn overflow and captures a later bounded Session snapshot", async () => {
     const userId = await createOwner(), sessionId = await createSession(userId), fixture = await createTurn(userId, sessionId)
+    const factIdPrefix = randomUUID().replaceAll("-", "").slice(0, 16)
     const facts = await Promise.all(Array.from({ length: 33 }, (_, index) => seedFact(userId,
-      `objective_fact_${String(index).padStart(2, "0")}`, `PRIVATE_OBJECTIVE_FACT_${index}`, ["form_fill", "objective_planning"])))
+      `f${String(index).padStart(2, "0")}`, "PRIVATE_OBJECTIVE_FACT_", ["form_fill", "objective_planning"],
+      `opf-${factIdPrefix}-${String(index).padStart(2, "0")}`)))
     const overflow = await loadOrCreateObjectivePlanningPersonaSnapshot(pool!, workerInput(fixture))
     expect(overflow).toMatchObject({ kind: "overflow", reason: "fact_limit", observedFactCount: 33, canonicalUtf8Bytes: null })
     const firstEvent = (await eventRows(sessionId))[0]!
@@ -222,7 +250,9 @@ describePg("objective-planning Persona Worker/Web PostgreSQL serialization", () 
     expect(firstEvent.idempotencyKey).toBe(`objective-planning-persona-overflow:${sessionId}:${fixture.turnId}:v1`)
     expect(JSON.stringify(firstEvent.payload)).not.toContain("PRIVATE_OBJECTIVE_FACT_")
     expect(await outboxRows(sessionId)).toHaveLength(1)
-    await setObjectivePlanningPersonaFactConsent(userId, consentInput(facts[0]!, false), prisma!)
+    const revoke = await setObjectivePlanningPersonaFactConsent(userId, consentInput(facts[0]!, false), prisma!)
+    if (revoke.kind !== "updated") throw new Error("Expected objective-planning fact revocation")
+    expect(revoke.fact.allowedUses).not.toContain("objective_planning")
     expect(await loadOrCreateObjectivePlanningPersonaSnapshot(pool!, workerInput(fixture))).toEqual(overflow)
     const later = await advanceTurn(fixture)
     const accepted = await loadOrCreateObjectivePlanningPersonaSnapshot(pool!, workerInput(later))
@@ -230,16 +260,27 @@ describePg("objective-planning Persona Worker/Web PostgreSQL serialization", () 
     if (accepted.kind !== "accepted") throw new Error("Expected bounded objective-planning snapshot")
     expect(accepted.projection.facts).toHaveLength(32)
     expect(accepted.projection.facts.some(entry => entry.factId === facts[0]!.id)).toBe(false)
-    expect((await eventRows(sessionId)).map(row => row.type)).toEqual([OBJECTIVE_PLANNING_PERSONA_OVERFLOW_EVENT, OBJECTIVE_PLANNING_PERSONA_SNAPSHOT_EVENT])
+    const events = await eventRows(sessionId)
+    expect(events.map(row => row.type)).toEqual([OBJECTIVE_PLANNING_PERSONA_OVERFLOW_EVENT, OBJECTIVE_PLANNING_PERSONA_SNAPSHOT_EVENT])
+    expect(events[1]?.payload).toMatchObject({ factCount: 32, projection: { facts: expect.any(Array) } })
+    const canonicalUtf8Bytes = events[1]?.payload.canonicalUtf8Bytes
+    expect(typeof canonicalUtf8Bytes).toBe("number")
+    if (typeof canonicalUtf8Bytes !== "number") throw new Error("Expected bounded canonical snapshot bytes")
+    expect(canonicalUtf8Bytes).toBeLessThanOrEqual(OBJECTIVE_PLANNING_PERSONA_BYTE_LIMIT)
     expect(await outboxRows(sessionId)).toHaveLength(2)
   })
 
   it("rejects scope/owner mismatch before reading Persona facts", async () => {
     const userId = await createOwner(), foreignUserId = await createOwner(), sessionId = await createSession(userId)
     const fixture = await createTurn(userId, sessionId)
+    const input = workerInput(fixture)
+    await expect(loadOrCreateObjectivePlanningPersonaSnapshot(pool!, { ...input, scope: { userId: foreignUserId } }))
+      .rejects.toMatchObject({ code: "persistence_conflict" })
+    expect(await eventRows(sessionId)).toEqual([])
+    expect(await outboxRows(sessionId)).toHaveLength(0)
     await expect(loadOrCreateObjectivePlanningPersonaSnapshot(pool!, {
-      ...workerInput(fixture), scope: { userId: foreignUserId }, lease: { ...fixture.lease, userId: foreignUserId },
-    })).rejects.toMatchObject({ code: "persistence_conflict" })
+      ...input, scope: { userId: foreignUserId }, lease: { ...fixture.lease, userId: foreignUserId },
+    })).rejects.toMatchObject({ name: "TurnLeaseError", code: "lease_lost" })
     expect(await eventRows(sessionId)).toEqual([])
     expect(await outboxRows(sessionId)).toHaveLength(0)
   })
