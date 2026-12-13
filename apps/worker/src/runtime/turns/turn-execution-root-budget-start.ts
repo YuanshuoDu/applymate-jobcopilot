@@ -18,13 +18,15 @@ export type RootBudgetLoopStartResult = RootStepOrWaitResult | RootBudgetWakeCan
 
 /** Starts only canonical Root work; compatibility callers keep their existing store path. */
 export async function startRootBudgetLoopStep(options: TurnExecutionOptions, writer: TurnExecutionEventWriter,
-  input: StepIntent): Promise<RootBudgetLoopStartResult | null> {
+  input: StepIntent, locationRenewal = false): Promise<RootBudgetLoopStartResult | null> {
   const owner = options.identity
   if (!rootChildSharedStepBudgetEnabled() || owner.kind !== "turn" || owner.taskId !== owner.rootTaskId) return null
   if (!options.store.startRootTerminalEvaluation) throw new Error("root_budget_terminal_store_unavailable")
   let terminal: RootTerminalEvaluationStartResult
-  try { terminal = await options.store.startRootTerminalEvaluation({ identity: owner, inputThroughSequence: input.inputThroughSequence,
-    consumedInputIds: input.consumedInputIds, modelProfileSnapshot: input.modelProfileSnapshot, now: input.now, causationId: writer.currentCausationId() }) }
+  const terminalInput = () => Object.assign({ identity: owner, inputThroughSequence: input.inputThroughSequence,
+    consumedInputIds: input.consumedInputIds, modelProfileSnapshot: input.modelProfileSnapshot, now: input.now, causationId: writer.currentCausationId() },
+  locationRenewal ? { locationRenewal: true as const } : {})
+  try { terminal = await options.store.startRootTerminalEvaluation(terminalInput()) }
   catch (error: unknown) {
     if (error instanceof Error && error.message === "root_budget_terminal_projection_unavailable") {
       return { kind: "blocked", errorCode: "root_budget_wait_all_terminal_evidence_unavailable" }
@@ -52,8 +54,7 @@ export async function startRootBudgetLoopStep(options: TurnExecutionOptions, wri
   }
   if (result.kind === "terminal_recheck_required") {
     let rechecked: RootTerminalEvaluationStartResult
-    try { rechecked = await options.store.startRootTerminalEvaluation({ identity: owner, inputThroughSequence: input.inputThroughSequence,
-      consumedInputIds: input.consumedInputIds, modelProfileSnapshot: input.modelProfileSnapshot, now: input.now, causationId: writer.currentCausationId() }) }
+    try { rechecked = await options.store.startRootTerminalEvaluation(terminalInput()) }
     catch (error: unknown) {
       if (error instanceof Error && error.message === "root_budget_terminal_projection_unavailable") {
         return { kind: "blocked", errorCode: "root_budget_wait_all_terminal_evidence_unavailable" }
@@ -71,6 +72,9 @@ export async function startRootBudgetLoopStep(options: TurnExecutionOptions, wri
     writer.seedCausationId(result.stepStartedCausationId)
     await replayStepStarted(writer, owner.taskId, result.step)
     return result
+  }
+  if (locationRenewal && (result.kind === "wake_candidate_required" || result.kind === "candidate_replay_required")) {
+    throw new TurnEngineError("persistence_conflict", "Objective location renewal cannot use a Root wait wake")
   }
   if (result.kind !== "wake_candidate_required" && result.kind !== "candidate_replay_required") return result
   if (!options.store.startRootBudgetWakeCandidate) throw new Error("root_budget_wait_candidate_store_unavailable")
