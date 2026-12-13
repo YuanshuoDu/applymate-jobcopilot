@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest"
-import { OBJECTIVE_TAILOR_GRAPH_SCHEMA_VERSION } from "@jobcopilot/agent-protocol"
+import { afterEach, describe, expect, it, vi } from "vitest"
+import { OBJECTIVE_TAILOR_GRAPH_SCHEMA_VERSION, OBJECTIVE_TAILOR_GRAPH_SCORE_FLOOR_SCHEMA_VERSION } from "@jobcopilot/agent-protocol"
 import {
   appendObjectiveTailorTaskGraphProposal,
   appendTaskGraphProposal,
@@ -10,6 +10,8 @@ import {
   type TaskGraphValidationOptions,
 } from "./task-graph.js"
 import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION } from "./task-graph-verification.js"
+
+afterEach(() => vi.unstubAllEnvs())
 
 type Slot = {
   slotId: string
@@ -184,6 +186,54 @@ describe("Objective Tailor TaskGraph append", () => {
     const immediateCorrection = append(state, [...initialPairs([newSlotWithCorrection]), ...correctionPairs([newSlotWithCorrection])],
       [...graphSlots(state), newSlotWithCorrection])
     expect(immediateCorrection).toMatchObject({ ok: false, error: { code: "invalid_shape" } })
+  })
+
+  it("keeps the admitted marker version and report floor immutable across every append", () => {
+    vi.stubEnv("AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED", "true")
+    const slots = newSlots(1, 1)
+    const floorMarker = { schemaVersion: OBJECTIVE_TAILOR_GRAPH_SCORE_FLOOR_SCHEMA_VERSION,
+      sourceNodeCount: 7, reportScoreFloor: 8, slots }
+    const first = appendObjectiveTailorTaskGraphProposal(sourceState(),
+      { expectedRevision: 7, nodes: initialPairs(slots) }, options, floorMarker)
+    expect(first.ok).toBe(true)
+    if (!first.ok) return
+    const changedFloor = { ...first.state.objectiveTailor!, reportScoreFloor: 9,
+      slots: [...first.state.objectiveTailor!.slots, ...newSlots(2, 1)] }
+    expect(appendObjectiveTailorTaskGraphProposal(first.state,
+      { expectedRevision: first.state.revision, nodes: initialPairs(newSlots(2, 1)) }, options, changedFloor))
+      .toMatchObject({ ok: false, error: { code: "invalid_shape" } })
+    const changedVersion = { schemaVersion: OBJECTIVE_TAILOR_GRAPH_SCHEMA_VERSION, sourceNodeCount: 7,
+      slots: [...first.state.objectiveTailor!.slots, ...newSlots(2, 1)] }
+    expect(appendObjectiveTailorTaskGraphProposal(first.state,
+      { expectedRevision: first.state.revision, nodes: initialPairs(newSlots(2, 1)) }, options, changedVersion))
+      .toMatchObject({ ok: false, error: { code: "invalid_shape" } })
+
+    vi.stubEnv("AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED", "false")
+    const continuedSlots = [...first.state.objectiveTailor!.slots, ...newSlots(2, 1)]
+    const continued = appendObjectiveTailorTaskGraphProposal(first.state,
+      { expectedRevision: first.state.revision, nodes: initialPairs(newSlots(2, 1)) }, options,
+      { ...first.state.objectiveTailor!, slots: continuedSlots })
+    expect(continued.ok).toBe(true)
+    if (!continued.ok) return
+    const completed = complete(continued.state, latestKeys(graphSlots(continued.state)))
+    const correctedSlots = graphSlots(completed).map(slot => slot.slotId === "tailor-1"
+      ? { ...slot, correction: { writerNodeKey: "correction-writer-1", reviewerNodeKey: "correction-reviewer-1" } } : slot)
+    const corrected = appendObjectiveTailorTaskGraphProposal(completed,
+      { expectedRevision: completed.revision, nodes: correctionPairs(correctedSlots.filter(slot => slot.correction)) }, options,
+      { ...completed.objectiveTailor!, slots: correctedSlots })
+    expect(corrected.ok).toBe(true)
+  })
+
+  it("keeps first V2 graph creation off unless the server write capability is enabled", () => {
+    vi.stubEnv("AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED", "false")
+    const slots = newSlots(1, 1)
+    const firstV2 = appendObjectiveTailorTaskGraphProposal(sourceState(),
+      { expectedRevision: 7, nodes: initialPairs(slots) }, options,
+      { schemaVersion: OBJECTIVE_TAILOR_GRAPH_SCORE_FLOOR_SCHEMA_VERSION, sourceNodeCount: 7, reportScoreFloor: 8, slots })
+    expect(firstV2).toMatchObject({ ok: false, error: { code: "invalid_shape", path: "objectiveTailor" } })
+
+    const legacy = append(sourceState(), initialPairs(slots), slots)
+    expect(legacy.ok).toBe(true)
   })
 
   it("enforces four-pair append waves, the 40-node ceiling, and one correction per slot", () => {
