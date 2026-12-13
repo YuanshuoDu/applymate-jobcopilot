@@ -263,17 +263,20 @@ describe('HarnessItem renderers', () => {
     expect(html).not.toContain('data-suggested-action')
   })
 
-  it('shows cancellation on the original completed follow-up without changing message status', () => {
+  it('shows neutral cancellation on the original follow-up even when it may have reached a Step', () => {
     const queued = 'The queued message text remains on its original item.'
     const html = renderToStaticMarkup(<I18nProvider><HarnessItem item={item({ type: 'user_message', status: 'completed', content: {
-      parts: [{ type: 'text', text: queued }], source: 'user', disposition: 'queued_follow_up',
+      parts: [{ type: 'text', text: queued }], source: 'user', disposition: 'queued_follow_up', delivery: 'follow_up',
+      inputId: 'input-1', clientMessageId: 'message-1',
       deliveryStatus: 'cancelled', deliveryCancellationReason: 'no_progress',
     } })} /></I18nProvider>)
     expect(html).toContain(queued)
     expect(html).toContain('data-agent-input-cancelled="no_progress"')
-    expect(html).toContain('This run ended before the queued follow-up was used.')
+    expect(html).toContain('The run has ended. This follow-up will not be processed further.')
+    expect(html).not.toContain('before the queued follow-up was used')
+    expect(html).not.toContain('will not be sent automatically')
     expect(html).toContain('Status: Done')
-    expect(translate('zh', 'agent.followUpCancelled')).toContain('该消息已取消')
+    expect(translate('zh', 'agent.followUpCancelled')).toBe('本次运行已结束，这条追加指令不会继续处理。')
     const ordinary = renderToStaticMarkup(<I18nProvider><HarnessItem item={item({ type: 'user_message', status: 'completed' })} /></I18nProvider>)
     expect(ordinary).not.toContain('data-agent-input-cancelled')
   })

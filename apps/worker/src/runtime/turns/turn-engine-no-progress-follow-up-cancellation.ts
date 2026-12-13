@@ -63,7 +63,9 @@ export async function cancelNoProgressFollowUps(input: Readonly<{
     }
     const existing = await input.client.query<TurnEngineRow>(`SELECT "id", "sessionId", "turnId", "taskId", "itemId", "type", "actor", "correlationId", "causationId", "payload"
       FROM "agent_events" WHERE "sessionId"=$1 AND "idempotencyKey"=$2 FOR UPDATE`, [input.owner.sessionId, event.idempotencyKey])
-    if (existing.rows.length > 1 || (existing.rows[0] && !sameCancellationEnvelope(existing.rows[0], event))) continue
+    if (existing.rows.length > 1 || (existing.rows[0] && !sameCancellationEnvelope(existing.rows[0], event))) {
+      throw new Error("no-progress follow-up cancellation idempotency conflict")
+    }
     const saved = await input.appendEvents(input.pool, [event], input.client)
     if (saved.length !== 1) throw new Error("no-progress follow-up cancellation receipt was not persisted")
     events.push({ id: saved[0]!.id, type: event.type, itemId: event.itemId, correlationId: event.correlationId,

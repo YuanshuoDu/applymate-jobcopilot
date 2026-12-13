@@ -11,16 +11,16 @@ function TranslationProbe() {
 describe('AI settings translations', () => {
   it('localizes no-progress follow-up cancellation in every supported language', () => {
     const expected: Record<string, string> = {
-      en: 'This run ended before the queued follow-up was used.',
-      de: 'Der Lauf endete, bevor die vorgemerkte Nachfrage verwendet wurde.',
-      fr: 'Cette exécution s’est terminée avant l’utilisation du message de suivi en attente.',
-      es: 'La ejecución terminó antes de usar el mensaje de seguimiento pendiente.',
-      nl: 'De uitvoering eindigde voordat het geplande vervolgbericht werd gebruikt.',
-      zh: '本次运行在使用这条排队的后续消息前已结束。',
+      en: 'The run has ended. This follow-up will not be processed further.',
+      de: 'Der Lauf ist beendet. Diese Nachfrage wird nicht weiter bearbeitet.',
+      fr: 'L’exécution est terminée. Ce message de suivi ne sera pas traité davantage.',
+      es: 'La ejecución ha terminado. Este mensaje de seguimiento no se procesará más.',
+      nl: 'De uitvoering is beëindigd. Dit vervolgbericht wordt niet verder verwerkt.',
+      zh: '本次运行已结束，这条追加指令不会继续处理。',
     }
     for (const { value: language } of LANGUAGES) {
       expect(hasTranslation(language, 'agent.followUpCancelled')).toBe(true)
-      expect(translate(language, 'agent.followUpCancelled')).toContain(expected[language])
+      expect(translate(language, 'agent.followUpCancelled')).toBe(expected[language])
     }
   })
 

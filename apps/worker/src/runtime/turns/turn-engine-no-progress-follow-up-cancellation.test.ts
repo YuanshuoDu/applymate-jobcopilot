@@ -90,9 +90,15 @@ describe("cancelNoProgressFollowUps", () => {
     expect(replayed[0]?.causationId).toBe(emitted[0]?.causationId)
     expect(replay.appendEvents).toHaveBeenCalledTimes(1)
 
-    const conflict = fixture([source.inputId], [source], [{ ...existing, id: "different-event-id" }])
-    await expect(cancelNoProgressFollowUps({ ...conflict, owner, now, appendEvents: conflict.appendEvents })).resolves.toEqual([])
-    expect(conflict.appendEvents).not.toHaveBeenCalled()
+    const conflictingEnvelope = fixture([source.inputId], [source], [{ ...existing, id: "different-event-id" }])
+    await expect(cancelNoProgressFollowUps({ ...conflictingEnvelope, owner, now, appendEvents: conflictingEnvelope.appendEvents }))
+      .rejects.toThrow("no-progress follow-up cancellation idempotency conflict")
+    expect(conflictingEnvelope.appendEvents).not.toHaveBeenCalled()
+
+    const duplicateEnvelope = fixture([source.inputId], [source], [existing, existing])
+    await expect(cancelNoProgressFollowUps({ ...duplicateEnvelope, owner, now, appendEvents: duplicateEnvelope.appendEvents }))
+      .rejects.toThrow("no-progress follow-up cancellation idempotency conflict")
+    expect(duplicateEnvelope.appendEvents).not.toHaveBeenCalled()
   })
 
   it.each([{ failSourceQuery: true }, { failAppend: true }])("does not swallow receipt infrastructure failure: $failSourceQuery/$failAppend", async options => {
