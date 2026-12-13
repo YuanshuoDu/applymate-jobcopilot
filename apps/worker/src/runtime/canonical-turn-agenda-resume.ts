@@ -1,14 +1,16 @@
 import type pg from "pg"
 import { OBJECTIVE_LOCATION_STEER_ACCEPTED_EVENT_TYPE, OBJECTIVE_LOCATION_STEER_SCHEMA_VERSION } from "@jobcopilot/agent-protocol"
-import { redactSensitiveText } from "@jobcopilot/shared"
 import { reportCanonicalRootBudgetWaitResumeGateStage, reportCanonicalRootBudgetWaitResumeFailure,
   validatesCanonicalRootBudgetWaitAgendaResume } from "./canonical-root-budget-wait-agenda-resume.js"
 import { rootBudgetWaitAgendaResumeFrame } from "./canonical-root-budget-wait-candidate-proof.js"
+import { hasExactConsumedAgendaSteer } from "./canonical-turn-agenda-steer.js"
 import {
   COGNITIVE_AGENDA_EVENT_TYPE, COGNITIVE_AGENDA_RECEIPT_V2_SCHEMA_VERSION, cognitiveAgendaReceiptIdempotencyKey,
   parseCognitiveAgendaReceipt, type CognitiveAgendaReceipt,
 } from "./turns/cognitive-agenda-receipt.js"
 import type { TurnLease } from "./turns/lease.js"
+import type { ExecutionOwnerFence } from "./execution-owner.js"
+import { prepareRetiredStartedSuccessorResume } from "./turns/turn-retired-agenda-resume.js"
 
 type Row = Record<string, unknown>
 type Scope = Readonly<Pick<TurnLease, "userId" | "sessionId" | "turnId"> & { rootTaskId: string }>
@@ -90,6 +92,26 @@ function closedStepSequence(events: readonly Row[], scope: Scope, step: Step): b
   return agendaSequence !== null && closedSequence !== null && closedSequence > agendaSequence ? closedSequence : null
 }
 
+export async function prepareRetiredStartedSuccessorCandidate(input: {
+  client: QueryClient; owner: ExecutionOwnerFence; ordinaryObjective?: Scope; proofHint: boolean; steps: readonly Row[];
+  events: readonly Row[]; receipt?: CognitiveAgendaReceipt; nextOrdinal?: number
+}) {
+  if (!input.ordinaryObjective) return null
+  const previous = input.steps.at(-2), latest = input.steps.at(-1)
+  if (previous?.taskId !== input.owner.rootTaskId || previous.status !== "interrupted" || previous.errorCode !== "agenda_superseded_by_steer"
+    || latest?.taskId !== input.owner.rootTaskId || latest.status !== "streaming") return null
+  if (!input.proofHint || !input.receipt || !Number.isSafeInteger(input.nextOrdinal) || typeof previous.id !== "string" || typeof latest.id !== "string") {
+    throw new Error("retired_agenda_resume_fence_invalid")
+  }
+  const agenda = input.receipt.stepId === latest.id ? input.events.find(event => event.type === COGNITIVE_AGENDA_EVENT_TYPE
+    && eventPayload(event.payload).stepId === latest.id) : undefined
+  if (input.receipt.stepId === latest.id && typeof agenda?.id !== "string") throw new Error("retired_agenda_resume_fence_invalid")
+  const proof = await prepareRetiredStartedSuccessorResume(input.client, input.owner, previous.id, latest.id, input.nextOrdinal as number,
+    typeof agenda?.id === "string" ? agenda.id : undefined)
+  if (!proof) throw new Error("retired_agenda_resume_fence_invalid")
+  return proof
+}
+
 async function hasPreModelSuccessor(client: QueryClient, scope: Scope, previous: Step, latest: Step, closed: bigint): Promise<boolean> {
   const startKey = "step-started:" + latest.id
   // Check the whole successor window, including effects whose correlation is a call or wait rather than the Step.
@@ -108,14 +130,15 @@ async function hasPreModelSuccessor(client: QueryClient, scope: Scope, previous:
       AND started."sequence" > $8
       AND NOT EXISTS (SELECT 1 FROM "agent_steps" AS other
         WHERE other."sessionId" = $1 AND other."turnId" = $2 AND (other."taskId" IS NULL OR other."taskId" = $3)
-          AND other."ordinal" >= $10 AND other."id" NOT IN ($4, $11))
+          AND (other."ordinal" >= $10 OR other."status" = 'streaming') AND other."id" NOT IN ($4, $11))
       AND NOT EXISTS (SELECT 1 FROM "agent_items" AS item
         WHERE item."sessionId" = $1 AND item."turnId" = $2 AND item."stepId" = $4)
       AND NOT EXISTS (SELECT 1 FROM "agent_wait_conditions" AS wait
         WHERE wait."sessionId" = $1 AND wait."turnId" = $2 AND wait."stepId" = $4)
       AND NOT EXISTS (SELECT 1 FROM "agent_events" AS later
         WHERE later."sessionId" = $1 AND later."turnId" = $2 AND later."id" <> started."id"
-        AND (later."correlationId" = $4 OR later."payload"->>'stepId' = $4 OR
+        AND (later."correlationId" = $4 OR later."payload"->>'stepId' = $4 OR later."payload"->'payload'->>'stepId' = $4 OR
+          (later."type" = 'model.started' AND later."idempotencyKey" = 'turn:' || $2 || ':event:model-started:' || $4) OR
           (later."sequence" > $8 AND (later."taskId" IS NULL OR later."taskId" = $3) AND
             (later."actor" = 'user' AND later."correlationId" = $2 AND
               ((later."type" = 'input.accepted' AND later."taskId" IS NULL AND later."itemId" IS NOT NULL
@@ -149,50 +172,6 @@ async function hasPreModelSuccessor(client: QueryClient, scope: Scope, previous:
     && payload.stepId === latest.id && payload.ordinal === latest.ordinal && payload.taskId === scope.rootTaskId
 }
 
-const UUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i
-
-async function hasExactConsumedSteer(client: QueryClient, scope: Scope, previous: Step, latest: Step): Promise<boolean> {
-  const result = await client.query<Row>(`
-    SELECT input."id", input."userId", input."sessionId", input."targetTurnId", input."delivery", input."status",
-           input."consumedByStepId", input."acceptedSequence", input."clientMessageId", accepted."payload" AS "acceptedPayload",
-           (input."consumedAt" IS NOT NULL AND input."cancelledAt" IS NULL) AS "liveConsumption",
-           (accepted."type" = 'input.accepted' AND accepted."actor" = 'user' AND accepted."taskId" IS NULL
-             AND accepted."correlationId" = $2 AND accepted."causationId" IS NULL
-             AND accepted."idempotencyKey" = 'agent-command:' || input."clientMessageId"
-             AND message."type" = 'user_message' AND message."status" = 'completed'
-             AND message."stepId" IS NULL AND message."taskId" IS NULL
-             AND message."content"->>'clientMessageId' = input."clientMessageId" AND message."content"->>'source' = 'user'
-             AND message."content"->>'disposition' = accepted."payload"->>'disposition'
-             AND jsonb_typeof(message."content"->'parts') = 'array'
-             AND message."content" - ARRAY['clientMessageId', 'disposition', 'parts', 'source'] = '{}'::jsonb
-             AND message."content"->'parts' = input."content") AS "acceptedUserMessage"
-    FROM "agent_inputs" AS input LEFT JOIN "agent_events" AS accepted
-      ON accepted."sessionId" = input."sessionId" AND accepted."turnId" = input."targetTurnId"
-      AND accepted."sequence" = input."acceptedSequence"
-    LEFT JOIN "agent_items" AS message ON message."id" = accepted."itemId"
-      AND message."sessionId" = input."sessionId" AND message."turnId" = input."targetTurnId"
-    WHERE input."sessionId" = $1 AND input."targetTurnId" = $2 AND input."userId" = $3
-      AND (input."consumedByStepId" = $4 OR input."id" = ANY($5::text[]))
-    ORDER BY input."acceptedSequence", input."id" LIMIT $6`, [
-    scope.sessionId, scope.turnId, scope.userId, latest.id, latest.inputIds, latest.inputIds.length + 1,
-  ])
-  if (result.rows.length !== latest.inputIds.length) return false
-  let cursor = previous.cursor
-  for (const [index, input] of result.rows.entries()) {
-    const accepted = sequence(input.acceptedSequence), payload = object(input.acceptedPayload)
-    if (input.id !== latest.inputIds[index] || !identifier(input.id) || !identifier(input.clientMessageId)
-      || input.sessionId !== scope.sessionId || input.targetTurnId !== scope.turnId || input.userId !== scope.userId
-      || input.delivery !== "steer" || input.status !== "consumed" || input.consumedByStepId !== latest.id
-      || input.liveConsumption !== true || input.acceptedUserMessage !== true || accepted === null || accepted <= cursor
-      || Object.keys(payload).sort().join(",") !== "clientMessageId,delivery,disposition,inputId,source"
-      || payload.delivery !== "steer" || payload.source !== "user" || !identifier(payload.disposition)
-      || payload.clientMessageId !== redactSensitiveText(input.clientMessageId)
-      || (payload.inputId !== input.id && (!UUID.test(input.id) || payload.inputId !== redactSensitiveText(input.id)))) return false
-    cursor = accepted
-  }
-  return cursor === latest.cursor
-}
-
 export async function validateCanonicalAgendaResumeFence(input: Readonly<{
   client: QueryClient
   receipt: CognitiveAgendaReceipt | undefined
@@ -201,6 +180,7 @@ export async function validateCanonicalAgendaResumeFence(input: Readonly<{
   ordinaryObjective: Scope | undefined
   rootBudgetWaitScope?: Scope
   rootBudgetWaitResume?: Readonly<{ lease: TurnLease; now: Date }>
+  retiredStartedSuccessor?: boolean
 }>): Promise<"current" | "historical"> {
   const { receipt, steps, events, ordinaryObjective: scope } = input
   if (!receipt?.resumeFence || matchesFence(receipt, steps.at(-1))) {
@@ -208,18 +188,24 @@ export async function validateCanonicalAgendaResumeFence(input: Readonly<{
     return "current"
   }
   reportCanonicalRootBudgetWaitResumeGateStage("fence_validation_entered")
+  const previous = steps.at(-2), latest = steps.at(-1)
+  if (input.retiredStartedSuccessor && scope && previous?.status === "interrupted"
+    && previous.errorCode === "agenda_superseded_by_steer" && latest?.status === "streaming" && matchesFence(receipt, previous)) return "historical"
 
   // Child Steps share the Turn's physical ordinal sequence. Only the scoped Root rows establish adjacency.
-  const previous = steps.at(-2), latest = steps.at(-1)
   if (scope && previous?.status === "completed" && previous.errorCode === null && latest?.status === "streaming"
     && receipt.schemaVersion === COGNITIVE_AGENDA_RECEIPT_V2_SCHEMA_VERSION && matchesFence(receipt, previous)) {
     const priorStep = parseStep(previous, scope.rootTaskId), successor = parseStep(latest, scope.rootTaskId)
     if (priorStep && successor && successor.id !== priorStep.id && successor.ordinal > priorStep.ordinal
       && successor.inputIds.length > 0 && successor.cursor > priorStep.cursor
+      && !steps.slice(0, -1).some(step => step.status === "streaming" && (step.taskId === null || step.taskId === scope.rootTaskId))
+      && !events.some(event => event.type === "model.started" && event.sessionId === scope.sessionId && event.turnId === scope.turnId
+        && (event.correlationId === successor.id || event.idempotencyKey === `turn:${scope.turnId}:event:model-started:${successor.id}`
+          || eventPayload(event.payload).stepId === successor.id))
       && steps.filter(step => step.ordinal === priorStep.ordinal || step.ordinal === successor.ordinal).length === 2) {
       const closed = closedStepSequence(events, scope, priorStep)
       if (closed !== null && await hasPreModelSuccessor(input.client, scope, priorStep, successor, closed)
-        && await hasExactConsumedSteer(input.client, scope, priorStep, successor)) {
+        && await hasExactConsumedAgendaSteer({ client: input.client, scope, previous: priorStep, latest: successor })) {
         reportCanonicalRootBudgetWaitResumeGateStage("steer_resume_accepted")
         return "historical"
       }
