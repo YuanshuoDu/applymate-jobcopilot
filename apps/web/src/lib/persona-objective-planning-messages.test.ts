@@ -50,4 +50,14 @@ describe('objective planning consent messages', () => {
     expect(isObjectivePlanningFactEnabled(['objective_planning'])).toBe(true)
     expect(personaObjectivePlanningMessage('zh', 'title')).toBe('目标规划偏好')
   })
+
+  it('describes enabled consent as applying at the next snapshot capture in all languages', () => {
+    const enabled = languages.map(lang => personaObjectivePlanningMessage(lang, 'enabled'))
+    expect(enabled[0]).toContain('next Objective planning snapshot')
+    expect(enabled[1]).toContain('nächsten Erfassung eines Objective-Planungssnapshots')
+    expect(enabled[2]).toContain('prochaine création d’un instantané de planification d’objectif')
+    expect(enabled[3]).toContain('próxima instantánea de planificación de objetivos')
+    expect(enabled[4]).toContain('volgende Objective-planningssnapshot')
+    expect(enabled[5]).toContain('下次创建目标规划快照时使用')
+  })
 })
