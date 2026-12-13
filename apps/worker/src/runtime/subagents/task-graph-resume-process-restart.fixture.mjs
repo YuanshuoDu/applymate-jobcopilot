@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks"
 import { errorMonitor } from "node:events"
 import { Buffer } from "node:buffer"
 import { isDeepStrictEqual } from "node:util"
@@ -87,6 +88,7 @@ const SELECTED_JOB_STOP_REVIEW_PHASE_MARKERS = Object.freeze({
   readyEmissionReached: "P3_SELECTED_JOB_STOP_REVIEW_PHASE_READY_EMISSION_REACHED",
 })
 const pool = new Pool({ connectionString: process.env.AGENT_RUNTIME_PG_TEST_URL, max: 5 })
+const scoutClaimObservationContext = new AsyncLocalStorage()
 let bootstrap
 let selectedJobWorker
 let sharedRedisModule
@@ -98,6 +100,8 @@ const successiveHeldChildren = new Set()
 const successiveClaimedBeforeModel = new Set()
 let subagentRecoveryTrace
 let subagentRecoveryTraceEmitted = false
+const scoutClaimTraceInternals = new WeakMap()
+const scoutClaimGraphStarted = new WeakSet()
 const successiveChildLeases = new Map()
 let successiveRootLease = null
 let successiveRootProviderRequests = 0
@@ -124,13 +128,181 @@ const SUCCESSIVE_WAIT_PROJECTION_STAGES = new Set(["invalid_input", "wait_row_co
 const SUCCESSIVE_WAIT_PROJECTION_DISPOSITIONS = new Set(["skipped", "repaired", "already_current", "rejected"])
 const SUCCESSIVE_DISPATCH_KEYS = ["present", "payloadValid", "task", "session", "root", "owner", "generation", "published"]
 function boundedRecoveryCount(value) { return Number.isSafeInteger(value) && value >= 0 ? Math.min(value, 10_000) : 0 }
+const SCOUT_CLAIM_STAGES = new Set(["not_started", "pool_checkout", "begin", "session_lock", "user_scope",
+  "task_binding", "turn_lock", "session_admission", "root_lock", "task_lock", "dispatch_lock", "running_count",
+  "wait_lookup", "graph", "task_update", "commit", "rollback", "client_release", "unknown_statement"])
+function boundedClaimCounter(value, maximum = 10_000) {
+  return Number.isSafeInteger(value) && value >= 0 ? Math.min(value, maximum) : 0
+}
+function scoutClaimPoolValue(value, maximum = 10_000) {
+  return Number.isSafeInteger(value) && value >= 0 && value <= maximum ? value : null
+}
+function scoutClaimPoolState() {
+  return { max: 5, total: scoutClaimPoolValue(pool.totalCount, 5), idle: scoutClaimPoolValue(pool.idleCount, 5),
+    waiting: Number.isSafeInteger(pool.waitingCount) && pool.waitingCount >= 0 ? Math.min(pool.waitingCount, 10_000) : null }
+}
+function refreshScoutClaimPoolState(observation) { observation.pool = scoutClaimPoolState() }
+function newScoutClaimObservation() {
+  const observation = {
+    scope: "not_started", claimOutcome: "not_started", stage: "not_started", stageOutcome: "not_started",
+    instrumentation: "not_started", queryCount: 0, queryReturnedCount: 0, queryRejectedCount: 0,
+    unknownStatementCount: 0, lastRejectedStage: null, clientAcquired: false, clientReleased: false,
+    pool: scoutClaimPoolState(),
+  }
+  scoutClaimTraceInternals.set(observation, { querySequence: 0, activeQuerySequence: 0 })
+  return observation
+}
+function setScoutClaimStage(observation, stage, outcome) {
+  observation.stage = SCOUT_CLAIM_STAGES.has(stage) ? stage : "unknown_statement"
+  observation.stageOutcome = outcome
+  if (outcome === "rejected") observation.lastRejectedStage = observation.stage
+  refreshScoutClaimPoolState(observation)
+}
+function scoutClaimQueryStage(value, observation) {
+  const query = typeof value === "string" ? value
+    : value && typeof value === "object" && typeof value.text === "string" ? value.text : ""
+  const sql = query.replace(/\s+/g, " ").trim().toLowerCase()
+  if (sql === "begin" || sql.startsWith("begin ")) return "begin"
+  if (sql === "commit" || sql.startsWith("commit ")) return "commit"
+  if (sql === "rollback" || sql.startsWith("rollback ")) return "rollback"
+  if (sql.includes("set_config('app.user_id'")) return "user_scope"
+  if (sql.startsWith("update \"sub_agent_tasks\"") && sql.includes("set \"status\" = 'running'")) return "task_update"
+  if (scoutClaimGraphStarted.has(observation)) return "graph"
+  if (sql.includes("\"agent_items\"") || sql.includes("\"agent_events\"") || sql.includes("task_graph")) {
+    scoutClaimGraphStarted.add(observation)
+    return "graph"
+  }
+  if (sql.includes("\"agent_sessions\"")) return sql.includes("for update") ? "session_lock" : "session_admission"
+  if (sql.includes("\"agent_turns\"") && sql.includes("for update")) return "turn_lock"
+  if (sql.includes("\"agent_outbox\"")) return "dispatch_lock"
+  if (sql.includes("\"agent_wait_conditions\"")) return "wait_lookup"
+  if (sql.includes("\"sub_agent_tasks\"")) {
+    if (sql.includes("count(*)")) return "running_count"
+    if (sql.includes("for update")) return sql.includes("\"roottaskid\"") ? "task_lock" : "root_lock"
+    if (sql.includes("\"parenttaskid\"")) {
+      scoutClaimGraphStarted.add(observation)
+      return "graph"
+    }
+    if (sql.includes("\"turnid\"") && sql.includes("\"roottaskid\"")) return "task_binding"
+  }
+  return "unknown_statement"
+}
+function observeScoutClaimClient(client, observation) {
+  if (!client || typeof client.query !== "function" || typeof client.release !== "function") {
+    observation.instrumentation = "unavailable"
+    return client
+  }
+  const originalQuery = client.query, originalRelease = client.release
+  const queryDescriptor = Object.getOwnPropertyDescriptor(client, "query")
+  const releaseDescriptor = Object.getOwnPropertyDescriptor(client, "release")
+  const internals = scoutClaimTraceInternals.get(observation)
+  const restore = () => {
+    if (queryDescriptor) Object.defineProperty(client, "query", queryDescriptor)
+    else delete client.query
+    if (releaseDescriptor) Object.defineProperty(client, "release", releaseDescriptor)
+    else delete client.release
+  }
+  try {
+    const observedQuery = function (...args) {
+      if (scoutClaimObservationContext.getStore() !== observation) return Reflect.apply(originalQuery, client, args)
+      const stage = scoutClaimQueryStage(args[0], observation), sequence = ++internals.querySequence
+      internals.activeQuerySequence = sequence
+      observation.queryCount = boundedClaimCounter(observation.queryCount + 1)
+      if (stage === "unknown_statement") observation.unknownStatementCount = boundedClaimCounter(observation.unknownStatementCount + 1)
+      setScoutClaimStage(observation, stage, "entered")
+      let result
+      try { result = Reflect.apply(originalQuery, client, args) }
+      catch (error) {
+        observation.queryRejectedCount = boundedClaimCounter(observation.queryRejectedCount + 1)
+        setScoutClaimStage(observation, stage, "rejected")
+        throw error
+      }
+      try {
+        const then = result && (typeof result === "object" || typeof result === "function") ? result.then : undefined
+        if (typeof then === "function") {
+          then.call(result, () => {
+            observation.queryReturnedCount = boundedClaimCounter(observation.queryReturnedCount + 1)
+            if (internals.activeQuerySequence === sequence) setScoutClaimStage(observation, stage, "returned")
+          }, () => {
+            observation.queryRejectedCount = boundedClaimCounter(observation.queryRejectedCount + 1)
+            if (internals.activeQuerySequence === sequence) setScoutClaimStage(observation, stage, "rejected")
+            else observation.lastRejectedStage = stage
+          })
+        } else {
+          observation.queryReturnedCount = boundedClaimCounter(observation.queryReturnedCount + 1)
+          if (internals.activeQuerySequence === sequence) setScoutClaimStage(observation, stage, "returned")
+        }
+      } catch { /* Observation failures never change the original query result. */ }
+      return result
+    }
+    const observedRelease = function (...args) {
+      if (scoutClaimObservationContext.getStore() !== observation) return Reflect.apply(originalRelease, client, args)
+      setScoutClaimStage(observation, "client_release", "entered")
+      try { restore() } catch { observation.instrumentation = "unavailable" }
+      try {
+        const result = Reflect.apply(originalRelease, client, args)
+        observation.clientReleased = true
+        setScoutClaimStage(observation, "client_release", "returned")
+        return result
+      } catch (error) {
+        setScoutClaimStage(observation, "client_release", "rejected")
+        throw error
+      }
+    }
+    Object.defineProperty(client, "query", { value: observedQuery, configurable: true, writable: true })
+    Object.defineProperty(client, "release", { value: observedRelease, configurable: true, writable: true })
+    observation.instrumentation = "available"
+  } catch {
+    try { restore() } catch { /* The inactive wrapper still forwards the original methods. */ }
+    observation.instrumentation = "unavailable"
+  }
+  return client
+}
+const scoutClaimObservedPool = new Proxy(pool, {
+  get(target, property) {
+    if (property !== "connect") {
+      const value = Reflect.get(target, property, target)
+      return typeof value === "function" ? value.bind(target) : value
+    }
+    const connect = Reflect.get(target, property, target)
+    return function (...args) {
+      const observation = scoutClaimObservationContext.getStore()
+      if (!observation || args.length !== 0) return Reflect.apply(connect, target, args)
+      observation.instrumentation = "pending"
+      setScoutClaimStage(observation, "pool_checkout", "entered")
+      let checkout
+      try { checkout = Reflect.apply(connect, target, args) }
+      catch (error) {
+        observation.instrumentation = "unavailable"
+        setScoutClaimStage(observation, "pool_checkout", "rejected")
+        throw error
+      }
+      if (!checkout || typeof checkout.then !== "function") {
+        observation.instrumentation = "unavailable"
+        observation.clientAcquired = Boolean(checkout)
+        setScoutClaimStage(observation, "pool_checkout", "returned")
+        return observeScoutClaimClient(checkout, observation)
+      }
+      return checkout.then(client => {
+        observation.clientAcquired = true
+        setScoutClaimStage(observation, "pool_checkout", "returned")
+        return observeScoutClaimClient(client, observation)
+      }, error => {
+        observation.instrumentation = "unavailable"
+        setScoutClaimStage(observation, "pool_checkout", "rejected")
+        throw error
+      })
+    }
+  },
+})
 function recoveryTraceBoolean(value) { return typeof value === "boolean" ? value : null }
 function armSubagentRecoveryTrace() {
   const target = process.env.AGENT_RUNTIME_PG_TEST_RECOVERY_TRACE_TASK_ID
   const supportedMode = mode === "resume-successive-replan"
     || mode === "resume-discovery" && ids.scoutHistoryWitness === true
   if (!supportedMode || process.env.NODE_ENV !== "test"
-    || typeof target !== "string" || !target || target.length > 256) return
+    || typeof target !== "string" || !target || target.length > 256
+    || mode === "resume-discovery" && (!hasScoutRestartScope() || target !== ids.scoutTaskId)) return
   subagentRecoveryTrace = { scanCount: 0, candidateNotSeenScanCount: 0, candidateSeenScanCount: 0,
     maxRecoveryPageCount: 0, maxFirstPageCandidateCount: 0, singleFullPageScanCount: 0, pagesTruncatedScanCount: 0,
     targetSeen: false, firstTargetSeenRejectionStage: null, waitProjectionDisposition: null,
@@ -141,6 +313,7 @@ function armSubagentRecoveryTrace() {
       lastScanTargetRecovered: null, scanHorizonComparable: false,
       claimLookupCount: 0, claimCallCount: 0, lastClaimPhase: "not_started",
       lastClaimOutcome: "none", executeCallCount: 0, lastExecutePhase: "not_started",
+      claimObservation: newScoutClaimObservation(),
     } } : {}) }
   const originalInfo = console.info.bind(console)
   console.info = (...args) => {
@@ -202,6 +375,7 @@ function armSubagentRecoveryTrace() {
 function emitSubagentRecoveryTrace() {
   if (!subagentRecoveryTrace || subagentRecoveryTraceEmitted) return
   subagentRecoveryTraceEmitted = true
+  if (subagentRecoveryTrace.scoutRestartOperations?.claimObservation) refreshScoutClaimPoolState(subagentRecoveryTrace.scoutRestartOperations.claimObservation)
   const marker = mode === "resume-discovery" ? "P3_DISCOVERY_SCOUT_RECOVERY_TRACE " : "P3_SUCCESSIVE_REPLAN_RECOVERY_TRACE "
   say(marker + JSON.stringify(subagentRecoveryTrace))
 }
@@ -350,7 +524,9 @@ function scoutRestartWaitObservation(request, callId, taskId, role) {
 }
 let observedScoutClaimOwner
 function scoutRestartTaskStore() {
-  const store = new PgSubagentTaskStore(pool, 12_000)
+  const observationEnabled = mode === "resume-discovery" && ids.scoutHistoryWitness === true
+    && Boolean(subagentRecoveryTrace?.scoutRestartOperations?.claimObservation)
+  const store = new PgSubagentTaskStore(observationEnabled ? scoutClaimObservedPool : pool, 12_000)
   if (!hasScoutRestartScope() || !record(ids.historyReference)) return store
   const recover = store.recoverExpired.bind(store), claim = store.claim.bind(store), finish = store.finish.bind(store)
   store.recoverExpired = async input => {
@@ -417,20 +593,30 @@ function scoutRestartTaskStore() {
       trace.lastClaimPhase = "store_claim_entered"
       trace.lastClaimOutcome = "none"
     }
+    const observation = trace?.claimObservation
+    const observeClaim = observation?.scope === "not_started"
     try {
-      const claimed = await claim(input)
+      if (observeClaim && observation) {
+        observation.scope = "exact_scout_attempt"
+        observation.claimOutcome = "entered"
+      }
+      const claimed = await (observeClaim && observation
+        ? scoutClaimObservationContext.run(observation, () => claim(input))
+        : claim(input))
       if (trace) {
         trace.lastClaimPhase = "store_claim_returned"
         trace.lastClaimOutcome = claimed === null ? "empty"
           : ownsScoutRestartRow(claimed) ? claimed.attemptCount === 2 ? "target_attempt_two" : "target_other_attempt"
             : "other"
       }
+      if (observeClaim && observation) observation.claimOutcome = "returned"
       return claimed
     } catch (error) {
       if (trace) {
         trace.lastClaimPhase = "store_claim_rejected"
         trace.lastClaimOutcome = "none"
       }
+      if (observeClaim && observation) observation.claimOutcome = "rejected"
       throw error
     }
   }

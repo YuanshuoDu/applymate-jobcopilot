@@ -6178,6 +6178,76 @@ const SCOUT_HISTORY_RESUME_CATEGORIES = new Set([
   "child_resume_wait_tool_call_conflict", "child_resume_invalid_shape", "database_deadlock", "database_serialization",
   "database_lock", "database_cancelled", "database_permission", "database_error", "other",
 ])
+const SCOUT_CLAIM_DIAGNOSTIC_STAGES = new Set([
+  "not_started", "pool_checkout", "begin", "session_lock", "user_scope", "task_binding", "turn_lock",
+  "session_admission", "root_lock", "task_lock", "dispatch_lock", "running_count", "wait_lookup", "graph",
+  "task_update", "commit", "rollback", "client_release", "unknown_statement",
+])
+const SCOUT_CLAIM_DIAGNOSTIC_OUTCOMES = new Set(["not_started", "entered", "returned", "rejected"])
+const SCOUT_CLAIM_DIAGNOSTIC_SCOPES = new Set(["not_started", "exact_scout_attempt"])
+const SCOUT_CLAIM_DIAGNOSTIC_INSTRUMENTATION = new Set(["not_started", "pending", "available", "unavailable"])
+
+function scoutClaimObservationDiagnostic(value: unknown): RecordValue | null {
+  const observation = record(value)
+  const observationKeys = ["scope", "claimOutcome", "stage", "stageOutcome", "instrumentation", "queryCount",
+    "queryReturnedCount", "queryRejectedCount", "unknownStatementCount", "lastRejectedStage", "clientAcquired",
+    "clientReleased", "pool"]
+  if (!observation || Object.keys(observation).length !== observationKeys.length
+    || !observationKeys.every(key => Object.hasOwn(observation, key))) return null
+  const scope = diagnosticEnum(observation.scope, SCOUT_CLAIM_DIAGNOSTIC_SCOPES)
+  const claimOutcome = diagnosticEnum(observation.claimOutcome, SCOUT_CLAIM_DIAGNOSTIC_OUTCOMES)
+  const stage = diagnosticEnum(observation.stage, SCOUT_CLAIM_DIAGNOSTIC_STAGES)
+  const stageOutcome = diagnosticEnum(observation.stageOutcome, SCOUT_CLAIM_DIAGNOSTIC_OUTCOMES)
+  const instrumentation = diagnosticEnum(observation.instrumentation, SCOUT_CLAIM_DIAGNOSTIC_INSTRUMENTATION)
+  const lastRejectedStage = observation.lastRejectedStage === null ? null
+    : diagnosticEnum(observation.lastRejectedStage, SCOUT_CLAIM_DIAGNOSTIC_STAGES)
+  const queryCount = diagnosticBoundedCount(observation.queryCount)
+  const queryReturnedCount = diagnosticBoundedCount(observation.queryReturnedCount)
+  const queryRejectedCount = diagnosticBoundedCount(observation.queryRejectedCount)
+  const unknownStatementCount = diagnosticBoundedCount(observation.unknownStatementCount)
+  const pool = record(observation.pool)
+  const poolKeys = ["max", "total", "idle", "waiting"]
+  const poolMax = pool && diagnosticBoundedCount(pool.max)
+  const poolTotal = pool && diagnosticBoundedCount(pool.total)
+  const poolIdle = pool && diagnosticBoundedCount(pool.idle)
+  const poolWaiting = pool && diagnosticBoundedCount(pool.waiting)
+  const clientAcquired = observation.clientAcquired
+  const clientReleased = observation.clientReleased
+  if (!scope || !claimOutcome || !stage || !stageOutcome || !instrumentation
+    || observation.lastRejectedStage !== null && !lastRejectedStage
+    || queryCount === null || queryReturnedCount === null || queryRejectedCount === null || unknownStatementCount === null
+    || !pool || Object.keys(pool).length !== poolKeys.length || !poolKeys.every(key => Object.hasOwn(pool, key))
+    || poolMax !== 5 || poolTotal === null || poolTotal > 5 || poolIdle === null || poolIdle > poolTotal
+    || poolWaiting === null || typeof clientAcquired !== "boolean" || typeof clientReleased !== "boolean"
+    || queryReturnedCount + queryRejectedCount > queryCount || unknownStatementCount > queryCount
+    || clientReleased && !clientAcquired || instrumentation === "available" && !clientAcquired
+    || queryRejectedCount > 0 && lastRejectedStage === null
+    || stageOutcome === "rejected" && lastRejectedStage !== stage
+    || lastRejectedStage !== null && queryRejectedCount === 0
+      && !(stageOutcome === "rejected" && (stage === "pool_checkout" || stage === "client_release"))) return null
+  if (scope === "not_started") {
+    if (claimOutcome !== "not_started" || stage !== "not_started" || stageOutcome !== "not_started"
+      || instrumentation !== "not_started" || queryCount !== 0 || queryReturnedCount !== 0
+      || queryRejectedCount !== 0 || unknownStatementCount !== 0 || lastRejectedStage !== null
+      || clientAcquired || clientReleased) return null
+  } else {
+    if (claimOutcome === "not_started"
+      || instrumentation === "not_started" && (stage !== "not_started" || stageOutcome !== "not_started"
+        || clientAcquired || queryCount !== 0 || claimOutcome !== "entered")
+      || instrumentation === "pending" && (stage !== "pool_checkout" || stageOutcome !== "entered"
+        || clientAcquired || queryCount !== 0)
+      || clientAcquired && (instrumentation === "not_started" || instrumentation === "pending")
+      || !clientAcquired && (queryCount !== 0 || clientReleased)
+      || clientReleased && stage !== "client_release"
+      || stage === "not_started" && claimOutcome !== "entered") return null
+  }
+  return {
+    scope, claimOutcome, stage, stageOutcome, instrumentation, queryCount, queryReturnedCount, queryRejectedCount,
+    unknownStatementCount, lastRejectedStage, clientAcquired, clientReleased,
+    pool: { max: poolMax, total: poolTotal, idle: poolIdle, waiting: poolWaiting },
+  }
+}
+
 const SCOUT_HISTORY_RESUME_VALIDATION_STAGES = new Set([
   "lease_fence", "source_ordinal", "wait_state", "wait_result_shape", "target_scope", "resolved_outcome", "tool_call",
   "call_binding", "receipt_pair", "receipt_identity", "receipt_ids", "receipt_deadline", "input_target_ids",
@@ -6200,8 +6270,9 @@ function boundedWorkerDiagnosticNumber(value: unknown, minimum: number, maximum:
 
 function scoutHistoryRecoveryTraceDiagnostic(worker: ProcessFixtureChild): RecordValue {
   const prefix = "P3_DISCOVERY_SCOUT_RECOVERY_TRACE "
-  const line = worker.output.find(value => value.startsWith(prefix))
-  if (!line) return { available: false }
+  const lines = worker.output.filter(value => value.startsWith(prefix))
+  if (lines.length !== 1) return { available: false }
+  const line = lines[0]
   try {
     const source = record(JSON.parse(line.slice(prefix.length)) as unknown)
     const dispatch = record(source?.dispatch)
@@ -6209,9 +6280,10 @@ function scoutHistoryRecoveryTraceDiagnostic(worker: ProcessFixtureChild): Recor
     const operationKeys = ["scanCallCount", "lastScanEntered", "lastScanReturned", "lastScanPhase",
       "lastScanTargetRecovered", "scanHorizonComparable", "claimLookupCount",
       "claimCallCount", "lastClaimPhase", "lastClaimOutcome",
-      "executeCallCount", "lastExecutePhase"]
+      "executeCallCount", "lastExecutePhase", "claimObservation"]
     const exactOperations = !!operations && Object.keys(operations).length === operationKeys.length
       && operationKeys.every(key => Object.hasOwn(operations, key))
+    const claimObservation = scoutClaimObservationDiagnostic(operations?.claimObservation)
     const expectedKeys = ["scanCount", "candidateNotSeenScanCount", "candidateSeenScanCount",
       "maxRecoveryPageCount", "maxFirstPageCandidateCount", "singleFullPageScanCount", "pagesTruncatedScanCount", "targetSeen",
       "firstTargetSeenRejectionStage", "waitProjectionDisposition", "waitProjectionStage", "childWaitResumable",
@@ -6223,7 +6295,8 @@ function scoutHistoryRecoveryTraceDiagnostic(worker: ProcessFixtureChild): Recor
       && SUCCESSIVE_RECOVERY_DISPATCH_FIELDS.every(key => Object.hasOwn(dispatch, key))
       ? Object.fromEntries(SUCCESSIVE_RECOVERY_DISPATCH_FIELDS.map(key =>
         [key, typeof dispatch[key] === "boolean" ? dispatch[key] : null])) : null
-    if (!exact || !exactOperations || source!.dispatch !== null && projectedDispatch === null) return { available: false }
+    if (!exact || !exactOperations || !claimObservation
+      || source!.dispatch !== null && projectedDispatch === null) return { available: false }
     const nullableEnum = (value: unknown, allowed: ReadonlySet<string>) => value === null
       ? null : diagnosticEnum(value, allowed) ?? "other"
     const nullableBoolean = (value: unknown) => typeof value === "boolean" ? value : null
@@ -6265,6 +6338,7 @@ function scoutHistoryRecoveryTraceDiagnostic(worker: ProcessFixtureChild): Recor
         executeCallCount: diagnosticBoundedCount(operations!.executeCallCount),
         lastExecutePhase: diagnosticEnum(operations!.lastExecutePhase,
           new Set(["not_started", "entered", "returned", "rejected"])) ?? "other",
+        claimObservation,
       },
     }
   } catch {
@@ -9034,6 +9108,12 @@ describe("compact TaskGraph wait failure diagnostics", () => {
         lastScanTargetRecovered: false, scanHorizonComparable: false,
         claimLookupCount: 0, claimCallCount: 0, lastClaimPhase: "not_started",
         lastClaimOutcome: "none", executeCallCount: 0, lastExecutePhase: "not_started",
+        claimObservation: {
+          scope: "not_started", claimOutcome: "not_started", stage: "not_started", stageOutcome: "not_started",
+          instrumentation: "not_started", queryCount: 0, queryReturnedCount: 0, queryRejectedCount: 0,
+          unknownStatementCount: 0, lastRejectedStage: null, clientAcquired: false, clientReleased: false,
+          pool: { max: 5, total: 2, idle: 1, waiting: 0 },
+        },
       },
     }
     const worker = { output: [`P3_DISCOVERY_SCOUT_RECOVERY_TRACE ${JSON.stringify(trace)}`] } as ProcessFixtureChild
@@ -9048,6 +9128,12 @@ describe("compact TaskGraph wait failure diagnostics", () => {
         lastScanTargetRecovered: false, scanHorizonComparable: false,
         claimLookupCount: 0, claimCallCount: 0, lastClaimPhase: "not_started",
         lastClaimOutcome: "none", executeCallCount: 0, lastExecutePhase: "not_started",
+        claimObservation: {
+          scope: "not_started", claimOutcome: "not_started", stage: "not_started", stageOutcome: "not_started",
+          instrumentation: "not_started", queryCount: 0, queryReturnedCount: 0, queryRejectedCount: 0,
+          unknownStatementCount: 0, lastRejectedStage: null, clientAcquired: false, clientReleased: false,
+          pool: { max: 5, total: 2, idle: 1, waiting: 0 },
+        },
       },
     })
     const extra = structuredClone(trace) as RecordValue
@@ -9067,6 +9153,75 @@ describe("compact TaskGraph wait failure diagnostics", () => {
     expect(scoutHistoryRecoveryTraceDiagnostic(inFlightWorker)).toMatchObject({
       scoutRestartOperations: { lastScanEntered: true, lastScanReturned: false, lastScanPhase: "entered" },
     })
+  })
+
+  it("projects exact Scout claim stages and rejects malformed or ambiguous observations", () => {
+    const poolState = { max: 5, total: 5, idle: 0, waiting: 0 }
+    const observation = (overrides: RecordValue = {}): RecordValue => ({
+      scope: "exact_scout_attempt", claimOutcome: "entered", stage: "pool_checkout", stageOutcome: "entered",
+      instrumentation: "pending", queryCount: 0, queryReturnedCount: 0, queryRejectedCount: 0,
+      unknownStatementCount: 0, lastRejectedStage: null, clientAcquired: false, clientReleased: false,
+      pool: poolState, ...overrides,
+    })
+    const workerFor = (claimObservation: RecordValue, duplicate = false): ProcessFixtureChild => {
+      const trace = {
+        scanCount: 0, candidateNotSeenScanCount: 0, candidateSeenScanCount: 0,
+        maxRecoveryPageCount: 0, maxFirstPageCandidateCount: 0, singleFullPageScanCount: 0,
+        pagesTruncatedScanCount: 0, targetSeen: false, firstTargetSeenRejectionStage: null,
+        waitProjectionDisposition: "skipped", waitProjectionStage: null, childWaitResumable: null,
+        waitRegistrationFound: null, waitRegistrationRejected: null, blockingExternalCall: null,
+        dispatch: null, malformedTrace: false,
+        scoutRestartOperations: {
+          scanCallCount: 0, lastScanEntered: false, lastScanReturned: false, lastScanPhase: "not_started",
+          lastScanTargetRecovered: null, scanHorizonComparable: false, claimLookupCount: 0, claimCallCount: 1,
+          lastClaimPhase: "store_claim_entered", lastClaimOutcome: "none", executeCallCount: 0,
+          lastExecutePhase: "not_started", claimObservation,
+        },
+      }
+      const line = `P3_DISCOVERY_SCOUT_RECOVERY_TRACE ${JSON.stringify(trace)}`
+      return { output: duplicate ? [line, line] : [line] } as ProcessFixtureChild
+    }
+    const claimProjection = (claimObservation: RecordValue, duplicate = false) => {
+      const projected = scoutHistoryRecoveryTraceDiagnostic(workerFor(claimObservation, duplicate))
+      return record(record(projected.scoutRestartOperations)?.claimObservation)
+    }
+    expect(claimProjection(observation({ pool: { ...poolState, waiting: 1 } }))).toMatchObject({
+      stage: "pool_checkout", stageOutcome: "entered", instrumentation: "pending", clientAcquired: false,
+      pool: { max: 5, total: 5, idle: 0, waiting: 1 },
+    })
+    expect(claimProjection(observation({ stage: "session_lock", stageOutcome: "entered", instrumentation: "available",
+      queryCount: 1, clientAcquired: true }))).toMatchObject({
+      stage: "session_lock", stageOutcome: "entered", instrumentation: "available", clientAcquired: true, queryCount: 1,
+      pool: { max: 5, total: 5, idle: 0, waiting: 0 },
+    })
+    expect(claimProjection(observation({ claimOutcome: "returned", stage: "client_release", stageOutcome: "returned",
+      instrumentation: "available", queryCount: 4, queryReturnedCount: 4, clientAcquired: true, clientReleased: true })))
+      .toMatchObject({ claimOutcome: "returned", stage: "client_release", clientReleased: true })
+    expect(claimProjection(observation({ claimOutcome: "rejected", stage: "client_release", stageOutcome: "returned",
+      instrumentation: "available", queryCount: 3, queryReturnedCount: 2, queryRejectedCount: 1,
+      lastRejectedStage: "session_lock", clientAcquired: true, clientReleased: true })))
+      .toMatchObject({ claimOutcome: "rejected", lastRejectedStage: "session_lock", clientReleased: true })
+    expect(claimProjection(observation({ stage: "unknown_statement", stageOutcome: "returned", instrumentation: "available",
+      queryCount: 1, queryReturnedCount: 1, unknownStatementCount: 1, clientAcquired: true })))
+      .toMatchObject({ stage: "unknown_statement", unknownStatementCount: 1 })
+
+    const missingStage = observation()
+    delete missingStage.stageOutcome
+    const polluted = observation()
+    Object.defineProperty(polluted, "__proto__", { value: { privateValue: true }, enumerable: true })
+    for (const invalid of [
+      observation({ scope: "foreign_attempt" }),
+      observation({ stage: "private SQL text" }),
+      observation({ queryCount: 10_001 }),
+      observation({ clientReleased: true }),
+      observation({ pool: { ...poolState, total: 6 } }),
+      observation({ privateId: "private-value" }),
+      observation({ pool: { ...poolState, privateId: "private-value" } }),
+      missingStage, polluted,
+    ]) expect(claimProjection(invalid)).toBeNull()
+    expect(claimProjection(observation(), true)).toBeNull()
+    const privateValue = observation({ privateId: "private-value" })
+    expect(scoutHistoryRecoveryTraceDiagnostic(workerFor(privateValue))).toEqual({ available: false })
   })
 
   it("classifies the Scout history waiter timeout by its fixed marker", () => {
