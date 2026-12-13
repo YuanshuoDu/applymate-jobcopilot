@@ -299,7 +299,7 @@ describePg("Worker HTTP shared Root output budget on disposable services", () =>
       expect(exchanges.map(({ operation, status, cap }) => ({ operation, status, cap }))).toEqual([
         { operation: "authorize", status: 200, cap: 64 }, { operation: "start", status: 200, cap: 64 },
       ])
-      expect(usageRouteMocks.loadAgentRoute).toHaveBeenCalledWith(userId)
+      expect(usageRouteMocks.loadAgentRoute).toHaveBeenCalledWith(userId, { expectedVersion: settingsVersion })
       expect(exchanges[0]?.input).toMatchObject(rootModelProfile)
       expect(exchanges[0]?.input.modelSettingsVersion).toBe(settingsVersion)
       expect(exchanges[0]?.modelSettingsVersion).toBe(settingsVersion)
