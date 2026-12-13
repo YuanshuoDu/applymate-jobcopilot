@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest"
+import { redactAgentEvent } from "./agent-redaction"
 
 import { validRootAcceptedInputPayload, validatedPayloadFields, type AgentEventPayloadGuards } from "./agent-redaction-event-payloads"
 import type { AgentEventRoutingContext } from "./agent-event-routing"
@@ -140,6 +141,58 @@ describe("approval resolution availability redaction contract", () => {
       const fields = validatedPayloadFields("approval.resolved", entry.payload, entry.route, guards)
       expect(fields?.includes("answerAvailable") ?? false).toBe(false)
     }
+  })
+})
+
+describe("reviewed approval wakeup availability redaction contract", () => {
+  const reviewTurnId = "reviewed_turn_1"
+  const waitId = `reviewed-application-review:${reviewTurnId}`
+  const itemId = `agent-wait:approval:${waitId}`
+  const toolCallId = `review_application:${reviewTurnId}`
+  const wakeupPayload = {
+    waitKind: "approval", waitId, itemId, turnId: reviewTurnId, toolCallId,
+    status: "approved", nextTurnRevision: 7, answerAvailable: false,
+  }
+  const wakeupRoute: AgentEventRoutingContext = {
+    ...route, turnId: reviewTurnId, itemId, taskId: null, actor: "user", correlationId: reviewTurnId,
+    causationId: "approval_resolved_event_1", outboxTopic: "agent.turn.wakeup",
+  }
+  const redactWakeup = (payload: Record<string, unknown>, routing = wakeupRoute) =>
+    redactAgentEvent({ type: "turn.wakeup", body: "", data: payload, routing }).data as Record<string, unknown>
+
+  it.each(["approved", "rejected"] as const)("preserves only the closed same-Turn reviewed false bit for %s", status => {
+    const safe = redactWakeup({ ...wakeupPayload, status })
+    expect(safe.answerAvailable).toBe(false)
+  })
+
+  it("keeps availability redacted for other identities, routes, shapes, and answer data", () => {
+    const ordinaryWaitId = "ordinary_approval"
+    const ordinaryItemId = `agent-wait:approval:${ordinaryWaitId}`
+    const cases: Array<{ payload: Record<string, unknown>; routing?: AgentEventRoutingContext }> = [
+      { payload: { ...wakeupPayload, answerAvailable: true } },
+      { payload: { ...wakeupPayload, answerAvailable: "[REDACTED]" } },
+      { payload: { ...wakeupPayload, extra: true } },
+      { payload: { ...wakeupPayload, toolCallId: "review_application:foreign_turn" } },
+      { payload: { ...wakeupPayload, status: "cancelled" } },
+      { payload: { ...wakeupPayload, nextTurnRevision: 0 } },
+      { payload: { ...wakeupPayload, waitId: ordinaryWaitId, itemId: ordinaryItemId, toolCallId: "ordinary_call" },
+        routing: { ...wakeupRoute, itemId: ordinaryItemId } },
+      { payload: wakeupPayload, routing: { ...wakeupRoute, turnId: "foreign_turn" } },
+      { payload: wakeupPayload, routing: { ...wakeupRoute, correlationId: "foreign_turn" } },
+      { payload: wakeupPayload, routing: { ...wakeupRoute, itemId: "foreign_item" } },
+      { payload: wakeupPayload, routing: { ...wakeupRoute, causationId: null } },
+      { payload: wakeupPayload, routing: { ...wakeupRoute, actor: "system" } },
+      { payload: wakeupPayload, routing: { ...wakeupRoute, outboxTopic: "agent.session.event" } },
+      { payload: wakeupPayload, routing: { ...wakeupRoute, taskId: "task_1" } },
+    ]
+    for (const entry of cases) expect(redactWakeup(entry.payload, entry.routing).answerAvailable).toBe("[REDACTED]")
+
+    const missing = redactWakeup({ ...wakeupPayload, answerAvailable: undefined })
+    expect(missing).not.toHaveProperty("answerAvailable")
+    const privateData = redactWakeup({ ...wakeupPayload, answer: "private answer", rawText: "private source" })
+    expect(privateData.answerAvailable).toBe("[REDACTED]")
+    expect(privateData.answer).toBe("[REDACTED]")
+    expect(privateData.rawText).toBe("[REDACTED]")
   })
 })
 

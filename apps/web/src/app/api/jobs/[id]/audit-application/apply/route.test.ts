@@ -182,6 +182,7 @@ describe('POST /api/jobs/[id]/audit-application/apply', () => {
     const body = await response.json()
 
     expect(response.status).toBe(200)
+    expect(mocks.withLock.mock.calls[1]?.[2]).toEqual({ sourceMaterialFence: true })
     expect(body.audit.findings[0]).toMatchObject({ applied: true, target: 'summary', proposedValue: 'Supported summary.' })
     expect(mocks.resumeVersionCreate).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ resumeId: 'resume_final', content: resumeContent }) }))
     expect(mocks.resumeUpdate).toHaveBeenCalledWith(expect.objectContaining({ data: { content: { ...resumeContent, summary: 'Supported summary.' } } }))
@@ -211,6 +212,7 @@ describe('POST /api/jobs/[id]/audit-application/apply', () => {
 
     expect(response.status).toBe(200)
     expect(body.audit.findings[0].applied).toBe(true)
+    expect(mocks.withLock.mock.calls[1]?.[2]).toBeUndefined()
     expect(mocks.coverLetterUpdate).toHaveBeenCalledWith(expect.objectContaining({ data: { content: 'Dear Acme, I bring supported delivery experience.' } }))
     expect(mocks.resumeUpdate).not.toHaveBeenCalled()
   })

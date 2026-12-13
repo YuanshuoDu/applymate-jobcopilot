@@ -7,19 +7,13 @@ import { verifyWorkbenchSubmitReplay } from "@/lib/agent/approval/decision"
 import { updateAgentSession } from "@/lib/agent/session/repository"
 import { resumeLegacyApprovalTurnInTransaction } from "@/lib/agent/approval/legacy-approval-fence"
 import { isFeatureAllowed, resolveAiAccess } from "@/lib/entitlements"
-import {
-  approvalActionPolicyError, applicationPayload, approvalTitle, canonicalApprovalResponse, legacyApprovalErrorResponse,
-  readBody, replayConsumedSubmitApproval, safeEventFields, serializeEvent, type ScopedApproval,
-} from "@/lib/agent/session-actions/support"
-import {
-  consumeReceiptForApproval, handleApprovedResumeTailoring, handleConfirmedTailoredResume,
+import { markSubmitQueueRetry, readSubmitQueueRetrySnapshot } from "@/lib/agent/session-actions/submit-queue-retry"
+import { approvalActionPolicyError, applicationPayload, approvalTitle, canonicalApprovalResponse, legacyApprovalErrorResponse,
+  readBody, replayConsumedSubmitApproval, safeEventFields, serializeEvent, type ScopedApproval } from "@/lib/agent/session-actions/support"
+import { consumeReceiptForApproval, handleApprovedResumeTailoring, handleConfirmedTailoredResume,
   handleCreateAutomationAction, handleRetryApplicationFillAction, handleConfirmSubmissionNotReceivedAction, handleReviewApplicationApproval,
-  validateReceiptForApproval,
-} from "@/lib/agent/session-actions/handlers"
-
-type RouteCtx = { params: Promise<{ id: string }> }
-type WorkbenchApprovalFence = { expectedTurnId: string; expectedRevision: number }
-
+  validateReceiptForApproval } from "@/lib/agent/session-actions/handlers"
+type RouteCtx = { params: Promise<{ id: string }> }; type WorkbenchApprovalFence = { expectedTurnId: string; expectedRevision: number }
 function readWorkbenchApprovalFence(value: unknown): WorkbenchApprovalFence | null | false {
   const row = value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null
   if (!row || (!Object.prototype.hasOwnProperty.call(row, "expectedTurnId") && !Object.prototype.hasOwnProperty.call(row, "expectedRevision"))) return null
@@ -27,7 +21,6 @@ function readWorkbenchApprovalFence(value: unknown): WorkbenchApprovalFence | nu
     || typeof row.expectedRevision !== "number" || !Number.isSafeInteger(row.expectedRevision) || row.expectedRevision < 0 || row.expectedRevision === Number.MAX_SAFE_INTEGER) return false
   return { expectedTurnId: row.expectedTurnId, expectedRevision: row.expectedRevision }
 }
-
 export async function POST(req: NextRequest, ctx: RouteCtx) {
   const auth = await requireAuth(req)
   if (isErrorResponse(auth)) return auth
@@ -64,12 +57,20 @@ export async function POST(req: NextRequest, ctx: RouteCtx) {
         }) : null
         if (replay) return replay
       }
-      if (!workbenchFence && action.decision === "approved" && applicationFillTaskGraphEnabled()) {
+      if (!workbenchFence && (action.decision === "approved" || action.decision === "rejected") && applicationFillTaskGraphEnabled()) {
         const prior = await db.agentApproval.findFirst({
-          where: { id: action.approvalId, sessionId: id, userId: auth.userId, status: "approved", type: "review_application" },
-          select: { payload: true },
+          where: { id: action.approvalId, sessionId: id, userId: auth.userId, status: action.decision, type: "review_application" },
+          select: { id: true, type: true, payload: true, turnId: true, toolCallId: true, jobId: true, revision: true, expiresAt: true },
         })
-        const payload = applicationPayload(prior?.payload)
+        if (prior?.turnId && prior.id === `reviewed-application-review:${prior.turnId}` && prior.toolCallId === `review_application:${prior.turnId}`) {
+          if (action.decision === "approved" && !action.receiptNonce) return err("A scoped receipt is required to approve this action", 428)
+          const replay = await resolveLegacyApproval(db, { approval: prior, userId: auth.userId, sessionId: id,
+            decision: action.decision, receiptNonce: action.receiptNonce }, { beforeLegacyOnlyResolve: async () => { throw new Error("Reviewed approval requires the canonical wait") } }).catch(() => null)
+          return replay?.disposition === "canonical_wait" && replay.result.disposition === "duplicate"
+            ? canonicalApprovalResponse(replay) : err("Reviewed approval replay is unavailable", 409)
+        }
+        if (prior?.id.startsWith("reviewed-application-review:") || prior?.toolCallId?.startsWith("review_application:")) return err("Reviewed approval replay is unavailable", 409)
+        const payload = action.decision === "approved" ? applicationPayload(prior?.payload) : null
         if (payload) {
           const task = await db.applicationTask.findFirst({
             where: { id: payload.applicationTaskId, userId: auth.userId, sessionId: id, jobId: payload.jobId },
@@ -92,9 +93,11 @@ export async function POST(req: NextRequest, ctx: RouteCtx) {
       }
       return err("Approval is no longer pending", 409)
     }
-
     if (workbenchFence && (approval.type !== "submit_application" || (action.decision !== "approved" && action.decision !== "rejected")
       || approval.turnId !== workbenchFence.expectedTurnId)) return err("Workbench submission receipt no longer matches the selected action", 409)
+    const reviewed = approval.type === "review_application" && !!approval.turnId && approval.id === `reviewed-application-review:${approval.turnId}` && approval.toolCallId === `review_application:${approval.turnId}`
+    if (!reviewed && approval.type === "review_application" && (approval.id.startsWith("reviewed-application-review:") || approval.toolCallId?.startsWith("review_application:"))) return err("Reviewed approval does not match its Turn", 409)
+    if (reviewed && action.decision !== "approved" && action.decision !== "rejected") return err("Reviewed approval decision is invalid", 400)
     const policyError = approvalActionPolicyError(approval, action.decision, Boolean(action.receiptNonce), auth.userId, id)
     if (policyError) return policyError
     if (action.decision === "approved" && !action.receiptNonce) return err("A scoped receipt is required to approve this action", 428)
@@ -111,9 +114,11 @@ export async function POST(req: NextRequest, ctx: RouteCtx) {
             approval, userId: auth.userId, sessionId: id, expectedTurnId: workbenchFence.expectedTurnId,
             expectedRevision: workbenchFence.expectedRevision, decision, nonce: action.receiptNonce,
           })
-        : await resolveLegacyApproval(db, { approval, userId: auth.userId, sessionId: id, decision }, {
-            beforeResolve: action.decision === "approved" ? () => validateReceiptForApproval(approval!, action.receiptNonce!, auth.userId, id) : undefined,
+        : await resolveLegacyApproval(db, { approval, userId: auth.userId, sessionId: id, decision, ...(reviewed ? { receiptNonce: action.receiptNonce } : {}) }, {
+            beforeResolve: action.decision === "approved" && !reviewed ? () => validateReceiptForApproval(approval!, action.receiptNonce!, auth.userId, id) : undefined,
+            ...(reviewed ? { beforeLegacyOnlyResolve: async () => { throw new Error("Reviewed approval requires the canonical wait") } } : {}),
           })
+      if (reviewed && resolution?.disposition !== "canonical_wait") return err("Reviewed approval requires the canonical wait", 409)
       if (resolution?.disposition === "canonical_wait") {
         const canonicalSubmissionDeclined = approval.type === "submit_application"
           && (action.decision === "rejected" || action.decision === "cancelled")
@@ -172,12 +177,12 @@ export async function POST(req: NextRequest, ctx: RouteCtx) {
     const response = await handleReviewApplicationApproval(id, auth.userId, action, approval)
     if (response) return response
   }
-
   if (action.decision === "approved" && approval?.type === "submit_application") {
     const payload = applicationPayload(approval.payload)
     if (!payload) return err("Submission authorization is missing its task.", 400)
     const job = await db.job.findFirst({ where: { id: payload.jobId, userId: auth.userId }, select: { url: true } })
     if (!job) return err("Job not found", 404)
+    const retrySnapshot = approval.turnId && approval.jobId === payload.jobId ? await readSubmitQueueRetrySnapshot(db, { userId: auth.userId, sessionId: id, applicationTaskId: payload.applicationTaskId, jobId: payload.jobId, fillTurnId: approval.turnId, approvalId: approval.id }).catch(() => null) : null
     let queued: { taskId: string }
     try {
       queued = await queueAutonomousApplication({
@@ -186,13 +191,9 @@ export async function POST(req: NextRequest, ctx: RouteCtx) {
       })
     } catch (error) {
       const message = error instanceof Error ? error.message : "Could not queue the approved application."
-      await db.applicationTask.updateMany({
-        where: { id: payload.applicationTaskId, userId: auth.userId, status: "waiting_for_authorization" },
-        data: { status: "waiting_for_authorization", checkpoint: "queue_retry", error: message },
-      })
+      await markSubmitQueueRetry(db, retrySnapshot, message)
       return err(message, 409)
     }
-
     let projectedEvent: ReturnType<typeof serializeEvent> | null = null
     try {
       const event = await db.agentTranscriptEvent.create({
@@ -209,7 +210,6 @@ export async function POST(req: NextRequest, ctx: RouteCtx) {
       return ok({ event: projectedEvent, queued: true, taskId: queued.taskId, duplicate: false, projectionPending: true })
     }
   }
-
   if (approval?.type === "submit_application") {
     const payload = applicationPayload(approval.payload)
     if (payload) {
@@ -237,7 +237,6 @@ export async function POST(req: NextRequest, ctx: RouteCtx) {
       }
     }
   }
-
   const event = await db.agentTranscriptEvent.create({
     data: {
       sessionId: id, taskId: null, type: "approval_response", speaker: "You",

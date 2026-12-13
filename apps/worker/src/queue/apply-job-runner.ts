@@ -4,6 +4,8 @@ import type { Job } from "bullmq";
 import { getPool } from "../db/apply-results.js";
 import * as legacyFillOutcomes from "./legacy-apply-outcomes.js";
 import { loadTaskContext, type TaskContext } from "../db/load-task-context.js";
+import { hasReviewedSubmissionEvidence, readReviewedApplicationSubmitSelection } from "../db/reviewed-application-submit-material.js";
+import { turnEngineTenantTransaction } from "../runtime/turns/turn-engine-owner-sql.js";
 import {
   claimApplicationTask,
   finishApplicationTask,
@@ -27,7 +29,7 @@ import { APPLY_TIMEOUT_MS, createApplyJobFinalization, finalizeApplyJob, handleA
 import { runApplyBrowserSession } from "./apply-browser-session.js";
 import { loadApprovedTurnScope } from "./application-submission-route-gate.js";
 import { handOffUnavailableUnattendedTask } from "./apply-job-outcomes.js";
-
+import { awaitApplyBrowserExecution } from "./apply-job-browser-deadline.js";
 export type ApplyJobRunState = {
   resultWritten: boolean;
   resultWriteStarted: boolean;
@@ -63,7 +65,6 @@ export type ApplyJobRunState = {
   usedFlow: string | null;
   harnessResult: HarnessResult | null;
 };
-
 export type ApplyJobLifecycle = {
   closeActivePage(): Promise<void>;
   closeActiveSubmissionContext(): Promise<void>;
@@ -71,9 +72,7 @@ export type ApplyJobLifecycle = {
   releaseSubmissionFence(commit: boolean): Promise<void>;
   markSubmissionUncertain(message: string): Promise<SubmissionUncertainTaskWrite>;
 };
-
 export type SubmissionUncertainTaskWrite = "written" | "superseded" | "failed";
-
 export type ApplyJobRunContext = {
   job: Job<ApplyTaskPayload>;
   payload: ApplyTaskPayload;
@@ -88,7 +87,6 @@ export type ApplyJobRunContext = {
   isQueuePaused(): Promise<boolean>;
   state: ApplyJobRunState;
 };
-
 export function createApplyJobProcessor(dependencies: { isQueuePaused(): Promise<boolean> }) {
   return async (job: Job<ApplyTaskPayload>): Promise<void> => {
     const payload = job.data;
@@ -146,7 +144,6 @@ export function createApplyJobProcessor(dependencies: { isQueuePaused(): Promise
       isQueuePaused: dependencies.isQueuePaused, state,
     };
     context.lifecycle = createApplyJobFinalization(context);
-
     try {
       if (!validSubmitPayload) throw new Error("Canonical application submission identity is missing or malformed.");
       if (!applicationTaskId || !operation) {
@@ -179,8 +176,23 @@ export function createApplyJobProcessor(dependencies: { isQueuePaused(): Promise
       }
       const limit = await checkRateLimit(userId, domain);
       if (!limit.allowed) throw new Error("RATE_LIMITED:" + (limit.retryAfterMs ?? 60_000));
-
-      context.taskContext = await loadTaskContext(getPool(), userId, jobId, applyUrl, applicationTaskId);
+      const pool = getPool();
+      const approved = submissionIdentity && await loadApprovedTurnScope(submissionIdentity, executionId, workerTaskId);
+      state.approvedTurnScope = approved;
+      const reviewed = approved ? await turnEngineTenantTransaction(pool, approved.userId, async client => {
+        const task = await client.query(`SELECT "sessionId", "fillTurnId", "fillTurnSessionId", "fillTurnUserId" FROM "application_tasks"
+          WHERE "id" = $1 AND "userId" = $2 AND "jobId" = $3 AND "sessionId" = $4 AND "fillTurnId" = $5
+            AND "fillTurnSessionId" = $4 AND "fillTurnUserId" = $2 AND "workerTaskId" = $6 LIMIT 2`,
+        [approved.applicationTaskId, approved.userId, approved.jobId, approved.sessionId, approved.fillTurnId, workerTaskId]);
+        if (task.rows.length === 0) return null;
+        const selection = task.rows.length === 1 ? await readReviewedApplicationSubmitSelection(client, approved) : { kind: "invalid" as const };
+        if (selection.kind !== "selected" && (selection.kind !== "absent" || await hasReviewedSubmissionEvidence(client, approved))) {
+          throw new Error("Reviewed application context selector is unavailable.");
+        }
+        return selection.kind === "selected" ? approved : undefined;
+      }) : undefined;
+      if (reviewed === null) { state.submissionSuperseded = true; return; }
+      context.taskContext = await loadTaskContext(pool, userId, jobId, applyUrl, applicationTaskId, reviewed);
       const actualUrlControl = context.taskContext.applyUrl === applyUrl
         ? initialControl
         : await evaluateUnattendedApplyControl(getPool(), context.taskContext.applyUrl, userId);
@@ -195,10 +207,9 @@ export function createApplyJobProcessor(dependencies: { isQueuePaused(): Promise
         return;
       }
       state.flow = actualUrlControl.flow;
-
       if (operation === "submit" && submissionIdentity) {
-        state.approvedTurnScope = await loadApprovedTurnScope(submissionIdentity, executionId, workerTaskId);
-        if (await isApplicationSubmissionStopped(getPool(), state.approvedTurnScope)) {
+        if (!approved) throw new Error("Application submission approval scope is unavailable.");
+        if (await isApplicationSubmissionStopped(getPool(), approved)) {
           if (!await persistStoppedSubmission({
             identity: submissionIdentity, jobTitle: context.taskContext.jobTitle,
             jobCompany: context.taskContext.jobCompany, startedAt: context.startedAt,
@@ -207,7 +218,7 @@ export function createApplyJobProcessor(dependencies: { isQueuePaused(): Promise
           return;
         }
         state.stopProbe = startApplicationSubmissionStopProbe({
-          pool: getPool(), scope: state.approvedTurnScope, closePage: context.lifecycle.closeActivePage,
+          pool: getPool(), scope: approved, closePage: context.lifecycle.closeActivePage,
           controller: state.stopController, hasSubmissionStarted: () => state.submissionRequestStarted,
           onStopped: () => { state.turnStopped = true; },
           onUnavailable: (error) => {
@@ -225,13 +236,9 @@ export function createApplyJobProcessor(dependencies: { isQueuePaused(): Promise
         }
         state.submissionClaimed = true;
       }
-
       const browserExecution = runApplyBrowserSession(context);
       state.activeBrowserExecution = browserExecution;
-      await Promise.race([
-        browserExecution,
-        new Promise<never>((_, reject) => setTimeout(() => reject(new Error("Apply timeout: exceeded 5 minutes")), APPLY_TIMEOUT_MS)),
-      ]);
+      await awaitApplyBrowserExecution(browserExecution, APPLY_TIMEOUT_MS);
     } catch (error: unknown) {
       if (await handleApplyJobFailure(context, error)) throw error;
     } finally {

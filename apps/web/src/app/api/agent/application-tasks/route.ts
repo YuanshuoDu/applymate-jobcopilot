@@ -4,6 +4,7 @@ import { Prisma } from "@prisma/client"
 import { db } from "@/lib/db"
 import { applicationTaskSummary, projectApplicationTaskReadViews } from "@/lib/agent/application-task-view"
 import { readApplicationSubmissionEvidence } from "@/lib/agent/application-submission-evidence-read"
+import { readReviewedFillDeliveryStatuses } from "@/lib/agent/approval/reviewed-fill-delivery-status"
 import { sanitizeConfirmedAnswers } from "@/lib/agent/application-task-input"
 import { applicationFillTaskGraphEnabled, queueApplicationFill } from "@/lib/auto-apply"
 import { isApplicationFillRetryReadyProjection } from "@/lib/agent/control-plane/commands/application-fill-preflight"
@@ -32,7 +33,6 @@ function questionWaitId(value: unknown): string | null {
   const waitId = value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>).waitId : null
   return typeof waitId === "string" && waitId.trim() ? waitId : null
 }
-
 async function queueTaskGraphResume(task: ResumeTask, userId: string, duplicateOnly = false): Promise<Response> {
   try {
     const queued = await queueApplicationFill({ userId, jobId: task.job.id, applyUrl: task.job.url, applicationTaskId: task.id, sessionId: task.sessionId!, resumeAfterUserInput: true })
@@ -42,18 +42,22 @@ async function queueTaskGraphResume(task: ResumeTask, userId: string, duplicateO
     return err(error instanceof Error ? error.message : "Could not resume the application fill pass", 409)
   }
 }
-
 async function returnTaskGraphResumeDuplicate(task: ResumeTask, userId: string, waitId: string, answers?: Record<string, string>): Promise<Response> {
   if (!hasBoundFillTurn(task, userId)) return err("This application has no scoped TaskGraph fill Turn to resume", 409)
   if (questionWaitId(task.question) !== waitId) return err("This form-answer wait has changed; refresh before answering", 409)
   if (answers && !answersMatchPersisted(answers, task.confirmedAnswers)) return err("The submitted answers do not match the answers already saved for this fill", 409)
   return queueTaskGraphResume(task, userId, true)
 }
-
 export async function GET(req: NextRequest) {
   const auth = await requireAuth(req)
   if (isErrorResponse(auth)) return auth
   const params = new URL(req.url).searchParams
+  if (params.get("projection") === "reviewed-fill-delivery") {
+    const sessionId = params.get("sessionId")
+    if (!sessionId) return err("Session id is required", 400)
+    const response = ok(await readReviewedFillDeliveryStatuses(db, auth.userId, sessionId))
+    response.headers.set("Cache-Control", "no-store, private"); return response
+  }
   if (params.get("projection") === "cancelled-fill-retry") {
     const sessionId = params.get("sessionId")
     if (!sessionId) return err("Session id is required", 400)
@@ -81,7 +85,6 @@ export async function GET(req: NextRequest) {
   const submissionEvidence = await readApplicationSubmissionEvidence(db, auth.userId, tasks)
   return ok({ tasks: projectApplicationTaskReadViews(tasks, submissionEvidence), summary: applicationTaskSummary(tasks) })
 }
-
 export async function DELETE(req: NextRequest) {
   const auth = await requireAuth(req)
   if (isErrorResponse(auth)) return auth
@@ -149,7 +152,6 @@ export async function DELETE(req: NextRequest) {
   }
   return ok({ cancelled: true })
 }
-
 /** Resume a paused fill pass after the user has supplied the requested facts. */
 export async function PATCH(req: NextRequest) {
   const auth = await requireAuth(req)
@@ -169,14 +171,12 @@ export async function PATCH(req: NextRequest) {
   if (taskGraph && (!waitId || questionWaitId(task.question) !== waitId)) return err("This form-answer wait has changed; refresh before answering", 409)
   const answers = action === "answer_and_resume" ? sanitizeConfirmedAnswers(task.question, body?.answers) : null
   if (action === "answer_and_resume" && !answers) return err("Provide a concise answer for at least one requested field", 400)
-
   if (taskGraph) {
     const resumeTask = task as ResumeTask
     if (task.status !== "waiting_for_user" || task.checkpoint !== "form_answer_required") {
       return returnTaskGraphResumeDuplicate(resumeTask, auth.userId, waitId, answers ?? undefined)
     }
     if (!hasBoundFillTurn(resumeTask, auth.userId)) return err("This application has no scoped TaskGraph fill Turn to resume", 409)
-
     if (answers && !answersMatchPersisted(answers, task.confirmedAnswers)) {
       const merged = { ...confirmedAnswers(task.confirmedAnswers), ...answers }
       const saved = await db.$transaction(async tx => {
@@ -215,7 +215,6 @@ export async function PATCH(req: NextRequest) {
         return err("This task changed before the requested answers could be saved", 409)
       }
     }
-
     try {
       const queued = await queueApplicationFill({
         userId: auth.userId, jobId: task.job.id, applyUrl: task.job.url, applicationTaskId: task.id,
@@ -226,7 +225,6 @@ export async function PATCH(req: NextRequest) {
       return err(error instanceof Error ? error.message : "Could not resume the application fill pass", 409)
     }
   }
-
   // Preserve the legacy ApplyQueue behavior while TaskGraph routing is disabled.
   if (action === "answer_and_resume") {
     const existing = task.confirmedAnswers && typeof task.confirmedAnswers === "object" && !Array.isArray(task.confirmedAnswers)

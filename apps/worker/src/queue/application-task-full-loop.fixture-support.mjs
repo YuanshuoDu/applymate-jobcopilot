@@ -3,7 +3,7 @@ const MODEL_FAILURE_CODES = new Set([
   "application_fill_fixture_model_validation_failed", "application_fill_tool_transcript_invalid", "application_fill_tool_use_id_invalid",
   "application_fill_plan_receipt_missing_ready_task", "application_fill_plan_receipt_invalid", "application_fill_wait_limit_exceeded",
   "application_fill_wait_output_missing", "application_fill_wait_output_invalid", "application_fill_wait_scope_or_status_invalid",
-  "application_fill_wait_terminal_interrupted", "application_fill_wait_terminal_closed", "application_fill_child_terminal_status_invalid",
+  "application_fill_wait_terminal_interrupted", "application_fill_wait_terminal_closed", "application_fill_child_terminal_status_invalid", "reviewed_source_artifact_invalid", "reviewed_source_tool_receipt_invalid",
 ])
 function modelValidationFailure(code) {
   const safeCode = MODEL_FAILURE_CODES.has(code) ? code : "application_fill_fixture_model_validation_failed"
@@ -247,4 +247,4 @@ function fixtureModel() {
     registry: {}, candidates: [],
   }
 }
-export { HOST, fixtureModel, required, safeBlockedTarget }
+export { HOST, fixtureModel, required, safeBlockedTarget, modelProfile, assertToolMessagePairs, toolUses, correlatedToolOutput, isRecord, failModel }

@@ -122,7 +122,63 @@ describe("runGreenhouseFlow", () => {
     expect(result.status).toBe("submission_blocked");
     expect(result.error).toContain("denied");
   });
+
+  it("fills only the exact reviewed content into one supported empty textarea", async () => {
+    const approved = "Verified source text.\nSecond line.";
+    const previous = "Stale database draft.";
+    const fixture = reviewedPage();
+    const onFilled = vi.fn();
+    const result = await runGreenhouseFlow(fixture.page, {
+      jobId: "job-reviewed", applyUrl: "https://boards.greenhouse.io/acme/jobs/1",
+      persona: { coverLetter: previous }, jobTitle: "Engineer", jobCompany: "Acme", resumePath: "db:resume",
+    }, { content: approved, signal: new AbortController().signal, onFilled });
+
+    expect(result).toMatchObject({ status: "manual", reviewReady: true, log: [{ field: "coverLetter", action: "fill" }] });
+    expect(fixture.field.fill).toHaveBeenCalledExactlyOnceWith(approved, { timeout: 1_000 });
+    await expect(fixture.field.inputValue()).resolves.toBe(approved);
+    expect(onFilled).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ locator: fixture.field }));
+    expect(JSON.stringify(result)).not.toContain(approved);
+    expect(fixture.page.fill).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { current: "Existing value" },
+    { count: 2 },
+    { tagName: "DIV" },
+    { maxLength: 8 },
+  ])("fails closed when the reviewed cover-letter field is unavailable %#", async override => {
+    const fixture = reviewedPage(override);
+    const onFilled = vi.fn();
+    const result = await runGreenhouseFlow(fixture.page, {
+      jobId: "job-reviewed", applyUrl: "https://boards.greenhouse.io/acme/jobs/1", persona: { coverLetter: "stale" },
+      jobTitle: "Engineer", jobCompany: "Acme", resumePath: "db:resume",
+    }, { content: "Verified source text.", signal: new AbortController().signal, onFilled });
+
+    expect(result).toMatchObject({ reviewReady: false, waitReason: "stale_review" });
+    expect(fixture.field.fill).not.toHaveBeenCalled();
+    expect(onFilled).not.toHaveBeenCalled();
+  });
 });
+
+function reviewedPage(options: { current?: string; count?: number; tagName?: string; maxLength?: number } = {}) {
+  const element = {
+    tagName: options.tagName ?? "TEXTAREA", value: options.current ?? "", readOnly: false,
+    maxLength: options.maxLength ?? 2_000, matches: vi.fn(() => false),
+  } as unknown as HTMLTextAreaElement;
+  const field = {
+    filter: vi.fn(() => field),
+    count: vi.fn(async () => options.count ?? 1),
+    evaluate: vi.fn(async (run: (target: HTMLTextAreaElement, length: number) => boolean, length: number) => run(element, length)),
+    fill: vi.fn(async (value: string) => { element.value = value; }),
+    inputValue: vi.fn(async () => element.value),
+  };
+  const page = {
+    locator: vi.fn(() => field),
+    $$: vi.fn(async () => []),
+    fill: vi.fn(), type: vi.fn(),
+  } as unknown as Page;
+  return { page, field };
+}
 
 describe("detectFlow", () => {
   it("greenhouse URL detected", () => {

@@ -4,6 +4,8 @@ import { appendAgentEventWithOutboxInTransaction } from "../session/fact-store"
 import { projectQuestionWaitInTransaction } from "./item-projector"
 import { waitItemId } from "./item-ids"
 import { resolvePendingApprovalInTransaction, type PendingApprovalDecisionInput } from "../approval/decision"
+import { lockReviewedApprovalPrefix } from "../approval/reviewed-fill-source-binding"
+import { exactReviewedApprovalReplay } from "../approval/reviewed-fill-handoff-outbox"
 import { ApprovalStoreError } from "../approval/types"
 import {
   AgentWaitError,
@@ -27,17 +29,11 @@ type JsonRecord = Record<string, unknown>
 
 const WAITING_STATUSES = new Set(["waiting_for_approval", "waiting_for_user"])
 
-function json(value: unknown): Prisma.InputJsonValue {
-  return value as Prisma.InputJsonValue
-}
+function json(value: unknown): Prisma.InputJsonValue { return value as Prisma.InputJsonValue }
 
-function record(value: unknown): JsonRecord {
-  return value && typeof value === "object" && !Array.isArray(value) ? value as JsonRecord : {}
-}
+function record(value: unknown): JsonRecord { return value && typeof value === "object" && !Array.isArray(value) ? value as JsonRecord : {} }
 
-function commandKey(clientMessageId: string): string {
-  return `agent-wait-command:${clientMessageId}`
-}
+function commandKey(clientMessageId: string): string { return `agent-wait-command:${clientMessageId}` }
 
 async function lockSession(tx: Tx, sessionId: string, userId: string): Promise<void> {
   const rows = await tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`
@@ -184,9 +180,13 @@ export async function createQuestionWait(db: PrismaClient, input: QuestionWaitIn
 
 export async function decideApproval(db: PrismaClient, input: ApprovalDecisionInput, options?: { receiptFence?: NonNullable<PendingApprovalDecisionInput["receiptFence"]>; rejectSubmitApproval?: true }): Promise<WaitCommandResult> {
   return db.$transaction(async (tx) => {
-    await lockSession(tx, input.sessionId, input.userId)
+    const sourceMaterialFenceAcquired = await lockReviewedApprovalPrefix(tx,
+      { approvalId: input.waitId, userId: input.userId, sessionId: input.sessionId }, () => lockSession(tx, input.sessionId, input.userId))
     const duplicate = await duplicateResult(tx, commandKey(input.clientMessageId))
-    if (duplicate) return duplicate
+    if (duplicate) {
+      if (!await exactReviewedApprovalReplay(tx, input, duplicate, sourceMaterialFenceAcquired)) throw waitNotPending()
+      return duplicate
+    }
     const itemId = waitItemId("approval", input.waitId)
     const { turn, item } = await activeWait(tx, { ...input, itemId }, "approval")
     if (item.id !== itemId) throw waitScopeMismatch()
@@ -195,6 +195,7 @@ export async function decideApproval(db: PrismaClient, input: ApprovalDecisionIn
     try {
       approval = await resolvePendingApprovalInTransaction(tx, {
         id: input.waitId, userId: input.userId, sessionId: input.sessionId, decision: input.decision, now,
+        sourceMaterialFenceAcquired, receiptNonce: input.receiptNonce, requestedSourceTurnId: input.requestedSourceTurnId,
         ...(options?.receiptFence ? { receiptFence: options.receiptFence } : {}),
         ...(options?.rejectSubmitApproval ? { rejectSubmitApproval: true } : {}),
       })

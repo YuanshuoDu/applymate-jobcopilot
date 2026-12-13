@@ -1,5 +1,5 @@
 import type { Pool, PoolClient } from "pg"
-import type { Page } from "playwright-core"
+import type { Locator, Page } from "playwright-core"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { withCloakContext } from "../../cloak/pool.js"
 import { acknowledgeApplicationFillCancellation, completeApplicationFillForReview, failApplicationFillBeforeBrowser, persistApplicationFillWait } from "../../db/application-task-completion.js"
@@ -12,6 +12,7 @@ import { fillCustomQuestions } from "../../flows/helpers.js"
 import { executeBrowserFill } from "../../flows/index.js"
 import { evaluateUnattendedApplyControl } from "../../queue/unattended-apply-control.js"
 import { checkRateLimit } from "../../rate-limit.js"
+import { readSelectedJobReviewedArtifactWithClient, type SelectedJobReviewedArtifact } from "../selected-job-reviewed-artifact-read.js"
 import type { SubagentLease } from "./types.js"
 import { executeApplicationFillForReview, type ApplicationFillStageObservation } from "./application-fill-for-review.js"
 
@@ -27,6 +28,7 @@ vi.mock("../../flows/helpers.js", () => ({ fillCustomQuestions: vi.fn() }))
 vi.mock("../../flows/index.js", () => ({ executeBrowserFill: vi.fn() }))
 vi.mock("../../queue/unattended-apply-control.js", () => ({ evaluateUnattendedApplyControl: vi.fn() }))
 vi.mock("../../rate-limit.js", () => ({ checkRateLimit: vi.fn() }))
+vi.mock("../selected-job-reviewed-artifact-read.js", () => ({ readSelectedJobReviewedArtifactWithClient: vi.fn() }))
 
 const browserPageMock = {
   goto: vi.fn(async () => null),
@@ -41,6 +43,7 @@ type QueryResult = { rows: unknown[]; rowCount: number }
 function context(overrides: Record<string, unknown> = {}): FillContextFixture {
   return {
     applicationUserId: "user-1", applicationSessionId: "session-1", fillTurnId: "turn-1", fillTurnSessionId: "session-1", fillTurnUserId: "user-1",
+    applicationTaskId: "application-1", jobId: "job-1", turnInput: null,
     taskStatus: "filling", checkpoint: "taskgraph_fill_queued", resumeId: "resume-1", coverLetterId: null, confirmedAnswers: { salary: "€80,000" },
     jobUserId: "user-1", jobUrl: "https://boards.greenhouse.io/acme/jobs/123", jobTitle: "Engineer", jobCompany: "Acme", jobKeywords: "TypeScript",
     jobDescription: "Build reliable systems", jobCoverLetter: null, accountStatus: "active", userName: "DB Candidate", userEmail: "db@example.test",
@@ -48,6 +51,16 @@ function context(overrides: Record<string, unknown> = {}): FillContextFixture {
     resumeContent: { summary: "Server resume" }, coverLetterContent: null, sessionUserId: "user-1", sessionStatus: "running",
     turnUserId: "user-1", turnSessionId: "session-1", turnStatus: "in_progress", ...overrides,
   }
+}
+
+const REVIEWED_SOURCE_SCHEMA = "agent-harness.v2.selected-job-reviewed-fill-source.v1"
+const REVIEWED_COVER_LETTER_SELECTOR = "textarea[name*='cover' i], textarea[id*='cover' i], textarea[placeholder*='cover' i]"
+const reviewedMaterial: SelectedJobReviewedArtifact = {
+  sourceTurnId: "source-turn", rootTaskId: "source-root", graphRevision: 4, jobId: "job-1",
+  writerTaskId: "writer-task", reviewerTaskId: "reviewer-task", reviewerToolCallId: "review-tool-call",
+  reviewHash: `sha256:${"a".repeat(64)}`, artifactId: "reviewed-letter", version: 2,
+  contentHash: `sha256:${"b".repeat(64)}`, sourceDigest: `sha256:${"c".repeat(64)}`,
+  content: "Exact reviewed material.\nKeep this wording.",
 }
 
 function lease(overrides: Partial<SubagentLease> = {}): SubagentLease {
@@ -71,13 +84,17 @@ function poolFor(row: FillContextFixture | null, options: { interruptBeforeStart
       if (options.delaySessionLockMs) vi.setSystemTime(new Date(Date.now() + options.delaySessionLockMs))
       return { rows: [{ status: "running" }], rowCount: 1 }
     }
-    if (sql.includes("SELECT status FROM agent_turns")) return { rows: [{ status: typeof row?.turnStatus === "string" ? row.turnStatus : "in_progress" }], rowCount: 1 }
+    if (sql.includes("FROM agent_turns")) return { rows: [{ status: typeof row?.turnStatus === "string" ? row.turnStatus : "in_progress", input: row?.turnInput ?? null }], rowCount: 1 }
     if (sql.includes('SELECT sub."id"')) {
-      const expiry = values?.[8] instanceof Date ? values[8].getTime() : Number.POSITIVE_INFINITY
+      const expiry = values?.[5] instanceof Date ? values[5].getTime() : Number.POSITIVE_INFINITY
       const checkedAt = sql.includes("clock_timestamp()") ? Date.now() : transactionStartedAt
       return options.interruptBeforeStart || expiry <= checkedAt ? { rows: [], rowCount: 0 } : { rows: [{ id: "child-1" }], rowCount: 1 }
     }
-    if (sql.includes('SELECT "status","checkpoint"')) return { rows: [{ status: "filling", checkpoint: "taskgraph_fill_queued" }], rowCount: 1 }
+    if (sql.includes("FROM application_tasks")) return { rows: [{ id: row?.applicationTaskId ?? "application-1", status: "filling", checkpoint: "taskgraph_fill_queued" }], rowCount: 1 }
+    if (sql.includes('FROM "application_task_events"')) return { rows: [], rowCount: 0 }
+    if (sql.includes("pg_advisory_xact_lock")) return { rows: [{ transaction_id: "77" }], rowCount: 1 }
+    if (sql.includes("pg_current_xact_id()")) return { rows: [{ transaction_id: "77" }], rowCount: 1 }
+    if (sql.startsWith('INSERT INTO "application_task_events"')) return { rows: [], rowCount: 1 }
     if (sql.startsWith("UPDATE application_tasks")) return { rows: [{ fillTurnId: "turn-1" }], rowCount: 1 }
     throw new Error(`Unexpected query: ${sql}`)
   })
@@ -103,6 +120,7 @@ function setMocks(): void {
   vi.mocked(executeBrowserFill).mockResolvedValue({ status: "manual", error: null, durationMs: 3, reviewReady: true } as HarnessResult)
   vi.mocked(evaluateUnattendedApplyControl).mockResolvedValue({ allowed: true, flow: "greenhouse", message: null })
   vi.mocked(checkRateLimit).mockResolvedValue({ allowed: true } as Awaited<ReturnType<typeof checkRateLimit>>)
+  vi.mocked(readSelectedJobReviewedArtifactWithClient).mockResolvedValue(null)
 }
 
 beforeEach(() => { vi.resetAllMocks(); setMocks() })
@@ -195,6 +213,76 @@ describe("executeApplicationFillForReview", () => {
     expect(queries.mock.calls.find(([sql]) => sql.includes('SELECT app."userId"'))?.[1]).toEqual(["user-1", "session-1", "turn-1"])
     expect(completeApplicationFillForReview).toHaveBeenCalledWith(pool, { lease: expect.objectContaining({ turnId: "turn-1" }) })
     expect(executeBrowserFill).toHaveBeenCalledTimes(1)
+  })
+
+  it("hands only the fenced reviewed material to the Greenhouse fill and requires exact readback", async () => {
+    const stale = "Stale CoverLetter row and persona value."
+    const { pool, queries } = poolFor(context({
+      turnInput: { reviewedApplicationMaterialSource: { schemaVersion: REVIEWED_SOURCE_SCHEMA, sourceTurnId: reviewedMaterial.sourceTurnId } },
+      coverLetterId: "legacy-cover-letter", coverLetterContent: stale, jobCoverLetter: stale,
+      personaFields: [{ key: "coverLetter", value: stale }],
+    }))
+    vi.mocked(readSelectedJobReviewedArtifactWithClient).mockResolvedValue(reviewedMaterial)
+    const field = {
+      count: vi.fn().mockResolvedValue(1),
+      isVisible: vi.fn().mockResolvedValue(true),
+      evaluate: vi.fn(async (read: (element: Element) => unknown) =>
+        read({ tagName: "TEXTAREA", value: reviewedMaterial.content } as unknown as Element)),
+    }
+    vi.mocked(executeBrowserFill).mockImplementationOnce(async (_fill, executorContext) => {
+      executorContext.reviewedCoverLetter?.onFilled({ selector: REVIEWED_COVER_LETTER_SELECTOR, locator: field as unknown as Locator })
+      return {
+        status: "manual", error: null, durationMs: 1, reviewReady: true,
+        log: [{ field: "coverLetter", selector: REVIEWED_COVER_LETTER_SELECTOR, action: "fill" }],
+      }
+    })
+
+    const result = await executeApplicationFillForReview({ pool, lease: lease() })
+
+    expect(result).toMatchObject({ status: "completed", result: { status: "filled_for_user_review" } })
+    const [fillInput, executorContext] = vi.mocked(executeBrowserFill).mock.calls[0]!
+    expect(fillInput).toMatchObject({ submit: false, persona: { coverLetter: reviewedMaterial.content } })
+    expect(JSON.stringify(fillInput)).not.toContain(stale)
+    expect(executorContext).toMatchObject({ pattern: null, reviewedCoverLetter: { content: reviewedMaterial.content } })
+    expect(findFormPattern).not.toHaveBeenCalled()
+    expect(field.evaluate).toHaveBeenCalledOnce()
+    expect(completeApplicationFillForReview).toHaveBeenCalledWith(pool, expect.objectContaining({
+      lease: expect.objectContaining({ turnId: "turn-1" }),
+      reviewedFillReadback: expect.objectContaining({
+        schemaVersion: "agent-harness.v2.reviewed-application-fill-readback.v1",
+        sourceTurnId: reviewedMaterial.sourceTurnId, attemptCount: 1,
+      }),
+    }))
+    const eventInsert = queries.mock.calls.find(([sql]) => sql.startsWith('INSERT INTO "application_task_events"'))
+    expect(JSON.stringify(eventInsert?.[1])).not.toContain(reviewedMaterial.content)
+    const sourceFence = queries.mock.calls.findIndex(([sql]) => sql.includes("pg_advisory_xact_lock"))
+    const lockedSession = queries.mock.calls.findIndex(([sql]) => sql.includes("SELECT status FROM agent_sessions"))
+    expect(sourceFence).toBeGreaterThan(-1)
+    expect(sourceFence).toBeLessThan(lockedSession)
+  })
+
+  it("does not complete a reviewed fill when the strategy did not capture its exact field", async () => {
+    const { pool } = poolFor(context({
+      turnInput: { reviewedApplicationMaterialSource: { schemaVersion: REVIEWED_SOURCE_SCHEMA, sourceTurnId: reviewedMaterial.sourceTurnId } },
+      coverLetterContent: "Stale prior value", jobCoverLetter: "Stale job value",
+    }))
+    vi.mocked(readSelectedJobReviewedArtifactWithClient).mockResolvedValue(reviewedMaterial)
+    vi.mocked(executeBrowserFill).mockResolvedValueOnce({ status: "manual", error: null, durationMs: 1, reviewReady: true, log: [] })
+
+    await expect(executeApplicationFillForReview({ pool, lease: lease() }))
+      .resolves.toMatchObject({ status: "waiting_for_user", failureReason: "stale_review" })
+    expect(persistApplicationFillWait).toHaveBeenCalledWith(pool, expect.objectContaining({ detail: "stale_review" }))
+    expect(completeApplicationFillForReview).not.toHaveBeenCalled()
+  })
+
+  it("rejects an invalid explicit reviewed marker without browser fallback", async () => {
+    const { pool, connects } = poolFor(context({ turnInput: { reviewedApplicationMaterialSource: { schemaVersion: "unknown", sourceTurnId: "source-turn" } } }))
+    const result = await executeApplicationFillForReview({ pool, lease: lease() })
+
+    expect(result).toMatchObject({ status: "failed", failureReason: "fill_start_conflict" })
+    expect(connects).toHaveBeenCalledOnce()
+    expect(withCloakContext).not.toHaveBeenCalled()
+    expect(executeBrowserFill).not.toHaveBeenCalled()
   })
 
   it("starts the exact bound fill after the root Turn has handed off to a dependency wait", async () => {

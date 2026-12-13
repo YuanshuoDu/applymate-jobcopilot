@@ -1,7 +1,6 @@
 import type { Prisma, PrismaClient } from "@prisma/client"
 import { hashApprovalNonce, type ApprovalType } from "@jobcopilot/agent-protocol"
 import { hashAgentReceiptValue } from "@jobcopilot/shared"
-
 import { consumeApprovalAndReserve, issueApprovalReceipt, validatePendingApprovalReceipt } from "./store"
 import { assertGateReplayTaskBinding, recoverGateReviewReplay, type ScheduledGateReplayOwnerFence } from "./gate-replay"
 import { buildGateReplayExpectation, gateReviewReplayCoordinates } from "./gate-review-replay"
@@ -150,7 +149,7 @@ export async function validateLegacyReceipt(db: PrismaClient, input: LegacyRecei
 }
 export async function resolveLegacyApproval(
   db: PrismaClient,
-  input: { approval: ScopedApprovalRecord; userId: string; sessionId: string; decision: "approved" | "rejected" },
+  input: { approval: ScopedApprovalRecord; userId: string; sessionId: string; decision: "approved" | "rejected"; receiptNonce?: unknown; requestedSourceTurnId?: unknown },
   options: { beforeResolve?: () => Promise<void>; beforeLegacyOnlyResolve?: () => Promise<void> } = {},
 ): Promise<LegacyApprovalResolution> {
   const approval = input.approval
@@ -174,18 +173,22 @@ export async function resolveLegacyApproval(
     select: { id: true, revision: true },
   })
   if (!turn) throw new Error("Approval turn is no longer available")
+  const commandId = `legacy-approval:${approval.id}:${input.decision}`
+  const replay = approval.id.startsWith("reviewed-application-review:") || approval.toolCallId.startsWith("review_application:")
+    ? await db.agentEvent.findFirst({ where: { sessionId: input.sessionId, idempotencyKey: `agent-wait-command:${commandId}` }, select: { payload: true } }) : null
+  const nextRevision = replay?.payload && typeof replay.payload === "object" && !Array.isArray(replay.payload) ? (replay.payload as Record<string, unknown>).nextTurnRevision : null
   const result = await decideApproval(db, {
     waitId: approval.id,
     sessionId: input.sessionId,
     userId: input.userId,
-    clientMessageId: `legacy-approval:${approval.id}:${input.decision}`,
+    clientMessageId: commandId,
     expectedTurnId: approval.turnId,
-    expectedRevision: turn.revision,
+    expectedRevision: typeof nextRevision === "number" && Number.isSafeInteger(nextRevision) && nextRevision > 0 ? nextRevision - 1 : turn.revision,
     decision: input.decision,
+    ...(input.receiptNonce !== undefined ? { receiptNonce: input.receiptNonce } : {}), ...(input.requestedSourceTurnId !== undefined ? { requestedSourceTurnId: input.requestedSourceTurnId } : {}),
   })
   return { disposition: "canonical_wait", decision: input.decision, result }
 }
-
 type WorkbenchSubmitApproval = ScopedApprovalRecord & { scopeHash: string | null; nonceHash: string | null; resourceHash: string | null; materialHash: string | null; answersHash: string | null }
 export async function resolveWorkbenchApprovalAtRevision(db: PrismaClient, input: {
   approval: WorkbenchSubmitApproval; userId: string; sessionId: string; expectedTurnId: string; expectedRevision: number; decision: "approved" | "rejected"; nonce: string | null
@@ -205,11 +208,9 @@ export async function resolveWorkbenchApprovalAtRevision(db: PrismaClient, input
   { receiptFence: { type: "submit_application", scopeHash: approval.scopeHash, nonceHash: approval.nonceHash } })
   return { disposition: "canonical_wait", decision: input.decision, result }
 }
-
 export async function hashLegacyValue(label: string, value: unknown): Promise<string> {
   return hashAgentReceiptValue(label, value)
 }
-
 async function legacyScope(input: Pick<LegacyReceiptInput, "userId" | "sessionId" | "turnId" | "jobId" | "toolCallId" | "action" | "resource" | "material" | "answers" | "revision" | "expiresAt">): Promise<ApprovalScopeInput> {
   return {
     userId: input.userId,
@@ -239,7 +240,6 @@ export function clientReceipt(result: ApprovalReceiptResult, impact?: unknown) {
     scopeHash: approval.scopeHash,
   }
 }
-
 function clientPayload(payload: unknown): unknown {
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) return payload
   const safe = { ...(payload as Record<string, unknown>) }

@@ -87,6 +87,13 @@ export function validatedPayloadFields(type: string, payload: Row, route: Route,
   if (type === "approval.resolved" && payload.waitKind === "approval" && payload.answerAvailable === false
     && exactPayloadKeys(payload, ["waitKind", "waitId", "itemId", "turnId", "toolCallId", "status", "nextTurnRevision", "answerAvailable"])
     && known) return [...known, "answerAvailable"]
+  const reviewedWakeup = type === "turn.wakeup" && payload.waitKind === "approval" && payload.answerAvailable === false
+    && (payload.status === "approved" || payload.status === "rejected") && payload.turnId === route.turnId && route.taskId === null
+    && payload.waitId === `reviewed-application-review:${route.turnId}`
+    && payload.itemId === `agent-wait:approval:${payload.waitId}`
+    && payload.toolCallId === `review_application:${route.turnId}`
+    && exactPayloadKeys(payload, ["waitKind", "waitId", "itemId", "turnId", "toolCallId", "status", "nextTurnRevision", "answerAvailable"])
+  if (reviewedWakeup && known) return [...known, "answerAvailable"]
   if (known) return known
   if (validRootAcceptedInputPayload(type, payload, route, guards)) return ["inputId"]
   if (validFollowUpPayload(type, payload, route, guards)) return ["messageId"]

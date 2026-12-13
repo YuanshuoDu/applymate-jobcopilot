@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
-import { SELECTED_JOB_BATCH_PREPARATION_INTENT, VERIFIED_SHORTLIST_SELECTION_SCHEMA } from '@jobcopilot/agent-protocol'
+import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, SELECTED_JOB_BATCH_PREPARATION_INTENT, VERIFIED_SHORTLIST_SELECTION_SCHEMA } from '@jobcopilot/agent-protocol'
 
-import { parseSelectedJobBatchTurnIdentity, projectSelectedJobId } from './selected-job-batch-turn-identity'
+import { isReviewedApplicationSourceInput, parseSelectedJobBatchTurnIdentity, projectSelectedJobId } from './selected-job-batch-turn-identity'
 
 const goal = 'Prepare draft materials for the selected Jobs from the verified shortlist. Do not submit applications.'
 const binding = {
@@ -33,6 +33,20 @@ describe('selected Job batch Turn identity', () => {
     ]
     for (const value of invalid) expect(parseSelectedJobBatchTurnIdentity(value)).toBeNull()
     expect(parseSelectedJobBatchTurnIdentity('{bad json')).toBeNull()
+  })
+
+  it('recognizes only the closed single-job source input without reading accessors or serialized input', () => {
+    const source = { clientMessageId: 'message_1', goal: 'Prepare materials', content: [], selectedJobPreparation: { jobId: 'job_1' } }
+    expect(isReviewedApplicationSourceInput(source)).toBe(true)
+    expect(isReviewedApplicationSourceInput({ ...source, intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT })).toBe(true)
+    let getterCalled = false
+    const accessor = Object.defineProperty({ version: 1 }, 'kind', { enumerable: true, get() { getterCalled = true; return 'objective_task_graph_execution' } })
+    const invalid = [JSON.stringify(source), { ...source, selectedJobPreparation: JSON.stringify(source.selectedJobPreparation) },
+      { ...source, selectedJobPreparation: { jobId: 'job_1', extra: true } }, { ...source, intent: accessor },
+      { ...source, intent: SELECTED_JOB_BATCH_PREPARATION_INTENT }, { ...source, clientMessageId: ' bad' },
+      { ...source, selectedJobPreparation: { jobId: 'job_1\u0000' } }, { ...source, extra: true }]
+    for (const value of invalid) expect(isReviewedApplicationSourceInput(value)).toBe(false)
+    expect(getterCalled).toBe(false)
   })
 
   it('preserves the existing single-Job marker projection', () => {

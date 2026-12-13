@@ -13,6 +13,7 @@ const mocks = vi.hoisted(() => ({
   fillerFindMany: vi.fn(),
   transaction: vi.fn(),
   queueApplicationFill: vi.fn(),
+  reviewedFillDeliveryStatuses: vi.fn(),
   applicationFillTaskGraphEnabled: vi.fn(),
   taskInterrupt: vi.fn(),
 }))
@@ -32,6 +33,10 @@ vi.mock("@/lib/db", () => ({
     applicationTaskEvent: { create: mocks.eventCreate },
     $transaction: mocks.transaction,
   },
+}))
+
+vi.mock("@/lib/agent/approval/reviewed-fill-delivery-status", () => ({
+  readReviewedFillDeliveryStatuses: mocks.reviewedFillDeliveryStatuses,
 }))
 
 vi.mock("@/lib/auto-apply", () => ({
@@ -55,6 +60,44 @@ function retryReadinessTask(overrides: Record<string, unknown> = {}) {
     ...overrides,
   }
 }
+
+describe("GET /api/agent/application-tasks reviewed Fill delivery", () => {
+  beforeEach(() => {
+    Object.values(mocks).forEach(mock => mock.mockReset())
+    mocks.requireAuth.mockResolvedValue({ userId: "user_1" })
+    mocks.reviewedFillDeliveryStatuses.mockResolvedValue({ tasks: [{ id: "task_1", reviewedFillDelivery: "pending" }] })
+  })
+
+  it("returns only the current owner's Session projection without caching", async () => {
+    const { GET } = await import("./route")
+    const response = await GET(new Request("http://localhost/api/agent/application-tasks?projection=reviewed-fill-delivery&sessionId=session_1") as never)
+    expect(response.status).toBe(200)
+    expect(response.headers.get("Cache-Control")).toBe("no-store, private")
+    await expect(response.json()).resolves.toEqual({ tasks: [{ id: "task_1", reviewedFillDelivery: "pending" }] })
+    expect(mocks.reviewedFillDeliveryStatuses).toHaveBeenCalledWith(expect.anything(), "user_1", "session_1")
+    expect(mocks.findMany).not.toHaveBeenCalled()
+  })
+
+  it("returns the closed unavailable state without inventing delivery", async () => {
+    mocks.reviewedFillDeliveryStatuses.mockResolvedValueOnce({ tasks: [{ id: "task_1", reviewedFillDelivery: "unavailable" }] })
+    const { GET } = await import("./route")
+    const response = await GET(new Request("http://localhost/api/agent/application-tasks?projection=reviewed-fill-delivery&sessionId=session_1") as never)
+    expect(response.status).toBe(200)
+    expect(response.headers.get("Cache-Control")).toBe("no-store, private")
+    await expect(response.json()).resolves.toEqual({ tasks: [{ id: "task_1", reviewedFillDelivery: "unavailable" }] })
+    expect(mocks.queueApplicationFill).not.toHaveBeenCalled()
+  })
+
+  it("requires authentication and a Session before reading", async () => {
+    const { GET } = await import("./route")
+    const missing = await GET(new Request("http://localhost/api/agent/application-tasks?projection=reviewed-fill-delivery") as never)
+    expect(missing.status).toBe(400)
+    mocks.requireAuth.mockResolvedValueOnce(Response.json({ error: "unauthorized" }, { status: 401 }))
+    const unauthorized = await GET(new Request("http://localhost/api/agent/application-tasks?projection=reviewed-fill-delivery&sessionId=session_1") as never)
+    expect(unauthorized.status).toBe(401)
+    expect(mocks.reviewedFillDeliveryStatuses).not.toHaveBeenCalled()
+  })
+})
 
 describe("GET /api/agent/application-tasks retry readiness projection", () => {
   beforeEach(() => {

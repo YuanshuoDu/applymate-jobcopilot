@@ -1,4 +1,7 @@
-import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, TurnIntentSchema, validate, type InputContentPart, type TurnIntent } from '@jobcopilot/agent-protocol'
+import {
+  OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, REVIEWED_APPLICATION_REVIEW_INTENT,
+  TurnIntentSchema, validate, type InputContentPart, type TurnIntent,
+} from '@jobcopilot/agent-protocol'
 import { parseObjectiveSponsorshipTargetCountry, type ObjectiveSponsorshipTargetCountry } from '@jobcopilot/shared'
 
 import { retryInputInvalid } from './errors'
@@ -54,7 +57,7 @@ export function parsePersistedRetryContent(turnId: string, value: unknown): {
   if (value.selectedJobPreparation !== undefined && !selectedJobPreparation) throw retryInputInvalid(turnId)
   const hasIntent = Object.hasOwn(value, 'intent')
   const intent = hasIntent && validate(TurnIntentSchema, value.intent) ? value.intent as TurnIntent : undefined
-  if (hasIntent && !intent) throw retryInputInvalid(turnId)
+  if (hasIntent && (!intent || intent.kind === REVIEWED_APPLICATION_REVIEW_INTENT.kind)) throw retryInputInvalid(turnId)
   const sponsorshipCountryPresent = Object.hasOwn(value, 'sponsorshipTargetCountry')
   const sponsorshipTargetCountry = sponsorshipCountryPresent
     ? parseObjectiveSponsorshipTargetCountry(value.sponsorshipTargetCountry) : undefined

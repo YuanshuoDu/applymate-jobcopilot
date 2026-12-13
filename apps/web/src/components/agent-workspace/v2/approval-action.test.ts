@@ -80,6 +80,62 @@ describe('approval action command', () => {
     expect(fetcher).toHaveBeenCalledWith('/api/agent/sessions/session-submit-reject/actions', expect.objectContaining({ method: 'POST' }))
   })
 
+  it('refreshes only an exact reviewed approval and sends the nonce to the canonical decision', async () => {
+    const ref = { approvalId: 'reviewed-application-review:review-turn', turnId: 'review-turn', taskId: 'task-1', action: 'review_application' }
+    const fetcher = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ approvalId: ref.approvalId, receiptNonce: 'review-nonce', expiresAt: new Date(Date.now() + 60_000).toISOString() }))
+      .mockResolvedValueOnce(Response.json({ disposition: 'resolved' }, { status: 202 }))
+    await expect(postAgentApprovalDecision({ sessionId: 'review-session', actionRef: ref, expectedRevision: 7,
+      decision: 'approved', clientMessageId: 'review-command' }, fetcher)).resolves.toEqual({ disposition: 'resolved' })
+    expect(fetcher).toHaveBeenNthCalledWith(1, '/api/agent/sessions/review-session/approvals/reviewed-application-review%3Areview-turn',
+      expect.objectContaining({ method: 'GET', cache: 'no-store' }))
+    expect(fetcher).toHaveBeenNthCalledWith(2, expect.any(String), expect.objectContaining({ method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Idempotency-Key': 'review-command' },
+      body: JSON.stringify({ clientMessageId: 'review-command', expectedTurnId: 'review-turn', expectedRevision: 7,
+        decision: 'approved', receiptNonce: 'review-nonce' }) }))
+  })
+
+  it('replays a lost reviewed acknowledgement only with the same command and an already-decided response', async () => {
+    const ref = { approvalId: 'reviewed-application-review:review-turn', turnId: 'review-turn', taskId: 'task-1', action: 'review_application' }
+    const request = { sessionId: 'review-replay', actionRef: ref, expectedRevision: 7, decision: 'approved' as const, clientMessageId: 'review-replay-id' }
+    const first = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ approvalId: ref.approvalId, receiptNonce: 'replay-nonce', expiresAt: new Date(Date.now() + 60_000).toISOString() }))
+      .mockRejectedValueOnce(new Error('ack lost'))
+    await expect(postAgentApprovalDecision(request, first)).rejects.toMatchObject({ status: 0 })
+    const unavailable = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ error: { code: 'approval_no_longer_pending' } }, { status: 409 }))
+    await expect(postAgentApprovalDecision({ ...request, clientMessageId: 'different-command' }, unavailable)).rejects.toMatchObject({ status: 409 })
+    expect(unavailable).toHaveBeenCalledTimes(1)
+    const retry = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ error: { code: 'approval_no_longer_pending' } }, { status: 409 }))
+      .mockResolvedValueOnce(Response.json({ disposition: 'duplicate' }, { status: 202 }))
+    await expect(postAgentApprovalDecision(request, retry)).resolves.toEqual({ disposition: 'duplicate' })
+    expect(retry).toHaveBeenNthCalledWith(2, expect.any(String), expect.objectContaining({ body: expect.stringContaining('replay-nonce') }))
+  })
+
+  it('does not refresh rejected Review or a Review whose approval and Turn do not match', async () => {
+    const ref = { approvalId: 'reviewed-application-review:review-turn', turnId: 'review-turn', taskId: 'task-1', action: 'review_application' }
+    for (const [actionRef, decision] of [[ref, 'rejected'], [{ ...ref, approvalId: 'reviewed-application-review:other' }, 'approved']] as const) {
+      const fetcher = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ disposition: 'resolved' }, { status: 202 }))
+      await expect(postAgentApprovalDecision({ sessionId: 'review-no-refresh', actionRef, expectedRevision: 7,
+        decision, clientMessageId: 'no-refresh' }, fetcher)).resolves.toEqual({ disposition: 'resolved' })
+      expect(fetcher).toHaveBeenCalledTimes(1)
+      expect(fetcher.mock.calls[0]?.[1]).toMatchObject({ method: 'POST' })
+      expect(String(fetcher.mock.calls[0]?.[1]?.body)).not.toContain('receiptNonce')
+    }
+  })
+
+  it('does not use a Review nonce on an unconfirmed refresh error', async () => {
+    const ref = { approvalId: 'reviewed-application-review:review-turn', turnId: 'review-turn', taskId: 'task-1', action: 'review_application' }
+    const request = { sessionId: 'review-refresh-error', actionRef: ref, expectedRevision: 7, decision: 'approved' as const, clientMessageId: 'refresh-error' }
+    const first = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ approvalId: ref.approvalId, receiptNonce: 'cached', expiresAt: new Date(Date.now() + 60_000).toISOString() }))
+      .mockRejectedValueOnce(new Error('lost'))
+    await expect(postAgentApprovalDecision(request, first)).rejects.toMatchObject({ status: 0 })
+    const retry = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ error: { code: 'other' } }, { status: 409 }))
+    await expect(postAgentApprovalDecision(request, retry)).rejects.toMatchObject({ status: 409 })
+    expect(retry).toHaveBeenCalledTimes(1)
+  })
+
   it('keeps the render-time session and selection fence deterministic', () => {
     expect(isCurrentAgentApprovalRequest(2, 2, 'session-1:approval-1:turn-1:7', 'session-1:approval-1:turn-1:7')).toBe(true)
     expect(isCurrentAgentApprovalRequest(3, 2, 'same', 'same')).toBe(false)

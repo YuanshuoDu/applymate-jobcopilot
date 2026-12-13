@@ -136,6 +136,7 @@ describe("loadSelectedJobArtifactContext", () => {
       { sourceRef: "persona:fact-1", content: { id: "fact-1", key: "language", value: "English C1", confidence: 0.98, sourceRef: "resume:language" } },
     ]
     const expectedDigest = computeArtifactSourceDigest("job-1", expectedDigestSources)
+    expect(expectedDigest).toBe("sha256:32a674c483f0337f444c15a7dd5dea93d243e739ab846aff905981c24f253a39")
     expect(bundle.preparation).toEqual({
       jobId: "job-1", sourceDigest: expectedDigest,
       evidenceRefs: ["job:job-1", "persona:fact-1", "resume:resume-1"],

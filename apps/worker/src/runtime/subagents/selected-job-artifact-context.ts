@@ -1,12 +1,13 @@
 import type pg from "pg"
+import { buildAgentSelectedJobMaterial, CanonicalJsonError } from "@jobcopilot/shared"
 
-import { createSelectedJobPreparation, type ArtifactSourceMaterial } from "../tools/artifact-tools.js"
-import type { ArtifactToolRecord, ArtifactToolStore } from "../tools/artifact-tools.js"
+import type { ArtifactSourceMaterial } from "../tools/artifact-tools.js"
+import { ArtifactToolError, type ArtifactToolRecord, type ArtifactToolStore } from "../tools/artifact-tools.js"
 import { createPostgresReadToolDataSource } from "../tools/read-data-source.js"
 import type { SelectedJobPreparation } from "../tools/artifact-tools.js"
 import type { ToolCallRequest, ToolExecutionResult, ToolRouterContext } from "../tools/types.js"
 import type { TurnExecutionStore } from "../turns/turn-execution-types.js"
-import { hashArtifactContent } from "./artifact-adapters.js"
+import { ArtifactAdapterError, hashArtifactContent } from "./artifact-adapters.js"
 import type { StructuredRoleResult } from "./role-results.js"
 
 export type CoverLetterBaseReference = Readonly<{ artifactId: string; baseHash: string }>
@@ -142,26 +143,20 @@ export async function loadSelectedJobArtifactContext(
   const resume = resumeResult.resume
   if (!resume) throw new Error("selected_job_base_resume_missing")
 
-  const transientSources: ArtifactSourceMaterial[] = [
-    { sourceRef: `job:${job.id}`, content: job },
-    { sourceRef: `resume:${resume.id}`, content: resume.content },
-    ...personaResult.facts.map(fact => ({
-      sourceRef: `persona:${fact.id}`,
-      content: { id: fact.id, key: fact.key, value: fact.value, confidence: fact.confidence, sourceRef: fact.sourceRef },
-    })),
-  ]
-  const digestMaterials: ArtifactSourceMaterial[] = [
-    { sourceRef: `job:${job.id}`, content: job },
-    { sourceRef: `resume:${resume.id}`, content: resume },
-    ...personaResult.facts.map((fact, index) => ({
-      sourceRef: `persona:${fact.id}`,
-      content: { ...fact, rank: index + 1 },
-    })),
-  ]
+  let material: ReturnType<typeof buildAgentSelectedJobMaterial>
+  try {
+    material = buildAgentSelectedJobMaterial({ job, baseResume: resume, personaFacts: personaResult.facts })
+  } catch (error) {
+    if (error instanceof CanonicalJsonError) throw new ArtifactAdapterError("invalid_artifact", error.message)
+    if (error instanceof Error && error.message === "selected_job_material_invalid") {
+      throw new ArtifactToolError("invalid_provenance", "Selected job sources are required.")
+    }
+    throw error
+  }
   return {
-    preparation: createSelectedJobPreparation(job.id, digestMaterials),
-    baseResumeId: resume.id,
-    transientSources,
+    preparation: material.preparation,
+    baseResumeId: material.baseResume.id,
+    transientSources: material.transientSources,
   }
 }
 

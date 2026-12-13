@@ -18,10 +18,53 @@ const mocks = vi.hoisted(() => {
   fakePage.context.mockReturnValue(fakeContext);
   fakePage.mainFrame.mockReturnValue({ page: () => fakePage });
 
+  const tenantQuery = vi.fn(async (sql: string, values?: readonly unknown[]) => {
+    if (sql === "BEGIN" || sql === "COMMIT" || sql === "ROLLBACK") return { rows: [], rowCount: 1 };
+    if (sql === "SELECT set_config($1, $2, true)") {
+      expect(values).toEqual(["app.user_id", "user-1"]);
+      return { rows: [{ set_config: "user-1" }], rowCount: 1 };
+    }
+    if (sql.includes('FROM "application_tasks"') && sql.includes('"workerTaskId" = $6')) {
+      expect(sql).toContain('"id" = $1 AND "userId" = $2 AND "jobId" = $3 AND "sessionId" = $4 AND "fillTurnId" = $5');
+      expect(sql).toContain('"fillTurnSessionId" = $4 AND "fillTurnUserId" = $2 AND "workerTaskId" = $6 LIMIT 2');
+      expect(values).toEqual([
+        "application-task-1", "user-1", "job-1", "agent-session-1", "agent-turn-1", "captcha-worker-task-1",
+      ]);
+      return { rows: [{
+        sessionId: "agent-session-1", fillTurnId: "agent-turn-1",
+        fillTurnSessionId: "agent-session-1", fillTurnUserId: "user-1",
+      }], rowCount: 1 };
+    }
+    if (sql === 'SELECT "input" FROM "agent_turns" WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3') {
+      expect(values).toEqual(["agent-turn-1", "agent-session-1", "user-1"]);
+      return { rows: [{ input: {} }], rowCount: 1 };
+    }
+    if (sql.startsWith('SELECT "actor", "data", "createdAt" FROM "application_task_events"')) {
+      expect(sql).toContain('WHERE "taskId" = $1');
+      expect(sql).toContain('"type" = \'reviewed_application_fill_browser_started\'');
+      expect(sql).toContain('"data"->>\'fillTurnId\' = $2');
+      expect(sql).toContain('OR jsonb_typeof("data"->\'fillTurnId\') IS DISTINCT FROM \'string\'');
+      expect(sql).toContain("LIMIT 2");
+      expect(values).toEqual(["application-task-1", "agent-turn-1"]);
+      return { rows: [], rowCount: 0 };
+    }
+    if (sql.startsWith('SELECT "content" FROM "agent_artifact"')) {
+      expect(sql).toContain('WHERE "id" = $1 AND "userId" = $2 AND "jobId" = $3');
+      expect(values).toEqual(["application:application-task-1", "user-1", "job-1"]);
+      return { rows: [], rowCount: 0 };
+    }
+    throw new Error("Unexpected tenant-scoped submit selector query.");
+  });
+  const tenantClient = { query: tenantQuery, release: vi.fn() };
+  const connectTenantClient = vi.fn().mockResolvedValue(tenantClient);
+
   return {
     workerHandler: undefined as undefined | ((job: { id: string; data: Record<string, unknown> }) => Promise<void>),
     fakePage,
     fakeContext,
+    tenantQuery,
+    tenantClient,
+    connectTenantClient,
     checkRateLimit: vi.fn().mockResolvedValue({ allowed: true }),
     withCloakContext: vi.fn(),
     insertApplyResult: vi.fn().mockResolvedValue(1),
@@ -88,7 +131,7 @@ vi.mock("../cloak/captcha.js", () => ({
 }));
 vi.mock("../db/apply-results.js", () => ({
   insertApplyResult: mocks.insertApplyResult,
-  getPool: vi.fn(() => ({ query: mocks.query })),
+  getPool: vi.fn(() => ({ query: mocks.query, connect: mocks.connectTenantClient })),
 }));
 vi.mock("../db/budget.js", () => ({
   checkBudget: vi.fn().mockResolvedValue({ allowed: true, used: 0, limit: 10 }),
@@ -269,6 +312,12 @@ describe("apply-queue CAPTCHA handling", () => {
       jobId: "job-1",
     });
     expect(mocks.runGreenhouseFlow).not.toHaveBeenCalled();
+    expect(mocks.connectTenantClient).toHaveBeenCalledOnce();
+    expect(mocks.tenantQuery).toHaveBeenCalledWith(
+      'SELECT "input" FROM "agent_turns" WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3',
+      ["agent-turn-1", "agent-session-1", "user-1"],
+    );
+    expect(mocks.tenantClient.release).toHaveBeenCalledOnce();
     expect(mocks.finishApplicationTask).toHaveBeenCalledWith(
       expect.anything(), "application-task-1", "waiting_for_user", "user_takeover",
       "CAPTCHA detected. User takeover is required; no bypass was attempted.", "submit", submissionIdentity,

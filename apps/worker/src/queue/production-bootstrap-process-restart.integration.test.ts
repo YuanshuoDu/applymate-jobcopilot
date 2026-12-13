@@ -259,11 +259,34 @@ type CommandAcceptance = { accepted: CommandAcceptanceResult; duplicate: Command
 
 const fixturePath = fileURLToPath(new URL("./production-bootstrap-process-restart.fixture.mjs", import.meta.url))
 const workerCwd = fileURLToPath(new URL("../..", import.meta.url))
+const webTsconfigPath = fileURLToPath(new URL("../../../web/tsconfig.json", import.meta.url))
+
+function fixtureNeedsWebTsconfig(mode: string, checkpointKind?: CheckpointKind): boolean {
+  return mode === "accept-message" || mode === "accept-active-follow-up" || mode === "resolve-checkpoint"
+    || (mode === "checkpoint-worker1" && checkpointKind === "question")
+}
+
+describe("restart fixture Web aliases", () => {
+  it.each(["accept-message", "accept-active-follow-up", "resolve-checkpoint"])('uses the Web config for %s', mode => {
+    expect(fixtureNeedsWebTsconfig(mode)).toBe(true)
+  })
+  it("uses the Web config only for the first question checkpoint worker", () => {
+    expect(fixtureNeedsWebTsconfig("checkpoint-worker1", "question")).toBe(true)
+    expect(fixtureNeedsWebTsconfig("checkpoint-worker1", "approval")).toBe(false)
+    expect(fixtureNeedsWebTsconfig("checkpoint-worker1", "tool-result")).toBe(false)
+    expect(fixtureNeedsWebTsconfig("checkpoint-worker2", "question")).toBe(false)
+  })
+  it.each(["park-parent", "resume-parent", "duplicate-turn-redelivery", "park-active-follow-up", "resume-active-follow-up",
+    "replay-active-terminal", "policy-replay-worker1", "policy-replay-worker2"])('preserves the Worker config for %s', mode => {
+    expect(fixtureNeedsWebTsconfig(mode)).toBe(false)
+  })
+})
 
 function startWorker(mode: "accept-message" | "park-parent" | "resume-parent" | "duplicate-turn-redelivery" | "park-active-follow-up" | "accept-active-follow-up" | "resume-active-follow-up" | "replay-active-terminal" | "policy-replay-worker1" | "policy-replay-worker2" | "checkpoint-worker1" | "checkpoint-worker2" | "resolve-checkpoint", ids: FixtureIds): WorkerChild {
   const child = spawn(process.execPath, ["--import", "tsx", fixturePath, mode, JSON.stringify(ids)], {
     cwd: workerCwd,
-    env: { ...process.env, DATABASE_URL: databaseUrl!, REDIS_URL: redisUrl!, AGENT_RUNTIME_PG_TEST_URL: databaseUrl! },
+    env: { ...process.env, DATABASE_URL: databaseUrl!, REDIS_URL: redisUrl!, AGENT_RUNTIME_PG_TEST_URL: databaseUrl!,
+      ...(fixtureNeedsWebTsconfig(mode, ids.checkpointKind) ? { TSX_TSCONFIG_PATH: webTsconfigPath } : {}) },
     stdio: ["pipe", "pipe", "pipe"],
   }) as WorkerChild
   child.output = []

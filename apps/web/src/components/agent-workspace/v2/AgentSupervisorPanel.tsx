@@ -12,10 +12,12 @@ import { AgentRootBudgetWaitStatusCard } from './AgentRootBudgetWaitStatusCard'
 import { AgentQuestionInputCard } from './AgentQuestionInputCard'
 import type { SupervisorTurnSummary } from './task-tree-projection'
 import { AgentSupervisorPlanView, supervisorPlanSelectionControls } from './AgentSupervisorPlanView'
-import { buildTaskGraphTaskLookupUrl, selectedJobIdForTurn, selectedJobPreparationTurnId, selectedTaskGraphIdentity } from './task-graph-plan-query'
+import { buildTaskGraphTaskLookupUrl, selectedJobIdForTurn, selectedJobPreparationTurnId, selectedTaskGraphIdentity, type TaskGraphIdentity } from './task-graph-plan-query'
 import type { AgentTimelineSnapshot } from './use-agent-timeline'
 import { SelectedJobPreparationCard } from './SelectedJobPreparationCard'
 import { SelectedJobDraftArtifact } from './SelectedJobDraftArtifact'
+import { resolveCurrentSelectedJobBatchTurn } from './SelectedJobBatchPlanProgress'
+import { reviewedApplicationSourceTurnId } from './reviewed-application-review-action'
 import { latestWriterArtifact } from './draft-artifact-projection'
 import { startSelectedJobBatch } from './selected-job-batch-command'
 import type { ChildWorkerTask } from './ChildWorkerAttachView'
@@ -95,7 +97,7 @@ function SessionSupervisorPanel({ sessionId, timeline, controlStatus }: AgentSup
   const supervisorTasks = currentRootTarget.tasks
   const planTurnId = currentRootTarget.paused?.turn.id ?? selectedPreparationTurnId
   const graphTasksUrl = useMemo(() => buildTaskGraphTaskLookupUrl(sessionId, currentRootTarget.planItems, planTurnId), [sessionId, currentRootTarget.planItems, planTurnId])
-  const graphTasksQuery = useApi<TasksResponse>(graphTasksUrl ?? '', { enabled: Boolean(graphTasksUrl) })
+  const graphTasksQuery = useApi<TasksResponse>(graphTasksUrl ?? '', { enabled: Boolean(graphTasksUrl), cache: false, latestOnly: true })
   const { data: graphTasksData, refetch: refetchGraphTasks } = graphTasksQuery
   useEffect(() => {
     if (!sessionId) return
@@ -133,11 +135,26 @@ function SessionSupervisorPanel({ sessionId, timeline, controlStatus }: AgentSup
     refetchGraphTasks()
     refetchRootBudgetWaitStatus()
   }, [refetchGraphTasks, refetchRootBudgetWaitStatus, refetchTasks, refetchTurns])
-  const draftArtifactRef = useMemo(() => {
-    if (!sessionId) return null
-    const identity = selectedTaskGraphIdentity(timeline.items, sessionId, selectedPreparationTurnId)
-    return latestWriterArtifact(sessionId, graphTasksQuery.data?.tasks ?? [], identity)
-  }, [graphTasksQuery.data, selectedPreparationTurnId, sessionId, timeline.items])
+  const draft = useMemo(() => {
+    const graph = selectedTaskGraphIdentity(timeline.items, sessionId, selectedPreparationTurnId)
+    const graphTasks = graphResponseMatches(graphTasksData, graph) && !graphTasksQuery.loading && !graphTasksQuery.error
+      ? graphTasksData?.tasks ?? [] : []
+    const artifactRef = latestWriterArtifact(sessionId, graphTasksData?.tasks ?? [], graph)
+    const confirmedRef = latestWriterArtifact(sessionId, graphTasks, graph)
+    const sameRef = artifactRef && confirmedRef && artifactRef.artifactId === confirmedRef.artifactId
+      && artifactRef.version === confirmedRef.version && artifactRef.contentHash === confirmedRef.contentHash
+      && artifactRef.sourceDigest === confirmedRef.sourceDigest
+    return { graph, graphTasks: sameRef ? graphTasks : [], artifactRef }
+  }, [graphTasksData, graphTasksQuery.loading, graphTasksQuery.error, selectedPreparationTurnId, sessionId, timeline.items])
+  const reviewSourceMatchesPausedPlan = controlStatus !== 'paused'
+    || currentRootTarget.paused?.turn.id === selectedPreparationTurnId
+  const reviewSourceTurnId = reviewedApplicationSourceTurnId({
+    sessionId, sourceTurnId: timeline.sessionId === sessionId && !timeline.restoring && !timeline.error && !turnsQuery.loading && !turnsQuery.error
+      && reviewSourceMatchesPausedPlan ? selectedPreparationTurnId : null,
+    graph: draft.graph, graphTasks: draft.graphTasks, turns, tasks, items: timeline.items,
+    selectedNodeId: selection.manualSelectedId, selectedNode: selection.manualSelectedNode,
+    currentBatchTurnId: resolveCurrentSelectedJobBatchTurn(turns, sessionId, turnsData?.projection).turnId,
+  })
   const handlePreparationAccepted = useCallback((turnId: string, sequence: string) => { if (sessionId) setAcceptedPreparation({ sessionId, turnId, sequence }); refetchSupervisorRecords() }, [refetchSupervisorRecords, sessionId])
 
   return (
@@ -190,7 +207,8 @@ function SessionSupervisorPanel({ sessionId, timeline, controlStatus }: AgentSup
           return result
         })}
         onReturnToCurrent={waitNavigation.returnToCurrent} />
-      <SelectedJobDraftArtifact sessionId={sessionId} artifactRef={draftArtifactRef} />
+      <SelectedJobDraftArtifact sessionId={sessionId} artifactRef={draft.artifactRef} reviewSourceTurnId={reviewSourceTurnId}
+        onReviewRequested={refetchSupervisorRecords} />
       {timeline.cognitiveAgenda && <CognitiveAgendaCard agenda={timeline.cognitiveAgenda} agendas={timeline.cognitiveAgendas} taskLabels={agendaTaskLabels} />}
       {!loading && !nodes.length && !error && <p style={messageStyle}>{t('agent.noTaskRecords')}</p>}
       {!!nodes.length && <TaskTreePanel nodes={nodes} selectedId={selection.displaySelectedId} showHeading={false} onSelect={waitNavigation.selectNode} />}
@@ -207,6 +225,15 @@ function SessionSupervisorPanel({ sessionId, timeline, controlStatus }: AgentSup
       />
     </aside>
   )
+}
+
+function graphResponseMatches(response: TasksResponse | null | undefined, graph: TaskGraphIdentity | null): boolean {
+  if (!graph || !response?.planLedger || typeof response.planLedger !== 'object' || Array.isArray(response.planLedger)) return false
+  const identity = (response.planLedger as { identity?: unknown }).identity
+  if (!identity || typeof identity !== 'object' || Array.isArray(identity)) return false
+  const row = identity as Partial<TaskGraphIdentity>
+  return row.sessionId === graph.sessionId && row.turnId === graph.turnId && row.rootTaskId === graph.rootTaskId
+    && row.graphItemId === graph.graphItemId && row.revision === graph.revision
 }
 
 function connectionLabel(connection: AgentTimelineSnapshot['connection'], t: (key: string) => string): string { return connection === 'connected' ? t('agent.connected') : connection === 'reconnecting' ? t('agent.reconnecting') : t('agent.loading') }

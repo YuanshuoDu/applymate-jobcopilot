@@ -761,6 +761,30 @@ describe("Web approval receipt store", () => {
     expect(tx.agentEvent.create).toHaveBeenCalledWith({ data: expect.objectContaining({ type: "approval.receipt_rotated" }) })
   })
 
+  it("locks the exact owner Session before reading or rotating the approval", async () => {
+    const row = { ...(await approvalRow()), status: "pending" }
+    const { db, tx } = mockDb(row)
+    await reissueApprovalNonce(db, { approvalId: row.id, sessionId: row.sessionId, userId: row.userId })
+    const lock = tx.$queryRaw.mock.calls[0]?.[0] as unknown as { strings: readonly string[]; values: readonly unknown[] }
+    expect(lock.strings.join(" ")).toContain('FROM "agent_sessions"')
+    expect(lock.strings.join(" ")).toContain('"userId" =')
+    expect(lock.strings.join(" ")).toContain("FOR UPDATE")
+    expect(lock.values).toEqual([row.sessionId, row.userId])
+    expect(tx.$queryRaw.mock.invocationCallOrder[0]).toBeLessThan(tx.agentApproval.findFirst.mock.invocationCallOrder[0]!)
+    expect(tx.agentApproval.findFirst.mock.invocationCallOrder[0]).toBeLessThan(tx.agentApproval.updateMany.mock.invocationCallOrder[0]!)
+  })
+
+  it("rejects a missing or foreign Session before touching the receipt", async () => {
+    const row = { ...(await approvalRow()), status: "pending" }
+    const { db, tx } = mockDb(row, { sessionPresent: false })
+    await expect(reissueApprovalNonce(db, { approvalId: row.id, sessionId: row.sessionId, userId: "foreign" }))
+      .rejects.toMatchObject({ code: "approval_not_found" })
+    expect(tx.agentApproval.findFirst).not.toHaveBeenCalled()
+    expect(tx.agentApproval.updateMany).not.toHaveBeenCalled()
+    expect(tx.agentItem.update).not.toHaveBeenCalled()
+    expect(tx.agentEvent.create).not.toHaveBeenCalled()
+  })
+
   it("serializes Gate receipt issuance and Stop in both Session-lock orders", async () => {
     function deferred() {
       let resolve!: () => void

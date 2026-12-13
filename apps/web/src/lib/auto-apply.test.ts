@@ -30,6 +30,8 @@ const mocks = vi.hoisted(() => ({
   isFeatureAllowed: vi.fn(),
   resolveAiAccess: vi.fn(),
   startApplicationFillForReview: vi.fn(),
+  lockAndReadReviewedSubmitMaterial: vi.fn(),
+  readCommittedSubmitReplayMode: vi.fn(),
 }));
 let transactionClient: unknown;
 
@@ -50,6 +52,11 @@ vi.mock("@/lib/db", () => ({
 vi.mock("@/lib/apply-queue-client", async importOriginal => ({
   ...(await importOriginal<typeof import("@/lib/apply-queue-client")>()),
   enqueueApplyTask: mocks.enqueueApplyTask,
+}));
+vi.mock("@/lib/agent/approval/reviewed-submit-material", async importOriginal => ({
+  ...(await importOriginal<typeof import("@/lib/agent/approval/reviewed-submit-material")>()),
+  lockAndReadReviewedSubmitMaterial: mocks.lockAndReadReviewedSubmitMaterial,
+  readCommittedSubmitReplayMode: mocks.readCommittedSubmitReplayMode,
 }));
 vi.mock("@/lib/runtime-feature-flags", () => ({ isRuntimeFeatureEnabled: mocks.runtimeFeatureEnabled }));
 vi.mock("@/lib/entitlements", () => ({ hasEffectiveEntitlement: mocks.hasEffectiveEntitlement, isFeatureAllowed: mocks.isFeatureAllowed, resolveAiAccess: mocks.resolveAiAccess }));
@@ -99,10 +106,33 @@ describe("auto-apply authorization", () => {
     };
   };
 
+  const makeReviewedApproval = async () => {
+    const approval = await makeApproval();
+    const materialHash = "b".repeat(64), resourceHash = "a".repeat(64);
+    const scopeHash = await hashApprovalScope({
+      userId: input.userId, sessionId: approval.sessionId, turnId: approval.turnId, jobId: approval.jobId,
+      toolCallId: approval.toolCallId, action: "submit_application", resourceHash, materialHash,
+      answersHash: approval.answersHash, revision: approval.revision, nonceHash: approval.nonceHash,
+      expiresAt: approval.expiresAt.toISOString(),
+    });
+    return { ...approval, materialHash, resourceHash, scopeHash };
+  };
+
+  const reviewedProof = (approval: Awaited<ReturnType<typeof makeReviewedApproval>>) => ({
+    mode: "reviewed", resourceHash: approval.resourceHash, materialHash: approval.materialHash,
+    answersHash: approval.answersHash, scopeHash: approval.scopeHash,
+  });
+
   beforeEach(async () => {
     vi.resetModules();
     Object.values(mocks).forEach(mock => mock.mockReset());
     mocks.approvalFindFirst.mockResolvedValue(await makeApproval());
+    mocks.lockAndReadReviewedSubmitMaterial.mockImplementation(async () => {
+      const approval = await mocks.approvalFindFirst.mock.results.at(-1)?.value;
+      return approval ? { mode: "legacy", resourceHash: approval.resourceHash, materialHash: approval.materialHash,
+        answersHash: approval.answersHash, scopeHash: approval.scopeHash } : { mode: "unavailable" };
+    });
+    mocks.readCommittedSubmitReplayMode.mockResolvedValue("legacy");
     mocks.taskFindFirst.mockResolvedValue({ sessionId: "session_1", fillTurnId: "turn_1", resumeId: "resume_1", coverLetterId: null, confirmedAnswers: null });
     mocks.txTaskFindFirst.mockResolvedValue({ status: "waiting_for_authorization", checkpoint: "form_filled", workerTaskId: null, resumeId: "resume_1", coverLetterId: null, confirmedAnswers: null, question: null });
     mocks.txTaskEventFindMany.mockResolvedValue([]);
@@ -172,9 +202,103 @@ describe("auto-apply authorization", () => {
     }) }));
     const approvalLockQuery = mocks.approvalLock.mock.calls[0]?.[0] as { text?: string; values?: unknown[] } | undefined;
     expect(approvalLockQuery?.text).toMatch(/"taskId" = \$\d+/);
+    expect(approvalLockQuery?.text).toContain('"expiresAt" > clock_timestamp()');
     expect(approvalLockQuery?.values).toContain(input.applicationTaskId);
     expect(mocks.transaction).toHaveBeenCalled();
   }, 15_000);
+
+  it("queues a reviewed approval only after same-transaction material preflight", async () => {
+    const approval = await makeReviewedApproval();
+    mocks.approvalFindFirst.mockResolvedValue(approval);
+    mocks.lockAndReadReviewedSubmitMaterial.mockResolvedValue(reviewedProof(approval));
+    const { queueAutonomousApplication } = await import("./auto-apply");
+
+    await expect(queueAutonomousApplication(input)).resolves.toMatchObject({ taskId: expect.stringMatching(/^apply-submit-/) });
+    expect(mocks.lockAndReadReviewedSubmitMaterial).toHaveBeenCalledWith(transactionClient, expect.objectContaining({
+      userId: input.userId, sessionId: input.sessionId, applicationTaskId: input.applicationTaskId,
+      jobId: input.jobId, fillTurnId: "turn_1", approvalId: input.approvalId, receiptNonce: input.receiptNonce,
+    }));
+    const preflight = mocks.lockAndReadReviewedSubmitMaterial.mock.invocationCallOrder[0]!;
+    expect(preflight).toBeLessThan(mocks.txTaskUpdateMany.mock.invocationCallOrder[0]!);
+    expect(preflight).toBeLessThan(mocks.jobUpdateMany.mock.invocationCallOrder[0]!);
+    expect(preflight).toBeLessThan(mocks.outboxCreate.mock.invocationCallOrder[0]!);
+    expect(mocks.outboxCreate).toHaveBeenCalledOnce();
+  });
+
+  it("rejects unavailable reviewed material before any submit mutation", async () => {
+    mocks.approvalFindFirst.mockResolvedValue(await makeReviewedApproval());
+    mocks.lockAndReadReviewedSubmitMaterial.mockResolvedValue({ mode: "unavailable" });
+    const { queueAutonomousApplication } = await import("./auto-apply");
+
+    await expect(queueAutonomousApplication(input)).rejects.toThrow();
+    expect(mocks.lockAndReadReviewedSubmitMaterial).toHaveBeenCalledOnce();
+    expect(mocks.txTaskUpdateMany).not.toHaveBeenCalled();
+    expect(mocks.jobUpdateMany).not.toHaveBeenCalled();
+    expect(mocks.txTaskEventCreate).not.toHaveBeenCalled();
+    expect(mocks.outboxCreate).not.toHaveBeenCalled();
+    expect(mocks.txActivityCreate).not.toHaveBeenCalled();
+  });
+
+  it.each(["resourceHash", "materialHash", "answersHash", "scopeHash"] as const)(
+    "rejects a reviewed %s mismatch before any submit mutation", async field => {
+      const approval = await makeReviewedApproval();
+      mocks.approvalFindFirst.mockResolvedValue(approval);
+      mocks.lockAndReadReviewedSubmitMaterial.mockResolvedValue({ ...reviewedProof(approval), [field]: "0".repeat(64) });
+      const { queueAutonomousApplication } = await import("./auto-apply");
+
+      await expect(queueAutonomousApplication(input)).rejects.toThrow();
+      expect(mocks.lockAndReadReviewedSubmitMaterial).toHaveBeenCalledOnce();
+      expect(mocks.txTaskUpdateMany).not.toHaveBeenCalled();
+      expect(mocks.jobUpdateMany).not.toHaveBeenCalled();
+      expect(mocks.txTaskEventCreate).not.toHaveBeenCalled();
+      expect(mocks.outboxCreate).not.toHaveBeenCalled();
+    },
+  );
+
+  it("requires reviewed material preflight before an approved replay creates a missing intent", async () => {
+    const approval = await makeReviewedApproval();
+    mocks.approvalFindFirst.mockResolvedValue(approval);
+    mocks.lockAndReadReviewedSubmitMaterial.mockResolvedValue(reviewedProof(approval));
+    const { queueAutonomousApplication } = await import("./auto-apply");
+
+    await expect(queueAutonomousApplication({ ...input, replayOnly: true })).resolves.toMatchObject({ taskId: expect.stringMatching(/^apply-submit-/) });
+    expect(mocks.lockAndReadReviewedSubmitMaterial).toHaveBeenCalledOnce();
+    expect(mocks.lockAndReadReviewedSubmitMaterial.mock.invocationCallOrder[0]!).toBeLessThan(mocks.outboxCreate.mock.invocationCallOrder[0]!);
+    expect(mocks.outboxCreate).toHaveBeenCalledOnce();
+  });
+
+  it.each([true, false])("only acknowledges a committed reviewed intent when its historical proof is %s", async verified => {
+    const approval = await makeReviewedApproval();
+    mocks.approvalFindFirst.mockResolvedValue(approval);
+    mocks.lockAndReadReviewedSubmitMaterial.mockResolvedValue(reviewedProof(approval));
+    const { queueAutonomousApplication } = await import("./auto-apply");
+    const first = await queueAutonomousApplication(input);
+    const outbox = mocks.outboxCreate.mock.calls[0]?.[0]?.data;
+    const event = mocks.txTaskEventCreate.mock.calls[0]?.[0]?.data?.data;
+    mocks.approvalFindFirst.mockResolvedValueOnce({ ...approval, status: "consumed" });
+    mocks.taskFindFirst.mockResolvedValueOnce({ sessionId: "session_1", fillTurnId: "turn_1", workerTaskId: first.taskId,
+      resumeId: "resume_1", coverLetterId: null, confirmedAnswers: null });
+    mocks.txTaskFindFirst.mockResolvedValueOnce({ status: "submitted", checkpoint: "submission_verified", workerTaskId: first.taskId,
+      resumeId: "resume_1", coverLetterId: null, confirmedAnswers: null });
+    mocks.outboxFindUnique.mockResolvedValueOnce(outbox);
+    mocks.txTaskEventFindMany.mockResolvedValueOnce([{ data: event }]);
+    mocks.lockAndReadReviewedSubmitMaterial.mockClear();
+    mocks.readCommittedSubmitReplayMode.mockResolvedValue(verified ? "reviewed" : "unavailable");
+
+    const replay = queueAutonomousApplication({ ...input, replayOnly: true });
+    if (verified) await expect(replay).resolves.toEqual(first);
+    else await expect(replay).rejects.toThrow();
+    expect(mocks.readCommittedSubmitReplayMode).toHaveBeenCalledWith(transactionClient, expect.objectContaining({
+      userId: input.userId, sessionId: input.sessionId, applicationTaskId: input.applicationTaskId,
+      jobId: input.jobId, fillTurnId: "turn_1", approvalId: input.approvalId, receiptNonce: input.receiptNonce,
+    }));
+    expect(mocks.lockAndReadReviewedSubmitMaterial).not.toHaveBeenCalled();
+    expect(mocks.txTaskUpdateMany).toHaveBeenCalledTimes(1);
+    expect(mocks.jobUpdateMany).toHaveBeenCalledTimes(1);
+    expect(mocks.outboxCreate).toHaveBeenCalledTimes(1);
+    expect(mocks.txTaskEventCreate).toHaveBeenCalledTimes(1);
+    expect(mocks.txActivityCreate).toHaveBeenCalledTimes(1);
+  });
 
   it.each(["child_task_1", "application_other"])("rejects an approval bound to another task (%s) before mutation", async taskId => {
     const approval = await makeApproval();
@@ -209,7 +333,7 @@ describe("auto-apply authorization", () => {
     const { queueAutonomousApplication } = await import("./auto-apply");
 
     await expect(queueAutonomousApplication(input)).rejects.toThrow("explicit approval");
-    expect(mocks.transaction).not.toHaveBeenCalled();
+    expect(mocks.transaction).toHaveBeenCalledOnce();
     expect(mocks.txTaskUpdateMany).not.toHaveBeenCalled();
     expect(mocks.jobUpdateMany).not.toHaveBeenCalled();
     expect(mocks.txTaskEventCreate).not.toHaveBeenCalled();
@@ -275,8 +399,10 @@ describe("auto-apply authorization", () => {
       resumeId: "resume_1", coverLetterId: null, confirmedAnswers: null });
     mocks.outboxFindUnique.mockResolvedValueOnce(outbox);
     mocks.txTaskEventFindMany.mockResolvedValueOnce([{ data: event }]);
+    mocks.lockAndReadReviewedSubmitMaterial.mockClear();
 
     await expect(queueAutonomousApplication({ ...input, replayOnly: true })).resolves.toEqual(first);
+    expect(mocks.lockAndReadReviewedSubmitMaterial).not.toHaveBeenCalled();
     expect(mocks.txTaskUpdateMany).toHaveBeenCalledTimes(1);
     expect(mocks.jobUpdateMany).toHaveBeenCalledTimes(1);
     expect(mocks.txTaskEventCreate).toHaveBeenCalledTimes(1);

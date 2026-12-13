@@ -23,7 +23,7 @@ type FakeOptions = {
   sessionSequenceRows?: Array<string | bigint | null>
   turn?: {
     userId: string; status: string; revision: number; source?: string; executionMode?: string | null; input?: unknown
-    rootTaskId?: string | null; hasLiveLease?: boolean; leaseOwnerId?: string | null; leaseExpiresAt?: string | null; leaseStartedAt?: string | null
+    rootTaskId?: string | null; hasLiveLease?: boolean; leaseOwnerId?: string | null; leaseVersion?: number; leaseExpiresAt?: Date | string | null; leaseStartedAt?: string | null
   } | null
   item?: { status: string; taskId?: string | null; content: unknown } | null
   event?: { sessionId: string; turnId: string; itemId: string | null; type: string; payload: unknown } | null
@@ -32,6 +32,7 @@ type FakeOptions = {
   failExecutionUpdateOnce?: boolean
   failDispatchAfterWriteOnce?: boolean
   turnUpdateRows?: number
+  reviewedWait?: { status?: "approved" | "rejected"; rootLive?: boolean; rootSettled?: boolean; applicationTaskId?: string } | null
 }
 
 function wakeupEnvelope(payload = wakeup) {
@@ -47,6 +48,37 @@ function wakeupEnvelope(payload = wakeup) {
 function fakePool(options: FakeOptions = {}) {
   const calls: Array<[string, unknown[] | undefined]> = []
   const currentWakeup = options.payload ?? wakeup
+  const reviewedWait = options.reviewedWait ?? null
+  const reviewedApprovalId = `reviewed-application-review:${currentWakeup.turnId}`
+  const reviewedItemId = `agent-wait:approval:${reviewedApprovalId}`
+  const reviewedToolCallId = `review_application:${currentWakeup.turnId}`
+  const reviewedDecision = reviewedWait?.status ?? "approved"
+  const applicationTaskId = reviewedWait?.applicationTaskId ?? "application-task-1"
+  const reviewedScopeHash = `sha256:${"a".repeat(64)}`
+  const reviewedExpiry = "2099-09-07T00:15:00.000Z"
+  const reviewedDecidedAt = "2099-09-07T00:10:00.000Z"
+  const reviewedPayload = { waitKind: "approval", waitId: reviewedApprovalId, itemId: reviewedItemId,
+    turnId: currentWakeup.turnId, toolCallId: reviewedToolCallId, status: reviewedDecision,
+    nextTurnRevision: currentWakeup.nextTurnRevision, answerAvailable: false }
+  const reviewedApproval = reviewedWait ? {
+    id: reviewedApprovalId, userId: "user_1", sessionId: currentWakeup.sessionId, turnId: currentWakeup.turnId,
+    taskId: applicationTaskId, jobId: "job-1", type: "review_application", status: reviewedDecision,
+    title: "Review selected application",
+    body: "Approve these reviewed materials for a later form fill. This approval does not authorize submission.",
+    payload: { applicationTaskId, jobId: "job-1" }, toolCallId: reviewedToolCallId, scopeHash: reviewedScopeHash,
+    revision: currentWakeup.nextTurnRevision - 2, expiresAt: new Date(reviewedExpiry),
+    decidedAt: new Date(reviewedDecidedAt), consumedAt: null,
+  } : null
+  const reviewedResolutionEvent = reviewedWait ? {
+    id: "event-approved", sessionId: currentWakeup.sessionId, turnId: currentWakeup.turnId, itemId: reviewedItemId,
+    taskId: applicationTaskId, type: "approval.resolved", actor: "user", correlationId: reviewedApprovalId,
+    causationId: reviewedItemId, payload: reviewedPayload,
+  } : null
+  const reviewedWakeupEvent = reviewedWait ? {
+    id: currentWakeup.eventId, sessionId: currentWakeup.sessionId, turnId: currentWakeup.turnId, itemId: reviewedItemId,
+    taskId: null, type: "turn.wakeup", actor: "user", correlationId: currentWakeup.turnId,
+    causationId: "event-approved", payload: reviewedPayload,
+  } : null
   const rows = new Map((options.rows ?? [{ id: "outbox_1", aggregateId: currentWakeup.sessionId, payload: wakeupEnvelope(currentWakeup) }]).map((row) => [row.id, { ...row, publishedAt: row.publishedAt ?? null }]))
   const outboxUpdates: Array<{ id: string; lastError: unknown }> = []
   let turn = options.turn === undefined ? {
@@ -54,7 +86,16 @@ function fakePool(options: FakeOptions = {}) {
     revision: currentWakeup.nextTurnRevision, source: "user", executionMode: "canonical_task_graph", input: {}, rootTaskId: null, hasLiveLease: false,
   } : options.turn
   const item = options.item === undefined
-    ? currentWakeup.waitKind === "approval"
+    ? reviewedWait
+      ? { status: "completed", taskId: null, stepId: null, revision: 1, content: {
+        waitKind: "approval", approvalId: reviewedApprovalId, toolCallId: reviewedToolCallId, action: "review_application",
+        title: "Review selected application",
+        body: "Approve these reviewed materials for a later form fill. This approval does not authorize submission.",
+        impact: { externalSubmission: false, jobId: "job-1" }, scopeHash: reviewedScopeHash,
+        receiptRevision: currentWakeup.nextTurnRevision - 2, expiresAt: reviewedExpiry, decision: reviewedDecision,
+        responseAvailable: true, respondedAt: reviewedDecidedAt,
+      } }
+      : currentWakeup.waitKind === "approval"
       ? { status: "completed", taskId: null, content: { waitKind: "approval", approvalId: "a1", toolCallId: "call_approval" } }
       : { status: "completed", taskId: null, content: { waitKind: "question", questionId: "q1", toolCallId: "call_1", answer: "secret-answer" } }
     : options.item
@@ -98,6 +139,8 @@ function fakePool(options: FakeOptions = {}) {
         return { rows: [{ userId: "user_1", status: options.sessionStatus ?? "running" }], rowCount: 1 }
       }
       if (sql.includes('FROM "agent_events"')) {
+        if (sql.includes("type\" = 'approval.resolved'")) return { rows: reviewedResolutionEvent ? [reviewedResolutionEvent] : [], rowCount: reviewedResolutionEvent ? 1 : 0 }
+        if (sql.includes("type\" = 'turn.wakeup'") && sql.includes("LIMIT 2")) return { rows: reviewedWakeupEvent ? [reviewedWakeupEvent] : [], rowCount: reviewedWakeupEvent ? 1 : 0 }
         if (failEventOnce) {
           failEventOnce = false
           throw new Error("temporary database failure")
@@ -111,7 +154,17 @@ function fakePool(options: FakeOptions = {}) {
       if (sql.includes('SELECT turn."id"') && sql.includes('FROM "agent_turns"')) return { rows: turn ? [{ id: currentWakeup.turnId }] : [], rowCount: turn ? 1 : 0 }
       if (sql.includes('SELECT turn."userId"')) return { rows: turn ? [turn] : [], rowCount: turn ? 1 : 0 }
       if (sql.includes('SELECT set_config')) return { rows: [], rowCount: 1 }
-      if (sql.includes('SELECT "status", "taskId", "content"')) return { rows: item ? [item] : [], rowCount: item ? 1 : 0 }
+      if (sql.includes('FROM "agent_approvals"')) return { rows: reviewedApproval ? [reviewedApproval] : [], rowCount: reviewedApproval ? 1 : 0 }
+      if (sql.includes('FROM "agent_items"')) return { rows: item ? [item] : [], rowCount: item ? 1 : 0 }
+      if (sql.includes('AS "turnLeaseExpired"')) return { rows: [{ id: turn?.rootTaskId, rootTaskId: turn?.rootTaskId,
+        sessionId: currentWakeup.sessionId, turnId: currentWakeup.turnId, parentTaskId: null, role: "orchestrator", taskType: "root",
+        depth: 0, attemptCount: 1, status: "waiting_for_user", result: { status: "waiting_for_approval", waitId: reviewedApprovalId },
+        leaseOwner: null, leaseExpiresAt: null, interruptRequestedAt: null, failureReason: null, completedAt: null, closedAt: null,
+        nextAttemptAt: null, leaseOwnerId: null, turnLeaseExpiresAt: null, turnLeaseExpired: false }], rowCount: 1 }
+      if (sql.includes('FROM "sub_agent_tasks" root')) return reviewedWait?.rootLive === false
+        ? { rows: [], rowCount: 0 }
+        : { rows: [{ id: turn?.rootTaskId, status: reviewedWait?.rootSettled ? "waiting_for_user" : "running",
+          leaseOwner: reviewedWait?.rootSettled ? null : turn?.leaseOwnerId }], rowCount: 1 }
       if (sql.includes('UPDATE "agent_sessions"')) {
         const configured = options.sessionSequenceRows?.[sessionSequenceCall++]
         const eventSequence = configured === undefined ? "10" : configured
@@ -300,7 +353,7 @@ describe("Agent wakeup consumer", () => {
     expect(fake.outboxUpdates).toEqual([])
     expect(fake.rows.get("scheduled_answer_1")?.publishedAt).toBeNull()
     expect(fake.rows.get("scheduled_answer_2")?.publishedAt).toBeNull()
-    expect(fake.calls.filter(([sql]) => sql.includes('SELECT turn."userId"'))).toHaveLength(1)
+    expect(fake.calls.filter(([sql]) => sql.includes('SELECT turn."userId"'))).toHaveLength(2)
     expect(fake.dispatchRows()).toHaveLength(0)
 
     fake.setLiveLease(false)
@@ -329,6 +382,79 @@ describe("Agent wakeup consumer", () => {
     await expect(drainAgentWakeups(fake.pool, 1)).resolves.toBe(1)
     expect(fake.outboxUpdates).toEqual([{ id: "outbox_1", lastError: null }])
     expect(fake.dispatchRows()).toHaveLength(1)
+  })
+
+  it("continues the selected batch after a deferred wake and leaves that wake pending", async () => {
+    const fake = fakePool({
+      rows: [
+        { id: "deferred", aggregateId: wakeup.sessionId, payload: wakeupEnvelope() },
+        { id: "invalid-independent", aggregateId: "another-session", payload: wakeupEnvelope() },
+      ],
+      turn: { userId: "user_1", status: "waiting_for_user", revision: wakeup.nextTurnRevision,
+        source: "automation", executionMode: "canonical_task_graph", input: { automationRunMode: "scheduled" },
+        rootTaskId: "root_1", hasLiveLease: true },
+      item: { status: "completed", taskId: null,
+        content: { waitKind: "question", questionId: wakeup.waitId, toolCallId: wakeup.toolCallId, answer: "continue", answerAvailable: true } },
+    })
+    await expect(drainAgentWakeups(fake.pool, 2)).resolves.toBe(1)
+    expect(fake.rows.get("deferred")?.publishedAt).toBeNull()
+    expect(fake.outboxUpdates).toEqual([{ id: "invalid-independent", lastError: "outbox_scope_mismatch" }])
+    expect(fake.dispatchRows()).toHaveLength(0)
+  })
+
+  it("defers the exact reviewed approval wake through Root settlement until Turn lease release", async () => {
+    const reviewedWakeup: AgentTurnWakeupPayload = {
+      eventId: "review-wakeup", sessionId: "session_1", turnId: "turn_1",
+      itemId: "agent-wait:approval:reviewed-application-review:turn_1", waitKind: "approval",
+      waitId: "reviewed-application-review:turn_1", toolCallId: "review_application:turn_1",
+      status: "approved", nextTurnRevision: 8,
+    }
+    const rootWait: NonNullable<FakeOptions["reviewedWait"]> = { status: "approved" }
+    const fake = fakePool({
+      payload: reviewedWakeup,
+      reviewedWait: rootWait,
+      turn: { userId: "user_1", status: "waiting_for_approval", revision: 8, source: "user",
+        executionMode: "canonical_task_graph", input: { clientMessageId: "message-1", goal: "Review", content: [{ type: "text", text: "Review" }], intent: { kind: "reviewed_application_review", version: 1,
+          sourceTurnId: "source-turn", jobId: "job-1" } }, rootTaskId: "root_1", hasLiveLease: true,
+        leaseOwnerId: "worker-1", leaseVersion: 3, leaseExpiresAt: new Date("2099-09-07T00:01:00.000Z") },
+    })
+
+    await expect(drainAgentWakeups(fake.pool, 1)).resolves.toBe(0)
+    expect(fake.outboxUpdates).toEqual([])
+    expect(fake.rows.get("outbox_1")?.publishedAt).toBeNull()
+    expect(fake.turn).toMatchObject({ status: "waiting_for_approval", revision: 8 })
+    expect(fake.dispatchRows()).toHaveLength(0)
+    const rootLock = fake.calls.find(([sql]) => sql.includes('FROM "sub_agent_tasks" root'))
+    expect(rootLock?.[1]).toEqual(["user_1", "session_1", "turn_1", "root_1", "worker-1", 3])
+
+    rootWait.rootSettled = true
+    await expect(drainAgentWakeups(fake.pool, 1)).resolves.toBe(0)
+    expect(fake.outboxUpdates).toEqual([])
+    expect(fake.rows.get("outbox_1")?.publishedAt).toBeNull()
+    expect(fake.dispatchRows()).toHaveLength(0)
+
+    fake.setLiveLease(false)
+    await expect(drainAgentWakeups(fake.pool, 1)).resolves.toBe(1)
+    expect(fake.outboxUpdates).toEqual([{ id: "outbox_1", lastError: null }])
+    expect(fake.turn).toMatchObject({ status: "queued", revision: 9 })
+    expect(fake.dispatchRows()).toHaveLength(1)
+  })
+
+  it("rejects a reviewed wake with no matching live Root lease", async () => {
+    const reviewedWakeup: AgentTurnWakeupPayload = {
+      eventId: "review-wakeup", sessionId: "session_1", turnId: "turn_1",
+      itemId: "agent-wait:approval:reviewed-application-review:turn_1", waitKind: "approval",
+      waitId: "reviewed-application-review:turn_1", toolCallId: "review_application:turn_1",
+      status: "approved", nextTurnRevision: 8,
+    }
+    const fake = fakePool({ payload: reviewedWakeup, reviewedWait: { rootLive: false },
+      turn: { userId: "user_1", status: "waiting_for_approval", revision: 8, source: "user", executionMode: "canonical_task_graph",
+        input: { clientMessageId: "message-1", goal: "Review", content: [{ type: "text", text: "Review" }],
+          intent: { kind: "reviewed_application_review", version: 1, sourceTurnId: "source-turn", jobId: "job-1" } },
+        rootTaskId: "root_1", hasLiveLease: true, leaseOwnerId: "worker-1", leaseVersion: 3 } })
+    await expect(resumeAgentTurn(fake.pool, reviewedWakeup)).rejects.toMatchObject({ code: "wait_scope_mismatch" })
+    expect(fake.turn).toMatchObject({ status: "waiting_for_approval", revision: 8 })
+    expect(fake.dispatchRows()).toHaveLength(0)
   })
 
   it("keeps a live approval wakeup on the ordinary resume path", async () => {

@@ -165,7 +165,8 @@ export class AgentCommandService {
       }
 
       if (!active) {
-        const turn = await createRootTurn(tx, command, command.content, undefined, command.selectedJobPreparation)
+        const turn = await createRootTurn(tx, command, command.content, undefined, command.selectedJobPreparation,
+          undefined, undefined, undefined, undefined, { pinValidatedSingleJob: true })
         return acceptInputFacts(tx, command, command.content, turn, command.delivery, "started", true)
           .then((facts) => ({ ...facts, disposition: "started" as const }))
       }
