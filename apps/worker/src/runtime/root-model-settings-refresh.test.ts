@@ -318,7 +318,7 @@ function minimaxCompletion(): Response {
   ].join("\n\n"), { headers: { "content-type": "text/event-stream" } })
 }
 
-async function runRefreshedWindow(historyTextLength: number) {
+async function runRefreshedWindow(historyTextLength: number, limited: boolean) {
   const scope = { userId: "fixture-user" }
   const sessionId = "fixture-session", turnId = "fixture-turn", rootTaskId = "fixture-root"
   const now = new Date("2026-12-03T08:00:00Z")
@@ -331,8 +331,8 @@ async function runRefreshedWindow(historyTextLength: number) {
       requirements: [{ id: "candidate-total", check: { kind: "candidate_count_gte", minimum: 2 } }] } }
   const resume = { nextOrdinal: 1, stepCount: 1, toolCallCount: 1, inputThroughSequence: 900n, consumedInputIds: ["fixture-root-input"],
     usage: { inputTokens: 20, outputTokens: 64, estimatedCostUsd: 0 } }
-  const budget = { maxSteps: 4, maxOutputTokens: 768 }
-  const remaining = budget.maxOutputTokens - resume.usage.outputTokens
+  const budget = { maxSteps: 4, ...(limited ? { maxOutputTokens: 768 } : {}) }
+  const remaining = limited ? 768 - resume.usage.outputTokens : null
   const checkpoint = { inputThroughSequence: resume.inputThroughSequence, consumedInputIds: resume.consumedInputIds }
   const inputStore: InputClaimStore = { scope, withTransaction: async work => work({
     getCheckpoint: async () => checkpoint,
@@ -349,7 +349,7 @@ async function runRefreshedWindow(historyTextLength: number) {
       budgets: {
         steps: { limit: budget.maxSteps, used: resume.stepCount, remaining: budget.maxSteps - resume.stepCount },
         inputTokens: { limit: null, used: resume.usage.inputTokens, remaining: null },
-        outputTokens: { limit: budget.maxOutputTokens, used: resume.usage.outputTokens, remaining },
+        outputTokens: { limit: budget.maxOutputTokens ?? null, used: resume.usage.outputTokens, remaining },
         toolCalls: { limit: null, used: resume.toolCallCount, remaining: null },
         costUsd: { limit: null, used: resume.usage.estimatedCostUsd, remaining: null },
       } }),
@@ -361,7 +361,7 @@ async function runRefreshedWindow(historyTextLength: number) {
       id: "prior-" + index, targetTurnId: "older-turn-" + index, historyRole: "user", delivery: "follow_up", status: "consumed",
       consumedByStepId: "old-step-" + index, consumedAt: now, cancelledAt: null, acceptedSequence: String(index + 1),
       content: [{ type: "text", text: "Older accepted scope and analysis " + index + " " + "a".repeat(historyTextLength - (index === 0 ? 132 : 0))
-        + (index === 0 ? " (confirmed by owner)" : "") }],
+        + (index === 0 ? (limited ? " (confirmed by owner)" : " (confirmed by you)") : "") }],
     })), turnId, null),
     toolObservations: [{ id: "tool-result:known-read", content: { toolCallId: "known-read", toolName: "agent.list", input: {},
       status: "completed", output: { status: "completed", tag: "verified-known-tool-result" }, errorCode: null } }],
@@ -378,6 +378,7 @@ async function runRefreshedWindow(historyTextLength: number) {
   const providerBodies: Record<string, unknown>[] = []
   const timeline: string[] = []
   const updates: Array<Parameters<TurnExecutionStore["updateStep"]>[0]> = []
+  let admittedCap: number | undefined
   const authorize = createWorkerUsageAuthorizer({ endpointUrl: "https://fixture.invalid/usage", secret: "fixture", fetch: async (_url, init) => {
     const body = JSON.parse(String(init?.body)) as typeof operations[number]
     operations.push(body)
@@ -386,11 +387,14 @@ async function runRefreshedWindow(historyTextLength: number) {
       return Response.json({ error: code, code }, { status: 409 })
     }
     timeline.push(body.operation)
-    if (body.operation === "authorize") return Response.json({
-      operationId: "fixture-confirmed-cap", modelSettingsVersion: body.input.modelSettingsVersion,
-      outputReservationRequired: true, maxOutputTokens: remaining, startProtocolVersion: 1,
-    })
-    if (body.operation === "start") return Response.json({ status: "started", outputReservationRequired: true, maxOutputTokens: remaining, startProtocolVersion: 1 })
+    if (body.operation === "authorize") {
+      expect(body.input.startProtocolVersion).toBe(2)
+      const requested = Number(body.input.requestedOutputTokens)
+      admittedCap = Math.min(requested, remaining ?? requested)
+      return Response.json({ status: "authorized", operationId: "fixture-confirmed-cap", modelSettingsVersion: body.input.modelSettingsVersion,
+        outputReservationRequired: true, maxOutputTokens: admittedCap, startProtocolVersion: 2 })
+    }
+    if (body.operation === "start") return Response.json({ status: "started", outputReservationRequired: true, maxOutputTokens: admittedCap, startProtocolVersion: 2 })
     if (body.operation === "settle") return Response.json({ status: "settled" })
     throw new Error("unexpected_usage_operation")
   } })
@@ -438,9 +442,10 @@ async function runRefreshedWindow(historyTextLength: number) {
 }
 
 describe("first refreshed Root request context window", () => {
-  it("uses the full retained context and carries the 1,407 cap through authorize and start before sending the 704 grant", async () => {
+  it.each([{ limited: false, grant: 1407 }, { limited: true, grant: 704 }])
+    ("retains all verified context and sends the $grant grant for the fitted 1,407 ceiling", async ({ limited, grant }) => {
     // Trim 132 synthetic ASCII padding bytes from one entry to calibrate the unchanged request.
-    const run = await runRefreshedWindow(5741)
+    const run = await runRefreshedWindow(5741, limited)
     expect(run.result).toMatchObject({ status: "completed", stepCount: 3, toolCallCount: 1 })
     expect(run.history).toHaveLength(256)
     expect(run.executeTool).not.toHaveBeenCalled()
@@ -456,15 +461,15 @@ describe("first refreshed Root request context window", () => {
     })
     const [denied, authorized, started, settled] = run.operations
     expect(run.timeline).toEqual(["denied:409", "authorize", "start", "provider", "settle"])
-    expect(denied?.input).toMatchObject({ modelSettingsVersion: "739", provider: "anthropic" })
+    expect(denied?.input).toMatchObject({ modelSettingsVersion: "739", provider: "anthropic", startProtocolVersion: 1 })
     expect(run.updates.find(update => update.stepId === denied?.input.stepId)).toMatchObject({ status: "failed", errorCode: code, outputTokens: 0 })
-    expect(authorized?.input).toMatchObject({ modelSettingsVersion: "740", provider: "minimax", requestedOutputTokens: 1407 })
-    expect(started?.input).toMatchObject({ stepId: authorized?.input.stepId, provider: "minimax",
+    expect(authorized?.input).toMatchObject({ modelSettingsVersion: "740", provider: "minimax", requestedOutputTokens: 1407, startProtocolVersion: 2 })
+    expect(started?.input).toMatchObject({ stepId: authorized?.input.stepId, provider: "minimax", startProtocolVersion: 2,
       requestedOutputTokens: 1407, operationId: "fixture-confirmed-cap" })
     expect(settled?.input).toMatchObject({ operationId: "fixture-confirmed-cap", provider: "minimax", status: "success",
       inputTokens: 12, outputTokens: 8 })
     expect(run.providerBodies).toHaveLength(1)
-    expect(run.providerBodies[0]).toMatchObject({ max_completion_tokens: 704, model: "MiniMax-M3" })
+    expect(run.providerBodies[0]).toMatchObject({ max_completion_tokens: grant, model: "MiniMax-M3" })
     expect(JSON.stringify(run.providerBodies[0]?.messages)).toContain("verified-known-tool-result")
     expect(JSON.stringify(run.providerBodies[0]?.messages)).toContain("canonical_objective_verification_requirements")
     expect(JSON.stringify(run.providerBodies[0]?.messages)).toContain("candidate-total")
@@ -476,12 +481,12 @@ describe("first refreshed Root request context window", () => {
       return minimaxCompletion()
     } })
     const direct = control.registry.resolve({ provider: "minimax", model: profile.model })
-    for await (const _event of direct.stream({ ...request, maxOutputTokens: 704 })) { /* Drain the synthetic response. */ }
+    for await (const _event of direct.stream({ ...request, maxOutputTokens: grant })) { /* Drain the synthetic response. */ }
     expect(run.providerBodies).toEqual(expectedBodies)
   })
 
   it("rejects known input-only overflow on the refreshed Root before any new authorization or provider attempt", async () => {
-    const run = await runRefreshedWindow(5760)
+    const run = await runRefreshedWindow(5760, false)
     expect(run.result).toMatchObject({ status: "failed", errorCode: "context_estimate_exceeded", stepCount: 3, toolCallCount: 1 })
     expect(run.diagnostics[1]).toMatchObject({ status: "known", withinWindow: false, outputReserveTokens: 4096 })
     expect(run.diagnostics[1]!.estimatedInputTokens).toBeGreaterThan(512_000)
