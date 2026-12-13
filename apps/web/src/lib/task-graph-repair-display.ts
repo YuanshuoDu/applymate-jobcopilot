@@ -3,6 +3,7 @@ import {
   parseTaskGraphSnapshot,
   TASK_GRAPH_SCHEMA_VERSION,
   type PlanLedger,
+  type TaskGraphVerificationDisplayCheck,
   type TaskGraphVerificationDisplayNode,
   type TaskGraphVerificationSummary,
 } from '@jobcopilot/agent-protocol'
@@ -176,6 +177,18 @@ export function projectRepairAttentionSummaries(
     const unverifiedCount = checks.filter(check => check.status === 'unverified').length
     return { status: failedCount > 0 ? 'failed' : 'unverified', checks, totalCount: checks.length, passedCount: 0, failedCount, unverifiedCount }
   })
+}
+
+/** A passing repair summary is emitted only after the owner read validates its exact receipt. */
+export function repairSummaryProvesChecks(
+  proof: TaskGraphVerificationDisplayNode | undefined,
+  attention: TaskGraphVerificationDisplayNode | undefined,
+): boolean {
+  if (proof?.status !== 'passed' || !attention || attention.status === 'unavailable'
+    || proof.passedCount !== attention.totalCount) return false
+  const definition = ({ status: _status, displayReason: _reason, ...check }: TaskGraphVerificationDisplayCheck) =>
+    JSON.stringify(check, Object.keys(check).sort())
+  return JSON.stringify(proof.checks.map(definition).sort()) === JSON.stringify(attention.checks.map(definition).sort())
 }
 
 /** Uses the strict public graph projection for task_graph timeline items. */
