@@ -9,6 +9,21 @@ function TranslationProbe() {
 }
 
 describe('AI settings translations', () => {
+  it('localizes no-progress follow-up cancellation in every supported language', () => {
+    const expected: Record<string, string> = {
+      en: 'This run ended before the queued follow-up was used.',
+      de: 'Der Lauf endete, bevor die vorgemerkte Nachfrage verwendet wurde.',
+      fr: 'Cette exécution s’est terminée avant l’utilisation du message de suivi en attente.',
+      es: 'La ejecución terminó antes de usar el mensaje de seguimiento pendiente.',
+      nl: 'De uitvoering eindigde voordat het geplande vervolgbericht werd gebruikt.',
+      zh: '本次运行在使用这条排队的后续消息前已结束。',
+    }
+    for (const { value: language } of LANGUAGES) {
+      expect(hasTranslation(language, 'agent.followUpCancelled')).toBe(true)
+      expect(translate(language, 'agent.followUpCancelled')).toContain(expected[language])
+    }
+  })
+
   it('localizes manual application recording guidance and statuses in every supported language', () => {
     const keys = [
       'agent.applyNow',

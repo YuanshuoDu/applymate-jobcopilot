@@ -6,6 +6,7 @@ export type Lang = 'en' | 'de' | 'fr' | 'es' | 'nl' | 'zh'
 // ── Translations dictionary ──────────────────────────────────────────────────
 const dict: Record<Lang, Record<string, string>> = {
   en: {
+    'agent.followUpCancelled': 'This run ended before the queued follow-up was used. It was cancelled and will not be sent automatically.',
     'application.repairResumeChanged': 'The resume changed during correction. Your saved edits were not overwritten by this correction. Refresh and review the latest resume before checking the materials again.',
     'application.resumeRepairImpact': 'AI correction replaces the entire affected resume section and may omit other entries. Copy the current section first, check the previous version, and review the result before checking the materials again.',
     'application.repairSectionUnclear': 'The affected section is unclear. Open this application’s resume, edit it manually, then return and check the materials again.',
@@ -2892,6 +2893,7 @@ const dict: Record<Lang, Record<string, string>> = {
     'lang.switch':       'Language',
   },
   de: {
+    'agent.followUpCancelled': 'Der Lauf endete, bevor die vorgemerkte Nachfrage verwendet wurde. Sie wurde abgebrochen und wird nicht automatisch gesendet.',
     'settings.usage': 'Nutzung und Aktivitäten', 'settings.keysConnections': 'Schlüssel und Verbindungen',
     'agent.applyNow': 'Jetzt bewerben',
     'agent.manualRecordGuidance': '„Jetzt bewerben“ öffnet nur die Arbeitgeberseite. Erfasse deine Bewerbung erst, nachdem du sie dort abgeschickt hast.',
@@ -2901,6 +2903,7 @@ const dict: Record<Lang, Record<string, string>> = {
     'agent.manualRecordReported': 'Auf Grundlage deiner Bestätigung erfasst',
   },
   fr: {
+    'agent.followUpCancelled': 'Cette exécution s’est terminée avant l’utilisation du message de suivi en attente. Il a été annulé et ne sera pas envoyé automatiquement.',
     'settings.usage': 'Utilisation et activité', 'settings.keysConnections': 'Clés et connexions',
     'agent.applyNow': 'Postuler',
     'agent.manualRecordGuidance': '« Postuler » ouvre uniquement la page de l’employeur. Enregistrez votre candidature après l’avoir envoyée sur cette page.',
@@ -2910,6 +2913,7 @@ const dict: Record<Lang, Record<string, string>> = {
     'agent.manualRecordReported': 'Enregistrée selon votre déclaration',
   },
   es: {
+    'agent.followUpCancelled': 'La ejecución terminó antes de usar el mensaje de seguimiento pendiente. Se canceló y no se enviará automáticamente.',
     'settings.usage': 'Uso y actividad', 'settings.keysConnections': 'Claves y conexiones',
     'agent.applyNow': 'Ir a solicitar',
     'agent.manualRecordGuidance': '“Ir a solicitar” solo abre la página del empleador. Registra la solicitud después de enviarla allí.',
@@ -2919,6 +2923,7 @@ const dict: Record<Lang, Record<string, string>> = {
     'agent.manualRecordReported': 'Registrada según tu confirmación',
   },
   nl: {
+    'agent.followUpCancelled': 'De uitvoering eindigde voordat het geplande vervolgbericht werd gebruikt. Het is geannuleerd en wordt niet automatisch verzonden.',
     'settings.usage': 'Gebruik en activiteit', 'settings.keysConnections': 'Sleutels en verbindingen',
     'agent.applyNow': 'Nu solliciteren',
     'agent.manualRecordGuidance': '“Nu solliciteren” opent alleen de werkgeverspagina. Registreer je sollicitatie nadat je deze daar hebt verzonden.',
@@ -2928,6 +2933,7 @@ const dict: Record<Lang, Record<string, string>> = {
     'agent.manualRecordReported': 'Geregistreerd op basis van jouw bevestiging',
   },
   zh: {
+    'agent.followUpCancelled': '本次运行在使用这条排队的后续消息前已结束。该消息已取消，不会自动发送。',
     'application.repairResumeChanged': '修正期间简历已发生变化，本次修正没有覆盖你保存的内容。请刷新并核对最新简历，再重新检查申请材料。',
     'application.resumeRepairImpact': 'AI 修正会替换受影响的整段简历内容，也可能遗漏其他条目。请先复制当前章节并核对历史版本，修改后检查结果，再重新审核材料。',
     'application.repairSectionUnclear': '无法确定受影响的简历章节。请打开此职位的简历，手动修改后返回，重新检查申请材料。',
