@@ -118,22 +118,43 @@ describe('Agent composer Task mode', () => {
     const outcome = acceptedOutcome(result)
     const startRecoverableTask = vi.fn(async () => outcome)
     const consumeAcceptedAttempt = vi.fn(async () => undefined)
+    const onTaskCountryReset = vi.fn()
     const setTaskStartBusy = vi.fn(), setStartBusy = vi.fn(), setAddMenuOpen = vi.fn()
     const waitForSessionSwitch = vi.fn(), setChatInput = vi.fn(), onSessionRecorded = vi.fn()
     await submitComposerTask({
       mode: 'task', availability: resolveComposerTaskAvailability(blank), objectiveDraft: 'Find roles',
       attachedFileCount: 0, isBusy: false, selectedSessionId: null, selectedSessionRef: { current: null },
+      sponsorshipTargetCountryCode: 'IE', onTaskCountryReset,
       startRecoverableTask, consumeAcceptedAttempt, startLockRef: { current: false }, setTaskStartBusy, setStartBusy, setAddMenuOpen,
       waitForSessionSwitch, turnComposerRef: { current: null }, setChatInput, shouldFollowScrollRef: { current: false },
       onSessionRecorded, notifyInfo: vi.fn(), notifyError: vi.fn(), preserveDraft: vi.fn(),
     })
-    expect(startRecoverableTask).toHaveBeenCalledWith('Find roles', { kind: 'new-session' })
+    expect(startRecoverableTask).toHaveBeenCalledWith('Find roles', { kind: 'new-session' }, 'IE')
+    expect(onTaskCountryReset).toHaveBeenCalledOnce()
     expect(waitForSessionSwitch).toHaveBeenCalledOnce()
     expect(setChatInput).toHaveBeenCalledWith('')
     expect(onSessionRecorded).toHaveBeenCalledWith('session-new', 'Find roles', 'Task · Accepted')
     expect(consumeAcceptedAttempt).toHaveBeenCalledWith(outcome)
     expect(setTaskStartBusy).toHaveBeenNthCalledWith(1, true)
     expect(setTaskStartBusy).toHaveBeenLastCalledWith(false)
+  })
+
+  it('sends an explicit country to the selected idle Session task', async () => {
+    const result = { sessionId: 'session-idle', objective: 'Find roles', inputId: 'input-1', turnId: 'turn-1', disposition: 'started' as const, sequence: '1' }
+    const startRecoverableTask = vi.fn(async () => acceptedOutcome(result))
+    const onTaskCountryReset = vi.fn()
+    await submitComposerTask({
+      mode: 'task',
+      availability: resolveComposerTaskAvailability({ ...blank, selectedSessionId: 'session-idle', composerSessionId: 'session-idle', sessionStatus: 'running' }),
+      objectiveDraft: 'Find roles', attachedFileCount: 0, isBusy: false,
+      selectedSessionId: 'session-idle', selectedSessionRef: { current: 'session-idle' },
+      sponsorshipTargetCountryCode: 'IE', onTaskCountryReset, startRecoverableTask, consumeAcceptedAttempt: vi.fn(async () => undefined),
+      startLockRef: { current: false }, setTaskStartBusy: vi.fn(), setStartBusy: vi.fn(), setAddMenuOpen: vi.fn(),
+      waitForSessionSwitch: vi.fn(), turnComposerRef: { current: null }, setChatInput: vi.fn(), shouldFollowScrollRef: { current: false },
+      onSessionRecorded: vi.fn(), notifyInfo: vi.fn(), notifyError: vi.fn(), preserveDraft: vi.fn(),
+    })
+    expect(startRecoverableTask).toHaveBeenCalledWith('Find roles', { kind: 'selected-session', sessionId: 'session-idle' }, 'IE')
+    expect(onTaskCountryReset).toHaveBeenCalledOnce()
   })
 
   it('keeps a selected Session task draft retryable after a start failure', async () => {
@@ -153,6 +174,7 @@ describe('Agent composer Task mode', () => {
     expect(restoreDraft('Newer draft')).toBe('Newer draft')
     expect(notifyError).toHaveBeenCalledWith('Network outcome unknown')
     expect(onSessionRecorded).not.toHaveBeenCalled()
+    expect(startRecoverableTask).toHaveBeenCalledWith('Finish the application audit', { kind: 'selected-session', sessionId: 'session-idle' })
   })
 
   it('keeps a failed draft bound to its original Session if selection changes while pending', async () => {
@@ -173,6 +195,7 @@ describe('Agent composer Task mode', () => {
 
   it('routes changed drafts to the durable attempt gate without sending Chat', async () => {
     const calls: Array<{ objective: string; sessionId: string }> = []
+    const onTaskCountryReset = vi.fn()
     const startRecoverableTask = vi.fn(async (objective: string, target: { kind: string; sessionId?: string }) => {
       calls.push({ objective, sessionId: target.sessionId ?? target.kind })
       return { kind: 'recovery' as const, attemptKey: 'attempt-a', state: { kind: 'unknown' as const } }
@@ -182,6 +205,7 @@ describe('Agent composer Task mode', () => {
       availability: resolveComposerTaskAvailability({ ...blank, selectedSessionId: sessionId, composerSessionId: sessionId, sessionStatus: 'running' }),
       objectiveDraft, attachedFileCount: 0, isBusy: false, selectedSessionId: sessionId,
       selectedSessionRef: { current: sessionId }, startRecoverableTask, consumeAcceptedAttempt: vi.fn(async () => undefined), startLockRef: { current: false },
+      onTaskCountryReset,
       setTaskStartBusy: vi.fn(), setStartBusy: vi.fn(), setAddMenuOpen: vi.fn(), waitForSessionSwitch: vi.fn(),
       turnComposerRef: { current: null }, setChatInput: vi.fn(), shouldFollowScrollRef: { current: false },
       onSessionRecorded: vi.fn(), notifyInfo: vi.fn(), notifyError: vi.fn(), preserveDraft: vi.fn(),
@@ -193,6 +217,7 @@ describe('Agent composer Task mode', () => {
       { objective: 'Objective A', sessionId: 'session-a' },
       { objective: 'Changed Objective A', sessionId: 'session-a' },
     ])
+    expect(onTaskCountryReset).toHaveBeenCalledTimes(2)
   })
 
   it('keeps the new selection when the selected Session changes during an accepted start', async () => {

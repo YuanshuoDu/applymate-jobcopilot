@@ -200,7 +200,7 @@ export function AgentPlaygroundPage({ seedApplicationReviewQueue = false }: { se
     >
       <AgentWorkspacePanels sessionId={selectedSessionId}
         needsAttention={timeline.approvalLedger.pendingCount > 0 || activeTurn?.status === 'waiting_for_user' || activeTurn?.status === 'waiting_for_approval'}
-        details={<AgentSupervisorPanel sessionId={selectedSessionId} timeline={timeline} />}
+        details={<AgentSupervisorPanel sessionId={selectedSessionId} timeline={timeline} controlStatus={controlStatus} />}
         toolbar={<AgentDiscoveryLauncher
           onTaskGraphStarted={result => {
             selectSession(result.sessionId, 'Discover and shortlist relevant jobs using my saved job-search preferences.', 'Interactive discovery shortlist')

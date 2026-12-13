@@ -125,8 +125,7 @@ export async function runTurnExecutionLoop(options: TurnExecutionOptions): Promi
         const context = await options.contextBuilder.build({
           scope: options.scope, identity: options.identity, stepId: step.id, snapshot: toolCallProjection?.snapshot ?? (canonicalRootTurn && planSchemaRepair?.retryPending ? withPlanSchemaRepairSnapshot(snapshot, step.id) : snapshot),
           rootInputId: ordinal === 0 ? options.rootInputId : undefined, now: now(),
-          rootContextInputId: options.rootContextInputId,
-          taskId: options.identity.taskId,
+          rootContextInputId: options.rootContextInputId, taskId: options.identity.taskId,
           steeringMarkerState,
         })
         if (reuse || retiredStep) assertPreAgendaContext(context, reuse?.proof ?? retiredStep!, options.identity)
@@ -154,15 +153,16 @@ export async function runTurnExecutionLoop(options: TurnExecutionOptions): Promi
         const { receipt, goalChanged, requestContext, agendaEventId, contextBindingRequired } = agenda
         if (goalChanged) snapshot = retireScheduledPostGateRecovery(snapshot)
         if (freshSteering) recoveredCandidate = undefined
-        let answerEvidenceBindingMap: ReturnType<typeof prepareTurnExecutionModelRequest>["bindingMap"] = null
+        let answerEvidenceBindingMap: Awaited<ReturnType<typeof prepareTurnExecutionModelRequest>>["bindingMap"] = null
         let output: ModelStepResult
         if (recoveredCandidate !== undefined) {
           output = { text: recoveredCandidate, reasoningSummary: "", toolCalls: [], provider: "recovered", model: "recovered", finishReason: "stop", usage: null, continuation: null }
           recoveredCandidate = undefined
         } else {
           assertModelAllowance(budget.snapshot())
-          const preparedRequest = prepareTurnExecutionModelRequest({ options, context: requestContext, snapshot, stepId: step.id, signal,
-            continuation, freshSteering: options.identity.kind === "turn" && freshSteering, cognitiveAgendaReceipt: receipt })
+          const preparedRequest = await prepareTurnExecutionModelRequest({ options, context: requestContext, snapshot, stepId: step.id, signal,
+            continuation, freshSteering: options.identity.kind === "turn" && freshSteering, cognitiveAgendaReceipt: receipt, recoveryOrdinal: !acceptedInput && !goalChanged && ordinal === options.resume?.nextOrdinal ? ordinal : undefined })
+          assertExecutionAlive(options, signal)
           answerEvidenceBindingMap = preparedRequest.bindingMap
           const reservation = budget.reserveModel()
           if (canonicalRootTurn && planSchemaRepair?.retryPending) planSchemaRepair = { ...planSchemaRepair, retryPending: false }

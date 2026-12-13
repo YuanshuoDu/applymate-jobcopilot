@@ -1679,17 +1679,128 @@ async function removeOwnerBuildNominationSelector(observer: Pool, nomination = l
 async function waitOwnerBuildCompleted(queue: BuildWitnessQueue, intent: BuildWitnessRead,
   worker: BuildWitnessWorker, outcome: "bootstrapped" | "ready" | "unavailable") {
   return waitForOwnerBuild("owner_build_" + outcome, async () => {
-    const job = await queue.getJob(intent.binding.id)
-    if (!job) return undefined
-    ownerBuildCheck(job.id === intent.binding.id && job.name === intent.binding.name && job.queueName === intent.binding.queueName,
-      "redis_job_identity_changed")
-    const state = await job.getState()
+    const { id, name, queueName, data } = intent.binding
+    const observed = await queue.getJob(id)
+    if (!observed) return undefined
+    ownerBuildCheck(observed.id === id && Number.isSafeInteger(observed.timestamp) && observed.timestamp >= 0
+      && observed.name === name && observed.queueName === queueName && canonicalJson(observed.data) === canonicalJson(data),
+    "redis_job_identity_changed")
+    const state = await observed.getState()
     ownerBuildCheck(state !== "failed", "owner_build_queue_failed")
     if (state !== "completed") return undefined
-    ownerBuildCheck(job.returnvalue?.status === outcome, "owner_build_completion_unexpected")
-    return job
+    // BullMQ can expose the completed state before this Job instance has the committed result.
+    // Re-read only the same durable ID and bind the fresh record to the exact observed delivery.
+    const completed = await queue.getJob(id)
+    ownerBuildCheck(completed, "owner_build_completion_readback_missing")
+    ownerBuildCheck(completed.id === id && completed.timestamp === observed.timestamp
+      && completed.name === name && completed.queueName === queueName && canonicalJson(completed.data) === canonicalJson(data),
+    "redis_job_identity_changed")
+    const completedState = await completed.getState()
+    ownerBuildCheck(completedState !== "failed", "owner_build_queue_failed")
+    ownerBuildCheck(completedState === "completed", "owner_build_completion_state_changed")
+    ownerBuildCheck(completed.returnvalue?.status === outcome, "owner_build_completion_unexpected")
+    return completed
   }, worker, 35_000)
 }
+
+describe("owner build completion readback", () => {
+  const binding = {
+    id: "fixture-owner-build-completion", name: "owner-build-step",
+    queueName: ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_V3_QUEUE_NAME,
+    data: {
+      schemaVersion: ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V3, semanticsVersion: explicitBuildSemantics,
+      userId: "fixture-owner", kind: "bootstrap", expectedConsentVersion: 1, expectedSourceGeneration: null,
+      sourceSessionId: "fixture-session", sourceTurnId: "fixture-turn", sourceRootTaskId: "fixture-root",
+      nativeStartEventId: "fixture-start-event", nativeStartEventIdempotencyKey: "fixture-start-key",
+      nativeStartOutboxId: "fixture-start-outbox", nativeStartOutboxTopic: "agent.events",
+      nativeStartOutboxIdempotencyKey: "fixture-outbox-key", startWitnessEventId: "fixture-witness", startWitnessXid8: "2",
+    },
+  }
+  const intent = { binding } as unknown as BuildWitnessRead
+  const worker = {
+    process: { exitCode: null, signalCode: null }, markers: new Set<string>(), failed: false, joined: false,
+  } as unknown as BuildWitnessWorker
+
+  function job(overrides: Record<string, unknown> = {}) {
+    return {
+      id: binding.id, timestamp: 100, name: binding.name, queueName: binding.queueName,
+      data: JSON.parse(canonicalJson(binding.data)) as unknown, returnvalue: null as unknown,
+      getState: vi.fn(async () => "completed"), ...overrides,
+    }
+  }
+
+  function queueFor(...jobs: unknown[]) {
+    const pending = [...jobs]
+    const getJob = vi.fn(async (_id: string) => pending.shift())
+    return { queue: { getJob } as unknown as BuildWitnessQueue, getJob }
+  }
+
+  it("re-reads the same completed delivery after the state transition before accepting its result", async () => {
+    const stale = job()
+    const completed = job({ returnvalue: { status: "bootstrapped" } })
+    const { queue, getJob } = queueFor(stale, completed)
+
+    await expect(waitOwnerBuildCompleted(queue, intent, worker, "bootstrapped")).resolves.toBe(completed)
+    expect(getJob.mock.calls).toEqual([[binding.id], [binding.id]])
+    expect(stale.getState).toHaveBeenCalledOnce()
+    expect(completed.getState).toHaveBeenCalledOnce()
+  })
+
+  it.each([
+    ["ID", { id: "fixture-foreign-job" }],
+    ["timestamp", { timestamp: 101 }],
+    ["name", { name: "foreign-job-name" }],
+    ["queue", { queueName: "foreign-queue" }],
+    ["data", { data: { ...binding.data, expectedConsentVersion: 2 } }],
+  ])("rejects a completed readback whose %s changed", async (_field, changed) => {
+    const { queue, getJob } = queueFor(job(), job({ returnvalue: { status: "bootstrapped" }, ...changed }))
+
+    await expect(waitOwnerBuildCompleted(queue, intent, worker, "bootstrapped"))
+      .rejects.toThrow("redis_job_identity_changed")
+    expect(getJob.mock.calls).toEqual([[binding.id], [binding.id]])
+  })
+
+  it("rejects an unexpected completed result immediately without another polling delay", async () => {
+    vi.useFakeTimers()
+    try {
+      const { queue, getJob } = queueFor(job(), job({ returnvalue: { status: "ready" } }))
+
+      await expect(waitOwnerBuildCompleted(queue, intent, worker, "bootstrapped"))
+        .rejects.toThrow("owner_build_completion_unexpected")
+      expect(getJob.mock.calls).toEqual([[binding.id], [binding.id]])
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("fails closed when the completed job disappears and does not consume a later replacement", async () => {
+    const replacement = job({ timestamp: 101, returnvalue: { status: "bootstrapped" } })
+    const { queue, getJob } = queueFor(job(), undefined, replacement)
+
+    await expect(waitOwnerBuildCompleted(queue, intent, worker, "bootstrapped"))
+      .rejects.toThrow("owner_build_completion_readback_missing")
+    expect(getJob.mock.calls).toEqual([[binding.id], [binding.id]])
+  })
+
+  it("rejects a refreshed failed job instead of polling for a later state", async () => {
+    const failed = job({ getState: vi.fn(async () => "failed") })
+    const { queue, getJob } = queueFor(job(), failed, job({ returnvalue: { status: "bootstrapped" } }))
+
+    await expect(waitOwnerBuildCompleted(queue, intent, worker, "bootstrapped"))
+      .rejects.toThrow("owner_build_queue_failed")
+    expect(getJob.mock.calls).toEqual([[binding.id], [binding.id]])
+  })
+
+  it("requires the refreshed record to remain completed", async () => {
+    const refreshed = job({ returnvalue: { status: "bootstrapped" }, getState: vi.fn(async () => "waiting") })
+    const { queue } = queueFor(job(), refreshed)
+
+    await expect(waitOwnerBuildCompleted(queue, intent, worker, "bootstrapped"))
+      .rejects.toThrow("owner_build_completion_state_changed")
+    expect(refreshed.getState).toHaveBeenCalledOnce()
+  })
+})
 
 async function createOwnerBuildWeb(database: string) {
   const objectiveModule = "@/lib/agent/control-plane/commands/objective-start"
