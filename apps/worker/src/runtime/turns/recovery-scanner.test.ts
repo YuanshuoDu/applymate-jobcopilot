@@ -33,7 +33,12 @@ function pool(rows: unknown[] = [], sessionStatus: string | null = "running", qu
   const client = {
     query: vi.fn(async (sql: string, params?: unknown[]) => {
       calls.push([sql, params])
-      if (sql.includes("WITH stale")) return open ? { rows: [{ id: "turn_1", sessionId: "session_1", leaseVersion: 9 }], rowCount: 1 } : { rows: [], rowCount: 0 }
+      if (sql.includes("JOIN LATERAL")) return { rows: [], rowCount: 0 }
+      if (sql.includes("WITH stale")) return open ? { rows: [{ id: "turn_1", sessionId: "session_1", userId: "user_1",
+        rootTaskId: null, source: "user", executionMode: null, leaseOwnerId: "owner_1", leaseVersion: 8,
+        leaseStartedAt: new Date("2026-09-01T00:00:00.000Z"), leaseExpiresAt: new Date("2026-09-01T00:00:00.000Z"),
+        revision: 0, updatedAt: new Date("2026-09-01T00:00:00.000Z"), hasReviewedGenerationCandidate: false,
+        ordinaryTurnId: "turn_1", ordinarySessionId: "session_1", queuedLeaseVersion: 9, queuedRevision: 1 }], rowCount: 1 } : { rows: [], rowCount: 0 }
       if (sql.includes("WITH candidates AS")) {
         const candidates = matchingLegacyRows(legacyRows)
         return open ? { rows: candidates, rowCount: candidates.length } : { rows: [], rowCount: 0 }
@@ -386,7 +391,12 @@ describe("Turn recovery scanner", () => {
     const client = {
       query: vi.fn(async (sql: string, params?: unknown[]) => {
         calls.push([sql, params])
-        if (sql.includes("WITH stale")) return { rows: [{ id: "turn_1", sessionId: "session_1", leaseVersion: 2 }], rowCount: 1 }
+        if (sql.includes("JOIN LATERAL")) return { rows: [], rowCount: 0 }
+        if (sql.includes("WITH stale")) return { rows: [{ id: "turn_1", sessionId: "session_1", userId: "user_1",
+          rootTaskId: null, source: "user", executionMode: null, leaseOwnerId: "owner_2", leaseVersion: 1,
+          leaseStartedAt: new Date("2026-09-01T00:00:00.000Z"), leaseExpiresAt: new Date("2026-09-01T00:00:00.000Z"),
+          revision: 0, updatedAt: new Date("2026-09-01T00:00:00.000Z"), hasReviewedGenerationCandidate: false,
+          ordinaryTurnId: "turn_1", ordinarySessionId: "session_1", queuedLeaseVersion: 2, queuedRevision: 1 }], rowCount: 1 }
         if (sql.includes('FROM "agent_turns" AS turn') && sql.includes('LEFT JOIN "agent_outbox" AS dispatch')) return { rows: [{ id: "turn_1", sessionId: "session_1" }], rowCount: 1 }
         if (sql.includes('WHERE turn."id" = $1') && (sql.includes("FOR UPDATE OF turn, session") || sql.includes("FOR UPDATE OF turn, turnSession"))) return { rows: [{ id: "turn_1" }], rowCount: 1 }
         if (sql.includes('FROM "agent_sessions"')) return { rows: [{ id: "session_1" }], rowCount: 1 }
