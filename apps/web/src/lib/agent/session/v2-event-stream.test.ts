@@ -369,18 +369,20 @@ describe("V2 agent event stream", () => {
     const marker = "native-private-control-marker"
     const privateEvent = (sequence: bigint, type: string, suffix: string) => {
       const chronologyWitness = type === "agent.plan.root_task_history_chronology_witness"
+      const objectivePersona = type.startsWith("agent.plan.objective_planning_persona_")
       const boundaryEventId = chronologyWitness ? "PRIVATE_CHRONOLOGY_BOUNDARY_EVENT" : `private-causation-${suffix}`
       return {
         id: chronologyWitness ? "private-root-task-history-chronology-event" : "private-event-" + suffix,
         sessionId: "session_1", turnId: "turn_1",
-        itemId: chronologyWitness ? null : "private-item-" + suffix,
-        taskId: chronologyWitness ? "private-root-task" : "private-task-" + suffix,
-        sequence, type, actor: chronologyWitness ? "orchestrator" : "system",
-        correlationId: chronologyWitness ? "private-root-task" : "private-correlation-" + suffix,
+        itemId: chronologyWitness || objectivePersona ? null : "private-item-" + suffix,
+        taskId: chronologyWitness || objectivePersona ? "private-root-task" : "private-task-" + suffix,
+        sequence, type, actor: chronologyWitness || objectivePersona ? "orchestrator" : "system",
+        correlationId: chronologyWitness || objectivePersona ? "private-root-task" : "private-correlation-" + suffix,
         causationId: chronologyWitness ? boundaryEventId : `private-causation-${suffix}`,
-        idempotencyKey: chronologyWitness
-          ? `root-task-history-chronology-witness:turn_start:${boundaryEventId}:v1`
-          : "private-idempotency-" + suffix,
+        idempotencyKey: chronologyWitness ? `root-task-history-chronology-witness:turn_start:${boundaryEventId}:v1`
+          : type === "agent.plan.objective_planning_persona_snapshot" ? "objective-planning-persona-snapshot:session_1:v1"
+            : type === "agent.plan.objective_planning_persona_overflow" ? "objective-planning-persona-overflow:session_1:turn_1:v1"
+              : "private-idempotency-" + suffix,
         payload: {
           stepId: "private-step-" + suffix, controlTaskId: "private-control-" + suffix,
           controlOperationId: marker, goalDigest: marker, evidencePacketDigest: marker,
@@ -388,6 +390,8 @@ describe("V2 agent event stream", () => {
           ...(type === "native_verification.scheduled_candidate_staged" ? { candidateText: "PRIVATE_SCHEDULED_FINAL_CANDIDATE" } : {}),
           ...(type === "agent.plan.discovery_persona_snapshot" ? { projection: { facts: [{ value: "PRIVATE_DISCOVERY_FACT_VALUE" }] } } : {}),
           ...(type === "agent.plan.discovery_persona_overflow" ? { observedFactCount: 33, rawValue: "PRIVATE_OVERFLOW_VALUE" } : {}),
+          ...(type === "agent.plan.objective_planning_persona_snapshot" ? { schemaVersion: "applymate.objective-planning-persona.v1", projection: { facts: [{ value: "PRIVATE_OBJECTIVE_PLANNING_FACT_VALUE" }] } } : {}),
+          ...(type === "agent.plan.objective_planning_persona_overflow" ? { schemaVersion: "applymate.objective-planning-persona.v1", observedFactCount: 33, reason: "fact_limit" } : {}),
           ...(type === "agent.plan.root_task_history_session_authorization" ? { snapshotKey: "PRIVATE_HISTORY_AUTHORIZATION_KEY" } : {}),
           ...(type === "agent.plan.root_task_history_memory_snapshot" ? { id: "root-task-history", value: "PRIVATE_ROOT_TASK_HISTORY_VALUE" } : {}),
           ...(type === "agent.plan.provider_result_unknown_receipt" ? {
@@ -445,8 +449,10 @@ describe("V2 agent event stream", () => {
               privateEvent(BigInt(10), "agent.plan.root_task_history_chronology_witness", "history-chronology"),
               privateEvent(BigInt(11), "agent.plan.root_task_history_search_footprint_snapshot", "history-search-footprint"),
               privateEvent(BigInt(12), "agent.plan.provider_result_unknown_receipt", "unknown-provider-result"),
+              privateEvent(BigInt(13), "agent.plan.objective_planning_persona_snapshot", "objective-persona-snapshot"),
+              { ...privateEvent(BigInt(14), "agent.plan.objective_planning_persona_overflow", "objective-persona-overflow"), id: "PRIVATE_OBJECTIVE_OVERFLOW_EVENT_ID" },
               {
-                ...privateEvent(BigInt(13), "agent.plan.denial_checkpoint", "denial-checkpoint"),
+                ...privateEvent(BigInt(15), "agent.plan.denial_checkpoint", "denial-checkpoint"),
                 itemId: null,
                 payload: {
                   schemaVersion: "agent-harness.v2.task-graph-denial-checkpoint.v1",
@@ -456,8 +462,12 @@ describe("V2 agent event stream", () => {
                   verificationDigest: marker,
                 },
               },
-              { ...rejection, sequence: BigInt(14) },
-              { ...visible, sequence: BigInt(15) },
+              { ...rejection, sequence: BigInt(16) },
+              { ...visible, sequence: BigInt(17) },
+              {
+                ...visible, id: "similar-objective-persona-event", sequence: BigInt(18),
+                type: "agent.plan.objective_planning_persona_snapshot.detail", payload: { text: "similar objective event remains public" },
+              },
             ]
     })
     const pubsub = eventRedis()
@@ -474,19 +484,26 @@ describe("V2 agent event stream", () => {
       pubsub.emit("agent:session:session_1:events", "wake")
 
       const decoder = new TextDecoder()
-      const text = decoder.decode((await reader.read()).value) + decoder.decode((await reader.read()).value)
+      const text = decoder.decode((await reader.read()).value) + decoder.decode((await reader.read()).value) + decoder.decode((await reader.read()).value)
       expect(text).toContain("event: item.completed")
       expect(text).toContain("event: final.rejected")
       expect(text).toContain("task_graph_verification_unverified")
       expect(text).toContain("Current task graph requirements are incomplete")
       expect(text).toContain("ordinary event remains visible")
       expect(text).toContain("ordinary-task")
+      expect(text).toContain("event: agent.plan.objective_planning_persona_snapshot.detail")
+      expect(text).toContain("similar objective event remains public")
       expect(text).not.toContain("native_verification.")
       expect(text).not.toContain("agent.plan.reconciliation")
       expect(text).not.toContain("agent.plan.clarification")
       expect(text).not.toContain("agent.plan.denial_checkpoint")
       expect(text).not.toContain("agent.plan.discovery_persona_snapshot")
       expect(text).not.toContain("agent.plan.discovery_persona_overflow")
+      expect(text).not.toContain("agent.plan.objective_planning_persona_snapshot\n")
+      expect(text).not.toContain("agent.plan.objective_planning_persona_overflow")
+      expect(text).not.toContain("PRIVATE_OBJECTIVE_PLANNING_FACT_VALUE")
+      expect(text).not.toContain("PRIVATE_OBJECTIVE_OVERFLOW_EVENT_ID")
+      expect(text).not.toContain("observedFactCount")
       expect(text).not.toContain("agent.plan.root_task_history_session_authorization")
       expect(text).not.toContain("agent.plan.root_task_history_memory_snapshot")
       expect(text).not.toContain("agent.plan.root_task_history_chronology_witness")
@@ -613,6 +630,18 @@ describe("V2 agent event stream", () => {
       ...privateEnvelope, id: "private-discovery-overflow-event", type: "agent.plan.discovery_persona_overflow",
       payload: { observedFactCount: 33, rawValue: "PRIVATE_OVERFLOW_VALUE" },
     }
+    const privateObjectivePlanningSnapshotEnvelope = {
+      ...privateEnvelope, id: "private-objective-planning-snapshot-event", itemId: null, taskId: "root-task-1",
+      type: "agent.plan.objective_planning_persona_snapshot", actor: "orchestrator", correlationId: "root-task-1",
+      idempotencyKey: "objective-planning-persona-snapshot:session_1:v1",
+      payload: { schemaVersion: "applymate.objective-planning-persona.v1", projection: { facts: [{ value: "PRIVATE_OBJECTIVE_PLANNING_FACT_VALUE" }] } },
+    }
+    const privateObjectivePlanningOverflowEnvelope = {
+      ...privateEnvelope, id: "PRIVATE_OBJECTIVE_OVERFLOW_DELTA_ID", itemId: null, taskId: "root-task-1",
+      type: "agent.plan.objective_planning_persona_overflow", actor: "orchestrator", correlationId: "root-task-1",
+      idempotencyKey: "objective-planning-persona-overflow:session_1:turn_1:v1",
+      payload: { schemaVersion: "applymate.objective-planning-persona.v1", status: "overflow", reason: "fact_limit", observedFactCount: 33 },
+    }
     const privateRootTaskHistoryAuthorizationEnvelope = {
       ...privateEnvelope, id: "private-root-task-history-authorization-event",
       type: "agent.plan.root_task_history_session_authorization",
@@ -653,9 +682,9 @@ describe("V2 agent event stream", () => {
     const similarPublicEnvelope = {
       ...visibleEnvelope,
       id: "similar-public-event",
-      type: "agent.plan.provider_result_unknown_receipt.detail",
+      type: "agent.plan.objective_planning_persona_snapshot.detail",
       itemId: "similar-item",
-      payload: { text: "similar event remains public" },
+      payload: { text: "similar objective persona event remains public" },
     }
     const entry = (streamId: string, envelope: unknown) => [streamId, ["payload", JSON.stringify(envelope)]]
     const disconnect = vi.fn()
@@ -669,10 +698,12 @@ describe("V2 agent event stream", () => {
         ]]])
         .mockResolvedValueOnce([["agent:session:session_1:deltas", [
           entry("10-0", privateUnknownResultReceiptEnvelope),
+          entry("11-0", privateObjectivePlanningSnapshotEnvelope),
+          entry("12-0", privateObjectivePlanningOverflowEnvelope),
         ]]])
         .mockResolvedValueOnce([["agent:session:session_1:deltas", [
-          entry("11-0", visibleEnvelope),
-          entry("12-0", similarPublicEnvelope),
+          entry("13-0", visibleEnvelope),
+          entry("14-0", similarPublicEnvelope),
         ]]])
         .mockImplementation(() => new Promise(resolve => {
           if (controller.signal.aborted) return resolve(null)
@@ -689,10 +720,10 @@ describe("V2 agent event stream", () => {
       const text = new TextDecoder().decode((await reader.read()).value)
       const similarText = new TextDecoder().decode((await reader.read()).value)
       expect(text).toContain("event: item.snapshot")
-      expect(text).toContain('"streamId":"11-0"')
+      expect(text).toContain('"streamId":"13-0"')
       expect(text).toContain("ordinary transient event remains visible")
-      expect(similarText).toContain("event: agent.plan.provider_result_unknown_receipt.detail")
-      expect(similarText).toContain("similar event remains public")
+      expect(similarText).toContain("event: agent.plan.objective_planning_persona_snapshot.detail")
+      expect(similarText).toContain("similar objective persona event remains public")
       expect(text + similarText).not.toContain("agent.plan.provider_result_unknown_receipt\n")
       expect(text + similarText).not.toContain("PRIVATE_UNKNOWN_RECEIPT_OWNER")
       expect(text + similarText).not.toContain("PRIVATE_UNKNOWN_RESULT_RECEIPT")
@@ -702,6 +733,10 @@ describe("V2 agent event stream", () => {
       expect(text).not.toContain("agent.plan.denial_checkpoint")
       expect(text).not.toContain("agent.plan.discovery_persona_snapshot")
       expect(text).not.toContain("agent.plan.discovery_persona_overflow")
+      expect(text + similarText).not.toContain("agent.plan.objective_planning_persona_snapshot\n")
+      expect(text + similarText).not.toContain("agent.plan.objective_planning_persona_overflow")
+      expect(text + similarText).not.toContain("PRIVATE_OBJECTIVE_PLANNING_FACT_VALUE")
+      expect(text + similarText).not.toContain("PRIVATE_OBJECTIVE_OVERFLOW_DELTA_ID")
       expect(text).not.toContain("agent.plan.root_task_history_session_authorization")
       expect(text).not.toContain("agent.plan.root_task_history_memory_snapshot")
       expect(text).not.toContain("agent.plan.root_task_history_chronology_witness")
@@ -736,11 +771,11 @@ describe("V2 agent event stream", () => {
         2, "COUNT", "64", "BLOCK", "1", "STREAMS", "agent:session:session_1:deltas", "9-0",
       )
       expect(connection.xread).toHaveBeenNthCalledWith(
-        3, "COUNT", "64", "BLOCK", "1", "STREAMS", "agent:session:session_1:deltas", "10-0",
+        3, "COUNT", "64", "BLOCK", "1", "STREAMS", "agent:session:session_1:deltas", "12-0",
       )
       await waitFor(() => vi.mocked(connection.xread).mock.calls.length >= 4)
       expect(connection.xread).toHaveBeenNthCalledWith(
-        4, "COUNT", "64", "BLOCK", "1", "STREAMS", "agent:session:session_1:deltas", "12-0",
+        4, "COUNT", "64", "BLOCK", "1", "STREAMS", "agent:session:session_1:deltas", "14-0",
       )
     } finally {
       controller.abort()
