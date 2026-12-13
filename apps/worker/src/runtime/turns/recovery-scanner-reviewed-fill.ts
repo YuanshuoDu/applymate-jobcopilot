@@ -50,17 +50,17 @@ export async function reclaimExpiredReviewedFillTurns(pool: LeasePool, now: Date
   return reclaimed
 }
 
-async function reclaimReviewedFillCandidate(client: Client, candidate: Candidate, now: Date): Promise<ReclaimedTurn | null> {
+export async function reclaimReviewedFillCandidate(client: Client, candidate: Candidate, now: Date): Promise<ReclaimedTurn | null> {
   const receipt = await readApplicationFillTerminalOnlyReceipt(client, candidate.turnId)
   if (!receipt || receipt.sessionId !== candidate.sessionId || receipt.userId !== candidate.userId) return null
   await client.query("SELECT set_config('app.user_id',$1,true)", [receipt.userId])
   await acquireSourceMaterialFence(client as pg.PoolClient, [receipt.userId])
   const session = await client.query(`SELECT "id" FROM "agent_sessions" AS session WHERE session."id"=$1 AND session."userId"=$2
-      AND ${RUNNABLE_SESSION} FOR UPDATE`, [receipt.sessionId, receipt.userId])
+      AND ${RUNNABLE_SESSION} FOR UPDATE SKIP LOCKED`, [receipt.sessionId, receipt.userId])
   if (session.rows.length !== 1) return null
   const turnResult = await client.query<TurnRow>(`SELECT turn."id",turn."sessionId",turn."userId",turn."rootTaskId",turn."status",turn."source",
       turn."executionMode",turn."leaseOwnerId",turn."leaseVersion",turn."revision",turn."leaseStartedAt",turn."leaseExpiresAt"
-      FROM "agent_turns" AS turn WHERE turn."id"=$1 AND turn."sessionId"=$2 AND turn."userId"=$3 FOR UPDATE`,
+      FROM "agent_turns" AS turn WHERE turn."id"=$1 AND turn."sessionId"=$2 AND turn."userId"=$3 FOR UPDATE SKIP LOCKED`,
     [receipt.fillTurnId, receipt.sessionId, receipt.userId])
   const turn = turnResult.rows[0]
   const recovery = await readApplicationFillTerminalOnlyRecovery(client, receipt.fillTurnId)

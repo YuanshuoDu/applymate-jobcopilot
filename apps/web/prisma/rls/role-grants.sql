@@ -43,6 +43,11 @@ REVOKE UPDATE, DELETE ON TABLE "agent_mailbox_hydration_checkpoints" FROM applym
 -- but they must not be writable by the candidate role.
 GRANT SELECT ON TABLE "plan_catalogue" TO applymate_candidate;
 
+-- Recovery cursor metadata is global scanner state, never candidate data or authority.
+REVOKE ALL ON TABLE "agent_recovery_scanner_scheduler", "agent_recovery_scanner_cursors" FROM applymate_candidate;
+REVOKE ALL ON FUNCTION applymate_recovery_scan_lock_v1() FROM applymate_candidate;
+REVOKE ALL ON FUNCTION applymate_recovery_scan_write_v1(TEXT, TEXT, TEXT, TEXT, TEXT, INTEGER) FROM applymate_candidate;
+
 -- ApplyResult uses a PostgreSQL identity sequence. Sequence privileges are not
 -- covered by table INSERT privileges, so grant only sequence usage/read access.
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO applymate_candidate;

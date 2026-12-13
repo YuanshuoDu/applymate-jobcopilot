@@ -1,7 +1,12 @@
-import { createHmac, randomUUID } from "node:crypto"
+import { createHash, createHmac, randomUUID } from "node:crypto"
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
 import { Pool as PgPool, type PoolClient } from "pg"
-import { hashAgentReceiptValue } from "@jobcopilot/shared"
+import {
+  APPLICATION_FILL_TERMINAL_ONLY_RECEIPT_SCHEMA,
+  applicationFillTerminalOnlyReceiptIdentity,
+  hashAgentReceiptValue,
+  type ApplicationFillTerminalOnlyReceipt,
+} from "@jobcopilot/shared"
 import { hashApprovalNonce, hashApprovalScope } from "@jobcopilot/agent-protocol"
 
 import type { LeasePool, TurnJobPayload } from "./lease.js"
@@ -9,6 +14,11 @@ import { claimTurnLease } from "./lease.js"
 import { ensureQueuedTurnDispatches } from "./recovery-scanner-queue-repair.js"
 import { TURN_DISPATCH_TOPIC, turnDispatchKey, type TurnDispatchQueue } from "./recovery-scanner-common.js"
 import { persistTurnDispatch, reclaimExpiredTurns } from "./recovery-scanner-storage.js"
+import {
+  APPLICATION_FILL_TERMINAL_ONLY_RECOVERY_SCHEMA,
+  APPLICATION_FILL_TERMINAL_ONLY_RECOVERY_TOPIC,
+  applicationFillTerminalOnlyRecoveryKey,
+} from "../wakeup/application-fill-terminal-only-recovery.js"
 
 function disposableTestUrl(): string | null {
   const value = process.env.AGENT_RUNTIME_PG_TEST_URL
@@ -122,6 +132,42 @@ async function scheduledGateFixture(input: {
   }
 }
 
+function terminalFillFixture(input: { userId: string; sessionId: string; turnId: string; rootTaskId: string; applicationTaskId: string; jobId: string; fillerTaskId: string }) {
+  const { turnId, ...scope } = input
+  const receipt: ApplicationFillTerminalOnlyReceipt = {
+    schemaVersion: APPLICATION_FILL_TERMINAL_ONLY_RECEIPT_SCHEMA, ...scope,
+    fillTurnId: turnId, approvalId: `application-fill:${input.applicationTaskId}:${turnId}`,
+    fillerAttemptCount: 2, priorLeaseVersion: 4, constraintHash: "a".repeat(64), approvedTurnRevision: 10,
+    decisionEventId: `decision-${randomUUID()}`, wakeEventId: `wake-${randomUUID()}`,
+    wakeOutboxId: `wake-outbox-${randomUUID()}`, dispatchId: `dispatch-${randomUUID()}`, dispatchGeneration: 3,
+  }
+  const identity = applicationFillTerminalOnlyReceiptIdentity(receipt)
+  const digest = createHash("sha256").update(JSON.stringify([
+    receipt.schemaVersion, receipt.userId, receipt.sessionId, receipt.fillTurnId, receipt.rootTaskId,
+    receipt.applicationTaskId, receipt.jobId, receipt.approvalId, receipt.fillerTaskId, receipt.fillerAttemptCount,
+    receipt.priorLeaseVersion, receipt.constraintHash, receipt.approvedTurnRevision, receipt.decisionEventId,
+    receipt.wakeEventId, receipt.wakeOutboxId, receipt.dispatchId, receipt.dispatchGeneration,
+  ])).digest("hex")
+  const dispatchOwnerId = `wakeup:${receipt.wakeEventId}`
+  const recoveryKey = applicationFillTerminalOnlyRecoveryKey(receipt.fillTurnId)
+  return {
+    receipt, identity, dispatchOwnerId,
+    recovery: {
+      id: `agent-${recoveryKey}`, topic: APPLICATION_FILL_TERMINAL_ONLY_RECOVERY_TOPIC,
+      aggregateId: receipt.sessionId, idempotencyKey: recoveryKey,
+      payload: {
+        schemaVersion: APPLICATION_FILL_TERMINAL_ONLY_RECOVERY_SCHEMA, state: "claimed", userId: receipt.userId,
+        sessionId: receipt.sessionId, fillTurnId: receipt.fillTurnId, rootTaskId: receipt.rootTaskId,
+        receiptId: identity.id, receiptDigest: digest, applicationTaskId: receipt.applicationTaskId,
+        approvalId: receipt.approvalId, wakeEventId: receipt.wakeEventId, wakeOutboxId: receipt.wakeOutboxId,
+        dispatchId: receipt.dispatchId, dispatchOwnerId, dispatchGeneration: receipt.dispatchGeneration,
+        leaseOwnerId: dispatchOwnerId, turnLeaseVersion: receipt.priorLeaseVersion + 1,
+        turnRevision: receipt.approvedTurnRevision + 2, recoveredLeaseVersion: null, recoveredTurnRevision: null,
+      },
+    },
+  }
+}
+
 function codeOf(error: unknown): string | null {
   if (!error || typeof error !== "object") return null
   const code = (error as { code?: unknown }).code
@@ -163,7 +209,8 @@ describeWithPostgres("Turn dispatch and claim lock order on disposable PostgreSQ
       await client.query(`CREATE TABLE "application_tasks" (
         "id" text PRIMARY KEY, "userId" text NOT NULL, "jobId" text NOT NULL, "sessionId" text NOT NULL,
         "fillTurnId" text NOT NULL, "fillTurnSessionId" text NOT NULL, "fillTurnUserId" text NOT NULL,
-        "workerTaskId" text NOT NULL
+        "workerTaskId" text, "status" text NOT NULL DEFAULT 'waiting_for_authorization',
+        "checkpoint" text NOT NULL DEFAULT 'form_filled'
       )`)
       await client.query(`CREATE TABLE "application_task_events" (
         "id" text PRIMARY KEY, "taskId" text NOT NULL, "type" text NOT NULL, "actor" text NOT NULL,
@@ -194,6 +241,9 @@ describeWithPostgres("Turn dispatch and claim lock order on disposable PostgreSQ
         "status" text NOT NULL, "revision" integer NOT NULL, "startedAt" timestamptz NOT NULL,
         "content" jsonb NOT NULL, "completedAt" timestamptz
       )`)
+      await client.query(`CREATE TABLE "submission_attempt" (
+        "id" text PRIMARY KEY, "receiptId" text NOT NULL, "userId" text NOT NULL, "jobId" text NOT NULL
+      )`)
     } finally {
       client.release()
     }
@@ -211,17 +261,22 @@ describeWithPostgres("Turn dispatch and claim lock order on disposable PostgreSQ
     applicationName: string,
     holdClaim?: { locked: ReturnType<typeof deferred>; release: ReturnType<typeof deferred> },
     afterSessionLock?: () => Promise<void>,
+    workerRole?: string,
   ): LeasePool {
     return {
       connect: async () => {
         const client = await pool.connect()
         await client.query(`SET search_path TO "${schema}"`)
         await client.query("SELECT set_config('application_name', $1, false)", [applicationName])
-        if (!holdClaim && !afterSessionLock) return client
+        if (!holdClaim && !afterSessionLock && !workerRole) return client
         const originalQuery = client.query.bind(client) as (query: string, values?: unknown[]) => Promise<unknown>
         return {
           query: async (query: string, values?: unknown[]) => {
             const result = await originalQuery(query, values)
+            if (query === "BEGIN" && workerRole) {
+              const role = `"${workerRole.replaceAll('"', '""')}"`
+              await originalQuery(`SET LOCAL ROLE ${role}`)
+            }
             if (query.includes('SELECT session."userId"') && query.includes("FOR UPDATE")) {
               if (holdClaim) {
                 holdClaim.locked.resolve()
@@ -608,4 +663,214 @@ describeWithPostgres("Turn dispatch and claim lock order on disposable PostgreSQ
       else process.env.AGENT_WORKER_SECRET = previousWorkerSecret
     }
   })
+
+  it("persists round-robin progress across terminal Fill, stale Turn, and scheduled Gate lanes", async () => {
+    const now = new Date("2031-02-01T00:00:00.000Z")
+    const started = new Date("2031-01-30T00:00:00.000Z"), expired = new Date("2031-01-31T00:00:00.000Z")
+    const workerRole = `recovery_scan_worker_${randomUUID().replaceAll("-", "")}`
+    const priorEnabled = process.env.APPLYMATE_DURABLE_RECOVERY_SCANNER_ENABLED
+    const priorSecret = process.env.AGENT_WORKER_SECRET
+    let roleCreated = false
+    let heldClient: PoolClient | undefined
+    const invalidTerminal = terminalFillFixture({
+      userId: `terminal-invalid-user-${randomUUID()}`, sessionId: `terminal-invalid-session-${randomUUID()}`,
+      turnId: `terminal-invalid-turn-${randomUUID()}`, rootTaskId: `terminal-invalid-root-${randomUUID()}`,
+      applicationTaskId: `terminal-invalid-app-${randomUUID()}`, jobId: `terminal-invalid-job-${randomUUID()}`,
+      fillerTaskId: `terminal-invalid-filler-${randomUUID()}`,
+    })
+    const validTerminal = terminalFillFixture({
+      userId: `terminal-valid-user-${randomUUID()}`, sessionId: `terminal-valid-session-${randomUUID()}`,
+      turnId: `terminal-valid-turn-${randomUUID()}`, rootTaskId: `terminal-valid-root-${randomUUID()}`,
+      applicationTaskId: `terminal-valid-app-${randomUUID()}`, jobId: `terminal-valid-job-${randomUUID()}`,
+      fillerTaskId: `terminal-valid-filler-${randomUUID()}`,
+    })
+    const ordinary = { userId: `cursor-ordinary-user-${randomUUID()}`, sessionId: `cursor-ordinary-session-${randomUUID()}`,
+      turnId: `cursor-ordinary-turn-${randomUUID()}` }
+    const scheduled = { userId: `cursor-scheduled-user-${randomUUID()}`, sessionId: `cursor-scheduled-session-${randomUUID()}`,
+      turnId: `cursor-scheduled-turn-${randomUUID()}`, rootTaskId: `cursor-scheduled-root-${randomUUID()}` }
+    const gate = await scheduledGateFixture({ ...scheduled, turnLeaseExpiresAt: expired,
+      approvalExpiresAt: new Date("2035-01-01T00:00:00.000Z") })
+
+    async function insertTerminalCandidate(fixture: ReturnType<typeof terminalFillFixture>, updatedAt: string, malformed = false): Promise<void> {
+      const { receipt, identity, recovery, dispatchOwnerId } = fixture
+      await pool.query(`INSERT INTO "${schema}"."agent_sessions" ("id","userId","status") VALUES ($1,$2,'running')`,
+        [receipt.sessionId, receipt.userId])
+      await pool.query(`INSERT INTO "${schema}"."agent_turns"
+        ("id","sessionId","userId","rootTaskId","source","executionMode","input","status","leaseOwnerId",
+         "leaseStartedAt","leaseExpiresAt","leaseVersion","revision","updatedAt")
+        VALUES ($1,$2,$3,$4,'user','canonical_task_graph','{}'::jsonb,'in_progress',$5,$6,$7,5,12,$8::timestamp(3))`,
+      [receipt.fillTurnId, receipt.sessionId, receipt.userId, receipt.rootTaskId, dispatchOwnerId, started, expired, updatedAt])
+      await pool.query(`INSERT INTO "${schema}"."sub_agent_tasks"
+        ("id","sessionId","turnId","rootTaskId","parentTaskId","depth","role","taskType","status","attemptCount")
+        VALUES ($1,$2,$3,$1,NULL,0,'orchestrator','root','waiting_for_user',1)`,
+      [receipt.rootTaskId, receipt.sessionId, receipt.fillTurnId])
+      await pool.query(`INSERT INTO "${schema}"."Job" ("id","userId") VALUES ($1,$2)`, [receipt.jobId, receipt.userId])
+      await pool.query(`INSERT INTO "${schema}"."application_tasks"
+        ("id","userId","jobId","sessionId","fillTurnId","fillTurnSessionId","fillTurnUserId","workerTaskId","status","checkpoint")
+        VALUES ($1,$2,$3,$4,$5,$4,$2,NULL,'waiting_for_authorization','form_filled')`,
+      [receipt.applicationTaskId, receipt.userId, receipt.jobId, receipt.sessionId, receipt.fillTurnId])
+      await pool.query(`INSERT INTO "${schema}"."agent_outbox"
+        ("id","topic","aggregateId","idempotencyKey","payload","publishedAt","lastError","attemptCount")
+        VALUES ($1,$2,$3,$4,$5::jsonb,NULL,NULL,0),($6,$7,$3,$8,$9::jsonb,NULL,NULL,0),
+          ($10,$11,$3,$12,$13::jsonb,$14,NULL,4)`, [
+        identity.id, identity.topic, identity.aggregateId, identity.idempotencyKey,
+        JSON.stringify(malformed ? { ...receipt, schemaVersion: "invalid" } : receipt),
+        recovery.id, recovery.topic, recovery.idempotencyKey, JSON.stringify(recovery.payload),
+        `dispatch-${receipt.fillTurnId}`, TURN_DISPATCH_TOPIC, turnDispatchKey(receipt.fillTurnId),
+        JSON.stringify({ turnId: receipt.fillTurnId, sessionId: receipt.sessionId, ownerId: dispatchOwnerId }), started,
+      ])
+    }
+
+    async function insertOrdinaryCandidate(): Promise<void> {
+      await pool.query(`INSERT INTO "${schema}"."agent_sessions" ("id","userId","status") VALUES ($1,$2,'running')`,
+        [ordinary.sessionId, ordinary.userId])
+      await pool.query(`INSERT INTO "${schema}"."agent_turns"
+        ("id","sessionId","userId","source","executionMode","status","leaseOwnerId","leaseStartedAt",
+         "leaseExpiresAt","leaseVersion","revision","updatedAt")
+        VALUES ($1,$2,$3,'user',NULL,'in_progress','ordinary-owner',$4,$5,2,3,$6::timestamp(3))`,
+      [ordinary.turnId, ordinary.sessionId, ordinary.userId, started, expired, "2031-01-30 00:00:00.001"])
+    }
+
+    async function insertScheduledCandidate(): Promise<void> {
+      await pool.query(`INSERT INTO "${schema}"."agent_sessions" ("id","userId","status") VALUES ($1,$2,'running')`,
+        [scheduled.sessionId, scheduled.userId])
+      await pool.query(`INSERT INTO "${schema}"."agent_turns"
+        ("id","sessionId","userId","rootTaskId","source","executionMode","input","status","leaseOwnerId",
+         "leaseStartedAt","leaseExpiresAt","leaseVersion","revision","updatedAt")
+        VALUES ($1,$2,$3,$4,'automation','canonical_task_graph',$5::jsonb,'waiting_for_approval',$6,$7,$8,$9,3,$10::timestamp(3))`,
+      [scheduled.turnId, scheduled.sessionId, scheduled.userId, scheduled.rootTaskId,
+        JSON.stringify({ automationRunMode: "scheduled" }), gate.turnLeaseOwnerId, started, expired,
+        gate.turnLeaseVersion, "2031-01-30 00:00:00.002"])
+      await pool.query(`INSERT INTO "${schema}"."sub_agent_tasks"
+        ("id","sessionId","turnId","rootTaskId","parentTaskId","depth","role","taskType","status","attemptCount","leaseOwner","leaseExpiresAt")
+        VALUES ($1,$2,$3,$1,NULL,0,'orchestrator','root','running',1,$4,$5)`,
+      [scheduled.rootTaskId, scheduled.sessionId, scheduled.turnId, gate.turnLeaseOwnerId, expired])
+      await pool.query(`INSERT INTO "${schema}"."agent_executions"
+        ("id","sessionId","userId","attemptCount","status","checkpoint","state")
+        VALUES ($1,$2,$3,$4,'running','gate',$5::jsonb)`,
+      [gate.executionId, scheduled.sessionId, scheduled.userId, gate.executionAttemptCount, JSON.stringify(gate.state)])
+      const approval = gate.approval
+      await pool.query(`INSERT INTO "${schema}"."agent_approvals"
+        ("id","userId","sessionId","turnId","jobId","type","status","toolCallId","title","body","impact","payload",
+         "resourceHash","materialHash","answersHash","scopeHash","nonceHash","revision","expiresAt","decidedAt","consumedAt")
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12::jsonb,$13,$14,$15,$16,$17,$18,$19,$20,$21)`, [
+        approval.id, approval.userId, approval.sessionId, approval.turnId, approval.jobId, approval.type, approval.status,
+        approval.toolCallId, approval.title, approval.body, JSON.stringify(approval.impact), JSON.stringify(approval.payload),
+        approval.resourceHash, approval.materialHash, approval.answersHash, approval.scopeHash, approval.nonceHash,
+        approval.revision, approval.expiresAt, approval.decidedAt, approval.consumedAt,
+      ])
+      await pool.query(`INSERT INTO "${schema}"."agent_items"
+        ("id","sessionId","turnId","type","status","revision","startedAt","content","completedAt")
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9)`, [gate.waitItem.id, scheduled.sessionId, scheduled.turnId,
+        gate.waitItem.type, gate.waitItem.status, gate.waitItem.revision, gate.waitItem.startedAt,
+        JSON.stringify({ ...gate.waitItem.content, title: "mismatched synthetic title" }), gate.waitItem.completedAt])
+    }
+
+    async function resetCursor(): Promise<void> {
+      await pool.query(`UPDATE public."agent_recovery_scanner_cursors" SET "cursorUpdatedAt"=NULL,"cursorTurnId"=NULL,
+        "throughUpdatedAt"=NULL,"throughTurnId"=NULL`)
+      await pool.query(`UPDATE public."agent_recovery_scanner_scheduler" SET "nextLane"=0 WHERE "id"=1`)
+    }
+
+    try {
+      await pool.query(`TRUNCATE TABLE "${schema}"."agent_turns","${schema}"."agent_sessions",
+        "${schema}"."agent_outbox","${schema}"."application_tasks","${schema}"."application_task_events",
+        "${schema}"."Job","${schema}"."sub_agent_tasks","${schema}"."agent_executions",
+        "${schema}"."agent_approvals","${schema}"."agent_items","${schema}"."submission_attempt"`)
+      await resetCursor()
+      await pool.query(`CREATE ROLE "${workerRole}" NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS`)
+      roleCreated = true
+      await pool.query(`GRANT applymate_recovery_scanner TO "${workerRole}"`)
+      await pool.query(`GRANT USAGE ON SCHEMA "${schema}" TO "${workerRole}"`)
+      await pool.query(`GRANT SELECT,UPDATE ON ALL TABLES IN SCHEMA "${schema}" TO "${workerRole}"`)
+      const scannerRole = await pool.query<{ canLogin: boolean; superuser: boolean; createDb: boolean; createRole: boolean; inherit: boolean; bypassRls: boolean }>(
+        `SELECT "rolcanlogin" AS "canLogin","rolsuper" AS "superuser","rolcreatedb" AS "createDb",
+          "rolcreaterole" AS "createRole","rolinherit" AS "inherit","rolbypassrls" AS "bypassRls"
+         FROM pg_catalog.pg_roles WHERE "rolname"='applymate_recovery_scanner'`)
+      expect(scannerRole.rows).toEqual([{ canLogin: false, superuser: false, createDb: false, createRole: false, inherit: false, bypassRls: false }])
+      const workerAccess = await pool.query<{ member: boolean; directTable: boolean; directFunction: boolean }>(
+        `SELECT pg_catalog.pg_has_role($1,'applymate_recovery_scanner','MEMBER') AS member,
+          pg_catalog.has_table_privilege($1,'public.agent_recovery_scanner_cursors','SELECT') AS "directTable",
+          pg_catalog.has_function_privilege($1,'public.applymate_recovery_scan_lock_v1()','EXECUTE') AS "directFunction"`, [workerRole])
+      expect(workerAccess.rows[0]).toEqual({ member: true, directTable: false, directFunction: false })
+      const candidateRole = await pool.query(`SELECT 1 FROM pg_catalog.pg_roles WHERE "rolname"='applymate_candidate'`)
+      if (candidateRole.rows.length === 1) {
+        const candidateAccess = await pool.query<{ tableAccess: boolean; lockFunctionAccess: boolean; writeFunctionAccess: boolean }>(
+          `SELECT pg_catalog.has_table_privilege('applymate_candidate','public.agent_recovery_scanner_cursors','SELECT') AS "tableAccess",
+            pg_catalog.has_function_privilege('applymate_candidate','public.applymate_recovery_scan_lock_v1()','EXECUTE') AS "lockFunctionAccess",
+            pg_catalog.has_function_privilege('applymate_candidate','public.applymate_recovery_scan_write_v1(text,text,text,text,text,integer)','EXECUTE') AS "writeFunctionAccess"`)
+        expect(candidateAccess.rows[0]).toEqual({ tableAccess: false, lockFunctionAccess: false, writeFunctionAccess: false })
+      }
+
+      await insertTerminalCandidate(invalidTerminal, "2031-01-30 00:00:00.000", true)
+      await insertOrdinaryCandidate()
+      await insertScheduledCandidate()
+      await insertTerminalCandidate(validTerminal, "2031-01-30 00:00:00.003")
+      process.env.APPLYMATE_DURABLE_RECOVERY_SCANNER_ENABLED = "true"
+      process.env.AGENT_WORKER_SECRET = scheduledRecoverySecret
+
+      // Each invocation has a fresh Pool wrapper: the next lane and lane cursors must come from PostgreSQL.
+      await expect(reclaimExpiredTurns(scopedPool(`${appPrefix}_cursor_terminal_invalid`, undefined, undefined, workerRole), now, 1)).resolves.toEqual([])
+      await expect(reclaimExpiredTurns(scopedPool(`${appPrefix}_cursor_stale`, undefined, undefined, workerRole), now, 1)).resolves.toEqual([
+        { turnId: ordinary.turnId, sessionId: ordinary.sessionId, previousLeaseVersion: 2 },
+      ])
+      await expect(reclaimExpiredTurns(scopedPool(`${appPrefix}_cursor_scheduled_invalid`, undefined, undefined, workerRole), now, 1)).resolves.toEqual([])
+      await expect(reclaimExpiredTurns(scopedPool(`${appPrefix}_cursor_terminal_valid`, undefined, undefined, workerRole), now, 1)).resolves.toEqual([
+        { turnId: validTerminal.receipt.fillTurnId, sessionId: validTerminal.receipt.sessionId, previousLeaseVersion: 5 },
+      ])
+
+      const cursors = await pool.query(`SELECT scheduler."nextLane",cursor."lane",cursor."cursorTurnId"
+        FROM public."agent_recovery_scanner_scheduler" AS scheduler
+        CROSS JOIN public."agent_recovery_scanner_cursors" AS cursor ORDER BY cursor."lane"`)
+      expect(cursors.rows).toEqual([
+        { nextLane: 1, lane: "reviewed_fill_terminal", cursorTurnId: validTerminal.receipt.fillTurnId },
+        { nextLane: 1, lane: "scheduled_gate", cursorTurnId: scheduled.turnId },
+        { nextLane: 1, lane: "stale_in_progress", cursorTurnId: ordinary.turnId },
+      ])
+      const outcomes = await pool.query(`SELECT "id","status","leaseVersion","revision" FROM "${schema}"."agent_turns"
+        WHERE "id"=ANY($1::text[]) ORDER BY "id"`, [[invalidTerminal.receipt.fillTurnId, ordinary.turnId,
+        scheduled.turnId, validTerminal.receipt.fillTurnId]])
+      const invalid = outcomes.rows.find(row => row.id === invalidTerminal.receipt.fillTurnId)
+      const ordinaryResult = outcomes.rows.find(row => row.id === ordinary.turnId)
+      const scheduledResult = outcomes.rows.find(row => row.id === scheduled.turnId)
+      const terminalResult = outcomes.rows.find(row => row.id === validTerminal.receipt.fillTurnId)
+      expect(invalid).toMatchObject({ status: "in_progress", leaseVersion: 5, revision: 12 })
+      expect(ordinaryResult).toMatchObject({ status: "queued", leaseVersion: 3, revision: 4 })
+      expect(scheduledResult).toMatchObject({ status: "waiting_for_approval", leaseVersion: gate.turnLeaseVersion, revision: 3 })
+      expect(terminalResult).toMatchObject({ status: "queued", leaseVersion: 6, revision: 13 })
+      const recovery = await pool.query<{ payload: { state: string; recoveredLeaseVersion: number; recoveredTurnRevision: number } }>(
+        `SELECT "payload" FROM "${schema}"."agent_outbox" WHERE "idempotencyKey"=$1`,
+        [applicationFillTerminalOnlyRecoveryKey(validTerminal.receipt.fillTurnId)])
+      expect(recovery.rows[0]?.payload).toMatchObject({ state: "recovery_pending", recoveredLeaseVersion: 6, recoveredTurnRevision: 13 })
+
+      // Hold the persisted scheduler lock as one Worker and prove another Worker returns without scanning.
+      heldClient = await pool.connect()
+      await heldClient.query(`SET search_path TO "${schema}"`)
+      await heldClient.query("BEGIN")
+      await heldClient.query(`SET LOCAL ROLE "${workerRole}"`)
+      await heldClient.query("SET LOCAL ROLE applymate_recovery_scanner")
+      const held = await heldClient.query<{ acquired: boolean }>("SELECT * FROM public.applymate_recovery_scan_lock_v1()")
+      expect(held.rows).toHaveLength(3)
+      expect(held.rows.every(row => row.acquired)).toBe(true)
+      await heldClient.query(`SET LOCAL ROLE "${workerRole}"`)
+      const beforeBusyScan = await pool.query(`SELECT "nextLane" FROM public."agent_recovery_scanner_scheduler" WHERE "id"=1`)
+      await expect(reclaimExpiredTurns(scopedPool(`${appPrefix}_cursor_busy_worker`, undefined, undefined, workerRole), now, 1)).resolves.toEqual([])
+      const afterBusyScan = await pool.query(`SELECT "nextLane" FROM public."agent_recovery_scanner_scheduler" WHERE "id"=1`)
+      expect(afterBusyScan.rows).toEqual(beforeBusyScan.rows)
+    } finally {
+      if (heldClient) {
+        await heldClient.query("ROLLBACK").catch(() => undefined)
+        heldClient.release()
+      }
+      if (priorEnabled === undefined) delete process.env.APPLYMATE_DURABLE_RECOVERY_SCANNER_ENABLED
+      else process.env.APPLYMATE_DURABLE_RECOVERY_SCANNER_ENABLED = priorEnabled
+      if (priorSecret === undefined) delete process.env.AGENT_WORKER_SECRET
+      else process.env.AGENT_WORKER_SECRET = priorSecret
+      await resetCursor().catch(() => undefined)
+      if (roleCreated) {
+        await pool.query(`REVOKE applymate_recovery_scanner FROM "${workerRole}"`).catch(() => undefined)
+        await pool.query(`DROP ROLE "${workerRole}"`).catch(() => undefined)
+      }
+    }
+  }, 30_000)
 })
