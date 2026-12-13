@@ -6,6 +6,7 @@ import type { Queryable } from "./pg-store-persistence.js"
 import { taskGraphSnapshot } from "./task-graph-snapshot.js"
 import { TASK_GRAPH_VERIFIER_VERSION } from "./task-graph-pg-verification.js"
 import { validateTaskGraphRepairTargets } from "./task-graph-pg-create-repair-validation.js"
+import { takeTaskGraphRepairRetryFeedback } from "./task-graph-repair-retry-feedback.js"
 
 const scope = {
   userId: "user-1", sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1", parentTaskId: "root-1",
@@ -121,5 +122,168 @@ describe("validateTaskGraphRepairTargets", () => {
     const locationUnverifiedRepair = locationProposal(["candidate-count", "candidate-location"])
     const locationUnverified = clientWithSnapshot(locationSnapshot, locationTargetRow("unverified"))
     await expect(validateTaskGraphRepairTargets(locationUnverified.client, locationUnverifiedRepair, locationCurrent, taskIds)).resolves.toBeUndefined()
+  })
+
+  it("rejects proposals that claim the same original criterion through different repair targets", async () => {
+    const firstRepairOf = { ...relation }
+    const repairNode = (key: string, taskId: string, repairOf: typeof firstRepairOf, status: "failed" | "running", depth: number) => ({
+      key, taskId, templateId: "analyst", goal: "Repair findings", successCriteria: ["Find a result"], dependsOn: [], depth, status,
+      verificationDisposition: "typed" as const, verification, repairOf,
+    })
+    const state: TaskGraphState = { revision: 2, appliedEvents: [], nodes: [current.nodes[0]!,
+      repairNode("repair-1", "repair-task-1", firstRepairOf, "failed", 1)] }
+    const ids = new Map([["target", "target-task"], ["repair-1", "repair-task-1"]])
+    const stored = taskGraphSnapshot(state, ids)
+    const nestedRelation = { ...relation, nodeKey: "repair-1", taskId: "repair-task-1" }
+    const both = { ...input, proposal: { expectedRevision: 2, nodes: [
+      { ...input.proposal.nodes[0]!, key: "repair-direct" },
+      { ...input.proposal.nodes[0]!, key: "repair-nested", repairOf: nestedRelation },
+    ] } }
+    const { client, query } = clientWithSnapshot(stored)
+    await expect(validateTaskGraphRepairTargets(client, both, state, ids)).rejects.toMatchObject({ code: "task_graph_repair_conflict" })
+    expect(query).toHaveBeenCalledTimes(1)
+  })
+
+  it("rejects switching back to the original target while a nested repair for that criterion is active", async () => {
+    const firstRepairOf = { ...relation }
+    const nestedRelation = { ...relation, nodeKey: "repair-1", taskId: "repair-task-1" }
+    const repairNode = (key: string, taskId: string, repairOf: typeof firstRepairOf, status: "failed" | "running", depth: number) => ({
+      key, taskId, templateId: "analyst", goal: "Repair findings", successCriteria: ["Find a result"], dependsOn: [], depth, status,
+      verificationDisposition: "typed" as const, verification, repairOf,
+    })
+    const state: TaskGraphState = { revision: 3, appliedEvents: [], nodes: [current.nodes[0]!,
+      repairNode("repair-1", "repair-task-1", firstRepairOf, "failed", 1),
+      repairNode("repair-2", "repair-task-2", nestedRelation, "running", 1)] }
+    const ids = new Map([["target", "target-task"], ["repair-1", "repair-task-1"], ["repair-2", "repair-task-2"]])
+    const { client, query } = clientWithSnapshot(taskGraphSnapshot(state, ids))
+    const switchedTarget = { ...input, proposal: { expectedRevision: 3, nodes: [{ ...input.proposal.nodes[0]!, key: "repair-after-switch" }] } }
+    await expect(validateTaskGraphRepairTargets(client, switchedTarget, state, ids))
+      .rejects.toMatchObject({ code: "task_graph_repair_conflict" })
+    expect(query).toHaveBeenCalledTimes(1)
+  })
+
+  it("keeps partial repairs available while exhausted criteria and grouped retries stay blocked", async () => {
+    const rootRepair = { graphRootTaskId: scope.rootTaskId, nodeKey: "target", taskId: "target-task", criterionIds: ["candidate-count"] }
+    const nestedRepair = { ...rootRepair, nodeKey: "repair-1", taskId: "repair-task-1" }
+    const candidateTarget = { ...rootRepair, nodeKey: "repair-2", taskId: "repair-task-2" }
+    const repairNode = (key: string, taskId: string, repairOf: typeof rootRepair) => ({ key, taskId, templateId: "scout",
+      goal: "Find candidates", successCriteria: ["Find roles"], dependsOn: [], depth: 1, status: "failed" as const,
+      verificationDisposition: "typed" as const, verification: locationVerification, repairOf })
+    const state: TaskGraphState = { revision: 3, appliedEvents: [], nodes: [locationCurrent.nodes[0]!,
+      repairNode("repair-1", "repair-task-1", rootRepair), repairNode("repair-2", "repair-task-2", nestedRepair)] }
+    const ids = new Map([["target", "target-task"], ["repair-1", "repair-task-1"], ["repair-2", "repair-task-2"]])
+    const stored = taskGraphSnapshot(state, ids)
+    const priorResultRow = locationTargetRow("failed").result as Record<string, unknown>
+    const priorResult = { taskGraphVerificationReport: priorResultRow.taskGraphVerificationReport }
+    const clientFor = (targetProof: "passed" | "failed") => {
+      const target = { ...locationTargetRow(targetProof), id: "repair-task-2", ...scope }
+      const attempts = ["repair-task-1", "repair-task-2"].map(id => ({ id, status: "failed", result: priorResult, context: {} }))
+      const query = vi.fn(async (sql: string, _values?: unknown[]) => sql.includes('SELECT item."content"')
+        ? { rows: [{ content: stored }], rowCount: 1 }
+        : sql.includes("ANY($1::text[])") ? { rows: attempts, rowCount: attempts.length } : { rows: [target], rowCount: 1 })
+      return { client: { query } as unknown as Queryable, query }
+    }
+    const proposal = (criterionIds: string[], verificationValue: TaskGraphNodeProposal["verification"]): TaskGraphScheduleInput => ({
+      scope, proposal: { expectedRevision: 3, nodes: [{ key: "repair-next", templateId: "scout", goal: "Continue with the remaining criterion",
+        successCriteria: ["Find roles"], dependsOn: [], verification: verificationValue,
+        repairOf: { ...candidateTarget, criterionIds } }] }, templates: locationTemplate,
+    })
+    const locationOnly = { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION_V2, role: "scout" as const,
+      criteria: [locationVerification.criteria[1]!] }
+    const { client: untouchedLocationClient } = clientFor("failed")
+    await expect(validateTaskGraphRepairTargets(untouchedLocationClient, proposal(["candidate-location"], locationOnly), state, ids))
+      .resolves.toBeUndefined()
+
+    const countPlusGuard = { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION_V2, role: "scout" as const,
+      criteria: locationVerification.criteria }
+    const { client: exhaustedCountClient } = clientFor("passed")
+    const checkpointByNode = new Map([["repair-1", { inputThroughSequence: 3n }], ["repair-2", { inputThroughSequence: 5n }]])
+    const provenance = { currentInputCheckpoint: { inputThroughSequence: 5n }, sourceInputCheckpointByNodeKey: checkpointByNode }
+    const exhaustedInput = proposal(["candidate-count"], countPlusGuard)
+    const exhaustedError = await validateTaskGraphRepairTargets(exhaustedCountClient, exhaustedInput, state, ids, provenance)
+      .then(() => null, error => error)
+    expect(exhaustedError).toMatchObject({ code: "task_graph_repair_retry_exhausted" })
+    expect(takeTaskGraphRepairRetryFeedback(exhaustedError, exhaustedInput.proposal).repairBlocks)
+      .toEqual([{ nodeIndex: 0, criterionIndexes: [0] }])
+
+    const { client: groupedClient } = clientFor("failed")
+    const groupedInput = proposal(["candidate-count", "candidate-location"], countPlusGuard)
+    const groupedError = await validateTaskGraphRepairTargets(groupedClient, groupedInput, state, ids).then(() => null, error => error)
+    expect(groupedError).toMatchObject({ code: "task_graph_repair_retry_exhausted" })
+    expect(takeTaskGraphRepairRetryFeedback(groupedError, groupedInput.proposal).repairBlocks).toBeUndefined()
+
+    const invalid = { ...exhaustedInput, proposal: { ...exhaustedInput.proposal, nodes: [...exhaustedInput.proposal.nodes,
+      { ...exhaustedInput.proposal.nodes[0]!, key: "foreign", repairOf: { ...candidateTarget, nodeKey: "missing", taskId: "foreign-task" } }] } }
+    const { client: invalidClient, query: invalidQuery } = clientFor("passed")
+    const invalidError = await validateTaskGraphRepairTargets(invalidClient, invalid, state, ids, provenance).then(() => null, error => error)
+    expect((invalidError as Error).message).toBe("task_graph_repair_target_unresolved")
+    expect(takeTaskGraphRepairRetryFeedback(invalidError, invalid.proposal).repairBlocks).toBeUndefined()
+    expect(invalidQuery).toHaveBeenCalledTimes(3)
+    expect(invalidQuery.mock.calls[1]?.[1]).toEqual(["repair-task-2", scope.sessionId, scope.turnId,
+      scope.rootTaskId, scope.parentTaskId, scope.userId])
+  })
+
+  it("collects exhausted positions for distinct targets and withholds the batch if one provenance proof is unknown", async () => {
+    const targetA = { ...locationCurrent.nodes[0]!, key: "target-a", taskId: "target-task-a" }
+    const targetB = { ...locationCurrent.nodes[0]!, key: "target-b", taskId: "target-task-b" }
+    const relationA = { graphRootTaskId: scope.rootTaskId, nodeKey: targetA.key, taskId: targetA.taskId!,
+      criterionIds: ["candidate-location", "candidate-count"] }
+    const relationB = { graphRootTaskId: scope.rootTaskId, nodeKey: targetB.key, taskId: targetB.taskId!, criterionIds: ["candidate-count"] }
+    const repairHistoryA = { ...relationA, criterionIds: ["candidate-count"] }
+    const repairNode = (key: string, taskId: string, repairOf: typeof relationA): TaskGraphState["nodes"][number] => ({
+      key, taskId, templateId: "scout", goal: "Find candidates", successCriteria: ["Find roles"], dependsOn: [], depth: 1,
+      status: "failed", verificationDisposition: "typed", verification: locationVerification, repairOf,
+    })
+    const repairs = [repairNode("repair-a1", "repair-task-a1", repairHistoryA), repairNode("repair-a2", "repair-task-a2", repairHistoryA),
+      repairNode("repair-b1", "repair-task-b1", relationB), repairNode("repair-b2", "repair-task-b2", relationB)]
+    const state: TaskGraphState = { revision: 1, appliedEvents: [], nodes: [targetA, targetB, ...repairs] }
+    const ids = new Map(state.nodes.map(node => [node.key, node.taskId!] as const)), stored = taskGraphSnapshot(state, ids)
+    const result = locationTargetRow("failed").result
+    const attemptRows = repairs.map(node => ({ id: node.taskId, status: "failed", result, context: {} }))
+    const targetRows = new Map([targetA, targetB].map(target => [target.taskId!, {
+      ...locationTargetRow("failed"), id: target.taskId, ...scope,
+    }] as const))
+    const clientFor = (unknownInputRow = false) => {
+      const query = vi.fn(async (sql: string, values?: unknown[]) => {
+        if (sql.includes('SELECT item."content"')) return { rows: [{ content: stored }], rowCount: 1 }
+        if (sql.includes("ANY($1::text[])")) {
+          const wanted = values?.[0] as string[]
+          const rows = attemptRows.filter(row => typeof row.id === "string" && wanted.includes(row.id))
+          return { rows, rowCount: rows.length }
+        }
+        if (sql.includes("WITH current_step AS MATERIALIZED")) return unknownInputRow
+          ? { rows: [], rowCount: 0 } : { rows: [{ hasProgress: false }], rowCount: 1 }
+        return { rows: [targetRows.get(String(values?.[0]))], rowCount: 1 }
+      })
+      return { client: { query } as unknown as Queryable, query }
+    }
+    const countOnly = { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION_V2, role: "scout" as const,
+      criteria: [locationVerification.criteria[0]!] }
+    const prefix: TaskGraphNodeProposal = { key: "ordinary", templateId: "scout", goal: "Keep the original slot",
+      successCriteria: ["Find roles"], dependsOn: [] }
+    const repairProposal = (key: string, relation: typeof relationA, verification: TaskGraphNodeProposal["verification"]): TaskGraphNodeProposal => ({ key, templateId: "scout",
+      goal: "Repair candidate count", successCriteria: ["Find roles"], dependsOn: [], verification, repairOf: relation })
+    const batch: TaskGraphScheduleInput = { scope, proposal: { expectedRevision: 1, nodes: [prefix,
+      repairProposal("repair-new-a", relationA, locationVerification), repairProposal("repair-new-b", relationB, countOnly)] }, templates: locationTemplate }
+    const checkpoints = new Map([
+      ["repair-a1", { inputThroughSequence: 1n }], ["repair-a2", { inputThroughSequence: 2n }],
+      ["repair-b1", { inputThroughSequence: 1n }], ["repair-b2", { inputThroughSequence: 2n }],
+    ])
+    const provenance = { currentInputCheckpoint: { inputThroughSequence: 5n }, sourceInputCheckpointByNodeKey: checkpoints }
+    const { client, query } = clientFor()
+    const error = await validateTaskGraphRepairTargets(client, batch, state, ids, provenance).then(() => null, value => value)
+    expect(error).toMatchObject({ code: "task_graph_repair_retry_exhausted" })
+    expect(takeTaskGraphRepairRetryFeedback(error, batch.proposal).repairBlocks).toEqual([
+      { nodeIndex: 1, criterionIndexes: [1] }, { nodeIndex: 2, criterionIndexes: [0] },
+    ])
+    expect(query.mock.calls.filter(([sql]) => sql.includes("WITH current_step AS MATERIALIZED"))).toHaveLength(2)
+
+    const unknownCheckpoints = new Map(checkpoints)
+    unknownCheckpoints.set("repair-b2", { inputThroughSequence: 6n })
+    const { client: unknownClient } = clientFor()
+    const unknownError = await validateTaskGraphRepairTargets(unknownClient, batch, state, ids,
+      { ...provenance, sourceInputCheckpointByNodeKey: unknownCheckpoints }).then(() => null, value => value)
+    expect(unknownError).toMatchObject({ code: "task_graph_repair_retry_exhausted" })
+    expect(takeTaskGraphRepairRetryFeedback(unknownError, batch.proposal).repairBlocks).toBeUndefined()
   })
 })

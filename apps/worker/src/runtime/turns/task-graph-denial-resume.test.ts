@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest"
-import { restoreTaskGraphDenialProgress } from "./task-graph-denial-resume.js"
-import { TASK_GRAPH_DENIAL_CHECKPOINT_EVENT_TYPE } from "./task-graph-denial-resume.js"
+import { restoreTaskGraphDenialState, TASK_GRAPH_DENIAL_CHECKPOINT_EVENT_TYPE } from "./task-graph-denial-resume.js"
 import { TASK_GRAPH_DENIAL_CHECKPOINT_SCHEMA } from "./task-graph-terminal-assessment.js"
+
+const restoreTaskGraphDenialProgress = (input: Parameters<typeof restoreTaskGraphDenialState>[0]) => restoreTaskGraphDenialState(input).progress
 
 const scope = { userId: "user-1", sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1" }
 const zero = { inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 }
@@ -46,6 +47,20 @@ function closedDenial(stepId: string, ordinal: number, offset: number, options: 
 }
 
 describe("TaskGraph denial resume", () => {
+  it("restores a private recovery only from the latest complete unambiguous lineage", () => {
+    const feedback = "TaskGraph required evidence is missing, invalid, failed, or unresolved; node and criterion fields are 1-based ordinals in the current TaskGraph. Replan or repair affected criteria before completing. issue=verification_report nodeOrdinal=1 criterionOrdinal=1 status=failed reasonCode=criterion_not_met repair=missing"
+    const denial = closedDenial("first", 0, 0, { feedback })
+    const unrelated = { ...denial.step, id: "later", ordinal: 1 }
+    const load = (steps: readonly typeof denial.step[], events: readonly typeof denial.events[number][]) =>
+      restoreTaskGraphDenialState({ scope, steps, events, items: [] }, true)
+    expect(load([denial.step], denial.events).recovery).toBeTypeOf("function")
+    expect(load([denial.step], denial.events.slice(0, -1)).recovery).toBeUndefined()
+    const rejected = denial.events.find(event => event.type === "final.rejected")!
+    expect(load([denial.step], [...denial.events, { ...rejected, id: "duplicate", sequence: "8" }]).recovery).toBeUndefined()
+    expect(load([denial.step, unrelated], denial.events).recovery).toBeUndefined()
+    expect(load([denial.step], denial.events.map(event => event === rejected ? { ...event, userId: "foreign" } : event)).recovery).toBeUndefined()
+  })
+
   it("restores two exact modern zero-tool denials with a closed Step and persisted input fence", () => {
     const first = closedDenial("step-1", 1, 0), second = closedDenial("step-2", 2, 10, { consumedInputIds: [] })
     expect(restoreTaskGraphDenialProgress({ scope, items: [], steps: [first.step, second.step], events: [...first.events, ...second.events] }))
