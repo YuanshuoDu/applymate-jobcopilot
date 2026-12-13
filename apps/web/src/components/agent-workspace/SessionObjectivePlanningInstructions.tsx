@@ -218,7 +218,7 @@ export function SessionObjectivePlanningInstructions({ sessionId }: { sessionId:
           <div style={{ marginTop: 6 }}><strong>{copy('savedText')}:</strong>{editingId === instruction.id
             ? <textarea aria-label={copy('instructionText')} value={editText} disabled={!ready} onChange={event => { setEditText(event.target.value); setEditConfirmed(false) }} rows={3} maxLength={MAX_INSTRUCTION_BYTES} style={fieldStyle} />
             : <div style={sourceStyle}>{instruction.text}</div>}</div>
-          {!instruction.enabled ? <p role="status">{copy('instructionRevoked')}</p> : editingId === instruction.id ? <>
+          {!instruction.enabled ? <p role="status">{copy('instructionInactive')}</p> : editingId === instruction.id ? <>
             <label style={checkStyle}><input type="checkbox" checked={editConfirmed} disabled={!ready} onChange={event => setEditConfirmed(event.target.checked)} />{copy('saveConfirmation')}</label>
             <button type="button" disabled={!ready || !editConfirmed || !editText.trim() || editText.trim().length > MAX_INSTRUCTION_BYTES || new TextEncoder().encode(editText.trim()).length > MAX_INSTRUCTION_BYTES} onClick={() => { void saveEdit(instruction) }}>{copy('update')}</button>
             <button type="button" disabled={busy} onClick={() => { setEditingId(null); setEditConfirmed(false) }}>{copy('cancel')}</button>

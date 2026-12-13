@@ -69,6 +69,7 @@ describe('objective planning consent messages', () => {
     expect(personaObjectivePlanningInstructionMessage(lang, 'saveConfirmation').length).toBeGreaterThan(20)
     expect(personaObjectivePlanningInstructionMessage(lang, 'confirmSave').length).toBeGreaterThan(4)
     expect(personaObjectivePlanningInstructionMessage(lang, 'instructionRevoked').length).toBeGreaterThan(8)
+    expect(personaObjectivePlanningInstructionMessage(lang, 'instructionInactive').length).toBeGreaterThan(8)
   })
 
   it('distinguishes the original user message from the confirmed editable instruction', () => {
