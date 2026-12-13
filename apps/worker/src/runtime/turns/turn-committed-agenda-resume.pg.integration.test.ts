@@ -84,6 +84,13 @@ function resumedFailureCategory(error: unknown): string {
   if (value.message === "pre_agenda_commit_unconfirmed") return "step_commit_unconfirmed"
   if (value.message === "committed_agenda_model_start_invalid") return "model_start_rejected"
   const messageCategories: Readonly<Record<string, string>> = {
+    committed_agenda_resume_fence_invalid: "committed_agenda_resume_fence_invalid",
+    retired_agenda_resume_fence_invalid: "retired_agenda_resume_fence_invalid",
+    committed_agenda_commit_unconfirmed: "committed_agenda_commit_unconfirmed",
+    agenda_supersession_commit_unconfirmed: "agenda_supersession_commit_unconfirmed",
+    agenda_supersession_rollback_unconfirmed: "agenda_supersession_rollback_unconfirmed",
+    agenda_supersession_fenced: "agenda_supersession_fenced",
+    cognitive_agenda_resume_fence_invalid: "cognitive_agenda_resume_fence_invalid",
     agenda_context_binding_invalid: "agenda_binding_invalid",
     agenda_context_binding_conflict: "agenda_binding_conflict",
     agenda_context_binding_target_invalid: "agenda_binding_target_invalid",
@@ -97,7 +104,7 @@ function resumedFailureCategory(error: unknown): string {
     root_step_budget_required_steps_invalid: "step_budget_invalid",
     execution_lost: "execution_lost",
   }
-  if (typeof value.message === "string" && messageCategories[value.message]) return messageCategories[value.message]!
+  if (typeof value.message === "string" && Object.hasOwn(messageCategories, value.message)) return messageCategories[value.message]!
   if (value.name === "TypeError") return "type_error"
   if (value.name === "DatabaseError" || value.name === "PostgresError") return "database_error"
   if (value.name === "AbortError") return "aborted"
@@ -168,6 +175,22 @@ const profile: ModelAdapter["profile"] = { provider: "fixture", model: "fixture-
 
 type QueueRetirementMode = "before_reopen" | "after_context_before_model_start"
 type QueueRetirementResult = Awaited<ReturnType<typeof runTurnJob>>
+function safeQueueResultCategory(result: QueueRetirementResult): string {
+  const status = result.status === "completed" || result.status === "failed" || result.status === "interrupted"
+    || result.status === "waiting_for_user" || result.status === "waiting_for_approval" || result.status === "waiting_for_dependency"
+    || result.status === "skipped" || result.status === "dead_lettered" || result.status === "requeued" ? result.status : "other"
+  if (!("reasonCode" in result)) return status
+  const reasons = new Set(["schema_invalid_payload", "max_retries_exhausted", "execution_failed", "lease_lost",
+    "provider_result_unknown_unconfirmed", "cognitive_agenda_resume_fence_invalid", "lease_not_available", "session_pause_requested"])
+  return `${status}_${reasons.has(result.reasonCode) ? result.reasonCode : "other_reason"}`
+}
+function queueFailureDiagnostic(result: QueueRetirementResult, stateLoad: string, runtimeFailure: string,
+  modelStartGateReached: boolean, retirementUpdates: number, lostAcknowledgements: number): string {
+  const retirement = retirementUpdates === 1 ? "updated" : retirementUpdates === 0 ? "not_updated" : "unexpected_update_count"
+  const acknowledgement = lostAcknowledgements === 1 ? "lost" : lostAcknowledgements === 0 ? "not_lost" : "unexpected_ack_count"
+  return `fixture_queue_state_${stateLoad}_runtime_${runtimeFailure}_model_start_gate_${modelStartGateReached ? "reached" : "not_reached"}`
+    + `_retirement_${retirement}_ack_${acknowledgement}_result_${safeQueueResultCategory(result)}`
+}
 async function queueRetirementWitness(pool: Pool, commands: Awaited<ReturnType<typeof webCommands>>, mode: QueueRetirementMode): Promise<void> {
   const suffix = randomUUID(), userId = `agenda-queue-owner-${suffix}`, sessionId = `agenda-queue-session-${suffix}`
   const objective = "Review the isolated queue recovery evidence", steerText = "Continue with the accepted bounded criterion"
@@ -225,6 +248,7 @@ async function queueRetirementWitness(pool: Pool, commands: Awaited<ReturnType<t
 
     const ack = loseRetirementCommitAcknowledgement(pool, oldStep.stepId)
     let modelCalls = 0, oldStepModelCalls = 0, successorSawSteer = false
+    let queueStateLoad = "not_called", queueRuntimeFailure = "none", modelStartGateReached = false
     const adapter: ModelAdapter = { id: "fixture-queue-recovery", profile, async *stream(request) {
       modelCalls += 1
       if (request.metadata.stepId === oldStep.stepId) oldStepModelCalls += 1
@@ -235,6 +259,16 @@ async function queueRetirementWitness(pool: Pool, commands: Awaited<ReturnType<t
     const modelRuntime: HarnessModelRuntime = { adapter, registry: {} as never, candidates: [] }
     const workerId = `agenda-queue-new-${suffix}`
     runtime = await createCanonicalTurnRuntime(pool, { workerId, now: () => recoveryNow,
+      stateLoader: async (statePool, stateLease, stateNow, stateOptions) => {
+        try {
+          const state = await loadCanonicalTurnState(statePool, stateLease, stateNow, stateOptions)
+          queueStateLoad = "loaded"
+          return state
+        } catch (error: unknown) {
+          queueStateLoad = `rejected_${resumedFailureCategory(error)}`
+          throw error
+        }
+      },
       productionFlags: { taskGraphPlanningEnabled: false, childExecutionEnabled: false, coordinationEnabled: false,
         consumeWaitOutcomes: false, canonicalAutomationEnabled: false, turnBoundaryCompactionEnabled: false },
       modelRuntimeFactory: () => modelRuntime,
@@ -244,6 +278,7 @@ async function queueRetirementWitness(pool: Pool, commands: Awaited<ReturnType<t
         const store = createPgTurnEngineStore(ack.pool, terminalGuard)
         return { ...store, async appendEvent(input, proof) {
           if (mode === "after_context_before_model_start" && input.type === "model.started" && input.correlationId === oldStep.stepId) {
+            modelStartGateReached = true
             modelStartAdmission.resolve()
             await releaseModelStart.promise
           }
@@ -251,13 +286,18 @@ async function queueRetirementWitness(pool: Pool, commands: Awaited<ReturnType<t
         } }
       } })
     queueRun = runTurnJob({ data: { turnId, sessionId, ownerId: workerId }, attemptsMade: TURN_MAX_ATTEMPTS - 1 },
-      { pool, execute: input => runtime!.execute(input), now: () => recoveryNow,
+      { pool, execute: async input => {
+        try { return await runtime!.execute(input) }
+        catch (error: unknown) { queueRuntimeFailure = resumedFailureCategory(error); throw error }
+      }, now: () => recoveryNow,
         leaseMs: 300_000, heartbeatMs: 60_000, active })
     void queueRun.catch(() => undefined)
     if (mode === "after_context_before_model_start") {
       await bounded(Promise.race([modelStartAdmission.promise,
-        queueRun.then(result => { throw new Error(`fixture_queue_finished_before_model_start_${result.status}`) }, error => {
-          throw new Error(`fixture_queue_failed_before_model_start_${resumedFailureCategory(error)}`)
+        queueRun.then(result => { throw new Error(queueFailureDiagnostic(result, queueStateLoad, queueRuntimeFailure,
+          modelStartGateReached, ack.updates(), ack.lostAcknowledgements())) }, error => {
+          throw new Error(`fixture_queue_failed_before_model_start_${resumedFailureCategory(error)}_state_${queueStateLoad}`
+            + `_runtime_${queueRuntimeFailure}_model_start_gate_${modelStartGateReached ? "reached" : "not_reached"}`)
         })]), "fixture_queue_model_start_timeout")
       const accepted = await commands.steer.steer({ sessionId, userId, clientMessageId: steerClientMessageId,
         source: "user", expectedTurnId: turnId, content: [{ type: "text", text: steerText }] })
@@ -265,7 +305,8 @@ async function queueRetirementWitness(pool: Pool, commands: Awaited<ReturnType<t
       releaseModelStart.resolve()
     }
     const result = await bounded(queueRun, "fixture_queue_run_timeout")
-    expect(result.status).toBe("completed")
+    expect(result.status, queueFailureDiagnostic(result, queueStateLoad, queueRuntimeFailure,
+      modelStartGateReached, ack.updates(), ack.lostAcknowledgements())).toBe("completed")
     expect(ack.updates()).toBe(1)
     expect(ack.realCommits()).toBe(1)
     expect(ack.lostAcknowledgements()).toBe(1)
