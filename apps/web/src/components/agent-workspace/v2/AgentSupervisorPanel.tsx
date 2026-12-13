@@ -21,8 +21,10 @@ import { startSelectedJobBatch } from './selected-job-batch-command'
 import type { ChildWorkerTask } from './ChildWorkerAttachView'
 import { includeCurrentApprovalTurn, includeCurrentQuestionTurn } from './question-turn-lookup'
 import { SelectedTaskDetailsPanel } from './SelectedTaskDetailsPanel'
+import { ExpiredDispatchAuthorityNotice } from './ExpiredDispatchAuthorityNotice'
 import { useSupervisorRootTargets } from './paused-objective-root-restore'
 import type { AgentSessionControlStatus } from './AgentSessionPauseResumeControl'
+import { useQueuedTurnStatusRefresh } from './use-queued-turn-status-refresh'
 import { useAgentWaitTargetNavigation } from './agent-wait-target-navigation'
 import { useSupervisorHistoryPagination } from './use-supervisor-history-pagination'
 
@@ -55,8 +57,9 @@ function SessionSupervisorPanel({ sessionId, timeline, controlStatus }: AgentSup
   const encodedSessionId = sessionId ? encodeURIComponent(sessionId) : ''
   const turnsQuery = useApi<TurnsResponse>(
     sessionId ? `/api/agent/sessions/${encodedSessionId}/turns?limit=100` : '',
-    { enabled: Boolean(sessionId), cache: false },
+    { enabled: Boolean(sessionId), cache: false, latestOnly: true },
   )
+  useQueuedTurnStatusRefresh({ sessionId, response: turnsQuery.data, loading: turnsQuery.loading, refetch: turnsQuery.refetch })
   const tasksQuery = useApi<TasksResponse>(
     sessionId ? `/api/agent/sessions/${encodedSessionId}/tasks?limit=100` : '',
     { enabled: Boolean(sessionId), cache: false, latestOnly: true },
@@ -177,6 +180,7 @@ function SessionSupervisorPanel({ sessionId, timeline, controlStatus }: AgentSup
       </div>
       {loading && <p aria-live="polite" style={messageStyle}>{t('agent.loadingTasks')}</p>}
       {error && <p role="alert" style={{ ...messageStyle, color: 'var(--c-danger)' }}>{t('agent.supervisorUnavailable')}</p>}
+      <ExpiredDispatchAuthorityNotice sessionId={sessionId} response={turnsQuery.data} />
       <AgentRootBudgetWaitStatusCard projection={rootBudgetWaitStatusData?.rootBudgetWaitStatus} lang={lang} />
       <AgentApprovalLedgerCard ledger={timeline.approvalLedger} sessionId={sessionId} turns={approvalTurns} onAccepted={refetchSupervisorRecords} selectionKey={selection.manualSelectedId ?? ''} />
       <AgentQuestionInputCard sessionId={sessionId} items={timeline.items} turns={questionTurns} onAccepted={refetchSupervisorRecords} selectionKey={selection.manualSelectedId ?? ''} />

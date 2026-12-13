@@ -7,6 +7,7 @@ import { db } from "@/lib/db"
 import { isErrorResponse, ok, requireAuth } from "@/lib/api-helpers"
 import { objectiveLocationVerificationEnabled } from "@/lib/agent/control-plane/commands/types"
 import { readActiveTurnLocationScope, type ActiveTurnLocationScopeProjection } from "@/lib/agent/session/active-turn-location-scope"
+import { readExpiredTurnDispatchStatus, type EXPIRED_TURN_DISPATCH_STATUS } from "@/lib/agent/session/expired-turn-dispatch-status"
 import { readProviderResultUnknownTurnIds } from "../../provider-result-unknown-turn-proof"
 import { readPausedObjectiveRootProof } from "./paused-objective-root-proof"
 
@@ -32,7 +33,7 @@ const UNKNOWN_RESULT_FAILURE_REASON = "provider_result_unknown"
 const ORDINARY_OBJECTIVE_INPUT_KEYS = new Set(["goal", "content", "clientMessageId", "intent", "verificationRequirements"])
 
 const TURN_SELECT = {
-  id: true, sessionId: true, source: true, executionMode: true, status: true, revision: true, input: true, rootTaskId: true,
+  id: true, sessionId: true, userId: true, source: true, executionMode: true, status: true, revision: true, input: true, rootTaskId: true,
   error: true, leaseVersion: true,
   createdAt: true, updatedAt: true, completedAt: true,
   steps: {
@@ -45,7 +46,9 @@ const TURN_SELECT = {
   },
 } satisfies Prisma.AgentTurnSelect
 
-type TurnWithRootQueryRow = TurnQueryRow & Readonly<{ executionMode: string | null; rootTaskId: string | null; error: string | null; leaseVersion: number }>
+type TurnWithRootQueryRow = TurnQueryRow & Readonly<{
+  userId: string; executionMode: string | null; rootTaskId: string | null; error: string | null; leaseVersion: number
+}>
 
 type UnknownRootRow = Readonly<{ id: string; sessionId: string; turnId: string | null; rootTaskId: string | null;
   failureReason: string | null; status: string; completedAt: Date | null; closedAt: Date | null; leaseOwner: string | null;
@@ -75,7 +78,11 @@ function isOrdinaryObjectiveInput(value: unknown): boolean {
     && Array.isArray(input.content) && input.content.length > 0 && hasObjectiveTaskGraphIntent(input))
 }
 
-function activeTurnProjection(row: TurnWithRootQueryRow | null, locationScope: ActiveTurnLocationScopeProjection | null) {
+function activeTurnProjection(
+  row: TurnWithRootQueryRow | null,
+  locationScope: ActiveTurnLocationScopeProjection | null,
+  dispatchAuthorityStatus: typeof EXPIRED_TURN_DISPATCH_STATUS | null,
+) {
   if (!row) return null
   const input = row.input && typeof row.input === "object" && !Array.isArray(row.input)
     ? row.input as Record<string, unknown>
@@ -86,6 +93,7 @@ function activeTurnProjection(row: TurnWithRootQueryRow | null, locationScope: A
     id: projected.id,
     status: projected.status,
     revision: projected.revision,
+    ...(dispatchAuthorityStatus ? { sessionId: projected.sessionId, dispatchAuthorityStatus } : {}),
     ...(projected.selectedJobBatchPreparation ? { selectedJobBatchPreparation: true as const } : {}),
     ...(hasCanonicalGoal ? { goal: projected.goal } : {}),
     ...(objectiveLocationVerificationEnabled() && row.source === "user" && row.executionMode === "canonical_task_graph"
@@ -190,12 +198,14 @@ export async function GET(request: NextRequest, context: RouteContext) {
       const locationScope = canProjectLocationScope ? await readActiveTurnLocationScope(tx, {
         userId: auth.userId, sessionId, turnId: activeRow.id, rootTaskId: activeRow.rootTaskId,
       }) : null
+      const dispatchAuthorityStatus = activeRow?.status === "queued"
+        ? await readExpiredTurnDispatchStatus({ tx, userId: auth.userId, sessionId, turn: activeRow }) : null
       const pausedRoot = await readPausedObjectiveRootProof(tx, auth.userId, sessionId, activeRow)
-      return { turns, page: result.page, activeRow, locationScope, pausedRoot }
+      return { turns, page: result.page, activeRow, locationScope, dispatchAuthorityStatus, pausedRoot }
     }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead }),
     db.agentInput.count({ where: { sessionId, userId: auth.userId, status: "accepted", delivery: "follow_up" } }),
   ])
-  const activeProjection = activeTurnProjection(snapshot.activeRow, snapshot.locationScope)
+  const activeProjection = activeTurnProjection(snapshot.activeRow, snapshot.locationScope, snapshot.dispatchAuthorityStatus)
   const currentRootWait = currentRootWaitTarget(snapshot.activeRow)
   const currentRunningRoot = currentObjectiveRootTarget(snapshot.activeRow, "in_progress")
   return ok({
