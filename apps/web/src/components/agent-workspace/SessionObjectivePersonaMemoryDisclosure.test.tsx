@@ -47,6 +47,9 @@ describe('SessionObjectivePersonaMemoryDisclosure', () => {
     expect(html).toContain('confirmed')
     expect(html).toContain('Snapshot captured')
     expect(html).toContain('does not show whether the model used them')
+    expect(html).toContain('Revocation affects only snapshots captured afterward')
+    expect(html).toContain('cannot remove this Session’s snapshot')
+    expect(html).toContain('content already sent to a model provider')
     expect(html).not.toContain('session-a')
   })
 
@@ -62,16 +65,17 @@ describe('SessionObjectivePersonaMemoryDisclosure', () => {
   })
 
   it.each([
-    ['en', 'first eligible Objective planning step', 'does not show whether the model used them'],
-    ['de', 'erste geeignete Objective-Planungsschritt', 'nicht hervor, ob das Modell sie verwendet'],
-    ['fr', 'première étape admissible de planification d’objectif', 'ne prouve pas que le modèle les a utilisés'],
-    ['es', 'primer paso de planificación de objetivos que cumpla los requisitos', 'no demuestra que el modelo los usara'],
-    ['nl', 'eerste geschikte Objective-planningsstap', 'Dit toont niet aan dat het model ze heeft gebruikt'],
-    ['zh', '首个符合条件的目标规划步骤', '这不代表模型实际使用了它们'],
-  ] as const)('explains capture timing and evidence limits in %s', (lang, captureText, savedText) => {
+    ['en', 'first eligible Objective planning step', 'does not show whether the model used them', 'Revocation affects only snapshots captured afterward'],
+    ['de', 'erste geeignete Objective-Planungsschritt', 'nicht hervor, ob das Modell sie verwendet', 'Ein Widerruf wirkt sich nur auf später erstellte Snapshots'],
+    ['fr', 'première étape admissible de planification d’objectif', 'ne prouve pas que le modèle les a utilisés', 'ne concerne que les instantanés créés ensuite'],
+    ['es', 'primer paso de planificación de objetivos que cumpla los requisitos', 'no demuestra que el modelo los usara', 'solo afecta a las instantáneas capturadas después'],
+    ['nl', 'eerste geschikte Objective-planningsstap', 'Dit toont niet aan dat het model ze heeft gebruikt', 'heeft alleen effect op snapshots die daarna worden vastgelegd'],
+    ['zh', '首个符合条件的目标规划步骤', '这不代表模型实际使用了它们', '撤销授权只影响此后创建的快照'],
+  ] as const)('explains capture timing, evidence limits and revocation in %s', (lang, captureText, savedText, revokeText) => {
     const notCaptured = renderToStaticMarkup(<SessionObjectivePersonaMemoryDisclosureView state={{ kind: 'not_captured', sessionId: 's' }} lang={lang} onRetry={vi.fn()} />)
     const saved = renderToStaticMarkup(<SessionObjectivePersonaMemoryDisclosureView state={{ ...captured, sessionId: 's' }} lang={lang} onRetry={vi.fn()} />)
     expect(notCaptured).toContain(captureText)
     expect(saved).toContain(savedText)
+    expect(saved).toContain(revokeText)
   })
 })

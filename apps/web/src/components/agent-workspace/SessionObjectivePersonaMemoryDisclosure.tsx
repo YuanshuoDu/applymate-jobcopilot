@@ -18,31 +18,37 @@ const messages: Record<Lang, Record<string, string>> = {
   en: { title: 'Saved planning context', loading: 'Checking this Session’s saved context…', notFound: 'This Session is not available.',
     notCaptured: 'No snapshot has been captured. The first eligible Objective planning step captures one using the consent in effect then. Consent changes can affect this Session until its snapshot is captured.',
     capturedAt: 'Snapshot captured', empty: 'This snapshot contains no confirmed Persona facts.', saved: 'These facts were saved as planning context. This does not show whether the model used them or whether they affected a decision.',
+    revocation: 'Revocation affects only snapshots captured afterward. It cannot remove this Session’s snapshot or recall content already sent to a model provider.',
     category: 'Category', source: 'Source', updated: 'Fact recorded', overflowFact: 'No snapshot was saved because the confirmed fact limit was exceeded.', overflowBytes: 'No snapshot was saved because the snapshot size limit was exceeded.',
     unavailable: 'The saved context could not be verified. No facts are shown.', refresh: 'Refresh' },
   de: { title: 'Gespeicherter Planungskontext', loading: 'Gespeicherter Kontext dieser Session wird geprüft…', notFound: 'Diese Session ist nicht verfügbar.',
     notCaptured: 'Es wurde noch kein Snapshot erstellt. Der erste geeignete Objective-Planungsschritt erstellt ihn anhand der dann geltenden Zustimmung. Änderungen der Zustimmung können diese Session bis zur Erfassung beeinflussen.',
     capturedAt: 'Snapshot erstellt', empty: 'Dieser Snapshot enthält keine bestätigten Persona-Fakten.', saved: 'Diese Fakten wurden als Planungskontext gespeichert. Daraus geht nicht hervor, ob das Modell sie verwendet oder ob sie eine Entscheidung beeinflusst haben.',
+    revocation: 'Ein Widerruf wirkt sich nur auf später erstellte Snapshots aus. Er kann diesen Session-Snapshot nicht entfernen und bereits an einen Modellanbieter gesendete Inhalte nicht zurückholen.',
     category: 'Kategorie', source: 'Quelle', updated: 'Fakt erfasst', overflowFact: 'Es wurde kein Snapshot gespeichert, weil die Höchstzahl bestätigter Fakten überschritten wurde.', overflowBytes: 'Es wurde kein Snapshot gespeichert, weil die Größenbegrenzung überschritten wurde.',
     unavailable: 'Der gespeicherte Kontext konnte nicht verifiziert werden. Es werden keine Fakten angezeigt.', refresh: 'Aktualisieren' },
   fr: { title: 'Contexte de planification enregistré', loading: 'Vérification du contexte enregistré dans cette session…', notFound: 'Cette session n’est pas disponible.',
     notCaptured: 'Aucun instantané n’a encore été créé. La première étape admissible de planification d’objectif en crée un selon les autorisations en vigueur à ce moment-là. Les changements d’autorisation peuvent affecter cette session avant sa capture.',
     capturedAt: 'Instantané créé', empty: 'Cet instantané ne contient aucun fait Persona confirmé.', saved: 'Ces faits ont été enregistrés comme contexte de planification. Cela ne prouve pas que le modèle les a utilisés ni qu’ils ont influencé une décision.',
+    revocation: 'Le retrait du consentement ne concerne que les instantanés créés ensuite. Il ne peut pas supprimer l’instantané de cette session ni rappeler le contenu déjà envoyé à un fournisseur de modèles.',
     category: 'Catégorie', source: 'Source', updated: 'Fait enregistré', overflowFact: 'Aucun instantané n’a été enregistré car la limite de faits confirmés a été dépassée.', overflowBytes: 'Aucun instantané n’a été enregistré car la limite de taille a été dépassée.',
     unavailable: 'Le contexte enregistré n’a pas pu être vérifié. Aucun fait n’est affiché.', refresh: 'Actualiser' },
   es: { title: 'Contexto de planificación guardado', loading: 'Comprobando el contexto guardado de esta sesión…', notFound: 'Esta sesión no está disponible.',
     notCaptured: 'Aún no se ha capturado ninguna instantánea. El primer paso de planificación de objetivos que cumpla los requisitos la captura según el consentimiento vigente en ese momento. Los cambios de consentimiento pueden afectar a esta sesión hasta la captura.',
     capturedAt: 'Instantánea capturada', empty: 'Esta instantánea no contiene datos Persona confirmados.', saved: 'Estos datos se guardaron como contexto de planificación. Esto no demuestra que el modelo los usara ni que influyeran en una decisión.',
+    revocation: 'La revocación solo afecta a las instantáneas capturadas después. No puede eliminar la instantánea de esta sesión ni retirar contenido ya enviado a un proveedor de modelos.',
     category: 'Categoría', source: 'Origen', updated: 'Dato registrado', overflowFact: 'No se guardó ninguna instantánea porque se superó el límite de datos confirmados.', overflowBytes: 'No se guardó ninguna instantánea porque se superó el límite de tamaño.',
     unavailable: 'No se pudo verificar el contexto guardado. No se muestran datos.', refresh: 'Actualizar' },
   nl: { title: 'Opgeslagen planningscontext', loading: 'Opgeslagen context van deze Session controleren…', notFound: 'Deze Session is niet beschikbaar.',
     notCaptured: 'Er is nog geen snapshot vastgelegd. De eerste geschikte Objective-planningsstap legt er een vast met de toestemming die dan geldt. Toestemmingswijzigingen kunnen deze Session beïnvloeden totdat de snapshot is vastgelegd.',
     capturedAt: 'Snapshot vastgelegd', empty: 'Deze snapshot bevat geen bevestigde Persona-feiten.', saved: 'Deze feiten zijn opgeslagen als planningscontext. Dit toont niet aan dat het model ze heeft gebruikt of dat ze een beslissing hebben beïnvloed.',
+    revocation: 'Intrekken heeft alleen effect op snapshots die daarna worden vastgelegd. Het verwijdert deze Session-snapshot niet en kan inhoud die al naar een modelprovider is gestuurd niet terughalen.',
     category: 'Categorie', source: 'Bron', updated: 'Feit vastgelegd', overflowFact: 'Er is geen snapshot opgeslagen omdat de limiet voor bevestigde feiten is overschreden.', overflowBytes: 'Er is geen snapshot opgeslagen omdat de groottelimiet is overschreden.',
     unavailable: 'De opgeslagen context kon niet worden geverifieerd. Er worden geen feiten getoond.', refresh: 'Vernieuwen' },
   zh: { title: '本 Session 保存的规划上下文', loading: '正在核验此 Session 保存的上下文…', notFound: '此 Session 不可用。',
     notCaptured: '尚未创建快照。首个符合条件的目标规划步骤会按当时生效的授权创建快照。在快照创建前，授权变化可能影响此 Session。',
     capturedAt: '快照创建时间', empty: '此快照未保存任何已确认的 Persona 事实。', saved: '这些事实已保存为规划上下文。这不代表模型实际使用了它们，也不证明它们影响了某项决定。',
+    revocation: '撤销授权只影响此后创建的快照，无法删除此 Session 已保存的快照，也无法收回已发送给模型服务商的内容。',
     category: '类别', source: '来源', updated: '事实记录时间', overflowFact: '已确认事实数量超出上限，未保存快照。', overflowBytes: '快照内容超出大小上限，未保存快照。',
     unavailable: '无法核验已保存的上下文，因此不显示事实。', refresh: '刷新' },
 }
@@ -107,6 +113,7 @@ export function SessionObjectivePersonaMemoryDisclosureView({ state, lang, onRet
       <summary style={summaryStyle}>{msg(lang, 'title')}</summary>
       {state.kind === 'captured' ? <div>
         {capturedAt(state, lang)}
+        <p>{msg(lang, 'revocation')}</p>
         {state.facts.length === 0 ? <p>{msg(lang, 'empty')}</p> : <>
           <p>{msg(lang, 'saved')}</p>
           <ul>{state.facts.map((fact, index) => <li key={`${fact.key}:${index}`} style={factStyle}>
