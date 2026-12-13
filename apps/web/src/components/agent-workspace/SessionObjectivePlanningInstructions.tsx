@@ -5,8 +5,10 @@ import type { Lang } from '@/lib/i18n'
 import { useI18n } from '@/lib/i18n'
 import { personaObjectivePlanningInstructionMessage as message, type PersonaObjectivePlanningInstructionMessageKey } from '@/lib/persona-objective-planning-messages'
 
-type Source = Readonly<{ inputId: string; turnId: string; delivery: 'steer' | 'follow_up'; text: string; acceptedSequence: string; createdAt: string }>
-type Instruction = Readonly<{ id: string; sourceInputId: string; sourceSessionId: string; sourceText: string | null; text: string; enabled: boolean; version: string; createdAt: string; updatedAt: string }>
+type SourceBase = Readonly<{ sourceId: string; turnId: string; text: string; acceptedSequence: string; createdAt: string }>
+type Source = (SourceBase & Readonly<{ sourceKind: 'agent_input'; delivery: 'steer' | 'follow_up' }>)
+  | (SourceBase & Readonly<{ sourceKind: 'task_mailbox'; taskId: string; attempt: number; delivery: 'follow_up' }>)
+type Instruction = Readonly<{ id: string; sourceKind: Source['sourceKind']; sourceId: string; sourceSessionId: string; sourceText: string | null; text: string; enabled: boolean; version: string; createdAt: string; updatedAt: string }>
 type Snapshot = Readonly<{ sources: readonly Source[]; instructions: readonly Instruction[] }>
 type Phase = 'loading' | 'ready' | 'unavailable'
 type Feedback = 'loadInstructionsFailed' | 'saveInstructionFailed' | 'instructionUncertain' | 'instructionConflict' | 'instructionCapacityExceeded' | 'sourceUnavailable' | 'instructionSaved' | 'instructionUpdated' | 'instructionRevoked'
@@ -23,23 +25,28 @@ const instructionText = (value: unknown): value is string => text(value, MAX_INS
   && new TextEncoder().encode(value).length <= MAX_INSTRUCTION_BYTES
 const id = (value: unknown): value is string => typeof value === 'string' && value.trim() === value && value.length > 0 && value.length <= 128
 
-function exact(value: Record<string, unknown>, keys: readonly string[]): boolean {
-  return Object.keys(value).length === keys.length && keys.every(key => Object.prototype.hasOwnProperty.call(value, key))
-}
+function exact(value: Record<string, unknown>, keys: readonly string[]): boolean { return Object.keys(value).length === keys.length && keys.every(key => Object.prototype.hasOwnProperty.call(value, key)) }
 
+const sourceKey = (source: Pick<Instruction, 'sourceKind' | 'sourceId'>) => JSON.stringify([source.sourceKind, source.sourceId])
 function parseSource(value: unknown): Source | null {
-  if (!record(value) || !exact(value, ['inputId', 'turnId', 'delivery', 'text', 'acceptedSequence', 'createdAt'])
-    || !id(value.inputId) || !id(value.turnId) || (value.delivery !== 'steer' && value.delivery !== 'follow_up')
-    || !text(value.text, MAX_SOURCE_TEXT) || typeof value.acceptedSequence !== 'string' || !/^\d+$/.test(value.acceptedSequence) || !iso(value.createdAt)) return null
-  return { inputId: value.inputId, turnId: value.turnId, delivery: value.delivery, text: value.text, acceptedSequence: value.acceptedSequence, createdAt: value.createdAt }
+  if (!record(value) || !id(value.sourceId) || !id(value.turnId) || !text(value.text, MAX_SOURCE_TEXT)
+    || typeof value.acceptedSequence !== 'string' || !/^\d+$/.test(value.acceptedSequence) || !iso(value.createdAt)) return null
+  const base = { sourceId: value.sourceId, turnId: value.turnId, text: value.text, acceptedSequence: value.acceptedSequence, createdAt: value.createdAt }
+  if (value.sourceKind === 'agent_input' && exact(value, ['sourceKind', 'sourceId', 'turnId', 'delivery', 'text', 'acceptedSequence', 'createdAt'])
+    && (value.delivery === 'steer' || value.delivery === 'follow_up')) return { ...base, sourceKind: 'agent_input', delivery: value.delivery }
+  if (value.sourceKind === 'task_mailbox' && exact(value, ['sourceKind', 'sourceId', 'turnId', 'taskId', 'attempt', 'delivery', 'text', 'acceptedSequence', 'createdAt'])
+    && id(value.taskId) && typeof value.attempt === 'number' && Number.isSafeInteger(value.attempt) && value.attempt >= 1 && value.delivery === 'follow_up') {
+    return { ...base, sourceKind: 'task_mailbox', taskId: value.taskId, attempt: Number(value.attempt), delivery: 'follow_up' }
+  }
+  return null
 }
 
 function parseInstruction(value: unknown): Instruction | null {
-  if (!record(value) || !exact(value, ['id', 'sourceInputId', 'sourceSessionId', 'sourceText', 'text', 'enabled', 'version', 'createdAt', 'updatedAt'])
-    || !id(value.id) || !id(value.sourceInputId) || !id(value.sourceSessionId)
+  if (!record(value) || !exact(value, ['id', 'sourceKind', 'sourceId', 'sourceSessionId', 'sourceText', 'text', 'enabled', 'version', 'createdAt', 'updatedAt'])
+    || !id(value.id) || (value.sourceKind !== 'agent_input' && value.sourceKind !== 'task_mailbox') || !id(value.sourceId) || !id(value.sourceSessionId)
     || (value.sourceText !== null && !text(value.sourceText, MAX_SOURCE_TEXT)) || !instructionText(value.text) || typeof value.enabled !== 'boolean'
     || !iso(value.version) || !iso(value.createdAt) || !iso(value.updatedAt)) return null
-  return { id: value.id, sourceInputId: value.sourceInputId, sourceSessionId: value.sourceSessionId,
+  return { id: value.id, sourceKind: value.sourceKind, sourceId: value.sourceId, sourceSessionId: value.sourceSessionId,
     sourceText: value.sourceText, text: value.text, enabled: value.enabled, version: value.version,
     createdAt: value.createdAt, updatedAt: value.updatedAt }
 }
@@ -50,12 +57,12 @@ export function parseSessionObjectivePlanningInstructions(value: unknown, select
   const sources = value.sources.map(parseSource), instructions = value.instructions.map(parseInstruction)
   if (sources.some(item => item === null) || instructions.some(item => item === null)) return null
   const parsedSources = sources as Source[], parsedInstructions = instructions as Instruction[]
-  if (new Set(parsedSources.map(item => item.inputId)).size !== parsedSources.length
+  if (new Set(parsedSources.map(sourceKey)).size !== parsedSources.length
     || new Set(parsedInstructions.map(item => item.id)).size !== parsedInstructions.length
-    || new Set(parsedInstructions.map(item => item.sourceInputId)).size !== parsedInstructions.length) return null
+    || new Set(parsedInstructions.map(sourceKey)).size !== parsedInstructions.length) return null
   if (selectedSessionId && parsedInstructions.some(instruction => {
     if (instruction.sourceSessionId !== selectedSessionId) return false
-    const source = parsedSources.find(item => item.inputId === instruction.sourceInputId)
+    const source = parsedSources.find(item => sourceKey(item) === sourceKey(instruction))
     return source !== undefined && source.text !== instruction.sourceText
   })) return null
   return { sources: parsedSources, instructions: parsedInstructions }
@@ -90,7 +97,7 @@ export function SessionObjectivePlanningInstructions({ sessionId }: { sessionId:
   const [phase, setPhase] = useState<Phase>('loading')
   const [busy, setBusy] = useState(false)
   const [feedback, setFeedback] = useState<Feedback | null>(null)
-  const [sourceId, setSourceId] = useState('')
+  const [sourceSelector, setSourceSelector] = useState('')
   const [draft, setDraft] = useState('')
   const [confirmed, setConfirmed] = useState(false)
   const [editingId, setEditingId] = useState<string | null>(null)
@@ -98,12 +105,12 @@ export function SessionObjectivePlanningInstructions({ sessionId }: { sessionId:
   const [editConfirmed, setEditConfirmed] = useState(false)
   const [revokeId, setRevokeId] = useState<string | null>(null)
   const [attempt, setAttempt] = useState(0)
-  const pendingSave = useRef<{ sourceInputId: string; text: string; requestId: string } | null>(null)
+  const pendingSave = useRef<{ sourceKind: Source['sourceKind']; sourceId: string; text: string; requestId: string } | null>(null)
 
   useEffect(() => {
     if (!sessionId) { fence.cancel(); setSnapshot(null); setSnapshotSessionId(null); setPhase('loading'); return }
     const ticket = fence.begin(sessionId)
-    setSnapshot(null); setSnapshotSessionId(sessionId); setPhase('loading'); setFeedback(null); setSourceId(''); setDraft(''); setConfirmed(false)
+    setSnapshot(null); setSnapshotSessionId(sessionId); setPhase('loading'); setFeedback(null); setSourceSelector(''); setDraft(''); setConfirmed(false)
     setEditingId(null); setEditText(''); setEditConfirmed(false); setRevokeId(null); setBusy(false); pendingSave.current = null
     void readSnapshot(sessionId).then(value => {
       if (!fence.isCurrent(ticket, sessionId)) return
@@ -140,7 +147,7 @@ export function SessionObjectivePlanningInstructions({ sessionId }: { sessionId:
     if (!fence.isCurrent(ticket, sessionId)) return false
     const confirmedState = current !== null && expected(current)
     if (confirmedState) setFeedback(success)
-    else if (errorCode === 'planning_instruction_source_invalid') { pendingSave.current = null; setSourceId(''); setDraft(''); setConfirmed(false); setFeedback('sourceUnavailable') }
+    else if (errorCode === 'planning_instruction_source_invalid') { pendingSave.current = null; setSourceSelector(''); setDraft(''); setConfirmed(false); setFeedback('sourceUnavailable') }
     else if (errorCode === 'planning_instruction_capacity_exceeded') setFeedback('instructionCapacityExceeded')
     else if (errorCode === 'planning_instruction_source_conflict' || errorCode === 'planning_instruction_stale' || response?.status === 409 || response?.status === 404) {
       pendingSave.current = null; setEditingId(null); setEditText(''); setEditConfirmed(false); setRevokeId(null); setFeedback('instructionConflict')
@@ -159,20 +166,20 @@ export function SessionObjectivePlanningInstructions({ sessionId }: { sessionId:
   const visibleFeedback = snapshotSessionId === sessionId ? feedback : null
   const feedbackRole = visibleFeedback === 'instructionSaved' || visibleFeedback === 'instructionUpdated' || visibleFeedback === 'instructionRevoked' ? 'status' : 'alert'
   const ready = visiblePhase === 'ready' && currentSnapshot !== null && !busy
-  const usedSources = new Set((currentSnapshot?.instructions ?? []).filter(item => item.enabled).map(item => item.sourceInputId))
-  const selectedSource = currentSnapshot?.sources.find(source => source.inputId === sourceId) ?? null
+  const usedSources = new Set((currentSnapshot?.instructions ?? []).filter(item => item.enabled).map(sourceKey))
+  const selectedSource = currentSnapshot?.sources.find(source => sourceKey(source) === sourceSelector) ?? null
 
   async function saveNew() {
     const finalText = draft.trim()
     if (!selectedSource || !confirmed || !finalText || finalText.length > MAX_INSTRUCTION_BYTES
-      || new TextEncoder().encode(finalText).length > MAX_INSTRUCTION_BYTES || usedSources.has(selectedSource.inputId)) return
-    const sourceInputId = selectedSource.inputId
-    if (!pendingSave.current || pendingSave.current.sourceInputId !== sourceInputId || pendingSave.current.text !== finalText) {
-      pendingSave.current = { sourceInputId, text: finalText, requestId: crypto.randomUUID() }
+      || new TextEncoder().encode(finalText).length > MAX_INSTRUCTION_BYTES || usedSources.has(sourceKey(selectedSource))) return
+    const { sourceKind, sourceId } = selectedSource
+    if (!pendingSave.current || pendingSave.current.sourceKind !== sourceKind || pendingSave.current.sourceId !== sourceId || pendingSave.current.text !== finalText) {
+      pendingSave.current = { sourceKind, sourceId, text: finalText, requestId: crypto.randomUUID() }
     }
     const requestId = pendingSave.current.requestId
-    const saved = await mutate('POST', { sourceInputId, text: finalText, requestId }, value => value.instructions.some(item => item.sourceInputId === sourceInputId && item.text === finalText && item.enabled), 'instructionSaved')
-    if (saved) { pendingSave.current = null; setSourceId(''); setDraft(''); setConfirmed(false) }
+    const saved = await mutate('POST', { sourceKind, sourceId, text: finalText, requestId }, value => value.instructions.some(item => item.sourceKind === sourceKind && item.sourceId === sourceId && item.text === finalText && item.enabled), 'instructionSaved')
+    if (saved) { pendingSave.current = null; setSourceSelector(''); setDraft(''); setConfirmed(false) }
   }
 
   async function saveEdit(instruction: Instruction) {
@@ -198,24 +205,24 @@ export function SessionObjectivePlanningInstructions({ sessionId }: { sessionId:
       {currentSnapshot && <>
         {currentSnapshot.sources.length === 0 && <p>{copy('noSources')}</p>}
         {currentSnapshot.sources.length > 0 && <div style={cardStyle}>
-          <label>{copy('sourceChoice')}<select value={sourceId} disabled={!ready} onChange={event => {
-            const source = currentSnapshot.sources.find(item => item.inputId === event.target.value) ?? null
-            setSourceId(source?.inputId ?? ''); setDraft(source?.text ?? ''); setConfirmed(false); pendingSave.current = null
+          <label>{copy('sourceChoice')}<select value={sourceSelector} disabled={!ready} onChange={event => {
+            const source = currentSnapshot.sources.find(item => sourceKey(item) === event.target.value) ?? null
+            setSourceSelector(source ? sourceKey(source) : ''); setDraft(source?.text ?? ''); setConfirmed(false); pendingSave.current = null
           }} style={fieldStyle}>
-            <option value="">—</option>{currentSnapshot.sources.map(source => <option key={source.inputId} value={source.inputId} disabled={usedSources.has(source.inputId)}>
-              {copy(source.delivery === 'steer' ? 'sourceSteer' : 'sourceFollowUp')} · {new Date(source.createdAt).toLocaleString(lang)}{usedSources.has(source.inputId) ? ` · ${copy('sourceAlreadySaved')}` : ''}
-            </option>)}
+            <option value="">—</option>{currentSnapshot.sources.map(source => { const key = sourceKey(source); return <option key={key} value={key} disabled={usedSources.has(key)}>
+              {source.sourceKind === 'task_mailbox' ? `${copy('sourceMailbox')} · ${source.taskId} · ${copy('sourceAttempt')} ${source.attempt}` : copy(source.delivery === 'steer' ? 'sourceSteer' : 'sourceFollowUp')} · {new Date(source.createdAt).toLocaleString(lang)}{usedSources.has(key) ? ` · ${copy('sourceAlreadySaved')}` : ''}
+            </option>})}
           </select></label>
           {selectedSource && <>
             <label>{copy('sourceMessage')}<div style={sourceStyle}>{selectedSource.text}</div></label>
             <label>{copy('instructionText')}<textarea value={draft} disabled={!ready} onChange={event => { setDraft(event.target.value); setConfirmed(false); pendingSave.current = null }} rows={4} maxLength={MAX_INSTRUCTION_BYTES} style={fieldStyle} /></label>
             <label style={checkStyle}><input type="checkbox" checked={confirmed} disabled={!ready} onChange={event => setConfirmed(event.target.checked)} />{copy('saveConfirmation')}</label>
-            <button type="button" disabled={!ready || usedSources.has(selectedSource.inputId) || !confirmed || !draft.trim() || draft.trim().length > MAX_INSTRUCTION_BYTES || new TextEncoder().encode(draft.trim()).length > MAX_INSTRUCTION_BYTES} onClick={() => { void saveNew() }}>{copy('confirmSave')}</button>
+            <button type="button" disabled={!ready || usedSources.has(sourceKey(selectedSource)) || !confirmed || !draft.trim() || draft.trim().length > MAX_INSTRUCTION_BYTES || new TextEncoder().encode(draft.trim()).length > MAX_INSTRUCTION_BYTES} onClick={() => { void saveNew() }}>{copy('confirmSave')}</button>
           </>}
         </div>}
         <h4>{copy('savedText')}</h4>
         {currentSnapshot.instructions.length === 0 ? <p>{copy('noInstructions')}</p> : currentSnapshot.instructions.map(instruction => <article key={instruction.id} style={cardStyle}>
-          <div><strong>{copy('savedFrom')}{instruction.sourceSessionId === sessionId ? '' : ` · ${copy('sourceOtherSession')}`}:</strong><div style={sourceStyle}>{instruction.sourceText ?? copy('sourceUnavailableText')}</div></div>
+          <div><strong>{copy('savedFrom')}{instruction.sourceKind === 'task_mailbox' ? ` · ${copy('sourceMailbox')}` : ''}{instruction.sourceSessionId === sessionId ? '' : ` · ${copy('sourceOtherSession')}`}:</strong><div style={sourceStyle}>{instruction.sourceText ?? copy('sourceUnavailableText')}</div></div>
           <div style={{ marginTop: 6 }}><strong>{copy('savedText')}:</strong>{editingId === instruction.id
             ? <textarea aria-label={copy('instructionText')} value={editText} disabled={!ready} onChange={event => { setEditText(event.target.value); setEditConfirmed(false) }} rows={3} maxLength={MAX_INSTRUCTION_BYTES} style={fieldStyle} />
             : <div style={sourceStyle}>{instruction.text}</div>}</div>
@@ -237,9 +244,6 @@ export function SessionObjectivePlanningInstructions({ sessionId }: { sessionId:
   </section>
 }
 
-const sectionStyle: React.CSSProperties = { margin: '8px 10px', padding: 8, border: '1px solid var(--border)', borderRadius: 8, color: 'var(--text)', fontSize: 11 }
-const summaryStyle: React.CSSProperties = { cursor: 'pointer', fontWeight: 700 }
-const cardStyle: React.CSSProperties = { display: 'grid', gap: 7, margin: '8px 0', padding: 8, border: '1px solid var(--border)', borderRadius: 7 }
-const fieldStyle: React.CSSProperties = { display: 'block', boxSizing: 'border-box', width: '100%', marginTop: 4, padding: 6, border: '1px solid var(--border)', borderRadius: 5, background: 'var(--bg)', color: 'var(--text)', font: 'inherit' }
-const sourceStyle: React.CSSProperties = { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', maxHeight: 140, overflowY: 'auto', marginTop: 4, padding: 6, background: 'var(--bg)', borderRadius: 5 }
+const sectionStyle: React.CSSProperties = { margin: '8px 10px', padding: 8, border: '1px solid var(--border)', borderRadius: 8, color: 'var(--text)', fontSize: 11 }, summaryStyle: React.CSSProperties = { cursor: 'pointer', fontWeight: 700 }, cardStyle: React.CSSProperties = { display: 'grid', gap: 7, margin: '8px 0', padding: 8, border: '1px solid var(--border)', borderRadius: 7 }
+const fieldStyle: React.CSSProperties = { display: 'block', boxSizing: 'border-box', width: '100%', marginTop: 4, padding: 6, border: '1px solid var(--border)', borderRadius: 5, background: 'var(--bg)', color: 'var(--text)', font: 'inherit' }, sourceStyle: React.CSSProperties = { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', maxHeight: 140, overflowY: 'auto', marginTop: 4, padding: 6, background: 'var(--bg)', borderRadius: 5 }
 const checkStyle: React.CSSProperties = { display: 'flex', alignItems: 'flex-start', gap: 5 }
