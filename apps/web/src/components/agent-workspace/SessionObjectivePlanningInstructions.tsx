@@ -44,7 +44,7 @@ function parseInstruction(value: unknown): Instruction | null {
     createdAt: value.createdAt, updatedAt: value.updatedAt }
 }
 
-export function parseSessionObjectivePlanningInstructions(value: unknown): Snapshot | null {
+export function parseSessionObjectivePlanningInstructions(value: unknown, selectedSessionId?: string): Snapshot | null {
   if (!record(value) || !exact(value, ['sources', 'instructions']) || !Array.isArray(value.sources) || !Array.isArray(value.instructions)
     || value.sources.length > MAX_SOURCES || value.instructions.length > MAX_INSTRUCTIONS) return null
   const sources = value.sources.map(parseSource), instructions = value.instructions.map(parseInstruction)
@@ -53,6 +53,11 @@ export function parseSessionObjectivePlanningInstructions(value: unknown): Snaps
   if (new Set(parsedSources.map(item => item.inputId)).size !== parsedSources.length
     || new Set(parsedInstructions.map(item => item.id)).size !== parsedInstructions.length
     || new Set(parsedInstructions.map(item => item.sourceInputId)).size !== parsedInstructions.length) return null
+  if (selectedSessionId && parsedInstructions.some(instruction => {
+    if (instruction.sourceSessionId !== selectedSessionId) return false
+    const source = parsedSources.find(item => item.inputId === instruction.sourceInputId)
+    return source !== undefined && source.text !== instruction.sourceText
+  })) return null
   return { sources: parsedSources, instructions: parsedInstructions }
 }
 
@@ -68,7 +73,7 @@ export function createSessionObjectivePlanningInstructionsFence() {
 
 async function readSnapshot(sessionId: string): Promise<Snapshot> {
   const response = await fetch(endpoint(sessionId), { cache: 'no-store' })
-  const parsed = parseSessionObjectivePlanningInstructions(await response.json().catch(() => null))
+  const parsed = parseSessionObjectivePlanningInstructions(await response.json().catch(() => null), sessionId)
   if (response.status !== 200 || !parsed) throw new Error('invalid planning instruction read')
   return parsed
 }

@@ -92,6 +92,8 @@ describe('SessionObjectivePlanningInstructions', () => {
   it('accepts only closed, bounded source and instruction projections', () => {
     expect(parseSessionObjectivePlanningInstructions(snapshot([]))).toEqual({ sources: [source], instructions: [] })
     expect(parseSessionObjectivePlanningInstructions(snapshot([instruction]))?.instructions[0]).toMatchObject({ text: instruction.text })
+    expect(parseSessionObjectivePlanningInstructions(snapshot([instruction]), 'session_1')).not.toBeNull()
+    expect(parseSessionObjectivePlanningInstructions(snapshot([{ ...instruction, sourceText: 'different source' }]), 'session_1')).toBeNull()
     expect(parseSessionObjectivePlanningInstructions({ ...snapshot(), sources: [{ ...source, delivery: 'assistant' }] })).toBeNull()
     expect(parseSessionObjectivePlanningInstructions({ ...snapshot(), sources: [{ ...source, modelSuggestion: true }] })).toBeNull()
     expect(parseSessionObjectivePlanningInstructions(snapshot([{ ...instruction, text: '😀'.repeat(600) }]))).toBeNull()
