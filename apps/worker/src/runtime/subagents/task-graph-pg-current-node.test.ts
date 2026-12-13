@@ -1,8 +1,15 @@
 import { Buffer } from "node:buffer"
 import { describe, expect, it } from "vitest"
+import { PolicyEngine } from "../policy/engine.js"
 import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION } from "../planning/task-graph-verification.js"
+import { createJobsDiscoverTool, type JobDiscoveryExecutionFence } from "../tools/job-discover-tool.js"
+import type { JobDiscoveryClient } from "../tools/job-discovery-client.js"
+import { InMemoryToolLifecycleSink, ToolLifecycle } from "../tools/lifecycle.js"
+import { ToolRegistry } from "../tools/registry.js"
+import { ToolRouter } from "../tools/router.js"
+import type { RuntimeToolDefinition } from "../tools/types.js"
 import { ROLE_RESULT_SCHEMA } from "./role-results.js"
-import { DISCOVERY_ATTEMPT_HEALTH_SCHEMA_VERSION } from "./child-discovery-attempt.js"
+import { createChildDiscoveryAttemptCollector, DISCOVERY_ATTEMPT_HEALTH_SCHEMA_VERSION } from "./child-discovery-attempt.js"
 import { DISCOVERY_QUERY_FOOTPRINT_SCHEMA_VERSION } from "./child-discovery-query-footprint.js"
 import { DISCOVERY_RECOVERY_SCHEMA_VERSION } from "./task-graph-discovery-recovery-contract.js"
 import { parseTaskGraphRepairReceipt, parseTaskGraphVerificationReport, TASK_GRAPH_REPAIR_RECEIPT_SCHEMA_VERSION } from "./task-graph-command-port.js"
@@ -115,25 +122,50 @@ function loaded(options: FixtureOptions = {}): LoadedGraph {
     state, tasks: new Map([[taskId, task]]), discoveryTurnEligibility: options.turn ?? "ordinary" }
 }
 
-function loadedRepair(): LoadedGraph {
-  const repairOf = { graphRootTaskId: "root-1", nodeKey: "target", taskId: "target-task", criterionIds: ["candidate-count"] }
+type RepairFixtureOptions = Partial<{
+  attemptCount: number
+  includeAttempt: boolean
+  discoveryAttempt: unknown
+  includeRecovery: boolean
+  discoveryRecovery: unknown
+  report: unknown
+  includeReceipt: boolean
+  receipt: unknown
+  repairRootTaskId: string
+  repairTargetNodeKey: string
+  repairTargetTaskId: string
+  repairCriterionIds: readonly string[]
+  taskRole: string
+  taskType: string
+  extraResult: Readonly<Record<string, unknown>>
+}>
+
+function loadedRepair(options: RepairFixtureOptions = {}): LoadedGraph {
+  const repairOf = { graphRootTaskId: options.repairRootTaskId ?? "root-1", nodeKey: options.repairTargetNodeKey ?? "target",
+    taskId: options.repairTargetTaskId ?? "target-task", criterionIds: [...(options.repairCriterionIds ?? ["candidate-count"])] }
   const snapshot = parseTaskGraphSnapshot({ schemaVersion: TASK_GRAPH_SNAPSHOT_VERSION, nodes: [
     { key: "target", templateId: "scout", goal: "Find candidates", successCriteria: ["Return candidates"], dependsOn: [], depth: 1,
       taskId: "target-task", verification, verificationDisposition: "typed", registeredScoutEnvelope: scoutEnvelope },
     { key: "repair", templateId: "scout", goal: "Repair candidate discovery", successCriteria: ["Return candidates"], dependsOn: [], depth: 1,
       taskId: "repair-task", verification, verificationDisposition: "typed", repairOf, registeredScoutEnvelope: scoutEnvelope },
   ] })
-  const repairReceipt = {
-    schemaVersion: TASK_GRAPH_REPAIR_RECEIPT_SCHEMA_VERSION, graphRootTaskId: "root-1", targetNodeKey: "target", targetTaskId: "target-task",
-    criterionIds: ["candidate-count"], repairNodeKey: "repair", repairTaskId: "repair-task", verifierVersion: TASK_GRAPH_VERIFIER_VERSION,
-    evidenceDigest: report.evidenceDigest,
+  const repairReport = Object.hasOwn(options, "report") ? options.report : report
+  const repairReceipt = Object.hasOwn(options, "receipt") ? options.receipt : {
+    schemaVersion: TASK_GRAPH_REPAIR_RECEIPT_SCHEMA_VERSION, graphRootTaskId: repairOf.graphRootTaskId,
+    targetNodeKey: repairOf.nodeKey, targetTaskId: repairOf.taskId, criterionIds: repairOf.criterionIds,
+    repairNodeKey: "repair", repairTaskId: "repair-task", verifierVersion: TASK_GRAPH_VERIFIER_VERSION, evidenceDigest: report.evidenceDigest,
   }
   const target: GraphTaskRow = { id: "target-task", status: "failed", role: "scout", taskType: "job_discovery",
     expectedOutputSchema: TASK_GRAPH_TEMPLATES.scout.expectedOutputSchema, allowedActions: TASK_GRAPH_TEMPLATES.scout.allowedActions,
     attemptCount: 1, failureReason: null, result: { status: "failed", taskGraphVerificationReport: failedReport } }
-  const repair: GraphTaskRow = { id: "repair-task", status: "completed", role: "scout", taskType: "job_discovery",
+  const attemptCount = options.attemptCount ?? 2
+  const repair: GraphTaskRow = { id: "repair-task", status: "completed", role: options.taskRole ?? "scout", taskType: options.taskType ?? "job_discovery",
     expectedOutputSchema: TASK_GRAPH_TEMPLATES.scout.expectedOutputSchema, allowedActions: TASK_GRAPH_TEMPLATES.scout.allowedActions,
-    attemptCount: 2, failureReason: null, result: { ...canonicalScoutEnvelope, taskGraphVerificationReport: report, taskGraphRepairReceipt: repairReceipt } }
+    contextIsObject: true, hasPrivateSelectionContext: false,
+    attemptCount, failureReason: null, result: { ...canonicalScoutEnvelope, ...options.extraResult, taskGraphVerificationReport: repairReport,
+      ...(options.includeReceipt === false ? {} : { taskGraphRepairReceipt: repairReceipt }),
+      ...(options.includeAttempt ? { discoveryAttempt: Object.hasOwn(options, "discoveryAttempt") ? options.discoveryAttempt : attemptSidecar(attemptCount) } : {}),
+      ...(options.includeRecovery ? { discoveryRecovery: Object.hasOwn(options, "discoveryRecovery") ? options.discoveryRecovery : recovery } : {}) } }
   const tasks = new Map([[target.id, target], [repair.id, repair]])
   const state = taskGraphState(snapshot, 2, new Map([...tasks].map(([id, task]) => [id, { status: task.status, failureReason: task.failureReason }])), [])
   return { rootTaskId: "root-1", snapshot, item: { id: "task_graph:root-1", revision: 2, content: snapshot, createdAt: new Date(0) }, state, tasks }
@@ -258,6 +290,113 @@ describe("current TaskGraph query footprint projection", () => {
     expect(graph.nodes[1]).toMatchObject({ repairOf: { nodeKey: "target", taskId: "target-task" }, verificationReport: report })
     expect(graph.nodes[1]?.repairReceipt).toMatchObject({ repairTaskId: "repair-task", evidenceDigest: report.evidenceDigest })
     expect(graph.nodes[1]?.resultProjection).toEqual(projectTaskGraphResult("scout", "completed", canonicalScoutEnvelope))
+    expect(graph.nodes[1]).not.toHaveProperty("discoveryAttemptHealth")
+    expect(graph.nodes[1]).not.toHaveProperty("discoveryQueryFootprint")
+  })
+
+  it("projects a repaired Scout with the real current discovery attempt and repair receipt", async () => {
+    const fence = { taskId: "repair-task", rootTaskId: "root-1", sessionId: "session-1", turnId: "turn-1", attemptCount: 2 }
+    const collector = createChildDiscoveryAttemptCollector(fence)
+    const sink = new InMemoryToolLifecycleSink()
+    const lifecycle = new ToolLifecycle({ sink, onDiscoveryAttemptLifecycleEvent: event => collector.observeLifecycleEvent(event) })
+    const discoveryFence: JobDiscoveryExecutionFence = { userId: "user-1", ...fence, role: "scout", leaseOwner: "lease-1" }
+    const client: JobDiscoveryClient = {
+      discover: async request => ({
+        jobs: [{ id: candidateJobId, title: "Software Engineer", company: "Example", location: "Dublin", url: "https://example.test/jobs/1",
+          description: "Synthetic local fixture", fullDescription: "Synthetic local fixture", salary: null, logo: null,
+          source: "greenhouse", evidenceRefs: ["evidence-1"] }],
+        evidence: [{ evidenceId: "evidence-1", jobId: candidateJobId, kind: "source", source: "greenhouse",
+          url: "https://example.test/jobs/1", summary: "Synthetic local fixture" }],
+        nextCursor: null,
+        usage: { ledgerKey: "local-test-ledger", toolName: "jobs.discover", toolVersion: "1", toolCallId: request.toolCallId,
+          sessionId: request.sessionId, turnId: request.turnId, stepId: request.stepId, requests: 1, jobsProcessed: 1,
+          jobsSucceeded: 1, jobsFailed: 0, providerFailures: 0, aiCalls: 0, providers: ["greenhouse"], estimatedCostUsd: 0, durationMs: 1 },
+      }),
+    }
+    const tool = createJobsDiscoverTool({ client, fence: discoveryFence,
+      onEffectiveCriteria: (context, capture) => collector.observeEffectiveCriteria(context, capture) }) as RuntimeToolDefinition
+    const router = new ToolRouter(new ToolRegistry([tool]), lifecycle, new PolicyEngine({ snapshot: { version: "policy.v1", rules: [{
+      id: "test-discovery-write", roles: ["subagent"], tools: ["jobs.discover"], toolVersions: ["1"], risks: ["internal_write"],
+      domains: ["jobs"], requiredCapabilities: ["read"], outcome: "allow", reasonCode: "test_discovery_allowed", reason: "Synthetic local fixture",
+    }] } }))
+    const result = await router.execute({ scope: { userId: "user-1" }, sessionId: fence.sessionId, turnId: fence.turnId,
+      stepId: "repair-step", taskId: fence.taskId, rootTaskId: fence.rootTaskId, actorRole: "subagent", capabilities: ["read"],
+      signal: new AbortController().signal },
+    { id: "repair-discovery-call", toolName: "jobs.discover", toolVersion: "1",
+      input: { targetRoles: ["Software Engineer"], targetLocations: ["Dublin"], source: "greenhouse", pageSize: 10 } })
+    expect(result.status).toBe("completed")
+    expect(sink.events.map(event => event.phase)).toEqual(["started", "completed"])
+    const discoveryAttempt = collector.sidecar()
+    expect(discoveryAttempt).toMatchObject({ attemptCount: fence.attemptCount,
+      health: { attemptedCalls: 1, completedCalls: 1, candidateCount: 1 },
+      queryFootprint: { availability: "available", calls: [{
+        criteria: { targetRoles: ["Software Engineer"], targetLocations: ["Dublin"], source: "greenhouse", pageSize: 10, hasCursor: false },
+        outcome: "completed", requestCount: 1, observedCandidateCount: 1,
+      }] } })
+
+    const graph = currentTaskGraph(loadedRepair({ includeAttempt: true, discoveryAttempt }))
+    const node = graph.nodes[1]!
+
+    expect(node.resultProjection).toEqual(projectTaskGraphResult("scout", "completed", canonicalScoutEnvelope))
+    expect(node).toMatchObject({
+      repairOf: { graphRootTaskId: "root-1", nodeKey: "target", taskId: "target-task", criterionIds: ["candidate-count"] },
+      verificationReport: report,
+      repairReceipt: { graphRootTaskId: "root-1", targetTaskId: "target-task", repairTaskId: "repair-task", evidenceDigest: report.evidenceDigest },
+    })
+    expect(graph.nodes.map(item => item.key)).toEqual(["target", "repair"])
+    expect(node).not.toHaveProperty("discoveryAttemptHealth")
+    expect(node).not.toHaveProperty("discoveryQueryFootprint")
+    expect(JSON.stringify(node.resultProjection)).not.toContain("discoveryAttempt")
+  })
+
+  it("keeps repaired results unavailable for stale or malformed attempts and any recovery sidecar", () => {
+    const invalid = [
+      loadedRepair({ includeAttempt: true, discoveryAttempt: attemptSidecar(1) }),
+      loadedRepair({ includeAttempt: true, discoveryAttempt: { ...attemptSidecar(2), unknown: true } }),
+      loadedRepair({ includeAttempt: true, discoveryAttempt: { ...attemptSidecar(2), health: { ...health, unknown: true } } }),
+      loadedRepair({ includeAttempt: true, discoveryAttempt: { ...attemptSidecar(2), queryFootprint: { ...footprint, unknown: true } } }),
+      loadedRepair({ includeAttempt: true, includeRecovery: true }),
+      loadedRepair({ includeAttempt: true, includeRecovery: true, discoveryRecovery: { ...recovery, attemptCount: 2 } }),
+      loadedRepair({ includeAttempt: true, includeRecovery: true, discoveryRecovery: { ...recovery, unknown: true } }),
+      loadedRepair({ includeAttempt: true, extraResult: { unknownMetadata: true } }),
+      loadedRepair({ includeAttempt: true, taskRole: "analyst" }),
+      loadedRepair({ includeAttempt: true, taskType: "private_research" }),
+    ]
+    for (const fixture of invalid) {
+      expect(currentTaskGraph(fixture).nodes[1]?.resultProjection?.availability).toBe("unavailable")
+      expect(currentTaskGraph(fixture).nodes[1]).not.toHaveProperty("discoveryAttemptHealth")
+      expect(currentTaskGraph(fixture).nodes[1]).not.toHaveProperty("discoveryQueryFootprint")
+    }
+  })
+
+  it("keeps a repair result fail-closed when its persisted repair proof drifts", () => {
+    const base = loadedRepair()
+    const receipt = (base.tasks.get("repair-task")!.result as Record<string, unknown>).taskGraphRepairReceipt as Record<string, unknown>
+    const missingReceipt = loadedRepair({ includeReceipt: false })
+    const missingReport = loadedRepair({ report: undefined })
+    const malformedReport = loadedRepair({ report: { ...report, unknown: true } })
+    const mismatchedEvidence = loadedRepair({ report: { ...report, evidenceDigest: "c".repeat(64) } })
+    const forgedReceipts = [
+      { ...receipt, graphRootTaskId: "foreign-root" },
+      { ...receipt, targetNodeKey: "foreign-target-node" },
+      { ...receipt, targetTaskId: "foreign-target-task" },
+      { ...receipt, criterionIds: ["foreign-criterion"] },
+      { ...receipt, repairNodeKey: "foreign-repair-node" },
+      { ...receipt, repairTaskId: "foreign-repair-task" },
+      { ...receipt, evidenceDigest: "c".repeat(64) },
+    ]
+
+    expect(() => currentTaskGraph(missingReceipt)).toThrow("task_graph_verification_report_invalid")
+    expect(() => currentTaskGraph(missingReport)).toThrow("task_graph_verification_report_invalid")
+    expect(() => currentTaskGraph(malformedReport)).toThrow("task_graph_verification_report_invalid")
+    expect(() => currentTaskGraph(mismatchedEvidence)).toThrow("task_graph_verification_report_invalid")
+    for (const forged of forgedReceipts) {
+      expect(() => currentTaskGraph(loadedRepair({ receipt: forged }))).toThrow("task_graph_verification_report_invalid")
+    }
+    expect(() => currentTaskGraph(loadedRepair({ repairRootTaskId: "foreign-root" })))
+      .toThrow("task_graph_verification_report_invalid")
+    expect(() => currentTaskGraph(loadedRepair({ repairTargetTaskId: "foreign-target-task" })))
+      .toThrow("task_graph_snapshot_repair_invalid")
   })
 
   it("keeps the canonical envelope byte bound after removing a verified report", () => {
@@ -277,6 +416,25 @@ describe("current TaskGraph query footprint projection", () => {
     const oversizedCanonical = { ...canonicalEnvelope, finalText: `${finalText}${"x".repeat(16)}` }
     const oversizedStored = { ...oversizedCanonical, taskGraphVerificationReport: reportWithAnalystCriterion }
     expect(currentTaskGraph(loadedAnalyst(oversizedStored)).nodes[0]?.resultProjection?.availability).toBe("unavailable")
+  })
+
+  it("keeps the canonical repaired envelope boundary after validating all repair sidecars", () => {
+    const canonicalBase = { ...canonicalScoutEnvelope, finalText: "" }
+    const finalText = "x".repeat(TASK_GRAPH_RESULT_SOURCE_BYTE_LIMIT - Buffer.byteLength(JSON.stringify(canonicalBase), "utf8") - 8)
+    const canonicalEnvelope = { ...canonicalBase, finalText }
+    expect(Buffer.byteLength(JSON.stringify(canonicalEnvelope), "utf8")).toBe(TASK_GRAPH_RESULT_SOURCE_BYTE_LIMIT - 8)
+
+    const fixture = loadedRepair({ includeAttempt: true, extraResult: { finalText } })
+    const stored = fixture.tasks.get("repair-task")?.result
+    expect(Buffer.byteLength(JSON.stringify(stored), "utf8")).toBeGreaterThan(TASK_GRAPH_RESULT_SOURCE_BYTE_LIMIT)
+    expect(currentTaskGraph(fixture).nodes[1]?.resultProjection)
+      .toEqual(projectTaskGraphResult("scout", "completed", canonicalEnvelope))
+
+    const oversizedFinalText = `${finalText}${"x".repeat(16)}`
+    const oversizedCanonical = { ...canonicalBase, finalText: oversizedFinalText }
+    expect(Buffer.byteLength(JSON.stringify(oversizedCanonical), "utf8")).toBeGreaterThan(TASK_GRAPH_RESULT_SOURCE_BYTE_LIMIT)
+    expect(currentTaskGraph(loadedRepair({ includeAttempt: true, extraResult: { finalText: oversizedFinalText } }))
+      .nodes[1]?.resultProjection?.availability).toBe("unavailable")
   })
 
   it("keeps malformed verification sidecars on the existing fail-closed path", () => {

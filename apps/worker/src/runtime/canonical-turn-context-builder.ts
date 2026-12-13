@@ -74,7 +74,6 @@ type Input = Readonly<{
 }>
 
 const CURRENT_BUDGET_OBSERVATION_ID = "turn-budget-current"
-
 function isCurrentBudgetObservation(value: unknown): boolean {
   return !!value && typeof value === "object" && !Array.isArray(value)
     && (value as { kind?: unknown }).kind === "turn_budget_current"
