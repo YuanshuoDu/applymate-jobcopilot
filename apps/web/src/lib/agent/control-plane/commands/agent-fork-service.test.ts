@@ -103,6 +103,20 @@ describe("AgentForkService Turn projection", () => {
         { id: "question-answered", sessionId: "source-session", turnId: "turn-1", itemId: questionItemId, taskId: null, sequence: BigInt(11),
           type: "question.answered", actor: "user", correlationId: questionId, causationId: questionItemId,
           idempotencyKey: "question-answer:location", payload: answerPayload },
+        { id: "objective-planning-snapshot-event", sessionId: "source-session", turnId: "turn-1", itemId: null, taskId: "root-1", sequence: BigInt(12),
+          type: "agent.plan.objective_planning_persona_snapshot", actor: "orchestrator", correlationId: "root-1", causationId: null,
+          idempotencyKey: "objective-planning-persona-snapshot:source-session:v1",
+          payload: { schemaVersion: "applymate.objective-planning-persona.v1", status: "accepted", purpose: "objective_planning",
+            projection: { facts: [{ factId: "private-fact", value: "PRIVATE_OBJECTIVE_PLANNING_FACT_VALUE" }] } } },
+        { id: "PRIVATE_OBJECTIVE_OVERFLOW_EVENT_ID", sessionId: "source-session", turnId: "turn-1", itemId: null, taskId: "root-1", sequence: BigInt(13),
+          type: "agent.plan.objective_planning_persona_overflow", actor: "orchestrator", correlationId: "root-1", causationId: null,
+          idempotencyKey: "objective-planning-persona-overflow:source-session:turn-1:v1",
+          payload: { schemaVersion: "applymate.objective-planning-persona.v1", status: "overflow", reason: "fact_limit",
+            observedFactCount: 33, rawValue: "PRIVATE_OBJECTIVE_OVERFLOW_SENTINEL" } },
+        { id: "similar-objective-planning-event", sessionId: "source-session", turnId: "turn-1", itemId: null, taskId: "root-1", sequence: BigInt(14),
+          type: "agent.plan.objective_planning_persona_snapshot.detail", actor: "orchestrator", correlationId: "root-1", causationId: null,
+          idempotencyKey: "objective-planning-persona-snapshot-detail:source-session:v1",
+          payload: { detail: "similar objective persona fork event remains visible" } },
       ],
       contextSnapshots: [{
         id: "history-context-snapshot", throughSequence: BigInt(5), schemaVersion: "agent-harness.context.v1",
@@ -139,13 +153,19 @@ describe("AgentForkService Turn projection", () => {
 
     expect(result.disposition).toBe("forked")
     const copied = copiedEvents.mock.calls[0]?.[0] as unknown as { data: Array<{ type: string; payload: unknown }> }
-    expect(copied.data.map(event => event.type)).toEqual(["turn.started", "item.completed", "item.started", "question.answered"])
+    expect(copied.data.map(event => event.type)).toEqual([
+      "turn.started", "item.completed", "item.started", "question.answered", "agent.plan.objective_planning_persona_snapshot.detail",
+    ])
     expect(copied.data.find(event => event.type === "question.answered")?.payload).toEqual(answerPayload)
     const visible = copiedItems.mock.calls[0]?.[0] as unknown as { data: Array<{ content: unknown }> }
     expect(JSON.stringify(visible.data)).toContain("Visible user history")
     expect(visible.data.map(item => item.content)).toContainEqual(questionContent)
     const serialized = JSON.stringify({ copied: copied.data.map(({ type, payload }) => ({ type, payload })), visible: visible.data })
     expect(serialized).not.toContain("PRIVATE_OBJECTIVE_SCOPE_DIGEST")
+    expect(serialized).not.toContain("PRIVATE_OBJECTIVE_PLANNING_FACT_VALUE")
+    expect(serialized).not.toContain("PRIVATE_OBJECTIVE_OVERFLOW_SENTINEL")
+    expect(serialized).not.toContain("PRIVATE_OBJECTIVE_OVERFLOW_EVENT_ID")
+    expect(serialized).toContain("similar objective persona fork event remains visible")
     expect(serialized).not.toContain("PRIVATE_DISCOVERY_FACT_VALUE")
     expect(serialized).not.toContain("PRIVATE_OVERFLOW_VALUE")
     expect(serialized).not.toContain("PRIVATE_HISTORY_AUTHORIZATION_KEY")

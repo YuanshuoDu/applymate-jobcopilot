@@ -7,6 +7,7 @@ import { taskGraphSnapshot } from "./task-graph-snapshot.js"
 import { TASK_GRAPH_VERIFIER_VERSION } from "./task-graph-pg-verification.js"
 import { validateTaskGraphRepairTargets } from "./task-graph-pg-create-repair-validation.js"
 import { takeTaskGraphRepairRetryFeedback } from "./task-graph-repair-retry-feedback.js"
+import { createRepairRepetitionTracker } from "./task-graph-repair-repetition.js"
 
 const scope = {
   userId: "user-1", sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1", parentTaskId: "root-1",
@@ -203,8 +204,20 @@ describe("validateTaskGraphRepairTargets", () => {
     const exhaustedError = await validateTaskGraphRepairTargets(exhaustedCountClient, exhaustedInput, state, ids, provenance)
       .then(() => null, error => error)
     expect(exhaustedError).toMatchObject({ code: "task_graph_repair_retry_exhausted" })
-    expect(takeTaskGraphRepairRetryFeedback(exhaustedError, exhaustedInput.proposal).repairBlocks)
+    const repetition = createRepairRepetitionTracker(), firstObserver = repetition.begin()
+    expect(takeTaskGraphRepairRetryFeedback(exhaustedError, exhaustedInput.proposal, firstObserver).repairBlocks)
       .toEqual([{ nodeIndex: 0, criterionIndexes: [0] }])
+    repetition.finish(firstObserver)
+
+    const secondInput = { ...exhaustedInput, scope: { ...scope, stepId: "step-2" }, proposal: { ...exhaustedInput.proposal,
+      nodes: [{ ...exhaustedInput.proposal.nodes[0]!, key: "renamed-repair", goal: "Changed explanation", successCriteria: ["Different words"] }] } }
+    const { client: secondDenialClient } = clientFor("passed")
+    const secondError = await validateTaskGraphRepairTargets(secondDenialClient, secondInput, state, ids, provenance).then(() => null, error => error)
+    const secondObserver = repetition.begin()
+    expect(takeTaskGraphRepairRetryFeedback(secondError, secondInput.proposal, secondObserver)).toMatchObject({
+      code: "task_graph_repair_retry_exhausted", nextAction: "change_strategy",
+    })
+    repetition.finish(secondObserver)
 
     const { client: groupedClient } = clientFor("failed")
     const groupedInput = proposal(["candidate-count", "candidate-location"], countPlusGuard)

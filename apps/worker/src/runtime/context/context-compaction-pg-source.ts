@@ -5,6 +5,7 @@ import { canonicalJson, sha256Hex, type CanonicalJsonValue } from "./context-com
 import type { CompactionAnswer, CompactionArtifact, CompactionFact, CompactionInputItem, CompactionOpenTask, CompactionSource, CompactionState } from "./context-compaction-types.js"
 import type { TurnExecutionOwnerFence } from "../execution-owner.js"
 import type { TaskGraphCommandPort, TaskGraphReadScope } from "../subagents/task-graph-command-port.js"
+import { quarantinedObjectiveLocationQuestion } from "../turns/turn-question-runtime-support.js"
 import { projectSelectedJobMemory, mergeSelectedJobMemories, parseSelectedJobMemories } from "./selected-job-memory.js"
 import {
   assertCompactionScope, isRecord, latestCompactionSnapshot, withCompactionOwner,
@@ -96,13 +97,16 @@ async function currentSelectedJobMemory(client: CompactionPgClient, owner: TurnE
   const graph = await commandPort.readCurrentWithClient(client as unknown as import("pg").PoolClient, scope)
   return projectSelectedJobMemory({ jobId, sourceTurnId: owner.turnId, sourceRootTaskId: owner.rootTaskId, throughSequence: throughSequence.toString(), graph }) ?? undefined
 }
-async function readState(client: CompactionPgClient, owner: TurnExecutionOwnerFence, turn: CompactionPgRow, commandPort?: TaskGraphCommandPort) {
+async function readState(client: CompactionPgClient, owner: TurnExecutionOwnerFence, turn: CompactionPgRow,
+  quarantine: ReturnType<typeof quarantinedObjectiveLocationQuestion>, commandPort?: TaskGraphCommandPort) {
   const session = await client.query<CompactionPgRow>(`SELECT "goal" FROM "agent_sessions" WHERE "id" = $1 AND "userId" = $2`, [owner.sessionId, owner.userId])
   if (!session.rows[0]) return null
   const latest = await latestCompactionSnapshot(client, owner.sessionId)
   const content = latest?.content == null ? null : parseSnapshotContent(latest.content)
   const prior = previousState(content)
   const cursor = sequence(latest?.throughSequence ?? prior?.throughSequence ?? 0n)
+  // An opaque checkpoint at or after the old answer cannot be safely fed to a summarizer.
+  if (quarantine && latest && cursor >= quarantine.answerSequence) return null
   const [approvalRows, artifactRows, taskRows, inputRows] = await Promise.all([
     client.query<CompactionPgRow>(`SELECT "id", "status", "scopeHash", "answersHash" FROM "agent_approvals" WHERE "sessionId" = $1 AND "userId" = $2 ORDER BY "id"`, [owner.sessionId, owner.userId]),
     client.query<CompactionPgRow>(`SELECT "id", "artifactType" AS "type", "contentHash" AS "hash"
@@ -112,13 +116,16 @@ async function readState(client: CompactionPgClient, owner: TurnExecutionOwnerFe
     client.query<InputRow>(`SELECT "id", "targetTurnId", "acceptedSequence", "content" FROM "agent_inputs" WHERE "sessionId" = $1 AND "userId" = $2
       AND "consumedByStepId" IS NOT NULL AND "cancelledAt" IS NULL ORDER BY "acceptedSequence", "id"`, [owner.sessionId, owner.userId]),
   ])
+  const excludeOldQuestion = quarantine
+    ? `AND NOT (item."id" = $4 AND item."turnId" = $5 AND item."taskId" IS NOT DISTINCT FROM $3 AND item."type" = 'question')` : ""
   const itemRows = await client.query<CompactionPgRow>(`SELECT item."id", item."sessionId", item."turnId", item."type", item."status", item."content", tail."sequence"
     FROM "agent_items" AS item JOIN LATERAL (
       SELECT MAX(event."sequence") AS "sequence" FROM "agent_events" AS event WHERE event."sessionId" = item."sessionId" AND event."itemId" = item."id"
         AND event."type" IN ('item.completed', 'item.failed', 'item.interrupted')) AS tail ON tail."sequence" IS NOT NULL
     WHERE item."sessionId" = $1 AND item."type" IN ('agent_message', 'reasoning_summary', 'tool_result', 'error', 'question')
       AND item."status" IN ('completed', 'failed', 'interrupted') AND (item."taskId" IS NULL OR item."taskId" = $3)
-      AND tail."sequence" > $2 ORDER BY tail."sequence", item."id"`, [owner.sessionId, cursor.toString(), owner.taskId])
+      ${excludeOldQuestion} AND tail."sequence" > $2 ORDER BY tail."sequence", item."id"`,
+    [owner.sessionId, cursor.toString(), owner.taskId, ...(quarantine ? [quarantine.questionItemId, owner.turnId] : [])])
   const oldSummary = previousNarrativeSummary(content)
   const items: CompactionInputItem[] = [
     ...(oldSummary && latest ? [{ id: `context-compaction-summary:${latest.id}`, sessionId: owner.sessionId, turnId: owner.turnId, sequence: cursor, type: "compaction_summary", status: "completed", content: oldSummary }] : []),
@@ -138,6 +145,7 @@ export function createPgCompactionSource(pool: CompactionPgPool, taskGraphComman
   return { async load(input): Promise<CompactionSource | null> {
     assertCompactionScope(input.scope, input.owner, input.owner.sessionId, input.owner.turnId)
     return withCompactionOwner(pool, input.scope, input.owner, (client, turn) =>
-      turn.contextSnapshotId === null ? readState(client, input.owner, turn, taskGraphCommandPort) : Promise.resolve(null))
+      turn.contextSnapshotId === null ? readState(client, input.owner, turn,
+        quarantinedObjectiveLocationQuestion(input.scope, input.owner), taskGraphCommandPort) : Promise.resolve(null))
   } }
 }
