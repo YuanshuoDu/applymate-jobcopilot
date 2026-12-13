@@ -13,10 +13,14 @@ declare global {
 }
 
 const routeMocks = vi.hoisted(() => {
-  const state = { userId: "", database: undefined as unknown, requireAuth: vi.fn() }
-  const databaseProxy = new Proxy({}, { get: (_target, property) => state.database
-    ? Reflect.get(state.database as object, property) : undefined })
-  return { ...state, databaseProxy }
+  const state = { database: undefined as unknown }
+  const requireAuth = vi.fn()
+  const databaseProxy = new Proxy({}, { get: (_target, property) => {
+    if (!state.database) return undefined
+    const value = Reflect.get(state.database as object, property)
+    return typeof value === "function" ? value.bind(state.database) : value
+  } })
+  return { state, requireAuth, databaseProxy }
 })
 vi.mock("@/lib/api-helpers", () => ({
   requireAuth: routeMocks.requireAuth,
@@ -122,7 +126,6 @@ async function outboxCount(sessionId: string): Promise<number> {
   return Number(rows.rows[0]?.count ?? 0)
 }
 async function routeGet(userId: string, sessionId: string): Promise<Response> {
-  routeMocks.userId = userId
   routeMocks.requireAuth.mockResolvedValue({ userId })
   const { GET } = await import("../../../app/api/agent/sessions/[id]/persona-memory/route")
   return GET(new Request(`http://localhost/api/agent/sessions/${sessionId}/persona-memory`) as never,
@@ -142,7 +145,7 @@ describePg("Objective-planning snapshot Web reader on disposable PostgreSQL", ()
   beforeAll(async () => {
     await prisma.$connect()
     await pool!.query("SELECT 1")
-    routeMocks.database = prisma
+    routeMocks.state.database = prisma
   })
   afterEach(async () => {
     for (const sessionId of sessions) await pool!.query(`DELETE FROM "agent_outbox" WHERE "aggregateId"=$1`, [sessionId]).catch(() => undefined)
