@@ -107,9 +107,17 @@ function entry(value: unknown, journalId: string, expected: JournalIdentity, seq
   } else if ([item.routeAttemptId, item.provider, item.model, item.webOperationId].some(part => part !== null)) return null
 
   const isUsage = item.kind === "usage_settled"
-  if (isUsage ? !["success", "error"].includes(String(item.outcome)) || !["settled", "observed", "unknown"].includes(String(item.settlementAck))
-    : item.outcome !== null || item.settlementAck !== null) return null
-  if (item.kind === "budget_settlement_unknown" ? !["consumed", "released"].includes(String(item.settlement)) : item.settlement !== null) return null
+  let usage: Readonly<{ outcome: "success" | "error"; settlementAck: "settled" | "observed" | "unknown" }> | undefined
+  if (isUsage) {
+    if (item.outcome !== "success" && item.outcome !== "error"
+      || item.settlementAck !== "settled" && item.settlementAck !== "observed" && item.settlementAck !== "unknown") return null
+    usage = { outcome: item.outcome, settlementAck: item.settlementAck }
+  } else if (item.outcome !== null || item.settlementAck !== null) return null
+  let budgetSettlement: "consumed" | "released" | undefined
+  if (item.kind === "budget_settlement_unknown") {
+    if (item.settlement !== "consumed" && item.settlement !== "released") return null
+    budgetSettlement = item.settlement
+  } else if (item.settlement !== null) return null
 
   let finish: ChildAttemptCrashRecoveryJournalProjection["finishReceiptCandidates"][number] | undefined
   if (item.kind === "finish_committed") {
@@ -120,8 +128,8 @@ function entry(value: unknown, journalId: string, expected: JournalIdentity, seq
 
   return {
     sequence: { schemaVersion: SEQUENCE_VERSION, identity: baseIdentity(expected), sequence, kind: item.kind,
-      ...(route ? { route } : {}), ...(isUsage ? { outcome: item.outcome, settlementAck: item.settlementAck } : {}),
-      ...(item.kind === "budget_settlement_unknown" ? { settlement: item.settlement } : {}) },
+      ...(route ? { route } : {}), ...(usage ?? {}),
+      ...(budgetSettlement ? { settlement: budgetSettlement } : {}) },
     ...(finish ? { finish } : {}),
   }
 }

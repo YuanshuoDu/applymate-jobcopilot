@@ -89,4 +89,32 @@ describe("untrusted child attempt recovery journal projection", () => {
       identity: result?.identity, status: "completed", resultDigest: "a".repeat(64),
     }])
   })
+
+  it("projects only string usage and budget settlement observations", () => {
+    const result = projectUntrustedChildAttemptCrashRecoveryJournal([header(2)], [
+      raw(1, "usage_settled", { routeAttemptId: "route-1", provider: "minimax", model: "M3",
+        outcome: "success", settlementAck: "settled" }),
+      raw(2, "budget_settlement_unknown", { settlement: "released" }),
+    ], identity)
+
+    expect(result?.sequenceProof.entries).toMatchObject([
+      { kind: "usage_settled", outcome: "success", settlementAck: "settled" },
+      { kind: "budget_settlement_unknown", settlement: "released" },
+    ])
+  })
+
+  it.each([
+    ["outcome object", raw(1, "usage_settled", { routeAttemptId: "route-1", provider: "minimax", model: "M3",
+      outcome: { toString: () => "success" }, settlementAck: "settled" })],
+    ["outcome array", raw(1, "usage_settled", { routeAttemptId: "route-1", provider: "minimax", model: "M3",
+      outcome: ["success"], settlementAck: "settled" })],
+    ["settlementAck object", raw(1, "usage_settled", { routeAttemptId: "route-1", provider: "minimax", model: "M3",
+      outcome: "success", settlementAck: { toString: () => "settled" } })],
+    ["settlementAck array", raw(1, "usage_settled", { routeAttemptId: "route-1", provider: "minimax", model: "M3",
+      outcome: "success", settlementAck: ["settled"] })],
+    ["settlement object", raw(1, "budget_settlement_unknown", { settlement: { toString: () => "released" } })],
+    ["settlement array", raw(1, "budget_settlement_unknown", { settlement: ["released"] })],
+  ])("rejects non-string %s observations", (_label, record) => {
+    expect(projectUntrustedChildAttemptCrashRecoveryJournal([header(1)], [record], identity)).toBeNull()
+  })
 })
