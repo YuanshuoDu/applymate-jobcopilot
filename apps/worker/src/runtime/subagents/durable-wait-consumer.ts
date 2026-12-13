@@ -161,7 +161,7 @@ function makeOutcome(waitId: string, status: string, targetIds: string[], matche
   }
   return size <= MAX_OUTCOME_BYTES ? { value: outcome, taskIds: targetIds, mode: waitMode } : null
 }
-function generatedOutcome(wait: Row, targets: readonly Row[], snapshot: TaskGraphSnapshot | null, rootTaskId: string): PreparedOutcome | null {
+export function buildDurableWaitOutcome(wait: Row, targets: readonly Row[], snapshot: TaskGraphSnapshot | null, rootTaskId: string): PreparedOutcome | null {
   const waitId = safeText(wait.id); const status = waitStatus(wait.status); const currentMode = waitMode(wait.mode)
   const targetIds = boundedIds(wait.targetTaskIds); const matchedIds = boundedIds(wait.matchedTaskIds, true)
   if (!status || !currentMode || !targetIds || !matchedIds || matchedIds.some(id => !targetIds.includes(id))) { if (wait.status === "ready") throw new Error("wait_consume_outcome_invalid"); return null }
@@ -240,7 +240,7 @@ export async function consumeDurableWaitOutcomes(input: DurableWaitConsumerInput
     const prior = wait.consumedAt ? await storedOutcome(input.client, graphScope, wait, snapshot, input.turn.rootTaskId, currentTargets, dependencyTaskIds) : null
     if (wait.consumedAt && !prior) throw new Error("wait_consume_outcome_invalid")
     if (prior) { projections.push(projectDurableWaitOutcome(safeText(wait.id), prior)); continue }
-    const value = generatedOutcome(wait, currentTargets, snapshot, input.turn.rootTaskId)
+    const value = buildDurableWaitOutcome(wait, currentTargets, snapshot, input.turn.rootTaskId)
     if (!value) continue
     const persisted = encoded(value.value); if (!persisted || persisted.bytes > MAX_OUTCOME_BYTES) continue
     const updated = await input.client.query(`UPDATE "agent_wait_conditions" SET "result" = jsonb_set(COALESCE("result", '{}'::jsonb), '{outcome}', $1::jsonb, true), "consumedAt" = $2, "updatedAt" = $2 WHERE "id" = $3 AND "userId" = $4 AND "sessionId" = $5 AND "turnId" = $6 AND "consumedAt" IS NULL AND EXISTS (SELECT 1 FROM "agent_sessions" AS session WHERE session."id" = "agent_wait_conditions"."sessionId" AND session."status" NOT IN ('aborted', 'archived')) RETURNING "id"`, [persisted.text, input.now, wait.id, input.lease.userId, input.lease.sessionId, input.lease.turnId])

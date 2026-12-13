@@ -68,7 +68,7 @@ async function proveCurrentHold(client: Client, payload: AgentTurnWakeupPayload,
     FROM "agent_items" WHERE "id"=$1 AND "sessionId"=$2 AND "turnId"=$3 FOR UPDATE`, [itemId, payload.sessionId, payload.turnId])
   const item = itemResult.rows[0]
   const approvalResult = await client.query<Row>(`SELECT "id","userId","sessionId","turnId","taskId","jobId","type","status","title","body",
-      "impact","payload","resourceHash","materialHash","answersHash","scopeHash","nonceHash","revision","expiresAt","decidedAt","consumedAt"
+      "impact","payload","resourceHash","materialHash","answersHash","scopeHash","nonceHash","revision","expiresAt","decidedAt","consumedAt","toolCallId"
     FROM "agent_approvals" WHERE "id"=$1 FOR UPDATE`, [approvalId])
   const approval = approvalResult.rows[0]
   if (!approval || !item) throw unavailable()

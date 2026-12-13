@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest"
 import { assertWorkbenchRestartRoleTarget } from "./workbench-submit-enqueue-restart-role.fixture"
 import { parkedSettledFillRoleGrants, parkedSettledFillUpdatePolicy, sanitizeParkedSettledFillTimeoutEvidence }
   from "./application-task-full-loop.parked-settled-fill.fixture"
+import { shouldEnableParkedSettledFillRls } from "./application-task-full-loop.parked-settled-fill.fixture"
 
 const target = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci"
 const env = { CI: "true", DATABASE_URL: target, AGENT_RUNTIME_PG_TEST_URL: target,
@@ -66,7 +67,7 @@ describe("parked settled Fill fixture roles", () => {
     const lockOnly = parkedSettledFillRoleGrants("owner").worker.filter(grant => grant.lockOnly)
     const attempt = lockOnly.find(grant => grant.table === "submission_attempt")
     expect(lockOnly.map(grant => grant.table)).toEqual([
-      "agent_items", "agent_events", "agent_approvals", "application_task_events", "submission_attempt",
+      "agent_items", "agent_events", "agent_approvals", "application_task_events", "User", "submission_attempt", "Resume", "persona_facts",
     ])
     expect(lockOnly.every(grant => grant.update?.length === 1 && grant.update[0] === "id")).toBe(true)
     for (const grant of lockOnly) expect(parkedSettledFillUpdatePolicy(grant)).toEqual({ using: grant.predicate, check: "false" })
@@ -74,5 +75,12 @@ describe("parked settled Fill fixture roles", () => {
     expect(attempt?.predicate).toContain("'owner'")
     expect(() => parkedSettledFillRoleGrants("owner' OR true --")).toThrow()
     expect(() => parkedSettledFillRoleGrants(" owner")).toThrow()
+  })
+
+  it("enables RLS only for fixed scoped relations when the catalog says it is disabled", () => {
+    expect(shouldEnableParkedSettledFillRls("agent_sessions", false)).toBe(true)
+    expect(shouldEnableParkedSettledFillRls("agent_sessions", true)).toBe(false)
+    expect(() => shouldEnableParkedSettledFillRls("agent_sessions", undefined)).toThrow()
+    expect(() => shouldEnableParkedSettledFillRls("other_table", false)).toThrow()
   })
 })

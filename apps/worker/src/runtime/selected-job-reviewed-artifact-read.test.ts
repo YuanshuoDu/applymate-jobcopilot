@@ -146,7 +146,7 @@ describe("readSelectedJobReviewedArtifactWithClient", () => {
     })
     expect(mocks.loadTaskGraph).toHaveBeenCalledWith(client, {
       userId: scope.userId, sessionId: scope.sessionId, turnId: scope.sourceTurnId, rootTaskId: "root-1", parentTaskId: "root-1",
-    }, false)
+    }, false, { explicitTurnRouting: true })
     expect(mocks.readSource).toHaveBeenCalledTimes(2)
     expect(mocks.readSource).toHaveBeenNthCalledWith(1, client, scope.userId, scope.jobId)
     expect(mocks.readSource).toHaveBeenNthCalledWith(2, client, scope.userId, scope.jobId)

@@ -204,6 +204,16 @@ describe("TaskGraph PostgreSQL state loading", () => {
     expect((await loadTaskGraph(unknown.client, identity, false)).discoveryTurnEligibility).toBe("unknown")
   })
 
+  it("uses an explicit narrow Turn routing projection only for opted-in source reads", async () => {
+    const explicit = fakeClient({ turnSource: "user", turnExecutionMode: "canonical_task_graph" })
+    expect((await loadTaskGraph(explicit.client, identity, false, { explicitTurnRouting: true })).discoveryTurnEligibility).toBe("ordinary")
+    const itemQuery = explicit.calls.find(call => call.sql.startsWith('SELECT item."id"'))?.sql ?? ""
+    expect(itemQuery).toContain('turn."source" AS "turnSource"')
+    expect(itemQuery).toContain('turn."executionMode" AS "turnExecutionMode"')
+    expect(itemQuery).not.toContain("to_jsonb(turn)")
+    expect(itemQuery).not.toContain('turn."input"')
+  })
+
   it("keeps provenance opt-in and returns only the private current checkpoint on a planning read", async () => {
     const currentStep = { id: "root-step", userId: identity.userId, turnUserId: identity.userId,
       sessionId: identity.sessionId, turnId: identity.turnId, rootTaskId: identity.rootTaskId, taskId: identity.rootTaskId,

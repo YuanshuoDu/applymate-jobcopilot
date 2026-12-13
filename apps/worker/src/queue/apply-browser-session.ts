@@ -16,7 +16,8 @@ import { SUBMISSION_START_OBSERVATION_TIMEOUT_MS } from "./apply-job-finalizatio
 import { createApplicationSubmissionRouteHandler, waitForSubmissionAcknowledgement, type ReviewedSubmissionRelease, type SubmissionRequestProtection } from "./application-submission-route-gate.js";
 import { isReviewedSubmissionReceipt, runApplyBrowserStrategy, runApplySubmitStrategy, type ReviewedBrowserSubmission, type ReviewedSubmissionReceipt } from "./apply-browser-strategy.js";
 import { persistApplyJobOutcome } from "./apply-job-outcomes.js";
-import { matchesReviewedGreenhouseSubmitRequest } from "./reviewed-greenhouse-submit-request.js";
+import { prepareReviewedRequestProtection, type ReviewedGreenhouseSubmitAttachment } from "./reviewed-greenhouse-submit-request.js";
+import { readReviewedGreenhouseResume, type ReviewedGreenhouseResumeBinding } from "../flows/reviewed-greenhouse-resume.js";
 export type ProtectReviewedSubmitTransport = (page: Page, intent: SubmissionRequestIntent, attemptToken: string) =>
   Promise<Readonly<{ release: ReviewedSubmissionRelease; observeReceipt(signal: AbortSignal): Promise<ReviewedSubmissionReceipt> }> | null>;
 
@@ -154,6 +155,8 @@ export async function runApplyBrowserSession(
           async run({ reviewedCoverLetter, approvedApplyUrl, signal, beforeSubmit }, release) {
             const unavailable: HarnessResult = { status: "manual", durationMs: 0, error: "Reviewed submission is unavailable.", log: [] }; const uncertain = { status: "uncertain", attemptToken: prepared.attemptToken } as const;
             if (approvedApplyUrl.trim() !== taskContext.applyUrl || signal.aborted || !await canSubmit()) return { result: unavailable, receipt: uncertain };
+            const resume = await readReviewedGreenhouseResume(taskContext.resumeTempPath);
+            if (!resume || signal.aborted) return { result: unavailable, receipt: uncertain };
             let receiptPromise: Promise<ReviewedSubmissionReceipt> | null = null;
             const startReceiptObservation = () => {
               if (receiptPromise) return;
@@ -164,12 +167,22 @@ export async function runApplyBrowserSession(
             const stillOriginal = (intent: SubmissionRequestIntent) => matchesSubmissionRequest(form.intent, {
               url: () => intent.url, method: () => intent.method,
             });
-            const result = await runGreenhouseFlow(page, applyTask, {
+            let resumeBinding: ReviewedGreenhouseResumeBinding | null = null;
+            const result = await runGreenhouseFlow(page, { ...applyTask, resumePath: "db:reviewed" }, {
               form, content: reviewedCoverLetter, signal,
-              beforeWrite: async intent => stillOriginal(intent) && await canSubmit()
-                && await installRoute(intent, guards.protection),
-              beforeSubmit: async (intent, field) => stillOriginal(intent) && await beforeSubmit(intent) && await canSubmit()
-                && guards.bind(field) && arm(intent),
+              beforeWrite: async intent => {
+                if (!stillOriginal(intent) || !await canSubmit() || !await installRoute(intent, guards.protection) || signal.aborted || !await canSubmit()) return false;
+                resumeBinding = await form.stageResume(resume);
+                return !!resumeBinding && !signal.aborted && await canSubmit() && await form.resumeIsCurrent(resumeBinding);
+              },
+              beforeSubmit: async (intent, field) => {
+                if (!stillOriginal(intent) || field.encoding !== "multipart/form-data" || !resumeBinding || !await form.resumeIsCurrent(resumeBinding) || !await beforeSubmit(intent) ||
+                  !await canSubmit() || !await form.resumeIsCurrent(resumeBinding)) return false;
+                const attachment: ReviewedGreenhouseSubmitAttachment = {
+                  fieldName: resumeBinding.fieldName, filename: resume.filename, mimeType: resume.mimeType, bytes: resume.buffer,
+                };
+                return guards.bind(field, attachment) && arm(intent);
+              },
             });
             return { result, receipt: receiptPromise ? await receiptPromise : uncertain };
           },
@@ -208,28 +221,6 @@ async function prepareProtectedReviewedForm(page: Page, protect: ProtectReviewed
     };
     return { form, attemptToken, release, observeReceipt: transport.observeReceipt.bind(transport) };
   } catch { return null; }
-}
-
-export function prepareReviewedRequestProtection(text: string, release: ReviewedSubmissionRelease, attemptToken: string, afterFenceCommitted: () => void): {
-  protection: SubmissionRequestProtection; bind(field: ReviewedGreenhouseSubmitField): boolean;
-} {
-  let bound: ReviewedGreenhouseSubmitField | null = null;
-  return {
-    bind(field) { if (bound) return false; bound = { ...field }; return true; },
-    protection: { kind: "reviewed-required", release, attemptToken, afterFenceCommitted, verify: async request => {
-      if (!bound) return false;
-      const headers = new Map<string, string>();
-      for (const { name, value } of await request.headersArray()) {
-        const key = name.toLowerCase();
-        if (key !== "content-type" && key !== "content-encoding" && key !== "content-length") continue;
-        if (headers.has(key)) return false;
-        headers.set(key, value);
-      }
-      const contentType = headers.get("content-type");
-      if (contentType?.split(";", 1)[0]?.trim().toLowerCase() !== bound.encoding) return false;
-      return matchesReviewedGreenhouseSubmitRequest({ method: request.method(), contentType, contentEncoding: headers.get("content-encoding"), contentLength: headers.get("content-length"), body: request.postDataBuffer() }, { fieldName: bound.fieldName, text });
-    } },
-  };
 }
 
 export function isAllowedAtsDestination(rawUrl: string, flow: FlowType | null, approvedUrl: string): boolean {

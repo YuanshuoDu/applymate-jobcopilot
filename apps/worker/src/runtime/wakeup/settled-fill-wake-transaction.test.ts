@@ -44,7 +44,7 @@ function rotationEvent(scopeHash: string, revision: number, sequence: number) {
 }
 
 async function fixture(options: { phase?: "prequeue" | "queued"; stop?: boolean; pause?: boolean; otherWait?: boolean;
-  ownerMismatch?: boolean; eventMismatch?: boolean; ackRows?: number; liveTurnLease?: boolean;
+  ownerMismatch?: boolean; eventMismatch?: boolean; approvalToolCallId?: string; ackRows?: number; liveTurnLease?: boolean;
   rotatedNonceHashes?: readonly string[]; rotationEvidence?: (events: RotationEvent[]) => RotationEvent[]; alreadyResumed?: boolean;
   queueFault?: "wrong-wrapper-receipt" | "extra-wrapper-approval" | "wrong-submit-receipt" | "extra-submit-approval" } = {}) {
   const expiresAt = new Date("2099-01-01T00:00:00.000Z"), decidedAt = new Date("2026-01-01T00:00:00.000Z"), revision = 5
@@ -76,7 +76,7 @@ async function fixture(options: { phase?: "prequeue" | "queued"; stop?: boolean;
     type: "submit_application", status: "approved", title: TITLE, body: BODY,
     impact: { externalSubmission: true, jobId: JOB }, payload: { applicationTaskId: APP, coverLetterId: null, jobId: JOB, resumeId: "resume_1" },
     resourceHash: RESOURCE, materialHash: MATERIAL, answersHash: ANSWERS, scopeHash, nonceHash, revision,
-    expiresAt, decidedAt, consumedAt: null, toolCallId: TOOL }
+    expiresAt, decidedAt, consumedAt: null, toolCallId: options.approvalToolCallId ?? TOOL }
   const item = { id: ITEM, sessionId: SESSION, turnId: TURN, taskId: null, stepId: null, type: "approval_request",
     status: "completed", revision: 1, content: { action: "submit_application", approvalId: APPROVAL, body: BODY,
       decision: "approved", expiresAt: expiresAt.toISOString(), impact: { externalSubmission: true, jobId: JOB },
@@ -112,7 +112,16 @@ async function fixture(options: { phase?: "prequeue" | "queued"; stop?: boolean;
     if (sql.includes('FROM "application_tasks"')) return { rows: [app], rowCount: 1 }
     if (sql.includes('FROM "Job"')) return { rows: [job], rowCount: 1 }
     if (sql.includes('FROM "agent_items"') && sql.includes('WHERE "id"=$1')) return { rows: [item], rowCount: 1 }
-    if (sql.includes('FROM "agent_approvals"') && sql.includes('WHERE "id"=$1')) return { rows: [approval], rowCount: 1 }
+    if (sql.includes('FROM "agent_approvals"') && sql.includes('WHERE "id"=$1')) {
+      const projection = /^SELECT\s+([\s\S]+?)\s+FROM "agent_approvals"/.exec(sql)?.[1]
+      if (!projection) throw new Error("Missing locked approval projection")
+      const fields = projection.split(",").map(column => {
+        const name = /^"(\w+)"$/.exec(column.trim())?.[1]
+        if (!name || !Object.hasOwn(approval, name)) throw new Error("Unexpected locked approval column")
+        return [name, approval[name as keyof typeof approval]] as const
+      })
+      return { rows: [Object.fromEntries(fields)], rowCount: 1 }
+    }
     if (sql.includes('FROM "agent_events"') && sql.includes("approval.requested")) {
       const rows = [issued, resolved, wake]
       if (options.alreadyResumed) rows.push({ ...wake, id: "resumed_event", type: "turn.resumed",
@@ -209,6 +218,12 @@ describe("settled Fill wake transaction", () => {
   ])("leaves wake pending with $fault", async ({ evidence }) => {
     const state = await fixture({ rotatedNonceHashes: ["e".repeat(64), "f".repeat(64)], rotationEvidence: evidence })
     await expect(runSettledFillWakeHold(state.client, state.hint, USER)).rejects.toThrow("unavailable")
+    expect(state.calls.some(call => call.sql.startsWith('UPDATE "agent_outbox"'))).toBe(false)
+  })
+
+  it("leaves wake pending when the stored approval belongs to a different tool call", async () => {
+    const state = await fixture({ rotatedNonceHashes: ["e".repeat(64)], approvalToolCallId: "application-submit:other_application" })
+    await expect(runSettledFillWakeHold(state.client, state.hint, USER)).rejects.toThrow("settled_fill_wakeup_unavailable")
     expect(state.calls.some(call => call.sql.startsWith('UPDATE "agent_outbox"'))).toBe(false)
   })
 
