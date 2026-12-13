@@ -89,7 +89,7 @@ export function ObjectiveSlotArtifact({ sessionId, finalItemId, graphRevision, s
       <button type="button" onClick={() => setRetry(value => value + 1)} style={buttonStyle}>{copy.retry}</button>
     </div>}
     {open && visible.status === 'ready' && visible.artifactRef && <>
-      <SelectedJobDraftArtifact sessionId={sessionId} artifactRef={visible.artifactRef} />
+      <SelectedJobDraftArtifact sessionId={sessionId} artifactRef={visible.artifactRef} objectiveSlotVerified />
       <button type="button" onClick={() => setOpenForKey(null)} style={buttonStyle}>{copy.close}</button>
     </>}
   </section>
