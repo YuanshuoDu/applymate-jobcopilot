@@ -4,6 +4,7 @@ import { Prisma } from "@prisma/client"
 import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, SELECTED_JOB_BATCH_PREPARATION_INTENT, type InputContentPart, type TurnSource, type VerifiedShortlistSelectionBinding } from "@jobcopilot/agent-protocol"
 
 import { appendAgentEventWithOutboxInTransaction } from "../../session/fact-store"
+import { readRootOutputTokenBudgetSnapshot } from "../root-output-token-budget"
 import { activeTurnChanged, sessionNotFound } from "./errors"
 import type { ObjectiveSponsorshipTargetCountry } from "@jobcopilot/shared"
 import type { CommandDisposition, CommandIdentity, InterruptDisposition, ObjectiveVerificationRequirements, SelectedJobPreparationScope, ServerAgentTurnIntent } from "./types"
@@ -40,6 +41,12 @@ export interface AcceptedCommandFacts {
   inputId: string
   turnId: string
   sequence: string
+}
+
+export interface RootTurnCreationOptions {
+  /** Retries pass the predecessor's persisted snapshot instead of rereading configuration. */
+  budgetSnapshot?: Prisma.InputJsonValue
+  sponsorshipTargetCountry?: ObjectiveSponsorshipTargetCountry
 }
 
 function json(value: unknown): Prisma.InputJsonValue {
@@ -92,9 +99,10 @@ export async function createRootTurn(
   selectedJobPreparation?: SelectedJobPreparationScope,
   intent?: ServerAgentTurnIntent,
   verificationRequirements?: ObjectiveVerificationRequirements | null, verifiedShortlistSelection?: VerifiedShortlistSelectionBinding,
-  sponsorshipTargetCountry?: ObjectiveSponsorshipTargetCountry,
+  options: RootTurnCreationOptions = {},
 ): Promise<ActiveTurn> {
   const goal = explicitGoal ?? (content.filter((part) => part.type === "text").map((part) => part.text).join("\n").trim() || "Process the provided content")
+  const sponsorshipTargetCountry = options.sponsorshipTargetCountry
   const selectedJobBatch = command.source === "user" && intent?.kind === SELECTED_JOB_BATCH_PREPARATION_INTENT.kind && intent.version === SELECTED_JOB_BATCH_PREPARATION_INTENT.version && verifiedShortlistSelection !== undefined && selectedJobPreparation === undefined && verificationRequirements === undefined && sponsorshipTargetCountry === undefined
   if ((intent?.kind === SELECTED_JOB_BATCH_PREPARATION_INTENT.kind || verifiedShortlistSelection !== undefined) && !selectedJobBatch) throw new Error("selected_job_batch_turn_binding_invalid")
   if (sponsorshipTargetCountry !== undefined && (command.source !== "user" || intent?.kind !== OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.kind || intent.version !== OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.version)) throw new Error("objective_sponsorship_target_country_turn_binding_invalid")
@@ -119,7 +127,7 @@ export async function createRootTurn(
       }),
       modelProfileSnapshot: json({}),
       toolPolicySnapshot: json({}),
-      budgetSnapshot: json({}),
+      budgetSnapshot: json(options.budgetSnapshot ?? readRootOutputTokenBudgetSnapshot()),
     },
     select: { id: true },
   })

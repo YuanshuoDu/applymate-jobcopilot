@@ -1,4 +1,5 @@
 import type { ModelAdapter } from "@jobcopilot/agent-model"
+import { carryTrustedWorkerBudgetDenial } from "../../queue/ai-usage-bridge.js"
 import { loadWorkerAiConfig } from "@jobcopilot/shared/llm"
 import { applyChildModelProfileSnapshot } from "./child-model-config-snapshot.js"
 import { executionOwnerFence } from "../execution-owner.js"
@@ -21,6 +22,7 @@ import type { AgentArtifactTaskFence } from "../../db/agent-artifact-repo.js"
 import type { ChildAttemptResume, ChildResumeLoader, ChildSameAttemptResume, ChildSameAttemptResumeLoader } from "./child-resume.js"
 import { projectChildFinalText } from "./child-mailbox-continuation.js"
 import { createChildDiscoveryModelContextBuilder } from "./child-discovery-model-context.js"
+import { withObjectiveAnalystLocationModelContext, type ObjectiveAnalystLocationModelContextLoader } from "./objective-analyst-location-model-context.js"
 import type { DiscoveryAttemptSidecar } from "./child-discovery-attempt.js"
 import type { DiscoveryRecoverySnapshot } from "./task-graph-discovery-recovery-contract.js"
 import { SubagentLeaseError, type SubagentContinuation, type SubagentExecutionResult, type SubagentLease, type SubagentTaskRecord } from "./types.js"
@@ -52,15 +54,14 @@ export type ChildExecutorOptions = {
   /** Restores only durable checkpoints from a completed step in this exact attempt. */
   readonly sameAttemptContinuationLoader?: ChildSameAttemptResumeLoader
   readonly authorizeEmptyAnalystCandidate?: import("./task-graph-empty-analyst-candidate.js").EmptyAnalystCandidateLeaseAuthorizer
+  readonly loadObjectiveAnalystLocationModelContext?: ObjectiveAnalystLocationModelContextLoader
   readonly now?: () => Date
 }
-
 function record(value: unknown): Record<string, unknown> { return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {} }
 async function defaultModel(task: SubagentTaskRecord): Promise<ModelAdapter> {
   const config = applyChildModelProfileSnapshot(await loadWorkerAiConfig(task.userId), task.modelProfileSnapshot)
   return (await createHarnessModelRuntime({ primary: config, fallbacks: [], allowEnvironmentFallbacks: false })).adapter
 }
-
 export function createChildExecutor(options: ChildExecutorOptions): (input: { lease: SubagentLease; continuation?: SubagentContinuation }) => Promise<SubagentExecutionResult> {
   if (!options.treeBudget) throw new TypeError("treeBudget is required for child execution")
   return async ({ lease, continuation }) => {
@@ -83,6 +84,8 @@ export function createChildExecutor(options: ChildExecutorOptions): (input: { le
     }
     const owner = executionOwnerFence({ kind: "task", lease: executionLease })
     const verifier = await dispatchNativeVerificationTask({ lease: executionLease, owner, store: options.store, treeBudget: options.treeBudget, authorizeUsage: options.authorizeUsage, resolveModel: () => options.modelRuntimeFactory?.({ task: executionLease }) ?? defaultModel(executionLease), now: options.now }); if (verifier) return verifier
+    const location = await options.loadObjectiveAnalystLocationModelContext?.(executionLease)
+    if (location?.kind === "invalid") return { status: "failed", failureReason: "task_graph_analyst_location_binding_invalid", retryDisposition: "terminal" }
     const selectedJob = selectedJobId(lease), selectedEvidenceTask = Boolean(selectedJob && (lease.role === "scout" || lease.role === "analyst"))
     let reviewerArtifactRef: ArtifactVersionReference | undefined
     if ((lease.role === "writer" || lease.role === "reviewer") && !selectedJob) {
@@ -191,7 +194,7 @@ export function createChildExecutor(options: ChildExecutorOptions): (input: { le
       }
       return toolResult
     }
-    const contextBuilder = createChildDiscoveryModelContextBuilder(createChildContextBuilder(lease, snapshot, options.mailboxReader,
+    const contextBuilder = createChildDiscoveryModelContextBuilder(createChildContextBuilder(lease, withObjectiveAnalystLocationModelContext(snapshot, location), options.mailboxReader,
       lease.role === "writer" || lease.role === "reviewer" ? runtime.selectedJobArtifactContext?.transientSources : undefined,
       lease.role === "writer" ? runtime.writerReviewRevision?.feedback : undefined,
       continuation?.kind === "mailbox_input_pending" ? continuation.missingMessageIds : []),
@@ -240,11 +243,8 @@ export function createChildExecutor(options: ChildExecutorOptions): (input: { le
       return { status: "completed", mailboxMessageIds: contextBuilder.getMailboxMessageIds(), result: { ...childResult, ...discoveryAttemptField, ...discoveryRecoveryField(), finalText: safeFinalText, structuredResult: safeStructuredResult }, failureReason: result.errorCode }
     }
     const status = resultStatus(result.status)
-    return {
-      status,
-      ...(status === "completed" ? { mailboxMessageIds: contextBuilder.getMailboxMessageIds() } : {}),
-      result: { ...childResult, ...discoveryAttemptField, ...(result.status === "failed" ? discoveryRecoveryField() : {}), ...(result.status === "completed" && typeof result.finalText === "string" ? { finalText: projectChildFinalText(result.finalText) } : {}) },
-      failureReason: result.errorCode,
-    }
+    const envelope = { ...childResult, ...discoveryAttemptField, ...(result.status === "failed" ? discoveryRecoveryField() : {}), ...(result.status === "completed" && typeof result.finalText === "string" ? { finalText: projectChildFinalText(result.finalText) } : {}) }
+    const safeEnvelope = result.status === "failed" ? carryTrustedWorkerBudgetDenial(result, envelope) : envelope
+    return { status, ...(status === "completed" ? { mailboxMessageIds: contextBuilder.getMailboxMessageIds() } : {}), result: safeEnvelope, failureReason: result.errorCode }
   }
 }

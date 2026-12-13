@@ -175,6 +175,7 @@ function fakeClient(options: ClientOptions = {}) {
       if (sql.startsWith('SELECT task."id", task."status"')) {
         return { rows: options.taskRows ?? [validTaskRow()], rowCount: (options.taskRows ?? [validTaskRow()]).length }
       }
+      if (sql.includes('AS "eligible", plan.*')) return { rows: [{ eligible: false, id: null }], rowCount: 1 }
       if (sql.startsWith('SELECT event."type", event."itemId", event."taskId", event."idempotencyKey", event."payload"')) {
         const rows = options.events ?? []
         return { rows, rowCount: rows.length }

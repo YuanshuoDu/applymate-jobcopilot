@@ -1,4 +1,5 @@
 import { scheduledAutomationHistoryCompatibilitySql } from "../subagents/scheduled-automation-snapshot.js"
+import { ROOT_TASK_HISTORY_CHRONOLOGY_WITNESS_SCHEMA_VERSION } from "./root-task-history-chronology-witness.js"
 
 export type RootTaskHistoryCrossSessionWindowInput = Readonly<{
   currentSessionId: string; userId: string; currentTurnId: string; currentStartXid8: string
@@ -105,7 +106,7 @@ function buildCrossSessionWindow(input: RootTaskHistoryCrossSessionWindowInput, 
         AND witness."type" = 'agent.plan.root_task_history_chronology_witness' AND witness."actor" = 'orchestrator'
         AND witness."correlationId" = event."taskId" AND witness."causationId" = event."id"
         AND witness."idempotencyKey" = ('root-task-history-chronology-witness:root_terminal:' || event."id" || ':v1')
-        AND witness.payload = jsonb_build_object('schemaVersion', 'agent-harness.v2.root-task-history-chronology-witness.v1',
+        AND witness.payload = jsonb_build_object('schemaVersion', '${ROOT_TASK_HISTORY_CHRONOLOGY_WITNESS_SCHEMA_VERSION}',
           'boundary', 'root_terminal', 'boundaryEventId', event."id", 'xid8', witness.payload->>'xid8')
         AND jsonb_typeof(witness.payload->'xid8') = 'string'
         AND witness.payload->>'xid8' ~ '^[1-9][0-9]{0,19}$'

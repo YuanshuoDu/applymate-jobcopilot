@@ -1,11 +1,13 @@
 import type pg from "pg"
+import { isTrustedWorkerBudgetDenial } from "../../queue/ai-usage-bridge.js"
 import { verifyTaskGraphNodeEvidence } from "./task-graph-pg-verification.js"
 import { parseTaskGraphRepairReceipt, parseTaskGraphVerificationReport, taskGraphVerificationReportMatchesStatus } from "./task-graph-command-port.js"
 import type { TaskGraphVerificationReport } from "./task-graph-verification-report.js"
 import { currentTaskGraph, loadTaskGraph } from "./task-graph-pg-state.js"
 import { verifyScheduledPrepareTaskGraphEvidence } from "./scheduled-prepare-task-graph-verification.js"
 import { taskGraphVerificationDependencyNodeKeys } from "../planning/task-graph-verification.js"
-import { verifyCompletedScoutDependencies } from "./task-graph-pg-completed-dependency-verification.js"
+import { readTaskGraphAnalystLocationAuthority, refineTaskGraphAnalystLocationFinish, verifyTaskGraphAnalystLocationDependencies,
+  type TaskGraphAnalystLocationAuthority } from "./task-graph-pg-analyst-location-verification.js"
 import { canonicalTaskGraphJson, taskGraphLifecycleKey, type StoredTaskGraphNode } from "./task-graph-snapshot.js"
 import { dateValue, transaction } from "./pg-store-persistence.js"
 import type { PgSubagentPool, SubagentTaskRecord } from "./types.js"
@@ -17,6 +19,7 @@ import { SCHEDULED_AUDIT_ROLE, SCHEDULED_AUDIT_TASK_TYPE, SCHEDULED_AUDIT_TEMPLA
 import { prepareScheduledPostGateFinish } from "./pg-scheduled-post-gate-lifecycle.js"
 import { plainObject, stripNonterminalDiscoveryRecovery, stripTaskGraphMetadata, taskGraphVerificationResult, unverifiedFailureReport } from "./pg-store-lifecycle-result.js"
 import { interruptMatchingInSession, type SubagentInterruptSelector } from "./pg-store-subtree-interrupt.js"
+import { isOrdinaryBudgetScoutNode, isSharedOutputBudgetDeniedScoutResult, SCOUT_SHARED_OUTPUT_BUDGET_DENIAL } from "./durable-wait-historical-failure-proof.js"
 export async function prepareTaskGraphFinish(client: pg.PoolClient, input: { taskId: string; sessionId: string; attemptCount: number; status: string; retry: boolean; failureReason?: string; result: unknown; ownerId?: string; taskRole?: string; taskType?: string }): Promise<{ graph: GraphTransitionPreparation; status: string; failureReason?: string; result: unknown; reconcileDependents?: boolean }> {
   const safeInputResult = stripTaskGraphMetadata(input.result)
   const finalizedResult = (value: unknown, status: string): unknown => stripNonterminalDiscoveryRecovery(value, status, input.retry)
@@ -109,7 +112,13 @@ export async function prepareTaskGraphFinish(client: pg.PoolClient, input: { tas
           || node.templateId === "analyst" && input.taskRole === "analyst" && input.taskType === "job_analysis")
       const preserveResumeFailure = !input.retry && (input.result === null || input.result === undefined)
         && fixedTypedResumeNode && resumeFailureReason !== undefined
-      const failureReason = preserveResumeFailure ? resumeFailureReason : "task_graph_verification_unverified"
+      const preserveScoutBudgetDenial = input.failureReason === SCOUT_SHARED_OUTPUT_BUDGET_DENIAL
+        && !input.retry && Boolean(input.ownerId?.trim()) && !graph.duplicate
+        && input.taskRole === "scout" && input.taskType === "job_discovery" && isOrdinaryBudgetScoutNode(node)
+        && isSharedOutputBudgetDeniedScoutResult(input.result, input.attemptCount, false)
+        && isTrustedWorkerBudgetDenial(input.result)
+      const failureReason = preserveResumeFailure ? resumeFailureReason
+        : preserveScoutBudgetDenial ? SCOUT_SHARED_OUTPUT_BUDGET_DENIAL : "task_graph_verification_unverified"
       graph = await prepareGraphTransition(client, { taskId: input.taskId, sessionId: input.sessionId, type: "task.failed", attemptCount: input.attemptCount, failureReason })
       return { graph, status: input.status, failureReason, result: finalizedResult(taskGraphVerificationResult(safeInputResult, report, undefined, null), input.status) }
     }
@@ -118,20 +127,25 @@ export async function prepareTaskGraphFinish(client: pg.PoolClient, input: { tas
   const envelope = plainObject(safeInputResult)
   const structuredResult = envelope?.structuredResult
   const dependencyKeys = node.verification ? taskGraphVerificationDependencyNodeKeys(node.verification) : []
-  let dependencyProof: Awaited<ReturnType<typeof verifyCompletedScoutDependencies>> = null
-  if (dependencyKeys.length) {
+  const typedAnalyst = node.templateId === "analyst" && node.verificationDisposition === "typed"
+  let authority: TaskGraphAnalystLocationAuthority = { status: typedAnalyst ? "invalid_required" : "not_required" }
+  let dependencyProof: Awaited<ReturnType<typeof verifyTaskGraphAnalystLocationDependencies>> = null
+  if (typedAnalyst || dependencyKeys.length) {
     const loaded = await loadTaskGraph(client, graph.scope, true)
-    if (loaded.item && loaded.snapshot && loaded.state && loaded.state.revision === graph.expectedRevision
+    if (loaded.item?.id === graph.itemId && loaded.item.revision === graph.expectedRevision
+      && loaded.snapshot && loaded.state?.revision === graph.expectedRevision
       && canonicalTaskGraphJson(loaded.snapshot) === canonicalTaskGraphJson(graph.snapshot)) {
-      dependencyProof = await verifyCompletedScoutDependencies(client, graph.scope, loaded.snapshot, node)
+      if (typedAnalyst) authority = await readTaskGraphAnalystLocationAuthority(client, graph.scope, loaded, node)
+      if (dependencyKeys.length) dependencyProof = await verifyTaskGraphAnalystLocationDependencies(client, graph.scope, loaded.snapshot, node, authority)
     }
   }
-  const evidence = node.verificationDisposition === "typed" && node.verification
+  const ordinary = node.verificationDisposition === "typed" && node.verification
     ? await verifyTaskGraphNodeEvidence(client, { scope: { ...graph.scope, taskId: input.taskId, attemptCount: input.attemptCount }, snapshot: graph.snapshot, node, structuredResult,
       ...(dependencyKeys.length && dependencyProof ? { dependencies: dependencyProof.projections, dependencyBindings: dependencyProof.bindings } : {}),
       ...(dependencyKeys.length && dependencyProof ? { scoutJobDescriptionWitnesses: dependencyProof.jobDescriptionWitnesses } : {}),
       graphRevision: graph.expectedRevision })
     : { verified: false, report: unverifiedFailureReport(node) }
+  const evidence = "evaluation" in ordinary ? refineTaskGraphAnalystLocationFinish(ordinary, { node, authority, dependencies: dependencyProof }) : ordinary
   const typedPass = node.verificationDisposition === "typed" && evidence.verified && evidence.report.status === "passed"
   const repairReceipt = typedPass && node.repairOf ? await validateRepairTarget(client, graph, node, input.taskId, evidence.report) : null
   const repairRejected = typedPass && Boolean(node.repairOf) && !repairReceipt

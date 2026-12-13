@@ -1,5 +1,5 @@
 import type pg from "pg"
-import type { TenantScope } from "@jobcopilot/agent-protocol"
+import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, TurnIntentSchema, validate, type TenantScope } from "@jobcopilot/agent-protocol"
 import type { TurnEngineOptions } from "./turns/turn-engine-types.js"
 import type { TurnLease } from "./turns/lease.js"
 import { executionOwnerFence, type ExecutionOwnerFence } from "./execution-owner.js"
@@ -10,33 +10,28 @@ import type { HydrationScope } from "./context/steering-reconciliation-context.j
 import { injectSelectedJobMemory, type SelectedJobMemoryRecord } from "./context/selected-job-memory.js"
 import { createPgDirectSelectedJobHistoryStore } from "./context/selected-job-history-direct-store.js"
 import { createPgDirectRootTaskHistoryStore } from "./context/root-task-history-direct-store.js"
-import { selectedJobSnapshot } from "./canonical-turn-task-graph-context.js"
+import { appendObjectiveTailorCandidateCatalog, selectedJobSnapshot } from "./canonical-turn-task-graph-context.js"
+import type { ObjectiveTailorCandidateCatalog } from "./subagents/objective-tailor-candidate.js"
+import type { TaskGraphReadScope } from "./subagents/task-graph-command-port.js"
 import type { StepContextSnapshot } from "./context/step-context-builder.js"
-import {
-  projectRootTaskGoalCriteria, rootTaskVerificationRequirementsObservation, rootTaskSponsorshipTargetCountryObservation,
-  ROOT_TASK_VERIFICATION_REQUIREMENTS_OBSERVATION_ID, ROOT_TASK_SPONSORSHIP_TARGET_COUNTRY_OBSERVATION_ID, type RootTaskGoalObjective,
-} from "./context/root-task-goal-criteria-context.js"
+import { projectRootTaskGoalCriteria, rootTaskVerificationRequirementsObservation, rootTaskSponsorshipTargetCountryObservation,
+  ROOT_TASK_VERIFICATION_REQUIREMENTS_OBSERVATION_ID, ROOT_TASK_SPONSORSHIP_TARGET_COUNTRY_OBSERVATION_ID, type RootTaskGoalObjective } from "./context/root-task-goal-criteria-context.js"
 import { resolveRootTaskVerificationRequirements } from "./context/root-task-objective.js"
 import { taskGraphObjectiveProgressObservation, TASK_GRAPH_OBJECTIVE_PROGRESS_OBSERVATION_ID } from "./context/task-graph-objective-progress.js"
-import {
-  appendCanonicalSelectedJobHistory, appendCanonicalSelectedJobHistoryOutcomes,
-  type DirectSelectedJobHistoryReader, type SelectedJobHistoryReader,
-} from "./canonical-turn-selected-job-history.js"
-import { appendCanonicalRootTaskHistory, buildCanonicalRootTaskHistoryContext, withoutCallerSearchFootprints,
-  type DirectRootTaskHistoryReader } from "./canonical-turn-root-task-history.js"
+import { appendCanonicalSelectedJobHistory, appendCanonicalSelectedJobHistoryOutcomes, type DirectSelectedJobHistoryReader,
+  type SelectedJobHistoryReader } from "./canonical-turn-selected-job-history.js"
+import { appendCanonicalRootTaskHistory, buildCanonicalRootTaskHistoryContext, withoutCallerSearchFootprints, type DirectRootTaskHistoryReader } from "./canonical-turn-root-task-history.js"
 import { rootTaskHistoryObjectiveDigest } from "./context/root-task-history-fence.js"
 import { canonicalJson } from "./context/context-snapshot-json.js"
 import { loadOrCreateDiscoveryPersonaSnapshot } from "./context/discovery-persona-facts-pg.js"
 import { discoveryPersonaContextBlocks } from "./context/discovery-persona-context-blocks.js"
 import { TurnEngineError } from "./turns/turn-engine-output.js"
 import { TurnLeaseError } from "./turns/lease.js"
-import { readPrivateSponsorshipContext } from "./subagents/sponsorship-private-context-reader.js"
-import { hasSponsorshipWaitHint, withPrivateSponsorshipContext } from "./subagents/sponsorship-private-context-projection.js"
+import { readCanonicalTurnSponsorshipContext } from "./canonical-turn-sponsorship-context.js"
+import { TurnStateRefreshRetryError } from "./turns/turn-execution-question.js"
 
 type ContextBuilder = TurnEngineOptions["contextBuilder"]
-type BaseBuilder = Pick<ContextBuilder, "build"> & {
-  buildInTransaction?: (transaction: import("./context/input-claim-store.js").InputClaimTransaction, request: StepContextRequest) => Promise<import("./context/step-context-builder.js").StepContext>
-}
+type BaseBuilder = Pick<ContextBuilder, "build"> & { buildInTransaction?: (transaction: import("./context/input-claim-store.js").InputClaimTransaction, request: StepContextRequest) => Promise<import("./context/step-context-builder.js").StepContext> }
 
 type Input = Readonly<{
   pool: Pick<pg.Pool, "connect">
@@ -52,6 +47,8 @@ type Input = Readonly<{
   taskGraphTemplateRoles?: Readonly<Record<string, string>>
   planningEnabled: boolean
   selectedJobMode: boolean
+  objectiveTaskGraphMode?: boolean
+  readObjectiveTailorCatalog?: (scope: TaskGraphReadScope) => Promise<ObjectiveTailorCandidateCatalog | undefined>
   discoveryPersonaMemoryEnabled?: boolean
   selectedJobMemories?: readonly SelectedJobMemoryRecord[]
   selectedJobId?: string
@@ -59,6 +56,7 @@ type Input = Readonly<{
   /** Explicit adapter for callers that still supply compaction-captured records. Production uses the direct source reader. */
   selectedJobHistoryReader?: SelectedJobHistoryReader
   rootTaskHistoryDirectReader?: DirectRootTaskHistoryReader
+  certifiedObjectiveSnapshot?: boolean | "certified-explicit"
   crossSessionRootTaskHistoryEnabled?: boolean
   objectiveHistoryIndexEnabled?: boolean
   currentRootBudgetReader?: (owner: ExecutionOwnerFence) => Promise<CurrentRootBudgetObservation>
@@ -83,6 +81,8 @@ export function canonicalSteeringHydrationScope(input: Pick<Input, "planningEnab
 }
 
 export function createCanonicalTurnContextBuilder(input: Input): ContextBuilder {
+  const objectiveTailorCatalogReader = input.objectiveTaskGraphMode === true && input.planningEnabled && !input.selectedJobMode
+    && hasObjectiveTaskGraphIntent(input.turnInput) ? input.readObjectiveTailorCatalog : undefined
   const reconciliationScope = canonicalSteeringHydrationScope(input)
   const discoveryMemoryEnabled = input.discoveryPersonaMemoryEnabled === true && input.planningEnabled && !input.selectedJobMode
   const loadDiscoveryPersonaMemory = async (stepId: string) => {
@@ -107,14 +107,21 @@ export function createCanonicalTurnContextBuilder(input: Input): ContextBuilder 
   const directHistoryReader = input.selectedJobMode
     ? input.selectedJobDirectHistoryReader ?? (input.selectedJobHistoryReader ? undefined : createPgDirectSelectedJobHistoryStore(input.pool))
     : undefined
+  const mode = input.certifiedObjectiveSnapshot
+  const explicit = mode === "certified-explicit"
+  if (explicit && (input.baseBuilder || input.rootTaskHistoryDirectReader))
+    throw new TypeError("certified_history_requires_native_runtime_and_cross_session_history")
+  const certified = (mode === true || explicit) && input.crossSessionRootTaskHistoryEnabled === true && !input.baseBuilder
   const rootTaskHistoryReader = input.planningEnabled && !input.selectedJobMode
-    ? input.rootTaskHistoryDirectReader ?? createPgDirectRootTaskHistoryStore(input.pool)
+    ? input.rootTaskHistoryDirectReader ?? (certified
+      ? createPgDirectRootTaskHistoryStore(input.pool, { certifiedObjectiveSnapshot: mode })
+      : createPgDirectRootTaskHistoryStore(input.pool))
     : undefined
   return {
     objectiveProgressGoalRevision: () => input.rootTaskObjective
       ? rootTaskHistoryObjectiveDigest(input.turnInput, { goal: input.rootTaskObjective.goal, successCriteria: input.rootTaskObjective.successCriteria }) : undefined,
     build: async request => {
-      let snapshot: StepContextSnapshot = withoutCallerSearchFootprints(request.snapshot)
+      let snapshot: StepContextSnapshot = appendObjectiveTailorCandidateCatalog(withoutCallerSearchFootprints(request.snapshot), undefined, undefined)
       if (input.selectedJobMode) {
         snapshot = injectSelectedJobMemory({ snapshot: selectedJobSnapshot(snapshot), records: input.selectedJobMemories ?? [], jobId: input.selectedJobId, turnId: input.lease.turnId, rootTaskId: input.rootTaskId })
         if (directHistoryReader) snapshot = await appendCanonicalSelectedJobHistoryOutcomes({
@@ -167,6 +174,18 @@ export function createCanonicalTurnContextBuilder(input: Input): ContextBuilder 
       })
       if (objectiveProgress) toolObservations.push(objectiveProgress)
       snapshot = { ...snapshot, rootTaskGoalCriteria, toolObservations }
+      if (objectiveTailorCatalogReader && snapshot.taskGraphRevision !== undefined) {
+        const readScope: TaskGraphReadScope = { userId: input.scope.userId, sessionId: input.lease.sessionId, turnId: input.lease.turnId,
+          rootTaskId: input.rootTaskId, parentTaskId: input.rootTaskId, turnLeaseOwner: input.lease.ownerId,
+          turnLeaseVersion: input.lease.leaseVersion, parentLeaseOwner: input.lease.ownerId, parentAttemptCount: input.rootAttemptCount }
+        try {
+          const catalog = await objectiveTailorCatalogReader(readScope)
+          snapshot = appendObjectiveTailorCandidateCatalog(snapshot, catalog, snapshot.taskGraphRevision)
+        } catch (error: unknown) {
+          if (error instanceof TurnLeaseError || error instanceof TurnEngineError) throw error
+          throw new TurnStateRefreshRetryError()
+        }
+      }
       let built: import("./context/step-context-builder.js").StepContext
       if (rootTaskHistoryReader && base.buildInTransaction && rootTaskHistoryReader.loadWithClient) {
         built = await buildCanonicalRootTaskHistoryContext({ pool: input.pool, scope: input.scope, lease: input.lease,
@@ -186,18 +205,7 @@ export function createCanonicalTurnContextBuilder(input: Input): ContextBuilder 
         const memory = await loadDiscoveryPersonaMemory(request.stepId)
         extraBlocks.push(...discoveryPersonaContextBlocks(memory.projection))
       }
-      if (input.planningEnabled && !input.selectedJobMode && hasSponsorshipWaitHint(snapshot)) {
-        try {
-          const entries = await readPrivateSponsorshipContext(input.pool, {
-            userId: request.scope.userId, sessionId: request.sessionId, turnId: request.turnId,
-            taskId: request.taskId ?? "", rootTaskId: input.rootTaskId, rootAttemptCount: input.rootAttemptCount,
-            turnLeaseOwner: input.lease.ownerId, turnLeaseVersion: input.lease.leaseVersion, stepId: request.stepId,
-          }, snapshot.toolObservations.filter(observation => observation.id.startsWith("wait-result:")))
-          extraBlocks.push(...withPrivateSponsorshipContext([], entries))
-        } catch {
-          // Optional source enrichment must never stop the Root's ordinary planning step.
-        }
-      }
+      extraBlocks.push(...await readCanonicalTurnSponsorshipContext(input, request, snapshot))
       if (extraBlocks.length === 0) return built
       const blocks = [...built.blocks, ...extraBlocks].sort((left, right) => {
         const layerOrder = ["system", "profile", "goal", "steer_history", "business", "tool_observation", "pending_input"]
@@ -206,8 +214,7 @@ export function createCanonicalTurnContextBuilder(input: Input): ContextBuilder 
       const context = { ...built, blocks }
       let canonical: string
       try {
-        canonical = canonicalJson({ schemaVersion: context.schemaVersion, sessionId: context.sessionId, turnId: context.turnId,
-          stepId: context.stepId, inputThroughSequence: context.inputThroughSequence.toString(), consumedInputIds: context.consumedInputIds, blocks })
+        canonical = canonicalJson({ schemaVersion: context.schemaVersion, sessionId: context.sessionId, turnId: context.turnId, stepId: context.stepId, inputThroughSequence: context.inputThroughSequence.toString(), consumedInputIds: context.consumedInputIds, blocks })
       } catch {
         const withoutPrivateSponsorship = blocks.filter(block => block.id !== "sponsorship-private-guidance"
           && !block.id.startsWith("sponsorship-private-source-"))
@@ -215,9 +222,7 @@ export function createCanonicalTurnContextBuilder(input: Input): ContextBuilder 
           throw new TurnEngineError("persistence_conflict", "Discovery memory could not be verified; start a new Turn.")
         }
         try {
-          canonical = canonicalJson({ schemaVersion: context.schemaVersion, sessionId: context.sessionId, turnId: context.turnId,
-            stepId: context.stepId, inputThroughSequence: context.inputThroughSequence.toString(), consumedInputIds: context.consumedInputIds,
-            blocks: withoutPrivateSponsorship })
+          canonical = canonicalJson({ schemaVersion: context.schemaVersion, sessionId: context.sessionId, turnId: context.turnId, stepId: context.stepId, inputThroughSequence: context.inputThroughSequence.toString(), consumedInputIds: context.consumedInputIds, blocks: withoutPrivateSponsorship })
           return { ...built, blocks: withoutPrivateSponsorship, canonicalJson: canonical }
         } catch {
           throw new TurnEngineError("persistence_conflict", "Discovery memory could not be verified; start a new Turn.")
@@ -231,4 +236,14 @@ export function createCanonicalTurnContextBuilder(input: Input): ContextBuilder 
       },
     } : {}),
   }
+}
+
+function hasObjectiveTaskGraphIntent(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false
+  const root = value as Record<string, unknown>
+  if (Object.hasOwn(root, "input")) return false
+  const descriptor = Object.getOwnPropertyDescriptor(root, "intent")
+  const intent = descriptor?.enumerable && Object.hasOwn(descriptor, "value") ? descriptor.value : undefined
+  return validate(TurnIntentSchema, intent) && intent.kind === OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.kind
+    && intent.version === OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.version
 }

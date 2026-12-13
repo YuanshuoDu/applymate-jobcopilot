@@ -1,6 +1,7 @@
 "use client"
 import React, { useEffect, useRef, useState } from "react"
-import { useI18n } from "@/lib/i18n"
+import { useI18n, type Lang } from "@/lib/i18n"
+import { taskGraphPlanLabel } from "@/lib/task-graph-plan-labels"
 import { childWorkerFailureText } from "./child-worker-failure"
 import type { TimelineItem } from "./timeline-reducer"
 import type { TaskTreeNode } from "./types"
@@ -194,7 +195,7 @@ export function restoreTaskInterruptFocus(trigger: HTMLElement | null, fallback:
   target?.focus()
 }
 
-function renderNodes(nodes: readonly TaskTreeNode[], depth: number, selectedId: string | undefined, onSelect: (node: TaskTreeNode) => void, t: (key: string) => string, lang: string): React.ReactNode {
+function renderNodes(nodes: readonly TaskTreeNode[], depth: number, selectedId: string | undefined, onSelect: (node: TaskTreeNode) => void, t: (key: string) => string, lang: Lang): React.ReactNode {
   if (depth >= 5) return null
   return nodes.map(node => (
     <React.Fragment key={node.id}>
@@ -208,7 +209,7 @@ function renderNodes(nodes: readonly TaskTreeNode[], depth: number, selectedId: 
       >
         <span style={{ color: "var(--primary)", fontSize: 11, fontWeight: 700 }}>{kindLabel(node.kind, t)}</span>
         <span style={{ flex: 1, textAlign: "left" }}>{node.label}</span>
-        <span style={{ color: "var(--text-muted)", fontSize: 11 }}>{statusLabel(node.status, t)}</span>
+        <span style={{ color: "var(--text-muted)", fontSize: 11 }}>{statusLabel(node.status, t, lang)}</span>
       </button>
       {node.resultAvailable && <span style={{ marginLeft: depth * 16 + 8, color: "var(--text-muted)", fontSize: 10 }}>{t('agent.toolResult')}</span>}
       {(node.childFailure || node.detail) && <span style={{ marginLeft: depth * 16 + 8, color: "var(--c-danger)", fontSize: 10, overflowWrap: "anywhere" }}>{node.childFailure ? childWorkerFailureText(node.childFailure, lang) : node.detail}</span>}
@@ -238,8 +239,9 @@ function kindLabel(kind: TaskTreeNode["kind"], t: (key: string) => string): stri
   return t("agent.tasks")
 }
 
-function statusLabel(status: string, t: (key: string) => string): string {
-  if (status === "queued" || status === "retrying") return t("agent.queuedTasks")
+function statusLabel(status: string, t: (key: string) => string, lang: Lang): string {
+  if (status === "retrying") return taskGraphPlanLabel(lang, "agent.taskGraph.status.retrying")
+  if (status === "queued") return t("agent.queuedTasks")
   if (status === "running" || status === "in_progress" || status === "started" || status === "streaming") return t("agent.running")
   if (status.startsWith("waiting")) return t("agent.waiting")
   if (status === "completed" || status === "passed") return t("agent.done")

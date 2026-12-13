@@ -189,7 +189,7 @@ describe("ObjectiveStartCommandService validation", () => {
       } as const
       await service.start(unsafeCommand({ ...command("Find Dublin roles"), clientMessageId: "start_valid", verificationRequirements: validRequirements, sponsorshipTargetCountry }))
       expect(createRootTurn.mock.calls[0]?.[6]).toEqual(validRequirements)
-      expect(createRootTurn.mock.calls[0]?.[8]).toEqual(sponsorshipTargetCountry)
+      expect(createRootTurn.mock.calls[0]?.[8]).toEqual({ sponsorshipTargetCountry })
       expect(createRootTurn.mock.calls[0]?.[5]).toEqual(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT)
 
       createRootTurn.mockClear()

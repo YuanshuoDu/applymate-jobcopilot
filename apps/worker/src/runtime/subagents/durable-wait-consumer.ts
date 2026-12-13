@@ -5,7 +5,7 @@ import type { TurnLease } from "../turns/lease.js"
 import { parseTaskGraphRepairReceipt, parseTaskGraphVerificationReport, taskGraphVerificationReportMatchesStatus, type TaskGraphRepairReceipt, type TaskGraphVerificationReport } from "./task-graph-command-port.js"
 import { canonicalTaskGraphJson, type TaskGraphSnapshot } from "./task-graph-snapshot.js"
 import { durableWaitReportMatchesCurrent, projectDurableWaitOutcome, readDurableWaitSnapshot, revalidateDurableWaitDependencies, type DurableWaitProjection } from "./durable-wait-dependency-revalidation.js"
-import { readConsumedTaskGraphFailureReport } from "./durable-wait-historical-failure-proof.js"
+import { filterReplayedFailureReason, readConsumedTaskGraphFailureReport } from "./durable-wait-historical-failure-proof.js"
 import { persistPreparedSponsorshipWaitOutcome, readMatchedDurableSponsorshipWaitObservations, readMatchedPersistedSponsorshipWaitObservations, stripSponsorshipWaitObservations } from "./sponsorship-durable-wait.js"
 import { isTerminalSubagentStatus } from "./types.js"
 type Queryable = Pick<pg.PoolClient, "query">; type Row = Record<string, unknown>
@@ -212,7 +212,7 @@ async function storedOutcome(client: Queryable, scope: Parameters<typeof readDur
     const repairOf = node?.repairOf?.graphRootTaskId === rootTaskId ? node.repairOf : undefined
     const repairReceipt = hasReceipt && node ? parseTaskGraphRepairReceipt(task.repairReceipt, { repairOf, repairNodeKey: node.key, repairTaskId: node.taskId, report: verificationReport }) : undefined
     if (hasReceipt && !repairReceipt || node?.repairOf && childStatus === "completed" && verificationReport?.status === "passed" && !repairReceipt) return null
-    states.push({ taskId: task.taskId, status: childStatus, role, result: resultInfo(Object.prototype.hasOwnProperty.call(task, "result") ? task.result : null), failureReason: failure(task.failureReason), ...(verificationReport ? { verificationReport } : {}), ...(repairReceipt ? { repairReceipt } : {}) })
+    states.push({ taskId: task.taskId, status: childStatus, role, result: resultInfo(Object.prototype.hasOwnProperty.call(task, "result") ? task.result : null), failureReason: failure(filterReplayedFailureReason(task.failureReason, authoritative.failureReason)), ...(verificationReport ? { verificationReport } : {}), ...(repairReceipt ? { repairReceipt } : {}) })
   }
   const prepared = seen.size === targetIds.length ? makeOutcome(waitId, status, targetIds, matchedIds, states, currentMode) : null
   return persistPreparedSponsorshipWaitOutcome(prepared, readMatchedPersistedSponsorshipWaitObservations(raw.tasks, targets, matchedIds))

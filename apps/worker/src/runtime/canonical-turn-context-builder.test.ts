@@ -1,6 +1,6 @@
 import type pg from "pg"
 import { beforeEach, describe, expect, it, vi } from "vitest"
-import type { TenantScope } from "@jobcopilot/agent-protocol"
+import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, SELECTED_JOB_BATCH_PREPARATION_INTENT, type TenantScope } from "@jobcopilot/agent-protocol"
 import type { ModelAdapter } from "@jobcopilot/agent-model"
 import type { InputClaimStore, InputClaimTransaction } from "./context/input-claim-store.js"
 import { StepContextBuilder, type ContextOwnerFence, type StepContextRequest } from "./context/step-context-builder.js"
@@ -10,7 +10,7 @@ import { buildCognitiveActionAgenda } from "./turns/cognitive-action-agenda.js"
 import { progressCheckpointFromStepContext } from "./progress.js"
 import {
   TASK_GRAPH_REPAIR_RECEIPT_SCHEMA_VERSION, TASK_GRAPH_RESULT_PROJECTION_SCHEMA,
-  type TaskGraphCurrentState,
+  type TaskGraphCurrentState, type TaskGraphReadScope,
 } from "./subagents/task-graph-command-port.js"
 import { currentTaskGraph, type GraphTaskRow, type LoadedGraph } from "./subagents/task-graph-pg-state.js"
 import { resolveTaskGraphRepairDependencies } from "./subagents/task-graph-dependency-context.js"
@@ -28,9 +28,13 @@ import { projectLoadedRootTaskHistoryGraph } from "./context/root-task-history-l
 import { ROOT_TASK_SPONSORSHIP_TARGET_COUNTRY_OBSERVATION_ID, ROOT_TASK_VERIFICATION_REQUIREMENTS_OBSERVATION_ID } from "./context/root-task-goal-criteria-context.js"
 import { TASK_GRAPH_OBJECTIVE_PROGRESS_OBSERVATION_ID } from "./context/task-graph-objective-progress.js"
 import { createCanonicalTurnContextBuilder } from "./canonical-turn-context-builder.js"
-import { mergeTaskGraphCurrentObservation } from "./canonical-turn-task-graph-context.js"
+import { mergeTaskGraphCurrentObservation, OBJECTIVE_TAILOR_CANDIDATE_CATALOG_OBSERVATION_ID } from "./canonical-turn-task-graph-context.js"
+import { OBJECTIVE_TAILOR_CANDIDATE_CATALOG_SCHEMA } from "./subagents/objective-tailor-candidate.js"
+import { TurnStateRefreshRetryError } from "./turns/turn-execution-question.js"
+import { classifyTurnFailure } from "./turns/dlq.js"
 import type { DirectSelectedJobHistoryReader, SelectedJobHistoryReader } from "./canonical-turn-selected-job-history.js"
 import type { DirectRootTaskHistoryReader } from "./canonical-turn-root-task-history.js"
+import * as rootTaskHistoryDirectStore from "./context/root-task-history-direct-store.js"
 import type { DirectRootTaskHistoryLoadInput } from "./context/root-task-history-direct-store.js"
 import type { StepContext } from "./context/step-context-builder.js"
 import type { TurnLease } from "./turns/lease.js"
@@ -313,6 +317,59 @@ function loadedHistoryGraphFixture(): LoadedGraph {
 }
 
 describe("canonical Turn context builder", () => {
+  it("loads and projects the current tailoring catalog only for an exact Objective TaskGraph root", async () => {
+    const catalog = { schemaVersion: OBJECTIVE_TAILOR_CANDIDATE_CATALOG_SCHEMA, graphRevision: 7,
+      candidates: [{ candidateRef: `otc1_${"b".repeat(64)}`, title: "Engineer", company: "Example", score: 8 }] }
+    const reader = vi.fn(async (_scope: TaskGraphReadScope) => catalog as typeof catalog | undefined)
+    let captured: StepContextRequest["snapshot"] | undefined
+    const baseBuilder = { build: vi.fn(async request => {
+      captured = request.snapshot
+      return { schemaVersion: "agent-harness.v2" as const, sessionId: request.sessionId, turnId: request.turnId,
+        stepId: request.stepId, inputThroughSequence: 0n, consumedInputIds: [], blocks: [], canonicalJson: "{}" }
+    }) }
+    const turnInput = { goal: "Find roles", intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT }
+    const build = async (objectiveTaskGraphMode: boolean, selectedJobMode: boolean, inputValue: unknown = turnInput) => {
+      const inputStore = store([])
+      const builder = createCanonicalTurnContextBuilder({
+        pool: { connect: async () => { throw new Error("injected catalog reader avoids database access") } } as unknown as Pick<pg.Pool, "connect">,
+        store: inputStore, baseBuilder, scope, lease, rootTaskId: "root-a", rootAttemptCount: 2,
+        turnInput: inputValue, rootTaskObjective: { goal: "Find roles", successCriteria: [] }, planningEnabled: true,
+        selectedJobMode, objectiveTaskGraphMode, readObjectiveTailorCatalog: reader,
+        rootTaskHistoryDirectReader: { load: async () => [] }, currentRootBudgetReader: async () => unavailableBudget,
+      })
+      return builder.build({ scope, sessionId: lease.sessionId, turnId: lease.turnId, stepId: "tailor-step",
+        snapshot: { system: [], profile: [], steerHistory: [], businessRefs: [], toolObservations: [], taskGraphRevision: 7 } })
+    }
+
+    await build(true, false)
+    const observation = captured?.toolObservations.find(item => item.id === OBJECTIVE_TAILOR_CANDIDATE_CATALOG_OBSERVATION_ID)
+    expect(observation?.content).toEqual({ kind: "objective_tailor_candidate_catalog", catalog })
+    expect(reader).toHaveBeenCalledOnce()
+    expect(reader.mock.calls[0]?.[0]).toEqual({ userId: scope.userId, sessionId: lease.sessionId, turnId: lease.turnId,
+      rootTaskId: "root-a", parentTaskId: "root-a", turnLeaseOwner: lease.ownerId, turnLeaseVersion: lease.leaseVersion,
+      parentLeaseOwner: lease.ownerId, parentAttemptCount: 2 })
+
+    reader.mockResolvedValueOnce(undefined)
+    await build(true, false)
+    expect(captured?.toolObservations.some(item => item.id === OBJECTIVE_TAILOR_CANDIDATE_CATALOG_OBSERVATION_ID)).toBe(false)
+
+    reader.mockRejectedValueOnce(new Error("PRIVATE_CATALOG_READ_FAILURE"))
+    const beforeUnavailableRead = baseBuilder.build.mock.calls.length
+    const retryError = await build(true, false).then(() => undefined, error => error)
+    expect(retryError).toBeInstanceOf(TurnStateRefreshRetryError)
+    expect(String(retryError)).not.toContain("PRIVATE_CATALOG_READ_FAILURE")
+    expect(classifyTurnFailure(retryError, 0)).toEqual({ disposition: "retry", reasonCode: "execution_failed" })
+    expect(classifyTurnFailure(retryError, 4)).toEqual({ disposition: "dead_letter", reasonCode: "max_retries_exhausted" })
+    expect(baseBuilder.build).toHaveBeenCalledTimes(beforeUnavailableRead)
+
+    reader.mockClear()
+    await build(false, false)
+    await build(true, true)
+    await build(true, false, { goal: "Batch", intent: SELECTED_JOB_BATCH_PREPARATION_INTENT })
+    expect(reader).not.toHaveBeenCalled()
+    expect(captured?.toolObservations.some(item => item.id === OBJECTIVE_TAILOR_CANDIDATE_CATALOG_OBSERVATION_ID)).toBe(false)
+  })
+
   it("derives the private Root goal revision from the persisted Turn and matching Root objective", () => {
     const turnInput = { input: { goal: "Find EU roles", successCriteria: ["Return verified candidates"], verificationRequirements: {
       schemaVersion: "agent-harness.v2.objective-requirements.v1",
@@ -492,12 +549,63 @@ describe("canonical Turn context builder", () => {
     expect(calls).toEqual([])
   })
 
+  it.each([
+    { name: "the legacy switches", expected: "legacy", overrides: {
+      objectiveHistoryIndexEnabled: true, turnInput: { certifiedObjectiveSnapshot: true, privateTerminalHistoryMaintenance: "certified" },
+    } },
+    { name: "the private v2 option on an ordinary planner", expected: "certified", overrides: { certifiedObjectiveSnapshot: true } },
+    { name: "the native explicit mode", expected: "certified-explicit", overrides: { certifiedObjectiveSnapshot: "certified-explicit" } },
+    { name: "a selected-job Root in explicit mode", expected: "none", overrides: { certifiedObjectiveSnapshot: "certified-explicit", selectedJobMode: true } },
+    { name: "the disabled cross-Session switch", expected: "legacy", overrides: {
+      certifiedObjectiveSnapshot: true, crossSessionRootTaskHistoryEnabled: false,
+    } },
+    { name: "a supplied base context adapter", expected: "legacy", overrides: {
+      certifiedObjectiveSnapshot: true, baseBuilder: new StepContextBuilder(store([])),
+    } },
+    { name: "a non-planning Turn", expected: "none", overrides: { certifiedObjectiveSnapshot: true, planningEnabled: false } },
+    { name: "a selected-job Root", expected: "none", overrides: { certifiedObjectiveSnapshot: true, selectedJobMode: true } },
+  ] satisfies ReadonlyArray<{
+    name: string; expected: string; overrides: Partial<Parameters<typeof createCanonicalTurnContextBuilder>[0]>
+  }>)("selects the native history store for $name", ({ expected, overrides }) => {
+    const { pool } = checkedOutPool()
+    const directStore = vi.spyOn(rootTaskHistoryDirectStore, "createPgDirectRootTaskHistoryStore")
+    try {
+      createCanonicalTurnContextBuilder({
+        pool, store: store([]), scope, lease, rootTaskId: "root-a", rootAttemptCount: 1,
+        planningEnabled: true, selectedJobMode: false, crossSessionRootTaskHistoryEnabled: true, ...overrides,
+      })
+      if (expected === "none") {
+        expect(directStore).not.toHaveBeenCalled()
+      } else if (expected === "certified" || expected === "certified-explicit") {
+        expect(directStore).toHaveBeenCalledExactlyOnceWith(pool, { certifiedObjectiveSnapshot: expected === "certified-explicit" ? expected : true })
+        expect(directStore.mock.results[0]?.value.certifiedObjective).toMatchObject({ version: 1,
+          ...(expected === "certified-explicit" ? { explicitObjective: true } : {}) })
+      } else {
+        expect(directStore).toHaveBeenCalledExactlyOnceWith(pool)
+        expect(directStore.mock.results[0]?.value.certifiedObjective).toBeUndefined()
+      }
+      expect(pool.connect).not.toHaveBeenCalled()
+    } finally { directStore.mockRestore() }
+  })
+
+  it.each([{ baseBuilder: new StepContextBuilder(store([])) }, { rootTaskHistoryDirectReader: { load: async () => [] } }])(
+    "rejects an injected context adapter in explicit mode", overrides => {
+      const { pool } = checkedOutPool()
+      expect(() => createCanonicalTurnContextBuilder({
+        pool, store: store([]), scope, lease, rootTaskId: "root-a", rootAttemptCount: 1,
+        planningEnabled: true, selectedJobMode: false, crossSessionRootTaskHistoryEnabled: true,
+        certifiedObjectiveSnapshot: "certified-explicit", ...overrides,
+      })).toThrow("certified_history_requires_native_runtime_and_cross_session_history")
+      expect(pool.connect).not.toHaveBeenCalled()
+    },
+  )
+
   it("refuses cross-session reads through a legacy reader even when caller flags request them", async () => {
     const load = vi.fn(async (_request: DirectRootTaskHistoryLoadInput) => [])
     const reader: DirectRootTaskHistoryReader = { load }
     const pool = { connect: async () => { throw new Error("injected readers avoid a database connection") } } as unknown as Pick<pg.Pool, "connect">
     const build = (options: { planningEnabled: boolean; selectedJobMode: boolean; objectiveHistoryIndexEnabled?: boolean;
-      crossSessionRootTaskHistoryEnabled?: boolean; turnInput?: unknown }) => createCanonicalTurnContextBuilder({
+      certifiedObjectiveSnapshot?: boolean; crossSessionRootTaskHistoryEnabled?: boolean; turnInput?: unknown }) => createCanonicalTurnContextBuilder({
       pool, store: store([]), scope, lease, rootTaskId: "root-a", rootAttemptCount: 2,
       ...options, rootTaskHistoryDirectReader: reader,
       currentRootBudgetReader: async () => unavailableBudget,
@@ -509,7 +617,7 @@ describe("canonical Turn context builder", () => {
     expect(load).toHaveBeenCalledWith(expect.objectContaining({ crossSessionRootTaskHistoryEnabled: false }))
     load.mockClear()
     await build({ planningEnabled: true, selectedJobMode: false, crossSessionRootTaskHistoryEnabled: true,
-      turnInput: { objectiveHistoryIndexEnabled: true } })
+      certifiedObjectiveSnapshot: true, turnInput: { objectiveHistoryIndexEnabled: true } })
     expect(load).toHaveBeenCalledWith(expect.objectContaining({ crossSessionRootTaskHistoryEnabled: false }))
     load.mockClear()
     await build({ planningEnabled: false, selectedJobMode: false, objectiveHistoryIndexEnabled: true, crossSessionRootTaskHistoryEnabled: true })
