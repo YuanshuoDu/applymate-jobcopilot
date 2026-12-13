@@ -510,6 +510,26 @@ describe("approved reviewed Greenhouse native form", () => {
     expect(fixture.field.fill).toHaveBeenCalledOnce();
     expect(fixture.submitter.click).not.toHaveBeenCalled();
   });
+
+  it("does not click when Stop arrives during the final resume DOM check", async () => {
+    const fixture = nativePage();
+    const prepared = await prepareReviewedGreenhouseSubmitForm(fixture.page);
+    const controller = new AbortController();
+    const evaluate = fixture.form.evaluate.getMockImplementation()!;
+    let checks = 0;
+    fixture.form.evaluate.mockImplementation(async (fn, args) => {
+      const current = await evaluate(fn, args);
+      if (++checks === 3) controller.abort();
+      return current;
+    });
+    const protection = guards();
+    protection.beforeWrite.mockImplementation(async () => !!await prepared!.stageResume({ filename: "resume.pdf", mimeType: "application/pdf", buffer: Buffer.from("%PDF-approved") }));
+
+    await expect(prepared!.submit(exact, controller.signal, protection)).resolves.toMatchObject({ outcome: "blocked" });
+    expect(checks).toBe(3);
+    expect(protection.beforeSubmit).toHaveBeenCalledOnce();
+    expect(fixture.submitter.click).not.toHaveBeenCalled();
+  });
 });
 
 describe("detectFlow", () => {
