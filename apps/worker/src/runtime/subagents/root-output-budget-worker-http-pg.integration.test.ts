@@ -7,12 +7,15 @@ import { fileURLToPath } from "node:url"
 import { Pool } from "pg"
 import { describe, expect, it, vi } from "vitest"
 
+const usageRouteMocks = vi.hoisted(() => ({ loadAgentRoute: vi.fn() }))
+
 vi.mock("@/lib/entitlements", () => ({
   resolveAiAccess: async () => "allowed",
   getEffectiveEntitlements: async () => ({ limits: { ai_credits: 10 } }),
 }))
-vi.mock("@jobcopilot/shared/llm", () => ({
-  loadWorkerAiConfig: async () => ({ provider: "anthropic", model: "fixture-root-http-budget", credentialSource: "platform" }),
+vi.mock("@jobcopilot/shared/llm", async importOriginal => ({
+  ...await importOriginal<typeof import("@jobcopilot/shared/llm")>(),
+  loadWorkerAgentAiRoute: usageRouteMocks.loadAgentRoute,
 }))
 
 const database = process.env.AGENT_RUNTIME_PG_TEST_URL
@@ -31,7 +34,7 @@ if (enabled && (
 )) throw new Error("The Worker HTTP budget test requires the catalog's disposable loopback PostgreSQL and Redis services")
 
 type UsageInput = {
-  userId: string; sessionId?: string; turnId?: string; stepId?: string; attemptId?: string
+  userId: string; provider?: string; model?: string; modelSettingsVersion?: string; sessionId?: string; turnId?: string; stepId?: string; attemptId?: string
   operationId?: string; startProtocolVersion?: number; outputTokens?: number; leaseOwnerId?: string; leaseVersion?: number
   executionOwner?: {
     kind: "turn" | "task"; leaseOwnerId?: string; leaseVersion?: number
@@ -40,7 +43,7 @@ type UsageInput = {
 }
 type Exchange = {
   operation: "authorize" | "start" | "settle" | "release"; input: UsageInput
-  status: number; code?: string; cap?: number; operationId?: string
+  status: number; code?: string; cap?: number; operationId?: string; modelSettingsVersion?: string
 }
 type Marker = { type: "worker_ready" | "root_started" | "scout_spawned" | "unexpected_execution" | "worker_failed"; cap?: number; stage?: string }
 type WorkerExit = Readonly<{ state: "exited"; code: number | null; signal: NodeJS.Signals | null }>
@@ -97,14 +100,17 @@ async function loopbackRoute(post: (request: Request) => Promise<Response>, exch
         body: raw,
       }))
       const payload = await actual.text()
-      const { code, maxOutputTokens: cap, operationId } = JSON.parse(payload) as { code?: string; maxOutputTokens?: number; operationId?: string }
-      const { userId, sessionId, turnId, stepId, attemptId, startProtocolVersion, outputTokens, leaseOwnerId, leaseVersion, executionOwner } = input
+      const { code, maxOutputTokens: cap, operationId, modelSettingsVersion } = JSON.parse(payload) as {
+        code?: string; maxOutputTokens?: number; operationId?: string; modelSettingsVersion?: string
+      }
+      const { userId, provider, model, modelSettingsVersion: inputSettingsVersion, sessionId, turnId, stepId, attemptId,
+        startProtocolVersion, outputTokens, leaseOwnerId, leaseVersion, executionOwner } = input
       const owner = executionOwner && {
         kind: executionOwner.kind, taskId: executionOwner.taskId, rootTaskId: executionOwner.rootTaskId,
         ownerId: executionOwner.ownerId, attemptCount: executionOwner.attemptCount,
       }
-      exchanges.push({ operation, status: actual.status, code, cap, operationId, input: {
-        userId, sessionId, turnId, stepId, attemptId, startProtocolVersion, outputTokens, leaseOwnerId, leaseVersion,
+      exchanges.push({ operation, status: actual.status, code, cap, operationId, modelSettingsVersion, input: {
+        userId, provider, model, modelSettingsVersion: inputSettingsVersion, sessionId, turnId, stepId, attemptId, startProtocolVersion, outputTokens, leaseOwnerId, leaseVersion,
         executionOwner: owner, operationId: input.operationId,
       } })
       response.writeHead(actual.status, { "content-type": "application/json" }).end(payload)
@@ -127,7 +133,7 @@ async function loopbackRoute(post: (request: Request) => Promise<Response>, exch
   }
 }
 
-function launchWorker(ids: { userId: string; sessionId: string; turnId: string; jobId: string }, url: string, secret: string) {
+function launchWorker(ids: { userId: string; sessionId: string; turnId: string; jobId: string; settingsVersion: string }, url: string, secret: string) {
   const markers: Marker[] = []
   // Only synthetic fixture settings enter the subprocess. The usage bridge uses native fetch.
   const env = {
@@ -236,6 +242,7 @@ describePg("Worker HTTP shared Root output budget on disposable services", () =>
     const userId = `root-http-user-${suffix}`
     const sessionId = `root-http-session-${suffix}`
     const jobId = `root-http-job-${suffix}`
+    const rootModelProfile = { provider: "anthropic", model: "fixture-root-http-budget" }
     const secret = randomUUID()
     const exchanges: Exchange[] = []
     let server: Awaited<ReturnType<typeof loopbackRoute>> | undefined
@@ -248,6 +255,7 @@ describePg("Worker HTTP shared Root output budget on disposable services", () =>
     }
     vi.stubEnv("AGENT_WORKER_SECRET", secret)
     vi.stubEnv("AGENT_ROOT_MAX_OUTPUT_TOKENS", "64")
+    usageRouteMocks.loadAgentRoute.mockReset()
     // @ts-expect-error The Worker Vitest alias loads the Web module at runtime.
     const { db } = await import("@/lib/db")
     try {
@@ -264,14 +272,37 @@ describePg("Worker HTTP shared Root output budget on disposable services", () =>
         sessionId, userId, source: "user", clientMessageId: suffix,
         content: [{ type: "text", text: "Summarize the saved fixture record." }],
       }) as { turnId: string }
+      const persistedSnapshot = await pool.query<{ modelProfileSnapshot: unknown }>(`SELECT "modelProfileSnapshot" FROM "agent_turns"
+        WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3 AND "status" = 'queued' AND "leaseOwnerId" IS NULL`,
+      [turnId, sessionId, userId])
+      expect(persistedSnapshot.rows).toEqual([{ modelProfileSnapshot: {} }])
+      const { rows: [ownerVersion] } = await pool.query<{ settingsVersion: string }>(
+        'SELECT xmin::text AS "settingsVersion" FROM "User" WHERE "id" = $1', [userId],
+      )
+      const settingsVersion = ownerVersion?.settingsVersion
+      if (!settingsVersion || !/^[1-9][0-9]{0,9}$/.test(settingsVersion) || Number(settingsVersion) > 0xffff_ffff) {
+        throw new Error("fixture_settings_version_unavailable")
+      }
+      usageRouteMocks.loadAgentRoute.mockImplementation(async (routeUserId: string) => {
+        if (routeUserId !== userId) throw new Error("fixture_route_owner_mismatch")
+        const { rows: [currentOwner] } = await pool.query<{ settingsVersion: string }>(
+          'SELECT xmin::text AS "settingsVersion" FROM "User" WHERE "id" = $1', [routeUserId],
+        )
+        if (!currentOwner?.settingsVersion) throw new Error("fixture_route_version_unavailable")
+        return { source: "agent", config: { ...rootModelProfile, credentialSource: "platform" }, settingsVersion: currentOwner.settingsVersion }
+      })
       server = await loopbackRoute(POST, exchanges)
-      worker = launchWorker({ userId, sessionId, turnId, jobId }, server.url, secret)
+      worker = launchWorker({ userId, sessionId, turnId, jobId, settingsVersion }, server.url, secret)
       await worker.waitForMarker("worker_ready", 60_000)
       await worker.waitForMarker("root_started")
       expect(worker.markers.filter(marker => marker.type === "root_started")).toEqual([{ type: "root_started", cap: 64 }])
       expect(exchanges.map(({ operation, status, cap }) => ({ operation, status, cap }))).toEqual([
         { operation: "authorize", status: 200, cap: 64 }, { operation: "start", status: 200, cap: 64 },
       ])
+      expect(usageRouteMocks.loadAgentRoute).toHaveBeenCalledWith(userId)
+      expect(exchanges[0]?.input).toMatchObject(rootModelProfile)
+      expect(exchanges[0]?.input.modelSettingsVersion).toBe(settingsVersion)
+      expect(exchanges[0]?.modelSettingsVersion).toBe(settingsVersion)
 
       const reservations = () => pool.query<Reservation>(`SELECT "id", "userId", "rootTaskId", "taskId", "sessionId", "turnId", "stepId",
         "executionOwnerKind", "executionOwnerId", "executionOwnerVersion", "attempt", "attemptId", "status",
@@ -303,6 +334,7 @@ describePg("Worker HTTP shared Root output budget on disposable services", () =>
       await expect.poll(() => exchanges[2] && [exchanges[2].operation, exchanges[2].status, exchanges[2].code],
         { timeout: 20_000 }).toEqual(["authorize", 429, "output_budget_exhausted"])
       const denied = exchanges[2]!
+      expect(denied.input.modelSettingsVersion).toBe(settingsVersion)
       expect(denied).toMatchObject({ operation: "authorize", status: 429, code: "output_budget_exhausted", input: {
         userId, sessionId, turnId, startProtocolVersion: 1,
         executionOwner: { kind: "task", rootTaskId: root.taskId, attemptCount: 1 },
