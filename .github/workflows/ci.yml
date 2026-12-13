@@ -1945,6 +1945,7 @@ jobs:
       - name: Verify native verification projection on isolated disposable services
         env:
           CI: "true"
+          RUN_AGENT_TURN_REDIS_INTEGRATION: "1"
           DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
           AGENT_RUNTIME_PG_TEST_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
           AGENT_RUNTIME_PG_TEST_DISPOSABLE: "true"
@@ -1955,6 +1956,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$CI" = "true"
+          test "$RUN_AGENT_TURN_REDIS_INTEGRATION" = "1"
           test "$DATABASE_URL" = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci"
           test "$AGENT_RUNTIME_PG_TEST_URL" = "$DATABASE_URL"
           test "$AGENT_RUNTIME_PG_TEST_DISPOSABLE" = "true"
