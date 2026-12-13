@@ -1,13 +1,12 @@
 import { createHash } from 'node:crypto'
 import {
-  parseTaskGraphSnapshot,
   projectPlanLedger,
   projectTaskGraphVerificationSummary,
   TASK_GRAPH_VERIFICATION_DISPLAY_V2_VERSION,
   type TaskGraphVerificationDisplayNode,
 } from '@jobcopilot/agent-protocol'
 
-import { WORKBENCH_TASK_GRAPH_READ_OPTIONS } from '@/lib/task-graph-repair-display'
+import { readWorkbenchTaskGraphSnapshot, WORKBENCH_TASK_GRAPH_READ_OPTIONS } from '@/lib/task-graph-workbench-snapshot'
 import {
   parseFinalTaskGraphSourceManifest,
   TASK_GRAPH_SOURCES_SCHEMA_VERSION_V2,
@@ -84,8 +83,10 @@ export function projectFinalTaskGraphSourceDetail(input: {
   if (graph.id !== canonicalTaskGraphItemId(turn.rootTaskId as string) || graph.sessionId !== input.sessionId
     || graph.turnId !== finalItem.turnId || graph.taskId !== turn.rootTaskId
     || graph.type !== 'task_graph' || graph.revision !== manifest.graphRevision) return null
-  const snapshot = parseTaskGraphSnapshot(graph.content, WORKBENCH_TASK_GRAPH_READ_OPTIONS)
-  if (!snapshot || snapshot.nodes.length < 1 || snapshot.nodes.length > MAX_TASK_GRAPH_NODES) return null
+  const displayGraph = readWorkbenchTaskGraphSnapshot(graph.content)
+  if (!displayGraph) return null
+  const { snapshot, content: displayContent } = displayGraph
+  if (snapshot.nodes.length < 1 || snapshot.nodes.length > MAX_TASK_GRAPH_NODES) return null
   const taskIds = [turn.rootTaskId as string, ...snapshot.nodes.map(node => node.taskId)]
   if (new Set(taskIds).size !== taskIds.length || taskIds.some(id => !boundedId(id))) return null
 
@@ -150,12 +151,12 @@ export function projectFinalTaskGraphSourceDetail(input: {
     goal: row.goal, result: row.result, hasResult: row.result !== null && row.result !== undefined, updatedAt: row.updatedAt,
   }))
   const plan = projectPlanLedger({ sessionId: input.sessionId, revision: manifest.graphRevision,
-    rootTaskId: turn.rootTaskId, graph: graph.content, tasks: publicTasks }, WORKBENCH_TASK_GRAPH_READ_OPTIONS)
+    rootTaskId: turn.rootTaskId, graph: displayContent, tasks: publicTasks }, WORKBENCH_TASK_GRAPH_READ_OPTIONS)
   const goal = plan?.nodes[selectedSource.nodeIndex]?.goal
   if (!goal) return null
   const verification = plan ? projectTaskGraphVerificationSummary({ sessionId: input.sessionId,
     turnId: finalItem.turnId as string, rootTaskId: turn.rootTaskId as string, revision: manifest.graphRevision,
-    graph: graph.content, tasks: scopedRows,
+    graph: displayContent, tasks: scopedRows,
     digestCanonicalJson: canonicalJson => createHash('sha256').update(canonicalJson, 'utf8').digest('hex'),
   }, plan, { displayVersion: TASK_GRAPH_VERIFICATION_DISPLAY_V2_VERSION, workbench: WORKBENCH_TASK_GRAPH_READ_OPTIONS })?.nodes[selectedSource.nodeIndex] : undefined
 
