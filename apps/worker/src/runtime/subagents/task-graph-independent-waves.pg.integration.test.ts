@@ -15,6 +15,12 @@ import { taskGraphItemId } from "./task-graph-snapshot.js"
 const PG_URL = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci"
 const REDIS_URL = "redis://127.0.0.1:6379/15"
 const objective = "Find and analyze one current software engineering role in Dublin"
+type RootStage = "initial_plan" | "initial_wait" | "after_initial_wait" | "repair1_wait" | "after_repair1_wait"
+  | "repair2_wait" | "after_repair2_wait" | "after_mixed_denial" | "fresh_wait" | "after_fresh_wait" | "final_repeat"
+type AcceptancePhase = "service_probe" | "seed_user" | "objective_start" | "load_runtime" | "create_runtime"
+  | "create_child_executor" | "create_bootstrap" | "wait_for_terminal" | "verify_terminal" | "read_graph"
+  | "read_children" | "read_child_receipts" | "read_dispatches" | "read_final_events" | "cleanup_bootstrap"
+  | "cleanup_rows" | "cleanup_database" | "cleanup_redis" | "cleanup_test_state"
 const scoutVerification = { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "scout",
   criteria: [{ id: "candidate-count", check: { kind: "candidate_count_gte", minimum: 1 } }] } as const
 const analystVerification = { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "analyst",
@@ -30,16 +36,17 @@ const profile = {
 }
 const databaseUrl = process.env.AGENT_RUNTIME_PG_TEST_URL
 const redisUrl = process.env.AGENT_TURN_REDIS_TEST_URL
-if (process.env.AGENT_RUNTIME_PG_TEST_REQUIRED === "true" && (!databaseUrl || !redisUrl)) {
+const acceptanceRequested = process.env.AGENT_RUNTIME_PG_TEST_REQUIRED === "true"
+  || process.env.AGENT_TURN_REDIS_TEST_REQUIRED === "true"
+const disposableServices = process.env.CI === "true" && databaseUrl === PG_URL && process.env.DATABASE_URL === PG_URL
+  && redisUrl === REDIS_URL && process.env.REDIS_URL === REDIS_URL
+  && process.env.AGENT_RUNTIME_PG_TEST_DISPOSABLE === "true" && process.env.AGENT_TURN_REDIS_TEST_DISPOSABLE === "true"
+  && process.env.AGENT_RUNTIME_PG_TEST_REQUIRED === "true" && process.env.AGENT_TURN_REDIS_TEST_REQUIRED === "true"
+  && process.env.RUN_AGENT_TURN_REDIS_INTEGRATION === "1"
+if (acceptanceRequested && !disposableServices) {
   throw new Error("Independent-wave acceptance requires disposable PostgreSQL and Redis")
 }
-if (process.env.CI === "true" && (databaseUrl !== PG_URL || process.env.DATABASE_URL !== PG_URL
-  || redisUrl !== REDIS_URL || process.env.REDIS_URL !== REDIS_URL
-  || process.env.AGENT_RUNTIME_PG_TEST_DISPOSABLE !== "true" || process.env.AGENT_TURN_REDIS_TEST_DISPOSABLE !== "true"
-  || process.env.AGENT_TURN_REDIS_TEST_REQUIRED !== "true" || process.env.RUN_AGENT_TURN_REDIS_INTEGRATION !== "1")) {
-  throw new Error("Independent-wave acceptance rejected non-disposable service configuration")
-}
-const describeWithServices = process.env.CI === "true" && databaseUrl === PG_URL && redisUrl === REDIS_URL ? describe : describe.skip
+const describeWithServices = disposableServices ? describe : describe.skip
 const webRequire = createRequire(new URL("../../../../web/package.json", import.meta.url))
 
 type Row = Record<string, unknown>
@@ -123,9 +130,13 @@ function waitForTerminal(pool: Pool, turnId: string, timeoutMs = 110_000): Promi
   return new Promise((resolve, reject) => {
     const deadline = Date.now() + timeoutMs
     const poll = async () => {
+      if (Date.now() >= deadline) { reject(new Error("Independent-wave Root did not reach a terminal state")); return }
       try {
-        const result = await pool.query<{ status: string; finalResponse: unknown; error: string | null }>(
-          `SELECT "status", "finalResponse", "error" FROM "agent_turns" WHERE "id" = $1`, [turnId])
+        const query = {
+          text: "SELECT \"status\", \"finalResponse\", \"error\" FROM \"agent_turns\" WHERE \"id\" = $1",
+          values: [turnId], query_timeout: 5_000,
+        }
+        const result = await pool.query<{ status: string; finalResponse: unknown; error: string | null }>(query)
         const row = result.rows[0]
         if (row && ["completed", "failed", "interrupted", "cancelled"].includes(row.status)) { resolve(row as unknown as Row); return }
         if (Date.now() >= deadline) { reject(new Error("Independent-wave Root did not reach a terminal state")); return }
@@ -162,7 +173,7 @@ describeWithServices("independent TaskGraph waves through production child Worke
     const ownerId = `p3-1854-worker-${suffix}`
     const jobId = `48273164-2059-4873-8942-${suffix.replaceAll("-", "").slice(-12)}`
     const rootCall = (name: string) => `p3-1854-${name}:${suffix}`
-    const db = new Pool({ connectionString: databaseUrl!, max: 8 })
+    const db = new Pool({ connectionString: databaseUrl!, max: 8, connectionTimeoutMillis: 5_000 })
     const redis = new Redis(redisUrl!, { maxRetriesPerRequest: null, connectTimeout: 2_000,
       retryStrategy: attempt => attempt > 3 ? null : 100 })
     const priorStalled = process.env.BULLMQ_STALLED_INTERVAL_MS
@@ -174,14 +185,28 @@ describeWithServices("independent TaskGraph waves through production child Worke
     let deniedAfter: { tasks: number; outbox: number } | undefined
     let mixedProposal: Row | undefined
     let selectedWaveKeys: string[] = []
+    const acceptedPlanRevisions: number[] = []
     let rootWaitRead = false
     let childToolsSeen = new Set<string>()
-    let rootStage = "initial_plan"
+    let rootStage: RootStage = "initial_plan"
+    let phase: AcceptancePhase = "service_probe"
+    const diagnosticKinds = new Set<"failure" | "watchdog" | "cleanup_failure">()
+    const emitDiagnostic = (kind: "failure" | "watchdog" | "cleanup_failure") => {
+      if (diagnosticKinds.has(kind)) return
+      diagnosticKinds.add(kind)
+      console.error("INDEPENDENT_WAVES_DIAGNOSTIC " + JSON.stringify({ kind, phase, rootStage,
+        rootTaskObserved: rootTaskId !== undefined, deniedPlanReadback: deniedBefore !== undefined && deniedAfter !== undefined,
+        selectedWaveCount: selectedWaveKeys.length, childToolCount: childToolsSeen.size, rootWaitRead }))
+    }
+    const diagnosticTimer = setTimeout(() => emitDiagnostic("watchdog"), 150_000)
+    let testFailureObserved = false
     try {
       process.env.BULLMQ_STALLED_INTERVAL_MS = "30000"
+      phase = "service_probe"
       await redis.ping()
       vi.doMock("../../redis.js", () => ({ redisConnection: redis, redisCommandConnection: redis,
         closeSharedRedisConnections: async () => undefined }))
+      phase = "seed_user"
       await db.query(`INSERT INTO "User" ("id", "email", "updatedAt") VALUES ($1, $2, CURRENT_TIMESTAMP)`,
         [userId, `${userId}@example.invalid`])
       userSeeded = true
@@ -193,6 +218,7 @@ describeWithServices("independent TaskGraph waves through production child Worke
       const prisma = new (PrismaClient as new (options: { datasourceUrl: string }) => unknown)({ datasourceUrl: databaseUrl! }) as PrismaHandle
       let started: Started | undefined
       try {
+        phase = "objective_start"
         const objectiveStartModule = "@/lib/agent/control-plane/commands/objective-start"
         const commandModule: unknown = await import(objectiveStartModule)
         const Constructor = commandModule && typeof commandModule === "object"
@@ -212,10 +238,12 @@ describeWithServices("independent TaskGraph waves through production child Worke
       const flags: ProductionAgentFlags = { taskGraphPlanningEnabled: true, childExecutionEnabled: true,
         coordinationEnabled: true, consumeWaitOutcomes: true, canonicalAutomationEnabled: false,
         turnBoundaryCompactionEnabled: false }
+      phase = "load_runtime"
       const [canonical, commandPort, workerModule, childQueue, turnQueue] = await Promise.all([
         import("../canonical-turn-runtime.js"), import("./pg-task-graph-command-port.js"),
         import("../../queue/production-bootstrap.js"), import("../../queue/subagent-queue.js"), import("../turns/turn-queue.js"),
       ])
+      phase = "create_runtime"
       const runtime = await canonical.createCanonicalTurnRuntime(db, {
         workerId: ownerId, productionFlags: flags, taskGraphCommandPort: commandPort.createPgTaskGraphCommandPort(db),
         taskGraphTemplates: TASK_GRAPH_TEMPLATES,
@@ -248,6 +276,7 @@ describeWithServices("independent TaskGraph waves through production child Worke
               }
               if (rootStage === "initial_wait") {
                 const plan = acceptedPlan(request, rootCall("initial-plan"))
+                acceptedPlanRevisions.push(plan.revision)
                 const taskId = taskIdsByKey(plan.nodes, ["original-scout"])[0]!
                 rootStage = "after_initial_wait"
                 yield { type: "tool_call_completed", callId: rootCall("initial-wait"), name: "agent.wait", arguments: {
@@ -277,6 +306,7 @@ describeWithServices("independent TaskGraph waves through production child Worke
               }
               if (rootStage === "repair1_wait") {
                 const plan = acceptedPlan(request, rootCall("repair1-plan"))
+                acceptedPlanRevisions.push(plan.revision)
                 const taskId = taskIdsByKey(plan.nodes, ["repair-one"])[0]!
                 rootStage = "after_repair1_wait"
                 yield { type: "tool_call_completed", callId: rootCall("repair1-wait"), name: "agent.wait", arguments: {
@@ -303,6 +333,7 @@ describeWithServices("independent TaskGraph waves through production child Worke
               }
               if (rootStage === "repair2_wait") {
                 const plan = acceptedPlan(request, rootCall("repair2-plan")), taskId = taskIdsByKey(plan.nodes, ["repair-two"])[0]!
+                acceptedPlanRevisions.push(plan.revision)
                 rootStage = "after_repair2_wait"
                 yield { type: "tool_call_completed", callId: rootCall("repair2-wait"), name: "agent.wait", arguments: {
                   idempotencyKey: rootCall("repair2-wait"), taskIds: [taskId], mode: "all", timeoutMs: 30_000,
@@ -369,6 +400,7 @@ describeWithServices("independent TaskGraph waves through production child Worke
               }
               if (rootStage === "fresh_wait") {
                 const plan = acceptedPlan(request, rootCall("fresh-plan"))
+                acceptedPlanRevisions.push(plan.revision)
                 const taskIds = taskIdsByKey(plan.nodes, ["independent-scout", "independent-analyst"])
                 rootStage = "after_fresh_wait"
                 yield { type: "tool_call_completed", callId: rootCall("fresh-wait"), name: "agent.wait", arguments: {
@@ -400,6 +432,7 @@ describeWithServices("independent TaskGraph waves through production child Worke
           return { adapter, registry: {} as never, candidates: [] }
         },
       })
+      phase = "create_child_executor"
       const { createProductionChildExecutor } = await import("./production-child-runtime.js")
       const childExecutor = createProductionChildExecutor({ pool: db,
         authorizeUsage: async () => ({ outputReservationRequired: false, maxOutputTokens: null,
@@ -474,17 +507,21 @@ describeWithServices("independent TaskGraph waves through production child Worke
         },
       })
       const { createTurnQueue } = await import("../turns/turn-queue.js")
+      phase = "create_bootstrap"
       bootstrap = await workerModule.createProductionWorkerBootstrap({ pool: db, runtime, ownerId,
         turnQueueFactory: createTurnQueue, turnRecoveryIntervalMs: 100,
         waitResolver: { intervalMs: 10, batchSize: 10, ownerId: `p3-1854-wait-resolver-${suffix}` },
         subagents: { execute: childExecutor, intervalMs: 10 } })
 
+      phase = "wait_for_terminal"
       const terminal = await waitForTerminal(db, turnId)
+      phase = "verify_terminal"
       expect(terminal.status).toBe("failed")
       expect(rootWaitRead).toBe(true)
       expect(selectedWaveKeys).toEqual(["independent-scout", "independent-analyst"])
       expect(deniedBefore).toEqual(deniedAfter)
 
+      phase = "read_graph"
       const graphRead = await db.query<{ content: unknown; revision: number }>(
         `SELECT item."content", item."revision" FROM "agent_items" AS item
          JOIN "agent_sessions" AS session ON session."id" = item."sessionId"
@@ -494,7 +531,44 @@ describeWithServices("independent TaskGraph waves through production child Worke
         [taskGraphItemId(rootTaskId!), sessionId, turnId, rootTaskId, userId])
       expect(graphRead.rows).toHaveLength(1)
       const graph = record(graphRead.rows[0]?.content), nodes = Array.isArray(graph?.nodes) ? graph.nodes.map(record) : []
-      expect(graphRead.rows[0]?.revision).toBe(4)
+      const taskIds = new Map(nodes.flatMap(node => typeof node?.key === "string" && typeof node.taskId === "string"
+        ? [[node.key, node.taskId] as const] : []))
+      const graphEvents = await db.query<{ type: string; taskId: string | null; payload: unknown }>(
+        `SELECT event."type", event."taskId", event."payload" FROM "agent_events" AS event
+         JOIN "agent_sessions" AS session ON session."id" = event."sessionId"
+         JOIN "agent_turns" AS turn ON turn."id" = event."turnId" AND turn."sessionId" = event."sessionId"
+         WHERE event."sessionId" = $1 AND event."turnId" = $2 AND event."itemId" = $3
+           AND session."userId" = $4 AND turn."userId" = $4 ORDER BY event."sequence" ASC`,
+        [sessionId, turnId, taskGraphItemId(rootTaskId!), userId])
+      const persistedEvents = graphEvents.rows.map(event => ({ ...event, body: record(event.payload) }))
+      const planEvents = persistedEvents.filter(event => event.body?.kind === "proposal")
+      const lifecycleEvents = persistedEvents.filter(event => event.body?.kind === "lifecycle")
+      expect(persistedEvents).toHaveLength(15)
+      expect(planEvents).toHaveLength(4)
+      expect(planEvents.every(event => event.taskId === rootTaskId)).toBe(true)
+      expect(planEvents[0]?.type).toBe("item.started")
+      expect(planEvents.slice(1).every(event => event.type === "item.delta")).toBe(true)
+      expect(planEvents.map(event => event.body?.revision)).toEqual(acceptedPlanRevisions)
+      expect(acceptedPlanRevisions).toHaveLength(4)
+      expect(lifecycleEvents).toHaveLength(11)
+      expect(persistedEvents.every(event => record(event.body?.item)?.revision === event.body?.revision)).toBe(true)
+      expect(lifecycleEvents.every(event => record(event.body?.event)?.expectedRevision === Number(event.body?.revision) - 1)).toBe(true)
+      const expectedLifecycle: ReadonlyArray<readonly [string, readonly string[]]> = [
+        ["original-scout", ["task.started", "task.failed"]],
+        ["repair-one", ["task.started", "task.failed"]],
+        ["repair-two", ["task.started", "task.failed"]],
+        ["independent-scout", ["task.started", "task.completed"]],
+        ["independent-analyst", ["task.queued", "task.started", "task.completed"]],
+      ]
+      for (const [key, types] of expectedLifecycle) {
+        const taskId = taskIds.get(key)
+        const transitions = lifecycleEvents.filter(event => event.taskId === taskId)
+          .map(event => record(event.body?.event)?.type)
+        expect(transitions).toEqual(types)
+      }
+      const graphRevisions = persistedEvents.map(event => event.body?.revision)
+      expect(graphRevisions).toEqual(Array.from({ length: 15 }, (_, index) => index + 1))
+      expect(graphRevisions.at(-1)).toBe(graphRead.rows[0]?.revision)
       expect(nodes.map(node => node?.key)).toEqual([
         "original-scout", "repair-one", "repair-two", "independent-scout", "independent-analyst",
       ])
@@ -506,6 +580,7 @@ describeWithServices("independent TaskGraph waves through production child Worke
       expect(nodes.find(node => node?.key === "independent-analyst")?.status).toBe("completed")
       expect(nodes.some(node => node?.key === "repair-three")).toBe(false)
 
+      phase = "read_children"
       const childRows = await db.query<{ id: string; role: string; status: string; result: unknown; failureReason: string | null }>(
         `SELECT task."id", task."role", task."status", task."result", task."failureReason"
          FROM "sub_agent_tasks" AS task JOIN "agent_sessions" AS session ON session."id" = task."sessionId"
@@ -515,8 +590,6 @@ describeWithServices("independent TaskGraph waves through production child Worke
            AND session."userId" = $4 AND turn."userId" = $4 ORDER BY task."id"`,
         [sessionId, turnId, rootTaskId, userId])
       expect(childRows.rows).toHaveLength(5)
-      const taskIds = new Map(nodes.flatMap(node => typeof node?.key === "string" && typeof node.taskId === "string"
-        ? [[node.key, node.taskId] as const] : []))
       const byId = new Map(childRows.rows.map(row => [row.id, row] as const))
       for (const key of ["original-scout", "repair-one", "repair-two"]) {
         const row = byId.get(taskIds.get(key) ?? "")
@@ -532,6 +605,7 @@ describeWithServices("independent TaskGraph waves through production child Worke
         expectPassedVerification(row?.result, criteria)
       }
       expect(childToolsSeen.size).toBe(5)
+      phase = "read_child_receipts"
       for (const id of [...taskIds.values()]) {
         const receipts = await db.query<{ type: string; toolName: string | null }>(
           `SELECT item."type", item."content"->>'toolName' AS "toolName" FROM "agent_items" AS item
@@ -543,6 +617,7 @@ describeWithServices("independent TaskGraph waves through production child Worke
         expect(receipts.rows).toHaveLength(1)
         expect(receipts.rows[0]?.toolName).toBe(id === taskIds.get("independent-analyst") ? "jobs.get" : "jobs.search")
       }
+      phase = "read_dispatches"
       const dispatches = await db.query<{ count: number }>(
         `SELECT COUNT(*)::int AS "count" FROM "agent_outbox" AS outbox
          WHERE outbox."aggregateId" = $1 AND outbox."topic" = 'agent.subagent.dispatch'
@@ -553,6 +628,7 @@ describeWithServices("independent TaskGraph waves through production child Worke
       const finalResponse = record(typeof terminal.finalResponse === "string"
         ? JSON.parse(terminal.finalResponse) as unknown : terminal.finalResponse)
       expect(finalResponse).toMatchObject({ schemaVersion: "agent-harness.v2.final", completed: false })
+      phase = "read_final_events"
       const completedEvents = await db.query(
         `SELECT 1 FROM "agent_events" WHERE "sessionId" = $1 AND "turnId" = $2 AND "type" = 'turn.completed'`,
         [sessionId, turnId])
@@ -566,17 +642,32 @@ describeWithServices("independent TaskGraph waves through production child Worke
         [sessionId, turnId, rootTaskId, userId])
       expect(finalRejections.rows.length).toBeGreaterThan(0)
       expect(finalRejections.rows.some(row => record(row.payload)?.blocker === "task_graph_verification_unverified")).toBe(true)
+    } catch (error) {
+      testFailureObserved = true
+      emitDiagnostic("failure")
+      throw error
     } finally {
-      await bootstrap?.close()
-      if (userSeeded) {
-        await db.query(`DELETE FROM "agent_outbox" WHERE "aggregateId" = $1`, [sessionId])
-        await db.query(`DELETE FROM "User" WHERE "id" = $1`, [userId])
+      try {
+        phase = "cleanup_bootstrap"
+        await bootstrap?.close()
+        if (userSeeded) {
+          phase = "cleanup_rows"
+          await db.query(`DELETE FROM "agent_outbox" WHERE "aggregateId" = $1`, [sessionId])
+          await db.query(`DELETE FROM "User" WHERE "id" = $1`, [userId])
+        }
+        phase = "cleanup_database"
+        await db.end()
+        if (redis.status !== "end") { phase = "cleanup_redis"; try { await redis.quit() } catch { redis.disconnect() } }
+      } catch (error) {
+        emitDiagnostic("cleanup_failure")
+        if (!testFailureObserved) throw error
+      } finally {
+        phase = "cleanup_test_state"
+        if (priorStalled === undefined) delete process.env.BULLMQ_STALLED_INTERVAL_MS
+        else process.env.BULLMQ_STALLED_INTERVAL_MS = priorStalled
+        vi.doUnmock("../../redis.js")
+        clearTimeout(diagnosticTimer)
       }
-      await db.end()
-      if (redis.status !== "end") { try { await redis.quit() } catch { redis.disconnect() } }
-      if (priorStalled === undefined) delete process.env.BULLMQ_STALLED_INTERVAL_MS
-      else process.env.BULLMQ_STALLED_INTERVAL_MS = priorStalled
-      vi.doUnmock("../../redis.js")
     }
   }, 180_000)
 })
