@@ -72,6 +72,12 @@ describe('objective planning consent messages', () => {
     expect(personaObjectivePlanningInstructionMessage(lang, 'instructionInactive').length).toBeGreaterThan(8)
   })
 
+  it.each(languages)('explains capacity recovery without automatic retry in %s', lang => {
+    const capacity = personaObjectivePlanningInstructionMessage(lang, 'instructionCapacityExceeded')
+    expect(capacity.length).toBeGreaterThan(30)
+    expect(capacity).not.toContain('{')
+  })
+
   it('distinguishes the original user message from the confirmed editable instruction', () => {
     expect(personaObjectivePlanningInstructionMessage('en', 'sourceMessage')).toContain('you wrote')
     expect(personaObjectivePlanningInstructionMessage('en', 'savedFrom')).toBe('Original message')
