@@ -6174,6 +6174,13 @@ async function readExactFixtureQueueJobs(
 const processRestartFixturePath = fileURLToPath(new URL("./task-graph-resume-process-restart.fixture.mjs", import.meta.url))
 const processRestartWorkerCwd = fileURLToPath(new URL("../../../", import.meta.url))
 const DISCOVERY_TURN_WORKER_MARKER = "P3_DISCOVERY_TURN_WORKER "
+const DISCOVERY_TURN_DELIVERY_PROOF_MARKER = "P3_DISCOVERY_TURN_DELIVERY_PROOF "
+const DISCOVERY_TURN_DELIVERY_PROOF_KEYS = new Set([
+  "worker", "activeCount", "generation", "outboxCount", "dispatchIdentityMatches", "outboxPublished",
+  "activeJobIdMatchesPublishedGeneration", "activePayloadMatchesOutbox", "leaseScopeMatches",
+  "leaseOwnerMatchesDispatch", "leaseVersionAdvanced", "leaseExpiryValid", "accepted",
+  "eventOwnerMatchesDelivery", "eventLeaseVersionMatchesDelivery", "negativeControlsPassed",
+])
 const SCOUT_HISTORY_RESUME_FAILURE_PREFIX = "P3_DISCOVERY_SCOUT_RESUME_FAILURE "
 const SCOUT_HISTORY_RESUME_STAGES = new Set([
   "repair_consumed_wait_sources", "read_durable_wait", "load_attempt_history",
@@ -6323,6 +6330,32 @@ function processDiscoveryTurnWorkerDiagnostics(
     }
   }
   return projected
+}
+
+function processDiscoveryTurnDeliveryProof(worker: ProcessFixtureChild | null | undefined): RecordValue {
+  if (!worker) return { available: false }
+  const lines = worker.output.filter(line => line.startsWith(DISCOVERY_TURN_DELIVERY_PROOF_MARKER))
+  if (lines.length !== 1) return { available: false }
+  try {
+    const source = record(JSON.parse(lines[0]!.slice(DISCOVERY_TURN_DELIVERY_PROOF_MARKER.length)) as unknown)
+    if (!source || Object.keys(source).length !== DISCOVERY_TURN_DELIVERY_PROOF_KEYS.size
+      || Object.keys(source).some(key => !DISCOVERY_TURN_DELIVERY_PROOF_KEYS.has(key))) return { available: false }
+    const workerName = diagnosticEnum(source.worker, DISCOVERY_TURN_WORKER_NAMES)
+    const booleans = ["dispatchIdentityMatches", "outboxPublished", "activeJobIdMatchesPublishedGeneration",
+      "activePayloadMatchesOutbox", "leaseScopeMatches", "leaseOwnerMatchesDispatch", "leaseVersionAdvanced",
+      "leaseExpiryValid", "accepted", "eventOwnerMatchesDelivery", "eventLeaseVersionMatchesDelivery", "negativeControlsPassed"]
+    if (!workerName || booleans.some(key => typeof source[key] !== "boolean")) return { available: false }
+    return {
+      available: true,
+      worker: workerName,
+      activeCount: boundedWorkerDiagnosticNumber(source.activeCount, 0, 2),
+      generation: source.generation === null ? null : boundedWorkerDiagnosticNumber(source.generation, 0, 100_000),
+      outboxCount: boundedWorkerDiagnosticNumber(source.outboxCount, 0, 2),
+      ...Object.fromEntries(booleans.map(key => [key, source[key] === true])),
+    }
+  } catch {
+    return { available: false }
+  }
 }
 
 function startTaskGraphRestartWorker(
@@ -16572,6 +16605,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
 
       workerTwo = startTaskGraphRestartWorker("resume-discovery", {
         ...value, jobId, rootTaskId, objectiveStart: true, checkpointAfterWaitConsume: true, holdRootBeforeModelStart: true,
+        requireObjectiveTurnDeliveryProof: true, deliveryPriorLeaseVersion: waiting.rows[0]!.leaseVersion,
       }, workerEnv)
       await waitForProcessLine(workerTwo, "P3_DISCOVERY_SECOND_WORKER_READY ", 45_000)
       await waitForProcessLine(workerTwo, "P3_DISCOVERY_WAIT_OUTCOME_COMMITTED", 90_000)
@@ -16602,16 +16636,64 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         modelStartedPersisted: false,
       })
       expect(workerTwo.output.filter(line => line.startsWith("P3_OBJECTIVE_ROOT_MODEL_STREAM "))).toHaveLength(0)
-      const checkpointOwnerId = `p3-process-restart-discovery-wait-resolver-${workerTwo.pid}`
+      const deliveryProof = processDiscoveryTurnDeliveryProof(workerTwo)
+      expect(deliveryProof).toMatchObject({
+        available: true, worker: "worker2", activeCount: 1, outboxCount: 1,
+        dispatchIdentityMatches: true, outboxPublished: true, activeJobIdMatchesPublishedGeneration: true,
+        activePayloadMatchesOutbox: true, leaseScopeMatches: true, leaseOwnerMatchesDispatch: true,
+        leaseVersionAdvanced: true, leaseExpiryValid: true, accepted: true,
+        eventOwnerMatchesDelivery: true, eventLeaseVersionMatchesDelivery: true, negativeControlsPassed: true,
+      })
       const checkpoint = await pool!.query<{
-        rootTaskId: string | null; leaseOwnerId: string | null; leaseVersion: number; leaseExpiresAt: Date | null
-      }>(`SELECT "rootTaskId", "leaseOwnerId", "leaseVersion", "leaseExpiresAt" FROM "agent_turns"
+        rootTaskId: string | null; status: string; leaseOwnerId: string | null; leaseVersion: number; leaseExpiresAt: Date | null
+      }>(`SELECT "rootTaskId", "status", "leaseOwnerId", "leaseVersion", "leaseExpiresAt" FROM "agent_turns"
           WHERE "id"=$1 AND "sessionId"=$2 AND "userId"=$3`, [value.turnId, value.sessionId, value.userId])
       expect(checkpoint.rows).toHaveLength(1)
-      expect(checkpoint.rows[0]).toMatchObject({ rootTaskId, leaseOwnerId: checkpointOwnerId,
-        leaseVersion: expect.any(Number), leaseExpiresAt: expect.any(Date) })
+      const checkpointOwnerId = checkpoint.rows[0]?.leaseOwnerId
+      expect(checkpoint.rows[0]?.rootTaskId === rootTaskId && checkpoint.rows[0]?.status === "in_progress"
+        && typeof checkpointOwnerId === "string" && checkpointOwnerId.length > 0).toBe(true)
+      if (typeof checkpointOwnerId !== "string" || checkpointOwnerId.length === 0) {
+        throw new Error("ObjectiveStart checkpoint lease owner was unavailable")
+      }
+      expect(checkpoint.rows[0]?.leaseVersion).toEqual(expect.any(Number))
+      expect(checkpoint.rows[0]?.leaseExpiresAt).toEqual(expect.any(Date))
       expect(checkpoint.rows[0]!.leaseVersion).toBeGreaterThan(waiting.rows[0]!.leaseVersion)
       expect(checkpoint.rows[0]!.leaseExpiresAt!.getTime()).toBeGreaterThan(Date.now())
+      const checkpointDispatch = await pool!.query<{
+        id: string; topic: string; aggregateId: string; idempotencyKey: string; payload: unknown
+        publishedAt: Date | null; attemptCount: number
+      }>(`SELECT "id", "topic", "aggregateId", "idempotencyKey", "payload", "publishedAt", "attemptCount"
+        FROM "agent_outbox" WHERE "aggregateId"=$1 AND "topic"=$2 AND "idempotencyKey"=$3 LIMIT 2`,
+      [value.sessionId, turnDispatch.TURN_DISPATCH_TOPIC, turnDispatch.turnDispatchKey(value.turnId)])
+      expect(checkpointDispatch.rows).toHaveLength(1)
+      const dispatchRow = checkpointDispatch.rows[0]!
+      const dispatchPayload = record(dispatchRow.payload)
+      const expectedGeneration = dispatchRow.publishedAt instanceof Date && Number.isSafeInteger(dispatchRow.attemptCount)
+        && dispatchRow.attemptCount >= 1 ? dispatchRow.attemptCount - 1 : null
+      expect(dispatchRow.topic === turnDispatch.TURN_DISPATCH_TOPIC && dispatchRow.aggregateId === value.sessionId
+        && dispatchRow.idempotencyKey === turnDispatch.turnDispatchKey(value.turnId)
+        && expectedGeneration !== null && deliveryProof.generation === expectedGeneration
+        && dispatchPayload !== null && Object.keys(dispatchPayload).sort().join(",") === "ownerId,sessionId,turnId"
+        && dispatchPayload.turnId === value.turnId && dispatchPayload.sessionId === value.sessionId
+        && typeof dispatchPayload.ownerId === "string" && dispatchPayload.ownerId.length > 0).toBe(true)
+      if (expectedGeneration === null) throw new Error("ObjectiveStart published dispatch generation was unavailable")
+      let checkpointQueue: Queue | undefined
+      try {
+        checkpointQueue = new Queue(TURN_QUEUE_NAME, { connection: redis!, skipVersionCheck: true })
+        await checkpointQueue.waitUntilReady()
+        const jobId = turnJobId(value.turnId, expectedGeneration)
+        const activeJob = await checkpointQueue.getJob(jobId)
+        expect(Boolean(activeJob)).toBe(true)
+        if (!activeJob) throw new Error("ObjectiveStart exact active dispatch was unavailable")
+        const activePayload = record(activeJob.data as unknown)
+        expect(activeJob.id === jobId && await activeJob.getState() === "active"
+          && activePayload !== null && Object.keys(activePayload).sort().join(",") === "ownerId,sessionId,turnId"
+          && activePayload.turnId === value.turnId && activePayload.sessionId === value.sessionId
+          && activePayload.ownerId === dispatchPayload?.ownerId
+          && activePayload.ownerId === checkpointOwnerId).toBe(true)
+      } finally {
+        if (checkpointQueue) await checkpointQueue.close()
+      }
       const readyWait = await pool!.query<{ id: string; status: string; targetTaskIds: unknown; matchedTaskIds: unknown; result: unknown; consumedAt: Date | null }>(
         `SELECT "id", "status", "targetTaskIds", "matchedTaskIds", "result", "consumedAt" FROM "agent_wait_conditions"
          WHERE "userId"=$1 AND "sessionId"=$2 AND "turnId"=$3 AND "parentTaskId"=$4 AND "idempotencyKey"=$5 LIMIT 2`,
@@ -16621,6 +16703,42 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       const wait = readyWait.rows[0]!
       expect(wait).toMatchObject({ status: "ready", targetTaskIds: [scout.rows[0]!.id],
         matchedTaskIds: [scout.rows[0]!.id], consumedAt: expect.any(Date) })
+      const resumeEvents = await pool!.query<{
+        id: string; sequence: string; type: string; actor: string; itemId: string | null; taskId: string | null
+        correlationId: string | null; causationId: string | null; idempotencyKey: string; payload: unknown
+      }>(`SELECT "id", "sequence", "type", "actor", "itemId", "taskId", "correlationId", "causationId", "idempotencyKey", "payload"
+        FROM "agent_events" WHERE "sessionId"=$1 AND "turnId"=$2 AND "type"='turn.resumed'
+          AND ("causationId"=$3 OR "payload"->>'waitId'=$3) LIMIT 3`,
+      [value.sessionId, value.turnId, wait.id])
+      expect(resumeEvents.rows).toHaveLength(1)
+      const resumeEvent = resumeEvents.rows[0]!
+      const resumePayload = record(resumeEvent.payload)
+      const resumePayloadKeys = resumePayload ? Object.keys(resumePayload).sort().join(",") : ""
+      expect(resumeEvent.type === "turn.resumed" && resumeEvent.actor === "system"
+        && resumeEvent.itemId === null && resumeEvent.taskId === null
+        && resumeEvent.correlationId === value.turnId && resumeEvent.causationId === wait.id
+        && resumeEvent.idempotencyKey === `agent-wait:${wait.id}:resumed`
+        && /^\d+$/.test(String(resumeEvent.sequence))
+        && resumePayloadKeys === "matchedTaskIds,status,turnId,waitId"
+        && resumePayload?.waitId === wait.id && resumePayload.turnId === value.turnId
+        && resumePayload.status === "ready"
+        && isDeepStrictEqual(resumePayload.matchedTaskIds, [scout.rows[0]!.id])).toBe(true)
+      const resumeOutboxes = await pool!.query<{ aggregateId: string; topic: string; idempotencyKey: string; payload: unknown }>(
+        `SELECT "aggregateId", "topic", "idempotencyKey", "payload" FROM "agent_outbox"
+         WHERE "aggregateId"=$1 AND "topic"='agent.session.event' AND "idempotencyKey"=$2 LIMIT 2`,
+        [value.sessionId, `agent-event:${resumeEvent.id}`],
+      )
+      expect(resumeOutboxes.rows).toHaveLength(1)
+      const resumeOutboxPayload = record(resumeOutboxes.rows[0]?.payload)
+      expect(resumeOutboxPayload && Object.keys(resumeOutboxPayload).sort().join(",") ===
+        "actor,causationId,correlationId,eventId,idempotencyKey,itemId,payload,sequence,sessionId,taskId,turnId,type"
+        && resumeOutboxPayload.eventId === resumeEvent.id && resumeOutboxPayload.sessionId === value.sessionId
+        && resumeOutboxPayload.turnId === value.turnId && resumeOutboxPayload.itemId === null
+        && resumeOutboxPayload.taskId === null && String(resumeOutboxPayload.sequence) === String(resumeEvent.sequence)
+        && resumeOutboxPayload.type === "turn.resumed" && resumeOutboxPayload.actor === "system"
+        && resumeOutboxPayload.correlationId === value.turnId && resumeOutboxPayload.causationId === wait.id
+        && resumeOutboxPayload.idempotencyKey === resumeEvent.idempotencyKey
+        && isDeepStrictEqual(resumeOutboxPayload.payload, resumeEvent.payload)).toBe(true)
       const readyOutcome = record(record(wait.result)?.outcome)
       const readyTasks = Array.isArray(readyOutcome?.tasks) ? readyOutcome.tasks.map(record) : []
       expect(readyOutcome).toMatchObject({ waitId: wait.id, status: "ready",
@@ -16677,11 +16795,9 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       expect(agendaOutbox.rowCount).toBe(1)
 
       const secondExit = waitForProcessExit(workerTwo)
-      for (const event of processDiscoveryTurnWorkerDiagnostics(workerTwo, undefined)) {
-        if (event.event === "active" && typeof event.generation === "number") {
-          noteFixtureSigkillTurnJob(workerTwo, TURN_QUEUE_NAME, turnDispatch.turnJobId(value.turnId, event.generation))
-        }
-      }
+      const activeDeliveryGeneration = deliveryProof.generation
+      if (typeof activeDeliveryGeneration !== "number") throw new Error("ObjectiveStart active delivery generation was unavailable")
+      noteFixtureSigkillTurnJob(workerTwo, TURN_QUEUE_NAME, turnDispatch.turnJobId(value.turnId, activeDeliveryGeneration))
       expect(workerTwo.kill("SIGKILL")).toBe(true)
       await secondExit
       expect(workerTwo.signalCode).toBe("SIGKILL")

@@ -386,14 +386,15 @@ async function objectiveAgendaContextBindingDiagnostic(pool, input) {
     return { available: false, receiptPresent: false, contextDigestMatchesCurrent: false }
   } finally { client?.release() }
 }
-async function inspectObjectiveModelStartInput(pool, input, ids, workerLeaseOwnerIds) {
+async function inspectObjectiveModelStartInput(pool, input, ids, workerLeaseOwnerIds, deliveryEvidence, requireDeliveryEvidence = false) {
   if (input?.type !== "model.started") return { admitted: false, reason: "not_model_started" }
   const owner = record(input?.owner), payload = record(input?.payload)
   const stepId = input?.correlationId
   if (typeof ids.rootTaskId !== "string" || owner.kind !== "turn" || owner.userId !== ids.userId
     || owner.sessionId !== ids.sessionId || owner.turnId !== ids.turnId || owner.taskId !== ids.rootTaskId
     || owner.rootTaskId !== ids.rootTaskId) return { admitted: false, reason: "event_scope" }
-  const ownerMatchesExpected = Array.isArray(workerLeaseOwnerIds) && workerLeaseOwnerIds.includes(owner.ownerId)
+  const ownerMatchesExpected = objectiveModelStartOwnerMatches(
+    input, workerLeaseOwnerIds, deliveryEvidence, requireDeliveryEvidence)
   const leaseVersionValid = Number.isSafeInteger(owner.leaseVersion) && owner.leaseVersion > 0
   const leaseExpiryValid = owner.leaseExpiresAt instanceof Date && Number.isFinite(owner.leaseExpiresAt.getTime())
   if (!ownerMatchesExpected || !leaseVersionValid || !leaseExpiryValid) {
@@ -2215,10 +2216,329 @@ async function startRuntime(workerOwnerId, resume, manager) {
     },
   })
 }
-async function startDiscoveryRuntime(workerOwnerId, resume, workerLeaseOwnerIds = [workerOwnerId]) {
+function objectiveTurnDeliveryProjection(input, turnJobId) {
+  const activeCount = Number.isSafeInteger(input.activeCount) ? Math.min(input.activeCount, 2) : 0
+  const activeRows = Array.isArray(input.activeRows) ? input.activeRows : []
+  const dispatchRows = Array.isArray(input.dispatchRows) ? input.dispatchRows : []
+  const turnRows = Array.isArray(input.turnRows) ? input.turnRows : []
+  const active = activeCount === 1 && activeRows.length === 1 ? record(activeRows[0]) : null
+  const dispatch = dispatchRows.length === 1 ? record(dispatchRows[0]) : null
+  const turn = turnRows.length === 1 ? record(turnRows[0]) : null
+  const activeData = record(active?.data)
+  const dispatchPayload = record(dispatch?.payload)
+  const dispatchIdentityMatches = !!dispatch && dispatch.topic === input.expected.topic
+    && dispatch.aggregateId === input.expected.sessionId && dispatch.idempotencyKey === input.expected.idempotencyKey
+    && exactObjectiveTurnDeliveryPayload(dispatchPayload) && dispatchPayload.turnId === input.expected.turnId
+    && dispatchPayload.sessionId === input.expected.sessionId
+  const attemptCount = dispatch?.attemptCount
+  const publishedGeneration = Number.isSafeInteger(attemptCount) && attemptCount >= 1 && attemptCount <= 100_001
+    && dispatch?.publishedAt != null ? attemptCount - 1 : null
+  const generation = active && Number.isSafeInteger(active.generation) && active.generation >= 0
+    && active.generation <= 100_000 ? active.generation : null
+  const outboxPublished = publishedGeneration !== null
+    && Number.isFinite(Date.parse(String(dispatch?.publishedAt)))
+  const activeJobIdMatchesPublishedGeneration = !!active && active.canonicalJobId === true
+    && generation !== null && publishedGeneration !== null && generation === publishedGeneration
+    && active.jobId === turnJobId(input.expected.turnId, publishedGeneration)
+  const activePayloadMatchesOutbox = exactObjectiveTurnDeliveryPayload(activeData)
+    && exactObjectiveTurnDeliveryPayload(dispatchPayload)
+    && activeData.turnId === dispatchPayload.turnId && activeData.sessionId === dispatchPayload.sessionId
+    && activeData.ownerId === dispatchPayload.ownerId
+  const leaseExpiresAt = Date.parse(String(turn?.leaseExpiresAt ?? ""))
+  const leaseScopeMatches = !!turn && turn.id === input.expected.turnId
+    && turn.sessionId === input.expected.sessionId && turn.userId === input.expected.userId
+    && turn.rootTaskId === input.expected.rootTaskId && turn.status === "in_progress"
+  const leaseOwnerMatchesDispatch = typeof turn?.leaseOwnerId === "string" && turn.leaseOwnerId.length > 0
+    && activeData?.ownerId === dispatchPayload?.ownerId && turn.leaseOwnerId === dispatchPayload?.ownerId
+  const leaseVersionAdvanced = Number.isSafeInteger(turn?.leaseVersion)
+    && Number.isSafeInteger(input.expected.priorLeaseVersion)
+    && turn.leaseVersion > input.expected.priorLeaseVersion
+  const leaseExpiryValid = Number.isFinite(leaseExpiresAt) && leaseExpiresAt > Date.now()
+  const accepted = activeCount === 1 && dispatchRows.length === 1 && turnRows.length === 1
+    && dispatchIdentityMatches && outboxPublished && activeJobIdMatchesPublishedGeneration
+    && activePayloadMatchesOutbox && leaseScopeMatches && leaseOwnerMatchesDispatch
+    && leaseVersionAdvanced && leaseExpiryValid
+  return {
+    activeCount, generation, outboxCount: Math.min(dispatchRows.length, 2), dispatchIdentityMatches,
+    outboxPublished, activeJobIdMatchesPublishedGeneration, activePayloadMatchesOutbox,
+    leaseScopeMatches, leaseOwnerMatchesDispatch, leaseVersionAdvanced, leaseExpiryValid, accepted,
+  }
+}
+function objectiveTurnJobGeneration(jobId, turnId, turnJobId) {
+  if (typeof jobId !== "string") return null
+  const match = /-(0|[1-9][0-9]*)$/.exec(jobId)
+  if (!match) return null
+  const generation = Number(match[1])
+  return Number.isSafeInteger(generation) && generation >= 0 && generation <= 100_000
+    && jobId === turnJobId(turnId, generation) ? generation : null
+}
+function exactObjectiveTurnDeliveryPayload(value) {
+  const row = record(value)
+  return !!row && Object.keys(row).sort().join(",") === "ownerId,sessionId,turnId"
+    && [row.turnId, row.sessionId, row.ownerId].every(item => typeof item === "string" && item.trim().length > 0)
+}
+function objectiveTurnDeliveryActiveCandidates(capture, expected, publishedGeneration, turnJobId) {
+  const invalid = { activeCount: 2, activeRows: [] }
+  if (!capture || capture.overflow === true || capture.ambiguous === true
+    || !Number.isSafeInteger(capture.count) || capture.count < 0 || capture.count > 4
+    || !Array.isArray(capture.rows) || capture.rows.length !== capture.count
+    || !Number.isSafeInteger(publishedGeneration) || publishedGeneration < 0 || publishedGeneration > 100_000) {
+    return invalid
+  }
+  const activeRows = []
+  for (const value of capture.rows) {
+    const row = record(value)
+    if (!row) return invalid
+    if (row.completion === "lease_not_available_skip") {
+      const data = record(row.data), generation = row.generation
+      if (row.canonicalJobId !== true || !Number.isSafeInteger(generation) || generation < 0
+        || generation >= publishedGeneration || row.jobId !== turnJobId(expected.turnId, generation)
+        || !exactObjectiveTurnDeliveryPayload(data) || data.turnId !== expected.turnId
+        || data.sessionId !== expected.sessionId) return invalid
+      continue
+    }
+    if (row.completion !== null) return invalid
+    activeRows.push(row)
+  }
+  return { activeCount: Math.min(activeRows.length, 2), activeRows }
+}
+function observeObjectiveTurnQueueActive(capture, job, turnId, turnJobId) {
+  if (!capture || !Array.isArray(capture.rows) || !Number.isSafeInteger(capture.count)) return
+  const jobId = typeof job?.id === "string" ? job.id : null
+  const data = record(job?.data)
+  const generation = objectiveTurnJobGeneration(jobId, turnId, turnJobId)
+  if (generation === null && data?.turnId !== turnId) return
+  if (capture.count >= 4) {
+    capture.count = 5
+    capture.overflow = true
+    return
+  }
+  if (capture.rows.some(row => row?.jobId === jobId)) capture.ambiguous = true
+  if (jobId === null || !data) capture.ambiguous = true
+  capture.rows.push({ jobId, generation, canonicalJobId: generation !== null, data, completion: null })
+  capture.count += 1
+}
+function observeObjectiveTurnQueueCompletion(capture, job, result) {
+  const jobId = typeof job?.id === "string" ? job.id : null
+  if (!capture || jobId === null || !Array.isArray(capture.rows)) return
+  const matches = capture.rows.filter(row => row?.jobId === jobId)
+  if (matches.length === 0) return
+  if (matches.length !== 1 || matches[0].completion !== null) {
+    capture.ambiguous = true
+    return
+  }
+  const outcome = record(result)
+  matches[0].completion = outcome && Object.keys(outcome).sort().join(",") === "reasonCode,status"
+    && outcome.status === "skipped" && outcome.reasonCode === "lease_not_available"
+    ? "lease_not_available_skip" : "other"
+}
+function observeObjectiveTurnQueueFailure(capture, job) {
+  const jobId = typeof job?.id === "string" ? job.id : null
+  if (!capture || jobId === null || !Array.isArray(capture.rows)) return
+  const matches = capture.rows.filter(row => row?.jobId === jobId)
+  if (matches.length === 0) return
+  if (matches.length !== 1 || matches[0].completion !== null) {
+    capture.ambiguous = true
+    return
+  }
+  matches[0].completion = "other"
+}
+function objectiveTurnDeliveryBinding(projection, dispatchRows, turnRows) {
+  const rejected = { accepted: false, ownerId: null, leaseVersion: null }
+  if (projection?.accepted !== true || !Array.isArray(dispatchRows) || dispatchRows.length !== 1
+    || !Array.isArray(turnRows) || turnRows.length !== 1) return rejected
+  const dispatch = record(dispatchRows[0]), payload = record(dispatch?.payload), turn = record(turnRows[0])
+  if (!exactObjectiveTurnDeliveryPayload(payload) || !Number.isSafeInteger(turn?.leaseVersion)) return rejected
+  return { accepted: true, ownerId: payload.ownerId, leaseVersion: turn.leaseVersion }
+}
+function objectiveTurnDeliveryEventMatches(evidence, input) {
+  const binding = objectiveTurnDeliveryEventBinding(evidence, input)
+  return binding.ownerMatches && binding.leaseVersionMatches
+}
+function objectiveTurnDeliveryProofMode(ids, rootModelStartCandidate) {
+  return rootModelStartCandidate && ids?.requireObjectiveTurnDeliveryProof === true
+    && validObjectiveTurnDeliveryProofFixture(ids)
+}
+function validObjectiveTurnDeliveryProofFixture(ids) {
+  return ids?.objectiveStart === true && ids?.checkpointAfterWaitConsume === true
+    && ids?.holdRootBeforeModelStart === true && Number.isSafeInteger(ids?.deliveryPriorLeaseVersion)
+    && ids.deliveryPriorLeaseVersion >= 0 && ids?.boundedV1ObjectiveResume !== true
+}
+function objectiveModelStartOwnerMatches(input, workerLeaseOwnerIds, deliveryEvidence, requireDeliveryEvidence) {
+  const owner = record(input?.owner)
+  return requireDeliveryEvidence
+    ? deliveryEvidence !== undefined && objectiveTurnDeliveryEventMatches(deliveryEvidence, input)
+    : Array.isArray(workerLeaseOwnerIds) && workerLeaseOwnerIds.includes(owner?.ownerId)
+}
+function objectiveTurnDeliveryEventBinding(evidence, input) {
+  const owner = record(input?.owner)
+  const accepted = evidence?.accepted === true && typeof evidence.ownerId === "string"
+    && Number.isSafeInteger(evidence.leaseVersion)
+  return {
+    ownerMatches: accepted && owner?.ownerId === evidence.ownerId,
+    leaseVersionMatches: accepted && owner?.leaseVersion === evidence.leaseVersion,
+  }
+}
+function objectiveTurnDeliveryDiagnostic(proof) {
+  return {
+    activeCount: proof.activeCount, generation: proof.generation, outboxCount: proof.outboxCount,
+    dispatchIdentityMatches: proof.dispatchIdentityMatches, outboxPublished: proof.outboxPublished,
+    activeJobIdMatchesPublishedGeneration: proof.activeJobIdMatchesPublishedGeneration,
+    activePayloadMatchesOutbox: proof.activePayloadMatchesOutbox, leaseScopeMatches: proof.leaseScopeMatches,
+    leaseOwnerMatchesDispatch: proof.leaseOwnerMatchesDispatch, leaseVersionAdvanced: proof.leaseVersionAdvanced,
+    leaseExpiryValid: proof.leaseExpiryValid, accepted: proof.accepted,
+  }
+}
+function assertObjectiveTurnDeliveryProjectionControls(turnJobId) {
+  const expected = { turnId: "fixture-turn", sessionId: "fixture-session", userId: "fixture-user",
+    rootTaskId: "fixture-root", priorLeaseVersion: 4, topic: "agent.turn.dispatch",
+    idempotencyKey: "turn-dispatch:fixture-turn" }
+  const payload = { turnId: expected.turnId, sessionId: expected.sessionId, ownerId: "fixture-owner" }
+  const dispatch = { topic: expected.topic, aggregateId: expected.sessionId, idempotencyKey: expected.idempotencyKey,
+    payload, attemptCount: 3, publishedAt: new Date(Date.now() - 1_000) }
+  const turn = { id: expected.turnId, sessionId: expected.sessionId, userId: expected.userId,
+    rootTaskId: expected.rootTaskId, status: "in_progress", leaseOwnerId: payload.ownerId,
+    leaseVersion: 5, leaseExpiresAt: new Date(Date.now() + 60_000) }
+  const active = { jobId: turnJobId(expected.turnId, 2), generation: 2, canonicalJobId: true, data: payload, completion: null }
+  const project = (activeRows = [active], dispatchRows = [dispatch], turnRows = [turn]) =>
+    objectiveTurnDeliveryProjection({ activeCount: activeRows.length, activeRows, dispatchRows, turnRows, expected }, turnJobId)
+  if (!project().accepted
+    || project([{ ...active, data: { ...payload, ownerId: "foreign-owner" } }]).accepted
+    || project([{ ...active, jobId: turnJobId(expected.turnId, 1), generation: 1 }]).accepted
+    || project([active, active]).accepted || project([active], [dispatch, dispatch]).accepted) {
+    throw new Error("p3_objective_turn_delivery_projection_controls_failed")
+  }
+  const readCapture = capture => {
+    const candidates = objectiveTurnDeliveryActiveCandidates(capture, expected, 2, turnJobId)
+    const projection = objectiveTurnDeliveryProjection({ ...candidates, dispatchRows: [dispatch], turnRows: [turn], expected }, turnJobId)
+    return { projection, binding: objectiveTurnDeliveryBinding(projection, [dispatch], [turn]) }
+  }
+  const priorJob = { id: turnJobId(expected.turnId, 1), data: { ...payload, ownerId: "prior-worker" } }
+  const currentJob = { id: active.jobId, data: payload }
+  const observed = { count: 0, rows: [], overflow: false, ambiguous: false }
+  observeObjectiveTurnQueueActive(observed, priorJob, expected.turnId, turnJobId)
+  observeObjectiveTurnQueueCompletion(observed, priorJob, { status: "skipped", reasonCode: "lease_not_available" })
+  observeObjectiveTurnQueueActive(observed, currentJob, expected.turnId, turnJobId)
+  const recovered = readCapture(observed)
+  const event = { owner: { ownerId: payload.ownerId, leaseVersion: turn.leaseVersion } }
+  const strictProcessOwners = ["worker-pid-owner", "wait-resolver-pid-owner"]
+  const strictWorkerEvent = { owner: { ownerId: strictProcessOwners[0] } }
+  const strictResolverEvent = { owner: { ownerId: strictProcessOwners[1] } }
+  const exactCheckpoint = { objectiveStart: true, checkpointAfterWaitConsume: true,
+    holdRootBeforeModelStart: true, requireObjectiveTurnDeliveryProof: true, deliveryPriorLeaseVersion: 4 }
+  const workerThreeObjective = { objectiveStart: true, holdRootBeforeModelStart: true }
+  const boundedV1Objective = { ...exactCheckpoint, boundedV1ObjectiveResume: true }
+  const interactiveDiscovery = { checkpointAfterWaitConsume: true, holdRootBeforeModelStart: true,
+    requireObjectiveTurnDeliveryProof: true, deliveryPriorLeaseVersion: 4 }
+  if (!validObjectiveTurnDeliveryProofFixture(exactCheckpoint)
+    || validObjectiveTurnDeliveryProofFixture({ ...exactCheckpoint, objectiveStart: false })
+    || validObjectiveTurnDeliveryProofFixture({ ...exactCheckpoint, checkpointAfterWaitConsume: false })
+    || validObjectiveTurnDeliveryProofFixture({ ...exactCheckpoint, holdRootBeforeModelStart: false })
+    || validObjectiveTurnDeliveryProofFixture({ ...exactCheckpoint, deliveryPriorLeaseVersion: undefined })
+    || validObjectiveTurnDeliveryProofFixture(boundedV1Objective)
+    || !objectiveTurnDeliveryProofMode(exactCheckpoint, true)
+    || objectiveTurnDeliveryProofMode(workerThreeObjective, true)
+    || objectiveTurnDeliveryProofMode(boundedV1Objective, true)
+    || objectiveTurnDeliveryProofMode(interactiveDiscovery, true)
+    || objectiveTurnDeliveryProofMode(exactCheckpoint, false)) {
+    throw new Error("p3_objective_turn_delivery_proof_scope_controls_failed")
+  }
+  if (!recovered.projection.accepted || !recovered.binding.accepted
+    || !objectiveTurnDeliveryEventMatches(recovered.binding, event)
+    || objectiveTurnDeliveryEventMatches(recovered.binding, { owner: { ownerId: "prior-worker", leaseVersion: 5 } })
+    || objectiveTurnDeliveryEventMatches(recovered.binding, { owner: { ownerId: payload.ownerId, leaseVersion: 4 } })
+    || objectiveTurnDeliveryEventMatches({ ...recovered.binding, accepted: false }, event)
+    || objectiveTurnDeliveryEventMatches(null, event)
+    || !objectiveModelStartOwnerMatches(event, strictProcessOwners, recovered.binding, true)
+    || objectiveModelStartOwnerMatches(event, strictProcessOwners, null, true)
+    || !objectiveModelStartOwnerMatches(strictWorkerEvent, strictProcessOwners, undefined, false)
+    || !objectiveModelStartOwnerMatches(strictResolverEvent, strictProcessOwners, undefined, false)
+    || objectiveModelStartOwnerMatches(event, strictProcessOwners, undefined, false)
+    || objectiveModelStartOwnerMatches({ owner: { ownerId: "foreign-process-owner" } }, strictProcessOwners, undefined, false)) {
+    throw new Error("p3_objective_turn_delivery_binding_controls_failed")
+  }
+  const priorSkipped = observed.rows[0]
+  const unconfirmedPrior = readCapture({ count: 2, rows: [{ ...priorSkipped, completion: null }, active], overflow: false, ambiguous: false })
+  const sameGenerationSkip = readCapture({ count: 2, rows: [{ ...priorSkipped, generation: 2,
+    jobId: turnJobId(expected.turnId, 2) }, active], overflow: false, ambiguous: false })
+  const foreignPrior = readCapture({ count: 2, rows: [{ ...priorSkipped, data: { ...payload, sessionId: "foreign-session" } }, active], overflow: false, ambiguous: false })
+  const multipleActive = readCapture({ count: 2, rows: [active, active], overflow: false, ambiguous: false })
+  const wrongSkip = { count: 0, rows: [], overflow: false, ambiguous: false }
+  observeObjectiveTurnQueueActive(wrongSkip, priorJob, expected.turnId, turnJobId)
+  observeObjectiveTurnQueueCompletion(wrongSkip, priorJob, { status: "skipped", reasonCode: "other" })
+  observeObjectiveTurnQueueActive(wrongSkip, currentJob, expected.turnId, turnJobId)
+  const extraCompletionShape = { count: 0, rows: [], overflow: false, ambiguous: false }
+  observeObjectiveTurnQueueActive(extraCompletionShape, priorJob, expected.turnId, turnJobId)
+  observeObjectiveTurnQueueCompletion(extraCompletionShape, priorJob,
+    { status: "skipped", reasonCode: "lease_not_available", unexpected: true })
+  observeObjectiveTurnQueueActive(extraCompletionShape, currentJob, expected.turnId, turnJobId)
+  const missingSkip = { count: 0, rows: [], overflow: false, ambiguous: false }
+  observeObjectiveTurnQueueActive(missingSkip, priorJob, expected.turnId, turnJobId)
+  observeObjectiveTurnQueueActive(missingSkip, currentJob, expected.turnId, turnJobId)
+  const duplicateActive = { count: 0, rows: [], overflow: false, ambiguous: false }
+  observeObjectiveTurnQueueActive(duplicateActive, priorJob, expected.turnId, turnJobId)
+  observeObjectiveTurnQueueActive(duplicateActive, priorJob, expected.turnId, turnJobId)
+  observeObjectiveTurnQueueCompletion(duplicateActive, priorJob, { status: "skipped", reasonCode: "lease_not_available" })
+  observeObjectiveTurnQueueActive(duplicateActive, currentJob, expected.turnId, turnJobId)
+  const duplicateCompletion = { count: 0, rows: [], overflow: false, ambiguous: false }
+  observeObjectiveTurnQueueActive(duplicateCompletion, priorJob, expected.turnId, turnJobId)
+  observeObjectiveTurnQueueCompletion(duplicateCompletion, priorJob, { status: "skipped", reasonCode: "lease_not_available" })
+  observeObjectiveTurnQueueCompletion(duplicateCompletion, priorJob, { status: "skipped", reasonCode: "lease_not_available" })
+  observeObjectiveTurnQueueActive(duplicateCompletion, currentJob, expected.turnId, turnJobId)
+  const currentSkipped = { count: 0, rows: [], overflow: false, ambiguous: false }
+  observeObjectiveTurnQueueActive(currentSkipped, currentJob, expected.turnId, turnJobId)
+  observeObjectiveTurnQueueCompletion(currentSkipped, currentJob, { status: "skipped", reasonCode: "lease_not_available" })
+  const overflow = { count: 0, rows: [], overflow: false, ambiguous: false }
+  for (let index = 0; index < 5; index += 1) observeObjectiveTurnQueueActive(overflow, currentJob, expected.turnId, turnJobId)
+  if (unconfirmedPrior.projection.accepted || unconfirmedPrior.binding.accepted
+    || sameGenerationSkip.projection.accepted || foreignPrior.projection.accepted
+    || multipleActive.projection.accepted || readCapture(wrongSkip).projection.accepted
+    || readCapture(extraCompletionShape).projection.accepted || readCapture(missingSkip).projection.accepted
+    || readCapture(duplicateActive).projection.accepted
+    || readCapture(duplicateCompletion).projection.accepted || readCapture(currentSkipped).projection.accepted
+    || readCapture(overflow).projection.accepted) {
+    throw new Error("p3_objective_turn_delivery_ambiguity_controls_failed")
+  }
+  return true
+}
+async function readObjectiveTurnDeliveryProjection(pool, capture, expected, turnJobId) {
+  const captureCount = Number.isSafeInteger(capture?.count) && capture.count >= 0 ? Math.min(capture.count, 2) : 0
+  const unavailable = {
+    activeCount: captureCount, generation: null, outboxCount: 0,
+    dispatchIdentityMatches: false, outboxPublished: false, activeJobIdMatchesPublishedGeneration: false,
+    activePayloadMatchesOutbox: false, leaseScopeMatches: false, leaseOwnerMatchesDispatch: false,
+    leaseVersionAdvanced: false, leaseExpiryValid: false, accepted: false, ownerId: null, leaseVersion: null,
+  }
+  try {
+    const [dispatches, turns] = await Promise.all([
+      pool.query(`SELECT "topic", "aggregateId", "idempotencyKey", "payload", "publishedAt", "attemptCount"
+        FROM "agent_outbox" WHERE "aggregateId"=$1 AND "topic"=$2 AND "idempotencyKey"=$3 LIMIT 2`,
+      [expected.sessionId, expected.topic, expected.idempotencyKey]),
+      pool.query(`SELECT turn."id", turn."sessionId", turn."userId", turn."rootTaskId", turn."status",
+          turn."leaseOwnerId", turn."leaseVersion", turn."leaseExpiresAt"
+        FROM "agent_turns" AS turn JOIN "agent_sessions" AS session
+          ON session."id"=turn."sessionId" AND session."userId"=turn."userId"
+        WHERE turn."id"=$1 AND turn."sessionId"=$2 AND turn."userId"=$3
+          AND turn."rootTaskId"=$4 AND session."id"=$2 AND session."userId"=$3 LIMIT 2`,
+      [expected.turnId, expected.sessionId, expected.userId, expected.rootTaskId]),
+    ])
+    const dispatch = dispatches.rows.length === 1 ? record(dispatches.rows[0]) : null
+    const attemptCount = dispatch?.attemptCount
+    const publishedGeneration = Number.isSafeInteger(attemptCount) && attemptCount >= 1 && attemptCount <= 100_001
+      && dispatch?.publishedAt != null ? attemptCount - 1 : null
+    const candidates = objectiveTurnDeliveryActiveCandidates(capture, expected, publishedGeneration, turnJobId)
+    const projection = objectiveTurnDeliveryProjection({ ...candidates,
+      dispatchRows: dispatches.rows, turnRows: turns.rows, expected }, turnJobId)
+    return { ...projection, ...objectiveTurnDeliveryBinding(projection, dispatches.rows, turns.rows) }
+  } catch {
+    return unavailable
+  }
+}
+async function startDiscoveryRuntime(workerOwnerId, resume, workerLeaseOwnerIds = [workerOwnerId], deliveryProof = null) {
   let waitOutcomeCheckpointUsed = false
   let modelStartBarrierUsed = false
   let modelStartGateDiagnosticUsed = false
+  let deliveryProofDiagnosticUsed = false
   let objectiveModelStreamCount = 0
   const stateLoader = resume && mode === "resume-discovery" && ids.checkpointAfterWaitConsume === true
     ? async (statePool, lease, now, loaderOptions) => {
@@ -2238,10 +2558,29 @@ async function startDiscoveryRuntime(workerOwnerId, resume, workerLeaseOwnerIds 
       return {
         ...store,
         async appendEvent(input, proof) {
-          const gate = await inspectObjectiveModelStartInput(storePool, input, ids, workerLeaseOwnerIds)
           const owner = record(input?.owner), payload = record(input?.payload)
           const rootModelStartCandidate = input?.type === "model.started"
             && (owner.taskId === ids.rootTaskId || owner.rootTaskId === ids.rootTaskId || payload.taskId === ids.rootTaskId)
+          const requiresDeliveryEvidence = objectiveTurnDeliveryProofMode(ids, rootModelStartCandidate)
+          let deliveryEvidence = requiresDeliveryEvidence ? null : undefined
+          if (rootModelStartCandidate && deliveryProof) {
+            deliveryEvidence = await readObjectiveTurnDeliveryProjection(storePool, deliveryProof.capture, {
+              turnId: ids.turnId, sessionId: ids.sessionId, userId: ids.userId, rootTaskId: ids.rootTaskId,
+              priorLeaseVersion: deliveryProof.priorLeaseVersion, topic: deliveryProof.topic,
+              idempotencyKey: deliveryProof.idempotencyKey,
+            }, deliveryProof.turnJobId)
+            if (!deliveryProofDiagnosticUsed) {
+              deliveryProofDiagnosticUsed = true
+              const eventBinding = objectiveTurnDeliveryEventBinding(deliveryEvidence, input)
+              say("P3_DISCOVERY_TURN_DELIVERY_PROOF " + JSON.stringify({ worker: deliveryProof.worker,
+                ...objectiveTurnDeliveryDiagnostic(deliveryEvidence),
+                eventOwnerMatchesDelivery: eventBinding.ownerMatches === true,
+                eventLeaseVersionMatchesDelivery: eventBinding.leaseVersionMatches === true,
+                negativeControlsPassed: deliveryProof.negativeControlsPassed }))
+            }
+          }
+          const gate = await inspectObjectiveModelStartInput(
+            storePool, input, ids, workerLeaseOwnerIds, deliveryEvidence, requiresDeliveryEvidence)
           if (!modelStartGateDiagnosticUsed && rootModelStartCandidate && !gate.admitted) {
             modelStartGateDiagnosticUsed = true
             say("P3_DISCOVERY_MODEL_START_GATE_REJECTED " + JSON.stringify({ reason: gate.reason,
@@ -3512,9 +3851,25 @@ async function runDiscoveryFirstWorker() {
 }
 async function runDiscoverySecondWorker() {
   assertNoPrivateArtifactFixtureData(ids)
+  if (ids.requireObjectiveTurnDeliveryProof === true && !validObjectiveTurnDeliveryProofFixture(ids)) {
+    throw new Error("p3_objective_turn_delivery_proof_fixture_scope_invalid")
+  }
   const ownerId = "p3-process-restart-discovery-worker-" + process.pid
   const waitResolverOwnerId = "p3-process-restart-discovery-wait-resolver-" + process.pid
-  const runtime = await startDiscoveryRuntime(ownerId, true, [ownerId, waitResolverOwnerId])
+  const workerLabel = ids.checkpointAfterWaitConsume === true ? "worker2" : "worker3"
+  const { createTurnQueue } = await import("../turns/turn-queue.ts")
+  const dispatchModule = await import("../turns/recovery-scanner.ts")
+  const turnJobId = dispatchModule.turnJobId
+  const deliveryCapture = objectiveTurnDeliveryProofMode(ids, true)
+    ? { count: 0, rows: [], overflow: false, ambiguous: false } : null
+  const negativeControlsPassed = deliveryCapture ? assertObjectiveTurnDeliveryProjectionControls(turnJobId) : false
+  const deliveryProof = deliveryCapture ? {
+    capture: deliveryCapture, turnJobId, worker: workerLabel,
+    priorLeaseVersion: ids.deliveryPriorLeaseVersion,
+    topic: dispatchModule.TURN_DISPATCH_TOPIC,
+    idempotencyKey: dispatchModule.turnDispatchKey(ids.turnId), negativeControlsPassed,
+  } : null
+  const runtime = await startDiscoveryRuntime(ownerId, true, [ownerId, waitResolverOwnerId], deliveryProof)
   const { createProductionChildExecutor } = await import("./production-child-runtime.ts")
   const historyModule = ids.scoutHistoryWitness === true
     ? await import("./task-graph-scout-history-restart.fixture-support.mjs") : undefined
@@ -3681,7 +4036,16 @@ async function runDiscoverySecondWorker() {
       void waitForCommand("emit-discovery-scout-recovery-trace").then(emitSubagentRecoveryTrace)
     }
   }
+  const turnQueueFactory = deliveryCapture ? options => {
+    const consumer = createTurnQueue(options)
+    // Attach synchronously inside the injected factory before the real Bull Worker emits lifecycle events.
+    consumer.worker.on("active", job => observeObjectiveTurnQueueActive(deliveryCapture, job, ids.turnId, turnJobId))
+    consumer.worker.on("completed", (job, result) => observeObjectiveTurnQueueCompletion(deliveryCapture, job, result))
+    consumer.worker.on("failed", job => observeObjectiveTurnQueueFailure(deliveryCapture, job))
+    return consumer
+  } : undefined
   bootstrap = await createProductionWorkerBootstrap({ pool, runtime, ownerId, turnRecoveryIntervalMs: 10,
+    ...(turnQueueFactory ? { turnQueueFactory } : {}),
     waitResolver: { intervalMs: 10, ownerId: waitResolverOwnerId },
     subagents: { intervalMs: 10, async execute({ lease }) {
       const targetAttemptTwo = ownsScoutRestartRow(lease) && lease.attemptCount === 2
@@ -3751,10 +4115,8 @@ async function runDiscoverySecondWorker() {
     }
   }
   const turnWorker = bootstrap.turns?.worker
-  const workerLabel = ids.checkpointAfterWaitConsume === true ? "worker2" : "worker3"
   let turnWorkerDiagnosticCount = 0
   const boundedWorkerNumber = (value, maximum) => Number.isSafeInteger(value) && value >= 1 && value <= maximum ? value : null
-  const { turnJobId } = await import("../turns/recovery-scanner.ts")
   const turnJobPrefix = turnJobId(ids.turnId, 0).slice(0, -1)
   const generationForJob = job => {
     const match = typeof job?.id === "string" ? /-(0|[1-9][0-9]*)$/.exec(job.id) : null
