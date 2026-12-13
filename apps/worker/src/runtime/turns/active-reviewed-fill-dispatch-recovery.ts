@@ -49,7 +49,7 @@ export async function listActiveReviewedFillDispatchNominations(
           AND terminal."body"='Worker observed a final terminal submit delivery'
           AND terminal."data"->>'approvalId'=reclaim."payload"->>'approvalId'
           AND terminal."data"->>'receiptId'=reclaim."payload"->>'approvalId'
-          AND terminal."data"->>'workerTaskId'=app."workerTaskId'
+          AND terminal."data"->>'workerTaskId'=app."workerTaskId"
           AND terminal."data"->>'terminalState'='completed')
         AND NOT EXISTS (SELECT 1 FROM "agent_events" AS stopped WHERE stopped."sessionId"=turn."sessionId"
           AND stopped."turnId"=turn."id" AND stopped."type"='turn.interrupted')

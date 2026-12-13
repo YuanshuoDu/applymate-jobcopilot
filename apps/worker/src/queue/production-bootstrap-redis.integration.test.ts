@@ -4,6 +4,7 @@ import { Queue, type Job } from "bullmq"
 import { Redis } from "ioredis"
 import { SESSION_CONTROL_RECOVERY_MAX_BATCH } from "../runtime/session-control/pause-recovery.js"
 import { RUNNABLE_SESSION } from "../runtime/session-gate.js"
+import { ACTIVE_REVIEWED_FILL_RESERVED_ORIGIN, TURN_DISPATCH_TOPIC } from "../runtime/turns/recovery-scanner-common.js"
 
 const RUN_REDIS_INTEGRATION = process.env.RUN_AGENT_TURN_REDIS_INTEGRATION === "1"
 
@@ -42,11 +43,13 @@ type FixtureOutbox = {
   payload: TurnPayload
   publishedAt: Date | null
   attemptCount: number
+  lastError: string | null
 }
 type FixtureTurn = {
   id: string
   sessionId: string
   userId: string
+  rootTaskId: string | null
   source: string
   executionMode: string | null
   status: string
@@ -54,27 +57,32 @@ type FixtureTurn = {
   leaseVersion: number
   leaseStartedAt: Date | null
   leaseExpiresAt: Date | null
+  revision: number
+  completedAt: Date | null
+  error: string | null
 }
 
 /** Only the SQL state needed by the real dispatch scanner and lease fence. */
 function createSqlFixture(ids: { turnId: string; sessionId: string; userId: string }) {
   const turn: FixtureTurn = {
     id: ids.turnId, sessionId: ids.sessionId, userId: ids.userId,
-    source: "user", executionMode: null, status: "queued",
+    rootTaskId: null, source: "user", executionMode: null, status: "queued",
     leaseOwnerId: null, leaseVersion: 0, leaseStartedAt: null, leaseExpiresAt: null,
+    revision: 0, completedAt: null, error: null,
   }
   const state = {
     turn,
     outbox: null as FixtureOutbox | null,
     claimAttempts: [] as Array<{ turnId: string; sessionId: string; ownerId: string }>,
     modeLookupShapes: [] as Array<"id-source-mode" | "source-mode">,
+    queuedDispatchRepairScans: 0,
     afterPrivateCompletionRead: null as (() => void) | null,
   }
 
   const client = {
     async query(sql: string, values: unknown[] = []) {
       const none = { rows: [] as Array<Record<string, unknown>>, rowCount: 0 }
-      if (["BEGIN", "COMMIT", "ROLLBACK"].includes(sql)) return none
+      if (["BEGIN", "COMMIT", "ROLLBACK"].includes(sql)) return { ...none, command: sql }
       if (sql.includes("SELECT set_config('app.user_id'")) return { rows: [], rowCount: 1 }
       const sessionControlSql = sql.toLowerCase()
       const isSessionControlRecoveryScan =
@@ -99,6 +107,22 @@ function createSqlFixture(ids: { turnId: string; sessionId: string; userId: stri
       }
       if (sql.includes("WITH candidates AS") || sql.includes("WITH stale AS")) return none
       const normalizedSql = sql.replace(/\s+/g, " ").trim()
+      if (normalizedSql.startsWith('SELECT turn."id", turn."sessionId", turn."leaseVersion" AS "turnLeaseVersion", turn."revision" AS "turnRevision", dispatch."id" AS "dispatchId", dispatch."attemptCount" AS "dispatchAttemptCount", dispatch."publishedAt"::text AS "dispatchPublishedAt" FROM "agent_turns" AS turn')) {
+        state.queuedDispatchRepairScans += 1
+        const reservedFence = `NOT (${ACTIVE_REVIEWED_FILL_RESERVED_ORIGIN.replace(/\s+/g, " ").trim()})`
+        const runnableSession = RUNNABLE_SESSION.replace(/\s+/g, " ").trim()
+        if (!normalizedSql.includes('LEFT JOIN "agent_outbox" AS dispatch ON dispatch."topic" = $1 AND dispatch."aggregateId" = turn."sessionId" AND dispatch."idempotencyKey" = \'turn-dispatch:\' || turn."id"')
+          || !normalizedSql.includes(runnableSession) || !normalizedSql.includes(reservedFence)
+          || !normalizedSql.includes('turn."status" = \'queued\' AND turn."leaseOwnerId" IS NULL')
+          || !normalizedSql.includes('(dispatch."id" IS NULL OR dispatch."publishedAt" IS NOT NULL)')
+          || !normalizedSql.includes('ORDER BY turn."createdAt" ASC, turn."id" ASC LIMIT $2 FOR UPDATE OF turn, session SKIP LOCKED')
+          || values.length !== 2 || values[0] !== TURN_DISPATCH_TOPIC || !Number.isInteger(values[1]) || Number(values[1]) < 1) {
+          throw new Error("Queued Turn repair fixture expected the exact bounded unpublished-dispatch scan")
+        }
+        if (state.turn.status !== "queued") return none
+        if (state.outbox?.topic === TURN_DISPATCH_TOPIC && state.outbox.publishedAt === null) return none
+        throw new Error("Queued Turn repair fixture expected the already-pending exact dispatch")
+      }
       if (normalizedSql.startsWith('SELECT turn."id" AS "turnId",turn."sessionId",session."userId" FROM "agent_outbox" AS receipt')) {
         const expected = `SELECT turn."id" AS "turnId",turn."sessionId",session."userId"
           FROM "agent_outbox" AS receipt JOIN "agent_turns" AS turn ON turn."id"=receipt."payload"->>'fillTurnId'
@@ -120,13 +144,18 @@ function createSqlFixture(ids: { turnId: string; sessionId: string; userId: stri
         }
         return none
       }
-      if (normalizedSql === 'SELECT TRUE AS "privateCompletion" FROM "agent_outbox" WHERE "idempotencyKey" IN ($1, $2) LIMIT 1') {
-        if (values.length !== 2 || !values.every(value => typeof value === "string")) {
-          throw new Error("Turn claim fixture expected two private completion keys")
+      if (normalizedSql.startsWith('SELECT EXISTS (SELECT 1 FROM "agent_outbox" WHERE "idempotencyKey" IN ($1, $2)) AS "privateCompletion",')) {
+        const [receiptKey, recoveryKey, activePrefix, turnId, sessionId, userId] = values
+        if (values.length !== 6 || turnId !== state.turn.id || sessionId !== state.turn.sessionId || userId !== state.turn.userId
+          || receiptKey !== `reviewed-fill-terminal-only:${turnId}`
+          || recoveryKey !== `reviewed-fill-terminal-only-recovery:${turnId}`
+          || activePrefix !== `active-reviewed-fill-reclaim:v1:${turnId}:`) {
+          throw new Error("Turn claim fixture expected the exact bounded private marker scope")
         }
-        const found = state.outbox && values.includes(state.outbox.idempotencyKey)
+        const found = state.outbox && [receiptKey, recoveryKey].includes(state.outbox.idempotencyKey)
+        const activeReviewedFillReclaim = state.outbox?.idempotencyKey.startsWith(String(activePrefix)) === true
         state.afterPrivateCompletionRead?.()
-        return found ? { rows: [{ privateCompletion: true }], rowCount: 1 } : none
+        return { rows: [{ privateCompletion: found === true, activeReviewedFillReclaim, capturedReviewedFillGeneration: false }], rowCount: 1 }
       }
       const modeLookupShape = normalizedSql.startsWith('SELECT turn."id", turn."source", turn."executionMode" FROM "agent_turns" AS turn')
         ? "id-source-mode"
@@ -144,7 +173,23 @@ function createSqlFixture(ids: { turnId: string; sessionId: string; userId: stri
           }
           : none
       }
-      if (sql.includes('SELECT turn."id", turn."sessionId"')) return none
+      if (normalizedSql.startsWith('SELECT turn."id", turn."sessionId", turn."userId", turn."rootTaskId", turn."status", turn."source", turn."executionMode",')) {
+        if (!sql.includes('JOIN "agent_sessions" AS turnSession') || !sql.includes("FOR UPDATE OF turn, turnSession")
+          || values.length !== 2) throw new Error("Turn delivery fixture expected the owner-bound exact lineage read")
+        return state.turn.id === values[0] && state.turn.sessionId === values[1]
+          ? { rows: [{ ...state.turn }], rowCount: 1 }
+          : none
+      }
+      if (normalizedSql.startsWith('SELECT EXISTS (SELECT 1 FROM "agent_outbox" WHERE left("idempotencyKey",length($1))=$1) AS reclaim,')) {
+        const [prefix, turnId, sessionId, userId, dispatchId, dispatchKey] = values
+        if (!sql.includes("AS captured") || !sql.includes("AS linked") || values.length !== 6
+          || prefix !== `active-reviewed-fill-reclaim:v1:${state.turn.id}:` || turnId !== state.turn.id
+          || sessionId !== state.turn.sessionId || userId !== state.turn.userId
+          || dispatchId !== state.outbox?.id || dispatchKey !== state.outbox?.idempotencyKey) {
+          throw new Error("Turn delivery fixture expected the exact ordinary private-origin marker scope")
+        }
+        return { rows: [{ reclaim: false, captured: false, linked: false }], rowCount: 1 }
+      }
       if (/SELECT\s+turn\."id"\s+FROM\s+"agent_turns"\s+AS\s+turn/.test(sql)) {
         return state.turn.id === values[0] && state.turn.sessionId === values[1]
           ? { rows: [{ id: state.turn.id }], rowCount: 1 }
@@ -163,7 +208,8 @@ function createSqlFixture(ids: { turnId: string; sessionId: string; userId: stri
       if (sql.includes('SELECT dispatch."id", dispatch."aggregateId"')) {
         const row = state.outbox
         return row?.publishedAt === null
-          ? { rows: [{ id: row.id, aggregateId: row.aggregateId, payload: row.payload, attemptCount: row.attemptCount }], rowCount: 1 }
+          ? { rows: [{ id: row.id, aggregateId: row.aggregateId, payload: row.payload, attemptCount: row.attemptCount,
+            idempotencyKey: row.idempotencyKey, lastError: row.lastError, publishedAt: row.publishedAt }], rowCount: 1 }
           : none
       }
       if (sql.includes('SELECT dispatch."id" FROM "agent_outbox"')) {
@@ -177,7 +223,7 @@ function createSqlFixture(ids: { turnId: string; sessionId: string; userId: stri
           state.outbox = {
             id: String(values[0]), topic: String(values[1]), aggregateId: String(values[2]),
             idempotencyKey: String(values[3]), payload: JSON.parse(String(values[4])) as TurnPayload,
-            publishedAt: null, attemptCount: 0,
+            publishedAt: null, attemptCount: 0, lastError: null,
           }
         }
         return { rows: [], rowCount: 1 }
@@ -190,7 +236,8 @@ function createSqlFixture(ids: { turnId: string; sessionId: string; userId: stri
           if (matches && sessionMatches) {
             row.publishedAt = new Date()
             row.attemptCount += 1
-            return { rows: [], rowCount: 1 }
+            row.lastError = null
+            return { rows: [{ id: row.id }], rowCount: 1 }
           }
         }
         return none
@@ -199,10 +246,15 @@ function createSqlFixture(ids: { turnId: string; sessionId: string; userId: stri
         const [turnId, sessionId, ownerId, startedAt, leaseMs] = values
         state.claimAttempts.push({ turnId: String(turnId), sessionId: String(sessionId), ownerId: String(ownerId) })
         if (state.turn.status !== "queued" || state.turn.id !== turnId || state.turn.sessionId !== sessionId) return none
-        if (!normalizedSql.includes('NOT EXISTS (SELECT 1 FROM "agent_outbox" WHERE "idempotencyKey" IN ($6, $7))')) {
+        if (!normalizedSql.includes('NOT EXISTS (SELECT 1 FROM "agent_outbox" WHERE "idempotencyKey" IN ($6, $7) OR left("idempotencyKey", length($8)) = $8)')
+          || !normalizedSql.includes('NOT EXISTS (SELECT 1 FROM "application_task_events" AS event JOIN "application_tasks" AS app')
+          || values.length !== 8 || values[5] !== `reviewed-fill-terminal-only:${state.turn.id}`
+          || values[6] !== `reviewed-fill-terminal-only-recovery:${state.turn.id}`
+          || values[7] !== `active-reviewed-fill-reclaim:v1:${state.turn.id}:`) {
           throw new Error("Turn claim fixture expected the private completion fence")
         }
-        if (state.outbox && values.slice(5, 7).includes(state.outbox.idempotencyKey)) return none
+        if (state.outbox && (values.slice(5, 7).includes(state.outbox.idempotencyKey)
+          || state.outbox.idempotencyKey.startsWith(String(values[7])))) return none
         state.turn.status = "in_progress"
         state.turn.leaseOwnerId = String(ownerId)
         state.turn.leaseVersion += 1
@@ -258,6 +310,19 @@ describe("production bootstrap SQL fixture", () => {
     await expect(client.query('SELECT 1 FROM "agent_outbox" WHERE "unexpected" = $1', ["x"])).rejects.toThrow("Unexpected SQL")
   })
 
+  it("keeps the exact unpublished dispatch out of the bounded queue-repair scan", async () => {
+    const fixture = createSqlFixture({ turnId: "fixture-turn", sessionId: "fixture-session", userId: "fixture-user" })
+    fixture.state.outbox = { id: "pending-dispatch", topic: TURN_DISPATCH_TOPIC, aggregateId: fixture.state.turn.sessionId,
+      idempotencyKey: `turn-dispatch:${fixture.state.turn.id}`,
+      payload: { turnId: fixture.state.turn.id, sessionId: fixture.state.turn.sessionId, ownerId: "fixture-owner" },
+      publishedAt: null, attemptCount: 0, lastError: null }
+    const { ensureQueuedTurnDispatches } = await import("../runtime/turns/recovery-scanner-queue-repair.js")
+
+    await expect(ensureQueuedTurnDispatches(fixture.pool as never, { add: vi.fn() } as never, "repair-owner", 10)).resolves.toBe(0)
+    expect(fixture.state.queuedDispatchRepairScans).toBe(1)
+    expect(fixture.state.outbox).toMatchObject({ publishedAt: null, attemptCount: 0, lastError: null })
+  })
+
   it("honors the real claim fence for both reserved keys even with a mismatched aggregate", async () => {
     const { claimTurnLease } = await import("../runtime/turns/lease.js")
     const ids = { turnId: "fixture-turn", sessionId: "fixture-session", userId: "fixture-user" }
@@ -265,18 +330,18 @@ describe("production bootstrap SQL fixture", () => {
     for (const key of ["reviewed-fill-terminal-only:", "reviewed-fill-terminal-only-recovery:"]) {
       const fixture = createSqlFixture(ids)
       fixture.state.outbox = { id: "private-row", topic: "private", aggregateId: "wrong-session", idempotencyKey: key + ids.turnId,
-        payload, publishedAt: new Date(), attemptCount: 1 }
+        payload, publishedAt: new Date(), attemptCount: 1, lastError: null }
       await expect(claimTurnLease(fixture.pool as never, payload, new Date(), 10_000)).rejects.toThrow()
       expect(fixture.state.turn.status).toBe("queued")
     }
     const ordinary = createSqlFixture(ids)
     ordinary.state.outbox = { id: "other-row", topic: "private", aggregateId: ids.sessionId,
-      idempotencyKey: "reviewed-fill-terminal-only:other-turn", payload, publishedAt: null, attemptCount: 0 }
+      idempotencyKey: "reviewed-fill-terminal-only:other-turn", payload, publishedAt: null, attemptCount: 0, lastError: null }
     expect((await claimTurnLease(ordinary.pool as never, payload, new Date(), 10_000)).turnId).toBe(ids.turnId)
     const raced = createSqlFixture(ids)
     raced.state.afterPrivateCompletionRead = () => {
       raced.state.outbox = { id: "private-row", topic: "private", aggregateId: "wrong-session",
-        idempotencyKey: `reviewed-fill-terminal-only:${ids.turnId}`, payload, publishedAt: null, attemptCount: 0 }
+        idempotencyKey: `reviewed-fill-terminal-only:${ids.turnId}`, payload, publishedAt: null, attemptCount: 0, lastError: null }
     }
     await expect(claimTurnLease(raced.pool as never, payload, new Date(), 10_000)).rejects.toThrow()
     expect(raced.state.turn.status).toBe("queued")
@@ -306,6 +371,24 @@ describe("production bootstrap SQL fixture", () => {
     expect(deliveryLineage.rows[0]).toEqual({ id: ids.turnId, source: "user", executionMode: null })
     expect(canonicalIntake.rows[0]).toEqual({ source: "user", executionMode: null })
     expect(fixture.state.modeLookupShapes).toEqual(["id-source-mode", "source-mode"])
+  })
+
+  it("delivers an ordinary Turn through the exact owner-bound lineage and marker reads", async () => {
+    const ids = { turnId: "fixture-turn", sessionId: "fixture-session", userId: "fixture-user" }
+    const fixture = createSqlFixture(ids)
+    const payload = { turnId: ids.turnId, sessionId: ids.sessionId, ownerId: "fixture-worker" }
+    fixture.state.outbox = { id: "dispatch-row", topic: "agent.turn.dispatch", aggregateId: ids.sessionId,
+      idempotencyKey: `turn-dispatch:${ids.turnId}`, payload, publishedAt: null, attemptCount: 0, lastError: null }
+    const add = vi.fn(async (..._args: unknown[]) => undefined)
+    const { dispatchPendingTurnOutbox } = await import("../runtime/turns/recovery-scanner-delivery.js")
+
+    await expect(dispatchPendingTurnOutbox(fixture.pool as never, { add } as never)).resolves.toBe(1)
+
+    expect(add).toHaveBeenCalledTimes(1)
+    expect(add.mock.calls[0]?.[0]).toBe("turn")
+    expect(add.mock.calls[0]?.[1]).toEqual(payload)
+    expect(fixture.state.outbox).toMatchObject({ attemptCount: 1, lastError: null })
+    expect(fixture.state.outbox?.publishedAt).toBeInstanceOf(Date)
   })
 })
 
@@ -426,6 +509,6 @@ describeWithRedis("production Turn dispatch and consumer (real Redis/BullMQ)", (
     expect(executions).toHaveLength(1)
     expect(executions[0]).toMatchObject({ ...ids, ownerId: payload.ownerId, leaseVersion: 1 })
     expect(fixture.state.turn).toMatchObject({ status: "completed", leaseOwnerId: null, leaseVersion: 1 })
-    expect(fixture.state.modeLookupShapes).toEqual(expect.arrayContaining(["id-source-mode", "source-mode"]))
+    expect(fixture.state.modeLookupShapes).toEqual(["source-mode", "source-mode"])
   }, 25_000)
 })

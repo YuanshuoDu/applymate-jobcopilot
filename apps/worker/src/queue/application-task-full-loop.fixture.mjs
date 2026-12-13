@@ -6,6 +6,7 @@ import { createHash, generateKeyPairSync } from "node:crypto"
 import { chmod, readFile, unlink } from "node:fs/promises"
 import { HOST, REVIEWED_COVER_LETTER, REVIEWED_FILL_BRIDGE_PATH, REVIEWED_SOURCE_GOAL,
   fixtureModel, required, reviewedChildModel, reviewedMultipartFinalGate, reviewedMultipartOriginalPlanGate, reviewedPlanModel, safeBlockedTarget } from "./application-task-full-loop.fixture-support.mjs"
+import { createHeldWorkerTurnQueueFactory, holdFinalFillResponse, rejectModelExecution } from "./application-task-full-loop.active-reviewed-fill-recovery.fixture-support.mjs"
 import { applicationFillStageTrace, traceApplicationFillExecutor } from "./application-task-full-loop.trace-support.mjs"
 import { createReviewedFixtureQueueWorker, createReviewedSubmitReceiver, provisionReviewedSubmitTransport,
   REVIEWED_MULTIPART_PATH, REVIEWED_MULTIPART_URL } from "./application-task-full-loop.reviewed-submit-transport.mjs"
@@ -13,6 +14,7 @@ import { createReviewedFixtureQueueWorker, createReviewedSubmitReceiver, provisi
 const [, , mode] = process.argv
 const SOCKET = process.env.APPLICATION_TASK_FULL_LOOP_SOCKET_PATH
 const REVIEWED_FORM_PATH = "/example-reviewed/jobs/1"
+const REVIEWED_SUCCESS_PATH = "/example-reviewed-success/jobs/1"
 const REVIEWED_CONTAINMENT_PATH = "/__reviewed-submit-containment"
 const REVIEWED_BROWSER_DENIAL = "reviewed-browser-write-denied"
 const stageObserver = process.env.APPLICATION_TASK_FULL_LOOP_STAGE_OBSERVER_TEST === "true" ? applicationFillStageTrace() : undefined
@@ -42,6 +44,7 @@ async function startSite() {
   let deniedBrowserWriteCount = 0
   let submitCount = 0
   let reviewedGetCount = 0, reviewedMaterialExactCount = 0, reviewedSubmitCount = 0
+  let reviewedSuccessGetCount = 0, reviewedSuccessSubmitCount = 0
   const requests = []
   const browserTrace = []
   const browserProgress = []
@@ -99,10 +102,12 @@ async function startSite() {
       return
     }
     const multipart = reviewedBrowserWritesSealed && requestUrl.pathname === REVIEWED_MULTIPART_PATH
-    if (request.method === "GET" && (requestUrl.pathname === REVIEWED_FORM_PATH || multipart)) {
-      reviewedGetCount += 1
+    const success = requestUrl.pathname === REVIEWED_SUCCESS_PATH
+    if (request.method === "GET" && (requestUrl.pathname === REVIEWED_FORM_PATH || multipart || success)) {
+      if (success) reviewedSuccessGetCount += 1
+      else reviewedGetCount += 1
       response.writeHead(200, { "content-type": "text/html; charset=utf-8" })
-      const action = multipart ? REVIEWED_MULTIPART_PATH : REVIEWED_FORM_PATH
+      const action = success ? REVIEWED_SUCCESS_PATH : multipart ? REVIEWED_MULTIPART_PATH : REVIEWED_FORM_PATH
       response.end(`<!doctype html><title>Fixture Application</title><form method="post" action="${action}"${multipart ? ' enctype="multipart/form-data"' : ""}>
         ${multipart ? '<label for="resume">Resume</label><input id="resume" name="resume" type="file" required>' : ""}
         <label for="first_name">First name</label><input id="first_name" name="first_name" required>
@@ -116,6 +121,18 @@ async function startSite() {
             fetch('/__trace?' + trace, { method: 'POST', keepalive: true }).catch(() => {});
           });
         </script>`)
+      return
+    }
+    if (request.method === "POST" && requestUrl.pathname === REVIEWED_SUCCESS_PATH) {
+      let bytes = 0
+      request.on("data", chunk => { bytes += Buffer.byteLength(chunk) })
+      request.on("end", () => {
+        if (bytes > 1_048_576) return response.writeHead(413).end()
+        reviewedSuccessSubmitCount += 1
+        response.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end("<!doctype html><title>Application received</title>")
+      })
+      request.on("error", () => response.destroy())
+      request.resume()
       return
     }
     if (request.method === "POST" && requestUrl.pathname === REVIEWED_FORM_PATH) {
@@ -228,7 +245,8 @@ async function startSite() {
       }
       if (line === "release-reviewed-multipart-receipt" && reviewedReceiver.deliverReceipt()) say("REVIEWED_MULTIPART_RECEIPT_RELEASED")
       if (line === "stats") say(`FIXTURE_STATE ${JSON.stringify({ submitCount, reviewedGetCount, reviewedMaterialExactCount,
-        reviewedSubmitCount, reviewedBrowserWritesSealed, deniedBrowserWriteCount, ...reviewedReceiver.stats(),
+        reviewedSubmitCount, reviewedSuccessGetCount, reviewedSuccessSubmitCount,
+        reviewedBrowserWritesSealed, deniedBrowserWriteCount, ...reviewedReceiver.stats(),
         blocked, requests, browserTrace, browserProgress })}`)
       if (line === "shutdown") {
         process.stdin.destroy()
@@ -278,7 +296,7 @@ async function runUnroutedReviewedPostProbe() {
 }
 async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, reviewedMultipartOriginal = false,
   terminalOnlyPreIntent = false, terminalOnlyClaimRestart = false, terminalOnlyClaimCrash = false, activeReviewedRecovery = false,
-  activeReviewedStepOrigins = false } = {}) {
+  activeReviewedStepOrigins = false, holdFinalResponse = false } = {}) {
   const userId = required("APPLICATION_TASK_FULL_LOOP_USER_ID")
   if (!userId.startsWith("full-loop-user-")) throw new Error("application_task_full_loop_synthetic_user_required")
   const databaseUrl = required("AGENT_RUNTIME_PG_TEST_URL")
@@ -354,6 +372,9 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, 
       .createActiveReviewedFillRecoveryFactories({ pool, accountingSigner: { keyId, privateKey },
         ...(await import("../runtime/turns/turn-queue.ts")), ...(await import("../runtime/turns/recovery-scanner.ts")) })
   }
+  const heldWorkerFactories = holdFinalResponse
+    ? { turnQueueFactory: createHeldWorkerTurnQueueFactory((await import("../runtime/turns/turn-queue.ts")).createTurnQueue) }
+    : undefined
   const flags = { ...resolveProductionAgentFlags(), taskGraphPlanningEnabled: true, childExecutionEnabled: !activeReviewedRecovery,
     coordinationEnabled: !activeReviewedRecovery, consumeWaitOutcomes: !activeReviewedRecovery, canonicalAutomationEnabled: false, turnBoundaryCompactionEnabled: false }
   const taskGraphCommandPort = flags.taskGraphPlanningEnabled
@@ -390,7 +411,11 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, 
       ...productionOptions, ...taskGraphTemplatesModule.taskGraphRuntimeOptions(taskGraphCommandPort),
       ...(createOriginStore ? { turnEngineStoreFactory: (storePool, terminalGuard) =>
         createOriginStore(storePool, terminalGuard, { enableActiveReviewedFillStepOrigins: true }) } : {}),
-      modelRuntimeFactory: ({ state }) => state.goal === REVIEWED_SOURCE_GOAL ? reviewedPlanModel() : fixtureModel({ beforeFinalResponse: multipartGate?.beforeFinalResponse }), authorizeUsage,
+      modelRuntimeFactory: ({ state }) => {
+        const model = activeReviewedRecovery ? rejectModelExecution(fixtureModel(), say)
+          : state.goal === REVIEWED_SOURCE_GOAL ? reviewedPlanModel() : fixtureModel({ beforeFinalResponse: multipartGate?.beforeFinalResponse })
+        return holdFinalResponse ? holdFinalFillResponse(model, say) : model
+      }, authorizeUsage,
     }),
     createWorkerUsageAuthorizer: () => authorizeUsage,
     createCanonicalExecutionProjection: () => noOpProjection,
@@ -410,6 +435,7 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, 
           ...(approvedFillTerminalAdmission ? { approvedFillTerminalAdmission } : {}),
           ...(crashTurnQueueFactory ? { turnQueueFactory: crashTurnQueueFactory } : {}),
           ...activeFactories,
+          ...heldWorkerFactories,
           // Source admission and dependency resume both pass through the real Turn dispatch scan.
           turnRecoveryIntervalMs: 250,
           ...(subagents ? { subagents: { ...subagents, intervalMs: 250 } } : {}),
@@ -468,7 +494,7 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, 
   process.stdin.setEncoding("utf8")
   let buffer = ""
   // The approval wakeup consumer belongs to the reviewed witness window.
-  let reviewedWakeups, closedReviewedWakeups
+  let reviewedWakeups, closedReviewedWakeups, reviewedWakeFailureObserver
   const quiescenceRequested = await new Promise(resolve => process.stdin.on("data", function onWorkerCommand(chunk) {
     buffer += chunk
     const lines = buffer.split("\n")
@@ -491,39 +517,54 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, 
     originalPlanGate?.armFromCommands(commands)
     armMultipartRuntimeObservation(commands, observer.observation, say)
     if (commands.includes("release-reviewed-multipart-final")) multipartGate?.release()
+    if (commands.includes("report-reviewed-wake-observation")) reviewedWakeFailureObserver?.reportSnapshot()
     if (commands.includes("shutdown")) { multipartGate?.release(); if (activeReviewedRecovery) process.stdin.destroy(); else process.stdin.pause(); resolve(false); return }
     armMultipartFinalGate(commands, multipartGate)
     if (multipartGate?.holding && commands.includes("start-reviewed-multipart-apply") && !applyWorker.isRunning()) startApplyWorker()
-    if (!reviewedWakeups && commands.includes("start-reviewed-wakeups")) {
-      reviewedWakeups = import("../runtime/wakeup/consumer.ts").then(({ startAgentWakeupConsumer }) => {
+    const wakeCommand = commands.find(value => value === "start-reviewed-wakeups"
+      || /^start-reviewed-wakeups [A-Za-z0-9_-]{1,160}$/.test(value))
+    if (!reviewedWakeups && wakeCommand) {
+      const activeTargetTurnId = /^start-reviewed-wakeups ([A-Za-z0-9_-]{1,160})$/.exec(wakeCommand)?.[1]
+      reviewedWakeups = (async () => {
+        if (activeTargetTurnId) {
+          const diagnostic = await import("./application-task-full-loop.active-wake-diagnostic.fixture.mjs")
+          reviewedWakeFailureObserver = diagnostic.observeActiveReviewedWakeFailures(pool, userId, activeTargetTurnId, say)
+        }
+        const { startAgentWakeupConsumer } = await import("../runtime/wakeup/consumer.ts")
         const consumer = startAgentWakeupConsumer(pool, terminalOnly ? { applicationFillTerminalOnlyWake: terminalOnly.capability } : undefined)
         say("REVIEWED_WAKEUP_CONSUMER_READY")
         return consumer
-      }).catch(() => { say("REVIEWED_WAKEUP_CONSUMER_START_FAILED") })
+      })().catch(() => { say("REVIEWED_WAKEUP_CONSUMER_START_FAILED") })
     }
     if (reviewedWakeups && !closedReviewedWakeups && commands.includes("stop-reviewed-wakeups")) {
       closedReviewedWakeups = reviewedWakeups.then(async consumer => {
         await consumer?.close()
+        reviewedWakeFailureObserver?.close()
+        reviewedWakeFailureObserver = undefined
         say("REVIEWED_WAKEUP_CONSUMER_CLOSED")
       })
     }
   }))
-  await closeFullLoopFixtureWorker({
-    quiescenceRequested, reviewedWakeups, closedReviewedWakeups, publisher, bootstrap,
-    applyWorker, applyQueue: queue.applyQueue, closeAllSlots, pool, redis,
-    loadApplyResultsPool: async () => (await import("../db/apply-results.ts")).getPool(),
-  })
+  try {
+    await closeFullLoopFixtureWorker({
+      quiescenceRequested, reviewedWakeups, closedReviewedWakeups, publisher, bootstrap,
+      applyWorker, applyQueue: queue.applyQueue, closeAllSlots, pool, redis,
+      loadApplyResultsPool: async () => (await import("../db/apply-results.ts")).getPool(),
+    })
+  } finally { reviewedWakeFailureObserver?.close() }
 }
 if (mode === "site") await startSite()
 else if (mode === "worker") await startWorker()
 else if (mode === "reviewed-submit-worker") await startWorker({ reviewedSubmit: true })
 else if (mode === "reviewed-submit-step-origin-worker") await startWorker({ reviewedSubmit: true, activeReviewedStepOrigins: true })
+else if (mode === "reviewed-submit-held-step-origin-worker") await startWorker({ reviewedSubmit: true, activeReviewedStepOrigins: true, holdFinalResponse: true })
 else if (mode === "reviewed-multipart-original-worker") await startWorker({ reviewedSubmit: true, reviewedMultipartOriginal: true })
 else if (mode === "reviewed-pre-intent-worker") await startWorker({ reviewedPreIntent: true })
 else if (mode === "reviewed-terminal-only-pre-intent-worker") await startWorker({ reviewedPreIntent: true, terminalOnlyPreIntent: true })
 else if (mode === "reviewed-terminal-only-claim-worker") await startWorker({ terminalOnlyClaimRestart: true })
 else if (mode === "reviewed-terminal-only-claim-crash-worker") await startWorker({ terminalOnlyClaimRestart: true, terminalOnlyClaimCrash: true })
 else if (mode === "reviewed-active-recovery-worker") await startWorker({ activeReviewedRecovery: true })
+else if (mode === "reviewed-held-worker") await startWorker({ holdFinalResponse: true })
 else if (mode === "workbench-submit-recovery-publisher") {
   try {
     const { runWorkbenchSubmitRecoveryPublisher } = await import("./application-task-full-loop.submit-recovery.fixture-support.mjs")

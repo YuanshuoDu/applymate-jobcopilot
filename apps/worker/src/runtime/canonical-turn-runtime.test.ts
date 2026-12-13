@@ -317,6 +317,10 @@ function emptyPlanningLedgerPool(base?: Pick<pg.Pool, "connect"> & Partial<Pick<
       if (sql.includes('SELECT "id" FROM "agent_sessions"')) return { rows: [{ id: values[0] }], rowCount: 1 }
       if (sql.includes('SELECT session."id" FROM "agent_sessions"')) return { rows: [{ id: values[0] }], rowCount: 1 }
       if (sql.includes('SELECT "id" FROM "agent_turns"') && !sql.includes('SELECT turn."input"')) return { rows: [{ id: values[0] }], rowCount: 1 }
+      if (sql.includes('SELECT task."id" FROM "sub_agent_tasks" AS task')
+        && sql.includes('JOIN "agent_sessions" AS session') && sql.includes('task."status" = \'running\'')
+        && sql.includes('task."leaseOwner" = $6') && sql.includes('task."attemptCount" = $7')
+        && sql.includes('FOR UPDATE OF task')) return { rows: [{ id: values[0] }], rowCount: 1 }
       if (sql.includes('SELECT task.*, session."userId" AS "userId" FROM "sub_agent_tasks"')) {
         scope = { userId: String(values[4]), sessionId: String(values[1]), turnId: String(values[2]), rootTaskId: String(values[3]), attempt: Number(values[6]) }
         return { rows: [{ id: values[0], userId: values[4], status: "running", allowedActions: ["agent.plan"] }], rowCount: 1 }

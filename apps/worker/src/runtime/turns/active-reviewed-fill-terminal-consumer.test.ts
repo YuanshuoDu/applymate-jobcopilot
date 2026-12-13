@@ -67,12 +67,27 @@ describe("private active reviewed Fill terminal consumer", () => {
   })
   it("routes an exact active streaming Step to the private interruption writer before normal accounting", async () => {
     const interrupted = { stepId: "step-1", stepOrdinal: 1, stepAttempt: 1 }
+    const stages: string[] = []
     mocks.interruptedProof.mockResolvedValueOnce(interrupted)
     mocks.claim.mockImplementationOnce(async (_input, callback) => callback(queriedClient, lock, capability))
-    await expect(consumeActiveReviewedFillTerminal(request)).resolves.toEqual({ status: "interrupted", stepId: "step-1", receiptId: "pending-1" })
-    expect(mocks.interruptedProof).toHaveBeenCalledWith(queriedClient, { lease, reclaim: scope.reclaim, settled: proof })
+    await expect(consumeActiveReviewedFillTerminal({ ...request, onStage: stage => { stages.push(stage) } }))
+      .resolves.toEqual({ status: "interrupted", stepId: "step-1", receiptId: "pending-1" })
+    expect(stages).toEqual(["interrupted_step_proof", "interrupted_terminal_write"])
+    expect(mocks.interruptedProof).toHaveBeenCalledWith(queriedClient, { lease, reclaim: scope.reclaim, settled: proof }, expect.any(Function))
     expect(mocks.interruptedWriter).toHaveBeenCalledWith({ client: queriedClient, chronologyLock: lock, capability })
     expect(mocks.accounting).not.toHaveBeenCalled()
+    expect(mocks.writer).not.toHaveBeenCalled()
+  })
+  it("retains the fixed interrupted-proof gate when legacy accounting rejects the streaming Step", async () => {
+    const stages: string[] = []
+    mocks.claim.mockImplementationOnce(async (_input, callback) => callback(queriedClient, lock, capability))
+    mocks.interruptedProof.mockImplementationOnce(async (_client, _input, observe) => {
+      observe?.("step_origin")
+      return null
+    })
+    mocks.accounting.mockResolvedValueOnce(null)
+    await expect(consumeActiveReviewedFillTerminal({ ...request, onStage: stage => { stages.push(stage) } })).rejects.toThrow()
+    expect(stages).toEqual(["interrupted_step_proof", "settled_accounting", "settled_accounting_after_interrupted_proof_step_origin"])
     expect(mocks.writer).not.toHaveBeenCalled()
   })
   it("passes a private signer only through the transaction claim", async () => {

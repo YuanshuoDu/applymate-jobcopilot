@@ -9,6 +9,7 @@ import { dispatchPendingTurnOutbox, persistTurnDispatch, reclaimExpiredTurns, re
 import { markTurnDispatchClaimed } from "./turn-queue.js"
 import * as delivery from "./recovery-scanner-delivery.js"
 import * as publishedRedrive from "./active-reviewed-fill-published-redrive.js"
+import * as recoveryStorage from "./recovery-scanner-storage.js"
 
 function record(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null
@@ -53,7 +54,12 @@ function pool(rows: unknown[] = [], sessionStatus: string | null = "running", qu
       const deliveryResponse = deliveryFixtureResponse(sql)
       if (deliveryResponse) return deliveryResponse
       calls.push([sql, params])
-      if (sql.includes("WITH stale")) return open ? { rows: [{ id: "turn_1", sessionId: "session_1", leaseVersion: 9 }], rowCount: 1 } : { rows: [], rowCount: 0 }
+      if (sql.includes("JOIN LATERAL")) return { rows: [], rowCount: 0 }
+      if (sql.includes("WITH stale")) return open ? { rows: [{ id: "turn_1", sessionId: "session_1", userId: "user_1",
+        rootTaskId: null, source: "user", executionMode: null, leaseOwnerId: "owner_1", leaseVersion: 8,
+        leaseStartedAt: new Date("2026-09-01T00:00:00.000Z"), leaseExpiresAt: new Date("2026-09-01T00:00:00.000Z"),
+        revision: 0, updatedAt: new Date("2026-09-01T00:00:00.000Z"), scanUpdatedAt: "2026-09-01T00:00:00.000", hasReviewedGenerationCandidate: false,
+        ordinaryTurnId: "turn_1", ordinarySessionId: "session_1", queuedLeaseVersion: 9, queuedRevision: 1 }], rowCount: 1 } : { rows: [], rowCount: 0 }
       if (sql.includes("WITH candidates AS")) {
         const candidates = matchingLegacyRows(legacyRows)
         return open ? { rows: candidates, rowCount: candidates.length } : { rows: [], rowCount: 0 }
@@ -85,6 +91,22 @@ function pool(rows: unknown[] = [], sessionStatus: string | null = "running", qu
     release: vi.fn(),
   }
   return { pool: { connect: vi.fn().mockResolvedValue(client) }, client, calls }
+}
+
+function prepareUnprovenReviewedCandidate(fake: ReturnType<typeof pool>) {
+  const original = fake.client.query.getMockImplementation()
+  if (!original) throw new Error("Recovery scanner fixture query is unavailable")
+  fake.client.query.mockImplementation(async (sql: string, params?: unknown[]) => {
+    if (sql.includes("WITH stale")) return { rows: [{ id: "turn_1", userId: "user_1", sessionId: "session_1",
+      sessionUserId: "user_1", sessionStatus: "running", rootTaskId: "root_1", source: "user",
+      executionMode: "canonical_task_graph", leaseOwnerId: "owner_1", leaseVersion: 8,
+      leaseStartedAt: new Date("2026-09-01T00:00:00.000Z"), leaseExpiresAt: new Date("2026-09-01T00:00:00.000Z"),
+      revision: 0, updatedAt: new Date("2026-09-01T00:00:00.000Z"), scanUpdatedAt: "2026-09-01T00:00:00.000", hasReviewedGenerationCandidate: true,
+      ordinaryTurnId: null, ordinarySessionId: null, queuedLeaseVersion: null, queuedRevision: null }], rowCount: 1 }
+    if (sql.startsWith('UPDATE "agent_turns" AS turn')) return { rows: [{ id: "turn_1", sessionId: "session_1",
+      queuedLeaseVersion: 9, queuedRevision: 1 }], rowCount: 1 }
+    return original(sql, params)
+  })
 }
 
 describe("Turn recovery scanner", () => {
@@ -130,36 +152,25 @@ describe("Turn recovery scanner", () => {
     expect(sql.match(/session\."status" NOT IN/g)?.length).toBeGreaterThanOrEqual(2)
   })
 
-  it("marks a captured reviewed-submit origin active even when the exact second receipt is unavailable", async () => {
+  it("does not reclaim a captured reviewed-submit origin without its exact receipt proof", async () => {
     const fake = pool()
-    const original = fake.client.query.getMockImplementation()!
-    fake.client.query.mockImplementation(async (sql: string, params?: unknown[]) => {
-      if (sql.includes("WITH stale")) return { rows: [{ id: "turn_1", sessionId: "session_1", leaseVersion: 9,
-        queuedLeaseVersion: 10, hasReviewedGenerationCandidate: true }], rowCount: 1 }
-      return original(sql, params)
-    })
+    prepareUnprovenReviewedCandidate(fake)
 
-    const reclaimed = await reclaimExpiredTurns(fake.pool, new Date("2026-09-01T00:00:00.000Z"), 50)
-
-    expect(reclaimed).toEqual([{ turnId: "turn_1", sessionId: "session_1", previousLeaseVersion: 9,
-      dispatchLane: "active_reviewed_fill" }])
+    await expect(reclaimExpiredTurns(fake.pool, new Date("2026-09-01T00:00:00.000Z"), 50)).resolves.toEqual([])
+    expect(fake.calls.some(([sql]) => sql === "ROLLBACK TO SAVEPOINT active_reviewed_fill_reclaim_candidate")).toBe(true)
     expect(fake.calls.some(([sql]) => sql.startsWith('INSERT INTO "agent_outbox"')
       && sql.includes("active-reviewed-fill-reclaim"))).toBe(false)
   })
 
-  it("skips generic dispatch on an active reclaim whose exact private receipt was unavailable", async () => {
+  it("does not run queue dispatch when an active reviewed-fill receipt is unavailable", async () => {
     const fake = pool()
-    const original = fake.client.query.getMockImplementation()!
-    fake.client.query.mockImplementation(async (sql: string, params?: unknown[]) => {
-      if (sql.includes("WITH stale")) return { rows: [{ id: "turn_1", sessionId: "session_1", leaseVersion: 9,
-        queuedLeaseVersion: 10, hasReviewedGenerationCandidate: true }], rowCount: 1 }
-      return original(sql, params)
-    })
+    prepareUnprovenReviewedCandidate(fake)
     const queue = { add: vi.fn() }
 
     await expect(recoverTurnQueue(fake.pool, queue, "generic-owner", new Date("2026-09-01T00:00:00.000Z")))
-      .resolves.toMatchObject({ reclaimed: 1 })
+      .resolves.toMatchObject({ reclaimed: 0 })
 
+    expect(fake.calls.some(([sql]) => sql === "ROLLBACK TO SAVEPOINT active_reviewed_fill_reclaim_candidate")).toBe(true)
     expect(fake.calls.some(([sql]) => sql.includes('INSERT INTO "agent_outbox"') && sql.includes("turn-dispatch:turn_1"))).toBe(false)
     expect(fake.calls.some(([sql]) => sql.includes('UPDATE "agent_outbox"') && sql.includes("turn-dispatch:turn_1"))).toBe(false)
     expect(queue.add).not.toHaveBeenCalled()
@@ -194,6 +205,18 @@ describe("Turn recovery scanner", () => {
       expect(redrive).toHaveBeenCalledWith(enabled.pool, queue, 50)
       expect(enabled.calls.some(([sql]) => sql.includes('FROM "agent_outbox" AS reclaim') && sql.includes("submission_terminal_observed"))).toBe(true)
     } finally { dispatch.mockRestore(); redrive.mockRestore() }
+  })
+
+  it("keeps a confirmed active reviewed-fill reclaim on its reserved dispatch lane", async () => {
+    const reclaim = vi.spyOn(recoveryStorage, "reclaimExpiredTurns").mockResolvedValue([
+      { turnId: "turn_1", sessionId: "session_1", previousLeaseVersion: 8, dispatchLane: "active_reviewed_fill" },
+    ])
+    const fake = pool(), queue = { add: vi.fn() }
+    try {
+      await recoverTurnQueue(fake.pool, queue, "generic-owner", new Date("2026-09-01T00:00:00.000Z"))
+      expect(fake.calls.some(([sql]) => sql.startsWith('INSERT INTO "agent_outbox"'))).toBe(false)
+      expect(queue.add).not.toHaveBeenCalled()
+    } finally { reclaim.mockRestore() }
   })
 
   it("persists a deduplicated dispatch intent before queueing", async () => {
@@ -482,7 +505,12 @@ describe("Turn recovery scanner", () => {
         const deliveryResponse = deliveryFixtureResponse(sql)
         if (deliveryResponse) return deliveryResponse
         calls.push([sql, params])
-        if (sql.includes("WITH stale")) return { rows: [{ id: "turn_1", sessionId: "session_1", leaseVersion: 2 }], rowCount: 1 }
+        if (sql.includes("JOIN LATERAL")) return { rows: [], rowCount: 0 }
+        if (sql.includes("WITH stale")) return { rows: [{ id: "turn_1", sessionId: "session_1", userId: "user_1",
+          rootTaskId: null, source: "user", executionMode: null, leaseOwnerId: "owner_2", leaseVersion: 1,
+          leaseStartedAt: new Date("2026-09-01T00:00:00.000Z"), leaseExpiresAt: new Date("2026-09-01T00:00:00.000Z"),
+          revision: 0, updatedAt: new Date("2026-09-01T00:00:00.000Z"), scanUpdatedAt: "2026-09-01T00:00:00.000", hasReviewedGenerationCandidate: false,
+          ordinaryTurnId: "turn_1", ordinarySessionId: "session_1", queuedLeaseVersion: 2, queuedRevision: 1 }], rowCount: 1 }
         if (sql.includes('FROM "agent_turns" AS turn') && sql.includes('LEFT JOIN "agent_outbox" AS dispatch')) return { rows: [{ id: "turn_1", sessionId: "session_1" }], rowCount: 1 }
         if (sql.includes('WHERE turn."id" = $1') && (sql.includes("FOR UPDATE OF turn, session") || sql.includes("FOR UPDATE OF turn, turnSession"))) return { rows: [deliveryTurn({ id: "turn_1" })], rowCount: 1 }
         if (sql.includes('FROM "agent_sessions"')) return { rows: [{ id: "session_1" }], rowCount: 1 }

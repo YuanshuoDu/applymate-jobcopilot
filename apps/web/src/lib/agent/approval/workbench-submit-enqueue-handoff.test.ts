@@ -214,7 +214,8 @@ describe("private Workbench enqueue handoff", () => {
       resolveWorkbenchApprovalAtRevision(fake.db, fake.input, capability),
       resolveWorkbenchApprovalAtRevision(fake.db, fake.input, capability),
     ])
-    expect(results).toMatchObject([{ result: { disposition: "resolved" } }, { result: { disposition: "duplicate" } }])
+    expect(results.map(value => value.disposition === "canonical_wait" ? value.result.disposition : value.disposition).sort())
+      .toEqual(["duplicate", "resolved"])
     await expect(resolveWorkbenchApprovalAtRevision(fake.db, fake.input, capability)).rejects.toMatchObject({ code: "approval_not_approved" })
     expect(fake.handoffs()).toHaveLength(1)
     expect(fake.tx.agentOutbox.createMany).toHaveBeenCalledOnce()

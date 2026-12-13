@@ -9,7 +9,7 @@ vi.mock("ioredis", () => ({ Redis: vi.fn().mockImplementation(() => ({ disconnec
 
 import { enqueueSubagentTask } from "../queue/subagent-queue.js"
 import { dispatchPendingTurnOutbox } from "./turns/recovery-scanner.js"
-import { claimTurnLease, TurnPrivateCompletionPendingError, type TurnJobPayload, type TurnLease } from "./turns/lease.js"
+import { activeReviewedFillReclaimKeyPrefix, claimTurnLease, TurnPrivateCompletionPendingError, type TurnJobPayload, type TurnLease } from "./turns/lease.js"
 import { applicationFillTerminalOnlyRecoveryKey } from "./wakeup/application-fill-terminal-only-recovery-schema.js"
 import { runTurnJob } from "./turns/turn-queue.js"
 import { executeSpawn, executeWaitSubagents } from "./tools/coordination-executors.js"
@@ -145,7 +145,7 @@ class HarnessStore implements SubagentStore, CoordinationStore {
 type TurnState = { id: string; sessionId: string; userId: string; rootTaskId: string; status: string; leaseOwnerId: string | null; leaseVersion: number; leaseStartedAt: Date | null; leaseExpiresAt: Date | null; revision: number }
 type WaitState = { id: string; userId: string; sessionId: string; turnId: string; parentTaskId: string; stepId: string; targetTaskIds: string[]; mode: "any" | "all"; status: "waiting" | "ready" | "timed_out"; matchedTaskIds: string[]; suspendedAt: Date | null; consumedAt: Date | null; result: Record<string, unknown> }
 type EventState = { id: string; sessionId: string; turnId: string; sequence: string; type: string; actor: string; correlationId: string; causationId: string | null; idempotencyKey: string; payload: Record<string, unknown> }
-type QueryResponse = { rows: Array<Record<string, unknown>>; rowCount: number }
+type QueryResponse = { rows: Array<Record<string, unknown>>; rowCount: number; command?: string }
 
 class IntegrationPg {
   readonly calls: string[] = []
@@ -179,11 +179,31 @@ class IntegrationPg {
   private async query(sql: string, values: readonly unknown[] = []): Promise<QueryResponse> {
     this.calls.push(sql)
     const trimmed = sql.trim()
-    if (/^(BEGIN|COMMIT|ROLLBACK)$/.test(trimmed) || sql.includes("set_config")) return { rows: [], rowCount: 0 }
-    if (trimmed === 'SELECT TRUE AS "privateCompletion" FROM "agent_outbox" WHERE "idempotencyKey" IN ($1, $2) LIMIT 1') {
-      const found = this.hasReservedOutboxKey(values)
+    if (/^(BEGIN|COMMIT|ROLLBACK)$/.test(trimmed)) return { rows: [], rowCount: 0, command: trimmed }
+    if (sql.includes("set_config")) return { rows: [], rowCount: 0 }
+    if (trimmed.startsWith('SELECT EXISTS (SELECT 1 FROM "agent_outbox" WHERE "idempotencyKey" IN ($1, $2)) AS "privateCompletion",')) {
+      const [receiptKey, recoveryKey, activePrefix, turnId, sessionId, userId] = values
+      if (values.length !== 6 || turnId !== this.state.turn.id || sessionId !== this.state.turn.sessionId
+        || userId !== this.state.turn.userId || receiptKey !== applicationFillTerminalOnlyReceiptKey(this.state.turn.id)
+        || recoveryKey !== applicationFillTerminalOnlyRecoveryKey(this.state.turn.id)
+        || activePrefix !== `active-reviewed-fill-reclaim:v1:${this.state.turn.id}:`) {
+        throw new Error("Unexpected private completion scope in coordination fixture")
+      }
+      const found = this.hasReservedOutboxKey([receiptKey, recoveryKey])
+      const activeReviewedFillReclaim = this.outbox.some(row => row.idempotencyKey.startsWith(String(activePrefix)))
       this.afterPrivateCompletionRead?.()
-      return found ? { rows: [{ privateCompletion: true }], rowCount: 1 } : { rows: [], rowCount: 0 }
+      return { rows: [{ privateCompletion: found, activeReviewedFillReclaim, capturedReviewedFillGeneration: false }], rowCount: 1 }
+    }
+    if (trimmed.startsWith('SELECT\n    EXISTS (SELECT 1 FROM "agent_outbox" WHERE left("idempotencyKey",length($1))=$1) AS reclaim,')
+      && sql.includes("AS captured,") && sql.includes("AS linked")) {
+      const [prefix, turnId, sessionId, userId, dispatchId, dispatchKey] = values
+      const dispatch = this.outbox.find(row => row.id === dispatchId && row.idempotencyKey === dispatchKey)
+      if (values.length !== 6 || turnId !== this.state.turn.id || sessionId !== this.state.turn.sessionId
+        || userId !== this.state.turn.userId || prefix !== activeReviewedFillReclaimKeyPrefix(this.state.turn.id)
+        || !dispatch || dispatch.topic !== "agent.turn.dispatch" || dispatch.aggregateId !== this.state.turn.sessionId) {
+        throw new Error("Unexpected active Fill dispatch marker scope in coordination fixture")
+      }
+      return { rows: [{ reclaim: false, captured: false, linked: false }], rowCount: 1 }
     }
     if (sql.includes('SELECT clock_timestamp() AS "checkedAt"')) return { rows: [{ checkedAt: NOW }], rowCount: 1 }
     if (sql.includes('MIN(COALESCE(wait."nextReconcileAt", wait."suspendedAt"))')) {
