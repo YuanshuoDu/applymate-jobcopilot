@@ -10,7 +10,10 @@ vi.mock('@/lib/db', () => ({ db: {
 } }))
 vi.mock('@/lib/agent/source-material-fence', () => ({ acquireSourceMaterialFence: mocks.sourceFence }))
 
-import { confirmPersonaFacts, listConfirmedPersonaFacts, listDiscoveryPersonaFacts, revokePersonaFact, setDiscoveryPersonaFactConsent } from './persona-facts'
+import {
+  confirmPersonaFacts, listConfirmedPersonaFacts, listDiscoveryPersonaFacts, listObjectivePlanningPersonaFacts,
+  revokePersonaFact, setDiscoveryPersonaFactConsent, setObjectivePlanningPersonaFactConsent,
+} from './persona-facts'
 
 const version = new Date('2026-10-24T12:00:00.000Z')
 function row(overrides: Record<string, unknown> = {}) {
@@ -54,14 +57,29 @@ describe('persona facts', () => {
     expect(mocks.findMany.mock.calls[0]?.[0].where).not.toHaveProperty('allowedUses')
   })
 
+  it('uses the same current-fact projection for objective-planning consent without granting it', async () => {
+    mocks.findMany.mockResolvedValue([row()])
+    const facts = await listObjectivePlanningPersonaFacts('user_1')
+    expect(facts[0]?.allowedUses).toEqual(['form_fill'])
+    expect(mocks.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: { userId: 'user_1', status: 'confirmed', revokedAt: null, OR: expect.any(Array) },
+    }))
+  })
+
+  it('keeps new facts default-off by leaving allowedUses to the existing database default', async () => {
+    mocks.findUnique.mockResolvedValue(null)
+    await confirmPersonaFacts('user_1', [{ key: 'target_location', label: 'Location', value: 'Dublin', category: 'preferences', confidence: 1, source: 'manual', updatedAt: '' }])
+    expect(mocks.upsert.mock.calls[0]?.[0].create).not.toHaveProperty('allowedUses')
+  })
+
   it('locks generic fact writes and preserves active same-value discovery consent', async () => {
     mocks.lock.mockResolvedValueOnce([{ lock_acquired: '' }])
-    mocks.findUnique.mockResolvedValue(row({ allowedUses: ['form_fill', 'discovery'] }))
+    mocks.findUnique.mockResolvedValue(row({ allowedUses: ['form_fill', 'discovery', 'objective_planning'] }))
     await confirmPersonaFacts('user_1', [{ key: 'notice_period', label: 'Notice period', value: 'One month', category: 'work', confidence: 1, source: 'manual', updatedAt: '' }])
     const [query, userId] = mocks.lock.mock.calls[0] as [TemplateStringsArray, string]
     expect(query.join('?')).toContain("pg_advisory_xact_lock(hashtextextended('applymate:persona-facts:' || ?::text, 0))::text AS lock_acquired")
     expect(userId).toBe('user_1')
-    expect(mocks.upsert.mock.calls[0]?.[0].update.allowedUses).toEqual(['form_fill', 'discovery'])
+    expect(mocks.upsert.mock.calls[0]?.[0].update.allowedUses).toEqual(['form_fill', 'discovery', 'objective_planning'])
   })
 
   it('takes the shared source fence before the persona lock in every writer transaction', async () => {
@@ -74,22 +92,30 @@ describe('persona facts', () => {
       factId: 'fact-1', key: 'notice_period', expectedValue: 'One month', expectedNormalizedValue: 'one month',
       expectedUpdatedAt: version.toISOString(), enabled: true,
     })
+    await setObjectivePlanningPersonaFactConsent('user_1', {
+      factId: 'fact-1', key: 'notice_period', expectedValue: 'One month', expectedNormalizedValue: 'one month',
+      expectedUpdatedAt: version.toISOString(), enabled: true,
+    })
     await revokePersonaFact('user_1', 'notice_period')
 
-    expect(mocks.sourceFence).toHaveBeenCalledTimes(3)
-    expect(mocks.sourceFence.mock.calls.map((call) => call[1])).toEqual([['user_1'], ['user_1'], ['user_1']])
-    expect(mocks.lock).toHaveBeenCalledTimes(3)
-    for (let index = 0; index < 3; index += 1) {
+    expect(mocks.sourceFence).toHaveBeenCalledTimes(4)
+    expect(mocks.sourceFence.mock.calls.map((call) => call[1])).toEqual([['user_1'], ['user_1'], ['user_1'], ['user_1']])
+    expect(mocks.lock).toHaveBeenCalledTimes(4)
+    for (let index = 0; index < 4; index += 1) {
       expect(mocks.sourceFence.mock.invocationCallOrder[index]!).toBeLessThan(mocks.lock.mock.invocationCallOrder[index]!)
     }
     expect(mocks.upsert).toHaveBeenCalledTimes(1)
-    expect(mocks.updateMany).toHaveBeenCalledTimes(2)
+    expect(mocks.updateMany).toHaveBeenCalledTimes(3)
   })
 
   it('propagates a source-fence failure before persona locks or fact writes', async () => {
     const operations = [
       () => confirmPersonaFacts('user_1', [{ key: 'notice_period', label: 'Notice period', value: 'One month', category: 'work', confidence: 1, source: 'manual', updatedAt: '' }]),
       () => setDiscoveryPersonaFactConsent('user_1', {
+        factId: 'fact-1', key: 'notice_period', expectedValue: 'One month', expectedNormalizedValue: 'one month',
+        expectedUpdatedAt: version.toISOString(), enabled: true,
+      }),
+      () => setObjectivePlanningPersonaFactConsent('user_1', {
         factId: 'fact-1', key: 'notice_period', expectedValue: 'One month', expectedNormalizedValue: 'one month',
         expectedUpdatedAt: version.toISOString(), enabled: true,
       }),
@@ -109,31 +135,60 @@ describe('persona facts', () => {
   })
 
   it('does not resurrect revoked discovery on a same-millisecond generic save and advances the version', async () => {
-    mocks.findUnique.mockResolvedValue(row({ status: 'revoked', revokedAt: version, allowedUses: ['form_fill', 'discovery'] }))
+    mocks.findUnique.mockResolvedValue(row({ status: 'revoked', revokedAt: version, allowedUses: ['form_fill', 'discovery', 'objective_planning'] }))
     await confirmPersonaFacts('user_1', [{ key: 'notice_period', label: 'Notice period', value: 'One month', category: 'work', confidence: 1, source: 'manual', updatedAt: '' }])
     const update = mocks.upsert.mock.calls[0]?.[0].update
     expect(update.allowedUses).toEqual(['form_fill'])
     expect(update.updatedAt.getTime()).toBe(version.getTime() + 1)
   })
 
+  it('does not preserve objective-planning consent when the existing fact has expired', async () => {
+    mocks.findUnique.mockResolvedValue(row({ expiresAt: new Date(version.getTime() - 1), allowedUses: ['form_fill', 'objective_planning'] }))
+    await confirmPersonaFacts('user_1', [{ key: 'notice_period', label: 'Notice period', value: 'One month', category: 'work', confidence: 1, source: 'manual', updatedAt: '' }])
+    expect(mocks.upsert.mock.calls[0]?.[0].update.allowedUses).toEqual(['form_fill'])
+  })
+
   it('does not carry consent onto a replacement value with the same normalized key', async () => {
-    mocks.findUnique.mockResolvedValue(row({ value: 'one month', allowedUses: ['form_fill', 'discovery'] }))
+    mocks.findUnique.mockResolvedValue(row({ value: 'one month', allowedUses: ['form_fill', 'discovery', 'objective_planning'] }))
     await confirmPersonaFacts('user_1', [{ key: 'notice_period', label: 'Notice period', value: 'One month', category: 'work', confidence: 1, source: 'manual', updatedAt: '' }])
     expect(mocks.upsert.mock.calls[0]?.[0].update.allowedUses).toEqual(['form_fill'])
   })
 
   it('CAS-grants only an exact current fact and preserves other purposes', async () => {
-    mocks.findFirst.mockResolvedValue(row({ allowedUses: ['form_fill', 'tailor'] }))
-    const result = await setDiscoveryPersonaFactConsent('user_1', {
+    mocks.findFirst.mockResolvedValue(row({ allowedUses: ['form_fill', 'tailor', 'discovery'] }))
+    const result = await setObjectivePlanningPersonaFactConsent('user_1', {
       factId: 'fact-1', key: 'notice_period', expectedValue: 'One month', expectedNormalizedValue: 'one month',
       expectedUpdatedAt: version.toISOString(), enabled: true,
     })
     expect(result.kind).toBe('updated')
-    if (result.kind === 'updated') expect(result.fact.allowedUses).toEqual(['form_fill', 'tailor', 'discovery'])
+    if (result.kind === 'updated') expect(result.fact.allowedUses).toEqual(['form_fill', 'tailor', 'discovery', 'objective_planning'])
     expect(mocks.updateMany).toHaveBeenCalledWith(expect.objectContaining({
       where: expect.objectContaining({ id: 'fact-1', userId: 'user_1', value: 'One month', updatedAt: version }),
-      data: { allowedUses: ['form_fill', 'tailor', 'discovery'], updatedAt: new Date(version.getTime() + 1) },
+      data: { allowedUses: ['form_fill', 'tailor', 'discovery', 'objective_planning'], updatedAt: new Date(version.getTime() + 1) },
     }))
+  })
+
+  it('grants objective planning alone without implicitly granting discovery', async () => {
+    mocks.findFirst.mockResolvedValue(row({ allowedUses: ['form_fill'] }))
+    const result = await setObjectivePlanningPersonaFactConsent('user_1', {
+      factId: 'fact-1', key: 'notice_period', expectedValue: 'One month', expectedNormalizedValue: 'one month',
+      expectedUpdatedAt: version.toISOString(), enabled: true,
+    })
+    expect(result.kind).toBe('updated')
+    if (result.kind === 'updated') expect(result.fact.allowedUses).toEqual(['form_fill', 'objective_planning'])
+  })
+
+  it('revokes objective-planning purpose independently while preserving discovery and other uses', async () => {
+    mocks.findFirst.mockResolvedValue(row({ allowedUses: ['form_fill', 'discovery', 'objective_planning'] }))
+    const result = await setObjectivePlanningPersonaFactConsent('user_1', {
+      factId: 'fact-1', key: 'notice_period', expectedValue: 'One month', expectedNormalizedValue: 'one month',
+      expectedUpdatedAt: version.toISOString(), enabled: false,
+    })
+    expect(result.kind).toBe('updated')
+    if (result.kind === 'updated') expect(result.fact.allowedUses).toEqual(['form_fill', 'discovery'])
+    expect(mocks.updateMany.mock.calls[0]?.[0].data).toEqual({
+      allowedUses: ['form_fill', 'discovery'], updatedAt: new Date(version.getTime() + 1),
+    })
   })
 
   it('purpose-only revoke removes discovery while preserving other allowed uses', async () => {
@@ -155,7 +210,7 @@ describe('persona facts', () => {
       { status: 'revoked', revokedAt: version },
     ]) {
       mocks.findFirst.mockResolvedValueOnce(row(changed))
-      const result = await setDiscoveryPersonaFactConsent('user_1', {
+      const result = await setObjectivePlanningPersonaFactConsent('user_1', {
         factId: 'fact-1', key: 'notice_period', expectedValue: 'One month', expectedNormalizedValue: 'one month',
         expectedUpdatedAt: version.toISOString(), enabled: true,
       })
@@ -166,7 +221,7 @@ describe('persona facts', () => {
 
   it('rejects a stale grant after a same-millisecond revoke/version change', async () => {
     mocks.findFirst.mockResolvedValue(row({ updatedAt: new Date(version.getTime() + 1), allowedUses: ['form_fill'] }))
-    const result = await setDiscoveryPersonaFactConsent('user_1', {
+    const result = await setObjectivePlanningPersonaFactConsent('user_1', {
       factId: 'fact-1', key: 'notice_period', expectedValue: 'One month', expectedNormalizedValue: 'one month',
       expectedUpdatedAt: version.toISOString(), enabled: true,
     })
@@ -176,7 +231,7 @@ describe('persona facts', () => {
 
   it('returns not-found for a missing or foreign owner fact', async () => {
     mocks.findFirst.mockResolvedValue(null)
-    const result = await setDiscoveryPersonaFactConsent('user_1', {
+    const result = await setObjectivePlanningPersonaFactConsent('user_1', {
       factId: 'foreign-fact', key: 'notice_period', expectedValue: 'One month', expectedNormalizedValue: 'one month',
       expectedUpdatedAt: version.toISOString(), enabled: true,
     })
@@ -185,7 +240,7 @@ describe('persona facts', () => {
   })
 
   it('full key revocation clears discovery, preserves the other-purpose audit, and advances version', async () => {
-    mocks.txFindMany.mockResolvedValue([row({ allowedUses: ['form_fill', 'discovery'] })])
+    mocks.txFindMany.mockResolvedValue([row({ allowedUses: ['form_fill', 'discovery', 'objective_planning'] })])
     await revokePersonaFact('user_1', 'notice_period')
     expect(mocks.updateMany).toHaveBeenCalledWith(expect.objectContaining({
       data: expect.objectContaining({ status: 'revoked', allowedUses: ['form_fill'], updatedAt: new Date(version.getTime() + 1) }),
