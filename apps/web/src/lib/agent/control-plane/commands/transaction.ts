@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto"
 
 import { Prisma } from "@prisma/client"
-import { type InputContentPart, type TurnSource, type VerifiedShortlistSelectionBinding } from "@jobcopilot/agent-protocol"
+import { TurnIntentSchema, validate, type InputContentPart, type TurnSource, type VerifiedShortlistSelectionBinding } from "@jobcopilot/agent-protocol"
 import type { ObjectiveSponsorshipTargetCountry } from "@jobcopilot/shared"
 
 import { appendAgentEventWithOutboxInTransaction } from "../../session/fact-store"
@@ -12,13 +12,7 @@ import type { CommandDisposition, CommandIdentity, InterruptDisposition, Objecti
 
 export { fallbackDisposition, findExistingCommand, type ExistingCommand } from "./existing-command"
 
-export const ACTIVE_TURN_STATUSES = [
-  "queued",
-  "in_progress",
-  "waiting_for_dependency",
-  "waiting_for_approval",
-  "waiting_for_user",
-] as const
+export const ACTIVE_TURN_STATUSES = ["queued", "in_progress", "waiting_for_dependency", "waiting_for_approval", "waiting_for_user"] as const
 
 /** Durable topic consumed by the Worker's canonical Turn queue. */
 export const TURN_DISPATCH_TOPIC = "agent.turn.dispatch"
@@ -105,12 +99,16 @@ export async function createRootTurn(
     command, content, explicitGoal, selectedJobPreparation, intent,
     verificationRequirements, verifiedShortlistSelection, sponsorshipTargetCountry,
   })
+  const interactiveDiscovery = command.source === "user" && intent !== undefined
+    && validate(TurnIntentSchema, intent)
+    && intent.kind === "interactive_discovery_shortlist" && intent.version === 1
+  const executionMode = binding.executionMode ?? (interactiveDiscovery ? "canonical_task_graph" as const : undefined)
   const turn = await tx.agentTurn.create({
     data: {
       id: randomUUID(),
       sessionId: command.sessionId,
       userId: command.userId,
-      ...(binding.executionMode ? { executionMode: binding.executionMode } : {}),
+      ...(executionMode ? { executionMode } : {}),
       status: "queued",
       source: command.source,
       input: json(binding.input),

@@ -3193,7 +3193,9 @@ describe("createCanonicalTurnRuntime", () => {
         if (sql.includes('SELECT wait."id" FROM "agent_wait_conditions"')) return outcome()
         if (sql.includes('SELECT turn."id" FROM "agent_turns" AS turn')
           && sql.includes('turn."executionMode" = \'canonical_task_graph\'') && sql.includes('event."type" = \'cognitive.agenda\'')) {
-          expect(values).toEqual([lease.turnId, lease.sessionId, lease.userId, OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.kind])
+          expect(sql).toContain(`turn."input"->'intent'->>'kind' = ANY($4::text[])`)
+          expect(values).toEqual([lease.turnId, lease.sessionId, lease.userId,
+            [OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.kind, "interactive_discovery_shortlist"]])
           const currentAgenda = durableEvents.some(event => event.type === COGNITIVE_AGENDA_EVENT_TYPE)
           const streamingRoot = durableSteps.some(step => step.taskId === rootTaskId
             && (step.status === "streaming" || step.status === "interrupted" && step.errorCode === "agenda_superseded_by_steer"))
@@ -4029,6 +4031,40 @@ describe("createCanonicalTurnRuntime", () => {
     expect(requestText).toContain(policyBlock.content)
     expect(requestText).toContain(JSON.stringify(factsBlock.content))
     expect(requestText).toContain("PRIVATE_DISCOVERY_PREFERENCE_SENTINEL")
+  })
+
+  it("rebuilds the binding from the exact Turn envelope after the first Root is ensured", async () => {
+    const turnInput = { goal: "Find jobs", content: [{ type: "text", text: "Find jobs" }], clientMessageId: "discovery-rootless",
+      intent: { kind: "interactive_discovery_shortlist", version: 1 } }
+    const stateLoader = vi.fn(async () => state({ source: "user", executionMode: "canonical_task_graph", turnInput,
+      intent: { kind: "interactive_discovery_shortlist", version: 1 }, providerResultUnknownContextBinding: true }))
+    const modelRuntimeFactory = vi.fn(async (_input: Parameters<NonNullable<CanonicalTurnRuntimeOptions["modelRuntimeFactory"]>>[0]) => ({
+      adapter: model(() => [{ type: "text_delta", text: "done" }, { type: "completed", finishReason: "stop" }]), registry: {} as never, candidates: [],
+    }))
+    const exact = await taskGraphRootSurface(false, false, "agent.spawn", "agent.interrupt", true, turnInput, true, false, false,
+      { stateLoader, modelRuntimeFactory })
+    expect(exact.roots.ensure).toHaveBeenCalledOnce()
+    expect(stateLoader).toHaveBeenCalledOnce()
+    expect(modelRuntimeFactory).toHaveBeenCalledOnce()
+    expect(modelRuntimeFactory.mock.calls[0]?.[0].state).toMatchObject({ providerResultUnknownContextBinding: true })
+    expect(modelRuntimeFactory.mock.calls[0]?.[0].state).not.toHaveProperty("ordinaryObjectiveContextBinding")
+
+    const malformedModelRuntimeFactory = vi.fn(async (_input: Parameters<NonNullable<CanonicalTurnRuntimeOptions["modelRuntimeFactory"]>>[0]) => ({
+      adapter: model(() => [{ type: "text_delta", text: "done" }, { type: "completed", finishReason: "stop" }]), registry: {} as never, candidates: [],
+    }))
+    await taskGraphRootSurface(false, false, "agent.spawn", "agent.interrupt", true, { ...turnInput, clientSupplied: true }, true, false, false,
+      { stateLoader: async () => state({ source: "user", executionMode: "canonical_task_graph",
+        turnInput: { ...turnInput, clientSupplied: true }, intent: { kind: "interactive_discovery_shortlist", version: 1 },
+        providerResultUnknownContextBinding: true }), modelRuntimeFactory: malformedModelRuntimeFactory })
+    expect(malformedModelRuntimeFactory).toHaveBeenCalledOnce()
+    expect(malformedModelRuntimeFactory.mock.calls[0]?.[0].state).not.toHaveProperty("providerResultUnknownContextBinding")
+
+    const mismatchedRootModelFactory = vi.fn(modelRuntimeFactory)
+    await expect(taskGraphRootSurface(false, false, "agent.spawn", "agent.interrupt", true, turnInput, true, false, false,
+      { stateLoader: async () => state({ source: "user", executionMode: "canonical_task_graph", turnInput,
+        intent: { kind: "interactive_discovery_shortlist", version: 1 }, rootTaskId: "foreign-root" }),
+        modelRuntimeFactory: mismatchedRootModelFactory })).rejects.toThrow("canonical_root_task_identity_mismatch")
+    expect(mismatchedRootModelFactory).not.toHaveBeenCalled()
   })
 
   it("rejects a full Persona-bearing request at real Harness admission before provider fetch", async () => {
