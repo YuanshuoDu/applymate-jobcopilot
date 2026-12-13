@@ -6,7 +6,7 @@ import {
   type NativeVerificationDisposition, type NativeVerificationReport,
 } from "./native-verification-contract.js"
 import { parseNativeVerificationReport } from "./native-verification-report.js"
-import { nativeVerificationControlContentMatches, readNativeVerificationControlTasks, type NativeVerificationControlTask } from "./native-verification-pg-request.js"
+import { nativeVerificationControlContentMatches, readNativeVerificationControlTasks, type NativeVerificationControlTask, type NativeVerificationReadScope } from "./native-verification-pg-request.js"
 import { buildNativeChildPacketContent, buildNativeRootPacketContent, nativeVerificationRootPacketHistory, type NativeVerificationHistoryEntry } from "./native-verification-pg-evidence.js"
 import {
   loadNativeVerificationOwnedState, nativeVerificationBindingDigest, nativeVerificationFrontier,
@@ -74,7 +74,7 @@ function record(value: unknown): Record<string, unknown> | null {
 
 /** Reads only reports rederived from a current persisted attempt, marker and packet. */
 export async function readNativeVerificationControlProofs(
-  client: Queryable, scope: TaskGraphReadScope,
+  client: Queryable, scope: NativeVerificationReadScope,
 ): Promise<readonly NativeVerificationControlProof[]> {
   const controls = await readNativeVerificationControlTasks(client, scope)
   return controls.map(task => {
