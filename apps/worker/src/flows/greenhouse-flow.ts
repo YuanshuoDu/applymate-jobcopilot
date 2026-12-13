@@ -192,7 +192,7 @@ export async function prepareReviewedGreenhouseSubmitForm(page: Page): Promise<R
         await textarea.fill(content, actionOptions);
         if (!await stillBound(value) || signal.aborted) return blocked;
         const authorization = await assertSubmissionAuthorized(() => beforeSubmit(intent, { fieldName, encoding }), intent);
-        if (!authorization.authorized || !await stillBound(value) || signal.aborted || !stagedResumeBinding || !await resumeIsCurrent(stagedResumeBinding)) return blocked;
+        if (!authorization.authorized || !await stillBound(value) || signal.aborted || !stagedResumeBinding || !await resumeIsCurrent(stagedResumeBinding) || signal.aborted) return blocked;
         await submitter.click(actionOptions);
         await page.waitForLoadState("networkidle", { timeout: 20_000 }).catch(() => undefined);
         return { outcome: "submitted" };
