@@ -24,6 +24,7 @@ export type ObjectivePlanningMailboxSource = Readonly<{
   sourceKind: "task_mailbox"; sourceId: string; sourceSessionId: string; turnId: string; taskId: string; attempt: number
   delivery: "follow_up"; text: string; acceptedSequence: string; createdAt: string
 }>
+export type ObjectivePlanningMailboxReadOptions = Readonly<{ historical?: boolean; lockRows?: boolean }>
 
 const messageSelect = { id: true, sessionId: true, turnId: true, fromTaskId: true, toTaskId: true, kind: true,
   targetAttemptCount: true, payload: true, idempotencyKey: true, createdAt: true } as const
@@ -77,12 +78,12 @@ function eventPayloadMatches(value: unknown, message: MailboxRow, event: EventRo
     && payload.delivery === "follow_up" && payload.source === "user" && payload.disposition === "queued_follow_up"
     && payload.targetAttemptCount === attempt && eventItemMatches(payload.item, item, event)
 }
-async function lockOwnedSession(tx: Client, userId: string, sessionId: string): Promise<boolean> {
+async function ownedSession(tx: Client, userId: string, sessionId: string, lockRows: boolean): Promise<boolean> {
   const rows = await tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`SELECT "id" FROM "agent_sessions"
-    WHERE "id"=${sessionId} AND "userId"=${userId} FOR UPDATE`)
+    WHERE "id"=${sessionId} AND "userId"=${userId} ${lockRows ? Prisma.sql`FOR UPDATE` : Prisma.empty}`)
   return rows.length === 1 && rows[0]?.id === sessionId
 }
-async function readTaskIdentity(tx: Client, userId: string, sessionId: string, message: MailboxRow): Promise<TaskIdentity | null> {
+async function readTaskIdentity(tx: Client, userId: string, sessionId: string, message: MailboxRow, lockRows: boolean): Promise<TaskIdentity | null> {
   if (!message.toTaskId || !safeId(message.toTaskId)) return null
   const rows = await tx.$queryRaw<TaskIdentity[]>(Prisma.sql`
     SELECT task."id", task."sessionId", task."turnId", task."rootTaskId", task."parentTaskId", task."path", task."depth", task."attemptCount",
@@ -95,7 +96,7 @@ async function readTaskIdentity(tx: Client, userId: string, sessionId: string, m
     JOIN "sub_agent_tasks" AS root ON root."id"=task."rootTaskId" AND root."sessionId"=task."sessionId"
     WHERE task."id"=${message.toTaskId} AND task."sessionId"=${sessionId} AND task."turnId"=${message.turnId}
       AND turn."userId"=${userId} AND turn."source"='user' AND turn."executionMode"='canonical_task_graph'
-    FOR UPDATE OF task, turn, root`)
+    ${lockRows ? Prisma.sql`FOR UPDATE OF task, turn, root` : Prisma.empty}`)
   return rows.length === 1 ? rows[0]! : null
 }
 async function validLineage(tx: Client, userId: string, sessionId: string, message: MailboxRow, identity: TaskIdentity): Promise<boolean> {
@@ -126,14 +127,15 @@ async function validLineage(tx: Client, userId: string, sessionId: string, messa
     && identity.rootParentTaskId === null && identity.rootPath === `/${identity.rootId}` && identity.rootDepth === 0
     && identity.rootRole === "orchestrator" && identity.rootTaskType === "root" && positiveInt(identity.attemptCount)
 }
-async function verifyMessage(tx: Client, userId: string, sessionId: string, message: MailboxRow): Promise<ObjectivePlanningMailboxSource | null> {
+async function verifyMessage(tx: Client, userId: string, sessionId: string, message: MailboxRow,
+  lockRows: boolean): Promise<ObjectivePlanningMailboxSource | null> {
   const rawText = messageText(message.payload), attempt = message.targetAttemptCount
   const prefix = "human-follow-up:", clientMessageId = message.idempotencyKey.startsWith(prefix) ? message.idempotencyKey.slice(prefix.length) : ""
   if (!UUID_V4.test(message.id) || message.sessionId !== sessionId || !safeId(message.turnId) || message.fromTaskId !== null
     || !message.toTaskId || message.kind !== "human_follow_up" || !positiveInt(attempt) || !text(rawText)
     || !safeId(clientMessageId) || clientMessageId.length > 128 || !(message.createdAt instanceof Date)
     || !Number.isFinite(message.createdAt.getTime())) return null
-  const identity = await readTaskIdentity(tx, userId, sessionId, message)
+  const identity = await readTaskIdentity(tx, userId, sessionId, message, lockRows)
   if (!identity || !await validLineage(tx, userId, sessionId, message, identity) || attempt > identity.attemptCount) return null
   const key = `agent-task-follow-up-accepted:${sessionId}:${clientMessageId}`
   const events = await tx.agentEvent.findMany({ where: { sessionId, idempotencyKey: key }, take: 2,
@@ -157,20 +159,21 @@ async function verifyMessage(tx: Client, userId: string, sessionId: string, mess
 }
 
 export async function readObjectivePlanningMailboxSource(tx: Client, userId: string, sessionId: string,
-  messageId: string): Promise<ObjectivePlanningMailboxSource | null> {
-  if (!safeId(userId) || !safeId(sessionId) || !UUID_V4.test(messageId) || !await lockOwnedSession(tx, userId, sessionId)) return null
+  messageId: string, options: ObjectivePlanningMailboxReadOptions = {}): Promise<ObjectivePlanningMailboxSource | null> {
+  const lockRows = options.lockRows !== false
+  if (!safeId(userId) || !safeId(sessionId) || !UUID_V4.test(messageId) || !await ownedSession(tx, userId, sessionId, lockRows)) return null
   const rows = await tx.agentMailboxMessage.findMany({ where: { id: messageId, sessionId }, select: messageSelect, take: 2 }) as unknown as MailboxRow[]
-  return rows.length === 1 ? verifyMessage(tx, userId, sessionId, rows[0]!) : null
+  return rows.length === 1 ? verifyMessage(tx, userId, sessionId, rows[0]!, lockRows) : null
 }
 
 export async function listObjectivePlanningMailboxSources(tx: Client, userId: string,
   sessionId: string): Promise<readonly ObjectivePlanningMailboxSource[]> {
-  if (!safeId(userId) || !safeId(sessionId) || !await lockOwnedSession(tx, userId, sessionId)) return []
+  if (!safeId(userId) || !safeId(sessionId) || !await ownedSession(tx, userId, sessionId, false)) return []
   const rows = await tx.agentMailboxMessage.findMany({ where: { sessionId, fromTaskId: null, toTaskId: { not: null }, kind: "human_follow_up" },
     select: messageSelect, orderBy: [{ createdAt: "desc" }, { id: "desc" }], take: MAX_SOURCES + 1 }) as unknown as MailboxRow[]
   if (rows.length > MAX_SOURCES) throw new Error("planning_instruction_unavailable")
   const sources: ObjectivePlanningMailboxSource[] = []
-  for (const row of rows) { const source = await verifyMessage(tx, userId, sessionId, row); if (source) sources.push(source) }
+  for (const row of rows) { const source = await verifyMessage(tx, userId, sessionId, row, false); if (source) sources.push(source) }
   return sources
 }
 
