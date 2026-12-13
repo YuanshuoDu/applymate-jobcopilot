@@ -32,6 +32,7 @@ export function projectTaskGraphResultPage(loaded: LoadedGraph, request: TaskGra
   const task = snapshotNode ? loaded.tasks.get(snapshotNode.taskId) : undefined
   if (!snapshotNode || !currentNode || !task || !matchesCurrentNode(snapshotNode, currentNode, task)
     || !eligibleNode(snapshotNode, task, loaded.rootTaskId)) return unavailable(revision, "node_unavailable")
+  if (loaded.state.unavailableResultNodeKeys?.has(snapshotNode.key)) return unavailable(revision, "result_unavailable")
   if (!isTerminalSubagentStatus(task.status)) return unavailable(revision, "result_unavailable")
 
   const structured = persistedStructuredResult(task.result)

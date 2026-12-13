@@ -27,7 +27,8 @@ export async function readyTaskDependencyContext(
     && candidate.taskId === node.taskId)
   if (storedNode && await isServerOwnedPostGateAuditReady(client, scope, loaded, storedNode, row)) return {}
 
-  const contextRows = await loadScopedTaskGraphDependencyContext(client, scope, row.id, node.dependsOn, loaded.snapshot.nodes)
+  const contextRows = await loadScopedTaskGraphDependencyContext(client, scope, row.id, node.dependsOn, loaded.snapshot.nodes,
+    loaded.state?.unavailableResultNodeKeys)
   const nodesByKey = new Map(loaded.snapshot.nodes.map(candidate => [candidate.key, candidate] as const))
   const dependencies = row.role === "analyst" ? contextRows.dependencies.map(dependency => {
     const sourceNode = nodesByKey.get(dependency.key)

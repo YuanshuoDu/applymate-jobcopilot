@@ -10,6 +10,7 @@ import type { TurnQuestionPlanningSummary } from "../turns/turn-question-plannin
 import { planningClarificationContext, type PlanningClarificationHistoryPair } from "./planning-clarification-context.js"
 import { rootTaskGoalCriteriaBlocks } from "./root-task-goal-criteria-context.js"
 import { analystCoverageForClaim, withAnalystCoverageObservation } from "./task-graph-analyst-coverage-context.js"
+import { projectClaimedTaskGraphRepairObservations } from "../subagents/task-graph-repair-applicability.js"
 export type JsonValue = null | boolean | number | string | JsonValue[] | { readonly [key: string]: JsonValue }
 export type ContextTrust = "system" | "user_confirmed" | "internal_record" | "external_untrusted"
 export type ContextLayer = "system" | "profile" | "goal" | "steer_history" | "business" | "tool_observation" | "pending_input"
@@ -157,7 +158,6 @@ export type StepContextRequest = {
   readonly steeringMarkerContext?: SteeringMarkerContext
   readonly steeringMarkerState?: { readonly active: readonly SteeringMarkerPayload[] }
 }
-
 export class StepContextBuilder {
   constructor(
     private readonly store: InputClaimStore,
@@ -181,7 +181,6 @@ export class StepContextBuilder {
     if (request.rootContextInputId !== undefined) requireNonEmptyId(request.rootContextInputId, "rootContextInputId")
     if (request.scope.userId !== this.store.scope.userId) throw new ContextOwnershipError("reference_owner_mismatch", "Builder scope does not match the claim store tenant")
   }
-
   private async buildWithinTransaction(transaction: InputClaimTransaction, request: StepContextRequest): Promise<StepContext> {
     const mode = request.mode ?? (request.rebuild ? "rebuild" : "new")
     const persisted = await transaction.getCheckpoint({ ...request, lease: request.lease })
@@ -225,7 +224,8 @@ export class StepContextBuilder {
       if (entry.id === clarification.afterAnswerEntryId) blocks.push(...clarification.blocks)
     }
     for (const reference of [...request.snapshot.businessRefs].sort((left, right) => left.kind.localeCompare(right.kind) || left.id.localeCompare(right.id))) blocks.push(block("business", "data", referenceTrust(reference.kind), "business_reference", `business:${reference.kind}:${reference.id}`, referenceContent(reference)))
-    const observations = withAnalystCoverageObservation(request, claimed, nextCheckpoint, steering.hasUnresolvedConsumedSteer)
+    const observations = projectClaimedTaskGraphRepairObservations(
+      withAnalystCoverageObservation(request, claimed, nextCheckpoint, steering.hasUnresolvedConsumedSteer), request, claimed.inputs)
     for (const observation of observations) blocks.push(block("tool_observation", "data", "external_untrusted", observation.id.startsWith("snapshot-working-state:") ? "context_snapshot_working_state" : "tool_or_subagent", `observation:${observation.id}`, observation.content))
     for (const input of renderInputs) {
       const duplicateRootText = rootInputTextMatchesGoal(input, request.rootContextInputId ?? request.rootInputId, request.snapshot.goal?.content)

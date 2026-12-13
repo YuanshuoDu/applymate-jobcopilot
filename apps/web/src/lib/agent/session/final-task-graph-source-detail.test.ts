@@ -1,10 +1,16 @@
 import { createHash } from 'node:crypto'
 import { describe, expect, it } from 'vitest'
-import { finalTaskGraphArtifactProofInput } from '@jobcopilot/agent-protocol'
+import { finalTaskGraphArtifactProofInput, TASK_GRAPH_FINAL_ANALYST_REPLACEMENT_STORAGE_SCHEMA,
+  taskGraphFinalAnalystReplacementFactsInput, taskGraphFinalAnalystReplacementProofInput,
+  taskGraphFinalAnalystFreshPlanFactsInput, taskGraphFinalAnalystFreshPlanProofInput,
+  parseTaskGraphSnapshot, projectPlanLedger } from '@jobcopilot/agent-protocol'
+import { canonicalJson } from '@jobcopilot/shared'
 
-import { canonicalTaskGraphItemId, canonicalTaskGraphSourceKey, projectFinalTaskGraphSourceDetail } from './final-task-graph-source-detail'
+import { canonicalTaskGraphItemId, canonicalTaskGraphSourceKey, isCanonicalTaskGraphSourceManifest,
+  projectFinalTaskGraphSourceDetail } from './final-task-graph-source-detail'
 import { TASK_GRAPH_SOURCES_SCHEMA_VERSION, TASK_GRAPH_SOURCES_SCHEMA_VERSION_V2,
-  TASK_GRAPH_SOURCES_SCHEMA_VERSION_V3, TASK_GRAPH_SOURCES_SCHEMA_VERSION_V4 } from './final-task-graph-source-manifest'
+  TASK_GRAPH_SOURCES_SCHEMA_VERSION_V3, TASK_GRAPH_SOURCES_SCHEMA_VERSION_V4,
+  TASK_GRAPH_SOURCES_SCHEMA_VERSION_V6, parseFinalTaskGraphSourceManifest } from './final-task-graph-source-manifest'
 
 const sessionId = 'session_1', userId = 'user_1', finalItemId = 'final_1', turnId = 'turn_1', rootTaskId = 'root_1'
 const sourceKey = canonicalTaskGraphSourceKey(finalItemId, 4, 0)
@@ -36,6 +42,201 @@ function input(overrides: Record<string, unknown> = {}) {
 }
 
 describe('projectFinalTaskGraphSourceDetail', () => {
+  it('opens the current grouped Analyst only after binding the private historical replacement', () => {
+    const base = input(), scouts = ['a', 'b'].map(key => ({ key, taskId: 'private-scout-' + key, templateId: 'scout',
+      goal: 'Find current roles', successCriteria: ['Verify cohort'], dependsOn: [], depth: 1, verificationDisposition: 'typed',
+      verification: { schemaVersion: 'agent-harness.v2.task-graph-verification.v1', role: 'scout',
+        criteria: [{ id: 'count', check: { kind: 'candidate_count_gte', minimum: 1 } }] },
+    }))
+    const current = { ...scouts[0]!, key: 'current', taskId: 'private-current', templateId: 'analyst',
+      goal: 'Analyze current roles', dependsOn: ['a', 'b'], depth: 2, verification: {
+        ...scouts[0]!.verification, role: 'analyst', criteria: [{ id: 'each', check: {
+          kind: 'findings_cover_each_scout_candidates_gte', dependencyNodeKeys: ['a', 'b'], minimumPercent: 25,
+        } }],
+      },
+    }
+    const task = { sessionId, turnId, rootTaskId, parentTaskId: rootTaskId, status: 'completed', failureReason: null, attemptCount: 1, updatedAt }
+    const digest = (value: unknown) => createHash('sha256').update(canonicalJson(value)).digest('hex')
+    const report = (criterionId: string) => ({ verifierVersion: 'agent-harness.v2.task-graph-verifier.v1', status: 'passed',
+      reasonCode: 'criteria_met', criteria: [{ criterionId, status: 'passed', reasonCode: 'criteria_met' }],
+      evidenceDigest: 'a'.repeat(64), resultDigest: 'b'.repeat(64),
+    })
+    const scoutReport = report('count'), bindings = scouts.map(node => ({
+      nodeKey: node.key, taskId: node.taskId, attemptCount: 1, nodeDigest: digest(node), reportDigest: digest(scoutReport),
+      evidenceDigest: scoutReport.evidenceDigest, resultDigest: scoutReport.resultDigest,
+    }))
+    const jobId = 'private-job-id', evidence = [{ id: 'private-evidence', kind: 'job', ref: jobId, source: 'greenhouse' }]
+    const envelope = { status: 'completed', stepCount: 1, toolCallCount: 1, finalItemId: null, finalText: 'Private text' }
+    const roleResult = { schemaVersion: 'agent-harness.v2.subagent.result', status: 'completed', summary: 'Private summary', evidence }
+    const scoutRows = scouts.map(node => ({ ...task, id: node.taskId, role: 'scout', taskType: 'job_discovery',
+      result: { ...envelope, taskGraphVerificationReport: scoutReport, structuredResult: { ...roleResult, role: 'scout',
+        candidates: [{ jobId, source: 'greenhouse', url: null, evidenceIds: [evidence[0]!.id] }],
+      } },
+    }))
+    const analyst = (dependencyBindings: readonly unknown[]) => ({ ...task, id: current.taskId, role: 'analyst', taskType: 'job_analysis',
+      result: { ...envelope, taskGraphVerificationReport: { ...report('each'), dependencyBindings }, structuredResult: {
+        ...roleResult, role: 'analyst', findings: [{ jobId, score: 8, evidenceIds: [evidence[0]!.id] }],
+      } },
+    })
+    const sources = [...scouts, current].map((node, nodeIndex) => ({
+      sourceKey: canonicalTaskGraphSourceKey(finalItemId, 4, nodeIndex), nodeIndex, role: node.templateId,
+      taskStatus: 'completed', resultState: 'valid', roleResultStatus: 'completed',
+    }))
+    const query = { ...base, sourceKey: sources[2]!.sourceKey, taskRows: [base.taskRows[0], ...scoutRows, analyst(bindings)],
+      graphRows: [{ ...base.graphRows[0], content: { ...graph, nodes: [...scouts, current] } }],
+      finalItem: { ...base.finalItem, content: { taskGraphSources: { schemaVersion: TASK_GRAPH_SOURCES_SCHEMA_VERSION, graphRevision: 4, sources } } },
+    }
+    const projected = projectFinalTaskGraphSourceDetail(query)
+    expect(projected?.verification).toMatchObject({ status: 'passed', checks: [{
+      kind: 'findings_cover_scout_candidates_gte', minimumPercent: 25, status: 'passed',
+    }] })
+    expect(JSON.stringify(projected)).not.toContain(jobId)
+    expect(projectFinalTaskGraphSourceDetail({ ...query, taskRows: [base.taskRows[0], ...scoutRows, analyst(bindings.slice(0, 1))] })?.verification)
+      .toEqual({ status: 'unavailable' })
+    const old = { ...current, key: 'old', taskId: 'private-old' }
+    const repair = { ...current, key: 'repair', taskId: 'private-repair',
+      repairOf: { graphRootTaskId: rootTaskId, nodeKey: old.key, taskId: old.taskId, criterionIds: ['each'] } }
+    const originalTask = { ...analyst(bindings), id: old.taskId, status: 'failed', failureReason: 'task_graph_verification_failed',
+      result: { ...analyst(bindings).result, taskGraphVerificationReport: { ...report('each'), status: 'failed', reasonCode: 'criterion_not_met',
+        criteria: [{ criterionId: 'each', status: 'failed', reasonCode: 'criterion_not_met' }] } } }
+    const receipt = { schemaVersion: 'agent-harness.v2.task-graph-repair-receipt.v1', targetTaskId: old.taskId, targetNodeKey: old.key,
+      repairTaskId: repair.taskId, repairNodeKey: repair.key, graphRootTaskId: rootTaskId, criterionIds: ['each'],
+      verifierVersion: 'agent-harness.v2.task-graph-verifier.v1', evidenceDigest: 'a'.repeat(64) }
+    const repairTask = { ...analyst(bindings), id: repair.taskId, result: { ...analyst(bindings).result, taskGraphRepairReceipt: receipt } }
+    const storedGraph = { ...graph, nodes: [...scouts, old, repair, current] }
+    const storedTasks = [...query.taskRows, originalTask, repairTask]
+    const positions = { originalNodeIndex: 2, repairNodeIndex: 3, replacementNodeIndex: 4 }
+    const facts = taskGraphFinalAnalystReplacementFactsInput(rootTaskId, storedGraph, storedTasks, positions)!
+    const proofInput = taskGraphFinalAnalystReplacementProofInput({ finalItemId, rootTaskId, userId, sessionId, turnId, graphRevision: 4,
+      positions, factsDigest: createHash('sha256').update(facts).digest('hex') })!
+    const proof = createHash('sha256').update(proofInput).digest('hex'), newKey = canonicalTaskGraphSourceKey(finalItemId, 4, 4)
+    const v2 = { schemaVersion: TASK_GRAPH_SOURCES_SCHEMA_VERSION_V2, graphRevision: 4, historicalNodeIndices: [2, 3],
+      sources: [...sources.slice(0, 2), { ...sources[2], nodeIndex: 4, sourceKey: newKey }] }
+    const stored = { ...v2, schemaVersion: TASK_GRAPH_FINAL_ANALYST_REPLACEMENT_STORAGE_SCHEMA, retiredNodeIndices: [],
+      analystReplacement: { ...positions, proof } }
+    const read = (manifest: unknown, taskRows = storedTasks, selectedKey = newKey) => projectFinalTaskGraphSourceDetail({
+      ...query, sourceKey: selectedKey, graphRows: [{ ...query.graphRows[0], content: storedGraph }], taskRows,
+      finalItem: { ...query.finalItem, content: { taskGraphSources: manifest } },
+    })
+    expect(read(v2)).toBeNull()
+    expect(read(stored)).toEqual(projected)
+    expect(JSON.stringify(read(stored))).not.toMatch(/private-old|private-repair|analystReplacement/)
+    expect(read(stored, storedTasks, canonicalTaskGraphSourceKey(finalItemId, 4, 2))).toBeNull()
+    expect(read(stored, storedTasks.map(row => row?.id === repair.taskId ? { ...repairTask, attemptCount: 2 } : row))).toBeNull()
+    expect(read(stored, storedTasks.map(row => row?.id === current.taskId ? analyst(bindings.slice(0, 1)) : row))).toBeNull()
+    expect(read({ ...stored, analystReplacement: { ...positions, proof: '0'.repeat(64) } })).toBeNull()
+  })
+
+  it('recomputes V6 fresh-plan facts and binds the exact current Analyst and owner', () => {
+    const digest = (text: string) => createHash('sha256').update(text, 'utf8').digest('hex')
+    const scoutKeys = ['old-a', 'old-b'], freshKeys = ['fresh-a', 'fresh-b']
+    const scoutContract = { schemaVersion: 'agent-harness.v2.task-graph-verification.v1', role: 'scout',
+      criteria: [{ id: 'count', check: { kind: 'candidate_count_gte', minimum: 4 } }] }
+    const analystContract = (keys: string[]) => ({ schemaVersion: 'agent-harness.v2.task-graph-verification.v1', role: 'analyst',
+      criteria: [{ id: 'coverage', check: { kind: 'findings_cover_each_scout_candidates_gte', dependencyNodeKeys: keys, minimumPercent: 50 } }] })
+    const node = (key: string, taskId: string, templateId: string, verification: unknown, dependsOn: string[], repairOf?: unknown) => ({
+      key, taskId, templateId, goal: templateId === 'analyst' ? 'Assess current sources' : 'Find current sources', successCriteria: ['verified'], dependsOn, depth: 1,
+      verificationDisposition: 'typed', verification, ...(repairOf === undefined ? {} : { repairOf }),
+    })
+    const oldScouts = scoutKeys.map((key, index) => node(key, `old-scout-${index}`, 'scout', scoutContract, []))
+    const freshScouts = freshKeys.map((key, index) => node(key, `fresh-scout-${index}`, 'scout', scoutContract, []))
+    const original = node('old-analyst', 'old-analyst-task', 'analyst', analystContract(scoutKeys), scoutKeys)
+    const repair = node('repair', 'repair-task', 'analyst', analystContract(scoutKeys), scoutKeys,
+      { graphRootTaskId: rootTaskId, nodeKey: original.key, taskId: original.taskId, criterionIds: ['coverage'] })
+    const replacement = node('fresh-analyst', 'fresh-analyst-task', 'analyst', analystContract(freshKeys), freshKeys)
+    const graph = { schemaVersion: 'agent-harness.v2.task-graph', nodes: [...oldScouts, original, repair, ...freshScouts, replacement] }
+    const report = (criterionId: string, status: 'passed' | 'failed' = 'passed') => ({
+      verifierVersion: 'agent-harness.v2.task-graph-verifier.v1', status,
+      reasonCode: status === 'passed' ? 'criteria_met' : 'criterion_not_met',
+      criteria: [{ criterionId, status, reasonCode: status === 'passed' ? 'criteria_met' : 'criterion_not_met' }],
+      evidenceDigest: `${status === 'passed' ? 'b' : 'd'}`.repeat(64), resultDigest: `${status === 'passed' ? 'c' : 'e'}`.repeat(64),
+    })
+    const scoutReport = report('count')
+    const dependencyBinding = (scout: typeof oldScouts[number]) => ({
+      nodeKey: scout.key, taskId: scout.taskId, attemptCount: 1,
+      nodeDigest: digest(canonicalJson(scout)), resultDigest: scoutReport.resultDigest,
+      evidenceDigest: scoutReport.evidenceDigest,
+      reportDigest: digest(canonicalJson({ verifierVersion: scoutReport.verifierVersion, status: scoutReport.status,
+        reasonCode: scoutReport.reasonCode, criteria: scoutReport.criteria, evidenceDigest: scoutReport.evidenceDigest,
+        resultDigest: scoutReport.resultDigest })),
+    })
+    const originalReport = { ...report('coverage', 'failed'), dependencyBindings: oldScouts.map(dependencyBinding) }
+    const repairReport = { ...report('coverage'), dependencyBindings: oldScouts.map(dependencyBinding) }
+    const replacementReport = { ...report('coverage'), dependencyBindings: freshScouts.map(dependencyBinding) }
+    const receipt = { schemaVersion: 'agent-harness.v2.task-graph-repair-receipt.v1',
+      verifierVersion: 'agent-harness.v2.task-graph-verifier.v1', graphRootTaskId: rootTaskId,
+      targetNodeKey: original.key, targetTaskId: original.taskId, criterionIds: ['coverage'], repairNodeKey: repair.key,
+      repairTaskId: repair.taskId, evidenceDigest: repairReport.evidenceDigest }
+    const structuredResult = (role: string, key: string) => {
+      const jobId = `job-${key}`, evidenceId = `evidence-${key}`
+      return { schemaVersion: 'agent-harness.v2.subagent.result', role, status: 'completed', summary: 'Completed',
+        ...(role === 'scout' ? { candidates: [{ jobId, source: 'greenhouse', url: null, evidenceIds: [evidenceId] }] }
+          : { findings: [{ jobId, score: 8, evidenceIds: [evidenceId] }] }),
+        evidence: [{ id: evidenceId, kind: 'job', ref: jobId, source: 'greenhouse' }],
+      }
+    }
+    const envelope = (role: string, key: string, verification: object, repairReceipt?: object) => ({ finalItemId: 'private-final', finalText: 'private text',
+      status: 'completed', stepCount: 1, toolCallCount: 1, structuredResult: structuredResult(role, key),
+      taskGraphVerificationReport: verification, ...(repairReceipt ? { taskGraphRepairReceipt: repairReceipt } : {}) })
+    const taskRows = [
+      { id: rootTaskId, sessionId, turnId, rootTaskId, parentTaskId: null, role: 'orchestrator', taskType: 'root', status: 'completed',
+        goal: 'root goal', result: null, updatedAt },
+      ...graph.nodes.map(current => ({ id: current.taskId, sessionId, turnId, rootTaskId, parentTaskId: rootTaskId,
+        role: current.templateId, taskType: current.templateId === 'scout' ? 'job_discovery' : 'job_analysis',
+        status: current === original ? 'failed' : 'completed', failureReason: current === original ? 'task_graph_verification_failed' : null,
+        attemptCount: 1, goal: current.goal, updatedAt,
+        result: envelope(current.templateId, current.key, current === original ? originalReport : current === repair ? repairReport : current === replacement
+          ? replacementReport : scoutReport, current === repair ? receipt : undefined),
+      })),
+    ]
+    const positions = { originalNodeIndex: 2, repairNodeIndex: 3, replacementNodeIndex: 6,
+      scoutRemap: [{ originalNodeIndex: 0, freshNodeIndex: 4 }, { originalNodeIndex: 1, freshNodeIndex: 5 }], admissionDigest: 'a'.repeat(64) }
+    const facts = taskGraphFinalAnalystFreshPlanFactsInput(rootTaskId, graph, taskRows, positions, digest)
+    expect(facts).not.toBeNull()
+    if (!facts) throw new Error('test_fixture_invalid')
+    const proofInput = taskGraphFinalAnalystFreshPlanProofInput({ finalItemId, graphRevision: 4, rootTaskId, userId, sessionId,
+      turnId, positions, factsDigest: digest(facts) })
+    expect(proofInput).not.toBeNull()
+    if (!proofInput) throw new Error('test_fixture_invalid')
+    const proof = digest(proofInput), currentSources = [4, 5, 6].map(nodeIndex => ({
+      sourceKey: canonicalTaskGraphSourceKey(finalItemId, 4, nodeIndex), nodeIndex,
+      role: graph.nodes[nodeIndex]!.templateId, taskStatus: 'completed', resultState: 'valid', roleResultStatus: 'completed',
+    }))
+    const stored = { schemaVersion: TASK_GRAPH_SOURCES_SCHEMA_VERSION_V6, graphRevision: 4,
+      historicalNodeIndices: [0, 1, 2, 3], retiredNodeIndices: [], sources: currentSources, analystReplacement: { ...positions, proof } }
+    const manifest = parseFinalTaskGraphSourceManifest(stored)
+    expect(manifest).not.toBeNull()
+    if (!manifest) throw new Error('test_fixture_invalid')
+    expect(isCanonicalTaskGraphSourceManifest(finalItemId, manifest)).toBe(true)
+    expect(parseTaskGraphSnapshot(graph)).not.toBeNull()
+    expect(projectPlanLedger({ sessionId, revision: 4, rootTaskId, graph, tasks: taskRows.map(row => ({ ...row,
+      hasResult: row.result !== null && row.result !== undefined })) })).not.toBeNull()
+    const base = input(), selectedKey = currentSources[2]!.sourceKey
+    const read = (manifest: unknown = stored, rows: readonly unknown[] = taskRows, overrides: Record<string, unknown> = {}) =>
+      projectFinalTaskGraphSourceDetail({ ...base, sourceKey: selectedKey,
+        finalItem: { ...base.finalItem, content: { taskGraphSources: manifest } },
+        graphRows: [{ ...base.graphRows[0], content: graph }], taskRows: rows, ...overrides } as never)
+
+    const projected = read()
+    expect(projected).toMatchObject({ role: 'analyst', taskStatus: 'completed', resultState: 'valid' })
+    expect(projected?.verification).toMatchObject({ status: 'passed' })
+    expect(JSON.stringify(projected)).not.toMatch(/private-final|old-analyst|fresh-analyst|admissionDigest|proof/)
+    expect(read({ ...stored, analystReplacement: { ...positions, proof: '0'.repeat(64) } })).toBeNull()
+    const wrongReportRows = taskRows.map(row => {
+      if (row.id !== freshScouts[0]!.taskId || !row.result || typeof row.result !== 'object') return row
+      const currentReport = row.result.taskGraphVerificationReport
+      if (!currentReport || typeof currentReport !== 'object') return row
+      return { ...row, result: { ...row.result, taskGraphVerificationReport: {
+        ...(currentReport as Record<string, unknown>), resultDigest: '9'.repeat(64),
+      } } }
+    })
+    expect(read(stored, wrongReportRows)).toBeNull()
+    const wrongOwner = input()
+    expect(read(stored, taskRows, { userId: 'other_user', session: { id: sessionId, userId: 'other_user' },
+      turn: { ...wrongOwner.turn, userId: 'other_user' } })).toBeNull()
+    expect(read(stored, taskRows, { graphRows: [{ ...base.graphRows[0], revision: 5, content: graph }] })).toBeNull()
+  })
+
   it('returns only the same-session bounded plan goal and verification state', () => {
     const projected = projectFinalTaskGraphSourceDetail(input() as never)
     expect(projected).toMatchObject({ role: 'scout', taskStatus: 'completed', resultState: 'valid', roleResultStatus: 'completed' })

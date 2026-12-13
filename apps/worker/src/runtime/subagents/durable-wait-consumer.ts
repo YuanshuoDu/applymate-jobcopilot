@@ -232,19 +232,19 @@ export async function consumeDurableWaitOutcomes(input: DurableWaitConsumerInput
     const targets = await input.client.query<Row>(`SELECT task."id", task."rootTaskId", task."turnId", task."sessionId", task."role", task."taskType", task."attemptCount", task."status", task."result", task."failureReason", session."userId" AS "userId" FROM "sub_agent_tasks" AS task JOIN "agent_sessions" AS session ON session."id" = task."sessionId" WHERE task."id" = ANY($1::text[]) AND task."sessionId" = $2 AND task."turnId" = $3 AND session."userId" = $4 AND task."rootTaskId" = $5 AND session."status" NOT IN ('aborted', 'archived')`, [targetIds, input.lease.sessionId, input.lease.turnId, input.lease.userId, input.turn.rootTaskId])
     if (targets.rows.length !== targetIds.length || targets.rows.some(target => !targetIds.includes(String(target.id)) || String(target.rootTaskId ?? target.id) !== input.turn.rootTaskId || String(target.id) === input.turn.rootTaskId)) { if (wait.consumedAt) throw new Error("wait_consume_outcome_invalid"); continue }
     const graphScope = { userId: input.lease.userId, sessionId: input.lease.sessionId, turnId: input.lease.turnId, rootTaskId: input.turn.rootTaskId, parentTaskId: String(parent.id) }
-    let snapshot = await readDurableWaitSnapshot(input.client, graphScope), currentTargets = targets.rows, dependencyTaskIds: ReadonlySet<string>
+    let snapshot = await readDurableWaitSnapshot(input.client, graphScope), currentTargets = targets.rows, dependencyTaskIds: ReadonlySet<string>, unavailableTaskIds: ReadonlySet<string> | undefined
     try {
       const fresh = await revalidateDurableWaitDependencies(input.client, graphScope, snapshot, currentTargets)
-      snapshot = fresh.snapshot; currentTargets = [...fresh.targets]; dependencyTaskIds = fresh.dependencyTaskIds
+      snapshot = fresh.snapshot; currentTargets = [...fresh.targets]; dependencyTaskIds = fresh.dependencyTaskIds; unavailableTaskIds = fresh.unavailableTaskIds
     } catch { throw new Error("wait_consume_verification_report_invalid") }
     const prior = wait.consumedAt ? await storedOutcome(input.client, graphScope, wait, snapshot, input.turn.rootTaskId, currentTargets, dependencyTaskIds) : null
     if (wait.consumedAt && !prior) throw new Error("wait_consume_outcome_invalid")
-    if (prior) { projections.push(projectDurableWaitOutcome(safeText(wait.id), prior)); continue }
+    if (prior) { projections.push(projectDurableWaitOutcome(safeText(wait.id), prior, unavailableTaskIds)); continue }
     const value = generatedOutcome(wait, currentTargets, snapshot, input.turn.rootTaskId)
     if (!value) continue
     const persisted = encoded(value.value); if (!persisted || persisted.bytes > MAX_OUTCOME_BYTES) continue
     const updated = await input.client.query(`UPDATE "agent_wait_conditions" SET "result" = jsonb_set(COALESCE("result", '{}'::jsonb), '{outcome}', $1::jsonb, true), "consumedAt" = $2, "updatedAt" = $2 WHERE "id" = $3 AND "userId" = $4 AND "sessionId" = $5 AND "turnId" = $6 AND "consumedAt" IS NULL AND EXISTS (SELECT 1 FROM "agent_sessions" AS session WHERE session."id" = "agent_wait_conditions"."sessionId" AND session."status" NOT IN ('aborted', 'archived')) RETURNING "id"`, [persisted.text, input.now, wait.id, input.lease.userId, input.lease.sessionId, input.lease.turnId])
-    if (updated.rowCount === 1) projections.push(projectDurableWaitOutcome(safeText(wait.id), value))
+    if (updated.rowCount === 1) projections.push(projectDurableWaitOutcome(safeText(wait.id), value, unavailableTaskIds))
   }
   return projections
 }

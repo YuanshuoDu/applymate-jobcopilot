@@ -1,3 +1,4 @@
+import { remapTaskGraphVerificationCheckSelectors } from "@jobcopilot/agent-protocol"
 import type { TaskGraphVerificationCheck } from "./task-graph-verification-contract.js"
 import type { TaskGraphVerificationParsedProjection } from "./task-graph-verification-cross-node.js"
 
@@ -20,14 +21,7 @@ export function remapTaskGraphVerificationCheckDependencies(
   check: TaskGraphVerificationCheck,
   mapping: ReadonlyMap<string, string>,
 ): TaskGraphVerificationCheck {
-  if (check.kind === "findings_from_scout_dependency" || check.kind === "findings_cover_scout_candidates_gte") {
-    return { ...check, dependencyNodeKey: mapping.get(check.dependencyNodeKey) ?? check.dependencyNodeKey }
-  }
-  if (check.kind === "findings_from_scout_union" || check.kind === "findings_cover_scout_candidate_union_gte"
-    || check.kind === "findings_cover_each_scout_candidates_gte") {
-    return { ...check, dependencyNodeKeys: check.dependencyNodeKeys.map(key => mapping.get(key) ?? key) }
-  }
-  return check
+  return remapTaskGraphVerificationCheckSelectors(check, mapping) as TaskGraphVerificationCheck
 }
 
 export function evaluateFindingsFromScoutUnion(

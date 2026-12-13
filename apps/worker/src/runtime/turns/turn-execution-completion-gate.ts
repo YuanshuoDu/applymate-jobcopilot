@@ -16,18 +16,17 @@ import { buildTaskGraphFinalSummaryBinding, TASK_GRAPH_FINAL_SUMMARY_BINDING } f
 import { readTaskGraphConfirmedLocationSteer } from "../subagents/task-graph-confirmed-location-steer.js"
 import { resolveTaskGraphConfirmedLocationCompletion } from "./task-graph-confirmed-location-completion.js"
 import { taskGraphCompletionApplicability } from "./task-graph-completion-applicability.js"
+import { readTaskGraphTerminalAnalystReplacement } from "../subagents/task-graph-terminal-analyst-replacement.js"
+import { readTaskGraphTerminalAnalystFreshPlan } from "../subagents/task-graph-terminal-analyst-fresh-plan.js"
 import { makeSteeredScoutReplanHint, STEERED_SCOUT_REPLAN_HINT, type SteeredScoutReplanHint } from "./steered-scout-replan-hint.js"
 import { readTaskGraphRetiredScouts } from "./task-graph-retirement-completion.js"
 import { assertCompletionAllowed, TASK_GRAPH_VERIFICATION_BLOCKER } from "./turn-execution-terminal-decision.js"
 import { taskGraphGateFeedbackText, verifyTaskGraphObjectiveFindingAggregation,
   type TaskGraphGateFeedbackCode as GateFeedbackCode, type TaskGraphGateFeedbackCounts as GateFeedbackCounts,
   type TaskGraphGateFeedbackDetail as GateFeedbackDetail } from "./task-graph-objective-finding-aggregation.js"
-export { assertCompletionAllowed, TASK_GRAPH_VERIFICATION_BLOCKER }
-export { repairReportState }
+export { assertCompletionAllowed, TASK_GRAPH_VERIFICATION_BLOCKER, repairReportState }
 
-export function completionRecoverySnapshot(snapshot: StepContextSnapshot, stepId: string, feedback: string): StepContextSnapshot {
-  return applyCompletionRecovery(snapshot, stepId, feedback)
-}
+export function completionRecoverySnapshot(snapshot: StepContextSnapshot, stepId: string, feedback: string): StepContextSnapshot { return applyCompletionRecovery(snapshot, stepId, feedback) }
 function reportFeedback(node: StoredTaskGraphNode, report: GateReport, nodes: readonly StoredTaskGraphNode[], repairState?: RepairFeedbackState): GateFeedbackDetail[] {
   const nodeIndex = nodes.findIndex(candidate => candidate.taskId === node.taskId)
   if (nodeIndex < 0) return []
@@ -45,24 +44,17 @@ function row(value: unknown): Record<string, unknown> {
   if (typeof parsed === "string") { try { parsed = JSON.parse(parsed) as unknown } catch { return {} } }
   return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {}
 }
-async function hasReconciliationEventHint(client: pg.PoolClient, lease: TurnLease, rootTaskId: string): Promise<boolean> {
+async function hasTerminalEventHint(client: pg.PoolClient, lease: TurnLease, rootTaskId: string, eventType: string,
+  requireRootTaskEvent = false, requireUserSource = false): Promise<boolean> {
   const result = await client.query(`SELECT 1 FROM "agent_events" AS event
     JOIN "agent_sessions" AS session ON session."id" = event."sessionId"
     JOIN "agent_turns" AS turn ON turn."id" = event."turnId" AND turn."sessionId" = event."sessionId"
-    WHERE event."sessionId" = $1 AND event."turnId" = $2 AND event."taskId" = $3 AND event."type" = $4
+    WHERE event."sessionId" = $1 AND event."turnId" = $2
+      ${requireRootTaskEvent ? 'AND event."taskId" = $3' : ""} AND event."type" = $4
       AND turn."rootTaskId" = $3 AND turn."leaseOwnerId" = $5 AND turn."leaseVersion" = $6
-      AND session."userId" = $7 AND turn."userId" = $7 AND to_jsonb(turn)->>'source' = 'user' LIMIT 1`,
-  [lease.sessionId, lease.turnId, rootTaskId, STEERING_RECONCILIATION_EVENT_TYPE, lease.ownerId, lease.leaseVersion, lease.userId])
-  return result.rows.length > 0
-}
-async function hasConfirmedLocationEventHint(client: pg.PoolClient, lease: TurnLease, rootTaskId: string): Promise<boolean> {
-  const result = await client.query(`SELECT 1 FROM "agent_events" AS event
-    JOIN "agent_sessions" AS session ON session."id" = event."sessionId"
-    JOIN "agent_turns" AS turn ON turn."id" = event."turnId" AND turn."sessionId" = event."sessionId"
-    WHERE event."sessionId" = $1 AND event."turnId" = $2 AND event."type" = $4
-      AND turn."rootTaskId" = $3 AND turn."leaseOwnerId" = $5 AND turn."leaseVersion" = $6
-      AND session."userId" = $7 AND turn."userId" = $7 LIMIT 1`,
-  [lease.sessionId, lease.turnId, rootTaskId, OBJECTIVE_LOCATION_STEER_ACCEPTED_EVENT_TYPE, lease.ownerId, lease.leaseVersion, lease.userId])
+      AND session."userId" = $7 AND turn."userId" = $7
+      ${requireUserSource ? "AND to_jsonb(turn)->>'source' = 'user'" : ""} LIMIT 1`,
+  [lease.sessionId, lease.turnId, rootTaskId, eventType, lease.ownerId, lease.leaseVersion, lease.userId])
   return result.rows.length > 0
 }
 async function readPersistedTurnInput(client: pg.PoolClient, lease: TurnLease, rootTaskId: string): Promise<{ found: boolean; input?: unknown }> {
@@ -75,8 +67,7 @@ async function readPersistedTurnInput(client: pg.PoolClient, lease: TurnLease, r
 }
 /** Rechecks durable reports against the current immutable graph inside the caller's transaction. */
 export async function checkTaskGraphTerminalVerification(client: pg.PoolClient, lease: TurnLease, rootTaskId: string, nativeVerificationPassed = false, requireTaskGraph = false, terminalAdmission?: SessionTerminalAdmission): Promise<Awaited<ReturnType<NonNullable<TurnExecutionOptions["completionGate"]>>>> {
-  let graphRevision: number | null = null
-  let denialCheckpoint: TaskGraphDenialCheckpoint | null = null
+  let graphRevision: number | null = null, denialCheckpoint: TaskGraphDenialCheckpoint | null = null
   const deny = (code?: GateFeedbackCode, details: readonly GateFeedbackDetail[] = [], counts?: GateFeedbackCounts, scoutHint?: SteeredScoutReplanHint) => {
     const decision = { ok: false as const, blocker: TASK_GRAPH_VERIFICATION_BLOCKER, feedback: taskGraphGateFeedbackText(code, details, counts) }
     if (graphRevision !== null) Object.defineProperty(decision, TASK_GRAPH_RECOVERY_REVISION, { value: graphRevision, enumerable: true })
@@ -85,12 +76,12 @@ export async function checkTaskGraphTerminalVerification(client: pg.PoolClient, 
     return decision
   }
   const scope: GraphIdentityScope = { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId, parentTaskId: rootTaskId }
+  const reconciliationScope = { ...scope, turnLeaseOwner: lease.ownerId, turnLeaseVersion: lease.leaseVersion, parentLeaseOwner: lease.ownerId, parentAttemptCount: 1 }
   try {
     let reconciliationState: SteeringReconciliationState | null = null
-    const hasRevisionHint = await hasReconciliationEventHint(client, lease, rootTaskId)
-    const hasLocationHint = await hasConfirmedLocationEventHint(client, lease, rootTaskId)
+    const hasRevisionHint = await hasTerminalEventHint(client, lease, rootTaskId, STEERING_RECONCILIATION_EVENT_TYPE, true, true)
+    const hasLocationHint = await hasTerminalEventHint(client, lease, rootTaskId, OBJECTIVE_LOCATION_STEER_ACCEPTED_EVENT_TYPE)
     if (hasRevisionHint || hasLocationHint) {
-      const reconciliationScope = { ...scope, turnLeaseOwner: lease.ownerId, turnLeaseVersion: lease.leaseVersion, parentLeaseOwner: lease.ownerId, parentAttemptCount: 1 }
       reconciliationState = terminalAdmission ? await readSteeringReconciliationStateForTerminal(client, reconciliationScope, terminalAdmission) : await readSteeringReconciliationState(client, reconciliationScope)
       if (reconciliationState.unresolvedInputs.length) return { ok: false, blocker: STEERING_RECONCILIATION_BLOCKER, feedback: STEERING_RECONCILIATION_FEEDBACK }
     }
@@ -115,18 +106,30 @@ export async function checkTaskGraphTerminalVerification(client: pg.PoolClient, 
       && (!loaded.item || reconciliationState?.currentRevision !== loaded.item.revision)) return deny("result_applicability")
     if (requireTaskGraph && loaded.snapshot.nodes.length === 0) return deny()
     graphRevision = loaded.item && Number.isSafeInteger(loaded.item.revision) && loaded.item.revision >= 1 ? loaded.item.revision : null
+    const needsReplacement = Boolean(loaded.state?.unavailableResultNodeKeys?.size)
+    const readback = needsReplacement && reconciliationState && confirmedLocation?.kind === "confirmed"
+      ? await readTaskGraphTerminalAnalystReplacement(client, { scope: reconciliationScope, loaded, reconciliation: reconciliationState })
+      : undefined
+    const freshPlanRead = needsReplacement && reconciliationState && latestUserRevision && !hasLocationHint
+      ? await readTaskGraphTerminalAnalystFreshPlan(client, { scope: reconciliationScope, loaded, reconciliation: reconciliationState }) : undefined
+    if (needsReplacement && readback?.kind !== "verified" && freshPlanRead?.kind !== "verified") return deny("result_applicability")
+    const replacement = readback?.kind === "verified" ? readback.proof : undefined, freshPlan = freshPlanRead?.kind === "verified" ? freshPlanRead : undefined
+    const freshHistory = freshPlan?.historicalNodeIndices ?? new Set<number>()
     denialCheckpoint = buildTaskGraphDenialCheckpoint(loaded, rootTaskId)
     const { nodes } = loaded.snapshot, reports = new Map<string, GateReport>(), resolvedRepairTaskIds = new Set<string>()
+    const activeNodes = replacement ? nodes.filter((_node, index) =>
+      index !== replacement.original.nodeIndex && index !== replacement.repair.nodeIndex)
+      : freshPlan ? nodes.filter((_node, index) => !freshHistory.has(index)) : nodes
     const resolvedTargetCriteria = new Map<string, ReadonlySet<string>>()
     const retiredScouts = latestUserRevision ? await readTaskGraphRetiredScouts(client, scope, loaded, reconciliationState!) : new Map()
     const retiredNodeKeys = new Set(retiredScouts.keys())
-    for (const node of nodes) {
+    for (const node of activeNodes) {
       if (retiredNodeKeys.has(node.key)) continue
       if (node.verificationDisposition === "legacy_unverified" && !(nativeVerificationPassed && node.nativeDelegation)) return deny("legacy_unverified")
       if (node.verificationDisposition !== "typed") continue
       const task = loaded.tasks.get(node.taskId), report = gateReport(node, task?.result, task?.role ?? "")
       if (!task || task.role !== node.verification?.role || !report) {
-        const target = node.repairOf ? nodes.find(candidate => candidate.key === node.repairOf?.nodeKey) : undefined
+        const target = node.repairOf ? activeNodes.find(candidate => candidate.key === node.repairOf?.nodeKey) : undefined
         const targetTask = target ? loaded.tasks.get(target.taskId) : undefined
         const targetReport = target && targetTask ? gateReport(target, targetTask.result, targetTask.role ?? "") : null
         const repairState = node.repairOf ? repairReportState(task) : undefined
@@ -137,12 +140,12 @@ export async function checkTaskGraphTerminalVerification(client: pg.PoolClient, 
       if (report.status === "passed" ? task.status !== "completed" || task.failureReason !== null
         : task.status !== "failed" || task.failureReason !== "task_graph_verification_" + report.status) return deny("verification_report", reportFeedback(node, report, nodes))
     }
-    for (const target of nodes.filter(node => node.verificationDisposition === "typed" && !node.repairOf)) {
+    for (const target of activeNodes.filter(node => node.verificationDisposition === "typed" && !node.repairOf)) {
       if (retiredNodeKeys.has(target.key)) continue
       const original = reports.get(target.taskId)!
       if (original.status === "passed") continue
       const counts = new Map<string, number>(), repairDetails: GateFeedbackDetail[] = []
-      for (const repair of nodes.filter(node => node.repairOf?.graphRootTaskId === rootTaskId && node.repairOf.taskId === target.taskId && node.repairOf.nodeKey === target.key)) {
+      for (const repair of activeNodes.filter(node => node.repairOf?.graphRootTaskId === rootTaskId && node.repairOf.taskId === target.taskId && node.repairOf.nodeKey === target.key)) {
         const task = loaded.tasks.get(repair.taskId), report = reports.get(repair.taskId), stored = row(task?.result), hasReceipt = Object.hasOwn(stored, "taskGraphRepairReceipt")
         if (!task || !report || !repairIds(repair, task.result, target, report) || report.status !== "passed" || task.status !== "completed" || task.failureReason !== null) {
           const repairState = !report ? repairReportState(task) : hasReceipt ? "invalid_receipt" : task?.status === "completed" ? "missing_receipt" : task ? repairStatusFeedback(task.status) : "missing"
@@ -167,8 +170,8 @@ export async function checkTaskGraphTerminalVerification(client: pg.PoolClient, 
         resolvedTargetCriteria.set(target.taskId, new Set(original.unresolved))
       }
     }
-    for (const repair of nodes.filter(node => node.repairOf)) {
-      const target = nodes.find(node => node.key === repair.repairOf?.nodeKey), report = reports.get(repair.taskId), task = loaded.tasks.get(repair.taskId)
+    for (const repair of activeNodes.filter(node => node.repairOf)) {
+      const target = activeNodes.find(node => node.key === repair.repairOf?.nodeKey), report = reports.get(repair.taskId), task = loaded.tasks.get(repair.taskId)
       if (!target || target.taskId !== repair.repairOf?.taskId || repair.repairOf?.graphRootTaskId !== rootTaskId || !task || !report) return deny("repair_receipt", report ? reportFeedback(repair, report, nodes) : [])
       const hasReceipt = Object.hasOwn(row(task.result), "taskGraphRepairReceipt")
       if (task.status === "failed" && report.status !== "passed" && !hasReceipt && (task.failureReason === "task_graph_verification_" + report.status || report.reasonCode === "repair_target_unresolved" && task.failureReason === "task_graph_repair_target_unresolved")) {
@@ -182,7 +185,7 @@ export async function checkTaskGraphTerminalVerification(client: pg.PoolClient, 
       }
     }
     const verifiedCompletedTaskIds = projectVerifiedCompletedTaskIds(reports, loaded.tasks)
-    let historicalNodeIndices: ReadonlySet<number> = new Set()
+    let historicalNodeIndices: ReadonlySet<number> = freshHistory
     if (confirmedLocation?.kind === "confirmed") {
       const persisted = await readPersistedTurnInput(client, lease, rootTaskId)
       if (!persisted.found) return deny("result_applicability")
@@ -196,7 +199,7 @@ export async function checkTaskGraphTerminalVerification(client: pg.PoolClient, 
     }
     if (latestUserRevision && confirmedLocation?.kind !== "confirmed") {
       const applicability = taskGraphCompletionApplicability(loaded, latestUserRevision, reconciliationState!.currentRevision,
-        verifiedCompletedTaskIds, undefined, retiredNodeKeys)
+        verifiedCompletedTaskIds, undefined, retiredNodeKeys, freshHistory)
       if (applicability.kind === "replan") {
         const scoutHint = requireTaskGraph && applicability.scoutForMissingAnalyst
           && latestUserRevision.inputThroughSequence === reconciliationState?.lastReconciledInputThroughSequence
@@ -213,6 +216,12 @@ export async function checkTaskGraphTerminalVerification(client: pg.PoolClient, 
     if (findingAggregation.status === "invalid") return deny()
     if (findingAggregation.status === "shortfall") return deny("finding_count_shortfall", [], findingAggregation)
     const binding = buildTaskGraphFinalSummaryBinding(loaded, historicalNodeIndices, resolvedRepairTaskIds, retiredScouts)
+    const historicalOriginal = replacement && binding?.members?.[replacement.original.nodeIndex]
+    if (replacement && (!historicalOriginal || !("historicalRepair" in historicalOriginal)
+      || historicalOriginal.historicalRepair !== replacement)) return deny("result_applicability")
+    const freshOriginal = freshPlan && binding?.members?.[freshPlan.proof.original.nodeIndex]
+    if (freshPlan && (!freshOriginal || !("historicalFreshPlan" in freshOriginal)
+      || freshOriginal.historicalFreshPlan !== freshPlan.proof)) return deny("result_applicability")
     if (!binding && retiredScouts.size > 0) return deny("result_applicability")
     return binding ? { ok: true, [TASK_GRAPH_FINAL_SUMMARY_BINDING]: binding } : { ok: true }
   } catch { graphRevision = null; denialCheckpoint = null; return deny() }

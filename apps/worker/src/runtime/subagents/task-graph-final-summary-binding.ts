@@ -10,6 +10,8 @@ import { hasSelectedJobBatchMembers, readBoundSelectedJobBatchFinalOutcome } fro
 import type { SelectedJobBatchFinalOutcome } from "./selected-job-batch-final-outcome.js"
 import { buildFinalExecutionFailureOutcomes, readFinalExecutionFailureOutcomes } from "./task-graph-final-failure-outcomes.js"
 import type { TaskGraphExecutionFailureCategory } from "./task-graph-failure-category.js"
+import { taskGraphTerminalAnalystReplacement, type TaskGraphTerminalAnalystReplacement } from "./task-graph-terminal-analyst-replacement.js"
+import { taskGraphTerminalAnalystFreshPlan } from "./task-graph-terminal-analyst-fresh-plan.js"
 
 export const TASK_GRAPH_FINAL_SUMMARY_BINDING: unique symbol = Symbol("task_graph_final_summary_binding")
 
@@ -32,6 +34,8 @@ export type TaskGraphRetiredScoutProof = Readonly<{
 }>
 export type TaskGraphFinalSummaryMember = TaskGraphFinalSummaryMemberBase & (
   | Readonly<{ kind: "business" | "internal_control" | "historical" }>
+  | Readonly<{ kind: "historical"; historicalRepair: TaskGraphTerminalAnalystReplacement }>
+  | Readonly<{ kind: "historical"; historicalFreshPlan: import("./task-graph-terminal-analyst-fresh-plan.js").TaskGraphTerminalAnalystFreshPlanProof }>
   | Readonly<{ kind: "retired"; retirement: Omit<TaskGraphRetiredScoutProof, "nodeKey" | "taskId"> }>
 )
 type CurrentTaskGraphFinalSummaryMember = TaskGraphFinalSummaryMemberBase & Readonly<{ kind: "business" | "internal_control" }>
@@ -59,6 +63,14 @@ export function buildTaskGraphFinalSummaryBinding(
   const resolvedRepairTaskIds = thirdArgumentIsRetirementMap ? undefined : resolvedRepairTaskIdsOrRetiredScouts as ReadonlySet<string> | undefined
   const retirementSelection = thirdArgumentIsRetirementMap ? resolvedRepairTaskIdsOrRetiredScouts : retiredScouts
   const selectedHistory = selectedIndices(historicalNodeIndices)
+  const replacement = taskGraphTerminalAnalystReplacement(loaded)
+  const freshPlan = taskGraphTerminalAnalystFreshPlan(loaded)
+  const freshHistory = freshPlan ? [freshPlan.positions.originalNodeIndex, freshPlan.positions.repairNodeIndex,
+    ...freshPlan.positions.scoutRemap.map(pair => pair.originalNodeIndex)] : []
+  if (replacement && (!selectedHistory.includes(replacement.original.nodeIndex) || !selectedHistory.includes(replacement.repair.nodeIndex)
+    || selectedHistory.includes(replacement.replacement.nodeIndex))) throw new Error("task_graph_final_summary_historical_selection_invalid")
+  if (freshPlan && (freshHistory.some(index => !selectedHistory.includes(index))
+    || selectedHistory.includes(freshPlan.positions.replacementNodeIndex))) throw new Error("task_graph_final_summary_historical_selection_invalid")
   const selectedRetirements = selectedRetiredScouts(retirementSelection)
   if (!loaded.item) {
     if (selectedHistory.length > 0) throw new Error("task_graph_final_summary_historical_selection_invalid")
@@ -74,7 +86,6 @@ export function buildTaskGraphFinalSummaryBinding(
   if (selectedRetirements.some(proof => !loaded.snapshot!.nodes.some(node => node.key === proof.nodeKey))) {
     throw new Error("task_graph_final_summary_retired_selection_invalid")
   }
-
   const seenTasks = new Set<string>()
   const memberByKey = new Map(selectedRetirements.map(proof => [proof.nodeKey, proof] as const))
   const members = loaded.snapshot.nodes.map((snapshotNode, nodeIndex): TaskGraphFinalSummaryMember => {
@@ -99,14 +110,19 @@ export function buildTaskGraphFinalSummaryBinding(
   for (const nodeIndex of selectedHistory) {
     const member = members[nodeIndex]
     const task = member && loaded.tasks.get(member.taskId)
-    if (!member || !task || !isHistoricalScoutAnalyst(member, task)) {
+    if (!member || !task || nodeIndex !== replacement?.original.nodeIndex && !freshHistory.includes(nodeIndex)
+      && !isHistoricalScoutAnalyst(member, task)) {
       throw new Error("task_graph_final_summary_historical_selection_invalid")
     }
   }
   if (selectedRetirements.some(proof => selectedHistory.includes(members.find(member => member.nodeKey === proof.nodeKey)?.nodeIndex ?? -1))) {
     throw new Error("task_graph_final_summary_retired_selection_invalid")
   }
-  const boundMembers = members.map(member => selectedHistory.includes(member.nodeIndex) ? { ...member, kind: "historical" as const } : member)
+  const boundMembers = members.map(member => member.nodeIndex === replacement?.original.nodeIndex
+    ? { ...member, kind: "historical" as const, historicalRepair: replacement }
+    : member.nodeIndex === freshPlan?.positions.originalNodeIndex
+      ? { ...member, kind: "historical" as const, historicalFreshPlan: freshPlan }
+    : selectedHistory.includes(member.nodeIndex) ? { ...member, kind: "historical" as const } : member)
   if (selectedHistory.length > 0 && !boundMembers.some(member => member.kind === "business")) {
     throw new Error("task_graph_final_summary_historical_selection_invalid")
   }
@@ -161,13 +177,11 @@ function nonEmpty(value: unknown): value is string { return typeof value === "st
 function isNativeVerificationControl(role: string, taskType: string): boolean {
   return role === "auditor" && taskType === "native_verification"
 }
-
 function persistedStructuredResult(value: unknown): Readonly<{ present: boolean; value?: unknown }> {
   const envelope = jsonRecord(value)
   if (!envelope || !Object.hasOwn(envelope, "structuredResult")) return { present: false }
   return { present: true, value: envelope.structuredResult }
 }
-
 function selectedIndices(value?: ReadonlySet<number>): number[] {
   if (value === undefined) return []
   try {
@@ -181,7 +195,6 @@ function selectedIndices(value?: ReadonlySet<number>): number[] {
     return indices
   } catch { throw new Error("task_graph_final_summary_historical_selection_invalid") }
 }
-
 function selectedRetiredScouts(value?: ReadonlyMap<string, TaskGraphRetiredScoutProof>): TaskGraphRetiredScoutProof[] {
   if (value === undefined) return []
   try {

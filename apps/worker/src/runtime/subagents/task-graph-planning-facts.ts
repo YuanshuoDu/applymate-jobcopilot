@@ -22,6 +22,7 @@ export type TaskGraphScoutOverlap = Readonly<{
 
 /** Projects bounded aggregate counts and Scout overlap from the already loaded current graph. */
 export function buildTaskGraphPlanningFacts(loaded: LoadedGraph): TaskGraphPlanningFacts | null {
+  if (loaded.state?.unavailableResultNodeKeys?.size) return null
   const binding = buildTaskGraphFinalSummaryBinding(loaded)
   if (!binding) return null
   const counts = binding.summary.counts

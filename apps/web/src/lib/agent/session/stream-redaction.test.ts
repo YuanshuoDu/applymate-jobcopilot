@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest"
-import { TASK_GRAPH_SCHEMA_VERSION } from "@jobcopilot/agent-protocol"
+import { TASK_GRAPH_SCHEMA_VERSION, TASK_GRAPH_FINAL_ANALYST_REPLACEMENT_STORAGE_SCHEMA } from "@jobcopilot/agent-protocol"
 import { projectFinalAnswerContent } from "./final-answer-evidence-projection"
 import { canonicalTaskGraphSourceKey } from "./final-task-graph-source-detail"
-import { TASK_GRAPH_SOURCES_SCHEMA_VERSION, TASK_GRAPH_SOURCES_SCHEMA_VERSION_V4 } from "./final-task-graph-source-manifest"
+import { TASK_GRAPH_SOURCES_SCHEMA_VERSION, TASK_GRAPH_SOURCES_SCHEMA_VERSION_V2, TASK_GRAPH_SOURCES_SCHEMA_VERSION_V4,
+  TASK_GRAPH_SOURCES_SCHEMA_VERSION_V6 } from "./final-task-graph-source-manifest"
 
 import { isPrivateNativeVerificationEventType, redactStreamEventPayload, redactStreamString, redactStreamValue } from "./stream-redaction"
 
@@ -381,6 +382,40 @@ describe("agent stream redaction", () => {
     const projected = redactStreamEventPayload("item.completed", payload, { ...identity, itemId: "final-item" })
     expect(projected).toEqual({ itemId: "final-item", status: "completed", content: { text: "Safe answer", taskGraphSources: manifest } })
     expect(JSON.stringify(projected)).not.toMatch(/PRIVATE_ARTIFACT_ID|contentHash|sourceDigest|jobId|taskId/)
+  })
+
+  it("streams current source selectors and leaves the private replacement proof in storage", () => {
+    const source = { sourceKey: canonicalTaskGraphSourceKey("final-item", 4, 2), nodeIndex: 2,
+      role: "analyst", taskStatus: "completed", resultState: "valid", roleResultStatus: "completed" }
+    const publicManifest = { schemaVersion: TASK_GRAPH_SOURCES_SCHEMA_VERSION_V2, graphRevision: 4, historicalNodeIndices: [0, 1], sources: [source] }
+    const stored = { ...publicManifest, schemaVersion: TASK_GRAPH_FINAL_ANALYST_REPLACEMENT_STORAGE_SCHEMA, retiredNodeIndices: [],
+      analystReplacement: { originalNodeIndex: 0, repairNodeIndex: 1, replacementNodeIndex: 2, proof: "e".repeat(64) } }
+    const payload = { itemId: "final-item", status: "completed", content: { text: "Safe answer", final: { response: "Safe answer" }, taskGraphSources: stored } }
+    expect(redactStreamEventPayload("item.completed", payload, { ...identity, itemId: "final-item" })).toEqual({
+      itemId: "final-item", status: "completed", content: { text: "Safe answer", taskGraphSources: publicManifest },
+    })
+    expect(JSON.stringify(redactStreamEventPayload("item.completed", payload, identity))).not.toContain(stored.analystReplacement.proof)
+  })
+
+  it("streams only the V6 fresh-plan public source list and drops its private remap proof", () => {
+    const sources = [4, 5, 6].map((nodeIndex, index) => ({ sourceKey: canonicalTaskGraphSourceKey("final-item", 4, nodeIndex),
+      nodeIndex, role: index === 2 ? "analyst" : "scout", taskStatus: "completed", resultState: "valid", roleResultStatus: "completed" }))
+    const publicManifest = { schemaVersion: TASK_GRAPH_SOURCES_SCHEMA_VERSION_V2, graphRevision: 4, historicalNodeIndices: [0, 1, 2, 3], sources }
+    const analystReplacement = { originalNodeIndex: 2, repairNodeIndex: 3, replacementNodeIndex: 6,
+      scoutRemap: [{ originalNodeIndex: 0, freshNodeIndex: 4 }, { originalNodeIndex: 1, freshNodeIndex: 5 }],
+      admissionDigest: "a".repeat(64), proof: "b".repeat(64) }
+    const stored = { ...publicManifest, retiredNodeIndices: [], schemaVersion: TASK_GRAPH_SOURCES_SCHEMA_VERSION_V6, analystReplacement }
+    const payload = { itemId: "final-item", status: "completed", content: { text: "Safe answer",
+      final: { response: "Safe answer" }, taskGraphSources: stored } }
+    const projected = redactStreamEventPayload("item.completed", payload, { ...identity, itemId: "final-item" })
+    expect(projected).toEqual({ itemId: "final-item", status: "completed",
+      content: { text: "Safe answer", taskGraphSources: publicManifest } })
+    expect(JSON.stringify(projected)).not.toMatch(/analystReplacement|scoutRemap|admissionDigest|proof|freshNodeIndex|originalNodeIndex|a{64}|b{64}/)
+
+    const malformed = redactStreamEventPayload("item.completed", { ...payload, content: {
+      ...payload.content, taskGraphSources: { ...stored, analystReplacement: { ...analystReplacement, admissionDigest: "bad" } },
+    } }, { ...identity, itemId: "final-item" })
+    expect(malformed).toEqual({ itemId: "final-item", status: "completed", content: { text: "Safe answer" } })
   })
 
   it("redacts nested credential, resume, and raw payload keys", () => {

@@ -18,7 +18,12 @@ export type TaskGraphNodeProposal = Readonly<{
 }>
 export type TaskGraphProposal = Readonly<{ expectedRevision: number; nodes: readonly TaskGraphNodeProposal[] }>
 export type TaskGraphNode = TaskGraphNodeProposal & Readonly<{ depth: number; status: TaskGraphNodeStatus; taskId?: string; failureReason?: string; verificationDisposition?: TaskGraphVerificationDisposition }>
-export type TaskGraphState = Readonly<{ revision: number; nodes: readonly TaskGraphNode[]; appliedEvents: readonly TaskGraphEvent[]; repairSatisfiedNodeKeys?: readonly string[]; repairPendingNodeKeys?: readonly string[] }>
+export type TaskGraphState = Readonly<{
+  revision: number; nodes: readonly TaskGraphNode[]; appliedEvents: readonly TaskGraphEvent[]
+  repairSatisfiedNodeKeys?: readonly string[]; repairPendingNodeKeys?: readonly string[]
+  /** Transaction-derived result exclusions. Stored node statuses and receipts stay authoritative history. */
+  unavailableResultNodeKeys?: ReadonlySet<string>
+}>
 export type TaskGraphValidationOptions = Readonly<{ registeredTemplateIds: ReadonlySet<string>; maxNodes: number; maxDepth: number }>
 /** Generic proposal limits stay separate from the larger persisted scheduled graph limit. */
 export const TASK_GRAPH_LIMITS = {
@@ -163,20 +168,21 @@ function validateTaskGraphProposalWithinLimit(
 export function appendTaskGraphProposal(state: TaskGraphState, value: unknown, options: TaskGraphValidationOptions): TaskGraphAppendResult {
   const validation = validateTaskGraphProposal(value, state, options)
   if (!validation.ok) return validation
-  return { ok: true, state: { revision: state.revision + 1, nodes: [...state.nodes, ...validation.addedNodes], appliedEvents: state.appliedEvents, repairSatisfiedNodeKeys: state.repairSatisfiedNodeKeys, repairPendingNodeKeys: state.repairPendingNodeKeys }, addedNodes: validation.addedNodes }
+  return { ok: true, state: { revision: state.revision + 1, nodes: [...state.nodes, ...validation.addedNodes], appliedEvents: state.appliedEvents, repairSatisfiedNodeKeys: state.repairSatisfiedNodeKeys, repairPendingNodeKeys: state.repairPendingNodeKeys,
+    ...(state.unavailableResultNodeKeys ? { unavailableResultNodeKeys: state.unavailableResultNodeKeys } : {}) }, addedNodes: validation.addedNodes }
 }
 
 /** Appends the bounded server-owned suffix after a scheduled Gate, up to the persisted graph ceiling. */
 const appendScheduledPostGate = createScheduledPostGateTaskGraphAppender(validateTaskGraphProposalWithinLimit, TASK_GRAPH_LIMITS)
 export function appendScheduledPostGateTaskGraphProposal(state: TaskGraphState, value: unknown, options: TaskGraphValidationOptions): TaskGraphAppendResult { return appendScheduledPostGate(state, value, options) }
 
-function blockedByDependency(node: TaskGraphNode, byKey: ReadonlyMap<string, TaskGraphNode>, memo: Map<string, boolean>, repaired: ReadonlySet<string>, pending: ReadonlySet<string>): boolean {
+function blockedByDependency(node: TaskGraphNode, byKey: ReadonlyMap<string, TaskGraphNode>, memo: Map<string, boolean>, repaired: ReadonlySet<string>, pending: ReadonlySet<string>, unavailable?: ReadonlySet<string>): boolean {
   const known = memo.get(node.key)
   if (known !== undefined) return known
-  const blocked = node.dependsOn.some(key => {
+  const blocked = unavailable?.has(node.key) === true || node.dependsOn.some(key => {
     const dependency = byKey.get(key)
     return !dependency || ((isTaskGraphBlocking(dependency.status) && !repaired.has(key) && !pending.has(key))
-      || blockedByDependency(dependency, byKey, memo, repaired, pending))
+      || blockedByDependency(dependency, byKey, memo, repaired, pending, unavailable))
   })
   memo.set(node.key, blocked); return blocked
 }
@@ -185,7 +191,7 @@ export function deriveTaskGraphReadModel(state: TaskGraphState): readonly TaskGr
   return state.nodes.map(node => {
     let readiness: TaskGraphReadiness
     if (node.status === "queued" || node.status === "waiting") {
-      if (blockedByDependency(node, byKey, blocked, repaired, pending)) readiness = "blocked_dependency"
+      if (blockedByDependency(node, byKey, blocked, repaired, pending, state.unavailableResultNodeKeys)) readiness = "blocked_dependency"
       else readiness = node.dependsOn.every(key => byKey.get(key)?.status === "completed" || repaired.has(key)) ? "ready" : "waiting_for_dependencies"
     }
     else readiness = isTaskGraphTerminal(node.status) ? "terminal" : "active"
@@ -232,11 +238,12 @@ export function reduceTaskGraphEvent(state: TaskGraphState, value: unknown): Tas
   }
   if (event.type === "task.started" || event.type === "task.queued" || event.type === "task.gate_choice_resumed") {
     const byKey = new Map<string, TaskGraphNode>(state.nodes.map(item => [item.key, item] as const)), repaired = new Set(state.repairSatisfiedNodeKeys ?? []), pending = new Set(state.repairPendingNodeKeys ?? [])
-    if (blockedByDependency(node, byKey, new Map(), repaired, pending)) return fail("blocked_dependency", "event.nodeKey", "A blocking dependency prevents this node from becoming ready")
+    if (blockedByDependency(node, byKey, new Map(), repaired, pending, state.unavailableResultNodeKeys)) return fail("blocked_dependency", "event.nodeKey", "A blocking dependency prevents this node from becoming ready")
     if (!node.dependsOn.every(key => byKey.get(key)?.status === "completed" || repaired.has(key))) return fail("dependencies_incomplete", "event.nodeKey", "All dependencies must be completed before a node can be queued or started")
   }
   const updated = state.nodes.map(item => item.key !== node.key ? item : {
     ...item, status: taskGraphNextStatus(event.type), ...(event.type === "task.failed" ? { failureReason: event.failureReason } : {}),
   })
-  return { ok: true, state: { revision: state.revision + 1, nodes: updated, appliedEvents: [...state.appliedEvents, event], repairSatisfiedNodeKeys: state.repairSatisfiedNodeKeys, repairPendingNodeKeys: state.repairPendingNodeKeys }, duplicate: false }
+  return { ok: true, state: { revision: state.revision + 1, nodes: updated, appliedEvents: [...state.appliedEvents, event], repairSatisfiedNodeKeys: state.repairSatisfiedNodeKeys, repairPendingNodeKeys: state.repairPendingNodeKeys,
+    ...(state.unavailableResultNodeKeys ? { unavailableResultNodeKeys: state.unavailableResultNodeKeys } : {}) }, duplicate: false }
 }
