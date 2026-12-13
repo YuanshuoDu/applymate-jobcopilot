@@ -78,6 +78,49 @@ describe("Root budget loop Step seam", () => {
       .rejects.toThrow("root_budget_terminal_store_unavailable")
   })
 
+  it("rejects a renewal before creating a queued Root wake candidate", async () => {
+    vi.stubEnv(ROOT_CHILD_STEP_BUDGET_ENABLED_ENV, "true")
+    const order: string[] = [], identity = { kind: "turn", userId: "user-1", sessionId: "session-1", turnId: "turn-1",
+      taskId: "root-1", rootTaskId: "root-1", ownerId: "worker-1", leaseVersion: 1 }
+    const startRootTerminalEvaluation = vi.fn(async (input: { locationRenewal?: true }) => {
+      order.push("terminal-read")
+      expect(input.locationRenewal).toBe(true)
+      return { kind: "not_applicable" as const }
+    })
+    const startRootStepOrWait = vi.fn(async () => { order.push("wake-read"); return { kind: "wake_candidate_required" as const, waitId: "wait-1" } })
+    const startRootBudgetWakeCandidate = vi.fn(async () => { order.push("candidate-write"); throw new Error("must not create candidate") })
+    const options = { identity, store: { startRootTerminalEvaluation, startRootStepOrWait, startRootBudgetWakeCandidate } }
+    const intent = { stepId: "step-1", ordinal: 1, attempt: 1, inputThroughSequence: 0n, consumedInputIds: [],
+      modelProfileSnapshot: {}, now: new Date("2026-01-01T00:00:00.000Z") }
+
+    await expect(startRootBudgetLoopStep(options as never, { currentCausationId: () => null } as never, intent, true))
+      .rejects.toMatchObject({ code: "persistence_conflict" })
+
+    expect(order).toEqual(["terminal-read", "wake-read"])
+    expect(startRootTerminalEvaluation).toHaveBeenCalledOnce()
+    expect(startRootStepOrWait).toHaveBeenCalledOnce()
+    expect(startRootBudgetWakeCandidate).not.toHaveBeenCalled()
+  })
+
+  it("keeps the normal no-renewal root step path unchanged", async () => {
+    vi.stubEnv(ROOT_CHILD_STEP_BUDGET_ENABLED_ENV, "true")
+    const startRootTerminalEvaluation = vi.fn(async (input: { locationRenewal?: true }) => {
+      expect(input.locationRenewal).toBeUndefined()
+      return { kind: "not_applicable" as const }
+    })
+    const step = { id: "turn:turn-1:step:1", ordinal: 1 }
+    const startRootStepOrWait = vi.fn(async () => ({ kind: "started" as const, step, remainingTurnSteps: 2 }))
+    const options = { identity: { kind: "turn", taskId: "root-1", rootTaskId: "root-1" }, store: { startRootTerminalEvaluation, startRootStepOrWait } }
+
+    await expect(startRootBudgetLoopStep(options as never, { currentCausationId: () => null } as never,
+      { stepId: step.id, ordinal: 1, attempt: 1, inputThroughSequence: 0n, consumedInputIds: [], modelProfileSnapshot: {}, now: new Date() }))
+      .resolves.toMatchObject({ kind: "started", step })
+
+    expect(startRootTerminalEvaluation).toHaveBeenCalledOnce()
+    expect(Object.hasOwn(startRootTerminalEvaluation.mock.calls[0]?.[0] ?? {}, "locationRenewal")).toBe(false)
+    expect(startRootStepOrWait).toHaveBeenCalledOnce()
+  })
+
   it("binds the candidate before replaying start, persists its agenda before model admission", async () => {
     trace.order.length = 0
     const identity = { kind: "turn", userId: "user-1", sessionId: "session-1", turnId: "turn-1", taskId: "root-1", rootTaskId: "root-1", ownerId: "worker-1", leaseVersion: 1,
