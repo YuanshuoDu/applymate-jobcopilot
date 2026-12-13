@@ -1142,11 +1142,12 @@ describe("createGraphTasks", () => {
   })
 
   it.each([
-    ["without dependent descendants", false],
-    ["with direct and transitive descendants", true],
-  ] as const)("reloads paired retry positions so the model can drop only exhausted work and schedule independent work (%s)", async (_scenario, hasRepairDependents) => {
+    ["without dependent descendants", false, false],
+    ["with direct and transitive descendants", true, false],
+    ["after the same exhausted repair is reworded in another Root Step", false, true],
+  ] as const)("reloads paired retry positions so the model can drop only exhausted work and schedule independent work (%s)", async (_scenario, hasRepairDependents, repeatExhaustedRepair) => {
     const fixture = repairFixture({ priorRepairStatus: "failed", priorFailedRepairCount: 2, consumedInputResult: "no-match",
-      mixedBatch: true, repairLast: true, dependentRepairChain: hasRepairDependents })
+      mixedBatch: !repeatExhaustedRepair, repairLast: true, dependentRepairChain: !repeatExhaustedRepair && hasRepairDependents })
     const persisted = new Map<string, { id: string; stepId: string | null; type: string; status: string; content: unknown; revision: number }>()
     const persistedEvents: Array<{ id: string; type: string; itemId: string | null; correlationId: string; causationId: string | null; idempotencyKey: string; payload: unknown }> = []
     const createdStates: TaskGraphState[] = []
@@ -1226,9 +1227,10 @@ describe("createGraphTasks", () => {
     expect(denied.wait).toBeNull()
     expect(append).toHaveBeenCalledTimes(1)
     expect(creatorInputs[0]?.proposal).toBe(portInputs[0]?.proposal)
-    expect(creatorInputs[0]?.proposal.nodes.map(node => node.key)).toEqual(hasRepairDependents
-      ? ["ordinary-next", "repair-next", "repair-dependent-next", "repair-downstream-next"]
-      : ["ordinary-next", "repair-next"])
+    expect(creatorInputs[0]?.proposal.nodes.map(node => node.key)).toEqual(repeatExhaustedRepair
+      ? ["repair-next"]
+      : hasRepairDependents ? ["ordinary-next", "repair-next", "repair-dependent-next", "repair-downstream-next"]
+        : ["ordinary-next", "repair-next"])
     if (hasRepairDependents) {
       expect(creatorInputs[0]?.proposal.nodes[2]?.dependsOn).toEqual(["repair-next"])
       expect(creatorInputs[0]?.proposal.nodes[3]?.dependsOn).toEqual(["repair-dependent-next"])
@@ -1245,42 +1247,129 @@ describe("createGraphTasks", () => {
     const resultContent = resultItem?.content as Record<string, unknown>
     expect(callContent).toMatchObject({ toolCallId: deniedCall.id, toolName: "agent.plan", status: "failed", input: blockedInput,
       errorCode: "task_graph_repair_retry_exhausted" })
-    const expectedFeedback = { code: "task_graph_repair_retry_exhausted", repairBlocks: [{ nodeIndex: 1, criterionIndexes: [0] }],
+    const repairNodeIndex = repeatExhaustedRepair ? 0 : 1
+    const expectedFeedback = { code: "task_graph_repair_retry_exhausted", repairBlocks: [{ nodeIndex: repairNodeIndex, criterionIndexes: [0] }],
       ...(hasRepairDependents ? { deferredNodeIndexes: [2, 3] } : {}) }
     expect(resultContent).toEqual({ toolCallId: deniedCall.id,
       output: expectedFeedback,
       errorCode: "task_graph_repair_retry_exhausted" })
     expect(lifecycleSink.replay().some(event => event.phase === "failed" && event.item.type === "tool_result"
-      && event.item.toolCallId === deniedCall.id && JSON.stringify(event.item.output).includes('"nodeIndex":1'))).toBe(true)
+      && event.item.toolCallId === deniedCall.id && JSON.stringify(event.item.output).includes(`"nodeIndex":${repairNodeIndex}`))).toBe(true)
     expect(persistedEvents.some(event => event.type.endsWith("tool_call.failed"))).toBe(true)
+
+    let secondDeniedCall: { id: string; name: string; arguments: unknown } | undefined
+    let secondExpectedFeedback: typeof expectedFeedback & { nextAction?: "change_strategy" } | undefined
+    let secondCallItemId: string | undefined
+    let secondResultItemId: string | undefined
+    let secondCallContent: Record<string, unknown> | undefined
+    let secondResultContent: Record<string, unknown> | undefined
+    let independentSnapshot = denied.snapshot
+    if (repeatExhaustedRepair) {
+      const firstProposalNode = blockedInput.nodes[0]!
+      const rewordedInput = { expectedRevision: blockedInput.expectedRevision, nodes: [{ ...firstProposalNode,
+        key: "repair-reworded", goal: "Try a newly phrased route to the same target", successCriteria: ["Find evidence using another description"],
+      }] }
+      secondDeniedCall = { id: "plan-denied-reworded", name: "agent.plan", arguments: rewordedInput }
+      const secondDenied = await executeTools(options, writer, { id: "step-denied-reworded", ordinal: 1 }, modelStep(secondDeniedCall), denied.snapshot,
+        seenCalls, options.signal!, () => new Date("2026-12-12T00:00:01.000Z"), undefined, vi.fn())
+      independentSnapshot = secondDenied.snapshot
+      expect(secondDenied.wait).toBeNull()
+      expect(creatorInputs).toHaveLength(2)
+      expect(creatorInputs[0]?.proposal.expectedRevision).toBe(fixture.current.revision)
+      expect(creatorInputs[1]?.proposal.expectedRevision).toBe(creatorInputs[0]?.proposal.expectedRevision)
+      expect(creatorInputs[0]?.proposal.nodes[0]).toMatchObject({ key: "repair-next", repairOf: creatorInputs[1]?.proposal.nodes[0]?.repairOf })
+      expect(creatorInputs[1]?.proposal.nodes[0]).toMatchObject({ key: "repair-reworded", goal: rewordedInput.nodes[0]!.goal,
+        successCriteria: rewordedInput.nodes[0]!.successCriteria, repairOf: creatorInputs[0]?.proposal.nodes[0]?.repairOf })
+      expect(creatorInputs[0]?.scope.stepId).toBe("step-denied")
+      expect(creatorInputs[1]?.scope.stepId).toBe("step-denied-reworded")
+      expect(fixture.consumedInputQueries).toHaveLength(2)
+      expect(fixture.consumedInputQueries.map(query => query.values.slice(7, 9))).toEqual([["9", "5"], ["9", "5"]])
+      expect(creatorInputs[0]?.proposal.nodes[0]?.goal).not.toBe(creatorInputs[1]?.proposal.nodes[0]?.goal)
+      expect(creatorInputs[0]?.proposal.nodes[0]?.successCriteria).not.toEqual(creatorInputs[1]?.proposal.nodes[0]?.successCriteria)
+      expect(creatorInputs[0]?.proposal.nodes[0]?.key).toBe("repair-next")
+      expect(createdStates).toHaveLength(0)
+      expectNoRepairWrites(fixture)
+      expect(fixture.query.mock.calls.some(([sql]) => sql.startsWith('INSERT INTO "agent_outbox"'))).toBe(false)
+      expect(fixture.current.revision).toBe(creatorInputs[1]?.proposal.expectedRevision)
+
+      const secondCallItem = [...persisted.values()].find(item => item.type === "tool_call"
+        && (item.content as Record<string, unknown>).toolCallId === secondDeniedCall!.id)
+      const secondResultItem = [...persisted.values()].find(item => item.type === "tool_result"
+        && (item.content as Record<string, unknown>).toolCallId === secondDeniedCall!.id)
+      expect(secondCallItem).toBeDefined()
+      expect(secondResultItem).toBeDefined()
+      expect(secondCallItem?.stepId).toBe("step-denied-reworded")
+      secondCallItemId = secondCallItem!.id
+      secondResultItemId = secondResultItem!.id
+      const storedSecondCallContent = secondCallItem?.content as Record<string, unknown>
+      const storedSecondResultContent = secondResultItem?.content as Record<string, unknown>
+      secondCallContent = storedSecondCallContent
+      secondResultContent = storedSecondResultContent
+      secondExpectedFeedback = { ...expectedFeedback, nextAction: "change_strategy" }
+      expect(storedSecondCallContent).toMatchObject({ toolCallId: secondDeniedCall.id, toolName: "agent.plan", status: "failed",
+        input: rewordedInput, errorCode: "task_graph_repair_retry_exhausted" })
+      expect(storedSecondResultContent).toEqual({ toolCallId: secondDeniedCall.id, output: secondExpectedFeedback,
+        errorCode: "task_graph_repair_retry_exhausted" })
+      expect(Object.keys(storedSecondResultContent.output as Record<string, unknown>).sort()).toEqual(["code", "nextAction", "repairBlocks"])
+      expect(lifecycleSink.replay().some(event => event.phase === "failed" && event.item.type === "tool_result"
+        && event.item.toolCallId === secondDeniedCall!.id
+        && JSON.stringify(event.item.output).includes('"nextAction":"change_strategy"'))).toBe(true)
+      expect(persistedEvents.some(event => event.type.endsWith("tool_call.failed") && event.correlationId === secondDeniedCall!.id
+        && event.itemId === secondCallItem!.id)).toBe(true)
+    }
 
     const reloaded = restoreToolCallState([...persisted.values()], persistedEvents)
     expect(reloaded.pending).toEqual([])
-    expect(reloaded.observations).toHaveLength(1)
-    const reloadedObservation = reloaded.observations[0]!.content
-    expect(reloadedObservation).toMatchObject({ toolCallId: deniedCall.id, toolName: "agent.plan", input: blockedInput,
+    expect(reloaded.observations).toHaveLength(repeatExhaustedRepair ? 2 : 1)
+    const firstRestoredObservation = reloaded.observations.find(observation => observation.content.toolCallId === deniedCall.id)!.content
+    expect(firstRestoredObservation).toMatchObject({ toolCallId: deniedCall.id, toolName: "agent.plan", input: blockedInput,
       status: "failed", output: expectedFeedback,
       errorCode: "task_graph_repair_retry_exhausted" })
+    if (secondDeniedCall) {
+      expect(reloaded.observations.find(observation => observation.content.toolCallId === secondDeniedCall!.id)?.content).toMatchObject({
+        toolCallId: secondDeniedCall.id, toolName: "agent.plan", input: secondDeniedCall.arguments, status: "failed",
+        output: secondExpectedFeedback, errorCode: "task_graph_repair_retry_exhausted",
+      })
+    }
     const deniedCallItemId = callItem!.id
     const deniedResultItemId = resultItem!.id
+    expect(callItem?.stepId).toBe("step-denied")
     const reloadedContext: StepContext = {
       schemaVersion: "agent-harness.v2", sessionId: "session-1", turnId: "turn-1", stepId: "step-independent",
-      inputThroughSequence: 0n, consumedInputIds: [], canonicalJson: "{}",
-      blocks: [{ id: `tool-result:${deniedCall.id}`, layer: "tool_observation", role: "data", trust: "external_untrusted",
-        source: "tool_or_subagent", content: toRepositoryJson(reloadedObservation) }],
+      inputThroughSequence: repeatExhaustedRepair ? retryProvenance().currentInputCheckpoint.inputThroughSequence : 0n,
+      consumedInputIds: [], canonicalJson: "{}",
+      blocks: reloaded.observations.map(observation => ({ id: `tool-result:${observation.content.toolCallId}`, layer: "tool_observation" as const,
+        role: "data" as const, trust: "external_untrusted" as const, source: "tool_or_subagent" as const,
+        content: toRepositoryJson(observation.content) })),
     }
     const messages = contextToModelMessages(reloadedContext)
     const parts = messages.flatMap(message => Array.isArray(message.content) ? message.content : [])
-    const toolUse = parts.find(part => part.type === "tool_use")
-    const toolResult = parts.find(part => part.type === "tool_result")
-    expect(toolUse).toMatchObject({ id: deniedCall.id, name: "agent.plan", input: blockedInput })
-    expect(toolResult).toMatchObject({ toolUseId: deniedCall.id, isError: true })
-    const modelFeedback = JSON.parse(String(toolResult && "content" in toolResult ? toolResult.content : "null")) as {
+    const toolUses = parts.filter(part => part.type === "tool_use")
+    const toolResults = parts.filter(part => part.type === "tool_result")
+    expect(toolUses).toHaveLength(repeatExhaustedRepair ? 2 : 1)
+    expect(toolResults).toHaveLength(repeatExhaustedRepair ? 2 : 1)
+    for (const [id, input, feedback] of [
+      [deniedCall.id, blockedInput, expectedFeedback] as const,
+      ...(secondDeniedCall ? [[secondDeniedCall.id, secondDeniedCall.arguments, secondExpectedFeedback!] as const] : []),
+    ]) {
+      expect(toolUses.find(part => part.type === "tool_use" && part.id === id)).toMatchObject({ id, name: "agent.plan", input })
+      const pairedResult = toolResults.find(part => part.type === "tool_result" && part.toolUseId === id)
+      expect(pairedResult).toMatchObject({ toolUseId: id, isError: true })
+      const modelFeedback = JSON.parse(String(pairedResult && "content" in pairedResult ? pairedResult.content : "null")) as {
       code?: string
       repairBlocks?: readonly { nodeIndex: number; criterionIndexes: readonly number[] }[]
       deferredNodeIndexes?: readonly number[]
+      nextAction?: "change_strategy"
+      }
+      expect(modelFeedback).toEqual(feedback)
     }
-    expect(modelFeedback).toEqual(expectedFeedback)
+    const latestToolResult = toolResults.find(part => part.type === "tool_result" && part.toolUseId === (secondDeniedCall?.id ?? deniedCall.id))
+    const modelFeedback = JSON.parse(String(latestToolResult && "content" in latestToolResult ? latestToolResult.content : "null")) as {
+      code?: string
+      repairBlocks?: readonly { nodeIndex: number; criterionIndexes: readonly number[] }[]
+      deferredNodeIndexes?: readonly number[]
+      nextAction?: "change_strategy"
+    }
     const blockedIndexes = new Set((modelFeedback.repairBlocks ?? []).map(block => block.nodeIndex))
     const deferredIndexes = new Set(modelFeedback.deferredNodeIndexes ?? [])
     const naiveNodes = blockedInput.nodes.filter((_node, index) => !blockedIndexes.has(index))
@@ -1292,23 +1381,30 @@ describe("createGraphTasks", () => {
       expect(fixture.query.mock.calls.some(([sql]) => sql.startsWith('INSERT INTO "agent_outbox"'))).toBe(false)
     }
     expect([...deferredIndexes]).toEqual(hasRepairDependents ? [2, 3] : [])
-    const revisedNodes = blockedInput.nodes.filter((_node, index) => !blockedIndexes.has(index) && !deferredIndexes.has(index))
+    const revisedNodes = repeatExhaustedRepair
+      ? [plannedNode({ key: "ordinary-next", templateId: "analyst", goal: "Continue independent analysis", successCriteria: ["done"], dependsOn: [] })]
+      : blockedInput.nodes.filter((_node, index) => !blockedIndexes.has(index) && !deferredIndexes.has(index))
     expect(revisedNodes.map(node => node.key)).toEqual(["ordinary-next"])
 
     const independentCall = { id: "plan-independent", name: "agent.plan", arguments: { expectedRevision: blockedInput.expectedRevision, nodes: revisedNodes } }
-    const accepted = await executeTools(options, writer, { id: "step-independent", ordinal: 1 }, modelStep(independentCall), denied.snapshot,
-      seenCalls, options.signal!, () => new Date("2026-12-12T00:00:01.000Z"), undefined, vi.fn())
+    const accepted = await executeTools(options, writer, { id: "step-independent", ordinal: repeatExhaustedRepair ? 2 : 1 }, modelStep(independentCall), independentSnapshot,
+      seenCalls, options.signal!, () => new Date("2026-12-12T00:00:02.000Z"), undefined, vi.fn())
 
     expect(accepted.wait).toBeNull()
-    expect(append).toHaveBeenCalledTimes(2)
-    expect(creatorInputs[1]?.proposal.nodes.map(node => node.key)).toEqual(["ordinary-next"])
+    expect(append).toHaveBeenCalledTimes(repeatExhaustedRepair ? 3 : 2)
+    const acceptedInputIndex = repeatExhaustedRepair ? 2 : 1
+    expect(creatorInputs[acceptedInputIndex]?.proposal.nodes.map(node => node.key)).toEqual(["ordinary-next"])
     expect(createdStates).toHaveLength(1)
     expect(createdStates[0]?.nodes.find(node => node.key === "target")?.status).toBe("failed")
     expect(createdStates[0]?.repairSatisfiedNodeKeys).not.toContain("target")
     expect(createdStates[0]?.nodes.filter(node => node.repairOf?.taskId === "target-1" && node.status === "failed")).toHaveLength(2)
     expect(persisted.get(deniedCallItemId)?.content).toEqual(callContent)
     expect(persisted.get(deniedResultItemId)?.content).toEqual(resultContent)
-    expect([...persisted.values()].filter(item => item.type === "tool_call" || item.type === "tool_result")).toHaveLength(4)
+    if (secondCallItemId && secondResultItemId) {
+      expect(persisted.get(secondCallItemId)?.content).toEqual(secondCallContent)
+      expect(persisted.get(secondResultItemId)?.content).toEqual(secondResultContent)
+    }
+    expect([...persisted.values()].filter(item => item.type === "tool_call" || item.type === "tool_result")).toHaveLength(repeatExhaustedRepair ? 6 : 4)
     expect(fixture.query.mock.calls.filter(([sql]) => sql.startsWith('INSERT INTO "sub_agent_tasks"'))).toHaveLength(1)
     expect(fixture.query.mock.calls.filter(([sql]) => sql.startsWith('INSERT INTO "agent_outbox"'))).toHaveLength(1)
   })
