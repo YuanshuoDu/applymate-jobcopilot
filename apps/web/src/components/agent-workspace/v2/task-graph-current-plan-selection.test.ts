@@ -42,10 +42,6 @@ function runningRootProjection(id = objectiveId, targetSessionId = sessionId, ac
   return { activeTurnId: activeId, activeTurn: { id: activeId, sessionId: targetSessionId, status: 'in_progress', revision: 4,
     canSteerLocation: false }, currentRunningRootTarget: { turn: running, rootTaskId: 'root-' + id } }
 }
-function compatibleDurableStartMessage(turnId: string, sequence: string) {
-  return message(turnId, sequence, objectiveTime, { source: 'durable', content: { clientMessageId: 'request-' + turnId,
-    delivery: 'follow_up', disposition: 'started', inputId: 'input-' + turnId, parts: [], source: 'user' } })
-}
 const input = { sessionId, turns: [ownPrior, objective], items: [priorGraph, currentGraph], activeTurnProjection: undefined, acceptedPreparation: null }
 
 describe('current plan from the owned Turn order', () => {
@@ -85,11 +81,17 @@ describe('current plan from the owned Turn order', () => {
       .toEqual({ turnId: objectiveId, lookup: null })
   })
 
-  it.each(['accepted event', 'compatibility-shaped durable message'] as const)('waits for a completed newer user Turn with one exact %s when its graph is absent', kind => {
-    const startedItems = kind === 'accepted event'
-      ? selectTimelineItems(timelineReducer(timelineReducer(createTimelineState(sessionId), { type: 'hydrate', items: [priorGraph] }),
-        { type: 'event', event: accept(objectiveId, '40') }))
-      : [priorGraph, compatibleDurableStartMessage(objectiveId, '40')]
+  it.each(['accepted event without the message item', 'accepted event merged into a hydrated message'] as const)
+    ('waits for a completed newer user Turn with one exact %s when its graph is absent', kind => {
+    const hydratedItems = kind === 'accepted event without the message item' ? [priorGraph]
+      : [priorGraph, message(objectiveId, null, objectiveTime)]
+    const state = timelineReducer(timelineReducer(createTimelineState(sessionId), { type: 'hydrate', items: hydratedItems }),
+      { type: 'event', event: accept(objectiveId, '40') })
+    const startedItems = selectTimelineItems(state)
+    if (kind === 'accepted event merged into a hydrated message') {
+      expect(startedItems.find(item => item.turnId === objectiveId)).toMatchObject({ type: 'user_message', source: 'durable', sequence: '40',
+        content: { clientMessageId: 'request-' + objectiveId, delivery: 'follow_up', disposition: 'started', inputId: 'input-' + objectiveId, source: 'user' } })
+    }
     expect(selectCurrentTaskGraph({ ...input, turns: [ownPrior, objective], items: startedItems }))
       .toEqual({ turnId: objectiveId, lookup: null })
   })
