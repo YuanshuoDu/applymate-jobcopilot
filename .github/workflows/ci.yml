@@ -1075,6 +1075,7 @@ jobs:
           test "$AGENT_RUNTIME_PG_TEST_DISPOSABLE" = "true"
           test "$AGENT_RUNTIME_PG_TEST_REQUIRED" = "true"
           pnpm --filter @jobcopilot/web exec vitest run src/lib/persona-facts.pg.integration.test.ts
+          pnpm --filter @jobcopilot/web exec vitest run --no-file-parallelism src/lib/agent/session/objective-planning-instruction.pg.integration.test.ts
       - name: Verify TaskGraph child deadline terminalization on disposable PostgreSQL and Redis
         env:
           CI: "true"
