@@ -487,11 +487,15 @@ describeWithPostgres("Web Prisma and Worker pg source material fence", () => {
       [resumeId, userId, JSON.stringify(originalContent)])
 
       await expect(withWebAuditLock({ userId, jobId }, async tx => {
-        await tx.$queryRaw`SELECT "id" FROM "Resume" WHERE "id" = ${resumeId} AND "userId" = ${userId} FOR UPDATE`
-        await tx.$queryRaw`INSERT INTO "ResumeVersion" ("id", "resumeId", "userId", "content", "name")
+        const locked = await tx.$queryRaw<Array<{ id: string }>>`SELECT "id" FROM "Resume"
+          WHERE "id" = ${resumeId} AND "userId" = ${userId} FOR UPDATE`
+        if (locked.length !== 1) throw new Error("Resume fixture row was not locked")
+        const inserted = await tx.$queryRaw<Array<{ id: string }>>`INSERT INTO "ResumeVersion" ("id", "resumeId", "userId", "content", "name")
           VALUES (${versionId}, ${resumeId}, ${userId}, ${JSON.stringify(originalContent)}::jsonb, 'Final') RETURNING "id"`
-        await tx.$queryRaw`UPDATE "Resume" SET "content" = ${JSON.stringify(correctedContent)}::jsonb,
+        if (inserted.length !== 1) throw new Error("Resume version fixture row was not inserted")
+        const updated = await tx.$queryRaw<Array<{ id: string }>>`UPDATE "Resume" SET "content" = ${JSON.stringify(correctedContent)}::jsonb,
           "updatedAt" = CURRENT_TIMESTAMP WHERE "id" = ${resumeId} AND "userId" = ${userId} RETURNING "id"`
+        if (updated.length !== 1) throw new Error("Resume fixture row was not updated")
         throw new Error("injected correction persistence failure")
       }, { sourceMaterialFence: true })).rejects.toThrow("injected correction persistence failure")
 

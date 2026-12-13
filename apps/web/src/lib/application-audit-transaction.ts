@@ -15,7 +15,7 @@ function lockNotAvailable(error: unknown): boolean {
   return value.code === '55P03' || value.meta?.code === '55P03' || (value.cause !== error && lockNotAvailable(value.cause))
 }
 
-/** A short tenant-scoped transaction serializes decisions for one application. */
+/** Optionally takes the shared user source fence before the Job lock in one short transaction. */
 export async function withApplicationAuditLock<T>(
   scope: AuditScope,
   run: (tx: Prisma.TransactionClient) => Promise<T>,
