@@ -121,7 +121,8 @@ describe("objective planning instruction source binding", () => {
 
   it("rejects re-enabling a stored instruction when it would exceed the shared fact limit", async () => {
     const tx = transaction(), disabled = { ...row, evidence: objectivePlanningInstructionEvidence(sourceInput, requestId), allowedUses: [] }
-    tx.personaFact.findMany.mockReset().mockResolvedValueOnce([disabled]).mockResolvedValueOnce(Array.from({ length: 32 }, (_, index) => objectiveFact(index)))
+    tx.personaFact.findMany.mockReset().mockResolvedValueOnce([disabled]).mockResolvedValueOnce([])
+      .mockResolvedValueOnce(Array.from({ length: 32 }, (_, index) => objectiveFact(index)))
     await expect(saveObjectivePlanningInstruction(database(tx), { userId: "owner-1", sessionId: "session-1" }, {
       sourceKind: "agent_input", sourceId: inputId, text: row.value, requestId: "123e4567-e89b-42d3-a456-426614174003",
     })).rejects.toMatchObject({ code: "planning_instruction_capacity_exceeded", status: 409 })
@@ -161,5 +162,58 @@ describe("objective planning instruction source binding", () => {
       evidence: expect.objectContaining({ sourceKind: "task_mailbox", sourceId: mailboxId, sourceTaskId: sourceMailbox.taskId,
         sourceAttempt: sourceMailbox.attempt, acceptedSequence: sourceMailbox.acceptedSequence }) }) }))
     expect(saved).toMatchObject({ sourceKind: "task_mailbox", sourceId: mailboxId, sourceText: sourceMailbox.text })
+  })
+
+  it("lets a fresh confirmed request reauthorize an inactive source with edited text", async () => {
+    const tx = transaction(), oldRequestId = requestId, newRequestId = "123e4567-e89b-42d3-a456-426614174003"
+    const disabled = { ...row, value: "Prefer short plans", normalizedValue: "prefer short plans",
+      evidence: objectivePlanningInstructionEvidence(sourceInput, oldRequestId), allowedUses: [] }
+    tx.personaFact.findMany.mockReset().mockResolvedValueOnce([disabled]).mockResolvedValueOnce([]).mockResolvedValueOnce([])
+    const saved = await saveObjectivePlanningInstruction(database(tx), { userId: "owner-1", sessionId: "session-1" }, {
+      sourceKind: "agent_input", sourceId: inputId, text: "Use a concise plan", requestId: newRequestId,
+    })
+    expect(saved).toMatchObject({ id: disabled.id, text: "Use a concise plan", enabled: true, sourceText: sourceInput.text })
+    expect(tx.personaFact.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ id: disabled.id, userId: "owner-1", sourceRef: disabled.sourceRef,
+        value: disabled.value, normalizedValue: disabled.normalizedValue, updatedAt: disabled.updatedAt }),
+      data: expect.objectContaining({ value: "Use a concise plan", normalizedValue: "use a concise plan",
+        allowedUses: ["objective_planning"], evidence: expect.objectContaining({ requestId: newRequestId }) }),
+    }))
+  })
+
+  it.each([
+    { name: "same text", text: "Prefer short plans", errorCode: null },
+    { name: "changed text", text: "Use a concise plan", errorCode: "planning_instruction_source_conflict" },
+  ])("does not let the old request replay reauthorize an inactive source with $name", async ({ text, errorCode }) => {
+    const tx = transaction(), oldRequestId = requestId
+    const disabled = { ...row, value: "Prefer short plans", normalizedValue: "prefer short plans",
+      evidence: objectivePlanningInstructionEvidence(sourceInput, oldRequestId), allowedUses: [] }
+    tx.personaFact.findMany.mockReset().mockResolvedValueOnce([disabled])
+    const save = saveObjectivePlanningInstruction(database(tx), { userId: "owner-1", sessionId: "session-1" }, {
+      sourceKind: "agent_input", sourceId: inputId, text, requestId: oldRequestId,
+    })
+    if (errorCode) await expect(save).rejects.toMatchObject({ code: errorCode })
+    else await expect(save).resolves.toMatchObject({ id: disabled.id, enabled: false, text: disabled.value })
+    expect(tx.personaFact.updateMany).not.toHaveBeenCalled()
+  })
+
+  it("does not reauthorize a nonconfirmed source fact through POST", async () => {
+    const tx = transaction(), superseded = { ...row, status: "superseded", allowedUses: [],
+      evidence: objectivePlanningInstructionEvidence(sourceInput, requestId) }
+    tx.personaFact.findMany.mockReset().mockResolvedValueOnce([superseded])
+    await expect(saveObjectivePlanningInstruction(database(tx), { userId: "owner-1", sessionId: "session-1" }, {
+      sourceKind: "agent_input", sourceId: inputId, text: "A newly confirmed instruction", requestId: "123e4567-e89b-42d3-a456-426614174003",
+    })).rejects.toMatchObject({ code: "planning_instruction_stale", status: 409 })
+    expect(tx.personaFact.updateMany).not.toHaveBeenCalled()
+  })
+
+  it("rejects inactive-source reauthorization at the shared fact limit before CAS", async () => {
+    const tx = transaction(), disabled = { ...row, evidence: objectivePlanningInstructionEvidence(sourceInput, requestId), allowedUses: [] }
+    tx.personaFact.findMany.mockReset().mockResolvedValueOnce([disabled]).mockResolvedValueOnce([])
+      .mockResolvedValueOnce(Array.from({ length: 32 }, (_, index) => objectiveFact(index)))
+    await expect(saveObjectivePlanningInstruction(database(tx), { userId: "owner-1", sessionId: "session-1" }, {
+      sourceKind: "agent_input", sourceId: inputId, text: "A newly confirmed instruction", requestId: "123e4567-e89b-42d3-a456-426614174003",
+    })).rejects.toMatchObject({ code: "planning_instruction_capacity_exceeded", status: 409 })
+    expect(tx.personaFact.updateMany).not.toHaveBeenCalled()
   })
 })

@@ -132,18 +132,26 @@ async function saveFact(tx: Client, input: { userId: string; source: VerifiedSou
       if (previous.value !== input.text) error("planning_instruction_source_conflict")
       return previous
     }
-    if (previous.value !== input.text || previous.normalizedValue !== normalizedValue) error("planning_instruction_source_conflict")
-    if (enabled(previous)) return previous
+    if (enabled(previous)) {
+      if (previous.value !== input.text || previous.normalizedValue !== normalizedValue) error("planning_instruction_source_conflict")
+      return previous
+    }
+    if (previous.status !== "confirmed" || previous.revokedAt !== null) error("planning_instruction_stale")
+    const conflictingText = await tx.personaFact.findMany({ where: { userId: input.userId, key: previous.key,
+      normalizedValue, id: { not: previous.id } }, take: 1 })
+    if (conflictingText.length) error("planning_instruction_source_conflict")
     const updatedAt = nextPersonaFactVersion(previous.updatedAt, now)
-    const updatedEvidence = evidence
     await assertCapacity(tx, input.userId, { id: previous.id, key: previous.key, category: CATEGORY, value: input.text,
-      normalizedValue, source: previous.source, evidence: updatedEvidence, updatedAt })
-    const result = await tx.personaFact.updateMany({ where: { id: previous.id, userId: input.userId, sourceRef: previous.sourceRef,
-      updatedAt: previous.updatedAt }, data: { sourceRef, allowedUses: [...new Set([...previous.allowedUses, PURPOSE])], status: "confirmed",
-      revokedAt: null, expiresAt: null, consentAt: now, updatedAt, evidence: persistedEvidence } })
+      normalizedValue, source: previous.source, evidence, updatedAt })
+    const result = await tx.personaFact.updateMany({ where: { id: previous.id, userId: input.userId, key: previous.key,
+      category: CATEGORY, source: previous.source, sourceRef: previous.sourceRef, value: previous.value,
+      normalizedValue: previous.normalizedValue, status: previous.status, revokedAt: null,
+      expiresAt: previous.expiresAt, updatedAt: previous.updatedAt }, data: { sourceRef, value: input.text, normalizedValue,
+      allowedUses: [...new Set([...previous.allowedUses, PURPOSE])], status: "confirmed", revokedAt: null, expiresAt: null,
+      consentAt: now, updatedAt, evidence: persistedEvidence } })
     if (result.count !== 1) error("planning_instruction_stale")
-    return { ...previous, sourceRef, allowedUses: [...new Set([...previous.allowedUses, PURPOSE])], status: "confirmed", revokedAt: null,
-      expiresAt: null, consentAt: now, updatedAt, evidence: persistedEvidence }
+    return { ...previous, sourceRef, value: input.text, normalizedValue, allowedUses: [...new Set([...previous.allowedUses, PURPOSE])],
+      status: "confirmed", revokedAt: null, expiresAt: null, consentAt: now, updatedAt, evidence: persistedEvidence }
   }
   const id = randomUUID(), key = newObjectivePlanningInstructionKey()
   await assertCapacity(tx, input.userId, { id, key, category: CATEGORY, value: input.text, normalizedValue, source: "manual", evidence, updatedAt: now })

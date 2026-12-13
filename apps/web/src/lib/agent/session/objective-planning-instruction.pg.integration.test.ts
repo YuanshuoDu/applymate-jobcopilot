@@ -112,13 +112,18 @@ describePg("objective planning instruction source and consent", () => {
     expect(afterRevokeReplay.enabled).toBe(false)
     await expect(editObjectivePlanningInstruction(client, userId, { instructionId: first.id,
       expectedVersion: revoked.version, text: "Edit while disabled" })).rejects.toMatchObject({ code: "planning_instruction_stale", status: 409 })
-    const explicitRegrant = await saveObjectivePlanningInstruction(client, scope, { sourceKind: "agent_input", sourceId: source.inputId, text: first.text, requestId: randomUUID() })
+    const regrantRequestId = randomUUID()
+    const explicitRegrant = await saveObjectivePlanningInstruction(client, scope, { sourceKind: "agent_input", sourceId: source.inputId,
+      text: "Keep the plan concise", requestId: regrantRequestId })
     expect(explicitRegrant.id).toBe(first.id)
     expect(explicitRegrant.enabled).toBe(true)
+    expect(explicitRegrant.text).toBe("Keep the plan concise")
+    const reauthorizedRow = await client.personaFact.findUniqueOrThrow({ where: { id: first.id } })
+    expect(reauthorizedRow.evidence).toMatchObject({ requestId: regrantRequestId, sourceId: source.inputId })
 
     const edited = await editObjectivePlanningInstruction(client, userId, { instructionId: first.id,
-      expectedVersion: explicitRegrant.version, text: "Keep the plan concise" })
-    expect(edited.text).toBe("Keep the plan concise")
+      expectedVersion: explicitRegrant.version, text: "Focus on remote teams" })
+    expect(edited.text).toBe("Focus on remote teams")
     await expect(editObjectivePlanningInstruction(client, userId, { instructionId: first.id,
       expectedVersion: first.version, text: "Stale edit" })).rejects.toMatchObject({ code: "planning_instruction_stale", status: 409 })
     const listed = await listObjectivePlanningInstructions(client, scope)
@@ -166,6 +171,57 @@ describePg("objective planning instruction source and consent", () => {
     expect(listed.sources).toContainEqual(expect.objectContaining({ sourceKind: "task_mailbox", sourceId: mailbox.messageId,
       turnId: mailbox.turnId, taskId: mailbox.taskId, attempt: 2, text }))
     expect(listed.instructions).toContainEqual(expect.objectContaining({ sourceKind: "task_mailbox", sourceId: mailbox.messageId, sourceText: text }))
+  })
+
+  it("serializes concurrent fresh reauthorizations and stores only the winning confirmed text", async () => {
+    const client = prisma!, userId = await createOwner(client), source = await createSource(client, userId)
+    const scope = { userId, sessionId: source.sessionId }, originalRequestId = randomUUID()
+    const original = await saveObjectivePlanningInstruction(client, scope, { sourceKind: "agent_input", sourceId: source.inputId,
+      text: "Initial instruction", requestId: originalRequestId })
+    await revokeObjectivePlanningInstruction(client, userId, { instructionId: original.id, expectedVersion: original.version })
+    const attempts = [
+      { text: "Prefer a short plan", requestId: randomUUID() },
+      { text: "Prefer a detailed plan", requestId: randomUUID() },
+    ] as const
+    const results = await Promise.allSettled(attempts.map(attempt => saveObjectivePlanningInstruction(client, scope, {
+      sourceKind: "agent_input", sourceId: source.inputId, ...attempt,
+    })))
+    expect(results.filter(result => result.status === "fulfilled")).toHaveLength(1)
+    expect(results.filter(result => result.status === "rejected")).toHaveLength(1)
+    const winnerIndex = results[0]?.status === "fulfilled" ? 0 : 1, winner = results[winnerIndex]!
+    if (winner.status !== "fulfilled") throw new Error("Expected one serialized reauthorization")
+    expect(results[1 - winnerIndex]).toMatchObject({ status: "rejected", reason: { code: "planning_instruction_source_conflict" } })
+    expect(winner.value).toMatchObject({ id: original.id, text: attempts[winnerIndex]?.text, enabled: true })
+    const persisted = await client.personaFact.findUniqueOrThrow({ where: { id: original.id } })
+    expect(persisted.value).toBe(attempts[winnerIndex]?.text)
+    expect(persisted.evidence).toMatchObject({ requestId: attempts[winnerIndex]?.requestId })
+    expect(await client.personaFact.count({ where: { userId, category: "planning_instruction",
+      sourceRef: objectivePlanningInstructionSourceRef({ sourceKind: "agent_input", sourceId: source.inputId }) } })).toBe(1)
+  })
+
+  it("enforces the exact shared-capacity boundary when reauthorizing an inactive instruction", async () => {
+    const client = prisma!, userId = await createOwner(client), source = await createSource(client, userId)
+    const scope = { userId, sessionId: source.sessionId }, original = await saveObjectivePlanningInstruction(client, scope, {
+      sourceKind: "agent_input", sourceId: source.inputId, text: "Old instruction", requestId: randomUUID(),
+    })
+    const revoked = await revokeObjectivePlanningInstruction(client, userId, { instructionId: original.id, expectedVersion: original.version })
+    const baseIds: string[] = []
+    for (let index = 0; index < OBJECTIVE_PLANNING_PERSONA_FACT_LIMIT; index += 1) {
+      const id = `reauthorize-capacity-${randomUUID()}`, value = `capacity-${index}`
+      baseIds.push(id)
+      await client.personaFact.create({ data: { id, userId, key: id, category: "preference", value,
+        normalizedValue: value, source: "manual", evidence: { label: value }, status: "confirmed", allowedUses: ["objective_planning"] } })
+    }
+    const requestId = randomUUID(), reauthorization = { sourceKind: "agent_input" as const, sourceId: source.inputId,
+      text: "New instruction", requestId }
+    await expect(saveObjectivePlanningInstruction(client, scope, reauthorization))
+      .rejects.toMatchObject({ code: "planning_instruction_capacity_exceeded", status: 409 })
+    expect((await client.personaFact.findUniqueOrThrow({ where: { id: original.id } })).updatedAt).toEqual(revoked.updatedAt)
+    await client.personaFact.delete({ where: { id: baseIds[0]! } })
+    const reauthorized = await saveObjectivePlanningInstruction(client, scope, reauthorization)
+    expect(reauthorized).toMatchObject({ id: original.id, text: reauthorization.text, enabled: true })
+    expect(await client.personaFact.count({ where: { userId, allowedUses: { has: "objective_planning" }, status: "confirmed", revokedAt: null } }))
+      .toBe(OBJECTIVE_PLANNING_PERSONA_FACT_LIMIT)
   })
 
   it("admits the exact fact limit, rejects the next save, and still allows revoke to make room", async () => {
