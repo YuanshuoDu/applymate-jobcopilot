@@ -15,18 +15,21 @@ import {
   withTransaction,
   type ReclaimedTurn,
 } from "./recovery-scanner-common.js"
+
+type ReclaimScanCursor = Readonly<{ updatedAt: string; turnId: string }>
+const reclaimScanCursors = new WeakMap<LeasePool, ReclaimScanCursor>()
 /** Reclaims stale in-progress rows and exact scheduled Gate waits. */
 export async function reclaimExpiredTurns(pool: LeasePool, now: Date, limit: number): Promise<ReclaimedTurn[]> {
   if (!Number.isInteger(limit) || limit < 1) throw new RangeError("Recovery limit must be positive")
   const reviewed = await reclaimExpiredReviewedFillTurns(pool, now, limit)
   const remaining = limit - reviewed.length
   if (remaining < 1) return reviewed
+  const cursor = reclaimScanCursors.get(pool)
   const ordinary = await withTransaction(pool, async (client) => {
-    const result = await client.query<StaleTurnReclaimRow>(
-      `WITH stale AS MATERIALIZED (
+    const scanSql = `WITH stale AS MATERIALIZED (
          SELECT turn."id", turn."sessionId", turn."userId", turn."rootTaskId", turn."source", turn."executionMode",
            turn."leaseOwnerId", turn."leaseStartedAt", turn."leaseExpiresAt", turn."leaseVersion", turn."revision",
-           turn."updatedAt",
+           turn."updatedAt", to_char(turn."updatedAt", 'YYYY-MM-DD"T"HH24:MI:SS.MS') AS "scanUpdatedAt",
            session."userId" AS "sessionUserId", session."status" AS "sessionStatus",
            EXISTS (SELECT 1 FROM "application_tasks" AS app
              JOIN "application_task_events" AS generation ON generation."taskId"=app."id"
@@ -43,6 +46,9 @@ export async function reclaimExpiredTurns(pool: LeasePool, now: Date, limit: num
                'reviewed-fill-terminal-only-recovery:' || turn."id"))
            AND (turn."leaseExpiresAt" IS NULL OR turn."leaseExpiresAt" <= $1)
            AND (turn."source" <> 'automation' OR turn."executionMode" = 'canonical_task_graph')
+           AND ($3::timestamp(3) IS NULL OR
+             ($5::boolean = FALSE AND (turn."updatedAt",turn."id") > ($3::timestamp(3),$4::text)) OR
+             ($5::boolean = TRUE AND (turn."updatedAt",turn."id") <= ($3::timestamp(3),$4::text)))
          ORDER BY turn."updatedAt" ASC, turn."id" ASC
          LIMIT $2 FOR UPDATE OF turn, session SKIP LOCKED
        ),
@@ -73,11 +79,16 @@ export async function reclaimExpiredTurns(pool: LeasePool, now: Date, limit: num
          ordinary_reclaimed."sessionId" AS "ordinarySessionId", ordinary_reclaimed."queuedLeaseVersion",
          ordinary_reclaimed."queuedRevision"
        FROM stale LEFT JOIN ordinary_reclaimed ON ordinary_reclaimed."id" = stale."id"
-       ORDER BY stale."updatedAt" ASC, stale."id" ASC`,
-      [now, remaining],
-    )
+       ORDER BY stale."updatedAt" ASC, stale."id" ASC`
+    const params = (scanLimit: number, wrap: boolean) => [now, scanLimit, cursor?.updatedAt ?? null, cursor?.turnId ?? null, wrap]
+    const first = await client.query<StaleTurnReclaimRow & { scanUpdatedAt: string }>(scanSql, params(remaining, false))
+    const rows = [...first.rows]
+    if (cursor && rows.length < remaining) {
+      const wrapped = await client.query<StaleTurnReclaimRow & { scanUpdatedAt: string }>(scanSql, params(remaining - rows.length, true))
+      rows.push(...wrapped.rows)
+    }
     const reclaimed: ReclaimedTurn[] = []
-    for (const row of result.rows) {
+    for (const row of rows) {
       if (typeof row.hasReviewedGenerationCandidate !== "boolean") throw new Error("recovery_scan_candidate_invalid")
       if (row.hasReviewedGenerationCandidate) {
         const candidate = await reclaimReviewedCandidateWithReceipt(client, row, now)
@@ -90,10 +101,17 @@ export async function reclaimExpiredTurns(pool: LeasePool, now: Date, limit: num
         reclaimed.push({ turnId: row.id, sessionId: row.sessionId, previousLeaseVersion: row.leaseVersion })
       }
     }
-    // Failed or ineligible reviewed candidates do not consume successful reclaim capacity.
-    return [...reclaimed, ...await reclaimExpiredScheduledGateTurns(client, now, remaining - reclaimed.length)]
+    const scheduled = await reclaimExpiredScheduledGateTurns(client, now, remaining - reclaimed.length)
+    const last = rows.at(-1)
+    if (last && typeof last.scanUpdatedAt !== "string") throw new Error("recovery_scan_cursor_invalid")
+    return { reclaimed: [...reclaimed, ...scheduled], cursor: last ? { updatedAt: last.scanUpdatedAt, turnId: last.id } : null }
   })
-  return [...reviewed, ...ordinary]
+  // Publish only after COMMIT; concurrent snapshots cannot rewind a newer cursor.
+  if (reclaimScanCursors.get(pool) === cursor) {
+    if (ordinary.cursor) reclaimScanCursors.set(pool, ordinary.cursor)
+    else reclaimScanCursors.delete(pool)
+  }
+  return [...reviewed, ...ordinary.reclaimed]
 }
 
 export async function persistTurnDispatch(pool: LeasePool, payload: TurnJobPayload, resetPublished = false): Promise<void> {

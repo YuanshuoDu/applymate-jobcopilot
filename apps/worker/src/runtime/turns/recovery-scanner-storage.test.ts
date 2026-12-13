@@ -1,11 +1,21 @@
 import { createHmac } from "node:crypto"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type pg from "pg"
+import type { ActiveReviewedFillReclaimCas } from "./active-reviewed-fill-reclaim-receipt.js"
 import { hashAgentReceiptValue } from "@jobcopilot/shared"
 import { hashApprovalNonce, hashApprovalScope } from "@jobcopilot/agent-protocol"
 
 import type { LeasePool, TurnJobPayload } from "./lease.js"
 import { persistTurnDispatch, persistTurnDispatchInTransaction, reclaimExpiredTurns } from "./recovery-scanner-storage.js"
+
+const reclaimControl = vi.hoisted(() => ({ successfulReviewedTurnId: null as string | null }))
+vi.mock("./active-reviewed-fill-reclaim-receipt.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./active-reviewed-fill-reclaim-receipt.js")>()
+  return { ...actual, recordActiveReviewedFillReclaimReceipt: (client: pg.PoolClient, row: ActiveReviewedFillReclaimCas, now: Date) => {
+    if (row.id === reclaimControl.successfulReviewedTurnId) return Promise.resolve(true)
+    return actual.recordActiveReviewedFillReclaimReceipt(client, row, now)
+  } }
+})
 
 function fakePool(handler: (sql: string, params?: unknown[]) => { rows?: unknown[]; rowCount?: number }) {
   const calls: Array<[string, unknown[]?]> = []
@@ -89,6 +99,7 @@ function gatePool(rows: Record<string, unknown>[], checkpoint = "gate", nextStag
 }
 
 describe("recovery scanner persistence helpers", () => {
+  afterEach(() => { reclaimControl.successfulReviewedTurnId = null })
   it("locks an open session and verifies Turn lineage before persisting a reset dispatch", async () => {
     const fake = fakePool(sql => sql.includes('active_app."fillTurnId"=turn."id"')
       ? { rows: [], rowCount: 0 }
@@ -146,7 +157,7 @@ describe("recovery scanner persistence helpers", () => {
       ? { rows: [{ id: "turn-1", userId: "user-1", sessionId: "session-1", sessionUserId: "user-1", sessionStatus: "running",
         rootTaskId: null, source: "user", executionMode: null, leaseOwnerId: "worker-1", leaseVersion: 7,
         leaseStartedAt: new Date("2026-09-23T11:00:00Z"), leaseExpiresAt: new Date("2026-09-23T11:59:00Z"), revision: 3,
-        updatedAt: new Date("2026-09-23T11:00:00Z"), hasReviewedGenerationCandidate: false, ordinaryTurnId: "turn-1",
+        updatedAt: new Date("2026-09-23T11:00:00Z"), scanUpdatedAt: "2026-09-23T11:00:00.000", hasReviewedGenerationCandidate: false, ordinaryTurnId: "turn-1",
         ordinarySessionId: "session-1", queuedLeaseVersion: 8, queuedRevision: 4 }], rowCount: 1 }
       : {})
     await expect(reclaimExpiredTurns(fake.pool, new Date("2026-09-23T12:00:00Z"), 10)).resolves.toEqual([
@@ -171,7 +182,7 @@ describe("recovery scanner persistence helpers", () => {
       id: "turn-active", userId: "user-1", sessionId: "session-1", sessionUserId: "user-1", sessionStatus: "running",
       rootTaskId: "root-1", source: "user", executionMode: "canonical_task_graph", leaseOwnerId: "worker-1",
       leaseVersion: 4, leaseStartedAt: new Date("2030-01-01T00:00:00.000Z"), leaseExpiresAt: new Date("2030-01-01T00:01:00.000Z"),
-      revision: 7, updatedAt: new Date("2030-01-01T00:00:00.000Z"), queuedLeaseVersion: null, queuedRevision: null,
+      revision: 7, updatedAt: new Date("2030-01-01T00:00:00.000Z"), scanUpdatedAt: "2030-01-01T00:00:00.000", queuedLeaseVersion: null, queuedRevision: null,
       hasReviewedGenerationCandidate: true, ordinaryTurnId: null, ordinarySessionId: null,
     }
     const fake = fakePool(sql => sql.includes('SELECT turn."id" AS "turnId"') ? { rows: [] }
@@ -187,6 +198,92 @@ describe("recovery scanner persistence helpers", () => {
     expect(fake.calls.some(([sql]) => sql.startsWith('INSERT INTO "agent_outbox"'))).toBe(false)
     const scheduledScan = fake.calls.find(([sql]) => sql.includes("JOIN LATERAL"))
     expect(scheduledScan?.[1]).toEqual([now, 1])
+  })
+
+  it("advances past multiple ineligible pages, reclaims later lanes, wraps, and holds its cursor on uncertain commit", async () => {
+    const now = new Date("2030-01-01T00:02:05.000Z")
+    const stale = (id: string, scanUpdatedAt: string, reviewed: boolean, validReviewed = false) => ({
+      id, userId: "user-1", sessionId: `session-${id}`, sessionUserId: "user-1", sessionStatus: "running",
+      rootTaskId: "root-1", source: "user", executionMode: "canonical_task_graph",
+      leaseOwnerId: validReviewed ? "worker-1" : null, leaseVersion: 4,
+      leaseStartedAt: validReviewed ? new Date("2030-01-01T00:00:00.000Z") : null,
+      leaseExpiresAt: validReviewed ? new Date("2030-01-01T00:01:00.000Z") : null,
+      revision: 7, updatedAt: new Date("2030-01-01T00:00:00.000Z"), scanUpdatedAt,
+      hasReviewedGenerationCandidate: reviewed,
+      ordinaryTurnId: reviewed ? null : id, ordinarySessionId: reviewed ? null : `session-${id}`,
+      queuedLeaseVersion: reviewed ? null : 5, queuedRevision: reviewed ? null : 8,
+    })
+    const candidates = [
+      stale("invalid-a", "2030-01-01T00:00:00.000", true),
+      stale("invalid-b", "2030-01-01T00:00:00.000", true),
+      stale("invalid-c", "2030-01-01T00:00:00.001", true),
+      stale("invalid-d", "2030-01-01T00:00:00.001", true),
+      stale("ordinary-later", "2030-01-01T00:00:00.002", false),
+      stale("reviewed-later", "2030-01-01T00:00:00.003", true, true),
+    ]
+    const committed = new Set<string>(), pending = new Set<string>(), scanParams: unknown[][] = []
+    let scanTransaction = false, failNextScanCommit = false
+    const client = {
+      query: vi.fn(async (sql: string, params?: unknown[]) => {
+        if (sql === "BEGIN") { pending.clear(); scanTransaction = false; return { rows: [], rowCount: 0 } }
+        if (sql === "COMMIT") {
+          if (scanTransaction && failNextScanCommit) { failNextScanCommit = false; pending.clear(); scanTransaction = false; throw new Error("commit uncertain") }
+          if (scanTransaction) for (const id of pending) committed.add(id)
+          pending.clear(); scanTransaction = false
+          return { rows: [], rowCount: 0 }
+        }
+        if (sql === "ROLLBACK") { pending.clear(); scanTransaction = false; return { rows: [], rowCount: 0 } }
+        if (sql.includes("JOIN LATERAL")) return { rows: [], rowCount: 0 }
+        if (sql.includes('SELECT turn."id" AS "turnId"')) return { rows: [], rowCount: 0 }
+        if (sql.includes("WITH stale")) {
+          scanTransaction = true
+          if (!params) throw new Error("scan parameters missing")
+          scanParams.push([...params])
+          const cursorTime = params[2], cursorId = params[3], wrap = params[4] === true
+          const compare = (left: typeof candidates[number], right: typeof candidates[number]) =>
+            left.scanUpdatedAt.localeCompare(right.scanUpdatedAt) || left.id.localeCompare(right.id)
+          let available = candidates.filter(row => !committed.has(row.id) && !pending.has(row.id))
+          if (typeof cursorTime === "string" && typeof cursorId === "string") {
+            const cursorRow = { ...candidates[0]!, scanUpdatedAt: cursorTime, id: cursorId }
+            available = available.filter(row => wrap ? compare(row, cursorRow) <= 0 : compare(row, cursorRow) > 0)
+          }
+          available.sort(compare)
+          const limit = Number(params[1])
+          const selected = available.slice(0, limit)
+          for (const row of selected) if (!row.hasReviewedGenerationCandidate || row.id === "reviewed-later") pending.add(row.id)
+          return { rows: selected, rowCount: selected.length }
+        }
+        if (sql.startsWith('UPDATE "agent_turns" AS turn')) {
+          const row = candidates.find(candidate => candidate.id === params?.[0])
+          return { rows: row ? [{ id: row.id, sessionId: row.sessionId, queuedLeaseVersion: 5, queuedRevision: 8 }] : [], rowCount: row ? 1 : 0 }
+        }
+        if (sql.startsWith("SAVEPOINT ") || sql.startsWith("ROLLBACK TO SAVEPOINT ") || sql.startsWith("RELEASE SAVEPOINT ")) return { rows: [], rowCount: 1 }
+        return { rows: [], rowCount: 0 }
+      }),
+      release: vi.fn(),
+    }
+    const pool = { connect: vi.fn().mockResolvedValue(client) } as unknown as LeasePool
+    reclaimControl.successfulReviewedTurnId = "reviewed-later"
+
+    await expect(reclaimExpiredTurns(pool, now, 2)).resolves.toEqual([])
+    expect(scanParams.at(-1)).toEqual([now, 2, null, null, false])
+    failNextScanCommit = true
+    await expect(reclaimExpiredTurns(pool, now, 2)).rejects.toThrow("commit uncertain")
+    const retryParams = scanParams.at(-1)
+    expect(retryParams).toEqual([now, 2, "2030-01-01T00:00:00.000", "invalid-b", false])
+    await expect(reclaimExpiredTurns(pool, now, 2)).resolves.toEqual([])
+    expect(scanParams.at(-1)).toEqual(retryParams)
+    await expect(reclaimExpiredTurns(pool, now, 2)).resolves.toEqual([
+      { turnId: "ordinary-later", sessionId: "session-ordinary-later", previousLeaseVersion: 4 },
+      { turnId: "reviewed-later", sessionId: "session-reviewed-later", previousLeaseVersion: 4, dispatchLane: "active_reviewed_fill" },
+    ])
+    expect(scanParams.at(-1)).toEqual([now, 2, "2030-01-01T00:00:00.001", "invalid-d", false])
+    await expect(reclaimExpiredTurns(pool, now, 2)).resolves.toEqual([])
+    expect(scanParams.slice(-2)).toEqual([
+      [now, 2, "2030-01-01T00:00:00.003", "reviewed-later", false],
+      [now, 2, "2030-01-01T00:00:00.003", "reviewed-later", true],
+    ])
+    expect(client.query.mock.calls.filter(([sql]) => sql === "ROLLBACK TO SAVEPOINT active_reviewed_fill_reclaim_candidate")).toHaveLength(8)
   })
 
   it("rolls back only a reviewed candidate when its first-link record is not persisted", async () => {
@@ -207,7 +304,7 @@ describe("recovery scanner persistence helpers", () => {
     const stale = {
       id: "turn-1", userId: "user-1", sessionId: "session-1", sessionUserId: "user-1", sessionStatus: "running", rootTaskId: "root-1",
       source: "user", executionMode: "canonical_task_graph", leaseOwnerId: "worker-1", leaseVersion: 4, leaseStartedAt: start,
-      leaseExpiresAt: expiry, revision: 7, updatedAt: start, queuedLeaseVersion: null, queuedRevision: null,
+      leaseExpiresAt: expiry, revision: 7, updatedAt: start, scanUpdatedAt: "2030-01-01T00:00:00.000", queuedLeaseVersion: null, queuedRevision: null,
       hasReviewedGenerationCandidate: true, ordinaryTurnId: null, ordinarySessionId: null,
     }
     const fake = fakePool((sql, params) => {
@@ -291,7 +388,7 @@ describe("recovery scanner persistence helpers", () => {
         sessionUserId: "ordinary-user", sessionStatus: "running", rootTaskId: null, source: "user", executionMode: null,
         leaseOwnerId: "ordinary-worker", leaseVersion: 7, leaseStartedAt: new Date("2026-09-23T11:00:00Z"),
         leaseExpiresAt: new Date("2026-09-23T11:59:00Z"), revision: 2, updatedAt: new Date("2026-09-23T11:00:00Z"),
-        hasReviewedGenerationCandidate: false, ordinaryTurnId: "ordinary-turn", ordinarySessionId: "ordinary-session",
+        scanUpdatedAt: "2026-09-23T11:00:00.000", hasReviewedGenerationCandidate: false, ordinaryTurnId: "ordinary-turn", ordinarySessionId: "ordinary-session",
         queuedLeaseVersion: 8, queuedRevision: 3 }], rowCount: 1 }
       return { rows: [] }
     })

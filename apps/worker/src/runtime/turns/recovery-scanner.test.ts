@@ -58,7 +58,7 @@ function pool(rows: unknown[] = [], sessionStatus: string | null = "running", qu
       if (sql.includes("WITH stale")) return open ? { rows: [{ id: "turn_1", sessionId: "session_1", userId: "user_1",
         rootTaskId: null, source: "user", executionMode: null, leaseOwnerId: "owner_1", leaseVersion: 8,
         leaseStartedAt: new Date("2026-09-01T00:00:00.000Z"), leaseExpiresAt: new Date("2026-09-01T00:00:00.000Z"),
-        revision: 0, updatedAt: new Date("2026-09-01T00:00:00.000Z"), hasReviewedGenerationCandidate: false,
+        revision: 0, updatedAt: new Date("2026-09-01T00:00:00.000Z"), scanUpdatedAt: "2026-09-01T00:00:00.000", hasReviewedGenerationCandidate: false,
         ordinaryTurnId: "turn_1", ordinarySessionId: "session_1", queuedLeaseVersion: 9, queuedRevision: 1 }], rowCount: 1 } : { rows: [], rowCount: 0 }
       if (sql.includes("WITH candidates AS")) {
         const candidates = matchingLegacyRows(legacyRows)
@@ -101,7 +101,7 @@ function prepareUnprovenReviewedCandidate(fake: ReturnType<typeof pool>) {
       sessionUserId: "user_1", sessionStatus: "running", rootTaskId: "root_1", source: "user",
       executionMode: "canonical_task_graph", leaseOwnerId: "owner_1", leaseVersion: 8,
       leaseStartedAt: new Date("2026-09-01T00:00:00.000Z"), leaseExpiresAt: new Date("2026-09-01T00:00:00.000Z"),
-      revision: 0, updatedAt: new Date("2026-09-01T00:00:00.000Z"), hasReviewedGenerationCandidate: true,
+      revision: 0, updatedAt: new Date("2026-09-01T00:00:00.000Z"), scanUpdatedAt: "2026-09-01T00:00:00.000", hasReviewedGenerationCandidate: true,
       ordinaryTurnId: null, ordinarySessionId: null, queuedLeaseVersion: null, queuedRevision: null }], rowCount: 1 }
     if (sql.startsWith('UPDATE "agent_turns" AS turn')) return { rows: [{ id: "turn_1", sessionId: "session_1",
       queuedLeaseVersion: 9, queuedRevision: 1 }], rowCount: 1 }
@@ -509,7 +509,7 @@ describe("Turn recovery scanner", () => {
         if (sql.includes("WITH stale")) return { rows: [{ id: "turn_1", sessionId: "session_1", userId: "user_1",
           rootTaskId: null, source: "user", executionMode: null, leaseOwnerId: "owner_2", leaseVersion: 1,
           leaseStartedAt: new Date("2026-09-01T00:00:00.000Z"), leaseExpiresAt: new Date("2026-09-01T00:00:00.000Z"),
-          revision: 0, updatedAt: new Date("2026-09-01T00:00:00.000Z"), hasReviewedGenerationCandidate: false,
+          revision: 0, updatedAt: new Date("2026-09-01T00:00:00.000Z"), scanUpdatedAt: "2026-09-01T00:00:00.000", hasReviewedGenerationCandidate: false,
           ordinaryTurnId: "turn_1", ordinarySessionId: "session_1", queuedLeaseVersion: 2, queuedRevision: 1 }], rowCount: 1 }
         if (sql.includes('FROM "agent_turns" AS turn') && sql.includes('LEFT JOIN "agent_outbox" AS dispatch')) return { rows: [{ id: "turn_1", sessionId: "session_1" }], rowCount: 1 }
         if (sql.includes('WHERE turn."id" = $1') && (sql.includes("FOR UPDATE OF turn, session") || sql.includes("FOR UPDATE OF turn, turnSession"))) return { rows: [deliveryTurn({ id: "turn_1" })], rowCount: 1 }

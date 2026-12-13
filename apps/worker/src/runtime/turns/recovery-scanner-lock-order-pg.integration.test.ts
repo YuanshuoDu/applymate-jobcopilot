@@ -149,7 +149,7 @@ describeWithPostgres("Turn dispatch and claim lock order on disposable PostgreSQ
         "leaseStartedAt" timestamptz, "leaseExpiresAt" timestamptz,
         "leaseVersion" integer NOT NULL DEFAULT 0, "revision" integer NOT NULL DEFAULT 0,
         "startedAt" timestamptz, "createdAt" timestamptz NOT NULL DEFAULT now(),
-        "updatedAt" timestamptz NOT NULL DEFAULT now()
+        "updatedAt" timestamp(3) without time zone NOT NULL DEFAULT now()
       )`)
       await client.query(`CREATE TABLE "agent_events" (
         "id" text PRIMARY KEY, "sessionId" text NOT NULL, "turnId" text NOT NULL,
@@ -369,6 +369,80 @@ describeWithPostgres("Turn dispatch and claim lock order on disposable PostgreSQ
       [dispatchId],
     )
     expect(repaired.rows[0]).toMatchObject({ attemptCount: 4, publishedAt: null })
+  }, 15_000)
+
+  it("advances past multiple blocked reviewed pages, rolls back a failed scan, and wraps by millisecond time plus ID", async () => {
+    await pool.query(`TRUNCATE TABLE "${schema}"."agent_turns", "${schema}"."agent_sessions",
+      "${schema}"."application_tasks", "${schema}"."application_task_events", "${schema}"."agent_outbox"`)
+    const userId = `fair-user-${randomUUID()}`, sessionId = `fair-session-${randomUUID()}`
+    const prefix = `fair-turn-${randomUUID()}`, blockedIds = [1, 2, 3, 4].map(index => `${prefix}-blocked-${index}`)
+    const ordinaryId = `${prefix}-ordinary`, now = new Date("2031-02-01T00:00:00.000Z")
+    const seed = await pool.connect()
+    try {
+      await seed.query(`SET search_path TO "${schema}"`)
+      await seed.query(`INSERT INTO "agent_sessions" ("id","userId","status") VALUES ($1,$2,'running')`, [sessionId, userId])
+      for (const [index, turnId] of blockedIds.entries()) {
+        const applicationTaskId = `fair-application-${randomUUID()}`
+        await seed.query(`INSERT INTO "agent_turns"
+          ("id","sessionId","userId","rootTaskId","source","executionMode","input","status","leaseOwnerId",
+           "leaseStartedAt","leaseExpiresAt","leaseVersion","revision","updatedAt")
+          VALUES ($1,$2,$3,NULL,'user',NULL,'{}'::jsonb,'in_progress',NULL,NULL,NULL,1,1,$4::timestamp(3))`,
+        [turnId, sessionId, userId, index < 2 ? "2031-01-30T00:00:00.000" : "2031-01-30T00:00:00.001"])
+        await seed.query(`INSERT INTO "application_tasks"
+          ("id","userId","jobId","sessionId","fillTurnId","fillTurnSessionId","fillTurnUserId","workerTaskId")
+          VALUES ($1,$2,$3,$4,$5,$4,$2,$6)`, [applicationTaskId, userId, `fair-job-${randomUUID()}`,
+          sessionId, turnId, `fair-worker-${randomUUID()}`])
+        await seed.query(`INSERT INTO "application_task_events" ("id","taskId","type","actor","body","data")
+          VALUES ($1,$2,'reviewed_fill_submit_generation_captured','worker','Blocked reviewed generation', '{}'::jsonb)`,
+        [`fair-event-${randomUUID()}`, applicationTaskId])
+      }
+      await seed.query(`INSERT INTO "agent_turns"
+        ("id","sessionId","userId","rootTaskId","source","executionMode","input","status","leaseOwnerId",
+         "leaseStartedAt","leaseExpiresAt","leaseVersion","revision","updatedAt")
+        VALUES ($1,$2,$3,NULL,'user',NULL,'{}'::jsonb,'in_progress','ordinary-owner',$4,$5,2,1,$6::timestamp(3))`,
+      [ordinaryId, sessionId, userId, new Date("2031-01-30T00:00:00.000Z"), new Date("2031-01-31T00:00:00.000Z"), "2031-01-30T00:00:00.002"])
+    } finally { seed.release() }
+
+    const basePool = scopedPool(`${appPrefix}_fair_recovery`), scanParams: unknown[][] = []
+    let scanObserved = false, failFirstScanCommit = true
+    const scanPool: LeasePool = {
+      connect: async () => {
+        const client = await basePool.connect() as PoolClient
+        const query = client.query.bind(client) as (sql: string, values?: unknown[]) => Promise<unknown>
+        return {
+          query: async (sql: string, values?: unknown[]) => {
+            if (sql.includes('"scanUpdatedAt"')) { scanObserved = true; scanParams.push([...(values ?? [])]) }
+            if (sql === "COMMIT" && scanObserved && failFirstScanCommit) {
+              failFirstScanCommit = false
+              throw new Error("synthetic scan commit failure")
+            }
+            return query(sql, values)
+          },
+          release: () => client.release(),
+        } as unknown as PoolClient
+      },
+    }
+    await expect(reclaimExpiredTurns(scanPool, now, 2)).rejects.toThrow("synthetic scan commit failure")
+    expect(scanParams[0]?.slice(1)).toEqual([2, null, null, false])
+    await expect(reclaimExpiredTurns(scanPool, now, 2)).resolves.toEqual([])
+    expect(scanParams[1]?.slice(1)).toEqual([2, null, null, false])
+    await expect(reclaimExpiredTurns(scanPool, now, 2)).resolves.toEqual([])
+    expect(scanParams[2]?.slice(1)).toEqual([2, "2031-01-30T00:00:00.000", blockedIds[1], false])
+    await expect(reclaimExpiredTurns(scanPool, now, 2)).resolves.toEqual([
+      { turnId: ordinaryId, sessionId, previousLeaseVersion: 2 },
+    ])
+    expect(scanParams.slice(-2).map(params => params.slice(1))).toEqual([
+      [2, "2031-01-30T00:00:00.001", blockedIds[3], false],
+      [1, "2031-01-30T00:00:00.001", blockedIds[3], true],
+    ])
+    const blocked = await pool.query(`SELECT "id","status","leaseOwnerId","leaseVersion","revision"
+      FROM "${schema}"."agent_turns" WHERE "id"=ANY($1::text[]) ORDER BY "id"`, [blockedIds])
+    expect(blocked.rows).toHaveLength(4)
+    expect(blocked.rows.every(row => row.status === "in_progress" && row.leaseOwnerId === null
+      && row.leaseVersion === 1 && row.revision === 1)).toBe(true)
+    const ordinary = await pool.query(`SELECT "status","leaseOwnerId","leaseVersion","revision"
+      FROM "${schema}"."agent_turns" WHERE "id"=$1`, [ordinaryId])
+    expect(ordinary.rows).toEqual([{ status: "queued", leaseOwnerId: null, leaseVersion: 3, revision: 2 }])
   }, 15_000)
 
   it("isolates one failed reviewed receipt while ordinary and scheduled Turn recovery commit", async () => {
