@@ -31,7 +31,7 @@ import { bumpRootTaskHistoryEligibleSourceGeneration } from "./root-task-history
 import { readRootTaskHistoryEligibleCoverageCheckpoint } from "./root-task-history-eligible-coverage-checkpoint.js"
 import { runRootTaskHistoryEligibleCoverageStep } from "./root-task-history-eligible-coverage-step.js"
 import { runRootTaskHistoryEligibleVerifierStep } from "./root-task-history-eligible-verifier-step.js"
-import { issueRootTaskHistoryEligibleCoverageCertificate } from "./root-task-history-eligible-coverage-certificate.js"
+import { issueRootTaskHistoryEligibleCoverageCertificate, readRootTaskHistoryEligibleCoverageCertificateStrict } from "./root-task-history-eligible-coverage-certificate.js"
 import { readCertifiedRootTaskHistoryEligibleWindow } from "./root-task-history-certified-eligible-window.js"
 import { rootTaskHistoryEligibleScopeKey } from "./root-task-history-eligible-window.js"
 import { projectRootTaskHistory } from "./root-task-history.js"
@@ -322,6 +322,59 @@ function deferred<T>() {
   return { promise, resolve }
 }
 
+type AppendBoundaryObservation = {
+  candidateCount: string; runCount: string; candidateTurnId: string | null; candidateXid8: string | null
+  oldestTurnId: string | null; oldestXid8: string | null; newestTurnId: string | null; newestXid8: string | null
+  isCertified: boolean | null; generation: string | null; certificateSourceGeneration: string | null
+  certificateProducerRevision: string | null; certificateVerifierRevision: string | null
+  terminalEvents: string; terminalWitnesses: string; terminalWitnessOutboxes: string; eventSequence: string | null
+}
+type PgGateAppendScope = Readonly<{ userId: string; sourceGeneration: string; turnId: string; rootTaskId: string }>
+const APPEND_BOUNDARY_SQL = `SELECT
+  (SELECT COUNT(*)::text FROM "agent_root_history_eligible_candidates" candidate
+    WHERE candidate."userId"=$1 AND candidate."sessionId"=$2 AND candidate."semanticsVersion"=$5
+      AND candidate."sourceGeneration"=$3::bigint) AS "candidateCount",
+  (SELECT COUNT(*)::text FROM "agent_root_history_session_runs" run
+    WHERE run."userId"=$1 AND run."sessionId"=$2 AND run."semanticsVersion"=$5
+      AND run."sourceGeneration"=$3::bigint) AS "runCount",
+  (SELECT candidate."turnId" FROM "agent_root_history_eligible_candidates" candidate
+    WHERE candidate."userId"=$1 AND candidate."sessionId"=$2 AND candidate."semanticsVersion"=$5
+      AND candidate."sourceGeneration"=$3::bigint AND candidate."turnId"=$4 AND candidate."rootTaskId"=$6 LIMIT 1) AS "candidateTurnId",
+  (SELECT candidate."terminalWitnessXid8"::text FROM "agent_root_history_eligible_candidates" candidate
+    WHERE candidate."userId"=$1 AND candidate."sessionId"=$2 AND candidate."semanticsVersion"=$5
+      AND candidate."sourceGeneration"=$3::bigint AND candidate."turnId"=$4 AND candidate."rootTaskId"=$6 LIMIT 1) AS "candidateXid8",
+  (SELECT run."oldestTurnId" FROM "agent_root_history_session_runs" run
+    WHERE run."userId"=$1 AND run."sessionId"=$2 AND run."semanticsVersion"=$5
+      AND run."sourceGeneration"=$3::bigint LIMIT 1) AS "oldestTurnId",
+  (SELECT run."oldestXid8"::text FROM "agent_root_history_session_runs" run
+    WHERE run."userId"=$1 AND run."sessionId"=$2 AND run."semanticsVersion"=$5
+      AND run."sourceGeneration"=$3::bigint LIMIT 1) AS "oldestXid8",
+  (SELECT run."newestTurnId" FROM "agent_root_history_session_runs" run
+    WHERE run."userId"=$1 AND run."sessionId"=$2 AND run."semanticsVersion"=$5
+      AND run."sourceGeneration"=$3::bigint LIMIT 1) AS "newestTurnId",
+  (SELECT run."newestXid8"::text FROM "agent_root_history_session_runs" run
+    WHERE run."userId"=$1 AND run."sessionId"=$2 AND run."semanticsVersion"=$5
+      AND run."sourceGeneration"=$3::bigint LIMIT 1) AS "newestXid8",
+  (SELECT run."isCertified" FROM "agent_root_history_session_runs" run
+    WHERE run."userId"=$1 AND run."sessionId"=$2 AND run."semanticsVersion"=$5
+      AND run."sourceGeneration"=$3::bigint LIMIT 1) AS "isCertified",
+  (SELECT generation."generation"::text FROM "agent_root_history_eligible_source_generations" generation
+    WHERE generation."userId"=$1 AND generation."semanticsVersion"=$5) AS "generation",
+  (SELECT certificate."sourceGeneration"::text FROM "agent_root_history_eligible_coverage_certificates" certificate
+    WHERE certificate."userId"=$1 AND certificate."semanticsVersion"=$5) AS "certificateSourceGeneration",
+  (SELECT certificate."producerRevision"::text FROM "agent_root_history_eligible_coverage_certificates" certificate
+    WHERE certificate."userId"=$1 AND certificate."semanticsVersion"=$5) AS "certificateProducerRevision",
+  (SELECT certificate."verifierRevision"::text FROM "agent_root_history_eligible_coverage_certificates" certificate
+    WHERE certificate."userId"=$1 AND certificate."semanticsVersion"=$5) AS "certificateVerifierRevision",
+  (SELECT COUNT(*)::text FROM "agent_events" event WHERE event."sessionId"=$2 AND event."turnId"=$4
+    AND event."type"='turn.completed') AS "terminalEvents",
+  (SELECT COUNT(*)::text FROM "agent_events" event WHERE event."sessionId"=$2 AND event."turnId"=$4
+    AND event."type"='agent.plan.root_task_history_chronology_witness' AND event."payload"->>'boundary'='root_terminal') AS "terminalWitnesses",
+  (SELECT COUNT(*)::text FROM "agent_outbox" outbox WHERE outbox."aggregateId"=$2 AND outbox."topic"='agent.events'
+    AND outbox."payload"->>'turnId'=$4 AND outbox."payload"->>'type'='agent.plan.root_task_history_chronology_witness'
+    AND outbox."payload"->'payload'->>'boundary'='root_terminal') AS "terminalWitnessOutboxes",
+  (SELECT session."eventSequence"::text FROM "agent_sessions" session WHERE session."id"=$2 AND session."userId"=$1) AS "eventSequence"`
+
 type PgGate = {
   sessionId: string
   point: "after_begin" | "before_commit"
@@ -330,6 +383,9 @@ type PgGate = {
   backendIdentity?: ReturnType<typeof deferred<{ pid: number; applicationName: string }>>
   rollbackOnCommit?: boolean
   inspection?: ReturnType<typeof deferred<{ events: string; outboxes: string; eventSequence: string } | undefined>>
+  appendScope?: PgGateAppendScope
+  appendInspection?: ReturnType<typeof deferred<AppendBoundaryObservation | undefined>>
+  externalAppendInspection?: ReturnType<typeof deferred<AppendBoundaryObservation | undefined>>
 }
 
 function testPool(applicationName: string, gate?: PgGate): Pick<Pool, "connect"> {
@@ -351,6 +407,14 @@ function testPool(applicationName: string, gate?: PgGate): Pick<Pool, "connect">
           return result
         })()
         return (async () => {
+          if (gate.appendScope) {
+            const values = [gate.appendScope.userId, gate.sessionId, gate.appendScope.sourceGeneration,
+              gate.appendScope.turnId, OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION, gate.appendScope.rootTaskId]
+            const inside = await client.query<AppendBoundaryObservation>(APPEND_BOUNDARY_SQL, values)
+            const outside = await pool!.query<AppendBoundaryObservation>(APPEND_BOUNDARY_SQL, values)
+            gate.appendInspection?.resolve(inside.rows[0])
+            gate.externalAppendInspection?.resolve(outside.rows[0])
+          }
           if (gate.rollbackOnCommit) {
             const state = await client.query<{ events: string; outboxes: string; eventSequence: string }>(`SELECT
               (SELECT COUNT(*)::text FROM "agent_events" WHERE "sessionId"=$1 AND "type"='agent.plan.root_task_history_chronology_witness'
@@ -1954,6 +2018,168 @@ describePg("root task history Session authorization PostgreSQL serialization", (
       await Promise.all([firstPool.end(), resumePool.end()])
     }
   })
+
+  it("keeps a certified generation stable across committed terminal appends and rolls back an uncommitted append", async () => {
+    const userId = await createUser()
+    const sourceSession = await createSession(userId), appendSession = await createSession(userId), readerSession = await createSession(userId)
+    await setConsent(userId, true, 0)
+    const source = await createTurn(userId, sourceSession)
+    await addCanonicalTaskGraph(source)
+    await setMatchingHistoryObjective(source)
+    const sourcePrepared = await prepareCompletedStep(source)
+    const sourceTerminal = await commitTurnTerminal(pool!, {
+      owner: sourcePrepared.owner, response: JSON.stringify({ response: "Certified source fixture" }), now: sourcePrepared.now,
+      stepId: source.stepId, finalItemId: `history-final-${source.turnId}`,
+      finalContent: { text: "Certified source fixture" }, stepCount: 1, toolCallCount: 0,
+      usage: { inputTokens: 1, outputTokens: 1, estimatedCostUsd: 0 },
+    }, undefined, { persistTerminalLocator: true, maintainEligibleDirectory: true })
+    const sourceTerminalEvent = sourceTerminal.events.find(event => event.type === "turn.completed")
+    if (!sourceTerminalEvent) throw new Error("Canonical source terminal event is missing")
+    const sourceWitness = await readChronologyWitness({ userId, sessionId: sourceSession, turnId: source.turnId,
+      rootTaskId: source.rootTaskId, boundary: "root_terminal", boundaryEventId: sourceTerminalEvent.id })
+    expect(sourceWitness).toBeDefined()
+
+    const certificate = await certifyHistoryFixture(userId, [sourceSession])
+    const readAuthority = () => inLocatorHistoryTransaction(userId, async (client, lock) => {
+      const current = await readRootTaskHistoryEligibleCoverageCertificateStrict(client,
+        { userId, semanticsVersion: OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION }, lock)
+      const generation = await client.query<{ generation: string }>(`SELECT "generation"::text AS generation
+        FROM "agent_root_history_eligible_source_generations" WHERE "userId"=$1 AND "semanticsVersion"=$2`,
+      [userId, OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION])
+      return { current, generation: generation.rows[0]?.generation }
+    })
+    const assertAuthorityUnchanged = async () => expect(await readAuthority()).toEqual({
+      current: { status: "exact", certificate }, generation: certificate.sourceGeneration,
+    })
+    await assertAuthorityUnchanged()
+
+    const append = await createTurn(userId, appendSession)
+    await addCanonicalTaskGraph(append)
+    await setMatchingHistoryObjective(append)
+    const appendPrepared = await prepareCompletedStep(append)
+    const appendBefore = await chronologyState(appendSession)
+    const appendValues = [userId, appendSession, certificate.sourceGeneration, append.turnId,
+      OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION, append.rootTaskId]
+    const appendGate: PgGate = { sessionId: appendSession, point: "before_commit", reached: deferred<void>(), resume: deferred<void>(),
+      appendScope: { userId, sourceGeneration: certificate.sourceGeneration, turnId: append.turnId, rootTaskId: append.rootTaskId },
+      appendInspection: deferred<AppendBoundaryObservation | undefined>(),
+      externalAppendInspection: deferred<AppendBoundaryObservation | undefined>() }
+    const appendCommit = commitTurnTerminal(testPool(`history-certified-append-${suffix}`, appendGate) as never, {
+      owner: appendPrepared.owner, response: JSON.stringify({ response: "Committed certified append" }), now: appendPrepared.now,
+      stepId: append.stepId, finalItemId: `history-final-${append.turnId}`,
+      finalContent: { text: "Committed certified append" }, stepCount: 1, toolCallCount: 0,
+      usage: { inputTokens: 1, outputTokens: 1, estimatedCostUsd: 0 },
+    }, undefined, { persistTerminalLocator: true, maintainEligibleDirectory: true })
+    try {
+      await Promise.race([appendGate.reached.promise, appendCommit.then(() => {
+        throw new Error("Certified append transaction passed its commit gate unexpectedly")
+      }, error => { throw error })])
+      const [staged, external] = await Promise.all([appendGate.appendInspection!.promise, appendGate.externalAppendInspection!.promise])
+      expect(external).toMatchObject({ candidateCount: "0", runCount: "0", candidateTurnId: null,
+        oldestTurnId: null, newestTurnId: null, terminalEvents: "0", terminalWitnesses: "0", terminalWitnessOutboxes: "0",
+        generation: certificate.sourceGeneration, certificateSourceGeneration: certificate.sourceGeneration,
+        certificateProducerRevision: certificate.producerRevision, certificateVerifierRevision: certificate.verifierRevision,
+        eventSequence: appendBefore?.eventSequence })
+      expect(staged).toMatchObject({ candidateCount: "1", runCount: "1", candidateTurnId: append.turnId,
+        oldestTurnId: append.turnId, newestTurnId: append.turnId, isCertified: false,
+        terminalEvents: "1", terminalWitnesses: "1", terminalWitnessOutboxes: "1",
+        generation: certificate.sourceGeneration, certificateSourceGeneration: certificate.sourceGeneration,
+        certificateProducerRevision: certificate.producerRevision, certificateVerifierRevision: certificate.verifierRevision })
+      expect(staged?.candidateXid8).toBe(staged?.oldestXid8)
+      expect(staged?.candidateXid8).toBe(staged?.newestXid8)
+      expect(BigInt(staged?.candidateXid8 ?? "0")).toBeGreaterThan(BigInt(sourceWitness!.xid8))
+      expect(BigInt(staged?.eventSequence ?? "0")).toBeGreaterThan(BigInt(appendBefore?.eventSequence ?? "0"))
+      appendGate.resume.resolve()
+      const committed = await appendCommit
+      const event = committed.events.find(candidate => candidate.type === "turn.completed")
+      if (!event) throw new Error("Committed append terminal event is missing")
+      const witness = await readChronologyWitness({ userId, sessionId: appendSession, turnId: append.turnId,
+        rootTaskId: append.rootTaskId, boundary: "root_terminal", boundaryEventId: event.id })
+      expect(witness).toBeDefined()
+      expect(witness!.xid8).toBe(staged?.candidateXid8)
+      expect(await pool!.query<AppendBoundaryObservation>(APPEND_BOUNDARY_SQL, appendValues).then(result => result.rows[0]))
+        .toEqual(staged)
+      await assertAuthorityUnchanged()
+    } finally {
+      appendGate.resume.resolve()
+      await Promise.allSettled([appendCommit])
+    }
+
+    const rollback = await createTurn(userId, appendSession)
+    await addCanonicalTaskGraph(rollback)
+    await setMatchingHistoryObjective(rollback)
+    const rollbackPrepared = await prepareCompletedStep(rollback), beforeRollback = await chronologyState(appendSession)
+    const rollbackGate: PgGate = { sessionId: appendSession, point: "before_commit", rollbackOnCommit: true,
+      reached: deferred<void>(), resume: deferred<void>(), appendScope: { userId, sourceGeneration: certificate.sourceGeneration,
+        turnId: rollback.turnId, rootTaskId: rollback.rootTaskId },
+      inspection: deferred<{ events: string; outboxes: string; eventSequence: string } | undefined>(),
+      appendInspection: deferred<AppendBoundaryObservation | undefined>(),
+      externalAppendInspection: deferred<AppendBoundaryObservation | undefined>() }
+    const rollbackCommit = commitTurnTerminal(testPool(`history-certified-rollback-${suffix}`, rollbackGate) as never, {
+      owner: rollbackPrepared.owner, response: JSON.stringify({ response: "Rolled back certified append" }), now: rollbackPrepared.now,
+      stepId: rollback.stepId, finalItemId: `history-final-${rollback.turnId}`,
+      finalContent: { text: "Rolled back certified append" }, stepCount: 1, toolCallCount: 0,
+      usage: { inputTokens: 1, outputTokens: 1, estimatedCostUsd: 0 },
+    }, undefined, { persistTerminalLocator: true, maintainEligibleDirectory: true })
+    await expect(rollbackCommit).rejects.toThrow("intentional chronology transaction rollback")
+    const [rolledBackStage, committedOnly] = await Promise.all([rollbackGate.appendInspection!.promise,
+      rollbackGate.externalAppendInspection!.promise])
+    expect(rolledBackStage).toMatchObject({ candidateCount: "2", runCount: "1", candidateTurnId: rollback.turnId,
+      oldestTurnId: append.turnId, newestTurnId: rollback.turnId, isCertified: false,
+      terminalEvents: "1", terminalWitnesses: "1", terminalWitnessOutboxes: "1",
+      generation: certificate.sourceGeneration, certificateSourceGeneration: certificate.sourceGeneration,
+      certificateProducerRevision: certificate.producerRevision, certificateVerifierRevision: certificate.verifierRevision })
+    expect(BigInt(rolledBackStage?.oldestXid8 ?? "0")).toBeLessThan(BigInt(rolledBackStage?.newestXid8 ?? "0"))
+    expect(rolledBackStage?.candidateXid8).toBe(rolledBackStage?.newestXid8)
+    expect(committedOnly).toMatchObject({ candidateCount: "1", runCount: "1", candidateTurnId: null,
+      oldestTurnId: append.turnId, newestTurnId: append.turnId, isCertified: false,
+      terminalEvents: "0", terminalWitnesses: "0", terminalWitnessOutboxes: "0",
+      generation: certificate.sourceGeneration, certificateSourceGeneration: certificate.sourceGeneration,
+      certificateProducerRevision: certificate.producerRevision, certificateVerifierRevision: certificate.verifierRevision,
+      eventSequence: beforeRollback?.eventSequence })
+    expect(await rollbackGate.inspection?.promise).toMatchObject({ events: "2", outboxes: "2" })
+    expect(await chronologyState(appendSession)).toEqual(beforeRollback)
+    expect(await readReleaseLocatorState(rollback)).toMatchObject({ status: "in_progress", terminalEventId: null,
+      terminalWitnessEventId: null, terminalWitnessXid8: null })
+    const rollbackStatus = await pool!.query<{ turnStatus: string; rootStatus: string; terminalEvents: string }>(`SELECT turn."status" AS "turnStatus",
+      root."status" AS "rootStatus", (SELECT COUNT(*)::text FROM "agent_events" event WHERE event."sessionId"=turn."sessionId"
+        AND event."turnId"=turn."id" AND event."type"='turn.completed') AS "terminalEvents"
+      FROM "agent_turns" turn JOIN "sub_agent_tasks" root ON root."id"=turn."rootTaskId"
+      WHERE turn."id"=$1 AND turn."sessionId"=$2 AND turn."userId"=$3 AND root."turnId"=turn."id"` ,
+    [rollback.turnId, appendSession, userId])
+    expect(rollbackStatus.rows).toEqual([{ turnStatus: "in_progress", rootStatus: "running", terminalEvents: "0" }])
+    await assertAuthorityUnchanged()
+    const afterRollback = await pool!.query<AppendBoundaryObservation>(APPEND_BOUNDARY_SQL, [userId, appendSession,
+      certificate.sourceGeneration, rollback.turnId, OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION, rollback.rootTaskId])
+    expect(afterRollback.rows[0]).toMatchObject({ candidateCount: "1", runCount: "1", candidateTurnId: null,
+      terminalEvents: "0", terminalWitnesses: "0", terminalWitnessOutboxes: "0", eventSequence: beforeRollback?.eventSequence })
+    expect(await pool!.query<AppendBoundaryObservation>(APPEND_BOUNDARY_SQL, appendValues).then(result => result.rows[0]))
+      .toMatchObject({ candidateCount: "1", runCount: "1", candidateTurnId: append.turnId,
+        oldestTurnId: append.turnId, newestTurnId: append.turnId, isCertified: false,
+        generation: certificate.sourceGeneration, certificateSourceGeneration: certificate.sourceGeneration,
+        certificateProducerRevision: certificate.producerRevision, certificateVerifierRevision: certificate.verifierRevision })
+
+    const reader = await createTurn(userId, readerSession)
+    await setMatchingHistoryObjective(reader)
+    await appendRootTurnStarted(reader)
+    const fenceInput: RootTaskHistoryFenceInput = { lease: reader.lease, rootTaskId: reader.rootTaskId,
+      rootAttemptCount: 1, stepId: reader.stepId, now: new Date(), crossSessionRootTaskHistoryEnabled: true }
+    const store = createPgDirectRootTaskHistoryStore(pool!)
+    const authorizedRead = await inLocatorHistoryTransaction(userId, (client, lock) =>
+      withRootTaskHistorySessionAuthorization(client, workerInput(reader), async (authorized, authorization, allowed) => {
+        expect(allowed).toBe(true)
+        return store.loadCertifiedWithClient(authorized, { fenceInput, authorization, historyReadAllowed: allowed }, lock)
+      }))
+    expect(authorizedRead.historyReadAllowed).toBe(true)
+    expect(authorizedRead.workResult.status).toBe("exact")
+    if (authorizedRead.workResult.status !== "exact") throw new Error("Certified append reader returned unavailable")
+    expect(authorizedRead.workResult.outcomes).toEqual(expect.arrayContaining([
+      expect.objectContaining({ sourceTurnId: source.turnId, sourceRootTaskId: source.rootTaskId }),
+      expect.objectContaining({ sourceTurnId: append.turnId, sourceRootTaskId: append.rootTaskId }),
+    ]))
+    expect(authorizedRead.workResult.outcomes.map(outcome => outcome.sourceTurnId)).not.toContain(rollback.turnId)
+    expect(authorizedRead.workResult.packet).not.toBeNull()
+  }, 90_000)
 
   it("reads a real certified historical packet and recovers after an exact source row is busy", async () => {
     const userId = await createUser()
