@@ -13,7 +13,7 @@ import { rootBudgetAllTerminalEvaluationStepId } from "./turn-engine-root-contin
 import type { RootAllTerminalResultProjection } from "./turn-engine-root-terminal-result-projection.js"
 import { appendTurnEngineEventBatch } from "./turn-engine-event-batch.js"
 import type { RootBudgetWaitPool } from "../subagents/root-budget-wait-db.js"
-import type { TurnEngineEventInput, TurnEngineStep } from "./turn-engine-types.js"
+import { TurnEngineError, type TurnEngineEventInput, type TurnEngineStep } from "./turn-engine-types.js"
 import { rootTerminalModelRequestDigest, rootTerminalResultsProjectionDigest, rootTerminalResultsContextMatchesRequest,
   rootTerminalResultsRequestMatchesProjection, snapshotRootTerminalModelRequest, type RootTerminalResultsContextInput } from "./root-budget-terminal-result-model-request.js"
 import { assertRootTerminalInputFence, readRootTerminalAgendaReceipt, readRootTerminalBindingReceipt,
@@ -32,6 +32,7 @@ type ProofState = { owner: TurnExecutionOwnerFence; stepId: string; bindingEvent
 
 export type RootTerminalEvaluationStartInput = Readonly<{ owner: TurnExecutionOwnerFence; stepId?: string; inputThroughSequence: bigint;
   consumedInputIds: readonly string[]; modelProfileSnapshot: RepositoryJsonValue; now: Date; causationId: string | null }>
+type RenewalAwareTerminalStartInput = RootTerminalEvaluationStartInput & Readonly<{ locationRenewal?: true }>
 export type RootTerminalEvaluationExecutionStartInput = Omit<RootTerminalEvaluationStartInput, "owner"> & Readonly<{ identity: TurnExecutionOwnerFence }>
 export type RootTerminalEvaluationStartResult = Readonly<{ kind: "not_applicable" }> | Readonly<{ kind: "started"; step: TurnEngineStep;
   projection: RootAllTerminalResultProjection; startedEventId: string; startedCausationId: string; remainingTurnSteps: number }>
@@ -79,11 +80,12 @@ function modelProfileMatches(value: unknown, request: HarnessModelRequest): bool
   return !!profile && profile.provider === request.provider && profile.model === request.model
 }
 
-export async function startRootTerminalEvaluation(pool: RootBudgetWaitPool, input: RootTerminalEvaluationStartInput): Promise<RootTerminalEvaluationStartResult> {
+export async function startRootTerminalEvaluation(pool: RootBudgetWaitPool, input: RenewalAwareTerminalStartInput): Promise<RootTerminalEvaluationStartResult> {
   const { owner } = input
   if (!ownerValid(owner) || typeof input.inputThroughSequence !== "bigint" || cursor(input.inputThroughSequence) === null
     || input.stepId !== undefined && !text(input.stepId) || !failInputIds(input.consumedInputIds) || !(input.now instanceof Date)
     || !Number.isFinite(input.now.getTime()) || input.causationId !== null && !text(input.causationId)
+    || input.locationRenewal !== undefined && input.locationRenewal !== true
     || !rootTerminalModelProfileSnapshot(input.modelProfileSnapshot)) fail("start_input_invalid")
   if (!rootChildSharedStepBudgetEnabled()) return { kind: "not_applicable" }
   return withRootBudgetWaitConsumerTransaction({ pool, userId: owner.userId, work: async ({ transaction, client }) => {
@@ -92,6 +94,7 @@ export async function startRootTerminalEvaluation(pool: RootBudgetWaitPool, inpu
     if (!state) return { kind: "not_applicable" }
     const { reservations, projection } = state
     if (reservations.rootContinuationPhase !== "all_terminal_evaluation" && reservations.rootContinuationPhase !== "all_terminal_consumed") return { kind: "not_applicable" }
+    if (input.locationRenewal === true) throw new TurnEngineError("persistence_conflict", "Objective location renewal cannot use a Root terminal Step")
     const reservedStepId = reservations.rootContinuationStepId
     if (!text(reservedStepId) || input.stepId !== undefined && input.stepId !== reservedStepId) fail("reservation_mismatch")
     const stepId = reservedStepId
