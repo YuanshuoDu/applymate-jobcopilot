@@ -3498,6 +3498,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     reviewedSessionIds.push(sessionId)
     reviewedSessionOwners.set(sessionId, userId)
     let sourceWorker: Child | undefined
+    const priorReportScoreFloorWrite = process.env.AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED
     try {
       const user = await testDb.user.create({ data: { id: userId, email: `${userId}@example.test`,
         name: "Synthetic Score Floor Candidate", plan: "pro", phone: "+353000000000", location: "Dublin",
@@ -3539,6 +3540,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       await stopFixture(worker)
       worker = undefined
       const { POST: startObjective } = await import("@/app/api/agent/sessions/[id]/start-objective/route")
+      process.env.AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED = "true"
       const response = await startObjective(apiRequest(`/api/agent/sessions/${sessionId}/start-objective`, token, "POST", {
         schemaVersion, clientMessageId: startKey, objective, content: [{ type: "text", text: objective }],
         verificationRequirements: requirements, reportScoreFloor: 9,
@@ -3583,6 +3585,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         [1, "ready"], [2, "ready"], [3, "rejected"], [4, "ready"],
         [5, "ready"], [6, "ready"], [7, "ready"], [8, "rejected"],
       ])
+      delete process.env.AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED
+      expect(process.env.AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED).toBeUndefined()
       const reportResponse = await getObjectiveJourneyReport(sessionId, finalItemId, token)
       expect(reportResponse.status).toBe(200)
       const report = jsonRecord((await jsonResponse(reportResponse)).report)
@@ -3641,6 +3645,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       expect(foreignReport.status).toBe(404)
       selectedJobFullLoopPhase("objective_score_floor_nine_verified")
     } finally {
+      if (priorReportScoreFloorWrite === undefined) delete process.env.AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED
+      else process.env.AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED = priorReportScoreFloorWrite
       if (sourceWorker && worker === sourceWorker && !exited(sourceWorker)) {
         await stopFixture(sourceWorker)
         worker = undefined
@@ -4565,6 +4571,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     reviewedSessionOwners.set(sessionId, userId)
     let sourceWorker: Child | undefined
     let gate: ObjectiveFillWaveGate | undefined
+    const priorReportScoreFloorWrite = process.env.AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED
     try {
       const waveUser = await testDb.user.create({ data: { id: userId, email: `${userId}@example.test`,
         name: "Synthetic Objective Wave Candidate", plan: "pro", phone: "+353000000000", location: "Dublin",
@@ -4623,6 +4630,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       const { POST: startObjective } = await import("@/app/api/agent/sessions/[id]/start-objective/route")
       await stopFixture(worker)
       worker = undefined
+      process.env.AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED = "true"
       const startResponse = await startObjective(apiRequest(`/api/agent/sessions/${sessionId}/start-objective`, token, "POST", {
         schemaVersion, clientMessageId: startKey, objective, content: [{ type: "text", text: objective }],
         verificationRequirements: requirements, reportScoreFloor: 8,
@@ -4680,7 +4688,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       const taskById = new Map(sourceTasks.map(task => [task.id, task] as const))
       const candidates: Array<{ ordinal: number; jobId: string; resumeId: string; routeOrdinal: number;
         writerTaskId: string; reviewerTaskId: string; artifactRef: { artifactId: string; version: number; contentHash: string; sourceDigest: string };
-        expectedCoverLetterSha256: string; corrected: boolean }> = []
+        expectedReviewHash: string; expectedCoverLetterSha256: string; corrected: boolean }> = []
       for (const ordinal of selectedOrdinals) {
         const slot = marker.slots.find(value => value.slotId === `tailor-${ordinal}`)
         if (!slot || (ordinal === 2 || ordinal === 6) !== Boolean(slot.correction)) throw new Error("Objective wave correction shape is invalid")
@@ -4695,6 +4703,10 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         const writerResult = await reviewedSourceStructuredResult(writer.status, writer.result, "writer")
         const reviewerResult = await reviewedSourceStructuredResult(reviewer.status, reviewer.result, "reviewer")
         expect(reviewerResult.reviewStatus).toBe("passed")
+        const expectedReviewHash = jsonString(reviewerResult, "reviewHash")
+        if (!expectedReviewHash || !/^sha256:[a-f0-9]{64}$/.test(expectedReviewHash)) {
+          throw new Error("Objective wave persisted Reviewer result is incomplete")
+        }
         const ref = jsonRecord(writerResult.artifactRef), jobId = jsonString(jsonRecord(writer.context)?.selectedJobPreparation, "jobId")
         const resumeId = jobId ? adaptedResumeByJob.get(jobId) : undefined
         if (!ref || !jobId || !resumeId || !Number.isSafeInteger(ref.version)
@@ -4715,7 +4727,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         if (typeof artifact.content !== "string") throw new Error("Objective wave approved artifact has no exact letter text")
         expect(artifact).toMatchObject({ contentHash: ref.contentHash, sourceDigest: ref.sourceDigest })
         expect(review.status).toBe("passed")
-        candidates.push({ ordinal, jobId, resumeId, routeOrdinal, writerTaskId, reviewerTaskId,
+        candidates.push({ ordinal, jobId, resumeId, routeOrdinal, writerTaskId, reviewerTaskId, expectedReviewHash,
           artifactRef: { artifactId: ref.artifactId, version: Number(ref.version), contentHash: ref.contentHash, sourceDigest: ref.sourceDigest },
           expectedCoverLetterSha256: createHash("sha256").update(artifact.content).digest("hex"),
           corrected: Boolean(slot.correction) })
@@ -4758,6 +4770,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         requirementFixture.OBJECTIVE_WAVE_REQUIREMENT_QUOTE, requirementFixture.OBJECTIVE_WAVE_RUST_REQUIREMENT_QUOTE]
         .some(privateId => initialReportJson.includes(privateId))).toBe(false)
 
+      delete process.env.AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED
+      expect(process.env.AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED).toBeUndefined()
       if (sourceWorker && !exited(sourceWorker)) await stopFixture(sourceWorker)
       worker = spawnFixture("worker", userId, "objective_wave")
       await waitLine(worker, "WORKER_READY", 90_000)
@@ -5992,7 +6006,43 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
             && artifactRef.sourceDigest === candidate.artifactRef.sourceDigest)).toBe(true)
           expect(Boolean(reviewerReceipt && artifactRef && reviewerReceipt.artifactVersion === artifactRef.version
             && reviewerReceipt.outcome === "passed")).toBe(true)
-          if (!artifactRef || !reviewerReceipt) throw new Error("Objective artifact or Reviewer receipt evidence is unavailable")
+          if (!artifactRef || !reviewerReceipt || !candidate) throw new Error("Objective artifact or Reviewer receipt evidence is unavailable")
+          const persistedVersions = await testDb.agentArtifactVersion.findMany({ where: {
+            userId, sessionId, jobId: candidate.jobId, taskId: candidate.writerTaskId,
+            artifactId: artifactRef.artifactId, version: artifactRef.version,
+          }, take: 2, select: { id: true, userId: true, sessionId: true, jobId: true, taskId: true,
+            artifactId: true, version: true, contentHash: true, sourceDigest: true } })
+          const version = persistedVersions.length === 1 ? persistedVersions[0] : null
+          const persistedReviews = version ? await testDb.agentArtifactReview.findMany({ where: {
+            artifactVersionId: version.id, userId, sessionId, jobId: candidate.jobId, taskId: candidate.reviewerTaskId,
+            artifactId: artifactRef.artifactId, version: artifactRef.version, contentHash: artifactRef.contentHash,
+            sourceDigest: artifactRef.sourceDigest, currentSourceDigest: artifactRef.sourceDigest,
+            status: "passed", reviewHash: candidate.expectedReviewHash,
+          }, take: 2, select: { artifactVersionId: true, userId: true, sessionId: true, jobId: true, taskId: true,
+            artifactId: true, version: true, contentHash: true, sourceDigest: true, currentSourceDigest: true,
+            status: true, reviewHash: true, toolCallId: true } }) : []
+          const review = persistedReviews.length === 1 ? persistedReviews[0] : null
+          const exactPersistedPair = Boolean(version && review
+            && version.userId === userId && version.sessionId === sessionId && version.jobId === candidate.jobId
+            && version.taskId === candidate.writerTaskId && version.artifactId === artifactRef.artifactId
+            && version.version === artifactRef.version && version.contentHash === artifactRef.contentHash
+            && version.sourceDigest === artifactRef.sourceDigest
+            && review.artifactVersionId === version.id && review.userId === userId && review.sessionId === sessionId
+            && review.jobId === candidate.jobId && review.taskId === candidate.reviewerTaskId
+            && review.artifactId === artifactRef.artifactId && review.version === artifactRef.version
+            && review.contentHash === artifactRef.contentHash && review.sourceDigest === artifactRef.sourceDigest
+            && review.currentSourceDigest === artifactRef.sourceDigest && review.status === "passed"
+            && review.reviewHash === candidate.expectedReviewHash && typeof review.toolCallId === "string"
+            && review.toolCallId.length > 0)
+          const expectedReceiptKey = exactPersistedPair && version && review ? `review-${createHash("sha256").update(JSON.stringify([
+            "agent-harness.v2.objective-slot-reviewer-receipt", userId, sessionId, finalItemId, sourceTurnId,
+            sourceRootTaskId, graphRow.revision, ordinal, candidate.jobId, candidate.writerTaskId,
+            candidate.reviewerTaskId, version.id, artifactRef.artifactId, artifactRef.version,
+            artifactRef.contentHash, artifactRef.sourceDigest, review.artifactVersionId, review.toolCallId,
+            review.status, review.reviewHash,
+          ])).digest("hex")}` : null
+          expect(Boolean(exactPersistedPair && expectedReceiptKey
+            && reviewerReceipt.receiptKey === expectedReceiptKey)).toBe(true)
           artifactRefs.set(ordinal, artifactRef)
           reviewerReceipts.set(ordinal, reviewerReceipt)
           const serialized = JSON.stringify({ artifactEvidence: artifactEnvelope.artifactEvidence, reviewerReceipt: reviewerEnvelope.reviewerReceipt })
@@ -6033,6 +6083,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           expect(Object.hasOwn(await jsonResponse(staleReviewer), "reviewerReceipt")).toBe(false)
         }
         const postArtifactStats = await requestFixtureStats()
+        expect(isDeepStrictEqual(postArtifactStats, artifactBaselineStats)).toBe(true)
         expect(postArtifactStats.objectiveGetCounts).toEqual(artifactBaselineStats.objectiveGetCounts)
         expect(postArtifactStats.objectiveSubmitReceipts).toEqual(artifactBaselineStats.objectiveSubmitReceipts)
         expect(postArtifactStats.submitCount).toBe(artifactBaselineStats.submitCount)
@@ -6111,6 +6162,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       await verifyObjectiveArtifactReceipts()
       selectedJobFullLoopPhase("objective_wave_artifact_receipts_verified")
     } finally {
+      if (priorReportScoreFloorWrite === undefined) delete process.env.AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED
+      else process.env.AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED = priorReportScoreFloorWrite
       if (sourceWorker && worker !== sourceWorker && !exited(sourceWorker)) await stopFixture(sourceWorker)
       if (worker && !exited(worker)) await stopFixture(worker)
       worker = undefined

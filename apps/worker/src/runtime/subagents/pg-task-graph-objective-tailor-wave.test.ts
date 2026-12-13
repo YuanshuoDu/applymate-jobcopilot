@@ -131,6 +131,7 @@ describe("Objective Tailor wave PostgreSQL command", () => {
   })
 
   it("copies the persisted explicit floor into the first V2 wave marker", async () => {
+    vi.stubEnv("AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED", "true")
     const selected = candidate(1)
     mocks.resolve.mockResolvedValue({ inventory: baseInventory(), selections: [selected] })
     const nodes = [

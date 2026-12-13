@@ -53,6 +53,8 @@ function validTransition(
   const introduced = new Set<string>(), priorByKey = new Map(previousNodes.map(node => [node.key, node] as const))
   const addPair = (writer: string, reviewer: string) => { introduced.add(writer); introduced.add(reviewer) }
   if (!previous) {
+    if (next.schemaVersion === OBJECTIVE_TAILOR_GRAPH_SCORE_FLOOR_SCHEMA_VERSION
+      && process.env.AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED !== "true") return false
     if (next.sourceNodeCount !== previousNodeCount || next.slots.some(slot => slot.correction)) return false
     for (const slot of next.slots) addPair(slot.writerNodeKey, slot.reviewerNodeKey)
     return sameKeys(introduced, addedNodes)
