@@ -1,0 +1,77 @@
+import React from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { describe, expect, it, vi } from 'vitest'
+import {
+  createSessionObjectivePersonaMemoryRequestFence, parseSessionObjectivePersonaSnapshot,
+  sessionObjectivePersonaMemoryStateForSelection, SessionObjectivePersonaMemoryDisclosureView,
+} from './SessionObjectivePersonaMemoryDisclosure'
+
+vi.mock('@/lib/i18n', () => ({ useI18n: () => ({ lang: 'en', t: (key: string) => key }) }))
+
+const captured = {
+  kind: 'captured', sessionId: 'session-a', capturedAt: '2026-10-15T10:00:00.000Z',
+  facts: [{ key: 'target_location', label: 'Preferred city', category: 'preferences', source: 'confirmed',
+    value: 'Dublin', updatedAt: '2026-10-14T09:00:00.000Z' }],
+} as const
+
+describe('SessionObjectivePersonaMemoryDisclosure', () => {
+  it('accepts only closed snapshot projections and distinguishes absent, empty, captured and overflow', () => {
+    expect(parseSessionObjectivePersonaSnapshot({ snapshot: { kind: 'not_captured' } })).toEqual({ kind: 'not_captured' })
+    expect(parseSessionObjectivePersonaSnapshot({ snapshot: { kind: 'captured', capturedAt: captured.capturedAt, facts: [] } }))
+      .toEqual({ kind: 'captured', capturedAt: captured.capturedAt, facts: [] })
+    expect(parseSessionObjectivePersonaSnapshot({ snapshot: { kind: 'captured', capturedAt: captured.capturedAt, facts: captured.facts } }))
+      .toMatchObject({ kind: 'captured', facts: [{ value: 'Dublin' }] })
+    expect(parseSessionObjectivePersonaSnapshot({ snapshot: { kind: 'overflow', reason: 'byte_limit', observedFactCount: 2 } }))
+      .toEqual({ kind: 'overflow', reason: 'byte_limit', observedFactCount: 2 })
+    expect(parseSessionObjectivePersonaSnapshot({ snapshot: { kind: 'captured', capturedAt: captured.capturedAt, facts: [], digest: 'private' } })).toBeNull()
+    expect(parseSessionObjectivePersonaSnapshot({ snapshot: { kind: 'captured', capturedAt: 'bad-date', facts: [] } })).toBeNull()
+    expect(parseSessionObjectivePersonaSnapshot({ snapshot: { kind: 'future-version' } })).toBeNull()
+  })
+
+  it('fences old requests and never renders another selected Session’s prior facts', () => {
+    const fence = createSessionObjectivePersonaMemoryRequestFence()
+    const old = fence.begin('session-a'), current = fence.begin('session-b')
+    expect(fence.isCurrent(old, 'session-a')).toBe(false)
+    expect(fence.isCurrent(current, 'session-b')).toBe(true)
+    expect(sessionObjectivePersonaMemoryStateForSelection(captured, 'session-b'))
+      .toEqual({ kind: 'loading', sessionId: 'session-b' })
+    expect(sessionObjectivePersonaMemoryStateForSelection(captured, null)).toEqual({ kind: 'idle' })
+    fence.cancel(old)
+    expect(fence.isCurrent(current, 'session-b')).toBe(true)
+  })
+
+  it('shows captured facts as saved context without claiming model use or decision impact', () => {
+    const html = renderToStaticMarkup(<SessionObjectivePersonaMemoryDisclosureView state={captured} lang="en" onRetry={vi.fn()} />)
+    expect(html).toContain('Preferred city')
+    expect(html).toContain('Dublin')
+    expect(html).toContain('confirmed')
+    expect(html).toContain('Snapshot captured')
+    expect(html).toContain('does not show whether the model used them')
+    expect(html).not.toContain('session-a')
+  })
+
+  it('distinguishes empty, not-yet-captured, overflow and unavailable states', () => {
+    const render = (state: React.ComponentProps<typeof SessionObjectivePersonaMemoryDisclosureView>['state']) =>
+      renderToStaticMarkup(<SessionObjectivePersonaMemoryDisclosureView state={state} lang="en" onRetry={vi.fn()} />)
+    expect(render({ kind: 'captured', sessionId: 's', capturedAt: captured.capturedAt, facts: [] })).toContain('contains no confirmed Persona facts')
+    expect(render({ kind: 'not_captured', sessionId: 's' })).toContain('Consent changes can affect this Session until its snapshot is captured')
+    expect(render({ kind: 'not_captured', sessionId: 's' })).toContain('>Refresh</button>')
+    expect(render({ kind: 'overflow', sessionId: 's', reason: 'fact_limit', observedFactCount: 33 })).toContain('fact limit was exceeded')
+    expect(render({ kind: 'unavailable', sessionId: 's' })).toContain('could not be verified')
+    expect(render({ kind: 'not_found', sessionId: 's' })).toContain('This Session is not available')
+  })
+
+  it.each([
+    ['en', 'first eligible Objective planning step', 'does not show whether the model used them'],
+    ['de', 'erste geeignete Objective-Planungsschritt', 'nicht hervor, ob das Modell sie verwendet'],
+    ['fr', 'première étape admissible de planification d’objectif', 'ne prouve pas que le modèle les a utilisés'],
+    ['es', 'primer paso de planificación de objetivos que cumpla los requisitos', 'no demuestra que el modelo los usara'],
+    ['nl', 'eerste geschikte Objective-planningsstap', 'Dit toont niet aan dat het model ze heeft gebruikt'],
+    ['zh', '首个符合条件的目标规划步骤', '这不代表模型实际使用了它们'],
+  ] as const)('explains capture timing and evidence limits in %s', (lang, captureText, savedText) => {
+    const notCaptured = renderToStaticMarkup(<SessionObjectivePersonaMemoryDisclosureView state={{ kind: 'not_captured', sessionId: 's' }} lang={lang} onRetry={vi.fn()} />)
+    const saved = renderToStaticMarkup(<SessionObjectivePersonaMemoryDisclosureView state={{ ...captured, sessionId: 's' }} lang={lang} onRetry={vi.fn()} />)
+    expect(notCaptured).toContain(captureText)
+    expect(saved).toContain(savedText)
+  })
+})
