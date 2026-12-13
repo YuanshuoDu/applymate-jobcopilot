@@ -886,6 +886,39 @@ async function routeCanonicalRootMutation(toolName: "agent.spawn" | "spawn_subag
 }
 
 describe("createCanonicalTurnRuntime", () => {
+  it("keeps private history maintenance off by default and gates custom stores", async () => {
+    const pool = emptyPlanningLedgerPool()
+    const defaultRuntime = await createCanonicalTurnRuntime(pool, { workerId: "worker-1" })
+    expect(defaultRuntime.terminalLocatorOptions).toBeUndefined()
+
+    const nativeStoreModule = await import("./turns/turn-engine-store.js")
+    const nativeStoreFactory = vi.spyOn(nativeStoreModule, "createPgTurnEngineStore").mockReturnValue(store())
+    let nativeRuntime: Awaited<ReturnType<typeof createCanonicalTurnRuntime>> | undefined
+    try {
+      const nativeFixture = setup({ privateTerminalHistoryMaintenance: true, turnEngineStoreFactory: undefined })
+      nativeRuntime = await nativeFixture.runtime
+      expect(nativeRuntime.terminalLocatorOptions).toEqual({ persistTerminalLocator: true, maintainEligibleDirectory: true })
+      expect(Object.isFrozen(nativeRuntime.terminalLocatorOptions)).toBe(true)
+      await expect(nativeRuntime.execute({ lease, signal: new AbortController().signal })).resolves.toMatchObject({ status: "completed" })
+      expect(nativeStoreFactory).toHaveBeenCalledOnce()
+      expect(nativeStoreFactory.mock.calls[0]?.[2]?.terminalLocatorOptions).toBe(nativeRuntime.terminalLocatorOptions)
+    } finally {
+      nativeStoreFactory.mockRestore()
+      await nativeRuntime?.close()
+    }
+
+    const customFactory = vi.fn(() => store())
+    const fixture = setup({ privateTerminalHistoryMaintenance: true, turnEngineStoreFactory: customFactory })
+    const customRuntime = await fixture.runtime
+    expect(customRuntime.terminalLocatorOptions).toBeUndefined()
+    expect(customRuntime).not.toHaveProperty("terminalLocatorOptions")
+    await expect(customRuntime.execute({ lease, signal: new AbortController().signal })).resolves.toMatchObject({ status: "completed" })
+    expect(customFactory).toHaveBeenCalledOnce()
+    expect(customFactory.mock.calls[0]).toHaveLength(2)
+
+    await Promise.all([defaultRuntime.close(), customRuntime.close()])
+  })
+
   it("rejects malformed scheduled automation context before registering planner tools or creating children", async () => {
     const roots = rootStore()
     const toolRuntimeFactory = vi.fn(() => { throw new Error("tool_runtime_registered_before_validation") })

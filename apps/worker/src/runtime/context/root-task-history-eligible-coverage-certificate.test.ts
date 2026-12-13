@@ -4,6 +4,7 @@ import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION } from "./objective-history-p
 import { acquireRootTaskHistoryChronologyLock } from "./root-task-history-chronology-witness.js"
 import {
   issueRootTaskHistoryEligibleCoverageCertificate, readRootTaskHistoryEligibleCoverageCertificate,
+  readRootTaskHistoryEligibleCoverageCertificateStrict,
 } from "./root-task-history-eligible-coverage-certificate.js"
 
 type Row = Record<string, unknown>
@@ -90,6 +91,7 @@ async function setup() {
   db.query.mockClear()
   return { ...db, lock,
     read: () => readRootTaskHistoryEligibleCoverageCertificate(db.client, owner, lock),
+    readStrict: () => readRootTaskHistoryEligibleCoverageCertificateStrict(db.client, owner, lock),
     issue: () => issueRootTaskHistoryEligibleCoverageCertificate(db.client, owner, lock) }
 }
 
@@ -250,6 +252,59 @@ describe("root task history eligible coverage certificate", () => {
     expect(db.writes()).toHaveLength(0)
     db.state.fault = undefined
     await expect(db.issue()).resolves.toEqual({ status: "exact", replayed: false, certificate: identity() })
+  })
+
+  it("strictly reads a current certificate after locking its generation and propagates operational SQL errors", async () => {
+    const db = await setup()
+    db.state.certificates = [identity()]
+    await expect(db.readStrict()).resolves.toEqual({ status: "exact", certificate: identity() })
+    const statements = db.statements()
+    const generationLock = statements.findIndex(sql => sql.includes('FROM "agent_root_history_eligible_source_generations"') && sql.endsWith("FOR UPDATE"))
+    const certificateRead = statements.findIndex(sql => sql.includes(certificateTable) && sql.endsWith("FOR SHARE"))
+    const producerRead = statements.findIndex(sql => sql.includes('FROM "agent_root_history_eligible_coverage_checkpoints"'))
+    expect(generationLock).toBeGreaterThan(-1)
+    expect(generationLock).toBeLessThan(certificateRead)
+    expect(certificateRead).toBeLessThan(producerRead)
+    expect(statements.some(sql => sql.startsWith("SAVEPOINT"))).toBe(false)
+
+    for (const failedRead of [
+      (sql: string) => sql.includes('FROM "agent_root_history_eligible_source_generations"'),
+      (sql: string) => sql.includes(certificateTable),
+      (sql: string) => sql.includes('FROM "agent_root_history_eligible_verifier_checkpoints"'),
+    ]) {
+      const failure = Object.assign(new Error("private SQL detail"), { code: "42P01" })
+      db.state.fault = sql => failedRead(sql) ? failure : undefined
+      await expect(db.readStrict()).rejects.toBe(failure)
+    }
+  })
+
+  it("does not probe stale verifier state for absent, older, future or malformed certificates", async () => {
+    const db = await setup()
+    db.state.generation = []
+    db.state.certificates = [identity()]
+    await expect(db.readStrict()).resolves.toEqual(unavailable)
+    expect(db.statements().some(sql => sql.includes(certificateTable))).toBe(false)
+    expect(db.statements().some(sql => sql.includes("coverage_checkpoints") || sql.includes("verifier_checkpoints"))).toBe(false)
+
+    db.state.generation = [{ ...owner, generation: "10" }]
+    for (const certificate of [identity("9", "40", "86"), identity("11", "42", "88"),
+      { ...identity(), unexpected: true }]) {
+      db.state.certificates = [certificate]
+      db.query.mockClear()
+      await expect(db.readStrict()).resolves.toEqual(unavailable)
+      expect(db.statements().some(sql => sql.includes("coverage_checkpoints") || sql.includes("verifier_checkpoints"))).toBe(false)
+    }
+  })
+
+  it("requires exact current C7/C8 revisions and treats corrupt checkpoint proof as unavailable", async () => {
+    const db = await setup()
+    db.state.certificates = [identity()]
+    db.state.verifier = [verifier("10", "42", "87")]
+    await expect(db.readStrict()).resolves.toEqual(unavailable)
+    db.state.verifier = [verifier()]
+    db.state.fault = sql => sql.includes('FROM "agent_root_history_eligible_verifier_checkpoints"')
+      ? new (class extends Error {})() : undefined
+    await expect(db.readStrict()).rejects.toThrow()
   })
 
   it.each([undefined, identity("9")])("rolls back a lost compare-and-set with prior certificate %j", async prior => {

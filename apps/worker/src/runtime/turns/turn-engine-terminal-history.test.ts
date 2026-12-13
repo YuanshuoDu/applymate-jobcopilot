@@ -8,11 +8,13 @@ import {
   type RootTaskHistoryChronologyLock,
 } from "../context/root-task-history-chronology-witness.js"
 import { insertRootTaskHistoryEligibleCandidate } from "../context/root-task-history-eligible-window-insert.js"
-import { persistSuccessfulRootTerminalHistory } from "./turn-engine-terminal-history.js"
+import { prepareRootTaskHistoryEligibleTerminalMaintenance } from "../context/root-task-history-eligible-terminal-maintenance.js"
+import { prepareSuccessfulRootTerminalMaintenance, persistSuccessfulRootTerminalHistory, type TerminalLocatorOptIn } from "./turn-engine-terminal-history.js"
 
 vi.mock("../context/objective-history-projection.js", () => ({ updateRootObjectiveHistoryProjection: vi.fn() }))
 vi.mock("../context/root-task-history-chronology-locator.js", () => ({ lockLinkedRootTerminalGraph: vi.fn() }))
 vi.mock("../context/root-task-history-eligible-window-insert.js", () => ({ insertRootTaskHistoryEligibleCandidate: vi.fn() }))
+vi.mock("../context/root-task-history-eligible-terminal-maintenance.js", () => ({ prepareRootTaskHistoryEligibleTerminalMaintenance: vi.fn() }))
 vi.mock("../context/root-task-history-chronology-witness.js", () => ({
   appendRootTaskHistoryChronologyWitness: vi.fn(),
   readRootTaskHistoryChronologyWitness: vi.fn(),
@@ -25,16 +27,22 @@ const completed = { id: "terminal-1", type: "turn.completed" }
 const chronologyInput = { ...scope, boundary: "root_terminal", boundaryEventId: completed.id }
 const optIn = { persistTerminalLocator: true } as const
 const dualWriteOptIn = { persistTerminalLocator: true, persistEligibleCandidate: true } as const
+const terminalMaintenanceOptIn = { persistTerminalLocator: true, maintainEligibleDirectory: true } as const
 const project = vi.mocked(updateRootObjectiveHistoryProjection)
 const lockGraph = vi.mocked(lockLinkedRootTerminalGraph)
 const readWitness = vi.mocked(readRootTaskHistoryChronologyWitness)
 const appendWitness = vi.mocked(appendRootTaskHistoryChronologyWitness)
 const insertCandidate = vi.mocked(insertRootTaskHistoryEligibleCandidate)
+const prepareMaintenance = vi.mocked(prepareRootTaskHistoryEligibleTerminalMaintenance)
+const maintainTerminal = vi.fn(async () => ({ status: "ineligible" as const }))
+const preparedTerminal = { status: "prepared" as const, maintain: maintainTerminal }
 
 beforeEach(() => {
   vi.resetAllMocks()
   project.mockResolvedValue(true)
   insertCandidate.mockResolvedValue({ status: "inserted" })
+  prepareMaintenance.mockResolvedValue(preparedTerminal)
+  maintainTerminal.mockResolvedValue({ status: "ineligible" })
 })
 
 describe("successful Root terminal history", () => {
@@ -72,12 +80,49 @@ describe("successful Root terminal history", () => {
     expect(insertCandidate).not.toHaveBeenCalled()
   })
 
+  it("prepares only the private maintenance opt-in and rejects candidate dual-writing", async () => {
+    await expect(prepareSuccessfulRootTerminalMaintenance(client, scope, lock)).resolves.toBeUndefined()
+    await expect(prepareSuccessfulRootTerminalMaintenance(client, scope, lock, optIn)).resolves.toBeUndefined()
+    await expect(prepareSuccessfulRootTerminalMaintenance(client, scope, lock, dualWriteOptIn)).resolves.toBeUndefined()
+    expect(prepareMaintenance).not.toHaveBeenCalled()
+
+    await expect(prepareSuccessfulRootTerminalMaintenance(client, scope, lock, terminalMaintenanceOptIn)).resolves.toBe(preparedTerminal)
+    expect(prepareMaintenance).toHaveBeenCalledExactlyOnceWith(client, scope, lock)
+    const invalid = { ...terminalMaintenanceOptIn, persistEligibleCandidate: true } as unknown as TerminalLocatorOptIn
+    await expect(prepareSuccessfulRootTerminalMaintenance(client, scope, lock, invalid)).rejects.toMatchObject({ code: "persistence_conflict" })
+    expect(prepareMaintenance).toHaveBeenCalledOnce()
+  })
+
   it("writes an exact candidate after the terminal witness and locator on the same client", async () => {
     lockGraph.mockResolvedValue(true)
     await persistSuccessfulRootTerminalHistory(client, scope, completed, lock, false, dualWriteOptIn)
     expect(appendWitness).toHaveBeenCalledExactlyOnceWith(client, chronologyInput, lock, dualWriteOptIn)
     expect(insertCandidate).toHaveBeenCalledExactlyOnceWith(client, scope, lock)
     expect(appendWitness.mock.invocationCallOrder[0]).toBeLessThan(insertCandidate.mock.invocationCallOrder[0]!)
+  })
+
+  it("runs terminal maintenance only after the new witness append returns", async () => {
+    lockGraph.mockResolvedValue(true)
+    await persistSuccessfulRootTerminalHistory(client, scope, completed, lock, false, terminalMaintenanceOptIn, preparedTerminal)
+    expect(appendWitness).toHaveBeenCalledExactlyOnceWith(client, chronologyInput, lock, terminalMaintenanceOptIn)
+    expect(appendWitness.mock.invocationCallOrder[0]).toBeLessThan(maintainTerminal.mock.invocationCallOrder[0]!)
+    expect(maintainTerminal).toHaveBeenCalledOnce()
+    expect(insertCandidate).not.toHaveBeenCalled()
+  })
+
+  it("does not run maintenance on receipt replay or when the terminal witness is absent", async () => {
+    readWitness.mockResolvedValue(undefined)
+    await expect(persistSuccessfulRootTerminalHistory(client, scope, completed, lock, true, terminalMaintenanceOptIn, preparedTerminal)).resolves.toBe(true)
+    await expect(persistSuccessfulRootTerminalHistory(client, scope, undefined, lock, false, terminalMaintenanceOptIn, preparedTerminal)).resolves.toBe(false)
+    expect(maintainTerminal).not.toHaveBeenCalled()
+    expect(appendWitness).not.toHaveBeenCalled()
+  })
+
+  it("propagates maintenance failure so the canonical transaction rolls back", async () => {
+    const failure = new Error("terminal maintenance failed")
+    maintainTerminal.mockRejectedValueOnce(failure)
+    await expect(persistSuccessfulRootTerminalHistory(client, scope, completed, lock, false, terminalMaintenanceOptIn, preparedTerminal))
+      .rejects.toBe(failure)
   })
 
   it.each([false, true])("lets the writer classify an ineligible raw source with graph=%s", async graphExists => {

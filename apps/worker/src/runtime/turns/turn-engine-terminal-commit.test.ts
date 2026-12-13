@@ -21,6 +21,9 @@ import type { GraphTaskRow, LoadedGraph } from "../subagents/task-graph-pg-state
 const { terminalSteeringReadMock } = vi.hoisted(() => ({ terminalSteeringReadMock: vi.fn() }))
 const { updateRootObjectiveHistoryProjectionMock } = vi.hoisted(() => ({ updateRootObjectiveHistoryProjectionMock: vi.fn(async () => true) }))
 const { eligibleCandidateWriteMock } = vi.hoisted(() => ({ eligibleCandidateWriteMock: vi.fn() }))
+const { terminalMaintenancePrepareMock, terminalMaintenanceRunMock } = vi.hoisted(() => ({
+  terminalMaintenancePrepareMock: vi.fn(), terminalMaintenanceRunMock: vi.fn(),
+}))
 vi.mock("../subagents/steering-reconciliation-read.js", async importOriginal => ({
   ...await importOriginal<typeof import("../subagents/steering-reconciliation-read.js")>(),
   readSteeringReconciliationStateForTerminal: (...args: unknown[]) => terminalSteeringReadMock(...args),
@@ -29,9 +32,14 @@ vi.mock("../context/objective-history-projection.js", () => ({ updateRootObjecti
 vi.mock("../context/root-task-history-eligible-window-insert.js", () => ({
   insertRootTaskHistoryEligibleCandidate: (...args: unknown[]) => eligibleCandidateWriteMock(...args),
 }))
+vi.mock("../context/root-task-history-eligible-terminal-maintenance.js", () => ({
+  prepareRootTaskHistoryEligibleTerminalMaintenance: (...args: unknown[]) => terminalMaintenancePrepareMock(...args),
+}))
 beforeEach(() => {
   updateRootObjectiveHistoryProjectionMock.mockReset().mockResolvedValue(true)
   eligibleCandidateWriteMock.mockReset().mockResolvedValue({ status: "inserted" })
+  terminalMaintenanceRunMock.mockReset().mockResolvedValue({ status: "invalidated", reason: "source_incompatible", generation: "2" })
+  terminalMaintenancePrepareMock.mockReset().mockResolvedValue({ status: "prepared", maintain: () => terminalMaintenanceRunMock() })
   terminalSteeringReadMock.mockReset().mockResolvedValue({ unresolvedInputs: [] })
 })
 afterEach(() => vi.unstubAllEnvs())
@@ -51,6 +59,7 @@ type Row = Record<string, unknown>
 type Call = { sql: string; values?: readonly unknown[] }
 const locatorOptIn = { persistTerminalLocator: true } as const
 const dualWriteOptIn = { persistTerminalLocator: true, persistEligibleCandidate: true } as const
+const terminalMaintenanceOptIn = { persistTerminalLocator: true, maintainEligibleDirectory: true } as const
 const terminalGraphId = taskGraphItemId(owner.rootTaskId)
 const terminalXid8 = "9007199254740993"
 const touchesTerminalLocator = ({ sql }: Call) => /SELECT graph\."id"|terminalWitnessXid8/.test(sql)
@@ -250,6 +259,7 @@ describe("atomic Turn terminal commit", () => {
     await commitTurnTerminal(fake.pool, input, undefined, dualWriteOptIn)
     expect(fake.calls.some(touchesTerminalLocator)).toBe(false)
     expect(eligibleCandidateWriteMock).not.toHaveBeenCalled()
+    expect(terminalMaintenancePrepareMock).not.toHaveBeenCalled()
 
     expect(terminalId).toBeDefined()
     expect(updateRootObjectiveHistoryProjectionMock).toHaveBeenNthCalledWith(1, fake.client, {
@@ -301,6 +311,58 @@ describe("atomic Turn terminal commit", () => {
     expect(replay.some(({ sql, values }) => sql.includes('FROM "agent_events"') && sql.includes("FOR SHARE") && values?.[1] === witness?.id)).toBe(true)
     expect(replay.some(touchesTerminalLocator)).toBe(false)
     expect(replay.some(({ sql }) => sql.startsWith('INSERT INTO "agent_events"'))).toBe(false)
+  })
+
+  it("prepares private maintenance before row locks and runs it after the witness and locator", async () => {
+    const fake = makePool([], undefined, { linkedGraph: true, locatorColumns: true })
+    await expect(commitTurnTerminal(fake.pool, input, undefined, terminalMaintenanceOptIn)).resolves.toMatchObject({ status: "completed" })
+
+    expect(terminalMaintenancePrepareMock).toHaveBeenCalledOnce()
+    const [client, capturedOwner, chronologyLock] = terminalMaintenancePrepareMock.mock.calls[0] as unknown[]
+    expect(client).toBe(fake.client)
+    expect(capturedOwner).toEqual({ userId: owner.userId, sessionId: owner.sessionId, turnId: owner.turnId, rootTaskId: owner.rootTaskId })
+    expect(chronologyLock).toMatchObject({ userId: owner.userId, xid8: terminalXid8 })
+    const sessionLock = fake.calls.findIndex(({ sql }) => sql.includes('FROM "agent_sessions"') && sql.includes("FOR UPDATE"))
+    expect(terminalMaintenancePrepareMock.mock.invocationCallOrder[0]).toBeLessThan(fake.client.query.mock.invocationCallOrder[sessionLock]!)
+
+    const witness = [...fake.events.values()].find(event => event.type === ROOT_TASK_HISTORY_CHRONOLOGY_WITNESS_EVENT_TYPE)
+    expect(witness).toBeDefined()
+    const locatorWrite = fake.calls.findIndex(({ sql }) => sql.startsWith('UPDATE "agent_turns" SET "terminalEventId"'))
+    const witnessWrite = fake.calls.findIndex(({ sql, values }) => sql.startsWith('INSERT INTO "agent_events"') && values?.[0] === witness?.id)
+    expect(witnessWrite).toBeGreaterThan(-1)
+    expect(locatorWrite).toBeGreaterThan(witnessWrite)
+    expect(terminalMaintenanceRunMock).toHaveBeenCalledOnce()
+    expect(terminalMaintenanceRunMock.mock.invocationCallOrder[0]).toBeGreaterThan(fake.client.query.mock.invocationCallOrder[locatorWrite]!)
+    expect(eligibleCandidateWriteMock).not.toHaveBeenCalled()
+    expect(fake.calls.at(-1)?.sql).toBe("COMMIT")
+  })
+
+  it("maintains a new raw witness even when no linked graph locator was written", async () => {
+    const fake = makePool([], undefined, { locatorColumns: true })
+    await expect(commitTurnTerminal(fake.pool, input, undefined, terminalMaintenanceOptIn)).resolves.toMatchObject({ status: "completed" })
+    const witness = [...fake.events.values()].find(event => event.type === ROOT_TASK_HISTORY_CHRONOLOGY_WITNESS_EVENT_TYPE)
+    expect(witness).toBeDefined()
+    expect(fake.calls.some(({ sql }) => sql.startsWith('UPDATE "agent_turns" SET "terminalEventId"'))).toBe(false)
+    expect(terminalMaintenanceRunMock).toHaveBeenCalledOnce()
+    const witnessWrite = fake.calls.findIndex(({ sql, values }) => sql.startsWith('INSERT INTO "agent_events"') && values?.[0] === witness?.id)
+    expect(terminalMaintenanceRunMock.mock.invocationCallOrder[0]).toBeGreaterThan(fake.client.query.mock.invocationCallOrder[witnessWrite]!)
+  })
+
+  it("does not maintain receipt replays and rolls back if first-commit maintenance fails", async () => {
+    const replayFake = makePool([], undefined, { linkedGraph: true, locatorColumns: true })
+    await commitTurnTerminal(replayFake.pool, input, undefined, terminalMaintenanceOptIn)
+    terminalMaintenanceRunMock.mockClear()
+    await commitTurnTerminal(replayFake.pool, input, undefined, terminalMaintenanceOptIn)
+    expect(terminalMaintenancePrepareMock).toHaveBeenCalledTimes(2)
+    expect(terminalMaintenanceRunMock).not.toHaveBeenCalled()
+    expect(replayFake.calls.slice(-1)[0]?.sql).toBe("COMMIT")
+
+    const failure = new Error("terminal maintenance failed")
+    terminalMaintenanceRunMock.mockRejectedValueOnce(failure)
+    const failed = makePool([], undefined, { linkedGraph: true, locatorColumns: true })
+    await expect(commitTurnTerminal(failed.pool, input, undefined, terminalMaintenanceOptIn)).rejects.toBe(failure)
+    expect(failed.calls.some(({ sql }) => sql === "ROLLBACK")).toBe(true)
+    expect(failed.calls.some(({ sql }) => sql === "COMMIT")).toBe(false)
   })
 
   it("commits successfully with its normal witness when an opted-in Root lacks a linked graph", async () => {

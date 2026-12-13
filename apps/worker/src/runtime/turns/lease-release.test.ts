@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest"
+import { beforeEach, describe, expect, it, vi } from "vitest"
 import { acquireRootTaskHistoryChronologyLock, appendRootTaskHistoryChronologyWitness,
   ROOT_TASK_HISTORY_CHRONOLOGY_WITNESS_EVENT_TYPE } from "../context/root-task-history-chronology-witness.js"
 import { insertRootTaskHistoryEligibleCandidate } from "../context/root-task-history-eligible-window-insert.js"
@@ -6,9 +6,13 @@ import { taskGraphItemId } from "../subagents/task-graph-receipt-keys.js"
 import { releaseTurnLease } from "./lease-release.js"
 import type { LeasePool, TurnLease } from "./lease.js"
 
+const { prepareTerminalMock } = vi.hoisted(() => ({ prepareTerminalMock: vi.fn() }))
 vi.mock("../context/root-task-history-eligible-window-insert.js", () => ({
   insertRootTaskHistoryEligibleCandidate: vi.fn(),
 }))
+vi.mock("./turn-engine-terminal-history.js", () => ({ prepareSuccessfulRootTerminalMaintenance: prepareTerminalMock }))
+
+beforeEach(() => { prepareTerminalMock.mockReset().mockResolvedValue(undefined) })
 
 const now = new Date("2026-10-20T12:00:00Z")
 const lease: TurnLease = { turnId: "turn-1", sessionId: "session-1", userId: "user-1", ownerId: "owner-1", leaseVersion: 4,
@@ -16,6 +20,7 @@ const lease: TurnLease = { turnId: "turn-1", sessionId: "session-1", userId: "us
 const rootId = "root-1"
 const optIn = { persistTerminalLocator: true } as const
 const candidateOptIn = { ...optIn, persistEligibleCandidate: true } as const
+const maintenanceOptIn = { persistTerminalLocator: true, maintainEligibleDirectory: true } as const
 type CandidateWrite = Awaited<ReturnType<typeof insertRootTaskHistoryEligibleCandidate>>
 function candidateWriter(result: CandidateWrite = { status: "ineligible" }) {
   const writer = vi.mocked(insertRootTaskHistoryEligibleCandidate)
@@ -33,7 +38,8 @@ const emptyLocator = { terminalEventId: null, terminalWitnessEventId: null, term
 
 function fixture(input: { rootRow?: Record<string, unknown>; parent?: typeof terminal | typeof interrupted;
   graph?: typeof graph; locator?: Record<keyof typeof emptyLocator, string | null>; turnUpdateRows?: number;
-  noProgressReceipt?: boolean } = {}) {
+  noProgressReceipt?: boolean; preReadMissing?: boolean; preReadRootTaskId?: string | null;
+  returnedRootTaskId?: string | null } = {}) {
   const calls: Array<{ sql: string; values?: unknown[] }> = []
   const parent = input.parent ?? terminal
   const { id, ...parentFields } = parent
@@ -60,8 +66,13 @@ function fixture(input: { rootRow?: Record<string, unknown>; parent?: typeof ter
     if (sql.startsWith('SELECT turn."id"') && sql.includes('JOIN "agent_steps" AS step')) {
       return { rows: input.noProgressReceipt ? [{ id: lease.turnId }] : [], rowCount: input.noProgressReceipt ? 1 : 0 }
     }
+    if (sql.startsWith('SELECT "rootTaskId" FROM "agent_turns"') && sql.includes('"leaseOwnerId"=$4')) {
+      const rows = input.preReadMissing || input.turnUpdateRows === 0 ? []
+        : [{ rootTaskId: input.preReadRootTaskId === undefined ? rootId : input.preReadRootTaskId }]
+      return { rows, rowCount: rows.length }
+    }
     if (sql.startsWith('SELECT "rootTaskId" FROM "agent_turns"')) return { rows: [{ rootTaskId: rootId }], rowCount: 1 }
-    if (sql.includes('UPDATE "agent_turns"')) return { rows: [{ rootTaskId: rootId }], rowCount: input.turnUpdateRows ?? 1 }
+    if (sql.includes('UPDATE "agent_turns"')) return { rows: [{ rootTaskId: input.returnedRootTaskId === undefined ? rootId : input.returnedRootTaskId }], rowCount: input.turnUpdateRows ?? 1 }
     if (sql.includes('UPDATE "agent_inputs"')) return { rows: [], rowCount: 0 }
     if (sql.includes('FROM "sub_agent_tasks"')) return input.rootRow === null ? { rows: [], rowCount: 0 } : { rows: [input.rootRow ?? root], rowCount: 1 }
     if (sql.includes('FROM "agent_events"')) {
@@ -143,6 +154,57 @@ describe("terminal Turn lease chronology", () => {
       eventId: marker?.id, payload: { boundary: "root_terminal", boundaryEventId: parent.id, xid8: "55" },
     })
     expect(fake.calls.at(-1)?.sql).toBe("COMMIT")
+  })
+
+  it("prepares before owner row locks and classifies a new witness even without its locator", async () => {
+    const writer = candidateWriter()
+    const maintain = vi.fn(async () => ({ status: "invalidated" as const, reason: "coverage_unavailable" as const, generation: "2" }))
+    prepareTerminalMock.mockResolvedValueOnce({ status: "prepared", maintain })
+    const fake = fixture()
+    await expect(releaseTurnLease(fake.pool, lease, "failed", now, maintenanceOptIn)).resolves.toBe(true)
+    const chronologyXid = fake.calls.findIndex(call => call.sql.includes("pg_current_xact_id"))
+    const session = fake.calls.findIndex(call => call.sql.includes('FROM "agent_sessions"') && call.sql.includes("FOR UPDATE"))
+    const sessionOrder = fake.client.query.mock.invocationCallOrder[session]!
+    expect(prepareTerminalMock.mock.calls[0]?.[0]).toBe(fake.client)
+    expect(prepareTerminalMock.mock.calls[0]?.[1]).toEqual({ userId: lease.userId, sessionId: lease.sessionId,
+      turnId: lease.turnId, rootTaskId: rootId })
+    expect(prepareTerminalMock.mock.calls[0]?.[3]).toEqual(maintenanceOptIn)
+    expect(fake.client.query.mock.invocationCallOrder[chronologyXid]).toBeLessThan(prepareTerminalMock.mock.invocationCallOrder[0]!)
+    expect(prepareTerminalMock.mock.invocationCallOrder[0]).toBeLessThan(sessionOrder)
+    expect(fake.calls.some(call => call.sql.includes('SET "terminalEventId"'))).toBe(false)
+    const witness = [...fake.events.values()].find(event => event.type === ROOT_TASK_HISTORY_CHRONOLOGY_WITNESS_EVENT_TYPE)
+    const witnessOutbox = fake.calls.findIndex(call => call.sql.startsWith('INSERT INTO "agent_outbox"')
+      && call.values?.[3] === `agent-event:${String(witness?.id)}`)
+    expect(maintain).toHaveBeenCalledOnce()
+    expect(maintain.mock.invocationCallOrder[0]).toBeGreaterThan(fake.client.query.mock.invocationCallOrder[witnessOutbox]!)
+    expect(writer).not.toHaveBeenCalled()
+    expect(fake.calls.at(-1)?.sql).toBe("COMMIT")
+  })
+
+  it.each([{ preReadRootTaskId: rootId, returnedRootTaskId: "other-root" }, { preReadMissing: true, returnedRootTaskId: rootId }])(
+    "rolls back instead of maintaining a missing or drifted Root binding: %j", async identity => {
+      const fake = fixture(identity)
+      await expect(releaseTurnLease(fake.pool, lease, "failed", now, maintenanceOptIn)).rejects.toMatchObject({ name: "TurnEnginePersistenceConflict" })
+      expect(fake.calls.some(call => call.sql.includes('INSERT INTO "agent_events"'))).toBe(false)
+      expect(fake.calls.at(-1)?.sql).toBe("ROLLBACK")
+    },
+  )
+
+  it("preserves a genuinely null Root without preparing terminal maintenance", async () => {
+    const fake = fixture({ preReadRootTaskId: null, returnedRootTaskId: null })
+    await expect(releaseTurnLease(fake.pool, lease, "failed", now, maintenanceOptIn)).resolves.toBe(true)
+    expect(prepareTerminalMock).not.toHaveBeenCalled()
+    expect([...fake.events.values()].some(event => event.type === ROOT_TASK_HISTORY_CHRONOLOGY_WITNESS_EVENT_TYPE)).toBe(false)
+    expect(fake.calls.at(-1)?.sql).toBe("COMMIT")
+  })
+
+  it("rolls back a newly witnessed release when the terminal maintainer fails", async () => {
+    const maintain = vi.fn(async () => { throw new Error("terminal maintenance unavailable") })
+    prepareTerminalMock.mockResolvedValueOnce({ status: "prepared", maintain })
+    const fake = fixture({ graph, locator: emptyLocator })
+    await expect(releaseTurnLease(fake.pool, lease, "failed", now, maintenanceOptIn)).rejects.toThrow("terminal maintenance unavailable")
+    expect(maintain).toHaveBeenCalledOnce()
+    expect(fake.calls.at(-1)?.sql).toBe("ROLLBACK")
   })
 
   it.each(["failed", "interrupted"] as const)("writes an eligible candidate after a fresh %s witness and locator", async status => {
@@ -232,8 +294,9 @@ describe("terminal Turn lease chronology", () => {
     const terminalReplay = { ...terminal, idempotencyKey: `turn:${lease.turnId}:event:turn-failed:no_progress`,
       payload: { ...terminal.payload, errorCode: "no_progress" } }
     const replay = fixture({ parent: terminalReplay, turnUpdateRows: 0, noProgressReceipt: true })
-    await expect(releaseTurnLease(replay.pool, lease, "failed", now, candidateOptIn)).resolves.toBe(true)
+    await expect(releaseTurnLease(replay.pool, lease, "failed", now, maintenanceOptIn)).resolves.toBe(true)
     expect(writer).not.toHaveBeenCalled()
+    expect(prepareTerminalMock).not.toHaveBeenCalled()
     expect(replay.calls.some(call => call.sql.includes('INSERT INTO "agent_events"')
       || call.sql.includes('INSERT INTO "agent_outbox"'))).toBe(false)
     expect(replay.calls.at(-1)?.sql).toBe("COMMIT")
