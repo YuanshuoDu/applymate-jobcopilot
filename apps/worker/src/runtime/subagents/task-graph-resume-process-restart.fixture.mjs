@@ -106,7 +106,7 @@ let successiveRootLease = null
 let successiveRootProviderRequests = 0
 const queuedCommands = []
 const commandWaiters = new Map()
-const OBJECTIVE_CONTEXT_FINGERPRINT_SCHEMA = "p3.objective-agenda-context-fingerprint.v1"
+const OBJECTIVE_CONTEXT_FINGERPRINT_SCHEMA = "p3.objective-agenda-context-fingerprint.v3"
 const OBJECTIVE_CONTEXT_FINGERPRINT_FIELDS = Object.freeze([
   "schemaVersion", "sessionId", "turnId", "stepId", "inputThroughSequence", "consumedInputIds", "blocks",
   "canonicalJson", "taskGraphRevision", "hasUnresolvedConsumedSteer", "planningClarifications", "steeringMarkerControl",
@@ -117,6 +117,63 @@ const OBJECTIVE_CONTEXT_BLOCK_KINDS = Object.freeze({
   source: new Set(["harness", "profile", "turn_goal", "root_task_success_criteria", "steer_history", "native_question_recovery",
     "business_reference", "context_snapshot_working_state", "tool_or_subagent", "user_input"]),
 })
+const OBJECTIVE_CONTEXT_OBSERVATION_KIND = Object.freeze({ layer: "tool_observation", role: "data", trust: "external_untrusted", source: "tool_or_subagent" })
+const OBJECTIVE_CONTEXT_OBSERVATION_SPECS = Object.freeze({
+  tool_result: { fields: ["toolCallId", "toolName", "input", "status", "output", "errorCode"], required: ["toolCallId", "toolName", "input", "status", "output"] },
+  task_graph_current: { fields: ["kind", "revision", "rootSuccessCriteria", "reviewConflicts", "nodes", "taskReportedCounts", "nodeCapacity", "taskReportedScoutOverlap", "sourceIntent"], required: ["kind", "revision", "nodes"], kind: "task_graph_current" },
+  task_graph_analyst_coverage_shortfall: { fields: ["kind", "groups"], required: ["kind", "groups"], kind: "task_graph_analyst_coverage_shortfall" },
+  task_graph_child_deadlines: { fields: ["schemaVersion", "kind", "revision", "observedAt", "authorityNotice", "entries"], required: ["schemaVersion", "kind", "revision", "observedAt", "authorityNotice", "entries"], kind: "task_graph_child_deadlines" },
+  objective_progress: { fields: ["schemaVersion", "advisory", "revision", "requirements"], required: ["schemaVersion", "advisory", "revision", "requirements"], schemaVersion: "agent-harness.v2.objective-progress.v1" },
+  root_task_history: { fields: ["kind", "informationalOnly", "advisoryOnly", "notCurrentEvidence", "historical", "label", "turns"], required: ["kind", "informationalOnly", "advisoryOnly", "notCurrentEvidence", "label", "turns"], kind: "root_task_history" },
+  root_task_history_search_footprint: { fields: ["kind", "historical", "informationalOnly", "advisoryOnly", "notCurrentEvidence", "roles", "locations", "atsSources"], required: ["kind", "historical", "informationalOnly", "advisoryOnly", "notCurrentEvidence", "roles", "locations", "atsSources"], kind: "root_task_history_search_footprint" },
+  retry_source_steering: { fields: ["kind", "schemaVersion", "notice", "informationalOnly", "advisoryOnly", "notCurrentEvidence", "messages"], required: ["kind", "schemaVersion", "notice", "informationalOnly", "advisoryOnly", "notCurrentEvidence", "messages"], kind: "retry_source_steering" },
+  turn_budget_current: { fields: ["kind", "status", "advisoryOnly", "pointInTime", "notPermission", "notReservation", "notCompletionEvidence", "budgets"], required: ["kind", "status", "advisoryOnly", "pointInTime", "notPermission", "notReservation", "notCompletionEvidence"], kind: "turn_budget_current" },
+  canonical_objective_verification_requirements: { fields: ["kind", "trust", "source", "status", "requirements"], required: ["kind", "trust", "source", "status"], kind: "canonical_objective_verification_requirements" },
+  canonical_objective_sponsorship_target_country: { fields: ["kind", "schemaVersion", "trust", "source", "status", "countryCode", "scope", "notJobLocation", "notEvidence", "notAuthority"], required: ["kind", "trust", "source", "status"], kind: "canonical_objective_sponsorship_target_country" },
+  selected_job_history: { fields: ["kind", "informationalOnly", "label", "turns"], required: ["kind", "informationalOnly", "label", "turns"], kind: "selected_job_history" },
+  selected_job_memory: { fields: ["kind", "informationalOnly", "schemaVersion", "graphRevision", "nodes"], required: ["kind", "informationalOnly", "schemaVersion", "graphRevision", "nodes"], kind: "selected_job_memory" },
+  durable_context_snapshot: { fields: ["kind", "status", "authority", "provenance", "goal", "userConstraints", "answers", "openWork", "legacySnapshotFields", "approvalState", "artifacts", "doNotRepeat", "facts", "factValuesIncluded", "evidenceBodiesIncluded", "omissions", "reason"], required: ["kind", "status", "authority"], kind: "durable_context_snapshot" },
+})
+const MAX_OBJECTIVE_CONTEXT_OBSERVATION_DETAILS = 8
+const MAX_OBJECTIVE_CONTEXT_OBSERVATION_BYTES = 524_288
+function objectiveContextObservationSpec(content) {
+  const keys = Object.keys(content).sort()
+  const toolResult = OBJECTIVE_CONTEXT_OBSERVATION_SPECS.tool_result
+  if (!keys.some(key => !toolResult.fields.includes(key)) && toolResult.required.every(key => Object.hasOwn(content, key))
+    && typeof content.toolCallId === "string" && typeof content.toolName === "string" && typeof content.status === "string") {
+    return { category: "tool_result", fields: toolResult.fields }
+  }
+  const category = Object.entries(OBJECTIVE_CONTEXT_OBSERVATION_SPECS).find(([name, spec]) => name !== "tool_result"
+    && (typeof spec.kind === "string" && spec.kind === content.kind
+      || typeof spec.schemaVersion === "string" && spec.schemaVersion === content.schemaVersion))
+  if (!category) return null
+  const [name, spec] = category
+  if (keys.some(key => !spec.fields.includes(key)) || spec.required.some(key => !Object.hasOwn(content, key))) return null
+  return { category: name, fields: spec.fields }
+}
+function objectiveContextObservationFingerprints(blocks) {
+  if (!Array.isArray(blocks) || blocks.length > MAX_OBJECTIVE_CONTEXT_OBSERVATION_DETAILS) return null
+  let totalBytes = 0
+  const observations = []
+  for (const [position, value] of blocks.entries()) {
+    const block = record(value), content = record(block?.content)
+    if (!block || typeof block.id !== "string" || !content) { observations.push({ position, unavailable: true }); continue }
+    let serialized
+    try { serialized = JSON.stringify(content) } catch { observations.push({ position, unavailable: true }); continue }
+    if (typeof serialized !== "string") { observations.push({ position, unavailable: true }); continue }
+    totalBytes += Buffer.byteLength(serialized, "utf8")
+    if (totalBytes > MAX_OBJECTIVE_CONTEXT_OBSERVATION_BYTES) return null
+    const spec = objectiveContextObservationSpec(content)
+    if (!spec) { observations.push({ position, unavailable: true }); continue }
+    try {
+      observations.push({ position, category: spec.category, identity: hashArtifactContent({ id: block.id }),
+        fields: Object.fromEntries(spec.fields.map(key => [key,
+          hashArtifactContent(Object.hasOwn(content, key) ? { present: true, value: content[key] } : { present: false })])) })
+    } catch { observations.push({ position, unavailable: true }) }
+  }
+  const identities = observations.filter(observation => !observation.unavailable).map(observation => observation.identity)
+  return new Set(identities).size === identities.length ? observations : null
+}
 function objectiveContextBlockGroups(context) {
   const blocks = record(context)?.blocks
   if (!Array.isArray(blocks) || blocks.length > 128) return null
@@ -131,7 +188,9 @@ function objectiveContextBlockGroups(context) {
     group.blocks.push(value)
     groups.set(key, group)
   }
-  return [...groups.values()].map(group => ({ kind: group.kind, count: group.blocks.length, digest: hashArtifactContent(group.blocks) }))
+  return [...groups.values()].map(group => ({ kind: group.kind, count: group.blocks.length, digest: hashArtifactContent(group.blocks),
+    ...(JSON.stringify(group.kind) === JSON.stringify(OBJECTIVE_CONTEXT_OBSERVATION_KIND)
+      ? { observationFingerprints: objectiveContextObservationFingerprints(group.blocks) } : {}) }))
     .sort((left, right) => JSON.stringify(left.kind).localeCompare(JSON.stringify(right.kind)))
 }
 const objectiveContextFingerprintSteps = new Set()

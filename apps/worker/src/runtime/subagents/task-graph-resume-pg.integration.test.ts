@@ -6548,7 +6548,7 @@ function processFixtureDiagnostics(child: ProcessFixtureChild): string {
 
 const OBJECTIVE_RESTART_FAILURE_PREFIX = "P3_OBJECTIVE_RESTART_FAILURE "
 const OBJECTIVE_RESTART_MODEL_STREAM_PREFIX = "P3_OBJECTIVE_ROOT_MODEL_STREAM "
-const OBJECTIVE_CONTEXT_FINGERPRINT_SCHEMA = "p3.objective-agenda-context-fingerprint.v1"
+const OBJECTIVE_CONTEXT_FINGERPRINT_SCHEMA = "p3.objective-agenda-context-fingerprint.v3"
 const OBJECTIVE_CONTEXT_FINGERPRINT_FIELDS = Object.freeze([
   "schemaVersion", "sessionId", "turnId", "stepId", "inputThroughSequence", "consumedInputIds", "blocks",
   "canonicalJson", "taskGraphRevision", "hasUnresolvedConsumedSteer", "planningClarifications", "steeringMarkerControl",
@@ -6560,18 +6560,63 @@ const OBJECTIVE_CONTEXT_BLOCK_KINDS = Object.freeze({
   source: new Set(["harness", "profile", "turn_goal", "root_task_success_criteria", "steer_history", "native_question_recovery",
     "business_reference", "context_snapshot_working_state", "tool_or_subagent", "user_input", "other"]),
 })
+const OBJECTIVE_CONTEXT_OBSERVATION_KIND = Object.freeze({ layer: "tool_observation", role: "data", trust: "external_untrusted", source: "tool_or_subagent" })
+const OBJECTIVE_CONTEXT_OBSERVATION_FIELDS = Object.freeze({
+  tool_result: ["toolCallId", "toolName", "input", "status", "output", "errorCode"],
+  task_graph_current: ["kind", "revision", "rootSuccessCriteria", "reviewConflicts", "nodes", "taskReportedCounts", "nodeCapacity", "taskReportedScoutOverlap", "sourceIntent"],
+  task_graph_analyst_coverage_shortfall: ["kind", "groups"],
+  task_graph_child_deadlines: ["schemaVersion", "kind", "revision", "observedAt", "authorityNotice", "entries"],
+  objective_progress: ["schemaVersion", "advisory", "revision", "requirements"],
+  root_task_history: ["kind", "informationalOnly", "advisoryOnly", "notCurrentEvidence", "historical", "label", "turns"],
+  root_task_history_search_footprint: ["kind", "historical", "informationalOnly", "advisoryOnly", "notCurrentEvidence", "roles", "locations", "atsSources"],
+  retry_source_steering: ["kind", "schemaVersion", "notice", "informationalOnly", "advisoryOnly", "notCurrentEvidence", "messages"],
+  turn_budget_current: ["kind", "status", "advisoryOnly", "pointInTime", "notPermission", "notReservation", "notCompletionEvidence", "budgets"],
+  canonical_objective_verification_requirements: ["kind", "trust", "source", "status", "requirements"],
+  canonical_objective_sponsorship_target_country: ["kind", "schemaVersion", "trust", "source", "status", "countryCode", "scope", "notJobLocation", "notEvidence", "notAuthority"],
+  selected_job_history: ["kind", "informationalOnly", "label", "turns"],
+  selected_job_memory: ["kind", "informationalOnly", "schemaVersion", "graphRevision", "nodes"],
+  durable_context_snapshot: ["kind", "status", "authority", "provenance", "goal", "userConstraints", "answers", "openWork", "legacySnapshotFields", "approvalState", "artifacts", "doNotRepeat", "facts", "factValuesIncluded", "evidenceBodiesIncluded", "omissions", "reason"],
+})
+type ObjectiveContextObservationFingerprint = Readonly<{ position: number; category: keyof typeof OBJECTIVE_CONTEXT_OBSERVATION_FIELDS; identity: string; fields: RecordValue }>
+type ObjectiveContextUnavailableObservation = Readonly<{ position: number; unavailable: true }>
+type ObjectiveContextObservationEntry = ObjectiveContextObservationFingerprint | ObjectiveContextUnavailableObservation
 type ObjectiveContextBlockKind = Readonly<{ layer: string; role: string; trust: string; source: string }>
-type ObjectiveContextBlockGroup = Readonly<{ kind: ObjectiveContextBlockKind; count: number; digest: string }>
+type ObjectiveContextBlockGroup = Readonly<{ kind: ObjectiveContextBlockKind; count: number; digest: string
+  observationFingerprints?: readonly ObjectiveContextObservationEntry[] | null }>
 type ObjectiveContextFingerprint = Readonly<{ fields: RecordValue; groups: readonly ObjectiveContextBlockGroup[]; unlistedFieldPresent: boolean }>
+function parseObjectiveContextObservationFingerprint(value: unknown, expectedPosition: number): ObjectiveContextObservationEntry | null {
+  const observation = record(value)
+  if (observation && Object.keys(observation).sort().join(",") === "position,unavailable"
+    && observation.position === expectedPosition && observation.unavailable === true) return { position: expectedPosition, unavailable: true }
+  const fields = record(observation?.fields), category = observation?.category
+  if (!observation || Object.keys(observation).sort().join(",") !== "category,fields,identity,position" || observation.position !== expectedPosition
+    || typeof category !== "string" || !Object.hasOwn(OBJECTIVE_CONTEXT_OBSERVATION_FIELDS, category)
+    || typeof observation.identity !== "string" || !/^sha256:[a-f0-9]{64}$/.test(observation.identity) || !fields
+    || Object.keys(fields).sort().join(",") !== [...OBJECTIVE_CONTEXT_OBSERVATION_FIELDS[category as keyof typeof OBJECTIVE_CONTEXT_OBSERVATION_FIELDS]].sort().join(",")
+    || OBJECTIVE_CONTEXT_OBSERVATION_FIELDS[category as keyof typeof OBJECTIVE_CONTEXT_OBSERVATION_FIELDS].some(key => typeof fields[key] !== "string" || !/^sha256:[a-f0-9]{64}$/.test(fields[key] as string))) return null
+  return { position: expectedPosition, category: category as keyof typeof OBJECTIVE_CONTEXT_OBSERVATION_FIELDS, identity: observation.identity, fields }
+}
 function parseObjectiveContextBlockGroup(value: unknown): ObjectiveContextBlockGroup | null {
   const group = record(value), kind = record(group?.kind)
-  if (!group || Object.keys(group).sort().join(",") !== "count,digest,kind"
+  const hasObservationFingerprints = Boolean(group && Object.hasOwn(group, "observationFingerprints"))
+  const isObservationKind = kind && Object.keys(OBJECTIVE_CONTEXT_OBSERVATION_KIND).every(key => kind[key] === OBJECTIVE_CONTEXT_OBSERVATION_KIND[key as keyof typeof OBJECTIVE_CONTEXT_OBSERVATION_KIND])
+  if (!group || Object.keys(group).sort().join(",") !== (hasObservationFingerprints ? "count,digest,kind,observationFingerprints" : "count,digest,kind")
     || !Number.isSafeInteger(group.count) || (group.count as number) < 1 || (group.count as number) > 128
     || typeof group.digest !== "string" || !/^sha256:[a-f0-9]{64}$/.test(group.digest)
     || !kind || Object.keys(kind).sort().join(",") !== "layer,role,source,trust"
-    || Object.entries(OBJECTIVE_CONTEXT_BLOCK_KINDS).some(([field, allowed]) => typeof kind[field] !== "string" || !allowed.has(kind[field] as string))) return null
-  return { kind: { layer: kind.layer as string, role: kind.role as string, trust: kind.trust as string, source: kind.source as string },
-    count: group.count as number, digest: group.digest }
+    || Object.entries(OBJECTIVE_CONTEXT_BLOCK_KINDS).some(([field, allowed]) => typeof kind[field] !== "string" || !allowed.has(kind[field] as string))
+    || hasObservationFingerprints !== Boolean(isObservationKind)) return null
+  const parsedKind = { layer: kind.layer as string, role: kind.role as string, trust: kind.trust as string, source: kind.source as string }
+  if (!hasObservationFingerprints) return { kind: parsedKind, count: group.count as number, digest: group.digest }
+  const rawFingerprints = group.observationFingerprints
+  if (rawFingerprints === null) return { kind: parsedKind, count: group.count as number, digest: group.digest, observationFingerprints: null }
+  if (!Array.isArray(rawFingerprints) || rawFingerprints.length !== group.count || rawFingerprints.length > 8) return null
+  const fingerprints = rawFingerprints.map((item, index) => parseObjectiveContextObservationFingerprint(item, index))
+  if (fingerprints.some(item => item === null)) return null
+  const validFingerprints = fingerprints.filter((item): item is ObjectiveContextObservationEntry => item !== null)
+  const knownFingerprints = validFingerprints.filter((item): item is ObjectiveContextObservationFingerprint => !Object.hasOwn(item, "unavailable"))
+  if (new Set(knownFingerprints.map(item => item.identity)).size !== knownFingerprints.length) return null
+  return { kind: parsedKind, count: group.count as number, digest: group.digest, observationFingerprints: validFingerprints }
 }
 const OBJECTIVE_MODEL_START_GATE_ACTIVE_MARKER = "P3_DISCOVERY_MODEL_START_GATE_ACTIVE"
 const OBJECTIVE_MODEL_START_GATE_REJECTION_PREFIX = "P3_DISCOVERY_MODEL_START_GATE_REJECTED "
@@ -6611,11 +6656,74 @@ function objectiveContextFingerprintComparison(workerTwoOutput: readonly string[
       equal: Boolean(left && right && left.count === right.count && left.digest === right.digest),
     }]
   })
+  const observationKey = JSON.stringify(OBJECTIVE_CONTEXT_OBSERVATION_KIND)
+  const beforeObservationGroup = beforeGroups.get(observationKey), afterObservationGroup = afterGroups.get(observationKey)
+  const beforeObservations = beforeObservationGroup?.observationFingerprints
+  const afterObservations = afterObservationGroup?.observationFingerprints
+  const observationComparison = !Array.isArray(beforeObservations) || !Array.isArray(afterObservations)
+    ? { available: false }
+    : compareObjectiveContextObservations(beforeObservations, afterObservations)
   const unlistedFieldPresent = before.unlistedFieldPresent || after.unlistedFieldPresent
   return {
     status: changedFields.length ? unlistedFieldPresent ? "changed_with_unlisted_fields" : "changed"
       : unlistedFieldPresent ? "unlisted_fields" : "equal",
-    changedFields, changedBlockGroups, unlistedFieldPresent,
+    changedFields, changedBlockGroups, observationComparison, unlistedFieldPresent,
+  }
+}
+
+function compareObjectiveContextObservations(before: readonly ObjectiveContextObservationEntry[], after: readonly ObjectiveContextObservationEntry[]): RecordValue {
+  const availableItems = (items: readonly ObjectiveContextObservationEntry[]) => items.filter(
+    (item): item is ObjectiveContextObservationFingerprint => !Object.hasOwn(item, "unavailable"))
+  const beforeKnown = availableItems(before), afterKnown = availableItems(after), categories = [...new Set(
+    [...beforeKnown, ...afterKnown].map(item => item.category))].sort()
+  const unavailable = beforeKnown.length !== before.length || afterKnown.length !== after.length
+  const comparisons = categories.map(category => compareObjectiveContextObservationCategory(category,
+    beforeKnown.filter(item => item.category === category), afterKnown.filter(item => item.category === category)))
+  const identityKey = (item: ObjectiveContextObservationFingerprint) => `${item.category}:${item.identity}`
+  const ordered = (items: readonly ObjectiveContextObservationFingerprint[]) => [...items].sort((left, right) => left.position - right.position)
+  const beforeIdentitySet = beforeKnown.map(identityKey).sort(), afterIdentitySet = afterKnown.map(identityKey).sort()
+  const identitySetEqual = beforeIdentitySet.length === afterIdentitySet.length
+    && beforeIdentitySet.every((identity, index) => identity === afterIdentitySet[index])
+  const orderedBefore = ordered(beforeKnown), orderedAfter = ordered(afterKnown)
+  return {
+    available: true, unavailable, beforeCount: before.length, afterCount: after.length,
+    identitySetEqual: unavailable ? null : identitySetEqual,
+    identityOrderEqual: unavailable ? null : identitySetEqual && orderedBefore.every((item, index) => identityKey(item) === identityKey(orderedAfter[index]!)),
+    contentEqual: unavailable ? null : comparisons.every(item => item.contentEqual === true),
+    changedPositionCount: comparisons.reduce((total, item) => total + Number(item.changedPositionCount), 0),
+    categories: comparisons,
+  }
+}
+
+function compareObjectiveContextObservationCategory(
+  category: keyof typeof OBJECTIVE_CONTEXT_OBSERVATION_FIELDS,
+  before: readonly ObjectiveContextObservationFingerprint[], after: readonly ObjectiveContextObservationFingerprint[],
+): RecordValue {
+  const beforeByIdentity = new Map(before.map(item => [item.identity, item])), afterByIdentity = new Map(after.map(item => [item.identity, item]))
+  const identitySetEqual = before.length === after.length && before.every(item => afterByIdentity.has(item.identity))
+    && after.every(item => beforeByIdentity.has(item.identity))
+  const orderedBefore = [...before].sort((left, right) => left.position - right.position)
+  const orderedAfter = [...after].sort((left, right) => left.position - right.position)
+  const pairs = orderedBefore.map((left, index) => ({ before: left,
+    after: identitySetEqual ? afterByIdentity.get(left.identity) : orderedAfter[index] }))
+  const usedAfter = new Set<number>(), changedPositions: Array<{ before: number; after: number }> = [], changedFields = new Set<string>()
+  const observations: RecordValue[] = pairs.map((pair): RecordValue => {
+    if (!pair.after) return { beforePosition: pair.before.position, afterPosition: null, identityEqual: false, contentEqual: false, changedFields: [] }
+    usedAfter.add(pair.after.position)
+    const changed = OBJECTIVE_CONTEXT_OBSERVATION_FIELDS[category].filter(key => pair.before.fields[key] !== pair.after!.fields[key])
+    for (const field of changed) changedFields.add(field)
+    if (identitySetEqual && pair.before.position !== pair.after.position) changedPositions.push({ before: pair.before.position, after: pair.after.position })
+    return { beforePosition: pair.before.position, afterPosition: pair.after.position,
+      identityEqual: pair.before.identity === pair.after.identity, contentEqual: changed.length === 0, changedFields: changed }
+  })
+  for (const item of orderedAfter) if (!usedAfter.has(item.position)) observations.push({
+    beforePosition: null, afterPosition: item.position, identityEqual: false, contentEqual: false, changedFields: [],
+  })
+  return {
+    category, beforeCount: before.length, afterCount: after.length, identitySetEqual,
+    identityOrderEqual: identitySetEqual && orderedBefore.every((item, index) => item.identity === orderedAfter[index]?.identity),
+    contentEqual: before.length === after.length && observations.every(item => item.contentEqual === true),
+    changedPositionCount: changedPositions.length, changedPositions, changedFields: [...changedFields].sort(), observations,
   }
 }
 describe("bounded ObjectiveStart context fingerprint diagnostics", () => {
@@ -6638,18 +6746,102 @@ describe("bounded ObjectiveStart context fingerprint diagnostics", () => {
     const wrongPhase = objectiveContextFingerprintComparison([marker("worker_three")], [marker("worker_three")])
     const encoded = JSON.stringify({ equal, changed, changedCount, unlisted, malformed, malformedGroup, missing, duplicate, wrongPhase })
 
-    expect(equal).toEqual({ status: "equal", changedFields: [], changedBlockGroups: [], unlistedFieldPresent: false })
+    expect(equal).toEqual({ status: "equal", changedFields: [], changedBlockGroups: [], observationComparison: { available: false }, unlistedFieldPresent: false })
     expect(changed).toEqual({ status: "changed", changedFields: ["steeringMarkerControl"], changedBlockGroups: [
       { kind, beforeCount: 1, afterCount: 1, equal: false },
-    ], unlistedFieldPresent: false })
+    ], observationComparison: { available: false }, unlistedFieldPresent: false })
     expect(changedCount).toMatchObject({ changedBlockGroups: [{ kind, beforeCount: 1, afterCount: 2, equal: false }] })
-    expect(unlisted).toEqual({ status: "unlisted_fields", changedFields: [], changedBlockGroups: [], unlistedFieldPresent: true })
+    expect(unlisted).toEqual({ status: "unlisted_fields", changedFields: [], changedBlockGroups: [],
+      observationComparison: { available: false }, unlistedFieldPresent: true })
     for (const value of [malformed, malformedGroup, missing, duplicate, wrongPhase]) {
       expect(value).toEqual({ status: "unknown", changedFields: [], changedBlockGroups: [], unlistedFieldPresent: null })
     }
     expect(encoded).not.toContain(digestA)
     expect(encoded).not.toContain(digestB)
     expect(encoded).not.toContain("private-content")
+  })
+
+  it("separates known observation variants while keeping unknown content unavailable", () => {
+    const digestA = "sha256:" + "a".repeat(64), digestB = "sha256:" + "b".repeat(64)
+    const fields = Object.fromEntries(OBJECTIVE_CONTEXT_FINGERPRINT_FIELDS.map(key => [key, digestA]))
+    const identity = (value: string) => `sha256:${value.slice(-1).charCodeAt(0).toString(16).padStart(2, "0")}` + "c".repeat(62)
+    const item = (position: number, id: string, category: keyof typeof OBJECTIVE_CONTEXT_OBSERVATION_FIELDS = "tool_result", changedField?: string) => ({
+      position, category, identity: identity(id),
+      fields: Object.fromEntries(OBJECTIVE_CONTEXT_OBSERVATION_FIELDS[category].map(key => [key, key === changedField ? digestB : digestA])),
+    })
+    const targetGroup = (observations: readonly ObjectiveContextObservationEntry[], digest = digestA) => [{
+      kind: OBJECTIVE_CONTEXT_OBSERVATION_KIND, count: observations.length, digest, observationFingerprints: observations,
+    }]
+    const marker = (phase: "worker_two" | "worker_three", observations: readonly ObjectiveContextObservationEntry[], digest = digestA) =>
+      JSON.stringify({ schemaVersion: OBJECTIVE_CONTEXT_FINGERPRINT_SCHEMA, phase, fields, blockGroups: targetGroup(observations, digest), unlistedFieldPresent: false })
+    const before = [item(0, "private-call-a"), item(1, "private-call-b"), item(2, "private-call-c")]
+    const contentChanged = objectiveContextFingerprintComparison([marker("worker_two", before)],
+      [marker("worker_three", [item(0, "private-call-a"), item(1, "private-call-b", "tool_result", "output"), item(2, "private-call-c")], digestB)])
+    const reordered = objectiveContextFingerprintComparison([marker("worker_two", before)],
+      [marker("worker_three", [item(0, "private-call-b"), item(1, "private-call-a"), item(2, "private-call-c")], digestB)])
+    const identityChanged = objectiveContextFingerprintComparison([marker("worker_two", before)],
+      [marker("worker_three", [item(0, "private-call-a"), item(1, "private-call-d"), item(2, "private-call-c")], digestB)])
+    const malformedGroup = targetGroup(before).map(group => ({ ...group, observationFingerprints: [{
+      ...before[0]!, fields: { ...before[0]!.fields, privateKey: "private-value" },
+    }, ...before.slice(1)] }))
+    const malformed = objectiveContextFingerprintComparison([marker("worker_two", before)],
+      [JSON.stringify({ schemaVersion: OBJECTIVE_CONTEXT_FINGERPRINT_SCHEMA, phase: "worker_three", fields,
+        blockGroups: malformedGroup, unlistedFieldPresent: false })])
+    const overBoundObservations = Array.from({ length: 9 }, (_, index) => item(index, `private-call-${index}`))
+    const overBound = objectiveContextFingerprintComparison([marker("worker_two", before)], [marker("worker_three", overBoundObservations, digestB)])
+    const knownBefore = [item(0, "private-result", "tool_result"), item(1, "private-graph", "task_graph_current"),
+      item(2, "private-history", "root_task_history"), item(3, "private-progress", "objective_progress"),
+      { position: 4, unavailable: true as const }]
+    const knownAfter = [item(0, "private-result", "tool_result"), item(1, "private-graph", "task_graph_current", "nodes"),
+      item(2, "private-history", "root_task_history", "turns"), item(3, "private-progress", "objective_progress", "requirements"),
+      { position: 4, unavailable: true as const }]
+    const knownVariants = objectiveContextFingerprintComparison([marker("worker_two", knownBefore)], [marker("worker_three", knownAfter, digestB)])
+    const crossCategoryOrder = objectiveContextFingerprintComparison(
+      [marker("worker_two", [item(0, "private-result", "tool_result"), item(1, "private-graph", "task_graph_current")])],
+      [marker("worker_three", [item(0, "private-graph", "task_graph_current"), item(1, "private-result", "tool_result")], digestB)],
+    )
+    const encoded = JSON.stringify({ contentChanged, reordered, identityChanged, malformed, overBound, knownVariants, crossCategoryOrder })
+
+    expect(contentChanged).toMatchObject({ observationComparison: {
+      available: true, unavailable: false, identitySetEqual: true, identityOrderEqual: true, contentEqual: false,
+      categories: [{ category: "tool_result", beforeCount: 3, afterCount: 3, identitySetEqual: true,
+        changedFields: ["output"], observations: [{ beforePosition: 0, afterPosition: 0, identityEqual: true, contentEqual: true, changedFields: [] },
+          { beforePosition: 1, afterPosition: 1, identityEqual: true, contentEqual: false, changedFields: ["output"] },
+          { beforePosition: 2, afterPosition: 2, identityEqual: true, contentEqual: true, changedFields: [] }] }],
+    } })
+    expect(reordered).toMatchObject({ observationComparison: {
+      available: true, identitySetEqual: true, identityOrderEqual: false, contentEqual: true,
+      changedPositionCount: 2, categories: [{ category: "tool_result", changedPositions: [{ before: 0, after: 1 }, { before: 1, after: 0 }], changedFields: [] }],
+    } })
+    expect(identityChanged).toMatchObject({ observationComparison: {
+      available: true, identitySetEqual: false, identityOrderEqual: false, contentEqual: true,
+      changedPositionCount: 0, categories: [{ category: "tool_result", changedPositions: [], changedFields: [],
+        observations: [{ beforePosition: 0, afterPosition: 0, identityEqual: true, contentEqual: true, changedFields: [] },
+          { beforePosition: 1, afterPosition: 1, identityEqual: false, contentEqual: true, changedFields: [] },
+          { beforePosition: 2, afterPosition: 2, identityEqual: true, contentEqual: true, changedFields: [] }] }],
+    } })
+    expect(malformed).toEqual({ status: "unknown", changedFields: [], changedBlockGroups: [], unlistedFieldPresent: null })
+    expect(overBound).toEqual({ status: "unknown", changedFields: [], changedBlockGroups: [], unlistedFieldPresent: null })
+    expect(knownVariants.observationComparison).toMatchObject({ available: true, unavailable: true,
+      identitySetEqual: null, identityOrderEqual: null, contentEqual: null,
+      categories: [
+        { category: "objective_progress", beforeCount: 1, afterCount: 1, changedFields: ["requirements"] },
+        { category: "root_task_history", beforeCount: 1, afterCount: 1, changedFields: ["turns"] },
+        { category: "task_graph_current", beforeCount: 1, afterCount: 1, changedFields: ["nodes"] },
+        { category: "tool_result", beforeCount: 1, afterCount: 1, changedFields: [] },
+      ],
+    })
+    expect(crossCategoryOrder.observationComparison).toMatchObject({ available: true, unavailable: false,
+      identitySetEqual: true, identityOrderEqual: false, contentEqual: true, changedPositionCount: 2,
+    })
+    expect(encoded).not.toContain("private-call")
+    expect(encoded).not.toContain("private-graph")
+    expect(encoded).not.toContain("private-history")
+    expect(encoded).not.toContain("private-progress")
+    expect(encoded).not.toContain(digestA)
+    expect(encoded).not.toContain(digestB)
+    expect(encoded).not.toContain("sha256:")
+    expect(encoded).not.toContain("private-value")
   })
 })
 function objectiveModelStartGateRejection(child: ProcessFixtureChild): string {
