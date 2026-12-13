@@ -3740,7 +3740,7 @@ describe("createCanonicalTurnRuntime", () => {
     const stateLoader = async () => state({ source: "user", ordinaryObjectiveContextBinding: true,
       contextSnapshotPinned: true, intent, turnInput: { goal: "Find roles", intent } })
     const turnEngineStoreFactory: NonNullable<CanonicalTurnRuntimeOptions["turnEngineStoreFactory"]> = () => ({
-      ...store(), recordProviderResultUnknown: async input => ({ status: "provider_result_unknown", errorCode: "provider_result_unknown",
+      ...store(), recordProviderResultUnknown: async (input: Parameters<NonNullable<TurnEngineStore["recordProviderResultUnknown"]>>[0]) => ({ status: "provider_result_unknown", errorCode: "provider_result_unknown",
         receiptEventId: "provider-result-unknown", contextDigest: input.contextDigest, events: [] as never }),
     } as never)
     const run = async (value: string) => {

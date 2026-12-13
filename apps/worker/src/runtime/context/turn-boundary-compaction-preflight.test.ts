@@ -5,6 +5,7 @@ import type { CompactionItemRecord, CompactionSource } from "./context-compactio
 import type { TurnExecutionOwnerFence } from "../execution-owner.js"
 import type { TurnLease } from "../turns/lease.js"
 import type { CanonicalTurnState } from "../canonical-turn-state.js"
+import type { ObjectivePlanningPersonaSnapshotEstimate } from "./objective-planning-persona-memory-pg.js"
 import { projectSelectedJobMemory } from "./selected-job-memory.js"
 import { collectCompactionState } from "./context-compaction-collector.js"
 import { estimateDiscoveryPersonaContextTokens, estimateMaximumDiscoveryPersonaContextTokens } from "./discovery-persona-context-blocks.js"
@@ -139,7 +140,7 @@ describe("turn-boundary context compaction preflight", () => {
   })
 
   it("reserves the persisted or maximum objective-planning snapshot tokens before compaction", async () => {
-    const readObjectiveMemory = vi.fn(async () => ({ kind: "accepted" as const, estimatedTokens: 61 }))
+    const readObjectiveMemory = vi.fn(async (): Promise<ObjectivePlanningPersonaSnapshotEstimate> => ({ kind: "accepted", estimatedTokens: 61 }))
     const runner = vi.fn(async () => ({ status: "compacted" }))
     const preflight = createTurnBoundaryMemoryPreflight({
       enabled: true, signal: new AbortController().signal, pool: { connect: vi.fn() } as unknown as Pick<pg.Pool, "connect">,
