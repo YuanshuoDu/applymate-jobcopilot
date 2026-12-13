@@ -41,10 +41,15 @@ async function createSource(client: PrismaClient, userId: string, parts: readonl
   delivery: "steer" | "follow_up" = "steer") {
   const sessionId = `planning-session-${randomUUID()}`, turnId = `planning-turn-${randomUUID()}`
   const inputId = randomUUID(), itemId = `planning-message-${randomUUID()}`, clientMessageId = randomUUID()
+  const rootTaskId = `planning-root-${randomUUID()}`
   const disposition = delivery === "steer" ? "steered" : "queued_follow_up"
   await client.agentSession.create({ data: { id: sessionId, userId, goal: "Plan a job search", status: "running", source: "user" } })
   await client.agentTurn.create({ data: { id: turnId, sessionId, userId, status: "in_progress", source: "user",
     input: { schemaVersion: "test" }, modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: {}, executionMode: "canonical_task_graph" } })
+  await client.subAgentTask.create({ data: { id: rootTaskId, sessionId, turnId, rootTaskId, parentTaskId: null,
+    path: `/${rootTaskId}`, depth: 0, role: "orchestrator", taskType: "root", status: "running", goal: "Plan the objective",
+    constraints: [], successCriteria: [], allowedActions: [], context: {}, expectedOutputSchema: {} } })
+  await client.agentTurn.update({ where: { id: turnId }, data: { rootTaskId } })
   await client.agentInput.create({ data: { id: inputId, sessionId, targetTurnId: turnId, userId, clientMessageId,
     delivery, status: "accepted", content: parts as never, acceptedSequence: BigInt(1) } })
   await client.agentItem.create({ data: { id: itemId, sessionId, turnId, type: "user_message", status: "completed", phase: "commentary",
@@ -52,7 +57,7 @@ async function createSource(client: PrismaClient, userId: string, parts: readonl
   await client.agentEvent.create({ data: { id: randomUUID(), sessionId, turnId, itemId, taskId: null, sequence: BigInt(1),
     type: "input.accepted", actor: "user", correlationId: turnId, causationId: null, idempotencyKey: commandEventKey(clientMessageId),
     payload: { clientMessageId: redactSensitiveText(clientMessageId), delivery, disposition, inputId: redactSensitiveText(inputId), source: "user" } } })
-  return { sessionId, turnId, inputId, clientMessageId }
+  return { sessionId, turnId, inputId, rootTaskId, clientMessageId }
 }
 
 async function createMailboxSource(client: PrismaClient, userId: string) {
@@ -143,6 +148,20 @@ describePg("objective planning instruction source and consent", () => {
       sourceKind: "agent_input", sourceId: contaminated.inputId, text: "Prefer concise plans", requestId: randomUUID(),
     })).rejects.toMatchObject({ code: "planning_instruction_source_invalid", status: 409 })
     expect(await client.personaFact.count({ where: { userId: owner, sourceRef: objectivePlanningInstructionSourceRef({ sourceKind: "agent_input", sourceId: contaminated.inputId }) } })).toBe(0)
+  })
+
+  it("uses the same exact Root proof for AgentInput listing, confirmation, and historical source reads", async () => {
+    const client = prisma!, userId = await createOwner(client), source = await createSource(client, userId)
+    const scope = { userId, sessionId: source.sessionId }
+    const saved = await saveObjectivePlanningInstruction(client, scope, { sourceKind: "agent_input", sourceId: source.inputId,
+      text: "Prefer concise plans", requestId: randomUUID() })
+    await client.subAgentTask.update({ where: { id: source.rootTaskId }, data: { path: `/${source.rootTaskId}/wrong` } })
+    const listed = await listObjectivePlanningInstructions(client, scope)
+    expect(listed.sources).toEqual([])
+    expect(listed.instructions).toContainEqual(expect.objectContaining({ id: saved.id, sourceText: null }))
+    await expect(saveObjectivePlanningInstruction(client, scope, { sourceKind: "agent_input", sourceId: source.inputId,
+      text: "Use a different plan", requestId: randomUUID() }))
+      .rejects.toMatchObject({ code: "planning_instruction_source_invalid", status: 409 })
   })
 
   it("accepts both AgentInput follow-ups and exact task-targeted mailbox follow-ups as distinct source kinds", async () => {
