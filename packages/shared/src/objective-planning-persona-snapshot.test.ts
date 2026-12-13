@@ -8,10 +8,12 @@ import {
   OBJECTIVE_PLANNING_PERSONA_OVERFLOW_EVENT,
   OBJECTIVE_PLANNING_PERSONA_PROJECTION_SCHEMA,
   OBJECTIVE_PLANNING_PERSONA_SNAPSHOT_EVENT,
+  OBJECTIVE_PLANNING_PERSONA_SNAPSHOT_V2_SCHEMA,
   canonicalObjectivePlanningPersonaProjection,
   parseObjectivePlanningPersonaOverflowPayload,
   parseObjectivePlanningPersonaSnapshotPayload,
   projectObjectivePlanningPersonaFacts,
+  projectObjectivePlanningPersonaSnapshot,
   type ObjectivePlanningPersonaFactRow,
 } from "./objective-planning-persona-snapshot.js"
 
@@ -46,6 +48,65 @@ describe("shared objective-planning Persona snapshot contract", () => {
     expect(payload).toMatchObject({ status: "accepted", purpose: "objective_planning", factCount: 0,
       projection: { schemaVersion: OBJECTIVE_PLANNING_PERSONA_PROJECTION_SCHEMA, facts: [] } })
     expect(parseObjectivePlanningPersonaSnapshotPayload(payload)).toEqual(payload)
+  })
+
+  it("captures v2 AgentInput and mailbox origins separately from the byte-identical model projection", () => {
+    const requestId = "123e4567-e89b-42d3-a456-426614174001"
+    const inputId = "123e4567-e89b-42d3-a456-426614174002"
+    const mailboxId = "123e4567-e89b-42d3-a456-426614174003"
+    const sourceSessionId = "source-session", sourceTurnId = "source-turn"
+    const rows: ObjectivePlanningPersonaFactRow[] = [
+      { ...fact("instruction-input", "objective_planning_instruction:input", "Prefer concise plans"), category: "planning_instruction",
+        sourceRef: `objective-planning-source:agent_input:${inputId}`, evidence: { schemaVersion: "applymate.objective-planning-instruction.v2",
+          label: "Objective planning instruction", sourceKind: "agent_input", sourceId: inputId, sourceSessionId, sourceTurnId,
+          delivery: "steer", acceptedSequence: "9", requestId } },
+      { ...fact("instruction-mailbox", "objective_planning_instruction:mailbox", "Check the main result"), category: "planning_instruction",
+        sourceRef: `objective-planning-source:task_mailbox:${mailboxId}`, evidence: { schemaVersion: "applymate.objective-planning-instruction.v2",
+          label: "Objective planning instruction", sourceKind: "task_mailbox", sourceId: mailboxId, sourceSessionId, sourceTurnId,
+          delivery: "follow_up", acceptedSequence: "10", requestId, sourceTaskId: "task-child", sourceAttempt: 2 } },
+      fact("ordinary", "target_country", "Ireland"),
+    ]
+    const base = projectObjectivePlanningPersonaFacts(rows), result = projectObjectivePlanningPersonaSnapshot(rows)
+    expect(base.kind).toBe("accepted"); expect(result.kind).toBe("accepted")
+    if (base.kind !== "accepted" || result.kind !== "accepted") return
+    expect(result.payload.schemaVersion).toBe(OBJECTIVE_PLANNING_PERSONA_SNAPSHOT_V2_SCHEMA)
+    expect(result.payload.projection).toEqual(base.payload.projection)
+    expect(result.payload.digest).toBe(base.payload.digest)
+    expect(result.payload.instructionOrigins.entries).toEqual([
+      { factId: "instruction-input", selector: { sourceKind: "agent_input", sourceId: inputId }, sourceSessionId, sourceTurnId,
+        delivery: "steer", acceptedSequence: "9" },
+      { factId: "instruction-mailbox", selector: { sourceKind: "task_mailbox", sourceId: mailboxId }, sourceSessionId, sourceTurnId,
+        delivery: "follow_up", acceptedSequence: "10", sourceTaskId: "task-child", sourceAttempt: 2 },
+    ])
+    expect(JSON.stringify(result.payload.instructionOrigins)).not.toContain(requestId)
+    expect(JSON.stringify(result.payload.instructionOrigins)).not.toContain("Prefer concise plans")
+    expect(parseObjectivePlanningPersonaSnapshotPayload(result.payload)).toEqual(result.payload)
+  })
+
+  it("captures legacy v1 AgentInput identity without inventing its absent accepted sequence", () => {
+    const inputId = "123e4567-e89b-42d3-a456-426614174002"
+    const legacyRow = { ...fact("legacy-instruction", "objective_planning_instruction:legacy", "Prefer async updates"), category: "planning_instruction",
+      sourceRef: inputId, evidence: { schemaVersion: "applymate.objective-planning-instruction.v1", label: "Objective planning instruction",
+        sourceSessionId: "legacy-session", sourceTurnId: "legacy-turn", sourceInputId: inputId,
+        requestId: "123e4567-e89b-42d3-a456-426614174001" } }
+    const result = projectObjectivePlanningPersonaSnapshot([legacyRow])
+    expect(result.kind).toBe("accepted")
+    if (result.kind !== "accepted") return
+    expect(result.payload.instructionOrigins.entries).toEqual([{ factId: "legacy-instruction",
+      selector: { sourceKind: "agent_input", sourceId: inputId }, sourceSessionId: "legacy-session", sourceTurnId: "legacy-turn",
+      delivery: null, acceptedSequence: null }])
+  })
+
+  it.each(["sourceRef mismatch", "extra evidence", "missing instruction evidence"])("fails closed on %s", scenario => {
+    const inputId = "123e4567-e89b-42d3-a456-426614174002"
+    const row: ObjectivePlanningPersonaFactRow = { ...fact("instruction", "objective_planning_instruction:one", "Be concise"), category: "planning_instruction",
+      sourceRef: `objective-planning-source:agent_input:${inputId}`, evidence: { schemaVersion: "applymate.objective-planning-instruction.v2",
+        label: "Objective planning instruction", sourceKind: "agent_input", sourceId: inputId, sourceSessionId: "session-a", sourceTurnId: "turn-a",
+        delivery: "steer", acceptedSequence: "4", requestId: "123e4567-e89b-42d3-a456-426614174001" } }
+    if (scenario === "sourceRef mismatch") row.sourceRef = inputId
+    if (scenario === "extra evidence") row.evidence = { ...row.evidence, extra: true }
+    if (scenario === "missing instruction evidence") row.evidence = { label: "Objective planning instruction" }
+    expect(() => projectObjectivePlanningPersonaSnapshot([row])).toThrow()
   })
 
   it.each([

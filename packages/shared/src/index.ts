@@ -74,17 +74,43 @@ export {
   OBJECTIVE_PLANNING_PERSONA_OVERFLOW_EVENT,
   OBJECTIVE_PLANNING_PERSONA_PROJECTION_SCHEMA,
   OBJECTIVE_PLANNING_PERSONA_SNAPSHOT_EVENT,
+  OBJECTIVE_PLANNING_PERSONA_SNAPSHOT_V2_SCHEMA,
   canonicalObjectivePlanningPersonaProjection,
   parseObjectivePlanningPersonaOverflowPayload,
   parseObjectivePlanningPersonaSnapshotPayload,
   projectObjectivePlanningPersonaFacts,
+  projectObjectivePlanningPersonaSnapshot,
   type ObjectivePlanningPersonaFact,
   type ObjectivePlanningPersonaFactRow,
+  type ObjectivePlanningPersonaFactsProjectionResult,
   type ObjectivePlanningPersonaOverflowPayload,
   type ObjectivePlanningPersonaProjection,
   type ObjectivePlanningPersonaProjectionResult,
   type ObjectivePlanningPersonaSnapshotPayload,
+  type ObjectivePlanningPersonaSnapshotV1Payload,
+  type ObjectivePlanningPersonaSnapshotV2Payload,
 } from "./objective-planning-persona-snapshot.js";
+export {
+  OBJECTIVE_PLANNING_PERSONA_ORIGIN_BYTE_LIMIT,
+  OBJECTIVE_PLANNING_PERSONA_ORIGIN_SCHEMA,
+  canonicalObjectivePlanningPersonaInstructionOrigins,
+  createObjectivePlanningPersonaInstructionOrigins,
+  parseObjectivePlanningPersonaInstructionOrigins,
+  type ObjectivePlanningPersonaInstructionOrigin,
+  type ObjectivePlanningPersonaInstructionOrigins,
+} from "./objective-planning-persona-origin.js";
+export {
+  objectivePlanningEvidenceMatchesSource,
+  objectivePlanningInstructionOriginMatchesSource,
+  objectivePlanningInstructionSourceRef,
+  objectivePlanningInstructionSourceRefs,
+  parseObjectivePlanningInstructionBinding,
+} from "./objective-planning-instruction-binding.js";
+export type {
+  ObjectivePlanningInstructionBinding,
+  ObjectivePlanningInstructionBoundSource,
+  ObjectivePlanningInstructionSelector,
+} from "./objective-planning-instruction-binding.js";
 export { canonicalJsonFixtures, type CanonicalJsonFixture } from "./fixtures/canonical-json-fixtures.js";
 export {
   AGENT_HARNESS_FEATURES,

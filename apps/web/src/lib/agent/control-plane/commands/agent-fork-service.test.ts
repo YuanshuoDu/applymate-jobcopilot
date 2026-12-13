@@ -107,7 +107,10 @@ describe("AgentForkService Turn projection", () => {
           type: "agent.plan.objective_planning_persona_snapshot", actor: "orchestrator", correlationId: "root-1", causationId: null,
           idempotencyKey: "objective-planning-persona-snapshot:source-session:v1",
           payload: { schemaVersion: "applymate.objective-planning-persona.v1", status: "accepted", purpose: "objective_planning",
-            projection: { facts: [{ factId: "private-fact", value: "PRIVATE_OBJECTIVE_PLANNING_FACT_VALUE" }] } } },
+            projection: { facts: [{ factId: "private-fact", value: "PRIVATE_OBJECTIVE_PLANNING_FACT_VALUE" }] },
+            instructionOrigins: { schemaVersion: "applymate.objective-planning-persona-origins.v1", digest: "PRIVATE_OBJECTIVE_ORIGIN_DIGEST",
+              entries: [{ factId: "private-instruction-fact", selector: { sourceKind: "agent_input", sourceId: "PRIVATE_OBJECTIVE_ORIGIN_SELECTOR" },
+                sourceSessionId: "PRIVATE_OBJECTIVE_ORIGIN_SESSION", sourceTurnId: "PRIVATE_OBJECTIVE_ORIGIN_TURN", delivery: "follow_up", acceptedSequence: "15" }] } } },
         { id: "PRIVATE_OBJECTIVE_OVERFLOW_EVENT_ID", sessionId: "source-session", turnId: "turn-1", itemId: null, taskId: "root-1", sequence: BigInt(13),
           type: "agent.plan.objective_planning_persona_overflow", actor: "orchestrator", correlationId: "root-1", causationId: null,
           idempotencyKey: "objective-planning-persona-overflow:source-session:turn-1:v1",
@@ -163,6 +166,9 @@ describe("AgentForkService Turn projection", () => {
     const serialized = JSON.stringify({ copied: copied.data.map(({ type, payload }) => ({ type, payload })), visible: visible.data })
     expect(serialized).not.toContain("PRIVATE_OBJECTIVE_SCOPE_DIGEST")
     expect(serialized).not.toContain("PRIVATE_OBJECTIVE_PLANNING_FACT_VALUE")
+    expect(serialized).not.toContain("PRIVATE_OBJECTIVE_ORIGIN_DIGEST")
+    expect(serialized).not.toContain("PRIVATE_OBJECTIVE_ORIGIN_SELECTOR")
+    expect(serialized).not.toContain("PRIVATE_OBJECTIVE_ORIGIN_SESSION")
     expect(serialized).not.toContain("PRIVATE_OBJECTIVE_OVERFLOW_SENTINEL")
     expect(serialized).not.toContain("PRIVATE_OBJECTIVE_OVERFLOW_EVENT_ID")
     expect(serialized).toContain("similar objective persona fork event remains visible")

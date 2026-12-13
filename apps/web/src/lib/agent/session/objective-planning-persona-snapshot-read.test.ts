@@ -1,12 +1,15 @@
 import { createHash } from "node:crypto"
 import { Prisma, type PrismaClient } from "@prisma/client"
-import { describe, expect, it, vi } from "vitest"
+import { beforeEach, describe, expect, it, vi } from "vitest"
 import {
   OBJECTIVE_PLANNING_PERSONA_OVERFLOW_EVENT, OBJECTIVE_PLANNING_PERSONA_FACT_LIMIT, OBJECTIVE_PLANNING_PERSONA_SNAPSHOT_EVENT,
-  projectObjectivePlanningPersonaFacts,
+  projectObjectivePlanningPersonaFacts, projectObjectivePlanningPersonaSnapshot,
   type ObjectivePlanningPersonaFactRow,
 } from "@jobcopilot/shared"
+const sourceMocks = vi.hoisted(() => ({ read: vi.fn() }))
+vi.mock("./objective-planning-instruction-source-binding", () => ({ readObjectivePlanningInstructionSource: sourceMocks.read }))
 import { readObjectivePlanningPersonaSnapshot } from "./objective-planning-persona-snapshot-read"
+beforeEach(() => sourceMocks.read.mockReset())
 
 const input = { userId: "user-1", sessionId: "session-1" }
 const taskId = "root-1", turnId = "turn-1"
@@ -76,7 +79,7 @@ describe("owner-scoped objective-planning Persona snapshot reader", () => {
       `objective-planning-persona-snapshot:${input.sessionId}:v1`, emptyPayload)
     const empty = fixture(emptyEvent)
     await expect(readObjectivePlanningPersonaSnapshot(empty.database, input)).resolves.toEqual({
-      kind: "captured", capturedAt: "2026-10-24T12:30:00.000Z", facts: [],
+      kind: "captured", capturedAt: "2026-10-24T12:30:00.000Z", facts: [], instructions: [],
     })
   })
 
@@ -84,7 +87,7 @@ describe("owner-scoped objective-planning Persona snapshot reader", () => {
     const f = fixture()
     const result = await readObjectivePlanningPersonaSnapshot(f.database, input)
     expect(result).toEqual({ kind: "captured", capturedAt: "2026-10-24T12:30:00.000Z", facts: [{ key: "role",
-      label: "Label role", category: "preference", source: "confirmed_persona", value: "Engineer", updatedAt: "2026-10-24T12:00:00.000Z" }] })
+      label: "Label role", category: "preference", source: "confirmed_persona", value: "Engineer", updatedAt: "2026-10-24T12:00:00.000Z" }], instructions: [] })
     expect(JSON.stringify(result)).not.toContain("fact-secret")
     expect(JSON.stringify(result)).not.toContain("normalizedValue")
     expect(JSON.stringify(result)).not.toContain("digest")
@@ -93,6 +96,88 @@ describe("owner-scoped objective-planning Persona snapshot reader", () => {
     expect(f.tx.agentTurn.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: {
       sessionId: input.sessionId, userId: input.userId, OR: [{ id: turnId, rootTaskId: taskId }],
     } }))
+  })
+
+  it("verifies v2 captured AgentInput and mailbox origins without returning selector IDs", async () => {
+    const requestId = "123e4567-e89b-42d3-a456-426614174001"
+    const inputId = "123e4567-e89b-42d3-a456-426614174002", mailboxId = "123e4567-e89b-42d3-a456-426614174003"
+    const instruction = (id: string, key: string, sourceKind: "agent_input" | "task_mailbox", delivery: "steer" | "follow_up",
+      acceptedSequence: string, task?: string) => ({ ...fact(id, key, `captured-${id}`), category: "planning_instruction",
+        sourceRef: `objective-planning-source:${sourceKind}:${sourceKind === "agent_input" ? inputId : mailboxId}`,
+        evidence: { schemaVersion: "applymate.objective-planning-instruction.v2", label: "Objective planning instruction", sourceKind,
+          sourceId: sourceKind === "agent_input" ? inputId : mailboxId, sourceSessionId: "source-session", sourceTurnId: "source-turn",
+          delivery, acceptedSequence, requestId, ...(task ? { sourceTaskId: task, sourceAttempt: 2 } : {}) } })
+    const rows = [instruction("instruction-input", "instruction-a", "agent_input", "steer", "8"),
+      instruction("instruction-mailbox", "instruction-b", "task_mailbox", "follow_up", "9", "child-task")]
+    const projected = projectObjectivePlanningPersonaSnapshot(rows)
+    if (projected.kind !== "accepted") throw new Error("Expected v2 snapshot fixture")
+    const event = makeEvent(OBJECTIVE_PLANNING_PERSONA_SNAPSHOT_EVENT,
+      `objective-planning-persona-snapshot:${input.sessionId}:v1`, projected.payload)
+    const f = fixture(event)
+    sourceMocks.read.mockImplementation(async (_tx: unknown, _user: string, _session: string,
+      selector: { sourceKind: string; sourceId: string } | undefined) => selector ? ({
+      sourceKind: selector.sourceKind, sourceId: selector.sourceId, sourceSessionId: "source-session", turnId: "source-turn",
+      delivery: selector.sourceKind === "agent_input" ? "steer" : "follow_up", acceptedSequence: selector.sourceKind === "agent_input" ? "8" : "9",
+      text: `original-${selector.sourceKind}`, createdAt: "2026-10-24T11:00:00.000Z", ...(selector.sourceKind === "task_mailbox" ? { taskId: "child-task", attempt: 2 } : {}),
+    }) : null)
+    const result = await readObjectivePlanningPersonaSnapshot(f.database, input)
+    expect(result).toMatchObject({ kind: "captured", facts: [], instructions: [
+      { text: "captured-instruction-input", origin: { kind: "verified", sourceKind: "agent_input", sourceSession: "other", sourceText: "original-agent_input" } },
+      { text: "captured-instruction-mailbox", origin: { kind: "verified", sourceKind: "task_mailbox", sourceSession: "other", sourceText: "original-task_mailbox" } },
+    ] })
+    expect(sourceMocks.read).toHaveBeenNthCalledWith(1, expect.anything(), input.userId, "source-session",
+      { sourceKind: "agent_input", sourceId: inputId }, { historical: true, lockRows: false })
+    expect(JSON.stringify(result)).not.toContain(inputId)
+    expect(JSON.stringify(result)).not.toContain(mailboxId)
+    expect(JSON.stringify(result)).not.toContain(requestId)
+  })
+
+  it("keeps v1 captured text with an explicit legacy-origin status and does not consult the live source", async () => {
+    const inputId = "123e4567-e89b-42d3-a456-426614174002"
+    const row = { ...fact("instruction-legacy", "instruction-legacy", "Saved text"), category: "planning_instruction",
+      sourceRef: inputId, evidence: { schemaVersion: "applymate.objective-planning-instruction.v1", label: "Objective planning instruction",
+        sourceSessionId: "source-session", sourceTurnId: "source-turn", sourceInputId: inputId,
+        requestId: "123e4567-e89b-42d3-a456-426614174001" } }
+    const legacy = projectObjectivePlanningPersonaFacts([row])
+    if (legacy.kind !== "accepted") throw new Error("Expected legacy snapshot fixture")
+    const f = fixture(makeEvent(OBJECTIVE_PLANNING_PERSONA_SNAPSHOT_EVENT,
+      `objective-planning-persona-snapshot:${input.sessionId}:v1`, legacy.payload))
+    sourceMocks.read.mockResolvedValueOnce({ sourceKind: "agent_input", sourceId: inputId, sourceSessionId: "source-session",
+      turnId: "changed-turn", delivery: "steer", acceptedSequence: "4", text: "Do not reveal", createdAt: "2026-10-24T11:00:00.000Z" })
+    const result = await readObjectivePlanningPersonaSnapshot(f.database, input)
+    expect(result).toMatchObject({ kind: "captured", facts: [], instructions: [
+      { text: "Saved text", origin: { kind: "legacy_unavailable" } },
+    ] })
+    expect(sourceMocks.read).not.toHaveBeenCalled()
+  })
+
+  it("keeps captured text but withholds source previews for missing or mismatched v2 records", async () => {
+    const requestId = "123e4567-e89b-42d3-a456-426614174001"
+    const inputId = "123e4567-e89b-42d3-a456-426614174002", mailboxId = "123e4567-e89b-42d3-a456-426614174003"
+    const rows = [
+      { ...fact("instruction-input", "instruction-a", "Captured A"), category: "planning_instruction",
+        sourceRef: `objective-planning-source:agent_input:${inputId}`, evidence: { schemaVersion: "applymate.objective-planning-instruction.v2",
+          label: "Objective planning instruction", sourceKind: "agent_input", sourceId: inputId, sourceSessionId: "source-session",
+          sourceTurnId: "source-turn", delivery: "steer", acceptedSequence: "8", requestId } },
+      { ...fact("instruction-mailbox", "instruction-b", "Captured B"), category: "planning_instruction",
+        sourceRef: `objective-planning-source:task_mailbox:${mailboxId}`, evidence: { schemaVersion: "applymate.objective-planning-instruction.v2",
+          label: "Objective planning instruction", sourceKind: "task_mailbox", sourceId: mailboxId, sourceSessionId: "source-session",
+          sourceTurnId: "source-turn", delivery: "follow_up", acceptedSequence: "9", requestId, sourceTaskId: "child-task", sourceAttempt: 2 } },
+    ]
+    const projected = projectObjectivePlanningPersonaSnapshot(rows)
+    if (projected.kind !== "accepted") throw new Error("Expected v2 snapshot fixture")
+    const f = fixture(makeEvent(OBJECTIVE_PLANNING_PERSONA_SNAPSHOT_EVENT,
+      `objective-planning-persona-snapshot:${input.sessionId}:v1`, projected.payload))
+    sourceMocks.read.mockResolvedValueOnce(null).mockResolvedValueOnce({ sourceKind: "task_mailbox", sourceId: mailboxId,
+      sourceSessionId: "source-session", turnId: "source-turn", delivery: "follow_up", acceptedSequence: "9",
+      taskId: "child-task", attempt: 3, text: "Do not leak", createdAt: "2026-10-24T11:00:00.000Z" })
+    const result = await readObjectivePlanningPersonaSnapshot(f.database, input)
+    expect(result).toMatchObject({ kind: "captured", facts: [], instructions: [
+      { text: "Captured A", origin: { kind: "unavailable" } }, { text: "Captured B", origin: { kind: "unavailable" } },
+    ] })
+    expect(JSON.stringify(result)).not.toContain("Do not leak")
+    expect(sourceMocks.read).toHaveBeenCalledTimes(2)
+    expect("personaFact" in f.tx).toBe(false)
   })
 
   it("projects the newest valid overflow without exposing event payload or fact text", async () => {
