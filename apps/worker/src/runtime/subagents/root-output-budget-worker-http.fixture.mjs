@@ -42,6 +42,7 @@ async function run(pool, ids) {
   const { createProductionWorkerBootstrap } = await import("../../queue/production-bootstrap.ts")
   const { createCanonicalTurnRuntime } = await import("../canonical-turn-runtime.ts")
   const { loadCanonicalTurnState } = await import("../canonical-turn-state.ts")
+  const { bindModelUsageSettingsVersion } = await import("../model-usage-settings-version.ts")
   const { createProductionChildExecutor } = await import("./production-child-runtime.ts")
   const { normalizeSubagentPolicy } = await import("./types.ts")
   const { ROLE_RESULT_SCHEMA } = await import("./role-results.ts")
@@ -52,7 +53,8 @@ async function run(pool, ids) {
   let rootCalls = 0
   let runtime
   const ownerId = `fixture-root-http-${process.pid}`
-  const rootAdapter = {
+  const settingsRoute = { settingsVersion: ids.settingsVersion }
+  const rootAdapter = bindModelUsageSettingsVersion({
     id: "fixture-root-http", profile,
     async *stream(request) {
       if (++rootCalls !== 1 || request.tools?.some(tool => tool.name === "scout.delegate")) {
@@ -89,7 +91,7 @@ async function run(pool, ids) {
       yield { type: "usage", inputTokens: 8, outputTokens: 4, estimatedCostUsd: 0.001 }
       yield { type: "completed", finishReason: "stop" }
     },
-  }
+  }, settingsRoute)
   runtime = await createCanonicalTurnRuntime(pool, {
     workerId: ownerId, authorizeUsage,
     productionFlags: { childExecutionEnabled: true, coordinationEnabled: false, taskGraphPlanningEnabled: false,
@@ -109,13 +111,13 @@ async function run(pool, ids) {
   })
   const executeScout = createProductionChildExecutor({
     pool, authorizeUsage, subagentManager: () => runtime.manager,
-    modelRuntimeFactory: () => ({
+    modelRuntimeFactory: () => bindModelUsageSettingsVersion({
       id: "fixture-scout-http", profile,
       async *stream() {
         report({ type: "unexpected_execution" })
         throw new Error("denied_scout_reached_model")
       },
-    }),
+    }, settingsRoute),
   })
   stage = "bootstrap"
   let bootstrap
