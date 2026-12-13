@@ -3,6 +3,7 @@ import { createRequire } from "node:module"
 import { Pool } from "pg"
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
 import type { ModelAdapter } from "@jobcopilot/agent-model"
+import { canonicalJson } from "@jobcopilot/shared"
 
 import { createCanonicalTurnRuntime } from "../canonical-turn-runtime.js"
 import { StepContextBuilder, createPgContextOwnerFence } from "../context/step-context-builder.js"
@@ -14,7 +15,7 @@ import { createPgRootTaskStore } from "../subagents/root-task-store.js"
 import type { HarnessModelRuntime } from "../harness-model.js"
 import { COGNITIVE_AGENDA_EVENT_TYPE } from "./cognitive-agenda-receipt.js"
 import { TURN_MAX_ATTEMPTS } from "./dlq.js"
-import { claimTurnLease, expireTurnLease } from "./lease.js"
+import { claimTurnLease } from "./lease.js"
 import { reclaimExpiredTurns } from "./recovery-scanner-storage.js"
 import { readCommittedAgendaRetirement } from "./turn-committed-agenda-supersession.js"
 import { TurnEngine } from "./turn-engine.js"
@@ -191,6 +192,91 @@ function queueFailureDiagnostic(result: QueueRetirementResult, stateLoad: string
   return `fixture_queue_state_${stateLoad}_runtime_${runtimeFailure}_model_start_gate_${modelStartGateReached ? "reached" : "not_reached"}`
     + `_retirement_${retirement}_ack_${acknowledgement}_result_${safeQueueResultCategory(result)}`
 }
+async function expireSyntheticAgendaLeases(
+  pool: Pool,
+  lease: Awaited<ReturnType<typeof claimTurnLease>>,
+  rootTaskId: string,
+): Promise<Date> {
+  const client = await pool.connect()
+  let transactionOpen = false, commitStarted = false, discard = false
+  try {
+    await client.query("BEGIN")
+    transactionOpen = true
+    await client.query("SELECT set_config('app.user_id', $1, true)", [lease.userId])
+    const session = await client.query(
+      `SELECT "id" FROM "agent_sessions"
+       WHERE "id" = $1 AND "userId" = $2 AND "status" NOT IN ('aborted', 'archived') FOR UPDATE`,
+      [lease.sessionId, lease.userId],
+    )
+    if (session.rowCount !== 1) throw new Error("fixture_queue_expiry_session_fenced")
+    const turn = await client.query<{ rootTaskId: string | null }>(
+      `SELECT "rootTaskId" FROM "agent_turns"
+       WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3 AND "leaseOwnerId" = $4
+         AND "leaseVersion" = $5 AND "rootTaskId" = $6 AND "leaseExpiresAt" = $7
+         AND "status" = 'in_progress' FOR UPDATE`,
+      [lease.turnId, lease.sessionId, lease.userId, lease.ownerId, lease.leaseVersion, rootTaskId, lease.leaseExpiresAt],
+    )
+    if (turn.rowCount !== 1 || turn.rows[0]?.rootTaskId !== rootTaskId) throw new Error("fixture_queue_expiry_turn_fenced")
+    const root = await client.query(
+      `SELECT "id" FROM "sub_agent_tasks"
+       WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "rootTaskId" = $1
+         AND "parentTaskId" IS NULL AND "role" = 'orchestrator' AND "taskType" = 'root'
+         AND "status" = 'running' AND "leaseOwner" = $4 AND "leaseExpiresAt" = $5
+         AND "attemptCount" = 1 AND "interruptRequestedAt" IS NULL AND "failureReason" IS NULL
+         AND "completedAt" IS NULL AND "closedAt" IS NULL AND "nextAttemptAt" IS NULL
+       FOR UPDATE`,
+      [rootTaskId, lease.sessionId, lease.turnId, lease.ownerId, lease.leaseExpiresAt],
+    )
+    if (root.rowCount !== 1) throw new Error("fixture_queue_expiry_root_fenced")
+    const clock = await client.query<{ nowMs: string | number }>(
+      `SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint AS "nowMs"`,
+    )
+    const nowMs = Number(clock.rows[0]?.nowMs)
+    if (!Number.isSafeInteger(nowMs)) throw new Error("fixture_queue_expiry_clock_unavailable")
+    const recoveryNow = new Date(nowMs), expiredAt = new Date(nowMs - 1)
+    const expiredTurn = await client.query(
+      `UPDATE "agent_turns" SET "leaseOwnerId" = NULL, "leaseExpiresAt" = $7, "leaseStartedAt" = NULL,
+         "revision" = "revision" + 1, "updatedAt" = $7
+       WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3 AND "leaseOwnerId" = $4
+         AND "leaseVersion" = $5 AND "rootTaskId" = $6 AND "leaseExpiresAt" = $8 AND "status" = 'in_progress'`,
+      [lease.turnId, lease.sessionId, lease.userId, lease.ownerId, lease.leaseVersion, rootTaskId, expiredAt, lease.leaseExpiresAt],
+    )
+    if (expiredTurn.rowCount !== 1) throw new Error("fixture_queue_expiry_turn_update_fenced")
+    const expiredRoot = await client.query(
+      `UPDATE "sub_agent_tasks" SET "leaseExpiresAt" = $6, "updatedAt" = $6
+       WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "rootTaskId" = $1
+         AND "parentTaskId" IS NULL AND "role" = 'orchestrator' AND "taskType" = 'root'
+         AND "status" = 'running' AND "leaseOwner" = $4 AND "leaseExpiresAt" = $5
+         AND "attemptCount" = 1 AND "interruptRequestedAt" IS NULL AND "failureReason" IS NULL
+         AND "completedAt" IS NULL AND "closedAt" IS NULL AND "nextAttemptAt" IS NULL`,
+      [rootTaskId, lease.sessionId, lease.turnId, lease.ownerId, lease.leaseExpiresAt, expiredAt],
+    )
+    if (expiredRoot.rowCount !== 1) throw new Error("fixture_queue_expiry_root_update_fenced")
+    const readback = await client.query<{ turnExpired: boolean; rootExpired: boolean; sameExpiry: boolean }>(
+      `SELECT turn."leaseOwnerId" IS NULL AND turn."leaseVersion" = $5 AND turn."leaseExpiresAt" = $6 AS "turnExpired",
+         root."leaseOwner" = $7 AND root."attemptCount" = 1 AND root."leaseExpiresAt" = $6 AS "rootExpired",
+         turn."leaseExpiresAt" = root."leaseExpiresAt" AS "sameExpiry"
+       FROM "agent_turns" AS turn
+       JOIN "sub_agent_tasks" AS root ON root."id" = turn."rootTaskId"
+         AND root."sessionId" = turn."sessionId" AND root."turnId" = turn."id" AND root."rootTaskId" = root."id"
+       WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3 AND turn."rootTaskId" = $4`,
+      [lease.turnId, lease.sessionId, lease.userId, rootTaskId, lease.leaseVersion, expiredAt, lease.ownerId],
+    )
+    if (readback.rowCount !== 1 || readback.rows[0]?.turnExpired !== true
+      || readback.rows[0]?.rootExpired !== true || readback.rows[0]?.sameExpiry !== true)
+      throw new Error("fixture_queue_expiry_readback_invalid")
+    commitStarted = true
+    await client.query("COMMIT")
+    transactionOpen = false
+    return recoveryNow
+  } catch (error: unknown) {
+    if (transactionOpen) {
+      try { await client.query("ROLLBACK") } catch { discard = true }
+    }
+    if (commitStarted) discard = true
+    throw error
+  } finally { client.release(discard) }
+}
 async function queueRetirementWitness(pool: Pool, commands: Awaited<ReturnType<typeof webCommands>>, mode: QueueRetirementMode): Promise<void> {
   const suffix = randomUUID(), userId = `agenda-queue-owner-${suffix}`, sessionId = `agenda-queue-session-${suffix}`
   const objective = "Review the isolated queue recovery evidence", steerText = "Continue with the accepted bounded criterion"
@@ -235,13 +321,13 @@ async function queueRetirementWitness(pool: Pool, commands: Awaited<ReturnType<t
     const proofState = await loadCanonicalTurnState(pool, oldLease), oldStep = proofState.resume?.preAgendaStep
     if (!proofState.resume || !oldStep) throw new Error("fixture_queue_old_step_proof_missing")
 
-    const recoveryNow = new Date(Date.now() + 300_001), steerClientMessageId = `agenda-queue-steer-${suffix}`
+    const steerClientMessageId = `agenda-queue-steer-${suffix}`
     if (mode === "before_reopen") {
       const accepted = await commands.steer.steer({ sessionId, userId, clientMessageId: steerClientMessageId,
         source: "user", expectedTurnId: turnId, content: [{ type: "text", text: steerText }] })
       if (accepted.disposition !== "steered") throw new Error("fixture_queue_steer_not_accepted")
     }
-    if (!await expireTurnLease(pool, oldLease, recoveryNow)) throw new Error("fixture_queue_old_lease_not_expired")
+    const recoveryNow = await expireSyntheticAgendaLeases(pool, oldLease, root.id)
     const reclaimed = await reclaimExpiredTurns(pool, recoveryNow, 10)
     if (reclaimed.filter(row => row.turnId === turnId && row.sessionId === sessionId).length !== 1)
       throw new Error("fixture_queue_turn_not_reclaimed")
@@ -468,8 +554,26 @@ describeWithPostgres("committed Objective Step on disposable PostgreSQL", () => 
         expect(accepted.disposition).toBe("steered")
         expect(await rejected(realStore.appendEvent(event, restartProof))).toBe(true)
         expect(await rejected(realStore.appendEvent(event, restartProof))).toBe(true)
-        expect(await rejected(loadCanonicalTurnState(pool, lease))).toBe(true)
-        const retired = await realStore.retirePreAgendaStep!({ owner, proof: restartProof })
+        const steeredState = await loadCanonicalTurnState(pool, lease)
+        const retirementProof = steeredState.resume?.preAgendaStep
+        if (!steeredState.resume || !retirementProof
+          || retirementProof.stepId !== restartProof.stepId || retirementProof.ordinal !== restartProof.ordinal
+          || retirementProof.attempt !== restartProof.attempt
+          || retirementProof.inputThroughSequence !== restartProof.inputThroughSequence
+          || JSON.stringify(retirementProof.consumedInputIds) !== JSON.stringify(restartProof.consumedInputIds)
+          || JSON.stringify(retirementProof.priorConsumedInputIds) !== JSON.stringify(restartProof.priorConsumedInputIds)
+          || retirementProof.startEventId !== restartProof.startEventId
+          || retirementProof.committedAgenda.eventId !== restartProof.committedAgenda.eventId
+          || retirementProof.committedAgenda.startEventId !== restartProof.committedAgenda.startEventId
+          || retirementProof.committedAgenda.sequence !== restartProof.committedAgenda.sequence
+          || retirementProof.committedAgenda.receiptJson !== restartProof.committedAgenda.receiptJson
+          || !steeredState.resume.cognitiveAgendaReceipt
+          || canonicalJson(steeredState.resume.cognitiveAgendaReceipt) !== retirementProof.committedAgenda.receiptJson)
+          throw new Error("fixture_steered_retirement_proof_identity_mismatch")
+        const retirementReentry = { ...restartReentry, preAgendaStep: retirementProof }
+        expect(await rejected(realStore.startStep(retirementReentry))).toBe(true)
+        expect(await rejected(realStore.appendEvent(event, retirementProof))).toBe(true)
+        const retired = await realStore.retirePreAgendaStep!({ owner, proof: retirementProof })
         const closed = readCommittedAgendaRetirement(retired)
         expect(!!closed && closed.stepId === proof.stepId && closed.agendaEventId === proof.committedAgenda.eventId).toBe(true)
         const closure = await pool.query<{ exact: boolean }>(`SELECT EXISTS (
@@ -485,7 +589,7 @@ describeWithPostgres("committed Objective Step on disposable PostgreSQL", () => 
                 AND input."userId" = $6 AND input."delivery" = 'steer' AND input."clientMessageId" = $7)) AS "exact"`,
         [proof.stepId, sessionId, turnId, root.id, closed?.eventId, userId, `agenda-steer-${suffix}`])
         expect(closure.rows[0]?.exact).toBe(true)
-        expect(await realStore.retirePreAgendaStep!({ owner, proof: restartProof })).toBeUndefined()
+        expect(await realStore.retirePreAgendaStep!({ owner, proof: retirementProof })).toBeUndefined()
       } else {
         const stream = vi.fn(async function* () {
           modelEntered.resolve()
