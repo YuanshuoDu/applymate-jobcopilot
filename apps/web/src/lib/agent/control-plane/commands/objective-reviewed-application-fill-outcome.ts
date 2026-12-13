@@ -88,7 +88,7 @@ async function verifySuccessfulFill(tx: Tx, approved: ObjectiveApplicationApprov
       select: { id: true, userId: true, status: true, workflowState: true, appliedAt: true } }),
     tx.subAgentTask.findFirst({ where: { id: rootTaskId, sessionId: approved.sessionId, turnId: fillTurnId,
       rootTaskId, role: "orchestrator", taskType: "root" },
-      select: { id: true, status: true, leaseOwner: true, attemptCount: true, result: true } }),
+      select: { id: true, status: true, leaseOwner: true, leaseExpiresAt: true, attemptCount: true, result: true } }),
     tx.agentItem.findMany({ where: { id: finalItemId, sessionId: approved.sessionId, turnId: fillTurnId, taskId: rootTaskId },
       select: { id: true, taskId: true, type: true, status: true, phase: true, revision: true, content: true }, take: 2 }),
     tx.agentEvent.findMany({ where: { sessionId: approved.sessionId, turnId: fillTurnId, taskId: rootTaskId,
@@ -101,7 +101,7 @@ async function verifySuccessfulFill(tx: Tx, approved: ObjectiveApplicationApprov
   ])
   if (!job || job.id !== approved.jobId || job.userId !== approved.userId
     || job.status !== "applied" || job.workflowState !== "submitted" || !validDate(job.appliedAt)) return { status: "deferred" }
-  if (!root || root.status !== "completed" || root.leaseOwner !== null || root.attemptCount !== 1
+  if (!root || root.status !== "completed" || root.leaseOwner !== null || root.leaseExpiresAt !== null || root.attemptCount !== 1
     || !rootResult(root.result, finalItemId)) return { status: "deferred" }
   if (!itemMatches(items, finalItemId, rootTaskId, final)) return { status: "deferred" }
   if (!terminalEventMatches(terminalEvents, fillTurnId, rootTaskId, finalItemId, final)

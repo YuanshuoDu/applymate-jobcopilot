@@ -36,6 +36,8 @@ const finalization = { schemaVersion: "agent-harness.v2.objective-application-su
   executionId: "execution-4", attemptId: "attempt-4", resultLinkEventId, applyResultId: 44 }
 const finalizationId = "objective-application-submit-finalization:" +
   hashContent([applicationTaskId, fillTurnId, finalization.executionId, resultLinkEventId]).slice(7)
+const completedRoot = () => ({ id: rootTaskId, status: "completed", leaseOwner: null, leaseExpiresAt: null,
+  attemptCount: 1, result: { status: "completed", finalItemId, waitId: null } })
 const turn = () => ({ id: fillTurnId, sessionId, userId, createdAt: new Date(), status: "completed", source: "user",
   executionMode: "canonical_task_graph", input: { clientMessageId: objectiveReviewedFillHandoffIdempotencyKey(approvalId),
     content: [{ type: "text", text: goal }], goal, reviewedApplicationMaterialSource: {
@@ -53,6 +55,7 @@ function fixture() {
       executionId: finalization.executionId, attemptId: finalization.attemptId, applyResultId: finalization.applyResultId,
     } }]
   let turnRows: unknown[] = [turn()]
+  let rootRow: unknown = completedRoot()
   const tx = {
     applicationTaskEvent: { findMany: vi.fn(async (args: { where: { type?: string } }) => {
       if (args.where.type === "objective_application_review_approved") return approvedRows
@@ -62,8 +65,7 @@ function fixture() {
     }) },
     agentTurn: { findMany: vi.fn(async () => turnRows) },
     job: { findFirst: vi.fn(async () => ({ id: jobId, userId, status: "applied", workflowState: "submitted", appliedAt: new Date() })) },
-    subAgentTask: { findFirst: vi.fn(async () => ({ id: rootTaskId, status: "completed", leaseOwner: null,
-      attemptCount: 1, result: { status: "completed", finalItemId, waitId: null } })) },
+    subAgentTask: { findFirst: vi.fn(async () => rootRow) },
     agentItem: { findMany: vi.fn(async () => [{ id: finalItemId, taskId: rootTaskId, type: "agent_message", status: "completed",
       phase: "final_answer", revision: 1, content: { text: response, final } }]) },
     agentEvent: { findMany: vi.fn(async () => [{ id: `turn:${fillTurnId}:event:turn-completed`,
@@ -71,7 +73,8 @@ function fixture() {
       taskId: rootTaskId, itemId: finalItemId, payload: { turnId: fillTurnId, taskId: rootTaskId, finalItemId, usage: final.usage } }]) },
   }
   return { tx, setApproved: (rows: unknown[]) => { approvedRows = rows }, setFinal: (rows: unknown[]) => { finalRows = rows },
-    setResult: (rows: unknown[]) => { resultRows = rows }, setTurns: (rows: unknown[]) => { turnRows = rows } }
+    setResult: (rows: unknown[]) => { resultRows = rows }, setTurns: (rows: unknown[]) => { turnRows = rows },
+    setRoot: (value: unknown) => { rootRow = value } }
 }
 
 describe("Objective reviewed Fill outcome", () => {
@@ -85,6 +88,22 @@ describe("Objective reviewed Fill outcome", () => {
         data: { path: ["approvalId"], equals: approvalId }, task: { is: { userId, sessionId } } }), take: 2,
     }))
     expect(tx.agentTurn.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { id: fillTurnId, sessionId, userId } }))
+    expect(tx.subAgentTask.findFirst).toHaveBeenCalledWith(expect.objectContaining({
+      select: expect.objectContaining({ leaseOwner: true, leaseExpiresAt: true }),
+    }))
+  })
+
+  it.each([
+    ["missing owner", { ...completedRoot(), leaseOwner: undefined }],
+    ["owned Root", { ...completedRoot(), leaseOwner: "worker-1" }],
+    ["missing expiry", { ...completedRoot(), leaseExpiresAt: undefined }],
+    ["live expiry", { ...completedRoot(), leaseExpiresAt: new Date("2999-01-01T00:00:00Z") }],
+    ["expired expiry", { ...completedRoot(), leaseExpiresAt: new Date("2000-01-01T00:00:00Z") }],
+    ["missing Root", null],
+  ])("defers when the completed Root is not verifiably lease-free (%s)", async (_case, root) => {
+    const f = fixture()
+    f.setRoot(root)
+    expect(await readObjectiveReviewedApplicationFillOutcome(f.tx as never, selector)).toEqual({ status: "deferred" })
   })
 
   it("rejects an alternate approval event id that reuses the same task and Fill marker for another slot", async () => {

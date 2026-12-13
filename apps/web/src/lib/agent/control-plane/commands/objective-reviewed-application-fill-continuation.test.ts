@@ -101,7 +101,7 @@ function fixture() {
       clientMessageId: objectiveReviewedFillHandoffIdempotencyKey(approval(4)), acceptedSequence: 5n,
       delivery: "follow_up", cancelledAt: null }]) },
     job: { findFirst: vi.fn(async () => ({ id: jobId, userId, status: "applied", workflowState: "submitted", appliedAt: new Date() })) },
-    subAgentTask: { findFirst: vi.fn(async () => ({ id: "root-prior", status: "completed", leaseOwner: null,
+    subAgentTask: { findFirst: vi.fn(async () => ({ id: "root-prior", status: "completed", leaseOwner: null, leaseExpiresAt: null,
       attemptCount: 1, result: { status: "completed", finalItemId, waitId: null } })) },
     agentItem: { findMany: vi.fn(async (args: { select: { taskId?: boolean } }) => [{ id: finalItemId,
       ...(args.select.taskId ? { taskId: "root-prior" } : {}), type: "agent_message", status: "completed",
