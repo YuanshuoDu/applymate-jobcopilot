@@ -3,7 +3,7 @@ import { createHash } from "node:crypto"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, SELECTED_JOB_BATCH_PREPARATION_INTENT, type TenantScope } from "@jobcopilot/agent-protocol"
 import type { ModelAdapter } from "@jobcopilot/agent-model"
-import type { InputClaimStore, InputClaimTransaction } from "./context/input-claim-store.js"
+import type { InputClaimStore, InputClaimTransaction, TaskGraphPlanningStepReader } from "./context/input-claim-store.js"
 import { StepContextBuilder, type ContextOwnerFence, type StepContextRequest } from "./context/step-context-builder.js"
 import type { StoredAgentInput } from "./context/input-claim-store.js"
 import { buildModelRequest } from "./turns/turn-engine-messages.js"
@@ -1018,7 +1018,11 @@ describe("canonical Turn context builder", () => {
       persistCheckpoint: async () => { events.push("checkpoint") },
     }
     rootHistoryHarness.inputTransaction = transactionWithCheckpoint
-    rootHistoryHarness.createTransaction.mockImplementation(client => {
+    const taskGraphPlanningReader: TaskGraphPlanningStepReader = async () => ({
+      current: { revision: 1, nodes: [], sourceIntent: [] }, graphItemId: null, currentInputCheckpoint: null,
+    })
+    rootHistoryHarness.createTransaction.mockImplementation((client, _scope, forwardedReader) => {
+      expect(forwardedReader).toBe(taskGraphPlanningReader)
       events.push(client === database.client ? "claim-same-client" : "claim-wrong-client")
       return transactionWithCheckpoint
     })
@@ -1079,6 +1083,7 @@ describe("canonical Turn context builder", () => {
     const builder = createCanonicalTurnContextBuilder({ pool: database.pool, store: store([]), baseBuilder, scope, lease,
       rootTaskId: "current-root", rootAttemptCount: 1, planningEnabled: true, selectedJobMode: false,
       crossSessionRootTaskHistoryEnabled: true, rootTaskHistoryDirectReader: reader,
+      taskGraphPlanningReader,
       currentRootBudgetReader: async () => unavailableBudget })
     const context = await builder.build({ scope, sessionId: lease.sessionId, turnId: lease.turnId, stepId: "same-transaction-step",
       snapshot: { system: [], profile: [], steerHistory: [], businessRefs: [], toolObservations: [] }, now,
@@ -1090,6 +1095,7 @@ describe("canonical Turn context builder", () => {
     expect(events).toEqual(["claim-same-client", "checkpoint", "steer-evidence", "db-fence", "snapshot"])
     expect(rootHistoryHarness.loadedOutcomes).toEqual([crossSession])
     expect(rootHistoryHarness.snapshot).toHaveBeenCalledOnce()
+    expect(rootHistoryHarness.createTransaction).toHaveBeenCalledWith(database.client, scope, taskGraphPlanningReader)
     expect(history.historical).toBe(true)
     expect(history.turns.map(turn => turn.nodes[0]?.status)).toEqual(["failed", "completed"])
     expect(database.calls.at(-1)?.sql).toBe("COMMIT")

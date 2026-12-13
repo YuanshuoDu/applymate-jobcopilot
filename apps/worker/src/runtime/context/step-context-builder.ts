@@ -10,6 +10,7 @@ import type { TurnQuestionPlanningSummary } from "../turns/turn-question-plannin
 import { planningClarificationContext, type PlanningClarificationHistoryPair } from "./planning-clarification-context.js"
 import { rootTaskGoalCriteriaBlocks } from "./root-task-goal-criteria-context.js"
 import { analystCoverageForClaim, withAnalystCoverageObservation } from "./task-graph-analyst-coverage-context.js"
+import { refreshTaskGraphSourceIntentAfterClaim } from "./task-graph-source-intent-context.js"
 export type JsonValue = null | boolean | number | string | JsonValue[] | { readonly [key: string]: JsonValue }
 export type ContextTrust = "system" | "user_confirmed" | "internal_record" | "external_untrusted"
 export type ContextLayer = "system" | "profile" | "goal" | "steer_history" | "business" | "tool_observation" | "pending_input"
@@ -127,7 +128,6 @@ function block(layer: ContextLayer, role: ContextRole, trust: ContextTrust, sour
 }
 
 function isAttachmentBlock(item: ContextBlock): boolean { return item.content !== null && typeof item.content === "object" && !Array.isArray(item.content) && "attachmentId" in item.content }
-
 function referenceContent(reference: BusinessReference): Record<string, JsonValue> {
   const result: Record<string, JsonValue> = { referenceId: reference.id, kind: reference.kind }
   if (reference.label !== undefined) result.label = reference.label
@@ -136,7 +136,6 @@ function referenceContent(reference: BusinessReference): Record<string, JsonValu
   if (reference.summary !== undefined && !["jd", "dom", "email"].includes(reference.kind)) result.summary = reference.summary
   return result
 }
-
 function referenceTrust(kind: BusinessReferenceKind): ContextTrust {
   return ["jd", "dom", "email"].includes(kind) ? "external_untrusted" : "internal_record"
 }
@@ -202,6 +201,7 @@ export class StepContextBuilder {
     // Hydration validates each consumed steer against its consuming Step checkpoint.
     // This write stays inside the claim transaction, so any later failure rolls both back.
     await transaction.persistCheckpoint({ ...request, checkpoint: nextCheckpoint, lease: request.lease })
+    const contextSnapshot = await refreshTaskGraphSourceIntentAfterClaim(transaction, request, nextCheckpoint)
     const steering = await loadStepSteeringContext(transaction, request, claimed, this.reconciliationScope,
       message => new InputClaimStoreError("store_conflict", message))
     const contextInputs = steering.renderInputs
@@ -213,22 +213,22 @@ export class StepContextBuilder {
       if (reference.ownerId !== request.scope.userId) throw new ContextOwnershipError("reference_owner_mismatch", `Reference ${reference.id} is outside the tenant scope`)
       await this.ownerFence.assertReferenceOwned(reference, request.scope)
     }
-    const clarification = planningClarificationContext(request.snapshot.planningClarifications, request.snapshot.steerHistory,
-      request.snapshot.planningClarificationHistoryPair)
+    const clarification = planningClarificationContext(contextSnapshot.planningClarifications, contextSnapshot.steerHistory,
+      contextSnapshot.planningClarificationHistoryPair)
     const blocks: ContextBlock[] = []
-    for (const seed of request.snapshot.system) blocks.push(block("system", "instruction", "system", "harness", `system:${seed.id}`, seed.content))
-    for (const seed of request.snapshot.profile) blocks.push(block("profile", "data", "internal_record", "profile", `profile:${seed.id}`, seed.content))
-    if (request.snapshot.goal) blocks.push(block("goal", "data", "external_untrusted", "turn_goal", `goal:${request.snapshot.goal.id}`, request.snapshot.goal.content))
-    blocks.push(...rootTaskGoalCriteriaBlocks(request.snapshot.rootTaskGoalCriteria))
-    for (const entry of request.snapshot.steerHistory) {
+    for (const seed of contextSnapshot.system) blocks.push(block("system", "instruction", "system", "harness", `system:${seed.id}`, seed.content))
+    for (const seed of contextSnapshot.profile) blocks.push(block("profile", "data", "internal_record", "profile", `profile:${seed.id}`, seed.content))
+    if (contextSnapshot.goal) blocks.push(block("goal", "data", "external_untrusted", "turn_goal", `goal:${contextSnapshot.goal.id}`, contextSnapshot.goal.content))
+    blocks.push(...rootTaskGoalCriteriaBlocks(contextSnapshot.rootTaskGoalCriteria))
+    for (const entry of contextSnapshot.steerHistory) {
       blocks.push(block("steer_history", "data", "external_untrusted", "steer_history", `history:${entry.id}`, entry.content))
       if (entry.id === clarification.afterAnswerEntryId) blocks.push(...clarification.blocks)
     }
-    for (const reference of [...request.snapshot.businessRefs].sort((left, right) => left.kind.localeCompare(right.kind) || left.id.localeCompare(right.id))) blocks.push(block("business", "data", referenceTrust(reference.kind), "business_reference", `business:${reference.kind}:${reference.id}`, referenceContent(reference)))
-    const observations = withAnalystCoverageObservation(request, claimed, nextCheckpoint, steering.hasUnresolvedConsumedSteer)
+    for (const reference of [...contextSnapshot.businessRefs].sort((left, right) => left.kind.localeCompare(right.kind) || left.id.localeCompare(right.id))) blocks.push(block("business", "data", referenceTrust(reference.kind), "business_reference", `business:${reference.kind}:${reference.id}`, referenceContent(reference)))
+    const observations = withAnalystCoverageObservation({ ...request, snapshot: contextSnapshot }, claimed, nextCheckpoint, steering.hasUnresolvedConsumedSteer)
     for (const observation of observations) blocks.push(block("tool_observation", "data", "external_untrusted", observation.id.startsWith("snapshot-working-state:") ? "context_snapshot_working_state" : "tool_or_subagent", `observation:${observation.id}`, observation.content))
     for (const input of renderInputs) {
-      const duplicateRootText = rootInputTextMatchesGoal(input, request.rootContextInputId ?? request.rootInputId, request.snapshot.goal?.content)
+      const duplicateRootText = rootInputTextMatchesGoal(input, request.rootContextInputId ?? request.rootInputId, contextSnapshot.goal?.content)
       const pending = await pendingInputBlocks(input, this.ownerFence, request.scope, block, message => new ContextOwnershipError("reference_owner_mismatch", message))
       blocks.push(...pending.filter(item => !duplicateRootText || isAttachmentBlock(item)))
     }
@@ -237,7 +237,7 @@ export class StepContextBuilder {
       schemaVersion: "agent-harness.v2" as const, sessionId: request.sessionId, turnId: request.turnId, stepId: request.stepId,
       inputThroughSequence: nextCheckpoint.inputThroughSequence, consumedInputIds: [...nextCheckpoint.consumedInputIds], blocks: ordered,
     }
-    const taskGraphRevision = safeTaskGraphRevision(request.snapshot.taskGraphRevision)
+    const taskGraphRevision = safeTaskGraphRevision(contextSnapshot.taskGraphRevision)
     return {
       ...result,
       ...(taskGraphRevision === undefined ? {} : { taskGraphRevision }),

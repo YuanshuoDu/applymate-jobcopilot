@@ -130,7 +130,7 @@ export function createPgTaskGraphCommandPort(pool: PgSubagentPool): TaskGraphCom
       return transaction(pool, client => readCurrentDiscoveryRecoveryPageWithClient(client, scope, request))
     },
     readCurrentWithClient(client, scope) { return readCurrentWithClient(client, scope) },
-    readCurrentForPlanningWithClient(client, scope) { return readCurrentForPlanningWithClient(client, scope) },
+    readCurrentForPlanningWithClient(client, scope, currentStep) { return readCurrentForPlanningWithClient(client, scope, currentStep) },
   }
 }
 async function readCurrentWithClient(client: Pick<PoolClient, "query">, scope: TaskGraphReadScope): Promise<TaskGraphCurrentState> {
@@ -140,16 +140,19 @@ async function readCurrentWithClient(client: Pick<PoolClient, "query">, scope: T
   return { ...current, ...(loaded.rootSuccessCriteria ? { rootSuccessCriteria: loaded.rootSuccessCriteria } : {}), ...(planningFacts ? { planningFacts } : {}) }
 }
 async function readCurrentForPlanningWithClient(
-  client: Pick<PoolClient, "query">, scope: TaskGraphReadScope,
+  client: Pick<PoolClient, "query">, scope: TaskGraphReadScope, currentStep?: Readonly<{ stepId: string; attempt: number }>,
 ): Promise<TaskGraphPlanningCurrentState> {
-  const loaded = await loadCurrentWithClient(client, scope, { includeSourceProvenance: true, discoverCurrentStep: true, includeActiveChildDeadlines: true })
+  if (currentStep && (!currentStep.stepId.trim() || currentStep.stepId.trim() !== currentStep.stepId
+    || !Number.isSafeInteger(currentStep.attempt) || currentStep.attempt < 1)) throw new Error("task_graph_current_step_invalid")
+  const loaded = await loadCurrentWithClient(client, scope, { includeSourceProvenance: true, discoverCurrentStep: !currentStep,
+    ...(currentStep ? { currentStepId: currentStep.stepId, currentStepAttempt: currentStep.attempt } : {}), includeActiveChildDeadlines: true })
   const current = currentTaskGraph(loaded), planningFacts = buildTaskGraphPlanningFacts(loaded)
   const sourceIntent = current.nodes.map(node => ({ nodeKey: node.key, goal: node.goal, successCriteria: node.successCriteria,
     inputRelation: loaded.sourceInputRelationByNodeKey?.get(node.key) ?? "unknown" as const }))
   const planning = { ...current, ...(loaded.rootSuccessCriteria ? { rootSuccessCriteria: loaded.rootSuccessCriteria } : {}), ...(planningFacts ? { planningFacts } : {}), sourceIntent }
   const coverage = await readAnalystCoverageCandidate(client, scope, loaded)
   if (coverage) attachAnalystCoverageCandidate(planning, coverage)
-  return { current: planning, currentInputCheckpoint: loaded.currentInputCheckpoint ?? null }
+  return { current: planning, graphItemId: loaded.item?.id ?? null, currentInputCheckpoint: loaded.currentInputCheckpoint ?? null }
 }
 async function readAnalystCoverageCandidate(
   client: Queryable, scope: TaskGraphReadScope, loaded: LoadedGraph,

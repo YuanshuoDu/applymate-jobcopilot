@@ -7,6 +7,9 @@ import type { ClaimInputsRequest, ClaimedInputs, InputClaimStore, InputClaimTran
 import { ContextOwnershipError, createPgContextOwnerFence, StepContextBuilder, type BusinessReference, type ContextOwnerFence, type StepContextRequest } from "./step-context-builder.js"
 import type { HydrationScope } from "./steering-reconciliation-context.js"
 import { attachAnalystCoverageCandidate, recordConfirmedAnalystCoverage, type AnalystCoverageCandidate } from "./task-graph-analyst-coverage-context.js"
+import type { TaskGraphCurrentState, TaskGraphPlanningCurrentState, TaskGraphReadScope } from "../subagents/task-graph-command-port.js"
+import { mergeTaskGraphCurrentObservation } from "../canonical-turn-task-graph-context.js"
+import { bindTaskGraphSourceIntentRefresh } from "./task-graph-source-intent-context.js"
 import { buildModelRequest } from "../turns/turn-engine-messages.js"
 import { parseSteeringMarkerPayload, steeringMarkerIdempotencyKey, type SteeringMarkerPayload } from "./steering-marker.js"
 
@@ -35,8 +38,12 @@ class FakeInputClaimStore implements InputClaimStore {
   transactionCalls = 0
   unresolvedSteeringInputs: StoredAgentInput[] = []
   readonly unresolvedSteeringReads: unknown[] = []
+  readonly claimResults: string[][] = []
+  taskGraphPlanningRead?: (input: { stepId: string; attempt: number }) => Promise<TaskGraphPlanningCurrentState>
   hydrationCheckpointExpectation?: StepCheckpoint
   failUnresolvedSteeringHydration = false
+  checkpointReadCount = 0
+  checkpointReadTransform?: (read: number, checkpoint: StepCheckpoint) => StepCheckpoint
   private tail = Promise.resolve()
   constructor(inputs: StoredAgentInput[], steps: Record<string, StepCheckpoint> = { "step-a": checkpoint() }, private readonly failCheckpoint = false) {
     this.inputs = inputs.map((item) => ({ ...item, content: [...item.content] }))
@@ -49,10 +56,12 @@ class FakeInputClaimStore implements InputClaimStore {
       const inputs = this.inputs.map((item) => ({ ...item, content: [...item.content] }))
       const steps = new Map([...this.checkpoints].map(([key, value]) => [key, { inputThroughSequence: value.inputThroughSequence, consumedInputIds: [...value.consumedInputIds] }]))
       const markers = [...this.markerWrites]
+      const writes = [...this.writes]
       try { return await work(this.transaction()) } catch (error: unknown) {
         this.inputs.splice(0, this.inputs.length, ...inputs)
         this.checkpoints.clear(); for (const [key, value] of steps) this.checkpoints.set(key, value)
         this.markerWrites.splice(0, this.markerWrites.length, ...markers)
+        this.writes.splice(0, this.writes.length, ...writes)
         throw error
       }
     })
@@ -67,11 +76,13 @@ class FakeInputClaimStore implements InputClaimStore {
       getCheckpoint: async ({ stepId }) => {
         const value = this.checkpoints.get(stepId)
         if (!value) throw new Error("missing step")
-        return { inputThroughSequence: value.inputThroughSequence, consumedInputIds: [...value.consumedInputIds] }
+        const copy = { inputThroughSequence: value.inputThroughSequence, consumedInputIds: [...value.consumedInputIds] }
+        return this.checkpointReadTransform?.(++this.checkpointReadCount, copy) ?? copy
       },
       claimInputs: async (request, coverage) => {
         const groups = coverage && await this.analystCoverageReadback?.(coverage)
         const result = await this.claim(request)
+        this.claimResults.push([...result.newlyClaimedInputIds])
         if (coverage && groups) recordConfirmedAnalystCoverage(result, coverage, groups)
         return result
       },
@@ -96,6 +107,11 @@ class FakeInputClaimStore implements InputClaimStore {
         this.checkpoints.set(stepId, { inputThroughSequence: value.inputThroughSequence, consumedInputIds: [...value.consumedInputIds] })
         this.writes.push(`step:${stepId}`)
       },
+      ...(this.taskGraphPlanningRead ? { readTaskGraphPlanningForStep: async input => {
+        const planning = await this.taskGraphPlanningRead!(input)
+        this.writes.push(`source-intent:${input.stepId}:${input.attempt}`)
+        return planning
+      } } : {}),
       appendObservedSteeringMarker: async ({ payload }) => {
         this.markerWrites.push(payload)
         const marker = payload as { inputId?: unknown }
@@ -142,6 +158,21 @@ const activeMarker = (inputId = "steer-1"): SteeringMarkerPayload => ({
 const reconciliationScope: HydrationScope = {
   userId: "user-a", sessionId: "session-a", turnId: "turn-a", rootTaskId: "task-a", parentTaskId: "task-a",
   turnLeaseOwner: "worker-a", turnLeaseVersion: 1, parentLeaseOwner: "worker-a", parentAttemptCount: 2, rootInputId: "root-input",
+}
+const sourceReadScope: TaskGraphReadScope = { userId: scope.userId, sessionId: "session-a", turnId: "turn-a", rootTaskId: "task-a", parentTaskId: "task-a",
+  turnLeaseOwner: "worker-a", turnLeaseVersion: 1, parentLeaseOwner: "worker-a", parentAttemptCount: 2 }
+
+function sourcePlanning(inputRelation: string, currentInputCheckpoint: TaskGraphPlanningCurrentState["currentInputCheckpoint"] = null): TaskGraphPlanningCurrentState {
+  const graph = { revision: 3, nodes: [{ key: "scout", templateId: "scout", goal: "Find roles", successCriteria: ["Return links"],
+    dependsOn: [], taskId: "child-a", status: "completed", readiness: "terminal", resultSummary: null, failureReason: null }],
+  sourceIntent: [{ nodeKey: "scout", goal: "Find roles", successCriteria: ["Return links"], inputRelation }] }
+  return { current: graph as unknown as TaskGraphPlanningCurrentState["current"], graphItemId: "graph-item-a", currentInputCheckpoint }
+}
+
+function boundSourceSnapshot(): StepContextRequest["snapshot"] {
+  const planning = sourcePlanning("unknown")
+  const merged = mergeTaskGraphCurrentObservation({ ...emptySnapshot, taskGraphRevision: 3 }, planning.current)
+  return bindTaskGraphSourceIntentRefresh(merged, { scope: sourceReadScope, graphItemId: "graph-item-a", graphRevision: 3 })
 }
 
 describe("StepContextBuilder", () => {
@@ -800,5 +831,103 @@ describe("StepContextBuilder current Analyst coverage evidence", () => {
     expect(store.transactionCalls).toBe(1)
     if (change === "new steer") expect(store.inputs[0]?.status).toBe("consumed")
     expect(context.canonicalJson).not.toContain("private-graph")
+  })
+})
+
+describe("StepContextBuilder TaskGraph source intent post-claim fence", () => {
+  it("reprojects the exact graph after one claim and keeps retry context stable", async () => {
+    const steer = input("current-steer", 8n, [{ type: "text", text: "Use the updated objective." }])
+    const store = new FakeInputClaimStore([steer])
+    const lease = { ownerId: "worker-a", leaseVersion: 1, now }
+    store.taskGraphPlanningRead = vi.fn(async request => {
+      expect(request).toEqual({ stepId: "step-a", attempt: 1 })
+      expect(store.checkpoints.get("step-a")).toEqual(checkpoint(8n, [steer.id]))
+      expect(store.writes.at(-1)).toBe("step:step-a")
+      return sourcePlanning("predates_current_inputs", { inputThroughSequence: 8n })
+    })
+    const builder = new StepContextBuilder(store, testOwnerFence)
+    const initial = boundSourceSnapshot()
+    const first = await builder.build(request(store, initial, "step-a", { lease }))
+    const second = await builder.build(request(store, initial, "step-a", { lease, mode: "retry" }))
+    const graphBlock = (context: typeof first) => context.blocks.find(block => block.id === "observation:task-graph-current")?.content as Record<string, unknown>
+
+    expect((graphBlock(first).sourceIntent as readonly { inputRelation: string }[])[0]?.inputRelation).toBe("predates_current_inputs")
+    expect(second.canonicalJson).toBe(first.canonicalJson)
+    expect(first.consumedInputIds).toEqual([steer.id])
+    expect(store.claimResults).toEqual([[steer.id], []])
+    expect(store.taskGraphPlanningRead).toHaveBeenCalledTimes(2)
+    expect(store.writes).toEqual(["step:step-a", "source-intent:step-a:1", "step:step-a", "source-intent:step-a:1"])
+  })
+
+  it("rolls back the accepted-input claim when the current graph drifts", async () => {
+    const steer = input("drifting-steer", 8n, [{ type: "text", text: "Change objective." }])
+    const store = new FakeInputClaimStore([steer])
+    const drifted = sourcePlanning("predates_current_inputs", { inputThroughSequence: 8n })
+    store.taskGraphPlanningRead = async () => ({ ...drifted, current: { ...drifted.current, revision: 4 } })
+    await expect(new StepContextBuilder(store).build(request(store, boundSourceSnapshot(), "step-a", {
+      lease: { ownerId: "worker-a", leaseVersion: 1, now },
+    }))).rejects.toThrow("task_graph_source_intent_refresh_mismatch")
+    expect(store.inputs[0]).toMatchObject({ status: "accepted", consumedByStepId: null })
+    expect(store.checkpoints.get("step-a")).toEqual(checkpoint())
+    expect(store.writes).toEqual([])
+  })
+
+  it("keeps an unknown relation only after the exact claimed checkpoint is read back", async () => {
+    const steer = input("unresolved-source-steer", 8n, [{ type: "text", text: "Use this objective." }])
+    const store = new FakeInputClaimStore([steer])
+    store.taskGraphPlanningRead = vi.fn(async () => sourcePlanning("unknown", { inputThroughSequence: 8n }))
+    const context = await new StepContextBuilder(store).build(request(store, boundSourceSnapshot(), "step-a", {
+      lease: { ownerId: "worker-a", leaseVersion: 1, now },
+    }))
+    const graph = context.blocks.find(block => block.id === "observation:task-graph-current")?.content as Record<string, unknown>
+
+    expect(graph.sourceIntent).toMatchObject([{ inputRelation: "unknown" }])
+    expect(store.checkpoints.get("step-a")).toEqual(checkpoint(8n, [steer.id]))
+    expect(store.writes).toEqual(["step:step-a", "source-intent:step-a:1"])
+  })
+
+  it.each(["reordered", "duplicate"] as const)("rejects a %s re-read checkpoint before reading provenance", async invalid => {
+    const first = input("first-steer", 2n, [{ type: "text", text: "First." }])
+    const second = input("second-steer", 3n, [{ type: "text", text: "Second." }])
+    const store = new FakeInputClaimStore([first, second])
+    store.checkpointReadTransform = (read, value) => read !== 2 ? value : invalid === "reordered"
+      ? checkpoint(3n, [second.id, first.id]) : checkpoint(3n, [first.id, first.id])
+    store.taskGraphPlanningRead = vi.fn(async () => sourcePlanning("predates_current_inputs", { inputThroughSequence: 3n }))
+
+    await expect(new StepContextBuilder(store).build(request(store, boundSourceSnapshot(), "step-a", {
+      lease: { ownerId: "worker-a", leaseVersion: 1, now },
+    }))).rejects.toMatchObject({ code: "checkpoint_conflict" })
+    expect(store.inputs.map(item => item.status)).toEqual(["accepted", "accepted"])
+    expect(store.checkpoints.get("step-a")).toEqual(checkpoint())
+    expect(store.taskGraphPlanningRead).not.toHaveBeenCalled()
+    expect(store.writes).toEqual([])
+  })
+
+  it("fails closed and rolls back when the bound planning reader is unavailable", async () => {
+    const steer = input("unavailable-steer", 8n, [{ type: "text", text: "Wait for proof." }])
+    const store = new FakeInputClaimStore([steer])
+    await expect(new StepContextBuilder(store).build(request(store, boundSourceSnapshot(), "step-a", {
+      lease: { ownerId: "worker-a", leaseVersion: 1, now },
+    }))).rejects.toMatchObject({ code: "store_conflict" })
+    expect(store.inputs[0]).toMatchObject({ status: "accepted", consumedByStepId: null })
+    expect(store.checkpoints.get("step-a")).toEqual(checkpoint())
+    expect(store.writes).toEqual([])
+  })
+
+  it("rejects a foreign Turn even if its caller supplied a valid planning reader", async () => {
+    const store = new FakeInputClaimStore([input("foreign-turn-steer", 8n, [{ type: "text", text: "Foreign." }])])
+    store.taskGraphPlanningRead = vi.fn(async () => sourcePlanning("predates_current_inputs", { inputThroughSequence: 8n }))
+    await expect(new StepContextBuilder(store).build(request(store, boundSourceSnapshot(), "step-a", {
+      turnId: "turn-b", lease: { ownerId: "worker-a", leaseVersion: 1, now },
+    }))).rejects.toMatchObject({ code: "owner_conflict" })
+    expect(store.taskGraphPlanningRead).not.toHaveBeenCalled()
+    expect(store.checkpoints.get("step-a")).toEqual(checkpoint())
+  })
+
+  it("does not require a planning reader for an ordinary non-observed snapshot", async () => {
+    const store = new FakeInputClaimStore([])
+    const context = await new StepContextBuilder(store).build(request(store, emptySnapshot))
+    expect(context.consumedInputIds).toEqual([])
+    expect(store.writes).toEqual(["step:step-a"])
   })
 })

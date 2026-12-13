@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs"
 import { describe, expect, it, vi } from "vitest"
 import type pg from "pg"
 
-import { createPgInputClaimStore, createPgInputClaimTransaction, type InputClaimTransaction } from "./input-claim-store.js"
+import { createPgInputClaimStore, createPgInputClaimTransaction, type InputClaimTransaction, type TaskGraphPlanningStepReader } from "./input-claim-store.js"
 import { attachAnalystCoverageCandidate, withAnalystCoverageObservation, type AnalystCoverageCandidate } from "./task-graph-analyst-coverage-context.js"
 import { buildObservedSteeringMarker } from "./steering-marker-store.js"
 
@@ -79,6 +79,25 @@ describe("PostgreSQL AgentInput claim store", () => {
     expect(fake.calls.map(call => call.text)).not.toEqual(expect.arrayContaining(["BEGIN", "COMMIT", "ROLLBACK"]))
     expect(fake.calls.some(call => call.text.includes("set_config"))).toBe(false)
     expect(fake.client.release).not.toHaveBeenCalled()
+  })
+
+  it("keeps the planning provenance reader on the exact claim transaction client", async () => {
+    const fake = makeClient()
+    const state = { current: { revision: 3, nodes: [], sourceIntent: [] }, graphItemId: "graph-a", currentInputCheckpoint: { inputThroughSequence: 4n } }
+    const read: TaskGraphPlanningStepReader = async (client, input) => {
+      expect(client).toBe(fake.client)
+      expect(input).toEqual({ stepId: "step-a", attempt: 1 })
+      expect(fake.calls.map(call => call.text)).not.toContain("COMMIT")
+      return state
+    }
+    const reader = vi.fn(read)
+    const callerOwned = createPgInputClaimTransaction(fake.client as never, scope, reader)
+    await callerOwned.readTaskGraphPlanningForStep?.({ stepId: "step-a", attempt: 1 })
+    await createPgInputClaimStore(fake.pool, scope, reader).withTransaction(async transaction => {
+      await transaction.readTaskGraphPlanningForStep?.({ stepId: "step-a", attempt: 1 })
+    })
+    expect(reader).toHaveBeenCalledTimes(2)
+    expect(fake.calls.map(call => call.text).at(-1)).toBe("COMMIT")
   })
 
   it("keeps claim, observed marker, and checkpoint in one ordered transaction", async () => {
