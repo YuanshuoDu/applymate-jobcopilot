@@ -7,6 +7,8 @@ import {
   parseCognitiveAgendaReceipt, type CognitiveAgendaReceipt,
 } from "./turns/cognitive-agenda-receipt.js"
 import type { TurnLease } from "./turns/lease.js"
+import type { ExecutionOwnerFence } from "./execution-owner.js"
+import { prepareRetiredStartedSuccessorResume } from "./turns/turn-retired-agenda-resume.js"
 
 type Row = Record<string, unknown>
 type Scope = Readonly<Pick<TurnLease, "userId" | "sessionId" | "turnId"> & { rootTaskId: string }>
@@ -89,6 +91,26 @@ function closedStepSequence(events: readonly Row[], scope: Scope, step: Step): b
   return agendaSequence !== null && closedSequence !== null && closedSequence > agendaSequence ? closedSequence : null
 }
 
+export async function prepareRetiredStartedSuccessorCandidate(input: {
+  client: QueryClient; owner: ExecutionOwnerFence; ordinaryObjective?: Scope; proofHint: boolean; steps: readonly Row[];
+  events: readonly Row[]; receipt?: CognitiveAgendaReceipt; nextOrdinal?: number
+}) {
+  if (!input.ordinaryObjective) return null
+  const previous = input.steps.at(-2), latest = input.steps.at(-1)
+  if (previous?.taskId !== input.owner.rootTaskId || previous.status !== "interrupted" || previous.errorCode !== "agenda_superseded_by_steer"
+    || latest?.taskId !== input.owner.rootTaskId || latest.status !== "streaming") return null
+  if (!input.proofHint || !input.receipt || !Number.isSafeInteger(input.nextOrdinal) || typeof previous.id !== "string" || typeof latest.id !== "string") {
+    throw new Error("retired_agenda_resume_fence_invalid")
+  }
+  const agenda = input.receipt.stepId === latest.id ? input.events.find(event => event.type === COGNITIVE_AGENDA_EVENT_TYPE
+    && eventPayload(event.payload).stepId === latest.id) : undefined
+  if (input.receipt.stepId === latest.id && typeof agenda?.id !== "string") throw new Error("retired_agenda_resume_fence_invalid")
+  const proof = await prepareRetiredStartedSuccessorResume(input.client, input.owner, previous.id, latest.id, input.nextOrdinal as number,
+    typeof agenda?.id === "string" ? agenda.id : undefined)
+  if (!proof) throw new Error("retired_agenda_resume_fence_invalid")
+  return proof
+}
+
 async function hasPreModelSuccessor(client: QueryClient, scope: Scope, previous: Step, latest: Step, closed: bigint): Promise<boolean> {
   const startKey = "step-started:" + latest.id
   // Check the whole successor window, including effects whose correlation is a call or wait rather than the Step.
@@ -107,14 +129,15 @@ async function hasPreModelSuccessor(client: QueryClient, scope: Scope, previous:
       AND started."sequence" > $8
       AND NOT EXISTS (SELECT 1 FROM "agent_steps" AS other
         WHERE other."sessionId" = $1 AND other."turnId" = $2 AND (other."taskId" IS NULL OR other."taskId" = $3)
-          AND other."ordinal" >= $10 AND other."id" NOT IN ($4, $11))
+          AND (other."ordinal" >= $10 OR other."status" = 'streaming') AND other."id" NOT IN ($4, $11))
       AND NOT EXISTS (SELECT 1 FROM "agent_items" AS item
         WHERE item."sessionId" = $1 AND item."turnId" = $2 AND item."stepId" = $4)
       AND NOT EXISTS (SELECT 1 FROM "agent_wait_conditions" AS wait
         WHERE wait."sessionId" = $1 AND wait."turnId" = $2 AND wait."stepId" = $4)
       AND NOT EXISTS (SELECT 1 FROM "agent_events" AS later
         WHERE later."sessionId" = $1 AND later."turnId" = $2 AND later."id" <> started."id"
-        AND (later."correlationId" = $4 OR later."payload"->>'stepId' = $4 OR
+        AND (later."correlationId" = $4 OR later."payload"->>'stepId' = $4 OR later."payload"->'payload'->>'stepId' = $4 OR
+          (later."type" = 'model.started' AND later."idempotencyKey" = 'turn:' || $2 || ':event:model-started:' || $4) OR
           (later."sequence" > $8 AND (later."taskId" IS NULL OR later."taskId" = $3) AND
             (later."actor" = 'user' AND later."correlationId" = $2 AND
               ((later."type" = 'input.accepted' AND later."taskId" IS NULL AND later."itemId" IS NOT NULL
@@ -198,17 +221,24 @@ export async function validateCanonicalAgendaResumeFence(input: Readonly<{
   steps: readonly Row[]
   events: readonly Row[]
   ordinaryObjective: Scope | undefined
+  retiredStartedSuccessor?: boolean
 }>): Promise<"current" | "historical"> {
   const { receipt, steps, events, ordinaryObjective: scope } = input
   if (!receipt?.resumeFence || matchesFence(receipt, steps.at(-1))) return "current"
+  const previous = steps.at(-2), latest = steps.at(-1)
+  if (input.retiredStartedSuccessor && scope && previous?.status === "interrupted"
+    && previous.errorCode === "agenda_superseded_by_steer" && latest?.status === "streaming" && matchesFence(receipt, previous)) return "historical"
 
   // Child Steps share the Turn's physical ordinal sequence. Only the scoped Root rows establish adjacency.
-  const previous = steps.at(-2), latest = steps.at(-1)
   if (scope && previous?.status === "completed" && previous.errorCode === null && latest?.status === "streaming"
     && receipt.schemaVersion === COGNITIVE_AGENDA_RECEIPT_V2_SCHEMA_VERSION && matchesFence(receipt, previous)) {
     const priorStep = parseStep(previous, scope.rootTaskId), successor = parseStep(latest, scope.rootTaskId)
     if (priorStep && successor && successor.id !== priorStep.id && successor.ordinal > priorStep.ordinal
       && successor.inputIds.length > 0 && successor.cursor > priorStep.cursor
+      && !steps.slice(0, -1).some(step => step.status === "streaming" && (step.taskId === null || step.taskId === scope.rootTaskId))
+      && !events.some(event => event.type === "model.started" && event.sessionId === scope.sessionId && event.turnId === scope.turnId
+        && (event.correlationId === successor.id || event.idempotencyKey === `turn:${scope.turnId}:event:model-started:${successor.id}`
+          || eventPayload(event.payload).stepId === successor.id))
       && steps.filter(step => step.ordinal === priorStep.ordinal || step.ordinal === successor.ordinal).length === 2) {
       const closed = closedStepSequence(events, scope, priorStep)
       if (closed !== null && await hasPreModelSuccessor(input.client, scope, priorStep, successor, closed)

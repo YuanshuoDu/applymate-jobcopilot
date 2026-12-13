@@ -300,6 +300,31 @@ describe("TaskGraph verification display projection", () => {
     expect(invalid?.nodes[0]).toEqual({ status: "unavailable" })
   })
 
+  it("only projects a location outcome from a matching current report in the Workbench v2 summary", () => {
+    const criteria = [{ id: "candidate-location", check: { kind: "candidate_location_in", locations: ["dublin"] } }]
+    const base = typedNode("scout", "private-scout", "scout", criteria)
+    const snapshot = graph([{ ...base, verification: { ...base.verification, schemaVersion: "agent-harness.v2.task-graph-verification.v2" } }])
+    const workbench = { normalizeWorkbenchScoutLocations: () => ["dublin"] }
+    const rows = [row("private-scout", "scout", "failed", result(report(criteria, "failed")))]
+    const input = { sessionId, turnId, rootTaskId, revision: 3, graph: snapshot, tasks: rows }
+    const plan = projectPlanLedger(input, workbench)!
+    expect(plan).not.toBeNull()
+    expect(projectTaskGraphVerificationSummary(input, plan, { displayVersion: 2 })).toBeNull()
+    expect(projectTaskGraphVerificationSummary({ ...input, revision: 2 }, plan, { displayVersion: 2, workbench })).toBeNull()
+    expect(projectTaskGraphVerificationSummary(input, plan, { displayVersion: 1, workbench })?.nodes).toEqual([{ status: "unavailable" }])
+
+    const projected = projectTaskGraphVerificationSummary(input, plan, { displayVersion: 2, workbench })
+    expect(projected).toEqual({ schemaVersion: 2, nodes: [{
+      status: "failed", totalCount: 1, passedCount: 0, failedCount: 1, unverifiedCount: 0,
+      checks: [{ kind: "candidate_location_in", status: "failed", displayReason: "criterion_unmet" }],
+    }] })
+    expect(parseTaskGraphVerificationSummary(projected, 1)).toEqual(projected)
+    expect(parseTaskGraphVerificationSummary({ ...projected, schemaVersion: 1 }, 1)).toBeNull()
+    expect(parseTaskGraphVerificationSummary({ schemaVersion: 2, nodes: [{
+      ...projected!.nodes[0], checks: [{ kind: "candidate_location_in", status: "failed", locations: ["dublin"] }],
+    }] }, 1)).toBeNull()
+  })
+
   it("rejects malformed or internally inconsistent untrusted sidecars", () => {
     const valid: TaskGraphVerificationSummary = { schemaVersion: 1, nodes: [{ status: "failed", checks: [
       { kind: "candidate_count_gte", minimum: 2, status: "failed" },

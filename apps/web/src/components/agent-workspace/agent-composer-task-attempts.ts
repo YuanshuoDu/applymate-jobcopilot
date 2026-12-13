@@ -8,7 +8,7 @@ export type ComposerTaskAttemptTarget =
   | { readonly kind: 'selected-session'; readonly sessionId: string }
 
 export interface ComposerTaskAttemptCoordinator {
-  start(objectiveDraft: string, contextDraft: string, selectedSessionId?: string): Promise<ObjectiveStartResult>
+  start(objectiveDraft: string, contextDraft: string, selectedSessionId?: string, sponsorshipTargetCountryCode?: string): Promise<ObjectiveStartResult>
   discard(): void
 }
 
@@ -17,6 +17,7 @@ type AttemptState = 'ready' | 'pending' | 'unresolved' | 'accepted'
 interface AttemptEntry {
   readonly target: ComposerTaskAttemptTarget
   readonly objective: string
+  readonly sponsorshipTargetCountryCode: string | undefined
   readonly aliases: Set<string>
   coordinator: AgentObjectiveStartCoordinator
   port: ComposerTaskAttemptCoordinator
@@ -30,7 +31,7 @@ export class ComposerTaskAttemptConflictError extends Error {
   readonly code = 'task_attempt_unresolved'
 
   constructor() {
-    super('Resolve or abandon the existing task attempt for this Session before changing its objective.')
+    super('Resolve or abandon the existing task attempt for this Session before changing its objective or country.')
     this.name = 'ComposerTaskAttemptConflictError'
   }
 }
@@ -51,56 +52,57 @@ export class AgentComposerTaskAttemptRegistry {
   }
 
   /** Returns the coordinator bound to this normalized objective and target. */
-  get(target: ComposerTaskAttemptTarget, objectiveDraft: string): ComposerTaskAttemptCoordinator {
+  get(target: ComposerTaskAttemptTarget, objectiveDraft: string, sponsorshipTargetCountryCode?: string): ComposerTaskAttemptCoordinator {
     const objective = objectiveDraft.trim()
     if (!objective) throw new Error('Task objective is required.')
-    const entry = this.findEntry(target, objective) ?? this.createEntry(target, objective)
+    const entry = this.findEntry(target, objective, sponsorshipTargetCountryCode) ?? this.createEntry(target, objective, sponsorshipTargetCountryCode)
     return entry.port
   }
 
   /** Removes only a matching accepted attempt after its result is consumed. */
-  consume(target: ComposerTaskAttemptTarget, objectiveDraft: string): boolean {
-    const entry = this.findEntry(target, objectiveDraft.trim())
+  consume(target: ComposerTaskAttemptTarget, objectiveDraft: string, sponsorshipTargetCountryCode?: string): boolean {
+    const entry = this.findEntry(target, objectiveDraft.trim(), sponsorshipTargetCountryCode)
     return entry ? this.consumeEntry(entry) : false
   }
 
   /** Explicitly abandons a non-pending attempt after the caller resolves the ambiguity. */
-  abandon(target: ComposerTaskAttemptTarget, objectiveDraft: string): boolean {
-    const entry = this.findEntry(target, objectiveDraft.trim())
+  abandon(target: ComposerTaskAttemptTarget, objectiveDraft: string, sponsorshipTargetCountryCode?: string): boolean {
+    const entry = this.findEntry(target, objectiveDraft.trim(), sponsorshipTargetCountryCode)
     if (!entry || entry.state === 'pending') return false
     this.removeEntry(entry)
     entry.coordinator.discard()
     return true
   }
 
-  private findEntry(target: ComposerTaskAttemptTarget, objective: string): AttemptEntry | null {
+  private findEntry(target: ComposerTaskAttemptTarget, objective: string, sponsorshipTargetCountryCode?: string): AttemptEntry | null {
     if (target.kind === 'selected-session') {
       const aliases = this.sessionAliases.get(target.sessionId)
       if (aliases) {
         const activeAliases = [...aliases].filter(entry => !entry.removed)
         if (activeAliases.length > 1) throw new ComposerTaskAttemptConflictError()
-        if (activeAliases.length === 1) return this.requireSameObjective(activeAliases[0]!, objective)
+        if (activeAliases.length === 1) return this.requireSameObjective(activeAliases[0]!, objective, sponsorshipTargetCountryCode)
         this.sessionAliases.delete(target.sessionId)
       }
     }
 
     const matches = [...this.entries].filter(entry => !entry.removed && sameTarget(entry.target, target))
     if (matches.length === 0) return null
-    const exact = matches.find(entry => entry.objective === objective)
+    const exact = matches.find(entry => entry.objective === objective && entry.sponsorshipTargetCountryCode === sponsorshipTargetCountryCode)
     if (exact && matches.length === 1) return exact
     throw new ComposerTaskAttemptConflictError()
   }
 
-  private requireSameObjective(entry: AttemptEntry, objective: string): AttemptEntry {
-    if (entry.removed || entry.objective !== objective) throw new ComposerTaskAttemptConflictError()
+  private requireSameObjective(entry: AttemptEntry, objective: string, sponsorshipTargetCountryCode?: string): AttemptEntry {
+    if (entry.removed || entry.objective !== objective || entry.sponsorshipTargetCountryCode !== sponsorshipTargetCountryCode) throw new ComposerTaskAttemptConflictError()
     return entry
   }
 
-  private createEntry(target: ComposerTaskAttemptTarget, objective: string): AttemptEntry {
+  private createEntry(target: ComposerTaskAttemptTarget, objective: string, sponsorshipTargetCountryCode?: string): AttemptEntry {
     assertValidTarget(target)
     const entry: AttemptEntry = {
       target,
       objective,
+      sponsorshipTargetCountryCode,
       aliases: new Set(),
       coordinator: null as unknown as AgentObjectiveStartCoordinator,
       port: null as unknown as ComposerTaskAttemptCoordinator,
@@ -114,7 +116,7 @@ export class AgentComposerTaskAttemptRegistry {
       this.makeClientMessageId,
     )
     entry.port = {
-      start: (draft, context, selectedSessionId) => this.startEntry(entry, draft, context, selectedSessionId),
+      start: (draft, context, selectedSessionId, countryCode) => this.startEntry(entry, draft, context, selectedSessionId, countryCode),
       discard: () => { this.consumeEntry(entry) },
     }
     this.entries.add(entry)
@@ -126,9 +128,10 @@ export class AgentComposerTaskAttemptRegistry {
     objectiveDraft: string,
     contextDraft: string,
     selectedSessionId?: string,
+    sponsorshipTargetCountryCode?: string,
   ): Promise<ObjectiveStartResult> {
     if (entry.removed) return Promise.reject(new Error('This task attempt has already been consumed.'))
-    if (objectiveDraft.trim() !== entry.objective || contextDraft !== '' || !this.matchesStartTarget(entry, selectedSessionId)) {
+    if (objectiveDraft.trim() !== entry.objective || contextDraft !== '' || sponsorshipTargetCountryCode !== entry.sponsorshipTargetCountryCode || !this.matchesStartTarget(entry, selectedSessionId)) {
       return Promise.reject(new ComposerTaskAttemptConflictError())
     }
     if (entry.state === 'accepted' && entry.result) return Promise.resolve(entry.result)
@@ -137,7 +140,7 @@ export class AgentComposerTaskAttemptRegistry {
     entry.state = 'pending'
     let tracked: Promise<ObjectiveStartResult>
     tracked = Promise.resolve()
-      .then(() => entry.coordinator.start(entry.objective, '', '', undefined, selectedSessionId))
+      .then(() => entry.coordinator.start(entry.objective, '', '', undefined, selectedSessionId, sponsorshipTargetCountryCode))
       .then(result => {
         if (!entry.removed) {
           entry.state = 'accepted'
