@@ -32,7 +32,6 @@ export type DiscoveryPersonaFactConsentResult =
 export type ObjectivePlanningPersonaFact = DiscoveryPersonaFact
 export type ObjectivePlanningPersonaFactConsentInput = DiscoveryPersonaFactConsentInput
 export type ObjectivePlanningPersonaFactConsentResult = DiscoveryPersonaFactConsentResult | { kind: 'capacity_exceeded' }
-
 type FactTransaction = Prisma.TransactionClient
 export const OBJECTIVE_PLANNING_INSTRUCTION_CATEGORY = 'planning_instruction'
 export const OBJECTIVE_PLANNING_INSTRUCTION_KEY_PREFIX = 'objective_planning_instruction:'
@@ -48,17 +47,13 @@ export function isObjectivePlanningInstructionFact(row: ObjectivePlanningInstruc
     && Array.isArray(row.allowedUses) && row.allowedUses.every(use => use === 'objective_planning')
     && parseObjectivePlanningInstructionBinding(row.evidence, row.sourceRef) !== null
 }
-
 export function isPersonaAllowedUse(value: string | null): value is PersonaAllowedUse {
   return value === 'form_fill' || value === 'tailor' || value === 'cover_letter'
 }
-
 export function normalizePersonaFactValue(value: string) { return value.trim().toLowerCase() }
-
 export function nextPersonaFactVersion(previous: Date | null, now = new Date()): Date {
   return previous && previous.getTime() >= now.getTime() ? new Date(previous.getTime() + 1) : now
 }
-
 export async function lockPersonaFacts(tx: FactTransaction, userId: string) {
   await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtextextended('applymate:persona-facts:' || ${userId}::text, 0))::text AS lock_acquired`
 }
@@ -73,7 +68,6 @@ function toField(fact: {
     updatedAt: fact.updatedAt.toISOString(), consentAt: fact.consentAt?.toISOString(),
   }
 }
-
 function toDiscoveryFact(fact: {
   id: string; key: string; category: string; value: string; normalizedValue: string; source: string
   evidence: unknown; allowedUses: string[]; updatedAt: Date; expiresAt: Date | null
@@ -87,7 +81,6 @@ function toDiscoveryFact(fact: {
     expiresAt: fact.expiresAt?.toISOString() ?? null,
   }
 }
-
 /** Fast exact-lookup source: confirmed, unexpired and non-revoked facts only. */
 export async function listConfirmedPersonaFacts(userId: string, allowedUse?: PersonaAllowedUse, client: typeof db = db): Promise<PersonaField[]> {
   const now = new Date()
@@ -101,7 +94,6 @@ export async function listConfirmedPersonaFacts(userId: string, allowedUse?: Per
   })
   return facts.filter(fact => fact.category !== OBJECTIVE_PLANNING_INSTRUCTION_CATEGORY).map(toField)
 }
-
 /** Consent UI source; never merges legacy profile fields or non-current facts. */
 export async function listDiscoveryPersonaFacts(userId: string, client: typeof db = db): Promise<DiscoveryPersonaFact[]> {
   const facts = await client.personaFact.findMany({
@@ -112,7 +104,6 @@ export async function listDiscoveryPersonaFacts(userId: string, client: typeof d
   })
   return facts.filter(fact => fact.category !== OBJECTIVE_PLANNING_INSTRUCTION_CATEGORY).map(toDiscoveryFact)
 }
-
 export async function listObjectivePlanningPersonaFacts(
   userId: string, client: typeof db = db,
 ): Promise<ObjectivePlanningPersonaFact[]> {
@@ -233,7 +224,6 @@ export function setDiscoveryPersonaFactConsent(
 ) {
   return setPersonaFactConsent(userId, input, 'discovery', client)
 }
-
 export function setObjectivePlanningPersonaFactConsent(
   userId: string, input: ObjectivePlanningPersonaFactConsentInput, client: typeof db = db,
 ): Promise<ObjectivePlanningPersonaFactConsentResult> {
