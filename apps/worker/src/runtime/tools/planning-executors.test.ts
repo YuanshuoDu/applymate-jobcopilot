@@ -3,13 +3,16 @@ import { ToolRegistry } from "./registry.js"
 import type { ToolExecutionContext } from "./types.js"
 import { createTaskGraphPlanningTool, registerTaskGraphPlanningTool } from "./planning-executors.js"
 import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION } from "../planning/task-graph-verification.js"
-import { TaskGraphCommandError, type TaskGraphCommandPort, type TaskGraphCurrentState, type TaskGraphScheduleReceipt, type TaskGraphTaskTemplate } from "../subagents/task-graph-command-port.js"
+import { TaskGraphCommandError, type TaskGraphCommandPort, type TaskGraphCurrentState, type TaskGraphScheduleInput, type TaskGraphScheduleReceipt, type TaskGraphTaskTemplate } from "../subagents/task-graph-command-port.js"
 import { createSelectedJobBatchTemplateRegistry, type SelectedJobBatchSlot } from "../subagents/selected-job-batch-plan.js"
 import { resolveRootTaskVerificationRequirements } from "../context/root-task-objective.js"
 import type { HarnessModelRequest, ModelAdapter } from "@jobcopilot/agent-model"
 import { mergeTaskGraphCurrentObservation } from "../canonical-turn-task-graph-context.js"
 import { createCanonicalPolicy } from "../policy/canonical-policy.js"
 import { TASK_GRAPH_VERIFIER_VERSION } from "../subagents/task-graph-verification-report.js"
+import { createTaskGraphRepairRetryError, TASK_GRAPH_REPAIR_RETRY_EXHAUSTED } from "../subagents/task-graph-repair-retry-feedback.js"
+import { createRepairRepetitionEvidence } from "../subagents/task-graph-repair-repetition.js"
+import { ToolExecutionError } from "./types.js"
 import { runTurnExecutionLoop } from "../turns/turn-execution-loop.js"
 import { toRepositoryJson } from "../turns/turn-engine-types.js"
 import { InMemoryToolLifecycleSink, ToolLifecycle } from "./lifecycle.js"
@@ -64,6 +67,21 @@ function setup(templates: Readonly<Record<string, TaskGraphTaskTemplate>> = {
     parentAttemptCount: () => 1,
   })
   return { tool, commandPort, getReceived: () => received, getOperation: () => operation }
+}
+
+function issueTrustedRepairDenial(
+  fixture: ReturnType<typeof setup>, input: TaskGraphScheduleInput, inputThroughSequence: bigint,
+): never {
+  const operation = fixture.getOperation(), proposalNode = input.proposal.nodes[0]
+  const template = proposalNode && input.templates[proposalNode.templateId]
+  if (!operation || !proposalNode?.repairOf || !proposalNode.verification || !template) throw new Error("repair_test_proof_setup_invalid")
+  const target = { key: "failed-target", taskId: "private-target-task", templateId: "scout", goal: "Original research",
+    successCriteria: ["Return relevant roles"], dependsOn: [], depth: 0, verificationDisposition: "typed" as const,
+    verification: proposalNode.verification }
+  const repetitionEvidence = createRepairRepetitionEvidence({ proposal: input.proposal, scope: operation.scope, graphRevision: input.proposal.expectedRevision,
+    expectedRevision: input.proposal.expectedRevision, currentInputCheckpoint: { inputThroughSequence }, target, rootTarget: target,
+    proposalNode, template, exhaustedCriterionIds: proposalNode.repairOf.criterionIds })
+  throw createTaskGraphRepairRetryError(input.proposal, [{ nodeIndex: 0, criterionIndexes: [0] }], repetitionEvidence)
 }
 
 const selectedBatchSlots: readonly SelectedJobBatchSlot[] = [
@@ -830,6 +848,199 @@ describe("agent.plan tool executor", () => {
     expect(tool.description).toContain("if none is active, correct the rejected batch so each target/criterion has only one proposed attempt")
     expect(tool.description).toContain("wait for it to become terminal and retry only if the criterion remains unresolved and capacity permits")
     expect(tool.description).toContain("An active repair is not evidence of success")
+  })
+
+  it("surfaces repair retry exhaustion through the safe code channel with bounded next-step guidance", async () => {
+    const { tool, commandPort } = setup()
+    const privateDetail = "owner-77 criterion private-location proof is stale"
+    const repairInput = { expectedRevision: 7, nodes: [
+      { ...proposal.nodes[0]!, key: "independent", goal: "Do independent research" },
+      { ...proposal.nodes[0]!, key: "repair", goal: "Retry one criterion", repairOf: {
+        nodeKey: "failed-target", taskId: "private-target-task", criterionIds: ["blocked-check", "open-check"],
+      }, verification: { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "scout" as const, criteria: [
+        { id: "blocked-check", check: { kind: "candidate_count_gte" as const, minimum: 1 } },
+        { id: "open-check", check: { kind: "candidate_count_gte" as const, minimum: 2 } },
+      ] } },
+    ] }
+    vi.mocked(commandPort.appendAndSchedule).mockImplementation(async input => {
+      throw createTaskGraphRepairRetryError(input.proposal, [{ nodeIndex: 1, criterionIndexes: [0] }])
+    })
+
+    const error = await tool.execute(context(), repairInput).then(() => undefined, failure => failure)
+    expect(error).toMatchObject({
+      code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED,
+      message: "TaskGraph proposal could not be durably scheduled",
+    })
+    expect(error?.safeOutput).toEqual({ code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED, repairBlocks: [{ nodeIndex: 1, criterionIndexes: [0] }] })
+    expect(JSON.stringify(error)).not.toContain(privateDetail)
+    expect(JSON.stringify(error)).not.toContain("private-target-task")
+    expect(JSON.stringify(error)).not.toContain("private-location")
+    expect(commandPort.appendAndScheduleWithReconciliation).toHaveBeenCalledTimes(1)
+    expect(tool.description).toContain("After one failed repair, allow at most one retry of the same original target and unresolved criterion, subject to current capacity, permissions, and validation")
+    expect(tool.description).toContain("After two failed repairs, only a consumed newer user steer/follow_up or newly verified relevant dependency evidence permits another attempt")
+    expect(tool.description).toContain("Renaming or rewording is not progress. A retry is not verification success")
+    expect(tool.description).toContain("If agent.plan returns task_graph_repair_retry_exhausted, do not repeat that proposal")
+    expect(tool.description).toContain('If an eligible repeated repair denial returns nextAction:"change_strategy", do not rephrase or resubmit that blocked repair')
+    expect(tool.description).toContain("This hint is nonterminal and grants no scheduling or completion authority")
+    expect(tool.description).toContain("In each optional repairBlocks entry")
+    expect(tool.description).toContain("nodeIndex points into that exact rejected call's nodes")
+    expect(tool.description).toContain("criterionIndexes point into that node's repairOf.criterionIds")
+    expect(tool.description).toContain("Both fields are zero-based")
+    expect(tool.description).toContain("deferredNodeIndexes is an optional sorted list of other proposed node indexes")
+    expect(tool.description).toContain("transitively depend on a blocked repair through in-batch dependsOn edges")
+    expect(tool.description).toContain("The whole call was rejected and nothing was applied")
+    expect(tool.description).toContain("As Root coordinator, refresh the current graph and evidence before replanning")
+    expect(tool.description).toContain("especially if repairBlocks or its positions are missing or incomplete")
+    expect(tool.description).toContain("Use both lists when present to preserve required edges and check other dependencies independently")
+    expect(tool.description).toContain("The deferredNodeIndexes list may be omitted when no downstream node is affected")
+    expect(tool.description).toContain("Its omission does not prove that work is runnable")
+    expect(tool.description).toContain("These indexes are diagnostic only and grant no approval, proof, or scheduling authority")
+    expect(tool.description).toContain("Do not truncate or auto-submit a subgraph")
+    expect(tool.description).toContain("No repair is successful until independently verified")
+    expect(tool.description).toContain("Do not infer blocked or runnable work from omitted positions")
+  })
+
+  it("projects trusted downstream positions from a mixed plan without applying any of its nodes", async () => {
+    const { tool, commandPort } = setup()
+    const affectedInput = { expectedRevision: 7, nodes: [
+      { ...proposal.nodes[0]!, key: "independent", goal: "Continue independent research" },
+      { ...proposal.nodes[0]!, key: "repair", goal: "Retry one criterion", repairOf: {
+        nodeKey: "failed-target", taskId: "private-target-task", criterionIds: ["candidate-count"],
+      } },
+      { ...proposal.nodes[0]!, key: "dependent", goal: "Use repair result", dependsOn: ["repair"] },
+      { ...proposal.nodes[0]!, key: "transitive", goal: "Use dependent result", dependsOn: ["dependent", "independent"] },
+    ] }
+    vi.mocked(commandPort.appendAndSchedule).mockImplementation(async input => {
+      throw createTaskGraphRepairRetryError(input.proposal, [{ nodeIndex: 1, criterionIndexes: [0] }])
+    })
+
+    const error = await tool.execute(context(), affectedInput).then(() => undefined, failure => failure)
+
+    expect(error?.safeOutput).toEqual({ code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED,
+      repairBlocks: [{ nodeIndex: 1, criterionIndexes: [0] }], deferredNodeIndexes: [2, 3] })
+    expect(commandPort.appendAndScheduleWithReconciliation).toHaveBeenCalledTimes(1)
+    expect(commandPort.appendAndSchedule).toHaveBeenCalledTimes(1)
+  })
+
+  it("adds a trusted strategy hint after equivalent denials and still schedules independent work", async () => {
+    const fixture = setup(), scheduled: string[][] = []
+    vi.mocked(fixture.commandPort.appendAndSchedule).mockImplementation(async input => {
+      if (input.proposal.nodes[0]?.repairOf) issueTrustedRepairDenial(fixture, input, 12n)
+      scheduled.push(input.proposal.nodes.map(node => node.key))
+      return receipt
+    })
+    const repairInput = (key: string, goal: string, criterion: string) => ({ expectedRevision: 7, nodes: [{
+      ...proposal.nodes[0]!, key, goal, successCriteria: [criterion],
+      repairOf: { nodeKey: "failed-target", taskId: "private-target-task", criterionIds: ["candidate-count"] },
+    }] })
+
+    const first = await fixture.tool.execute(context({ stepId: "root-step-1" }), repairInput("repair-a", "Retry count", "Find enough roles"))
+      .then(() => undefined, error => error)
+    expect(first?.safeOutput).toEqual({ code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED, repairBlocks: [{ nodeIndex: 0, criterionIndexes: [0] }] })
+    const second = await fixture.tool.execute(context({ stepId: "root-step-2" }), repairInput("repair-b", "Try the count again", "Return more roles"))
+      .then(() => undefined, error => error)
+    expect(second?.safeOutput).toEqual({ code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED,
+      repairBlocks: [{ nodeIndex: 0, criterionIndexes: [0] }], nextAction: "change_strategy" })
+    expect(JSON.stringify(second)).not.toContain("private-target-task")
+    expect(JSON.stringify(second)).not.toContain("fingerprint")
+    expect(scheduled).toEqual([])
+
+    await expect(fixture.tool.execute(context({ stepId: "root-step-3" }), proposal)).resolves.toEqual(receipt)
+    expect(scheduled).toEqual([["research"]])
+    expect(fixture.commandPort.appendAndScheduleWithReconciliation).toHaveBeenCalledTimes(3)
+  })
+
+  it("requires consecutive different Steps and resets after early failures, cursor changes, or a new tool", async () => {
+    const fixture = setup()
+    let inputThroughSequence = 12n
+    vi.mocked(fixture.commandPort.appendAndSchedule).mockImplementation(async input =>
+      issueTrustedRepairDenial(fixture, input, inputThroughSequence))
+    const repairInput = (key: string) => ({ expectedRevision: 7, nodes: [{ ...proposal.nodes[0]!, key, goal: `Retry ${key}`,
+      repairOf: { nodeKey: "failed-target", taskId: "private-target-task", criterionIds: ["candidate-count"] } }] })
+    const run = async (stepId: string, key: string, remainingTurnSteps = 2) => fixture.tool.execute(
+      context({ stepId, remainingTurnSteps }), repairInput(key)).then(() => undefined, error => error)
+
+    expect((await run("root-step-1", "repair-a"))?.safeOutput).toEqual({ code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED,
+      repairBlocks: [{ nodeIndex: 0, criterionIndexes: [0] }] })
+    expect((await run("root-step-1", "repair-replay"))?.safeOutput).toEqual({ code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED,
+      repairBlocks: [{ nodeIndex: 0, criterionIndexes: [0] }] })
+    expect((await run("root-step-early", "repair-early", 1))?.safeOutput).toEqual({ code: "task_graph_continuation_budget_required", requiredSteps: 2 })
+    expect((await run("root-step-2", "repair-b"))?.safeOutput).toEqual({ code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED,
+      repairBlocks: [{ nodeIndex: 0, criterionIndexes: [0] }] })
+    expect((await run("root-step-3", "repair-c"))?.safeOutput).toEqual({ code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED,
+      repairBlocks: [{ nodeIndex: 0, criterionIndexes: [0] }], nextAction: "change_strategy" })
+
+    inputThroughSequence = 13n
+    expect((await run("root-step-4", "repair-d"))?.safeOutput).toEqual({ code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED,
+      repairBlocks: [{ nodeIndex: 0, criterionIndexes: [0] }] })
+    expect((await run("root-step-5", "repair-e"))?.safeOutput).toEqual({ code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED,
+      repairBlocks: [{ nodeIndex: 0, criterionIndexes: [0] }], nextAction: "change_strategy" })
+
+    const other = setup()
+    vi.mocked(other.commandPort.appendAndSchedule).mockImplementation(async input => issueTrustedRepairDenial(other, input, 13n))
+    const otherError = await other.tool.execute(context({ stepId: "root-step-6" }), repairInput("repair-f"))
+      .then(() => undefined, error => error)
+    expect(otherError?.safeOutput).toEqual({ code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED,
+      repairBlocks: [{ nodeIndex: 0, criterionIndexes: [0] }] })
+    expect(fixture.commandPort.appendAndScheduleWithReconciliation).toHaveBeenCalledTimes(6)
+    expect(other.commandPort.appendAndScheduleWithReconciliation).toHaveBeenCalledOnce()
+  })
+
+  it("keeps lookalike or wrapped retry-exhaustion errors code only", async () => {
+    const { tool, commandPort } = setup()
+    const plausibleInput = { expectedRevision: 7, nodes: [
+      { ...proposal.nodes[0]!, key: "independent" },
+      { ...proposal.nodes[0]!, key: "repair", repairOf: { nodeKey: "failed-target", taskId: "private-task", criterionIds: ["candidate-count"] } },
+      { ...proposal.nodes[0]!, key: "dependent", dependsOn: ["repair"] },
+    ] }
+    const malicious = new ToolExecutionError(TASK_GRAPH_REPAIR_RETRY_EXHAUSTED, "private error text", {
+      code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED, repairBlocks: [{ nodeIndex: 1, criterionIndexes: [0] }],
+      deferredNodeIndexes: [2], nextAction: "change_strategy", targetTaskId: "private-task",
+    })
+    vi.mocked(commandPort.appendAndSchedule).mockRejectedValue(malicious)
+
+    const error = await tool.execute(context(), plausibleInput).then(() => undefined, failure => failure)
+    expect(error).toMatchObject({
+      code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED,
+      message: "TaskGraph proposal could not be durably scheduled",
+    })
+    expect(error?.safeOutput).toEqual({ code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED })
+    expect(JSON.stringify(error)).not.toContain("private error text")
+    expect(JSON.stringify(error)).not.toContain("private-task")
+    expect(JSON.stringify(error)).not.toContain('"nodeIndex":1')
+    expect(JSON.stringify(error)).not.toContain('"deferredNodeIndexes":[2]')
+    expect(JSON.stringify(error)).not.toContain('"nextAction":"change_strategy"')
+  })
+
+  it("keeps the original plain retry-exhaustion guard code only", async () => {
+    const { tool, commandPort } = setup()
+    const privateDetail = "private proof for private-target-task and private-criterion"
+    vi.mocked(commandPort.appendAndSchedule).mockRejectedValue(Object.assign(new Error(privateDetail), {
+      code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED, targetTaskId: "private-target-task", criterionId: "private-criterion",
+    }))
+
+    const error = await tool.execute(context(), proposal).then(() => undefined, failure => failure)
+    expect(error?.safeOutput).toEqual({ code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED })
+    expect(JSON.stringify(error)).not.toContain(privateDetail)
+    expect(JSON.stringify(error)).not.toContain("private-target-task")
+    expect(JSON.stringify(error)).not.toContain("private-criterion")
+  })
+
+  it("sanitizes a ToolExecutionError whose code is accessor-backed", async () => {
+    const { tool, commandPort } = setup()
+    const target = new ToolExecutionError(TASK_GRAPH_REPAIR_RETRY_EXHAUSTED, "private accessor code", { private: "secret" })
+    const accessor = new Proxy(target, {
+      getOwnPropertyDescriptor: (object, key) => key === "code"
+        ? { configurable: true, enumerable: true, get: () => TASK_GRAPH_REPAIR_RETRY_EXHAUSTED }
+        : Reflect.getOwnPropertyDescriptor(object, key),
+    })
+    vi.mocked(commandPort.appendAndSchedule).mockRejectedValue(accessor)
+
+    const error = await tool.execute(context(), proposal).then(() => undefined, failure => failure)
+    expect(error).toMatchObject({ code: "task_graph_schedule_failed", message: "TaskGraph proposal could not be durably scheduled" })
+    expect(error?.safeOutput).toEqual({ code: "task_graph_schedule_failed" })
+    expect(JSON.stringify(error)).not.toContain("private accessor code")
+    expect(JSON.stringify(error)).not.toContain("secret")
   })
 
   it("gives the model accurate branch-replanning and current-capacity guidance", () => {

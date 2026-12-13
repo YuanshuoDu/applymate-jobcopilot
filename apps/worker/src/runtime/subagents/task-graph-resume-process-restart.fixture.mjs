@@ -167,7 +167,13 @@ function armSubagentRecoveryTrace() {
     maxRecoveryPageCount: 0, maxFirstPageCandidateCount: 0, singleFullPageScanCount: 0, pagesTruncatedScanCount: 0,
     targetSeen: false, firstTargetSeenRejectionStage: null, waitProjectionDisposition: null,
     waitProjectionStage: null, childWaitResumable: null, waitRegistrationFound: null,
-    waitRegistrationRejected: null, blockingExternalCall: null, dispatch: null, malformedTrace: false }
+    waitRegistrationRejected: null, blockingExternalCall: null, dispatch: null, malformedTrace: false,
+    ...(mode === "resume-discovery" && ids.scoutHistoryWitness === true ? { scoutRestartOperations: {
+      scanCallCount: 0, lastScanEntered: false, lastScanReturned: false, lastScanPhase: "not_started",
+      lastScanTargetRecovered: null, scanHorizonComparable: false,
+      claimLookupCount: 0, claimCallCount: 0, lastClaimPhase: "not_started",
+      lastClaimOutcome: "none", executeCallCount: 0, lastExecutePhase: "not_started",
+    } } : {}) }
   const originalInfo = console.info.bind(console)
   console.info = (...args) => {
     const line = args[0]
@@ -378,14 +384,87 @@ let observedScoutClaimOwner
 function scoutRestartTaskStore() {
   const store = new PgSubagentTaskStore(pool, 12_000)
   if (!hasScoutRestartScope() || !record(ids.historyReference)) return store
-  const recover = store.recoverExpired.bind(store), finish = store.finish.bind(store)
+  const recover = store.recoverExpired.bind(store), claim = store.claim.bind(store), finish = store.finish.bind(store)
   store.recoverExpired = async input => {
-    const recovered = await recover(input)
-    if (recovered.some(task => ownsScoutRestartRow(task) && task.attemptCount === 1
-      && task.status === "queued" && task.leaseOwner === null && task.leaseExpiresAt === null)) {
-      scoutRestartCheckpoint("expired_scout_attempt_recovered")
+    const trace = subagentRecoveryTrace?.scoutRestartOperations
+    if (trace) {
+      trace.scanCallCount = boundedRecoveryCount(trace.scanCallCount + 1)
+      trace.lastScanEntered = true
+      trace.lastScanReturned = false
+      trace.lastScanPhase = "entered"
+      trace.lastScanTargetRecovered = null
     }
-    return recovered
+    try {
+      const recovered = await recover(input)
+      const targetRecovered = recovered.some(task => ownsScoutRestartRow(task))
+      if (trace) {
+        trace.lastScanReturned = true
+        trace.lastScanPhase = "returned"
+        trace.lastScanTargetRecovered = targetRecovered
+      }
+      if (recovered.some(task => ownsScoutRestartRow(task) && task.attemptCount === 1
+        && task.status === "queued" && task.leaseOwner === null && task.leaseExpiresAt === null)) {
+        scoutRestartCheckpoint("expired_scout_attempt_recovered")
+      }
+      return recovered
+    } catch (error) {
+      if (trace) {
+        trace.lastScanReturned = false
+        trace.lastScanPhase = "rejected"
+      }
+      throw error
+    }
+  }
+  const get = store.get.bind(store)
+  store.get = async (taskId, sessionId) => {
+    if (taskId !== ids.scoutTaskId || sessionId !== ids.sessionId) return get(taskId, sessionId)
+    const trace = subagentRecoveryTrace?.scoutRestartOperations
+    if (trace) {
+      trace.claimLookupCount = boundedRecoveryCount(trace.claimLookupCount + 1)
+      trace.lastClaimPhase = "lookup_entered"
+      trace.lastClaimOutcome = "none"
+    }
+    try {
+      const current = await get(taskId, sessionId)
+      if (trace) {
+        trace.lastClaimPhase = "lookup_returned"
+        trace.lastClaimOutcome = current ? "task_present" : "task_absent"
+      }
+      return current
+    } catch (error) {
+      if (trace) {
+        trace.lastClaimPhase = "lookup_rejected"
+        trace.lastClaimOutcome = "none"
+      }
+      throw error
+    }
+  }
+  store.claim = async input => {
+    const targetClaim = input?.taskId === ids.scoutTaskId && input?.sessionId === ids.sessionId
+      && input?.rootTaskId === ids.rootTaskId
+    if (!targetClaim) return claim(input)
+    const trace = subagentRecoveryTrace?.scoutRestartOperations
+    if (trace) {
+      trace.claimCallCount = boundedRecoveryCount(trace.claimCallCount + 1)
+      trace.lastClaimPhase = "store_claim_entered"
+      trace.lastClaimOutcome = "none"
+    }
+    try {
+      const claimed = await claim(input)
+      if (trace) {
+        trace.lastClaimPhase = "store_claim_returned"
+        trace.lastClaimOutcome = claimed === null ? "empty"
+          : ownsScoutRestartRow(claimed) ? claimed.attemptCount === 2 ? "target_attempt_two" : "target_other_attempt"
+            : "other"
+      }
+      return claimed
+    } catch (error) {
+      if (trace) {
+        trace.lastClaimPhase = "store_claim_rejected"
+        trace.lastClaimOutcome = "none"
+      }
+      throw error
+    }
   }
   store.finish = async input => {
     const status = await finish(input)
@@ -3512,12 +3591,25 @@ async function runDiscoverySecondWorker() {
   bootstrap = await createProductionWorkerBootstrap({ pool, runtime, ownerId, turnRecoveryIntervalMs: 10,
     waitResolver: { intervalMs: 10, ownerId: "p3-process-restart-discovery-wait-resolver-" + process.pid },
     subagents: { intervalMs: 10, async execute({ lease }) {
-      if (ownsScoutRestartRow(lease) && lease.attemptCount === 2 && record(ids.historyReference)) {
+      const targetAttemptTwo = ownsScoutRestartRow(lease) && lease.attemptCount === 2
+      const trace = targetAttemptTwo ? subagentRecoveryTrace?.scoutRestartOperations : undefined
+      if (trace) {
+        trace.executeCallCount = boundedRecoveryCount(trace.executeCallCount + 1)
+        trace.lastExecutePhase = "entered"
+      }
+      if (targetAttemptTwo && record(ids.historyReference)) {
         observedScoutClaimOwner = lease.ownerId
         scoutRestartCheckpoint("scout_attempt_two_claimed")
       }
       say("P3_DISCOVERY_CHILD_STARTED " + lease.id + " " + lease.role)
-      const outcome = await executeChild({ lease })
+      let outcome
+      try {
+        outcome = await executeChild({ lease })
+        if (trace) trace.lastExecutePhase = "returned"
+      } catch (error) {
+        if (trace) trace.lastExecutePhase = "rejected"
+        throw error
+      }
       try { await processRestartVerifierDiagnostic(lease, outcome) }
       catch { say("P3_RESTART_VERIFIER_EVIDENCE_DIAGNOSTIC " + JSON.stringify({
         role: lease.role === "scout" || lease.role === "analyst" ? lease.role : "other",

@@ -6,12 +6,14 @@ import {
   TaskGraphProposalInputSchema, buildTaskGraphProposalInputSchema, normalizeTaskGraphPlanningNodes,
   parseTaskGraphPlanningReplacementModes, type TaskGraphProposalInput,
 } from "./task-graph-planning-input.js"
-import { TASK_GRAPH_VERIFICATION_LIMITS, TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, TASK_GRAPH_VERIFICATION_SCHEMA_VERSION_V2 } from "../planning/task-graph-verification.js"
-import type { TaskGraphObjectiveCoverageRejection } from "../planning/task-graph-objective-coverage.js"
+import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, TASK_GRAPH_VERIFICATION_SCHEMA_VERSION_V2 } from "../planning/task-graph-verification.js"
 import type { RootTaskVerificationRequirementsResolution } from "../context/root-task-objective.js"
 import type { TaskGraphCommandPort, TaskGraphScheduleReceipt, TaskGraphTaskTemplate } from "../subagents/task-graph-command-port.js"
+import { TASK_GRAPH_REPAIR_RETRY_EXHAUSTED } from "../subagents/task-graph-repair-retry-feedback.js"
+import { createRepairRepetitionTracker, type RepairRepetitionObserver } from "../subagents/task-graph-repair-repetition.js"
 import { selectedJobBatchProposalAccepted, type SelectedJobBatchSlot } from "../subagents/selected-job-batch-plan.js"
 import { normalizeRootPlanCriteria } from "../subagents/root-plan-criteria.js"
+import { projectTaskGraphPlanningError, taskGraphPlanningErrorCode } from "./task-graph-planning-error.js"
 
 import { ToolExecutionError, type RuntimeToolDefinition, type ToolExecutionContext } from "./types.js"
 import { createSteeringReconciliationTool, steeringReconciliationOperation, type ReconciliationFenceOptions } from "./steering-reconciliation.js"
@@ -56,49 +58,8 @@ const ReceiptSchema = Type.Object({
   readyTaskIds: Type.Array(Id),
 }, { additionalProperties: false })
 
-function scheduleErrorCode(error: unknown): string {
-  if (error && typeof error === "object" && "code" in error && typeof error.code === "string" && /^[a-z][a-z0-9_]{0,79}$/.test(error.code)) {
-    return error.code
-  }
-  return "task_graph_schedule_failed"
-}
-
-function safeCoverageRequirements(value: unknown): readonly TaskGraphObjectiveCoverageRejection[] | undefined {
-  if (!Array.isArray(value) || value.length < 1 || value.length > TASK_GRAPH_VERIFICATION_LIMITS.maxCriteria) return undefined
-  const safe: TaskGraphObjectiveCoverageRejection[] = []
-  for (const item of value) {
-    if (!item || typeof item !== "object" || Array.isArray(item)) return undefined
-    const row = item as Record<string, unknown>
-    const kind = row.kind
-    const role = kind === "candidate_count_gte" ? "scout" : kind === "finding_count_gte" ? "analyst" : undefined
-    if (!role || Object.keys(row).sort().join(",") !== "id,kind,minimum,role" || typeof row.id !== "string"
-      || !/^[a-z][a-z0-9._-]{0,63}$/.test(row.id) || row.role !== role
-      || !Number.isSafeInteger(row.minimum) || typeof row.minimum !== "number" || row.minimum < 1
-      || row.minimum > TASK_GRAPH_VERIFICATION_LIMITS.maxItems) return undefined
-    const rejection = kind === "candidate_count_gte"
-      ? { id: row.id, kind: "candidate_count_gte" as const, role: "scout" as const, minimum: row.minimum }
-      : kind === "finding_count_gte" ? { id: row.id, kind: "finding_count_gte" as const, role: "analyst" as const, minimum: row.minimum } : undefined
-    if (!rejection) return undefined
-    safe.push(rejection)
-  }
-  return safe
-}
-
-function safeScheduleError(error: unknown, code: string): Readonly<{ code: string; currentRevision?: number; requirements?: readonly TaskGraphObjectiveCoverageRejection[] }> {
-  if (code === "task_graph_objective_coverage_incomplete") {
-    const requirements = error && typeof error === "object" && "requirements" in error
-      ? safeCoverageRequirements(error.requirements) : undefined
-    return requirements ? { code, requirements } : { code }
-  }
-  if (code !== "revision_mismatch" && code !== "task_graph_revision_mismatch") return { code }
-  if (!error || typeof error !== "object" || !("currentRevision" in error)) return { code }
-  const currentRevision = error.currentRevision
-  return Number.isSafeInteger(currentRevision) && typeof currentRevision === "number" && currentRevision >= 0
-    ? { code, currentRevision }
-    : { code }
-}
-
 export function createTaskGraphPlanningTool(options: PlanningExecutorOptions): RuntimeToolDefinition {
+  const repairRepetitionTracker = createRepairRepetitionTracker()
   const templates = Object.entries(options.templates).sort(([left], [right]) => left.localeCompare(right))
   if (templates.length === 0) throw new Error("task_graph_templates_unavailable")
   const templateIdSchema = Type.Union(templates.map(([templateId]) => Type.Literal(templateId)))
@@ -115,7 +76,7 @@ export function createTaskGraphPlanningTool(options: PlanningExecutorOptions): R
     : ""
   const postGateTemplatesAvailable = templates.some(([id]) => id === "scheduled.application.execute")
     && templates.some(([id]) => id === "scheduled.post_gate_audit")
-  const execute: RuntimeToolDefinition["execute"] = async (context, value) => {
+  const executePlan = async (context: ToolExecutionContext, value: unknown, repairRepetitionObserver: RepairRepetitionObserver) => {
     if (options.verificationRequirements?.status === "invalid") {
       throw new ToolExecutionError("task_graph_objective_requirements_invalid", "Canonical objective verification requirements are invalid")
     }
@@ -196,10 +157,22 @@ export function createTaskGraphPlanningTool(options: PlanningExecutorOptions): R
       }, operation)
       return receipt
     } catch (error: unknown) {
-      if (error instanceof ToolExecutionError) throw error
-      const code = scheduleErrorCode(error)
-      throw new ToolExecutionError(code, "TaskGraph proposal could not be durably scheduled", safeScheduleError(error, code))
+      if (error instanceof ToolExecutionError) {
+        const code = taskGraphPlanningErrorCode(error)
+        if (code !== undefined && code !== TASK_GRAPH_REPAIR_RETRY_EXHAUSTED) throw error
+        const safeCode = code ?? "task_graph_schedule_failed"
+        throw new ToolExecutionError(safeCode, "TaskGraph proposal could not be durably scheduled",
+          projectTaskGraphPlanningError(error, safeCode, proposal, repairRepetitionObserver))
+      }
+      const code = taskGraphPlanningErrorCode(error) ?? "task_graph_schedule_failed"
+      throw new ToolExecutionError(code, "TaskGraph proposal could not be durably scheduled",
+        projectTaskGraphPlanningError(error, code, proposal, repairRepetitionObserver))
     }
+  }
+  const execute: RuntimeToolDefinition["execute"] = async (context, value) => {
+    const observer = repairRepetitionTracker.begin()
+    try { return await executePlan(context, value, observer) }
+    finally { repairRepetitionTracker.finish(observer) }
   }
   return {
     schemaVersion,
@@ -221,6 +194,10 @@ On revision_mismatch, the rejected proposal was not applied. Use the refreshed o
 TaskGraph maxNodes is an eight-node limit on the current graph snapshot, including retained terminal nodes, not a lifetime task-creation cap; it is separate from active-child maxFanOut. At most seven Scout nodes plus one Analyst fit before counting any other retained nodes, so leave capacity for the rest of the graph. Read current owner-scoped task_graph_current.nodeCapacity: remaining is current-snapshot space; ordinaryRemaining is the ordinary-addition budget while reserveActive is true. Existing cumulative Root execution usage and reservations remain in force; canceled work never refunds consumed usage.
 Before the first accepted typed repair, preserve one global final current-snapshot slot for a valid failed-target criterion repair. A proposal containing that exact repair may use the reserve in any node order but must fit remaining; the server validates the current failed target and unresolved criteria. An accepted repair consumes the reserve even while queued or if it later fails; it does not pass a criterion or promise another retry. Refresh current state and use remaining honestly; do not spend the reserve with agent.spawn or agent.followup.
 If agent.plan returns task_graph_repair_conflict, inspect or refresh the current owner-scoped graph. If an overlapping repair is active, wait for it to become terminal and retry only if the criterion remains unresolved and capacity permits; if none is active, correct the rejected batch so each target/criterion has only one proposed attempt. An active repair is not evidence of success.
+After one failed repair, allow at most one retry of the same original target and unresolved criterion, subject to current capacity, permissions, and validation. After two failed repairs, only a consumed newer user steer/follow_up or newly verified relevant dependency evidence permits another attempt. Renaming or rewording is not progress. A retry is not verification success. If agent.plan returns task_graph_repair_retry_exhausted, do not repeat that proposal.
+If an eligible repeated repair denial returns nextAction:"change_strategy", do not rephrase or resubmit that blocked repair. Refresh the current graph, evidence, and prerequisites. Pursue independent unresolved work or report the blocker. This hint is nonterminal and grants no scheduling or completion authority.
+In each optional repairBlocks entry, nodeIndex points into that exact rejected call's nodes and criterionIndexes point into that node's repairOf.criterionIds. Both fields are zero-based. deferredNodeIndexes is an optional sorted list of other proposed node indexes that transitively depend on a blocked repair through in-batch dependsOn edges. These indexes are zero-based and the list is omitted when no downstream nodes are affected.
+The whole call was rejected and nothing was applied. As Root coordinator, refresh the current graph and evidence before replanning, especially if repairBlocks or its positions are missing or incomplete. Use both lists when present to preserve required edges and check other dependencies independently. Keep verified work, then replan independent unresolved work or report the blocker. Do not infer blocked or runnable work from omitted positions. The deferredNodeIndexes list may be omitted when no downstream node is affected. Its omission does not prove that work is runnable. These indexes are diagnostic only and grant no approval, proof, or scheduling authority. Do not truncate or auto-submit a subgraph. No repair is successful until independently verified.
 Wait for children, inspect their evidence, then replan or complete the goal. After the verified scheduled Gate returns, inspect its exact approved job IDs with agent.list and call agent.plan once with one to three Execute nodes carrying exact, disjoint packageRefs that cover every approved job, followed by exactly one required post-Gate Audit depending on every Execute. If Gate approved no jobs, create one Execute with packageRefs:[] and the required Audit. Do not use agent.spawn or agent.followup for this continuation; wait for Execute and Audit, then verify their terminal results before completing.${selectedJobBatchGuidance} Registered templates:
 ${templateCatalog}`,
     capabilities: ["coordination"],
