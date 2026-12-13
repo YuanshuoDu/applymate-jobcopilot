@@ -30,8 +30,8 @@ function syntheticReport(titles = ROOT_WAIT_DISCOVERY_CASE_TITLES) {
   }
 }
 
-test("accepts the exact thirteen named Root Wait discovery cases", () => {
-  assert.equal(ROOT_WAIT_DISCOVERY_CASE_TITLES.length, 13)
+test("accepts the exact fifteen named Root Wait discovery cases", () => {
+  assert.equal(ROOT_WAIT_DISCOVERY_CASE_TITLES.length, 15)
   assert.equal(isExactPassingRootWaitDiscoveryReport(syntheticReport()), true)
 })
 
@@ -40,7 +40,7 @@ test("rejects a missing case", () => {
   assert.equal(isExactPassingRootWaitDiscoveryReport(missing), false)
 })
 
-test("rejects a duplicate case even when the report count is thirteen", () => {
+test("rejects a duplicate case even when the report count is fifteen", () => {
   const duplicateTitles = [...ROOT_WAIT_DISCOVERY_CASE_TITLES]
   duplicateTitles[duplicateTitles.length - 1] = duplicateTitles[0]
   assert.equal(isExactPassingRootWaitDiscoveryReport(syntheticReport(duplicateTitles)), false)
@@ -48,10 +48,18 @@ test("rejects a duplicate case even when the report count is thirteen", () => {
 
 test("rejects a skipped case", () => {
   const skipped = syntheticReport()
-  skipped.numPassedTests = 12
+  skipped.numPassedTests = 14
   skipped.numPendingTests = 1
-  skipped.testResults[0].assertionResults[12].status = "skipped"
+  skipped.testResults[0].assertionResults[14].status = "skipped"
   assert.equal(isExactPassingRootWaitDiscoveryReport(skipped), false)
+})
+
+test("rejects a failed case", () => {
+  const failed = syntheticReport()
+  failed.numPassedTests = 14
+  failed.numFailedTests = 1
+  failed.testResults[0].assertionResults[14].status = "failed"
+  assert.equal(isExactPassingRootWaitDiscoveryReport(failed), false)
 })
 
 test("rejects an unexpected suite or extra case", () => {
@@ -72,12 +80,12 @@ test("CLI accepts a complete report and rejects a skipped report", () => {
     writeFileSync(reportPath, JSON.stringify(syntheticReport()))
     const complete = spawnSync(process.execPath, [scriptPath, reportPath], { encoding: "utf8" })
     assert.equal(complete.status, 0)
-    assert.match(complete.stdout, /Verified all 13 restricted Root Wait discovery witnesses/)
+    assert.match(complete.stdout, /Verified all 15 restricted Root Wait discovery witnesses/)
 
     const skipped = syntheticReport()
-    skipped.numPassedTests = 12
+    skipped.numPassedTests = 14
     skipped.numPendingTests = 1
-    skipped.testResults[0].assertionResults[12].status = "skipped"
+    skipped.testResults[0].assertionResults[14].status = "skipped"
     writeFileSync(reportPath, JSON.stringify(skipped))
     const incomplete = spawnSync(process.execPath, [scriptPath, reportPath], { encoding: "utf8" })
     assert.equal(incomplete.status, 1)
@@ -115,6 +123,9 @@ test("dedicated and combined workflows keep the same disposable migration and su
   assert.match(workflow, /pnpm turbo build --filter=@jobcopilot\/worker/)
   assert.match(workflow, /src\/runtime\/subagents\/root-budget-wait-production\.pg\.integration\.test\.ts/)
   assert.match(workflow, /verify-root-wait-discovery-report\.mjs/)
-  assert.match(combined, /Verify restricted Root Wait discovery roles and leases on disposable PostgreSQL/)
+  assert.match(combined, /src\/runtime\/subagents\/root-budget-wait-production\.pg\.integration\.test\.ts/)
+  assert.match(workflow, /All 15 Root Wait discovery cases on disposable PostgreSQL/)
+  assert.match(workflow, /Verify all 15 Root Wait discovery cases on disposable PostgreSQL/)
+  assert.match(combined, /Verify all 15 Root Wait discovery cases on disposable PostgreSQL/)
   assert.match(combined, /verify-root-wait-discovery-report\.mjs/)
 })

@@ -116,6 +116,27 @@ async function seed(owner: "one" | "two" | "z", status: "waiting" | "ready" = "w
       throw error
     } finally { client.release() }
   })()
+  const waitStepStartKey = `turn:${value.turnId}:event:step-started:${value.stepId}`
+  const waitStepStartPayload = JSON.stringify({ stepId: value.stepId, ordinal: 1, taskId: value.rootTaskId })
+  await pool!.query(`WITH next_event AS (
+      UPDATE "agent_sessions" SET "eventSequence" = "eventSequence" + 1
+      WHERE "id" = $1 AND "userId" = $2 RETURNING "eventSequence"
+    ), inserted_event AS (
+      INSERT INTO "agent_events" ("id", "sessionId", "turnId", "itemId", "taskId", "sequence", "type", "actor", "correlationId",
+        "causationId", "idempotencyKey", "payload")
+      SELECT $3, $1, $4, NULL, $5, next_event."eventSequence", 'step.started', 'orchestrator', $6, $7, $3, $8::jsonb
+        FROM next_event
+      RETURNING "id", "sessionId", "turnId", "itemId", "taskId", "sequence", "type", "actor", "correlationId", "causationId",
+        "idempotencyKey", "payload"
+    )
+    INSERT INTO "agent_outbox" ("id", "topic", "aggregateId", "idempotencyKey", "payload")
+    SELECT 'agent-outbox-' || event."id", 'agent.events', event."sessionId", 'agent-event:' || event."id",
+      jsonb_build_object('eventId', event."id", 'sessionId', event."sessionId", 'turnId', event."turnId", 'itemId', event."itemId",
+        'taskId', event."taskId", 'sequence', event."sequence"::text, 'type', event."type", 'actor', event."actor",
+        'correlationId', event."correlationId", 'causationId', event."causationId", 'idempotencyKey', event."idempotencyKey",
+        'payload', event."payload")
+    FROM inserted_event AS event`,
+  [value.sessionId, value.userId, waitStepStartKey, value.turnId, value.rootTaskId, value.stepId, receiptEvent.id, waitStepStartPayload])
   const waitId = waitIdOverride ?? `root-budget-wait:${createHash("sha256").update(`${value.rootTaskId}\0${value.stepId}\0${receiptEvent.id}`, "utf8").digest("hex")}`
   const waitResult = status === "ready" ? { protocol: ROOT_BUDGET_WAIT_PROTOCOL_V1, waitId, status, errorCode: null,
     deadlineAt: deadlineAt.toISOString(), targetTaskIds: [value.targetTaskId], matchedTaskIds: [value.targetTaskId],
@@ -159,6 +180,13 @@ async function candidateConnection(work: (client: PoolClient) => Promise<void>):
   const client = await candidatePool!.connect()
   try { await client.query("SET ROLE applymate_candidate"); await work(client) }
   finally { await client.query("RESET ROLE"); client.release() }
+}
+
+async function resolveAsCandidate(input: Parameters<typeof resolveRootBudgetWait>[0]): Promise<Awaited<ReturnType<typeof resolveRootBudgetWait>>> {
+  const scopedPool = new Pool({ connectionString: url!, max: 1,
+    options: `-c role=applymate_candidate -c app.user_id=${input.userId}` })
+  try { return await resolveRootBudgetWait({ ...input, pool: scopedPool }) }
+  finally { await scopedPool.end() }
 }
 
 const candidateResolverTables = ["agent_sessions", "agent_turns", "agent_steps", "agent_items", "agent_events", "agent_outbox", "sub_agent_tasks"] as const
@@ -1112,7 +1140,122 @@ describePg("restricted Root Wait discovery on disposable PostgreSQL", () => {
     expect(retryRows.rows).toEqual([])
   })
 
-  it("retains an unknown protocol in the durable retry queue without calling the v1 resolver", async () => {
+  it("terminalizes closed and interrupted Waits once, replays a pending page, then scans only resumable work", async () => {
+    const interrupted = await seed("one"), closed = await seed("two"), waiting = await seed("z")
+    await pool!.query(`UPDATE "agent_turns" SET "status" = 'interrupted', "leaseOwnerId" = NULL, "leaseExpiresAt" = NULL,
+      "leaseStartedAt" = NULL, "completedAt" = clock_timestamp(), "updatedAt" = clock_timestamp() WHERE "id" = $1 AND "sessionId" = $2`,
+    [interrupted.turnId, interrupted.sessionId])
+    await pool!.query(`UPDATE "sub_agent_tasks" SET "status" = 'interrupted', "interruptRequestedAt" = clock_timestamp(),
+      "leaseOwner" = NULL, "leaseExpiresAt" = NULL, "completedAt" = clock_timestamp(), "updatedAt" = clock_timestamp()
+      WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3`, [interrupted.rootTaskId, interrupted.sessionId, interrupted.turnId])
+    await pool!.query(`UPDATE "agent_sessions" SET "status" = 'archived', "updatedAt" = clock_timestamp()
+      WHERE "id" = $1 AND "userId" = $2`, [closed.sessionId, closed.userId])
+
+    const firstPage = await discovery.claimPage(100)
+    expect(new Set(firstPage?.candidates.map(candidate => candidate.waitId))).toEqual(new Set([interrupted.waitId, closed.waitId, waiting.waitId]))
+    const byWaitId = new Map(firstPage!.candidates.map(candidate => [candidate.waitId, candidate]))
+    const interruptedResult = await resolveAsCandidate({ pool: pool as unknown as RootBudgetWaitPool,
+      userId: interrupted.userId, sessionId: interrupted.sessionId, waitId: interrupted.waitId, now: new Date(),
+      expectedCandidate: byWaitId.get(interrupted.waitId)! })
+    const closedResult = await resolveAsCandidate({ pool: pool as unknown as RootBudgetWaitPool,
+      userId: closed.userId, sessionId: closed.sessionId, waitId: closed.waitId, now: new Date(),
+      expectedCandidate: byWaitId.get(closed.waitId)! })
+    expect(interruptedResult).toMatchObject({ status: "interrupted", dispatched: false, outcome: { status: "interrupted" } })
+    expect(closedResult).toMatchObject({ status: "closed", dispatched: false, outcome: { status: "closed" } })
+
+    const lateChildResult = { schemaVersion: ROLE_RESULT_SCHEMA, role: "scout", status: "completed", candidates: [], evidence: [],
+      summary: "Late child completion after the parent Wait closed." }
+    await pool!.query(`UPDATE "sub_agent_tasks" SET "status" = 'completed', "attemptCount" = 1,
+      "startedAt" = clock_timestamp(), "completedAt" = clock_timestamp(), "result" = $1::jsonb, "updatedAt" = clock_timestamp()
+      WHERE "id" = $2 AND "sessionId" = $3 AND "turnId" = $4 AND "status" = 'queued'`,
+    [JSON.stringify(lateChildResult), closed.targetTaskId, closed.sessionId, closed.turnId])
+    const lateReplay = await resolveAsCandidate({ pool: pool as unknown as RootBudgetWaitPool,
+      userId: closed.userId, sessionId: closed.sessionId, waitId: closed.waitId, now: new Date(),
+      expectedCandidate: byWaitId.get(closed.waitId)! })
+    expect(lateReplay).toMatchObject({ status: "closed", dispatched: false, outcome: closedResult.outcome })
+
+    await pool!.query(`UPDATE root_wait_discovery.scan_state SET lease_expires_at = clock_timestamp() - INTERVAL '1 second' WHERE id`)
+    const restarted = postgresRootBudgetWaitDiscovery(scannerPool!, candidatePool!)
+    let replayPage: Awaited<ReturnType<typeof restarted.claimPage>> | undefined
+    const observingRestarted: RootBudgetWaitDiscovery = {
+      ...restarted,
+      async claimPage(limit) {
+        replayPage = await restarted.claimPage(limit)
+        return replayPage
+      },
+    }
+    const replayed = await reconcileRootBudgetWaits(pool as unknown as RootBudgetWaitPool,
+      { enabled: true, batchSize: 100, discovery: observingRestarted, resolve: resolveAsCandidate })
+    expect(replayPage?.status).toBe("claimed")
+    expect(replayPage?.candidates).toEqual(firstPage!.candidates)
+    expect(replayed).toMatchObject({ status: "scanned", scanned: 3, resolved: 2, dispatched: 0, failed: 0 })
+
+    const waits = await pool!.query<{ id: string; status: string; resultStatus: string; consumedAt: Date | null; suspendedAt: Date | null }>(
+      `SELECT "id", "status", "result"->>'status' AS "resultStatus", "consumedAt", "suspendedAt"
+        FROM "agent_root_budget_waits" WHERE "id" = ANY($1::text[]) ORDER BY "id"`,
+      [[interrupted.waitId, closed.waitId, waiting.waitId]])
+    expect(new Map(waits.rows.map(row => [row.id, row]))).toEqual(new Map([
+      { id: closed.waitId, status: "closed", resultStatus: "closed", consumedAt: null, suspendedAt: null },
+      { id: interrupted.waitId, status: "interrupted", resultStatus: "interrupted", consumedAt: null, suspendedAt: null },
+      { id: waiting.waitId, status: "waiting", resultStatus: null, consumedAt: null, suspendedAt: null },
+    ].map(row => [row.id, row])))
+    const steps = await pool!.query<{ id: string; status: string; errorCode: string | null }>(
+      `SELECT "id", "status", "errorCode" FROM "agent_steps" WHERE "id" = ANY($1::text[]) ORDER BY "id"`,
+      [[interrupted.stepId, closed.stepId]])
+    expect(new Map(steps.rows.map(row => [row.id, row]))).toEqual(new Map([
+      { id: closed.stepId, status: "interrupted", errorCode: "root_budget_wait_closed" },
+      { id: interrupted.stepId, status: "interrupted", errorCode: "root_budget_wait_interrupted" },
+    ].map(row => [row.id, row])))
+    const completionEvents = await pool!.query<{ idempotencyKey: string; status: string; errorCode: string }>(
+      `SELECT "idempotencyKey", "payload"->>'status' AS "status", "payload"->>'errorCode' AS "errorCode"
+        FROM "agent_events" WHERE "idempotencyKey" = ANY($1::text[]) ORDER BY "idempotencyKey"`,
+      [[`turn:${closed.turnId}:event:step-completed:${closed.stepId}`, `turn:${interrupted.turnId}:event:step-completed:${interrupted.stepId}`]])
+    expect(new Map(completionEvents.rows.map(row => [row.idempotencyKey, row]))).toEqual(new Map([
+      { idempotencyKey: `turn:${closed.turnId}:event:step-completed:${closed.stepId}`, status: "interrupted", errorCode: "root_budget_wait_closed" },
+      { idempotencyKey: `turn:${interrupted.turnId}:event:step-completed:${interrupted.stepId}`, status: "interrupted", errorCode: "root_budget_wait_interrupted" },
+    ].map(row => [row.idempotencyKey, row])))
+    const resumeEvents = await pool!.query(`SELECT "id" FROM "agent_events" WHERE "idempotencyKey" = ANY($1::text[])`,
+      [[`root-budget-wait:${closed.waitId}:resumed`, `root-budget-wait:${interrupted.waitId}:resumed`]])
+    const dispatchRows = await pool!.query(`SELECT "id" FROM "agent_outbox" WHERE "idempotencyKey" = ANY($1::text[])`,
+      [[`turn-dispatch:${closed.turnId}`, `turn-dispatch:${interrupted.turnId}`]])
+    expect(resumeEvents.rows).toEqual([])
+    expect(dispatchRows.rows).toEqual([])
+    const storedClosed = await pool!.query<{ childStatus: string }>(
+      `SELECT "result"->'tasks'->0->>'status' AS "childStatus" FROM "agent_root_budget_waits" WHERE "id" = $1`, [closed.waitId])
+    expect(storedClosed.rows).toEqual([{ childStatus: "queued" }])
+
+    const endOfCycle = await restarted.claimPage(100)
+    expect(endOfCycle).toMatchObject({ status: "empty", candidates: [] })
+    expect(await restarted.acknowledgePage(endOfCycle!.leaseToken!)).toBe(true)
+    const nextCycle = await restarted.claimPage(100)
+    expect(nextCycle?.candidates.map(candidate => candidate.waitId)).toEqual([waiting.waitId])
+    const stillWaiting = await resolveAsCandidate({ pool: pool as unknown as RootBudgetWaitPool,
+      userId: waiting.userId, sessionId: waiting.sessionId, waitId: waiting.waitId, now: new Date(),
+      expectedCandidate: nextCycle!.candidates[0] })
+    expect(stillWaiting).toMatchObject({ status: "waiting", dispatched: false, outcome: null })
+    expect(await restarted.completeCandidate(nextCycle!.leaseToken!, nextCycle!.candidates[0]!)).toBe(true)
+    expect(await restarted.acknowledgePage(nextCycle!.leaseToken!)).toBe(true)
+  })
+
+  it("keeps waiting, ready, timed-out, and scope-conflict v1 Waits eligible on fresh pages", async () => {
+    const waiting = await seed("one"), ready = await seed("two", "ready"), timedOut = await seed("z"), conflict = await seed("one")
+    for (const [fixture, status, errorCode] of [[timedOut, "timed_out", null], [conflict, "scope_conflict", "root_budget_wait_scope_changed"]] as const) {
+      const outcome = { protocol: ROOT_BUDGET_WAIT_PROTOCOL_V1, waitId: fixture.waitId, status, errorCode,
+        deadlineAt: new Date(Date.now() + 60_000).toISOString(), targetTaskIds: [fixture.targetTaskId], matchedTaskIds: [],
+        tasks: [{ taskId: fixture.targetTaskId, status: "queued", role: "scout", subtreeComplete: false,
+          pendingDescendantCount: 1, resultSummary: null, failureReason: null }] }
+      await pool!.query(`UPDATE "agent_root_budget_waits" SET "status" = $1, "errorCode" = $2, "resolvedAt" = clock_timestamp(),
+        "result" = $3::jsonb, "updatedAt" = clock_timestamp() WHERE "id" = $4`,
+      [status, errorCode, JSON.stringify(outcome), fixture.waitId])
+    }
+    const page = await discovery.claimPage(100)
+    expect(new Set(page?.candidates.map(candidate => candidate.waitId))).toEqual(new Set([waiting.waitId, ready.waitId, timedOut.waitId, conflict.waitId]))
+    expect(page?.candidates.every(candidate => candidate.delivery === "fresh" && candidate.protocolVersion === 1)).toBe(true)
+    for (const candidate of page!.candidates) expect(await discovery.completeCandidate(page!.leaseToken!, candidate)).toBe(true)
+    expect(await discovery.acknowledgePage(page!.leaseToken!)).toBe(true)
+  })
+
+  it("retains an unknown terminal protocol in the durable retry queue without calling the v1 resolver", async () => {
     const fixture = await seed("one")
     const constraint = await pool!.query<{ definition: string }>(`SELECT pg_catalog.pg_get_constraintdef(oid) AS definition
       FROM pg_catalog.pg_constraint WHERE conrelid = 'public.agent_root_budget_waits'::regclass
@@ -1120,7 +1263,9 @@ describePg("restricted Root Wait discovery on disposable PostgreSQL", () => {
     expect(constraint.rows).toHaveLength(1)
     await pool!.query(`ALTER TABLE public.agent_root_budget_waits DROP CONSTRAINT "agent_root_budget_waits_protocol_check"`)
     try {
-      await pool!.query(`UPDATE public.agent_root_budget_waits SET "protocolVersion" = 2 WHERE "id" = $1`, [fixture.waitId])
+      await pool!.query(`UPDATE public.agent_root_budget_waits SET "protocolVersion" = 2, "status" = 'closed',
+        "resolvedAt" = clock_timestamp(), "result" = jsonb_build_object('status', 'closed'), "updatedAt" = clock_timestamp()
+        WHERE "id" = $1`, [fixture.waitId])
       const resolve = vi.fn(async () => ({ waitId: fixture.waitId, status: "ready" as const, outcome: null, dispatched: false }))
       const result = await reconcileRootBudgetWaits(pool as unknown as RootBudgetWaitPool,
         { enabled: true, batchSize: 2, discovery, resolve: resolve as never })
@@ -1130,7 +1275,8 @@ describePg("restricted Root Wait discovery on disposable PostgreSQL", () => {
         `SELECT protocol_version, failure_category FROM root_wait_discovery.retry_queue WHERE wait_id = $1`, [fixture.waitId])
       expect(stored.rows).toEqual([{ protocol_version: 2, failure_category: "unsupported_protocol" }])
     } finally {
-      await pool!.query(`UPDATE public.agent_root_budget_waits SET "protocolVersion" = 1 WHERE "id" = $1`, [fixture.waitId])
+      await pool!.query(`UPDATE public.agent_root_budget_waits SET "protocolVersion" = 1, "status" = 'waiting', "resolvedAt" = NULL,
+        "result" = NULL, "matchedTaskIds" = '[]'::jsonb, "errorCode" = NULL WHERE "id" = $1`, [fixture.waitId])
       await pool!.query(`ALTER TABLE public.agent_root_budget_waits ADD CONSTRAINT "agent_root_budget_waits_protocol_check" ${constraint.rows[0]!.definition}`)
     }
     const retained = await pool!.query(`SELECT protocol_version FROM root_wait_discovery.retry_queue WHERE wait_id = $1`, [fixture.waitId])

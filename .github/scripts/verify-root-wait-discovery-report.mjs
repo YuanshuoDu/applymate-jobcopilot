@@ -15,7 +15,9 @@ export const ROOT_WAIT_DISCOVERY_CASE_TITLES = Object.freeze([
   "keeps low-key arrivals outside the frozen sequence cycle until the next rotation",
   "keeps delete rollback and recreated Wait retries bound to non-reused sequences",
   "replays a durably deferred page after an uncertain handoff acknowledgement and cleans up on success",
-  "retains an unknown protocol in the durable retry queue without calling the v1 resolver",
+  "terminalizes closed and interrupted Waits once, replays a pending page, then scans only resumable work",
+  "keeps waiting, ready, timed-out, and scope-conflict v1 Waits eligible on fresh pages",
+  "retains an unknown terminal protocol in the durable retry queue without calling the v1 resolver",
   "reports retry-capacity pressure without leaving an unacknowledgeable fresh page",
   "reserves capacity for all fresh identities in a persisted lease across scanner reclaim",
 ])
