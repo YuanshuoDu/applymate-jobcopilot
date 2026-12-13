@@ -29,7 +29,6 @@ export type BusinessReference = {
   readonly summary?: string
   readonly resource?: BusinessReferenceResource
 }
-
 export type StepContextSnapshot = {
   readonly system: readonly ContextSeedBlock[]
   readonly profile: readonly ContextSeedBlock[]
@@ -43,7 +42,6 @@ export type StepContextSnapshot = {
   /** Ephemeral recovery association; canonical snapshot codecs intentionally omit it. */
   readonly planningClarificationHistoryPair?: PlanningClarificationHistoryPair
 }
-
 export type ContextBlock = {
   readonly id: string
   readonly layer: ContextLayer
@@ -52,7 +50,6 @@ export type ContextBlock = {
   readonly source: string
   readonly content: JsonValue
 }
-
 export type StepContext = {
   readonly schemaVersion: "agent-harness.v2"
   readonly sessionId: string
@@ -68,25 +65,21 @@ export type StepContext = {
   readonly planningClarifications?: readonly TurnQuestionPlanningSummary[]
   readonly steeringMarkerControl?: StepSteeringMarkerControl
 }
-
 export type StepSteeringMarkerControl = {
   readonly activeInputIds: readonly string[]
   readonly newlyObservedInputIds: readonly string[]
   readonly newlyObservedMarkers: readonly SteeringMarkerPayload[]
 }
-
 export interface ContextOwnerFence {
   assertReferenceOwned(reference: BusinessReference, scope: TenantScope): Promise<void>
   assertAttachmentOwned(reference: Extract<InputContentPart, { type: "attachment_ref" }>, scope: TenantScope): Promise<{ attachmentId: string; filename?: string; mediaType?: string }>
 }
-
 export class ContextOwnershipError extends Error {
   constructor(readonly code: "reference_owner_mismatch" | "reference_owner_unknown" | "attachment_owner_unknown", message: string) {
     super(message)
     this.name = "ContextOwnershipError"
   }
 }
-
 const defaultOwnerFence: ContextOwnerFence = {
   async assertReferenceOwned(reference, scope) {
     if (reference.ownerId !== scope.userId) throw new ContextOwnershipError("reference_owner_mismatch", `Reference ${reference.id} is outside the tenant scope`)
@@ -100,7 +93,6 @@ const defaultOwnerFence: ContextOwnerFence = {
 export function createPgContextOwnerFence(pool: Pick<pg.Pool, "connect">): ContextOwnerFence {
   return createPgContextOwnerFenceImpl(pool, (code, message) => new ContextOwnershipError(code, message))
 }
-
 const layerOrder: readonly ContextLayer[] = ["system", "profile", "goal", "steer_history", "business", "tool_observation", "pending_input"]
 function json(value: unknown): JsonValue {
   if (value === null || typeof value === "string" || typeof value === "boolean") return value
@@ -119,17 +111,13 @@ function json(value: unknown): JsonValue {
   }
   throw new TypeError("Context content must be JSON serializable")
 }
-
 function stableJson(value: unknown): string {
   return JSON.stringify(json(value))
 }
-
 function block(layer: ContextLayer, role: ContextRole, trust: ContextTrust, source: string, blockId: string, content: unknown): ContextBlock {
   return { id: requireNonEmptyId(blockId, "block id"), layer, role, trust, source, content: json(content) }
 }
-
 function isAttachmentBlock(item: ContextBlock): boolean { return item.content !== null && typeof item.content === "object" && !Array.isArray(item.content) && "attachmentId" in item.content }
-
 function referenceContent(reference: BusinessReference): Record<string, JsonValue> {
   const result: Record<string, JsonValue> = { referenceId: reference.id, kind: reference.kind }
   if (reference.label !== undefined) result.label = reference.label
@@ -138,7 +126,6 @@ function referenceContent(reference: BusinessReference): Record<string, JsonValu
   if (reference.summary !== undefined && !["jd", "dom", "email"].includes(reference.kind)) result.summary = reference.summary
   return result
 }
-
 function referenceTrust(kind: BusinessReferenceKind): ContextTrust {
   return ["jd", "dom", "email"].includes(kind) ? "external_untrusted" : "internal_record"
 }
@@ -193,8 +180,7 @@ export class StepContextBuilder {
     const persisted = await transaction.getCheckpoint({ ...request, lease: request.lease })
     const claimed = await transaction.claimInputs({
       sessionId: request.sessionId, turnId: request.turnId, stepId: request.stepId, checkpoint: persisted,
-      mode, lease: request.lease, now: request.now ?? this.clock(), rootInputId: request.rootInputId,
-    }, analystCoverageForClaim(request, persisted))
+      mode, lease: request.lease, now: request.now ?? this.clock(), rootInputId: request.rootInputId }, analystCoverageForClaim(request, persisted))
     ensureTurnInputsImpl(claimed.inputs, request, inputId => new ContextOwnershipError("reference_owner_mismatch", `AgentInput ${inputId} is outside the tenant Turn`))
     const sequences = new Map<bigint, string>()
     for (const input of claimed.inputs) {
@@ -236,13 +222,11 @@ export class StepContextBuilder {
     if (request.rootBudgetWait) {
       const waitBlock = rootBudgetWaitContextBlock(request.rootBudgetWait)
       if (!waitBlock) throw new InputClaimStoreError("store_conflict", "Root budget wait context could not be verified")
-      blocks.push(waitBlock)
-    }
+      blocks.push(waitBlock) }
     if (request.rootTerminalResults) {
       const terminalBlock = rootTerminalResultsContextBlock(request.rootTerminalResults)
       if (!terminalBlock) throw new InputClaimStoreError("store_conflict", "Root terminal result context could not be verified")
-      blocks.push(terminalBlock)
-    }
+      blocks.push(terminalBlock) }
     for (const input of renderInputs) {
       const duplicateRootText = rootInputTextMatchesGoal(input, request.rootContextInputId ?? request.rootInputId, request.snapshot.goal?.content)
       const pending = await pendingInputBlocks(input, this.ownerFence, request.scope, block, message => new ContextOwnershipError("reference_owner_mismatch", message))
