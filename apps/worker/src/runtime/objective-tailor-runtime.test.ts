@@ -163,7 +163,7 @@ describe("createCanonicalObjectiveTailorRuntime", () => {
     deps.project.mockReturnValue(observation)
     const runtime = createCanonicalObjectiveTailorRuntime({ pool, lease, root, commandPort })
 
-    await expect(runtime.readProgress()).resolves.toEqual(observation)
+    await expect(runtime.readProgress(3)).resolves.toEqual(observation)
     expect(deps.lock).toHaveBeenCalledWith(client, readScope, true)
     expect(deps.load).toHaveBeenCalledWith(client, expect.objectContaining({ rootTaskId: "root-1" }), true)
     expect(deps.wave).toHaveBeenCalledWith({ client, lease, root, loaded: waveLoaded, allowAbsent: false })
@@ -176,22 +176,44 @@ describe("createCanonicalObjectiveTailorRuntime", () => {
     deps.load.mockResolvedValue(waveLoaded)
     deps.wave.mockResolvedValue({ status: "blocked", outcomes: [] })
     const blocked = createCanonicalObjectiveTailorRuntime({ pool, lease, root, commandPort })
-    await expect(blocked.readProgress()).resolves.toBeUndefined()
+    await expect(blocked.readProgress(3)).resolves.toBeUndefined()
     expect(deps.project).toHaveBeenCalledOnce()
     expect(deps.project).toHaveBeenCalledWith(expect.objectContaining({ result: { status: "blocked", outcomes: [] } }))
     expect(deps.project.mock.results[0]?.value).toBeUndefined()
     expect(client.query).toHaveBeenCalledWith("ROLLBACK")
 
     const noCommandPort = createCanonicalObjectiveTailorRuntime({ pool, lease, root, commandPort: undefined })
-    await expect(noCommandPort.readProgress()).resolves.toBeUndefined()
+    await expect(noCommandPort.readProgress(3)).resolves.toBeUndefined()
+  })
+
+  it("rejects a missing expected revision before opening the locked reader", async () => {
+    const connect = vi.fn(async () => client)
+    const runtime = createCanonicalObjectiveTailorRuntime({ pool: { connect } as never, lease, root, commandPort })
+    await expect(runtime.readProgress(Number.NaN)).resolves.toBeUndefined()
+    expect(connect).not.toHaveBeenCalled()
+    expect(deps.lock).not.toHaveBeenCalled()
+    expect(deps.wave).not.toHaveBeenCalled()
   })
 
   it("does not read progress when the owner or lease scope cannot be locked", async () => {
     deps.lock.mockRejectedValueOnce(new Error("task_graph_turn_fenced"))
     const runtime = createCanonicalObjectiveTailorRuntime({ pool, lease, root, commandPort })
 
-    await expect(runtime.readProgress()).resolves.toBeUndefined()
+    await expect(runtime.readProgress(3)).resolves.toBeUndefined()
     expect(deps.load).not.toHaveBeenCalled()
+    expect(deps.wave).not.toHaveBeenCalled()
+    expect(deps.project).not.toHaveBeenCalled()
+    expect(client.query).toHaveBeenCalledWith("ROLLBACK")
+    expect(client.release).toHaveBeenCalledOnce()
+  })
+
+  it("stops before slot verification when the locked graph revision has changed", async () => {
+    deps.load.mockResolvedValue({ ...waveLoaded, item: { id: "item-1", revision: 2, content: {}, createdAt: new Date(0) } })
+    const runtime = createCanonicalObjectiveTailorRuntime({ pool, lease, root, commandPort })
+
+    await expect(runtime.readProgress(3)).resolves.toBeUndefined()
+    expect(deps.lock).toHaveBeenCalledWith(client, readScope, true)
+    expect(deps.load).toHaveBeenCalledOnce()
     expect(deps.wave).not.toHaveBeenCalled()
     expect(deps.project).not.toHaveBeenCalled()
     expect(client.query).toHaveBeenCalledWith("ROLLBACK")

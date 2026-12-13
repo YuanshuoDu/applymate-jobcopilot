@@ -17,7 +17,7 @@ const EFFECTIVE_PAIRS = new Set(["initial", "correction"])
 type WaveContextReaders = Readonly<{
   catalog?: (scope: TaskGraphReadScope) => Promise<ObjectiveTailorCandidateCatalog | undefined>
   waveCatalog?: (scope: TaskGraphReadScope) => Promise<ObjectiveTailorWaveCandidateCatalog | undefined>
-  progress?: () => Promise<ObjectiveTailorWaveOutcomeObservation | undefined>
+  progress?: (expectedRevision: number) => Promise<ObjectiveTailorWaveOutcomeObservation | undefined>
 }>
 
 /** Loads only enabled Objective context readers and drops stale or unbound outcome projections. */
@@ -38,13 +38,17 @@ export async function appendObjectiveTailorWaveContextFromReaders(input: Readonl
     if (error instanceof TurnLeaseError || error instanceof TurnEngineError) throw error
   }
   if (input.readers.progress && input.expectedRevision !== undefined) {
-    const currentWave = objectiveTailorWaveSlotsFromCurrentGraph(
-      snapshot.toolObservations.find(observation => observation.id === "task-graph-current")?.content)
-    try {
-      snapshot = appendObjectiveTailorWaveOutcomeObservation(snapshot, await input.readers.progress(), input.expectedRevision,
-        currentWave?.graphRevision === input.expectedRevision ? currentWave.slots : undefined)
-    } catch (error: unknown) {
-      if (error instanceof TurnLeaseError || error instanceof TurnEngineError) throw error
+    const graphViews = snapshot.toolObservations.filter(observation => observation.id === "task-graph-current")
+    const currentWave = graphViews.length === 1
+      ? objectiveTailorWaveSlotsFromCurrentGraph(graphViews[0]?.content) : undefined
+    snapshot = appendObjectiveTailorWaveOutcomeObservation(snapshot, undefined, input.expectedRevision)
+    if (currentWave?.graphRevision === input.expectedRevision) {
+      try {
+        snapshot = appendObjectiveTailorWaveOutcomeObservation(snapshot, await input.readers.progress(input.expectedRevision),
+          input.expectedRevision, currentWave.slots)
+      } catch (error: unknown) {
+        if (error instanceof TurnLeaseError || error instanceof TurnEngineError) throw error
+      }
     }
   }
   return snapshot

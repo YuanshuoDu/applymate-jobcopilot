@@ -62,7 +62,7 @@ type Input = Readonly<{
   objectiveTailorToolVersion?: ObjectiveTailorToolVersion
   readObjectiveTailorCatalog?: (scope: TaskGraphReadScope) => Promise<ObjectiveTailorCandidateCatalog | undefined>
   readObjectiveTailorWaveCatalog?: (scope: TaskGraphReadScope) => Promise<ObjectiveTailorWaveCandidateCatalog | undefined>
-  readObjectiveTailorWaveProgress?: () => Promise<ObjectiveTailorWaveOutcomeObservation | undefined>
+  readObjectiveTailorWaveProgress?: (expectedRevision: number) => Promise<ObjectiveTailorWaveOutcomeObservation | undefined>
   discoveryPersonaMemoryEnabled?: boolean
   selectedJobMemories?: readonly SelectedJobMemoryRecord[]
   selectedJobId?: string

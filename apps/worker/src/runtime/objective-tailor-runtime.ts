@@ -39,7 +39,7 @@ const BLOCKED: Extract<TurnEngineCompletionGateResult, { ok: false }> = Object.f
 export function createCanonicalObjectiveTailorRuntime(input: Input): Readonly<{
   complete(): Promise<TurnEngineCompletionGateResult>
   finalize(client: PoolClient): Promise<TurnEngineCompletionGateResult>
-  readProgress(): Promise<ObjectiveTailorWaveOutcomeObservation | undefined>
+  readProgress(expectedRevision: number): Promise<ObjectiveTailorWaveOutcomeObservation | undefined>
   clear(): void
 }> {
   let accepted: Accepted | undefined
@@ -110,8 +110,8 @@ export function createCanonicalObjectiveTailorRuntime(input: Input): Readonly<{
     }
   }
 
-  async function readProgress(): Promise<ObjectiveTailorWaveOutcomeObservation | undefined> {
-    if (!input.commandPort) return undefined
+  async function readProgress(expectedRevision: number): Promise<ObjectiveTailorWaveOutcomeObservation | undefined> {
+    if (!input.commandPort || !Number.isSafeInteger(expectedRevision) || expectedRevision < 1) return undefined
     let client: PoolClient | undefined
     let committed = false
     try {
@@ -122,6 +122,7 @@ export function createCanonicalObjectiveTailorRuntime(input: Input): Readonly<{
       const readScope = scope()
       await lockTaskGraphScope(txClient, readScope, true)
       const loaded = await loadTaskGraph(txClient, identity(readScope), true)
+      if (loaded.item?.revision !== expectedRevision) return undefined
       if (!hasWaveMarker(loaded) || !loaded.item || !loaded.snapshot || !loaded.state
         || loaded.rootTaskId !== input.root.id || loaded.discoveryTurnEligibility !== "ordinary") return undefined
       const verified = await verifyCanonicalObjectiveTailorWaveCompletion({ client: txClient, lease: input.lease,

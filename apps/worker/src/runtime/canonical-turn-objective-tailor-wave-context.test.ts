@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest"
-import { appendObjectiveTailorWaveCandidateCatalog, appendObjectiveTailorWaveOutcomeObservation,
+import { describe, expect, it, vi } from "vitest"
+import { appendObjectiveTailorWaveCandidateCatalog, appendObjectiveTailorWaveContextFromReaders, appendObjectiveTailorWaveOutcomeObservation,
   objectiveTailorWaveSlotsFromCurrentGraph, OBJECTIVE_TAILOR_WAVE_CATALOG_OBSERVATION_ID,
   OBJECTIVE_TAILOR_WAVE_OUTCOME_OBSERVATION_ID, parseObjectiveTailorWaveOutcomeObservation } from "./canonical-turn-objective-tailor-wave-context.js"
 import { OBJECTIVE_TAILOR_WAVE_CATALOG_SCHEMA } from "./subagents/objective-tailor-candidate-v2.js"
@@ -20,9 +20,45 @@ const currentGraph = { kind: "task_graph_current", revision: 3, objectiveTailorW
   slots: [{ slotId: "tailor-1", sourceAnalystNodeKey: "analyst-source", effectivePair: "initial", initial: pair("initial") }],
 } }
 const outcome = { schemaVersion: OBJECTIVE_TAILOR_WAVE_OUTCOME_SCHEMA, graphRevision: 3,
-  slots: [{ slotId: "tailor-1", effectivePair: "initial", status: "ready" }] }
+  slots: [{ slotId: "tailor-1", effectivePair: "initial", status: "ready" }] } as const
 
 describe("Objective Tailor wave context projection", () => {
+  it("reads progress only for one valid current wave at the expected revision", async () => {
+    const graphView = (content: unknown) => ({ ...snapshot, toolObservations: [
+      ...snapshot.toolObservations, { id: "task-graph-current", content },
+      { id: OBJECTIVE_TAILOR_WAVE_OUTCOME_OBSERVATION_ID, content: { stale: true } },
+    ] })
+    const staleGraph = { ...currentGraph, revision: 2, objectiveTailorWave: {
+      ...currentGraph.objectiveTailorWave, graphRevision: 2,
+    } }
+    const invalidSnapshots = [
+      graphView({ kind: "task_graph_current", revision: 3 }),
+      { ...graphView(currentGraph), toolObservations: [...graphView(currentGraph).toolObservations,
+        { id: "task-graph-current", content: currentGraph }] },
+      graphView({ ...currentGraph, objectiveTailorWave: { ...currentGraph.objectiveTailorWave, schemaVersion: "wrong" } }),
+      graphView({ ...currentGraph, objectiveTailorWave: { ...currentGraph.objectiveTailorWave, slots: [] } }),
+      graphView({ ...currentGraph, objectiveTailorWave: { ...currentGraph.objectiveTailorWave, graphRevision: 2 } }),
+      graphView(staleGraph),
+    ]
+    const read = vi.fn(async (_expectedRevision: number) => outcome)
+    const append = (value: StepContextSnapshot) => appendObjectiveTailorWaveContextFromReaders({ snapshot: value,
+      expectedRevision: 3, readers: { progress: read }, userId: "user-1",
+      lease: { sessionId: "session-1", turnId: "turn-1", ownerId: "worker-1", leaseVersion: 1 } as never,
+      rootTaskId: "root-1", rootAttemptCount: 1 })
+
+    for (const invalid of invalidSnapshots) {
+      const projected = await append(invalid)
+      expect(read).not.toHaveBeenCalled()
+      expect(projected.toolObservations.some(item => item.id === OBJECTIVE_TAILOR_WAVE_OUTCOME_OBSERVATION_ID)).toBe(false)
+    }
+
+    const projected = await append(graphView(currentGraph))
+    expect(read).toHaveBeenCalledOnce()
+    expect(read).toHaveBeenCalledWith(3)
+    expect(projected.toolObservations.find(item => item.id === OBJECTIVE_TAILOR_WAVE_OUTCOME_OBSERVATION_ID)?.content)
+      .toEqual({ kind: "objective_tailor_wave_outcomes", ...outcome })
+  })
+
   it("replaces only the current wave catalog with the exact bounded public shape", () => {
     const projected = appendObjectiveTailorWaveCandidateCatalog(snapshot, catalog, 3)
     expect(projected.toolObservations).toEqual([

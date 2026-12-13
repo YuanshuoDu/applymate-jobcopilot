@@ -374,7 +374,7 @@ describe("canonical Turn context builder", () => {
   it("reads the bounded wave outcome only for a v2 Objective Root and binds it to the current graph slots", async () => {
     const progress = { schemaVersion: OBJECTIVE_TAILOR_WAVE_OUTCOME_SCHEMA, graphRevision: 7,
       slots: [{ slotId: "tailor-1", effectivePair: "initial", status: "needs_revision" }] } as const
-    const progressReader = vi.fn(async () => progress)
+    const progressReader = vi.fn(async (_expectedRevision: number) => progress)
     const pair = (prefix: string) => ({ writer: { taskId: `${prefix}-writer`, status: "completed", readiness: "terminal" },
       reviewer: { taskId: `${prefix}-reviewer`, status: "completed", readiness: "terminal" } })
     const currentGraph = { kind: "task_graph_current", revision: 7, objectiveTailorWave: {
@@ -403,6 +403,7 @@ describe("canonical Turn context builder", () => {
     }
     await build({ objectiveTaskGraphMode: true, selectedJobMode: false, objectiveTailorToolVersion: "2" })
     expect(progressReader).toHaveBeenCalledOnce()
+    expect(progressReader).toHaveBeenCalledWith(7)
     expect(captured?.toolObservations.find(item => item.id === OBJECTIVE_TAILOR_WAVE_OUTCOME_OBSERVATION_ID)?.content)
       .toEqual({ kind: "objective_tailor_wave_outcomes", ...progress })
     progressReader.mockClear()
