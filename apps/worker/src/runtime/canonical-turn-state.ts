@@ -190,7 +190,7 @@ export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lea
     const last = stepsResult.rows[stepsResult.rows.length - 1], persistedIntent = object(persistedInput.intent), sponsorshipCountry = resolveRootTaskSponsorshipTargetCountry(persistedInput)
     const ordinaryEnvelope = source === "user" && turn.executionMode === "canonical_task_graph"
       && [persistedInput.goal, persistedInput.clientMessageId].every(value => typeof value === "string" && value.trim().length > 0)
-      && Array.isArray(persistedInput.content) && persistedInput.content.length > 0 && sponsorshipCountry.status !== "invalid"
+      && Array.isArray(persistedInput.content) && persistedInput.content.length > 0 && (sponsorshipCountry.status === "absent" || sponsorshipCountry.status === "valid")
       && Object.keys(persistedInput).every(key => ORDINARY_OBJECTIVE_INPUT_KEYS.has(key)) && persistedIntent.kind === OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.kind && validate(TurnIntentSchema, persistedIntent)
     const ordinaryObjective = ordinaryEnvelope && rootTaskId
       ? { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId } : undefined
