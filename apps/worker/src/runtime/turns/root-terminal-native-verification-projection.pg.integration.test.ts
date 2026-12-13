@@ -14,24 +14,28 @@ import { readRootAllTerminalResultProjection } from "./turn-engine-root-terminal
 import type { PgSubagentPool, SubagentJobPayload } from "../subagents/types.js"
 
 const DATABASE_NAME = "applymate_agent_brain_ci"
+const PG_INTEGRATION_REQUIRED = process.env.AGENT_RUNTIME_PG_TEST_REQUIRED === "true"
 const RUN_REDIS_INTEGRATION = process.env.RUN_AGENT_TURN_REDIS_INTEGRATION === "1"
+const INTEGRATION_SELECTED = PG_INTEGRATION_REQUIRED || RUN_REDIS_INTEGRATION
+  || process.env.AGENT_RUNTIME_PG_TEST_URL !== undefined || process.env.AGENT_RUNTIME_PG_TEST_DISPOSABLE !== undefined
+  || process.env.AGENT_TURN_REDIS_TEST_URL !== undefined || process.env.AGENT_TURN_REDIS_TEST_DISPOSABLE !== undefined
 function disposableUrl(): string | null {
-  const required = process.env.AGENT_RUNTIME_PG_TEST_REQUIRED === "true", value = process.env.AGENT_RUNTIME_PG_TEST_URL
-  if (process.env.CI !== "true" && !required) return null
+  const value = process.env.AGENT_RUNTIME_PG_TEST_URL
+  if (!INTEGRATION_SELECTED) return null
+  if (!PG_INTEGRATION_REQUIRED) throw new Error("Root terminal native verification requires explicit disposable PostgreSQL selection")
   if (!value || process.env.AGENT_RUNTIME_PG_TEST_DISPOSABLE !== "true") {
-    if (required) throw new Error("Root terminal native verification acceptance needs the dedicated disposable CI URL")
-    return null
+    throw new Error("Root terminal native verification acceptance needs the dedicated disposable CI URL")
   }
   const url = new URL(value)
   if (url.protocol !== "postgresql:" || url.hostname !== "127.0.0.1" || url.port !== "5432" || url.username !== "postgres"
     || url.password !== "postgres" || url.pathname !== `/${DATABASE_NAME}` || url.search || url.hash) {
     throw new Error("Root terminal native verification accepts only the named loopback disposable database")
   }
+  if (process.env.DATABASE_URL !== value) throw new Error("Root terminal native verification requires the matching disposable DATABASE_URL")
   return value
 }
 function dedicatedRedisUrl(): string | null {
-  const required = process.env.CI === "true" || RUN_REDIS_INTEGRATION
-  if (!required) return null
+  if (!INTEGRATION_SELECTED) return null
   if (!RUN_REDIS_INTEGRATION || process.env.AGENT_TURN_REDIS_TEST_DISPOSABLE !== "true") {
     throw new Error("Root terminal native verification queue needs the explicitly disposable Redis service")
   }
