@@ -5,13 +5,14 @@ import { readFinalExecutionFailureOutcomes } from "./task-graph-final-failure-ou
 import { reduceTaskGraphFollowUpSuggestions, type TaskGraphFollowUpSuggestion } from "./task-graph-follow-up-suggestions.js"
 import { renderSelectedJobBatchFinalOutcome } from "./selected-job-batch-final-outcome.js"
 import { renderTaskGraphFinalOutcomeLines } from "./task-graph-final-response-outcomes.js"
-import { renderSponsorshipFinalAnswer } from "./sponsorship-final-answer-contract.js"
+import { parseSponsorshipFinalAnswerBinding, renderSponsorshipFinalAnswer } from "./sponsorship-final-answer-contract.js"
 import { sponsorshipCountryName } from "./sponsorship-review-packet.js"
 
 const MAX_RESPONSE_BYTES = 4_096
 const MAX_ARTIFACT_ROWS = TASK_GRAPH_LIMITS.maxPersistedNodes * 102
 const SAFE_IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}(?![\s\S])/
 const LIMITATION = "These are structured task reports, not independent verification. Prepared materials do not confirm that an application was submitted or received by an employer."
+const TASK_DETAILS_OMITTED = "Additional task details omitted to keep this response within limits."
 const REPORTED_STATUSES = ["completed", "partial"] as const
 const REVIEW_STATUSES = ["passed", "needs_revision", "rejected", "stale"] as const
 
@@ -27,8 +28,10 @@ export function buildGroundedTaskGraphFinalResponse(binding: TaskGraphFinalSumma
   const prepare = prepareRows(summary)
   const artifacts = artifactRows(summary.artifactReferences)
   const reviews = reviewRows(summary.reviewOutcomes)
-  const sponsorshipLines = binding.sponsorshipFinalAnswer === undefined ? []
-    : renderSponsorshipFinalAnswer(binding.sponsorshipFinalAnswer, sponsorshipCountryName)
+  const sponsorship = binding.sponsorshipFinalAnswer === undefined ? undefined
+    : parseSponsorshipFinalAnswerBinding(binding.sponsorshipFinalAnswer)
+  if (binding.sponsorshipFinalAnswer !== undefined && !sponsorship) return `Task-reported results are unavailable. ${LIMITATION}`
+  const sponsorshipLines = sponsorship ? renderSponsorshipFinalAnswer(sponsorship, sponsorshipCountryName) : []
   if (sponsorshipLines === null) return `Task-reported results are unavailable. ${LIMITATION}`
   const lines = ["Task-reported results:"]
   lines.push(...renderSelectedJobBatchFinalOutcome(binding))
@@ -37,7 +40,9 @@ export function buildGroundedTaskGraphFinalResponse(binding: TaskGraphFinalSumma
   lines.push(countLine("Preparation outcomes", summary.counts?.prepareJobs, prepare?.total ?? null, ["job outcome record", "job outcome records"]))
   lines.push(countLine("Artifact references", summary.counts?.artifactReferences, artifacts, ["artifact reference", "artifact references"]))
   lines.push(countLine("Reviewer outcomes", summary.counts?.reviewOutcomes, reviews, ["review outcome", "review outcomes"]))
+  const sponsorshipStart = lines.length
   lines.push(...sponsorshipLines)
+  const sponsorshipEnd = lines.length
   const prepareDetail = prepareBreakdown(summary.counts?.prepareJobs, prepare)
   if (prepareDetail) lines.push(prepareDetail)
   const reviewDetail = reviewBreakdown(summary.counts?.reviewOutcomes, summary.reviewOutcomes, reviews)
@@ -45,7 +50,10 @@ export function buildGroundedTaskGraphFinalResponse(binding: TaskGraphFinalSumma
   lines.push(artifactDetail(summary.counts?.artifactReferences, artifacts))
   lines.push(...renderTaskGraphFinalOutcomeLines(summary.taskOutcomes, readResolvedRepairTaskIds(binding), readFinalExecutionFailureOutcomes(binding)))
   lines.push(LIMITATION)
-  return appendTaskGraphFollowUpSuggestions(boundLines(lines), reduceTaskGraphFollowUpSuggestions(binding))
+  const factual = sponsorship
+    ? boundSponsorshipLines(lines, sponsorshipStart, sponsorshipEnd, sponsorship.outcomes.length)
+    : boundLines(lines)
+  return appendTaskGraphFollowUpSuggestions(factual, reduceTaskGraphFollowUpSuggestions(binding))
 }
 
 function countLine(label: string, value: unknown, observed: number | null, units: readonly [string, string]): string {
@@ -174,11 +182,41 @@ function boundLines(lines: readonly string[]): string {
   const footer = lines[lines.length - 1] ?? LIMITATION
   const selected = [lines[0] ?? "Task-reported results:"]
   for (const line of lines.slice(1, -1)) {
-    const candidate = [...selected, line, "Additional task details omitted to keep this response within limits.", footer].join("\n")
+    const candidate = [...selected, line, TASK_DETAILS_OMITTED, footer].join("\n")
     if (new TextEncoder().encode(candidate).byteLength > MAX_RESPONSE_BYTES) break
     selected.push(line)
   }
-  return [...selected, "Additional task details omitted to keep this response within limits.", footer].join("\n")
+  return [...selected, TASK_DETAILS_OMITTED, footer].join("\n")
+}
+
+function boundSponsorshipLines(lines: readonly string[], start: number, end: number, assessmentCount: number): string {
+  const full = lines.join("\n")
+  if (new TextEncoder().encode(full).byteLength <= MAX_RESPONSE_BYTES) return full
+  const before = lines.slice(0, start), rendered = lines.slice(start, end)
+  const details = lines.slice(end, -1), footer = lines[lines.length - 1] ?? LIMITATION
+  if (assessmentCount === 0) {
+    for (let keptDetails = details.length; keptDetails >= 0; keptDetails -= 1) {
+      const omittedDetails = keptDetails < details.length ? [TASK_DETAILS_OMITTED] : []
+      const candidate = [...before, ...rendered, ...details.slice(0, keptDetails), ...omittedDetails, footer].join("\n")
+      if (new TextEncoder().encode(candidate).byteLength <= MAX_RESPONSE_BYTES) return candidate
+    }
+  } else {
+    for (let keptAssessments = assessmentCount; keptAssessments >= 0; keptAssessments -= 1) {
+      const omittedCount = assessmentCount - keptAssessments
+      const assessmentNotice = omittedCount
+        ? [`Sponsorship assessments omitted: ${omittedCount} of ${assessmentCount} due to the 4,096-byte response limit.`] : []
+      for (let keptDetails = details.length; keptDetails >= 0; keptDetails -= 1) {
+        const omittedDetails = keptDetails < details.length ? [TASK_DETAILS_OMITTED] : []
+        const candidate = [...before, ...rendered.slice(0, keptAssessments), ...assessmentNotice,
+          ...details.slice(0, keptDetails), ...omittedDetails, footer].join("\n")
+        if (new TextEncoder().encode(candidate).byteLength <= MAX_RESPONSE_BYTES) return candidate
+      }
+    }
+  }
+  const fallback = assessmentCount > 0
+    ? `Sponsorship assessments omitted: ${assessmentCount} of ${assessmentCount} due to the 4,096-byte response limit.`
+    : rendered[0] ?? "Sponsorship availability is unknown."
+  return [lines[0] ?? "Task-reported results:", fallback, TASK_DETAILS_OMITTED, footer].join("\n")
 }
 
 const SUGGESTION_HEADER = "Suggested next steps (optional):"
