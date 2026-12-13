@@ -47,7 +47,7 @@ export async function ensureQueuedTurnDispatches(
       AND dispatch."idempotencyKey" = 'turn-dispatch:' || turn."id"
      WHERE turn."status" = 'queued' AND turn."leaseOwnerId" IS NULL
        AND (turn."source" <> 'automation' OR turn."executionMode" = 'canonical_task_graph')
-       AND (dispatch."id" IS NULL OR dispatch."publishedAt" IS NOT NULL)
+       AND (dispatch."id" IS NULL OR (dispatch."publishedAt" IS NOT NULL AND dispatch."lastError" IS NULL))
      ORDER BY turn."createdAt" ASC, turn."id" ASC
      LIMIT $2 FOR UPDATE OF turn, session SKIP LOCKED`,
     [TURN_DISPATCH_TOPIC, limit],
@@ -113,11 +113,12 @@ async function rearmMissingPublishedDispatch(
 
     const result = await client.query(
       `UPDATE "agent_outbox" AS dispatch
-       SET "payload" = $1::jsonb, "publishedAt" = NULL, "lastError" = NULL,
+       SET "payload" = $1::jsonb, "publishedAt" = NULL,
            "attemptCount" = dispatch."attemptCount" + 1
        WHERE dispatch."id" = $2 AND dispatch."topic" = $3
          AND dispatch."aggregateId" = $4 AND dispatch."idempotencyKey" = $5
          AND dispatch."attemptCount" = $6 AND dispatch."publishedAt" = $7::timestamptz
+         AND dispatch."lastError" IS NULL
          AND EXISTS (
            SELECT turn."id" FROM "agent_turns" AS turn
            JOIN "agent_sessions" AS session ON session."id" = turn."sessionId"

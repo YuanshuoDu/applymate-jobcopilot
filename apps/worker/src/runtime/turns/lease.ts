@@ -3,6 +3,7 @@ import type pg from "pg"
 import { RUNNABLE_SESSION, assertSessionWorkAdmission, isSessionPauseRequestedError } from "../session-gate.js"
 import { ClaimSessionUnavailable, lockClaimSession } from "./lease-claim-session.js"
 import { LeaseUnavailable, transaction, withOpenLease } from "./lease-transaction.js"
+import { acknowledgePendingTurnDispatch, lockCurrentTurnDispatch } from "./turn-dispatch-generation.js"
 export { releaseTurnLease } from "./lease-release.js"
 
 /** Normal owner window. A scanner reclaims the Turn after this expires. */
@@ -62,6 +63,28 @@ export async function claimTurnLease(
   now = new Date(),
   leaseMs = TURN_LEASE_WINDOW_MS,
 ): Promise<TurnLease> {
+  return claimTurnLeaseInternal(pool, payload, now, leaseMs, null)
+}
+
+/** Claims only when this Bull job still names the current durable dispatch. */
+export async function claimTurnLeaseForDispatch(
+  pool: LeasePool,
+  payload: TurnJobPayload,
+  generation: number,
+  now = new Date(),
+  leaseMs = TURN_LEASE_WINDOW_MS,
+): Promise<TurnLease> {
+  if (!Number.isSafeInteger(generation) || generation < 0) throw new TypeError("Invalid Turn dispatch generation")
+  return claimTurnLeaseInternal(pool, payload, now, leaseMs, generation)
+}
+
+async function claimTurnLeaseInternal(
+  pool: LeasePool,
+  payload: TurnJobPayload,
+  now: Date,
+  leaseMs: number,
+  generation: number | null,
+): Promise<TurnLease> {
   validateWindow(leaseMs)
   if (!parseTurnJobPayload(payload)) throw new TypeError("Invalid Turn lease payload")
   try {
@@ -71,6 +94,8 @@ export async function claimTurnLease(
         await client.query("SELECT set_config('app.user_id', $1, true)", [userId])
         await assertSessionWorkAdmission(client, { userId, sessionId: payload.sessionId, turnId: payload.turnId })
       }
+      const dispatch = generation === null ? null : await lockCurrentTurnDispatch(client, payload, generation)
+      if (generation !== null && !dispatch) throw new TurnLeaseError("lease_not_available", "Turn dispatch is no longer current")
       const result = await client.query<LeaseRow>(
       `UPDATE "agent_turns"
        SET "status" = 'in_progress',
@@ -96,6 +121,9 @@ export async function claimTurnLease(
       )
       const row = result.rows[0]
       if (!row) throw new TurnLeaseError("lease_not_available", "Turn is no longer available for execution")
+      if (dispatch?.publishedAt === null && !await acknowledgePendingTurnDispatch(client, payload, dispatch)) {
+        throw new TurnLeaseError("lease_not_available", "Turn dispatch acknowledgement was not committed")
+      }
       return lease(row)
     })
   } catch (error: unknown) {

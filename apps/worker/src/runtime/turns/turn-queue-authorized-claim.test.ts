@@ -14,7 +14,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 const leaseMocks = vi.hoisted(() => ({ claim: vi.fn(), release: vi.fn() }))
 vi.mock("./lease.js", async importOriginal => {
   const actual = await importOriginal<typeof import("./lease.js")>()
-  return { ...actual, claimTurnLease: leaseMocks.claim, releaseTurnLease: leaseMocks.release }
+  return { ...actual, claimTurnLeaseForDispatch: leaseMocks.claim, releaseTurnLease: leaseMocks.release }
 })
 
 import { claimAuthorizedTurnJob } from "./turn-queue-authorized-claim.js"
@@ -84,7 +84,7 @@ describe("authorized Turn lease claim", () => {
     const fake = fakePool()
     const payload: TurnJobPayload = { turnId, sessionId, ownerId }
     const result = await claimAuthorizedTurnJob({
-      pool: fake.pool, payload, attemptsMade: 0, now: () => now, leaseMs: 60_000, verifier,
+      pool: fake.pool, payload, dispatchGeneration: 0, attemptsMade: 0, now: () => now, leaseMs: 60_000, verifier,
     })
     expect(result).toEqual({ status: "dead_lettered", reasonCode: "schema_invalid_payload" })
     expect(leaseMocks.claim).not.toHaveBeenCalled()
@@ -100,7 +100,7 @@ describe("authorized Turn lease claim", () => {
       webOwnerAuthority: signedToken({ issuedAtMs: now.getTime() - 60_000, expiresAtMs: now.getTime() }),
     }
     const result = await claimAuthorizedTurnJob({
-      pool: fake.pool, payload, attemptsMade: 0, now: () => now, leaseMs: 60_000, verifier,
+      pool: fake.pool, payload, dispatchGeneration: 0, attemptsMade: 0, now: () => now, leaseMs: 60_000, verifier,
     })
     expect(result).toEqual({ status: "dead_lettered", reasonCode: "schema_invalid_payload" })
     expect(leaseMocks.claim).not.toHaveBeenCalled()
@@ -111,10 +111,10 @@ describe("authorized Turn lease claim", () => {
     const fake = fakePool()
     const payload: TurnJobPayload = { turnId, sessionId, ownerId, webOwnerAuthority: signedToken() }
     const result = await claimAuthorizedTurnJob({
-      pool: fake.pool, payload, attemptsMade: 0, now: () => now, leaseMs: 60_000, verifier,
+      pool: fake.pool, payload, dispatchGeneration: 0, attemptsMade: 0, now: () => now, leaseMs: 60_000, verifier,
     })
     expect(result).toBe(lease)
-    expect(leaseMocks.claim).toHaveBeenCalledWith(fake.pool, payload, now, 60_000)
+    expect(leaseMocks.claim).toHaveBeenCalledWith(fake.pool, payload, 0, now, 60_000)
     expect(fake.statements.some(({ sql, params }) => sql.includes('"leaseVersion" = $5') && params?.[4] === 4)).toBe(true)
     expect(leaseMocks.release).not.toHaveBeenCalled()
   })
@@ -123,7 +123,7 @@ describe("authorized Turn lease claim", () => {
     const fake = fakePool({ ...leaseRow, leaseVersion: 5 })
     const payload: TurnJobPayload = { turnId, sessionId, ownerId, webOwnerAuthority: signedToken() }
     const result = await claimAuthorizedTurnJob({
-      pool: fake.pool, payload, attemptsMade: 0, now: () => now, leaseMs: 60_000, verifier,
+      pool: fake.pool, payload, dispatchGeneration: 0, attemptsMade: 0, now: () => now, leaseMs: 60_000, verifier,
     })
     expect(result).toEqual({ status: "dead_lettered", reasonCode: "schema_invalid_payload" })
     expect(leaseMocks.claim).toHaveBeenCalledOnce()
@@ -137,7 +137,7 @@ describe("authorized Turn lease claim", () => {
       new TurnLeaseError("lease_not_available", "Turn is no longer available for execution"),
     )
     const results = await Promise.allSettled([1, 2].map(() => claimAuthorizedTurnJob({
-      pool: fake.pool, payload, attemptsMade: 0, now: () => now, leaseMs: 60_000, verifier,
+      pool: fake.pool, payload, dispatchGeneration: 0, attemptsMade: 0, now: () => now, leaseMs: 60_000, verifier,
     })))
     expect(results.filter(result => result.status === "fulfilled")).toHaveLength(1)
     expect(results.filter(result => result.status === "rejected")).toHaveLength(1)
