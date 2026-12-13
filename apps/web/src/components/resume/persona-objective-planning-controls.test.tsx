@@ -38,6 +38,8 @@ describe('objective planning consent controls', () => {
     const loading = renderToStaticMarkup(<PersonaObjectivePlanningControls refreshKey={0} />)
     expect(loading).toContain('aria-busy="true"')
     expect(loading).toContain('Loading current confirmed facts')
+    expect(loading).toContain('sent to your configured AI model provider')
+    expect(loading).toContain('An existing Session with no snapshot yet uses your then-current consent')
     expect(loading).toContain('Revoking affects only snapshots captured later')
   })
 

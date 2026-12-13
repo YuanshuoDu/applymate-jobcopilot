@@ -12,6 +12,8 @@ export type ObjectivePlanningInstructionSource = Readonly<{ inputId: string; sou
   delivery: "steer" | "follow_up"; text: string; acceptedSequence: string; createdAt: string }>
 type InputRow = Readonly<{ id: string; sessionId: string; userId: string; targetTurnId: string | null; clientMessageId: string
   delivery: string; status: string; content: unknown; acceptedSequence: bigint; cancelledAt: Date | null; createdAt: Date }>
+type RootRow = Readonly<{ id: string; sessionId: string; turnId: string; rootTaskId: string; parentTaskId: string | null
+  path: string; depth: number; role: string; taskType: string }>
 type EventRow = Readonly<{ id: string; sessionId: string; turnId: string; itemId: string | null; taskId: string | null
   type: string; actor: string; correlationId: string; causationId: string | null; idempotencyKey: string; sequence: bigint; payload: unknown }>
 type ItemRow = Readonly<{ id: string; sessionId: string; turnId: string; taskId: string | null; stepId: string | null
@@ -44,15 +46,20 @@ function dispositionMatches(delivery: string, value: unknown): boolean {
     : delivery === "follow_up" && (value === "queued_follow_up" || value === "started")
 }
 function eventKey(row: InputRow): string { return `${row.sessionId}\u0000${commandEventKey(row.clientMessageId)}` }
-function sourceFromRows(input: InputRow, turn: unknown, event: EventRow | undefined, item: ItemRow | undefined,
+function sourceFromRows(input: InputRow, turn: unknown, root: unknown, event: EventRow | undefined, item: ItemRow | undefined,
   historical: boolean): ObjectivePlanningInstructionSource | null {
-  const text = inputText(input.content), turnRow = exactRecord(turn, ["id", "sessionId", "userId", "source", "executionMode"])
+  const text = inputText(input.content), turnRow = exactRecord(turn, ["id", "sessionId", "userId", "source", "executionMode", "rootTaskId"])
+  const rootRow = exactRecord(root, ["id", "sessionId", "turnId", "rootTaskId", "parentTaskId", "path", "depth", "role", "taskType"])
+  const rootId = turnRow?.rootTaskId
   if (!text || !id(input.id) || !UUID.test(input.id) || !input.targetTurnId || !id(input.clientMessageId)
     || !["steer", "follow_up"].includes(input.delivery) || input.userId === "" || !SOURCE_STATUSES.includes(input.status)
       && !(historical && input.status === "cancelled") || input.cancelledAt !== null && !historical
     || typeof input.acceptedSequence !== "bigint" || input.acceptedSequence <= BigInt(0) || !turnRow
     || turnRow.id !== input.targetTurnId || turnRow.sessionId !== input.sessionId || turnRow.userId !== input.userId
-    || turnRow.source !== "user" || turnRow.executionMode !== "canonical_task_graph" || !event || !item) return null
+    || turnRow.source !== "user" || turnRow.executionMode !== "canonical_task_graph" || !id(rootId)
+    || !rootRow || rootRow.id !== rootId || rootRow.sessionId !== input.sessionId || rootRow.turnId !== input.targetTurnId
+    || rootRow.rootTaskId !== rootId || rootRow.parentTaskId !== null || rootRow.path !== `/${rootId}` || rootRow.depth !== 0
+    || rootRow.role !== "orchestrator" || rootRow.taskType !== "root" || !event || !item) return null
   const payload = exactRecord(event.payload, ["clientMessageId", "delivery", "disposition", "inputId", "source"])
   const itemContent = exactRecord(item.content, ["clientMessageId", "disposition", "parts", "source"])
   const inputRef = payload?.inputId === input.id || payload?.inputId === redactSensitiveText(input.id)
@@ -73,7 +80,12 @@ function sourceFromRows(input: InputRow, turn: unknown, event: EventRow | undefi
 async function verifiedSources(tx: Client, userId: string, rows: readonly InputRow[], historicalIds: ReadonlySet<string>): Promise<Map<string, ObjectivePlanningInstructionSource>> {
   if (!rows.length) return new Map()
   const turns = await tx.agentTurn.findMany({ where: { userId, id: { in: [...new Set(rows.map(row => row.targetTurnId).filter((value): value is string => !!value))] } },
-    select: { id: true, sessionId: true, userId: true, source: true, executionMode: true } })
+    select: { id: true, sessionId: true, userId: true, source: true, executionMode: true, rootTaskId: true } })
+  const rootTargets = turns.flatMap(turn => typeof turn.rootTaskId === "string" && id(turn.rootTaskId)
+    ? [{ id: turn.rootTaskId, sessionId: turn.sessionId, turnId: turn.id }] : [])
+  const roots = rootTargets.length ? await tx.subAgentTask.findMany({ where: { OR: rootTargets },
+    select: { id: true, sessionId: true, turnId: true, rootTaskId: true, parentTaskId: true,
+      path: true, depth: true, role: true, taskType: true } }) as unknown as RootRow[] : []
   const events = await tx.agentEvent.findMany({ where: { OR: rows.map(row => ({ sessionId: row.sessionId, idempotencyKey: commandEventKey(row.clientMessageId) })) },
     select: { id: true, sessionId: true, turnId: true, itemId: true, taskId: true, type: true, actor: true, correlationId: true,
       causationId: true, idempotencyKey: true, sequence: true, payload: true } }) as unknown as EventRow[]
@@ -81,6 +93,8 @@ async function verifiedSources(tx: Client, userId: string, rows: readonly InputR
   const items = await tx.agentItem.findMany({ where: { id: { in: [...new Set(itemIds)] } }, select: { id: true, sessionId: true, turnId: true,
     taskId: true, stepId: true, type: true, status: true, phase: true, revision: true, content: true } }) as unknown as ItemRow[]
   const turnMap = new Map(turns.map(row => [row.id, row])), itemMap = new Map(items.map(row => [row.id, row]))
+  const rootMap = new Map<string, RootRow | null>()
+  for (const row of roots) rootMap.set(row.id, rootMap.has(row.id) ? null : row)
   const eventMap = new Map<string, EventRow | null>()
   for (const row of events) {
     const key = `${row.sessionId}\u0000${row.idempotencyKey}`
@@ -89,7 +103,8 @@ async function verifiedSources(tx: Client, userId: string, rows: readonly InputR
   const result = new Map<string, ObjectivePlanningInstructionSource>()
   for (const row of rows) {
     const event = eventMap.get(eventKey(row))
-    const source = sourceFromRows(row, row.targetTurnId ? turnMap.get(row.targetTurnId) : null, event ?? undefined,
+    const turn = row.targetTurnId ? turnMap.get(row.targetTurnId) : null
+    const source = sourceFromRows(row, turn, turn?.rootTaskId ? rootMap.get(turn.rootTaskId) : null, event ?? undefined,
       event?.itemId ? itemMap.get(event.itemId) : undefined, historicalIds.has(row.id))
     if (source) result.set(row.id, source)
   }

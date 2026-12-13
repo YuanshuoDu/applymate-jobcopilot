@@ -133,8 +133,8 @@ describe("Web-to-Worker snapshot writer build handoff", () => {
   it.skipIf(!workerWriterBuilt)("loads the compiled Worker writer through the Web Vitest module graph", async () => {
     const load = workerWriterModules[workerWriterPattern]
     expect(load).toBeTypeOf("function")
-    const module = await load!() as { loadOrCreateObjectivePlanningPersonaSnapshot?: unknown }
-    expect(module.loadOrCreateObjectivePlanningPersonaSnapshot).toBeTypeOf("function")
+    const workerExports = await load!() as { loadOrCreateObjectivePlanningPersonaSnapshot?: unknown }
+    expect(workerExports.loadOrCreateObjectivePlanningPersonaSnapshot).toBeTypeOf("function")
   }, 30_000)
 })
 
