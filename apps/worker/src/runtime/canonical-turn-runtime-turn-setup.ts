@@ -78,7 +78,8 @@ export async function prepareCanonicalTurnSetup(input: {
   readonly batchCompletionGate?: typeof import("./canonical-selected-job-batch-runtime.js").createCanonicalSelectedJobBatchRuntime
 }): Promise<CanonicalTurnSetupResult> {
   const { pool, lease, signal, now, options, manager, rootTasks, executionProjection, sessionProjection } = input
-  const durableWaitPort = createPgDurableWaitPort(pool)
+  const durableWaitPort = createPgDurableWaitPort(pool, options.durableWaitCreateCapability
+    ? { ...options.durableWaitCreateCapability, lease } : undefined)
   const state = await (options.stateLoader?.(pool, lease, now(), { consumeWaitOutcomes: input.consumeWaitOutcomes, durableWaitControlReader: durableWaitPort })
     ?? loadCanonicalTurnState(pool, lease, now(), { consumeWaitOutcomes: input.consumeWaitOutcomes, durableWaitControlReader: durableWaitPort }))
   const objectiveTaskGraphMode = state.intent?.kind === OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.kind

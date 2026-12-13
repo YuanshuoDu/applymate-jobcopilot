@@ -59,14 +59,14 @@ export function matchesCompletedFillLedgerScope(
   } catch { return false }
 }
 
-function values(input: CompletedFillLedgerIdentity): readonly unknown[] {
+function values(input: CompletedFillLedgerIdentity): unknown[] {
   const s = input.scope
   return [input.ledgerId, input.generation, s.userId, s.sessionId, s.fillTurnId, input.sourceTurnId,
     s.applicationTaskId, s.jobId, s.approvalId, s.workerTaskId, s.executionId, s.constraintHash,
     input.artifactHash, input.dispatchKey, input.queueLeaseHash]
 }
 
-function dispatchValues(input: CompletedFillDispatchIdentity): readonly unknown[] {
+function dispatchValues(input: CompletedFillDispatchIdentity): unknown[] {
   const s = input.scope
   return [input.ledgerId, input.generation, s.userId, s.sessionId, s.fillTurnId, input.sourceTurnId,
     s.applicationTaskId, s.jobId, s.approvalId, s.workerTaskId, s.constraintHash, input.artifactHash,

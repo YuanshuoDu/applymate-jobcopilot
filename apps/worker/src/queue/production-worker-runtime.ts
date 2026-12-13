@@ -6,6 +6,7 @@ import type { ProductionChildRuntimeOptions } from "../runtime/subagents/product
 import type { SubagentExecutor } from "./subagent-queue.js"
 import { createPostBootstrapStartupFence } from "./post-bootstrap-startup.js"
 import { startReviewedFillHandoffOutboxPublisher } from "./reviewed-fill-handoff-outbox.js"
+import { assertDurableWaitCreatePools, createDurableWaitCreatePool, resolveDurableWaitCreateConfig } from "../runtime/subagents/durable-wait-create-config.js"
 import type {
   ProductionAgentRuntimeStartupOptions,
   ProductionWorkerBootstrap,
@@ -51,14 +52,28 @@ export async function startProductionWorkerRuntime(
 
   const startPublisher = dependencies.startReviewedFillHandoffOutboxPublisher ?? startReviewedFillHandoffOutboxPublisher
   let wrappedBootstrap: ProductionWorkerBootstrap | undefined
+  let durableWaitCreatePool: pg.Pool | undefined
+  let durableWaitCreateKey: Uint8Array | undefined
+  let durableWaitCreatePoolClosed = false
+  const closeDurableWaitCreatePool = async () => {
+    if (!durableWaitCreatePool || durableWaitCreatePoolClosed) return
+    durableWaitCreatePoolClosed = true
+    try { await durableWaitCreatePool.end() } finally { durableWaitCreateKey?.fill(0) }
+  }
   const wrap = (bootstrap: ProductionWorkerBootstrap): ProductionWorkerBootstrap => {
     const publisher = startPublisher(pool)
-    const close = createPostBootstrapStartupFence(() => [() => publisher.close(), () => bootstrap.close()])
+    const close = createPostBootstrapStartupFence(() => [() => publisher.close(), () => bootstrap.close(), closeDurableWaitCreatePool])
     wrappedBootstrap = { ...bootstrap, close: () => close.close() }
     input.onBootstrapReady?.(wrappedBootstrap)
     return wrappedBootstrap
   }
   try {
+    const waitCreateConfig = resolveDurableWaitCreateConfig()
+    if (waitCreateConfig) {
+      durableWaitCreatePool = createDurableWaitCreatePool(waitCreateConfig)
+      durableWaitCreateKey = waitCreateConfig.key
+      await assertDurableWaitCreatePools({ workerPool: pool, capabilityPool: durableWaitCreatePool })
+    }
     const bootstrap = await dependencies.startProductionAgentRuntime({
       pool,
       createRuntime: async () => {
@@ -66,6 +81,8 @@ export async function startProductionWorkerRuntime(
           workerId: input.workerId,
           authorizeUsage: dependencies.createWorkerUsageAuthorizer(),
           productionFlags,
+          ...(durableWaitCreatePool && durableWaitCreateKey
+            ? { durableWaitCreateCapability: { pool: durableWaitCreatePool, key: durableWaitCreateKey } } : {}),
           executionProjection: dependencies.createCanonicalExecutionProjection(pool),
           sessionProjection: dependencies.createCanonicalSessionProjection(pool),
         })
@@ -86,6 +103,7 @@ export async function startProductionWorkerRuntime(
     return wrappedBootstrap ?? wrap(bootstrap)
   } catch (error: unknown) {
     await wrappedBootstrap?.close().catch(() => undefined)
+    await closeDurableWaitCreatePool().catch(() => undefined)
     throw error
   }
 }

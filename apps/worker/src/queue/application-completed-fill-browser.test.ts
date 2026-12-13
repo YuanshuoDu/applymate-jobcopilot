@@ -35,7 +35,7 @@ async function fixture() {
   const binding = await claimCompletedFillSubmission({ connect: async () => client } as unknown as Pool, scope, target, () => true)
   const state = { approvedTurnScope: scope, submissionClaimed: true, flow: "greenhouse", stopController: new AbortController(),
     turnStopped: false, queueCatchStarted: false, submissionFenceUnavailable: false, submissionRequestStarted: false,
-    submissionAcknowledgementUncertain: false, submissionCandidateSeen: false, submissionFenceTimer: null,
+    submissionAcknowledgementUncertain: false, submissionCandidateSeen: false, submissionFenceTimer: null as ReturnType<typeof setTimeout> | null,
     submissionRouteState: { work: null as null | Promise<void>, cleanup: null as null | (() => Promise<void>) }, armedSubmissionIntent: null as null | typeof destination,
     submissionPageCloseConfirmed: false, submissionContextCloseConfirmed: false }
   const context = { state, submissionIdentity: identity, validSubmitPayload: true, workerTaskId, executionId: "execution",

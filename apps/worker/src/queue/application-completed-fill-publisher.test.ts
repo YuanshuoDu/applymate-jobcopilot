@@ -194,7 +194,7 @@ describe("private completed Fill outbox publisher", () => {
     expect(f.events.indexOf("add")).toBeLessThan(f.events.indexOf("acknowledge"))
     expect(f.client.release).toHaveBeenCalledOnce()
     expect(f.pool.query).toHaveBeenCalledWith(expect.stringContaining("completed_fill_execution_private_source_page_v1"), [null, 25])
-    expect(f.pool.query.mock.calls[0]?.[0]).not.toContain('FROM "agent_outbox"')
+    expect(vi.mocked(f.pool.query).mock.calls[0]?.[0]).not.toContain('FROM "agent_outbox"')
     expect(f.client.query).toHaveBeenCalledWith(expect.stringContaining("completed_fill_execution_private_source_lock_v1"), [f.row.id, identity.userId])
     expect(f.client.query.mock.calls.find(([sql]) => sql.includes("private_source_lock_v1"))?.[0]).not.toContain('FROM "agent_outbox"')
   })

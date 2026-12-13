@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest"
 import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT } from "@jobcopilot/agent-protocol"
 
 const setupMocks = vi.hoisted(() => ({
-  prepareBatch: vi.fn(), failBatch: vi.fn(), graph: vi.fn(), registerPlanning: vi.fn(), ensure: vi.fn(),
+  prepareBatch: vi.fn(), failBatch: vi.fn(), graph: vi.fn(), registerPlanning: vi.fn(), ensure: vi.fn(), waitPort: vi.fn(() => ({})),
 }))
 vi.mock("./canonical-selected-job-batch-setup.js", () => ({
   canonicalSelectedJobBatchRuntimeAvailable: () => true,
@@ -17,7 +17,7 @@ vi.mock("./canonical-turn-coordination.js", () => ({ createCanonicalTurnCoordina
 vi.mock("./policy/canonical-policy.js", () => ({ createCanonicalPolicy: () => ({}) }))
 vi.mock("./context/root-task-objective.js", () => ({ resolveRootTaskVerificationRequirements: () => ({ status: "none" }) }))
 vi.mock("./canonical-turn-config.js", () => ({ capabilities: () => [] }))
-vi.mock("./subagents/durable-wait-store.js", () => ({ createPgDurableWaitPort: () => ({}) }))
+vi.mock("./subagents/durable-wait-store.js", () => ({ createPgDurableWaitPort: setupMocks.waitPort }))
 vi.mock("./tools/coordination-executor-support.js", () => ({ toolSafeDurableWaitPort: (value: unknown) => value }))
 vi.mock("./mailbox/store.js", () => ({ PgCoordinationStore: class {} }))
 vi.mock("./turns/canonical-runtime-tool-recovery.js", () => ({
@@ -163,6 +163,16 @@ function setupInput(state = setupState(), batchGate?: () => unknown, commandPort
 }
 
 describe("canonical batch production setup", () => {
+  it("binds the private Wait capability to the actual claimed TurnLease in the setup closure", async () => {
+    setupMocks.prepareBatch.mockResolvedValue(batchReady)
+    const setup = setupInput()
+    const capabilityPool = {} as never, key = new Uint8Array(32).fill(9)
+    const options = setup.options as unknown as { durableWaitCreateCapability?: { pool: never; key: Uint8Array } }
+    options.durableWaitCreateCapability = { pool: capabilityPool, key }
+    await prepareCanonicalTurnSetup(setup as never)
+    expect(setupMocks.waitPort).toHaveBeenCalledWith(setup.pool, { pool: capabilityPool, key, lease: owner })
+  })
+
   it("uses only verified slot templates, planner constraints, and the restricted Root surface", async () => {
     setupMocks.prepareBatch.mockResolvedValue(batchReady)
     setupMocks.graph.mockRejectedValue(new Error("batch must not use generic TaskGraph setup"))
