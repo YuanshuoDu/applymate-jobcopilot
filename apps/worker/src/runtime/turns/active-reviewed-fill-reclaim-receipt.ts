@@ -11,6 +11,19 @@ export { activeReviewedFillReclaimKeyPrefix } from "./lease.js"
 
 export const ACTIVE_REVIEWED_FILL_RECLAIM_SCHEMA = "agent-harness.v2.active-reviewed-fill-reclaim.v1" as const
 export const ACTIVE_REVIEWED_FILL_RECLAIM_TOPIC = "agent.reviewed-fill.active-reclaim.v1" as const
+export class ActiveReviewedFillReclaimReceiptWriteError extends Error {
+  readonly candidateLocalReceiptWriteFailure = true
+
+  constructor(message: string) {
+    super(message)
+    this.name = "ActiveReviewedFillReclaimReceiptWriteError"
+  }
+}
+export function isActiveReviewedFillReclaimReceiptWriteError(error: unknown): error is ActiveReviewedFillReclaimReceiptWriteError {
+  return typeof error === "object" && error !== null && "name" in error
+    && error.name === "ActiveReviewedFillReclaimReceiptWriteError"
+    && "candidateLocalReceiptWriteFailure" in error && error.candidateLocalReceiptWriteFailure === true
+}
 const BODY_KEYS = ["schemaVersion","generationEventId","sourceTurnId","rootTaskId","rootAttemptCount","rootLeaseOwnerId","rootLeaseExpiresAt",
   "fillerTaskId","fillerAttemptCount","userId","sessionId","turnId","fillTurnId","applicationTaskId","jobId","workerTaskId",
   "approvalId","constraintHash","reservationId","artifactHash","consumedAt","executionId","startEventId","turnOwnerId",
@@ -94,11 +107,17 @@ export async function recordActiveReviewedFillReclaimReceipt(client: PoolClient,
   if (!priorDispatch) return false
   const receipt = makeReceipt(candidate, row, started, effectiveExpiry, rootExpiry!, priorDispatch, now.toISOString())
   const identity = rowIdentity(receipt)
-  const inserted = await client.query<{ id: string }>(`INSERT INTO "agent_outbox" ("id","topic","aggregateId","idempotencyKey","payload")
-    VALUES ($1,$2,$3,$4,$5::jsonb) ON CONFLICT ("idempotencyKey") DO NOTHING RETURNING "id"`,
-  [identity.id, ACTIVE_REVIEWED_FILL_RECLAIM_TOPIC, receipt.sessionId, identity.idempotencyKey, JSON.stringify(receipt)])
+  let inserted
+  try {
+    inserted = await client.query<{ id: string }>(`INSERT INTO "agent_outbox" ("id","topic","aggregateId","idempotencyKey","payload")
+      VALUES ($1,$2,$3,$4,$5::jsonb) ON CONFLICT ("idempotencyKey") DO NOTHING RETURNING "id"`,
+    [identity.id, ACTIVE_REVIEWED_FILL_RECLAIM_TOPIC, receipt.sessionId, identity.idempotencyKey, JSON.stringify(receipt)])
+  } catch (error) {
+    if (!isCandidateLocalReceiptWriteFailure(error)) throw error
+    throw new ActiveReviewedFillReclaimReceiptWriteError("active_reviewed_fill_reclaim_receipt_write_failed")
+  }
   if (inserted.rowCount !== 1 || inserted.rows.length !== 1 || inserted.rows[0]?.id !== identity.id) {
-    throw new Error("active_reviewed_fill_reclaim_receipt_unconfirmed")
+    throw new ActiveReviewedFillReclaimReceiptWriteError("active_reviewed_fill_reclaim_receipt_unconfirmed")
   }
   return true
 }
@@ -210,6 +229,11 @@ function record(v:unknown):Record<string,unknown>|null {
   try { return typeof v==="object"&&v!==null&&!Array.isArray(v)&&Object.getPrototypeOf(v)===Object.prototype?v as Record<string,unknown>:null } catch { return null }
 }
 function validId(v:unknown):v is string{return typeof v==="string"&&!!v.trim()&&v===v.trim()&&v.length<=512&&!/[\u0000-\u001f\u007f]/.test(v)}
+function isCandidateLocalReceiptWriteFailure(error: unknown): error is Error & { code: string } {
+  if (!(error instanceof Error) || !("code" in error)) return false
+  const code = error.code
+  return typeof code === "string" && (/^23[A-Z0-9]{3}$/.test(code) || code === "P0001")
+}
 function positive(v:unknown):v is number{return Number.isSafeInteger(v)&&Number(v)>0}
 function nonnegative(v:unknown):v is number{return Number.isSafeInteger(v)&&Number(v)>=0}
 function validDate(v:unknown):v is Date{return v instanceof Date&&Number.isFinite(v.getTime())}

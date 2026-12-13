@@ -68,6 +68,7 @@ function client(overrides: {
   appRows?: unknown[]; generationRows?: unknown[]; root?: Record<string, unknown> | null; fillerRows?: unknown[]
   stopped?: boolean; paused?: boolean; prior?: unknown[]; dispatchRows?: unknown[]; inserted?: boolean
   dependencyReceiptRows?: unknown[]; dependencyWaitRows?: unknown[]; dependencyFillerRows?: unknown[]; priorAppUserId?: string | null
+  insertError?: Error
 } = {}) {
   const calls: Array<{ sql: string; values?: unknown[] }> = []
   let insertedPayload: unknown
@@ -89,6 +90,7 @@ function client(overrides: {
     if (sql.startsWith('SELECT 1 FROM "agent_outbox"')) return { rows: overrides.prior ?? [], rowCount: (overrides.prior ?? []).length }
     if (sql.includes('"publishedAt","lastError"') && sql.includes('FROM "agent_outbox"')) return { rows: overrides.dispatchRows ?? [priorDispatch], rowCount: (overrides.dispatchRows ?? [priorDispatch]).length }
     if (sql.startsWith('INSERT INTO "agent_outbox"')) {
+      if (overrides.insertError) throw overrides.insertError
       if (overrides.inserted === false) return { rows: [], rowCount: 0 }
       insertedPayload = JSON.parse(String(values?.[4])) as unknown
       return { rows: [{ id: values?.[0] }], rowCount: 1 }
@@ -231,7 +233,28 @@ describe("active reviewed Fill reclaim receipt", () => {
 
   it("rolls back the caller transaction when an exact eligible receipt cannot be inserted", async () => {
     const fake = client({ inserted: false })
-    await expect(recordActiveReviewedFillReclaimReceipt(fake.client, owner, now)).rejects.toThrow("active_reviewed_fill_reclaim_receipt_unconfirmed")
+    await expect(recordActiveReviewedFillReclaimReceipt(fake.client, owner, now)).rejects.toMatchObject({
+      name: "ActiveReviewedFillReclaimReceiptWriteError", message: "active_reviewed_fill_reclaim_receipt_unconfirmed",
+    })
+  })
+
+  it("types only candidate-local database receipt INSERT failures", async () => {
+    const insertFailure = Object.assign(new Error("synthetic candidate-local receipt failure"), { code: "P0001" })
+    const fake = client({ insertError: insertFailure })
+    await expect(recordActiveReviewedFillReclaimReceipt(fake.client, owner, now)).rejects.toMatchObject({
+      name: "ActiveReviewedFillReclaimReceiptWriteError", message: "active_reviewed_fill_reclaim_receipt_write_failed",
+    })
+  })
+
+  it.each([
+    ["missing schema", "42P01"],
+    ["missing privilege", "42501"],
+    ["connection loss", "08006"],
+    ["query cancellation", "57014"],
+  ])("preserves a receipt INSERT %s as an infrastructure failure", async (_label, code) => {
+    const insertFailure = Object.assign(new Error("database operation failed"), { code })
+    const fake = client({ insertError: insertFailure })
+    await expect(recordActiveReviewedFillReclaimReceipt(fake.client, owner, now)).rejects.toBe(insertFailure)
   })
 
   it("reads only one exact versioned private row", async () => {
