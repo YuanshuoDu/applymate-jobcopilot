@@ -21,6 +21,7 @@ import { ROLE_RESULT_SCHEMA, validateRoleResult } from "./subagents/role-results
 import { DISCOVERY_ATTEMPT_HEALTH_SCHEMA_VERSION } from "./subagents/child-discovery-attempt.js"
 import { captureDiscoveryQueryCriteria, createDiscoveryQueryFootprint } from "./subagents/child-discovery-query-footprint.js"
 import { discoveryPersonaContextBlocks } from "./context/discovery-persona-context-blocks.js"
+import { objectivePlanningPersonaContextBlocks } from "./context/objective-planning-persona-memory.js"
 import { projectSelectedJobMemory, type SelectedJobMemoryNode } from "./context/selected-job-memory.js"
 import type { ValidatedSelectedJobHistoryOutcome } from "./context/selected-job-history.js"
 import type { ValidatedRootTaskHistoryOutcome } from "./context/root-task-history.js"
@@ -47,6 +48,7 @@ type RootHistoryAuthorizedWork = (client: pg.PoolClient, authorization: RootTask
   historyReadAllowed: boolean, searchFootprintReadAllowed?: boolean) => Promise<unknown>
 
 const discoveryPersona = vi.hoisted(() => ({ load: vi.fn() }))
+const objectivePersona = vi.hoisted(() => ({ load: vi.fn() }))
 const retrySteering = vi.hoisted(() => ({ read: vi.fn() }))
 const rootHistoryHarness = vi.hoisted(() => ({
   createTransaction: vi.fn(), authorize: vi.fn(), readSteer: vi.fn(), readFence: vi.fn(), snapshot: vi.fn(), searchSnapshot: vi.fn(),
@@ -55,6 +57,7 @@ const rootHistoryHarness = vi.hoisted(() => ({
   loadSnapshot: false, loadSearchSnapshot: false, loadedOutcomes: [] as unknown[], loadedSearchFootprints: undefined as unknown,
 }))
 vi.mock("./context/discovery-persona-facts-pg.js", () => ({ loadOrCreateDiscoveryPersonaSnapshot: discoveryPersona.load }))
+vi.mock("./context/objective-planning-persona-memory-pg.js", () => ({ loadOrCreateObjectivePlanningPersonaSnapshot: objectivePersona.load }))
 vi.mock("./context/input-claim-store.js", async () => ({
   ...(await vi.importActual<typeof import("./context/input-claim-store.js")>("./context/input-claim-store.js")),
   createPgInputClaimTransaction: rootHistoryHarness.createTransaction,
@@ -78,6 +81,10 @@ vi.mock("./context/root-task-history-objective-snapshot.js", () => ({
 
 beforeEach(() => {
   vi.clearAllMocks()
+  objectivePersona.load.mockResolvedValue({ kind: "accepted", projection: { schemaVersion: "applymate.objective-planning-persona-projection.v1",
+    purpose: "objective_planning", facts: [{ factId: "objective-fact-1", key: "target_location", label: "Target location",
+      category: "preferences", source: "manual", value: "PRIVATE_OBJECTIVE_STEP_CONTEXT_SENTINEL",
+      normalizedValue: "private_objective_step_context_sentinel", updatedAt: "2026-10-24T12:00:00.000Z" }] } })
   retrySteering.read.mockResolvedValue(undefined)
   rootHistoryHarness.consentEnabled = true
   rootHistoryHarness.searchFootprintReadAllowed = false
@@ -427,6 +434,60 @@ describe("canonical Turn context builder", () => {
     expect(context.blocks.slice(-2)).toEqual(discoveryPersonaContextBlocks(projection))
     expect(context.canonicalJson).toContain("PRIVATE_EPHEMERAL_FACT_SENTINEL")
     expect(context.canonicalJson).not.toBe("base-context-json")
+  })
+
+  it("adds objective-planning facts only to ephemeral StepContext, never to its input snapshot", async () => {
+    let baseSnapshot: StepContextRequest["snapshot"] | undefined
+    const snapshot: StepContextRequest["snapshot"] = { system: [], profile: [], steerHistory: [], businessRefs: [], toolObservations: [] }
+    const baseBuilder = { build: vi.fn(async (request: StepContextRequest): Promise<StepContext> => {
+      baseSnapshot = request.snapshot
+      return { schemaVersion: "agent-harness.v2", sessionId: request.sessionId, turnId: request.turnId, stepId: request.stepId,
+        inputThroughSequence: 0n, consumedInputIds: [], blocks: [{ id: "goal", layer: "goal", role: "data",
+          trust: "external_untrusted", source: "turn_goal", content: "Current goal takes priority" }, { id: "steer", layer: "pending_input",
+          role: "data", trust: "external_untrusted", source: "user_input", content: "Current accepted steer" }], canonicalJson: "base" }
+    }) }
+    const builder = createCanonicalTurnContextBuilder({
+      pool: { connect: async () => { throw new Error("mocked objective memory avoids database access") } } as unknown as Pick<pg.Pool, "connect">,
+      store: store([]), baseBuilder, scope, lease, rootTaskId: "root-objective", rootAttemptCount: 2,
+      planningEnabled: true, selectedJobMode: false, objectiveTaskGraphMode: true, objectivePlanningPersonaMemoryEnabled: true,
+      turnInput: { intent: { kind: "objective_task_graph_execution", version: 1 } },
+      rootTaskHistoryDirectReader: { load: async () => [] }, currentRootBudgetReader: async () => unavailableBudget,
+    })
+
+    const context = await builder.build({ scope, sessionId: lease.sessionId, turnId: lease.turnId, stepId: "objective-step", snapshot })
+
+    expect(objectivePersona.load).toHaveBeenCalledWith(expect.anything(), { scope, lease, rootTaskId: "root-objective",
+      rootAttemptCount: 2, stepId: "objective-step" })
+    expect(JSON.stringify(baseSnapshot)).not.toContain("PRIVATE_OBJECTIVE_STEP_CONTEXT_SENTINEL")
+    expect(JSON.stringify(snapshot)).not.toContain("PRIVATE_OBJECTIVE_STEP_CONTEXT_SENTINEL")
+    const objectiveBlocks = objectivePlanningPersonaContextBlocks({ schemaVersion: "applymate.objective-planning-persona-projection.v1",
+      purpose: "objective_planning", facts: [{ factId: "objective-fact-1", key: "target_location", label: "Target location",
+        category: "preferences", source: "manual", value: "PRIVATE_OBJECTIVE_STEP_CONTEXT_SENTINEL",
+        normalizedValue: "private_objective_step_context_sentinel", updatedAt: "2026-10-24T12:00:00.000Z" }] })
+    expect(context.blocks.map(block => block.id)).toEqual(["goal", ...objectiveBlocks.map(block => block.id), "steer"])
+    expect(context.blocks[1]).toMatchObject({ layer: "system", trust: "system" })
+    expect(context.blocks[2]).toMatchObject({ layer: "business", trust: "external_untrusted" })
+    expect(context.canonicalJson).toContain("PRIVATE_OBJECTIVE_STEP_CONTEXT_SENTINEL")
+  })
+
+  it("keeps objective memory disabled for builders outside the canonical ordinary Objective mode", async () => {
+    const baseBuilder = { build: vi.fn(async (request: StepContextRequest): Promise<StepContext> => ({
+      schemaVersion: "agent-harness.v2", sessionId: request.sessionId, turnId: request.turnId, stepId: request.stepId,
+      inputThroughSequence: 0n, consumedInputIds: [], blocks: [], canonicalJson: "{}",
+    })) }
+    const build = async (overrides: Partial<Parameters<typeof createCanonicalTurnContextBuilder>[0]>) => {
+      const builder = createCanonicalTurnContextBuilder({ pool: { connect: vi.fn() } as unknown as Pick<pg.Pool, "connect">,
+        store: store([]), baseBuilder, scope, lease, rootTaskId: "root-objective", rootAttemptCount: 2,
+        planningEnabled: true, selectedJobMode: false, objectiveTaskGraphMode: true, objectivePlanningPersonaMemoryEnabled: true,
+        rootTaskHistoryDirectReader: { load: async () => [] }, currentRootBudgetReader: async () => unavailableBudget,
+        ...(overrides.selectedJobMode ? { selectedJobDirectHistoryReader: { load: async () => [] } } : {}), ...overrides })
+      await builder.build({ scope, sessionId: lease.sessionId, turnId: lease.turnId, stepId: "ineligible-step",
+        snapshot: { system: [], profile: [], steerHistory: [], businessRefs: [], toolObservations: [] } })
+    }
+    await build({ objectivePlanningPersonaMemoryEnabled: false })
+    await build({ selectedJobMode: true })
+    await build({ objectiveTaskGraphMode: false })
+    expect(objectivePersona.load).not.toHaveBeenCalled()
   })
 
   it("preflights each unique replay Step without building generic context", async () => {

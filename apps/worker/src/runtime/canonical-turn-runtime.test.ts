@@ -27,9 +27,25 @@ const discoveryPersonaMemory = vi.hoisted(() => {
       ? { kind: "accepted" as const, estimatedTokens: compaction.estimatedTokens }
       : compaction.kind === "absent" ? { kind: "absent" as const } : { kind: "overflow" as const }) }
 })
+const objectivePersonaMemory = vi.hoisted(() => {
+  const state: { kind: "accepted" | "overflow" } = { kind: "accepted" }
+  const compaction: { kind: "accepted" | "absent" | "overflow"; estimatedTokens: number } = { kind: "accepted", estimatedTokens: 83 }
+  const projection = { schemaVersion: "applymate.objective-planning-persona-projection.v1" as const, purpose: "objective_planning" as const,
+    facts: [{ factId: "objective-fact-1", key: "target_location", label: "Target location", category: "preferences", source: "manual",
+      value: "PRIVATE_OBJECTIVE_REQUEST_SENTINEL", normalizedValue: "private_objective_request_sentinel", updatedAt: "2026-10-24T12:00:00.000Z" }] }
+  return { state, compaction, projection,
+    load: vi.fn(async () => state.kind === "accepted" ? { kind: "accepted" as const, projection }
+      : { kind: "overflow" as const, reason: "byte_limit" as const, observedFactCount: 1, canonicalUtf8Bytes: 9000 }),
+    read: vi.fn(async () => compaction.kind === "accepted" ? { kind: "accepted" as const, estimatedTokens: compaction.estimatedTokens }
+      : compaction.kind === "absent" ? { kind: "absent" as const } : { kind: "overflow" as const }) }
+})
 vi.mock("./context/discovery-persona-facts-pg.js", () => ({
   loadOrCreateDiscoveryPersonaSnapshot: discoveryPersonaMemory.load,
   readDiscoveryPersonaSnapshotForCompaction: discoveryPersonaMemory.read,
+}))
+vi.mock("./context/objective-planning-persona-memory-pg.js", () => ({
+  loadOrCreateObjectivePlanningPersonaSnapshot: objectivePersonaMemory.load,
+  readObjectivePlanningPersonaSnapshotForCompaction: objectivePersonaMemory.read,
 }))
 vi.mock("./context/root-task-history-direct-store.js", () => ({ createPgDirectRootTaskHistoryStore: () => rootTaskHistory }))
 beforeEach(() => {
@@ -42,6 +58,13 @@ beforeEach(() => {
   discoveryPersonaMemory.compaction.estimatedTokens = 137
   discoveryPersonaMemory.load.mockClear()
   discoveryPersonaMemory.read.mockClear()
+  objectivePersonaMemory.state.kind = "accepted"
+  objectivePersonaMemory.compaction.kind = "accepted"
+  objectivePersonaMemory.compaction.estimatedTokens = 83
+  objectivePersonaMemory.projection.facts[0]!.value = "PRIVATE_OBJECTIVE_REQUEST_SENTINEL"
+  objectivePersonaMemory.projection.facts[0]!.normalizedValue = "private_objective_request_sentinel"
+  objectivePersonaMemory.load.mockClear()
+  objectivePersonaMemory.read.mockClear()
 })
 afterEach(() => { vi.unstubAllEnvs(); vi.restoreAllMocks() })
 
@@ -76,6 +99,7 @@ import { loadCanonicalTurnState } from "./canonical-turn-state.js"
 import { priorConversation } from "./canonical-steering-markers.js"
 import { projectSelectedJobMemory, type SelectedJobMemoryNode } from "./context/selected-job-memory.js"
 import { discoveryPersonaContextBlocks, estimateMaximumDiscoveryPersonaContextTokens } from "./context/discovery-persona-context-blocks.js"
+import { objectivePlanningPersonaContextBlocks, estimateMaximumObjectivePlanningPersonaContextTokens } from "./context/objective-planning-persona-memory.js"
 import type { ValidatedSelectedJobHistoryOutcome } from "./context/selected-job-history.js"
 import { TurnEngine } from "./turns/turn-engine.js"
 import { createCoordinationTools, createWorkerToolRuntime, InMemoryToolLifecycleSink, ToolLifecycle, ToolRegistry, ToolRouter, type CoordinationStore, type CoordinationTaskView, type DurableWaitPort } from "./tools/index.js"
@@ -692,22 +716,21 @@ async function taskGraphRootSurface(
   emitToolCall = true,
   scheduledAutomation = false,
   objectiveProgressOrBoundaryOptions?: Readonly<{
-    graph: TaskGraphCurrentState
-    templates: Readonly<Record<string, TaskGraphTaskTemplate>>
-  }> | Readonly<{
+    graph?: TaskGraphCurrentState
+    templates?: Readonly<Record<string, TaskGraphTaskTemplate>>
     enabled?: boolean
     runner?: NonNullable<CanonicalTurnRuntimeOptions["turnBoundaryCompactionRunner"]>
     stateLoader?: NonNullable<CanonicalTurnRuntimeOptions["stateLoader"]>
     modelRuntimeFactory?: NonNullable<CanonicalTurnRuntimeOptions["modelRuntimeFactory"]>
+    turnEngineStoreFactory?: NonNullable<CanonicalTurnRuntimeOptions["turnEngineStoreFactory"]>
   }>,
   requestCapture?: HarnessModelRequest[],
   objectiveTaskGraphMode = false,
   objectiveTaskGraphUnavailable?: "coordination" | "child" | "wait",
 ) {
-  const objectiveProgressFixture = objectiveProgressOrBoundaryOptions && "graph" in objectiveProgressOrBoundaryOptions
-    ? objectiveProgressOrBoundaryOptions : undefined
-  const boundaryOptions = objectiveProgressOrBoundaryOptions && "graph" in objectiveProgressOrBoundaryOptions
-    ? {} : objectiveProgressOrBoundaryOptions ?? {}
+  const objectiveProgressFixture = objectiveProgressOrBoundaryOptions?.graph && objectiveProgressOrBoundaryOptions.templates
+    ? { graph: objectiveProgressOrBoundaryOptions.graph, templates: objectiveProgressOrBoundaryOptions.templates } : undefined
+  const boundaryOptions = objectiveProgressOrBoundaryOptions ?? {}
   const requests: HarnessModelRequest[] = []
   const events: RuntimeEvent[] = []
   const contexts: StepContext[] = []
@@ -776,7 +799,7 @@ async function taskGraphRootSurface(
         resume: { nextOrdinal: 1, stepCount: 1, toolCallCount: 1, inputThroughSequence: 0n, consumedInputIds: [], usage: { inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 } },
       } : {}),
     })),
-    rootTaskStore: roots as never, turnEngineStoreFactory: (_pool, guard) => { terminalGuard = guard; return store(events) },
+    rootTaskStore: roots as never, turnEngineStoreFactory: boundaryOptions.turnEngineStoreFactory ?? ((_pool, guard) => { terminalGuard = guard; return store(events) }),
     contextBuilderFactory: ({ scope }) => {
       const builder = objectiveProgressFixture ? new StepContextBuilder({
         scope,
@@ -3664,6 +3687,81 @@ describe("createCanonicalTurnRuntime", () => {
       expect(missing.requests).toEqual([])
       expect(missing.route).not.toHaveBeenCalled()
     }
+  })
+
+  it("loads separately authorized Persona facts into the first ordinary Objective request and reserves their budget", async () => {
+    const intent = { kind: "objective_task_graph_execution" as const, version: 1 as const }
+    const stateLoader = vi.fn(async () => state({ source: "user", ordinaryObjectiveContextBinding: true,
+      contextSnapshotPinned: false, intent, turnInput: { goal: "Find roles", intent } }))
+    const runner = vi.fn(async () => ({ status: "skipped" as const }))
+    const captured: HarnessModelRequest[] = []
+    const result = await taskGraphRootSurface(false, false, "agent.spawn", "agent.interrupt", false, undefined, true, false, false,
+      { graph: { revision: 1, nodes: [] }, templates: TASK_GRAPH_TEMPLATES, enabled: true, runner, stateLoader }, captured, true)
+    const request = captured[0]
+    expect(request).toBeDefined()
+    expect(objectivePersonaMemory.load).toHaveBeenCalledOnce()
+    expect(objectivePersonaMemory.load).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+      scope: { userId: "user-1" }, lease, rootTaskId: "root-1", rootAttemptCount: 1, stepId: expect.any(String),
+    }))
+    expect(objectivePersonaMemory.read).toHaveBeenCalledOnce()
+    expect(objectivePersonaMemory.read).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+      scope: { userId: "user-1" }, lease, rootTaskId: "root-1", rootAttemptCount: 1,
+    }))
+    expect(runner).toHaveBeenCalledWith(expect.objectContaining({ additionalInputTokens: 83 }))
+    const requestText = JSON.stringify(request?.messages)
+    const [policyBlock, factsBlock] = objectivePlanningPersonaContextBlocks(objectivePersonaMemory.projection)
+    expect(requestText).toContain(policyBlock.content)
+    expect(requestText).toContain("objective_planning_persona_facts")
+    expect(requestText).toContain("PRIVATE_OBJECTIVE_REQUEST_SENTINEL")
+    expect(requestText.indexOf("PRIVATE_OBJECTIVE_REQUEST_SENTINEL")).toBeGreaterThan(requestText.indexOf("Current goal and accepted user steering take priority"))
+    expect(requestText.indexOf("PRIVATE_OBJECTIVE_REQUEST_SENTINEL")).toBeLessThan(requestText.indexOf("[harness context layer=pending_input"))
+    expect(result.route).not.toHaveBeenCalled()
+  })
+
+  it("counts full objective memory at per-request admission when compaction is pinned off", async () => {
+    const intent = { kind: "objective_task_graph_execution" as const, version: 1 as const }
+    let providerCalls = 0
+    const providerFetch: HarnessFetch = async () => { providerCalls += 1; return new Response("unexpected_provider_call", { status: 500 }) }
+    const admissions: Array<{ estimatedInputTokens: number; contextWindowTokens: number; withinWindow: boolean }> = []
+    const modelRuntimeFactory: NonNullable<CanonicalTurnRuntimeOptions["modelRuntimeFactory"]> = async () => {
+      const runtime = createHarnessModelRuntime({ primary: { provider: "minimax", model: "MiniMax-M3", apiKey: "fixture-only-key" },
+        allowEnvironmentFallbacks: false, fetch: providerFetch, onRequestAdmission: diagnostic => {
+          if (diagnostic.status === "known" && typeof diagnostic.estimatedInputTokens === "number"
+            && typeof diagnostic.contextWindowTokens === "number" && typeof diagnostic.withinWindow === "boolean") {
+            admissions.push({ estimatedInputTokens: diagnostic.estimatedInputTokens, contextWindowTokens: diagnostic.contextWindowTokens, withinWindow: diagnostic.withinWindow })
+          }
+        } })
+      const route = runtime.registry.list()[0]
+      if (!route) throw new Error("fixture_harness_route_missing")
+      runtime.registry.unregister(route.id)
+      runtime.registry.register({ ...route, profile: { ...route.profile, maxContextTokens: 64, maxOutputTokens: 32, defaultMaxOutputTokens: 16 } })
+      return runtime
+    }
+    const stateLoader = async () => state({ source: "user", ordinaryObjectiveContextBinding: true,
+      contextSnapshotPinned: true, intent, turnInput: { goal: "Find roles", intent } })
+    const turnEngineStoreFactory: NonNullable<CanonicalTurnRuntimeOptions["turnEngineStoreFactory"]> = () => ({
+      ...store(), recordProviderResultUnknown: async input => ({ status: "provider_result_unknown", errorCode: "provider_result_unknown",
+        receiptEventId: "provider-result-unknown", contextDigest: input.contextDigest, events: [] as never }),
+    } as never)
+    const run = async (value: string) => {
+      objectivePersonaMemory.projection.facts[0]!.value = value
+      objectivePersonaMemory.projection.facts[0]!.normalizedValue = value.toLowerCase()
+      return taskGraphRootSurface(false, false, "agent.spawn", "agent.interrupt", false, undefined, true, false, false,
+        { graph: { revision: 1, nodes: [] }, templates: TASK_GRAPH_TEMPLATES, enabled: true,
+          runner: vi.fn(async () => ({ status: "compacted" as const })), stateLoader, modelRuntimeFactory, turnEngineStoreFactory }, undefined, true)
+    }
+    const short = await run("Dublin")
+    const long = await run("x".repeat(3000))
+
+    expect(objectivePersonaMemory.read).not.toHaveBeenCalled()
+    expect(admissions).toHaveLength(2)
+    expect(admissions[0]).toMatchObject({ contextWindowTokens: 64, withinWindow: false })
+    expect(admissions[1]).toMatchObject({ contextWindowTokens: 64, withinWindow: false })
+    expect(admissions[1]!.estimatedInputTokens).toBeGreaterThan(admissions[0]!.estimatedInputTokens)
+    expect(providerCalls).toBe(0)
+    expect(short.result).toMatchObject({ status: "failed" })
+    expect(long.result).toMatchObject({ status: "failed" })
+    expect(long.events.some(event => JSON.stringify(event.payload).includes("x".repeat(80)))).toBe(false)
   })
 
   it("injects the complete frozen Persona projection into the first native discovery request only in the eligible mode", async () => {
