@@ -1,0 +1,593 @@
+import { randomUUID } from "node:crypto"
+import { createRequire } from "node:module"
+import { Pool } from "pg"
+import { Redis } from "ioredis"
+import { describe, expect, it, vi } from "vitest"
+import type { HarnessModelRequest, ModelAdapter } from "@jobcopilot/agent-model"
+import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT } from "@jobcopilot/agent-protocol"
+import type { ProductionAgentFlags } from "../production-agent-flags.js"
+import type { ProductionWorkerBootstrap } from "../../queue/production-bootstrap.js"
+import { TASK_GRAPH_TEMPLATES } from "./task-graph-templates.js"
+import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION } from "../planning/task-graph-verification.js"
+import { ROLE_RESULT_SCHEMA } from "./role-results.js"
+import { taskGraphItemId } from "./task-graph-snapshot.js"
+
+const PG_URL = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci"
+const REDIS_URL = "redis://127.0.0.1:6379/15"
+const objective = "Find and analyze one current software engineering role in Dublin"
+const scoutVerification = { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "scout",
+  criteria: [{ id: "candidate-count", check: { kind: "candidate_count_gte", minimum: 1 } }] } as const
+const analystVerification = { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "analyst",
+  criteria: [
+    { id: "finding-count", check: { kind: "finding_count_gte", minimum: 1 } },
+    { id: "findings-from-scout", check: { kind: "findings_from_scout_dependency", dependencyNodeKey: "independent-scout" } },
+  ] } as const
+const profile = {
+  provider: "fixture", model: "fixture-model", nativeTools: true, structuredOutput: true, streaming: true,
+  continuationCursor: false, supportsParallelTools: false, supportsStreamingToolArgs: false,
+  supportsReasoningSummary: false, supportsResponseContinuation: false, supportsProviderConversation: false,
+  supportsBackgroundResponse: false, maxContextTokens: null, maxOutputTokens: 192, costClass: "low" as const,
+}
+const databaseUrl = process.env.AGENT_RUNTIME_PG_TEST_URL
+const redisUrl = process.env.AGENT_TURN_REDIS_TEST_URL
+if (process.env.AGENT_RUNTIME_PG_TEST_REQUIRED === "true" && (!databaseUrl || !redisUrl)) {
+  throw new Error("Independent-wave acceptance requires disposable PostgreSQL and Redis")
+}
+if (process.env.CI === "true" && (databaseUrl !== PG_URL || process.env.DATABASE_URL !== PG_URL
+  || redisUrl !== REDIS_URL || process.env.REDIS_URL !== REDIS_URL
+  || process.env.AGENT_RUNTIME_PG_TEST_DISPOSABLE !== "true" || process.env.AGENT_TURN_REDIS_TEST_DISPOSABLE !== "true"
+  || process.env.AGENT_TURN_REDIS_TEST_REQUIRED !== "true" || process.env.RUN_AGENT_TURN_REDIS_INTEGRATION !== "1")) {
+  throw new Error("Independent-wave acceptance rejected non-disposable service configuration")
+}
+const describeWithServices = process.env.CI === "true" && databaseUrl === PG_URL && redisUrl === REDIS_URL ? describe : describe.skip
+const webRequire = createRequire(new URL("../../../../web/package.json", import.meta.url))
+
+type Row = Record<string, unknown>
+type Started = Readonly<{ turnId: string; disposition: string }>
+type ObjectiveStartService = Readonly<{ start(command: Readonly<{
+  sessionId: string; userId: string; clientMessageId: string; source: "user"; objective: string
+  content: readonly { type: "text"; text: string }[]
+  verificationRequirements: Readonly<{ schemaVersion: "agent-harness.v2.objective-requirements.v1"; requirements: readonly unknown[] }>
+}>): Promise<Started> }>
+type PrismaHandle = Readonly<{ $disconnect(): Promise<void> }>
+
+function record(value: unknown): Row | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null
+  try { const prototype = Object.getPrototypeOf(value); return prototype === Object.prototype || prototype === null ? value as Row : null }
+  catch { return null }
+}
+function latestPair(request: HarnessModelRequest, callId: string): Readonly<{ name: string; input: unknown; result: unknown; isError: boolean }> | null {
+  let use: { name: string; input: unknown } | undefined
+  let result: { content: string; isError: boolean } | undefined
+  for (const message of request.messages) for (const part of message.content) {
+    if (message.role === "assistant" && part.type === "tool_use" && part.id === callId) use = { name: part.name, input: part.input }
+    if (part.type === "tool_result" && part.toolUseId === callId && typeof part.content === "string") {
+      result = { content: part.content, isError: part.isError === true }
+    }
+  }
+  if (!use || !result) return null
+  try { return { ...use, result: JSON.parse(result.content) as unknown, isError: result.isError } } catch { return null }
+}
+function graphFromRequest(request: HarnessModelRequest): Row | null {
+  for (let mi = request.messages.length - 1; mi >= 0; mi -= 1) {
+    const parts = request.messages[mi]!.content
+    for (let pi = parts.length - 1; pi >= 0; pi -= 1) {
+      const part = parts[pi]!
+      if (part.type !== "text" || !part.text.includes('"kind":"task_graph_current"')) continue
+      try { return record(JSON.parse(part.text.slice(part.text.indexOf("\n") + 1)) as unknown) } catch { return null }
+    }
+  }
+  return null
+}
+function acceptedPlan(request: HarnessModelRequest, callId: string): Readonly<{ revision: number; nodes: readonly Row[] }> {
+  const pair = latestPair(request, callId), output = record(pair?.result)
+  if (!pair || pair.name !== "agent.plan" || pair.isError || output?.status !== "accepted"
+    || !Number.isSafeInteger(output.revision) || !Array.isArray(output.nodes)) throw new Error("Expected accepted durable plan receipt")
+  const nodes = output.nodes.map(record)
+  if (nodes.some(node => !node)) throw new Error("Plan receipt included malformed nodes")
+  return { revision: output.revision as number, nodes: nodes as Row[] }
+}
+function taskIdsByKey(nodes: readonly Row[], keys: readonly string[]): string[] {
+  const ids = keys.map(key => {
+    const node = nodes.find(item => item.key === key)
+    return typeof node?.taskId === "string" ? node.taskId : ""
+  })
+  if (ids.some(id => !id)) throw new Error("Plan receipt omitted a required task identity")
+  return ids
+}
+function waitResult(request: HarnessModelRequest, callId: string): Row {
+  const pair = latestPair(request, callId), receipt = record(pair?.result)
+  if (!pair || pair.name !== "agent.wait" || pair.isError || !receipt || typeof receipt.waitId !== "string") {
+    throw new Error("Root did not receive its durable Wait receipt")
+  }
+  if (receipt.status === "ready") return receipt
+  const resolved = latestPair(request, `wait:${receipt.waitId}`), outcome = record(resolved?.result)
+  if (!resolved || resolved.isError || !outcome || outcome.status !== "ready") throw new Error("Root did not receive the resolved durable Wait outcome")
+  return outcome
+}
+function dependencyContext(request: HarnessModelRequest): Row {
+  const marker = "[harness context layer=profile trust=UNTRUSTED_DATA source=subagent-task]\n"
+  const blocks = request.messages.flatMap(message => message.content.flatMap(part => {
+    const text = record(part)?.text
+    return typeof text === "string" && text.startsWith(marker) ? [text.slice(marker.length)] : []
+  }))
+  if (blocks.length !== 1) throw new Error("Analyst request omitted its actual dependency context")
+  const context = record(record(JSON.parse(blocks[0] ?? "null"))?.context)
+  const dependency = record(context?.taskGraphDependencyResults)
+  if (dependency?.schemaVersion !== "agent-harness.v2.task-graph.dependency-evidence" || !Array.isArray(dependency.items)) {
+    throw new Error("Analyst request omitted the typed dependency evidence")
+  }
+  return dependency
+}
+function waitForTerminal(pool: Pool, turnId: string, timeoutMs = 110_000): Promise<Row> {
+  return new Promise((resolve, reject) => {
+    const deadline = Date.now() + timeoutMs
+    const poll = async () => {
+      try {
+        const result = await pool.query<{ status: string; finalResponse: unknown; error: string | null }>(
+          `SELECT "status", "finalResponse", "error" FROM "agent_turns" WHERE "id" = $1`, [turnId])
+        const row = result.rows[0]
+        if (row && ["completed", "failed", "interrupted", "cancelled"].includes(row.status)) { resolve(row as unknown as Row); return }
+        if (Date.now() >= deadline) { reject(new Error("Independent-wave Root did not reach a terminal state")); return }
+        setTimeout(() => { void poll() }, 50)
+      } catch (error) { reject(error) }
+    }
+    void poll()
+  })
+}
+function expectFailedVerification(value: unknown, criterionId: string): void {
+  const task = record(value)
+  const report = record(task?.taskGraphVerificationReport ?? task?.verificationReport)
+  expect(report).toMatchObject({ status: "failed", reasonCode: "criterion_not_met", criteria: [
+    { criterionId, status: "failed", reasonCode: "criterion_not_met" },
+  ] })
+  expect(report?.evidenceDigest).toMatch(/^[a-f0-9]{64}$/)
+  expect(report?.resultDigest).toMatch(/^[a-f0-9]{64}$/)
+}
+function expectPassedVerification(value: unknown, criteria: readonly string[]): void {
+  const task = record(value)
+  const report = record(task?.taskGraphVerificationReport ?? task?.verificationReport)
+  expect(report).toMatchObject({ status: "passed", reasonCode: "criteria_met", criteria: criteria.map(criterionId => ({
+    criterionId, status: "passed", reasonCode: "criteria_met",
+  })) })
+  expect(report?.evidenceDigest).toMatch(/^[a-f0-9]{64}$/)
+  expect(report?.resultDigest).toMatch(/^[a-f0-9]{64}$/)
+}
+
+describeWithServices("independent TaskGraph waves through production child Workers", () => {
+  it("executes only the fresh Scout-to-Analyst branch after durable repair exhaustion", async () => {
+    const suffix = randomUUID()
+    const userId = `p3-1854-user-${suffix}`
+    const sessionId = `p3-1854-session-${suffix}`
+    const ownerId = `p3-1854-worker-${suffix}`
+    const jobId = `48273164-2059-4873-8942-${suffix.replaceAll("-", "").slice(-12)}`
+    const rootCall = (name: string) => `p3-1854-${name}:${suffix}`
+    const db = new Pool({ connectionString: databaseUrl!, max: 8 })
+    const redis = new Redis(redisUrl!, { maxRetriesPerRequest: null, connectTimeout: 2_000,
+      retryStrategy: attempt => attempt > 3 ? null : 100 })
+    const priorStalled = process.env.BULLMQ_STALLED_INTERVAL_MS
+    let bootstrap: ProductionWorkerBootstrap | undefined
+    let turnId: string | undefined
+    let userSeeded = false
+    let rootTaskId: string | undefined
+    let deniedBefore: { tasks: number; outbox: number } | undefined
+    let deniedAfter: { tasks: number; outbox: number } | undefined
+    let mixedProposal: Row | undefined
+    let selectedWaveKeys: string[] = []
+    let rootWaitRead = false
+    let childToolsSeen = new Set<string>()
+    let rootStage = "initial_plan"
+    try {
+      process.env.BULLMQ_STALLED_INTERVAL_MS = "30000"
+      await redis.ping()
+      vi.doMock("../../redis.js", () => ({ redisConnection: redis, redisCommandConnection: redis,
+        closeSharedRedisConnections: async () => undefined }))
+      await db.query(`INSERT INTO "User" ("id", "email", "updatedAt") VALUES ($1, $2, CURRENT_TIMESTAMP)`,
+        [userId, `${userId}@example.invalid`])
+      userSeeded = true
+      await db.query(`INSERT INTO "agent_sessions" ("id", "userId", "goal", "status", "source", "updatedAt")
+        VALUES ($1, $2, $3, 'running', 'test', CURRENT_TIMESTAMP)`, [sessionId, userId, objective])
+      const loaded: unknown = webRequire("@prisma/client")
+      const PrismaClient = loaded && typeof loaded === "object" ? (loaded as { PrismaClient?: unknown }).PrismaClient : undefined
+      if (typeof PrismaClient !== "function") throw new Error("Web Prisma client constructor is unavailable")
+      const prisma = new (PrismaClient as new (options: { datasourceUrl: string }) => unknown)({ datasourceUrl: databaseUrl! }) as PrismaHandle
+      let started: Started | undefined
+      try {
+        const objectiveStartModule = "@/lib/agent/control-plane/commands/objective-start"
+        const commandModule: unknown = await import(objectiveStartModule)
+        const Constructor = commandModule && typeof commandModule === "object"
+          ? (commandModule as { ObjectiveStartCommandService?: unknown }).ObjectiveStartCommandService : undefined
+        if (typeof Constructor !== "function") throw new Error("Production ObjectiveStart command service is unavailable")
+        const service = new (Constructor as new (db: unknown) => ObjectiveStartService)(prisma)
+        started = await service.start({ sessionId, userId, clientMessageId: `p3-1854-objective:${suffix}`,
+          source: "user", objective, content: [{ type: "text", text: objective }],
+          verificationRequirements: { schemaVersion: "agent-harness.v2.objective-requirements.v1", requirements: [
+            { id: "candidate-count", check: { kind: "candidate_count_gte", minimum: 1 } },
+            { id: "finding-count", check: { kind: "finding_count_gte", minimum: 1 } },
+          ] } })
+      } finally { await prisma.$disconnect() }
+      if (!started || started.disposition !== "started") throw new Error("Production ObjectiveStart did not start a Turn")
+      turnId = started.turnId
+
+      const flags: ProductionAgentFlags = { taskGraphPlanningEnabled: true, childExecutionEnabled: true,
+        coordinationEnabled: true, consumeWaitOutcomes: true, canonicalAutomationEnabled: false,
+        turnBoundaryCompactionEnabled: false }
+      const [canonical, commandPort, workerModule, childQueue, turnQueue] = await Promise.all([
+        import("../canonical-turn-runtime.js"), import("./pg-task-graph-command-port.js"),
+        import("../../queue/production-bootstrap.js"), import("../../queue/subagent-queue.js"), import("../turns/turn-queue.js"),
+      ])
+      const runtime = await canonical.createCanonicalTurnRuntime(db, {
+        workerId: ownerId, productionFlags: flags, taskGraphCommandPort: commandPort.createPgTaskGraphCommandPort(db),
+        taskGraphTemplates: TASK_GRAPH_TEMPLATES,
+        authorizeUsage: async () => ({ outputReservationRequired: false, maxOutputTokens: null,
+          settle: async () => undefined, settleUnknown: async () => undefined }),
+        modelRuntimeFactory: async ({ state }) => {
+          rootTaskId = typeof state.rootTaskId === "string" ? state.rootTaskId : undefined
+          if (!rootTaskId) {
+            const root = await db.query<{ rootTaskId: string | null }>(
+              `SELECT "rootTaskId" FROM "agent_turns" WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3`,
+              [turnId, sessionId, userId])
+            rootTaskId = root.rows[0]?.rootTaskId ?? undefined
+          }
+          if (!rootTaskId) throw new Error("Objective Root identity was not restored from the canonical Turn")
+          const adapter: ModelAdapter = {
+            id: "p3-1854-scripted-root", profile,
+            async *stream(request: HarnessModelRequest) {
+              if (request.metadata.userId !== userId || request.metadata.sessionId !== sessionId
+                || request.metadata.turnId !== turnId || request.metadata.taskId !== rootTaskId) {
+                throw new Error("Root model request escaped its exact synthetic Turn scope")
+              }
+              if (rootStage === "initial_plan") {
+                rootStage = "initial_wait"
+                yield { type: "tool_call_completed", callId: rootCall("initial-plan"), name: "agent.plan", arguments: {
+                  expectedRevision: 0, nodes: [{ key: "original-scout", templateId: "scout",
+                    goal: "Search for the original Dublin role", successCriteria: ["Return one evidence-bound candidate"],
+                    dependsOn: [], verification: scoutVerification }],
+                } }
+                yield { type: "completed", finishReason: "tool_calls" }; return
+              }
+              if (rootStage === "initial_wait") {
+                const plan = acceptedPlan(request, rootCall("initial-plan"))
+                const taskId = taskIdsByKey(plan.nodes, ["original-scout"])[0]!
+                rootStage = "after_initial_wait"
+                yield { type: "tool_call_completed", callId: rootCall("initial-wait"), name: "agent.wait", arguments: {
+                  idempotencyKey: rootCall("initial-wait"), taskIds: [taskId], mode: "all", timeoutMs: 30_000,
+                } }
+                yield { type: "completed", finishReason: "tool_calls" }; return
+              }
+              if (rootStage === "after_initial_wait") {
+                const wait = waitResult(request, rootCall("initial-wait"))
+                const task = record(Array.isArray(wait.tasks) ? wait.tasks[0] : null)
+                const graph = graphFromRequest(request), nodes = Array.isArray(graph?.nodes) ? graph.nodes.map(record) : []
+                if (wait.status !== "ready" || task?.status !== "failed" || nodes.find(node => node?.key === "original-scout")?.status !== "failed") {
+                  throw new Error("Initial Scout did not durably fail its typed criterion")
+                }
+                expectFailedVerification(task, "candidate-count")
+                const originalTaskId = task?.taskId
+                const revision = graph?.revision
+                if (typeof originalTaskId !== "string" || !Number.isSafeInteger(revision)) throw new Error("Original Scout identity was absent")
+                rootStage = "repair1_wait"
+                yield { type: "tool_call_completed", callId: rootCall("repair1-plan"), name: "agent.plan", arguments: {
+                  expectedRevision: revision, nodes: [{ key: "repair-one", templateId: "scout",
+                    goal: "Retry the original Dublin search once", successCriteria: ["Return one evidence-bound candidate"],
+                    dependsOn: [], verification: scoutVerification,
+                    repairOf: { nodeKey: "original-scout", taskId: originalTaskId, criterionIds: ["candidate-count"] } }],
+                } }
+                yield { type: "completed", finishReason: "tool_calls" }; return
+              }
+              if (rootStage === "repair1_wait") {
+                const plan = acceptedPlan(request, rootCall("repair1-plan"))
+                const taskId = taskIdsByKey(plan.nodes, ["repair-one"])[0]!
+                rootStage = "after_repair1_wait"
+                yield { type: "tool_call_completed", callId: rootCall("repair1-wait"), name: "agent.wait", arguments: {
+                  idempotencyKey: rootCall("repair1-wait"), taskIds: [taskId], mode: "all", timeoutMs: 30_000,
+                } }
+                yield { type: "completed", finishReason: "tool_calls" }; return
+              }
+              if (rootStage === "after_repair1_wait") {
+                const wait = waitResult(request, rootCall("repair1-wait")), task = record(Array.isArray(wait.tasks) ? wait.tasks[0] : null)
+                const graph = graphFromRequest(request), originalTaskId = (Array.isArray(graph?.nodes) ? graph.nodes.map(record) : [])
+                  .find(node => node?.key === "original-scout")?.taskId
+                if (wait.status !== "ready" || task?.status !== "failed") throw new Error("First repair Worker did not fail")
+                expectFailedVerification(task, "candidate-count")
+                const revision = graph?.revision
+                if (typeof originalTaskId !== "string" || !Number.isSafeInteger(revision)) throw new Error("Repair target was absent")
+                rootStage = "repair2_wait"
+                yield { type: "tool_call_completed", callId: rootCall("repair2-plan"), name: "agent.plan", arguments: {
+                  expectedRevision: revision, nodes: [{ key: "repair-two", templateId: "scout",
+                    goal: "Retry the same original Dublin search again", successCriteria: ["Return one evidence-bound candidate"],
+                    dependsOn: [], verification: scoutVerification,
+                    repairOf: { nodeKey: "original-scout", taskId: originalTaskId, criterionIds: ["candidate-count"] } }],
+                } }
+                yield { type: "completed", finishReason: "tool_calls" }; return
+              }
+              if (rootStage === "repair2_wait") {
+                const plan = acceptedPlan(request, rootCall("repair2-plan")), taskId = taskIdsByKey(plan.nodes, ["repair-two"])[0]!
+                rootStage = "after_repair2_wait"
+                yield { type: "tool_call_completed", callId: rootCall("repair2-wait"), name: "agent.wait", arguments: {
+                  idempotencyKey: rootCall("repair2-wait"), taskIds: [taskId], mode: "all", timeoutMs: 30_000,
+                } }
+                yield { type: "completed", finishReason: "tool_calls" }; return
+              }
+              if (rootStage === "after_repair2_wait") {
+                const wait = waitResult(request, rootCall("repair2-wait")), task = record(Array.isArray(wait.tasks) ? wait.tasks[0] : null)
+                const graph = graphFromRequest(request), nodes = Array.isArray(graph?.nodes) ? graph.nodes.map(record) : []
+                if (wait.status !== "ready" || task?.status !== "failed" || nodes.find(node => node?.key === "original-scout")?.status !== "failed") {
+                  throw new Error("Second repair Worker did not durably fail against the original criterion")
+                }
+                expectFailedVerification(task, "candidate-count")
+                const original = nodes.find(node => node?.key === "original-scout")
+                if (typeof original?.taskId !== "string" || typeof graph?.revision !== "number") throw new Error("Repair exhaustion source was absent")
+                const mixed = {
+                  expectedRevision: graph.revision,
+                  nodes: [
+                    { key: "repair-three", templateId: "scout", goal: "Repeat the exhausted original search",
+                      successCriteria: ["Return one evidence-bound candidate"], dependsOn: [], verification: scoutVerification,
+                      repairOf: { nodeKey: "original-scout", taskId: original.taskId, criterionIds: ["candidate-count"] } },
+                    { key: "independent-scout", templateId: "scout", goal: "Search synthetic Dublin roles independently",
+                      successCriteria: ["Return one evidence-bound candidate"], dependsOn: [], verification: scoutVerification },
+                    { key: "independent-analyst", templateId: "analyst", goal: "Analyze the independent Scout evidence",
+                      successCriteria: ["Return one evidence-bound finding from the Scout"], dependsOn: ["independent-scout"],
+                      verification: analystVerification },
+                  ],
+                }
+                mixedProposal = mixed
+                deniedBefore = await graphWriteCounts(db, sessionId, turnId!, rootTaskId!)
+                rootStage = "after_mixed_denial"
+                yield { type: "tool_call_completed", callId: rootCall("mixed-plan"), name: "agent.plan", arguments: mixed }
+                yield { type: "completed", finishReason: "tool_calls" }; return
+              }
+              if (rootStage === "after_mixed_denial") {
+                const pair = latestPair(request, rootCall("mixed-plan")), output = record(pair?.result)
+                if (!pair || pair.name !== "agent.plan" || pair.isError !== true || output?.code !== "task_graph_repair_retry_exhausted") {
+                  throw new Error("Mixed exhausted plan did not return the production denial receipt")
+                }
+                deniedAfter = await graphWriteCounts(db, sessionId, turnId!, rootTaskId!)
+                if (!deniedBefore || deniedAfter.tasks !== deniedBefore.tasks || deniedAfter.outbox !== deniedBefore.outbox) {
+                  throw new Error("Denied mixed plan wrote child or outbox rows")
+                }
+                expect(output).toMatchObject({ repairBlocks: [{ nodeIndex: 0, criterionIndexes: [0] }], independentNodeWaves: [[1], [2]] })
+                const mixedNodes = Array.isArray(mixedProposal?.nodes) ? mixedProposal.nodes : []
+                const rawWaves = output.independentNodeWaves
+                if (!Array.isArray(rawWaves)) throw new Error("Repair denial omitted independent wave guidance")
+                const indexes = rawWaves.flatMap(wave => Array.isArray(wave) ? wave : [])
+                if (indexes.some(index => typeof index !== "number" || !Number.isSafeInteger(index))) throw new Error("Wave hint contained an invalid node index")
+                const selected = indexes.map(index => mixedNodes[index as number])
+                if (selected.length !== 2 || selected.some(node => !node)) throw new Error("Wave hint did not select the Scout and dependent Analyst")
+                selectedWaveKeys = selected.map(node => String(record(node)?.key ?? ""))
+                const graph = graphFromRequest(request)
+                if (typeof graph?.revision !== "number") throw new Error("Fresh plan did not receive the current graph revision")
+                await db.query(`INSERT INTO "Job" ("id", "userId", "company", "role", "location", "status", "url", "description", "source", "updatedAt")
+                  VALUES ($1, $2, 'Synthetic Independent Wave', 'Software Engineer', 'Dublin', 'saved',
+                    'https://jobs.example.invalid/p3-1854-synthetic', 'Synthetic role for local Worker tools', 'greenhouse', CURRENT_TIMESTAMP)`,
+                [jobId, userId])
+                rootStage = "fresh_wait"
+                yield { type: "tool_call_completed", callId: rootCall("fresh-plan"), name: "agent.plan", arguments: {
+                  expectedRevision: graph.revision, nodes: selected,
+                } }
+                yield { type: "completed", finishReason: "tool_calls" }; return
+              }
+              if (rootStage === "fresh_wait") {
+                const plan = acceptedPlan(request, rootCall("fresh-plan"))
+                const taskIds = taskIdsByKey(plan.nodes, ["independent-scout", "independent-analyst"])
+                rootStage = "after_fresh_wait"
+                yield { type: "tool_call_completed", callId: rootCall("fresh-wait"), name: "agent.wait", arguments: {
+                  idempotencyKey: rootCall("fresh-wait"), taskIds, mode: "all", timeoutMs: 30_000,
+                } }
+                yield { type: "completed", finishReason: "tool_calls" }; return
+              }
+              if (rootStage === "after_fresh_wait" || rootStage === "final_repeat") {
+                const wait = waitResult(request, rootCall("fresh-wait")), tasks = Array.isArray(wait.tasks) ? wait.tasks.map(record) : []
+                const graph = graphFromRequest(request), nodes = Array.isArray(graph?.nodes) ? graph.nodes.map(record) : []
+                if (wait.status !== "ready" || tasks.length !== 2
+                  || !tasks.some(task => task?.role === "scout" && task.status === "completed")
+                  || !tasks.some(task => task?.role === "analyst" && task.status === "completed")) {
+                  throw new Error("Root did not receive both production verified child results through agent.wait")
+                }
+                expectPassedVerification(tasks.find(task => task?.role === "scout"), ["candidate-count"])
+                expectPassedVerification(tasks.find(task => task?.role === "analyst"), ["finding-count", "findings-from-scout"])
+                const original = nodes.find(node => node?.key === "original-scout")
+                const analyst = nodes.find(node => node?.key === "independent-analyst")
+                if (original?.status !== "failed" || analyst?.status !== "completed") throw new Error("Root current graph lost the unresolved original criterion or completed Analyst")
+                rootWaitRead = true
+                rootStage = "final_repeat"
+                yield { type: "text_delta", text: "The independent Scout and Analyst completed, but the original candidate-count criterion remains failed; the Objective is unresolved." }
+                yield { type: "completed", finishReason: "stop" }; return
+              }
+              throw new Error("Independent-wave Root reached an unexpected scripted stage")
+            },
+          }
+          return { adapter, registry: {} as never, candidates: [] }
+        },
+      })
+      const { createProductionChildExecutor } = await import("./production-child-runtime.js")
+      const childExecutor = createProductionChildExecutor({ pool: db,
+        authorizeUsage: async () => ({ outputReservationRequired: false, maxOutputTokens: null,
+          settle: async () => undefined, settleUnknown: async () => undefined }),
+        modelRuntimeFactory: ({ task }) => {
+          if (task.userId !== userId || task.sessionId !== sessionId || task.turnId !== turnId
+            || task.rootTaskId !== rootTaskId || task.parentTaskId !== rootTaskId
+            || (task.role !== "scout" && task.role !== "analyst")) throw new Error("Child Worker escaped exact synthetic owner/Root scope")
+          let round = 0
+          const searchInput = { target: "Software Engineer", location: "Dublin", page: 1, limit: 10 }
+          const callId = `p3-1854-read:${task.id}:${task.attemptCount}`
+          const adapter: ModelAdapter = {
+            id: `p3-1854-scripted-${task.role}`, profile,
+            async *stream(request: HarnessModelRequest) {
+              if (request.metadata.userId !== userId || request.metadata.sessionId !== sessionId
+                || request.metadata.turnId !== turnId || request.metadata.taskId !== task.id) {
+                throw new Error("Child model request escaped its exact task scope")
+              }
+              round += 1
+              if (task.role === "scout") {
+                if (round === 1) {
+                  expect(request.tools.map(tool => record(tool)?.name)).toContain("jobs.search")
+                  childToolsSeen.add(`jobs.search:${task.id}`)
+                  yield { type: "tool_call_completed", callId, name: "jobs.search", arguments: searchInput }
+                  yield { type: "completed", finishReason: "tool_calls" }; return
+                }
+                if (round !== 2) throw new Error("Scout Worker received an unexpected model round")
+                const pair = latestPair(request, callId), output = record(pair?.result)
+                const jobs = Array.isArray(output?.jobs) ? output.jobs.map(record) : []
+                if (pair?.name !== "jobs.search" || pair.isError || output?.page !== 1 || typeof output.hasMore !== "boolean") {
+                  throw new Error("Scout did not observe the actual jobs.search result")
+                }
+                if (task.goal.includes("independently")) {
+                  const job = jobs.find(item => item?.id === jobId)
+                  if (!job || output.hasMore !== false) throw new Error("Independent Scout missed the synthetic owner job")
+                  const evidence = { id: `read:job:${jobId}`, kind: "job", ref: jobId, source: "greenhouse" }
+                  yield { type: "text_delta", text: JSON.stringify({ schemaVersion: ROLE_RESULT_SCHEMA, role: "scout", status: "completed",
+                    candidates: [{ jobId, source: "greenhouse", url: null, evidenceIds: [evidence.id] }], evidence,
+                    summary: "Found one synthetic owner-scoped Dublin role" }) }
+                } else {
+                  if (jobs.length !== 0 || output.hasMore !== false) throw new Error("Exhausted Scout unexpectedly found a candidate")
+                  yield { type: "text_delta", text: JSON.stringify({ schemaVersion: ROLE_RESULT_SCHEMA, role: "scout", status: "completed",
+                    candidates: [], evidence: [], summary: "No matching result on the synthetic first search page" }) }
+                }
+                yield { type: "completed", finishReason: "stop" }; return
+              }
+              if (round === 1) {
+                const deps = dependencyContext(request), items = deps.items as unknown[]
+                const source = items.map(record).find(item => item?.dependencyKey === "independent-scout")
+                const result = record(source?.result), candidates = Array.isArray(result?.candidates) ? result.candidates.map(record) : []
+                if (source?.role !== "scout" || source.taskStatus !== "completed" || candidates.length !== 1
+                  || candidates[0]?.jobId !== jobId) throw new Error("Analyst did not receive the persisted Scout result")
+                expectPassedVerification({ taskGraphVerificationReport: source.verification }, ["candidate-count"])
+                expect(request.tools.map(tool => record(tool)?.name)).toContain("jobs.get")
+                childToolsSeen.add(`jobs.get:${task.id}`)
+                yield { type: "tool_call_completed", callId, name: "jobs.get", arguments: { jobId } }
+                yield { type: "completed", finishReason: "tool_calls" }; return
+              }
+              if (round !== 2) throw new Error("Analyst Worker received an unexpected model round")
+              const pair = latestPair(request, callId), output = record(pair?.result), job = record(output?.job)
+              if (pair?.name !== "jobs.get" || pair.isError || job?.id !== jobId || job.source !== "greenhouse") {
+                throw new Error("Analyst did not observe the actual jobs.get result")
+              }
+              const evidence = { id: `read:job:${jobId}`, kind: "job", ref: jobId, source: "greenhouse" }
+              yield { type: "text_delta", text: JSON.stringify({ schemaVersion: ROLE_RESULT_SCHEMA, role: "analyst", status: "completed",
+                findings: [{ jobId, score: 8.5, evidenceIds: [evidence.id] }], evidence,
+                summary: "Analyzed the synthetic Scout result using the job record" }) }
+              yield { type: "completed", finishReason: "stop" }
+            },
+          }
+          return adapter
+        },
+      })
+      const { createTurnQueue } = await import("../turns/turn-queue.js")
+      bootstrap = await workerModule.createProductionWorkerBootstrap({ pool: db, runtime, ownerId,
+        turnQueueFactory: createTurnQueue, turnRecoveryIntervalMs: 100,
+        waitResolver: { intervalMs: 10, batchSize: 10, ownerId: `p3-1854-wait-resolver-${suffix}` },
+        subagents: { execute: childExecutor, intervalMs: 10 } })
+
+      const terminal = await waitForTerminal(db, turnId)
+      expect(terminal.status).toBe("failed")
+      expect(rootWaitRead).toBe(true)
+      expect(selectedWaveKeys).toEqual(["independent-scout", "independent-analyst"])
+      expect(deniedBefore).toEqual(deniedAfter)
+
+      const graphRead = await db.query<{ content: unknown; revision: number }>(
+        `SELECT item."content", item."revision" FROM "agent_items" AS item
+         JOIN "agent_sessions" AS session ON session."id" = item."sessionId"
+         JOIN "agent_turns" AS turn ON turn."id" = item."turnId" AND turn."sessionId" = item."sessionId"
+         WHERE item."id" = $1 AND item."sessionId" = $2 AND item."turnId" = $3 AND item."taskId" = $4
+           AND item."type" = 'task_graph' AND session."userId" = $5 AND turn."userId" = $5`,
+        [taskGraphItemId(rootTaskId!), sessionId, turnId, rootTaskId, userId])
+      expect(graphRead.rows).toHaveLength(1)
+      const graph = record(graphRead.rows[0]?.content), nodes = Array.isArray(graph?.nodes) ? graph.nodes.map(record) : []
+      expect(graphRead.rows[0]?.revision).toBe(4)
+      expect(nodes.map(node => node?.key)).toEqual([
+        "original-scout", "repair-one", "repair-two", "independent-scout", "independent-analyst",
+      ])
+      expect(nodes.find(node => node?.key === "independent-analyst")?.dependsOn).toEqual(["independent-scout"])
+      expect(nodes.find(node => node?.key === "original-scout")?.status).toBe("failed")
+      expect(nodes.find(node => node?.key === "repair-one")?.status).toBe("failed")
+      expect(nodes.find(node => node?.key === "repair-two")?.status).toBe("failed")
+      expect(nodes.find(node => node?.key === "independent-scout")?.status).toBe("completed")
+      expect(nodes.find(node => node?.key === "independent-analyst")?.status).toBe("completed")
+      expect(nodes.some(node => node?.key === "repair-three")).toBe(false)
+
+      const childRows = await db.query<{ id: string; role: string; status: string; result: unknown; failureReason: string | null }>(
+        `SELECT task."id", task."role", task."status", task."result", task."failureReason"
+         FROM "sub_agent_tasks" AS task JOIN "agent_sessions" AS session ON session."id" = task."sessionId"
+         JOIN "agent_turns" AS turn ON turn."id" = task."turnId" AND turn."sessionId" = task."sessionId"
+         WHERE task."sessionId" = $1 AND task."turnId" = $2 AND task."rootTaskId" = $3
+           AND task."parentTaskId" = $3 AND task."role" IN ('scout', 'analyst')
+           AND session."userId" = $4 AND turn."userId" = $4 ORDER BY task."id"`,
+        [sessionId, turnId, rootTaskId, userId])
+      expect(childRows.rows).toHaveLength(5)
+      const taskIds = new Map(nodes.flatMap(node => typeof node?.key === "string" && typeof node.taskId === "string"
+        ? [[node.key, node.taskId] as const] : []))
+      const byId = new Map(childRows.rows.map(row => [row.id, row] as const))
+      for (const key of ["original-scout", "repair-one", "repair-two"]) {
+        const row = byId.get(taskIds.get(key) ?? "")
+        expect(row).toMatchObject({ role: "scout", status: "failed", failureReason: "task_graph_verification_failed" })
+        expectFailedVerification(row?.result, "candidate-count")
+      }
+      for (const [key, role, criteria] of [
+        ["independent-scout", "scout", ["candidate-count"]],
+        ["independent-analyst", "analyst", ["finding-count", "findings-from-scout"]],
+      ] as const) {
+        const row = byId.get(taskIds.get(key) ?? "")
+        expect(row).toMatchObject({ role, status: "completed", failureReason: null })
+        expectPassedVerification(row?.result, criteria)
+      }
+      expect(childToolsSeen.size).toBe(5)
+      for (const id of [...taskIds.values()]) {
+        const receipts = await db.query<{ type: string; toolName: string | null }>(
+          `SELECT item."type", item."content"->>'toolName' AS "toolName" FROM "agent_items" AS item
+           JOIN "agent_sessions" AS session ON session."id" = item."sessionId"
+           JOIN "agent_turns" AS turn ON turn."id" = item."turnId" AND turn."sessionId" = item."sessionId"
+           WHERE item."sessionId" = $1 AND item."turnId" = $2 AND item."taskId" = $3
+             AND item."type" = 'tool_call' AND session."userId" = $4 AND turn."userId" = $4`,
+          [sessionId, turnId, id, userId])
+        expect(receipts.rows).toHaveLength(1)
+        expect(receipts.rows[0]?.toolName).toBe(id === taskIds.get("independent-analyst") ? "jobs.get" : "jobs.search")
+      }
+      const dispatches = await db.query<{ count: number }>(
+        `SELECT COUNT(*)::int AS "count" FROM "agent_outbox" AS outbox
+         WHERE outbox."aggregateId" = $1 AND outbox."topic" = 'agent.subagent.dispatch'
+           AND outbox."idempotencyKey" = ANY($2::text[])`,
+        [sessionId, [...taskIds.values()].map(id => `subagent-dispatch:${id}`)])
+      expect(dispatches.rows[0]?.count).toBe(5)
+
+      const finalResponse = record(typeof terminal.finalResponse === "string"
+        ? JSON.parse(terminal.finalResponse) as unknown : terminal.finalResponse)
+      expect(finalResponse).toMatchObject({ schemaVersion: "agent-harness.v2.final", completed: false })
+      const completedEvents = await db.query(
+        `SELECT 1 FROM "agent_events" WHERE "sessionId" = $1 AND "turnId" = $2 AND "type" = 'turn.completed'`,
+        [sessionId, turnId])
+      expect(completedEvents.rows).toHaveLength(0)
+      const finalRejections = await db.query<{ payload: unknown }>(
+        `SELECT event."payload" FROM "agent_events" AS event
+         JOIN "agent_sessions" AS session ON session."id" = event."sessionId"
+         JOIN "agent_turns" AS turn ON turn."id" = event."turnId" AND turn."sessionId" = event."sessionId"
+         WHERE event."sessionId" = $1 AND event."turnId" = $2 AND event."taskId" = $3
+           AND event."type" = 'final.rejected' AND session."userId" = $4 AND turn."userId" = $4`,
+        [sessionId, turnId, rootTaskId, userId])
+      expect(finalRejections.rows.length).toBeGreaterThan(0)
+      expect(finalRejections.rows.some(row => record(row.payload)?.blocker === "task_graph_verification_unverified")).toBe(true)
+    } finally {
+      await bootstrap?.close()
+      if (userSeeded) {
+        await db.query(`DELETE FROM "agent_outbox" WHERE "aggregateId" = $1`, [sessionId])
+        await db.query(`DELETE FROM "User" WHERE "id" = $1`, [userId])
+      }
+      await db.end()
+      if (redis.status !== "end") { try { await redis.quit() } catch { redis.disconnect() } }
+      if (priorStalled === undefined) delete process.env.BULLMQ_STALLED_INTERVAL_MS
+      else process.env.BULLMQ_STALLED_INTERVAL_MS = priorStalled
+      vi.doUnmock("../../redis.js")
+    }
+  }, 180_000)
+})
+
+async function graphWriteCounts(pool: Pool, sessionId: string, turnId: string, rootTaskId: string): Promise<{ tasks: number; outbox: number }> {
+  const [tasks, outbox] = await Promise.all([
+    pool.query<{ count: number }>(`SELECT COUNT(*)::int AS "count" FROM "sub_agent_tasks"
+      WHERE "sessionId" = $1 AND "turnId" = $2 AND "rootTaskId" = $3 AND "parentTaskId" = $3 AND "role" <> 'orchestrator'`,
+    [sessionId, turnId, rootTaskId]),
+    pool.query<{ count: number }>(`SELECT COUNT(*)::int AS "count" FROM "agent_outbox"
+      WHERE "aggregateId" = $1 AND "topic" = 'agent.subagent.dispatch'`, [sessionId]),
+  ])
+  return { tasks: tasks.rows[0]?.count ?? -1, outbox: outbox.rows[0]?.count ?? -1 }
+}
