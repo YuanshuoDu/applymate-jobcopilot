@@ -716,7 +716,7 @@ describeWithPostgres("Turn dispatch and claim lock order on disposable PostgreSQ
         identity.id, identity.topic, identity.aggregateId, identity.idempotencyKey,
         JSON.stringify(malformed ? { ...receipt, schemaVersion: "invalid" } : receipt),
         recovery.id, recovery.topic, recovery.idempotencyKey, JSON.stringify(recovery.payload),
-        `dispatch-${receipt.fillTurnId}`, TURN_DISPATCH_TOPIC, turnDispatchKey(receipt.fillTurnId),
+        receipt.dispatchId, TURN_DISPATCH_TOPIC, turnDispatchKey(receipt.fillTurnId),
         JSON.stringify({ turnId: receipt.fillTurnId, sessionId: receipt.sessionId, ownerId: dispatchOwnerId }), started,
       ])
     }
