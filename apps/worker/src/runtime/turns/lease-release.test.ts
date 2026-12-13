@@ -3,7 +3,8 @@ import { acquireRootTaskHistoryChronologyLock, appendRootTaskHistoryChronologyWi
   ROOT_TASK_HISTORY_CHRONOLOGY_WITNESS_EVENT_TYPE } from "../context/root-task-history-chronology-witness.js"
 import { insertRootTaskHistoryEligibleCandidate } from "../context/root-task-history-eligible-window-insert.js"
 import { taskGraphItemId } from "../subagents/task-graph-receipt-keys.js"
-import { releaseTurnLease } from "./lease-release.js"
+import { releaseTurnLease, releaseTurnLeaseWithTerminalDlq } from "./lease-release.js"
+import { writeTerminalTurnDlqWithClient, type TerminalTurnDlqEvent } from "./turn-queue-terminal-settlement.js"
 import type { LeasePool, TurnLease } from "./lease.js"
 
 const { prepareTerminalMock } = vi.hoisted(() => ({ prepareTerminalMock: vi.fn() }))
@@ -22,6 +23,8 @@ const optIn = { persistTerminalLocator: true } as const
 const candidateOptIn = { ...optIn, persistEligibleCandidate: true } as const
 const maintenanceOptIn = { persistTerminalLocator: true, maintainEligibleDirectory: true } as const
 const explicitOptIn = { ...maintenanceOptIn, maintainExplicitObjectiveDirectory: true } as const
+const terminalDlqEvent: TerminalTurnDlqEvent = { turnId: lease.turnId, sessionId: lease.sessionId, ownerId: lease.ownerId,
+  attemptsMade: 5, reason_code: "max_retries_exhausted", error_code: "turn_execution_error" }
 type CandidateWrite = Awaited<ReturnType<typeof insertRootTaskHistoryEligibleCandidate>>
 function candidateWriter(result: CandidateWrite = { status: "ineligible" }) {
   const writer = vi.mocked(insertRootTaskHistoryEligibleCandidate)
@@ -40,7 +43,8 @@ const emptyLocator = { terminalEventId: null, terminalWitnessEventId: null, term
 function fixture(input: { rootRow?: Record<string, unknown>; parent?: typeof terminal | typeof interrupted;
   graph?: typeof graph; locator?: Record<keyof typeof emptyLocator, string | null>; turnUpdateRows?: number;
   noProgressReceipt?: boolean; preReadMissing?: boolean; preReadRootTaskId?: string | null;
-  returnedRootTaskId?: string | null; providerUnknown?: boolean; unknownStepCount?: number; unknownReceiptOwnerId?: string } = {}) {
+  returnedRootTaskId?: string | null; providerUnknown?: boolean; unknownStepCount?: number; unknownReceiptOwnerId?: string;
+  dlqExisting?: { aggregateId: string; payloadMatches: boolean }; dlqInsertFailure?: Error } = {}) {
   const calls: Array<{ sql: string; values?: unknown[] }> = []
   const parent = input.parent ?? terminal
   const { id, ...parentFields } = parent
@@ -48,8 +52,23 @@ function fixture(input: { rootRow?: Record<string, unknown>; parent?: typeof ter
     idempotencyKey: `agent-event:${id}`, payload: { eventId: id, ...parentFields } }
   const events = new Map<string, Record<string, unknown>>([[parent.idempotencyKey, parent]])
   const outboxes = new Map<string, Record<string, unknown>>([[terminalOutbox.idempotencyKey, terminalOutbox]])
+  const dlqKey = `turn-dlq:${lease.turnId}:${terminalDlqEvent.attemptsMade}:${terminalDlqEvent.reason_code}`
+  if (input.dlqExisting) outboxes.set(dlqKey, { id: "existing-dlq", topic: "agent.turn.dlq", aggregateId: input.dlqExisting.aggregateId,
+    idempotencyKey: dlqKey, payload: terminalDlqEvent, payloadMatches: input.dlqExisting.payloadMatches })
   if (input.providerUnknown) {
     for (const event of [providerUnknownStepEvent, providerUnknownStartEvent, providerUnknownReceiptEvent]) events.set(event.idempotencyKey, event)
+  }
+  if (input.noProgressReceipt) {
+    const noProgress = { ...parent, id: "turn-failed-no-progress", idempotencyKey: `turn:${lease.turnId}:event:turn-failed:no_progress`,
+      payload: { ...parent.payload, errorCode: "no_progress" } }
+    events.set(noProgress.idempotencyKey, noProgress)
+    outboxes.set(`agent-event:${noProgress.id}`, { id: `agent-outbox-${noProgress.id}`, topic: "agent.events",
+      aggregateId: noProgress.sessionId, idempotencyKey: `agent-event:${noProgress.id}`, payload: {
+        eventId: noProgress.id, sessionId: noProgress.sessionId, turnId: noProgress.turnId, taskId: noProgress.taskId,
+        itemId: noProgress.itemId, sequence: noProgress.sequence, type: noProgress.type, actor: noProgress.actor,
+        correlationId: noProgress.correlationId, causationId: noProgress.causationId,
+        idempotencyKey: noProgress.idempotencyKey, payload: noProgress.payload,
+      } })
   }
   const client = { query: vi.fn(async (sql: string, values?: unknown[]) => {
     calls.push({ sql, values })
@@ -114,6 +133,10 @@ function fixture(input: { rootRow?: Record<string, unknown>; parent?: typeof ter
       return { rows: row ? [row] : [], rowCount: row ? 1 : 0 }
     }
     if (sql.includes('FROM "agent_outbox"')) {
+      if (sql.includes('"payloadMatches"')) {
+        const row = outboxes.get(String(values?.[0]))
+        return { rows: row ? [{ ...row, payloadMatches: input.dlqExisting?.payloadMatches ?? true }] : [], rowCount: row ? 1 : 0 }
+      }
       const row = [...outboxes.values()].find(entry => entry.idempotencyKey === values?.[0] || entry.id === values?.[1])
       return { rows: row ? [row] : [], rowCount: row ? 1 : 0 }
     }
@@ -127,12 +150,24 @@ function fixture(input: { rootRow?: Record<string, unknown>; parent?: typeof ter
     }
     if (sql.includes('INSERT INTO "agent_outbox"')) {
       const [id, topic, aggregateId, idempotencyKey, payload] = values ?? []
+      if (topic === "agent.turn.dlq" && input.dlqInsertFailure) throw input.dlqInsertFailure
+      if (outboxes.has(String(idempotencyKey))) return { rows: [], rowCount: 0 }
       outboxes.set(String(idempotencyKey), { id, topic, aggregateId, idempotencyKey, payload: JSON.parse(String(payload)) })
       return { rows: [], rowCount: 1 }
     }
     return { rows: [], rowCount: 1 }
   }), release: vi.fn() }
   return { client, calls, events, outboxes, pool: { connect: vi.fn(async () => client) } as unknown as LeasePool }
+}
+
+async function seedTerminalWitness(fake: ReturnType<typeof fixture>, event: typeof terminal | typeof interrupted) {
+  const client = await fake.pool.connect()
+  await client.query("BEGIN")
+  const lock = await acquireRootTaskHistoryChronologyLock(client, lease.userId)
+  await appendRootTaskHistoryChronologyWitness(client, { userId: lease.userId, sessionId: lease.sessionId,
+    turnId: lease.turnId, rootTaskId: rootId, boundary: "root_terminal", boundaryEventId: event.id }, lock)
+  await client.query("COMMIT")
+  client.release()
 }
 
 const interrupted = { ...terminal, id: "interrupted-event", type: "turn.interrupted", itemId: null,
@@ -248,6 +283,64 @@ describe("terminal Turn lease chronology", () => {
     expect(maintain).toHaveBeenCalledOnce()
     expect(fake.calls.at(-1)?.sql).toBe("ROLLBACK")
   })
+
+  it("persists the opt-in DLQ only after the exact failed lease and maintenance on the same tenant client", async () => {
+    const maintain = vi.fn(async () => ({ status: "dormant" as const }))
+    prepareTerminalMock.mockResolvedValueOnce({ status: "prepared", maintain })
+    const fake = fixture({ graph, locator: emptyLocator })
+    await expect(releaseTurnLeaseWithTerminalDlq(fake.pool, lease, now, maintenanceOptIn, terminalDlqEvent, writeTerminalTurnDlqWithClient)).resolves.toBe("committed")
+    const setUser = fake.calls.findIndex(call => call.sql.includes("set_config('app.user_id'"))
+    const session = fake.calls.findIndex(call => call.sql.includes('FROM "agent_sessions"') && call.sql.includes("FOR UPDATE"))
+    const turn = fake.calls.findIndex(call => call.sql.includes('UPDATE "agent_turns"'))
+    const dlqInsert = fake.calls.findIndex(call => call.sql.startsWith('INSERT INTO "agent_outbox"') && call.values?.[1] === "agent.turn.dlq")
+    const dlqRead = fake.calls.findIndex(call => call.sql.includes('FROM "agent_outbox"') && call.sql.includes('"payloadMatches"'))
+    expect(setUser).toBeGreaterThanOrEqual(0)
+    expect(session).toBeGreaterThan(setUser)
+    expect(turn).toBeGreaterThan(session)
+    expect(maintain).toHaveBeenCalledOnce()
+    expect(fake.client.query.mock.invocationCallOrder[dlqInsert]).toBeGreaterThan(maintain.mock.invocationCallOrder[0]!)
+    expect(dlqInsert).toBeGreaterThan(turn)
+    expect(fake.calls[dlqInsert]?.values?.slice(1, 4)).toEqual([
+      "agent.turn.dlq", lease.sessionId, "turn-dlq:turn-1:5:max_retries_exhausted",
+    ])
+    expect(dlqRead).toBeGreaterThan(dlqInsert)
+    expect(fake.calls.at(-1)?.sql).toBe("COMMIT")
+  })
+
+  it("rolls back the exact failed lease when the in-transaction DLQ insert fails", async () => {
+    const failure = new Error("synthetic outbox failure")
+    prepareTerminalMock.mockResolvedValueOnce({ status: "prepared", maintain: vi.fn() })
+    const fake = fixture({ graph, locator: emptyLocator, dlqInsertFailure: failure })
+    await expect(releaseTurnLeaseWithTerminalDlq(fake.pool, lease, now, maintenanceOptIn, terminalDlqEvent, writeTerminalTurnDlqWithClient)).rejects.toBe(failure)
+    expect(fake.calls.at(-1)?.sql).toBe("ROLLBACK")
+    expect(fake.calls.some(call => call.sql === "COMMIT")).toBe(false)
+  })
+
+  it("rejects an old Turn aggregate collision and accepts only an exact Session aggregate replay", async () => {
+    prepareTerminalMock.mockResolvedValueOnce({ status: "dormant" })
+    const old = fixture({ graph, locator: emptyLocator, dlqExisting: { aggregateId: lease.turnId, payloadMatches: true } })
+    await expect(releaseTurnLeaseWithTerminalDlq(old.pool, lease, now, maintenanceOptIn, terminalDlqEvent, writeTerminalTurnDlqWithClient))
+      .rejects.toMatchObject({ name: "TurnTerminalDlqConflict" })
+    expect(old.calls.at(-1)?.sql).toBe("ROLLBACK")
+
+    prepareTerminalMock.mockResolvedValueOnce({ status: "dormant" })
+    const exact = fixture({ graph, locator: emptyLocator, dlqExisting: { aggregateId: lease.sessionId, payloadMatches: true } })
+    await expect(releaseTurnLeaseWithTerminalDlq(exact.pool, lease, now, maintenanceOptIn, terminalDlqEvent, writeTerminalTurnDlqWithClient)).resolves.toBe("committed")
+    expect(exact.calls.at(-1)?.sql).toBe("COMMIT")
+  })
+
+  it.each([{ noProgressReceipt: true }, { providerUnknown: true }])(
+    "does not add a new DLQ when the failed lease is an exact known-terminal replay: %j", async replay => {
+      prepareTerminalMock.mockResolvedValueOnce({ status: "dormant" })
+      const fake = fixture({ ...replay, ...("providerUnknown" in replay ? {
+        parent: providerUnknownTurnEvent, rootRow: { ...root, failureReason: "provider_result_unknown" },
+      } : {}), turnUpdateRows: 0 })
+      if ("providerUnknown" in replay) await seedTerminalWitness(fake, providerUnknownTurnEvent)
+      await expect(releaseTurnLeaseWithTerminalDlq(fake.pool, lease, now, maintenanceOptIn, terminalDlqEvent, writeTerminalTurnDlqWithClient)).resolves.toBe("replayed")
+      expect(fake.calls.some(call => call.sql.startsWith('INSERT INTO "agent_outbox"') && call.values?.[1] === "agent.turn.dlq")).toBe(false)
+      expect(fake.calls.at(-1)?.sql).toBe("COMMIT")
+    },
+  )
 
   it.each(["failed", "interrupted"] as const)("writes an eligible candidate after a fresh %s witness and locator", async status => {
     const writer = candidateWriter({ status: "inserted" })

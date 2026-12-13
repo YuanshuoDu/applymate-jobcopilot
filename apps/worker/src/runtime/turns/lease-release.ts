@@ -7,10 +7,11 @@ import { prepareSuccessfulRootTerminalMaintenance, type RootTaskHistoryTerminalW
 import type { LeasePool, LeaseReleaseStatus, TurnLease } from "./lease.js"
 import { hasPersistedNoProgressTerminalReceipt, LeaseUnavailable, transaction, withOpenLease } from "./lease-transaction.js"
 import { TurnEngineError } from "./turn-engine-output.js"
-
+import type { TerminalTurnDlqEvent } from "./turn-queue-terminal-settlement.js"
 type Row = Record<string, unknown>
 type Client = pg.PoolClient
 type TerminalMaintenance = Awaited<ReturnType<typeof prepareSuccessfulRootTerminalMaintenance>>
+type TerminalDlqWriter = (client: Client, current: TurnLease, event: TerminalTurnDlqEvent) => Promise<void>
 function conflict(): Error {
   const error = new Error("TurnEngine persistence conflict: root terminal chronology receipt")
   error.name = "TurnEnginePersistenceConflict"
@@ -164,8 +165,9 @@ async function providerResultUnknownReplayWitness(client: Client, current: TurnL
     turnId: current.turnId, rootTaskId, boundary: "root_terminal", boundaryEventId: turnEvent.id }, "turn.failed")
   if (!witness) return unavailable()
 }
+type TerminalReleaseDisposition = "committed" | "replayed" | "unavailable"
 async function terminalRelease(pool: LeasePool, current: TurnLease, status: "failed" | "interrupted", now: Date,
-  options?: TerminalLocatorOptIn): Promise<boolean> {
+  options?: TerminalLocatorOptIn, terminalDlq?: TerminalTurnDlqEvent, terminalDlqWriter?: TerminalDlqWriter): Promise<TerminalReleaseDisposition> {
   return transaction(pool, current.userId, async client => {
     const chronologyLock = await acquireRootTaskHistoryChronologyLock(client, current.userId)
     const rootTaskIdSnapshot = options?.maintainEligibleDirectory === true ? await preReadRootTaskId(client, current, now) : undefined
@@ -181,10 +183,10 @@ async function terminalRelease(pool: LeasePool, current: TurnLease, status: "fai
     [current.turnId, current.sessionId, current.ownerId, current.leaseVersion, status, now, current.userId])
     if (result.rowCount !== 1) {
       if (status === "failed") {
-        try { await noProgressReplayWitness(client, current); return true }
+        try { await noProgressReplayWitness(client, current); return "replayed" }
         catch (error: unknown) { if (!(error instanceof LeaseUnavailable)) throw error }
         await providerResultUnknownReplayWitness(client, current)
-        return true
+        return "replayed"
       }
       throw new LeaseUnavailable("Turn lease is no longer owned")
     }
@@ -195,21 +197,29 @@ async function terminalRelease(pool: LeasePool, current: TurnLease, status: "fai
         AND "status" IN ('accepted','queued','consumed') AND "cancelledAt" IS NULL`,
     [current.sessionId, current.userId, current.turnId, now])
     const evidence = await appendTerminalWitness(client, current, status, result.rows[0]?.rootTaskId, chronologyLock, options)
+    if (terminalDlq && (status !== "failed" || options?.maintainEligibleDirectory !== true
+      || typeof rootTaskIdSnapshot !== "string" || !maintenance || evidence === "unavailable")) throw conflict()
     if (maintenance?.status === "prepared") {
       if (evidence === undefined) await maintenance.maintain()
-      else await maintenance.maintainWithoutFreshWitness?.(evidence)
+      else {
+        if (terminalDlq && !maintenance.maintainWithoutFreshWitness) throw conflict()
+        await maintenance.maintainWithoutFreshWitness?.(evidence)
+      }
     }
-    return true
+    if (terminalDlq) {
+      if (!terminalDlqWriter) throw conflict()
+      await terminalDlqWriter(client, current, terminalDlq)
+    }
+    return "committed"
   }).catch((error: unknown) => {
-    if (error instanceof LeaseUnavailable) return false
+    if (error instanceof LeaseUnavailable) return "unavailable"
     throw error
   })
 }
-
 /** The private locator opt-in is for server callers on the migrated schema. */
 export async function releaseTurnLease(pool: LeasePool, current: TurnLease, status: LeaseReleaseStatus, now = new Date(),
   options?: TerminalLocatorOptIn): Promise<boolean> {
-  if (status === "failed" || status === "interrupted") return terminalRelease(pool, current, status, now, options)
+  if (status === "failed" || status === "interrupted") return (await terminalRelease(pool, current, status, now, options)) !== "unavailable"
   return withOpenLease(pool, current, false, async client => {
     const result = await client.query(`UPDATE "agent_turns"
       SET "status"=$5,"leaseOwnerId"=NULL,"leaseExpiresAt"=NULL,"leaseStartedAt"=NULL,
@@ -230,4 +240,11 @@ export async function releaseTurnLease(pool: LeasePool, current: TurnLease, stat
     }
     return true
   })
+}
+
+/** Commits the exhausted failure receipt only with a fresh, maintained failed release. */
+export async function releaseTurnLeaseWithTerminalDlq(pool: LeasePool, current: TurnLease, now: Date,
+  options: Extract<TerminalLocatorOptIn, { readonly maintainEligibleDirectory: true }>, event: TerminalTurnDlqEvent,
+  writer: TerminalDlqWriter): Promise<TerminalReleaseDisposition> {
+  return terminalRelease(pool, current, "failed", now, options, event, writer)
 }
