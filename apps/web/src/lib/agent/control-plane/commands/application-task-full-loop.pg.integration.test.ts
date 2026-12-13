@@ -651,14 +651,14 @@ function spawnFixture(mode: "site" | "worker", workerUserId = ids.user,
   return child
 }
 
-function spawnObjectiveTailorWaveFixture(scope: { userId: string; sessionId: string; turnId: string }): Child {
+function spawnObjectiveTailorWaveFixture(scope: { userId: string; sessionId: string; turnId: string }, partialSource?: "greenhouse"): Child {
   const child = spawn(process.execPath, ["--import", "tsx", objectiveTailorWaveFixturePath, "resume", JSON.stringify(scope)], {
     cwd: workerCwd,
     env: { ...process.env, ...objectiveTailorWorkerFlags("objective_wave"),
       DATABASE_URL: databaseUrl!, AGENT_RUNTIME_PG_TEST_URL: databaseUrl!,
       REDIS_URL: redisUrl!, AGENT_TURN_REDIS_TEST_URL: redisUrl!, AGENT_RUNTIME_PG_TEST_REQUIRED: "true",
       AGENT_RUNTIME_PG_TEST_DISPOSABLE: "true", AGENT_TURN_REDIS_TEST_DISPOSABLE: "true",
-      RUN_AGENT_TURN_REDIS_INTEGRATION: "1" },
+      RUN_AGENT_TURN_REDIS_INTEGRATION: "1", APPLICATION_TASK_FULL_LOOP_PARTIAL_SOURCE: partialSource ?? "" },
     stdio: ["pipe", "pipe", "pipe"],
   }) as Child
   Object.defineProperties(child, { lines: { value: [] }, errors: { value: [] } })
@@ -1107,6 +1107,14 @@ async function getObjectiveJourneyReport(sessionId: string, finalItemId: string,
   const { GET } = await import("@/app/api/agent/sessions/[id]/final-items/[itemId]/objective-report/route")
   return GET(apiRequest(`/api/agent/sessions/${sessionId}/final-items/${finalItemId}/objective-report`, token, "GET"), {
     params: Promise.resolve({ id: sessionId, itemId: finalItemId }),
+  })
+}
+
+async function getObjectiveJobEvidence(sessionId: string, finalItemId: string, group: "discoveredJobs", graphRevision: number,
+  token: string): Promise<Response> {
+  const { GET } = await import("@/app/api/agent/sessions/[id]/final-items/[itemId]/objective-job-groups/[group]/route")
+  return GET(apiRequest(`/api/agent/sessions/${sessionId}/final-items/${finalItemId}/objective-job-groups/${group}?graphRevision=${graphRevision}`, token, "GET"), {
+    params: Promise.resolve({ id: sessionId, itemId: finalItemId, group }),
   })
 }
 
@@ -3241,10 +3249,14 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     selectedJobFullLoopPhase("final_checks_completed")
   }, 300_000)
 
-  it("reports zero qualifying jobs at a score floor of nine without starting review or fill", async () => {
-    const userId = `${ids.user}-score-floor-nine`
-    const sessionId = `full-loop-score-floor-nine-session-${runId}`
-    const suffix = `full-loop-score-floor-nine-${runId}`
+  it.each([
+    { variant: "complete", partialSource: undefined },
+    { variant: "partial", partialSource: "greenhouse" },
+  ] as const)("reports zero qualifying jobs at score floor nine and preserves $variant source coverage", async ({ variant, partialSource }) => {
+    const variantSuffix = variant === "partial" ? "-partial" : ""
+    const userId = `${ids.user}-score-floor-nine${variantSuffix}`
+    const sessionId = `full-loop-score-floor-nine-session${variantSuffix}-${runId}`
+    const suffix = `full-loop-score-floor-nine${variantSuffix}-${runId}`
     reviewedSessionIds.push(sessionId)
     reviewedSessionOwners.set(sessionId, userId)
     let sourceWorker: Child | undefined
@@ -3259,7 +3271,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       const { Pool } = workerRequire("pg") as { Pool: new (options: { connectionString: string }) => { end(): Promise<void> } }
       const sourceFixture = await import(objectiveTailorWaveSourceFixturePath) as unknown as {
         seedObjectiveTailorWaveSource(pool: unknown, owner: { userId: string; suffix: string },
-          jobIdForSlot: (suffix: string, slot: number) => string): Promise<{ jobs: readonly Readonly<{ id: string }>[] }>
+        jobIdForSlot: (suffix: string, slot: number) => string): Promise<{ jobs: readonly Readonly<{ id: string; source: string }>[] }>
       }
       const sourcePool = new Pool({ connectionString: databaseUrl! }), jobIds = Array.from({ length: 8 }, () => randomUUID())
       let seeded: Awaited<ReturnType<typeof sourceFixture.seedObjectiveTailorWaveSource>>
@@ -3273,7 +3285,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       for (const jobId of seeded.jobs.map(job => job.id)) reviewedJobOwners.set(jobId, userId)
 
       const token = await signedBearer(userId), objective = "Assess synthetic roles for a reporting-only score floor"
-      const startKey = `objective-score-floor-nine-${runId}`
+      const startKey = `objective-score-floor-nine${variantSuffix}-${runId}`
       const requirements = { schemaVersion: "agent-harness.v2.objective-requirements.v1", requirements: [
         { id: "candidate-count", check: { kind: "candidate_count_gte", minimum: 1 } },
         { id: "finding-count", check: { kind: "finding_count_gte", minimum: 1 } },
@@ -3289,7 +3301,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       expect(response.status).toBe(202)
       const started = await jsonResponse(response), turnId = typeof started.turnId === "string" ? started.turnId : ""
       if (!turnId) throw new Error("Score floor source returned no Turn")
-      sourceWorker = spawnObjectiveTailorWaveFixture({ userId, sessionId, turnId })
+      sourceWorker = spawnObjectiveTailorWaveFixture({ userId, sessionId, turnId }, partialSource)
       worker = sourceWorker
       await waitLine(sourceWorker, "TAILOR_WAVE_WORKER_READY resume", 90_000)
       const terminal = await waitForAgentTurnTerminal(turnId, 240_000)
@@ -3304,7 +3316,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       const rootTaskId = turn.rootTaskId
       if (typeof rootTaskId !== "string" || !rootTaskId) throw new Error("Score floor source Root is missing")
       const graph = await testDb.agentItem.findFirstOrThrow({ where: { sessionId, turnId, taskId: rootTaskId, type: "task_graph" },
-        select: { content: true } })
+        select: { revision: true, content: true } })
       const graphContent = jsonRecord(graph.content)
       expect(parseObjectiveTailorGraph(graphContent?.objectiveTailor, graphContent?.nodes)).toMatchObject({
         schemaVersion: "agent-harness.v2.objective-tailor-graph.v2", reportScoreFloor: 9,
@@ -3316,11 +3328,13 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       if (!finalItemId) throw new Error("Score floor source final item is missing")
       const finalItem = await testDb.agentItem.findFirstOrThrow({ where: { id: finalItemId, sessionId, turnId,
         taskId: rootTaskId, type: "agent_message", status: "completed", phase: "final_answer" }, select: { content: true } })
-      const outcome = parseObjectiveTailorFinalOutcomeSidecar(jsonRecord(finalItem.content)?.objectiveTailorFinalOutcomes)
+      const finalContent = jsonRecord(finalItem.content)
+      const outcome = parseObjectiveTailorFinalOutcomeSidecar(finalContent?.objectiveTailorFinalOutcomes)
       expect(outcome).toMatchObject({
         schemaVersion: "agent-harness.v2.objective-tailor-final-outcomes.v3",
         reportedScoreFloor: { status: "complete", minimumScore: 9, qualifyingJobCount: 0 },
-        sourceCounts: { analyzedJobs: { knownCount: 8, coverage: "complete" } },
+        sourceCounts: { discoveredJobs: { knownCount: 8, coverage: partialSource ? "partial" : "complete" },
+          analyzedJobs: { knownCount: 8, coverage: "complete" } },
       })
       expect(outcome?.slots.map(slot => [slot.ordinal, slot.status])).toEqual([
         [1, "ready"], [2, "ready"], [3, "rejected"], [4, "ready"],
@@ -3329,13 +3343,84 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       delete process.env.AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED
       expect(process.env.AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED).toBeUndefined()
       const reportResponse = await getObjectiveJourneyReport(sessionId, finalItemId, token)
-      expect(reportResponse.status).toBe(200)
-      const report = jsonRecord((await jsonResponse(reportResponse)).report)
-      expect(report?.reportedScoreFloor).toEqual({ status: "complete", minimumScore: 9, qualifyingJobCount: 0 })
-      expect(Array.isArray(report?.slots) ? report.slots.map(slot => jsonRecord(slot)?.reviewStatus) : []).toEqual(Array(8).fill("not_requested"))
+      const beforeEvidenceRead = {
+        applicationTasks: await testDb.applicationTask.count({ where: { userId, sessionId } }),
+        approvals: await testDb.agentApproval.count({ where: { userId, sessionId } }),
+        reviewedFillOutbox: await testDb.agentOutbox.count({ where: { aggregateId: sessionId, topic: "agent.objective-reviewed-fill.dispatch" } }),
+        submitOutbox: await testDb.agentOutbox.count({ where: { aggregateId: sessionId, topic: "application.submit.dispatch" } }),
+      }
+      expect(beforeEvidenceRead).toEqual({ applicationTasks: 0, approvals: 0, reviewedFillOutbox: 0, submitOutbox: 0 })
+      if (partialSource) {
+        expect(reportResponse.status).toBe(404)
+        expect(jsonRecord((await jsonResponse(reportResponse)).error)?.code).toBe("objective_journey_report_unavailable")
+        const nodes = Array.isArray(graphContent?.nodes) ? graphContent.nodes.map(jsonRecord) : []
+        const greenhouseNodeIndex = nodes.findIndex(node => jsonString(node, "key") === "scout-greenhouse")
+        const greenhouseTaskId = jsonString(nodes[greenhouseNodeIndex], "taskId")
+        if (greenhouseNodeIndex < 0 || !greenhouseTaskId || !Number.isSafeInteger(graph.revision)) throw new Error("Partial Scout graph binding is unavailable")
+        const scout = await testDb.subAgentTask.findFirstOrThrow({ where: { id: greenhouseTaskId, sessionId, turnId, rootTaskId },
+          select: { id: true, role: true, taskType: true, status: true, result: true } })
+        const scoutResult = jsonRecord(scout.result), partialFacts = jsonRecord(scoutResult?.structuredResult)
+        const verification = jsonRecord(scoutResult?.taskGraphVerificationReport)
+        expect([scout.role, scout.taskType, scout.status, partialFacts?.status, verification?.status, verification?.reasonCode])
+          .toEqual(["scout", "job_discovery", "completed", "partial", "passed", "criteria_met"])
+
+        const manifest = jsonRecord(finalContent?.taskGraphSources)
+        const manifestSources = Array.isArray(manifest?.sources) ? manifest.sources.map(jsonRecord) : []
+        const greenhouseSource = manifestSources.find(source => source?.nodeIndex === greenhouseNodeIndex)
+        if (!greenhouseSource || greenhouseSource.role !== "scout" || greenhouseSource.taskStatus !== "completed"
+          || greenhouseSource.resultState !== "valid" || greenhouseSource.roleResultStatus !== "partial") {
+          throw new Error("Verified partial Scout manifest entry is unavailable")
+        }
+        const partialSourceKey = jsonString(greenhouseSource, "sourceKey")
+        if (!partialSourceKey) throw new Error("Partial Scout source key is unavailable")
+
+        const evidenceResponse = await getObjectiveJobEvidence(sessionId, finalItemId, "discoveredJobs", graph.revision, token)
+        expect(evidenceResponse.status).toBe(200)
+        expect(evidenceResponse.headers.get("Cache-Control")).toBe("private, no-store, max-age=0")
+        const evidenceEnvelope = await jsonResponse(evidenceResponse), jobEvidence = jsonRecord(evidenceEnvelope.jobEvidence)
+        expect(Object.keys(jobEvidence ?? {}).sort()).toEqual(["count", "coverage", "graphRevision", "group", "jobs", "schemaVersion"])
+        expect(jobEvidence).toMatchObject({ schemaVersion: "agent-harness.v2.objective-job-evidence.v1", graphRevision: graph.revision,
+          group: "discoveredJobs", coverage: "partial", count: seeded.jobs.length })
+        const evidenceJobs = Array.isArray(jobEvidence?.jobs) ? jobEvidence.jobs.map(jsonRecord) : []
+        expect(evidenceJobs).toHaveLength(seeded.jobs.length)
+        expect(evidenceJobs.every(job => Object.keys(job ?? {}).sort().join(",") ===
+          "company,location,ordinal,postingUrl,role,sourceKeys")).toBe(true)
+        const sourceKeyBySource = new Map<string, string>()
+        for (const source of manifestSources) {
+          const node = typeof source?.nodeIndex === "number" ? nodes[source.nodeIndex] : undefined
+          const key = jsonString(node, "key"), sourceKey = jsonString(source, "sourceKey")
+          if (key?.startsWith("scout-") && sourceKey) sourceKeyBySource.set(key.slice("scout-".length), sourceKey)
+        }
+        expect(sourceKeyBySource.get("greenhouse") === partialSourceKey).toBe(true)
+        const exactMembership = seeded.jobs.every((job, index) => {
+          const row = evidenceJobs.find(item => item?.company === `Synthetic Employer ${index + 1}`)
+          return row?.role === "Software Engineer" && row.location === "Dublin"
+            && Array.isArray(row.sourceKeys) && row.sourceKeys.length === 1 && row.sourceKeys[0] === sourceKeyBySource.get(job.source)
+        })
+        expect(exactMembership).toBe(true)
+        expect(new Set(evidenceJobs.flatMap(job => Array.isArray(job?.sourceKeys) ? job.sourceKeys : [])).size).toBe(3)
+        expect(JSON.stringify(jobEvidence)).not.toContain(greenhouseTaskId)
+        expect(JSON.stringify(jobEvidence)).not.toContain(rootTaskId)
+        expect(JSON.stringify(jobEvidence)).not.toContain(turnId)
+        expect(seeded.jobs.some(job => JSON.stringify(jobEvidence).includes(job.id))).toBe(false)
+
+        const foreignEvidence = await getObjectiveJobEvidence(sessionId, finalItemId, "discoveredJobs", graph.revision,
+          await signedBearer(ids.foreignUser))
+        expect(foreignEvidence.status).toBe(404)
+        expect(jsonRecord((await jsonResponse(foreignEvidence)).error)?.code).toBe("objective_job_evidence_unavailable")
+      } else {
+        expect(reportResponse.status).toBe(200)
+        const report = jsonRecord((await jsonResponse(reportResponse)).report)
+        expect(report?.reportedScoreFloor).toEqual({ status: "complete", minimumScore: 9, qualifyingJobCount: 0 })
+        expect(Array.isArray(report?.slots) ? report.slots.map(slot => jsonRecord(slot)?.reviewStatus) : []).toEqual(Array(8).fill("not_requested"))
+      }
       expect(await testDb.agentTurn.count({ where: { userId, sessionId } })).toBe(1)
-      expect(await testDb.applicationTask.count({ where: { userId, sessionId } })).toBe(0)
-      expect(await testDb.agentOutbox.count({ where: { aggregateId: sessionId, topic: "application.submit.dispatch" } })).toBe(0)
+      expect(await testDb.applicationTask.count({ where: { userId, sessionId } })).toBe(beforeEvidenceRead.applicationTasks)
+      expect(await testDb.agentApproval.count({ where: { userId, sessionId } })).toBe(beforeEvidenceRead.approvals)
+      expect(await testDb.agentOutbox.count({ where: { aggregateId: sessionId, topic: "agent.objective-reviewed-fill.dispatch" } }))
+        .toBe(beforeEvidenceRead.reviewedFillOutbox)
+      expect(await testDb.agentOutbox.count({ where: { aggregateId: sessionId, topic: "application.submit.dispatch" } }))
+        .toBe(beforeEvidenceRead.submitOutbox)
       selectedJobFullLoopPhase("objective_score_floor_nine_verified")
     } finally {
       if (priorReportScoreFloorWrite === undefined) delete process.env.AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED

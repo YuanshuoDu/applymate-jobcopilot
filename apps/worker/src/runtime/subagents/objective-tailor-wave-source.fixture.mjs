@@ -38,10 +38,11 @@ export function createObjectiveTailorWaveSourceModel({ task, userId, sessionId, 
       if (!result || result.error || !Array.isArray(jobs) || jobs.length < 2
         || jobs.some(job => job?.source !== source || typeof job.id !== "string")) throw new Error("fixture_scout_search_receipt_invalid")
       const evidence = jobs.map((job, index) => ({ id: `scout-${task.id}-${index}`, kind: "job", ref: job.id, source }))
-      const value = { schemaVersion: roleResultSchema, role, status: "completed",
+      const partial = process.env.APPLICATION_TASK_FULL_LOOP_PARTIAL_SOURCE === source
+      const value = { schemaVersion: roleResultSchema, role, status: partial ? "partial" : "completed",
         candidates: jobs.map((job, index) => ({ jobId: job.id, source, url: job.url, evidenceIds: [evidence[index].id] })),
         evidence, summary: "Observed synthetic saved roles in the selected source." }
-      say(`SOURCE_SCOUT_COMPLETED ${jobs.length}`)
+      say(`SOURCE_SCOUT_RESULT ${partial ? "partial" : "completed"} ${jobs.length}`)
       yield { type: "text_delta", text: JSON.stringify(value) }; yield { type: "completed", finishReason: "stop" }
       return
     }
