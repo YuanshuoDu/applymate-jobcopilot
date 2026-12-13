@@ -15,14 +15,17 @@ import { canonicalTaskGraphJson, taskGraphSnapshot, type TaskGraphSnapshot } fro
 import { materializeTaskGraphDependencyContext, type ScopedDependencyResult } from "./task-graph-dependency-context.js"
 import { validateTaskGraphRepairTargets } from "./task-graph-pg-create-repair-validation.js"
 import { loadTaskGraphDependencyResults } from "./task-graph-pg-dependency-context-loader.js"
-import { evaluateTaskGraphObjectiveCoverage } from "../planning/task-graph-objective-coverage.js"
+import { evaluateTaskGraphPlanObjectiveCoverage } from "./task-graph-plan-objective-coverage.js"
 import { isScheduledDraftTemplate, scheduledDraftPair, scheduledDraftTaskContext, selectVerifiedScheduledDraftCandidate, type ScheduledDraftCandidateBinding } from "./scheduled-draft-candidate.js"
 import { sourceIntentForTaskGraphNode } from "./task-graph-source-intent-context.js"
 import { scheduledScoutPlanCapacityAllowed } from "./scheduled-taskgraph-plan-capacity.js"
+import { isRegisteredObjectiveTaskGraphChildTemplate, objectiveTailorNodeKeys } from "./objective-task-graph-child-authority.js"
+import type { PreparedSteeringReconciliation } from "./steering-reconciliation-contract.js"
+import { assertWriterReviewPlan } from "./selected-job-batch-plan.js"
+import { assertSelectedJobBatchPlanAdmission } from "./selected-job-batch-correction-admission.js"
 
 const EXTERNAL_ACTION = /(?:^|[._-])(submit|send|publish|delete|mutate|execute)(?:$|[._-])/i
 const REGISTERED_NESTED_SCOUT = templatesForInteractiveScoutDelegation(TASK_GRAPH_TEMPLATES, TASK_GRAPH_TEMPLATES)?.scout
-
 export type CreatedGraphTasks = Readonly<{
   state: TaskGraphState
   snapshot: TaskGraphSnapshot
@@ -43,23 +46,11 @@ function safeProposalSize(proposal: TaskGraphProposal): void {
   if (Buffer.byteLength(JSON.stringify(proposal), "utf8") > TASK_GRAPH_LIMITS.maxProposalBytes) throw new Error("task_graph_proposal_too_large")
 }
 
-function assertWriterReviewPlan(nodes: readonly TaskGraphNodeProposal[]): void {
-  const byKey = new Map(nodes.map(node => [node.key, node] as const))
-  const usedReviewers = new Set<string>()
-  for (const writer of nodes) {
-    if (writer.templateId !== "cover_letter_writer") continue
-    const reviewers = writer.dependsOn.filter(key => byKey.get(key)?.templateId === "cover_letter_reviewer")
-    if (reviewers.length > 1 || reviewers.some(key => usedReviewers.has(key))) {
-      throw Object.assign(new Error("Selected-job Writer and Reviewer dependencies conflict"), { code: "task_graph_writer_review_conflict" })
-    }
-    reviewers.forEach(key => usedReviewers.add(key))
-  }
-}
-
 export async function createGraphTasks(
   client: Queryable, input: TaskGraphScheduleInput, parent: GraphParent, current: TaskGraphState,
   priorTaskIds: ReadonlyMap<string, string>, provenance?: Pick<LoadedGraph, "sourceInputCheckpointByNodeKey" | "currentInputCheckpoint">,
-  operationalFailureReuse?: OperationalFailureCapacityReuse,
+  operationalFailureReuse?: OperationalFailureCapacityReuse, objectiveTaskGraphChildAuthority = false,
+  preparedReconciliation?: PreparedSteeringReconciliation, objectiveTailorCommand = false,
 ): Promise<CreatedGraphTasks> {
   if (input.verificationRequirements?.status === "invalid") {
     throw Object.assign(new Error("Canonical objective verification requirements are invalid"), {
@@ -69,19 +60,27 @@ export async function createGraphTasks(
   const parentTask = { budgetSnapshot: parent.budgetSnapshot } as Pick<SubagentTaskRecord, "budgetSnapshot">
   const policy = policyFromTask(parentTask)
   safeProposalSize(input.proposal)
+  const tailorNodeKeys = objectiveTailorCommand ? objectiveTailorNodeKeys(input.proposal, input.templates) : undefined
+  if (objectiveTailorCommand && !tailorNodeKeys) throw new Error("objective_tailor_pair_invalid")
+  const coverageInput = tailorNodeKeys
+    ? { ...input, templates: { scout: TASK_GRAPH_TEMPLATES.scout, analyst: TASK_GRAPH_TEMPLATES.analyst, ...input.templates } }
+    : input
   if (input.proposal.nodes.length > policy.maxFanOut) throw new Error("task_graph_proposal_fan_out_limit")
   for (const [id, template] of Object.entries(input.templates)) safeTemplate(id, template)
   const applicationFillerCount = current.nodes.filter(node => node.templateId === APPLICATION_FILLER_TEMPLATE_ID).length + input.proposal.nodes.filter(node => node.templateId === APPLICATION_FILLER_TEMPLATE_ID).length
   if (applicationFillerCount > 1) throw Object.assign(new Error("TaskGraph Turn may contain at most one application filler"), { code: "task_graph_application_filler_limit" })
   const options = {
     registeredTemplateIds: new Set(Object.keys(input.templates)),
-    // Lifetime DAG size is independent from the active-child fan-out limit.
-    // createSubagentTask enforces fan-out against nonterminal rows on each insert.
+    // Lifetime DAG size and active-child fan-out are enforced independently.
     maxNodes: TASK_GRAPH_LIMITS.maxNodes,
     maxDepth: Math.min(TASK_GRAPH_LIMITS.maxDepth, policy.maxDepth),
   }
   const appended = appendTaskGraphProposal(current, input.proposal, options)
   if (!appended.ok) throw Object.assign(new Error(appended.error.message), { code: appended.error.code })
+  await assertSelectedJobBatchPlanAdmission({ client, scope: input.scope, current, proposedState: appended.state,
+    proposedNodes: input.proposal.nodes, templates: input.templates, priorTaskIds,
+    hasReplacementMode: !!(input.replaceUnstarted || input.replaceBranch || input.replaceOperationalFailure),
+    hasRootSuccessCriteria: input.rootSuccessCriteria !== undefined })
   if (!await scheduledScoutPlanCapacityAllowed(client, input.scope, appended.state.nodes)) {
     throw Object.assign(new Error("TaskGraph node limit exceeded"), { code: "node_limit" })
   }
@@ -117,8 +116,7 @@ export async function createGraphTasks(
   if (input.proposal.nodes.some(node => unverifiedAncestors.has(node.key))) {
     throw new Error("task_graph_dependency_unverified")
   }
-  const statuses = new Map(current.nodes.map(node => [node.key, node.status] as const))
-  const logicalStatuses = new Map(statuses)
+  const statuses = new Map(current.nodes.map(node => [node.key, node.status] as const)), logicalStatuses = new Map(statuses)
   for (const key of current.repairSatisfiedNodeKeys ?? []) logicalStatuses.set(key, "completed")
   const dependencies = new Map([...current.nodes, ...input.proposal.nodes].map(node => [node.key, node] as const))
   const preflightStatuses = new Map(statuses)
@@ -126,8 +124,8 @@ export async function createGraphTasks(
     const status = node.dependsOn.every(key => isPreflightDependency(key, logicalStatuses, dispositions, current.repairSatisfiedNodeKeys)) ? "queued" : "waiting"
     preflightStatuses.set(node.key, status); logicalStatuses.set(node.key, status)
   })
-  await validateTaskGraphRepairTargets(client, input, current, priorTaskIds)
-  const coverage = evaluateTaskGraphObjectiveCoverage(input.verificationRequirements ?? { status: "absent" }, appended.state.nodes, input.templates, input.scope.rootTaskId)
+  await validateTaskGraphRepairTargets(client, input, current, priorTaskIds, provenance)
+  const coverage = await evaluateTaskGraphPlanObjectiveCoverage({ client, input: coverageInput, nodes: appended.state.nodes, provenance, prepared: preparedReconciliation })
   if (coverage.status === "invalid") throw Object.assign(new Error("Canonical objective verification requirements are invalid"), {
     code: "task_graph_objective_requirements_invalid",
   })
@@ -179,7 +177,8 @@ export async function createGraphTasks(
     const contextDependencies = template.role === "analyst" ? dependencyResults
       : dependencyResults.map(({ sourceIntent: _sourceIntent, ...dependency }) => dependency)
     const context = status === "queued" && node.dependsOn.length > 0
-      ? materializeTaskGraphDependencyContext(candidateContext, input.scope, node.dependsOn, contextDependencies)
+      ? materializeTaskGraphDependencyContext(candidateContext, input.scope, node.dependsOn, contextDependencies,
+        tailorNodeKeys?.has(node.key) && node.templateId === "cover_letter_writer" ? { verifiedObjectiveTailorAnalystKeys: node.dependsOn } : undefined)
       : candidateContext
     const nestedScoutAuthority = node.templateId === "scout" && REGISTERED_NESTED_SCOUT
       && canonicalTaskGraphJson(template) === canonicalTaskGraphJson(REGISTERED_NESTED_SCOUT) ? "parent_template" as const : undefined
@@ -192,6 +191,7 @@ export async function createGraphTasks(
     }, true, {
       preserveEmptyAllowedActions: isApplicationFillerTemplate(node.templateId, template.role, template.taskType),
       taskGraphChildDeadline: true,
+      ...(objectiveTaskGraphChildAuthority && (isRegisteredObjectiveTaskGraphChildTemplate(node.templateId, template) || tailorNodeKeys?.has(node.key)) ? { objectiveTaskGraphChildAuthority: input.scope } : {}),
       ...(nestedScoutAuthority ? { nestedScoutAuthority } : {}),
     })
     if (status === "waiting") {

@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT } from '@jobcopilot/agent-protocol'
 
-import { isRetryableTurnStatus, parsePersistedRetryContent } from './retry-input'
+import { isRetryableTurnStatus, parsePersistedRetryContent, persistedRetryHasExactSponsorshipCountry } from './retry-input'
+import { RETRY_LINEAGE_SCHEMA_VERSION } from './retry-lineage'
 import { OBJECTIVE_LOCATION_REQUIREMENTS_SCHEMA_VERSION } from './types'
 
 afterEach(() => vi.unstubAllEnvs())
@@ -55,6 +56,57 @@ describe('persisted retry input', () => {
       content: [{ type: 'text', text: 'Discover and shortlist relevant jobs using my saved job-search preferences.' }],
       intent: { kind: 'interactive_discovery_shortlist', version: 1 },
     })
+  })
+
+  it('preserves the explicit sponsorship target country only on Objective retries', () => {
+    const sponsorshipTargetCountry = {
+      schemaVersion: 'agent-harness.v2.objective-sponsorship-target-country.v1',
+      countryCode: 'IE',
+    } as const
+    const base = {
+      goal: 'Retry sponsorship search',
+      content: [{ type: 'text', text: 'Retry sponsorship search' }],
+      intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT,
+    }
+
+    expect(parsePersistedRetryContent('turn-country', { ...base, sponsorshipTargetCountry }))
+      .toMatchObject({ sponsorshipTargetCountry })
+    expect(parsePersistedRetryContent('turn-country-legacy', { goal: base.goal, content: base.content }))
+      .not.toHaveProperty('sponsorshipTargetCountry')
+    for (const invalid of [
+      { ...sponsorshipTargetCountry, countryCode: 'XK' },
+      { ...sponsorshipTargetCountry, schemaVersion: 'agent-harness.v2.objective-sponsorship-target-country.v2' },
+      { ...sponsorshipTargetCountry, extra: true },
+    ]) {
+      expect(() => parsePersistedRetryContent('turn-country-invalid', { ...base, sponsorshipTargetCountry: invalid })).toThrow()
+    }
+    expect(() => parsePersistedRetryContent('turn-country-wrong-intent', {
+      goal: 'Retry discovery',
+      content: [{ type: 'text', text: 'Retry discovery' }],
+      intent: { kind: 'interactive_discovery_shortlist', version: 1 },
+      sponsorshipTargetCountry,
+    })).toThrow()
+  })
+
+  it('matches a retry country only to the same canonical Objective predecessor input', () => {
+    const ireland = { schemaVersion: 'agent-harness.v2.objective-sponsorship-target-country.v1', countryCode: 'IE' } as const
+    const base = {
+      goal: 'Retry sponsorship search',
+      content: [{ type: 'text', text: 'Retry sponsorship search' }],
+      intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT,
+      sponsorshipTargetCountry: ireland,
+    }
+
+    expect(persistedRetryHasExactSponsorshipCountry('turn-country', base, ireland)).toBe(true)
+    expect(persistedRetryHasExactSponsorshipCountry('turn-country-different', {
+      ...base, sponsorshipTargetCountry: { ...ireland, countryCode: 'US' },
+    }, ireland)).toBe(false)
+    expect(persistedRetryHasExactSponsorshipCountry('turn-country-legacy', {
+      goal: base.goal, content: base.content, intent: base.intent,
+    }, ireland)).toBe(false)
+    expect(persistedRetryHasExactSponsorshipCountry('turn-country-invalid', {
+      ...base, sponsorshipTargetCountry: { ...ireland, extra: true },
+    }, ireland)).toBe(false)
   })
 
   it('preserves the objective intent and valid verification requirements on retry', () => {
@@ -143,14 +195,28 @@ describe('persisted retry input', () => {
     })).toThrow()
   })
 
+  it('validates but does not copy a prior private retry receipt into the next retry', () => {
+    const base = { goal: 'Retry the same objective', content: [{ type: 'text', text: 'Retry the same objective' }] }
+    const receipt = { schemaVersion: RETRY_LINEAGE_SCHEMA_VERSION, predecessorTurnId: 'turn-before', acceptedInputId: 'input-before', acceptedSequence: '18' }
+    expect(parsePersistedRetryContent('turn-retry', { ...base, retryLineage: receipt })).toEqual(base)
+    for (const retryLineage of [
+      { ...receipt, acceptedSequence: '0' }, { ...receipt, extra: true }, { ...receipt, acceptedInputId: '' },
+    ]) expect(() => parsePersistedRetryContent('turn-retry', { ...base, retryLineage })).toThrow()
+  })
+
   it('rejects unknown fields and invalid values in persisted retry intent', () => {
     const base = { goal: 'Retry discovery', content: [{ type: 'text', text: 'Retry discovery' }] }
+    expect(() => parsePersistedRetryContent('turn-recovery', {
+      ...base,
+      materialDriftRecovery: { schemaVersion: 'agent-harness.v2.material-drift-recovery.v1' },
+    })).toThrow()
     for (const intent of [
       { kind: 'interactive_discovery_shortlist', version: 1, extra: true },
       { kind: 'other', version: 1 },
       { kind: 'interactive_discovery_shortlist', version: 2 },
       { kind: 'objective_task_graph_execution', version: 1, extra: true },
       { kind: 'objective_task_graph_execution', version: 2 },
+      { kind: 'objective_task_graph_execution', version: 1, materialDriftRecovery: { schemaVersion: 'agent-harness.v2.material-drift-recovery.v1' } },
     ]) {
       expect(() => parsePersistedRetryContent('turn-4', { ...base, intent })).toThrow()
     }

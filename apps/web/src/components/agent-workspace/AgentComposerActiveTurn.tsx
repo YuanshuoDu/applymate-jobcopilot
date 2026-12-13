@@ -2,7 +2,9 @@
 
 import React, { useReducer, useRef, type FormEvent } from 'react'
 import { ObjectiveReplacementCommandError, replaceAgentObjective } from './agent-objective-replacement-command'
+import { AgentLocationScopeControl } from './AgentLocationScopeControl'
 import type { TurnComposerController } from './agent-turn-commands'
+import { appliedPlanRevisionForMessage, appliedSteerStatusLabel } from './agent-applied-steer-status'
 import { useI18n } from '@/lib/i18n'
 
 const composerStatusLabel = {
@@ -75,7 +77,7 @@ export function AgentComposerActiveTurn({ controller }: { controller: TurnCompos
 }
 
 function ActiveTurnSession({ controller }: { controller: TurnComposerController }) {
-  const { t } = useI18n()
+  const { t, lang } = useI18n()
   const [replacement, dispatch] = useReducer(objectiveReplacementFormReducer, initialReplacementState)
   const pendingRef = useRef(false)
   const canOpenReplacement = controller.sessionStatus === 'running' && controller.activeTurn !== null
@@ -114,10 +116,10 @@ function ActiveTurnSession({ controller }: { controller: TurnComposerController 
     })
   }
 
-  if (!controller.activeTurn && !controller.messages.length && !controller.commandError && !replacement.open) return null
-
+  const showSessionArea = Boolean(controller.activeTurn || controller.messages.length || controller.commandError || replacement.open)
   return (
-    <div data-testid="active-turn-composer" style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6, marginBottom: 8, padding: '8px 10px', borderRadius: 8, background: 'rgba(79,70,229,0.05)', border: '1px solid rgba(79,70,229,0.14)', color: 'var(--text)', fontSize: 11 }}>
+    <>
+    {showSessionArea && <div data-testid="active-turn-composer" style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6, marginBottom: 8, padding: '8px 10px', borderRadius: 8, background: 'rgba(79,70,229,0.05)', border: '1px solid rgba(79,70,229,0.14)', color: 'var(--text)', fontSize: 11 }}>
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
         <span>{controller.activeTurn ? t(`agent.runStatus.${controller.activeTurn.status}`) : t('agent.messageStatus')}</span>
         {controller.activeTurn && (
@@ -177,16 +179,25 @@ function ActiveTurnSession({ controller }: { controller: TurnComposerController 
       )}
       {controller.messages.length > 0 && (
         <div aria-live="polite" style={{ flexBasis: '100%', minWidth: 0, display: 'grid', gap: 3, marginTop: 7 }}>
-          {controller.messages.map(message => (
-            <div key={message.clientMessageId} data-testid={`turn-message-${message.status}`} style={{ display: 'flex', gap: 6, alignItems: 'baseline' }}>
-              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1 }}>{message.text}</span>
-              <strong>{composerStatusLabel[message.status]}</strong>
-              {message.error && <span>{message.error}</span>}
-            </div>
-          ))}
+          {controller.messages.map(message => {
+            const revision = appliedPlanRevisionForMessage(message, controller.sessionId, controller.appliedSteeringMarkers)
+            const appliedStatus = revision === null ? null : appliedSteerStatusLabel(revision, lang)
+            return (
+              <div key={message.clientMessageId} data-testid={`turn-message-${message.status}`} style={{ display: 'flex', gap: 6, alignItems: 'baseline' }}>
+                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1 }}>{message.text}</span>
+                <strong>{composerStatusLabel[message.status]}</strong>
+                {appliedStatus && <span data-testid="steer-applied-plan-status">{appliedStatus}</span>}
+                {message.error && <span>{message.error}</span>}
+              </div>
+            )
+          })}
         </div>
       )}
-    </div>
+    </div>}
+    <AgentLocationScopeControl sessionId={controller.sessionId} activeTurn={controller.activeTurn}
+      sessionStatus={controller.sessionStatus} turnStateReadiness={controller.turnStateReadiness}
+      onAccepted={() => controller.refresh?.()} />
+    </>
   )
 }
 

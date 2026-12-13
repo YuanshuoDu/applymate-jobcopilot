@@ -1,7 +1,8 @@
 import type { ArtifactVersionReference } from "./role-results.js"
-import type { TaskGraphFinalSummaryBinding } from "./task-graph-final-summary-binding.js"
+import { readResolvedRepairTaskIds, type TaskGraphFinalSummaryBinding } from "./task-graph-final-summary-binding.js"
 import type { TaskGraphFinalSummary } from "./task-graph-final-summary.js"
 import { validateTaskGraphFollowUpBinding } from "./task-graph-follow-up-validation.js"
+import { readFinalExecutionFailureOutcomes } from "./task-graph-final-failure-outcomes.js"
 
 const ROLES = ["analyst", "prepare", "reviewer", "scout", "writer", "unsupported"] as const
 const TASK_STATES = ["queued", "running", "retrying", "waiting", "waiting_for_user", "completed", "failed", "interrupted", "cancelled", "closed"] as const
@@ -19,11 +20,17 @@ export type TaskGraphFollowUpSuggestion =
 /** Derives optional, bounded advice from a complete private current-summary binding. */
 export function reduceTaskGraphFollowUpSuggestions(binding: TaskGraphFinalSummaryBinding): readonly TaskGraphFollowUpSuggestion[] {
   try {
-    const facts = validateTaskGraphFollowUpBinding(binding)
+    const legacyBinding = { ...binding }
+    delete legacyBinding.resolvedRepairTaskIds
+    delete legacyBinding.executionFailureOutcomes
+    const facts = validateTaskGraphFollowUpBinding(legacyBinding), resolved = readResolvedRepairTaskIds(binding)
+    const failureOutcomes = readFinalExecutionFailureOutcomes(binding)
     if (!facts) return []
     const suggestions: TaskGraphFollowUpSuggestion[] = []
     for (const outcome of facts.outcomes.values()) {
-      if (outcome.taskStatus !== "completed" || outcome.resultState !== "valid" || outcome.roleResultStatus === "partial") {
+      const resolvedFailure = resolved.has(outcome.taskId) && outcome.taskStatus === "failed"
+      if ((!resolvedFailure && outcome.taskStatus !== "completed") || outcome.resultState !== "valid" || outcome.roleResultStatus === "partial") {
+        if (outcome.taskStatus === "failed" && failureOutcomes.has(outcome.taskId)) continue
         suggestions.push({ kind: "inspect_task_result", taskId: outcome.taskId, role: outcome.role, taskStatus: outcome.taskStatus, resultState: outcome.resultState })
       }
     }

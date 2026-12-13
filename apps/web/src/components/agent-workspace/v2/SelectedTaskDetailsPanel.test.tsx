@@ -7,7 +7,7 @@ vi.mock('@/lib/i18n', async importOriginal => ({
   useI18n: () => ({ lang: 'en', t: (key: string) => key }),
 }))
 
-import { SelectedTaskDetailsPanel, selectAuthorizedWaitTarget } from './SelectedTaskDetailsPanel'
+import { SelectedTaskDetailsPanel } from './SelectedTaskDetailsPanel'
 import type { ChildWorkerTask } from './ChildWorkerAttachView'
 import type { TimelineItem } from './timeline-reducer'
 import type { SupervisorTurnSummary } from './task-tree-projection'
@@ -32,8 +32,9 @@ describe('SelectedTaskDetailsPanel', () => {
   it('keeps worker activity and interrupt controls beside the read-only wait card', () => {
     const html = renderToStaticMarkup(<SelectedTaskDetailsPanel
       sessionId="session-1" selectedNode={node} selectedWorker={child} selectedTurn={turn} selectedItem={item}
-      tasks={[child]} turns={[turn]} items={[item]} treeNodes={[node, { id: 'task:target-1', kind: 'task', label: 'Target', status: 'queued' }]}
+      tasks={[child]} turns={[turn]} items={[item]}
       lifecycleRevision={4} onSelectNode={vi.fn()} onReturnToCurrent={vi.fn()}
+      onOpenWaitTarget={vi.fn(async () => 'selected' as const)} onWaitScopeChange={vi.fn()}
       onAccepted={vi.fn()} onConflict={vi.fn()}
     />)
     expect(html).toContain('data-agent-supervisor-selection="true"')
@@ -42,13 +43,33 @@ describe('SelectedTaskDetailsPanel', () => {
     expect(html).toContain('data-child-worker-attach="true"')
     expect(html).toContain('Send follow-up')
     expect(html).toContain('Interrupt task and descendants')
+    expect(html).not.toContain('data-selected-worker-draft-disclosure')
   })
 
-  it('selects a target only when its task node is still in the current tree', () => {
-    const onSelect = vi.fn()
-    selectAuthorizedWaitTarget('target-1', new Set(['target-1']), onSelect)
-    selectAuthorizedWaitTarget('foreign-1', new Set(['target-1']), onSelect)
-    expect(onSelect).toHaveBeenCalledOnce()
-    expect(onSelect).toHaveBeenCalledWith('task:target-1')
+  it('adds a closed saved-draft disclosure for the selected completed Writer child only', () => {
+    const artifactRef = { artifactId: 'draft-1', version: 2, contentHash: `sha256:${'a'.repeat(64)}`, sourceDigest: `sha256:${'b'.repeat(64)}` }
+    const root: ChildWorkerTask = {
+      id: 'root-1', sessionId: 'session-1', turnId: 'turn-1', rootTaskId: 'root-1',
+      role: 'orchestrator', taskType: 'root', status: 'completed', goal: 'Write a letter', hasResult: false,
+    }
+    const parent: ChildWorkerTask = {
+      id: 'parent-1', sessionId: 'session-1', turnId: 'turn-1', rootTaskId: 'root-1', parentTaskId: 'root-1',
+      role: 'analyst', taskType: 'analysis', status: 'completed', goal: 'Collect sources', hasResult: true,
+    }
+    const writer: ChildWorkerTask = {
+      id: 'writer-1', sessionId: 'session-1', turnId: 'turn-1', rootTaskId: 'root-1', parentTaskId: 'parent-1',
+      role: 'writer', taskType: 'cover_letter_draft', status: 'completed', goal: 'Write a cover letter', hasResult: true, artifactRef,
+    }
+    const writerNode: TaskTreeNode = { id: 'task:writer-1', kind: 'task', label: 'Cover letter', status: 'completed' }
+    const html = renderToStaticMarkup(<SelectedTaskDetailsPanel
+      sessionId="session-1" selectedNode={writerNode} selectedWorker={writer} selectedTurn={turn} selectedItem={undefined}
+      tasks={[root, parent, writer]} turns={[turn]} items={[]} lifecycleRevision={4}
+      onSelectNode={vi.fn()} onReturnToCurrent={vi.fn()} onOpenWaitTarget={vi.fn(async () => 'selected' as const)}
+      onWaitScopeChange={vi.fn()} onAccepted={vi.fn()} onConflict={vi.fn()}
+    />)
+    expect(html).toContain('data-selected-worker-draft-disclosure="true"')
+    expect(html).toContain('Open saved draft')
+    expect(html).not.toContain('data-selected-job-draft="true"')
   })
+
 })

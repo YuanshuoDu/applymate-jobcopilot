@@ -1,4 +1,6 @@
+import type { PlanLedgerReadiness, PlanLedgerStatus, TaskGraphVerificationDisplayNode, TaskGraphVerificationSummary } from '@jobcopilot/agent-protocol'
 import type { Lang } from './i18n'
+import { repairSummaryProvesChecks, type PlanLedgerWithRepairTargetGoals } from './task-graph-repair-display'
 
 export const TASK_GRAPH_PLAN_LABELS = {
   en: {
@@ -15,6 +17,8 @@ export const TASK_GRAPH_PLAN_LABELS = {
     'agent.taskGraph.readiness.ready': 'Ready to start',
     'agent.taskGraph.readiness.waitingForDependencies': 'Waiting for dependencies',
     'agent.taskGraph.readiness.blockedDependency': 'Blocked by a dependency',
+    'agent.taskGraph.readiness.waitingForRepair': 'Waiting for repair',
+    'agent.taskGraph.readiness.repairEvidenceUnavailable': 'Repair verification evidence unavailable',
     'agent.taskGraph.readiness.active': 'In progress',
     'agent.taskGraph.readiness.terminal': 'Finished',
     'agent.taskGraph.readiness.unavailable': 'Unavailable',
@@ -30,6 +34,8 @@ export const TASK_GRAPH_PLAN_LABELS = {
     'agent.taskGraph.status.closed': 'Closed',
     'agent.taskGraph.repairAttemptFor': 'Repair attempt for',
     'agent.taskGraph.repairChecksNeedingAttention': 'Related checks needing attention',
+    'agent.taskGraph.failedBranchReplacement.reason': 'The previous branch did not pass verification. The marked tasks replaced it.',
+    'agent.taskGraph.failedBranchReplacement.successor': 'Current replacement',
     'agent.taskGraph.verification.title': 'Verification',
     'agent.taskGraph.verification.passed': 'Passed',
     'agent.taskGraph.verification.failed': 'Failed',
@@ -40,6 +46,7 @@ export const TASK_GRAPH_PLAN_LABELS = {
     'agent.taskGraph.verification.failedCount': 'failed',
     'agent.taskGraph.verification.unverifiedCount': 'unverified',
     'agent.taskGraph.verification.candidate_count_gte': 'At least this many candidates',
+    'agent.taskGraph.verification.candidate_location_in': 'Candidates match the requested locations',
     'agent.taskGraph.verification.finding_count_gte': 'At least this many findings',
     'agent.taskGraph.verification.evidence_count_gte': 'At least this many evidence items',
     'agent.taskGraph.verification.all_candidates_have_evidence': 'All candidates have evidence',
@@ -85,6 +92,8 @@ export const TASK_GRAPH_PLAN_LABELS = {
     'agent.taskGraph.readiness.ready': '已就绪，可开始',
     'agent.taskGraph.readiness.waitingForDependencies': '等待依赖项完成',
     'agent.taskGraph.readiness.blockedDependency': '被依赖项阻止',
+    'agent.taskGraph.readiness.waitingForRepair': '等待修复',
+    'agent.taskGraph.readiness.repairEvidenceUnavailable': '修复核验证据不可用',
     'agent.taskGraph.readiness.active': '进行中',
     'agent.taskGraph.readiness.terminal': '已结束',
     'agent.taskGraph.readiness.unavailable': '不可用',
@@ -100,6 +109,8 @@ export const TASK_GRAPH_PLAN_LABELS = {
     'agent.taskGraph.status.closed': '已关闭',
     'agent.taskGraph.repairAttemptFor': '修复尝试：',
     'agent.taskGraph.repairChecksNeedingAttention': '相关待处理检查',
+    'agent.taskGraph.failedBranchReplacement.reason': '上一分支未通过验证。标记任务已接手。',
+    'agent.taskGraph.failedBranchReplacement.successor': '当前替代项',
     'agent.taskGraph.verification.title': '验证结果',
     'agent.taskGraph.verification.passed': '已通过',
     'agent.taskGraph.verification.failed': '未通过',
@@ -110,6 +121,7 @@ export const TASK_GRAPH_PLAN_LABELS = {
     'agent.taskGraph.verification.failedCount': '未通过',
     'agent.taskGraph.verification.unverifiedCount': '未验证',
     'agent.taskGraph.verification.candidate_count_gte': '候选职位数量至少',
+    'agent.taskGraph.verification.candidate_location_in': '候选职位符合指定地点',
     'agent.taskGraph.verification.finding_count_gte': '分析结果数量至少',
     'agent.taskGraph.verification.evidence_count_gte': '证据项数量至少',
     'agent.taskGraph.verification.all_candidates_have_evidence': '候选职位均有证据',
@@ -147,4 +159,73 @@ export type TaskGraphPlanLabelKey = keyof typeof TASK_GRAPH_PLAN_LABELS.en
 
 export function taskGraphPlanLabel(lang: Lang, key: TaskGraphPlanLabelKey): string {
   return lang === 'zh' ? TASK_GRAPH_PLAN_LABELS.zh[key] : TASK_GRAPH_PLAN_LABELS.en[key]
+}
+
+const READINESS_LABELS: Record<PlanLedgerReadiness, TaskGraphPlanLabelKey> = {
+  ready: 'agent.taskGraph.readiness.ready',
+  waiting_for_dependencies: 'agent.taskGraph.readiness.waitingForDependencies',
+  blocked_dependency: 'agent.taskGraph.readiness.blockedDependency',
+  active: 'agent.taskGraph.readiness.active',
+  terminal: 'agent.taskGraph.readiness.terminal',
+  unavailable: 'agent.taskGraph.readiness.unavailable',
+}
+const BLOCKING_STATUSES = new Set<PlanLedgerStatus>(['failed', 'interrupted', 'cancelled', 'closed'])
+type PlanNode = PlanLedgerWithRepairTargetGoals['nodes'][number]
+
+/** Chooses display labels from the identity-matched owner read and its positional verification summary. */
+export function projectTaskGraphReadinessLabels(
+  plan: PlanLedgerWithRepairTargetGoals,
+  verification: TaskGraphVerificationSummary | null,
+  repairAttention: readonly TaskGraphVerificationDisplayNode[],
+): readonly (readonly TaskGraphPlanLabelKey[])[] {
+  const byKey = new Map(plan.nodes.map(node => [node.key, node] as const))
+  return plan.nodes.map((node): TaskGraphPlanLabelKey[] => {
+    const current = [READINESS_LABELS[node.readiness]]
+    if (node.readiness !== 'blocked_dependency' || (node.status !== 'queued' && node.status !== 'waiting')) return current
+    const blockers = blockingDependencies(node, byKey)
+    if (!blockers) return current
+
+    const candidates = plan.nodes.flatMap((repair, index) => {
+      const targetIndex = repair.repairTargetNodeIndex
+      const target = targetIndex === undefined ? undefined : plan.nodes[targetIndex]
+      return targetIndex !== undefined && target?.status === 'failed' && blockers.has(target)
+        && node.dependencies.some(dependency => dependency.key === target.key) && repair.repairTargetCheckIndexes?.length
+        ? [{ repair, index, target, targetIndex }] : []
+    })
+    if (candidates.length !== 1) return current
+    const { repair, index, target, targetIndex } = candidates[0]!
+    const attention = repairAttention[index]
+    const targetReport = verification?.nodes[targetIndex]
+    const coversAll = attention && attention.status !== 'unavailable' && targetReport && targetReport.status !== 'unavailable'
+      && attention.totalCount === repair.repairTargetCheckIndexes?.length
+      && attention.totalCount === targetReport.failedCount + targetReport.unverifiedCount
+    const proof = verification?.nodes[index]
+    if (repair.status === 'completed') {
+      if (!repairSummaryProvesChecks(proof, attention)) return [...current, 'agent.taskGraph.readiness.repairEvidenceUnavailable']
+      if (!coversAll || blockers.size !== 1) return current
+      const ready = node.status === 'queued' && node.dependencies.every(dependency =>
+        dependency.key === target.key || dependency.status === 'completed')
+      return [READINESS_LABELS[ready ? 'ready' : 'waiting_for_dependencies']]
+    }
+    if (repair.status && BLOCKING_STATUSES.has(repair.status) && (!proof || proof.status === 'unavailable')) {
+      return [...current, 'agent.taskGraph.readiness.repairEvidenceUnavailable']
+    }
+    if (coversAll && blockers.size === 1 && (repair.status === 'running' || repair.status === 'queued' && repair.readiness === 'ready')) {
+      return ['agent.taskGraph.readiness.waitingForRepair']
+    }
+    return current
+  })
+}
+
+function blockingDependencies(node: PlanNode, byKey: ReadonlyMap<string, PlanNode>): ReadonlySet<PlanNode> | null {
+  const visited = new Set<string>(), blockers = new Set<PlanNode>()
+  const visit = (edge: PlanNode['dependencies'][number]): boolean => {
+    const dependency = byKey.get(edge.key)
+    if (!dependency?.status || dependency.status !== edge.status) return false
+    if (visited.has(edge.key)) return true
+    visited.add(edge.key)
+    if (BLOCKING_STATUSES.has(dependency.status)) blockers.add(dependency)
+    return dependency.dependencies.every(visit)
+  }
+  return node.dependencies.every(visit) ? blockers : null
 }

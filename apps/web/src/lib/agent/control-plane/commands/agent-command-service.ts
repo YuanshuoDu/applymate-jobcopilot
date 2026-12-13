@@ -6,16 +6,12 @@ import { AgentCommandError, activeTurnChanged, automationCannotSteerUserTurn, in
 import { assertContent, dispositionFromEvent } from "./command-content"
 import { cancelExecutionInTransaction, interruptActiveTurn, type CancelExecutionCommand } from "./execution-cancellation"
 import { isRetryableTurnStatus, parsePersistedRetryContent } from "./retry-input"
+import { acceptRetriedInput } from "./retry-lineage"
+import { requirePersistedRootBudgetSnapshot } from "../root-output-token-budget"
 import { assertSteeringCapacity } from "./steering-capacity"
 import {
-  acceptInputFacts,
-  assertExpectedTurn,
-  createRootTurn,
-  findActiveTurn,
-  findExistingCommand,
-  lockOpenSession,
-  fallbackDisposition,
-  type CommandTransaction,
+  acceptInputFacts, assertExpectedTurn, createRootTurn, fallbackDisposition,
+  findActiveTurn, findExistingCommand, lockOpenSession, type CommandTransaction,
 } from "./transaction"
 import { lockOwnedSessionForObjectiveReplacement } from "./session-control"
 import type {
@@ -232,7 +228,7 @@ export class AgentCommandService {
 
       const target = await tx.agentTurn.findFirst({
         where: { id: command.targetTurnId, sessionId: command.sessionId, userId: command.userId },
-        select: { id: true, status: true, revision: true, input: true },
+        select: { id: true, status: true, revision: true, input: true, source: true, executionMode: true, budgetSnapshot: true },
       })
       if (!target || !isRetryableTurnStatus(target.status)) throw retryTargetInvalid(command.targetTurnId, target?.status ?? null)
       if (command.expectedRevision !== undefined && command.expectedRevision !== null && command.expectedRevision !== target.revision) {
@@ -242,9 +238,10 @@ export class AgentCommandService {
       if (active) throw retryActiveConflict(active.id)
       const persisted = parsePersistedRetryContent(target.id, target.input)
 
-      const created = await createRootTurn(tx, command, persisted.content, persisted.goal, persisted.selectedJobPreparation, persisted.intent, persisted.verificationRequirements)
-      const facts = await acceptInputFacts(tx, command, persisted.content, created, "follow_up", "started", true)
-      return { ...facts, disposition: "started" as const }
+      const retryBudgetSnapshot = requirePersistedRootBudgetSnapshot(target.budgetSnapshot)
+      const created = await createRootTurn(tx, command, persisted.content, persisted.goal, persisted.selectedJobPreparation,
+        persisted.intent, persisted.verificationRequirements, undefined, persisted.sponsorshipTargetCountry, { budgetSnapshot: retryBudgetSnapshot })
+      return acceptRetriedInput(tx, command, target, persisted, () => acceptInputFacts(tx, command, persisted.content, created, "follow_up", "started", true))
     })
   }
 }

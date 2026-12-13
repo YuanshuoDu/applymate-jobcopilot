@@ -1,10 +1,12 @@
 import { describe, expect, it } from "vitest"
 import { createHash } from "node:crypto"
+import { readFileSync } from "node:fs"
 
-import { TASK_GRAPH_LIMITS, type TaskGraphState, type TaskGraphVerificationDisposition } from "../planning/task-graph.js"
+import { appendTaskGraphProposal, createInitialTaskGraphState, TASK_GRAPH_LIMITS, type TaskGraphState, type TaskGraphVerificationDisposition } from "../planning/task-graph.js"
 import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, TASK_GRAPH_VERIFICATION_SCHEMA_VERSION_V2 } from "../planning/task-graph-verification.js"
 import { canonicalTaskGraphJson, parseTaskGraphEvent, parseTaskGraphSnapshot, taskGraphLifecycleKey, taskGraphSnapshot,
   taskGraphState, taskGraphWaitLifecycleKey, TASK_GRAPH_SNAPSHOT_VERSION } from "./task-graph-snapshot.js"
+import { resolveRootPlanCriteria, resolveRootPlanCriteriaReadback } from "./root-plan-criteria.js"
 import { ROLE_RESULT_SCHEMA } from "./role-results.js"
 
 const queuedEvent = {
@@ -73,6 +75,57 @@ describe("taskGraphWaitLifecycleKey", () => {
     for (const waitId of ["", " ", " wait-row-a", "wait-row-a "]) {
       expect(() => taskGraphWaitLifecycleKey("root-1", "scout-node", 3, waitId)).toThrow("task_graph_wait_identity_invalid")
     }
+  })
+})
+
+describe("Worker pinned Workbench snapshot fixture", () => {
+  it("reconstructs the frozen location-replanned bytes and enforces the owned Root goal pin", () => {
+    const frozenBytes = readFileSync(new URL("./fixtures/workbench-root-plan-v2.json", import.meta.url), "utf8")
+    const frozen = parseTaskGraphSnapshot(frozenBytes)
+    const rootGoal = "Review verified candidates"
+    const privateAdditionalCriterion = "Private Root criterion"
+    const options = { registeredTemplateIds: new Set(["scout", "analyst"]),
+      maxNodes: TASK_GRAPH_LIMITS.maxNodes, maxDepth: TASK_GRAPH_LIMITS.maxDepth }
+    const v1Scout = { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "scout",
+      criteria: [{ id: "candidate-count", check: { kind: "candidate_count_gte", minimum: 1 } }] } as const
+    const v1Analyst = { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "analyst",
+      criteria: [{ id: "finding-present", check: { kind: "finding_count_gte", minimum: 1 } }] } as const
+    const v2Scout = { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION_V2, role: "scout",
+      criteria: [{ id: "candidate-location", check: { kind: "candidate_location_in", locations: ["cork", "dublin"] } }] } as const
+    const v2Analyst = { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION_V2, role: "analyst",
+      criteria: [{ id: "finding-present", check: { kind: "finding_count_gte", minimum: 1 } }] } as const
+
+    const initial = appendTaskGraphProposal(createInitialTaskGraphState(), { expectedRevision: 0, nodes: [
+      { key: "scout", templateId: "scout", goal: "Find candidates", successCriteria: ["Return source evidence"], dependsOn: [], verification: v1Scout },
+      { key: "analyst", templateId: "analyst", goal: "Analyze candidates", successCriteria: ["Return one finding"], dependsOn: ["scout"], verification: v1Analyst },
+    ] }, options)
+    expect(initial.ok).toBe(true)
+    if (!initial.ok) throw new Error("worker_initial_plan_rejected")
+
+    const replanned = appendTaskGraphProposal(initial.state, { expectedRevision: initial.state.revision, nodes: [
+      { key: "confirmed-scout", templateId: "scout", goal: "Find candidates", successCriteria: ["Return source evidence"], dependsOn: [], verification: v2Scout },
+      { key: "confirmed-analyst", templateId: "analyst", goal: "Analyze candidates", successCriteria: ["Return one finding"], dependsOn: ["confirmed-scout"], verification: v2Analyst },
+    ] }, options)
+    expect(replanned.ok).toBe(true)
+    if (!replanned.ok) throw new Error("worker_location_replan_rejected")
+
+    const pinned = resolveRootPlanCriteria(rootGoal, [], [privateAdditionalCriterion])
+    expect(pinned).toEqual({ status: "persist", criteria: [rootGoal, privateAdditionalCriterion] })
+    if (pinned.status !== "persist") throw new Error("worker_root_pin_rejected")
+    const taskIds = new Map([
+      ["scout", "subagent-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeec"],
+      ["analyst", "subagent-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeed"],
+      ["confirmed-scout", "subagent-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeea"],
+      ["confirmed-analyst", "subagent-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeeb"],
+    ])
+    const rebuilt = taskGraphSnapshot({ ...replanned.state, rootSuccessCriteria: pinned.criteria }, taskIds)
+    expect(rebuilt.nodes.map(node => node.key)).toEqual(["scout", "analyst", "confirmed-scout", "confirmed-analyst"])
+    expect(canonicalTaskGraphJson(rebuilt)).toBe(canonicalTaskGraphJson(frozen))
+    expect(resolveRootPlanCriteriaReadback(rootGoal, [], rebuilt.rootSuccessCriteria)).toEqual({
+      valid: true, criteria: [rootGoal, privateAdditionalCriterion],
+    })
+    expect(resolveRootPlanCriteriaReadback(rootGoal, [], ["Different Root goal", privateAdditionalCriterion]))
+      .toEqual({ valid: false })
   })
 })
 
@@ -424,6 +477,35 @@ describe("parseTaskGraphSnapshot", () => {
     }]))).toThrow("task_graph_snapshot_verification_invalid")
     expect(() => parseTaskGraphSnapshot(snapshotWithNodes([{
       ...storedNode("invalid-audit"), templateId: "scheduled_audit", verification: analystVerification, verificationDisposition: "typed",
+    }]))).toThrow("task_graph_snapshot_verification_invalid")
+  })
+
+  it("round-trips exact two-Job batch templates and rejects noncatalog or typed variants", () => {
+    const nodes = [
+      { ...storedNode("writer-a"), templateId: "cover_letter_writer_slot_1", depth: 1 },
+      { ...storedNode("reviewer-a", ["writer-a"]), templateId: "cover_letter_reviewer_slot_1", depth: 2 },
+      { ...storedNode("writer-b"), templateId: "cover_letter_writer_slot_2", depth: 1 },
+      { ...storedNode("reviewer-b", ["writer-b"]), templateId: "cover_letter_reviewer_slot_2", depth: 2 },
+    ].map(node => ({ ...node, status: "queued" as const }))
+    const taskIds = new Map(nodes.map(node => [node.key, node.taskId] as const))
+    const state: TaskGraphState = { revision: 1, nodes, appliedEvents: [] }
+    const written = taskGraphSnapshot(state, taskIds)
+    const restored = parseTaskGraphSnapshot(canonicalTaskGraphJson(written))
+
+    expect(restored.nodes.map(node => [node.templateId, node.verificationDisposition])).toEqual([
+      ["cover_letter_writer_slot_1", "specialized"], ["cover_letter_reviewer_slot_1", "specialized"],
+      ["cover_letter_writer_slot_2", "specialized"], ["cover_letter_reviewer_slot_2", "specialized"],
+    ])
+    expect(restored).toEqual(written)
+    for (const templateId of ["cover_letter_writer_slot_0", "cover_letter_writer_slot_5", "cover_letter_reviewer_slot_5",
+      "cover_letter_writer_slot_01", "cover_letter_writer_slot_1_extra"]) {
+      expect(() => parseTaskGraphSnapshot(snapshotWithNodes([{
+        ...storedNode("invalid"), templateId, verificationDisposition: "specialized",
+      }]))).toThrow("task_graph_snapshot_verification_disposition_invalid")
+    }
+    expect(() => parseTaskGraphSnapshot(snapshotWithNodes([{
+      ...storedNode("typed"), templateId: "cover_letter_writer_slot_1", verification: analystVerification,
+      verificationDisposition: "typed",
     }]))).toThrow("task_graph_snapshot_verification_invalid")
   })
 

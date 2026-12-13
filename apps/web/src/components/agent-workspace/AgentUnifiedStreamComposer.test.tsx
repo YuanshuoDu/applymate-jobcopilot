@@ -1,4 +1,8 @@
 import { readFileSync } from 'node:fs'
+import React from 'react'
+import { renderToString } from 'react-dom/server'
+import { SessionProvider } from 'next-auth/react'
+import { ToastProvider } from '@/components/ui'
 import {
   canStartOrdinaryChat,
   isObjectiveDraftPending,
@@ -8,19 +12,75 @@ import {
   type AgentObjectiveContextFormState,
 } from './AgentObjectiveContextForm'
 import { canShowObjectiveContextEntry } from './AgentUnifiedStreamComposer'
+import { AgentUnifiedStream } from './AgentUnifiedStream'
+import { AgentTurnComposerProvider, type TurnComposerController } from './agent-turn-commands'
+import type { TimelineSteeringMarkerPayload } from './v2/timeline-steering-markers'
+import type { AgentTimelineSnapshot } from './v2/use-agent-timeline'
+import type { AgentUnifiedStreamProps } from './AgentUnifiedStream.types'
 
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+
+vi.mock('./AgentUnifiedStreamHeader', () => ({ AgentUnifiedStreamHeader: () => null }))
+vi.mock('./AgentLiveStreamBody', () => ({ AgentLiveStreamBody: () => null }))
 
 const source = readFileSync(new URL('./AgentUnifiedStreamComposer.tsx', import.meta.url), 'utf8')
 const streamSource = readFileSync(new URL('./AgentUnifiedStream.tsx', import.meta.url), 'utf8')
 const formSource = readFileSync(new URL('./AgentObjectiveContextForm.tsx', import.meta.url), 'utf8')
 const taskModeSource = readFileSync(new URL('./agent-composer-task-mode.ts', import.meta.url), 'utf8')
+const countrySource = readFileSync(new URL('./AgentTaskSponsorshipCountry.tsx', import.meta.url), 'utf8')
 
 const emptyFormState: AgentObjectiveContextFormState = {
-  objective: '', context: '', open: false, pending: false, accepted: false, error: null,
+  objective: '', context: '', sponsorshipTargetCountryCode: '', open: false, pending: false, accepted: false, error: null,
 }
 
 describe('Agent unified stream composer', () => {
+  it('forwards only current non-restoring Session markers through the provider to the rendered message', () => {
+    const appliedSteeringMarkers = [{
+        schemaVersion: 'agent-harness.steering-marker.v1', kind: 'applied', status: 'applied',
+        sessionId: 'session_1', turnId: 'turn_1', taskId: 'root_1', stepId: 'step_1', inputId: 'input_1',
+        idempotencyKey: 'steering-marker:session_1:turn_1:input_1', obligationId: 'steering:input_1',
+        goalRevision: 2, planRevision: 3, acceptedSequence: '12',
+      }] satisfies TimelineSteeringMarkerPayload[]
+    const controller: TurnComposerController = {
+      sessionId: 'session_1', activeTurn: { id: 'turn_1', status: 'in_progress', revision: 2 },
+      sessionStatus: 'running', delivery: 'steer', setDelivery: () => {}, chatInput: '', setChatInput: () => {}, sending: false,
+      messages: [{ clientMessageId: 'client_1', text: 'Add Berlin', delivery: 'steer', status: 'accepted', inputId: 'input_1', turnId: 'turn_1' }],
+      appliedSteeringMarkers, commandError: null, send: () => {}, interrupt: () => {}, interrupting: false,
+    }
+    const render = (selectedSessionId: string, timelineSessionId: string, restoring: boolean) => {
+      const timeline: AgentTimelineSnapshot = {
+        sessionId: timelineSessionId, items: [], lastEventId: null, lifecycleRevision: 0, cognitiveAgenda: null,
+        cognitiveAgendas: [], approvalLedger: {
+          sessionId: timelineSessionId, approvals: [], pending: [], pendingActions: [], currentPending: null, pendingCount: 0,
+        }, steeringMarkers: {
+          observed: [], applied: appliedSteeringMarkers, active: [], observedCount: 0,
+          appliedCount: appliedSteeringMarkers.length, activeCount: 0,
+        }, connection: 'connected', restoring, error: null,
+      }
+      const props: AgentUnifiedStreamProps = {
+        log: [], running: false, summary: null, applyQueue: [], waitingQuestion: null,
+        savedCount: 0, pendingCount: 0, autonomousMode: false, resetVersion: 0,
+        resumeSessionId: selectedSessionId, timeline,
+        onAnswerQuestion: () => {}, onAnswerOrchestrator: () => {}, onApplied: () => {}, onSessionRecorded: () => {},
+      }
+      return renderToString(
+        <ToastProvider>
+          <SessionProvider session={null}>
+            <AgentTurnComposerProvider value={controller}>
+              <AgentUnifiedStream {...props} />
+            </AgentTurnComposerProvider>
+          </SessionProvider>
+        </ToastProvider>,
+      )
+    }
+
+    const currentSessionHtml = render('session_1', 'session_1', false)
+    expect(currentSessionHtml).toContain('Applied to plan · revision 3')
+    expect(currentSessionHtml).toContain('Accepted')
+    expect(render('session_2', 'session_2', false)).not.toContain('steer-applied-plan-status')
+    expect(render('session_1', 'session_1', true)).not.toContain('steer-applied-plan-status')
+  })
+
   it('uses the active V2 turn composer and creates a session for a new draft', () => {
     expect(source).toContain('turnComposer.send(outgoing)')
     expect(source).toContain("fetch('/api/agent/sessions'")
@@ -72,7 +132,7 @@ describe('Agent unified stream composer', () => {
     expect(isObjectiveDraftPending(failed)).toBe(true)
 
     expect(source).toContain('const objectiveContextEntryAvailable = canShowObjectiveContextEntry(Boolean(resumeSessionId), timelineRestoring, Boolean(turnComposer), liveBlocks.length, waitingForAnswer)')
-    expect(source).toContain('<AgentObjectiveContextForm')
+    expect(source).toContain('<AgentObjectiveContextEntry')
     expect(source).toContain('available={objectiveContextEntryAvailable}')
     expect(formSource).toContain('if (!available) return null')
     expect(formSource.indexOf('useReducer(objectiveContextFormReducer')).toBeLessThan(formSource.indexOf('if (!available) return null'))
@@ -99,6 +159,18 @@ describe('Agent unified stream composer', () => {
     expect(source).toContain('resolveComposerTaskAvailability({')
   })
 
+  it('scopes the Task country control to ready recovery, available Task mode, and the selected Session', () => {
+    expect(source).toContain('snapshot: taskRecovery.snapshot')
+    expect(source).toContain('selectedSessionId: resumeSessionId ?? null')
+    expect(source).toContain("composerMode === 'task' && taskAvailability.kind === 'available' && taskRecovery.canStartTask")
+    expect(source).toContain('{taskCountry.enabled && <AgentTaskSponsorshipCountry')
+    expect(source).toContain('sponsorshipTargetCountryCode: taskCountry.countryCode || undefined')
+    expect(source).toContain('onTaskCountryReset: taskCountry.clear')
+    expect(countrySource).toContain('input.snapshot.kind === \'ready\' ? input.snapshot.accountScope : null')
+    expect(countrySource).not.toContain('localStorage')
+    expect(countrySource).not.toContain('data-account-scope')
+  })
+
   it('rejects attachment changes while the accepted task switches Sessions', () => {
     expect(source).toContain('addSelectedComposerFiles({')
     expect(taskModeSource).toContain('if (options.sessionStartLocked || options.refuseSendDuringSessionSwitch()) {')
@@ -118,7 +190,6 @@ describe('Agent unified stream composer', () => {
     expect(isOrdinaryComposerInputLocked(true, true)).toBe(true)
     expect(taskModeSource).toContain('inputRef.current.disabled = isOrdinaryComposerInputLocked(')
     expect(source).toContain('onBusyChange={setObjectiveStartBusy}')
-    expect(source).toContain('waitForObjectiveSessionSwitch()')
     expect(taskModeSource).toContain('fallbackRef.current = setTimeout(release, 5_000)')
     expect(taskModeSource).toContain('window.requestAnimationFrame(release)')
     expect(source).toContain('onChatInputChange={value => {')
@@ -149,8 +220,10 @@ describe('Agent unified stream composer', () => {
     const unlockFrameAt = taskModeSource.indexOf('window.requestAnimationFrame(release)')
     expect(commitGuardAt).toBeGreaterThanOrEqual(0)
     expect(unlockFrameAt).toBeGreaterThan(commitGuardAt)
-    const waitAt = source.indexOf('waitForObjectiveSessionSwitch()', source.indexOf('onAccepted={(sessionId, objective)'))
-    const recordAt = source.indexOf("onSessionRecorded(sessionId, objective, 'Task · Accepted')")
+    expect(source).toContain('waitForSessionSwitch={waitForObjectiveSessionSwitch}')
+    expect(source).toContain('onSessionRecorded={onSessionRecorded}')
+    const waitAt = formSource.indexOf('waitForSessionSwitch()')
+    const recordAt = formSource.indexOf("onSessionRecorded(sessionId, objective, 'Task · Accepted')")
     expect(waitAt).toBeGreaterThanOrEqual(0)
     expect(recordAt).toBeGreaterThan(waitAt)
   })
@@ -164,17 +237,17 @@ describe('Agent unified stream composer', () => {
 
   it('offers objective and background only for a fresh composer without touching ordinary context', () => {
     expect(source).toContain('canShowObjectiveContextEntry(Boolean(resumeSessionId), timelineRestoring, Boolean(turnComposer), liveBlocks.length, waitingForAnswer)')
-    expect(source).toContain('<AgentObjectiveContextForm')
+    expect(source).toContain('<AgentObjectiveContextEntry')
     expect(source).toContain('startLockRef={sessionStartLockRef}')
     expect(source).toContain('turnComposer.send(outgoing)')
     expect(source).toContain('attachmentComposerContext(attachedFiles)')
-    const formStart = source.indexOf('<AgentObjectiveContextForm')
+    const formStart = source.indexOf('<AgentObjectiveContextEntry')
     const composerStart = source.indexOf('<AgentComposer', formStart)
     expect(source.slice(formStart, composerStart)).not.toContain('setAttachedFiles')
   })
 
   it('keeps the legacy objective entry while routing explicit Task submissions through durable recovery', () => {
-    expect(source).toContain('<AgentObjectiveContextForm')
+    expect(source).toContain('<AgentObjectiveContextEntry')
     expect(source).toContain('useAgentTaskRecovery({')
     expect(source).toContain('startRecoverableTask: taskRecovery.startTask')
     expect(source).toContain('consumeAcceptedAttempt: taskRecovery.consumeAccepted')

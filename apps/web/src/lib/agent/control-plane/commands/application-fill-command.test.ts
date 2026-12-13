@@ -1,10 +1,13 @@
-import { beforeEach, describe, expect, it, vi } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import type { PrismaClient } from "@prisma/client"
 
 const executionMocks = vi.hoisted(() => ({ interruptActiveTurn: vi.fn() }))
 vi.mock("./execution-cancellation", () => ({ interruptActiveTurn: executionMocks.interruptActiveTurn }))
 
 import { startApplicationFillForReview } from "./application-fill-command"
+import { ROOT_OUTPUT_TOKEN_BUDGET_ENV } from "../root-output-token-budget"
+
+afterEach(() => vi.unstubAllEnvs())
 
 type Row = Record<string, unknown>
 type Task = { id: string; userId: string; sessionId: string; jobId: string; resumeId: string | null; coverLetterId: string | null; status: string; checkpoint: string | null; fillTurnId: string | null; fillTurnSessionId: string | null; fillTurnUserId: string | null; confirmedAnswers?: unknown }
@@ -15,6 +18,7 @@ function harness(seed: Partial<Task> = {}, failOutbox = false, resume?: ResumeSe
   let task: Task = { id: "application_1", userId: "user_1", sessionId: "session_1", jobId: "job_1", resumeId: "resume_1", coverLetterId: null, status: "waiting_for_user", checkpoint: "materials_ready", fillTurnId: null, fillTurnSessionId: null, fillTurnUserId: null, confirmedAnswers: null, ...seed }
   let sessionStatus = resume?.sessionStatus ?? (resume ? "waiting_for_user" : "running")
   let turns: Row[] = seed.fillTurnId ? [{ id: seed.fillTurnId, sessionId: resume?.turnSessionId ?? "session_1", userId: resume?.turnUserId ?? "user_1", status: resume?.turnStatus ?? (resume ? "waiting_for_user" : "completed"), revision: 0, input: {}, leaseOwnerId: resume?.rootLeaseOwnerId ?? null, leaseExpiresAt: resume?.rootLeaseExpiresAt ?? null }] : []
+  if (seed.fillTurnId) turns[0].budgetSnapshot = {}
   if (resume?.activeTurn) turns.push({ id: "turn_active", sessionId: "session_1", userId: "user_1", status: "in_progress", revision: 0, input: {} })
   const fillers = resume?.fillers ?? []
   let inputs: Row[] = []
@@ -117,11 +121,14 @@ function readyToResume() {
 
 describe("startApplicationFillForReview", () => {
   it("atomically binds one canonical Turn, accepted input, task claim, and dispatch outbox", async () => {
+    vi.stubEnv(ROOT_OUTPUT_TOKEN_BUDGET_ENV, "32")
     const fake = harness()
     const result = await startApplicationFillForReview(fake.db, command("fill_start_1"))
     expect(result).toMatchObject({ disposition: "started" })
     expect(fake.state.task).toMatchObject({ fillTurnId: result.turnId, fillTurnSessionId: "session_1", fillTurnUserId: "user_1", status: "filling", checkpoint: "taskgraph_fill_queued" })
-    expect(fake.state.turns).toHaveLength(1)
+    expect(fake.state.turns).toEqual([expect.objectContaining({
+      id: result.turnId, budgetSnapshot: { limits: { maxOutputTokens: 32 } },
+    })])
     expect(fake.state.inputs).toHaveLength(1)
     expect(fake.state.events.map(event => event.type)).toEqual(["turn.started", "input.accepted"])
     expect(fake.state.outbox.filter(entry => entry.topic === "agent.turn.dispatch")).toHaveLength(1)
@@ -188,6 +195,35 @@ describe("startApplicationFillForReview", () => {
     expect(result.turnId).not.toBe("turn_previous")
     expect(fake.state.task).toMatchObject({ fillTurnId: result.turnId, status: "filling", checkpoint: "taskgraph_fill_queued" })
     expect(fake.state.turns).toHaveLength(2)
+  })
+
+  it.each([undefined, "999", "invalid"])("preserves the entire fill retry budget with current setting %s", async setting => {
+    vi.stubEnv(ROOT_OUTPUT_TOKEN_BUDGET_ENV, setting)
+    const fake = harness(
+      { status: "failed", checkpoint: "fill_prestart_failed", fillTurnId: "turn_previous", fillTurnSessionId: "session_1", fillTurnUserId: "user_1" },
+      false,
+      { turnStatus: "failed", fillers: [{ id: "subagent_fill_1", status: "failed", leaseOwner: null, leaseExpiresAt: null }] },
+    )
+    const budgetSnapshot = { limits: { maxOutputTokens: 32 }, policyVersion: 1 }
+    fake.state.turns[0].budgetSnapshot = budgetSnapshot
+
+    const result = await startApplicationFillForReview(fake.db, command("fill_retry_budget", true))
+
+    expect(fake.state.turns.find(turn => turn.id === result.turnId)?.budgetSnapshot).toEqual(budgetSnapshot)
+    expect(fake.state.turns[0].budgetSnapshot).toEqual(budgetSnapshot)
+  })
+
+  it("rejects a failed fill retry bound to a Turn owned by another user", async () => {
+    const fake = harness(
+      { status: "failed", checkpoint: "fill_prestart_failed", fillTurnId: "turn_previous", fillTurnSessionId: "session_1", fillTurnUserId: "user_1" },
+      false,
+      { turnStatus: "failed", turnUserId: "other_user", fillers: [{ id: "subagent_fill_1", status: "failed", leaseOwner: null, leaseExpiresAt: null }] },
+    )
+
+    await expect(startApplicationFillForReview(fake.db, command("fill_retry_foreign_turn", true)))
+      .rejects.toMatchObject({ code: "retry_target_invalid", status: 409 })
+    expect(fake.tx.agentTurn.create).not.toHaveBeenCalled()
+    expect(fake.state.outbox).toHaveLength(0)
   })
 
   it("waits for a Stop-cancelled filler to become terminal and lease-free before an explicit retry", async () => {
@@ -303,6 +339,7 @@ describe("startApplicationFillForReview", () => {
   })
 
   it("resumes only after persisted answers and a lease-free application-filler wait, preserving the old Turn", async () => {
+    vi.stubEnv(ROOT_OUTPUT_TOKEN_BUDGET_ENV, "999")
     const fake = harness({ status: "waiting_for_user", checkpoint: "form_answer_required", fillTurnId: "turn_previous", fillTurnSessionId: "session_1", fillTurnUserId: "user_1", confirmedAnswers: { location: "Dublin" } }, false, readyToResume())
     const result = await startApplicationFillForReview(fake.db, command("application-fill-resume:application_1", false, true))
 
@@ -311,6 +348,7 @@ describe("startApplicationFillForReview", () => {
     expect(fake.state.task).toMatchObject({ fillTurnId: result.turnId, status: "filling", checkpoint: "taskgraph_fill_queued" })
     expect(fake.state.sessionStatus).toBe("running")
     expect(fake.state.turns.find(turn => turn.id === "turn_previous")?.status).toBe("interrupted")
+    expect(fake.state.turns.find(turn => turn.id === result.turnId)?.budgetSnapshot).toEqual({})
     expect(fake.state.turns).toHaveLength(2)
     expect(fake.state.inputs.find(input => input.targetTurnId === result.turnId)?.clientMessageId).toMatch(/^application-fill-resume:application_1:/)
     expect(fake.state.outbox.filter(entry => entry.topic === "agent.turn.dispatch")).toHaveLength(1)

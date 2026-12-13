@@ -1,9 +1,17 @@
 import { describe, expect, it, vi } from "vitest"
 
 const bullMqMocks = vi.hoisted(() => ({ queueConstructor: vi.fn(), workerConstructor: vi.fn(), processor: undefined as undefined | ((job: { data: unknown; attemptsMade: number }) => Promise<unknown>) }))
+const leaseReleaseObservation = vi.hoisted(() => ({ calls: [] as unknown[][], override: undefined as ((args: unknown[]) => Promise<boolean>) | undefined }))
 vi.mock("bullmq", async importOriginal => {
   const actual = await importOriginal<typeof import("bullmq")>()
   return { ...actual, Queue: bullMqMocks.queueConstructor, Worker: bullMqMocks.workerConstructor }
+})
+vi.mock("./lease.js", async importOriginal => {
+  const actual = await importOriginal<typeof import("./lease.js")>()
+  return { ...actual, releaseTurnLease: (...args: Parameters<typeof actual.releaseTurnLease>) => {
+    leaseReleaseObservation.calls.push(args)
+    return leaseReleaseObservation.override ? leaseReleaseObservation.override(args) : actual.releaseTurnLease(...args)
+  } }
 })
 vi.mock("ioredis", () => ({ Redis: vi.fn().mockImplementation(() => ({ disconnect: vi.fn() })) }))
 
@@ -11,8 +19,10 @@ import { createTurnQueue, markTurnDispatchClaimed, runTurnJob, TurnExecutionRegi
 import type { TurnLease } from "./lease.js"
 import { RootAbortControllerRegistry } from "../interrupt/registry.js"
 import { COGNITIVE_AGENDA_RESUME_FENCE_INVALID } from "./dlq.js"
-import { TurnLeaseError } from "./lease.js"
 import { SessionPauseRequestedError } from "../session-gate.js"
+import { TurnQuestionSteeringRefreshCommittedError } from "./turn-question-contract.js"
+import { TurnStateRefreshRetryError } from "./turn-execution-question.js"
+import { ProviderResultUnknownTerminalError } from "./turn-provider-result-unknown-terminal.js"
 
 const lease: TurnLease = {
   turnId: "turn_1", sessionId: "session_1", ownerId: "owner_1", userId: "user_1", leaseVersion: 1,
@@ -114,6 +124,47 @@ function waitingPool() {
 }
 
 describe("Turn queue processor", () => {
+  it("forwards the private capability only to terminal lease releases", async () => {
+    const capability = Object.freeze({ persistTerminalLocator: true, maintainEligibleDirectory: true } as const)
+    leaseReleaseObservation.calls.length = 0
+    leaseReleaseObservation.override = async () => true
+    try {
+      await expect(runTurnJob(
+        { data: { turnId: "turn_1", sessionId: "session_1", ownerId: "owner_1" }, attemptsMade: 0 },
+        { pool: pool().pool as never, execute: vi.fn().mockResolvedValue({ status: "failed" }), terminalLocatorOptions: capability },
+      )).resolves.toMatchObject({ status: "failed" })
+      expect(leaseReleaseObservation.calls.at(-1)?.[2]).toBe("failed")
+      expect(leaseReleaseObservation.calls.at(-1)?.[4]).toBe(capability)
+
+      leaseReleaseObservation.calls.length = 0
+      await expect(runTurnJob(
+        { data: { turnId: "turn_1", sessionId: "session_1", ownerId: "owner_1" }, attemptsMade: 0 },
+        { pool: pool().pool as never, execute: vi.fn().mockResolvedValue({ status: "interrupted" }), terminalLocatorOptions: capability },
+      )).resolves.toMatchObject({ status: "interrupted" })
+      expect(leaseReleaseObservation.calls.at(-1)?.[2]).toBe("interrupted")
+      expect(leaseReleaseObservation.calls.at(-1)?.[4]).toBe(capability)
+
+      leaseReleaseObservation.calls.length = 0
+      const waitHandoff = vi.fn(async () => undefined)
+      await expect(runTurnJob(
+        { data: { turnId: "turn_1", sessionId: "session_1", ownerId: "owner_1" }, attemptsMade: 0 },
+        { pool: pool().pool as never, execute: vi.fn().mockResolvedValue({ status: "waiting_for_dependency", waitId: "wait-1" }), waitHandoff, terminalLocatorOptions: capability },
+      )).resolves.toMatchObject({ status: "waiting_for_dependency" })
+      expect(waitHandoff).toHaveBeenCalledOnce()
+      expect(leaseReleaseObservation.calls).toHaveLength(0)
+
+      await expect(runTurnJob(
+        { data: { turnId: "turn_1", sessionId: "session_1", ownerId: "owner_1" }, attemptsMade: 0 },
+        { pool: pool().pool as never, execute: vi.fn(async () => { throw new Error("retry-test") }), terminalLocatorOptions: capability },
+      )).rejects.toThrow("retry-test")
+      expect(leaseReleaseObservation.calls.at(-1)?.[2]).toBe("queued")
+      expect(leaseReleaseObservation.calls.at(-1)?.[4]).toBeUndefined()
+    } finally {
+      leaseReleaseObservation.override = undefined
+      leaseReleaseObservation.calls.length = 0
+    }
+  })
+
   it("scopes dispatch claim bookkeeping by session and turn key", async () => {
     const query = vi.fn().mockResolvedValue({ rows: [], rowCount: 1 })
     const fakePool = { connect: vi.fn().mockResolvedValue({ query, release: vi.fn() }) }
@@ -219,7 +270,7 @@ describe("Turn queue processor", () => {
     const release = fake.queries.find(([sql]) => containsSql(sql, 'SET "status" = $5'))
     expect(release?.[1]?.[4]).toBe("failed")
     expect(fake.queries.some(([sql, params]) => containsSql(sql, 'SET "status" = $5') && params?.[4] === "queued")).toBe(false)
-    expect(fake.calls.some(sql => sql.includes("agent.turn.dlq"))).toBe(false)
+    expect(fake.queries.some(([sql, params]) => sql.includes('INSERT INTO "agent_outbox"') && params?.[1] === "agent.turn.dlq")).toBe(false)
   })
 
   it("requeues a pause-fenced execution without consuming a queue retry or writing a dead letter", async () => {
@@ -232,8 +283,59 @@ describe("Turn queue processor", () => {
     )
 
     expect(result).toEqual({ status: "requeued", reasonCode: "session_pause_requested" })
-    expect(fake.calls.some(sql => sql.includes("agent.turn.dlq"))).toBe(false)
+    expect(fake.queries.some(([sql, params]) => sql.includes('INSERT INTO "agent_outbox"') && params?.[1] === "agent.turn.dlq")).toBe(false)
     expect(fake.calls.some(sql => containsSql(sql, 'SET "status" = \'queued\''))).toBe(true)
+  })
+
+  it("keeps an unconfirmed provider result retryable without DLQ terminalization at the attempt limit", async () => {
+    const fake = pool()
+    const error = new ProviderResultUnknownTerminalError(null)
+    const release = vi.fn(async () => true)
+    leaseReleaseObservation.calls.length = 0
+    leaseReleaseObservation.override = release
+    try {
+      await expect(runTurnJob(
+        { data: { turnId: "turn_1", sessionId: "session_1", ownerId: "owner_1" }, attemptsMade: 4 },
+        { pool: fake.pool, execute: vi.fn().mockRejectedValue(error) },
+      )).rejects.toBe(error)
+      expect(release).toHaveBeenCalledOnce()
+      expect(leaseReleaseObservation.calls.at(-1)?.[2]).toBe("queued")
+      expect(fake.queries.some(([sql]) => sql.includes('INSERT INTO "agent_outbox"') && sql.includes("agent.turn.dlq"))).toBe(false)
+    } finally {
+      leaseReleaseObservation.override = undefined
+      leaseReleaseObservation.calls.length = 0
+    }
+  })
+
+  it("durably requeues a committed steering refresh on the exhausted Bull attempt", async () => {
+    const fake = pool()
+    const refreshCommitted = new TurnQuestionSteeringRefreshCommittedError()
+    const execute = vi.fn(async () => { throw refreshCommitted })
+
+    const result = await runTurnJob(
+      { data: { turnId: "turn_1", sessionId: "session_1", ownerId: "owner_1" }, attemptsMade: 4 },
+      { pool: fake.pool, execute },
+    )
+
+    expect(result).toEqual({ status: "requeued", reasonCode: "question_steering_refresh_committed" })
+    expect(execute).toHaveBeenCalledOnce()
+    expect(fake.calls.some(sql => sql.includes("agent.turn.dlq"))).toBe(false)
+    const release = fake.queries.find(([sql]) => containsSql(sql, 'SET "status" = $5'))
+    expect(release?.[1]?.[4]).toBe("queued")
+    expect(containsSql(release?.[0] ?? "", 'WHERE "id" = $1 AND "sessionId" = $2 AND "leaseOwnerId" = $3 AND "leaseVersion" = $4'))
+      .toBe(true)
+    expect(release?.[0]).toMatch(/"userId"\s*=\s*\$7\s+AND\s+"leaseExpiresAt"\s*>\s*\$6/)
+  })
+
+  it("does not exempt unrelated state refresh retries from the exhausted-attempt DLQ", async () => {
+    const fake = pool()
+    const result = await runTurnJob(
+      { data: { turnId: "turn_1", sessionId: "session_1", ownerId: "owner_1" }, attemptsMade: 4 },
+      { pool: fake.pool, execute: vi.fn(async () => { throw new TurnStateRefreshRetryError() }) },
+    )
+    expect(result).toEqual({ status: "dead_lettered", reasonCode: "max_retries_exhausted" })
+    expect(fake.queries.some(([sql, params]) => sql.includes('INSERT INTO "agent_outbox"') && params?.[1] === "agent.turn.dlq")).toBe(true)
+    expect(fake.queries.some(([sql, params]) => containsSql(sql, 'SET "status" = $5') && params?.[4] === "queued")).toBe(false)
   })
 
   it("releases the turn after canonical runtime persists a user wait", async () => {
@@ -466,27 +568,60 @@ describe("Turn queue processor", () => {
     expect(terminal.calls.some(sql => sql.includes('INSERT INTO "agent_outbox"'))).toBe(true)
   })
 
-  it("interrupts the child tree before requeueing a lost Turn lease", async () => {
-    const fake = pool()
-    const execute = vi.fn().mockRejectedValue(new TurnLeaseError("lease_lost", "lost"))
-    const interruptSubagents = vi.fn().mockResolvedValue(2)
-    await expect(runTurnJob(
-      { data: { turnId: "turn_1", sessionId: "session_1", ownerId: "owner_1" }, attemptsMade: 0 },
-      { pool: fake.pool, execute, interruptSubagents },
-    )).resolves.toEqual({ status: "requeued", reasonCode: "lease_lost" })
-    expect(interruptSubagents).toHaveBeenCalledWith(expect.objectContaining(lease))
-  })
+  it("requeues a stale Turn runner without cancelling still-running child tasks", async () => {
+    const state = {
+      status: "queued",
+      ownerId: null as string | null,
+      leaseVersion: 0,
+      childStatus: "running",
+      childInterruptRequestedAt: null as Date | null,
+    }
+    const queries: Array<[string, unknown[] | undefined]> = []
+    const client = {
+      query: vi.fn(async (sql: string, params?: unknown[]) => {
+        queries.push([sql, params])
+        if (containsSql(sql, `SET "status" = 'in_progress'`)) {
+          state.status = "in_progress"
+          state.ownerId = String(params?.[2])
+          state.leaseVersion += 1
+          const startedAt = params?.[3] as Date
+          return { rows: [{ ...lease, id: lease.turnId, leaseOwnerId: state.ownerId, leaseVersion: state.leaseVersion,
+            leaseStartedAt: startedAt, leaseExpiresAt: new Date(startedAt.getTime() + Number(params?.[4])) }], rowCount: 1 }
+        }
+        if (containsSql(sql, `SET "leaseExpiresAt" = LEAST`)) return { rows: [], rowCount: 0 }
+        if (containsSql(sql, `SET "leaseOwnerId" = NULL, "leaseExpiresAt" = $5`)) return { rows: [], rowCount: 0 }
+        if (sql.includes(`SELECT "status" FROM "agent_turns"`)) return { rows: [{ status: state.status }], rowCount: 1 }
+        return { rows: [{ ...lease, id: lease.turnId, userId: "user_1" }], rowCount: 1 }
+      }),
+      release: vi.fn(),
+    }
+    const fakePool = { connect: vi.fn().mockResolvedValue(client) }
+    let runnerSignal: AbortSignal | undefined
+    const execute = vi.fn(({ signal }: { signal: AbortSignal }) => {
+      // A later Worker owns the same Turn before this runner's next heartbeat.
+      state.ownerId = "owner_2"
+      state.leaseVersion = 2
+      runnerSignal = signal
+      return new Promise<TurnExecutionResult>((_resolve, reject) => {
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true })
+      })
+    })
 
-  it("keeps lease-loss requeue semantics when child cleanup fails", async () => {
-    const fake = pool()
-    const execute = vi.fn().mockRejectedValue(new TurnLeaseError("lease_lost", "lost"))
-    const interruptSubagents = vi.fn().mockRejectedValue(new Error("child bridge unavailable"))
-    await expect(runTurnJob(
+    const result = await runTurnJob(
       { data: { turnId: "turn_1", sessionId: "session_1", ownerId: "owner_1" }, attemptsMade: 0 },
-      { pool: fake.pool, execute, interruptSubagents },
-    )).resolves.toEqual({ status: "requeued", reasonCode: "lease_lost" })
-    expect(interruptSubagents).toHaveBeenCalledOnce()
-    expect(fake.calls.some(sql => containsSql(sql, 'SET "leaseOwnerId" = NULL, "leaseExpiresAt" = $5'))).toBe(true)
+      { pool: fakePool, execute, heartbeatMs: 1 },
+    )
+
+    expect(result).toEqual({ status: "requeued", reasonCode: "lease_lost" })
+    expect(runnerSignal?.aborted).toBe(true)
+    const oldLeaseExpirations = queries.filter(([sql]) => containsSql(sql, `SET "leaseOwnerId" = NULL, "leaseExpiresAt" = $5`))
+    expect(oldLeaseExpirations.length).toBeGreaterThan(0)
+    for (const [sql, params] of oldLeaseExpirations) {
+      expect(containsSql(sql, `WHERE "id" = $1 AND "sessionId" = $2 AND "leaseOwnerId" = $3 AND "leaseVersion" = $4`)).toBe(true)
+      expect(params?.slice(0, 4)).toEqual(["turn_1", "session_1", "owner_1", 1])
+    }
+    expect(state).toMatchObject({ ownerId: "owner_2", leaseVersion: 2, childStatus: "running", childInterruptRequestedAt: null })
+    expect(queries.some(([sql]) => sql.includes(`"sub_agent_tasks"`))).toBe(false)
   })
 
   it("converges a durable interrupted Turn after heartbeat renewal is fenced", async () => {

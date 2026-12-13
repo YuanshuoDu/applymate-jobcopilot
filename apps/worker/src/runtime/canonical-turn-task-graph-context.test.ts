@@ -1,11 +1,13 @@
 import { describe, expect, it } from "vitest"
 import type { TenantScope } from "@jobcopilot/agent-protocol"
 import type { ModelAdapter } from "@jobcopilot/agent-model"
-import { isSelectedJobRootTool, loadTaskGraphCurrentObservation, mergeTaskGraphCurrentObservation, selectedJobSnapshot, selectedJobToolAllowed } from "./canonical-turn-task-graph-context.js"
+import { appendObjectiveTailorCandidateCatalog, isSelectedJobRootTool, loadTaskGraphCurrentObservation, mergeTaskGraphCurrentObservation, OBJECTIVE_TAILOR_CANDIDATE_CATALOG_OBSERVATION_ID, selectedJobSnapshot, selectedJobToolAllowed } from "./canonical-turn-task-graph-context.js"
+import { OBJECTIVE_TAILOR_CANDIDATE_CATALOG_SCHEMA } from "./subagents/objective-tailor-candidate.js"
 import type { TaskGraphCommandPort } from "./subagents/task-graph-command-port.js"
 import type { TaskGraphCurrentNode, TaskGraphCurrentState, TaskGraphVerificationReport } from "./subagents/task-graph-command-port.js"
 import { TASK_GRAPH_RESULT_PROJECTION_SCHEMA } from "./subagents/task-graph-command-port.js"
 import { taskGraphResultProjectionBytes, taskGraphResultProjectionItems } from "./canonical-turn-task-graph-node-projection.js"
+import { attachAnalystCoverageCandidate, recordConfirmedAnalystCoverage } from "./context/task-graph-analyst-coverage-context.js"
 import { StepContextBuilder, type StepContextSnapshot } from "./context/step-context-builder.js"
 import type { InputClaimStore, InputClaimTransaction } from "./context/input-claim-store.js"
 import { buildModelRequest } from "./turns/turn-engine-messages.js"
@@ -141,6 +143,37 @@ function projectedNode(row: Record<string, unknown>): Record<string, unknown> {
 }
 
 describe("TaskGraph turn observation", () => {
+  it("exposes only the bounded public tailoring catalog for the exact current graph revision", () => {
+    const candidateRef = `otc1_${"a".repeat(64)}`
+    const catalog = { schemaVersion: OBJECTIVE_TAILOR_CANDIDATE_CATALOG_SCHEMA, graphRevision: 7,
+      candidates: [{ candidateRef, title: "Software Engineer", company: "Example GmbH", score: 8 }] }
+    const original = { ...snapshot(), taskGraphRevision: 7,
+      toolObservations: [...snapshot().toolObservations, { id: OBJECTIVE_TAILOR_CANDIDATE_CATALOG_OBSERVATION_ID,
+        content: { secret: "STALE_PRIVATE_WITNESS" } }] }
+    const projected = appendObjectiveTailorCandidateCatalog(original, catalog, 7)
+    const observations = projected.toolObservations.filter(item => item.id === OBJECTIVE_TAILOR_CANDIDATE_CATALOG_OBSERVATION_ID)
+
+    expect(observations).toEqual([{ id: OBJECTIVE_TAILOR_CANDIDATE_CATALOG_OBSERVATION_ID, content: {
+      kind: "objective_tailor_candidate_catalog", catalog,
+    } }])
+    expect(JSON.stringify(projected)).not.toContain("STALE_PRIVATE_WITNESS")
+    expect(JSON.stringify(projected)).not.toMatch(/jobId|materialDigest|sourceGraphDigest|analystProofDigest|writerNodeKey/)
+    expect(appendObjectiveTailorCandidateCatalog(original, catalog, 6).toolObservations.some(
+      item => item.id === OBJECTIVE_TAILOR_CANDIDATE_CATALOG_OBSERVATION_ID)).toBe(false)
+  })
+
+  it("removes stale or malformed tailoring catalog observations fail-closed", () => {
+    const original = { ...snapshot(), taskGraphRevision: 7,
+      toolObservations: [...snapshot().toolObservations, { id: OBJECTIVE_TAILOR_CANDIDATE_CATALOG_OBSERVATION_ID,
+        content: { candidateRef: "model-spoof" } }] }
+    const malformed = { schemaVersion: OBJECTIVE_TAILOR_CANDIDATE_CATALOG_SCHEMA, graphRevision: 7,
+      candidates: [{ candidateRef: "not-opaque", title: "Role", company: "Company", score: 8, jobId: "private-job-id" }] }
+    for (const value of [undefined, malformed]) {
+      expect(appendObjectiveTailorCandidateCatalog(original, value, 7).toolObservations.some(
+        item => item.id === OBJECTIVE_TAILOR_CANDIDATE_CATALOG_OBSERVATION_ID)).toBe(false)
+    }
+  })
+
   it("keeps selected-job root observations scoped to coordination and the current graph", () => {
     const original = {
       ...snapshot(),
@@ -209,6 +242,42 @@ describe("TaskGraph turn observation", () => {
     const encoded = JSON.stringify(result.toolObservations.at(-1)?.content)
     expect(encoded).not.toContain("Alice Example")
     expect(encoded).not.toContain("private.example")
+  })
+
+  it("admits deadlines as separate untrusted Root context and keeps them out of selected-job context", async () => {
+    const current = mergeTaskGraphCurrentObservation(snapshot(), {
+      revision: 4,
+      nodes: [{ key: "scout", templateId: "scout", goal: "Find roles", successCriteria: ["Return sources"],
+        dependsOn: [], taskId: "child-private", status: "running", readiness: "active", resultSummary: null, failureReason: null }],
+      activeChildDeadlines: {
+        revision: 4, observedAt: "2026-01-01T00:00:00.000Z",
+        entries: [{ nodeKey: "scout", deadlineAt: "2026-01-01T00:05:00.000Z" }],
+      },
+    })
+    const graph = current.toolObservations.find(item => item.id === "task-graph-current")?.content as Record<string, unknown>
+    const deadline = current.toolObservations.find(item => item.id === "task-graph-child-deadlines")
+    const context = await new StepContextBuilder(emptyInputStore()).build({
+      scope: { userId: "user-1" }, sessionId: "session-1", turnId: "turn-1", stepId: "step-1",
+      snapshot: current, now: new Date("2026-01-01T00:01:00.000Z"),
+    })
+    const block = context.blocks.find(item => item.id === "observation:task-graph-child-deadlines")
+    const model = { profile: { provider: "test", model: "test-model", nativeTools: false, structuredOutput: false,
+      streaming: false, continuationCursor: false } } as unknown as ModelAdapter
+    const request = buildModelRequest({ context, model, tools: [], sessionId: "session-1", turnId: "turn-1", stepId: "step-1",
+      userId: "user-1", taskId: "root-1", signal: new AbortController().signal })
+    const requestText = request.messages.flatMap(message => message.content).flatMap(part => part.type === "text" ? [part.text] : []).join("\n")
+    const selectedRequest = await selectedJobModelRequest(current)
+    const selectedText = selectedRequest.messages.flatMap(message => message.content).flatMap(part => part.type === "text" ? [part.text] : []).join("\n")
+
+    expect(graph).not.toHaveProperty("activeChildDeadlines")
+    expect(deadline?.id).toBe("task-graph-child-deadlines")
+    expect(block?.trust).toBe("external_untrusted")
+    expect(block?.content).toMatchObject({ authorityNotice: expect.stringContaining("advisory only") })
+    expect(requestText).toContain('"deadlineAt":"2026-01-01T00:05:00.000Z"')
+    expect(requestText).toContain("Current child task times are advisory only")
+    expect(JSON.stringify(deadline?.content)).not.toContain("child-private")
+    expect(selectedJobSnapshot(current).toolObservations.some(item => item.id === "task-graph-child-deadlines")).toBe(false)
+    expect(selectedText).not.toContain("task-graph-child-deadlines")
   })
 
   it("projects only a closed advisory category for an ordinary failed node", () => {
@@ -1173,5 +1242,41 @@ describe("TaskGraph turn observation", () => {
     expect(observation.nodes.map(item => item.key)).toEqual(nodes.map(item => item.key))
     expect(observation.nodes.slice(0, 8).every(item => item.resultProjection.availability === "available")).toBe(true)
     expect(observation.nodes[8]?.resultProjection.availability).toBe("unavailable")
+  })
+})
+
+describe("current graph private Analyst coverage proof", () => {
+  it("carries the candidate only from the actual current graph and keeps its document identity out of context", async () => {
+    const scope = {
+      userId: "user-1", sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1", parentTaskId: "root-1",
+      turnLeaseOwner: "lease-1", turnLeaseVersion: 1, parentLeaseOwner: "lease-1", parentAttemptCount: 1,
+    }
+    const current = { ...state }
+    const groups = [{ scoutNodePosition: 1, actualCount: 0, requiredCount: 1 }]
+    attachAnalystCoverageCandidate(current, {
+      binding: { scope, graphItemId: "private-current-graph", revision: current.revision, taskIds: ["a", "analyst", "b"] },
+      observed: { stepId: "step-1", graphDigest: "f".repeat(64), checkpoint: { inputThroughSequence: 0n, consumedInputIds: [] }, taskEvidence: [] },
+      verifyWithClient: async () => groups,
+    })
+    const hint = "task-graph-analyst-coverage-shortfall"
+    const store = emptyInputStore()
+    const builder = new StepContextBuilder({
+      ...store, withTransaction: work => store.withTransaction(transaction => work({
+        ...transaction, claimInputs: async (input, candidate) => {
+          const claimed = await transaction.claimInputs(input)
+          if (candidate) recordConfirmedAnalystCoverage(claimed, candidate, groups)
+          return claimed
+        },
+      })),
+    })
+    const build = (value: StepContextSnapshot) => builder.build({ scope,
+      sessionId: scope.sessionId, turnId: scope.turnId, taskId: scope.rootTaskId, stepId: "step-1", snapshot: value })
+    const merged = mergeTaskGraphCurrentObservation(snapshot(), current)
+    expect(JSON.stringify(merged)).not.toContain(hint)
+    expect((await build(merged)).blocks.find(block => block.id === "observation:" + hint)?.content)
+      .toEqual({ kind: "task_graph_analyst_coverage_shortfall", groups: [{ scoutNodePosition: 1, actualCount: 0, requiredCount: 1 }] })
+    expect((await build(mergeTaskGraphCurrentObservation(merged, { ...current }))).blocks.some(block => block.id === "observation:" + hint))
+      .toBe(false)
+    expect(JSON.stringify(merged)).not.toContain("private-current-graph")
   })
 })

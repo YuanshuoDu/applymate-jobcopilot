@@ -35,10 +35,38 @@ export { credentialContext, decryptSecret, encryptSecret, isEncryptedSecret, mas
 export { pinnedFetch, validatePinnedUrl, type PinnedFetchOptions } from "./pinned-outbound.js";
 export { redactAgentEvent, redactSensitiveText, redactSensitiveValue } from "./agent-redaction.js";
 export { hashAgentReceiptValue } from "./agent-receipt.js";
+export { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION, ROOT_TASK_HISTORY_CHRONOLOGY_LOCK_NAMESPACE } from "./agent-root-history-chronology.js";
+export {
+  buildAgentSourceMaterialFenceKey,
+  normalizeAgentSourceMaterialFenceError,
+  sortUniqueAgentSourceMaterialFenceUserIds,
+} from "./agent-source-material-fence.js";
 export { normalizeAgentLocation, normalizeAgentLocationAllowlist } from "./agent-location-normalization.js";
+export {
+  ISO_3166_1_ALPHA_2_CODES,
+  OBJECTIVE_SPONSORSHIP_TARGET_COUNTRY_SCHEMA_VERSION,
+  isIso3166Alpha2CountryCode,
+  parseObjectiveSponsorshipTargetCountry,
+  type Iso3166Alpha2CountryCode,
+  type ObjectiveSponsorshipTargetCountry,
+} from "./objective-sponsorship-target-country.js";
 export { normalizeExternalApiErrorCode, sharedExternalApiErrorCode, type ExternalApiErrorCode, type SharedExternalApiUsage, recordSharedExternalApiUsage } from "./external-api-usage.js";
 export { getAzureManagementToken, type AzureManagementTokenCredential } from "./azure-management.js";
 export { canonicalJson, CanonicalJsonError, hashContent } from "./canonical-json.js";
+export {
+  DISCOVERY_PERSONA_BYTE_LIMIT,
+  DISCOVERY_PERSONA_FACT_LIMIT,
+  DISCOVERY_PERSONA_PROJECTION_SCHEMA,
+  buildDiscoveryPersonaProjection,
+  canonicalDiscoveryPersonaProjection,
+  compareDiscoveryPersonaFacts,
+  normalizeDiscoveryPersonaValue,
+  utf8ByteLength,
+  type DiscoveryPersonaFact,
+  type DiscoveryPersonaFactRow,
+  type DiscoveryPersonaProjection,
+  type DiscoveryPersonaProjectionBuildResult,
+} from "./discovery-persona-projection.js";
 export { canonicalJsonFixtures, type CanonicalJsonFixture } from "./fixtures/canonical-json-fixtures.js";
 export {
   AGENT_HARNESS_FEATURES,

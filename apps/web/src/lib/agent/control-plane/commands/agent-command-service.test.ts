@@ -67,10 +67,12 @@ function makeDb(options: {
       rawQueries.push(query)
       const strings = (query as { strings?: readonly string[] }).strings ?? []
       const sql = strings.join(" ")
+      if (sql.includes("pg_advisory_xact_lock")) return [{ lock_acquired: "" }]
+      if (sql.includes('FROM "agent_root_history_eligible_source_generations"')) return []
       if (sql.includes('FROM "agent_sessions"')) {
         const openFence = sql.includes('"status" NOT IN')
         const available = sessionExists && sessionOwnerId === ownerId && (!openFence || !["aborted", "archived"].includes(sessionStatus))
-        return available ? [{ id: "session_1", status: sessionStatus }] : []
+        return available ? [{ id: "session_1", userId: sessionOwnerId, status: sessionStatus, source: options.sessionSource ?? "user" }] : []
       }
       if (sql.includes('SELECT "input", "rootTaskId" FROM "agent_turns"')) {
         return [{ input: options.activeInput ?? {}, rootTaskId: options.steeringRootTaskId ?? null }]
@@ -111,8 +113,12 @@ function makeDb(options: {
       findFirst: vi.fn(async (args: unknown) => {
         const where = whereOf(args)
         if (where.id) {
+          const created = turns.find((turn) => turn.id === where.id && turn.sessionId === where.sessionId
+            && turn.userId === where.userId && (where.source === undefined || turn.source === where.source))
+          if (created) return { ...created }
           const target = options.retryTarget
-          return target && where.id === target.id && where.sessionId === "session_1" && where.userId === ownerId ? { ...target } : null
+          return target && where.id === target.id && where.sessionId === target.sessionId && where.userId === target.userId
+            && where.sessionId === "session_1" && where.userId === ownerId ? { ...target } : null
         }
         if (!active) return null
         if (where.status === "in_progress" && active.status !== "in_progress") return null
@@ -122,12 +128,22 @@ function makeDb(options: {
       }),
       create: vi.fn(async (args: unknown) => {
         const data = (args as { data: Row }).data
-        active = { id: String(data.id), source: data.source, status: "queued", revision: 0, input: data.input }
+        active = { id: String(data.id), sessionId: data.sessionId, userId: data.userId, source: data.source, status: "queued", revision: 0, input: data.input, budgetSnapshot: data.budgetSnapshot }
         turns.push(active)
         return { id: active.id }
       }),
       updateMany: vi.fn(async (args: unknown) => {
         const where = whereOf(args)
+        if (where.revision === undefined) {
+          const current = turns.find((turn) => turn.id === where.id && turn.sessionId === where.sessionId
+            && turn.userId === where.userId && turn.source === where.source)
+          if (!current) return { count: 0 }
+          const data = (args as { data: Row }).data
+          const updated = { ...current, input: data.input }
+          turns = turns.map((turn) => turn.id === current.id ? updated : turn)
+          if (active?.id === current.id) active = updated
+          return { count: 1 }
+        }
         if (!active || where.id !== active.id || where.revision !== active.revision) return { count: 0 }
         const interrupted: Row & { revision: number } = { ...active, status: "interrupted", revision: active.revision + 1 }
         active = interrupted
@@ -313,12 +329,12 @@ function acceptedSteeringRows(count: number): Row[] {
   })
 }
 
-function retryTarget(status = "failed", input: unknown = { goal: "Find backend roles", content: [...content] }) {
-  return { id: "turn_failed", sessionId: "session_1", userId: "user_1", status, source: "user", revision: 4, input }
+function retryTarget(status = "failed", input: unknown = { goal: "Find backend roles", content: [...content] }, source = "user", executionMode: string | null = null) {
+  return { id: "turn_failed", sessionId: "session_1", userId: "user_1", status, source, executionMode, revision: 4, input, budgetSnapshot: {} }
 }
 
-function retryCommand(clientMessageId: string, expectedRevision: number | null = 4) {
-  return { sessionId: "session_1", userId: "user_1", clientMessageId, source: "user" as const, targetTurnId: "turn_failed", expectedRevision }
+function retryCommand(clientMessageId: string, expectedRevision: number | null = 4, source: "user" | "automation" = "user", targetTurnId = "turn_failed") {
+  return { sessionId: "session_1", userId: "user_1", clientMessageId, source, targetTurnId, expectedRevision }
 }
 
 function replacementCommand(clientMessageId: string, expectedTurnId: string, expectedRevision = 0, source: "user" | "automation" = "user") {
@@ -444,6 +460,27 @@ describe("AgentCommandService", () => {
     expect(foreign.state.outbox).toHaveLength(0)
   })
 
+  it("keeps the first explicit country when two Objective starts race on one Session", async () => {
+    const fake = makeDb({ sessionStatus: "running" })
+    const service = new ObjectiveStartCommandService(fake.db)
+    const ireland = {
+      schemaVersion: "agent-harness.v2.objective-sponsorship-target-country.v1",
+      countryCode: "IE",
+    } as const
+    const unitedStates = { ...ireland, countryCode: "US" } as const
+
+    const results = await Promise.allSettled([
+      service.start({ ...objectiveStartCommand("objective_country_ie"), sponsorshipTargetCountry: ireland }),
+      service.start({ ...objectiveStartCommand("objective_country_us"), sponsorshipTargetCountry: unitedStates }),
+    ])
+
+    expect(results[0]).toMatchObject({ status: "fulfilled", value: { disposition: "started" } })
+    expect(results[1]).toMatchObject({ status: "rejected", reason: { code: "retry_active_conflict", status: 409 } })
+    expect(fake.state.turns).toHaveLength(1)
+    expect(fake.state.turns[0]?.input).toMatchObject({ sponsorshipTargetCountry: ireland })
+    expect(fake.state.inputs).toHaveLength(1)
+    expect(fake.state.outbox.filter((entry) => entry.topic === "agent.turn.dispatch")).toHaveLength(1)
+  })
   it("serializes concurrent same-key objective starts and rolls failed dispatch back", async () => {
     const concurrent = makeDb({ sessionStatus: "running" })
     const service = new ObjectiveStartCommandService(concurrent.db)
@@ -1038,6 +1075,29 @@ describe("AgentCommandService", () => {
     expect(sessionLock).toContain('"status" NOT IN (\'aborted\', \'archived\')')
   })
 
+  it("persists the server-owned Root token ceiling and rejects invalid configuration before writes", async () => {
+    vi.stubEnv("AGENT_ROOT_MAX_OUTPUT_TOKENS", "72")
+    const configured = makeDb()
+    await new AgentCommandService(configured.db).start({
+      ...startCommand("root_budget_configured"),
+      content: [...content, { type: "text", text: "client budgetSnapshot maxOutputTokens=999999" }],
+    })
+    expect(configured.state.active).toMatchObject({
+      userId: "user_1", sessionId: "session_1", budgetSnapshot: { limits: { maxOutputTokens: 72 } },
+    })
+    expect(configured.state.outbox.filter((entry) => entry.topic === "agent.turn.dispatch")).toHaveLength(1)
+
+    vi.stubEnv("AGENT_ROOT_MAX_OUTPUT_TOKENS", "not-a-number")
+    const invalid = makeDb()
+    await expect(new AgentCommandService(invalid.db).start(startCommand("root_budget_invalid")))
+      .rejects.toMatchObject({ code: "root_output_token_budget_configuration_invalid" })
+    expect(invalid.tx.agentTurn.create).not.toHaveBeenCalled()
+    expect(invalid.state.active).toBeNull()
+    expect(invalid.state.items).toHaveLength(0)
+    expect(invalid.state.events).toHaveLength(0)
+    expect(invalid.state.outbox).toHaveLength(0)
+  })
+
   it.each([
     ["start", "aborted", { sessionStatus: "aborted" }],
     ["message", "archived", { sessionStatus: "archived" }],
@@ -1144,22 +1204,112 @@ describe("AgentCommandService", () => {
     expect(fake.state.active).toMatchObject({ status: "queued", source: "user" })
     expect(fake.state.active).toMatchObject({ input: { goal: "Canonical persisted retry objective", content } })
     expect(fake.state.active?.input).not.toHaveProperty("intent")
+    expect(fake.state.active?.input).not.toHaveProperty("retryLineage")
     expect(fake.state.inputs).toHaveLength(1)
     expect(fake.state.inputs[0]).toMatchObject({ delivery: "follow_up", content })
     expect(fake.state.events.map(event => event.type)).toEqual(["turn.started", "input.accepted"])
     expect(fake.state.outbox.filter(entry => entry.topic === "agent.turn.dispatch")).toHaveLength(1)
   })
 
+  it.each(["999", "not-a-number"])("retains the predecessor Root budget snapshot when current server configuration is %s", async (currentSetting) => {
+    vi.stubEnv("AGENT_ROOT_MAX_OUTPUT_TOKENS", currentSetting)
+    const predecessorBudget = { limits: { maxOutputTokens: 32, maxSteps: 7 }, executionPolicy: { source: "server" } }
+    const fake = makeDb({ retryTarget: { ...retryTarget(), budgetSnapshot: predecessorBudget } })
+
+    const result = await new AgentCommandService(fake.db).retry(retryCommand("retry_budget_snapshot"))
+
+    expect(result.disposition).toBe("started")
+    expect(fake.state.active).toMatchObject({
+      userId: "user_1", sessionId: "session_1", budgetSnapshot: predecessorBudget,
+    })
+    expect(fake.tx.agentTurn.findFirst).toHaveBeenCalledWith(expect.objectContaining({
+      where: { id: "turn_failed", sessionId: "session_1", userId: "user_1" },
+      select: expect.objectContaining({ budgetSnapshot: true }),
+    }))
+  })
+
+  it("never reuses another owner's persisted Root budget for a retry", async () => {
+    const foreign = makeDb({ retryTarget: {
+      ...retryTarget(), userId: "user_2", budgetSnapshot: { limits: { maxOutputTokens: 1 } },
+    } })
+
+    await expect(new AgentCommandService(foreign.db).retry(retryCommand("retry_foreign_budget")))
+      .rejects.toMatchObject({ code: "retry_target_invalid", status: 409 })
+    expect(foreign.tx.agentTurn.create).not.toHaveBeenCalled()
+    expect(foreign.state.outbox).toHaveLength(0)
+  })
+
   it("preserves server-owned discovery intent when retrying a failed Turn", async () => {
     const intent = { kind: "interactive_discovery_shortlist", version: 1 } as const
     const input = { goal: "Retry discovery", content: [...content], intent }
-    const fake = makeDb({ retryTarget: retryTarget("failed", input) })
+    const fake = makeDb({ retryTarget: retryTarget("failed", input, "user", "canonical_task_graph") })
 
     await new AgentCommandService(fake.db).retry(retryCommand("retry_discovery"))
 
     expect(fake.state.active?.input).toMatchObject({ goal: "Retry discovery", content, intent })
   })
 
+  it.each([
+    { name: "user retry of user predecessor", commandSource: "user", predecessorSource: "user" },
+    { name: "automation retry of automation predecessor", commandSource: "automation", predecessorSource: "automation" },
+    { name: "automation retry of user predecessor", commandSource: "automation", predecessorSource: "user" },
+  ] as const)("preserves the selected sponsorship country and exact budget snapshot for $name", async ({ commandSource, predecessorSource }) => {
+    const sponsorshipTargetCountry = {
+      schemaVersion: "agent-harness.v2.objective-sponsorship-target-country.v1",
+      countryCode: "IE",
+    } as const
+    const input = {
+      goal: "Find eligible roles",
+      content: [...content],
+      intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT,
+      sponsorshipTargetCountry,
+    }
+    const predecessorBudget = { limits: { maxOutputTokens: 32, maxSteps: 7 }, executionPolicy: { source: "server" } }
+    const fake = makeDb({ retryTarget: {
+      ...retryTarget("failed", input, predecessorSource, "canonical_task_graph"), budgetSnapshot: predecessorBudget,
+    } })
+
+    await new AgentCommandService(fake.db).retry(retryCommand("retry_objective_country", 4, commandSource))
+
+    expect(fake.state.active).toMatchObject({
+      userId: "user_1",
+      sessionId: "session_1",
+      input: {
+        goal: "Find eligible roles",
+        intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT,
+        sponsorshipTargetCountry,
+      },
+      budgetSnapshot: predecessorBudget,
+    })
+    expect(fake.tx.agentTurn.findFirst).toHaveBeenCalledWith({
+      where: { id: "turn_failed", sessionId: "session_1", userId: "user_1" },
+      select: { input: true },
+    })
+  })
+
+  it("ignores a country injected outside an automation retry predecessor", async () => {
+    const persistedCountry = {
+      schemaVersion: "agent-harness.v2.objective-sponsorship-target-country.v1",
+      countryCode: "IE",
+    } as const
+    const injectedCountry = { ...persistedCountry, countryCode: "US" } as const
+    const input = {
+      goal: "Find eligible roles",
+      content: [...content],
+      intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT,
+      sponsorshipTargetCountry: persistedCountry,
+    }
+    const fake = makeDb({ retryTarget: retryTarget("failed", input, "automation", "canonical_task_graph") })
+    const injectedCommand = {
+      ...retryCommand("retry_automation_injected_country", 4, "automation"),
+      sponsorshipTargetCountry: injectedCountry,
+    }
+
+    await new AgentCommandService(fake.db).retry(injectedCommand)
+
+    expect(fake.state.active?.input).toMatchObject({ sponsorshipTargetCountry: persistedCountry })
+    expect(fake.state.active?.input).not.toMatchObject({ sponsorshipTargetCountry: injectedCountry })
+  })
   it("preserves objective intent and verification requirements on the retry successor", async () => {
     vi.stubEnv("AGENT_OBJECTIVE_LOCATION_VERIFICATION_ENABLED", "0")
     const verificationRequirements = {
@@ -1172,7 +1322,7 @@ describe("AgentCommandService", () => {
       intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT,
       verificationRequirements,
     }
-    const fake = makeDb({ retryTarget: retryTarget("failed", input) })
+    const fake = makeDb({ retryTarget: retryTarget("failed", input, "user", "canonical_task_graph") })
 
     await new AgentCommandService(fake.db).retry(retryCommand("retry_objective"))
 
@@ -1182,6 +1332,10 @@ describe("AgentCommandService", () => {
       intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT,
       verificationRequirements,
     })
+    expect(fake.state.active?.input).toMatchObject({ retryLineage: {
+      schemaVersion: "agent-harness.v2.retry-lineage.v1", predecessorTurnId: "turn_failed",
+      acceptedInputId: fake.state.inputs[0]?.id, acceptedSequence: String(fake.state.inputs[0]?.acceptedSequence),
+    } })
   })
 
   it("retries location verification requirements when the capability gate is enabled", async () => {
@@ -1270,15 +1424,51 @@ describe("AgentCommandService", () => {
   })
 
   it("returns the original result for a duplicate retry without new durable facts", async () => {
-    const fake = makeDb({ retryTarget: retryTarget() })
+    const fake = makeDb({ retryTarget: retryTarget("failed", {
+      goal: "Plan and execute the objective", content: [...content], intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT,
+    }, "user", "canonical_task_graph") })
     const service = new AgentCommandService(fake.db)
     const first = await service.retry(retryCommand("retry_duplicate"))
+    const receipt = (fake.state.active?.input as Row | undefined)?.retryLineage
     const second = await service.retry(retryCommand("retry_duplicate", 999))
 
     expect(second).toMatchObject({ disposition: "duplicate", originalDisposition: "started", turnId: first.turnId, inputId: first.inputId, sequence: first.sequence })
+    expect((fake.state.active?.input as Row | undefined)?.retryLineage).toEqual(receipt)
+    expect(fake.tx.agentTurn.updateMany).toHaveBeenCalledTimes(1)
     expect(fake.state.inputs).toHaveLength(1)
     expect(fake.state.events).toHaveLength(2)
     expect(fake.state.outbox.filter(entry => entry.topic === "agent.turn.dispatch")).toHaveLength(1)
+  })
+
+  it("replaces lineage with the immediate predecessor on an explicit repeat retry", async () => {
+    const input = { goal: "Plan and execute the objective", content: [...content], intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT }
+    const first = makeDb({ retryTarget: retryTarget("failed", input, "user", "canonical_task_graph") })
+    const firstResult = await new AgentCommandService(first.db).retry(retryCommand("retry_first"))
+    const secondTarget = { ...retryTarget("failed", first.state.active?.input, "user", "canonical_task_graph"), id: firstResult.turnId }
+    const second = makeDb({ retryTarget: secondTarget })
+
+    const secondResult = await new AgentCommandService(second.db).retry(retryCommand("retry_second", 4, "user", firstResult.turnId))
+
+    expect(second.state.active?.input).toMatchObject({ retryLineage: {
+      schemaVersion: "agent-harness.v2.retry-lineage.v1", predecessorTurnId: firstResult.turnId,
+      acceptedInputId: second.state.inputs[0]?.id, acceptedSequence: String(second.state.inputs[0]?.acceptedSequence),
+    } })
+    expect(secondResult.turnId).not.toBe(firstResult.turnId)
+  })
+
+  it("does not add lineage for automation sourced retries or noncanonical predecessors", async () => {
+    const objective = { goal: "Plan and execute the objective", content: [...content], intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT }
+    const commandAutomation = makeDb({ retryTarget: retryTarget("failed", objective, "user", "canonical_task_graph") })
+    await new AgentCommandService(commandAutomation.db).retry(retryCommand("retry_automation_command", 4, "automation"))
+    expect(commandAutomation.state.active?.input).not.toHaveProperty("retryLineage")
+
+    const scheduled = makeDb({ retryTarget: retryTarget("failed", objective, "automation", "canonical_task_graph") })
+    await new AgentCommandService(scheduled.db).retry(retryCommand("retry_automation_source"))
+    expect(scheduled.state.active?.input).not.toHaveProperty("retryLineage")
+
+    const legacy = makeDb({ retryTarget: retryTarget("failed", objective, "user", "legacy_pipeline_adapter") })
+    await new AgentCommandService(legacy.db).retry(retryCommand("retry_legacy_mode"))
+    expect(legacy.state.active?.input).not.toHaveProperty("retryLineage")
   })
 
   it("rejects an active conflict, invalid target, ownership mismatch, and malformed persisted input", async () => {

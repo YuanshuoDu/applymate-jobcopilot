@@ -4,9 +4,13 @@ import { isTerminalSubagentStatus, SubagentLimitError, type SubagentPolicy, type
 import { actionList, asObject, INSERT_TASK, json, rowToTask, SELECT_TASK, type Queryable } from "./pg-store-persistence.js"
 import { assertSessionWorkAdmission } from "../session-gate.js"
 import { assertNoUnresolvedSteering } from "./steering-reconciliation-ledger.js"
-import type { SteeringReconciliationScope } from "./steering-reconciliation-contract.js"
+import { STEERING_RECONCILIATION_BLOCKER, type SteeringReconciliationScope } from "./steering-reconciliation-contract.js"
+import { readSteeringReconciliationStateForTerminal } from "./steering-reconciliation-read.js"
+import type { SessionTerminalAdmission } from "../session-gate.js"
 import { filterNestedScoutProtectedActions, hasNestedScoutPrivateContext, hasNestedScoutProtectedActions,
   isNestedScoutCreationAuthorityValid, type NestedScoutCreationAuthority } from "./nested-scout-creation-authority.js"
+import { admitOwnedObjectiveTaskGraphChild } from "./objective-task-graph-child-authority.js"
+import type { GraphScope } from "./task-graph-pg-state.js"
 
 export async function readSubagentTask(client: Queryable, taskId: string, sessionId: string): Promise<SubagentTaskRecord> {
   const result = await client.query(SELECT_TASK, [taskId, sessionId])
@@ -38,18 +42,29 @@ export async function lockSubagentTurnForWork(client: Queryable, input: { sessio
   await assertSessionWorkAdmission(client, input)
 }
 
-export async function assertPlanningRootHasNoUnresolvedSteering(client: Queryable, allowedActions: unknown, scope: SteeringReconciliationScope): Promise<void> {
+function planningRootHasPlan(allowedActions: unknown): boolean {
   let actions = allowedActions
   if (typeof actions === "string") { try { actions = JSON.parse(actions) as unknown } catch { throw new Error("steering_reconciliation_root_policy_invalid") } }
   if (!Array.isArray(actions) || actions.some(action => typeof action !== "string")) throw new Error("steering_reconciliation_root_policy_invalid")
-  if (actions.includes("agent.plan")) await assertNoUnresolvedSteering(client, scope)
+  return actions.includes("agent.plan")
+}
+
+export async function assertPlanningRootHasNoUnresolvedSteering(client: Queryable, allowedActions: unknown, scope: SteeringReconciliationScope): Promise<void> {
+  if (planningRootHasPlan(allowedActions)) await assertNoUnresolvedSteering(client, scope)
+}
+
+export async function assertTerminalPlanningRootHasNoUnresolvedSteering(client: Queryable, allowedActions: unknown, scope: SteeringReconciliationScope, admission: SessionTerminalAdmission): Promise<void> {
+  if (!planningRootHasPlan(allowedActions)) return
+  const state = await readSteeringReconciliationStateForTerminal(client, scope, admission)
+  if (state.unresolvedInputs.length) throw new Error(STEERING_RECONCILIATION_BLOCKER)
 }
 
 export async function createSubagentTask(
   client: Queryable,
   input: SubagentTaskSpec & { policy: SubagentPolicy },
   sessionLocked = false,
-  options: { preserveEmptyAllowedActions?: boolean; taskGraphChildDeadline?: boolean; nestedScoutAuthority?: NestedScoutCreationAuthority } = {},
+  options: { preserveEmptyAllowedActions?: boolean; taskGraphChildDeadline?: boolean; nestedScoutAuthority?: NestedScoutCreationAuthority;
+    objectiveTaskGraphChildAuthority?: GraphScope } = {},
 ): Promise<SubagentTaskRecord> {
   if (options.nestedScoutAuthority !== undefined && options.nestedScoutAuthority !== "parent_template" && options.nestedScoutAuthority !== "child_execution") {
     throw new Error("nested_scout_creation_authority_invalid")
@@ -104,7 +119,12 @@ export async function createSubagentTask(
   const modelProfile = parentRow ? (inheritedModel ?? input.modelProfileSnapshot ?? {}) : (input.modelProfileSnapshot ?? {})
   const parentActions = parentRow ? actionList(parentRow.allowedActions) : []
   const requestedActions = actionList(input.allowedActions)
-  if (parentRow && requestedActions.some(action => !parentActions.includes(action))) throw new Error("Child allowed actions exceed parent policy")
+  const exceedsParent = Boolean(parentRow && requestedActions.some(action => !parentActions.includes(action)))
+  const objectiveChildAuthority = exceedsParent
+    && await admitOwnedObjectiveTaskGraphChild(client, input, options.objectiveTaskGraphChildAuthority)
+  if (exceedsParent && !objectiveChildAuthority) {
+    throw new Error("Child allowed actions exceed parent policy")
+  }
   const allowedActions = parentRow && requestedActions.length === 0 && !options.preserveEmptyAllowedActions
     ? filterNestedScoutProtectedActions(parentActions) : requestedActions
   if (options.nestedScoutAuthority !== undefined) {

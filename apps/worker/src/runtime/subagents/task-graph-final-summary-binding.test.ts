@@ -3,9 +3,11 @@ import { ROLE_RESULT_SCHEMA } from "./role-results.js"
 import type { GraphTaskRow, LoadedGraph } from "./task-graph-pg-state.js"
 import {
   buildTaskGraphFinalSummaryBinding,
+  readResolvedRepairTaskIds,
   sameTaskGraphFinalSummaryBinding,
   TASK_GRAPH_FINAL_SUMMARY_BINDING,
 } from "./task-graph-final-summary-binding.js"
+import { readFinalExecutionFailureOutcomes } from "./task-graph-final-failure-outcomes.js"
 import type { TaskGraphSnapshot } from "./task-graph-snapshot.js"
 
 const scoutResult = (jobId: string) => ({
@@ -16,10 +18,21 @@ const scoutResult = (jobId: string) => ({
   evidence: [{ id: "evidence-job", kind: "job", ref: jobId, source: "private-source" }],
   summary: "PRIVATE_ROLE_NARRATIVE",
 })
+const analystResult = (jobId: string) => ({
+  schemaVersion: ROLE_RESULT_SCHEMA,
+  role: "analyst",
+  status: "completed",
+  findings: [{ jobId, score: 8, evidenceIds: ["evidence-job"] }],
+  evidence: [{ id: "evidence-job", kind: "job", ref: jobId, source: "private-source" }],
+  summary: "PRIVATE_ANALYST_NARRATIVE",
+})
 
 function row(id: string, role: string, taskType: string, result: unknown, attemptCount?: number): GraphTaskRow {
   return { id, role, taskType, status: "completed", failureReason: null, result,
     ...(attemptCount === undefined ? {} : { attemptCount }) }
+}
+function failedRow(id: string, role: string, taskType: string): GraphTaskRow {
+  return { ...row(id, role, taskType, null), status: "failed", failureReason: "task_graph_verification_failed" }
 }
 
 function graph(revision: number, nodeIds: readonly string[], rows: readonly GraphTaskRow[], stateRevision = revision): LoadedGraph {
@@ -27,7 +40,8 @@ function graph(revision: number, nodeIds: readonly string[], rows: readonly Grap
   return {
     rootTaskId: "root-task",
     item: { id: "task-graph:root-task", revision, content: {}, createdAt: new Date(0) },
-    snapshot: { nodes: nodeIds.map((taskId, nodeIndex) => ({ taskId, key: `node-${nodeIndex}`, templateId: taskTypes.get(taskId) ?? "task" })) } as unknown as TaskGraphSnapshot,
+    snapshot: { nodes: nodeIds.map((taskId, nodeIndex) => ({ taskId, key: `node-${nodeIndex}`,
+      templateId: taskTypes.get(taskId) === "job_discovery" ? "scout" : taskTypes.get(taskId) ?? "task" })) } as unknown as TaskGraphSnapshot,
     state: { revision: stateRevision } as LoadedGraph["state"],
     tasks: new Map(rows.map(task => [task.id, task])),
   } as LoadedGraph
@@ -57,6 +71,73 @@ describe("current TaskGraph final-summary binding", () => {
     expect(JSON.stringify(binding)).not.toContain("PRIVATE_FINAL_TEXT")
     expect(JSON.stringify(binding)).not.toContain("control-job")
     expect(JSON.stringify(binding)).not.toContain("old-job")
+  })
+
+  it("keeps historical Scout and Analyst members private while reducing current rows at original indices", () => {
+    const loaded = graph(8, ["old-scout", "current-analyst", "old-analyst", "current-scout"], [
+      row("old-scout", "scout", "scout", { status: "completed", structuredResult: scoutResult("old-job") }),
+      row("current-analyst", "analyst", "analyst", { status: "completed", structuredResult: analystResult("current-job") }),
+      row("old-analyst", "analyst", "analyst", { status: "completed", structuredResult: { ...analystResult("old-job"), status: "partial" } }),
+      row("current-scout", "scout", "scout", { status: "completed", structuredResult: scoutResult("current-job") }),
+    ])
+    const binding = buildTaskGraphFinalSummaryBinding(loaded, new Set([0, 2]))!
+
+    expect(binding.members?.map(member => [member.nodeIndex, member.kind])).toEqual([
+      [0, "historical"], [1, "business"], [2, "historical"], [3, "business"],
+    ])
+    expect(binding.summary.discoveredJobs).toEqual([{ jobId: "current-job", taskIds: ["current-scout"] }])
+    expect(binding.summary.analyzedJobs).toEqual([{ jobId: "current-job", findings: [{ taskId: "current-analyst", score: 8 }] }])
+    expect(binding.summary.taskOutcomes.map(outcome => outcome.taskId)).toEqual(["current-analyst", "current-scout"])
+    expect(JSON.stringify(binding)).not.toMatch(/old-job|PRIVATE_ROLE_NARRATIVE|PRIVATE_ANALYST_NARRATIVE/)
+  })
+
+  it("binds an interrupted Scout as private retirement metadata and excludes its result from reduction", () => {
+    const interrupted = { ...row("retired-scout", "scout", "job_discovery", { structuredResult: scoutResult("retired-job") }),
+      status: "interrupted" as const, failureReason: "Subagent task subtree was interrupted", attemptCount: 2 }
+    const loaded = graph(9, ["retired-scout", "current-scout"], [interrupted,
+      row("current-scout", "scout", "job_discovery", { structuredResult: scoutResult("current-job") })])
+    const proof = { nodeKey: "node-0", taskId: "retired-scout", attempt: 2, interruptRequestedAt: "2026-11-19T10:00:00.000Z",
+      receiptEventId: "private-retirement-event", lifecycleEventId: "private-interrupted-event" }
+    const binding = buildTaskGraphFinalSummaryBinding(loaded, undefined, new Map([[proof.nodeKey, proof]]))!
+
+    expect(binding.members?.map(member => member.kind)).toEqual(["retired", "business"])
+    expect(binding.members?.[0]).toMatchObject({ kind: "retired", taskStatus: "interrupted", retirement: {
+      attempt: 2, interruptRequestedAt: proof.interruptRequestedAt,
+      receiptEventId: proof.receiptEventId, lifecycleEventId: proof.lifecycleEventId,
+    } })
+    expect(binding.summary.discoveredJobs).toEqual([{ jobId: "current-job", taskIds: ["current-scout"] }])
+    expect(binding.summary.taskOutcomes.map(item => item.taskId)).toEqual(["current-scout"])
+    expect(JSON.stringify(binding.summary)).not.toMatch(/retired-scout|retired-job|private-retirement-event|private-interrupted-event/)
+  })
+
+  it("rejects a retirement that does not match the exact interrupted Scout attempt", () => {
+    const interrupted = { ...row("retired-scout", "scout", "job_discovery", { structuredResult: scoutResult("retired-job") }),
+      status: "interrupted" as const, attemptCount: 2 }
+    const loaded = graph(9, ["retired-scout"], [interrupted])
+    const proof = { nodeKey: "node-0", taskId: "retired-scout", attempt: 1, interruptRequestedAt: "2026-11-19T10:00:00.000Z",
+      receiptEventId: "receipt-event", lifecycleEventId: "ack-event" }
+    expect(() => buildTaskGraphFinalSummaryBinding(loaded, undefined, new Map([[proof.nodeKey, proof]])))
+      .toThrow("task_graph_final_summary_retired_selection_invalid")
+    expect(() => buildTaskGraphFinalSummaryBinding(loaded, undefined, new Map([["unknown-node", { ...proof, nodeKey: "unknown-node" }]])))
+      .toThrow("task_graph_final_summary_retired_selection_invalid")
+  })
+
+  it("rejects invalid, unsupported, stale, and all-historical selections", () => {
+    const validScout = graph(4, ["historical-scout"], [
+      row("historical-scout", "scout", "scout", { status: "completed", structuredResult: scoutResult("old-job") }),
+    ])
+    const unsupported = graph(4, ["unsupported"], [row("unsupported", "odd-role", "scout", { status: "completed", structuredResult: scoutResult("old-job") })])
+    const staleRole = graph(4, ["stale-role"], [row("stale-role", "scout", "scout", { status: "completed", structuredResult: analystResult("old-job") })])
+    const staleStatusTask = { ...row("stale-status", "scout", "scout", { status: "completed", structuredResult: scoutResult("old-job") }), status: "failed" as const }
+    const staleStatus = graph(4, ["stale-status"], [staleStatusTask])
+    const wrongTemplate = graph(4, ["wrong-template"], [row("wrong-template", "scout", "research", { status: "completed", structuredResult: scoutResult("old-job") })])
+
+    for (const index of [-1, 0.5, 1]) expect(() => buildTaskGraphFinalSummaryBinding(validScout, new Set([index])))
+      .toThrow("task_graph_final_summary_historical_selection_invalid")
+    for (const candidate of [unsupported, staleRole, staleStatus, wrongTemplate]) expect(() => buildTaskGraphFinalSummaryBinding(candidate, new Set([0])))
+      .toThrow("task_graph_final_summary_historical_selection_invalid")
+    expect(() => buildTaskGraphFinalSummaryBinding(validScout, new Set([0])))
+      .toThrow("task_graph_final_summary_historical_selection_invalid")
   })
 
   it("keeps no-graph legacy calls unbound and rejects inconsistent current graph scope", () => {
@@ -122,6 +203,46 @@ describe("current TaskGraph final-summary binding", () => {
     expect(reordered.summary).toEqual(first.summary)
     expect(sameTaskGraphFinalSummaryBinding(first, changedControl)).toBe(false)
     expect(sameTaskGraphFinalSummaryBinding(first, reordered)).toBe(false)
+  })
+
+  it("normalizes resolution metadata to current failed business members and binds it for freshness", () => {
+    const loaded = graph(4, ["failed-scout", "completed-scout", "control"], [
+      failedRow("failed-scout", "scout", "research"),
+      row("completed-scout", "scout", "research", { structuredResult: scoutResult("job-a") }),
+      row("control", "auditor", "native_verification", {}),
+    ])
+    const resolved = buildTaskGraphFinalSummaryBinding(loaded, undefined, new Set(["missing", "control", "completed-scout", "failed-scout"]))!
+    const unresolved = buildTaskGraphFinalSummaryBinding(loaded)!
+    const stale = { ...resolved, members: resolved.members?.map(member => member.taskId === "failed-scout"
+      ? { ...member, taskStatus: "completed" as const } : member) }
+
+    expect(resolved.resolvedRepairTaskIds).toEqual(["failed-scout"])
+    expect(readResolvedRepairTaskIds(resolved)).toEqual(new Set(["failed-scout"]))
+    expect(readResolvedRepairTaskIds(stale)).toEqual(new Set())
+    expect(sameTaskGraphFinalSummaryBinding(resolved, unresolved)).toBe(false)
+    expect(sameTaskGraphFinalSummaryBinding(resolved, stale)).toBe(false)
+  })
+
+  it("binds closed execution failure outcomes and keeps repair proof readable", () => {
+    const base = buildTaskGraphFinalSummaryBinding(graph(6, ["failed-scout"], [
+      failedRow("failed-scout", "scout", "scout"),
+    ]))!
+    const first = { ...base, executionFailureOutcomes: [
+      { taskId: "failed-scout", category: "execution_setup_unavailable" as const },
+    ] }
+    const same = { ...first, executionFailureOutcomes: [...first.executionFailureOutcomes] }
+    const changed = { ...first, executionFailureOutcomes: [{ taskId: "failed-scout", category: "resume_state_unavailable" as const }] }
+    const malformed = { ...base, executionFailureOutcomes: [{ taskId: "foreign-task", category: "execution_setup_unavailable" as const }] }
+    const malformedDifferent = { ...base, executionFailureOutcomes: [{ taskId: "failed-scout", category: "unknown" as never }] }
+
+    expect([...readFinalExecutionFailureOutcomes(first)]).toEqual([["failed-scout", "execution_setup_unavailable"]])
+    expect(readResolvedRepairTaskIds({ ...first, resolvedRepairTaskIds: ["failed-scout"] })).toEqual(new Set(["failed-scout"]))
+    expect(sameTaskGraphFinalSummaryBinding(first, same)).toBe(true)
+    expect(sameTaskGraphFinalSummaryBinding(first, changed)).toBe(false)
+    expect(sameTaskGraphFinalSummaryBinding(base, first)).toBe(false)
+    expect(sameTaskGraphFinalSummaryBinding(base, malformed)).toBe(true)
+    expect(sameTaskGraphFinalSummaryBinding(malformed, malformedDifferent)).toBe(true)
+    expect(sameTaskGraphFinalSummaryBinding(first, malformed)).toBe(false)
   })
 
   it("binds Prepare results to the persisted task attempt", () => {

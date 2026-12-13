@@ -3,10 +3,9 @@ import { TASK_GRAPH_LIMITS } from "../planning/task-graph.js"
 import { TASK_GRAPH_VERIFICATION_LIMITS, type TaskGraphVerificationReasonCode } from "../planning/task-graph-verification.js"
 import { STEERING_RECONCILIATION_FEEDBACK } from "../subagents/steering-reconciliation-contract.js"
 import { SCHEDULED_POST_GATE_PLAN_REQUIRED_FEEDBACK, SCHEDULED_POST_GATE_PLAN_REQUIRED_INSTRUCTION, SCHEDULED_POST_GATE_PLAN_REQUIRED_RECOVERY_ID } from "../subagents/scheduled-post-gate-contract.js"
-
-type TaskGraphRepairRecovery = Readonly<{ feedback: string; graphRevision: number | null }>
+import { readSteeredScoutReplanHint, STEERED_SCOUT_REPLAN_SEED, type SteeredScoutReplanHint } from "./steered-scout-replan-hint.js"
+type TaskGraphRepairRecovery = Readonly<{ feedback: string; graphRevision: number | null; scoutHint?: SteeredScoutReplanHint }>
 export const TASK_GRAPH_RECOVERY_REVISION: unique symbol = Symbol("task-graph-recovery-revision")
-
 const TAG = "agent-harness.v2.task-graph-repair-recovery.v1:"
 const SEED_PREFIX = "completion-recovery:task-graph:"
 const LEGACY_TEXT_PREFIX = "Durable TaskGraph verification blocked completion:"
@@ -34,13 +33,13 @@ const NATIVE_FIXED = new Set([
 ])
 const GENERIC_NATIVE_REPAIR = "Revise the candidate or obtain new current owned evidence before retrying."
 const MAX_FEEDBACK = 512, MAX_ENVELOPE = 2_048
-export type TaskGraphRecoveryIssue = "legacy_unverified" | "verification_report" | "repair_receipt" | "repair_criterion"
+export type TaskGraphRecoveryIssue = "legacy_unverified" | "verification_report" | "repair_receipt" | "repair_criterion" | "result_applicability"
 export type TaskGraphRecoveryRepairState = "missing" | "pending" | "terminal" | "unavailable" | "missing_receipt" | "rejected" | "invalid_receipt" | "invalid_report"
 export type TaskGraphRecoveryDetail = Readonly<{ nodeOrdinal: number; criterionOrdinal?: number; status: "failed" | "unverified"; reasonCode: TaskGraphVerificationReasonCode; repairState?: TaskGraphRecoveryRepairState }>
 export type TaskGraphRecoverySummary = Readonly<{ issue?: TaskGraphRecoveryIssue; details: readonly TaskGraphRecoveryDetail[]; omitted: boolean }>
 type GateFeedbackCode = TaskGraphRecoveryIssue
 type RepairFeedbackState = TaskGraphRecoveryRepairState
-const GATE_FEEDBACK_CODES = { legacy_unverified: true, verification_report: true, repair_receipt: true, repair_criterion: true } satisfies Record<GateFeedbackCode, true>
+const GATE_FEEDBACK_CODES = { legacy_unverified: true, verification_report: true, repair_receipt: true, repair_criterion: true, result_applicability: true } satisfies Record<GateFeedbackCode, true>
 const TASK_GRAPH_REASON_CODES = {
   criteria_met: true, criterion_not_met: true, reported_score_below_minimum: true, contract_invalid: true,
   projection_invalid: true, role_mismatch: true, canonical_evidence_missing: true, canonical_evidence_invalid: true,
@@ -53,21 +52,20 @@ const REPAIR_FEEDBACK_STATES = {
 } satisfies Record<RepairFeedbackState, true>
 const TASK_GRAPH_DETAIL = new RegExp(`^ nodeOrdinal=([1-9][0-9]*)(?: criterionOrdinal=([1-9][0-9]*))? status=(failed|unverified) reasonCode=(${Object.keys(TASK_GRAPH_REASON_CODES).join("|")})(?: repair=(${Object.keys(REPAIR_FEEDBACK_STATES).join("|")}))?(?= |$)`)
 const TASK_GRAPH_ISSUE = new RegExp(`^ issue=(${Object.keys(GATE_FEEDBACK_CODES).join("|")})`)
+const TASK_GRAPH_FINDING_SHORTFALL = /^ issue=finding_count_shortfall required=([1-9][0-9]*) observed=(0|[1-9][0-9]*) criterionId=([a-z][a-z0-9._-]{0,63})$/
 const TASK_GRAPH_OMISSION = /^ \(([1-9][0-9]*) feedback items omitted; inspect TaskGraph before retrying\.\)$/
 const MAX_TASK_GRAPH_FEEDBACK_ITEMS = TASK_GRAPH_LIMITS.maxPersistedNodes * TASK_GRAPH_VERIFICATION_LIMITS.maxCriteria * 2 + 1
-
-function validRevision(value: unknown): value is number {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0
-}
-
+function validRevision(value: unknown): value is number { return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 }
 function validTaskGraphOrdinal(value: string, maximum: number): boolean {
   const ordinal = Number(value)
   return Number.isSafeInteger(ordinal) && ordinal >= 1 && ordinal <= maximum
 }
-
 function validTaskGraphFeedback(feedback: string): boolean {
   if (!feedback.startsWith(TASK_GRAPH_FEEDBACK)) return false
   let rest = feedback.slice(TASK_GRAPH_FEEDBACK.length), issueCount = 0, detailCount = 0
+  const findingShortfall = TASK_GRAPH_FINDING_SHORTFALL.exec(rest)
+  if (findingShortfall) return validTaskGraphOrdinal(findingShortfall[1]!, TASK_GRAPH_VERIFICATION_LIMITS.maxItems)
+    && Number(findingShortfall[2]) < Number(findingShortfall[1])
   const issue = TASK_GRAPH_ISSUE.exec(rest)
   if (issue) { issueCount = 1; rest = rest.slice(issue[0].length) }
   for (;;) {
@@ -88,10 +86,9 @@ function validTaskGraphFeedback(feedback: string): boolean {
 }
 
 function taskGraphSeed(seed: StepContextSnapshot["system"][number]): boolean {
-  return seed.id.startsWith(SEED_PREFIX) || (seed.id.startsWith("completion-recovery:")
+  return seed.id === STEERED_SCOUT_REPLAN_SEED || seed.id.startsWith(SEED_PREFIX) || (seed.id.startsWith("completion-recovery:")
     && typeof seed.content === "string" && seed.content.startsWith(LEGACY_TEXT_PREFIX))
 }
-
 function safeNativeFeedback(value: string): string | null {
   if (NATIVE_FIXED.has(value)) return value
   const match = NATIVE_STATUS.exec(value)
@@ -105,7 +102,6 @@ function safeNativeFeedback(value: string): string | null {
   if (rest && rest !== ` ${GENERIC_NATIVE_REPAIR}`
     && !/^(?: target=[A-Za-z0-9._:-]{1,128} criterion=[A-Za-z0-9._:-]{1,128} status=(?:failed|uncertain) reason=(?:does_not_meet_criterion|evidence_missing|evidence_conflict|unsupported_claim|ambiguous))*$/.test(rest)) return null
   const generic = ` ${GENERIC_NATIVE_REPAIR}`
-  if (rest === generic) rest = generic
   return `${match[0]}${actions}${rest === generic ? generic : ""}`
 }
 
@@ -115,9 +111,12 @@ function decodeRecovery(value: string): TaskGraphRepairRecovery | null {
     const parsed: unknown = JSON.parse(value.slice(TAG.length))
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null
     const record = parsed as Record<string, unknown>
-    if (Object.keys(record).sort().join(",") !== "feedback,graphRevision" || typeof record.feedback !== "string" || record.feedback.length > MAX_FEEDBACK) return null
+    const keys = Object.keys(record).sort().join(","), applicability = record.feedback === `${TASK_GRAPH_FEEDBACK} issue=result_applicability`
+    if ((keys !== "feedback,graphRevision" && !(applicability && keys === "feedback,graphRevision,scoutHint")) || typeof record.feedback !== "string" || record.feedback.length > MAX_FEEDBACK) return null
     if (record.graphRevision !== null && !validRevision(record.graphRevision)) return null
-    if (validTaskGraphFeedback(record.feedback)) return { feedback: record.feedback, graphRevision: record.graphRevision }
+    const scoutHint = applicability && Object.hasOwn(record, "scoutHint") ? readSteeredScoutReplanHint(record.scoutHint) : undefined
+    if (validTaskGraphFeedback(record.feedback)) return { feedback: record.feedback, graphRevision: record.graphRevision,
+      ...(scoutHint && scoutHint.graphRevision === record.graphRevision ? { scoutHint } : {}) }
     const native = record.graphRevision === null ? safeNativeFeedback(record.feedback) : null
     return native ? { feedback: native, graphRevision: null } : null
   } catch {
@@ -125,21 +124,22 @@ function decodeRecovery(value: string): TaskGraphRepairRecovery | null {
   }
 }
 
-export function tagTaskGraphRepairRecovery(feedback: string, graphRevision: number | null): string {
+export function tagTaskGraphRepairRecovery(feedback: string, graphRevision: number | null, scoutHint?: SteeredScoutReplanHint): string {
   const recovery: TaskGraphRepairRecovery = {
     feedback: typeof feedback === "string" && feedback.length <= MAX_FEEDBACK ? feedback : "",
     graphRevision: graphRevision === null || validRevision(graphRevision) ? graphRevision : null,
+    ...(scoutHint && scoutHint.graphRevision === graphRevision ? { scoutHint } : {}),
   }
   return `${TAG}${JSON.stringify(recovery)}`
 }
 
 export function applyCompletionRecovery(snapshot: StepContextSnapshot, stepId: string, feedback: string): StepContextSnapshot {
   if (feedback === FINAL_EVIDENCE_RECOVERY_FEEDBACK) {
-    return { ...snapshot, system: [...snapshot.system.filter(seed => seed.id !== FINAL_EVIDENCE_RECOVERY_SEED_ID),
+    return { ...snapshot, system: [...snapshot.system.filter(seed => seed.id !== FINAL_EVIDENCE_RECOVERY_SEED_ID && seed.id !== STEERED_SCOUT_REPLAN_SEED),
       { id: FINAL_EVIDENCE_RECOVERY_SEED_ID, content: FINAL_EVIDENCE_RECOVERY_INSTRUCTION }] }
   }
   if (feedback === STEERING_RECONCILIATION_FEEDBACK) {
-    return { ...snapshot, system: [...snapshot.system, {
+    return { ...snapshot, system: [...snapshot.system.filter(seed => seed.id !== STEERED_SCOUT_REPLAN_SEED), {
       id: `completion-recovery:${stepId}`,
       content: `A server-owned completion requirement blocked this answer: ${feedback} Review the current user instructions and use available tools to resolve the stated blocker before answering again.`,
     }] }
@@ -154,10 +154,9 @@ export function applyCompletionRecovery(snapshot: StepContextSnapshot, stepId: s
     : GENERIC_FEEDBACK
   const suffix = recovery && recovery.graphRevision !== null ? String(recovery.graphRevision)
     : recovery && (recovery.feedback.startsWith("Independent native verification is ") || NATIVE_FIXED.has(recovery.feedback)) ? "native" : "unversioned"
-  return {
-    ...snapshot,
-    system: [...snapshot.system.filter(seed => !taskGraphSeed(seed)), { id: `${SEED_PREFIX}${suffix}`, content }],
-  }
+  const system = [...snapshot.system.filter(seed => !taskGraphSeed(seed)), { id: `${SEED_PREFIX}${suffix}`, content }]
+  if (recovery?.scoutHint) system.push({ id: STEERED_SCOUT_REPLAN_SEED, content: recovery.scoutHint })
+  return { ...snapshot, system }
 }
 
 export function applyVerifiedScheduledPostGateRecovery(snapshot: StepContextSnapshot, feedback: string, marker: typeof SCHEDULED_POST_GATE_PLAN_REQUIRED_RECOVERY | undefined): StepContextSnapshot {
@@ -237,6 +236,7 @@ export function retireStaleTaskGraphRepair(snapshot: StepContextSnapshot, truste
   return {
     ...snapshot,
     system: snapshot.system.filter((seed, index) => {
+      if (seed.id === STEERED_SCOUT_REPLAN_SEED) return readSteeredScoutReplanHint(seed.content)?.graphRevision === trustedGraphRevision
       if (seed.id.startsWith("completion-recovery:") && typeof seed.content === "string" && seed.content.startsWith(LEGACY_TEXT_PREFIX)) return false
       if (!seed.id.startsWith(SEED_PREFIX)) return true
       const suffix = seed.id.slice(SEED_PREFIX.length)

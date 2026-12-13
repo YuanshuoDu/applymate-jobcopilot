@@ -3,8 +3,20 @@ import { ToolRegistry } from "./registry.js"
 import type { ToolExecutionContext } from "./types.js"
 import { createTaskGraphPlanningTool, registerTaskGraphPlanningTool } from "./planning-executors.js"
 import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION } from "../planning/task-graph-verification.js"
-import type { TaskGraphCommandPort, TaskGraphScheduleReceipt, TaskGraphTaskTemplate } from "../subagents/task-graph-command-port.js"
+import { TaskGraphCommandError, type TaskGraphCommandPort, type TaskGraphCurrentState, type TaskGraphScheduleInput, type TaskGraphScheduleReceipt, type TaskGraphTaskTemplate } from "../subagents/task-graph-command-port.js"
+import { createSelectedJobBatchTemplateRegistry, type SelectedJobBatchSlot } from "../subagents/selected-job-batch-plan.js"
 import { resolveRootTaskVerificationRequirements } from "../context/root-task-objective.js"
+import type { HarnessModelRequest, ModelAdapter } from "@jobcopilot/agent-model"
+import { mergeTaskGraphCurrentObservation } from "../canonical-turn-task-graph-context.js"
+import { createCanonicalPolicy } from "../policy/canonical-policy.js"
+import { TASK_GRAPH_VERIFIER_VERSION } from "../subagents/task-graph-verification-report.js"
+import { createTaskGraphRepairRetryError, TASK_GRAPH_REPAIR_RETRY_EXHAUSTED } from "../subagents/task-graph-repair-retry-feedback.js"
+import { createRepairRepetitionEvidence } from "../subagents/task-graph-repair-repetition.js"
+import { ToolExecutionError } from "./types.js"
+import { runTurnExecutionLoop } from "../turns/turn-execution-loop.js"
+import { toRepositoryJson } from "../turns/turn-engine-types.js"
+import { InMemoryToolLifecycleSink, ToolLifecycle } from "./lifecycle.js"
+import { ToolRouter } from "./router.js"
 
 const proposal = {
   expectedRevision: 0,
@@ -57,7 +69,141 @@ function setup(templates: Readonly<Record<string, TaskGraphTaskTemplate>> = {
   return { tool, commandPort, getReceived: () => received, getOperation: () => operation }
 }
 
+function issueTrustedRepairDenial(
+  fixture: ReturnType<typeof setup>, input: TaskGraphScheduleInput, inputThroughSequence: bigint,
+): never {
+  const operation = fixture.getOperation(), proposalNode = input.proposal.nodes[0]
+  const template = proposalNode && input.templates[proposalNode.templateId]
+  if (!operation || !proposalNode?.repairOf || !proposalNode.verification || !template) throw new Error("repair_test_proof_setup_invalid")
+  const target = { key: "failed-target", taskId: "private-target-task", templateId: "scout", goal: "Original research",
+    successCriteria: ["Return relevant roles"], dependsOn: [], depth: 0, verificationDisposition: "typed" as const,
+    verification: proposalNode.verification }
+  const repetitionEvidence = createRepairRepetitionEvidence({ proposal: input.proposal, scope: operation.scope, graphRevision: input.proposal.expectedRevision,
+    expectedRevision: input.proposal.expectedRevision, currentInputCheckpoint: { inputThroughSequence }, target, rootTarget: target,
+    proposalNode, template, exhaustedCriterionIds: proposalNode.repairOf.criterionIds })
+  throw createTaskGraphRepairRetryError(input.proposal, [{ nodeIndex: 0, criterionIndexes: [0] }], repetitionEvidence)
+}
+
+const selectedBatchSlots: readonly SelectedJobBatchSlot[] = [
+  { slotId: "slot-1", jobId: "private-job-alpha" }, { slotId: "slot-2", jobId: "private-job-beta" },
+]
+const selectedBatchTemplates = createSelectedJobBatchTemplateRegistry(selectedBatchSlots, {
+  writer: { role: "writer", taskType: "cover_letter_draft", allowedActions: ["cover_letter.draft"] },
+  reviewer: { role: "reviewer", taskType: "cover_letter_review", allowedActions: ["artifact.review"] },
+}).templates
+const selectedBatchProposal = {
+  expectedRevision: 0,
+  nodes: [
+    { key: "writer-alpha", templateId: "cover_letter_writer_slot_1", goal: "Draft for the first Job", successCriteria: ["Create its draft"], dependsOn: [] },
+    { key: "reviewer-alpha", templateId: "cover_letter_reviewer_slot_1", goal: "Review the first draft", successCriteria: ["Review its Writer result"], dependsOn: ["writer-alpha"] },
+    { key: "writer-beta", templateId: "cover_letter_writer_slot_2", goal: "Draft for the second Job", successCriteria: ["Create its draft"], dependsOn: [] },
+    { key: "reviewer-beta", templateId: "cover_letter_reviewer_slot_2", goal: "Review the second draft", successCriteria: ["Review its Writer result"], dependsOn: ["writer-beta"] },
+  ],
+} as const
+const selectedBatchReceipt: TaskGraphScheduleReceipt = {
+  status: "accepted", revision: 1,
+  nodes: [
+    { key: "writer-alpha", taskId: "child-writer-alpha", status: "queued" },
+    { key: "reviewer-alpha", taskId: "child-reviewer-alpha", status: "waiting" },
+    { key: "writer-beta", taskId: "child-writer-beta", status: "queued" },
+    { key: "reviewer-beta", taskId: "child-reviewer-beta", status: "waiting" },
+  ],
+  readyTaskIds: ["child-writer-alpha", "child-writer-beta"],
+}
+
+function registeredSelectedBatchTool(responses: readonly TaskGraphScheduleReceipt[] = [selectedBatchReceipt]) {
+  let nextResponse = 0
+  const appendAndScheduleWithReconciliation = vi.fn(async () => responses[Math.min(nextResponse++, responses.length - 1)] ?? selectedBatchReceipt)
+  const commandPort: TaskGraphCommandPort = {
+    appendAndSchedule: vi.fn(async () => selectedBatchReceipt), appendAndScheduleWithReconciliation,
+    readCurrent: vi.fn(async () => ({ revision: 0, nodes: [] })),
+  }
+  const registry = new ToolRegistry([])
+  registerTaskGraphPlanningTool(registry, true, {
+    commandPort, templates: selectedBatchTemplates, selectedJobBatchSlots: selectedBatchSlots,
+    turnLeaseOwner: "server-worker", turnLeaseVersion: 9, parentLeaseOwner: "server-worker",
+    parentAttemptCount: () => 1,
+  })
+  return { tool: registry.resolve("agent.plan", "1"), commandPort }
+}
+
 describe("agent.plan tool executor", () => {
+  it("registers and admits one complete initial same-slot Writer/Reviewer pair per selected Job", async () => {
+    const { tool, commandPort } = registeredSelectedBatchTool([selectedBatchReceipt, { ...selectedBatchReceipt, status: "duplicate" }])
+    expect(tool.description).toContain("submit every server-listed slot's Writer and same-slot Reviewer together")
+    expect(tool.description).toContain("refresh the owner-scoped current graph and exact review evidence")
+    expect(tool.description).toContain("append at most one same-slot correction Writer directly after its original Reviewer")
+    expect(tool.description).toContain("reverify the latest artifact and review")
+    expect(tool.description).toContain("report the review as unresolved")
+    await expect(tool.execute(context(), selectedBatchProposal)).resolves.toEqual(selectedBatchReceipt)
+    await expect(tool.execute(context(), selectedBatchProposal)).resolves.toMatchObject({ status: "duplicate" })
+    expect(commandPort.appendAndScheduleWithReconciliation).toHaveBeenCalledTimes(2)
+    expect(commandPort.appendAndSchedule).not.toHaveBeenCalled()
+  })
+
+  it("admits only a balanced same-slot correction pair in later revisions", async () => {
+    const { tool, commandPort } = registeredSelectedBatchTool()
+    const correction = {
+      expectedRevision: 2,
+      nodes: [
+        { key: "writer-alpha-v2", templateId: "cover_letter_writer_slot_1", goal: "Revise its draft", successCriteria: ["Address its review"], dependsOn: ["reviewer-alpha"] },
+        { key: "reviewer-alpha-v2", templateId: "cover_letter_reviewer_slot_1", goal: "Review revised draft", successCriteria: ["Review its Writer result"], dependsOn: ["writer-alpha-v2"] },
+      ],
+    }
+    await expect(tool.execute(context(), correction)).resolves.toEqual(selectedBatchReceipt)
+    expect(commandPort.appendAndScheduleWithReconciliation).toHaveBeenCalledTimes(1)
+    expect(commandPort.readCurrent).not.toHaveBeenCalled()
+  })
+
+  it("preserves optional root criteria for the initial pair and rejects them on a correction append", async () => {
+    const initial = registeredSelectedBatchTool()
+    const withCriteria = { ...selectedBatchProposal, rootSuccessCriteria: ["Both reviewed materials meet the stated requirement"] }
+    await expect(initial.tool.execute(context(), withCriteria)).resolves.toEqual(selectedBatchReceipt)
+    expect(initial.commandPort.appendAndScheduleWithReconciliation).toHaveBeenCalledWith(
+      expect.objectContaining({ rootSuccessCriteria: withCriteria.rootSuccessCriteria }), expect.anything())
+
+    const later = registeredSelectedBatchTool()
+    const correction = {
+      expectedRevision: 2,
+      rootSuccessCriteria: ["Revalidate the latest review"],
+      nodes: [
+        { key: "writer-alpha-v2", templateId: "cover_letter_writer_slot_1", goal: "Revise its draft", successCriteria: ["Address its review"], dependsOn: ["reviewer-alpha"] },
+        { key: "reviewer-alpha-v2", templateId: "cover_letter_reviewer_slot_1", goal: "Review revised draft", successCriteria: ["Review its Writer result"], dependsOn: ["writer-alpha-v2"] },
+      ],
+    }
+    await expect(later.tool.execute(context(), correction)).rejects.toMatchObject({ code: "selected_job_batch_plan_invalid" })
+    expect(later.commandPort.appendAndScheduleWithReconciliation).not.toHaveBeenCalled()
+  })
+
+  it("rejects incomplete, cross-linked, noninitial, replacement, and repair batch plans before port access", async () => {
+    const crossLinked = { ...selectedBatchProposal, nodes: selectedBatchProposal.nodes.map(node =>
+      node.key === "reviewer-alpha" ? { ...node, dependsOn: ["writer-beta"] } : node) }
+    const replacement = { ...selectedBatchProposal, nodes: [selectedBatchProposal.nodes[0]], replaceUnstarted: { nodeKey: "old-writer" } }
+    const repair = { ...selectedBatchProposal, nodes: selectedBatchProposal.nodes.map(node => node.key === "writer-alpha"
+      ? { ...node, repairOf: { graphRootTaskId: "runtime-root", nodeKey: "old-writer", taskId: "old-task", criterionIds: ["draft"] } } : node) }
+    const verification = { ...selectedBatchProposal, nodes: selectedBatchProposal.nodes.map((node, index) => index === 0
+      ? { ...node, verification: { unsupported: true } } : node) }
+    const packageRefs = { ...selectedBatchProposal, nodes: selectedBatchProposal.nodes.map((node, index) => index === 0
+      ? { ...node, packageRefs: ["private-package"] } : node) }
+    const invalid = [
+      { ...selectedBatchProposal, nodes: selectedBatchProposal.nodes.slice(0, 3) },
+      crossLinked,
+      { ...selectedBatchProposal, expectedRevision: 1 },
+      replacement,
+      repair,
+      verification,
+      packageRefs,
+    ]
+
+    for (const input of invalid) {
+      const { tool, commandPort } = registeredSelectedBatchTool()
+      await expect(tool.execute(context(), input)).rejects.toMatchObject({ code: "selected_job_batch_plan_invalid" })
+      expect(commandPort.appendAndScheduleWithReconciliation).not.toHaveBeenCalled()
+      expect(commandPort.appendAndSchedule).not.toHaveBeenCalled()
+      expect(commandPort.readCurrent).not.toHaveBeenCalled()
+    }
+  })
+
   it("publishes advisory deadline replacement guidance on the registered public tool", () => {
     const templates = {
       scout: { role: "scout", taskType: "job_discovery", allowedActions: ["jobs.search"] },
@@ -216,6 +362,8 @@ describe("agent.plan tool executor", () => {
     expect(tool.description).toContain("findings_from_scout_union is Analyst-only and selects 2 to 8 unique direct typed Scout keys")
     expect(tool.description).toContain("it requires nonempty findings and a nonempty deduplicated candidate union, and every finding must belong to that selected group")
     expect(tool.description).toContain("findings_cover_scout_candidate_union_gte uses its own selected group")
+    expect(tool.description).toContain("divide work across independent read-only Analyst nodes")
+    expect(tool.description).toContain("append a read-only Analyst using that same criterion ID")
     expect(tool.description).toContain("coverage is aggregate across unique candidates")
     expect(tool.description).toContain("findings_cover_each_scout_candidates_gte is Analyst-only and optional; it selects 2 to 8 unique direct typed Scouts")
     expect(tool.description).toContain("Use it only when the goal explicitly requires per-source coverage; do not infer or impose source quotas for a general goal")
@@ -702,6 +850,199 @@ describe("agent.plan tool executor", () => {
     expect(tool.description).toContain("An active repair is not evidence of success")
   })
 
+  it("surfaces repair retry exhaustion through the safe code channel with bounded next-step guidance", async () => {
+    const { tool, commandPort } = setup()
+    const privateDetail = "owner-77 criterion private-location proof is stale"
+    const repairInput = { expectedRevision: 7, nodes: [
+      { ...proposal.nodes[0]!, key: "independent", goal: "Do independent research" },
+      { ...proposal.nodes[0]!, key: "repair", goal: "Retry one criterion", repairOf: {
+        nodeKey: "failed-target", taskId: "private-target-task", criterionIds: ["blocked-check", "open-check"],
+      }, verification: { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "scout" as const, criteria: [
+        { id: "blocked-check", check: { kind: "candidate_count_gte" as const, minimum: 1 } },
+        { id: "open-check", check: { kind: "candidate_count_gte" as const, minimum: 2 } },
+      ] } },
+    ] }
+    vi.mocked(commandPort.appendAndSchedule).mockImplementation(async input => {
+      throw createTaskGraphRepairRetryError(input.proposal, [{ nodeIndex: 1, criterionIndexes: [0] }])
+    })
+
+    const error = await tool.execute(context(), repairInput).then(() => undefined, failure => failure)
+    expect(error).toMatchObject({
+      code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED,
+      message: "TaskGraph proposal could not be durably scheduled",
+    })
+    expect(error?.safeOutput).toEqual({ code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED, repairBlocks: [{ nodeIndex: 1, criterionIndexes: [0] }] })
+    expect(JSON.stringify(error)).not.toContain(privateDetail)
+    expect(JSON.stringify(error)).not.toContain("private-target-task")
+    expect(JSON.stringify(error)).not.toContain("private-location")
+    expect(commandPort.appendAndScheduleWithReconciliation).toHaveBeenCalledTimes(1)
+    expect(tool.description).toContain("After one failed repair, allow at most one retry of the same original target and unresolved criterion, subject to current capacity, permissions, and validation")
+    expect(tool.description).toContain("After two failed repairs, only a consumed newer user steer/follow_up or newly verified relevant dependency evidence permits another attempt")
+    expect(tool.description).toContain("Renaming or rewording is not progress. A retry is not verification success")
+    expect(tool.description).toContain("If agent.plan returns task_graph_repair_retry_exhausted, do not repeat that proposal")
+    expect(tool.description).toContain('If an eligible repeated repair denial returns nextAction:"change_strategy", do not rephrase or resubmit that blocked repair')
+    expect(tool.description).toContain("This hint is nonterminal and grants no scheduling or completion authority")
+    expect(tool.description).toContain("In each optional repairBlocks entry")
+    expect(tool.description).toContain("nodeIndex points into that exact rejected call's nodes")
+    expect(tool.description).toContain("criterionIndexes point into that node's repairOf.criterionIds")
+    expect(tool.description).toContain("Both fields are zero-based")
+    expect(tool.description).toContain("deferredNodeIndexes is an optional sorted list of other proposed node indexes")
+    expect(tool.description).toContain("transitively depend on a blocked repair through in-batch dependsOn edges")
+    expect(tool.description).toContain("The whole call was rejected and nothing was applied")
+    expect(tool.description).toContain("As Root coordinator, refresh the current graph and evidence before replanning")
+    expect(tool.description).toContain("especially if repairBlocks or its positions are missing or incomplete")
+    expect(tool.description).toContain("Use both lists when present to preserve required edges and check other dependencies independently")
+    expect(tool.description).toContain("The deferredNodeIndexes list may be omitted when no downstream node is affected")
+    expect(tool.description).toContain("Its omission does not prove that work is runnable")
+    expect(tool.description).toContain("These indexes are diagnostic only and grant no approval, proof, or scheduling authority")
+    expect(tool.description).toContain("Do not truncate or auto-submit a subgraph")
+    expect(tool.description).toContain("No repair is successful until independently verified")
+    expect(tool.description).toContain("Do not infer blocked or runnable work from omitted positions")
+  })
+
+  it("projects trusted downstream positions from a mixed plan without applying any of its nodes", async () => {
+    const { tool, commandPort } = setup()
+    const affectedInput = { expectedRevision: 7, nodes: [
+      { ...proposal.nodes[0]!, key: "independent", goal: "Continue independent research" },
+      { ...proposal.nodes[0]!, key: "repair", goal: "Retry one criterion", repairOf: {
+        nodeKey: "failed-target", taskId: "private-target-task", criterionIds: ["candidate-count"],
+      } },
+      { ...proposal.nodes[0]!, key: "dependent", goal: "Use repair result", dependsOn: ["repair"] },
+      { ...proposal.nodes[0]!, key: "transitive", goal: "Use dependent result", dependsOn: ["dependent", "independent"] },
+    ] }
+    vi.mocked(commandPort.appendAndSchedule).mockImplementation(async input => {
+      throw createTaskGraphRepairRetryError(input.proposal, [{ nodeIndex: 1, criterionIndexes: [0] }])
+    })
+
+    const error = await tool.execute(context(), affectedInput).then(() => undefined, failure => failure)
+
+    expect(error?.safeOutput).toEqual({ code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED,
+      repairBlocks: [{ nodeIndex: 1, criterionIndexes: [0] }], deferredNodeIndexes: [2, 3] })
+    expect(commandPort.appendAndScheduleWithReconciliation).toHaveBeenCalledTimes(1)
+    expect(commandPort.appendAndSchedule).toHaveBeenCalledTimes(1)
+  })
+
+  it("adds a trusted strategy hint after equivalent denials and still schedules independent work", async () => {
+    const fixture = setup(), scheduled: string[][] = []
+    vi.mocked(fixture.commandPort.appendAndSchedule).mockImplementation(async input => {
+      if (input.proposal.nodes[0]?.repairOf) issueTrustedRepairDenial(fixture, input, 12n)
+      scheduled.push(input.proposal.nodes.map(node => node.key))
+      return receipt
+    })
+    const repairInput = (key: string, goal: string, criterion: string) => ({ expectedRevision: 7, nodes: [{
+      ...proposal.nodes[0]!, key, goal, successCriteria: [criterion],
+      repairOf: { nodeKey: "failed-target", taskId: "private-target-task", criterionIds: ["candidate-count"] },
+    }] })
+
+    const first = await fixture.tool.execute(context({ stepId: "root-step-1" }), repairInput("repair-a", "Retry count", "Find enough roles"))
+      .then(() => undefined, error => error)
+    expect(first?.safeOutput).toEqual({ code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED, repairBlocks: [{ nodeIndex: 0, criterionIndexes: [0] }] })
+    const second = await fixture.tool.execute(context({ stepId: "root-step-2" }), repairInput("repair-b", "Try the count again", "Return more roles"))
+      .then(() => undefined, error => error)
+    expect(second?.safeOutput).toEqual({ code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED,
+      repairBlocks: [{ nodeIndex: 0, criterionIndexes: [0] }], nextAction: "change_strategy" })
+    expect(JSON.stringify(second)).not.toContain("private-target-task")
+    expect(JSON.stringify(second)).not.toContain("fingerprint")
+    expect(scheduled).toEqual([])
+
+    await expect(fixture.tool.execute(context({ stepId: "root-step-3" }), proposal)).resolves.toEqual(receipt)
+    expect(scheduled).toEqual([["research"]])
+    expect(fixture.commandPort.appendAndScheduleWithReconciliation).toHaveBeenCalledTimes(3)
+  })
+
+  it("requires consecutive different Steps and resets after early failures, cursor changes, or a new tool", async () => {
+    const fixture = setup()
+    let inputThroughSequence = 12n
+    vi.mocked(fixture.commandPort.appendAndSchedule).mockImplementation(async input =>
+      issueTrustedRepairDenial(fixture, input, inputThroughSequence))
+    const repairInput = (key: string) => ({ expectedRevision: 7, nodes: [{ ...proposal.nodes[0]!, key, goal: `Retry ${key}`,
+      repairOf: { nodeKey: "failed-target", taskId: "private-target-task", criterionIds: ["candidate-count"] } }] })
+    const run = async (stepId: string, key: string, remainingTurnSteps = 2) => fixture.tool.execute(
+      context({ stepId, remainingTurnSteps }), repairInput(key)).then(() => undefined, error => error)
+
+    expect((await run("root-step-1", "repair-a"))?.safeOutput).toEqual({ code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED,
+      repairBlocks: [{ nodeIndex: 0, criterionIndexes: [0] }] })
+    expect((await run("root-step-1", "repair-replay"))?.safeOutput).toEqual({ code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED,
+      repairBlocks: [{ nodeIndex: 0, criterionIndexes: [0] }] })
+    expect((await run("root-step-early", "repair-early", 1))?.safeOutput).toEqual({ code: "task_graph_continuation_budget_required", requiredSteps: 2 })
+    expect((await run("root-step-2", "repair-b"))?.safeOutput).toEqual({ code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED,
+      repairBlocks: [{ nodeIndex: 0, criterionIndexes: [0] }] })
+    expect((await run("root-step-3", "repair-c"))?.safeOutput).toEqual({ code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED,
+      repairBlocks: [{ nodeIndex: 0, criterionIndexes: [0] }], nextAction: "change_strategy" })
+
+    inputThroughSequence = 13n
+    expect((await run("root-step-4", "repair-d"))?.safeOutput).toEqual({ code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED,
+      repairBlocks: [{ nodeIndex: 0, criterionIndexes: [0] }] })
+    expect((await run("root-step-5", "repair-e"))?.safeOutput).toEqual({ code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED,
+      repairBlocks: [{ nodeIndex: 0, criterionIndexes: [0] }], nextAction: "change_strategy" })
+
+    const other = setup()
+    vi.mocked(other.commandPort.appendAndSchedule).mockImplementation(async input => issueTrustedRepairDenial(other, input, 13n))
+    const otherError = await other.tool.execute(context({ stepId: "root-step-6" }), repairInput("repair-f"))
+      .then(() => undefined, error => error)
+    expect(otherError?.safeOutput).toEqual({ code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED,
+      repairBlocks: [{ nodeIndex: 0, criterionIndexes: [0] }] })
+    expect(fixture.commandPort.appendAndScheduleWithReconciliation).toHaveBeenCalledTimes(6)
+    expect(other.commandPort.appendAndScheduleWithReconciliation).toHaveBeenCalledOnce()
+  })
+
+  it("keeps lookalike or wrapped retry-exhaustion errors code only", async () => {
+    const { tool, commandPort } = setup()
+    const plausibleInput = { expectedRevision: 7, nodes: [
+      { ...proposal.nodes[0]!, key: "independent" },
+      { ...proposal.nodes[0]!, key: "repair", repairOf: { nodeKey: "failed-target", taskId: "private-task", criterionIds: ["candidate-count"] } },
+      { ...proposal.nodes[0]!, key: "dependent", dependsOn: ["repair"] },
+    ] }
+    const malicious = new ToolExecutionError(TASK_GRAPH_REPAIR_RETRY_EXHAUSTED, "private error text", {
+      code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED, repairBlocks: [{ nodeIndex: 1, criterionIndexes: [0] }],
+      deferredNodeIndexes: [2], nextAction: "change_strategy", targetTaskId: "private-task",
+    })
+    vi.mocked(commandPort.appendAndSchedule).mockRejectedValue(malicious)
+
+    const error = await tool.execute(context(), plausibleInput).then(() => undefined, failure => failure)
+    expect(error).toMatchObject({
+      code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED,
+      message: "TaskGraph proposal could not be durably scheduled",
+    })
+    expect(error?.safeOutput).toEqual({ code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED })
+    expect(JSON.stringify(error)).not.toContain("private error text")
+    expect(JSON.stringify(error)).not.toContain("private-task")
+    expect(JSON.stringify(error)).not.toContain('"nodeIndex":1')
+    expect(JSON.stringify(error)).not.toContain('"deferredNodeIndexes":[2]')
+    expect(JSON.stringify(error)).not.toContain('"nextAction":"change_strategy"')
+  })
+
+  it("keeps the original plain retry-exhaustion guard code only", async () => {
+    const { tool, commandPort } = setup()
+    const privateDetail = "private proof for private-target-task and private-criterion"
+    vi.mocked(commandPort.appendAndSchedule).mockRejectedValue(Object.assign(new Error(privateDetail), {
+      code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED, targetTaskId: "private-target-task", criterionId: "private-criterion",
+    }))
+
+    const error = await tool.execute(context(), proposal).then(() => undefined, failure => failure)
+    expect(error?.safeOutput).toEqual({ code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED })
+    expect(JSON.stringify(error)).not.toContain(privateDetail)
+    expect(JSON.stringify(error)).not.toContain("private-target-task")
+    expect(JSON.stringify(error)).not.toContain("private-criterion")
+  })
+
+  it("sanitizes a ToolExecutionError whose code is accessor-backed", async () => {
+    const { tool, commandPort } = setup()
+    const target = new ToolExecutionError(TASK_GRAPH_REPAIR_RETRY_EXHAUSTED, "private accessor code", { private: "secret" })
+    const accessor = new Proxy(target, {
+      getOwnPropertyDescriptor: (object, key) => key === "code"
+        ? { configurable: true, enumerable: true, get: () => TASK_GRAPH_REPAIR_RETRY_EXHAUSTED }
+        : Reflect.getOwnPropertyDescriptor(object, key),
+    })
+    vi.mocked(commandPort.appendAndSchedule).mockRejectedValue(accessor)
+
+    const error = await tool.execute(context(), proposal).then(() => undefined, failure => failure)
+    expect(error).toMatchObject({ code: "task_graph_schedule_failed", message: "TaskGraph proposal could not be durably scheduled" })
+    expect(error?.safeOutput).toEqual({ code: "task_graph_schedule_failed" })
+    expect(JSON.stringify(error)).not.toContain("private accessor code")
+    expect(JSON.stringify(error)).not.toContain("secret")
+  })
+
   it("gives the model accurate branch-replanning and current-capacity guidance", () => {
     const { tool } = setup()
     const description = tool.description
@@ -754,6 +1095,105 @@ describe("agent.plan tool executor", () => {
     expect(commandPort.appendAndSchedule).toHaveBeenCalledTimes(1)
   })
 
+  it("uses the refreshed graph and agenda on the next Root Step after a stale plan", async () => {
+    const { tool, commandPort } = setup()
+    const retained: TaskGraphCurrentState["nodes"][number] = {
+      key: "verified-sibling", taskId: "verified-task", templateId: "scout", goal: "Keep the verified sibling",
+      dependsOn: [], successCriteria: ["Return a verified candidate"], status: "completed", readiness: "terminal",
+      failureReason: null, resultSummary: null, verification: proposal.nodes[0].verification, verificationCriterionIds: ["candidate-count"],
+      verificationReport: { verifierVersion: TASK_GRAPH_VERIFIER_VERSION, status: "passed", reasonCode: "criteria_met",
+        criteria: [{ criterionId: "candidate-count", status: "passed", reasonCode: "criteria_met" }],
+        evidenceDigest: "a".repeat(64), resultDigest: "b".repeat(64) },
+    }
+    const queued: TaskGraphCurrentState["nodes"][number] = {
+      key: "another-scout", taskId: "another-task", templateId: "scout", goal: "Inspect another source",
+      dependsOn: [], successCriteria: ["Inspect one source"], status: "queued", readiness: "ready", failureReason: null, resultSummary: null,
+    }
+    let graph: TaskGraphCurrentState = { revision: 1, nodes: [retained, queued] }
+    const stale = { ...proposal, expectedRevision: 1 }
+    const freshNode = { ...proposal.nodes[0], key: "remaining-research", goal: "Cover the remaining eligible scope" }
+    const fresh = { expectedRevision: 3, nodes: [freshNode] }
+    const accepted = { ...receipt, revision: 4, nodes: [{ key: freshNode.key, taskId: "remaining-task", status: "queued" as const }],
+      readyTaskIds: ["remaining-task"] }
+    const append = vi.mocked(commandPort.appendAndScheduleWithReconciliation!)
+    append.mockImplementationOnce(async () => {
+      graph = { revision: 3, nodes: [retained, { ...queued, status: "running", readiness: "active" }] }
+      throw new TaskGraphCommandError("revision_mismatch", "steering_reconciliation_revision_conflict", 2)
+    }).mockImplementationOnce(async () => {
+      graph = { revision: 4, nodes: [...graph.nodes, { ...queued, key: freshNode.key, taskId: "remaining-task", goal: freshNode.goal }] }
+      return accepted
+    })
+    vi.mocked(commandPort.readCurrent).mockImplementation(async () => graph)
+    const router = new ToolRouter(new ToolRegistry([tool]), new ToolLifecycle({ sink: new InMemoryToolLifecycleSink() }),
+      createCanonicalPolicy(undefined, true, true))
+    const runtime = context()
+    const readScope = { userId: runtime.scope.userId, sessionId: runtime.sessionId, turnId: runtime.turnId,
+      rootTaskId: "runtime-root", parentTaskId: "runtime-root", turnLeaseOwner: "server-worker", turnLeaseVersion: 9,
+      parentLeaseOwner: "server-worker", parentAttemptCount: 1 }
+    const requests: HarnessModelRequest[] = []
+    const model: ModelAdapter = {
+      id: "fixture-plan", profile: { provider: "fixture", model: "fixture-plan", nativeTools: true, structuredOutput: true, streaming: true,
+        continuationCursor: false, supportsParallelTools: false, supportsStreamingToolArgs: true, supportsReasoningSummary: false,
+        supportsResponseContinuation: false, supportsProviderConversation: false, supportsBackgroundResponse: false,
+        maxContextTokens: null, maxOutputTokens: null, costClass: "low" },
+      async *stream(request) {
+        requests.push(request)
+        if (requests.length <= 2) {
+          yield { type: "tool_call_completed", callId: requests.length === 1 ? "stale-plan" : "fresh-plan",
+            name: "agent.plan", arguments: requests.length === 1 ? stale : fresh }
+          yield { type: "completed", finishReason: "tool_calls" }
+        } else {
+          yield { type: "text_delta", text: "The next Scout is queued. Verification is still pending." }
+          yield { type: "completed", finishReason: "stop" }
+        }
+      },
+    }
+    const result = await runTurnExecutionLoop({
+      identity: { kind: "turn", userId: readScope.userId, sessionId: readScope.sessionId, turnId: readScope.turnId,
+        taskId: readScope.rootTaskId, rootTaskId: readScope.rootTaskId, ownerId: "server-worker", leaseVersion: 9,
+        leaseExpiresAt: new Date("2099-01-01T00:00:00Z") },
+      scope: runtime.scope, goal: "Find verified candidates", actorRole: "orchestrator", capabilities: ["coordination", "canManageChildren"],
+      snapshot: { system: [], profile: [], steerHistory: [], businessRefs: [], toolObservations: [] },
+      budget: { maxSteps: 4 }, model, tools: [tool], validateToolArguments: () => true,
+      executeTool: ({ call, ...scope }) => router.execute(scope, call),
+      refreshTaskGraphBeforeStep: async snapshot => mergeTaskGraphCurrentObservation(snapshot, await commandPort.readCurrent(readScope)),
+      contextBuilder: { build: async ({ identity, stepId, snapshot }) => ({
+        schemaVersion: "agent-harness.v2", sessionId: identity.sessionId, turnId: identity.turnId, stepId,
+        inputThroughSequence: 0n, consumedInputIds: [], canonicalJson: "{}",
+        taskGraphRevision: snapshot.taskGraphRevision,
+        blocks: snapshot.toolObservations.map(({ id, content }) => ({
+          id: `observation:${id}`, layer: "tool_observation", role: "data", trust: "external_untrusted", source: "tool_or_subagent",
+          content: toRepositoryJson(content),
+        })),
+      }) },
+      store: {
+        startStep: async ({ stepId, ordinal }) => ({ id: stepId, ordinal }), updateStep: async () => undefined,
+        createItem: async ({ itemId }) => ({ id: itemId, revision: 0 }),
+        updateItem: async ({ itemId, expectedRevision }) => ({ id: itemId, revision: expectedRevision + 1 }),
+        appendEvent: async ({ id }) => ({ id }),
+      },
+      completionGate: async () => ({ ok: false, blocker: "task_graph_verification_unverified", feedback: "Verification is still pending." }),
+    })
+    expect(result.status).toBe("failed")
+    const next = requests[1]!
+    expect(next, `Root ended with ${result.errorCode}`).toBeDefined()
+    const content = next.messages.flatMap(message => message.content)
+    expect(content).toContainEqual({ type: "tool_result", toolUseId: "stale-plan",
+      content: '{"code":"revision_mismatch","currentRevision":2}', isError: true })
+    const visibleText = content.flatMap(block => block.type === "text" ? [block.text] : [])
+    const currentGraph = visibleText.find(value => value.includes('"kind":"task_graph_current"'))
+    expect(currentGraph).toContain('"revision":3')
+    expect(currentGraph).toContain('"key":"verified-sibling"')
+    expect(currentGraph).toContain('"status":"passed"')
+    expect(visibleText.join("\n")).toContain('"planRevision":3')
+    expect(next.tools).toContainEqual(expect.objectContaining({ name: "agent.plan",
+      description: expect.stringContaining("Take expectedRevision from that refreshed graph") }))
+    expect(append.mock.calls.map(([input, operation]) => [input.proposal, operation.callId])).toEqual([[stale, "stale-plan"], [fresh, "fresh-plan"]])
+    expect(requests[0]?.metadata.stepId).not.toBe(requests[1]?.metadata.stepId)
+    expect(graph.nodes[0]).toEqual(retained)
+    expect(graph.nodes.map(node => node.key)).toEqual(["verified-sibling", "another-scout", "remaining-research"])
+  })
+
   it("exposes only a bounded current revision when the durable append is stale", async () => {
     const { tool, commandPort } = setup()
     vi.mocked(commandPort.appendAndSchedule).mockRejectedValue(Object.assign(new Error("stale"), {
@@ -763,5 +1203,14 @@ describe("agent.plan tool executor", () => {
     await expect(tool.execute(context(), proposal)).rejects.toMatchObject({
       code: "revision_mismatch", safeOutput: { code: "revision_mismatch", currentRevision: 4 },
     })
+  })
+
+  it("omits unbounded revisions and keeps distinct ledger failures generic", async () => {
+    const { tool, commandPort } = setup()
+    vi.mocked(commandPort.appendAndScheduleWithReconciliation!)
+      .mockRejectedValueOnce(new TaskGraphCommandError("revision_mismatch", "unsafe", Number.MAX_SAFE_INTEGER + 1))
+      .mockRejectedValueOnce(new Error("steering_reconciliation_unconsumed_input"))
+    await expect(tool.execute(context(), proposal)).rejects.toMatchObject({ safeOutput: { code: "revision_mismatch" } })
+    await expect(tool.execute(context(), proposal)).rejects.toMatchObject({ safeOutput: { code: "task_graph_schedule_failed" } })
   })
 })

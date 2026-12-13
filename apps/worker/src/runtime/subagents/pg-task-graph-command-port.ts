@@ -2,9 +2,14 @@ import type { PoolClient } from "pg"
 import { TaskGraphCommandError, type TaskGraphCommandPort, type TaskGraphScheduleInput, type TaskGraphScheduledPrepareInput, type TaskGraphScheduledPrepareReceipt, type TaskGraphScheduleReceipt, type TaskGraphReadScope, type TaskGraphExecutionScope, type TaskGraphCurrentState, type TaskGraphPlanningCurrentState, type TaskGraphNativeCommandInput, type TaskGraphNativeCommandReceipt } from "./task-graph-command-port.js"
 import type { PgSubagentPool } from "./types.js"
 import { transaction, type Queryable } from "./pg-store-persistence.js"
-import { lockTaskGraphScope, loadTaskGraph, currentTaskGraph } from "./task-graph-pg-state.js"
+import { lockTaskGraphScope, loadTaskGraph, currentTaskGraph, type LoadedGraph, type TaskGraphSourceOptions } from "./task-graph-pg-state.js"
 import { buildTaskGraphPlanningFacts } from "./task-graph-planning-facts.js"
-import { taskGraphItemId } from "./task-graph-snapshot.js"
+import { canonicalTaskGraphJson, taskGraphItemId } from "./task-graph-snapshot.js"
+import { attachAnalystCoverageCandidate, projectAnalystCoverageShortfalls, readAnalystCoverageBasis, readOptionalAnalystCoverage, type AnalystCoverageCandidate } from "../context/task-graph-analyst-coverage-context.js"
+import { taskGraphVerificationDependencyNodeKeys } from "../planning/task-graph-verification.js"
+import { parseStoredTaskGraphVerificationReport, publicTaskGraphVerificationReport, TASK_GRAPH_VERIFIER_VERSION } from "./task-graph-verification-report.js"
+import { verifyCompletedScoutDependencies } from "./task-graph-pg-completed-dependency-verification.js"
+import { reverifyFailedTaskGraphNodeEvidence } from "./task-graph-pg-verification.js"
 import { normalizeNativeCommand } from "./task-graph-native-request.js"
 import { appendNativeGraphCommand, findNativeCommandReplay } from "./task-graph-native-pg.js"
 import { replaceUnstartedNativeFollowup } from "./task-graph-native-pending-replacement.js"
@@ -12,6 +17,7 @@ import { prepareSteeringReconciliation, writeSteeringReconciliationReceipt } fro
 import type { TaskGraphResultPageRequest } from "./task-graph-result-page-contract.js"
 import type { TaskGraphHistoricalDiscoveryPageRequest } from "./task-graph-historical-discovery-page-contract.js"
 import type { TaskGraphDiscoveryRecoveryPageRequest } from "./task-graph-discovery-recovery-page-contract.js"
+import { appendObjectiveTailor as appendTailor, readObjectiveTailorCatalog as readTailor } from "./pg-task-graph-objective-tailor.js"
 import { projectTaskGraphDiscoveryRecoveryPage } from "./task-graph-discovery-recovery-page.js"
 import { projectTaskGraphResultPage } from "./task-graph-result-page.js"
 import { createPgRootTaskHistoryResultPageStore } from "../context/root-task-history-result-page-store.js"
@@ -28,6 +34,7 @@ import { appendScheduledPostGatePlan as appendScheduledPostGatePlanCommand,
   readScheduledPostGatePlanningContext as readScheduledPostGatePlanningContextCommand,
   verifyScheduledPostGateCompletion as verifyScheduledPostGateCompletionCommand } from "./pg-scheduled-post-gate-plan.js"
 import { hasPersistedPlanReceipt, scheduleTaskGraph } from "./pg-task-graph-command-port-schedule.js"
+import { requestSupersededScoutRetirement as requestSupersededScoutRetirementCommand } from "./task-graph-pg-scout-retirement.js"
 type Row = Record<string, unknown>
 type LoadedCurrentGraph = Awaited<ReturnType<typeof loadTaskGraph>> & Readonly<{ rootSuccessCriteria?: readonly string[] }>
 export function createPgTaskGraphCommandPort(pool: PgSubagentPool): TaskGraphCommandPort {
@@ -36,6 +43,8 @@ export function createPgTaskGraphCommandPort(pool: PgSubagentPool): TaskGraphCom
     async appendAndSchedule(input: TaskGraphScheduleInput): Promise<TaskGraphScheduleReceipt> {
       return transaction(pool, client => scheduleTaskGraph(client, input))
     },
+    readObjectiveTailorCatalog(scope) { return readTailor(pool, scope) },
+    appendObjectiveTailor(input) { return appendTailor(pool, input) },
     async appendScheduledPrepare(input: TaskGraphScheduledPrepareInput): Promise<TaskGraphScheduledPrepareReceipt> {
       return transaction(pool, client => appendScheduledPrepareCommand(client, input))
     },
@@ -72,6 +81,7 @@ export function createPgTaskGraphCommandPort(pool: PgSubagentPool): TaskGraphCom
     async appendAndScheduleWithReconciliation(input, operation) {
       return transaction(pool, client => scheduleTaskGraph(client, input, operation))
     },
+    async requestSupersededScoutRetirement(input) { return requestSupersededScoutRetirementCommand(pool, input) },
     async reconcileSteering(operation) {
       if (operation.decision !== "keep") throw new TaskGraphCommandError("steering_reconciliation_operation_invalid", "Keep reconciliation scope is invalid")
       return transaction(pool, async client => {
@@ -132,15 +142,68 @@ async function readCurrentWithClient(client: Pick<PoolClient, "query">, scope: T
 async function readCurrentForPlanningWithClient(
   client: Pick<PoolClient, "query">, scope: TaskGraphReadScope,
 ): Promise<TaskGraphPlanningCurrentState> {
-  const loaded = await loadCurrentWithClient(client, scope, true)
+  const loaded = await loadCurrentWithClient(client, scope, { includeSourceProvenance: true, discoverCurrentStep: true, includeActiveChildDeadlines: true })
   const current = currentTaskGraph(loaded), planningFacts = buildTaskGraphPlanningFacts(loaded)
   const sourceIntent = current.nodes.map(node => ({ nodeKey: node.key, goal: node.goal, successCriteria: node.successCriteria,
     inputRelation: loaded.sourceInputRelationByNodeKey?.get(node.key) ?? "unknown" as const }))
-  return {
-    current: { ...current, ...(loaded.rootSuccessCriteria ? { rootSuccessCriteria: loaded.rootSuccessCriteria } : {}), ...(planningFacts ? { planningFacts } : {}), sourceIntent },
-    currentInputCheckpoint: loaded.currentInputCheckpoint ?? null,
-  }
+  const planning = { ...current, ...(loaded.rootSuccessCriteria ? { rootSuccessCriteria: loaded.rootSuccessCriteria } : {}), ...(planningFacts ? { planningFacts } : {}), sourceIntent }
+  const coverage = await readAnalystCoverageCandidate(client, scope, loaded)
+  if (coverage) attachAnalystCoverageCandidate(planning, coverage)
+  return { current: planning, currentInputCheckpoint: loaded.currentInputCheckpoint ?? null }
 }
+async function readAnalystCoverageCandidate(
+  client: Queryable, scope: TaskGraphReadScope, loaded: LoadedGraph,
+): Promise<AnalystCoverageCandidate | undefined> {
+  const { snapshot, item, tasks, sourceInputRelationByNodeKey, currentInputCheckpoint } = loaded
+  if (loaded.discoveryTurnEligibility !== "ordinary" || !snapshot || !item || !currentInputCheckpoint) return undefined
+  const candidates = snapshot.nodes.flatMap(node => {
+    const task = tasks.get(node.taskId), contract = node.verification
+    if (node.templateId !== "analyst" || node.repairOf || node.nativeDelegation || contract?.role !== "analyst"
+      || node.verificationDisposition !== "typed" || task?.role !== "analyst" || task.taskType !== "job_analysis"
+      || task.status !== "failed" || task.failureReason !== "task_graph_verification_failed"
+      || !task.attemptCount || !Number.isSafeInteger(task.attemptCount) || task.attemptCount < 1) return []
+    const result = task.result as Row | null
+    if (!result || result.status !== "completed" || !Object.hasOwn(result, "structuredResult")) return []
+    const keys = taskGraphVerificationDependencyNodeKeys(contract)
+    const report = parseStoredTaskGraphVerificationReport(result.taskGraphVerificationReport, contract.criteria.map(criterion => criterion.id), keys)
+    const failed = report?.criteria.filter(criterion => criterion.status !== "passed")
+    if (report?.verifierVersion !== TASK_GRAPH_VERIFIER_VERSION || report.status !== "failed" || report.dependencyBindings
+      || failed?.length !== 1 || failed[0]?.reasonCode !== "criterion_not_met") return []
+    const criterion = contract.criteria.find(item => item.id === failed[0]?.criterionId)
+    if (criterion?.check.kind !== "findings_cover_each_scout_candidates_gte") return []
+    return [{ node, criterion, check: criterion.check, keys, report, result, attemptCount: task.attemptCount }]
+  })
+  if (candidates.length !== 1) return undefined
+  const { node, criterion, check, keys, report, result, attemptCount } = candidates[0]!
+  if ([node.key, ...keys].some(key => sourceInputRelationByNodeKey?.get(key) !== "covers_current_inputs")
+    || snapshot.nodes.some(({ repairOf }) => repairOf?.graphRootTaskId === scope.rootTaskId && repairOf.nodeKey === node.key
+      && repairOf.taskId === node.taskId && repairOf.criterionIds.includes(criterion.id))) return undefined
+  const taskIds = [node.taskId, ...snapshot.nodes.filter(source => keys.includes(source.key)).map(source => source.taskId)]
+  if (taskIds.length !== keys.length + 1) return undefined
+  const binding = { scope, graphItemId: item.id, revision: item.revision, taskIds }
+  return readOptionalAnalystCoverage(client, async advisoryClient => {
+    const observed = await readAnalystCoverageBasis(advisoryClient, binding)
+    if (!observed || observed.checkpoint.inputThroughSequence !== currentInputCheckpoint.inputThroughSequence
+      || observed.taskEvidence.some(([id, attempt, role, status, failure]) => {
+        const task = tasks.get(id)
+        return task?.attemptCount !== attempt || task.role !== role || task.status !== status || task.failureReason !== failure
+      })) return undefined
+    return {
+      binding, observed,
+      async verifyWithClient(claimClient) {
+        const sources = await verifyCompletedScoutDependencies(claimClient, scope, snapshot, node)
+        if (!sources) return undefined
+        const verified = await reverifyFailedTaskGraphNodeEvidence(claimClient, {
+          scope: { ...scope, taskId: node.taskId, attemptCount }, snapshot, node, structuredResult: result.structuredResult,
+          dependencies: sources.projections, scoutJobDescriptionWitnesses: sources.jobDescriptionWitnesses,
+        })
+        if (!verified.projection || canonicalTaskGraphJson(verified.report) !== canonicalTaskGraphJson(publicTaskGraphVerificationReport(report))) return undefined
+        return projectAnalystCoverageShortfalls(snapshot, check.dependencyNodeKeys, check.minimumPercent, verified.projection, sources.projections)
+      },
+    }
+  })
+}
+
 async function readCurrentResultPageWithClient(client: Pick<PoolClient, "query">, scope: TaskGraphReadScope, request: TaskGraphResultPageRequest) {
   const loaded = await loadCurrentWithClient(client, scope)
   currentTaskGraph(loaded)
@@ -157,11 +220,12 @@ async function readCurrentDiscoveryRecoveryPageWithClient(
   return projectTaskGraphDiscoveryRecoveryPage(loaded, request)
 }
 
-async function loadCurrentWithClient(client: Pick<PoolClient, "query">, scope: TaskGraphReadScope, includeSourceProvenance = false): Promise<LoadedCurrentGraph> {
+async function loadCurrentWithClient(
+  client: Pick<PoolClient, "query">, scope: TaskGraphReadScope, options: TaskGraphSourceOptions = {},
+): Promise<LoadedCurrentGraph> {
   await client.query(`SELECT set_config('app.user_id', $1, true)`, [scope.userId])
   const parent = await lockTaskGraphScope(client, scope)
-  const loaded = await loadTaskGraph(client, scope, false, includeSourceProvenance
-    ? { includeSourceProvenance: true, discoverCurrentStep: true } : {})
+  const loaded = await loadTaskGraph(client, scope, false, options)
   if (!loaded.item && await hasPersistedPlanReceipt(client, scope)) {
     throw new TaskGraphCommandError("task_graph_state_missing", "Persisted TaskGraph state is unavailable")
   }

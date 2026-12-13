@@ -36,12 +36,14 @@ async function main() {
     cloakPoolModule,
     deadLetterModule,
     canonicalRuntimeModule,
+    canonicalModelRoutingModule,
     aiUsageBridgeModule,
     productionBootstrapModule,
     productionChildRuntimeModule,
     postBootstrapStartupModule,
     taskGraphCommandPortModule,
     productionWorkerRuntimeModule,
+    productionV3HistoryNominationModule,
   ] = await Promise.all([
     import("./db/apply-results.js"),
     import("./queue/apply-queue.js"),
@@ -52,12 +54,14 @@ async function main() {
     import("./cloak/pool.js"),
     import("./queue/dead-letter.js"),
     import("./runtime/canonical-turn-runtime.js"),
+    import("./runtime/canonical-agent-model-routing.js"),
     import("./queue/ai-usage-bridge.js"),
     import("./queue/production-bootstrap.js"),
     import("./runtime/subagents/production-child-runtime.js"),
     import("./queue/post-bootstrap-startup.js"),
     import("./runtime/subagents/pg-task-graph-command-port.js"),
     import("./queue/production-worker-runtime.js"),
+    import("./queue/production-v3-history-nomination-resource.js"),
   ]);
   const { ensureApplyResultsTable, closePool, getPool } = applyResultsModule;
   const { applyWorker, applyQueue, connection } = applyQueueModule;
@@ -95,13 +99,13 @@ async function main() {
     console.error("[worker] Redis connection failed:", err);
     process.exit(1);
   }
-
   const productionFlags = resolveProductionAgentFlags();
   const pool = getPool();
   const taskGraphCommandPort = productionFlags.taskGraphPlanningEnabled
     ? taskGraphCommandPortModule.createPgTaskGraphCommandPort(pool)
     : undefined;
   let canonicalBootstrap: Awaited<ReturnType<typeof productionBootstrapModule.createProductionWorkerBootstrap>> | undefined;
+  let nominationResource: Awaited<ReturnType<typeof productionV3HistoryNominationModule.prepareProductionV3HistoryNominationResource>>;
   let agentWakeupConsumer: ReturnType<typeof startAgentWakeupConsumer> | undefined;
   let agentMailboxOutboxConsumer: ReturnType<typeof startSubagentMailboxOutboxConsumer> | undefined;
   let agentEventOutboxConsumer: ReturnType<typeof startAgentEventOutboxConsumer> | undefined;
@@ -117,6 +121,7 @@ async function main() {
     () => agentTaskInterruptOutboxConsumer?.close(),
     () => closeAgentRunResources(),
     async () => { await canonicalBootstrap?.close(); },
+    () => nominationResource?.close(),
     () => closeDeadLetterResources(),
     () => automationScheduler?.close(),
     () => closeAllSlots(),
@@ -129,31 +134,26 @@ async function main() {
     () => closeSharedRedisConnections(),
   ]);
   try {
+    nominationResource = await productionV3HistoryNominationModule.prepareProductionV3HistoryNominationResource({ env: process.env, productionFlags });
     canonicalBootstrap = await productionWorkerRuntimeModule.startProductionWorkerRuntime({
       pool,
       workerId: process.env.WORKER_ID ?? `worker-${process.pid}`,
       productionFlags,
+      ...(nominationResource ? { rootTaskHistoryOwnerBuild: nominationResource.dispatcherOptions } : {}),
       onBootstrapReady: bootstrap => {
         canonicalBootstrap = bootstrap;
         console.log("[worker] Canonical Turn consumer and recovery scanner started");
       },
-      startAgentRunWorker: () => {
-        // The agent-runs queue routes into canonical Turn. Register it only
-        // after the execution and recovery boundary is ready.
-        startAgentRunWorker();
-        console.log("[worker] Agent run router started");
-      },
+      startAgentRunWorker,
     }, {
-      createOptionalProductionChildExecutor: productionChildRuntimeModule.createOptionalProductionChildExecutor,
-      createCanonicalTurnRuntime: (runtimePool, options) => canonicalRuntimeModule.createCanonicalTurnRuntime(runtimePool, {
-        ...options,
-        ...taskGraphRuntimeOptions(taskGraphCommandPort),
-      }),
+      ...canonicalModelRoutingModule.bindProductionModelFactories(
+        productionChildRuntimeModule, canonicalRuntimeModule, () => taskGraphRuntimeOptions(taskGraphCommandPort)),
       createWorkerUsageAuthorizer: aiUsageBridgeModule.createWorkerUsageAuthorizer,
       createCanonicalExecutionProjection,
       createCanonicalSessionProjection,
       startProductionAgentRuntime: productionBootstrapModule.startProductionAgentRuntime,
     });
+    console.log("[worker] Agent run router started");
 
     agentWakeupConsumer = startAgentWakeupConsumer();
     console.log("[worker] Agent Turn wakeup consumer started");

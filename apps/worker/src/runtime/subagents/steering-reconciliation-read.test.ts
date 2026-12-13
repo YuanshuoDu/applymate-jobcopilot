@@ -13,6 +13,7 @@ import {
   STEERING_RECONCILIATION_SUPERSESSION_SCHEMA_VERSION,
   STEERING_RECONCILIATION_BRANCH_REPAIR_SCHEMA_VERSION,
   STEERING_RECONCILIATION_FAILED_BRANCH_REPAIR_SCHEMA_VERSION,
+  STEERING_RECONCILIATION_OPERATIONAL_FAILURE_SCHEMA_VERSION,
   type SteeringReconciliationReceipt,
 } from "./steering-reconciliation-contract.js"
 import type { SteeringReconciliationHistoryEntry } from "./steering-reconciliation-history.js"
@@ -22,7 +23,11 @@ import { taskGraphLifecycleKey, taskGraphProposalKey } from "./task-graph-snapsh
 import { taskGraphSupersessionProposalKey } from "./task-graph-pg-supersession.js"
 import { TASK_GRAPH_FAILED_BRANCH_REPAIR_RELATION_SCHEMA_VERSION, parseTaskGraphFailedBranchRepairRelation,
   taskGraphFailedBranchRepairFingerprint } from "./task-graph-pg-failed-branch-relation.js"
-import { assertNoUnresolvedSteering, readSteeringReconciliationState } from "./steering-reconciliation-read.js"
+import { TASK_GRAPH_OPERATIONAL_FAILED_BRANCH_RELATION_SCHEMA_VERSION, parseTaskGraphOperationalFailedBranchRelation,
+  taskGraphOperationalFailedBranchFingerprint } from "./task-graph-pg-operational-failed-branch-relation.js"
+import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION } from "../planning/task-graph-verification.js"
+import { assertSessionTerminalAdmission, SessionPauseRequestedError } from "../session-gate.js"
+import { assertNoUnresolvedSteering, readSteeringReconciliationState, readSteeringReconciliationStateForTerminal } from "./steering-reconciliation-read.js"
 
 const historyOverride = vi.hoisted(() => ({ entries: null as readonly unknown[] | null }))
 vi.mock("./steering-reconciliation-history.js", async importOriginal => {
@@ -64,7 +69,8 @@ function accepted(row: ReturnType<typeof input>, patch: Record<string, unknown> 
 }
 function fixture(options: { steerStatus?: string; steerConsumer?: string | null; source?: string; actor?: string; checkpointIds?: string[];
   cursor?: string; rootHint?: string | null; badItem?: boolean; badCorrelation?: boolean; laterDecision?: boolean; freshSteer?: boolean;
-  goalOnlyWithoutOriginal?: boolean; originalInputId?: string; originalClientMessageId?: string; originalPayloadInputId?: unknown } = {}) {
+  goalOnlyWithoutOriginal?: boolean; originalInputId?: string; originalClientMessageId?: string; originalPayloadInputId?: unknown;
+  workAdmissionDenied?: boolean; terminalFillEvidence?: boolean } = {}) {
   const currentScope = options.laterDecision ? { ...scope, stepId: "later-step" } : scope
   const originalClientMessageId = options.originalClientMessageId ?? "root-client-message"
   const root = input(options.originalInputId ?? "original-input", "steer", "consumed", "1", "origin-step")
@@ -104,7 +110,8 @@ function fixture(options: { steerStatus?: string; steerConsumer?: string | null;
   const calls: Array<{ sql: string; values?: unknown[] }> = []
   const client = { query: vi.fn(async (sql: string, values?: unknown[]) => {
     calls.push({ sql, values })
-    if (sql.startsWith('SELECT session."id"') && sql.includes("pause_request")) return { rows: [{ id: scope.sessionId }], rowCount: 1 }
+    if (sql.includes('JOIN "application_tasks" AS fill_task')) return { rows: options.terminalFillEvidence ? [{ id: scope.sessionId }] : [], rowCount: options.terminalFillEvidence ? 1 : 0 }
+    if (sql.startsWith('SELECT session."id"') && sql.includes("pause_request")) return { rows: options.workAdmissionDenied ? [] : [{ id: scope.sessionId }], rowCount: options.workAdmissionDenied ? 0 : 1 }
     if (sql.includes("FOR UPDATE") && sql.includes('FROM "agent_sessions"')) return { rows: [{ id: scope.sessionId }], rowCount: 1 }
     if (sql.includes('FROM "agent_turns"') && sql.includes("FOR UPDATE")) return { rows: [{ id: scope.turnId }], rowCount: 1 }
     if (sql.includes('FROM "sub_agent_tasks" AS task')) return { rows: [{ id: scope.rootTaskId }], rowCount: 1 }
@@ -212,8 +219,8 @@ function failedBranchReceipt(stepId: string, cursor: string, observedRevision: n
   return parsed
 }
 
-function legacyReceipt(version: "v1" | "v2", stepId: string, cursor: string, steerInputIds: readonly string[], suffix: string): SteeringReconciliationReceipt {
-  const callId = `legacy-call-${suffix}`, observedRevision = 1
+function legacyReceipt(version: "v1" | "v2", stepId: string, cursor: string, steerInputIds: readonly string[], suffix: string, observedRevision = 1): SteeringReconciliationReceipt {
+  const callId = `legacy-call-${suffix}`
   const base = { sessionId: scope.sessionId, turnId: scope.turnId, rootTaskId: scope.rootTaskId, stepId,
     decision: version === "v1" ? "keep" as const : "revise" as const,
     observedRevision, resultingRevision: version === "v1" ? observedRevision : observedRevision + 2,
@@ -236,6 +243,38 @@ function legacyReceipt(version: "v1" | "v2", stepId: string, cursor: string, ste
   const parsed = parseSteeringReconciliationReceipt({ schemaVersion: STEERING_RECONCILIATION_SUPERSESSION_SCHEMA_VERSION, ...base, supersession }, { ...scope, stepId })
   if (!parsed) throw new Error("v2 receipt fixture must satisfy the stored contract")
   return parsed
+}
+
+function operationalFailureReceipt(stepId: string, cursor: string, observedRevision: number, suffix: string): SteeringReconciliationReceipt {
+  const callId = `operational-call-${suffix}`
+  const replaceOperationalFailure = { root: { nodeKey: "analyst-old", taskId: "analyst-task" },
+    sources: [{ nodeKey: "analyst-old", taskId: "analyst-task", replacementKey: "analyst-fresh" }] }
+  const nodes = [{ key: "analyst-fresh", templateId: "analyst", goal: "Review evidence", successCriteria: ["Rank findings"], dependsOn: [],
+    verification: { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "analyst" as const,
+      criteria: [{ id: "findings", check: { kind: "finding_count_gte" as const, minimum: 1 } }] } }]
+  const failedEvent = { id: `operational-failed-${suffix}`, sequence: "41",
+    idempotencyKey: taskGraphLifecycleKey(scope.rootTaskId, "analyst-old", 2, "task.failed") }
+  const relation = parseTaskGraphOperationalFailedBranchRelation({
+    schemaVersion: TASK_GRAPH_OPERATIONAL_FAILED_BRANCH_RELATION_SCHEMA_VERSION,
+    operationKey: steeringReconciliationIdempotencyKey({ ...scope, stepId }, callId), graphRootTaskId: scope.rootTaskId,
+    observedRevision, resultingRevision: observedRevision + 1,
+    failedSource: { source: replaceOperationalFailure.root, attemptCount: 2, failureReason: "child_resume_evidence_unavailable",
+      resultDigest: "a".repeat(64), event: failedEvent }, observedGraphEvent: failedEvent,
+    sources: [{ source: replaceOperationalFailure.root, replacementKey: "analyst-fresh" }], priorCancellations: [], cancellations: [],
+    verifiedExternalDependencies: [], planEvent: { id: `operational-plan-${suffix}`, sequence: "43",
+      idempotencyKey: taskGraphProposalKey(scope.rootTaskId, observedRevision) },
+    requestFingerprint: taskGraphOperationalFailedBranchFingerprint({ rootTaskId: scope.rootTaskId, expectedRevision: observedRevision,
+      replaceOperationalFailure, nodes }),
+    agentPlanCall: { callId, stepId, expectedRevision: observedRevision, replaceOperationalFailure },
+  })
+  if (!relation) throw new Error("operational failure relation fixture must be valid")
+  const receipt = parseSteeringReconciliationReceipt({
+    schemaVersion: STEERING_RECONCILIATION_OPERATIONAL_FAILURE_SCHEMA_VERSION, sessionId: scope.sessionId, turnId: scope.turnId,
+    rootTaskId: scope.rootTaskId, stepId, decision: "revise", observedRevision, resultingRevision: observedRevision + 1,
+    steerInputIds: [], inputCheckpoint: { throughSequence: cursor }, operationalFailure: relation,
+  }, { ...scope, stepId })
+  if (!receipt) throw new Error("operational failure receipt fixture must be valid")
+  return receipt
 }
 
 function historyEntry(receipt: SteeringReconciliationReceipt, stepOrdinal: number): SteeringReconciliationHistoryEntry {
@@ -451,6 +490,34 @@ function capacityReadFixture(pendingCount: number, consumedCount = 0) {
 afterEach(() => { historyOverride.entries = null })
 
 describe("durable steering reconciliation reader", () => {
+  it("keeps ordinary admission strict and permits only the same exact terminal receipt to skip work admission", async () => {
+    const f = fixture({ workAdmissionDenied: true, terminalFillEvidence: true })
+    const readScope = { ...scope, rootInputId: null }
+    await expect(readSteeringReconciliationState(f.client, readScope)).rejects.toBeInstanceOf(SessionPauseRequestedError)
+    const admission = await assertSessionTerminalAdmission(f.client, { userId: scope.userId, sessionId: scope.sessionId, turnId: scope.turnId,
+      rootTaskId: scope.rootTaskId, source: "user", executionMode: "canonical_task_graph" })
+    const beforeTerminalRead = f.calls.length
+
+    const state = await readSteeringReconciliationStateForTerminal(f.client, readScope, admission)
+
+    expect(state.unresolvedInputs).toEqual([{ id: "steer-1", acceptedSequence: 10n, status: "consumed", consumedByStepId: "origin-step", consumingOrdinal: 0 }])
+    expect(f.calls.slice(beforeTerminalRead).some(call => call.sql.startsWith('SELECT session."id"') && call.sql.includes("pause_request"))).toBe(false)
+    expect(f.calls.some(call => call.sql.includes('FROM "agent_sessions"') && call.sql.includes("FOR UPDATE"))).toBe(true)
+    expect(f.calls.some(call => call.sql.includes('FROM "agent_turns"') && call.sql.includes("FOR UPDATE"))).toBe(true)
+    expect(f.calls.some(call => call.sql.includes("WITH wall_clock"))).toBe(true)
+  })
+
+  it("rejects terminal receipts reused with another client or owner scope", async () => {
+    const f = fixture({ workAdmissionDenied: true, terminalFillEvidence: true })
+    const admission = await assertSessionTerminalAdmission(f.client, { userId: scope.userId, sessionId: scope.sessionId, turnId: scope.turnId,
+      rootTaskId: scope.rootTaskId, source: "user", executionMode: "canonical_task_graph" })
+    const other = fixture({ workAdmissionDenied: true, terminalFillEvidence: true })
+
+    await expect(readSteeringReconciliationStateForTerminal(other.client, scope, admission)).rejects.toThrow("session_terminal_admission_mismatch")
+    await expect(readSteeringReconciliationStateForTerminal(f.client, { ...scope, userId: "foreign-user" }, admission))
+      .rejects.toThrow("session_terminal_admission_mismatch")
+  })
+
   it("excludes the Turn-bound original regardless of delivery and validates historical consumption", async () => {
     const f = fixture({ rootHint: null })
     const state = await readSteeringReconciliationState(f.client, { ...scope, rootInputId: f.rootHint })
@@ -458,6 +525,8 @@ describe("durable steering reconciliation reader", () => {
     expect(state.unresolvedInputs).toEqual([{ id: "steer-1", acceptedSequence: 10n, status: "consumed", consumedByStepId: "origin-step", consumingOrdinal: 0 }])
     expect(state.decisionInputThroughSequence).toBe(20n)
     expect(state.agendaPlanRevision).toBe(1)
+    expect(state).not.toHaveProperty("latestUserRevision")
+    expect(state).not.toHaveProperty("lastReconciledInputThroughSequence")
     expect(f.calls.some(call => call.sql.includes('INSERT INTO "agent_outbox"'))).toBe(false)
   })
 
@@ -514,6 +583,8 @@ describe("durable steering reconciliation reader", () => {
     const laterScope = { ...scope, stepId: "later-step" }
     const state = await readSteeringReconciliationState(f.client, laterScope)
     expect(state.unresolvedInputs).toEqual([{ id: "steer-2", acceptedSequence: 15n, status: "consumed", consumedByStepId: "origin-step", consumingOrdinal: 0 }])
+    expect(state).not.toHaveProperty("latestUserRevision")
+    expect(state.lastReconciledInputThroughSequence).toBe(10n)
     await expect(assertNoUnresolvedSteering(f.client, laterScope)).rejects.toThrow("steering_reconciliation_pending")
   })
 
@@ -606,6 +677,42 @@ describe("durable steering reconciliation reader", () => {
     const f = longReadFixture(270, 269)
     await expect(readSteeringReconciliationState(f.client, scope)).rejects.toThrow("steering_reconciliation_receipt_invalid")
     expect(f.calls.filter(call => call.sql.includes('event."type" = $3')).length).toBeGreaterThan(4)
+  })
+
+  it("tracks the latest validated user revise across later keep and empty operational repair receipts", async () => {
+    const steers = [input("steer-one", "steer", "consumed", "10", "consumer-one"),
+      input("steer-two", "steer", "consumed", "20", "consumer-two"), input("steer-three", "steer", "consumed", "30", "consumer-three")]
+    const entries = [
+      historyEntry(legacyReceipt("v2", "user-revise-one", "10", [steers[0]!.id], "user-revise-one"), 1),
+      historyEntry(legacyReceipt("v2", "user-revise-two", "20", [steers[1]!.id], "user-revise-two", 3), 3),
+      historyEntry(legacyReceipt("v1", "later-keep", "30", [steers[2]!.id], "later-keep", 5), 5),
+      historyEntry(operationalFailureReceipt("empty-operational-repair", "30", 5, "empty-repair"), 6),
+    ]
+    historyOverride.entries = entries
+    const consumers = steers.map((steer, index) => ({ id: steer.consumedByStepId, taskId: scope.rootTaskId,
+      ordinal: index * 2, attempt: 1, status: "completed", inputThroughSequence: steer.acceptedSequence, consumedInputIds: [steer.id] }))
+    const f = cursorFixture({ entries, currentStepId: "current-step", currentOrdinal: 7, currentCursor: "30", currentRevision: 6, inputs: steers, consumers })
+    const state = await readSteeringReconciliationState(f.client, { ...scope, stepId: "current-step" })
+    expect(state.latestUserRevision).toEqual({ resultingRevision: 5, stepId: "user-revise-two", inputThroughSequence: 20n,
+      decisionStepOrdinal: 3, decisionStepAttempt: 1,
+      acceptedSteerInputs: [{ id: "steer-two", acceptedSequence: 20n }],
+      soleSteerSequence: 20n, previousUserRevisionInputThroughSequence: 10n })
+    expect(state.lastReconciledInputThroughSequence).toBe(30n)
+    expect(state.unresolvedInputs).toEqual([])
+  })
+
+  it("omits the sole-steer cursor when a validated revise covers multiple owned steers", async () => {
+    const steers = [input("steer-a", "steer", "consumed", "10", "consumer-a"), input("steer-b", "steer", "consumed", "11", "consumer-b")]
+    const entries = [historyEntry(legacyReceipt("v2", "multi-revise", "11", steers.map(row => row.id), "multi"), 1)]
+    historyOverride.entries = entries
+    const consumers = steers.map((steer, index) => ({ id: steer.consumedByStepId, taskId: scope.rootTaskId, ordinal: index,
+      attempt: 1, status: "completed", inputThroughSequence: steer.acceptedSequence, consumedInputIds: [steer.id] }))
+    const f = cursorFixture({ entries, currentStepId: "later-step", currentOrdinal: 2, currentCursor: "11", inputs: steers, consumers })
+    const state = await readSteeringReconciliationState(f.client, { ...scope, stepId: "later-step" })
+    expect(state.latestUserRevision).toEqual({ resultingRevision: 3, stepId: "multi-revise", inputThroughSequence: 11n,
+      decisionStepOrdinal: 1, decisionStepAttempt: 1,
+      acceptedSteerInputs: [{ id: "steer-a", acceptedSequence: 10n }, { id: "steer-b", acceptedSequence: 11n }] })
+    expect(state.lastReconciledInputThroughSequence).toBe(11n)
   })
 
   it("allows a consumed steer receipt followed by an empty branch receipt at the same stored Step cursor", async () => {

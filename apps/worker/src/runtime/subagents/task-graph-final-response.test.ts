@@ -3,6 +3,7 @@ import { appendTaskGraphFollowUpSuggestions, buildGroundedTaskGraphFinalResponse
 import { ROLE_RESULT_SCHEMA, type ArtifactVersionReference } from "./role-results.js"
 import { reduceTaskGraphFinalSummary, type TaskGraphFinalSummary, type TaskGraphFinalSummaryNode } from "./task-graph-final-summary.js"
 import type { TaskGraphFinalSummaryBinding } from "./task-graph-final-summary-binding.js"
+import type { SelectedJobBatchFinalOutcome } from "./selected-job-batch-final-outcome.js"
 
 const digest = (value: string) => `sha256:${value.repeat(64)}`
 const artifactRef: ArtifactVersionReference = { artifactId: "private-cover-letter-1", version: 2, contentHash: digest("a"), sourceDigest: digest("b") }
@@ -17,8 +18,38 @@ function binding(summary: TaskGraphFinalSummary): TaskGraphFinalSummaryBinding {
 
 function currentBinding(summary: TaskGraphFinalSummary): TaskGraphFinalSummaryBinding {
   return { rootTaskId: "root-task-1", graphItemId: "graph-item-1", graphRevision: summary.graphRevision, summary,
-    members: summary.taskOutcomes.map((outcome, nodeIndex) => ({ nodeIndex, nodeKey: `node-${nodeIndex}`, templateId: outcome.role,
-      taskId: outcome.taskId, role: outcome.role, taskType: `${outcome.role}_task`, taskStatus: outcome.taskStatus, kind: "business" })) }
+    members: summary.taskOutcomes.map((outcome, nodeIndex) => ({ nodeIndex, nodeKey: `node-${nodeIndex}`,
+      templateId: outcome.role === "writer" ? "cover_letter_writer" : outcome.role === "reviewer" ? "cover_letter_reviewer" : outcome.role,
+      taskId: outcome.taskId, role: outcome.role, taskType: taskType(outcome.role), taskStatus: outcome.taskStatus, kind: "business" })) }
+}
+
+function taskType(role: TaskGraphFinalSummary["taskOutcomes"][number]["role"]): string {
+  return role === "scout" ? "job_discovery" : role === "analyst" ? "job_analysis"
+    : role === "writer" ? "cover_letter_draft" : role === "reviewer" ? "cover_letter_review"
+      : role === "prepare" ? "scheduled_application_prepare" : "unsupported"
+}
+
+function batchBinding(): TaskGraphFinalSummaryBinding {
+  const graphRevision = 12
+  const rows: SelectedJobBatchFinalOutcome["slots"] = [
+    { slotId: "slot-1", jobId: "private-job-a", writer: { nodeIndex: 0, nodeKey: "writer-a", templateId: "cover_letter_writer_slot_1", taskId: "writer-a-task", taskType: "cover_letter_draft" as const, role: "writer" as const, status: "completed" as const },
+      reviewer: { nodeIndex: 1, nodeKey: "reviewer-a", templateId: "cover_letter_reviewer_slot_1", taskId: "reviewer-a-task", taskType: "cover_letter_review" as const, role: "reviewer" as const, status: "completed" as const }, status: "completed" as const,
+      artifactRef: { artifactId: "private-artifact-a", version: 2, contentHash: digest("4"), sourceDigest: digest("5") }, reviewStatus: "passed" as const, reviewHash: digest("6") },
+    { slotId: "slot-2", jobId: "private-job-b", writer: { nodeIndex: 2, nodeKey: "writer-b", templateId: "cover_letter_writer_slot_2", taskId: "writer-b-task", taskType: "cover_letter_draft" as const, role: "writer" as const, status: "completed" as const },
+      reviewer: { nodeIndex: 3, nodeKey: "reviewer-b", templateId: "cover_letter_reviewer_slot_2", taskId: "reviewer-b-task", taskType: "cover_letter_review" as const, role: "reviewer" as const, status: "completed" as const }, status: "completed" as const,
+      artifactRef: { artifactId: "private-artifact-b", version: 3, contentHash: digest("7"), sourceDigest: digest("8") }, reviewStatus: "rejected" as const, reviewHash: digest("9") },
+  ]
+  const selectedJobBatchFinalOutcome: SelectedJobBatchFinalOutcome = {
+    schemaVersion: "agent-harness.v2.selected-job-batch-final-outcome.v1", graphRevision, slots: rows,
+  }
+  return {
+    rootTaskId: "root-batch", graphItemId: "graph-batch", graphRevision,
+    members: rows.flatMap(row => [row.writer, row.reviewer].map(member => ({ nodeIndex: member.nodeIndex, nodeKey: member.nodeKey,
+      templateId: member.templateId, taskId: member.taskId, role: member.role, taskType: member.taskType,
+      taskStatus: member.status, kind: "business" as const }))),
+    selectedJobBatchFinalOutcome,
+    summary: reduceTaskGraphFinalSummary({ graphRevision, nodes: [] }),
+  }
 }
 
 function structuredSummary(): TaskGraphFinalSummary {
@@ -71,6 +102,86 @@ describe("grounded TaskGraph final response", () => {
       expect(response).not.toContain(privateValue)
     }
     expect(new TextEncoder().encode(response).byteLength).toBeLessThanOrEqual(4_096)
+  })
+
+  it("renders only exact private batch proof as bounded per-Job review outcomes", () => {
+    const response = buildGroundedTaskGraphFinalResponse(batchBinding())
+    expect(response).toContain("Per-Job preparation outcomes:")
+    expect(response).toContain("Job 1: Writer completed; Reviewer completed; review passed.")
+    expect(response).toContain("Job 2: Writer completed; Reviewer completed; review rejected.")
+    for (const privateValue of ["private-job-", "private-artifact-", "sha256:", "reviewHash"]) expect(response).not.toContain(privateValue)
+    expect(new TextEncoder().encode(response).byteLength).toBeLessThanOrEqual(4_096)
+
+    const ordinary = buildGroundedTaskGraphFinalResponse(currentBinding(structuredSummary()))
+    expect(ordinary).not.toContain("Per-Job preparation outcomes:")
+  })
+
+  it("labels only gate-bound repaired failures while preserving counts and legacy output", () => {
+    const summary = structuredSummary(), current = currentBinding(summary)
+    const baseline = buildGroundedTaskGraphFinalResponse(current)
+    const resolved = buildGroundedTaskGraphFinalResponse({ ...current, resolvedRepairTaskIds: ["private-analyst-task"] })
+    const legacy = binding(summary), legacyWithMetadata = { ...legacy, resolvedRepairTaskIds: ["private-analyst-task"] }
+    const stale = { ...current, resolvedRepairTaskIds: ["private-analyst-task"], members: current.members?.map(member =>
+      member.taskId === "private-analyst-task" ? { ...member, taskStatus: "completed" as const } : member) }
+    const staleResponse = buildGroundedTaskGraphFinalResponse(stale)
+
+    expect(resolved).toContain("Analysis: 1 failed task; structured result missing. Verified repair evidence covers the affected criteria.")
+    expect(resolved).toContain("Search results: 1 unique job reported (partial coverage).")
+    expect(resolved).toContain("Preparation outcomes: 3 job outcome records reported (partial coverage).")
+    expect(resolved).not.toContain("private-analyst-task")
+    expect(resolved).toContain("Inspect the reported Analysis task outcome.")
+    expect(baseline).toContain("Analysis: 1 failed task; structured result missing.")
+    expect(baseline).not.toContain("Verified repair evidence covers the affected criteria.")
+    expect(buildGroundedTaskGraphFinalResponse(legacyWithMetadata)).toBe(buildGroundedTaskGraphFinalResponse(legacy))
+    expect(staleResponse).not.toContain("Verified repair evidence covers the affected criteria.")
+    expect(staleResponse).toContain("Analysis: 1 failed task; structured result missing.")
+
+    const validFailure = reduceTaskGraphFinalSummary({ graphRevision: 10, nodes: [node("failed-analysis", "analyst", "failed", {
+      schemaVersion: ROLE_RESULT_SCHEMA, role: "analyst", status: "completed",
+      findings: [{ jobId: "private-analysis-job", score: 7, evidenceIds: ["private-analysis-evidence"] }],
+      evidence: [{ id: "private-analysis-evidence", kind: "job", ref: "private-analysis-job", source: "private-source" }], summary: "PRIVATE_MODEL_PROSE",
+    })] })
+    const currentFailure = currentBinding(validFailure)
+    expect(buildGroundedTaskGraphFinalResponse(currentFailure)).toContain("Inspect the reported Analysis task outcome.")
+    expect(buildGroundedTaskGraphFinalResponse({ ...currentFailure, resolvedRepairTaskIds: ["failed-analysis"] }))
+      .not.toContain("Inspect the reported Analysis task outcome.")
+  })
+
+  it("renders only the exact current closed failure projection and repair direction", () => {
+    const summary = structuredSummary(), current = currentBinding(summary)
+    const unresolved = buildGroundedTaskGraphFinalResponse({ ...current, executionFailureOutcomes: [
+      { taskId: "private-analyst-task", category: "execution_deadline_exceeded" },
+    ] })
+    const resolved = buildGroundedTaskGraphFinalResponse({ ...current, resolvedRepairTaskIds: ["private-analyst-task"], executionFailureOutcomes: [
+      { taskId: "private-analyst-task", category: "execution_deadline_exceeded" },
+    ] })
+    const legacy = buildGroundedTaskGraphFinalResponse(current)
+    const malformed = buildGroundedTaskGraphFinalResponse({ ...current, executionFailureOutcomes: [
+      { taskId: "private-analyst-task", category: "raw_failure_reason" as unknown as "execution_deadline_exceeded" },
+    ] })
+    const foreign = buildGroundedTaskGraphFinalResponse({ ...current, executionFailureOutcomes: [
+      { taskId: "foreign-task", category: "execution_deadline_exceeded" },
+    ] })
+    const stale = buildGroundedTaskGraphFinalResponse({ ...current,
+      members: current.members?.map(member => member.taskId === "private-analyst-task" ? { ...member, taskStatus: "completed" as const } : member),
+      executionFailureOutcomes: [{ taskId: "private-analyst-task", category: "execution_deadline_exceeded" }],
+    })
+    expect(unresolved).toContain("Execution blocker: The task exceeded its execution deadline. Inspect current evidence for the affected task before deciding what to do next.")
+    expect(unresolved).not.toContain("Inspect the reported Analysis task outcome.")
+    for (const privateValue of ["private-analyst-task", "foreign-task", "execution_deadline_exceeded", "child_turn_missing"]) {
+      expect(unresolved).not.toContain(privateValue)
+    }
+    const failureLine = unresolved.split("\n").find(line => line.startsWith("Execution blocker:")) ?? ""
+    expect(failureLine).not.toMatch(/retry|replace|approve|submit/i)
+    expect(resolved).toContain("Earlier execution issue: The task exceeded its execution deadline. See the current verified results.")
+    expect(resolved).toContain("Verified repair evidence covers the affected criteria.")
+    expect(legacy).not.toContain("Execution blocker:")
+    expect(malformed).not.toContain("Execution blocker:")
+    expect(foreign).not.toContain("Execution blocker:")
+    expect(stale).not.toContain("Execution blocker:")
+    for (const response of [unresolved, resolved, legacy, malformed, foreign, stale]) {
+      expect(new TextEncoder().encode(response).byteLength).toBeLessThanOrEqual(4_096)
+    }
   })
 
   it("keeps not-requested, observed zero, and unavailable distinct", () => {
