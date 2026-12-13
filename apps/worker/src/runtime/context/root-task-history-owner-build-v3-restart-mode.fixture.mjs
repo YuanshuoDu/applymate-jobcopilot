@@ -141,8 +141,10 @@ export function observeNativeV3ProbeModel(input, marker) {
   }
 }
 
-export function observeOwnerBuildQueries(pool, sourceSessionId, phase, nativeV3) {
-  const calls = { coverage: false, source: false, replay: false, coldSource: false }
+export function observeOwnerBuildQueries(pool, input, phase) {
+  const { sourceSessionId, ownerId, probeSessionId } = input
+  const nativeV3 = isNativeV3Witness(input)
+  const calls = { coverage: false, source: false, replay: false, coldSource: false, deletedSourceRechecked: false }
   const connect = pool.connect.bind(pool), wrapped = new WeakSet()
   function instrument(client) {
     if (wrapped.has(client)) return client
@@ -152,8 +154,17 @@ export function observeOwnerBuildQueries(pool, sourceSessionId, phase, nativeV3)
       const sql = typeof statement === "string" ? statement : statement?.text
       const values = Array.isArray(args[0]) ? args[0] : statement?.values
       if (typeof sql === "string" && phase() !== "idle") {
+        const retainedLookup = sql.includes('AS "retainedSourceSessionId"')
+        if (input.mode === "native-v3-b" && phase() === "replay" && retainedLookup && values?.length === 6
+          && values[2] === ownerId && values[3] === probeSessionId) {
+          return query(statement, ...args).then(result => {
+            if (result?.command === "SELECT" && result.rowCount === 0 && result.rows.length === 0) calls.deletedSourceRechecked = true
+            else calls.replay = true
+            return result
+          })
+        }
         const coverage = sql.includes('"agent_root_history_eligible_') || sql.includes('"agent_root_history_session_runs"')
-        const source = sql.includes('AS "boundTerminalEventId"') || sql.includes('event."sessionId" <> $1')
+        const source = retainedLookup || sql.includes('AS "boundTerminalEventId"') || sql.includes('event."sessionId" <> $1')
           || Boolean(values?.includes(sourceSessionId))
         if (phase() === "capture") {
           calls.coverage ||= sql.includes('"agent_root_history_eligible_coverage_certificates"') && (!nativeV3 || values?.includes(3))
