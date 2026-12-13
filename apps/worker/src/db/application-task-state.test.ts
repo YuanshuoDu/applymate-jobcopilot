@@ -6,6 +6,7 @@ const approvalIssue = vi.hoisted(() => vi.fn());
 const ensureSubmissionArtifact = vi.hoisted(() => vi.fn());
 const exactSubmissionWrite = vi.hoisted(() => vi.fn());
 const exactSubmissionClientWrite = vi.hoisted(() => vi.fn());
+const exactSubmissionSourceWrite = vi.hoisted(() => vi.fn());
 
 const submissionIdentity = {
   applicationTaskId: "task_1", userId: "user_1", jobId: "job_1", sessionId: "session_1",
@@ -19,9 +20,13 @@ vi.mock("./submission-artifact.js", () => ({ ensureSubmissionArtifact }));
 vi.mock("./submission-guard.js", () => ({
   withExactSubmissionWrite: exactSubmissionWrite,
   withExactSubmissionClientWrite: exactSubmissionClientWrite,
+  withExactSubmissionSourceWrite: exactSubmissionSourceWrite,
 }));
 
 beforeEach(() => {
+  exactSubmissionWrite.mockReset();
+  exactSubmissionClientWrite.mockReset();
+  exactSubmissionSourceWrite.mockReset();
   exactSubmissionWrite.mockImplementation(async (
     pool: Pool,
     _identity: ApplicationSubmitIdentity,
@@ -34,6 +39,12 @@ beforeEach(() => {
     _phase: string,
     write: () => Promise<unknown>,
   ) => ({ kind: "current", value: await write() }));
+  exactSubmissionSourceWrite.mockImplementation(async (
+    pool: Pool,
+    _identity: ApplicationSubmitIdentity,
+    _phase: string,
+    write: (client: PoolClient) => Promise<unknown>,
+  ) => ({ kind: "current", value: await write(pool as unknown as PoolClient) }));
 });
 
 import {
@@ -43,6 +54,7 @@ import {
   completeFillForReview,
   claimApplicationTask,
   finishApplicationTask,
+  finishApplicationTaskWithClient,
   needsUserTakeover,
   USER_TAKEOVER_CHECKPOINT,
   isUserActive,
@@ -64,7 +76,9 @@ describe("finishApplicationTask", () => {
       .mockResolvedValueOnce({ rows: [{ status: "waiting_for_user" }] })
       .mockResolvedValueOnce({ rowCount: 0, rows: [] });
 
-    await finishApplicationTask(pool, "task_1", "waiting_for_user", "submission_uncertain", "Request outcome is uncertain", "submit", submissionIdentity);
+    await expect(finishApplicationTask(
+      pool, "task_1", "waiting_for_user", "submission_uncertain", "Request outcome is uncertain", "submit", submissionIdentity,
+    )).resolves.toBe("current");
 
     const transition = query.mock.calls[0]?.[0] as string;
     expect(transition).toContain('SET status = $2, "checkpoint" = $3');
@@ -72,10 +86,10 @@ describe("finishApplicationTask", () => {
     expect(transition).toContain("status = 'cancelled' AND \"checkpoint\" = 'turn_stopped_before_submit'");
     expect(transition).toContain("$2 = 'waiting_for_user' AND $3 = 'submission_uncertain'");
     expect(transition).toContain('"checkpoint" = \'submission_request_started\'');
-    expect(transition).toContain("NOT ($2 = 'submitted' OR ($2 = 'waiting_for_user' AND $3 = 'submission_uncertain'))");
+    expect(transition).toMatch(/AND NOT \("checkpoint" = 'submission_request_started' AND NOT \(\$2 = 'submitted'\s+OR \(\$2 = 'waiting_for_user' AND \$3 = 'submission_uncertain'\)\)\)/);
     expect(transition).toContain('status IS DISTINCT FROM $2 OR "checkpoint" IS DISTINCT FROM $3 OR error IS DISTINCT FROM $4');
     expect(transition).toContain('RETURNING "sessionId"');
-    expect(query.mock.calls[0]?.[1]).toEqual(["task_1", "waiting_for_user", "submission_uncertain", "Request outcome is uncertain", "submit", "session_1", "turn_1"]);
+    expect(query.mock.calls[0]?.[1]).toEqual(["task_1", "waiting_for_user", "submission_uncertain", "Request outcome is uncertain", "user_1", "job_1", "session_1", "turn_1"]);
     const sessionRefresh = query.mock.calls[3]?.[0] as string;
     expect(sessionRefresh).toContain('"completedAt" = CASE WHEN $2 = \'completed\' THEN NOW() ELSE NULL END');
     expect(sessionRefresh).toContain("status NOT IN ('aborted', 'archived', 'completed', 'failed')");
@@ -88,21 +102,28 @@ describe("finishApplicationTask", () => {
     const { pool, query } = testPool();
     query
       .mockResolvedValueOnce({ rowCount: 0, rows: [] })
-      .mockResolvedValueOnce({ rowCount: 1, rows: [{ sessionId: null }] })
+      .mockResolvedValueOnce({ rowCount: 1, rows: [{ status: "filling", checkpoint: "submission_request_started", error: null }] })
+      .mockResolvedValueOnce({ rowCount: 1, rows: [{ sessionId: "session_1" }] })
       .mockResolvedValueOnce({ rowCount: 1, rows: [] })
-      .mockResolvedValueOnce({ rowCount: 1, rows: [{ sessionId: null }] })
-      .mockResolvedValueOnce({ rowCount: 1, rows: [{ sessionId: null }] });
+      .mockResolvedValueOnce({ rowCount: 1, rows: [{ status: "waiting_for_user" }] })
+      .mockResolvedValueOnce({ rowCount: 1, rows: [] })
+      .mockResolvedValueOnce({ rowCount: 1, rows: [{ sessionId: "session_1" }] })
+      .mockResolvedValueOnce({ rowCount: 1, rows: [] })
+      .mockResolvedValueOnce({ rowCount: 1, rows: [{ status: "submitted" }] })
+      .mockResolvedValueOnce({ rowCount: 1, rows: [] });
 
-    await finishApplicationTask(pool, "task_1", "failed", "execution_failed", "Late cleanup callback", "submit", submissionIdentity);
+    await expect(finishApplicationTask(
+      pool, "task_1", "failed", "execution_failed", "Late cleanup callback", "submit", submissionIdentity,
+    )).resolves.toBe("unconfirmed");
     await finishApplicationTask(pool, "task_1", "waiting_for_user", "submission_uncertain", "Request outcome is uncertain", "submit", submissionIdentity);
     await finishApplicationTask(pool, "task_1", "submitted", "submission_verified", null, "submit", submissionIdentity);
 
     const failureGuard = String(query.mock.calls[0]?.[0]);
     expect(failureGuard).toContain('"checkpoint" = \'submission_request_started\'');
-    expect(failureGuard).toContain("NOT ($2 = 'submitted' OR ($2 = 'waiting_for_user' AND $3 = 'submission_uncertain'))");
-    expect(query.mock.calls[0]?.[1]).toEqual(["task_1", "failed", "execution_failed", "Late cleanup callback", "submit", "session_1", "turn_1"]);
-    expect(query.mock.calls[1]?.[1]).toEqual(["task_1", "waiting_for_user", "submission_uncertain", "Request outcome is uncertain", "submit", "session_1", "turn_1"]);
-    expect(query.mock.calls[3]?.[1]).toEqual(["task_1", "submitted", "submission_verified", null, "submit", "session_1", "turn_1"]);
+    expect(failureGuard).toMatch(/AND NOT \("checkpoint" = 'submission_request_started' AND NOT \(\$2 = 'submitted'\s+OR \(\$2 = 'waiting_for_user' AND \$3 = 'submission_uncertain'\)\)\)/);
+    expect(query.mock.calls[0]?.[1]).toEqual(["task_1", "failed", "execution_failed", "Late cleanup callback", "user_1", "job_1", "session_1", "turn_1"]);
+    expect(query.mock.calls[2]?.[1]).toEqual(["task_1", "waiting_for_user", "submission_uncertain", "Request outcome is uncertain", "user_1", "job_1", "session_1", "turn_1"]);
+    expect(query.mock.calls[6]?.[1]).toEqual(["task_1", "submitted", "submission_verified", null, "user_1", "job_1", "session_1", "turn_1"]);
   });
 
   it("repairs a Stop cancellation after request start while preserving the aborted session", async () => {
@@ -112,24 +133,29 @@ describe("finishApplicationTask", () => {
       .mockResolvedValueOnce({ rowCount: 1, rows: [] })
       .mockResolvedValueOnce({ rows: [{ status: "waiting_for_user" }] })
       .mockResolvedValueOnce({ rowCount: 0, rows: [] })
-      .mockResolvedValueOnce({ rowCount: 0, rows: [] });
+      .mockResolvedValueOnce({ rowCount: 0, rows: [] })
+      .mockResolvedValueOnce({ rowCount: 1, rows: [{ status: "waiting_for_user", checkpoint: "submission_uncertain", error: "Request outcome is uncertain" }] });
 
-    await finishApplicationTask(pool, "task_1", "waiting_for_user", "submission_uncertain", "Request outcome is uncertain", "submit", submissionIdentity);
+    await expect(finishApplicationTask(
+      pool, "task_1", "waiting_for_user", "submission_uncertain", "Request outcome is uncertain", "submit", submissionIdentity,
+    )).resolves.toBe("current");
 
     const repair = String(query.mock.calls[0]?.[0]);
     expect(repair).toContain("status = 'cancelled' AND \"checkpoint\" = 'turn_stopped_before_submit'");
     expect(repair).toContain("$2 = 'waiting_for_user' AND $3 = 'submission_uncertain'");
-    expect(query.mock.calls[0]?.[1]).toEqual(["task_1", "waiting_for_user", "submission_uncertain", "Request outcome is uncertain", "submit", "session_1", "turn_1"]);
+    expect(query.mock.calls[0]?.[1]).toEqual(["task_1", "waiting_for_user", "submission_uncertain", "Request outcome is uncertain", "user_1", "job_1", "session_1", "turn_1"]);
     const sessionRefresh = String(query.mock.calls[3]?.[0]);
     expect(sessionRefresh).toContain("status NOT IN ('aborted', 'archived', 'completed', 'failed')");
     expect(query.mock.calls[3]?.[1]).toEqual(["session_1", "waiting_for_user"]);
 
-    await finishApplicationTask(pool, "task_1", "failed", "execution_failed", "Late cleanup callback", "submit", submissionIdentity);
+    await expect(finishApplicationTask(
+      pool, "task_1", "failed", "execution_failed", "Late cleanup callback", "submit", submissionIdentity,
+    )).resolves.toBe("unconfirmed");
 
     const lateCleanup = String(query.mock.calls[4]?.[0]);
     expect(lateCleanup).toContain("\"checkpoint\" IN ('submission_uncertain', 'admin_review')");
     expect(lateCleanup).toContain("$2 <> 'submitted'");
-    expect(query).toHaveBeenCalledTimes(5);
+    expect(query).toHaveBeenCalledTimes(6);
   });
 
   it("retains ordinary refresh mapping for nonterminal sessions", async () => {
@@ -147,31 +173,44 @@ describe("finishApplicationTask", () => {
     expect(query).toHaveBeenCalledTimes(4);
   });
 
-  it.each(["cancelled", "submitted"] as const)("suppresses late callbacks after a %s task", async () => {
+  it.each([
+    ["cancelled", "turn_stopped_before_submit"],
+    ["submitted", "submission_verified"],
+  ] as const)("suppresses late callbacks after a %s task", async (currentStatus, currentCheckpoint) => {
     const { pool, query } = testPool();
-    query.mockResolvedValueOnce({ rowCount: 0, rows: [] });
+    query
+      .mockResolvedValueOnce({ rowCount: 0, rows: [] })
+      .mockResolvedValueOnce({ rowCount: 1, rows: [{ status: currentStatus, checkpoint: currentCheckpoint, error: null }] });
 
-    await finishApplicationTask(pool, "task_1", "failed", "execution_failed", "Late worker callback", "submit", submissionIdentity);
+    await expect(finishApplicationTask(
+      pool, "task_1", "failed", "execution_failed", "Late worker callback", "submit", submissionIdentity,
+    )).resolves.toBe("unconfirmed");
 
-    expect(query).toHaveBeenCalledOnce();
+    expect(query).toHaveBeenCalledTimes(2);
     expect(String(query.mock.calls[0]?.[0])).toContain("status NOT IN ('cancelled', 'submitted')");
     expect(String(query.mock.calls[0]?.[0])).toContain('RETURNING "sessionId"');
   });
 
   it("suppresses a late account-suspended failure after submission became uncertain", async () => {
     const { pool, query } = testPool();
-    query.mockResolvedValueOnce({ rowCount: 0, rows: [] });
+    query
+      .mockResolvedValueOnce({ rowCount: 0, rows: [] })
+      .mockResolvedValueOnce({ rowCount: 1, rows: [{ status: "waiting_for_user", checkpoint: "submission_uncertain", error: "Request outcome is uncertain" }] });
 
-    await finishApplicationTask(pool, "task_1", "failed", "account_suspended", "Account suspended by an administrator.", "submit", submissionIdentity);
+    await expect(finishApplicationTask(
+      pool, "task_1", "failed", "account_suspended", "Account suspended by an administrator.", "submit", submissionIdentity,
+    )).resolves.toBe("unconfirmed");
 
     const transition = String(query.mock.calls[0]?.[0]);
     expect(transition).toContain("\"checkpoint\" IN ('submission_uncertain', 'admin_review')");
     expect(transition).toContain("$2 <> 'submitted'");
     expect(query.mock.calls[0]?.[1]).toEqual([
-      "task_1", "failed", "account_suspended", "Account suspended by an administrator.", "submit", "session_1", "turn_1",
+      "task_1", "failed", "account_suspended", "Account suspended by an administrator.", "user_1", "job_1", "session_1", "turn_1",
     ]);
     // A rejected transition must not create a misleading event or refresh the session.
-    expect(query).toHaveBeenCalledOnce();
+    expect(query).toHaveBeenCalledTimes(2);
+    expect(query.mock.calls[1]?.[0]).toContain('"userId" = $2 AND "jobId" = $3 AND "sessionId" = $4 AND "fillTurnId" = $5 FOR UPDATE');
+    expect(query.mock.calls[1]?.[1]).toEqual(["task_1", "user_1", "job_1", "session_1", "turn_1"]);
   });
 
   it("allows an explicit submitted confirmation to resolve submission uncertainty", async () => {
@@ -182,11 +221,13 @@ describe("finishApplicationTask", () => {
       .mockResolvedValueOnce({ rows: [{ status: "filling" }] })
       .mockResolvedValueOnce({ rowCount: 1, rows: [] });
 
-    await finishApplicationTask(pool, "task_1", "submitted", "submission_verified", null, "submit", submissionIdentity);
+    await expect(finishApplicationTask(
+      pool, "task_1", "submitted", "submission_verified", null, "submit", submissionIdentity,
+    )).resolves.toBe("current");
 
     const transition = String(query.mock.calls[0]?.[0]);
     expect(transition).toContain("AND NOT (\"checkpoint\" IN ('submission_uncertain', 'admin_review') AND $2 <> 'submitted')");
-    expect(query.mock.calls[0]?.[1]).toEqual(["task_1", "submitted", "submission_verified", null, "submit", "session_1", "turn_1"]);
+    expect(query.mock.calls[0]?.[1]).toEqual(["task_1", "submitted", "submission_verified", null, "user_1", "job_1", "session_1", "turn_1"]);
     expect(query.mock.calls[1]?.[0]).toContain("INSERT INTO application_task_events");
     expect(query.mock.calls[1]?.[1]).toEqual(["task_1", "submitted", "submission_verified"]);
     expect(query.mock.calls[3]?.[1]).toEqual(["session_1", "running"]);
@@ -198,52 +239,124 @@ describe("finishApplicationTask", () => {
     ["waiting_for_user", "submission_uncertain", "A late browser result was inconclusive."],
   ] as const)("does not replace an admin review checkpoint with a late %s callback", async (status, checkpoint, error) => {
     const { pool, query } = testPool();
-    query.mockResolvedValueOnce({ rowCount: 0, rows: [] });
+    query
+      .mockResolvedValueOnce({ rowCount: 0, rows: [] })
+      .mockResolvedValueOnce({ rowCount: 1, rows: [{ status: "waiting_for_user", checkpoint: "admin_review", error: "Review pending" }] });
 
-    await finishApplicationTask(pool, "task_1", status, checkpoint, error, "submit", submissionIdentity);
+    await expect(finishApplicationTask(pool, "task_1", status, checkpoint, error, "submit", submissionIdentity))
+      .resolves.toBe("unconfirmed");
 
     const transition = String(query.mock.calls[0]?.[0]);
     expect(transition).toContain("\"checkpoint\" IN ('submission_uncertain', 'admin_review')");
     expect(transition).toContain("$2 <> 'submitted'");
-    expect(query.mock.calls[0]?.[1]).toEqual(["task_1", status, checkpoint, error, "submit", "session_1", "turn_1"]);
+    expect(query.mock.calls[0]?.[1]).toEqual(["task_1", status, checkpoint, error, "user_1", "job_1", "session_1", "turn_1"]);
     // A rejected transition must not create a Worker event or refresh the session.
-    expect(query).toHaveBeenCalledOnce();
+    expect(query).toHaveBeenCalledTimes(2);
   });
 
   it("suppresses a duplicate uncertainty callback after its first transition", async () => {
     const { pool, query } = testPool();
-    query.mockResolvedValueOnce({ rowCount: 0, rows: [] });
+    query
+      .mockResolvedValueOnce({ rowCount: 0, rows: [] })
+      .mockResolvedValueOnce({ rowCount: 1, rows: [{ status: "waiting_for_user", checkpoint: "submission_uncertain", error: "Request outcome is uncertain" }] });
 
-    await finishApplicationTask(pool, "task_1", "waiting_for_user", "submission_uncertain", "Request outcome is uncertain", "submit", submissionIdentity);
+    await expect(finishApplicationTask(
+      pool, "task_1", "waiting_for_user", "submission_uncertain", "Request outcome is uncertain", "submit", submissionIdentity,
+    )).resolves.toBe("already_current");
 
-    expect(query).toHaveBeenCalledOnce();
+    expect(query).toHaveBeenCalledTimes(2);
     expect(String(query.mock.calls[0]?.[0])).toContain("status IS DISTINCT FROM $2");
     expect(String(query.mock.calls[0]?.[0])).toContain('"checkpoint" IS DISTINCT FROM $3');
     expect(String(query.mock.calls[0]?.[0])).toContain("error IS DISTINCT FROM $4");
+    expect(query.mock.calls[1]?.[0]).toContain('"userId" = $2 AND "jobId" = $3 AND "sessionId" = $4 AND "fillTurnId" = $5 FOR UPDATE');
+    expect(query.mock.calls[1]?.[1]).toEqual(["task_1", "user_1", "job_1", "session_1", "turn_1"]);
   });
 
   it("preserves submission uncertainty even when the task status is inconsistent", async () => {
     const { pool, query } = testPool();
-    query.mockResolvedValueOnce({ rowCount: 0, rows: [] });
+    query
+      .mockResolvedValueOnce({ rowCount: 0, rows: [] })
+      .mockResolvedValueOnce({ rowCount: 1, rows: [{ status: "waiting_for_user", checkpoint: "submission_uncertain", error: "Request outcome is uncertain" }] });
 
-    await finishApplicationTask(pool, "task_1", "failed", "execution_failed", "Inconsistent late failure", "submit", submissionIdentity);
+    await expect(finishApplicationTask(
+      pool, "task_1", "failed", "execution_failed", "Inconsistent late failure", "submit", submissionIdentity,
+    )).resolves.toBe("unconfirmed");
 
     const transition = String(query.mock.calls[0]?.[0]);
     expect(transition).toContain("AND NOT (\"checkpoint\" IN ('submission_uncertain', 'admin_review') AND $2 <> 'submitted')");
     expect(transition).not.toContain("status = 'waiting_for_user' AND \"checkpoint\" IN");
-    expect(query.mock.calls[0]?.[1]).toEqual(["task_1", "failed", "execution_failed", "Inconsistent late failure", "submit", "session_1", "turn_1"]);
-    expect(query).toHaveBeenCalledOnce();
+    expect(query.mock.calls[0]?.[1]).toEqual(["task_1", "failed", "execution_failed", "Inconsistent late failure", "user_1", "job_1", "session_1", "turn_1"]);
+    expect(query).toHaveBeenCalledTimes(2);
   });
 
   it("suppresses every task/result transition when the exact attempt was superseded", async () => {
     const { pool, query } = testPool();
-    exactSubmissionClientWrite.mockResolvedValueOnce({ kind: "superseded" });
+    exactSubmissionWrite.mockResolvedValueOnce({ kind: "superseded" });
 
     await expect(finishApplicationTask(
       pool, "task_1", "submitted", "submission_verified", null, "submit", submissionIdentity,
     )).resolves.toBe("superseded");
 
     expect(query).not.toHaveBeenCalled();
+  });
+
+  it("rejects a task id that is not the exact application attempt", async () => {
+    const { pool, query } = testPool();
+
+    await expect(finishApplicationTask(
+      pool, "other_task", "submitted", "submission_verified", null, "submit", submissionIdentity,
+    )).resolves.toBe("unconfirmed");
+
+    expect(query).not.toHaveBeenCalled();
+    expect(exactSubmissionClientWrite).not.toHaveBeenCalled();
+    expect(exactSubmissionWrite).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { rowCount: 0, rows: [] },
+    { rowCount: 1, rows: [
+      { status: "waiting_for_user", checkpoint: "submission_uncertain", error: "Request outcome is uncertain" },
+      { status: "waiting_for_user", checkpoint: "submission_uncertain", error: "Request outcome is uncertain" },
+    ] },
+    { rowCount: 1, rows: [{ status: "waiting_for_user", checkpoint: "submission_uncertain", error: "different attempt" }] },
+  ])("fails closed when the locked postcondition is missing, ambiguous, or different", async readback => {
+    const { pool, query } = testPool();
+    query.mockResolvedValueOnce({ rowCount: 0, rows: [] }).mockResolvedValueOnce(readback);
+
+    await expect(finishApplicationTask(
+      pool, "task_1", "waiting_for_user", "submission_uncertain", "Request outcome is uncertain", "submit", submissionIdentity,
+    )).resolves.toBe("unconfirmed");
+
+    expect(query).toHaveBeenCalledTimes(2);
+    expect(query.mock.calls[1]?.[0]).toContain('"userId" = $2 AND "jobId" = $3 AND "sessionId" = $4 AND "fillTurnId" = $5 FOR UPDATE');
+  });
+
+  it("does not turn a failed postcondition read into a confirmed result", async () => {
+    const { pool, query } = testPool();
+    query.mockResolvedValueOnce({ rowCount: 0, rows: [] }).mockRejectedValueOnce(new Error("read unavailable"));
+
+    await expect(finishApplicationTask(
+      pool, "task_1", "waiting_for_user", "submission_uncertain", "Request outcome is uncertain", "submit", submissionIdentity,
+    )).rejects.toThrow("read unavailable");
+  });
+
+  it("finishes through the caller-owned client without opening a new transaction", async () => {
+    const query = vi.fn()
+      .mockResolvedValueOnce({ rowCount: 1, rows: [{ sessionId: "session_1" }] })
+      .mockResolvedValueOnce({ rowCount: 1, rows: [] })
+      .mockResolvedValueOnce({ rowCount: 1, rows: [{ status: "submitted" }] })
+      .mockResolvedValueOnce({ rowCount: 1, rows: [] });
+    const client = { query } as unknown as PoolClient;
+
+    await expect(finishApplicationTaskWithClient(
+      client, "task_1", "submitted", "submission_verified", null, submissionIdentity,
+    )).resolves.toBe("current");
+
+    expect(exactSubmissionClientWrite).toHaveBeenCalledWith(client, submissionIdentity, "finish_application_task", expect.any(Function));
+    expect(query).toHaveBeenCalledTimes(4);
+    expect(query.mock.calls.every(([sql]) => !String(sql).match(/^(BEGIN|COMMIT|ROLLBACK)/i))).toBe(true);
+    expect(query.mock.calls[2]?.[0]).toContain('SELECT status FROM application_tasks');
+    expect(query.mock.calls[3]?.[0]).toContain('UPDATE agent_sessions SET status = $2');
   });
 });
 
@@ -421,12 +534,13 @@ describe("TaskGraph-bound legacy fill fencing", () => {
       .mockResolvedValueOnce({ rowCount: 0, rows: [] });
 
     await expect(claimApplicationTask(pool, "task_1", "user_1", "job_1")).resolves.toBe(false);
-    await finishApplicationTask(pool, "task_1", "failed", "execution_failed", "Late fill callback", "fill");
+    await expect(finishApplicationTask(pool, "task_1", "failed", "execution_failed", "Late fill callback", "fill"))
+      .resolves.toBe("unconfirmed");
 
     expect(String(query.mock.calls[0]?.[0])).toContain('"fillTurnId" IS NULL');
     expect(query.mock.calls[0]?.[1]).toEqual(["task_1", "user_1", "job_1"]);
     expect(String(query.mock.calls[1]?.[0])).toContain('"fillTurnId" IS NULL');
-    expect(query.mock.calls[1]?.[1]).toEqual(["task_1", "failed", "execution_failed", "Late fill callback", "fill", null, null]);
+    expect(query.mock.calls[1]?.[1]).toEqual(["task_1", "failed", "execution_failed", "Late fill callback"]);
     expect(query).toHaveBeenCalledTimes(2);
   });
 });
