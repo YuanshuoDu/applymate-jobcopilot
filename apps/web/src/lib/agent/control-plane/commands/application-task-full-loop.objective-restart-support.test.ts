@@ -24,6 +24,16 @@ function barrier(events: string[], options: { failCleanup?: boolean; failWait?: 
 
 type FakeWorker = ObjectiveRestartWorker & Readonly<{ markExited(): void }>
 
+function deferred<Value>() {
+  let resolve!: (value: Value) => void
+  let reject!: (reason?: unknown) => void
+  const promise = new Promise<Value>((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise
+    reject = rejectPromise
+  })
+  return { promise, resolve, reject }
+}
+
 function worker(events: string[], name: string): FakeWorker {
   const state: { exitCode: number | null; signalCode: string | null } = { exitCode: null, signalCode: null }
   return {
@@ -44,6 +54,14 @@ function input(events: string[], options: { failBlocked?: boolean; failWait?: bo
     child.markExited()
     return true
   })
+  const captureWaitTimeout = async ({ waiterCount, workerAlive }: { waiterCount: number; workerAlive: boolean }):
+    Promise<Readonly<Record<string, string | number | boolean | null>>> => {
+    events.push("diagnostic")
+    return { available: true, waiterCount, workerAlive, attemptState: "submitted", privateDetail: "do not expose",
+      resultAttemptMatch: false, exactResultReceipt: false, exactStartMarker: false,
+      receiverAttempts: 1, receiverValid: 1, receiverMalformed: 0, receiverLineCount: 1,
+      executionStartCount: 0, resultReceiptCount: 0 }
+  }
   return {
     original,
     successor,
@@ -64,13 +82,7 @@ function input(events: string[], options: { failBlocked?: boolean; failWait?: bo
         events.push(`result-${phase}`)
         if (phase === "blocked" && options.failBlocked) throw new Error("receipt check failed")
       },
-      ...(options.failWait || options.failReceiver ? { captureWaitTimeout: async ({ waiterCount, workerAlive }: { waiterCount: number; workerAlive: boolean }) => {
-        events.push("diagnostic")
-        return { available: true, waiterCount, workerAlive, attemptState: "submitted", privateDetail: "do not expose",
-          resultAttemptMatch: false, exactResultReceipt: false, exactStartMarker: false,
-          receiverAttempts: 1, receiverValid: 1, receiverMalformed: 0, receiverLineCount: 1,
-          executionStartCount: 0, resultReceiptCount: 0 }
-      } } : {}),
+      ...(options.failWait || options.failReceiver ? { captureWaitTimeout } : {}),
       startExactlyOneWorker: () => { events.push("spawn"); return successor },
       waitUntilReady: async (_worker: FakeWorker, timeoutMs: number) => {
         events.push("ready")
@@ -175,6 +187,96 @@ describe("Objective projection restart support", () => {
       "install", "approve", "receiver", "read-waiters", "diagnostic", "first:SIGKILL", "first-exit", "unblocked", "cleanup",
     ])
     expect(events).not.toContain("blocked")
+    expect(events).not.toContain("spawn")
+  })
+
+  it.each(["rejects", "resolves"] as const)("bounds a stalled waiter read and ignores its late %s", async lateOutcome => {
+    vi.useFakeTimers()
+    try {
+      const events: string[] = []
+      const scenario = input(events, { failWait: true })
+      const pendingRead = deferred<number>()
+      const capture = vi.fn(async () => {
+        events.push("diagnostic")
+        return { available: true }
+      })
+      scenario.args.captureWaitTimeout = capture
+      scenario.args.installBarrier = async () => ({
+        ...barrier(events, { failWait: true }),
+        readWaiterCount: () => { events.push("read-waiters"); return pendingRead.promise },
+      })
+      const running = restartObjectiveWorkerAtProjectionBarrier(scenario.args)
+      const failure = expect(running).rejects.toThrow(
+        'objective_wave_projection_barrier_wait_timeout:{"available":false,"waiterCount":2,"workerAlive":true}',
+      )
+      await vi.advanceTimersByTimeAsync(0)
+      expect(events).toContain("read-waiters")
+      await vi.advanceTimersByTimeAsync(300)
+      await failure
+      if (lateOutcome === "rejects") pendingRead.reject(new Error("late private diagnostic failure"))
+      else pendingRead.resolve(0)
+      await Promise.resolve()
+      expect(capture).not.toHaveBeenCalled()
+      expect(events).toContain("first:SIGKILL")
+      expect(events).toContain("cleanup")
+      expect(events).not.toContain("spawn")
+    } finally { vi.useRealTimers() }
+  })
+
+  it("bounds a stalled capture and cleans without a successor", async () => {
+    vi.useFakeTimers()
+    try {
+      const events: string[] = []
+      const scenario = input(events, { failWait: true })
+      const pendingCapture = deferred<Readonly<Record<string, string | number | boolean | null>>>()
+      const capture = vi.fn(() => { events.push("diagnostic"); return pendingCapture.promise })
+      scenario.args.captureWaitTimeout = capture
+      const running = restartObjectiveWorkerAtProjectionBarrier(scenario.args)
+      const failure = expect(running).rejects.toThrow(
+        'objective_wave_projection_barrier_wait_timeout:{"available":false,"waiterCount":2,"workerAlive":true}',
+      )
+      await vi.advanceTimersByTimeAsync(0)
+      expect(capture).toHaveBeenCalledOnce()
+      await vi.advanceTimersByTimeAsync(300)
+      await failure
+      expect(events).toContain("first:SIGKILL")
+      expect(events).toContain("cleanup")
+      expect(events).not.toContain("spawn")
+      pendingCapture.reject(new Error("late private capture failure"))
+      await Promise.resolve()
+    } finally { vi.useRealTimers() }
+  })
+
+  it.each(["waiter read", "capture"] as const)("uses unavailable diagnostics when the %s rejects", async failedProbe => {
+    const events: string[] = []
+    const scenario = input(events, { failWait: true })
+    const rejected = Promise.reject(new Error("private diagnostic failure"))
+    const capture = vi.fn(() => { events.push("diagnostic"); return rejected })
+    scenario.args.captureWaitTimeout = capture
+    scenario.args.installBarrier = async () => ({
+      ...barrier(events, { failWait: true }),
+      readWaiterCount: failedProbe === "waiter read"
+        ? () => { events.push("read-waiters"); return rejected }
+        : () => { events.push("read-waiters"); return Promise.resolve(0) },
+    })
+    await expect(restartObjectiveWorkerAtProjectionBarrier(scenario.args)).rejects.toThrow(
+      'objective_wave_projection_barrier_wait_timeout:{"available":false,"waiterCount":2,"workerAlive":true}',
+    )
+    expect(events).toContain("first:SIGKILL")
+    expect(events).toContain("cleanup")
+    expect(events).not.toContain("spawn")
+    expect(capture).toHaveBeenCalledTimes(failedProbe === "waiter read" ? 0 : 1)
+  })
+
+  it("preserves the original timeout error shape when no capture probe is configured", async () => {
+    const events: string[] = []
+    const scenario = input(events, { failWait: true })
+    delete scenario.args.captureWaitTimeout
+    await expect(restartObjectiveWorkerAtProjectionBarrier(scenario.args)).rejects
+      .toThrow("objective_wave_projection_barrier_wait_timeout")
+    expect(events).not.toContain("read-waiters")
+    expect(events).toContain("first:SIGKILL")
+    expect(events).toContain("cleanup")
     expect(events).not.toContain("spawn")
   })
 

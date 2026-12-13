@@ -2,6 +2,7 @@ import type { ObjectiveJobProjectionBarrier } from "./application-task-full-loop
 
 const WAIT_TIMEOUT_MS = 15_000
 const WAIT_POLL_MS = 50
+const DIAGNOSTIC_TIMEOUT_MS = 250
 const EXIT_TIMEOUT_MS = 10_000
 const READY_TIMEOUT_MS = 90_000
 const TIMEOUT_CODES = ["objective_wave_receiver_wait_timeout", "objective_wave_projection_barrier_wait_timeout"] as const
@@ -162,17 +163,52 @@ async function timeoutError<Worker extends ObjectiveRestartWorker>(
   input: ProjectionRestartInput<Worker>, barrier: ObjectiveJobProjectionBarrier,
   code: "objective_wave_receiver_wait_timeout" | "objective_wave_projection_barrier_wait_timeout",
 ): Promise<Error> {
-  if (!input.captureWaitTimeout) return new Error(code)
-  let source: Readonly<Record<string, string | number | boolean | null>> = { available: false }
-  let waiterCount = 2
   const workerAlive = !isExited(input.worker)
-  try {
+  const captureWaitTimeout = input.captureWaitTimeout
+  if (!captureWaitTimeout) return new Error(code)
+  const unavailable = { available: false, waiterCount: 2, workerAlive } as const
+
+  const deadline = Date.now() + DIAGNOSTIC_TIMEOUT_MS
+  const observation = Promise.resolve().then(async () => {
     const rawWaiters = await barrier.readWaiterCount()
-    waiterCount = Number.isSafeInteger(rawWaiters) && rawWaiters >= 0 && rawWaiters <= 1 ? rawWaiters : 2
-    source = await input.captureWaitTimeout({ waiterCount, workerAlive })
-  } catch { /* Keep the original bounded timeout and do not expose diagnostic errors. */ }
-  const diagnostic = compactTimeoutSnapshot(source, waiterCount, workerAlive)
+    const waiterCount = Number.isSafeInteger(rawWaiters) && rawWaiters >= 0 && rawWaiters <= 1 ? rawWaiters : 2
+    if (Date.now() >= deadline) throw new Error("diagnostic_deadline_elapsed")
+    const source = await captureWaitTimeout({ waiterCount, workerAlive })
+    return { source, waiterCount }
+  })
+  const observed = await settleBeforeDeadline(observation, deadline)
+  let diagnostic: Readonly<Record<string, boolean | number | null>> = unavailable
+  if (observed.available) {
+    try { diagnostic = compactTimeoutSnapshot(observed.value.source, observed.value.waiterCount, workerAlive) }
+    catch { /* Keep a fixed unavailable snapshot and the original timeout code. */ }
+  }
   return new Error(`${code}:${JSON.stringify(diagnostic)}`)
+}
+
+function settleBeforeDeadline<Value>(
+  observation: Promise<Value>, deadline: number,
+): Promise<Readonly<{ available: true; value: Value }> | Readonly<{ available: false }>> {
+  return new Promise(resolve => {
+    let settled = false
+    const finishUnavailable = () => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve({ available: false })
+    }
+    const remaining = Math.max(0, deadline - Date.now())
+    const timer = setTimeout(finishUnavailable, remaining)
+    void observation.then(value => {
+      if (settled) return
+      if (Date.now() >= deadline) {
+        finishUnavailable()
+        return
+      }
+      settled = true
+      clearTimeout(timer)
+      resolve({ available: true, value })
+    }, finishUnavailable)
+  })
 }
 
 function compactTimeoutSnapshot(
