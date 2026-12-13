@@ -69,7 +69,7 @@ async function persistToolCall(records: DurableToolRecords, taskId: string, call
   const executionOptions: TurnExecutionOptions = {
     identity, scope: { userId: identity.userId }, goal, snapshot: { system: [], profile: [], steerHistory: [], businessRefs: [], toolObservations: [] },
     contextBuilder: { build: async () => { throw new Error("context_not_used") } }, store, model: {} as TurnExecutionOptions["model"], tools: [],
-    actorRole: "subagent", idFactory: prefix => prefix,
+    actorRole: "subagent", idFactory: prefix => `${prefix}:attempt:1`,
     executeTool: async ({ call }) => ({ id: call.id, toolName: call.toolName, toolVersion: "1", status: "completed", output: { artifactRef: { ...artifactRef } }, errorCode: null }),
   }
   await executeToolWithItems(executionOptions, new TurnExecutionEventWriter(executionOptions), { id: "step-1", ordinal: 0 },

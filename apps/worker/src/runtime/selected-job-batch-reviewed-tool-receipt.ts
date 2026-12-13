@@ -13,6 +13,7 @@ export async function readSelectedJobBatchToolReceipt(
   client: Pick<PoolClient, "query">, scope: Scope, taskId: string, toolCallId: string,
   role: Role, ref: TaskGraphArtifactProjectionReference,
 ): Promise<boolean> {
+  if (!text(taskId) || !text(toolCallId)) return false
   const params = [scope.sessionId, scope.sourceTurnId, taskId, toolCallId]
   const toolName = role === "writer" ? "cover_letter.draft" : "artifact.review"
   const items = await client.query(`SELECT "id", "stepId", "type", "status", "revision", "content" FROM "agent_items"
@@ -23,6 +24,10 @@ export async function readSelectedJobBatchToolReceipt(
   const resultRow = record(items.rows.find(row => row.type === "tool_result"))
   if (!callRow || !text(callRow.id) || !resultRow || !text(resultRow.id) || !text(callRow.stepId)
     || callRow.stepId !== resultRow.stepId) return false
+  const attempt = attemptFromItemId(callRow.id)
+  if (attempt === null || attemptFromItemId(resultRow.id) !== attempt
+    || callRow.id !== `task:${taskId}:item:tool-call:${toolCallId}:attempt:${attempt}`
+    || resultRow.id !== `task:${taskId}:item:tool-result:${toolCallId}:attempt:${attempt}`) return false
   const eventKeys = [
     `task:${taskId}:event:item-started:${callRow.id}`,
     `task:${taskId}:event:tool-started:${toolCallId}`,
@@ -31,6 +36,7 @@ export async function readSelectedJobBatchToolReceipt(
     `task:${taskId}:event:item-started:${resultRow.id}`,
     `task:${taskId}:event:tool-result-completed:${toolCallId}:${resultRow.id}:1`,
   ]
+  if (new Set(eventKeys).size !== eventKeys.length) return false
   const events = await client.query(`SELECT "id", "sessionId", "turnId", "taskId", "actor", "itemId", "type", "correlationId", "causationId", "idempotencyKey", "sequence", "payload"
     FROM "agent_events" WHERE "sessionId"=$1 AND "turnId"=$2 AND "taskId"=$3 AND "idempotencyKey"=ANY($4::text[]) LIMIT 7`,
   [scope.sessionId, scope.sourceTurnId, taskId, eventKeys])
@@ -38,7 +44,9 @@ export async function readSelectedJobBatchToolReceipt(
   const byKey = new Map<string, Row>()
   for (const raw of events.rows) {
     const event = record(raw), key = event?.idempotencyKey
-    if (!event || !text(key) || byKey.has(key)) return false
+    // These are exact derived keys; real task/call/item IDs compose into long keys.
+    // Do not apply the generic identifier length bound to the composite key.
+    if (!event || typeof key !== "string" || !eventKeys.includes(key) || byKey.has(key)) return false
     byKey.set(key, event)
   }
   if (byKey.size !== eventKeys.length) return false
@@ -57,24 +65,24 @@ export async function readSelectedJobBatchToolReceipt(
   const expectedIds = new Set([...byKey.values()].map(event => event.id))
   const lifecycleIds = lifecycle.rows.map(raw => record(raw)?.id)
   if (lifecycleIds.length !== eventKeys.length || expectedIds.size !== eventKeys.length
-    || lifecycleIds.some(id => !text(id) || !expectedIds.has(id)) || new Set(lifecycleIds).size !== eventKeys.length) return false
+    || lifecycleIds.some(id => typeof id !== "string" || !expectedIds.has(id)) || new Set(lifecycleIds).size !== eventKeys.length) return false
   const [callStartedItem, callStarted, callCompleted, terminal, resultStartedItem, resultCompleted] = eventKeys.map(key => byKey.get(key))
   const call = record(callRow.content)
   const input = record(call?.input), result = record(resultRow?.content), output = record(result?.output)
   if (!call || !result || !callStartedItem || !callStarted || !callCompleted || !terminal || !resultStartedItem || !resultCompleted
     || callRow.status !== "completed" || callRow.revision !== 1 || resultRow.status !== "completed" || resultRow.revision !== 1
     || !eventMatches(callStartedItem, scope, taskId, "item.started", callRow.id, callRow.stepId, eventKeys[0]!,
-      { itemId: callRow.id, type: "tool_call", phase: null })
+      attempt, { itemId: callRow.id, type: "tool_call", phase: null })
     || !eventMatches(callStarted, scope, taskId, "tool_call.started", callRow.id, toolCallId, eventKeys[1]!,
-      { toolCallId, toolName, taskId }, callStartedItem.id)
+      attempt, { toolCallId, toolName, taskId }, callStartedItem)
     || !eventMatches(callCompleted, scope, taskId, "item.completed", callRow.id, callRow.id, eventKeys[2]!,
-      { itemId: callRow.id, status: "completed", content: call }, callStarted.id)
+      attempt, { itemId: callRow.id, status: "completed", content: call }, callStarted)
     || !eventMatches(terminal, scope, taskId, "tool_call.completed", callRow.id, toolCallId, eventKeys[3]!,
-      { toolCallId, toolName, status: "completed", errorCode: null, taskId }, callCompleted.id)
+      attempt, { toolCallId, toolName, status: "completed", errorCode: null, taskId }, callCompleted)
     || !eventMatches(resultStartedItem, scope, taskId, "item.started", resultRow.id, resultRow.stepId, eventKeys[4]!,
-      { itemId: resultRow.id, type: "tool_result", phase: null }, terminal.id)
+      attempt, { itemId: resultRow.id, type: "tool_result", phase: null }, terminal)
     || !eventMatches(resultCompleted, scope, taskId, "item.completed", resultRow.id, resultRow.id, eventKeys[5]!,
-      { itemId: resultRow.id, status: "completed", content: result }, resultStartedItem.id)
+      attempt, { itemId: resultRow.id, status: "completed", content: result }, resultStartedItem)
     || !inSequence([callStartedItem, callStarted, callCompleted, terminal, resultStartedItem, resultCompleted])
     || !call || !keys(call, "errorCode,input,status,toolCallId,toolName,toolVersion") || call.toolCallId !== toolCallId
     || call.toolName !== toolName || call.toolVersion !== "1" || call.status !== "completed" || call.errorCode !== null
@@ -98,11 +106,21 @@ function sameRef(value: unknown, ref: TaskGraphArtifactProjectionReference): boo
     && row.version === ref.version && row.contentHash === ref.contentHash && row.sourceDigest === ref.sourceDigest
 }
 function eventMatches(event: Row, scope: Scope, taskId: string, type: string, itemId: string, correlationId: string,
-  expectedKey: string, payload: unknown, causationId?: unknown): boolean {
-  return text(event.id) && event.sessionId === scope.sessionId && event.turnId === scope.sourceTurnId && event.taskId === taskId
+  expectedKey: string, attempt: number, payload: unknown, cause?: Row): boolean {
+  return eventIdMatches(event.id, expectedKey, attempt) && event.sessionId === scope.sessionId && event.turnId === scope.sourceTurnId && event.taskId === taskId
     && event.actor === "subagent" && event.itemId === itemId && event.type === type && event.correlationId === correlationId
-    && event.idempotencyKey === expectedKey && (causationId === undefined || text(causationId) && event.causationId === causationId)
+    && event.idempotencyKey === expectedKey && (cause === undefined || eventIdMatches(cause.id, cause.idempotencyKey, attempt)
+      && event.causationId === cause.id)
     && sameJson(event.payload, payload)
+}
+function eventIdMatches(value: unknown, key: unknown, attempt: number): boolean {
+  return typeof key === "string" && typeof value === "string" && value === `${key}:attempt:${attempt}`
+}
+function attemptFromItemId(value: string): number | null {
+  const suffix = /:attempt:([1-9]\d{0,14})$/.exec(value)?.[1]
+  if (!suffix) return null
+  const attempt = Number(suffix)
+  return Number.isSafeInteger(attempt) && attempt > 0 ? attempt : null
 }
 function inSequence(events: readonly Row[]): boolean {
   let previous: bigint | null = null

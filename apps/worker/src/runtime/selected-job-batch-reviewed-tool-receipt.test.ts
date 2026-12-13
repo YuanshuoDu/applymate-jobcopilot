@@ -16,11 +16,13 @@ function inputFor(role: Role, artifactRef = ref): Record<string, unknown> {
     : { artifactRef: { ...artifactRef }, decision: role, findings: [] }
 }
 
-async function produceDurableReceipt(role: Role, options: { taskId?: string; toolCallId?: string; artifactRef?: typeof ref; input?: Record<string, unknown> } = {}) {
-  const taskId = options.taskId ?? "task-1", toolCallId = options.toolCallId ?? `call-${role}`
+async function produceDurableReceipt(role: Role, options: { taskId?: string; toolCallId?: string; artifactRef?: typeof ref; input?: Record<string, unknown>; attemptCount?: number } = {}) {
+  const taskId = options.taskId ?? `subagent-${"a".repeat(36)}`
+  const toolCallId = options.toolCallId ?? `${role === "writer" ? "draft" : "review"}-${taskId}`
+  const attemptCount = options.attemptCount ?? 1
   const artifactRef = options.artifactRef ?? ref, records: Records = { items: [], events: [] }
   const identity: TurnExecutionIdentity = { kind: "task", userId: "user-1", sessionId: scope.sessionId, turnId: scope.sourceTurnId,
-    taskId, rootTaskId: "root-1", ownerId: "worker-1", leaseExpiresAt: new Date("2026-12-01T00:00:00.000Z"), attemptCount: 1 }
+    taskId, rootTaskId: "root-1", ownerId: "worker-1", leaseExpiresAt: new Date("2026-12-01T00:00:00.000Z"), attemptCount }
   const store: TurnExecutionStore = {
     startStep: async ({ ordinal }) => ({ id: "step-1", ordinal }), updateStep: async () => undefined,
     createItem: async ({ identity: owner, itemId, stepId, type, content }) => {
@@ -47,7 +49,7 @@ async function produceDurableReceipt(role: Role, options: { taskId?: string; too
     identity, scope: { userId: identity.userId }, goal: "Prepare one reviewed draft.",
     snapshot: { system: [], profile: [], steerHistory: [], businessRefs: [], toolObservations: [] },
     contextBuilder: { build: async () => { throw new Error("context_not_used") } }, store, model: {} as TurnExecutionOptions["model"], tools: [],
-    actorRole: "subagent", idFactory: prefix => prefix,
+    actorRole: "subagent", idFactory: prefix => `${prefix}:attempt:${attemptCount}`,
     executeTool: async ({ call }) => ({ id: call.id, toolName: call.toolName, toolVersion: "1", status: "completed", output: { artifactRef: { ...artifactRef } }, errorCode: null }),
   }
   await executeToolWithItems(executionOptions, new TurnExecutionEventWriter(executionOptions), { id: "step-1", ordinal: 0 },
@@ -92,8 +94,11 @@ function event(records: Records, type: string, itemId?: string | null): StoredEv
 describe("selected Job batch reviewed tool receipt", () => {
   it.each(["writer", "passed", "needs_revision"] as const)("accepts an actual completed %s Writer/Reviewer record", async role => {
     const state = await produceDurableReceipt(role), { client, query } = clientFor(state.records)
-    await expect(readSelectedJobBatchToolReceipt(client, scope, state.taskId, state.toolCallId, role, ref)).resolves.toBe(true)
+    expect(Math.max(...state.records.events.map(event => event.idempotencyKey.length))).toBeGreaterThan(256)
+    expect(state.records.events.every(event => event.id === `${event.idempotencyKey}:attempt:1`)).toBe(true)
+    const accepted = await readSelectedJobBatchToolReceipt(client, scope, state.taskId, state.toolCallId, role, ref)
     expect(query).toHaveBeenCalledTimes(3)
+    expect(accepted).toBe(true)
     expect(query.mock.calls[0]?.[0]).toContain('"sessionId"=$1')
     expect(query.mock.calls[0]?.[0]).toContain('"turnId"=$2')
     expect(query.mock.calls[0]?.[0]).toContain('"taskId"=$3')
@@ -154,21 +159,33 @@ describe("selected Job batch reviewed tool receipt", () => {
       selected.toolCallId, "passed", ref)).resolves.toBe(true)
   })
 
+  it("accepts the exact completed receipt for a later authorized task attempt", async () => {
+    const state = await produceDurableReceipt("passed", { attemptCount: 2 })
+    expect(state.records.items.every(item => item.id.endsWith(":attempt:2"))).toBe(true)
+    expect(state.records.events.every(event => event.id === `${event.idempotencyKey}:attempt:2`)).toBe(true)
+    await expect(readSelectedJobBatchToolReceipt(clientFor(state.records).client, scope, state.taskId,
+      state.toolCallId, "passed", ref)).resolves.toBe(true)
+  })
+
   it("accepts actual initial and correction Writer/Reviewer records", async () => {
     const initialRef = { ...ref, version: 1 }
     const correctionRef = { ...ref, version: 2 }
+    const initialWriterTask = `subagent-${"1".repeat(36)}`, initialReviewerTask = `subagent-${"2".repeat(36)}`
+    const correctionWriterTask = `subagent-${"3".repeat(36)}`, correctionReviewerTask = `subagent-${"4".repeat(36)}`
     const records = [
-      await produceDurableReceipt("writer", { taskId: "writer-initial", toolCallId: "write-initial", artifactRef: initialRef,
+      await produceDurableReceipt("writer", { taskId: initialWriterTask, toolCallId: `draft-${initialWriterTask}`, artifactRef: initialRef,
         input: { baseArtifactId: "base-artifact", baseHash: `sha256:${"c".repeat(64)}` } }),
-      await produceDurableReceipt("needs_revision", { taskId: "reviewer-initial", toolCallId: "review-initial", artifactRef: initialRef }),
-      await produceDurableReceipt("writer", { taskId: "writer-correction", toolCallId: "write-correction", artifactRef: correctionRef,
+      await produceDurableReceipt("needs_revision", { taskId: initialReviewerTask, toolCallId: `review-${initialReviewerTask}`, artifactRef: initialRef }),
+      await produceDurableReceipt("writer", { taskId: correctionWriterTask, toolCallId: `correct-draft-${correctionWriterTask}`, artifactRef: correctionRef,
         input: { baseArtifactId: "base-artifact", baseHash: `sha256:${"c".repeat(64)}`, expectedPreviousHash: initialRef.contentHash, expectedPreviousVersion: 1 } }),
-      await produceDurableReceipt("passed", { taskId: "reviewer-correction", toolCallId: "review-correction", artifactRef: correctionRef }),
+      await produceDurableReceipt("passed", { taskId: correctionReviewerTask, toolCallId: `review-${correctionReviewerTask}`, artifactRef: correctionRef }),
     ]
     for (const receipt of records) {
       await expect(readSelectedJobBatchToolReceipt(clientFor(receipt.records).client, scope, receipt.taskId, receipt.toolCallId,
         receipt === records[0] || receipt === records[2] ? "writer" : receipt === records[1] ? "needs_revision" : "passed", receipt.artifactRef)).resolves.toBe(true)
     }
+    expect(Math.max(...records[2]!.records.events.map(event => event.idempotencyKey.length))).toBe(278)
+    expect(records[2]!.records.events.every(event => event.id === `${event.idempotencyKey}:attempt:1`)).toBe(true)
   })
 
   it.each([
@@ -178,6 +195,10 @@ describe("selected Job batch reviewed tool receipt", () => {
     ["extra item with the same tool call payload", (r: Records) => { r.items.push({ ...r.items.find(item => item.type === "tool_result")!, id: "extra-result-item" }) }],
     ["nonterminal result", (r: Records) => { r.items.find(item => item.type === "tool_result")!.status = "started" }],
     ["unexpected result revision", (r: Records) => { r.items.find(item => item.type === "tool_result")!.revision = 2 }],
+    ["result item belongs to a different attempt", (r: Records) => {
+      const result = r.items.find(item => item.type === "tool_result")!
+      result.id = result.id.replace(/:attempt:\d+$/, ":attempt:2")
+    }],
     ["missing terminal event", (r: Records) => { r.events = r.events.filter(candidate => candidate.type !== "tool_call.completed") }],
     ["duplicate result lifecycle under a storable distinct key", (r: Records) => {
       const completed = event(r, "item.completed", r.items.find(item => item.type === "tool_result")?.id)
@@ -188,6 +209,14 @@ describe("selected Job batch reviewed tool receipt", () => {
     ["foreign task", (r: Records) => { event(r, "tool_call.completed").taskId = "other" }],
     ["wrong actor", (r: Records) => { event(r, "tool_call.completed").actor = "user" }],
     ["wrong terminal key", (r: Records) => { event(r, "tool_call.completed").idempotencyKey = "wrong" }],
+    ["event id does not carry the matching attempt suffix", (r: Records) => {
+      const completed = event(r, "tool_call.completed")
+      completed.id = `${completed.idempotencyKey}:attempt:2`
+    }],
+    ["event id is linked to a different lifecycle key", (r: Records) => {
+      const completed = event(r, "tool_call.completed"), prior = event(r, "item.completed", r.items.find(item => item.type === "tool_call")?.id)
+      completed.id = `${prior.idempotencyKey}:attempt:1`
+    }],
     ["wrong terminal cause", (r: Records) => { event(r, "tool_call.completed").causationId = "other" }],
     ["wrong result start cause", (r: Records) => { event(r, "item.started", r.items.find(item => item.type === "tool_result")?.id).causationId = "other" }],
     ["wrong result completion cause", (r: Records) => { event(r, "item.completed", r.items.find(item => item.type === "tool_result")?.id).causationId = "other" }],
