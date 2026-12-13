@@ -96,6 +96,103 @@ async function invoke(client: PoolClient, proof: { body: string; signature: stri
   const result = await client.query(`SELECT * FROM public.agent_durable_wait_create_v1($1,$2)`, [proof.body, proof.signature])
   return result.rows.length === 1
 }
+type PendingGateQueryStage = "begin" | "context" | "create" | "read_scope" | "gate_identity" | "execution"
+  | "subagent_tasks" | "steps" | "items" | "events" | "waits" | "gate_transition" | "other"
+type PendingGateTraceEntry = Readonly<{ stage: PendingGateQueryStage; rows: number | null; rowsCapped?: boolean; sqlState?: string }>
+type PendingGateTrace = { entries: PendingGateTraceEntry[]; truncated: boolean; createStatus: string | null; matchedCount: number | null }
+const SAFE_PENDING_GATE_SQLSTATES = new Set(["42501", "23505", "23503", "23514", "40001", "40P01", "57014", "42P01",
+  "42703", "42883", "22P02", "3F000", "25006", "25P02"])
+
+function pendingGateQueryStage(value: unknown): PendingGateQueryStage {
+  if (typeof value !== "string") return "other"
+  const sql = value.toLowerCase()
+  if (/^\s*begin\b/.test(sql)) return "begin"
+  if (sql.includes("pg_current_xact_id()")) return "context"
+  if (sql.includes("agent_durable_wait_create_scheduled_gate_ready_v2")) return "gate_transition"
+  if (sql.includes("agent_durable_wait_create_v1")) return "create"
+  if (sql.includes("set local search_path")) return "read_scope"
+  if (sql.includes('from "sub_agent_tasks" as gate')) return "gate_identity"
+  if (sql.includes('from "agent_executions"')) return "execution"
+  if (sql.includes('from "sub_agent_tasks"')) return "subagent_tasks"
+  if (sql.includes('from "agent_steps"')) return "steps"
+  if (sql.includes('from "agent_items"')) return "items"
+  if (sql.includes('from "agent_events"')) return "events"
+  if (sql.includes('from "agent_wait_conditions"')) return "waits"
+  return "other"
+}
+
+function pendingGateSqlState(error: unknown): string | undefined {
+  if (!error || typeof error !== "object" || !("code" in error)) return undefined
+  const code = error.code
+  return typeof code === "string" && SAFE_PENDING_GATE_SQLSTATES.has(code) ? code : "unlisted"
+}
+
+function recordPendingGateQuery(trace: PendingGateTrace, entry: PendingGateTraceEntry): void {
+  if (trace.entries.length >= 32) { trace.truncated = true; return }
+  trace.entries.push(entry)
+}
+
+function safePendingGateResultStatus(value: unknown): string | null {
+  return typeof value === "string" && ["waiting", "ready", "timed_out", "interrupted", "closed"].includes(value) ? value : null
+}
+
+function pendingGateMatchedCount(value: unknown): number | null {
+  let matched = value
+  if (typeof matched === "string") { try { matched = JSON.parse(matched) as unknown } catch { return null } }
+  return Array.isArray(matched) ? matched.length : null
+}
+
+function recordPendingGateResult(trace: PendingGateTrace, stage: PendingGateQueryStage, value: unknown): void {
+  const result = value && typeof value === "object" && "rows" in value ? value.rows : undefined
+  const rowCount = Array.isArray(result) ? Math.min(result.length, 64) : null
+  recordPendingGateQuery(trace, { stage, rows: rowCount, ...(Array.isArray(result) && result.length > 64 ? { rowsCapped: true } : {}) })
+  if (stage !== "create" || !Array.isArray(result) || result.length !== 1) return
+  const row = result[0]
+  if (!row || typeof row !== "object") return
+  trace.createStatus = safePendingGateResultStatus("status" in row ? row.status : undefined)
+  trace.matchedCount = pendingGateMatchedCount("matchedTaskIds" in row ? row.matchedTaskIds : undefined)
+}
+
+function tracePendingGateClient(client: PoolClient, trace: PendingGateTrace): PoolClient {
+  return new Proxy(client, { get(target, property, receiver) {
+    if (property === "release") return target.release.bind(target)
+    if (property !== "query") return Reflect.get(target, property, receiver)
+    const query = Reflect.get(target, property, target)
+    if (typeof query !== "function") return query
+    return new Proxy(query, { apply(method, _this, args) {
+      const stage = pendingGateQueryStage(args[0])
+      if (args.some(argument => typeof argument === "function")) return Reflect.apply(method, target, args)
+      try {
+        const result: unknown = Reflect.apply(method, target, args)
+        if (result && typeof result === "object" && "then" in result && typeof result.then === "function") {
+          return Promise.resolve(result).then(value => { recordPendingGateResult(trace, stage, value); return value }, (error: unknown) => {
+            recordPendingGateQuery(trace, { stage, rows: null, ...(pendingGateSqlState(error) ? { sqlState: pendingGateSqlState(error) } : {}) })
+            throw error
+          })
+        }
+        recordPendingGateResult(trace, stage, result)
+        return result
+      } catch (error: unknown) {
+        const sqlState = pendingGateSqlState(error)
+        recordPendingGateQuery(trace, { stage, rows: null, ...(sqlState ? { sqlState } : {}) })
+        throw error
+      }
+    } })
+  } })
+}
+
+function tracePendingGatePool(pool: Pool, trace: PendingGateTrace): Pool {
+  return new Proxy(pool, { get(target, property, receiver) {
+    if (property !== "connect") return Reflect.get(target, property, receiver)
+    const connect = Reflect.get(target, property, target)
+    if (typeof connect !== "function") return connect
+    return new Proxy(connect, { apply(method, _this, args) {
+      if (args.length > 0) return Reflect.apply(method, target, args)
+      return target.connect().then(client => tracePendingGateClient(client, trace))
+    } })
+  } })
+}
+
 async function denied(client: PoolClient, query: string, values: readonly unknown[] = []): Promise<boolean> {
   try { await client.query(query, [...values]); return false }
   catch (error: unknown) { return !!error && typeof error === "object" && "code" in error && error.code === "42501" }
@@ -444,7 +541,17 @@ describePg("durable Wait create capability on the migrated PostgreSQL schema", (
         && !visible.has(wrongRootForScopedGateEventId) && !visible.has(foreignSessionEventId)).toBe(true)
 
       const create = createPgDurableWaitCreateCapability({ pool: capability!, lease: fixture.turnLease, key })
-      const pending = await create(gateRequest, gate)
+      const createTrace: PendingGateTrace = { entries: [], truncated: false, createStatus: null, matchedCount: null }
+      const tracePendingCreate = createPgDurableWaitCreateCapability({
+        pool: tracePendingGatePool(capability!, createTrace), lease: fixture.turnLease, key })
+      let pending: Awaited<ReturnType<typeof create>>
+      try { pending = await tracePendingCreate(gateRequest, gate) }
+      catch (error: unknown) {
+        const failureClass = error instanceof DurableWaitCreateCapabilityError ? "capability_rejected" : "other"
+        throw new Error(`wait_gate_pending_create_diagnostic:${JSON.stringify({ failureClass,
+          createStatus: createTrace.createStatus, matchedCount: createTrace.matchedCount,
+          queries: createTrace.entries, truncated: createTrace.truncated })}`)
+      }
       expect(pending.status === "waiting" && pending.matchedTaskIds.length === 0).toBe(true)
       const pendingRows = await admin!.query<{ status: string; matchedTaskIds: string[] }>(`SELECT "status", "matchedTaskIds"
         FROM "agent_wait_conditions" WHERE "idempotencyKey"=$1`, [gateRequest.idempotencyKey])
