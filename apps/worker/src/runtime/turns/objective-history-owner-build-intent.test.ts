@@ -10,8 +10,8 @@ import {
 import { ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V3 } from "../../queue/root-task-history-eligible-owner-build-job-wire.js"
 import type { TurnExecutionOwnerFence } from "../execution-owner.js"
 import { SESSION_WORK_ADMISSION } from "../session-gate.js"
+import { objectiveHistoryRuntimeOptions, prepareNativeRootStart, type ObjectiveHistoryBuildIntentMode } from "./objective-history-owner-build-intent.js"
 import { createPgTurnEngineStore } from "./turn-engine-store.js"
-import { objectiveHistoryRuntimeOptions } from "./objective-history-owner-build-intent.js"
 import type { TurnEngineEventInput } from "./turn-engine-types.js"
 
 const owner: TurnExecutionOwnerFence = { kind: "turn", userId: "user-1", sessionId: "session-1", turnId: "turn-1",
@@ -223,7 +223,7 @@ function database(settings: Settings = {}) {
     }).appendEvent(input)
   }
   const intents = () => [...outbox.values()].filter(row => row.topic === INTENT_TOPIC)
-  return { events, intents, sessionStatuses, trace, append }
+  return { client, events, intents, sessionStatuses, trace, append }
 }
 
 describe("first native Objective start build intent", () => {
@@ -252,6 +252,14 @@ describe("first native Objective start build intent", () => {
     } as unknown as Parameters<typeof objectiveHistoryRuntimeOptions>[0])
     expect(options.terminalLocatorOptions).toBeDefined()
     expect(options.turnStoreOptions(true)?.objectiveHistoryBuildIntent).toBeUndefined()
+  })
+
+  it("closes the native-start mode discriminant at consent-lock preparation", async () => {
+    const db = database()
+    const unsupported = "explicit-v4" as unknown as ObjectiveHistoryBuildIntentMode
+    await prepareNativeRootStart(db.client, owner, unsupported)
+    expect(db.trace).not.toContain("consent-lock")
+    expect(db.intents()).toEqual([])
   })
 
   it("stages exactly one v3 bootstrap with the branded native start anchor", async () => {
