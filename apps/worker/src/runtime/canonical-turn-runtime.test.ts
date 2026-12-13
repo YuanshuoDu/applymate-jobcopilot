@@ -3193,7 +3193,9 @@ describe("createCanonicalTurnRuntime", () => {
         if (sql.includes('SELECT wait."id" FROM "agent_wait_conditions"')) return outcome()
         if (sql.includes('SELECT turn."id" FROM "agent_turns" AS turn')
           && sql.includes('turn."executionMode" = \'canonical_task_graph\'') && sql.includes('event."type" = \'cognitive.agenda\'')) {
-          expect(values).toEqual([lease.turnId, lease.sessionId, lease.userId, OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.kind])
+          expect(sql).toContain(`turn."input"->'intent'->>'kind' = ANY($4::text[])`)
+          expect(values).toEqual([lease.turnId, lease.sessionId, lease.userId,
+            [OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.kind, "interactive_discovery_shortlist"]])
           const currentAgenda = durableEvents.some(event => event.type === COGNITIVE_AGENDA_EVENT_TYPE)
           const streamingRoot = durableSteps.some(step => step.taskId === rootTaskId
             && (step.status === "streaming" || step.status === "interrupted" && step.errorCode === "agenda_superseded_by_steer"))
