@@ -71,14 +71,23 @@ describe("objective planning task mailbox source proof", () => {
 
   it("lists only verified task-targeted follow-ups within the owned session", async () => {
     const invalid = { ...message, id: "223e4567-e89b-42d3-a456-426614174002", kind: "assistant_message" }
-    const { tx } = client({ messages: [message, invalid] })
+    const { tx, queries } = client({ messages: [message, invalid] })
     await expect(listObjectivePlanningMailboxSources(db(tx), userId, sessionId)).resolves.toEqual([{
       sourceKind: "task_mailbox", sourceId: messageId, sourceSessionId: sessionId, turnId, taskId, attempt: 3,
       delivery: "follow_up", text, acceptedSequence: "9", createdAt: createdAt.toISOString(),
     }])
+    expect(queries.every(sql => !sql.includes("FOR UPDATE"))).toBe(true)
     expect(tx.agentMailboxMessage.findMany).toHaveBeenCalledWith(expect.objectContaining({
       where: { sessionId, fromTaskId: null, toTaskId: { not: null }, kind: "human_follow_up" }, take: 65,
     }))
+  })
+
+  it("keeps exact identity checks on a read-only historical snapshot without acquiring row locks", async () => {
+    const { tx, queries } = client()
+    await expect(readObjectivePlanningMailboxSource(db(tx), userId, sessionId, messageId,
+      { historical: true, lockRows: false })).resolves.toMatchObject({ sourceKind: "task_mailbox", sourceId: messageId })
+    expect(queries).toHaveLength(3)
+    expect(queries.every(sql => !sql.includes("FOR UPDATE"))).toBe(true)
   })
 
   it.each([
