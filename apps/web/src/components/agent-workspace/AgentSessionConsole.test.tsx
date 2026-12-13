@@ -4,11 +4,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AgentSessionConsole } from './AgentSessionConsole'
 import type { AgentSessionSummary } from './session-view-model'
 
-const mocks = vi.hoisted(() => ({ sessions: [] as AgentSessionSummary[], refetch: vi.fn(), focus: vi.fn(), memory: vi.fn() }))
+const mocks = vi.hoisted(() => ({ sessions: [] as AgentSessionSummary[], refetch: vi.fn(), focus: vi.fn(), memory: vi.fn(), instructions: vi.fn() }))
 vi.mock('@/lib/hooks', () => ({ useApi: () => ({ data: { sessions: mocks.sessions, lastOpenedSessionId: null }, loading: false, error: null, refetch: mocks.refetch }) }))
 vi.mock('@/lib/i18n', () => ({ useI18n: () => ({ t: (key: string) => key }) }))
 vi.mock('./SessionFocusPanel', () => ({ SessionFocusPanel: (props: unknown) => { mocks.focus(props); return null } }))
 vi.mock('./SessionObjectivePersonaMemoryDisclosure', () => ({ SessionObjectivePersonaMemoryDisclosure: (props: unknown) => { mocks.memory(props); return <div>Saved planning context</div> } }))
+vi.mock('./SessionObjectivePlanningInstructions', () => ({ SessionObjectivePlanningInstructions: (props: unknown) => { mocks.instructions(props); return <div>Planning instructions</div> } }))
 vi.mock('./AgentSessionTools', () => ({ AgentSessionTools: () => <div>Session tools</div> }))
 
 function session(id: string, status: string): AgentSessionSummary {
@@ -20,7 +21,7 @@ function renderConsole() {
 }
 
 describe('AgentSessionConsole focus', () => {
-  beforeEach(() => { mocks.sessions = []; mocks.refetch.mockClear(); mocks.focus.mockClear(); mocks.memory.mockClear() })
+  beforeEach(() => { mocks.sessions = []; mocks.refetch.mockClear(); mocks.focus.mockClear(); mocks.memory.mockClear(); mocks.instructions.mockClear() })
   afterEach(() => vi.restoreAllMocks())
 
   it('uses a full-width readable filter and omits zero count tiles', () => {
@@ -99,6 +100,11 @@ describe('AgentSessionConsole focus', () => {
   it('mounts the saved Persona disclosure for exactly the selected Session', () => {
     renderToStaticMarkup(<AgentSessionConsole selectedSessionId="session-private" onSelectSession={vi.fn()} onNewChat={vi.fn()} onDeletedSession={vi.fn()} />)
     expect(mocks.memory).toHaveBeenCalledWith({ sessionId: 'session-private' })
+  })
+
+  it('mounts the explicit planning-instruction editor for exactly the selected Session', () => {
+    renderToStaticMarkup(<AgentSessionConsole selectedSessionId="session-private" onSelectSession={vi.fn()} onNewChat={vi.fn()} onDeletedSession={vi.fn()} />)
+    expect(mocks.instructions).toHaveBeenCalledWith({ sessionId: 'session-private' })
   })
 })
 
