@@ -9,6 +9,7 @@ import { materializeTaskGraphDependencyContext } from "./task-graph-dependency-c
 import { projectTaskGraphDependencySourceIntent } from "./task-graph-source-intent-context.js"
 import { TASK_GRAPH_RESULT_PROJECTION_SCHEMA, type TaskGraphScheduleInput } from "./task-graph-command-port.js"
 import { canonicalTaskGraphJson, type TaskGraphSnapshot } from "./task-graph-snapshot.js"
+import { hasConsumedTaskGraphRepairInput } from "./task-graph-repair-retry-input.js"
 
 type Node = TaskGraphSnapshot["nodes"][number]
 export type TaskGraphRepairRetryAttempt = Readonly<{
@@ -24,6 +25,8 @@ type WitnessOptions = Readonly<{
   currentInputCheckpoint: TaskGraphSourceCheckpoint | null | undefined
   sourceInputCheckpointByNodeKey: ReadonlyMap<string, TaskGraphSourceCheckpoint | null> | undefined
 }>
+type RetryAssessment = Readonly<{ exhaustedCriterionIds: readonly string[]; canReportPositions: boolean }>
+type CriterionAttempt = Readonly<{ id: string; attempts: readonly TaskGraphRepairRetryAttempt[]; keys: readonly string[]; inputKnown: boolean }>
 
 /** Resolves the immutable original node behind a nested repair target. */
 export function findTaskGraphRepairRootTarget(target: Node, graphNodes: readonly Node[], rootTaskId: string): Node | undefined {
@@ -38,99 +41,74 @@ export function findTaskGraphRepairRootTarget(target: Node, graphNodes: readonly
   return current
 }
 
-/** Enforces the bounded retry only after two exact failed repairs cover this criterion. */
-export async function assertTaskGraphRepairRetryHasProgress(options: WitnessOptions): Promise<void> {
+/** Evaluates each exhausted criterion while preserving the original typed-evidence gate. */
+export async function collectTaskGraphRepairRetryExhaustedCriteria(options: WitnessOptions): Promise<RetryAssessment> {
   const { client, input, rootTarget, proposal, graphNodes } = options
   const relation = proposal.repairOf
-  if (!relation || !rootTarget.verification) return
+  if (!relation || !rootTarget.verification) return { exhaustedCriterionIds: [], canReportPositions: true }
   const immediateTarget = graphNodes.find(node => node.key === relation.nodeKey && node.taskId === relation.taskId)
   if (!immediateTarget || findTaskGraphRepairRootTarget(immediateTarget, graphNodes, input.scope.rootTaskId) !== rootTarget) {
     throw new Error("task_graph_repair_target_unresolved")
   }
+  const checks: CriterionAttempt[] = [], inputQueries = new Map<string, Promise<boolean | null>>()
   for (const criterionId of relation.criterionIds) {
     if (!rootTarget.verification.criteria.some(item => item.id === criterionId)) throw new Error("task_graph_repair_target_unresolved")
     const attempts = options.priorAttempts.filter(attempt => attempt.status === "failed"
       && attempt.node.repairOf?.criterionIds.includes(criterionId)
       && findTaskGraphRepairRootTarget(attempt.node, graphNodes, input.scope.rootTaskId) === rootTarget)
     if (attempts.length < 2) continue
-    const checkpoints = attempts.map(attempt => attempt.checkpoint)
-    const current = options.currentInputCheckpoint
-    const checkpointsBound = attempts.every(attempt => {
+    const checkpoints = attempts.map(attempt => attempt.checkpoint), current = options.currentInputCheckpoint
+    let inputKnown = validCheckpoint(current) && attempts.every(attempt => {
       const source = options.sourceInputCheckpointByNodeKey?.get(attempt.node.key), value = attempt.checkpoint
-      return source !== null && source !== undefined && value !== null && value !== undefined
+      return validCheckpoint(source) && validCheckpoint(value) && source.inputThroughSequence <= current.inputThroughSequence
         && source.inputThroughSequence === value.inputThroughSequence
     })
-    if (current && checkpointsBound && checkpoints.every((value): value is TaskGraphSourceCheckpoint => value !== null && value !== undefined)
-      && hasStrictlyNewerInput(current, checkpoints as TaskGraphSourceCheckpoint[])
-      && await hasConsumedRootInput(client, input, current, checkpoints as TaskGraphSourceCheckpoint[])) continue
-
+    let inputProgress = false
+    if (current && inputKnown && checkpoints.every((value): value is TaskGraphSourceCheckpoint => value !== null && value !== undefined)
+      && hasStrictlyNewerInput(current, checkpoints as TaskGraphSourceCheckpoint[])) {
+      const max = checkpoints.reduce((value, checkpoint) => checkpoint.inputThroughSequence > value ? checkpoint.inputThroughSequence : value, 0n)
+      let query = inputQueries.get(max.toString())
+      if (!query) { query = hasConsumedTaskGraphRepairInput(client, input, current, checkpoints); inputQueries.set(max.toString(), query) }
+      const progress = await query
+      inputProgress = progress === true
+      if (progress === null) inputKnown = false
+    }
+    if (inputProgress) continue
     const criterion = rootTarget.verification.criteria.find(item => item.id === criterionId)
     const relevantKeys = criterion ? taskGraphVerificationCheckDependencyNodeKeys(criterion.check) : []
     const candidateKeys = new Set(proposal.dependsOn)
-    const selectedKeys = relevantKeys.filter(key => candidateKeys.has(key))
-    if (selectedKeys.length && await hasNewRelevantDependencyEvidence(client, input, selectedKeys, graphNodes, attempts)) continue
-    throw Object.assign(new Error("A new verified prerequisite is required before another repair."), {
-      code: "task_graph_repair_retry_exhausted",
-    })
+    checks.push({ id: criterionId, attempts, keys: relevantKeys.filter(key => candidateKeys.has(key)), inputKnown })
   }
+  const exhausted: string[] = [], currentCache = new Map<string, Promise<ReadonlyMap<string, string> | null>>()
+  let canReportPositions = true
+  for (const check of checks) {
+    const dependencyProgress = check.keys.length
+      ? await hasNewRelevantDependencyEvidence(client, input, check.keys, graphNodes, check.attempts, currentCache)
+      : false
+    if (dependencyProgress === true) continue
+    if (!check.inputKnown || dependencyProgress === null) canReportPositions = false
+    exhausted.push(check.id)
+  }
+  return { exhaustedCriterionIds: exhausted, canReportPositions }
 }
 
 function hasStrictlyNewerInput(current: TaskGraphSourceCheckpoint, previous: readonly TaskGraphSourceCheckpoint[]): boolean {
   return previous.every(checkpoint => current.inputThroughSequence > checkpoint.inputThroughSequence)
 }
-
-async function hasConsumedRootInput(
-  client: Queryable, input: TaskGraphScheduleInput, current: TaskGraphSourceCheckpoint,
-  previous: readonly TaskGraphSourceCheckpoint[],
-): Promise<boolean> {
-  const maxPrevious = previous.reduce((max, checkpoint) => checkpoint.inputThroughSequence > max ? checkpoint.inputThroughSequence : max, 0n)
-  if (current.inputThroughSequence <= maxPrevious) return false
-  const result = await client.query(`WITH current_step AS MATERIALIZED (
-      SELECT step."id", step."ordinal", step."inputThroughSequence"
-      FROM "agent_steps" AS step
-      JOIN "agent_turns" AS turn ON turn."id" = step."turnId" AND turn."sessionId" = step."sessionId"
-      JOIN "agent_sessions" AS session ON session."id" = step."sessionId" AND session."userId" = turn."userId"
-      JOIN "sub_agent_tasks" AS root ON root."id" = step."taskId" AND root."sessionId" = step."sessionId" AND root."turnId" = step."turnId"
-      WHERE step."id" = $1 AND step."sessionId" = $2 AND step."turnId" = $3 AND step."taskId" = $4
-        AND step."status" = 'streaming' AND step."inputThroughSequence" = $8::bigint
-        AND turn."rootTaskId" = $4 AND turn."userId" = $5 AND turn."status" = 'in_progress'
-        AND turn."leaseOwnerId" = $6 AND turn."leaseVersion" = $7 AND turn."leaseExpiresAt" > clock_timestamp()
-        AND root."rootTaskId" = $4 AND root."parentTaskId" IS NULL AND root."status" = 'running'
-        AND root."leaseOwner" = $10 AND root."attemptCount" = $11 AND root."interruptRequestedAt" IS NULL
-        AND root."leaseExpiresAt" > clock_timestamp()
-        AND session."status" NOT IN ('aborted', 'archived') AND session."userId" = $5
-      FOR SHARE OF step
-    )
-    SELECT EXISTS (
-      SELECT 1 FROM current_step AS current
-      JOIN "agent_inputs" AS input ON input."sessionId" = $2 AND input."targetTurnId" = $3 AND input."userId" = $5
-      JOIN "agent_steps" AS consumed ON consumed."id" = input."consumedByStepId"
-      WHERE input."delivery" IN ('steer', 'follow_up') AND input."status" = 'consumed'
-        AND input."consumedAt" IS NOT NULL AND input."cancelledAt" IS NULL
-        AND input."acceptedSequence" > $9::bigint AND input."acceptedSequence" <= $8::bigint
-        AND consumed."sessionId" = $2 AND consumed."turnId" = $3 AND consumed."taskId" = $4
-        AND consumed."attempt" = 1 AND consumed."ordinal" <= current."ordinal"
-        AND consumed."inputThroughSequence" >= input."acceptedSequence" AND consumed."inputThroughSequence" <= $8::bigint
-        AND jsonb_typeof(consumed."consumedInputIds") = 'array'
-        AND consumed."consumedInputIds" @> jsonb_build_array(input."id")
-        AND ((consumed."id" = current."id" AND consumed."status" = 'streaming')
-          OR (consumed."ordinal" < current."ordinal" AND consumed."status" = 'completed'))
-    ) AS "hasProgress"`,
-  [input.scope.stepId, input.scope.sessionId, input.scope.turnId, input.scope.rootTaskId, input.scope.userId,
-    input.scope.turnLeaseOwner, input.scope.turnLeaseVersion, current.inputThroughSequence.toString(), maxPrevious.toString(),
-    input.scope.parentLeaseOwner, input.scope.parentAttemptCount])
-  return (result.rows[0] as Record<string, unknown> | undefined)?.hasProgress === true
+function validCheckpoint(value: TaskGraphSourceCheckpoint | null | undefined): value is TaskGraphSourceCheckpoint {
+  return !!value && typeof value.inputThroughSequence === "bigint" && value.inputThroughSequence >= 0n
 }
 
 async function hasNewRelevantDependencyEvidence(
   client: Queryable, input: TaskGraphScheduleInput, relevantKeys: readonly string[],
   graphNodes: readonly Node[], attempts: readonly TaskGraphRepairRetryAttempt[],
-): Promise<boolean> {
-  const current = await currentDependencyWitnesses(client, input, relevantKeys, graphNodes)
-  if (!current) return false
+  currentCache: Map<string, Promise<ReadonlyMap<string, string> | null>>,
+): Promise<boolean | null> {
+  const current = await currentDependencyWitnesses(client, input, relevantKeys, graphNodes, currentCache)
+  if (!current) return null
   const byKey = new Map(graphNodes.map(node => [node.key, node] as const))
   const histories = attempts.map(attempt => parseDependencyWitnesses(attempt.context, attempt.node.dependsOn, relevantKeys, byKey))
-  if (histories.some(value => value === null)) return false
+  if (histories.some(value => value === null)) return null
   return relevantKeys.some(key => {
     const digest = current.get(key)
     return !!digest && histories.every(history => history?.has(key) && history.get(key) !== digest)
@@ -138,6 +116,18 @@ async function hasNewRelevantDependencyEvidence(
 }
 
 async function currentDependencyWitnesses(
+  client: Queryable, input: TaskGraphScheduleInput, keys: readonly string[], graphNodes: readonly Node[],
+  cache: Map<string, Promise<ReadonlyMap<string, string> | null>>,
+): Promise<ReadonlyMap<string, string> | null> {
+  const cacheKey = JSON.stringify(keys)
+  let pending = cache.get(cacheKey)
+  if (pending) return pending
+  pending = loadCurrentDependencyWitnesses(client, input, keys, graphNodes)
+  cache.set(cacheKey, pending)
+  return pending
+}
+
+async function loadCurrentDependencyWitnesses(
   client: Queryable, input: TaskGraphScheduleInput, keys: readonly string[], graphNodes: readonly Node[],
 ): Promise<ReadonlyMap<string, string> | null> {
   try {

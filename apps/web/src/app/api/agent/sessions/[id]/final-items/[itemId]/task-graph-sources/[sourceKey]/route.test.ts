@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createHash } from 'node:crypto'
 import { finalTaskGraphArtifactProofInput } from '@jobcopilot/agent-protocol'
+import { canonicalJson } from '@jobcopilot/shared'
+import { parseFinalTaskGraphSourceDetailResponse } from '@/components/agent-workspace/v2/FinalTaskGraphSources'
 
 import { canonicalTaskGraphItemId, canonicalTaskGraphSourceKey } from '@/lib/agent/session/final-task-graph-source-detail'
 
@@ -32,7 +34,70 @@ const sessionId = 'session_1', itemId = 'final_1', turnId = 'turn_1', rootTaskId
 const sourceKey = canonicalTaskGraphSourceKey(itemId, 4, 0)
 const params = { params: Promise.resolve({ id: sessionId, itemId, sourceKey }) }
 
-function request() { return new Request(`http://localhost/api/agent/sessions/${sessionId}/final-items/${itemId}/task-graph-sources/${sourceKey}`) }
+function request(key = sourceKey) { return new Request(`http://localhost/api/agent/sessions/${sessionId}/final-items/${itemId}/task-graph-sources/${key}`) }
+
+
+function locationSourceFixture() {
+  const verificationSchema = 'agent-harness.v2.task-graph-verification.v2'
+  const scout = {
+    key: 'scout', templateId: 'scout', goal: 'Find roles', successCriteria: ['Collect evidence'], dependsOn: [], depth: 1,
+    taskId: 'child_scout', verificationDisposition: 'typed', verification: { schemaVersion: verificationSchema, role: 'scout',
+      criteria: [{ id: 'candidate-location', check: { kind: 'candidate_location_in', locations: ['dublin'] } }] },
+  }
+  const analyst = {
+    key: 'analyst', templateId: 'analyst', goal: 'Assess fit', successCriteria: ['Return a finding'], dependsOn: ['scout'], depth: 2,
+    taskId: 'child_analyst', verificationDisposition: 'typed', verification: { schemaVersion: verificationSchema, role: 'analyst',
+      criteria: [
+        { id: 'finding-count', check: { kind: 'finding_count_gte', minimum: 1 } },
+        { id: 'scout-source', check: { kind: 'findings_from_scout_dependency', dependencyNodeKey: 'scout' } },
+      ] },
+  }
+  // Exact ordinary Worker wire shape. Manifest positions are tied to the persisted graph revision.
+  const nodes = [scout, analyst] as const
+  const sources = nodes.map((node, nodeIndex) => ({
+    sourceKey: canonicalTaskGraphSourceKey(itemId, 4, nodeIndex), nodeIndex, role: node.templateId,
+    taskStatus: 'completed', resultState: 'valid', roleResultStatus: 'completed',
+  }))
+  const graph = { id: canonicalTaskGraphItemId(rootTaskId), sessionId, turnId, taskId: rootTaskId, type: 'task_graph',
+    revision: 4, content: { schemaVersion: 'agent-harness.v2.task-graph', nodes } }
+  const finalItem = { id: itemId, sessionId, turnId, taskId: rootTaskId, type: 'agent_message', status: 'completed', phase: 'final_answer',
+    content: { taskGraphSources: { schemaVersion: 'agent-harness.v2.task-graph-sources.v1', graphRevision: 4, sources } } }
+
+  const digest = (value: unknown) => createHash('sha256').update(canonicalJson(value), 'utf8').digest('hex')
+  const evidence = [{ id: 'private-evidence', kind: 'job', ref: 'private-job', source: 'greenhouse' }]
+  function terminalResult(role: 'scout' | 'analyst', criterionIds: readonly string[]) {
+    const structuredResult = { schemaVersion: 'agent-harness.v2.subagent.result', role, status: 'completed', summary: 'Private result',
+      ...(role === 'scout'
+        ? { candidates: [{ jobId: 'private-job', source: 'greenhouse', url: 'https://jobs.example.invalid/role', evidenceIds: ['private-evidence'] }] }
+        : { findings: [{ jobId: 'private-job', score: 8, evidenceIds: ['private-evidence'] }] }), evidence }
+    return { status: 'completed', stepCount: 1, toolCallCount: 1, finalItemId: 'private-child-final', finalText: 'Private result',
+      structuredResult, taskGraphVerificationReport: {
+        verifierVersion: 'agent-harness.v2.task-graph-verifier.v1', status: 'passed', reasonCode: 'criteria_met',
+        criteria: criterionIds.map(criterionId => ({ criterionId, status: 'passed', reasonCode: 'criteria_met' })),
+        evidenceDigest: digest(evidence), resultDigest: digest(structuredResult),
+      } }
+  }
+  const scoutResult = terminalResult('scout', ['candidate-location'])
+  const analystResult = terminalResult('analyst', ['finding-count', 'scout-source'])
+  const scoutReport = scoutResult.taskGraphVerificationReport
+  const dependencyBinding = { nodeKey: scout.key, taskId: scout.taskId, attemptCount: 1, nodeDigest: digest(scout),
+    resultDigest: scoutReport.resultDigest, evidenceDigest: scoutReport.evidenceDigest, reportDigest: digest(scoutReport) }
+  const taskScope = { sessionId, turnId, rootTaskId, status: 'completed', attemptCount: 1, failureReason: null, updatedAt: new Date(0) }
+  const taskRows = [
+    { ...taskScope, id: rootTaskId, parentTaskId: null, role: 'orchestrator', taskType: 'root', goal: 'Research roles', result: null },
+    { ...taskScope, id: scout.taskId, parentTaskId: rootTaskId, role: 'scout', taskType: 'job_discovery', goal: scout.goal, result: scoutResult },
+    { ...taskScope, id: analyst.taskId, parentTaskId: rootTaskId, role: 'analyst', taskType: 'job_analysis', goal: analyst.goal,
+      result: { ...analystResult, taskGraphVerificationReport: { ...analystResult.taskGraphVerificationReport,
+        dependencyBindings: [dependencyBinding] } } },
+  ] as const
+  return { finalItem, graph, taskRows, sources }
+}
+
+function useLocationSources(fixture: ReturnType<typeof locationSourceFixture>) {
+  mocks.finalItemFindFirst.mockResolvedValue(fixture.finalItem)
+  mocks.graphFindMany.mockResolvedValue([fixture.graph])
+  mocks.taskFindMany.mockResolvedValue(fixture.taskRows)
+}
 
 describe('final TaskGraph source detail API', () => {
   beforeEach(() => {
@@ -91,6 +156,96 @@ describe('final TaskGraph source detail API', () => {
       expect(serialized).not.toContain(privateValue)
     }
   })
+
+  it('opens the completed paired v2 source through the owner GET and the real detail decoder', async () => {
+    const fixture = locationSourceFixture()
+    useLocationSources(fixture)
+    const { GET } = await import('./route')
+    const response = await GET(request() as never, params)
+    expect(response.status).toBe(200)
+    expect(response.headers.get('Cache-Control')).toBe('private, no-store')
+    const body = await response.json()
+    expect(body.task).toEqual({ goal: 'Find roles', role: 'scout', taskStatus: 'completed', resultState: 'valid',
+      roleResultStatus: 'completed', verificationSummaryVersion: 2, verification: {
+        status: 'passed', totalCount: 1, passedCount: 1, failedCount: 0, unverifiedCount: 0,
+        checks: [{ kind: 'candidate_location_in', status: 'passed' }],
+      } })
+    expect(parseFinalTaskGraphSourceDetailResponse(body)).toEqual(body.task)
+    expect(mocks.taskFindMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: { sessionId, turnId, rootTaskId, id: { in: [rootTaskId, 'child_scout', 'child_analyst'] } }, take: 4,
+    }))
+    expect(JSON.stringify(body)).not.toMatch(/dublin|locations|criterionId|taskId|[Dd]igest|private-|child_scout/)
+
+    const analystSourceKey = fixture.sources[1]!.sourceKey
+    const analystResponse = await GET(request(analystSourceKey) as never,
+      { params: Promise.resolve({ id: sessionId, itemId, sourceKey: analystSourceKey }) })
+    expect(analystResponse.status).toBe(200)
+    const analystBody = await analystResponse.json()
+    expect(analystBody.task).not.toHaveProperty('verificationSummaryVersion')
+    expect(parseFinalTaskGraphSourceDetailResponse(analystBody)).toMatchObject({ role: 'analyst', verification: {
+      status: 'passed', checks: [{ kind: 'finding_count_gte', minimum: 1, status: 'passed' },
+        { kind: 'findings_from_scout_dependency', status: 'passed' }],
+    } })
+  })
+
+  it('passes the allowed location failure reason from the current report to the detail decoder', async () => {
+    const fixture = locationSourceFixture()
+    useLocationSources(fixture)
+    const [root, scout, analyst] = fixture.taskRows
+    const [selected, other] = fixture.sources
+    const { taskGraphSources } = fixture.finalItem.content
+    mocks.finalItemFindFirst.mockResolvedValueOnce({ ...fixture.finalItem, content: {
+      taskGraphSources: { ...taskGraphSources, sources: [{ ...selected, taskStatus: 'failed' }, other] },
+    } })
+    mocks.taskFindMany.mockResolvedValueOnce([root, { ...scout, status: 'failed', failureReason: 'task_graph_verification_failed',
+      result: { ...scout.result, status: 'failed', taskGraphVerificationReport: { ...scout.result.taskGraphVerificationReport,
+        status: 'failed', reasonCode: 'criterion_not_met',
+        criteria: [{ criterionId: 'candidate-location', status: 'failed', reasonCode: 'criterion_not_met' }],
+      } },
+    }, analyst])
+    const { GET } = await import('./route')
+    const response = await GET(request() as never, params)
+    expect(response.status).toBe(200)
+    const body = await response.json()
+    expect(parseFinalTaskGraphSourceDetailResponse(body)).toMatchObject({ verificationSummaryVersion: 2, verification: {
+      status: 'failed', checks: [{ kind: 'candidate_location_in', status: 'failed', displayReason: 'criterion_unmet' }],
+    } })
+    expect(JSON.stringify(body)).not.toMatch(/criterion_not_met|candidate-location|dublin/)
+  })
+
+  it('keeps location verification unavailable when the exact selected report no longer matches', async () => {
+    const fixture = locationSourceFixture()
+    useLocationSources(fixture)
+    const [root, scout, analyst] = fixture.taskRows
+    mocks.taskFindMany.mockResolvedValueOnce([root, { ...scout, result: { ...scout.result,
+      taskGraphVerificationReport: { ...scout.result.taskGraphVerificationReport,
+        criteria: [{ criterionId: 'superseded-criterion', status: 'passed', reasonCode: 'criteria_met' }] },
+    } }, analyst])
+    const { GET } = await import('./route')
+    const response = await GET(request() as never, params)
+    expect(response.status).toBe(200)
+    const body = await response.json()
+    expect(body.task.verification).toEqual({ status: 'unavailable' })
+    expect(body.task).not.toHaveProperty('verificationSummaryVersion')
+    expect(parseFinalTaskGraphSourceDetailResponse(body)).toEqual(body.task)
+  })
+
+  it.each(['foreign owner', 'stale revision', 'wrong role', 'noncanonical location'] as const)(
+    'fails closed for a v2 source with %s', async issue => {
+      const fixture = locationSourceFixture()
+      useLocationSources(fixture)
+      const scout = fixture.graph.content.nodes[0]
+      if (issue === 'foreign owner') mocks.sessionFindFirst.mockResolvedValueOnce(null)
+      if (issue === 'stale revision') mocks.graphFindMany.mockResolvedValueOnce([{ ...fixture.graph, revision: 3 }])
+      if (issue === 'wrong role') scout.verification.role = 'analyst'
+      if (issue === 'noncanonical location') scout.verification.criteria[0]!.check = { kind: 'candidate_location_in', locations: ['Dublin'] }
+      const { GET } = await import('./route')
+      const response = await GET(request() as never, params)
+      expect(response.status).toBe(404)
+      expect(await response.json()).toMatchObject({ error: { code: 'task_graph_source_unavailable' } })
+      if (issue !== 'stale revision') expect(mocks.taskFindMany).not.toHaveBeenCalled()
+    },
+  )
 
   it('returns an immutable Viewer reference only for the exact V3 Writer proof and owner-scoped version row', async () => {
     const artifactRef = { artifactId: 'artifact_1', version: 2, contentHash: `sha256:${'a'.repeat(64)}`, sourceDigest: `sha256:${'b'.repeat(64)}` }

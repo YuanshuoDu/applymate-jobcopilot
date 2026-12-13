@@ -6214,17 +6214,25 @@ function scoutHistoryRecoveryTraceDiagnostic(worker: ProcessFixtureChild): Recor
   try {
     const source = record(JSON.parse(line.slice(prefix.length)) as unknown)
     const dispatch = record(source?.dispatch)
+    const operations = record(source?.scoutRestartOperations)
+    const operationKeys = ["scanCallCount", "lastScanEntered", "lastScanReturned", "lastScanPhase",
+      "lastScanTargetRecovered", "scanHorizonComparable", "claimLookupCount",
+      "claimCallCount", "lastClaimPhase", "lastClaimOutcome",
+      "executeCallCount", "lastExecutePhase"]
+    const exactOperations = !!operations && Object.keys(operations).length === operationKeys.length
+      && operationKeys.every(key => Object.hasOwn(operations, key))
     const expectedKeys = ["scanCount", "candidateNotSeenScanCount", "candidateSeenScanCount",
       "maxRecoveryPageCount", "maxFirstPageCandidateCount", "singleFullPageScanCount", "pagesTruncatedScanCount", "targetSeen",
       "firstTargetSeenRejectionStage", "waitProjectionDisposition", "waitProjectionStage", "childWaitResumable",
-      "waitRegistrationFound", "waitRegistrationRejected", "blockingExternalCall", "dispatch", "malformedTrace"]
+      "waitRegistrationFound", "waitRegistrationRejected", "blockingExternalCall", "dispatch", "malformedTrace",
+      "scoutRestartOperations"]
     const exact = !!source && Object.keys(source).length === expectedKeys.length
       && expectedKeys.every(key => Object.hasOwn(source, key))
     const projectedDispatch = dispatch && Object.keys(dispatch).length === SUCCESSIVE_RECOVERY_DISPATCH_FIELDS.length
       && SUCCESSIVE_RECOVERY_DISPATCH_FIELDS.every(key => Object.hasOwn(dispatch, key))
       ? Object.fromEntries(SUCCESSIVE_RECOVERY_DISPATCH_FIELDS.map(key =>
         [key, typeof dispatch[key] === "boolean" ? dispatch[key] : null])) : null
-    if (!exact || source!.dispatch !== null && projectedDispatch === null) return { available: false }
+    if (!exact || !exactOperations || source!.dispatch !== null && projectedDispatch === null) return { available: false }
     const nullableEnum = (value: unknown, allowed: ReadonlySet<string>) => value === null
       ? null : diagnosticEnum(value, allowed) ?? "other"
     const nullableBoolean = (value: unknown) => typeof value === "boolean" ? value : null
@@ -6247,6 +6255,26 @@ function scoutHistoryRecoveryTraceDiagnostic(worker: ProcessFixtureChild): Recor
       blockingExternalCall: nullableBoolean(source!.blockingExternalCall),
       dispatch: projectedDispatch,
       malformedTrace: source!.malformedTrace === true,
+      scoutRestartOperations: {
+        scanCallCount: diagnosticBoundedCount(operations!.scanCallCount),
+        scanHorizonComparable: nullableBoolean(operations!.scanHorizonComparable),
+        claimLookupCount: diagnosticBoundedCount(operations!.claimLookupCount),
+        lastScanEntered: nullableBoolean(operations!.lastScanEntered),
+        lastScanReturned: nullableBoolean(operations!.lastScanReturned),
+        lastScanPhase: diagnosticEnum(operations!.lastScanPhase,
+          new Set(["not_started", "entered", "returned", "rejected"])) ?? "other",
+        lastScanTargetRecovered: nullableBoolean(operations!.lastScanTargetRecovered),
+        claimCallCount: diagnosticBoundedCount(operations!.claimCallCount),
+        lastClaimPhase: diagnosticEnum(operations!.lastClaimPhase,
+          new Set(["not_started", "lookup_entered", "lookup_returned", "lookup_rejected",
+            "store_claim_entered", "store_claim_returned", "store_claim_rejected"])) ?? "other",
+        lastClaimOutcome: diagnosticEnum(operations!.lastClaimOutcome,
+          new Set(["none", "task_present", "task_absent", "empty", "target_attempt_two",
+            "target_other_attempt", "other"])) ?? "other",
+        executeCallCount: diagnosticBoundedCount(operations!.executeCallCount),
+        lastExecutePhase: diagnosticEnum(operations!.lastExecutePhase,
+          new Set(["not_started", "entered", "returned", "rejected"])) ?? "other",
+      },
     }
   } catch {
     return { available: false }
@@ -7097,7 +7125,7 @@ async function waitForScoutHistoryResumeLine(
     }
     await new Promise(resolve => setTimeout(resolve, 20))
   }
-  throw new Error("Timed out waiting for Scout history resume marker; " + processFixtureDiagnostics(child))
+  throw new Error("Timed out waiting for P3_DISCOVERY_SCOUT_HISTORY_RESUMED marker; " + processFixtureDiagnostics(child))
 }
 
 async function correctionWriterReceiptTimeoutDiagnostics(input: {
@@ -9229,23 +9257,58 @@ describe("persisted TaskGraph wait scope", () => {
 
 describe("compact TaskGraph wait failure diagnostics", () => {
   it("projects bounded recovery scan page counts without task identities", () => {
-    const worker = { output: [`P3_DISCOVERY_SCOUT_RECOVERY_TRACE ${JSON.stringify({
+    const trace = {
       scanCount: 310, candidateNotSeenScanCount: 310, candidateSeenScanCount: 0,
       maxRecoveryPageCount: 1, maxFirstPageCandidateCount: 50, singleFullPageScanCount: 310,
       pagesTruncatedScanCount: 0, targetSeen: false, firstTargetSeenRejectionStage: null,
       waitProjectionDisposition: "skipped", waitProjectionStage: null, childWaitResumable: null,
       waitRegistrationFound: null, waitRegistrationRejected: null, blockingExternalCall: null,
       dispatch: null, malformedTrace: false,
-    })}`] } as ProcessFixtureChild
+      scoutRestartOperations: {
+        scanCallCount: 310, lastScanEntered: true, lastScanReturned: true, lastScanPhase: "returned",
+        lastScanTargetRecovered: false, scanHorizonComparable: false,
+        claimLookupCount: 0, claimCallCount: 0, lastClaimPhase: "not_started",
+        lastClaimOutcome: "none", executeCallCount: 0, lastExecutePhase: "not_started",
+      },
+    }
+    const worker = { output: [`P3_DISCOVERY_SCOUT_RECOVERY_TRACE ${JSON.stringify(trace)}`] } as ProcessFixtureChild
 
     const projected = scoutHistoryRecoveryTraceDiagnostic(worker)
     expect(projected).toMatchObject({
       available: true, scanCount: 310, candidateNotSeenScanCount: 310, candidateSeenScanCount: 0,
       maxRecoveryPageCount: 1, maxFirstPageCandidateCount: 50, singleFullPageScanCount: 310,
       pagesTruncatedScanCount: 0, targetSeen: false,
+      scoutRestartOperations: {
+        scanCallCount: 310, lastScanEntered: true, lastScanReturned: true, lastScanPhase: "returned",
+        lastScanTargetRecovered: false, scanHorizonComparable: false,
+        claimLookupCount: 0, claimCallCount: 0, lastClaimPhase: "not_started",
+        lastClaimOutcome: "none", executeCallCount: 0, lastExecutePhase: "not_started",
+      },
     })
+    const extra = structuredClone(trace) as RecordValue
+    extra.scoutRestartOperations = { ...record(extra.scoutRestartOperations), privateId: "private-value" }
+    expect(scoutHistoryRecoveryTraceDiagnostic({ output: [
+      `P3_DISCOVERY_SCOUT_RECOVERY_TRACE ${JSON.stringify(extra)}`,
+    ] } as ProcessFixtureChild)).toEqual({ available: false })
     expect(JSON.stringify(projected)).not.toContain("taskId")
     expect(JSON.stringify(projected)).not.toContain("sessionId")
+    const inFlight = structuredClone(trace) as RecordValue
+    inFlight.scoutRestartOperations = {
+      ...record(inFlight.scoutRestartOperations), lastScanReturned: false, lastScanPhase: "entered",
+    }
+    const inFlightWorker = { output: [
+      "P3_DISCOVERY_SCOUT_RECOVERY_TRACE " + JSON.stringify(inFlight),
+    ] } as ProcessFixtureChild
+    expect(scoutHistoryRecoveryTraceDiagnostic(inFlightWorker)).toMatchObject({
+      scoutRestartOperations: { lastScanEntered: true, lastScanReturned: false, lastScanPhase: "entered" },
+    })
+  })
+
+  it("classifies the Scout history waiter timeout by its fixed marker", () => {
+    expect(processLineWaitFailureKind(
+      new Error("Timed out waiting for P3_DISCOVERY_SCOUT_HISTORY_RESUMED marker; bounded diagnostics"),
+      "P3_DISCOVERY_SCOUT_HISTORY_RESUMED ",
+    )).toBe("timeout")
   })
 
   it("projects Scout resume failures through a closed stage and category allowlist", () => {
@@ -32547,8 +32610,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     const finalResponse = record(JSON.parse(completion.rows[0]?.finalResponse ?? "null"))
     expect(finalResponse).toMatchObject({ schemaVersion: "agent-harness.v2.final", completed: true, terminalReason: "goal_satisfied" })
     expect(finalResponse?.response).toContain("Search results: 1 unique job reported")
-    const persistedRepair = await pool!.query<{ status: string; result: unknown }>(
-      `SELECT task."status", task."result" FROM "sub_agent_tasks" AS task
+    const persistedRepair = await pool!.query<{ status: string; attemptCount: number; result: unknown }>(
+      `SELECT task."status", task."attemptCount", task."result" FROM "sub_agent_tasks" AS task
        JOIN "agent_sessions" AS session ON session."id" = task."sessionId"
        JOIN "agent_turns" AS turn ON turn."id" = task."turnId" AND turn."sessionId" = task."sessionId"
        WHERE task."id" = $1 AND task."sessionId" = $2 AND task."turnId" = $3
@@ -32567,5 +32630,26 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       repairNodeKey: "scout-repair", repairTaskId: repairTask, verifierVersion: TASK_GRAPH_VERIFIER_VERSION,
       evidenceDigest: repairReport?.evidenceDigest,
     })
+    // This repair uses jobs.search, which does not emit a jobs.discover sidecar.
+    expect(repairResult).not.toHaveProperty("discoveryAttempt")
+
+    const graphScope = { userId: value.userId, sessionId: value.sessionId, turnId: value.turnId,
+      rootTaskId, parentTaskId: rootTaskId }
+    const current = currentTaskGraph(await loadTaskGraph(pool!, graphScope, false))
+    expect(current.nodes.map(node => node.key)).toEqual(["scout", "scout-repair"])
+    expect(current.nodes[0]).toMatchObject({ taskId: initialTaskId, status: "failed" })
+    const currentRepair = current.nodes[1]!
+    expect(currentRepair).toMatchObject({
+      taskId: repairTask, status: "completed",
+      repairOf: { graphRootTaskId: rootTaskId, nodeKey: "scout", taskId: initialTaskId, criterionIds: ["candidate-count"] },
+      verificationReport: { status: "passed", reasonCode: "criteria_met", evidenceDigest: repairReport?.evidenceDigest },
+      repairReceipt: { graphRootTaskId: rootTaskId, targetNodeKey: "scout", targetTaskId: initialTaskId,
+        criterionIds: ["candidate-count"], repairNodeKey: "scout-repair", repairTaskId: repairTask,
+        verifierVersion: TASK_GRAPH_VERIFIER_VERSION, evidenceDigest: repairReport?.evidenceDigest },
+      resultProjection: { availability: "available", role: "scout", status: "completed", candidateCount: 1,
+        evidenceCount: 1, candidates: [{ jobId, source: "greenhouse", evidenceKinds: ["job"] }] },
+    })
+    expect(currentRepair).not.toHaveProperty("discoveryAttemptHealth")
+    expect(currentRepair).not.toHaveProperty("discoveryQueryFootprint")
   }, 120_000)
 })
