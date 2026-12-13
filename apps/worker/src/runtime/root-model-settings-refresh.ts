@@ -5,6 +5,7 @@ import { defaultAuthorization, isHarnessRoutedAdapter, modelWithUsage, type Usag
 import type { CanonicalTurnRuntimeOptions } from "./canonical-turn-runtime.js"
 import type { CanonicalTurnState } from "./canonical-turn-state.js"
 import { createHarnessModelRuntime } from "./harness-model.js"
+import { armRefreshedRootOutputFit } from "./harness-model-admission.js"
 import { isUnstartedRootSettingsDenial, modelUsageSettingsVersionInput } from "./model-usage-settings-version.js"
 import { isExactObjectiveTaskGraphIntent } from "./subagents/objective-task-graph-child-authority.js"
 import type { BudgetReservation } from "./budget.js"
@@ -118,5 +119,7 @@ export async function refreshRootModelAfterConflict(input: Readonly<{
   const next = await reload.load().catch(() => undefined)
   assertExecutionAlive(options, signal)
   if (!next) throw error
+  const { userId, sessionId, turnId, rootTaskId: taskId } = options.identity
+  armRefreshedRootOutputFit(next, { userId, sessionId, turnId, taskId, rejectedStepId: stepId })
   return next
 }
