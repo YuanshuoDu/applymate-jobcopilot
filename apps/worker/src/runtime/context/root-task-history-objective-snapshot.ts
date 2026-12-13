@@ -11,6 +11,9 @@ import {
 } from "./root-task-history-session-memory.js"
 import type { RootTaskHistorySteerEvidence } from "./root-task-history-steer-evidence.js"
 import type { ValidatedRootTaskHistoryOutcome } from "./root-task-history.js"
+import { EXPLICIT_OBJECTIVE_HISTORY_ORIGIN } from "./root-task-history-origin.js"
+import { createRootTaskHistoryObjectiveCountsPayload, readRootTaskHistoryObjectiveCounts,
+  rootTaskHistoryObjectiveCountsKey } from "./root-task-history-objective-snapshot-counts.js"
 import {
   createRootTaskHistoryObjectiveSnapshotIdentity, createRootTaskHistoryObjectiveSnapshotPayload,
   readRootTaskHistoryObjectiveSnapshotPayload, rootTaskHistoryObjectiveSnapshotKey, type RootTaskHistoryObjectiveSnapshotIdentity,
@@ -42,6 +45,8 @@ export type RootTaskHistoryObjectiveSnapshotInput = Readonly<{
   /** Built from the checkpoint claimed by this Step-context transaction. */
   acceptedInputRevision: bigint
   steerEvidence: RootTaskHistorySteerEvidence
+  /** Set only by the certified explicit Objective builder in the same owner transaction. */
+  includeCertifiedReportedCounts?: true
   /** Validated prior-session outcomes on this client. Undefined leaves cold capture retryable. */
   loadOutcomes: (client: Pick<pg.PoolClient, "query">, identity: RootTaskHistoryObjectiveSnapshotIdentity) =>
     Promise<readonly ValidatedRootTaskHistoryOutcome[] | undefined>
@@ -53,7 +58,7 @@ export type RootTaskHistoryObjectiveSnapshotResult = Readonly<{
   reused: boolean
 }>
 
-export type RootTaskHistorySearchFootprintSnapshotInput = Omit<RootTaskHistoryObjectiveSnapshotInput, "loadOutcomes"> & Readonly<{
+export type RootTaskHistorySearchFootprintSnapshotInput = Omit<RootTaskHistoryObjectiveSnapshotInput, "loadOutcomes" | "includeCertifiedReportedCounts"> & Readonly<{
   searchFootprintReadAllowed: boolean
   loadSearchFootprints: (client: Pick<pg.PoolClient, "query">) => Promise<RootTaskHistorySearchFootprintContext>
 }>
@@ -70,12 +75,17 @@ function sequence(value: unknown): string | null {
 }
 function text(value: unknown): value is string { return typeof value === "string" && value.trim().length > 0 && value.trim() === value }
 
-async function readEvent(client: Pick<pg.PoolClient, "query">, key: string): Promise<EventRow | null> {
-  const rows = await client.query<EventRow>(`SELECT "id","sessionId","turnId","taskId","sequence","type","actor","itemId",
-    "correlationId","causationId","idempotencyKey","payload" FROM "agent_events" WHERE "idempotencyKey"=$1 OR "id"=$2 FOR UPDATE`,
+async function readEventRows(client: Pick<pg.PoolClient, "query">, key: string, lock: boolean): Promise<EventRow[]> {
+  const result = await client.query<EventRow>(`SELECT "id","sessionId","turnId","taskId","sequence","type","actor","itemId",
+    "correlationId","causationId","idempotencyKey","payload" FROM "agent_events" WHERE "idempotencyKey"=$1 OR "id"=$2${lock ? " FOR UPDATE" : ""}`,
   [key, idempotencyId(key)])
-  if (rows.rows.length > 1) throw conflict()
-  return rows.rows[0] ?? null
+  return result.rows
+}
+
+async function readEvent(client: Pick<pg.PoolClient, "query">, key: string): Promise<EventRow | null> {
+  const rows = await readEventRows(client, key, true)
+  if (rows.length > 1) throw conflict()
+  return rows[0] ?? null
 }
 
 function validEvent(row: EventRow, key: string, eventType = ROOT_TASK_HISTORY_OBJECTIVE_SNAPSHOT_EVENT_TYPE): boolean {
@@ -93,16 +103,24 @@ function expectedOutbox(row: EventRow, payload: RepositoryJsonValue): AgentOutbo
     idempotencyKey: `agent-event:${row.id}`, payload: eventPayload }
 }
 
+async function matchingOutbox(client: Pick<pg.PoolClient, "query">, expected: AgentOutboxIdentity, lock: boolean): Promise<boolean> {
+  const result = await client.query<Row>(`SELECT "id","topic","aggregateId","idempotencyKey","payload" FROM "agent_outbox"
+    WHERE "idempotencyKey"=$1 OR "id"=$2${lock ? " FOR UPDATE" : ""}`, [expected.idempotencyKey, expected.id])
+  return result.rows.length === 1 && matchesAgentOutboxIdentity(result.rows[0], expected)
+}
+
 async function verifyOutbox(client: Pick<pg.PoolClient, "query">, expected: AgentOutboxIdentity): Promise<void> {
-  const rows = await client.query<Row>(`SELECT "id","topic","aggregateId","idempotencyKey","payload" FROM "agent_outbox"
-    WHERE "idempotencyKey"=$1 OR "id"=$2 FOR UPDATE`, [expected.idempotencyKey, expected.id])
-  if (rows.rows.length !== 1 || !matchesAgentOutboxIdentity(rows.rows[0], expected)) throw conflict()
+  if (!await matchingOutbox(client, expected, true)) throw conflict()
+}
+
+async function hasOutbox(client: Pick<pg.PoolClient, "query">, key: string, lock: boolean): Promise<boolean> {
+  const id = idempotencyId(key), rows = await client.query<Row>(`SELECT "id" FROM "agent_outbox"
+    WHERE "idempotencyKey"=$1 OR "id"=$2${lock ? " FOR UPDATE" : ""}`, [`agent-event:${id}`, `agent-outbox-${id}`])
+  return rows.rows.length > 0
 }
 
 async function assertNoOrphanOutbox(client: Pick<pg.PoolClient, "query">, key: string): Promise<void> {
-  const id = idempotencyId(key), rows = await client.query<Row>(`SELECT "id" FROM "agent_outbox"
-    WHERE "idempotencyKey"=$1 OR "id"=$2 FOR UPDATE`, [`agent-event:${id}`, `agent-outbox-${id}`])
-  if (rows.rows.length) throw conflict()
+  if (await hasOutbox(client, key, true)) throw conflict()
 }
 
 async function assertRetainedOwner(client: Pick<pg.PoolClient, "query">, row: EventRow,
@@ -139,19 +157,47 @@ async function appendEvent(client: Pick<pg.PoolClient, "query">, input: Pick<Roo
   return event
 }
 
+function countEventMatchesBase(row: EventRow, key: string, base: EventRow): boolean {
+  return validEvent(row, key) && row.sessionId === base.sessionId && row.turnId === base.turnId && row.taskId === base.taskId
+    && BigInt(sequence(row.sequence)!) === BigInt(sequence(base.sequence)!) + 1n
+}
+
+async function replayReportedCounts(client: Pick<pg.PoolClient, "query">, base: EventRow, outcomes: readonly ValidatedRootTaskHistoryOutcome[]) {
+  // The event and outbox identity are immutable. Published status may change independently.
+  const key = rootTaskHistoryObjectiveCountsKey(base.id), rows = await readEventRows(client, key, false)
+  const row = rows.length === 1 ? rows[0] : undefined
+  if (!row || !countEventMatchesBase(row, key, base)) return outcomes
+  const counts = readRootTaskHistoryObjectiveCounts(base, outcomes, row.payload)
+  return counts && await matchingOutbox(client, expectedOutbox(row, counts.payload), false) ? counts.attach() : outcomes
+}
+
+async function captureReportedCounts(input: RootTaskHistoryObjectiveSnapshotInput, base: EventRow,
+  outcomes: readonly ValidatedRootTaskHistoryOutcome[], captured: readonly ValidatedRootTaskHistoryOutcome[]) {
+  const payload = createRootTaskHistoryObjectiveCountsPayload(base, outcomes, captured)
+  if (!payload) return outcomes
+  const key = rootTaskHistoryObjectiveCountsKey(base.id)
+  if ((await readEventRows(input.client, key, false)).length || await hasOutbox(input.client, key, false)) return outcomes
+  const counts = readRootTaskHistoryObjectiveCounts(base, outcomes, payload)
+  if (!counts) return outcomes
+  const row = await appendEvent(input.client, input, key, counts.payload)
+  if (!countEventMatchesBase(row, key, base)) throw conflict()
+  return counts.attach()
+}
+
 /** Persists or replays a per-objective snapshot on the caller's owner-fenced transaction client. */
 export async function withRootTaskHistoryObjectiveSnapshot(
   input: RootTaskHistoryObjectiveSnapshotInput,
 ): Promise<RootTaskHistoryObjectiveSnapshotResult | undefined> {
   const identity = createRootTaskHistoryObjectiveSnapshotIdentity(input)
   if (!identity) return undefined
+  const includeCounts = input.includeCertifiedReportedCounts === true && identity.canonicalOrigin === EXPLICIT_OBJECTIVE_HISTORY_ORIGIN
   const key = rootTaskHistoryObjectiveSnapshotKey(identity), prior = await readEvent(input.client, key)
   if (prior) {
     await assertRetainedOwner(input.client, prior, input)
     const outcomes = readRootTaskHistoryObjectiveSnapshotPayload(prior.payload, identity)
     if (!validEvent(prior, key) || !outcomes) throw conflict()
     await verifyOutbox(input.client, expectedOutbox(prior, toRepositoryJson(prior.payload)))
-    return { outcomes, reused: true }
+    return { outcomes: includeCounts ? await replayReportedCounts(input.client, prior, outcomes) : outcomes, reused: true }
   }
   await assertNoOrphanOutbox(input.client, key)
   const captured = await input.loadOutcomes(input.client, Object.freeze(identity))
@@ -161,7 +207,7 @@ export async function withRootTaskHistoryObjectiveSnapshot(
   const event = await appendEvent(input.client, input, key, payload)
   const outcomes = readRootTaskHistoryObjectiveSnapshotPayload(payload, identity)
   if (!validEvent(event, key) || !outcomes) throw conflict()
-  return { outcomes, reused: false }
+  return { outcomes: includeCounts ? await captureReportedCounts(input, event, outcomes, captured) : outcomes, reused: false }
 }
 
 /** Persists or replays the independently authorized searchFootprints channel under its own event key. */
