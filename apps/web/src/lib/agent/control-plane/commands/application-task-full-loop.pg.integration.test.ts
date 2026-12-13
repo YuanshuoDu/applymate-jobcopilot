@@ -5720,7 +5720,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
               return { applicationTaskId: proof.durable.task.id, fillTurnId: proof.durable.fillTurnId,
                 applicationStatus: proof.durable.task.status, checkpoint: proof.durable.task.checkpoint,
                 fillTurnStatus: proof.durable.turn.status, jobStatus: proof.durable.job.status,
-                jobWorkflowState: proof.durable.job.workflowState, fillAttemptOrdinal: fillers[0].attemptCount,
+                jobWorkflowState: proof.durable.job.workflowState, expectedFillAttemptCount: recorded.attemptCount,
+                fillAttemptOrdinal: fillers[0].attemptCount,
                 fillBrowserStartCount: 1 as const,
                 submitAttemptCount, resultReceiptCount: proof.durable.result.count,
                 executionSettlementCount: proof.durable.execution.settledCount }
@@ -5778,6 +5779,15 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       expect(completedReportSlots).toHaveLength(8)
       expect(completedReportSlots.every(slot => slot && Object.keys(slot).sort().join(",") ===
         "applicationStatus,job,ordinal,retirementReason,reviewStatus,reviewTurnId,submissionEvidence,tailoringStatus")).toBe(true)
+      for (const { ordinal, jobId } of candidates) {
+        const slot = completedReportSlots[ordinal - 1]
+        const ownedJob = ownedJobLabelById.get(jobId)
+        if (!slot || !ownedJob) throw new Error("Objective completed report omitted an owned Job slot")
+        expect(slot.ordinal).toBe(ordinal)
+        expect(jsonRecord(slot.job)).toEqual({ company: ownedJob.company, role: ownedJob.role })
+        const proof = completedProofByOrdinal.get(ordinal)
+        if (proof) expect(proof.durable.job.id).toBe(ownedJob.id)
+      }
       for (const ordinal of currentOrdinals) {
         const proof = completedProofByOrdinal.get(ordinal), slot = completedReportSlots[ordinal - 1]
         if (!proof || !slot) throw new Error("Objective completed report omitted a submitted slot")
@@ -6043,6 +6053,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         { nodeKey: "analyst-greenhouse-a", role: "analyst" as const, toolNames: ["jobs.get", "jobs.get"] as const },
       ] as const
       const selectedReceiptSources = receiptSources.map(source => ({ ...source, sourceKey: sourceKeyForNodeKey(source.nodeKey) }))
+      const preReceiptStats = await requestFixtureStats()
       const receiptReads = await Promise.all(selectedReceiptSources.map(source =>
         readSourceToolReceipts(postWaveOwnerToken, source.sourceKey, graphRow.revision)))
       const receiptEvidenceBySource = new Map<string, ReturnType<typeof parseObjectiveSourceToolReceiptEvidence>>()
@@ -6087,6 +6098,9 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         expect(await jsonResponse(staleResponse)).not.toHaveProperty("toolReceiptEvidence")
       }
       const postReceiptStats = await requestFixtureStats()
+      expect(postReceiptStats.requests.length).toBe(preReceiptStats.requests.length)
+      expect(postReceiptStats.blocked.length).toBe(preReceiptStats.blocked.length)
+      expect(postReceiptStats.reviewedGetCount).toBe(preReceiptStats.reviewedGetCount)
       expect(postReceiptStats.objectiveGetCounts).toEqual(postEvidenceStats.objectiveGetCounts)
       expect(postReceiptStats.objectiveSubmitReceipts).toEqual(postEvidenceStats.objectiveSubmitReceipts)
       expect(postReceiptStats.submitCount).toBe(postEvidenceStats.submitCount)

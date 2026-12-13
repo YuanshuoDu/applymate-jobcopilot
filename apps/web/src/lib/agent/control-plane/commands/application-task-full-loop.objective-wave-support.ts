@@ -1,19 +1,16 @@
 import { waitForObjectiveProjectionWaiters } from "./application-task-full-loop.objective-restart-support"
-
 const TEST_DATABASE_URL = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci"
 const TEST_REDIS_URL = "redis://127.0.0.1:6379/15"
 const DOMAIN = "boards.greenhouse.io"
 const RATE_LIMIT_TTL_MS = 1_000
 const EXPIRY_TIMEOUT_MS = 5_000
 const POLL_INTERVAL_MS = 50
-
 type Environment = Readonly<Record<string, string | undefined>>
 type RedisCounterClient = Readonly<{
   get(key: string): Promise<string | null>
   pexpire(key: string, ttlMs: number): Promise<number>
   pttl(key: string): Promise<number>
 }>
-
 type ObjectiveWavePhaseProof = Readonly<{
   phase: "between_completed_applications"
   activeAttemptCount: 0
@@ -21,11 +18,10 @@ type ObjectiveWavePhaseProof = Readonly<{
   applications: readonly Readonly<{
     applicationTaskId: string
     fillTurnId: string
-    applicationStatus: "submitted"
-    checkpoint: "submission_verified"
+    applicationStatus: "submitted"; checkpoint: "submission_verified"
     fillTurnStatus: "completed"
-    jobStatus: "applied"
-    jobWorkflowState: "submitted"
+    jobStatus: "applied"; jobWorkflowState: "submitted"
+    expectedFillAttemptCount: number
     fillAttemptOrdinal: number
     fillBrowserStartCount: 1
     submitAttemptCount: 1
@@ -33,7 +29,6 @@ type ObjectiveWavePhaseProof = Readonly<{
     executionSettlementCount: 1
   }>[]
 }>
-
 type Input = Readonly<{
   client: RedisCounterClient
   environment: Environment
@@ -41,11 +36,9 @@ type Input = Readonly<{
   userId: string
   phaseProof: unknown
 }>
-
 type PgFixtureClient = Readonly<{
   query(sql: string, values?: unknown[]): Promise<{ rows: readonly Record<string, unknown>[] }>
 }>
-
 type ProjectionBarrierInput = Readonly<{
   client: PgFixtureClient
   environment: Environment
@@ -53,7 +46,6 @@ type ProjectionBarrierInput = Readonly<{
   userId: string
   jobId: string
 }>
-
 export type ObjectiveJobProjectionBarrier = Readonly<{
   readWaiterCount(): Promise<number>
   waitUntilBlocked(): Promise<void>
@@ -205,8 +197,8 @@ function parsePhaseProof(value: unknown): ObjectiveWavePhaseProof {
     throw new Error("objective_wave_rate_limit_phase_invalid")
   }
   const applicationKeys = ["applicationTaskId", "applicationStatus", "checkpoint", "executionSettlementCount",
-    "fillAttemptOrdinal", "fillBrowserStartCount", "fillTurnId", "fillTurnStatus", "jobStatus", "jobWorkflowState", "resultReceiptCount",
-    "submitAttemptCount"]
+    "expectedFillAttemptCount", "fillAttemptOrdinal", "fillBrowserStartCount", "fillTurnId", "fillTurnStatus", "jobStatus",
+    "jobWorkflowState", "resultReceiptCount", "submitAttemptCount"]
   const taskIds = new Set<string>(), turnIds = new Set<string>()
   for (const application of value.applications) {
     if (!isRecord(application) || !exactKeys(application, applicationKeys)
@@ -214,11 +206,19 @@ function parsePhaseProof(value: unknown): ObjectiveWavePhaseProof {
       || taskIds.has(application.applicationTaskId) || turnIds.has(application.fillTurnId)
       || application.applicationStatus !== "submitted" || application.checkpoint !== "submission_verified"
       || application.fillTurnStatus !== "completed" || application.jobStatus !== "applied"
-      || application.jobWorkflowState !== "submitted" || !Number.isSafeInteger(application.fillAttemptOrdinal)
-      || Number(application.fillAttemptOrdinal) < 1 || application.fillBrowserStartCount !== 1
+      || application.jobWorkflowState !== "submitted"
       || application.submitAttemptCount !== 1 || application.resultReceiptCount !== 1
       || application.executionSettlementCount !== 1) {
       throw new Error("objective_wave_rate_limit_phase_invalid")
+    }
+    const expectedAttempt = application.expectedFillAttemptCount
+    const observedAttempt = application.fillAttemptOrdinal
+    if (typeof expectedAttempt !== "number" || !Number.isSafeInteger(expectedAttempt) || expectedAttempt < 1) {
+      throw new Error("objective_wave_rate_limit_phase_invalid: expected_filler_attempt_invalid")
+    }
+    if (typeof observedAttempt !== "number" || !Number.isSafeInteger(observedAttempt) || observedAttempt < 1
+      || observedAttempt !== expectedAttempt || application.fillBrowserStartCount !== 1) {
+      throw new Error("objective_wave_rate_limit_phase_invalid: filler_attempt_mismatch")
     }
     taskIds.add(application.applicationTaskId)
     turnIds.add(application.fillTurnId)
