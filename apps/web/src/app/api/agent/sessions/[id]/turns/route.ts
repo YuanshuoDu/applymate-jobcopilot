@@ -57,15 +57,12 @@ function objectRow(value: unknown): Record<string, unknown> | null {
 }
 
 async function sourceChangeRecoveryReason(input: {
-  userId: string; sessionId: string; activeTurn: Promise<{ id: string } | null>
+  userId: string; sessionId: string; activeTurn: { id: string } | null
 }): Promise<typeof SOURCE_CHANGE_RECOVERY_REASON | null> {
-  const [execution, activeTurn] = await Promise.all([
-    db.agentExecution.findFirst({
-      where: { userId: input.userId, sessionId: input.sessionId },
-      select: { id: true, status: true, error: true, state: true, attemptCount: true },
-    }),
-    input.activeTurn,
-  ])
+  const execution = await db.agentExecution.findFirst({
+    where: { userId: input.userId, sessionId: input.sessionId },
+    select: { id: true, status: true, error: true, state: true, attemptCount: true },
+  })
   if (!execution || execution.status !== "failed" || execution.error !== SOURCE_CHANGE_RECOVERY_REASON) return null
 
   const marker = objectRow(objectRow(execution.state)?.scheduledTaskGraphSourceChangeTerminal)
@@ -92,7 +89,7 @@ async function sourceChangeRecoveryReason(input: {
       orderBy: [{ createdAt: "desc" }, { id: "desc" }], select: { id: true },
     }),
   ])
-  if (!root || newestTurn?.id !== turn.id || activeTurn && activeTurn.id !== turn.id) return null
+  if (!root || newestTurn?.id !== turn.id || input.activeTurn && input.activeTurn.id !== turn.id) return null
 
   const owner = {
     userId: input.userId, sessionId: input.sessionId, turnId: turn.id, rootTaskId: root.id,
@@ -104,14 +101,13 @@ async function sourceChangeRecoveryReason(input: {
 }
 
 async function materialDriftRecoveryReason(input: {
-  userId: string; sessionId: string; activeTurn: Promise<{ id: string } | null>
+  userId: string; sessionId: string; activeTurn: { id: string } | null
 }) {
-  const [execution, activeTurn, newestTurn] = await Promise.all([
+  const [execution, newestTurn] = await Promise.all([
     db.agentExecution.findFirst({
       where: { userId: input.userId, sessionId: input.sessionId },
       select: { id: true, userId: true, sessionId: true, status: true, error: true, state: true, attemptCount: true },
     }),
-    input.activeTurn,
     db.agentTurn.findFirst({
       where: { userId: input.userId, sessionId: input.sessionId },
       orderBy: [{ createdAt: "desc" }, { id: "desc" }],
@@ -140,7 +136,7 @@ async function materialDriftRecoveryReason(input: {
     }),
   ])
   return scheduledMaterialDriftRecoveryReason({ userId: input.userId, sessionId: input.sessionId,
-    activeTurnId: activeTurn?.id ?? null, newestTurnId: newestTurn.id, turn: newestTurn, root, gate, execution })
+    activeTurnId: input.activeTurn?.id ?? null, newestTurnId: newestTurn.id, turn: newestTurn, root, gate, execution })
 }
 
 export async function GET(request: NextRequest, context: RouteContext) {
@@ -153,25 +149,30 @@ export async function GET(request: NextRequest, context: RouteContext) {
   const session = await db.agentSession.findFirst({ where: { id: sessionId, userId: auth.userId }, select: { id: true } })
   if (!session) return sessionNotFound()
 
-  const activeTurnQuery = db.agentTurn.findFirst({
-    where: { sessionId, userId: auth.userId, status: { in: [...ACTIVE_STATUSES] } },
-    orderBy: { createdAt: "asc" }, select: TURN_SELECT,
-  })
-  const [rows, activeTurn, queuedInputCount, sourceChangeReason, materialDriftReason] = await Promise.all([
+  const [rows, activeTurn, queuedInputCount] = await Promise.all([
     db.agentTurn.findMany({
       where: { sessionId, userId: auth.userId, ...afterCursor(page.cursor) },
       orderBy: [{ createdAt: "asc" }, { id: "asc" }],
       take: page.limit + 1,
       select: TURN_SELECT,
     }),
-    activeTurnQuery,
+    db.agentTurn.findFirst({
+      where: { sessionId, userId: auth.userId, status: { in: [...ACTIVE_STATUSES] } },
+      orderBy: { createdAt: "asc" }, select: TURN_SELECT,
+    }),
     db.agentInput.count({ where: { sessionId, userId: auth.userId, status: "accepted", delivery: "follow_up" } }),
-    sourceChangeRecoveryReason({ userId: auth.userId, sessionId, activeTurn: activeTurnQuery }),
-    materialDriftRecoveryReason({ userId: auth.userId, sessionId, activeTurn: activeTurnQuery }),
+  ])
+  const optionalReasons = await Promise.allSettled([
+    sourceChangeRecoveryReason({ userId: auth.userId, sessionId, activeTurn: activeTurn as TurnQueryRow | null }),
+    materialDriftRecoveryReason({ userId: auth.userId, sessionId, activeTurn: activeTurn as TurnQueryRow | null }),
   ])
   const result = pageResult(rows as TurnQueryRow[], page, "turns", sessionId)
   const activeProjection = activeTurnProjection(activeTurn as TurnQueryRow | null)
-  const scheduledPipelineRecoveryReason = sourceChangeReason && materialDriftReason ? null
+  const sourceChangeReason = optionalReasons[0].status === "fulfilled" ? optionalReasons[0].value : null
+  const materialDriftReason = optionalReasons[1].status === "fulfilled" ? optionalReasons[1].value : null
+  const optionalReasonUnavailable = optionalReasons.some(result => result.status === "rejected")
+  const scheduledPipelineRecoveryReason = optionalReasonUnavailable || sourceChangeReason && materialDriftReason
+    ? null
     : sourceChangeReason ?? materialDriftReason
   return ok({
     schemaVersion,

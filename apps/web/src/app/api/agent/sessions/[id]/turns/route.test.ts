@@ -109,6 +109,28 @@ function configureMaterialDriftRecovery(options: {
   })
 }
 
+function configureBothRecoveryReasons(failReason?: "source" | "material") {
+  configureMaterialDriftRecovery()
+  const sourceExecution = {
+    id: "execution_1", status: "failed", error: "scheduled_pipeline_source_changed", attemptCount: 5,
+    state: sourceChangeState(),
+  }
+  const materialExecution = {
+    id: "execution_1", userId: "user_1", sessionId: "session_1", status: "failed",
+    error: "scheduled_prepare_material_source_changed", attemptCount: 5, state: materialDriftState(),
+  }
+  mocks.executionFindFirst.mockReset()
+  if (failReason === "source") {
+    mocks.executionFindFirst.mockRejectedValueOnce(new Error("optional source read unavailable"))
+      .mockResolvedValueOnce(materialExecution)
+  } else if (failReason === "material") {
+    mocks.executionFindFirst.mockResolvedValueOnce(sourceExecution)
+      .mockRejectedValueOnce(new Error("optional material read unavailable"))
+  } else {
+    mocks.executionFindFirst.mockResolvedValueOnce(sourceExecution).mockResolvedValueOnce(materialExecution)
+  }
+}
+
 function configureSourceChangeRecovery(options: {
   turnStatus?: string
   latestTurnId?: string
@@ -304,6 +326,40 @@ describe("agent turns query API", () => {
         rootTaskId: "root_1", parentTaskId: "root_1", depth: 1, role: "prepare", taskType: "scheduled_taskgraph_gate",
         status: { in: ["failed", "interrupted"] }, session: { userId: "user_1" } }),
     }))
+  })
+
+  it.each(["source", "material"] as const)(
+    "keeps the turns response available and hides both reasons when the optional %s read fails",
+    async failedReason => {
+      configureBothRecoveryReasons(failedReason)
+      const { GET } = await import("./route")
+      const response = await GET(request() as never, params)
+      const body = await response.json()
+
+      expect(response.status).toBe(200)
+      expect(body.turns).toHaveLength(1)
+      expect(body.projection.scheduledPipelineRecoveryReason).toBeNull()
+      expect(mocks.executionFindFirst).toHaveBeenCalledTimes(2)
+    },
+  )
+
+  it("hides the reason when both distinct optional recovery predicates match", async () => {
+    configureBothRecoveryReasons()
+    const { GET } = await import("./route")
+    const response = await GET(request() as never, params)
+    const body = await response.json()
+
+    expect(response.status).toBe(200)
+    expect(body.projection.scheduledPipelineRecoveryReason).toBeNull()
+    expect(mocks.executionFindFirst).toHaveBeenCalledTimes(2)
+  })
+
+  it("still exposes required turns read failures instead of suppressing them as optional", async () => {
+    mocks.turnFindMany.mockRejectedValueOnce(new Error("required turns read failed"))
+    const { GET } = await import("./route")
+
+    await expect(GET(request() as never, params)).rejects.toThrow("required turns read failed")
+    expect(mocks.executionFindFirst).not.toHaveBeenCalled()
   })
 
   it("hides material markers when persisted lineage or current attempts do not match", async () => {
