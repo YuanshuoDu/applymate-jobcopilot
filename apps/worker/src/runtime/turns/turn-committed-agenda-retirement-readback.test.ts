@@ -2,6 +2,7 @@ import type pg from "pg"
 import { describe, expect, it, vi } from "vitest"
 import type { ExecutionOwnerFence } from "../execution-owner.js"
 import * as supersession from "./turn-committed-agenda-supersession.js"
+import type { AgendaPredecessor } from "./turn-committed-agenda-supersession.js"
 import { readCommittedAgendaRetirementAfterLostAck } from "./turn-committed-agenda-retirement-readback.js"
 import type { PreAgendaStepResume } from "./turn-committed-agenda-resume.js"
 
@@ -19,7 +20,7 @@ const retiredRow = { id: step.id, taskId: owner.rootTaskId, ordinal: step.ordina
   completedAt: new Date("2026-12-01T00:00:01Z"), inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0,
   providerResponseId: null, providerConversationId: null }
 
-function closure(overrides: Record<string, unknown> = {}) {
+function closure(overrides: Partial<AgendaPredecessor> = {}): AgendaPredecessor {
   return { agendaId: agenda.eventId, closeId: retirement.eventId, agendaSequence: agenda.sequence, closedSequence: 12n,
     receipt: agenda.receiptJson, steer, ...overrides }
 }
