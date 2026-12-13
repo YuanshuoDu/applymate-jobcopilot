@@ -130,8 +130,7 @@ export async function createCanonicalTurnRuntime(pool: pg.Pool, options: Canonic
     const selectedJobRootMode = selectedJobMode || Boolean(selectedJobBatch)
     let acceptedGraphWitness: Extract<Awaited<ReturnType<typeof selectedJobArtifactCompletionGateWithWitness>>, { ok: true }>['witness'] | undefined
     const nativeVerification = createCanonicalNativeVerificationRuntime({
-      pool, factory: options.nativeVerificationFactory, coordination: turnCoordination, durableWaitPort,
-      enabled: taskGraphPlanningEnabled,
+      pool, factory: options.nativeVerificationFactory, coordination: turnCoordination, durableWaitPort, enabled: taskGraphPlanningEnabled,
     })
     const nativeRootContext = await loadNativeVerificationRootContext({ state, selectedJobMode: selectedJobRootMode, taskGraphPlanningEnabled, nativeVerification, refreshTaskGraph: turnCoordination.refresh })
     const selectedJobCompletion = selectedJobMode ? createCanonicalSelectedJobCompletion({
@@ -210,8 +209,7 @@ export async function createCanonicalTurnRuntime(pool: pg.Pool, options: Canonic
       certifiedObjectiveSnapshot,
       crossSessionRootTaskHistoryEnabled: crossSessionRootTaskHistoryEnabled && taskGraphPlanningEnabled && !selectedJobRootMode,
       objectiveHistoryIndexEnabled: productionFlags?.objectiveHistoryIndexEnabled === true && taskGraphPlanningEnabled && !selectedJobRootMode,
-      taskGraphPlanningReader,
-      selectedJobMemories: state.selectedJobMemories, selectedJobId: selectedJobPreparation?.jobId,
+      taskGraphPlanningReader, selectedJobMemories: state.selectedJobMemories, selectedJobId: selectedJobPreparation?.jobId,
     })
     const actorRole = (record(state.toolPolicySnapshot).role as PolicyRole | undefined) ?? "orchestrator"
     let webOwnsExecution = false
