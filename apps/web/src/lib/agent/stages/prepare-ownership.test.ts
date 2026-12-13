@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 const mocks = vi.hoisted(() => ({
   transaction: vi.fn(),
   taskUpdateMany: vi.fn(),
+  sourceFenceQuery: vi.fn(),
   refreshExecutionAttempt: vi.fn(),
   coverLetterFindFirst: vi.fn(),
   coverLetterUpdate: vi.fn(),
@@ -24,7 +25,9 @@ import type { PipelineCtx, ScoredJob } from '../types'
 import { claimPrepareTask, markBelowThresholdSkipped, saveAgentCoverLetter, withPrepareOwnership } from './prepare-ownership'
 
 const fence = '2026-09-26T10:00:00.001Z'
+const transactionOrder: string[] = []
 const tx = {
+  $queryRaw: mocks.sourceFenceQuery,
   applicationTask: { updateMany: mocks.taskUpdateMany },
   coverLetter: {
     findFirst: mocks.coverLetterFindFirst,
@@ -52,7 +55,12 @@ function scoredJob(analysisFenceAt: string | null = fence, score = 90): ScoredJo
 describe('Prepare task ownership', () => {
   beforeEach(() => {
     Object.values(mocks).forEach(mock => mock.mockReset())
+    transactionOrder.length = 0
     mocks.transaction.mockImplementation(async (work: (client: unknown) => Promise<unknown>) => work(tx))
+    mocks.sourceFenceQuery.mockImplementation(async () => {
+      transactionOrder.push('source_fence')
+      return [{ transaction_id: '17' }]
+    })
     mocks.taskUpdateMany.mockResolvedValue({ count: 1 })
     mocks.refreshExecutionAttempt.mockResolvedValue(true)
     mocks.coverLetterFindFirst.mockResolvedValue(null)
@@ -167,6 +175,19 @@ describe('Prepare task ownership', () => {
       },
       data: { status: 'generating_materials', checkpoint: 'tailoring_and_cover_letter' },
     })
+    expect(write).toHaveBeenCalledWith(tx)
+  })
+
+  it('takes the user source fence before refreshing execution or locking the Prepare task', async () => {
+    const write = vi.fn(async () => 'saved')
+    mocks.refreshExecutionAttempt.mockImplementation(async () => { transactionOrder.push('execution'); return true })
+    mocks.taskUpdateMany.mockImplementation(async () => { transactionOrder.push('application_task'); return { count: 1 } })
+
+    await expect(withPrepareOwnership(scoredJob(), context(true), write as never, { fenceResumeSourceMaterial: true }))
+      .resolves.toBe('saved')
+
+    expect(transactionOrder.indexOf('source_fence')).toBeLessThan(transactionOrder.indexOf('execution'))
+    expect(transactionOrder.indexOf('execution')).toBeLessThan(transactionOrder.indexOf('application_task'))
     expect(write).toHaveBeenCalledWith(tx)
   })
 
