@@ -11,7 +11,7 @@ vi.mock('@/lib/db', () => ({ db: {
 vi.mock('@/lib/agent/source-material-fence', () => ({ acquireSourceMaterialFence: mocks.sourceFence }))
 
 import {
-  confirmPersonaFacts, listConfirmedPersonaFacts, listDiscoveryPersonaFacts, listObjectivePlanningPersonaFacts,
+  confirmPersonaFacts, isPersonaAllowedUse, listConfirmedPersonaFacts, listDiscoveryPersonaFacts, listObjectivePlanningPersonaFacts,
   revokePersonaFact, setDiscoveryPersonaFactConsent, setObjectivePlanningPersonaFactConsent,
 } from './persona-facts'
 
@@ -38,6 +38,14 @@ describe('persona facts', () => {
     } as never))
   })
   afterEach(() => vi.useRealTimers())
+
+  it('keeps objective planning out of generic Persona retrieval purposes', () => {
+    expect(isPersonaAllowedUse('form_fill')).toBe(true)
+    expect(isPersonaAllowedUse('tailor')).toBe(true)
+    expect(isPersonaAllowedUse('cover_letter')).toBe(true)
+    expect(isPersonaAllowedUse('objective_planning')).toBe(false)
+    expect(isPersonaAllowedUse('discovery')).toBe(false)
+  })
 
   it('reads confirmed task facts using owner, purpose and lifetime constraints', async () => {
     await listConfirmedPersonaFacts('user_1', 'tailor')

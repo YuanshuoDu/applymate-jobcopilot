@@ -3,7 +3,7 @@ import { acquireSourceMaterialFence } from '@/lib/agent/source-material-fence'
 import { Prisma } from '@prisma/client'
 import type { PersonaField } from '@/lib/persona'
 
-export type PersonaAllowedUse = 'form_fill' | 'tailor' | 'cover_letter' | 'objective_planning'
+export type PersonaAllowedUse = 'form_fill' | 'tailor' | 'cover_letter'
 type PersonaConsentPurpose = 'discovery' | 'objective_planning'
 export type DiscoveryPersonaFact = {
   id: string
@@ -32,7 +32,7 @@ export type ObjectivePlanningPersonaFactConsentResult = DiscoveryPersonaFactCons
 type FactTransaction = Prisma.TransactionClient
 
 export function isPersonaAllowedUse(value: string | null): value is PersonaAllowedUse {
-  return value === 'form_fill' || value === 'tailor' || value === 'cover_letter' || value === 'objective_planning'
+  return value === 'form_fill' || value === 'tailor' || value === 'cover_letter'
 }
 
 function normalized(value: string) { return value.trim().toLowerCase() }
