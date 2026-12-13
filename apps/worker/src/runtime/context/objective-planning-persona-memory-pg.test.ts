@@ -5,7 +5,7 @@ import { TurnEngineError } from "../turns/turn-engine-output.js"
 import type { TurnLease } from "../turns/lease.js"
 import { OBJECTIVE_PLANNING_PERSONA_OVERFLOW_EVENT, OBJECTIVE_PLANNING_PERSONA_SNAPSHOT_EVENT, loadOrCreateObjectivePlanningPersonaSnapshot,
   readObjectivePlanningPersonaSnapshotForCompaction } from "./objective-planning-persona-memory-pg.js"
-import { projectObjectivePlanningPersonaFacts, type ObjectivePlanningPersonaFactRow } from "./objective-planning-persona-memory.js"
+import { objectivePlanningPersonaContextBlocks, projectObjectivePlanningPersonaFacts, type ObjectivePlanningPersonaFactRow } from "./objective-planning-persona-memory.js"
 import { estimateObjectivePlanningPersonaContextTokens } from "./objective-planning-persona-memory.js"
 
 const lease: TurnLease = { userId: "user-a", sessionId: "session-a", turnId: "turn-a", ownerId: "worker-a", leaseVersion: 2,
@@ -14,7 +14,8 @@ const input = { scope: { userId: lease.userId }, lease, rootTaskId: "root-a", ro
 const fact: ObjectivePlanningPersonaFactRow = { id: "fact-secret-id", key: "preferred_location", category: "preferences", value: "Dublin",
   normalizedValue: "dublin", source: "manual", evidence: { label: "Preferred location" }, updatedAt: new Date("2026-10-24T12:00:00.000Z") }
 
-function fakePool(options: { failEventInsert?: boolean; failOutboxInsert?: boolean; emptyFacts?: boolean; retainedOverflow?: Record<string, unknown> } = {}) {
+function fakePool(options: { failEventInsert?: boolean; failOutboxInsert?: boolean; emptyFacts?: boolean; facts?: readonly ObjectivePlanningPersonaFactRow[];
+  retainedOverflow?: Record<string, unknown>; retainedSnapshot?: EventFixture; retainedSnapshotOutbox?: Record<string, unknown> } = {}) {
   const statements: string[] = []
   const eventKeys: unknown[] = []
   const client = {
@@ -25,13 +26,18 @@ function fakePool(options: { failEventInsert?: boolean; failOutboxInsert?: boole
         if (options.retainedOverflow && String(values[0]).startsWith(`objective-planning-persona-overflow:${lease.sessionId}:${lease.turnId}:`)) {
           return { rows: [options.retainedOverflow], rowCount: 1 }
         }
+        if (options.retainedSnapshot && values[0] === snapshotKey) return { rows: [options.retainedSnapshot], rowCount: 1 }
         return { rows: [], rowCount: 0 }
       }
       if (sql.includes('FROM "agent_sessions"')) return { rows: [{ id: lease.sessionId }], rowCount: 1 }
       if (sql.includes('FROM "agent_turns"')) return { rows: [{ id: lease.turnId }], rowCount: 1 }
       if (sql.includes('FROM "sub_agent_tasks"')) return { rows: [{ id: "root-a" }], rowCount: 1 }
       if (sql.includes('FROM "agent_steps"')) return { rows: [{ id: "step-a" }], rowCount: 1 }
-      if (sql.includes('FROM "persona_facts"')) return options.emptyFacts ? { rows: [], rowCount: 0 } : { rows: [fact], rowCount: 1 }
+      if (sql.includes('FROM "persona_facts"')) return options.emptyFacts ? { rows: [], rowCount: 0 }
+        : { rows: options.facts ? [...options.facts] : [fact], rowCount: options.facts?.length ?? 1 }
+      if (sql.includes('FROM "agent_outbox"')) return options.retainedSnapshotOutbox
+        && values[0] === options.retainedSnapshotOutbox.idempotencyKey ? { rows: [options.retainedSnapshotOutbox], rowCount: 1 }
+        : { rows: [], rowCount: 0 }
       if (sql.includes('UPDATE "agent_sessions"')) return { rows: [{ eventSequence: "1" }], rowCount: 1 }
       if (sql.includes('INSERT INTO "agent_events"') && options.failEventInsert) throw new Error("private database failure")
       if (sql.includes('INSERT INTO "agent_outbox"') && options.failOutboxInsert) throw new Error("private outbox failure")
@@ -143,6 +149,7 @@ describe("objective-planning persona snapshot transaction boundary", () => {
     expect(fake.statements.some(statement => statement === "BEGIN ISOLATION LEVEL READ COMMITTED")).toBe(true)
     expect(fake.statements.some(statement => statement.includes("applymate:persona-facts:"))).toBe(true)
     expect(fake.statements.some(statement => statement.includes('INSERT INTO "agent_events"'))).toBe(true)
+    expect(fake.client.query.mock.calls.find(([statement]) => statement.includes('FROM "persona_facts"'))?.[0]).toContain('"sourceRef"')
     expect(fake.statements.some(statement => statement.includes('INSERT INTO "agent_outbox"'))).toBe(true)
     expect(fake.client.query.mock.calls.find(([statement]) => statement.includes('FROM "persona_facts"'))?.[1])
       .toEqual([lease.userId, 33])
@@ -152,6 +159,48 @@ describe("objective-planning persona snapshot transaction boundary", () => {
     expect(fake.client.query.mock.calls.some(([statement]) => statement.includes("'discovery'"))).toBe(false)
     expect(fake.statements.at(-1)).toBe("COMMIT")
     expect(fake.client.release).toHaveBeenCalledOnce()
+  })
+
+  it("persists only strict instruction selectors privately and returns projection-only Worker context", async () => {
+    const sourceId = "123e4567-e89b-42d3-a456-426614174002"
+    const requestId = "123e4567-e89b-42d3-a456-426614174003"
+    const instruction: ObjectivePlanningPersonaFactRow = { ...fact, id: "instruction-fact", key: "objective_planning_instruction:source",
+      category: "planning_instruction", value: "Prefer concise plans", normalizedValue: "prefer concise plans",
+      sourceRef: `objective-planning-source:agent_input:${sourceId}`, evidence: { schemaVersion: "applymate.objective-planning-instruction.v2",
+        label: "Objective planning instruction", sourceKind: "agent_input", sourceId, sourceSessionId: "source-session", sourceTurnId: "source-turn",
+        delivery: "steer", acceptedSequence: "19", requestId } }
+    const fake = fakePool({ facts: [instruction] })
+    const result = await loadOrCreateObjectivePlanningPersonaSnapshot(fake.pool, input)
+    if (result.kind !== "accepted") throw new Error("Expected a captured instruction projection")
+    expect(JSON.stringify(result)).not.toContain(sourceId)
+    expect(JSON.stringify(objectivePlanningPersonaContextBlocks(result.projection))).not.toContain(sourceId)
+    const insert = fake.client.query.mock.calls.find(([statement]) => statement.includes('INSERT INTO "agent_events"'))
+    const payload = JSON.parse(String(insert?.[1]?.[7])) as Record<string, unknown>
+    expect(payload.schemaVersion).toBe("applymate.objective-planning-persona-snapshot.v2")
+    expect(JSON.stringify(payload.instructionOrigins)).toContain(sourceId)
+    expect(JSON.stringify(payload.instructionOrigins)).not.toContain(requestId)
+    expect(JSON.stringify(payload.instructionOrigins)).not.toContain("Prefer concise plans")
+  })
+
+  it("replays a retained v1 snapshot without reading or enriching live instruction facts", async () => {
+    const sourceId = "123e4567-e89b-42d3-a456-426614174002"
+    const legacy = projectObjectivePlanningPersonaFacts([{ ...fact, id: "legacy-instruction", key: "objective_planning_instruction:legacy",
+      category: "planning_instruction", value: "Saved before source tracking", normalizedValue: "saved before source tracking",
+      sourceRef: sourceId, evidence: { schemaVersion: "applymate.objective-planning-instruction.v1", label: "Objective planning instruction",
+        sourceSessionId: lease.sessionId, sourceTurnId: lease.turnId, sourceInputId: sourceId,
+        requestId: "123e4567-e89b-42d3-a456-426614174003" } }])
+    if (legacy.kind !== "accepted") throw new Error("Expected a valid retained v1 instruction snapshot")
+    const event = eventFixture(OBJECTIVE_PLANNING_PERSONA_SNAPSHOT_EVENT, snapshotKey, legacy.payload)
+    const fake = fakePool({ retainedSnapshot: event, retainedSnapshotOutbox: outboxFixture(event),
+      facts: [{ ...fact, id: "legacy-instruction", category: "planning_instruction", value: "Edited after snapshot" }] })
+    await expect(loadOrCreateObjectivePlanningPersonaSnapshot(fake.pool, input)).resolves.toEqual({ kind: "accepted", projection: legacy.payload.projection })
+    expect(event.payload).toMatchObject({ schemaVersion: "applymate.objective-planning-persona.v1" })
+    expect(JSON.stringify(legacy.payload.projection)).toContain("Saved before source tracking")
+    expect(JSON.stringify(legacy.payload.projection)).not.toContain(sourceId)
+    expect(fake.statements.some(statement => statement.includes('FROM "persona_facts"'))).toBe(false)
+    expect(fake.statements.some(statement => statement.includes('INSERT INTO "agent_events"'))).toBe(false)
+    expect(fake.statements.some(statement => statement.includes('INSERT INTO "agent_outbox"'))).toBe(false)
+    expect(fake.statements.at(-1)).toBe("COMMIT")
   })
 
   it("writes a valid empty Session snapshot so later consent cannot enter the existing Session", async () => {

@@ -2,8 +2,10 @@ import { createHash } from "node:crypto"
 import { Prisma, type PrismaClient } from "@prisma/client"
 import {
   OBJECTIVE_PLANNING_PERSONA_OVERFLOW_EVENT, OBJECTIVE_PLANNING_PERSONA_SNAPSHOT_EVENT,
-  canonicalJson, parseObjectivePlanningPersonaOverflowPayload, parseObjectivePlanningPersonaSnapshotPayload,
+  canonicalJson, objectivePlanningInstructionOriginMatchesSource, parseObjectivePlanningPersonaOverflowPayload,
+  parseObjectivePlanningPersonaSnapshotPayload, type ObjectivePlanningPersonaSnapshotPayload,
 } from "@jobcopilot/shared"
+import { readObjectivePlanningInstructionSource, type ObjectivePlanningInstructionSource } from "./objective-planning-instruction-source-binding"
 
 const MAX_ROWS = 512
 const SNAPSHOT_PREFIX = "objective-planning-persona-snapshot:"
@@ -11,7 +13,7 @@ const OVERFLOW_PREFIX = "objective-planning-persona-overflow:"
 const OUTBOX_PREFIX = "agent-event:agent-objective-planning-persona-"
 const OUTBOX_ID_PREFIX = "agent-outbox-agent-objective-planning-persona-"
 
-type Client = Pick<Prisma.TransactionClient, "agentSession" | "agentEvent" | "agentTurn" | "subAgentTask" | "agentOutbox">
+type Client = Prisma.TransactionClient
 type Database = Pick<PrismaClient, "$transaction">
 type Input = Readonly<{ userId: string; sessionId: string }>
 type Candidate = Readonly<{ event: EventRow; key: string; payload: unknown; sequence: bigint }>
@@ -28,7 +30,11 @@ export type ObjectivePlanningPersonaSnapshotView =
   | Readonly<{ kind: "overflow"; reason: "fact_limit" | "byte_limit"; observedFactCount: number }>
   | Readonly<{ kind: "captured"; capturedAt: string; facts: readonly Readonly<{
       key: string; label: string; category: string; source: string; value: string; updatedAt: string
-    }>[] }>
+    }>[]; instructions: readonly CapturedInstruction[] }>
+type CapturedInstruction = Readonly<{ text: string; updatedAt: string; origin: InstructionOriginView }>
+type InstructionOriginView = Readonly<{ kind: "legacy_unavailable" | "unavailable" }>
+  | Readonly<{ kind: "verified"; sourceKind: "agent_input" | "task_mailbox"; sourceSession: "current" | "other"
+      delivery: "steer" | "follow_up"; sourceText: string; sourceCreatedAt: string }>
 
 /** Reads only a verified immutable snapshot for this owner and Session. */
 export function readObjectivePlanningPersonaSnapshot(database: Database, input: Input): Promise<ObjectivePlanningPersonaSnapshotView> {
@@ -72,13 +78,37 @@ async function readInTransaction(tx: Client, input: Input): Promise<ObjectivePla
     const payload = parseObjectivePlanningPersonaSnapshotPayload(snapshot.payload)
     const capturedAt = iso(snapshot.event.createdAt)
     if (!payload || !capturedAt) return { kind: "unavailable" }
-    return { kind: "captured", capturedAt, facts: payload.projection.facts.map(fact => ({ key: fact.key, label: fact.label,
-      category: fact.category, source: fact.source, value: fact.value, updatedAt: fact.updatedAt })) }
+    return { kind: "captured", capturedAt,
+      facts: payload.projection.facts.filter(fact => fact.category !== "planning_instruction").map(fact => ({ key: fact.key,
+        label: fact.label, category: fact.category, source: fact.source, value: fact.value, updatedAt: fact.updatedAt })),
+      instructions: await capturedInstructions(tx, input.userId, input.sessionId, payload) }
   }
   const latestOverflow = overflows.at(-1)
   if (!latestOverflow) return { kind: "not_captured" }
   const overflow = parseObjectivePlanningPersonaOverflowPayload(latestOverflow.payload)
   return overflow ? { kind: "overflow", reason: overflow.reason, observedFactCount: overflow.observedFactCount } : { kind: "unavailable" }
+}
+
+async function capturedInstructions(tx: Client, userId: string,
+  sessionId: string, payload: ObjectivePlanningPersonaSnapshotPayload): Promise<readonly CapturedInstruction[]> {
+  const facts = payload.projection.facts.filter(fact => fact.category === "planning_instruction")
+  if (payload.schemaVersion !== "applymate.objective-planning-persona-snapshot.v2") {
+    return facts.map(fact => ({ text: fact.value, updatedAt: fact.updatedAt, origin: { kind: "legacy_unavailable" } }))
+  }
+  const byFactId = new Map(payload.instructionOrigins.entries.map(origin => [origin.factId, origin]))
+  return Promise.all(facts.map(async fact => {
+    const origin = byFactId.get(fact.factId)
+    const source = origin ? await readObjectivePlanningInstructionSource(tx, userId, origin.sourceSessionId,
+      origin.selector, { historical: true, lockRows: false }) : null
+    return { text: fact.value, updatedAt: fact.updatedAt,
+      origin: source && origin && objectivePlanningInstructionOriginMatchesSource(origin, source)
+        ? sourceView(source, origin.sourceSessionId === sessionId ? "current" : "other") : { kind: "unavailable" as const } }
+  }))
+}
+
+function sourceView(source: ObjectivePlanningInstructionSource, sourceSession: "current" | "other"): InstructionOriginView {
+  return { kind: "verified", sourceKind: source.sourceKind, sourceSession,
+    delivery: source.delivery, sourceText: source.text, sourceCreatedAt: source.createdAt }
 }
 
 function candidate(event: EventRow, sessionId: string): { kind: "snapshot" | "overflow"; candidate: Candidate } | null {
