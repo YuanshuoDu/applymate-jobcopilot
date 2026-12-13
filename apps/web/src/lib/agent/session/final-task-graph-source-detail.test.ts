@@ -314,6 +314,7 @@ describe('projectFinalTaskGraphSourceDetail', () => {
     const scoutKey = canonicalTaskGraphSourceKey(finalItemId, 4, 0)
     expect(projectFinalTaskGraphSourceDetail(objectiveInput(scoutKey) as never)).toMatchObject({ role: 'scout', resultState: 'valid' })
 
+    const analystInput = objectiveInput(analystKey)
     const wrongType = fixture.tasks.map(task => task.id === 'wave-analyst-task' ? { ...task, taskType: 'analyst' } : task)
     expect(projectFinalTaskGraphSourceDetail({ ...objectiveInput(analystKey), taskRows: [rootTaskRow, ...wrongType] } as never)).toBeNull()
     expect(projectFinalTaskGraphSourceDetail(objectiveInput(canonicalTaskGraphSourceKey(finalItemId, 4, 2)) as never)).toBeNull()

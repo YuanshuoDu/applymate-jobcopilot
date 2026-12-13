@@ -1,4 +1,4 @@
-import { type FinalTaskGraphArtifactRef } from '@jobcopilot/agent-protocol'
+import type { FinalTaskGraphArtifactRef } from '@jobcopilot/agent-protocol'
 import { NextRequest } from 'next/server'
 
 import { isErrorResponse, ok, requireAuth } from '@/lib/api-helpers'

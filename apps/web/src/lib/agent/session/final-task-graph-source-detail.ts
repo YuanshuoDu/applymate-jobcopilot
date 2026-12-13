@@ -6,8 +6,7 @@ import {
   type TaskGraphVerificationDisplayNode,
 } from '@jobcopilot/agent-protocol'
 
-import { WORKBENCH_TASK_GRAPH_READ_OPTIONS } from '@/lib/task-graph-repair-display'
-import { readWorkbenchTaskGraphSnapshot } from '@/lib/task-graph-workbench-snapshot'
+import { readWorkbenchTaskGraphSnapshot, WORKBENCH_TASK_GRAPH_READ_OPTIONS } from '@/lib/task-graph-workbench-snapshot'
 import {
   parseFinalTaskGraphSourceManifest,
   TASK_GRAPH_SOURCES_SCHEMA_VERSION_V2,
@@ -49,14 +48,17 @@ export function canonicalTaskGraphItemId(rootTaskId: string): string {
 }
 
 export function readFinalTaskGraphSourceSnapshotForWorkbench(graphContent: unknown, finalContent: unknown, graphRevision: unknown) {
-  const sourceGraph = readFinalTaskGraphSourceSnapshot(graphContent, finalContent, graphRevision)
+  const workbench = readWorkbenchTaskGraphSnapshot(graphContent)
+  const sourceGraph = readFinalTaskGraphSourceSnapshot(workbench?.content ?? graphContent, finalContent, graphRevision)
   if (!sourceGraph || sourceGraph.kind === 'objective-tailor' && !hasCanonicalObjectiveFinalAnswerContent(finalContent)) return null
-  const snapshot = readWorkbenchTaskGraphSnapshot(sourceGraph.graph)?.snapshot
+  const display = sourceGraph.kind === 'objective-tailor'
+    ? readWorkbenchTaskGraphSnapshot(sourceGraph.graph) : workbench
+  const snapshot = display?.snapshot
   if (!snapshot || snapshot.nodes.length !== sourceGraph.snapshot.nodes.length || !snapshot.nodes.every((node, index) => {
     const source = sourceGraph.snapshot.nodes[index]
     return source?.key === node.key && source.taskId === node.taskId && source.templateId === node.templateId
   })) return null
-  return { ...sourceGraph, snapshot }
+  return { ...sourceGraph, graph: display.content, snapshot }
 }
 
 export function isCanonicalTaskGraphSourceManifest(finalItemId: string, manifest: FinalTaskGraphSourceManifest): boolean {
