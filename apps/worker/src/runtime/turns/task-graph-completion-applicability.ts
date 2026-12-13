@@ -5,7 +5,7 @@ import type { StoredTaskGraphNode } from "../subagents/task-graph-snapshot.js"
 type LatestUserRevision = NonNullable<SteeringReconciliationState["latestUserRevision"]>
 export type TaskGraphCompletionApplicability = Readonly<{
   kind: "applicable"; historicalNodeIndices: ReadonlySet<number>
-}> | Readonly<{ kind: "replan" }>
+}> | Readonly<{ kind: "replan"; scoutForMissingAnalyst?: StoredTaskGraphNode }>
 
 /** Excludes only verified old read-only Scout/Analyst results after an owned user revision. */
 export function taskGraphCompletionApplicability(
@@ -23,12 +23,18 @@ export function taskGraphCompletionApplicability(
     || !loaded.sourceInputCheckpointByNodeKey || !validRetiredScouts(loaded, retiredScoutKeys, latestUserRevision)) return { kind: "replan" }
 
   const historicalNodeIndices = new Set<number>(), historicalKeys = new Set<string>(), currentRoles = new Set<string>()
-  for (const [nodeIndex, node] of loaded.snapshot.nodes.entries()) {
+  const { nodes } = loaded.snapshot
+  const currentScouts: StoredTaskGraphNode[] = []
+  let hasCurrentAnalyst = false, ambiguousRole = false
+  for (const [nodeIndex, node] of nodes.entries()) {
     if (retiredScoutKeys.has(node.key)) continue
     const task = loaded.tasks.get(node.taskId), role = exactRole(node, task)
-    if (!role) continue
+    if (!role) {
+      if (node.templateId === "scout" || node.templateId === "analyst") ambiguousRole = true
+      continue
+    }
     const source = loaded.sourceInputCheckpointByNodeKey.get(node.key)
-    if (!source) return { kind: "replan" }
+    if (!source || typeof source.inputThroughSequence !== "bigint" || source.inputThroughSequence < 0n) return { kind: "replan" }
     if (source.inputThroughSequence < latestUserRevision.inputThroughSequence) {
       if (role === "scout" && compatibleRetainedScoutKeys.has(node.key) && task?.status === "completed"
         && task.failureReason === null && verifiedCompletedTaskIds.has(task.id)) {
@@ -41,20 +47,29 @@ export function taskGraphCompletionApplicability(
       } else return { kind: "replan" }
       continue
     }
+    if (role === "scout") currentScouts.push(node)
+    if (role === "analyst") hasCurrentAnalyst = true
     if (task?.status === "completed" && task.failureReason === null && verifiedCompletedTaskIds.has(task.id)) currentRoles.add(role)
   }
 
-  for (const nodeIndex of historicalNodeIndices) {
-    const node = loaded.snapshot.nodes[nodeIndex]!
-    const role = node.templateId
-    if (!currentRoles.has(role)) return { kind: "replan" }
-  }
-  for (const [nodeIndex, node] of loaded.snapshot.nodes.entries()) {
+  for (const [nodeIndex, node] of nodes.entries()) {
     if (historicalNodeIndices.has(nodeIndex) || retiredScoutKeys.has(node.key)) continue
     if (node.dependsOn.some(key => historicalKeys.has(key) || retiredScoutKeys.has(key))
       || node.repairOf && (historicalKeys.has(node.repairOf.nodeKey) || retiredScoutKeys.has(node.repairOf.nodeKey))) {
       return { kind: "replan" }
     }
+  }
+  const missingRoles = new Set([...historicalNodeIndices].map(index => nodes[index]!.templateId)
+    .filter(role => !currentRoles.has(role)))
+  if (missingRoles.size) {
+    const scout = currentScouts[0]
+    if (missingRoles.size === 1 && missingRoles.has("analyst") && !hasCurrentAnalyst && !ambiguousRole && currentScouts.length === 1
+      && scout?.verificationDisposition === "typed" && scout.verification?.role === "scout"
+      && !scout.repairOf && !scout.nativeDelegation && !scout.dependsOn.length
+      && currentRoles.has("scout") && verifiedCompletedTaskIds.has(scout.taskId)) {
+      return { kind: "replan", scoutForMissingAnalyst: scout }
+    }
+    return { kind: "replan" }
   }
   return { kind: "applicable", historicalNodeIndices }
 }

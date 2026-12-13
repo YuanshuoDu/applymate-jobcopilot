@@ -5,16 +5,40 @@ import { hashContent } from "@jobcopilot/shared"
 
 import type { SafeDiscoveryShortlist } from "@/app/api/agent/sessions/[id]/tasks/interactive-discovery-shortlist"
 import { canonicalTaskGraphItemId } from "./final-task-graph-source-detail"
+import { parseObjectiveShortlistJobLabels, type ObjectiveShortlistJobLabel } from "./objective-verified-shortlist-job-labels"
 
 type Client = Pick<Prisma.TransactionClient, "$queryRaw" | "subAgentTask" | "job">
 type AuthorityRow = { terminalEventId: string; finalItemId: string; finalContent: unknown; graphContent: unknown; payload: unknown }
 const MAX_SOURCE_NODES = 8
 const TERMINAL_STATUSES = ["completed", "failed", "interrupted", "cancelled", "closed"]
 
-/** The caller supplies its tenant transaction and an independently matched graph identity. */
+export type ObjectiveShortlistReadView = Readonly<{
+  result: SafeDiscoveryShortlist
+  jobLabels?: readonly ObjectiveShortlistJobLabel[]
+}>
+
+/** Reads the original selection authority on the caller's tenant transaction. */
 export async function readCompletedObjectiveShortlist(
   client: Client, userId: string, source: VerifiedShortlistSourceIdentity,
 ): Promise<SafeDiscoveryShortlist | null> {
+  return (await readVerifiedObjectiveShortlist(client, userId, source))?.result ?? null
+}
+
+/** Projects display metadata from the same material-verified Job rows. */
+export async function readCompletedObjectiveShortlistForWorkbench(
+  client: Client, userId: string, source: VerifiedShortlistSourceIdentity,
+): Promise<ObjectiveShortlistReadView | null> {
+  const verified = await readVerifiedObjectiveShortlist(client, userId, source)
+  if (!verified) return null
+  const { result, jobs } = verified
+  const labels = jobs.map(({ id, role, company, location }) => ({
+    jobId: id, role, ...(company ? { company } : {}), ...(location ? { location } : {}),
+  }))
+  const jobLabels = parseObjectiveShortlistJobLabels(labels, result.items.map(item => item.jobId))
+  return { result, ...(jobLabels ? { jobLabels } : {}) }
+}
+
+async function readVerifiedObjectiveShortlist(client: Client, userId: string, source: VerifiedShortlistSourceIdentity) {
   if (source.graphItemId !== canonicalTaskGraphItemId(source.rootTaskId)) return null
   const row = await readAuthority(client, userId, source)
   if (!row) return null
@@ -39,9 +63,10 @@ export async function readCompletedObjectiveShortlist(
   const material = new Map(jobs.map(job => [job.id, hashContent(job)]))
   if (jobs.length !== receipt.candidates.length || receipt.candidates.some(candidate => material.get(candidate.jobId) !== candidate.materialDigest)) return null
 
-  return { schemaVersion: 1, status: "completed", failures: [], items: receipt.candidates.map(({ jobId, score }) => ({
+  const result: SafeDiscoveryShortlist = { schemaVersion: 1, status: "completed", failures: [], items: receipt.candidates.map(({ jobId, score }) => ({
     jobId, score, evidenceIds: ["read:job:" + jobId],
   })) }
+  return { result, jobs }
 }
 
 async function readGraphEvidence(client: Client, source: VerifiedShortlistSourceIdentity, graphContent: unknown) {
