@@ -78,6 +78,11 @@ describe('objective planning consent messages', () => {
     expect(capacity).not.toContain('{')
   })
 
+  it.each(languages)('labels task mailbox follow-ups distinctly in %s', lang => {
+    expect(personaObjectivePlanningInstructionMessage(lang, 'sourceMailbox').length).toBeGreaterThan(4)
+    expect(personaObjectivePlanningInstructionMessage(lang, 'sourceAttempt').length).toBeGreaterThan(1)
+  })
+
   it('distinguishes the original user message from the confirmed editable instruction', () => {
     expect(personaObjectivePlanningInstructionMessage('en', 'sourceMessage')).toContain('you wrote')
     expect(personaObjectivePlanningInstructionMessage('en', 'savedFrom')).toBe('Original message')

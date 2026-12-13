@@ -25,10 +25,13 @@ import {
   SessionObjectivePlanningInstructions,
 } from './SessionObjectivePlanningInstructions'
 
-const source = { inputId: 'input_1', turnId: 'turn_1', delivery: 'steer', text: 'Please prioritize remote roles.', acceptedSequence: '12', createdAt: '2026-10-15T10:00:00.000Z' } as const
-const instruction = { id: 'fact_1', sourceInputId: source.inputId, sourceSessionId: 'session_1', sourceText: source.text,
+const source = { sourceKind: 'agent_input', sourceId: 'input_1', turnId: 'turn_1', delivery: 'steer', text: 'Please prioritize remote roles.', acceptedSequence: '12', createdAt: '2026-10-15T10:00:00.000Z' } as const
+const mailboxSource = { sourceKind: 'task_mailbox', sourceId: 'message_1', turnId: 'turn_2', taskId: 'child_task_2', attempt: 2, delivery: 'follow_up', text: 'The child found a role-specific constraint.', acceptedSequence: '18', createdAt: '2026-10-15T10:05:00.000Z' } as const
+const sourceValue = (kind: string, id: string) => JSON.stringify([kind, id])
+const instruction = { id: 'fact_1', sourceKind: source.sourceKind, sourceId: source.sourceId, sourceSessionId: 'session_1', sourceText: source.text,
   text: 'Prioritize remote roles.', enabled: true, version: '2026-10-15T10:00:00.000Z', createdAt: '2026-10-15T10:00:00.000Z', updatedAt: '2026-10-15T10:00:00.000Z' } as const
-const snapshot = (instructions: readonly unknown[] = []) => ({ sources: [source], instructions })
+const mailboxInstruction = { ...instruction, id: 'fact_mailbox', sourceKind: mailboxSource.sourceKind, sourceId: mailboxSource.sourceId, sourceText: mailboxSource.text, text: 'Retain the child task’s concrete constraint.' }
+const snapshot = (instructions: readonly unknown[] = [], sources: readonly unknown[] = [source]) => ({ sources, instructions })
 
 function runner(sessionId: string) {
   const cells: unknown[] = [], deps: (readonly unknown[] | undefined)[] = [], cleanups: (() => void)[] = []
@@ -96,6 +99,12 @@ describe('SessionObjectivePlanningInstructions', () => {
     expect(parseSessionObjectivePlanningInstructions(snapshot([{ ...instruction, sourceText: 'different source' }]), 'session_1')).toBeNull()
     expect(parseSessionObjectivePlanningInstructions({ ...snapshot(), sources: [{ ...source, delivery: 'assistant' }] })).toBeNull()
     expect(parseSessionObjectivePlanningInstructions({ ...snapshot(), sources: [{ ...source, modelSuggestion: true }] })).toBeNull()
+    expect(parseSessionObjectivePlanningInstructions(snapshot([], [source, mailboxSource]))?.sources).toHaveLength(2)
+    expect(parseSessionObjectivePlanningInstructions(snapshot([mailboxInstruction], [source, mailboxSource]), 'session_1')).not.toBeNull()
+    expect(parseSessionObjectivePlanningInstructions(snapshot([], [{ ...mailboxSource, attempt: 0 }]))).toBeNull()
+    expect(parseSessionObjectivePlanningInstructions(snapshot([], [{ ...mailboxSource, delivery: 'steer' }]))).toBeNull()
+    expect(parseSessionObjectivePlanningInstructions(snapshot([], [{ ...mailboxSource, sourceKind: 'agent_input' }]))).toBeNull()
+    expect(parseSessionObjectivePlanningInstructions(snapshot([], [mailboxSource, mailboxSource]))).toBeNull()
     expect(parseSessionObjectivePlanningInstructions(snapshot([{ ...instruction, text: '😀'.repeat(600) }]))).toBeNull()
     expect(parseSessionObjectivePlanningInstructions(snapshot([instruction, instruction]))).toBeNull()
   })
@@ -121,7 +130,7 @@ describe('SessionObjectivePlanningInstructions', () => {
     expect(request).toHaveBeenCalledTimes(1)
     expect(elements(tree, 'button').some(button => button.props.children === 'Confirm and save')).toBe(false)
     const select = elements(tree, 'select')[0]
-    call(select, 'onChange', { target: { value: source.inputId } })
+    call(select, 'onChange', { target: { value: sourceValue(source.sourceKind, source.sourceId) } })
     tree = view.render()
     expect(elements(tree, 'textarea')[0].props.value).toBe(source.text)
     expect(request).toHaveBeenCalledTimes(1)
@@ -138,10 +147,41 @@ describe('SessionObjectivePlanningInstructions', () => {
     await settle(); tree = view.render()
     expect(request).toHaveBeenCalledTimes(3)
     const post = JSON.parse(String(request.mock.calls[1][1]?.body)) as Record<string, string>
-    expect(post).toMatchObject({ sourceInputId: source.inputId, text: 'Prioritize remote roles.' })
+    expect(post).toMatchObject({ sourceKind: source.sourceKind, sourceId: source.sourceId, text: 'Prioritize remote roles.' })
     expect(post.requestId).toMatch(/^[0-9a-f-]{36}$/i)
     expect(elements(tree, 'p').some(node => node.props.children === 'Instruction saved for future Objective planning.')).toBe(true)
     expect(String(request.mock.calls[2][0])).toContain('/session_1/planning-instructions')
+  })
+
+  it('lets the user select, review, edit and explicitly save a child task mailbox follow-up by its exact selector', async () => {
+    const request = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json(snapshot([], [source, mailboxSource])))
+      .mockResolvedValueOnce(Response.json({ instruction: mailboxInstruction }))
+      .mockResolvedValueOnce(Response.json(snapshot([mailboxInstruction], [source, mailboxSource])))
+    vi.stubGlobal('fetch', request)
+    const view = runner('session_1')
+    view.render(); await settle(); let tree = view.render()
+    expect(request).toHaveBeenCalledTimes(1)
+    const mailboxValue = sourceValue(mailboxSource.sourceKind, mailboxSource.sourceId)
+    const mailboxOption = elements(tree, 'option').find(option => option.props.value === mailboxValue)!
+    expect(String(mailboxOption.props.children)).toContain(mailboxSource.taskId)
+    expect(String(mailboxOption.props.children)).toContain('attempt 2')
+    call(elements(tree, 'select')[0]!, 'onChange', { target: { value: mailboxValue } }); tree = view.render()
+    expect(elements(tree, 'textarea')[0]?.props.value).toBe(mailboxSource.text)
+    expect(JSON.stringify(tree)).toContain(mailboxSource.text)
+    const draft = 'Retain the child task’s concrete constraint.'
+    call(elements(tree, 'textarea')[0]!, 'onChange', { target: { value: draft } }); tree = view.render()
+    expect(button(tree, 'Confirm and save').props.disabled).toBe(true)
+    expect(request).toHaveBeenCalledTimes(1)
+    call(elements(tree, 'input').find(input => input.props.type === 'checkbox')!, 'onChange', { target: { checked: true } }); tree = view.render()
+    await call(button(tree, 'Confirm and save'), 'onClick'); await settle(); tree = view.render()
+    expect(request).toHaveBeenCalledTimes(3)
+    const post = JSON.parse(String(request.mock.calls[1]?.[1]?.body)) as Record<string, string>
+    expect(post).toEqual(expect.objectContaining({ sourceKind: 'task_mailbox', sourceId: mailboxSource.sourceId, text: draft }))
+    expect(Object.keys(post).sort()).toEqual(['requestId', 'sourceId', 'sourceKind', 'text'])
+    expect(post.requestId).toMatch(/^[0-9a-f-]{36}$/i)
+    expect(request.mock.calls[2]?.[1]?.method).toBeUndefined()
+    expect(JSON.stringify(tree)).toContain('Instruction saved for future Objective planning.')
   })
 
   it('refreshes after a stale-source response and does not retry the write', async () => {
@@ -152,7 +192,7 @@ describe('SessionObjectivePlanningInstructions', () => {
     vi.stubGlobal('fetch', request)
     const view = runner('session_1')
     view.render(); await settle(); let tree = view.render()
-    call(elements(tree, 'select')[0], 'onChange', { target: { value: source.inputId } }); tree = view.render()
+    call(elements(tree, 'select')[0], 'onChange', { target: { value: sourceValue(source.sourceKind, source.sourceId) } }); tree = view.render()
     call(elements(tree, 'input').find(input => input.props.type === 'checkbox')!, 'onChange', { target: { checked: true } }); tree = view.render()
     await call(elements(tree, 'button').find(button => button.props.children === 'Confirm and save')!, 'onClick')
     await settle(); tree = view.render()
@@ -170,7 +210,7 @@ describe('SessionObjectivePlanningInstructions', () => {
     vi.stubGlobal('fetch', request)
     const view = runner('session_1')
     view.render(); await settle(); let tree = view.render()
-    call(elements(tree, 'select')[0]!, 'onChange', { target: { value: source.inputId } }); tree = view.render()
+    call(elements(tree, 'select')[0]!, 'onChange', { target: { value: sourceValue(source.sourceKind, source.sourceId) } }); tree = view.render()
     const draft = 'A focused planning preference.'
     call(elements(tree, 'textarea')[0]!, 'onChange', { target: { value: draft } }); tree = view.render()
     call(elements(tree, 'input').find(input => input.props.type === 'checkbox')!, 'onChange', { target: { checked: true } }); tree = view.render()
