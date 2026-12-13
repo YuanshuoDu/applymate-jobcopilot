@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto"
+import { Queue, Worker } from "bullmq"
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
 import { Pool, type PoolClient } from "pg"
+import { Redis } from "ioredis"
 import type { HarnessModelRequest, ModelAdapter, ModelCapabilityProfile } from "@jobcopilot/agent-model"
 import { ROLE_RESULT_SCHEMA } from "../subagents/role-results.js"
 import { taskGraphItemId } from "../subagents/task-graph-snapshot.js"
@@ -9,9 +11,10 @@ import { createPgNativeVerificationPort } from "../subagents/pg-native-verificat
 import { NATIVE_VERIFICATION_MODEL_REPORT_SCHEMA, parseNativeVerificationControl } from "../subagents/native-verification-contract.js"
 import { parseNativeVerificationPacket } from "../subagents/native-verification-packet.js"
 import { readRootAllTerminalResultProjection } from "./turn-engine-root-terminal-result-projection.js"
-import type { PgSubagentPool } from "../subagents/types.js"
+import type { PgSubagentPool, SubagentJobPayload } from "../subagents/types.js"
 
 const DATABASE_NAME = "applymate_agent_brain_ci"
+const RUN_REDIS_INTEGRATION = process.env.RUN_AGENT_TURN_REDIS_INTEGRATION === "1"
 function disposableUrl(): string | null {
   const required = process.env.AGENT_RUNTIME_PG_TEST_REQUIRED === "true", value = process.env.AGENT_RUNTIME_PG_TEST_URL
   if (process.env.CI !== "true" && !required) return null
@@ -26,7 +29,24 @@ function disposableUrl(): string | null {
   }
   return value
 }
-const databaseUrl = disposableUrl(), describePg = databaseUrl ? describe : describe.skip
+function dedicatedRedisUrl(): string | null {
+  const required = process.env.CI === "true" || RUN_REDIS_INTEGRATION
+  if (!required) return null
+  if (!RUN_REDIS_INTEGRATION || process.env.AGENT_TURN_REDIS_TEST_DISPOSABLE !== "true") {
+    throw new Error("Root terminal native verification queue needs the explicitly disposable Redis service")
+  }
+  const value = process.env.AGENT_TURN_REDIS_TEST_URL
+  if (!value) throw new Error("Root terminal native verification queue requires AGENT_TURN_REDIS_TEST_URL")
+  const url = new URL(value)
+  if (url.protocol !== "redis:" || !["127.0.0.1", "localhost", "::1"].includes(url.hostname)
+    || url.port !== "6379" || url.pathname !== "/15" || url.username || url.password || url.search || url.hash
+    || process.env.REDIS_URL !== value) {
+    throw new Error("Root terminal native verification queue accepts only the disposable loopback Redis DB 15 URL")
+  }
+  return value
+}
+const databaseUrl = disposableUrl(), redisUrl = dedicatedRedisUrl()
+const describePg = databaseUrl && redisUrl ? describe : describe.skip
 const suffix = randomUUID(), ids = {
   user: `root-terminal-native-user-${suffix}`, session: `root-terminal-native-session-${suffix}`,
   job: randomUUID(),
@@ -40,6 +60,11 @@ const scope: TaskGraphExecutionScope = { userId: ids.user, sessionId: ids.sessio
   parentTaskId: ids.root, stepId: ids.rootStep, turnLeaseOwner: ids.turnOwner, turnLeaseVersion: 1,
   parentLeaseOwner: ids.taskOwner, parentAttemptCount: 1 }
 let pool: Pool | undefined
+let redis: Redis | undefined
+const queues: Queue<SubagentJobPayload>[] = []
+const workers: Worker<SubagentJobPayload>[] = []
+const managers: Array<{ shutdown(): Promise<void> }> = []
+let closeSharedRedisConnections: (() => Promise<void>) | undefined
 
 async function seed(): Promise<void> {
   await pool!.query(`INSERT INTO "User" ("id", "email", "updatedAt") VALUES ($1, $2, CURRENT_TIMESTAMP)`,
@@ -71,18 +96,19 @@ async function seed(): Promise<void> {
     VALUES ($1, $2, $3, $4, 0, 1, 'streaming', 0, '[]'::jsonb, '{}'::jsonb)`, [ids.rootStep, ids.session, ids.turn, ids.root])
 }
 
-type ProductionWorkerPhase = "analyst_source" | "native_auditor"
+type ProductionWorkerPhase = Readonly<{ kind: "analyst_source"; sourceTrace: SourceModelTrace }> | Readonly<{ kind: "native_auditor" }>
 const NON_COMPLETED_WORKER_OUTCOMES = new Set(["retrying", "failed", "waiting", "waiting_for_user", "interrupted", "skipped", "lease_lost"])
-const SOURCE_SEARCH_CALL_ID = "root-terminal-native-source-search"
 type SourceModelTrace = { searchCalls: number; successfulReceiptReads: number }
+type ProductionWorkerTrace = { completedTaskIds: string[]; auditorStartedTaskIds: string[] }
+function sourceSearchCallId(taskId: string): string { return `root-terminal-native-source-search-${taskId}` }
 
 function record(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null
 }
 
-function sourceEvidenceFromSearchReceipt(request: HarnessModelRequest): { id: string; kind: "job"; ref: string; source: string } {
+function sourceEvidenceFromSearchReceipt(request: HarnessModelRequest, callId: string): { id: string; kind: "job"; ref: string; source: string } {
   const receipts = request.messages.flatMap(message => message.role === "tool"
-    ? message.content.flatMap(part => part.type === "tool_result" && part.toolUseId === SOURCE_SEARCH_CALL_ID ? [part] : [])
+    ? message.content.flatMap(part => part.type === "tool_result" && part.toolUseId === callId ? [part] : [])
     : [])
   const receipt = receipts[0]
   if (receipts.length !== 1 || !receipt || receipt.isError === true) throw new Error("root_terminal_native_source_search_receipt_unavailable")
@@ -96,10 +122,12 @@ function sourceEvidenceFromSearchReceipt(request: HarnessModelRequest): { id: st
   return { id: `read:job:${job.id}`, kind: "job", ref: job.id, source: job.source }
 }
 
-async function completeWithProductionWorker(taskId: string, phase: ProductionWorkerPhase, sourceTrace?: SourceModelTrace): Promise<string> {
-  const [{ AgentTreeManager }, { createProductionChildExecutor }, { PgSubagentTaskStore }, { runSubagentQueueJob }] = await Promise.all([
+async function createProductionQueueWorker(queueName: string, phases: ReadonlyMap<string, ProductionWorkerPhase>, trace: ProductionWorkerTrace) {
+  const [{ AgentTreeManager }, { createProductionChildExecutor }, { PgSubagentTaskStore },
+    { runSubagentQueueJob }, { runWithSubagentConcurrencyDeferral }, { parseSubagentJobPayload }, { parseSubagentDispatchJobId }] = await Promise.all([
     import("../subagents/manager.js"), import("../subagents/production-child-runtime.js"),
     import("../subagents/pg-store.js"), import("../../queue/subagent-pause-dispatch.js"),
+    import("../../queue/subagent-concurrency-deferral.js"), import("../subagents/types.js"), import("../subagents/dispatch-identity.js"),
   ])
   const profile: ModelCapabilityProfile = { provider: "fixture", model: "root-terminal-native-verifier", nativeTools: true,
     structuredOutput: true, streaming: true, continuationCursor: false, supportsParallelTools: false,
@@ -108,9 +136,11 @@ async function completeWithProductionWorker(taskId: string, phase: ProductionWor
   const executor = createProductionChildExecutor({ pool: pool!, authorizeUsage: async () => ({ outputReservationRequired: false,
     maxOutputTokens: null, settle: async () => undefined, settleUnknown: async () => undefined }),
     modelRuntimeFactory: ({ task }) => {
-      if (task.id !== taskId) throw new Error("root_terminal_native_model_task_unavailable")
+      const phase = phases.get(task.id)
+      if (!phase) throw new Error("root_terminal_native_model_task_unavailable")
       let output: string
       if (task.role === "auditor" && task.taskType === "native_verification") {
+        if (phase.kind !== "native_auditor") throw new Error("root_terminal_native_model_role_unavailable")
         const control = parseNativeVerificationControl(task.expectedOutputSchema)
         const packet = control ? parseNativeVerificationPacket(task.context, control) : null
         if (!packet) throw new Error("root_terminal_native_model_packet_unavailable")
@@ -118,19 +148,20 @@ async function completeWithProductionWorker(taskId: string, phase: ProductionWor
           criteria: packet.criteria.map(item => ({ criterionId: item.criterionId, disposition: "passed", reasonCode: "meets_criterion",
             evidenceReferenceIds: [packet.target.referenceId, ...packet.evidence.filter(entry => entry.kind === "tool_result").map(entry => entry.referenceId)] })) })
       } else if (task.role === "analyst" && task.taskType === "research") {
-        if (phase !== "analyst_source") throw new Error("root_terminal_native_model_role_unavailable")
+        if (phase.kind !== "analyst_source") throw new Error("root_terminal_native_model_role_unavailable")
+        const callId = sourceSearchCallId(task.id)
         let calls = 0
         return { id: "root-terminal-native-verifier", profile, async *stream(request: HarnessModelRequest) {
           calls += 1
           if (calls === 1) {
-            if (sourceTrace) sourceTrace.searchCalls += 1
-            yield { type: "tool_call_completed", callId: SOURCE_SEARCH_CALL_ID, name: "jobs.search",
+            phase.sourceTrace.searchCalls += 1
+            yield { type: "tool_call_completed", callId, name: "jobs.search",
               arguments: { target: "Research Engineer", location: "Dublin", source: "agent", limit: 5 } }
             yield { type: "completed", finishReason: "tool_calls" }
             return
           }
-          const evidence = sourceEvidenceFromSearchReceipt(request)
-          if (sourceTrace) sourceTrace.successfulReceiptReads += 1
+          const evidence = sourceEvidenceFromSearchReceipt(request, callId)
+          phase.sourceTrace.successfulReceiptReads += 1
           output = JSON.stringify({ schemaVersion: ROLE_RESULT_SCHEMA, role: "analyst", status: "completed",
             findings: [{ jobId: evidence.ref, score: 8, evidenceIds: [evidence.id] }], evidence: [evidence],
             summary: "One synthetic source fact." })
@@ -140,21 +171,44 @@ async function completeWithProductionWorker(taskId: string, phase: ProductionWor
         } } satisfies ModelAdapter
       } else throw new Error("root_terminal_native_model_role_unavailable")
       return { id: "root-terminal-native-verifier", profile, async *stream(_request: HarnessModelRequest) {
+        if (phase.kind === "native_auditor") trace.auditorStartedTaskIds.push(task.id)
         yield { type: "text_delta", text: output }
         yield { type: "usage", inputTokens: 23, outputTokens: 7, estimatedCostUsd: 0.001 }
         yield { type: "completed", finishReason: "stop" }
       } } satisfies ModelAdapter
     } })
   const manager = new AgentTreeManager(new PgSubagentTaskStore(pool!))
-  try {
-    const outcome = await runSubagentQueueJob(pool as unknown as PgSubagentPool, manager, executor,
-      { taskId, sessionId: ids.session, rootTaskId: ids.root, ownerId: `root-terminal-native-${randomUUID()}` })
+  const worker = new Worker<SubagentJobPayload>(queueName, async (job, token) => {
+    const payload = parseSubagentJobPayload(job.data)
+    const identity = payload && parseSubagentDispatchJobId(job.id, payload.taskId)
+    if (!payload || !identity) throw new Error("root_terminal_native_dispatch_identity_invalid")
+    const outcome = await runWithSubagentConcurrencyDeferral({ job, token, run: () =>
+      runSubagentQueueJob(pool as unknown as PgSubagentPool, manager, executor, payload, identity) })
     if (outcome.status !== "completed") {
       const status = NON_COMPLETED_WORKER_OUTCOMES.has(outcome.status) ? outcome.status : "unknown"
-      throw new Error(`root_terminal_native_${phase}_${status}`)
+      throw new Error(`root_terminal_native_queue_${status}`)
     }
-    return taskId
-  } finally { await manager.shutdown() }
+    trace.completedTaskIds.push(identity.taskId)
+    return { taskId: identity.taskId, status: "completed" }
+  }, { connection: redis!, skipVersionCheck: true, concurrency: 1 })
+  workers.push(worker)
+  managers.push(manager)
+  await worker.waitUntilReady()
+  return { worker, manager }
+}
+
+async function waitForCompletedQueueJob(queue: Queue<SubagentJobPayload>, jobId: string): Promise<void> {
+  const deadline = Date.now() + 15_000
+  while (Date.now() < deadline) {
+    const job = await queue.getJob(jobId)
+    if (job) {
+      const state = await job.getState()
+      if (state === "completed") return
+      if (state === "failed") throw new Error("root_terminal_native_queue_job_failed")
+    }
+    await new Promise(resolve => setTimeout(resolve, 25))
+  }
+  throw new Error("root_terminal_native_queue_job_timeout")
 }
 
 async function readProjection(client: PoolClient, expectedDescendantCount = 2) {
@@ -165,8 +219,23 @@ async function rejectedProjection(client: PoolClient, expectedDescendantCount = 
 }
 
 describePg("Root terminal native verification receipts on disposable PostgreSQL", () => {
-  beforeAll(async () => { pool = new Pool({ connectionString: databaseUrl!, max: 6 }); await seed() })
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: databaseUrl!, max: 6 })
+    redis = new Redis(redisUrl!, { lazyConnect: true, maxRetriesPerRequest: null, enableReadyCheck: false,
+      connectTimeout: 2_000, retryStrategy: attempt => attempt > 3 ? null : 100 })
+    await redis.connect()
+    await redis.ping()
+    await seed()
+  })
   afterAll(async () => {
+    for (const worker of workers.reverse()) await worker.close().catch(() => undefined)
+    for (const manager of managers.reverse()) await manager.shutdown().catch(() => undefined)
+    for (const queue of queues.reverse()) {
+      await queue.obliterate({ force: true }).catch(() => undefined)
+      await queue.close().catch(() => undefined)
+    }
+    if (redis && redis.status !== "end") await redis.quit().catch(() => redis?.disconnect())
+    await closeSharedRedisConnections?.().catch(() => undefined)
     if (!pool) return
     await pool.query(`DELETE FROM "agent_outbox" WHERE "aggregateId" = $1`, [ids.session])
     await pool.query(`DELETE FROM "User" WHERE "id" = $1`, [ids.user])
@@ -175,6 +244,12 @@ describePg("Root terminal native verification receipts on disposable PostgreSQL"
 
   it("replays one real issuance, completes via the production worker, and projects only its bounded proof", async () => {
     const { createPgTaskGraphCommandPort } = await import("../subagents/pg-task-graph-command-port.js")
+    const dispatchModule = await import("../../queue/subagent-queue.js")
+    closeSharedRedisConnections = (await import("../../redis.js")).closeSharedRedisConnections
+    const queueName = `agent-subagents-root-terminal-native-${suffix}`
+    const dispatchQueue = new Queue<SubagentJobPayload>(queueName, { connection: redis!, skipVersionCheck: true })
+    queues.push(dispatchQueue)
+    await dispatchQueue.waitUntilReady()
     const graphWriter = createPgTaskGraphCommandPort(pool as unknown as PgSubagentPool)
     const source = await graphWriter.appendNativeCoordination!({ scope,
       request: { kind: "spawn", idempotencyKey: `root-terminal-source:${suffix}`, role: "analyst", taskType: "research",
@@ -182,8 +257,15 @@ describePg("Root terminal native verification receipts on disposable PostgreSQL"
       outputSchemaMarker: { schemaVersion: ROLE_RESULT_SCHEMA, role: "analyst" } })
     const sourceTaskId = source.child.taskId
     const sourceTrace: SourceModelTrace = { searchCalls: 0, successfulReceiptReads: 0 }
-    await completeWithProductionWorker(sourceTaskId, "analyst_source", sourceTrace)
+    const phases = new Map<string, ProductionWorkerPhase>([[sourceTaskId, { kind: "analyst_source", sourceTrace }]])
+    const workerTrace: ProductionWorkerTrace = { completedTaskIds: [], auditorStartedTaskIds: [] }
+    const runtime = await createProductionQueueWorker(queueName, phases, workerTrace)
+    expect(await dispatchModule.dispatchPendingSubagentOutbox(pool as unknown as PgSubagentPool, dispatchQueue, 1, ids.session)).toBe(1)
+    const sourceJobId = dispatchModule.subagentJobId(sourceTaskId)
+    await waitForCompletedQueueJob(dispatchQueue, sourceJobId)
+    expect(workerTrace.completedTaskIds).toEqual([sourceTaskId])
     expect(sourceTrace).toEqual({ searchCalls: 1, successfulReceiptReads: 1 })
+    const sourceCallId = sourceSearchCallId(sourceTaskId)
     const searchItems = await pool!.query<{ calls: number; results: number; jobId: string | null; jobSource: string | null }>(`SELECT
       (SELECT COUNT(*)::int FROM "agent_items" WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" = $3
         AND "type" = 'tool_call' AND "status" = 'completed' AND "content"->>'toolCallId' = $4
@@ -195,7 +277,7 @@ describePg("Root terminal native verification receipts on disposable PostgreSQL"
         AND "type" = 'tool_result' AND "content"->>'toolCallId' = $4 LIMIT 1) AS "jobId",
       (SELECT "content"->'output'->'jobs'->0->>'source' FROM "agent_items" WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" = $3
         AND "type" = 'tool_result' AND "content"->>'toolCallId' = $4 LIMIT 1) AS "jobSource"`,
-    [ids.session, ids.turn, sourceTaskId, SOURCE_SEARCH_CALL_ID])
+    [ids.session, ids.turn, sourceTaskId, sourceCallId])
     expect(searchItems.rows[0]).toEqual({ calls: 1, results: 1, jobId: ids.job, jobSource: "agent" })
     const graph = await pool!.query<{ count: number }>(`SELECT COUNT(*)::int AS "count" FROM "agent_items"
       WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "taskId" = $4 AND "type" = 'task_graph'` ,
@@ -209,6 +291,7 @@ describePg("Root terminal native verification receipts on disposable PostgreSQL"
     expect(first.controlTaskIds).toHaveLength(1)
     expect(replay.controlTaskIds).toEqual(first.controlTaskIds)
     const controlTaskId = first.controlTaskIds[0]!
+    phases.set(controlTaskId, { kind: "native_auditor" })
     const durable = await pool!.query(`SELECT
       (SELECT COUNT(*)::int FROM "agent_events" WHERE "sessionId" = $1 AND "type" = 'native_verification.requested'
         AND "taskId" = $2 AND "idempotencyKey" = $3) AS "requests",
@@ -218,7 +301,11 @@ describePg("Root terminal native verification receipts on disposable PostgreSQL"
           AND "type" = 'native_verification.requested' AND "taskId" = $2)) AS "eventOutboxes"`,
     [ids.session, controlTaskId, `native-verification-request:${(await readControlOperation(controlTaskId))}`, `subagent-dispatch:${controlTaskId}`])
     expect(durable.rows[0]).toEqual({ requests: 1, dispatches: 1, eventOutboxes: 1 })
-    await completeWithProductionWorker(controlTaskId, "native_auditor")
+    expect(await dispatchModule.dispatchPendingSubagentOutbox(pool as unknown as PgSubagentPool, dispatchQueue, 1, ids.session)).toBe(1)
+    const controlJobId = dispatchModule.subagentJobId(controlTaskId)
+    await waitForCompletedQueueJob(dispatchQueue, controlJobId)
+    expect(workerTrace.completedTaskIds).toEqual([sourceTaskId, controlTaskId])
+    expect(workerTrace.auditorStartedTaskIds).toEqual([controlTaskId])
 
     const client = await pool!.connect()
     try {
@@ -351,6 +438,102 @@ describePg("Root terminal native verification receipts on disposable PostgreSQL"
       await client.query("ROLLBACK").catch(() => undefined)
       throw error
     } finally { client.release() }
+
+    const secondCandidate = `${goal} after a second current read`
+    const second = await port.ensureRootGoal({ scope, candidateText: secondCandidate })
+    const secondReplay = await port.ensureRootGoal({ scope, candidateText: secondCandidate })
+    expect(second.status).toBe("pending")
+    expect(secondReplay.status).toBe("pending")
+    expect(second.controlTaskIds).toHaveLength(2)
+    expect(secondReplay.controlTaskIds).toEqual(second.controlTaskIds)
+    expect(second.pendingControlTaskIds).toHaveLength(1)
+    expect(second.pendingTaskIds).toEqual(second.pendingControlTaskIds)
+    const unclaimedAuditorId = second.pendingControlTaskIds[0]!
+    const unclaimedTask = await pool!.query<{ path: string; status: string; attemptCount: number; leaseOwner: string | null;
+      leaseExpiresAt: Date | null; result: unknown }>(`SELECT "path", "status", "attemptCount", "leaseOwner", "leaseExpiresAt", "result"
+        FROM "sub_agent_tasks" WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3
+          AND "rootTaskId" = $4 AND "parentTaskId" = $4 AND "role" = 'auditor' AND "taskType" = 'native_verification'`,
+    [unclaimedAuditorId, ids.session, ids.turn, ids.root])
+    expect(unclaimedTask.rows).toHaveLength(1)
+    expect(unclaimedTask.rows[0]).toMatchObject({ status: "queued", attemptCount: 0, leaseOwner: null, result: null })
+    expect(unclaimedTask.rows[0]?.leaseExpiresAt).toBeNull()
+    const unclaimedPath = unclaimedTask.rows[0]?.path
+    if (!unclaimedPath) throw new Error("root_terminal_native_unclaimed_path_unavailable")
+
+    const unclaimedOperation = await readControlOperation(unclaimedAuditorId)
+    const unclaimedIssuance = await pool!.query(`SELECT
+      (SELECT COUNT(*)::int FROM "agent_events" WHERE "sessionId" = $1 AND "type" = 'native_verification.requested'
+        AND "taskId" = $2 AND "idempotencyKey" = $3) AS "requests",
+      (SELECT COUNT(*)::int FROM "agent_outbox" WHERE "aggregateId" = $1 AND "idempotencyKey" = $4) AS "dispatches",
+      (SELECT COUNT(*)::int FROM "agent_outbox" WHERE "aggregateId" = $1 AND "topic" = 'agent.session.event'
+        AND "idempotencyKey" IN (SELECT 'agent-event:' || "id" FROM "agent_events" WHERE "sessionId" = $1
+          AND "type" = 'native_verification.requested' AND "taskId" = $2)) AS "eventOutboxes"`,
+    [ids.session, unclaimedAuditorId, `native-verification-request:${unclaimedOperation}`, `subagent-dispatch:${unclaimedAuditorId}`])
+    expect(unclaimedIssuance.rows[0]).toEqual({ requests: 1, dispatches: 1, eventOutboxes: 1 })
+
+    const unclaimedQueue = new Queue<SubagentJobPayload>(`agent-subagents-root-terminal-native-unclaimed-${suffix}`,
+      { connection: redis!, skipVersionCheck: true })
+    queues.push(unclaimedQueue)
+    await unclaimedQueue.waitUntilReady()
+    expect(await dispatchModule.dispatchPendingSubagentOutbox(pool as unknown as PgSubagentPool,
+      unclaimedQueue, 1, ids.session)).toBe(1)
+    const unclaimedJobId = dispatchModule.subagentJobId(unclaimedAuditorId)
+    const unclaimedJob = await unclaimedQueue.getJob(unclaimedJobId)
+    expect(unclaimedJob).toBeDefined()
+    expect(await unclaimedJob!.getState()).toBe("waiting")
+    expect(unclaimedJob!.attemptsMade).toBe(0)
+
+    expect(await runtime.manager.interruptSubtree(ids.session, ids.root, unclaimedPath)).toBe(1)
+    const interruptedTask = await pool!.query<{ status: string; attemptCount: number; leaseOwner: string | null;
+      leaseExpiresAt: Date | null; result: unknown }>(`SELECT "status", "attemptCount", "leaseOwner", "leaseExpiresAt", "result"
+        FROM "sub_agent_tasks" WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3
+          AND "rootTaskId" = $4 AND "parentTaskId" = $4`, [unclaimedAuditorId, ids.session, ids.turn, ids.root])
+    expect(interruptedTask.rows).toHaveLength(1)
+    expect(interruptedTask.rows[0]).toMatchObject({ status: "interrupted", attemptCount: 0, leaseOwner: null, result: null })
+    expect(interruptedTask.rows[0]?.leaseExpiresAt).toBeNull()
+    expect(await unclaimedJob!.getState()).toBe("waiting")
+    expect(unclaimedJob!.attemptsMade).toBe(0)
+    expect(workerTrace.completedTaskIds).toEqual([sourceTaskId, controlTaskId])
+    expect(workerTrace.auditorStartedTaskIds).toEqual([controlTaskId])
+
+    const uncertain = await port.ensureRootGoal({ scope, candidateText: secondCandidate })
+    const uncertainReplay = await port.ensureRootGoal({ scope, candidateText: secondCandidate })
+    expect(uncertain.status).toBe("uncertain")
+    expect(uncertainReplay.status).toBe("uncertain")
+    expect(uncertain.controlTaskIds).toEqual(second.controlTaskIds)
+    expect(uncertainReplay.controlTaskIds).toEqual(second.controlTaskIds)
+    expect(uncertain.feedback).toMatchObject([{ controlTaskId: unclaimedAuditorId, targetTaskId: ids.root,
+      disposition: "uncertain", criteria: [] }])
+    expect(uncertainReplay.feedback).toEqual(uncertain.feedback)
+    const replayedIssuance = await pool!.query(`SELECT
+      (SELECT COUNT(*)::int FROM "agent_events" WHERE "sessionId" = $1 AND "type" = 'native_verification.requested'
+        AND "taskId" = $2 AND "idempotencyKey" = $3) AS "requests",
+      (SELECT COUNT(*)::int FROM "agent_outbox" WHERE "aggregateId" = $1 AND "idempotencyKey" = $4) AS "dispatches",
+      (SELECT COUNT(*)::int FROM "agent_outbox" WHERE "aggregateId" = $1 AND "topic" = 'agent.session.event'
+        AND "idempotencyKey" IN (SELECT 'agent-event:' || "id" FROM "agent_events" WHERE "sessionId" = $1
+          AND "type" = 'native_verification.requested' AND "taskId" = $2)) AS "eventOutboxes"`,
+    [ids.session, unclaimedAuditorId, `native-verification-request:${unclaimedOperation}`, `subagent-dispatch:${unclaimedAuditorId}`])
+    expect(replayedIssuance.rows[0]).toEqual({ requests: 1, dispatches: 1, eventOutboxes: 1 })
+
+    const terminalClient = await pool!.connect()
+    try {
+      await terminalClient.query("BEGIN")
+      await terminalClient.query(`SELECT set_config('app.user_id', $1, true)`, [ids.user])
+      const projection = await readProjection(terminalClient, 3)
+      expect(projection.nodes).toHaveLength(1)
+      expect(projection.nativeControls).toHaveLength(2)
+      expect(projection.nativeControls).toContainEqual(expect.objectContaining({ taskId: controlTaskId,
+        status: "completed", disposition: "passed" }))
+      expect(projection.nativeControls).toContainEqual(expect.objectContaining({ taskId: unclaimedAuditorId,
+        status: "interrupted", disposition: "uncertain", reportDigest: null }))
+      expect(JSON.stringify(projection)).not.toContain(goal)
+      expect(JSON.stringify(projection)).not.toContain(criteria[0])
+      expect(JSON.stringify(projection)).not.toContain(secondCandidate)
+      await terminalClient.query("COMMIT")
+    } catch (error) {
+      await terminalClient.query("ROLLBACK").catch(() => undefined)
+      throw error
+    } finally { terminalClient.release() }
   }, 60_000)
 })
 

@@ -146,7 +146,9 @@ async function verifyControl(client: Queryable, scope: NativeVerificationReadSco
     || control.owner.rootTaskId !== scope.rootTaskId || control.owner.parentTaskId !== scope.rootTaskId
     || !packetTargetMatchesControl(proof) || digestNativeVerificationValue(packet) !== control.evidencePacketDigest
     || digestNativeVerificationValue(packet.goal) !== control.goalDigest || digestNativeVerificationValue(packet.criteria) !== control.criteriaDigest
-    || !TERMINAL.has(task.status as TerminalStatus) || !Number.isSafeInteger(task.attemptCount) || task.attemptCount < 1) return unavailable()
+    || !TERMINAL.has(task.status as TerminalStatus)) return unavailable()
+  const minimumAttemptCount = task.status === "completed" ? 1 : 0
+  if (!Number.isSafeInteger(task.attemptCount) || task.attemptCount < minimumAttemptCount) return unavailable()
   const request = receipt(proof)
   const events = await client.query<Row>(`SELECT event."id", event."sessionId", event."turnId", event."itemId", event."taskId", event."sequence",
       event."type", event."actor", event."correlationId", event."causationId", event."idempotencyKey", event."payload"

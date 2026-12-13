@@ -154,6 +154,9 @@ describe("native verification terminal request receipts", () => {
     proofsMock.mockResolvedValue([proof({ task: { ...proof().task, attemptCount: 2 } })])
     await expect(read(client()))
       .rejects.toThrow("root_terminal_native_control_unavailable")
+    proofsMock.mockResolvedValue([proof({ task: { ...proof().task, attemptCount: 0 } })])
+    await expect(read(client()))
+      .rejects.toThrow("root_terminal_native_control_unavailable")
     proofsMock.mockResolvedValue([proof({ task: { ...proof().task, status: "failed", result: { nativeVerificationReport: report } }, report: null, reportDigest: null, disposition: "uncertain" })])
     await expect(read(client()))
       .rejects.toThrow("root_terminal_native_control_unavailable")
@@ -162,4 +165,31 @@ describe("native verification terminal request receipts", () => {
       { taskId: control.controlTaskId, status: "failed", disposition: "uncertain", reportDigest: null },
     ])
   })
+
+  it.each(["failed", "interrupted", "cancelled", "closed"] as const)(
+    "projects a pre-claim %s control as uncertain at attempt zero without a report",
+    async status => {
+      proofsMock.mockResolvedValue([proof({
+        task: { ...proof().task, status, attemptCount: 0, result: null },
+        report: null, reportDigest: null, disposition: "uncertain",
+      })])
+      const result = await read(client())
+      expect(result).toMatchObject([{
+        taskId: control.controlTaskId, status, disposition: "uncertain", reportDigest: null,
+      }])
+      expect(JSON.stringify(result)).not.toContain(packet.goal)
+      expect(JSON.stringify(result)).not.toContain(report.criteria[0]?.criterionId)
+    },
+  )
+
+  it.each([-1, 1.5, Number.MAX_SAFE_INTEGER + 1])(
+    "rejects an invalid non-success attempt count (%s)",
+    async attemptCount => {
+      proofsMock.mockResolvedValue([proof({
+        task: { ...proof().task, status: "failed", attemptCount, result: null },
+        report: null, reportDigest: null, disposition: "uncertain",
+      })])
+      await expect(read(client())).rejects.toThrow("root_terminal_native_control_unavailable")
+    },
+  )
 })
