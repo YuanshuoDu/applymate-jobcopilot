@@ -36,8 +36,11 @@ describe('SelectedTaskDetailsPanel', () => {
     }
     const html = renderToStaticMarkup(<SelectedTaskDetailsPanel
       sessionId="session-1" selectedNode={rootNode} selectedWorker={null} selectedTurn={null} selectedItem={undefined}
-      tasks={[]} turns={[]} items={[]} treeNodes={[rootNode]} lifecycleRevision={0}
-      onSelectNode={vi.fn()} onReturnToCurrent={vi.fn()} onAccepted={vi.fn()} onConflict={vi.fn()}
+      tasks={[]} turns={[]} items={[]} lifecycleRevision={0}
+      onSelectNode={vi.fn()} onReturnToCurrent={vi.fn()}
+      onOpenWaitTarget={vi.fn(async (_parent: ChildWorkerTask, _taskId: string, _targetIds: readonly string[]) => 'unavailable' as const)}
+      onWaitScopeChange={vi.fn((_parent: ChildWorkerTask, _targetIds: readonly string[], _stateKey: string) => {})}
+      onAccepted={vi.fn()} onConflict={vi.fn()}
     />)
     expect(html).toContain('This model attempt stopped before producing output')
     expect(html).toContain('existing usage reservation holds the remaining allowance')
