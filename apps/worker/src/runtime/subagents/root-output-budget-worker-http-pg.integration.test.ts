@@ -227,6 +227,12 @@ type Reservation = {
   status: string; reservedOutputTokens: number; actualOutputTokens: number | null
   startedAt: Date | null; settledAt: Date | null; outcomeStatus: string | null
 }
+type DispatchLeaseWitness = {
+  aggregateId: string; topic: string; idempotencyKey: string; payload: unknown; attemptCount: number
+  publishedAt: Date | null; lastError: string | null; turnId: string; sessionId: string; userId: string
+  source: string; status: string; leaseOwnerId: string | null; leaseVersion: number
+  leaseStartedAt: Date | null; leaseExpiresAt: Date | null
+}
 
 const describePg = enabled ? describe : describe.skip
 describePg("Worker HTTP shared Root output budget on disposable services", () => {
@@ -268,6 +274,32 @@ describePg("Worker HTTP shared Root output budget on disposable services", () =>
       worker = launchWorker({ userId, sessionId, turnId, jobId }, server.url, secret)
       await worker.waitForMarker("worker_ready", 60_000)
       await worker.waitForMarker("root_started")
+      const { rows: dispatches } = await pool.query<DispatchLeaseWitness>(
+        `SELECT dispatch."aggregateId", dispatch."topic", dispatch."idempotencyKey", dispatch."payload",
+                dispatch."attemptCount", dispatch."publishedAt", dispatch."lastError",
+                turn."id" AS "turnId", turn."sessionId", turn."userId", turn."source", turn."status",
+                turn."leaseOwnerId", turn."leaseVersion", turn."leaseStartedAt", turn."leaseExpiresAt"
+         FROM "agent_outbox" AS dispatch
+         JOIN "agent_turns" AS turn
+           ON turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3
+         JOIN "agent_sessions" AS session
+           ON session."id" = turn."sessionId" AND session."userId" = turn."userId"
+         WHERE dispatch."topic" = $4 AND dispatch."aggregateId" = $2 AND dispatch."idempotencyKey" = $5`,
+        [turnId, sessionId, userId, "agent.turn.dispatch", `turn-dispatch:${turnId}`],
+      )
+      expect(dispatches).toHaveLength(1)
+      const dispatch = dispatches[0]!
+      expect(dispatch).toMatchObject({
+        aggregateId: sessionId, topic: "agent.turn.dispatch", idempotencyKey: `turn-dispatch:${turnId}`,
+        attemptCount: 1, publishedAt: expect.any(Date), lastError: null,
+        turnId, sessionId, userId, source: "user", status: "in_progress",
+        leaseOwnerId: `web:${turnId}`, leaseVersion: 1,
+        leaseStartedAt: expect.any(Date), leaseExpiresAt: expect.any(Date),
+      })
+      expect(dispatch.payload).toEqual({ turnId, sessionId, ownerId: `web:${turnId}` })
+      // Published generation is attemptCount - 1; claimTurnLeaseForDispatch accepts only generation zero here.
+      expect(Math.max(0, dispatch.attemptCount - 1)).toBe(0)
+      expect(dispatch.leaseExpiresAt!.getTime()).toBeGreaterThan(Date.now())
       expect(worker.markers.filter(marker => marker.type === "root_started")).toEqual([{ type: "root_started", cap: 64 }])
       expect(exchanges.map(({ operation, status, cap }) => ({ operation, status, cap }))).toEqual([
         { operation: "authorize", status: 200, cap: 64 }, { operation: "start", status: 200, cap: 64 },

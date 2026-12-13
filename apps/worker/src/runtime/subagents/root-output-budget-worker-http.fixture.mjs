@@ -47,6 +47,7 @@ async function run(pool, ids) {
   const { ROLE_RESULT_SCHEMA } = await import("./role-results.ts")
   const { closeSharedRedisConnections } = await import("../../redis.ts")
   const { enqueueTurn } = await import("../turns/turn-queue.ts")
+  const { parseTurnJobPayload } = await import("../turns/lease.ts")
   stage = "runtime"
   const authorizeUsage = createWorkerUsageAuthorizer()
   let rootCalls = 0
@@ -117,6 +118,33 @@ async function run(pool, ids) {
       },
     }),
   })
+  // Capture the Web-owned dispatch before bootstrap starts the recovery scanner.
+  // Both direct enqueue and scanner publication must use this exact generation-0 payload.
+  stage = "web_dispatch"
+  const dispatchKey = `turn-dispatch:${ids.turnId}`
+  const dispatchResult = await pool.query(
+    `SELECT dispatch."aggregateId", dispatch."topic", dispatch."idempotencyKey", dispatch."payload",
+            dispatch."attemptCount", dispatch."publishedAt", dispatch."lastError",
+            turn."id" AS "turnId", turn."sessionId", turn."userId", turn."source", turn."status", turn."leaseOwnerId"
+     FROM "agent_outbox" AS dispatch
+     JOIN "agent_turns" AS turn
+       ON turn."id" = $2 AND turn."sessionId" = $3 AND turn."userId" = $4
+     JOIN "agent_sessions" AS session
+       ON session."id" = turn."sessionId" AND session."userId" = turn."userId"
+     WHERE dispatch."idempotencyKey" = $1`,
+    [dispatchKey, ids.turnId, ids.sessionId, ids.userId],
+  )
+  const dispatch = dispatchResult.rows[0]
+  const dispatchPayload = parseTurnJobPayload(dispatch?.payload)
+  if (dispatchResult.rows.length !== 1 || dispatch?.aggregateId !== ids.sessionId
+    || dispatch?.topic !== "agent.turn.dispatch" || dispatch?.idempotencyKey !== dispatchKey
+    || dispatch?.attemptCount !== 0 || dispatch?.publishedAt !== null || dispatch?.lastError !== null
+    || dispatch?.turnId !== ids.turnId || dispatch?.sessionId !== ids.sessionId || dispatch?.userId !== ids.userId
+    || dispatch?.source !== "user" || dispatch?.status !== "queued" || dispatch?.leaseOwnerId !== null
+    || dispatchPayload?.turnId !== ids.turnId || dispatchPayload?.sessionId !== ids.sessionId
+    || dispatchPayload?.ownerId !== `web:${ids.turnId}`) {
+    throw new Error("web_dispatch_fixture_invalid")
+  }
   stage = "bootstrap"
   let bootstrap
   try {
@@ -133,7 +161,7 @@ async function run(pool, ids) {
       } },
     })
     stage = "enqueue"
-    await enqueueTurn(pool, bootstrap.turns.queue, { turnId: ids.turnId, sessionId: ids.sessionId, ownerId })
+    await enqueueTurn(pool, bootstrap.turns.queue, dispatchPayload)
     stage = "execution"
     const stop = command("shutdown", 85_000)
     report({ type: "worker_ready" })
