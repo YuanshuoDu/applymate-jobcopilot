@@ -45,16 +45,25 @@ type ReceiptInput = Readonly<{
 }>
 function digest(value: unknown): value is string { return typeof value === "string" && /^[a-f0-9]{64}$/.test(value) }
 
-/** Builds v2 only for the current Root; other task agendas retain the legacy shape. */
-export function buildCognitiveAgendaStepReceipt(input: ReceiptInput): CognitiveAgendaReceipt | null {
+function buildStepReceipt(input: ReceiptInput, projection: "current" | "unprojected"): CognitiveAgendaReceipt | null {
   const fence = { inputThroughSequence: input.inputThroughSequence, consumedInputIds: input.consumedInputIds }
   if (input.scope.taskId !== input.rootTaskId) return buildCognitiveAgendaReceipt({ ...input.scope, ...fence, agenda: input.agenda })
   let goalRevision: string | null = null
   try { const value = input.objectiveProgressGoalRevision?.(); goalRevision = digest(value) ? value : null } catch { goalRevision = null }
-  const currentSnapshot = objectiveProgressSnapshotFromContext(input.context)
+  const currentSnapshot = projection === "current" ? objectiveProgressSnapshotFromContext(input.context) : null
   const progressDelta = cognitiveAgendaProgressDelta({ previousReceipt: input.previousReceipt,
     scope: { sessionId: input.scope.sessionId, turnId: input.scope.turnId, taskId: input.scope.taskId },
     currentStepId: input.scope.stepId, goalRevision, currentPlanRevision: input.agenda.planRevision, currentSnapshot })
   return buildCognitiveAgendaReceipt({ ...input.scope, ...fence, agenda: input.agenda,
     objectiveProgress: { goalRevision, objectiveProgressSnapshot: currentSnapshot, progressDelta } })
+}
+
+/** Builds v2 only for the current Root; other task agendas retain the legacy shape. */
+export function buildCognitiveAgendaStepReceipt(input: ReceiptInput): CognitiveAgendaReceipt | null {
+  return buildStepReceipt(input, "current")
+}
+
+/** Rebuilds the prior server projection, which omitted the canonical progress block. */
+export function rebuildUnprojectedAgendaForResume(input: ReceiptInput): CognitiveAgendaReceipt | null {
+  return buildStepReceipt(input, "unprojected")
 }
