@@ -666,8 +666,10 @@ function spawnFixture(mode: "site" | "worker", workerUserId = ids.user,
   return child
 }
 
-function spawnObjectiveTailorWaveFixture(scope: { userId: string; sessionId: string; turnId: string }): Child {
-  const child = spawn(process.execPath, ["--import", "tsx", objectiveTailorWaveFixturePath, "resume", JSON.stringify(scope)], {
+function spawnObjectiveTailorWaveFixture(scope: { userId: string; sessionId: string; turnId: string },
+  receiptPhase?: "interrupt" | "recover"): Child {
+  const child = spawn(process.execPath, ["--import", "tsx", objectiveTailorWaveFixturePath, "resume", JSON.stringify(scope),
+    ...(receiptPhase ? [receiptPhase] : [])], {
     cwd: workerCwd,
     env: { ...process.env, ...objectiveTailorWorkerFlags("objective_wave"),
       DATABASE_URL: databaseUrl!, AGENT_RUNTIME_PG_TEST_URL: databaseUrl!,
@@ -4570,6 +4572,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     reviewedSessionIds.push(sessionId)
     reviewedSessionOwners.set(sessionId, userId)
     let sourceWorker: Child | undefined
+    let receiptReplayScoutTaskId: string | undefined
+    let receiptReplaySizeBytes: number | undefined
     let gate: ObjectiveFillWaveGate | undefined
     const priorReportScoreFloorWrite = process.env.AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED
     try {
@@ -4638,10 +4642,58 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       expect(startResponse.status).toBe(202)
       const started = await jsonResponse(startResponse), sourceTurnId = typeof started.turnId === "string" ? started.turnId : ""
       if (!sourceTurnId) throw new Error("Objective wave start returned no source Turn")
-      sourceWorker = spawnObjectiveTailorWaveFixture({ userId, sessionId, turnId: sourceTurnId })
+      sourceWorker = spawnObjectiveTailorWaveFixture({ userId, sessionId, turnId: sourceTurnId }, "interrupt")
       worker = sourceWorker
       await waitLine(sourceWorker, "TAILOR_WAVE_WORKER_READY resume", 90_000)
+      await waitLine(sourceWorker, "TAILOR_DISCOVERY_DURABLE_RESULT_READY", 240_000)
+      const interruptTurn = await testDb.agentTurn.findUniqueOrThrow({ where: { id: sourceTurnId }, select: {
+        userId: true, sessionId: true, rootTaskId: true, status: true,
+      } })
+      if (interruptTurn.userId !== userId || interruptTurn.sessionId !== sessionId || !interruptTurn.rootTaskId
+        || interruptTurn.status !== "in_progress") {
+        throw new Error("Objective discovery crash cut lost its owner Root")
+      }
+      const interruptScouts = await testDb.subAgentTask.findMany({ where: { sessionId, turnId: sourceTurnId,
+        rootTaskId: interruptTurn.rootTaskId, role: "scout", taskType: "job_discovery", goal: "Search lever for saved roles" },
+        select: { id: true, status: true, attemptCount: true } })
+      if (interruptScouts.length !== 1 || interruptScouts[0]?.status !== "running" || interruptScouts[0]?.attemptCount !== 1) {
+        throw new Error("Objective discovery crash cut did not retain the exact running Scout")
+      }
+      receiptReplayScoutTaskId = interruptScouts[0]!.id
+      const firstAttemptSteps = await testDb.agentStep.findMany({ where: { sessionId, turnId: sourceTurnId,
+        taskId: receiptReplayScoutTaskId, attempt: 1 }, select: { id: true } })
+      const firstAttemptItems = firstAttemptSteps.length ? await testDb.agentItem.findMany({ where: {
+        sessionId, turnId: sourceTurnId, taskId: receiptReplayScoutTaskId,
+        stepId: { in: firstAttemptSteps.map(step => step.id) },
+        type: { in: ["tool_call", "tool_result"] },
+      }, select: { type: true, content: true } }) : []
+      const discoveryCall = firstAttemptItems.map(item => jsonRecord(item.content)).find(content =>
+        content && content.toolName === "jobs.discover" && jsonString(content.input, "source") === "lever")
+      const discoveryCallId = discoveryCall && jsonString(discoveryCall, "toolCallId")
+      const discoveryResult = firstAttemptItems.map(item => jsonRecord(item.content)).find(content =>
+        content && content.toolCallId === discoveryCallId && Object.hasOwn(content, "output"))
+      const discoveryReference = jsonRecord(discoveryResult?.output)
+      if (!firstAttemptSteps.length || !discoveryCallId || discoveryCall?.status !== "completed"
+        || discoveryResult?.status !== "completed" || discoveryResult.errorCode !== null || !discoveryReference
+        || typeof discoveryReference.$ref !== "string" || !/^tool-result-[0-9a-f-]{36}$/.test(discoveryReference.$ref)
+        || !Number.isSafeInteger(discoveryReference.sizeBytes) || Number(discoveryReference.sizeBytes) <= 6 * 1024
+        || typeof discoveryReference.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(discoveryReference.sha256)) {
+        throw new Error("Objective discovery crash cut has no persisted durable result")
+      }
+      receiptReplaySizeBytes = Number(discoveryReference.sizeBytes)
+      const interruptedWorker = sourceWorker
+      interruptedWorker.kill("SIGKILL")
+      expect(await waitExit(interruptedWorker, 5_000)).toBe(true)
+      sourceWorker = undefined
+      worker = undefined
+      sourceWorker = spawnObjectiveTailorWaveFixture({ userId, sessionId, turnId: sourceTurnId }, "recover")
+      worker = sourceWorker
+      await waitLine(sourceWorker, "TAILOR_WAVE_WORKER_READY resume", 90_000)
+      await waitLine(sourceWorker, "TAILOR_DISCOVERY_REPLAY_READ_COMPLETE", 180_000)
+      await waitLine(sourceWorker, "TAILOR_DISCOVERY_INCOMPLETE_CONTROL_OBSERVED", 180_000)
       const sourceTerminal = await waitForAgentTurnTerminal(sourceTurnId, 240_000)
+      expect(sourceWorker.lines.some(line => line === "TAILOR_DISCOVERY_REPLAY_READ_COMPLETE")).toBe(true)
+      expect(sourceWorker.lines.some(line => line === "TAILOR_DISCOVERY_INCOMPLETE_CONTROL_OBSERVED")).toBe(true)
       if (sourceTerminal.status !== "completed") {
         const diagnostic = await objectiveSourceFailureSnapshot({ sessionId, turnId: sourceTurnId,
           lines: sourceWorker.lines, errors: sourceWorker.errors })
@@ -5870,6 +5922,75 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         if (!source) throw new Error(`Objective Job evidence source node is unavailable: ${nodeKey}`)
         return source.sourceKey
       }
+      const leverScoutTaskId = jsonString(nodeForKey("scout-lever"), "taskId")
+      if (!leverScoutTaskId || leverScoutTaskId !== receiptReplayScoutTaskId || !receiptReplaySizeBytes) {
+        throw new Error("fixture_receipt_replay_identity_invalid")
+      }
+      const recoveredLeverScouts = await testDb.subAgentTask.findMany({ where: { id: leverScoutTaskId, sessionId,
+        turnId: sourceTurnId, rootTaskId: sourceRootTaskId, role: "scout", taskType: "job_discovery",
+        status: "completed", attemptCount: 2 }, select: { id: true, attemptCount: true, status: true } })
+      if (recoveredLeverScouts.length !== 1) throw new Error("fixture_receipt_replay_terminal_invalid")
+      const replaySteps = await testDb.agentStep.findMany({ where: { sessionId, turnId: sourceTurnId,
+        taskId: leverScoutTaskId, attempt: 2 }, select: { id: true } })
+      const replayItems = replaySteps.length ? await testDb.agentItem.findMany({ where: { sessionId, turnId: sourceTurnId,
+        taskId: leverScoutTaskId, stepId: { in: replaySteps.map(step => step.id) },
+        type: { in: ["tool_call", "tool_result"] },
+      }, select: { type: true, content: true } }) : []
+      const replayCalls = replayItems.filter(item => item.type === "tool_call").map(item => jsonRecord(item.content))
+        .filter((content): content is Record<string, unknown> => content !== null)
+      const replayResults = replayItems.filter(item => item.type === "tool_result").map(item => jsonRecord(item.content))
+        .filter((content): content is Record<string, unknown> => content !== null)
+      const partialDiscovery = replayCalls.find(item => item.toolName === "jobs.discover"
+        && jsonString(item.input, "cursor") === "receipt-replay-incomplete-control")
+      const partialCallId = partialDiscovery && jsonString(partialDiscovery, "toolCallId")
+      const partialOutput = replayResults.find(item => item.toolCallId === partialCallId)
+      const partialReference = jsonString(partialOutput?.output, "$ref")
+      const incompleteReadCalls = replayCalls.filter(item => item.toolName === "tool_results.read"
+        && jsonString(item.input, "referenceId") === partialReference)
+      const incompleteReadCallIds = new Set(incompleteReadCalls.map(item => jsonString(item, "toolCallId")))
+      const incompleteReadResults = replayResults.filter(item => incompleteReadCallIds.has(jsonString(item, "toolCallId")))
+      const incompleteReadWasObserved = typeof partialReference === "string" && incompleteReadCalls.length === 1
+        && incompleteReadResults.length === 1 && typeof jsonString(incompleteReadResults[0]?.output, "nextCursor") === "string"
+      if (!incompleteReadWasObserved) throw new Error("fixture_receipt_incomplete_control_missing")
+      const { GET: getObjectiveToolReceipts } = await import("@/app/api/agent/sessions/[id]/final-items/[itemId]/task-graph-sources/[sourceKey]/tool-receipts/route")
+      const leverSourceKey = sourceKeyForNodeKey("scout-lever")
+      const toolReceiptPath = `/api/agent/sessions/${sessionId}/final-items/${finalItemId}/task-graph-sources/${leverSourceKey}/tool-receipts?graphRevision=${graphRow.revision}`
+      const toolReceiptContext = { params: Promise.resolve({ id: sessionId, itemId: finalItemId, sourceKey: leverSourceKey }) }
+      const readToolReceipts = (bearer: string) => getObjectiveToolReceipts(
+        apiRequest(toolReceiptPath, bearer, "GET"), toolReceiptContext)
+      const toolReceiptResponse = await readToolReceipts(postWaveOwnerToken)
+      expect(toolReceiptResponse.status).toBe(200)
+      expect(toolReceiptResponse.headers.get("Cache-Control")).toBe("private, no-store, max-age=0")
+      const toolReceiptEnvelope = await jsonResponse(toolReceiptResponse)
+      const toolReceiptEvidence = jsonRecord(toolReceiptEnvelope.toolReceiptEvidence)
+      if (!toolReceiptEvidence) throw new Error("fixture_receipt_owner_projection_missing")
+      const receipts = Array.isArray(toolReceiptEvidence.receipts) ? toolReceiptEvidence.receipts.map(jsonRecord) : []
+      const receiptsClosed = receipts.length > 0 && receipts.every(receipt => receipt
+        && Object.keys(receipt).sort().join(",") === "delivery,ordinal,receiptKey,toolName"
+        && Number.isSafeInteger(receipt.ordinal) && /^rcp_[A-Za-z0-9_-]{43}$/.test(String(receipt.receiptKey)))
+      expect(receiptsClosed).toBe(true)
+      expect(toolReceiptEvidence).toMatchObject({ schemaVersion: "agent-harness.v2.objective-tool-receipt-evidence.v1",
+        graphRevision: graphRow.revision, sourceKey: leverSourceKey, role: "scout" })
+      const discoveryReceipts = receipts.filter(receipt => receipt?.toolName === "jobs.discover")
+      expect(discoveryReceipts.map(receipt => receipt?.delivery)).toEqual(["replayed", "fresh"])
+      const durableReadReceipts = receipts.filter(receipt => receipt?.toolName === "tool_results.read")
+      expect(durableReadReceipts.length).toBeGreaterThan(1)
+      expect(durableReadReceipts.every(receipt => receipt?.delivery === "fresh")).toBe(true)
+      expect(durableReadReceipts.length).toBe(replayCalls.filter(item => item.toolName === "tool_results.read").length - 1)
+      const repeatedReceiptResponse = await readToolReceipts(postWaveOwnerToken)
+      expect(repeatedReceiptResponse.status).toBe(200)
+      const repeatedReceiptEnvelope = await jsonResponse(repeatedReceiptResponse)
+      const repeatedReceiptEvidence = jsonRecord(repeatedReceiptEnvelope.toolReceiptEvidence)
+      const receiptKeys = receipts.map(receipt => receipt?.receiptKey)
+      const repeatedReceiptKeys = Array.isArray(repeatedReceiptEvidence?.receipts)
+        ? repeatedReceiptEvidence.receipts.map(jsonRecord).map(receipt => receipt?.receiptKey) : []
+      expect(repeatedReceiptKeys).toEqual(receiptKeys)
+      expect(receiptKeys.every(key => typeof key === "string" && /^rcp_[A-Za-z0-9_-]{43}$/.test(key))).toBe(true)
+      const toolReceiptJson = JSON.stringify(toolReceiptEnvelope)
+      expect([userId, sessionId, sourceTurnId, sourceRootTaskId, finalItemId, leverScoutTaskId, ...jobIds]
+        .some(value => toolReceiptJson.includes(value))).toBe(false)
+      const foreignToolReceiptResponse = await readToolReceipts(postWaveForeignToken)
+      expect(foreignToolReceiptResponse.status).toBe(404)
       const greenhouseScoutTaskId = jsonString(nodeForKey("scout-greenhouse"), "taskId")
       if (!greenhouseScoutTaskId) throw objectiveScoutProofFailure("task_lookup", "missing_task_id")
       const greenhouseScoutTasks = await testDb.subAgentTask.findMany({ where: {
