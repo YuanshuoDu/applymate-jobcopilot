@@ -61,7 +61,7 @@ function publicMetric(metric: ModelUsageObservation["inputTokens"]): ObservedUsa
 export function projectStoredAiUsageEvent(input: StoredAiUsageEvent): ProjectedAiUsageEvent {
   const hasDecodedPayload = input.usageObservation !== null && input.usageObservation !== undefined
   if (
-    input.usageObservationSchemaVersion === null && input.usageObservationIsSqlNull &&
+    input.usageObservationSchemaVersion === null && input.usageObservationIsSqlNull === true &&
     input.usageObservation === null
   ) {
     return {
@@ -73,7 +73,7 @@ export function projectStoredAiUsageEvent(input: StoredAiUsageEvent): ProjectedA
 
   if (
     input.usageObservationSchemaVersion !== MODEL_USAGE_OBSERVATION_SCHEMA_VERSION ||
-    input.usageObservationIsSqlNull || !hasDecodedPayload
+    input.usageObservationIsSqlNull !== false || !hasDecodedPayload
   ) return unknownEvent()
 
   try {
