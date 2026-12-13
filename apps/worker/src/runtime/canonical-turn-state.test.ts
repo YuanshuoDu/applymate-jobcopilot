@@ -46,6 +46,8 @@ import { attachNativeVerificationReport, parseNativeVerificationModelReport } fr
 import { questionId, questionItemId } from "./turns/turn-question-store-guards.js"
 import { TURN_QUESTION_INTENT_SCHEMA } from "./turns/turn-question-contract.js"
 import { TURN_QUESTION_PLANNING_EVENT_TYPE, TURN_QUESTION_PLANNING_SCHEMA_VERSION, turnQuestionPlanningEventKey } from "./turns/turn-question-planning-contract.js"
+import { takeRepairRepetitionPrior } from "./turns/task-graph-repair-repetition-resume.js"
+import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION as REPAIR_VERIFICATION_SCHEMA } from "./planning/task-graph-verification.js"
 
 const lease = {
   turnId: "turn-1", sessionId: "session-1", ownerId: "worker-1", userId: "user-1", leaseVersion: 1,
@@ -135,10 +137,11 @@ function pool(rows: { turn?: Record<string, unknown>; steps?: Record<string, unk
     }
     if (sql.includes('FROM "agent_events"')) {
       const readsToolStarts = sql.includes("'tool_call.started'")
-      const nullsToolStartPayload = sql.includes("'tool_call.started') THEN NULL")
+      const redactsReceiptPayload = sql.includes("'tool_call.started') THEN NULL")
       const projected = (rows.events ?? []).filter(event => (event.type !== "tool_call.started" || readsToolStarts)
         && (event.taskId === undefined || event.taskId === null || event.taskId === values?.[2]))
-        .map(event => event.type === "tool_call.started" && nullsToolStartPayload ? { ...event, payload: null } : event)
+        .map(event => redactsReceiptPayload && ["item.started", "item.delta", "item.completed", "tool_call.started"].includes(String(event.type))
+          ? { ...event, payload: null } : event)
       return { rows: projected, rowCount: projected.length }
     }
     if (sql.includes('FROM "agent_items"')) {
@@ -178,6 +181,61 @@ function pool(rows: { turn?: Record<string, unknown>; steps?: Record<string, unk
     return { rows: [], rowCount: 0 }
   }), release: vi.fn() }
   return { connect: vi.fn(async () => client), client } as unknown as Pick<import("pg").Pool, "connect"> & { client: typeof client }
+}
+
+function exhaustedRepairHistory() {
+  const scope = { userId: "user-1", sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1" }
+  const stepId = "step-exhausted-repair", callId = "plan-exhausted-repair", callItemId = "item-plan-call", resultItemId = "item-plan-result"
+  const code = "task_graph_repair_retry_exhausted"
+  const proposal = { expectedRevision: 3, nodes: [{ key: "repair", templateId: "analyst", goal: "Repair missing evidence",
+    successCriteria: ["Find evidence another way"], dependsOn: [], verification: { schemaVersion: REPAIR_VERIFICATION_SCHEMA,
+      role: "analyst", criteria: [{ id: "finding-count", check: { kind: "finding_count_gte", minimum: 1 } }] },
+    repairOf: { graphRootTaskId: "root-1", nodeKey: "target", taskId: "target-1", criterionIds: ["finding-count"] } }] }
+  const output = { code, repairBlocks: [{ nodeIndex: 0, criterionIndexes: [0] }] }
+  const steps = [{ id: stepId, taskId: scope.rootTaskId, ordinal: 0, attempt: 1, status: "completed", finishReason: "tool_calls",
+    errorCode: null, inputThroughSequence: "9", consumedInputIds: [], inputTokens: 4, outputTokens: 2, estimatedCostUsd: 0.001 }]
+  const items = [
+    { id: callItemId, sessionId: scope.sessionId, turnId: scope.turnId, stepId, taskId: scope.rootTaskId, type: "tool_call",
+      status: "completed", revision: 1, content: { toolCallId: callId, toolName: "agent.plan", toolVersion: "1", status: "failed", errorCode: code, input: proposal } },
+    { id: resultItemId, sessionId: scope.sessionId, turnId: scope.turnId, stepId, taskId: scope.rootTaskId, type: "tool_result",
+      status: "completed", revision: 1, content: { toolCallId: callId, output, errorCode: code } },
+  ]
+  const events: Array<Record<string, unknown>> = []
+  const append = (sequence: number, type: string, key: string, correlationId: string, itemId: string | null, payload: unknown,
+    causationId: string | null, itemType?: string) => {
+    const id = `event-${sequence}-${type}`
+    events.push({ id, type, actor: "orchestrator", ...scope, taskId: scope.rootTaskId, sequence: String(sequence), correlationId, causationId, itemId,
+      idempotencyKey: `turn:${scope.turnId}:event:${key}`, payload,
+      eventItemType: itemType ?? null, eventItemStepId: itemType ? stepId : null, eventItemTaskId: itemType ? scope.rootTaskId : null })
+    return id
+  }
+  const modelStarted = append(1, "model.started", `model-started:${stepId}`, stepId, null,
+    { provider: "fixture", model: "fixture-model", taskId: scope.rootTaskId }, null)
+  const modelCompleted = append(2, "model.completed", `model-completed:${stepId}`, stepId, null,
+    { provider: "fixture", model: "fixture-model", taskId: scope.rootTaskId, toolCallCount: 1 }, modelStarted)
+  const modelUsage = append(3, "model.usage", `model-usage:${stepId}`, stepId, null,
+    { provider: "fixture", model: "fixture-model", taskId: scope.rootTaskId, usage: { inputTokens: 4, outputTokens: 2, estimatedCostUsd: 0.001 } }, modelCompleted)
+  const callStartedItem = append(4, `item.started`, `item-started:${callItemId}`, stepId, callItemId, null, modelUsage, "tool_call")
+  const callStarted = append(5, "tool_call.started", `tool-started:${callId}`, callId, callItemId, null, callStartedItem, "tool_call")
+  const digest = "a".repeat(24)
+  events.push({ id: `tool-lifecycle:turn:${scope.rootTaskId}:${callId}:started:${digest}`, type: "tool_call.started", actor: "orchestrator",
+    ...scope, taskId: scope.rootTaskId, sequence: "6", correlationId: callId, causationId: null, itemId: null,
+    idempotencyKey: `turn:${scope.rootTaskId}:tool-lifecycle:${callId}:started:${digest}`,
+    payload: { toolCallId: callId, toolName: "agent.plan", toolVersion: "1", status: "started", input: proposal },
+    eventItemType: null, eventItemStepId: null, eventItemTaskId: null })
+  events.push({ id: `tool-lifecycle:turn:${scope.rootTaskId}:${callId}:failed:${digest}`, type: "tool_call.failed", actor: "orchestrator",
+    ...scope, taskId: scope.rootTaskId, sequence: "7", correlationId: callId, causationId: null, itemId: null,
+    idempotencyKey: `turn:${scope.rootTaskId}:tool-lifecycle:${callId}:failed:${digest}`,
+    payload: { toolCallId: callId, toolName: "agent.plan", toolVersion: "1", status: "failed", failureKind: "safe_output", output, errorCode: code },
+    eventItemType: null, eventItemStepId: null, eventItemTaskId: null })
+  const callCompletedItem = append(8, "item.completed", `tool-call-completed:${callId}:${callItemId}:1`, callItemId, callItemId, null, callStarted, "tool_call")
+  const callFailed = append(9, "tool_call.failed", `tool-finished:${callId}`, callId, callItemId,
+    { toolCallId: callId, toolName: "agent.plan", status: "failed", errorCode: code, taskId: scope.rootTaskId }, callCompletedItem, "tool_call")
+  const resultStartedItem = append(10, "item.started", `item-started:${resultItemId}`, stepId, resultItemId, null, callFailed, "tool_result")
+  const resultCompletedItem = append(11, "item.completed", `tool-result-completed:${callId}:${resultItemId}:1`, resultItemId, resultItemId, null, resultStartedItem, "tool_result")
+  append(12, "step.completed", `step-completed:${stepId}`, stepId, null,
+    { stepId, status: "completed", toolCallCount: 1, taskId: scope.rootTaskId }, resultCompletedItem)
+  return { scope, steps, items, events }
 }
 
 function nativeHistoryControl(goal = "Find jobs", requirement = "Use verified job facts") {
@@ -234,6 +292,44 @@ describe("loadCanonicalTurnState", () => {
         expect(turnQuery).toContain("FOR UPDATE")
       }
     }
+  })
+
+  it("binds one exhausted repair prior from the committed canonical Objective history", async () => {
+    const history = exhaustedRepairHistory()
+    const fake = pool({
+      turn: { source: "user", executionMode: "canonical_task_graph", input: { goal: "Continue independent analysis",
+        clientMessageId: "client-1", content: [{ type: "text", text: "Continue independent analysis" }], intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT },
+        rootTaskId: history.scope.rootTaskId, contextSnapshotId: null, modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: {} },
+      steps: history.steps, items: history.items, events: history.events,
+    })
+
+    const state = await loadCanonicalTurnState(fake, lease)
+    const prior = takeRepairRepetitionPrior(state)
+
+    expect(fake.client.query.mock.calls.some(([sql]) => sql === "COMMIT")).toBe(true)
+    const itemQuery = fake.client.query.mock.calls.find(([sql]) => typeof sql === "string"
+      && sql.includes('FROM "agent_items"') && sql.includes('"type" IN'))?.[0]
+    expect(itemQuery).toContain(`"type" IN ('tool_call', 'tool_result')`)
+    expect(state).toMatchObject({ source: "user", ordinaryObjectiveContextBinding: true,
+      intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, rootTaskId: history.scope.rootTaskId,
+      resume: { nextOrdinal: 1, inputThroughSequence: 9n } })
+    expect(prior).toBeDefined()
+    expect(takeRepairRepetitionPrior(state)).toBeUndefined()
+    expect(state).not.toHaveProperty("repairRepetitionPrior")
+    expect(state.snapshot).not.toHaveProperty("repairRepetitionPrior")
+  })
+
+  it("does not bind an exhausted repair when the canonical state commit fails", async () => {
+    const history = exhaustedRepairHistory()
+    const fake = pool({
+      turn: { source: "user", executionMode: "canonical_task_graph", input: { goal: "Continue independent analysis",
+        clientMessageId: "client-1", content: [{ type: "text", text: "Continue independent analysis" }], intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT },
+        rootTaskId: history.scope.rootTaskId, contextSnapshotId: null, modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: {} },
+      steps: history.steps, items: history.items, events: history.events, commitError: true,
+    })
+
+    await expect(loadCanonicalTurnState(fake, lease)).rejects.toThrow("commit_ack_lost")
+    expect(fake.client.query.mock.calls.some(([sql]) => sql === "ROLLBACK")).toBe(true)
   })
 
   it("restores complete pinned and latest legacy v1 rows without compaction metadata", async () => {
