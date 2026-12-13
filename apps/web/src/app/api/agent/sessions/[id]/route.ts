@@ -1,10 +1,14 @@
 import { NextRequest } from "next/server"
+import { Prisma } from "@prisma/client"
 import { db } from "@/lib/db"
 import { err, isErrorResponse, ok, requireAuth } from "@/lib/api-helpers"
 import { readApplicationSubmissionEvidence } from "@/lib/agent/application-submission-evidence-read"
 import { projectApplicationTaskReadViews } from "@/lib/agent/application-task-view"
 import type { ApplicationSubmissionEvidence } from "@/lib/agent/application-submission-evidence"
+import { readReviewedFillAccountingEvidence, readReviewedFillAccountingVerificationKeys } from "@/lib/agent/reviewed-fill-accounting-evidence-read"
 import { advanceRootTaskHistorySessionExitGeneration, lockRootTaskHistorySessionExit } from "@/lib/agent/control-plane/commands/root-task-history-session-invalidation"
+import { bindSubmissionEvidenceToSnapshot, mergeSubmissionEvidenceFallback, recordAuthoritativeEvidenceVetoes, recordSnapshotDrift,
+  recoverSubmissionEvidenceAfterTransactionFailure, unavailableSubmissionEvidence, verifySubmissionEvidenceSnapshot } from "./submission-evidence-fallback"
 
 interface RouteCtx {
   params: Promise<{ id: string }>
@@ -68,6 +72,7 @@ function serializeSession(session: {
     question: unknown | null
     job: { company: string; role: string }
     submissionEvidence: ApplicationSubmissionEvidence
+    accountingStatus?: "pending"
   }>
   execution: { id: string; status: string; checkpoint: string; error: string | null; attemptCount: number } | null
   questions: Array<{ id: string; stage: string; question: string; options: unknown }>
@@ -165,11 +170,45 @@ export async function GET(req: NextRequest, ctx: RouteCtx) {
     ),
   ])
   const ownedTasks = applicationTasks.filter(task => task.userId === auth.userId && task.sessionId === id)
-  const evidence = await readApplicationSubmissionEvidence(db, auth.userId, ownedTasks).catch(() => new Map())
+  const independentEvidence = await readApplicationSubmissionEvidence(db, auth.userId, ownedTasks)
+    .catch(() => unavailableSubmissionEvidence(new Map(), ownedTasks))
+  let evidence = independentEvidence
+  let pending: ReadonlySet<string> = new Set()
+  const fallbackVetoes = new Set<string>()
+  const keys = readReviewedFillAccountingVerificationKeys(process.env)
+  if (ownedTasks.length > 0 && Object.keys(keys).length > 0) {
+    try {
+      const current = await db.$transaction(async tx => {
+        const snapshot = await verifySubmissionEvidenceSnapshot(tx, auth.userId, id, ownedTasks)
+        recordSnapshotDrift(fallbackVetoes, snapshot)
+        if (snapshot.status !== "verified") {
+          return { submission: unavailableSubmissionEvidence(independentEvidence, ownedTasks), accounting: new Set<string>() }
+        }
+        const submission = await readApplicationSubmissionEvidence(tx, auth.userId, ownedTasks)
+        const currentSubmission = bindSubmissionEvidenceToSnapshot(submission, ownedTasks, snapshot, independentEvidence)
+        recordAuthoritativeEvidenceVetoes(fallbackVetoes, currentSubmission, ownedTasks)
+        const accountingRead = await readReviewedFillAccountingEvidence(tx, auth.userId, id, ownedTasks, currentSubmission, keys)
+        const currentEvidenceIds = new Set([...currentSubmission].filter(([taskId, item]) =>
+          !snapshot.driftedTaskIds.has(taskId) && item.availability === "available" && item.workerReport === "submitted").map(([taskId]) => taskId))
+        const accounting = new Set([...accountingRead].filter(taskId => currentEvidenceIds.has(taskId)))
+        return { submission: mergeSubmissionEvidenceFallback(independentEvidence, submission, ownedTasks, snapshot), accounting }
+      }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead })
+      evidence = current.submission
+      pending = current.accounting
+    } catch {
+      try {
+        const snapshot = await db.$transaction(tx => verifySubmissionEvidenceSnapshot(tx, auth.userId, id, ownedTasks),
+          { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead })
+        evidence = recoverSubmissionEvidenceAfterTransactionFailure(independentEvidence, ownedTasks, snapshot, fallbackVetoes)
+      } catch { evidence = unavailableSubmissionEvidence(independentEvidence, ownedTasks) }
+    }
+  }
   const projected = projectApplicationTaskReadViews(ownedTasks, evidence)
   const safeTasks = ownedTasks.map((task, index) => ({ id: task.id, status: task.status, checkpoint: task.checkpoint,
     error: task.error, question: task.question, job: { company: task.job.company, role: task.job.role },
-    submissionEvidence: projected[index]!.submissionEvidence }))
+    submissionEvidence: projected[index]!.submissionEvidence,
+    ...(pending.has(task.id) && projected[index]!.submissionEvidence.availability === "available"
+      && projected[index]!.submissionEvidence.workerReport === "submitted" ? { accountingStatus: "pending" as const } : {}) }))
   return ok({ session: serializeSession({ ...session, questions, applicationTasks: safeTasks, execution }) })
 }
 
