@@ -608,6 +608,59 @@ jobs:
         env:
           DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
         run: pnpm --filter @jobcopilot/web exec prisma generate --schema prisma/schema.prisma
+      - name: Build Web workspace dependencies for admin usage integration
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
+        run: pnpm turbo build --filter=@jobcopilot/web^...
+      - name: Verify admin API usage partial accounting on cloned disposable PostgreSQL
+        env:
+          CI: "true"
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/admin_api_usage_disposable
+          ADMIN_API_USAGE_PG_TEST_URL: postgresql://postgres:postgres@127.0.0.1:5432/admin_api_usage_disposable
+          ADMIN_API_USAGE_PG_TEST_DISPOSABLE: "true"
+          ADMIN_API_USAGE_PG_TEST_REQUIRED: "true"
+          RESULT_PATH: ${{ runner.temp }}/admin-api-usage-route-vitest.json
+        run: |
+          set -euo pipefail
+          readonly EXPECTED_USAGE_URL=postgresql://postgres:postgres@127.0.0.1:5432/admin_api_usage_disposable
+          if [[ "$CI" != true || "$DATABASE_URL" != "$EXPECTED_USAGE_URL" || "$ADMIN_API_USAGE_PG_TEST_URL" != "$EXPECTED_USAGE_URL" || "$ADMIN_API_USAGE_PG_TEST_DISPOSABLE" != true || "$ADMIN_API_USAGE_PG_TEST_REQUIRED" != true ]]; then
+            echo 'admin_api_usage_disposable_guard_failed' >&2
+            exit 1
+          fi
+          pnpm --filter @jobcopilot/worker exec node - <<'NODE'
+          const { Client } = require("pg")
+          async function main() {
+            const client = new Client({ connectionString: "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci" })
+            await client.connect()
+            try {
+              await client.query("CREATE DATABASE admin_api_usage_disposable TEMPLATE applymate_agent_brain_ci")
+            } finally {
+              await client.end()
+            }
+          }
+          main().catch(error => { console.error(error); process.exitCode = 1 })
+          NODE
+          pnpm --filter @jobcopilot/web exec vitest run --no-file-parallelism src/app/api/admin/v1/api-usage/route.pg.integration.test.ts --reporter=default --reporter=json --outputFile.json="$RESULT_PATH"
+          node - "$RESULT_PATH" <<'NODE'
+          const { readFileSync } = require("node:fs")
+          const path = require("node:path")
+          const report = JSON.parse(readFileSync(process.argv[2], "utf8"))
+          const tests = (report.testResults ?? []).flatMap(suite => (suite.assertionResults ?? []).map(test => ({
+            file: path.basename(suite.name ?? ""), title: test.title, status: test.status,
+          })))
+          const suites = (report.testResults ?? []).filter(suite => path.basename(suite.name ?? "") === "route.pg.integration.test.ts")
+          const expectedTitles = [
+            "reports partial and JSON-null observations as unknown without quota headroom",
+            "fails closed on row-level negative tokens and cost and on non-finite legacy costs",
+          ]
+          const expected = expectedTitles.map(title => tests.filter(test => test.file === "route.pg.integration.test.ts" && test.title === title))
+          if (report.success !== true || suites.length !== 1 || expected.some(matches => matches.length !== 1 || matches[0].status !== "passed")
+            || report.numTotalTests !== 2 || report.numPassedTests !== 2 || report.numFailedTests !== 0 || report.numPendingTests !== 0) {
+            console.error("Admin API usage PostgreSQL witnesses did not execute and pass exactly once each.")
+            process.exit(1)
+          }
+          console.log("ADMIN_API_USAGE_PG_WITNESS_VERIFIED")
+          NODE
       - name: Verify partial usage storage and candidate ACL on disposable PostgreSQL
         env:
           CI: "true"
