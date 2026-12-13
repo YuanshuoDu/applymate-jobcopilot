@@ -3,6 +3,8 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 
 import { selectedDraftArtifactUrl, type DraftArtifactRef } from './draft-artifact-projection'
+import { buildObjectiveSlotReviewerReceiptUrl } from './ObjectiveSlotReviewerReceipt'
+import { OBJECTIVE_SLOT_REVIEWER_RECEIPT_SCHEMA } from '@/lib/agent/session/objective-slot-reviewer-receipt-contract'
 
 vi.mock('./SelectedJobDraftArtifact', () => ({
   SelectedJobDraftArtifact: ({ sessionId, artifactRef }: { sessionId: string; artifactRef: DraftArtifactRef }) =>
@@ -39,6 +41,7 @@ describe('ObjectiveSlotArtifact', () => {
     const ready = renderToStaticMarkup(<ObjectiveSlotArtifact sessionId="session-1" finalItemId="final-1" graphRevision={8}
       slotOrdinal={1} ready ownedLabel="Example Company — Engineer" lang="en" />)
     expect(ready).toContain('View verified draft')
+    expect(ready).toContain('View Reviewer receipt')
     expect(ready).not.toContain('data-mocked-draft-viewer')
     expect(ready).not.toContain('Request application review')
     expect(renderToStaticMarkup(<ObjectiveSlotArtifact sessionId="session-1" finalItemId="final-1" graphRevision={8}
@@ -134,33 +137,72 @@ it.runIf(Boolean(process.env.OBJECTIVE_SLOT_ARTIFACT_CHROMIUM))('opens the exact
     expect(historicalText).not.toContain(firstRef.artifactId)
     expect(historicalText).not.toContain(firstRef.contentHash)
 
+    await page.getByRole('button', { name: 'View Reviewer receipt' }).click()
+    await page.getByText('Loading the verified Reviewer receipt…').waitFor()
+    await page.waitForFunction('window.objectiveRequests.length === 3')
+    expect(await page.evaluate('window.objectiveRequests[2].url')).toBe(
+      buildObjectiveSlotReviewerReceiptUrl('session-1', 'final-1', 8, 1))
+    expect(await page.evaluate('window.objectiveRequests[2].init.method || "GET"')).toBe('GET')
+    expect(await page.evaluate('window.objectiveRequests[2].init.cache')).toBe('no-store')
+    expect(await page.evaluate('window.objectiveRequests[2].init.credentials')).toBe('same-origin')
+    expect(await page.locator('[data-draft-body="true"]').innerText()).toBe('Exact saved draft version two.')
+    await settleBrowserRequest(page, 2, 200, reviewerReceiptPayload(8, 2, 'a'))
+    const firstReceipt = page.locator('[data-objective-reviewer-receipt="verified"]')
+    await firstReceipt.waitFor()
+    const firstReceiptText = await firstReceipt.innerText()
+    expect(firstReceiptText).toContain('Passed')
+    expect(firstReceiptText).toContain('2')
+    expect(firstReceiptText).toContain(`review-${'a'.repeat(64)}`)
+    expect(await page.locator('[data-draft-body="true"]').innerText()).toBe('Exact saved draft version two.')
+    expect(await page.getByRole('button', { name: /^(Submit|Apply|Request application review)$/i }).count()).toBe(0)
+
+    await page.getByRole('button', { name: 'Hide Reviewer receipt' }).click()
+    await page.getByRole('button', { name: 'View Reviewer receipt' }).click()
+    await page.waitForFunction('window.objectiveRequests.length === 4')
     await page.getByRole('button', { name: 'Hide draft' }).click()
     await page.getByRole('button', { name: 'View verified draft' }).click()
-    await page.waitForFunction('window.objectiveRequests.length === 3')
+    await page.waitForFunction('window.objectiveRequests.length === 5')
     await page.getByRole('button', { name: 'Switch final item and revision' }).click()
-    await page.waitForFunction('window.objectiveRequests[2].init.signal.aborted')
+    await page.waitForFunction('window.objectiveRequests[3].init.signal.aborted && window.objectiveRequests[4].init.signal.aborted')
+    await page.getByRole('button', { name: 'View Reviewer receipt' }).waitFor()
+    expect(await page.locator('[data-objective-reviewer-receipt="verified"]').count()).toBe(0)
+    expect(await page.evaluate('window.objectiveRequests.length')).toBe(5)
     await page.getByRole('button', { name: 'View verified draft' }).click()
-    await page.waitForFunction('window.objectiveRequests.length === 4')
+    await page.waitForFunction('window.objectiveRequests.length === 6')
     const nextRef = { artifactId: 'new-selection-artifact', version: 4, contentHash: `sha256:${'c'.repeat(64)}`, sourceDigest: `sha256:${'d'.repeat(64)}` }
-    await settleBrowserRequest(page, 3, 200, { artifactEvidence: {
+    await settleBrowserRequest(page, 5, 200, { artifactEvidence: {
       schemaVersion: OBJECTIVE_SLOT_ARTIFACT_SCHEMA, graphRevision: 9, slotOrdinal: 1, artifactRef: nextRef,
     } })
-    await page.waitForFunction('window.objectiveRequests.length === 5')
-    expect(await page.evaluate('window.objectiveRequests[3].url')).toBe(buildObjectiveSlotArtifactUrl('session-1', 'final-2', 9, 1))
-    expect(await page.evaluate('window.objectiveRequests[4].url')).toBe(selectedDraftArtifactUrl('session-1', nextRef))
-    await settleBrowserRequest(page, 4, 200, currentPayload(nextRef))
+    await page.waitForFunction('window.objectiveRequests.length === 7')
+    expect(await page.evaluate('window.objectiveRequests[5].url')).toBe(buildObjectiveSlotArtifactUrl('session-1', 'final-2', 9, 1))
+    expect(await page.evaluate('window.objectiveRequests[6].url')).toBe(selectedDraftArtifactUrl('session-1', nextRef))
+    await settleBrowserRequest(page, 6, 200, currentPayload(nextRef))
     await page.getByText('New selection draft version four.', { exact: true }).waitFor()
     expect(await page.locator('[data-draft-version-state="current"]').count()).toBe(1)
     expect(await page.locator('body').innerText()).not.toContain('latest-current-review-private')
     expect(await page.locator('body').innerText()).not.toContain('latest-current-evidence-private')
     expect(await page.locator('body').innerText()).not.toContain('latest-current-finding-private')
-    await settleBrowserRequest(page, 2, 200, { artifactEvidence: {
+    await page.getByRole('button', { name: 'View Reviewer receipt' }).click()
+    await page.getByText('Loading the verified Reviewer receipt…').waitFor()
+    await page.waitForFunction('window.objectiveRequests.length === 8')
+    expect(await page.evaluate('window.objectiveRequests[7].url')).toBe(
+      buildObjectiveSlotReviewerReceiptUrl('session-1', 'final-2', 9, 1))
+    await settleBrowserRequest(page, 7, 200, reviewerReceiptPayload(9, 4, 'c'))
+    const secondReceipt = page.locator('[data-objective-reviewer-receipt="verified"]')
+    await secondReceipt.waitFor()
+    expect(await secondReceipt.innerText()).toContain(`review-${'c'.repeat(64)}`)
+    await settleBrowserRequest(page, 3, 200, reviewerReceiptPayload(8, 2, 'b'))
+    await settleBrowserRequest(page, 4, 200, { artifactEvidence: {
       schemaVersion: OBJECTIVE_SLOT_ARTIFACT_SCHEMA, graphRevision: 8, slotOrdinal: 1, artifactRef: firstRef,
     } })
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
     expect(await page.locator('[data-draft-body="true"]').allInnerTexts()).toEqual(['New selection draft version four.'])
+    const finalText = await page.locator('body').innerText()
+    expect(finalText).toContain(`review-${'c'.repeat(64)}`)
+    expect(finalText).not.toContain(`review-${'b'.repeat(64)}`)
     expect(await page.getByRole('button', { name: 'Request application review' }).count()).toBe(0)
-    expect(await page.evaluate('window.objectiveRequests.map(request => request.init.method || "GET")')).toEqual(Array(5).fill('GET'))
+    expect(await page.getByRole('button', { name: /^(Submit|Apply|Request application review)$/i }).count()).toBe(0)
+    expect(await page.evaluate('window.objectiveRequests.map(request => request.init.method || "GET")')).toEqual(Array(8).fill('GET'))
   } finally {
     await browser.close()
   }
@@ -187,6 +229,11 @@ function currentPayload(ref: DraftArtifactRef) {
     review: { status: 'needs_revision', reviewHash: 'latest-current-review-private', evidenceRefs: ['latest-current-evidence-private'],
       findings: [{ code: 'latest-current-finding-private', severity: 'high', message: 'A later review is not the slot proof.', evidenceRefs: [] }] },
     sourceEvidence: { freshness: 'current', items: [] } }
+}
+
+function reviewerReceiptPayload(graphRevision: number, artifactVersion: number, key: string) {
+  return { reviewerReceipt: { schemaVersion: OBJECTIVE_SLOT_REVIEWER_RECEIPT_SCHEMA, graphRevision, slotOrdinal: 1,
+    artifactVersion, outcome: 'passed', receiptKey: `review-${key.repeat(64)}` } }
 }
 
 const browserFixture = `
