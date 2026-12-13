@@ -4,8 +4,7 @@ import { parseTaskGraphCurrentVerificationMetadata, validateTaskGraphCurrentVeri
 import { taskGraphNodeCapacity, type TaskGraphNodeCapacity } from "../planning/task-graph-capacity.js"
 import { TASK_GRAPH_RESULT_PROJECTION_SCHEMA, taskGraphVerificationReportMatchesStatus, type TaskGraphCurrentNode } from "../subagents/task-graph-command-port.js"
 import { projectTaskGraphStructuredFailureCategory } from "../subagents/task-graph-structured-failure-category.js"
-import type { TaskGraphRecoveryDetail, TaskGraphRecoverySummary } from "./completion-recovery-context.js"
-import { currentTaskGraphRepairRecovery } from "./completion-recovery-context.js"
+import { currentTaskGraphRepairRecovery, type TaskGraphRecoveryDetail, type TaskGraphRecoverySummary } from "./completion-recovery-context.js"
 import { buildSteeredScoutReplanInstruction, type SteeredScoutVisibleNode } from "./steered-scout-replan-hint.js"
 const RECOVERY_PREFIX = "system:completion-recovery:task-graph:"
 const CURRENT_GRAPH_ID = "observation:task-graph-current"
@@ -15,6 +14,7 @@ const MAX_DETAILS = 4
 const TASK_STATUSES = new Set(["queued", "running", "retrying", "waiting", "waiting_for_user", "completed", "failed", "interrupted", "cancelled", "closed"])
 const READINESS = new Set(["ready", "waiting_for_dependencies", "blocked_dependency", "active", "terminal"])
 const ACTIVE_REPAIR = new Set(["queued", "running", "retrying", "waiting", "waiting_for_user"])
+const UNRESOLVED_RECEIPT_EVIDENCE = new Set(["invalid_receipt", "invalid_report", "missing_receipt", "terminal", "unavailable"])
 const EXECUTION_FAILURE_CATEGORIES = new Set(["execution_setup_unavailable", "resume_state_unavailable", "structured_output_invalid", "execution_deadline_exceeded"])
 
 type Row = Record<string, unknown>
@@ -109,11 +109,8 @@ function parseNode(value: unknown, rootTaskId: string): SteeredScoutVisibleNode 
 
 function parsedCapacity(value: unknown, nodes: readonly TaskGraphCurrentNode[]): TaskGraphNodeCapacity | undefined {
   const row = record(value, ["maxNodes", "nodeCount", "ordinaryRemaining", "remaining", "repairRecorded", "reserveActive"])
-  const expected = taskGraphNodeCapacity({
-    nodeCount: nodes.length,
-    hasTypedVerification: nodes.some(node => node.verificationCriterionIds !== undefined),
-    repairRecorded: nodes.some(node => node.repairOf !== undefined),
-  })
+  const expected = taskGraphNodeCapacity({ nodeCount: nodes.length, hasTypedVerification: nodes.some(node => node.verificationCriterionIds !== undefined),
+    repairRecorded: nodes.some(node => node.repairOf !== undefined) })
   return row && expected && row.nodeCount === expected.nodeCount && row.maxNodes === expected.maxNodes
     && row.remaining === expected.remaining && row.ordinaryRemaining === expected.ordinaryRemaining
     && row.repairRecorded === expected.repairRecorded && row.reserveActive === expected.reserveActive ? expected : undefined
@@ -128,13 +125,8 @@ function currentGraph(context: StepContext, rootTaskId: string, revision: number
   if (!graph || graph.kind !== "task_graph_current" || graph.revision !== revision || !Number.isSafeInteger(graph.revision)) return undefined
   const rows = array(graph.nodes, MAX_NODES)
   if (!rows) return undefined
-  const parsed: SteeredScoutVisibleNode[] = []
-  for (const row of rows) {
-    const node = parseNode(row, rootTaskId)
-    if (!node) return undefined
-    parsed.push(node)
-  }
-  if (!validateTaskGraphCurrentVerificationGraph(parsed)) return undefined
+  const parsed = rows.map(row => parseNode(row, rootTaskId)).filter((node): node is SteeredScoutVisibleNode => node !== undefined)
+  if (parsed.length !== rows.length || !validateTaskGraphCurrentVerificationGraph(parsed)) return undefined
   return { revision, nodes: parsed, capacity: Object.hasOwn(graph, "nodeCapacity") ? parsedCapacity(graph.nodeCapacity, parsed) : undefined }
 }
 
@@ -165,7 +157,7 @@ function marker(context: StepContext): Readonly<{ revision: number; summary: Tas
   return { revision, summary: { ...summary, details: summary.details.slice(0, MAX_DETAILS), omitted } }
 }
 
-type MatchedDetail = Readonly<{ detail: TaskGraphRecoveryDetail; node: TaskGraphCurrentNode; criterionId?: string; repairs: readonly TaskGraphCurrentNode[] }>
+type MatchedDetail = Readonly<{ detail: TaskGraphRecoveryDetail; node: TaskGraphCurrentNode; criterionId?: string; repairs: readonly TaskGraphCurrentNode[]; hasPassedRepair: boolean }>
 
 function matchDetail(detail: TaskGraphRecoveryDetail, graph: CurrentGraph, rootTaskId: string): MatchedDetail | undefined {
   const node = graph.nodes[detail.nodeOrdinal - 1]
@@ -181,42 +173,50 @@ function matchDetail(detail: TaskGraphRecoveryDetail, graph: CurrentGraph, rootT
   } else if (detail.reasonCode !== "repair_target_unresolved" || node.verificationReport.status !== "unverified"
     || node.verificationReport.reasonCode !== detail.reasonCode || !node.repairOf) return undefined
   // repairState describes the denial-time view; only this owner-read graph can say whether an attempt is still active.
-  const repairs = criterionId ? graph.nodes.filter(candidate => candidate.repairOf?.graphRootTaskId === rootTaskId
-    && candidate.repairOf?.nodeKey === node.key && candidate.repairOf?.taskId === node.taskId
-    && candidate.repairOf.criterionIds.includes(criterionId!)) : []
-  return { detail, node, ...(criterionId ? { criterionId } : {}), repairs }
+  const related = graph.nodes.filter(candidate => candidate.repairOf?.graphRootTaskId === rootTaskId
+    && candidate.repairOf.nodeKey === node.key && candidate.repairOf.taskId === node.taskId)
+  const repairs = criterionId ? related.filter(candidate => candidate.repairOf!.criterionIds.includes(criterionId)) : []
+  const hasPassedRepair = related.some(candidate => candidate.status === "completed" && candidate.repairReceipt !== undefined)
+  return { detail, node, ...(criterionId ? { criterionId } : {}), repairs, hasPassedRepair }
 }
 
 function matchDetails(summary: TaskGraphRecoverySummary, graph: CurrentGraph, rootTaskId: string): Readonly<{ items: readonly MatchedDetail[]; omitted: boolean }> | undefined {
   const matched: MatchedDetail[] = []
-  for (const detail of summary.details.slice(0, MAX_DETAILS)) {
+  for (const detail of summary.details) {
     const current = matchDetail(detail, graph, rootTaskId)
-    if (!current) return matched.length || summary.omitted || summary.details.length > MAX_DETAILS
-      ? { items: matched, omitted: true } : undefined
+    if (!current) return matched.length || summary.omitted ? { items: matched, omitted: true } : undefined
     matched.push(current)
   }
-  return matched.length || summary.omitted ? { items: matched, omitted: summary.omitted || summary.details.length > MAX_DETAILS } : undefined
+  return matched.length || summary.omitted ? { items: matched, omitted: summary.omitted } : undefined
 }
 
 /** Builds fixed next-action guidance only from the current typed denial and its matching graph. */
-export function buildTaskGraphRecoveryInstruction(context: StepContext, tools: readonly unknown[], rootTaskId: string, steeredScoutOwnerId?: string): ModelMessage | null {
+export function buildTaskGraphRecoveryInstruction(context: StepContext, tools: readonly unknown[], rootTaskId: string,
+  missingReceiptOnlyOrSteeredScoutOwnerId: boolean | string = false): ModelMessage | null {
   try {
     const recovery = marker(context), revision = context.taskGraphRevision
     if (!recovery || !Number.isSafeInteger(revision) || revision !== recovery.revision || !boundedText(rootTaskId, 128)) return null
     const graph = currentGraph(context, rootTaskId, revision as number)
     if (!graph) return null
     const names = visibleTools(tools), capacity = graph.capacity
-    if (steeredScoutOwnerId && recovery.summary.issue === "result_applicability" && names.has("agent.plan")) {
-      const instruction = buildSteeredScoutReplanInstruction(context, steeredScoutOwnerId, rootTaskId, graph.nodes, tools, capacity?.ordinaryRemaining ?? 0)
-      if (instruction) return instruction
-    }
+    const missingReceiptOnly = missingReceiptOnlyOrSteeredScoutOwnerId === true
+    const steeredScoutOwnerId = typeof missingReceiptOnlyOrSteeredScoutOwnerId === "string" ? missingReceiptOnlyOrSteeredScoutOwnerId : undefined
+    const instruction = steeredScoutOwnerId && recovery.summary.issue === "result_applicability" && names.has("agent.plan")
+      ? buildSteeredScoutReplanInstruction(context, steeredScoutOwnerId, rootTaskId, graph.nodes, tools, capacity?.ordinaryRemaining ?? 0) : null
+    if (instruction) return instruction
     const matches = matchDetails(recovery.summary, graph, rootTaskId)
-    if (!matches) return null
-    const { items: details, omitted } = matches, mayPlan = Boolean(capacity && capacity.remaining > 0 && (capacity.ordinaryRemaining > 0 || capacity.reserveActive))
+    if (!matches || (missingReceiptOnly && (matches.omitted || matches.items.length !== 1
+      || matches.items.some(({ node, repairs, hasPassedRepair }) => !hasPassedRepair || node.repairOf || repairs.length > 0)))) return null
+    const details = matches.items, omitted = matches.omitted
+    const unclearReceipt = recovery.summary.issue === "repair_receipt" && details.some(({ detail, repairs }) =>
+      repairs.length > 1 || (detail.repairState !== undefined && UNRESOLVED_RECEIPT_EVIDENCE.has(detail.repairState)))
+    const mayPlan = names.has("agent.plan") && Boolean(capacity && capacity.remaining > 0
+      && (capacity.ordinaryRemaining > 0 || capacity.reserveActive)) && !unclearReceipt
     const lines = [
       "The current owner-read TaskGraph denial is advisory feedback, not PASS, permission, approval, or completion. Keep the complete original task, accepted current user instructions, and success criteria authoritative; only current graph reports and current evidence can change the decision.",
     ]
     if (recovery.summary.issue) lines.push("The fixed gate category is " + recovery.summary.issue + ".")
+    if (unclearReceipt) lines.push("Inspect the current repair reports and receipts before considering any additional repair.")
     if (omitted) lines.push("Some denial details were omitted or no longer match the current report; inspect the current graph and evidence before choosing an action.")
     for (const item of details) {
       const target = item.criterionId === undefined ? "node " + item.detail.nodeOrdinal
@@ -232,11 +232,11 @@ export function buildTaskGraphRecoveryInstruction(context: StepContext, tools: r
         if (item.repairs.length === 1) lines.push("A matching repair is terminal; inspect its current report and receipt before deciding whether another attempt is valid.")
         if (item.detail.repairState === "pending") lines.push("The denial recorded a pending repair, but the current graph no longer shows it active. Refresh and inspect the current receipt; do not schedule another attempt from the old marker.")
         else if (item.repairs.length === 1 && item.repairs[0]!.status === "failed" && !item.repairs[0]!.repairReceipt) {
-          if (names.has("agent.plan") && mayPlan) {
+          if (mayPlan) {
             const inspect = names.has("agent.list") ? "Inspect its current result page with the visible agent.list and current evidence" : "Inspect the current graph and available evidence"
             lines.push("A matching repair failed without a receipt. " + inspect + "; only if a relevant prerequisite has changed or an explicit bounded retry rule is visible may the visible agent.plan evaluate another typed repair under expectedRevision " + graph.revision + ". Otherwise preserve the blocker. The existing planner and completion gate decide validity; capacity is advisory, including any first-repair reserve.")
           }
-        } else if (item.repairs.length === 0 && names.has("agent.plan") && mayPlan) {
+        } else if (item.repairs.length === 0 && mayPlan) {
           lines.push("If current evidence still leaves this criterion unresolved, the visible agent.plan may evaluate one typed repair under its current expectedRevision " + graph.revision + " contract. The existing planner and completion gate decide validity; capacity is advisory, including any first-repair reserve.")
         }
       }
