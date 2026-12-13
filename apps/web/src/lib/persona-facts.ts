@@ -123,7 +123,7 @@ export async function confirmPersonaFacts(userId: string, fields: PersonaField[]
     if (capacity.kind === 'stale' || capacity.kind === 'unavailable') throw new ObjectivePlanningPersonaCapacityError('objective_planning_capacity_unavailable', 503)
     for (const field of fields) {
       const normalizedValue = normalizePersonaFactValue(field.value)
-      const now = capacity.now ?? new Date()
+      const applicationNow = new Date(), now = capacity.now ?? applicationNow
       const superseded = await tx.personaFact.findMany({
         where: { userId, key: field.key, status: 'confirmed', normalizedValue: { not: normalizedValue } },
         select: { id: true, updatedAt: true },
@@ -136,12 +136,11 @@ export async function confirmPersonaFacts(userId: string, fields: PersonaField[]
       const previous = await tx.personaFact.findUnique({
         where, select: { value: true, normalizedValue: true, status: true, revokedAt: true, expiresAt: true, allowedUses: true, updatedAt: true },
       })
-      const previousIsActive = previous?.status === 'confirmed' && previous.revokedAt === null &&
-        previous.value === field.value.trim() && previous.normalizedValue === normalizedValue &&
-        (!previous.expiresAt || previous.expiresAt > now)
-      const allowedUses = previous
-        ? previous.allowedUses.filter(use => (use !== 'discovery' && use !== 'objective_planning') || previousIsActive)
-        : undefined
+      const previousMatches = previous?.status === 'confirmed' && previous.revokedAt === null &&
+        previous.value === field.value.trim() && previous.normalizedValue === normalizedValue
+      const allowedUses = previous ? previous.allowedUses.filter(use =>
+        (use !== 'discovery' || previousMatches && (!previous.expiresAt || previous.expiresAt > applicationNow)) &&
+        (use !== 'objective_planning' || previousMatches && (!previous.expiresAt || previous.expiresAt > now))) : undefined
       await tx.personaFact.upsert({
         where,
         update: {

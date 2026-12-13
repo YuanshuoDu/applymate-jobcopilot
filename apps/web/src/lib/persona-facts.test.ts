@@ -289,6 +289,23 @@ describe('persona facts', () => {
     expect(mocks.upsert.mock.calls[0]?.[0].update.updatedAt).toEqual(databaseNow)
   })
 
+  it.each([
+    { appOffset: 0, databaseOffset: 2, expected: ['form_fill', 'discovery'] },
+    { appOffset: 2, databaseOffset: 0, expected: ['form_fill', 'objective_planning'] },
+  ])('keeps discovery and objective expiry checks on their respective clocks ($appOffset/$databaseOffset)', async ({ appOffset, databaseOffset, expected }) => {
+    vi.setSystemTime(new Date(version.getTime() + appOffset))
+    const expiresAt = new Date(version.getTime() + 1), databaseNow = new Date(version.getTime() + databaseOffset)
+    mocks.lock.mockImplementation((strings: TemplateStringsArray) => Promise.resolve(
+      strings.join('').includes('clock_timestamp') ? [{ now: databaseNow }] : [{ lock_acquired: '' }]))
+    const previous = row({ expiresAt, allowedUses: ['form_fill', 'discovery', 'objective_planning'] })
+    mocks.txFindMany.mockReset().mockResolvedValueOnce([previous]).mockResolvedValueOnce([]).mockResolvedValueOnce([])
+    mocks.findUnique.mockResolvedValue(previous)
+    await confirmPersonaFacts('user_1', [{ key: 'notice_period', label: 'Notice period', value: 'One month', category: 'work', confidence: 1, source: 'manual', updatedAt: '' }])
+    const update = mocks.upsert.mock.calls[0]?.[0].update
+    expect(update.allowedUses).toEqual(expected)
+    expect(update.consentAt).toEqual(databaseNow)
+  })
+
   it('revokes objective-planning purpose independently while preserving discovery and other uses', async () => {
     mocks.findFirst.mockResolvedValue(row({ allowedUses: ['form_fill', 'discovery', 'objective_planning'] }))
     const result = await setObjectivePlanningPersonaFactConsent('user_1', {
