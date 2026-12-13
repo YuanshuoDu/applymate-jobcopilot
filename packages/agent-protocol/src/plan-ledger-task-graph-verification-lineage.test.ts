@@ -34,11 +34,12 @@ function envelope(value: ReturnType<typeof report>, extra: Record<string, unknow
 function row(id: string, role: string, status: string, result: unknown, extra: Record<string, unknown> = {}) {
   return { id, sessionId, turnId, rootTaskId, role, status, attemptCount: 1, failureReason: null, result, ...extra }
 }
-function summary(nodes: readonly unknown[], rows: readonly unknown[]) {
+function summary(nodes: readonly unknown[], rows: readonly unknown[], workbench?: typeof locationWorkbench) {
   const graph = { schemaVersion: "agent-harness.v2.task-graph", nodes }
-  const projection = projectPlanLedger({ sessionId, revision: 4, rootTaskId, graph, tasks: rows })
+  const projection = projectPlanLedger({ sessionId, revision: 4, rootTaskId, graph, tasks: rows }, workbench)
   return projection ? projectTaskGraphVerificationSummary({ sessionId, turnId, rootTaskId, revision: 4, graph, tasks: rows,
-    digestCanonicalJson: (canonicalJson) => createHash("sha256").update(canonicalJson).digest("hex") }, projection) : null
+    digestCanonicalJson: (canonicalJson) => createHash("sha256").update(canonicalJson).digest("hex") }, projection,
+    { displayVersion: workbench ? 2 : 1, workbench }) : null
 }
 function workerDigest(value: unknown): string { return createHash("sha256").update(workerCanonicalJson(value)).digest("hex") }
 function workerCanonicalJson(value: unknown): string {
@@ -62,7 +63,52 @@ function publicReport(value: ReturnType<typeof report>) {
     evidenceDigest: value.evidenceDigest, resultDigest: value.resultDigest }
 }
 
+const locationWorkbench = {
+  normalizeWorkbenchScoutLocations: (value: unknown) =>
+    Array.isArray(value) && value.length === 1 && (value[0] === "cork" || value[0] === "dublin") ? [value[0]] : null,
+}
+
+function locationScout(key: string, taskId: string, locations = ["dublin"]) {
+  const base = node(key, taskId, "scout", scoutCriteria)
+  return { ...base, verification: { ...base.verification, schemaVersion: "agent-harness.v2.task-graph-verification.v2",
+    criteria: [{ id: "candidate-location", check: { kind: "candidate_location_in", locations } }] } }
+}
+
 describe("TaskGraph verification current lineage", () => {
+  it("binds a v2 Analyst to the exact current Scout location contract, attempt and report", () => {
+    const scout = locationScout("scout", "task-scout")
+    const baseAnalyst = node("analyst", "task-analyst", "analyst", analystCriteria, ["scout"])
+    const analyst = { ...baseAnalyst, verification: { ...baseAnalyst.verification, schemaVersion: scout.verification.schemaVersion } }
+    const scoutReport = report(scout.verification.criteria)
+    const dependencyBindings = [{ nodeKey: "scout", taskId: "task-scout", attemptCount: 1, nodeDigest: workerDigest(scout),
+      resultDigest: scoutReport.resultDigest, evidenceDigest: scoutReport.evidenceDigest, reportDigest: workerDigest(publicReport(scoutReport)) }]
+    const analystReport = { ...report(analystCriteria), dependencyBindings }
+    const rows = [row("task-scout", "scout", "completed", envelope(scoutReport)),
+      row("task-analyst", "analyst", "completed", envelope(analystReport, {}, "analyst"))]
+    expect(summary([scout, analyst], rows, locationWorkbench)?.nodes.map(item => item?.status)).toEqual(["passed", "passed"])
+
+    const wrongLocation = locationScout("scout", "task-scout", ["cork"])
+    expect(summary([wrongLocation, analyst], rows, locationWorkbench)?.nodes[1]).toEqual({ status: "unavailable" })
+    expect(summary([scout, analyst], [{ ...rows[0], attemptCount: 2 }, rows[1]], locationWorkbench)?.nodes[1])
+      .toEqual({ status: "unavailable" })
+  })
+
+  it("matches separate persisted v2 repair allowlists by exact value and rejects changed locations", () => {
+    const target = locationScout("target", "task-target")
+    const repair = { ...locationScout("repair", "task-repair"), repairOf: {
+      graphRootTaskId: rootTaskId, nodeKey: "target", taskId: "task-target", criterionIds: ["candidate-location"],
+    } }
+    const receipt = { schemaVersion: "agent-harness.v2.task-graph-repair-receipt.v1", verifierVersion: "agent-harness.v2.task-graph-verifier.v1",
+      graphRootTaskId: rootTaskId, targetNodeKey: "target", targetTaskId: "task-target", repairNodeKey: "repair", repairTaskId: "task-repair",
+      criterionIds: ["candidate-location"], evidenceDigest }
+    const rows = [
+      row("task-target", "scout", "failed", envelope(report(target.verification.criteria, "failed")), { failureReason: "task_graph_verification_failed" }),
+      row("task-repair", "scout", "completed", envelope(report(repair.verification.criteria), { taskGraphRepairReceipt: receipt })),
+    ]
+    expect(summary([target, repair], rows, locationWorkbench)?.nodes.map(item => item?.status)).toEqual(["failed", "passed"])
+    const wrongLocation = { ...locationScout("repair", "task-repair", ["cork"]), repairOf: repair.repairOf }
+    expect(summary([target, wrongLocation], rows, locationWorkbench)?.nodes[1]).toEqual({ status: "unavailable" })
+  })
   it("requires a passed Analyst dependency binding to match the current completed Scout attempt and report digests", () => {
     const scout = node("scout", "task-scout", "scout", scoutCriteria)
     const analyst = node("analyst", "task-analyst", "analyst", analystCriteria, ["scout"])

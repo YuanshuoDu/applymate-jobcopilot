@@ -2,6 +2,8 @@ import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
+import { pageFromSearch } from '@/components/layout/page-routing'
+import { settingsTabFromHref } from '@/components/pages/settings-view-model'
 import { I18nProvider, translate } from '@/lib/i18n'
 
 import {
@@ -28,27 +30,87 @@ function response(body: unknown, status = 202): Response {
   return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
 }
 
-afterEach(() => fetchMock.mockReset())
+function renderRetry(selected: SupervisorTurnSummary | null, sessionId = 'session/one'): string {
+  return renderToStaticMarkup(
+    <I18nProvider><AgentTurnRetryControl sessionId={sessionId} turn={selected} onAccepted={vi.fn()} /></I18nProvider>,
+  )
+}
+
+afterEach(() => {
+  fetchMock.mockReset()
+  vi.unstubAllGlobals()
+})
 
 describe('AgentTurnRetryControl', () => {
   it('renders only for terminal selected root turns', () => {
-    const render = (selected: SupervisorTurnSummary | null) => renderToStaticMarkup(
-      <I18nProvider><AgentTurnRetryControl sessionId="session/one" turn={selected} onAccepted={vi.fn()} /></I18nProvider>,
-    )
-
-    expect(render(turn())).toContain(`data-agent-turn-retry="true"`)
-    for (const status of ['interrupted', 'cancelled']) expect(render(turn({ status }))).toContain(translate('en', 'agent.retry'))
-    for (const status of ['queued', 'running', 'completed', 'waiting_for_user']) expect(render(turn({ status }))).toBe('')
-    expect(render(null)).toBe('')
+    expect(renderRetry(turn())).toContain(`data-agent-turn-retry="true"`)
+    for (const status of ['interrupted', 'cancelled']) expect(renderRetry(turn({ status }))).toContain(translate('en', 'agent.retry'))
+    for (const status of ['queued', 'running', 'completed', 'waiting_for_user']) expect(renderRetry(turn({ status }))).toBe('')
+    expect(renderRetry(null)).toBe('')
   })
 
   it('keeps the retry action available for a retryable turn', () => {
-    const html = renderToStaticMarkup(
-      <I18nProvider><AgentTurnRetryControl sessionId="session/one" turn={turn()} onAccepted={vi.fn()} /></I18nProvider>,
-    )
+    const html = renderRetry(turn())
     expect(html).toContain(translate('en', 'agent.retry'))
     expect(html).not.toContain('disabled=""')
     expect(html).not.toContain('data-agent-turn-retry-paused')
+    expect(html).not.toContain('tab=apiKeys')
+  })
+
+  it.each([
+    ['en', 'The model may have run, but its result and usage are unknown. Starting a new attempt may repeat earlier work.'],
+    ['zh', '模型可能已经运行，但结果和用量未知。开始新尝试可能会重复此前的工作。'],
+  ] as const)('shows unknown result and usage guidance in %s without starting an attempt', (lang, message) => {
+    vi.stubGlobal('window', {})
+    vi.stubGlobal('localStorage', { getItem: () => lang })
+    vi.stubGlobal('fetch', fetchMock)
+    const html = renderRetry(turn({ providerResultUnknown: true }))
+
+    expect(html).toContain(message)
+    expect(html).toContain(translate(lang, 'agent.retry'))
+    expect(html).not.toMatch(/0 tokens|\$0\.00/)
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('does not show unknown result guidance for a different Session or nonterminal Turn', () => {
+    const unknown = turn({ providerResultUnknown: true })
+    expect(renderRetry(unknown, 'another-session')).not.toContain('result and usage are unknown')
+    expect(renderRetry(turn({ status: 'interrupted', providerResultUnknown: true }))).not.toContain('result and usage are unknown')
+    expect(renderRetry(turn({ completedAt: null, providerResultUnknown: true }))).not.toContain('result and usage are unknown')
+  })
+
+  it.each([
+    ['en', 'settings_changed', 'The Agent’s model settings changed.', 'Start a new attempt', 'A new attempt may repeat earlier work.'],
+    ['en', 'settings_unconfirmed', 'The Agent couldn’t confirm its model settings.', 'Start a new attempt', 'A new attempt may repeat earlier work.'],
+    ['zh', 'settings_changed', 'Agent 的模型设置已更改。', '开始新尝试', '新尝试可能重新执行此前的工作。'],
+    ['zh', 'settings_unconfirmed', 'Agent 未能确认模型设置。', '开始新尝试', '新尝试可能重新执行此前的工作。'],
+  ] as const)('guides a reloaded failed Turn in %s for %s', (lang, reason, message, action, replayHint) => {
+    vi.stubGlobal('window', {})
+    vi.stubGlobal('localStorage', { getItem: () => lang })
+    vi.stubGlobal('fetch', fetchMock)
+    const reloaded = JSON.parse(JSON.stringify(turn({ modelSettingsRecovery: reason }))) as SupervisorTurnSummary
+    const html = renderRetry(reloaded)
+
+    expect(html).toContain(message)
+    expect(html).toContain(`>${action}</button>`)
+    expect(html).toContain(replayHint)
+    expect(html).toContain('Agent automation')
+    const href = html.match(/href="([^"]+)"/)?.[1]?.replaceAll('&amp;', '&')
+    expect(href).toBe('/?page=settings&tab=apiKeys')
+    const destination = new URL(href ?? '', 'https://applymate.invalid')
+    expect(pageFromSearch(destination.search)).toBe('settings')
+    expect(settingsTabFromHref(destination.href)).toBe('apiKeys')
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('only guides the selected failed Turn in the current Session', () => {
+    const failed = turn({ modelSettingsRecovery: 'settings_changed' })
+    expect(renderRetry(failed)).toContain('Start a new attempt')
+    expect(renderRetry(turn({ id: 'ordinary-turn' }))).not.toContain('tab=apiKeys')
+    expect(renderRetry(failed, 'another-session')).not.toContain('tab=apiKeys')
+    expect(renderRetry({ ...failed, status: 'interrupted' })).not.toContain('tab=apiKeys')
+    expect(renderRetry({ ...failed, status: 'in_progress' })).toBe('')
+    expect(renderRetry({ ...failed, status: 'completed' })).toBe('')
   })
 
   it('posts encoded ids, JSON content, click revision, and matching idempotency key', async () => {

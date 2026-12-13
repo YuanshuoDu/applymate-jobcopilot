@@ -8,9 +8,11 @@ import {
   taskGraphFinalAnalystReplacementFactsInput,
   taskGraphFinalAnalystReplacementProofInput,
   type TaskGraphFinalAnalystFreshPlanProofPositions,
+  TASK_GRAPH_VERIFICATION_DISPLAY_V2_VERSION,
   type TaskGraphVerificationDisplayNode,
 } from '@jobcopilot/agent-protocol'
 
+import { WORKBENCH_TASK_GRAPH_READ_OPTIONS } from '@/lib/task-graph-repair-display'
 import {
   parseFinalTaskGraphSourceManifest,
   parseFinalTaskGraphAnalystReplacementProof,
@@ -28,7 +30,6 @@ import {
 import { parseFinalTaskGraphFreshPlanProof } from './final-task-graph-fresh-plan-manifest'
 
 const MAX_TASK_GRAPH_NODES = 11
-
 export interface FinalTaskGraphSourceDetail {
   readonly goal: string
   readonly role: TaskGraphSourceRole
@@ -36,6 +37,7 @@ export interface FinalTaskGraphSourceDetail {
   readonly resultState: TaskGraphSourceResultState
   readonly roleResultStatus?: TaskGraphSourceRoleResultStatus
   readonly verification: TaskGraphVerificationDisplayNode
+  readonly verificationSummaryVersion?: typeof TASK_GRAPH_VERIFICATION_DISPLAY_V2_VERSION
 }
 
 export function canonicalTaskGraphSourceKey(finalItemId: string, graphRevision: number, nodeIndex: number): string {
@@ -88,7 +90,7 @@ export function projectFinalTaskGraphSourceDetail(input: {
   if (graph.id !== canonicalTaskGraphItemId(turn.rootTaskId as string) || graph.sessionId !== input.sessionId
     || graph.turnId !== finalItem.turnId || graph.taskId !== turn.rootTaskId
     || graph.type !== 'task_graph' || graph.revision !== manifest.graphRevision) return null
-  const snapshot = parseTaskGraphSnapshot(graph.content)
+  const snapshot = parseTaskGraphSnapshot(graph.content, WORKBENCH_TASK_GRAPH_READ_OPTIONS)
   if (!snapshot || snapshot.nodes.length < 1 || snapshot.nodes.length > MAX_TASK_GRAPH_NODES) return null
   const taskIds = [turn.rootTaskId as string, ...snapshot.nodes.map(node => node.taskId)]
   if (new Set(taskIds).size !== taskIds.length || taskIds.some(id => !boundedId(id))) return null
@@ -168,14 +170,14 @@ export function projectFinalTaskGraphSourceDetail(input: {
     goal: row.goal, result: row.result, hasResult: row.result !== null && row.result !== undefined, updatedAt: row.updatedAt,
   }))
   const plan = projectPlanLedger({ sessionId: input.sessionId, revision: manifest.graphRevision,
-    rootTaskId: turn.rootTaskId, graph: graph.content, tasks: publicTasks })
+    rootTaskId: turn.rootTaskId, graph: graph.content, tasks: publicTasks }, WORKBENCH_TASK_GRAPH_READ_OPTIONS)
   const goal = plan?.nodes[selectedSource.nodeIndex]?.goal
   if (!goal) return null
   const verification = plan ? projectTaskGraphVerificationSummary({ sessionId: input.sessionId,
     turnId: finalItem.turnId as string, rootTaskId: turn.rootTaskId as string, revision: manifest.graphRevision,
     graph: graph.content, tasks: scopedRows,
     digestCanonicalJson: canonicalJson => createHash('sha256').update(canonicalJson, 'utf8').digest('hex'),
-  }, plan)?.nodes[selectedSource.nodeIndex] : undefined
+  }, plan, { displayVersion: TASK_GRAPH_VERIFICATION_DISPLAY_V2_VERSION, workbench: WORKBENCH_TASK_GRAPH_READ_OPTIONS })?.nodes[selectedSource.nodeIndex] : undefined
 
   return {
     goal,
@@ -183,7 +185,7 @@ export function projectFinalTaskGraphSourceDetail(input: {
     taskStatus: selectedSource.taskStatus,
     resultState: selectedSource.resultState,
     ...(selectedSource.roleResultStatus ? { roleResultStatus: selectedSource.roleResultStatus } : {}),
-    verification: verification ?? { status: 'unavailable' },
+    ...publicSourceVerification(verification),
   }
 }
 
@@ -197,6 +199,15 @@ function validFreshPlanReplacement(input: { finalItemId: string; userId: string;
     rootTaskId: finalItem.taskId as string, userId: input.userId, sessionId: input.sessionId, turnId: finalItem.turnId as string,
     positions, factsDigest: digestCanonicalJson(facts) })
   return !!preimage && digestCanonicalJson(preimage) === proof
+}
+
+function publicSourceVerification(verification: TaskGraphVerificationDisplayNode | undefined):
+  Pick<FinalTaskGraphSourceDetail, 'verification' | 'verificationSummaryVersion'> {
+  if (!verification || !('checks' in verification)) return { verification: verification ?? { status: 'unavailable' } }
+  if (verification.checks.some(check => check.kind === 'candidate_location_in')) {
+    return { verification, verificationSummaryVersion: TASK_GRAPH_VERIFICATION_DISPLAY_V2_VERSION }
+  }
+  return { verification: { ...verification, checks: verification.checks.map(({ displayReason: _reason, ...check }) => check) } }
 }
 
 export function parseTaskGraphSourcesFromFinalContent(value: unknown): FinalTaskGraphSourceManifest | null {

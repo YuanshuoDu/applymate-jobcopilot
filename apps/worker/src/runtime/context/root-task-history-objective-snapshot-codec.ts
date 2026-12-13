@@ -9,23 +9,20 @@ import type { RootTaskHistorySteerEvidence } from "./root-task-history-steer-evi
 import { parseRootTaskHistoryNodeLesson, sanitizeRootTaskHistoryNodeLessonForCrossSession } from "./root-task-history-lesson-projection.js"
 import type { RootTaskHistoryNodeLesson } from "./root-task-history-lesson-schema.js"
 import type { ValidatedRootTaskHistoryOutcome } from "./root-task-history.js"
-import type { TaskGraphCurrentState } from "../subagents/task-graph-command-port.js"
 import { parseRootTaskHistoryChronologyXid8 } from "./root-task-history-chronology-witness.js"
+import { EXPLICIT_OBJECTIVE_HISTORY_ORIGIN, parseRootTaskHistoryOrigin } from "./root-task-history-origin.js"
+import {
+  ROOT_TASK_HISTORY_OBJECTIVE_SNAPSHOT_LIMITS, encodeRootTaskHistoryObjectiveSnapshotSelection,
+  materializeRootTaskHistoryObjectiveSnapshot, type RootTaskHistoryStoredOutcome as StoredOutcome,
+} from "./root-task-history-objective-snapshot-selection.js"
 
 const SCHEMA_VERSION = "agent-harness.v2.root-task-history-objective-snapshot.v2"
-const MAX_BYTES = 8 * 1024, MAX_CANDIDATES = 64, MAX_TURNS = 2, MAX_NODES = 8
+const { bytes: MAX_BYTES, turns: MAX_TURNS, nodes: MAX_NODES } = ROOT_TASK_HISTORY_OBJECTIVE_SNAPSHOT_LIMITS
+const MAX_CANDIDATES = 64
 const STATUSES = new Set(["queued", "running", "retrying", "waiting", "waiting_for_user", "completed", "failed", "interrupted", "cancelled", "closed"])
 type Row = Record<string, unknown>
 type SafeNode = Readonly<{ templateId: string; status: string }>
-type StoredOutcome = Readonly<{
-  sourceTurnId: string; sourceRootTaskId: string; sourceSessionDiffers: true; terminalSequence: string
-  terminalXid8: string; terminalWitnessEventId: string
-  taskGraph: Readonly<{ revision: number; nodes: readonly SafeNode[] }>; sourceNodeOrdinals: readonly number[]
-  nodeLessons?: readonly (RootTaskHistoryNodeLesson | null)[]
-}>
-type MutableOutcome = { sourceTurnId: string; sourceRootTaskId: string; sourceSessionDiffers: true; terminalSequence: string
-  terminalXid8: string; terminalWitnessEventId: string
-  taskGraph: { revision: number; nodes: SafeNode[] }; sourceNodeOrdinals: number[]; nodeLessons?: (RootTaskHistoryNodeLesson | null)[] }
+
 export type RootTaskHistoryObjectiveSnapshotIdentity = Readonly<{
   schemaVersion: string; sessionId: string; userId: string; authorizationEventId: string; consentVersion: number
   gateEnabledAtCapture: boolean; objectiveDigest: string; canonicalOrigin: string; intentKind: string | null
@@ -59,22 +56,12 @@ function dense(value: unknown): value is unknown[] {
   try { return Array.isArray(value) && Reflect.ownKeys(value).length === value.length + 1
     && Array.from({ length: value.length }, (_, i) => { const item = Object.getOwnPropertyDescriptor(value, String(i)); return !!item && item.enumerable && "value" in item }).every(Boolean) } catch { return false }
 }
-function parseOrigin(value: unknown): { kind: string | null; version: number | null } | null {
-  if (!text(value, 512)) return null
-  try {
-    const parsed: unknown = JSON.parse(value)
-    if (!Array.isArray(parsed) || JSON.stringify(parsed) !== value || !text(parsed[0], 128)) return null
-    if (parsed.length === 2 && parsed[1] === "none") return { kind: null, version: null }
-    if (parsed.length === 3 && parsed[1] === "interactive_discovery_shortlist" && parsed[2] === 1) return { kind: parsed[1], version: 1 }
-    return null
-  } catch { return null }
-}
-
 export function createRootTaskHistoryObjectiveSnapshotIdentity(input: RootTaskHistoryObjectiveSnapshotIdentityInput): RootTaskHistoryObjectiveSnapshotIdentity | null {
-  const { authorization: auth, lease, fence } = input, intent = parseOrigin(fence.currentOrigin), revision = input.acceptedInputRevision
+  const { authorization: auth, lease, fence } = input, revision = input.acceptedInputRevision
+  const intent = text(fence.currentOrigin, 512) ? parseRootTaskHistoryOrigin(fence.currentOrigin) : undefined
   if (!text(lease.userId) || !text(lease.sessionId) || auth.userId !== lease.userId || auth.sessionId !== lease.sessionId
     || auth.consentEnabled !== true || !text(auth.eventId, 128) || !Number.isSafeInteger(auth.consentVersion) || auth.consentVersion < 0
-    || typeof auth.gateEnabledAtCapture !== "boolean" || !/^[0-9a-f]{64}$/.test(fence.objectiveDigest) || !intent
+    || typeof auth.gateEnabledAtCapture !== "boolean" || !/^[0-9a-f]{64}$/.test(fence.objectiveDigest) || !intent || !text(intent.source, 128)
     || typeof revision !== "bigint" || revision < 0n || revision.toString().length > 128 || input.steerEvidence.kind !== "no_accepted_steer"
     || !fence.currentStartWitness || !text(fence.currentStartWitness.eventId, 128)
     || parseRootTaskHistoryChronologyXid8(fence.currentStartWitness.xid8) === undefined) return null
@@ -131,7 +118,7 @@ function normalizeOutcome(value: unknown, startXid8: string): StoredOutcome | nu
     ...(lessons?.some(Boolean) ? { nodeLessons: lessons } : {}) }
 }
 
-function selectOutcomes(values: readonly ValidatedRootTaskHistoryOutcome[], startXid8: string): StoredOutcome[] | null {
+function orderOutcomes(values: readonly ValidatedRootTaskHistoryOutcome[], startXid8: string): StoredOutcome[] | null {
   if (!Array.isArray(values) || values.length > MAX_CANDIDATES || !dense(values)) return null
   const unique = new Map<string, StoredOutcome>()
   for (const raw of values) {
@@ -141,19 +128,10 @@ function selectOutcomes(values: readonly ValidatedRootTaskHistoryOutcome[], star
     if (previous && JSON.stringify(previous) !== JSON.stringify(outcome)) return null
     unique.set(key, outcome)
   }
-  const ordered = [...unique.values()].sort((left, right) => {
+  return [...unique.values()].sort((left, right) => {
     const leftXid = parseRootTaskHistoryChronologyXid8(left.terminalXid8)!, rightXid = parseRootTaskHistoryChronologyXid8(right.terminalXid8)!
     return leftXid > rightXid ? -1 : leftXid < rightXid ? 1 : left.sourceTurnId < right.sourceTurnId ? 1 : left.sourceTurnId > right.sourceTurnId ? -1 : 0
   })
-  const selected: StoredOutcome[] = []; let remaining = MAX_NODES
-  for (const value of ordered) {
-    if (selected.length >= MAX_TURNS || remaining <= 0) break
-    const nodes = value.taskGraph.nodes.slice(0, remaining), ordinals = value.sourceNodeOrdinals.slice(0, remaining), lessons = value.nodeLessons?.slice(0, remaining)
-    selected.push({ ...value, taskGraph: { ...value.taskGraph, nodes }, sourceNodeOrdinals: ordinals,
-      ...(lessons?.some(Boolean) ? { nodeLessons: lessons } : {}) })
-    remaining -= nodes.length
-  }
-  return selected
 }
 
 function payload(identity: RootTaskHistoryObjectiveSnapshotIdentity, outcomes: readonly StoredOutcome[]): RepositoryJsonValue {
@@ -162,27 +140,13 @@ function payload(identity: RootTaskHistoryObjectiveSnapshotIdentity, outcomes: r
 export function createRootTaskHistoryObjectiveSnapshotPayload(
   identity: RootTaskHistoryObjectiveSnapshotIdentity, values: readonly ValidatedRootTaskHistoryOutcome[],
 ): RepositoryJsonValue | null {
-  const selected = selectOutcomes(values, identity.startWitnessXid8)
-  if (!selected) return null
-  const mutable: MutableOutcome[] = selected.map(item => ({ sourceTurnId: item.sourceTurnId, sourceRootTaskId: item.sourceRootTaskId,
-    sourceSessionDiffers: true, terminalSequence: item.terminalSequence,
-    terminalXid8: item.terminalXid8, terminalWitnessEventId: item.terminalWitnessEventId,
-    taskGraph: { revision: item.taskGraph.revision, nodes: [...item.taskGraph.nodes] }, sourceNodeOrdinals: [...item.sourceNodeOrdinals],
-    ...(item.nodeLessons ? { nodeLessons: [...item.nodeLessons] as (RootTaskHistoryNodeLesson | null)[] } : {}) }))
-  const size = () => Buffer.byteLength(JSON.stringify(payload(identity, mutable)), "utf8")
-  for (let turn = mutable.length - 1; size() > MAX_BYTES && turn >= 0; turn--) {
-    const lessons = mutable[turn]!.nodeLessons
-    if (!lessons) continue
-    for (let index = lessons.length - 1; size() > MAX_BYTES && index >= 0; index--) lessons[index] = null
-    if (!lessons.some(Boolean)) delete mutable[turn]!.nodeLessons
-  }
-  while (size() > MAX_BYTES && mutable.length) {
-    const last = mutable.at(-1)!, nodes = last.taskGraph.nodes, ordinals = last.sourceNodeOrdinals
-    nodes.pop(); ordinals.pop()
-    if (!nodes.length) mutable.pop()
-    else if (last.nodeLessons) last.nodeLessons = last.nodeLessons.slice(0, nodes.length)
-  }
-  return size() <= MAX_BYTES ? payload(identity, mutable) : null
+  const ordered = orderOutcomes(values, identity.startWitnessXid8)
+  if (!ordered) return null
+  return encodeRootTaskHistoryObjectiveSnapshotSelection(
+    ordered, outcomes => payload(identity, outcomes),
+    // The production fence exposes this origin only through the explicit certified reader.
+    identity.canonicalOrigin === EXPLICIT_OBJECTIVE_HISTORY_ORIGIN ? value => parseStoredPayload(value, identity) : undefined,
+  )
 }
 
 function parseStoredPayload(value: unknown, expected: RootTaskHistoryObjectiveSnapshotIdentity): StoredOutcome[] | null {
@@ -220,6 +184,7 @@ function parseStoredPayload(value: unknown, expected: RootTaskHistoryObjectiveSn
         if (rawLesson === null) { lessons.push(null); continue }
         const parsed = parseRootTaskHistoryNodeLesson(rawLesson, role(nodes[index]!.templateId), nodes[index]!.status)
         const safe = parsed && sanitizeRootTaskHistoryNodeLessonForCrossSession(parsed)
+        // Use the encoder's canonical key order for both lesson values.
         if (!safe || JSON.stringify(toRepositoryJson(safe)) !== JSON.stringify(toRepositoryJson(rawLesson))) return null
         lessons.push(safe)
       }
@@ -234,17 +199,9 @@ function parseStoredPayload(value: unknown, expected: RootTaskHistoryObjectiveSn
   return nodeCount <= MAX_NODES ? result : null
 }
 
-function materialize(values: readonly StoredOutcome[]): readonly ValidatedRootTaskHistoryOutcome[] {
-  return values.map(value => ({ sourceTurnId: value.sourceTurnId, sourceRootTaskId: value.sourceRootTaskId,
-    terminalSequence: BigInt(value.terminalSequence), terminalXid8: value.terminalXid8,
-    terminalWitnessEventId: value.terminalWitnessEventId, sourceSessionDiffers: true,
-    // The history projector reads only templateId/status from the deliberately minimal persisted graph.
-    taskGraph: { revision: value.taskGraph.revision, nodes: value.taskGraph.nodes.map(node => ({ ...node })) } as unknown as TaskGraphCurrentState,
-    sourceNodeOrdinals: [...value.sourceNodeOrdinals], ...(value.nodeLessons ? { nodeLessons: value.nodeLessons.map(item => item ?? undefined) } : {}) }))
-}
 export function readRootTaskHistoryObjectiveSnapshotPayload(
   value: unknown, identity: RootTaskHistoryObjectiveSnapshotIdentity,
 ): readonly ValidatedRootTaskHistoryOutcome[] | null {
   const stored = parseStoredPayload(value, identity)
-  return stored ? materialize(stored) : null
+  return stored ? materializeRootTaskHistoryObjectiveSnapshot(stored) : null
 }

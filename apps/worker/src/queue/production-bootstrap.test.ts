@@ -33,6 +33,11 @@ import type { InputClaimStore, InputClaimTransaction } from "../runtime/context/
 vi.mock("../../redis.js", () => ({ redisConnection: {}, redisCommandConnection: {}, closeSharedRedisConnections: async () => undefined }))
 vi.mock("ioredis", () => ({ Redis: class { disconnect(): void {} } }))
 
+const ownerBuildStarter = vi.hoisted(() => vi.fn())
+vi.mock("./root-task-history-eligible-owner-build-dispatcher.js", () => ({
+  startRootTaskHistoryEligibleOwnerBuild: ownerBuildStarter,
+}))
+
 function runtime(events: string[]): CanonicalTurnRuntime {
   const manager = { shutdown: vi.fn(async () => { events.push("manager.shutdown") }) } as unknown as AgentTreeManager
   return {
@@ -137,7 +142,7 @@ async function compositionRuntime(): Promise<{ runtime: CanonicalTurnRuntime; to
     toolPolicySnapshot: { role: "orchestrator", capabilities: ["read"] }, budgetSnapshot: { limits: { maxSteps: 2 } },
     snapshot: { system: [], profile: [], steerHistory: [], businessRefs: [], toolObservations: [] },
   }
-  const runtime = await createCanonicalTurnRuntime({ connect: vi.fn() } as never, {
+  const runtime = await createCanonicalTurnRuntime(emptyUnknownResultRecoveryPool() as never, {
     workerId: "worker_fixture", manager, stateLoader: async () => state,
     selectedJobPreparationLoader: async () => undefined,
     modelRuntimeFactory: async () => ({ adapter: model, registry: {} as never, candidates: [] }),
@@ -184,11 +189,29 @@ async function coordinationRuntime(input: { workerId?: string; manager: AgentTre
     contextBuilderFactory: () => new StepContextBuilder({ scope: { userId: "user_fixture" }, withTransaction: async work => work({ getCheckpoint: async () => ({ inputThroughSequence: 0n, consumedInputIds: [] }), claimInputs: async () => ({ inputs: [], newlyClaimedInputIds: [] }), persistCheckpoint: async () => undefined }) } satisfies InputClaimStore),
     authorizeUsage: vi.fn(async () => ({ outputReservationRequired: false, maxOutputTokens: null, settleUnknown: async () => undefined, settle: vi.fn(async () => undefined) })),
   }
-  const runtime = await createCanonicalTurnRuntime(input.pool ?? ({ connect: vi.fn() } as never), runtimeOptions)
+  const runtime = await createCanonicalTurnRuntime(input.pool ?? (emptyUnknownResultRecoveryPool() as never), runtimeOptions)
   return { runtime, execute: runtime.execute }
 }
 
 type DurableCompositionRow = Record<string, unknown>
+
+function emptyUnknownResultRecoveryPool() {
+  return {
+    connect: vi.fn(async () => ({
+      query: vi.fn(async (sql: string) => {
+        if (sql === "BEGIN") return { command: "BEGIN", rows: [], rowCount: 0 }
+        if (sql.startsWith("SELECT set_config")) return { rows: [], rowCount: 1 }
+        if (sql.includes("pg_advisory_xact_lock")) return { rows: [], rowCount: 1 }
+        if (sql.includes("pg_current_xact_id")) return { rows: [{ xid8: "42" }], rowCount: 1 }
+        if (sql === "COMMIT") return { command: "COMMIT", rows: [], rowCount: 0 }
+        if (sql === "ROLLBACK") return { command: "ROLLBACK", rows: [], rowCount: 0 }
+        if (sql.includes('FROM "agent_sessions"')) return { rows: [], rowCount: 0 }
+        throw new Error("unexpected_empty_unknown_result_recovery_sql")
+      }),
+      release: vi.fn(),
+    })),
+  }
+}
 
 /**
  * A small PostgreSQL-shaped state machine for the composition test. It keeps
@@ -205,8 +228,12 @@ function durableCompositionPool(input: {
     userId: string
     sessionId: string
     source: string
+    executionMode: string
+    input: unknown
     rootTaskId: string | null
     status: string
+    completedAt: Date | null
+    finalResponse: unknown
     leaseOwnerId: string | null
     leaseVersion: number
     leaseExpiresAt: Date | null
@@ -214,8 +241,9 @@ function durableCompositionPool(input: {
     createdAt: Date
   }
   const turn: DurableCompositionTurn = {
-    id: String(input.root.turnId), userId: input.root.userId, sessionId: input.root.sessionId, source: "user", rootTaskId: input.root.rootTaskId,
-    status: "in_progress", leaseOwnerId: "worker_root", leaseVersion: 1,
+    id: String(input.root.turnId), userId: input.root.userId, sessionId: input.root.sessionId, source: "user", executionMode: "canonical_task_graph",
+    input: { goal: "Read fixture state" }, rootTaskId: input.root.rootTaskId, status: "in_progress", completedAt: null, finalResponse: null,
+    leaseOwnerId: "worker_root", leaseVersion: 1,
     leaseExpiresAt: new Date(input.now.getTime() + 60_000), leaseStartedAt: input.now, createdAt: input.now,
   }
   const state = {
@@ -226,6 +254,7 @@ function durableCompositionPool(input: {
     events: [] as DurableCompositionRow[],
     outbox: [] as DurableCompositionRow[],
     calls: [] as string[],
+    recoveryTurnLockMatches: 0,
     chronologyTransaction: null as { xid8: string; userId: string | null } | null,
     nextXid8: 41,
   }
@@ -244,11 +273,11 @@ function durableCompositionPool(input: {
       const statement = sql.trim()
       if (statement === "BEGIN") {
         state.chronologyTransaction = { xid8: String(state.nextXid8++), userId: null }
-        return response<T>([], 1)
+        return { ...response<T>([], 1), command: statement }
       }
       if (statement === "COMMIT" || statement === "ROLLBACK") {
         state.chronologyTransaction = null
-        return response<T>([], 1)
+        return { ...response<T>([], 1), command: statement }
       }
       if (sql.includes("set_config")) return response<T>([], 1)
       if (statement === "SELECT pg_advisory_xact_lock(hashtextextended($1::text || $2::text, 0))") {
@@ -286,6 +315,30 @@ function durableCompositionPool(input: {
             && BigInt(String(resume.sequence)) > BigInt(String(pause.sequence))))
         const admitted = owned && (admission ? state.session.status === "running" && !paused : !["aborted", "archived"].includes(state.session.status))
         return response<T>(admitted ? [{ id: state.session.id }] : [], admitted ? 1 : 0)
+      }
+      const normalizedSessionLock = statement.replace(/\s+/g, " ").replace(/\s*=\s*/g, "=")
+      const sessionLockHasStatusFence = normalizedSessionLock === 'SELECT "id" FROM "agent_sessions" WHERE "id"=$1 AND "userId"=$2 AND "status" NOT IN (\'aborted\',\'archived\') FOR UPDATE'
+      if (sessionLockHasStatusFence || normalizedSessionLock === 'SELECT "id" FROM "agent_sessions" WHERE "id"=$1 AND "userId"=$2 FOR UPDATE') {
+        const owned = String(params[0]) === state.session.id && String(params[1]) === state.session.userId
+          && (!sessionLockHasStatusFence || !["aborted", "archived"].includes(state.session.status))
+        return response<T>(owned ? [{ id: state.session.id }] : [], owned ? 1 : 0)
+      }
+      const normalizedUnknownResultTurnLock = statement.replace(/\s+/g, " ").replace(/\s*=\s*/g, "=")
+      const expectedUnknownResultTurnLock = `SELECT "rootTaskId","source","executionMode","input"
+        FROM "agent_turns" WHERE "id"=$1 AND "sessionId"=$2 AND "userId"=$3 AND "leaseOwnerId"=$4
+          AND "leaseVersion"=$5 AND "leaseExpiresAt">$6 AND "status"='in_progress'
+          AND "completedAt" IS NULL AND "finalResponse" IS NULL FOR UPDATE`.replace(/\s+/g, " ").replace(/\s*=\s*/g, "=")
+      if (normalizedUnknownResultTurnLock === expectedUnknownResultTurnLock) {
+        const checkedAt = params[5] instanceof Date ? params[5] : new Date(String(params[5]))
+        const owned = String(params[0]) === state.turn.id && String(params[1]) === state.turn.sessionId
+          && String(params[2]) === state.turn.userId && String(params[3]) === state.turn.leaseOwnerId
+          && Number(params[4]) === state.turn.leaseVersion && state.turn.sessionId === state.session.id
+          && state.turn.userId === state.session.userId && !["aborted", "archived"].includes(state.session.status)
+          && state.turn.status === "in_progress" && state.turn.leaseExpiresAt !== null
+          && state.turn.leaseExpiresAt.getTime() > checkedAt.getTime() && state.turn.completedAt === null && state.turn.finalResponse === null
+        if (owned) state.recoveryTurnLockMatches += 1
+        return response<T>(owned ? [{ rootTaskId: state.turn.rootTaskId, source: state.turn.source,
+          executionMode: state.turn.executionMode, input: state.turn.input }] : [], owned ? 1 : 0)
       }
       if (sql.includes('SELECT "id" FROM "agent_sessions"') && sql.includes("FOR SHARE")) {
         const owned = String(params[0]) === state.session.id && String(params[1]) === state.session.userId
@@ -488,6 +541,108 @@ function durableCompositionPool(input: {
   return { pool: { connect: vi.fn(async () => client) }, state }
 }
 
+describe("private owner-history bootstrap registration", () => {
+  function fixture(events: string[]) {
+    ownerBuildStarter.mockReset()
+    return {
+      pool: { connect: vi.fn() },
+      runtime: runtime(events),
+      turnQueueFactory: vi.fn(() => ({
+        queue: {}, worker: { pause: async () => { events.push("turn.pause") } },
+        active: { size: 0, values: () => [] }, close: async () => { events.push("turn.close") },
+      }) as never),
+      turnRecoveryFactory: vi.fn(() => ({ close: async () => { events.push("turn.recovery.close") } })),
+    }
+  }
+
+  it("omits the owner build consumer and its database reads by default", async () => {
+    const options = fixture([])
+    const bootstrap = await createProductionWorkerBootstrap(options)
+    await bootstrap.close()
+    expect(ownerBuildStarter).not.toHaveBeenCalled()
+    expect(options.pool.connect).not.toHaveBeenCalled()
+  })
+
+  it("registers exactly one opted-in consumer before the router and awaits its graceful close", async () => {
+    const events: string[] = []
+    const { pool, runtime: canonical, ...factories } = fixture(events)
+    let finishClose!: () => void
+    const draining = new Promise<void>(resolve => { finishClose = resolve })
+    const close = vi.fn(async () => { events.push("owner.close"); await draining })
+    ownerBuildStarter.mockImplementation(async () => { events.push("owner.start"); return { close } })
+    const rootTaskHistoryOwnerBuild = { nominationPool: { connect: vi.fn() } }
+    const bootstrap = await startProductionAgentRuntime({
+      pool, createRuntime: async () => canonical,
+      bootstrapOptions: { ...factories, rootTaskHistoryOwnerBuild },
+      onBootstrapReady: () => { events.push("bootstrap.ready") },
+      startAgentRunWorker: () => { events.push("router.start") },
+    })
+
+    expect(ownerBuildStarter).toHaveBeenCalledExactlyOnceWith(pool, rootTaskHistoryOwnerBuild)
+    expect(events).toEqual(["owner.start", "bootstrap.ready", "router.start"])
+    const closing = bootstrap.close()
+    expect(bootstrap.close()).toBe(closing)
+    expect(events).toEqual(["owner.start", "bootstrap.ready", "router.start", "owner.close"])
+    finishClose()
+    await closing
+    expect(events.slice(3)).toEqual(["owner.close", "turn.pause", "turn.recovery.close", "turn.close", "manager.shutdown", "runtime.close"])
+    expect(close).toHaveBeenCalledOnce()
+  })
+
+  it("preserves the explicit consumer-only owner build opt-in", async () => {
+    const events: string[] = []
+    const { pool, runtime: canonical, ...factories } = fixture(events)
+    const close = vi.fn(async () => { events.push("owner.close") })
+    ownerBuildStarter.mockImplementation(async () => { events.push("owner.start"); return { close } })
+    const bootstrap = await startProductionAgentRuntime({
+      pool, createRuntime: async () => canonical,
+      bootstrapOptions: { ...factories, rootTaskHistoryOwnerBuild: true },
+      startAgentRunWorker: () => { events.push("router.start") },
+    })
+    expect(ownerBuildStarter).toHaveBeenCalledExactlyOnceWith(pool, true)
+    expect(events).toEqual(["owner.start", "router.start"])
+    await bootstrap.close()
+    expect(events[2]).toBe("owner.close")
+  })
+
+  it("unwinds existing resources when the opted-in registration fails ahead of the router", async () => {
+    const events: string[] = []
+    const { pool, runtime: canonical, ...factories } = fixture(events)
+    const startupError = new Error("owner dispatcher startup")
+    ownerBuildStarter.mockRejectedValueOnce(startupError)
+    const startAgentRunWorker = vi.fn()
+    const onBootstrapReady = vi.fn()
+    const rootTaskHistoryOwnerBuild = { nominationPool: { connect: vi.fn() } }
+
+    await expect(startProductionAgentRuntime({
+      pool, createRuntime: async () => canonical,
+      bootstrapOptions: { ...factories, rootTaskHistoryOwnerBuild }, onBootstrapReady, startAgentRunWorker,
+    })).rejects.toBe(startupError)
+
+    expect(onBootstrapReady).not.toHaveBeenCalled()
+    expect(startAgentRunWorker).not.toHaveBeenCalled()
+    expect(events).toEqual(["turn.pause", "turn.recovery.close", "turn.close", "manager.shutdown", "runtime.close"])
+  })
+
+  it("also drains the registered consumer when the router throws before ownership transfers", async () => {
+    const events: string[] = []
+    const { pool, runtime: canonical, ...factories } = fixture(events)
+    const close = vi.fn(async () => { events.push("owner.close") })
+    ownerBuildStarter.mockResolvedValueOnce({ close })
+    const routerError = new Error("router startup")
+    const rootTaskHistoryOwnerBuild = { nominationPool: { connect: vi.fn() } }
+
+    await expect(startProductionAgentRuntime({
+      pool, createRuntime: async () => canonical,
+      bootstrapOptions: { ...factories, rootTaskHistoryOwnerBuild },
+      startAgentRunWorker: () => { throw routerError },
+    })).rejects.toBe(routerError)
+
+    expect(close).toHaveBeenCalledOnce()
+    expect(events).toEqual(["owner.close", "turn.pause", "turn.recovery.close", "turn.close", "manager.shutdown", "runtime.close"])
+  })
+})
+
 describe("production Worker bootstrap", () => {
   it("drains the durable Turn dispatch through the bootstrap-owned queue and remains idempotent", async () => {
     const now = new Date("2026-09-22T00:00:00.000Z")
@@ -577,6 +732,7 @@ describe("production Worker bootstrap", () => {
     })
 
     expect(turnOptions?.execute).toBe(canonical.execute)
+    expect(turnOptions?.terminalLocatorOptions).toBeUndefined()
     await turnOptions?.execute({ lease: {} as never, signal: new AbortController().signal })
     expect(events).toEqual(["execute"])
 
@@ -584,6 +740,24 @@ describe("production Worker bootstrap", () => {
     await bootstrap.close()
     expect(events).toEqual(["execute", "turn.pause", "turn.recovery.close", "turn.close", "manager.shutdown", "runtime.close"])
     expect(waitResolverFactory).not.toHaveBeenCalled()
+  })
+
+  it("forwards the exact private terminal capability from runtime to queue construction", async () => {
+    const capability = Object.freeze({ persistTerminalLocator: true, maintainEligibleDirectory: true } as const)
+    const canonical = { ...runtime([]), terminalLocatorOptions: capability }
+    let turnOptions: Parameters<typeof createTurnQueue>[0] | undefined
+    const turnQueue = { queue: { add: vi.fn(), close: vi.fn() }, worker: { pause: vi.fn() }, active: { size: 0, values: () => [] }, close: vi.fn() }
+    const turnQueueFactory = vi.fn((input: Parameters<typeof createTurnQueue>[0]) => {
+      turnOptions = input
+      return turnQueue as never
+    }) as unknown as Parameters<typeof createProductionWorkerBootstrap>[0]["turnQueueFactory"]
+    const turnRecoveryFactory = vi.fn(() => ({ close: vi.fn(async () => undefined) })) as never
+    const bootstrap = await createProductionWorkerBootstrap({
+      pool: { connect: vi.fn() }, runtime: canonical, turnQueueFactory, turnRecoveryFactory,
+    })
+
+    expect(turnOptions?.terminalLocatorOptions).toBe(capability)
+    await bootstrap.close()
   })
 
   it("starts and closes the dependency resolver only when explicitly configured", async () => {
@@ -1105,6 +1279,7 @@ describe("production Worker bootstrap", () => {
         const resumed = await runTurnJob({ data: recovered.data, attemptsMade: 0 }, { pool: durableFixture.pool as never, execute: resumedExecute!, now: () => recoveryNow, heartbeatMs: 60_000 })
         expect(resumed).toMatchObject({ status: "completed" })
         expect(durableFixture.state.wait?.consumedAt).toEqual(recoveryNow)
+        expect(durableFixture.state.recoveryTurnLockMatches).toBe(1)
         expect(durableFixture.state.calls.filter(sql => sql.includes('SET "result" = jsonb_set'))).toHaveLength(1)
         expect(durableFixture.state.calls.some(sql => sql.includes('FROM "agent_turns" WHERE "id" = $1') && sql.includes("FOR UPDATE"))).toBe(true)
         expect(durableFixture.state.calls.some(sql => sql.includes('FROM "agent_wait_conditions"') && sql.includes('"parentTaskId" = $4') && sql.includes('"status" IN (\'ready\', \'timed_out\', \'interrupted\')'))).toBe(true)
