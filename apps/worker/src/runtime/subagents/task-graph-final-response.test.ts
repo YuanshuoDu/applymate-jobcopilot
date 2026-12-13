@@ -3,6 +3,7 @@ import { appendTaskGraphFollowUpSuggestions, buildGroundedTaskGraphFinalResponse
 import { ROLE_RESULT_SCHEMA, type ArtifactVersionReference } from "./role-results.js"
 import { reduceTaskGraphFinalSummary, type TaskGraphFinalSummary, type TaskGraphFinalSummaryNode } from "./task-graph-final-summary.js"
 import type { TaskGraphFinalSummaryBinding } from "./task-graph-final-summary-binding.js"
+import { SPONSORSHIP_FINAL_ANSWER_SCHEMA, type SponsorshipFinalAnswerBinding } from "./sponsorship-final-answer-contract.js"
 import type { SelectedJobBatchFinalOutcome } from "./selected-job-batch-final-outcome.js"
 
 const digest = (value: string) => `sha256:${value.repeat(64)}`
@@ -21,6 +22,32 @@ function currentBinding(summary: TaskGraphFinalSummary): TaskGraphFinalSummaryBi
     members: summary.taskOutcomes.map((outcome, nodeIndex) => ({ nodeIndex, nodeKey: `node-${nodeIndex}`,
       templateId: outcome.role === "writer" ? "cover_letter_writer" : outcome.role === "reviewer" ? "cover_letter_reviewer" : outcome.role,
       taskId: outcome.taskId, role: outcome.role, taskType: taskType(outcome.role), taskStatus: outcome.taskStatus, kind: "business" })) }
+}
+
+type SponsorshipOutcome = SponsorshipFinalAnswerBinding["outcomes"][number]
+type ExplicitSponsorshipOutcome = SponsorshipOutcome & { status: "explicit"; polarity: "available" }
+type InconclusiveSponsorshipOutcome = SponsorshipOutcome & { status: "inconclusive" }
+
+function explicitSponsorshipOutcome(index: number, company: string, role: string): ExplicitSponsorshipOutcome {
+  return { jobId: `private-job-${index}`, company, role, status: "explicit", polarity: "available",
+    reviewerTaskId: `private-reviewer-${index}`, reviewerAttempt: 1, reviewBindingDigest: digest(String(index % 10)) }
+}
+
+function inconclusiveSponsorshipOutcome(index: number, company: string, role: string): InconclusiveSponsorshipOutcome {
+  return { jobId: `private-job-${index}`, company, role, status: "inconclusive",
+    reviewerTaskId: `private-reviewer-${index}`, reviewerAttempt: 1, reviewBindingDigest: digest(String(index % 10)) }
+}
+
+function sponsorshipBinding(summary: TaskGraphFinalSummary, outcomes: SponsorshipFinalAnswerBinding["outcomes"]): TaskGraphFinalSummaryBinding {
+  return { ...currentBinding(summary), sponsorshipFinalAnswer: { schemaVersion: SPONSORSHIP_FINAL_ANSWER_SCHEMA,
+    rootTaskId: "root-task-1", rootAttemptCount: 1, candidateStepId: "candidate-step-1", targetCountryCode: "IE", outcomes } }
+}
+
+function crowdedTaskSummary(): TaskGraphFinalSummary {
+  const roles = ["analyst", "prepare", "reviewer", "scout", "writer"] as const
+  const statuses = ["queued", "failed"] as const
+  return reduceTaskGraphFinalSummary({ graphRevision: 21,
+    nodes: roles.flatMap(role => statuses.map(status => node(`private-${role}-${status}`, role, status))) })
 }
 
 function taskType(role: TaskGraphFinalSummary["taskOutcomes"][number]["role"]): string {
@@ -81,6 +108,50 @@ function structuredSummary(): TaskGraphFinalSummary {
 }
 
 describe("grounded TaskGraph final response", () => {
+  it("keeps whole sponsorship assessments and reports exact omissions within the UTF-8 response budget", () => {
+    const outcomes = Array.from({ length: 8 }, (_, index) => inconclusiveSponsorshipOutcome(index,
+      `${"é".repeat(109)}${String.fromCharCode(65 + index)}`, `${"Ω".repeat(109)}${String.fromCharCode(65 + index)}`))
+    const binding = sponsorshipBinding(crowdedTaskSummary(), outcomes)
+    const response = buildGroundedTaskGraphFinalResponse(binding)
+    const withoutTaskDetails = buildGroundedTaskGraphFinalResponse(sponsorshipBinding(
+      reduceTaskGraphFinalSummary({ graphRevision: 21, nodes: [] }), outcomes))
+    const rendered = outcomes.map(outcome => `Saved listing assessment for "${outcome.role}" at "${outcome.company}". Selected sponsorship country: Ireland. No explicit same-role sponsorship statement was verified. This is inconclusive, not evidence that sponsorship is unavailable. This describes listing text at review time, not employer policy or a guarantee.`)
+    const kept = response.split("\n").filter(line => line.startsWith("Saved listing assessment for "))
+    const omitted = outcomes.length - kept.length
+
+    expect(kept.length).toBeGreaterThan(0)
+    expect(omitted).toBeGreaterThan(0)
+    expect(kept).toEqual(rendered.slice(0, kept.length))
+    expect(response).toContain(`Sponsorship assessments omitted: ${omitted} of 8 due to the 4,096-byte response limit.`)
+    expect(response).toContain("Analysis: 1 queued task; no terminal structured result yet.")
+    const keptWithoutTaskDetails = withoutTaskDetails.split("\n").filter(line => line.startsWith("Saved listing assessment for ")).length
+    expect(kept.length).toBeLessThan(keptWithoutTaskDetails)
+    expect(response.endsWith("These are structured task reports, not independent verification. Prepared materials do not confirm that an application was submitted or received by an employer.")).toBe(true)
+    expect(new TextEncoder().encode(response).byteLength).toBeLessThanOrEqual(4_096)
+  })
+
+  it("keeps all small assessments, preserves the no-review unknown note, and leaves ordinary output unchanged", () => {
+    const empty = reduceTaskGraphFinalSummary({ graphRevision: 1, nodes: [] })
+    const single = explicitSponsorshipOutcome(1, "Example Systems", "Backend Engineer")
+    const withAssessment = buildGroundedTaskGraphFinalResponse(sponsorshipBinding(empty, [single]))
+    const expectedLine = 'Saved listing assessment for "Backend Engineer" at "Example Systems". Selected sponsorship country: Ireland. The listing explicitly states that work visa sponsorship is available. This describes listing text at review time, not employer policy or a guarantee.'
+    const withoutReviews = buildGroundedTaskGraphFinalResponse(sponsorshipBinding(empty, []))
+    const ordinary = buildGroundedTaskGraphFinalResponse(binding(empty))
+
+    expect(withAssessment).toContain(expectedLine)
+    expect(withAssessment).not.toContain("Sponsorship assessments omitted:")
+    expect(new TextEncoder().encode(withAssessment).byteLength).toBeLessThanOrEqual(4_096)
+    expect(withoutReviews).toContain("Selected sponsorship country: Ireland. No current completed listing review was available, so availability is unknown. An absent review is not evidence that sponsorship is unavailable.")
+    expect(withoutReviews).not.toContain("Sponsorship assessments omitted:")
+    expect(new TextEncoder().encode(withoutReviews).byteLength).toBeLessThanOrEqual(4_096)
+    expect(ordinary).toBe([
+      "Task-reported results:", "Search results: not requested.", "Analysis results: not requested.",
+      "Preparation outcomes: not requested.", "Artifact references: not requested.", "Reviewer outcomes: not requested.",
+      "", "Task states: no business tasks recorded.",
+      "These are structured task reports, not independent verification. Prepared materials do not confirm that an application was submitted or received by an employer.",
+    ].join("\n"))
+  })
+
   it("renders task-reported counts and limits without freeform task data", () => {
     const response = buildGroundedTaskGraphFinalResponse(binding(structuredSummary()))
 

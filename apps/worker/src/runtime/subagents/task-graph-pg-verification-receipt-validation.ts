@@ -50,7 +50,7 @@ export function validateTaskGraphVerificationItems(values: readonly unknown[], s
 
 export function canonicalTaskGraphReadObservations(
   items: readonly Row[], outcomes: ReadonlyMap<string, "completed" | "failed">,
-  options: Readonly<{ allowArchivedSponsorshipJobsGet?: boolean }> = {},
+  options: Readonly<{ allowArchivedSponsorshipJobsGet?: boolean; archivedJobsGet?: ReadonlyMap<string, Row> }> = {},
 ): Array<{ id: string; content: Row }> {
   const results = new Map(items.filter(item => item.type === "tool_result").map(item => [String((item.content as Row).toolCallId), item] as const))
   const observations: Array<{ id: string; content: Row }> = []
@@ -83,7 +83,7 @@ export function canonicalTaskGraphReadObservations(
       if (candidate === undefined || candidate === null) return null
       return typeof candidate === "string" && candidate.length <= 500 ? candidate : undefined
     }
-    const row = record(output)
+    const row = record((toolName === "jobs.get" ? options.archivedJobsGet?.get(callId) : undefined) ?? output)
     let projected: unknown
     let projectedInput: unknown = {}
     if (toolName === "jobs.search" && row && denseRecords(row.jobs, "id")) {
@@ -160,7 +160,9 @@ function exactRecord(value: unknown, required: readonly string[], optional: read
   return required.every(key => Object.hasOwn(parsed, key)) ? parsed : undefined
 }
 
-export function taskGraphEvidenceDigest(items: readonly Row[], outcomes: ReadonlyMap<string, "completed" | "failed">, evidenceIds: readonly string[], resultDigest: string, replayReceipts: readonly TaskGraphReplayReceipt[]): string {
+export function taskGraphEvidenceDigest(items: readonly Row[], outcomes: ReadonlyMap<string, "completed" | "failed">,
+  evidenceIds: readonly string[], resultDigest: string, replayReceipts: readonly TaskGraphReplayReceipt[],
+  archivedJobEvents?: readonly (readonly [string, number])[]): string {
   const byCall = new Map(items.filter(item => item.type === "tool_result").map(item => [String((item.content as Row).toolCallId), item] as const))
   const replayByCall = new Map(replayReceipts.map(receipt => [receipt.currentCallId, receipt] as const))
   const receipts = items.filter(item => item.type === "tool_call" && EVIDENCE_TOOLS.has(String((item.content as Row).toolName))
@@ -169,7 +171,8 @@ export function taskGraphEvidenceDigest(items: readonly Row[], outcomes: Readonl
       return { attempt: Number(call.attempt), callId: content.toolCallId, toolName: content.toolName, toolVersion: content.toolVersion,
         callItem: [call.id, Number(call.revision)], resultItem: [result.id, Number(result.revision)], replaySource: replayByCall.get(String(content.toolCallId)) ?? null, outputHash: createHash("sha256").update(output).digest("hex") }
     }).sort((a, b) => a.attempt - b.attempt || String(a.callId).localeCompare(String(b.callId)))
-  return createHash("sha256").update(JSON.stringify({ evidenceIds: [...evidenceIds].sort(), receipts, resultDigest })).digest("hex")
+  return createHash("sha256").update(JSON.stringify({ evidenceIds: [...evidenceIds].sort(), receipts, resultDigest,
+    ...(archivedJobEvents ? { archivedJobEvents } : {}) })).digest("hex")
 }
 
 function denseRecords(value: unknown, key: string): boolean {

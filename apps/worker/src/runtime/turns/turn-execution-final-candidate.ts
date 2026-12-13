@@ -22,6 +22,7 @@ import { isSessionPauseRequestedError } from "../session-gate.js"
 import { signalWasInterrupted } from "../interrupt/registry.js"
 import { completeEmptyAnalystCandidateOnly } from "../subagents/task-graph-empty-analyst-candidate.js"
 import { buildGroundedTaskGraphFinalResponse } from "../subagents/task-graph-final-response.js"
+import { guardSponsorshipFinalAnswerCandidate } from "./turn-sponsorship-final-guard.js"
 export type FinalCandidateOutcome =
   | Readonly<{ kind: "replan"; feedback: string; taskGraphDenialCheckpoint?: TaskGraphDenialCheckpoint; readonly [SCHEDULED_POST_GATE_PLAN_REQUIRED_RECOVERY]?: typeof SCHEDULED_POST_GATE_PLAN_REQUIRED_RECOVERY }>
   | Readonly<{ kind: "wait"; result: TurnEngineResult }>
@@ -160,10 +161,8 @@ export async function completeTurnCandidate(input: Readonly<{
     const checkpoint = gate[TASK_GRAPH_DENIAL_CHECKPOINT]
     return { kind: "replan", feedback: gate.feedback, ...(gate[SCHEDULED_POST_GATE_PLAN_REQUIRED_RECOVERY] === SCHEDULED_POST_GATE_PLAN_REQUIRED_RECOVERY ? { [SCHEDULED_POST_GATE_PLAN_REQUIRED_RECOVERY]: SCHEDULED_POST_GATE_PLAN_REQUIRED_RECOVERY } : {}), ...(checkpoint ? { taskGraphDenialCheckpoint: checkpoint } : {}) }
   }
-  const summaryBinding = gate as TaskGraphFinalSummaryBinding | undefined
-  if (summaryBinding && (!canPersistFinalResponse(options) || !options.store.recordFinalResponse)) {
-    throw new TurnEngineError("persistence_conflict", "Atomic TaskGraph final source publication is unavailable")
-  }
+  const candidate = await guardSponsorshipFinalAnswerCandidate(options, gate as TaskGraphFinalSummaryBinding | undefined, step, writer,
+    () => finishStep(options, writer, step, output, now, input.onStepClosed)); if (candidate && "kind" in candidate) return candidate; const summaryBinding = candidate
   let finalItemId: string | undefined
   let taskGraphSources: ReturnType<typeof buildTaskGraphFinalSourceManifest> = null
   if (summaryBinding) {

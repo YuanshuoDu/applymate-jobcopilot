@@ -12,6 +12,7 @@ import { writerArtifactReferenceFromTaskContext } from "./task-graph-dependency-
 import { TaskGraphWriterReviewFeedbackError, type TaskGraphWriterReviewFeedbackFrame } from "./task-graph-writer-review-feedback.js"
 import type { ArtifactToolRevisionContext } from "../tools/artifact-tools.js"
 import { createObservedEvidenceIndex, hydrateObservedEvidence, recordReadToolOutput } from "./child-evidence.js"
+import { trackChildArchivedJobEvidence } from "./child-archived-job-evidence.js"
 import { parseAndBindStructuredResultOutcome, structuredResultOutputSchema } from "./child-structured-result-outcome.js"
 import { parseScheduledPrepareReference, resolveScheduledPrepareResumeEvidence, type ScheduledPrepareReferenceResolver } from "./child-scheduled-prepare-reference.js"
 import { createChildPrivateArtifactDispatcher, createPrivateArtifactSafeStore, selectedJobId, type PrivateArtifactToolContext } from "./child-private-artifact.js"
@@ -56,13 +57,11 @@ export type ChildExecutorOptions = {
   readonly loadObjectiveAnalystLocationModelContext?: ObjectiveAnalystLocationModelContextLoader
   readonly now?: () => Date
 }
-
 function record(value: unknown): Record<string, unknown> { return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {} }
 async function defaultModel(task: SubagentTaskRecord): Promise<ModelAdapter> {
   const config = applyChildModelProfileSnapshot(await loadWorkerAiConfig(task.userId), task.modelProfileSnapshot)
   return (await createHarnessModelRuntime({ primary: config, fallbacks: [], allowEnvironmentFallbacks: false })).adapter
 }
-
 export function createChildExecutor(options: ChildExecutorOptions): (input: { lease: SubagentLease; continuation?: SubagentContinuation }) => Promise<SubagentExecutionResult> {
   if (!options.treeBudget) throw new TypeError("treeBudget is required for child execution")
   return async ({ lease, continuation }) => {
@@ -116,6 +115,7 @@ export function createChildExecutor(options: ChildExecutorOptions): (input: { le
     let snapshot = childContextSnapshot(lease, runtime.serverContext), resume: TurnResumeState | undefined
     let durableWaitResume: DurableWaitResume | undefined
     const observedEvidence = createObservedEvidenceIndex()
+    const archivedJobEvidence = trackChildArchivedJobEvidence(runtime.readArchivedJobEvidence, executionLease)
     const durableWaitResumeEligible = canResumeChildWait(lease, policy)
     let restored: ChildAttemptResume | undefined = sameAttemptRestored
     if (continuation) {
@@ -178,6 +178,7 @@ export function createChildExecutor(options: ChildExecutorOptions): (input: { le
       if (replayedWait) return replayedWait
       if (selectedJobPreparation && isSelectedJobReadTool(input.call.toolName)) privateCallIds.add(input.call.id)
       const toolResult = await dispatchTool(input)
+      archivedJobEvidence?.observe(toolResult)
       if (toolResult.status === "completed" && toolResult.errorCode === null) {
         let output = toolResult.output, reference: import("./child-scheduled-prepare-reference.js").ScheduledPrepareReference | undefined
         const prepare = input.call.toolName === "scheduled.application.prepare"
@@ -229,6 +230,7 @@ export function createChildExecutor(options: ChildExecutorOptions): (input: { le
       return recovery ? { discoveryRecovery: recovery } : {}
     }
     if (result.status === "completed" && structuredRole) {
+      if (archivedJobEvidence && structuredRole === "scout") await archivedJobEvidence.bind(observedEvidence, restored?.childToolReplayReceipts)
       const finalText = result.finalText, outcome = parseAndBindStructuredResultOutcome(finalText, structuredRole, observedEvidence)
       if (outcome.kind === "invalid") return { status: "failed", result: { ...childResult, ...discoveryAttemptField, ...discoveryRecoveryField(), status: "failed" as const, ...((structuredRole === "scout" || structuredRole === "analyst" || structuredRole === "prepare") && outcome.category ? { structuredOutputFailureCategory: outcome.category } : {}) }, failureReason: "invalid_structured_result" }
       if (typeof finalText !== "string") return { status: "failed", result: { ...childResult, ...discoveryAttemptField, ...discoveryRecoveryField(), status: "failed" as const }, failureReason: "invalid_structured_result" }; const structuredResult = outcome.result
