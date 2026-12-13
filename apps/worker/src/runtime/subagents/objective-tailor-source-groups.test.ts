@@ -8,22 +8,24 @@ import { ROLE_RESULT_SCHEMA } from "./role-results.js"
 import { taskGraphItemId } from "./task-graph-snapshot.js"
 import type { GraphTaskRow, LoadedGraph } from "./task-graph-pg-state.js"
 
-type SourceSpec = Readonly<{ role: "scout" | "analyst"; status?: "completed" | "failed"; jobs?: readonly string[]; malformed?: boolean }>
+type SourceSpec = Readonly<{ role: "scout" | "analyst"; status?: "completed" | "failed";
+  resultStatus?: "completed" | "partial"; jobs?: readonly string[]; malformed?: boolean }>
 
 function binding(specs: readonly SourceSpec[], historical?: ReadonlySet<number>): TaskGraphFinalSummaryBinding {
   const rootTaskId = "root-source-groups", graphRevision = 7
   const rows = specs.map((spec, index): GraphTaskRow => {
     const taskId = `source-task-${index}`, jobs = spec.jobs ?? []
     const structuredResult = spec.role === "scout"
-      ? { schemaVersion: ROLE_RESULT_SCHEMA, role: "scout", status: "completed",
+      ? { schemaVersion: ROLE_RESULT_SCHEMA, role: "scout", status: spec.resultStatus ?? "completed",
         candidates: jobs.map((jobId, jobIndex) => ({ jobId, source: "fixture", url: null, evidenceIds: [`e-${index}-${jobIndex}`] })),
         evidence: jobs.map((jobId, jobIndex) => ({ id: `e-${index}-${jobIndex}`, kind: "job", ref: jobId, source: "fixture" })), summary: "fixture" }
-      : { schemaVersion: ROLE_RESULT_SCHEMA, role: "analyst", status: "completed",
+      : { schemaVersion: ROLE_RESULT_SCHEMA, role: "analyst", status: spec.resultStatus ?? "completed",
         findings: jobs.map((jobId, jobIndex) => ({ jobId, score: 8 - jobIndex, evidenceIds: [`e-${index}-${jobIndex}`] })),
         evidence: jobs.map((jobId, jobIndex) => ({ id: `e-${index}-${jobIndex}`, kind: "job", ref: jobId, source: "fixture" })), summary: "fixture" }
-    const result = spec.malformed ? { status: "completed", structuredResult: { malformed: true } } : spec.jobs === undefined ? null : { status: "completed", structuredResult }
+    const taskStatus = spec.status ?? "completed"
+    const result = spec.malformed ? { status: taskStatus, structuredResult: { malformed: true } } : spec.jobs === undefined ? null : { status: taskStatus, structuredResult }
     return { id: taskId, role: spec.role, taskType: spec.role === "scout" ? "job_discovery" : "job_analysis",
-      status: spec.status ?? "completed", failureReason: spec.status === "failed" ? "fixture_failed" : null,
+      status: taskStatus, failureReason: taskStatus === "failed" ? "fixture_failed" : null,
       result }
   })
   const loaded = {
@@ -74,6 +76,33 @@ describe("Objective Tailor source groups", () => {
         discoveredJobs: [...value.summary.discoveredJobs, { jobId, taskIds: [taskId] }] } }
       expect(() => buildObjectiveTailorSourceGroups(forged, "final-source-groups")).toThrow()
     }
+  })
+
+  it("keeps retained failed-result counts and broad navigation, but omits the unprovable group", () => {
+    const failed = binding([{ role: "analyst", jobs: ["job-a"] },
+      { role: "analyst", status: "failed", resultStatus: "partial", jobs: ["job-a"] }])
+    const failedSidecars = buildTaskGraphFinalSidecars(failed, "final-source-groups")
+    const failedGroups = failedSidecars?.objectiveTailorSourceGroups
+    if (!failedGroups) throw new Error("expected failed-result source groups")
+    const failedKeys = sourceKeys(failed)
+    expect(failedSidecars?.taskGraphSources?.sources.map(source => source.sourceKey)).toEqual(failedKeys)
+    expect(failedSidecars?.objectiveTailorFinalOutcomes?.sourceCounts.analyzedJobs).toEqual({ knownCount: 1, coverage: "partial" })
+    expect(failed.summary.counts.analyzedJobs).toEqual({ knownCount: 1, coverage: "partial" })
+    expect(failed.summary.analyzedJobs).toHaveLength(1)
+    expect(failed.summary.analyzedJobs[0]?.findings).toHaveLength(2)
+    expect(failedGroups.groups.analyzedJobs).toEqual([])
+    expect(objectiveTailorSourceGroupsValueMatches(readObjectiveTailorSourceGroups(failed, "final-source-groups"), {
+      ...failedGroups, groups: { ...failedGroups.groups, analyzedJobs: [failedKeys[1]] },
+    })).toBe(false)
+
+    const eligible = binding([{ role: "scout", jobs: [] },
+      { role: "analyst", resultStatus: "partial", jobs: ["job-a"] }])
+    const eligibleKeys = sourceKeys(eligible)
+    const eligibleSidecars = buildTaskGraphFinalSidecars(eligible, "final-source-groups")
+    expect(eligibleKeys).toHaveLength(2)
+    expect(eligible.summary.counts.analyzedJobs).toEqual({ knownCount: 1, coverage: "partial" })
+    expect(eligibleSidecars?.objectiveTailorFinalOutcomes?.sourceCounts.analyzedJobs).toEqual({ knownCount: 1, coverage: "partial" })
+    expect(eligibleSidecars?.objectiveTailorSourceGroups?.groups.analyzedJobs).toEqual([eligibleKeys[1]])
   })
 
   it("excludes historical sources and rejects forged references to excluded members", () => {

@@ -92,10 +92,10 @@ describe('ObjectiveJourneyReport', () => {
     expect(html).toContain('Submission confirmed with verified fill evidence.')
   })
 
-  it('shows the inclusive Analyst-reported floor and preserves a complete zero count', () => {
+  it('shows the inclusive report score threshold and preserves a complete zero count', () => {
     api.state = { data: { report: journeyWithFloor }, loading: false, error: null, refetch: vi.fn() }
     const html = renderToStaticMarkup(view(floor, completeSourceCounts))
-    expect(html).toContain('Analyst-reported score floor')
+    expect(html).toContain('Report score threshold')
     expect(html).toContain('≥ 7.5: 0 qualifying jobs')
     expect(html).not.toContain('Not requested')
   })

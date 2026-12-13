@@ -177,6 +177,28 @@ describe('HarnessItem renderers', () => {
     expect(html).not.toContain(scout)
   })
 
+  it('retains the broad task link when failed retained Analyst facts have no exact source group', () => {
+    const failedKey = `src_${'J'.repeat(43)}`
+    const content = { text: 'Answer', objectiveTailorFinalOutcomes: {
+      schemaVersion: OBJECTIVE_TAILOR_FINAL_OUTCOME_SIDECAR_V2_SCHEMA, graphRevision: 3,
+      slots: [{ ordinal: 1, status: 'ready' }], sourceCounts: {
+        discoveredJobs: { knownCount: 0, coverage: 'complete' }, analyzedJobs: { knownCount: 2, coverage: 'partial' },
+      },
+    }, objectiveTailorSourceGroups: { schemaVersion: 'agent-harness.v2.objective-tailor-source-groups.v1', graphRevision: 3,
+      groups: { discoveredJobs: [], analyzedJobs: [failedKey] } }, taskGraphSources: {
+        schemaVersion: TASK_GRAPH_SOURCES_SCHEMA_VERSION, graphRevision: 3, sources: [
+          { sourceKey: failedKey, nodeIndex: 0, role: 'analyst', taskStatus: 'failed', resultState: 'valid', roleResultStatus: 'partial' },
+        ],
+      } }
+    const html = renderToStaticMarkup(<I18nProvider><HarnessItem item={item({ id: 'failed-final-item', taskId: 'root-1',
+      turnId: 'turn-1', phase: 'final_answer', content })} /></I18nProvider>)
+
+    expect(html).toContain('At least 2 (partial coverage)')
+    expect(html).toContain('View related task evidence')
+    expect(html).not.toContain('data-objective-source-group-action=')
+    expect(html).not.toContain(failedKey)
+  })
+
   it('omits source navigation when source counts or their same-revision manifest are invalid', () => {
     const sidecar = { schemaVersion: OBJECTIVE_TAILOR_FINAL_OUTCOME_SIDECAR_V2_SCHEMA, graphRevision: 2,
       slots: [{ ordinal: 1, status: 'ready' }], sourceCounts: {
