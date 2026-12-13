@@ -40,7 +40,7 @@ describe("browser.fill_form", () => {
     let current = "";
     const field = {
       count: vi.fn(async () => 1),
-      evaluate: vi.fn(async () => true),
+      evaluate: vi.fn(async () => "ready"),
       fill: vi.fn(async (value: string) => { current = value; }),
       inputValue: vi.fn(async () => current),
       click: vi.fn(),

@@ -1,10 +1,13 @@
 import type { Pool, PoolClient } from "pg"
 import { markSubmissionRequestStarted, type ApplicationSubmissionStartScope } from "../../db/application-task-state.js"
 import { readSubmissionTurnState, withReviewedApplicationSubmitRequestFence } from "../../db/reviewed-application-submit-request-fence.js"
+import { recordReviewedApplicationSubmitStop } from "../../db/reviewed-application-submit-stop.js"
 import { appendFencedSubmitAudit } from "../../queue/application-submit-fence.js"
+import { classifyReviewedSubmitStopState, emitReviewedSubmitStopObservation, emitReviewedSubmitStopReceiptCommitted, inspectApplicationSubmissionStop } from "./reviewed-submit-stop-observation.js"
+
+export { isApplicationSubmissionStopped } from "./reviewed-submit-stop-observation.js"
 
 export const APPLICATION_SUBMISSION_STOP_POLL_MS = 250
-
 export type ApplicationSubmissionStopProbe = {
   pollNow(): Promise<void>
   stop(): void
@@ -55,10 +58,10 @@ export async function acquireApplicationSubmissionStartFence(
     markerClient = undefined
     reserved?.release()
   }
-  const releaseBoundaryClient = (): void => {
+  const releaseBoundaryClient = (discard = false): void => {
     const reserved = boundaryClient
     boundaryClient = undefined
-    reserved?.release()
+    reserved?.release(discard)
   }
   try {
     markerClient = await pool.connect()
@@ -69,7 +72,8 @@ export async function acquireApplicationSubmissionStartFence(
     await markerConnection.query("SELECT set_config($1, $2, true)", ["app.user_id", scope.userId])
     const markerAttempt = await withReviewedApplicationSubmitRequestFence(markerConnection, scope, "marker", undefined, async () => {
       const state = await readSubmissionTurnState(markerConnection, scope)
-      if (isStopped(state.sessionStatus, state.turnStatus, state.interrupted)) return "stopped" as const
+      const observation = classifyReviewedSubmitStopState(state)
+      if (observation !== "clear") return observation
       return await markSubmissionRequestStarted(markerConnection, scope)
     })
     if (markerAttempt.kind === "invalid") {
@@ -85,11 +89,12 @@ export async function acquireApplicationSubmissionStartFence(
       releaseReservedMarkerClient()
       return declined("inactive", releasePermitOnce)
     }
-    if (markerAttempt.value === "stopped" || markerAttempt.value === "inactive") {
+    if (markerAttempt.value === "conservative_abort" || markerAttempt.value === "turn_completed" || markerAttempt.value === "inactive") {
+      if (markerAttempt.value !== "inactive") emitReviewedSubmitStopObservation(markerAttempt.value)
       await markerConnection.query("ROLLBACK")
       open = false
       releaseReservedMarkerClient()
-      return declined(markerAttempt.value, releasePermitOnce)
+      return declined(markerAttempt.value === "inactive" ? "inactive" : "stopped", releasePermitOnce)
     }
     markerSourceTurnId = markerAttempt.sourceTurnId
     try {
@@ -116,9 +121,12 @@ export async function acquireApplicationSubmissionStartFence(
     await boundary.query("BEGIN")
     open = true
     await boundary.query("SELECT set_config($1, $2, true)", ["app.user_id", scope.userId])
-    const boundaryAttempt = await withReviewedApplicationSubmitRequestFence(boundary, scope, "boundary", markerSourceTurnId, async () => {
+    const boundaryAttempt = await withReviewedApplicationSubmitRequestFence(boundary, scope, "boundary", markerSourceTurnId, async sourceTurnId => {
       const state = await readSubmissionTurnState(boundary, scope)
-      return isStopped(state.sessionStatus, state.turnStatus, state.interrupted) ? "stopped" as const : "ready" as const
+      const observation = classifyReviewedSubmitStopState(state)
+      if (observation === "clear") return "ready" as const
+      return sourceTurnId && await recordReviewedApplicationSubmitStop(boundary, scope, sourceTurnId)
+        ? "recorded_stop" as const : observation
     })
     if (boundaryAttempt.kind === "invalid") {
       await boundary.query("ROLLBACK")
@@ -134,10 +142,19 @@ export async function acquireApplicationSubmissionStartFence(
       releaseBoundaryClient()
       return declined("inactive", releasePermitOnce)
     }
-    if (boundaryAttempt.value === "stopped") {
+    if (boundaryAttempt.value === "conservative_abort" || boundaryAttempt.value === "turn_completed") {
+      emitReviewedSubmitStopObservation(boundaryAttempt.value)
       await boundary.query("ROLLBACK")
       open = false
       releaseBoundaryClient()
+      return declined("stopped", releasePermitOnce)
+    }
+    if (boundaryAttempt.value === "recorded_stop") {
+      const commit = await boundary.query("COMMIT")
+      if (commit.command !== "COMMIT") throw new Error("Reviewed Stop receipt commit was not confirmed")
+      open = false
+      releaseBoundaryClient()
+      emitReviewedSubmitStopReceiptCommitted()
       return declined("stopped", releasePermitOnce)
     }
 
@@ -160,7 +177,7 @@ export async function acquireApplicationSubmissionStartFence(
     try {
       const active = boundaryClient ?? markerClient
       if (active && open) await active.query("ROLLBACK").catch(() => undefined)
-      if (boundaryClient) { released = true; releaseBoundaryClient() }
+      if (boundaryClient) { released = true; releaseBoundaryClient(markerCommitted) }
     } finally {
       try { releaseReservedMarkerClient() } finally { releasePermitOnce() }
     }
@@ -172,21 +189,6 @@ export async function acquireApplicationSubmissionStartFence(
 async function declined(state: "stopped" | "inactive", releasePermit: () => void): Promise<ApplicationSubmissionStartFence> {
   releasePermit()
   return { state, release: async () => undefined }
-}
-
-export async function isApplicationSubmissionStopped(pool: Pool, scope: ApplicationSubmissionStartScope): Promise<boolean> {
-  const client = await pool.connect()
-  let open = false
-  try {
-    await client.query("BEGIN"); open = true
-    await client.query("SELECT set_config($1, $2, true)", ["app.user_id", scope.userId])
-    const state = await readSubmissionTurnState(client, scope)
-    await client.query("COMMIT"); open = false
-    return isStopped(state.sessionStatus, state.turnStatus, state.interrupted)
-  } catch (error: unknown) {
-    if (open) await client.query("ROLLBACK").catch(() => undefined)
-    throw error
-  } finally { client.release() }
 }
 
 export function startApplicationSubmissionStopProbe(options: {
@@ -206,10 +208,11 @@ export function startApplicationSubmissionStopProbe(options: {
   const pollNow = async (): Promise<void> => {
     if (closed || observedStop || unavailable) return
     if (inFlight) return inFlight
-    const current = isApplicationSubmissionStopped(options.pool, options.scope)
-      .then(async stopped => {
-        if (!stopped || closed || observedStop) return
+    const current = inspectApplicationSubmissionStop(options.pool, options.scope)
+      .then(async observation => {
+        if (observation === "clear" || closed || observedStop) return
         observedStop = true
+        emitReviewedSubmitStopObservation(observation)
         if (!options.controller.signal.aborted) options.controller.abort(new Error("Agent turn was stopped."))
         options.onStopped()
         await options.closePage().catch(() => undefined)
@@ -217,6 +220,7 @@ export function startApplicationSubmissionStopProbe(options: {
       .catch(async error => {
         if (closed) return
         unavailable = true
+        emitReviewedSubmitStopObservation("probe_unavailable")
         options.onUnavailable(error)
         if (!options.hasSubmissionStarted()) {
           if (!options.controller.signal.aborted) options.controller.abort(error)
@@ -233,9 +237,4 @@ export function startApplicationSubmissionStopProbe(options: {
     pollNow,
     stop: () => { closed = true; clearInterval(timer) },
   }
-}
-
-function isStopped(sessionStatus: string | undefined, turnStatus: string | undefined, interruptedEvent: boolean | undefined): boolean {
-  return !sessionStatus || ["aborted", "archived", "closed", "completed", "failed", "cancelled"].includes(sessionStatus) ||
-    !turnStatus || ["interrupted", "cancelled", "completed", "failed"].includes(turnStatus) || interruptedEvent === true
 }

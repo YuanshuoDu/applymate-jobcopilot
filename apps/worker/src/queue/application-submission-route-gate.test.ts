@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   createApplicationSubmissionRouteHandler,
   loadApprovedTurnScope,
@@ -23,6 +23,8 @@ const identity = {
   approvalId: "approval",
   constraintHash: "a".repeat(64),
 };
+
+afterEach(() => { vi.unstubAllEnvs(); vi.restoreAllMocks(); });
 
 describe("approved application route scope", () => {
   beforeEach(() => mocks.inspectSubmission.mockReset().mockResolvedValue({
@@ -90,6 +92,21 @@ describe("approved application route scope", () => {
     expect(mocks.acquireStartFence).not.toHaveBeenCalled();
     expect(attempt.route.abort).toHaveBeenCalledWith("failed");
     expect(attempt.route.continue).not.toHaveBeenCalled();
+  });
+
+  it("reports only a plausible reviewed POST rejected before a source frame is available", async () => {
+    vi.stubEnv("CI", "true");
+    vi.stubEnv("APPLICATION_TASK_FULL_LOOP_EGRESS_ISOLATED", "true");
+    const write = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    const attempt = routeAttempt();
+    attempt.request.frame = () => { throw new Error("frame unavailable"); };
+    const formIntent = { destination: attempt.destination, fieldName: "cover_letter", fieldValue: "Approved letter" };
+    await createApplicationSubmissionRouteHandler(
+      attempt.context as never, attempt.page as never, attempt.destination,
+      attempt.frame as never, new Set(), { kind: "reviewed-required", formIntent, approvedLetter: "Approved letter" },
+    )(attempt.route as never);
+    expect(attempt.route.abort).toHaveBeenCalledWith("aborted");
+    expect(write).toHaveBeenCalledExactlyOnceWith("REVIEWED_SUBMIT_PRE_CANDIDATE_STAGE post_frame_unavailable\n");
   });
 
   it("rechecks Stop after reading the paused request and before the durable start fence", async () => {

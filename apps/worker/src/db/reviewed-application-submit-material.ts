@@ -7,6 +7,10 @@ import {
   matchesReviewedApplicationMaterialProof,
   parseReviewedApplicationFillBrowserStartEvent,
   parseReviewedApplicationFillSource,
+  readAgentSelectedJobMaterial,
+  type AgentSelectedJobMaterialQueryClient,
+  type AgentSelectedJobMaterial,
+  type AgentSelectedJobQueryParameter,
   type LegacyApplicationSubmissionMaterial,
   type ReviewedApplicationFillSourceSelection,
 } from "@jobcopilot/shared"
@@ -31,7 +35,11 @@ const REVIEWED_MANIFEST_SCHEMA = "agent-harness.application-submission.v2"
 const LEGACY_MANIFEST_SCHEMA = "agent-harness.application-submission.v1"
 const MAX_SOURCE_ID_LENGTH = 256 // Matches the shared reviewed fill binding ID limit.
 
-export type ReviewedApplicationSubmitMaterial = Readonly<{ artifactHash: string; reviewedCoverLetter?: string }>
+export type ReviewedApplicationSubmitMaterial = Readonly<{
+  artifactHash: string
+  reviewedCoverLetter?: string
+  resumeSource?: Pick<AgentSelectedJobMaterial, "job" | "baseResume">
+}>
 
 /** Reads the private selector from the exact fill Turn on the caller's tenant transaction. */
 export async function readReviewedApplicationSubmitSelection(client: Client, identity: ApplicationSubmitIdentity): Promise<ReviewedApplicationFillSourceSelection> {
@@ -96,6 +104,7 @@ export async function readReviewedApplicationSubmitMaterial(input: {
   sourceTurnId: string
   approval: ApprovalMaterial
   currentSource: boolean
+  includeResumeSource?: boolean
 }): Promise<ReviewedApplicationSubmitMaterial | null> {
   const { client, identity, sourceTurnId, approval } = input
   const tasks = await client.query<TaskRow>(
@@ -145,7 +154,25 @@ export async function readReviewedApplicationSubmitMaterial(input: {
   if (!current) return null
   const { content, ...proof } = current
   if (typeof content !== "string" || !content.trim() || !await matchesReviewedApplicationMaterialProof(material, proof)) return null
-  return { artifactHash: approval.resourceHash, reviewedCoverLetter: content }
+  const selected = await readSelectedSource(client, identity)
+  if (!selected || selected.preparation.sourceDigest !== proof.sourceDigest || selected.baseResume.id !== task.resumeId) return null
+  return {
+    artifactHash: approval.resourceHash,
+    reviewedCoverLetter: content,
+    ...(input.includeResumeSource ? { resumeSource: { job: selected.job, baseResume: selected.baseResume } } : {}),
+  }
+}
+
+/** Reads the exact source snapshot after the reviewed proof reader has locked its source rows. */
+async function readSelectedSource(client: Client, identity: ApplicationSubmitIdentity): Promise<AgentSelectedJobMaterial | null> {
+  const queryClient: AgentSelectedJobMaterialQueryClient = {
+    query: async <Row>(sql: string, values: readonly AgentSelectedJobQueryParameter[]) => {
+      const result = await client.query<Record<string, unknown>>(sql, [...values])
+      return { rows: result.rows as unknown as readonly Row[] }
+    },
+  }
+  try { return await readAgentSelectedJobMaterial(queryClient, { userId: identity.userId, jobId: identity.jobId }) }
+  catch { return null }
 }
 
 function sameTask(task: TaskRow, identity: ApplicationSubmitIdentity): boolean {

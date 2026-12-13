@@ -12,7 +12,9 @@ import type { SubmitOutboxIntent, SubmitOutboxQueue } from "./application-submit
 
 const mockReconcile = vi.hoisted(() => vi.fn().mockResolvedValue(true))
 const mockProofQuery = vi.hoisted(() => vi.fn())
+const mockStopSettlement = vi.hoisted(() => vi.fn())
 vi.mock("../db/submission-guard.js", () => ({ reconcileClaimedSubmissionUncertain: mockReconcile }))
+vi.mock("../db/reviewed-application-submit-stop.js", () => ({ settleReviewedApplicationSubmitStop: mockStopSettlement }))
 
 const identity = {
   applicationTaskId: "task-1", userId: "user-1", jobId: "job-1", sessionId: "session-1",
@@ -55,6 +57,7 @@ function makeQueue(options: { job?: ReturnType<typeof makeJob>; lock?: string | 
 }
 
 beforeEach(() => {
+  mockStopSettlement.mockReset().mockResolvedValue("legacy")
   terminalProofRows = []
   failTerminalProofInsert = false
   taskState = { status: "filling", checkpoint: "browser_active" }
@@ -78,6 +81,78 @@ beforeEach(() => {
 })
 
 describe("claimed submit terminal recovery", () => {
+  it("rechecks exact terminal delivery and persists proof inside the Stop transaction before cleanup", async () => {
+    const job = makeJob("completed")
+    const { queue } = makeQueue({ job })
+    mockStopSettlement.mockImplementationOnce(async (_pool, _identity, _worker, { verifyDelivery }) =>
+      await verifyDelivery({ query: mockProofQuery }) ? "stopped" : "uncertain")
+    await expect(reconcileClaimedTerminalSubmit({} as Pool, queue, intent)).resolves.toBe("reconciled")
+    expect(terminalProofRows).toHaveLength(1)
+    expect(mockReconcile).not.toHaveBeenCalled()
+    expect(job.remove).toHaveBeenCalledOnce()
+  })
+
+  it.each(["commit_unknown", "superseded"] as const)("keeps the queue untouched for %s Stop settlement", async result => {
+    const job = makeJob("completed")
+    const { queue } = makeQueue({ job })
+    mockStopSettlement.mockResolvedValueOnce(result)
+    await expect(reconcileClaimedTerminalSubmit({} as Pool, queue, intent)).resolves.toBe("unchanged")
+    expect(mockReconcile).not.toHaveBeenCalled()
+    expect(job.remove).not.toHaveBeenCalled()
+    expect(queue.add).not.toHaveBeenCalled()
+  })
+
+  it("does not settle or clean a missing queue job without exact terminal proof", async () => {
+    const { queue } = makeQueue()
+    mockStopSettlement.mockImplementationOnce(async (_pool, _identity, _worker, { verifyDelivery }) =>
+      await verifyDelivery({ query: mockProofQuery }) ? "stopped" : "commit_unknown")
+    await expect(reconcileClaimedTerminalSubmit({} as Pool, queue, intent)).resolves.toBe("unchanged")
+    expect(mockReconcile).not.toHaveBeenCalled()
+    expect(queue.add).not.toHaveBeenCalled()
+  })
+
+  it("does not settle when the exact job becomes locked before the fenced recheck", async () => {
+    const job = makeJob("completed")
+    const { queue, redis } = makeQueue({ job })
+    redis.get.mockResolvedValueOnce(null).mockResolvedValueOnce("late-lock")
+    mockStopSettlement.mockImplementationOnce(async (_pool, _identity, _worker, { verifyDelivery }) =>
+      await verifyDelivery({ query: mockProofQuery }) ? "stopped" : "commit_unknown")
+    await expect(reconcileClaimedTerminalSubmit({} as Pool, queue, intent)).resolves.toBe("deferred")
+    expect(job.remove).not.toHaveBeenCalled()
+    expect(mockReconcile).not.toHaveBeenCalled()
+  })
+
+  it("retains the original uncertain recovery when no exact Stop is proved", async () => {
+    const job = makeJob("completed")
+    const { queue } = makeQueue({ job })
+    mockStopSettlement.mockResolvedValueOnce("uncertain")
+    await expect(reconcileClaimedTerminalSubmit({} as Pool, queue, intent)).resolves.toBe("reconciled")
+    expect(mockReconcile).toHaveBeenCalledOnce()
+  })
+
+  it("keeps a cancelled delivery when the reviewed Stop evidence cannot be confirmed", async () => {
+    taskState = { status: "cancelled", checkpoint: "turn_stopped_before_submit" }
+    const job = makeJob("completed")
+    const { queue } = makeQueue({ job })
+    mockStopSettlement.mockResolvedValueOnce("uncertain")
+    await expect(reconcileClaimedTerminalSubmit({} as Pool, queue, intent)).resolves.toBe("unchanged")
+    expect(mockReconcile).toHaveBeenCalledOnce()
+    expect(mockProofQuery).toHaveBeenCalledWith(expect.stringContaining('FROM "application_tasks"'), expect.any(Array))
+    expect(job.remove).not.toHaveBeenCalled()
+    expect(terminalProofRows).toHaveLength(0)
+  })
+
+  it("retains legacy cleanup for a cancelled delivery without reviewed evidence", async () => {
+    taskState = { status: "cancelled", checkpoint: "turn_stopped_before_submit" }
+    const job = makeJob("completed")
+    const { queue } = makeQueue({ job })
+    mockStopSettlement.mockResolvedValueOnce("legacy")
+    await expect(reconcileClaimedTerminalSubmit({} as Pool, queue, intent)).resolves.toBe("reconciled")
+    expect(mockReconcile).toHaveBeenCalledOnce()
+    expect(job.remove).toHaveBeenCalledOnce()
+    expect(terminalProofRows).toHaveLength(0)
+  })
+
   it("reconciles only a matching completed delivery after its exact lock is absent", async () => {
     const job = makeJob("completed")
     const { queue, redis } = makeQueue({ job })

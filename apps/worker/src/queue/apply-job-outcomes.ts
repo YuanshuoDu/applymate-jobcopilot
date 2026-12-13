@@ -8,6 +8,7 @@ import {
   USER_TAKEOVER_CHECKPOINT,
 } from "../db/application-task-state.js";
 import { updateJobForSubmission, UNCONFIRMED_SUBMISSION_MESSAGE } from "../db/submission-guard.js";
+import { settleReviewedApplicationSubmitStop } from "../db/reviewed-application-submit-stop.js";
 import { createNotification } from "../notifications/create-notification.js";
 import { notifyApplyResult } from "../notifications/notify-apply-result.js";
 import { purgeTemporaryGeneratedCoverLetters } from "../notifications/purge-cover-letters.js";
@@ -32,6 +33,20 @@ export async function persistApplyJobOutcome(
   let usedFlow = state.usedFlow;
   const flow = state.flow;
 
+  if (operation === "submit" && state.turnStopped && state.submissionExecutionStartAttempted && !state.submissionRequestStarted) {
+    if (state.queueCatchStarted || state.submissionSuperseded) return;
+    const approved = state.approvedTurnScope;
+    const sameScope = submissionIdentity && approved && approved.workerTaskId === context.workerTaskId && approved.executionId === context.executionId
+      && approved.turnId === submissionIdentity.fillTurnId && (Object.keys(submissionIdentity) as Array<keyof ApplicationSubmitIdentity>)
+        .every(key => approved[key] === submissionIdentity[key]);
+    const outcome = submissionIdentity && sameScope && !state.submissionAcknowledgementUncertain && !state.submissionFenceUnavailable
+      ? await settleReviewedApplicationSubmitStop(getPool(), submissionIdentity, context.workerTaskId, { executionId: context.executionId }).catch(() => "uncertain" as const)
+      : "uncertain";
+    if (outcome === "stopped") { state.applicationTaskFinalized = true; return; }
+    if (outcome === "superseded") { state.submissionSuperseded = true; return; }
+    if (outcome === "commit_unknown") { await context.lifecycle?.closeActivePage(); return; }
+    if (outcome === "uncertain") state.submissionAcknowledgementUncertain = true;
+  }
   if (state.submissionAcknowledgementUncertain) {
     harnessResult = { ...harnessResult, status: "manual", error: UNCONFIRMED_SUBMISSION_MESSAGE };
     usedFlow = submissionIdentity ? "application.submit" : usedFlow;
@@ -59,7 +74,7 @@ export async function persistApplyJobOutcome(
   state.harnessResult = harnessResult;
   state.usedFlow = usedFlow;
 
-  const submissionUncertain = state.submissionRequestStarted && harnessResult.status !== "submitted";
+  const submissionUncertain = (state.submissionRequestStarted || state.submissionAcknowledgementUncertain) && harnessResult.status !== "submitted";
   if (submissionUncertain) {
     if (!state.applicationTaskFinalized) {
       if (await finishApplicationTask(

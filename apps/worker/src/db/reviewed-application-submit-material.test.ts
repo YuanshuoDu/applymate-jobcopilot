@@ -1,7 +1,7 @@
 import type { PoolClient } from "pg"
 import { describe, expect, it, vi } from "vitest"
 import {
-  bindReviewedApplicationSubmissionMaterial, buildApplicationSubmissionManifest, hashAgentReceiptValue,
+  bindReviewedApplicationSubmissionMaterial, buildAgentSelectedJobMaterial, buildApplicationSubmissionManifest, hashAgentReceiptValue,
   hashApplicationSubmissionMaterial,
 } from "@jobcopilot/shared"
 import type { ApplicationSubmitIdentity } from "../queue/application-submit-fence.js"
@@ -18,10 +18,20 @@ const identity: ApplicationSubmitIdentity = {
   userId: "owner", sessionId: "session", jobId: "job", fillTurnId: "fill-turn", applicationTaskId: "application",
   approvalId: "approval", constraintHash: "a".repeat(64),
 }
+const selectedJob = {
+  id: identity.jobId, company: "Synthetic company", role: "Engineer", location: null, status: "saved", score: null,
+  url: "https://example.invalid/job", source: "synthetic", salary: null, description: "Synthetic description", keywords: "SQL",
+}
+const selectedResume = {
+  id: "resume", name: "Synthetic base", kind: "base", origin: "manual", isDefault: true,
+  content: { name: "Bound reviewed candidate", skills: ["TypeScript"] },
+  createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-02T00:00:00.000Z",
+}
+const selectedMaterial = buildAgentSelectedJobMaterial({ job: selectedJob, baseResume: selectedResume, personaFacts: [] })
 const proof: SelectedJobReviewedArtifact = {
   jobId: "job", sourceTurnId: "source-turn", rootTaskId: "source-root", graphRevision: 7,
   writerTaskId: "writer", reviewerTaskId: "reviewer", reviewerToolCallId: "review-call", artifactId: "draft", version: 3,
-  reviewHash: `sha256:${"a".repeat(64)}`, contentHash: `sha256:${"b".repeat(64)}`, sourceDigest: `sha256:${"c".repeat(64)}`,
+  reviewHash: `sha256:${"a".repeat(64)}`, contentHash: `sha256:${"b".repeat(64)}`, sourceDigest: selectedMaterial.preparation.sourceDigest,
   content: "Authoritative private draft.\nSecond line.",
 }
 const { content, ...proofIdentity } = proof
@@ -54,8 +64,11 @@ function classifiableFillTurnId(value: unknown): boolean {
 async function fixture(options: {
   tasks?: unknown[]; fillers?: unknown[]; events?: unknown[]; artifact?: Record<string, unknown> | null;
   approval?: Record<string, unknown>; current?: SelectedJobReviewedArtifact | null;
+  sourceJob?: typeof selectedJob & { createdAt?: string; updatedAt?: string }; sourceResume?: typeof selectedResume; taskResumeId?: string;
 } = {}) {
-  const material = await bindReviewedApplicationSubmissionMaterial(payload, proofIdentity)
+  const taskResumeId = options.taskResumeId ?? "resume"
+  const submissionPayload = { ...payload, resumeId: taskResumeId }
+  const material = await bindReviewedApplicationSubmissionMaterial(submissionPayload, proofIdentity)
   const answersHash = await hashAgentReceiptValue("answers", confirmedAnswers)
   const materialHash = await hashApplicationSubmissionMaterial(material)
   const manifest = buildApplicationSubmissionManifest(material, answersHash)
@@ -68,10 +81,10 @@ async function fixture(options: {
     provenanceRefs: ["application-task:application"], evidenceRefs: ["application-task:application"],
     ...options.artifact,
   }
-  const approval = { resourceHash: hash.slice(7), materialHash, answersHash, payload, ...options.approval }
+  const approval = { resourceHash: hash.slice(7), materialHash, answersHash, payload: submissionPayload, ...options.approval }
   const query = vi.fn(async (sql: string, _values?: unknown[]) => {
     let rows: unknown[]
-    if (sql.includes('FROM "application_tasks"')) rows = options.tasks ?? [task]
+    if (sql.includes('FROM "application_tasks"')) rows = options.tasks ?? [{ ...task, resumeId: taskResumeId }]
     else if (sql.includes('FROM "sub_agent_tasks"')) rows = options.fillers ?? [filler]
     else if (sql.includes('FROM "application_task_events"')) {
       rows = (options.events ?? [event]).filter(row => {
@@ -80,6 +93,9 @@ async function fixture(options: {
       }).slice(0, 2)
     }
     else if (sql.includes('FROM "agent_artifact"')) rows = options.artifact === null ? [] : [artifact]
+    else if (sql.includes('FROM "Job"')) rows = [options.sourceJob ?? selectedJob]
+    else if (sql.includes('FROM "Resume"')) rows = [options.sourceResume ?? selectedResume]
+    else if (sql.includes('FROM persona_facts')) rows = []
     else throw new Error("Unexpected material proof query")
     return { rows, rowCount: rows.length }
   })
@@ -112,6 +128,34 @@ describe("reviewed Worker submit material proof", () => {
       userId: identity.userId, sessionId: identity.sessionId, jobId: identity.jobId, sourceTurnId: proof.sourceTurnId,
     })
     expect(test.query.mock.calls.every(([sql]) => !/^(INSERT|UPDATE|DELETE)/.test(sql))).toBe(true)
+  })
+
+  it("returns the exact digest-bound Job and base Resume snapshot only when requested", async () => {
+    const test = await fixture()
+    const result = await readReviewedApplicationSubmitMaterial({
+      client: test.client, identity, sourceTurnId: proof.sourceTurnId, approval: test.approval,
+      currentSource: true, includeResumeSource: true,
+    })
+    expect(result?.resumeSource).toEqual({ job: selectedMaterial.job, baseResume: selectedMaterial.baseResume })
+    expect(result?.resumeSource?.baseResume.id).toBe(task.resumeId)
+    expect(result?.resumeSource?.job.keywords).toBe(selectedMaterial.job.keywords)
+  })
+
+  it("rejects same-ID Resume content drift before returning a PDF source snapshot", async () => {
+    const driftedResume = { ...selectedResume, content: { name: "Changed candidate", skills: ["Rust"] } }
+    const test = await fixture({ sourceResume: driftedResume })
+    await expect(readReviewedApplicationSubmitMaterial({
+      client: test.client, identity, sourceTurnId: proof.sourceTurnId, approval: test.approval,
+      currentSource: true, includeResumeSource: true,
+    })).resolves.toBeNull()
+  })
+
+  it("rejects when the approved task Resume ID differs from the immutable selected source", async () => {
+    const test = await fixture({ taskResumeId: "other-resume" })
+    await expect(readReviewedApplicationSubmitMaterial({
+      client: test.client, identity, sourceTurnId: proof.sourceTurnId, approval: test.approval,
+      currentSource: true, includeResumeSource: true,
+    })).resolves.toBeNull()
   })
 
   it("keeps the original firing attempt when the completed filler was recovered after issuance", async () => {
