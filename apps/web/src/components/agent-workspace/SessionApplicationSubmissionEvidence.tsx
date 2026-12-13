@@ -26,7 +26,7 @@ export function applicationTaskStatusLabel(status: string, checkpoint: string | 
   return [status === 'submitted' ? null : status, checkpoint === 'submission_verified' ? null : checkpoint].filter(Boolean).join(' · ')
 }
 
-export function SessionApplicationSubmissionEvidence({ value, submissionClaim = false }: { value: unknown; submissionClaim?: boolean }) {
+export function SessionApplicationSubmissionEvidence({ value, accountingStatus, submissionClaim = false }: { value: unknown; accountingStatus?: unknown; submissionClaim?: boolean }) {
   const { lang } = useI18n()
   const parsed = parseSessionSubmissionEvidence(value)
   const evidence = submissionClaim && !parsed?.visible ? unknownApplicationSubmissionEvidence(true, 'unknown') : parsed
@@ -40,5 +40,7 @@ export function SessionApplicationSubmissionEvidence({ value, submissionClaim = 
       <dt>{copy.employerReceiptLabel}</dt><dd style={{ margin: 0 }}>{copy.employerReceiptValue}</dd>
     </dl>
     {copy.unavailableNotice && <p role="note">{copy.unavailableNotice}</p>}
+    {accountingStatus === 'pending' && evidence?.availability === 'available' && evidence.workerReport === 'submitted'
+      && <p role="note">{lang === 'zh' ? '模型步骤已中断，用量待核对。' : 'The model step was interrupted. Model usage is awaiting reconciliation.'}</p>}
   </div>
 }
