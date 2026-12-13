@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest"
 import { formatTaskGraphFinalSummary } from "./task-graph-final-summary-format.js"
 import { ROLE_RESULT_SCHEMA } from "./role-results.js"
 import { reduceTaskGraphFinalSummary, type TaskGraphFinalSummary, type TaskGraphFinalSummaryNode } from "./task-graph-final-summary.js"
+import { withFinalSponsorshipStatuses } from "./task-graph-final-sponsorship-verification.js"
 
 function summary(): TaskGraphFinalSummary {
   return {
@@ -54,6 +55,42 @@ describe("TaskGraph final-summary formatter", () => {
     expect(formatted).not.toContain("17")
     expect(formatted).not.toContain("verified")
     expect(formatted).not.toContain("authorized")
+  })
+
+  it("renders bounded sponsorship status counts without exposing Job identity", () => {
+    const summaryWithObservation = {
+      ...summary(),
+      sponsorshipObservations: [{ jobId: "PRIVATE_JOB_ID", taskIds: ["PRIVATE_TASK_ID"], observation: {
+        schemaVersion: "agent-harness.v2.job-sponsorship-observation-public.v1", status: "unavailable", reason: "source_missing",
+      } }],
+    } as TaskGraphFinalSummary
+    const formatted = formatTaskGraphFinalSummary(summaryWithObservation)
+    expect(formatted).toContain("Sponsorship status observations: explicit 0, inconclusive 0, unavailable 1, not checked 0.")
+    expect(formatted).toContain("Source status only; not employer policy or eligibility.")
+    expect(formatted).not.toContain("PRIVATE")
+  })
+
+  it("renders final support labels separately from public observations", () => {
+    const formatted = formatTaskGraphFinalSummary(withFinalSponsorshipStatuses(summary(), {
+      statuses: ["supported", "not_supported", "unavailable"],
+      labels: ["Job 1 — Acme — Engineer", "Job 2 — Beta — Engineer", "Job 3 — job identity unavailable"],
+      proofDigests: [`sha256:${"a".repeat(64)}`, `sha256:${"b".repeat(64)}`, `sha256:${"f".repeat(64)}`],
+      omittedCount: 0,
+    }))
+    expect(formatted).toContain("Sponsorship review status: supported 1, not supported 1, inconclusive 0, not checked 0, unavailable 1. Listing text only; not employer policy or eligibility.")
+    expect(formatted).not.toContain("sha256:")
+    expect(formatted).not.toContain("PRIVATE")
+  })
+
+  it("reports that omitted sponsorship jobs have no displayed status", () => {
+    const labels = Array.from({ length: 8 }, (_, index) => `Job ${index + 1} — Acme — Engineer`)
+    const formatted = formatTaskGraphFinalSummary(withFinalSponsorshipStatuses(summary(), {
+      statuses: Array.from({ length: 8 }, () => "unavailable" as const), labels,
+      proofDigests: Array.from({ length: 9 }, (_, index) => `sha256:${String(index + 1).repeat(64)}`), omittedCount: 1,
+    }))
+
+    expect(formatted).toContain("Per-job display is limited to 8 rows; 1 additional job has no displayed status.")
+    expect(formatted).not.toContain("Job 9")
   })
 
   it("counts observed Prepare status records across tasks without claiming unique jobs", () => {

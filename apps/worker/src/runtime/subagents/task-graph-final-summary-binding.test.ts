@@ -9,6 +9,7 @@ import {
 } from "./task-graph-final-summary-binding.js"
 import { readFinalExecutionFailureOutcomes } from "./task-graph-final-failure-outcomes.js"
 import type { TaskGraphSnapshot } from "./task-graph-snapshot.js"
+import { withFinalSponsorshipStatuses } from "./task-graph-final-sponsorship-verification.js"
 
 const scoutResult = (jobId: string) => ({
   schemaVersion: ROLE_RESULT_SCHEMA,
@@ -183,6 +184,46 @@ describe("current TaskGraph final-summary binding", () => {
     expect(sameTaskGraphFinalSummaryBinding(first, sameFacts)).toBe(true)
     expect(sameTaskGraphFinalSummaryBinding(first, sameCountDifferentFact)).toBe(false)
     expect(sameTaskGraphFinalSummaryBinding(first, changedRevision)).toBe(false)
+  })
+
+  it("binds private final sponsorship proof digests separately from public summary facts", () => {
+    const verified = buildTaskGraphFinalSummaryBinding(graph(4, ["scout"], [
+      row("scout", "scout", "research", { structuredResult: scoutResult("job-a") }),
+    ]), undefined, undefined, undefined, { statuses: ["supported"], labels: ["Job 1 — Acme — Engineer"], proofDigests: [`sha256:${"a".repeat(64)}`], omittedCount: 0 })!
+    const changed = { ...verified, sponsorshipFinalProofDigests: [`sha256:${"b".repeat(64)}`] }
+    expect(verified.summary).toEqual(buildTaskGraphFinalSummaryBinding(graph(4, ["scout"], [
+      row("scout", "scout", "research", { structuredResult: scoutResult("job-a") }),
+    ]))!.summary)
+    expect(sameTaskGraphFinalSummaryBinding(verified, changed)).toBe(false)
+  })
+
+  it("binds hidden final sponsorship labels as well as their proof digests", () => {
+    const verified = buildTaskGraphFinalSummaryBinding(graph(4, ["scout"], [
+      row("scout", "scout", "research", { structuredResult: scoutResult("job-a") }),
+    ]), undefined, undefined, undefined, { statuses: ["supported"], labels: ["Job 1 — Acme — Engineer"], proofDigests: [`sha256:${"a".repeat(64)}`], omittedCount: 0 })!
+    const changed = { ...verified, summary: withFinalSponsorshipStatuses(verified.summary, {
+      statuses: ["supported"], labels: ["Job 1 — Beta — Engineer"], proofDigests: verified.sponsorshipFinalProofDigests ?? [], omittedCount: 0,
+    }) }
+    expect(sameTaskGraphFinalSummaryBinding(verified, changed)).toBe(false)
+  })
+
+  it("binds every ordered sponsorship proof even when only eight rows are displayed", () => {
+    const scouts = Array.from({ length: 9 }, (_, index) => `scout-${index + 1}`)
+    const verified = buildTaskGraphFinalSummaryBinding(graph(4, scouts, scouts.map((taskId, index) =>
+      row(taskId, "scout", `research-${index}`, { structuredResult: scoutResult(`job-${index + 1}`) }))),
+    undefined, undefined, undefined, {
+      statuses: Array.from({ length: 8 }, () => "supported" as const),
+      labels: Array.from({ length: 8 }, (_, index) => `Job ${index + 1} — Acme — Engineer`),
+      proofDigests: Array.from({ length: 9 }, (_, index) => `sha256:${String(index + 1).repeat(64)}`), omittedCount: 1,
+    })!
+    const reorderedNinthProof = { ...verified, sponsorshipFinalProofDigests: [
+      ...(verified.sponsorshipFinalProofDigests ?? []).slice(0, 8), `sha256:${"f".repeat(64)}`,
+    ] }
+    const reorderedProofs = { ...verified, sponsorshipFinalProofDigests: [...(verified.sponsorshipFinalProofDigests ?? [])].reverse() }
+
+    expect(sameTaskGraphFinalSummaryBinding(verified, verified)).toBe(true)
+    expect(sameTaskGraphFinalSummaryBinding(verified, reorderedNinthProof)).toBe(false)
+    expect(sameTaskGraphFinalSummaryBinding(verified, reorderedProofs)).toBe(false)
   })
 
   it("binds hidden controls and exact graph membership even when the public summary is unchanged", () => {

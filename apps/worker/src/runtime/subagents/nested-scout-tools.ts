@@ -12,7 +12,6 @@ import { ToolExecutionError, type RuntimeToolDefinition, type ToolExecutionConte
 import { markScoutDelegateOutput } from "../tools/scout-delegate-output-redaction.js"
 import { NestedScoutBudgetPolicyError, type SubagentLease, type SubagentTaskSpec } from "./types.js"
 import { scoutDelegateSpawnKey } from "./scout-delegate-spawn-key.js"
-
 const MAX_GOAL_LENGTH = 300, MAX_CHILDREN = 2, MAX_ROWS = 3, MAX_STORED_RESULT_BYTES = 65_536
 const MAX_PARENT_CONSTRAINTS = 31, MAX_CONSTRAINT_LENGTH = 1_000
 const NESTED_SCOUT_SCOPE_CONSTRAINT = "Use only the server-published Scout tools and immutable discovery scope in task context."
@@ -26,14 +25,14 @@ const DelegateInput = Type.Object({
 }, { additionalProperties: false })
 const DelegateOutput = Type.Object({ taskId: Type.String({ minLength: 1, maxLength: 256 }), status: Type.Union([Type.Literal("queued"), Type.Literal("duplicate")]) }, { additionalProperties: false })
 const CandidateOutput = Type.Object({ jobId: Type.String({ minLength: 1, maxLength: 256 }), source: SourceSchema }, { additionalProperties: false })
+const SponsorshipObservationOutput = Type.Object({ jobId: Type.String({ minLength: 1, maxLength: 256 }), sourceRef: Type.Literal("saved_job_listing"), observation: Type.Unknown(),
+  guidance: Type.Literal("Use owner-scoped jobs.get for this Job. Sponsorship interpretation remains unverified without an independent same-role, same-country review bound to the exact source.") }, { additionalProperties: false })
 const ResultOutput = Type.Object({ availability: Type.Union([Type.Literal("available"), Type.Literal("pending"), Type.Literal("unavailable")]), children: Type.Array(Type.Object({
-  taskId: Type.String({ minLength: 1, maxLength: 256 }), status: Type.String({ minLength: 1, maxLength: 32 }), candidates: Type.Array(CandidateOutput, { maxItems: 20 }),
+  taskId: Type.String({ minLength: 1, maxLength: 256 }), status: Type.String({ minLength: 1, maxLength: 32 }), candidates: Type.Array(CandidateOutput, { maxItems: 20 }), sponsorshipObservations: Type.Optional(Type.Array(SponsorshipObservationOutput, { maxItems: 20 })),
 }, { additionalProperties: false }), { maxItems: MAX_CHILDREN }) }, { additionalProperties: false })
-
 export type NestedScoutQueryScope = Readonly<{ source: string; targetRoles: readonly string[]; targetLocations: readonly string[]; maxPageSize: number }>
 export type NestedScoutTaskScope = Readonly<{ sourceSlice: readonly string[]; queries: readonly NestedScoutQueryScope[] }>
 export type NestedScoutManagerProvider = () => Pick<AgentTreeManager, "spawnFromLease"> | undefined
-
 type ParentFence = Pick<SubagentLease, "id" | "userId" | "sessionId" | "turnId" | "rootTaskId" | "ownerId" | "leaseOwner" | "attemptCount" | "status" | "interruptRequestedAt" | "leaseExpiresAt">
 type NestedToolOptions = Readonly<{ pool: Pick<pg.Pool, "connect">; lease: SubagentLease; profile: NestedScoutProfile
   subagentManager: NestedScoutManagerProvider; discoveryAttemptSidecar?: () => DiscoveryAttemptSidecar | undefined }>
@@ -181,9 +180,11 @@ export function createNestedScoutTools(options: NestedToolOptions): readonly Run
         !childScopes.get(child.taskId)?.queries.some(query => query.source === candidate.source)))) {
         return { availability: "unavailable", children: [] }
       }
-      const completedById = new Map(projection.children.map(child => [child.taskId, child.candidates]))
-      return { availability: "available", children: rows.map(row => ({ taskId: row.taskId, status: safeStatus(row.status),
-        candidates: completedById.get(row.taskId) ?? [] })) }
+      const completedById = new Map(projection.children.map(child => [child.taskId, child]))
+      return { availability: "available", children: rows.map(row => {
+        const child = completedById.get(row.taskId)
+        return { taskId: row.taskId, status: safeStatus(row.status), candidates: child?.candidates ?? [], ...(child?.sponsorshipObservations ? { sponsorshipObservations: child.sponsorshipObservations } : {}) }
+      }) }
     },
   }
   return Object.freeze([delegate, results])

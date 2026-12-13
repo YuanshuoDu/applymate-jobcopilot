@@ -52,6 +52,16 @@ function waitTask(
   }
 }
 
+const sponsorshipGuidance = "Use owner-scoped jobs.get for this Job. Sponsorship interpretation remains unverified without an independent same-role, same-country review bound to the exact source."
+function sponsorshipObservation(jobId: string, status: "not_checked" | "unavailable" | "inconclusive" = "inconclusive") {
+  const observation = status === "not_checked"
+    ? { schemaVersion: "agent-harness.v2.job-sponsorship-observation-public.v1", status, reason: "not_performed" }
+    : status === "unavailable"
+      ? { schemaVersion: "agent-harness.v2.job-sponsorship-observation-public.v1", status, reason: "source_missing" }
+      : { schemaVersion: "agent-harness.v2.job-sponsorship-observation-public.v1", status, reason: "interpretation_unverified" }
+  return { jobId, sourceRef: "saved_job_listing", observation, guidance: sponsorshipGuidance }
+}
+
 function waitOutput(tasks: readonly unknown[]) {
   return {
     waitId: "private-wait-id",
@@ -94,6 +104,61 @@ describe("nested Scout result projection", () => {
       availability: "available",
       children: [{ taskId: "child-a", taskStatus: "completed", candidates: [] }],
     })
+  })
+
+  it("carries only the closed per-Job sponsorship status sidecar", () => {
+    const projection = projectNestedScoutResults([
+      waitTask("child-a", scoutResult([{ jobId: "job-a", source: "greenhouse" }]), {
+        result: { status: "completed", structuredResult: scoutResult([{ jobId: "job-a", source: "greenhouse" }]),
+          sponsorshipObservations: [sponsorshipObservation("job-a")] },
+      }),
+    ], ["child-a"])
+
+    expect(projection).toEqual({ availability: "available", children: [{ taskId: "child-a", taskStatus: "completed",
+      candidates: [{ jobId: "job-a", source: "greenhouse" }], sponsorshipObservations: [sponsorshipObservation("job-a")] }] })
+    expect(JSON.stringify(projection)).toContain("Use owner-scoped jobs.get")
+  })
+
+  it.each([
+    ["wrong-job sidecar", [sponsorshipObservation("other-job")], [{ jobId: "job-a", source: "greenhouse" }]],
+    ["malformed frame", [{ ...sponsorshipObservation("job-a"), observation: { schemaVersion: "unknown", status: "inconclusive", reason: "interpretation_unverified" } }], [{ jobId: "job-a", source: "greenhouse" }]],
+    ["explicit claim", [{ ...sponsorshipObservation("job-a"), observation: { schemaVersion: "agent-harness.v2.job-sponsorship-observation-public.v1", status: "explicit", claim: { kind: "work_visa_sponsorship", polarity: "available", scope: "same_role", countryCode: "IE" } } }], [{ jobId: "job-a", source: "greenhouse" }]],
+    ["conflicting duplicate rows", [sponsorshipObservation("job-a", "inconclusive"), sponsorshipObservation("job-a", "unavailable")], [{ jobId: "job-a", source: "greenhouse" }, { jobId: "job-a", source: "greenhouse" }]],
+  ] as const)("preserves v1 candidates and drops %s", (_label, sidecar, candidates) => {
+    const structuredResult = scoutResult(candidates)
+    const projection = projectNestedScoutResults([waitTask("child-a", structuredResult, {
+      result: { status: "completed", structuredResult, sponsorshipObservations: sidecar },
+    })], ["child-a"])
+
+    expect(projection).toEqual({ availability: "available", children: [{ taskId: "child-a", taskStatus: "completed",
+      candidates: candidates.map(candidate => ({ jobId: candidate.jobId, source: candidate.source })) }] })
+  })
+
+  it("drops conflicting cross-child sponsorship frames while preserving candidates", () => {
+    const candidates = [{ jobId: "job-a", source: "greenhouse" }]
+    const projection = projectNestedScoutResults([
+      waitTask("child-a", scoutResult(candidates), { result: { status: "completed", structuredResult: scoutResult(candidates),
+        sponsorshipObservations: [sponsorshipObservation("job-a", "inconclusive")] } }),
+      waitTask("child-b", scoutResult(candidates), { result: { status: "completed", structuredResult: scoutResult(candidates),
+        sponsorshipObservations: [sponsorshipObservation("job-a", "unavailable")] } }),
+    ], ["child-a", "child-b"])
+
+    expect(projection).toEqual({ availability: "available", children: [
+      { taskId: "child-a", taskStatus: "completed", candidates },
+      { taskId: "child-b", taskStatus: "completed", candidates },
+    ] })
+  })
+
+  it("discards a truncated optional sidecar but rejects a truncated Scout result", () => {
+    const candidates = [{ jobId: "job-a", source: "greenhouse" }]
+    const structuredResult = scoutResult(candidates)
+    const sidecarTruncated = projectNestedScoutResults([waitTask("child-a", structuredResult, {
+      result: { status: "completed", structuredResult, sponsorshipObservations: { $truncated: true } },
+    })], ["child-a"])
+
+    expect(sidecarTruncated).toEqual({ availability: "available", children: [{ taskId: "child-a", taskStatus: "completed", candidates }] })
+    expect(projectNestedScoutResults([waitTask("child-a", { ...structuredResult, $truncated: true })], ["child-a"]))
+      .toEqual({ availability: "unavailable" })
   })
 
   it.each([

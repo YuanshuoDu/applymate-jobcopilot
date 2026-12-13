@@ -1,5 +1,6 @@
 import type { TaskGraphFinalSummary, TaskGraphSummaryCount } from "./task-graph-final-summary.js"
 import { TASK_GRAPH_LIMITS } from "../planning/task-graph.js"
+import { formatFinalSponsorshipStatuses, readFinalSponsorshipOmittedCount, readFinalSponsorshipStatuses } from "./task-graph-final-sponsorship-verification.js"
 
 const MAX_SUMMARY_CHARS = 1_000
 const MAX_SUMMARY_BYTES = 1_000
@@ -34,8 +35,29 @@ export function formatTaskGraphFinalSummary(summary: TaskGraphFinalSummary): str
   const metrics = METRICS.map(([label, key]) => `${label}: ${formatCount(record?.[key])}`)
   const countSummary = `Task-reported results: ${metrics.join("; ")}.`
   const prepareBreakdown = prepareOutcomeBreakdown(summary?.prepareResults, record?.prepareJobs)
-  const baseSummary = prepareBreakdown ? appendPrepareBreakdown(countSummary, prepareBreakdown) : countSummary
+  const preparedSummary = prepareBreakdown ? appendPrepareBreakdown(countSummary, prepareBreakdown) : countSummary
+  const sponsorship = sponsorshipStatusSummary(summary?.sponsorshipObservations)
+  const finalSponsorship = formatFinalSponsorshipStatuses(readFinalSponsorshipStatuses(summary), readFinalSponsorshipOmittedCount(summary))
+  const baseSummary = [sponsorship, finalSponsorship].filter((value): value is string => !!value)
+    .reduce((current, value) => appendWithinLimit(current, ` ${value}`), preparedSummary)
   return appendTaskOutcomes(baseSummary, summary?.taskOutcomes, counts)
+}
+
+function sponsorshipStatusSummary(value: unknown): string | null {
+  if (value === undefined) return null
+  if (!isDenseArray(value, TASK_GRAPH_LIMITS.maxPersistedNodes) || value.length === 0) {
+    return "Sponsorship status observations unavailable (summary details are inconsistent)."
+  }
+  const counts = { explicit: 0, inconclusive: 0, unavailable: 0, not_checked: 0 }
+  for (const item of value) {
+    const row = asRecord(item), observation = asRecord(row?.observation)
+    if (!row || typeof row.jobId !== "string" || !SAFE_IDENTIFIER.test(row.jobId)
+      || !observation || !isOneOf(observation.status, ["explicit", "inconclusive", "unavailable", "not_checked"] as const)) {
+      return "Sponsorship status observations unavailable (summary details are inconsistent)."
+    }
+    counts[observation.status] += 1
+  }
+  return `Sponsorship status observations: explicit ${counts.explicit}, inconclusive ${counts.inconclusive}, unavailable ${counts.unavailable}, not checked ${counts.not_checked}. Source status only; not employer policy or eligibility.`
 }
 
 function appendPrepareBreakdown(base: string, breakdown: string): string {
