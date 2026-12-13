@@ -2,12 +2,13 @@ import { expect, test } from './fixtures'
 import type { Page, Response, Route } from '@playwright/test'
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
-import { finalTaskGraphArtifactProofInput, parsePlanLedger, parseTaskGraphSnapshot, projectPlanLedger,
+import { OBJECTIVE_TAILOR_FINAL_OUTCOME_SIDECAR_V2_SCHEMA, finalTaskGraphArtifactProofInput,
+  parsePlanLedger, parseTaskGraphSnapshot, projectPlanLedger,
   type FinalTaskGraphArtifactRef, type PlanLedger } from '@jobcopilot/agent-protocol'
 import { redactStreamEventPayload } from '../apps/web/src/lib/agent/session/stream-redaction'
 import { canonicalTaskGraphItemId, canonicalTaskGraphSourceKey, projectFinalTaskGraphSourceDetail } from '../apps/web/src/lib/agent/session/final-task-graph-source-detail'
 import { finalTaskGraphSourceArtifactCandidate, verifiedFinalTaskGraphSourceArtifactRef } from '../apps/web/src/lib/agent/session/final-task-graph-source-artifact'
-import { TASK_GRAPH_SOURCES_SCHEMA_VERSION_V4 } from '../apps/web/src/lib/agent/session/final-task-graph-source-manifest'
+import { TASK_GRAPH_SOURCES_SCHEMA_VERSION, TASK_GRAPH_SOURCES_SCHEMA_VERSION_V4 } from '../apps/web/src/lib/agent/session/final-task-graph-source-manifest'
 import { taskGraphPlanLabel, type TaskGraphPlanLabelKey } from '../apps/web/src/lib/task-graph-plan-labels'
 import { buildGroundedTaskGraphFinalResponse } from '../apps/worker/src/runtime/subagents/task-graph-final-response.js'
 import { reduceTaskGraphFinalSummary } from '../apps/worker/src/runtime/subagents/task-graph-final-summary.js'
@@ -1604,6 +1605,105 @@ test('persisted Plan Ledger and discovery shortlist survive SSE disconnect, reco
   await expect(shortlist).toHaveCount(1)
   await assertPersistedShortlist()
   expect(fixture.discoveryShortlistResponses.every(response => JSON.stringify(response) === JSON.stringify(expectedShortlist))).toBe(true)
+  expect(fixture.forbiddenApiRequests).toEqual([])
+  expect(fixture.externalRequests).toEqual([])
+})
+
+test('Workbench keeps source-count keyboard navigation and lazy detail on the second duplicate final card', async ({ page }) => {
+  const persistedTrace = persistedTraceParserFixture()
+  const fixture = await installTaskGraphFixture(page, persistedTrace)
+  const sessionId = persistedTrace.planLedger.sessionId
+  const graphRevision = persistedTrace.planLedger.revision
+  const firstFinalId = 'source-nav-final-a', secondFinalId = 'source-nav-final-b'
+  const secondSourceKey = canonicalTaskGraphSourceKey(secondFinalId, graphRevision, 0)
+  const finalContent = (finalItemId: string) => ({
+    text: 'The two cards share this grounded source summary.',
+    objectiveTailorFinalOutcomes: {
+      schemaVersion: OBJECTIVE_TAILOR_FINAL_OUTCOME_SIDECAR_V2_SCHEMA,
+      graphRevision,
+      slots: [{ ordinal: 1, status: 'ready' }],
+      sourceCounts: {
+        discoveredJobs: { knownCount: 1, coverage: 'complete' },
+        analyzedJobs: { knownCount: 1, coverage: 'complete' },
+      },
+    },
+    taskGraphSources: {
+      schemaVersion: TASK_GRAPH_SOURCES_SCHEMA_VERSION,
+      graphRevision,
+      sources: [{ sourceKey: canonicalTaskGraphSourceKey(finalItemId, graphRevision, 0), nodeIndex: 0,
+        role: 'analyst', taskStatus: 'completed', resultState: 'valid', roleResultStatus: 'completed' }],
+    },
+  })
+  const finalItem = (id: string, sequence: string) => ({
+    schemaVersion: SCHEMA, id, sessionId, turnId: persistedTrace.graphItem.turnId,
+    stepId: null, taskId: persistedTrace.rootTaskId, type: 'agent_message', status: 'completed',
+    phase: 'final_answer', revision: 1, startedAt: TIME, completedAt: TIME,
+    createdAt: TIME, updatedAt: TIME, sequence, content: finalContent(id),
+  })
+  const timelineItems = [persistedTrace.initialGraphItem, finalItem(firstFinalId, '20'), finalItem(secondFinalId, '21')]
+  const detailRequests: Array<{ method: string; sessionId: string; finalItemId: string; sourceKey: string }> = []
+
+  await page.route(url => url.pathname === `/api/agent/sessions/${sessionId}/timeline`, route =>
+    json(route, { items: timelineItems, agenda: null, page: { hasMore: false, nextCursor: null } }))
+  await page.route('**/task-graph-sources/**', async route => {
+    const segments = new URL(route.request().url()).pathname.split('/').filter(Boolean)
+    detailRequests.push({ method: route.request().method(), sessionId: decodeURIComponent(segments[3] ?? ''),
+      finalItemId: decodeURIComponent(segments[5] ?? ''), sourceKey: decodeURIComponent(segments[7] ?? '') })
+    return json(route, { task: { goal: 'Synthetic source detail for browser navigation.', role: 'analyst',
+      taskStatus: 'completed', resultState: 'valid', roleResultStatus: 'completed', verification: { status: 'unavailable' } } })
+  })
+
+  await page.goto(`/agent-preview?supervisor=1&locale=en&sessionId=${encodeURIComponent(sessionId)}`)
+  const firstCard = page.locator(`[data-agent-harness-item="${firstFinalId}"]`)
+  const secondCard = page.locator(`[data-agent-harness-item="${secondFinalId}"]`)
+  await expect(firstCard).toHaveAttribute('data-agent-phase', 'final')
+  await expect(secondCard).toHaveAttribute('data-agent-phase', 'final')
+  const firstOutcomes = firstCard.locator('details[data-agent-objective-tailor-final-outcomes="true"]')
+  const secondOutcomes = secondCard.locator('details[data-agent-objective-tailor-final-outcomes="true"]')
+  await firstOutcomes.locator('summary').click()
+  await secondOutcomes.locator('summary').click()
+  const firstLink = firstCard.getByRole('link', { name: 'View related task evidence', exact: true })
+  const secondLink = secondCard.getByRole('link', { name: 'View related task evidence', exact: true })
+  await expect(firstLink).toBeVisible()
+  await expect(secondLink).toBeVisible()
+  expect(detailRequests).toEqual([])
+
+  const firstTargetId = (await firstLink.getAttribute('href'))?.slice(1)
+  const secondTargetId = (await secondLink.getAttribute('href'))?.slice(1)
+  expect(firstTargetId).toBeTruthy()
+  expect(secondTargetId).toBeTruthy()
+  expect(secondTargetId).not.toBe(firstTargetId)
+  await firstLink.focus()
+  let secondLinkReached = false
+  for (let tabCount = 0; tabCount < 32; tabCount += 1) {
+    if (await secondLink.evaluate(element => element === document.activeElement)) {
+      secondLinkReached = true
+      break
+    }
+    await page.keyboard.press('Tab')
+  }
+  expect(secondLinkReached).toBe(true)
+  await page.keyboard.press('Enter')
+
+  const secondSourceSection = page.locator(`[id="${secondTargetId}"][data-agent-related-task-sources="true"]`)
+  await expect.poll(() => page.evaluate(() => window.location.hash)).toBe(`#${secondTargetId}`)
+  await expect(secondSourceSection).toBeFocused()
+  await expect(firstCard.locator('[data-agent-related-task-sources="true"]')).not.toBeFocused()
+  expect(detailRequests).toEqual([])
+
+  await page.keyboard.press('Tab')
+  const secondDisclosure = secondSourceSection.getByRole('button').first()
+  await expect(secondDisclosure).toBeFocused()
+  await expect(firstCard.locator('[data-agent-related-task-sources="true"] button').first()).not.toBeFocused()
+  expect(detailRequests).toEqual([])
+
+  await page.keyboard.press('Enter')
+  await expect(secondDisclosure).toHaveAttribute('aria-expanded', 'true')
+  await expect.poll(() => detailRequests.length).toBe(1)
+  expect(detailRequests).toEqual([{ method: 'GET', sessionId, finalItemId: secondFinalId, sourceKey: secondSourceKey }])
+  await expect(secondSourceSection.locator('[data-task-graph-source-detail="true"]'))
+    .toContainText('Synthetic source detail for browser navigation.')
+  await expect(firstCard.locator('[data-task-graph-source-detail="true"]')).toHaveCount(0)
   expect(fixture.forbiddenApiRequests).toEqual([])
   expect(fixture.externalRequests).toEqual([])
 })

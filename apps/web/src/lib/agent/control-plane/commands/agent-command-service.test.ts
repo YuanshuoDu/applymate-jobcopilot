@@ -1206,6 +1206,23 @@ describe("AgentCommandService", () => {
     } })
   })
 
+  it("uses only the persisted report score floor when retry callers carry an extra floor", async () => {
+    const base = { goal: "Retry the Objective", content: [...content], intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT }
+    const absent = makeDb({ retryTarget: retryTarget("failed", base, "user", "canonical_task_graph") })
+    const absentCommand = { ...retryCommand("retry_floor_absent"), reportScoreFloor: 8 }
+    await new AgentCommandService(absent.db).retry(absentCommand)
+    const absentInput = absent.state.active?.input as Row | undefined
+    expect(absentInput).toBeDefined()
+    expect(Object.hasOwn(absentInput!, "reportScoreFloor")).toBe(false)
+
+    for (const persistedFloor of [0, 6]) {
+      const fake = makeDb({ retryTarget: retryTarget("failed", { ...base, reportScoreFloor: persistedFloor }, "user", "canonical_task_graph") })
+      const command = { ...retryCommand(`retry_floor_${persistedFloor}`), reportScoreFloor: persistedFloor === 0 ? 9 : 0 }
+      await new AgentCommandService(fake.db).retry(command)
+      expect((fake.state.active?.input as Row | undefined)?.reportScoreFloor).toBe(persistedFloor)
+    }
+  })
+
   it("retries location verification requirements when the capability gate is enabled", async () => {
     vi.stubEnv("AGENT_OBJECTIVE_LOCATION_VERIFICATION_ENABLED", "1")
     const verificationRequirements = {

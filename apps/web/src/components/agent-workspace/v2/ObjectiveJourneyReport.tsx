@@ -11,6 +11,8 @@ import {
 import type { Lang } from '@/lib/i18n'
 import { objectiveJourneySkillComparisonKey, ObjectiveJourneySkillComparison } from './ObjectiveJourneySkillComparison'
 
+import { ObjectiveSlotArtifact } from './ObjectiveSlotArtifact'
+
 type ExpectedCounts = Report['sourceCounts']
 type ExpectedSlot = Readonly<{ ordinal: number; tailoringStatus: Report['slots'][number]['tailoringStatus'] }>
 
@@ -76,6 +78,9 @@ export function ObjectiveJourneyReport({ sessionId, finalItemId, graphRevision, 
           </dl>
           {slot.retirementReason && <p style={statusStyle}>{copy.retirement}: {copy.retirementReason[slot.retirementReason]}</p>}
           {hint && <p role="note" style={statusStyle}>{hint}</p>}
+          {slot.job && <ObjectiveSlotArtifact key={objectiveSlotArtifactKey(sessionId, finalItemId, graphRevision, slot.ordinal, slot.job)}
+            sessionId={sessionId} finalItemId={finalItemId} graphRevision={graphRevision} slotOrdinal={slot.ordinal}
+            ready={slot.tailoringStatus === 'ready'} ownedLabel={`${slot.job.company} — ${slot.job.role}`} lang={lang} />}
           {slot.submissionEvidence && <div data-objective-submission-evidence="verified" style={evidenceStyle}>
             <span>{copy.confirmedSubmission}</span>
             <button type="button" onClick={() => openFillEvidence(slot.ordinal, slot.submissionEvidence!.finalItemId)}>
@@ -166,6 +171,10 @@ function submittedSummary(report: Report, copy: typeof en): string {
   return `${confirmed}${unknown ? copy.outcomeUnavailableSuffix : ''}`
 }
 
+function objectiveSlotArtifactKey(sessionId: string, finalItemId: string, graphRevision: number, ordinal: number, job: { company: string; role: string }): string {
+  return JSON.stringify([sessionId, finalItemId, graphRevision, ordinal, job.company, job.role])
+}
+
 function safeId(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 && value.length <= 256 && value.trim() === value
     && !/[\u0000-\u001f\u007f]/u.test(value)
@@ -184,7 +193,7 @@ const en = {
   confirmedSubmission: 'Submission confirmed with verified fill evidence.', viewFillEvidence: 'View fill evidence',
   evidenceNotVisible: 'The submission is confirmed, but its fill record is not visible in the current transcript.',
   overview: 'Journey totals', shortlisted: 'Shortlisted', ready: 'Ready', submitted: 'Site-confirmed', unresolved: 'Unresolved',
-  scoreFloor: 'Analyst-reported score floor', floorNotRequested: 'Not requested', floorUnavailable: 'Unavailable', qualifyingJobs: 'qualifying jobs',
+  scoreFloor: 'Report score threshold', floorNotRequested: 'Not requested', floorUnavailable: 'Unavailable', qualifyingJobs: 'qualifying jobs',
   requirements: 'Verified Job requirement evidence', requirementUnavailable: 'Unavailable',
   requirementSummary: (verified: number, checked: number, coverage: 'complete' | 'partial') =>
     `${verified} verified of ${checked} checked ready Jobs (${coverage} coverage)`,
@@ -208,7 +217,7 @@ const zh = {
   confirmedSubmission: '已通过验证确认提交。', viewFillEvidence: '查看填写记录',
   evidenceNotVisible: '已确认提交，但当前对话记录中没有显示填写记录。',
   overview: '申请进度', shortlisted: '已列入清单', ready: '已就绪', submitted: '网站已确认', unresolved: '待确认',
-  scoreFloor: '分析师报告的评分下限', floorNotRequested: '未请求', floorUnavailable: '不可用', qualifyingJobs: '个符合条件的职位',
+  scoreFloor: '报告评分门槛', floorNotRequested: '未请求', floorUnavailable: '不可用', qualifyingJobs: '个符合条件的职位',
   requirements: '已验证的职位要求证据', requirementUnavailable: '不可用',
   requirementSummary: (verified: number, checked: number, coverage: 'complete' | 'partial') =>
     `${checked} 个已检查的就绪职位中，${verified} 个职位的要求证据已验证（${coverage === 'complete' ? '完整覆盖' : '部分覆盖'}）`,

@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { PrismaClient } from "@prisma/client"
 import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, schemaVersion } from "@jobcopilot/agent-protocol"
 import type { ObjectiveStartCommand } from "./types"
@@ -52,6 +52,8 @@ beforeEach(() => {
   ledgerMocks.lookup.mockClear()
   ledgerMocks.record.mockClear()
 })
+
+afterEach(() => vi.unstubAllEnvs())
 
 function unsafeCommand(overrides: Readonly<Record<string, unknown>>): ObjectiveStartCommand {
   return { ...command("Find Dublin roles"), ...overrides } as unknown as ObjectiveStartCommand
@@ -231,6 +233,7 @@ describe("ObjectiveStartCommandService validation", () => {
     const acceptInputFacts = vi.spyOn(transaction, "acceptInputFacts").mockResolvedValue({
       inputId: "input_report_floor", turnId: "turn_report_floor", sequence: "1",
     })
+    vi.stubEnv("AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED", "true")
     try {
       await new ObjectiveStartCommandService(db).start(unsafeCommand({
         ...command("Find Dublin roles"), reportScoreFloor: 0,
@@ -238,6 +241,43 @@ describe("ObjectiveStartCommandService validation", () => {
       expect(createRootTurn.mock.calls[0]?.[1]).toMatchObject({ reportScoreFloor: 0 })
       expect(createRootTurn.mock.calls[0]?.[6]).toBeUndefined()
     } finally {
+      createRootTurn.mockRestore()
+      acceptInputFacts.mockRestore()
+    }
+  })
+
+  it("replays an admitted floor after the write gate closes and rejects a fresh floor request", async () => {
+    const tx = {
+      $queryRaw: vi.fn().mockResolvedValue([{ id: "session_1", status: "running" }]),
+      agentInput: { findFirst: vi.fn().mockResolvedValue(null) },
+      agentTurn: { create: vi.fn().mockResolvedValue({ id: "turn_score_floor" }), findFirst: vi.fn().mockResolvedValue(null) },
+      agentOutbox: { create: vi.fn().mockResolvedValue({}) },
+      agentEvent: { findFirst: vi.fn().mockResolvedValue(null) },
+    }
+    const db = { $transaction: (work: (value: unknown) => Promise<unknown>) => work(tx) } as unknown as PrismaClient
+    const createRootTurn = vi.spyOn(transaction, "createRootTurn").mockResolvedValue({
+      id: "turn_score_floor", source: "user", status: "queued", revision: 0,
+    })
+    const acceptInputFacts = vi.spyOn(transaction, "acceptInputFacts").mockResolvedValue({
+      inputId: "input_score_floor", turnId: "turn_score_floor", sequence: "1",
+    })
+    const service = new ObjectiveStartCommandService(db)
+    const accepted = unsafeCommand({ ...command("Find Dublin roles"), reportScoreFloor: 8 })
+    vi.stubEnv("AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED", "true")
+    try {
+      const original = await service.start(accepted)
+      expect(original.disposition).toBe("started")
+      vi.stubEnv("AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED", "false")
+      await expect(service.start(accepted)).resolves.toMatchObject({
+        inputId: original.inputId, turnId: original.turnId, disposition: "duplicate",
+      })
+      await expect(service.start(unsafeCommand({ ...accepted, clientMessageId: "start_new_floor" })))
+        .rejects.toMatchObject({ code: "invalid_command", status: 422 })
+      expect(createRootTurn).toHaveBeenCalledOnce()
+      expect(acceptInputFacts).toHaveBeenCalledOnce()
+      expect(ledgerMocks.record).toHaveBeenCalledOnce()
+    } finally {
+      vi.unstubAllEnvs()
       createRootTurn.mockRestore()
       acceptInputFacts.mockRestore()
     }

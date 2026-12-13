@@ -37,6 +37,8 @@ import { protocolScope, type ApprovalScopeInput } from "@/lib/agent/approval/typ
 import { parseFinalTaskGraphSourceManifest } from "@/lib/agent/session/final-task-graph-source-manifest"
 import { parseObjectiveJobEvidence } from "@/lib/agent/session/objective-job-evidence-contract"
 import { parseObjectiveSourceToolReceiptEvidence } from "@/lib/agent/session/objective-source-tool-receipts-contract"
+import { parseObjectiveSlotArtifactResponse } from "@/components/agent-workspace/v2/ObjectiveSlotArtifact"
+import { parseObjectiveSlotReviewerReceiptResponse } from "@/lib/agent/session/objective-slot-reviewer-receipt-contract"
 import type { ApplicationPackage, PipelineCtx } from "@/lib/agent/types"
 import type { ObjectiveWaveHandoffProof, ObjectiveWaveSubmissionSlot } from "./application-task-full-loop.objective-wave-submission"
 
@@ -1834,7 +1836,7 @@ type SelectedJobFullLoopPhase = "cleanup_started" | "cleanup_completed" | "setup
   | "objective_wave_set_issued" | "objective_wave_stale_retired"
   | "objective_wave_five_decided" | "objective_wave_report_verified" | "objective_wave_first_handoff"
   | "objective_wave_skill_comparison_verified" | "objective_wave_job_evidence_verified"
-  | "objective_wave_tool_receipts_verified" | "objective_wave_completed"
+  | "objective_wave_tool_receipts_verified" | "objective_wave_artifact_receipts_verified" | "objective_wave_completed"
   | "fill_form_wait_started" | "fill_form_filled" | "final_checks_started" | "final_checks_completed"
 
 function selectedJobFullLoopPhase(phase: SelectedJobFullLoopPhase): void {
@@ -3498,6 +3500,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     reviewedSessionIds.push(sessionId)
     reviewedSessionOwners.set(sessionId, userId)
     let sourceWorker: Child | undefined
+    const priorReportScoreFloorWrite = process.env.AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED
     try {
       const user = await testDb.user.create({ data: { id: userId, email: `${userId}@example.test`,
         name: "Synthetic Score Floor Candidate", plan: "pro", phone: "+353000000000", location: "Dublin",
@@ -3539,6 +3542,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       await stopFixture(worker)
       worker = undefined
       const { POST: startObjective } = await import("@/app/api/agent/sessions/[id]/start-objective/route")
+      process.env.AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED = "true"
       const response = await startObjective(apiRequest(`/api/agent/sessions/${sessionId}/start-objective`, token, "POST", {
         schemaVersion, clientMessageId: startKey, objective, content: [{ type: "text", text: objective }],
         verificationRequirements: requirements, reportScoreFloor: 9,
@@ -3583,6 +3587,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         [1, "ready"], [2, "ready"], [3, "rejected"], [4, "ready"],
         [5, "ready"], [6, "ready"], [7, "ready"], [8, "rejected"],
       ])
+      delete process.env.AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED
+      expect(process.env.AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED).toBeUndefined()
       const reportResponse = await getObjectiveJourneyReport(sessionId, finalItemId, token)
       expect(reportResponse.status).toBe(200)
       const report = jsonRecord((await jsonResponse(reportResponse)).report)
@@ -3641,6 +3647,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       expect(foreignReport.status).toBe(404)
       selectedJobFullLoopPhase("objective_score_floor_nine_verified")
     } finally {
+      if (priorReportScoreFloorWrite === undefined) delete process.env.AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED
+      else process.env.AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED = priorReportScoreFloorWrite
       if (sourceWorker && worker === sourceWorker && !exited(sourceWorker)) {
         await stopFixture(sourceWorker)
         worker = undefined
@@ -4567,6 +4575,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     let receiptReplayScoutTaskId: string | undefined
     let receiptReplaySizeBytes: number | undefined
     let gate: ObjectiveFillWaveGate | undefined
+    const priorReportScoreFloorWrite = process.env.AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED
     try {
       const waveUser = await testDb.user.create({ data: { id: userId, email: `${userId}@example.test`,
         name: "Synthetic Objective Wave Candidate", plan: "pro", phone: "+353000000000", location: "Dublin",
@@ -4625,6 +4634,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       const { POST: startObjective } = await import("@/app/api/agent/sessions/[id]/start-objective/route")
       await stopFixture(worker)
       worker = undefined
+      process.env.AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED = "true"
       const startResponse = await startObjective(apiRequest(`/api/agent/sessions/${sessionId}/start-objective`, token, "POST", {
         schemaVersion, clientMessageId: startKey, objective, content: [{ type: "text", text: objective }],
         verificationRequirements: requirements, reportScoreFloor: 8,
@@ -4730,7 +4740,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       const taskById = new Map(sourceTasks.map(task => [task.id, task] as const))
       const candidates: Array<{ ordinal: number; jobId: string; resumeId: string; routeOrdinal: number;
         writerTaskId: string; reviewerTaskId: string; artifactRef: { artifactId: string; version: number; contentHash: string; sourceDigest: string };
-        expectedCoverLetterSha256: string; corrected: boolean }> = []
+        expectedReviewHash: string; expectedCoverLetterSha256: string; corrected: boolean }> = []
       for (const ordinal of selectedOrdinals) {
         const slot = marker.slots.find(value => value.slotId === `tailor-${ordinal}`)
         if (!slot || (ordinal === 2 || ordinal === 6) !== Boolean(slot.correction)) throw new Error("Objective wave correction shape is invalid")
@@ -4745,6 +4755,10 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         const writerResult = await reviewedSourceStructuredResult(writer.status, writer.result, "writer")
         const reviewerResult = await reviewedSourceStructuredResult(reviewer.status, reviewer.result, "reviewer")
         expect(reviewerResult.reviewStatus).toBe("passed")
+        const expectedReviewHash = jsonString(reviewerResult, "reviewHash")
+        if (!expectedReviewHash || !/^sha256:[a-f0-9]{64}$/.test(expectedReviewHash)) {
+          throw new Error("Objective wave persisted Reviewer result is incomplete")
+        }
         const ref = jsonRecord(writerResult.artifactRef), jobId = jsonString(jsonRecord(writer.context)?.selectedJobPreparation, "jobId")
         const resumeId = jobId ? adaptedResumeByJob.get(jobId) : undefined
         if (!ref || !jobId || !resumeId || !Number.isSafeInteger(ref.version)
@@ -4765,7 +4779,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         if (typeof artifact.content !== "string") throw new Error("Objective wave approved artifact has no exact letter text")
         expect(artifact).toMatchObject({ contentHash: ref.contentHash, sourceDigest: ref.sourceDigest })
         expect(review.status).toBe("passed")
-        candidates.push({ ordinal, jobId, resumeId, routeOrdinal, writerTaskId, reviewerTaskId,
+        candidates.push({ ordinal, jobId, resumeId, routeOrdinal, writerTaskId, reviewerTaskId, expectedReviewHash,
           artifactRef: { artifactId: ref.artifactId, version: Number(ref.version), contentHash: ref.contentHash, sourceDigest: ref.sourceDigest },
           expectedCoverLetterSha256: createHash("sha256").update(artifact.content).digest("hex"),
           corrected: Boolean(slot.correction) })
@@ -4808,6 +4822,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         requirementFixture.OBJECTIVE_WAVE_REQUIREMENT_QUOTE, requirementFixture.OBJECTIVE_WAVE_RUST_REQUIREMENT_QUOTE]
         .some(privateId => initialReportJson.includes(privateId))).toBe(false)
 
+      delete process.env.AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED
+      expect(process.env.AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED).toBeUndefined()
       if (sourceWorker && !exited(sourceWorker)) await stopFixture(sourceWorker)
       worker = spawnFixture("worker", userId, "objective_wave")
       await waitLine(worker, "WORKER_READY", 90_000)
@@ -6069,6 +6085,135 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       expect(await testDb.applicationTask.count({ where: { userId, sessionId } })).toBe(postWaveApplicationTaskCount)
       selectedJobFullLoopPhase("objective_wave_job_evidence_verified")
 
+      const verifyObjectiveArtifactReceipts = async () => {
+        const { GET: getObjectiveSlotArtifact } = await import(
+          "@/app/api/agent/sessions/[id]/final-items/[itemId]/objective-report/slots/[ordinal]/artifact/route")
+        const { GET: getObjectiveSlotReviewerReceipt } = await import(
+          "@/app/api/agent/sessions/[id]/final-items/[itemId]/objective-report/slots/[ordinal]/artifact/reviewer-receipt/route")
+        const readObjectiveSlotArtifact = (bearer: string, ordinal: number, revision: number) =>
+          getObjectiveSlotArtifact(apiRequest(
+            `/api/agent/sessions/${sessionId}/final-items/${finalItemId}/objective-report/slots/${ordinal}/artifact?graphRevision=${revision}`,
+            bearer, "GET"), { params: Promise.resolve({ id: sessionId, itemId: finalItemId, ordinal: String(ordinal) }) })
+        const readObjectiveSlotReviewerReceipt = (bearer: string, ordinal: number, revision: number) =>
+          getObjectiveSlotReviewerReceipt(apiRequest(
+            `/api/agent/sessions/${sessionId}/final-items/${finalItemId}/objective-report/slots/${ordinal}/artifact/reviewer-receipt?graphRevision=${revision}`,
+            bearer, "GET"), { params: Promise.resolve({ id: sessionId, itemId: finalItemId, ordinal: String(ordinal) }) })
+        const artifactOrdinals = [1, 2] as const
+        const artifactBaselineStats = await requestFixtureStats()
+        const artifactRefs = new Map<number, ReturnType<typeof parseObjectiveSlotArtifactResponse>>()
+        const reviewerReceipts = new Map<number, ReturnType<typeof parseObjectiveSlotReviewerReceiptResponse>>()
+        for (const ordinal of artifactOrdinals) {
+          const reportSlot = completedReportSlots[ordinal - 1], candidate = currentByOrdinal.get(ordinal)
+          expect(Boolean(reportSlot && reportSlot.ordinal === ordinal && reportSlot.tailoringStatus === "ready" && candidate)).toBe(true)
+          const [artifactResponse, reviewerResponse] = await Promise.all([
+            readObjectiveSlotArtifact(postWaveOwnerToken, ordinal, graphRow.revision),
+            readObjectiveSlotReviewerReceipt(postWaveOwnerToken, ordinal, graphRow.revision),
+          ])
+          expect(artifactResponse.status).toBe(200)
+          expect(reviewerResponse.status).toBe(200)
+          expect(artifactResponse.headers.get("Cache-Control")).toBe("private, no-store, max-age=0")
+          expect(reviewerResponse.headers.get("Cache-Control")).toBe("private, no-store, max-age=0")
+          const artifactEnvelope = await jsonResponse(artifactResponse), reviewerEnvelope = await jsonResponse(reviewerResponse)
+          expect(Object.keys(artifactEnvelope)).toEqual(["artifactEvidence"])
+          expect(Object.keys(reviewerEnvelope)).toEqual(["reviewerReceipt"])
+          const rawReviewerReceipt = jsonRecord(reviewerEnvelope.reviewerReceipt)
+          expect(Boolean(rawReviewerReceipt && Object.keys(rawReviewerReceipt).sort().join(",") ===
+            "artifactVersion,graphRevision,outcome,receiptKey,schemaVersion,slotOrdinal"
+            && typeof rawReviewerReceipt.receiptKey === "string" && /^review-[a-f0-9]{64}$/.test(rawReviewerReceipt.receiptKey))).toBe(true)
+          const artifactRef = parseObjectiveSlotArtifactResponse(artifactEnvelope, { graphRevision: graphRow.revision, slotOrdinal: ordinal })
+          const reviewerReceipt = parseObjectiveSlotReviewerReceiptResponse(reviewerEnvelope, { graphRevision: graphRow.revision, slotOrdinal: ordinal })
+          expect(Boolean(artifactRef && candidate && artifactRef.artifactId === candidate.artifactRef.artifactId
+            && artifactRef.version === candidate.artifactRef.version && artifactRef.contentHash === candidate.artifactRef.contentHash
+            && artifactRef.sourceDigest === candidate.artifactRef.sourceDigest)).toBe(true)
+          expect(Boolean(reviewerReceipt && artifactRef && reviewerReceipt.artifactVersion === artifactRef.version
+            && reviewerReceipt.outcome === "passed")).toBe(true)
+          if (!artifactRef || !reviewerReceipt || !candidate) throw new Error("Objective artifact or Reviewer receipt evidence is unavailable")
+          const persistedVersions = await testDb.agentArtifactVersion.findMany({ where: {
+            userId, sessionId, jobId: candidate.jobId, taskId: candidate.writerTaskId,
+            artifactId: artifactRef.artifactId, version: artifactRef.version,
+          }, take: 2, select: { id: true, userId: true, sessionId: true, jobId: true, taskId: true,
+            artifactId: true, version: true, contentHash: true, sourceDigest: true } })
+          const version = persistedVersions.length === 1 ? persistedVersions[0] : null
+          const persistedReviews = version ? await testDb.agentArtifactReview.findMany({ where: {
+            artifactVersionId: version.id, userId, sessionId, jobId: candidate.jobId, taskId: candidate.reviewerTaskId,
+            artifactId: artifactRef.artifactId, version: artifactRef.version, contentHash: artifactRef.contentHash,
+            sourceDigest: artifactRef.sourceDigest, currentSourceDigest: artifactRef.sourceDigest,
+            status: "passed", reviewHash: candidate.expectedReviewHash,
+          }, take: 2, select: { artifactVersionId: true, userId: true, sessionId: true, jobId: true, taskId: true,
+            artifactId: true, version: true, contentHash: true, sourceDigest: true, currentSourceDigest: true,
+            status: true, reviewHash: true, toolCallId: true } }) : []
+          const review = persistedReviews.length === 1 ? persistedReviews[0] : null
+          const exactPersistedPair = Boolean(version && review
+            && version.userId === userId && version.sessionId === sessionId && version.jobId === candidate.jobId
+            && version.taskId === candidate.writerTaskId && version.artifactId === artifactRef.artifactId
+            && version.version === artifactRef.version && version.contentHash === artifactRef.contentHash
+            && version.sourceDigest === artifactRef.sourceDigest
+            && review.artifactVersionId === version.id && review.userId === userId && review.sessionId === sessionId
+            && review.jobId === candidate.jobId && review.taskId === candidate.reviewerTaskId
+            && review.artifactId === artifactRef.artifactId && review.version === artifactRef.version
+            && review.contentHash === artifactRef.contentHash && review.sourceDigest === artifactRef.sourceDigest
+            && review.currentSourceDigest === artifactRef.sourceDigest && review.status === "passed"
+            && review.reviewHash === candidate.expectedReviewHash && typeof review.toolCallId === "string"
+            && review.toolCallId.length > 0)
+          const expectedReceiptKey = exactPersistedPair && version && review ? `review-${createHash("sha256").update(JSON.stringify([
+            "agent-harness.v2.objective-slot-reviewer-receipt", userId, sessionId, finalItemId, sourceTurnId,
+            sourceRootTaskId, graphRow.revision, ordinal, candidate.jobId, candidate.writerTaskId,
+            candidate.reviewerTaskId, version.id, artifactRef.artifactId, artifactRef.version,
+            artifactRef.contentHash, artifactRef.sourceDigest, review.artifactVersionId, review.toolCallId,
+            review.status, review.reviewHash,
+          ])).digest("hex")}` : null
+          expect(Boolean(exactPersistedPair && expectedReceiptKey
+            && reviewerReceipt.receiptKey === expectedReceiptKey)).toBe(true)
+          artifactRefs.set(ordinal, artifactRef)
+          reviewerReceipts.set(ordinal, reviewerReceipt)
+          const serialized = JSON.stringify({ artifactEvidence: artifactEnvelope.artifactEvidence, reviewerReceipt: reviewerEnvelope.reviewerReceipt })
+          expect([objectiveCorrectedCoverLetter, reviewedCoverLetter, sourceTurnId, sourceRootTaskId, graphRow.id,
+            ...sourceTaskIds, ...jobIds].some(value => serialized.includes(value))).toBe(false)
+        }
+        expect(Boolean(currentByOrdinal.get(1)?.corrected === false && artifactRefs.get(1)?.version === currentByOrdinal.get(1)?.artifactRef.version)).toBe(true)
+        expect(Boolean(currentByOrdinal.get(2)?.corrected === true && artifactRefs.get(2)?.version === currentByOrdinal.get(2)?.artifactRef.version
+          && reviewerReceipts.get(2)?.artifactVersion === artifactRefs.get(2)?.version)).toBe(true)
+        expect(Boolean(currentByOrdinal.get(1)?.jobId && currentByOrdinal.get(2)?.jobId
+          && currentByOrdinal.get(1)?.jobId !== currentByOrdinal.get(2)?.jobId)).toBe(true)
+        expect(Boolean(reviewerReceipts.get(1)?.slotOrdinal === 1 && reviewerReceipts.get(2)?.slotOrdinal === 2
+          && reviewerReceipts.get(1)?.receiptKey !== reviewerReceipts.get(2)?.receiptKey)).toBe(true)
+        for (const ordinal of artifactOrdinals) {
+          const [artifactResponse, reviewerResponse] = await Promise.all([
+            readObjectiveSlotArtifact(postWaveOwnerToken, ordinal, graphRow.revision),
+            readObjectiveSlotReviewerReceipt(postWaveOwnerToken, ordinal, graphRow.revision),
+          ])
+          const repeatedArtifact = parseObjectiveSlotArtifactResponse(await jsonResponse(artifactResponse), {
+            graphRevision: graphRow.revision, slotOrdinal: ordinal })
+          const repeatedReviewer = parseObjectiveSlotReviewerReceiptResponse(await jsonResponse(reviewerResponse), {
+            graphRevision: graphRow.revision, slotOrdinal: ordinal })
+          expect(Boolean(repeatedArtifact && artifactRefs.get(ordinal)
+            && JSON.stringify(repeatedArtifact) === JSON.stringify(artifactRefs.get(ordinal)))).toBe(true)
+          expect(Boolean(repeatedReviewer && reviewerReceipts.get(ordinal)
+            && repeatedReviewer.receiptKey === reviewerReceipts.get(ordinal)?.receiptKey)).toBe(true)
+          const foreignArtifact = await readObjectiveSlotArtifact(postWaveForeignToken, ordinal, graphRow.revision)
+          const foreignReviewer = await readObjectiveSlotReviewerReceipt(postWaveForeignToken, ordinal, graphRow.revision)
+          const staleArtifact = await readObjectiveSlotArtifact(postWaveOwnerToken, ordinal, graphRow.revision + 1)
+          const staleReviewer = await readObjectiveSlotReviewerReceipt(postWaveOwnerToken, ordinal, graphRow.revision + 1)
+          expect(foreignArtifact.status).toBe(404)
+          expect(foreignReviewer.status).toBe(404)
+          expect(staleArtifact.status).toBe(404)
+          expect(staleReviewer.status).toBe(404)
+          expect(Object.hasOwn(await jsonResponse(foreignArtifact), "artifactEvidence")).toBe(false)
+          expect(Object.hasOwn(await jsonResponse(foreignReviewer), "reviewerReceipt")).toBe(false)
+          expect(Object.hasOwn(await jsonResponse(staleArtifact), "artifactEvidence")).toBe(false)
+          expect(Object.hasOwn(await jsonResponse(staleReviewer), "reviewerReceipt")).toBe(false)
+        }
+        const postArtifactStats = await requestFixtureStats()
+        expect(isDeepStrictEqual(postArtifactStats, artifactBaselineStats)).toBe(true)
+        expect(postArtifactStats.objectiveGetCounts).toEqual(artifactBaselineStats.objectiveGetCounts)
+        expect(postArtifactStats.objectiveSubmitReceipts).toEqual(artifactBaselineStats.objectiveSubmitReceipts)
+        expect(postArtifactStats.submitCount).toBe(artifactBaselineStats.submitCount)
+        expect(postArtifactStats.reviewedSubmitCount).toBe(artifactBaselineStats.reviewedSubmitCount)
+        expect(await testDb.agentTurn.count({ where: { userId, sessionId } })).toBe(postWaveSessionTurnCount)
+        expect(await testDb.applicationTask.count({ where: { userId, sessionId } })).toBe(postWaveApplicationTaskCount)
+      }
+
+
       const { GET: getObjectiveSourceToolReceipts } = await import(
         "@/app/api/agent/sessions/[id]/final-items/[itemId]/task-graph-sources/[sourceKey]/tool-receipts/route")
       const readSourceToolReceipts = (bearer: string, sourceKey: string, revision: number) =>
@@ -6135,7 +6280,11 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       expect(await testDb.agentTurn.count({ where: { userId, sessionId } })).toBe(postWaveSessionTurnCount)
       expect(await testDb.applicationTask.count({ where: { userId, sessionId } })).toBe(postWaveApplicationTaskCount)
       selectedJobFullLoopPhase("objective_wave_tool_receipts_verified")
+      await verifyObjectiveArtifactReceipts()
+      selectedJobFullLoopPhase("objective_wave_artifact_receipts_verified")
     } finally {
+      if (priorReportScoreFloorWrite === undefined) delete process.env.AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED
+      else process.env.AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED = priorReportScoreFloorWrite
       if (sourceWorker && worker !== sourceWorker && !exited(sourceWorker)) await stopFixture(sourceWorker)
       if (worker && !exited(worker)) await stopFixture(worker)
       worker = undefined
