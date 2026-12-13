@@ -1,11 +1,13 @@
 import { randomUUID } from "node:crypto"
 import { createRequire } from "node:module"
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest"
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest"
+import { Queue } from "bullmq"
+import { Redis } from "ioredis"
 import { Pool, type PoolClient } from "pg"
 import type { RepositoryJsonValue, TenantScope } from "@jobcopilot/agent-protocol"
 import type { ModelAdapter, ModelCapabilityProfile } from "@jobcopilot/agent-model"
 import { executionOwnerFence, type TurnExecutionOwnerFence } from "../execution-owner.js"
-import { createPgContextOwnerFence, StepContextBuilder } from "../context/step-context-builder.js"
+import { createPgContextOwnerFence, StepContextBuilder, type StepContext } from "../context/step-context-builder.js"
 import { createPgInputClaimStore } from "../context/input-claim-store.js"
 import { defaultSubagentPolicy, type PgSubagentPool, type SubagentPolicy } from "../subagents/types.js"
 import { PgSubagentTaskStore } from "../subagents/pg-store.js"
@@ -17,14 +19,26 @@ import { rootBudgetWaitCandidateStepId } from "../subagents/root-budget-wait-pro
 import { resolveRootBudgetWait } from "../subagents/root-budget-wait-resolver.js"
 import { createPgTaskGraphCommandPort } from "../subagents/pg-task-graph-command-port.js"
 import { TASK_GRAPH_TEMPLATES } from "../subagents/task-graph-template-definitions.js"
-import { taskGraphProposalKey } from "../subagents/task-graph-receipt-keys.js"
+import { taskGraphLifecycleKey, taskGraphProposalKey } from "../subagents/task-graph-receipt-keys.js"
+import { buildCognitiveAgendaStepReceipt } from "./cognitive-agenda-progress-delta.js"
+import { buildCognitiveActionAgenda } from "./cognitive-action-agenda.js"
+import { COGNITIVE_AGENDA_EVENT_TYPE, cognitiveAgendaReceiptIdempotencyKey } from "./cognitive-agenda-receipt.js"
+import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION } from "../planning/task-graph-verification-contract.js"
 import { reconcilePendingSessionControls } from "../session-control/pause-recovery.js"
-import { claimTurnLease, releaseTurnLease, type TurnLease } from "./lease.js"
+import { claimTurnLease, releaseTurnLease, type TurnJobPayload, type TurnLease } from "./lease.js"
 import { createPgTurnEngineStore } from "./turn-engine-store.js"
+import { runAdmittedModelStep } from "./admitted-model-step.js"
+import { replayRootBudgetCandidateStart } from "./turn-execution-root-budget-wait.js"
+import { TurnExecutionEventWriter } from "./turn-execution-events.js"
+import type { TurnExecutionOptions, TurnExecutionStore } from "./turn-execution-types.js"
 import { buildModelRequest } from "./turn-engine-messages.js"
+import { toRepositoryJson } from "./turn-engine-types.js"
 import { ROOT_CHILD_STEP_BUDGET_ENABLED_ENV } from "./turn-engine-root-step-reservations.js"
+import { dispatchPendingTurnOutbox, TURN_DISPATCH_TOPIC, turnJobId } from "./recovery-scanner.js"
+import { RUNNABLE_SESSION } from "../session-gate.js"
 
 const DATABASE_NAME = "applymate_agent_brain_ci"
+const RUN_REDIS_INTEGRATION = process.env.RUN_AGENT_TURN_REDIS_INTEGRATION === "1"
 // Invoke the production resolver transaction directly; this does not exercise bootstrap scanner wiring.
 const PROFILE: ModelCapabilityProfile = {
   provider: "fixture", model: "fixture-model", nativeTools: false, structuredOutput: false, streaming: true,
@@ -34,6 +48,7 @@ const PROFILE: ModelCapabilityProfile = {
 }
 const MODEL_SNAPSHOT: RepositoryJsonValue = { provider: PROFILE.provider, model: PROFILE.model }
 const BUDGET_SNAPSHOT: RepositoryJsonValue = { limits: { maxSteps: 4 } }
+const ROOT_BUDGET_WAIT_CHILD_NODE_KEY = "wait-target"
 const webRequire = createRequire(new URL("../../../../web/package.json", import.meta.url))
 const previousBudgetFlag = process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV]
 
@@ -52,6 +67,10 @@ type Fixture = {
   rootStepId: string; childTaskId: string; childOwnerId: string; waitId: string
   policy: SubagentPolicy; taskStore: PgSubagentTaskStore
 }
+type BoundRootBudgetCandidate = Readonly<{
+  binding: Awaited<ReturnType<NonNullable<ReturnType<typeof createPgTurnEngineStore>["bindRootBudgetWakeCandidate"]>>>
+  context: StepContext
+}>
 type SessionRowBarrier = { client: PoolClient; pid: number; released: boolean }
 
 function disposableDatabaseUrl(): string | null {
@@ -68,8 +87,26 @@ function disposableDatabaseUrl(): string | null {
   return value
 }
 
+function dedicatedRedisUrl(): string | null {
+  if (!RUN_REDIS_INTEGRATION) return null
+  if (process.env.AGENT_TURN_REDIS_TEST_DISPOSABLE !== "true") {
+    throw new Error("Root budget Wait dispatch acceptance requires an explicitly disposable Redis service")
+  }
+  const value = process.env.AGENT_TURN_REDIS_TEST_URL
+  if (!value) throw new Error("AGENT_TURN_REDIS_TEST_URL is required when the Redis integration gate is enabled")
+  const url = new URL(value)
+  if (url.protocol !== "redis:" || !["127.0.0.1", "localhost", "::1"].includes(url.hostname)
+    || url.port !== "6379" || url.pathname !== "/15" || url.username !== "" || url.password !== ""
+    || url.search !== "" || url.hash !== "") {
+    throw new Error("Root budget Wait dispatch acceptance accepts only a disposable loopback Redis DB 15 URL")
+  }
+  return value
+}
+
 const databaseUrl = disposableDatabaseUrl()
+const redisUrl = dedicatedRedisUrl()
 const describePg = databaseUrl ? describe : describe.skip
+const itWithRedis = redisUrl ? it : it.skip
 let pool: Pool | undefined
 let fixture: Fixture | undefined
 
@@ -92,7 +129,7 @@ describePg("Root budget Wait production transactions on disposable PostgreSQL", 
     fixture = undefined
   })
 
-  it("pause wins the Session row-lock queue, defers dispatch, and duplicate resume dispatches once", async () => {
+  itWithRedis("pause wins the Session row-lock queue, defers dispatch, and duplicate resume dispatches once", async () => {
     fixture = await createWaitFixture(pool!)
     await finishChild(pool!, fixture)
     const pauseApplicationName = namedApplication(fixture.suffix, "pause")
@@ -101,6 +138,10 @@ describePg("Root budget Wait production transactions on disposable PostgreSQL", 
     const resolverPool = createNamedPool(databaseUrl!, resolverApplicationName)
     let barrier: SessionRowBarrier | undefined
     let barrierReleased = false
+    let dispatchRedis: Redis | undefined
+    let dispatchQueue: Queue<TurnJobPayload> | undefined
+    let dispatchJobId: string | undefined
+    let turnQueueMocked = false
     const pending: Promise<unknown>[] = []
     try {
       barrier = await holdSessionRow(pool!, fixture)
@@ -108,18 +149,28 @@ describePg("Root budget Wait production transactions on disposable PostgreSQL", 
       const pause = web.controls.control({ sessionId: fixture.sessionId, userId: fixture.userId,
         clientMessageId: `pause-${fixture.suffix}`, action: "pause", expectedTurnId: fixture.turnId, expectedRevision: revision })
       pending.push(pause)
-      const pausePid = await waitForRowLockWaiter(pool!, pauseApplicationName, [barrier.pid])
-      const resolve = resolveRootBudgetWait({ pool: resolverPool, userId: fixture.userId, sessionId: fixture.sessionId,
-        waitId: fixture.waitId, now: new Date() })
+      const pauseWaiterPid = await waitForRowLockWaiter(pool!, pauseApplicationName, [barrier.pid])
+      const resolverState: ResolverDiagnostic = { state: "pending", errorCode: "none" }
+      const resolve = trackRootBudgetWaitResolution({ pool: resolverPool, userId: fixture.userId, sessionId: fixture.sessionId,
+        waitId: fixture.waitId, now: new Date() }, resolverState)
       pending.push(resolve)
-      await waitForRowLockWaiter(pool!, resolverApplicationName, [barrier.pid, pausePid])
+      // PostgreSQL queues the later same-row request behind the earlier waiter; keep that chain anchored on the barrier.
+      await waitForRowLockWaiter(pool!, resolverApplicationName, [pauseWaiterPid], resolverState)
+      expect((await waitForRowLockWaiter(pool!, pauseApplicationName, [barrier.pid])) === pauseWaiterPid).toBe(true)
       await releaseSessionRow(barrier)
       barrierReleased = true
       await expect(pause).resolves.toMatchObject({ status: "pausing", disposition: "requested" })
       await expect(resolve).resolves.toMatchObject({ waitId: fixture.waitId, status: "ready", dispatched: false })
       expect(await readWaitStatus(pool!, fixture)).toBe("ready")
       expect(await turnDispatchCount(pool!, fixture)).toBe(0)
-      expect((await reconcilePendingSessionControls(pool!)).reconciled).toBe(1)
+      const agendaEventId = await readRootAgendaEventId(pool!, fixture)
+      const modelStartedEventId = await appendPauseModelEvent(pool!, fixture, "model.started", agendaEventId)
+      expect(await reconcilePendingSessionControls(pool!)).toMatchObject({ scanned: 1, reconciled: 1, failed: 0 })
+      expect(await readSessionStatus(pool!, fixture.sessionId)).toBe("pausing")
+      expect(await pauseBlockedCallCount(pool!, fixture)).toBe(1)
+
+      await appendPauseModelEvent(pool!, fixture, "model.completed", modelStartedEventId)
+      expect(await reconcilePendingSessionControls(pool!)).toMatchObject({ scanned: 1, reconciled: 1, failed: 0 })
       expect(await readSessionStatus(pool!, fixture.sessionId)).toBe("paused")
 
       const resumeRevision = await readTurnRevision(pool!, fixture.turnId)
@@ -139,24 +190,60 @@ describePg("Root budget Wait production transactions on disposable PostgreSQL", 
       expect(postResumeRepeat).toMatchObject({ waitId: fixture.waitId, status: "ready", dispatched: false })
       expect(await turnDispatchCount(pool!, fixture)).toBe(1)
 
+      const dispatchRows = await readTurnDispatchRows(pool!, fixture)
+      expect(dispatchRows).toHaveLength(1)
+      const dispatchRow = dispatchRows[0]!
+      expect(dispatchRow).toMatchObject({ topic: TURN_DISPATCH_TOPIC, aggregateId: fixture.sessionId,
+        idempotencyKey: `turn-dispatch:${fixture.turnId}`, attemptCount: 0, publishedAt: null, lastError: null,
+        payload: { turnId: fixture.turnId, sessionId: fixture.sessionId, ownerId: `root-budget-wait:${fixture.waitId}` } })
+      const eligibleRows = await readEligiblePendingTurnDispatches(pool!)
+      expect(eligibleRows).toEqual([{ id: dispatchRow.id, aggregateId: fixture.sessionId,
+        payload: { turnId: fixture.turnId, sessionId: fixture.sessionId, ownerId: `root-budget-wait:${fixture.waitId}` } }])
+
+      dispatchRedis = await connectDisposableRedis(redisUrl!)
+      vi.doMock("../../redis.js", () => ({ redisConnection: dispatchRedis!, redisCommandConnection: dispatchRedis!,
+        closeSharedRedisConnections: async () => undefined }))
+      turnQueueMocked = true
+      const { TURN_QUEUE_NAME } = await import("./turn-queue.js")
+      dispatchQueue = new Queue<TurnJobPayload>(TURN_QUEUE_NAME, { connection: dispatchRedis, skipVersionCheck: true })
+      await dispatchQueue.waitUntilReady()
+      dispatchJobId = turnJobId(fixture.turnId, 0)
+      expect(await dispatchQueue.getJob(dispatchJobId)).toBeUndefined()
+      await expect(dispatchPendingTurnOutbox(pool!, dispatchQueue, 1)).resolves.toBe(1)
+
+      const publishedRows = await readTurnDispatchRows(pool!, fixture)
+      expect(publishedRows).toHaveLength(1)
+      expect(publishedRows[0]).toMatchObject({ id: dispatchRow.id, topic: TURN_DISPATCH_TOPIC, aggregateId: fixture.sessionId,
+        idempotencyKey: `turn-dispatch:${fixture.turnId}`, attemptCount: 1, publishedAt: expect.any(Date), lastError: null,
+        payload: { turnId: fixture.turnId, sessionId: fixture.sessionId, ownerId: `root-budget-wait:${fixture.waitId}` } })
+      const publishedJob = await dispatchQueue.getJob(dispatchJobId)
+      expect(publishedJob).toBeDefined()
+      expect(publishedJob?.name).toBe("turn")
+      expect(publishedJob?.data).toEqual({ turnId: fixture.turnId, sessionId: fixture.sessionId,
+        ownerId: `root-budget-wait:${fixture.waitId}` })
+      expect(publishedJob?.opts.attempts).toBe(5)
+      await expect(publishedJob?.getState()).resolves.toBe("waiting")
+
       const resumedLease = await claimTurnLease(pool!, { turnId: fixture.turnId, sessionId: fixture.sessionId,
         ownerId: `root-budget-wait:${fixture.waitId}` })
+      const persistedModelProfileSnapshot = await readTurnModelProfileSnapshot(pool!, fixture)
+      expect(persistedModelProfileSnapshot).toEqual(MODEL_SNAPSHOT)
       const roots = createPgRootTaskStore(pool! as unknown as PgSubagentPool)
       const root = await roots.ensure({ lease: resumedLease, goal: "Exercise a production Root budget Wait",
-        allowedActions: ["agent.plan", "jobs.search"], modelProfileSnapshot: MODEL_SNAPSHOT,
+        allowedActions: ["agent.plan", "jobs.search"], modelProfileSnapshot: persistedModelProfileSnapshot,
         toolPolicySnapshot: {}, budgetSnapshot: BUDGET_SNAPSHOT })
       expect(root.id).toBe(fixture.rootTaskId)
       const owner = turnOwner(root.id, resumedLease)
       const store = createPgTurnEngineStore(pool!)
       const intent = { owner, stepId: `turn:${fixture.turnId}:step:2`, ordinal: 2, attempt: 1 as const,
-        inputThroughSequence: 0n, consumedInputIds: [] as string[], modelProfileSnapshot: MODEL_SNAPSHOT,
+        inputThroughSequence: 0n, consumedInputIds: [] as string[], modelProfileSnapshot: persistedModelProfileSnapshot,
         now: new Date(), causationId: null }
       await expect(store.startRootStepOrWait!(intent)).resolves.toMatchObject({ kind: "wake_candidate_required", waitId: fixture.waitId })
       const firstCandidate = await store.startRootBudgetWakeCandidate!({ owner, waitId: fixture.waitId,
-        inputThroughSequence: 0n, modelProfileSnapshot: MODEL_SNAPSHOT })
+        inputThroughSequence: 0n, modelProfileSnapshot: persistedModelProfileSnapshot })
       expect(firstCandidate).toMatchObject({ kind: "candidate", binding: "unbound", waitId: fixture.waitId })
       const firstBinding = await bindCandidate(pool!, fixture, resumedLease, owner, firstCandidate)
-      expect(firstBinding.kind).toBe("bound")
+      expect(firstBinding.binding.kind).toBe("bound")
       const firstStepStartedEventId = await persistCandidateStartedEvent(store, fixture, owner, firstCandidate)
       expect(await countEvent(pool!, fixture, firstCandidate.step.id, "model.started")).toBe(0)
 
@@ -165,25 +252,81 @@ describePg("Root budget Wait production transactions on disposable PostgreSQL", 
       const restartedLease = await claimTurnLease(pool!, { turnId: fixture.turnId, sessionId: fixture.sessionId,
         ownerId: `root-budget-wait:${fixture.waitId}` })
       await roots.ensure({ lease: restartedLease, goal: "Exercise a production Root budget Wait",
-        allowedActions: ["agent.plan", "jobs.search"], modelProfileSnapshot: MODEL_SNAPSHOT,
+        allowedActions: ["agent.plan", "jobs.search"], modelProfileSnapshot: persistedModelProfileSnapshot,
         toolPolicySnapshot: {}, budgetSnapshot: BUDGET_SNAPSHOT })
       const restartedOwner = turnOwner(fixture.rootTaskId, restartedLease)
       const replayIntent = { ...intent, owner: restartedOwner, now: new Date() }
       await expect(store.startRootStepOrWait!(replayIntent)).resolves.toMatchObject({ kind: "candidate_replay_required", waitId: fixture.waitId })
       const replayCandidate = await store.startRootBudgetWakeCandidate!({ owner: restartedOwner, waitId: fixture.waitId,
-        inputThroughSequence: 0n, modelProfileSnapshot: MODEL_SNAPSHOT })
+        inputThroughSequence: 0n, modelProfileSnapshot: persistedModelProfileSnapshot })
       expect(replayCandidate).toMatchObject({ kind: "candidate", binding: "bound_replay", waitId: fixture.waitId,
         step: { id: firstCandidate.step.id, ordinal: firstCandidate.step.ordinal } })
       expect(replayCandidate.stepStartedEventId).toBe(firstStepStartedEventId)
       const replayBinding = await bindCandidate(pool!, fixture, restartedLease, restartedOwner, replayCandidate)
-      expect(replayBinding.kind).toBe("bound_replay")
-      expect(replayBinding.contextDigest).toBe(firstBinding.contextDigest)
+      expect(replayBinding.binding.kind).toBe("bound_replay")
+      expect(replayBinding.binding.contextDigest).toBe(firstBinding.binding.contextDigest)
       expect(await candidateBindingCount(pool!, fixture)).toBe(1)
       expect(await countEvent(pool!, fixture, firstCandidate.step.id, "model.started")).toBe(0)
       expect(await turnDispatchCount(pool!, fixture)).toBe(1)
+
+      expect(await activeRootStreamingStepCount(pool!, fixture, restartedLease, replayCandidate.step.id)).toBe(1)
+      const activeWriter = rootEventWriter(restartedOwner, store)
+      await replayRootBudgetCandidateStart(activeWriter, replayCandidate.step, fixture.rootTaskId,
+        replayCandidate.stepStartedCausationId)
+      const replayedStepStarted = await readSingleEvent(pool!, fixture, replayCandidate.step.id, "step.started")
+      expect(replayedStepStarted.id).toBe(firstStepStartedEventId)
+      expect(replayedStepStarted.causationId).toBe(replayCandidate.stepStartedCausationId)
+      const activeAgenda = buildCognitiveAgendaStepReceipt({ scope: { sessionId: fixture.sessionId, turnId: fixture.turnId,
+        taskId: fixture.rootTaskId, stepId: replayCandidate.step.id }, rootTaskId: fixture.rootTaskId,
+        context: replayBinding.context, agenda: buildCognitiveActionAgenda(replayBinding.context),
+        inputThroughSequence: replayBinding.context.inputThroughSequence, consumedInputIds: replayBinding.context.consumedInputIds })
+      const activeAgendaKey = cognitiveAgendaReceiptIdempotencyKey(replayCandidate.step.id)
+      if (!activeAgenda || !activeAgendaKey) throw new Error("Root budget replay could not build the canonical agenda")
+      const activeAgendaEventId = await activeWriter.append(COGNITIVE_AGENDA_EVENT_TYPE, replayCandidate.step.id, null,
+        activeAgenda, activeAgendaKey)
+      let releaseModelCall!: () => void
+      let reportModelStarted!: () => void
+      const modelCallGate = new Promise<void>(resolve => { releaseModelCall = resolve })
+      const modelStarted = new Promise<void>(resolve => { reportModelStarted = resolve })
+      const modelExecution = runAdmittedModelStep({ writer: activeWriter, stepId: replayCandidate.step.id,
+        taskId: fixture.rootTaskId, provider: PROFILE.provider, model: PROFILE.model,
+        invoke: async () => { reportModelStarted(); await modelCallGate; return { toolCalls: [] } } })
+      try {
+        await Promise.race([modelStarted, modelExecution.then(() => { throw new Error("Active model call completed before the pause witness") })])
+        expect(await countEvent(pool!, fixture, replayCandidate.step.id, "model.started")).toBe(1)
+        expect((await readSingleEvent(pool!, fixture, replayCandidate.step.id, "model.started")).causationId).toBe(activeAgendaEventId)
+        expect(await unmatchedModelCallCount(pool!, fixture, replayCandidate.step.id)).toBe(1)
+        const blockedCallsBefore = await pauseBlockedCallCount(pool!, fixture)
+        const activePauseRevision = await readTurnRevision(pool!, fixture.turnId)
+        await expect(web.controls.control({ sessionId: fixture.sessionId, userId: fixture.userId,
+          clientMessageId: `pause-active-model-${fixture.suffix}`, action: "pause", expectedTurnId: fixture.turnId,
+          expectedRevision: activePauseRevision })).resolves.toMatchObject({ status: "pausing", disposition: "requested" })
+        await expect(reconcilePendingSessionControls(pool!)).resolves.toMatchObject({ scanned: 1, reconciled: 1, failed: 0 })
+        expect(await readSessionStatus(pool!, fixture.sessionId)).toBe("pausing")
+        expect(await pauseBlockedCallCount(pool!, fixture)).toBe(blockedCallsBefore + 1)
+        expect(await latestPauseBlockerFlags(pool!, fixture)).toEqual({ call: true, streamingStep: true })
+        expect(await activeRootStreamingStepCount(pool!, fixture, restartedLease, replayCandidate.step.id)).toBe(1)
+
+        releaseModelCall()
+        await expect(modelExecution).resolves.toMatchObject({ toolCalls: [] })
+        expect(await countEvent(pool!, fixture, replayCandidate.step.id, "model.completed")).toBe(1)
+        expect(await unmatchedModelCallCount(pool!, fixture, replayCandidate.step.id)).toBe(0)
+        await expect(reconcilePendingSessionControls(pool!)).resolves.toMatchObject({ scanned: 1, reconciled: 1, failed: 0 })
+        expect(await readSessionStatus(pool!, fixture.sessionId)).toBe("pausing")
+        expect(await latestPauseBlockerFlags(pool!, fixture)).toEqual({ call: false, streamingStep: true })
+      } finally {
+        releaseModelCall()
+        await modelExecution.catch(() => undefined)
+      }
     } finally {
       if (barrier && !barrierReleased) await releaseSessionRow(barrier)
       await Promise.allSettled(pending)
+      if (dispatchQueue && dispatchJobId) {
+        await dispatchQueue.getJob(dispatchJobId).then(job => job?.remove()).catch(() => undefined)
+      }
+      await dispatchQueue?.close().catch(() => undefined)
+      if (turnQueueMocked) vi.doUnmock("../../redis.js")
+      if (dispatchRedis && dispatchRedis.status !== "end") await dispatchRedis.quit().catch(() => dispatchRedis?.disconnect())
       await resolverPool.end()
       await web.prisma.$disconnect()
     }
@@ -206,11 +349,14 @@ describePg("Root budget Wait production transactions on disposable PostgreSQL", 
         source: "user" as const, expectedTurnId: fixture.turnId, expectedRevision: revision }
       const stop = web.commands.interrupt(stopCommand)
       pending.push(stop)
-      const stopPid = await waitForRowLockWaiter(pool!, stopApplicationName, [barrier.pid])
-      const resolve = resolveRootBudgetWait({ pool: resolverPool, userId: fixture.userId, sessionId: fixture.sessionId,
-        waitId: fixture.waitId, now: new Date() })
+      const stopWaiterPid = await waitForRowLockWaiter(pool!, stopApplicationName, [barrier.pid])
+      const resolverState: ResolverDiagnostic = { state: "pending", errorCode: "none" }
+      const resolve = trackRootBudgetWaitResolution({ pool: resolverPool, userId: fixture.userId, sessionId: fixture.sessionId,
+        waitId: fixture.waitId, now: new Date() }, resolverState)
       pending.push(resolve)
-      await waitForRowLockWaiter(pool!, resolverApplicationName, [barrier.pid, stopPid])
+      // The resolver must follow Stop in the database queue, and Stop must remain blocked by the held Session row.
+      await waitForRowLockWaiter(pool!, resolverApplicationName, [stopWaiterPid], resolverState)
+      expect((await waitForRowLockWaiter(pool!, stopApplicationName, [barrier.pid])) === stopWaiterPid).toBe(true)
       await releaseSessionRow(barrier)
       barrierReleased = true
       await expect(stop).resolves.toMatchObject({ disposition: "interrupted" })
@@ -247,13 +393,16 @@ describePg("Root budget Wait production transactions on disposable PostgreSQL", 
       const revision = await readTurnRevision(pool!, fixture.turnId)
       const stopCommand = { sessionId: fixture.sessionId, userId: fixture.userId, clientMessageId: `late-stop-${fixture.suffix}`,
         source: "user" as const, expectedTurnId: fixture.turnId, expectedRevision: revision }
-      const resolve = resolveRootBudgetWait({ pool: resolverPool, userId: fixture.userId, sessionId: fixture.sessionId,
-        waitId: fixture.waitId, now: new Date() })
+      const resolverState: ResolverDiagnostic = { state: "pending", errorCode: "none" }
+      const resolve = trackRootBudgetWaitResolution({ pool: resolverPool, userId: fixture.userId, sessionId: fixture.sessionId,
+        waitId: fixture.waitId, now: new Date() }, resolverState)
       pending.push(resolve)
-      const resolverPid = await waitForRowLockWaiter(pool!, resolverApplicationName, [barrier.pid])
+      const resolverWaiterPid = await waitForRowLockWaiter(pool!, resolverApplicationName, [barrier.pid], resolverState)
       const stop = web.commands.interrupt(stopCommand)
       pending.push(stop)
-      await waitForRowLockWaiter(pool!, stopApplicationName, [barrier.pid, resolverPid])
+      // The late Stop must remain behind the resolver while that resolver is still blocked by the barrier.
+      await waitForRowLockWaiter(pool!, stopApplicationName, [resolverWaiterPid])
+      expect((await waitForRowLockWaiter(pool!, resolverApplicationName, [barrier.pid], resolverState)) === resolverWaiterPid).toBe(true)
       await releaseSessionRow(barrier)
       barrierReleased = true
       await expect(resolve).resolves.toMatchObject({ waitId: fixture.waitId, status: "ready", dispatched: true })
@@ -302,6 +451,51 @@ async function createWebServices(connectionString: string, applicationName: stri
   }
 }
 
+type TurnDispatchRow = { id: string; topic: string; aggregateId: string; idempotencyKey: string; payload: unknown;
+  publishedAt: Date | null; attemptCount: number; lastError: string | null }
+
+async function readTurnDispatchRows(database: Pool, value: Fixture): Promise<TurnDispatchRow[]> {
+  return (await database.query<TurnDispatchRow>(`SELECT "id", "topic", "aggregateId", "idempotencyKey", "payload",
+    "publishedAt", "attemptCount", "lastError" FROM "agent_outbox"
+    WHERE "aggregateId" = $1 AND "topic" = $2 AND "idempotencyKey" = $3`,
+  [value.sessionId, TURN_DISPATCH_TOPIC, `turn-dispatch:${value.turnId}`])).rows
+}
+
+async function readTurnModelProfileSnapshot(database: Pool, value: Fixture): Promise<RepositoryJsonValue> {
+  const result = await database.query<{ modelProfileSnapshot: RepositoryJsonValue }>(`SELECT "modelProfileSnapshot"
+    FROM "agent_turns" WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3`,
+  [value.turnId, value.sessionId, value.userId])
+  const snapshot = result.rows[0]?.modelProfileSnapshot
+  if (result.rows.length !== 1 || snapshot == null) throw new Error("Root budget Wait fixture could not read the exact persisted model profile")
+  return snapshot
+}
+
+async function readEligiblePendingTurnDispatches(database: Pool): Promise<Array<{ id: string; aggregateId: string; payload: unknown }>> {
+  return (await database.query<{ id: string; aggregateId: string; payload: unknown }>(`SELECT dispatch."id", dispatch."aggregateId", dispatch."payload"
+    FROM "agent_outbox" AS dispatch JOIN "agent_sessions" AS session
+      ON session."id" = dispatch."aggregateId" AND ${RUNNABLE_SESSION}
+    WHERE dispatch."topic" = $1 AND dispatch."publishedAt" IS NULL
+      AND NOT EXISTS (SELECT 1 FROM "agent_turns" AS heldTurn JOIN "agent_sessions" AS heldSession
+        ON heldSession."id" = heldTurn."sessionId" AND heldSession."userId" = heldTurn."userId"
+        WHERE heldTurn."id" = dispatch."payload"->>'turnId' AND heldTurn."sessionId" = dispatch."payload"->>'sessionId'
+          AND heldSession."id" = dispatch."aggregateId" AND heldTurn."source" = 'automation'
+          AND (heldTurn."executionMode" IS NULL OR heldTurn."executionMode" = 'legacy_pipeline_adapter'))
+    ORDER BY dispatch."createdAt" ASC, dispatch."id" ASC LIMIT 2`, [TURN_DISPATCH_TOPIC])).rows
+}
+
+async function connectDisposableRedis(url: string): Promise<Redis> {
+  const redis = new Redis(url, { lazyConnect: true, maxRetriesPerRequest: null, enableReadyCheck: false,
+    connectTimeout: 2_000, retryStrategy: attempt => attempt > 3 ? null : 100 })
+  try {
+    await redis.connect()
+    await redis.ping()
+    return redis
+  } catch (error: unknown) {
+    redis.disconnect()
+    throw error
+  }
+}
+
 function namedApplication(suffix: string, purpose: string): string {
   return `rbw-${suffix.replaceAll("-", "").slice(0, 12)}-${purpose}`
 }
@@ -333,8 +527,37 @@ async function releaseSessionRow(barrier: SessionRowBarrier): Promise<void> {
   finally { barrier.client.release() }
 }
 
-async function waitForRowLockWaiter(database: Pool, applicationName: string, blockingPids: readonly number[]): Promise<number> {
+type ResolverDiagnostic = { state: "pending" | "resolved" | "rejected"; errorCode: "none" | "wait_invalid" | "wait_scope_error" | "other" }
+type RowLockActivity = { pid: number; applicationName: string; state: string | null; waitType: string | null; waitEvent: string | null; query: string }
+type RowLockRecord = { pid: number; lockType: string; mode: string; granted: boolean; sessionRelation: boolean }
+
+function safeResolverErrorCode(error: unknown): ResolverDiagnostic["errorCode"] {
+  if (!error || typeof error !== "object" || !("code" in error)) return "other"
+  return error.code === "wait_invalid" || error.code === "wait_scope_error" ? error.code : "other"
+}
+
+function trackRootBudgetWaitResolution(input: Parameters<typeof resolveRootBudgetWait>[0], diagnostic: ResolverDiagnostic) {
+  return resolveRootBudgetWait(input).then(
+    result => {
+      diagnostic.state = "resolved"
+      return result
+    },
+    error => {
+      diagnostic.state = "rejected"
+      diagnostic.errorCode = safeResolverErrorCode(error)
+      throw error
+    },
+  )
+}
+
+async function waitForRowLockWaiter(database: Pool, applicationName: string, blockingPids: readonly number[], resolver?: ResolverDiagnostic): Promise<number> {
   const deadline = Date.now() + 10_000
+  let observed = false
+  let observedWaitType = "none"
+  let blockerCount = 0
+  let blockersMatch = false
+  let observedWaiterPid: number | null = null
+  let observedBlockerPids: number[] = []
   while (Date.now() < deadline) {
     const result = await database.query<{ pid: number; waitType: string | null; blockers: number[] }>(`SELECT activity.pid,
       activity.wait_event_type AS "waitType", pg_blocking_pids(activity.pid) AS "blockers"
@@ -343,10 +566,99 @@ async function waitForRowLockWaiter(database: Pool, applicationName: string, blo
       ORDER BY activity.query_start DESC LIMIT 1`, [applicationName])
     const waiter = result.rows[0]
     const blockers = Array.isArray(waiter?.blockers) ? waiter.blockers.map(Number) : []
-    if (waiter?.waitType === "Lock" && blockingPids.every(pid => blockers.includes(pid))) return Number(waiter.pid)
+    observed = Boolean(waiter)
+    observedWaiterPid = waiter ? Number(waiter.pid) : null
+    observedBlockerPids = blockers
+    observedWaitType = waiter?.waitType === "Lock" ? "lock" : waiter?.waitType ? "other" : "none"
+    blockerCount = blockers.length
+    blockersMatch = blockingPids.every(pid => blockers.includes(pid))
+    if (observedWaitType === "lock" && blockersMatch) return Number(waiter!.pid)
     await new Promise(resolve => setTimeout(resolve, 10))
   }
-  throw new Error("Root budget fixture timed out waiting for the expected Session row-lock queue")
+  const queue = await readRowLockQueueDiagnostic(database, { applicationName, expectedBlockerPids: blockingPids,
+    waiterPid: observedWaiterPid, actualBlockerPids: observedBlockerPids }).catch(() => null)
+  throw new Error(`Root budget fixture timed out waiting for the expected Session row-lock queue; observed=${observed}; waitType=${observedWaitType}; blockerCount=${blockerCount}; expectedBlockerCount=${blockingPids.length}; blockersMatch=${blockersMatch}; resolver=${resolver?.state ?? "untracked"}; resolverError=${resolver?.errorCode ?? "none"}; queue=${JSON.stringify(queue ?? "unavailable")}`)
+}
+
+async function readRowLockQueueDiagnostic(database: Pool, input: { applicationName: string; expectedBlockerPids: readonly number[];
+  waiterPid: number | null; actualBlockerPids: readonly number[] }): Promise<Record<string, unknown>> {
+  const expected = new Set(input.expectedBlockerPids)
+  const pids = [...new Set([...input.expectedBlockerPids, ...input.actualBlockerPids, ...(input.waiterPid ? [input.waiterPid] : [])])]
+  if (!pids.length) return { status: "no_observed_connections" }
+  const [activityResult, lockResult] = await Promise.all([
+    database.query<RowLockActivity>(`SELECT pid, application_name AS "applicationName", state,
+      wait_event_type AS "waitType", wait_event AS "waitEvent", query
+      FROM pg_stat_activity WHERE pid = ANY($1::int[])`, [pids]),
+    database.query<RowLockRecord>(`SELECT pid, locktype AS "lockType", mode, granted,
+      relation = to_regclass('"agent_sessions"') AS "sessionRelation"
+      FROM pg_locks WHERE pid = ANY($1::int[])`, [pids]),
+  ])
+  const activities = new Map(activityResult.rows.map(row => [Number(row.pid), row]))
+  const locks = lockResult.rows
+  const waiter = input.waiterPid === null ? undefined : activities.get(input.waiterPid)
+  const expectedBarrierPid = input.expectedBlockerPids[0]
+  const expectedBarrier = expectedBarrierPid === undefined ? undefined : activities.get(expectedBarrierPid)
+  const fixturePrefix = input.applicationName.match(/^(rbw-[^-]+-)/)?.[1]
+  const role = (pid: number): string => {
+    if (expected.has(pid)) return "expected_barrier"
+    const app = activities.get(pid)?.applicationName ?? ""
+    if (app === input.applicationName) return "observed_waiter"
+    if (fixturePrefix && app.startsWith(fixturePrefix)) {
+      const purpose = app.slice(fixturePrefix.length)
+      const knownPurposes: Record<string, string> = {
+        pause: "pause_control", "pause-resolver": "pause_resolver", stop: "stop_control",
+        "stop-resolver": "stop_resolver", "late-stop": "late_stop_control", "first-resolver": "first_resolver",
+      }
+      return knownPurposes[purpose] ?? "same_fixture_other"
+    }
+    return app ? "other_application" : "unnamed_connection"
+  }
+  const state = (value: string | null | undefined): string => value === "active" ? "active"
+    : value === "idle" ? "idle" : value?.startsWith("idle in transaction") ? "idle_in_transaction"
+      : value ? "other" : "missing"
+  const waitEvent = (value: string | null | undefined): string => value === "transactionid" || value === "tuple" || value === "relation"
+    ? value : value ? "other" : "none"
+  const lockType = (value: string): string => value === "transactionid" || value === "tuple" || value === "relation" || value === "virtualxid"
+    ? value : "other"
+  const lockMode = (value: string): string => value === "AccessShareLock" || value === "RowShareLock" || value === "RowExclusiveLock"
+    || value === "ShareUpdateExclusiveLock" || value === "ShareLock" || value === "ShareRowExclusiveLock"
+    || value === "ExclusiveLock" || value === "AccessExclusiveLock" ? value : "other"
+  const queryScope = (value: string | null | undefined): string => {
+    if (!value) return "missing"
+    if (value.toLowerCase().includes("agent_sessions") && /for\s+update/i.test(value)) return "session_for_update"
+    if (value.toLowerCase().includes("agent_sessions")) return "session_query"
+    if (value.toLowerCase().includes("agent_outbox")) return "outbox_query"
+    return "other"
+  }
+  const waiterLocks = input.waiterPid === null ? [] : locks.filter(lock => Number(lock.pid) === input.waiterPid)
+  const barrierLocks = expectedBarrierPid === undefined ? [] : locks.filter(lock => Number(lock.pid) === expectedBarrierPid)
+  const blockerRoles = [...new Set(input.actualBlockerPids.map(role))].sort()
+  const blockerDiagnostics = input.actualBlockerPids.slice(0, 8).map(pid => {
+    const activity = activities.get(pid)
+    const blockerLocks = locks.filter(lock => Number(lock.pid) === pid)
+    return {
+      role: role(pid), state: state(activity?.state), waitType: activity?.waitType === "Lock" ? "lock" : activity?.waitType ? "other" : "none",
+      waitEvent: waitEvent(activity?.waitEvent), queryScope: queryScope(activity?.query),
+      heldLockTypes: [...new Set(blockerLocks.filter(lock => lock.granted).map(lock => lockType(lock.lockType)))].sort(),
+      heldLockModes: [...new Set(blockerLocks.filter(lock => lock.granted).map(lock => lockMode(lock.mode)))].sort(),
+      heldSessionRelationLock: blockerLocks.some(lock => lock.sessionRelation && lock.granted),
+      heldTransactionIdLock: blockerLocks.some(lock => lock.lockType === "transactionid" && lock.granted),
+    }
+  })
+  return {
+    waiterIdentity: waiter && waiter.applicationName === input.applicationName ? "exact_application" : waiter ? "other_application" : "missing",
+    waiterState: state(waiter?.state), waiterWaitType: waiter?.waitType === "Lock" ? "lock" : waiter?.waitType ? "other" : "none",
+    waiterWaitEvent: waitEvent(waiter?.waitEvent),
+    waiterQueryScope: queryScope(waiter?.query),
+    waiterUnresolvedLockTypes: [...new Set(waiterLocks.filter(lock => !lock.granted).map(lock => lockType(lock.lockType)))].sort(),
+    waiterUnresolvedLockModes: [...new Set(waiterLocks.filter(lock => !lock.granted).map(lock => lockMode(lock.mode)))].sort(),
+    waiterSessionRelationLock: waiterLocks.some(lock => lock.sessionRelation && lock.granted),
+    blockerRoles, blockerDiagnostics, blockerDiagnosticsTruncated: input.actualBlockerPids.length > blockerDiagnostics.length,
+    expectedBarrierPresent: Boolean(expectedBarrier), expectedBarrierState: state(expectedBarrier?.state),
+    expectedBarrierSessionRelationLock: barrierLocks.some(lock => lock.sessionRelation && lock.granted),
+    expectedBarrierTransactionIdLock: barrierLocks.some(lock => lock.lockType === "transactionid" && lock.granted),
+    actualBlockerCount: input.actualBlockerPids.length,
+  }
 }
 
 async function createWaitFixture(database: Pool): Promise<Fixture> {
@@ -370,23 +682,39 @@ async function createWaitFixture(database: Pool): Promise<Fixture> {
     const lease = await claimTurnLease(database, { turnId, sessionId, ownerId: `root-budget-initial-${suffix}` })
     const roots = createPgRootTaskStore(database as unknown as PgSubagentPool)
     const root = await roots.ensure({ lease, goal: "Exercise a production Root budget Wait",
-      allowedActions: ["agent.plan", "jobs.search"], modelProfileSnapshot: MODEL_SNAPSHOT,
+      allowedActions: ["agent.plan", ...TASK_GRAPH_TEMPLATES.scout.allowedActions], modelProfileSnapshot: MODEL_SNAPSHOT,
       toolPolicySnapshot: {}, budgetSnapshot: BUDGET_SNAPSHOT })
     if (root.id !== rootTaskId) throw new Error("Root budget fixture could not create the expected Root task")
     const owner = turnOwner(root.id, lease)
     const turnStore = createPgTurnEngineStore(database)
     const started = await turnStore.startStep({ owner, stepId: rootStepId, ordinal: 0, attempt: 1,
       inputThroughSequence: 0n, consumedInputIds: [], modelProfileSnapshot: MODEL_SNAPSHOT, now: new Date() })
-    await turnStore.appendEvent({ owner, id: `turn:${turnId}:event:step-started:${rootStepId}`, itemId: null,
+    const stepStarted = await turnStore.appendEvent({ owner, id: `turn:${turnId}:event:step-started:${rootStepId}`, itemId: null,
       type: "step.started", correlationId: rootStepId, causationId: null,
       idempotencyKey: `turn:${turnId}:event:step-started:${rootStepId}`,
       payload: { stepId: rootStepId, ordinal: started.ordinal, taskId: root.id } })
+    const context = await new StepContextBuilder(createPgInputClaimStore(database, { userId }), createPgContextOwnerFence(database)).build({
+      scope: { userId }, sessionId, turnId, stepId: rootStepId, taskId: rootTaskId,
+      snapshot: { system: [], profile: [], goal: { id: turnId, content: { goal: "Exercise a production Root budget Wait" } },
+        steerHistory: [], businessRefs: [], toolObservations: [], taskGraphRevision: 0 },
+      lease: { ownerId: lease.ownerId, leaseVersion: lease.leaseVersion, now: new Date() },
+    })
+    const agenda = buildCognitiveActionAgenda(context)
+    const agendaReceipt = buildCognitiveAgendaStepReceipt({ scope: { sessionId, turnId, taskId: rootTaskId, stepId: rootStepId },
+      rootTaskId, context, agenda, inputThroughSequence: context.inputThroughSequence, consumedInputIds: context.consumedInputIds })
+    const agendaKey = cognitiveAgendaReceiptIdempotencyKey(rootStepId)
+    if (!agendaReceipt || !agendaKey) throw new Error("Root budget fixture could not build the canonical initial agenda")
+    const agendaEventKey = `turn:${turnId}:event:${agendaKey}`
+    await turnStore.appendEvent({ owner, id: agendaEventKey, itemId: null, type: COGNITIVE_AGENDA_EVENT_TYPE,
+      correlationId: rootStepId, causationId: stepStarted.id, idempotencyKey: agendaEventKey, payload: toRepositoryJson(agendaReceipt) })
     const plan = await createPgTaskGraphCommandPort(database as unknown as PgSubagentPool).appendAndSchedule({
       scope: { userId, sessionId, turnId, rootTaskId, parentTaskId: rootTaskId, stepId: rootStepId,
         turnLeaseOwner: lease.ownerId, turnLeaseVersion: lease.leaseVersion,
         parentLeaseOwner: lease.ownerId, parentAttemptCount: 1 },
-      proposal: { expectedRevision: 0, nodes: [{ key: "wait-target", templateId: "scout",
-        goal: "Search for current roles", successCriteria: ["Persist relevant results"], dependsOn: [] }] },
+      proposal: { expectedRevision: 0, nodes: [{ key: ROOT_BUDGET_WAIT_CHILD_NODE_KEY, templateId: "scout",
+        goal: "Search for current roles", successCriteria: ["Persist relevant results"], dependsOn: [],
+        verification: { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "scout" as const,
+          criteria: [{ id: "candidate-count", check: { kind: "candidate_count_gte" as const, minimum: 1 } }] } }] },
       templates: TASK_GRAPH_TEMPLATES,
     })
     expect(plan.status).toBe("accepted")
@@ -443,14 +771,69 @@ async function finishChild(database: Pool, value: Fixture): Promise<void> {
   [value.childTaskId, value.sessionId, value.turnId, value.rootTaskId])
   expect(terminal.rows).toEqual([{ status: "failed", completedAt: expect.any(Date), leaseOwner: null }])
   const receipt = await database.query<{ count: number }>(`SELECT COUNT(*)::int AS "count" FROM "agent_events"
-    WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" = $3 AND "type" = 'task.failed'`,
-  [value.sessionId, value.turnId, value.childTaskId])
+    WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" = $3 AND "type" = 'item.delta'
+      AND "idempotencyKey" = $4 AND "payload"->>'kind' = 'lifecycle'
+      AND "payload"->'event'->>'type' = 'task.failed'
+      AND "payload"->'event'->>'nodeKey' = $5`,
+  [value.sessionId, value.turnId, value.childTaskId,
+    taskGraphLifecycleKey(value.rootTaskId, ROOT_BUDGET_WAIT_CHILD_NODE_KEY, claimed.attemptCount, "task.failed"),
+    ROOT_BUDGET_WAIT_CHILD_NODE_KEY])
   expect(receipt.rows[0]?.count).toBe(1)
+}
+
+async function readRootAgendaEventId(database: Pool, value: Fixture): Promise<string> {
+  const agendaKey = cognitiveAgendaReceiptIdempotencyKey(value.rootStepId)
+  if (!agendaKey) throw new Error("Root budget fixture has no agenda event key")
+  const rows = await database.query<{ id: string }>(`SELECT "id" FROM "agent_events" WHERE "sessionId" = $1 AND "turnId" = $2
+    AND "taskId" = $3 AND "correlationId" = $4 AND "type" = $5 AND "idempotencyKey" = $6`,
+  [value.sessionId, value.turnId, value.rootTaskId, value.rootStepId, COGNITIVE_AGENDA_EVENT_TYPE, `turn:${value.turnId}:event:${agendaKey}`])
+  if (rows.rows.length !== 1) throw new Error("Root budget fixture agenda event was not exact")
+  return rows.rows[0]!.id
+}
+
+async function appendPauseModelEvent(database: Pool, value: Fixture, type: "model.started" | "model.completed", causationId: string): Promise<string> {
+  const eventKind = type === "model.started" ? "model-started" : "model-completed"
+  const idempotencyKey = `turn:${value.turnId}:event:${eventKind}:${value.rootStepId}`
+  const eventId = idempotencyKey
+  const payload = type === "model.started"
+    ? { taskId: value.rootTaskId, provider: PROFILE.provider, model: PROFILE.model }
+    : { taskId: value.rootTaskId, provider: PROFILE.provider, model: PROFILE.model, toolCallCount: 0 }
+  const client = await database.connect()
+  try {
+    await client.query("BEGIN")
+    const updated = await client.query<{ eventSequence: string | bigint }>(`UPDATE "agent_sessions" SET "eventSequence" = "eventSequence" + 1
+      WHERE "id" = $1 AND "userId" = $2 RETURNING "eventSequence"`, [value.sessionId, value.userId])
+    const eventSequence = updated.rows[0]?.eventSequence
+    if (eventSequence === undefined) throw new Error("Root budget fixture session sequence was unavailable")
+    const sequence = String(eventSequence)
+    const event = { eventId, sessionId: value.sessionId, turnId: value.turnId, taskId: value.rootTaskId, itemId: null,
+      sequence, type, actor: "orchestrator", correlationId: value.rootStepId, causationId, idempotencyKey, payload }
+    await client.query(`INSERT INTO "agent_events" ("id", "sessionId", "turnId", "itemId", "taskId", "sequence", "type", "actor", "correlationId", "causationId", "idempotencyKey", "payload")
+      VALUES ($1, $2, $3, NULL, $4, $5, $6, 'orchestrator', $7, $8, $9, $10::jsonb)`,
+    [eventId, value.sessionId, value.turnId, value.rootTaskId, sequence, type, value.rootStepId, causationId, idempotencyKey, JSON.stringify(payload)])
+    await client.query(`INSERT INTO "agent_outbox" ("id", "topic", "aggregateId", "idempotencyKey", "payload")
+      VALUES ($1, 'agent.events', $2, $3, $4::jsonb)`,
+    [`agent-outbox-${eventId}`, value.sessionId, `agent-event:${eventId}`, JSON.stringify(event)])
+    await client.query("COMMIT")
+    return eventId
+  } catch (error: unknown) {
+    await client.query("ROLLBACK").catch(() => undefined)
+    throw error
+  } finally {
+    client.release()
+  }
+}
+
+async function pauseBlockedCallCount(database: Pool, value: Fixture): Promise<number> {
+  const rows = await database.query<{ count: number }>(`SELECT COUNT(*)::int AS "count" FROM "agent_events"
+    WHERE "sessionId" = $1 AND "turnId" = $2 AND "type" = 'session.pause_blocked'
+      AND "payload"->'blockers' ? 'started_external_call'`, [value.sessionId, value.turnId])
+  return rows.rows[0]?.count ?? 0
 }
 
 async function bindCandidate(database: Pool, value: Fixture, lease: TurnLease,
   owner: TurnExecutionOwnerFence, candidate: Awaited<ReturnType<NonNullable<ReturnType<typeof createPgTurnEngineStore>["startRootBudgetWakeCandidate"]>>>):
-  Promise<Awaited<ReturnType<NonNullable<ReturnType<typeof createPgTurnEngineStore>["bindRootBudgetWakeCandidate"]>>>> {
+  Promise<BoundRootBudgetCandidate> {
   const input = rootBudgetWaitContextInputFromOutcome(candidate.projection.outcome)
   if (!input || input.waitId !== value.waitId) throw new Error("Root budget fixture candidate has no strict outcome projection")
   const scope: TenantScope = { userId: value.userId }
@@ -463,7 +846,8 @@ async function bindCandidate(database: Pool, value: Fixture, lease: TurnLease,
   const request = buildModelRequest({ context, model, tools: [], sessionId: value.sessionId, turnId: value.turnId,
     stepId: candidate.step.id, userId: value.userId, taskId: value.rootTaskId, rootTaskId: value.rootTaskId,
     signal: new AbortController().signal })
-  return createPgTurnEngineStore(database).bindRootBudgetWakeCandidate!({ owner, waitId: value.waitId, context, preparedRequest: request })
+  const binding = await createPgTurnEngineStore(database).bindRootBudgetWakeCandidate!({ owner, waitId: value.waitId, context, preparedRequest: request })
+  return { binding, context }
 }
 
 async function persistCandidateStartedEvent(store: ReturnType<typeof createPgTurnEngineStore>, value: Fixture,
@@ -497,6 +881,56 @@ async function countEvent(database: Pool, value: Fixture, stepId: string, type: 
     WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" = $3 AND "correlationId" = $4 AND "type" = $5`,
   [value.sessionId, value.turnId, value.rootTaskId, stepId, type])
   return result.rows[0]?.count ?? 0
+}
+async function readSingleEvent(database: Pool, value: Fixture, stepId: string, type: string): Promise<{ id: string; causationId: string | null }> {
+  const result = await database.query<{ id: string; causationId: string | null }>(`SELECT "id", "causationId" FROM "agent_events"
+    WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" = $3 AND "correlationId" = $4 AND "type" = $5`,
+  [value.sessionId, value.turnId, value.rootTaskId, stepId, type])
+  if (result.rows.length !== 1) throw new Error("Root budget fixture event was not exact")
+  return result.rows[0]!
+}
+function rootEventWriter(owner: TurnExecutionOwnerFence, store: ReturnType<typeof createPgTurnEngineStore>): TurnExecutionEventWriter {
+  // This is the same identity-to-owner mapping used by TurnEngine.bindStore, narrowed to the writer's append call.
+  const executionStore: Pick<TurnExecutionStore, "appendEvent"> = {
+    appendEvent: input => {
+      const { identity, ...event } = input
+      return store.appendEvent({ ...event, owner: identity })
+    },
+  }
+  return new TurnExecutionEventWriter({ identity: owner, store: executionStore } as unknown as TurnExecutionOptions)
+}
+async function activeRootStreamingStepCount(database: Pool, value: Fixture, lease: TurnLease, stepId: string): Promise<number> {
+  const result = await database.query<{ count: number }>(`SELECT COUNT(*)::int AS "count" FROM "agent_turns" AS turn
+    JOIN "agent_sessions" AS session ON session."id" = turn."sessionId" AND session."userId" = turn."userId"
+    JOIN "sub_agent_tasks" AS task ON task."id" = turn."rootTaskId" AND task."sessionId" = turn."sessionId" AND task."turnId" = turn."id"
+    JOIN "agent_steps" AS step ON step."sessionId" = turn."sessionId" AND step."turnId" = turn."id" AND step."taskId" = task."id"
+    WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3 AND turn."status" = 'in_progress'
+      AND turn."leaseOwnerId" = $4 AND turn."leaseVersion" = $5 AND turn."leaseExpiresAt" > $6
+      AND session."status" IN ('running', 'pausing') AND task."id" = $7 AND task."rootTaskId" = task."id"
+      AND task."parentTaskId" IS NULL AND task."role" = 'orchestrator' AND task."taskType" = 'root'
+      AND task."status" = 'running' AND task."leaseOwner" = $4 AND task."leaseExpiresAt" > $6 AND task."attemptCount" = 1
+      AND task."interruptRequestedAt" IS NULL AND step."id" = $8 AND step."status" = 'streaming'
+      AND step."attempt" = 1`,
+  [value.turnId, value.sessionId, value.userId, lease.ownerId, lease.leaseVersion, new Date(), value.rootTaskId, stepId])
+  return result.rows[0]?.count ?? 0
+}
+async function unmatchedModelCallCount(database: Pool, value: Fixture, stepId: string): Promise<number> {
+  const result = await database.query<{ count: number }>(`SELECT COUNT(*)::int AS "count" FROM "agent_events" AS started
+    WHERE started."sessionId" = $1 AND started."turnId" = $2 AND started."taskId" = $3
+      AND started."correlationId" = $4 AND started."type" = 'model.started' AND started."actor" = 'orchestrator'
+      AND NOT EXISTS (SELECT 1 FROM "agent_events" AS finished WHERE finished."sessionId" = started."sessionId"
+        AND finished."turnId" = started."turnId" AND finished."taskId" = started."taskId"
+        AND finished."correlationId" = started."correlationId" AND finished."type" IN ('model.completed', 'model.failed'))`,
+  [value.sessionId, value.turnId, value.rootTaskId, stepId])
+  return result.rows[0]?.count ?? 0
+}
+async function latestPauseBlockerFlags(database: Pool, value: Fixture): Promise<{ call: boolean; streamingStep: boolean } | null> {
+  const result = await database.query<{ call: boolean; streamingStep: boolean }>(`SELECT
+    COALESCE("payload"->'blockers' ? 'started_external_call', false) AS "call",
+    COALESCE("payload"->'blockers' ? 'streaming_step', false) AS "streamingStep"
+    FROM "agent_events" WHERE "sessionId" = $1 AND "turnId" = $2 AND "type" = 'session.pause_blocked'
+    ORDER BY "sequence" DESC LIMIT 1`, [value.sessionId, value.turnId])
+  return result.rows[0] ?? null
 }
 async function readTurnRevision(database: Pool, turnId: string): Promise<number> {
   const result = await database.query<{ revision: number }>(`SELECT "revision" FROM "agent_turns" WHERE "id" = $1`, [turnId])

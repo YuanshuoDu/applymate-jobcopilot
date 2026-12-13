@@ -9,8 +9,11 @@ import { TASK_GRAPH_TEMPLATES } from "../subagents/task-graph-template-definitio
 import { taskGraphItemId } from "../subagents/task-graph-snapshot.js"
 import { defaultSubagentPolicy, type PgSubagentPool, type SubagentPolicy } from "../subagents/types.js"
 import type { TaskGraphScheduleInput } from "../subagents/task-graph-command-port.js"
+import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION } from "../planning/task-graph-verification.js"
 import { createPgTurnEngineStore } from "./turn-engine-store.js"
 import { TurnEngine } from "./turn-engine.js"
+import { cognitiveAgendaReceiptIdempotencyKey } from "./cognitive-agenda-receipt.js"
+import { executionId, type TurnExecutionIdentity } from "./turn-execution-types.js"
 import { ROOT_CHILD_STEP_BUDGET_ENABLED_ENV } from "./turn-engine-root-step-reservations.js"
 
 const DATABASE_NAME = "applymate_agent_brain_ci"
@@ -28,6 +31,39 @@ const FIXTURE_MODEL_PROFILE = {
   supportsParallelTools: false, supportsStreamingToolArgs: true, supportsReasoningSummary: true, supportsResponseContinuation: false,
   supportsProviderConversation: false, supportsBackgroundResponse: false, maxContextTokens: null, maxOutputTokens: null, costClass: "low" as const,
 }
+const TYPED_SCOUT_VERIFICATION: NonNullable<TaskGraphScheduleInput["proposal"]["nodes"][number]["verification"]> = {
+  schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION,
+  role: "scout",
+  criteria: [{ id: "candidate-count", check: { kind: "candidate_count_gte", minimum: 1 } }],
+}
+
+function rootStepFixtureIdFactory(turnId: string, rootStepId: string): (scoped: string) => string {
+  const canonicalRootStepId = `turn:${turnId}:step:0`
+  if (rootStepId !== canonicalRootStepId) throw new Error("root budget fixture Step id is not canonical")
+  return scoped => scoped === canonicalRootStepId ? canonicalRootStepId : scoped
+}
+
+describe("shared Step budget fixture ID mapping", () => {
+  it("reuses only the exact Root Step ID and keeps start and agenda event IDs distinct", () => {
+    const turnId = "fixture-turn"
+    const rootTaskId = "fixture-root"
+    const rootStepId = `turn:${turnId}:step:0`
+    const identity: TurnExecutionIdentity = {
+      kind: "turn", userId: "fixture-user", sessionId: "fixture-session", turnId,
+      taskId: rootTaskId, rootTaskId, ownerId: "fixture-owner", leaseVersion: 1,
+      leaseExpiresAt: new Date("2099-01-01T00:00:00.000Z"),
+    }
+    const idFactory = rootStepFixtureIdFactory(turnId, rootStepId)
+    const agendaKey = cognitiveAgendaReceiptIdempotencyKey(rootStepId)
+    if (!agendaKey) throw new Error("canonical fixture agenda key unavailable")
+    const mappedRootStepIds = [idFactory(rootStepId), idFactory(rootStepId)]
+    const stepStartedId = idFactory(executionId(identity, `event:step-started:${rootStepId}`))
+    const agendaEventId = idFactory(executionId(identity, `event:${agendaKey}`))
+
+    expect(mappedRootStepIds).toEqual([rootStepId, rootStepId])
+    expect(new Set([rootStepId, stepStartedId, agendaEventId]).size).toBe(3)
+  })
+})
 
 function disposableDatabaseUrl(): string | null {
   const required = process.env.AGENT_RUNTIME_PG_TEST_REQUIRED === "true"
@@ -105,8 +141,8 @@ describePg("shared Root and child Step budget on disposable PostgreSQL", () => {
       expect(await hasProductionAgenda(fixture!)).toBe(true)
       const before = await sideEffectSnapshot(fixture!)
       const receipt = await fixture!.commandPort.appendAndSchedule(planInput(fixture!, [
-        { key: "planned-scout-a", templateId: "scout", goal: "Search for current roles A", successCriteria: ["Persist relevant results"], dependsOn: [] },
-        { key: "planned-scout-b", templateId: "scout", goal: "Search for current roles B", successCriteria: ["Persist relevant results"], dependsOn: [] },
+        { key: "planned-scout-a", templateId: "scout", goal: "Search for current roles A", successCriteria: ["Persist relevant results"], dependsOn: [], verification: TYPED_SCOUT_VERIFICATION },
+        { key: "planned-scout-b", templateId: "scout", goal: "Search for current roles B", successCriteria: ["Persist relevant results"], dependsOn: [], verification: TYPED_SCOUT_VERIFICATION },
       ]))
 
       expect(receipt).toMatchObject({ status: "accepted", revision: 1, nodes: [
@@ -131,8 +167,8 @@ describePg("shared Root and child Step budget on disposable PostgreSQL", () => {
       expect(await hasProductionAgenda(fixture!)).toBe(true)
       const before = await sideEffectSnapshot(fixture!)
       await expect(fixture!.commandPort.appendAndSchedule(planInput(fixture!, [
-        { key: "planned-scout-a", templateId: "scout", goal: "Search for current roles A", successCriteria: ["Persist relevant results"], dependsOn: [] },
-        { key: "planned-scout-b", templateId: "scout", goal: "Search for current roles B", successCriteria: ["Persist relevant results"], dependsOn: [] },
+        { key: "planned-scout-a", templateId: "scout", goal: "Search for current roles A", successCriteria: ["Persist relevant results"], dependsOn: [], verification: TYPED_SCOUT_VERIFICATION },
+        { key: "planned-scout-b", templateId: "scout", goal: "Search for current roles B", successCriteria: ["Persist relevant results"], dependsOn: [], verification: TYPED_SCOUT_VERIFICATION },
       ]))).rejects.toMatchObject({ code: "budget_exhausted", metric: "steps", limit: 4, used: 1, attempted: 5 })
 
       expect(await sideEffectSnapshot(fixture!)).toEqual(before)
@@ -223,9 +259,10 @@ async function seedFixture(pool: Pool, maxSteps = 128): Promise<Fixture> {
      "constraints", "successCriteria", "allowedActions", "context", "expectedOutputSchema", "modelProfileSnapshot", "toolPolicySnapshot",
      "budgetSnapshot", "attemptCount", "maxAttempts", "leaseOwner", "leaseExpiresAt", "updatedAt")
     VALUES ($1, $2, $3, NULL, NULL, '/root', 0, 'orchestrator', 'root', 'running', 'shared Root child budget acceptance',
-      '[]'::jsonb, '[]'::jsonb, '["agent.plan", "jobs.search"]'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb,
+      '[]'::jsonb, '[]'::jsonb, $7::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb,
       $4::jsonb, 1, 2, $5, $6, CURRENT_TIMESTAMP) RETURNING "leaseExpiresAt"`,
-  [rootTaskId, sessionId, turnId, JSON.stringify(budgetSnapshot), turnOwner, durableLease.leaseExpiresAt])
+  [rootTaskId, sessionId, turnId, JSON.stringify(budgetSnapshot), turnOwner, durableLease.leaseExpiresAt,
+    JSON.stringify(["agent.plan", ...TASK_GRAPH_TEMPLATES.scout.allowedActions])])
   if (insertedRoot.rows.length !== 1 || !(insertedRoot.rows[0]?.leaseExpiresAt instanceof Date)
     || insertedRoot.rows[0].leaseExpiresAt.getTime() !== durableLease.leaseExpiresAt.getTime()) {
     throw new Error("root budget fixture Turn and Root leases do not share one epoch")
@@ -308,7 +345,7 @@ async function runRootUntilModel(value: Fixture): Promise<HeldRootExecution> {
     store: createPgTurnEngineStore(pool!), model, tools: [], executeTool: async () => { throw new Error("unexpected fixture tool call") },
     rootTaskId: value.rootTaskId, taskId: value.rootTaskId, actorRole: "orchestrator", maxSteps: value.maxSteps,
     budget: { maxSteps: value.maxSteps }, now: () => new Date(), signal: controller.signal,
-    idFactory: scoped => scoped.endsWith(":step:0") ? value.rootStepId : scoped,
+    idFactory: rootStepFixtureIdFactory(value.turnId, value.rootStepId),
   }).run()
   let timeout: ReturnType<typeof setTimeout> | undefined
   try {

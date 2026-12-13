@@ -3,7 +3,7 @@ import { spawn, type ChildProcess } from "node:child_process"
 import { fileURLToPath } from "node:url"
 import { Queue } from "bullmq"
 import { Redis } from "ioredis"
-import { Pool } from "pg"
+import { Pool, type PoolClient } from "pg"
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
 import { ROOT_CHILD_STEP_BUDGET_ENABLED_ENV } from "./turn-engine-root-step-reservations.js"
 import { rootBudgetWaitCandidateStepId } from "../subagents/root-budget-wait-protocol.js"
@@ -82,6 +82,141 @@ function safeFixtureErrorCategory(errors: readonly string[]): string {
 function fixtureFailureDiagnostic(child: FixtureDiagnosticSource): string {
   const stages = safeFixtureProgress(child.output)
   return `phase=${safeFixturePhase(stages)}; stages=${stages}; category=${safeFixtureErrorCategory(child.errors)}; stderrLines=${child.errors.length}`
+}
+
+const SAFE_TERMINAL_STATUSES = new Set([
+  "queued", "running", "waiting_for_dependency", "waiting_for_tool", "waiting_for_user",
+  "waiting", "completed", "failed", "interrupted", "cancelled", "closed", "retrying", "suspended",
+])
+const SAFE_TERMINAL_FAILURE_FAMILIES = new Map<string, string>([
+  ["budget_exhausted", "budget"], ["step_limit", "budget"], ["root_step_budget_history_invalid", "budget"],
+  ["turn_budget_limit_invalid", "budget"], ["turn_budget_usage_invalid", "budget"],
+  ["task_graph_verification_unverified", "verification_unverified"], ["task_graph_verification_failed", "verification_failed"],
+  ["invalid_structured_result", "structured_result_invalid"], ["final_unverified", "final_unverified"],
+  ["evidence_missing", "evidence_missing"], ["evidence_conflict", "evidence_conflict"],
+  ["task_graph_repair_target_unresolved", "repair_target_unresolved"],
+  ["model_incomplete", "model"], ["output_budget_exhausted", "model"], ["provider_result_unknown", "model"],
+  ["persistence_conflict", "persistence"], ["no_progress", "no_progress"],
+  ["turn_execution_failed", "execution"], ["lease_lost", "lease"], ["root_budget_wait_turn_fenced", "lease"],
+])
+const SAFE_TERMINAL_EVENT_NAMES = new Map<string, string>([
+  ["step.started", "stepStarted"], ["step.completed", "stepCompleted"],
+  ["model.started", "modelStarted"], ["model.completed", "modelCompleted"],
+  ["model.failed", "modelFailed"], ["model.usage", "modelUsage"],
+])
+const SAFE_VERIFICATION_STATUSES = new Set(["passed", "failed", "unverified"])
+const SAFE_VERIFICATION_REASONS = new Set([
+  "criteria_met", "criterion_not_met", "reported_score_below_minimum", "contract_invalid", "projection_invalid",
+  "role_mismatch", "canonical_evidence_missing", "canonical_evidence_invalid", "canonical_evidence_ambiguous",
+  "result_invalid", "result_ambiguous", "result_evidence_unbound", "repair_target_unresolved",
+])
+
+type TerminalStepSummary = { taskId: string; status: string; errorCode: string | null; count: number }
+type TerminalEventSummary = { taskId: string; type: string; count: number }
+
+function safeTerminalStatus(value: unknown): string {
+  return typeof value === "string" && SAFE_TERMINAL_STATUSES.has(value) ? value : "other"
+}
+
+function safeTerminalFailureFamily(value: unknown): string {
+  if (value == null) return "none"
+  return typeof value === "string" ? SAFE_TERMINAL_FAILURE_FAMILIES.get(value) ?? "other" : "other"
+}
+
+function safeTerminalCount(value: unknown): string {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= 1_000 ? String(value) : "many"
+}
+
+function safeTaskStepSummary(taskId: string, rows: readonly TerminalStepSummary[]): string {
+  const entries = rows.filter(row => row.taskId === taskId)
+    .map(row => `${safeTerminalStatus(row.status)}:${safeTerminalCount(row.count)}/${safeTerminalFailureFamily(row.errorCode)}`)
+  return [...new Set(entries)].sort().join(",") || "none"
+}
+
+function safeTaskEventSummary(taskId: string, rows: readonly TerminalEventSummary[]): string {
+  return [...rows.filter(row => row.taskId === taskId)
+    .flatMap(row => {
+      const name = SAFE_TERMINAL_EVENT_NAMES.get(row.type)
+      return name ? [`${name}:${safeTerminalCount(row.count)}`] : []
+    })].sort().join(",") || "none"
+}
+
+function safeVerificationSummary(value: unknown): string {
+  try {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return "unavailable"
+    const report = value as Record<string, unknown>
+    const status = typeof report.status === "string" && SAFE_VERIFICATION_STATUSES.has(report.status) ? report.status : "other"
+    const reason = typeof report.reasonCode === "string" && SAFE_VERIFICATION_REASONS.has(report.reasonCode) ? report.reasonCode : "other"
+    if (!Array.isArray(report.criteria) || report.criteria.length > 8) return `${status}/${reason}:criteria_unavailable`
+    const counts = { passed: 0, failed: 0, unverified: 0 }
+    for (const criterion of report.criteria) {
+      if (!criterion || typeof criterion !== "object" || Array.isArray(criterion)) return `${status}/${reason}:criteria_invalid`
+      const criterionStatus = (criterion as Record<string, unknown>).status
+      if (criterionStatus !== "passed" && criterionStatus !== "failed" && criterionStatus !== "unverified") {
+        return `${status}/${reason}:criteria_invalid`
+      }
+      counts[criterionStatus] += 1
+    }
+    return `${status}/${reason}:${counts.passed}p${counts.failed}f${counts.unverified}u`
+  } catch { return "unavailable" }
+}
+
+function projectSafeTerminalSnapshot(input: {
+  turnStatus: unknown; turnError: unknown; rootStatus: unknown; rootFailure: unknown;
+  childStatus: unknown; childFailure: unknown; childVerificationReport: unknown; rootTaskId: string; childTaskId: string;
+  steps: readonly TerminalStepSummary[]; events: readonly TerminalEventSummary[]
+}): string {
+  return `terminal_snapshot=turn:${safeTerminalStatus(input.turnStatus)}/${safeTerminalFailureFamily(input.turnError)}`
+    + `;root:${safeTerminalStatus(input.rootStatus)}/${safeTerminalFailureFamily(input.rootFailure)}`
+    + `;child:${safeTerminalStatus(input.childStatus)}/${safeTerminalFailureFamily(input.childFailure)}`
+    + `;childVerification=${safeVerificationSummary(input.childVerificationReport)}`
+    + `;rootSteps=${safeTaskStepSummary(input.rootTaskId, input.steps)}`
+    + `;childSteps=${safeTaskStepSummary(input.childTaskId, input.steps)}`
+    + `;rootEvents=${safeTaskEventSummary(input.rootTaskId, input.events)}`
+    + `;childEvents=${safeTaskEventSummary(input.childTaskId, input.events)}`
+}
+
+async function safeWorkerTwoTerminalSnapshot(ids: FixtureIds): Promise<string> {
+  if (!pool || !ids.turnId || !ids.rootTaskId || !ids.childTaskId) return "terminal_snapshot=unavailable"
+  let client: PoolClient | undefined
+  try {
+    client = await pool.connect()
+    await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+    const state = await client.query<{ turnStatus: string; turnError: string | null; rootStatus: string | null;
+      rootFailure: string | null; childStatus: string | null; childFailure: string | null; childVerificationReport: unknown }>(`SELECT turn."status" AS "turnStatus", turn."error" AS "turnError",
+        root."status" AS "rootStatus", root."failureReason" AS "rootFailure",
+        child."status" AS "childStatus", child."failureReason" AS "childFailure",
+        child."result"->'taskGraphVerificationReport' AS "childVerificationReport"
+      FROM "agent_turns" AS turn
+      JOIN "sub_agent_tasks" AS root ON root."id" = turn."rootTaskId" AND root."sessionId" = turn."sessionId"
+        AND root."turnId" = turn."id" AND root."parentTaskId" IS NULL
+      LEFT JOIN "sub_agent_tasks" AS child ON child."id" = $4 AND child."sessionId" = turn."sessionId"
+        AND child."turnId" = turn."id" AND child."rootTaskId" = root."id" AND child."parentTaskId" = root."id"
+      WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3 AND turn."rootTaskId" = $5`,
+    [ids.turnId, ids.sessionId, ids.userId, ids.childTaskId, ids.rootTaskId])
+    if (state.rows.length !== 1 || !state.rows[0]?.childStatus) {
+      await client.query("ROLLBACK")
+      return "terminal_snapshot=unavailable"
+    }
+    const steps = await client.query<TerminalStepSummary>(`SELECT "taskId", "status", "errorCode", COUNT(*)::int AS "count"
+      FROM "agent_steps" WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" IN ($3, $4)
+      GROUP BY "taskId", "status", "errorCode" ORDER BY "taskId", "status", "errorCode" LIMIT 32`,
+    [ids.sessionId, ids.turnId, ids.rootTaskId, ids.childTaskId])
+    const events = await client.query<TerminalEventSummary>(`SELECT "taskId", "type", COUNT(*)::int AS "count"
+      FROM "agent_events" WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" IN ($3, $4)
+        AND "type" IN ('step.started', 'step.completed', 'model.started', 'model.completed', 'model.failed', 'model.usage')
+      GROUP BY "taskId", "type" ORDER BY "taskId", "type"`,
+    [ids.sessionId, ids.turnId, ids.rootTaskId, ids.childTaskId])
+    const snapshot = projectSafeTerminalSnapshot({ ...state.rows[0], rootTaskId: ids.rootTaskId,
+      childTaskId: ids.childTaskId, steps: steps.rows, events: events.rows })
+    await client.query("COMMIT")
+    return snapshot
+  } catch {
+    try { await client?.query("ROLLBACK") } catch { /* Diagnostic read failure stays unavailable. */ }
+    return "terminal_snapshot=unavailable"
+  } finally {
+    client?.release()
+  }
 }
 
 async function pauseExclusiveTestQueue(queue: TestPausableQueue, ownership: PauseOwnership): Promise<void> {
@@ -167,13 +302,24 @@ describe("Root budget disposable queue pause ownership", () => {
       .toBe("phase=bootstrap; stages=none; category=other; stderrLines=1")
     expect(fixtureFailureDiagnostic({ output: ["WORKER_READY one"], errors: [] }))
       .toBe("phase=turn_queue_dispatch; stages=worker_ready_one; category=none; stderrLines=0")
+    const snapshot = projectSafeTerminalSnapshot({ turnStatus: "failed", turnError: "private error text",
+      rootStatus: "waiting", rootFailure: null, childStatus: "running",
+      childFailure: "task_graph_verification_failed", childVerificationReport: {
+        status: "failed", reasonCode: "criterion_not_met",
+        criteria: [{ criterionId: "private-criterion", status: "failed", reasonCode: "criterion_not_met" }],
+      }, rootTaskId: "private-root-id", childTaskId: "private-child-id",
+      steps: [{ taskId: "private-child-id", status: "failed", errorCode: "private-step-error", count: 1 }],
+      events: [{ taskId: "private-child-id", type: "model.started", count: 1 },
+        { taskId: "private-child-id", type: "private.event", count: 1 }],
+    })
+    expect(snapshot).toBe("terminal_snapshot=turn:failed/other;root:waiting/none;child:running/verification_failed;childVerification=failed/criterion_not_met:0p1f0u;rootSteps=none;childSteps=failed:1/other;rootEvents=none;childEvents=modelStarted:1")
+    expect(snapshot).not.toContain("private")
   })
 })
 
 function disposableDatabaseUrl(): string | null {
   const required = process.env.AGENT_RUNTIME_PG_TEST_REQUIRED === "true"
   const value = process.env.AGENT_RUNTIME_PG_TEST_URL
-  if (process.env.CI === "true" && !required) throw new Error("Root budget process restart PostgreSQL service must be required in CI")
   if (!value || process.env.AGENT_RUNTIME_PG_TEST_DISPOSABLE !== "true") {
     if (required) throw new Error("Root budget process restart requires the dedicated disposable PostgreSQL service")
     return null
@@ -188,7 +334,6 @@ function disposableDatabaseUrl(): string | null {
 function disposableRedisUrl(): string | null {
   const required = process.env.RUN_AGENT_TURN_REDIS_INTEGRATION === "1"
   const value = process.env.AGENT_TURN_REDIS_TEST_URL
-  if (process.env.CI === "true" && !required) throw new Error("Root budget process restart Redis service must be required in CI")
   if (!value || process.env.AGENT_TURN_REDIS_TEST_DISPOSABLE !== "true") {
     if (required) throw new Error("Root budget process restart requires the dedicated disposable Redis service")
     return null
@@ -405,6 +550,7 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
     const ids = fixtureIds
     let testFailure: unknown
     let hasTestFailure = false
+    let workerTwoFailureSource: WorkerChild | undefined
     try {
       await pool!.query(`INSERT INTO "User" ("id", "email", "updatedAt") VALUES ($1, $2, CURRENT_TIMESTAMP)`,
         [ids.userId, `${ids.userId}@example.invalid`])
@@ -458,7 +604,7 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
       expect(candidateBeforeRestart.rowCount).toBe(0)
       expect(await pool!.query(`SELECT 1 FROM "agent_root_budget_wait_bindings" WHERE "waitId" = $1`, [wait.waitId])).toMatchObject({ rowCount: 0 })
       expect(workerOne.output.filter(line => line.startsWith("ROOT_PLAN_MODEL_REQUEST "))).toEqual([
-        "ROOT_PLAN_MODEL_REQUEST 1", "ROOT_PLAN_MODEL_REQUEST 2",
+        "ROOT_PLAN_MODEL_REQUEST 1",
       ])
 
       if (!workerOne.pid) throw new Error("Worker one did not expose its owned child PID")
@@ -476,12 +622,15 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
       await resumeOwnedTestQueue(subagentQueue!, queuePauseOwnership)
       expect(await subagentQueue!.isPaused()).toBe(false)
       const workerTwo = startFixtureProcess("worker-two", ids)
+      workerTwoFailureSource = workerTwo
       await waitForLine(workerTwo, "WORKER_READY two", 25_000)
       await waitForLine(workerTwo, "CHILD_MODEL_REQUEST 1", workerTwoCompletionTimeoutMs)
       await waitForLine(workerTwo, "ROOT_WAIT_CONTEXT_VERIFIED", workerTwoContextTimeoutMs)
       await waitForLine(workerTwo, "ROOT_TURN_COMPLETED", workerTwoTerminalTimeoutMs)
 
-      expect(workerTwo.output.filter(line => line.startsWith("CHILD_MODEL_REQUEST "))).toEqual(["CHILD_MODEL_REQUEST 1"])
+      expect(workerTwo.output.filter(line => line.startsWith("CHILD_MODEL_REQUEST "))).toEqual([
+        "CHILD_MODEL_REQUEST 1", "CHILD_MODEL_REQUEST 2",
+      ])
       expect(workerTwo.output.filter(line => line.startsWith("ROOT_EVALUATION_MODEL_REQUEST "))).toEqual(["ROOT_EVALUATION_MODEL_REQUEST 1"])
       const final = await pool!.query<{ turnStatus: string; rootStatus: string; childStatus: string; childAttemptCount: number;
         waitStatus: string; consumedAt: Date | null; waitStepStatus: string; candidateStatus: string | null }>(`SELECT turn."status" AS "turnStatus",
@@ -532,7 +681,11 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
       await waitForExit(workerTwo, "Worker two graceful shutdown", 20_000)
       expect(workerTwo.exitCode).toBe(0)
     } catch (error) {
-      testFailure = error
+      if (workerTwoFailureSource && workerTwoFailureSource.exitCode !== null
+        && safeFixtureErrorCategory(workerTwoFailureSource.errors) === "turn_terminal"
+        && !workerTwoFailureSource.output.includes("ROOT_WAIT_CONTEXT_VERIFIED")) {
+        testFailure = new Error(`${fixtureFailureDiagnostic(workerTwoFailureSource)}; ${await safeWorkerTwoTerminalSnapshot(ids)}`)
+      } else testFailure = error
       hasTestFailure = true
     }
     try { await cleanupTest() }

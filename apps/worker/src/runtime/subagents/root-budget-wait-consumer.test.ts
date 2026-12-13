@@ -27,7 +27,7 @@ function outcome(values: Record<string, unknown> = {}) {
 function waitRow(values: Record<string, unknown> = {}) {
   return {
     id: ids.wait, userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId: ids.root,
-    stepId: ids.waitStep, idempotencyKey: "root-budget-wait:turn-1:source-step", protocolVersion: ROOT_BUDGET_WAIT_PROTOCOL_V1,
+    stepId: ids.waitStep, idempotencyKey: "root-budget-wait:turn-1:source-step", protocolVersion: 1,
     anchorKind: "task_graph", anchorReceiptEventId: ids.event, anchorStepId: ids.anchorStep, anchorStepOrdinal: 0, anchorRevision: 1,
     targetTaskIds: [ids.target], matchedTaskIds: [ids.target], status: "ready", errorCode: null,
     deadlineAt, result: outcome(), createdAt, updatedAt: resolvedAt, resolvedAt, suspendedAt: null, consumedAt: null,
@@ -115,6 +115,12 @@ describe("Root budget wait consumer", () => {
     expect(fake.pool.query).not.toHaveBeenCalled()
     expect(fake.queries.some(sql => sql.startsWith("BEGIN ISOLATION LEVEL READ COMMITTED"))).toBe(true)
     expect(fake.queries.some(sql => sql.includes('FROM "agent_sessions" AS session'))).toBe(true)
+  })
+
+  it.each([0, 2, ROOT_BUDGET_WAIT_PROTOCOL_V1, null])("rejects unsupported persisted protocol version %s", async protocolVersion => {
+    const fake = fixture({ waits: [waitRow({ protocolVersion })] })
+    await expect(fake.run(ids.postStep)).rejects.toThrow("root_budget_wait_wait_scope_invalid")
+    expect(fake.queries.some(sql => sql.startsWith("UPDATE "))).toBe(false)
   })
 
   it("rejects owner or lease drift before reading wait records", async () => {
