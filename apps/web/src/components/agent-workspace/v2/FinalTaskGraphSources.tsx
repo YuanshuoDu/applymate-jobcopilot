@@ -14,6 +14,7 @@ import { parseObjectiveTailorFinalOutcomesFromContent } from '@/lib/agent/sessio
 import { readObjectiveTailorSourceGroups } from '@/lib/agent/session/objective-tailor-source-groups'
 import { taskGraphPlanLabel, type TaskGraphPlanLabelKey } from '@/lib/task-graph-plan-labels'
 import { ObjectiveContributingJobs } from './ObjectiveContributingJobs'
+import { ObjectiveSourceToolReceipts } from './ObjectiveSourceToolReceipts'
 import { TaskGraphVerificationSummary } from './TaskGraphVerificationSummary'
 import { SelectedJobDraftArtifact } from './SelectedJobDraftArtifact'
 import { validArtifactRef, type DraftArtifactRef } from './draft-artifact-projection'
@@ -87,6 +88,8 @@ export function FinalTaskGraphSources({ content, sessionId, finalItemId, lang, n
   const selectedSourceKeys = new Set(activeGroup?.sourceKeys ?? [])
   const visibleSources = activeGroup ? manifest.sources.filter(source => selectedSourceKeys.has(source.sourceKey)) : manifest.sources
   const jobEvidenceExpectation = activeGroup ? objectiveJobEvidenceExpectation(finalOutcomes, activeGroup.group) : null
+  const receiptSource = activeGroup && jobEvidenceExpectation && selected && activeGroup.sourceKeys.includes(selected.sourceKey)
+    && selected.taskStatus === 'completed' && selected.resultState === 'valid' && isReceiptRole(selected.role) ? selected : null
   const readyDetail = activeRequest?.state === 'ready' ? activeRequest.detail : null
   const artifactRef = selected && readyDetail ? viewableSourceArtifactRef(manifest, selected, readyDetail) : null
   const viewerKey = selected && artifactRef ? artifactViewerKey({ sessionId, finalItemId, sourceKey: selected.sourceKey, artifactRef }) : undefined
@@ -115,6 +118,9 @@ export function FinalTaskGraphSources({ content, sessionId, finalItemId, lang, n
               ? <SourceDetail detail={activeRequest.detail} lang={lang} canViewArtifact={artifactRef !== null}
                 viewerKey={viewerKey} sessionId={sessionId} />
               : <p role="status">{label('agent.taskGraph.sources.unavailable')}</p>}
+          {receiptSource && activeGroup && <ObjectiveSourceToolReceipts key={`${receiptSource.sourceKey}:${activeGroup.graphRevision}:${receiptSource.role}`}
+            sessionId={sessionId} finalItemId={finalItemId} sourceKey={receiptSource.sourceKey} graphRevision={activeGroup.graphRevision}
+            role={receiptSource.role as 'scout' | 'analyst'} lang={lang} />}
         </div>}
       </li>
     })}</ul>
@@ -191,6 +197,7 @@ function statusLabel(status: TaskGraphSourceTaskStatus): TaskGraphPlanLabelKey {
 }
 function resultLabel(state: TaskGraphSourceResultState): TaskGraphPlanLabelKey { return `agent.taskGraph.sources.resultState.${state}` }
 function resultStatusLabel(status: TaskGraphSourceRoleResultStatus): TaskGraphPlanLabelKey { return `agent.taskGraph.sources.resultStatus.${status}` }
+function isReceiptRole(role: TaskGraphSourceRole): role is 'scout' | 'analyst' { return role === 'scout' || role === 'analyst' }
 
 function record(value: unknown): Record<string, unknown> | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null

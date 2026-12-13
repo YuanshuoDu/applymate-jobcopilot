@@ -2,7 +2,7 @@ let bootstrap, pool, wakeupConsumer, closeRedisConnections, stop
 let stdinBuffer = ""
 const waitingCommands = new Map(), queuedCommands = new Set()
 const shutdown = new Promise(resolve => { stop = resolve })
-const [, , mode, rawScope] = process.argv
+const [, , mode, rawScope, receiptPhase] = process.argv
 
 function say(value) { process.stdout.write(`${value}\n`) }
 function scopeFromArgs() {
@@ -52,6 +52,9 @@ function waitForCommand(command) {
 
 async function run() {
   const scope = scopeFromArgs(), { db } = guardedServices()
+  if (receiptPhase !== undefined && (mode !== "resume" || receiptPhase !== "interrupt" && receiptPhase !== "recover")) {
+    throw new Error("fixture_receipt_phase_invalid")
+  }
   Object.assign(process.env, {
     ENABLE_AGENT_TASK_GRAPH_PLANNING: "1", ENABLE_AGENT_CHILD_EXECUTION: "1", ENABLE_AGENT_WAIT_RESOLVER: "1",
     ENABLE_AGENT_OBJECTIVE_TAILOR: "0", ENABLE_AGENT_OBJECTIVE_TAILOR_WAVES: "1",
@@ -72,6 +75,17 @@ async function run() {
   const deps = { roleResultSchema: roles.ROLE_RESULT_SCHEMA, writerArtifactReferenceFromTaskContext: dependency.writerArtifactReferenceFromTaskContext,
     writerReviewDependencyFromTaskContext: reviewFeedback.writerReviewDependencyFromTaskContext }
   const models = modelFixture.createObjectiveTailorWaveModels({ deps, ...scope, mode, say, waitForCommand })
+  const receiptReplay = receiptPhase ? await import("./objective-tailor-wave-replay.fixture.mjs") : undefined
+  const receiptReplayState = { taskId: null }
+  const childModel = async input => {
+    const model = await models.childModel(input)
+    return receiptReplay ? receiptReplay.wrapObjectiveTailorWaveReceiptModel(model, input, {
+      phase: receiptPhase, state: receiptReplayState, owner: scope, roleResultSchema: deps.roleResultSchema, say, waitForCommand,
+    }) : model
+  }
+  const jobDiscoveryClient = receiptReplay ? receiptReplay.createObjectiveTailorWaveReceiptDiscoveryClient({
+    pool, owner: scope, state: receiptReplayState,
+  }) : undefined
   const rootModelFactory = async input => {
     const state = input?.state, stateScope = state?.scope
     if (input?.userId !== scope.userId || stateScope?.userId !== scope.userId
@@ -139,7 +153,7 @@ async function run() {
   bootstrap = await worker.startProductionWorkerRuntime({ pool, workerId: `objective-tailor-wave-${mode}-${process.pid}`,
     productionFlags, onBootstrapReady(value) { bootstrap = value }, startAgentRunWorker() {} }, {
     createOptionalProductionChildExecutor: options => options.enabled ? child.createOptionalProductionChildExecutor({ ...options,
-      authorizeUsage, modelRuntimeFactory: models.childModel }) : undefined,
+      authorizeUsage, modelRuntimeFactory: childModel, ...(jobDiscoveryClient ? { jobDiscoveryClient } : {}) }) : undefined,
     createCanonicalTurnRuntime: (runtimePool, productionOptions) => runtime.createCanonicalTurnRuntime(runtimePool, {
       ...productionOptions, ...templates.taskGraphRuntimeOptions(diagnosticCommandPort), modelRuntimeFactory: rootModelFactory, authorizeUsage,
     }),
