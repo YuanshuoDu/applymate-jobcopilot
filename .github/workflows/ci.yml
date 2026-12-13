@@ -592,6 +592,79 @@ jobs:
         env:
           DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
         run: pnpm --filter @jobcopilot/web exec prisma migrate deploy --schema prisma/schema.prisma
+      - name: Verify child-attempt recovery journal ACL on disposable PostgreSQL
+        env:
+          CI: "true"
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          AGENT_RUNTIME_PG_TEST_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          AGENT_RUNTIME_PG_TEST_DISPOSABLE: "true"
+          AGENT_RUNTIME_PG_TEST_REQUIRED: "true"
+          RESULT_PATH: ${{ runner.temp }}/child-attempt-recovery-journal-vitest.json
+        shell: bash
+        run: |
+          set -euo pipefail
+          readonly EXPECTED_PG_URL=postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          trap 'rm -f -- "$RESULT_PATH" > /dev/null 2>&1' EXIT
+          if ! rm -f -- "$RESULT_PATH" > /dev/null 2>&1; then
+            echo 'child_attempt_journal_report_failed' >&2
+            exit 1
+          fi
+          if [[ "$CI" != true || "$DATABASE_URL" != "$EXPECTED_PG_URL" || "$AGENT_RUNTIME_PG_TEST_URL" != "$EXPECTED_PG_URL" || "$AGENT_RUNTIME_PG_TEST_DISPOSABLE" != true || "$AGENT_RUNTIME_PG_TEST_REQUIRED" != true ]]; then
+            echo 'child_attempt_journal_guard_failed' >&2
+            exit 1
+          fi
+          TEST_STATUS=0
+          pnpm --filter @jobcopilot/worker exec vitest run --no-file-parallelism \
+            src/runtime/subagents/child-attempt-crash-recovery-journal.pg.integration.test.ts \
+            --reporter=json --outputFile.json="$RESULT_PATH" > /dev/null 2>&1 || TEST_STATUS=$?
+          node - "$RESULT_PATH" "$TEST_STATUS" <<'NODE'
+          try {
+            const { readFileSync } = require("node:fs")
+            const path = require("node:path")
+            const report = JSON.parse(readFileSync(process.argv[2], "utf8"))
+            const testStatus = Number(process.argv[3])
+            const suites = Array.isArray(report.testResults) ? report.testResults : []
+            const expected = path.resolve(process.env.GITHUB_WORKSPACE, "apps/worker/src/runtime/subagents/child-attempt-crash-recovery-journal.pg.integration.test.ts")
+            const testLabels = new Map([
+              ["keeps default ACL grants and inherited candidate permissions off both tables", "acl"],
+              ["rejects new and updated self-root rows while retaining historical rows and delete fences", "self_root"],
+              ["has no foreign-key cascade from mutable task history", "history_fk"],
+            ])
+            const category = message => {
+              if (/23514|check constraint/i.test(message)) return "check_constraint"
+              if (/23503|foreign key/i.test(message)) return "foreign_key"
+              if (/row[- ]level security|row_security|\brls\b/i.test(message)) return "row_security"
+              if (/42501|permission denied/i.test(message)) return "permission"
+              if (/42P01|42704|does not exist/i.test(message)) return "missing_object"
+              if (/ECONNREFUSED|ETIMEDOUT|timeout|connection/i.test(message)) return "connection"
+              if (/AssertionError|expected|to equal|to be/i.test(message)) return "assertion_mismatch"
+              return "other"
+            }
+            const tests = suites.length === 1 && Array.isArray(suites[0].assertionResults) ? suites[0].assertionResults : []
+            const valid = Array.isArray(report.testResults) && testStatus === 0 && report.success === true && report.numTotalTests === 3 && report.numPassedTests === 3
+              && report.numFailedTests === 0 && report.numPendingTests === 0 && suites.length === 1
+              && suites[0].name === expected && suites[0].status === "passed" && tests.length === 3
+              && tests.every(test => test.status === "passed")
+            if (!valid) {
+              for (const test of tests.filter(result => result.status !== "passed")) {
+                const label = testLabels.get(test.title) ?? "unknown_case"
+                const failure = Array.isArray(test.failureMessages) ? test.failureMessages.join(" ") : ""
+                console.error(`child_attempt_journal_case_failed:${label}:${test.status === "skipped" ? "not_passed" : category(failure)}`)
+              }
+              for (const suite of suites) {
+                const failure = [suite.message, ...(Array.isArray(suite.failureMessages) ? suite.failureMessages : [])].filter(Boolean).join(" ")
+                if (failure) console.error(`child_attempt_journal_suite_failed:${category(failure)}`)
+              }
+              console.error("child_attempt_journal_report_failed:counts_or_status")
+              process.exitCode = 1
+            } else {
+              console.log("child_attempt_journal_acl_passed_3")
+            }
+          } catch {
+            console.error("child_attempt_journal_report_failed")
+            process.exitCode = 1
+          }
+          NODE
       - name: Verify session-control recovery claims and rotation on disposable PostgreSQL
         env:
           CI: "true"
@@ -1517,6 +1590,11 @@ jobs:
           test "$AGENT_TURN_REDIS_TEST_DISPOSABLE" = "true"
           test "$REDIS_URL" = "$AGENT_TURN_REDIS_TEST_URL"
           pnpm --filter @jobcopilot/worker exec vitest run --no-file-parallelism src/runtime/subagents/durable-child-wait-pg.integration.test.ts
+      - name: Build Web workspace dependencies before SSE replay test
+        if: ${{ !cancelled() }}
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
+        run: pnpm turbo build --filter=@jobcopilot/web^...
       - name: Verify disconnected Worker event replay through the authenticated SSE route
         if: ${{ !cancelled() }}
         env:
