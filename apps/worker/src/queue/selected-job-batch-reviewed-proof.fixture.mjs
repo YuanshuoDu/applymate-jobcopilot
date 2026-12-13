@@ -5,6 +5,7 @@ const DIAGNOSTIC = "BATCH_REVIEWED_PROOF_DIAGNOSTIC"
 const PROOF_SCHEMA = "agent-harness.v2.selected-job-batch-reviewed-proof.v1"
 const SLOT_KEYS = "artifactId,contentHash,jobId,reviewHash,reviewerTaskId,slotId,sourceDigest,version,writerTaskId"
 const SLOTS = ["slot-1", "slot-2"]
+const READER_STAGES = new Set(["corrected_read", "initial_read", "stale_read"])
 const SHA = /^sha256:[a-f0-9]{64}$/
 const ID = /^[^\s\u0000-\u001f\u007f]{1,256}$/
 
@@ -102,10 +103,23 @@ async function run() {
     diagnostic.stage = "connect"
     client = await pool.connect()
     queryClient = { query: async (...args) => {
-      try { return await client.query(...args) }
-      catch (error) {
+      const readerStage = READER_STAGES.has(diagnostic.stage)
+      const boundary = readerStage ? readerQueryBoundary(args[0]) : "none"
+      if (readerStage) {
+        diagnostic.lastQueryBoundary = boundary
+        diagnostic.lastQueryRows = "unavailable"
+      }
+      try {
+        const result = await client.query(...args)
+        if (readerStage) diagnostic.lastQueryRows = rowBucket(result?.rows?.length)
+        return result
+      } catch (error) {
         diagnostic.queryFailure = true
         diagnostic.firstFailureStage ??= diagnostic.stage
+        if (readerStage) {
+          diagnostic.firstFailureBoundary ??= boundary
+          diagnostic.firstFailureRows ??= "unavailable"
+        }
         throw error
       }
     } }
@@ -127,20 +141,32 @@ async function run() {
       for (let index = 0; index < SLOTS.length; index++) {
         const expected = input.expectedSlots[index]
         diagnostic.stage = index === 0 ? "corrected_read" : "initial_read"
+        diagnostic.lastQueryBoundary = "none"
+        diagnostic.lastQueryRows = "unavailable"
         const proof = await readSelectedJobBatchReviewedArtifactWithClient(queryClient, {
           userId, ...scope, slotId: expected.slotId,
         })
         const valid = matches(proof, expected, scope, userId)
         if (index === 0) diagnostic.corrected = valid
         else diagnostic.initial = valid
-        if (!valid) diagnostic.firstFailureStage ??= diagnostic.stage
+        if (!valid) {
+          diagnostic.firstFailureStage ??= diagnostic.stage
+          diagnostic.firstFailureBoundary ??= diagnostic.lastQueryBoundary
+          diagnostic.firstFailureRows ??= diagnostic.lastQueryRows
+        }
       }
       diagnostic.stage = "stale_read"
+      diagnostic.lastQueryBoundary = "none"
+      diagnostic.lastQueryRows = "unavailable"
       const stale = await readSelectedJobBatchReviewedArtifactWithClient(queryClient, {
         userId, ...scope, graphRevision: staleGraphRevision, slotId: SLOTS[0],
       })
       diagnostic.staleRevisionRejected = stale === null
-      if (!diagnostic.staleRevisionRejected) diagnostic.firstFailureStage ??= diagnostic.stage
+      if (!diagnostic.staleRevisionRejected) {
+        diagnostic.firstFailureStage ??= diagnostic.stage
+        diagnostic.firstFailureBoundary ??= diagnostic.lastQueryBoundary
+        diagnostic.firstFailureRows ??= diagnostic.lastQueryRows
+      }
       diagnostic.proofReadsCompleted = true
     } else {
       diagnostic.stage = "owner_scope"
@@ -171,12 +197,39 @@ async function run() {
   } else process.stdout.write(diagnosticLine("proof_result"))
 }
 
+function readerQueryBoundary(query) {
+  const text = typeof query === "string" ? query : record(query) && typeof query.text === "string" ? query.text : ""
+  const sql = text.toLowerCase().replace(/\s+/g, " ")
+  if (sql.includes('"agent_artifact_review"')) return "review_receipt"
+  if (sql.includes('"agent_artifact_version"') && sql.includes('"agent_artifact"')) return "draft_head"
+  if (sql.includes('"agent_artifact_version"')) return "artifact_version"
+  if (sql.includes('"agent_items"')) return "tool_items"
+  if (sql.includes('"agent_events"')) return sql.includes("idempotencykey") ? "tool_events" : "tool_lifecycle"
+  if (sql.includes('"agent_turns"') && sql.includes('"sub_agent_tasks"')) return "graph_binding"
+  if (sql.includes('"sub_agent_tasks"')) return "task_context"
+  if (sql.includes('"agent_turns"')) return "turn_binding"
+  if (sql.includes('"user"')) return "user_source"
+  if (sql.includes('"job"')) return "job_source"
+  if (sql.includes('"resume"')) return "resume_source"
+  if (sql.includes("persona_facts")) return "persona_source"
+  return "other_read"
+}
+
+function rowBucket(count) {
+  if (!Number.isSafeInteger(count) || count < 0) return "unavailable"
+  if (count === 0) return "zero"
+  if (count === 1) return "one"
+  if (count === 2) return "two"
+  return "three_plus"
+}
+
 const diagnostic = { stage: "service_guard", proofReadsCompleted: false, corrected: false,
-  initial: false, staleRevisionRejected: false, queryFailure: false, firstFailureStage: null }
+  initial: false, staleRevisionRejected: false, queryFailure: false, firstFailureStage: null,
+  lastQueryBoundary: "none", lastQueryRows: "unavailable", firstFailureBoundary: null, firstFailureRows: null }
 function diagnosticLine(outcome) {
   const stage = diagnostic.firstFailureStage ?? diagnostic.stage
-  return `${DIAGNOSTIC} ${outcome} ${stage} ${diagnostic.proofReadsCompleted} ${diagnostic.corrected}`
-    + ` ${diagnostic.initial} ${diagnostic.staleRevisionRejected} ${diagnostic.queryFailure}\n`
+  return [DIAGNOSTIC, outcome, stage, diagnostic.firstFailureBoundary ?? "none", diagnostic.firstFailureRows ?? "unavailable",
+    diagnostic.proofReadsCompleted, diagnostic.corrected, diagnostic.initial, diagnostic.staleRevisionRejected, diagnostic.queryFailure].join(" ") + "\n"
 }
 
 run().catch(() => {

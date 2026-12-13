@@ -87,9 +87,14 @@ const REVIEWED_PROOF_DIAGNOSTIC_MARKER = "BATCH_REVIEWED_PROOF_DIAGNOSTIC"
 const REVIEWED_PROOF_DIAGNOSTIC_OUTCOMES = ["proof_result", "child_exception"] as const
 const REVIEWED_PROOF_DIAGNOSTIC_STAGES = ["unknown", "service_guard", "input", "module_load", "connect", "begin", "source_fence",
   "session_read", "turn_read", "owner_scope", "corrected_read", "initial_read", "stale_read", "rollback", "release", "pool_close", "complete"] as const
+const REVIEWED_PROOF_QUERY_BOUNDARIES = ["none", "other_read", "turn_binding", "graph_binding", "task_context", "user_source",
+  "job_source", "resume_source", "persona_source", "draft_head", "artifact_version", "review_receipt", "tool_items", "tool_events", "tool_lifecycle"] as const
+const REVIEWED_PROOF_QUERY_ROWS = ["unavailable", "zero", "one", "two", "three_plus"] as const
 type ReviewedProofDiagnostic = Readonly<{
   outcome: typeof REVIEWED_PROOF_DIAGNOSTIC_OUTCOMES[number]
   stage: typeof REVIEWED_PROOF_DIAGNOSTIC_STAGES[number]
+  queryBoundary: typeof REVIEWED_PROOF_QUERY_BOUNDARIES[number]
+  queryRows: typeof REVIEWED_PROOF_QUERY_ROWS[number]
   proofReadsCompleted: boolean
   corrected: boolean
   initial: boolean
@@ -97,8 +102,8 @@ type ReviewedProofDiagnostic = Readonly<{
   queryFailure: boolean
 }>
 type ReviewedProofRun = Readonly<{ ok: true; diagnostic: null } | { ok: false; diagnostic: ReviewedProofDiagnostic | Readonly<{
-  outcome: "timeout" | "spawn_error" | "invalid_output"; stage: "unknown"; proofReadsCompleted: false
-  corrected: false; initial: false; staleRevisionRejected: false; queryFailure: false
+  outcome: "timeout" | "spawn_error" | "invalid_output"; stage: "unknown"; queryBoundary: "none"; queryRows: "unavailable"
+  proofReadsCompleted: false; corrected: false; initial: false; staleRevisionRejected: false; queryFailure: false
 }> }>
 let worker: Fixture | undefined
 let connected = false
@@ -196,25 +201,28 @@ async function stopWorker(child: Fixture | undefined): Promise<void> {
 
 function decodeReviewedProofDiagnostic(line: string): ReviewedProofDiagnostic | null {
   const fields = line.split(" ")
-  if (fields.length !== 8 || fields[0] !== REVIEWED_PROOF_DIAGNOSTIC_MARKER
+  if (fields.length !== 10 || fields[0] !== REVIEWED_PROOF_DIAGNOSTIC_MARKER
     || !REVIEWED_PROOF_DIAGNOSTIC_OUTCOMES.includes(fields[1] as typeof REVIEWED_PROOF_DIAGNOSTIC_OUTCOMES[number])
     || !REVIEWED_PROOF_DIAGNOSTIC_STAGES.includes(fields[2] as typeof REVIEWED_PROOF_DIAGNOSTIC_STAGES[number])
-    || fields.slice(3).some(value => value !== "true" && value !== "false")
+    || !REVIEWED_PROOF_QUERY_BOUNDARIES.includes(fields[3] as typeof REVIEWED_PROOF_QUERY_BOUNDARIES[number])
+    || !REVIEWED_PROOF_QUERY_ROWS.includes(fields[4] as typeof REVIEWED_PROOF_QUERY_ROWS[number])
+    || fields.slice(5).some(value => value !== "true" && value !== "false")
     || fields[1] === "proof_result" && fields[2] === "unknown") return null
-  const [outcome, stage, proofReadsCompleted, corrected, initial, staleRevisionRejected, queryFailure] = fields.slice(1)
+  const [outcome, stage, queryBoundary, queryRows, proofReadsCompleted, corrected, initial, staleRevisionRejected, queryFailure] = fields.slice(1)
   return { outcome: outcome as ReviewedProofDiagnostic["outcome"], stage: stage as ReviewedProofDiagnostic["stage"],
+    queryBoundary: queryBoundary as ReviewedProofDiagnostic["queryBoundary"], queryRows: queryRows as ReviewedProofDiagnostic["queryRows"],
     proofReadsCompleted: proofReadsCompleted === "true", corrected: corrected === "true", initial: initial === "true",
     staleRevisionRejected: staleRevisionRejected === "true", queryFailure: queryFailure === "true" }
 }
 
 function reviewedProofRunFailure(outcome: "timeout" | "spawn_error" | "invalid_output"): ReviewedProofRun {
-  return { ok: false, diagnostic: { outcome, stage: "unknown", proofReadsCompleted: false,
-    corrected: false, initial: false, staleRevisionRejected: false, queryFailure: false } }
+  return { ok: false, diagnostic: { outcome, stage: "unknown", queryBoundary: "none", queryRows: "unavailable",
+    proofReadsCompleted: false, corrected: false, initial: false, staleRevisionRejected: false, queryFailure: false } }
 }
 
 function reviewedProofChildException(): ReviewedProofRun {
-  return { ok: false, diagnostic: { outcome: "child_exception", stage: "unknown", proofReadsCompleted: false,
-    corrected: false, initial: false, staleRevisionRejected: false, queryFailure: false } }
+  return { ok: false, diagnostic: { outcome: "child_exception", stage: "unknown", queryBoundary: "none", queryRows: "unavailable",
+    proofReadsCompleted: false, corrected: false, initial: false, staleRevisionRejected: false, queryFailure: false } }
 }
 
 async function runReviewedProofFixture(input: unknown): Promise<ReviewedProofRun> {
@@ -269,16 +277,17 @@ async function runReviewedProofFixture(input: unknown): Promise<ReviewedProofRun
 
 describe("reviewed batch proof diagnostic marker", () => {
   it("decodes only the closed enum and boolean fields", () => {
-    expect(decodeReviewedProofDiagnostic(`${REVIEWED_PROOF_DIAGNOSTIC_MARKER} proof_result complete true false true true false`))
-      .toEqual({ outcome: "proof_result", stage: "complete", proofReadsCompleted: true, corrected: false,
-        initial: true, staleRevisionRejected: true, queryFailure: false })
-    expect(decodeReviewedProofDiagnostic(`${REVIEWED_PROOF_DIAGNOSTIC_MARKER} child_exception unknown false false false false true`))
-      .toEqual({ outcome: "child_exception", stage: "unknown", proofReadsCompleted: false, corrected: false,
-        initial: false, staleRevisionRejected: false, queryFailure: true })
-    expect(decodeReviewedProofDiagnostic(`${REVIEWED_PROOF_DIAGNOSTIC_MARKER} proof_result unknown true false true true false`)).toBeNull()
-    expect(decodeReviewedProofDiagnostic(`${REVIEWED_PROOF_DIAGNOSTIC_MARKER} proof_result complete true false true true false extra`)).toBeNull()
-    expect(decodeReviewedProofDiagnostic(`${REVIEWED_PROOF_DIAGNOSTIC_MARKER} child_exception corrected_read true false false false true`))
-      .toMatchObject({ outcome: "child_exception", stage: "corrected_read", queryFailure: true })
+    expect(decodeReviewedProofDiagnostic(`${REVIEWED_PROOF_DIAGNOSTIC_MARKER} proof_result complete tool_events one true false true true false`))
+      .toEqual({ outcome: "proof_result", stage: "complete", queryBoundary: "tool_events", queryRows: "one",
+        proofReadsCompleted: true, corrected: false, initial: true, staleRevisionRejected: true, queryFailure: false })
+    expect(decodeReviewedProofDiagnostic(`${REVIEWED_PROOF_DIAGNOSTIC_MARKER} child_exception unknown none unavailable false false false false true`))
+      .toEqual({ outcome: "child_exception", stage: "unknown", queryBoundary: "none", queryRows: "unavailable",
+        proofReadsCompleted: false, corrected: false, initial: false, staleRevisionRejected: false, queryFailure: true })
+    expect(decodeReviewedProofDiagnostic(`${REVIEWED_PROOF_DIAGNOSTIC_MARKER} proof_result unknown none unavailable true false true true false`)).toBeNull()
+    expect(decodeReviewedProofDiagnostic(`${REVIEWED_PROOF_DIAGNOSTIC_MARKER} proof_result complete tool_events one true false true true false extra`)).toBeNull()
+    expect(decodeReviewedProofDiagnostic(`${REVIEWED_PROOF_DIAGNOSTIC_MARKER} child_exception corrected_read tool_events unavailable true false false false true`))
+      .toMatchObject({ outcome: "child_exception", stage: "corrected_read", queryBoundary: "tool_events", queryFailure: true })
+    expect(decodeReviewedProofDiagnostic(`${REVIEWED_PROOF_DIAGNOSTIC_MARKER} proof_result corrected_read private_table zero true false false false false`)).toBeNull()
   })
 })
 
