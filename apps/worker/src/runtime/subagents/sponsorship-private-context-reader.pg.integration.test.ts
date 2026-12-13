@@ -29,7 +29,7 @@ import { finalizeTurn, serializeFinalResponse } from "../finalizer.js"
 import { buildGroundedTaskGraphFinalResponse } from "./task-graph-final-response.js"
 import { buildTaskGraphFinalSourceManifest } from "./task-graph-final-source-manifest.js"
 import { formatTaskGraphFinalSummary } from "./task-graph-final-summary-format.js"
-import { readFinalSponsorshipRows, readFinalSponsorshipStatuses } from "./task-graph-final-sponsorship-verification.js"
+import { readFinalSponsorshipOmittedCount, readFinalSponsorshipRows, readFinalSponsorshipStatuses } from "./task-graph-final-sponsorship-verification.js"
 import { TASK_GRAPH_FINAL_SUMMARY_BINDING } from "./task-graph-final-summary-binding.js"
 import { createPgTaskGraphCommandPort } from "./pg-task-graph-command-port.js"
 import type { TaskGraphNativeCommandInput } from "./task-graph-command-port.js"
@@ -51,7 +51,7 @@ const SOURCE_CANARY = "PRIVATE-SOURCING-CANARY: visa sponsorship may be consider
 const MODEL = { provider: "fixture", model: "fixture-model" }
 
 type Fixture = Readonly<{ userId: string; sessionId: string; turnId: string; ownerId: string; jobIds: readonly [string, string];
-  unlistedJobId: string; foreignUserId: string; foreignJobId: string; suffix: string }>
+  unlistedJobId: string; overflowJobIds: readonly [string, string, string, string, string, string]; foreignUserId: string; foreignJobId: string; suffix: string }>
 type WaitMode = "all" | "any"
 type Scenario = WaitMode | "exact-available" | "exact-unavailable"
 type FinalProofSourceMode = "exact" | "canary"
@@ -154,12 +154,18 @@ const fixtures: Fixture[] = []
 
 function fixture(): Fixture {
   const suffix = randomUUID()
+  const candidateJobId = (ordinal: number) => {
+    const compact = suffix.replaceAll("-", "")
+    return `${compact.slice(0, 8)}-${compact.slice(8, 12)}-${compact.slice(12, 16)}-${compact.slice(16, 20)}-${compact.slice(20, 29)}${ordinal.toString(16).padStart(3, "0")}`
+  }
   const value: Fixture = {
     userId: `p3-sponsorship-private-user-${suffix}`,
     sessionId: `p3-sponsorship-private-session-${suffix}`,
     turnId: `p3-sponsorship-private-turn-${suffix}`,
     ownerId: `p3-sponsorship-private-owner-${suffix}`,
-    jobIds: [randomUUID(), randomUUID()], unlistedJobId: randomUUID(), foreignUserId: `p3-sponsorship-private-foreign-${suffix}`,
+    jobIds: [candidateJobId(1), candidateJobId(2)], unlistedJobId: candidateJobId(3),
+    overflowJobIds: [candidateJobId(4), candidateJobId(5), candidateJobId(6), candidateJobId(7), candidateJobId(8), candidateJobId(9)],
+    foreignUserId: `p3-sponsorship-private-foreign-${suffix}`,
     foreignJobId: randomUUID(), suffix,
   }
   fixtures.push(value)
@@ -205,6 +211,12 @@ async function seedFinalProof(pool: Pool, value: Fixture, mode: FinalProofSource
       ($3, $4, 'Foreign Employer', 'Backend Engineer', 'Ireland', 'saved', 'https://jobs.example.test/foreign',
       'A job owned by another user.', 'greenhouse', 'draft', CURRENT_TIMESTAMP)`,
   [value.unlistedJobId, value.userId, value.foreignJobId, value.foreignUserId])
+  for (const [index, jobId] of value.overflowJobIds.entries()) {
+    await pool.query(`INSERT INTO "Job" ("id", "userId", "company", "role", "location", "status", "url", "description", "source", "workflowState", "updatedAt")
+      VALUES ($1, $2, $3, 'Backend Engineer', 'Ireland', 'saved', $4, $5, 'greenhouse', 'draft', CURRENT_TIMESTAMP)`,
+    [jobId, value.userId, `Overflow Employer ${index + 1}`, `https://jobs.example.test/overflow-${index + 1}`,
+      finalProofSourceDescription("available", mode)])
+  }
 }
 
 function subagentLease(task: SubagentTaskRecord, ownerId: string): SubagentLease {
@@ -377,12 +389,18 @@ async function finishScout(input: {
   jobId: string
   candidateIndex: number
   url?: string
+  additionalCandidates?: readonly Readonly<{ jobId: string; candidateIndex: number; url?: string }>[]
 }): Promise<void> {
-  const evidenceId = `fixture-job-evidence-${input.candidateIndex}`
+  const candidateInputs = [{ jobId: input.jobId, candidateIndex: input.candidateIndex, ...(input.url ? { url: input.url } : {}) },
+    ...(input.additionalCandidates ?? [])]
+  const candidates = candidateInputs.map(candidate => ({ jobId: candidate.jobId, source: "greenhouse",
+    url: candidate.url ?? `https://jobs.example.test/role-${candidate.candidateIndex + 1}`,
+    evidenceIds: [`fixture-job-evidence-${candidate.candidateIndex}`] }))
   const structuredResult = {
     schemaVersion: ROLE_RESULT_SCHEMA, role: "scout", status: "completed",
-    candidates: [{ jobId: input.jobId, source: "greenhouse", url: input.url ?? `https://jobs.example.test/role-${input.candidateIndex + 1}`, evidenceIds: [evidenceId] }],
-    evidence: [{ id: evidenceId, kind: "job", ref: input.jobId, source: "greenhouse" }],
+    candidates,
+    evidence: candidateInputs.map(candidate => ({ id: `fixture-job-evidence-${candidate.candidateIndex}`, kind: "job",
+      ref: candidate.jobId, source: "greenhouse" })),
     summary: "A saved job listing was read for this fixture.",
   }
   const finalText = JSON.stringify(structuredResult)
@@ -542,7 +560,7 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
     const rootStore = createPgRootTaskStore(db)
     const root = await rootStore.ensure({ lease: turnLease, goal: "Check saved job sponsorship evidence",
       allowedActions: ["agent.plan", "agent.wait", "agent.review_sponsorship", "jobs.get"], modelProfileSnapshot: MODEL,
-      toolPolicySnapshot: { version: "policy.v1", rules: [] }, budgetSnapshot: { limits: { maxSteps: 24, maxToolCalls: 48 } } })
+      toolPolicySnapshot: { version: "policy.v1", rules: [] }, budgetSnapshot: { limits: { maxSteps: 32, maxToolCalls: 48 } } })
     const tasks = new PgSubagentTaskStore(db, 300_000)
     const engine = createPgTurnEngineStore(db, undefined, { enableJobSourceProofWrites: true })
     const durable = createPgDurableWaitPort(db)
@@ -584,7 +602,7 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
     const graphPort = createPgTaskGraphCommandPort(db as unknown as PgSubagentPool)
     const appendNative = graphPort.appendNativeCoordination
     if (!appendNative) throw new Error("Fixture TaskGraph native command port is unavailable")
-    const startStep = (identity: ExecutionOwnerFence, stepId: string) => engine.startStep({ owner: identity, stepId, ordinal: 0,
+    const startStep = (identity: ExecutionOwnerFence, stepId: string, ordinal = 0) => engine.startStep({ owner: identity, stepId, ordinal,
       attempt: 1, inputThroughSequence: 0n, consumedInputIds: [], modelProfileSnapshot: MODEL, now: new Date() })
     const startRootStep = async (stepId: string) => {
       const state = await loadCanonicalTurnState(db, currentRootLease)
@@ -753,17 +771,18 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
         ownerId: `p3-sponsorship-final-resume-${key}-${value.suffix}` }, new Date(), 300_000)
       const resumed = await rootStore.ensure({ lease: currentRootLease, goal: "Check saved job sponsorship evidence",
         allowedActions: ["agent.plan", "agent.wait", "agent.review_sponsorship", "jobs.get"], modelProfileSnapshot: MODEL,
-        toolPolicySnapshot: { version: "policy.v1", rules: [] }, budgetSnapshot: { limits: { maxSteps: 24, maxToolCalls: 48 } } })
+        toolPolicySnapshot: { version: "policy.v1", rules: [] }, budgetSnapshot: { limits: { maxSteps: 32, maxToolCalls: 48 } } })
       expect(resumed.id).toBe(root.id)
       return loadCanonicalTurnState(db, currentRootLease, new Date(), { consumeWaitOutcomes: true })
     }
     const requestReview = async (index: number, testRejectedJobs: boolean,
-      observations: Awaited<ReturnType<typeof loadCanonicalTurnState>>["snapshot"]["toolObservations"]) => {
+      observations: Awaited<ReturnType<typeof loadCanonicalTurnState>>["snapshot"]["toolObservations"],
+      targetJobId = value.jobIds[index]!) => {
       const { step, state } = await startRootStep(`p3-sponsorship-final-review-${value.suffix}-${index}`)
       await persistRootAgenda(step, state)
+      const readerInput = { userId: value.userId, sessionId: value.sessionId, turnId: value.turnId, taskId: root.id, rootTaskId: root.id,
+        rootAttemptCount: 1, turnLeaseOwner: currentRootLease.ownerId, turnLeaseVersion: currentRootLease.leaseVersion, stepId: step.id }
       if (testRejectedJobs) {
-        const readerInput = { userId: value.userId, sessionId: value.sessionId, turnId: value.turnId, taskId: root.id, rootTaskId: root.id,
-          rootAttemptCount: 1, turnLeaseOwner: currentRootLease.ownerId, turnLeaseVersion: currentRootLease.leaseVersion, stepId: step.id }
         const ownedSource = await readPrivateSponsorshipContext(db, readerInput, observations)
         expect(ownedSource).toHaveLength(1)
         expect(ownedSource?.[0]?.jobId).toBe(value.jobIds[0])
@@ -783,8 +802,10 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
         [value.sessionId, value.turnId, root.id, [value.unlistedJobId, value.foreignJobId]])
         expect(rejectedControls.rows[0]?.count).toBe(0)
       }
+      const currentSource = await readPrivateSponsorshipContext(db, readerInput, observations)
+      expect(Boolean(currentSource?.some(item => item.jobId === targetJobId))).toBe(true)
       const accepted = await runRootTool(step.id, { id: `p3-sponsorship-final-review-valid-${value.suffix}-${index}`,
-        name: "agent.review_sponsorship", arguments: { jobId: value.jobIds[index] } })
+        name: "agent.review_sponsorship", arguments: { jobId: targetJobId } })
       expect(accepted.status).toBe("completed")
       const review = accepted.output as { taskId?: unknown; status?: unknown }
       expect(review.status).toBe("queued")
@@ -822,7 +843,7 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
       const terminalIdentity = executionOwnerFence({ kind: "turn", taskId: root.id, lease: currentRootLease })
       if (terminalIdentity.kind !== "turn") throw new Error("Fixture terminal owner was not a root Turn")
       const candidateTransactions: string[] = []
-      type ExpectedStatus = "supported" | "not_supported" | "inconclusive" | "not_checked"
+      type ExpectedStatus = "supported" | "not_supported" | "inconclusive" | "not_checked" | "unavailable"
       type ExpectedSponsorshipProjection = Readonly<{
         statusSet: readonly ExpectedStatus[]
         rows: readonly Readonly<{ jobLabel: string; status: ExpectedStatus }>[]
@@ -991,18 +1012,97 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
         jobId: value.unlistedJobId, receipt: driftSourceReceipt })
       await engine.updateStep({ owner: driftIdentity, stepId: driftSourceStep.id, status: "completed", finishReason: "stop", errorCode: null,
         inputTokens: 1, outputTokens: 1, estimatedCostUsd: 0, now: new Date() })
+      await suspendOnTask(driftChild.id, "graph-drift-source")
       await finishScout({ pool: db, tasks, store: engine, router: runtimeForScout().router, child: driftChild, jobId: value.unlistedJobId, candidateIndex: 2,
         url: "https://jobs.example.test/unlisted" })
+      let terminalObservations = (await resumeAfterWait("graph-drift-source")).snapshot.toolObservations
+      let omittedSourceProof: Readonly<{ child: SubagentLease; stepId: string; receipt: PersistedToolExecutionReceipt }> | undefined
+      const overflowGroups: readonly (readonly string[])[] = [value.overflowJobIds.slice(0, 3), value.overflowJobIds.slice(3)]
+      let candidateIndex = 3
+      for (const [groupIndex, jobIds] of overflowGroups.entries()) {
+        const { step: planStep, state } = await startRootStep(`p3-sponsorship-final-overflow-plan-${value.suffix}-${groupIndex}`)
+        await persistRootAgenda(planStep, state)
+        const scope: TaskGraphNativeCommandInput["scope"] = { userId: value.userId, sessionId: value.sessionId, turnId: value.turnId,
+          rootTaskId: root.id, parentTaskId: root.id, stepId: planStep.id, turnLeaseOwner: currentRootLease.ownerId,
+          turnLeaseVersion: currentRootLease.leaseVersion, parentLeaseOwner: currentRootLease.ownerId, parentAttemptCount: 1 }
+        const spawned = await appendNative({ scope, request: { kind: "spawn",
+          idempotencyKey: `sponsorship-final-overflow-${value.suffix}-${groupIndex}`, role: "scout", taskType: "job_discovery",
+          goal: "Read the assigned saved Job listings", constraints: ["Use only the requested owner-scoped saved Jobs."],
+          successCriteria: ["Return each exact saved Job as a completed Scout candidate."], allowedActions: ["jobs.get"], context: {} },
+          outputSchemaMarker: { schemaVersion: ROLE_RESULT_SCHEMA, role: "scout" } })
+        expect(spawned.child).toMatchObject({ role: "scout", taskType: "job_discovery", status: "queued" })
+        await engine.updateStep({ owner: rootIdentity(), stepId: planStep.id, status: "completed", finishReason: "tool_calls",
+          errorCode: null, inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0, now: new Date() })
+        const ownerId = `p3-sponsorship-final-overflow-owner-${value.suffix}-${groupIndex}`
+        const claimed = await tasks.claim({ taskId: spawned.child.taskId, sessionId: value.sessionId, ownerId, policy, now: new Date() })
+        if (!claimed) throw new Error("Overflow Scout did not acquire a lease")
+        const child = subagentLease(claimed, ownerId)
+        childLeaseById.set(child.id, child)
+        const identity = executionOwnerFence({ kind: "task", lease: child })
+        const sourceStep = await startStep(identity, `p3-sponsorship-final-overflow-source-${value.suffix}-${groupIndex}`)
+        const candidateInputs: { jobId: string; candidateIndex: number; url: string }[] = []
+        for (const [jobIndex, jobId] of jobIds.entries()) {
+          const index = candidateIndex++
+          let receipt: PersistedToolExecutionReceipt | undefined
+          const read = await execute({ identity, router: runtimeForScout().router, actorRole: "subagent", capabilities: [],
+            stepId: sourceStep.id, ordinal: sourceStep.ordinal + jobIndex,
+            call: { id: `p3-sponsorship-final-overflow-get-${value.suffix}-${index}`, name: "jobs.get", arguments: { jobId } },
+            onResultItemPersisted: value => { receipt = value } })
+          expect(read.status).toBe("completed")
+          expect((read.output as { job?: { id?: unknown } | null }).job?.id).toBe(jobId)
+          await assertPersistedJobSourceProof({ pool: db, value, rootTaskId: root.id, child, stepId: sourceStep.id, jobId, receipt })
+          if (!receipt) throw new Error("Overflow Scout source receipt was not persisted")
+          if (jobId === value.overflowJobIds[5]) omittedSourceProof = { child, stepId: sourceStep.id, receipt }
+          candidateInputs.push({ jobId, candidateIndex: index, url: `https://jobs.example.test/overflow-${value.overflowJobIds.indexOf(jobId) + 1}` })
+        }
+        await engine.updateStep({ owner: identity, stepId: sourceStep.id, status: "completed", finishReason: "stop", errorCode: null,
+          inputTokens: jobIds.length, outputTokens: jobIds.length, estimatedCostUsd: 0, now: new Date() })
+        await suspendOnTask(child.id, `overflow-${groupIndex}`)
+        await finishScout({ pool: db, tasks, store: engine, router: runtimeForScout().router, child,
+          jobId: candidateInputs[0]!.jobId, candidateIndex: candidateInputs[0]!.candidateIndex,
+          url: candidateInputs[0]!.url, additionalCandidates: candidateInputs.slice(1) })
+        terminalObservations = (await resumeAfterWait(`overflow-${groupIndex}`)).snapshot.toolObservations
+      }
+      if (!omittedSourceProof || candidateIndex !== 9) throw new Error("Nine-job sponsorship proof fixture was incomplete")
+      const omittedJobId = value.overflowJobIds[5]!
+      const omittedReviewTaskId = await requestReview(2, false, terminalObservations, omittedJobId)
+      await runAuditor(omittedReviewTaskId, "available", "omitted")
+      const omittedControls = await db.query<{ count: number }>(`SELECT COUNT(*)::int AS "count" FROM "sub_agent_tasks"
+        WHERE "sessionId" = $1 AND "turnId" = $2 AND "rootTaskId" = $3 AND "parentTaskId" = $3
+          AND "role" = 'auditor' AND "taskType" = 'native_verification'
+          AND "expectedOutputSchema"->'target'->>'kind' = 'sponsorship_source'
+          AND "expectedOutputSchema"->'target'->>'jobId' = $4`, [value.sessionId, value.turnId, root.id, omittedJobId])
+      expect(omittedControls.rows[0]?.count).toBe(1)
       const currentGraphRevision = await db.query<{ revision: number }>(`SELECT "revision" FROM "agent_items"
         WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "taskId" = $4 AND "type" = 'task_graph'`,
       [graphItemId, value.sessionId, value.turnId, root.id])
       expect(currentGraphRevision.rows).toHaveLength(1)
+      const sourceStatus = (jobId: string): ExpectedStatus => {
+        if (jobId === value.jobIds[0]) return sourceMode === "exact" ? "supported" : "inconclusive"
+        if (jobId === value.jobIds[1]) return sourceMode === "exact" ? "not_supported" : "inconclusive"
+        return "not_checked"
+      }
+      const candidateRows = [
+        ...value.jobIds.map((jobId, index) => ({ jobId, jobLabel: `Fixture Employer ${index + 1} — Backend Engineer — Ireland`, status: sourceStatus(jobId) })),
+        { jobId: value.unlistedJobId, jobLabel: "Unlisted Employer — Backend Engineer — Ireland", status: "not_checked" as const },
+        ...value.overflowJobIds.map((jobId, index) => ({ jobId, jobLabel: `Overflow Employer ${index + 1} — Backend Engineer — Ireland`,
+          status: jobId === omittedJobId ? sourceStatus(jobId) : "not_checked" as const })),
+      ].sort((left, right) => left.jobId < right.jobId ? -1 : left.jobId > right.jobId ? 1 : 0)
+      expect(candidateRows).toHaveLength(9)
+      expect(new Set(candidateRows.map(item => item.jobId)).size).toBe(9)
+      const omittedCandidate = candidateRows[8]
+      expect(omittedCandidate?.jobId).toBe(omittedJobId)
+      const displayedRows = candidateRows.slice(0, 8)
       const terminalProjection: ExpectedSponsorshipProjection = {
-        statusSet: [...new Set([...twoJobProjection.statusSet, "not_checked" as const])],
-        rows: [...twoJobProjection.rows, { jobLabel: "Unlisted Employer — Backend Engineer — Ireland", status: "not_checked" }],
+        statusSet: [...new Set(displayedRows.map(item => item.status))],
+        rows: displayedRows.map(({ jobLabel, status }) => ({ jobLabel, status })),
       }
       const terminalBinding = await captureCandidate(terminalProjection)
       expect(terminalBinding.graphRevision).toBe(Number(currentGraphRevision.rows[0]?.revision))
+      expect(terminalBinding.sponsorshipFinalProofDigests).toHaveLength(9)
+      expect(readFinalSponsorshipOmittedCount(terminalBinding.summary)).toBe(1)
+      expect(readFinalSponsorshipRows(terminalBinding.summary)).toHaveLength(8)
+      expect(readFinalSponsorshipRows(terminalBinding.summary)?.some(row => row.label.includes("Overflow Employer 6"))).toBe(false)
       const finalStatuses = readFinalSponsorshipStatuses(terminalBinding.summary)
       expect(finalStatuses && new Set(finalStatuses)).toEqual(new Set(terminalProjection.statusSet))
       const unlistedRow = readFinalSponsorshipRows(terminalBinding.summary)?.find(row => row.label.includes("Unlisted Employer"))
@@ -1012,23 +1112,120 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
       // commit therefore exercises graph-binding equality, then proves rollback.
       await rejectStaleCandidateCommit(graphCandidate)
 
-      const finalText = buildGroundedTaskGraphFinalResponse(terminalBinding)
+      const rejectMissingOmittedSourceProof = async () => {
+        const source = omittedSourceProof!
+        const client = await db.connect()
+        let open = false
+        let result: Awaited<ReturnType<typeof guard>>
+        try {
+          await client.query("BEGIN")
+          open = true
+          await client.query("SELECT set_config('app.user_id', $1, true)", [value.userId])
+          const deleted = await client.query(`DELETE FROM "agent_tool_source_proofs"
+            WHERE "userId" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "rootTaskId" = $4 AND "taskId" = $5
+              AND "attemptCount" = $6 AND "stepId" = $7 AND "toolCallId" = $8 AND "resultItemId" = $9
+              AND "resultItemRevision" = $10 AND "jobId" = $11`, [value.userId, value.sessionId, value.turnId, root.id,
+            source.child.id, source.child.attemptCount, source.stepId, source.receipt.toolCallId, source.receipt.resultItem.id,
+            source.receipt.resultItem.revision, omittedJobId])
+          expect(deleted.rowCount).toBe(1)
+          result = await guard(client, terminalInput(terminalBinding))
+          await client.query("ROLLBACK"); open = false
+        } catch (error) {
+          if (open) await client.query("ROLLBACK").catch(() => undefined)
+          throw error
+        } finally { client.release() }
+        expect(result!).toMatchObject({ ok: false, blocker: "task_graph_verification_unverified" })
+        await assertNoTerminalSideEffects()
+        const restoredProof = await db.query(`SELECT 1 FROM "agent_tool_source_proofs"
+          WHERE "userId" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "rootTaskId" = $4 AND "taskId" = $5
+            AND "attemptCount" = $6 AND "stepId" = $7 AND "toolCallId" = $8 AND "resultItemId" = $9 AND "jobId" = $10` ,
+        [value.userId, value.sessionId, value.turnId, root.id, source.child.id, source.child.attemptCount,
+          source.stepId, source.receipt.toolCallId, source.receipt.resultItem.id, omittedJobId])
+        expect(restoredProof.rowCount).toBe(1)
+      }
+      await rejectMissingOmittedSourceProof()
+      await rejectStaleCandidateCommit(terminalBinding)
+      await db.query(`UPDATE "Job" SET "description" = $3 WHERE "id" = $1 AND "userId" = $2`,
+        [omittedJobId, value.userId, finalProofSourceDescription("available", sourceMode)])
+      await expect(inspectCandidate(terminalBinding)).resolves.toMatchObject({ ok: true })
+
+      const ambiguousJobId = value.jobIds[0]!
+      const { step: duplicatePlanStep, state: duplicatePlanState } = await startRootStep(`p3-sponsorship-final-ambiguous-plan-${value.suffix}`)
+      await persistRootAgenda(duplicatePlanStep, duplicatePlanState)
+      const duplicateScope: TaskGraphNativeCommandInput["scope"] = { userId: value.userId, sessionId: value.sessionId, turnId: value.turnId,
+        rootTaskId: root.id, parentTaskId: root.id, stepId: duplicatePlanStep.id, turnLeaseOwner: currentRootLease.ownerId,
+        turnLeaseVersion: currentRootLease.leaseVersion, parentLeaseOwner: currentRootLease.ownerId, parentAttemptCount: 1 }
+      const duplicateSpawn = await appendNative({ scope: duplicateScope, request: { kind: "spawn",
+        idempotencyKey: `sponsorship-final-ambiguous-${value.suffix}`, role: "scout", taskType: "job_discovery",
+        goal: "Re-read the first saved Job independently", constraints: ["Use only the requested owner-scoped saved Job."],
+        successCriteria: ["Return the exact saved Job as a completed Scout candidate."], allowedActions: ["jobs.get"], context: {} },
+        outputSchemaMarker: { schemaVersion: ROLE_RESULT_SCHEMA, role: "scout" } })
+      await engine.updateStep({ owner: rootIdentity(), stepId: duplicatePlanStep.id, status: "completed", finishReason: "tool_calls",
+        errorCode: null, inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0, now: new Date() })
+      const duplicateOwnerId = `p3-sponsorship-final-ambiguous-owner-${value.suffix}`
+      const duplicateTask = await tasks.claim({ taskId: duplicateSpawn.child.taskId, sessionId: value.sessionId, ownerId: duplicateOwnerId, policy, now: new Date() })
+      if (!duplicateTask) throw new Error("Independent omitted-Job Scout did not acquire a lease")
+      const duplicateChild = subagentLease(duplicateTask, duplicateOwnerId)
+      childLeaseById.set(duplicateChild.id, duplicateChild)
+      const duplicateIdentity = executionOwnerFence({ kind: "task", lease: duplicateChild })
+      const duplicateSourceStep = await startStep(duplicateIdentity, `p3-sponsorship-final-ambiguous-source-${value.suffix}`)
+      let duplicateSourceReceipt: PersistedToolExecutionReceipt | undefined
+      const duplicateRead = await execute({ identity: duplicateIdentity, router: runtimeForScout().router, actorRole: "subagent", capabilities: [],
+        stepId: duplicateSourceStep.id, ordinal: duplicateSourceStep.ordinal,
+        call: { id: `p3-sponsorship-final-ambiguous-get-${value.suffix}`, name: "jobs.get", arguments: { jobId: ambiguousJobId } },
+        onResultItemPersisted: receipt => { duplicateSourceReceipt = receipt } })
+      expect(duplicateRead.status).toBe("completed")
+      expect((duplicateRead.output as { job?: { id?: unknown } | null }).job?.id).toBe(ambiguousJobId)
+      await assertPersistedJobSourceProof({ pool: db, value, rootTaskId: root.id, child: duplicateChild,
+        stepId: duplicateSourceStep.id, jobId: ambiguousJobId, receipt: duplicateSourceReceipt })
+      await engine.updateStep({ owner: duplicateIdentity, stepId: duplicateSourceStep.id, status: "completed", finishReason: "stop",
+        errorCode: null, inputTokens: 1, outputTokens: 1, estimatedCostUsd: 0, now: new Date() })
+      await suspendOnTask(duplicateChild.id, "ambiguous-source")
+      await finishScout({ pool: db, tasks, store: engine, router: runtimeForScout().router, child: duplicateChild,
+        jobId: ambiguousJobId, candidateIndex: 9, url: "https://jobs.example.test/role-1" })
+      const duplicateObservations = (await resumeAfterWait("ambiguous-source")).snapshot.toolObservations
+      const duplicateReview = await requestReview(3, false, duplicateObservations, ambiguousJobId)
+      await runAuditor(duplicateReview, "available", "ambiguous-first-job")
+      const ambiguousControls = await db.query<{ count: number }>(`SELECT COUNT(*)::int AS "count" FROM "sub_agent_tasks"
+        WHERE "sessionId" = $1 AND "turnId" = $2 AND "rootTaskId" = $3 AND "parentTaskId" = $3
+          AND "role" = 'auditor' AND "taskType" = 'native_verification'
+          AND "expectedOutputSchema"->'target'->>'kind' = 'sponsorship_source'
+          AND "expectedOutputSchema"->'target'->>'jobId' = $4`, [value.sessionId, value.turnId, root.id, ambiguousJobId])
+      expect(ambiguousControls.rows[0]?.count).toBe(2)
+      await rejectStaleCandidateCommit(terminalBinding)
+      const ambiguousProjection: ExpectedSponsorshipProjection = {
+        statusSet: [...new Set(terminalProjection.rows.map(row => row.jobLabel.startsWith("Fixture Employer 1 —")
+          ? "unavailable" as const : row.status))],
+        rows: terminalProjection.rows.map(row => row.jobLabel.startsWith("Fixture Employer 1 —") ? { ...row, status: "unavailable" } : row),
+      }
+      const finalBinding = await captureCandidate(ambiguousProjection)
+      expect(finalBinding.sponsorshipFinalProofDigests).toHaveLength(9)
+      expect(readFinalSponsorshipOmittedCount(finalBinding.summary)).toBe(1)
+      expect(readFinalSponsorshipRows(finalBinding.summary)).toHaveLength(8)
+      expect(readFinalSponsorshipRows(finalBinding.summary)?.find(row => row.label.includes("Fixture Employer 1")))
+        .toMatchObject({ status: "unavailable" })
+
+      const finalText = buildGroundedTaskGraphFinalResponse(finalBinding)
       if (sourceMode === "exact") {
-        expect(finalText).toContain("supported")
-        expect(finalText).toContain("not supported")
+        expect(finalText).toContain("supported 0, not supported 1")
       } else {
         expect(finalText).toContain("inconclusive")
       }
+      expect(finalText).toContain("Fixture Employer 1 — Backend Engineer — Ireland: unavailable")
       expect(finalText).toContain("Unlisted Employer")
       expect(finalText).toContain("not checked")
       expect(finalText).not.toContain(value.jobIds[0])
       expect(finalText).not.toContain(value.jobIds[1])
       expect(finalText).not.toContain(value.unlistedJobId)
       expect(finalText).not.toContain("PRIVATE-SPONSORSHIP-FINAL-CANARY")
-      const currentDecision = await inspectCandidate(terminalBinding)
+      expect(finalText).toContain("1 additional job has no displayed status")
+      expect(finalText).toContain("Listing text only; not employer policy or eligibility.")
+      expect(finalText).not.toContain("Overflow Employer 6")
+      expect(finalText).not.toContain(omittedJobId)
+      const currentDecision = await inspectCandidate(finalBinding)
       expect(currentDecision.ok).toBe(true)
 
-      const committed = await commitTurnTerminal(db, terminalInput(terminalBinding), guard)
+      const committed = await commitTurnTerminal(db, terminalInput(finalBinding), guard)
       expect(committed.status).toBe("completed")
       expect(new Set(guardTransactions).size).toBe(guardTransactions.length)
       expect(guardTransactions.some(txid => candidateTransactions.includes(txid))).toBe(false)
@@ -1044,7 +1241,7 @@ describeWithDisposablePostgres("private sponsorship context reader with disposab
       [value.turnId, value.sessionId, value.userId, root.id])
       expect(saved.rows).toHaveLength(1)
       expect(saved.rows[0]).toMatchObject({ status: "completed", rootStatus: "completed", terminalEvents: 1, finalItems: 1 })
-      expect(saved.rows[0]?.finalResponse).toBe(terminalInput(terminalBinding).response)
+      expect(saved.rows[0]?.finalResponse).toBe(terminalInput(finalBinding).response)
       expect(saved.rows[0]?.finalResponse).not.toContain("PRIVATE-SPONSORSHIP-FINAL-CANARY")
       expect(await db.query(`SELECT "id" FROM "agent_items" WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3
         AND "taskId" = $4 AND "type" = 'agent_message' AND "phase" = 'final_answer'`, [finalItemId, value.sessionId, value.turnId, root.id]))
