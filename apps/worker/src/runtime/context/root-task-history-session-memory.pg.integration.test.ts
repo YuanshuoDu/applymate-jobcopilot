@@ -111,6 +111,15 @@ const suffix = randomUUID(), prismaApplication = `history-consent-web-${suffix}`
 let prisma: WebPrisma | undefined, pool: Pool | undefined
 const users = new Set<string>(), sessions = new Set<string>()
 type Fixture = { userId: string; sessionId: string; turnId: string; rootTaskId: string; stepId: string; lease: TurnLease }
+type CertifiedCandidateRead = Awaited<ReturnType<typeof readRootTaskHistoryCertifiedCandidates>>
+type CertifiedLockContentionResult = Readonly<{
+  beforeTimeout: string | undefined
+  afterTimeout: string | undefined
+  transactionValue: number | undefined
+  unavailable: CertifiedCandidateRead
+  recovered: CertifiedCandidateRead
+  elapsedMs: number
+}>
 
 function workerInput(fixture: Fixture) {
   return { scope: { userId: fixture.userId }, lease: fixture.lease, rootTaskId: fixture.rootTaskId,
@@ -2022,6 +2031,113 @@ describePg("root task history Session authorization PostgreSQL serialization", (
         terminalSequence: BigInt(receipt.rows[0].sequence), terminalWitnessEventId: witness.eventId, terminalXid8: witness.xid8,
       }])
       expect(beforeDelete.certified).toEqual({ status: "exact", candidates: beforeDelete.canonical })
+
+      const graphId = taskGraphItemId(fixture.rootTaskId)
+      const graphBlocker = await pool!.connect()
+      let graphLockOpen = false
+      try {
+        await graphBlocker.query("BEGIN")
+        graphLockOpen = true
+        const graph = await graphBlocker.query(`SELECT "id" FROM "agent_items" WHERE "id"=$1 AND "sessionId"=$2
+          AND "turnId"=$3 AND "taskId"=$4 AND "type"='task_graph' FOR UPDATE`,
+        [graphId, sessionId, fixture.turnId, fixture.rootTaskId])
+        expect(graph.rowCount).toBe(1)
+
+        const probe = await pool!.connect()
+        try {
+          await probe.query("BEGIN")
+          const session = await probe.query(`SELECT "id" FROM "agent_sessions" WHERE "id"=$1 AND "userId"=$2 FOR UPDATE NOWAIT`,
+            [sessionId, userId])
+          const turn = await probe.query(`SELECT "id" FROM "agent_turns" WHERE "id"=$1 AND "sessionId"=$2 AND "userId"=$3
+            AND "rootTaskId"=$4 FOR UPDATE NOWAIT`, [fixture.turnId, sessionId, userId, fixture.rootTaskId])
+          const root = await probe.query(`SELECT "id" FROM "sub_agent_tasks" WHERE "id"=$1 AND "sessionId"=$2
+            AND "turnId"=$3 AND "rootTaskId"=$1 FOR UPDATE NOWAIT`, [fixture.rootTaskId, sessionId, fixture.turnId])
+          expect([session.rowCount, turn.rowCount, root.rowCount]).toEqual([1, 1, 1])
+        } finally {
+          try { await probe.query("ROLLBACK") } finally { probe.release() }
+        }
+
+        const locatorLockTimeouts: string[] = []
+        let locatorQueries = 0, lockTimeoutFailures = 0
+        const observedPool: Pick<Pool, "connect"> = {
+          async connect() {
+            const client = await resumePool.connect()
+            return new Proxy(client, { get(target, property) {
+              if (property === "query") return async (...args: unknown[]) => {
+                const [sql, values] = args
+                const parameters = Array.isArray(values) ? values as unknown[] : undefined
+                const exactLocator = typeof sql === "string" && sql.includes('SELECT turn."terminalEventId"')
+                  && sql.includes("FOR UPDATE OF turn FOR SHARE OF session, root, graph") && parameters?.length === 6
+                  && parameters[0] === fixture.turnId && parameters[1] === sessionId && parameters[2] === userId
+                  && parameters[3] === fixture.rootTaskId && parameters[4] === "completed" && parameters[5] === graphId
+                if (!exactLocator) return Reflect.apply(target.query, target, args)
+                locatorQueries += 1
+                const setting = await target.query<{ value: string }>("SELECT current_setting('lock_timeout') AS value")
+                locatorLockTimeouts.push(setting.rows[0]?.value ?? "missing")
+                const result = Reflect.apply(target.query, target, args) as Promise<unknown>
+                return result.catch((error: unknown) => {
+                  if (error !== null && typeof error === "object" && "code" in error && error.code === "55P03") {
+                    lockTimeoutFailures += 1
+                  }
+                  throw error
+                })
+              }
+              const value: unknown = Reflect.get(target, property, target)
+              return typeof value === "function" ? value.bind(target) : value
+            } })
+          },
+        }
+
+        let markUnavailable!: () => void
+        let allowRecovery!: () => void
+        const unavailableReached = new Promise<void>(resolve => { markUnavailable = resolve })
+        const recoveryAllowed = new Promise<void>(resolve => { allowRecovery = resolve })
+        const readerWork = inLocatorHistoryTransaction(userId, async (client, lock) => {
+          const authorized = await withRootTaskHistorySessionAuthorization(client, workerInput(current),
+            async (authorizedClient, _authorization, allowed): Promise<CertifiedLockContentionResult> => {
+              if (!allowed) throw new Error("Certified history fixture lacks history consent")
+              const contentionInput: RootTaskHistoryFenceInput = {
+                lease: current.lease, rootTaskId: current.rootTaskId, rootAttemptCount: 1, stepId: current.stepId,
+                now: new Date(), crossSessionRootTaskHistoryEnabled: true,
+              }
+              await authorizedClient.query("SELECT set_config('statement_timeout',$1,true)", [String(BLOCKING_PROOF_TIMEOUT_MS)])
+              await authorizedClient.query("SELECT set_config('lock_timeout',$1,true)", ["23ms"])
+              const beforeTimeout = (await authorizedClient.query<{ value: string }>(
+                "SELECT current_setting('lock_timeout') AS value")).rows[0]?.value
+              const started = Date.now()
+              const unavailable = await readRootTaskHistoryCertifiedCandidates(authorizedClient, contentionInput, lock)
+              const elapsedMs = Date.now() - started
+              const afterTimeout = (await authorizedClient.query<{ value: string }>(
+                "SELECT current_setting('lock_timeout') AS value")).rows[0]?.value
+              const transactionValue = (await authorizedClient.query<{ value: number }>("SELECT 1 AS value")).rows[0]?.value
+              markUnavailable()
+              await recoveryAllowed
+              const recovered = await readRootTaskHistoryCertifiedCandidates(authorizedClient, contentionInput, lock)
+              return { beforeTimeout, afterTimeout, transactionValue, unavailable, recovered, elapsedMs }
+            })
+          return authorized.workResult
+        }, observedPool)
+
+        const firstRead = await Promise.race([unavailableReached.then(() => "unavailable"),
+          readerWork.then(() => "completed-before-unavailable")])
+        expect(firstRead).toBe("unavailable")
+        await graphBlocker.query("ROLLBACK")
+        graphLockOpen = false
+        allowRecovery()
+        const contention = await readerWork
+        expect(contention.unavailable).toEqual({ status: "unavailable" })
+        expect(contention.recovered).toEqual(beforeDelete.certified)
+        expect(contention.beforeTimeout).toBe("23ms")
+        expect(contention.afterTimeout).toBe(contention.beforeTimeout)
+        expect(contention.transactionValue).toBe(1)
+        expect(contention.elapsedMs).toBeLessThan(BLOCKING_PROOF_TIMEOUT_MS)
+        expect(locatorQueries).toBe(2)
+        expect(locatorLockTimeouts).toEqual(["1ms", "1ms"])
+        expect(lockTimeoutFailures).toBe(1)
+      } finally {
+        if (graphLockOpen) await graphBlocker.query("ROLLBACK").catch(() => undefined)
+        graphBlocker.release()
+      }
 
       const captured = await buildObservedCertifiedHistory(current, fixture, resumePool)
       expect(captured.backendPid).toBeGreaterThan(0)
