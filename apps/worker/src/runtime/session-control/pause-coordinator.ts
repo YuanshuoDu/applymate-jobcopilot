@@ -146,7 +146,7 @@ export async function reconcileSessionPause(pool: Pool, raw: Input): Promise<{ r
         AND NOT EXISTS (SELECT 1 FROM "agent_events" AS finished WHERE finished."sessionId" = started."sessionId" AND finished."turnId" = started."turnId"
           AND finished."taskId" IS NOT DISTINCT FROM started."taskId" AND finished."correlationId" = started."correlationId"
           AND ((started."type" = 'tool_call.started' AND finished."type" IN ('tool_call.completed', 'tool_call.failed', 'tool_call.interrupted'))
-            OR (started."type" = 'model.started' AND finished."type" IN ('model.completed', 'model.failed')))`, [input.sessionId, input.turnId])
+            OR (started."type" = 'model.started' AND finished."type" IN ('model.completed', 'model.failed'))))`, [input.sessionId, input.turnId])
     const tasks = await client.query<Row>(`SELECT "id", "status", "leaseOwner", "leaseExpiresAt", "interruptRequestedAt" FROM "sub_agent_tasks"
       WHERE "sessionId" = $1 AND "turnId" = $2 AND "status" NOT IN ('completed', 'failed', 'interrupted', 'cancelled', 'closed') ORDER BY "id" FOR UPDATE`, [input.sessionId, input.turnId])
     const now = input.now ?? new Date(), blockers: string[] = []; let recovered = recoveredTasks.length

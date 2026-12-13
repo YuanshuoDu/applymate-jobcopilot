@@ -3,10 +3,14 @@ import {
   parseTaskGraphSnapshot,
   TASK_GRAPH_SCHEMA_VERSION,
   type PlanLedger,
+  type TaskGraphVerificationDisplayCheck,
   type TaskGraphVerificationDisplayNode,
   type TaskGraphVerificationSummary,
 } from '@jobcopilot/agent-protocol'
 import { projectRepairTargetCheckIndexes } from './task-graph-repair-criteria'
+import { readWorkbenchTaskGraphSnapshot, WORKBENCH_TASK_GRAPH_READ_OPTIONS } from './task-graph-workbench-snapshot'
+
+export { WORKBENCH_TASK_GRAPH_READ_OPTIONS }
 
 type PlanLedgerNode = PlanLedger['nodes'][number]
 export type PlanLedgerWithRepairTargetGoals = Omit<PlanLedger, 'nodes'> & {
@@ -22,8 +26,9 @@ export function decoratePlanLedgerRepairTargets(
   projection: PlanLedger,
   rawGraph: unknown,
   trustedRootTaskId: string | null,
+  workbench?: typeof WORKBENCH_TASK_GRAPH_READ_OPTIONS,
 ): PlanLedgerWithRepairTargetGoals {
-  const graph = parseTaskGraphSnapshot(rawGraph)
+  const graph = parseTaskGraphSnapshot(rawGraph, workbench)
   const raw = parseRecord(rawGraph)
   if (!graph || !raw || !trustedRootTaskId || !Array.isArray(raw.nodes)
     || raw.nodes.length !== graph.nodes.length || projection.nodes.length !== graph.nodes.length
@@ -46,7 +51,7 @@ export function decoratePlanLedgerRepairTargets(
     if (typeof targetGoal === 'string' && targetGoal.trim() === targetGoal && targetGoal.length > 0 && targetGoal.length <= 240) {
       const targetRawNode = record(raw.nodes[targetNodeIndex])
       const checkIndexes = targetNodeIndex < index && targetRawNode
-        ? projectRepairTargetCheckIndexes(rawNode, targetRawNode, relation) : null
+        ? projectRepairTargetCheckIndexes(rawNode, targetRawNode, relation, workbench !== undefined) : null
       repairTargets.set(source.key, {
         goal: targetGoal,
         nodeIndex: targetNodeIndex,
@@ -174,6 +179,18 @@ export function projectRepairAttentionSummaries(
   })
 }
 
+/** A passing repair summary is emitted only after the owner read validates its exact receipt. */
+export function repairSummaryProvesChecks(
+  proof: TaskGraphVerificationDisplayNode | undefined,
+  attention: TaskGraphVerificationDisplayNode | undefined,
+): boolean {
+  if (proof?.status !== 'passed' || !attention || attention.status === 'unavailable'
+    || proof.passedCount !== attention.totalCount) return false
+  const definition = ({ status: _status, displayReason: _reason, ...check }: TaskGraphVerificationDisplayCheck) =>
+    JSON.stringify(check, Object.keys(check).sort())
+  return JSON.stringify(proof.checks.map(definition).sort()) === JSON.stringify(attention.checks.map(definition).sort())
+}
+
 /** Uses the strict public graph projection for task_graph timeline items. */
 export function redactTaskGraphTimelineContent(
   itemType: string,
@@ -181,7 +198,7 @@ export function redactTaskGraphTimelineContent(
   existingRedactor: (value: unknown) => unknown,
 ): unknown {
   if (itemType !== 'task_graph') return existingRedactor(content)
-  const snapshot = parseTaskGraphSnapshot(content)
+  const snapshot = readWorkbenchTaskGraphSnapshot(content)?.snapshot
   if (!snapshot) return null
   const normalized = {
     schemaVersion: TASK_GRAPH_SCHEMA_VERSION,

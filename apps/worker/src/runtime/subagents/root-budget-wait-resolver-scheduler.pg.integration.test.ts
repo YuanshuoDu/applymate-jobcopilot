@@ -58,7 +58,8 @@ async function seed(owner: "one" | "two", status: Seed["status"]): Promise<Seed>
       clock_timestamp() + INTERVAL '5 minutes', $13::jsonb, clock_timestamp(), clock_timestamp(),
       CASE WHEN $12 = 'waiting' THEN NULL ELSE clock_timestamp() END)`,
   [value.waitId, value.userId, value.sessionId, value.turnId, value.rootTaskId, value.waitStepId, `${value.rootTaskId}:wait`, `${prefix}-receipt`,
-    `${prefix}-anchor-step`, JSON.stringify([targetId]), JSON.stringify(status === "ready" ? [targetId] : []), status, JSON.stringify({ status })])
+    `${prefix}-anchor-step`, JSON.stringify([targetId]), JSON.stringify(status === "ready" ? [targetId] : []), status,
+    status === "waiting" ? null : JSON.stringify({ status })])
   return { ...value, status }
 }
 
@@ -179,7 +180,8 @@ describePg("root budget wait resolver scheduler on disposable PostgreSQL", () =>
           row_security_active('public.agent_outbox'::regclass) AS "outboxRls",
           row_security_active('public.agent_root_budget_waits'::regclass) AS "waitsRls" FROM pg_roles AS role WHERE role."rolname" = current_user`)
         expect(identity.rows).toHaveLength(1)
-        expect(identity.rows[0]).toEqual({ currentUser: "applymate_candidate", bypassRls: false, sessionsRls: true, outboxRls: true, waitsRls: true })
+        // The migrations enable RLS for Root Wait rows, not Session or outbox rows.
+        expect(identity.rows[0]).toEqual({ currentUser: "applymate_candidate", bypassRls: false, sessionsRls: false, outboxRls: false, waitsRls: true })
         await probe.query("BEGIN")
         transactionOpen = true
         await probe.query("SELECT set_config('app.user_id', $1, true)", [first.userId])

@@ -36,9 +36,7 @@ import { assertCanonicalAutomationMode, releaseCommittedQuestionSteeringRefresh 
 import type { TerminalLocatorOptIn } from "./turn-engine-terminal-history.js"
 
 export { TURN_INTERRUPT_POLL_INTERVAL_MS } from "./turn-interrupt-probe.js"
-
 export const TURN_QUEUE_NAME = "agent-turns"
-
 export type TurnExecutionResult = {
   status: LeaseReleaseStatus
   summary?: string
@@ -47,15 +45,12 @@ export type TurnExecutionResult = {
   /** Server-owned Root budget waits use their own resolver and handoff protocol. */
   waitKind?: "root_budget"
 }
-
 export type TurnExecutor = (input: { lease: TurnLease; signal: AbortSignal }) => Promise<TurnExecutionResult>
 export type TurnWaitHandoff = (input: { lease: TurnLease; waitId: string; now: Date }) => Promise<unknown>
-
 export type ActiveTurnExecution = {
   lease: TurnLease
   abort: () => Promise<void>
 }
-
 export class TurnExecutionRegistry {
   private readonly active = new Map<string, ActiveTurnExecution>()
 
@@ -64,11 +59,9 @@ export class TurnExecutionRegistry {
   values(): ActiveTurnExecution[] { return [...this.active.values()] }
   get size(): number { return this.active.size }
 }
-
 export interface TurnQueueLike extends TurnDispatchQueue {
   close(): Promise<void>
 }
-
 export interface RunTurnJobOptions {
   pool: LeasePool
   execute: TurnExecutor
@@ -226,11 +219,9 @@ export async function enqueueTurn(
   await persistTurnDispatch(pool, payload)
   await queue.add("turn", payload, { jobId: turnJobId(payload.turnId), attempts: TURN_MAX_ATTEMPTS })
 }
-
 type TurnQueueOptions = Omit<RunTurnJobOptions, "active" | "now" | "requireCanonicalAutomationMode"> & {
   queue?: TurnQueueLike
 }
-
 export function createTurnQueue(options: TurnQueueOptions): { queue: TurnQueueLike; worker: Worker<TurnJobPayload>; active: TurnExecutionRegistry; close: () => Promise<void> } {
   const queue = attachTurnDispatchStateProbe(options.queue ?? new Queue<TurnJobPayload>(TURN_QUEUE_NAME, { connection: redisConnection, skipVersionCheck: true }))
   const active = new TurnExecutionRegistry()
