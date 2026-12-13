@@ -2,13 +2,18 @@ import { NextRequest } from 'next/server'
 import { requireAuth, isErrorResponse, ok, err } from '@/lib/api-helpers'
 import {
   listObjectivePlanningPersonaFacts, setObjectivePlanningPersonaFactConsent,
-  type ObjectivePlanningPersonaFactConsentResult,
+  type ObjectivePlanningPersonaFact, type ObjectivePlanningPersonaFactConsentResult,
 } from '@/lib/persona-facts'
 
 export async function GET(req: NextRequest) {
   const auth = await requireAuth(req)
   if (isErrorResponse(auth)) return auth
-  const facts = await listObjectivePlanningPersonaFacts(auth.userId)
+  let facts: ObjectivePlanningPersonaFact[]
+  try { facts = await listObjectivePlanningPersonaFacts(auth.userId) }
+  catch (error) {
+    if (objectivePlanningCapacityErrorStatus(error) === 503) return err('objective_planning_capacity_unavailable', 503)
+    throw error
+  }
   const response = ok({ facts })
   response.headers.set('Cache-Control', 'private, no-store')
   return response

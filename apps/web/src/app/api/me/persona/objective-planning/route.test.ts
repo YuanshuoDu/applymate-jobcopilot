@@ -34,6 +34,16 @@ describe('/api/me/persona/objective-planning', () => {
     expect(response.headers.get('Cache-Control')).toBe('private, no-store')
   })
 
+  it('maps an unavailable capacity clock to a sanitized 503 on GET', async () => {
+    mocks.list.mockRejectedValueOnce(Object.assign(new Error('database details must stay private'), {
+      code: 'objective_planning_capacity_unavailable', status: 503,
+    }))
+    const { GET } = await import('./route')
+    const response = await GET(new Request('http://localhost/api/me/persona/objective-planning') as never)
+    expect(response.status).toBe(503)
+    await expect(response.json()).resolves.toEqual({ error: 'objective_planning_capacity_unavailable' })
+  })
+
   it('uses the authenticated owner and fixed server-side purpose, ignoring body selectors', async () => {
     const { PUT } = await import('./route')
     const response = await PUT(new Request('http://localhost/api/me/persona/objective-planning', {
