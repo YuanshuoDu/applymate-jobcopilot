@@ -6,6 +6,7 @@ import {
   OBJECTIVE_TAILOR_FINAL_OUTCOME_SIDECAR_V2_SCHEMA as schemaV2,
   OBJECTIVE_TAILOR_FINAL_OUTCOME_SIDECAR_V3_SCHEMA as schemaV3,
 } from '@jobcopilot/agent-protocol'
+import { canonicalTaskGraphSourceKey } from '@/lib/agent/session/final-task-graph-source-detail'
 import { buildObjectiveApplicationReviewSelection, objectiveReviewCommandKeyForIntent, ObjectiveTailorFinalOutcomes } from './ObjectiveTailorFinalOutcomes'
 
 const reportApi = vi.hoisted(() => {
@@ -102,6 +103,43 @@ describe('ObjectiveTailorFinalOutcomes', () => {
     expect(zh).toContain('职位 2: 需要修改')
   })
 
+  it('offers localized group actions only for current positive source evidence', () => {
+    const scout = `src_${'G'.repeat(43)}`, analyst = `src_${'H'.repeat(43)}`
+    const groupedManifest = { ...manifest, sources: [
+      { sourceKey: scout, nodeIndex: 0, role: 'scout', taskStatus: 'completed', resultState: 'valid', roleResultStatus: 'completed' },
+      { sourceKey: analyst, nodeIndex: 1, role: 'analyst', taskStatus: 'completed', resultState: 'valid', roleResultStatus: 'partial' },
+    ] }
+    const v2 = { schemaVersion: schemaV2, graphRevision: 9, slots: sidecar.slots, sourceCounts: {
+      discoveredJobs: { knownCount: 1, coverage: 'complete' as const },
+      analyzedJobs: { knownCount: 1, coverage: 'partial' as const },
+    } }
+    const groups = { schemaVersion: 'agent-harness.v2.objective-tailor-source-groups.v1', graphRevision: 9,
+      groups: { discoveredJobs: [scout], analyzedJobs: [analyst] } }
+    const content = { objectiveTailorFinalOutcomes: v2, objectiveTailorSourceGroups: groups, taskGraphSources: groupedManifest }
+    const html = renderToStaticMarkup(<ObjectiveTailorFinalOutcomes content={content} lang="en" finalItemId="final-item"
+      relatedTaskSourcesId="related-task-sources-card" onSourceGroupSelect={() => undefined} />)
+    expect(html.match(/data-objective-source-group-action=/g)).toHaveLength(2)
+    expect(html).toContain('data-objective-source-group-action="discoveredJobs"')
+    expect(html).toContain('data-objective-source-group-action="analyzedJobs"')
+    expect(html).toContain('aria-controls="related-task-sources-card"')
+    expect(html.match(/type="button"/g)).toHaveLength(2)
+    expect(html).toContain('View discovery evidence')
+    expect(html).toContain('View analysis evidence')
+    expect(html).not.toContain(scout)
+    expect(html).not.toContain(analyst)
+
+    const invalid = renderToStaticMarkup(<ObjectiveTailorFinalOutcomes content={{ ...content,
+      objectiveTailorSourceGroups: { ...groups, graphRevision: 8 } }} lang="en" finalItemId="final-item"
+      relatedTaskSourcesId="related-task-sources-card" onSourceGroupSelect={() => undefined} />)
+    expect(invalid).not.toContain('data-objective-source-group-action=')
+    const zero = renderToStaticMarkup(<ObjectiveTailorFinalOutcomes content={{ objectiveTailorFinalOutcomes: {
+      ...v2, sourceCounts: { discoveredJobs: { knownCount: 0, coverage: 'complete' as const }, analyzedJobs: v2.sourceCounts.analyzedJobs },
+    }, objectiveTailorSourceGroups: { ...groups, groups: { discoveredJobs: [], analyzedJobs: [analyst] } }, taskGraphSources: groupedManifest }}
+      lang="en" finalItemId="final-item" relatedTaskSourcesId="related-task-sources-card" onSourceGroupSelect={() => undefined} />)
+    expect(zero).not.toContain('data-objective-source-group-action="discoveredJobs"')
+    expect(zero).toContain('data-objective-source-group-action="analyzedJobs"')
+  })
+
   it('links localized source counts only to a matching same-revision source list', () => {
     const v2 = { schemaVersion: schemaV2, graphRevision: 9, slots: sidecar.slots, sourceCounts: {
       discoveredJobs: { knownCount: 3, coverage: 'complete' },
@@ -115,6 +153,40 @@ describe('ObjectiveTailorFinalOutcomes', () => {
     expect(zh).toContain('查看相关任务证据')
     const noTarget = renderToStaticMarkup(<ObjectiveTailorFinalOutcomes content={content} lang="en" finalItemId="final-item" />)
     expect(noTarget).not.toContain('View related task evidence')
+  })
+
+  it('keeps partial counts and broad navigation when a source group claims failed Analyst facts', () => {
+    const finalItemId = 'objective-final-item', graphRevision = 9
+    const completedKey = canonicalTaskGraphSourceKey(finalItemId, graphRevision, 0)
+    const failedKey = canonicalTaskGraphSourceKey(finalItemId, graphRevision, 1)
+    const completedSource = { sourceKey: completedKey, nodeIndex: 0, role: 'analyst', taskStatus: 'completed',
+      resultState: 'valid', roleResultStatus: 'partial' }
+    const failedSource = { sourceKey: failedKey, nodeIndex: 1, role: 'analyst', taskStatus: 'failed',
+      resultState: 'valid', roleResultStatus: 'partial' }
+    const contentFor = (analyzedJobs: readonly string[], includeFailedSource = false) => ({ objectiveTailorFinalOutcomes: {
+      schemaVersion: schemaV2, graphRevision, slots: sidecar.slots,
+      sourceCounts: { discoveredJobs: { knownCount: 0, coverage: 'complete' as const },
+        analyzedJobs: { knownCount: 2, coverage: 'partial' as const } },
+    }, objectiveTailorSourceGroups: { schemaVersion: 'agent-harness.v2.objective-tailor-source-groups.v1', graphRevision,
+      groups: { discoveredJobs: [], analyzedJobs } }, taskGraphSources: { schemaVersion: 'agent-harness.v2.task-graph-sources.v1', graphRevision,
+        sources: includeFailedSource ? [completedSource, failedSource] : [completedSource] } })
+    const render = (keys: readonly string[], includeFailedSource = false) => renderToStaticMarkup(<ObjectiveTailorFinalOutcomes
+      content={contentFor(keys, includeFailedSource)} lang="en"
+      finalItemId={finalItemId} relatedTaskSourcesId="related-task-sources-card" onSourceGroupSelect={() => undefined} />)
+
+    const eligiblePartial = render([completedKey])
+    expect(eligiblePartial).toContain('At least 2 (partial coverage)')
+    expect(eligiblePartial).toContain('data-objective-source-group-action="analyzedJobs"')
+    expect(eligiblePartial).toContain('View related task evidence')
+    expect(eligiblePartial).not.toContain(failedKey)
+
+    for (const keys of [[], [failedKey], [completedKey, failedKey]]) {
+      const unsupported = render(keys, true)
+      expect(unsupported).toContain('At least 2 (partial coverage)')
+      expect(unsupported).not.toContain('data-objective-source-group-action=')
+      expect(unsupported).toContain('View related task evidence')
+      expect(unsupported).not.toContain(failedKey)
+    }
   })
 
   it('distinguishes unavailable from not requested in both languages', () => {
