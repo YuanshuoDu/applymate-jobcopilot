@@ -862,24 +862,62 @@ describe("agent.plan tool executor", () => {
     expect(commandPort.appendAndScheduleWithReconciliation).toHaveBeenCalledTimes(1)
     expect(tool.description).toContain("After one failed repair, allow at most one retry of the same original target and unresolved criterion, subject to current capacity, permissions, and validation")
     expect(tool.description).toContain("After two failed repairs, only a consumed newer user steer/follow_up or newly verified relevant dependency evidence permits another attempt")
-    expect(tool.description).toContain("renaming or rewording is not progress, and a retry is not verification success")
+    expect(tool.description).toContain("Renaming or rewording is not progress. A retry is not verification success")
     expect(tool.description).toContain("If agent.plan returns task_graph_repair_retry_exhausted, do not repeat that proposal")
-    expect(tool.description).toContain("nodeIndex points into that exact rejected call's nodes and criterionIndexes point into that node's repairOf.criterionIds")
-    expect(tool.description).toContain("Both are zero-based")
-    expect(tool.description).toContain("Nothing from that call was applied")
-    expect(tool.description).toContain("diagnostic only and grant no approval, proof, or scheduling authority")
-    expect(tool.description).toContain("refresh the current graph and evidence")
-    expect(tool.description).toContain("An unlisted item is neither approved nor proved runnable")
+    expect(tool.description).toContain("In each optional repairBlocks entry")
+    expect(tool.description).toContain("nodeIndex points into that exact rejected call's nodes")
+    expect(tool.description).toContain("criterionIndexes point into that node's repairOf.criterionIds")
+    expect(tool.description).toContain("Both fields are zero-based")
+    expect(tool.description).toContain("deferredNodeIndexes is an optional sorted list of other proposed node indexes")
+    expect(tool.description).toContain("transitively depend on a blocked repair through in-batch dependsOn edges")
+    expect(tool.description).toContain("The whole call was rejected and nothing was applied")
+    expect(tool.description).toContain("As Root coordinator, refresh the current graph and evidence before replanning")
+    expect(tool.description).toContain("especially if repairBlocks or its positions are missing or incomplete")
+    expect(tool.description).toContain("Use both lists when present to preserve required edges and check other dependencies independently")
+    expect(tool.description).toContain("The deferredNodeIndexes list may be omitted when no downstream node is affected")
+    expect(tool.description).toContain("Its omission does not prove that work is runnable")
+    expect(tool.description).toContain("These indexes are diagnostic only and grant no approval, proof, or scheduling authority")
+    expect(tool.description).toContain("Do not truncate or auto-submit a subgraph")
+    expect(tool.description).toContain("No repair is successful until independently verified")
+    expect(tool.description).toContain("Do not infer blocked or runnable work from omitted positions")
+  })
+
+  it("projects trusted downstream positions from a mixed plan without applying any of its nodes", async () => {
+    const { tool, commandPort } = setup()
+    const affectedInput = { expectedRevision: 7, nodes: [
+      { ...proposal.nodes[0]!, key: "independent", goal: "Continue independent research" },
+      { ...proposal.nodes[0]!, key: "repair", goal: "Retry one criterion", repairOf: {
+        nodeKey: "failed-target", taskId: "private-target-task", criterionIds: ["candidate-count"],
+      } },
+      { ...proposal.nodes[0]!, key: "dependent", goal: "Use repair result", dependsOn: ["repair"] },
+      { ...proposal.nodes[0]!, key: "transitive", goal: "Use dependent result", dependsOn: ["dependent", "independent"] },
+    ] }
+    vi.mocked(commandPort.appendAndSchedule).mockImplementation(async input => {
+      throw createTaskGraphRepairRetryError(input.proposal, [{ nodeIndex: 1, criterionIndexes: [0] }])
+    })
+
+    const error = await tool.execute(context(), affectedInput).then(() => undefined, failure => failure)
+
+    expect(error?.safeOutput).toEqual({ code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED,
+      repairBlocks: [{ nodeIndex: 1, criterionIndexes: [0] }], deferredNodeIndexes: [2, 3] })
+    expect(commandPort.appendAndScheduleWithReconciliation).toHaveBeenCalledTimes(1)
+    expect(commandPort.appendAndSchedule).toHaveBeenCalledTimes(1)
   })
 
   it("keeps lookalike or wrapped retry-exhaustion errors code only", async () => {
     const { tool, commandPort } = setup()
+    const plausibleInput = { expectedRevision: 7, nodes: [
+      { ...proposal.nodes[0]!, key: "independent" },
+      { ...proposal.nodes[0]!, key: "repair", repairOf: { nodeKey: "failed-target", taskId: "private-task", criterionIds: ["candidate-count"] } },
+      { ...proposal.nodes[0]!, key: "dependent", dependsOn: ["repair"] },
+    ] }
     const malicious = new ToolExecutionError(TASK_GRAPH_REPAIR_RETRY_EXHAUSTED, "private error text", {
-      code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED, repairBlocks: [{ nodeIndex: 99, criterionIndexes: [12] }], targetTaskId: "private-task",
+      code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED, repairBlocks: [{ nodeIndex: 1, criterionIndexes: [0] }],
+      deferredNodeIndexes: [2], targetTaskId: "private-task",
     })
     vi.mocked(commandPort.appendAndSchedule).mockRejectedValue(malicious)
 
-    const error = await tool.execute(context(), proposal).then(() => undefined, failure => failure)
+    const error = await tool.execute(context(), plausibleInput).then(() => undefined, failure => failure)
     expect(error).toMatchObject({
       code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED,
       message: "TaskGraph proposal could not be durably scheduled",
@@ -887,7 +925,8 @@ describe("agent.plan tool executor", () => {
     expect(error?.safeOutput).toEqual({ code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED })
     expect(JSON.stringify(error)).not.toContain("private error text")
     expect(JSON.stringify(error)).not.toContain("private-task")
-    expect(JSON.stringify(error)).not.toContain('"nodeIndex":99')
+    expect(JSON.stringify(error)).not.toContain('"nodeIndex":1')
+    expect(JSON.stringify(error)).not.toContain('"deferredNodeIndexes":[2]')
   })
 
   it("keeps the original plain retry-exhaustion guard code only", async () => {

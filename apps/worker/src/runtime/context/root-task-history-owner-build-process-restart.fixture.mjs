@@ -1,9 +1,9 @@
 import { Pool } from "pg"
 import {
   isNativeV3Witness, observeNativeV3ProbeModel, observeOwnerBuildQueries, ownerBuildFixtureControls, ownerBuildFixtureInput,
-  ownerBuildProbePlan, ownerBuildProbePlanAccepted, restrictedOwnerBuildNominationPool,
+  ownerBuildCountHistory, ownerBuildProbePlan, ownerBuildProbePlanAccepted, restrictedOwnerBuildNominationPool,
 } from "./root-task-history-owner-build-v3-restart-mode.fixture.mjs"
-import { createOwnerBuildChildAdapter, ownerBuildV3PlanChildWait } from "./root-task-history-owner-build-v3-plan-child.fixture.mjs"
+import { createOwnerBuildChildAdapter, ownerBuildSourceRoot, ownerBuildV3PlanChildWait } from "./root-task-history-owner-build-v3-plan-child.fixture.mjs"
 
 const pgUrl = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci"
 const redisUrl = "redis://127.0.0.1:6379/15"
@@ -63,43 +63,6 @@ function toolOutput(request, callId) {
   if (part.isError || typeof part.content !== "string") throw new Error("owner_build_source_tool_result_invalid")
   return JSON.parse(part.content)
 }
-async function* historySourceRoot(request) {
-  const planId = "owner-build-source-plan", waitId = "owner-build-source-wait"
-  const plan = toolOutput(request, planId)
-  yield usage
-  if (plan === undefined) {
-    yield { type: "tool_call_completed", callId: planId, name: "agent.plan", arguments: { expectedRevision: 0, nodes: [{
-      key: "analyst", templateId: "analyst", goal: "OWNER_BUILD_SOURCE_PRIVATE", successCriteria: ["Assess the saved synthetic role"],
-      dependsOn: [], verification: { schemaVersion: "agent-harness.v2.task-graph-verification.v1", role: "analyst",
-        criteria: [{ id: "finding-count", check: { kind: "finding_count_gte", minimum: 1 } }] },
-    }] } }
-    yield done
-    return
-  }
-  const node = plan?.nodes?.[0]
-  if (!["accepted", "duplicate"].includes(plan?.status) || !Array.isArray(plan?.nodes) || plan.nodes.length !== 1 || node?.key !== "analyst"
-    || typeof node.taskId !== "string") throw new Error("owner_build_source_plan_invalid")
-  const wait = toolOutput(request, waitId)
-  if (wait === undefined) {
-    yield { type: "tool_call_completed", callId: waitId, name: "agent.wait", arguments: {
-      idempotencyKey: waitId + ":" + request.metadata.turnId, taskIds: [node.taskId], mode: "all", timeoutMs: 20_000,
-    } }
-    yield done
-    return
-  }
-  const outcome = wait?.status === "waiting" ? toolOutput(request, "wait:" + wait.waitId) : wait
-  const analyst = outcome?.tasks?.[0]
-  if (outcome?.status !== "ready" || outcome.waitId !== wait?.waitId || !Array.isArray(outcome.tasks)
-    || outcome.tasks.length !== 1 || analyst?.taskId !== node.taskId
-    || analyst.role !== "analyst" || analyst.status !== "completed" || analyst.verificationReport?.status !== "passed") {
-    throw new Error("owner_build_source_analyst_incomplete")
-  }
-  yield { type: "text_delta", text: JSON.stringify({ schemaVersion: "agent-harness.v2.final", response: "The saved role was assessed." }) }
-  yield { type: "completed", finishReason: "stop" }
-}
-function historySourceChild(input, task) {
-  return createOwnerBuildChildAdapter(input, task, profile, usage)
-}
 function modelFactory(input, control, reads) {
   const observeProbe = observeNativeV3ProbeModel(input, marker)
   let original, probePlan, probeTaskId, probeNodeKey, planReplayed = false
@@ -108,12 +71,12 @@ function modelFactory(input, control, reads) {
     async *stream(request) {
       const own = state.scope.userId === input.ownerId
       const sessionId = request.metadata.sessionId
-      if (own && input.mode === "native-v3-a" && sessionId === input.sourceSessionId) {
-        try { yield* historySourceRoot(request) }
+      if (own && input.mode === "native-v3-a" && [input.sourceSessionId, input.retainedSessionId].includes(sessionId)) {
+        try { yield* ownerBuildSourceRoot(request, sessionId === input.retainedSessionId, usage) }
         catch { marker("OWNER_BUILD_SOURCE_FAILED"); throw new Error("owner_build_source_failed") }
         return
       }
-      if (own && input.mode === "native-v3-b" && sessionId === input.coldSessionId) {
+      if (own && isNativeV3Witness(input) && sessionId === input.coldSessionId) {
         if (control.phase() !== "cold" || reads.coldSource || historyFrames(request).length !== 0) {
           marker("OWNER_BUILD_COLD_HISTORY_PRESENT")
           throw new Error("owner_build_cold_history_unexpected")
@@ -121,13 +84,38 @@ function modelFactory(input, control, reads) {
         marker("OWNER_BUILD_COLD_HISTORY_UNAVAILABLE")
       }
       const probe = own && state.goal === input.probeGoal
-        && (input.mode === "b" || (input.mode === "native-v3-b" && sessionId === input.probeSessionId))
+        && (input.mode === "b" || (isNativeV3Witness(input) && sessionId === input.probeSessionId))
       observeProbe(control.phase(), state, request.metadata, probe)
+      if (probe && input.mode === "native-v3-c") {
+        let node
+        try {
+          ownerBuildCountHistory(historyFrames(request), true)
+          const plan = toolOutput(request, "owner-build-plan")
+          if (control.phase() !== "replay" || reads.replay || !reads.removedSourceRechecked || !reads.retainedSourceRechecked
+            || request.metadata.turnId !== input.probeTurnId || request.metadata.taskId !== input.probeRootTaskId
+            || !ownerBuildProbePlanAccepted(plan) || plan.nodes[0].taskId !== input.probeTaskId
+            || JSON.stringify(request.messages).includes("OWNER_BUILD_SOURCE_PRIVATE")) {
+            throw new Error("owner_build_restart_replay_unproved")
+          }
+          node = plan.nodes[0]
+        } catch { marker("OWNER_BUILD_REPLAY_FAILED"); throw new Error("owner_build_restart_replay_failed") }
+        if (!planReplayed) marker("OWNER_BUILD_REPLAYED")
+        planReplayed = true
+        yield* ownerBuildV3PlanChildWait(input, node.taskId, node.key, request, usage, marker)
+        return
+      }
       if (probe && original === undefined) {
         try {
           if (control.phase() !== "capture" || !reads.coverage || !reads.source) throw new Error("certified_read_missing")
-          original = historyProjection(request)
-          if (input.mode === "native-v3-b") probePlan = ownerBuildProbePlan(historyFrames(request)[0])
+          if (input.historyScope) {
+            const frames = historyFrames(request)
+            if (JSON.stringify(request.messages).includes("OWNER_BUILD_SOURCE_PRIVATE")) throw new Error("owner_build_source_data_present")
+            probePlan = ownerBuildProbePlan(ownerBuildCountHistory(frames, false))
+            original = JSON.stringify(frames)
+          } else {
+            original = historyProjection(request)
+            if (input.mode === "native-v3-b") probePlan = ownerBuildProbePlan(historyFrames(request)[0])
+          }
         } catch { marker("OWNER_BUILD_CAPTURE_FAILED"); throw new Error("owner_build_capture_failed") }
         marker("OWNER_BUILD_CAPTURED")
         if (!await control.proceed) throw new Error("owner_build_fixture_shutdown")
@@ -136,8 +124,9 @@ function modelFactory(input, control, reads) {
       } else {
         if (probe && !planReplayed) {
           const replayMatches = () => control.phase() === "replay" && !reads.replay
-            && (input.mode === "native-v3-b"
-              ? reads.deletedSourceRechecked && historyFrames(request).length === 0 && !JSON.stringify(request.messages).includes("OWNER_BUILD_SOURCE_PRIVATE")
+            && (input.historyScope ? reads.removedSourceRechecked && reads.retainedSourceRechecked && JSON.stringify(historyFrames(request)) === original
+              : input.mode === "native-v3-b"
+              ? reads.removedSourceRechecked && historyFrames(request).length === 0 && !JSON.stringify(request.messages).includes("OWNER_BUILD_SOURCE_PRIVATE")
               : historyProjection(request) === original)
           try {
             if (!replayMatches()) throw new Error("replay_changed")
@@ -197,7 +186,7 @@ async function startRuntime(pool, input, control, readStats, storeBootstrap) {
     },
     createOptionalProductionChildExecutor(options) {
       return child.createOptionalProductionChildExecutor({ ...options, authorizeUsage,
-        modelRuntimeFactory: ({ task }) => historySourceChild(input, task) })
+         modelRuntimeFactory: ({ task }) => createOwnerBuildChildAdapter(input, task, profile, usage) })
     },
     createWorkerUsageAuthorizer: () => authorizeUsage,
     createCanonicalExecutionProjection: execution.createCanonicalExecutionProjection,
@@ -219,7 +208,8 @@ async function startRuntime(pool, input, control, readStats, storeBootstrap) {
 async function run(input) {
   const pool = new Pool({ connectionString: pgUrl, application_name: "owner-build-witness-" + process.pid,
     max: 8, connectionTimeoutMillis: 5_000 })
-  const control = ownerBuildFixtureControls(marker, input.mode === "native-v3-a", input.mode === "native-v3-b", input.mode === "native-v3-b")
+  const control = ownerBuildFixtureControls(marker, input.mode === "native-v3-a", ["native-v3-b", "native-v3-c"].includes(input.mode),
+    input.mode === "native-v3-b", input.mode === "native-v3-c")
   const reads = observeOwnerBuildQueries(pool, input, control.phase)
   let bootstrap, nominationPool
   try {

@@ -1,10 +1,12 @@
 import { TASK_GRAPH_LIMITS, type TaskGraphProposal } from "../planning/task-graph.js"
+import { projectTaskGraphRepairDependentIndexes } from "./task-graph-repair-dependents.js"
 
 export const TASK_GRAPH_REPAIR_RETRY_EXHAUSTED = "task_graph_repair_retry_exhausted" as const
 export type TaskGraphRepairRetryBlock = Readonly<{ nodeIndex: number; criterionIndexes: readonly number[] }>
 export type TaskGraphRepairRetryFeedback = Readonly<{
   code: typeof TASK_GRAPH_REPAIR_RETRY_EXHAUSTED
   repairBlocks?: readonly TaskGraphRepairRetryBlock[]
+  deferredNodeIndexes?: readonly number[]
 }>
 type Snapshot = Readonly<{ proposal: TaskGraphProposal; canonical: string; criterionCounts: readonly (number | null)[] }>
 type Binding = Snapshot & Readonly<{ blocks: readonly TaskGraphRepairRetryBlock[] }>
@@ -155,5 +157,8 @@ export function takeTaskGraphRepairRetryFeedback(error: unknown, proposal: TaskG
   if (binding.proposal !== proposal) return fallback
   const current = inspectProposal(proposal)
   if (!current || current.canonical !== binding.canonical) return fallback
-  return Object.freeze({ code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED, repairBlocks: binding.blocks })
+  const deferredNodeIndexes = projectTaskGraphRepairDependentIndexes(proposal, binding.blocks)
+  if (!deferredNodeIndexes) return fallback
+  return Object.freeze({ code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED, repairBlocks: binding.blocks,
+    ...(deferredNodeIndexes.length > 0 ? { deferredNodeIndexes } : {}) })
 }

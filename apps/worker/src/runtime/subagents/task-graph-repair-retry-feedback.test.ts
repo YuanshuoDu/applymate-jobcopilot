@@ -43,6 +43,25 @@ describe("TaskGraph repair retry feedback binding", () => {
     expect(takeTaskGraphRepairRetryFeedback(changedError, changed)).toEqual({ code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED })
   })
 
+  it("adds only transitive in-batch dependents from the exact one-use proposal", () => {
+    const value = proposal()
+    const nodes = [...value.nodes, { key: "downstream", templateId: "analyst", goal: "Use repair", successCriteria: ["Review"], dependsOn: ["repair"] }]
+    const exact = { expectedRevision: value.expectedRevision, nodes } as TaskGraphProposal
+    const error = createTaskGraphRepairRetryError(exact, block)
+    expect(takeTaskGraphRepairRetryFeedback(error, exact)).toEqual({
+      code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED, repairBlocks: block, deferredNodeIndexes: [2],
+    })
+    expect(takeTaskGraphRepairRetryFeedback(error, exact)).toEqual({ code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED })
+  })
+
+  it("falls back to code only if the graph projection is malformed", () => {
+    const value = proposal()
+    const repair = value.nodes[1] as unknown as { dependsOn: string[] }
+    repair.dependsOn = ["external", "external"]
+    const error = createTaskGraphRepairRetryError(value, block)
+    expect(takeTaskGraphRepairRetryFeedback(error, value)).toEqual({ code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED })
+  })
+
   it.each([
     ["empty blocks", []],
     ["repeated node", [{ nodeIndex: 1, criterionIndexes: [0] }, { nodeIndex: 1, criterionIndexes: [1] }]],
