@@ -82,7 +82,6 @@ export class AgentCommandService {
   startApplicationFillForReview(command: Parameters<typeof startApplicationFillForReview>[1]): Promise<CommandResult> {
     return startApplicationFillForReview(this.db, command)
   }
-
   async start(command: StartCommand): Promise<CommandResult> {
     assertContent(command.content)
     return this.retryUnique(() => this.startOnce(command))
@@ -110,11 +109,9 @@ export class AgentCommandService {
   async steer(command: SteerCommand): Promise<CommandResult> {
     return this.message({ ...command, delivery: "steer" })
   }
-
   async interrupt(command: InterruptCommand): Promise<InterruptResult> {
     return this.retryUnique(() => this.interruptOnce(command))
   }
-
   async retry(command: RetryCommand): Promise<CommandResult> {
     return this.retryUnique(() => this.retryOnce(command))
   }
@@ -242,8 +239,11 @@ export class AgentCommandService {
       const active = await findActiveTurn(tx, command.sessionId, command.userId)
       if (active) throw retryActiveConflict(active.id)
       const persisted = parsePersistedRetryContent(target.id, target.input)
-      const created = await createRootTurn(tx, { ...command, ...(persisted.reportScoreFloor === undefined ? {} : { reportScoreFloor: persisted.reportScoreFloor }) },
-        persisted.content, persisted.goal, persisted.selectedJobPreparation, persisted.intent, persisted.verificationRequirements)
+      const { sessionId, userId, clientMessageId, source } = command
+      const retryTurnCommand = { sessionId, userId, clientMessageId, source,
+        ...(persisted.reportScoreFloor === undefined ? {} : { reportScoreFloor: persisted.reportScoreFloor }) }
+      const created = await createRootTurn(tx, retryTurnCommand, persisted.content, persisted.goal,
+        persisted.selectedJobPreparation, persisted.intent, persisted.verificationRequirements)
       return acceptRetriedInput(tx, command, target, persisted, () => acceptInputFacts(tx, command, persisted.content, created, "follow_up", "started", true))
     })
   }
