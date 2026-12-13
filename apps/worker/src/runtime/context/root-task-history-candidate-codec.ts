@@ -8,6 +8,7 @@ import type { SubagentTaskStatus } from "../subagents/types.js"
 import { parseRootTaskHistoryNodeLesson, type RootTaskHistoryNodeLesson } from "./root-task-history-lesson-projection.js"
 import { projectRootTaskHistoryDiscoveryFootprint, type RootTaskHistoryDiscoveryFootprint } from "./root-task-history-discovery-footprint.js"
 import { parseRootTaskHistoryReportedOutput, type RootTaskHistoryReportedOutput } from "./root-task-history-result-counts.js"
+import { readRetainedRootTaskHistoryObjectiveCounts } from "./root-task-history-objective-snapshot-counts.js"
 import { parseRootTaskHistoryBranchReplacementEpisode, type RootTaskHistoryBranchReplacementEpisode } from "./root-task-history-branch-replacement-history.js"
 import * as rootTaskHistoryPlanShape from "./root-task-history-plan-shape.js"
 import { parseRootTaskHistoryChronologyXid8 } from "./root-task-history-chronology-witness.js"
@@ -145,7 +146,8 @@ export function parseRootTaskHistoryCandidate(value: unknown, crossSession: bool
     effectiveOrdinals = ordinals ?? graph.nodes.map((_, index) => index + 1), ordinaryScoutHistory = graphTurn.present
   const planShape = !sourceSessionDiffers && ordinals ? rootTaskHistoryPlanShape.buildRootTaskHistoryPlanShape(graph, item.sourceNodeOrdinals) : undefined
   const lessons = hasLessons && ordinals ? nodeLessons(item.nodeLessons, graph.nodes.length, ordinals, graph.nodes) : undefined
-  const outputs = hasOutputs ? reportedOutputs(item.reportedOutputs, graph.nodes) : undefined
+  const persistedOutputs = sourceSessionDiffers ? readRetainedRootTaskHistoryObjectiveCounts(value) : undefined
+  const outputs = persistedOutputs ?? (hasOutputs ? reportedOutputs(item.reportedOutputs, graph.nodes) : undefined)
   const nodes = graph.nodes.map((value, index) => {
     const projection = projectNode(value), priorScoutQueryFootprint = ordinaryScoutHistory ? projectRootTaskHistoryDiscoveryFootprint(value) : undefined
     return projection ? { nodeOrdinal: effectiveOrdinals[index]!, projection,
