@@ -59,31 +59,38 @@ export function buildObjectiveTailorSourceGroups(binding: TaskGraphFinalSummaryB
   for (const member of parsedMembers) {
     const source = sourceByIndex.get(member.nodeIndex)
     if (member.kind === "historical") {
-      sourceByTask.set(member.taskId, { sourceKey: null, nodeIndex: member.nodeIndex, role: member.role, historical: true, eligible: false })
+      sourceByTask.set(member.taskId, { sourceKey: null, nodeIndex: member.nodeIndex, role: member.role,
+        historical: true, eligible: false, retainedFailedResult: false })
       continue
     }
-    if (!source || source.role !== member.role) {
+    if (!source || source.role !== member.role || source.taskStatus !== member.taskStatus) {
       throw new Error("objective_tailor_source_groups_source_invalid")
     }
     sourceByTask.set(member.taskId, { sourceKey: source.sourceKey, nodeIndex: member.nodeIndex, role: member.role,
-      historical: false, eligible: source.resultState === "valid" && source.taskStatus === "completed" && member.taskStatus === "completed" })
+      historical: false, eligible: source.resultState === "valid" && source.taskStatus === "completed" && member.taskStatus === "completed",
+      retainedFailedResult: source.resultState === "valid" && source.taskStatus === "failed" && member.taskStatus === "failed" })
   }
   const discovered = collectDiscovered(summary.discoveredJobs, sourceByTask)
   const analyzed = collectAnalyzed(summary.analyzedJobs, sourceByTask)
-  reconcileCount(summary.counts?.discoveredJobs, summary.discoveredJobs, discovered)
-  reconcileCount(summary.counts?.analyzedJobs, summary.analyzedJobs, analyzed)
+  // Retained facts keep their reducer counts, but a group is omitted if a failed task contributed.
+  const discoveredKeys = discovered.exact ? discovered.keys : [], analyzedKeys = analyzed.exact ? analyzed.keys : []
+  reconcileCount(summary.counts?.discoveredJobs, summary.discoveredJobs, discoveredKeys, discovered.exact)
+  reconcileCount(summary.counts?.analyzedJobs, summary.analyzedJobs, analyzedKeys, analyzed.exact)
   const parsed = parseObjectiveTailorSourceGroups({ schemaVersion: OBJECTIVE_TAILOR_SOURCE_GROUPS_SCHEMA,
-    graphRevision: binding.graphRevision, groups: { discoveredJobs: discovered, analyzedJobs: analyzed } })
+    graphRevision: binding.graphRevision, groups: { discoveredJobs: discoveredKeys, analyzedJobs: analyzedKeys } })
   if (!parsed) throw new Error("objective_tailor_source_groups_projection_invalid")
   return parsed
 }
 
-type SourceBinding = Readonly<{ sourceKey: string | null; nodeIndex: number; role: string; historical: boolean; eligible: boolean }>
+type SourceBinding = Readonly<{ sourceKey: string | null; nodeIndex: number; role: string; historical: boolean;
+  eligible: boolean; retainedFailedResult: boolean }>
+type SourceKeys = Readonly<{ keys: readonly string[]; exact: boolean }>
 
-function collectDiscovered(value: unknown, sources: ReadonlyMap<string, SourceBinding>): readonly string[] {
+function collectDiscovered(value: unknown, sources: ReadonlyMap<string, SourceBinding>): SourceKeys {
   const rows = strictArray(value, Number.MAX_SAFE_INTEGER)
   if (!rows) throw new Error("objective_tailor_source_groups_discovered_invalid")
   const jobs = new Set<string>(), keys = new Set<string>()
+  let exact = true
   for (const raw of rows) {
     const row = strictRecord(raw), taskIds = row && strictArray(row.taskIds, 8)
     if (!row || !exactKeys(row, ["jobId", "taskIds"]) || !safeText(row.jobId) || !taskIds || taskIds.length === 0) {
@@ -91,15 +98,16 @@ function collectDiscovered(value: unknown, sources: ReadonlyMap<string, SourceBi
     }
     if (jobs.has(row.jobId)) throw new Error("objective_tailor_source_groups_discovered_duplicate")
     jobs.add(row.jobId)
-    addSourceKeys(taskIds, sources, "scout", keys)
+    exact = addSourceKeys(taskIds, sources, "scout", keys) && exact
   }
-  return orderedKeys(keys, sources)
+  return { keys: orderedKeys(keys, sources), exact }
 }
 
-function collectAnalyzed(value: unknown, sources: ReadonlyMap<string, SourceBinding>): readonly string[] {
+function collectAnalyzed(value: unknown, sources: ReadonlyMap<string, SourceBinding>): SourceKeys {
   const rows = strictArray(value, Number.MAX_SAFE_INTEGER)
   if (!rows) throw new Error("objective_tailor_source_groups_analyzed_invalid")
   const jobs = new Set<string>(), findings = new Set<string>(), keys = new Set<string>()
+  let exact = true
   for (const raw of rows) {
     const row = strictRecord(raw), items = row && strictArray(row.findings, Number.MAX_SAFE_INTEGER)
     if (!row || !exactKeys(row, ["findings", "jobId"]) || !safeText(row.jobId) || !items || items.length === 0) {
@@ -116,23 +124,30 @@ function collectAnalyzed(value: unknown, sources: ReadonlyMap<string, SourceBind
       const findingKey = `${row.jobId}\u0000${finding.taskId}\u0000${finding.score}`
       if (findings.has(findingKey)) throw new Error("objective_tailor_source_groups_finding_duplicate")
       findings.add(findingKey)
-      addSourceKeys([finding.taskId], sources, "analyst", keys)
+      exact = addSourceKeys([finding.taskId], sources, "analyst", keys) && exact
     }
   }
-  return orderedKeys(keys, sources)
+  return { keys: orderedKeys(keys, sources), exact }
 }
 
-function addSourceKeys(taskIds: readonly unknown[], sources: ReadonlyMap<string, SourceBinding>, role: string, keys: Set<string>): void {
+function addSourceKeys(taskIds: readonly unknown[], sources: ReadonlyMap<string, SourceBinding>, role: string, keys: Set<string>): boolean {
   const seen = new Set<string>()
+  let exact = true
   for (const taskId of taskIds) {
     if (typeof taskId !== "string" || seen.has(taskId)) throw new Error("objective_tailor_source_groups_task_duplicate")
     seen.add(taskId)
     const source = sources.get(taskId)
-    if (!source || source.role !== role || source.historical || !source.eligible || !source.sourceKey) {
+    if (!source || source.role !== role || source.historical || !source.sourceKey) {
+      throw new Error("objective_tailor_source_groups_task_invalid")
+    }
+    if (!source.eligible) {
+      // This source explains retained summary facts but cannot support an exact public attribution.
+      if (source.retainedFailedResult) { exact = false; continue }
       throw new Error("objective_tailor_source_groups_task_invalid")
     }
     keys.add(source.sourceKey)
   }
+  return exact
 }
 
 function orderedKeys(keys: ReadonlySet<string>, sources: ReadonlyMap<string, SourceBinding>): readonly string[] {
@@ -140,12 +155,12 @@ function orderedKeys(keys: ReadonlySet<string>, sources: ReadonlyMap<string, Sou
     source.sourceKey !== null && keys.has(source.sourceKey)).sort((left, right) => left.nodeIndex - right.nodeIndex).map(source => source.sourceKey)
 }
 
-function reconcileCount(value: unknown, rows: unknown, keys: readonly string[]): void {
+function reconcileCount(value: unknown, rows: unknown, keys: readonly string[], attributionExact: boolean): void {
   const count = strictRecord(value), rowList = strictArray(rows, Number.MAX_SAFE_INTEGER)
   if (!count || !exactKeys(count, ["coverage", "knownCount"]) || !rowList) throw new Error("objective_tailor_source_groups_count_invalid")
   if (count.coverage === "complete" || count.coverage === "partial") {
     if (!nonnegativeSafeInteger(count.knownCount) || count.knownCount !== rowList.length
-      || count.knownCount > 0 && keys.length === 0) throw new Error("objective_tailor_source_groups_count_mismatch")
+      || count.knownCount > 0 && keys.length === 0 && attributionExact) throw new Error("objective_tailor_source_groups_count_mismatch")
     return
   }
   if ((count.coverage !== "unavailable" && count.coverage !== "not_requested") || count.knownCount !== null

@@ -87,6 +87,10 @@ async function startOnce(command: ObjectiveStartCommand, db: PrismaClient): Prom
         originalDisposition: "started",
       }
     }
+    if (Object.hasOwn(command, "reportScoreFloor")
+      && process.env.AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED !== "true") {
+      throw invalidCommand("Explicit report score floor is not enabled yet")
+    }
     if (status !== "running") throw objectiveStartStateConflict(status)
 
     const active = await findActiveTurn(tx, command.sessionId, command.userId)
