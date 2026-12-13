@@ -112,11 +112,15 @@ describePg("objective-planning capacity and Worker snapshot on disposable Postgr
     const userId = await createOwner()
     const granted = await Promise.all(Array.from({ length: OBJECTIVE_PLANNING_PERSONA_FACT_LIMIT - 1 }, (_, index) =>
       seedFact(userId, index, ["form_fill", "objective_planning"])))
-    const acceptedCandidate = await seedFact(userId, OBJECTIVE_PLANNING_PERSONA_FACT_LIMIT - 1, ["form_fill"])
-    const rejectedCandidate = await seedFact(userId, OBJECTIVE_PLANNING_PERSONA_FACT_LIMIT, ["form_fill"])
+    const expired = await seedFact(userId, OBJECTIVE_PLANNING_PERSONA_FACT_LIMIT - 1, ["form_fill", "objective_planning"])
+    await pool!.query(`UPDATE "persona_facts" SET "expires_at"=clock_timestamp()-INTERVAL '1 minute' WHERE "id"=$1`, [expired.id])
+    const expiry = await pool!.query<{ expired: boolean }>(`SELECT "expires_at"<clock_timestamp() AS expired FROM "persona_facts" WHERE "id"=$1`, [expired.id])
+    expect(expiry.rows).toEqual([{ expired: true }])
+    const acceptedCandidate = await seedFact(userId, OBJECTIVE_PLANNING_PERSONA_FACT_LIMIT, ["form_fill"])
+    const rejectedCandidate = await seedFact(userId, OBJECTIVE_PLANNING_PERSONA_FACT_LIMIT + 1, ["form_fill"])
     const accepted = await setObjectivePlanningPersonaFactConsent(userId, consentInput(acceptedCandidate), prisma!)
     expect(accepted).toMatchObject({ kind: "updated", fact: { id: acceptedCandidate.id, key: acceptedCandidate.key,
-      label: "Label 31", category: "preferences", source: "manual", value: "value-31", normalizedValue: "value-31",
+      label: "Label 32", category: "preferences", source: "manual", value: "value-32", normalizedValue: "value-32",
       allowedUses: ["form_fill", "objective_planning"] } })
     const rejected = await setObjectivePlanningPersonaFactConsent(userId, consentInput(rejectedCandidate), prisma!)
     expect(rejected).toEqual({ kind: "capacity_exceeded" })
@@ -133,6 +137,7 @@ describePg("objective-planning capacity and Worker snapshot on disposable Postgr
     if (expected.kind !== "accepted") throw new Error("The writer must keep the Worker projection within its count limit")
     expect(expected.payload.projection.facts.map(fact => fact.factId)).toEqual([...granted, acceptedCandidate]
       .sort((left, right) => left.key.localeCompare(right.key)).map(fact => fact.id))
+    expect(expected.payload.projection.facts.some(fact => fact.factId === expired.id)).toBe(false)
 
     const sessionId = await createSession(userId), fixture = await createTurn(userId, sessionId)
     const snapshot = await loadOrCreateObjectivePlanningPersonaSnapshot(pool!, { scope: { userId }, lease: fixture.lease,
