@@ -152,6 +152,31 @@ describe('admin API usage accounting protocol', () => {
     dict(provider.accounting).cost = { knownTotal: 1e12 + 0.001, unknownCount: 0 }
     expect(parseAdminApiUsagePayload(inconsistent)).toBeNull()
   })
+  it('accepts 20,000-row provider and summary sums under the capped absolute tolerance', () => {
+    const calls = 20_000, providerCosts = [0, 0]
+    let summaryCost = 0
+    for (let index = 0; index < calls; index++) {
+      const cost = index % 2 === 0 ? 10.01 : 25.01
+      summaryCost += cost
+      providerCosts[index % 2] += cost
+    }
+    const payload = knownCostPayload(summaryCost, calls)
+    dict(payload.ai).providers = providerCosts.map((cost, index) => ({ provider: 'provider-' + index, model: 'synthetic', credentialSource: 'platform',
+      calls: calls / 2, inputTokens: 0, outputTokens: 0, cost, errors: 0, avgLatency: 1, lastEventAt: null,
+      accounting: emptyV1AccountingWithCost(cost) }))
+    const drift = Math.abs(providerCosts[0] + providerCosts[1] - summaryCost)
+    expect(drift).toBeGreaterThan(0)
+    expect(drift).toBeLessThanOrEqual(0.000001)
+    expect(parseAdminApiUsagePayload(payload)).not.toBeNull()
+
+    const overCap = JSON.parse(JSON.stringify(payload)) as Dict
+    const summary = dict(dict(overCap.ai).summary)
+    const costMetric = dict(dict(summary.accounting).cost)
+    const inconsistentCost = Number(costMetric.knownTotal) + 0.0000011
+    costMetric.knownTotal = inconsistentCost
+    summary.costUsd = inconsistentCost
+    expect(parseAdminApiUsagePayload(overCap)).toBeNull()
+  })
 })
 
 function emptyV1Accounting() {

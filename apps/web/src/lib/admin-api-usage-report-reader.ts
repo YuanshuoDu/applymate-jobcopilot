@@ -56,7 +56,7 @@ export function reconcileUsageCost(a: number, b: number, calls: number, groupCou
   if (!Number.isFinite(product) || product < 0 || product >= 1) return false
   const gamma = product / (1 - product)
   const bound = 2 * gamma * Math.max(a, b)
-  return Number.isFinite(bound) && bound <= MAX_FLOAT_AGGREGATION_TOLERANCE && Math.abs(a - b) <= bound
+  return Number.isFinite(bound) && Math.abs(a - b) <= Math.min(bound, MAX_FLOAT_AGGREGATION_TOLERANCE)
 }
 
 function sameMetric(a: QuotaMetric, b: QuotaMetric, calls: number, groupCount: number, decimal = false): boolean {

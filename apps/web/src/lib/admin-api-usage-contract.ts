@@ -34,7 +34,7 @@ function aggregateCostMatches(a: number, b: number, calls: number, groups: numbe
   if (a === b) return true; const operations = calls + groups + 2, product = operations * (Number.EPSILON / 2)
   if (!Number.isSafeInteger(operations) || !Number.isFinite(product) || product < 0 || product >= 1) return false
   const gamma = product / (1 - product), bound = 2 * gamma * Math.max(a, b)
-  return Number.isFinite(bound) && bound <= MAX_FLOAT_AGGREGATION_TOLERANCE && Math.abs(a - b) <= bound
+  return Number.isFinite(bound) && Math.abs(a - b) <= Math.min(bound, MAX_FLOAT_AGGREGATION_TOLERANCE)
 }
 
 function parseMetric(value: unknown): UsageMetricTotal | null {
