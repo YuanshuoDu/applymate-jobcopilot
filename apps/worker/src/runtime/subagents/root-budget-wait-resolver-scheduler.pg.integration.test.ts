@@ -65,7 +65,7 @@ async function seed(owner: "one" | "two", status: Seed["status"]): Promise<Seed>
 
 const SCANNER_READ_TABLES = ["agent_sessions", "agent_turns", "sub_agent_tasks", "agent_steps", "agent_root_budget_waits",
   "agent_root_budget_wait_bindings", "agent_items", "agent_events", "agent_outbox"]
-const SCANNER_LOCK_TABLES = SCANNER_READ_TABLES
+const SCANNER_LOCK_TABLES = SCANNER_READ_TABLES.filter(table => table !== "agent_root_budget_wait_bindings")
 function ident(value: string): string { return `"${value.replaceAll('"', '""')}"` }
 function rolePool(database: Pool, roleName: string): { pool: RootBudgetWaitPool; waitForRelease(): Promise<void> } {
   let releasePromise: Promise<void> = Promise.resolve()
@@ -212,24 +212,80 @@ describePg("root budget wait resolver scheduler on disposable PostgreSQL", () =>
       await pool!.query(`CREATE ROLE ${ident(partialRole)} NOLOGIN BYPASSRLS`)
       roles.push(partialRole)
       await grantScannerRole(pool!, partialRole, false)
-      const partialIdentity = await withRole(pool!, partialRole, async client => (await client.query(`SELECT
-        has_table_privilege(current_user, 'public.agent_turns', 'SELECT') AS "globalSelect",
-        has_column_privilege(current_user, 'public.agent_root_budget_waits', 'result', 'UPDATE') AS "waitResultUpdate",
-        has_schema_privilege(current_user, 'agent_internal', 'USAGE') AS "bindingSchemaUsage",
-        has_function_privilege(current_user,
-          'agent_internal.lock_agent_root_budget_wait_binding(text,text,text,text,text,text)'::regprocedure, 'EXECUTE') AS "bindingLockExecute",
-        (SELECT rolbypassrls FROM pg_roles WHERE rolname = current_user) AS "bypassRls",
-        row_security_active('public.agent_turns'::regclass) AS "globalRlsActive"`)).rows[0])
-      expect(partialIdentity).toEqual({ globalSelect: true, waitResultUpdate: false, bindingSchemaUsage: true,
-        bindingLockExecute: true, bypassRls: true, globalRlsActive: false })
-      await withRole(pool!, partialRole, async client => expect(await postgresRootBudgetWaitScanCapability.verify(client)).toBe(false))
-      const partialScopedPool = rolePool(pool!, partialRole)
-      let partialReport: Awaited<ReturnType<typeof reconcileRootBudgetWaits>> | undefined
+      const assertPartialRolePositive = async (client: PoolClient) => {
+        await client.query(`SET LOCAL ROLE ${ident(partialRole)}`)
+        try {
+          const identity = await client.query(`SELECT
+            has_table_privilege(current_user, 'public.agent_turns', 'SELECT') AS "globalSelect",
+            has_column_privilege(current_user, 'public.agent_root_budget_waits', 'result', 'UPDATE') AS "waitResultUpdate",
+            has_schema_privilege(current_user, 'agent_internal', 'USAGE') AS "bindingSchemaUsage",
+            has_function_privilege(current_user,
+              'agent_internal.lock_agent_root_budget_wait_binding(text,text,text,text,text,text)'::regprocedure, 'EXECUTE') AS "bindingLockExecute",
+            (SELECT rolbypassrls FROM pg_roles WHERE rolname = current_user) AS "bypassRls",
+            row_security_active('public.agent_turns'::regclass) AS "globalRlsActive"`)
+          expect(identity.rows).toEqual([{ globalSelect: true, waitResultUpdate: true, bindingSchemaUsage: true,
+            bindingLockExecute: true, bypassRls: true, globalRlsActive: false }])
+          if (!await postgresRootBudgetWaitScanCapability.verify(client)) throw new Error("Partial scanner role lost its baseline capability")
+        } finally { await client.query("RESET ROLE") }
+      }
+      let negativeControlFailure: unknown
+      let completedNegativeControls = 0
+      const missingResultCapability: typeof postgresRootBudgetWaitScanCapability = { verify: async client => {
+        let savepointCreated = false
+        try {
+          await client.query("SAVEPOINT missing_result_update")
+          savepointCreated = true
+          await client.query(`REVOKE UPDATE ("result") ON TABLE public.agent_root_budget_waits FROM applymate_candidate`)
+          await client.query(`SET LOCAL ROLE ${ident(partialRole)}`)
+          const identity = await client.query<{ currentUser: string; resultUpdate: boolean }>(`SELECT current_user AS "currentUser",
+            has_column_privilege(current_user, 'public.agent_root_budget_waits', 'result', 'UPDATE') AS "resultUpdate"`)
+          if (identity.rows.length !== 1 || identity.rows[0]?.currentUser !== partialRole || identity.rows[0]?.resultUpdate !== false) {
+            throw new Error("Scoped negative control did not remove only the result update privilege")
+          }
+          if (await postgresRootBudgetWaitScanCapability.verify(client)) throw new Error("Production scanner capability accepted the missing result update privilege")
+        } catch (error: unknown) {
+          negativeControlFailure = error
+          throw error
+        } finally {
+          if (savepointCreated) {
+            try {
+              await client.query("ROLLBACK TO SAVEPOINT missing_result_update")
+              await client.query("RELEASE SAVEPOINT missing_result_update")
+            } catch (error: unknown) {
+              negativeControlFailure = error
+              throw error
+            }
+          }
+        }
+        completedNegativeControls += 1
+        return false
+      } }
+      const control = await pool!.connect()
+      let controlTransactionOpen = false
       try {
-        partialReport = await reconcileRootBudgetWaits(partialScopedPool.pool, { enabled: true,
-          capability: postgresRootBudgetWaitScanCapability })
-      } finally { await partialScopedPool.waitForRelease() }
+        await control.query("BEGIN")
+        controlTransactionOpen = true
+        await assertPartialRolePositive(control)
+        expect(await missingResultCapability.verify(control)).toBe(false)
+        expect(completedNegativeControls).toBe(1)
+        if (negativeControlFailure) throw negativeControlFailure
+        await assertPartialRolePositive(control)
+        await control.query("COMMIT")
+        controlTransactionOpen = false
+      } finally {
+        if (controlTransactionOpen) await control.query("ROLLBACK").catch(() => undefined)
+        control.release()
+      }
+      negativeControlFailure = undefined
+      const partialReport = await reconcileRootBudgetWaits(pool!, { enabled: true, capability: missingResultCapability })
       expect(partialReport).toMatchObject({ status: "unavailable", scanned: 0, resolved: 0, dispatched: 0 })
+      if (negativeControlFailure) throw negativeControlFailure
+      expect(completedNegativeControls).toBe(2)
+      await withRole(pool!, partialRole, async client => {
+        expect(await postgresRootBudgetWaitScanCapability.verify(client)).toBe(true)
+        expect((await client.query(`SELECT has_column_privilege(current_user,
+          'public.agent_root_budget_waits', 'result', 'UPDATE') AS "resultUpdate"`)).rows).toEqual([{ resultUpdate: true }])
+      })
 
       await pool!.query(`CREATE ROLE ${ident(completeRole)} NOLOGIN BYPASSRLS`)
       roles.push(completeRole)

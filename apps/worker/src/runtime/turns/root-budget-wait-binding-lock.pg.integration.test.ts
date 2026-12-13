@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto"
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest"
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest"
+import { Queue } from "bullmq"
+import { Redis } from "ioredis"
 import { Pool, type PoolClient } from "pg"
 import type { RepositoryJsonValue } from "@jobcopilot/agent-protocol"
 import type { ModelAdapter, ModelCapabilityProfile } from "@jobcopilot/agent-model"
@@ -24,12 +26,14 @@ import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION } from "../planning/task-graph-v
 import { ROOT_CHILD_STEP_BUDGET_ENABLED_ENV } from "./turn-engine-root-step-reservations.js"
 import { buildModelRequest } from "./turn-engine-messages.js"
 import { toRepositoryJson } from "./turn-engine-types.js"
-import { claimTurnLease, type TurnLease } from "./lease.js"
+import { claimTurnLease, type TurnJobPayload, type TurnLease } from "./lease.js"
 import { createPgTurnEngineStore } from "./turn-engine-store.js"
 import { readRootContinuationLedger } from "./turn-engine-root-continuation-ledger.js"
 import { postgresRootBudgetWaitScanCapability } from "../subagents/root-budget-wait-scan-capability.js"
+import { dispatchPendingTurnOutbox, turnJobId } from "./recovery-scanner.js"
 
 const DATABASE_NAME = "applymate_agent_brain_ci"
+const RUN_REDIS_INTEGRATION = process.env.RUN_AGENT_TURN_REDIS_INTEGRATION === "1"
 const LOCKER = "applymate_root_budget_wait_binding_locker"
 const FUNCTION_NAME = "agent_internal.lock_agent_root_budget_wait_binding"
 const FUNCTION_SIGNATURE = `${FUNCTION_NAME}(text,text,text,text,text,text)`
@@ -66,12 +70,36 @@ function disposableDatabaseUrl(): string | null {
   return value
 }
 
-const databaseUrl = disposableDatabaseUrl(), describePg = databaseUrl ? describe : describe.skip
+function disposableRedisUrl(): string | null {
+  const required = process.env.AGENT_RUNTIME_PG_TEST_REQUIRED === "true"
+  if (!RUN_REDIS_INTEGRATION) {
+    if (required) throw new Error("Root Wait binding lock acceptance requires its disposable Redis service")
+    return null
+  }
+  if (process.env.AGENT_TURN_REDIS_TEST_DISPOSABLE !== "true" || !process.env.AGENT_TURN_REDIS_TEST_URL) {
+    throw new Error("Root Wait binding lock acceptance requires an explicitly disposable Redis URL")
+  }
+  const value = process.env.AGENT_TURN_REDIS_TEST_URL
+  const url = new URL(value)
+  if (url.protocol !== "redis:" || !["127.0.0.1", "localhost", "::1"].includes(url.hostname)
+    || url.port !== "6379" || url.pathname !== "/15" || url.username !== "" || url.password !== ""
+    || url.search !== "" || url.hash !== "") {
+    throw new Error("Root Wait binding lock acceptance accepts only disposable loopback Redis DB 15")
+  }
+  return value
+}
+
+const databaseUrl = disposableDatabaseUrl(), redisUrl = disposableRedisUrl()
+const describePg = databaseUrl && redisUrl ? describe : describe.skip
 let pool: Pool | undefined
 let restrictedPool: Pool | undefined
+let dispatchRedis: Redis | undefined
+let dispatchQueue: Queue<TurnJobPayload> | undefined
+let turnQueueMocked = false
 const restrictedLogin = `root_wait_probe_login_${randomUUID().replaceAll("-", "")}`
 const restrictedPassword = randomUUID()
 const fixtureUsers: string[] = []
+const dispatchJobIds: string[] = []
 const priorBudgetFlag = process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV]
 
 describePg("Root Wait binding lock capability on disposable PostgreSQL", () => {
@@ -94,6 +122,9 @@ describePg("Root Wait binding lock capability on disposable PostgreSQL", () => {
     restrictedPool = new Pool({ connectionString: loginUrl.toString(), max: 4 })
   })
   afterAll(async () => {
+    await dispatchQueue?.close().catch(() => undefined)
+    if (turnQueueMocked) vi.doUnmock("../../redis.js")
+    if (dispatchRedis && dispatchRedis.status !== "end") await dispatchRedis.quit().catch(() => dispatchRedis?.disconnect())
     await restrictedPool?.end()
     await pool?.query(`REVOKE applymate_candidate FROM ${ident(restrictedLogin)}`).catch(() => undefined)
     await pool?.query(`DROP ROLE IF EXISTS ${ident(restrictedLogin)}`).catch(() => undefined)
@@ -102,6 +133,9 @@ describePg("Root Wait binding lock capability on disposable PostgreSQL", () => {
     else process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV] = priorBudgetFlag
   })
   afterEach(async () => {
+    for (const jobId of dispatchJobIds.splice(0)) {
+      await dispatchQueue?.getJob(jobId).then(job => job?.remove()).catch(() => undefined)
+    }
     for (const userId of fixtureUsers.splice(0)) await pool!.query('DELETE FROM "User" WHERE "id" = $1', [userId])
   })
 
@@ -368,6 +402,31 @@ function restrictedNamedPool(applicationName: string): Pool {
   return new Pool({ connectionString: loginUrl.toString(), application_name: applicationName, max: 1 })
 }
 
+async function fixtureDispatchQueue(): Promise<Queue<TurnJobPayload>> {
+  if (dispatchQueue) return dispatchQueue
+  dispatchRedis = await connectDisposableRedis(redisUrl!)
+  vi.doMock("../../redis.js", () => ({ redisConnection: dispatchRedis!, redisCommandConnection: dispatchRedis!,
+    closeSharedRedisConnections: async () => undefined }))
+  turnQueueMocked = true
+  const { TURN_QUEUE_NAME } = await import("./turn-queue.js")
+  dispatchQueue = new Queue<TurnJobPayload>(TURN_QUEUE_NAME, { connection: dispatchRedis, skipVersionCheck: true })
+  await dispatchQueue.waitUntilReady()
+  return dispatchQueue
+}
+
+async function connectDisposableRedis(url: string): Promise<Redis> {
+  const redis = new Redis(url, { lazyConnect: true, maxRetriesPerRequest: null, enableReadyCheck: false,
+    connectTimeout: 2_000, retryStrategy: attempt => attempt > 3 ? null : 100 })
+  try {
+    await redis.connect()
+    await redis.ping()
+    return redis
+  } catch {
+    redis.disconnect()
+    throw new Error("Root Wait binding lock fixture could not connect to disposable Redis DB 15")
+  }
+}
+
 function turnOwner(rootTaskId: string, lease: TurnLease): TurnExecutionOwnerFence {
   const owner = executionOwnerFence({ kind: "turn", taskId: rootTaskId, lease })
   if (owner.kind !== "turn") throw new Error("Root Wait fixture requires a Root Turn owner fence")
@@ -495,6 +554,35 @@ async function seedDurableFixture(database: Pool): Promise<DurableFixture> {
 
     const resolution = await resolveRootBudgetWait({ pool: database, userId, sessionId, waitId: wait.waitId, now: new Date() })
     expect(resolution).toMatchObject({ status: "ready", dispatched: true })
+
+    const pendingDispatches = await database.query<{ id: string; aggregateId: string; idempotencyKey: string; payload: unknown; attemptCount: number }>(
+      `SELECT "id", "aggregateId", "idempotencyKey", "payload", "attemptCount" FROM public.agent_outbox
+        WHERE "topic" = 'agent.turn.dispatch' AND "publishedAt" IS NULL ORDER BY "createdAt", "id" LIMIT 2`)
+    const pendingPayload = pendingDispatches.rows[0]?.payload
+    if (pendingDispatches.rows.length !== 1 || pendingDispatches.rows[0]?.aggregateId !== sessionId
+      || pendingDispatches.rows[0]?.idempotencyKey !== `turn-dispatch:${turnId}`
+      || Number(pendingDispatches.rows[0]?.attemptCount) !== 0
+      || pendingPayload === null || typeof pendingPayload !== "object" || Array.isArray(pendingPayload)
+      || !("turnId" in pendingPayload) || pendingPayload.turnId !== turnId
+      || !("sessionId" in pendingPayload) || pendingPayload.sessionId !== sessionId
+      || !("ownerId" in pendingPayload) || pendingPayload.ownerId !== `root-budget-wait:${wait.waitId}`) {
+      throw new Error("Root Wait fixture has no unique exact pending dispatch to publish")
+    }
+    const queue = await fixtureDispatchQueue(), jobId = turnJobId(turnId, 0)
+    expect(await queue.getJob(jobId)).toBeUndefined()
+    dispatchJobIds.push(jobId)
+    const dispatchCount = await dispatchPendingTurnOutbox(database, queue, 1)
+    expect(dispatchCount).toBe(1)
+    const publishedJob = await queue.getJob(jobId)
+    expect(publishedJob).toBeDefined()
+    expect(publishedJob?.name).toBe("turn")
+    expect(publishedJob?.data).toEqual({ turnId, sessionId, ownerId: `root-budget-wait:${wait.waitId}` })
+    expect(publishedJob?.opts.attempts).toBe(5)
+    await expect(publishedJob?.getState()).resolves.toBe("waiting")
+    const publishedDispatch = await database.query<{ attemptCount: number; publishedAt: Date | null; lastError: string | null }>(
+      `SELECT "attemptCount", "publishedAt", "lastError" FROM public.agent_outbox WHERE "id" = $1 AND "aggregateId" = $2`,
+      [pendingDispatches.rows[0]!.id, sessionId])
+    expect(publishedDispatch.rows).toEqual([{ attemptCount: 1, publishedAt: expect.any(Date), lastError: null }])
 
     const lease = await claimTurnLease(database, { turnId, sessionId, ownerId: `root-wait-ledger-resume-${suffix}` })
     const resumedRoot = await roots.ensure({ lease, goal: "Exercise a production Root Wait binding",
