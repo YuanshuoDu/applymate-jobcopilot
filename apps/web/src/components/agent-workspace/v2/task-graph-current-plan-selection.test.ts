@@ -26,10 +26,10 @@ function message(turnId: string, sequence: string | null, createdAt = priorTime,
     content: { parts: [{ type: 'text', text: 'Prepare a cover letter draft for the selected job.' }] }, sequence, createdAt, ...overrides }
 }
 
-function accept(turnId: string, sequence: string, disposition = 'started') {
-  return { schemaVersion: streamSchema, sessionId, turnId, id: 'acceptance-' + sequence, itemId: 'message-' + turnId, taskId: null,
-    type: 'input.accepted', actor: 'user', sequence, payload: { clientMessageId: 'request-' + turnId, inputId: 'input-' + turnId,
-      source: 'user', disposition, delivery: disposition === 'started' ? 'follow_up' : 'steer' } }
+function accept(turnId: string, sequence: string, disposition = 'started', delivery = disposition === 'started' ? 'follow_up' : 'steer', receiptSuffix = '') {
+  return { schemaVersion: streamSchema, sessionId, turnId, id: 'acceptance-' + sequence, itemId: 'message-' + turnId + receiptSuffix, taskId: null,
+    type: 'input.accepted', actor: 'user', sequence, payload: { clientMessageId: 'request-' + turnId + receiptSuffix, inputId: 'input-' + turnId + receiptSuffix,
+      source: 'user', disposition, delivery } }
 }
 
 const ownPrior = turn(priorId, priorTime, { selectedJobId: 'saved-job' })
@@ -37,6 +37,15 @@ const objective = turn(objectiveId, objectiveTime)
 const priorGraph = graph(priorId, 200, { updatedAt: '2026-10-09T12:00:00.000Z' })
 const currentGraph = graph(objectiveId, 6)
 const active = (id = objectiveId) => ({ activeTurnId: id, activeTurn: { id, sessionId, status: 'in_progress', revision: 4, canSteerLocation: true } })
+function runningRootProjection(id = objectiveId, targetSessionId = sessionId, activeId = id) {
+  const running = turn(id, objectiveTime, { sessionId: targetSessionId, status: 'in_progress', revision: 4, completedAt: null })
+  return { activeTurnId: activeId, activeTurn: { id: activeId, sessionId: targetSessionId, status: 'in_progress', revision: 4,
+    canSteerLocation: false }, currentRunningRootTarget: { turn: running, rootTaskId: 'root-' + id } }
+}
+function compatibleDurableStartMessage(turnId: string, sequence: string) {
+  return message(turnId, sequence, objectiveTime, { source: 'durable', content: { clientMessageId: 'request-' + turnId,
+    delivery: 'follow_up', disposition: 'started', inputId: 'input-' + turnId, parts: [], source: 'user' } })
+}
 const input = { sessionId, turns: [ownPrior, objective], items: [priorGraph, currentGraph], activeTurnProjection: undefined, acceptedPreparation: null }
 
 describe('current plan from the owned Turn order', () => {
@@ -54,6 +63,64 @@ describe('current plan from the owned Turn order', () => {
     expect(selectCurrentTaskGraph({ ...input, turns: [ownPrior], activeTurnProjection: {
       ...active(), activeTurn: { ...active().activeTurn, sessionId: 'other-session' },
     } })).toBeNull()
+  })
+
+  it('waits for the exact active Objective Root while its graph is absent and location steering is unavailable', () => {
+    const projection = runningRootProjection()
+    const runningTurn = projection.currentRunningRootTarget.turn
+    expect(selectCurrentTaskGraph({ ...input, turns: [ownPrior, runningTurn], items: [priorGraph], activeTurnProjection: projection }))
+      .toEqual({ turnId: objectiveId, lookup: null })
+  })
+
+  it('does not read a running graph whose Root differs from the authenticated current target', () => {
+    const projection = runningRootProjection()
+    const runningTurn = projection.currentRunningRootTarget.turn
+    expect(selectCurrentTaskGraph({ ...input, turns: [ownPrior, runningTurn], items: [priorGraph, currentGraph], activeTurnProjection: projection })
+      ?.lookup?.identity.rootTaskId).toBe(projection.currentRunningRootTarget.rootTaskId)
+    expect(selectCurrentTaskGraph({ ...input, turns: [ownPrior, runningTurn],
+      items: [priorGraph, graph(objectiveId, 6, { taskId: 'other-root' })], activeTurnProjection: projection }))
+      .toEqual({ turnId: objectiveId, lookup: null })
+    expect(selectCurrentTaskGraph({ ...input, turns: [ownPrior, runningTurn],
+      items: [priorGraph, graph(objectiveId, 5, { taskId: 'other-root' }), currentGraph], activeTurnProjection: projection }))
+      .toEqual({ turnId: objectiveId, lookup: null })
+  })
+
+  it.each(['accepted event', 'compatibility-shaped durable message'] as const)('waits for a completed newer user Turn with one exact %s when its graph is absent', kind => {
+    const startedItems = kind === 'accepted event'
+      ? selectTimelineItems(timelineReducer(timelineReducer(createTimelineState(sessionId), { type: 'hydrate', items: [priorGraph] }),
+        { type: 'event', event: accept(objectiveId, '40') }))
+      : [priorGraph, compatibleDurableStartMessage(objectiveId, '40')]
+    expect(selectCurrentTaskGraph({ ...input, turns: [ownPrior, objective], items: startedItems }))
+      .toEqual({ turnId: objectiveId, lookup: null })
+  })
+
+  it('does not use ambiguous started receipts to replace the current graph', () => {
+    const textTurn = turn('ambiguous-start-turn', objectiveTime)
+    let state = timelineReducer(createTimelineState(sessionId), { type: 'hydrate', items: [priorGraph] })
+    state = timelineReducer(state, { type: 'event', event: accept(textTurn.id, '50', 'started', 'follow_up', '-first') })
+    state = timelineReducer(state, { type: 'event', event: accept(textTurn.id, '51', 'started', 'follow_up', '-second') })
+    const items = selectTimelineItems(state)
+    expect(items.filter(item => item.type === 'unknown' && item.turnId === textTurn.id)).toHaveLength(2)
+    expect(selectCurrentTaskGraph({ ...input, turns: [ownPrior, textTurn], items })?.lookup?.identity.turnId)
+      .toBe(priorId)
+  })
+
+  it.each(['foreign target session', 'target conflicts with active Turn'] as const)('fails closed for a %s', conflict => {
+    const projection = conflict === 'foreign target session'
+      ? runningRootProjection(objectiveId, 'other-session')
+      : runningRootProjection(objectiveId, sessionId, 'different-active-turn')
+    expect(selectCurrentTaskGraph({ ...input, turns: [ownPrior, objective], items: [priorGraph], activeTurnProjection: projection }))
+      .toBeNull()
+  })
+
+  it.each(['text-only Turn', 'started steer input', 'steer acceptance'] as const)('does not let a %s replace the current graph', kind => {
+    const textTurn = turn('text-only-turn', objectiveTime)
+    const hydrated = timelineReducer(createTimelineState(sessionId), { type: 'hydrate', items: [priorGraph] })
+    const items = kind === 'text-only Turn'
+      ? timelineReducer(hydrated, { type: 'hydrate', items: [message(textTurn.id, null, objectiveTime)] })
+      : timelineReducer(hydrated, { type: 'event', event: accept(textTurn.id, '50', kind === 'started steer input' ? 'started' : 'steered', 'steer') })
+    expect(selectCurrentTaskGraph({ ...input, turns: [ownPrior, textTurn], items: selectTimelineItems(items) })?.lookup?.identity.turnId)
+      .toBe(priorId)
   })
 
   it('keeps the newer Objective when the same owned Turn page is replayed', () => {

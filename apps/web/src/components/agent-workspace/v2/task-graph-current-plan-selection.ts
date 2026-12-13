@@ -1,4 +1,5 @@
 import { AGENT_STREAM_SCHEMA_VERSION } from '@jobcopilot/agent-protocol'
+import { readCurrentRunningRootTarget } from './current-running-root-selection'
 import type { SupervisorTurnSummary } from './task-tree-projection'
 import { readTaskGraphLookup, type SelectedJobPreparationIntent, type TaskGraphLookup } from './task-graph-plan-query'
 import type { TimelineItem } from './timeline-reducer'
@@ -41,16 +42,20 @@ export function selectCurrentTaskGraph(input: {
   if (!validId(sessionId)) return null
   const items = input.items.filter(item => item.sessionId === sessionId)
   const turns = coalesceExactPlanTurnRows(input.turns, sessionId)
+  const runningRoot = readCurrentRunningRootTarget(sessionId, input.activeTurnProjection, turns)
+  if (runningRoot.kind === 'invalid') return null
+  const starts = readStartSequences(items)
   const graphs = items.filter(item => item.type === 'task_graph' && validId(item.turnId))
   const candidates = new Set(graphs.map(item => item.turnId))
   for (const turn of turns) {
     if (turn.source === 'user' && validId(turn.selectedJobId)) candidates.add(turn.id)
+    if (turn.source === 'user' && starts.has(turn.id) && starts.get(turn.id) !== null) candidates.add(turn.id)
   }
+  if (runningRoot.kind === 'ready') candidates.add(runningRoot.target.turn.id)
   const active = readActiveTurn(input.activeTurnProjection, sessionId, turns)
   if (active?.canSteerLocation === true) candidates.add(active.id)
   const sequence = acceptedPreparation?.sessionId === sessionId ? positiveSequence(acceptedPreparation.sequence) : null
   const accepted = sequence !== null && validId(acceptedPreparation?.turnId) ? { turnId: acceptedPreparation.turnId, sequence } : null
-  const starts = readStartSequences(items)
   const acceptedStart = accepted ? starts.get(accepted.turnId) : undefined
   const acknowledgment = accepted && (acceptedStart === undefined || acceptedStart === accepted.sequence) ? accepted : null
   if (acknowledgment) candidates.add(acknowledgment.turnId)
@@ -58,7 +63,9 @@ export function selectCurrentTaskGraph(input: {
   const choice = newestPlanTurn(candidates, turns, items, starts, active?.id ?? null, acknowledgment)
   if (!choice) return null
   const matchingGraphs = graphs.filter(item => item.turnId === choice.turnId)
-  const item = !choice.pending && matchingGraphs.length === 1 ? matchingGraphs[0] : null
+  const currentRootMatches = runningRoot.kind !== 'ready' || runningRoot.target.turn.id !== choice.turnId
+    || matchingGraphs.length === 1 && matchingGraphs[0]?.taskId === runningRoot.target.rootTaskId
+  const item = !choice.pending && currentRootMatches && matchingGraphs.length === 1 ? matchingGraphs[0] : null
   const lookup = item && items.filter(other => other.id === item.id).length === 1 ? readTaskGraphLookup(item) : null
   return { turnId: choice.turnId, lookup }
 }
