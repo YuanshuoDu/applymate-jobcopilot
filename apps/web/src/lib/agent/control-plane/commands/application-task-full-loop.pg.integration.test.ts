@@ -3248,6 +3248,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     reviewedSessionIds.push(sessionId)
     reviewedSessionOwners.set(sessionId, userId)
     let sourceWorker: Child | undefined
+    const priorReportScoreFloorWrite = process.env.AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED
     try {
       const user = await testDb.user.create({ data: { id: userId, email: `${userId}@example.test`,
         name: "Synthetic Score Floor Candidate", plan: "pro", phone: "+353000000000", location: "Dublin",
@@ -3280,6 +3281,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       await stopFixture(worker)
       worker = undefined
       const { POST: startObjective } = await import("@/app/api/agent/sessions/[id]/start-objective/route")
+      process.env.AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED = "true"
       const response = await startObjective(apiRequest(`/api/agent/sessions/${sessionId}/start-objective`, token, "POST", {
         schemaVersion, clientMessageId: startKey, objective, content: [{ type: "text", text: objective }],
         verificationRequirements: requirements, reportScoreFloor: 9,
@@ -3324,6 +3326,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         [1, "ready"], [2, "ready"], [3, "rejected"], [4, "ready"],
         [5, "ready"], [6, "ready"], [7, "ready"], [8, "rejected"],
       ])
+      delete process.env.AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED
+      expect(process.env.AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED).toBeUndefined()
       const reportResponse = await getObjectiveJourneyReport(sessionId, finalItemId, token)
       expect(reportResponse.status).toBe(200)
       const report = jsonRecord((await jsonResponse(reportResponse)).report)
@@ -3334,6 +3338,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       expect(await testDb.agentOutbox.count({ where: { aggregateId: sessionId, topic: "application.submit.dispatch" } })).toBe(0)
       selectedJobFullLoopPhase("objective_score_floor_nine_verified")
     } finally {
+      if (priorReportScoreFloorWrite === undefined) delete process.env.AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED
+      else process.env.AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED = priorReportScoreFloorWrite
       if (sourceWorker && worker === sourceWorker && !exited(sourceWorker)) {
         await stopFixture(sourceWorker)
         worker = undefined
@@ -4253,6 +4259,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     reviewedSessionOwners.set(sessionId, userId)
     let sourceWorker: Child | undefined
     let gate: ObjectiveFillWaveGate | undefined
+    const priorReportScoreFloorWrite = process.env.AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED
     try {
       const waveUser = await testDb.user.create({ data: { id: userId, email: `${userId}@example.test`,
         name: "Synthetic Objective Wave Candidate", plan: "pro", phone: "+353000000000", location: "Dublin",
@@ -4305,6 +4312,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       const { POST: startObjective } = await import("@/app/api/agent/sessions/[id]/start-objective/route")
       await stopFixture(worker)
       worker = undefined
+      process.env.AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED = "true"
       const startResponse = await startObjective(apiRequest(`/api/agent/sessions/${sessionId}/start-objective`, token, "POST", {
         schemaVersion, clientMessageId: startKey, objective, content: [{ type: "text", text: objective }],
         verificationRequirements: requirements, reportScoreFloor: 8,
@@ -4438,6 +4446,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       expect([sourceTurnId, sourceRootTaskId, graphRow.id, ...sourceTaskIds, ...jobIds]
         .some(privateId => initialReportJson.includes(privateId))).toBe(false)
 
+      delete process.env.AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED
+      expect(process.env.AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED).toBeUndefined()
       if (sourceWorker && !exited(sourceWorker)) await stopFixture(sourceWorker)
       worker = spawnFixture("worker", userId, "objective_wave")
       await waitLine(worker, "WORKER_READY", 90_000)
@@ -5184,6 +5194,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         && proof.durable.job.status === "applied" && proof.durable.finalization.itemStatus === "completed")).toBe(true)
       selectedJobFullLoopPhase("objective_wave_completed")
     } finally {
+      if (priorReportScoreFloorWrite === undefined) delete process.env.AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED
+      else process.env.AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED = priorReportScoreFloorWrite
       if (sourceWorker && worker !== sourceWorker && !exited(sourceWorker)) await stopFixture(sourceWorker)
       if (worker && !exited(worker)) await stopFixture(worker)
       worker = undefined
