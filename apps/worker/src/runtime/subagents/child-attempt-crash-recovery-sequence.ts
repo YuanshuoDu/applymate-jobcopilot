@@ -41,6 +41,9 @@ function exact(value: Row, keys: readonly string[]): boolean {
   return keysActual.length === keys.length && keysActual.every(key => typeof key === "string" && keys.includes(key))
     && keys.every(key => Object.hasOwn(value, key))
 }
+function allowedString(value: unknown, choices: readonly string[]): value is string {
+  return typeof value === "string" && choices.includes(value)
+}
 function sameIdentity(value: unknown, expected: object): boolean {
   const actual = record(value), target = record(expected)
   if (!actual || !target || !exact(actual, IDENTITY_KEYS) || !exact(target, IDENTITY_KEYS)) return false
@@ -63,12 +66,17 @@ function parseEntry(value: unknown, identity: object, sequence: number): Entry |
     ...(kind === "budget_settlement_unknown" ? ["settlement"] : [])]
   if (!exact(row, keys)) return null
   const route = ROUTE_KINDS.has(kind) ? parseRoute(row.route) : undefined
-  if (ROUTE_KINDS.has(kind) && !route
-    || kind === "usage_settled" && (!(["success", "error"].includes(String(row.outcome)) && ["settled", "observed", "unknown"].includes(String(row.settlementAck))))
-    || kind === "budget_settlement_unknown" && !["consumed", "released"].includes(String(row.settlement))) return null
-  return { kind, sequence, ...(route ? { route } : {}),
-    ...(row.outcome ? { outcome: String(row.outcome) } : {}), ...(row.settlementAck ? { settlementAck: String(row.settlementAck) } : {}),
-    ...(row.settlement ? { settlement: String(row.settlement) } : {}) }
+  if (ROUTE_KINDS.has(kind) && !route) return null
+  if (kind === "usage_settled") {
+    if (!allowedString(row.outcome, ["success", "error"])
+      || !allowedString(row.settlementAck, ["settled", "observed", "unknown"])) return null
+    return { kind, sequence, ...(route ? { route } : {}), outcome: row.outcome, settlementAck: row.settlementAck }
+  }
+  if (kind === "budget_settlement_unknown") {
+    if (!allowedString(row.settlement, ["consumed", "released"])) return null
+    return { kind, sequence, settlement: row.settlement }
+  }
+  return { kind, sequence, ...(route ? { route } : {}) }
 }
 function count(entries: readonly Entry[], kind: Kind): number { return entries.filter(entry => entry.kind === kind).length }
 function invalid(): ChildAttemptSequenceDecision { return { valid: false, retryCandidate: false, providerMayHaveStarted: true, accountingHoldRequired: true } }

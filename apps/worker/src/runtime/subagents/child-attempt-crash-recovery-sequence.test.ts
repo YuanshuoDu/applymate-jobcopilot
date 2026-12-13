@@ -7,7 +7,7 @@ const identity = { userId: "user-1", sessionId: "session-1", turnId: "turn-1", r
   taskAttempt: 2, leaseOwnerId: "worker-2", stepId: "step-1", stepAttempt: 3, turnLeaseVersion: 7 }
 const route1 = { attemptId: "route-1", provider: "minimax", model: "m3" }
 const route2 = { attemptId: "route-2", provider: "anthropic", model: "sonnet" }
-type Spec = string | Readonly<{ kind: string; route?: unknown; proof?: string; outcome?: string; settlementAck?: string; settlement?: string }>
+type Spec = string | Readonly<{ kind: string; route?: unknown; proof?: string; outcome?: unknown; settlementAck?: unknown; settlement?: unknown }>
 const e = (kind: string, route?: unknown, extra: Record<string, unknown> = {}) => ({ kind, ...(route ? { route } : {}), ...extra })
 function proof(specs: readonly Spec[], entryIdentity = identity) {
   const entries = specs.map((spec, index) => {
@@ -38,6 +38,17 @@ function validProviderTerminal() {
   return { sequence, expected: expectation({ checkpointState: "terminal", webStartAck: "accepted", providerInvocation: "may_have_started",
     model: { started: 1, completed: 1, failed: 0, effects: 0, state: "closed" }, usage: { started: 1, settled: 1, state: "complete", ack: "settled" },
     budget: { reservations: 1, releases: 0, settlements: 1, state: "settled" }, finishAck: "unknown", finishReadbackCount: 1 }) }
+}
+function validBudgetUnknown() {
+  const sequence = proof(["checkpoint_pre_provider", "model_started", "budget_reserved",
+    e("budget_settlement_unknown", undefined, { settlement: "released" }), "model_failed"])
+  const expected = expectation({ model: { started: 1, completed: 0, failed: 1, effects: 0, state: "closed" },
+    budget: { reservations: 1, releases: 0, settlements: 0, state: "unknown" } })
+  return { sequence, expected }
+}
+function replaceEntryField(sequence: ReturnType<typeof proof>, kind: string, field: string, value: unknown) {
+  const entries = sequence.entries.map(entry => entry.kind === kind ? { ...entry, [field]: value } : entry)
+  return { ...sequence, entries }
 }
 
 describe("child attempt recovery sequence", () => {
@@ -102,6 +113,33 @@ describe("child attempt recovery sequence", () => {
     const { sequence, expected } = validProviderTerminal()
     expect(classifyChildAttemptCrashRecoverySequence(sequence, expected))
       .toMatchObject({ valid: true, retryCandidate: false, providerMayHaveStarted: true, accountingHoldRequired: false })
+  })
+
+  it("rejects non-string usage outcome and settlement ACK in actual sequence entries", () => {
+    const { sequence, expected } = validProviderTerminal()
+    expect(classifyChildAttemptCrashRecoverySequence(sequence, expected).valid).toBe(true)
+    const invalidDecision = { valid: false, retryCandidate: false, providerMayHaveStarted: true, accountingHoldRequired: true }
+    for (const [field, values] of [
+      ["outcome", [["success"], 1, null]],
+      ["settlementAck", [["settled"], {}, null]],
+    ] as const) {
+      for (const value of values) {
+        expect(classifyChildAttemptCrashRecoverySequence(
+          replaceEntryField(sequence, "usage_settled", field, value), expected,
+        )).toEqual(invalidDecision)
+      }
+    }
+  })
+
+  it("rejects non-string budget settlement in an actual unknown-settlement sequence entry", () => {
+    const { sequence, expected } = validBudgetUnknown()
+    expect(classifyChildAttemptCrashRecoverySequence(sequence, expected))
+      .toMatchObject({ valid: true, retryCandidate: false, providerMayHaveStarted: false, accountingHoldRequired: true })
+    for (const value of [["released"], 1, null]) {
+      expect(classifyChildAttemptCrashRecoverySequence(
+        replaceEntryField(sequence, "budget_settlement_unknown", "settlement", value), expected,
+      )).toEqual({ valid: false, retryCandidate: false, providerMayHaveStarted: true, accountingHoldRequired: true })
+    }
   })
 
   it("accepts a settled provider error followed by a separately identified successful fallback route", () => {
