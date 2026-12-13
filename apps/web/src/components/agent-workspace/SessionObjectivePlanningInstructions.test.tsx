@@ -249,4 +249,30 @@ describe('SessionObjectivePlanningInstructions', () => {
     expect(JSON.stringify(tree)).toContain('Instruction revoked for future snapshots')
     expect(request).toHaveBeenCalledTimes(5)
   })
+
+  it('lets the user explicitly reconfirm an inactive source with a new instruction text', async () => {
+    const inactive = { ...instruction, text: 'Old instruction', enabled: false, version: '2026-10-15T10:02:00.000Z', updatedAt: '2026-10-15T10:02:00.000Z' }
+    const reauthorized = { ...inactive, text: 'Keep plans concise.', enabled: true, version: '2026-10-15T10:03:00.000Z', updatedAt: '2026-10-15T10:03:00.000Z' }
+    const request = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json(snapshot([inactive])))
+      .mockResolvedValueOnce(Response.json({ instruction: reauthorized }))
+      .mockResolvedValueOnce(Response.json(snapshot([reauthorized])))
+    vi.stubGlobal('fetch', request)
+    const view = runner('session_1')
+    view.render(); await settle(); let tree = view.render()
+    const selector = sourceValue(source.sourceKind, source.sourceId)
+    const option = elements(tree, 'option').find(item => item.props.value === selector)
+    expect(option?.props.disabled).not.toBe(true)
+    call(elements(tree, 'select')[0]!, 'onChange', { target: { value: selector } }); tree = view.render()
+    call(elements(tree, 'textarea')[0]!, 'onChange', { target: { value: reauthorized.text } }); tree = view.render()
+    expect(button(tree, 'Confirm and save').props.disabled).toBe(true)
+    call(elements(tree, 'input').find(input => input.props.type === 'checkbox')!, 'onChange', { target: { checked: true } }); tree = view.render()
+    await call(button(tree, 'Confirm and save'), 'onClick'); await settle(); tree = view.render()
+    const body = JSON.parse(String(request.mock.calls[1]?.[1]?.body)) as Record<string, string>
+    expect(body).toMatchObject({ sourceKind: source.sourceKind, sourceId: source.sourceId, text: reauthorized.text })
+    expect(body.requestId).toMatch(/^[0-9a-f-]{36}$/i)
+    expect(request.mock.calls[1]?.[1]?.method).toBe('POST')
+    expect(request).toHaveBeenCalledTimes(3)
+    expect(JSON.stringify(tree)).toContain('Instruction saved for future Objective planning.')
+  })
 })
