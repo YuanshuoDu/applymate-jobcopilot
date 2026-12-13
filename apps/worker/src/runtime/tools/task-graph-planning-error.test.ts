@@ -15,6 +15,10 @@ describe("TaskGraph planning safe error projection", () => {
     const plain = Object.assign(new Error("private reason"), { code: "task_graph_repair_retry_exhausted", targetTaskId: "private-task", criterionId: "private-check" })
     expect(projectTaskGraphPlanningError(plain, taskGraphPlanningErrorCode(plain)!, proposal)).toEqual({ code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED })
     expect(JSON.stringify(projectTaskGraphPlanningError(plain, TASK_GRAPH_REPAIR_RETRY_EXHAUSTED, proposal))).not.toContain("private")
+    let observed = 0
+    expect(projectTaskGraphPlanningError(plain, TASK_GRAPH_REPAIR_RETRY_EXHAUSTED, proposal, () => { observed += 1; return true }))
+      .toEqual({ code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED })
+    expect(observed).toBe(0)
 
     let reads = 0
     const accessor = Object.defineProperty({}, "code", { enumerable: true, get: () => { reads += 1; return TASK_GRAPH_REPAIR_RETRY_EXHAUSTED } })
