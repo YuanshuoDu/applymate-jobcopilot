@@ -1141,8 +1141,12 @@ describe("createGraphTasks", () => {
     expectNoRepairWrites(fixture)
   })
 
-  it("reloads paired retry positions so the model can drop only the exhausted repair and schedule independent work", async () => {
-    const fixture = repairFixture({ priorRepairStatus: "failed", priorFailedRepairCount: 2, consumedInputResult: "no-match", mixedBatch: true, repairLast: true })
+  it.each([
+    ["without dependent descendants", false],
+    ["with direct and transitive descendants", true],
+  ] as const)("reloads paired retry positions so the model can drop only exhausted work and schedule independent work (%s)", async (_scenario, hasRepairDependents) => {
+    const fixture = repairFixture({ priorRepairStatus: "failed", priorFailedRepairCount: 2, consumedInputResult: "no-match",
+      mixedBatch: true, repairLast: true, dependentRepairChain: hasRepairDependents })
     const persisted = new Map<string, { id: string; stepId: string | null; type: string; status: string; content: unknown; revision: number }>()
     const persistedEvents: Array<{ id: string; type: string; itemId: string | null; correlationId: string; causationId: string | null; idempotencyKey: string; payload: unknown }> = []
     const createdStates: TaskGraphState[] = []
@@ -1222,9 +1226,13 @@ describe("createGraphTasks", () => {
     expect(denied.wait).toBeNull()
     expect(append).toHaveBeenCalledTimes(1)
     expect(creatorInputs[0]?.proposal).toBe(portInputs[0]?.proposal)
-    expect(creatorInputs[0]?.proposal.nodes).toHaveLength(2)
-    expect(creatorInputs[0]?.proposal.nodes[0]?.key).toBe("ordinary-next")
-    expect(creatorInputs[0]?.proposal.nodes[1]?.key).toBe("repair-next")
+    expect(creatorInputs[0]?.proposal.nodes.map(node => node.key)).toEqual(hasRepairDependents
+      ? ["ordinary-next", "repair-next", "repair-dependent-next", "repair-downstream-next"]
+      : ["ordinary-next", "repair-next"])
+    if (hasRepairDependents) {
+      expect(creatorInputs[0]?.proposal.nodes[2]?.dependsOn).toEqual(["repair-next"])
+      expect(creatorInputs[0]?.proposal.nodes[3]?.dependsOn).toEqual(["repair-dependent-next"])
+    }
     expect(createdStates).toHaveLength(0)
     expectNoRepairWrites(fixture)
     expect(fixture.query.mock.calls.some(([sql]) => sql.startsWith('INSERT INTO "agent_outbox"'))).toBe(false)
@@ -1237,8 +1245,10 @@ describe("createGraphTasks", () => {
     const resultContent = resultItem?.content as Record<string, unknown>
     expect(callContent).toMatchObject({ toolCallId: deniedCall.id, toolName: "agent.plan", status: "failed", input: blockedInput,
       errorCode: "task_graph_repair_retry_exhausted" })
+    const expectedFeedback = { code: "task_graph_repair_retry_exhausted", repairBlocks: [{ nodeIndex: 1, criterionIndexes: [0] }],
+      ...(hasRepairDependents ? { deferredNodeIndexes: [2, 3] } : {}) }
     expect(resultContent).toEqual({ toolCallId: deniedCall.id,
-      output: { code: "task_graph_repair_retry_exhausted", repairBlocks: [{ nodeIndex: 1, criterionIndexes: [0] }] },
+      output: expectedFeedback,
       errorCode: "task_graph_repair_retry_exhausted" })
     expect(lifecycleSink.replay().some(event => event.phase === "failed" && event.item.type === "tool_result"
       && event.item.toolCallId === deniedCall.id && JSON.stringify(event.item.output).includes('"nodeIndex":1'))).toBe(true)
@@ -1249,7 +1259,7 @@ describe("createGraphTasks", () => {
     expect(reloaded.observations).toHaveLength(1)
     const reloadedObservation = reloaded.observations[0]!.content
     expect(reloadedObservation).toMatchObject({ toolCallId: deniedCall.id, toolName: "agent.plan", input: blockedInput,
-      status: "failed", output: { code: "task_graph_repair_retry_exhausted", repairBlocks: [{ nodeIndex: 1, criterionIndexes: [0] }] },
+      status: "failed", output: expectedFeedback,
       errorCode: "task_graph_repair_retry_exhausted" })
     const deniedCallItemId = callItem!.id
     const deniedResultItemId = resultItem!.id
@@ -1268,10 +1278,21 @@ describe("createGraphTasks", () => {
     const modelFeedback = JSON.parse(String(toolResult && "content" in toolResult ? toolResult.content : "null")) as {
       code?: string
       repairBlocks?: readonly { nodeIndex: number; criterionIndexes: readonly number[] }[]
+      deferredNodeIndexes?: readonly number[]
     }
-    expect(modelFeedback).toEqual({ code: "task_graph_repair_retry_exhausted", repairBlocks: [{ nodeIndex: 1, criterionIndexes: [0] }] })
+    expect(modelFeedback).toEqual(expectedFeedback)
     const blockedIndexes = new Set((modelFeedback.repairBlocks ?? []).map(block => block.nodeIndex))
-    const revisedNodes = blockedInput.nodes.filter((_node, index) => !blockedIndexes.has(index))
+    const deferredIndexes = new Set(modelFeedback.deferredNodeIndexes ?? [])
+    const naiveNodes = blockedInput.nodes.filter((_node, index) => !blockedIndexes.has(index))
+    if (hasRepairDependents) {
+      const naiveProposal = { ...fixture.input.proposal, nodes: naiveNodes }
+      await expectTaskGraphError(createGraphTasks(fixture.client, { ...fixture.input, proposal: naiveProposal }, fixture.parent,
+        fixture.current, fixture.taskIds, retryProvenance()), "missing_dependency")
+      expectNoRepairWrites(fixture)
+      expect(fixture.query.mock.calls.some(([sql]) => sql.startsWith('INSERT INTO "agent_outbox"'))).toBe(false)
+    }
+    expect([...deferredIndexes]).toEqual(hasRepairDependents ? [2, 3] : [])
+    const revisedNodes = blockedInput.nodes.filter((_node, index) => !blockedIndexes.has(index) && !deferredIndexes.has(index))
     expect(revisedNodes.map(node => node.key)).toEqual(["ordinary-next"])
 
     const independentCall = { id: "plan-independent", name: "agent.plan", arguments: { expectedRevision: blockedInput.expectedRevision, nodes: revisedNodes } }
@@ -1348,7 +1369,7 @@ const repairVerification = {
     { id: "evidence-count", check: { kind: "evidence_count_gte", minimum: 1 } },
   ],
 } as const
-type RepairFixtureOptions = { resolved?: boolean; targetMissing?: boolean; rootId?: string; priorReceipt?: boolean; priorRepairStatus?: TaskGraphState["nodes"][number]["status"]; priorFailedRepairCount?: number; consumedInputResult?: "matched" | "no-match" | "empty"; nestedRepairChain?: boolean; scheduleDependent?: boolean; additionalTypedNodes?: number; mixedBatch?: boolean; repairLast?: boolean; ordinaryOnly?: boolean; scoutRepair?: boolean; analystRequirement?: boolean }
+type RepairFixtureOptions = { resolved?: boolean; targetMissing?: boolean; rootId?: string; priorReceipt?: boolean; priorRepairStatus?: TaskGraphState["nodes"][number]["status"]; priorFailedRepairCount?: number; consumedInputResult?: "matched" | "no-match" | "empty"; nestedRepairChain?: boolean; scheduleDependent?: boolean; additionalTypedNodes?: number; mixedBatch?: boolean; repairLast?: boolean; dependentRepairChain?: boolean; ordinaryOnly?: boolean; scoutRepair?: boolean; analystRequirement?: boolean }
 function repairFixture(options: RepairFixtureOptions = {}) {
   const repairTemplateId = options.scoutRepair ? "scout" : "analyst"
   const repairCriterionId = options.scoutRepair ? "candidate-count" : "finding-count"
@@ -1391,12 +1412,16 @@ function repairFixture(options: RepairFixtureOptions = {}) {
       ? { graphRootTaskId: "root-1", nodeKey: "repair-old-2", taskId: "repair-old-2", criterionIds: [repairCriterionId] }
       : relation }
   const ordinaryNode = plannedNode({ key: "ordinary-next", templateId: "analyst", goal: "Continue bounded analysis", successCriteria: ["done"], dependsOn: [] })
+  const dependentRepairNodes = options.dependentRepairChain ? [
+    plannedNode({ key: "repair-dependent-next", templateId: "analyst", goal: "Analyze the repaired finding", successCriteria: ["done"], dependsOn: ["repair-next"] }),
+    plannedNode({ key: "repair-downstream-next", templateId: "analyst", goal: "Continue dependent analysis", successCriteria: ["done"], dependsOn: ["repair-dependent-next"] }),
+  ] : []
   const input: TaskGraphScheduleInput = {
     scope: { userId: "user-1", sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1", parentTaskId: "root-1", stepId: "step", turnLeaseOwner: "turn", turnLeaseVersion: 1, parentLeaseOwner: "parent", parentAttemptCount: 1 },
     proposal: { expectedRevision: current.revision, nodes: options.scheduleDependent
       ? [plannedNode({ key: "after-target", templateId: "analyst", goal: "Continue from repaired evidence", successCriteria: ["done"], dependsOn: ["target"] })]
       : options.ordinaryOnly ? [plannedNode({ key: "ordinary-next", templateId: "analyst", goal: "Continue bounded analysis", successCriteria: ["done"], dependsOn: [] })]
-        : options.mixedBatch ? options.repairLast ? [ordinaryNode, repairNode] : [repairNode, ordinaryNode]
+        : options.mixedBatch ? options.repairLast ? [ordinaryNode, repairNode, ...dependentRepairNodes] : [repairNode, ordinaryNode]
           : [repairNode] },
     templates: {
       analyst: { role: "analyst", taskType: "research", allowedActions: [] },
