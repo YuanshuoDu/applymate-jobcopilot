@@ -148,4 +148,40 @@ describe("Root terminal evaluation model-start gate", () => {
     expect(mocks.append).toHaveBeenCalledTimes(1)
     expect(mocks.enforce).toHaveBeenCalledWith(expect.anything(), owner, { kind: "all_terminal_evaluation", stepId })
   })
+
+  it.each(["all_terminal_evaluation", "all_terminal_consumed"] as const)(
+    "rejects location renewal before writes for %s reservations", async rootContinuationPhase => {
+      const { query } = setup()
+      mocks.readState.mockResolvedValue({ reservations: { ...reservations, rootContinuationPhase,
+        rootContinuations: rootContinuationPhase === "all_terminal_evaluation" ? 1 : 0 }, projection })
+
+      await expect(startRootTerminalEvaluation(pool, { owner, inputThroughSequence: 5n, consumedInputIds: [],
+        modelProfileSnapshot: profile, now, causationId: "turn-started", locationRenewal: true }))
+        .rejects.toMatchObject({ code: "persistence_conflict" })
+
+      expect(mocks.bindLease).toHaveBeenCalledOnce()
+      expect(mocks.readState).toHaveBeenCalledOnce()
+      expect(mocks.readStep).not.toHaveBeenCalled()
+      expect(mocks.assertCause).not.toHaveBeenCalled()
+      expect(mocks.enforce).not.toHaveBeenCalled()
+      expect(query).not.toHaveBeenCalled()
+      expect(mocks.append).not.toHaveBeenCalled()
+      expect(mocks.writeBinding).not.toHaveBeenCalled()
+    })
+
+  it("keeps renewal on the ordinary path when there is no terminal reservation", async () => {
+    const { query } = setup()
+    mocks.readState.mockResolvedValue({ reservations: { ...reservations, rootContinuationPhase: "none",
+      rootContinuationStepId: null, rootTerminalResults: null }, projection })
+
+    await expect(startRootTerminalEvaluation(pool, { owner, inputThroughSequence: 5n, consumedInputIds: [],
+      modelProfileSnapshot: profile, now, causationId: "turn-started", locationRenewal: true }))
+      .resolves.toEqual({ kind: "not_applicable" })
+
+    expect(mocks.bindLease).toHaveBeenCalledOnce()
+    expect(mocks.readState).toHaveBeenCalledOnce()
+    expect(mocks.enforce).not.toHaveBeenCalled()
+    expect(query).not.toHaveBeenCalled()
+    expect(mocks.append).not.toHaveBeenCalled()
+  })
 })

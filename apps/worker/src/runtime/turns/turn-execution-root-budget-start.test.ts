@@ -68,7 +68,6 @@ describe("Root budget start and recheck orchestration", () => {
     expect(trace.seedCausationId).not.toHaveBeenCalled()
     expect(trace.append).not.toHaveBeenCalled()
   })
-
   it("maps only the typed stale Root ordinal refresh signal to the existing state refresh retry", async () => {
     vi.stubEnv(ROOT_CHILD_STEP_BUDGET_ENABLED_ENV, "true")
     const options = rootOptions({ startRootTerminalEvaluation: vi.fn(async () => ({ kind: "not_applicable" as const })),
@@ -85,4 +84,59 @@ describe("Root budget start and recheck orchestration", () => {
     await expect(startRootBudgetLoopStep(options as never, writer() as never, intent))
       .rejects.toThrow("root_budget_wait_step_ordinal_refresh_required")
   })
+
+  it("keeps renewal marker and latest cause on the second terminal recheck", async () => {
+    vi.stubEnv(ROOT_CHILD_STEP_BUDGET_ENABLED_ENV, "true")
+    const order: string[] = [], trace = writer(order)
+    let cause = "cause-before-wait"
+    trace.currentCausationId.mockImplementation(() => cause)
+    const startRootTerminalEvaluation = vi.fn(async () => { order.push("terminal-check"); return { kind: "not_applicable" as const } })
+    const startRootStepOrWait = vi.fn(async (input: { causationId: string }) => {
+      expect(input.causationId).toBe("cause-before-wait")
+      order.push("wait-admission")
+      cause = "cause-after-wait"
+      return { kind: "terminal_recheck_required" as const }
+    })
+
+    await expect(startRootBudgetLoopStep(rootOptions({ startRootTerminalEvaluation, startRootStepOrWait }) as never,
+      trace as never, intent, true)).rejects.toMatchObject({ code: "business_precondition_failed", message: "child_tasks_pending" })
+
+    expect(startRootTerminalEvaluation).toHaveBeenNthCalledWith(1, expect.objectContaining({
+      causationId: "cause-before-wait", locationRenewal: true,
+    }))
+    expect(startRootTerminalEvaluation).toHaveBeenNthCalledWith(2, expect.objectContaining({
+      causationId: "cause-after-wait", locationRenewal: true,
+    }))
+    expect(startRootStepOrWait).toHaveBeenCalledOnce()
+    expect(order).toEqual(["terminal-check", "wait-admission", "terminal-check"])
+    expect(trace.seedCausationId).not.toHaveBeenCalled()
+    expect(trace.append).not.toHaveBeenCalled()
+  })
+
+  it.each(["wake_candidate_required", "candidate_replay_required"] as const)(
+    "rejects a renewal before writing %s", async kind => {
+      vi.stubEnv(ROOT_CHILD_STEP_BUDGET_ENABLED_ENV, "true")
+      const order: string[] = [], trace = writer(order)
+      const startRootTerminalEvaluation = vi.fn(async () => {
+        order.push("terminal-check")
+        return { kind: "not_applicable" as const }
+      })
+      const startRootStepOrWait = vi.fn(async () => {
+        order.push("wait-read")
+        return { kind, waitId: "wait-1" }
+      })
+      const startRootBudgetWakeCandidate = vi.fn(async () => {
+        order.push("candidate-write")
+        return {} as never
+      })
+
+      await expect(startRootBudgetLoopStep(rootOptions({ startRootTerminalEvaluation, startRootStepOrWait,
+        startRootBudgetWakeCandidate }) as never, trace as never, intent, true))
+        .rejects.toMatchObject({ code: "persistence_conflict" })
+
+      expect(order).toEqual(["terminal-check", "wait-read"])
+      expect(startRootBudgetWakeCandidate).not.toHaveBeenCalled()
+      expect(trace.seedCausationId).not.toHaveBeenCalled()
+      expect(trace.append).not.toHaveBeenCalled()
+    })
 })
