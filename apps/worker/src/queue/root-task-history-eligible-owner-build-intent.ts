@@ -20,7 +20,8 @@ import {
   ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V3,
 } from "./root-task-history-eligible-owner-build-job-wire.js"
 import {
-  isTrustedRootTaskHistoryOwnerBuildStartAnchorFor, parseRootTaskHistoryOwnerBuildStartAnchorIdentity,
+  isTrustedExplicitObjectiveV3RootTaskHistoryOwnerBuildStartAnchorFor, isTrustedRootTaskHistoryOwnerBuildStartAnchorFor,
+  parseRootTaskHistoryOwnerBuildStartAnchorIdentity,
   readRootTaskHistoryOwnerBuildStartAnchor, type RootTaskHistoryOwnerBuildStartAnchor,
   type RootTaskHistoryOwnerBuildStartAnchorIdentity,
 } from "./root-task-history-owner-build-start-anchor.js"
@@ -87,11 +88,12 @@ async function currentTenant(client: Queryable, userId: string): Promise<boolean
 }
 
 async function approvedSession(client: Queryable, binding: BuildBinding, sessionId: string,
-  anchor?: RootTaskHistoryOwnerBuildStartAnchor): Promise<boolean> {
+  anchor?: RootTaskHistoryOwnerBuildStartAnchor, explicitObjectiveV3 = false): Promise<boolean> {
   const { userId, expectedConsentVersion } = binding.data
   const lock = await acquireRootTaskHistoryChronologyLock(client, userId)
   await assertRootTaskHistoryChronologyTransaction(client, userId, lock)
-  if (anchor && (anchor.sessionId !== sessionId || !isTrustedRootTaskHistoryOwnerBuildStartAnchorFor(client, userId, anchor, lock))) return false
+  if (anchor && (anchor.sessionId !== sessionId || !isTrustedRootTaskHistoryOwnerBuildStartAnchorFor(client, userId, anchor, lock)
+    || explicitObjectiveV3 && !isTrustedExplicitObjectiveV3RootTaskHistoryOwnerBuildStartAnchorFor(client, userId, anchor, lock))) return false
   await client.query("SELECT pg_advisory_xact_lock(hashtextextended('applymate:agent-task-history-memory:' || $1::text, 0))", [userId])
   const consent = await client.query<Row>(`SELECT "id","agentTaskHistoryMemoryEnabled","agentTaskHistoryMemoryConsentVersion"
     FROM "User" WHERE "id"=$1 AND "id"=${TENANT}`, [userId])
@@ -152,12 +154,13 @@ async function writeIntent(client: Queryable, binding: BuildBinding, sessionId: 
 }
 
 async function persistBinding(client: Queryable, binding: BuildBinding | undefined, sessionId: string,
-  anchor?: RootTaskHistoryOwnerBuildStartAnchor): Promise<IntentReceipt> {
+  anchor?: RootTaskHistoryOwnerBuildStartAnchor, explicitObjectiveV3 = false): Promise<IntentReceipt> {
   if (!binding) return UNAVAILABLE
   if (activeWrites.has(client)) throw conflict()
   activeWrites.add(client)
   try {
-    if (!await currentTenant(client, binding.data.userId) || !await approvedSession(client, binding, sessionId, anchor)) return UNAVAILABLE
+    if (!await currentTenant(client, binding.data.userId)
+      || !await approvedSession(client, binding, sessionId, anchor, explicitObjectiveV3)) return UNAVAILABLE
     return await writeIntent(client, binding, sessionId)
   } finally { activeWrites.delete(client) }
 }
@@ -175,7 +178,7 @@ export async function persistExplicitObjectiveRootTaskHistoryEligibleOwnerBuildI
   sessionId: string, intent: RootTaskHistoryEligibleOwnerBuildIntent,
   anchor: RootTaskHistoryOwnerBuildStartAnchor): Promise<IntentReceipt> {
   if (!canonicalId(sessionId) || !anchor || anchor.sessionId !== sessionId) return UNAVAILABLE
-  return persistBinding(client, bind(scope, intent, anchor, true), sessionId, anchor)
+  return persistBinding(client, bind(scope, intent, anchor, true), sessionId, anchor, true)
 }
 
 async function readIntent(client: Queryable, scope: TenantScope, jobId: string, lockedSessionId?: string): Promise<ReadIntent> {
@@ -216,7 +219,8 @@ export async function verifyLockedRootTaskHistoryEligibleOwnerBuildIntent(client
   const anchor = await readRootTaskHistoryOwnerBuildStartAnchor(client, scope, {
     sessionId, turnId: expectedAnchor.turnId, rootTaskId: expectedAnchor.rootTaskId,
     nativeStartEventId: expectedAnchor.nativeStartEventId,
-  }, lock)
+  }, lock, binding.data.schemaVersion === ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V3
+    ? "explicit-objective-v3" : undefined)
   const actual = anchor && parseRootTaskHistoryOwnerBuildStartAnchorIdentity({
     sessionId: anchor.sessionId, turnId: anchor.turnId, rootTaskId: anchor.rootTaskId,
     nativeStartEventId: anchor.nativeStartEventId, nativeStartEventIdempotencyKey: anchor.nativeStartEventIdempotencyKey,

@@ -2,10 +2,14 @@ import type pg from "pg"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT } from "@jobcopilot/agent-protocol"
 import {
+  isTrustedExplicitObjectiveV3RootTaskHistoryOwnerBuildStartAnchorFor,
   isTrustedRootTaskHistoryOwnerBuildStartAnchor, isTrustedRootTaskHistoryOwnerBuildStartAnchorFor,
   parseRootTaskHistoryOwnerBuildStartAnchorIdentity,
   readRootTaskHistoryOwnerBuildStartAnchor,
 } from "./root-task-history-owner-build-start-anchor.js"
+import {
+  EXPLICIT_OBJECTIVE_INCOMPATIBLE_INPUT_KEYS, rootTaskHistoryExplicitObjectiveTurnPredicate,
+} from "../runtime/context/root-task-history-origin.js"
 import type { RootTaskHistoryChronologyLock } from "../runtime/context/root-task-history-chronology-witness.js"
 
 const { assertChronology, readWitness } = vi.hoisted(() => ({
@@ -51,6 +55,7 @@ describe("owner build v2 native-start anchor", () => {
       startWitnessEventId: witness.eventId, startWitnessXid8: witness.xid8 })
     expect(isTrustedRootTaskHistoryOwnerBuildStartAnchor(anchor)).toBe(true)
     expect(isTrustedRootTaskHistoryOwnerBuildStartAnchorFor(db.client, scope.userId, anchor, lock)).toBe(true)
+    expect(isTrustedExplicitObjectiveV3RootTaskHistoryOwnerBuildStartAnchorFor(db.client, scope.userId, anchor, lock)).toBe(false)
     expect(isTrustedRootTaskHistoryOwnerBuildStartAnchorFor(fixture().client, scope.userId, anchor, lock)).toBe(false)
     expect(isTrustedRootTaskHistoryOwnerBuildStartAnchorFor(db.client, scope.userId, anchor,
       { ...lock, xid8: "42" } as RootTaskHistoryChronologyLock)).toBe(false)
@@ -66,6 +71,27 @@ describe("owner build v2 native-start anchor", () => {
     expect(assertChronology.mock.invocationCallOrder[0]).toBeLessThan(db.query.mock.invocationCallOrder[0]!)
     expect(db.query.mock.invocationCallOrder[0]).toBeLessThan(readWitness.mock.invocationCallOrder[0]!)
     expect(readWitness.mock.invocationCallOrder[0]).toBeLessThan(assertChronology.mock.invocationCallOrder[1]!)
+  })
+
+  it("uses the closed explicit Objective eligibility predicate only for a v3 anchor", async () => {
+    const legacy = fixture()
+    const legacyAnchor = await readRootTaskHistoryOwnerBuildStartAnchor(legacy.client, scope, source, lock)
+    expect(legacyAnchor).toBeDefined()
+    expect(String(legacy.query.mock.calls[0]?.[0])).not.toContain(rootTaskHistoryExplicitObjectiveTurnPredicate("$5", "$6"))
+    expect(legacy.query.mock.calls[0]?.[1]).toEqual([
+      source.sessionId, scope.userId, source.turnId, source.rootTaskId, JSON.stringify(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT),
+    ])
+
+    const explicit = fixture()
+    const anchor = await readRootTaskHistoryOwnerBuildStartAnchor(explicit.client, scope, source, lock, "explicit-objective-v3")
+    const [sql, values] = explicit.query.mock.calls[0] ?? []
+    expect(anchor).toBeDefined()
+    expect(sql).toContain(rootTaskHistoryExplicitObjectiveTurnPredicate("$5", "$6"))
+    expect(sql).toContain(`turn."input"->'intent'=$5::jsonb`)
+    expect(values).toEqual([source.sessionId, scope.userId, source.turnId, source.rootTaskId,
+      JSON.stringify(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT), EXPLICIT_OBJECTIVE_INCOMPATIBLE_INPUT_KEYS])
+    expect(isTrustedExplicitObjectiveV3RootTaskHistoryOwnerBuildStartAnchorFor(explicit.client, scope.userId, anchor, lock)).toBe(true)
+    expect(isTrustedExplicitObjectiveV3RootTaskHistoryOwnerBuildStartAnchorFor(legacy.client, scope.userId, legacyAnchor, lock)).toBe(false)
   })
 
   it.each([
@@ -87,6 +113,8 @@ describe("owner build v2 native-start anchor", () => {
     await expect(readRootTaskHistoryOwnerBuildStartAnchor(db.client, scope, { ...source, extra: true }, lock)).resolves.toBeUndefined()
     await expect(readRootTaskHistoryOwnerBuildStartAnchor(db.client, scope,
       { ...source, nativeStartEventId: "event\0bad" }, lock)).resolves.toBeUndefined()
+    await expect(readRootTaskHistoryOwnerBuildStartAnchor(db.client, scope, source, lock,
+      "explicit-v4" as unknown as "explicit-objective-v3")).resolves.toBeUndefined()
     expect(db.query).not.toHaveBeenCalled()
     expect(assertChronology).not.toHaveBeenCalled()
   })
