@@ -56,6 +56,7 @@ type RootHistoryAuthorizedWork = (client: pg.PoolClient, authorization: RootTask
 
 const discoveryPersona = vi.hoisted(() => ({ load: vi.fn() }))
 const retrySteering = vi.hoisted(() => ({ read: vi.fn() }))
+const certifiedReplayHarness = vi.hoisted(() => ({ revalidate: vi.fn() }))
 const rootHistoryHarness = vi.hoisted(() => ({
   createTransaction: vi.fn(), authorize: vi.fn(), readSteer: vi.fn(), readFence: vi.fn(), readLocationAnswer: vi.fn(),
   snapshot: vi.fn(), searchSnapshot: vi.fn(),
@@ -79,6 +80,9 @@ vi.mock("./context/retry-source-steering.js", () => ({
 vi.mock("./context/root-task-history-steer-evidence.js", () => ({ readRootTaskHistorySteerEvidence: rootHistoryHarness.readSteer }))
 vi.mock("./context/root-task-history-location-answer-evidence.js", () => ({
   readRootTaskHistoryLocationAnswerEvidence: rootHistoryHarness.readLocationAnswer,
+}))
+vi.mock("./context/root-task-history-certified-replay.js", () => ({
+  revalidateRootTaskHistoryCertifiedReplay: certifiedReplayHarness.revalidate,
 }))
 vi.mock("./context/root-task-history-fence.js", async () => ({
   ...(await vi.importActual<typeof import("./context/root-task-history-fence.js")>("./context/root-task-history-fence.js")),
@@ -1110,14 +1114,10 @@ describe("canonical Turn context builder", () => {
       verificationRequirements: { schemaVersion: "agent-harness.v2.objective-requirements.v2",
         requirements: [{ id: "where", check: { kind: "candidate_location_in", locations: ["Berlin", "Dublin"] } }] } }
     const source = retainedLocationHistorySource(turnInput)
-    const replaySavepoint = "root_task_history_certified_replay_source"
     const snapshotEvents = new Map<unknown, Record<string, unknown>>(), outboxRows = new Map<unknown, Record<string, unknown>>()
     const database = checkedOutPool((sql, values) => {
       if (sql.startsWith("BEGIN")) return { command: "BEGIN", rows: [] }
       if (sql === "COMMIT") return { command: "COMMIT", rows: [] }
-      if (sql === `SAVEPOINT ${replaySavepoint}`) return { command: "SAVEPOINT", rows: [] }
-      if (sql === `RELEASE SAVEPOINT ${replaySavepoint}`) return { command: "RELEASE", rows: [] }
-      if (sql === "ROLLBACK" || sql === `ROLLBACK TO SAVEPOINT ${replaySavepoint}`) return { command: "ROLLBACK", rows: [] }
       const sourceRead = source.query(sql, values)
       if (sourceRead) return sourceRead
       if (sql.includes("pg_current_xact_id")) return { rows: [{ xid8: "25" }] }
@@ -1197,14 +1197,39 @@ describe("canonical Turn context builder", () => {
       return { context, text: request.messages.flatMap(message => message.content).flatMap(part => part.type === "text" ? part.text : []).join("\n") }
     }
     if (stored) {
+      let expectedWitnessEventId = source.terminalWitnessEventId
+      certifiedReplayHarness.revalidate.mockImplementation(async (_client, _request, _fence, _chronology, outcomes) => {
+        const outcome = outcomes.length === 1 ? outcomes[0] : undefined
+        const lesson = outcome?.nodeLessons?.[0], passed = lesson?.passedCriteria?.[0], check = passed?.check
+        const exactSource = outcome?.sourceTurnId === source.sourceTurnId && outcome.sourceRootTaskId === source.sourceRootTaskId
+          && outcome.sourceSessionDiffers === true && outcome.terminalSequence === source.terminalSequence
+          && outcome.terminalXid8 === source.terminalXid8 && outcome.terminalWitnessEventId === expectedWitnessEventId
+          && JSON.stringify(outcome.sourceNodeOrdinals) === JSON.stringify([1])
+          && outcome.taskGraph.revision === 3 && outcome.taskGraph.nodes.length === 1
+          && outcome.taskGraph.nodes[0]?.templateId === "analyst" && outcome.taskGraph.nodes[0]?.status === "completed"
+          && lesson?.nodeOrdinal === 1 && lesson.ordinalScope === "source_graph_local"
+          && lesson.advisoryOnly === true && lesson.notCurrentEvidence === true && lesson.criterionFailures.length === 0
+          && lesson.passedCriteria?.length === 1 && passed?.criterionOrdinal === 1 && passed.status === "passed"
+          && check?.kind === "finding_count_gte" && check.role === "analyst" && check.minimum === 3
+        return exactSource ? outcomes : []
+      })
       const first = await modelContext("before-answer")
       expect(first.text).toContain('"kind":"finding_count_gte","minimum":3')
       const ordinary = await modelContext("after-ordinary-answer", "Plain answer mentioning Dublin")
       expect(ordinary.text).toContain('"kind":"finding_count_gte","minimum":3')
+      expect(certifiedReplayHarness.revalidate).toHaveBeenCalledExactlyOnceWith(database.client,
+        expect.objectContaining({ explicitObjectiveHistoryEnabled: true }),
+        expect.objectContaining({ currentOrigin: EXPLICIT_OBJECTIVE_HISTORY_ORIGIN }), expect.anything(),
+        expect.arrayContaining([expect.objectContaining({ sourceTurnId: source.sourceTurnId,
+          sourceRootTaskId: source.sourceRootTaskId, sourceSessionDiffers: true, terminalSequence: source.terminalSequence,
+          terminalXid8: source.terminalXid8, terminalWitnessEventId: source.terminalWitnessEventId,
+          sourceNodeOrdinals: [1] })]))
       expect(ordinary.context.inputThroughSequence).toBe(first.context.inputThroughSequence)
-      expect(database.calls.find(({ sql }) => sql.includes('AS "retainedSourceSessionId"'))?.values).toEqual(source.lookup)
-      expect(database.calls.filter(({ sql }) => sql.includes(replaySavepoint)).map(({ sql }) => sql))
-        .toEqual([`SAVEPOINT ${replaySavepoint}`, `RELEASE SAVEPOINT ${replaySavepoint}`])
+      expectedWitnessEventId = "different-witness"
+      const mismatched = await modelContext("mismatched-source-replay")
+      expect(mismatched.text).not.toContain('"kind":"finding_count_gte","minimum":3')
+      expect(mismatched.text).toContain('"kind":"finding_count_gte","minimum":2')
+      expect(certifiedReplayHarness.revalidate).toHaveBeenCalledTimes(2)
       expect(loadCrossSession).toHaveBeenCalledOnce()
       expect(snapshotEvents.size).toBe(1)
       expect(outboxRows.size).toBe(1)
