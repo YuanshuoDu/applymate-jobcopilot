@@ -21,6 +21,9 @@ type AcceptancePhase = "service_probe" | "seed_user" | "objective_start" | "load
   | "create_child_executor" | "create_bootstrap" | "wait_for_terminal" | "verify_terminal" | "read_graph"
   | "read_children" | "read_child_receipts" | "read_dispatches" | "read_final_events" | "cleanup_bootstrap"
   | "cleanup_rows" | "cleanup_database" | "cleanup_redis" | "cleanup_test_state"
+type RuntimeImportName = "canonical_turn_runtime" | "pg_task_graph_command_port" | "production_bootstrap"
+  | "subagent_queue" | "turn_queue"
+type RuntimeImportStatus = "not_started" | "loading" | "loaded" | "rejected"
 const scoutVerification = { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "scout",
   criteria: [{ id: "candidate-count", check: { kind: "candidate_count_gte", minimum: 1 } }] } as const
 const analystVerification = { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "analyst",
@@ -190,13 +193,28 @@ describeWithServices("independent TaskGraph waves through production child Worke
     let childToolsSeen = new Set<string>()
     let rootStage: RootStage = "initial_plan"
     let phase: AcceptancePhase = "service_probe"
+    const runtimeImports: Record<RuntimeImportName, RuntimeImportStatus> = {
+      canonical_turn_runtime: "not_started", pg_task_graph_command_port: "not_started",
+      production_bootstrap: "not_started", subagent_queue: "not_started", turn_queue: "not_started",
+    }
+    const loadRuntimeModule = async <T>(name: RuntimeImportName, load: () => Promise<T>): Promise<T> => {
+      runtimeImports[name] = "loading"
+      try {
+        const module = await load()
+        runtimeImports[name] = "loaded"
+        return module
+      } catch (error) {
+        runtimeImports[name] = "rejected"
+        throw error
+      }
+    }
     const diagnosticKinds = new Set<"failure" | "watchdog" | "cleanup_failure">()
     const emitDiagnostic = (kind: "failure" | "watchdog" | "cleanup_failure") => {
       if (diagnosticKinds.has(kind)) return
       diagnosticKinds.add(kind)
       console.error("INDEPENDENT_WAVES_DIAGNOSTIC " + JSON.stringify({ kind, phase, rootStage,
         rootTaskObserved: rootTaskId !== undefined, deniedPlanReadback: deniedBefore !== undefined && deniedAfter !== undefined,
-        selectedWaveCount: selectedWaveKeys.length, childToolCount: childToolsSeen.size, rootWaitRead }))
+        selectedWaveCount: selectedWaveKeys.length, childToolCount: childToolsSeen.size, rootWaitRead, runtimeImports }))
     }
     const diagnosticTimer = setTimeout(() => emitDiagnostic("watchdog"), 150_000)
     let testFailureObserved = false
@@ -239,10 +257,11 @@ describeWithServices("independent TaskGraph waves through production child Worke
         coordinationEnabled: true, consumeWaitOutcomes: true, canonicalAutomationEnabled: false,
         turnBoundaryCompactionEnabled: false }
       phase = "load_runtime"
-      const [canonical, commandPort, workerModule, childQueue, turnQueue] = await Promise.all([
-        import("../canonical-turn-runtime.js"), import("./pg-task-graph-command-port.js"),
-        import("../../queue/production-bootstrap.js"), import("../../queue/subagent-queue.js"), import("../turns/turn-queue.js"),
-      ])
+      const canonical = await loadRuntimeModule("canonical_turn_runtime", () => import("../canonical-turn-runtime.js"))
+      const commandPort = await loadRuntimeModule("pg_task_graph_command_port", () => import("./pg-task-graph-command-port.js"))
+      const workerModule = await loadRuntimeModule("production_bootstrap", () => import("../../queue/production-bootstrap.js"))
+      const childQueue = await loadRuntimeModule("subagent_queue", () => import("../../queue/subagent-queue.js"))
+      const turnQueue = await loadRuntimeModule("turn_queue", () => import("../turns/turn-queue.js"))
       phase = "create_runtime"
       const runtime = await canonical.createCanonicalTurnRuntime(db, {
         workerId: ownerId, productionFlags: flags, taskGraphCommandPort: commandPort.createPgTaskGraphCommandPort(db),
