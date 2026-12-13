@@ -60,6 +60,16 @@ function expectAllUnknown(event: StoredAiUsageEvent) {
   })
 }
 
+function withRawSqlNullMarker(event: StoredAiUsageEvent, marker: unknown): StoredAiUsageEvent {
+  return { ...event, usageObservationIsSqlNull: marker } as unknown as StoredAiUsageEvent
+}
+
+function withoutSqlNullMarker(event: StoredAiUsageEvent): StoredAiUsageEvent {
+  const row: Record<string, unknown> = { ...event }
+  delete row.usageObservationIsSqlNull
+  return row as unknown as StoredAiUsageEvent
+}
+
 describe("AI usage read model", () => {
   it("preserves legacy values and known zero only when both observation columns are SQL NULL", () => {
     expect(projectStoredAiUsageEvent(legacy({ inputTokens: 9, outputTokens: 4, estimatedCostUsd: 0.25 }))).toEqual({
@@ -74,6 +84,18 @@ describe("AI usage read model", () => {
     })
   })
 
+  it("fails closed when SQL-null metadata is omitted for either schema", () => {
+    expectAllUnknown(withoutSqlNullMarker(legacy({ inputTokens: 9, outputTokens: 4, estimatedCostUsd: 0.25 })))
+    expectAllUnknown(withoutSqlNullMarker(observed(fullObservation(5, 6, 0.5))))
+  })
+
+  it("accepts legacy columns only with the literal true SQL-null marker", () => {
+    const event = legacy({ inputTokens: 9, outputTokens: 4, estimatedCostUsd: 0.25 })
+    for (const marker of [undefined, null, false, 0, 1, "true", "false"]) {
+      expectAllUnknown(withRawSqlNullMarker(event, marker))
+    }
+  })
+
   it("uses valid v1 per-dimension evidence, including known zero", () => {
     expect(projectStoredAiUsageEvent(observed({
       ...fullObservation(0, 7, 0),
@@ -83,6 +105,15 @@ describe("AI usage read model", () => {
       outputTokens: { kind: "unknown" },
       cost: { kind: "known", value: 0 },
     })
+  })
+
+  it("accepts v1 observations only with the literal false SQL-null marker", () => {
+    const event = observed(fullObservation(5, 6, 0.5), {
+      inputTokens: 999, outputTokens: 888, estimatedCostUsd: 777,
+    })
+    for (const marker of [undefined, null, true, 0, 1, "true", "false"]) {
+      expectAllUnknown(withRawSqlNullMarker(event, marker))
+    }
   })
 
   it.each([
