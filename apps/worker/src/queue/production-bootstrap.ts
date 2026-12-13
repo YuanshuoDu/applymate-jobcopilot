@@ -1,16 +1,8 @@
 import type pg from "pg"
 
 import type { AgentTreeManager } from "../runtime/subagents/manager.js"
-import type {
-  createSubagentQueue,
-  startSubagentRecoveryScanner,
-  SubagentExecutor,
-  SubagentQueueLike,
-} from "./subagent-queue.js"
-import type {
-  createTurnQueue,
-  TurnExecutor,
-} from "../runtime/turns/turn-queue.js"
+import type { createSubagentQueue, startSubagentRecoveryScanner, SubagentExecutor, SubagentQueueLike } from "./subagent-queue.js"
+import type { createTurnQueue, TurnExecutor } from "../runtime/turns/turn-queue.js"
 import type { startTurnRecoveryScanner, TurnDispatchQueue } from "../runtime/turns/recovery-scanner.js"
 import type { RootAbortControllerRegistry } from "../runtime/interrupt/registry.js"
 import type { TerminalLocatorOptIn } from "../runtime/turns/turn-engine-terminal-history.js"
@@ -19,7 +11,9 @@ import { TurnShutdownController } from "../runtime/turns/shutdown.js"
 import { createPgDurableWaitPort } from "../runtime/subagents/durable-wait-store.js"
 import { startDurableWaitResolver, type DurableWaitResolverOptions } from "../runtime/subagents/durable-wait-resolver.js"
 import { createRootBudgetWaitHandoff } from "../runtime/subagents/root-budget-wait-handoff.js"
-import { postgresRootBudgetWaitScanCapability, startRootBudgetWaitResolver } from "../runtime/subagents/root-budget-wait-resolver-scheduler.js"
+import { createRootBudgetWaitDiscoveryRuntime, rootBudgetWaitDiscoveryEnabled,
+  type RootBudgetWaitDiscoveryRuntime } from "../runtime/subagents/root-budget-wait-discovery-pool.js"
+import { startRootBudgetWaitResolver } from "../runtime/subagents/root-budget-wait-resolver-scheduler.js"
 import { rootChildSharedStepBudgetEnabled } from "../runtime/turns/turn-engine-root-step-reservations.js"
 
 type LeasePool = Pick<pg.Pool, "connect">
@@ -59,6 +53,7 @@ export interface ProductionBootstrapOptions {
   /** Optional dependency wait reconciliation; startup keeps this disabled by default. */
   readonly waitResolver?: DurableWaitResolverOptions
   readonly rootBudgetWaitResolverFactory?: typeof startRootBudgetWaitResolver
+  readonly rootBudgetWaitDiscoveryFactory?: (pool: LeasePool) => RootBudgetWaitDiscoveryRuntime
   /** Trusted process opt-in for the private owner-history queue. */
   readonly rootTaskHistoryOwnerBuild?: true | RootTaskHistoryEligibleOwnerBuildDispatcherOptions
   /** Child execution is intentionally opt-in until its production executor is bound. */
@@ -147,6 +142,7 @@ export async function createProductionWorkerBootstrap(
   let turnShutdown: TurnShutdownController | null = null
   let waitResolver: WaitResolver | null = null
   let rootBudgetWaitResolver: ReturnType<typeof startRootBudgetWaitResolver> | null = null
+  let rootBudgetWaitDiscovery: RootBudgetWaitDiscoveryRuntime | null = null
   let subagentConsumer: SubagentConsumer | null = null
   let subagentRecovery: SubagentRecovery | null = null
   let ownerHistoryBuild: { close(): Promise<void> } | undefined
@@ -156,6 +152,7 @@ export async function createProductionWorkerBootstrap(
     subagentRecovery ? () => subagentRecovery!.close() : undefined,
     waitResolver ? () => waitResolver!.close() : undefined,
     rootBudgetWaitResolver ? () => rootBudgetWaitResolver!.close() : undefined,
+    rootBudgetWaitDiscovery ? () => rootBudgetWaitDiscovery!.close() : undefined,
     turnShutdown ? () => turnShutdown!.shutdown(reason) : undefined,
     turns ? () => options.runtime.manager.shutdown() : undefined,
     subagentConsumer ? () => subagentConsumer!.close() : undefined,
@@ -164,8 +161,10 @@ export async function createProductionWorkerBootstrap(
   try {
     assertCanonicalWiring(options)
     if (rootChildSharedStepBudgetEnabled()) {
+      if (!rootBudgetWaitDiscoveryEnabled()) throw new Error("canonical_root_budget_wait_discovery_disabled")
+      rootBudgetWaitDiscovery = (options.rootBudgetWaitDiscoveryFactory ?? createRootBudgetWaitDiscoveryRuntime)(options.pool)
       rootBudgetWaitResolver = (options.rootBudgetWaitResolverFactory ?? startRootBudgetWaitResolver)(options.pool, {
-        enabled: true, capability: postgresRootBudgetWaitScanCapability,
+        enabled: true, discovery: rootBudgetWaitDiscovery.discovery,
         onReport: value => { if (value.errorCode && value.errorCode !== "root_budget_wait_scan_busy") console.warn("[root-budget-wait-resolver]", {
           status: value.status, errorCode: value.errorCode, scanned: value.scanned, resolved: value.resolved,
           dispatched: value.dispatched, failed: value.failed,

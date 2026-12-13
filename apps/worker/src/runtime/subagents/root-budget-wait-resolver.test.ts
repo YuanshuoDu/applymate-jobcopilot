@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest"
 import { planRootBudgetWaitResolution, summarizeRootBudgetWaitTrees } from "./root-budget-wait-resolver.js"
+import { rootBudgetWaitDiscoveryCandidateMatches } from "./root-budget-wait-discovery-candidate.js"
 
 const wait = { id: "wait-1", rootTaskId: "root-1", sessionId: "session-1", turnId: "turn-1", deadlineAt: new Date("2026-12-07T10:00:00.000Z") }
 function task(id: string, parentTaskId: string | null, status: string, depth: number, branchId: string, completedAt: unknown,
@@ -9,6 +10,17 @@ function task(id: string, parentTaskId: string | null, status: string, depth: nu
 }
 
 describe("root budget wait tree resolution", () => {
+  it("revalidates every discovered identity field against the locked Wait row", () => {
+    const candidate = { delivery: "fresh" as const, protocolVersion: 1, waitId: "wait-1", discoverySequence: "17", userId: "user-1", sessionId: wait.sessionId, turnId: wait.turnId,
+      rootTaskId: wait.rootTaskId, stepId: "step-1" }
+    const row = { id: candidate.waitId, protocolVersion: candidate.protocolVersion, userId: candidate.userId, sessionId: candidate.sessionId, turnId: candidate.turnId,
+      discoverySequence: candidate.discoverySequence, rootTaskId: candidate.rootTaskId, stepId: candidate.stepId }
+    expect(rootBudgetWaitDiscoveryCandidateMatches(candidate, row)).toBe(true)
+    for (const key of Object.keys(row) as Array<keyof typeof row>) {
+      expect(rootBudgetWaitDiscoveryCandidateMatches(candidate, { ...row, [key]: `${row[key]}-foreign` })).toBe(false)
+    }
+  })
+
   it("keeps a failed direct child pending while its grandchild is active", () => {
     const result = summarizeRootBudgetWaitTrees(wait, ["child-1"], [
       task("child-1", wait.rootTaskId, "failed", 0, "child-1", new Date("2026-12-07T09:00:00Z")),
