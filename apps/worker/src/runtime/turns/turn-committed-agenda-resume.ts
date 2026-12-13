@@ -120,7 +120,7 @@ export type PreAgendaStepResume = Readonly<{ stepId: string; ordinal: number; at
   consumedInputIds: readonly string[]; priorConsumedInputIds: readonly string[]; startEventId: string; committedAgenda: CommittedAgendaResume;
   previousReceipt?: CognitiveAgendaReceipt }>
 type ResumeData = Readonly<{ scope: ResumeScope; latest: PreAgendaStep; previous?: PreAgendaStep; closure?: AgendaPredecessor;
-  agenda: CommittedAgendaResume; profileKey: string; startEventId: string; startSequence: bigint }>
+  agenda: CommittedAgendaResume; profileKey: string; startEventId: string; startSequence: bigint; retirementSteer?: BoundAgendaSteer }>
 const pendingProofs = new WeakMap<PreAgendaStepResume, ResumeData>()
 const activeProofs = new WeakMap<PreAgendaStepResume, ResumeData>()
 const modelProofs = new WeakMap<PreAgendaStepResume, ResumeData>()
@@ -176,7 +176,6 @@ async function recheckResume(client: QueryClient, data: ResumeData, expectedStee
     agenda.eventId, undefined, closure?.steer ? closure.closeId : undefined)
   return start?.eventId === data.startEventId && start.sequence === data.startSequence && start.profileKey === data.profileKey
 }
-
 /** Prepare while owner rows are locked. The returned activation must run only after known COMMIT. */
 export async function prepareCommittedAgendaStep(client: QueryClient, scope: ResumeScope, steps: readonly Row[],
   receipt: CognitiveAgendaReceipt): Promise<{ proof: PreAgendaStepResume; afterCommit: () => void } | null> {
@@ -199,25 +198,26 @@ export async function prepareCommittedAgendaStep(client: QueryClient, scope: Res
   const found = await readStoredInputBoundStepAgenda(client, scope, latest)
   const agenda = found && Object.freeze({ ...found, ...(prior ? { previousGoalRevision: prior.goalRevision } : {}) })
   if (!agenda || agenda.receiptJson !== canonicalJson(receipt)) return null
-  const start = await readPreAgendaSuccessor(client, scope, previous || undefined, latest, closure?.closedSequence ?? 0n,
-    agenda.eventId, undefined, closure?.steer ? closure.closeId : undefined)
+  const preparationSteer = await readBoundAgendaSteer(client, scope, latest.cursor)
+  const start = preparationSteer === "conflict" ? null : await readPreAgendaSuccessor(client, scope, previous || undefined, latest,
+    closure?.closedSequence ?? 0n, agenda.eventId, undefined, closure?.steer ? closure.closeId : undefined)
   if (!start || start.eventId !== agenda.startEventId || start.sequence >= agenda.sequence) return null
   const data: ResumeData = { scope: Object.freeze({ ...scope }), latest: Object.freeze({ ...latest, inputIds: Object.freeze([...latest.inputIds]) }),
-    ...(previous ? { previous: Object.freeze({ ...previous, inputIds: Object.freeze([...previous.inputIds]) }) } : {}), ...(closure ? { closure: freezeReceipt(closure) } : {}),
+    ...(previous ? { previous: Object.freeze({ ...previous, inputIds: Object.freeze([...previous.inputIds]) }) } : {}), ...(closure ? { closure: freezeReceipt(closure) } : {}), ...(typeof preparationSteer === "object" ? { retirementSteer: preparationSteer } : {}),
     agenda, profileKey: start.profileKey, startEventId: start.eventId, startSequence: start.sequence }
-  if (!await recheckResume(client, data, undefined, true)) return null
+  if (!await recheckResume(client, data, typeof preparationSteer === "object" ? preparationSteer : undefined, true)) return null
   const proof = Object.freeze({ stepId: latest.id, ordinal: latest.ordinal, attempt: 1 as const, inputThroughSequence: latest.cursor,
     consumedInputIds: Object.freeze([...latest.inputIds]), priorConsumedInputIds: Object.freeze([...(previous?.inputIds ?? [])]),
     startEventId: start.eventId, committedAgenda: agenda, ...(prior ? { previousReceipt: freezeReceipt(prior) } : {}) })
   pendingProofs.set(proof, data)
-  return { proof, afterCommit: () => { const bound = pendingProofs.get(proof); pendingProofs.delete(proof); if (bound) { activeProofs.set(proof, bound); retirementProofs.set(proof, bound) } } }
+  return { proof, afterCommit: () => { const bound = pendingProofs.get(proof); pendingProofs.delete(proof); if (bound) { retirementProofs.set(proof, bound); if (!bound.retirementSteer) activeProofs.set(proof, bound) } } }
 }
 
 /** A later steer is only a nomination until the exact committed proof is rechecked under the same locks. */
 export async function resolveCommittedAgendaRetirement(client: QueryClient, proof: PreAgendaStepResume, owner: ExecutionOwnerFence) {
   const data = retirementProofs.get(proof)
   if (!data || !exactPreAgendaOwner(data.scope, owner)) return null
-  const steer = await readBoundAgendaSteer(client, data.scope, data.latest.cursor)
+  const steer = data.retirementSteer ?? await readBoundAgendaSteer(client, data.scope, data.latest.cursor)
   if (typeof steer !== "object" || !await recheckResume(client, data, steer)) return null
   return { step: data.latest, agenda: data.agenda, steer }
 }

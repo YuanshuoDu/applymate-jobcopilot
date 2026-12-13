@@ -230,11 +230,18 @@ describe("committed agenda private reopening proof", () => {
     acceptedSequence: step.cursor.toString(), clientMessageId: resumeScope.clientMessageId, acceptedUserMessage: true,
     originalContentMatches: true, acceptedPayload: { clientMessageId: resumeScope.clientMessageId, delivery: "follow_up",
       disposition: "started", inputId: step.inputIds[0], source: "user" } }
+  function acceptedSteer(id: string, eventId = `${id}-event`, itemId = `${id}-item`, sequence = "10") {
+    const clientMessageId = `${id}-command`
+    return { ...input, id, delivery: "steer", status: "accepted", consumedByStepId: null, consumedAt: null,
+      liveConsumption: false, acceptedSequence: sequence, clientMessageId, acceptedEventId: eventId, acceptedItemId: itemId,
+      acceptedPayload: { clientMessageId, delivery: "steer", disposition: "steered", inputId: id, source: "user" } }
+  }
   function clientWithModel(modelRows: readonly unknown[] = [], consumedInput: Record<string, unknown> = input, steerRows: readonly unknown[] = []) {
-    const query = vi.fn(async (sql: string) => {
+    const query = vi.fn(async (sql: string, values?: readonly unknown[]) => {
       if (sql.includes("event.\"type\" = 'model.started'")) return { rows: modelRows }
       if (sql.includes('event."type" = \'cognitive.agenda\'')) return { rows: [agenda] }
-      if (sql.includes('FROM "agent_steps" AS step JOIN "agent_events" AS started')) return { rows: [started] }
+      if (sql.includes('FROM "agent_steps" AS step JOIN "agent_events" AS started'))
+        return { rows: values?.[15] === null ? [started] : [] }
       if (sql.includes('FROM "agent_approvals"')) return { rows: [{ pendingApproval: false, pendingWait: false }] }
       if (sql.includes('FROM "agent_inputs" AS input')) return { rows: sql.includes("input.\"delivery\" = 'steer'") ? steerRows : [consumedInput] }
       throw new Error("unexpected proof query")
@@ -262,6 +269,50 @@ describe("committed agenda private reopening proof", () => {
     await expect(admitCommittedAgendaModelStart(client, staged!.proof, event)).resolves.toBeUndefined()
     if (admitted) admitted.afterCommit()
     await expect(admitCommittedAgendaModelStart(client, staged!.proof, event)).rejects.toThrow()
+  })
+  it("captures a pre-reopen steer for retirement without admitting the old model request", async () => {
+    const steer = acceptedSteer("early-steer", "early-event", "early-item")
+    const { client, query } = clientWithModel([], input, [steer])
+    const staged = await prepareCommittedAgendaStep(client, resumeScope, [stepRow], receipt)
+    expect(staged).not.toBeNull()
+    const successorCalls = query.mock.calls.filter(([sql]) => sql.includes('FROM "agent_steps" AS step JOIN "agent_events" AS started'))
+    expect(successorCalls.length).toBeGreaterThanOrEqual(2)
+    expect(successorCalls.every(([, values]) => values?.[15] === null)).toBe(true)
+    expect(await resolveCommittedAgendaRetirement(client, staged!.proof, owner)).toBeNull()
+    staged!.afterCommit()
+    expect(await admitPreAgendaStep(client, staged!.proof, owner, profile)).toBe(false)
+    await expect(resolveCommittedAgendaRetirement(client, staged!.proof, owner)).resolves.toMatchObject({
+      step: { id: step.id }, agenda: { eventId: agenda.id },
+      steer: { id: steer.id, eventId: steer.acceptedEventId, itemId: steer.acceptedItemId, sequence: 10n },
+    })
+  })
+  it.each(["removed", "replaced", "changed event", "invalidated"] as const)(
+    "does not redirect a retirement-only proof when its captured steer is %s", async change => {
+      const original = acceptedSteer("original-steer", "original-event", "original-item")
+      const steers: Array<ReturnType<typeof acceptedSteer>> = [original]
+      const { client } = clientWithModel([], input, steers)
+      const staged = await prepareCommittedAgendaStep(client, resumeScope, [stepRow], receipt)
+      expect(staged).not.toBeNull()
+      staged!.afterCommit()
+      expect(await admitPreAgendaStep(client, staged!.proof, owner, profile)).toBe(false)
+      if (change === "removed") steers.splice(0, 1)
+      if (change === "replaced") steers[0] = acceptedSteer("replacement-steer", "replacement-event", "replacement-item")
+      if (change === "changed event") steers[0] = { ...original, acceptedEventId: "changed-event" }
+      if (change === "invalidated") steers[0] = { ...original, acceptedUserMessage: false }
+      await expect(resolveCommittedAgendaRetirement(client, staged!.proof, owner)).resolves.toBeNull()
+    })
+  it("does not retire after a model start appears behind the captured steer", async () => {
+    const modelRows: unknown[] = []
+    const { client } = clientWithModel(modelRows, input, [acceptedSteer("early-steer")])
+    const staged = await prepareCommittedAgendaStep(client, resumeScope, [stepRow], receipt)
+    expect(staged).not.toBeNull()
+    staged!.afterCommit()
+    modelRows.push({ id: "model-started" })
+    await expect(resolveCommittedAgendaRetirement(client, staged!.proof, owner)).resolves.toBeNull()
+  })
+  it("rejects ambiguous same-sequence steers before exposing a retirement proof", async () => {
+    const { client } = clientWithModel([], input, [acceptedSteer("first"), acceptedSteer("second")])
+    await expect(prepareCommittedAgendaStep(client, resumeScope, [stepRow], receipt)).resolves.toBeNull()
   })
   it.each(["before reopening", "after reopening"] as const)("rechecks a fresh steer %s using the committed owner proof", async timing => {
     const steers: unknown[] = [], modelRows: unknown[] = []
