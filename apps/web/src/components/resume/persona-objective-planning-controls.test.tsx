@@ -37,7 +37,7 @@ describe('objective planning consent controls', () => {
     const loading = renderToStaticMarkup(<PersonaObjectivePlanningControls refreshKey={0} />)
     expect(loading).toContain('aria-busy="true"')
     expect(loading).toContain('Loading current confirmed facts')
-    expect(loading).toContain('Revoking affects future Sessions only')
+    expect(loading).toContain('Revoking affects only snapshots captured later')
   })
 
   it('sends only the exact fact/version CAS and trusts a matching server response', async () => {
@@ -65,6 +65,19 @@ describe('objective planning consent controls', () => {
     expect(await requestObjectivePlanningConsentChange(fact, true, refresh, missing)).toEqual({ kind: 'stale' })
     expect(refresh).toHaveBeenCalledTimes(2)
     expect(fact.allowedUses).toEqual(['discovery'])
+  })
+
+  it('keeps current consent visible and does not retry or refresh after capacity rejection', async () => {
+    const refresh = vi.fn<() => Promise<void>>()
+    const capacity = vi.fn<typeof fetch>().mockResolvedValue(
+      Response.json({ error: 'objective_planning_capacity_exceeded' }, { status: 409 }),
+    )
+    expect(await requestObjectivePlanningConsentChange(fact, true, refresh, capacity)).toEqual({ kind: 'capacity_exceeded' })
+    expect(capacity).toHaveBeenCalledTimes(1)
+    expect(refresh).not.toHaveBeenCalled()
+    expect(fact.allowedUses).toEqual(['discovery'])
+    const unchanged = renderToStaticMarkup(<ObjectivePlanningFactRow fact={fact} lang="en" busy={false} onChange={vi.fn()} />)
+    expect(unchanged).not.toContain('checked=""')
   })
 
   it('does not report success for a malformed or mismatched response and fences stale reads', async () => {

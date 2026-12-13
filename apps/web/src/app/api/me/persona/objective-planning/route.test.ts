@@ -56,6 +56,17 @@ describe('/api/me/persona/objective-planning', () => {
     expect(mocks.set).toHaveBeenCalledWith('owner-1', { ...consent, enabled: false })
   })
 
+  it('returns a stable capacity conflict without changing the consent request', async () => {
+    mocks.set.mockResolvedValue({ kind: 'capacity_exceeded' })
+    const { PUT } = await import('./route')
+    const response = await PUT(new Request('http://localhost/api/me/persona/objective-planning', {
+      method: 'PUT', body: JSON.stringify(consent),
+    }) as never)
+    expect(response.status).toBe(409)
+    await expect(response.json()).resolves.toEqual({ error: 'objective_planning_capacity_exceeded' })
+    expect(mocks.set).toHaveBeenCalledWith('owner-1', consent)
+  })
+
   it('hides missing and foreign-owned facts behind the same 404', async () => {
     mocks.set.mockResolvedValue({ kind: 'not_found' })
     const { PUT } = await import('./route')

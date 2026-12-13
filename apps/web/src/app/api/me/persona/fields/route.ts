@@ -71,7 +71,13 @@ export async function POST(req: NextRequest) {
 
   const merged = Array.from(map.values())
 
-  const confirmedFacts = await confirmPersonaFacts(auth.userId, incoming)
+  let confirmedFacts: PersonaField[]
+  try {
+    confirmedFacts = await confirmPersonaFacts(auth.userId, incoming)
+  } catch (error) {
+    if (isObjectivePlanningCapacityError(error)) return err('objective_planning_capacity_exceeded', 409)
+    throw error
+  }
   await db.user.update({
     where: { id: auth.userId },
     data: { personaFields: merged as unknown as Prisma.InputJsonValue },
@@ -114,4 +120,9 @@ function privateOk<T>(data: T) {
   const response = ok(data)
   response.headers.set('Cache-Control', 'private, no-store')
   return response
+}
+
+function isObjectivePlanningCapacityError(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && 'code' in error &&
+    error.code === 'objective_planning_capacity_exceeded' && 'status' in error && error.status === 409
 }

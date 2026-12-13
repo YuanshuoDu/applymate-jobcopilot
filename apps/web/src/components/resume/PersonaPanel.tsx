@@ -3,7 +3,8 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import { ClipboardPaste, Download, LoaderCircle, Pencil, Plus, ShieldCheck, Sparkles, Trash2 } from 'lucide-react'
 import type { PersonaField, PersonaProfile } from '@/lib/persona'
-import { useI18n } from '@/lib/i18n'
+import { useI18n, type Lang } from '@/lib/i18n'
+import { personaObjectivePlanningMessage } from '@/lib/persona-objective-planning-messages'
 import type { ResumeContent } from '@/lib/types'
 import { personaFieldsFromResumeContent } from '@/lib/persona-paste'
 import { PersonaDiscoveryControls } from './persona-discovery-controls'
@@ -12,7 +13,7 @@ import { PersonaObjectivePlanningControls } from './persona-objective-planning-c
 const categories = ['personal', 'contact', 'work', 'education', 'preferences'] as const
 
 export function PersonaPanel({ isDefault, onEditResume, onUseAsProfile }: { isDefault: boolean; onEditResume: (section: string) => void; onUseAsProfile: () => void }) {
-  const { t } = useI18n()
+  const { t, lang } = useI18n()
   const [profile, setProfile] = useState<PersonaProfile | null>(null)
   const [loading, setLoading] = useState(true)
   const [draft, setDraft] = useState<Partial<PersonaField> | null>(null)
@@ -44,7 +45,7 @@ export function PersonaPanel({ isDefault, onEditResume, onUseAsProfile }: { isDe
     }
     const response = await fetch('/api/me/persona/fields', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ fields: [field] }) })
     const payload = await response.json().catch(() => null)
-    if (!response.ok) { setError(payload?.error ?? t('persona.saveFailed')); return }
+    if (!response.ok) { setError(personaFieldsSaveError(payload, lang, t('persona.saveFailed'))); return }
     setDraft(null); setError(''); setDiscoveryRefreshKey(value => value + 1); await load()
   }
 
@@ -97,7 +98,7 @@ export function PersonaPanel({ isDefault, onEditResume, onUseAsProfile }: { isDe
       body: JSON.stringify({ fields: extractedFields }),
     })
     const payload = await response.json().catch(() => null)
-    if (!response.ok) { setError(payload?.error ?? t('persona.saveFailed')); return }
+    if (!response.ok) { setError(personaFieldsSaveError(payload, lang, t('persona.saveFailed'))); return }
     setExtractedFields([]); setPasteText(''); setPasteOpen(false); setDiscoveryRefreshKey(value => value + 1); await load()
   }
 
@@ -148,6 +149,14 @@ export function PersonaPanel({ isDefault, onEditResume, onUseAsProfile }: { isDe
     {!loading && (profile?.applicationAnswers.length ?? 0) === 0 && !draft && <div style={{ color: 'var(--text-muted)', fontSize: 12, lineHeight: 1.5, padding: '10px 0' }}>{t('persona.emptyAnswers')}</div>}
     {error && <div role="alert" style={{ color: '#b42318', fontSize: 11, marginTop: 10 }}>{error}</div>}
   </div>
+}
+
+export function personaFieldsSaveError(payload: unknown, lang: Lang, fallback: string): string {
+  if (typeof payload !== 'object' || payload === null || !('error' in payload)) return fallback
+  if (payload.error === 'objective_planning_capacity_exceeded') {
+    return personaObjectivePlanningMessage(lang, 'capacityExceeded')
+  }
+  return typeof payload.error === 'string' ? payload.error : fallback
 }
 
 function PanelTitle({ title }: { title: string }) { return <div style={{ fontSize: 10, color: 'var(--text-muted)', fontWeight: 700, letterSpacing: '.06em', textTransform: 'uppercase', margin: '10px 0 6px' }}>{title}</div> }

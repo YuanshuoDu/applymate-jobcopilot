@@ -27,6 +27,7 @@ export async function PUT(req: NextRequest) {
   })
   if (result.kind === 'not_found') return err('persona_fact_not_found', 404)
   if (result.kind === 'stale') return err('persona_fact_stale', 409)
+  if (result.kind === 'capacity_exceeded') return err('objective_planning_capacity_exceeded', 409)
   const response = ok({ fact: result.fact })
   response.headers.set('Cache-Control', 'private, no-store')
   return response
