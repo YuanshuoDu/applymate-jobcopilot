@@ -75,7 +75,9 @@ export async function POST(req: NextRequest) {
   try {
     confirmedFacts = await confirmPersonaFacts(auth.userId, incoming)
   } catch (error) {
-    if (isObjectivePlanningCapacityError(error)) return err('objective_planning_capacity_exceeded', 409)
+    const status = objectivePlanningCapacityErrorStatus(error)
+    if (status === 409) return err('objective_planning_capacity_exceeded', status)
+    if (status === 503) return err('objective_planning_capacity_unavailable', status)
     throw error
   }
   await db.user.update({
@@ -122,7 +124,11 @@ function privateOk<T>(data: T) {
   return response
 }
 
-function isObjectivePlanningCapacityError(error: unknown): boolean {
-  return typeof error === 'object' && error !== null && 'code' in error &&
-    error.code === 'objective_planning_capacity_exceeded' && 'status' in error && error.status === 409
+function objectivePlanningCapacityErrorStatus(error: unknown): 409 | 503 | null {
+  if (typeof error !== 'object' || error === null) return null
+  const code = Object.getOwnPropertyDescriptor(error, 'code')?.value
+  const status = Object.getOwnPropertyDescriptor(error, 'status')?.value
+  if (code === 'objective_planning_capacity_exceeded' && status === 409) return 409
+  if (code === 'objective_planning_capacity_unavailable' && status === 503) return 503
+  return null
 }

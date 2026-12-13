@@ -2,6 +2,7 @@ import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import type { ObjectivePlanningPersonaFact } from './persona-objective-planning-controls'
+import { personaObjectivePlanningMessage } from '@/lib/persona-objective-planning-messages'
 
 vi.mock('@/lib/i18n', () => ({ useI18n: () => ({ lang: 'en', t: (key: string) => key }) }))
 
@@ -78,6 +79,18 @@ describe('objective planning consent controls', () => {
     expect(fact.allowedUses).toEqual(['discovery'])
     const unchanged = renderToStaticMarkup(<ObjectivePlanningFactRow fact={fact} lang="en" busy={false} onChange={vi.fn()} />)
     expect(unchanged).not.toContain('checked=""')
+  })
+
+  it('treats a 503 as a generic failure and preserves the current consent state', async () => {
+    const refresh = vi.fn<() => Promise<void>>()
+    const unavailable = vi.fn<typeof fetch>().mockResolvedValue(
+      Response.json({ error: 'objective_planning_capacity_unavailable' }, { status: 503 }),
+    )
+    expect(await requestObjectivePlanningConsentChange(fact, true, refresh, unavailable)).toEqual({ kind: 'failed' })
+    expect(unavailable).toHaveBeenCalledOnce()
+    expect(refresh).not.toHaveBeenCalled()
+    expect(fact.allowedUses).toEqual(['discovery'])
+    expect(personaObjectivePlanningMessage('en', 'saveFailed')).toBeTruthy()
   })
 
   it('does not report success for a malformed or mismatched response and fences stale reads', async () => {

@@ -35,6 +35,8 @@ describe('PersonaPanel discovery consent', () => {
   it.each<Lang>(['en', 'de', 'fr', 'es', 'nl', 'zh'])('maps Objective capacity errors to a localized recovery action in %s', lang => {
     expect(personaFieldsSaveError({ error: 'objective_planning_capacity_exceeded' }, lang, 'save failed'))
       .toBe(personaObjectivePlanningMessage(lang, 'capacityExceeded'))
+    expect(personaFieldsSaveError({ error: 'objective_planning_capacity_unavailable' }, lang, 'save failed'))
+      .toBe('save failed')
     expect(personaFieldsSaveError({ error: 'other_error' }, lang, 'save failed')).toBe('other_error')
     expect(personaFieldsSaveError(null, lang, 'save failed')).toBe('save failed')
   })

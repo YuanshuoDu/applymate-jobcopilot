@@ -156,6 +156,7 @@ export function personaFieldsSaveError(payload: unknown, lang: Lang, fallback: s
   if (payload.error === 'objective_planning_capacity_exceeded') {
     return personaObjectivePlanningMessage(lang, 'capacityExceeded')
   }
+  if (payload.error === 'objective_planning_capacity_unavailable') return fallback
   return typeof payload.error === 'string' ? payload.error : fallback
 }
 

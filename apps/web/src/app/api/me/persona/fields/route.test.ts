@@ -77,6 +77,20 @@ describe('POST /api/me/persona/fields', () => {
     expect(mocks.update).not.toHaveBeenCalled()
   })
 
+  it('maps capacity-unavailable to a generic 503 without leaking the internal error', async () => {
+    mocks.confirm.mockRejectedValueOnce(Object.assign(new Error('database details must stay private'), {
+      code: 'objective_planning_capacity_unavailable', status: 503,
+    }))
+    const { POST } = await import('./route')
+    const response = await POST(new Request('http://localhost/api/me/persona/fields', {
+      method: 'POST', body: JSON.stringify({ fields: [{ key: 'notice_period', label: 'Notice period', value: 'One month', category: 'work' }] }),
+    }) as never)
+
+    expect(response.status).toBe(503)
+    await expect(response.json()).resolves.toEqual({ error: 'objective_planning_capacity_unavailable' })
+    expect(mocks.update).not.toHaveBeenCalled()
+  })
+
   it('rethrows non-capacity confirmation errors before the legacy Persona update', async () => {
     mocks.confirm.mockRejectedValueOnce(new Error('database unavailable'))
     const { POST } = await import('./route')

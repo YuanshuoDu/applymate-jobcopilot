@@ -67,6 +67,29 @@ describe('/api/me/persona/objective-planning', () => {
     expect(mocks.set).toHaveBeenCalledWith('owner-1', consent)
   })
 
+  it('maps capacity-unavailable to a generic 503 without leaking the internal error', async () => {
+    mocks.set.mockRejectedValueOnce(Object.assign(new Error('database details must stay private'), {
+      code: 'objective_planning_capacity_unavailable', status: 503,
+    }))
+    const { PUT } = await import('./route')
+    const response = await PUT(new Request('http://localhost/api/me/persona/objective-planning', {
+      method: 'PUT', body: JSON.stringify(consent),
+    }) as never)
+
+    expect(response.status).toBe(503)
+    await expect(response.json()).resolves.toEqual({ error: 'objective_planning_capacity_unavailable' })
+    expect(mocks.set).toHaveBeenCalledWith('owner-1', consent)
+  })
+
+  it('does not translate unrelated failures into capacity responses', async () => {
+    const failure = new Error('database unavailable')
+    mocks.set.mockRejectedValueOnce(failure)
+    const { PUT } = await import('./route')
+    await expect(PUT(new Request('http://localhost/api/me/persona/objective-planning', {
+      method: 'PUT', body: JSON.stringify(consent),
+    }) as never)).rejects.toBe(failure)
+  })
+
   it('hides missing and foreign-owned facts behind the same 404', async () => {
     mocks.set.mockResolvedValue({ kind: 'not_found' })
     const { PUT } = await import('./route')
