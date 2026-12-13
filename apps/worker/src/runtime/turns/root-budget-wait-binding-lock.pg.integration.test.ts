@@ -4,6 +4,8 @@ import { Pool, type PoolClient } from "pg"
 import type { RepositoryJsonValue } from "@jobcopilot/agent-protocol"
 import type { ModelAdapter, ModelCapabilityProfile } from "@jobcopilot/agent-model"
 import { executionOwnerFence, type TurnExecutionOwnerFence } from "../execution-owner.js"
+import { createPgContextOwnerFence, StepContextBuilder, type StepContext } from "../context/step-context-builder.js"
+import { createPgInputClaimStore } from "../context/input-claim-store.js"
 import { defaultSubagentPolicy, type PgSubagentPool, type SubagentPolicy } from "../subagents/types.js"
 import { PgSubagentTaskStore } from "../subagents/pg-store.js"
 import { createPgRootTaskStore } from "../subagents/root-task-store.js"
@@ -15,9 +17,13 @@ import { resolveRootBudgetWait } from "../subagents/root-budget-wait-resolver.js
 import { createPgTaskGraphCommandPort } from "../subagents/pg-task-graph-command-port.js"
 import { TASK_GRAPH_TEMPLATES } from "../subagents/task-graph-template-definitions.js"
 import { taskGraphProposalKey } from "../subagents/task-graph-receipt-keys.js"
+import { buildCognitiveAgendaStepReceipt } from "./cognitive-agenda-progress-delta.js"
+import { buildCognitiveActionAgenda } from "./cognitive-action-agenda.js"
+import { COGNITIVE_AGENDA_EVENT_TYPE, cognitiveAgendaReceiptIdempotencyKey } from "./cognitive-agenda-receipt.js"
+import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION } from "../planning/task-graph-verification-contract.js"
 import { ROOT_CHILD_STEP_BUDGET_ENABLED_ENV } from "./turn-engine-root-step-reservations.js"
-import type { StepContext } from "../context/step-context-builder.js"
 import { buildModelRequest } from "./turn-engine-messages.js"
+import { toRepositoryJson } from "./turn-engine-types.js"
 import { claimTurnLease, type TurnLease } from "./lease.js"
 import { createPgTurnEngineStore } from "./turn-engine-store.js"
 import { readRootContinuationLedger } from "./turn-engine-root-continuation-ledger.js"
@@ -387,22 +393,39 @@ async function seedDurableFixture(database: Pool): Promise<DurableFixture> {
     const initialLease = await claimTurnLease(database, { turnId, sessionId, ownerId: `root-wait-ledger-initial-${suffix}` })
     const roots = createPgRootTaskStore(database as unknown as PgSubagentPool)
     const root = await roots.ensure({ lease: initialLease, goal: "Exercise a production Root Wait binding",
-      allowedActions: ["agent.plan", "jobs.search"], modelProfileSnapshot: MODEL_SNAPSHOT,
+      allowedActions: ["agent.plan", ...TASK_GRAPH_TEMPLATES.scout.allowedActions], modelProfileSnapshot: MODEL_SNAPSHOT,
       toolPolicySnapshot: {}, budgetSnapshot: BUDGET_SNAPSHOT })
     if (root.id !== rootTaskId) throw new Error("Root Wait fixture did not create its exact Root task")
     const owner = turnOwner(root.id, initialLease), store = createPgTurnEngineStore(database)
     const started = await store.startStep({ owner, stepId: rootStepId, ordinal: 0, attempt: 1,
       inputThroughSequence: 0n, consumedInputIds: [], modelProfileSnapshot: MODEL_SNAPSHOT, now: new Date() })
-    await store.appendEvent({ owner, id: `turn:${turnId}:event:step-started:${rootStepId}`, itemId: null,
+    const stepStarted = await store.appendEvent({ owner, id: `turn:${turnId}:event:step-started:${rootStepId}`, itemId: null,
       type: "step.started", correlationId: rootStepId, causationId: null,
       idempotencyKey: `turn:${turnId}:event:step-started:${rootStepId}`,
       payload: { stepId: rootStepId, ordinal: started.ordinal, taskId: rootTaskId } })
+    const planContext = await new StepContextBuilder(createPgInputClaimStore(database, { userId }), createPgContextOwnerFence(database)).build({
+      scope: { userId }, sessionId, turnId, stepId: rootStepId, taskId: rootTaskId,
+      snapshot: { system: [], profile: [], goal: { id: turnId, content: { goal: "Exercise a production Root Wait binding" } },
+        steerHistory: [], businessRefs: [], toolObservations: [], taskGraphRevision: 0 },
+      lease: { ownerId: initialLease.ownerId, leaseVersion: initialLease.leaseVersion, now: new Date() },
+    })
+    const agenda = buildCognitiveActionAgenda(planContext)
+    const agendaReceipt = buildCognitiveAgendaStepReceipt({ scope: { sessionId, turnId, taskId: rootTaskId, stepId: rootStepId },
+      rootTaskId, context: planContext, agenda, inputThroughSequence: planContext.inputThroughSequence, consumedInputIds: planContext.consumedInputIds })
+    const agendaKey = cognitiveAgendaReceiptIdempotencyKey(rootStepId)
+    if (!agendaReceipt || !agendaKey) throw new Error("Root Wait fixture could not build the canonical agenda receipt")
+    const agendaEventKey = `turn:${turnId}:event:${agendaKey}`
+    await store.appendEvent({ owner, id: agendaEventKey, itemId: null, type: COGNITIVE_AGENDA_EVENT_TYPE,
+      correlationId: rootStepId, causationId: stepStarted.id,
+      idempotencyKey: agendaEventKey, payload: toRepositoryJson(agendaReceipt) })
     const plan = await createPgTaskGraphCommandPort(database as unknown as PgSubagentPool).appendAndSchedule({
       scope: { userId, sessionId, turnId, rootTaskId, parentTaskId: rootTaskId, stepId: rootStepId,
         turnLeaseOwner: initialLease.ownerId, turnLeaseVersion: initialLease.leaseVersion,
         parentLeaseOwner: initialLease.ownerId, parentAttemptCount: 1 },
       proposal: { expectedRevision: 0, nodes: [{ key: "wait-target", templateId: "scout",
-        goal: "Create one exact durable wait target", successCriteria: ["Keep the TaskGraph receipt durable"], dependsOn: [] }] },
+        goal: "Create one exact durable wait target", successCriteria: ["Keep the TaskGraph receipt durable"], dependsOn: [],
+        verification: { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "scout" as const,
+          criteria: [{ id: "candidate-count", check: { kind: "candidate_count_gte" as const, minimum: 1 } }] } }] },
       templates: TASK_GRAPH_TEMPLATES,
     })
     expect(plan.status).toBe("accepted")
