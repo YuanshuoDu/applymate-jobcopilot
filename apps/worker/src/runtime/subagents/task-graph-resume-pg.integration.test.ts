@@ -21856,6 +21856,37 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         [taskId, value.sessionId, value.turnId, rootTaskId, value.userId])
       return result.rows[0]
     }
+    const readSearchCount = async (taskId: string) => {
+      const result = await pool!.query<{ calls: number; results: number; attemptCount: number; status: string }>(`
+        SELECT task."attemptCount", task."status",
+          (SELECT COUNT(DISTINCT call."id")::int FROM "agent_items" AS call
+           WHERE call."sessionId" = task."sessionId" AND call."turnId" = task."turnId"
+             AND call."taskId" = task."id" AND call."type" = 'tool_call'
+             AND call."content"->>'toolName' = 'jobs.search') AS "calls",
+          (SELECT COUNT(DISTINCT result."id")::int FROM "agent_items" AS call
+           JOIN "agent_steps" AS step ON step."id" = call."stepId" AND step."sessionId" = call."sessionId"
+             AND step."turnId" = call."turnId" AND step."taskId" = call."taskId"
+           JOIN "agent_items" AS result ON result."sessionId" = call."sessionId"
+             AND result."turnId" = call."turnId" AND result."taskId" = call."taskId"
+             AND result."stepId" = call."stepId" AND result."type" = 'tool_result'
+             AND result."content"->>'toolCallId' = call."content"->>'toolCallId'
+             AND result."status" = 'completed'
+           WHERE call."sessionId" = task."sessionId" AND call."turnId" = task."turnId"
+             AND call."taskId" = task."id" AND call."type" = 'tool_call'
+             AND call."content"->>'toolName' = 'jobs.search' AND call."status" = 'completed') AS "results"
+        FROM "sub_agent_tasks" AS task
+        JOIN "sub_agent_tasks" AS root ON root."id" = task."rootTaskId"
+          AND root."id" = $4
+          AND root."sessionId" = task."sessionId" AND root."turnId" = task."turnId"
+          AND root."rootTaskId" = root."id" AND root."parentTaskId" IS NULL
+        JOIN "agent_sessions" AS session ON session."id" = task."sessionId" AND session."userId" = $5
+        JOIN "agent_turns" AS turn ON turn."id" = task."turnId" AND turn."sessionId" = task."sessionId"
+          AND turn."userId" = $5 AND turn."rootTaskId" = root."id"
+        WHERE task."id" = $1 AND task."sessionId" = $2 AND task."turnId" = $3
+          AND task."rootTaskId" = root."id" AND task."parentTaskId" = root."id" AND task."role" = 'scout'
+        LIMIT 2`, [taskId, value.sessionId, value.turnId, rootTaskId, value.userId])
+      return result.rows.length === 1 ? result.rows[0] : null
+    }
     const readDublinDispatch = () => pool!.query<{ payload: unknown; attemptCount: unknown; publishedAt: Date | null }>(
       `SELECT dispatch."payload", dispatch."attemptCount", dispatch."publishedAt"
        FROM "agent_outbox" AS dispatch
