@@ -1,4 +1,6 @@
 import { parseTaskGraphSnapshot, type TaskGraphSnapshot } from '@jobcopilot/agent-protocol'
+import { WORKBENCH_TASK_GRAPH_READ_OPTIONS } from '@/lib/task-graph-workbench-snapshot'
+import { projectFinalAnswerContent } from './final-answer-evidence-projection'
 import { parseObjectiveTailorFinalOutcomesFromContent } from './objective-tailor-final-content'
 import { parseObjectiveTailorProgressSnapshot } from './objective-tailor-progress-snapshot'
 
@@ -17,7 +19,7 @@ export function readFinalTaskGraphSourceSnapshot(
   const inspected = inspectGraph(graphContent)
   if (!inspected) return null
   if (!inspected.marked) {
-    const snapshot = parseTaskGraphSnapshot(graphContent)
+    const snapshot = parseTaskGraphSnapshot(graphContent, WORKBENCH_TASK_GRAPH_READ_OPTIONS)
     return snapshot && snapshot.nodes.length >= 1 && snapshot.nodes.length <= MAX_ORDINARY_TASK_GRAPH_NODES
       ? { kind: 'ordinary', snapshot, graph: graphContent } : null
   }
@@ -27,13 +29,25 @@ export function readFinalTaskGraphSourceSnapshot(
   if (!progress || !sidecar || sidecar.slots.length !== progress.marker.slots.length
     || !matchesParsedSidecarRevision(sidecar, ownedGraphRevision)) return null
   const graph = sourcePrefix(inspected.value, progress.marker.sourceNodeCount)
-  const snapshot = graph && parseTaskGraphSnapshot(graph)
+  const snapshot = graph && parseTaskGraphSnapshot(graph, WORKBENCH_TASK_GRAPH_READ_OPTIONS)
   if (!snapshot || snapshot.nodes.length !== progress.marker.sourceNodeCount
     || snapshot.nodes.some((node, index) => {
       const expected = progress.nodes[index]
       return !expected || node.key !== expected.key || node.taskId !== expected.taskId || node.templateId !== expected.templateId
     })) return null
   return { kind: 'objective-tailor', snapshot, graph }
+}
+
+export function hasCanonicalFinalAnswerContent(value: unknown): boolean {
+  const content = finalContentRecord(value)
+  return !!content && projectFinalAnswerContent({ text: ownDataValue(content, 'text'), final: ownDataValue(content, 'final') }) !== null
+}
+
+export function hasCanonicalObjectiveFinalAnswerContent(value: unknown): boolean {
+  const content = finalContentRecord(value)
+  const final = content && finalContentRecord(ownDataValue(content, 'final'))
+  return !!final && ownDataValue(final, 'schemaVersion') === 'agent-harness.v2.final'
+    && hasCanonicalFinalAnswerContent(value)
 }
 
 function matchesParsedSidecarRevision(sidecar: unknown, ownedGraphRevision: unknown): boolean {
@@ -95,4 +109,19 @@ function ownValue(value: object, key: PropertyKey): { ok: true; value: unknown }
     return descriptor?.enumerable && Object.hasOwn(descriptor, 'value')
       ? { ok: true, value: descriptor.value } : { ok: false }
   } catch { return { ok: false } }
+}
+
+function finalContentRecord(value: unknown): Record<string, unknown> | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+  try {
+    const prototype = Object.getPrototypeOf(value)
+    return prototype === Object.prototype || prototype === null ? value as Record<string, unknown> : null
+  } catch { return null }
+}
+
+function ownDataValue(value: Record<string, unknown>, key: string): unknown {
+  try {
+    const descriptor = Object.getOwnPropertyDescriptor(value, key)
+    return descriptor && Object.hasOwn(descriptor, 'value') ? descriptor.value : undefined
+  } catch { return undefined }
 }

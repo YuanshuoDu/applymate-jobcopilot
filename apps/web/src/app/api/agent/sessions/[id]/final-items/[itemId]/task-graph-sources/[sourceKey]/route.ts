@@ -8,10 +8,10 @@ import {
   canonicalTaskGraphItemId,
   isCanonicalTaskGraphSourceManifest,
   projectFinalTaskGraphSourceDetail,
+  readFinalTaskGraphSourceSnapshotForWorkbench,
 } from '@/lib/agent/session/final-task-graph-source-detail'
 import { parseFinalTaskGraphSourceManifest } from '@/lib/agent/session/final-task-graph-source-manifest'
 import { finalTaskGraphSourceArtifactCandidate, verifiedFinalTaskGraphSourceArtifactRef } from '@/lib/agent/session/final-task-graph-source-artifact'
-import { readFinalTaskGraphSourceSnapshot } from '@/lib/agent/session/objective-tailor-final-source-graph'
 
 export const dynamic = 'force-dynamic'
 
@@ -65,7 +65,7 @@ async function resolveSource(userId: string, sessionId: string, finalItemId: str
   }) as unknown[]
   if (graphRows.length !== 1) return unavailable()
   const graph = record(graphRows[0])
-  const sourceGraph = graph ? readFinalTaskGraphSourceSnapshot(graph.content, finalItem.content, graph.revision) : null
+  const sourceGraph = graph ? readFinalTaskGraphSourceSnapshotForWorkbench(graph.content, finalItem.content, graph.revision) : null
   const snapshot = sourceGraph?.snapshot
   if (!snapshot || snapshot.nodes.length < 1) return unavailable()
   const taskIds = [turn.rootTaskId, ...snapshot.nodes.map(node => node.taskId)]

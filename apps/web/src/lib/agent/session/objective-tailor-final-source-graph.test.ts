@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { parseTaskGraphSnapshot } from '@jobcopilot/agent-protocol'
-import { readFinalTaskGraphSourceSnapshot } from './objective-tailor-final-source-graph'
+import { hasCanonicalFinalAnswerContent, hasCanonicalObjectiveFinalAnswerContent,
+  readFinalTaskGraphSourceSnapshot } from './objective-tailor-final-source-graph'
 
 const graphSchema = 'agent-harness.v2.task-graph'
 const markerSchema = 'agent-harness.v2.objective-tailor-graph.v1'
@@ -70,6 +71,41 @@ describe('readFinalTaskGraphSourceSnapshot', () => {
     expect(result?.snapshot.nodes).toHaveLength(1)
     expect(readFinalTaskGraphSourceSnapshot(ordinaryGraph(0), {})).toBeNull()
     expect(readFinalTaskGraphSourceSnapshot(ordinaryGraph(12), {})).toBeNull()
+  })
+
+  it('uses the Workbench location verifier for ordinary and certified source graphs', () => {
+    const locationVerification = { schemaVersion: 'agent-harness.v2.task-graph-verification.v2', role: 'scout',
+      criteria: [{ id: 'candidate-location', check: { kind: 'candidate_location_in', locations: ['dublin'] } }] }
+    const ordinary = ordinaryGraph()
+    const ordinaryWithLocation = { ...ordinary, nodes: [
+      { ...ordinary.nodes[0]!, verificationDisposition: 'typed', verification: locationVerification }, ...ordinary.nodes.slice(1),
+    ] }
+    expect(parseTaskGraphSnapshot(ordinaryWithLocation)).toBeNull()
+    expect(readFinalTaskGraphSourceSnapshot(ordinaryWithLocation, {})?.kind).toBe('ordinary')
+
+    const { graph, finalContent } = wave()
+    const graphWithLocation = { ...graph, nodes: [
+      { ...graph.nodes[0]!, verificationDisposition: 'typed', verification: locationVerification }, ...graph.nodes.slice(1),
+    ] }
+    expect(readFinalTaskGraphSourceSnapshot(graphWithLocation, finalContent, 4)?.kind).toBe('objective-tailor')
+    const noncanonicalVerification = { ...locationVerification, criteria: [
+      { id: 'candidate-location', check: { kind: 'candidate_location_in', locations: ['Dublin'] } },
+    ] }
+    const graphWithNoncanonicalLocation = { ...graph, nodes: [
+      { ...graph.nodes[0]!, verificationDisposition: 'typed', verification: noncanonicalVerification }, ...graph.nodes.slice(1),
+    ] }
+    expect(readFinalTaskGraphSourceSnapshot(graphWithNoncanonicalLocation, finalContent, 4)).toBeNull()
+  })
+
+  it('requires canonical final-answer evidence when reading Objective Tailor source graphs', () => {
+    const { graph, finalContent } = wave()
+    const canonicalFinal = { text: 'Verified final answer', final: {
+      schemaVersion: 'agent-harness.v2.final', response: 'Verified final answer',
+    } }
+    expect(hasCanonicalFinalAnswerContent(canonicalFinal)).toBe(true)
+    expect(hasCanonicalObjectiveFinalAnswerContent(canonicalFinal)).toBe(true)
+    expect(hasCanonicalObjectiveFinalAnswerContent({ ...canonicalFinal, final: { response: canonicalFinal.text } })).toBe(false)
+    expect(readFinalTaskGraphSourceSnapshot(graph, finalContent, 4)?.kind).toBe('objective-tailor')
   })
 
   it('projects the exact typed source prefix from a real 27-node marked Wave', () => {
