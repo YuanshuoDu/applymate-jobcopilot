@@ -202,6 +202,7 @@ async function reconcileClaimedTerminalSubmitWithObservation(
       return terminalOutcomeDurable
     }
     const terminalRead = await observedTerminalJob(queue, intent)
+    if (terminalRead.kind === "mismatch") return false
     const terminal = terminalRead.kind === "observed" ? terminalRead.observation : undefined
     if (terminal && observed && !sameSubmitTerminalObservation(terminal, observed)) return false
     const observation = terminal ?? observed

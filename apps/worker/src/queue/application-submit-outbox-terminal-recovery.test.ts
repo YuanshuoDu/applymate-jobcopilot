@@ -26,6 +26,7 @@ let terminalProofRows: Array<{ data: unknown }> = []
 let failTerminalProofInsert = false
 let taskState = { status: "filling", checkpoint: "browser_active" as string | null }
 let successState = false
+let acceptedRecoveryCallbacks = 0
 
 function makeJob(state: string, options: { id?: string; data?: unknown; attemptsMade?: number; attempts?: number } = {}) {
   return {
@@ -60,6 +61,7 @@ beforeEach(() => {
   failTerminalProofInsert = false
   taskState = { status: "filling", checkpoint: "browser_active" }
   successState = false
+  acceptedRecoveryCallbacks = 0
   mockProofQuery.mockReset().mockImplementation(async (sql: unknown, values?: unknown[]) => {
     const query = String(sql)
     if (query.includes('FROM "application_tasks"')) return { rows: [{ id: intent.applicationTaskId, workerTaskId: intent.workerTaskId, ...taskState }], rowCount: 1 }
@@ -84,7 +86,11 @@ beforeEach(() => {
   _identity: unknown,
   _workerTaskId: string,
   isCurrentTerminalDelivery?: (client: unknown) => Promise<boolean>,
-) => isCurrentTerminalDelivery ? isCurrentTerminalDelivery({ query: mockProofQuery }) : true)
+) => {
+  const accepted = isCurrentTerminalDelivery ? await isCurrentTerminalDelivery({ query: mockProofQuery }) : true
+  if (accepted) acceptedRecoveryCallbacks += 1
+  return accepted
+})
 })
 
 describe("claimed submit terminal recovery", () => {
@@ -246,6 +252,44 @@ describe("claimed submit terminal recovery", () => {
     await expect(reconcileClaimedTerminalSubmit({} as Pool, queue, intent)).resolves.toBe("unchanged")
     expect(terminalProofRows).toHaveLength(0)
     expect(job.remove).not.toHaveBeenCalled()
+  })
+
+  it("rejects callback evidence when the active claim rereads a different queue payload", async () => {
+    taskState = { status: "filling", checkpoint: "browser_active" }
+    const job = makeJob("completed")
+    const replacement = makeJob("completed", { data: { ...intent.submitPayload, applyUrl: "https://other.example/apply" } })
+    const { queue } = makeQueue({ job })
+    vi.spyOn(queue, "getJob").mockResolvedValueOnce(job as never).mockResolvedValueOnce(job as never)
+      .mockResolvedValue(replacement as never)
+
+    await reconcileTerminalSubmitJob({} as Pool, queue, job as never, "completed")
+
+    expect(queue.getJob).toHaveBeenCalledTimes(3)
+    expect(terminalProofRows).toHaveLength(0)
+    expect(acceptedRecoveryCallbacks).toBe(0)
+    expect(mockProofQuery.mock.calls.some(([sql]) => String(sql).includes('INSERT INTO "application_task_events"'))).toBe(false)
+    expect(job.remove).not.toHaveBeenCalled()
+    expect(queue.add).not.toHaveBeenCalled()
+  })
+
+  it("does not consume an uncertain task's stored proof after a mismatched queue reread", async () => {
+    taskState = { status: "waiting_for_user", checkpoint: "submission_uncertain" }
+    terminalProofRows = [{ data: { ...identity, approvalId: identity.receiptId, workerTaskId: intent.workerTaskId,
+      terminalState: "completed", attemptsMade: 3, attempts: 3 } }]
+    const job = makeJob("completed")
+    const replacement = makeJob("completed", { data: { ...intent.submitPayload, applyUrl: "https://other.example/apply" } })
+    const { queue } = makeQueue({ job })
+    vi.spyOn(queue, "getJob").mockResolvedValueOnce(job as never).mockResolvedValueOnce(job as never)
+      .mockResolvedValue(replacement as never)
+
+    await expect(reconcileClaimedTerminalSubmit({} as Pool, queue, intent)).resolves.toBe("unchanged")
+
+    expect(queue.getJob).toHaveBeenCalledTimes(3)
+    expect(terminalProofRows).toHaveLength(1)
+    expect(acceptedRecoveryCallbacks).toBe(0)
+    expect(mockProofQuery.mock.calls.some(([sql]) => String(sql).includes('FROM "application_task_events"'))).toBe(false)
+    expect(job.remove).not.toHaveBeenCalled()
+    expect(queue.add).not.toHaveBeenCalled()
   })
 
   it("persists only a final failed callback as terminal evidence", async () => {
