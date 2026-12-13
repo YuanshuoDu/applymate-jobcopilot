@@ -11,7 +11,7 @@ function observedRow(index: number) {
   return {
     id: `event-${String(index).padStart(3, '0')}`,
     createdAt: '2026-10-28 11:00:00.000', date: group.date, provider: group.provider, model: group.model,
-    inputTokens: 1, outputTokens: 0, estimatedCostUsd: 0, usageObservationSchemaVersion: version,
+    inputTokens: 1, outputTokens: 0, estimatedCostUsd: 99.5, usageObservationSchemaVersion: version,
     usageObservation: { schemaVersion: version, inputTokens: { kind: 'known', value: 1 },
       outputTokens: { kind: 'unknown', reason: 'provider_omitted' }, cost: { kind: 'unknown', reason: 'provider_omitted' } },
     usageObservationIsSqlNull: false,
@@ -33,7 +33,8 @@ describe('owner usage observation keyset reader', () => {
     const result = await readPersonalUsageObservationGroups(mock.client, 'owner-1', from, to, [group])
     const aggregate = result.get(JSON.stringify([group.date, group.provider, group.model]))
     expect(aggregate).toMatchObject({ calls: 251, inputTokens: { knownTotal: 251, unknownCount: 0 },
-      outputTokens: { knownTotal: 0, unknownCount: 251 }, totalTokens: { knownTotal: 0, unknownCount: 251 } })
+      outputTokens: { knownTotal: 0, unknownCount: 251 }, totalTokens: { knownTotal: 0, unknownCount: 251 },
+      cost: { knownTotal: 0, unknownCount: 251 } })
     expect(mock.statements).toHaveLength(2)
     expect(mock.statements[0].text).toContain('usage_observation IS NULL AS "usageObservationIsSqlNull"')
     expect(mock.statements[0].text).toContain('WHERE user_id = $1')
@@ -43,6 +44,27 @@ describe('owner usage observation keyset reader', () => {
     expect(mock.statements[1].text).toContain('(created_at, id COLLATE "C") >')
     expect(mock.statements[1].values).toContain('event-249')
     expect(mock.statements.every(statement => statement.values.includes('owner-1'))).toBe(true)
+  })
+
+  it('merges finite fractional observation costs without using numeric placeholders', async () => {
+    const base = observedRow(0)
+    const fractional = { ...base, usageObservation: { ...base.usageObservation,
+      cost: { kind: 'known', value: 0.25, source: 'adapter_estimate' } } }
+    const partial = { ...observedRow(1), estimatedCostUsd: 0.75 }
+    const result = await readPersonalUsageObservationGroups(mockReader([[fractional, partial], []]).client, 'owner-1', from, to,
+      [{ ...group, expectedRows: 2 }])
+    expect(result.get(JSON.stringify([group.date, group.provider, group.model]))?.cost)
+      .toEqual({ knownTotal: 0.25, unknownCount: 1 })
+  })
+
+  it('rejects fractional cost overflow across keyset pages', async () => {
+    const base = observedRow(0)
+    const maxCost = { ...base, usageObservation: { ...base.usageObservation,
+      cost: { kind: 'known', value: Number.MAX_VALUE, source: 'adapter_estimate' } } }
+    const nextMaxCost = { ...maxCost, id: 'event-250', createdAt: '2026-10-28 11:00:01.000' }
+    const firstPage = [maxCost, ...Array.from({ length: 249 }, (_, index) => observedRow(index + 1))]
+    await expect(readPersonalUsageObservationGroups(mockReader([firstPage, [nextMaxCost]]).client, 'owner-1', from, to,
+      [group])).rejects.toThrow('Invalid usage aggregate')
   })
 
   it('does not confuse JSON null with SQL NULL and fails page-count mismatches closed', async () => {

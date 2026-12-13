@@ -22,23 +22,31 @@ function emptyAggregate(): AiUsageAggregate {
   return { calls: 0, inputTokens: metric(), outputTokens: metric(), totalTokens: metric(), cost: metric() }
 }
 
-function add(left: number, right: number): number {
+function addCount(left: number, right: number): number {
   const value = left + right
   if (!Number.isSafeInteger(value) || value < 0) throw new Error('Invalid usage aggregate')
   return value
 }
 
-function mergeMetric(target: UsageMetricAggregate, value: UsageMetricAggregate): void {
-  target.knownTotal = add(target.knownTotal, value.knownTotal)
-  target.unknownCount = add(target.unknownCount, value.unknownCount)
+function addKnownTotal(left: number, right: number, integer: boolean): number {
+  const value = left + right
+  if (!Number.isFinite(value) || value < 0 || (integer && !Number.isSafeInteger(value))) {
+    throw new Error('Invalid usage aggregate')
+  }
+  return value
+}
+
+function mergeMetric(target: UsageMetricAggregate, value: UsageMetricAggregate, integer: boolean): void {
+  target.knownTotal = addKnownTotal(target.knownTotal, value.knownTotal, integer)
+  target.unknownCount = addCount(target.unknownCount, value.unknownCount)
 }
 
 function mergeAggregate(target: AiUsageAggregate, value: AiUsageAggregate): void {
-  target.calls = add(target.calls, value.calls)
-  mergeMetric(target.inputTokens, value.inputTokens)
-  mergeMetric(target.outputTokens, value.outputTokens)
-  mergeMetric(target.totalTokens, value.totalTokens)
-  mergeMetric(target.cost, value.cost)
+  target.calls = addCount(target.calls, value.calls)
+  mergeMetric(target.inputTokens, value.inputTokens, true)
+  mergeMetric(target.outputTokens, value.outputTokens, true)
+  mergeMetric(target.totalTokens, value.totalTokens, true)
+  mergeMetric(target.cost, value.cost, false)
 }
 
 function cursorAfter(left: UsageObservationCursor, right: UsageObservationCursor): boolean {
