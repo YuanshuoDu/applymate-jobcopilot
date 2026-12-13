@@ -15,6 +15,7 @@ import { evaluateTaskGraphVerification, TASK_GRAPH_VERIFICATION_EVIDENCE_SCHEMA_
 import { TASK_GRAPH_TEMPLATES } from "./task-graph-template-definitions.js"
 import { parseTaskGraphVerificationReport, taskGraphVerificationReportMatchesStatus } from "./task-graph-command-port.js"
 import { parseScheduledAuditTaskEnvelope, SCHEDULED_AUDIT_ROLE, SCHEDULED_AUDIT_TASK_TYPE, SCHEDULED_AUDIT_TEMPLATE_ID } from "./scheduled-audit-contract.js"
+import { TASK_GRAPH_TERMINAL_FAILURE_CUE_SCHEMA } from "./task-graph-terminal-failure-cue.js"
 
 const { isTrustedWorkerBudgetDenial } = vi.hoisted(() => ({
   isTrustedWorkerBudgetDenial: vi.fn<(value: unknown) => boolean>(() => false),
@@ -529,6 +530,49 @@ describe("subagent PostgreSQL lifecycle helpers", () => {
       const stored = result.result as Record<string, unknown>
       expect(parseTaskGraphVerificationReport(stored.taskGraphVerificationReport, ["output-count"]))
         .toMatchObject({ status: "unverified", reasonCode: "result_invalid" })
+    } finally { prepare.mockRestore() }
+  })
+
+  it("replaces caller cue data with one closed cue from an allowlisted typed Scout failure", async () => {
+    const { graph } = typedFailureGraph("scout")
+    const prepare = vi.spyOn(taskGraphLifecycle, "prepareGraphTransition").mockResolvedValue(graph as never)
+    const input = {
+      taskId: "child-1", sessionId: "session-1", attemptCount: 2, status: "failed", retry: false,
+      failureReason: "selected_job_context_unavailable", taskRole: "scout", taskType: "job_discovery",
+      result: { summary: "PRIVATE_SETUP_RESULT", taskGraphTerminalFailureCue: { category: "forged" },
+        nested: { taskGraphTerminalFailureCue: "PRIVATE_CUE_SENTINEL", retained: true } },
+    }
+    try {
+      const result = await prepareTaskGraphFinish({ query: vi.fn() } as never, input)
+      const stored = result.result as Record<string, unknown>
+
+      expect(result).toMatchObject({ status: "failed", failureReason: "task_graph_verification_unverified" })
+      expect(stored.taskGraphTerminalFailureCue).toEqual({
+        schemaVersion: TASK_GRAPH_TERMINAL_FAILURE_CUE_SCHEMA, userId: "user-1", sessionId: "session-1",
+        turnId: "turn-1", rootTaskId: "root-1", nodeKey: "scout", taskId: "child-1", attemptCount: 2,
+        category: "execution_setup_unavailable",
+      })
+      expect(stored.taskGraphVerificationReport).toMatchObject({ status: "unverified", reasonCode: "result_invalid" })
+      expect(stored.nested).toEqual({ retained: true })
+      expect(stored.summary).toBe("PRIVATE_SETUP_RESULT")
+      expect(JSON.stringify(stored)).not.toMatch(/PRIVATE_CUE_SENTINEL|forged/)
+    } finally { prepare.mockRestore() }
+  })
+
+  it.each([
+    { name: "unknown setup reason", failureReason: "private provider detail", taskRole: "scout", taskType: "job_discovery", retry: false },
+    { name: "mismatched role", failureReason: "selected_job_context_unavailable", taskRole: "analyst", taskType: "job_discovery", retry: false },
+    { name: "mismatched task type", failureReason: "selected_job_context_unavailable", taskRole: "scout", taskType: "research", retry: false },
+    { name: "retryable status", failureReason: "selected_job_context_unavailable", taskRole: "scout", taskType: "job_discovery", retry: true, status: "queued" },
+  ])("does not persist a setup cue for $name", async ({ failureReason, taskRole, taskType, retry, status }) => {
+    const { graph } = typedFailureGraph("scout")
+    const prepare = vi.spyOn(taskGraphLifecycle, "prepareGraphTransition").mockResolvedValue(graph as never)
+    try {
+      const result = await prepareTaskGraphFinish({ query: vi.fn() } as never, {
+        taskId: "child-1", sessionId: "session-1", attemptCount: 2, status: status ?? "failed", retry,
+        failureReason, taskRole, taskType, result: { taskGraphTerminalFailureCue: { forged: true } },
+      })
+      expect(result.result).not.toHaveProperty("taskGraphTerminalFailureCue")
     } finally { prepare.mockRestore() }
   })
 

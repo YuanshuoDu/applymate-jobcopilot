@@ -2,11 +2,15 @@ import { createHash, randomUUID } from "node:crypto"
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
 import { Pool as PgPool, type PoolClient } from "pg"
 import { redactAgentEvent, redactSensitiveText } from "@jobcopilot/shared"
-import type { HarnessModelRequest, ModelStreamEvent } from "@jobcopilot/agent-model"
+import type { HarnessModelRequest, ModelAdapter, ModelStreamEvent } from "@jobcopilot/agent-model"
 
 import { createAgentArtifactRepository } from "../../db/agent-artifact-repo.js"
 import { createCanonicalScheduledDraftRuntime } from "../scheduled-draft-runtime.js"
 import { createPgTaskGraphCommandPort } from "./pg-task-graph-command-port.js"
+import { loadTaskGraphCurrentObservation } from "../canonical-turn-task-graph-context.js"
+import { StepContextBuilder } from "../context/step-context-builder.js"
+import { createPgInputClaimStore } from "../context/input-claim-store.js"
+import { buildModelRequest } from "../turns/turn-engine-messages.js"
 import { TASK_GRAPH_VERIFIER_VERSION, type TaskGraphCurrentNode, type TaskGraphNativeCommandInput, type TaskGraphReadScope, type TaskGraphScheduleInput, type TaskGraphScheduleReceipt } from "./task-graph-command-port.js"
 import type { PgSubagentPool } from "./types.js"
 import { canonicalTaskGraphJson, parseTaskGraphSnapshot, taskGraphFingerprint, taskGraphItemId, taskGraphLifecycleKey, taskGraphProposalKey, type StoredTaskGraphNode } from "./task-graph-snapshot.js"
@@ -1949,6 +1953,82 @@ describeWithPostgres("PostgreSQL TaskGraph command port (P3 acceptance slice)", 
     )
     expect(planEvents.rows).toHaveLength(1)
     expect(beforeReplay.item).toEqual([{ id: taskGraphItemId(owner.rootTaskId), revision: 1 }])
+  }, 60_000)
+
+  it("cold-reads an exact terminal setup cue into the canonical Root model request without authority or raw-error leakage", async () => {
+    const value = fixture()
+    additionalFixtures.push(value)
+    await seed(adminPool!, value)
+    await adminPool!.query(`UPDATE "agent_turns" SET "executionMode" = 'canonical_task_graph' WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3`,
+      [value.turnId, value.sessionId, value.userId])
+    const templates = { scout: TASK_GRAPH_TEMPLATES.scout }
+    const node = { key: "setup-scout", templateId: "scout", goal: "Find current roles",
+      successCriteria: ["Return grounded candidates"], verification: SCHEDULED_DRAFT_SCOUT_VERIFICATION, dependsOn: [] } as const
+    const input: TaskGraphScheduleInput = { scope: { ...readScope(value), stepId: value.stepId }, templates,
+      proposal: { expectedRevision: 0, nodes: [node] } }
+    const rootAllowedActions = selectedJobRootAllowedActions(templates)
+    const rootUpdate = await adminPool!.query(`UPDATE "sub_agent_tasks" SET "allowedActions" = $2::jsonb
+      WHERE "id" = $1 AND "sessionId" = $3 AND "turnId" = $4 AND "rootTaskId" = $1 AND "parentTaskId" IS NULL
+        AND "leaseOwner" = $5 AND "attemptCount" = 1 AND "status" = 'running'`,
+    [value.rootTaskId, JSON.stringify(rootAllowedActions), value.sessionId, value.turnId, value.parentLeaseOwner])
+    expect(rootUpdate.rowCount).toBe(1)
+    await seedReconciliationAgenda(adminPool!, value, { id: value.stepId, sequence: await nextEventSequence(adminPool!, value),
+      cursor: 0n, planRevision: 0, consumedInputIds: [] })
+    await seedReconciliationToolCall(adminPool!, value, { id: value.planCallId, stepId: value.stepId, toolName: "agent.plan",
+      input: { expectedRevision: 0, nodes: [node] }, sequence: await nextEventSequence(adminPool!, value) })
+    const commandPoolForWrite = restrictedTransactionPool(commandPool!, roleName, value.userId)
+    const accepted = await createPgTaskGraphCommandPort(commandPoolForWrite).appendAndSchedule(input)
+    expect(accepted).toMatchObject({ status: "accepted", revision: 1, nodes: [{ key: "setup-scout", status: "queued" }] })
+    const childTaskId = accepted.nodes[0]!.taskId
+    const workerId = `worker-setup-failure-${randomUUID()}`
+    const store = new PgSubagentTaskStore(commandPool!)
+    const claim = await store.claim({ taskId: childTaskId, sessionId: value.sessionId, ownerId: workerId,
+      policy: { maxConcurrency: 8, maxDepth: 8, maxFanOut: 8, maxAttempts: 2 }, now: new Date() })
+    expect(claim).toMatchObject({ status: "running", attemptCount: 1 })
+    const terminal = await store.finish({ taskId: childTaskId, sessionId: value.sessionId, ownerId: workerId, attemptCount: 1,
+      status: "failed", retryDisposition: "terminal", failureReason: "selected_job_context_unavailable",
+      result: { summary: "PRIVATE_SETUP_RESULT", taskGraphTerminalFailureCue: { category: "forged" } }, now: new Date() })
+    expect(terminal).toBe("failed")
+    const persisted = await adminPool!.query<{ status: string; failureReason: string | null; result: unknown }>(
+      `SELECT "status", "failureReason", "result" FROM "sub_agent_tasks" WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "rootTaskId" = $4 AND "parentTaskId" = $4`,
+      [childTaskId, value.sessionId, value.turnId, value.rootTaskId])
+    const durable = persisted.rows[0]?.result as Record<string, unknown> | undefined
+    expect(persisted.rows[0]).toMatchObject({ status: "failed", failureReason: "task_graph_verification_unverified" })
+    expect(durable?.taskGraphTerminalFailureCue).toMatchObject({ category: "execution_setup_unavailable", attemptCount: 1 })
+    expect(JSON.stringify(durable?.taskGraphTerminalFailureCue)).not.toContain("selected_job_context_unavailable")
+
+    const freshPool = new PgPool({ connectionString: databaseUrl!, max: 1 })
+    try {
+      const currentCommand = createPgTaskGraphCommandPort(restrictedTransactionPool(freshPool, roleName, value.userId))
+      const now = new Date()
+      const lease: TurnLease = { turnId: value.turnId, sessionId: value.sessionId, userId: value.userId,
+        ownerId: value.turnLeaseOwner, leaseVersion: 1, leaseStartedAt: new Date(now.getTime() - 1_000),
+        leaseExpiresAt: new Date(now.getTime() + 60_000) }
+      const currentSnapshot = await loadTaskGraphCurrentObservation({ system: [], profile: [], steerHistory: [], businessRefs: [], toolObservations: [] },
+        currentCommand, lease, { id: value.rootTaskId, attemptCount: 1 })
+      const context = await new StepContextBuilder(createPgInputClaimStore(freshPool, { userId: value.userId })).build({
+        scope: { userId: value.userId }, sessionId: value.sessionId, turnId: value.turnId, stepId: value.stepId,
+        taskId: value.rootTaskId, snapshot: currentSnapshot,
+        lease: { ownerId: value.turnLeaseOwner, leaseVersion: 1, now }, now,
+      })
+      const request = buildModelRequest({ context, model: { profile: { provider: "fixture", model: "setup-cue", nativeTools: true,
+        structuredOutput: false, streaming: false, continuationCursor: false } } as ModelAdapter,
+        tools: [{ name: "agent.plan" }, { name: "agent.list" }], sessionId: value.sessionId, turnId: value.turnId,
+        userId: value.userId, stepId: value.stepId, taskId: value.rootTaskId, rootTaskId: value.rootTaskId,
+        signal: new AbortController().signal })
+      const observation = context.blocks.find(block => block.id === "observation:task-graph-current")
+      const observedNode = (observation?.content as { nodes?: Array<Record<string, unknown>> } | undefined)?.nodes?.[0]
+      const requestText = request.messages.flatMap(message => message.content.flatMap(part => part.type === "text" ? [part.text] : [])).join("\n")
+      expect(observedNode).toMatchObject({ status: "failed", failureReason: null, resultSummary: null,
+        executionFailureCategory: "execution_setup_unavailable",
+        verificationReport: { status: "unverified", reasonCode: "result_invalid", evidenceDigest: null, resultDigest: null } })
+      expect(observedNode).not.toHaveProperty("taskGraphTerminalFailureCue")
+      expect(observedNode).not.toHaveProperty("repairOf")
+      expect(observedNode).not.toHaveProperty("repairReceipt")
+      expect(requestText).toContain("For execution-setup cues, inspect the existing execution prerequisites for the child.")
+      expect(requestText).not.toMatch(/PRIVATE_SETUP_RESULT|selected_job_context_unavailable|taskGraphTerminalFailureCue|task-graph-terminal-failure-cue/)
+      expect(request.tools).toEqual([{ name: "agent.plan" }, { name: "agent.list" }])
+    } finally { await freshPool.end() }
   }, 60_000)
 
   it("reconstructs source freshness from the persisted proposal Step after a Worker restart", async () => {

@@ -15,6 +15,7 @@ import { DISCOVERY_RECOVERY_SCHEMA_VERSION } from "./task-graph-discovery-recove
 import { parseTaskGraphRepairReceipt, parseTaskGraphVerificationReport, TASK_GRAPH_REPAIR_RECEIPT_SCHEMA_VERSION } from "./task-graph-command-port.js"
 import { TASK_GRAPH_VERIFIER_VERSION } from "./task-graph-verification-report.js"
 import { currentTaskGraph } from "./task-graph-pg-current-node.js"
+import { createTaskGraphTerminalFailureCue } from "./task-graph-terminal-failure-cue.js"
 import { projectTaskGraphResult, TASK_GRAPH_RESULT_SOURCE_BYTE_LIMIT } from "./task-graph-result-projection.js"
 import type { GraphTaskRow, LoadedGraph } from "./task-graph-pg-state.js"
 import { TASK_GRAPH_TEMPLATES } from "./task-graph-templates.js"
@@ -53,6 +54,11 @@ const failedReport = {
   criteria: [{ criterionId: "candidate-count", status: "failed", reasonCode: "criterion_not_met" }],
   evidenceDigest: "c".repeat(64), resultDigest: "d".repeat(64),
 }
+const unverifiedReport = {
+  verifierVersion: TASK_GRAPH_VERIFIER_VERSION, status: "unverified", reasonCode: "result_invalid",
+  criteria: [{ criterionId: "candidate-count", status: "unverified", reasonCode: "result_invalid" }],
+  evidenceDigest: null, resultDigest: null,
+}
 const scoutResult = {
   schemaVersion: ROLE_RESULT_SCHEMA, role: "scout", status: "completed",
   candidates: [{ jobId: candidateJobId, source: "greenhouse", url: null, evidenceIds: ["evidence-1"] }],
@@ -73,6 +79,8 @@ const validScoutResultWithSidecars: Record<string, unknown> = {
 
 type FixtureOptions = Partial<{
   turn: "ordinary" | "scheduled" | "unknown"
+  status: GraphTaskRow["status"]
+  failureReason: string | null
   attemptCount: number
   role: string
   taskType: string
@@ -110,12 +118,12 @@ function loaded(options: FixtureOptions = {}): LoadedGraph {
     registeredScoutEnvelope: Object.hasOwn(options, "registeredScoutEnvelope") ? options.registeredScoutEnvelope : scoutEnvelope,
   }] })
   const task: GraphTaskRow = {
-    id: taskId, status: "completed", role: options.role ?? "scout", taskType: options.taskType ?? "job_discovery",
+    id: taskId, status: options.status ?? "completed", role: options.role ?? "scout", taskType: options.taskType ?? "job_discovery",
     expectedOutputSchema: options.expectedOutputSchema ?? TASK_GRAPH_TEMPLATES.scout.expectedOutputSchema,
     allowedActions: Object.hasOwn(options, "allowedActions") ? options.allowedActions : TASK_GRAPH_TEMPLATES.scout.allowedActions,
     contextIsObject: options.contextIsObject ?? true,
     hasPrivateSelectionContext: options.hasPrivateSelectionContext ?? false,
-    attemptCount, failureReason: null, result: completedScoutResult(options),
+    attemptCount, failureReason: options.failureReason ?? null, result: completedScoutResult(options),
   }
   const state = taskGraphState(snapshot, 2, new Map([[taskId, { status: task.status, failureReason: task.failureReason }]]), [])
   return { rootTaskId: "root-1", snapshot, item: { id: "task_graph:root-1", revision: 2, content: snapshot, createdAt: new Date(0) },
@@ -188,6 +196,33 @@ function loadedAnalyst(resultOverride?: unknown): LoadedGraph {
 }
 
 describe("current TaskGraph query footprint projection", () => {
+  it("projects a setup cue only from an exact owner-scoped failed current attempt", () => {
+    const binding = { userId: "user-1", sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1",
+      nodeKey: "scout", taskId: "child-1", attemptCount: 2 }
+    const scope = { userId: "user-1", sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1",
+      parentTaskId: "root-1", turnLeaseOwner: "turn-lease", turnLeaseVersion: 1,
+      parentLeaseOwner: "root-lease", parentAttemptCount: 1 }
+    const cue = createTaskGraphTerminalFailureCue({ ...binding, status: "failed", retry: false,
+      failureReason: "selected_job_context_unavailable", hasNative: false, hasRepair: false,
+      templateId: "scout", role: "scout", taskType: "job_discovery" })!
+    const fixture = loaded({ status: "failed", failureReason: "task_graph_verification_unverified", attemptCount: 2,
+      result: { status: "failed", taskGraphVerificationReport: unverifiedReport, taskGraphTerminalFailureCue: cue } })
+    const projected = currentTaskGraph(fixture, scope).nodes[0]!
+    expect(projected.executionFailureCategory).toBe("execution_setup_unavailable")
+    expect(projected.failureReason).toBe("task_graph_verification_unverified")
+    expect(projected.verificationReport).toEqual(unverifiedReport)
+    expect(JSON.stringify(projected.resultProjection)).not.toContain("taskGraphTerminalFailureCue")
+    expect(JSON.stringify(projected.resultProjection)).not.toContain("user-1")
+
+    expect(currentTaskGraph(fixture).nodes[0]?.executionFailureCategory).toBeUndefined()
+    expect(currentTaskGraph(fixture, { ...scope, userId: "foreign-user" }).nodes[0]?.executionFailureCategory).toBeUndefined()
+    expect(currentTaskGraph(fixture, { ...scope, turnId: "foreign-turn" }).nodes[0]?.executionFailureCategory).toBeUndefined()
+    expect(currentTaskGraph(fixture, { ...scope, rootTaskId: "foreign-root" }).nodes[0]?.executionFailureCategory).toBeUndefined()
+    const staleFixture = loaded({ status: "failed", failureReason: "task_graph_verification_unverified", attemptCount: 3,
+      result: { status: "failed", taskGraphVerificationReport: unverifiedReport, taskGraphTerminalFailureCue: cue } })
+    expect(currentTaskGraph(staleFixture, scope).nodes[0]?.executionFailureCategory).toBeUndefined()
+  })
+
   it("keeps query footprints limited to ordinary Turns while retaining generic health observations", () => {
     const ordinary = currentTaskGraph(loaded({ turn: "ordinary" }))
     expect(ordinary.discoveryTurnEligibility).toBe("ordinary")
