@@ -234,10 +234,11 @@ describeWithPostgres("Turn dispatch and claim lock order on disposable PostgreSQ
     await expect(reclaimExpiredTurns(scoped, new Date(), 1)).resolves.toEqual([
       { turnId, sessionId, previousLeaseVersion: 1 },
     ])
+    expect(await readGenerationState(turnId)).toMatchObject({ status: "queued", leaseOwnerId: null, leaseVersion: 2 })
     await persistTurnDispatch(scoped, nextPayload, true)
     await expect(claimTurnLeaseForDispatch(scoped, oldPayload, 0)).rejects.toBeInstanceOf(TurnLeaseError)
     await expect(claimTurnLeaseForDispatch(scoped, nextPayload, 1)).rejects.toMatchObject({ code: "lease_not_available" })
-    expect(await readGenerationState(turnId)).toMatchObject({ status: "queued", leaseOwnerId: null, attemptCount: 2, publishedAt: null })
+    expect(await readGenerationState(turnId)).toMatchObject({ status: "queued", leaseOwnerId: null, leaseVersion: 2, attemptCount: 2, publishedAt: null })
 
     let publishObservedPending = false
     const publishedJobs: Array<{ name: string; payload: TurnJobPayload; options: { jobId?: string; attempts?: number } | undefined }> = []
@@ -270,20 +271,21 @@ describeWithPostgres("Turn dispatch and claim lock order on disposable PostgreSQ
     expect(losers).toHaveLength(1)
     expect(losers[0]).toMatchObject({ status: "rejected", reason: { code: "lease_not_available" } })
     const current = winners[0]!.value
-    expect(current).toMatchObject({ ownerId: nextPayload.ownerId, leaseVersion: 2 })
+    expect(current).toMatchObject({ ownerId: nextPayload.ownerId, leaseVersion: 3 })
     const published = await readGenerationState(turnId)
-    expect(published).toMatchObject({ status: "in_progress", leaseOwnerId: nextPayload.ownerId, attemptCount: 3 })
+    expect(published).toMatchObject({ status: "in_progress", leaseOwnerId: nextPayload.ownerId, leaseVersion: 3, attemptCount: 3 })
     expect(published.publishedAt).not.toBeNull()
 
     await pool.query(`UPDATE "${schema}"."agent_turns" SET "status" = 'queued', "leaseOwnerId" = NULL,
       "leaseStartedAt" = NULL, "leaseExpiresAt" = NULL WHERE "id" = $1 AND "sessionId" = $2`, [turnId, sessionId])
+    expect(await readGenerationState(turnId)).toMatchObject({ status: "queued", leaseOwnerId: null, leaseVersion: 3, attemptCount: 3 })
     const publishedRetry = await claimTurnLeaseForDispatch(scoped, nextPayload, 2)
-    expect(publishedRetry).toMatchObject({ ownerId: nextPayload.ownerId, leaseVersion: 3 })
+    expect(publishedRetry).toMatchObject({ ownerId: nextPayload.ownerId, leaseVersion: 4 })
     expect(await readGenerationState(turnId)).toMatchObject({ attemptCount: 3, publishedAt: published.publishedAt })
 
     async function readGenerationState(id: string) {
-      const result = await pool.query<{ status: string; leaseOwnerId: string | null; attemptCount: number; publishedAt: string | null }>(
-        `SELECT turn."status", turn."leaseOwnerId", dispatch."attemptCount", dispatch."publishedAt"::text AS "publishedAt"
+      const result = await pool.query<{ status: string; leaseOwnerId: string | null; leaseVersion: number; attemptCount: number; publishedAt: string | null }>(
+        `SELECT turn."status", turn."leaseOwnerId", turn."leaseVersion", dispatch."attemptCount", dispatch."publishedAt"::text AS "publishedAt"
          FROM "${schema}"."agent_turns" AS turn
          JOIN "${schema}"."agent_outbox" AS dispatch ON dispatch."aggregateId" = turn."sessionId"
            AND dispatch."topic" = $2 AND dispatch."idempotencyKey" = $3
