@@ -44,24 +44,17 @@ function row(value: unknown): Record<string, unknown> {
   if (typeof parsed === "string") { try { parsed = JSON.parse(parsed) as unknown } catch { return {} } }
   return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {}
 }
-async function hasReconciliationEventHint(client: pg.PoolClient, lease: TurnLease, rootTaskId: string): Promise<boolean> {
+async function hasTerminalEventHint(client: pg.PoolClient, lease: TurnLease, rootTaskId: string, eventType: string,
+  requireRootTaskEvent = false, requireUserSource = false): Promise<boolean> {
   const result = await client.query(`SELECT 1 FROM "agent_events" AS event
     JOIN "agent_sessions" AS session ON session."id" = event."sessionId"
     JOIN "agent_turns" AS turn ON turn."id" = event."turnId" AND turn."sessionId" = event."sessionId"
-    WHERE event."sessionId" = $1 AND event."turnId" = $2 AND event."taskId" = $3 AND event."type" = $4
+    WHERE event."sessionId" = $1 AND event."turnId" = $2
+      ${requireRootTaskEvent ? 'AND event."taskId" = $3' : ""} AND event."type" = $4
       AND turn."rootTaskId" = $3 AND turn."leaseOwnerId" = $5 AND turn."leaseVersion" = $6
-      AND session."userId" = $7 AND turn."userId" = $7 AND to_jsonb(turn)->>'source' = 'user' LIMIT 1`,
-  [lease.sessionId, lease.turnId, rootTaskId, STEERING_RECONCILIATION_EVENT_TYPE, lease.ownerId, lease.leaseVersion, lease.userId])
-  return result.rows.length > 0
-}
-async function hasConfirmedLocationEventHint(client: pg.PoolClient, lease: TurnLease, rootTaskId: string): Promise<boolean> {
-  const result = await client.query(`SELECT 1 FROM "agent_events" AS event
-    JOIN "agent_sessions" AS session ON session."id" = event."sessionId"
-    JOIN "agent_turns" AS turn ON turn."id" = event."turnId" AND turn."sessionId" = event."sessionId"
-    WHERE event."sessionId" = $1 AND event."turnId" = $2 AND event."type" = $4
-      AND turn."rootTaskId" = $3 AND turn."leaseOwnerId" = $5 AND turn."leaseVersion" = $6
-      AND session."userId" = $7 AND turn."userId" = $7 LIMIT 1`,
-  [lease.sessionId, lease.turnId, rootTaskId, OBJECTIVE_LOCATION_STEER_ACCEPTED_EVENT_TYPE, lease.ownerId, lease.leaseVersion, lease.userId])
+      AND session."userId" = $7 AND turn."userId" = $7
+      ${requireUserSource ? "AND to_jsonb(turn)->>'source' = 'user'" : ""} LIMIT 1`,
+  [lease.sessionId, lease.turnId, rootTaskId, eventType, lease.ownerId, lease.leaseVersion, lease.userId])
   return result.rows.length > 0
 }
 async function readPersistedTurnInput(client: pg.PoolClient, lease: TurnLease, rootTaskId: string): Promise<{ found: boolean; input?: unknown }> {
@@ -86,7 +79,8 @@ export async function checkTaskGraphTerminalVerification(client: pg.PoolClient, 
   const reconciliationScope = { ...scope, turnLeaseOwner: lease.ownerId, turnLeaseVersion: lease.leaseVersion, parentLeaseOwner: lease.ownerId, parentAttemptCount: 1 }
   try {
     let reconciliationState: SteeringReconciliationState | null = null
-    const hasRevisionHint = await hasReconciliationEventHint(client, lease, rootTaskId), hasLocationHint = await hasConfirmedLocationEventHint(client, lease, rootTaskId)
+    const hasRevisionHint = await hasTerminalEventHint(client, lease, rootTaskId, STEERING_RECONCILIATION_EVENT_TYPE, true, true)
+    const hasLocationHint = await hasTerminalEventHint(client, lease, rootTaskId, OBJECTIVE_LOCATION_STEER_ACCEPTED_EVENT_TYPE)
     if (hasRevisionHint || hasLocationHint) {
       reconciliationState = terminalAdmission ? await readSteeringReconciliationStateForTerminal(client, reconciliationScope, terminalAdmission) : await readSteeringReconciliationState(client, reconciliationScope)
       if (reconciliationState.unresolvedInputs.length) return { ok: false, blocker: STEERING_RECONCILIATION_BLOCKER, feedback: STEERING_RECONCILIATION_FEEDBACK }
