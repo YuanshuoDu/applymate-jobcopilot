@@ -11,12 +11,15 @@ import { canRequestReviewedApplicationReview, isCurrentReviewedApplicationReview
 interface Snapshot { readonly key: string; readonly payload: DraftArtifactPayload | null; readonly loading: boolean; readonly error: boolean }
 interface RequestSnapshot { readonly key: string; readonly status: 'pending' | 'accepted' | 'failed' }
 
-export function SelectedJobDraftArtifact({ sessionId, artifactRef, sourceTurnId = null }: { readonly sessionId: string; readonly artifactRef: DraftArtifactRef | null; readonly sourceTurnId?: string | null }) {
+export function SelectedJobDraftArtifact({ sessionId, artifactRef, sourceTurnId = null, objectiveSlotVerified = false }: {
+  readonly sessionId: string; readonly artifactRef: DraftArtifactRef | null
+  readonly sourceTurnId?: string | null; readonly objectiveSlotVerified?: boolean
+}) {
   const { data: authSession, status: authStatus } = useSession()
   const { lang } = useI18n()
   const userId = authStatus === 'authenticated' ? authSession?.user?.id ?? null : null
   const ref = artifactRef && validArtifactRef(artifactRef) ? artifactRef : null
-  const key = JSON.stringify([userId ?? 'anonymous', sessionId, sourceTurnId, ref?.artifactId, ref?.version, ref?.contentHash, ref?.sourceDigest])
+  const key = JSON.stringify([userId ?? 'anonymous', sessionId, sourceTurnId, ref?.artifactId, ref?.version, ref?.contentHash, ref?.sourceDigest, objectiveSlotVerified])
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null)
   const [requestSnapshot, setRequestSnapshot] = useState<RequestSnapshot | null>(null)
   const requestLockRef = useRef<string | null>(null)
@@ -50,9 +53,9 @@ export function SelectedJobDraftArtifact({ sessionId, artifactRef, sourceTurnId 
 
   const payload = visible?.payload
   const copy = lang === 'zh'
-    ? { title: `${payload?.job.role ?? '求职信草稿'} · ${payload?.job.company ?? ''} v${ref.version}`, loading: '正在加载已保存的草稿…', unavailable: '此会话中无法读取该草稿。', historical: '此版本不是已确认的当前草稿；此前的审核结果已过期。', evidence: '引用', sourceEvidence: '来源证据', review: '审核', noReview: '尚无审核结果', requestReview: '请求申请审核', requestingReview: '正在发起申请审核…', requestAccepted: '申请审核请求已开始。', requestFailed: '无法发起申请审核，请稍后重试。' }
-    : { title: `${payload ? `${payload.job.role} · ${payload.job.company}` : 'Cover letter draft'} v${ref.version}`, loading: 'Loading persisted draft…', unavailable: 'This draft is unavailable in this session.', historical: 'This is not the confirmed current draft; any prior review is stale.', evidence: 'References', sourceEvidence: 'Source evidence', review: 'Review', noReview: 'No review receipt yet', requestReview: 'Request application review', requestingReview: 'Starting application review…', requestAccepted: 'Application review request started.', requestFailed: 'Could not start the application review. Try again later.' }
-  const eligible = Boolean(payload && canRequestReviewedApplicationReview({
+    ? { title: `${payload?.job.role ?? '求职信草稿'} · ${payload?.job.company ?? ''} v${ref.version}`, loading: '正在加载已保存的草稿…', unavailable: '此会话中无法读取该草稿。', historical: '此版本不是已确认的当前草稿；此前的审核结果已过期。', slotVerified: '此草稿版本已通过该 Objective 槽位验证。', slotCurrent: '此版本也是当前草稿版本；下方来源状态反映当前新鲜度。', slotHistorical: '此版本已不再是当前草稿版本；下方来源状态反映当前新鲜度。', evidence: '引用', sourceEvidence: '来源证据', review: '审核', noReview: '尚无审核结果', requestReview: '请求申请审核', requestingReview: '正在发起申请审核…', requestAccepted: '申请审核请求已开始。', requestFailed: '无法发起申请审核，请稍后重试。' }
+    : { title: `${payload ? `${payload.job.role} · ${payload.job.company}` : 'Cover letter draft'} v${ref.version}`, loading: 'Loading persisted draft…', unavailable: 'This draft is unavailable in this session.', historical: 'This is not the confirmed current draft; any prior review is stale.', slotVerified: 'This exact draft version was verified for the Objective slot.', slotCurrent: 'This version is also the current draft head; source status below reflects current freshness.', slotHistorical: 'This version is no longer the current draft head; source status below reflects current freshness.', evidence: 'References', sourceEvidence: 'Source evidence', review: 'Review', noReview: 'No review receipt yet', requestReview: 'Request application review', requestingReview: 'Starting application review…', requestAccepted: 'Application review request started.', requestFailed: 'Could not start the application review. Try again later.' }
+  const eligible = !objectiveSlotVerified && Boolean(payload && canRequestReviewedApplicationReview({
     authenticated: Boolean(userId && authStatus === 'authenticated'), sourceTurnId,
     isCurrentVersion: payload.isCurrentVersion, reviewStatus: payload.review?.status ?? null,
     sourceFreshness: payload.sourceEvidence.freshness,
@@ -79,13 +82,19 @@ export function SelectedJobDraftArtifact({ sessionId, artifactRef, sourceTurnId 
       {visible?.loading && <p role="status" style={hintStyle}>{copy.loading}</p>}
       {visible?.error && <p role="alert" style={hintStyle}>{copy.unavailable}</p>}
       {payload && <>
-        {!payload.isCurrentVersion && <p role="alert" data-draft-version-state="historical" style={hintStyle}>{copy.historical}</p>}
+        {objectiveSlotVerified && <p role="status" data-objective-slot-verification="verified" style={hintStyle}>{copy.slotVerified}</p>}
+        {objectiveSlotVerified
+          ? <p role="status" data-draft-version-state={payload.isCurrentVersion ? 'current' : 'historical'} style={hintStyle}>
+            {payload.isCurrentVersion ? copy.slotCurrent : copy.slotHistorical}
+          </p>
+          : !payload.isCurrentVersion && <p role="alert" data-draft-version-state="historical" style={hintStyle}>{copy.historical}</p>}
         <pre data-draft-body="true" style={draftStyle}>{payload.artifact.content.text}</pre>
-        <div style={metadataStyle}><strong>{copy.evidence}</strong>{renderRefs([...payload.artifact.provenanceRefs, ...payload.artifact.evidenceRefs, ...(payload.review?.evidenceRefs ?? [])])}</div>
+        <div style={metadataStyle}><strong>{copy.evidence}</strong>{renderRefs([...payload.artifact.provenanceRefs, ...payload.artifact.evidenceRefs,
+          ...(!objectiveSlotVerified ? payload.review?.evidenceRefs ?? [] : [])])}</div>
         <SourceEvidence evidence={payload.sourceEvidence} lang={lang} title={copy.sourceEvidence} />
-        <div style={metadataStyle}><strong>{copy.review}: {payload.review ? localizedReviewStatus(payload.review.status, lang) : copy.noReview}</strong>
+        {!objectiveSlotVerified && <div style={metadataStyle}><strong>{copy.review}: {payload.review ? localizedReviewStatus(payload.review.status, lang) : copy.noReview}</strong>
           {payload.review?.findings.map((finding, index) => <div key={`${finding.code}:${index}`} style={findingStyle}><span>{finding.severity} · {finding.code}: </span>{finding.message}{renderRefs(finding.evidenceRefs)}</div>)}
-        </div>
+        </div>}
         {eligible && <section data-reviewed-application-review-request="true" style={requestStyle}>
           <button type="button" onClick={requestReview} disabled={requestStatus === 'pending' || requestStatus === 'accepted'} style={requestButtonStyle}>
             {requestStatus === 'pending' ? copy.requestingReview : copy.requestReview}
