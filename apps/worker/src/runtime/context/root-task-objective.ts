@@ -4,6 +4,15 @@ import { InputContentPartSchema } from "@jobcopilot/agent-protocol"
 import { normalizeAgentLocationAllowlist } from "@jobcopilot/shared"
 import { TASK_GRAPH_VERIFICATION_LIMITS } from "../planning/task-graph-verification.js"
 import { digestNativeVerificationValue } from "../subagents/native-verification-contract.js"
+import {
+  exactRootObjectiveRecord as exactRequirementRecord,
+  rootObjectiveOwnDataField as ownDataField,
+  rootObjectiveRecord as record,
+  type RootTaskObjectiveOwnField as OwnField,
+} from "./root-task-sponsorship-country.js"
+
+export { resolveRootTaskSponsorshipTargetCountry } from "./root-task-sponsorship-country.js"
+export type { RootTaskSponsorshipTargetCountryResolution } from "./root-task-sponsorship-country.js"
 
 export type RootTaskObjectiveResolution = Readonly<{
   goal: string | null
@@ -33,12 +42,6 @@ const MAX_CRITERION_BYTES = 2_000
 const OBJECTIVE_REQUIREMENTS_SCHEMA_V1 = "agent-harness.v2.objective-requirements.v1"
 const OBJECTIVE_REQUIREMENTS_SCHEMA_V2 = "agent-harness.v2.objective-requirements.v2"
 const OBJECTIVE_REQUIREMENT_ID = /^[a-z][a-z0-9._-]{0,63}$/
-
-function record(value: unknown): Row | null {
-  const parsed = typeof value === "string" ? (() => { try { return JSON.parse(value) as unknown } catch { return null } })() : value
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null
-  try { const prototype = Object.getPrototypeOf(parsed); return prototype === Object.prototype || prototype === null ? parsed as Row : null } catch { return null }
-}
 
 function cleanText(value: unknown, maxBytes: number): value is string {
   return typeof value === "string" && value.trim() === value && value.length > 0 && Buffer.byteLength(value, "utf8") <= maxBytes
@@ -82,38 +85,6 @@ function mergeCriteria(turnCriteria: readonly string[], rootCriteria: readonly s
   const merged = [...new Set([...turnCriteria, ...rootCriteria])]
   if (merged.length > MAX_CRITERIA) return []
   return merged.length ? merged : goal ? [goal] : []
-}
-
-type OwnField = Readonly<{ status: "absent" }> | Readonly<{ status: "present"; value: unknown }> | Readonly<{ status: "invalid" }>
-
-function ownDataField(value: unknown, key: string): OwnField {
-  if (!value || typeof value !== "object") return { status: "absent" }
-  try {
-    const descriptor = Object.getOwnPropertyDescriptor(value, key)
-    if (!descriptor) return { status: "absent" }
-    return "value" in descriptor && descriptor.enumerable
-      ? { status: "present", value: descriptor.value }
-      : { status: "invalid" }
-  } catch { return { status: "invalid" } }
-}
-
-function exactRequirementRecord(value: unknown, keys: readonly string[]): Row | null {
-  if (!value || typeof value !== "object") return null
-  try {
-    if (Array.isArray(value)) return null
-    const prototype = Object.getPrototypeOf(value)
-    const ownKeys = Reflect.ownKeys(value)
-    if ((prototype !== Object.prototype && prototype !== null) || ownKeys.length !== keys.length
-      || ownKeys.some(key => typeof key !== "string" || !keys.includes(key))) return null
-    const descriptors = Object.getOwnPropertyDescriptors(value) as unknown as Record<string, PropertyDescriptor>
-    const result: Row = Object.create(null) as Row
-    for (const key of keys) {
-      const descriptor = descriptors[key]
-      if (!descriptor || !("value" in descriptor) || !descriptor.enumerable) return null
-      result[key] = descriptor.value
-    }
-    return result
-  } catch { return null }
 }
 
 function denseRequirementList(value: unknown): unknown[] | null {
