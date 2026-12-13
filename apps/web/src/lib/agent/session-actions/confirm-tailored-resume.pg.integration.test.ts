@@ -136,9 +136,9 @@ integration('confirmed tailored-resume source fence on disposable PostgreSQL', (
       sourceWriter = sourceWriterPromise
       const holderPid = await within(confirmationPid.promise)
       const waiterPid = await within(writerPid.promise)
-      expect(holderPid).toBeGreaterThan(0)
-      expect(waiterPid).toBeGreaterThan(0)
-      expect(holderPid).not.toBe(waiterPid)
+      expect(Number.isInteger(holderPid) && holderPid > 0).toBe(true)
+      expect(Number.isInteger(waiterPid) && waiterPid > 0).toBe(true)
+      expect(holderPid !== waiterPid).toBe(true)
       await waitForFenceBlocker(admin!, waiterPid, holderPid)
       const before = await admin!.$queryRawUnsafe<Array<{ status: string }>>(
         `SELECT "status"::text AS "status" FROM "${schema}"."Job" WHERE "id" = $1`, 'job-1')
