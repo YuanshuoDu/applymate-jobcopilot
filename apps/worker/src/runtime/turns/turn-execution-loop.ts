@@ -9,11 +9,11 @@ import { schedulePlanSchemaRepair, withPlanSchemaRepairSnapshot } from "./turn-e
 import { TurnEngineError, toRepositoryJson, type TurnEngineResult, type TurnEngineStep } from "./turn-engine-types.js"
 import { publishCommentary, publishReasoningSummary, TurnExecutionEventWriter } from "./turn-execution-events.js"
 import { READ_TASK_GRAPH_DENIAL_CHECKPOINT, RESET_NATIVE_SEMANTIC_PROGRESS, type TurnExecutionOptions } from "./turn-execution-types.js"
-import { assertExecutionAlive, assertModelAllowance, assertPreAgendaContext, makeExecutionId, reopenOrRetirePreAgendaStep, resumedBudgetLimits, retirePreAgendaStep, withRemainingTurnStepBudget } from "./turn-engine-helpers.js"
+import { assertExecutionAlive, assertModelAllowance, assertPreAgendaContext, discoveryReplayOverflowStepIds, hasAcceptedAgentPlan, makeExecutionId, reopenOrRetirePreAgendaStep, resumedBudgetLimits, retiredPriorAgendaReceipt, retirePreAgendaStep, withRemainingTurnStepBudget, type ObjectiveProgressContextBuilder } from "./turn-engine-helpers.js"
 import { excludeUnconsumedRootReferenceFromAgenda } from "./cognitive-action-agenda.js"
 import { hasFreshSteering, recoverPersistedToolCalls, rememberSteeringMarkers, withServerGeneratedFinalDependencyWait } from "./turn-execution-tools.js"
 import { stopForRepeatedTaskGraphDenial } from "./turn-execution-final-candidate.js"
-import { nativeQuestionCallId, recoverPendingNativeQuestion } from "./turn-execution-question.js"
+import { assertTurnLocationRenewalSteering, enforceLocationRenewalOutput, locationRenewalModelRequest, nativeQuestionCallId, readTurnLocationRenewal, recoverPendingNativeQuestion } from "./turn-execution-question.js"
 import { hasNewlyAcceptedInput } from "../context/step-context-support.js"
 import { handoffRecoveredArchivedWait } from "./turn-execution-wait.js"
 import { assertFinalDependencyWaitAvailable, prepareFinalDependencyWaitCall } from "./turn-execution-final-dependency-wait.js"
@@ -23,7 +23,6 @@ import { applyVerifiedScheduledPostGateRecovery, retireScheduledPostGateRecovery
 import { takeRecoveredScheduledPipelineCandidate } from "../subagents/scheduled-pipeline-candidate-store.js"
 import { resolveTurnFinalAnswerMarkers } from "./turn-execution-evidence.js"
 import { completeTurnExecutionFinalAnswer, replayScheduledFinalAnswer } from "./turn-execution-final-answer.js"
-import { discoveryReplayOverflowStepIds, hasAcceptedAgentPlan } from "./turn-execution-loop-support.js"
 import { scheduledPipelineRecoveryStepMarker, withScheduledPipelineRecoveryStepProfile } from "../subagents/scheduled-pipeline-recovery-step.js"
 import { bindRootTerminalModelRequest, resolveTurnExecutionAgenda, rootTerminalResultsContextInput, runRootBudgetWakeModelStep, startOrResumeRootBudgetStep } from "./turn-execution-root-budget-wait.js"
 import { handleTurnExecutionStepError, matchedTaskGraphDenialCheckpoint, terminalizeTurnExecutionError, withTaskGraphDenialCheckpoint } from "./turn-engine-no-progress-terminalization.js"
@@ -39,7 +38,7 @@ export async function runTurnExecutionLoop(options: TurnExecutionOptions): Promi
   let continuation: ModelContinuation | undefined, childToolReplayReceipts = options.childToolReplayReceipts ?? [], childWaitReplayReceipts = options.childWaitReplayReceipts ?? []
   const canonicalRootTurn = options.identity.kind === "turn" && options.identity.taskId === options.identity.rootTaskId; let planSchemaRepair = canonicalRootTurn ? options.resume?.planSchemaRepair : undefined
   let recoveredCandidate = options.recoveredFinalCandidate, recoveredScheduledCandidate: ReturnType<typeof takeRecoveredScheduledPipelineCandidate> = undefined; if (options.identity.kind === "turn" && options.identity.taskId === options.identity.rootTaskId && recoveredCandidate !== undefined) recoveredScheduledCandidate = takeRecoveredScheduledPipelineCandidate({ owner: options.identity, candidateText: recoveredCandidate })
-  let steeringMarkerState = options.steeringMarkerState, priorAgendaReceipt = options.resume?.cognitiveAgendaReceipt; const seenCallIds = new Set<string>()
+  let steeringMarkerState = options.steeringMarkerState, priorAgendaReceipt = options.resume?.cognitiveAgendaReceipt; const seenCallIds = new Set<string>(), renewal = readTurnLocationRenewal(options), locationRenewal = renewal !== undefined
   let lastStep: TurnEngineStep | null = null, closedSteps = new Set<string>(), receiptClosedSteps = new Set<string>(), protectingReopen = !!(options.resume?.preAgendaStep || options.resume?.retiredAgendaStep)
   try {
     const recovered = await reopenOrRetirePreAgendaStep(options, signal, now)
@@ -48,12 +47,11 @@ export async function runTurnExecutionLoop(options: TurnExecutionOptions): Promi
     let nextOrdinal = options.resume?.nextOrdinal ?? 0, retiredContinuation = options.resume?.retiredAgendaStep
     if (retiredContinuation && (preAgendaStep || options.toolCallRecovery?.length || options.recoveredWaitControl || options.childWaitClaimRecovery
       || options.childWaitOrphanRecovery || options.recoveredFinalCandidate !== undefined)) throw new TurnEngineError("persistence_conflict", "Retired agenda recovery is inconsistent")
-    await writer.append("turn.started", options.identity.turnId, null,
-      { goal: options.goal, taskId: options.identity.taskId, rootTaskId: options.identity.rootTaskId }, "turn-started")
+    await writer.append("turn.started", options.identity.turnId, null, { goal: options.goal, taskId: options.identity.taskId, rootTaskId: options.identity.rootTaskId }, "turn-started")
     if (retired) writer.seedCausationId(retired.eventId)
     if (options.recoveredWaitControl) {
-      const recoveredWait = await handoffRecoveredArchivedWait(options, writer, options.recoveredWaitControl, { stepCount: steps, toolCallCount: toolCalls }, now)
-      if (recoveredWait) return recoveredWait
+      if (locationRenewal) throw new TurnEngineError("persistence_conflict", "Objective location renewal has another archived wait")
+      const recoveredWait = await handoffRecoveredArchivedWait(options, writer, options.recoveredWaitControl, { stepCount: steps, toolCallCount: toolCalls }, now); if (recoveredWait) return recoveredWait
     }
     let recoveredToolObservations: Awaited<ReturnType<typeof recoverPersistedToolCalls>>
     try {
@@ -71,14 +69,14 @@ export async function runTurnExecutionLoop(options: TurnExecutionOptions): Promi
       throw error
     }
     if (recoveredToolObservations.length > 0) snapshot = { ...snapshot, toolObservations: [...snapshot.toolObservations, ...recoveredToolObservations] }
-    const recoveredQuestion = await recoverPendingNativeQuestion(executionOptions, now, steps, toolCalls)
-    if (recoveredQuestion) return recoveredQuestion
-    if (recoveredScheduledCandidate && !options.resume) {
+    const recoveredQuestion = await recoverPendingNativeQuestion(executionOptions, now, steps, toolCalls); if (recoveredQuestion) return recoveredQuestion
+    if (recoveredScheduledCandidate && (!options.resume || renewal)) {
       throw new TurnEngineError("persistence_conflict", "Scheduled candidate recovery does not match the next durable step")
     }
     for (;;) {
       assertExecutionAlive(options, signal)
       const reuse = preAgendaStep, retiredProof = retiredContinuation, retiredStep = retiredProof?.successor, ordinal = reuse?.step.ordinal ?? retiredStep?.ordinal ?? nextOrdinal++; preAgendaStep = undefined; retiredContinuation = undefined
+      if (renewal && ordinal !== renewal.nextOrdinal) throw new TurnEngineError("persistence_conflict", "Objective location renewal does not match the next durable step")
       if (!reuse && !retiredProof) protectingReopen = false
       const replayCandidate = recoveredScheduledCandidate && ordinal === options.resume?.nextOrdinal ? recoveredScheduledCandidate : undefined
       const replayScheduled = replayCandidate !== undefined
@@ -95,21 +93,21 @@ export async function runTurnExecutionLoop(options: TurnExecutionOptions): Promi
       const stepId = reuse?.step.id ?? retiredStep?.stepId ?? recoveryStepId ?? makeExecutionId(options, `step:${ordinal}`)
       const recoveryInputThroughSequence = recoveryMarker ? BigInt(recoveryMarker.inputThroughSequence) : inputThroughSequence
       const modelProfileSnapshot = recoveryMarker ? existingRecovery?.modelProfileSnapshot ?? withScheduledPipelineRecoveryStepProfile(toRepositoryJson(options.model.profile), recoveryMarker) : toRepositoryJson(options.model.profile)
-      const stepOrdinal = existingRecovery?.ordinal ?? ordinal
-      const stepIntent = { stepId, ordinal: stepOrdinal, attempt: options.identity.kind === "task" ? options.identity.attemptCount ?? 1 : 1, inputThroughSequence: reuse?.proof.inputThroughSequence ?? retiredStep?.inputThroughSequence ?? recoveryInputThroughSequence,
+      const stepIntent = { stepId, ordinal: existingRecovery?.ordinal ?? ordinal, attempt: options.identity.kind === "task" ? options.identity.attemptCount ?? 1 : 1,
+        inputThroughSequence: reuse?.proof.inputThroughSequence ?? retiredStep?.inputThroughSequence ?? recoveryInputThroughSequence,
         consumedInputIds: reuse?.proof.consumedInputIds ?? retiredStep?.consumedInputIds ?? [], modelProfileSnapshot, now: now() }
-      const selectedStep = await startOrResumeRootBudgetStep({ options, writer, intent: stepIntent, replayScheduled, reuseStep: reuse?.step, retiredProof })
+      const selectedStep = await startOrResumeRootBudgetStep({ options, writer, intent: stepIntent, replayScheduled, reuseStep: reuse?.step, retiredProof, locationRenewal })
       if (selectedStep.kind === "waiting") {
-        lastStep = selectedStep.step
-        return { status: "waiting_for_dependency", waitId: selectedStep.waitId, waitKind: "root_budget", stepCount: steps, toolCallCount: toolCalls }
+        lastStep = selectedStep.step; return { status: "waiting_for_dependency", waitId: selectedStep.waitId, waitKind: "root_budget", stepCount: steps, toolCallCount: toolCalls }
       }
       const { step, terminalEvaluation: rootTerminalEvaluation, wakeCandidate: rootBudgetWake } = selectedStep
+      if (locationRenewal && (rootBudgetWake || rootTerminalEvaluation)) throw new TurnEngineError("persistence_conflict", "Objective location renewal cannot use a Root budget-bound Step")
       sharedRemainingTurnSteps = typeof selectedStep.remainingTurnSteps === "number" && Number.isSafeInteger(selectedStep.remainingTurnSteps) && selectedStep.remainingTurnSteps >= 0 ? selectedStep.remainingTurnSteps : undefined
       if (retiredProof && !retiredStep) writer.seedCausationId(retiredProof.closeId)
       lastStep = step
-      let stepOutput: ModelStepResult | null = null
-      let questionIntentCallId: string | null = null
+      let stepOutput: ModelStepResult | null = null, questionIntentCallId: string | null = null
       try {
+        if (renewal && step.ordinal !== renewal.nextOrdinal) throw new TurnEngineError("persistence_conflict", "Objective location renewal Step changed")
         if (replayCandidate) {
           recoveredCandidate = undefined
           const replay = await replayScheduledFinalAnswer({ options, writer, step, candidate: replayCandidate, recoveryMarker, snapshot,
@@ -135,7 +133,7 @@ export async function runTurnExecutionLoop(options: TurnExecutionOptions): Promi
         })
         if (reuse || retiredStep) assertPreAgendaContext(context, reuse?.proof ?? retiredStep!, options.identity)
         const freshSteering = hasFreshSteering(context, reuse?.proof.priorConsumedInputIds ?? retiredStep?.priorConsumedInputIds ?? consumedInputIds), acceptedInput = hasNewlyAcceptedInput(context, reuse?.proof.priorConsumedInputIds ?? retiredStep?.priorConsumedInputIds ?? consumedInputIds)
-        if (acceptedInput) { options.completionGate?.[RESET_NATIVE_SEMANTIC_PROGRESS]?.(); denialProgress.clear(); snapshot = retireScheduledPostGateRecovery(snapshot) }
+        assertTurnLocationRenewalSteering(options, freshSteering); if (acceptedInput) { options.completionGate?.[RESET_NATIVE_SEMANTIC_PROGRESS]?.(); denialProgress.clear(); snapshot = retireScheduledPostGateRecovery(snapshot) }
         const newlyObservedMarkers = context.steeringMarkerControl?.newlyObservedMarkers ?? []
         if (newlyObservedMarkers.length > 0) steeringMarkerState = rememberSteeringMarkers(steeringMarkerState, newlyObservedMarkers)
         inputThroughSequence = context.inputThroughSequence
@@ -144,7 +142,7 @@ export async function runTurnExecutionLoop(options: TurnExecutionOptions): Promi
         const agendaContext = excludeUnconsumedRootReferenceFromAgenda(context, ordinal > 0 ? options.rootContextInputId : undefined)
         const readCheckpoint = options.completionGate?.[READ_TASK_GRAPH_DENIAL_CHECKPOINT]
         const checkpoint = await matchedTaskGraphDenialCheckpoint(denialProgress.shouldStop, context, options.identity.rootTaskId, readCheckpoint)
-        if (checkpoint) {
+        if (checkpoint && !locationRenewal) {
           const terminal = await stopForRepeatedTaskGraphDenial({ options: withTaskGraphDenialCheckpoint(options, checkpoint, readCheckpoint), writer, step, context, stepCount: steps, toolCallCount: toolCalls, usage: budget.usage(), now })
           closedSteps.add(step.id); return terminal
         }
@@ -155,7 +153,7 @@ export async function runTurnExecutionLoop(options: TurnExecutionOptions): Promi
         if (freshSteering) recoveredCandidate = undefined
         let answerEvidenceBindingMap: Awaited<ReturnType<typeof prepareTurnExecutionModelRequest>>["bindingMap"] = null
         let output: ModelStepResult
-        if (recoveredCandidate !== undefined) {
+        if (recoveredCandidate !== undefined && !locationRenewal) {
           if (rootBudgetWake) throw new TurnEngineError("persistence_conflict", "Root wait recovery cannot reuse a prior final candidate")
           output = { text: recoveredCandidate, reasoningSummary: "", toolCalls: [], provider: "recovered", model: "recovered", finishReason: "stop", usage: null, continuation: null }
           recoveredCandidate = undefined
@@ -172,13 +170,15 @@ export async function runTurnExecutionLoop(options: TurnExecutionOptions): Promi
             assertExecutionAlive(options, signal)
             const terminalBinding = rootTerminalEvaluation ? await bindRootTerminalModelRequest({ options, writer, stepId: step.id, context: requestContext, preparedRequest: preparedRequest.request }) : undefined
             const modelRequest = terminalBinding?.request ?? preparedRequest.request; answerEvidenceBindingMap = preparedRequest.bindingMap
-            output = await runTurnExecutionModelStep({ options, writer: terminalBinding?.writer ?? writer, stepId: step.id, request: modelRequest,
+            output = await runTurnExecutionModelStep({ options, writer: terminalBinding?.writer ?? writer, stepId: step.id, request: locationRenewalModelRequest(locationRenewal, modelRequest),
               reservation: budget.reserveModel(), classifyRootPlanSchemaRejection: canonicalRootTurn, now: now(), agendaEventId: persistedAgenda!.agendaEventId,
               contextDigest: contextBindingRequired ? digestProviderResultUnknownContext(requestContext, options.identity, step.id) : null, contextBindingRequired,
               onUsageAccepted: accepted => { stepOutput = accepted } })
           }
         }
-        if (retiredProof) protectingReopen = false; output = toolCallProjection ? { ...output, toolCalls: normalizeProjectedToolCallIds(output.toolCalls, toolCallProjection) } : output; stepOutput = output; continuation = output.continuation ?? undefined
+        if (retiredProof) protectingReopen = false
+        output = enforceLocationRenewalOutput(locationRenewal, output, options.identity)
+        output = toolCallProjection ? { ...output, toolCalls: normalizeProjectedToolCallIds(output.toolCalls, toolCallProjection) } : output; stepOutput = output; continuation = output.continuation ?? undefined
         if (rootTerminalEvaluation && output.toolCalls.length > 0) throw new TurnEngineError("budget_exhausted", "Root all-terminal evaluation has no additional tool Step budget")
         if (output.planSchemaRejection === "invalid_arguments") {
           planSchemaRepair = await schedulePlanSchemaRepair({ identity: options.identity, store: options.store, writer, step, output,

@@ -11,7 +11,9 @@ import { retirePreparedQuestionForSteering } from "./turn-question-store-steerin
 import type { TurnQuestionPlanningReceipt } from "./turn-question-planning-contract.js"
 import { readScheduledGateChoice, waitForScheduledGateChoice } from "./turn-question-gate-choice-store.js"
 import { readNativeQuestionItem, readPendingQuestion, recoverIncompleteQuestionCall } from "./turn-question-store-recovery.js"
-import { issueObjectiveLocationQuestion } from "./turn-question-objective-location-choice.js"
+import { issueObjectiveLocationQuestion, readObjectiveLocationQuestionProof } from "./turn-question-objective-location-choice.js"
+import { readTurnQuestionPlanningRenewal } from "./turn-question-planning-history.js"
+import { readObjectiveLocationRenewalPredecessor, writeObjectiveLocationRenewalLink } from "./turn-question-objective-location-renewal.js"
 type Row = Record<string, unknown>
 type QuestionWaitTransactionResult = { readonly kind: "receipt"; readonly receipt: TurnQuestionWaitReceipt }
   | { readonly kind: "steering-refresh" }
@@ -171,10 +173,13 @@ export function createPgTurnQuestionStore(pool: TurnQuestionPool): TurnQuestionS
         if (turn.status !== "in_progress" || step.status !== "streaming") throw new TurnQuestionStoreError("question_not_current", "Prepared question is no longer active")
         await admitQuestionWork(client, input.owner)
         const itemId = questionItemId(id)
+        const predecessor = objectiveLocation ? await readObjectiveLocationRenewalPredecessor(client, input.owner, input.stepId) : undefined
+        const renewal = predecessor ? await readTurnQuestionPlanningRenewal(client, input.owner, predecessor, input.stepId) : undefined
         const projection = objectiveLocation ? await issueObjectiveLocationQuestion(client, input.owner, planningObservation, receipt) : receipt.intent
+        const questionContent = waitContent(id, toolCallId, projection)
         await client.query(`INSERT INTO "agent_items" ("id", "sessionId", "turnId", "stepId", "taskId", "type", "status", "phase", "content", "startedAt", "updatedAt")
           VALUES ($1, $2, $3, $4, $5, 'question', 'started', 'commentary', $6::jsonb, $7, $7)`,
-        [itemId, input.owner.sessionId, input.owner.turnId, input.stepId, input.owner.taskId, json(waitContent(id, toolCallId, projection)), input.now])
+        [itemId, input.owner.sessionId, input.owner.turnId, input.stepId, input.owner.taskId, json(questionContent), input.now])
         const closed = await client.query(`UPDATE "agent_steps" SET "status" = 'waiting_for_user', "finishReason" = $1, "inputTokens" = $2,
           "outputTokens" = $3, "estimatedCostUsd" = $4, "completedAt" = $5 WHERE "id" = $6 AND "sessionId" = $7 AND "turnId" = $8 AND "taskId" = $9 AND "attempt" = 1 AND "status" = 'streaming'`,
         [step.finishReason, usage.inputTokens, usage.outputTokens, usage.estimatedCostUsd, input.now, input.stepId, input.owner.sessionId, input.owner.turnId, input.owner.taskId])
@@ -188,6 +193,12 @@ export function createPgTurnQuestionStore(pool: TurnQuestionPool): TurnQuestionS
           [input.owner.sessionId, input.owner.turnId, input.stepId, input.owner.taskId])
         await appendQuestionStartedEvents(client, { owner: input.owner, stepId: input.stepId, itemId, questionId: id, toolCallId, toolCallCount: Number(calls.rows[0]?.count ?? 0) })
         if (planningObservation) await appendTurnQuestionPlanningObservation(client, planningObservation, input.owner.userId)
+        if (renewal?.source) {
+          const content = record(questionContent)
+          const issued = content && await readObjectiveLocationQuestionProof(client, input.owner, planningWait, receipt, content)
+          if (!issued) throw questionConflict("planning clarification renewal issue")
+          await writeObjectiveLocationRenewalLink(client, input.owner, renewal.source, issued)
+        }
         return { kind: "receipt", receipt: waitReceipt("waiting_for_user", "created", questionInput, id, Number(updated.rows[0].revision)) }
       })
       if (result.kind === "steering-refresh") throw new TurnQuestionSteeringRefreshCommittedError()

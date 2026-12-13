@@ -23,14 +23,12 @@ import type { PreAgendaStepResume } from "./turn-committed-agenda-resume.js"
 
 export type RootTerminalEvaluationLoopStart = Readonly<{ kind: "terminal_evaluation"; step: TurnEngineStep; projection: RootAllTerminalResultProjection;
   startedEventId: string; startedCausationId: string; remainingTurnSteps: number }>
-export type RootBudgetLoopStartResult = RootStepOrWaitResult | RootBudgetWakeCandidate | Readonly<{
-  kind: "blocked"; errorCode: "root_budget_wait_all_terminal_evidence_unavailable"
-}> | RootTerminalEvaluationLoopStart
+export type RootBudgetLoopStartResult = RootStepOrWaitResult | RootBudgetWakeCandidate
+  | Readonly<{ kind: "blocked"; errorCode: "root_budget_wait_all_terminal_evidence_unavailable" }> | RootTerminalEvaluationLoopStart
 type StepIntent = Readonly<{ stepId: string; ordinal: number; attempt: number; inputThroughSequence: bigint; consumedInputIds: readonly string[];
   modelProfileSnapshot: RepositoryJsonValue; now: Date }>
 export type RootBudgetStepSelection = Readonly<{ kind: "waiting"; step: TurnEngineStep; waitId: string }> | Readonly<{
-  kind: "step"; step: TurnEngineStep; remainingTurnSteps?: number; terminalEvaluation?: RootTerminalEvaluationLoopStart; wakeCandidate?: RootBudgetWakeCandidate
-}>
+  kind: "step"; step: TurnEngineStep; remainingTurnSteps?: number; terminalEvaluation?: RootTerminalEvaluationLoopStart; wakeCandidate?: RootBudgetWakeCandidate }>
 function safeRemainingTurnSteps(value: unknown): number | undefined {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined
 }
@@ -38,13 +36,15 @@ function stepRemainingTurnSteps(step: TurnEngineStep): unknown { return Object.g
 
 /** Starts only canonical Root work; compatibility callers keep their existing store path. */
 export async function startRootBudgetLoopStep(options: TurnExecutionOptions, writer: TurnExecutionEventWriter,
-  input: StepIntent): Promise<RootBudgetLoopStartResult | null> {
+  input: StepIntent, locationRenewal = false): Promise<RootBudgetLoopStartResult | null> {
   const owner = options.identity
   if (!rootChildSharedStepBudgetEnabled() || owner.kind !== "turn" || owner.taskId !== owner.rootTaskId) return null
   if (!options.store.startRootTerminalEvaluation) throw new Error("root_budget_terminal_store_unavailable")
   let terminal: RootTerminalEvaluationStartResult
-  try { terminal = await options.store.startRootTerminalEvaluation({ identity: owner, inputThroughSequence: input.inputThroughSequence,
-    consumedInputIds: input.consumedInputIds, modelProfileSnapshot: input.modelProfileSnapshot, now: input.now, causationId: writer.currentCausationId() }) }
+  const terminalInput = Object.assign({ identity: owner, inputThroughSequence: input.inputThroughSequence,
+    consumedInputIds: input.consumedInputIds, modelProfileSnapshot: input.modelProfileSnapshot, now: input.now, causationId: writer.currentCausationId() },
+  locationRenewal ? { locationRenewal: true as const } : {})
+  try { terminal = await options.store.startRootTerminalEvaluation(terminalInput) }
   catch (error: unknown) {
     if (error instanceof Error && error.message === "root_budget_terminal_projection_unavailable") {
       return { kind: "blocked", errorCode: "root_budget_wait_all_terminal_evidence_unavailable" }
@@ -66,6 +66,9 @@ export async function startRootBudgetLoopStep(options: TurnExecutionOptions, wri
       return { kind: "blocked", errorCode: "root_budget_wait_all_terminal_evidence_unavailable" }
     }
     throw error
+  }
+  if (locationRenewal && (result.kind === "wake_candidate_required" || result.kind === "candidate_replay_required")) {
+    throw new TurnEngineError("persistence_conflict", "Objective location renewal cannot use a Root wait wake")
   }
   if (result.kind === "waiting") {
     if (!result.stepStartedCausationId.trim()) throw new Error("root_budget_wait_step_cause_invalid")
@@ -96,22 +99,22 @@ export async function selectRootBudgetStep(options: TurnExecutionOptions, start:
 }
 
 export async function selectRootBudgetExecutionStep(options: TurnExecutionOptions, writer: TurnExecutionEventWriter,
-  intent: StepIntent, replayScheduled: boolean): Promise<RootBudgetStepSelection> {
-  const start = replayScheduled ? null : await startRootBudgetLoopStep(options, writer, intent)
+  intent: StepIntent, replayScheduled: boolean, locationRenewal = false): Promise<RootBudgetStepSelection> {
+  const start = replayScheduled ? null : await startRootBudgetLoopStep(options, writer, intent, locationRenewal)
   return selectRootBudgetStep(options, start, intent)
 }
 
 type RetiredAgendaStepProof = NonNullable<NonNullable<TurnExecutionOptions["resume"]>["retiredAgendaStep"]>
 export async function startOrResumeRootBudgetStep(input: {
   options: TurnExecutionOptions; writer: TurnExecutionEventWriter; intent: StepIntent; replayScheduled: boolean
-  reuseStep?: TurnEngineStep; retiredProof?: RetiredAgendaStepProof
+  reuseStep?: TurnEngineStep; retiredProof?: RetiredAgendaStepProof; locationRenewal?: boolean
 }): Promise<RootBudgetStepSelection> {
   if (input.reuseStep && input.retiredProof) throw new TurnEngineError("persistence_conflict", "Root Step recovery proof is ambiguous")
   const preStarted = input.reuseStep ?? (input.retiredProof
     ? await input.options.store.startStep({ identity: input.options.identity, ...input.intent, retiredAgendaStep: input.retiredProof }) : undefined)
   const selected = preStarted
     ? { kind: "step" as const, step: preStarted, remainingTurnSteps: safeRemainingTurnSteps(stepRemainingTurnSteps(preStarted)) }
-    : await selectRootBudgetExecutionStep(input.options, input.writer, input.intent, input.replayScheduled)
+    : await selectRootBudgetExecutionStep(input.options, input.writer, input.intent, input.replayScheduled, input.locationRenewal)
   if (selected.kind === "waiting") {
     if (preStarted) throw new TurnEngineError("persistence_conflict", "A started Step cannot become a Root budget wait")
     return selected
@@ -126,8 +129,7 @@ export async function replayRootBudgetCandidateStart(writer: TurnExecutionEventW
   await replayStepStarted(writer, taskId, step)
 }
 
-export async function prepareRootBudgetWakeModelRequest(input: {
-  options: TurnExecutionOptions; context: StepContext; snapshot: StepContextSnapshot; stepId: string; signal: AbortSignal
+export async function prepareRootBudgetWakeModelRequest(input: { options: TurnExecutionOptions; context: StepContext; snapshot: StepContextSnapshot; stepId: string; signal: AbortSignal
   continuation?: HarnessModelRequest["continuation"]; freshSteering: boolean; cognitiveAgendaReceipt: unknown; waitId: string
 }): Promise<Awaited<ReturnType<typeof prepareTurnExecutionModelRequest>>> {
   const { options } = input, owner = options.identity
@@ -145,12 +147,8 @@ export async function prepareRootBudgetWakeModelRequest(input: {
 
 type RootBudgetWakeAgendaInput = Omit<Parameters<typeof persistTurnExecutionAgenda>[0], "writer">
 type PreAgendaStepReuse = Readonly<{ proof: PreAgendaStepResume; step: TurnEngineStep }>
-export type RootBudgetWakeAgendaPlan = Readonly<{
-  input: RootBudgetWakeAgendaInput
-  receipt: CognitiveAgendaReceipt
-  requestContext: StepContext
-  goalChanged: boolean
-}>
+export type RootBudgetWakeAgendaPlan = Readonly<{ input: RootBudgetWakeAgendaInput; receipt: CognitiveAgendaReceipt;
+  requestContext: StepContext; goalChanged: boolean }>
 
 export function prepareRootBudgetWakeAgenda(input: RootBudgetWakeAgendaInput): RootBudgetWakeAgendaPlan {
   const previousGoalRevision = input.committed
@@ -171,12 +169,9 @@ export function prepareRootBudgetWakeAgenda(input: RootBudgetWakeAgendaInput): R
   return { input, receipt, requestContext, goalChanged }
 }
 
-export async function resolveTurnExecutionAgenda(input: {
-  options: TurnExecutionOptions; writer: TurnExecutionEventWriter; step: TurnEngineStep; context: StepContext; agendaContext: StepContext
-  freshSteering: boolean; acceptedInput: boolean; reuse?: PreAgendaStepReuse
-  retiredProof?: RetiredAgendaStepProof; priorAgendaReceipt?: CognitiveAgendaReceipt; inputThroughSequence: bigint
-  consumedInputIds: readonly string[]; rootBudgetWake: boolean
-}) {
+export async function resolveTurnExecutionAgenda(input: { options: TurnExecutionOptions; writer: TurnExecutionEventWriter; step: TurnEngineStep; context: StepContext; agendaContext: StepContext
+  freshSteering: boolean; acceptedInput: boolean; reuse?: PreAgendaStepReuse; retiredProof?: RetiredAgendaStepProof; priorAgendaReceipt?: CognitiveAgendaReceipt
+  inputThroughSequence: bigint; consumedInputIds: readonly string[]; rootBudgetWake: boolean }) {
   const { options, step, context, agendaContext, reuse, retiredProof } = input, retiredStep = retiredProof?.successor
   const contextBuilder: ObjectiveProgressContextBuilder = options.contextBuilder
   const retiredPrior = retiredStep?.committedAgenda && retiredProof
@@ -192,11 +187,9 @@ export async function resolveTurnExecutionAgenda(input: {
   const persistedAgenda = wakeAgenda ? undefined : await persistTurnExecutionAgenda({ ...agendaInput, writer: input.writer })
   return { agenda: wakeAgenda ?? persistedAgenda!, wakeAgenda, persistedAgenda, contextBindingRequired: agendaInput.contextBindingRequired }
 }
-export async function runRootBudgetWakeModelStep(input: {
-  options: TurnExecutionOptions; writer: TurnExecutionEventWriter; step: TurnEngineStep; wakeCandidate: RootBudgetWakeCandidate
-  agenda: RootBudgetWakeAgendaPlan; snapshot: StepContextSnapshot; signal: AbortSignal
-  continuation?: HarnessModelRequest["continuation"]; freshSteering: boolean; reserveModel: () => BudgetReservation
-  classifyRootPlanSchemaRejection: boolean; now: Date
+export async function runRootBudgetWakeModelStep(input: { options: TurnExecutionOptions; writer: TurnExecutionEventWriter; step: TurnEngineStep; wakeCandidate: RootBudgetWakeCandidate
+  agenda: RootBudgetWakeAgendaPlan; snapshot: StepContextSnapshot; signal: AbortSignal; continuation?: HarnessModelRequest["continuation"]
+  freshSteering: boolean; reserveModel: () => BudgetReservation; classifyRootPlanSchemaRejection: boolean; now: Date
   onUsageAccepted: (output: ModelStepResult) => void
 }): Promise<Readonly<{ output: ModelStepResult; bindingMap: Awaited<ReturnType<typeof prepareTurnExecutionModelRequest>>["bindingMap"]; agenda: PersistedTurnExecutionAgenda }>> {
   const prepared = await prepareRootBudgetWakeModelRequest({ options: input.options, context: input.agenda.requestContext,
@@ -223,8 +216,7 @@ export function rootTerminalResultsContextInput(input: RootTerminalEvaluationLoo
   return { stepId: input.step.id, projectionDigest, projection: input.projection }
 }
 
-export async function bindRootTerminalModelRequest(input: {
-  options: TurnExecutionOptions; writer: TurnExecutionEventWriter; stepId: string; context: StepContext; preparedRequest: HarnessModelRequest
+export async function bindRootTerminalModelRequest(input: { options: TurnExecutionOptions; writer: TurnExecutionEventWriter; stepId: string; context: StepContext; preparedRequest: HarnessModelRequest
 }): Promise<Readonly<{ binding: RootTerminalEvaluationBindingResult; request: HarnessModelRequest; writer: Pick<TurnExecutionEventWriter, "append"> }>> {
   const { options, writer, stepId, context, preparedRequest } = input, store = options.store.bindRootTerminalEvaluation, identity = options.identity
   if (!store || identity.kind !== "turn" || identity.taskId !== identity.rootTaskId) {
