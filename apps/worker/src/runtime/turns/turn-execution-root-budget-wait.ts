@@ -7,17 +7,19 @@ import { TurnEngineError, type TurnEngineStep } from "./turn-engine-types.js"
 import type { RootBudgetWakeCandidate } from "./root-budget-wait-wake-store.js"
 import type { RootStepOrWaitResult } from "./root-budget-wait-step-store.js"
 import type { RootAllTerminalResultProjection } from "./turn-engine-root-terminal-result-projection.js"
-import { prepareTurnExecutionModelRequest, runTurnExecutionModelStep, type ModelStepResult } from "./turn-execution-model-step.js"
+import { prepareTurnExecutionModelRequest, runTurnExecutionModelStep } from "./turn-execution-model-step.js"
+import type { ModelStepResult } from "./turn-engine-model.js"
 import type { StepContext, StepContextSnapshot } from "../context/step-context-builder.js"
 import type { HarnessModelRequest } from "@jobcopilot/agent-model"
 import { buildCognitiveActionAgenda } from "./cognitive-action-agenda.js"
 import type { CognitiveAgendaReceipt } from "./cognitive-agenda-receipt.js"
 import { isScheduledPostGateRecoveryBlock } from "./completion-recovery-context.js"
-import { assertExecutionAlive, resolveCommittedAgendaReceipt } from "./turn-engine-helpers.js"
+import { assertExecutionAlive, resolveCommittedAgendaReceipt, retiredPriorAgendaReceipt, type ObjectiveProgressContextBuilder } from "./turn-engine-helpers.js"
 import { persistTurnExecutionAgenda, type PersistedTurnExecutionAgenda } from "./turn-execution-agenda.js"
 import { digestProviderResultUnknownContext } from "./turn-provider-result-unknown-terminal.js"
 import { rootTerminalResultsProjectionDigest, type RootTerminalResultsContextInput } from "./root-budget-terminal-result-model-request.js"
 import type { RootTerminalEvaluationBindingResult, RootTerminalEvaluationStartResult } from "./root-budget-terminal-result-store.js"
+import type { PreAgendaStepResume } from "./turn-committed-agenda-resume.js"
 
 export type RootTerminalEvaluationLoopStart = Readonly<{ kind: "terminal_evaluation"; step: TurnEngineStep; projection: RootAllTerminalResultProjection;
   startedEventId: string; startedCausationId: string; remainingTurnSteps: number }>
@@ -29,6 +31,10 @@ type StepIntent = Readonly<{ stepId: string; ordinal: number; attempt: number; i
 export type RootBudgetStepSelection = Readonly<{ kind: "waiting"; step: TurnEngineStep; waitId: string }> | Readonly<{
   kind: "step"; step: TurnEngineStep; remainingTurnSteps?: number; terminalEvaluation?: RootTerminalEvaluationLoopStart; wakeCandidate?: RootBudgetWakeCandidate
 }>
+function safeRemainingTurnSteps(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined
+}
+function stepRemainingTurnSteps(step: TurnEngineStep): unknown { return Object.getOwnPropertyDescriptor(step, "remainingTurnSteps")?.value }
 
 /** Starts only canonical Root work; compatibility callers keep their existing store path. */
 export async function startRootBudgetLoopStep(options: TurnExecutionOptions, writer: TurnExecutionEventWriter,
@@ -84,8 +90,8 @@ export async function selectRootBudgetStep(options: TurnExecutionOptions, start:
   const step = terminalEvaluation?.step ?? wakeCandidate?.step ?? (start?.kind === "started" ? start.step
     : await options.store.startStep({ identity: options.identity, ...intent }))
   const remaining = terminalEvaluation?.remainingTurnSteps ?? wakeCandidate?.remainingTurnSteps
-    ?? (start?.kind === "started" ? start.remainingTurnSteps : (step as TurnEngineStep & { readonly remainingTurnSteps?: unknown }).remainingTurnSteps)
-  const remainingTurnSteps = typeof remaining === "number" && Number.isSafeInteger(remaining) && remaining >= 0 ? remaining : undefined
+    ?? (start?.kind === "started" ? start.remainingTurnSteps : stepRemainingTurnSteps(step))
+  const remainingTurnSteps = safeRemainingTurnSteps(remaining)
   return { kind: "step", step, remainingTurnSteps, ...(terminalEvaluation ? { terminalEvaluation } : {}), ...(wakeCandidate ? { wakeCandidate } : {}) }
 }
 
@@ -104,7 +110,7 @@ export async function startOrResumeRootBudgetStep(input: {
   const preStarted = input.reuseStep ?? (input.retiredProof
     ? await input.options.store.startStep({ identity: input.options.identity, ...input.intent, retiredAgendaStep: input.retiredProof }) : undefined)
   const selected = preStarted
-    ? { kind: "step" as const, step: preStarted, remainingTurnSteps: (preStarted as TurnEngineStep & { readonly remainingTurnSteps?: unknown }).remainingTurnSteps }
+    ? { kind: "step" as const, step: preStarted, remainingTurnSteps: safeRemainingTurnSteps(stepRemainingTurnSteps(preStarted)) }
     : await selectRootBudgetExecutionStep(input.options, input.writer, input.intent, input.replayScheduled)
   if (selected.kind === "waiting") {
     if (preStarted) throw new TurnEngineError("persistence_conflict", "A started Step cannot become a Root budget wait")
@@ -123,7 +129,7 @@ export async function replayRootBudgetCandidateStart(writer: TurnExecutionEventW
 export async function prepareRootBudgetWakeModelRequest(input: {
   options: TurnExecutionOptions; context: StepContext; snapshot: StepContextSnapshot; stepId: string; signal: AbortSignal
   continuation?: HarnessModelRequest["continuation"]; freshSteering: boolean; cognitiveAgendaReceipt: unknown; waitId: string
-}): Promise<ReturnType<typeof prepareTurnExecutionModelRequest>> {
+}): Promise<Awaited<ReturnType<typeof prepareTurnExecutionModelRequest>>> {
   const { options } = input, owner = options.identity
   if (owner.kind !== "turn" || owner.taskId !== owner.rootTaskId || !options.store.bindRootBudgetWakeCandidate) {
     throw new Error("root_budget_wait_binding_store_unavailable")
@@ -138,6 +144,7 @@ export async function prepareRootBudgetWakeModelRequest(input: {
 }
 
 type RootBudgetWakeAgendaInput = Omit<Parameters<typeof persistTurnExecutionAgenda>[0], "writer">
+type PreAgendaStepReuse = Readonly<{ proof: PreAgendaStepResume; step: TurnEngineStep }>
 export type RootBudgetWakeAgendaPlan = Readonly<{
   input: RootBudgetWakeAgendaInput
   receipt: CognitiveAgendaReceipt
@@ -166,17 +173,19 @@ export function prepareRootBudgetWakeAgenda(input: RootBudgetWakeAgendaInput): R
 
 export async function resolveTurnExecutionAgenda(input: {
   options: TurnExecutionOptions; writer: TurnExecutionEventWriter; step: TurnEngineStep; context: StepContext; agendaContext: StepContext
-  freshSteering: boolean; acceptedInput: boolean; reuse?: NonNullable<TurnExecutionOptions["resume"]>["preAgendaStep"]
+  freshSteering: boolean; acceptedInput: boolean; reuse?: PreAgendaStepReuse
   retiredProof?: RetiredAgendaStepProof; priorAgendaReceipt?: CognitiveAgendaReceipt; inputThroughSequence: bigint
   consumedInputIds: readonly string[]; rootBudgetWake: boolean
 }) {
   const { options, step, context, agendaContext, reuse, retiredProof } = input, retiredStep = retiredProof?.successor
-  const retiredPrior = retiredStep?.committedAgenda ? retiredPriorAgendaReceipt(retiredStep.previousReceiptJson, retiredProof!.stepId, options.identity) : undefined
+  const contextBuilder: ObjectiveProgressContextBuilder = options.contextBuilder
+  const retiredPrior = retiredStep?.committedAgenda && retiredProof
+    ? retiredPriorAgendaReceipt(retiredStep.previousReceiptJson, retiredProof.stepId, options.identity) : undefined
   const agendaInput: RootBudgetWakeAgendaInput = { identity: options.identity, stepId: step.id, ordinal: step.ordinal,
     rootTaskId: options.identity.rootTaskId, context, agendaContext, freshSteering: input.freshSteering, acceptedInput: input.acceptedInput,
     committed: reuse?.proof.committedAgenda ?? retiredStep?.committedAgenda, retiredPrior, reusePreviousReceipt: reuse?.proof.previousReceipt,
     priorAgendaReceipt: input.priorAgendaReceipt,
-    objectiveProgressGoalRevision: (options.contextBuilder as ObjectiveProgressContextBuilder).objectiveProgressGoalRevision,
+    objectiveProgressGoalRevision: contextBuilder.objectiveProgressGoalRevision,
     inputThroughSequence: input.inputThroughSequence, consumedInputIds: input.consumedInputIds,
     contextBindingRequired: options.ordinaryObjectiveContextBinding === true || Boolean(reuse || retiredProof || input.rootBudgetWake) }
   const wakeAgenda = input.rootBudgetWake ? prepareRootBudgetWakeAgenda(agendaInput) : undefined
