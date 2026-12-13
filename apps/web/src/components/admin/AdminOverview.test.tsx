@@ -1,6 +1,7 @@
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { translate } from '@/lib/i18n'
 
 const mocks = vi.hoisted(() => ({ useApi: vi.fn() }))
 
@@ -61,8 +62,18 @@ describe('AdminOverview', () => {
     expect(html).toContain('Ready')
     expect(html).toContain('Missing')
     expect(html).toContain('$0.0000')
-    expect(mocks.useApi).toHaveBeenCalledWith('/api/admin/v1/observability?includeAiCostObservation=1')
+    expect(mocks.useApi).toHaveBeenCalledWith('/api/admin/v1/observability?includeAiCostObservation=1&days=30', { cache: false })
     expect(mocks.useApi).toHaveBeenCalledWith('/api/admin/v1/queues', { enabled: true })
+    expect(html).toContain('aria-label="Days"')
+    expect(html).toContain('30 days')
+    expect(html).toContain('>30 days</small>')
+  })
+
+  it('uses the existing localized range and day labels', () => {
+    expect(translate('en', 'apiUsage.range')).toBe('Days')
+    expect(translate('en', 'apiUsage.days')).toBe('days')
+    expect(translate('zh', 'apiUsage.range')).toBe('天数')
+    expect(translate('zh', 'apiUsage.days')).toBe('天')
   })
 
   it.each([

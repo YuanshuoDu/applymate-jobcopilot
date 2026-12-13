@@ -37,7 +37,7 @@ const collectionGuardSuffix = collectionGuard.ci && collectionGuard.required
   : ''
 const suffix = randomUUID().replaceAll('-', '')
 const idPrefix = `observability-cost-${suffix}-`
-const expectedFixtureRows = 1 + 1 + 2 + 3 + 501 + 25_001
+const expectedFixtureRows = 1 + 1 + 2 + 3 + 501 + 25_001 + 1
 // The reader is intentionally global; random historical windows isolate each witness from other suites.
 const randomOffsetSeconds = Number.parseInt(suffix.slice(0, 8), 16) % 315_360_000
 const baseTime = Date.UTC(2001, 0, 1) + randomOffsetSeconds * 1000
@@ -48,6 +48,7 @@ const times = {
   nonFinite: new Date(baseTime + 180_000),
   paged: new Date(baseTime + 240_000),
   overCap: new Date(baseTime + 300_000),
+  recentKnown: new Date(baseTime + 360_000),
 }
 const ids = {
   legacyZero: `${idPrefix}legacy-zero`,
@@ -59,6 +60,7 @@ const ids = {
   nonFiniteNegativeInfinity: `${idPrefix}negative-infinity`,
   pagePrefix: `${idPrefix}page-`,
   capPrefix: `${idPrefix}cap-`,
+  recentKnown: `${idPrefix}recent-known`,
 }
 const observationVersion = MODEL_USAGE_OBSERVATION_SCHEMA_VERSION
 let fixtureDb: PrismaClient | undefined
@@ -66,7 +68,7 @@ let fixtureSeeded = false
 let fixtureConnected = false
 let fixturePrefixClaimed = false
 let fixtureFinalized = false
-type FixtureStage = 'client_init' | 'connect' | 'verify_prefix_unowned' | 'seed_legacy_zero' | 'seed_json_null' | 'seed_sign_cancellation' | 'seed_nonfinite' | 'seed_keyset_page' | 'seed_row_cap' | 'cleanup_delete' | 'cleanup_disconnect'
+type FixtureStage = 'client_init' | 'connect' | 'verify_prefix_unowned' | 'seed_legacy_zero' | 'seed_json_null' | 'seed_sign_cancellation' | 'seed_nonfinite' | 'seed_keyset_page' | 'seed_row_cap' | 'seed_recent_known' | 'cleanup_delete' | 'cleanup_disconnect'
 type FixtureFailure = { stage: FixtureStage | 'before_all'; category: string }
 let fixtureFailure: FixtureFailure | undefined
 
@@ -189,6 +191,21 @@ async function insertLegacy(id: string, cost: number, createdAt: Date) {
   `
 }
 
+async function insertKnownObservation(id: string, cost: number, createdAt: Date) {
+  await fixtureDb!.$executeRaw`
+    INSERT INTO public.ai_usage_events
+      (id, feature_key, provider, model, credential_source, runtime, input_tokens, output_tokens,
+       estimated_cost_usd, usage_observation_schema_version, usage_observation, latency_ms, status, created_at)
+    VALUES (${id}, 'observability_reader_fixture', 'fixture', 'fixture', 'platform', ${fixtureRuntime}, 0, 0,
+      ${cost}, ${observationVersion}, jsonb_build_object(
+        'schemaVersion', ${observationVersion},
+        'inputTokens', jsonb_build_object('kind', 'known', 'value', 0),
+        'outputTokens', jsonb_build_object('kind', 'known', 'value', 0),
+        'cost', jsonb_build_object('kind', 'known', 'value', ${cost}, 'source', 'adapter_estimate')
+      ), 1, 'success', ${createdAt})
+  `
+}
+
 describeWithPostgres(`admin AI usage reader on protected disposable PostgreSQL${collectionGuardSuffix}`, () => {
   beforeAll(async () => {
     const fallbackFailure = await captureFixtureSetup(async () => {
@@ -253,6 +270,7 @@ describeWithPostgres(`admin AI usage reader on protected disposable PostgreSQL${
         'platform', ${fixtureRuntime}, 0, 0, 99.99, ${observationVersion}, 'null'::jsonb, 1, 'success', ${times.overCap}
       FROM generate_series(1, 25001) AS series(ordinal)
       `)
+      await runFixtureStage('seed_recent_known', async () => insertKnownObservation(ids.recentKnown, 0.125, times.recentKnown))
       fixtureSeeded = true
     })
     fixtureFailure ??= fallbackFailure
@@ -301,6 +319,13 @@ describeWithPostgres(`admin AI usage reader on protected disposable PostgreSQL${
       const { since, until } = rangeAt(times.overCap)
       const snapshot = await readAdminAiUsageSnapshot(since, until)
       expect(snapshot).toMatchObject({ estimatedCostUsd: null, costObservation: { state: 'unavailable' } })
+
+      const recentSince = new Date(times.overCap.getTime() + 1_000)
+      const recentUntil = new Date(recentSince.getTime() + 7 * 24 * 60 * 60_000)
+      expect(times.recentKnown.getTime()).toBeGreaterThan(recentSince.getTime())
+      expect(times.recentKnown.getTime()).toBeLessThan(recentUntil.getTime())
+      const recentSnapshot = await readAdminAiUsageSnapshot(recentSince, recentUntil)
+      expect(recentSnapshot).toMatchObject({ calls: 1, estimatedCostUsd: 0.125, costObservation: { state: 'complete' } })
     } finally {
       await finalizeFixture()
     }

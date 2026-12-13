@@ -1,5 +1,6 @@
 'use client'
 
+import { useState } from 'react'
 import { AlertTriangle, CalendarDays, ShieldCheck } from 'lucide-react'
 import { DeploymentReadinessPanel } from '@/components/admin/DeploymentReadinessPanel'
 import type { DeploymentReadiness } from '@/lib/admin/deployment-readiness'
@@ -13,14 +14,20 @@ type AlertData = { events: Array<{ id: string; ruleKey: string; metric: string; 
 type QueueData = { queues: { counts: Record<string, number> }[] }
 type PlatformData = { integrations: PlatformIntegrationStatus; readiness?: DeploymentReadiness }
 type AdminOverviewProps = { permissions: readonly string[] }
+type OverviewWindowDays = 7 | 30
 
 function Metric({ label, value, detail }: { label: string; value: string; detail: string }) {
   return <section className="admin-metric"><span>{label}</span><strong>{value}</strong><small>{detail}</small></section>
 }
 
 export function AdminOverview({ permissions }: AdminOverviewProps) {
+  const [days, setDays] = useState<OverviewWindowDays>(30)
+  return <AdminOverviewWindow key={days} permissions={permissions} days={days} onDaysChange={setDays} />
+}
+
+function AdminOverviewWindow({ permissions, days, onDaysChange }: AdminOverviewProps & { days: OverviewWindowDays; onDaysChange: (days: OverviewWindowDays) => void }) {
   const { t } = useI18n()
-  const { data, loading, error } = useApi<Metrics>('/api/admin/v1/observability?includeAiCostObservation=1')
+  const { data, loading, error } = useApi<Metrics>(`/api/admin/v1/observability?includeAiCostObservation=1&days=${days}`, { cache: false })
   const canReadQueues = permissions.includes('queues.read')
   const queueSummary = useApi<QueueData>('/api/admin/v1/queues', { enabled: canReadQueues })
   const platformSummary = useApi<PlatformData>('/api/admin/v1/platform', { cache: false })
@@ -59,10 +66,11 @@ export function AdminOverview({ permissions }: AdminOverviewProps) {
       : `${data?.ai?.calls ?? 0} ${t('admin.calls')} · ${data?.ai?.avgLatencyMs ?? 0}ms ${t('admin.average')}`
   return <div className="admin-page">
     <header className="admin-header"><div><h1>{t('admin.platformOverview')}</h1><p>{t('admin.operationalHealthAlerts')}</p></div><div className="admin-header-time"><CalendarDays size={18} /> {t('admin.internalConsole')}</div></header>
+    <div className="admin-inline-actions"><label className="support-select">{t('apiUsage.range')} <select aria-label={t('apiUsage.range')} value={days} onChange={event => onDaysChange(event.target.value === '7' ? 7 : 30)}><option value={7}>7 {t('apiUsage.days')}</option><option value={30}>30 {t('apiUsage.days')}</option></select></label></div>
     <div className="admin-overview">
       {error && <div className="admin-alert"><AlertTriangle size={18} />{t('admin.metricsUnavailable')}</div>}
       <div className="admin-metric-grid admin-metric-grid-wide">
-        <Metric label={t('admin.applications')} value={loading ? '...' : String(metrics?.total ?? 0)} detail={t('admin.allTime')} />
+        <Metric label={t('admin.applications')} value={loading ? '...' : String(metrics?.total ?? 0)} detail={`${days} ${t('apiUsage.days')}`} />
         <Metric label={t('admin.registeredUsers')} value={loading ? '...' : String(platform?.registeredUsers ?? 0)} detail={`${platform?.registrationsLast7d ?? 0} ${t('admin.inLast7Days')}`} />
         <Metric label={t('admin.successRate')} value={loading ? '...' : `${metrics?.successRate ?? 0}%`} detail={t('admin.submittedApplications')} />
         <Metric label={t('admin.last24Hours')} value={loading ? '...' : String(metrics?.last24h.count ?? 0)} detail={`${metrics?.last24h.successRate ?? 0}% ${t('admin.success')}`} />

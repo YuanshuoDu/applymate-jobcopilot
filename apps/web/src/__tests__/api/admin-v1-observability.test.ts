@@ -50,7 +50,26 @@ describe('GET /api/admin/v1/observability', () => {
       ai: { available: true, calls: 2, errors: 0, errorRate: 0, estimatedCostUsd: 0, avgLatencyMs: 4 },
       queue: { available: false, waiting: 0, active: 0, failed: 0, stuck: 0, deadLetter: 0 },
     })
+    expect(mocks.snapshot).toHaveBeenCalledWith({ days: undefined, atsType: undefined })
     expect(mocks.audit).toHaveBeenCalledWith(expect.objectContaining({ action: 'observability.viewed', actorUserId: 'admin-1' }))
+  })
+
+  it.each([7, 30])('forwards the explicit %i-day window only after authorization', async days => {
+    const { GET } = await import('@/app/api/admin/v1/observability/route')
+    const response = await GET(new Request(`http://localhost/api/admin/v1/observability?includeAiCostObservation=1&days=${days}`) as never)
+
+    expect(response.status).toBe(200)
+    expect(response.headers.get('cache-control')).toBe('no-store')
+    expect(mocks.snapshot).toHaveBeenCalledWith({ days, atsType: undefined })
+    await expect(response.json()).resolves.toMatchObject({ accountingVersion: 'ai-cost-observation.v1' })
+  })
+
+  it.each(['0', '3651', 'invalid'])('keeps the existing default for an unsupported %s-day request', async days => {
+    const { GET } = await import('@/app/api/admin/v1/observability/route')
+    const response = await GET(new Request(`http://localhost/api/admin/v1/observability?days=${days}`) as never)
+
+    expect(response.status).toBe(200)
+    expect(mocks.snapshot).toHaveBeenCalledWith({ days: undefined, atsType: undefined })
   })
 
   it.each(incompleteCostStates)('returns an explicit 503 for %s cost to legacy clients', async (state, costObservation) => {
