@@ -29,6 +29,7 @@ import { createPgInputClaimStore } from "./input-claim-store.js"
 import { StepContextBuilder, type StepContext, type StepContextRequest } from "./step-context-builder.js"
 import { createPgDirectRootTaskHistoryStore } from "./root-task-history-direct-store.js"
 import { ROOT_TASK_HISTORY_OBJECTIVE_SNAPSHOT_EVENT_TYPE } from "./root-task-history-objective-snapshot.js"
+import { rootTaskHistoryObjectiveCountsKey } from "./root-task-history-objective-snapshot-counts.js"
 import { ROOT_TASK_HISTORY_SESSION_AUTHORIZATION_EVENT_TYPE } from "./root-task-history-session-memory.js"
 import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION } from "./objective-history-projection.js"
 import { issueNativeQuestionControlReceipt } from "../turns/native-question-attestation.js"
@@ -180,7 +181,9 @@ function fixture(options: Options = {}) {
   const consent = { id: userId, agentTaskHistoryMemoryEnabled: true, agentTaskHistoryMemoryConsentVersion: 4 }
   const release = vi.fn()
   let certificateReads = 0, stampReads = 0, sequence = 70, checkpoint = 12n
+  let localLockTimeout = "23ms"
   let startingPosition: { events: number; outboxes: number; sequence: number; checkpoint: bigint } | undefined
+  const savepointLockTimeouts = new Map<string, string>()
   function rollback() {
     if (!startingPosition) return
     events.length = startingPosition.events
@@ -212,16 +215,23 @@ function fixture(options: Options = {}) {
     if (sql === "ROLLBACK") { rollback(); return reply([], "ROLLBACK") }
     if (sql.startsWith("SELECT pg_advisory_xact_lock")) return reply([])
     if (sql.startsWith("SELECT pg_current_xact_id()")) return reply([{ xid8: options.txXid ?? "18446744073709551615" }])
-    if (sql.startsWith("SAVEPOINT")) return reply([], "SAVEPOINT")
+    if (sql.startsWith("SAVEPOINT ")) {
+      savepointLockTimeouts.set(sql.slice("SAVEPOINT ".length), localLockTimeout)
+      return reply([], "SAVEPOINT")
+    }
     if (sql.startsWith("ROLLBACK TO SAVEPOINT")) {
       if (sql.endsWith("root_task_history_certified_candidates")) {
         if (options.failRollbackTo === "throw") throw new Error("untrusted detail")
         if (options.failRollbackTo === "wrong-command") return reply([], "SELECT")
       }
+      const name = sql.slice("ROLLBACK TO SAVEPOINT ".length)
+      const savedTimeout = savepointLockTimeouts.get(name)
+      if (savedTimeout !== undefined) localLockTimeout = savedTimeout
       return reply([], "ROLLBACK")
     }
     if (sql.startsWith("RELEASE SAVEPOINT")) {
       if (options.failRelease && sql.endsWith("root_task_history_certified_candidates")) throw new Error("untrusted detail")
+      savepointLockTimeouts.delete(sql.slice("RELEASE SAVEPOINT ".length))
       return reply([], "RELEASE")
     }
     if (sql.startsWith('SELECT "id" FROM "agent_sessions"')) {
@@ -231,6 +241,11 @@ function fixture(options: Options = {}) {
     if (sql.startsWith('SELECT session."id" FROM "agent_sessions"') || sql.includes('SELECT "id"\n     FROM "agent_sessions"')) {
       return reply([{ id: currentSession }])
     }
+    if (sql.startsWith("SELECT set_config('lock_timeout'")) {
+      localLockTimeout = String(args[0])
+      return reply([{ lockTimeout: localLockTimeout }])
+    }
+    if (sql.includes("current_setting('lock_timeout')")) return reply([{ lockTimeout: localLockTimeout }])
     if (sql.startsWith("SELECT set_config")) return reply([])
     if (sql.startsWith("SELECT current_setting")) return reply([{ userId }])
     if (sql.startsWith('SELECT "id","agentTaskHistoryMemoryEnabled"')) return reply([consent])
@@ -403,6 +418,7 @@ function fixture(options: Options = {}) {
   const lock = () => acquireRootTaskHistoryChronologyLock(client, userId)
   return {
     client, calls, trace, lock, release, consent, events, outboxes,
+    get lockTimeout() { return localLockTimeout },
     read: async () => readRootTaskHistoryCertifiedCandidates(client, input, await lock()),
     build: (optIn: boolean | "certified-explicit" = true, gate = true) => buildCanonicalRootTaskHistoryContext({
       ...input, reader: createPgDirectRootTaskHistoryStore(pool, optIn ? { certifiedObjectiveSnapshot: optIn } : undefined),
@@ -436,6 +452,9 @@ describe("certified root history candidate materialization", () => {
       .toEqual([userId, semanticsVersion, certificate.sourceGeneration, scopeKey, startXid8])
     expect(fixtureDb.calls.find(call => call.sql.includes('AS "boundTerminalEventId"'))?.args)
       .toEqual([prior.sessionId, userId, currentTurn, prior.turnId, prior.rootTaskId, prior.terminalEventId, prior.witnessEventId, prior.xid8])
+    expect(fixtureDb.calls.filter(call => call.sql.startsWith("SELECT set_config('lock_timeout'"))
+      .map(call => call.args[0])).toEqual(["1ms", "23ms"])
+    expect(fixtureDb.lockTimeout).toBe("23ms")
     expect(fixtureDb.calls.at(-1)?.sql).toBe("RELEASE SAVEPOINT root_task_history_certified_candidates")
     expect(fixtureDb.calls.some(call => call.sql.includes("WITH eligible_candidates AS"))).toBe(false)
   })
@@ -513,6 +532,14 @@ describe("certified root history candidate materialization", () => {
       ? { status: "proved", source } : { status: "ineligible" } })
     await expect(db.read()).resolves.toEqual({ status: "unavailable" })
     expect(db.trace.filter(value => value === "projection")).toHaveLength(1)
+  })
+
+  it("returns unavailable with no partial packet after a certified source lock timeout", async () => {
+    const db = fixture({ proof: () => { throw Object.assign(new Error("lock wait exceeded"), { code: "55P03" }) } })
+    await expect(db.read()).resolves.toEqual({ status: "unavailable" })
+    expect(db.calls.map(call => call.sql)).toContain("ROLLBACK TO SAVEPOINT root_task_history_certified_source_lock")
+    expect(db.calls.map(call => call.sql)).toContain("ROLLBACK TO SAVEPOINT root_task_history_certified_candidates")
+    expect(db.lockTimeout).toBe("23ms")
   })
 
   it.each<Partial<RootTaskHistoryEligibleCoverageCertificate>>([
@@ -1068,7 +1095,7 @@ function scoutProjection(count: number, dependencyCandidates?: readonly { jobId:
   }, "scout"))
 }
 
-function verifiedPriorGraph(withScoutDependency: boolean, minimum: number = historicalEvidenceCount.check.minimum) {
+function verifiedPriorGraph(withScoutDependency: boolean, minimum: number = historicalEvidenceCount.check.minimum, scoutCount = 5) {
   const findings = Array.from({ length: 6 }, (_, index) => ({ jobId: `old-private-source-${index}`, score: 7,
     evidenceIds: [`read:job:old-private-source-${index}`] }))
   const evidenceIds = findings.flatMap(finding => finding.evidenceIds)
@@ -1100,7 +1127,7 @@ function verifiedPriorGraph(withScoutDependency: boolean, minimum: number = hist
   expect(deriveRootTaskHistoryPassedCriteria({ ...proofInput, persistedReport: { ...report, resultDigest: "f".repeat(64) } })).toBeUndefined()
   const scoutNode = { templateId: "scout", status: "completed" } as const
   return historyGraph([
-    { ...scoutNode, resultProjection: withScoutDependency ? scoutProjection(candidates.length, candidates) : scoutProjection(5) },
+    { ...scoutNode, resultProjection: withScoutDependency ? scoutProjection(candidates.length, candidates) : scoutProjection(scoutCount) },
     { templateId: "analyst", status: "completed", resultProjection: projectValidatedRoleResult(validated) },
     { ...scoutNode, resultProjection: scoutProjection(0) },
     scoutNode,
@@ -1157,9 +1184,16 @@ function reopenedHistory(db: ReturnType<typeof fixture>, options: MixedHistoryOp
   return reopened
 }
 
+const verifiedReportedOutputs = [
+  { role: "analyst", findingCount: 6, resultStatus: "completed" },
+  { role: "scout", candidateCount: 5, resultStatus: "completed" },
+  { role: "scout", candidateCount: 0, resultStatus: "completed" },
+] as const
+
 function expectSavedLesson(db: ReturnType<typeof fixture>, allSourceNodes = false) {
-  const [base] = objectiveEvents(db)
-  expect(objectiveEvents(db)).toHaveLength(1)
+  const events = objectiveEvents(db)
+  expect(events).toHaveLength(2)
+  const [base, counts] = events
   expect(base?.idempotencyKey).toMatch(/:v2$/)
   expect(base?.payload).toMatchObject({ userId, sessionId: currentSession, consentVersion: 4,
     canonicalOrigin: EXPLICIT_OBJECTIVE_HISTORY_ORIGIN, outcomes: [
@@ -1170,9 +1204,17 @@ function expectSavedLesson(db: ReturnType<typeof fixture>, allSourceNodes = fals
         ] }, null, null, ...(allSourceNodes ? [null] : []),
       ] },
     ] })
-  expect(Buffer.byteLength(JSON.stringify(base!.payload), "utf8")).toBeLessThanOrEqual(8 * 1024)
-  expect(db.outboxes).toContainEqual(expect.objectContaining({
-    topic: "agent.events", aggregateId: currentSession, idempotencyKey: `agent-event:${base!.id}`,
+  expect(counts?.idempotencyKey).toBe(rootTaskHistoryObjectiveCountsKey(String(base!.id)))
+  expect(counts?.payload).toMatchObject({ snapshotEventId: base!.id, entries: [
+    { outcomePosition: 2, nodeOrdinal: 1, role: "scout", count: 5, resultStatus: "completed" },
+    { outcomePosition: 2, nodeOrdinal: 2, role: "analyst", count: 6, resultStatus: "completed" },
+    { outcomePosition: 2, nodeOrdinal: 3, role: "scout", count: 0, resultStatus: "completed" },
+    ...(allSourceNodes ? [{ outcomePosition: 2, nodeOrdinal: 5, role: "scout", count: 1, resultStatus: "completed" }] : []),
+  ] })
+  expect(Buffer.byteLength(JSON.stringify(base!.payload), "utf8") + Buffer.byteLength(JSON.stringify(counts!.payload), "utf8"))
+    .toBeLessThanOrEqual(8 * 1024)
+  for (const event of [base!, counts!]) expect(db.outboxes).toContainEqual(expect.objectContaining({
+    topic: "agent.events", aggregateId: currentSession, idempotencyKey: `agent-event:${event.id}`,
   }))
 }
 
@@ -1188,6 +1230,7 @@ describe("certified memory in the final explicit Objective request", () => {
     expect(visible.turns).toHaveLength(2)
     expect(visible.turns[0]?.nodes).toEqual([{ taskKind: "writer", status: "failed" }])
     const olderNodes = visible.turns[1]!.nodes
+    expect(olderNodes.map(node => node.reportedOutput)).toEqual([...verifiedReportedOutputs, undefined])
     expect(olderNodes.map(({ taskKind, status }) => [taskKind, status])).toEqual([
       ["analyst", "completed"], ["scout", "completed"], ["scout", "completed"], ["scout", "completed"],
     ])
@@ -1402,29 +1445,56 @@ it("continues within the certified raw window when the first 64 sources do not p
   expect((await planFromRealBuilder(cold, true)).plannedContract.criteria).toEqual([currentFinding, historicalEvidenceCount])
 })
 
-it.each(["answered", "deleted"] as const)("replays only the remaining matching source after an initially eligible source is %s", async change => {
+it.each(["answered", "deleted", "foreign", "revoked"] as const)("rechecks source and count eligibility during replay (%s)", async change => {
   const source = answeredSourceTuple(), match = tuple(3, { sessionId: "prior-matching-scope" })
   const matchedCriterion = { ...historicalEvidenceCount, check: { ...historicalEvidenceCount.check, minimum: 3 } }
   const opts = { explicitSourceInput: wideObjectiveInput, tuples: [source, match],
     graphProjection: (turnId: string) => turnId === mixedLocal.turnId
       ? historyGraph([{ templateId: "cover_letter_writer", status: "failed" }])
-      : verifiedPriorGraph(false, turnId === match.turnId ? matchedCriterion.check.minimum : historicalEvidenceCount.check.minimum) }
+      : turnId === match.turnId ? verifiedPriorGraph(false, matchedCriterion.check.minimum)
+        : verifiedPriorGraph(false, historicalEvidenceCount.check.minimum, 7) }
   const db = mixedHistory({ ...opts, sourceLocation: await nativeSourceLocation(source, false) })
   const cold = await db.build("certified-explicit")
-  expect(objectiveEvents(db)[0]?.payload).toMatchObject({
-    outcomes: [{ sourceTurnId: source.turnId }, { sourceTurnId: match.turnId }],
-  })
+  const [base, sidecar] = objectiveEvents(db)
+  expect(base?.payload).toMatchObject({ outcomes: [{ sourceTurnId: source.turnId }, { sourceTurnId: match.turnId }] })
+  expect(sidecar?.idempotencyKey).toBe(rootTaskHistoryObjectiveCountsKey(String(base?.id)))
+  expect(sidecar?.payload).toMatchObject({ entries: expect.arrayContaining([
+    { outcomePosition: 1, nodeOrdinal: 1, role: "scout", count: 7, resultStatus: "completed" },
+    { outcomePosition: 2, nodeOrdinal: 1, role: "scout", count: 5, resultStatus: "completed" },
+    { outcomePosition: 2, nodeOrdinal: 2, role: "analyst", count: 6, resultStatus: "completed" },
+    { outcomePosition: 2, nodeOrdinal: 3, role: "scout", count: 0, resultStatus: "completed" },
+  ]) })
+  expect(history(cold)?.turns[1]?.nodes.some(node => node.reportedOutput?.role === "scout" && node.reportedOutput.candidateCount === 7))
+    .toBe(true)
   expect((await planFromRealBuilder(cold, true)).plannedContract.criteria).toEqual([currentFinding, historicalEvidenceCount])
 
-  const reopened = reopenedHistory(db, change === "answered" ? { ...opts, sourceLocation: await nativeSourceLocation(source) }
-    : { ...opts, tuples: [match] })
+  const reopened = reopenedHistory(db, {
+    ...opts, tuples: change === "deleted" ? [match] : opts.tuples,
+    ...(change === "answered" ? { sourceLocation: await nativeSourceLocation(source) } : {}),
+    ...(change === "foreign" ? { proof: (candidate: RootTaskHistoryEligibleSourceTuple) => ({ status: "proved" as const,
+      source: candidate.turnId === source.turnId ? { ...candidate, userId: "foreign-owner" } : candidate }) } : {}),
+  })
+  const revoked = change === "revoked"
+  if (revoked) reopened.consent.agentTaskHistoryMemoryEnabled = false
   const replay = await reopened.build("certified-explicit")
-  expectOnlySavedSourceLookups(reopened, [source.turnId, match.turnId])
+  expectOnlySavedSourceLookups(reopened, revoked ? [] : [source.turnId, match.turnId])
   if (change === "answered") expect(reopened.trace).toContain("source-location-issuance")
   expect(history(replay)?.turns[0]?.nodes).toEqual([{ taskKind: "writer", status: "failed" }])
-  const { plannedContract } = await planFromRealBuilder(replay, true)
-  expect(plannedContract.criteria).toEqual([currentFinding, matchedCriterion])
-  expect(evaluateTaskGraphVerification(plannedContract, analystEvidence("current", true)).status).toBe("failed")
+  const { plannedContract, request } = await planFromRealBuilder(replay, true)
+  const modelText = request.messages.flatMap(message => message.content.flatMap(part => part.type === "text" ? [part.text] : [])).join("\n")
+  expect(modelText).not.toContain('"candidateCount":7')
+  if (revoked) {
+    expect(history(replay)?.historical).toBeUndefined()
+    expect(modelText).not.toContain('"reportedOutput"')
+    expect(plannedContract.criteria).toEqual([currentFinding])
+  } else {
+    expect(history(replay)?.turns[1]?.nodes.map(node => node.reportedOutput)).toEqual(verifiedReportedOutputs)
+    expect(modelText).toContain('"candidateCount":5')
+    expect(modelText).toContain('"findingCount":6')
+    expect(modelText).toContain('"candidateCount":0')
+    expect(plannedContract.criteria).toEqual([currentFinding, matchedCriterion])
+    expect(evaluateTaskGraphVerification(plannedContract, analystEvidence("current", true)).status).toBe("failed")
+  }
   expect(reopened.events).toEqual(db.events)
   expect(reopened.outboxes).toEqual(db.outboxes)
 })
@@ -1435,7 +1505,7 @@ it.each([true, false])("retains another independently proved broad source when t
   const peers = [tuple(0, { sessionId: "prior-latest" }), tuple(1, { sessionId: "prior-next" })]
   const matchedCriterion = { ...historicalEvidenceCount, check: { ...historicalEvidenceCount.check, minimum: 3 } }
   const graphProjection = (turnId: string): LoadedRootTaskHistoryGraphProjection => {
-    if (turnId === narrowed.turnId) return verifiedPriorGraph(false)
+    if (turnId === narrowed.turnId) return verifiedPriorGraph(false, historicalEvidenceCount.check.minimum, 7)
     if (turnId === matched.turnId) return verifiedPriorGraph(false, matchedCriterion.check.minimum)
     if (turnId === mixedLocal.turnId) return historyGraph([{ templateId: "cover_letter_writer", status: "failed" }])
     return historyGraph([{ templateId: "scout", status: "interrupted" }])
@@ -1448,7 +1518,12 @@ it.each([true, false])("retains another independently proved broad source when t
   expect(objectiveEvents(db)[0]?.payload).toMatchObject({
     outcomes: [{ sourceTurnId: peers[0]!.turnId }, { sourceTurnId: matched.turnId }],
   })
-  const { plannedContract } = await planFromRealBuilder(cold, true)
+  const { plannedContract, request } = await planFromRealBuilder(cold, true)
+  const modelText = request.messages.flatMap(message => message.content.flatMap(part => part.type === "text" ? [part.text] : [])).join("\n")
+  expect(modelText).not.toContain('"candidateCount":7')
+  expect(modelText).toContain('"candidateCount":5')
+  expect(modelText).toContain('"findingCount":6')
+  expect(modelText).toContain('"candidateCount":0')
   expect(plannedContract.criteria).toEqual([currentFinding, matchedCriterion])
   expect(evaluateTaskGraphVerification(plannedContract, analystEvidence("current", true)).status).toBe("failed")
   const reopened = reopenedHistory(db, opts)
