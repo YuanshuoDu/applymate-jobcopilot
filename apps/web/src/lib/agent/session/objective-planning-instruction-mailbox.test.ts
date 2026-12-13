@@ -29,8 +29,8 @@ const event = { sessionId, turnId, itemId, taskId, type: "input.accepted", actor
     targetAttemptCount: 3, item: eventItem } }
 
 type Options = {
-  ownerRows?: Array<{ id: string }>; messages?: unknown[]; identityRows?: unknown[]; lineageRows?: unknown[]
-  events?: unknown[]; items?: unknown[]
+  ownerRows?: readonly { id: string }[]; messages?: readonly unknown[]; identityRows?: readonly unknown[]; lineageRows?: readonly unknown[]
+  events?: readonly unknown[]; items?: readonly unknown[]
 }
 function client(options: Options = {}) {
   const queries: string[] = []
