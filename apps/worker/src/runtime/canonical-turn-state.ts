@@ -1,5 +1,6 @@
 import type pg from "pg"
 import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, SELECTED_JOB_BATCH_PREPARATION_INTENT, TurnIntentSchema, validate, type TenantScope, type RepositoryJsonValue, type TurnIntent, type TurnSource } from "@jobcopilot/agent-protocol"
+import { resolveRootTaskSponsorshipTargetCountry } from "./context/root-task-sponsorship-country.js"
 import { loadCanonicalTurnSnapshot } from "./context/canonical-turn-snapshot-loader.js"
 import type { SelectedJobMemoryRecord } from "./context/selected-job-memory.js"
 import type { StepContextSnapshot } from "./context/step-context-builder.js"
@@ -51,7 +52,7 @@ export type CanonicalTurnIntent = TurnIntent
 export const INTERACTIVE_DISCOVERY_INTENT: Extract<TurnIntent, { kind: "interactive_discovery_shortlist" }> = Object.freeze({ kind: "interactive_discovery_shortlist", version: 1 })
 type Row = Record<string, unknown>
 // The flat server-owned ObjectiveStart envelope does not carry a preparation or automation binding.
-const ORDINARY_OBJECTIVE_INPUT_KEYS = new Set(["goal", "content", "clientMessageId", "intent", "verificationRequirements"])
+const ORDINARY_OBJECTIVE_INPUT_KEYS = new Set(["goal", "content", "clientMessageId", "intent", "verificationRequirements", "sponsorshipTargetCountry"])
 function turnSource(value: unknown): TurnSource | undefined { return value === "user" || value === "automation" || value === "system" ? value : undefined }
 function automationRunMode(value: unknown): "scheduled" | "manual" | undefined { return value === "scheduled" || value === "manual" ? value : undefined }
 function object(value: unknown): Row { return value && typeof value === "object" && !Array.isArray(value) ? value as Row : {} }
@@ -186,11 +187,12 @@ export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lea
       lease, rootTaskId, steps: stepsResult.rows, items: itemsResult.rows, events: eventsResult.rows, observations: snapshot.toolObservations, snapshot,
       reader: options.durableWaitControlReader, now,
     }) : undefined
-    const last = stepsResult.rows[stepsResult.rows.length - 1], persistedIntent = object(persistedInput.intent)
+    const last = stepsResult.rows[stepsResult.rows.length - 1], persistedIntent = object(persistedInput.intent), sponsorshipCountry = resolveRootTaskSponsorshipTargetCountry(persistedInput)
     const ordinaryEnvelope = source === "user" && turn.executionMode === "canonical_task_graph"
       && typeof persistedInput.goal === "string" && persistedInput.goal.trim()
       && typeof persistedInput.clientMessageId === "string" && persistedInput.clientMessageId.trim()
       && Array.isArray(persistedInput.content) && persistedInput.content.length > 0
+      && (sponsorshipCountry.status === "absent" || sponsorshipCountry.status === "valid")
       && Object.keys(persistedInput).every(key => ORDINARY_OBJECTIVE_INPUT_KEYS.has(key)) && persistedIntent.kind === OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.kind && validate(TurnIntentSchema, persistedIntent)
     const ordinaryObjective = ordinaryEnvelope && rootTaskId
       ? { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId } : undefined
