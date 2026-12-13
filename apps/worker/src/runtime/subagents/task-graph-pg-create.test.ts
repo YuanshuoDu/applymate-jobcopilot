@@ -15,6 +15,19 @@ import { TASK_GRAPH_TEMPLATES } from "./task-graph-template-definitions.js"
 import { templatesForInteractiveScoutDelegation } from "./nested-scout-profile.js"
 import { objectiveTailorNodeKeysForCandidate, objectiveTailorPlan } from "./objective-task-graph-child-authority.js"
 import { bindObjectiveTailorCandidateWitness, makeObjectiveTailorCandidateSelection } from "./objective-tailor-witness.js"
+import { createTaskGraphPlanningTool } from "../tools/planning-executors.js"
+import { ToolRegistry } from "../tools/registry.js"
+import { ToolLifecycle, InMemoryToolLifecycleSink } from "../tools/lifecycle.js"
+import { ToolRouter } from "../tools/router.js"
+import { createCanonicalPolicy } from "../policy/canonical-policy.js"
+import { createToolRouterExecutor } from "../turns/turn-engine-helpers.js"
+import { executeTools } from "../turns/turn-execution-tools.js"
+import { TurnExecutionEventWriter } from "../turns/turn-execution-events.js"
+import { contextToModelMessages } from "../turns/turn-engine-messages.js"
+import { restoreToolCallState } from "../turns/persisted-tool-call-state.js"
+import type { StepContext } from "../context/step-context-builder.js"
+import type { TurnExecutionOptions } from "../turns/turn-execution-options.js"
+import { toRepositoryJson } from "../turns/turn-engine-types.js"
 
 vi.mock("./scheduled-draft-candidate.js", async importOriginal => {
   const actual = await importOriginal<typeof import("./scheduled-draft-candidate.js")>()
@@ -1128,6 +1141,178 @@ describe("createGraphTasks", () => {
     expectNoRepairWrites(fixture)
   })
 
+  it.each([
+    ["without dependent descendants", false],
+    ["with direct and transitive descendants", true],
+  ] as const)("reloads paired retry positions so the model can drop only exhausted work and schedule independent work (%s)", async (_scenario, hasRepairDependents) => {
+    const fixture = repairFixture({ priorRepairStatus: "failed", priorFailedRepairCount: 2, consumedInputResult: "no-match",
+      mixedBatch: true, repairLast: true, dependentRepairChain: hasRepairDependents })
+    const persisted = new Map<string, { id: string; stepId: string | null; type: string; status: string; content: unknown; revision: number }>()
+    const persistedEvents: Array<{ id: string; type: string; itemId: string | null; correlationId: string; causationId: string | null; idempotencyKey: string; payload: unknown }> = []
+    const createdStates: TaskGraphState[] = []
+    const portInputs: TaskGraphScheduleInput[] = []
+    const creatorInputs: TaskGraphScheduleInput[] = []
+    const append = vi.fn(async (input: TaskGraphScheduleInput) => {
+      creatorInputs.push(input)
+      const created = await createGraphTasks(fixture.client, input, fixture.parent, fixture.current, fixture.taskIds, retryProvenance())
+      createdStates.push(created.state)
+      return { status: "accepted" as const, revision: created.state.revision, nodes: created.created, readyTaskIds: created.readyTaskIds }
+    })
+    const commandPort = {
+      appendAndSchedule: append,
+      appendAndScheduleWithReconciliation: async (input: TaskGraphScheduleInput) => {
+        portInputs.push(input)
+        return append(input)
+      },
+      readCurrent: async () => ({ revision: fixture.current.revision, nodes: [] }),
+    }
+    const tool = createTaskGraphPlanningTool({
+      commandPort,
+      templates: fixture.input.templates,
+      turnLeaseOwner: "turn-owner",
+      turnLeaseVersion: 1,
+      parentLeaseOwner: "parent-owner",
+      parentAttemptCount: () => 1,
+    })
+    const lifecycleSink = new InMemoryToolLifecycleSink()
+    const router = new ToolRouter(new ToolRegistry([tool]), new ToolLifecycle({ sink: lifecycleSink }), createCanonicalPolicy(undefined, true, true))
+    const routePlanningTool = createToolRouterExecutor(router)
+    let fixtureId = 0
+    const owner = {
+      kind: "turn" as const, userId: "user-1", sessionId: "session-1", turnId: "turn-1", taskId: "root-1", rootTaskId: "root-1",
+      ownerId: "worker-1", leaseVersion: 1, leaseExpiresAt: new Date("2026-12-12T00:00:00.000Z"),
+    }
+    const options = {
+      identity: owner,
+      scope: { userId: "user-1" },
+      goal: "Continue independent analysis without repeating exhausted repair work",
+      snapshot: { system: [], profile: [], steerHistory: [], businessRefs: [], toolObservations: [] },
+      store: {
+        createItem: async (input: { itemId: string; stepId: string | null; type: string; status: string; content: unknown }) => {
+          persisted.set(input.itemId, { id: input.itemId, stepId: input.stepId, type: input.type, status: input.status, content: input.content, revision: 0 })
+          return { id: input.itemId, revision: 0 }
+        },
+        updateItem: async (input: { itemId: string; expectedRevision: number; status: string; content: unknown }) => {
+          const previous = persisted.get(input.itemId)
+          if (!previous || previous.revision !== input.expectedRevision) throw new Error("fixture_item_revision_conflict")
+          const updated = { ...previous, status: input.status, content: input.content, revision: previous.revision + 1 }
+          persisted.set(input.itemId, updated)
+          return { id: updated.id, revision: updated.revision }
+        },
+        appendEvent: async (input: { id: string; type: string; itemId: string | null; correlationId: string; causationId: string | null; idempotencyKey: string; payload: unknown }) => {
+          persistedEvents.push(input)
+          return { id: input.id }
+        },
+      },
+      model: {} as never,
+      tools: [],
+      executeTool: (input: Parameters<typeof routePlanningTool>[0]) => routePlanningTool({ ...input, remainingTurnSteps: 2 }),
+      actorRole: "orchestrator" as const,
+      capabilities: ["coordination", "canManageChildren"],
+      signal: new AbortController().signal,
+      idFactory: (prefix: string) => `${prefix}:repair-feedback-fixture:${++fixtureId}`,
+    } as unknown as TurnExecutionOptions
+    const writer = new TurnExecutionEventWriter(options)
+    const blockedInput = { expectedRevision: fixture.input.proposal.expectedRevision, nodes: fixture.input.proposal.nodes }
+    const deniedCall = { id: "plan-denied", name: "agent.plan", arguments: blockedInput }
+    const modelStep = (call: { id: string; name: string; arguments: unknown }) => ({
+      text: "", reasoningSummary: "", toolCalls: [call], provider: "fixture", model: "fixture-model",
+      finishReason: "tool_calls" as const, usage: null, continuation: null,
+    })
+    const seenCalls = new Set<string>()
+    const denied = await executeTools(options, writer, { id: "step-denied", ordinal: 0 }, modelStep(deniedCall), options.snapshot,
+      seenCalls, options.signal!, () => new Date("2026-12-12T00:00:00.000Z"), undefined, vi.fn())
+
+    expect(denied.wait).toBeNull()
+    expect(append).toHaveBeenCalledTimes(1)
+    expect(creatorInputs[0]?.proposal).toBe(portInputs[0]?.proposal)
+    expect(creatorInputs[0]?.proposal.nodes.map(node => node.key)).toEqual(hasRepairDependents
+      ? ["ordinary-next", "repair-next", "repair-dependent-next", "repair-downstream-next"]
+      : ["ordinary-next", "repair-next"])
+    if (hasRepairDependents) {
+      expect(creatorInputs[0]?.proposal.nodes[2]?.dependsOn).toEqual(["repair-next"])
+      expect(creatorInputs[0]?.proposal.nodes[3]?.dependsOn).toEqual(["repair-dependent-next"])
+    }
+    expect(createdStates).toHaveLength(0)
+    expectNoRepairWrites(fixture)
+    expect(fixture.query.mock.calls.some(([sql]) => sql.startsWith('INSERT INTO "agent_outbox"'))).toBe(false)
+
+    const callItem = [...persisted.values()].find(item => item.type === "tool_call" && (item.content as Record<string, unknown>).toolCallId === deniedCall.id)
+    const resultItem = [...persisted.values()].find(item => item.type === "tool_result" && (item.content as Record<string, unknown>).toolCallId === deniedCall.id)
+    expect(callItem).toBeDefined()
+    expect(resultItem).toBeDefined()
+    const callContent = callItem?.content as Record<string, unknown>
+    const resultContent = resultItem?.content as Record<string, unknown>
+    expect(callContent).toMatchObject({ toolCallId: deniedCall.id, toolName: "agent.plan", status: "failed", input: blockedInput,
+      errorCode: "task_graph_repair_retry_exhausted" })
+    const expectedFeedback = { code: "task_graph_repair_retry_exhausted", repairBlocks: [{ nodeIndex: 1, criterionIndexes: [0] }],
+      ...(hasRepairDependents ? { deferredNodeIndexes: [2, 3] } : {}) }
+    expect(resultContent).toEqual({ toolCallId: deniedCall.id,
+      output: expectedFeedback,
+      errorCode: "task_graph_repair_retry_exhausted" })
+    expect(lifecycleSink.replay().some(event => event.phase === "failed" && event.item.type === "tool_result"
+      && event.item.toolCallId === deniedCall.id && JSON.stringify(event.item.output).includes('"nodeIndex":1'))).toBe(true)
+    expect(persistedEvents.some(event => event.type.endsWith("tool_call.failed"))).toBe(true)
+
+    const reloaded = restoreToolCallState([...persisted.values()], persistedEvents)
+    expect(reloaded.pending).toEqual([])
+    expect(reloaded.observations).toHaveLength(1)
+    const reloadedObservation = reloaded.observations[0]!.content
+    expect(reloadedObservation).toMatchObject({ toolCallId: deniedCall.id, toolName: "agent.plan", input: blockedInput,
+      status: "failed", output: expectedFeedback,
+      errorCode: "task_graph_repair_retry_exhausted" })
+    const deniedCallItemId = callItem!.id
+    const deniedResultItemId = resultItem!.id
+    const reloadedContext: StepContext = {
+      schemaVersion: "agent-harness.v2", sessionId: "session-1", turnId: "turn-1", stepId: "step-independent",
+      inputThroughSequence: 0n, consumedInputIds: [], canonicalJson: "{}",
+      blocks: [{ id: `tool-result:${deniedCall.id}`, layer: "tool_observation", role: "data", trust: "external_untrusted",
+        source: "tool_or_subagent", content: toRepositoryJson(reloadedObservation) }],
+    }
+    const messages = contextToModelMessages(reloadedContext)
+    const parts = messages.flatMap(message => Array.isArray(message.content) ? message.content : [])
+    const toolUse = parts.find(part => part.type === "tool_use")
+    const toolResult = parts.find(part => part.type === "tool_result")
+    expect(toolUse).toMatchObject({ id: deniedCall.id, name: "agent.plan", input: blockedInput })
+    expect(toolResult).toMatchObject({ toolUseId: deniedCall.id, isError: true })
+    const modelFeedback = JSON.parse(String(toolResult && "content" in toolResult ? toolResult.content : "null")) as {
+      code?: string
+      repairBlocks?: readonly { nodeIndex: number; criterionIndexes: readonly number[] }[]
+      deferredNodeIndexes?: readonly number[]
+    }
+    expect(modelFeedback).toEqual(expectedFeedback)
+    const blockedIndexes = new Set((modelFeedback.repairBlocks ?? []).map(block => block.nodeIndex))
+    const deferredIndexes = new Set(modelFeedback.deferredNodeIndexes ?? [])
+    const naiveNodes = blockedInput.nodes.filter((_node, index) => !blockedIndexes.has(index))
+    if (hasRepairDependents) {
+      const naiveProposal = { ...fixture.input.proposal, nodes: naiveNodes }
+      await expectTaskGraphError(createGraphTasks(fixture.client, { ...fixture.input, proposal: naiveProposal }, fixture.parent,
+        fixture.current, fixture.taskIds, retryProvenance()), "missing_dependency")
+      expectNoRepairWrites(fixture)
+      expect(fixture.query.mock.calls.some(([sql]) => sql.startsWith('INSERT INTO "agent_outbox"'))).toBe(false)
+    }
+    expect([...deferredIndexes]).toEqual(hasRepairDependents ? [2, 3] : [])
+    const revisedNodes = blockedInput.nodes.filter((_node, index) => !blockedIndexes.has(index) && !deferredIndexes.has(index))
+    expect(revisedNodes.map(node => node.key)).toEqual(["ordinary-next"])
+
+    const independentCall = { id: "plan-independent", name: "agent.plan", arguments: { expectedRevision: blockedInput.expectedRevision, nodes: revisedNodes } }
+    const accepted = await executeTools(options, writer, { id: "step-independent", ordinal: 1 }, modelStep(independentCall), denied.snapshot,
+      seenCalls, options.signal!, () => new Date("2026-12-12T00:00:01.000Z"), undefined, vi.fn())
+
+    expect(accepted.wait).toBeNull()
+    expect(append).toHaveBeenCalledTimes(2)
+    expect(creatorInputs[1]?.proposal.nodes.map(node => node.key)).toEqual(["ordinary-next"])
+    expect(createdStates).toHaveLength(1)
+    expect(createdStates[0]?.nodes.find(node => node.key === "target")?.status).toBe("failed")
+    expect(createdStates[0]?.repairSatisfiedNodeKeys).not.toContain("target")
+    expect(createdStates[0]?.nodes.filter(node => node.repairOf?.taskId === "target-1" && node.status === "failed")).toHaveLength(2)
+    expect(persisted.get(deniedCallItemId)?.content).toEqual(callContent)
+    expect(persisted.get(deniedResultItemId)?.content).toEqual(resultContent)
+    expect([...persisted.values()].filter(item => item.type === "tool_call" || item.type === "tool_result")).toHaveLength(4)
+    expect(fixture.query.mock.calls.filter(([sql]) => sql.startsWith('INSERT INTO "sub_agent_tasks"'))).toHaveLength(1)
+    expect(fixture.query.mock.calls.filter(([sql]) => sql.startsWith('INSERT INTO "agent_outbox"'))).toHaveLength(1)
+  })
+
   it("queues a newly planned dependent with the receipt-backed composite while the original row stays failed", async () => {
     const fixture = repairFixture({ priorReceipt: true, scheduleDependent: true })
     const result = await createGraphTasks(fixture.client, fixture.input, fixture.parent, fixture.current, fixture.taskIds, {
@@ -1184,7 +1369,7 @@ const repairVerification = {
     { id: "evidence-count", check: { kind: "evidence_count_gte", minimum: 1 } },
   ],
 } as const
-type RepairFixtureOptions = { resolved?: boolean; targetMissing?: boolean; rootId?: string; priorReceipt?: boolean; priorRepairStatus?: TaskGraphState["nodes"][number]["status"]; priorFailedRepairCount?: number; consumedInputResult?: "matched" | "no-match" | "empty"; nestedRepairChain?: boolean; scheduleDependent?: boolean; additionalTypedNodes?: number; mixedBatch?: boolean; repairLast?: boolean; ordinaryOnly?: boolean; scoutRepair?: boolean; analystRequirement?: boolean }
+type RepairFixtureOptions = { resolved?: boolean; targetMissing?: boolean; rootId?: string; priorReceipt?: boolean; priorRepairStatus?: TaskGraphState["nodes"][number]["status"]; priorFailedRepairCount?: number; consumedInputResult?: "matched" | "no-match" | "empty"; nestedRepairChain?: boolean; scheduleDependent?: boolean; additionalTypedNodes?: number; mixedBatch?: boolean; repairLast?: boolean; dependentRepairChain?: boolean; ordinaryOnly?: boolean; scoutRepair?: boolean; analystRequirement?: boolean }
 function repairFixture(options: RepairFixtureOptions = {}) {
   const repairTemplateId = options.scoutRepair ? "scout" : "analyst"
   const repairCriterionId = options.scoutRepair ? "candidate-count" : "finding-count"
@@ -1227,12 +1412,16 @@ function repairFixture(options: RepairFixtureOptions = {}) {
       ? { graphRootTaskId: "root-1", nodeKey: "repair-old-2", taskId: "repair-old-2", criterionIds: [repairCriterionId] }
       : relation }
   const ordinaryNode = plannedNode({ key: "ordinary-next", templateId: "analyst", goal: "Continue bounded analysis", successCriteria: ["done"], dependsOn: [] })
+  const dependentRepairNodes = options.dependentRepairChain ? [
+    plannedNode({ key: "repair-dependent-next", templateId: "analyst", goal: "Analyze the repaired finding", successCriteria: ["done"], dependsOn: ["repair-next"] }),
+    plannedNode({ key: "repair-downstream-next", templateId: "analyst", goal: "Continue dependent analysis", successCriteria: ["done"], dependsOn: ["repair-dependent-next"] }),
+  ] : []
   const input: TaskGraphScheduleInput = {
     scope: { userId: "user-1", sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1", parentTaskId: "root-1", stepId: "step", turnLeaseOwner: "turn", turnLeaseVersion: 1, parentLeaseOwner: "parent", parentAttemptCount: 1 },
     proposal: { expectedRevision: current.revision, nodes: options.scheduleDependent
       ? [plannedNode({ key: "after-target", templateId: "analyst", goal: "Continue from repaired evidence", successCriteria: ["done"], dependsOn: ["target"] })]
       : options.ordinaryOnly ? [plannedNode({ key: "ordinary-next", templateId: "analyst", goal: "Continue bounded analysis", successCriteria: ["done"], dependsOn: [] })]
-        : options.mixedBatch ? options.repairLast ? [ordinaryNode, repairNode] : [repairNode, ordinaryNode]
+        : options.mixedBatch ? options.repairLast ? [ordinaryNode, repairNode, ...dependentRepairNodes] : [repairNode, ordinaryNode]
           : [repairNode] },
     templates: {
       analyst: { role: "analyst", taskType: "research", allowedActions: [] },
