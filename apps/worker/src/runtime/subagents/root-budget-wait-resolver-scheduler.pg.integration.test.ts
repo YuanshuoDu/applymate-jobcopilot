@@ -86,6 +86,7 @@ function rolePool(database: Pool, roleName: string): { pool: RootBudgetWaitPool;
 async function grantScannerRole(database: Pool, roleName: string, completeWaitUpdates: boolean): Promise<void> {
   const role = ident(roleName), tables = (values: readonly string[]) => values.map(ident).join(", ")
   await database.query(`GRANT ${role} TO CURRENT_USER`)
+  await database.query(`GRANT applymate_candidate TO ${role}`)
   await database.query(`GRANT USAGE ON SCHEMA public TO ${role}`)
   await database.query(`GRANT SELECT ON TABLE ${tables(SCANNER_READ_TABLES)} TO ${role}`)
   await database.query(`GRANT UPDATE ON TABLE ${tables(SCANNER_LOCK_TABLES.filter(table => table !== "agent_root_budget_waits"))} TO ${role}`)
@@ -214,9 +215,13 @@ describePg("root budget wait resolver scheduler on disposable PostgreSQL", () =>
       const partialIdentity = await withRole(pool!, partialRole, async client => (await client.query(`SELECT
         has_table_privilege(current_user, 'public.agent_turns', 'SELECT') AS "globalSelect",
         has_column_privilege(current_user, 'public.agent_root_budget_waits', 'result', 'UPDATE') AS "waitResultUpdate",
+        has_schema_privilege(current_user, 'agent_internal', 'USAGE') AS "bindingSchemaUsage",
+        has_function_privilege(current_user,
+          'agent_internal.lock_agent_root_budget_wait_binding(text,text,text,text,text,text)'::regprocedure, 'EXECUTE') AS "bindingLockExecute",
         (SELECT rolbypassrls FROM pg_roles WHERE rolname = current_user) AS "bypassRls",
         row_security_active('public.agent_turns'::regclass) AS "globalRlsActive"`)).rows[0])
-      expect(partialIdentity).toEqual({ globalSelect: true, waitResultUpdate: false, bypassRls: true, globalRlsActive: false })
+      expect(partialIdentity).toEqual({ globalSelect: true, waitResultUpdate: false, bindingSchemaUsage: true,
+        bindingLockExecute: true, bypassRls: true, globalRlsActive: false })
       await withRole(pool!, partialRole, async client => expect(await postgresRootBudgetWaitScanCapability.verify(client)).toBe(false))
       const partialScopedPool = rolePool(pool!, partialRole)
       let partialReport: Awaited<ReturnType<typeof reconcileRootBudgetWaits>> | undefined

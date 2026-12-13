@@ -1,8 +1,27 @@
 import { AGENT_STREAM_SCHEMA_VERSION } from "@jobcopilot/agent-protocol"
 import { describe, expect, it, vi } from "vitest"
 import { taskGraphItemId } from "../subagents/task-graph-receipt-keys.js"
+import { rootBudgetWaitCandidateStepId } from "../subagents/root-budget-wait-protocol.js"
 
-vi.mock("../subagents/root-budget-wait-db.js", () => ({
+vi.mock("../subagents/root-budget-wait-db.js", async importOriginal => ({
+  ...(await importOriginal<typeof import("../subagents/root-budget-wait-db.js")>()),
+  lockRootBudgetWaitScope: async (client: unknown, scope: { userId: string; sessionId: string; waitId: string }) => {
+    const lockedWait = client && typeof client === "object"
+      ? (client as { lockedWait?: unknown }).lockedWait : undefined
+    if (!lockedWait || typeof lockedWait !== "object" || Array.isArray(lockedWait)) throw new Error("wait_invalid")
+    const wait = lockedWait as Record<string, unknown>
+    if (wait.id !== scope.waitId || wait.userId !== scope.userId || wait.sessionId !== scope.sessionId
+      || wait.turnId !== rootOwner.turnId || wait.rootTaskId !== rootOwner.rootTaskId
+      || wait.idempotencyKey !== wait.id || wait.stepId !== wait.waitStepId || wait.protocolVersion !== 1) throw new Error("wait_invalid")
+    return {
+      session: { id: scope.sessionId, userId: scope.userId, status: "running" },
+      turn: { id: wait.turnId, userId: scope.userId, sessionId: scope.sessionId, rootTaskId: wait.rootTaskId,
+        status: "waiting_for_dependency" },
+      root: { id: wait.rootTaskId, sessionId: scope.sessionId, turnId: wait.turnId, rootTaskId: wait.rootTaskId,
+        parentTaskId: null, role: "orchestrator", taskType: "root", status: "waiting", attemptCount: 1 },
+      wait,
+    }
+  },
   validateRootBudgetWaitAnchor: async () => true,
   hasExactRootBudgetWaitBinding: async () => true,
   outcomeFromRootBudgetWaitRow: () => ({}),
@@ -22,6 +41,8 @@ function client(options: {
   waitableTargetRoots?: string
 } = {}) {
   const itemId = taskGraphItemId(rootOwner.rootTaskId)
+  const waitRow = options.wait && typeof options.wait === "object" && !Array.isArray(options.wait)
+    ? options.wait as Record<string, unknown> : null
   const rootBudgetSnapshot = options.budgetSnapshot ?? { limits: { maxSteps: 4 } }
   const turnBudgetSnapshot = options.turnBudgetSnapshot ?? options.budgetSnapshot ?? { limits: { maxSteps: 4 } }
   const planPayload = {
@@ -46,10 +67,34 @@ function client(options: {
     if (sql.includes('WITH RECURSIVE "waitableTree"')) return { rows: [{ waitableTargetRoots: options.waitableTargetRoots ?? "0" }] }
     if (sql.includes('FROM "agent_items" AS item')) return { rows: options.item === undefined ? [] : [options.item] }
     if (sql.includes('FROM "agent_events" AS event')) return { rows: [options.event, options.previousEvent].filter(value => value !== undefined) }
-    if (sql.includes('FROM "agent_root_budget_waits" AS wait')) return { rows: options.wait === undefined ? [] : [options.wait] }
-    if (sql.includes('FROM "agent_root_budget_wait_bindings"')) return { rows: [] }
+    if (sql.includes('FROM "agent_root_budget_waits" AS wait')) {
+      if (!values || values.length !== 9) throw new Error("unexpected Root Wait query parameters")
+      const exact = waitRow && values[0] === waitRow.userId && values[1] === waitRow.sessionId
+        && values[2] === waitRow.turnId && values[3] === waitRow.rootTaskId && values[4] === waitRow.anchorKind
+        && values[5] === waitRow.anchorReceiptEventId && values[6] === waitRow.anchorStepId
+        && values[7] === waitRow.anchorStepOrdinal && values[8] === waitRow.anchorRevision
+      return { rows: exact ? [options.wait] : [] }
+    }
+    if (sql.includes('FROM "agent_steps"') && sql.includes("FOR SHARE")) {
+      if (!values || values.length !== 3 || !waitRow || values[0] !== waitRow.stepId
+        || values[1] !== waitRow.sessionId || values[2] !== waitRow.turnId)
+        throw new Error("unexpected Root Wait Step lock query")
+      return { rows: [{ id: waitRow.waitStepId, taskId: waitRow.waitStepTaskId, attempt: waitRow.waitStepAttempt,
+        ordinal: waitRow.waitStepOrdinal, status: waitRow.waitStepStatus }] }
+    }
+    if (sql.includes('FROM "agent_root_budget_wait_bindings"')) {
+      if (!values || values.length !== 5 || !waitRow || values[0] !== waitRow.id || values[1] !== waitRow.userId || values[2] !== waitRow.sessionId
+        || values[3] !== waitRow.turnId || values[4] !== waitRow.rootTaskId) throw new Error("unexpected Root Wait binding query")
+      return { rows: [] }
+    }
     if (sql.includes('FROM "agent_steps"') && String(values?.[0]).startsWith("root-budget-evaluate:")) return { rows: [] }
-    if (sql.includes('FROM "agent_steps"') && String(values?.[0]).startsWith("root-budget-wake:")) return { rows: [] }
+    if (sql.includes('FROM "agent_steps"') && String(values?.[0]).startsWith("root-budget-wake:")) {
+      const candidateId = waitRow && typeof waitRow.id === "string" ? rootBudgetWaitCandidateStepId(waitRow.id) : null
+      if (!values || values.length !== 3 || !waitRow || values[0] !== candidateId
+        || values[1] !== waitRow.sessionId || values[2] !== waitRow.turnId)
+        throw new Error("unexpected Root Wait candidate query")
+      return { rows: [] }
+    }
     if (sql.includes('AS "stepsAfterPlan"')) return { rows: [{ stepsAfterPlan: options.stepsAfterPlan ?? "0" }] }
     throw new Error(`unexpected SQL: ${sql}`)
   })
@@ -59,7 +104,7 @@ function client(options: {
     anchorStepId: "root-step-1", anchorTaskId: rootOwner.rootTaskId, anchorAttempt: 1, anchorOrdinal: 0,
   }
   const currentItem = { id: itemId, taskId: rootOwner.rootTaskId, type: "task_graph", revision: 1, content: snapshot }
-  return { query, event, currentItem }
+  return { query, event, currentItem, lockedWait: options.wait }
 }
 
 function nativeEvent(sequence: string, revision = 1, previousNodes: readonly Record<string, unknown>[] = []) {
